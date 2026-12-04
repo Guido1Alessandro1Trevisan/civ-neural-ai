@@ -766,12 +766,13 @@ def _run_shared_episode(task: Dict[str, Any]) -> Tuple[str, int, int, float]:
             if spec_handicap_pct is not None:
                 env["CIV5_NN_OPPONENT_HANDICAP_PCT"] = str(int(spec_handicap_pct))
 
-        # 1. Major policy env
+        # 1. Major policy env (Wave 10A: support distinct `nn_seed` for Turn-0 identical-map CRN GRPO!)
+        nn_seed = int(spec.get("nn_seed") or seed)
         mp = spec.get("major_policy") or {}
         if task.get("major_weights") and mp.get("mode") != "off":
             env["CIV5_NN_WEIGHTS"] = str(task["major_weights"])
             env["CIV5_NN_MODE"] = str(mp.get("mode", "sample"))
-            env["CIV5_NN_SEED"] = str(seed ^ 0x77777777)
+            env["CIV5_NN_SEED"] = str(nn_seed ^ 0x77777777)
             if "mask" in mp:
                 env["CIV5_NN_MASK"] = str(mp["mask"])
             if task.get("major_opp_weights"):
@@ -790,7 +791,7 @@ def _run_shared_episode(task: Dict[str, Any]) -> Tuple[str, int, int, float]:
             env["CIV5_CS_NN_WEIGHTS"] = str(task["cs_weights"])
             env["CIV5_CS_NN_MODE"] = "greedy" if freeze_cs_barb else str(csp.get("mode", "sample"))
             env["CIV5_CS_NN_TEMP"] = "0.000" if freeze_cs_barb else f"{float(spec.get('minor_temp', 0.50)):.3f}"
-            env["CIV5_CS_NN_SEED"] = str(seed ^ 0x11111111)
+            env["CIV5_CS_NN_SEED"] = str(nn_seed ^ 0x11111111)
         else:
             env["CIV5_CS_NN_MODE"] = "off"
         if not freeze_cs_barb:
@@ -804,7 +805,7 @@ def _run_shared_episode(task: Dict[str, Any]) -> Tuple[str, int, int, float]:
             env["CIV5_BARB_NN_WEIGHTS"] = str(task["barb_weights"])
             env["CIV5_BARB_NN_MODE"] = "greedy" if freeze_cs_barb else str(bp.get("mode", "sample"))
             env["CIV5_BARB_NN_TEMP"] = "0.000" if freeze_cs_barb else f"{float(spec.get('minor_temp', 0.50)):.3f}"
-            env["CIV5_BARB_NN_SEED"] = str(seed ^ 0x22222222)
+            env["CIV5_BARB_NN_SEED"] = str(nn_seed ^ 0x22222222)
         else:
             env["CIV5_BARB_NN_MODE"] = "off"
         if not freeze_cs_barb:
@@ -820,7 +821,7 @@ def _run_shared_episode(task: Dict[str, Any]) -> Tuple[str, int, int, float]:
             if "mask" in tp:
                 env["CIV5_TACTICAL_NN_MASK"] = str(tp["mask"])
             env["CIV5_TACTICAL_NN_TEMP"] = "0.000" if freeze_minors else f"{float(spec.get('tact_temp', 0.50)):.3f}"
-            env["CIV5_TACTICAL_NN_SEED"] = str(seed ^ 0x33333333)
+            env["CIV5_TACTICAL_NN_SEED"] = str(nn_seed ^ 0x33333333)
             if not freeze_minors:
                 env["CIV5_TACTICAL_NN_LOG"] = str(gdir / "traj_tact.ttraj")
             else:
@@ -837,7 +838,7 @@ def _run_shared_episode(task: Dict[str, Any]) -> Tuple[str, int, int, float]:
             if "mask" in dp:
                 env["CIV5_DIPLO_NN_MASK"] = str(dp["mask"])
             env["CIV5_DIPLO_NN_TEMP"] = "0.000" if freeze_minors else f"{float(spec.get('diplo_temp', 0.50)):.3f}"
-            env["CIV5_DIPLO_NN_SEED"] = str(seed ^ 0x44444444)
+            env["CIV5_DIPLO_NN_SEED"] = str(nn_seed ^ 0x44444444)
             if not freeze_minors:
                 env["CIV5_DIPLO_NN_LOG"] = str(gdir / "traj_diplo.dtraj")
             else:
@@ -855,7 +856,7 @@ def _run_shared_episode(task: Dict[str, Any]) -> Tuple[str, int, int, float]:
             if "mask" in cvp:
                 env["CIV5_CIVICS_NN_MASK"] = str(cvp["mask"])
             env["CIV5_CIVICS_NN_TEMP"] = "0.000" if freeze_minors else f"{float(spec.get('civics_temp', 0.50)):.3f}"
-            env["CIV5_CIVICS_NN_SEED"] = str(seed ^ 0x55555555)
+            env["CIV5_CIVICS_NN_SEED"] = str(nn_seed ^ 0x55555555)
             if not freeze_minors:
                 civics_log = str(gdir / "traj_civics.ctraj")
                 env["CIV5_CIVICS_NN_LOG"] = civics_log

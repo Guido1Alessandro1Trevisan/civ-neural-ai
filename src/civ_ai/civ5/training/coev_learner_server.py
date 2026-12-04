@@ -4021,18 +4021,47 @@ class CoEvLearnerServer:
                 f"(type={adj_w.model_type}, params={adj_w.param_count()}, sha={self.v_true_adjudicator_sha256[:12]})"
             )
 
-        # Wave 9C: Paired-Seed Save-Fork GRPO (--save-fork-prob, --save-pool-manifest, --fork-k, --fork-horizon-turns)
+        # Wave 9C/10A: Paired-Seed Save-Fork & Turn-0 Hard CRN GRPO
         self.save_fork_prob = max(0.0, min(1.0, float(getattr(args, "save_fork_prob", 0.0))))
         self.save_pool_manifest = str(getattr(args, "save_pool_manifest", "") or "").strip()
         self.fork_k = max(2, int(getattr(args, "fork_k", 4)))
         self.fork_horizon_turns = max(10, int(getattr(args, "fork_horizon_turns", 80)))
-        self.fork_group_timeout_s = max(1.0, float(getattr(args, "fork_group_timeout_s", 90.0)))
+        self.crn_hard_grpo_prob = max(0.0, min(1.0, float(getattr(args, "crn_hard_grpo_prob", 0.0))))
+        default_fg_to = 240.0 if self.crn_hard_grpo_prob > 0.0 else 90.0
+        self.fork_group_timeout_s = max(1.0, float(getattr(args, "fork_group_timeout_s", default_fg_to)))
+        self.crn_hard_temp = max(0.10, float(getattr(args, "crn_hard_temp", 0.75)))
+        self.crn_hard_turns = max(50, int(getattr(args, "crn_hard_turns", 220)))
+        raw_crn_rungs = str(getattr(args, "crn_hard_rungs", "KING:100,EMPEROR:100,IMMORTAL:100,DEITY:100") or "").strip()
+        self.crn_hard_rungs: List[Tuple[str, int]] = []
+        for tok in raw_crn_rungs.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            if ":" in tok:
+                hc_s, pct_s = tok.split(":", 1)
+                hc_s = hc_s.strip().upper()
+                if not hc_s.startswith("HANDICAP_"):
+                    hc_s = f"HANDICAP_{hc_s}"
+                self.crn_hard_rungs.append((hc_s, max(0, min(100, int(pct_s.strip())))))
+            else:
+                hc_s = tok.upper()
+                if not hc_s.startswith("HANDICAP_"):
+                    hc_s = f"HANDICAP_{hc_s}"
+                self.crn_hard_rungs.append((hc_s, 100))
+        if not self.crn_hard_rungs:
+            self.crn_hard_rungs = [("HANDICAP_KING", 100), ("HANDICAP_EMPEROR", 100), ("HANDICAP_IMMORTAL", 100), ("HANDICAP_DEITY", 100)]
         self._save_pool: List[Dict[str, Any]] = []
         self._save_pool_by_id: Dict[str, Tuple[Path, str]] = {}
         self._pending_fork_groups: Deque[Dict[str, Any]] = collections.deque()
         self._fork_group_buffer: Dict[str, Dict[str, Any]] = {}
         if self.save_pool_manifest:
             self._load_save_pool_manifest(self.save_pool_manifest)
+        if self.crn_hard_grpo_prob > 0.0:
+            _log(
+                f"[crn-hard-grpo] enabled Turn-0 identical-map CRN GRPO: prob={self.crn_hard_grpo_prob:.2f}, "
+                f"k={self.fork_k}, turns={self.crn_hard_turns}, temp={self.crn_hard_temp:.2f}, "
+                f"rungs={[f'{h[9:]}:{p}' for h, p in self.crn_hard_rungs]}"
+            )
 
         torch.manual_seed(int(args.seed))
 
@@ -5520,17 +5549,103 @@ class CoEvLearnerServer:
             specs.append(spec_b)
         return specs
 
+    def _build_crn_hard_group_specs_locked(self) -> List[Dict[str, Any]]:
+        """Build K Turn-0 CRN branches sharing identical map/civ seed & handicap with distinct NN seeds."""
+        k_branches = max(2, int(self.fork_k))
+        fork_group_id = f"crn_{uuid.uuid4().hex[:10]}"
+        map_script = self._match_rng.choice(self.maps)
+        handicap, handicap_pct = self._match_rng.choice(self.crn_hard_rungs)
+        shared_map_seed = self._match_rng.randint(1, 2_000_000_000)
+        num_civs = int(self.args.num_civs)
+        turns = int(self.crn_hard_turns)
+        major_mask = 0x7 if self._match_rng.random() < 0.5 else 0x38
+
+        major_latest = self.pools["major"].get_latest()
+        cs_latest = self.pools["citystate"].get_latest()
+        barb_latest = self.pools["barbarian"].get_latest()
+        tact_entry = self.pools["tactical"].get_latest() if self.enable_all5 else None
+        diplo_entry = self.pools["diplo"].get_latest() if self.enable_all5 else None
+        civics_entry = self.pools["civics"].get_latest() if self.enable_civics else None
+        econ_entry = self.pools["econ"].get_latest() if self.enable_econ else None
+
+        specs: List[Dict[str, Any]] = []
+        for b_idx in range(k_branches):
+            nn_seed_b = self._match_rng.randint(1, 2_000_000_000)
+            spec_b: Dict[str, Any] = {
+                "match_id": f"{fork_group_id}_b{b_idx}_{uuid.uuid4().hex[:6]}",
+                "bucket": "save_fork_grpo",
+                "fork_group_id": fork_group_id,
+                "fork_k": k_branches,
+                "fork_branch_idx": b_idx,
+                "seed": shared_map_seed,
+                "nn_seed": nn_seed_b,
+                "turns": turns,
+                "map": map_script,
+                "size": str(self.args.size),
+                "speed": str(self.args.speed),
+                "handicap": handicap,
+                "handicap_pct": handicap_pct,
+                "opponent_handicap": handicap,
+                "opponent_handicap_pct": handicap_pct,
+                "num_civs": num_civs,
+                "sharp_opp_z": False,
+                "temp": float(self.crn_hard_temp),
+                "minor_temp": float(self.args.minor_temp),
+                "major_policy": major_latest.to_spec_dict(mode="sample", mask=major_mask),
+                "major_opp_policy": None,
+                "cs_policy": cs_latest.to_spec_dict(mode="sample", mask=-1),
+                "barb_policy": barb_latest.to_spec_dict(mode="sample", mask=-1),
+                "tact_policy": tact_entry.to_spec_dict(mode="sample", mask=major_mask) if tact_entry is not None else None,
+                "diplo_policy": diplo_entry.to_spec_dict(mode="sample", mask=major_mask) if diplo_entry is not None else None,
+                "civics_policy": civics_entry.to_spec_dict(mode="sample", mask=major_mask) if civics_entry is not None else None,
+                "econ_policy": (
+                    dict(econ_entry.to_spec_dict(mode="sample", mask=major_mask), url=f"/weights/econ/{econ_entry.policy_id}")
+                    if econ_entry is not None
+                    else None
+                ),
+                "tact_temp": float(self.args.tact_temp),
+                "diplo_temp": float(self.args.diplo_temp),
+                "civics_temp": float(getattr(self.args, "civics_temp", 0.50)),
+                "econ_temp": float(getattr(self.args, "econ_temp", 0.50)),
+                "freeze_minors": bool(getattr(self.args, "freeze_minors", False)),
+                "freeze_cs_barb": bool(getattr(self.args, "freeze_cs_barb", False)),
+                "major_gamma": float(self.gamma_win),
+                "major_gamma_shape": float(self.gamma_shape),
+                "minor_gamma": float(self.args.minor_gamma),
+                "compute_aux": bool(self.arch == "v3" and self.aux_coef > 0.0),
+                "done": False,
+            }
+            if econ_entry is not None:
+                spec_b["econ_id"] = econ_entry.policy_id
+                spec_b["econ_weights"] = f"/weights/econ/{econ_entry.policy_id}"
+            if self.v_true_adjudicator_bytes is not None:
+                spec_b["v_true_adjudicator"] = {
+                    "url": "/adjudicator",
+                    "sha256": self.v_true_adjudicator_sha256,
+                }
+            specs.append(spec_b)
+        return specs
+
     def sample_match_spec(self) -> Dict[str, Any]:
         p_latest, p_hist, p_base, p_hard, p_boss = self.mix_probs
         turns = self.current_turns()
         num_civs = int(self.args.num_civs)
 
         with self._match_lock:
-            # Wave 9C: Dispense queued CRN save-fork group branches first so all K branches share one root & policy!
+            # Wave 9C/10A: Dispense queued CRN group branches first so all K branches share one map/root & policy!
             if self._pending_fork_groups:
                 spec_fg = self._pending_fork_groups.popleft()
                 self._match_counts["save_fork_grpo"] = self._match_counts.get("save_fork_grpo", 0) + 1
                 return spec_fg
+            if self.crn_hard_grpo_prob > 0.0:
+                p_crn = self.crn_hard_grpo_prob
+                q_crn = 1.0 if p_crn >= 1.0 else (p_crn / max(float(self.fork_k) * (1.0 - p_crn) + p_crn, 1e-9))
+                if self._match_rng.random() < q_crn:
+                    group_specs = self._build_crn_hard_group_specs_locked()
+                    for extra_spec in group_specs[1:]:
+                        self._pending_fork_groups.append(extra_spec)
+                    self._match_counts["save_fork_grpo"] = self._match_counts.get("save_fork_grpo", 0) + 1
+                    return group_specs[0]
             if self.save_fork_prob > 0.0 and self._save_pool:
                 p_sf = self.save_fork_prob
                 q_trig = (
@@ -8937,8 +9052,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--v-true-adjudicator", default="", help="Path to promoted V_true adjudicator .npz for zero-torch terminal win-probability rewards (must have promoted==True)")
     ap.add_argument("--save-fork-prob", type=float, default=0.0, help="Target share of paired-seed save-fork GRPO episodes (default 0.0)")
     ap.add_argument("--save-pool-manifest", default="", help="Path to JSON manifest of RootSaveRecord entries for save-fork GRPO")
-    ap.add_argument("--fork-k", type=int, default=4, help="Number of CRN counterfactual branches per save-fork group (default 4)")
+    ap.add_argument("--fork-k", type=int, default=4, help="Number of CRN counterfactual branches per save-fork/CRN group (default 4)")
     ap.add_argument("--fork-horizon-turns", type=int, default=80, help="Additional turns played past root save_turn, capped at 280 (default 80)")
+    ap.add_argument("--crn-hard-grpo-prob", type=float, default=0.0, help="Target share of Turn-0 identical-map CRN GRPO episodes across --crn-hard-rungs (default 0.0)")
+    ap.add_argument("--crn-hard-rungs", default="KING:100,EMPEROR:100,IMMORTAL:100,DEITY:100", help="Comma-separated HANDICAP:PCT rungs for Turn-0 CRN GRPO")
+    ap.add_argument("--crn-hard-temp", type=float, default=0.75, help="Policy sampling temperature for Turn-0 CRN GRPO branches (default 0.75)")
+    ap.add_argument("--crn-hard-turns", type=int, default=220, help="Turn horizon for Turn-0 CRN GRPO episodes (default 220)")
 
     # Buffer, lag & workers
     ap.add_argument("--max-policy-lag", type=int, default=12)
