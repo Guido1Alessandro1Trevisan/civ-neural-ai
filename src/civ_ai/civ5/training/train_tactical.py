@@ -221,12 +221,36 @@ class TacticalPPOTrainer:
         self.device = device or torch.device("cpu")
         self.model.to(self.device)
 
-        actor_params = [
-            p for name, p in self.model.named_parameters() if not name.startswith("value_head.")
+        actor_decay = [
+            p for name, p in self.model.named_parameters()
+            if not name.startswith("value_head.") and p.ndim >= 2
         ]
-        critic_params = list(self.model.value_head.parameters())
-        self.opt_actor = torch.optim.AdamW(actor_params, lr=self.cfg.lr_actor, weight_decay=1e-2)
-        self.opt_critic = torch.optim.AdamW(critic_params, lr=self.cfg.lr_critic, weight_decay=1e-2)
+        actor_no_decay = [
+            p for name, p in self.model.named_parameters()
+            if not name.startswith("value_head.") and p.ndim < 2
+        ]
+        critic_decay = [
+            p for _, p in self.model.value_head.named_parameters()
+            if p.ndim >= 2
+        ]
+        critic_no_decay = [
+            p for _, p in self.model.value_head.named_parameters()
+            if p.ndim < 2
+        ]
+        self.opt_actor = torch.optim.AdamW(
+            [
+                {"params": actor_decay, "lr": self.cfg.lr_actor, "weight_decay": 1e-2},
+                {"params": actor_no_decay, "lr": self.cfg.lr_actor, "weight_decay": 0.0},
+            ],
+            lr=self.cfg.lr_actor,
+        )
+        self.opt_critic = torch.optim.AdamW(
+            [
+                {"params": critic_decay, "lr": self.cfg.lr_critic, "weight_decay": 1e-2},
+                {"params": critic_no_decay, "lr": self.cfg.lr_critic, "weight_decay": 0.0},
+            ],
+            lr=self.cfg.lr_critic,
+        )
 
     def update(
         self,
@@ -240,11 +264,13 @@ class TacticalPPOTrainer:
         batch = collate_ttr1_batch(records, self.device, rewards_override=rewards_override)
         n = len(records)
 
+        use_hl_scale = bool(getattr(self.model, "use_hl_gauss", False))
+        hl_scale = 3.0 if use_hl_scale else 1.0
         with torch.no_grad():
             _, _, init_values = self.model.forward_mixed(
                 batch["hook_ids"], batch["s"], batch["cands"], batch["base_scores"], batch["mask"]
             )
-            advantages = batch["rewards"] - init_values
+            advantages = batch["rewards"] - (init_values * hl_scale)
             if n > 1:
                 advantages = (advantages - advantages.mean()) / (advantages.std(unbiased=False) + 1e-6)
 
@@ -295,8 +321,10 @@ class TacticalPPOTrainer:
 
                 actor_loss = pi_loss - self.cfg.ent_coef * ent + self.cfg.kl_r3_coef * kl_r3
                 huber_beta = float(getattr(self.cfg, "critic_huber_beta", 1.0))
-                if getattr(self.model, "use_hl_gauss", False):
-                    vf_loss = self.model.value_loss(s_b, hook_b, rew_b, huber_beta=huber_beta)
+                if use_hl_scale:
+                    vf_loss = self.model.value_loss(
+                        s_b, hook_b, (rew_b / hl_scale).clamp(-2.0, 2.0), huber_beta=huber_beta
+                    )
                 else:
                     vf_loss = F.smooth_l1_loss(values, rew_b, beta=huber_beta)
 

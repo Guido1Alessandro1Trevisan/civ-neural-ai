@@ -1155,7 +1155,8 @@ def test_green_speedups_exact_parity() -> dict:
                 )
         beta_h_ref = model.beta.clamp(BETA_MIN, BETA_MAX)[hook_id].unsqueeze(-1)
         mb_ref = base_scores.masked_fill(~cand_mask, -1e9).max(dim=-1, keepdim=True).values
-        l_ref = ((base_scores - mb_ref) + beta_h_ref * delta_ref).masked_fill(~cand_mask, -1e9)
+        base_rel_ref = (base_scores - mb_ref).clamp(min=-3.5, max=0.0)
+        l_ref = (base_rel_ref + beta_h_ref * delta_ref).masked_fill(~cand_mask, -1e9)
         vw_ref, vs_ref = model.value_head(s, m.detach(), z, e_civ_ref.detach(), hook_id)
         ((l_ref * w_loss).mean() + 0.1 * (vw_ref.mean() + vs_ref.mean())).backward()
         ref_grads = {
@@ -1489,7 +1490,8 @@ def test_wave8_iq_gru_sparse_regime_cvar_and_minor_hl(tmp_dir: Path) -> dict:
         m_hl = cls(init_beta=1.0, use_hl_gauss=True)
         assert m_hl.value_head.use_hl_gauss and m_hl.value_head.use_pre_rmsnorm
         assert m_hl.value_head.hl_num_bins == 51 and m_hl.value_head.v_out.out_features == 51
-        assert m_hl.value_head.hl_range == (-20.0, 20.0)
+        exp_range = (-40.0, 40.0) if role_name == "BRNN" else (-20.0, 20.0)
+        assert m_hl.value_head.hl_range == exp_range
         # Copy actor weights via .cvnn roundtrip and verify bit-identical binary export
         p_leg = tmp_dir / f"{role_name.lower()}_leg.cvnn"
         p_hl = tmp_dir / f"{role_name.lower()}_hl.cvnn"
@@ -1498,7 +1500,7 @@ def test_wave8_iq_gru_sparse_regime_cvar_and_minor_hl(tmp_dir: Path) -> dict:
         assert exp_fn(m_hl, p_hl) == exp_bytes
         assert p_leg.read_bytes() == p_hl.read_bytes(), f"{role_name} HL-Gauss export drifted!"
 
-        # Extreme states must stay strictly bounded within hl_range (-20, +20)
+        # Extreme states must stay strictly bounded within hl_range
         s_ext = torch.randn(16, MINOR_D_S) * 100.0
         hid_m = torch.zeros(16, dtype=torch.long)
         base_m = torch.randn(16, MAX_CANDS)
@@ -1508,7 +1510,7 @@ def test_wave8_iq_gru_sparse_regime_cvar_and_minor_hl(tmp_dir: Path) -> dict:
         m_hl.zero_grad(set_to_none=True)
         _, v_hl, v_logits = m_hl(hid_m, s_ext, base_m, cands_m, cand_mask=mask_m, return_value_logits=True)
         assert v_logits.shape == (16, 51)
-        assert float(v_hl.abs().max().item()) <= 20.0 + 1e-5, f"{role_name} HL-Gauss value escaped range!"
+        assert float(v_hl.abs().max().item()) <= exp_range[1] + 1e-5, f"{role_name} HL-Gauss value escaped range!"
         cvar_m = m_hl.value_head.hl_cvar(v_logits, q=0.25)
         assert bool((cvar_m <= v_hl + 1e-6).all())
 

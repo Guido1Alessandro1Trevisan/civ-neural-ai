@@ -370,6 +370,7 @@ def compute_vts_baseline_scores(
     from civ_ai.civ5.training.dataset import (
         VTS_CORE_WEIGHTS,
         VTS_PROD_WEIGHT,
+        compute_vts_bankrupt_penalty,
         compute_vts_unhappy_penalty,
     )
 
@@ -426,30 +427,43 @@ def compute_vts_baseline_scores(
             vts_val += w_k * (share_k / uniform_alive - 1.0)
         if col_flags["has_happiness"]:
             vts_val -= compute_vts_unhappy_penalty(cur_rows[p]["happiness"])
-        if (
-            col_flags["has_gold"]
-            and col_flags["has_gpt"]
-            and cur_rows[p]["gold_raw"] <= 0.0
-            and cur_rows[p]["gpt_raw"] < 0.0
-        ):
-            vts_val -= 0.20
+        if col_flags["has_gold"] and col_flags["has_gpt"]:
+            vts_val -= compute_vts_bankrupt_penalty(
+                cur_rows[p]["gold_raw"],
+                cur_rows[p]["gpt_raw"],
+            )
         out[idx] = float(vts_val)
     return out
 
 
 def compute_vts_from_features(features: np.ndarray) -> np.ndarray:
-    """Reconstruct Wave 9A solvency-gated VTS directly from `[N, D_F]` adjudicator features."""
+    """Reconstruct Wave 9A solvency-gated VTS directly from `[N, D_F]` adjudicator features.
+
+    Synced with `dataset.py::_compute_vts_raw_from_maps`:
+      - Renormalizes weights over the 5 core metrics when `production` is absent / all-zero.
+      - Smooth happiness penalty strictly below -4 up to 0.20 at <= -14.
+      - Smooth bankruptcy penalty strictly below -3 GPT when gold <= 0 up to 0.20 at <= -23 GPT.
+    """
     feats = np.asarray(features, dtype=np.float32)
     alive = feats[:, FEATURE_INDEX["alive"]] > 0.5
     # Wave 9A Deity-Breaker VTS weights (zero Wonder points, zero culture distraction)
-    w_items = (
+    core_items = (
         ("share_science", 0.24),
         ("share_techs", 0.10),
-        ("share_production", 0.15),
         ("share_population", 0.15),
         ("share_cities", 0.18),
         ("share_military_might", 0.18),
     )
+    has_prod = bool(
+        np.any(alive)
+        and (
+            np.any(np.abs(feats[alive, FEATURE_INDEX["share_production"]]) > 1e-7)
+            or np.any(np.abs(feats[alive, FEATURE_INDEX["d30_share_production"]]) > 1e-7)
+            or np.any(np.abs(feats[alive, FEATURE_INDEX["d30_gain_share_production"]]) > 1e-7)
+            or np.any(np.abs(feats[alive, FEATURE_INDEX["prod_per_city_share"]]) > 1e-7)
+        )
+    )
+    w_items = core_items + ((("share_production", 0.15),) if has_prod else ())
     w_sum = sum(w for _, w in w_items)
     vts = np.zeros(feats.shape[0], dtype=np.float32)
     for fname, w in w_items:
@@ -458,7 +472,14 @@ def compute_vts_from_features(features: np.ndarray) -> np.ndarray:
     hap_est = 15.0 * np.arctanh(hap_tanh)
     unhappy_pen = 0.20 * np.clip((-4.0 - hap_est) / 10.0, 0.0, 1.0)
     vts -= unhappy_pen.astype(np.float32)
-    vts -= 0.20 * feats[:, FEATURE_INDEX["bankrupt_flag"]]
+    gpt_tanh = np.clip(feats[:, FEATURE_INDEX["gpt_tanh"]], -0.99999, 0.99999)
+    gpt_est = 50.0 * np.arctanh(gpt_tanh)
+    bankrupt_pen = (
+        0.20
+        * feats[:, FEATURE_INDEX["bankrupt_flag"]]
+        * np.clip((-gpt_est - 3.0) / 20.0, 0.0, 1.0)
+    )
+    vts -= bankrupt_pen.astype(np.float32)
     vts = np.where(alive, vts, -1.0).astype(np.float32)
     return vts
 
@@ -616,13 +637,19 @@ def extract_adjudicator_features(
         # Track per-pair cumulative warvalue_lost without turn-by-turn double counting
         pair_state: Dict[Tuple[int, int], Tuple[int, float, float]] = {}
         recent_turn_seen: Dict[int, set] = {i: set() for i in range(n)}
-        # Find nearest logged war turn <= t_cur for active war snapshot if exact t_cur missing
+        # Use nearest logged war turn <= t_cur (and nearest <= t_prev) instead of requiring exact t == t_cur
+        war_turns_sorted = sorted({item[0] for item in parsed_wars})
+        cur_war_le = [wt for wt in war_turns_sorted if wt <= t_cur]
+        t_war_cur = cur_war_le[-1] if cur_war_le else -1
+        prev_war_le = [wt for wt in war_turns_sorted if wt <= t_prev]
+        t_war_prev = prev_war_le[-1] if prev_war_le else -1
+
         for t, pa, pb, ws_a, ws_b, wvl_a, wvl_b in parsed_wars:
             ia = p_to_idx.get(pa)
             ib = p_to_idx.get(pb)
             is_major_war = (ia is not None) and (ib is not None)
 
-            if t == t_cur:
+            if t_war_cur >= 0 and t == t_war_cur:
                 if ia is not None:
                     active_wars_at_t[ia] += 1.0
                     ws_cur_sum[ia] += ws_a
@@ -636,7 +663,7 @@ def extract_adjudicator_features(
                     if is_major_war:
                         active_major_wars_at_t[ib] += 1.0
 
-            if t == t_prev:
+            if t_war_prev >= 0 and t == t_war_prev:
                 if ia is not None:
                     ws_prev_sum[ia] += ws_a
                     ws_prev_cnt[ia] += 1
@@ -1162,14 +1189,19 @@ def score_to_terminal_reward_np(
     alive_mask: Optional[np.ndarray] = None,
     low: float = -1.25,
     high: float = 1.35,
+    is_asymmetric: bool = False,
+    log_odds_temp: float = 4.5,
 ) -> np.ndarray:
-    """Map per-civ win probabilities to zero-sum terminal rewards strictly inside `[-1.25, +1.35]`.
+    """Map per-civ win probabilities to terminal rewards strictly inside `[-1.25, +1.35]`.
 
-    Matches `dataset.py::_center_and_bound` invariants:
-      - Zero-sum (`mean == 0.0`) across all seats.
-      - Strictly bounded inside `[low, high]` (`[-1.25, +1.35]`), zero HL-Gauss saturation.
-      - Strictly monotonic in `win_probs` among alive civs, with dead civs below alive civs.
-      - Permutation-equivariant across seats.
+    Modes:
+      - Symmetric (`is_asymmetric=False`, default): matches `dataset.py::_center_and_bound`:
+        zero-sum (`mean == 0.0`) across all seats, strictly inside `[low, high]`,
+        strictly monotonic in `win_probs` among alive civs, dead < alive, permutation-equivariant.
+      - Asymmetric hard games (`is_asymmetric=True`): uses temperature-softened log-odds
+        relative to `1 / n_alive` mapped smoothly into `(-0.95, +1.20)` + `+0.15` leader bonus
+        so struggling civs (`p in [0.0001, 0.01]`) retain crisp gradients, with dead civs at
+        `-1.10` strictly below every alive finish.
     """
     p = np.asarray(win_probs, dtype=np.float64).reshape(-1)
     n = p.size
@@ -1197,6 +1229,34 @@ def score_to_terminal_reward_np(
     else:
         p_alive = np.where(alive, 1.0 / float(n_alive), 0.0)
 
+    uniform_alive = 1.0 / float(n_alive)
+
+    if is_asymmetric:
+        # Temperature-softened log-odds for asymmetric hard games: preserves crisp gradients
+        # even for struggling civs with p in [0.0001, 0.01] while keeping dead < -0.95 < alive.
+        out = np.full(n, max(float(low), -1.10), dtype=np.float64)
+        if n_alive == 1:
+            out[alive] = min(float(high), 1.20)
+            return out.astype(np.float32)
+
+        temp_s = max(float(log_odds_temp), 1e-3)
+        u_clip = min(max(uniform_alive, 1e-6), 1.0 - 1e-6)
+        logit_u = math.log(u_clip / (1.0 - u_clip))
+        p_max_alive = float(np.max(p_alive[alive]))
+        leaders = alive & (p_alive >= p_max_alive - 1e-9)
+        has_unique_leader = (int(np.sum(leaders)) == 1) and (p_max_alive > uniform_alive + 1e-6)
+
+        for i in range(n):
+            if not alive[i]:
+                continue
+            p_clip = min(max(float(p_alive[i]), 1e-6), 1.0 - 1e-6)
+            delta_lo = math.log(p_clip / (1.0 - p_clip)) - logit_u
+            scaled = delta_lo / temp_s
+            base = (1.20 * math.tanh(scaled)) if scaled >= 0.0 else (0.95 * math.tanh(scaled))
+            l_bonus = 0.15 if (has_unique_leader and bool(leaders[i])) else 0.0
+            out[i] = max(-0.95, min(float(high), base + l_bonus))
+        return out.astype(np.float32)
+
     # Global rank across all seats: (alive_flag, win_prob) with tie averaging
     keys = [(1 if bool(alive[i]) else 0, float(p_alive[i]) if alive[i] else -1.0) for i in range(n)]
     order = sorted(range(n), key=lambda idx: keys[idx])
@@ -1212,7 +1272,6 @@ def score_to_terminal_reward_np(
             r_rank[order[j]] = rk
         pos = end
 
-    uniform_alive = 1.0 / float(n_alive)
     denom_rel = max(1.0 - uniform_alive, 1e-6)
     raw = np.empty(n, dtype=np.float64)
     for i in range(n):
@@ -1658,6 +1717,7 @@ class AdjudicatorTrainResult:
     weights_np: AdjudicatorWeightsNP
     train_size: int
     val_size: int
+    test_size: int = 0
 
     def to_numpy_weights(self) -> AdjudicatorWeightsNP:
         return self.weights_np
@@ -1694,8 +1754,9 @@ def _compute_feature_stats(x_train: np.ndarray, mask_train: np.ndarray) -> Tuple
 
 def train_adjudicator(
     samples: Sequence[Union[AdjudicatorSample, Mapping[str, Any]]],
-    val_frac: float = 0.2,
+    val_frac: float = 0.15,
     *,
+    test_frac: float = 0.15,
     hidden_dim: int = DEFAULT_HIDDEN_DIM,
     psi_dim: int = DEFAULT_PSI_DIM,
     epochs: int = 80,
@@ -1709,9 +1770,12 @@ def train_adjudicator(
 ) -> AdjudicatorTrainResult:
     """Train DeepSets + L2 Multinomial Ridge adjudicators and enforce the strict VTS promotion gate.
 
-    Strict Promotion Gate:
-      `promoted = (Brier(V_true) < Brier(VTS)) and (AUC(V_true) > AUC(VTS))`
-      evaluated on held-out validation games after validation temperature scaling.
+    Uses a strict 3-way disjoint `train / val_cal / test` split:
+      - `train`: feature standardization stats + model fitting (Ridge & DeepSets).
+      - `val_cal`: Ridge L2 grid selection, DeepSets early stopping, post-hoc temperature
+        calibration (VTS, Ridge, DeepSets), and candidate selection (`deepsets` vs `ridge`).
+      - `test`: untouched held-out split used exclusively for final reported metrics and the
+        strict promotion gate (`Brier(V_true) < Brier(VTS)` and `AUC(V_true) > AUC(VTS)`).
     """
     if not _HAS_TORCH:
         raise ImportError("PyTorch is required for train_adjudicator()")
@@ -1740,26 +1804,34 @@ def train_adjudicator(
 
     rng = np.random.default_rng(int(seed))
     perm = rng.permutation(n_total)
-    n_val = max(1, min(n_total - 2, int(round(n_total * float(val_frac)))))
-    val_idx = perm[:n_val]
-    train_idx = perm[n_val:]
+    n_test = max(1, min(n_total - 3, int(round(n_total * float(test_frac)))))
+    n_val = max(1, min(n_total - n_test - 2, int(round(n_total * float(val_frac)))))
+    test_idx = perm[:n_test]
+    val_idx = perm[n_test : n_test + n_val]
+    train_idx = perm[n_test + n_val :]
 
     X_tr, M_tr, Y_tr = X_all[train_idx], M_all[train_idx], Y_all[train_idx]
     X_va, M_va, Y_va, VTS_va = X_all[val_idx], M_all[val_idx], Y_all[val_idx], VTS_all[val_idx]
+    X_te, M_te, Y_te, VTS_te = X_all[test_idx], M_all[test_idx], Y_all[test_idx], VTS_all[test_idx]
 
     f_mean, f_std = _compute_feature_stats(X_tr, M_tr)
     X_tr_norm = _standardize_features_np(X_tr, M_tr, f_mean, f_std)
     X_va_norm = _standardize_features_np(X_va, M_va, f_mean, f_std)
+    X_te_norm = _standardize_features_np(X_te, M_te, f_mean, f_std)
 
-    # 1. Baseline VTS held-out evaluation (with validation temperature calibration for fair comparison)
+    # 1. Baseline VTS: calibrate temperature on val_cal, evaluate strictly on untouched test split
     vts_logits_va = np.where(M_va, VTS_va.astype(np.float64), -np.inf)
     t_vts = fit_temperature_np(vts_logits_va, Y_va, M_va)
-    vts_probs_va = _masked_softmax_np(vts_logits_va, M_va, temperature=t_vts)
-    vts_metrics = evaluate_win_probs_np(vts_probs_va, Y_va, M_va, temperature=t_vts)
+    vts_val_metrics = evaluate_win_probs_np(
+        _masked_softmax_np(vts_logits_va, M_va, temperature=t_vts), Y_va, M_va, temperature=t_vts
+    )
+    vts_logits_te = np.where(M_te, VTS_te.astype(np.float64), -np.inf)
+    vts_probs_te = _masked_softmax_np(vts_logits_te, M_te, temperature=t_vts)
+    vts_metrics = evaluate_win_probs_np(vts_probs_te, Y_te, M_te, temperature=t_vts)
 
-    # 2. L2 Multinomial Ridge baseline (select best L2 over grid by validation NLL)
+    # 2. L2 Multinomial Ridge baseline: select best L2 + temperature on val_cal, evaluate on test
     best_ridge: Optional[TrueValueRidge] = None
-    best_ridge_metrics: Optional[AdjudicatorMetrics] = None
+    best_ridge_val_metrics: Optional[AdjudicatorMetrics] = None
     for l2_val in ridge_l2_grid:
         rg = TrueValueRidge(
             d_in=d_in,
@@ -1773,14 +1845,17 @@ def train_adjudicator(
         t_rg = fit_temperature_np(rg_logits_va, Y_va, M_va)
         rg.temperature = t_rg
         rg_probs_va = _masked_softmax_np(rg_logits_va, M_va, temperature=t_rg)
-        rg_metrics = evaluate_win_probs_np(rg_probs_va, Y_va, M_va, temperature=t_rg)
-        if best_ridge_metrics is None or rg_metrics.nll < best_ridge_metrics.nll:
+        rg_va_metrics = evaluate_win_probs_np(rg_probs_va, Y_va, M_va, temperature=t_rg)
+        if best_ridge_val_metrics is None or rg_va_metrics.nll < best_ridge_val_metrics.nll:
             best_ridge = rg
-            best_ridge_metrics = rg_metrics
+            best_ridge_val_metrics = rg_va_metrics
 
-    assert best_ridge is not None and best_ridge_metrics is not None
+    assert best_ridge is not None and best_ridge_val_metrics is not None
+    rg_logits_te = best_ridge.predict_logits(X_te, alive_mask=M_te)
+    rg_probs_te = _masked_softmax_np(rg_logits_te, M_te, temperature=best_ridge.temperature)
+    best_ridge_metrics = evaluate_win_probs_np(rg_probs_te, Y_te, M_te, temperature=best_ridge.temperature)
 
-    # 3. Permutation-Equivariant DeepSets (PyTorch)
+    # 3. Permutation-Equivariant DeepSets (PyTorch): early-stop & calibrate on val_cal, evaluate on test
     torch.manual_seed(int(seed))
     dev = torch.device(device if device is not None else "cpu")
     ds_model = TrueValueDeepSets(
@@ -1802,6 +1877,8 @@ def train_adjudicator(
     x_va_t = torch.from_numpy(X_va_norm).to(dev)
     m_va_t = torch.from_numpy(M_va).to(dev)
     y_va_t = torch.from_numpy(Y_va).to(dev)
+    x_te_t = torch.from_numpy(X_te_norm).to(dev)
+    m_te_t = torch.from_numpy(M_te).to(dev)
 
     best_val_loss = float("inf")
     best_state: Optional[Dict[str, "torch.Tensor"]] = None
@@ -1841,43 +1918,41 @@ def train_adjudicator(
 
     with torch.no_grad():
         ds_logits_va = ds_model(x_va_t, alive_mask=m_va_t, already_normalized=True).cpu().numpy()
+        ds_logits_te = ds_model(x_te_t, alive_mask=m_te_t, already_normalized=True).cpu().numpy()
     t_ds = fit_temperature_np(ds_logits_va, Y_va, M_va)
     ds_model.temperature = t_ds
-    ds_probs_va = _masked_softmax_np(ds_logits_va, M_va, temperature=t_ds)
-    ds_metrics = evaluate_win_probs_np(ds_probs_va, Y_va, M_va, temperature=t_ds)
+    ds_val_metrics = evaluate_win_probs_np(
+        _masked_softmax_np(ds_logits_va, M_va, temperature=t_ds), Y_va, M_va, temperature=t_ds
+    )
+    ds_probs_te = _masked_softmax_np(ds_logits_te, M_te, temperature=t_ds)
+    ds_metrics = evaluate_win_probs_np(ds_probs_te, Y_te, M_te, temperature=t_ds)
 
-    # 4. Strict Promotion Gate: Brier(V_true) < Brier(VTS) AND AUC(V_true) > AUC(VTS)
+    # 4. Candidate choice on val_cal (zero test-set selection bias), strict promotion gate on untouched test!
+    ds_val_passes = (ds_val_metrics.brier < vts_val_metrics.brier) and (ds_val_metrics.auc > vts_val_metrics.auc)
+    rg_val_passes = (
+        (best_ridge_val_metrics.brier < vts_val_metrics.brier)
+        and (best_ridge_val_metrics.auc > vts_val_metrics.auc)
+    )
+
+    if ds_val_passes and rg_val_passes:
+        selected_type = "deepsets" if (ds_val_metrics.brier <= best_ridge_val_metrics.brier + 1e-4) else "ridge"
+    elif ds_val_passes:
+        selected_type = "deepsets"
+    elif rg_val_passes:
+        selected_type = "ridge"
+    else:
+        selected_type = "deepsets" if (ds_val_metrics.brier <= best_ridge_val_metrics.brier) else "ridge"
+
+    selected_metrics = ds_metrics if selected_type == "deepsets" else best_ridge_metrics
+
     ds_passes = (ds_metrics.brier < vts_metrics.brier) and (ds_metrics.auc > vts_metrics.auc)
     rg_passes = (best_ridge_metrics.brier < vts_metrics.brier) and (best_ridge_metrics.auc > vts_metrics.auc)
-
-    if ds_passes and rg_passes:
-        # Select better Brier between DeepSets and Ridge (slight tie-break to DeepSets)
-        if ds_metrics.brier <= best_ridge_metrics.brier + 1e-4:
-            selected_type = "deepsets"
-            selected_metrics = ds_metrics
-        else:
-            selected_type = "ridge"
-            selected_metrics = best_ridge_metrics
-    elif ds_passes:
-        selected_type = "deepsets"
-        selected_metrics = ds_metrics
-    elif rg_passes:
-        selected_type = "ridge"
-        selected_metrics = best_ridge_metrics
-    else:
-        # Neither beat VTS on both metrics: keep lowest-Brier model, mark promoted=False
-        if ds_metrics.brier <= best_ridge_metrics.brier:
-            selected_type = "deepsets"
-            selected_metrics = ds_metrics
-        else:
-            selected_type = "ridge"
-            selected_metrics = best_ridge_metrics
-
     promoted = bool((selected_metrics.brier < vts_metrics.brier) and (selected_metrics.auc > vts_metrics.auc))
 
     meta = {
         "train_size": int(len(train_idx)),
         "val_size": int(len(val_idx)),
+        "test_size": int(len(test_idx)),
         "selected_model_type": selected_type,
         "promoted": promoted,
         "deepsets": {
@@ -1928,6 +2003,7 @@ def train_adjudicator(
         weights_np=selected_weights_np,
         train_size=int(len(train_idx)),
         val_size=int(len(val_idx)),
+        test_size=int(len(test_idx)),
     )
 
 

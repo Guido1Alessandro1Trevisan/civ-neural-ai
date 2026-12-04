@@ -384,7 +384,7 @@ def _ssh_cmd(host: str, ssh_user: str, ssh_key: Optional[str]) -> List[str]:
 
 
 def _scp_cmd(ssh_key: Optional[str]) -> List[str]:
-    cmd = ["scp", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=15", "-o", "BatchMode=yes"]
+    cmd = ["scp", "-O", "-o", "IPQoS=none", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=15", "-o", "BatchMode=yes"]
     if ssh_key:
         cmd += ["-i", ssh_key]
     return cmd

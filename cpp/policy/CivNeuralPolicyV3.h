@@ -990,6 +990,68 @@ public:
     void SetMask(long long mask) { m_mask = mask; }
     void SetSeedBase(uint64_t seed) { m_seedBase = seed; m_counter.store(0, std::memory_order_relaxed); }
 
+    struct PlanStateBlob {
+        char     magic[4];                       // "NNST"
+        uint32_t version;                        // 1
+        uint32_t max_players;                    // NN_MAX_PLAYERS (64)
+        uint32_t d_m;                            // D_M (32)
+        int32_t  last_plan_turn[NN_MAX_PLAYERS]; // m_lastPlanTurn
+        float    plan[NN_MAX_PLAYERS][D_M];      // m_plan
+    };
+    static_assert(sizeof(PlanStateBlob) == 16 + NN_MAX_PLAYERS * 4 + NN_MAX_PLAYERS * D_M * 4,
+                  "PlanStateBlob must be tightly packed");
+
+    void SavePlanState(PlanStateBlob& out) const {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        out.magic[0] = 'N';
+        out.magic[1] = 'N';
+        out.magic[2] = 'S';
+        out.magic[3] = 'T';
+        out.version = 1u;
+        out.max_players = static_cast<uint32_t>(NN_MAX_PLAYERS);
+        out.d_m = static_cast<uint32_t>(D_M);
+        for (int i = 0; i < NN_MAX_PLAYERS; ++i) {
+            out.last_plan_turn[i] = static_cast<int32_t>(m_lastPlanTurn[i]);
+        }
+        std::memcpy(out.plan, m_plan, sizeof(m_plan));
+    }
+
+    bool LoadPlanState(const PlanStateBlob& in) {
+        if (in.magic[0] != 'N' || in.magic[1] != 'N' || in.magic[2] != 'S' || in.magic[3] != 'T') return false;
+        if (in.version != 1u
+            || in.max_players != static_cast<uint32_t>(NN_MAX_PLAYERS)
+            || in.d_m != static_cast<uint32_t>(D_M)) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(m_mutex);
+        for (int i = 0; i < NN_MAX_PLAYERS; ++i) {
+            m_lastPlanTurn[i] = static_cast<int>(in.last_plan_turn[i]);
+            for (int j = 0; j < D_M; ++j) {
+                const float v = in.plan[i][j];
+                m_plan[i][j] = std::isfinite(v) ? v : 0.0f;
+            }
+        }
+        InvalidateStateCacheLocked();
+        return true;
+    }
+
+    static size_t PlanStateBytes() { return sizeof(PlanStateBlob); }
+
+    bool SavePlanStateBytes(void* dst, size_t dst_bytes) const {
+        if (!dst || dst_bytes < sizeof(PlanStateBlob)) return false;
+        PlanStateBlob blob;
+        SavePlanState(blob);
+        std::memcpy(dst, &blob, sizeof(PlanStateBlob));
+        return true;
+    }
+
+    bool LoadPlanStateBytes(const void* src, size_t src_bytes) {
+        if (!src || src_bytes < sizeof(PlanStateBlob)) return false;
+        PlanStateBlob blob;
+        std::memcpy(&blob, src, sizeof(PlanStateBlob));
+        return LoadPlanState(blob);
+    }
+
     bool OpenLogFile(const char* path) {
         std::lock_guard<std::mutex> lk(m_mutex);
         if (m_logFile) {
@@ -1174,7 +1236,8 @@ public:
         if (num_cands <= 0) return;
         if (num_cands > MAX_CANDS) num_cands = MAX_CANDS;
 
-        // 1. Base scores: base_i = log(max(raw_weight_i, 1.0)) - max_j(...)
+        // 1. Base scores: base_i = ClampF(log(max(raw_weight_i, 1.0)) - max_j(...), -3.5, 0.0)
+        //    Prevents VP +5000..+10000 operation-unit and +1500..+2000 Wonder spikes from swamping NN logits.
         float max_base = -1e30f;
         for (int i = 0; i < num_cands; ++i) {
             float rw = raw_weights[i];
@@ -1184,7 +1247,7 @@ public:
             if (b > max_base) max_base = b;
         }
         for (int i = 0; i < num_cands; ++i) {
-            out_base_scores[i] -= max_base;
+            out_base_scores[i] = ClampF(out_base_scores[i] - max_base, -3.5f, 0.0f);
         }
 
         const int h = (hook_id < NUM_HOOKS) ? static_cast<int>(hook_id) : 0;
@@ -2473,10 +2536,10 @@ inline void ExtractEmpireStateV2Impl(CvPlayer* pPlayer, float s[D_S], CvCity* pC
         if (eOther == pPlayer->GetID()) continue;
         if (oScore > score) ++myRank;
 
-        if (kMyTeam.isHasMet(kOther.getTeam())) {
-            const int oTechs = GET_TEAM(kOther.getTeam()).GetTeamTechs()->GetNumTechsKnown();
-            if (oTechs > maxMetEnemyTechs) maxMetEnemyTechs = oTechs;
-        }
+        // Strict fog-of-war fairness: never peek unmet civ tech, proximity, military might, or border threat.
+        if (!kMyTeam.isHasMet(kOther.getTeam())) continue;
+        const int oTechs = GET_TEAM(kOther.getTeam()).GetTeamTechs()->GetNumTechsKnown();
+        if (oTechs > maxMetEnemyTechs) maxMetEnemyTechs = oTechs;
 
         const int prox = static_cast<int>(pPlayer->GetProximityToPlayer(eOther));
         const float oMil = static_cast<float>(std::max(1, kOther.GetMilitaryMight()));

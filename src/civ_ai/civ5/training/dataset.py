@@ -313,6 +313,8 @@ class GameOutcomeTableV2:
     terminal_vts_raw: Dict[int, float] = field(default_factory=dict)
     vts_valid: bool = False
     vts_leader: int = -1
+    last_alive_turn: Dict[int, int] = field(default_factory=dict)
+    alive_by_turn: Dict[int, Dict[int, bool]] = field(default_factory=dict)
 
 
 @contextlib.contextmanager
@@ -354,6 +356,13 @@ VTS_PROD_WEIGHT: float = 0.15
 def compute_vts_unhappy_penalty(happiness: float) -> float:
     """Smooth happiness penalty ONLY below -4 (brief -1..-3 dips when settling cities 3-4 are never punished)."""
     return float(0.20 * min(1.0, max(0.0, (-4.0 - float(happiness)) / 10.0)))
+
+
+def compute_vts_bankrupt_penalty(gold: float, gpt: float) -> float:
+    """Smooth bankruptcy penalty strictly below -3 GPT when gold <= 0 (0.0 at >= -3 GPT, up to 0.20 at <= -23 GPT)."""
+    if float(gold) > 0.0:
+        return 0.0
+    return float(0.20 * min(1.0, max(0.0, (-float(gpt) - 3.0) / 20.0)))
 
 
 def _compute_vts_raw_from_maps(
@@ -406,16 +415,15 @@ def _compute_vts_raw_from_maps(
                 s_k = share_k / uniform_alive - 1.0
                 vts_val += w_k * s_k
             # Smooth solvency gate: brief -1..-3 happiness dips when settling cities 3-4 are never punished;
-            # smooth ramp strictly below -4 up to -0.20 at <= -14.
+            # smooth ramp strictly below -4 up to -0.20 at <= -14;
+            # smooth bankruptcy ramp strictly below -3 GPT when gold <= 0 up to -0.20 at <= -23 GPT.
             if has_happiness_col:
                 vts_val -= compute_vts_unhappy_penalty(float(final_rows[p].get("happiness", 0.0)))
-            if (
-                has_gold_col
-                and has_gpt_col
-                and float(final_rows[p].get("gold_raw", 0.0)) <= 0.0
-                and float(final_rows[p].get("gpt_raw", 0.0)) < 0.0
-            ):
-                vts_val -= 0.20
+            if has_gold_col and has_gpt_col:
+                vts_val -= compute_vts_bankrupt_penalty(
+                    float(final_rows[p].get("gold_raw", 0.0)),
+                    float(final_rows[p].get("gpt_raw", 0.0)),
+                )
             terminal_vts_raw[p] = float(vts_val)
 
     vts_leader = max(alive_players, key=lambda p: terminal_vts_raw[p])
@@ -825,6 +833,8 @@ def parse_game_outcomes_v2(
     city_loss_potentials: Dict[int, Dict[int, float]] = {p: {} for p in players}
     gpt_centered: Dict[int, Dict[int, float]] = {p: {} for p in players}
     econ_share: Dict[int, Dict[int, float]] = {p: {} for p in players}
+    alive_by_turn: Dict[int, Dict[int, bool]] = {p: {} for p in players}
+    last_alive_turn: Dict[int, int] = {p: 0 for p in players}
     peak_cities: Dict[int, float] = {p: 0.0 for p in players}
     cap_ptr: Dict[int, int] = {p: 0 for p in players}
     loss_ptr: Dict[int, int] = {p: 0 for p in players}
@@ -836,15 +846,29 @@ def parse_game_outcomes_v2(
             return 0.0
         return float((vals[p] / tot - uniform) / max(uniform, 1e-6))
 
-    def _zero_sum_share(vals: Dict[int, float], p: int) -> float:
-        tot = sum(vals.values())
+    def _zero_sum_share(
+        vals: Dict[int, float],
+        p: int,
+        alive_map: Dict[int, bool],
+        n_alive_t: int,
+    ) -> float:
+        if (not alive_map.get(p, False)) or n_alive_t <= 0:
+            return 0.0
+        tot = sum(vals[q] for q in players if alive_map.get(q, False))
         if tot <= 1e-6:
             return 0.0
-        return float(vals[p] / tot - uniform)
+        return float(vals[p] / tot - (1.0 / float(n_alive_t)))
 
     for t in sorted_turns:
         t_rows = by_turn[t]
+        alive_at_t: Dict[int, bool] = {
+            p: (p in t_rows and t_rows[p].get("alive", 1.0) > 0.5) for p in players
+        }
+        n_alive_t = sum(1 for v in alive_at_t.values() if v)
         for p in players:
+            alive_by_turn[p][t] = alive_at_t[p]
+            if alive_at_t[p]:
+                last_alive_turn[p] = int(t)
             for ptr_map, ev_map in (
                 (cap_ptr, captures_by_player),
                 (loss_ptr, losses_by_player),
@@ -987,10 +1011,10 @@ def parse_game_outcomes_v2(
             potentials[p][t] = np.clip(phi, -2.0, 2.0)
             gpt_centered[p][t] = _centered_share(gpt_map, p)
             econ_share[p][t] = float(
-                0.35 * _zero_sum_share(sci_map, p)
-                + 0.20 * _zero_sum_share(pop_map, p)
-                + 0.25 * _zero_sum_share(prod_or_cities_map, p)
-                + 0.20 * _zero_sum_share(mil_map, p)
+                0.35 * _zero_sum_share(sci_map, p, alive_at_t, n_alive_t)
+                + 0.20 * _zero_sum_share(pop_map, p, alive_at_t, n_alive_t)
+                + 0.25 * _zero_sum_share(prod_or_cities_map, p, alive_at_t, n_alive_t)
+                + 0.20 * _zero_sum_share(mil_map, p, alive_at_t, n_alive_t)
             )
             # Net city preservation & capture potential:
             # use net city loss max(0, peak_cities - cur_cities) so recapturing a flipped
@@ -1032,6 +1056,8 @@ def parse_game_outcomes_v2(
         terminal_vts_raw=terminal_vts_raw,
         vts_valid=vts_valid,
         vts_leader=vts_leader,
+        last_alive_turn=last_alive_turn,
+        alive_by_turn=alive_by_turn,
     )
 
 
@@ -1060,6 +1086,71 @@ def _nearest_turn_value(
     return float(val_map.get(best_t, 0.0))
 
 
+def _soft_clamp_alive_asym(vts_raw: float) -> float:
+    """C^1 smooth monotone map of `terminal_vts_raw` into `(-0.95, +1.20)` for alive asymmetric civs.
+
+    Linear (slope 1.0) across `[-0.60, +0.85]` with smooth `0.35`-width `tanh` knees so:
+      - Alive finishes stay strictly above eliminated civs (`[-1.20, -1.05]`), even at `vts_raw <= -1.40`.
+      - Struggling Immortal/Deity civs with `vts_raw <= -1.0` keep nonzero gradient (no flat `-1.0` cliff).
+      - Adding `leader_bonus = +0.15` stays strictly `<= +1.35` (zero HL-Gauss saturation).
+    """
+    x = float(vts_raw)
+    if x < -0.60:
+        return float(-0.60 - 0.35 * math.tanh((-0.60 - x) / 0.35))
+    if x > 0.85:
+        return float(0.85 + 0.35 * math.tanh((x - 0.85) / 0.35))
+    return x
+
+
+def compute_effective_terminal_r_win(
+    outcomes: GameOutcomeTableV2,
+    is_asymmetric: bool = False,
+    use_vts_terminal: bool = True,
+) -> Dict[int, float]:
+    """Single-source-of-truth terminal `r_win` map shared by Major and all specialist brains.
+
+    When `is_asymmetric=True` (`hard_scenario`, `boss_raid`):
+      - Eliminated civs (`not alive_at_end[pid]`) short-circuit BEFORE any other math to a
+        strictly survival-monotone death penalty:
+          `-1.20 + 0.15 * (t_death / max(1, max_turn))` in `[-1.20, -1.05]`,
+        strictly below EVERY alive finish.
+      - Alive civs on turn-limit games receive smooth continuous VTS in `(-0.95, +1.20)`
+        (zero anti-early-macro `-e_ref` catchup penalty, nonzero gradient for `vts_raw <= -1.0`)
+        plus `leader_bonus = +0.15` when `pid == vts_leader` (bounded inside `[-0.95, +1.35]`).
+    """
+    max_turn_denom = max(1, int(outcomes.max_turn))
+    eff: Dict[int, float] = {}
+    for pid in outcomes.players:
+        if outcomes.true_victory:
+            term_w = float(outcomes.terminal_r_win.get(pid, 0.0))
+        elif use_vts_terminal and outcomes.vts_valid and outcomes.terminal_r_win_vts:
+            term_w = float(outcomes.terminal_r_win_vts.get(pid, outcomes.terminal_r_win.get(pid, 0.0)))
+        elif (not use_vts_terminal) and outcomes.terminal_r_win_score:
+            term_w = float(outcomes.terminal_r_win_score.get(pid, outcomes.terminal_r_win.get(pid, 0.0)))
+        else:
+            term_w = float(outcomes.terminal_r_win.get(pid, 0.0))
+
+        is_alive = outcomes.alive_at_end.get(pid, True) if outcomes.alive_at_end else True
+        if is_asymmetric and (not is_alive):
+            # P0-1: Strictly survival-monotone death penalty in [-1.20, -1.05], strictly below alive!
+            t_death = max(0, min(max_turn_denom, int(outcomes.last_alive_turn.get(pid, 0))))
+            term_w = float(-1.20 + 0.15 * (float(t_death) / float(max_turn_denom)))
+        elif is_asymmetric and (not outcomes.true_victory):
+            # P0-2 & P1-4: Smooth continuous alive reward strictly in [-0.95, +1.20] + leader_bonus (+0.15)
+            if use_vts_terminal and outcomes.vts_valid and outcomes.terminal_vts_raw:
+                vts_raw = float(outcomes.terminal_vts_raw.get(pid, 0.0))
+                base_asym = _soft_clamp_alive_asym(vts_raw)
+                leader_bonus = 0.15 if (outcomes.vts_leader >= 0 and pid == outcomes.vts_leader) else 0.0
+                term_w = float(max(-0.95, min(1.35, base_asym + leader_bonus)))
+            else:
+                base_asym = _soft_clamp_alive_asym(term_w)
+                leader_bonus = 0.15 if (outcomes.winner_player >= 0 and pid == outcomes.winner_player) else 0.0
+                term_w = float(max(-0.95, min(1.35, base_asym + leader_bonus)))
+
+        eff[int(pid)] = float(term_w)
+    return eff
+
+
 def compute_decomposed_returns_v2(
     traj: TrajBatchV2,
     outcomes: GameOutcomeTableV2,
@@ -1077,9 +1168,10 @@ def compute_decomposed_returns_v2(
       - On turn-limit truncated games (`not outcomes.true_victory`), uses the Compounding
         Victory-Trajectory Score (`VTS`) terminal reward when `use_vts_terminal=True` and
         `outcomes.vts_valid` (falling back cleanly to raw `score` if any column is missing/zero).
-      - On asymmetric games (`is_asymmetric=True`, e.g. `hard_scenario`/`boss_raid`) that
-        terminate by turn limit, blends KataGo Handicap Catch-Up Velocity:
-        `terminal_r_win = 0.65 * terminal_r_vts + 0.35 * catchup`.
+      - On asymmetric games (`is_asymmetric=True`, e.g. `hard_scenario`/`boss_raid`), delegates to
+        `compute_effective_terminal_r_win` (survival-monotone death penalty in `[-1.20, -1.05]`
+        discounted relative to `last_alive_turn`, smooth continuous alive VTS in `(-0.95, +1.20)`
+        without `-e_ref` catchup penalty, plus `+0.15` leader bonus).
       - `r_shape` uses clean non-flipping critic-predictable style return:
         `G_s(t) = 0.70 * (gamma_s ** (T - t)) * Phi(p, T) + 0.30 * Phi_bar(p, t->T)` (`gamma_s = 0.992`),
         where `Phi_bar(p, t->T)` is the exact `gamma_s`-discounted moving average of `Phi(p, u)` over `u = t..T`.
@@ -1260,7 +1352,14 @@ def compute_decomposed_returns_v2(
             loss_v = float(loss_map.get(t_key, 0.0))
             atten = 1.0 - 0.35 * max(0.0, min(1.0, float(z_agg)))
             val = cap_v - atten * loss_v
-            if t_key == max_turn and outcomes.alive_at_end and not outcomes.alive_at_end.get(pid, True):
+            p_alive_map = outcomes.alive_by_turn.get(pid)
+            if p_alive_map and t_key in p_alive_map:
+                is_alive_t = bool(p_alive_map[t_key])
+            elif t_key == max_turn and outcomes.alive_at_end:
+                is_alive_t = bool(outcomes.alive_at_end.get(pid, True))
+            else:
+                is_alive_t = True
+            if not is_alive_t:
                 val = min(val, -0.75)
             return float(max(-1.0, min(0.5, val)))
         c_map = outcomes.city_potentials.get(pid)
@@ -1336,39 +1435,31 @@ def compute_decomposed_returns_v2(
     disc_s_all = np.power(gs, dt_all, dtype=np.float64)
     grid_turns_arr = np.asarray(grid_turns, dtype=np.int64)
 
-    t_ref_asym = min(70, max(1, int(max_turn) // 3))
+    eff_term_r_win = compute_effective_terminal_r_win(
+        outcomes,
+        is_asymmetric=is_asymmetric,
+        use_vts_terminal=use_vts_terminal,
+    )
 
     for pid, p_idx in p_indices_map.items():
-        if outcomes.true_victory:
-            term_w = float(outcomes.terminal_r_win.get(pid, 0.0))
-        elif use_vts_terminal and outcomes.vts_valid and outcomes.terminal_r_win_vts:
-            term_w = float(outcomes.terminal_r_win_vts.get(pid, outcomes.terminal_r_win.get(pid, 0.0)))
-        elif (not use_vts_terminal) and outcomes.terminal_r_win_score:
-            term_w = float(outcomes.terminal_r_win_score.get(pid, outcomes.terminal_r_win.get(pid, 0.0)))
+        term_w = float(eff_term_r_win.get(pid, outcomes.terminal_r_win.get(pid, 0.0)))
+
+        # P0-1: Eliminated players discount relative to their OWN t_death = last_alive_turn,
+        # NOT max_turn, so dying at T40 never gets ghost-turn discounted!
+        is_dead_p = bool(outcomes.alive_at_end) and (not outcomes.alive_at_end.get(pid, True))
+        if is_dead_p:
+            if outcomes.last_alive_turn and pid in outcomes.last_alive_turn:
+                t_death_p = int(outcomes.last_alive_turn[pid])
+            elif p_idx.size > 0:
+                t_death_p = int(turns_i64[p_idx].max())
+            else:
+                t_death_p = 0
+            dt_p = np.maximum(0, t_death_p - turns_i64[p_idx])
+            disc_w_p = np.power(gw, dt_p, dtype=np.float64)
         else:
-            term_w = float(outcomes.terminal_r_win.get(pid, 0.0))
+            disc_w_p = disc_w_all[p_idx]
 
-        if is_asymmetric and (not outcomes.true_victory):
-            # Wave 9A: drop flat 6th-place r_rank_vts on asymmetric games — put full terminal
-            # weight on continuous VTS share + military-inclusive catch-up velocity so moving
-            # from 2c Wonder -> 4c + 15 Archers ALWAYS gives a clean positive gradient!
-            if use_vts_terminal and outcomes.vts_valid and outcomes.terminal_vts_raw:
-                if outcomes.alive_at_end and not outcomes.alive_at_end.get(pid, True):
-                    base_asym = -1.0
-                else:
-                    base_asym = float(max(-1.0, min(1.5, outcomes.terminal_vts_raw.get(pid, 0.0))))
-            else:
-                base_asym = term_w
-            e_map = outcomes.econ_share.get(pid)
-            if e_map and sorted_turns:
-                e_T = _nearest_turn_value(e_map, sorted_turns, int(max_turn))
-                e_ref = _nearest_turn_value(e_map, sorted_turns, t_ref_asym)
-                catchup = float(np.clip((e_T - e_ref) / 0.15, -1.0, 1.0))
-                term_w = float(max(-1.25, min(1.35, 0.65 * base_asym + 0.35 * catchup)))
-            else:
-                term_w = float(max(-1.25, min(1.35, base_asym)))
-
-        rw_p = disc_w_all[p_idx] * term_w
+        rw_p = disc_w_p * term_w
         r_win[p_idx] = np.where(np.isfinite(rw_p), rw_p, 0.0).astype(np.float32)
 
         z_p = traj.z[p_idx]

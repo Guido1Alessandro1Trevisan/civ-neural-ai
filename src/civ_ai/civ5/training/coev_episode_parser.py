@@ -52,6 +52,7 @@ from civ_ai.civ5.training.dataset import (
     _TRAJ_SCAN_STRUCT_V2,
     compute_aux_targets_v3,
     compute_decomposed_returns_v2,
+    compute_effective_terminal_r_win,
     parse_game_outcomes_v2,
 )
 
@@ -496,15 +497,49 @@ def expand_ragged_base_and_mask(
 # ---------------------------------------------------------------------------
 # Pure-NumPy Helpers (Scenario Ctx, ASI Stats, CS Survival, Fast Minor Count)
 # ---------------------------------------------------------------------------
-def build_scenario_ctx(bucket: str, era: str, max_turns: int) -> np.ndarray:
-    """Build training-only 4-float critic context: [is_boss_raid, is_3v3_hard, start_era_norm, max_turns_norm]."""
-    era_norm = ERA_TO_NORM.get(str(era or "").strip().upper(), 0.0)
+_HANDICAP_STRENGTH_KNOTS: Dict[str, Tuple[float, float, float]] = {
+    # handicap -> (val_at_0pct, val_at_50pct, val_at_100pct)
+    "HANDICAP_SETTLER": (0.0, 0.0, 0.0),
+    "HANDICAP_CHIEFTAIN": (0.0, 0.0, 0.0),
+    "HANDICAP_WARLORD": (0.0, 0.0, 0.0),
+    "HANDICAP_PRINCE": (0.0, 0.0, 0.0),
+    "HANDICAP_KING": (0.0, 0.15, 0.30),
+    "HANDICAP_EMPEROR": (0.30, 0.40, 0.50),
+    "HANDICAP_IMMORTAL": (0.50, 0.62, 0.75),
+    "HANDICAP_DEITY": (0.75, 0.87, 1.00),
+}
+
+
+def _handicap_to_strength(handicap: str, handicap_pct: int = 100) -> float:
+    """Map (opp_handicap, handicap_pct) to continuous handicap_strength in [0.0, 1.0]."""
+    h = str(handicap or "HANDICAP_PRINCE").strip().upper()
+    if not h.startswith("HANDICAP_"):
+        h = f"HANDICAP_{h}"
+    v0, v50, v100 = _HANDICAP_STRENGTH_KNOTS.get(h, (0.0, 0.0, 0.0))
+    pct = max(0.0, min(100.0, float(handicap_pct)))
+    if pct <= 50.0:
+        val = v0 + (v50 - v0) * (pct / 50.0)
+    else:
+        val = v50 + (v100 - v50) * ((pct - 50.0) / 50.0)
+    return float(max(0.0, min(1.0, val)))
+
+
+def build_scenario_ctx(
+    bucket: str,
+    era: str = "",
+    max_turns: int = 150,
+    handicap: str = "HANDICAP_PRINCE",
+    handicap_pct: int = 100,
+) -> np.ndarray:
+    """Build training-only 4-float critic context: [is_boss_raid, is_3v3_hard, handicap_strength, max_turns_norm]."""
+    del era  # Wave 8+: slot 2 carries continuous handicap_strength matching coev_learner_server._build_scenario_ctx
+    h_str = _handicap_to_strength(handicap, handicap_pct)
     turns_norm = min(max(float(max_turns) / 300.0, 0.0), 1.5)
     return np.array(
         [
             1.0 if bucket == "boss_raid" else 0.0,
             1.0 if bucket == "hard_scenario" else 0.0,
-            era_norm,
+            h_str,
             turns_norm,
         ],
         dtype=np.float32,
@@ -837,7 +872,7 @@ def pack_episode_coev1(
                 spec = {}
 
     eff_major_gamma = float(
-        major_gamma if major_gamma is not None else spec.get("major_gamma", 0.9985)
+        major_gamma if major_gamma is not None else spec.get("major_gamma", 0.9990)
     )
     eff_major_gamma_shape = float(
         major_gamma_shape if major_gamma_shape is not None else spec.get("major_gamma_shape", 0.992)
@@ -902,7 +937,9 @@ def pack_episode_coev1(
     job_bytes = _read_first_existing(gpath, ("job.json",))
     traj_bytes = _read_first_existing(gpath, ("traj_v2.cvtraj", "traj.cvtraj"))
 
+    is_asym = bucket in ("hard_scenario", "boss_raid")
     outcomes = None
+    eff_r_win_map: Dict[int, float] = {}
     player_r_win: Dict[int, float] = {}
     cities_captured: Dict[int, int] = {}
     cities_lost: Dict[int, int] = {}
@@ -911,7 +948,8 @@ def pack_episode_coev1(
     if summary_bytes:
         try:
             outcomes = parse_game_outcomes_v2(summary_bytes, wars_csv=wars_bytes, events_csv=events_bytes)
-            player_r_win = {int(k): float(v) for k, v in outcomes.terminal_r_win.items()}
+            eff_r_win_map = compute_effective_terminal_r_win(outcomes, is_asymmetric=is_asym)
+            player_r_win = {int(k): float(v) for k, v in eff_r_win_map.items()}
             cities_captured = {int(k): int(v) for k, v in outcomes.cities_captured.items()}
             cities_lost = {int(k): int(v) for k, v in outcomes.cities_lost.items()}
             winner_player = int(outcomes.winner_player)
@@ -976,10 +1014,13 @@ def pack_episode_coev1(
                 gamma=eff_major_gamma,
                 gamma_win=eff_major_gamma,
                 gamma_shape=eff_major_gamma_shape,
-                is_asymmetric=(bucket in ("hard_scenario", "boss_raid")),
+                is_asymmetric=is_asym,
             )
             term_r_win = np.array(
-                [float(outcomes.terminal_r_win.get(int(pid), 0.0)) for pid in traj.player_id],
+                [
+                    float(eff_r_win_map.get(int(pid), outcomes.terminal_r_win.get(int(pid), 0.0)))
+                    for pid in traj.player_id
+                ],
                 dtype=np.float32,
             )
             spec_turns = int(spec.get("turns") or outcomes.max_turn or 150)
@@ -994,7 +1035,9 @@ def pack_episode_coev1(
             true_victory = bool(outcomes.true_victory)
             max_turn = int(outcomes.max_turn)
             alive_at_end = {int(k): bool(v) for k, v in outcomes.alive_at_end.items()}
-            scen_ctx = build_scenario_ctx(bucket, start_era, spec_turns)
+            scen_ctx = build_scenario_ctx(
+                bucket, start_era, spec_turns, handicap=handicap, handicap_pct=handicap_pct
+            )
 
             _append_array("turn", traj.turn, "<i4")
             _append_array("player_id", traj.player_id, "<i4")

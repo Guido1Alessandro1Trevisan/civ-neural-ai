@@ -41,6 +41,7 @@
 | [M4 (v3_e6)](waves/03_wave6_v3_e6_coev.md) | v3-SimBa (1.07M) | 6 | 84.7% | +297.6 | **63.9%** | 19.4% | 25.0% | **8.3%** | 74.9% | — | $7.68 | `MILESTONE` |
 | [M5 (v3_e7)](waves/04_wave7_v3_e7_all6_champion.md) | v3-SimBa (1.07M) | 6 | **94.4%** | **+492.2** | 55.6% | **36.1%** | **36.1%** | 5.6% | 44.4% | — | $10.00 | `MILESTONE` |
 | [M6 (v3_e8)](waves/05_wave8_v3_e8_h2h74_econ_autopsy.md) | v3-SimBa (1.07M) | 6 | 91.7% | +416.6 | — | 25.0% | **36.1%** | 0.0% | — | — | $9.00 | `MILESTONE` |
+| [M7 (v3_e9a)](waves/06_wave9a_v3_e9a_vts88_audit.md) | v3-SimBa (1.07M) | 6 | 80.6% | +246.9 | — | 13.9% | 16.7% | 2.8% | — | — | $14.60 | `MILESTONE` |
 <!-- END:LEADERBOARD_TABLE -->
 
 > **Spend Note:** Pre-cap `M0 (burst1)` preceded the `$300.00` campaign budget. Cumulative logged Spot spend across Bursts 1–9 + Campaign Waves 1–7 (including reverted diagnostic bursts) is **`$104.43`** (`$195.57` remaining; all `12` `civ5-beast-*` VMs deleted, all other GCP VMs `TERMINATED` at `$0/hr` verified).

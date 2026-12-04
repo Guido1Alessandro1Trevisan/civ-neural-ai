@@ -1721,15 +1721,17 @@ class CivNeuralPolicyNetV3(nn.Module):
         beta_h = beta_eff[hook_id].unsqueeze(-1)              # [B, 1]
 
         # Center base_scores across valid candidates (idempotent if already centered)
+        # and clamp to [-3.5, 0.0] to match C++ CivNeuralPolicyV3.h ScoreCandidates.
         if cand_mask is not None:
             masked_base = base_scores.masked_fill(~cand_mask, -1e9)
             max_base = masked_base.max(dim=-1, keepdim=True).values
-            base_centered = base_scores - max_base
+            base_centered = (base_scores - max_base).clamp(-3.5, 0.0)
             logits = base_centered + beta_h * delta
             logits = logits.masked_fill(~cand_mask, -1e9)
         else:
             max_base = base_scores.max(dim=-1, keepdim=True).values
-            logits = (base_scores - max_base) + beta_h * delta
+            base_centered = (base_scores - max_base).clamp(-3.5, 0.0)
+            logits = base_centered + beta_h * delta
 
         if not compute_value:
             if return_value_logits:

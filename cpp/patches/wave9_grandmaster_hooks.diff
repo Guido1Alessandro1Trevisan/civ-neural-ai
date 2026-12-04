@@ -133,7 +133,7 @@ index 87405b5..cc73a22 100644
      const int myTechs = GET_TEAM(pMe->getTeam()).GetTeamTechs()->GetNumTechsKnown();
      const int partnerTechs = GET_TEAM(kPartner.getTeam()).GetTeamTechs()->GetNumTechsKnown();
 diff --git a/CvGameCoreDLL_Expansion2/CvDiplomacyAI.cpp b/CvGameCoreDLL_Expansion2/CvDiplomacyAI.cpp
-index 40b0df4..cc20c7b 100644
+index 40b0df4..8260af7 100644
 --- a/CvGameCoreDLL_Expansion2/CvDiplomacyAI.cpp
 +++ b/CvGameCoreDLL_Expansion2/CvDiplomacyAI.cpp
 @@ -4053,6 +4053,8 @@ void CvDiplomacyAI::SetDoFAccepted(PlayerTypes ePlayer, bool bValue)
@@ -357,11 +357,79 @@ index 40b0df4..cc20c7b 100644
  		}
  		else
  		{
+@@ -21114,6 +21237,8 @@ void CvDiplomacyAI::SelectBestApproachTowardsMajorCiv(PlayerTypes ePlayer, bool
+ 		const float opinionNorm = CivNN::ClampF((float)eOpinion / 6.0f, 0.0f, 1.5f);
+ 		const float disputeNorm = CivNN::ClampF((float)GetLandDisputeLevel(ePlayer) / 4.0f, 0.0f, 1.5f);
+ 		const float isDoF = IsDoFAccepted(ePlayer) ? 1.0f : 0.0f;
++		const CivDiploNN::OpponentMemory om = CivDiploNN::DiploCollabPolicy::Instance().GetOpponentMemory(
++			static_cast<int>(GetPlayer()->GetID()), static_cast<int>(ePlayer));
+ 		int tgtCoastal = 0;
+ 		int tgtCityLoop = 0;
+ 		for (CvCity* pTC = kTarget.firstCity(&tgtCityLoop); pTC != NULL; pTC = kTarget.nextCity(&tgtCityLoop))
+@@ -21147,6 +21272,10 @@ void CvDiplomacyAI::SelectBestApproachTowardsMajorCiv(PlayerTypes ePlayer, bool
+ 			c[15] = (eCand == eOldApproach) ? 1.0f : 0.0f;
+ 			c[16] = (eCand == eApproach) ? 1.0f : 0.0f;
+ 			c[17] = tgtCoastalRatio;
++			c[18] = om.trust;
++			c[19] = om.grudge;
++			c[20] = om.fear;
++			c[21] = om.greed;
+ 			c[23] = (float)iK / (float)CivNN::MAX_CANDS;
+ 			++iK;
+ 		}
+@@ -26645,6 +26774,8 @@ void CvDiplomacyAI::DoUpdatePeaceTreatyOffers(vector<TeamTypes>& vMakePeaceTeams
+ 				const float offerNorm = CivNN::ClampF((float)iWillingToOfferScore / 100.0f, 0.0f, 2.0f);
+ 				const float acceptNorm = CivNN::ClampF((float)iWillingToAcceptScore / 100.0f, 0.0f, 2.0f);
+ 				const float proxNorm = CivNN::ClampF((float)GetPlayer()->GetProximityToPlayer(ePrimaryEnemy) / 4.0f, 0.0f, 1.5f);
++				const CivDiploNN::OpponentMemory omPeace = CivDiploNN::DiploCollabPolicy::Instance().GetOpponentMemory(
++					static_cast<int>(GetPlayer()->GetID()), static_cast<int>(ePrimaryEnemy));
+ 
+ 				// 0 = PRESS_WAR, 1 = ACCEPT_WHITE_PEACE, 2 = BASELINE_TREATY
+ 				rawWeights[0] = (float)std::max(10, 40 - iWillingToOfferScore);
+@@ -26663,6 +26794,10 @@ void CvDiplomacyAI::DoUpdatePeaceTreatyOffers(vector<TeamTypes>& vMakePeaceTeams
+ 					c[8] = offerNorm;
+ 					c[9] = acceptNorm;
+ 					c[10] = proxNorm;
++					c[18] = omPeace.trust;
++					c[19] = omPeace.grudge;
++					c[20] = omPeace.fear;
++					c[21] = omPeace.greed;
+ 					c[23] = (float)i / 3.0f;
+ 				}
+ 
+diff --git a/CvGameCoreDLL_Expansion2/CvMilitaryAI.cpp b/CvGameCoreDLL_Expansion2/CvMilitaryAI.cpp
+index d72307d..9528f4f 100644
+--- a/CvGameCoreDLL_Expansion2/CvMilitaryAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvMilitaryAI.cpp
+@@ -21,6 +21,7 @@
+ // must be included after all other headers
+ #define CIV5_GAMECORE_HOOKS
+ #include "CivNeuralPolicyV2.h"
++#include "CivDiploPolicy.h"
+ #include "LintFree.h"
+ 
+ // set this to 1 in debugger if needed
+@@ -962,6 +963,15 @@ size_t CvMilitaryAI::UpdateAttackTargets()
+ 							c[16] = CivNN::ClampF((float)kDef.GetScore() / myScore / 2.0f, 0.0f, 2.0f);
+ 							c[17] = CivNN::ClampF((float)GET_TEAM(kDef.getTeam()).getAtWarCount(true) / 3.0f, 0.0f, 2.0f);
+ 							c[18] = CivNN::ClampF((float)m_pPlayer->GetWarScore(eDef) / 100.0f, -1.0f, 1.0f);
++							if (kDef.isMajorCiv())
++							{
++								const CivDiploNN::OpponentMemory om = CivDiploNN::DiploCollabPolicy::Instance().GetOpponentMemory(
++									static_cast<int>(m_pPlayer->GetID()), static_cast<int>(eDef));
++								c[19] = om.trust;
++								c[20] = om.grudge;
++								c[21] = om.fear;
++								c[22] = om.greed;
++							}
+ 						}
+ 					}
+ 					CvCity* pMuster = tgt.GetMusterPlot() ? tgt.GetMusterPlot()->getPlotCity() : NULL;
 diff --git a/CvGameCoreDLL_Expansion2/CvPlayerAI.cpp b/CvGameCoreDLL_Expansion2/CvPlayerAI.cpp
-index 9cf6222..42293b1 100644
+index 9174c7a..6a531cc 100644
 --- a/CvGameCoreDLL_Expansion2/CvPlayerAI.cpp
 +++ b/CvGameCoreDLL_Expansion2/CvPlayerAI.cpp
-@@ -394,6 +394,163 @@ void CvPlayerAI::AI_conquerCity(CvCity* pCity, bool bGift, bool bAllowSphereRemo
+@@ -393,6 +393,173 @@ void CvPlayerAI::AI_conquerCity(CvCity* pCity, bool bGift, bool bAllowSphereRemo
  		bKeepCity = true;
  	}
  
@@ -369,7 +437,15 @@ index 9cf6222..42293b1 100644
 +	// Calling pCity->DoAnnex() directly here (while !pCity->IsPuppet()) unlocks VP's Immediate Annex
 +	// bonus (CvCity::DoAnnex: free 50% Courthouse investment + halved resistance turns).
 +	// Strict legality: Venice/IsNoAnnexing() cannot annex; original capitals & holy cities cannot be razed.
-+	if (isMajorCiv() && !isHuman() && !bAllowSphereRemoval
++	static int s_conqNnInit = 0;
++	static bool s_conqNnEnabled = false;
++	if (s_conqNnInit == 0)
++	{
++		const char* envConq = std::getenv("CIV5_CONQUEST_NN_ENABLE");
++		s_conqNnEnabled = (envConq != NULL && std::strcmp(envConq, "1") == 0);
++		s_conqNnInit = 1;
++	}
++	if (s_conqNnEnabled && isMajorCiv() && !isHuman() && !bAllowSphereRemoval
 +		&& CivEconNN::EconPolicy::Instance().IsActiveFor(GetID()))
 +	{
 +		enum ConquestAction : uint8_t {
@@ -381,6 +457,8 @@ index 9cf6222..42293b1 100644
 +		static const uint8_t ALLOC_CONQUEST_CITY = 2u;
 +
 +		const bool bLegalRaze = bCanRaze
++			&& !bKeepCity
++			&& !pCity->HasAnyWonder()
 +			&& !pCity->IsOriginalMajorCapital()
 +			&& !pCity->GetCityReligions()->IsHolyCityAnyReligion();
 +
@@ -456,7 +534,7 @@ index 9cf6222..42293b1 100644
 +			{
 +				const BuildingTypes eChBldg = static_cast<BuildingTypes>(getCivilizationInfo().getCivilizationBuildings(eChClass));
 +				if (eChBldg != NO_BUILDING)
-+					fCourthouseCostFrac = CivEconNN::ClampF(static_cast<float>(pCity->GetPurchaseCost(eChBldg)) / fTreasury, 0.0f, 3.0f);
++					fCourthouseCostFrac = CivEconNN::ClampF((static_cast<float>(pCity->GetPurchaseCost(eChBldg)) * 0.5f) / fTreasury, 0.0f, 3.0f);
 +			}
 +			const float fExcessHappyNorm = CivEconNN::ClampF(
 +				static_cast<float>(GetExcessHappiness() - (MOD_BALANCE_VP ? GD_INT_GET(UNHAPPY_THRESHOLD) : 0)) / 25.0f, -2.0f, 2.0f);

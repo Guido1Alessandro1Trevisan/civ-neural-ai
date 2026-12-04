@@ -577,6 +577,14 @@ def _run_shared_episode(task: Dict[str, Any]) -> Tuple[str, int, int, float]:
             cmd += ["--minors", str(int(spec["minors"]))]
 
         env = dict(os.environ)
+        for stale_k in (
+            "CIV5_NN_OPPONENT_HANDICAP",
+            "CIV5_NN_OPPONENT_HANDICAP_PCT",
+            "CIV5_NN_OPP_WEIGHTS",
+            "CIV5_NN_MASK",
+            "CIV5_VARIANT_MASK",
+        ):
+            env.pop(stale_k, None)
         mimalloc = task.get("mimalloc", "")
         if mimalloc and os.path.exists(mimalloc):
             prev = env.get("LD_PRELOAD", "")
@@ -594,6 +602,7 @@ def _run_shared_episode(task: Dict[str, Any]) -> Tuple[str, int, int, float]:
         if task.get("major_weights") and mp.get("mode") != "off":
             env["CIV5_NN_WEIGHTS"] = str(task["major_weights"])
             env["CIV5_NN_MODE"] = str(mp.get("mode", "sample"))
+            env["CIV5_NN_SEED"] = str(seed ^ 0x77777777)
             if "mask" in mp:
                 env["CIV5_NN_MASK"] = str(mp["mask"])
             if task.get("major_opp_weights"):

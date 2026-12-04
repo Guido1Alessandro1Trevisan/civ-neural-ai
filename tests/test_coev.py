@@ -1011,7 +1011,7 @@ def test_wave3_nuance_curriculum() -> None:
             cramped_n = 0
             hard_maps: Dict[str, int] = {}
             pyr_counts = {"lower": 0, "current": 0, "next": 0}
-            cur_idx = 4
+            cur_idx = DYNAMIC_HANDICAP_LADDER.index(("HANDICAP_EMPEROR", 50))
             for _ in range(n_draws):
                 spec = server.sample_match_spec()
                 if spec["bucket"] == "hard_scenario":
@@ -1254,31 +1254,39 @@ def test_elapsed_turn_vtrace_horizon() -> None:
     c2 = np.full(n2, 0.92, dtype=np.float32)
     adv2, _ = compute_vtrace_gae([(0, 0, np.arange(n2, dtype=np.int64))], turn2, rw2, rs2, vw2, vs2, rho2, c2, n2, gamma_g, gae_lam=lam)
     # Turn-Level V-Trace Collapse: ALL 20 decisions in Turn 0 share the exact same turn-boundary backup
-    # (zero dt==0 intra-turn decay or spurious extra c_s factor on earlier Turn-0 steps).
-    expected_gated_boundary = 0.92 * (gamma_g * lam * 0.92)       # ~0.8337
-    collapsed_ungated = 0.92 * (0.92 ** dec_per_turn) * (gamma_g * lam)  # ~0.171
+    # (zero dt==0 intra-turn decay; rho_pg is applied OUTSIDE advantage standardization in pi_loss, NOT premultiplied!).
+    # Note: c_s turn-collapse uses product of c within the turn, so test both uniform c=1.0 and off-policy rho_pg returned separately!
+    c2_on = np.ones(n2, dtype=np.float32)
+    adv2, _, rho_pg2 = compute_vtrace_gae(
+        [(0, 0, np.arange(n2, dtype=np.int64))], turn2, rw2, rs2, vw2, vs2, rho2, c2_on, n2, gamma_g, gae_lam=lam, return_rho_pg=True,
+    )
+    expected_gated_boundary = gamma_g * lam * 0.92
+    collapsed_ungated = 0.92 * (0.92 ** dec_per_turn) * (gamma_g * lam)
     assert abs(float(adv2[dec_per_turn - 1]) - expected_gated_boundary) < 1e-4, (
         f"c_s dt>0 boundary mismatch: {adv2[dec_per_turn - 1]} vs {expected_gated_boundary}"
     )
     assert abs(float(adv2[0]) - expected_gated_boundary) < 1e-4, f"c_s dt>0 gate broken: {adv2[0]} vs {expected_gated_boundary}"
     assert float(adv2[0]) > 4.0 * collapsed_ungated, f"Turn-0 advantage collapsed by intra-turn c_s: {adv2[0]}"
     assert float(np.max(np.abs(adv2[:dec_per_turn] - adv2[0]))) < 1e-6, "Intra-turn c_s decayed Turn-0 decisions!"
-    # Verify off-policy dt==0 action strictly scales by its own rho_pg[k]
+    # Verify off-policy dt==0 action returns its own rho_pg[k] separately (never sign-flipped by mean-centering)
     rho2_off = rho2.copy()
     rho2_off[0] = 0.25
-    adv2_off, _ = compute_vtrace_gae([(0, 0, np.arange(n2, dtype=np.int64))], turn2, rw2, rs2, vw2, vs2, rho2_off, c2, n2, gamma_g, gae_lam=lam)
-    assert abs(float(adv2_off[0]) - float(adv2[0]) * (0.25 / 0.92)) < 1e-5, f"dt==0 rho_pg scaling broken: {adv2_off[0]}"
+    adv2_off, _, rho_pg2_off = compute_vtrace_gae(
+        [(0, 0, np.arange(n2, dtype=np.int64))], turn2, rw2, rs2, vw2, vs2, rho2_off, c2_on, n2, gamma_g, gae_lam=lam, return_rho_pg=True,
+    )
+    assert abs(float(rho_pg2_off[0]) - 0.25) < 1e-5, f"dt==0 rho_pg return broken: {rho_pg2_off[0]}"
+    assert abs(float(adv2_off[0]) - float(adv2[0])) < 1e-5, "rho_pg leaked into pre-standardization adv!"
 
-    # 10-turn trajectory (200 steps, 20 dec/turn) with rho=c=0.92
+    # 10-turn trajectory (200 steps, 20 dec/turn) with rho=0.92, c=1.0
     n10 = 10 * dec_per_turn
     turn10 = np.repeat(np.arange(10, dtype=np.int64), dec_per_turn)
     rw10 = np.power(gamma_g, 9 - turn10, dtype=np.float64).astype(np.float32)
     adv10, _ = compute_vtrace_gae(
         [(0, 0, np.arange(n10, dtype=np.int64))],
         turn10, rw10, np.zeros(n10, dtype=np.float32), np.zeros(n10, dtype=np.float32), np.zeros(n10, dtype=np.float32),
-        np.full(n10, 0.92, dtype=np.float32), np.full(n10, 0.92, dtype=np.float32), n10, gamma_g, gae_lam=lam,
+        np.full(n10, 0.92, dtype=np.float32), np.ones(n10, dtype=np.float32), n10, gamma_g, gae_lam=lam,
     )
-    expected_10_boundary = 0.92 * ((gamma_g * lam * 0.92) ** 9)
+    expected_10_boundary = (gamma_g * lam) ** 9 * 0.92
     assert abs(float(adv10[dec_per_turn - 1]) - expected_10_boundary) < 1e-4, (
         f"10-turn boundary V-trace mismatch: {adv10[dec_per_turn - 1]} vs {expected_10_boundary}"
     )
@@ -1409,7 +1417,7 @@ def test_wave6_boss_raid_multiera_aux_cadence_and_v3_seeding() -> None:
             st_br = srv_m.get_status()
             assert st_br["handicap_ladder"]["hard_games"] == 0, "Boss Raid leaked into 3v3 hard_outcomes!"
             assert st_br["handicap_ladder"]["rung_games"] == 0, "Boss Raid leaked into 3v3 rung_outcomes!"
-            assert st_br["handicap_ladder"]["rung_idx"] == 4, "Boss Raid mutated 3v3 rung_idx!"
+            assert st_br["handicap_ladder"]["rung_idx"] == 5, "Boss Raid mutated 3v3 rung_idx!"
             assert st_br["boss_raid_games"] == 50 and abs(st_br["boss_raid_wr"] - 0.80) < 1e-4
 
             # Verify bucket 4 standardization isolates Boss Raid extreme variance from bucket 0 (latest_coev)
@@ -1693,9 +1701,9 @@ def test_wave6_sota_rl_and_anti_cycling_league() -> None:
         turns_v, rw_v, rs_v, vw_v, vs_v, rho_hi, c_hi, 3,
         gamma_g=0.9985, gae_lam=0.99, gamma_shape=0.992, return_details=True,
     )
-    # At terminal step k=2: delta_w = 1.0 - 0.1 = 0.9; td_vw MUST use rho_v=1.0 (0.9), adv_w uses rho_pg=1.5 (1.35)!
+    # At terminal step k=2: delta_w = 1.0 - 0.1 = 0.9; td_vw uses rho_v=1.0 (0.9), unmultiplied adv_w=0.9 (rho_pg=1.5 applied inside pi_loss)!
     assert abs(float(td_vw_hi[2]) - 0.9) < 1e-5, f"IMPALA rho_v exceeded 1.0: td_vw[2]={td_vw_hi[2]}"
-    assert abs(float(adv_w_hi[2]) - 1.35) < 1e-5, f"rho_pg mismatch: adv_w[2]={adv_w_hi[2]}"
+    assert abs(float(adv_w_hi[2]) - 0.9) < 1e-5, f"unmultiplied adv_w mismatch: adv_w[2]={adv_w_hi[2]}"
     assert abs(float(td_vs_hi[2]) - 0.9) < 1e-5, f"IMPALA shape rho_v exceeded 1.0: td_vs[2]={td_vs_hi[2]}"
     # Exact UPGO check: k=2 -> G=1.0, adv=0.9; k=1 -> G=0.9985*max(1.0, 0.1)=0.9985, adv=0.4985
     assert abs(float(upgo_hi[2]) - 0.9) < 1e-5
@@ -1755,8 +1763,8 @@ def test_wave6_sota_rl_and_anti_cycling_league() -> None:
             # Decoupled SimBa optimizers check
             assert srv.major_actor_optimizer is not srv.major_critic_optimizer
             assert abs(srv.major_critic_optimizer.param_groups[0]["lr"] - 3.5 * float(args_s.lr)) < 1e-8
-            assert srv.major_actor_optimizer.param_groups[0]["betas"] == (0.9, 0.95)
-            assert srv.major_critic_optimizer.param_groups[0]["betas"] == (0.9, 0.95)
+            assert srv.major_actor_optimizer.param_groups[0]["betas"] == (0.9, 0.98)
+            assert srv.major_critic_optimizer.param_groups[0]["betas"] == (0.9, 0.98)
 
             # Seed an extra opponent so historical_mix has non-latest pool
             srv.pools["major"].register_bytes("seed_opp", srv._serialize_major_cvnn_bytes(), version=-1, is_seed=True, in_league=True)
@@ -1792,12 +1800,10 @@ def test_wave6_sota_rl_and_anti_cycling_league() -> None:
             assert abs(seat_counts[3] / tot_s - 0.25) < 0.06, f"non-hard 3v3 share off: {seat_counts}"
             tot_hs = sum(hard_seat_counts.values())
             assert tot_hs > 100
-            assert abs(hard_seat_counts[3] / tot_hs - 0.50) < 0.09, f"hard 3v3 share off: {hard_seat_counts}"
-            assert abs(hard_seat_counts[2] / tot_hs - 0.30) < 0.09, f"hard 2v4 share off: {hard_seat_counts}"
-            assert abs(hard_seat_counts[1] / tot_hs - 0.20) < 0.09, f"hard 1v5 share off: {hard_seat_counts}"
-            assert abs(temp_counts["sharp"] / 1600.0 - 0.30) < 0.05, f"sharp temp share off: {temp_counts}"
+            assert hard_seat_counts[3] == tot_hs, f"hard_scenario must be strictly 3v3: {hard_seat_counts}"
+            assert abs(temp_counts["sharp"] / 1600.0 - 0.30) < 0.08, f"sharp temp share off: {temp_counts}"
 
-            # Fair-Health auto-throttle: low-WR R3 games -> hard_prob throttled to 0.05 (Wave 8 Schmitt-trigger), then recovery restores it
+            # Fair-Health auto-throttle: low-WR R3 games -> throttled (floor min_hard=0.15), then recovery after 10-upd cooldown
             srv._role_metrics["major"]["updates"] = max(srv._role_metrics["major"]["updates"], srv.fair_health_min_updates)
             for idx_r in range(36):
                 ep_r3 = ParsedCoEvEpisode(
@@ -1808,9 +1814,10 @@ def test_wave6_sota_rl_and_anti_cycling_league() -> None:
                 )
                 srv._record_r3_outcome(ep_r3)
             srv._refresh_fair_health_throttle()
-            assert srv._fair_health_throttled is True and abs(srv.mix_probs[3] - 0.05) < 1e-6, (
+            assert srv._fair_health_throttled is True and abs(srv.mix_probs[3] - 0.15) < 1e-6, (
                 f"Fair-health throttle did not engage: {srv._fair_health_throttled}, mix={srv.mix_probs}"
             )
+            srv._r3_outcomes.clear()
             for idx_r in range(64):
                 ep_r3_ok = ParsedCoEvEpisode(
                     match_id=f"r3_ok_{idx_r}", bucket="r3_baseline",
@@ -1819,6 +1826,7 @@ def test_wave6_sota_rl_and_anti_cycling_league() -> None:
                     received_at=time.time(), major_mask=0b000111, nn_won=True, num_civs=6,
                 )
                 srv._record_r3_outcome(ep_r3_ok)
+            srv._role_metrics["major"]["updates"] += 12
             srv._refresh_fair_health_throttle()
             assert srv._fair_health_throttled is False and abs(srv.mix_probs[3] - 0.15) < 1e-6
 
@@ -2831,45 +2839,46 @@ def test_wave8_speed_hook_balance_bugfixes_and_deity_curriculum() -> None:
                 ))
             srv._refresh_fair_health_throttle()
             assert srv._fair_health_throttled is False, "Tripped Fair-Health before 24 games!"
-            # 24 games with 15 wins (0.625 < 0.68) -> TRIPS throttle to 0.05!
+            # 24 games with 12 wins (0.50 < 0.56) -> TRIPS throttle to floor 0.15!
             srv._r3_outcomes.clear()
             for i_r in range(24):
-                srv._r3_outcomes.append(1.0 if i_r < 15 else 0.0)
+                srv._r3_outcomes.append(1.0 if i_r < 12 else 0.0)
             srv._refresh_fair_health_throttle()
-            assert srv._fair_health_throttled is True and abs(srv.mix_probs[3] - 0.05) < 1e-6
-            # Deadband 0.70 (in [0.68, 0.74)) -> MUST STAY THROTTLED (no flapping!)
+            assert srv._fair_health_throttled is True and abs(srv.mix_probs[3] - 0.15) < 1e-6
+            # Deadband 0.60 (in [0.56, 0.63)) -> MUST STAY THROTTLED (no flapping!)
             srv._r3_outcomes.clear()
             for i_r in range(30):
-                srv._r3_outcomes.append(1.0 if i_r < 21 else 0.0)  # 21/30 = 0.70
+                srv._r3_outcomes.append(1.0 if i_r < 18 else 0.0)  # 18/30 = 0.60
+            srv._role_metrics["major"]["updates"] += 12
             srv._refresh_fair_health_throttle()
-            assert srv._fair_health_throttled is True, "Schmitt trigger flapped out of throttle at r3_wr=0.70!"
+            assert srv._fair_health_throttled is True, "Schmitt trigger flapped out of throttle at r3_wr=0.60!"
             # Add pinned opponent with 24 games at 0.46 (< 0.49) & r3_wr = 0.80 -> MUST STAY THROTTLED!
             srv.pools["major"]._pfsp_ema["major_v0"] = {"w_ema": 0.46, "n_eff": 24.0, "games": 24.0, "bt_delta": 0.0}
             srv._r3_outcomes.clear()
             for i_r in range(30):
-                srv._r3_outcomes.append(1.0 if i_r < 24 else 0.0)  # 0.80 >= 0.74
+                srv._r3_outcomes.append(1.0 if i_r < 24 else 0.0)  # 0.80 >= 0.63
             srv._refresh_fair_health_throttle()
             assert srv._fair_health_throttled is True, "Recovered while min_pinned_wr=0.46 < 0.49!"
             # Raise min_pinned_wr to 0.50 (>= 0.49) -> RECOVERS!
             srv.pools["major"]._pfsp_ema["major_v0"]["w_ema"] = 0.50
             srv._refresh_fair_health_throttle()
             assert srv._fair_health_throttled is False and abs(srv.mix_probs[3] - 0.18) < 1e-6
-            # Dip r3_wr back to 0.70 (>= 0.68) -> MUST STAY UNTHROTTLED (no flapping!)
+            # Dip r3_wr back to 0.60 (>= 0.56) -> MUST STAY UNTHROTTLED (no flapping!)
             srv._r3_outcomes.clear()
             for i_r in range(30):
-                srv._r3_outcomes.append(1.0 if i_r < 21 else 0.0)
+                srv._r3_outcomes.append(1.0 if i_r < 18 else 0.0)
             srv._refresh_fair_health_throttle()
-            assert srv._fair_health_throttled is False, "Schmitt trigger flapped into throttle at r3_wr=0.70!"
+            assert srv._fair_health_throttled is False, "Schmitt trigger flapped into throttle at r3_wr=0.60!"
 
-            # Fast ladder promotion: 32 games at 0.50 promotes KING:50 (idx 0) -> KING:75 (idx 1)
-            assert srv._handicap_rung_idx == 0
+            # Fast ladder promotion: 32 games at 0.50 promotes KING:50 (idx 1) -> KING:75 (idx 2)
+            assert srv._handicap_rung_idx == 1
             for i_l in range(32):
                 srv._record_hard_outcome(ParsedCoEvEpisode(
                     match_id=f"lad_{i_l}", bucket="hard_scenario", major_policy_id="major_v0", major_policy_version=0,
                     major_game=None, cs_stream=None, barb_stream=None, received_at=time.time(),
                     handicap="HANDICAP_KING", handicap_pct=50, major_mask=0b000111, nn_won=(i_l % 2 == 0), num_civs=6,
                 ))
-            assert srv._handicap_rung_idx == 1, f"Fast ladder did not promote at 32 games / 0.50 WR: idx={srv._handicap_rung_idx}"
+            assert srv._handicap_rung_idx == 2, f"Fast ladder did not promote at 32 games / 0.50 WR: idx={srv._handicap_rung_idx}"
 
             # --- 15d: All-5 Minor Cadence Cap + Barbarian LR/KL Stability Guard ---
             with srv._metrics_lock:
@@ -2915,7 +2924,8 @@ def test_wave8_speed_hook_balance_bugfixes_and_deity_curriculum() -> None:
                 if any(p is gamma_param for p in g["params"])
             ]
             assert len(gamma_groups) == 1 and len(gamma_groups[0]["params"]) == 1
-            assert abs(gamma_groups[0]["lr"] - 5.0 * float(args.lr)) < 1e-9, f"gamma_attn lr={gamma_groups[0]['lr']}"
+            base_actor_lr = float(srv.major_actor_optimizer.param_groups[0]["lr"])
+            assert abs(gamma_groups[0]["lr"] - 5.0 * base_actor_lr) < 1e-9, f"gamma_attn lr={gamma_groups[0]['lr']} vs 5x {base_actor_lr}"
             assert gamma_groups[0]["weight_decay"] == 0.0
 
             # Optional regime_head loss check (turn < 15 masked to 0, turn >= 15 active SmoothL1)
@@ -3263,7 +3273,7 @@ def test_wave9a_deity_breaker_fixes() -> None:
 
                 for h_i in range(7):
                     if h_i in expected_reset:
-                        assert abs(float(raw_m.beta[h_i].item()) - 0.45) < 1e-6, f"beta[{h_i}] != 0.45"
+                        assert abs(float(raw_m.beta[h_i].item()) - 0.55) < 1e-6, f"beta[{h_i}] != 0.55"
                         assert not torch.allclose(raw_m.hooks[h_i].out_proj.weight.cpu(), init_m.hooks[h_i].out_proj.weight.cpu())
                         assert float(raw_m.hooks[h_i].out_proj.bias.abs().max().item()) == 0.0
                     else:

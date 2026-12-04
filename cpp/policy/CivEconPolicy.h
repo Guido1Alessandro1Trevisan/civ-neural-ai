@@ -1239,8 +1239,32 @@ private:
         return true;
     }
 
-    void ParseZOverridesLocked() {
-        const char* envZ = std::getenv("CIV5_NN_Z_OVERRIDES");
+    void ParseSingleZOverrideLocked(int pid, const char* str) {
+        if (pid < 0 || pid >= MAX_PLAYERS_MASK || !str) return;
+        const char* p = str;
+        float vals[D_Z];
+        int count = 0;
+        while (count < D_Z && *p && *p != ';') {
+            char* end = NULL;
+            float v = static_cast<float>(std::strtod(p, &end));
+            if (end == p) return;
+            vals[count++] = std::isfinite(v) ? (v > 0.0f ? v : 0.0f) : 0.0f;
+            p = end;
+            if (*p == ',') ++p;
+        }
+        if (count == D_Z) {
+            float sum = 0.0f;
+            for (int i = 0; i < D_Z; ++i) sum += vals[i];
+            if (sum > 1e-6f) {
+                for (int i = 0; i < D_Z; ++i) m_zOverride[pid][i] = vals[i] / sum;
+            } else {
+                for (int i = 0; i < D_Z; ++i) m_zOverride[pid][i] = 1.0f / static_cast<float>(D_Z);
+            }
+            m_hasZOverride[pid] = true;
+        }
+    }
+
+    void ParseZOverrideStringLocked(const char* envZ) {
         if (!envZ || envZ[0] == '\0') return;
         const char* p = envZ;
         while (*p) {
@@ -1248,7 +1272,10 @@ private:
             if (!*p) break;
             char* end = NULL;
             long pid = std::strtol(p, &end, 10);
-            if (!end || *end != ':') break;
+            if (!end || end == p || *end != ':') {
+                while (*p && *p != ';') ++p;
+                continue;
+            }
             p = end + 1;
             float vals[D_Z];
             int count = 0;
@@ -1270,6 +1297,24 @@ private:
                 m_hasZOverride[pid] = true;
             }
             while (*p && *p != ';') ++p;
+        }
+    }
+
+    void ParseZOverridesLocked() {
+        const char* envZ = std::getenv("CIV5_NN_Z");
+        if (!envZ || envZ[0] == '\0') {
+            envZ = std::getenv("CIV5_NN_Z_OVERRIDES");
+        }
+        if (envZ && envZ[0] != '\0') {
+            ParseZOverrideStringLocked(envZ);
+        }
+        char keyBuf[32];
+        for (int pid = 0; pid < MAX_PLAYERS_MASK; ++pid) {
+            std::snprintf(keyBuf, sizeof(keyBuf), "CIV5_NN_Z_%d", pid);
+            const char* envZp = std::getenv(keyBuf);
+            if (envZp && envZp[0] != '\0') {
+                ParseSingleZOverrideLocked(pid, envZp);
+            }
         }
     }
 
@@ -1326,6 +1371,46 @@ inline float PlayerFlavor(CvPlayer* pPlayer, const char* name) {
     return static_cast<float>(v > 0 ? v : 0);
 }
 
+inline float PlayerFlavorAvg(
+    CvPlayer* pPlayer,
+    const char* n1,
+    const char* n2 = NULL,
+    const char* n3 = NULL,
+    const char* n4 = NULL
+) {
+    if (!pPlayer || !pPlayer->GetFlavorManager()) return 5.0f;
+    float sum = 0.0f;
+    int cnt = 0;
+    const char* names[4] = { n1, n2, n3, n4 };
+    for (int i = 0; i < 4; ++i) {
+        if (!names[i]) continue;
+        int fid = SafeFlavorId(names[i]);
+        if (fid != NO_FLAVOR) {
+            int v = pPlayer->GetFlavorManager()->GetPersonalityIndividualFlavor((FlavorTypes)fid);
+            if (v < 0) v = 0;
+            sum += static_cast<float>(v);
+            ++cnt;
+        }
+    }
+    return cnt > 0 ? (sum / static_cast<float>(cnt)) : 5.0f;
+}
+
+inline float PlayerMajorApproachBias(CvPlayer* pPlayer, CivApproachTypes eApproach) {
+    if (!pPlayer || !pPlayer->GetDiplomacyAI()) return 5.0f;
+    int v = pPlayer->GetDiplomacyAI()->GetMajorCivApproachBias(eApproach);
+    return static_cast<float>(v > 0 ? v : 0);
+}
+
+inline float PlayerMinorApproachBias(CvPlayer* pPlayer, CivApproachTypes eApproach) {
+    if (!pPlayer || !pPlayer->GetDiplomacyAI()) return 5.0f;
+    int v = pPlayer->GetDiplomacyAI()->GetMinorCivApproachBias(eApproach, true);
+    return static_cast<float>(v > 0 ? v : 0);
+}
+
+// 10D personality extraction (aligned identically to CivNeuralPolicyV3.h):
+// [0] aggression, [1] science, [2] naval, [3] wide_expansion, [4] diplomacy_gold,
+// [5] wonder_culture, [6] backstab_opportunism, [7] defensive_fortress,
+// [8] religion_faith, [9] city_state_patronage
 inline void ExtractLeaderBias10D(CvPlayer* pPlayer, float z[D_Z]) {
     if (!pPlayer) {
         for (int i = 0; i < D_Z; ++i) z[i] = 1.0f / static_cast<float>(D_Z);
@@ -1338,16 +1423,25 @@ inline void ExtractLeaderBias10D(CvPlayer* pPlayer, float z[D_Z]) {
     if (pol.GetZOverride(pid, z)) return;
     if (pol.GetCachedZ(pid, civId, turn, z)) return;
 
-    z[0] = 0.5f * (PlayerFlavor(pPlayer, "FLAVOR_OFFENSE") + PlayerFlavor(pPlayer, "FLAVOR_MILITARY_TRAINING"));
-    z[1] = PlayerFlavor(pPlayer, "FLAVOR_SCIENCE");
-    z[2] = PlayerFlavor(pPlayer, "FLAVOR_EXPANSION");
-    z[3] = 0.5f * (PlayerFlavor(pPlayer, "FLAVOR_GROWTH") + PlayerFlavor(pPlayer, "FLAVOR_INFRASTRUCTURE"));
-    z[4] = 0.5f * (PlayerFlavor(pPlayer, "FLAVOR_GOLD") + PlayerFlavor(pPlayer, "FLAVOR_I_TRADE_ORIGIN"));
-    z[5] = PlayerFlavor(pPlayer, "FLAVOR_CULTURE");
-    z[6] = PlayerFlavor(pPlayer, "FLAVOR_WONDER");
-    z[7] = PlayerFlavor(pPlayer, "FLAVOR_RELIGION");
-    z[8] = 0.5f * (PlayerFlavor(pPlayer, "FLAVOR_NAVAL") + PlayerFlavor(pPlayer, "FLAVOR_NAVAL_RECON"));
-    z[9] = PlayerFlavor(pPlayer, "FLAVOR_DIPLOMACY");
+    const float boldness = pPlayer->GetDiplomacyAI()
+        ? static_cast<float>(std::max(0, pPlayer->GetDiplomacyAI()->GetBoldness())) : 5.0f;
+    const float meanness = pPlayer->GetDiplomacyAI()
+        ? static_cast<float>(std::max(0, pPlayer->GetDiplomacyAI()->GetMeanness())) : 5.0f;
+
+    z[0] = PlayerFlavorAvg(pPlayer, "FLAVOR_OFFENSE", "FLAVOR_SIEGE", "FLAVOR_MOBILE")
+         + 0.5f * PlayerMajorApproachBias(pPlayer, CIV_APPROACH_WAR);
+    z[1] = PlayerFlavorAvg(pPlayer, "FLAVOR_SCIENCE", "FLAVOR_SPACESHIP");
+    z[2] = PlayerFlavorAvg(pPlayer, "FLAVOR_NAVAL", "FLAVOR_NAVAL_MELEE", "FLAVOR_NAVAL_RANGED", "FLAVOR_NAVAL_RECON");
+    z[3] = PlayerFlavorAvg(pPlayer, "FLAVOR_EXPANSION", "FLAVOR_GROWTH");
+    z[4] = PlayerFlavorAvg(pPlayer, "FLAVOR_GOLD", "FLAVOR_I_LAND_TRADE_ROUTE", "FLAVOR_I_SEA_TRADE_ROUTE");
+    z[5] = PlayerFlavorAvg(pPlayer, "FLAVOR_WONDER", "FLAVOR_CULTURE", "FLAVOR_GREAT_PEOPLE");
+    z[6] = (PlayerMajorApproachBias(pPlayer, CIV_APPROACH_DECEPTIVE) + boldness + meanness) / 3.0f
+         + 0.25f * PlayerFlavorAvg(pPlayer, "FLAVOR_ESPIONAGE");
+    z[7] = PlayerFlavorAvg(pPlayer, "FLAVOR_DEFENSE", "FLAVOR_CITY_DEFENSE")
+         + 0.5f * PlayerMajorApproachBias(pPlayer, CIV_APPROACH_GUARDED);
+    z[8] = 1.15f * PlayerFlavorAvg(pPlayer, "FLAVOR_RELIGION");
+    z[9] = 0.5f * (PlayerFlavorAvg(pPlayer, "FLAVOR_DIPLOMACY")
+                 + PlayerMinorApproachBias(pPlayer, CIV_APPROACH_FRIENDLY));
 
     float sum = 0.0f;
     for (int i = 0; i < D_Z; ++i) {

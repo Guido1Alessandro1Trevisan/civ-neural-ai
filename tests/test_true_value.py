@@ -45,6 +45,7 @@ from civ_ai.civ5.models.true_value_adjudicator import (  # noqa: E402
     TrueValueRidge,
     build_adjudicator_sample,
     compute_vts_baseline_scores,
+    compute_vts_from_features,
     extract_adjudicator_features,
     load_adjudicator_npz,
     predict_logits_np,
@@ -410,6 +411,14 @@ def test_training_promotion_gate_parity_equivariance_and_masking() -> None:
         seed=42,
     )
 
+    # 3-way train / val_cal / test split verification (zero eval leakage into calibration/early-stopping)
+    assert res.test_size > 0 and res.val_size > 0 and res.train_size > 0
+    assert res.train_size + res.val_size + res.test_size == len(samples)
+    assert res.selected_metrics.num_games == res.test_size
+    assert res.vts_metrics.num_games == res.test_size
+    assert res.deepsets_metrics.num_games == res.test_size
+    assert res.ridge_metrics.num_games == res.test_size
+
     # Parameter budget check (~16K params)
     n_params = res.deepsets_model.param_count()
     assert 14_000 <= n_params <= 20_000, f"Expected ~16K DeepSets params, got {n_params}"
@@ -668,11 +677,262 @@ def test_terminal_reward_mapping_invariants() -> None:
     print("[PASS] Terminal reward mapping invariants: zero-sum, [-1.25, +1.35], monotonic, dead < alive")
 
 
+def test_asymmetric_log_odds_reward_nearest_war_and_vts_parity() -> None:
+    # 1. Asymmetric log-odds reward keeps crisp gradients for struggling civs (p in [0.0001, 0.01])
+    probs_hard = np.array([0.985, 0.0039, 0.01, 0.001, 0.0001, 0.0], dtype=np.float32)
+    mask_hard = np.array([1, 1, 1, 1, 1, 0], dtype=bool)
+    rews_asym = score_to_terminal_reward_np(probs_hard, alive_mask=mask_hard, is_asymmetric=True)
+    assert float(np.min(rews_asym)) >= -1.25 - 1e-5
+    assert float(np.max(rews_asym)) <= 1.35 + 1e-5
+    assert rews_asym[5] < -1.05 and rews_asym[5] < float(np.min(rews_asym[:5]))
+    assert rews_asym[4] > -0.95  # alive floor strictly above dead
+    assert (rews_asym[3] - rews_asym[4]) > 0.05, f"Weak p=0.0001->0.001 gradient: {rews_asym[4]} -> {rews_asym[3]}"
+    assert (rews_asym[2] - rews_asym[3]) > 0.15, f"Weak p=0.001->0.01 gradient: {rews_asym[3]} -> {rews_asym[2]}"
+    assert rews_asym[0] > rews_asym[2] > rews_asym[1] > rews_asym[3] > rews_asym[4] > rews_asym[5]
+    # Permutation equivariance in asymmetric mode
+    perm = np.array([5, 2, 0, 4, 1, 3])
+    rews_asym_p = score_to_terminal_reward_np(probs_hard[perm], alive_mask=mask_hard[perm], is_asymmetric=True)
+    assert float(np.max(np.abs(rews_asym_p - rews_asym[perm]))) < 1e-6
+
+    # 2. Nearest-turn war snapshot (max t <= t_cur / nearest t <= t_prev) when exact t_cur / t_prev missing
+    rng = np.random.default_rng(303)
+    s_rows, _, e_rows, _, _ = _generate_synthetic_game(rng, game_idx=2, allow_dead=False)
+    sparse_wars = [
+        {"turn": 165, "a": 0, "b": 1, "a_warscore": 10.0, "b_warscore": -10.0, "a_warvalue_lost": 50.0, "b_warvalue_lost": 120.0},
+        {"turn": 196, "a": 0, "b": 1, "a_warscore": 45.0, "b_warscore": -45.0, "a_warvalue_lost": 90.0, "b_warvalue_lost": 380.0},
+    ]
+    feats_sp = extract_adjudicator_features(s_rows, sparse_wars, e_rows, target_turn=200, delta_window=30)
+    assert feats_sp[0, FEATURE_INDEX["active_wars_tanh"]] > 0.2
+    assert feats_sp[0, FEATURE_INDEX["warscore_tanh"]] > 0.5
+    assert feats_sp[0, FEATURE_INDEX["d30_warscore_tanh"]] > 0.4
+    assert feats_sp[1, FEATURE_INDEX["warscore_tanh"]] < -0.5
+
+    # 3. Smooth bankruptcy ramp (0.00e+00 parity) & missing-production renormalization parity
+    from civ_ai.civ5.training.dataset import compute_vts_bankrupt_penalty
+
+    assert compute_vts_bankrupt_penalty(50.0, -30.0) == 0.0
+    assert compute_vts_bankrupt_penalty(0.0, -1.0) == 0.0
+    assert compute_vts_bankrupt_penalty(0.0, -3.0) == 0.0
+    assert abs(compute_vts_bankrupt_penalty(0.0, -13.0) - 0.10) < 1e-9
+    assert abs(compute_vts_bankrupt_penalty(0.0, -23.0) - 0.20) < 1e-9
+    assert abs(compute_vts_bankrupt_penalty(0.0, -45.0) - 0.20) < 1e-9
+
+    bank_rows = []
+    gpt_cases = [10.0, -2.0, -13.0, -23.0, -40.0, 5.0]
+    gold_cases = [100.0, 0.0, 0.0, 0.0, 0.0, 50.0]
+    for t in (170, 200):
+        for p in range(6):
+            bank_rows.append({
+                "turn": t, "player": p, "alive": 1.0,
+                "cities": 4.0 + 0.5 * p, "population": 30.0 + 4.0 * p,
+                "production": 80.0 + 10.0 * p, "score": 500.0 + 20.0 * p,
+                "techs": 25.0 + p, "policies": 10.0, "gold": gold_cases[p],
+                "gold_per_turn": gpt_cases[p], "science": 100.0 + 15.0 * p,
+                "land": 60.0, "military_might": 900.0 + 100.0 * p,
+                "wonders": 1.0, "happiness": 4.0, "food": 60.0,
+                "workers": 4.0, "improved_plots": 25.0, "military_units": 10.0,
+                "soft_supply_cap": 16.0, "wars": 0.0,
+            })
+
+    def _to_csv_bytes(rows: List[Dict[str, object]]) -> bytes:
+        buf = io.StringIO()
+        wr = csv.DictWriter(buf, fieldnames=list(rows[0].keys()))
+        wr.writeheader()
+        wr.writerows(rows)
+        return buf.getvalue().encode("utf-8")
+
+    out_bank = parse_game_outcomes_v2(_to_csv_bytes(bank_rows), use_vts_terminal=True)
+    vts_ds = np.array([out_bank.terminal_vts_raw[p] for p in range(6)], dtype=np.float32)
+    vts_base = compute_vts_baseline_scores(bank_rows, target_turn=200)
+    vts_feat = compute_vts_from_features(extract_adjudicator_features(bank_rows, target_turn=200))
+    assert float(np.max(np.abs(vts_ds - vts_base))) == 0.0, f"Exact VTS parity broken: {vts_ds} vs {vts_base}"
+    assert float(np.max(np.abs(vts_ds - vts_feat))) < 1e-5, f"Feature VTS parity broken: {vts_ds} vs {vts_feat}"
+
+    # Missing-production renormalization parity
+    no_prod_rows = [{k: v for k, v in r.items() if k != "production"} for r in bank_rows]
+    out_np = parse_game_outcomes_v2(_to_csv_bytes(no_prod_rows), use_vts_terminal=True)
+    vts_ds_np = np.array([out_np.terminal_vts_raw[p] for p in range(6)], dtype=np.float32)
+    vts_base_np = compute_vts_baseline_scores(no_prod_rows, target_turn=200)
+    vts_feat_np = compute_vts_from_features(extract_adjudicator_features(no_prod_rows, target_turn=200))
+    assert float(np.max(np.abs(vts_ds_np - vts_base_np))) == 0.0
+    assert float(np.max(np.abs(vts_ds_np - vts_feat_np))) < 1e-5
+    print("[PASS] Asymmetric log-odds, nearest-turn war snapshot, smooth bankruptcy & prod-renorm VTS parity (0.00e+00)")
+
+
+def test_dataset_and_parser_p0_reward_fixes() -> None:
+    from civ_ai.civ5.training.coev_episode_parser import (
+        build_scenario_ctx,
+        pack_episode_coev1,
+        unpack_episode_coev1,
+    )
+    from civ_ai.civ5.training.dataset import (
+        D_C,
+        D_M,
+        D_S,
+        D_Z,
+        MAX_CANDS,
+        TrajBatchV2,
+        compute_decomposed_returns_v2,
+        compute_effective_terminal_r_win,
+        write_cvtraj_v2_record,
+    )
+
+    # 6-civ asymmetric T200 game:
+    #   P0: dies at T40
+    #   P1: dies at T140
+    #   P2: alive-last struggling (vts_raw < -1.0 via severe unhappiness + bankruptcy + tiny empire)
+    #   P3: alive-last slightly better than P2 (still vts_raw < -1.0 -> must strictly beat P2!)
+    #   P4: alive-mid
+    #   P5: VTS winner
+    rows: List[Dict[str, object]] = []
+    for t in (1, 40, 66, 140, 200):
+        for p in range(6):
+            alive = 1
+            if p == 0 and t > 40:
+                alive = 0
+            if p == 1 and t > 140:
+                alive = 0
+            if alive == 0:
+                rows.append({
+                    "turn": t, "player": p, "alive": 0, "cities": 0, "population": 0,
+                    "production": 0, "score": 0, "techs": 5, "policies": 2,
+                    "gold": 0, "gold_per_turn": 0, "science": 0, "land": 0,
+                    "military_might": 0, "wonders": 0, "happiness": 0,
+                })
+            elif p == 2:
+                rows.append({
+                    "turn": t, "player": p, "alive": 1, "cities": 1, "population": 3,
+                    "production": 8, "score": 120, "techs": 8, "policies": 4,
+                    "gold": 0, "gold_per_turn": -25, "science": 10, "land": 8,
+                    "military_might": 40, "wonders": 0, "happiness": -15,
+                })
+            elif p == 3:
+                rows.append({
+                    "turn": t, "player": p, "alive": 1, "cities": 1, "population": 6,
+                    "production": 16, "score": 160, "techs": 12, "policies": 5,
+                    "gold": 0, "gold_per_turn": -10, "science": 22, "land": 12,
+                    "military_might": 120, "wonders": 0, "happiness": -10,
+                })
+            elif p == 4:
+                rows.append({
+                    "turn": t, "player": p, "alive": 1, "cities": 5, "population": 45,
+                    "production": 140, "score": 700, "techs": 30, "policies": 10,
+                    "gold": 300, "gold_per_turn": 25, "science": 180, "land": 70,
+                    "military_might": 1200, "wonders": 1, "happiness": 6,
+                })
+            elif p == 5:
+                rows.append({
+                    "turn": t, "player": p, "alive": 1, "cities": 10, "population": 110,
+                    "production": 320, "score": 1600, "techs": 50, "policies": 16,
+                    "gold": 1200, "gold_per_turn": 90, "science": 450, "land": 150,
+                    "military_might": 3200, "wonders": 3, "happiness": 20,
+                })
+            else:
+                # Alive P0 (<=40) or P1 (<=140)
+                rows.append({
+                    "turn": t, "player": p, "alive": 1, "cities": 3, "population": 18,
+                    "production": 50, "score": 300, "techs": 15, "policies": 6,
+                    "gold": 100, "gold_per_turn": 8, "science": 60, "land": 35,
+                    "military_might": 400, "wonders": 0, "happiness": 2,
+                })
+
+    buf = io.StringIO()
+    wr = csv.DictWriter(buf, fieldnames=list(rows[0].keys()))
+    wr.writeheader()
+    wr.writerows(rows)
+    csv_bytes = buf.getvalue().encode("utf-8")
+
+    outcomes = parse_game_outcomes_v2(csv_bytes, use_vts_terminal=True)
+    assert outcomes.last_alive_turn[0] == 40 and outcomes.last_alive_turn[1] == 140
+    assert outcomes.terminal_vts_raw[2] < -1.0 and outcomes.terminal_vts_raw[3] < -1.0
+
+    # Alive-only _zero_sum_share in econ_share at T200: dead civs exact 0.0, alive sum to 0.0
+    assert outcomes.econ_share[0][200] == 0.0 and outcomes.econ_share[1][200] == 0.0
+    alive_econ_sum = sum(outcomes.econ_share[p][200] for p in (2, 3, 4, 5))
+    assert abs(alive_econ_sum) < 1e-6, f"Alive econ_share not zero-sum: {alive_econ_sum}"
+
+    eff_asym = compute_effective_terminal_r_win(outcomes, is_asymmetric=True)
+    assert abs(eff_asym[0] - (-1.20 + 0.15 * (40.0 / 200.0))) < 1e-6
+    assert abs(eff_asym[1] - (-1.20 + 0.15 * (140.0 / 200.0))) < 1e-6
+    assert -1.20 <= eff_asym[0] < eff_asym[1] <= -1.05
+    assert eff_asym[1] < -0.95 < eff_asym[2] < eff_asym[3] < eff_asym[4] < eff_asym[5] <= 1.35
+
+    # Verify per-step discounted r_win has ZERO ghost-turn discounting for T40 death
+    traj_turns = np.array([40, 140, 200, 200, 200, 200], dtype=np.int32)
+    traj_pids = np.array([0, 1, 2, 3, 4, 5], dtype=np.int32)
+    traj = TrajBatchV2(
+        turn=traj_turns,
+        player_id=traj_pids,
+        civ_id=np.zeros(6, dtype=np.int64),
+        hook_id=np.zeros(6, dtype=np.int64),
+        num_cands=np.full(6, 2, dtype=np.int32),
+        chosen_idx=np.zeros(6, dtype=np.int64),
+        temp=np.full(6, 0.35, dtype=np.float32),
+        log_prob=np.full(6, -0.5, dtype=np.float32),
+        z=np.zeros((6, D_Z), dtype=np.float32),
+        m=np.zeros((6, D_M), dtype=np.float32),
+        s=np.zeros((6, D_S), dtype=np.float32),
+        base_scores=np.zeros((6, MAX_CANDS), dtype=np.float32),
+        cands=np.zeros((6, MAX_CANDS, D_C), dtype=np.float32),
+        cand_mask=np.ones((6, MAX_CANDS), dtype=bool),
+    )
+    rw, _ = compute_decomposed_returns_v2(traj, outcomes, gamma=0.995, is_asymmetric=True)
+    # Even at gamma=0.995, T40 death at turn 40 has dt=0 -> exact eff_asym[0] (-1.17), NOT ghost-discounted!
+    assert abs(float(rw[0]) - eff_asym[0]) < 1e-5
+    assert abs(float(rw[1]) - eff_asym[1]) < 1e-5
+    assert float(rw[0]) < float(rw[1]) < float(rw[2]) < float(rw[3]) < float(rw[4]) < float(rw[5])
+
+    # Verify coev_episode_parser.py single-source-of-truth wiring + scenario_ctx slot 2 + gamma=0.9990
+    ctx_deity = build_scenario_ctx("boss_raid", "ERA_ANCIENT", 200, handicap="HANDICAP_DEITY", handicap_pct=100)
+    assert abs(float(ctx_deity[0]) - 1.0) < 1e-6 and abs(float(ctx_deity[2]) - 1.0) < 1e-6
+    ctx_imm = build_scenario_ctx("hard_scenario", "ERA_CLASSICAL", 200, handicap="HANDICAP_IMMORTAL", handicap_pct=100)
+    assert abs(float(ctx_imm[1]) - 1.0) < 1e-6 and abs(float(ctx_imm[2]) - 0.75) < 1e-6
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        gdir = Path(tmpdir)
+        (gdir / "summary.csv").write_bytes(csv_bytes)
+        with open(gdir / "traj_v2.cvtraj", "wb") as tf:
+            for t_v, p_v in ((20, 0), (40, 0), (140, 1), (190, 2), (190, 4), (190, 5)):
+                write_cvtraj_v2_record(
+                    tf, turn=t_v, player_id=p_v, civ_id=p_v, hook_id=0, chosen_idx=0,
+                    temp=0.35, log_prob=-0.5,
+                    z=np.zeros(D_Z, dtype=np.float32),
+                    m=np.zeros(D_M, dtype=np.float32),
+                    s=np.zeros(D_S, dtype=np.float32),
+                    base_scores=np.zeros(2, dtype=np.float32),
+                    cands=np.zeros((2, D_C), dtype=np.float32),
+                )
+        spec = {
+            "match_id": "p0_test",
+            "bucket": "boss_raid",
+            "opponent_handicap": "HANDICAP_DEITY",
+            "opponent_handicap_pct": 100,
+            "turns": 200,
+        }
+        packed = pack_episode_coev1(gdir, spec)
+        assert packed is not None
+        ep = unpack_episode_coev1(packed)
+        assert ep is not None and ep.major_game is not None
+        # Check scenario_ctx slot 2 carries Deity handicap_strength == 1.0
+        assert abs(float(ep.major_game.scenario_ctx[2]) - 1.0) < 1e-6
+        # Check default major_gamma == 0.9990 on T190 (dt=10) and T20 for P0 (dt=20 to T40 death)
+        assert abs(float(ep.major_game.r_win[0]) - (0.9990 ** 20) * eff_asym[0]) < 1e-5
+        assert abs(float(ep.major_game.r_win[1]) - eff_asym[0]) < 1e-5
+        assert abs(float(ep.major_game.r_win[3]) - (0.9990 ** 10) * eff_asym[2]) < 1e-5
+        # Check terminal_r_win array matches compute_effective_terminal_r_win exact values
+        for idx_r, pid_r in enumerate(ep.major_game.traj.player_id.tolist()):
+            assert abs(float(ep.major_game.terminal_r_win[idx_r]) - eff_asym[int(pid_r)]) < 1e-5
+
+    print("[PASS] Dataset & parser P0 fixes: T40 < T140 < alive-last < alive-mid < winner + zero ghost-turn discount + parser parity")
+
+
 def main() -> None:
     test_feature_extractor_zero_leakage_and_vts_parity()
     test_training_promotion_gate_parity_equivariance_and_masking()
     test_negative_promotion_gate_when_vts_is_oracle()
     test_terminal_reward_mapping_invariants()
+    test_asymmetric_log_odds_reward_nearest_war_and_vts_parity()
+    test_dataset_and_parser_p0_reward_fixes()
     print("\nALL TRUE VALUE ADJUDICATOR TESTS PASSED 100%!")
 
 

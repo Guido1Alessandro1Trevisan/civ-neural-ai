@@ -121,6 +121,7 @@ from civ_ai.civ5.training.coev_episode_parser import (
     pack_episode_coev1,
     unpack_episode_coev1,
 )
+from civ_ai.civ5.training import dataset as ds_mod
 from civ_ai.civ5.training.dataset import (
     D_C as MAJOR_D_C,
     MAX_CANDS as MAJOR_MAX_CANDS,
@@ -326,13 +327,45 @@ def _to_dev_pinned(t: torch.Tensor, device: torch.device) -> torch.Tensor:
     return t.to(device)
 
 
+def _filter_sd_with_support_guard(
+    sd: Dict[str, torch.Tensor],
+    cur_sd: Dict[str, torch.Tensor],
+) -> Tuple[Dict[str, torch.Tensor], bool]:
+    """Filter state_dict by matching keys/shapes while guarding against changed HL-Gauss support ranges."""
+    skip_keys: set = set()
+    sup_changed = False
+    for sup_k, head_prefs in (
+        ("value_head.supports", ("value_head.v_out.",)),
+        ("value_head.hl_head.supports", ("value_head.hl_head.logits_proj.", "value_head.hl_head.edges")),
+        ("value_head.hl_head.edges", ("value_head.hl_head.logits_proj.", "value_head.hl_head.supports")),
+        ("value_head.win_supports", ("value_head.v_win.",)),
+        ("value_head.shape_supports", ("value_head.v_shape.",)),
+    ):
+        if sup_k in sd and sup_k in cur_sd:
+            if sd[sup_k].shape != cur_sd[sup_k].shape or not bool(
+                torch.allclose(sd[sup_k].float().cpu(), cur_sd[sup_k].float().cpu(), atol=1e-4)
+            ):
+                sup_changed = True
+                skip_keys.add(sup_k)
+                for pref in head_prefs:
+                    for k in cur_sd:
+                        if k == pref or k.startswith(pref):
+                            skip_keys.add(k)
+    filtered = {
+        k: v
+        for k, v in sd.items()
+        if k not in skip_keys and k in cur_sd and cur_sd[k].shape == v.shape
+    }
+    return filtered, sup_changed
+
+
 def _load_pt_or_cvnn(model: torch.nn.Module, path: str, device: torch.device, cvnn_loader: Any) -> None:
     p = Path(path)
     if p.suffix == ".pt":
         ck = torch.load(p, map_location=device, weights_only=False)
         sd = ck["model"] if isinstance(ck, dict) and "model" in ck else ck
         cur_sd = model.state_dict()
-        filtered = {k: v for k, v in sd.items() if k in cur_sd and cur_sd[k].shape == v.shape}
+        filtered, _ = _filter_sd_with_support_guard(sd, cur_sd)
         model.load_state_dict(filtered, strict=False)
     else:
         cvnn_loader(model, str(p))
@@ -348,6 +381,7 @@ DEFAULT_HARD_SCENARIOS = (
     "HANDICAP_EMPEROR:50",
 )
 DYNAMIC_HANDICAP_LADDER: Tuple[Tuple[str, int], ...] = (
+    ("HANDICAP_KING", 25),
     ("HANDICAP_KING", 50),
     ("HANDICAP_KING", 75),
     ("HANDICAP_KING", 100),
@@ -486,10 +520,11 @@ def _parse_reset_hooks(raw: Optional[str], num_hooks: int = 7) -> List[int]:
 def reset_major_hooks(
     model: torch.nn.Module,
     hook_indices: Sequence[int],
-    beta_val: float = 0.45,
+    beta_val: float = 0.55,
 ) -> List[int]:
-    """Surgically re-initialize specified HookHeadV3/HookHead modules with small Xavier/orthogonal
-    init and set beta[h] = beta_val, leaving trunk, plan_gru, civ_emb, film_proj, cand_attn,
+    """Surgically re-initialize specified HookHeadV3/HookHead modules matching HookHeadV3.__init__
+    (kaiming_uniform_(relu) on cand_proj/pair_proj, orthogonal_(gain=0.1) on out_proj) and set
+    beta[h] = beta_val (>= BETA_MIN=0.5), leaving trunk, plan_gru, civ_emb, film_proj, cand_attn,
     value_head, and all other hooks untouched."""
     if not hook_indices:
         return []
@@ -507,9 +542,9 @@ def reset_major_hooks(
             for name, mod in head.named_modules():
                 if isinstance(mod, torch.nn.Linear):
                     if name == "out_proj" or mod.out_features == 1:
-                        torch.nn.init.orthogonal_(mod.weight, gain=0.05)
+                        torch.nn.init.orthogonal_(mod.weight, gain=0.1)
                     else:
-                        torch.nn.init.xavier_uniform_(mod.weight, gain=0.5)
+                        torch.nn.init.kaiming_uniform_(mod.weight, a=0.0, nonlinearity="relu")
                     if mod.bias is not None:
                         torch.nn.init.zeros_(mod.bias)
                 elif (
@@ -543,8 +578,13 @@ def _compute_target_budget_hook_weights(
     hook_id: torch.Tensor,
     anchor_only: Optional[torch.Tensor] = None,
     num_hooks: int = 7,
+    is_asym: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Compute per-row (w_pi, w_v) Target-Budget Hook Weights (0.0 on anchor_only, mean 1.0 on active)."""
+    """Compute per-row (w_pi, w_v) Target-Budget Hook Weights (0.0 on anchor_only, mean 1.0 on active).
+
+    When `is_asym` is supplied, enforces a minimum bucket weight floor so `hard_scenario + boss_raid`
+    receive at least `min(0.25, actual_hard_share * 2.0)` of `pi_loss` weight whenever present.
+    """
     dev = hook_id.device
     n = int(hook_id.shape[0])
     if n == 0:
@@ -576,6 +616,24 @@ def _compute_target_budget_hook_weights(
     h_idx = hook_id.long()
     w_pi = torch.where(active, table_pi[h_idx], torch.zeros(n, dtype=torch.float32, device=dev))
     w_v = torch.where(active, table_v[h_idx], torch.zeros(n, dtype=torch.float32, device=dev))
+    if is_asym is not None:
+        asym_b = is_asym.to(device=dev, dtype=torch.bool)
+        hard_f = (active & asym_b).float()
+        fair_f = (active & (~asym_b)).float()
+        n_hard_t = hard_f.sum()
+        n_fair_t = fair_f.sum()
+        has_both = (n_hard_t > 0.0) & (n_fair_t > 0.0)
+        actual_hard_share = n_hard_t / float(n_act)
+        min_hard_share = torch.clamp(actual_hard_share * 2.0, max=0.25)
+        w_hard_sum = (w_pi * hard_f).sum()
+        w_fair_sum = (w_pi * fair_f).sum()
+        w_tot = (w_hard_sum + w_fair_sum).clamp(min=1e-8)
+        cur_hard_share = w_hard_sum / w_tot
+        need_boost = has_both & (cur_hard_share < min_hard_share)
+        scale_h = (min_hard_share * w_tot) / w_hard_sum.clamp(min=1e-8)
+        scale_f = ((1.0 - min_hard_share) * w_tot) / w_fair_sum.clamp(min=1e-8)
+        boosted = torch.where(hard_f > 0.5, w_pi * scale_h, torch.where(fair_f > 0.5, w_pi * scale_f, w_pi))
+        w_pi = torch.where(need_boost, boosted, w_pi)
     w_pi = w_pi / w_pi[active].mean().clamp(min=1e-8)
     w_v = w_v / w_v[active].mean().clamp(min=1e-8)
     return w_pi, w_v
@@ -816,23 +874,57 @@ def _standardize_per_bucket_and_hook(
     num_buckets: int = 5,
     multi_bucket: Optional[bool] = None,
 ) -> torch.Tensor:
-    """Vectorized zero-sync standardization of td_win per (matchmaking bucket, hook) so Hard-scenario
-    losses never poison Fair (latest_coev / r3_baseline) advantages. Zero nested loops, zero .item() syncs."""
+    """Vectorized zero-sync standardization of advantages per (matchmaking bucket, hook) with strict
+    Fair/Hard regime isolation:
+      - Fair buckets (`bucket_id < 3`): zero-mean unit-std per `(bucket, hook)`, falling back ONLY to `(Fair, hook)`.
+      - Asym/Hard buckets (`bucket_id >= 3`: hard_scenario, boss_raid): RMS scaling (NO mean subtraction,
+        so all-loss Hard batches stay negative instead of flipping 50% positive!), falling back ONLY to
+        `(Asym, hook)` or `(bucket_id)` — NEVER pooling Fair + Hard stats!
+    """
     if vals.numel() == 0:
         return torch.zeros_like(vals)
     n_hooks = max(7, int(num_hooks))
     n_buckets = max(len(_BUCKET_TO_ID), int(num_buckets))
-    h_idx = hook_id.long().clamp(0, n_hooks - 1)
-    out = _standardize_per_hook_fast(vals, h_idx, num_hooks=n_hooks)
-    if multi_bucket is False:
-        return out
     stat_dtype = torch.float32 if vals.device.type == "mps" else torch.float64
     vf = vals.to(dtype=stat_dtype)
     b_idx = bucket_id.long().clamp(0, n_buckets - 1)
+    h_idx = hook_id.long().clamp(0, n_hooks - 1)
+    is_asym = b_idx >= 3
+    regime_idx = is_asym.long()
     ones = torch.ones_like(vf)
 
+    # Regime-isolated (is_asym, hook_id) stats: 2 * n_hooks cells (NEVER pools Fair + Hard)
+    rh_key = regime_idx * n_hooks + h_idx
+    n_rh = 2 * n_hooks
+    rh_cnt = torch.zeros(n_rh, dtype=stat_dtype, device=vals.device)
+    rh_s1 = torch.zeros(n_rh, dtype=stat_dtype, device=vals.device)
+    rh_s2 = torch.zeros(n_rh, dtype=stat_dtype, device=vals.device)
+    rh_cnt.scatter_add_(0, rh_key, ones)
+    rh_s1.scatter_add_(0, rh_key, vf)
+    rh_s2.scatter_add_(0, rh_key, vf * vf)
+    rh_safe = rh_cnt.clamp(min=1.0)
+    rh_mean = rh_s1 / rh_safe
+    rh_var = (rh_s2 / rh_safe - rh_mean * rh_mean).clamp(min=0.0)
+    rh_std = torch.sqrt(rh_var) + 1e-8
+    rh_rms = torch.sqrt(rh_s2 / rh_safe).clamp(min=1e-4)
+
+    fair_fallback = ((vf - rh_mean[rh_key]) / rh_std[rh_key])
+    fair_fallback = torch.where(rh_cnt[rh_key] > 0.0, fair_fallback, torch.zeros_like(fair_fallback))
+
+    # Per-bucket stats (for Asym bucket-only fallback and count gate)
     b_cnt = torch.zeros(n_buckets, dtype=stat_dtype, device=vals.device)
+    b_s2 = torch.zeros(n_buckets, dtype=stat_dtype, device=vals.device)
     b_cnt.scatter_add_(0, b_idx, ones)
+    b_s2.scatter_add_(0, b_idx, vf * vf)
+    b_rms = torch.sqrt(b_s2 / b_cnt.clamp(min=1.0)).clamp(min=1e-4)
+
+    asym_rh_norm = vf / rh_rms[rh_key]
+    asym_b_norm = vf / b_rms[b_idx]
+    asym_fallback = torch.where(rh_cnt[rh_key] >= 8.0, asym_rh_norm, asym_b_norm)
+    fallback = torch.where(is_asym, asym_fallback, fair_fallback)
+
+    if multi_bucket is False:
+        return fallback.to(dtype=vals.dtype)
 
     bh_key = b_idx * n_hooks + h_idx
     n_cells = n_buckets * n_hooks
@@ -847,9 +939,15 @@ def _standardize_per_bucket_and_hook(
     bh_mean = bh_s1 / safe_cnt
     bh_var = (bh_s2 / safe_cnt - bh_mean * bh_mean).clamp(min=0.0)
     bh_std = torch.sqrt(bh_var) + 1e-8
-    bh_norm = ((vf - bh_mean[bh_key]) / bh_std[bh_key]).to(dtype=vals.dtype)
+    bh_rms = torch.sqrt(bh_s2 / safe_cnt).clamp(min=1e-4)
+
+    bh_norm = torch.where(
+        is_asym,
+        vf / bh_rms[bh_key],
+        (vf - bh_mean[bh_key]) / bh_std[bh_key],
+    )
     use_bh = (b_cnt[b_idx] >= 16.0) & (bh_cnt[bh_key] >= 8.0)
-    return torch.where(use_bh, bh_norm, out)
+    return torch.where(use_bh, bh_norm, fallback).to(dtype=vals.dtype)
 
 
 def _scale_rms_per_bucket_and_hook(
@@ -952,7 +1050,13 @@ def _standardize_per_bucket_hook_phase(
     mean = s1 / safe_cnt
     var = (s2 / safe_cnt - mean * mean).clamp(min=0.0)
     std = torch.sqrt(var) + 1e-8
-    bhp_norm = ((vf - mean[bhp_key]) / std[bhp_key]).to(dtype=vals.dtype)
+    rms = torch.sqrt(s2 / safe_cnt).clamp(min=1e-4)
+    is_asym = b_idx >= 3
+    bhp_norm = torch.where(
+        is_asym,
+        vf / rms[bhp_key],
+        (vf - mean[bhp_key]) / std[bhp_key],
+    ).to(dtype=vals.dtype)
     use_bhp = cnt[bhp_key] >= 16.0
     return torch.where(use_bhp, bhp_norm, bh_fallback)
 
@@ -974,18 +1078,20 @@ def compute_vtrace_gae(
     log_ratio_np: Optional[np.ndarray] = None,
     anchor_only_np: Optional[np.ndarray] = None,
     vw_risk_np: Optional[np.ndarray] = None,
+    clip_rho: Optional[float] = None,
+    return_rho_pg: bool = False,
 ):
     """Vectorized Turn-Level Collapsed IMPALA V-trace / GAE + AlphaStar UPGO across all trajectories.
 
-    Wave 8 Turn-Level V-Trace Collapse:
+    Wave 8/9 Turn-Level V-Trace Collapse:
       - Eliminates `dt == 0` intra-turn critic chatter by collapsing unique turns `t_0 < t_1 < ... < t_M`
         (`dt >= 1`) before running the reverse V-trace/UPGO backup:
           * `V_turn = mean(V(s_i) for i in turn)`
-          * `rho_turn = min(1.0, exp(mean(log_pi - log_mu)))` (falls back to geometric mean of `rho_i` <= 1)
-      - Assigns each decision `i` in turn `t_j` its own:
-          * `adv_i = rho_pg_i * (r_tj + gamma^dt_j * (V_turn_{j+1} + lam^dt_j * vtd_{j+1}) - V(s_i))`
-          * `td_vw_i = v_target_w[j] - V_w(s_i)` (so `V_w(s_i) + td_vw_i == v_target_w[j]`)
-          * `upgo_adv_i = g_upgo_turn[j] - V_w(s_i)`
+          * `ut_rho = min(min(1.0, clip_rho), exp(mean(log_pi - log_mu)))`
+          * `ut_c   = min(1.0, exp(clip(sum(log_pi - log_mu), -10, 0)))` (1 wildly off-policy step cuts trace)
+      - Returns UNMULTIPLIED `adv_w`, `adv_s` (and `rho_pg` separately when `return_rho_pg=True`) so
+        advantage standardization NEVER sign-flips low-`rho_pg` losing moves positive; caller multiplies
+        by `rho_pg[idx]` INSIDE `pi_loss`!
       - Optional `vw_risk_np`: when supplied (e.g. CVaR_0.25 risk-aware baseline on asymmetric rows),
         computes policy advantages `adv_w` against the risk-aware value stream while keeping critic
         targets `td_vw` unbiased on `E[Z]` (`vw_np`).
@@ -997,6 +1103,7 @@ def compute_vtrace_gae(
     td_vw_np = np.zeros(n, dtype=np.float32)
     td_vs_np = np.zeros(n, dtype=np.float32)
     upgo_adv_np = np.zeros(n, dtype=np.float32)
+    rho_pg_np = np.zeros(n, dtype=np.float32)
     if anchor_only_np is not None:
         valid_pidxs = [g[2][~anchor_only_np[g[2]]] for g in traj_groups if g[2].shape[0] > 0]
         valid_pidxs = [p for p in valid_pidxs if p.shape[0] > 0]
@@ -1004,7 +1111,11 @@ def compute_vtrace_gae(
         valid_pidxs = [g[2] for g in traj_groups if g[2].shape[0] > 0]
     if not valid_pidxs or n == 0:
         if return_details:
+            if return_rho_pg:
+                return adv_w_np, adv_s_np, td_vw_np, td_vs_np, upgo_adv_np, rho_pg_np
             return adv_w_np, adv_s_np, td_vw_np, td_vs_np, upgo_adv_np
+        if return_rho_pg:
+            return adv_w_np, adv_s_np, rho_pg_np
         return adv_w_np, adv_s_np
 
     gamma_w = float(gamma_g)
@@ -1048,18 +1159,20 @@ def compute_vtrace_gae(
         vw_risk_all_f64 = vw_all_f64
         ut_vw_risk = ut_vw
 
+    rho_v_cap = min(1.0, float(clip_rho)) if clip_rho is not None else 1.0
     if log_ratio_np is not None:
         lr_s = np.clip(log_ratio_np[all_idx].astype(np.float64, copy=False), -10.0, 10.0)
         mean_lr = np.bincount(turn_group_id, weights=lr_s, minlength=num_ut) / ut_counts
-        ut_rho = np.minimum(1.0, np.exp(np.clip(mean_lr, -10.0, 10.0)))
-        ut_c = ut_rho
+        sum_lr = np.bincount(turn_group_id, weights=lr_s, minlength=num_ut)
+        ut_rho = np.minimum(rho_v_cap, np.exp(np.clip(mean_lr, -10.0, 10.0)))
+        ut_c = np.minimum(1.0, np.exp(np.clip(sum_lr, -10.0, 0.0)))
     else:
         log_rho_s = np.log(np.maximum(rho_np[all_idx].astype(np.float64, copy=False), 1e-8))
         mean_log_rho = np.bincount(turn_group_id, weights=log_rho_s, minlength=num_ut) / ut_counts
-        ut_rho = np.minimum(1.0, np.exp(mean_log_rho))
+        ut_rho = np.minimum(rho_v_cap, np.exp(mean_log_rho))
         log_c_s = np.log(np.maximum(c_np[all_idx].astype(np.float64, copy=False), 1e-8))
-        mean_log_c = np.bincount(turn_group_id, weights=log_c_s, minlength=num_ut) / ut_counts
-        ut_c = np.minimum(1.0, np.exp(mean_log_c))
+        sum_log_c = np.bincount(turn_group_id, weights=log_c_s, minlength=num_ut)
+        ut_c = np.minimum(1.0, np.exp(np.clip(sum_log_c, -10.0, 0.0)))
 
     ut_lens = np.bincount(ut_traj, minlength=num_traj)
     ut_ends = np.cumsum(ut_lens) - 1
@@ -1172,13 +1285,21 @@ def compute_vtrace_gae(
     ut_boot_s = ut_rs + ut_disc_s * ut_next_vs + ut_disc_lam_s * ut_next_vtd_s
 
     rho_pg_s = rho_np[all_idx].astype(np.float64, copy=False)
-    adv_w_np[all_idx] = (rho_pg_s * (ut_boot_w[turn_group_id] - vw_risk_all_f64)).astype(np.float32)
-    adv_s_np[all_idx] = (rho_pg_s * (ut_boot_s[turn_group_id] - vs_all_f64)).astype(np.float32)
+    if clip_rho is not None:
+        rho_pg_s = np.minimum(float(clip_rho), rho_pg_s)
+    # Return unmultiplied advantages + separate rho_pg so standardization never sign-flips losing moves!
+    adv_w_np[all_idx] = (ut_boot_w[turn_group_id] - vw_risk_all_f64).astype(np.float32)
+    adv_s_np[all_idx] = (ut_boot_s[turn_group_id] - vs_all_f64).astype(np.float32)
+    rho_pg_np[all_idx] = rho_pg_s.astype(np.float32)
     td_vw_np[all_idx] = (ut_v_target_w[turn_group_id] - vw_all_f64).astype(np.float32)
     td_vs_np[all_idx] = (ut_v_target_s[turn_group_id] - vs_all_f64).astype(np.float32)
     upgo_adv_np[all_idx] = (ut_g_upgo[turn_group_id] - vw_all_f64).astype(np.float32)
     if return_details:
+        if return_rho_pg:
+            return adv_w_np, adv_s_np, td_vw_np, td_vs_np, upgo_adv_np, rho_pg_np
         return adv_w_np, adv_s_np, td_vw_np, td_vs_np, upgo_adv_np
+    if return_rho_pg:
+        return adv_w_np, adv_s_np, rho_pg_np
     return adv_w_np, adv_s_np
 
 
@@ -1378,10 +1499,16 @@ def parse_coev_episode_tar_bytes(
     cities_lost: Dict[int, int] = {}
     nn_won: Optional[bool] = None
     winner_player: int = -1
+    eff_term_r_win: Dict[int, float] = {}
     if summary_bytes:
         try:
             outcomes = parse_game_outcomes_v2(summary_bytes, wars_csv=wars_bytes, events_csv=events_bytes)
-            player_r_win = {int(k): float(v) for k, v in outcomes.terminal_r_win.items()}
+            _eff_rw_fn = getattr(ds_mod, "compute_effective_terminal_r_win", None)
+            if callable(_eff_rw_fn):
+                eff_term_r_win = _eff_rw_fn(outcomes, is_asymmetric=(bucket in ("hard_scenario", "boss_raid")))
+            else:
+                eff_term_r_win = outcomes.terminal_r_win
+            player_r_win = {int(k): float(v) for k, v in eff_term_r_win.items()}
             cities_captured = {int(k): int(v) for k, v in outcomes.cities_captured.items()}
             cities_lost = {int(k): int(v) for k, v in outcomes.cities_lost.items()}
             winner_player = int(outcomes.winner_player)
@@ -1405,7 +1532,7 @@ def parse_coev_episode_tar_bytes(
                 is_asymmetric=(bucket in ("hard_scenario", "boss_raid")),
             )
             term_r_win = np.array(
-                [float(outcomes.terminal_r_win.get(int(pid), 0.0)) for pid in traj.player_id],
+                [float(eff_term_r_win.get(int(pid), 0.0)) for pid in traj.player_id],
                 dtype=np.float32,
             )
             spec_turns = int(spec.get("turns") or outcomes.max_turn or 150)
@@ -3596,7 +3723,9 @@ class CoEvLearnerServer:
         self.hard_scenarios = _parse_hard_scenarios(getattr(args, "hard_scenarios", ",".join(DEFAULT_HARD_SCENARIOS)))
         self.boss_raid_rungs = _parse_hard_scenarios(getattr(args, "boss_raid_rungs", ",".join(DEFAULT_BOSS_RAID_RUNGS)))
         self.dynamic_handicap = bool(getattr(args, "dynamic_handicap", False))
-        self.hard_prob = max(0.0, min(1.0, float(getattr(args, "hard_prob", 0.20))))
+        raw_hard_prob = getattr(args, "hard_prob", None)
+        self._hard_prob_explicit = raw_hard_prob is not None
+        self.hard_prob = max(0.0, min(1.0, float(raw_hard_prob if raw_hard_prob is not None else 0.20)))
         self.boss_raid_prob = max(0.0, min(1.0, float(getattr(args, "boss_raid_prob", 0.0))))
         self.aux_coef = max(0.0, float(getattr(args, "aux_coef", 0.0)))
         self.sharp_opp_z_prob = max(0.0, min(1.0, float(getattr(args, "sharp_opp_z_prob", 0.25))))
@@ -3615,8 +3744,10 @@ class CoEvLearnerServer:
         self.use_spo = bool(getattr(args, "use_spo", True))
         self.use_cispo = bool(getattr(args, "use_cispo", False))
         self.parseval_coef = max(0.0, float(getattr(args, "parseval_coef", 0.0)))
-        self.max_hard_total = max(0.0, min(0.50, float(getattr(args, "max_hard_total", 0.18))))
-        self.fair_health_min_updates = max(0, int(getattr(args, "fair_health_min_updates", 15)))
+        raw_mht = getattr(args, "max_hard_total", None)
+        self._max_hard_total_explicit = raw_mht is not None
+        self.max_hard_total = max(0.0, min(0.50, float(raw_mht if raw_mht is not None else 0.18)))
+        self.fair_health_min_updates = max(0, int(getattr(args, "fair_health_min_updates", 25)))
         self.reset_hooks: List[int] = _parse_reset_hooks(getattr(args, "reset_hooks", ""), num_hooks=7)
         self.upgo_coef = max(0.0, float(getattr(args, "upgo_coef", 0.10)))
         self.kl_fixed_coef = max(0.0, float(getattr(args, "kl_fixed_coef", 0.010)))
@@ -3629,9 +3760,10 @@ class CoEvLearnerServer:
         self._hard_outcomes: Deque[Tuple[str, int, bool]] = collections.deque(maxlen=64)
         self._boss_raid_outcomes: Deque[Tuple[str, int, bool]] = collections.deque(maxlen=64)
         self._rung_outcomes: Deque[bool] = collections.deque(maxlen=64)
-        self._r3_outcomes: Deque[float] = collections.deque(maxlen=64)
+        self._r3_outcomes: Deque[float] = collections.deque(maxlen=256)
         self._r3_bt_delta: float = 0.0
         self._fair_health_throttled: bool = False
+        self._fair_health_throttled_at_upd: int = -1
         self._sharp_z_bandit: Dict[str, Dict[str, float]] = {
             name: {"w_ema": 0.5, "games": 0.0} for name in SHARP_ARCHETYPE_NAMES
         }
@@ -3767,8 +3899,8 @@ class CoEvLearnerServer:
                 bumped_g = self._major_raw_model.bump_gamma_attn(0.05)
                 _log(f"[major] bump_gamma_attn(0.05) after loading {init_major_path.name} -> gamma_attn={bumped_g:+.4f}")
         if self.reset_hooks:
-            done_hooks = reset_major_hooks(self._major_raw_model, self.reset_hooks, beta_val=0.45)
-            _log(f"[major] --reset-hooks surgically re-initialized hooks {done_hooks} (beta=0.45)")
+            done_hooks = reset_major_hooks(self._major_raw_model, self.reset_hooks, beta_val=0.55)
+            _log(f"[major] --reset-hooks surgically re-initialized hooks {done_hooks} (beta=0.55)")
         if args.init_cs_weights and Path(args.init_cs_weights).exists():
             _load_pt_or_cvnn(self.cs_model, args.init_cs_weights, self.minor_device, load_cvnn_role)
         if args.init_barb_weights and Path(args.init_barb_weights).exists():
@@ -3916,8 +4048,8 @@ class CoEvLearnerServer:
         raw_m = self._major_raw_model
         major_actor_groups: List[Dict[str, Any]] = []
         if self.arch == "v3":
-            # SimBa-exact weight decay: 5e-3 on 2D linear weights, 0.0 on norms/biases/beta/gamma_attn, 1e-4 on plan_gru
-            simba_wd = 5e-3
+            # SimBa weight decay wired from --weight-decay on 2D linear weights, 0.0 on norms/biases/beta/gamma_attn, 1e-4 on plan_gru
+            simba_wd = base_wd
             trunk_mods = (raw_m.state_in, raw_m.state_blocks, raw_m.final_rms)
             state_w = [p for m in trunk_mods for _, p in m.named_parameters() if p.ndim >= 2]
             state_b = [p for m in trunk_mods for _, p in m.named_parameters() if p.ndim < 2]
@@ -4043,11 +4175,13 @@ class CoEvLearnerServer:
             f"Major optimizer param group mismatch for arch={self.arch}: "
             f"{len(grouped_ids)}/{len(set(grouped_ids))} vs {expected_opt_params}"
         )
-        adamw_kw: Dict[str, Any] = {"betas": (0.9, 0.95), "eps": 1e-5}
+        adamw_kw: Dict[str, Any] = {"betas": (0.9, 0.98), "eps": 1e-5}
         if self.major_device.type == "cuda":
             adamw_kw["fused"] = True
         self.major_actor_optimizer = torch.optim.AdamW(major_actor_groups, **adamw_kw)
         self.major_critic_optimizer = torch.optim.AdamW(major_critic_groups, **adamw_kw)
+        self._major_actor_base_lrs: List[float] = [float(pg["lr"]) for pg in self.major_actor_optimizer.param_groups]
+        self._major_critic_base_lrs: List[float] = [float(pg["lr"]) for pg in self.major_critic_optimizer.param_groups]
         self.major_optimizer = self.major_actor_optimizer
 
         minor_adam_kw: Dict[str, Any] = {"fused": True} if self.minor_device.type == "cuda" else {}
@@ -4300,16 +4434,23 @@ class CoEvLearnerServer:
     def _compute_mix_probs(self, hard_cap: float) -> Tuple[float, float, float, float, float]:
         mix_norm = list(self._mix_norm_base)
         h_cap = max(0.0, min(1.0, float(hard_cap)))
-        if self.boss_raid_prob > 0.0:
-            p_boss = self.boss_raid_prob
-            p_hard = min(mix_norm[3], h_cap)
+        p_boss = self.boss_raid_prob
+        if self._fair_health_throttled and p_boss > 0.0:
+            # Throttle Boss Raid FIRST (down to 0.03) before touching 3v3 hard_scenario
+            p_boss = min(p_boss, 0.03)
+        use_hard_direct = bool(self.dynamic_handicap or self._hard_prob_explicit)
+        enforce_mht = bool(self.boss_raid_prob > 0.0 or self._max_hard_total_explicit)
+        if p_boss > 0.0 or use_hard_direct:
+            p_hard = h_cap if use_hard_direct else min(mix_norm[3], h_cap)
+            if enforce_mht:
+                p_hard = min(p_hard, max(0.0, self.max_hard_total - p_boss))
             rem = max(0.0, 1.0 - p_hard - p_boss)
             non_hard = mix_norm[0] + mix_norm[1] + mix_norm[2]
             if non_hard > 0.0:
                 scale = rem / non_hard
                 return (mix_norm[0] * scale, mix_norm[1] * scale, mix_norm[2] * scale, p_hard, p_boss)
             return (rem, 0.0, 0.0, p_hard, p_boss)
-        if (self.dynamic_handicap or self._fair_health_throttled) and mix_norm[3] > h_cap:
+        if self._fair_health_throttled and mix_norm[3] > h_cap:
             non_hard = mix_norm[0] + mix_norm[1] + mix_norm[2]
             if non_hard > 0.0:
                 scale = (1.0 - h_cap) / non_hard
@@ -4318,42 +4459,50 @@ class CoEvLearnerServer:
         return (mix_norm[0], mix_norm[1], mix_norm[2], mix_norm[3], 0.0)
 
     def _refresh_fair_health_throttle(self) -> None:
-        """Schmitt-Trigger Fair-Health Hysteresis:
-        - Waits until `major` completes at least `--fair-health-min-updates` (default 15) so
-          early warm-up / `--reset-hooks` settling never permanently pins `hard_prob=0.05`.
-        - Throttle hard_prob -> 0.05 ONLY when (r3_n >= 24 and r3_wr < 0.68) OR (min_pin_n >= 24 and min_pin_wr < 0.44).
-        - Recover ONLY when (r3_wr is None or r3_wr >= 0.74) AND (min_pin_wr is None or min_pin_wr >= 0.49).
+        """Schmitt-Trigger Fair-Health Hysteresis calibrated for stochastic VTS:
+        - Waits until `major` completes at least `--fair-health-min-updates` (default 25) so
+          early warm-up / `--reset-hooks` settling never permanently throttles hard curriculum.
+        - Throttle p_boss -> 0.03 first, hard_prob -> min_hard (0.15) ONLY when
+          (r3_n >= 24 and r3_wr < 0.56) OR (min_pin_n >= 24 and min_pin_wr < 0.44).
+        - Recover ONLY after a 10-update recovery cooldown AND when
+          (r3_wr is None or r3_wr >= 0.63) AND (min_pin_wr is None or min_pin_wr >= 0.49).
         """
-        if self.fair_health_min_updates > 0:
-            with self._metrics_lock:
-                major_updates = int(self._role_metrics["major"]["updates"])
-            if major_updates < self.fair_health_min_updates:
-                return
+        with self._metrics_lock:
+            major_updates = int(self._role_metrics["major"]["updates"])
+        if self.fair_health_min_updates > 0 and major_updates < self.fair_health_min_updates:
+            return
         min_pin_wr, min_pin_n = self.pools["major"].get_min_pinned_wr(min_total_games=24, min_entry_games=8)
         msg: Optional[str] = None
         with self._match_lock:
             r3_n = len(self._r3_outcomes)
             r3_wr = (sum(self._r3_outcomes) / float(r3_n)) if r3_n >= 24 else None
             trip_throttle = (
-                (r3_n >= 24 and r3_wr is not None and r3_wr < 0.68)
+                (r3_n >= 24 and r3_wr is not None and r3_wr < 0.56)
                 or (min_pin_n >= 24 and min_pin_wr is not None and min_pin_wr < 0.44)
             )
+            cooldown_elapsed = (
+                self._fair_health_throttled_at_upd < 0
+                or (major_updates - self._fair_health_throttled_at_upd) >= 10
+            )
             can_recover = (
-                (r3_wr is None or r3_wr >= 0.74)
+                cooldown_elapsed
+                and (r3_wr is None or r3_wr >= 0.63)
                 and (min_pin_wr is None or min_pin_wr >= 0.49)
             )
             if trip_throttle and not self._fair_health_throttled:
                 self._fair_health_throttled = True
-                self.mix_probs = self._compute_mix_probs(min(self.hard_prob, 0.05))
+                self._fair_health_throttled_at_upd = major_updates
+                self.mix_probs = self._compute_mix_probs(min(self.hard_prob, 0.15))
                 msg = (
-                    f"[fair-health] THROTTLE hard_prob -> {self.mix_probs[3]:.3f} "
+                    f"[fair-health] THROTTLE hard_prob -> {self.mix_probs[3]:.3f}, boss_prob -> {self.mix_probs[4]:.3f} "
                     f"(r3_wr={r3_wr if r3_wr is not None else 'n/a'}, min_pinned_wr={min_pin_wr if min_pin_wr is not None else 'n/a'})"
                 )
             elif can_recover and self._fair_health_throttled:
                 self._fair_health_throttled = False
+                self._fair_health_throttled_at_upd = -1
                 self.mix_probs = self._base_mix_probs
                 msg = (
-                    f"[fair-health] RECOVERED hard_prob -> {self.mix_probs[3]:.3f} "
+                    f"[fair-health] RECOVERED hard_prob -> {self.mix_probs[3]:.3f}, boss_prob -> {self.mix_probs[4]:.3f} "
                     f"(r3_wr={r3_wr if r3_wr is not None else 'n/a'}, min_pinned_wr={min_pin_wr if min_pin_wr is not None else 'n/a'})"
                 )
         if msg:
@@ -5000,7 +5149,8 @@ class CoEvLearnerServer:
                 else:
                     handicap, handicap_pct = self._match_rng.choice(self.hard_scenarios)
                     map_script = self._match_rng.choice(HARD_STRESS_MAPS)
-                k_hard = _sample_hard_seat_count(self._match_rng, num_civs)
+                # Strictly 3v3 mirror seats for hard_scenario (fixes 3v3 comment vs 2v4/1v5 mismatch)
+                k_hard = max(1, num_civs // 2)
                 major_mask = _random_k_mask(self._match_rng, num_civs, k_hard)
 
             # Zero-cheat nuance curriculum on Prince matches (+ multi-era starts on Boss Raid):
@@ -5033,10 +5183,13 @@ class CoEvLearnerServer:
                     turns = min(turns, ERA_TURN_CAPS.get(era, 150))
 
             # Sharp-temp sparring mix: 70% actor_temp (0.35) / 30% sharp_actor_temp (0.15)
+            # Run hard_scenario / boss_raid at lower temp <= 0.35 so stochastic noise doesn't crush hard games.
             if self.sharp_temp_prob > 0.0 and self._match_rng.random() < self.sharp_temp_prob:
                 match_temp = self.sharp_actor_temp
             else:
                 match_temp = float(self.args.actor_temp)
+            if bucket in ("hard_scenario", "boss_raid"):
+                match_temp = min(match_temp, 0.35)
 
             seed = self._match_rng.randint(1, 2_000_000_000)
 
@@ -5243,6 +5396,8 @@ class CoEvLearnerServer:
         pct = int(ep.handicap_pct)
         won = bool(ep.nn_won)
         promo_msg: Optional[str] = None
+        with self._metrics_lock:
+            major_updates = int(self._role_metrics["major"]["updates"])
         with self._match_lock:
             self._hard_outcomes.append((h_norm, pct, won))
             if self.dynamic_handicap:
@@ -5250,7 +5405,7 @@ class CoEvLearnerServer:
                 if (h_norm, pct) == (cur_h, cur_pct):
                     self._rung_outcomes.append(won)
                     n_rung = len(self._rung_outcomes)
-                    if n_rung >= 32:
+                    if n_rung >= 32 and major_updates >= self.fair_health_min_updates:
                         rung_wr = sum(1 for w in self._rung_outcomes if w) / n_rung
                         if rung_wr >= 0.50 and self._handicap_rung_idx < len(DYNAMIC_HANDICAP_LADDER) - 1:
                             old_lbl = _format_handicap_rung(cur_h, cur_pct)
@@ -5293,7 +5448,7 @@ class CoEvLearnerServer:
         seat_offset = math.log(float(k_seats) / float(max(1, n_tot - k_seats)))
         with self._match_lock:
             p_pred = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, self._r3_bt_delta + seat_offset))))
-            self._r3_bt_delta = max(-4.0, min(4.0, self._r3_bt_delta + 0.35 * (y - p_pred)))
+            self._r3_bt_delta = max(-4.0, min(4.0, self._r3_bt_delta + 0.05 * (y - p_pred)))
             obs_cal = (1.0 / (1.0 + math.exp(-self._r3_bt_delta))) if asymmetric else y
             self._r3_outcomes.append(float(obs_cal))
 
@@ -5582,7 +5737,8 @@ class CoEvLearnerServer:
                 is_anchor_raw[anchor_raw_idx] = True
                 keep_idx = np.sort(np.concatenate([keep_idx, anchor_raw_idx]))
 
-        # 3. Cap total steps to <= max_major_steps (default 250K) by dropping oldest replay games first
+        # 3. Cap total steps to <= max_major_steps (default 250K), prioritizing hard_scenario games first
+        #    so scarce hard curriculum isn't truncated away before older fair replay games.
         max_steps = int(getattr(self.args, "max_major_steps", 250000))
         if max_steps > 0 and keep_idx.shape[0] > max_steps:
             g_cur = game_idx_raw[keep_idx]
@@ -5590,12 +5746,20 @@ class CoEvLearnerServer:
             total = 0
             keep_g_mask = np.zeros(n_games, dtype=bool)
             any_kept = False
-            for gi in range(n_games - 1, -1, -1):
+            hard_gis = [
+                gi for gi in range(n_games - 1, -1, -1)
+                if getattr(games[gi], "bucket", "latest_coev") == "hard_scenario"
+            ]
+            other_gis = [
+                gi for gi in range(n_games - 1, -1, -1)
+                if getattr(games[gi], "bucket", "latest_coev") != "hard_scenario"
+            ]
+            for gi in hard_gis + other_gis:
                 cnt = int(g_counts[gi])
                 if cnt == 0:
                     continue
                 if any_kept and total + cnt > max_steps:
-                    break
+                    continue
                 keep_g_mask[gi] = True
                 any_kept = True
                 total += cnt
@@ -5883,6 +6047,12 @@ class CoEvLearnerServer:
         with self._metrics_lock:
             upd_idx = int(self._role_metrics["major"]["updates"])
         prog = self._compute_progress(upd_idx)
+        # Cosine LR decay (lr -> 0.15 * lr over total_updates / prog) for both major actor and critic optimizers
+        lr_scale = 0.15 + 0.85 * 0.5 * (1.0 + math.cos(math.pi * max(0.0, min(1.0, prog))))
+        for pg, base_lr in zip(self.major_actor_optimizer.param_groups, self._major_actor_base_lrs):
+            pg["lr"] = base_lr * lr_scale
+        for pg, base_lr in zip(self.major_critic_optimizer.param_groups, self._major_critic_base_lrs):
+            pg["lr"] = base_lr * lr_scale
         alpha_start = float(self.args.alpha_start)
         alpha_end = float(self.args.alpha_end)
         base_alpha = float(alpha_end + (alpha_start - alpha_end) * 0.5 * (1.0 + math.cos(math.pi * prog)))
@@ -6131,15 +6301,16 @@ class CoEvLearnerServer:
             rw_np = data["r_win_np"]
             rs_np = data["r_shape_np"]
             turn_np = data["turn_np"]
-            adv_w_np, adv_s_np, td_vw_np, td_vs_np, upgo_adv_np = compute_vtrace_gae(
+            adv_w_np, adv_s_np, td_vw_np, td_vs_np, upgo_adv_np, rho_pg_np = compute_vtrace_gae(
                 traj_groups, turn_np, rw_np, rs_np, vw_np, vs_np, rho_np, c_np, n,
                 self.gamma_win, gae_lam=gae_lam, gamma_shape=self.gamma_shape, return_details=True,
                 log_ratio_np=log_ratio_np, anchor_only_np=data["anchor_only_np"], vw_risk_np=vw_risk_np,
+                clip_rho=clip_rho, return_rho_pg=True,
             )
 
-            # Single stacked H2D transfer for all 5 V-trace/UPGO arrays
+            # Single stacked H2D transfer for all 6 V-trace/UPGO/rho_pg arrays
             vtrace_out_t = _to_dev(
-                torch.from_numpy(np.stack([adv_w_np, adv_s_np, td_vw_np, td_vs_np, upgo_adv_np], axis=0)),
+                torch.from_numpy(np.stack([adv_w_np, adv_s_np, td_vw_np, td_vs_np, upgo_adv_np, rho_pg_np], axis=0)),
                 dev,
             )
             td_win = vtrace_out_t[0]
@@ -6147,6 +6318,7 @@ class CoEvLearnerServer:
             td_vw = vtrace_out_t[2]
             td_vs = vtrace_out_t[3]
             upgo_adv_t = vtrace_out_t[4]
+            rho_pg_all = vtrace_out_t[5]
             v_win_t = old_v_win + td_vw
             v_shp_t = old_v_shape + td_vs
             t_vtrace = time.perf_counter()
@@ -6208,11 +6380,13 @@ class CoEvLearnerServer:
                 torch.full((n_act,), float(alpha), dtype=torch.float32, device=dev),
             )
             # Apply MoDA max=-0.05 clamp AFTER per-(bucket, hook) standardization (zero Fair<->Hard leakage!)
+            # Skip redundant second standardization for is_asym rows where alpha == 0.
             adv_raw_act = adv_win_n + alpha_row_act * gated_shp
             adv_std_act = _standardize_per_bucket_and_hook(
                 adv_raw_act, hook_act, bucket_act, dev,
                 num_hooks=n_hooks_const, num_buckets=n_buckets_const, multi_bucket=has_multi_bucket,
             )
+            adv_std_act = torch.where(is_asym_act, adv_win_n, adv_std_act)
             adv_norm_act = torch.where(adv_win_n < -0.25, torch.clamp(adv_std_act, max=-0.05), adv_std_act)
 
             adv_norm = torch.zeros(n, dtype=torch.float32, device=dev)
@@ -6220,10 +6394,18 @@ class CoEvLearnerServer:
             adv_norm[active_idx] = adv_norm_act
             upgo_adv_pos[active_idx] = upgo_adv_pos_act
 
-            # Wave 8 Explicit Target-Budget Hook Weights (0.0 on anchor_only rows, mean 1.0 on active rows)
+            # Wave 8/9 Explicit Target-Budget Hook Weights + hard/boss minimum pi_loss weight floor
             w_pi_all, w_v_all = _compute_target_budget_hook_weights(
-                data["hook_id"], data["anchor_only"], num_hooks=raw_major.num_hooks
+                data["hook_id"], data["anchor_only"], num_hooks=raw_major.num_hooks, is_asym=is_asym_t,
             )
+            # Skip kl_ema penalty on --reset-hooks indices for the first 15 updates
+            reset_hook_mask_t: Optional[torch.Tensor] = None
+            if self.reset_hooks and upd_idx < 15:
+                rh_mask = torch.zeros(int(raw_major.num_hooks), dtype=torch.bool, device=dev)
+                for rh_i in self.reset_hooks:
+                    if 0 <= int(rh_i) < int(raw_major.num_hooks):
+                        rh_mask[int(rh_i)] = True
+                reset_hook_mask_t = rh_mask
             # Precompute constant per-update tensors ONCE before PPO epochs (zero redundant erf/exp per mb!)
             temp_col = data["temp"].float().unsqueeze(-1)
             rho_upgo_all = (
@@ -6375,24 +6557,28 @@ class CoEvLearnerServer:
                     log_ratio = new_lp - start_lp[idx]
                     log_ratio_c = torch.clamp(log_ratio, -4.0, 4.0)
                     adv_mb = adv_norm[idx]
+                    rho_pg_mb = rho_pg_all[idx]
                     if use_cispo:
                         # CISPO + DAPO Clip-Higher (eps_lo=0.20, eps_hi=0.28):
-                        # Detached clipped importance weight preserves gradients on rare low-prob fork actions!
+                        # Must NEVER put a positive lower floor on w_is (else negative-adv actions push
+                        # log_p -> -inf forever since d(log p)/dz = 1-p does not vanish as p -> 0!).
+                        # Use upper-only clipped IS weight [0, 1+eps_hi] for adv>=0, [0, 1+eps_lo] for adv<0.
                         ratio = torch.exp(torch.clamp(log_ratio, -10.0, 10.0))
-                        w_is = torch.clamp(ratio, 1.0 - 0.20, 1.0 + 0.28).detach()
-                        pi_loss = -(w_pi_norm * w_is * new_lp * adv_mb).sum()
+                        w_hi = torch.where(adv_mb >= 0.0, 1.28, 1.20)
+                        w_is = torch.minimum(ratio, w_hi).detach()
+                        pi_loss = -(w_pi_norm * rho_pg_mb * w_is * new_lp * adv_mb).sum()
                         ratio_upgo = torch.exp(log_ratio_c)
                     elif use_spo:
                         # SPO (Simple Policy Optimization, Xie et al. 2024)
                         ratio = torch.exp(log_ratio_c)
                         spo_obj = ratio * adv_mb - (adv_mb.abs() / (2.0 * max(clip_eps, 1e-6))) * (ratio - 1.0).pow(2)
-                        pi_loss = -(w_pi_norm * spo_obj).sum()
+                        pi_loss = -(w_pi_norm * rho_pg_mb * spo_obj).sum()
                         ratio_upgo = ratio
                     else:
                         ratio = torch.exp(torch.clamp(log_ratio, -10.0, 10.0))
                         surr1 = torch.clamp(ratio, max=clip_rho) * adv_mb
                         surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv_mb
-                        pi_loss = -(w_pi_norm * torch.min(surr1, surr2)).sum()
+                        pi_loss = -(w_pi_norm * rho_pg_mb * torch.min(surr1, surr2)).sum()
                         ratio_upgo = torch.exp(log_ratio_c)
 
                     # AlphaStar UPGO positive-advantage loss (SPO trust-region surrogate + consistent w_pi_norm weighting)
@@ -6414,6 +6600,8 @@ class CoEvLearnerServer:
                     kl_ema_val = torch.zeros((), dtype=torch.float32, device=dev)
                     if anc_ema_lp_all is not None and kl_ema_coef > 0.0:
                         kl_e_elem = masked_kl_div(raw_log_p, raw_probs, anc_ema_lp_all[idx], mask_mb)
+                        if reset_hook_mask_t is not None:
+                            kl_e_elem = torch.where(reset_hook_mask_t[mb_hooks], torch.zeros_like(kl_e_elem), kl_e_elem)
                         kl_ema_val = (w_pi_norm * kl_e_elem).sum()
 
                     aux_val = torch.zeros((), dtype=torch.float32, device=dev)
@@ -6477,7 +6665,7 @@ class CoEvLearnerServer:
                     act_mb_den = act_mb_f.sum().clamp(min=1.0)
                     ep_akl_t += (((ratio_upgo - 1.0) - log_ratio_c) * act_mb_f).sum().float() / act_mb_den
                     if use_cispo:
-                        clip_hit = ((ratio < 0.80) | (ratio > 1.28)).float()
+                        clip_hit = (((adv_mb >= 0.0) & (ratio > 1.28)) | ((adv_mb < 0.0) & (ratio > 1.20))).float()
                     else:
                         clip_hit = ((ratio - 1.0).abs() > clip_eps).float()
                     ep_clip_t += (clip_hit * act_mb_f).sum() / act_mb_den
@@ -6682,7 +6870,7 @@ class CoEvLearnerServer:
             r3_n_cur = len(self._r3_outcomes)
             r3_wr_cur = (sum(self._r3_outcomes) / float(r3_n_cur)) if r3_n_cur > 0 else None
             fh_throttled_cur = self._fair_health_throttled
-        fair_healthy = (not fh_throttled_cur) and (r3_wr_cur is None or r3_wr_cur >= 0.70)
+        fair_healthy = (not fh_throttled_cur) and (r3_wr_cur is None or r3_wr_cur >= 0.63)
         if fair_healthy and fair_asi < 0.05:
             self._adaptive_alpha_boost = min(0.04, alpha_boost + 0.01)
         else:
@@ -6703,6 +6891,7 @@ class CoEvLearnerServer:
             rm["kl_coef"] = round(kl_fixed_coef + kl_ema_coef, 5)
             rm["alpha"] = round(alpha, 4)
             upds = rm["updates"]
+        self._refresh_fair_health_throttle()
         # Refresh ONLY the moving EMA magnet (`major_ema_anchor`) — NEVER overwrite immutable `major_anchor` (pi_0)!
         if (
             self.major_ema_anchor is not None
@@ -6715,7 +6904,7 @@ class CoEvLearnerServer:
                 if ema_sd is not None:
                     anc_sd = {k: v.to(self.major_anchor_device) for k, v in ema_sd.items()}
                 else:
-                    anc_sd = None
+                    anc_sd = {k: v.detach().to(self.major_anchor_device) for k, v in raw_major.state_dict().items()}
             if anc_sd is not None:
                 lock_ctx = (
                     self._minor_gpu_lock
@@ -7007,23 +7196,32 @@ class CoEvLearnerServer:
                     break
                 if len(self._major_fresh_queue) >= min_b:
                     cur_ver = self.pools["major"].get_latest_version()
-                    # FIFO fresh pop (guaranteed-once) + lag-filtered replay_ratio sample from _major_ring
+                    # FIFO fresh pop (guaranteed-once) + lag-filter popped fresh_items + lag-filtered replay_ratio sample
                     fresh_take = min(min_b, len(self._major_fresh_queue))
-                    fresh_items = [self._major_fresh_queue.popleft() for _ in range(fresh_take)]
+                    raw_fresh = [self._major_fresh_queue.popleft() for _ in range(fresh_take)]
                     self._major_fresh = len(self._major_fresh_queue)
-                    ring_snap = list(self._major_ring)
-                    fresh_ids = {id(g) for g in fresh_items}
-                    older_items = [
-                        g for g in ring_snap
-                        if id(g) not in fresh_ids
-                        and int(getattr(g, "policy_version", 0)) >= 0
+                    fresh_items = [
+                        g for g in raw_fresh
+                        if int(getattr(g, "policy_version", 0)) >= 0
                         and (cur_ver - int(getattr(g, "policy_version", 0))) <= self.max_policy_lag
                     ]
-                    replay_cap = max(0, max_games - fresh_take)
-                    target_replay = int(round(self.replay_ratio * float(fresh_take)))
-                    replay_take = min(len(older_items), target_replay, replay_cap)
-                    replay_items = random.sample(older_items, replay_take) if replay_take > 0 else []
-                    batch = replay_items + fresh_items
+                    dropped_fresh = len(raw_fresh) - len(fresh_items)
+                    if dropped_fresh > 0:
+                        self._major_dropped_lag += dropped_fresh
+                    if fresh_items:
+                        ring_snap = list(self._major_ring)
+                        fresh_ids = {id(g) for g in fresh_items}
+                        older_items = [
+                            g for g in ring_snap
+                            if id(g) not in fresh_ids
+                            and int(getattr(g, "policy_version", 0)) >= 0
+                            and (cur_ver - int(getattr(g, "policy_version", 0))) <= self.max_policy_lag
+                        ]
+                        replay_cap = max(0, max_games - len(fresh_items))
+                        target_replay = int(round(self.replay_ratio * float(len(fresh_items))))
+                        replay_take = min(len(older_items), target_replay, replay_cap)
+                        replay_items = random.sample(older_items, replay_take) if replay_take > 0 else []
+                        batch = replay_items + fresh_items
             if batch:
                 try:
                     self._run_major_update(batch, ring_snap)
@@ -7717,6 +7915,12 @@ class CoEvLearnerServer:
                 "promotions": self._rung_promotions,
                 "demotions": self._rung_demotions,
             }
+            fair_health_state = {
+                "r3_outcomes": [float(x) for x in self._r3_outcomes],
+                "r3_bt_delta": float(self._r3_bt_delta),
+                "throttled": bool(self._fair_health_throttled),
+                "throttled_at_upd": int(self._fair_health_throttled_at_upd),
+            }
         with self._ema_lock:
             ema_upds_copy = dict(self._ema_updates)
 
@@ -7731,6 +7935,7 @@ class CoEvLearnerServer:
             "role_metrics": rm,
             "match_counts": mc,
             "handicap_ladder": ladder_state,
+            "fair_health": fair_health_state,
             "ema_updates": ema_upds_copy,
             "pools": {r: p.to_metadata() for r, p in self.pools.items()},
         }
@@ -7831,9 +8036,9 @@ class CoEvLearnerServer:
                 ck = torch.load(ck_path, map_location=self.minor_device, weights_only=False)
                 sd = ck["model"]
                 cur_sd = model.state_dict()
-                filtered = {k: v for k, v in sd.items() if k in cur_sd and cur_sd[k].shape == v.shape}
+                filtered, sup_changed = _filter_sd_with_support_guard(sd, cur_sd)
                 model.load_state_dict(filtered, strict=False)
-                if len(filtered) == len(cur_sd):
+                if len(filtered) == len(cur_sd) and not sup_changed:
                     for key_name, opt in opt_map:
                         if key_name in ck:
                             try:
@@ -7847,7 +8052,8 @@ class CoEvLearnerServer:
                     return base_ema
                 ck_ema = torch.load(ema_path, map_location=self.minor_device, weights_only=False)
                 sd_ema = ck_ema["model"] if isinstance(ck_ema, dict) and "model" in ck_ema else ck_ema
-                for k, v in sd_ema.items():
+                filtered_ema, _ = _filter_sd_with_support_guard(sd_ema, base_ema)
+                for k, v in filtered_ema.items():
                     if k in base_ema and v.is_floating_point() and base_ema[k].shape == v.shape:
                         base_ema[k] = v.detach().to(device=base_ema[k].device, dtype=base_ema[k].dtype).clone()
                 return base_ema
@@ -7951,6 +8157,19 @@ class CoEvLearnerServer:
                         self._rung_outcomes.append(bool(w))
                     self._rung_promotions = int(ls.get("promotions", 0))
                     self._rung_demotions = int(ls.get("demotions", 0))
+                fhs = state.get("fair_health")
+                if isinstance(fhs, dict):
+                    self._r3_outcomes.clear()
+                    for v in fhs.get("r3_outcomes", [])[-256:]:
+                        self._r3_outcomes.append(float(v))
+                    if "r3_bt_delta" in fhs:
+                        self._r3_bt_delta = max(-4.0, min(4.0, float(fhs["r3_bt_delta"])))
+                    self._fair_health_throttled = bool(fhs.get("throttled", False))
+                    self._fair_health_throttled_at_upd = int(fhs.get("throttled_at_upd", -1))
+                    if self._fair_health_throttled:
+                        self.mix_probs = self._compute_mix_probs(min(self.hard_prob, 0.15))
+                    else:
+                        self.mix_probs = self._base_mix_probs
             _log(
                 f"resumed from {state_path}: games={self._games_received} "
                 f"versions={{major:{self.pools['major'].get_latest_version()}, "
@@ -8099,10 +8318,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--hard-scenarios", default=",".join(DEFAULT_HARD_SCENARIOS), help="Comma-separated HANDICAP:PCT ladder")
     ap.add_argument("--dynamic-handicap", action="store_true", help="Auto-advancing scaled handicap ladder (KING:50 -> DEITY:100)")
     ap.add_argument("--start-rung", default="KING:50", help="Starting rung for --dynamic-handicap (default KING:50)")
-    ap.add_argument("--hard-prob", type=float, default=0.20, help="Cap on hard handicap match share when --dynamic-handicap is enabled (default 0.20)")
+    ap.add_argument("--hard-prob", type=float, default=None, help="Target hard handicap match share (default 0.20; sets p_hard directly when --dynamic-handicap or --hard-prob is set)")
     ap.add_argument("--boss-raid-prob", type=float, default=0.0, help="Probability of 5-vs-1 Boss Raid asymmetric scenario (default 0.0; capped with hard-prob <= --max-hard-total)")
-    ap.add_argument("--max-hard-total", type=float, default=0.18, help="Upper cap on boss_raid_prob + hard_prob (default 0.18; explicit opt-in up to 0.50 for hard-rung curriculum)")
-    ap.add_argument("--fair-health-min-updates", type=int, default=15, help="Minimum major updates before [fair-health] throttle can engage (default 15; prevents pinning hard_prob=0.05 during --reset-hooks warm-up)")
+    ap.add_argument("--max-hard-total", type=float, default=None, help="Upper cap on boss_raid_prob + hard_prob (default 0.18; explicit opt-in up to 0.50 for hard-rung curriculum)")
+    ap.add_argument("--fair-health-min-updates", type=int, default=25, help="Minimum major updates before [fair-health] throttle or ladder step-backs/promotions can engage (default 25)")
     ap.add_argument("--boss-raid-rungs", default=",".join(DEFAULT_BOSS_RAID_RUNGS), help="Comma-separated HANDICAP:PCT rungs for the 1 Boss seat in Boss Raid matches")
     ap.add_argument("--aux-coef", type=float, default=0.0, help="Weight for training-only DenseAuxHeadV3 multi-horizon snowball loss (v3 only; default 0.0, Wave 6 uses 0.15)")
     ap.add_argument("--sharp-opp-z-prob", type=float, default=0.25, help="Probability of corner-sharpened opponent 10D z sparring on Prince matches (default 0.25)")
@@ -8128,7 +8347,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-buffer-games", type=int, default=512)
     ap.add_argument("--parse-workers", type=int, default=min(14, max(4, (os.cpu_count() or 8) - 6)))
     ap.add_argument("--max-pending-parses", type=int, default=192, help="Backpressure cap on queued episode parses (returns HTTP 503 when full)")
-    ap.add_argument("--save-every", type=int, default=5)
+    ap.add_argument("--save-every", type=int, default=20)
     ap.add_argument("--ema-tau", type=float, default=0.96, help="EMA (Polyak) shadow weight decay (0.0 disables EMA; default 0.96)")
 
     # Major Wave 6 SOTA RL hyperparameters (SPO + UPGO + Dual-Magnet piKL/R-NaD)

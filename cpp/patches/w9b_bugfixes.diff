@@ -1,0 +1,150 @@
+diff --git a/CvGameCoreDLL_Expansion2/CvCityStrategyAI.cpp b/CvGameCoreDLL_Expansion2/CvCityStrategyAI.cpp
+index 9e247f7..3335d4d 100644
+--- a/CvGameCoreDLL_Expansion2/CvCityStrategyAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvCityStrategyAI.cpp
+@@ -714,7 +714,14 @@ void CvCityStrategyAI::ChooseProduction(BuildingTypes eIgnoreBldg, UnitTypes eIg
+ 	CvPlayerAI& kPlayer = GET_PLAYER(m_pCity->getOwner());
+ 
+ 	if (!bInterruptWonders && m_pCity->IsBuildingWorldWonder())
+-		return;
++	{
++		const bool bNnSiegeInterrupt = m_pCity->isUnderSiege()
++			&& kPlayer.isMajorCiv()
++			&& !kPlayer.isHuman()
++			&& CivNN::Policy::Instance().IsActiveFor(kPlayer.GetID());
++		if (!bNnSiegeInterrupt)
++			return;
++	}
+ 
+ 	CvCityBuildable buildable;
+ 
+diff --git a/CvGameCoreDLL_Expansion2/CvDiplomacyAI.cpp b/CvGameCoreDLL_Expansion2/CvDiplomacyAI.cpp
+index 40b0df4..77e5f87 100644
+--- a/CvGameCoreDLL_Expansion2/CvDiplomacyAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvDiplomacyAI.cpp
+@@ -21168,17 +21168,7 @@ void CvDiplomacyAI::SelectBestApproachTowardsMajorCiv(PlayerTypes ePlayer, bool
+ 			{
+ 				int iChosen = CivNN::Policy::Instance().SelectAction(uTurn, uPid, uCiv, CivNN::HOOK_WAR_DEC_PEACE, z, s, iK, rawWeights, cands);
+ 				eApproach = candApp[iChosen];
+-				int iHi = 0;
+-				for (int iA = 0; iA < NUM_CIV_APPROACHES; ++iA)
+-				{
+-					if (iA != (int)eApproach && vApproachScores[iA] > iHi)
+-						iHi = vApproachScores[iA];
+-				}
+-				if (vApproachScores[(int)eApproach] <= iHi)
+-				{
+-					vApproachScores[(int)eApproach] = iHi + 1;
+-					SetPlayerApproachValue(ePlayer, eApproach, iHi + 1);
+-				}
++				SetCivStrategicApproach(ePlayer, eApproach);
+ 			}
+ 		}
+ 	}
+diff --git a/CvGameCoreDLL_Expansion2/CvTacticalAI.cpp b/CvGameCoreDLL_Expansion2/CvTacticalAI.cpp
+index adbc806..cc4f1c5 100644
+--- a/CvGameCoreDLL_Expansion2/CvTacticalAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvTacticalAI.cpp
+@@ -749,12 +749,15 @@ void CvTacticalAI::ProcessDominanceZones()
+ 
+ 			eTacticalPosture eChosenPosture = pZone->GetPosture();
+ 			CvCity* pZoneCity = pZone->GetZoneCity();
+-			const bool bZoneContested = (pZone->GetTotalEnemyUnitCount() > 0 || (pZoneCity != NULL && pZoneCity->isUnderSiege()));
++			const eDominanceTerritoryTypes eZoneTerr = pZone->GetTerritoryType();
++			const bool bZoneContested = (pZone->GetTotalEnemyUnitCount() > 0
++				|| (pZoneCity != NULL && pZoneCity->isUnderSiege())
++				|| (eZoneTerr == TACTICAL_TERRITORY_ENEMY && pZoneCity != NULL));
+ 			if (bZoneContested && m_pPlayer->isMajorCiv() && !m_pPlayer->isHuman() && pZone->GetOwner() != NO_PLAYER && CivNN::Policy::Instance().IsActiveFor(m_pPlayer->GetID()))
+ 			{
+ 				eTacticalPosture vPostures[7];
+ 				int iK = 0;
+-				const eDominanceTerritoryTypes eTerr = pZone->GetTerritoryType();
++				const eDominanceTerritoryTypes eTerr = eZoneTerr;
+ 				if (eTerr == TACTICAL_TERRITORY_FRIENDLY)
+ 				{
+ 					vPostures[iK++] = TACTICAL_POSTURE_HEDGEHOG;
+@@ -771,6 +774,16 @@ void CvTacticalAI::ProcessDominanceZones()
+ 					if (pZoneCity != NULL)
+ 						vPostures[iK++] = TACTICAL_POSTURE_SURGICAL_CITY_STRIKE;
+ 				}
++				if (eChosenPosture != TACTICAL_POSTURE_NONE)
++				{
++					bool bHasChosen = false;
++					for (int i = 0; i < iK; ++i)
++					{
++						if (vPostures[i] == eChosenPosture) { bHasChosen = true; break; }
++					}
++					if (!bHasChosen && iK < 7)
++						vPostures[iK++] = eChosenPosture;
++				}
+ 
+ 				float z[CivNN::D_Z];
+ 				float s[CivNN::D_S];
+@@ -778,7 +791,8 @@ void CvTacticalAI::ProcessDominanceZones()
+ 				float cands[7 * CivNN::D_C];
+ 				std::memset(cands, 0, sizeof(cands));
+ 				CivNN::ExtractLeaderBias10D(m_pPlayer, z);
+-				CivNN::ExtractEmpireStateV2(m_pPlayer, s, pZoneCity);
++				const bool bOwnCity = (pZoneCity != NULL && pZoneCity->getOwner() == m_pPlayer->GetID());
++				CivNN::ExtractEmpireStateV2(m_pPlayer, s, bOwnCity ? pZoneCity : NULL);
+ 
+ 				const eTacticalDominanceFlags eDom = pZone->GetOverallDominanceFlag();
+ 				const float fStr = (float)std::max(1u, pZone->GetOverallFriendlyStrength());
+@@ -9726,9 +9740,8 @@ void CvTacticalPosition::getPreferredAssignmentsForUnit(const SUnitStats& unit,
+ 	std::stable_sort(gPossibleMoves.begin(),gPossibleMoves.end());
+ 
+ 	// Tactical Combat Micro Reranker (policy_tactical.cvnn): strictly reranks r3's already-validated
+-	// legal shortlist across generations 0..3 (capped at 12 neural calls per tactsim, 0% illegal moves).
+-	if (getGeneration() <= 3
+-		&& gTactSimNNCalls < 12
++	// legal shortlist symmetrically across all units at root generation 0 (0% illegal moves).
++	if (getGeneration() == 0
+ 		&& nMaxCount > 1
+ 		&& gPossibleMoves.size() > 1
+ 		&& GET_PLAYER(getPlayer()).isMajorCiv()
+@@ -9938,28 +9951,30 @@ void CvTacticalPosition::getPreferredAssignmentsForUnit(const SUnitStats& unit,
+ 
+ 		if (tactPol.GetMode() != CivTacticalNN::MODE_LOG_ONLY)
+ 		{
+-			int iTopScore = gPossibleMoves[0].score;
++			float fMeanDelta = 0.0f;
++			int iFiniteCount = 0;
+ 			for (int i = 0; i < iK; ++i)
+ 			{
+-				const int iMoveIdx = vCandIdx[i];
+-				const int iBonus = CivTacticalNN::TacticalMicroPolicy::DeltaToR3BonusScore(deltas[i]);
+-				if (iBonus != 0)
++				if (std::isfinite(deltas[i]))
+ 				{
+-					gPossibleMoves[iMoveIdx].option->AddScore(0, iBonus, 0);
+-					gPossibleMoves[iMoveIdx].score = gPossibleMoves[iMoveIdx].option->Score();
++					fMeanDelta += deltas[i];
++					++iFiniteCount;
+ 				}
+-				if (gPossibleMoves[iMoveIdx].score > iTopScore)
+-					iTopScore = gPossibleMoves[iMoveIdx].score;
+ 			}
+-			if (iChosen >= 0 && iChosen < iK)
++			if (iFiniteCount > 0)
++				fMeanDelta /= static_cast<float>(iFiniteCount);
++
++			for (int i = 0; i < iK; ++i)
+ 			{
+-				const int iChosenIdx = vCandIdx[iChosen];
+-				const int iNeed = iTopScore - gPossibleMoves[iChosenIdx].score + 10;
+-				if (iNeed > 0)
++				const int iMoveIdx = vCandIdx[i];
++				const float fCenteredDelta = std::isfinite(deltas[i]) ? (deltas[i] - fMeanDelta) : 0.0f;
++				int iBonus = CivTacticalNN::TacticalMicroPolicy::DeltaToR3BonusScore(fCenteredDelta);
++				if (iBonus > 80) iBonus = 80;
++				else if (iBonus < -80) iBonus = -80;
++				if (iBonus != 0)
+ 				{
+-					const int iBoost = (iNeed + 9) / 10;
+-					gPossibleMoves[iChosenIdx].option->AddScore(0, iBoost, 0);
+-					gPossibleMoves[iChosenIdx].score = gPossibleMoves[iChosenIdx].option->Score();
++					gPossibleMoves[iMoveIdx].option->AddScore(0, iBonus, 0);
++					gPossibleMoves[iMoveIdx].score = gPossibleMoves[iMoveIdx].option->Score();
+ 				}
+ 			}
+ 			std::stable_sort(gPossibleMoves.begin(), gPossibleMoves.end());

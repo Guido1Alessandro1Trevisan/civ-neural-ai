@@ -435,7 +435,7 @@ class BarbarianPolicyNet(CoEvRolePolicyNet):
         init_beta: float = 1.0,
         use_hl_gauss: bool = False,
         hl_num_bins: int = 51,
-        hl_range: Tuple[float, float] = (-20.0, 20.0),
+        hl_range: Tuple[float, float] = (-40.0, 40.0),
         hl_sigma_ratio: float = 0.75,
         use_pre_rmsnorm: Optional[bool] = None,
     ) -> None:

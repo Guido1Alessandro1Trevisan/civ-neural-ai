@@ -607,8 +607,17 @@ def analyze_single_checkpoint(
                 "detail": f"nan={st['nan_count']}, inf={st['inf_count']}",
             })
 
-        # 2. NORM EXPLOSION (single-checkpoint MaxAbs > 3.0; skip constant HL-Gauss support buffers)
-        if not _is_constant_support_buffer(name) and math.isfinite(st["max_abs"]) and st["max_abs"] > THRESH_MAX_ABS:
+        # 2. NORM EXPLOSION (single-checkpoint MaxAbs > 3.0; |gamma_attn| > 2.0; skip constant HL-Gauss support buffers)
+        if name.endswith("gamma_attn"):
+            if math.isfinite(st["max_abs"]) and st["max_abs"] > 2.0:
+                flags.append({
+                    "severity": "WARN",
+                    "code": "NORM_EXPLOSION",
+                    "target": name,
+                    "module": grp,
+                    "detail": f"|gamma_attn|={st['max_abs']:.3f} > 2.0",
+                })
+        elif not _is_constant_support_buffer(name) and math.isfinite(st["max_abs"]) and st["max_abs"] > THRESH_MAX_ABS:
             flags.append({
                 "severity": "WARN",
                 "code": "NORM_EXPLOSION",
@@ -667,20 +676,24 @@ def analyze_single_checkpoint(
     for grp, sq in module_sq_acc.items():
         module_norms[grp] = math.sqrt(sq)
 
-    # 5. BETA DRIFT (beta < 0.1 or beta > 3.0)
+    # 5. BETA DRIFT (beta < 0.1 or beta > 3.0; tactical uses beta_min=0.0, warn active hooks beta[0..1] < 0.05)
     per_hook: List[Dict[str, Any]] = []
     beta_t = sd.get("beta")
     if beta_t is not None:
         beta_vals = beta_t.numpy().tolist()
         for h_idx, b_val in enumerate(beta_vals):
             h_name = get_hook_name(model_type, h_idx)
-            if not math.isfinite(b_val) or b_val < THRESH_BETA_MIN or b_val > THRESH_BETA_MAX:
+            if model_type == "policy_tactical":
+                h_beta_min = 0.05 if h_idx in (0, 1) else 0.0
+            else:
+                h_beta_min = THRESH_BETA_MIN
+            if not math.isfinite(b_val) or b_val < h_beta_min or b_val > THRESH_BETA_MAX:
                 flags.append({
                     "severity": "WARN",
                     "code": "BETA_DRIFT",
                     "target": f"beta[{h_idx}] ({h_name})",
                     "module": f"hooks.{h_idx}",
-                    "detail": f"beta={b_val:.4f} outside [{THRESH_BETA_MIN}, {THRESH_BETA_MAX}]",
+                    "detail": f"beta={b_val:.4f} outside [{h_beta_min}, {THRESH_BETA_MAX}]",
                 })
             entry: Dict[str, Any] = {
                 "hook_idx": h_idx,
@@ -1002,18 +1015,29 @@ def compare_checkpoints(
         mod_max_abs_tgt[grp] = max(mod_max_abs_tgt.get(grp, 0.0), max_abs_tgt)
 
         # Tensor-level norm explosion (>2.0x base) for non-zero-init tensors
-        # Suppress false positives on tiny near-zero init scalars (e.g. gamma_attn, out_proj.bias)
-        is_tiny_init_scalar = (
-            nb < THRESH_NORM_EXPLOSION_TINY_BASE and nt < THRESH_NORM_EXPLOSION_TINY_TGT
-        )
-        if nb > 1e-4 and norm_ratio > THRESH_NORM_EXPLOSION_RATIO and not is_tiny_init_scalar:
-            flags.append({
-                "severity": "ALERT",
-                "code": "NORM_EXPLOSION",
-                "target": k,
-                "module": grp,
-                "detail": f"Norm={nt:.3f} is {norm_ratio:.2f}x base ({nb:.3f}) > {THRESH_NORM_EXPLOSION_RATIO}x",
-            })
+        # Exempt scalar ReZero gamma_attn from relative 2.0x check (use |gamma_attn| > 2.0 instead).
+        if k.endswith("gamma_attn"):
+            if max_abs_tgt > 2.0:
+                flags.append({
+                    "severity": "ALERT",
+                    "code": "NORM_EXPLOSION",
+                    "target": k,
+                    "module": grp,
+                    "detail": f"|gamma_attn|={max_abs_tgt:.3f} > 2.0 (base={nb:.3f})",
+                })
+        else:
+            # Suppress false positives on tiny near-zero init scalars (e.g. out_proj.bias)
+            is_tiny_init_scalar = (
+                nb < THRESH_NORM_EXPLOSION_TINY_BASE and nt < THRESH_NORM_EXPLOSION_TINY_TGT
+            )
+            if nb > 1e-4 and norm_ratio > THRESH_NORM_EXPLOSION_RATIO and not is_tiny_init_scalar:
+                flags.append({
+                    "severity": "ALERT",
+                    "code": "NORM_EXPLOSION",
+                    "target": k,
+                    "module": grp,
+                    "detail": f"Norm={nt:.3f} is {norm_ratio:.2f}x base ({nb:.3f}) > {THRESH_NORM_EXPLOSION_RATIO}x",
+                })
 
     module_diffs: List[Dict[str, Any]] = []
     for grp in sorted(mod_base_sq.keys()):
