@@ -1,4 +1,9 @@
 #pragma once
+#if defined(_MSC_VER)
+#pragma float_control(precise, on)
+#else
+#pragma STDC FP_CONTRACT OFF
+#endif
 // CivTacticalPolicy.h — Self-contained, zero-allocation C++14 header for the
 // Land + Naval/Amphibious + Air/Carrier Combat Micro Reranker (policy_tactical.cvnn).
 //
@@ -30,7 +35,9 @@
 #include <mutex>
 #include <string>
 
-#if defined(__SSE4_1__)
+#if defined(CIV5_TRAIN_AVX2) && defined(__AVX2__) && defined(__FMA__) && defined(__linux__)
+#include <immintrin.h>
+#elif defined(__SSE4_1__)
 #include <smmintrin.h>
 #endif
 
@@ -184,7 +191,178 @@ inline float SiLUScalar(float x) {
     return x / (1.0f + FastExpScalar(-x));
 }
 
-#if defined(__SSE4_1__)
+#if defined(CIV5_TRAIN_AVX2) && defined(__AVX2__) && defined(__FMA__) && defined(__linux__)
+// Linux training-only 8-wide AVX2+FMA3 kernels (strictly excluded from macOS/Windows builds).
+inline __m256 FastExp8(__m256 t) {
+    const __m256 v_lo         = _mm256_set1_ps(-87.0f);
+    const __m256 v_hi         = _mm256_set1_ps(88.0f);
+    const __m256 v_inv_ln2    = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 v_neg_ln2_hi = _mm256_set1_ps(-0.693145751953125f);
+    const __m256 v_neg_ln2_lo = _mm256_set1_ps(-1.4286068203094172e-6f);
+    const __m256 v_one        = _mm256_set1_ps(1.0f);
+    const __m256 v_c1         = _mm256_set1_ps(0.999999702f);
+    const __m256 v_c2         = _mm256_set1_ps(0.499991506f);
+    const __m256 v_c3         = _mm256_set1_ps(0.166676357f);
+    const __m256 v_c4         = _mm256_set1_ps(0.0418977439f);
+    const __m256 v_c5         = _mm256_set1_ps(0.00829022378f);
+
+    t = _mm256_min_ps(_mm256_max_ps(t, v_lo), v_hi);
+    const __m256 nf = _mm256_round_ps(_mm256_mul_ps(t, v_inv_ln2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m256i ni = _mm256_cvtps_epi32(nf);
+    const __m256 r = _mm256_fmadd_ps(nf, v_neg_ln2_lo, _mm256_fmadd_ps(nf, v_neg_ln2_hi, t));
+    __m256 p = _mm256_fmadd_ps(r, v_c5, v_c4);
+    p = _mm256_fmadd_ps(r, p, v_c3);
+    p = _mm256_fmadd_ps(r, p, v_c2);
+    p = _mm256_fmadd_ps(r, p, v_c1);
+    p = _mm256_fmadd_ps(r, p, v_one);
+    const __m256 pow2n = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(ni, _mm256_set1_epi32(127)), 23));
+    return _mm256_mul_ps(p, pow2n);
+}
+
+inline __m256 FastSiLU8(__m256 x) {
+    const __m256 v_zero  = _mm256_setzero_ps();
+    const __m256 v_one   = _mm256_set1_ps(1.0f);
+    const __m256 v_neg87 = _mm256_set1_ps(-87.0f);
+    const __m256 e = FastExp8(_mm256_sub_ps(v_zero, x));
+    const __m256 res = _mm256_div_ps(x, _mm256_add_ps(v_one, e));
+    return _mm256_andnot_ps(_mm256_cmp_ps(x, v_neg87, _CMP_LT_OQ), res);
+}
+
+inline float HSum8AVX(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s4 = _mm_add_ps(lo, hi);
+    __m128 shuf = _mm_movehl_ps(s4, s4);
+    __m128 sums = _mm_add_ps(s4, shuf);
+    sums = _mm_add_ss(sums, _mm_shuffle_ps(sums, sums, 1));
+    return _mm_cvtss_f32(sums);
+}
+
+inline __m128 Dot4RowsAVX2(
+    const float* w0, const float* w1, const float* w2, const float* w3,
+    const float* x, int K
+) {
+    __m256 a0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps();
+    __m256 a3 = _mm256_setzero_ps();
+    int k = 0;
+    for (; k + 7 < K; k += 8) {
+        const __m256 vx = _mm256_loadu_ps(x + k);
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w0 + k), vx, a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(w1 + k), vx, a1);
+        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(w2 + k), vx, a2);
+        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(w3 + k), vx, a3);
+    }
+    __m128 s0 = _mm_add_ps(_mm256_castps256_ps128(a0), _mm256_extractf128_ps(a0, 1));
+    __m128 s1 = _mm_add_ps(_mm256_castps256_ps128(a1), _mm256_extractf128_ps(a1, 1));
+    __m128 s2 = _mm_add_ps(_mm256_castps256_ps128(a2), _mm256_extractf128_ps(a2, 1));
+    __m128 s3 = _mm_add_ps(_mm256_castps256_ps128(a3), _mm256_extractf128_ps(a3, 1));
+    if (k + 3 < K) {
+        const __m128 vx = _mm_loadu_ps(x + k);
+        s0 = _mm_fmadd_ps(_mm_loadu_ps(w0 + k), vx, s0);
+        s1 = _mm_fmadd_ps(_mm_loadu_ps(w1 + k), vx, s1);
+        s2 = _mm_fmadd_ps(_mm_loadu_ps(w2 + k), vx, s2);
+        s3 = _mm_fmadd_ps(_mm_loadu_ps(w3 + k), vx, s3);
+        k += 4;
+    }
+    _MM_TRANSPOSE4_PS(s0, s1, s2, s3);
+    __m128 sum = _mm_add_ps(_mm_add_ps(s0, s1), _mm_add_ps(s2, s3));
+    if (k < K) {
+        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+        for (; k < K; ++k) {
+            const float xk = x[k];
+            t0 += w0[k] * xk; t1 += w1[k] * xk; t2 += w2[k] * xk; t3 += w3[k] * xk;
+        }
+        sum = _mm_add_ps(sum, _mm_set_ps(t3, t2, t1, t0));
+    }
+    return sum;
+}
+
+inline void Dot4Rows2CandsAVX2(
+    const float* w0, const float* w1, const float* w2, const float* w3,
+    const float* x0, const float* x1, int K,
+    __m128& out0, __m128& out1
+) {
+    __m256 a00 = _mm256_setzero_ps(), a10 = _mm256_setzero_ps(), a20 = _mm256_setzero_ps(), a30 = _mm256_setzero_ps();
+    __m256 a01 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps(), a21 = _mm256_setzero_ps(), a31 = _mm256_setzero_ps();
+    int k = 0;
+    for (; k + 7 < K; k += 8) {
+        const __m256 vx0 = _mm256_loadu_ps(x0 + k);
+        const __m256 vx1 = _mm256_loadu_ps(x1 + k);
+        __m256 vw;
+        vw = _mm256_loadu_ps(w0 + k); a00 = _mm256_fmadd_ps(vw, vx0, a00); a01 = _mm256_fmadd_ps(vw, vx1, a01);
+        vw = _mm256_loadu_ps(w1 + k); a10 = _mm256_fmadd_ps(vw, vx0, a10); a11 = _mm256_fmadd_ps(vw, vx1, a11);
+        vw = _mm256_loadu_ps(w2 + k); a20 = _mm256_fmadd_ps(vw, vx0, a20); a21 = _mm256_fmadd_ps(vw, vx1, a21);
+        vw = _mm256_loadu_ps(w3 + k); a30 = _mm256_fmadd_ps(vw, vx0, a30); a31 = _mm256_fmadd_ps(vw, vx1, a31);
+    }
+    __m128 s00 = _mm_add_ps(_mm256_castps256_ps128(a00), _mm256_extractf128_ps(a00, 1));
+    __m128 s10 = _mm_add_ps(_mm256_castps256_ps128(a10), _mm256_extractf128_ps(a10, 1));
+    __m128 s20 = _mm_add_ps(_mm256_castps256_ps128(a20), _mm256_extractf128_ps(a20, 1));
+    __m128 s30 = _mm_add_ps(_mm256_castps256_ps128(a30), _mm256_extractf128_ps(a30, 1));
+    __m128 s01 = _mm_add_ps(_mm256_castps256_ps128(a01), _mm256_extractf128_ps(a01, 1));
+    __m128 s11 = _mm_add_ps(_mm256_castps256_ps128(a11), _mm256_extractf128_ps(a11, 1));
+    __m128 s21 = _mm_add_ps(_mm256_castps256_ps128(a21), _mm256_extractf128_ps(a21, 1));
+    __m128 s31 = _mm_add_ps(_mm256_castps256_ps128(a31), _mm256_extractf128_ps(a31, 1));
+    if (k + 3 < K) {
+        const __m128 vx0 = _mm_loadu_ps(x0 + k);
+        const __m128 vx1 = _mm_loadu_ps(x1 + k);
+        __m128 vw;
+        vw = _mm_loadu_ps(w0 + k); s00 = _mm_fmadd_ps(vw, vx0, s00); s01 = _mm_fmadd_ps(vw, vx1, s01);
+        vw = _mm_loadu_ps(w1 + k); s10 = _mm_fmadd_ps(vw, vx0, s10); s11 = _mm_fmadd_ps(vw, vx1, s11);
+        vw = _mm_loadu_ps(w2 + k); s20 = _mm_fmadd_ps(vw, vx0, s20); s21 = _mm_fmadd_ps(vw, vx1, s21);
+        vw = _mm_loadu_ps(w3 + k); s30 = _mm_fmadd_ps(vw, vx0, s30); s31 = _mm_fmadd_ps(vw, vx1, s31);
+        k += 4;
+    }
+    _MM_TRANSPOSE4_PS(s00, s10, s20, s30);
+    out0 = _mm_add_ps(_mm_add_ps(s00, s10), _mm_add_ps(s20, s30));
+    _MM_TRANSPOSE4_PS(s01, s11, s21, s31);
+    out1 = _mm_add_ps(_mm_add_ps(s01, s11), _mm_add_ps(s21, s31));
+    if (k < K) {
+        float t00 = 0.0f, t10 = 0.0f, t20 = 0.0f, t30 = 0.0f;
+        float t01 = 0.0f, t11 = 0.0f, t21 = 0.0f, t31 = 0.0f;
+        for (; k < K; ++k) {
+            const float v0 = x0[k], v1 = x1[k];
+            const float rw0 = w0[k], rw1 = w1[k], rw2 = w2[k], rw3 = w3[k];
+            t00 += rw0 * v0; t01 += rw0 * v1;
+            t10 += rw1 * v0; t11 += rw1 * v1;
+            t20 += rw2 * v0; t21 += rw2 * v1;
+            t30 += rw3 * v0; t31 += rw3 * v1;
+        }
+        out0 = _mm_add_ps(out0, _mm_set_ps(t30, t20, t10, t00));
+        out1 = _mm_add_ps(out1, _mm_set_ps(t31, t21, t11, t01));
+    }
+}
+
+inline __m256 Dot8RowsAVX(const float* W, int rowBase, const float* x, int K) {
+    const __m128 lo = Dot4RowsAVX2(
+        W + (rowBase + 0) * K, W + (rowBase + 1) * K, W + (rowBase + 2) * K, W + (rowBase + 3) * K,
+        x, K
+    );
+    const __m128 hi = Dot4RowsAVX2(
+        W + (rowBase + 4) * K, W + (rowBase + 5) * K, W + (rowBase + 6) * K, W + (rowBase + 7) * K,
+        x, K
+    );
+    return _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1);
+}
+
+inline void Dot8Rows2CandsAVX(
+    const float* W, int rowBase, const float* x0, const float* x1, int K,
+    __m256& out0, __m256& out1
+) {
+    __m128 lo0, lo1, hi0, hi1;
+    Dot4Rows2CandsAVX2(
+        W + (rowBase + 0) * K, W + (rowBase + 1) * K, W + (rowBase + 2) * K, W + (rowBase + 3) * K,
+        x0, x1, K, lo0, lo1
+    );
+    Dot4Rows2CandsAVX2(
+        W + (rowBase + 4) * K, W + (rowBase + 5) * K, W + (rowBase + 6) * K, W + (rowBase + 7) * K,
+        x0, x1, K, hi0, hi1
+    );
+    out0 = _mm256_insertf128_ps(_mm256_castps128_ps256(lo0), hi0, 1);
+    out1 = _mm256_insertf128_ps(_mm256_castps128_ps256(lo1), hi1, 1);
+}
+#elif defined(__SSE4_1__)
 inline __m128 FastExp4(__m128 t) {
     const __m128 v_lo      = _mm_set1_ps(-87.0f);
     const __m128 v_hi      = _mm_set1_ps(88.0f);
@@ -291,9 +469,29 @@ inline void Dot4Rows2CandsSSE(
 }
 #endif // __SSE4_1__
 
+inline float DotRowExact4Lane(const float* w, const float* x, int K) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    int k = 0;
+    for (; k + 3 < K; k += 4) {
+        a0 += w[k + 0] * x[k + 0];
+        a1 += w[k + 1] * x[k + 1];
+        a2 += w[k + 2] * x[k + 2];
+        a3 += w[k + 3] * x[k + 3];
+    }
+    float tail = 0.0f;
+    for (; k < K; ++k) tail += w[k] * x[k];
+    return ((a0 + a1) + (a2 + a3)) + tail;
+}
+
 inline void GemvRow4SiLU(const float* W, const float* x, const float* bias, float* out, int M, int K) {
     int r = 0;
-#if defined(__SSE4_1__)
+#if defined(CIV5_TRAIN_AVX2) && defined(__AVX2__) && defined(__FMA__) && defined(__linux__)
+    for (; r + 7 < M; r += 8) {
+        __m256 v = Dot8RowsAVX(W, r, x, K);
+        v = _mm256_add_ps(v, _mm256_loadu_ps(bias + r));
+        _mm256_storeu_ps(out + r, FastSiLU8(v));
+    }
+#elif defined(__SSE4_1__)
     for (; r + 3 < M; r += 4) {
         __m128 v = Dot4RowsSSE(W + (r + 0) * K, W + (r + 1) * K, W + (r + 2) * K, W + (r + 3) * K, x, K);
         v = _mm_add_ps(v, _mm_loadu_ps(bias + r));
@@ -301,16 +499,20 @@ inline void GemvRow4SiLU(const float* W, const float* x, const float* bias, floa
     }
 #endif
     for (; r < M; ++r) {
-        const float* wr = W + r * K;
-        float acc = bias[r];
-        for (int k = 0; k < K; ++k) acc += wr[k] * x[k];
+        const float acc = DotRowExact4Lane(W + r * K, x, K) + bias[r];
         out[r] = SiLUScalar(acc);
     }
 }
 
 inline void GemvRow4ResSiLU(const float* W, const float* x, const float* bias, const float* res, float* out, int M, int K) {
     int r = 0;
-#if defined(__SSE4_1__)
+#if defined(CIV5_TRAIN_AVX2) && defined(__AVX2__) && defined(__FMA__) && defined(__linux__)
+    for (; r + 7 < M; r += 8) {
+        __m256 v = Dot8RowsAVX(W, r, x, K);
+        v = _mm256_add_ps(v, _mm256_loadu_ps(bias + r));
+        _mm256_storeu_ps(out + r, _mm256_add_ps(_mm256_loadu_ps(res + r), FastSiLU8(v)));
+    }
+#elif defined(__SSE4_1__)
     for (; r + 3 < M; r += 4) {
         __m128 v = Dot4RowsSSE(W + (r + 0) * K, W + (r + 1) * K, W + (r + 2) * K, W + (r + 3) * K, x, K);
         v = _mm_add_ps(v, _mm_loadu_ps(bias + r));
@@ -318,9 +520,7 @@ inline void GemvRow4ResSiLU(const float* W, const float* x, const float* bias, c
     }
 #endif
     for (; r < M; ++r) {
-        const float* wr = W + r * K;
-        float acc = bias[r];
-        for (int k = 0; k < K; ++k) acc += wr[k] * x[k];
+        const float acc = DotRowExact4Lane(W + r * K, x, K) + bias[r];
         out[r] = res[r] + SiLUScalar(acc);
     }
 }
@@ -330,7 +530,15 @@ inline void GemmRow4x2SiLU(
     float* out0, float* out1, int M, int K
 ) {
     int r = 0;
-#if defined(__SSE4_1__)
+#if defined(CIV5_TRAIN_AVX2) && defined(__AVX2__) && defined(__FMA__) && defined(__linux__)
+    for (; r + 7 < M; r += 8) {
+        __m256 v0, v1;
+        Dot8Rows2CandsAVX(W, r, x0, x1, K, v0, v1);
+        const __m256 vb = _mm256_loadu_ps(bias + r);
+        _mm256_storeu_ps(out0 + r, FastSiLU8(_mm256_add_ps(v0, vb)));
+        _mm256_storeu_ps(out1 + r, FastSiLU8(_mm256_add_ps(v1, vb)));
+    }
+#elif defined(__SSE4_1__)
     for (; r + 3 < M; r += 4) {
         __m128 v0, v1;
         Dot4Rows2CandsSSE(W + (r + 0) * K, W + (r + 1) * K, W + (r + 2) * K, W + (r + 3) * K, x0, x1, K, v0, v1);
@@ -342,14 +550,8 @@ inline void GemmRow4x2SiLU(
     for (; r < M; ++r) {
         const float* wr = W + r * K;
         const float b = bias[r];
-        float a0 = b, a1 = b;
-        for (int k = 0; k < K; ++k) {
-            const float wk = wr[k];
-            a0 += wk * x0[k];
-            a1 += wk * x1[k];
-        }
-        out0[r] = SiLUScalar(a0);
-        out1[r] = SiLUScalar(a1);
+        out0[r] = SiLUScalar(DotRowExact4Lane(wr, x0, K) + b);
+        out1[r] = SiLUScalar(DotRowExact4Lane(wr, x1, K) + b);
     }
 }
 
@@ -600,7 +802,56 @@ public:
         float delta_acc[MAX_CANDS];
         for (int i = 0; i < num_cands; ++i) delta_acc[i] = hw.b_out[0];
         {
-#if defined(__SSE4_1__)
+#if defined(CIV5_TRAIN_AVX2) && defined(__AVX2__) && defined(__FMA__) && defined(__linux__)
+            __m256 delta_vec[MAX_CANDS];
+            for (int i = 0; i < num_cands; ++i) delta_vec[i] = _mm256_setzero_ps();
+            float W_eff[8][D_H];
+            for (int p = 0; p < D_P; p += 8) {
+                const float* wp0 = hw.W_p + (p + 0) * (3 * D_H);
+                const float* wp1 = hw.W_p + (p + 1) * (3 * D_H);
+                const float* wp2 = hw.W_p + (p + 2) * (3 * D_H);
+                const float* wp3 = hw.W_p + (p + 3) * (3 * D_H);
+                const float* wp4 = hw.W_p + (p + 4) * (3 * D_H);
+                const float* wp5 = hw.W_p + (p + 5) * (3 * D_H);
+                const float* wp6 = hw.W_p + (p + 6) * (3 * D_H);
+                const float* wp7 = hw.W_p + (p + 7) * (3 * D_H);
+                const __m128 b_lo = detail::Dot4RowsAVX2(wp0, wp1, wp2, wp3, h_s, D_H);
+                const __m128 b_hi = detail::Dot4RowsAVX2(wp4, wp5, wp6, wp7, h_s, D_H);
+                const __m256 v_base = _mm256_add_ps(
+                    _mm256_loadu_ps(hw.b_p + p),
+                    _mm256_insertf128_ps(_mm256_castps128_ps256(b_lo), b_hi, 1)
+                );
+                for (int j = 0; j < D_H; j += 8) {
+                    const __m256 vhs = _mm256_loadu_ps(h_s + j);
+                    _mm256_storeu_ps(W_eff[0] + j, _mm256_fmadd_ps(_mm256_loadu_ps(wp0 + 2 * D_H + j), vhs, _mm256_loadu_ps(wp0 + D_H + j)));
+                    _mm256_storeu_ps(W_eff[1] + j, _mm256_fmadd_ps(_mm256_loadu_ps(wp1 + 2 * D_H + j), vhs, _mm256_loadu_ps(wp1 + D_H + j)));
+                    _mm256_storeu_ps(W_eff[2] + j, _mm256_fmadd_ps(_mm256_loadu_ps(wp2 + 2 * D_H + j), vhs, _mm256_loadu_ps(wp2 + D_H + j)));
+                    _mm256_storeu_ps(W_eff[3] + j, _mm256_fmadd_ps(_mm256_loadu_ps(wp3 + 2 * D_H + j), vhs, _mm256_loadu_ps(wp3 + D_H + j)));
+                    _mm256_storeu_ps(W_eff[4] + j, _mm256_fmadd_ps(_mm256_loadu_ps(wp4 + 2 * D_H + j), vhs, _mm256_loadu_ps(wp4 + D_H + j)));
+                    _mm256_storeu_ps(W_eff[5] + j, _mm256_fmadd_ps(_mm256_loadu_ps(wp5 + 2 * D_H + j), vhs, _mm256_loadu_ps(wp5 + D_H + j)));
+                    _mm256_storeu_ps(W_eff[6] + j, _mm256_fmadd_ps(_mm256_loadu_ps(wp6 + 2 * D_H + j), vhs, _mm256_loadu_ps(wp6 + D_H + j)));
+                    _mm256_storeu_ps(W_eff[7] + j, _mm256_fmadd_ps(_mm256_loadu_ps(wp7 + 2 * D_H + j), vhs, _mm256_loadu_ps(wp7 + D_H + j)));
+                }
+                const __m256 v_wout = _mm256_loadu_ps(hw.w_out + p);
+                int i = 0;
+                for (; i + 1 < num_cands; i += 2) {
+                    __m256 r0, r1;
+                    detail::Dot8Rows2CandsAVX(&W_eff[0][0], 0, h_c[i], h_c[i + 1], D_H, r0, r1);
+                    r0 = detail::FastSiLU8(_mm256_add_ps(r0, v_base));
+                    r1 = detail::FastSiLU8(_mm256_add_ps(r1, v_base));
+                    delta_vec[i]     = _mm256_fmadd_ps(r0, v_wout, delta_vec[i]);
+                    delta_vec[i + 1] = _mm256_fmadd_ps(r1, v_wout, delta_vec[i + 1]);
+                }
+                if (i < num_cands) {
+                    __m256 r0 = detail::Dot8RowsAVX(&W_eff[0][0], 0, h_c[i], D_H);
+                    r0 = detail::FastSiLU8(_mm256_add_ps(r0, v_base));
+                    delta_vec[i] = _mm256_fmadd_ps(r0, v_wout, delta_vec[i]);
+                }
+            }
+            for (int i = 0; i < num_cands; ++i) {
+                delta_acc[i] += detail::HSum8AVX(delta_vec[i]);
+            }
+#elif defined(__SSE4_1__)
             __m128 delta_vec[MAX_CANDS];
             for (int i = 0; i < num_cands; ++i) delta_vec[i] = _mm_setzero_ps();
             float W_eff[4][D_H];
@@ -640,28 +891,33 @@ public:
                 delta_acc[i] += detail::HSum4SSE(delta_vec[i]);
             }
 #else
+            float dv[MAX_CANDS][4];
+            std::memset(dv, 0, sizeof(dv));
             float W_eff_row[D_H];
             for (int p = 0; p < D_P; ++p) {
                 const float* wp = hw.W_p + p * (3 * D_H);
-                float bp = hw.b_p[p];
-                for (int j = 0; j < D_H; ++j) bp += wp[j] * h_s[j];
+                const float bp = hw.b_p[p] + detail::DotRowExact4Lane(wp, h_s, D_H);
                 const float* wp1 = wp + D_H;
                 const float* wp2 = wp + 2 * D_H;
                 for (int j = 0; j < D_H; ++j) W_eff_row[j] = wp1[j] + wp2[j] * h_s[j];
                 const float wout_p = hw.w_out[p];
+                const int lane = p & 3;
                 for (int i = 0; i < num_cands; ++i) {
-                    float acc = bp;
-                    for (int j = 0; j < D_H; ++j) acc += W_eff_row[j] * h_c[i][j];
-                    delta_acc[i] += wout_p * SiLU(acc);
+                    const float acc = detail::DotRowExact4Lane(W_eff_row, h_c[i], D_H) + bp;
+                    dv[i][lane] += wout_p * SiLU(acc);
                 }
+            }
+            for (int i = 0; i < num_cands; ++i) {
+                delta_acc[i] += (dv[i][0] + dv[i][2]) + (dv[i][1] + dv[i][3]);
             }
 #endif
         }
 
         for (int i = 0; i < num_cands; ++i) {
             const float scaled_delta = beta * delta_acc[i];
-            out_logits[i] = out_base_scores[i] + scaled_delta;
-            if (out_deltas) out_deltas[i] = scaled_delta;
+            const float v = out_base_scores[i] + scaled_delta;
+            out_logits[i] = std::isfinite(v) ? v : out_base_scores[i];
+            if (out_deltas) out_deltas[i] = std::isfinite(scaled_delta) ? scaled_delta : 0.0f;
         }
     }
 
@@ -820,8 +1076,11 @@ private:
         float max_v = -1e30f;
         float scaled[MAX_CANDS];
         for (int i = 0; i < n; ++i) {
-            scaled[i] = logits[i] * inv_t;
-            if (scaled[i] > max_v) max_v = scaled[i];
+            float v = logits[i] * inv_t;
+            if (!std::isfinite(v)) v = std::isnan(v) ? 0.0f : (v > 0.0f ? 1e6f : -1e6f);
+            else v = ClampF(v, -1e6f, 1e6f);
+            scaled[i] = v;
+            if (v > max_v) max_v = v;
         }
         double sum_exp = 0.0;
         for (int i = 0; i < n; ++i) {
@@ -852,8 +1111,12 @@ private:
         const float* cands
     ) {
         if (!m_logFile) return;
+#if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
         std::lock_guard<std::mutex> lk(m_mutex);
         if (!m_logFile) return;
+#endif
+        const size_t nCands = (num_cands <= static_cast<uint8_t>(MAX_CANDS))
+            ? static_cast<size_t>(num_cands) : static_cast<size_t>(MAX_CANDS);
 
         TrajHeader hdr;
         hdr.magic        = TTR1_MAGIC;
@@ -861,17 +1124,27 @@ private:
         hdr.player_id    = player_id;
         hdr.domain_flags = domain_flags;
         hdr.hook_id      = hook_id;
-        hdr.num_cands    = num_cands;
+        hdr.num_cands    = static_cast<uint8_t>(nCands);
         hdr.chosen_idx   = chosen_idx;
         hdr.reserved     = 0;
         hdr.temp         = temp;
         hdr.log_prob     = log_prob;
 
-        std::fwrite(&hdr, sizeof(hdr), 1, m_logFile);
-        std::fwrite(s, sizeof(float), D_S, m_logFile);
-        std::fwrite(outcome, sizeof(float), D_OUTCOME, m_logFile);
-        std::fwrite(base_scores, sizeof(float), num_cands, m_logFile);
-        std::fwrite(cands, sizeof(float), static_cast<size_t>(num_cands) * D_C, m_logFile);
+        static const size_t MAX_REC_BYTES = sizeof(TrajHeader)
+            + sizeof(float) * (D_S + D_OUTCOME + MAX_CANDS + MAX_CANDS * D_C);
+        uint8_t buf[MAX_REC_BYTES];
+        uint8_t* p = buf;
+        std::memcpy(p, &hdr, sizeof(hdr));                   p += sizeof(hdr);
+        std::memcpy(p, s, sizeof(float) * D_S);              p += sizeof(float) * D_S;
+        std::memcpy(p, outcome, sizeof(float) * D_OUTCOME);  p += sizeof(float) * D_OUTCOME;
+        std::memcpy(p, base_scores, sizeof(float) * nCands); p += sizeof(float) * nCands;
+        std::memcpy(p, cands, sizeof(float) * nCands * D_C); p += sizeof(float) * nCands * D_C;
+        const size_t totalBytes = static_cast<size_t>(p - buf);
+#if defined(__linux__) && (defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE))
+        fwrite_unlocked(buf, 1, totalBytes, m_logFile);
+#else
+        std::fwrite(buf, 1, totalBytes, m_logFile);
+#endif
     }
 
     bool LoadWeightsLocked(const char* path) {

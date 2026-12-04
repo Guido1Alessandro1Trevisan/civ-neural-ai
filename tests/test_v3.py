@@ -1476,7 +1476,7 @@ def test_wave8_iq_gru_sparse_regime_cvar_and_minor_hl(tmp_dir: Path) -> dict:
     )
     assert torch.isfinite(loss_20) and float(loss_20.item()) > 0.0
 
-    # (e) models_coev.py Pre-RMSNorm + 21-bin HL-Gauss critics + bit-identical CSNN/BRNN exports
+    # (e) models_coev.py Pre-RMSNorm + 51-bin HL-Gauss critics (-20, +20) + bit-identical CSNN/BRNN exports
     for role_name, cls, exp_bytes, ser_fn, exp_fn, load_fn in (
         ("CSNN", CityStatePolicyNet, EXPECTED_CS_BYTES, serialize_cvnn_cs_bytes, export_cvnn_cs, load_cvnn_cs),
         ("BRNN", BarbarianPolicyNet, EXPECTED_BARB_BYTES, serialize_cvnn_barb_bytes, export_cvnn_barb, load_cvnn_barb),
@@ -1488,7 +1488,8 @@ def test_wave8_iq_gru_sparse_regime_cvar_and_minor_hl(tmp_dir: Path) -> dict:
 
         m_hl = cls(init_beta=1.0, use_hl_gauss=True)
         assert m_hl.value_head.use_hl_gauss and m_hl.value_head.use_pre_rmsnorm
-        assert m_hl.value_head.hl_num_bins == 21 and m_hl.value_head.v_out.out_features == 21
+        assert m_hl.value_head.hl_num_bins == 51 and m_hl.value_head.v_out.out_features == 51
+        assert m_hl.value_head.hl_range == (-20.0, 20.0)
         # Copy actor weights via .cvnn roundtrip and verify bit-identical binary export
         p_leg = tmp_dir / f"{role_name.lower()}_leg.cvnn"
         p_hl = tmp_dir / f"{role_name.lower()}_hl.cvnn"
@@ -1497,7 +1498,7 @@ def test_wave8_iq_gru_sparse_regime_cvar_and_minor_hl(tmp_dir: Path) -> dict:
         assert exp_fn(m_hl, p_hl) == exp_bytes
         assert p_leg.read_bytes() == p_hl.read_bytes(), f"{role_name} HL-Gauss export drifted!"
 
-        # Extreme states must stay strictly bounded within hl_range (never explode to MaxAbs=4.09+)
+        # Extreme states must stay strictly bounded within hl_range (-20, +20)
         s_ext = torch.randn(16, MINOR_D_S) * 100.0
         hid_m = torch.zeros(16, dtype=torch.long)
         base_m = torch.randn(16, MAX_CANDS)
@@ -1506,12 +1507,12 @@ def test_wave8_iq_gru_sparse_regime_cvar_and_minor_hl(tmp_dir: Path) -> dict:
 
         m_hl.zero_grad(set_to_none=True)
         _, v_hl, v_logits = m_hl(hid_m, s_ext, base_m, cands_m, cand_mask=mask_m, return_value_logits=True)
-        assert v_logits.shape == (16, 21)
-        assert float(v_hl.abs().max().item()) <= 4.0 + 1e-5, f"{role_name} HL-Gauss value escaped range!"
+        assert v_logits.shape == (16, 51)
+        assert float(v_hl.abs().max().item()) <= 20.0 + 1e-5, f"{role_name} HL-Gauss value escaped range!"
         cvar_m = m_hl.value_head.hl_cvar(v_logits, q=0.25)
         assert bool((cvar_m <= v_hl + 1e-6).all())
 
-        v_loss = m_hl.value_head.hl_gauss_loss(v_logits, torch.linspace(-3.5, 3.5, 16))
+        v_loss = m_hl.value_head.hl_gauss_loss(v_logits, torch.linspace(-18.0, 18.0, 16))
         assert torch.isfinite(v_loss)
         v_loss.backward()
         assert float(m_hl.value_head.v_out.weight.grad.norm().item()) > 0.0
@@ -1520,6 +1521,41 @@ def test_wave8_iq_gru_sparse_regime_cvar_and_minor_hl(tmp_dir: Path) -> dict:
         with torch.no_grad():
             m_hl.value_head.v_out.weight.sub_(0.1 * m_hl.value_head.v_out.weight.grad)
         assert ser_fn(m_hl) == p_leg.read_bytes(), f"{role_name} critic update changed actor export!"
+
+    # (f) Verify algebraically factored HookHeadV3.pair_proj matches naive 3*D_H expansion to < 1e-5
+    #     across dense, sparse_hooks, and all-False cand_mask rows (zero NaNs in bool SDPA mask)
+    with torch.no_grad():
+        torch.manual_seed(777)
+        b_p = 24
+        h_s_t = torch.randn(b_p, model.d_h)
+        cands_t = torch.randn(b_p, MAX_CANDS, D_C)
+        cmask_t = torch.ones((b_p, MAX_CANDS), dtype=torch.bool)
+        cmask_t[:, 9:] = False
+        cmask_t[0, :] = False  # Edge case: all-False row must stay finite (no NaN)
+        for h_idx, head in enumerate(model.hooks):
+            # Reference unfactored math:
+            h_c_ref = F.silu(head.cand_rms(head.cand_proj(cands_t)))
+            h_c_att_ref = model.cand_attn(h_c_ref, h_s_t, cand_mask=cmask_t)
+            h_s_exp_ref = h_s_t.unsqueeze(1).expand_as(h_c_att_ref)
+            pair_ref = torch.cat([h_s_exp_ref, h_c_att_ref, h_s_exp_ref * h_c_att_ref], dim=-1)
+            delta_ref = head.out_proj(F.silu(head.pair_proj(pair_ref))).squeeze(-1)
+            delta_fac = head(h_s_t, cands_t, model.cand_attn, cand_mask=cmask_t)
+            assert torch.isfinite(delta_fac).all(), f"Hook {h_idx} produced non-finite delta on all-False mask"
+            diff_fac = float((delta_fac - delta_ref).abs().max().item())
+            assert diff_fac < 1e-5, f"Factored pair_proj drift on hook {h_idx}: {diff_fac}"
+        # Also verify sparse_hooks=True matches sparse_hooks=False to < 1e-5
+        hid_p = torch.arange(b_p, dtype=torch.long) % NUM_HOOKS
+        cid_p = torch.arange(b_p, dtype=torch.long) % NUM_CIVS
+        z_p = torch.softmax(torch.randn(b_p, D_Z), dim=-1)
+        m_p = torch.randn(b_p, D_M)
+        s_p = torch.randn(b_p, D_S)
+        base_p = torch.randn(b_p, MAX_CANDS)
+        cmask_v = cmask_t.clone()
+        cmask_v[0, 0] = True
+        l_dense, _, _ = model(hid_p, cid_p, z_p, m_p, s_p, base_p, cands_t, cmask_v, sparse_hooks=False)
+        l_sparse, _, _ = model(hid_p, cid_p, z_p, m_p, s_p, base_p, cands_t, cmask_v, sparse_hooks=True)
+        diff_sp = float((l_dense - l_sparse).abs().max().item())
+        assert diff_sp < 1e-5, f"sparse_hooks factored pair_proj parity drift: {diff_sp}"
 
     return {
         "gru_fwd_diff": gru_fwd_diff,

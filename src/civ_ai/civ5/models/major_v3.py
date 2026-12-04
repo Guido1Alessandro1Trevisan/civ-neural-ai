@@ -357,7 +357,7 @@ class SimBaValueHeadV3(nn.Module):
         hl_shape_range: Tuple[float, float] = (-1.5, 1.5),
         hl_sigma_ratio: float = 0.75,
         d_scenario_ctx: int = D_SCENARIO_CTX,
-        num_rank_classes: int = 6,
+        num_rank_classes: int = 0,
     ) -> None:
         super().__init__()
         self.d_s = int(d_s)
@@ -986,11 +986,12 @@ class StateConditionedCrossCandidateAttention(nn.Module):
         v = self.v_proj(h_norm).view(bsz, num_k, self.attn_heads, self.d_head).transpose(1, 2)
 
         with torch.amp.autocast(device_type=h_c.device.type, enabled=False):
-            attn_mask = (
-                torch.where(cand_mask[:, None, None, :], 0.0, -1e9).to(dtype=torch.float32)
-                if cand_mask is not None
-                else None
-            )
+            if cand_mask is not None:
+                # Boolean mask avoids [B, 1, 1, K] float32 alloc; guard any all-False row against softmax(-inf)=NaN
+                safe_mask = cand_mask | (~cand_mask.any(dim=-1, keepdim=True))
+                attn_mask = safe_mask[:, None, None, :]
+            else:
+                attn_mask = None
             ctx = F.scaled_dot_product_attention(
                 q.float(), k.float(), v.float(), attn_mask=attn_mask, scale=self.scale
             ).to(v.dtype)  # [B, H, K, d_head]
@@ -1037,9 +1038,11 @@ class HookHeadV3(nn.Module):
         """
         h_c = F.silu(self.cand_rms(self.cand_proj(cands)))             # [B, K, D_H]
         h_c_att = shared_attn(h_c, h_s, cand_mask=cand_mask)           # [B, K, D_H]
-        h_s_exp = h_s.unsqueeze(1).expand_as(h_c_att)                  # [B, K, D_H]
-        pair_in = torch.cat([h_s_exp, h_c_att, h_s_exp * h_c_att], dim=-1)  # [B, K, 3*D_H]
-        h_p = F.silu(self.pair_proj(pair_in))                          # [B, K, D_P]
+        d_h = h_s.shape[-1]
+        w_p = self.pair_proj.weight                                    # [D_P, 3*D_H]
+        s_term = F.linear(h_s, w_p[:, :d_h], self.pair_proj.bias).unsqueeze(1)  # [B, 1, D_P]
+        hc_in = torch.cat([h_c_att, h_s.unsqueeze(1) * h_c_att], dim=-1)        # [B, K, 2*D_H]
+        h_p = F.silu(s_term + F.linear(hc_in, w_p[:, d_h:]))                    # [B, K, D_P]
         return self.out_proj(h_p).squeeze(-1)                          # [B, K]
 
 
@@ -1062,18 +1065,18 @@ class PlanMemoryGroup:
     seq_lens: Optional[torch.Tensor] = None  # CPU int64 [num_traj] for pack_padded_sequence
 
     def to(self, device: torch.device, non_blocking: bool = False) -> "PlanMemoryGroup":
-        del non_blocking
+        nb = bool(non_blocking and device.type == "cuda")
         return PlanMemoryGroup(
             num_steps=self.num_steps,
             num_traj=self.num_traj,
             max_len=self.max_len,
             min_len=self.min_len,
-            step_idx=self.step_idx.to(device),
-            valid_mask=self.valid_mask.to(device),
-            step_traj_idx=self.step_traj_idx.to(device),
-            step_turn_slot=self.step_turn_slot.to(device),
+            step_idx=self.step_idx.to(device, non_blocking=nb),
+            valid_mask=self.valid_mask.to(device, non_blocking=nb),
+            step_traj_idx=self.step_traj_idx.to(device, non_blocking=nb),
+            step_turn_slot=self.step_turn_slot.to(device, non_blocking=nb),
             step_src_idx=(
-                self.step_src_idx.to(device)
+                self.step_src_idx.to(device, non_blocking=nb)
                 if self.step_src_idx is not None
                 else None
             ),
@@ -1562,7 +1565,8 @@ class CivNeuralPolicyNetV3(nn.Module):
                         order = torch.argsort(hook_id)
                         inv_order = torch.empty_like(order)
                         inv_order[order] = torch.arange(bsz, device=dev, dtype=order.dtype)
-                    counts_t = torch.bincount(hook_id, minlength=self.num_hooks)
+                    counts_t = torch.zeros(self.num_hooks, dtype=torch.int32, device=dev)
+                    counts_t.scatter_add_(0, hook_id.long(), torch.ones_like(hook_id, dtype=torch.int32))
                     offs = torch.cumsum(counts_t, dim=0, dtype=torch.int32) * k_max
 
                     h_s_s = h_s[order]
@@ -1587,15 +1591,24 @@ class CivNeuralPolicyNetV3(nn.Module):
                         h_c_pre = (h_c_unit * rms_w_all[hook_s].unsqueeze(1)).to(h_c_proj.dtype)
                     h_c_s = F.silu(h_c_pre)
                     h_c_att_s = self.cand_attn(h_c_s, h_s_s, cand_mask=mask_s)
-                    h_s_exp = h_s_s.unsqueeze(1).expand_as(h_c_att_s)
-                    pair_in_s = torch.cat([h_s_exp, h_c_att_s, h_s_exp * h_c_att_s], dim=-1)
+                    w_p_mm = w_p_all.to(mm_dtype)
+                    b_p_mm = b_p_all.to(mm_dtype)
+                    s_all_h = F.linear(
+                        h_s_s.to(mm_dtype),
+                        w_p_mm[:, :, : self.d_h].contiguous().view(self.num_hooks * self.d_p, self.d_h),
+                    ).view(bsz, self.num_hooks, self.d_p)
+                    s_term = (
+                        s_all_h.gather(1, hook_s.view(bsz, 1, 1).expand(bsz, 1, self.d_p))
+                        + b_p_mm[hook_s].unsqueeze(1)
+                    )
+                    hc_in_s = torch.cat([h_c_att_s, h_s_s.unsqueeze(1) * h_c_att_s], dim=-1)
                     h_p_s = F.silu(
                         torch._grouped_mm(
-                            pair_in_s.reshape(bsz * k_max, 3 * self.d_h).to(mm_dtype),
-                            w_p_all.to(mm_dtype).transpose(-2, -1),
+                            hc_in_s.reshape(bsz * k_max, 2 * self.d_h).to(mm_dtype),
+                            w_p_mm[:, :, self.d_h :].contiguous().transpose(-2, -1),
                             offs=offs,
                         ).view(bsz, k_max, self.d_p)
-                        + b_p_all.to(mm_dtype)[hook_s].unsqueeze(1)
+                        + s_term
                     )
                     delta_s = (
                         (h_p_s * w_o_all.to(h_p_s.dtype)[hook_s].unsqueeze(1)).sum(dim=-1)
@@ -1616,11 +1629,18 @@ class CivNeuralPolicyNetV3(nn.Module):
                         h_c_pre = (h_c_unit * rms_w_all[hook_id].unsqueeze(1)).to(h_c_proj.dtype)
                     h_c = F.silu(h_c_pre)
                     h_c_att = self.cand_attn(h_c, h_s, cand_mask=cand_mask)
-                    h_s_exp = h_s.unsqueeze(1).expand_as(h_c_att)
-                    pair_in = torch.cat([h_s_exp, h_c_att, h_s_exp * h_c_att], dim=-1)
-                    h_p = F.silu(
-                        torch.bmm(pair_in, w_p_all.transpose(-2, -1)[hook_id])
+                    s_all_h = F.linear(
+                        h_s,
+                        w_p_all[:, :, : self.d_h].contiguous().view(self.num_hooks * self.d_p, self.d_h),
+                    ).view(bsz, self.num_hooks, self.d_p)
+                    s_term = (
+                        s_all_h.gather(1, hook_id.view(bsz, 1, 1).expand(bsz, 1, self.d_p))
                         + b_p_all[hook_id].unsqueeze(1)
+                    )
+                    hc_in = torch.cat([h_c_att, h_s.unsqueeze(1) * h_c_att], dim=-1)
+                    h_p = F.silu(
+                        torch.bmm(hc_in, w_p_all[:, :, self.d_h :].transpose(-2, -1)[hook_id])
+                        + s_term
                     )
                     delta = (
                         (h_p * w_o_all.to(h_p.dtype)[hook_id].unsqueeze(1)).sum(dim=-1)
@@ -1669,19 +1689,21 @@ class CivNeuralPolicyNetV3(nn.Module):
                 # 2. Hoist shared cross-candidate attention ONCE on full [B, K, D_H] batch
                 h_c_att_s = self.cand_attn(h_c_s, h_s_s, cand_mask=mask_s)
 
-                # 3. Hoist pair_in ONCE on full [B, K, 3*D_H] batch
-                h_s_exp = h_s_s.unsqueeze(1).expand_as(h_c_att_s)
-                pair_in_s = torch.cat([h_s_exp, h_c_att_s, h_s_exp * h_c_att_s], dim=-1)
-
-                # 4. Per-hook pair_proj -> silu -> out_proj on zero-copy slices
+                # 3. Per-hook algebraically factored pair_proj -> silu -> out_proj on zero-copy slices
+                #    (avoids materializing [B, K, 3*D_H] pair_in_s and 16x redundant h_s matmul!)
                 delta_parts: List[torch.Tensor] = []
                 off = 0
                 for h_idx, cnt in enumerate(counts):
                     if cnt == 0:
                         continue
                     head = self.hooks[h_idx]
-                    p_sl = pair_in_s[off : off + cnt]
-                    delta_parts.append(head.out_proj(F.silu(head.pair_proj(p_sl))).squeeze(-1))
+                    h_s_sl = h_s_s[off : off + cnt]
+                    h_c_sl = h_c_att_s[off : off + cnt]
+                    w_p = head.pair_proj.weight
+                    s_term = F.linear(h_s_sl, w_p[:, : self.d_h], head.pair_proj.bias).unsqueeze(1)
+                    hc_in = torch.cat([h_c_sl, h_s_sl.unsqueeze(1) * h_c_sl], dim=-1)
+                    h_p_sl = F.silu(s_term + F.linear(hc_in, w_p[:, self.d_h :]))
+                    delta_parts.append(head.out_proj(h_p_sl).squeeze(-1))
                     off += cnt
                 delta_s = delta_parts[0] if len(delta_parts) == 1 else torch.cat(delta_parts, dim=0)
 

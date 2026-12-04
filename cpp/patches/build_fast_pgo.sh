@@ -38,6 +38,7 @@ HANDICAP="${HANDICAP:-HANDICAP_PRINCE}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 8)}"
 THINLTO_JOBS="${THINLTO_JOBS:-}"
 TARGET_NAME="${TARGET_NAME:-civ5-headless}"
+WEIGHTS_DIR="${WEIGHTS_DIR:-}"
 
 usage() {
   cat <<EOF
@@ -59,6 +60,7 @@ Options:
   --parity-seed N       Seed for 1-seed parity & speedup benchmark (default: 42)
   --jobs N              Parallel compile jobs (default: nproc = $JOBS)
   --thinlto-jobs N      ThinLTO backend jobs (default: min(jobs, 32))
+  --weights-dir DIR     Optional directory containing active .cvnn weights for Pass-1 PGO
   -h, --help            Show this help message
 EOF
 }
@@ -80,6 +82,7 @@ while [[ $# -gt 0 ]]; do
     --parity-seed)    PARITY_SEED="$2"; shift 2 ;;
     --jobs)           JOBS="$2"; shift 2 ;;
     --thinlto-jobs)   THINLTO_JOBS="$2"; shift 2 ;;
+    --weights-dir)    WEIGHTS_DIR="$2"; shift 2 ;;
     -h|--help)        usage; exit 0 ;;
     *)                echo "ERROR: Unknown argument: $1" >&2; usage; exit 2 ;;
   esac
@@ -276,12 +279,19 @@ mkdir -p "$PGO_RAW_DIR" "$LTO_CACHE"
 SHM_DB="$BUILD_ROOT/equal.db"
 cp -f "$DATA_DB" "$SHM_DB"
 
+# Portable x86-64-v3 AVX2+FMA3 flags (0 %zmm registers; portable across n4d/c4n/n2d)
+if [[ "$(uname -m)" == "x86_64" ]]; then
+  ARCH_FLAGS="-DCIV5_TRAIN_AVX2 -march=x86-64-v3 -mavx2 -mfma"
+else
+  ARCH_FLAGS="-march=native"
+fi
+
 if [[ "$TOOLCHAIN" == "clang" ]]; then
   STDLIB_FLAG=""
   [[ "$USE_LIBCXX" == "1" ]] && STDLIB_FLAG="-stdlib=libc++"
 
-  COMMON_CFLAGS="-O3 -DNDEBUG -flto=thin -march=native -fno-plt"
-  COMMON_CXXFLAGS="${STDLIB_FLAG} -O3 -DNDEBUG -flto=thin -march=native -fno-exceptions -fno-rtti -fno-plt"
+  COMMON_CFLAGS="-O3 -DNDEBUG -flto=thin ${ARCH_FLAGS} -fno-plt"
+  COMMON_CXXFLAGS="${STDLIB_FLAG} -O3 -DNDEBUG -flto=thin ${ARCH_FLAGS} -fno-exceptions -fno-rtti -fno-plt"
   BASE_LDFLAGS="${STDLIB_FLAG} -flto=thin"
   if [[ "$USE_LLD" == "1" ]]; then
     BASE_LDFLAGS+=" -fuse-ld=lld -Wl,--thinlto-jobs=${THINLTO_JOBS} -Wl,--thinlto-cache-dir=${LTO_CACHE} -Wl,--icf=safe -Wl,-z,max-page-size=0x200000"
@@ -291,8 +301,8 @@ if [[ "$TOOLCHAIN" == "clang" ]]; then
   PGO_USE_CFLAGS="-fprofile-use=${PGO_DATA} -Wno-profile-instr-out-of-date"
   PGO_USE_LDFLAGS="-fprofile-use=${PGO_DATA}"
 else
-  COMMON_CFLAGS="-O3 -DNDEBUG -flto=${THINLTO_JOBS} -march=native -fno-plt"
-  COMMON_CXXFLAGS="-O3 -DNDEBUG -flto=${THINLTO_JOBS} -march=native -fno-exceptions -fno-rtti -fno-plt"
+  COMMON_CFLAGS="-O3 -DNDEBUG -flto=${THINLTO_JOBS} ${ARCH_FLAGS} -fno-plt"
+  COMMON_CXXFLAGS="-O3 -DNDEBUG -flto=${THINLTO_JOBS} ${ARCH_FLAGS} -fno-exceptions -fno-rtti -fno-plt"
   BASE_LDFLAGS="-flto=${THINLTO_JOBS}"
   PGO_GEN_FLAG="-fprofile-generate=${PGO_RAW_DIR}"
   PGO_USE_CFLAGS="-fprofile-use=${PGO_RAW_DIR} -fprofile-correction -Wno-missing-profile"
@@ -340,12 +350,65 @@ log "=== Running 3 PGO training games (${PGO_TURNS} turns: Pangaea, Continents, 
 TRAIN_OUT="$BUILD_ROOT/pgo-train-out"
 mkdir -p "$TRAIN_OUT"
 
+# Locate active .cvnn weights for Pass-1 PGO so NN hot paths are profiled as hot
+find_cvnn_weight() {
+  local fname="$1"
+  local d
+  for d in \
+    "$WEIGHTS_DIR" \
+    "$GAME_CWD/weights" \
+    "$GAME_CWD" \
+    "$SCRIPT_DIR/../../weights/v3_e7/W7_CHAMP" \
+    "$SCRIPT_DIR/../../weights/release_staging/civ5_neural_ai_v3_eod" \
+    "$SCRIPT_DIR/../../weights"; do
+    if [[ -n "$d" && -f "$d/$fname" ]]; then
+      echo "$d/$fname"
+      return 0
+    fi
+  done
+  return 1
+}
+
+PGO_NN_ENV=()
+maybe_add_pgo_weight() {
+  local wvar="$1"
+  local mvar="$2"
+  local fname="$3"
+  local cur_w="${!wvar:-}"
+  if [[ -z "$cur_w" ]]; then
+    cur_w="$(find_cvnn_weight "$fname" || true)"
+  fi
+  if [[ -n "$cur_w" && -f "$cur_w" ]]; then
+    PGO_NN_ENV+=("${wvar}=${cur_w}")
+    if [[ -z "${!mvar:-}" ]]; then
+      PGO_NN_ENV+=("${mvar}=greedy")
+    fi
+  fi
+}
+
+maybe_add_pgo_weight CIV5_NN_WEIGHTS          CIV5_NN_MODE          policy_v3.cvnn
+maybe_add_pgo_weight CIV5_TACTICAL_NN_WEIGHTS CIV5_TACTICAL_NN_MODE policy_tactical.cvnn
+maybe_add_pgo_weight CIV5_ECON_NN_WEIGHTS     CIV5_ECON_NN_MODE     policy_econ.cvnn
+maybe_add_pgo_weight CIV5_DIPLO_NN_WEIGHTS    CIV5_DIPLO_NN_MODE    policy_diplo.cvnn
+maybe_add_pgo_weight CIV5_CIVICS_NN_WEIGHTS   CIV5_CIVICS_NN_MODE   policy_civics.cvnn
+maybe_add_pgo_weight CIV5_CS_NN_WEIGHTS       CIV5_CS_NN_MODE       policy_citystate.cvnn
+maybe_add_pgo_weight CIV5_BARB_NN_WEIGHTS     CIV5_BARB_NN_MODE     policy_barbarian.cvnn
+
+if (( ${#PGO_NN_ENV[@]} > 0 )); then
+  log "Pass-1 PGO will exercise active .cvnn weights: ${PGO_NN_ENV[*]}"
+else
+  log "No .cvnn weights found for Pass-1 PGO (pass --weights-dir or export CIV5_*_WEIGHTS to profile NN paths)."
+fi
+
 run_pgo_game() {
   local map_lua="$1"
   local seed="$2"
   local tag="$3"
   (
     export LLVM_PROFILE_FILE="${PGO_RAW_DIR}/civ5-%p.profraw"
+    if (( ${#PGO_NN_ENV[@]} > 0 )); then
+      export "${PGO_NN_ENV[@]}"
+    fi
     cd "$GAME_CWD"
     "$GEN_BIN" \
       --db "$SHM_DB" \

@@ -26,10 +26,10 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-# Ensure civ/ root is importable when run as a script
-_CIV_ROOT = Path(__file__).resolve().parent.parent
-if str(_CIV_ROOT) not in sys.path:
-    sys.path.insert(0, str(_CIV_ROOT))
+# Ensure civ_ai package parent is importable when run directly as a script
+_SRC_ROOT = Path(__file__).resolve().parents[3]
+if str(_SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SRC_ROOT))
 
 from civ_ai.civ5.training.dataset import read_cvtraj_v2
 from civ_ai.civ5.models.major_v2 import (

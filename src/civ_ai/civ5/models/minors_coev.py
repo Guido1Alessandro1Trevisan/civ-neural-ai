@@ -94,7 +94,7 @@ assert EXPECTED_BARB_BYTES == 36200
 
 
 # ---------------------------------------------------------------------------
-# Pre-RMSNorm & 21-Bin HL-Gauss Distributional Helpers for Minor Critics
+# Pre-RMSNorm & 51-Bin HL-Gauss Distributional Helpers for Minor Critics
 # ---------------------------------------------------------------------------
 class _RoleRMSNorm(nn.Module):
     """FP32 RMSNorm for training-only minor-role critics (never exported to .cvnn)."""
@@ -174,7 +174,7 @@ class RoleValueHead(nn.Module):
 
     - `use_hl_gauss=False` (default): Legacy LayerNorm MLP + scalar value output for 100%
       exact checkpoint compatibility with existing Wave 5/6/7 checkpoints.
-    - `use_hl_gauss=True` (Wave 8): Pre-RMSNorm residual critic trunk + 21-bin HL-Gauss
+    - `use_hl_gauss=True` (Wave 8): Pre-RMSNorm residual critic trunk + 51-bin HL-Gauss
       distributional head so CS & Barbarian critics stay bounded inside `hl_range` and never
       suffer scalar `MaxAbs = 4.09` explosions.
     """
@@ -185,8 +185,8 @@ class RoleValueHead(nn.Module):
         num_hooks: int = 2,
         hidden: int = 96,
         use_hl_gauss: bool = False,
-        hl_num_bins: int = 21,
-        hl_range: Tuple[float, float] = (-4.0, 4.0),
+        hl_num_bins: int = 51,
+        hl_range: Tuple[float, float] = (-20.0, 20.0),
         hl_sigma_ratio: float = 0.75,
         use_pre_rmsnorm: Optional[bool] = None,
     ) -> None:
@@ -316,8 +316,8 @@ class CoEvRolePolicyNet(nn.Module):
         d_p: int = D_P,
         init_beta: float = 1.0,
         use_hl_gauss: bool = False,
-        hl_num_bins: int = 21,
-        hl_range: Tuple[float, float] = (-4.0, 4.0),
+        hl_num_bins: int = 51,
+        hl_range: Tuple[float, float] = (-20.0, 20.0),
         hl_sigma_ratio: float = 0.75,
         use_pre_rmsnorm: Optional[bool] = None,
     ) -> None:
@@ -408,8 +408,8 @@ class CityStatePolicyNet(CoEvRolePolicyNet):
         self,
         init_beta: float = 1.0,
         use_hl_gauss: bool = False,
-        hl_num_bins: int = 21,
-        hl_range: Tuple[float, float] = (-4.0, 4.0),
+        hl_num_bins: int = 51,
+        hl_range: Tuple[float, float] = (-20.0, 20.0),
         hl_sigma_ratio: float = 0.75,
         use_pre_rmsnorm: Optional[bool] = None,
     ) -> None:
@@ -434,8 +434,8 @@ class BarbarianPolicyNet(CoEvRolePolicyNet):
         self,
         init_beta: float = 1.0,
         use_hl_gauss: bool = False,
-        hl_num_bins: int = 21,
-        hl_range: Tuple[float, float] = (-4.0, 4.0),
+        hl_num_bins: int = 51,
+        hl_range: Tuple[float, float] = (-20.0, 20.0),
         hl_sigma_ratio: float = 0.75,
         use_pre_rmsnorm: Optional[bool] = None,
     ) -> None:

@@ -147,8 +147,8 @@ class EconValueHead(nn.Module):
         num_hooks: int = NUM_HOOKS,
         hidden: int = 96,
         hl_num_bins: int = 51,
-        v_min: float = -5.0,
-        v_max: float = 5.0,
+        v_min: float = -20.0,
+        v_max: float = 20.0,
         sigma_ratio: float = 0.75,
     ) -> None:
         super().__init__()

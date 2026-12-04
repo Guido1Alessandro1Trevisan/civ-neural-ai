@@ -656,6 +656,7 @@ def build_mirror_pair_jobs(
     civics_weights: Optional[Path] = None,
     cs_weights: Optional[Path] = None,
     barb_weights: Optional[Path] = None,
+    econ_weights: Optional[Path] = None,
     specialists_all_seats: bool = False,
     extra_env: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
@@ -721,6 +722,14 @@ def build_mirror_pair_jobs(
             else:
                 env["CIV5_BARB_NN_MODE"] = "off"
                 env["CIV5_BARB_NN_WEIGHTS"] = "none"
+            if econ_weights is not None:
+                env["CIV5_ECON_NN_WEIGHTS"] = str(econ_weights)
+                env["CIV5_ECON_NN_MODE"] = "greedy"
+                env["CIV5_ECON_NN_TEMP"] = "0.0"
+                env["CIV5_ECON_NN_MASK"] = spec_mask
+            else:
+                env["CIV5_ECON_NN_MODE"] = "off"
+                env["CIV5_ECON_NN_WEIGHTS"] = "none"
             if extra_env:
                 env.update({k: str(v) for k, v in extra_env.items()})
             jobs.append(
@@ -760,6 +769,7 @@ def _run_game_worker(task: Dict[str, Any]) -> Tuple[str, int, float]:
     cmd = [
         binary,
         "--db", task["db_path"],
+        "--text-db", "",
         "--size", task["size"],
         "--speed", task["speed"],
         "--handicap", "HANDICAP_PRINCE",
@@ -778,6 +788,8 @@ def _run_game_worker(task: Dict[str, Any]) -> Tuple[str, int, float]:
     if mimalloc:
         prev_preload = env.get("LD_PRELOAD", "")
         env["LD_PRELOAD"] = f"{mimalloc}:{prev_preload}" if prev_preload else mimalloc
+        env.setdefault("MIMALLOC_ALLOW_LARGE_OS_PAGES", "1")
+        env.setdefault("MIMALLOC_PURGE_DELAY", "-1")
 
     t0 = time.monotonic()
     rc = -1

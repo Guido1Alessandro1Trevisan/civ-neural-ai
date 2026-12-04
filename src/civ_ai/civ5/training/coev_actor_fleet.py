@@ -40,8 +40,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
-_REPO_ROOT = Path(__file__).resolve().parents[4]
-_SRC_ROOT = _REPO_ROOT / "src"
+_SRC_ROOT = Path(__file__).resolve().parents[3]
 if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
@@ -94,6 +93,8 @@ EPISODE_FILES = (
     "traj_tact.ttraj",
     "traj_diplo.dtraj",
     "traj_civics.ctraj",
+    "econ.cvtraj",
+    "traj_econ.etraj",
     "summary.csv",
     "wars.csv",
     "events.csv",
@@ -316,7 +317,14 @@ class PolicyCache:
                     pass
                 return dest
 
-        url = f"{self.learner_url}/policy/{role}/{pid}"
+        url_override = str(policy_spec.get("url") or "").strip()
+        if url_override:
+            if url_override.startswith("http://") or url_override.startswith("https://"):
+                url = url_override
+            else:
+                url = f"{self.learner_url}/{url_override.lstrip('/')}"
+        else:
+            url = f"{self.learner_url}/policy/{role}/{pid}"
         headers = {"If-None-Match": f'"{sha}"'} if (dest.exists() and sha) else {}
         req = urllib.request.Request(url, headers=headers)
         try:
@@ -682,22 +690,39 @@ def _run_shared_episode(task: Dict[str, Any]) -> Tuple[str, int, int, float]:
             env.pop("CIV5_CIVICS_NN_LOG", None)
             env.pop("CIV5_CIVICS_LOG", None)
 
-        with open(gdir / "out.txt", "w", encoding="utf-8") as lf:
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=task["game_cwd"],
-                    stdout=lf,
-                    stderr=subprocess.STDOUT,
-                    env=env,
-                    timeout=int(task["timeout"]),
-                )
-                rc = int(proc.returncode)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                rc = 124
-            except Exception:
-                rc = 125
+        # 7. Economic & Great Person Reranker policy env (independent 7th brain!)
+        ecp = spec.get("econ_policy") or {}
+        has_econ_spec = bool(ecp) or bool(spec.get("econ_id"))
+        if task.get("econ_weights") and has_econ_spec and ecp.get("mode") != "off":
+            env["CIV5_ECON_NN_WEIGHTS"] = str(task["econ_weights"])
+            env["CIV5_ECON_NN_MODE"] = "greedy" if freeze_minors else str(ecp.get("mode", "sample"))
+            econ_mask = ecp.get("mask", major_mask)
+            env["CIV5_ECON_NN_MASK"] = str(econ_mask)
+            env["CIV5_ECON_NN_TEMP"] = "0.000" if freeze_minors else f"{float(spec.get('econ_temp', 0.50)):.3f}"
+            env["CIV5_ECON_NN_SEED"] = str(seed ^ 0x66666666)
+            if not freeze_minors:
+                env["CIV5_ECON_NN_LOG"] = str(gdir / "econ.cvtraj")
+            else:
+                env.pop("CIV5_ECON_NN_LOG", None)
+        else:
+            env["CIV5_ECON_NN_MODE"] = "off"
+            env.pop("CIV5_ECON_NN_LOG", None)
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=task["game_cwd"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                timeout=int(task["timeout"]),
+            )
+            rc = int(proc.returncode)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            rc = 124
+        except Exception:
+            rc = 125
 
         if rc == 0 and (gdir / "summary.csv").exists():
             http_status, _mode = upload_episode_dir(
@@ -773,6 +798,7 @@ def run_coev_actor_fleet(args: argparse.Namespace) -> None:
                 "tact_weights",
                 "diplo_weights",
                 "civics_weights",
+                "econ_weights",
             )
             if task.get(k)
         }
@@ -815,6 +841,20 @@ def run_coev_actor_fleet(args: argparse.Namespace) -> None:
                 cv_path = cache.ensure_policy("civics", cv_spec, protected_paths=prot) if cv_spec else None
                 if cv_path is not None:
                     prot.add(cv_path)
+                ec_spec = spec.get("econ_policy") or {}
+                if not ec_spec and spec.get("econ_id"):
+                    ec_spec = {
+                        "id": str(spec["econ_id"]),
+                        "role": "econ",
+                        "mode": "sample",
+                        "mask": (spec.get("major_policy") or {}).get("mask", -1),
+                        "url": str(spec.get("econ_weights") or f"/weights/econ/{spec['econ_id']}"),
+                    }
+                elif ec_spec and not ec_spec.get("url") and spec.get("econ_weights"):
+                    ec_spec = dict(ec_spec, url=str(spec["econ_weights"]))
+                ec_path = cache.ensure_policy("econ", ec_spec, protected_paths=prot) if ec_spec else None
+                if ec_path is not None:
+                    prot.add(ec_path)
             except Exception as exc:
                 _log(f"policy download error: {exc}")
                 stop_event.wait(timeout=2.0)
@@ -838,6 +878,7 @@ def run_coev_actor_fleet(args: argparse.Namespace) -> None:
                 "tact_weights": str(t_path) if t_path else None,
                 "diplo_weights": str(d_path) if d_path else None,
                 "civics_weights": str(cv_path) if cv_path else None,
+                "econ_weights": str(ec_path) if ec_path else None,
             }
         return None
 

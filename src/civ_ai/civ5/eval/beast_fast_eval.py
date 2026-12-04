@@ -27,7 +27,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
-from civ_ai.civ5.eval import eval_chains as ec  # noqa: E402
+_THIS_DIR = Path(__file__).resolve().parent
+try:
+    from civ_ai.civ5.eval import eval_chains as ec  # noqa: E402
+except ImportError:
+    if str(_THIS_DIR) not in sys.path:
+        sys.path.insert(0, str(_THIS_DIR))
+    import eval_chains as ec  # type: ignore[no-redef]  # noqa: E402
 
 
 # Relative per-vCPU throughput weights measured live on Civ 5 v3-SimBa AVX2:
@@ -78,6 +84,7 @@ def build_suite_jobs(suite: Dict[str, Any], default_binary: str) -> List[Dict[st
     civics = Path(suite["civics_weights"]) if suite.get("civics_weights") else None
     cs = Path(suite["cs_weights"]) if suite.get("cs_weights") else None
     barb = Path(suite["barb_weights"]) if suite.get("barb_weights") else None
+    econ = Path(suite["econ_weights"]) if suite.get("econ_weights") else None
     specialists_all = bool(suite.get("specialists_all_seats", opp is not None))
     extra_env = dict(suite.get("extra_env") or {})
     record_trajs = bool(suite.get("record_trajs", False))
@@ -110,17 +117,30 @@ def build_suite_jobs(suite: Dict[str, Any], default_binary: str) -> List[Dict[st
         civics_weights=civics,
         cs_weights=cs,
         barb_weights=barb,
+        econ_weights=econ,
         specialists_all_seats=specialists_all,
         extra_env=extra_env or None,
     )
+    h_key = str(opp_handicap or "").lower()
+    if "deity" in h_key:
+        h_mult = 1.50
+    elif "immortal" in h_key:
+        h_mult = 1.35
+    elif "emperor" in h_key:
+        h_mult = 1.20
+    elif "king" in h_key:
+        h_mult = 1.10
+    else:
+        h_mult = 1.00
     for j in jobs:
         j["suite"] = suite_name
         j["job_id"] = f"{suite_name}__{j['dir']}"
         j["record_trajs"] = record_trajs
         j["keep_autopsy"] = keep_autopsy
-        # LPT cost estimate: longer turns & Archipelago/Continents first so tail finishes together
-        map_mult = 1.12 if "archipelago" in str(j["map"]).lower() else 1.0
-        j["est_cost"] = float(turns) * map_mult
+        # Superlinear LPT cost: launch 250t & Deity/Immortal games first to cut straggler tail
+        m_low = str(j["map"]).lower()
+        map_mult = 1.10 if ("pangaea" in m_low or "continents" in m_low) else 1.05
+        j["est_cost"] = ((float(turns) / 200.0) ** 1.6) * 200.0 * h_mult * map_mult
     return jobs
 
 
@@ -174,19 +194,39 @@ def run_worker_shard(
     mimalloc_path = ec._resolve_mimalloc(mimalloc)
     t_start = time.monotonic()
 
+    # Stage SQLite DB once into /dev/shm to avoid 192-way concurrent disk reads
+    staged_db = db_path
+    try:
+        src_db = Path(db_path)
+        if src_db.exists() and not str(src_db).startswith("/dev/shm/"):
+            dst_db = shm_root / src_db.name
+            if not dst_db.exists() or dst_db.stat().st_size != src_db.stat().st_size:
+                shutil.copy2(src_db, dst_db)
+            staged_db = str(dst_db)
+    except OSError:
+        staged_db = db_path
+
     def _run_one(j: Dict[str, Any]) -> Dict[str, Any]:
         gdir = shm_root / j["job_id"]
         gdir.mkdir(parents=True, exist_ok=True)
         env = dict(j.get("env") or {})
         if j.get("record_trajs"):
             env["CIV5_NN_LOG"] = str(gdir / "traj.cvtraj")
+            if env.get("CIV5_TACTICAL_NN_MODE", "off") != "off":
+                env["CIV5_TACTICAL_NN_LOG"] = str(gdir / "tact.cvtraj")
+            if env.get("CIV5_DIPLO_NN_MODE", "off") != "off":
+                env["CIV5_DIPLO_NN_LOG"] = str(gdir / "diplo.cvtraj")
+            if env.get("CIV5_CIVICS_NN_MODE", "off") != "off":
+                env["CIV5_CIVICS_NN_LOG"] = str(gdir / "civics.cvtraj")
+            if env.get("CIV5_ECON_NN_MODE", "off") != "off":
+                env["CIV5_ECON_NN_LOG"] = str(gdir / "econ.cvtraj")
         job_copy = dict(j)
         job_copy["env"] = env
         task = {
             "out_dir": str(gdir),
             "job": job_copy,
             "binary": j.get("binary") or binary,
-            "db_path": db_path,
+            "db_path": staged_db,
             "size": size,
             "speed": speed,
             "mimalloc": mimalloc_path,
@@ -416,6 +456,7 @@ def run_fleet_orchestrator(args: argparse.Namespace) -> int:
                     timeout=45,
                 )
                 # Rename shard file to shard.json and execute worker
+                worker_count = max(1, vcpus - 2) if vcpus >= 32 else max(1, vcpus)
                 worker_cmd_parts = [
                     "python3", "-u", f"{remote_base}/beast_fast_eval.py",
                     "--worker-shard", f"{remote_base}/{local_shard.name}",
@@ -424,7 +465,7 @@ def run_fleet_orchestrator(args: argparse.Namespace) -> int:
                     "--db", db_path,
                     "--size", size,
                     "--speed", speed,
-                    "--workers", str(vcpus),
+                    "--workers", str(worker_count),
                     "--shm-root", f"{remote_base}/games",
                     "--mimalloc", args.mimalloc,
                     "--timeout", str(args.timeout),

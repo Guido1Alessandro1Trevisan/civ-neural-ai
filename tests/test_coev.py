@@ -559,7 +559,7 @@ def test_e2e_coev_server() -> None:
                 if spec["bucket"] == "hard_scenario":
                     assert "handicap_pct" in spec and spec["handicap_pct"] in (25, 50, 75, 100), f"bad hard spec: {spec}"
                     m_val = int(spec["major_policy"]["mask"])
-                    assert 0 < m_val < (1 << 6) and bin(m_val).count("1") == 3, f"expected 3v3 6-bit mask, got {m_val}"
+                    assert 0 < m_val < (1 << 6) and bin(m_val).count("1") in (1, 2, 3), f"expected 1v5/2v4/3v3 6-bit mask, got {m_val}"
                     hard_masks.add(m_val)
                     hard_pcts.add((spec["handicap"], spec["handicap_pct"]))
             assert len(hard_masks) >= 10, f"expected randomized 3v3 seat masks, got only {hard_masks}"
@@ -1764,8 +1764,9 @@ def test_wave6_sota_rl_and_anti_cycling_league() -> None:
             hist_total = 0
             hist_opp_ok = 0
             seat_counts: Dict[int, int] = {1: 0, 2: 0, 3: 0}
+            hard_seat_counts: Dict[int, int] = {1: 0, 2: 0, 3: 0}
             temp_counts = {"sharp": 0, "std": 0}
-            for _ in range(1200):
+            for _ in range(1600):
                 sp = srv.sample_match_spec()
                 if abs(float(sp["temp"]) - 0.15) < 1e-4:
                     temp_counts["sharp"] += 1
@@ -1780,12 +1781,20 @@ def test_wave6_sota_rl_and_anti_cycling_league() -> None:
                 elif sp["bucket"] == "r3_baseline":
                     k = bin(int(sp["major_policy"]["mask"])).count("1")
                     seat_counts[k] = seat_counts.get(k, 0) + 1
+                elif sp["bucket"] == "hard_scenario":
+                    k = bin(int(sp["major_policy"]["mask"])).count("1")
+                    hard_seat_counts[k] = hard_seat_counts.get(k, 0) + 1
             assert hist_total > 200 and hist_opp_ok == hist_total, f"sub==1 bug still present: {hist_opp_ok}/{hist_total}"
             tot_s = sum(seat_counts.values())
-            assert abs(seat_counts[3] / tot_s - 0.50) < 0.06, f"3v3 share off: {seat_counts}"
-            assert abs(seat_counts[2] / tot_s - 0.30) < 0.06, f"2v4 share off: {seat_counts}"
-            assert abs(seat_counts[1] / tot_s - 0.20) < 0.06, f"1v5 share off: {seat_counts}"
-            assert abs(temp_counts["sharp"] / 1200.0 - 0.30) < 0.05, f"sharp temp share off: {temp_counts}"
+            assert abs(seat_counts[1] / tot_s - 0.40) < 0.06, f"non-hard 1v5 share off: {seat_counts}"
+            assert abs(seat_counts[2] / tot_s - 0.35) < 0.06, f"non-hard 2v4 share off: {seat_counts}"
+            assert abs(seat_counts[3] / tot_s - 0.25) < 0.06, f"non-hard 3v3 share off: {seat_counts}"
+            tot_hs = sum(hard_seat_counts.values())
+            assert tot_hs > 100
+            assert abs(hard_seat_counts[3] / tot_hs - 0.50) < 0.09, f"hard 3v3 share off: {hard_seat_counts}"
+            assert abs(hard_seat_counts[2] / tot_hs - 0.30) < 0.09, f"hard 2v4 share off: {hard_seat_counts}"
+            assert abs(hard_seat_counts[1] / tot_hs - 0.20) < 0.09, f"hard 1v5 share off: {hard_seat_counts}"
+            assert abs(temp_counts["sharp"] / 1600.0 - 0.30) < 0.05, f"sharp temp share off: {temp_counts}"
 
             # Fair-Health auto-throttle: low-WR R3 games -> hard_prob throttled to 0.05 (Wave 8 Schmitt-trigger), then recovery restores it
             for idx_r in range(36):
@@ -2927,6 +2936,176 @@ def test_wave8_speed_hook_balance_bugfixes_and_deity_curriculum() -> None:
             print("    PASS: H6 0.15x+anchor_only+target-weights+turn-Vtrace, prog+asym-alpha=0+CVaR, Schmitt+ladder, 5-minor+barb-guard, handicap_strength+5x-gamma_attn+regime_head ok")
         finally:
             srv.stop()
+
+        # --- 15f: Wave 8 Pre-Flight Wiring: Specialist HL-Gauss, bump_gamma_attn, dead flags/aux_rank_head/film WD, 7th-Brain Econ E2E ---
+        from civ_ai.civ5.models.econ import (
+            D_C as ECON_D_C,
+            D_OUTCOME as ECON_D_OUTCOME,
+            D_S as ECON_D_S,
+            D_Z as ECON_D_Z,
+            EH0_TRADE_ROUTE,
+            EH1_GOLD_FAITH_ALLOC,
+            EH2_GREAT_PERSON,
+            EXPECTED_CVNN_BYTES as EXPECTED_ECON_BYTES,
+            EconTrajRecord,
+            load_econ_cvnn,
+            write_etr1_records,
+        )
+        from civ_ai.civ5.training.coev_episode_parser import pack_episode_coev1
+        from civ_ai.civ5.training.coev_actor_fleet import post_episode_parsed
+        from civ_ai.civ5.models.major_v3 import SimBaValueHeadV3, export_cvnn_v3
+
+        # (i) Dead flags removed & SimBaValueHeadV3 default num_rank_classes == 0
+        parser_w8 = build_coev_parser()
+        opt_strings = {s for a in parser_w8._actions for s in a.option_strings}
+        for dead_flag in ("--kl-coef-min", "--target-anchor-kl", "--anchor-refresh-every"):
+            assert dead_flag not in opt_strings, f"Dead flag {dead_flag} still present!"
+        assert SimBaValueHeadV3().aux_rank_head is None
+
+        # (ii) bump_gamma_attn(0.05) on --init-weights load + kl_fixed_coef==0 disables major_anchor + 0 WD on film_proj + Wave 7 scalar .pt warm-start
+        m_stuck = CivNeuralPolicyNetV3(use_hl_gauss=True, init_gamma_attn=0.004)
+        stuck_cvnn = tdir / "stuck_v3.cvnn"
+        assert export_cvnn_v3(m_stuck, stuck_cvnn) == EXPECTED_CVNN_V3_BYTES == 4279484
+        w7_cs_pt = tdir / "w7_cs_scalar.pt"
+        torch.save({"model": CityStatePolicyNet(use_hl_gauss=False).state_dict()}, w7_cs_pt)
+
+        work_ec = tdir / "work_econ"
+        args_ec = parser_w8.parse_args([
+            "--host", "127.0.0.1", "--port", "0", "--work-dir", str(work_ec),
+            "--arch", "v3", "--hl-gauss", "--no-resume", "--device", "cpu",
+            "--init-weights", str(stuck_cvnn),
+            "--init-cs-weights", str(w7_cs_pt),
+            "--kl-fixed-coef", "0.0", "--kl-ema-coef", "0.0",
+            "--enable-econ", "--econ-min-batch-games", "2", "--econ-kl-coef", "0.02",
+            "--min-batch-games", "2", "--minor-min-batch-games", "2",
+            "--parse-workers", "1", "--epochs", "1", "--minor-epochs", "1",
+            "--batch-size", "64", "--save-every", "1",
+        ])
+        srv_ec = CoEvLearnerServer(args_ec)
+        srv_ec.start()
+        url_ec = f"http://127.0.0.1:{srv_ec.port}"
+        try:
+            # Verify bump_gamma_attn(0.05) woke up stuck gamma_attn=0.004 -> 0.05!
+            assert abs(float(srv_ec._major_raw_model.cand_attn.gamma_attn.item()) - 0.05) < 1e-6
+            assert srv_ec._major_raw_model.value_head.aux_rank_head is None
+            # Verify major_anchor is None when kl_fixed_coef==0.0 (NOT gated by legacy --kl-coef!)
+            assert srv_ec.major_anchor is None
+            # Verify film_proj has weight_decay == 0.0
+            film_ids = {id(p) for p in srv_ec._major_raw_model.film_proj.parameters()}
+            for g in srv_ec.major_actor_optimizer.param_groups:
+                if any(id(p) in film_ids for p in g["params"]):
+                    assert g["weight_decay"] == 0.0, f"film_proj had non-zero WD: {g['weight_decay']}"
+            # Verify ALL 5 specialists wired with HL-Gauss critics!
+            assert srv_ec.cs_model.use_hl_gauss is True
+            assert srv_ec.barb_model.use_hl_gauss is True
+            assert srv_ec.tact_model.use_hl_gauss is True
+            assert srv_ec.diplo_model.use_hl_gauss is True
+            assert srv_ec.civics_model.use_hl_gauss is True
+
+            # Verify /match_spec emits econ_id + econ_weights=/weights/econ/econ_v0 and /weights/econ/<id> serves 68,028 B ECNN!
+            code_ms, sp_ec = fetch_match_spec(url_ec)
+            assert code_ms == 200 and sp_ec is not None
+            assert sp_ec.get("econ_id") == "econ_v0"
+            assert sp_ec.get("econ_weights") == "/weights/econ/econ_v0"
+            with urllib.request.urlopen(f"{url_ec}/weights/econ/econ_v0", timeout=5.0) as resp:
+                assert resp.status == 200
+                v0_econ_bytes = resp.read()
+            assert len(v0_econ_bytes) == EXPECTED_ECON_BYTES == 68028
+
+            # Verify PolicyCache downloads via /weights/econ/econ_v0 URL cleanly
+            ec_cache = PolicyCache(url_ec, tdir / "ec_cache")
+            p_ec = ec_cache.ensure_policy("econ", sp_ec["econ_policy"])
+            assert p_ec is not None and p_ec.stat().st_size == EXPECTED_ECON_BYTES
+
+            # Pack 3 synthetic episodes with econ.cvtraj (ETR1) via COEV1BIN -> POST /submit_parsed -> triggers econ v1 update!
+            rng_ec = np.random.default_rng(8888)
+            for ei in range(3):
+                ep_d = tdir / f"econ_ep_{ei}"
+                ep_d.mkdir(parents=True, exist_ok=True)
+                ep_sp = {
+                    "match_id": f"econ_ep_{ei}",
+                    "bucket": "latest_coev",
+                    "map": "Continents.lua",
+                    "turns": 150,
+                    "major_policy": srv_ec.pools["major"].get_latest().to_spec_dict(),
+                    "cs_policy": srv_ec.pools["citystate"].get_latest().to_spec_dict(),
+                    "barb_policy": srv_ec.pools["barbarian"].get_latest().to_spec_dict(),
+                    "econ_policy": srv_ec.pools["econ"].get_latest().to_spec_dict(),
+                    "econ_id": "econ_v0",
+                    "econ_weights": "/weights/econ/econ_v0",
+                }
+                (ep_d / "match_spec.json").write_text(json.dumps(ep_sp), encoding="utf-8")
+                with open(ep_d / "summary.csv", "w", newline="", encoding="utf-8") as sf:
+                    w = csv.DictWriter(sf, fieldnames=["turn", "player", "alive", "cities", "population", "score"])
+                    w.writeheader()
+                    for t in (1, 150):
+                        for p in range(4):
+                            w.writerow({"turn": t, "player": p, "alive": 1, "cities": 3, "population": 15, "score": 200 + 80 * p})
+                ec_recs = []
+                srv_ec.econ_model.eval()
+                for st_i in range(18):
+                    hid = (EH0_TRADE_ROUTE, EH1_GOLD_FAITH_ALLOC, EH2_GREAT_PERSON)[st_i % 3]
+                    k = 3
+                    s_e = rng_ec.normal(0.0, 0.5, size=(ECON_D_S,)).astype(np.float32)
+                    z_e = np.full((ECON_D_Z,), 0.1, dtype=np.float32)
+                    out_e = rng_ec.uniform(0.0, 1.5, size=(ECON_D_OUTCOME,)).astype(np.float32)
+                    b_e = rng_ec.normal(0.0, 1.0, size=(k,)).astype(np.float32)
+                    c_e = rng_ec.normal(0.0, 0.5, size=(k, ECON_D_C)).astype(np.float32)
+                    with torch.no_grad():
+                        lgt_e = srv_ec.econ_model.score_hook(
+                            hid,
+                            torch.from_numpy(s_e).unsqueeze(0),
+                            torch.from_numpy(z_e).unsqueeze(0),
+                            torch.from_numpy(b_e).unsqueeze(0),
+                            torch.from_numpy(c_e).unsqueeze(0),
+                        )[0].numpy()
+                        sc_e = lgt_e / 0.5
+                        sc_e -= sc_e.max()
+                        pr_e = np.exp(sc_e)
+                        pr_e /= pr_e.sum()
+                        ch_e = int(rng_ec.choice(k, p=pr_e))
+                        lp_e = float(np.log(max(pr_e[ch_e], 1e-12)))
+                    ec_recs.append(EconTrajRecord(
+                        turn=15 + st_i * 7,
+                        player_id=st_i % 4,
+                        hook_id=hid,
+                        subtype=0,
+                        num_cands=k,
+                        chosen_idx=ch_e,
+                        temp=0.5,
+                        log_prob=lp_e,
+                        s=s_e,
+                        z=z_e,
+                        outcome=out_e,
+                        base_scores=b_e,
+                        cands=c_e,
+                    ))
+                write_etr1_records(ec_recs, ep_d / "econ.cvtraj")
+                coev1_ec = pack_episode_coev1(ep_d, ep_sp)
+                assert coev1_ec is not None
+                assert post_episode_parsed(url_ec, coev1_ec) == 202
+
+            t_wait = time.time()
+            while time.time() - t_wait < 20.0:
+                st_ec = srv_ec.get_status()
+                if st_ec["versions"]["econ"] >= 1:
+                    break
+                time.sleep(0.1)
+            st_ec = srv_ec.get_status()
+            assert st_ec["versions"]["econ"] >= 1, f"Econ did not update: {st_ec['versions']}"
+            with urllib.request.urlopen(f"{url_ec}/weights/econ/econ_v{st_ec['versions']['econ']}", timeout=5.0) as resp:
+                v1_econ_bytes = resp.read()
+            assert len(v1_econ_bytes) == EXPECTED_ECON_BYTES == 68028
+            assert v1_econ_bytes != v0_econ_bytes, "Econ weights did not change after SPO+HL-Gauss update!"
+
+            srv_ec.save_checkpoint()
+            assert (work_ec / "policy_econ_latest.cvnn").stat().st_size == EXPECTED_ECON_BYTES
+            assert (work_ec / "policy_econ_ema.cvnn").stat().st_size == EXPECTED_ECON_BYTES
+            reloaded_ec = load_econ_cvnn(work_ec / "policy_econ_ema.cvnn")
+            assert reloaded_ec.actor_param_count() == 16998
+            print("    PASS: Wave 8 pre-flight (specialist HL-Gauss, bump_gamma_attn=0.05, 0 WD film_proj, --enable-econ E2E + COEV1BIN + EMA) ok")
+        finally:
+            srv_ec.stop()
 
 
 def main() -> None:

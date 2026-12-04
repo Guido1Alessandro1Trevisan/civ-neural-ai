@@ -72,6 +72,7 @@ MTR1_MAGIC = 0x3152544D  # "MTR1" (CS & Barbarian)
 TTR1_MAGIC = 0x31525454  # "TTR1" (Tactical Micro)
 DTR1_MAGIC = 0x31525444  # "DTR1" (Diplomacy)
 CFR1_MAGIC = 0x31524643  # "CFR1" (Civics / Faith / World Congress)
+ETR1_MAGIC = 0x31525445  # "ETR1" (Economic & Great Person)
 
 ROLE_CITY_STATE = 0
 ROLE_BARBARIAN = 1
@@ -91,6 +92,10 @@ _DTR1_CAND_STRIDE = 1 + 16        # base_score(1) + D_C(16)
 _CFR1_MAX_CANDS = 16
 _CFR1_FIXED_FLOATS = 24 + 10 + 10 # D_S(24) + D_Z(10) + D_OUTCOME(10)
 _CFR1_CAND_STRIDE = 1 + 16        # base_score(1) + D_C(16)
+
+_ETR1_MAX_CANDS = 16
+_ETR1_FIXED_FLOATS = 24 + 10 + 10 # D_S(24) + D_Z(10) + D_OUTCOME(10)
+_ETR1_CAND_STRIDE = 1 + 16        # base_score(1) + D_C(16)
 
 _TRAJ_MAGIC_NC_STRUCT = struct.Struct("<I5xB")
 _MTR1_MAGIC_ROLE_NC_STRUCT = struct.Struct("<I3xB1xB")
@@ -156,6 +161,8 @@ class ParsedMajorTraj:
     cand_offsets: Optional[np.ndarray] = None   # [N + 1] int64
     # Keeps owning COEV1BIN bytes alive while zero-copy numpy views reference it
     _owner_buf: Optional[bytes] = field(default=None, repr=False, compare=False)
+    # Lazy cached argmax(base_scores) per row as uint8[N] for fast H4/H6 filtering across replay reuses
+    _r3_default_cache: Optional[np.ndarray] = field(default=None, repr=False, compare=False)
 
     def __len__(self) -> int:
         return int(self.turn.shape[0])
@@ -167,6 +174,36 @@ class ParsedMajorTraj:
             and self.flat_cands is not None
             and self.cand_offsets is not None
         )
+
+    def get_r3_default(self) -> Optional[np.ndarray]:
+        """Lazily compute and cache per-row r3 baseline argmax index as uint8[N]."""
+        if self._r3_default_cache is not None:
+            return self._r3_default_cache
+        n = int(self.turn.shape[0])
+        if n == 0:
+            self._r3_default_cache = np.empty(0, dtype=np.uint8)
+            return self._r3_default_cache
+        if self.is_ragged:
+            assert self.flat_base is not None and self.cand_offsets is not None
+            nc = self.num_cands
+            total_k = int(nc.sum())
+            if total_k == 0:
+                self._r3_default_cache = np.zeros(n, dtype=np.uint8)
+                return self._r3_default_cache
+            buf = np.full((n, MAX_CANDS), -1e9, dtype=np.float32)
+            row_ids = np.repeat(np.arange(n, dtype=np.int64), nc)
+            ends_out = np.cumsum(nc, dtype=np.int64)
+            starts_out = ends_out - nc
+            col_ids = np.arange(total_k, dtype=np.int64) - np.repeat(starts_out, nc)
+            src_idx = np.repeat(self.cand_offsets[:-1], nc) + col_ids
+            buf[row_ids, col_ids] = self.flat_base[src_idx]
+            self._r3_default_cache = np.argmax(buf, axis=1).astype(np.uint8)
+            return self._r3_default_cache
+        if self.base_scores is not None and self.cand_mask is not None:
+            b = np.where(self.cand_mask, self.base_scores, -1e9)
+            self._r3_default_cache = np.argmax(b, axis=1).astype(np.uint8)
+            return self._r3_default_cache
+        return None
 
 
 @dataclass
@@ -224,6 +261,17 @@ class ParsedCivicsStream:
 
 
 @dataclass
+class ParsedEconStream:
+    policy_id: str
+    policy_version: int
+    raw_bytes: bytes
+    num_records: int
+    received_at: float
+    match_id: str = ""
+    player_r_win: Dict[int, float] = field(default_factory=dict)
+
+
+@dataclass
 class CoEvParsedGame:
     """One parsed Civ V Major game (duck-type compatible with ParsedGame + Wave 6 aux/scenario fields)."""
 
@@ -258,6 +306,7 @@ class ParsedCoEvEpisode:
     tact_stream: Optional[ParsedTacticalStream] = None
     diplo_stream: Optional[ParsedDiploStream] = None
     civics_stream: Optional[ParsedCivicsStream] = None
+    econ_stream: Optional[ParsedEconStream] = None
     handicap: str = "HANDICAP_PRINCE"
     handicap_pct: int = 100
     major_mask: int = -1
@@ -774,6 +823,7 @@ def pack_episode_coev1(
     parse_cs_barb: Optional[bool] = None,
     parse_tact_diplo: Optional[bool] = None,
     parse_civics: Optional[bool] = None,
+    parse_econ: Optional[bool] = None,
 ) -> Optional[bytes]:
     """Actor-side pre-parser: reads `/dev/shm/ep_*` files and packs compact ragged `COEV1BIN` bytes."""
     gpath = Path(gdir)
@@ -803,6 +853,7 @@ def pack_episode_coev1(
     eff_cs_barb = (not freeze_cs_barb) if parse_cs_barb is None else bool(parse_cs_barb)
     eff_tact_diplo = (not freeze_minors) if parse_tact_diplo is None else bool(parse_tact_diplo)
     eff_civics = (not freeze_minors) if parse_civics is None else bool(parse_civics)
+    eff_econ = (not freeze_minors) if parse_econ is None else bool(parse_econ)
 
     now = time.time()
     match_id = str(spec.get("match_id") or f"ep_{int(now * 1000)}")
@@ -826,6 +877,7 @@ def pack_episode_coev1(
     tact_spec = spec.get("tact_policy") or {}
     diplo_spec = spec.get("diplo_policy") or {}
     civics_spec = spec.get("civics_policy") or {}
+    econ_spec = spec.get("econ_policy") or {}
 
     major_pid = str(major_spec.get("id") or "major_v0")
     major_ver = int(major_spec.get("version", 0))
@@ -841,6 +893,8 @@ def pack_episode_coev1(
     diplo_ver = int(diplo_spec.get("version", -1))
     civics_pid = str(civics_spec.get("id") or "civics_v0")
     civics_ver = int(civics_spec.get("version", -1))
+    econ_pid = str(econ_spec.get("id") or spec.get("econ_id") or "econ_v0")
+    econ_ver = int(econ_spec.get("version", -1))
 
     summary_bytes = _read_first_existing(gpath, ("summary.csv",))
     wars_bytes = _read_first_existing(gpath, ("wars.csv",))
@@ -1093,6 +1147,31 @@ def pack_episode_coev1(
             except Exception:
                 pass
 
+    if eff_econ:
+        econ_bytes = _read_first_existing(
+            gpath, ("econ.cvtraj", "traj_econ.etraj", "econ.etraj", "traj_econ.etr1", "econ.etr1")
+        )
+        if econ_bytes:
+            try:
+                econ_cnt = count_packed_traj_records(
+                    econ_bytes,
+                    expected_magic=ETR1_MAGIC,
+                    max_cands=_ETR1_MAX_CANDS,
+                    fixed_floats=_ETR1_FIXED_FLOATS,
+                    cand_stride_floats=_ETR1_CAND_STRIDE,
+                )
+                if econ_cnt > 0:
+                    off, nb = _append_blob(econ_bytes)
+                    minor_specs["econ"] = {
+                        "policy_id": econ_pid,
+                        "policy_version": econ_ver,
+                        "num_records": econ_cnt,
+                        "offset": off,
+                        "nbytes": nb,
+                    }
+            except Exception:
+                pass
+
     if not has_major and not minor_specs:
         return None
 
@@ -1150,6 +1229,7 @@ def unpack_episode_coev1(
     parse_cs_barb: bool = True,
     parse_tact_diplo: bool = True,
     parse_civics: bool = True,
+    parse_econ: bool = True,
     received_at: Optional[float] = None,
 ) -> Optional[ParsedCoEvEpisode]:
     """Zero-copy learner-side unpacker for `COEV1BIN` (<1 ms on HTTP handler thread).
@@ -1406,6 +1486,20 @@ def unpack_episode_coev1(
                 player_r_win=dict(player_r_win),
             )
 
+    econ_stream: Optional[ParsedEconStream] = None
+    if parse_econ:
+        econ_meta = minor_specs.get("econ")
+        if econ_meta and int(econ_meta.get("num_records", 0)) > 0:
+            econ_stream = ParsedEconStream(
+                policy_id=str(econ_meta.get("policy_id") or "econ_v0"),
+                policy_version=int(econ_meta.get("policy_version", -1)),
+                raw_bytes=_slice_minor_bytes(econ_meta),
+                num_records=int(econ_meta["num_records"]),
+                received_at=now,
+                match_id=match_id,
+                player_r_win=dict(player_r_win),
+            )
+
     if (
         major_game is None
         and cs_stream is None
@@ -1413,6 +1507,7 @@ def unpack_episode_coev1(
         and tact_stream is None
         and diplo_stream is None
         and civics_stream is None
+        and econ_stream is None
     ):
         return None
 
@@ -1428,6 +1523,7 @@ def unpack_episode_coev1(
         tact_stream=tact_stream,
         diplo_stream=diplo_stream,
         civics_stream=civics_stream,
+        econ_stream=econ_stream,
         handicap=handicap,
         handicap_pct=handicap_pct,
         major_mask=major_mask,

@@ -1,4 +1,9 @@
 #pragma once
+#if defined(_MSC_VER)
+#pragma float_control(precise, on)
+#else
+#pragma STDC FP_CONTRACT OFF
+#endif
 // CivNeuralPolicyV3.h — Header-only v3-SimBa (~1.07M actor params) Neural Policy
 // Pre-RMSNorm SimBa Residual Trunk + 32D Plan Memory GRU + 10D Personality FiLM +
 // State-Conditioned Cross-Candidate Attention + 7 Branchless Pairwise Hook Heads.
@@ -61,8 +66,8 @@ static const float BETA_MIN = 0.5f;
 static const float BETA_MAX = 3.0f;
 static const float RMS_EPS  = 1e-5f;
 
-static_assert(D_H % 8 == 0 && D_P % 4 == 0 && ATTN_D_HEAD == 16,
-              "SIMD kernels require D_H multiple of 8, D_P multiple of 4, and ATTN_D_HEAD == 16");
+static_assert(D_H % 8 == 0 && D_P % 8 == 0 && ATTN_D_HEAD == 16,
+              "SIMD kernels require D_H and D_P multiples of 8, and ATTN_D_HEAD == 16");
 
 enum HookId : uint8_t {
     HOOK_CITY_PROD       = 0,
@@ -1125,7 +1130,8 @@ public:
         for (int j = 0; j < D_M; ++j) {
             const float g = Sigmoid(g_lin[j]);
             const float cand = std::tanh(c_lin[j]);
-            m_new[j] = (1.0f - g) * m_plan[player_id][j] + g * cand;
+            const float v = (1.0f - g) * m_plan[player_id][j] + g * cand;
+            m_new[j] = std::isfinite(v) ? v : (std::isfinite(m_plan[player_id][j]) ? m_plan[player_id][j] : 0.0f);
         }
         std::memcpy(m_plan[player_id], m_new, sizeof(float) * D_M);
     }
@@ -1324,17 +1330,23 @@ public:
         for (int i = 0; i < num_cands; ++i) delta_acc[i] = hw.b_out[0];
         {
 #if defined(CIV5_TRAIN_AVX2) && defined(__AVX2__) && defined(__FMA__) && defined(__linux__)
-            __m128 delta_vec[MAX_CANDS];
-            for (int i = 0; i < num_cands; ++i) delta_vec[i] = _mm_setzero_ps();
-            float W_eff[4][D_H];
-            for (int p = 0; p < D_P; p += 4) {
+            __m256 delta_vec[MAX_CANDS];
+            for (int i = 0; i < num_cands; ++i) delta_vec[i] = _mm256_setzero_ps();
+            float W_eff[8][D_H];
+            for (int p = 0; p < D_P; p += 8) {
                 const float* wp0 = hw.W_p + (p + 0) * (3 * D_H);
                 const float* wp1 = hw.W_p + (p + 1) * (3 * D_H);
                 const float* wp2 = hw.W_p + (p + 2) * (3 * D_H);
                 const float* wp3 = hw.W_p + (p + 3) * (3 * D_H);
-                const __m128 v_base = _mm_add_ps(
-                    _mm_loadu_ps(hw.b_p + p),
-                    detail::Dot4RowsAVX2(wp0, wp1, wp2, wp3, h_s, D_H)
+                const float* wp4 = hw.W_p + (p + 4) * (3 * D_H);
+                const float* wp5 = hw.W_p + (p + 5) * (3 * D_H);
+                const float* wp6 = hw.W_p + (p + 6) * (3 * D_H);
+                const float* wp7 = hw.W_p + (p + 7) * (3 * D_H);
+                const __m128 b_lo = detail::Dot4RowsAVX2(wp0, wp1, wp2, wp3, h_s, D_H);
+                const __m128 b_hi = detail::Dot4RowsAVX2(wp4, wp5, wp6, wp7, h_s, D_H);
+                const __m256 v_base = _mm256_add_ps(
+                    _mm256_loadu_ps(hw.b_p + p),
+                    _mm256_insertf128_ps(_mm256_castps128_ps256(b_lo), b_hi, 1)
                 );
                 for (int j = 0; j < D_H; j += 8) {
                     const __m256 vhs = _mm256_loadu_ps(h_s + j);
@@ -1342,25 +1354,34 @@ public:
                     _mm256_storeu_ps(W_eff[1] + j, _mm256_fmadd_ps(_mm256_loadu_ps(wp1 + 2 * D_H + j), vhs, _mm256_loadu_ps(wp1 + D_H + j)));
                     _mm256_storeu_ps(W_eff[2] + j, _mm256_fmadd_ps(_mm256_loadu_ps(wp2 + 2 * D_H + j), vhs, _mm256_loadu_ps(wp2 + D_H + j)));
                     _mm256_storeu_ps(W_eff[3] + j, _mm256_fmadd_ps(_mm256_loadu_ps(wp3 + 2 * D_H + j), vhs, _mm256_loadu_ps(wp3 + D_H + j)));
+                    _mm256_storeu_ps(W_eff[4] + j, _mm256_fmadd_ps(_mm256_loadu_ps(wp4 + 2 * D_H + j), vhs, _mm256_loadu_ps(wp4 + D_H + j)));
+                    _mm256_storeu_ps(W_eff[5] + j, _mm256_fmadd_ps(_mm256_loadu_ps(wp5 + 2 * D_H + j), vhs, _mm256_loadu_ps(wp5 + D_H + j)));
+                    _mm256_storeu_ps(W_eff[6] + j, _mm256_fmadd_ps(_mm256_loadu_ps(wp6 + 2 * D_H + j), vhs, _mm256_loadu_ps(wp6 + D_H + j)));
+                    _mm256_storeu_ps(W_eff[7] + j, _mm256_fmadd_ps(_mm256_loadu_ps(wp7 + 2 * D_H + j), vhs, _mm256_loadu_ps(wp7 + D_H + j)));
                 }
-                const __m128 v_wout = _mm_loadu_ps(hw.w_out + p);
+                const __m256 v_wout = _mm256_loadu_ps(hw.w_out + p);
                 int i = 0;
                 for (; i + 1 < num_cands; i += 2) {
-                    __m128 r0, r1;
-                    detail::Dot4Rows2CandsAVX2(W_eff[0], W_eff[1], W_eff[2], W_eff[3], h_c[i], h_c[i + 1], D_H, r0, r1);
-                    r0 = detail::FastSiLU4(_mm_add_ps(r0, v_base));
-                    r1 = detail::FastSiLU4(_mm_add_ps(r1, v_base));
-                    delta_vec[i]     = _mm_fmadd_ps(r0, v_wout, delta_vec[i]);
-                    delta_vec[i + 1] = _mm_fmadd_ps(r1, v_wout, delta_vec[i + 1]);
+                    __m128 r0_lo, r1_lo, r0_hi, r1_hi;
+                    detail::Dot4Rows2CandsAVX2(W_eff[0], W_eff[1], W_eff[2], W_eff[3], h_c[i], h_c[i + 1], D_H, r0_lo, r1_lo);
+                    detail::Dot4Rows2CandsAVX2(W_eff[4], W_eff[5], W_eff[6], W_eff[7], h_c[i], h_c[i + 1], D_H, r0_hi, r1_hi);
+                    __m256 r0 = _mm256_insertf128_ps(_mm256_castps128_ps256(r0_lo), r0_hi, 1);
+                    __m256 r1 = _mm256_insertf128_ps(_mm256_castps128_ps256(r1_lo), r1_hi, 1);
+                    r0 = detail::FastSiLU8(_mm256_add_ps(r0, v_base));
+                    r1 = detail::FastSiLU8(_mm256_add_ps(r1, v_base));
+                    delta_vec[i]     = _mm256_fmadd_ps(r0, v_wout, delta_vec[i]);
+                    delta_vec[i + 1] = _mm256_fmadd_ps(r1, v_wout, delta_vec[i + 1]);
                 }
                 if (i < num_cands) {
-                    __m128 r0 = detail::Dot4RowsAVX2(W_eff[0], W_eff[1], W_eff[2], W_eff[3], h_c[i], D_H);
-                    r0 = detail::FastSiLU4(_mm_add_ps(r0, v_base));
-                    delta_vec[i] = _mm_fmadd_ps(r0, v_wout, delta_vec[i]);
+                    const __m128 r0_lo = detail::Dot4RowsAVX2(W_eff[0], W_eff[1], W_eff[2], W_eff[3], h_c[i], D_H);
+                    const __m128 r0_hi = detail::Dot4RowsAVX2(W_eff[4], W_eff[5], W_eff[6], W_eff[7], h_c[i], D_H);
+                    __m256 r0 = _mm256_insertf128_ps(_mm256_castps128_ps256(r0_lo), r0_hi, 1);
+                    r0 = detail::FastSiLU8(_mm256_add_ps(r0, v_base));
+                    delta_vec[i] = _mm256_fmadd_ps(r0, v_wout, delta_vec[i]);
                 }
             }
             for (int i = 0; i < num_cands; ++i) {
-                delta_acc[i] += detail::HSum4SSE(delta_vec[i]);
+                delta_acc[i] += detail::HSum8AVX2(delta_vec[i]);
             }
 #elif defined(__SSE4_1__)
             __m128 delta_vec[MAX_CANDS];
@@ -1435,7 +1456,8 @@ public:
 #endif
         }
         for (int i = 0; i < num_cands; ++i) {
-            out_logits[i] = out_base_scores[i] + beta * delta_acc[i];
+            const float v = out_base_scores[i] + beta * delta_acc[i];
+            out_logits[i] = std::isfinite(v) ? v : out_base_scores[i];
         }
     }
 
@@ -1585,8 +1607,12 @@ public:
         const float* cands
     ) {
         if (!m_logFile) return;
+#if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
         std::lock_guard<std::mutex> lk(m_mutex);
         if (!m_logFile) return;
+#endif
+        const size_t nCands = (num_cands <= static_cast<uint8_t>(MAX_CANDS))
+            ? static_cast<size_t>(num_cands) : static_cast<size_t>(MAX_CANDS);
 
         TrajHeader hdr;
         hdr.magic      = CVTRAJ_MAGIC;
@@ -1594,18 +1620,28 @@ public:
         hdr.player_id  = player_id;
         hdr.civ_id     = civ_id;
         hdr.hook_id    = hook_id;
-        hdr.num_cands  = num_cands;
+        hdr.num_cands  = static_cast<uint8_t>(nCands);
         hdr.chosen_idx = chosen_idx;
         hdr.reserved   = 0;
         hdr.temp       = temp;
         hdr.log_prob   = log_prob;
 
-        std::fwrite(&hdr, sizeof(hdr), 1, m_logFile);
-        std::fwrite(z, sizeof(float), D_Z, m_logFile);
-        std::fwrite(m, sizeof(float), TRAJ_D_M, m_logFile);
-        std::fwrite(s, sizeof(float), D_S, m_logFile);
-        std::fwrite(base_scores, sizeof(float), num_cands, m_logFile);
-        std::fwrite(cands, sizeof(float), static_cast<size_t>(num_cands) * D_C, m_logFile);
+        static const size_t MAX_REC_BYTES = sizeof(TrajHeader)
+            + sizeof(float) * (D_Z + TRAJ_D_M + D_S + MAX_CANDS + MAX_CANDS * D_C);
+        uint8_t buf[MAX_REC_BYTES];
+        uint8_t* p = buf;
+        std::memcpy(p, &hdr, sizeof(hdr));                   p += sizeof(hdr);
+        std::memcpy(p, z, sizeof(float) * D_Z);              p += sizeof(float) * D_Z;
+        std::memcpy(p, m, sizeof(float) * TRAJ_D_M);         p += sizeof(float) * TRAJ_D_M;
+        std::memcpy(p, s, sizeof(float) * D_S);              p += sizeof(float) * D_S;
+        std::memcpy(p, base_scores, sizeof(float) * nCands); p += sizeof(float) * nCands;
+        std::memcpy(p, cands, sizeof(float) * nCands * D_C); p += sizeof(float) * nCands * D_C;
+        const size_t totalBytes = static_cast<size_t>(p - buf);
+#if defined(__linux__) && (defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE))
+        fwrite_unlocked(buf, 1, totalBytes, m_logFile);
+#else
+        std::fwrite(buf, 1, totalBytes, m_logFile);
+#endif
     }
 
 private:
@@ -1865,8 +1901,11 @@ private:
 #else
                 for (int j = 0; j < num_cands; ++j) {
                     const float* kj = K[j] + off;
-                    float dot = 0.0f;
-                    for (int d = 0; d < ATTN_D_HEAD; ++d) dot += qi[d] * kj[d];
+                    const float s0 = ((qi[0] * kj[0]) + (qi[4] * kj[4])) + ((qi[8]  * kj[8])  + (qi[12] * kj[12]));
+                    const float s1 = ((qi[1] * kj[1]) + (qi[5] * kj[5])) + ((qi[9]  * kj[9])  + (qi[13] * kj[13]));
+                    const float s2 = ((qi[2] * kj[2]) + (qi[6] * kj[6])) + ((qi[10] * kj[10]) + (qi[14] * kj[14]));
+                    const float s3 = ((qi[3] * kj[3]) + (qi[7] * kj[7])) + ((qi[11] * kj[11]) + (qi[15] * kj[15]));
+                    const float dot = (s0 + s2) + (s1 + s3);
                     scores[j] = dot * scale;
                     if (scores[j] > max_s) max_s = scores[j];
                 }
@@ -1934,8 +1973,11 @@ private:
         float max_v = -1e30f;
         float scaled[MAX_CANDS];
         for (int i = 0; i < n; ++i) {
-            scaled[i] = logits[i] * inv_t;
-            if (scaled[i] > max_v) max_v = scaled[i];
+            float v = logits[i] * inv_t;
+            if (!std::isfinite(v)) v = std::isnan(v) ? 0.0f : (v > 0.0f ? 1e6f : -1e6f);
+            else v = ClampF(v, -1e6f, 1e6f);
+            scaled[i] = v;
+            if (v > max_v) max_v = v;
         }
         double sum_exp = 0.0;
         for (int i = 0; i < n; ++i) {

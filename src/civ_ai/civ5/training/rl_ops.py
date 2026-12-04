@@ -42,9 +42,8 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, Dataset, Subset
 from torch.utils.data.distributed import DistributedSampler
 
-# Allow running directly as `python v2/trainer/train_ddp_v2.py` or via `torchrun`
-_REPO_ROOT = Path(__file__).resolve().parents[4]
-_SRC_ROOT = _REPO_ROOT / "src"
+# Allow running directly as a script or via `torchrun`
+_SRC_ROOT = Path(__file__).resolve().parents[3]
 if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 

@@ -1,7 +1,79 @@
+diff --git a/host/engine.cpp b/host/engine.cpp
+index 8f115fc..388fc11 100644
+--- a/host/engine.cpp
++++ b/host/engine.cpp
+@@ -1,7 +1,10 @@
+ #include "engine.h"
+ #include "CvPreGame.h"
+ #include "headless.h"
++#include <cerrno>
++#include <cstdio>
+ #include <sys/stat.h>
++#include <unistd.h>
+ 
+ namespace headless {
+ 
+@@ -24,11 +27,34 @@ void* UserInterface::QueryInterface(GUID guid) {
+ 
+ ICvEngineScriptSystem1* Engine::GetScriptSystem() { return script_system(); }
+ 
++static char g_cache_dir_buf[128] = {};
++static char g_saved_db_buf[192] = {};
++static char g_stats_db_buf[192] = {};
++
++void cleanup_cache_dir() {
++    if (g_cache_dir_buf[0] == '\0') return;
++    if (g_saved_db_buf[0] != '\0') unlink(g_saved_db_buf);
++    if (g_stats_db_buf[0] != '\0') unlink(g_stats_db_buf);
++    rmdir(g_cache_dir_buf);
++}
++
+ const char* Engine::GetCacheFolderPath() {
+     static std::string path;
+     if (path.empty()) {
+-        path = (options().log_dir.empty() ? std::string(".") : options().log_dir) + "/cache/";
++        const std::string suffix = "/civ5-cache-" + std::to_string(getpid()) + "/";
++#ifdef __linux__
++        path = "/dev/shm" + suffix;
++        if (mkdir(path.c_str(), 0755) != 0 && errno != EEXIST) {
++            path = "/tmp" + suffix;
++            mkdir(path.c_str(), 0755);
++        }
++#else
++        path = "/tmp" + suffix;
+         mkdir(path.c_str(), 0755);
++#endif
++        std::snprintf(g_cache_dir_buf, sizeof(g_cache_dir_buf), "%s", path.c_str());
++        std::snprintf(g_saved_db_buf, sizeof(g_saved_db_buf), "%sCiv5SavedGameDatabase.db", path.c_str());
++        std::snprintf(g_stats_db_buf, sizeof(g_stats_db_buf), "%sstats.db", path.c_str());
+     }
+     return path.c_str();
+ }
+diff --git a/host/headless.h b/host/headless.h
+index 59fdd8f..e52922b 100644
+--- a/host/headless.h
++++ b/host/headless.h
+@@ -38,6 +38,7 @@ Options& options();
+ bool verbose();
+ const std::string& log_dir();
+ void flush_logs();
++void cleanup_cache_dir();
+ void note_missing_column(const char* sql, const char* column);
+ 
+ // Lua file lookup: exact path, or a bare/suffix-less name found in the roots.
 diff --git a/host/main.cpp b/host/main.cpp
+index e2b7008..0675a89 100644
 --- a/host/main.cpp
 +++ b/host/main.cpp
-@@ -464,7 +464,7 @@
+@@ -54,6 +54,7 @@ std::string g_run_db;
+ void on_crash(int sig) {
+     std::fprintf(stderr, "\n[headless] signal %d during stage \"%s\"\n", sig, headless::g_stage.c_str());
+     if (!g_run_db.empty()) unlink(g_run_db.c_str());
++    headless::cleanup_cache_dir();
+     void* frames[64];
+     const int n = backtrace(frames, 64);
+     backtrace_symbols_fd(frames, n, 2);
+@@ -464,7 +465,7 @@ int main(int argc, char** argv) {
  
      // 7. Turn loop.
      headless::stage("turns");
@@ -10,7 +82,7 @@ diff --git a/host/main.cpp b/host/main.cpp
      const int last_turn = first_turn + o.turns;
      long updates = 0;
      int reported = first_turn;
-@@ -487,11 +487,11 @@
+@@ -487,11 +488,11 @@ int main(int argc, char** argv) {
      auto cpu_now = [] { timespec ts; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts); return ts.tv_sec + ts.tv_nsec * 1e-9; };
      double t_turn = cpu_now();
      const double cpu_loop = t_turn;
@@ -25,7 +97,7 @@ diff --git a/host/main.cpp b/host/main.cpp
              if (summary) write_summary(summary, reported);
              const double t_now = cpu_now();
              if (events) scan_events(events, wars, reported, t_now - t_turn);
-@@ -509,13 +509,14 @@
+@@ -509,16 +510,18 @@ int main(int argc, char** argv) {
      if (wars) std::fclose(wars);
      if (cities) std::fclose(cities);
      if (plots) std::fclose(plots);
@@ -45,27 +117,7 @@ diff --git a/host/main.cpp b/host/main.cpp
      report_players();
      headless::flush_logs();
      unlink(run_db.c_str());
-diff --git a/host/engine.cpp b/host/engine.cpp
---- a/host/engine.cpp
-+++ b/host/engine.cpp
-@@ -2,6 +2,7 @@
- #include "CvPreGame.h"
- #include "headless.h"
- #include <sys/stat.h>
-+#include <unistd.h>
- 
- namespace headless {
- 
-@@ -27,7 +28,11 @@
- const char* Engine::GetCacheFolderPath() {
-     static std::string path;
-     if (path.empty()) {
--        path = (options().log_dir.empty() ? std::string(".") : options().log_dir) + "/cache/";
-+#ifdef __linux__
-+        path = "/dev/shm/civ5-cache-" + std::to_string(getpid()) + "/";
-+#else
-+        path = "/tmp/civ5-cache-" + std::to_string(getpid()) + "/";
-+#endif
-         mkdir(path.c_str(), 0755);
-     }
-     return path.c_str();
++    headless::cleanup_cache_dir();
+     // Skip the core's global teardown: nothing here needs it and exit is faster.
+     std::fflush(stdout);
+     _exit(0);

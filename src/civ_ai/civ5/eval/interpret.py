@@ -33,10 +33,10 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-# Ensure project root is importable when run directly as a script
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(_PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PROJECT_ROOT))
+# Ensure civ_ai package parent is importable when run directly as a script
+_SRC_ROOT = Path(__file__).resolve().parents[3]
+if str(_SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SRC_ROOT))
 
 from civ_ai.civ5.training.dataset import TrajBatchV2, read_cvtraj_v2  # noqa: E402
 from civ_ai.civ5.models.major_v2 import (  # noqa: E402

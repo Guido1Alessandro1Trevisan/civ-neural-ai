@@ -43,6 +43,7 @@ VALID_HEADERS = {
     (0x4E4E4643, 1): "CFNN v1 (Civics & Faith)",
     (0x4E4E5343, 1): "CSNN v1 (City-State)",
     (0x4E4E5242, 1): "BRNN v1 (Barbarian)",
+    (0x4E4E4345, 1): "ECNN v1 (Economic & Great Person)",
 }
 
 p = sys.argv[1]

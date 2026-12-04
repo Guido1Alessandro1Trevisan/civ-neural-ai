@@ -20,7 +20,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CIV_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-DYLIB_SRC="${CIV5_DYLIB_PATH:-${SCRIPT_DIR}/build-core-v3/macos/libCvGameCoreDLL_Expansion2_DLL.dylib}"
+DYLIB_SRC="${CIV5_DYLIB_PATH:-${CIV_ROOT}/build/build-core-v3/macos/libCvGameCoreDLL_Expansion2_DLL.dylib}"
 MOD_SRC="${CIV5_MOD_SRC_DIR:-${CIV_ROOT}/mod/civ5}"
 RELEASE_DOC="${CIV5_RELEASE_DOC:-${CIV_ROOT}/docs/RELEASE_INSTALL.md}"
 PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || echo /opt/homebrew/bin/python3.11)}"

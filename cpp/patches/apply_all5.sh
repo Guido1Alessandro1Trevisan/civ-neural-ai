@@ -55,34 +55,56 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[apply_all5] DRY-RUN mode enabled (no files will be modified)."
 fi
 
-# 1. Copy all 4 single-header neural policies (5 brains) into CvGameCoreDLL_Expansion2/
-HEADERS=(
-  "${V2_DIR}/cpp-policy/CivNeuralPolicyV2.h"
-  "${V2_DIR}/coevolution/CivCoEvMinorPolicy.h"
-  "${V2_DIR}/tactical-micro/CivTacticalPolicy.h"
-  "${V2_DIR}/diplomacy/CivDiploPolicy.h"
-)
+# 1. Copy all single-header neural policies (incl. CivEconPolicy.h) into CvGameCoreDLL_Expansion2/
+POLICY_DIR="${V2_DIR}/policy"
 
-echo "[apply_all5] Installing 4 policy headers (5 brains) into ${DLL_SRC}..."
-for hdr in "${HEADERS[@]}"; do
-  if [[ ! -f "$hdr" ]]; then
-    echo "ERROR: Missing header: $hdr" >&2
-    exit 1
+resolve_header() {
+  local primary="$1"
+  local fallback="$2"
+  if [[ -f "$primary" ]]; then
+    echo "$primary"
+  elif [[ -n "$fallback" && -f "$fallback" ]]; then
+    echo "$fallback"
+  else
+    echo ""
+  fi
+}
+
+install_header() {
+  local src="$1"
+  local dst_name="$2"
+  local required="${3:-1}"
+  if [[ -z "$src" || ! -f "$src" ]]; then
+    if [[ "$required" -eq 1 ]]; then
+      echo "ERROR: Missing required header for ${dst_name}" >&2
+      exit 1
+    fi
+    return 0
   fi
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "  [dry-run] cp \"$hdr\" \"${DLL_SRC}/$(basename "$hdr")\""
+    echo "  [dry-run] cp \"$src\" \"${DLL_SRC}/${dst_name}\""
   else
-    cp -f "$hdr" "${DLL_SRC}/$(basename "$hdr")"
-    echo "  installed $(basename "$hdr")"
+    cp -f "$src" "${DLL_SRC}/${dst_name}"
+    echo "  installed ${dst_name} (from $(basename "$src"))"
   fi
-done
+}
+
+echo "[apply_all5] Installing policy headers (incl. CivEconPolicy.h) into ${DLL_SRC}..."
+install_header "$(resolve_header "${POLICY_DIR}/CivNeuralPolicyV3.h" "${V2_DIR}/cpp-policy/CivNeuralPolicyV2.h")" "CivNeuralPolicyV2.h" 1
+install_header "$(resolve_header "${POLICY_DIR}/CivCoEvMinorPolicy.h" "${V2_DIR}/coevolution/CivCoEvMinorPolicy.h")" "CivCoEvMinorPolicy.h" 1
+install_header "$(resolve_header "${POLICY_DIR}/CivTacticalPolicy.h" "${V2_DIR}/tactical-micro/CivTacticalPolicy.h")" "CivTacticalPolicy.h" 1
+install_header "$(resolve_header "${POLICY_DIR}/CivDiploPolicy.h" "${V2_DIR}/diplomacy/CivDiploPolicy.h")" "CivDiploPolicy.h" 1
+install_header "$(resolve_header "${POLICY_DIR}/CivCivicsFaithPolicy.h" "")" "CivCivicsFaithPolicy.h" 0
+install_header "$(resolve_header "${POLICY_DIR}/CivEconPolicy.h" "")" "CivEconPolicy.h" 1
 
 # 2. Apply base policy_major patch (hooks_v2_r3_fast.diff) if not already present
+BASE_DIFF="$(resolve_header "${SCRIPT_DIR}/hooks_v2_r3_fast.diff" "${V2_DIR}/cpp-policy/hooks_v2_r3_fast.diff")"
 if grep -q 'CivNeuralPolicyV2.h' "${DLL_SRC}/CvTacticalAI.cpp"; then
   echo "[apply_all5] hooks_v2_r3_fast.diff already applied — skipping."
 else
-  echo "[apply_all5] Applying v2/cpp-policy/hooks_v2_r3_fast.diff..."
-  (cd "$DLL_DIR" && patch "${PATCH_FLAGS[@]}" < "${V2_DIR}/cpp-policy/hooks_v2_r3_fast.diff")
+  [[ -n "$BASE_DIFF" ]] || { echo "ERROR: Missing hooks_v2_r3_fast.diff" >&2; exit 1; }
+  echo "[apply_all5] Applying $(basename "$BASE_DIFF")..."
+  (cd "$DLL_DIR" && patch "${PATCH_FLAGS[@]}" < "$BASE_DIFF")
 fi
 
 # 3. Apply combined 5-brain addon patch (hooks_all5_addon.diff) if not already present
@@ -114,8 +136,10 @@ if [[ -n "$SIM_DIR" ]]; then
   else
     echo "[apply_all5] Applying handicap_eval.diff (host/main.cpp hunk) to ${SIM_DIR}..."
     # Extract only the host/main.cpp diff section (before CvGameCoreDLL_Expansion2/)
+    HANDICAP_DIFF="$(resolve_header "${SCRIPT_DIR}/handicap_eval.diff" "${V2_DIR}/eval/handicap_eval.diff")"
+    [[ -n "$HANDICAP_DIFF" ]] || { echo "ERROR: Missing handicap_eval.diff" >&2; exit 1; }
     awk '/^diff --git a\/host\/main\.cpp/{p=1} /^diff --git a\/CvGameCoreDLL_Expansion2\//{p=0} p' \
-      "${V2_DIR}/eval/handicap_eval.diff" \
+      "$HANDICAP_DIFF" \
       | (cd "$SIM_DIR" && patch "${PATCH_FLAGS[@]}")
   fi
 fi

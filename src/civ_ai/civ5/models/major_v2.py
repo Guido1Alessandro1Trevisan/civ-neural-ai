@@ -500,18 +500,18 @@ class PlanMemoryGroup:
     seq_lens: Optional[torch.Tensor] = None  # CPU int64 [num_traj] for pack_padded_sequence
 
     def to(self, device: torch.device, non_blocking: bool = False) -> "PlanMemoryGroup":
-        del non_blocking
+        nb = bool(non_blocking and device.type == "cuda")
         return PlanMemoryGroup(
             num_steps=self.num_steps,
             num_traj=self.num_traj,
             max_len=self.max_len,
             min_len=self.min_len,
-            step_idx=self.step_idx.to(device),
-            valid_mask=self.valid_mask.to(device),
-            step_traj_idx=self.step_traj_idx.to(device),
-            step_turn_slot=self.step_turn_slot.to(device),
+            step_idx=self.step_idx.to(device, non_blocking=nb),
+            valid_mask=self.valid_mask.to(device, non_blocking=nb),
+            step_traj_idx=self.step_traj_idx.to(device, non_blocking=nb),
+            step_turn_slot=self.step_turn_slot.to(device, non_blocking=nb),
             step_src_idx=(
-                self.step_src_idx.to(device)
+                self.step_src_idx.to(device, non_blocking=nb)
                 if self.step_src_idx is not None
                 else None
             ),

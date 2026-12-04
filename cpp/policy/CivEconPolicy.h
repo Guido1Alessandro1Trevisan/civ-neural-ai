@@ -1,4 +1,9 @@
 #pragma once
+#if defined(_MSC_VER)
+#pragma float_control(precise, on)
+#else
+#pragma STDC FP_CONTRACT OFF
+#endif
 // CivEconPolicy.h — Self-contained, zero-allocation C++14 Economic & Great Person
 // Reranker (`policy_econ.cvnn`, magic "ECNN" v1).
 //
@@ -261,52 +266,132 @@ inline float HSum8AVX(__m256 v) {
     return _mm_cvtss_f32(sums);
 }
 
-inline float DotRowAVX(const float* w, const float* x, int K) {
-    __m256 acc = _mm256_setzero_ps();
+inline __m128 Dot4RowsAVX2(
+    const float* w0, const float* w1, const float* w2, const float* w3,
+    const float* x, int K
+) {
+    __m256 a0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps();
+    __m256 a3 = _mm256_setzero_ps();
     int k = 0;
     for (; k + 7 < K; k += 8) {
-        acc = _mm256_fmadd_ps(_mm256_loadu_ps(w + k), _mm256_loadu_ps(x + k), acc);
+        const __m256 vx = _mm256_loadu_ps(x + k);
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w0 + k), vx, a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(w1 + k), vx, a1);
+        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(w2 + k), vx, a2);
+        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(w3 + k), vx, a3);
     }
-    float s = HSum8AVX(acc);
-    for (; k < K; ++k) s += w[k] * x[k];
-    return s;
+    __m128 s0 = _mm_add_ps(_mm256_castps256_ps128(a0), _mm256_extractf128_ps(a0, 1));
+    __m128 s1 = _mm_add_ps(_mm256_castps256_ps128(a1), _mm256_extractf128_ps(a1, 1));
+    __m128 s2 = _mm_add_ps(_mm256_castps256_ps128(a2), _mm256_extractf128_ps(a2, 1));
+    __m128 s3 = _mm_add_ps(_mm256_castps256_ps128(a3), _mm256_extractf128_ps(a3, 1));
+    if (k + 3 < K) {
+        const __m128 vx = _mm_loadu_ps(x + k);
+        s0 = _mm_fmadd_ps(_mm_loadu_ps(w0 + k), vx, s0);
+        s1 = _mm_fmadd_ps(_mm_loadu_ps(w1 + k), vx, s1);
+        s2 = _mm_fmadd_ps(_mm_loadu_ps(w2 + k), vx, s2);
+        s3 = _mm_fmadd_ps(_mm_loadu_ps(w3 + k), vx, s3);
+        k += 4;
+    }
+    _MM_TRANSPOSE4_PS(s0, s1, s2, s3);
+    __m128 sum = _mm_add_ps(_mm_add_ps(s0, s1), _mm_add_ps(s2, s3));
+    if (k < K) {
+        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+        for (; k < K; ++k) {
+            const float xk = x[k];
+            t0 += w0[k] * xk;
+            t1 += w1[k] * xk;
+            t2 += w2[k] * xk;
+            t3 += w3[k] * xk;
+        }
+        sum = _mm_add_ps(sum, _mm_set_ps(t3, t2, t1, t0));
+    }
+    return sum;
+}
+
+inline void Dot4Rows2CandsAVX2(
+    const float* w0, const float* w1, const float* w2, const float* w3,
+    const float* x0, const float* x1, int K,
+    __m128& out0, __m128& out1
+) {
+    __m256 a00 = _mm256_setzero_ps(), a10 = _mm256_setzero_ps(), a20 = _mm256_setzero_ps(), a30 = _mm256_setzero_ps();
+    __m256 a01 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps(), a21 = _mm256_setzero_ps(), a31 = _mm256_setzero_ps();
+    int k = 0;
+    for (; k + 7 < K; k += 8) {
+        const __m256 vx0 = _mm256_loadu_ps(x0 + k);
+        const __m256 vx1 = _mm256_loadu_ps(x1 + k);
+        __m256 vw;
+        vw = _mm256_loadu_ps(w0 + k); a00 = _mm256_fmadd_ps(vw, vx0, a00); a01 = _mm256_fmadd_ps(vw, vx1, a01);
+        vw = _mm256_loadu_ps(w1 + k); a10 = _mm256_fmadd_ps(vw, vx0, a10); a11 = _mm256_fmadd_ps(vw, vx1, a11);
+        vw = _mm256_loadu_ps(w2 + k); a20 = _mm256_fmadd_ps(vw, vx0, a20); a21 = _mm256_fmadd_ps(vw, vx1, a21);
+        vw = _mm256_loadu_ps(w3 + k); a30 = _mm256_fmadd_ps(vw, vx0, a30); a31 = _mm256_fmadd_ps(vw, vx1, a31);
+    }
+    __m128 s00 = _mm_add_ps(_mm256_castps256_ps128(a00), _mm256_extractf128_ps(a00, 1));
+    __m128 s10 = _mm_add_ps(_mm256_castps256_ps128(a10), _mm256_extractf128_ps(a10, 1));
+    __m128 s20 = _mm_add_ps(_mm256_castps256_ps128(a20), _mm256_extractf128_ps(a20, 1));
+    __m128 s30 = _mm_add_ps(_mm256_castps256_ps128(a30), _mm256_extractf128_ps(a30, 1));
+    __m128 s01 = _mm_add_ps(_mm256_castps256_ps128(a01), _mm256_extractf128_ps(a01, 1));
+    __m128 s11 = _mm_add_ps(_mm256_castps256_ps128(a11), _mm256_extractf128_ps(a11, 1));
+    __m128 s21 = _mm_add_ps(_mm256_castps256_ps128(a21), _mm256_extractf128_ps(a21, 1));
+    __m128 s31 = _mm_add_ps(_mm256_castps256_ps128(a31), _mm256_extractf128_ps(a31, 1));
+    if (k + 3 < K) {
+        const __m128 vx0 = _mm_loadu_ps(x0 + k);
+        const __m128 vx1 = _mm_loadu_ps(x1 + k);
+        __m128 vw;
+        vw = _mm_loadu_ps(w0 + k); s00 = _mm_fmadd_ps(vw, vx0, s00); s01 = _mm_fmadd_ps(vw, vx1, s01);
+        vw = _mm_loadu_ps(w1 + k); s10 = _mm_fmadd_ps(vw, vx0, s10); s11 = _mm_fmadd_ps(vw, vx1, s11);
+        vw = _mm_loadu_ps(w2 + k); s20 = _mm_fmadd_ps(vw, vx0, s20); s21 = _mm_fmadd_ps(vw, vx1, s21);
+        vw = _mm_loadu_ps(w3 + k); s30 = _mm_fmadd_ps(vw, vx0, s30); s31 = _mm_fmadd_ps(vw, vx1, s31);
+        k += 4;
+    }
+    _MM_TRANSPOSE4_PS(s00, s10, s20, s30);
+    out0 = _mm_add_ps(_mm_add_ps(s00, s10), _mm_add_ps(s20, s30));
+    _MM_TRANSPOSE4_PS(s01, s11, s21, s31);
+    out1 = _mm_add_ps(_mm_add_ps(s01, s11), _mm_add_ps(s21, s31));
+    if (k < K) {
+        float t00 = 0.0f, t10 = 0.0f, t20 = 0.0f, t30 = 0.0f;
+        float t01 = 0.0f, t11 = 0.0f, t21 = 0.0f, t31 = 0.0f;
+        for (; k < K; ++k) {
+            const float v0 = x0[k], v1 = x1[k];
+            const float rw0 = w0[k], rw1 = w1[k], rw2 = w2[k], rw3 = w3[k];
+            t00 += rw0 * v0; t01 += rw0 * v1;
+            t10 += rw1 * v0; t11 += rw1 * v1;
+            t20 += rw2 * v0; t21 += rw2 * v1;
+            t30 += rw3 * v0; t31 += rw3 * v1;
+        }
+        out0 = _mm_add_ps(out0, _mm_set_ps(t30, t20, t10, t00));
+        out1 = _mm_add_ps(out1, _mm_set_ps(t31, t21, t11, t01));
+    }
 }
 
 inline __m256 Dot8RowsAVX(const float* W, int rowBase, const float* x, int K) {
-    float tmp[8];
-    for (int j = 0; j < 8; ++j) {
-        tmp[j] = DotRowAVX(W + (rowBase + j) * K, x, K);
-    }
-    return _mm256_loadu_ps(tmp);
+    const __m128 lo = Dot4RowsAVX2(
+        W + (rowBase + 0) * K, W + (rowBase + 1) * K, W + (rowBase + 2) * K, W + (rowBase + 3) * K,
+        x, K
+    );
+    const __m128 hi = Dot4RowsAVX2(
+        W + (rowBase + 4) * K, W + (rowBase + 5) * K, W + (rowBase + 6) * K, W + (rowBase + 7) * K,
+        x, K
+    );
+    return _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1);
 }
 
 inline void Dot8Rows2CandsAVX(
     const float* W, int rowBase, const float* x0, const float* x1, int K,
     __m256& out0, __m256& out1
 ) {
-    float t0[8], t1[8];
-    for (int j = 0; j < 8; ++j) {
-        const float* w = W + (rowBase + j) * K;
-        __m256 a0 = _mm256_setzero_ps();
-        __m256 a1 = _mm256_setzero_ps();
-        int k = 0;
-        for (; k + 7 < K; k += 8) {
-            const __m256 vw = _mm256_loadu_ps(w + k);
-            a0 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(x0 + k), a0);
-            a1 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(x1 + k), a1);
-        }
-        float s0 = HSum8AVX(a0);
-        float s1 = HSum8AVX(a1);
-        for (; k < K; ++k) {
-            const float wk = w[k];
-            s0 += wk * x0[k];
-            s1 += wk * x1[k];
-        }
-        t0[j] = s0;
-        t1[j] = s1;
-    }
-    out0 = _mm256_loadu_ps(t0);
-    out1 = _mm256_loadu_ps(t1);
+    __m128 lo0, lo1, hi0, hi1;
+    Dot4Rows2CandsAVX2(
+        W + (rowBase + 0) * K, W + (rowBase + 1) * K, W + (rowBase + 2) * K, W + (rowBase + 3) * K,
+        x0, x1, K, lo0, lo1
+    );
+    Dot4Rows2CandsAVX2(
+        W + (rowBase + 4) * K, W + (rowBase + 5) * K, W + (rowBase + 6) * K, W + (rowBase + 7) * K,
+        x0, x1, K, hi0, hi1
+    );
+    out0 = _mm256_insertf128_ps(_mm256_castps128_ps256(lo0), hi0, 1);
+    out1 = _mm256_insertf128_ps(_mm256_castps128_ps256(lo1), hi1, 1);
 }
 #elif defined(__SSE4_1__)
 inline __m128 FastExp4(__m128 t) {
@@ -415,6 +500,20 @@ inline void Dot4Rows2CandsSSE(
 }
 #endif
 
+inline float DotRowExact4Lane(const float* w, const float* x, int K) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    int k = 0;
+    for (; k + 3 < K; k += 4) {
+        a0 += w[k + 0] * x[k + 0];
+        a1 += w[k + 1] * x[k + 1];
+        a2 += w[k + 2] * x[k + 2];
+        a3 += w[k + 3] * x[k + 3];
+    }
+    float tail = 0.0f;
+    for (; k < K; ++k) tail += w[k] * x[k];
+    return ((a0 + a1) + (a2 + a3)) + tail;
+}
+
 inline void GemvSiLU(const float* W, const float* x, const float* bias, float* out, int M, int K) {
     int r = 0;
 #if defined(CIV5_TRAIN_AVX2) && defined(__AVX2__) && defined(__FMA__) && defined(__linux__)
@@ -431,9 +530,7 @@ inline void GemvSiLU(const float* W, const float* x, const float* bias, float* o
     }
 #endif
     for (; r < M; ++r) {
-        const float* wr = W + r * K;
-        float acc = bias[r];
-        for (int k = 0; k < K; ++k) acc += wr[k] * x[k];
+        const float acc = DotRowExact4Lane(W + r * K, x, K) + bias[r];
         out[r] = SiLUScalar(acc);
     }
 }
@@ -454,9 +551,7 @@ inline void GemvResSiLU(const float* W, const float* x, const float* bias, const
     }
 #endif
     for (; r < M; ++r) {
-        const float* wr = W + r * K;
-        float acc = bias[r];
-        for (int k = 0; k < K; ++k) acc += wr[k] * x[k];
+        const float acc = DotRowExact4Lane(W + r * K, x, K) + bias[r];
         out[r] = res[r] + SiLUScalar(acc);
     }
 }
@@ -486,14 +581,8 @@ inline void Gemm2CandsSiLU(
     for (; r < M; ++r) {
         const float* wr = W + r * K;
         const float b = bias[r];
-        float a0 = b, a1 = b;
-        for (int k = 0; k < K; ++k) {
-            const float wk = wr[k];
-            a0 += wk * x0[k];
-            a1 += wk * x1[k];
-        }
-        out0[r] = SiLUScalar(a0);
-        out1[r] = SiLUScalar(a1);
+        out0[r] = SiLUScalar(DotRowExact4Lane(wr, x0, K) + b);
+        out1[r] = SiLUScalar(DotRowExact4Lane(wr, x1, K) + b);
     }
 }
 
@@ -706,6 +795,15 @@ public:
         m_zCacheValid[player_id] = true;
     }
 
+    void ResetGameState() {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        std::memset(m_zCacheValid, 0, sizeof(m_zCacheValid));
+        std::memset(m_zCache, 0, sizeof(m_zCache));
+        for (int i = 0; i < MAX_PLAYERS_MASK; ++i) m_zCacheCiv[i] = -1;
+        m_lastZTurn = -1;
+        m_counter.store(0, std::memory_order_relaxed);
+    }
+
     bool IsActiveFor(int player_id) const {
         if (m_mode == MODE_OFF) return false;
         if (!m_weightsLoaded && m_mode != MODE_LOG_ONLY) return false;
@@ -780,18 +878,31 @@ public:
             for (int i = 0; i < num_cands; ++i) delta_vec[i] = _mm256_setzero_ps();
             float W_eff[8][D_H];
             for (int p = 0; p < D_P; p += 8) {
-                float base_arr[8];
-                for (int lane = 0; lane < 8; ++lane) {
-                    const float* wp = hw.W_p + (p + lane) * (3 * D_H);
-                    base_arr[lane] = hw.b_p[p + lane] + detail::DotRowAVX(wp, h_s, D_H);
-                    for (int j = 0; j < D_H; j += 8) {
-                        const __m256 vhs = _mm256_loadu_ps(h_s + j);
-                        const __m256 vw1 = _mm256_loadu_ps(wp + D_H + j);
-                        const __m256 vw2 = _mm256_loadu_ps(wp + 2 * D_H + j);
-                        _mm256_storeu_ps(W_eff[lane] + j, _mm256_fmadd_ps(vw2, vhs, vw1));
-                    }
+                const float* wp0 = hw.W_p + (p + 0) * (3 * D_H);
+                const float* wp1 = hw.W_p + (p + 1) * (3 * D_H);
+                const float* wp2 = hw.W_p + (p + 2) * (3 * D_H);
+                const float* wp3 = hw.W_p + (p + 3) * (3 * D_H);
+                const float* wp4 = hw.W_p + (p + 4) * (3 * D_H);
+                const float* wp5 = hw.W_p + (p + 5) * (3 * D_H);
+                const float* wp6 = hw.W_p + (p + 6) * (3 * D_H);
+                const float* wp7 = hw.W_p + (p + 7) * (3 * D_H);
+                const __m128 b_lo = detail::Dot4RowsAVX2(wp0, wp1, wp2, wp3, h_s, D_H);
+                const __m128 b_hi = detail::Dot4RowsAVX2(wp4, wp5, wp6, wp7, h_s, D_H);
+                const __m256 v_base = _mm256_add_ps(
+                    _mm256_loadu_ps(hw.b_p + p),
+                    _mm256_insertf128_ps(_mm256_castps128_ps256(b_lo), b_hi, 1)
+                );
+                for (int j = 0; j < D_H; j += 8) {
+                    const __m256 vhs = _mm256_loadu_ps(h_s + j);
+                    _mm256_storeu_ps(W_eff[0] + j, _mm256_fmadd_ps(_mm256_loadu_ps(wp0 + 2 * D_H + j), vhs, _mm256_loadu_ps(wp0 + D_H + j)));
+                    _mm256_storeu_ps(W_eff[1] + j, _mm256_fmadd_ps(_mm256_loadu_ps(wp1 + 2 * D_H + j), vhs, _mm256_loadu_ps(wp1 + D_H + j)));
+                    _mm256_storeu_ps(W_eff[2] + j, _mm256_fmadd_ps(_mm256_loadu_ps(wp2 + 2 * D_H + j), vhs, _mm256_loadu_ps(wp2 + D_H + j)));
+                    _mm256_storeu_ps(W_eff[3] + j, _mm256_fmadd_ps(_mm256_loadu_ps(wp3 + 2 * D_H + j), vhs, _mm256_loadu_ps(wp3 + D_H + j)));
+                    _mm256_storeu_ps(W_eff[4] + j, _mm256_fmadd_ps(_mm256_loadu_ps(wp4 + 2 * D_H + j), vhs, _mm256_loadu_ps(wp4 + D_H + j)));
+                    _mm256_storeu_ps(W_eff[5] + j, _mm256_fmadd_ps(_mm256_loadu_ps(wp5 + 2 * D_H + j), vhs, _mm256_loadu_ps(wp5 + D_H + j)));
+                    _mm256_storeu_ps(W_eff[6] + j, _mm256_fmadd_ps(_mm256_loadu_ps(wp6 + 2 * D_H + j), vhs, _mm256_loadu_ps(wp6 + D_H + j)));
+                    _mm256_storeu_ps(W_eff[7] + j, _mm256_fmadd_ps(_mm256_loadu_ps(wp7 + 2 * D_H + j), vhs, _mm256_loadu_ps(wp7 + D_H + j)));
                 }
-                const __m256 v_base = _mm256_loadu_ps(base_arr);
                 const __m256 v_wout = _mm256_loadu_ps(hw.w_out + p);
                 int i = 0;
                 for (; i + 1 < num_cands; i += 2) {
@@ -851,20 +962,24 @@ public:
                 delta_acc[i] += detail::HSum4SSE(delta_vec[i]);
             }
 #else
+            float dv[MAX_CANDS][4];
+            std::memset(dv, 0, sizeof(dv));
             float W_eff_row[D_H];
             for (int p = 0; p < D_P; ++p) {
                 const float* wp = hw.W_p + p * (3 * D_H);
-                float bp = hw.b_p[p];
-                for (int j = 0; j < D_H; ++j) bp += wp[j] * h_s[j];
+                const float bp = hw.b_p[p] + detail::DotRowExact4Lane(wp, h_s, D_H);
                 const float* wp1 = wp + D_H;
                 const float* wp2 = wp + 2 * D_H;
                 for (int j = 0; j < D_H; ++j) W_eff_row[j] = wp1[j] + wp2[j] * h_s[j];
                 const float wout_p = hw.w_out[p];
+                const int lane = p & 3;
                 for (int i = 0; i < num_cands; ++i) {
-                    float acc = bp;
-                    for (int j = 0; j < D_H; ++j) acc += W_eff_row[j] * h_c[i][j];
-                    delta_acc[i] += wout_p * SiLU(acc);
+                    const float acc = detail::DotRowExact4Lane(W_eff_row, h_c[i], D_H) + bp;
+                    dv[i][lane] += wout_p * SiLU(acc);
                 }
+            }
+            for (int i = 0; i < num_cands; ++i) {
+                delta_acc[i] += (dv[i][0] + dv[i][2]) + (dv[i][1] + dv[i][3]);
             }
 #endif
         }
@@ -1006,8 +1121,11 @@ private:
         float max_v = -1e30f;
         float scaled[MAX_CANDS];
         for (int i = 0; i < n; ++i) {
-            scaled[i] = logits[i] * inv_t;
-            if (scaled[i] > max_v) max_v = scaled[i];
+            float v = logits[i] * inv_t;
+            if (!std::isfinite(v)) v = std::isnan(v) ? 0.0f : (v > 0.0f ? 1e6f : -1e6f);
+            else v = ClampF(v, -1e6f, 1e6f);
+            scaled[i] = v;
+            if (v > max_v) max_v = v;
         }
         double sum_exp = 0.0;
         for (int i = 0; i < n; ++i) {
@@ -1039,8 +1157,12 @@ private:
         const float* cands
     ) {
         if (!m_logFile) return;
+#if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
         std::lock_guard<std::mutex> lk(m_mutex);
         if (!m_logFile) return;
+#endif
+        const size_t nCands = (num_cands <= static_cast<uint8_t>(MAX_CANDS))
+            ? static_cast<size_t>(num_cands) : static_cast<size_t>(MAX_CANDS);
 
         TrajHeader hdr;
         hdr.magic      = ETR1_MAGIC;
@@ -1048,18 +1170,28 @@ private:
         hdr.player_id  = player_id;
         hdr.hook_id    = hook_id;
         hdr.subtype    = subtype;
-        hdr.num_cands  = num_cands;
+        hdr.num_cands  = static_cast<uint8_t>(nCands);
         hdr.chosen_idx = chosen_idx;
         hdr.reserved   = 0;
         hdr.temp       = temp;
         hdr.log_prob   = log_prob;
 
-        std::fwrite(&hdr, sizeof(hdr), 1, m_logFile);
-        std::fwrite(s, sizeof(float), D_S, m_logFile);
-        std::fwrite(z, sizeof(float), D_Z, m_logFile);
-        std::fwrite(outcome, sizeof(float), D_OUTCOME, m_logFile);
-        std::fwrite(base_scores, sizeof(float), num_cands, m_logFile);
-        std::fwrite(cands, sizeof(float), static_cast<size_t>(num_cands) * D_C, m_logFile);
+        static const size_t MAX_REC_BYTES = sizeof(TrajHeader)
+            + sizeof(float) * (D_S + D_Z + D_OUTCOME + MAX_CANDS + MAX_CANDS * D_C);
+        uint8_t buf[MAX_REC_BYTES];
+        uint8_t* p = buf;
+        std::memcpy(p, &hdr, sizeof(hdr));                   p += sizeof(hdr);
+        std::memcpy(p, s, sizeof(float) * D_S);              p += sizeof(float) * D_S;
+        std::memcpy(p, z, sizeof(float) * D_Z);              p += sizeof(float) * D_Z;
+        std::memcpy(p, outcome, sizeof(float) * D_OUTCOME);  p += sizeof(float) * D_OUTCOME;
+        std::memcpy(p, base_scores, sizeof(float) * nCands); p += sizeof(float) * nCands;
+        std::memcpy(p, cands, sizeof(float) * nCands * D_C); p += sizeof(float) * nCands * D_C;
+        const size_t totalBytes = static_cast<size_t>(p - buf);
+#if defined(__linux__) && (defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE))
+        fwrite_unlocked(buf, 1, totalBytes, m_logFile);
+#else
+        std::fwrite(buf, 1, totalBytes, m_logFile);
+#endif
     }
 
     bool LoadWeightsLocked(const char* path) {
@@ -1162,14 +1294,36 @@ private:
 
 inline int SafeFlavorId(const char* name) {
     if (!name) return NO_FLAVOR;
-    return GC.getInfoTypeForString(name, true);
+    static const int MAX_FLAVOR_CACHE = 48;
+    struct FlavorCacheSlot { const char* key; int id; };
+    static FlavorCacheSlot s_cache[MAX_FLAVOR_CACHE];
+    static int s_count = 0;
+    static int s_cachedNumFlavors = -1;
+    const int numFlavors = GC.getNumFlavorTypes();
+    if (s_cachedNumFlavors != numFlavors) {
+        s_count = 0;
+        s_cachedNumFlavors = numFlavors;
+    }
+    for (int i = 0; i < s_count; ++i) {
+        if (s_cache[i].key == name || std::strcmp(s_cache[i].key, name) == 0) {
+            return s_cache[i].id;
+        }
+    }
+    const int fid = GC.getInfoTypeForString(name, true);
+    if (s_count < MAX_FLAVOR_CACHE) {
+        s_cache[s_count].key = name;
+        s_cache[s_count].id = fid;
+        ++s_count;
+    }
+    return fid;
 }
 
 inline float PlayerFlavor(CvPlayer* pPlayer, const char* name) {
     if (!pPlayer || !pPlayer->GetFlavorManager()) return 5.0f;
     int fid = SafeFlavorId(name);
     if (fid == NO_FLAVOR) return 5.0f;
-    return static_cast<float>(pPlayer->GetFlavorManager()->GetIndividualFlavor((FlavorTypes)fid));
+    const int v = pPlayer->GetFlavorManager()->GetPersonalityIndividualFlavor((FlavorTypes)fid);
+    return static_cast<float>(v > 0 ? v : 0);
 }
 
 inline void ExtractLeaderBias10D(CvPlayer* pPlayer, float z[D_Z]) {
