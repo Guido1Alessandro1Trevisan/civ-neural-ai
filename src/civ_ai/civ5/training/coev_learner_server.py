@@ -4502,9 +4502,9 @@ class CoEvLearnerServer:
                 ppo_epochs=3,
                 batch_size=1024,
                 ent_coef=0.015,
-                kl_r3_coef=0.25,
+                kl_r3_coef=0.15,
                 target_kl=0.03,
-                beta_max=0.5,
+                beta_max=0.85,
             ),
             device=self.minor_device,
         )
