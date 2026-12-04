@@ -1,11 +1,13 @@
 """PyTorch Actor-Critic Mirror & Binary Codec for the Tactical Combat Micro Reranker.
 
 Exact byte-for-byte mirror of `CivTacticalPolicy.h`:
-  - `policy_tactical.cvnn`, magic "TMNN" (0x4E4E4D54) v1, 3 hooks:
+  - `policy_tactical.cvnn`, magic "TMNN" (0x4E4E4D54) v2 (backwards-compatible with v1), 4 hooks:
       TH0_LAND_ASSIGN         (0): Land combat, retreat, siege, flank & city capture
       TH1_NAVAL_AMPHIB_ASSIGN (1): Naval, amphibious, embarked escort, carrier & submarine
       TH2_AIR_CARRIER_ASSIGN  (2): Air strike, bomber, missile, fighter sweep & interception
-  - 20,022 float32 actor weights + 32B header = 80,120 bytes (<120 KB).
+      TH3_POSITION_RERANK     (3): Tactical tile positioning, cover, flanking & danger avoidance
+  - v2: 25,512 float32 actor weights + 32B header = 102,080 bytes (<120 KB).
+  - v1: 20,022 float32 actor weights + 32B header =  80,120 bytes (auto warm-starts into v2).
   - `TTR1` binary trajectory codec matching `CivTacticalNN::TrajHeader` (<IHBBBBBBff).
 """
 from __future__ import annotations
@@ -26,18 +28,23 @@ import torch.nn.functional as F
 # Binary Contract Constants (matches CivTacticalPolicy.h byte-for-byte)
 # ---------------------------------------------------------------------------
 TMNN_MAGIC = 0x4E4E4D54   # "TMNN" (little-endian)
-TMNN_VERSION = 1
+TMNN_VERSION_V1 = 1
+TMNN_VERSION_V2 = 2
+TMNN_VERSION = TMNN_VERSION_V2
 TTR1_MAGIC = 0x31525454   # "TTR1" (little-endian)
 
-NUM_HOOKS = 3
+NUM_HOOKS_V1 = 3
+NUM_HOOKS = 4
 TH0_LAND_ASSIGN = 0
 TH1_NAVAL_AMPHIB_ASSIGN = 1
 TH2_AIR_CARRIER_ASSIGN = 2
+TH3_POSITION_RERANK = 3
 
 HOOK_NAMES = {
     TH0_LAND_ASSIGN: "TH0_LAND_ASSIGN",
     TH1_NAVAL_AMPHIB_ASSIGN: "TH1_NAVAL_AMPHIB_ASSIGN",
     TH2_AIR_CARRIER_ASSIGN: "TH2_AIR_CARRIER_ASSIGN",
+    TH3_POSITION_RERANK: "TH3_POSITION_RERANK",
 }
 
 DOM_LAND = 1 << 0
@@ -147,10 +154,14 @@ def expected_cvnn_bytes(
     return HEADER_STRUCT.size + expected_num_floats(num_hooks, d_s, d_c, d_h, d_p) * 4
 
 
-EXPECTED_FLOATS = expected_num_floats()
-EXPECTED_CVNN_BYTES = expected_cvnn_bytes()
-assert EXPECTED_FLOATS == 20022, f"Expected 20022 floats, got {EXPECTED_FLOATS}"
-assert EXPECTED_CVNN_BYTES == 80120, f"Expected 80120 bytes, got {EXPECTED_CVNN_BYTES}"
+EXPECTED_FLOATS_V1 = expected_num_floats(num_hooks=NUM_HOOKS_V1)
+EXPECTED_CVNN_BYTES_V1 = expected_cvnn_bytes(num_hooks=NUM_HOOKS_V1)
+EXPECTED_FLOATS = expected_num_floats(num_hooks=NUM_HOOKS)
+EXPECTED_CVNN_BYTES = expected_cvnn_bytes(num_hooks=NUM_HOOKS)
+assert EXPECTED_FLOATS_V1 == 20022, f"Expected 20022 v1 floats, got {EXPECTED_FLOATS_V1}"
+assert EXPECTED_CVNN_BYTES_V1 == 80120, f"Expected 80120 v1 bytes, got {EXPECTED_CVNN_BYTES_V1}"
+assert EXPECTED_FLOATS == 25512, f"Expected 25512 v2 floats, got {EXPECTED_FLOATS}"
+assert EXPECTED_CVNN_BYTES == 102080, f"Expected 102080 v2 bytes, got {EXPECTED_CVNN_BYTES}"
 
 
 def normalize_base_scores(raw_scores: np.ndarray) -> np.ndarray:
@@ -346,7 +357,9 @@ class TacticalHookHead(nn.Module):
         self.cand_proj = nn.Linear(d_c, d_h)
         self.pair_proj = nn.Linear(3 * d_h, d_p)
         self.out_proj = nn.Linear(d_p, 1)
+        self.reset_parameters()
 
+    def reset_parameters(self) -> None:
         nn.init.kaiming_uniform_(self.cand_proj.weight, a=0.0, nonlinearity="relu")
         nn.init.zeros_(self.cand_proj.bias)
         nn.init.kaiming_uniform_(self.pair_proj.weight, a=0.0, nonlinearity="relu")
@@ -473,7 +486,7 @@ class TacticalMicroNet(nn.Module):
         return expected_num_floats(self.num_hooks, self.d_s, self.d_c, self.d_h, self.d_p)
 
     # -----------------------------------------------------------------------
-    # Binary .cvnn Export / Import (TMNN v1)
+    # Binary .cvnn Export / Import (TMNN v2 with automatic v1 3-hook warm-start)
     # -----------------------------------------------------------------------
     def pack_actor_weights(self) -> np.ndarray:
         parts: List[np.ndarray] = [
@@ -498,27 +511,51 @@ class TacticalMicroNet(nn.Module):
         assert flat.size == exp, f"Packed float count {flat.size} != expected {exp}"
         return flat
 
-    def unpack_actor_weights(self, flat: np.ndarray) -> None:
+    def unpack_actor_weights(
+        self,
+        flat: np.ndarray,
+        src_num_hooks: Optional[int] = None,
+        warm_start_beta: float = 0.20,
+    ) -> None:
         flat = np.asarray(flat, dtype=np.float32).ravel()
-        exp = self.actor_param_count()
-        if flat.size != exp:
-            raise ValueError(f"Expected {exp} floats, got {flat.size}")
+        if src_num_hooks is None:
+            exp_self = self.actor_param_count()
+            exp_v1 = expected_num_floats(NUM_HOOKS_V1, self.d_s, self.d_c, self.d_h, self.d_p)
+            if flat.size == exp_self:
+                src_hooks = self.num_hooks
+            elif self.num_hooks > NUM_HOOKS_V1 and flat.size == exp_v1:
+                src_hooks = NUM_HOOKS_V1
+            else:
+                raise ValueError(f"Expected {exp_self} (or v1 {exp_v1}) floats, got {flat.size}")
+        else:
+            src_hooks = int(src_num_hooks)
+            if not (1 <= src_hooks <= self.num_hooks):
+                raise ValueError(f"src_num_hooks={src_hooks} out of range for model num_hooks={self.num_hooks}")
+            exp_src = expected_num_floats(src_hooks, self.d_s, self.d_c, self.d_h, self.d_p)
+            if flat.size != exp_src:
+                raise ValueError(f"Expected {exp_src} floats for {src_hooks} hooks, got {flat.size}")
+
         pos = 0
+        dev = self.beta.device
+        dt = self.beta.dtype
 
         def take(shape: Tuple[int, ...]) -> torch.Tensor:
             nonlocal pos
             n = int(np.prod(shape))
             chunk = flat[pos : pos + n].reshape(shape)
             pos += n
-            return torch.from_numpy(chunk.copy())
+            return torch.from_numpy(chunk.copy()).to(device=dev, dtype=dt)
 
         with torch.no_grad():
-            self.beta.copy_(take((self.num_hooks,)))
+            beta_src = take((src_hooks,))
+            self.beta[:src_hooks].copy_(beta_src)
+            if src_hooks < self.num_hooks:
+                self.beta[src_hooks:].fill_(float(warm_start_beta))
             self.s_fc1.weight.copy_(take((self.d_h, self.d_s)))
             self.s_fc1.bias.copy_(take((self.d_h,)))
             self.s_fc2.weight.copy_(take((self.d_h, self.d_h)))
             self.s_fc2.bias.copy_(take((self.d_h,)))
-            for h in range(self.num_hooks):
+            for h in range(src_hooks):
                 head: TacticalHookHead = self.hooks[h]  # type: ignore[assignment]
                 head.cand_proj.weight.copy_(take((self.d_h, self.d_c)))
                 head.cand_proj.bias.copy_(take((self.d_h,)))
@@ -526,14 +563,22 @@ class TacticalMicroNet(nn.Module):
                 head.pair_proj.bias.copy_(take((self.d_p,)))
                 head.out_proj.weight.copy_(take((1, self.d_p)))
                 head.out_proj.bias.copy_(take((1,)))
-        assert pos == exp
+            for h in range(src_hooks, self.num_hooks):
+                head_new: TacticalHookHead = self.hooks[h]  # type: ignore[assignment]
+                head_new.reset_parameters()
+        assert pos == flat.size
 
-    def export_cvnn(self, path: Union[str, Path]) -> int:
+    def export_cvnn(self, path: Union[str, Path], version: Optional[int] = None) -> int:
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        ver = (
+            (TMNN_VERSION_V1 if self.num_hooks == NUM_HOOKS_V1 else TMNN_VERSION)
+            if version is None
+            else int(version)
+        )
         hdr = HEADER_STRUCT.pack(
             TMNN_MAGIC,
-            TMNN_VERSION,
+            ver,
             self.num_hooks,
             self.d_s,
             self.d_c,
@@ -550,22 +595,73 @@ class TacticalMicroNet(nn.Module):
         return len(payload)
 
     @classmethod
-    def load_cvnn(cls, path: Union[str, Path], use_hl_gauss: bool = False) -> "TacticalMicroNet":
+    def load_cvnn(
+        cls,
+        path: Union[str, Path],
+        use_hl_gauss: bool = False,
+        target_num_hooks: Optional[int] = None,
+        warm_start_beta: float = 0.20,
+    ) -> "TacticalMicroNet":
         data = Path(path).read_bytes()
         if len(data) < HEADER_STRUCT.size:
             raise ValueError(f"File too small for TMNN header: {len(data)} bytes")
         magic, version, num_hooks, d_s, d_c, d_h, d_p, _reserved = HEADER_STRUCT.unpack_from(data, 0)
         if magic != TMNN_MAGIC:
             raise ValueError(f"Bad TMNN magic: 0x{magic:08X} != 0x{TMNN_MAGIC:08X}")
-        if version != TMNN_VERSION:
+        if version not in (TMNN_VERSION_V1, TMNN_VERSION_V2):
             raise ValueError(f"Unsupported TMNN version: {version}")
+        if num_hooks < 1:
+            raise ValueError(f"Invalid TMNN num_hooks: {num_hooks}")
         exp_bytes = expected_cvnn_bytes(num_hooks, d_s, d_c, d_h, d_p)
         if len(data) != exp_bytes:
             raise ValueError(f"Unexpected TMNN file size: {len(data)} != {exp_bytes}")
-        net = cls(num_hooks=num_hooks, d_s=d_s, d_c=d_c, d_h=d_h, d_p=d_p, use_hl_gauss=use_hl_gauss)
+        out_hooks = NUM_HOOKS if target_num_hooks is None else int(target_num_hooks)
+        if out_hooks < num_hooks:
+            out_hooks = num_hooks
+        net = cls(num_hooks=out_hooks, d_s=d_s, d_c=d_c, d_h=d_h, d_p=d_p, use_hl_gauss=use_hl_gauss)
         flat = np.frombuffer(data, dtype="<f4", offset=HEADER_STRUCT.size)
-        net.unpack_actor_weights(flat)
+        net.unpack_actor_weights(flat, src_num_hooks=num_hooks, warm_start_beta=warm_start_beta)
         return net
+
+
+TacticalPolicyNet = TacticalMicroNet
+
+
+def load_tactical_cvnn(
+    path: Union[str, Path],
+    model: Optional[TacticalMicroNet] = None,
+    use_hl_gauss: bool = False,
+    target_num_hooks: Optional[int] = None,
+    warm_start_beta: float = 0.20,
+) -> TacticalMicroNet:
+    """Load a TMNN v1 (3-hook) or v2 (4-hook) `.cvnn` file, with automatic v1->v2 warm-start."""
+    if model is None:
+        return TacticalMicroNet.load_cvnn(
+            path,
+            use_hl_gauss=use_hl_gauss,
+            target_num_hooks=target_num_hooks,
+            warm_start_beta=warm_start_beta,
+        )
+    data = Path(path).read_bytes()
+    if len(data) < HEADER_STRUCT.size:
+        raise ValueError(f"File too small for TMNN header: {len(data)} bytes")
+    magic, version, num_hooks, d_s, d_c, d_h, d_p, _reserved = HEADER_STRUCT.unpack_from(data, 0)
+    if magic != TMNN_MAGIC:
+        raise ValueError(f"Bad TMNN magic: 0x{magic:08X} != 0x{TMNN_MAGIC:08X}")
+    if version not in (TMNN_VERSION_V1, TMNN_VERSION_V2):
+        raise ValueError(f"Unsupported TMNN version: {version}")
+    if (d_s, d_c, d_h, d_p) != (model.d_s, model.d_c, model.d_h, model.d_p):
+        raise ValueError(
+            f"TMNN dim mismatch: file ({d_s},{d_c},{d_h},{d_p}) != model ({model.d_s},{model.d_c},{model.d_h},{model.d_p})"
+        )
+    if num_hooks < 1 or num_hooks > model.num_hooks:
+        raise ValueError(f"TMNN file num_hooks={num_hooks} incompatible with model num_hooks={model.num_hooks}")
+    exp_bytes = expected_cvnn_bytes(num_hooks, d_s, d_c, d_h, d_p)
+    if len(data) != exp_bytes:
+        raise ValueError(f"Unexpected TMNN file size: {len(data)} != {exp_bytes}")
+    flat = np.frombuffer(data, dtype="<f4", offset=HEADER_STRUCT.size)
+    model.unpack_actor_weights(flat, src_num_hooks=num_hooks, warm_start_beta=warm_start_beta)
+    return model
 
 
 # ---------------------------------------------------------------------------

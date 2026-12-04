@@ -8,11 +8,12 @@
 // Land + Naval/Amphibious + Air/Carrier Combat Micro Reranker (policy_tactical.cvnn).
 //
 // Standalone plug-in — ZERO change to policy_v2.cvnn binary contract.
-//   - Binary format: magic "TMNN" (0x4E4E4D54) v1, 3 hooks:
-//       TH0_LAND_ASSIGN         (0): Land combat/retreat/siege/flank/city-capture reranker
-//       TH1_NAVAL_AMPHIB_ASSIGN (1): Naval, amphibious, embarked escort, carrier & submarine reranker
-//       TH2_AIR_CARRIER_ASSIGN  (2): Air strike, bomber, missile, fighter air-sweep/intercept reranker
-//   - Size: 32B header + 20,022 float32 = 80,120 bytes (<120 KB).
+//   - Binary format: magic "TMNN" (0x4E4E4D54) v2, 4 hooks (backwards-compatible with v1 / 3 hooks):
+//       TH0_LAND_ASSIGN / TH0_ATTACK_ASSIGN     (0): Land combat/retreat/siege/flank/city-capture reranker
+//       TH1_NAVAL_AMPHIB_ASSIGN / TH1_MOVE_ASSIGN (1): Naval, amphibious, embarked escort, carrier & submarine reranker
+//       TH2_AIR_CARRIER_ASSIGN                  (2): Air strike, bomber, missile, fighter air-sweep/intercept reranker
+//       TH3_POSITION_RERANK                     (3): Multi-unit completed battle position reranker (tactsim)
+//   - Size: v2 = 32B header + 25,512 float32 = 102,080 bytes (<120 KB); v1 = 32B + 20,022 float32 = 80,120 bytes.
 //   - Env:
 //       CIV5_TACTICAL_NN_WEIGHTS  (path to policy_tactical.cvnn, or "none")
 //       CIV5_TACTICAL_NN_MODE     ("off" | "log_only" | "sample" | "greedy")
@@ -43,11 +44,13 @@
 
 namespace CivTacticalNN {
 
-static const uint32_t TMNN_MAGIC    = 0x4E4E4D54u; // "TMNN" (little-endian)
-static const uint32_t TMNN_VERSION  = 1u;
-static const uint32_t TTR1_MAGIC    = 0x31525454u; // "TTR1" (little-endian)
+static const uint32_t TMNN_MAGIC      = 0x4E4E4D54u; // "TMNN" (little-endian)
+static const uint32_t TMNN_VERSION    = 2u;
+static const uint32_t TMNN_VERSION_V1 = 1u;
+static const uint32_t TTR1_MAGIC      = 0x31525454u; // "TTR1" (little-endian)
 
-static const int NUM_HOOKS          = 3;
+static const int NUM_HOOKS_V1       = 3;
+static const int NUM_HOOKS          = 4;
 static const int D_S                = 24;
 static const int D_C                = 16;
 static const int D_H                = 48;
@@ -63,8 +66,11 @@ static const float BASE_SCORE_FLOOR = -10.0f;
 
 enum TacticalHookId : uint8_t {
     TH0_LAND_ASSIGN         = 0,
+    TH0_ATTACK_ASSIGN       = 0,
     TH1_NAVAL_AMPHIB_ASSIGN = 1,
-    TH2_AIR_CARRIER_ASSIGN  = 2
+    TH1_MOVE_ASSIGN         = 1,
+    TH2_AIR_CARRIER_ASSIGN  = 2,
+    TH3_POSITION_RERANK     = 3
 };
 
 enum DomainFlags : uint8_t {
@@ -127,13 +133,23 @@ struct HookWeights {
 };                             // Per hook  = 5489 floats
 
 struct TacticalWeights {
-    float beta[NUM_HOOKS];     // [3]       = 3
+    float beta[NUM_HOOKS];     // [4]       = 4
     float W_s1[D_H * D_S];     // [48, 24]  = 1152
     float b_s1[D_H];           // [48]      = 48
     float W_s2[D_H * D_H];     // [48, 48]  = 2304
     float b_s2[D_H];           // [48]      = 48
-    HookWeights hooks[NUM_HOOKS]; // 3 * 5489 = 16467
+    HookWeights hooks[NUM_HOOKS]; // 4 * 5489 = 21956
 };
+
+static const size_t EXPECTED_FLOATS_V1 =
+    static_cast<size_t>(NUM_HOOKS_V1)
+    + static_cast<size_t>(D_H) * D_S + D_H
+    + static_cast<size_t>(D_H) * D_H + D_H
+    + static_cast<size_t>(NUM_HOOKS_V1) * (
+        static_cast<size_t>(D_H) * D_C + D_H
+        + static_cast<size_t>(D_P) * (3 * D_H) + D_P
+        + D_P + 1u
+    ); // 3 + 3552 + 16467 = 20022 floats
 
 static const size_t EXPECTED_FLOATS =
     static_cast<size_t>(NUM_HOOKS)
@@ -143,15 +159,16 @@ static const size_t EXPECTED_FLOATS =
         static_cast<size_t>(D_H) * D_C + D_H
         + static_cast<size_t>(D_P) * (3 * D_H) + D_P
         + D_P + 1u
-    ); // 3 + 3552 + 16467 = 20022 floats
+    ); // 4 + 3552 + 21956 = 25512 floats
 
 static const size_t EXPECTED_CVNN_BYTES =
-    sizeof(WeightHeader) + EXPECTED_FLOATS * sizeof(float); // 32 + 80088 = 80120 bytes
+    sizeof(WeightHeader) + EXPECTED_FLOATS * sizeof(float); // 32 + 102048 = 102080 bytes
 
 static_assert(sizeof(TacticalWeights) == EXPECTED_FLOATS * sizeof(float),
               "TacticalWeights must be tightly packed contiguous float32s");
-static_assert(EXPECTED_FLOATS == 20022u, "Expected 20022 float32s for TacticalMicroPolicy");
-static_assert(EXPECTED_CVNN_BYTES == 80120u, "Expected 80120 bytes for policy_tactical.cvnn");
+static_assert(EXPECTED_FLOATS_V1 == 20022u, "Expected 20022 float32s for TMNN v1");
+static_assert(EXPECTED_FLOATS == 25512u, "Expected 25512 float32s for TacticalMicroPolicy v2");
+static_assert(EXPECTED_CVNN_BYTES == 102080u, "Expected 102080 bytes for policy_tactical.cvnn v2");
 
 // ---- Deterministic PRNG (SplitMix64) ----
 inline uint64_t SplitMix64(uint64_t x) {
@@ -1157,8 +1174,6 @@ private:
             return false;
         }
         if (hdr.magic != TMNN_MAGIC ||
-            hdr.version != TMNN_VERSION ||
-            hdr.num_hooks != static_cast<uint32_t>(NUM_HOOKS) ||
             hdr.d_s != static_cast<uint32_t>(D_S) ||
             hdr.d_c != static_cast<uint32_t>(D_C) ||
             hdr.d_h != static_cast<uint32_t>(D_H) ||
@@ -1168,9 +1183,21 @@ private:
         }
 
         TacticalWeights tmp;
-        size_t nread = std::fread(&tmp, sizeof(float), EXPECTED_FLOATS, fp);
+        std::memset(&tmp, 0, sizeof(tmp));
+        bool ok = false;
+        if (hdr.version == TMNN_VERSION && hdr.num_hooks == static_cast<uint32_t>(NUM_HOOKS)) {
+            ok = (std::fread(&tmp, sizeof(float), EXPECTED_FLOATS, fp) == EXPECTED_FLOATS);
+        } else if (hdr.version == TMNN_VERSION_V1 && hdr.num_hooks == static_cast<uint32_t>(NUM_HOOKS_V1)) {
+            // Backwards-compatible load of TMNN v1 (3 hooks): hooks[3] & beta[3] remain zero-initialized.
+            ok = (std::fread(tmp.beta,  sizeof(float), static_cast<size_t>(NUM_HOOKS_V1), fp) == static_cast<size_t>(NUM_HOOKS_V1))
+              && (std::fread(tmp.W_s1,  sizeof(float), static_cast<size_t>(D_H * D_S),     fp) == static_cast<size_t>(D_H * D_S))
+              && (std::fread(tmp.b_s1,  sizeof(float), static_cast<size_t>(D_H),           fp) == static_cast<size_t>(D_H))
+              && (std::fread(tmp.W_s2,  sizeof(float), static_cast<size_t>(D_H * D_H),     fp) == static_cast<size_t>(D_H * D_H))
+              && (std::fread(tmp.b_s2,  sizeof(float), static_cast<size_t>(D_H),           fp) == static_cast<size_t>(D_H))
+              && (std::fread(tmp.hooks, sizeof(HookWeights), static_cast<size_t>(NUM_HOOKS_V1), fp) == static_cast<size_t>(NUM_HOOKS_V1));
+        }
         std::fclose(fp);
-        if (nread != EXPECTED_FLOATS) {
+        if (!ok) {
             return false;
         }
         const float* fp_arr = reinterpret_cast<const float*>(&tmp);

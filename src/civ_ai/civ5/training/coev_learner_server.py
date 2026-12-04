@@ -164,19 +164,31 @@ from civ_ai.civ5.training.rl_ops import (
     masked_log_probs_and_entropy,
 )
 from civ_ai.civ5.models.tactical import (
+    CAND_IDX as TACT_CAND_IDX,
+    CTX_IDX as TACT_CTX_IDX,
     D_C as TACT_D_C,
     D_OUTCOME as TACT_D_OUTCOME,
     D_S as TACT_D_S,
     HEADER_STRUCT as TACT_HEADER_STRUCT,
     MAX_CANDS as TACT_MAX_CANDS,
+    NUM_HOOKS as TACT_NUM_HOOKS,
+    NUM_HOOKS_V1 as TACT_NUM_HOOKS_V1,
+    TH3_POSITION_RERANK,
     TMNN_MAGIC,
     TMNN_VERSION,
+    TMNN_VERSION_V1,
     TTR1_MAGIC,
     TacticalMicroNet,
     TacticalTrajRecord,
+    load_tactical_cvnn,
     load_ttr1,
     load_ttr1_bytes,
 )
+from civ_ai.civ5.models.true_value_adjudicator import (
+    AdjudicatorWeightsNP,
+    load_adjudicator_npz,
+)
+from civ_ai.civ5.training.save_fork_curriculum import RootSaveRecord
 from civ_ai.civ5.training.train_tactical import (
     TacticalPPOConfig,
     TacticalPPOTrainer,
@@ -250,9 +262,10 @@ from civ_ai.civ5.training.train_econ import (
 
 
 def serialize_tactical_cvnn_bytes(model: TacticalMicroNet) -> bytes:
+    ver = TMNN_VERSION_V1 if model.num_hooks == TACT_NUM_HOOKS_V1 else TMNN_VERSION
     hdr = TACT_HEADER_STRUCT.pack(
         TMNN_MAGIC,
-        TMNN_VERSION,
+        ver,
         model.num_hooks,
         model.d_s,
         model.d_c,
@@ -367,6 +380,17 @@ def _load_pt_or_cvnn(model: torch.nn.Module, path: str, device: torch.device, cv
         cur_sd = model.state_dict()
         filtered, _ = _filter_sd_with_support_guard(sd, cur_sd)
         model.load_state_dict(filtered, strict=False)
+        # Automatic v1 (3-hook) -> v2 (4-hook) tactical .pt warm-start for beta[0..2] + beta[3]=0.20
+        if (
+            isinstance(model, TacticalMicroNet)
+            and "beta" in sd
+            and sd["beta"].ndim == 1
+            and int(sd["beta"].shape[0]) == TACT_NUM_HOOKS_V1
+            and int(model.beta.shape[0]) == TACT_NUM_HOOKS
+        ):
+            with torch.no_grad():
+                model.beta[:TACT_NUM_HOOKS_V1].copy_(sd["beta"].to(device=model.beta.device, dtype=model.beta.dtype))
+                model.beta[TACT_NUM_HOOKS_V1:].fill_(0.20)
     else:
         cvnn_loader(model, str(p))
 
@@ -443,7 +467,74 @@ _BUCKET_TO_ID: Dict[str, int] = {
     "r3_baseline": 2,
     "hard_scenario": 3,
     "boss_raid": 4,
+    "save_fork_grpo": 5,
 }
+
+
+def apply_save_fork_grpo_blend(
+    adv_w_np: np.ndarray,
+    game_idx_np: np.ndarray,
+    pid_np: np.ndarray,
+    turn_np: np.ndarray,
+    term_r_win_np: np.ndarray,
+    fork_group_idx_np: np.ndarray,
+    game_max_turn_np: np.ndarray,
+    gamma_win: float,
+    grpo_weight: float = 0.70,
+    anchor_only_np: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, int]:
+    """Compute zero-variance CRN group-relative advantages for complete save-fork groups (>=2 branches).
+
+    For each complete `(fork_group_idx >= 0, player_id)` group with `>=2` distinct branches `k`:
+      `A_grpo[k] = (R_k - mean(R)) / max(std(R), 1e-6)`
+      `adv_blended[t] = grpo_weight * A_grpo[k] * gamma_win^(T - t) + (1 - grpo_weight) * adv_w_vtrace[t]`
+    """
+    out = np.array(adv_w_np, dtype=np.float32, copy=True)
+    if out.size == 0 or not np.any(fork_group_idx_np >= 0):
+        return out, 0
+
+    gw = float(gamma_win)
+    w_g = float(grpo_weight)
+    w_v = 1.0 - w_g
+    active_np = (~anchor_only_np) if anchor_only_np is not None else np.ones(out.shape[0], dtype=bool)
+    n_groups_applied = 0
+
+    uniq_fgs = np.unique(fork_group_idx_np[fork_group_idx_np >= 0])
+    for fg_id in uniq_fgs.tolist():
+        fg_rows = np.flatnonzero((fork_group_idx_np == fg_id) & active_np)
+        if fg_rows.size == 0:
+            continue
+        uniq_pids = np.unique(pid_np[fg_rows])
+        fg_applied = False
+        for pid in uniq_pids.tolist():
+            p_rows = fg_rows[pid_np[fg_rows] == pid]
+            uniq_gs = np.unique(game_idx_np[p_rows])
+            if uniq_gs.size < 2:
+                continue
+            branch_rows: List[Tuple[int, np.ndarray]] = []
+            r_vals: List[float] = []
+            for gi in uniq_gs.tolist():
+                g_rows = p_rows[game_idx_np[p_rows] == gi]
+                if g_rows.size == 0:
+                    continue
+                branch_rows.append((gi, g_rows))
+                r_vals.append(float(np.mean(term_r_win_np[g_rows])))
+            if len(branch_rows) < 2:
+                continue
+            r_arr = np.asarray(r_vals, dtype=np.float64)
+            mean_r = float(np.mean(r_arr))
+            std_r = float(np.std(r_arr))
+            denom = max(std_r, 1e-6)
+            a_grpo = (r_arr - mean_r) / denom
+            for (gi, g_rows), a_k in zip(branch_rows, a_grpo.tolist()):
+                t_max_g = max(int(game_max_turn_np[gi]), int(turn_np[g_rows].max()))
+                dt = np.maximum(0, t_max_g - turn_np[g_rows])
+                grpo_step = float(a_k) * np.power(gw, dt, dtype=np.float64)
+                out[g_rows] = (w_g * grpo_step + w_v * out[g_rows].astype(np.float64)).astype(np.float32)
+            fg_applied = True
+        if fg_applied:
+            n_groups_applied += 1
+    return out, n_groups_applied
 
 
 _HANDICAP_STRENGTH_KNOTS: Dict[str, Tuple[float, float, float]] = {
@@ -1394,6 +1485,7 @@ def parse_coev_episode_tar_bytes(
     major_gamma_shape: float = 0.992,
     compute_aux: bool = True,
     parse_econ: bool = True,
+    v_true_adjudicator_path: Optional[str] = None,
 ) -> Optional[ParsedCoEvEpisode]:
     """Worker-process parser (runs in ProcessPoolExecutor(spawn), zero GIL contention, in-memory BytesIO)."""
     wanted = {
@@ -1456,6 +1548,8 @@ def parse_coev_episode_tar_bytes(
     start_era = str(spec.get("start_era") or spec.get("era") or "")
     num_civs = int(spec.get("players") or spec.get("num_civs") or 6)
     sharp_opp_arch = str(spec.get("sharp_opp_archetype")) if spec.get("sharp_opp_archetype") else None
+    fork_group_id = str(spec["fork_group_id"]) if spec.get("fork_group_id") else None
+    fork_k = int(spec.get("fork_k") or 0)
 
     major_spec = spec.get("major_policy") or {}
     major_opp_spec = spec.get("major_opp_policy") or {}
@@ -1505,16 +1599,27 @@ def parse_coev_episode_tar_bytes(
             outcomes = parse_game_outcomes_v2(summary_bytes, wars_csv=wars_bytes, events_csv=events_bytes)
             _eff_rw_fn = getattr(ds_mod, "compute_effective_terminal_r_win", None)
             if callable(_eff_rw_fn):
-                eff_term_r_win = _eff_rw_fn(outcomes, is_asymmetric=(bucket in ("hard_scenario", "boss_raid")))
+                eff_term_r_win = _eff_rw_fn(
+                    outcomes,
+                    is_asymmetric=(bucket in ("hard_scenario", "boss_raid")),
+                    v_true_weights=v_true_adjudicator_path,
+                    summary_csv=summary_bytes,
+                    wars_csv=wars_bytes,
+                    events_csv=events_bytes,
+                )
             else:
                 eff_term_r_win = outcomes.terminal_r_win
             player_r_win = {int(k): float(v) for k, v in eff_term_r_win.items()}
             cities_captured = {int(k): int(v) for k, v in outcomes.cities_captured.items()}
             cities_lost = {int(k): int(v) for k, v in outcomes.cities_lost.items()}
             winner_player = int(outcomes.winner_player)
-            if outcomes.winner_player >= 0:
+            if v_true_adjudicator_path is not None and (not outcomes.true_victory) and eff_term_r_win:
+                alive_ps = [p for p in outcomes.players if outcomes.alive_at_end.get(p, True)]
+                if alive_ps:
+                    winner_player = int(max(alive_ps, key=lambda p: eff_term_r_win.get(p, -1e9)))
+            if winner_player >= 0:
                 if major_mask > 0:
-                    nn_won = bool((major_mask >> int(outcomes.winner_player)) & 1)
+                    nn_won = bool((major_mask >> int(winner_player)) & 1)
                 else:
                     nn_won = True
         except Exception:
@@ -1530,6 +1635,10 @@ def parse_coev_episode_tar_bytes(
                 gamma_win=major_gamma,
                 gamma_shape=major_gamma_shape,
                 is_asymmetric=(bucket in ("hard_scenario", "boss_raid")),
+                v_true_weights=v_true_adjudicator_path,
+                summary_csv=summary_bytes,
+                wars_csv=wars_bytes,
+                events_csv=events_bytes,
             )
             term_r_win = np.array(
                 [float(eff_term_r_win.get(int(pid), 0.0)) for pid in traj.player_id],
@@ -1569,6 +1678,8 @@ def parse_coev_episode_tar_bytes(
                 aux_next_delta_mask=aux_d_m,
                 scenario_ctx=scen_ctx,
                 policy_version=major_ver,
+                fork_group_id=fork_group_id,
+                fork_k=fork_k,
             )
 
     # 2. City-State trajectory stream (derive true survival from summary.csv / events.csv in RAM)
@@ -1763,6 +1874,8 @@ def parse_coev_episode_tar_bytes(
         num_civs=num_civs,
         sharp_opp_archetype=sharp_opp_arch,
         winner_player=winner_player,
+        fork_group_id=fork_group_id,
+        fork_k=fork_k,
     )
 
 
@@ -2011,7 +2124,12 @@ class ImmutableLeaguePool:
                 g = int(round(float(rec["games"])))
                 total_g += g
                 if g >= min_entry_games:
-                    wrs.append(float(rec["w_ema"]))
+                    bt_d = float(rec.get("bt_delta", 0.0))
+                    if abs(bt_d) > 1e-6:
+                        eff_wr = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, bt_d))))
+                    else:
+                        eff_wr = float(rec["w_ema"])
+                    wrs.append(eff_wr)
             if total_g < min_total_games or not wrs:
                 return None, total_g
             return min(wrs), total_g
@@ -2232,6 +2350,59 @@ class _CoEvRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/status":
             self._send_json(HTTPStatus.OK, learner.get_status())
+            return
+
+        if path == "/adjudicator":
+            adj_bytes = learner.v_true_adjudicator_bytes
+            adj_sha = learner.v_true_adjudicator_sha256
+            if adj_bytes is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "No V_true adjudicator configured"})
+                return
+            inm = self.headers.get("If-None-Match", "").strip().strip('"')
+            if inm and adj_sha and inm == adj_sha:
+                self.send_response(HTTPStatus.NOT_MODIFIED)
+                self.send_header("ETag", f'"{adj_sha}"')
+                self.send_header("X-Adjudicator-Sha256", adj_sha)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(adj_bytes)))
+            self.send_header("ETag", f'"{adj_sha}"')
+            self.send_header("X-Adjudicator-Sha256", adj_sha)
+            self.send_header("Cache-Control", "public, immutable, max-age=31536000")
+            self.end_headers()
+            self.wfile.write(adj_bytes)
+            return
+
+        if path.startswith("/save_snap/"):
+            root_id = path[len("/save_snap/") :].strip("/")
+            if not root_id or "/" in root_id:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Expected /save_snap/<root_id>"})
+                return
+            snap_res = learner.get_save_snap_bytes(root_id)
+            if snap_res is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown save snapshot: {root_id}"})
+                return
+            snap_data, snap_sha = snap_res
+            inm = self.headers.get("If-None-Match", "").strip().strip('"')
+            if inm and snap_sha and inm == snap_sha:
+                self.send_response(HTTPStatus.NOT_MODIFIED)
+                self.send_header("ETag", f'"{snap_sha}"')
+                self.send_header("X-Save-Sha256", snap_sha)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(snap_data)))
+            if snap_sha:
+                self.send_header("ETag", f'"{snap_sha}"')
+                self.send_header("X-Save-Sha256", snap_sha)
+            self.send_header("Cache-Control", "public, immutable, max-age=31536000")
+            self.end_headers()
+            self.wfile.write(snap_data)
             return
 
         if path.startswith("/weights/"):
@@ -2863,6 +3034,18 @@ def _parse_and_collate_tactical_worker(
         has_win = bool(player_r_win)
         for rec in st_records:
             local_battle = compute_tactical_reward(rec)
+            if int(rec.hook_id) == TH3_POSITION_RERANK and rec.cands.shape[0] > 0:
+                c_pos = rec.cands[min(int(rec.chosen_idx), int(rec.cands.shape[0]) - 1)]
+                pos_bonus = (
+                    0.35 * float(c_pos[TACT_CAND_IDX["terrain_def_norm"]])
+                    + 0.25 * float(c_pos[TACT_CAND_IDX["flank_friendly_adj"]])
+                    + 0.30 * max(
+                        0.0,
+                        float(rec.s[TACT_CTX_IDX["cur_plot_danger_norm"]])
+                        - float(c_pos[TACT_CAND_IDX["next_turn_danger_norm"]]),
+                    )
+                )
+                local_battle = float(np.clip(local_battle + pos_bonus, -6.0, 6.0))
             if has_win:
                 pid = int(rec.player_id)
                 r_win_p = float(player_r_win.get(pid, 0.0))
@@ -2903,7 +3086,7 @@ def _parse_and_collate_tactical_worker(
         c_arr[i, :k] = r.cands[:k]
         base_arr[i, :k] = r.base_scores[:k]
         mask_arr[i, :k] = True
-        hook_arr[i] = r.hook_id
+        hook_arr[i] = max(0, min(TACT_NUM_HOOKS - 1, int(r.hook_id)))
         act_arr[i] = min(r.chosen_idx, k - 1)
         old_lp_arr[i] = r.log_prob
         temp_arr[i] = max(1e-3, r.temp)
@@ -3809,7 +3992,47 @@ class CoEvLearnerServer:
             "r3_baseline": 0,
             "hard_scenario": 0,
             "boss_raid": 0,
+            "save_fork_grpo": 0,
         }
+
+        # Wave 9C: Promoted V_true Terminal Value Adjudicator (--v-true-adjudicator)
+        self.v_true_adjudicator_path: Optional[Path] = None
+        self.v_true_adjudicator_bytes: Optional[bytes] = None
+        self.v_true_adjudicator_sha256: str = ""
+        self.v_true_adjudicator_weights: Optional[AdjudicatorWeightsNP] = None
+        raw_adj_path = str(getattr(args, "v_true_adjudicator", "") or "").strip()
+        if raw_adj_path:
+            adj_p = Path(raw_adj_path)
+            if not adj_p.exists() or not adj_p.is_file():
+                raise FileNotFoundError(f"--v-true-adjudicator file not found: {adj_p}")
+            adj_w = load_adjudicator_npz(adj_p)
+            if not bool(getattr(adj_w, "promoted", False)):
+                raise ValueError(
+                    f"Refusing to load unpromoted --v-true-adjudicator {adj_p}: "
+                    f"weights.promoted={adj_w.promoted!r} (must beat VTS on held-out Brier & AUC)"
+                )
+            adj_raw = adj_p.read_bytes()
+            self.v_true_adjudicator_path = adj_p.resolve()
+            self.v_true_adjudicator_bytes = adj_raw
+            self.v_true_adjudicator_sha256 = _sha256_bytes(adj_raw)
+            self.v_true_adjudicator_weights = adj_w
+            _log(
+                f"[adjudicator] loaded promoted V_true {adj_p.name} "
+                f"(type={adj_w.model_type}, params={adj_w.param_count()}, sha={self.v_true_adjudicator_sha256[:12]})"
+            )
+
+        # Wave 9C: Paired-Seed Save-Fork GRPO (--save-fork-prob, --save-pool-manifest, --fork-k, --fork-horizon-turns)
+        self.save_fork_prob = max(0.0, min(1.0, float(getattr(args, "save_fork_prob", 0.0))))
+        self.save_pool_manifest = str(getattr(args, "save_pool_manifest", "") or "").strip()
+        self.fork_k = max(2, int(getattr(args, "fork_k", 4)))
+        self.fork_horizon_turns = max(10, int(getattr(args, "fork_horizon_turns", 80)))
+        self.fork_group_timeout_s = max(1.0, float(getattr(args, "fork_group_timeout_s", 90.0)))
+        self._save_pool: List[Dict[str, Any]] = []
+        self._save_pool_by_id: Dict[str, Tuple[Path, str]] = {}
+        self._pending_fork_groups: Deque[Dict[str, Any]] = collections.deque()
+        self._fork_group_buffer: Dict[str, Dict[str, Any]] = {}
+        if self.save_pool_manifest:
+            self._load_save_pool_manifest(self.save_pool_manifest)
 
         torch.manual_seed(int(args.seed))
 
@@ -3910,7 +4133,7 @@ class CoEvLearnerServer:
                 self.tact_model,
                 args.init_tactical_weights,
                 self.minor_device,
-                lambda m, p: m.unpack_actor_weights(TacticalMicroNet.load_cvnn(p).pack_actor_weights()),
+                lambda m, p: load_tactical_cvnn(p, model=m),
             )
         if args.init_diplo_weights and Path(args.init_diplo_weights).exists():
             _load_pt_or_cvnn(
@@ -4877,6 +5100,116 @@ class CoEvLearnerServer:
             return None
         return pool.get_bytes(latest.policy_id)
 
+    def _load_save_pool_manifest(self, manifest_path: str) -> None:
+        """Load RootSaveRecord entries from `--save-pool-manifest` JSON (compatible with save_fork_curriculum.py)."""
+        mp = Path(manifest_path)
+        if not mp.exists() or not mp.is_file():
+            raise FileNotFoundError(f"--save-pool-manifest not found: {mp}")
+        raw_obj = json.loads(mp.read_text(encoding="utf-8"))
+        if isinstance(raw_obj, list):
+            items = raw_obj
+        elif isinstance(raw_obj, dict):
+            items = raw_obj.get("roots") or raw_obj.get("saves") or raw_obj.get("records") or []
+        else:
+            raise ValueError(f"Unsupported save-pool manifest JSON root type: {type(raw_obj)!r}")
+
+        loaded: List[Dict[str, Any]] = []
+        by_id: Dict[str, Tuple[Path, str]] = {}
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                continue
+            bucket_v = str(item.get("bucket") or "prewar")
+            if bucket_v == "eliminated":
+                continue
+            snap_raw = str(item.get("snapshot_path") or item.get("load_save") or item.get("path") or "").strip()
+            if not snap_raw:
+                continue
+            snap_p = Path(snap_raw)
+            if not snap_p.is_absolute() and not snap_p.exists():
+                cand_rel = mp.parent / snap_p
+                if cand_rel.exists():
+                    snap_p = cand_rel.resolve()
+            root_id = str(item.get("root_id") or item.get("id") or snap_p.stem or f"root_{idx}")
+            save_turn = int(
+                item["save_turn"]
+                if item.get("save_turn") is not None
+                else item.get("turn", 60)
+            )
+            map_script = str(item.get("map_script") or item.get("map") or self.maps[0])
+            seed_v = int(item.get("seed", 1))
+            rec = RootSaveRecord(
+                root_id=root_id,
+                snapshot_path=str(snap_p),
+                turn=save_turn,
+                map_script=map_script,
+                seed=seed_v,
+                bucket=bucket_v,
+                nn_cities=int(item.get("nn_cities", 1)),
+                nn_military=int(item.get("nn_military", 0)),
+                max_opp_military=int(item.get("max_opp_military", 0)),
+                active_wars=int(item.get("active_wars", 0)),
+            )
+            sha = _sha256_bytes(snap_p.read_bytes()) if (snap_p.exists() and snap_p.is_file()) else ""
+            by_id[root_id] = (snap_p, sha)
+            entry_dict: Dict[str, Any] = {
+                "record": rec,
+                "root_id": root_id,
+                "snapshot_path": str(snap_p),
+                "save_turn": save_turn,
+                "map_script": map_script,
+                "seed": seed_v,
+                "bucket": bucket_v,
+                "sha256": sha,
+            }
+            for opt_k in ("handicap", "opponent_handicap", "handicap_pct", "opponent_handicap_pct", "players", "num_civs", "size", "speed", "nn_mask", "major_mask"):
+                if item.get(opt_k) is not None:
+                    entry_dict[opt_k] = item[opt_k]
+            loaded.append(entry_dict)
+
+        self._save_pool = loaded
+        self._save_pool_by_id = by_id
+        _log(f"[save-fork] loaded {len(loaded)} root saves from {mp.name} (fork_k={self.fork_k}, prob={self.save_fork_prob:.2f}, horizon={self.fork_horizon_turns}t)")
+
+    def get_save_snap_bytes(self, root_id: str) -> Optional[Tuple[bytes, str]]:
+        """Serve raw `.civ5snap` bytes for `GET /save_snap/<root_id>` so remote actor VMs cache snapshots once."""
+        rec = self._save_pool_by_id.get(root_id)
+        if rec is None:
+            return None
+        snap_p, sha = rec
+        if not snap_p.exists() or not snap_p.is_file():
+            return None
+        data = snap_p.read_bytes()
+        if not sha:
+            sha = _sha256_bytes(data)
+            self._save_pool_by_id[root_id] = (snap_p, sha)
+        return data, sha
+
+    def _flush_timed_out_fork_groups_locked(self, now: float) -> int:
+        """Flush any partial fork groups older than `fork_group_timeout_s` (must hold `self._major_cond`)."""
+        if not self._fork_group_buffer:
+            return 0
+        expired = [
+            gid
+            for gid, entry in self._fork_group_buffer.items()
+            if (now - float(entry.get("first_at", now))) >= self.fork_group_timeout_s
+        ]
+        if not expired:
+            return 0
+        flushed_games = 0
+        for gid in expired:
+            entry = self._fork_group_buffer.pop(gid, None)
+            if not entry:
+                continue
+            games_list = entry.get("games") or []
+            for g in games_list:
+                self._major_ring.append(g)
+                self._major_fresh_queue.append(g)
+                flushed_games += 1
+        if flushed_games > 0:
+            self._major_fresh = len(self._major_fresh_queue)
+            self._major_cond.notify_all()
+        return flushed_games
+
     # -- Budget & Status ----------------------------------------------------
     def elapsed_wall_s(self) -> float:
         return float(self._prior_elapsed_wall_s + max(0.0, time.time() - self._start_time))
@@ -5051,18 +5384,168 @@ class CoEvLearnerServer:
                 "games": boss_games,
                 "wr": round(boss_wr, 4) if boss_wr is not None else None,
             },
+            "v_true_adjudicator": {
+                "enabled": self.v_true_adjudicator_bytes is not None,
+                "sha256": self.v_true_adjudicator_sha256,
+                "model_type": (
+                    self.v_true_adjudicator_weights.model_type
+                    if self.v_true_adjudicator_weights is not None
+                    else None
+                ),
+            },
+            "save_fork_grpo": {
+                "prob": round(self.save_fork_prob, 4),
+                "fork_k": int(self.fork_k),
+                "horizon_turns": int(self.fork_horizon_turns),
+                "save_pool_size": len(self._save_pool),
+                "pending_branches": len(self._pending_fork_groups),
+                "staged_groups": len(self._fork_group_buffer),
+            },
             "roles": rm,
             "ema_tau": self.ema_tau,
             "ema_updates": dict(self._ema_updates),
         }
 
     # -- Matchmaking: League Mix (+ Optional Wave 6 Boss Raid, Multi-Era & 250t) --
+    def _build_fork_group_specs_locked(self, root_entry: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Build K linked CRN save-fork match_specs sharing `fork_group_id`, `load_save`, `reseed=True`, `fork_k=K`."""
+        k_branches = max(2, int(self.fork_k))
+        fork_group_id = f"fg_{uuid.uuid4().hex[:12]}"
+        root_id = str(root_entry["root_id"])
+        snap_path = str(root_entry["snapshot_path"])
+        snap_sha = str(root_entry.get("sha256") or "")
+        save_turn = int(root_entry["save_turn"])
+        turns = min(280, save_turn + int(self.fork_horizon_turns))
+        map_script = str(root_entry.get("map_script") or self.maps[0])
+        num_civs = int(root_entry.get("players") or root_entry.get("num_civs") or self.args.num_civs)
+        size = str(root_entry.get("size") or self.args.size)
+        speed = str(root_entry.get("speed") or self.args.speed)
+        handicap = str(
+            root_entry.get("opponent_handicap") or root_entry.get("handicap") or "HANDICAP_PRINCE"
+        ).strip().upper()
+        if not handicap.startswith("HANDICAP_"):
+            handicap = f"HANDICAP_{handicap}"
+        handicap_pct = int(
+            root_entry["opponent_handicap_pct"]
+            if root_entry.get("opponent_handicap_pct") is not None
+            else root_entry.get("handicap_pct", 100)
+        )
+        raw_mask = root_entry.get("major_mask") if root_entry.get("major_mask") is not None else root_entry.get("nn_mask")
+        if raw_mask is not None:
+            major_mask = int(raw_mask, 0) if isinstance(raw_mask, str) else int(raw_mask)
+        elif handicap != "HANDICAP_PRINCE":
+            major_mask = 1
+        else:
+            major_mask = -1
+
+        major_latest = self.pools["major"].get_latest()
+        cs_latest = self.pools["citystate"].get_latest()
+        barb_latest = self.pools["barbarian"].get_latest()
+        tact_entry = self.pools["tactical"].get_latest() if self.enable_all5 else None
+        diplo_entry = self.pools["diplo"].get_latest() if self.enable_all5 else None
+        civics_entry = self.pools["civics"].get_latest() if self.enable_civics else None
+        econ_entry = self.pools["econ"].get_latest() if self.enable_econ else None
+        match_temp = min(float(self.args.actor_temp), 0.35)
+
+        used_seeds: set = set()
+        specs: List[Dict[str, Any]] = []
+        for b_idx in range(k_branches):
+            seed_b = self._match_rng.randint(1, 2_000_000_000)
+            while seed_b in used_seeds:
+                seed_b = (seed_b % 2_000_000_000) + 1
+            used_seeds.add(seed_b)
+            spec_b: Dict[str, Any] = {
+                "match_id": f"{fork_group_id}_b{b_idx}_{uuid.uuid4().hex[:6]}",
+                "bucket": "save_fork_grpo",
+                "fork_group_id": fork_group_id,
+                "fork_k": k_branches,
+                "fork_branch_idx": b_idx,
+                "root_id": root_id,
+                "load_save": snap_path,
+                "save_snap_url": f"/save_snap/{root_id}",
+                "save_snap_sha256": snap_sha,
+                "save_turn": save_turn,
+                "reseed": True,
+                "seed": seed_b,
+                "turns": turns,
+                "map": map_script,
+                "size": size,
+                "speed": speed,
+                "handicap": handicap,
+                "handicap_pct": handicap_pct,
+                "num_civs": num_civs,
+                "sharp_opp_z": False,
+                "temp": match_temp,
+                "minor_temp": float(self.args.minor_temp),
+                "major_policy": major_latest.to_spec_dict(mode="sample", mask=major_mask),
+                "major_opp_policy": None,
+                "cs_policy": cs_latest.to_spec_dict(mode="sample", mask=-1),
+                "barb_policy": barb_latest.to_spec_dict(mode="sample", mask=-1),
+                "tact_policy": tact_entry.to_spec_dict(mode="sample", mask=major_mask) if tact_entry is not None else None,
+                "diplo_policy": diplo_entry.to_spec_dict(mode="sample", mask=major_mask) if diplo_entry is not None else None,
+                "civics_policy": civics_entry.to_spec_dict(mode="sample", mask=major_mask) if civics_entry is not None else None,
+                "econ_policy": (
+                    dict(
+                        econ_entry.to_spec_dict(mode="sample", mask=major_mask),
+                        url=f"/weights/econ/{econ_entry.policy_id}",
+                    )
+                    if econ_entry is not None
+                    else None
+                ),
+                "tact_temp": float(self.args.tact_temp),
+                "diplo_temp": float(self.args.diplo_temp),
+                "civics_temp": float(getattr(self.args, "civics_temp", 0.50)),
+                "econ_temp": float(getattr(self.args, "econ_temp", 0.50)),
+                "freeze_minors": bool(getattr(self.args, "freeze_minors", False)),
+                "freeze_cs_barb": bool(getattr(self.args, "freeze_cs_barb", False)),
+                "major_gamma": float(self.gamma_win),
+                "major_gamma_shape": float(self.gamma_shape),
+                "minor_gamma": float(self.args.minor_gamma),
+                "compute_aux": bool(self.arch == "v3" and self.aux_coef > 0.0),
+                "done": False,
+            }
+            if econ_entry is not None:
+                spec_b["econ_id"] = econ_entry.policy_id
+                spec_b["econ_weights"] = f"/weights/econ/{econ_entry.policy_id}"
+            if handicap != "HANDICAP_PRINCE":
+                spec_b["opponent_handicap"] = handicap
+                spec_b["opponent_handicap_pct"] = handicap_pct
+            if root_entry.get("players") is not None:
+                spec_b["players"] = int(root_entry["players"])
+            if self.v_true_adjudicator_bytes is not None:
+                spec_b["v_true_adjudicator"] = {
+                    "url": "/adjudicator",
+                    "sha256": self.v_true_adjudicator_sha256,
+                }
+            specs.append(spec_b)
+        return specs
+
     def sample_match_spec(self) -> Dict[str, Any]:
         p_latest, p_hist, p_base, p_hard, p_boss = self.mix_probs
         turns = self.current_turns()
         num_civs = int(self.args.num_civs)
 
         with self._match_lock:
+            # Wave 9C: Dispense queued CRN save-fork group branches first so all K branches share one root & policy!
+            if self._pending_fork_groups:
+                spec_fg = self._pending_fork_groups.popleft()
+                self._match_counts["save_fork_grpo"] = self._match_counts.get("save_fork_grpo", 0) + 1
+                return spec_fg
+            if self.save_fork_prob > 0.0 and self._save_pool:
+                p_sf = self.save_fork_prob
+                q_trig = (
+                    1.0
+                    if p_sf >= 1.0
+                    else (p_sf / max(float(self.fork_k) * (1.0 - p_sf) + p_sf, 1e-9))
+                )
+                if self._match_rng.random() < q_trig:
+                    root_entry = self._match_rng.choice(self._save_pool)
+                    group_specs = self._build_fork_group_specs_locked(root_entry)
+                    for extra_spec in group_specs[1:]:
+                        self._pending_fork_groups.append(extra_spec)
+                    self._match_counts["save_fork_grpo"] = self._match_counts.get("save_fork_grpo", 0) + 1
+                    return group_specs[0]
+
             u = self._match_rng.random()
             if u < p_latest:
                 bucket = "latest_coev"
@@ -5251,6 +5734,11 @@ class CoEvLearnerServer:
             spec_out["players"] = players
         if minors is not None:
             spec_out["minors"] = minors
+        if self.v_true_adjudicator_bytes is not None:
+            spec_out["v_true_adjudicator"] = {
+                "url": "/adjudicator",
+                "sha256": self.v_true_adjudicator_sha256,
+            }
         return spec_out
 
     # -- Episode Ingestion + Fast HTTP Backpressure + PPO Policy-Lag --------
@@ -5300,6 +5788,7 @@ class CoEvLearnerServer:
         parse_civics = not freeze_minors and self.enable_civics
         parse_econ = not freeze_minors and self.enable_econ
         compute_aux = (self.arch == "v3" and self.aux_coef > 0.0)
+        v_true_adj_str = str(self.v_true_adjudicator_path) if self.v_true_adjudicator_path is not None else None
         fut = self._parse_pool.submit(
             parse_coev_episode_tar_bytes,
             raw_bytes,
@@ -5311,6 +5800,7 @@ class CoEvLearnerServer:
             float(self.gamma_shape),
             compute_aux,
             parse_econ,
+            v_true_adj_str,
         )
         fut.add_done_callback(self._on_parse_done)
         return True, {
@@ -5531,9 +6021,32 @@ class CoEvLearnerServer:
             lag_m = cur_m - ep.major_policy_version
             major_fresh_cap = self.major_fresh_cap()
             shed_major = False
+            fg_id = getattr(ep.major_game, "fork_group_id", None) or getattr(ep, "fork_group_id", None)
+            fg_k = int(getattr(ep.major_game, "fork_k", 0) or getattr(ep, "fork_k", 0) or self.fork_k)
+            now_fg = time.time()
             with self._major_cond:
                 if ep.major_policy_version >= 0 and lag_m <= self.max_policy_lag:
-                    if len(self._major_fresh_queue) >= major_fresh_cap:
+                    if fg_id:
+                        gid_s = str(fg_id)
+                        target_k = max(2, fg_k)
+                        ep.major_game.fork_group_id = gid_s
+                        ep.major_game.fork_k = target_k
+                        st = self._fork_group_buffer.get(gid_s)
+                        if st is None:
+                            st = {"games": [], "fork_k": target_k, "first_at": now_fg}
+                            self._fork_group_buffer[gid_s] = st
+                        st["games"].append(ep.major_game)
+                        if len(st["games"]) >= int(st["fork_k"]):
+                            ready_games = self._fork_group_buffer.pop(gid_s)["games"]
+                            if len(self._major_fresh_queue) >= major_fresh_cap + target_k:
+                                shed_major = True
+                            else:
+                                for rg in ready_games:
+                                    self._major_ring.append(rg)
+                                    self._major_fresh_queue.append(rg)
+                                self._major_fresh = len(self._major_fresh_queue)
+                                self._major_cond.notify_all()
+                    elif len(self._major_fresh_queue) >= major_fresh_cap:
                         shed_major = True
                     else:
                         self._major_ring.append(ep.major_game)
@@ -5542,6 +6055,7 @@ class CoEvLearnerServer:
                         self._major_cond.notify_all()
                 else:
                     self._major_dropped_lag += 1
+                self._flush_timed_out_fork_groups_locked(now_fg)
             if shed_major:
                 with self._global_lock:
                     self._dropped_backpressure += 1
@@ -5746,21 +6260,37 @@ class CoEvLearnerServer:
             total = 0
             keep_g_mask = np.zeros(n_games, dtype=bool)
             any_kept = False
-            hard_gis = [
-                gi for gi in range(n_games - 1, -1, -1)
-                if getattr(games[gi], "bucket", "latest_coev") == "hard_scenario"
-            ]
-            other_gis = [
-                gi for gi in range(n_games - 1, -1, -1)
-                if getattr(games[gi], "bucket", "latest_coev") != "hard_scenario"
-            ]
-            for gi in hard_gis + other_gis:
-                cnt = int(g_counts[gi])
+            # Group save_fork_grpo branches atomically so a K-branch CRN group is never split by max_steps!
+            fg_members: Dict[str, List[int]] = {}
+            for gi in range(n_games):
+                gid_i = getattr(games[gi], "fork_group_id", None)
+                if gid_i:
+                    fg_members.setdefault(str(gid_i), []).append(gi)
+            visited_gi: set = set()
+            hard_units: List[List[int]] = []
+            other_units: List[List[int]] = []
+            for gi in range(n_games - 1, -1, -1):
+                if gi in visited_gi:
+                    continue
+                gid_i = getattr(games[gi], "fork_group_id", None)
+                if gid_i and str(gid_i) in fg_members:
+                    unit = fg_members[str(gid_i)]
+                    visited_gi.update(unit)
+                    hard_units.append(unit)
+                else:
+                    visited_gi.add(gi)
+                    if getattr(games[gi], "bucket", "latest_coev") == "hard_scenario":
+                        hard_units.append([gi])
+                    else:
+                        other_units.append([gi])
+            for unit in hard_units + other_units:
+                cnt = sum(int(g_counts[u_gi]) for u_gi in unit)
                 if cnt == 0:
                     continue
                 if any_kept and total + cnt > max_steps:
                     continue
-                keep_g_mask[gi] = True
+                for u_gi in unit:
+                    keep_g_mask[u_gi] = True
                 any_kept = True
                 total += cnt
             keep_idx = keep_idx[keep_g_mask[g_cur]]
@@ -5848,6 +6378,25 @@ class CoEvLearnerServer:
                 for gi, sl in kept_slices
             ]
         ) if kept_slices else np.zeros(0, dtype=bool)
+        is_save_fork_np = (bucket_id_np == _BUCKET_TO_ID["save_fork_grpo"]) if n_kept > 0 else np.zeros(0, dtype=bool)
+        fg_id_to_idx: Dict[str, int] = {}
+        game_fg_idx: List[int] = []
+        game_max_turn_np = np.array([int(getattr(g, "max_turn", 0) or 0) for g in games], dtype=np.int64)
+        for g in games:
+            gid_g = getattr(g, "fork_group_id", None)
+            if gid_g:
+                gid_s = str(gid_g)
+                if gid_s not in fg_id_to_idx:
+                    fg_id_to_idx[gid_s] = len(fg_id_to_idx)
+                game_fg_idx.append(fg_id_to_idx[gid_s])
+            else:
+                game_fg_idx.append(-1)
+        fork_group_idx_np = np.concatenate(
+            [
+                np.full(sl.shape[0], game_fg_idx[gi], dtype=np.int64)
+                for gi, sl in kept_slices
+            ]
+        ) if kept_slices else np.zeros(0, dtype=np.int64)
         if n_kept > 0:
             gpt_key_kept = (game_idx_np << 24) | ((pid_np & 0xFF) << 16) | (turn_np & 0xFFFF)
             _, inv_gpt, gpt_counts = np.unique(gpt_key_kept, return_inverse=True, return_counts=True)
@@ -5969,6 +6518,12 @@ class CoEvLearnerServer:
             "w_aux": _to_dev_pinned(torch.from_numpy(w_aux_np), dev),
             "is_asym": _to_dev_pinned(torch.from_numpy(is_asym_np), dev),
             "is_asym_np": is_asym_np,
+            "is_save_fork": _to_dev_pinned(torch.from_numpy(is_save_fork_np), dev),
+            "is_save_fork_np": is_save_fork_np,
+            "fork_group_idx_np": fork_group_idx_np,
+            "game_idx_np": game_idx_np,
+            "pid_np": pid_np,
+            "game_max_turn_np": game_max_turn_np,
             "chosen_idx": _to_dev_pinned(torch.from_numpy(chosen_np), dev),
             "temp": _to_dev_pinned(torch.from_numpy(temp_np), dev),
             "behav_log_prob": _to_dev_pinned(torch.from_numpy(behav_lp_np), dev),
@@ -6308,6 +6863,22 @@ class CoEvLearnerServer:
                 clip_rho=clip_rho, return_rho_pg=True,
             )
 
+            # Wave 9C Paired-Seed Save-Fork GRPO: zero-variance CRN advantage blend on complete (>=2 branch) fork groups
+            fork_group_idx_np = data.get("fork_group_idx_np")
+            if fork_group_idx_np is not None and np.any(fork_group_idx_np >= 0):
+                adv_w_np, _n_grpo_groups = apply_save_fork_grpo_blend(
+                    adv_w_np=adv_w_np,
+                    game_idx_np=data["game_idx_np"],
+                    pid_np=data["pid_np"],
+                    turn_np=turn_np,
+                    term_r_win_np=data["term_r_win_np"],
+                    fork_group_idx_np=fork_group_idx_np,
+                    game_max_turn_np=data["game_max_turn_np"],
+                    gamma_win=self.gamma_win,
+                    grpo_weight=0.70,
+                    anchor_only_np=data["anchor_only_np"],
+                )
+
             # Single stacked H2D transfer for all 6 V-trace/UPGO/rho_pg arrays
             vtrace_out_t = _to_dev(
                 torch.from_numpy(np.stack([adv_w_np, adv_s_np, td_vw_np, td_vs_np, upgo_adv_np, rho_pg_np], axis=0)),
@@ -6373,20 +6944,22 @@ class CoEvLearnerServer:
                         gate_np[b_mask_np] = (1.0 / (1.0 + np.exp(-xb))).astype(np.float32)
             gate = _to_dev_pinned(torch.from_numpy(gate_np), dev)
             gated_shp = torch.where(adv_shp_n >= 0.0, gate * adv_shp_n, torch.clamp(gate, min=0.25) * adv_shp_n)
-            # Wave 8: Per-Row alpha = 0.0 on hard_scenario & boss_raid rows (never bribe style against cheating AIs!)
+            # Wave 8/9C: Per-Row alpha = 0.0 on hard_scenario, boss_raid & save_fork_grpo rows
+            is_save_fork_act = data["is_save_fork"][active_idx]
+            is_no_alpha_act = is_asym_act | is_save_fork_act
             alpha_row_act = torch.where(
-                is_asym_act,
+                is_no_alpha_act,
                 torch.zeros(n_act, dtype=torch.float32, device=dev),
                 torch.full((n_act,), float(alpha), dtype=torch.float32, device=dev),
             )
             # Apply MoDA max=-0.05 clamp AFTER per-(bucket, hook) standardization (zero Fair<->Hard leakage!)
-            # Skip redundant second standardization for is_asym rows where alpha == 0.
+            # Skip redundant second standardization for no-alpha rows where alpha == 0.
             adv_raw_act = adv_win_n + alpha_row_act * gated_shp
             adv_std_act = _standardize_per_bucket_and_hook(
                 adv_raw_act, hook_act, bucket_act, dev,
                 num_hooks=n_hooks_const, num_buckets=n_buckets_const, multi_bucket=has_multi_bucket,
             )
-            adv_std_act = torch.where(is_asym_act, adv_win_n, adv_std_act)
+            adv_std_act = torch.where(is_no_alpha_act, adv_win_n, adv_std_act)
             adv_norm_act = torch.where(adv_win_n < -0.25, torch.clamp(adv_std_act, max=-0.05), adv_std_act)
 
             adv_norm = torch.zeros(n, dtype=torch.float32, device=dev)
@@ -7191,14 +7764,21 @@ class CoEvLearnerServer:
             ring_snap: List[ParsedGame] = []
             with self._major_cond:
                 while not self._stop_event.is_set() and len(self._major_fresh_queue) < min_b:
+                    self._flush_timed_out_fork_groups_locked(time.time())
+                    if len(self._major_fresh_queue) >= min_b:
+                        break
                     self._major_cond.wait(timeout=0.25)
                 if self._stop_event.is_set():
                     break
                 if len(self._major_fresh_queue) >= min_b:
                     cur_ver = self.pools["major"].get_latest_version()
-                    # FIFO fresh pop (guaranteed-once) + lag-filter popped fresh_items + lag-filtered replay_ratio sample
+                    # FIFO fresh pop (guaranteed-once) + keep complete K-branch fork groups atomic!
                     fresh_take = min(min_b, len(self._major_fresh_queue))
                     raw_fresh = [self._major_fresh_queue.popleft() for _ in range(fresh_take)]
+                    if raw_fresh:
+                        tail_gid = getattr(raw_fresh[-1], "fork_group_id", None)
+                        while tail_gid and self._major_fresh_queue and getattr(self._major_fresh_queue[0], "fork_group_id", None) == tail_gid:
+                            raw_fresh.append(self._major_fresh_queue.popleft())
                     self._major_fresh = len(self._major_fresh_queue)
                     fresh_items = [
                         g for g in raw_fresh
@@ -7219,8 +7799,26 @@ class CoEvLearnerServer:
                         ]
                         replay_cap = max(0, max_games - len(fresh_items))
                         target_replay = int(round(self.replay_ratio * float(len(fresh_items))))
-                        replay_take = min(len(older_items), target_replay, replay_cap)
-                        replay_items = random.sample(older_items, replay_take) if replay_take > 0 else []
+                        replay_budget = min(len(older_items), target_replay, replay_cap)
+                        # Sample older items while keeping any fork_group_id siblings atomic
+                        older_units: List[List[Any]] = []
+                        older_fg_map: Dict[str, List[Any]] = {}
+                        for og in older_items:
+                            og_gid = getattr(og, "fork_group_id", None)
+                            if og_gid:
+                                older_fg_map.setdefault(str(og_gid), []).append(og)
+                            else:
+                                older_units.append([og])
+                        for fg_list in older_fg_map.values():
+                            if len(fg_list) >= 2:
+                                older_units.append(fg_list)
+                        random.shuffle(older_units)
+                        replay_items: List[Any] = []
+                        for unit in older_units:
+                            if len(replay_items) + len(unit) <= replay_budget:
+                                replay_items.extend(unit)
+                            if len(replay_items) >= replay_budget:
+                                break
                         batch = replay_items + fresh_items
             if batch:
                 try:
@@ -8336,6 +8934,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--asym-cvar-weight", type=float, default=0.25, help="CVaR_0.25 risk-aware baseline blend weight on hard_scenario/boss_raid rows (default 0.25)")
     ap.add_argument("--league-snapshot-every", type=int, default=8, help="Promote a new major checkpoint into the active PFSP roster every N updates (default 8)")
     ap.add_argument("--league-max-active", type=int, default=16, help="Max non-pinned active PFSP opponents before pruning easiest entries (default 16)")
+    ap.add_argument("--v-true-adjudicator", default="", help="Path to promoted V_true adjudicator .npz for zero-torch terminal win-probability rewards (must have promoted==True)")
+    ap.add_argument("--save-fork-prob", type=float, default=0.0, help="Target share of paired-seed save-fork GRPO episodes (default 0.0)")
+    ap.add_argument("--save-pool-manifest", default="", help="Path to JSON manifest of RootSaveRecord entries for save-fork GRPO")
+    ap.add_argument("--fork-k", type=int, default=4, help="Number of CRN counterfactual branches per save-fork group (default 4)")
+    ap.add_argument("--fork-horizon-turns", type=int, default=80, help="Additional turns played past root save_turn, capped at 280 (default 80)")
 
     # Buffer, lag & workers
     ap.add_argument("--max-policy-lag", type=int, default=12)

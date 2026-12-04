@@ -1102,12 +1102,43 @@ def _soft_clamp_alive_asym(vts_raw: float) -> float:
     return x
 
 
+_V_TRUE_ADJUDICATOR_CACHE: Dict[str, Any] = {}
+
+
+def _resolve_v_true_weights(v_true_weights: Any) -> Any:
+    """Resolve an `AdjudicatorWeightsNP` or cached `.npz` path without importing PyTorch."""
+    if v_true_weights is None:
+        return None
+    if isinstance(v_true_weights, (str, Path)):
+        key = str(Path(v_true_weights).resolve())
+        cached = _V_TRUE_ADJUDICATOR_CACHE.get(key)
+        if cached is None:
+            from civ_ai.civ5.models.true_value_adjudicator import load_adjudicator_npz
+
+            cached = load_adjudicator_npz(key)
+            _V_TRUE_ADJUDICATOR_CACHE[key] = cached
+        return cached
+    return v_true_weights
+
+
 def compute_effective_terminal_r_win(
     outcomes: GameOutcomeTableV2,
     is_asymmetric: bool = False,
     use_vts_terminal: bool = True,
+    v_true_weights: Optional[Any] = None,
+    summary_csv: Optional[Any] = None,
+    wars_csv: Optional[Any] = None,
+    events_csv: Optional[Any] = None,
 ) -> Dict[int, float]:
     """Single-source-of-truth terminal `r_win` map shared by Major and all specialist brains.
+
+    When `v_true_weights` is provided on a turn-limit truncated game (`not outcomes.true_victory`)
+    with `summary_csv` available:
+      - Extracts `[N_civs, 84]` features via `extract_adjudicator_features(...)`, computes
+        pure-NumPy win probabilities via `predict_win_probs_np(...)`, and maps to terminal
+        rewards via `score_to_terminal_reward_np(..., is_asymmetric=is_asymmetric)` (<0.1 ms, zero Torch),
+        while preserving the strictly survival-monotone death penalty
+        `-1.20 + 0.15 * (t_death / max_turn)` for eliminated players on asymmetric games!
 
     When `is_asymmetric=True` (`hard_scenario`, `boss_raid`):
       - Eliminated civs (`not alive_at_end[pid]`) short-circuit BEFORE any other math to a
@@ -1119,6 +1150,41 @@ def compute_effective_terminal_r_win(
         plus `leader_bonus = +0.15` when `pid == vts_leader` (bounded inside `[-0.95, +1.35]`).
     """
     max_turn_denom = max(1, int(outcomes.max_turn))
+    if v_true_weights is not None and (not outcomes.true_victory) and summary_csv is not None and outcomes.players:
+        from civ_ai.civ5.models.true_value_adjudicator import (
+            extract_adjudicator_features,
+            predict_win_probs_np,
+            score_to_terminal_reward_np,
+        )
+
+        w_np = _resolve_v_true_weights(v_true_weights)
+        plist = list(outcomes.players)
+        feats = extract_adjudicator_features(
+            summary_rows=summary_csv,
+            wars_rows=wars_csv,
+            events_rows=events_csv,
+            target_turn=int(outcomes.max_turn),
+            players=plist,
+        )
+        alive_mask = np.array(
+            [
+                bool(outcomes.alive_at_end.get(p, True)) if outcomes.alive_at_end else bool(feats[i, 0] > 0.5)
+                for i, p in enumerate(plist)
+            ],
+            dtype=bool,
+        )
+        probs = predict_win_probs_np(w_np, feats, alive_mask=alive_mask)
+        rewards = score_to_terminal_reward_np(probs, alive_mask=alive_mask, is_asymmetric=is_asymmetric)
+        eff_vt: Dict[int, float] = {}
+        for i, pid in enumerate(plist):
+            if is_asymmetric and (not bool(alive_mask[i])):
+                t_death = max(0, min(max_turn_denom, int(outcomes.last_alive_turn.get(pid, 0))))
+                term_w = float(-1.20 + 0.15 * (float(t_death) / float(max_turn_denom)))
+            else:
+                term_w = float(rewards[i])
+            eff_vt[int(pid)] = term_w
+        return eff_vt
+
     eff: Dict[int, float] = {}
     for pid in outcomes.players:
         if outcomes.true_victory:
@@ -1159,6 +1225,10 @@ def compute_decomposed_returns_v2(
     gamma_shape: float = 0.992,
     use_vts_terminal: bool = True,
     is_asymmetric: bool = False,
+    v_true_weights: Optional[Any] = None,
+    summary_csv: Optional[Any] = None,
+    wars_csv: Optional[Any] = None,
+    events_csv: Optional[Any] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Compute per-step discounted (R_win, R_shape) for every decision in `traj`.
 
@@ -1439,6 +1509,10 @@ def compute_decomposed_returns_v2(
         outcomes,
         is_asymmetric=is_asymmetric,
         use_vts_terminal=use_vts_terminal,
+        v_true_weights=v_true_weights,
+        summary_csv=summary_csv,
+        wars_csv=wars_csv,
+        events_csv=events_csv,
     )
 
     for pid, p_idx in p_indices_map.items():

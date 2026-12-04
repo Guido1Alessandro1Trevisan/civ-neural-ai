@@ -292,6 +292,8 @@ class CoEvParsedGame:
     aux_next_delta_mask: Optional[np.ndarray] = None  # [N] float32
     scenario_ctx: Optional[np.ndarray] = None         # [4] float32
     policy_version: int = 0
+    fork_group_id: Optional[str] = None
+    fork_k: int = 0
 
 
 @dataclass
@@ -316,6 +318,8 @@ class ParsedCoEvEpisode:
     num_civs: int = 6
     sharp_opp_archetype: Optional[str] = None
     winner_player: int = -1
+    fork_group_id: Optional[str] = None
+    fork_k: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -859,6 +863,7 @@ def pack_episode_coev1(
     parse_tact_diplo: Optional[bool] = None,
     parse_civics: Optional[bool] = None,
     parse_econ: Optional[bool] = None,
+    v_true_weights: Optional[Any] = None,
 ) -> Optional[bytes]:
     """Actor-side pre-parser: reads `/dev/shm/ep_*` files and packs compact ragged `COEV1BIN` bytes."""
     gpath = Path(gdir)
@@ -904,6 +909,8 @@ def pack_episode_coev1(
     start_era = str(spec.get("start_era") or spec.get("era") or "")
     num_civs = int(spec.get("players") or spec.get("num_civs") or 6)
     sharp_opp_arch = str(spec.get("sharp_opp_archetype")) if spec.get("sharp_opp_archetype") else None
+    fork_group_id = str(spec["fork_group_id"]) if spec.get("fork_group_id") else None
+    fork_k = int(spec.get("fork_k") or 0)
 
     major_spec = spec.get("major_policy") or {}
     major_opp_spec = spec.get("major_opp_policy") or {}
@@ -948,14 +955,25 @@ def pack_episode_coev1(
     if summary_bytes:
         try:
             outcomes = parse_game_outcomes_v2(summary_bytes, wars_csv=wars_bytes, events_csv=events_bytes)
-            eff_r_win_map = compute_effective_terminal_r_win(outcomes, is_asymmetric=is_asym)
+            eff_r_win_map = compute_effective_terminal_r_win(
+                outcomes,
+                is_asymmetric=is_asym,
+                v_true_weights=v_true_weights,
+                summary_csv=summary_bytes,
+                wars_csv=wars_bytes,
+                events_csv=events_bytes,
+            )
             player_r_win = {int(k): float(v) for k, v in eff_r_win_map.items()}
             cities_captured = {int(k): int(v) for k, v in outcomes.cities_captured.items()}
             cities_lost = {int(k): int(v) for k, v in outcomes.cities_lost.items()}
             winner_player = int(outcomes.winner_player)
-            if outcomes.winner_player >= 0:
+            if v_true_weights is not None and (not outcomes.true_victory) and eff_r_win_map:
+                alive_ps = [p for p in outcomes.players if outcomes.alive_at_end.get(p, True)]
+                if alive_ps:
+                    winner_player = int(max(alive_ps, key=lambda p: eff_r_win_map.get(p, -1e9)))
+            if winner_player >= 0:
                 if major_mask > 0:
-                    nn_won = bool((major_mask >> int(outcomes.winner_player)) & 1)
+                    nn_won = bool((major_mask >> int(winner_player)) & 1)
                 else:
                     nn_won = True
         except Exception:
@@ -1015,6 +1033,10 @@ def pack_episode_coev1(
                 gamma_win=eff_major_gamma,
                 gamma_shape=eff_major_gamma_shape,
                 is_asymmetric=is_asym,
+                v_true_weights=v_true_weights,
+                summary_csv=summary_bytes,
+                wars_csv=wars_bytes,
+                events_csv=events_bytes,
             )
             term_r_win = np.array(
                 [
@@ -1233,6 +1255,8 @@ def pack_episode_coev1(
         "major_policy_version": major_ver,
         "major_opp_policy_id": major_opp_pid,
         "sharp_opp_archetype": sharp_opp_arch,
+        "fork_group_id": fork_group_id,
+        "fork_k": fork_k,
         "nn_won": nn_won,
         "winner_player": winner_player,
         "true_victory": true_victory,
@@ -1316,6 +1340,9 @@ def unpack_episode_coev1(
     sharp_opp_arch = manifest.get("sharp_opp_archetype")
     if sharp_opp_arch is not None:
         sharp_opp_arch = str(sharp_opp_arch)
+    fork_group_id_raw = manifest.get("fork_group_id")
+    fork_group_id: Optional[str] = str(fork_group_id_raw) if fork_group_id_raw else None
+    fork_k = int(manifest.get("fork_k") or 0)
     nn_won_raw = manifest.get("nn_won")
     nn_won: Optional[bool] = None if nn_won_raw is None else bool(nn_won_raw)
     winner_player = int(manifest.get("winner_player", -1))
@@ -1434,6 +1461,8 @@ def unpack_episode_coev1(
             aux_next_delta_mask=arrs["aux_next_delta_mask"] if has_aux else None,
             scenario_ctx=arrs["scenario_ctx"],
             policy_version=major_ver,
+            fork_group_id=fork_group_id,
+            fork_k=fork_k,
         )
 
     # 2. Minor streams (compact raw byte slices; zero Major buffer retention)
@@ -1575,4 +1604,6 @@ def unpack_episode_coev1(
         num_civs=num_civs,
         sharp_opp_archetype=sharp_opp_arch,
         winner_player=winner_player,
+        fork_group_id=fork_group_id,
+        fork_k=fork_k,
     )

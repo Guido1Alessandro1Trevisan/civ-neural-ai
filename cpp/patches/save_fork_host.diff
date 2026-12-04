@@ -20,6 +20,119 @@
 # Apply (after handicap_eval.diff + host_turn_clock_and_cache_fix.diff):
 #   (cd "$SIM_DIR" && git apply --ignore-whitespace save_fork_host.diff)
 
+diff --git a/host/fireworks.cpp b/host/fireworks.cpp
+index 266fa01..de25533 100644
+--- a/host/fireworks.cpp
++++ b/host/fireworks.cpp
+@@ -549,10 +549,106 @@ void headless::flush_logs() { log_manager().flush(); }
+ 
+ // ---------------------------------------------------------------- file system
+ namespace {
++class StdFile final : public FIFile {
++public:
++    ~StdFile() override { Close(); }
++    FileErr Open(const char* name, OpenMode mode = modeRead, dword = FFILE_FLAG_DEFAULT, uint = FFILE_DEFAULT_BUFFER_SIZE) override {
++        Close();
++        if (!name || name[0] == '\0') return FILE_BADNAME;
++        if (mode == modeRead) m_file = std::fopen(name, "rb");
++        else if (mode == modeWrite) m_file = std::fopen(name, "wb");
++        else if (mode == modeEdit) {
++            m_file = std::fopen(name, "r+b");
++            if (!m_file) m_file = std::fopen(name, "w+b");
++        } else {
++            return FILE_BADMODE;
++        }
++        if (!m_file) return FILE_NOTFOUND;
++        m_name = CvStringUtils::FromUTF8ToUTF16(std::string(name));
++        return FILE_OK;
++    }
++    FileErr Open(const wchar* name, OpenMode mode = modeRead, dword flags = FFILE_FLAG_DEFAULT, uint buf_size = FFILE_DEFAULT_BUFFER_SIZE) override {
++        if (!name || name[0] == L'\0') return FILE_BADNAME;
++        const FileErr err = Open(narrow(name).c_str(), mode, flags, buf_size);
++        if (err == FILE_OK) m_name = name;
++        return err;
++    }
++    FileErr Close() override {
++        if (m_file) {
++            std::fflush(m_file);
++            std::fclose(m_file);
++            m_file = nullptr;
++        }
++        return FILE_OK;
++    }
++    const wchar_t* GetFileName() override { return m_name.c_str(); }
++    byte* GetViewCaret() const override { return nullptr; }
++    byte* GetViewEnd() const override { return nullptr; }
++    byte* GetViewPtr() const override { return nullptr; }
++    uint GetLength() const override {
++        if (!m_file) return 0;
++        const long at = std::ftell(m_file);
++        if (at < 0) return 0;
++        std::fseek(m_file, 0, SEEK_END);
++        const long sz = std::ftell(m_file);
++        std::fseek(m_file, at, SEEK_SET);
++        return sz > 0 ? static_cast<uint>(sz) : 0;
++    }
++    void SetLength(uint) override {}
++    bool IsOpen() const override { return m_file != nullptr; }
++    bool IsMapped() const override { return false; }
++    uint Seek(long offset, SeekMode origin) override {
++        if (!m_file) return 0;
++        const int whence = (origin == end) ? SEEK_END : (origin == current ? SEEK_CUR : SEEK_SET);
++        std::fseek(m_file, offset, whence);
++        const long pos = std::ftell(m_file);
++        return pos > 0 ? static_cast<uint>(pos) : 0;
++    }
++    uint SeekToBegin() override { return Seek(0, begin); }
++    uint SeekToEnd() override { return Seek(0, end); }
++    uint GetPosition() override {
++        if (!m_file) return 0;
++        const long pos = std::ftell(m_file);
++        return pos > 0 ? static_cast<uint>(pos) : 0;
++    }
++    void Rewind() override { if (m_file) std::fseek(m_file, 0, SEEK_SET); }
++    bool IsEOF() override { return !m_file || std::feof(m_file) != 0; }
++    uint Read(void* data, uint size) override {
++        if (!m_file || !data || size == 0) return 0;
++        return static_cast<uint>(std::fread(data, 1, size, m_file));
++    }
++    uint Write(const void* data, uint size) override {
++        if (!m_file || !data || size == 0) return 0;
++        return static_cast<uint>(std::fwrite(data, 1, size, m_file));
++    }
++    uint Flush() override { return (m_file && std::fflush(m_file) == 0) ? 1u : 0u; }
++private:
++    FILE* m_file = nullptr;
++    std::wstring m_name;
++};
++
+ class FileSystem final : public FIFileSystem {
+ public:
+-    FIFile* Create(const char*, FIFile::OpenMode, dword, uint) override { return nullptr; }
+-    FIFile* Create(const wchar*, FIFile::OpenMode, dword, uint) override { return nullptr; }
++    FIFile* Create(const char* name, FIFile::OpenMode mode, dword flags, uint buf_size) override {
++        StdFile* f = new StdFile();
++        if (name && name[0] != '\0') {
++            if (f->Open(name, mode, flags, buf_size) != FILE_OK) {
++                delete f;
++                return nullptr;
++            }
++        }
++        return f;
++    }
++    FIFile* Create(const wchar* name, FIFile::OpenMode mode, dword flags, uint buf_size) override {
++        StdFile* f = new StdFile();
++        if (name && name[0] != L'\0') {
++            if (f->Open(name, mode, flags, buf_size) != FILE_OK) {
++                delete f;
++                return nullptr;
++            }
++        }
++        return f;
++    }
+     FileErr Delete(const char* name) override { return ::unlink(name) == 0 ? FILE_OK : FILE_NOTFOUND; }
+     FileErr Delete(const wchar* name) override { return Delete(narrow(name).c_str()); }
+     FileErr ReadAll(const char*, byte**, size_t*, dword) override { return FILE_NOTFOUND; }
 diff --git a/host/headless.h b/host/headless.h
 index 2afb0ef..7abe216 100644
 --- a/host/headless.h
@@ -123,7 +236,7 @@ index f03607a..7a990c2 100644
      CvPreGame::setClimate(static_cast<ClimateTypes>(info_id("CLIMATE_TEMPERATE", "climate")));
      CvPreGame::setSeaLevel(static_cast<SeaLevelTypes>(info_id("SEALEVEL_MEDIUM", "sea level")));
      CvPreGame::setCalendar(static_cast<CalendarTypes>(info_id("CALENDAR_DEFAULT", "calendar")));
-@@ -458,27 +498,121 @@
+@@ -458,27 +498,141 @@
      CvPreGame::setActivePlayer(static_cast<PlayerTypes>(0));
      CvPreGame::setGameStarted(true);   // the core picks random civs and city-states here
  
@@ -173,15 +286,30 @@ index f03607a..7a990c2 100644
 +        for (int t = 0; t < MAX_TEAMS; ++t) GET_TEAM(static_cast<TeamTypes>(t)).Read(stream);
 +        for (int p = 0; p < MAX_PLAYERS; ++p) GET_PLAYER(static_cast<PlayerTypes>(p)).Read(stream);
 +        game.ReadSupportingClassData(stream);
++        const size_t bytes_used = static_cast<size_t>(stream.GetBytesUsed());
++        const size_t total_bytes = static_cast<size_t>(stream.GetEOF());
++        const size_t remaining = (bytes_used <= total_bytes) ? (total_bytes - bytes_used) : total_bytes;
++        bool stream_aligned = (remaining == 0);
 +#ifdef CIV5_HOST_HAS_MAJOR_NN
-+        // Restore trailing "NNST" CivNN GRU plan-memory block if present in the snapshot.
-+        if (buf.size() >= sizeof(CivNN::Policy::PlanStateBlob)) {
-+            const char* nn_tail = buf.data() + (buf.size() - sizeof(CivNN::Policy::PlanStateBlob));
-+            if (CivNN::Policy::Instance().LoadPlanStateBytes(nn_tail, sizeof(CivNN::Policy::PlanStateBlob))) {
-+                std::fprintf(stderr, "[headless] restored CivNN GRU plan state (NNST, %zu bytes)\n", sizeof(CivNN::Policy::PlanStateBlob));
++        // Restore trailing "NNST" CivNN GRU plan-memory block if present immediately after SupportingClassData.
++        if (remaining == sizeof(CivNN::Policy::PlanStateBlob)) {
++            if (CivNN::Policy::Instance().LoadPlanStateBytes(buf.data() + bytes_used, remaining)) {
++                stream_aligned = true;
++                std::fprintf(stderr, "[headless] restored CivNN GRU plan state (NNST, %zu bytes)\n", remaining);
 +            }
 +        }
++#else
++        if (remaining >= 4 && std::memcmp(buf.data() + bytes_used, "NNST", 4) == 0) {
++            stream_aligned = true;
++        }
 +#endif
++        if (!stream_aligned) {
++            std::fprintf(stderr, "[headless] snapshot stream misaligned for %s: read %zu / %zu bytes (remaining=%zu)\n",
++                         o.load_save.c_str(), bytes_used, total_bytes, remaining);
++            unlink(run_db.c_str());
++            headless::cleanup_cache_dir();
++            return 6;
++        }
 +        // Re-apply asymmetric opponent handicap (+ scaled CIV5_NN_OPPONENT_HANDICAP_PCT via CvInfos.cpp)
 +        // after snapshot Read(), since CvPreGame::read() and game.Read() restore the snapshot's original handicap.
 +        if (asym_handicap) {
@@ -208,6 +336,14 @@ index f03607a..7a990c2 100644
 +                }
 +            }
 +        }
++        // Restore non-serialized runtime caches (m_DangerPlots, CvFeatureInfo::SetClearable,
++        // CvBuildingEntry::UpdateUnitTypesUnlocked, CvPlayerManager) identically to a fresh start.
++        for (int p = 0; p < MAX_PLAYERS; ++p) GET_PLAYER(static_cast<PlayerTypes>(p)).gameStartInit();
++        report_players();
++        for (const std::string& file : o.gameplay_lua)
++            if (!headless::script_system()->LoadFile(headless::main_lua_state(), file.c_str())) return 5;
++        headless::stage("game started");
++        game.DoGameStarted();
 +        if (o.reseed) {
 +            CvPreGame::setMapRandomSeed(o.seed);
 +            CvPreGame::setSyncRandomSeed(o.seed * 7919u + 13u);
@@ -238,9 +374,6 @@ index f03607a..7a990c2 100644
 +        } else {
 +            std::fprintf(stderr, "[headless] loaded snapshot %s at turn %d\n", o.load_save.c_str(), game.getElapsedGameTurns());
 +        }
-+        report_players();
-+        for (const std::string& file : o.gameplay_lua)
-+            if (!headless::script_system()->LoadFile(headless::main_lua_state(), file.c_str())) return 5;
 +    } else {
 +        headless::stage("game init");
 +        game.init(asym_handicap ? opp_handicap : handicap);
@@ -265,7 +398,7 @@ index f03607a..7a990c2 100644
  
      // 7. Turn loop.
      headless::stage("turns");
-@@ -513,6 +647,33 @@
+@@ -513,6 +667,33 @@
              if (summary) write_summary(summary, reported);
              const double t_now = cpu_now();
              if (events) scan_events(events, wars, reported, t_now - t_turn);

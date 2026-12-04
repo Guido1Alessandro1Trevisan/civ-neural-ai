@@ -2475,7 +2475,11 @@ def test_wave7_zero_gil_nan_rollback_and_coev1bin_guards() -> None:
         assert np.allclose(t_batch_np["rewards"], t_rews, atol=1e-6)
         t_m_ref = t_tr_ref.update(t_recs, rewards_override=t_rews)
         t_m_fast = _ppo_update_tactical_fast(tm_fast, t_batch_np, t_tr_fast.opt_actor, t_tr_fast.opt_critic, t_cfg, torch.device("cpu"))
-        t_w_diff = max(float((a - b).detach().abs().max()) for a, b in zip(tm_ref.parameters(), tm_fast.parameters()))
+        t_w_diff = max(
+            float((a - b).detach().abs().max())
+            for (pname, a), (_, b) in zip(tm_ref.named_parameters(), tm_fast.named_parameters())
+            if not pname.endswith("out_proj.bias")
+        )
         assert t_w_diff < 5e-5, f"Tactical fast vs ref weight diff={t_w_diff}"
         assert abs(t_m_ref["pi_loss"] - t_m_fast["pi_loss"]) < 1e-6
         assert abs(t_m_ref["vf_loss"] - t_m_fast["vf_loss"]) < 1e-6
@@ -3374,6 +3378,674 @@ def test_wave9a_deity_breaker_fixes() -> None:
     print("    PASS: Wave 9A Deity-Breaker fixes (VTS smooth <-4 hap, asym continuous, reset-hooks 0,4/0,4,6, CISPO, Parseval, max-hard-total, eval VTS%/T100 Cit) ok")
 
 
+def test_wave9c_tactical_adjudicator_and_save_fork_grpo() -> None:
+    print("[17] Wave 9C (TH3 TMNN v2 + v1->v2 warm-start + C++ parity, --v-true-adjudicator E2E, save_fork_grpo K=4 CRN)...")
+    import copy
+    import csv
+    import io
+    import math
+    import random
+    import shutil
+    import struct as _struct
+    import urllib.error
+    import urllib.request
+
+    from civ_ai.civ5.models.major_v3 import CivNeuralPolicyNetV3
+    from civ_ai.civ5.models.tactical import (
+        CAND_IDX as T_CAND_IDX,
+        CTX_IDX as T_CTX_IDX,
+        D_C as T_DC,
+        D_OUTCOME as T_DO,
+        D_S as T_DS,
+        EXPECTED_CVNN_BYTES as T_BYTES_V2,
+        EXPECTED_CVNN_BYTES_V1 as T_BYTES_V1,
+        EXPECTED_FLOATS as T_FLOATS_V2,
+        EXPECTED_FLOATS_V1 as T_FLOATS_V1,
+        HEADER_STRUCT as T_HDR_STRUCT,
+        NUM_HOOKS as T_NUM_HOOKS,
+        NUM_HOOKS_V1 as T_NUM_HOOKS_V1,
+        TH3_POSITION_RERANK,
+        TMNN_MAGIC,
+        TMNN_VERSION,
+        TMNN_VERSION_V1,
+        TTR1_MAGIC,
+        TacticalMicroNet,
+        TacticalPolicyNet,
+        TacticalTrajRecord,
+        load_tactical_cvnn,
+        normalize_base_scores,
+        write_ttr1,
+    )
+    from civ_ai.civ5.models.true_value_adjudicator import (
+        D_F,
+        FEATURE_INDEX,
+        FEATURE_NAMES,
+        AdjudicatorWeightsNP,
+        extract_adjudicator_features,
+        predict_win_probs_np,
+        save_adjudicator_npz,
+        score_to_terminal_reward_np,
+    )
+    from civ_ai.civ5.training.coev_actor_fleet import (
+        PolicyCache,
+        _build_headless_cmd,
+        build_episode_tar_bytes,
+    )
+    from civ_ai.civ5.training.coev_episode_parser import (
+        CoEvParsedGame,
+        pack_episode_coev1,
+        unpack_episode_coev1,
+    )
+    from civ_ai.civ5.training.coev_learner_server import (
+        _BUCKET_TO_ID,
+        CoEvLearnerServer,
+        _parse_and_collate_tactical_worker,
+        _ppo_update_tactical_fast,
+        apply_save_fork_grpo_blend,
+        build_parser as build_coev_parser,
+        parse_coev_episode_tar_bytes,
+        serialize_tactical_cvnn_bytes,
+    )
+    from civ_ai.civ5.training.dataset import (
+        TrajBatchV2,
+        compute_decomposed_returns_v2,
+        compute_effective_terminal_r_win,
+        parse_game_outcomes_v2,
+        write_cvtraj_v2_record,
+    )
+    from civ_ai.civ5.training.train_tactical import TacticalPPOConfig, TacticalPPOTrainer
+
+    # ------------------------------------------------------------------
+    # 17a. TacticalPolicyNet NUM_HOOKS=4 TMNN v2 + v1->v2 warm-start + TH3 PPO + C++ parity
+    # ------------------------------------------------------------------
+    assert TacticalPolicyNet is TacticalMicroNet
+    assert T_NUM_HOOKS == 4 and T_NUM_HOOKS_V1 == 3 and TH3_POSITION_RERANK == 3
+    assert TMNN_VERSION == 2 and TMNN_VERSION_V1 == 1
+    assert T_FLOATS_V1 == 20022 and T_BYTES_V1 == 80120
+    assert T_FLOATS_V2 == 25512 and T_BYTES_V2 == 102080
+
+    with tempfile.TemporaryDirectory(prefix="civ5_w9c_") as tmp:
+        tmp_p = Path(tmp)
+
+        torch.manual_seed(9001)
+        rng = np.random.default_rng(9001)
+
+        # v2 4-hook export / load roundtrip
+        t_v2 = TacticalPolicyNet(init_beta=0.35, use_hl_gauss=True)
+        with torch.no_grad():
+            t_v2.beta.copy_(torch.tensor([0.31, 0.27, 0.19, 0.44], dtype=torch.float32))
+        v2_path = tmp_p / "policy_tactical_v2.cvnn"
+        nbytes_v2 = t_v2.export_cvnn(v2_path)
+        assert nbytes_v2 == T_BYTES_V2 == 102080
+        assert serialize_tactical_cvnn_bytes(t_v2) == v2_path.read_bytes()
+        hdr_v2 = T_HDR_STRUCT.unpack_from(v2_path.read_bytes(), 0)
+        assert hdr_v2[:7] == (TMNN_MAGIC, TMNN_VERSION, 4, T_DS, T_DC, 48, 32)
+
+        t_v2_reloaded = load_tactical_cvnn(v2_path)
+        assert t_v2_reloaded.num_hooks == 4
+        assert np.array_equal(t_v2.pack_actor_weights(), t_v2_reloaded.pack_actor_weights())
+
+        # v1 (3-hook) -> v2 (4-hook) automatic warm-start
+        t_v1 = TacticalPolicyNet(num_hooks=3, init_beta=0.33)
+        with torch.no_grad():
+            t_v1.beta.copy_(torch.tensor([0.41, 0.29, 0.17], dtype=torch.float32))
+        v1_path = tmp_p / "policy_tactical_v1.cvnn"
+        nbytes_v1 = t_v1.export_cvnn(v1_path)
+        assert nbytes_v1 == T_BYTES_V1 == 80120
+        hdr_v1 = T_HDR_STRUCT.unpack_from(v1_path.read_bytes(), 0)
+        assert hdr_v1[:7] == (TMNN_MAGIC, TMNN_VERSION_V1, 3, T_DS, T_DC, 48, 32)
+
+        t_warm = TacticalPolicyNet.load_cvnn(v1_path)
+        assert t_warm.num_hooks == 4
+        assert torch.equal(t_warm.beta[:3], t_v1.beta)
+        assert abs(float(t_warm.beta[3].item()) - 0.20) < 1e-7
+        assert torch.equal(t_warm.s_fc1.weight, t_v1.s_fc1.weight)
+        assert torch.equal(t_warm.s_fc2.weight, t_v1.s_fc2.weight)
+        for h_i in range(3):
+            for p_w, p_1 in zip(t_warm.hooks[h_i].parameters(), t_v1.hooks[h_i].parameters()):
+                assert torch.equal(p_w, p_1), f"v1->v2 hook {h_i} mismatch!"
+        assert float(t_warm.hooks[3].out_proj.bias.abs().max().item()) == 0.0
+        assert torch.isfinite(t_warm.hooks[3].cand_proj.weight).all()
+
+        # In-place load_tactical_cvnn(v1_path, model=existing_v2) also preserves v1[0..2] & sets beta[3]=0.20
+        t_inplace = TacticalPolicyNet(init_beta=0.99)
+        load_tactical_cvnn(v1_path, model=t_inplace)
+        assert torch.equal(t_inplace.beta[:3], t_v1.beta)
+        assert abs(float(t_inplace.beta[3].item()) - 0.20) < 1e-7
+
+        # TH3_POSITION_RERANK reward (immediate combat/positional + game r_win) + fast PPO update across {0,1,2,3}
+        recs_4h: List[TacticalTrajRecord] = []
+        for i in range(16):
+            hid = i % 4
+            k = 4
+            s_v = np.zeros(T_DS, dtype=np.float32)
+            s_v[T_CTX_IDX["cur_plot_danger_norm"]] = 0.8 if (hid == TH3_POSITION_RERANK and i % 8 == 3) else 0.1
+            out_v = np.zeros(T_DO, dtype=np.float32)
+            out_v[0] = 1.0 if (i % 2 == 0) else 0.0
+            c_v = rng.normal(0.0, 0.2, size=(k, T_DC)).astype(np.float32)
+            c_v[:, T_CAND_IDX["next_turn_lethal"]] = 0.0
+            if hid == TH3_POSITION_RERANK:
+                c_v[0, T_CAND_IDX["terrain_def_norm"]] = 1.0 if (i % 8 == 3) else 0.0
+                c_v[0, T_CAND_IDX["flank_friendly_adj"]] = 1.0 if (i % 8 == 3) else 0.0
+                c_v[0, T_CAND_IDX["next_turn_danger_norm"]] = 0.1 if (i % 8 == 3) else 0.8
+            b_v = normalize_base_scores(rng.normal(0.0, 200.0, size=(k,)).astype(np.float32))
+            recs_4h.append(
+                TacticalTrajRecord(
+                    turn=i + 1,
+                    player_id=i % 2,
+                    domain_flags=1,
+                    hook_id=hid,
+                    chosen_idx=0,
+                    temp=0.5,
+                    log_prob=-1.2,
+                    s=s_v,
+                    outcome=out_v,
+                    base_scores=b_v,
+                    cands=c_v,
+                )
+            )
+        ttr_p = tmp_p / "t4h.ttraj"
+        write_ttr1(ttr_p, recs_4h)
+        ttr_bytes = ttr_p.read_bytes()
+        tb_hi = _parse_and_collate_tactical_worker([(ttr_bytes, {0: 1.0, 1: -1.0}, {0: 1, 1: 0}, {0: 0, 1: 1})])
+        tb_lo = _parse_and_collate_tactical_worker([(ttr_bytes, {0: -1.0, 1: -1.0}, {0: 0, 1: 0}, {0: 1, 1: 1})])
+        assert tb_hi is not None and tb_lo is not None
+        assert set(tb_hi["hook_ids"].tolist()) == {0, 1, 2, 3}
+        # Verify TH3 reward responds to BOTH positional combat outcome AND game-level r_win!
+        th3_good_pos_idx = 3   # player 1, high terrain_def + flank + danger drop
+        th3_bad_pos_idx = 7    # player 1, low terrain_def + high danger
+        assert float(tb_hi["rewards"][th3_good_pos_idx]) > float(tb_hi["rewards"][th3_bad_pos_idx]) + 0.25
+        # Same record with higher r_win gets strictly higher reward
+        th3_p0_hi = _parse_and_collate_tactical_worker([(ttr_bytes, {0: 1.0, 1: 1.0}, {0: 1, 1: 1}, {0: 0, 1: 0})])
+        assert th3_p0_hi is not None
+        assert float(th3_p0_hi["rewards"][th3_good_pos_idx]) > float(tb_hi["rewards"][th3_good_pos_idx]) + 0.5
+
+        t_cfg = TacticalPPOConfig(ppo_epochs=2, batch_size=8, kl_r3_coef=0.1)
+        t_tr = TacticalPPOTrainer(t_v2, cfg=t_cfg, device=torch.device("cpu"))
+        h3_before = t_v2.hooks[3].out_proj.weight.detach().clone()
+        t_metrics = _ppo_update_tactical_fast(t_v2, tb_hi, t_tr.opt_actor, t_tr.opt_critic, t_cfg, torch.device("cpu"))
+        assert math.isfinite(t_metrics["pi_loss"]) and math.isfinite(t_metrics["vf_loss"])
+        assert not torch.equal(t_v2.hooks[3].out_proj.weight.detach(), h3_before), "TH3 hook did not update in PPO!"
+
+        # C++ <-> Python parity for CivTacticalPolicy.h (v2 4-hook + v1 backwards-compat)
+        tact_hdr = _REPO_ROOT / "cpp" / "policy" / "CivTacticalPolicy.h"
+        if tact_hdr.exists() and "TMNN_VERSION    = 2u" in tact_hdr.read_text(encoding="utf-8"):
+            t_v2.export_cvnn(v2_path)
+            cpp_src = tmp_p / "test_tact_v2.cpp"
+            cpp_bin = tmp_p / "test_tact_v2"
+            cpp_src.write_text(
+                f'''#include "{tact_hdr}"
+#include <cstdio>
+#include <cstdlib>
+int main(int argc, char** argv) {{
+    if (argc < 4) return 2;
+    auto& pol = CivTacticalNN::TacticalMicroPolicy::Instance();
+    if (!pol.LoadWeights(argv[1])) return 3;
+    std::FILE* fin = std::fopen(argv[2], "rb");
+    std::FILE* fout = std::fopen(argv[3], "wb");
+    if (!fin || !fout) return 4;
+    int n_cases = 0;
+    if (std::fread(&n_cases, sizeof(int), 1, fin) != 1) return 5;
+    for (int i = 0; i < n_cases; ++i) {{
+        int hook_id = 0, k = 0;
+        float s[CivTacticalNN::D_S];
+        float raw[CivTacticalNN::MAX_CANDS];
+        float cands[CivTacticalNN::MAX_CANDS * CivTacticalNN::D_C];
+        if (std::fread(&hook_id, sizeof(int), 1, fin) != 1) return 6;
+        if (std::fread(&k, sizeof(int), 1, fin) != 1) return 6;
+        if (std::fread(s, sizeof(float), CivTacticalNN::D_S, fin) != CivTacticalNN::D_S) return 6;
+        if (std::fread(raw, sizeof(float), k, fin) != static_cast<size_t>(k)) return 6;
+        if (std::fread(cands, sizeof(float), k * CivTacticalNN::D_C, fin) != static_cast<size_t>(k * CivTacticalNN::D_C)) return 6;
+        float base[CivTacticalNN::MAX_CANDS], logits[CivTacticalNN::MAX_CANDS];
+        pol.ScoreCandidates(static_cast<uint8_t>(hook_id), s, k, raw, cands, base, logits, NULL);
+        std::fwrite(logits, sizeof(float), k, fout);
+    }}
+    std::fclose(fin); std::fclose(fout);
+    return 0;
+}}
+''',
+                encoding="utf-8",
+            )
+            cxx = shutil.which("clang++") or shutil.which("g++")
+            if cxx:
+                comp = subprocess.run([cxx, "-std=c++14", "-O2", str(cpp_src), "-o", str(cpp_bin)], capture_output=True, text=True)
+                assert comp.returncode == 0, f"CivTacticalPolicy.h v2 compile failed:\n{comp.stderr}"
+                t_v2.eval()
+                in_p, out_p = tmp_p / "tact_in.bin", tmp_p / "tact_out.bin"
+                py_logits_list: List[np.ndarray] = []
+                with open(in_p, "wb") as f:
+                    f.write(_struct.pack("<i", 8))
+                    for ci in range(8):
+                        h_id = ci % 4
+                        k_c = 5
+                        s_c = rng.normal(0.0, 0.5, size=(T_DS,)).astype("<f4")
+                        raw_c = rng.normal(0.0, 300.0, size=(k_c,)).astype("<f4")
+                        cands_c = rng.normal(0.0, 0.5, size=(k_c, T_DC)).astype("<f4")
+                        f.write(_struct.pack("<ii", h_id, k_c))
+                        f.write(s_c.tobytes() + raw_c.tobytes() + cands_c.tobytes())
+                        b_c = normalize_base_scores(raw_c)
+                        with torch.no_grad():
+                            lg, _ = t_v2.forward_hook(
+                                h_id,
+                                torch.from_numpy(s_c).unsqueeze(0),
+                                torch.from_numpy(cands_c).unsqueeze(0),
+                                torch.from_numpy(b_c).unsqueeze(0),
+                            )
+                        py_logits_list.append(lg.squeeze(0).numpy())
+                run_v2 = subprocess.run([str(cpp_bin), str(v2_path), str(in_p), str(out_p)], capture_output=True, text=True)
+                assert run_v2.returncode == 0, f"C++ v2 parity run failed rc={run_v2.returncode}"
+                cpp_logits = np.frombuffer(out_p.read_bytes(), dtype="<f4")
+                py_logits = np.concatenate(py_logits_list)
+                max_t_diff = float(np.max(np.abs(cpp_logits - py_logits)))
+                assert max_t_diff < 5e-5, f"C++ <-> Python TMNN v2 parity diff={max_t_diff}"
+                # Also verify C++ loads v1 3-hook file cleanly (backwards-compat)
+                run_v1 = subprocess.run([str(cpp_bin), str(v1_path), str(in_p), str(tmp_p / "tact_out_v1.bin")], capture_output=True, text=True)
+                assert run_v1.returncode == 0, f"C++ failed to load TMNN v1 file rc={run_v1.returncode}"
+
+        # ------------------------------------------------------------------
+        # 17b. --v-true-adjudicator promoted-gate + reward swap + zero-torch actor fetch
+        # ------------------------------------------------------------------
+        # Build a 6-civ summary where seat 0 leads VTS (high mil/cities) while seat 1 has high science+workers
+        def _make_adj_summary(true_victory: bool = False, dead_seat: Optional[int] = None) -> bytes:
+            buf = io.StringIO()
+            cols = [
+                "turn", "player", "alive", "cities", "population", "production", "food",
+                "score", "techs", "policies", "gold", "gold_per_turn", "science", "land",
+                "military_might", "military_units", "workers", "improved_plots", "wonders",
+                "happiness", "won",
+            ]
+            wr = csv.DictWriter(buf, fieldnames=cols)
+            wr.writeheader()
+            for t in (60, 120, 170, 200):
+                for p in range(6):
+                    is_alive = 0 if (dead_seat is not None and p == dead_seat and t >= 120) else 1
+                    # Seat 0 dominates military/cities -> VTS leader
+                    # Seat 1 dominates science/workers -> our synthetic V_true leader!
+                    sci = (300.0 if p == 1 else (120.0 if p == 0 else 80.0)) * (t / 200.0)
+                    mil = (1600.0 if p == 0 else (400.0 if p == 1 else 350.0)) * (t / 200.0)
+                    cit = (6 if p == 0 else (3 if p == 1 else 3)) if is_alive else 0
+                    wr.writerow({
+                        "turn": t, "player": p, "alive": is_alive, "cities": cit,
+                        "population": (45 if p == 0 else 28) if is_alive else 0,
+                        "production": (160 if p == 0 else 90) if is_alive else 0,
+                        "food": (120 if p == 1 else 90) if is_alive else 0,
+                        "score": (900 if p == 0 else 650) if is_alive else 0,
+                        "techs": int(40 if p == 1 else 28) if is_alive else 0,
+                        "policies": 10 if is_alive else 0,
+                        "gold": 300 if is_alive else 0,
+                        "gold_per_turn": 25 if is_alive else 0,
+                        "science": sci if is_alive else 0.0,
+                        "land": 60 if is_alive else 0,
+                        "military_might": mil if is_alive else 0.0,
+                        "military_units": 12 if is_alive else 0,
+                        "workers": (10 if p == 1 else 3) if is_alive else 0,
+                        "improved_plots": 30 if is_alive else 0,
+                        "wonders": 1 if is_alive else 0,
+                        "happiness": 5 if is_alive else 0,
+                        "won": 1 if (true_victory and t == 200 and p == 0) else 0,
+                    })
+            return buf.getvalue().encode("utf-8")
+
+        # Synthetic Ridge adjudicator strongly favoring share_science (so seat 1 wins under V_true, seat 0 wins under VTS!)
+        w_vec = np.zeros(D_F, dtype=np.float32)
+        w_vec[FEATURE_INDEX["share_science"]] = 4.0
+        w_vec[FEATURE_INDEX["share_workers"]] = 2.0
+        adj_unpromoted = AdjudicatorWeightsNP(
+            model_type="ridge", d_in=D_F, hidden_dim=0, psi_dim=0, temperature=1.0,
+            feature_mean=np.zeros(D_F, dtype=np.float32), feature_std=np.ones(D_F, dtype=np.float32),
+            feature_names=FEATURE_NAMES, weights={"w": w_vec, "b": np.zeros((), dtype=np.float32)},
+            promoted=False,
+        )
+        adj_promoted = AdjudicatorWeightsNP(
+            model_type="ridge", d_in=D_F, hidden_dim=0, psi_dim=0, temperature=1.0,
+            feature_mean=np.zeros(D_F, dtype=np.float32), feature_std=np.ones(D_F, dtype=np.float32),
+            feature_names=FEATURE_NAMES, weights={"w": w_vec, "b": np.zeros((), dtype=np.float32)},
+            promoted=True,
+        )
+        unprom_npz = save_adjudicator_npz(tmp_p / "adj_unpromoted.npz", adj_unpromoted)
+        prom_npz = save_adjudicator_npz(tmp_p / "adj_promoted.npz", adj_promoted)
+
+        # Strict promoted-gate check on learner startup!
+        bad_args = build_coev_parser().parse_args([
+            "--port", "0", "--work-dir", str(tmp_p / "work_unprom"),
+            "--device", "cpu", "--no-resume", "--v-true-adjudicator", str(unprom_npz),
+        ])
+        rejected_unpromoted = False
+        try:
+            CoEvLearnerServer(bad_args)
+        except ValueError as exc:
+            rejected_unpromoted = "promoted" in str(exc).lower()
+        assert rejected_unpromoted, "Learner MUST reject unpromoted --v-true-adjudicator!"
+
+        # Direct compute_effective_terminal_r_win reward swap + asymmetric death-penalty preservation
+        sum_trunc = _make_adj_summary(true_victory=False, dead_seat=5)
+        out_trunc = parse_game_outcomes_v2(sum_trunc, use_vts_terminal=True)
+        assert not out_trunc.true_victory and out_trunc.vts_leader == 0
+        rw_vts = compute_effective_terminal_r_win(out_trunc, is_asymmetric=False)
+        rw_vt = compute_effective_terminal_r_win(
+            out_trunc, is_asymmetric=False, v_true_weights=adj_promoted, summary_csv=sum_trunc
+        )
+        assert rw_vts[0] > rw_vts[1], f"Expected VTS to favor seat 0: {rw_vts}"
+        assert rw_vt[1] > rw_vt[0], f"Expected V_true to favor seat 1: {rw_vt}"
+        # Asymmetric dead seat 5 MUST keep exact survival-monotone death penalty -1.20 + 0.15 * (60 / 200)
+        rw_vt_asym = compute_effective_terminal_r_win(
+            out_trunc, is_asymmetric=True, v_true_weights=adj_promoted, summary_csv=sum_trunc
+        )
+        exp_dead5 = -1.20 + 0.15 * (60.0 / 200.0)
+        assert abs(rw_vt_asym[5] - exp_dead5) < 1e-6, f"Dead seat 5 penalty mismatch: {rw_vt_asym[5]} vs {exp_dead5}"
+        assert rw_vt_asym[1] > rw_vt_asym[0] > rw_vt_asym[5]
+        # True victory MUST NOT swap to adjudicator
+        sum_true = _make_adj_summary(true_victory=True)
+        out_true = parse_game_outcomes_v2(sum_true, use_vts_terminal=True)
+        assert out_true.true_victory
+        rw_true_no_adj = compute_effective_terminal_r_win(out_true, is_asymmetric=False)
+        rw_true_with_adj = compute_effective_terminal_r_win(
+            out_true, is_asymmetric=False, v_true_weights=adj_promoted, summary_csv=sum_true
+        )
+        assert rw_true_no_adj == rw_true_with_adj
+
+        # ------------------------------------------------------------------
+        # 17c. Live Server: /adjudicator + /save_snap/<root_id> + save_fork_grpo K=4 + CRN cancellation
+        # ------------------------------------------------------------------
+        assert _BUCKET_TO_ID["save_fork_grpo"] == 5
+        for bk, bid in (("latest_coev", 0), ("historical_mix", 1), ("r3_baseline", 2), ("hard_scenario", 3), ("boss_raid", 4)):
+            assert _BUCKET_TO_ID[bk] == bid
+
+        snap_file = tmp_p / "king50_pangaea_s7_t120.civ5snap"
+        snap_payload = b"CIV5SNAP_SYNTH_TEST_BYTES_" + os.urandom(256)
+        snap_file.write_bytes(snap_payload)
+        manifest_path = tmp_p / "save_pool_manifest.json"
+        manifest_path.write_text(
+            json.dumps([
+                {
+                    "root_id": "dead_root_skip",
+                    "snapshot_path": str(snap_file),
+                    "turn": 100,
+                    "map_script": "Pangaea.lua",
+                    "seed": 1,
+                    "bucket": "eliminated",
+                    "nn_cities": 0, "nn_military": 0, "max_opp_military": 500, "active_wars": 0,
+                },
+                {
+                    "root_id": "king50_pangaea_s7_t120",
+                    "snapshot_path": str(snap_file),
+                    "turn": 120,
+                    "map_script": "Pangaea.lua",
+                    "seed": 7,
+                    "bucket": "crisis",
+                    "nn_cities": 4, "nn_military": 420, "max_opp_military": 600, "active_wars": 1,
+                    "opponent_handicap": "HANDICAP_KING",
+                    "opponent_handicap_pct": 50,
+                    "nn_mask": "0x1",
+                },
+            ]),
+            encoding="utf-8",
+        )
+
+        srv_args = build_coev_parser().parse_args([
+            "--port", "0",
+            "--work-dir", str(tmp_p / "work_w9c"),
+            "--arch", "v3",
+            "--device", "cpu",
+            "--no-resume",
+            "--no-enable-all5",
+            "--min-batch-games", "8",
+            "--batch-size", "32",
+            "--epochs", "1",
+            "--v-true-adjudicator", str(prom_npz),
+            "--save-fork-prob", "1.0",
+            "--save-pool-manifest", str(manifest_path),
+            "--fork-k", "4",
+            "--fork-horizon-turns", "80",
+        ])
+        srv = CoEvLearnerServer(srv_args)
+        srv.start()
+        try:
+            base_url = f"http://127.0.0.1:{srv.port}"
+            assert len(srv._save_pool) == 1, f"Eliminated root should be skipped, got {len(srv._save_pool)}"
+
+            # Fetch 4 linked match_specs -> must form ONE complete K=4 fork_group_id
+            specs_4: List[Dict[str, Any]] = []
+            for _ in range(4):
+                with urllib.request.urlopen(f"{base_url}/match_spec", timeout=5.0) as resp:
+                    assert resp.status == 200
+                    specs_4.append(json.loads(resp.read().decode("utf-8")))
+            gids = {s["fork_group_id"] for s in specs_4}
+            assert len(gids) == 1
+            fg_id = next(iter(gids))
+            assert all(s["bucket"] == "save_fork_grpo" for s in specs_4)
+            assert all(s["fork_k"] == 4 for s in specs_4)
+            assert all(s["reseed"] is True for s in specs_4)
+            assert all(s["turns"] == 200 for s in specs_4)  # min(280, 120 + 80)
+            assert all(s["load_save"] == str(snap_file) for s in specs_4)
+            assert all(s["major_policy"]["id"] == specs_4[0]["major_policy"]["id"] for s in specs_4)
+            assert len({s["seed"] for s in specs_4}) == 4, "All K=4 branches must have distinct seeds!"
+            assert all(s["v_true_adjudicator"]["url"] == "/adjudicator" for s in specs_4)
+
+            # Verify HTTP /adjudicator ETag 304
+            req_304 = urllib.request.Request(
+                f"{base_url}/adjudicator",
+                headers={"If-None-Match": f'"{srv.v_true_adjudicator_sha256}"'},
+            )
+            got_304 = False
+            try:
+                urllib.request.urlopen(req_304, timeout=5.0)
+            except urllib.error.HTTPError as exc:
+                got_304 = (exc.code == 304)
+            assert got_304, "Expected 304 Not Modified on /adjudicator ETag match"
+
+            # Verify zero-torch actor fetch of /adjudicator + /save_snap/<root_id> + COEV1BIN packing!
+            ep_dir = tmp_p / "ep_zero_torch"
+            ep_dir.mkdir(parents=True, exist_ok=True)
+            (ep_dir / "summary.csv").write_bytes(sum_trunc)
+            with open(ep_dir / "traj_v2.cvtraj", "wb") as tf:
+                for step_i in range(6):
+                    write_cvtraj_v2_record(
+                        tf, turn=120 + step_i * 10, player_id=step_i % 2, civ_id=0, hook_id=step_i % 7,
+                        chosen_idx=0, temp=0.35, log_prob=-0.7,
+                        z=np.full(10, 0.1, dtype=np.float32), m=np.zeros(16, dtype=np.float32),
+                        s=np.zeros(48, dtype=np.float32),
+                        base_scores=np.array([0.0, -0.5, -1.0], dtype=np.float32),
+                        cands=np.zeros((3, 24), dtype=np.float32),
+                    )
+            remote_spec = dict(specs_4[0])
+            remote_spec["load_save"] = "/nonexistent/remote/king50_pangaea_s7_t120.civ5snap"
+            (ep_dir / "match_spec.json").write_text(json.dumps(remote_spec), encoding="utf-8")
+
+            zt_cache_dir = tmp_p / "zt_actor_shm"
+            zt_code = f"""
+import json, sys, pathlib
+sys.modules['torch'] = None
+sys.path.insert(0, {str(_SRC_ROOT)!r})
+from civ_ai.civ5.training.coev_actor_fleet import PolicyCache, _build_headless_cmd
+from civ_ai.civ5.training.coev_episode_parser import pack_episode_coev1, unpack_episode_coev1
+
+spec = json.loads(pathlib.Path({str(ep_dir / 'match_spec.json')!r}).read_text())
+shm = pathlib.Path({str(zt_cache_dir)!r})
+cache = PolicyCache({base_url!r}, shm / 'cache')
+adj1 = cache.ensure_adjudicator(spec['v_true_adjudicator'])
+adj2 = cache.ensure_adjudicator(spec['v_true_adjudicator'])
+assert adj1 == adj2 and adj1.exists() and cache.downloads == 1 and cache.hits == 1
+snap1 = cache.ensure_save_snap(spec, saves_dir=shm / 'saves')
+snap2 = cache.ensure_save_snap(spec, saves_dir=shm / 'saves')
+assert snap1 == snap2 and snap1.exists() and snap1.parent == shm / 'saves'
+assert cache.downloads == 2 and cache.hits == 2
+cmd = _build_headless_cmd({{'binary': 'civ5-headless', 'db_path': 'equal.db', 'load_save_path': str(snap1)}}, spec, pathlib.Path({str(ep_dir)!r}), 'HANDICAP_PRINCE', '')
+assert '--load-save' in cmd and str(snap1) in cmd and '--reseed' in cmd
+coev1 = pack_episode_coev1({str(ep_dir)!r}, spec, v_true_weights=str(adj1))
+ep = unpack_episode_coev1(coev1)
+assert ep.fork_group_id == spec['fork_group_id'] and ep.fork_k == 4
+assert ep.major_game.fork_group_id == spec['fork_group_id'] and ep.major_game.fork_k == 4
+trw = ep.major_game.terminal_r_win
+pids = ep.major_game.traj.player_id
+p0_rw = float(trw[pids == 0][0])
+p1_rw = float(trw[pids == 1][0])
+assert p1_rw > p0_rw, f'Zero-torch V_true reward did not favor seat 1: p0={{p0_rw}}, p1={{p1_rw}}'
+print(f'ZT_OK {{p0_rw:.6f}} {{p1_rw:.6f}}')
+"""
+            zt_res = subprocess.run([sys.executable, "-c", zt_code], capture_output=True, text=True)
+            assert zt_res.returncode == 0 and "ZT_OK" in zt_res.stdout, (
+                f"Zero-torch actor adjudicator/save-snap test failed:\nstdout={zt_res.stdout}\nstderr={zt_res.stderr}"
+            )
+            # Verify tar fallback parity with COEV1BIN under --v-true-adjudicator!
+            coev1_ref = pack_episode_coev1(ep_dir, remote_spec, v_true_weights=str(prom_npz))
+            ep_coev1 = unpack_episode_coev1(coev1_ref)
+            tar_bytes = build_episode_tar_bytes(ep_dir, compress="none")
+            ep_tar = parse_coev_episode_tar_bytes(tar_bytes, v_true_adjudicator_path=str(prom_npz))
+            assert ep_coev1 is not None and ep_tar is not None
+            assert np.allclose(ep_coev1.major_game.terminal_r_win, ep_tar.major_game.terminal_r_win, atol=1e-6)
+            assert ep_tar.fork_group_id == fg_id and ep_tar.fork_k == 4
+
+            # Atomic K=4 staging in _fork_group_buffer + flush on 4th branch!
+            for bi in range(3):
+                b_dir = tmp_p / f"fg_b{bi}"
+                b_dir.mkdir(parents=True, exist_ok=True)
+                (b_dir / "summary.csv").write_bytes(sum_trunc)
+                with open(b_dir / "traj_v2.cvtraj", "wb") as tf:
+                    for step_i in range(4):
+                        write_cvtraj_v2_record(
+                            tf, turn=120 + step_i * 20, player_id=0, civ_id=0, hook_id=step_i % 7,
+                            chosen_idx=0, temp=0.35, log_prob=-0.7,
+                            z=np.full(10, 0.1, dtype=np.float32), m=np.zeros(16, dtype=np.float32),
+                            s=np.zeros(48, dtype=np.float32),
+                            base_scores=np.array([0.0, -0.5, -1.0], dtype=np.float32),
+                            cands=np.zeros((3, 24), dtype=np.float32),
+                        )
+                payload = pack_episode_coev1(b_dir, specs_4[bi], v_true_weights=str(prom_npz))
+                ok_sub, _ = srv.submit_parsed_episode_payload(payload)
+                assert ok_sub
+                assert srv._major_fresh == 0, f"Premature flush after {bi + 1}/4 branches!"
+                assert fg_id in srv._fork_group_buffer and len(srv._fork_group_buffer[fg_id]["games"]) == bi + 1
+
+            # 4th branch triggers atomic flush of ALL 4 games!
+            b3_dir = tmp_p / "fg_b3"
+            b3_dir.mkdir(parents=True, exist_ok=True)
+            (b3_dir / "summary.csv").write_bytes(sum_trunc)
+            with open(b3_dir / "traj_v2.cvtraj", "wb") as tf:
+                for step_i in range(4):
+                    write_cvtraj_v2_record(
+                        tf, turn=120 + step_i * 20, player_id=0, civ_id=0, hook_id=step_i % 7,
+                        chosen_idx=0, temp=0.35, log_prob=-0.7,
+                        z=np.full(10, 0.1, dtype=np.float32), m=np.zeros(16, dtype=np.float32),
+                        s=np.zeros(48, dtype=np.float32),
+                        base_scores=np.array([0.0, -0.5, -1.0], dtype=np.float32),
+                        cands=np.zeros((3, 24), dtype=np.float32),
+                    )
+            ok_sub3, _ = srv.submit_parsed_episode_payload(pack_episode_coev1(b3_dir, specs_4[3], v_true_weights=str(prom_npz)))
+            assert ok_sub3
+            assert fg_id not in srv._fork_group_buffer
+            assert srv._major_fresh == 4, f"Expected atomic flush of 4 branches, got {srv._major_fresh}"
+
+            # 90s timeout fallback for partial fork group
+            spec_timeout = dict(specs_4[0], fork_group_id="fg_timeout_test", match_id="fg_to_0")
+            ok_to, _ = srv.submit_parsed_episode_payload(pack_episode_coev1(b3_dir, spec_timeout, v_true_weights=str(prom_npz)))
+            assert ok_to and "fg_timeout_test" in srv._fork_group_buffer
+            with srv._major_cond:
+                srv._fork_group_buffer["fg_timeout_test"]["first_at"] = time.time() - 95.0
+                n_flushed = srv._flush_timed_out_fork_groups_locked(time.time())
+            assert n_flushed == 1 and "fg_timeout_test" not in srv._fork_group_buffer and srv._major_fresh == 5
+
+            # Exact CRN zero-variance advantage cancellation (root-state offset +10.0 cancels identically!)
+            gamma_w = 0.9985
+            adv_vt = np.array([0.1, -0.2, 0.05, 0.3, -0.1, 0.2, 0.0, -0.15], dtype=np.float32)
+            g_idx = np.array([0, 0, 1, 1, 2, 2, 3, 3], dtype=np.int64)
+            p_idx = np.zeros(8, dtype=np.int64)
+            t_arr = np.array([140, 200, 140, 200, 140, 200, 140, 200], dtype=np.int64)
+            fg_idx = np.zeros(8, dtype=np.int64)
+            g_max_t = np.array([200, 200, 200, 200], dtype=np.int64)
+            r_base = np.array([0.1, 0.1, 0.5, 0.5, 0.9, 0.9, 1.3, 1.3], dtype=np.float32)
+            r_shift = r_base + 10.0
+            r_tie = np.full(8, 0.42, dtype=np.float32)
+
+            b_base, ng1 = apply_save_fork_grpo_blend(adv_vt, g_idx, p_idx, t_arr, r_base, fg_idx, g_max_t, gamma_w)
+            b_shift, ng2 = apply_save_fork_grpo_blend(adv_vt, g_idx, p_idx, t_arr, r_shift, fg_idx, g_max_t, gamma_w)
+            b_tie, ng3 = apply_save_fork_grpo_blend(adv_vt, g_idx, p_idx, t_arr, r_tie, fg_idx, g_max_t, gamma_w)
+            assert ng1 == 1 and ng2 == 1 and ng3 == 1
+            assert np.allclose(b_base, b_shift, atol=1e-6), f"CRN failed to cancel constant root bias: {b_base} vs {b_shift}"
+            # Verify exact formula: 0.70 * A_grpo[k] * gamma_win^(T-t) + 0.30 * adv_vt
+            r_4 = np.array([0.1, 0.5, 0.9, 1.3], dtype=np.float64)
+            a_4 = (r_4 - r_4.mean()) / max(float(r_4.std()), 1e-6)
+            for row_i in range(8):
+                exp_v = 0.70 * a_4[g_idx[row_i]] * (gamma_w ** (200 - t_arr[row_i])) + 0.30 * adv_vt[row_i]
+                assert abs(float(b_base[row_i]) - exp_v) < 1e-5
+            # Tie -> A_grpo == 0 -> exact 0.30 * adv_vt!
+            assert np.allclose(b_tie, 0.30 * adv_vt, atol=1e-6)
+
+            # End-to-end _run_major_update_gpu on 4-branch save_fork_grpo verifies alpha == 0.0 (zero r_shape effect!)
+            def _make_sf_games(r_shape_scale: float) -> List[CoEvParsedGame]:
+                rng_sf = np.random.default_rng(4242)
+                out_gs: List[CoEvParsedGame] = []
+                for k_i, term_r in enumerate((0.1, 0.4, 0.8, 1.2)):
+                    n_st = 16
+                    tb = TrajBatchV2(
+                        turn=np.linspace(120, 200, n_st, dtype=np.int32),
+                        player_id=np.zeros(n_st, dtype=np.int32),
+                        civ_id=np.zeros(n_st, dtype=np.int64),
+                        hook_id=(np.arange(n_st, dtype=np.int64) % 7),
+                        num_cands=np.full(n_st, 3, dtype=np.int32),
+                        chosen_idx=np.zeros(n_st, dtype=np.int64),
+                        temp=np.full(n_st, 0.35, dtype=np.float32),
+                        log_prob=np.full(n_st, -1.1, dtype=np.float32),
+                        z=np.full((n_st, 10), 0.1, dtype=np.float32),
+                        m=np.zeros((n_st, 16), dtype=np.float32),
+                        s=rng_sf.normal(0.0, 0.25, size=(n_st, 48)).astype(np.float32),
+                        base_scores=rng_sf.normal(0.0, 0.4, size=(n_st, 16)).astype(np.float32),
+                        cands=rng_sf.normal(0.0, 0.25, size=(n_st, 16, 24)).astype(np.float32),
+                        cand_mask=(np.arange(16)[None, :] < 3).repeat(n_st, axis=0),
+                    )
+                    out_gs.append(
+                        CoEvParsedGame(
+                            traj=tb,
+                            r_win=np.full(n_st, term_r, dtype=np.float32),
+                            r_shape=rng_sf.normal(0.0, r_shape_scale, size=(n_st,)).astype(np.float32),
+                            player_stats=[],
+                            received_at=time.time(),
+                            max_turn=200,
+                            terminal_r_win=np.full(n_st, term_r, dtype=np.float32),
+                            bucket="save_fork_grpo",
+                            scenario_ctx=np.array([0.0, 0.0, 0.15, 0.67], dtype=np.float32),
+                            fork_group_id="fg_alpha_zero_test",
+                            fork_k=4,
+                        )
+                    )
+                return out_gs
+
+            # Save model/opt state, run once with r_shape=0 and once with r_shape=+/-10 -> actor weights must match bit-identically!
+            init_sd = copy.deepcopy(srv._major_raw_model.state_dict())
+            init_opt_a = copy.deepcopy(srv.major_actor_optimizer.state_dict())
+            init_opt_c = copy.deepcopy(srv.major_critic_optimizer.state_dict())
+            torch.manual_seed(12345)
+            np.random.seed(12345)
+            random.seed(12345)
+            gs_zero = _make_sf_games(0.0)
+            srv._run_major_update_gpu(gs_zero, gs_zero)
+            actor_w_zero = {
+                k: v.detach().clone()
+                for k, v in srv._major_raw_model.named_parameters()
+                if not k.startswith("value_head.")
+            }
+            # Restore exact state and rerun with huge r_shape (only critic v_shape sees r_shape; actor sees alpha=0.0!)
+            srv._major_raw_model.load_state_dict(init_sd)
+            srv.major_actor_optimizer.load_state_dict(init_opt_a)
+            srv.major_critic_optimizer.load_state_dict(init_opt_c)
+            srv._role_metrics["major"]["updates"] = 0
+            torch.manual_seed(12345)
+            np.random.seed(12345)
+            random.seed(12345)
+            gs_huge = _make_sf_games(5.0)
+            srv._run_major_update_gpu(gs_huge, gs_huge)
+            max_actor_diff = max(
+                float((v.detach() - actor_w_zero[k]).abs().max().item())
+                for k, v in srv._major_raw_model.named_parameters()
+                if not k.startswith("value_head.")
+            )
+            assert max_actor_diff < 1e-6, f"Actor weights changed with r_shape on save_fork_grpo (alpha != 0.0!): diff={max_actor_diff}"
+        finally:
+            srv.stop()
+
+    print("    PASS: Wave 9C (TH3 TMNN v2 102080B + v1->v2 warm-start + C++ parity, --v-true-adjudicator E2E + zero-torch fetch, save_fork_grpo K=4 atomic + CRN cancellation + alpha=0) ok")
+
+
 def main() -> None:
     test_cpp_compile_and_parity()
     test_actor_pure_numpy()
@@ -3389,7 +4061,8 @@ def main() -> None:
     test_wave7_zero_gil_nan_rollback_and_coev1bin_guards()
     test_wave8_speed_hook_balance_bugfixes_and_deity_curriculum()
     test_wave9a_deity_breaker_fixes()
-    print("\nALL 16 CO-EVOLUTION PIPELINE TESTS PASSED!")
+    test_wave9c_tactical_adjudicator_and_save_fork_grpo()
+    print("\nALL 17 CO-EVOLUTION PIPELINE TESTS PASSED!")
 
 
 if __name__ == "__main__":

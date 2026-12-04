@@ -351,6 +351,155 @@ class PolicyCache:
                 return dest
             raise
 
+    def ensure_adjudicator(
+        self,
+        adj_spec: Any,
+        timeout: float = 20.0,
+    ) -> Optional[Path]:
+        """Download and cache the promoted `V_true` adjudicator `.npz` once in `/dev/shm/coev_actor/cache/` (zero Torch)."""
+        if not adj_spec:
+            return None
+        if isinstance(adj_spec, (str, Path)):
+            s_val = str(adj_spec).strip()
+            if not s_val:
+                return None
+            if not s_val.startswith(("http://", "https://", "/adjudicator")):
+                lp = Path(s_val)
+                if lp.exists() and lp.is_file():
+                    return lp
+            url_override = s_val
+            sha = ""
+        elif isinstance(adj_spec, dict):
+            url_override = str(adj_spec.get("url") or "/adjudicator").strip()
+            sha = str(adj_spec.get("sha256") or "").strip()
+            local_path = adj_spec.get("path")
+            if local_path and Path(str(local_path)).exists():
+                lp = Path(str(local_path))
+                if not sha or hashlib.sha256(lp.read_bytes()).hexdigest() == sha:
+                    return lp
+        else:
+            return None
+
+        cache_key = ("adjudicator", "v_true", sha or url_override)
+        with self._lock:
+            memo_path = self._verified.get(cache_key)
+            if memo_path is not None and memo_path.exists():
+                self.hits += 1
+                return memo_path
+
+        short_sha = sha[:12] if sha else "latest"
+        dest = self.cache_dir / f"v_true_adjudicator_{short_sha}.npz"
+        if dest.exists():
+            if not sha or hashlib.sha256(dest.read_bytes()).hexdigest() == sha:
+                with self._lock:
+                    self._verified[cache_key] = dest
+                    self.hits += 1
+                return dest
+
+        if url_override.startswith(("http://", "https://")):
+            url = url_override
+        else:
+            url = f"{self.learner_url}/{url_override.lstrip('/')}"
+        headers = {"If-None-Match": f'"{sha}"'} if (dest.exists() and sha) else {}
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = resp.read()
+                got_sha = hashlib.sha256(data).hexdigest()
+                if sha and got_sha != sha:
+                    raise ValueError(f"SHA mismatch for adjudicator: got {got_sha} != {sha}")
+                _atomic_write_bytes(dest, data)
+                with self._lock:
+                    self._verified[cache_key] = dest
+                    self.downloads += 1
+                return dest
+        except urllib.error.HTTPError as exc:
+            if exc.code == 304 and dest.exists():
+                with self._lock:
+                    self._verified[cache_key] = dest
+                    self.hits += 1
+                return dest
+            raise
+
+    def ensure_save_snap(
+        self,
+        spec: Dict[str, Any],
+        saves_dir: Optional[Path] = None,
+        timeout: float = 30.0,
+    ) -> Optional[Path]:
+        """Resolve local or remote `.civ5snap` via `GET /save_snap/<root_id>` cached once in `/dev/shm/coev_actor/saves/`."""
+        raw_load = spec.get("load_save")
+        snap_url = str(spec.get("save_snap_url") or "").strip()
+        root_id = str(spec.get("root_id") or "").strip()
+        sha = str(spec.get("save_snap_sha256") or "").strip()
+
+        if not raw_load and not snap_url:
+            return None
+
+        raw_str = str(raw_load).strip() if raw_load else ""
+        if raw_str and not raw_str.startswith(("http://", "https://", "/save_snap/")):
+            local_p = Path(raw_str)
+            if local_p.exists() and local_p.is_file():
+                return local_p
+
+        if not root_id:
+            if raw_str.startswith("/save_snap/"):
+                root_id = raw_str[len("/save_snap/") :].strip("/")
+            elif raw_str:
+                root_id = Path(raw_str).stem
+        if not snap_url:
+            if raw_str.startswith(("http://", "https://", "/save_snap/")):
+                snap_url = raw_str
+            elif root_id:
+                snap_url = f"/save_snap/{root_id}"
+            else:
+                return Path(raw_str) if raw_str else None
+
+        cache_key = ("save_snap", root_id or snap_url, sha)
+        with self._lock:
+            memo_path = self._verified.get(cache_key)
+            if memo_path is not None and memo_path.exists():
+                self.hits += 1
+                return memo_path
+
+        out_dir = Path(saves_dir) if saves_dir is not None else (self.cache_dir.parent / "saves")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        safe_id = "".join(ch if (ch.isalnum() or ch in ("_", "-", ".")) else "_" for ch in (root_id or "snap"))
+        short_sha = f"_{sha[:12]}" if sha else ""
+        dest = out_dir / f"{safe_id}{short_sha}.civ5snap"
+
+        if dest.exists():
+            if not sha or hashlib.sha256(dest.read_bytes()).hexdigest() == sha:
+                with self._lock:
+                    self._verified[cache_key] = dest
+                    self.hits += 1
+                return dest
+
+        if snap_url.startswith(("http://", "https://")):
+            url = snap_url
+        else:
+            url = f"{self.learner_url}/{snap_url.lstrip('/')}"
+        headers = {"If-None-Match": f'"{sha}"'} if (dest.exists() and sha) else {}
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = resp.read()
+                got_sha = hashlib.sha256(data).hexdigest()
+                if sha and got_sha != sha:
+                    raise ValueError(f"SHA mismatch for save_snap/{root_id}: got {got_sha} != {sha}")
+                _atomic_write_bytes(dest, data)
+                with self._lock:
+                    self._verified[cache_key] = dest
+                    self.downloads += 1
+                return dest
+        except urllib.error.HTTPError as exc:
+            if exc.code == 304 and dest.exists():
+                with self._lock:
+                    self._verified[cache_key] = dest
+                    self.hits += 1
+                return dest
+            raise
+
 
 def fetch_match_spec(learner_url: str, timeout: float = 15.0) -> Tuple[int, Optional[Dict[str, Any]]]:
     url = learner_url.rstrip("/") + "/match_spec"
@@ -427,6 +576,7 @@ def upload_episode_dir(
     preparse: bool = True,
     compress: str = "none",
     timeout: float = 30.0,
+    v_true_weights: Optional[Any] = None,
 ) -> Tuple[int, str]:
     """Upload finished episode directory via COEV1BIN `/submit_parsed` with auto-fallback to `/submit_episode`."""
     if preparse and _pack_episode_coev1 is not None:
@@ -438,6 +588,7 @@ def upload_episode_dir(
                 major_gamma_shape=spec.get("major_gamma_shape"),
                 minor_gamma=spec.get("minor_gamma"),
                 compute_aux=spec.get("compute_aux"),
+                v_true_weights=v_true_weights,
             )
             if coev1_bytes is not None:
                 status = post_episode_parsed(learner_url, coev1_bytes, timeout=timeout)
@@ -504,6 +655,45 @@ def _resolve_episode_handicap_and_era(spec: Dict[str, Any]) -> Tuple[str, bool, 
     return cli_handicap, is_hard_opp, opp_handicap, opp_pct, start_era
 
 
+def _build_headless_cmd(
+    task: Dict[str, Any],
+    spec: Dict[str, Any],
+    gdir: Path,
+    cli_handicap: str,
+    start_era: str,
+) -> List[str]:
+    """Build `civ5-headless` CLI command, including `--load-save <path> --reseed` for save-fork episodes."""
+    seed = int(spec["seed"])
+    cmd = [
+        task["binary"],
+        "--db", task["db_path"],
+        "--text-db", "",
+        "--size", str(spec.get("size", "WORLDSIZE_SMALL")),
+        "--speed", str(spec.get("speed", "GAMESPEED_STANDARD")),
+        "--handicap", cli_handicap,
+        "--turns", str(spec["turns"]),
+        "--seed", str(seed),
+        "--summary", str(gdir / "summary.csv"),
+        "--events", str(gdir / "events.csv"),
+        "--wars", str(gdir / "wars.csv"),
+        "--logs", "",
+    ]
+    if spec.get("map"):
+        cmd += ["--map", str(spec["map"])]
+    if start_era:
+        cmd += ["--era", start_era]
+    if spec.get("players") is not None:
+        cmd += ["--players", str(int(spec["players"]))]
+    if spec.get("minors") is not None:
+        cmd += ["--minors", str(int(spec["minors"]))]
+    load_save = task.get("load_save_path") or spec.get("load_save")
+    if load_save:
+        cmd += ["--load-save", str(load_save)]
+        if spec.get("reseed", True):
+            cmd += ["--reseed"]
+    return cmd
+
+
 def _run_shared_episode(task: Dict[str, Any]) -> Tuple[str, int, int, float]:
     """Worker process: run ONE shared civ5-headless game emitting all 3 streams, upload 1 tar."""
     spec = task["match_spec"]
@@ -553,28 +743,7 @@ def _run_shared_episode(task: Dict[str, Any]) -> Tuple[str, int, int, float]:
             job["minors"] = int(spec["minors"])
         (gdir / "job.json").write_text(json.dumps(job), encoding="utf-8")
 
-        cmd = [
-            task["binary"],
-            "--db", task["db_path"],
-            "--text-db", "",
-            "--size", str(spec.get("size", "WORLDSIZE_SMALL")),
-            "--speed", str(spec.get("speed", "GAMESPEED_STANDARD")),
-            "--handicap", cli_handicap,
-            "--turns", str(spec["turns"]),
-            "--seed", str(seed),
-            "--summary", str(gdir / "summary.csv"),
-            "--events", str(gdir / "events.csv"),
-            "--wars", str(gdir / "wars.csv"),
-            "--logs", "",
-        ]
-        if spec.get("map"):
-            cmd += ["--map", str(spec["map"])]
-        if start_era:
-            cmd += ["--era", start_era]
-        if spec.get("players") is not None:
-            cmd += ["--players", str(int(spec["players"]))]
-        if spec.get("minors") is not None:
-            cmd += ["--minors", str(int(spec["minors"]))]
+        cmd = _build_headless_cmd(task, spec, gdir, cli_handicap, start_era)
 
         env = dict(os.environ)
         for stale_k in (
@@ -741,6 +910,7 @@ def _run_shared_episode(task: Dict[str, Any]) -> Tuple[str, int, int, float]:
                 preparse=bool(task.get("preparse", False)),
                 compress=task.get("compress", "none"),
                 timeout=30.0,
+                v_true_weights=task.get("v_true_adjudicator_path"),
             )
     finally:
         shutil.rmtree(gdir, ignore_errors=True)
@@ -864,6 +1034,8 @@ def run_coev_actor_fleet(args: argparse.Namespace) -> None:
                 ec_path = cache.ensure_policy("econ", ec_spec, protected_paths=prot) if ec_spec else None
                 if ec_path is not None:
                     prot.add(ec_path)
+                adj_path = cache.ensure_adjudicator(spec.get("v_true_adjudicator"))
+                save_snap_path = cache.ensure_save_snap(spec, saves_dir=shm_dir / "saves")
             except Exception as exc:
                 _log(f"policy download error: {exc}")
                 stop_event.wait(timeout=2.0)
@@ -888,6 +1060,8 @@ def run_coev_actor_fleet(args: argparse.Namespace) -> None:
                 "diplo_weights": str(d_path) if d_path else None,
                 "civics_weights": str(cv_path) if cv_path else None,
                 "econ_weights": str(ec_path) if ec_path else None,
+                "v_true_adjudicator_path": str(adj_path) if adj_path else None,
+                "load_save_path": str(save_snap_path) if save_snap_path else None,
             }
         return None
 
