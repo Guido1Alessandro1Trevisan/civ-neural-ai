@@ -3732,8 +3732,9 @@ class CoEvLearnerServer:
         # Dual-Magnet piKL / R-NaD Anchors:
         #   1. `self.major_anchor` (pi_0): STRICTLY IMMUTABLE initial anchor (NEVER overwritten!)
         #   2. `self.major_ema_anchor` (pi_EMA): moving EMA magnet refreshed every --ema-anchor-refresh-every updates
-        # Offload frozen anchors to minor_device (cuda:1) when 2 GPUs are available to overlap eval with major_device!
-        self.major_anchor_device = self.minor_device if (self.major_device != self.minor_device) else self.major_device
+        # Keep frozen Major anchors on major_device (cuda:0) so they never contend with
+        # minor_device (cuda:1) specialist threads or risk cross-GPU lock/event deadlocks.
+        self.major_anchor_device = self.major_device
         self.major_anchor: Optional[torch.nn.Module] = None
         if self.kl_fixed_coef > 0.0:
             anchor_path = args.bc_anchor or (str(init_major_path) if init_major_path else None)

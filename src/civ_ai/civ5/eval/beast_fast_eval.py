@@ -121,6 +121,19 @@ def build_suite_jobs(suite: Dict[str, Any], default_binary: str) -> List[Dict[st
         specialists_all_seats=specialists_all,
         extra_env=extra_env or None,
     )
+    if suite.get("solo_1v5"):
+        # Rotate the single NN seat across seats 0..5 (0x01..0x20) so all 2*pairs games are
+        # unique & seat-balanced (e.g. side="e" gets seat (i*2)%6, side="o" gets seat (i*2+1)%6).
+        for idx, j in enumerate(jobs):
+            seat = idx % 6
+            smask = f"0x{1 << seat:02x}"
+            j["env"]["CIV5_NN_MASK"] = smask
+            j["env"]["CIV5_VARIANT_MASK"] = smask
+            for mk in ("CIV5_TACTICAL_NN_MASK", "CIV5_DIPLO_NN_MASK", "CIV5_CIVICS_NN_MASK", "CIV5_ECON_NN_MASK"):
+                if mk in j["env"]:
+                    j["env"][mk] = smask
+            j["side"] = f"p{seat}"
+            j["dir"] = f"{j['pair_key']}_p{seat}"
     h_key = str(opp_handicap or "").lower()
     if "deity" in h_key:
         h_mult = 1.50

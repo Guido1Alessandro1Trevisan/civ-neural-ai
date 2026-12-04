@@ -1,0 +1,598 @@
+diff --git a/CvGameCoreDLL_Expansion2/CvBuilderTaskingAI.cpp b/CvGameCoreDLL_Expansion2/CvBuilderTaskingAI.cpp
+index 026a1ec..25ba3c4 100644
+--- a/CvGameCoreDLL_Expansion2/CvBuilderTaskingAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvBuilderTaskingAI.cpp
+@@ -1326,7 +1326,7 @@ void CvBuilderTaskingAI::UpdateCanalPlots()
+ 	}
+ }
+ 
+-vector<BuilderDirective> CvBuilderTaskingAI::GetDirectives()
++const vector<BuilderDirective>& CvBuilderTaskingAI::GetDirectives() const
+ {
+ 	return m_directives;
+ }
+@@ -1343,12 +1343,12 @@ BuilderDirective CvBuilderTaskingAI::GetAssignedDirective(CvUnit* pUnit)
+ 	return BuilderDirective();
+ }
+ 
+-void CvBuilderTaskingAI::SetAssignedDirective(CvUnit* pUnit, BuilderDirective eDirective)
++void CvBuilderTaskingAI::SetAssignedDirective(CvUnit* pUnit, const BuilderDirective& eDirective)
+ {
+ 	m_assignedDirectives[pUnit->GetID()] = eDirective;
+ }
+ 
+-bool CvBuilderTaskingAI::CanUnitPerformDirective(CvUnit* pUnit, BuilderDirective eDirective, bool bTestEra)
++bool CvBuilderTaskingAI::CanUnitPerformDirective(CvUnit* pUnit, const BuilderDirective& eDirective, bool bTestEra)
+ {
+ 	if (eDirective.m_eBuild == NO_BUILD)
+ 		return false;
+@@ -1392,7 +1392,7 @@ int CvBuilderTaskingAI::GetTurnsToBuild(const CvUnit* pUnit, BuildTypes eBuild,
+ }
+ 
+ //returns true if sucessful, false otherwise
+-bool CvBuilderTaskingAI::ExecuteWorkerMove(CvUnit* pUnit, BuilderDirective aDirective)
++bool CvBuilderTaskingAI::ExecuteWorkerMove(CvUnit* pUnit, const BuilderDirective& aDirective)
+ {
+ 	bool bSuccessful = false;
+ 
+@@ -1717,6 +1717,7 @@ void CvBuilderTaskingAI::UpdateImprovementPlots()
+ 	LogDirectives(allDirectives);
+ 
+ 	m_directives.clear();
++	m_directives.reserve(allDirectives.size());
+ 	m_assignedDirectives.clear();
+ 	for (vector<OptionWithScore<BuilderDirective>>::iterator it = allDirectives.begin(); it != allDirectives.end(); ++it)
+ 		m_directives.push_back(it->option);
+@@ -2503,7 +2504,7 @@ int CvBuilderTaskingAI::GetFutureYields(ImprovementTypes eImprovement, YieldType
+ }
+ 
+ /// Evaluating a plot to determine what improvement could be best there
+-void CvBuilderTaskingAI::AddImprovingPlotsDirective(vector<OptionWithScore<BuilderDirective>> &aDirectives, CvPlot* pPlot, CvCity* pCity, const vector<BuildTypes> aBuildsToConsider)
++void CvBuilderTaskingAI::AddImprovingPlotsDirective(vector<OptionWithScore<BuilderDirective>> &aDirectives, CvPlot* pPlot, CvCity* pCity, const vector<BuildTypes>& aBuildsToConsider)
+ {
+ 	ImprovementTypes eExistingImprovement = pPlot->getImprovementType();
+ 
+@@ -4875,7 +4876,7 @@ void CvBuilderTaskingAI::LogYieldInfo(const CvString& strNewLogStr, CvPlayer* pP
+ }
+ 
+ /// Logs all the directives for the unit
+-void CvBuilderTaskingAI::LogDirectives(vector<OptionWithScore<BuilderDirective>> directives)
++void CvBuilderTaskingAI::LogDirectives(const vector<OptionWithScore<BuilderDirective>>& directives)
+ {
+ 	if(!m_bLogging)
+ 		return;
+@@ -4895,7 +4896,7 @@ void CvBuilderTaskingAI::LogDirectives(vector<OptionWithScore<BuilderDirective>>
+ 	}
+ }
+ 
+-void CvBuilderTaskingAI::LogDirective(BuilderDirective directive, int iWeight, bool bChosen)
++void CvBuilderTaskingAI::LogDirective(const BuilderDirective& directive, int iWeight, bool bChosen)
+ {
+ 	if(!m_bLogging)
+ 		return;
+diff --git a/CvGameCoreDLL_Expansion2/CvBuilderTaskingAI.h b/CvGameCoreDLL_Expansion2/CvBuilderTaskingAI.h
+index 6b4dcfe..dd4b897 100644
+--- a/CvGameCoreDLL_Expansion2/CvBuilderTaskingAI.h
++++ b/CvGameCoreDLL_Expansion2/CvBuilderTaskingAI.h
+@@ -163,12 +163,12 @@ public:
+ 	void UpdateRoutePlots(void);
+ 	void UpdateImprovementPlots(void);
+ 
+-	bool CanUnitPerformDirective(CvUnit* pUnit, BuilderDirective eDirective, bool bTestEra = false);
++	bool CanUnitPerformDirective(CvUnit* pUnit, const BuilderDirective& eDirective, bool bTestEra = false);
+ 	int GetTurnsToBuild(const CvUnit* pUnit, BuildTypes eBuild, const CvPlot* pPlot) const;
+-	vector<BuilderDirective> GetDirectives();
+-	bool ExecuteWorkerMove(CvUnit* pUnit, BuilderDirective aDirective);
++	const vector<BuilderDirective>& GetDirectives() const;
++	bool ExecuteWorkerMove(CvUnit* pUnit, const BuilderDirective& aDirective);
+ 
+-	void AddImprovingPlotsDirective(vector<OptionWithScore<BuilderDirective>> &aDirectives, CvPlot* pPlot, CvCity* pWorkingCity, const vector<BuildTypes> aBuildsToConsider);
++	void AddImprovingPlotsDirective(vector<OptionWithScore<BuilderDirective>> &aDirectives, CvPlot* pPlot, CvCity* pWorkingCity, const vector<BuildTypes>& aBuildsToConsider);
+ 	void AddRouteOrRepairDirective(vector<OptionWithScore<BuilderDirective>>& aDirectives, CvPlot* pPlot, RouteTypes eRoute, PlotBuildScore plotBuildScore, RoutePurpose ePurpose);
+ 	void AddRouteDirective(vector<OptionWithScore<BuilderDirective>>& aDirectives, CvPlot* pPlot, RouteTypes eRoute, PlotBuildScore plotBuildScore);
+ 	void AddRemoveRouteDirective(vector<OptionWithScore<BuilderDirective>> &aDirectives, CvPlot* pPlot, int iNetGoldTimes100);
+@@ -199,7 +199,7 @@ public:
+ 	BuildTypes GetBuildRoute(RouteTypes eRoute) const;
+ 
+ 	BuilderDirective GetAssignedDirective(CvUnit* pUnit);
+-	void SetAssignedDirective(CvUnit* pUnit, BuilderDirective eDirective);
++	void SetAssignedDirective(CvUnit* pUnit, const BuilderDirective& eDirective);
+ 
+ 	static void LogInfo(const CvString& str, CvPlayer* pPlayer, bool bWriteToOutput = false);
+ 	static void LogYieldInfo(const CvString& strNewLogStr, CvPlayer* pPlayer); //Log yield related info to BuilderTaskingYieldLog.csv.
+@@ -220,8 +220,8 @@ protected:
+ 	typedef pair<int, int> PlotPair;
+ 	typedef pair<PlotPair, pair<RouteTypes, bool>> PlannedRoute;
+ 
+-	void LogDirectives(vector<OptionWithScore<BuilderDirective>> directives);
+-	void LogDirective(BuilderDirective directive, int iWeight, bool bChosen = false);
++	void LogDirectives(const vector<OptionWithScore<BuilderDirective>>& directives);
++	void LogDirective(const BuilderDirective& directive, int iWeight, bool bChosen = false);
+ 
+ 	void ConnectCitiesToCapital(CvCity* pPlayerCapital, CvCity* pTargetCity, BuildTypes eBuild, RouteTypes eRoute);
+ 	void ConnectCitiesForShortcuts(CvCity* pCity1, CvCity* pCity2, BuildTypes eBuild, RouteTypes eRoute);
+diff --git a/CvGameCoreDLL_Expansion2/CvEconomicAI.h b/CvGameCoreDLL_Expansion2/CvEconomicAI.h
+index 6df3824..ce87bf2 100644
+--- a/CvGameCoreDLL_Expansion2/CvEconomicAI.h
++++ b/CvGameCoreDLL_Expansion2/CvEconomicAI.h
+@@ -75,6 +75,23 @@ struct CvExplorationPlotSet
+ 
+ 	void ChangeValue(int iPlotIndex, int iRange, int iChange);
+ 	int GetValue(int iPlotIndex, int iRange) const;
++	bool TryGetValue(int iPlotIndex, int iRange, int& iOutValue) const
++	{
++		std::tr1::unordered_map<int, ExploreEntry>::const_iterator it = m_aValues.find(iPlotIndex);
++		if (it == m_aValues.end())
++			return false;
++
++		int iRet = 0;
++		if (iRange >= 1)
++			iRet += it->second.value[0];
++		if (iRange >= 2)
++			iRet += it->second.value[1];
++		if (iRange >= 3)
++			iRet += it->second.value[2];
++
++		iOutValue = iRet;
++		return true;
++	}
+ 
+ 	void clear() { m_aValues.clear(); }
+ 	size_t size() const { return m_aValues.size(); }
+diff --git a/CvGameCoreDLL_Expansion2/CvHomelandAI.cpp b/CvGameCoreDLL_Expansion2/CvHomelandAI.cpp
+index 1985073..3734efc 100644
+--- a/CvGameCoreDLL_Expansion2/CvHomelandAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvHomelandAI.cpp
+@@ -265,7 +265,13 @@ CvPlot* CvHomelandAI::GetBestExploreTarget(const CvUnit* pUnit, int iMaxTurns) c
+ 
+ 	CvEconomicAI* pEconomicAI = m_pPlayer->GetEconomicAI();
+ 
+-	CvExplorationPlotSet vExplorePlots = pEconomicAI->GetExplorationPlots(pUnit);
++	const DomainTypes eUnitDomain = pUnit->getDomainType();
++	const bool bExploreLand = (eUnitDomain == DOMAIN_LAND);
++	const bool bExploreCoast = (eUnitDomain != DOMAIN_LAND || pUnit->IsHasEmbarkAbility());
++	const bool bExploreOcean = pUnit->CanStayInOcean();
++	const CvExplorationPlotSet& vExploreLand = pEconomicAI->GetExplorationPlots(EXPLORATION_LAND);
++	const CvExplorationPlotSet& vExploreCoast = pEconomicAI->GetExplorationPlots(EXPLORATION_COAST);
++	const CvExplorationPlotSet& vExploreOcean = pEconomicAI->GetExplorationPlots(EXPLORATION_OCEAN);
+ 
+ 	//sort by distance to capital or to unit
+ 	int iRefX = pUnit ? pUnit->getX() : m_pPlayer->getCapitalCity()->getX();
+@@ -395,7 +401,17 @@ CvPlot* CvHomelandAI::GetBestExploreTarget(const CvUnit* pUnit, int iMaxTurns) c
+ 			}
+ 		}
+ 
+-		int iPlotScore = vExplorePlots.GetValue(reachablePlot->iPlotIndex, iPlotVisibilityRange); // TODO should be visibility range including embarkation status change
++		int iPlotScore = 0; // TODO should be visibility range including embarkation status change
++		if (bExploreLand && vExploreLand.TryGetValue(reachablePlot->iPlotIndex, iPlotVisibilityRange, iPlotScore))
++		{
++		}
++		else if (bExploreCoast && vExploreCoast.TryGetValue(reachablePlot->iPlotIndex, iPlotVisibilityRange, iPlotScore))
++		{
++		}
++		else if (bExploreOcean)
++		{
++			vExploreOcean.TryGetValue(reachablePlot->iPlotIndex, iPlotVisibilityRange, iPlotScore);
++		}
+ 
+ 		if (pUnit->canSellExoticGoods(pEvalPlot))
+ 		{
+@@ -2905,14 +2921,27 @@ bool CvHomelandAI::ExecuteExplorerMoves(CvUnit* pUnit)
+ 		}
+ 	}
+ 
+-	CvExplorationPlotSet vExplorePlots = m_pPlayer->GetEconomicAI()->GetExplorationPlots(pUnit);
+-
+ 	//step 3: if we have a leftover path to a far-away (expensive) target an it's still good, then reuse it!
+ 	if (pUnit->GetMissionAIType() == MISSIONAI_EXPLORE && pUnit->GetMissionAIPlot() && !pUnit->hasMoved() && plotDistance(*pUnit->plot(), *pUnit->GetMissionAIPlot()) > 10)
+ 	{
+ 		CvPlot* pDestPlot = pUnit->GetMissionAIPlot();
++		CvEconomicAI* pEconomicAI = m_pPlayer->GetEconomicAI();
++		const int iDestPlotIndex = pDestPlot->GetPlotIndex();
++		const int iVisRange = pUnit->visibilityRange();
++		const DomainTypes eUnitDomain = pUnit->getDomainType();
++		int iDestExploreVal = 0;
++		if (eUnitDomain == DOMAIN_LAND && pEconomicAI->GetExplorationPlots(EXPLORATION_LAND).TryGetValue(iDestPlotIndex, iVisRange, iDestExploreVal))
++		{
++		}
++		else if ((eUnitDomain != DOMAIN_LAND || pUnit->IsHasEmbarkAbility()) && pEconomicAI->GetExplorationPlots(EXPLORATION_COAST).TryGetValue(iDestPlotIndex, iVisRange, iDestExploreVal))
++		{
++		}
++		else if (pUnit->CanStayInOcean())
++		{
++			pEconomicAI->GetExplorationPlots(EXPLORATION_OCEAN).TryGetValue(iDestPlotIndex, iVisRange, iDestExploreVal);
++		}
+ 
+-		if (vExplorePlots.GetValue(pDestPlot->GetPlotIndex(), pUnit->visibilityRange()) > 0)
++		if (iDestExploreVal > 0)
+ 		{
+ 			pUnit->GeneratePath(pDestPlot, iMoveFlags);
+ 			//verify that we don't move into danger ...
+@@ -3131,7 +3160,7 @@ bool CvHomelandAI::ExecuteOpportunisticSettlementMoves(CvUnit* pUnit)
+ }
+ 
+ // Higher weight means better directive
+-static int GetDirectiveWeight(BuilderDirective eDirective, int iBuildTurns, int iMoveTurns)
++static int GetDirectiveWeight(const BuilderDirective& eDirective, int iBuildTurns, int iMoveTurns)
+ {
+ 	int iScore = eDirective.m_plotBuildScore.GetPriorityScore();
+ 
+@@ -3163,7 +3192,7 @@ static int GetDirectiveWeight(BuilderDirective eDirective, int iBuildTurns, int
+ 		return -(iScore * iScore) * (1 + iBuildTime);
+ }
+ 
+-static bool IsBestDirectiveForPlot(BuilderDirective eDirective, vector<BuilderDirective> aDirectives)
++static bool IsBestDirectiveForPlot(const BuilderDirective& eDirective, const vector<BuilderDirective>& aDirectives)
+ {
+ 	if (eDirective.m_eBuild == NO_BUILD)
+ 		return false;
+@@ -3171,9 +3200,9 @@ static bool IsBestDirectiveForPlot(BuilderDirective eDirective, vector<BuilderDi
+ 	CvBuildInfo* pkBuildInfo = GC.getBuildInfo(eDirective.m_eBuild);
+ 
+ 	int iDirectiveScore = eDirective.m_plotBuildScore.GetMaxScore();
+-	for (vector<BuilderDirective>::iterator it = aDirectives.begin(); it != aDirectives.end(); ++it)
++	for (vector<BuilderDirective>::const_iterator it = aDirectives.begin(); it != aDirectives.end(); ++it)
+ 	{
+-		BuilderDirective eOtherDirective = *it;
++		const BuilderDirective& eOtherDirective = *it;
+ 		if (eDirective.m_eBuild == eOtherDirective.m_eBuild)
+ 			continue;
+ 
+@@ -3205,7 +3234,7 @@ static bool IsBestDirectiveForPlot(BuilderDirective eDirective, vector<BuilderDi
+ 	return true;
+ }
+ 
+-int CvHomelandAI::GetBuilderNumTurnsAway(CvUnit* pUnit, BuilderDirective eDirective, const std::map<CvUnit*, ReachablePlots>& allWorkersReachablePlots) const
++int CvHomelandAI::GetBuilderNumTurnsAway(CvUnit* pUnit, const BuilderDirective& eDirective, const std::map<CvUnit*, ReachablePlots>& allWorkersReachablePlots) const
+ {
+ 	int iMoveTurns = INT_MAX;
+ 	CvPlot* pTarget = GC.getMap().plot(eDirective.m_sX, eDirective.m_sY);
+@@ -3229,10 +3258,10 @@ int CvHomelandAI::GetBuilderNumTurnsAway(CvUnit* pUnit, BuilderDirective eDirect
+ 
+ // Rescale all directive weights depending on nearest usable worker
+ vector<OptionWithScore<pair<CvUnit*, BuilderDirective>>> CvHomelandAI::GetWeightedDirectives(
+-	const vector<BuilderDirective> aDirectives, 
+-	const set<BuilderDirective> ignoredDirectives, 
+-	const list<int> allWorkers, 
+-	const set<int> ignoredWorkers, 
++	const vector<BuilderDirective>& aDirectives, 
++	const set<BuilderDirective>& ignoredDirectives, 
++	const list<int>& allWorkers, 
++	const set<int>& ignoredWorkers, 
+ 	const std::map<CvUnit*, ReachablePlots>& allWorkersReachablePlots,
+ 	bool bConsiderRegions) const
+ {
+@@ -3244,7 +3273,7 @@ vector<OptionWithScore<pair<CvUnit*, BuilderDirective>>> CvHomelandAI::GetWeight
+ 	//this is an ugly nested loop with quadratic complexity ...
+ 	for (vector<BuilderDirective>::const_iterator it = aDirectives.begin(); it != aDirectives.end(); ++it)
+ 	{
+-		BuilderDirective eDirective = *it;
++		const BuilderDirective& eDirective = *it;
+ 		if (ignoredDirectives.find(eDirective) != ignoredDirectives.end())
+ 			aWeightedDirectives.push_back(OptionWithScore<pair<CvUnit*, BuilderDirective>>(make_pair<CvUnit*, BuilderDirective>(NULL, eDirective), INT_MIN));
+ 
+@@ -3434,7 +3463,7 @@ void CvHomelandAI::ExecuteWorkerMoves()
+ 	}
+ 
+ 	CvBuilderTaskingAI* pBuilderTaskingAI = m_pPlayer->GetBuilderTaskingAI();
+-	vector<BuilderDirective> topDirectives = pBuilderTaskingAI->GetDirectives();
++	const vector<BuilderDirective>& topDirectives = pBuilderTaskingAI->GetDirectives();
+ 	set<BuilderDirective> ignoredDirectives;
+ 
+ 	// Keep track of some states to recalculate directive scores during processing
+@@ -3637,6 +3666,7 @@ void CvHomelandAI::ExecuteWorkerMoves()
+ 			}
+ 
+ 			std::vector<OptionWithScore<BuilderDirective>> aNewBuilderDirectives;
++			aNewBuilderDirectives.reserve(aDistanceWeightedDirectives.size());
+ 
+ 			const CvCity* pOwningCity = pDirectivePlot->getEffectiveOwningCity();
+ 			if (!pOwningCity && eImprovement != NO_IMPROVEMENT)
+@@ -3991,6 +4021,7 @@ void CvHomelandAI::ExecuteWorkerMoves()
+ 			stable_sort(aNewBuilderDirectives.begin(), aNewBuilderDirectives.end());
+ 
+ 			std::vector<BuilderDirective> aNewDirectives;
++			aNewDirectives.reserve(aNewBuilderDirectives.size());
+ 			for (vector<OptionWithScore<BuilderDirective>>::const_iterator it = aNewBuilderDirectives.begin(); it != aNewBuilderDirectives.end(); ++it)
+ 				aNewDirectives.push_back(it->option);
+ 
+diff --git a/CvGameCoreDLL_Expansion2/CvHomelandAI.h b/CvGameCoreDLL_Expansion2/CvHomelandAI.h
+index b1ef39c..c15467b 100644
+--- a/CvGameCoreDLL_Expansion2/CvHomelandAI.h
++++ b/CvGameCoreDLL_Expansion2/CvHomelandAI.h
+@@ -345,15 +345,15 @@ private:
+ 
+ 	CvPlot* FindArchaeologistTarget(CvUnit *pUnit);
+ 	vector<OptionWithScore<pair<CvUnit*, BuilderDirective>>> GetWeightedDirectives(
+-		const vector<BuilderDirective> aDirectives, 
+-		const set<BuilderDirective> ignoredDirectives, 
+-		const list<int> allWorkers, 
+-		const set<int> ignoredWorkers, 
++		const vector<BuilderDirective>& aDirectives, 
++		const set<BuilderDirective>& ignoredDirectives, 
++		const list<int>& allWorkers, 
++		const set<int>& ignoredWorkers, 
+ 		const std::map<CvUnit*, ReachablePlots>& allWorkersReachablePlots,
+ 		bool bConsiderRegions) const;
+ 	int GetBuilderNumTurnsAway(
+ 		CvUnit* pUnit, 
+-		BuilderDirective eDirective, 
++		const BuilderDirective& eDirective, 
+ 		const std::map<CvUnit*, ReachablePlots>& allWorkersReachablePlots) const;
+ 
+ 	void UnitProcessed(int iID);
+diff --git a/CvGameCoreDLL_Expansion2/CvTacticalAnalysisMap.cpp b/CvGameCoreDLL_Expansion2/CvTacticalAnalysisMap.cpp
+index a60bf53..6f91e61 100644
+--- a/CvGameCoreDLL_Expansion2/CvTacticalAnalysisMap.cpp
++++ b/CvGameCoreDLL_Expansion2/CvTacticalAnalysisMap.cpp
+@@ -551,30 +551,39 @@ void CvTacticalAnalysisMap::EstablishZoneNeighborhood()
+ 		for (int j=0; j<iH; j++)
+ 		{
+ 			CvPlot* pA = GC.getMap().plot(i,j);
++			int iA = pA ? m_vPlotZoneID[pA->GetPlotIndex()] : 0;
++			if (iA == 0)
++				continue;
++
+ 			CvPlot* pB = GC.getMap().plot(i,j+1); //next row
+ 			CvPlot* pC = GC.getMap().plot(i+1,j); //next col
+ 
+-			int iA = pA ? GetDominanceZoneID(pA->GetPlotIndex()) : 0;
+-			int iB = pB ? GetDominanceZoneID(pB->GetPlotIndex()) : 0;
+-			int iC = pC ? GetDominanceZoneID(pC->GetPlotIndex()) : 0;
++			int iB = pB ? m_vPlotZoneID[pB->GetPlotIndex()] : 0;
++			int iC = pC ? m_vPlotZoneID[pC->GetPlotIndex()] : 0;
+ 
++			CvTacticalDominanceZone* pZoneA = NULL;
+ 			//ID 0 is the "unknown zone"
+-			if (iA!=0 && iB!=0)
++			if (iB!=0 && iA!=iB)
+ 			{
+-				if (GetZoneByID(iA)->GetTerritoryType()!=TACTICAL_TERRITORY_NONE ||
+-					GetZoneByID(iB)->GetTerritoryType()!=TACTICAL_TERRITORY_NONE)
++				pZoneA = GetZoneByID(iA);
++				CvTacticalDominanceZone* pZoneB = GetZoneByID(iB);
++				if (pZoneA->GetTerritoryType()!=TACTICAL_TERRITORY_NONE ||
++					pZoneB->GetTerritoryType()!=TACTICAL_TERRITORY_NONE)
+ 				{
+-					GetZoneByID(iA)->AddNeighboringZone(iB);
+-					GetZoneByID(iB)->AddNeighboringZone(iA);
++					pZoneA->AddNeighboringZone(iB);
++					pZoneB->AddNeighboringZone(iA);
+ 				}
+ 			}
+-			if (iA!=0 && iC!=0)
++			if (iC!=0 && iA!=iC)
+ 			{
+-				if (GetZoneByID(iA)->GetTerritoryType()!=TACTICAL_TERRITORY_NONE ||
+-					GetZoneByID(iC)->GetTerritoryType()!=TACTICAL_TERRITORY_NONE)
++				if (!pZoneA)
++					pZoneA = GetZoneByID(iA);
++				CvTacticalDominanceZone* pZoneC = GetZoneByID(iC);
++				if (pZoneA->GetTerritoryType()!=TACTICAL_TERRITORY_NONE ||
++					pZoneC->GetTerritoryType()!=TACTICAL_TERRITORY_NONE)
+ 				{
+-					GetZoneByID(iA)->AddNeighboringZone(iC);
+-					GetZoneByID(iC)->AddNeighboringZone(iA);
++					pZoneA->AddNeighboringZone(iC);
++					pZoneC->AddNeighboringZone(iA);
+ 				}
+ 			}
+ 		}
+@@ -812,6 +821,23 @@ void CvTacticalAnalysisMap::CalculateMilitaryStrengths()
+ 		}
+ 	}
+ 
++	// Precompute enemy/friendly relationship per player once before the zone loop
++	bool abEnemy[MAX_CIV_PLAYERS];
++	bool abFriendly[MAX_CIV_PLAYERS];
++	const bool bIsMinor = thisPlayer.isMinorCiv();
++	const bool bIsMajor = thisPlayer.isMajorCiv();
++	const std::vector<PlayerTypes>& vThisPlayersAtWarWith = thisPlayer.GetPlayersAtWarWith();
++	const CvTeam& kOurTeam = GET_TEAM(eTeam);
++	for(int iPlayerLoop = 0; iPlayerLoop < MAX_CIV_PLAYERS; iPlayerLoop++)
++	{
++		CvPlayer& kPlayer = GET_PLAYER((PlayerTypes) iPlayerLoop);
++		abEnemy[iPlayerLoop] = kOurTeam.isAtWar(kPlayer.getTeam());
++		abFriendly[iPlayerLoop] =
++			(eTeam == kPlayer.getTeam()) || //on the same team
++			(bIsMinor && thisPlayer.GetMinorCivAI()->IsAllies(kPlayer.GetID())) || //for minors also count their ally as friendly
++			(bIsMajor && vThisPlayersAtWarWith==kPlayer.GetPlayersAtWarWith()); //for majors if we fight exactly the same enemies
++	}
++
+ 	// Loop through the dominance zones
+ 	for(unsigned int iI = 0; iI < m_vDominanceZones.size(); iI++)
+ 	{
+@@ -837,11 +863,8 @@ void CvTacticalAnalysisMap::CalculateMilitaryStrengths()
+ 		for(int iPlayerLoop = 0; iPlayerLoop < MAX_CIV_PLAYERS; iPlayerLoop++)
+ 		{
+ 			CvPlayer& kPlayer = GET_PLAYER((PlayerTypes) iPlayerLoop);
+-			bool bEnemy = GET_TEAM(eTeam).isAtWar(kPlayer.getTeam());
+-			bool bFriendly =
+-				(eTeam == kPlayer.getTeam()) || //on the same team
+-				(thisPlayer.isMinorCiv() && thisPlayer.GetMinorCivAI()->IsAllies(kPlayer.GetID())) || //for minors also count their ally as friendly
+-				(thisPlayer.isMajorCiv() && thisPlayer.GetPlayersAtWarWith()==kPlayer.GetPlayersAtWarWith()); //for majors if we fight exactly the same enemies
++			bool bEnemy = abEnemy[iPlayerLoop];
++			bool bFriendly = abFriendly[iPlayerLoop];
+ 
+ 			int iLoop;
+ 			for(CvUnit* pLoopUnit = kPlayer.firstUnit(&iLoop); pLoopUnit != NULL; pLoopUnit = kPlayer.nextUnit(&iLoop))
+@@ -869,13 +892,13 @@ void CvTacticalAnalysisMap::CalculateMilitaryStrengths()
+ 				if (pZoneCity)
+ 				{
+ 					iPlotDistance = plotDistance(*pPlot, *pZoneCity->plot());
+-					if (iPlotDistance>iMaxDistance && GetDominanceZoneID(pLoopUnit->plot()->GetPlotIndex()) != pZone->GetZoneID())
++					if (iPlotDistance>iMaxDistance && m_vPlotZoneID[pPlot->GetPlotIndex()] != pZone->GetZoneID())
+ 						continue; //unit is too far away and outside the zone
+ 				}
+ 				else
+ 				{
+ 					//if there is no city, the unit must be in the zone itself, distance is zero by definition
+-					if ( GetDominanceZoneID(pLoopUnit->plot()->GetPlotIndex()) != pZone->GetZoneID() )
++					if ( m_vPlotZoneID[pPlot->GetPlotIndex()] != pZone->GetZoneID() )
+ 						continue;
+ 				}
+ 
+diff --git a/CvGameCoreDLL_Expansion2/CvUnitMovement.cpp b/CvGameCoreDLL_Expansion2/CvUnitMovement.cpp
+index b32df3e..008f4da 100644
+--- a/CvGameCoreDLL_Expansion2/CvUnitMovement.cpp
++++ b/CvGameCoreDLL_Expansion2/CvUnitMovement.cpp
+@@ -407,6 +407,29 @@ int CvUnitMovement::MovementCostNoZOC(const CvUnit* pUnit, const CvPlot* pFromPl
+ 	return std::min(iCost, iMovesRemaining);
+ }
+ 
++//	--------------------------------------------------------------------------------
++static bool AnyAlwaysHostilePromotionExists()
++{
++	static int s_iCachedNumPromotions = -1;
++	static bool s_bResult = false;
++	const int iNumPromotions = GC.getNumPromotionInfos();
++	if (iNumPromotions != s_iCachedNumPromotions)
++	{
++		s_iCachedNumPromotions = iNumPromotions;
++		s_bResult = false;
++		for (int i = 0; i < iNumPromotions; ++i)
++		{
++			CvPromotionEntry* pkPromo = GC.getPromotionInfo((PromotionTypes)i);
++			if (pkPromo && pkPromo->IsAlwaysHostile())
++			{
++				s_bResult = true;
++				break;
++			}
++		}
++	}
++	return s_bResult;
++}
++
+ //	--------------------------------------------------------------------------------
+ bool CvUnitMovement::IsSlowedByZOC(const CvUnit* pUnit, const CvPlot* pFromPlot, const CvPlot* pToPlot, const PlotIndexContainer& plotsToIgnore)
+ {
+@@ -418,16 +441,29 @@ bool CvUnitMovement::IsSlowedByZOC(const CvUnit* pUnit, const CvPlot* pFromPlot,
+ 		return false;
+ 
+ 	TeamTypes eUnitTeam = pUnit->getTeam();
++	PlayerTypes eUnitOwner = pUnit->getOwner();
+ 	DomainTypes eUnitDomain = pUnit->getDomainType();
+ 	CvTeam& kUnitTeam = GET_TEAM(eUnitTeam);
++	const bool bAnyAlwaysHostile = AnyAlwaysHostilePromotionExists();
+ 
+ 	//there are only two plots we need to check
+-	DirectionTypes moveDir = directionXY(pFromPlot, pToPlot);
+-	int eRight = (int(moveDir) + 1) % 6;
+-	int eLeft = (int(moveDir) + 5) % 6;
++	CvPlot** aNeighbors = GC.getMap().getNeighborsUnchecked(pFromPlot);
++	int iMoveDir = NO_DIRECTION;
++	for (int d = 0; d < NUM_DIRECTION_TYPES; ++d)
++	{
++		if (aNeighbors[d] == pToPlot)
++		{
++			iMoveDir = d;
++			break;
++		}
++	}
++	if (iMoveDir == NO_DIRECTION)
++		iMoveDir = (int)directionXY(pFromPlot, pToPlot);
++	int eRight = (iMoveDir + 1) % 6;
++	int eLeft = (iMoveDir + 5) % 6;
+ 	CvPlot* aPlotsToCheck[2];
+-	aPlotsToCheck[0] = plotDirection(pFromPlot->getX(), pFromPlot->getY(), (DirectionTypes)eRight);
+-	aPlotsToCheck[1] = plotDirection(pFromPlot->getX(), pFromPlot->getY(), (DirectionTypes)eLeft);
++	aPlotsToCheck[0] = aNeighbors[eRight];
++	aPlotsToCheck[1] = aNeighbors[eLeft];
+ 	for (int iCount = 0; iCount<2; iCount++)
+ 	{
+ 		CvPlot* pAdjPlot = aPlotsToCheck[iCount];
+@@ -446,8 +482,15 @@ bool CvUnitMovement::IsSlowedByZOC(const CvUnit* pUnit, const CvPlot* pFromPlot,
+ 		IDInfo* pAdjUnitNode = pAdjPlot->headUnitNode();
+ 		while (pAdjUnitNode != NULL)
+ 		{
+-			//performance optimization; skip the expensive unit lookup for our own units
+-			if (pAdjUnitNode->eOwner == pUnit->getOwner())
++			//performance optimization; skip the expensive unit lookup for our own units or non-hostile teams
++			if (pAdjUnitNode->eOwner == eUnitOwner)
++			{
++				pAdjUnitNode = pAdjPlot->nextUnitNode(pAdjUnitNode);
++				continue;
++			}
++
++			TeamTypes eLoopUnitTeam = GET_PLAYER(pAdjUnitNode->eOwner).getTeam();
++			if (!bAnyAlwaysHostile && eLoopUnitTeam != BARBARIAN_TEAM && !kUnitTeam.isAtWar(eLoopUnitTeam))
+ 			{
+ 				pAdjUnitNode = pAdjPlot->nextUnitNode(pAdjUnitNode);
+ 				continue;
+@@ -471,7 +514,6 @@ bool CvUnitMovement::IsSlowedByZOC(const CvUnit* pUnit, const CvPlot* pFromPlot,
+ 				continue;
+ 
+ 			// At war with this unit's team?
+-			TeamTypes eLoopUnitTeam = pLoopUnit->getTeam();
+ 			if (eLoopUnitTeam == BARBARIAN_TEAM || kUnitTeam.isAtWar(eLoopUnitTeam) || pLoopUnit->isAlwaysHostile(*pAdjPlot))
+ 			{
+ 				// Same Domain?
+@@ -523,16 +565,29 @@ bool CvUnitMovement::IsSlowedByZOC(const CvUnit* pUnit, const CvPlot* pFromPlot,
+ 		return false;
+ 
+ 	TeamTypes eUnitTeam = pUnit->getTeam();
++	PlayerTypes eUnitOwner = pUnit->getOwner();
+ 	DomainTypes eUnitDomain = pUnit->getDomainType();
+ 	CvTeam& kUnitTeam = GET_TEAM(eUnitTeam);
++	const bool bAnyAlwaysHostile = AnyAlwaysHostilePromotionExists();
+ 
+ 	//there are only two plots we need to check
+-	DirectionTypes moveDir = directionXY(pFromPlot, pToPlot);
+-	int eRight = (int(moveDir) + 1) % 6;
+-	int eLeft = (int(moveDir) + 5) % 6;
++	CvPlot** aNeighbors = GC.getMap().getNeighborsUnchecked(pFromPlot);
++	int iMoveDir = NO_DIRECTION;
++	for (int d = 0; d < NUM_DIRECTION_TYPES; ++d)
++	{
++		if (aNeighbors[d] == pToPlot)
++		{
++			iMoveDir = d;
++			break;
++		}
++	}
++	if (iMoveDir == NO_DIRECTION)
++		iMoveDir = (int)directionXY(pFromPlot, pToPlot);
++	int eRight = (iMoveDir + 1) % 6;
++	int eLeft = (iMoveDir + 5) % 6;
+ 	CvPlot* aPlotsToCheck[2];
+-	aPlotsToCheck[0] = plotDirection(pFromPlot->getX(), pFromPlot->getY(), (DirectionTypes)eRight);
+-	aPlotsToCheck[1] = plotDirection(pFromPlot->getX(), pFromPlot->getY(), (DirectionTypes)eLeft);
++	aPlotsToCheck[0] = aNeighbors[eRight];
++	aPlotsToCheck[1] = aNeighbors[eLeft];
+ 	for (int iCount = 0; iCount<2; iCount++)
+ 	{
+ 		CvPlot* pAdjPlot = aPlotsToCheck[iCount];
+@@ -544,15 +599,22 @@ bool CvUnitMovement::IsSlowedByZOC(const CvUnit* pUnit, const CvPlot* pFromPlot,
+ 			return true;
+ 
+ 		// units need to be visible
+-		if (!pAdjPlot->isVisible(pUnit->getTeam()))
++		if (!pAdjPlot->isVisible(eUnitTeam))
+ 			continue;
+ 
+ 		// Loop through all units to see if there's an enemy unit here
+ 		IDInfo* pAdjUnitNode = pAdjPlot->headUnitNode();
+ 		while (pAdjUnitNode != NULL)
+ 		{
+-			//performance optimization; skip the expensive unit lookup for our own units
+-			if (pAdjUnitNode->eOwner == pUnit->getOwner())
++			//performance optimization; skip the expensive unit lookup for our own units or non-hostile teams
++			if (pAdjUnitNode->eOwner == eUnitOwner)
++			{
++				pAdjUnitNode = pAdjPlot->nextUnitNode(pAdjUnitNode);
++				continue;
++			}
++
++			TeamTypes eLoopUnitTeam = GET_PLAYER(pAdjUnitNode->eOwner).getTeam();
++			if (!bAnyAlwaysHostile && !kUnitTeam.isAtWar(eLoopUnitTeam))
+ 			{
+ 				pAdjUnitNode = pAdjPlot->nextUnitNode(pAdjUnitNode);
+ 				continue;
+@@ -576,7 +638,6 @@ bool CvUnitMovement::IsSlowedByZOC(const CvUnit* pUnit, const CvPlot* pFromPlot,
+ 				continue;
+ 
+ 			// At war with this unit's team?
+-			TeamTypes eLoopUnitTeam = pLoopUnit->getTeam();
+ 			if (kUnitTeam.isAtWar(eLoopUnitTeam) || pLoopUnit->isAlwaysHostile(*pAdjPlot))
+ 			{
+ 				// Same Domain?

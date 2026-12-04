@@ -4,12 +4,13 @@
 #   --era TYPE        Starting era (ERA_ANCIENT default; e.g. ERA_CLASSICAL,
 #                     ERA_MEDIEVAL, ERA_RENAISSANCE) for instant mid-game starts.
 #   --save-turn N     Snapshot the live game at turn N into --save-out FILE
-#                     (serializes CvPreGame + CvGame via FMemoryStream).
+#                     (serializes CvPreGame + CvGame + CvMap + CvTeam[MAX_TEAMS]
+#                     + CvPlayer[MAX_PLAYERS] + SupportingClassData via FMemoryStream).
 #   --save-out FILE   Output path for the Turn-N snapshot (.civ5snap).
 #   --load-save FILE  Load a snapshot created by --save-turn/--save-out and
 #                     simulate --turns additional turns from that state.
-#   --reseed          When combined with --load-save, reseed CvGame::getJonRand()
-#                     from --seed for Common-Random-Number counterfactual forks.
+#   --reseed          When combined with --load-save, reseed game RNG
+#                     (getMapRand/getJonRand) from --seed for counterfactual forks.
 #
 # Apply:
 #   (cd "$SIM_DIR" && git apply --ignore-whitespace save_fork_host.diff)
@@ -78,7 +79,7 @@ diff --git a/host/main.cpp b/host/main.cpp
      CvPreGame::setClimate(static_cast<ClimateTypes>(info_id("CLIMATE_TEMPERATE", "climate")));
      CvPreGame::setSeaLevel(static_cast<SeaLevelTypes>(info_id("SEALEVEL_MEDIUM", "sea level")));
      CvPreGame::setCalendar(static_cast<CalendarTypes>(info_id("CALENDAR_DEFAULT", "calendar")));
-@@ -440,27 +450,58 @@
+@@ -440,27 +450,74 @@
      CvPreGame::setActivePlayer(static_cast<PlayerTypes>(0));
      CvPreGame::setGameStarted(true);   // the core picks random civs and city-states here
  
@@ -123,12 +124,28 @@ diff --git a/host/main.cpp b/host/main.cpp
 +        FMemoryStream stream(static_cast<int>(sz), buf.data(), false);
 +        CvPreGame::read(stream, true);
 +        game.Read(stream);
++        GC.getMap().Read(stream);
++        for (int t = 0; t < MAX_TEAMS; ++t) GET_TEAM(static_cast<TeamTypes>(t)).Read(stream);
++        for (int p = 0; p < MAX_PLAYERS; ++p) GET_PLAYER(static_cast<PlayerTypes>(p)).Read(stream);
++        game.ReadSupportingClassData(stream);
++        // Re-run resource monopoly check now that all players are loaded (CvGame::Read ran it before players existed).
++        if (MOD_BALANCE_RESOURCE_MONOPOLIES) {
++            for (int r = 0; r < GC.getNumResourceInfos(); ++r) {
++                for (int p = 0; p < MAX_MAJOR_CIVS; ++p) {
++                    const PlayerTypes ep = static_cast<PlayerTypes>(p);
++                    if (GET_PLAYER(ep).isAlive())
++                        GET_PLAYER(ep).CheckForMonopoly(static_cast<ResourceTypes>(r));
++                }
++            }
++        }
 +        if (o.reseed) {
 +            CvPreGame::setMapRandomSeed(o.seed);
++            CvPreGame::setSyncRandomSeed(o.seed * 7919u + 13u);
++            game.getMapRand().reseed(o.seed);
 +            game.getJonRand().reseed(o.seed * 7919u + 13u);
-+            std::fprintf(stderr, "[headless] loaded snapshot %s at turn %d (reseeded=%u)\n", o.load_save.c_str(), game.getGameTurn(), o.seed);
++            std::fprintf(stderr, "[headless] loaded snapshot %s at turn %d (reseeded=%u)\n", o.load_save.c_str(), game.getElapsedGameTurns(), o.seed);
 +        } else {
-+            std::fprintf(stderr, "[headless] loaded snapshot %s at turn %d\n", o.load_save.c_str(), game.getGameTurn());
++            std::fprintf(stderr, "[headless] loaded snapshot %s at turn %d\n", o.load_save.c_str(), game.getElapsedGameTurns());
 +        }
 +        report_players();
 +        for (const std::string& file : o.gameplay_lua)
@@ -157,19 +174,23 @@ diff --git a/host/main.cpp b/host/main.cpp
  
      // 7. Turn loop.
      headless::stage("turns");
-@@ -495,6 +536,18 @@
+@@ -495,6 +552,22 @@
              if (summary) write_summary(summary, reported);
              const double t_now = cpu_now();
              if (events) scan_events(events, wars, reported, t_now - t_turn);
-+            if (o.save_turn >= 0 && !o.save_out.empty() && reported == o.save_turn) {
++            if (o.save_turn >= 0 && !o.save_out.empty() && game.getElapsedGameTurns() == o.save_turn) {
 +                FMemoryStream stream(true);
 +                CvPreGame::write(stream);
 +                game.Write(stream);
++                GC.getMap().Write(stream);
++                for (int t = 0; t < MAX_TEAMS; ++t) GET_TEAM(static_cast<TeamTypes>(t)).Write(stream);
++                for (int p = 0; p < MAX_PLAYERS; ++p) GET_PLAYER(static_cast<PlayerTypes>(p)).Write(stream);
++                game.WriteSupportingClassData(stream);
 +                FILE* sf = std::fopen(o.save_out.c_str(), "wb");
 +                if (!sf || std::fwrite(stream.GetBuf(), 1, stream.GetEOF(), sf) != stream.GetEOF()) {
 +                    std::fprintf(stderr, "[headless] failed to write snapshot %s\n", o.save_out.c_str());
 +                } else {
-+                    std::fprintf(stderr, "[headless] saved snapshot %s at turn %d (%u bytes)\n", o.save_out.c_str(), reported, stream.GetEOF());
++                    std::fprintf(stderr, "[headless] saved snapshot %s at turn %d (%u bytes)\n", o.save_out.c_str(), game.getElapsedGameTurns(), stream.GetEOF());
 +                }
 +                if (sf) std::fclose(sf);
 +            }
