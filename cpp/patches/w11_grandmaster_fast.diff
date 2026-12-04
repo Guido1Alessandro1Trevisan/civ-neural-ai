@@ -1,0 +1,864 @@
+# Wave 11 Grandmaster Fast Patch for Community-Patch-DLL (Vox Populi)
+# Applies cleanly (--fuzz=0) on top of the post-w9d DLL source tree:
+#   1. 10-Category H0_CITY_PROD candidate slot reservation (CvCityStrategyAI.cpp, MAX_CANDS=16)
+#   2. TH4_CITY_BOMBARD hook in CvCity::getBestRangedStrikeTarget (CvCity.cpp)
+#      + premature-city-shot guard in CvTacticalAI::ExecuteDestroyEnemyUnits (CvTacticalAI.cpp)
+#      + passing Major Plan Memory m[32] (CivNN::Policy::Instance().GetPlanMemory) into Tactical & Diplo calls
+#   3. DH3_WAR_BRIBE hook in CvDealAI::IsMakeOfferForThirdPartyWar (CvDealAI.cpp)
+#      + 20-turn war/runaway cooldown in CvDiplomacyAI::DoThirdPartyWarTrade (CvDiplomacyAI.cpp)
+#      (env-gated CIV5_WAR_BRIBE_NN_ENABLE, default 1)
+#   4. Surgical VP bugfixes (env-gated CIV5_W11_ECON_FIXES, default 1):
+#      - Allow emergency defense hurry (combat unit / defense building) in pMostThreatenedCity (CvEconomicAI.cpp)
+#      - Prioritize frontline Ranged/Siege/high-XP unit upgrades + 3-unit war upgrade gold reserve (CvHomelandAI.cpp)
+#
+# Apply on top of w9d:
+#   (cd Community-Patch-DLL && patch -p1 -l --batch --forward --fuzz=0 < w11_grandmaster_fast.diff)
+
+diff --git a/CvGameCoreDLL_Expansion2/CvCity.cpp b/CvGameCoreDLL_Expansion2/CvCity.cpp
+--- a/CvGameCoreDLL_Expansion2/CvCity.cpp
++++ b/CvGameCoreDLL_Expansion2/CvCity.cpp
+@@ -45,6 +45,9 @@
+ 
+ #include "CvDllNetMessageExt.h"
+ // include after all other headers
++#define CIV5_GAMECORE_HOOKS
++#include "CivNeuralPolicyV2.h"
++#include "CivTacticalPolicy.h"
+ #include "LintFree.h"
+ 
+ OBJECT_VALIDATE_DEFINITION(CvCity)
+@@ -33181,6 +33184,20 @@
+ 	int iBestScore = 0;
+ 	CvUnit* pBestTarget = NULL;
+ 
++	struct SCityBombardCand
++	{
++		CvUnit* pTarget;
++		int iDamage;
++		int iScore;
++		int iDist;
++	};
++	SCityBombardCand vCands[CivTacticalNN::MAX_CANDS];
++	int iNumCands = 0;
++	const bool bUseCityBombardNN = (getOwner() != NO_PLAYER
++		&& GET_PLAYER(getOwner()).isMajorCiv()
++		&& !GET_PLAYER(getOwner()).isHuman()
++		&& CivTacticalNN::TacticalMicroPolicy::Instance().IsActiveFor(static_cast<int>(getOwner())));
++
+ 	CvPlot* pPlot = plot();
+ 	for (int iRing=1; iRing<=min(5,iRange); iRing++)
+ 	{
+@@ -33223,16 +33240,156 @@
+ 						else
+ 							iDamage = 1;
+ 					}
+-					if (iDamage + iBonus > iBestScore)
+-					{
+-						iBestScore = iDamage + iBonus;
++					const int iCandScore = iDamage + iBonus;
++					if (iCandScore > iBestScore)
++					{
++						iBestScore = iCandScore;
+ 						pBestTarget = pTarget;
++					}
++					if (bUseCityBombardNN)
++					{
++						if (iNumCands < CivTacticalNN::MAX_CANDS)
++						{
++							vCands[iNumCands].pTarget = pTarget;
++							vCands[iNumCands].iDamage = iDamage;
++							vCands[iNumCands].iScore = iCandScore;
++							vCands[iNumCands].iDist = iRing;
++							++iNumCands;
++						}
++						else
++						{
++							int iWorstIdx = 0;
++							for (int cIdx = 1; cIdx < CivTacticalNN::MAX_CANDS; ++cIdx)
++							{
++								if (vCands[cIdx].iScore < vCands[iWorstIdx].iScore)
++									iWorstIdx = cIdx;
++							}
++							if (iCandScore > vCands[iWorstIdx].iScore)
++							{
++								vCands[iWorstIdx].pTarget = pTarget;
++								vCands[iWorstIdx].iDamage = iDamage;
++								vCands[iWorstIdx].iScore = iCandScore;
++								vCands[iWorstIdx].iDist = iRing;
++							}
++						}
+ 					}
+ 				}
+ 			}
+ 		}
+ 	}
+ 
++	// TH4_CITY_BOMBARD: Neural city ranged-strike target reranker (strictly human-visible state)
++	if (bUseCityBombardNN && iNumCands > 1)
++	{
++		float s[CivTacticalNN::D_S];
++		float outcome[CivTacticalNN::D_OUTCOME];
++		float rawScores[CivTacticalNN::MAX_CANDS];
++		float cands[CivTacticalNN::MAX_CANDS * CivTacticalNN::D_C];
++		std::memset(s, 0, sizeof(s));
++		std::memset(outcome, 0, sizeof(outcome));
++		std::memset(rawScores, 0, sizeof(rawScores));
++		std::memset(cands, 0, sizeof(cands));
++
++		const int iCityMaxHP = std::max(1, GetMaxHitPoints());
++		const float fCityHpFrac = CivTacticalNN::ClampF(
++			static_cast<float>(std::max(0, iCityMaxHP - getDamage())) / static_cast<float>(iCityMaxHP),
++			0.0f, 1.0f);
++		int iKillableCnt = 0;
++		int iSiegeCnt = 0;
++		int iNavalCnt = 0;
++		for (int i = 0; i < iNumCands; ++i)
++		{
++			CvUnit* pT = vCands[i].pTarget;
++			if (!pT) continue;
++			if (vCands[i].iDamage >= pT->GetCurrHitPoints()) ++iKillableCnt;
++			if (pT->getUnitInfo().GetDefaultUnitAIType() == UNITAI_CITY_BOMBARD) ++iSiegeCnt;
++			if (pT->getDomainType() == DOMAIN_SEA || pT->isEmbarked()) ++iNavalCnt;
++		}
++		s[0]  = isCoastal() ? 0.5f : 1.0f;
++		s[1]  = isCoastal() ? 1.0f : 0.0f;
++		s[4]  = fCityHpFrac;
++		s[5]  = (fCityHpFrac < 0.5f) ? 1.0f : 0.0f;
++		s[6]  = 1.0f; // City bombard is ranged
++		s[13] = CivTacticalNN::ClampF(static_cast<float>(getStrengthValue()) / 5000.0f, 0.0f, 2.0f);
++		s[16] = isUnderSiege() ? 1.0f : 0.0f;
++		s[17] = (fCityHpFrac < 0.35f) ? 1.0f : 0.0f;
++		s[18] = (GetGarrisonedUnit() != NULL) ? 1.0f : 0.0f;
++		s[19] = CivTacticalNN::ClampF(static_cast<float>(iNumCands) / 6.0f, 0.0f, 2.0f);
++		s[20] = CivTacticalNN::ClampF(static_cast<float>(iKillableCnt) / 3.0f, 0.0f, 2.0f);
++		s[21] = CivTacticalNN::ClampF(static_cast<float>(iSiegeCnt) / 3.0f, 0.0f, 2.0f);
++		s[22] = CivTacticalNN::ClampF(static_cast<float>(GET_PLAYER(getOwner()).GetCurrentEra()) / 7.0f, 0.0f, 1.5f);
++		s[23] = isCapital() ? 1.0f : 0.0f;
++
++		for (int i = 0; i < iNumCands; ++i)
++		{
++			CvUnit* pT = vCands[i].pTarget;
++			const int iMaxHP = std::max(1, pT->GetMaxHitPoints());
++			const int iCurHP = std::max(0, pT->GetCurrHitPoints());
++			const float fTgtHpFrac = CivTacticalNN::ClampF(static_cast<float>(iCurHP) / static_cast<float>(iMaxHP), 0.0f, 1.0f);
++			const bool bKill = (vCands[i].iDamage >= iCurHP);
++			const UnitAITypes eTgtAI = pT->getUnitInfo().GetDefaultUnitAIType();
++			const bool bSiege = (eTgtAI == UNITAI_CITY_BOMBARD);
++			const bool bRanged = (pT->IsCanAttackRanged() && !bSiege);
++			const bool bMeleeCap = (!pT->IsCivilianUnit() && !bRanged && !bSiege && pT->IsCombatUnit());
++			const bool bCiv = pT->IsCivilianUnit();
++			const bool bGG = (pT->IsGreatGeneral() || pT->IsGreatAdmiral());
++
++			rawScores[i] = static_cast<float>(vCands[i].iScore) * 10.0f;
++			float* c = cands + i * CivTacticalNN::D_C;
++			c[0]  = 1.0f;
++			c[1]  = 0.0f;
++			c[2]  = bSiege ? 1.0f : 0.0f;
++			c[3]  = bKill ? 1.0f : 0.0f;
++			c[4]  = CivTacticalNN::ClampF(static_cast<float>(vCands[i].iDamage) / 100.0f, 0.0f, 2.0f);
++			c[5]  = 0.0f;
++			c[6]  = fTgtHpFrac;
++			c[7]  = bMeleeCap ? 1.0f : (bSiege ? 0.9f : (bRanged ? 0.6f : 0.0f));
++			c[8]  = (vCands[i].iDist <= 1 && bMeleeCap) ? 1.0f : 0.0f;
++			c[9]  = CivTacticalNN::ClampF(static_cast<float>(std::max(pT->GetBaseCombatStrength(), pT->GetBaseRangedCombatStrength())) / 80.0f, 0.0f, 2.0f);
++			c[10] = CivTacticalNN::ClampF(static_cast<float>(std::max(0, pT->getLevel() - 1)) / 5.0f, 0.0f, 2.0f);
++			c[11] = CivTacticalNN::ClampF(static_cast<float>(vCands[i].iDist) / static_cast<float>(std::max(1, iRange)), 0.0f, 1.0f);
++			c[12] = (pT->isEmbarked() || pT->getDomainType() == DOMAIN_SEA) ? 1.0f : 0.0f;
++			c[13] = bCiv ? (bGG ? 1.0f : -1.0f) : 0.0f;
++			c[14] = bRanged ? 1.0f : 0.0f;
++			c[15] = CivTacticalNN::ClampF(rawScores[i] / CivTacticalNN::BASE_SCORE_SCALE, -3.0f, 3.0f);
++		}
++
++		CivTacticalNN::TacticalMicroPolicy& tactPol = CivTacticalNN::TacticalMicroPolicy::Instance();
++		const uint16_t uTurn = static_cast<uint16_t>(std::max(0, GC.getGame().getElapsedGameTurns()));
++		const uint8_t uPid = static_cast<uint8_t>(getOwner());
++		const uint8_t uDom = static_cast<uint8_t>(
++			CivTacticalNN::DOM_SIEGE_OR_RNG
++			| (iNavalCnt > 0 ? CivTacticalNN::DOM_SEA : CivTacticalNN::DOM_LAND));
++		float strat_m[CivNN::D_M];
++		CivNN::Policy::Instance().GetPlanMemory(uPid, strat_m);
++
++		float fLogProb = 0.0f;
++		const int iChosen = tactPol.SelectAction(
++			uTurn, uPid, uDom, CivTacticalNN::TH4_CITY_BOMBARD,
++			s, NULL, iNumCands, rawScores, cands, &fLogProb, NULL, false, strat_m);
++		const int iSafeChosen = (iChosen >= 0 && iChosen < iNumCands) ? iChosen : 0;
++
++		if (tactPol.IsLogging())
++		{
++			const float* cCh = cands + iSafeChosen * CivTacticalNN::D_C;
++			outcome[0] = cCh[3];
++			outcome[1] = cCh[4];
++			outcome[2] = 0.0f;
++			outcome[3] = fCityHpFrac;
++			outcome[4] = 1.0f;
++			outcome[5] = cCh[12];
++			outcome[6] = cCh[2] + 0.5f * cCh[8];
++			outcome[7] = (cCh[13] < -0.5f) ? -1.0f : 0.0f;
++			tactPol.LogDecision(
++				uTurn, uPid, uDom, CivTacticalNN::TH4_CITY_BOMBARD,
++				iNumCands, iSafeChosen, fLogProb, s, outcome, rawScores, cands, strat_m);
++		}
++		if (tactPol.GetMode() != CivTacticalNN::MODE_LOG_ONLY && iChosen >= 0 && iChosen < iNumCands)
++		{
++			pBestTarget = vCands[iChosen].pTarget;
++		}
++	}
++
+ 	return pBestTarget;
+ }
+ 
+diff --git a/CvGameCoreDLL_Expansion2/CvCityStrategyAI.cpp b/CvGameCoreDLL_Expansion2/CvCityStrategyAI.cpp
+--- a/CvGameCoreDLL_Expansion2/CvCityStrategyAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvCityStrategyAI.cpp
+@@ -1111,10 +1111,15 @@
+ 						bSlotProtected[0] = true; // Keep r3 #1 default at index 0
+ 
+ 						bool bHasSettler = false;
+-						bool bHasDefender = false;
+-						bool bHasGrowthSciDefBldg = false;
+-						bool bHasWorker = false;
+-						bool bHasTradeUnit = false;
++						bool bHasWorker = false;
++						bool bHasTradeUnit = false;
++						bool bHasRanged = false;
++						bool bHasSiege = false;
++						bool bHasCombat = false;
++						bool bHasSciBldg = false;
++						bool bHasProdBldg = false;
++						bool bHasDefBldg = false;
++						bool bHasNeedsBldg = false;
+ 
+ 						for (int i = 0; i < iK; ++i)
+ 						{
+@@ -1124,56 +1129,96 @@
+ 								CvUnitEntry* pkUnit = GC.getUnitInfo((UnitTypes)b.m_iIndex);
+ 								if (pkUnit)
+ 								{
++									const UnitAITypes eUAI = pkUnit->GetDefaultUnitAIType();
+ 									if (!bHasSettler && pkUnit->IsFound())
+ 									{
+ 										bHasSettler = true;
+ 										bSlotProtected[i] = true;
+ 									}
+-									else if (!bHasWorker && pkUnit->GetDefaultUnitAIType() == UNITAI_WORKER)
+-									{
+-										bHasWorker = true;
+-										bSlotProtected[i] = true;
+-									}
+-									else if (!bHasTradeUnit && pkUnit->GetDefaultUnitAIType() == UNITAI_TRADE_UNIT)
+-									{
+-										bHasTradeUnit = true;
+-										bSlotProtected[i] = true;
+-									}
+-									else if (!bHasDefender && !pkUnit->IsFound() && pkUnit->GetDomainType() == DOMAIN_LAND && (pkUnit->GetRangedCombat() > 0 || pkUnit->GetCombat() > 0))
++									else if (!bHasWorker && (eUAI == UNITAI_WORKER || eUAI == UNITAI_WORKER_SEA || pkUnit->GetWorkRate() > 0))
+ 									{
+-										bHasDefender = true;
++										bHasWorker = true;
+ 										bSlotProtected[i] = true;
+ 									}
++									else if (!bHasTradeUnit && (pkUnit->IsTrade() || eUAI == UNITAI_TRADE_UNIT))
++									{
++										bHasTradeUnit = true;
++										bSlotProtected[i] = true;
++									}
++									else if (!bHasSiege && eUAI == UNITAI_CITY_BOMBARD)
++									{
++										bHasSiege = true;
++										bSlotProtected[i] = true;
++									}
++									else if (!bHasRanged && !pkUnit->IsFound() && eUAI != UNITAI_CITY_BOMBARD && pkUnit->GetRangedCombat() > 0)
++									{
++										bHasRanged = true;
++										bSlotProtected[i] = true;
++									}
++									else if (!bHasCombat && !pkUnit->IsFound() && pkUnit->GetCombat() > 0 && pkUnit->GetRangedCombat() == 0 && eUAI != UNITAI_CITY_BOMBARD)
++									{
++										bHasCombat = true;
++										bSlotProtected[i] = true;
++									}
+ 								}
+ 							}
+-							else if (!bHasGrowthSciDefBldg && b.m_eBuildableType == CITY_BUILDABLE_BUILDING)
++							else if (b.m_eBuildableType == CITY_BUILDABLE_BUILDING)
+ 							{
+ 								CvBuildingEntry* pkBldg = GC.getBuildingInfo((BuildingTypes)b.m_iIndex);
+ 								if (pkBldg && pkBldg->GetBuildingClassInfo().getMaxGlobalInstances() != 1)
+ 								{
+-									if (pkBldg->GetYieldChange(YIELD_FOOD) > 0
+-										|| pkBldg->GetYieldChange(YIELD_SCIENCE) > 0
+-										|| pkBldg->GetDefenseModifier() > 0
+-										|| CivNN::EntryFlavor(pkBldg, "FLAVOR_GROWTH") > 0.0f
+-										|| CivNN::EntryFlavor(pkBldg, "FLAVOR_SCIENCE") > 0.0f
+-										|| CivNN::EntryFlavor(pkBldg, "FLAVOR_DEFENSE") > 0.0f)
++									if (!bHasSciBldg && (pkBldg->GetYieldChange(YIELD_SCIENCE) > 0
++										|| pkBldg->GetYieldModifier(YIELD_SCIENCE) > 0
++										|| CivNN::EntryFlavor(pkBldg, "FLAVOR_SCIENCE") > 0.0f))
+ 									{
+-										bHasGrowthSciDefBldg = true;
++										bHasSciBldg = true;
+ 										bSlotProtected[i] = true;
+ 									}
++									if (!bHasProdBldg && (pkBldg->GetYieldChange(YIELD_PRODUCTION) > 0
++										|| pkBldg->GetYieldModifier(YIELD_PRODUCTION) > 0
++										|| CivNN::EntryFlavor(pkBldg, "FLAVOR_PRODUCTION") > 0.0f))
++									{
++										bHasProdBldg = true;
++										bSlotProtected[i] = true;
++									}
++									if (!bHasDefBldg && (pkBldg->GetDefenseModifier() > 0
++										|| pkBldg->GetExtraCityHitPoints() > 0
++										|| CivNN::EntryFlavor(pkBldg, "FLAVOR_DEFENSE") > 0.0f))
++									{
++										bHasDefBldg = true;
++										bSlotProtected[i] = true;
++									}
++									if (!bHasNeedsBldg && (pkBldg->GetHappiness() > 0
++										|| pkBldg->GetUnmoddedHappiness() > 0
++										|| pkBldg->GetDistressFlatReduction() > 0
++										|| pkBldg->GetPovertyFlatReduction() > 0
++										|| pkBldg->GetIlliteracyFlatReduction() > 0
++										|| pkBldg->GetBoredomFlatReduction() > 0
++										|| pkBldg->GetReligiousUnrestFlatReduction() > 0
++										|| pkBldg->GetYieldChange(YIELD_FOOD) > 0
++										|| CivNN::EntryFlavor(pkBldg, "FLAVOR_HAPPINESS") > 0.0f
++										|| CivNN::EntryFlavor(pkBldg, "FLAVOR_GROWTH") > 0.0f))
++									{
++										bHasNeedsBldg = true;
++										bSlotProtected[i] = true;
++									}
+ 								}
+ 							}
+ 						}
+ 
+-						if (!bHasSettler || !bHasWorker || !bHasTradeUnit || !bHasDefender || !bHasGrowthSciDefBldg)
++						if (!bHasSettler || !bHasWorker || !bHasTradeUnit || !bHasRanged || !bHasSiege || !bHasCombat
++							|| !bHasSciBldg || !bHasProdBldg || !bHasDefBldg || !bHasNeedsBldg)
+ 						{
+ 							int iResSettler = -1;
+-							int iResWorker = -1;
+-							int iResTradeUnit = -1;
++							int iResWorker = -1;
++							int iResTradeUnit = -1;
+ 							int iResRanged = -1;
+-							int iResMelee = -1;
+-							int iResAnyCombat = -1;
+-							int iResBldg = -1;
++							int iResSiege = -1;
++							int iResCombat = -1;
++							int iResSciBldg = -1;
++							int iResProdBldg = -1;
++							int iResDefBldg = -1;
++							int iResNeedsBldg = -1;
+ 
+ 							for (int j = iK; j < iTotal; ++j)
+ 							{
+@@ -1183,60 +1228,92 @@
+ 									CvUnitEntry* pkUnit = GC.getUnitInfo((UnitTypes)b.m_iIndex);
+ 									if (pkUnit)
+ 									{
++										const UnitAITypes eUAI = pkUnit->GetDefaultUnitAIType();
+ 										if (!bHasSettler && iResSettler < 0 && pkUnit->IsFound())
+ 										{
+ 											iResSettler = j;
+ 										}
+-										else if (!bHasWorker && iResWorker < 0 && pkUnit->GetDefaultUnitAIType() == UNITAI_WORKER)
+-										{
+-											iResWorker = j;
+-										}
+-										else if (!bHasTradeUnit && iResTradeUnit < 0 && pkUnit->GetDefaultUnitAIType() == UNITAI_TRADE_UNIT)
+-										{
+-											iResTradeUnit = j;
+-										}
+-										else if (!bHasDefender && !pkUnit->IsFound())
++										else if (!bHasWorker && iResWorker < 0 && (eUAI == UNITAI_WORKER || eUAI == UNITAI_WORKER_SEA || pkUnit->GetWorkRate() > 0))
+ 										{
+-											if (pkUnit->GetDomainType() == DOMAIN_LAND && pkUnit->GetRangedCombat() > 0)
+-											{
+-												if (iResRanged < 0) iResRanged = j;
+-											}
+-											else if (pkUnit->GetDomainType() == DOMAIN_LAND && pkUnit->GetCombat() > 0)
+-											{
+-												if (iResMelee < 0) iResMelee = j;
+-											}
+-											else if (pkUnit->GetRangedCombat() > 0 || pkUnit->GetCombat() > 0)
+-											{
+-												if (iResAnyCombat < 0) iResAnyCombat = j;
+-											}
++											iResWorker = j;
+ 										}
++										else if (!bHasTradeUnit && iResTradeUnit < 0 && (pkUnit->IsTrade() || eUAI == UNITAI_TRADE_UNIT))
++										{
++											iResTradeUnit = j;
++										}
++										else if (!bHasSiege && iResSiege < 0 && eUAI == UNITAI_CITY_BOMBARD)
++										{
++											iResSiege = j;
++										}
++										else if (!bHasRanged && iResRanged < 0 && !pkUnit->IsFound() && eUAI != UNITAI_CITY_BOMBARD && pkUnit->GetRangedCombat() > 0)
++										{
++											iResRanged = j;
++										}
++										else if (!bHasCombat && iResCombat < 0 && !pkUnit->IsFound() && pkUnit->GetCombat() > 0 && pkUnit->GetRangedCombat() == 0 && eUAI != UNITAI_CITY_BOMBARD)
++										{
++											iResCombat = j;
++										}
+ 									}
+ 								}
+-								else if (!bHasGrowthSciDefBldg && iResBldg < 0 && b.m_eBuildableType == CITY_BUILDABLE_BUILDING)
++								else if (b.m_eBuildableType == CITY_BUILDABLE_BUILDING)
+ 								{
+ 									CvBuildingEntry* pkBldg = GC.getBuildingInfo((BuildingTypes)b.m_iIndex);
+ 									if (pkBldg && pkBldg->GetBuildingClassInfo().getMaxGlobalInstances() != 1)
+ 									{
+-										if (pkBldg->GetYieldChange(YIELD_FOOD) > 0
+-											|| pkBldg->GetYieldChange(YIELD_SCIENCE) > 0
+-											|| pkBldg->GetDefenseModifier() > 0
+-											|| CivNN::EntryFlavor(pkBldg, "FLAVOR_GROWTH") > 0.0f
+-											|| CivNN::EntryFlavor(pkBldg, "FLAVOR_SCIENCE") > 0.0f
+-											|| CivNN::EntryFlavor(pkBldg, "FLAVOR_DEFENSE") > 0.0f)
++										if (!bHasSciBldg && iResSciBldg < 0 && (pkBldg->GetYieldChange(YIELD_SCIENCE) > 0
++											|| pkBldg->GetYieldModifier(YIELD_SCIENCE) > 0
++											|| CivNN::EntryFlavor(pkBldg, "FLAVOR_SCIENCE") > 0.0f))
+ 										{
+-											iResBldg = j;
++											iResSciBldg = j;
+ 										}
++										else if (!bHasProdBldg && iResProdBldg < 0 && (pkBldg->GetYieldChange(YIELD_PRODUCTION) > 0
++											|| pkBldg->GetYieldModifier(YIELD_PRODUCTION) > 0
++											|| CivNN::EntryFlavor(pkBldg, "FLAVOR_PRODUCTION") > 0.0f))
++										{
++											iResProdBldg = j;
++										}
++										else if (!bHasDefBldg && iResDefBldg < 0 && (pkBldg->GetDefenseModifier() > 0
++											|| pkBldg->GetExtraCityHitPoints() > 0
++											|| CivNN::EntryFlavor(pkBldg, "FLAVOR_DEFENSE") > 0.0f))
++										{
++											iResDefBldg = j;
++										}
++										else if (!bHasNeedsBldg && iResNeedsBldg < 0 && (pkBldg->GetHappiness() > 0
++											|| pkBldg->GetUnmoddedHappiness() > 0
++											|| pkBldg->GetDistressFlatReduction() > 0
++											|| pkBldg->GetPovertyFlatReduction() > 0
++											|| pkBldg->GetIlliteracyFlatReduction() > 0
++											|| pkBldg->GetBoredomFlatReduction() > 0
++											|| pkBldg->GetReligiousUnrestFlatReduction() > 0
++											|| pkBldg->GetYieldChange(YIELD_FOOD) > 0
++											|| CivNN::EntryFlavor(pkBldg, "FLAVOR_HAPPINESS") > 0.0f
++											|| CivNN::EntryFlavor(pkBldg, "FLAVOR_GROWTH") > 0.0f))
++										{
++											iResNeedsBldg = j;
++										}
+ 									}
+ 								}
+-								if ((bHasSettler || iResSettler >= 0) && (bHasWorker || iResWorker >= 0) && (bHasTradeUnit || iResTradeUnit >= 0) && (bHasDefender || iResRanged >= 0) && (bHasGrowthSciDefBldg || iResBldg >= 0))
++								if ((bHasSettler || iResSettler >= 0) && (bHasWorker || iResWorker >= 0)
++									&& (bHasTradeUnit || iResTradeUnit >= 0) && (bHasRanged || iResRanged >= 0)
++									&& (bHasSiege || iResSiege >= 0) && (bHasCombat || iResCombat >= 0)
++									&& (bHasSciBldg || iResSciBldg >= 0) && (bHasProdBldg || iResProdBldg >= 0)
++									&& (bHasDefBldg || iResDefBldg >= 0) && (bHasNeedsBldg || iResNeedsBldg >= 0))
+ 									break;
+ 							}
+ 
+-							const int iResDefender = (iResRanged >= 0) ? iResRanged : ((iResMelee >= 0) ? iResMelee : iResAnyCombat);
+-							const int aReserve[5] = { iResSettler, iResWorker, iResTradeUnit, iResDefender, iResBldg };
+-							for (int r = 0; r < 5; ++r)
++							const int aReserve[10] = {
++								iResSettler, iResWorker, iResTradeUnit, iResRanged, iResSiege,
++								iResCombat, iResSciBldg, iResProdBldg, iResDefBldg, iResNeedsBldg
++							};
++							for (int r = 0; r < 10; ++r)
+ 							{
+ 								if (aReserve[r] < 0) continue;
++								bool bAlreadyIn = false;
++								for (int iChk = 0; iChk < iK; ++iChk)
++								{
++									if (candIdx[iChk] == aReserve[r]) { bAlreadyIn = true; break; }
++								}
++								if (bAlreadyIn) continue;
+ 								for (int iSlot = iK - 1; iSlot >= 1; --iSlot)
+ 								{
+ 									if (!bSlotProtected[iSlot])
+diff --git a/CvGameCoreDLL_Expansion2/CvDealAI.cpp b/CvGameCoreDLL_Expansion2/CvDealAI.cpp
+--- a/CvGameCoreDLL_Expansion2/CvDealAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvDealAI.cpp
+@@ -21,6 +21,9 @@
+ #include "CvVotingClasses.h"
+ 
+ // must be included after all other headers
++#define CIV5_GAMECORE_HOOKS
++#include "CivNeuralPolicyV2.h"
++#include "CivDiploPolicy.h"
+ #include "LintFree.h"
+ 
+ //======================================================================================================
+@@ -5802,6 +5805,14 @@
+ 
+ 	int iBestValue = 0;
+ 	TeamTypes eBestTeam = NO_TEAM;
++	const bool bUseWarBribeNN = (CivDiploNN::IsWarBribeHookEnabled()
++		&& GetPlayer()->isMajorCiv()
++		&& !GetPlayer()->isHuman()
++		&& CivDiploNN::DiploCollabPolicy::Instance().IsActiveFor(GetPlayer()->GetID()));
++	PlayerTypes vTargetPlayers[CivDiploNN::MAX_CANDS];
++	int vTargetValues[CivDiploNN::MAX_CANDS];
++	int iNumTargets = 0;
++
+ 	for (int iI = 0; iI < MAX_CIV_PLAYERS; iI++)
+ 	{
+ 		PlayerTypes eAgainstPlayer = (PlayerTypes)iI;
+@@ -5815,6 +5826,38 @@
+ 			eBestTeam = GET_PLAYER(eAgainstPlayer).getTeam();
+ 			iBestValue = iWarValue;
+ 		}
++		if (bUseWarBribeNN && iWarValue != INT_MAX && iI < MAX_MAJOR_CIVS && GET_PLAYER(eAgainstPlayer).isAlive())
++		{
++			const int iMaxTargets = CivDiploNN::MAX_CANDS - 1;
++			if (iNumTargets < iMaxTargets)
++			{
++				vTargetPlayers[iNumTargets] = eAgainstPlayer;
++				vTargetValues[iNumTargets] = iWarValue;
++				++iNumTargets;
++			}
++			else
++			{
++				int iWorstIdx = 0;
++				for (int k = 1; k < iMaxTargets; ++k)
++				{
++					if (vTargetValues[k] < vTargetValues[iWorstIdx])
++						iWorstIdx = k;
++				}
++				if (iWarValue > vTargetValues[iWorstIdx])
++				{
++					vTargetPlayers[iWorstIdx] = eAgainstPlayer;
++					vTargetValues[iWorstIdx] = iWarValue;
++				}
++			}
++		}
++	}
++
++	if (bUseWarBribeNN && iNumTargets > 0)
++	{
++		float strat_m[CivNN::D_M];
++		CivNN::Policy::Instance().GetPlanMemory(static_cast<uint8_t>(GetPlayer()->GetID()), strat_m);
++		eBestTeam = CivDiploNN::EvaluateWarBribeHook(
++			GetPlayer(), eOtherPlayer, iNumTargets, vTargetPlayers, vTargetValues, eBestTeam, strat_m);
+ 	}
+ 
+ 	if (eBestTeam == NO_TEAM)
+diff --git a/CvGameCoreDLL_Expansion2/CvDiplomacyAI.cpp b/CvGameCoreDLL_Expansion2/CvDiplomacyAI.cpp
+--- a/CvGameCoreDLL_Expansion2/CvDiplomacyAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvDiplomacyAI.cpp
+@@ -3617,7 +3617,9 @@
+ 	}
+ 	if (CivDiploNN::DiploCollabPolicy::Instance().IsActiveFor(GetID()))
+ 	{
+-		return CivDiploNN::EvaluateDealModHook(&GET_PLAYER(GetID()), ePlayer, bFromMe, iBaseMod);
++		float strat_m[CivNN::D_M];
++		CivNN::Policy::Instance().GetPlanMemory(static_cast<uint8_t>(GetID()), strat_m);
++		return CivDiploNN::EvaluateDealModHook(&GET_PLAYER(GetID()), ePlayer, bFromMe, iBaseMod, strat_m);
+ 	}
+ 	return iBaseMod;
+ }
+@@ -23212,7 +23214,9 @@
+ 	if (CivDiploNN::DiploCollabPolicy::Instance().IsActiveFor(GetID()))
+ 	{
+ 		float fOpinionNorm = (float)(CIV_OPINION_ALLY - GetCivOpinion(ePlayer)) * -0.5f + (bBaselineAccept ? 1.0f : -0.5f);
+-		return CivDiploNN::EvaluateAllyPactHook(GetPlayer(), ePlayer, CivDiploNN::PACT_DOF, bBaselineAccept, fOpinionNorm);
++		float strat_m[CivNN::D_M];
++		CivNN::Policy::Instance().GetPlanMemory(static_cast<uint8_t>(GetID()), strat_m);
++		return CivDiploNN::EvaluateAllyPactHook(GetPlayer(), ePlayer, CivDiploNN::PACT_DOF, bBaselineAccept, fOpinionNorm, strat_m);
+ 	}
+ 
+ 	return bBaselineAccept;
+@@ -23297,7 +23301,9 @@
+ 	if (CivDiploNN::DiploCollabPolicy::Instance().IsActiveFor(GetID()))
+ 	{
+ 		float fOpinionNorm = (float)(CIV_OPINION_ALLY - GetCivOpinion(ePlayer)) * -0.5f + (bBaselineAccept ? 1.0f : -0.5f);
+-		return CivDiploNN::EvaluateAllyPactHook(GetPlayer(), ePlayer, CivDiploNN::PACT_DP, bBaselineAccept, fOpinionNorm);
++		float strat_m[CivNN::D_M];
++		CivNN::Policy::Instance().GetPlanMemory(static_cast<uint8_t>(GetID()), strat_m);
++		return CivDiploNN::EvaluateAllyPactHook(GetPlayer(), ePlayer, CivDiploNN::PACT_DP, bBaselineAccept, fOpinionNorm, strat_m);
+ 	}
+ 
+ 	return bBaselineAccept;
+@@ -23350,7 +23356,9 @@
+ 	if (CivDiploNN::DiploCollabPolicy::Instance().IsActiveFor(GetID()))
+ 	{
+ 		float fOpinionNorm = (float)(CIV_OPINION_ALLY - GetCivOpinion(ePlayer)) * -0.5f + (bBaselineAccept ? 1.0f : -0.5f);
+-		return CivDiploNN::EvaluateAllyPactHook(GetPlayer(), ePlayer, CivDiploNN::PACT_RA, bBaselineAccept, fOpinionNorm);
++		float strat_m[CivNN::D_M];
++		CivNN::Policy::Instance().GetPlanMemory(static_cast<uint8_t>(GetID()), strat_m);
++		return CivDiploNN::EvaluateAllyPactHook(GetPlayer(), ePlayer, CivDiploNN::PACT_RA, bBaselineAccept, fOpinionNorm, strat_m);
+ 	}
+ 
+ 	return bBaselineAccept;
+@@ -30967,8 +30975,23 @@
+ 	if (GetMilitaryStrengthComparedToUs(ePlayer) < STRENGTH_POOR)
+ 		return;
+ 
+-	if (GetNumTurnsSinceStatementSent(ePlayer, DIPLO_STATEMENT_THIRDPARTY_WAR_REQUEST) >= 40)
++	int iThirdPartyWarCooldown = 40;
++	if (CivDiploNN::IsWarBribeHookEnabled() && GetPlayer()->isMajorCiv() && !GetPlayer()->isHuman())
+ 	{
++		const bool bAtWarMajor = (GET_TEAM(GetPlayer()->getTeam()).getAtWarCount(true) > 0);
++		bool bHasRunaway = false;
++		if (!bAtWarMajor)
++		{
++			const CivDiploNN::GlobalRankStats gs = CivDiploNN::ComputeGlobalRankStats();
++			bHasRunaway = (gs.leader_id != NO_PLAYER && gs.leader_id != GetID()
++				&& static_cast<float>(gs.leader_score) >= 1.25f * std::max(1.0f, gs.mean_score));
++		}
++		if (bAtWarMajor || bHasRunaway)
++			iThirdPartyWarCooldown = 20;
++	}
++
++	if (GetNumTurnsSinceStatementSent(ePlayer, DIPLO_STATEMENT_THIRDPARTY_WAR_REQUEST) >= iThirdPartyWarCooldown)
++	{
+ 		if (GetPlayer()->GetDealAI()->IsMakeOfferForThirdPartyWar(ePlayer, /*pDeal can be modified in this function*/ pDeal))
+ 			eStatement = DIPLO_STATEMENT_THIRDPARTY_WAR_REQUEST;
+ 		else
+@@ -43063,7 +43086,9 @@
+ 
+ 	if (CivDiploNN::DiploCollabPolicy::Instance().IsActiveFor(GetID()))
+ 	{
+-		iScore = CivDiploNN::EvaluateCoopWarHook(GetPlayer(), eAllyPlayer, eTargetPlayer, bAllyRequest, iScore, /*40*/ GD_INT_GET(COOP_WAR_DESIRE_THRESHOLD));
++		float strat_m[CivNN::D_M];
++		CivNN::Policy::Instance().GetPlanMemory(static_cast<uint8_t>(GetID()), strat_m);
++		iScore = CivDiploNN::EvaluateCoopWarHook(GetPlayer(), eAllyPlayer, eTargetPlayer, bAllyRequest, iScore, /*40*/ GD_INT_GET(COOP_WAR_DESIRE_THRESHOLD), strat_m);
+ 	}
+ 
+ 	return iScore;
+diff --git a/CvGameCoreDLL_Expansion2/CvEconomicAI.cpp b/CvGameCoreDLL_Expansion2/CvEconomicAI.cpp
+--- a/CvGameCoreDLL_Expansion2/CvEconomicAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvEconomicAI.cpp
+@@ -3104,6 +3104,13 @@
+ 	CvCity* pMostThreatenedCity = threatCities.empty() ? NULL : threatCities.front();
+ 
+ 	CvWeightedVector<CvCityBuildable> m_Buildables;
++
++	static int s_w11EconFixes = -1;
++	if (s_w11EconFixes < 0)
++	{
++		const char* envFix = std::getenv("CIV5_W11_ECON_FIXES");
++		s_w11EconFixes = (envFix && (std::strcmp(envFix, "0") == 0 || std::strcmp(envFix, "false") == 0 || std::strcmp(envFix, "off") == 0)) ? 0 : 1;
++	}
+ 
+ 	// Look at each of our cities
+ 	m_Buildables.clear();
+@@ -3112,14 +3119,36 @@
+ 		if (CityStrategyAIHelpers::IsTestCityStrategy_IsPuppetAndAnnexable(pLoopCity))
+ 			continue;
+ 
+-		//Is the city threatened - don't invest there. Always be able to hurry things in the capital.
+-		if (pLoopCity == pMostThreatenedCity && !pLoopCity->isCapital())
++		const bool bThreatenedNonCap = (pLoopCity == pMostThreatenedCity && !pLoopCity->isCapital());
++		// Is the city threatened - don't invest in economy there, but allow emergency defense hurry (combat unit / defense bldg).
++		if (bThreatenedNonCap && s_w11EconFixes == 0)
+ 			continue;
+ 
+ 		CvCityBuildable selection = (pLoopCity->GetCityStrategyAI()->ChooseHurry());
+ 		if (selection.m_eBuildableType == NOT_A_CITY_BUILDABLE)
+ 			continue;
+ 
++		if (bThreatenedNonCap && s_w11EconFixes != 0)
++		{
++			bool bEmergencyDefense = false;
++			if (selection.m_eBuildableType == CITY_BUILDABLE_UNIT
++				|| selection.m_eBuildableType == CITY_BUILDABLE_UNIT_FOR_ARMY
++				|| selection.m_eBuildableType == CITY_BUILDABLE_UNIT_FOR_OPERATION)
++			{
++				CvUnitEntry* pkUnit = GC.getUnitInfo((UnitTypes)selection.m_iIndex);
++				if (pkUnit && (pkUnit->GetCombat() > 0 || pkUnit->GetRangedCombat() > 0))
++					bEmergencyDefense = true;
++			}
++			else if (selection.m_eBuildableType == CITY_BUILDABLE_BUILDING)
++			{
++				CvBuildingEntry* pkBldg = GC.getBuildingInfo((BuildingTypes)selection.m_iIndex);
++				if (pkBldg && (pkBldg->GetDefenseModifier() > 0 || pkBldg->GetExtraCityHitPoints() > 0))
++					bEmergencyDefense = true;
++			}
++			if (!bEmergencyDefense)
++				continue;
++		}
++
+ 		selection.m_iCityID = pLoopCity->GetID();
+ 		m_Buildables.push_back(selection, selection.m_iValue);
+ 	}
+diff --git a/CvGameCoreDLL_Expansion2/CvHomelandAI.cpp b/CvGameCoreDLL_Expansion2/CvHomelandAI.cpp
+--- a/CvGameCoreDLL_Expansion2/CvHomelandAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvHomelandAI.cpp
+@@ -19,6 +19,8 @@
+ #include "CvMilitaryAI.h"
+ 
+ // must be included after all other headers
++#include <cstdlib>
++#include <cstring>
+ #include "LintFree.h"
+ 
+ CvHomelandUnit::CvHomelandUnit() :
+@@ -1883,6 +1885,24 @@
+ 					//Add in experience - we should promote veterans.
+ 					iPriority += pUnit->getExperienceTimes100();
+ 
++					static int s_w11UpgradeFixes = -1;
++					if (s_w11UpgradeFixes < 0)
++					{
++						const char* envFix = std::getenv("CIV5_W11_ECON_FIXES");
++						s_w11UpgradeFixes = (envFix && (std::strcmp(envFix, "0") == 0 || std::strcmp(envFix, "false") == 0 || std::strcmp(envFix, "off") == 0)) ? 0 : 1;
++					}
++					if (s_w11UpgradeFixes != 0)
++					{
++						if (pUnit->AI_getUnitAIType() == UNITAI_CITY_BOMBARD)
++							iPriority += 2500;
++						else if (pUnit->IsCanAttackRanged())
++							iPriority += 1800;
++						if (pUnit->GetDanger() > 0)
++							iPriority += 1500;
++						if (pUnit->getLevel() >= 3)
++							iPriority += (pUnit->getLevel() - 1) * 800;
++					}
++
+ 					unit.SetAuxIntData(max(1, iPriority));
+ 					m_CurrentMoveUnits.push_back(unit);
+ 				}
+@@ -1972,6 +1992,33 @@
+ 
+ 		// Couldn't do all upgrades this turn, get ready for highest priority unit to upgrade
+ 		int iAmountRequired = pFirstNonUpgradedUnit->upgradePrice(pFirstNonUpgradedUnit->GetUpgradeUnitType());
++		{
++			static int s_w11WarReserve = -1;
++			if (s_w11WarReserve < 0)
++			{
++				const char* envFix = std::getenv("CIV5_W11_ECON_FIXES");
++				s_w11WarReserve = (envFix && (std::strcmp(envFix, "0") == 0 || std::strcmp(envFix, "false") == 0 || std::strcmp(envFix, "off") == 0)) ? 0 : 1;
++			}
++			if (s_w11WarReserve != 0 && m_pPlayer->IsAtWar())
++			{
++				int iReservedCount = 1;
++				for (CHomelandUnitArray::iterator resIt = m_CurrentMoveUnits.begin(); resIt != m_CurrentMoveUnits.end() && iReservedCount < 3; ++resIt)
++				{
++					CvUnit* pResUnit = m_pPlayer->getUnit(resIt->GetID());
++					if (!pResUnit || pResUnit == pFirstNonUpgradedUnit || pResUnit->isDelayedDeath() || !pResUnit->isReadyForUpgrade())
++						continue;
++					UnitTypes eResUpg = pResUnit->GetUpgradeUnitType();
++					if (eResUpg == NO_UNIT || !m_pPlayer->HasResourceForNewUnit(eResUpg, false, true, pResUnit->getUnitType()))
++						continue;
++					int iCost = pResUnit->upgradePrice(eResUpg);
++					if (iCost > 0)
++					{
++						iAmountRequired += iCost;
++						++iReservedCount;
++					}
++				}
++			}
++		}
+ 
+ 		// Find priority of this financial request
+ 		int iCurrentFlavorMilitaryTraining = 0;
+diff --git a/CvGameCoreDLL_Expansion2/CvTacticalAI.cpp b/CvGameCoreDLL_Expansion2/CvTacticalAI.cpp
+--- a/CvGameCoreDLL_Expansion2/CvTacticalAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvTacticalAI.cpp
+@@ -3704,11 +3704,13 @@
+ 		const uint16_t uTurn = static_cast<uint16_t>(std::max(0, GC.getGame().getElapsedGameTurns()));
+ 		const uint8_t uPid = static_cast<uint8_t>(m_pPlayer->GetID());
+ 		const uint8_t uDom = static_cast<uint8_t>(CivTacticalNN::DOM_AIR | (pUnit->isSuicide() ? CivTacticalNN::DOM_MISSILE : 0));
++		float strat_m[CivNN::D_M];
++		CivNN::Policy::Instance().GetPlanMemory(uPid, strat_m);
+ 		float fLogProb = 0.0f;
+ 		const int iChosen = tactPol.SelectAction(
+ 			uTurn, uPid, uDom,
+ 			CivTacticalNN::TH2_AIR_CARRIER_ASSIGN,
+-			s, NULL, iNumAirCands, rawScores, cands, &fLogProb, NULL, false);
++			s, NULL, iNumAirCands, rawScores, cands, &fLogProb, NULL, false, strat_m);
+ 		if (tactPol.IsLogging())
+ 		{
+ 			const int iSafeChosen = (iChosen >= 0 && iChosen < iNumAirCands) ? iChosen : 0;
+@@ -3724,7 +3726,7 @@
+ 			tactPol.LogDecision(
+ 				uTurn, uPid, uDom,
+ 				CivTacticalNN::TH2_AIR_CARRIER_ASSIGN,
+-				iNumAirCands, iSafeChosen, fLogProb, s, outcome, rawScores, cands);
++				iNumAirCands, iSafeChosen, fLogProb, s, outcome, rawScores, cands, strat_m);
+ 		}
+ 		if (tactPol.GetMode() != CivTacticalNN::MODE_LOG_ONLY
+ 			&& iChosen >= 0 && iChosen < iNumAirCands)
+@@ -4760,7 +4762,32 @@
+ 	{
+ 		// Might be able to hit/kill with a city
+ 		bool bCityCanAttack = FindCitiesWithinStrikingDistance(pTargetPlot);
+-		if (bCityCanAttack && ExecuteAttackWithCities(pDefender))
++		bool bAllowEarlyCityShot = true;
++		if (bCityCanAttack
++			&& m_pPlayer->isMajorCiv()
++			&& !m_pPlayer->isHuman()
++			&& CivTacticalNN::TacticalMicroPolicy::Instance().IsActiveFor(static_cast<int>(m_pPlayer->GetID())))
++		{
++			// Premature-city-shot guard: avoid wasting the city's single ranged strike on a non-lethal
++			// target before unit attacks; defer to CvCity::getBestRangedStrikeTarget() (TH4_CITY_BOMBARD)
++			// unless cities in striking range can confirm a kill here.
++			bAllowEarlyCityShot = false;
++			int iTotalCityDmg = 0;
++			for (unsigned int iC = 0; iC < m_CurrentMoveCities.size(); ++iC)
++			{
++				CvCity* pCity = m_pPlayer->getCity(m_CurrentMoveCities[iC].GetID());
++				if (pCity && pCity->canRangeStrikeAt(pDefender->getX(), pDefender->getY()) && !pCity->isMadeAttack())
++				{
++					iTotalCityDmg += pCity->rangeCombatDamage(pDefender, false, NULL);
++					if (iTotalCityDmg >= pDefender->GetCurrHitPoints())
++					{
++						bAllowEarlyCityShot = true;
++						break;
++					}
++				}
++			}
++		}
++		if (bCityCanAttack && bAllowEarlyCityShot && ExecuteAttackWithCities(pDefender))
+ 			return true;
+ 
+ 		// Now the real deal
+@@ -10004,9 +10031,11 @@
+ 			| ((bIsRanged || bIsSiege) ? CivTacticalNN::DOM_SIEGE_OR_RNG : 0));
+ 
+ 		++gTactSimNNCalls;
++		float strat_m[CivNN::D_M];
++		CivNN::Policy::Instance().GetPlanMemory(uPid, strat_m);
+ 		float fLogProb = 0.0f;
+ 		const int iChosen = tactPol.SelectAction(
+-			uTurn, uPid, uDom, uHookId, s, NULL, iK, rawScores, cands, &fLogProb, deltas, false);
++			uTurn, uPid, uDom, uHookId, s, NULL, iK, rawScores, cands, &fLogProb, deltas, false, strat_m);
+ 
+ 		if (tactPol.IsLogging())
+ 		{
+@@ -10021,7 +10050,7 @@
+ 			outcome[6] = (cCh[2] > 0.5f) ? 1.0f : 0.0f;
+ 			outcome[7] = CivTacticalNN::ClampF(cCh[10] - cCh[11], -1.0f, 1.0f);
+ 			tactPol.LogDecision(
+-				uTurn, uPid, uDom, uHookId, iK, iSafeChosen, fLogProb, s, outcome, rawScores, cands);
++				uTurn, uPid, uDom, uHookId, iK, iSafeChosen, fLogProb, s, outcome, rawScores, cands, strat_m);
+ 		}
+ 
+ 		if (tactPol.GetMode() != CivTacticalNN::MODE_LOG_ONLY)
+@@ -13504,9 +13533,11 @@
+ 				| (iSubUnits > 0 ? CivTacticalNN::DOM_SUBMARINE : 0)
+ 				| ((iRangedUnits > 0 || iSiegeUnits > 0) ? CivTacticalNN::DOM_SIEGE_OR_RNG : 0));
+ 
++			float strat_m[CivNN::D_M];
++			CivNN::Policy::Instance().GetPlanMemory(uPid, strat_m);
+ 			float fLogProb = 0.0f;
+ 			const int iChosen = tactPol.SelectAction(
+-				uTurn, uPid, uDom, CivTacticalNN::TH3_POSITION_RERANK, s, NULL, iK, rawScores, cands, &fLogProb, NULL, false);
++				uTurn, uPid, uDom, CivTacticalNN::TH3_POSITION_RERANK, s, NULL, iK, rawScores, cands, &fLogProb, NULL, false, strat_m);
+ 			const int iSafeChosen = (iChosen >= 0 && iChosen < iK) ? iChosen : 0;
+ 
+ 			if (tactPol.IsLogging())
+@@ -13521,7 +13552,7 @@
+ 				outcome[6] = cCh[3] * 2.0f + CivTacticalNN::ClampF(cCh[2], 0.0f, 1.0f);
+ 				outcome[7] = CivTacticalNN::ClampF(cCh[9] + 0.5f * cCh[11] + 0.5f * cCh[12] - cCh[8], -1.0f, 1.0f);
+ 				tactPol.LogDecision(
+-					uTurn, uPid, uDom, CivTacticalNN::TH3_POSITION_RERANK, iK, iSafeChosen, fLogProb, s, outcome, rawScores, cands);
++					uTurn, uPid, uDom, CivTacticalNN::TH3_POSITION_RERANK, iK, iSafeChosen, fLogProb, s, outcome, rawScores, cands, strat_m);
+ 			}
+ 
+ 			if (tactPol.GetMode() != CivTacticalNN::MODE_LOG_ONLY && iSafeChosen > 0)

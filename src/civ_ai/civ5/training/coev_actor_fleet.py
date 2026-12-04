@@ -20,6 +20,7 @@ For each episode:
 from __future__ import annotations
 
 import argparse
+import collections
 import concurrent.futures
 import hashlib
 import io
@@ -98,6 +99,7 @@ EPISODE_FILES = (
     "summary.csv",
     "wars.csv",
     "events.csv",
+    "stdout.txt",
 )
 
 
@@ -501,6 +503,9 @@ class PolicyCache:
             raise
 
 
+_UPLOAD_503_RETRY_DELAYS: Tuple[float, ...] = (0.25, 1.0, 3.0)
+
+
 def fetch_match_spec(learner_url: str, timeout: float = 15.0) -> Tuple[int, Optional[Dict[str, Any]]]:
     url = learner_url.rstrip("/") + "/match_spec"
     try:
@@ -516,56 +521,90 @@ def fetch_match_spec(learner_url: str, timeout: float = 15.0) -> Tuple[int, Opti
         return -1, None
 
 
-def post_episode_tar(learner_url: str, tar_bytes: bytes, timeout: float = 30.0) -> int:
-    """POST raw tar archive to /submit_episode (0 retries on 503)."""
+def fetch_match_spec_batch(
+    learner_url: str,
+    n: int = 16,
+    timeout: float = 15.0,
+) -> Tuple[int, Optional[List[Dict[str, Any]]]]:
+    """Fetch up to `n` match specs from `GET /match_spec_batch?n=<n>`."""
+    req_n = max(1, int(n))
+    url = f"{learner_url.rstrip('/')}/match_spec_batch?n={req_n}"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+            if isinstance(payload, dict) and isinstance(payload.get("specs"), list):
+                return int(resp.status), list(payload["specs"])
+            if isinstance(payload, list):
+                return int(resp.status), list(payload)
+            return int(resp.status), None
+    except urllib.error.HTTPError as exc:
+        try:
+            exc.read()
+        except Exception:
+            pass
+        return int(exc.code), None
+    except Exception:
+        return -1, None
+
+
+def _post_octet_with_503_retry(
+    url: str,
+    payload: bytes,
+    timeout: float = 30.0,
+    retry_delays: Sequence[float] = _UPLOAD_503_RETRY_DELAYS,
+) -> int:
+    """POST binary payload with bounded retry on HTTP 503 backpressure."""
+    status = -1
+    for attempt in range(len(retry_delays) + 1):
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            method="POST",
+            headers={
+                "Content-Type": "application/octet-stream",
+                "Content-Length": str(len(payload)),
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                resp.read()
+                return int(resp.status)
+        except urllib.error.HTTPError as exc:
+            try:
+                exc.read()
+            except Exception:
+                pass
+            status = int(exc.code)
+            if status != 503 or attempt >= len(retry_delays):
+                return status
+        except Exception:
+            return -1
+        delay = float(retry_delays[attempt])
+        if delay > 0.0:
+            time.sleep(delay)
+    return status
+
+
+def post_episode_tar(
+    learner_url: str,
+    tar_bytes: bytes,
+    timeout: float = 30.0,
+    retry_delays: Sequence[float] = _UPLOAD_503_RETRY_DELAYS,
+) -> int:
+    """POST raw tar archive to /submit_episode with bounded retry on HTTP 503."""
     url = learner_url.rstrip("/") + "/submit_episode"
-    req = urllib.request.Request(
-        url,
-        data=tar_bytes,
-        method="POST",
-        headers={
-            "Content-Type": "application/octet-stream",
-            "Content-Length": str(len(tar_bytes)),
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            resp.read()
-            return int(resp.status)
-    except urllib.error.HTTPError as exc:
-        try:
-            exc.read()
-        except Exception:
-            pass
-        return int(exc.code)
-    except Exception:
-        return -1
+    return _post_octet_with_503_retry(url, tar_bytes, timeout=timeout, retry_delays=retry_delays)
 
 
-def post_episode_parsed(learner_url: str, coev1_bytes: bytes, timeout: float = 30.0) -> int:
-    """POST pre-parsed COEV1BIN payload to /submit_parsed (0 retries on 503)."""
+def post_episode_parsed(
+    learner_url: str,
+    coev1_bytes: bytes,
+    timeout: float = 30.0,
+    retry_delays: Sequence[float] = _UPLOAD_503_RETRY_DELAYS,
+) -> int:
+    """POST pre-parsed COEV1BIN payload to /submit_parsed with bounded retry on HTTP 503."""
     url = learner_url.rstrip("/") + "/submit_parsed"
-    req = urllib.request.Request(
-        url,
-        data=coev1_bytes,
-        method="POST",
-        headers={
-            "Content-Type": "application/octet-stream",
-            "Content-Length": str(len(coev1_bytes)),
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            resp.read()
-            return int(resp.status)
-    except urllib.error.HTTPError as exc:
-        try:
-            exc.read()
-        except Exception:
-            pass
-        return int(exc.code)
-    except Exception:
-        return -1
+    return _post_octet_with_503_retry(url, coev1_bytes, timeout=timeout, retry_delays=retry_delays)
 
 
 def upload_episode_dir(
@@ -715,8 +754,9 @@ def _run_shared_episode(task: Dict[str, Any]) -> Tuple[str, int, int, float]:
         sharp_opp_arch = spec.get("sharp_opp_archetype")
         major_mask = int(mp_init.get("mask", -1))
         num_civs = int(spec.get("players") or spec.get("num_civs", 6))
+        z_seed = int(spec.get("z_seed") or seed)
         major_env = _build_major_z_env(
-            seed=seed,
+            seed=z_seed,
             num_civs=num_civs,
             temp=float(spec.get("temp", 0.35)),
             archetype_prob=float(task.get("archetype_prob", 0.50)),
@@ -745,15 +785,8 @@ def _run_shared_episode(task: Dict[str, Any]) -> Tuple[str, int, int, float]:
 
         cmd = _build_headless_cmd(task, spec, gdir, cli_handicap, start_era)
 
-        env = dict(os.environ)
-        for stale_k in (
-            "CIV5_NN_OPPONENT_HANDICAP",
-            "CIV5_NN_OPPONENT_HANDICAP_PCT",
-            "CIV5_NN_OPP_WEIGHTS",
-            "CIV5_NN_MASK",
-            "CIV5_VARIANT_MASK",
-        ):
-            env.pop(stale_k, None)
+        # Sanitize ALL inherited CIV5_* env vars so host shell state can never leak into episodes
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CIV5_")}
         mimalloc = task.get("mimalloc", "")
         if mimalloc and os.path.exists(mimalloc):
             prev = env.get("LD_PRELOAD", "")
@@ -767,11 +800,12 @@ def _run_shared_episode(task: Dict[str, Any]) -> Tuple[str, int, int, float]:
                 env["CIV5_NN_OPPONENT_HANDICAP_PCT"] = str(int(spec_handicap_pct))
 
         # 1. Major policy env (Wave 10A: support distinct `nn_seed` for Turn-0 identical-map CRN GRPO!)
+        eval_only = bool(spec.get("eval_only", False))
         nn_seed = int(spec.get("nn_seed") or seed)
         mp = spec.get("major_policy") or {}
         if task.get("major_weights") and mp.get("mode") != "off":
             env["CIV5_NN_WEIGHTS"] = str(task["major_weights"])
-            env["CIV5_NN_MODE"] = str(mp.get("mode", "sample"))
+            env["CIV5_NN_MODE"] = "greedy" if eval_only else str(mp.get("mode", "sample"))
             env["CIV5_NN_SEED"] = str(nn_seed ^ 0x77777777)
             if "mask" in mp:
                 env["CIV5_NN_MASK"] = str(mp["mask"])
@@ -779,10 +813,14 @@ def _run_shared_episode(task: Dict[str, Any]) -> Tuple[str, int, int, float]:
                 env["CIV5_NN_OPP_WEIGHTS"] = str(task["major_opp_weights"])
         else:
             env["CIV5_NN_MODE"] = "off"
-        env["CIV5_NN_LOG"] = str(gdir / "traj_v2.cvtraj")
-        env["CIV5_NN_TRAJ"] = str(gdir / "traj_v2.cvtraj")
+        if eval_only:
+            env.pop("CIV5_NN_LOG", None)
+            env.pop("CIV5_NN_TRAJ", None)
+        else:
+            env["CIV5_NN_LOG"] = str(gdir / "traj_v2.cvtraj")
+            env["CIV5_NN_TRAJ"] = str(gdir / "traj_v2.cvtraj")
 
-        freeze_minors = bool(spec.get("freeze_minors", False))
+        freeze_minors = bool(spec.get("freeze_minors", False)) or eval_only
         freeze_cs_barb = freeze_minors or bool(spec.get("freeze_cs_barb", False))
 
         # 2. City-State policy env (independent!)
@@ -878,7 +916,7 @@ def _run_shared_episode(task: Dict[str, Any]) -> Tuple[str, int, int, float]:
             econ_mask = ecp.get("mask", major_mask)
             env["CIV5_ECON_NN_MASK"] = str(econ_mask)
             env["CIV5_ECON_NN_TEMP"] = "0.000" if freeze_minors else f"{float(spec.get('econ_temp', 0.50)):.3f}"
-            env["CIV5_ECON_NN_SEED"] = str(seed ^ 0x66666666)
+            env["CIV5_ECON_NN_SEED"] = str(nn_seed ^ 0x66666666)
             if not freeze_minors:
                 env["CIV5_ECON_NN_LOG"] = str(gdir / "econ.cvtraj")
             else:
@@ -888,14 +926,20 @@ def _run_shared_episode(task: Dict[str, Any]) -> Tuple[str, int, int, float]:
             env.pop("CIV5_ECON_NN_LOG", None)
 
         try:
-            proc = subprocess.run(
-                cmd,
-                cwd=task["game_cwd"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                env=env,
-                timeout=int(task["timeout"]),
+            ep_timeout = (
+                max(1, int(spec["timeout"]))
+                if spec.get("timeout") is not None
+                else int(task["timeout"])
             )
+            with open(gdir / "stdout.txt", "wb") as stdout_f:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=task["game_cwd"],
+                    stdout=stdout_f,
+                    stderr=subprocess.DEVNULL,
+                    env=env,
+                    timeout=ep_timeout,
+                )
             rc = int(proc.returncode)
         except subprocess.TimeoutExpired:
             timed_out = True
@@ -960,6 +1004,11 @@ def run_coev_actor_fleet(args: argparse.Namespace) -> None:
     t0 = time.time()
 
     in_flight: Dict[concurrent.futures.Future, Tuple[str, Set[Path]]] = {}
+    match_batch_size = max(1, int(getattr(args, "match_batch_size", 16)))
+    batch_supported = match_batch_size > 1
+    spec_prefetch_q: collections.deque = collections.deque()
+    spec_prefetch_ts = 0.0
+    spec_prefetch_ttl_s = 15.0
 
     def _active_protected_paths() -> Set[Path]:
         prot: Set[Path] = set()
@@ -983,9 +1032,29 @@ def run_coev_actor_fleet(args: argparse.Namespace) -> None:
             if task.get(k)
         }
 
+    def _next_match_spec() -> Tuple[int, Optional[Dict[str, Any]]]:
+        nonlocal batch_supported, spec_prefetch_ts
+        if spec_prefetch_q and (time.time() - spec_prefetch_ts) <= spec_prefetch_ttl_s:
+            return 200, spec_prefetch_q.popleft()
+        spec_prefetch_q.clear()
+        if batch_supported:
+            req_n = min(match_batch_size, max(1, workers - len(in_flight)))
+            req_n = max(1, min(match_batch_size, req_n if req_n > 1 else min(match_batch_size, workers)))
+            st_b, batch_specs = fetch_match_spec_batch(args.learner_url, n=req_n)
+            if st_b == 200 and batch_specs:
+                spec_prefetch_ts = time.time()
+                for extra_sp in batch_specs[1:]:
+                    spec_prefetch_q.append(extra_sp)
+                return 200, batch_specs[0]
+            if st_b == 404:
+                batch_supported = False
+                return fetch_match_spec(args.learner_url)
+            return st_b, None
+        return fetch_match_spec(args.learner_url)
+
     def _prepare_next_task() -> Optional[Dict[str, Any]]:
         while not stop_event.is_set():
-            status, spec = fetch_match_spec(args.learner_url)
+            status, spec = _next_match_spec()
             if status == 410:
                 _log("learner returned 410 Gone -> stopping actor fleet.")
                 stop_event.set()
@@ -1041,13 +1110,15 @@ def run_coev_actor_fleet(args: argparse.Namespace) -> None:
                 _log(f"policy download error: {exc}")
                 stop_event.wait(timeout=2.0)
                 continue
+            spec_timeout = spec.get("timeout")
+            eff_timeout = max(1, int(spec_timeout)) if spec_timeout is not None else int(args.timeout)
             return {
                 "binary": args.binary,
                 "game_cwd": game_cwd,
                 "db_path": effective_db_path,
                 "shm_dir": str(shm_dir),
                 "learner_url": args.learner_url,
-                "timeout": int(args.timeout),
+                "timeout": eff_timeout,
                 "mimalloc": args.mimalloc,
                 "compress": args.compress,
                 "preparse": bool(getattr(args, "preparse", _HAS_PREPARSER)),
@@ -1149,6 +1220,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--timeout", type=int, default=360)
     ap.add_argument("--mimalloc", default=DEFAULT_MIMALLOC)
     ap.add_argument("--compress", choices=["gzip", "none"], default="none")
+    ap.add_argument(
+        "--match-batch-size",
+        type=int,
+        default=16,
+        help="Prefetch up to N match specs per GET /match_spec_batch call (falls back to /match_spec on 404; <=1 disables batching)",
+    )
     ap.add_argument(
         "--preparse",
         action=argparse.BooleanOptionalAction,

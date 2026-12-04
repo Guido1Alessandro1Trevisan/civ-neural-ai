@@ -1,30 +1,34 @@
 #pragma once
 // CivDiploPolicy.h — Self-contained, zero-allocation C++14 Diplomacy & Alliance
-// Collaboration Reranker (`policy_diplo.cvnn`, magic "DPNN" v1).
+// Collaboration Reranker (`policy_diplo.cvnn`, magic "DPNN" v2, backwards-compatible with v1).
 //
 // Standalone plug-in (zero change to policy_v2.cvnn binary contract):
 //   - Env: CIV5_DIPLO_NN_WEIGHTS, CIV5_DIPLO_NN_MODE, CIV5_DIPLO_NN_TEMP,
-//          CIV5_DIPLO_NN_LOG, CIV5_DIPLO_NN_MASK, CIV5_DIPLO_NN_SEED
+//          CIV5_DIPLO_NN_LOG, CIV5_DIPLO_NN_MASK, CIV5_DIPLO_NN_SEED,
+//          CIV5_WAR_BRIBE_NN_ENABLE (default 1)
 //   - Optional macOS auto-load from:
 //       ~/Library/Application Support/Sid Meier's Civilization 5/MODS/Civ5 Neural AI (v 1)/policy_diplo.cvnn
 //     Silent no-op if absent.
 //
-// 3 Diplomacy Hooks (teaching BOTH when TO collaborate AND when NOT to collaborate):
+// 4 Diplomacy Hooks (teaching BOTH when TO collaborate AND when NOT to collaborate):
 //   - DH0_ALLY_PACT (0): Accept/offer Declarations of Friendship, Defensive Pacts,
 //                        and Research Agreements (2 cands: 0=Refuse, 1=Accept/Offer).
 //   - DH1_COOP_WAR  (1): Join/propose Co-op War coalition (2 cands: 0=Refuse, 1=Join/Propose).
 //   - DH2_DEAL_EVAL (2): Modulate trade & peace deal valuation (5 buckets:
 //                        0=Harsh/Refuse Feeding, 1=Guarded, 2=Baseline, 3=Friendly, 4=Generous Ally).
+//   - DH3_WAR_BRIBE (3): Third-party war bribe target selection (0=No Bribe, 1..K-1=target civs).
 //
-// Binary Layout ("DPNN" v1):
+// Binary Layout ("DPNN" v2, backwards-compatible with v1):
 //   - WeightHeader: 36 bytes (<9I):
-//       magic("DPNN"), version(1), num_hooks(3), d_s(24), d_z(10), d_c(16), d_h(48), d_p(32), reserved(0)
-//   - DiploWeights: 20,502 float32s = 82,008 bytes
-//   - Total .cvnn size: 82,044 bytes (~80.1 KB, well under 120 KB)
+//       magic("DPNN"), version(1 or 2), num_hooks(3 or 4), d_s(24), d_z(10), d_c(16), d_h(48), d_p(32), reserved(d_strat: 0 or 32)
+//   - v1 (3 hooks, d_strat=0): 20,502 float32s + 36B header = 82,044 bytes (M10/M10C, 0.0 ULP identical)
+//   - v2 (4 hooks, d_strat=0): 25,992 float32s + 36B header = 104,004 bytes
+//   - v2+strat (4 hooks, d_strat=32): 27,528 float32s + 36B header = 110,148 bytes (~107.6 KB)
 //
-// Trajectory Format ("DTR1"):
+// Trajectory Format ("DTR1" when d_strat==0, "DTR2" when d_strat>0):
 //   - TrajHeader: 20 bytes (<IHBBBBBBff)
-//   - Float32 payloads: s[24], z[10], outcome[10], base_scores[K], cands[K * 16]
+//   - DTR1 payloads: s[24], z[10], outcome[10], base_scores[K], cands[K * 16]
+//   - DTR2 payloads: s[24], z[10], outcome[10], strat_m[32], base_scores[K], cands[K * 16]
 
 #include <algorithm>
 #include <atomic>
@@ -43,16 +47,21 @@
 namespace CivDiploNN {
 
 static const uint32_t DPNN_MAGIC       = 0x4E4E5044u; // "DPNN" (little-endian)
-static const uint32_t DPNN_VERSION     = 1u;
+static const uint32_t DPNN_VERSION_V1  = 1u;
+static const uint32_t DPNN_VERSION_V2  = 2u;
+static const uint32_t DPNN_VERSION     = DPNN_VERSION_V2;
 static const uint32_t DTR1_MAGIC       = 0x31525444u; // "DTR1" (little-endian)
+static const uint32_t DTR2_MAGIC       = 0x32525444u; // "DTR2" (little-endian, +strat_m[32] after outcome)
 
-static const int NUM_HOOKS             = 3;
+static const int NUM_HOOKS_V1          = 3;
+static const int NUM_HOOKS             = 4;
 static const int D_S                   = 24;
 static const int D_Z                   = 10;
 static const int D_CTX                 = D_S + D_Z;   // 34
 static const int D_C                   = 16;
 static const int D_H                   = 48;
 static const int D_P                   = 32;
+static const int D_STRAT               = 32;
 static const int D_OUTCOME             = 10;
 static const int MAX_CANDS             = 8;
 static const int MAX_PLAYERS_MASK      = 64;
@@ -62,7 +71,8 @@ static const int DEAL_NUM_BUCKETS      = 5;
 enum DiploHookId : uint8_t {
     DH0_ALLY_PACT = 0,
     DH1_COOP_WAR  = 1,
-    DH2_DEAL_EVAL = 2
+    DH2_DEAL_EVAL = 2,
+    DH3_WAR_BRIBE = 3
 };
 
 enum PactSubtype : uint8_t {
@@ -131,15 +141,26 @@ struct HookWeights {
 };                              // Total per hook = 5,489 floats
 
 struct DiploWeights {
-    float beta[NUM_HOOKS];      // [3]       = 3
-    float W_s1[D_H * D_CTX];    // [48, 34]  = 1632
-    float b_s1[D_H];            // [48]      = 48
-    float W_s2[D_H * D_H];      // [48, 48]  = 2304
-    float b_s2[D_H];            // [48]      = 48
-    HookWeights hooks[NUM_HOOKS]; // 3 * 5489 = 16467
-};                              // Total = 20,502 floats
+    float beta[NUM_HOOKS];        // [4]       = 4
+    float W_s1[D_H * D_CTX];      // [48, 34]  = 1632
+    float b_s1[D_H];              // [48]      = 48
+    float W_s2[D_H * D_H];        // [48, 48]  = 2304
+    float b_s2[D_H];              // [48]      = 48
+    HookWeights hooks[NUM_HOOKS]; // 4 * 5489  = 21956
+    float W_strat[D_H * D_STRAT]; // [48, 32]  = 1536 (zero-init when d_strat == 0)
+};                                // Total     = 27,528 floats
 
-static const size_t EXPECTED_FLOATS =
+static const size_t EXPECTED_FLOATS_V1 =
+    static_cast<size_t>(NUM_HOOKS_V1)
+    + static_cast<size_t>(D_H) * D_CTX + D_H
+    + static_cast<size_t>(D_H) * D_H + D_H
+    + static_cast<size_t>(NUM_HOOKS_V1) * (
+        static_cast<size_t>(D_H) * D_C + D_H
+        + static_cast<size_t>(D_P) * (3 * D_H) + D_P
+        + D_P + 1u
+    ); // 3 + 4032 + 16467 = 20,502 floats
+
+static const size_t EXPECTED_FLOATS_V2_NO_STRAT =
     static_cast<size_t>(NUM_HOOKS)
     + static_cast<size_t>(D_H) * D_CTX + D_H
     + static_cast<size_t>(D_H) * D_H + D_H
@@ -147,15 +168,24 @@ static const size_t EXPECTED_FLOATS =
         static_cast<size_t>(D_H) * D_C + D_H
         + static_cast<size_t>(D_P) * (3 * D_H) + D_P
         + D_P + 1u
-    ); // 3 + 4032 + 16467 = 20,502 floats
+    ); // 4 + 4032 + 21956 = 25,992 floats
+
+static const size_t EXPECTED_FLOATS =
+    EXPECTED_FLOATS_V2_NO_STRAT + static_cast<size_t>(D_H) * D_STRAT; // 25,992 + 1,536 = 27,528 floats
+
+static const size_t EXPECTED_CVNN_BYTES_V1 =
+    sizeof(WeightHeader) + EXPECTED_FLOATS_V1 * sizeof(float); // 36 + 82008 = 82,044 bytes
 
 static const size_t EXPECTED_CVNN_BYTES =
-    sizeof(WeightHeader) + EXPECTED_FLOATS * sizeof(float); // 36 + 82008 = 82,044 bytes
+    sizeof(WeightHeader) + EXPECTED_FLOATS * sizeof(float); // 36 + 110112 = 110,148 bytes
 
 static_assert(sizeof(DiploWeights) == EXPECTED_FLOATS * sizeof(float),
               "DiploWeights must be contiguous");
-static_assert(EXPECTED_FLOATS == 20502u, "Expected 20,502 floats for DiploCollabPolicy");
-static_assert(EXPECTED_CVNN_BYTES == 82044u, "Expected 82,044 bytes for policy_diplo.cvnn");
+static_assert(EXPECTED_FLOATS_V1 == 20502u, "Expected 20,502 floats for DPNN v1");
+static_assert(EXPECTED_CVNN_BYTES_V1 == 82044u, "Expected 82,044 bytes for DPNN v1");
+static_assert(EXPECTED_FLOATS_V2_NO_STRAT == 25992u, "Expected 25,992 floats for DPNN v2 (no strat)");
+static_assert(EXPECTED_FLOATS == 27528u, "Expected 27,528 floats for DiploCollabPolicy v2 (+W_strat)");
+static_assert(EXPECTED_CVNN_BYTES == 110148u, "Expected 110,148 bytes for policy_diplo.cvnn v2 (+W_strat)");
 
 // ---- Deterministic PRNG (SplitMix64) & Math Helpers ----
 inline uint64_t SplitMix64(uint64_t x) {
@@ -364,6 +394,21 @@ inline void GemmRow4x2SiLU(
     }
 }
 
+inline void GemvRow4Linear(const float* W, const float* x, float* out, int M, int K) {
+    int r = 0;
+#if defined(__SSE4_1__)
+    for (; r + 3 < M; r += 4) {
+        _mm_storeu_ps(out + r, Dot4RowsSSE(W + (r + 0) * K, W + (r + 1) * K, W + (r + 2) * K, W + (r + 3) * K, x, K));
+    }
+#endif
+    for (; r < M; ++r) {
+        const float* wr = W + r * K;
+        float acc = 0.0f;
+        for (int k = 0; k < K; ++k) acc += wr[k] * x[k];
+        out[r] = acc;
+    }
+}
+
 } // namespace detail
 
 inline float SiLU(float x) {
@@ -410,6 +455,9 @@ public:
         , m_temp(1.0f)
         , m_mask(-1LL)
         , m_weightsLoaded(false)
+        , m_hasStratAdapter(false)
+        , m_loadedVersion(0u)
+        , m_cacheGen(0u)
         , m_logFile(NULL)
         , m_seedBase(0xD1910C011AB00001ULL)
         , m_counter(0)
@@ -419,6 +467,7 @@ public:
         std::memset(m_dealCacheBucket, 0, sizeof(m_dealCacheBucket));
         std::memset(m_zCacheValid, 0, sizeof(m_zCacheValid));
         for (int i = 0; i < NN_MAX_PLAYERS; ++i) m_zCacheCiv[i] = -1;
+        InvalidateTurnCachesLocked();
         InitFromEnv();
     }
 
@@ -445,6 +494,9 @@ public:
         std::memset(m_zCacheValid, 0, sizeof(m_zCacheValid));
         for (int i = 0; i < NN_MAX_PLAYERS; ++i) m_zCacheCiv[i] = -1;
         m_weightsLoaded = false;
+        m_hasStratAdapter = false;
+        m_loadedVersion = 0u;
+        InvalidateTurnCachesLocked();
         m_temp = 1.0f;
         m_mask = -1LL;
         m_seedBase = 0xD1910C011AB00001ULL;
@@ -529,6 +581,7 @@ public:
         std::lock_guard<std::mutex> lk(m_mutex);
         std::memset(m_dealCacheTurn, 0, sizeof(m_dealCacheTurn));
         std::memset(m_dealCacheBucket, 0, sizeof(m_dealCacheBucket));
+        InvalidateTurnCachesLocked();
         m_weightsLoaded = LoadWeightsLocked(path);
         return m_weightsLoaded;
     }
@@ -549,6 +602,7 @@ public:
         std::memset(m_dealCacheBucket, 0, sizeof(m_dealCacheBucket));
         std::memset(m_zCacheValid, 0, sizeof(m_zCacheValid));
         for (int i = 0; i < NN_MAX_PLAYERS; ++i) m_zCacheCiv[i] = -1;
+        InvalidateTurnCachesLocked();
         m_counter.store(0, std::memory_order_relaxed);
     }
 
@@ -621,6 +675,9 @@ public:
     Mode GetMode() const { return m_mode; }
     float GetTemp() const { return m_temp; }
     bool IsLoaded() const { return m_weightsLoaded; }
+    bool HasStratAdapter() const { return m_hasStratAdapter; }
+    uint32_t GetLoadedVersion() const { return m_loadedVersion; }
+    uint32_t CacheGeneration() const { return m_cacheGen; }
 
     bool GetZOverride(int player_id, float out[D_Z]) const {
         if (player_id < 0 || player_id >= NN_MAX_PLAYERS) return false;
@@ -641,8 +698,9 @@ public:
         return ((m_mask >> player_id) & 1LL) != 0;
     }
 
-    // Zero-allocation forward pass matching model_diplo.py byte-for-byte.
+    // Zero-allocation forward pass matching diplo.py byte-for-byte.
     // base_scores_in are pre-normalized log-prior / baseline scores (centered internally).
+    // Caches h_s[48] and strat_bias[48] = W_strat @ strat_m per (turn, player_id) when cache_pid >= 0.
     void ScoreCandidates(
         uint8_t hook_id,
         const float s[D_S],
@@ -651,7 +709,10 @@ public:
         const float* base_scores_in,
         const float* cands,
         float* out_base_scores,
-        float* out_logits
+        float* out_logits,
+        const float* strat_m = NULL,
+        int cache_pid = -1,
+        uint16_t cache_turn = 0
     ) const {
         if (num_cands <= 0) return;
         if (num_cands > MAX_CANDS) num_cands = MAX_CANDS;
@@ -676,16 +737,76 @@ public:
             return;
         }
 
-        // Pack ctx = [s[0..23], z[0..9]] (34 floats on stack)
-        float ctx[D_CTX];
-        std::memcpy(ctx, s, sizeof(float) * D_S);
-        std::memcpy(ctx + D_S, z, sizeof(float) * D_Z);
-
-        float h1[D_H];
-        detail::GemvRow4SiLU(m_w.W_s1, ctx, m_w.b_s1, h1, D_H, D_CTX);
-
+        // Compute or fetch cached h_s_base[48] = h1 + SiLU(W_s2 @ h1 + b_s2)
         float h_s[D_H];
-        detail::GemvRow4ResSiLU(m_w.W_s2, h1, m_w.b_s2, h1, h_s, D_H, D_H);
+        const bool canCache = (cache_pid >= 0 && cache_pid < NN_MAX_PLAYERS);
+        bool hsHit = false;
+        if (canCache) {
+#if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
+            std::lock_guard<std::mutex> lk(m_mutex);
+#endif
+            const HsCacheEntry& e = m_hsCache[cache_pid];
+            if (e.valid && e.turn == cache_turn
+                && std::memcmp(e.s, s, sizeof(float) * D_S) == 0
+                && std::memcmp(e.z, z, sizeof(float) * D_Z) == 0) {
+                std::memcpy(h_s, e.h_s_base, sizeof(float) * D_H);
+                hsHit = true;
+            }
+        }
+        if (!hsHit) {
+            float ctx[D_CTX];
+            std::memcpy(ctx, s, sizeof(float) * D_S);
+            std::memcpy(ctx + D_S, z, sizeof(float) * D_Z);
+
+            float h1[D_H];
+            detail::GemvRow4SiLU(m_w.W_s1, ctx, m_w.b_s1, h1, D_H, D_CTX);
+            detail::GemvRow4ResSiLU(m_w.W_s2, h1, m_w.b_s2, h1, h_s, D_H, D_H);
+
+            if (canCache) {
+#if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
+                std::lock_guard<std::mutex> lk(m_mutex);
+#endif
+                HsCacheEntry& dst = m_hsCache[cache_pid];
+                dst.valid = false;
+                dst.turn = cache_turn;
+                std::memcpy(dst.s, s, sizeof(float) * D_S);
+                std::memcpy(dst.z, z, sizeof(float) * D_Z);
+                std::memcpy(dst.h_s_base, h_s, sizeof(float) * D_H);
+                dst.valid = true;
+            }
+        }
+
+        // Optional Shared Strategic Context adapter: h_s += W_strat @ m_major (0.0 ULP no-op when !m_hasStratAdapter)
+        if (m_hasStratAdapter && strat_m != NULL) {
+            float strat_bias[D_H];
+            bool stratHit = false;
+            if (canCache) {
+#if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
+                std::lock_guard<std::mutex> lk(m_mutex);
+#endif
+                const StratBiasCacheEntry& se = m_stratCache[cache_pid];
+                if (se.valid && se.turn == cache_turn
+                    && std::memcmp(se.strat_m, strat_m, sizeof(float) * D_STRAT) == 0) {
+                    std::memcpy(strat_bias, se.strat_bias, sizeof(float) * D_H);
+                    stratHit = true;
+                }
+            }
+            if (!stratHit) {
+                detail::GemvRow4Linear(m_w.W_strat, strat_m, strat_bias, D_H, D_STRAT);
+                if (canCache) {
+#if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
+                    std::lock_guard<std::mutex> lk(m_mutex);
+#endif
+                    StratBiasCacheEntry& sdst = m_stratCache[cache_pid];
+                    sdst.valid = false;
+                    sdst.turn = cache_turn;
+                    std::memcpy(sdst.strat_m, strat_m, sizeof(float) * D_STRAT);
+                    std::memcpy(sdst.strat_bias, strat_bias, sizeof(float) * D_H);
+                    sdst.valid = true;
+                }
+            }
+            for (int j = 0; j < D_H; ++j) h_s[j] += strat_bias[j];
+        }
 
         const HookWeights& hw = m_w.hooks[h];
         float h_c[MAX_CANDS][D_H];
@@ -777,7 +898,8 @@ public:
         int num_cands,
         const float* base_scores_in,
         const float* cands,
-        float* out_log_prob = NULL
+        float* out_log_prob = NULL,
+        const float* strat_m = NULL
     ) {
         if (num_cands <= 1) {
             if (out_log_prob) *out_log_prob = 0.0f;
@@ -787,7 +909,8 @@ public:
 
         float base_scores[MAX_CANDS];
         float logits[MAX_CANDS];
-        ScoreCandidates(hook_id, s, z, num_cands, base_scores_in, cands, base_scores, logits);
+        ScoreCandidates(hook_id, s, z, num_cands, base_scores_in, cands, base_scores, logits,
+                        strat_m, static_cast<int>(player_id), turn);
 
         if (m_mode == MODE_GREEDY && !m_logFile && !out_log_prob) {
             int chosen = 0;
@@ -846,7 +969,7 @@ public:
         }
         WriteTrajectory(turn, player_id, partner_id, hook_id,
                         static_cast<uint8_t>(num_cands), static_cast<uint8_t>(chosen),
-                        subtype, temp, lp, s, z, out_ptr, base_scores, cands);
+                        subtype, temp, lp, s, z, out_ptr, base_scores, cands, strat_m);
         return chosen;
     }
 
@@ -862,7 +985,8 @@ public:
         int num_cands,
         const float* base_scores_in,
         const float* cands,
-        int chosen_idx
+        int chosen_idx,
+        const float* strat_m = NULL
     ) {
         if (num_cands <= 0 || !m_logFile) return;
         if (num_cands > MAX_CANDS) num_cands = MAX_CANDS;
@@ -870,7 +994,8 @@ public:
 
         float base_scores[MAX_CANDS];
         float logits[MAX_CANDS];
-        ScoreCandidates(hook_id, s, z, num_cands, base_scores_in, cands, base_scores, logits);
+        ScoreCandidates(hook_id, s, z, num_cands, base_scores_in, cands, base_scores, logits,
+                        strat_m, static_cast<int>(player_id), turn);
 
         float probs[MAX_CANDS];
         float log_probs[MAX_CANDS];
@@ -884,7 +1009,7 @@ public:
         }
         WriteTrajectory(turn, player_id, partner_id, hook_id,
                         static_cast<uint8_t>(num_cands), static_cast<uint8_t>(chosen_idx),
-                        subtype, m_temp, log_probs[chosen_idx], s, z, out_ptr, base_scores, cands);
+                        subtype, m_temp, log_probs[chosen_idx], s, z, out_ptr, base_scores, cands, strat_m);
     }
 
 private:
@@ -930,14 +1055,15 @@ private:
         const float z[D_Z],
         const float outcome[D_OUTCOME],
         const float* base_scores,
-        const float* cands
+        const float* cands,
+        const float* strat_m = NULL
     ) {
         if (!m_logFile) return;
         std::lock_guard<std::mutex> lk(m_mutex);
         if (!m_logFile) return;
 
         TrajHeader hdr;
-        hdr.magic      = DTR1_MAGIC;
+        hdr.magic      = m_hasStratAdapter ? DTR2_MAGIC : DTR1_MAGIC;
         hdr.turn       = turn;
         hdr.player_id  = player_id;
         hdr.partner_id = partner_id;
@@ -952,8 +1078,42 @@ private:
         std::fwrite(s, sizeof(float), D_S, m_logFile);
         std::fwrite(z, sizeof(float), D_Z, m_logFile);
         std::fwrite(outcome, sizeof(float), D_OUTCOME, m_logFile);
+        if (m_hasStratAdapter) {
+            if (strat_m != NULL) {
+                std::fwrite(strat_m, sizeof(float), D_STRAT, m_logFile);
+            } else {
+                float zero_m[D_STRAT];
+                std::memset(zero_m, 0, sizeof(zero_m));
+                std::fwrite(zero_m, sizeof(float), D_STRAT, m_logFile);
+            }
+        }
         std::fwrite(base_scores, sizeof(float), num_cands, m_logFile);
         std::fwrite(cands, sizeof(float), static_cast<size_t>(num_cands) * D_C, m_logFile);
+    }
+
+    struct HsCacheEntry {
+        bool valid;
+        uint16_t turn;
+        float s[D_S];
+        float z[D_Z];
+        float h_s_base[D_H];
+    };
+
+    struct StratBiasCacheEntry {
+        bool valid;
+        uint16_t turn;
+        float strat_m[D_STRAT];
+        float strat_bias[D_H];
+    };
+
+    void InvalidateTurnCachesLocked() {
+        for (int i = 0; i < NN_MAX_PLAYERS; ++i) {
+            m_hsCache[i].valid = false;
+            m_hsCache[i].turn = 0;
+            m_stratCache[i].valid = false;
+            m_stratCache[i].turn = 0;
+        }
+        ++m_cacheGen;
     }
 
     bool LoadWeightsLocked(const char* path) {
@@ -966,8 +1126,6 @@ private:
             return false;
         }
         if (hdr.magic != DPNN_MAGIC ||
-            hdr.version != DPNN_VERSION ||
-            hdr.num_hooks != static_cast<uint32_t>(NUM_HOOKS) ||
             hdr.d_s != static_cast<uint32_t>(D_S) ||
             hdr.d_z != static_cast<uint32_t>(D_Z) ||
             hdr.d_c != static_cast<uint32_t>(D_C) ||
@@ -977,12 +1135,40 @@ private:
             return false;
         }
 
-        DiploWeights tmp;
-        if (std::fread(&tmp, sizeof(float), EXPECTED_FLOATS, fp) != EXPECTED_FLOATS) {
+        const uint32_t dStrat = hdr.reserved;
+        if (dStrat != 0u && dStrat != static_cast<uint32_t>(D_STRAT)) {
             std::fclose(fp);
             return false;
         }
+
+        DiploWeights tmp;
+        std::memset(&tmp, 0, sizeof(tmp));
+        bool ok = false;
+        bool hasStrat = false;
+
+        if (hdr.version == DPNN_VERSION_V2 && hdr.num_hooks == static_cast<uint32_t>(NUM_HOOKS)) {
+            ok = (std::fread(tmp.beta,  sizeof(float), static_cast<size_t>(NUM_HOOKS), fp) == static_cast<size_t>(NUM_HOOKS))
+              && (std::fread(tmp.W_s1,  sizeof(float), static_cast<size_t>(D_H * D_CTX), fp) == static_cast<size_t>(D_H * D_CTX))
+              && (std::fread(tmp.b_s1,  sizeof(float), static_cast<size_t>(D_H),       fp) == static_cast<size_t>(D_H))
+              && (std::fread(tmp.W_s2,  sizeof(float), static_cast<size_t>(D_H * D_H), fp) == static_cast<size_t>(D_H * D_H))
+              && (std::fread(tmp.b_s2,  sizeof(float), static_cast<size_t>(D_H),       fp) == static_cast<size_t>(D_H))
+              && (std::fread(tmp.hooks, sizeof(HookWeights), static_cast<size_t>(NUM_HOOKS), fp) == static_cast<size_t>(NUM_HOOKS));
+            if (ok && dStrat == static_cast<uint32_t>(D_STRAT)) {
+                ok = (std::fread(tmp.W_strat, sizeof(float), static_cast<size_t>(D_H * D_STRAT), fp) == static_cast<size_t>(D_H * D_STRAT));
+                hasStrat = ok;
+            }
+        } else if (hdr.version == DPNN_VERSION_V1 && hdr.num_hooks == static_cast<uint32_t>(NUM_HOOKS_V1) && dStrat == 0u) {
+            // Backwards-compatible load of DPNN v1 (3 hooks, 82,044 B M10/M10C):
+            // hooks[3] = 0, beta[3] = 0, W_strat = 0 -> 0.0 ULP bit-identical!
+            ok = (std::fread(tmp.beta,  sizeof(float), static_cast<size_t>(NUM_HOOKS_V1), fp) == static_cast<size_t>(NUM_HOOKS_V1))
+              && (std::fread(tmp.W_s1,  sizeof(float), static_cast<size_t>(D_H * D_CTX),  fp) == static_cast<size_t>(D_H * D_CTX))
+              && (std::fread(tmp.b_s1,  sizeof(float), static_cast<size_t>(D_H),          fp) == static_cast<size_t>(D_H))
+              && (std::fread(tmp.W_s2,  sizeof(float), static_cast<size_t>(D_H * D_H),    fp) == static_cast<size_t>(D_H * D_H))
+              && (std::fread(tmp.b_s2,  sizeof(float), static_cast<size_t>(D_H),          fp) == static_cast<size_t>(D_H))
+              && (std::fread(tmp.hooks, sizeof(HookWeights), static_cast<size_t>(NUM_HOOKS_V1), fp) == static_cast<size_t>(NUM_HOOKS_V1));
+        }
         std::fclose(fp);
+        if (!ok) return false;
 
         const float* fp_arr = reinterpret_cast<const float*>(&tmp);
         for (size_t i = 0; i < EXPECTED_FLOATS; ++i) {
@@ -990,6 +1176,9 @@ private:
         }
 
         m_w = tmp;
+        m_hasStratAdapter = hasStrat;
+        m_loadedVersion = hdr.version;
+        InvalidateTurnCachesLocked();
         return true;
     }
 
@@ -1064,6 +1253,9 @@ private:
     float                 m_temp;
     long long             m_mask;
     bool                  m_weightsLoaded;
+    bool                  m_hasStratAdapter;
+    uint32_t              m_loadedVersion;
+    uint32_t              m_cacheGen;
     DiploWeights          m_w;
     std::FILE*            m_logFile;
     uint64_t              m_seedBase;
@@ -1075,6 +1267,8 @@ private:
     bool                  m_zCacheValid[NN_MAX_PLAYERS];
     int                   m_zCacheCiv[NN_MAX_PLAYERS];
     float                 m_zCache[NN_MAX_PLAYERS][D_Z];
+    mutable HsCacheEntry        m_hsCache[NN_MAX_PLAYERS];
+    mutable StratBiasCacheEntry m_stratCache[NN_MAX_PLAYERS];
     mutable std::mutex    m_mutex;
 };
 
@@ -1425,15 +1619,108 @@ inline void FillPartnerBaseFeatures(
     feat[15] = 0.0f; // Set per candidate
 }
 
-// High-level hook entrypoints called from CvDiplomacyAI.cpp.
-// All gated on DiploCollabPolicy::Instance().IsLoaded() for zero overhead when unloaded.
+// Per-turn cache for (GlobalRankStats, s[24], outcome_base) keyed by
+// (turn, player_id, numDoF, warMajor, score, treasury).
+struct DiploTurnStateCache {
+    bool valid;
+    uint32_t cacheGen;
+    int turn;
+    int player_id;
+    int numDoF;
+    int warMajor;
+    int score;
+    int treasury;
+    GlobalRankStats gs;
+    float s[D_S];
+    float outcome_base[D_OUTCOME];
+};
+
+inline void GetCachedDiploTurnState(
+    CvPlayer* pPlayer,
+    PlayerTypes ePartner,
+    GlobalRankStats& outGs,
+    float s[D_S],
+    float outcome[D_OUTCOME]
+) {
+    if (!pPlayer) {
+        outGs.leader_score = 1;
+        outGs.leader_id = NO_PLAYER;
+        outGs.alive_majors = 0;
+        outGs.mean_score = 1.0f;
+        std::memset(s, 0, sizeof(float) * D_S);
+        std::memset(outcome, 0, sizeof(float) * D_OUTCOME);
+        return;
+    }
+
+    static DiploTurnStateCache s_turnCache[MAX_PLAYERS_MASK];
+    const int pid = static_cast<int>(pPlayer->GetID());
+    const int turn = GC.getGame().getElapsedGameTurns();
+    const CvDiplomacyAI* pDiplo = pPlayer->GetDiplomacyAI();
+    const int numDoF = pDiplo ? pDiplo->GetNumDoF() : 0;
+    const int warMajor = GET_TEAM(pPlayer->getTeam()).getAtWarCount(true);
+    const int score = std::max(1, pPlayer->GetScore());
+    const int treasury = pPlayer->GetTreasury() ? pPlayer->GetTreasury()->GetGold() : 0;
+    const uint32_t curGen = DiploCollabPolicy::Instance().CacheGeneration();
+
+    DiploTurnStateCache* pEntry = (pid >= 0 && pid < MAX_PLAYERS_MASK) ? &s_turnCache[pid] : NULL;
+    if (pEntry != NULL
+        && pEntry->valid
+        && pEntry->cacheGen == curGen
+        && pEntry->turn == turn
+        && pEntry->player_id == pid
+        && pEntry->numDoF == numDoF
+        && pEntry->warMajor == warMajor
+        && pEntry->score == score
+        && pEntry->treasury == treasury) {
+        outGs = pEntry->gs;
+        std::memcpy(s, pEntry->s, sizeof(float) * D_S);
+        std::memcpy(outcome, pEntry->outcome_base, sizeof(float) * D_OUTCOME);
+        const float partnerScore = (ePartner != NO_PLAYER && ePartner < MAX_MAJOR_CIVS)
+            ? static_cast<float>(std::max(1, GET_PLAYER(ePartner).GetScore())) : 1.0f;
+        outcome[3] = ClampF(partnerScore / static_cast<float>(std::max(1, outGs.leader_score)), 0.0f, 1.5f);
+        return;
+    }
+
+    outGs = ComputeGlobalRankStats();
+    ExtractDiploEmpireState(pPlayer, ePartner, s, outcome, outGs);
+    if (pEntry != NULL) {
+        pEntry->valid = true;
+        pEntry->cacheGen = curGen;
+        pEntry->turn = turn;
+        pEntry->player_id = pid;
+        pEntry->numDoF = numDoF;
+        pEntry->warMajor = warMajor;
+        pEntry->score = score;
+        pEntry->treasury = treasury;
+        pEntry->gs = outGs;
+        std::memcpy(pEntry->s, s, sizeof(float) * D_S);
+        std::memcpy(pEntry->outcome_base, outcome, sizeof(float) * D_OUTCOME);
+    }
+}
+
+inline bool IsWarBribeHookEnabled() {
+    static int s_enabled = -1;
+    if (s_enabled < 0) {
+        const char* env = std::getenv("CIV5_WAR_BRIBE_NN_ENABLE");
+        if (env && (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 || std::strcmp(env, "off") == 0)) {
+            s_enabled = 0;
+        } else {
+            s_enabled = 1;
+        }
+    }
+    return s_enabled != 0;
+}
+
+// High-level hook entrypoints called from CvDiplomacyAI.cpp & CvDealAI.cpp.
+// All gated on DiploCollabPolicy::Instance().IsActiveFor() for zero overhead when unloaded.
 
 inline bool EvaluateAllyPactHook(
     CvPlayer* pMe,
     PlayerTypes ePartner,
     PactSubtype subtype,
     bool baseline_accept,
-    float baseline_margin
+    float baseline_margin,
+    const float* strat_m = NULL
 ) {
     DiploCollabPolicy& pol = DiploCollabPolicy::Instance();
     if (!pMe || pMe->isHuman() || ePartner == NO_PLAYER || ePartner >= MAX_MAJOR_CIVS) {
@@ -1448,11 +1735,11 @@ inline bool EvaluateAllyPactHook(
         return false;
     }
 
-    const GlobalRankStats gs = ComputeGlobalRankStats();
+    GlobalRankStats gs;
     float s[D_S];
     float z[D_Z];
     float outcome[D_OUTCOME];
-    ExtractDiploEmpireState(pMe, ePartner, s, outcome, gs);
+    GetCachedDiploTurnState(pMe, ePartner, gs, s, outcome);
     ExtractDiploPersonality10D(pMe, z);
 
     float baseFeat[D_C];
@@ -1476,13 +1763,13 @@ inline bool EvaluateAllyPactHook(
     if (pol.GetMode() == MODE_LOG_ONLY) {
         pol.LogBaselineDecision(
             uTurn, uPid, uPartner, DH0_ALLY_PACT, static_cast<uint8_t>(subtype),
-            s, z, outcome, 2, baseScores, cands, baseline_accept ? 1 : 0);
+            s, z, outcome, 2, baseScores, cands, baseline_accept ? 1 : 0, strat_m);
         return baseline_accept;
     }
 
     const int chosen = pol.SelectAction(
         uTurn, uPid, uPartner, DH0_ALLY_PACT, static_cast<uint8_t>(subtype),
-        s, z, outcome, 2, baseScores, cands);
+        s, z, outcome, 2, baseScores, cands, NULL, strat_m);
     return chosen == 1;
 }
 
@@ -1492,7 +1779,8 @@ inline int EvaluateCoopWarHook(
     PlayerTypes eTarget,
     bool bAllyRequest,
     int iBaseScore,
-    int iThreshold
+    int iThreshold,
+    const float* strat_m = NULL
 ) {
     DiploCollabPolicy& pol = DiploCollabPolicy::Instance();
     if (!pMe || pMe->isHuman() ||
@@ -1504,11 +1792,11 @@ inline int EvaluateCoopWarHook(
         return iBaseScore;
     }
 
-    const GlobalRankStats gs = ComputeGlobalRankStats();
+    GlobalRankStats gs;
     float s[D_S];
     float z[D_Z];
     float outcome[D_OUTCOME];
-    ExtractDiploEmpireState(pMe, eTarget, s, outcome, gs);
+    GetCachedDiploTurnState(pMe, eTarget, gs, s, outcome);
     ExtractDiploPersonality10D(pMe, z);
 
     const float margin = ClampF(static_cast<float>(iBaseScore - iThreshold) / 40.0f, -3.0f, 3.0f);
@@ -1536,13 +1824,13 @@ inline int EvaluateCoopWarHook(
     if (pol.GetMode() == MODE_LOG_ONLY) {
         pol.LogBaselineDecision(
             uTurn, uPid, uPartner, DH1_COOP_WAR, uSub,
-            s, z, outcome, 2, baseScores, cands, baseWants ? 1 : 0);
+            s, z, outcome, 2, baseScores, cands, baseWants ? 1 : 0, strat_m);
         return iBaseScore;
     }
 
     const int chosen = pol.SelectAction(
         uTurn, uPid, uPartner, DH1_COOP_WAR, uSub,
-        s, z, outcome, 2, baseScores, cands);
+        s, z, outcome, 2, baseScores, cands, NULL, strat_m);
     if (chosen == 1) {
         return std::max(iBaseScore, iThreshold + 10);
     }
@@ -1553,7 +1841,8 @@ inline int EvaluateDealModHook(
     CvPlayer* pMe,
     PlayerTypes ePartner,
     bool bFromMe,
-    int iBaseMod
+    int iBaseMod,
+    const float* strat_m = NULL
 ) {
     DiploCollabPolicy& pol = DiploCollabPolicy::Instance();
     if (!pMe || pMe->isHuman() || ePartner == NO_PLAYER || ePartner >= MAX_MAJOR_CIVS) {
@@ -1573,11 +1862,11 @@ inline int EvaluateDealModHook(
         return ApplyDealBucketModifier(iBaseMod, bFromMe, cachedBucket);
     }
 
-    const GlobalRankStats gs = ComputeGlobalRankStats();
+    GlobalRankStats gs;
     float s[D_S];
     float z[D_Z];
     float outcome[D_OUTCOME];
-    ExtractDiploEmpireState(pMe, ePartner, s, outcome, gs);
+    GetCachedDiploTurnState(pMe, ePartner, gs, s, outcome);
     ExtractDiploPersonality10D(pMe, z);
 
     const float baseNorm = ClampF(static_cast<float>(iBaseMod - 100) / 50.0f, -2.0f, 2.0f);
@@ -1598,16 +1887,106 @@ inline int EvaluateDealModHook(
     if (pol.GetMode() == MODE_LOG_ONLY) {
         pol.LogBaselineDecision(
             uTurn, uPid, uPartner, DH2_DEAL_EVAL, uSub,
-            s, z, outcome, DEAL_NUM_BUCKETS, kBasePrior, cands, 2);
+            s, z, outcome, DEAL_NUM_BUCKETS, kBasePrior, cands, 2, strat_m);
         pol.StoreDealBucketCache(uTurn, uPid, uPartner, bFromMe, 2);
         return iBaseMod;
     }
 
     const int chosen = pol.SelectAction(
         uTurn, uPid, uPartner, DH2_DEAL_EVAL, uSub,
-        s, z, outcome, DEAL_NUM_BUCKETS, kBasePrior, cands);
+        s, z, outcome, DEAL_NUM_BUCKETS, kBasePrior, cands, NULL, strat_m);
     pol.StoreDealBucketCache(uTurn, uPid, uPartner, bFromMe, chosen);
     return ApplyDealBucketModifier(iBaseMod, bFromMe, chosen);
+}
+
+// DH3_WAR_BRIBE: Select whether and whom to bribe eOtherPlayer to attack (0=No Bribe, 1..K-1=targets).
+inline TeamTypes EvaluateWarBribeHook(
+    CvPlayer* pMe,
+    PlayerTypes eOtherPlayer,
+    int numTargets,
+    const PlayerTypes* targetPlayers,
+    const int* targetValues,
+    TeamTypes eBaselineTeam,
+    const float* strat_m = NULL
+) {
+    if (!IsWarBribeHookEnabled()) {
+        return eBaselineTeam;
+    }
+    DiploCollabPolicy& pol = DiploCollabPolicy::Instance();
+    if (!pMe || pMe->isHuman() || !pMe->isMajorCiv()
+        || eOtherPlayer == NO_PLAYER || eOtherPlayer >= MAX_MAJOR_CIVS
+        || numTargets <= 0 || !targetPlayers || !targetValues) {
+        return eBaselineTeam;
+    }
+    if (!pol.IsActiveFor(static_cast<int>(pMe->GetID()))) {
+        return eBaselineTeam;
+    }
+
+    GlobalRankStats gs;
+    float s[D_S];
+    float z[D_Z];
+    float outcome[D_OUTCOME];
+    GetCachedDiploTurnState(pMe, eOtherPlayer, gs, s, outcome);
+    ExtractDiploPersonality10D(pMe, z);
+
+    const int maxTargets = std::min(numTargets, MAX_CANDS - 1);
+    const int numCands = 1 + maxTargets;
+
+    int bestPosVal = 100;
+    int baselineCandIdx = 0;
+    for (int t = 0; t < maxTargets; ++t) {
+        if (targetValues[t] > bestPosVal) bestPosVal = targetValues[t];
+        if (eBaselineTeam != NO_TEAM && GET_PLAYER(targetPlayers[t]).getTeam() == eBaselineTeam) {
+            baselineCandIdx = 1 + t;
+        }
+    }
+
+    float cands[MAX_CANDS * D_C];
+    float baseScores[MAX_CANDS];
+    std::memset(cands, 0, sizeof(cands));
+
+    // Candidate 0: Do not bribe eOtherPlayer
+    FillPartnerBaseFeatures(pMe, eOtherPlayer, NO_PLAYER, 0.0f, 0.0f, gs, cands);
+    cands[15] = 0.0f;
+    baseScores[0] = (baselineCandIdx == 0) ? 0.6f : 0.0f;
+
+    CvDiplomacyAI* pDiplo = pMe->GetDiplomacyAI();
+    for (int t = 0; t < maxTargets; ++t) {
+        const PlayerTypes eTgt = targetPlayers[t];
+        const int val = targetValues[t];
+        const float valNorm = ClampF(static_cast<float>(val) / 200.0f, -2.0f, 3.0f);
+        const float tgtFlag = (eTgt == gs.leader_id) ? 1.0f : ((pDiplo && pDiplo->IsAtWar(eTgt)) ? 0.5f : 0.0f);
+        float* c = cands + (1 + t) * D_C;
+        FillPartnerBaseFeatures(pMe, eOtherPlayer, eTgt, valNorm, tgtFlag, gs, c);
+        c[15] = 1.0f;
+        if (1 + t == baselineCandIdx) {
+            baseScores[1 + t] = 0.6f;
+        } else {
+            baseScores[1 + t] = ClampF(
+                static_cast<float>(val) / static_cast<float>(bestPosVal) * 0.55f,
+                -0.8f, 0.55f);
+        }
+    }
+
+    const uint16_t uTurn = static_cast<uint16_t>(std::max(0, GC.getGame().getElapsedGameTurns()));
+    const uint8_t uPid = static_cast<uint8_t>(pMe->GetID());
+    const uint8_t uPartner = static_cast<uint8_t>(eOtherPlayer);
+    const uint8_t uSub = (baselineCandIdx > 0) ? 1u : 0u;
+
+    if (pol.GetMode() == MODE_LOG_ONLY) {
+        pol.LogBaselineDecision(
+            uTurn, uPid, uPartner, DH3_WAR_BRIBE, uSub,
+            s, z, outcome, numCands, baseScores, cands, baselineCandIdx, strat_m);
+        return eBaselineTeam;
+    }
+
+    const int chosen = pol.SelectAction(
+        uTurn, uPid, uPartner, DH3_WAR_BRIBE, uSub,
+        s, z, outcome, numCands, baseScores, cands, NULL, strat_m);
+    if (chosen <= 0 || chosen > maxTargets) {
+        return NO_TEAM;
+    }
+    return GET_PLAYER(targetPlayers[chosen - 1]).getTeam();
 }
 
 #endif // CIV5_GAMECORE_HOOKS

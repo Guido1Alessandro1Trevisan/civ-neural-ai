@@ -235,6 +235,7 @@ class ParsedTacticalStream:
     player_r_win: Dict[int, float] = field(default_factory=dict)
     cities_captured: Dict[int, int] = field(default_factory=dict)
     cities_lost: Dict[int, int] = field(default_factory=dict)
+    major_mask: int = -1
 
 
 @dataclass
@@ -248,6 +249,7 @@ class ParsedDiploStream:
     player_r_win: Dict[int, float] = field(default_factory=dict)
     cities_captured: Dict[int, int] = field(default_factory=dict)
     cities_lost: Dict[int, int] = field(default_factory=dict)
+    major_mask: int = -1
 
 
 @dataclass
@@ -259,6 +261,7 @@ class ParsedCivicsStream:
     received_at: float
     match_id: str = ""
     player_r_win: Dict[int, float] = field(default_factory=dict)
+    major_mask: int = -1
 
 
 @dataclass
@@ -270,6 +273,7 @@ class ParsedEconStream:
     received_at: float
     match_id: str = ""
     player_r_win: Dict[int, float] = field(default_factory=dict)
+    major_mask: int = -1
 
 
 @dataclass
@@ -294,6 +298,10 @@ class CoEvParsedGame:
     policy_version: int = 0
     fork_group_id: Optional[str] = None
     fork_k: int = 0
+    root_id: Optional[str] = None
+    save_turn: int = 0
+    true_victory_rollout: bool = False
+    spec_turns: int = 0
 
 
 @dataclass
@@ -320,6 +328,13 @@ class ParsedCoEvEpisode:
     winner_player: int = -1
     fork_group_id: Optional[str] = None
     fork_k: int = 0
+    root_id: Optional[str] = None
+    save_turn: int = 0
+    true_victory_rollout: bool = False
+    spec_turns: int = 0
+    eval_only: bool = False
+    eval_round_id: Optional[str] = None
+    eval_suite: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -911,6 +926,13 @@ def pack_episode_coev1(
     sharp_opp_arch = str(spec.get("sharp_opp_archetype")) if spec.get("sharp_opp_archetype") else None
     fork_group_id = str(spec["fork_group_id"]) if spec.get("fork_group_id") else None
     fork_k = int(spec.get("fork_k") or 0)
+    root_id = str(spec["root_id"]) if spec.get("root_id") else None
+    save_turn = int(spec.get("save_turn") or 0)
+    true_victory_rollout = bool(spec.get("true_victory_rollout", False))
+    spec_turns_val = int(spec.get("turns") or 0)
+    eval_only = bool(spec.get("eval_only", False))
+    eval_round_id = str(spec["eval_round_id"]) if spec.get("eval_round_id") else None
+    eval_suite = str(spec["eval_suite"]) if spec.get("eval_suite") else None
 
     major_spec = spec.get("major_policy") or {}
     major_opp_spec = spec.get("major_opp_policy") or {}
@@ -941,6 +963,7 @@ def pack_episode_coev1(
     summary_bytes = _read_first_existing(gpath, ("summary.csv",))
     wars_bytes = _read_first_existing(gpath, ("wars.csv",))
     events_bytes = _read_first_existing(gpath, ("events.csv",))
+    stdout_bytes = _read_first_existing(gpath, ("stdout.txt",))
     job_bytes = _read_first_existing(gpath, ("job.json",))
     traj_bytes = _read_first_existing(gpath, ("traj_v2.cvtraj", "traj.cvtraj"))
 
@@ -958,7 +981,13 @@ def pack_episode_coev1(
     winner_player = -1
     if summary_bytes:
         try:
-            outcomes = parse_game_outcomes_v2(summary_bytes, wars_csv=wars_bytes, events_csv=events_bytes)
+            outcomes = parse_game_outcomes_v2(
+                summary_bytes,
+                wars_csv=wars_bytes,
+                events_csv=events_bytes,
+                stdout_txt=stdout_bytes,
+            )
+            victory_focus_g = bool(spec.get("victory_focus", False))
             eff_r_win_map = compute_effective_terminal_r_win(
                 outcomes,
                 is_asymmetric=is_asym,
@@ -966,6 +995,7 @@ def pack_episode_coev1(
                 summary_csv=summary_bytes,
                 wars_csv=wars_bytes,
                 events_csv=events_bytes,
+                victory_focus=victory_focus_g,
             )
             player_r_win = {int(k): float(v) for k, v in eff_r_win_map.items()}
             cities_captured = {int(k): int(v) for k, v in outcomes.cities_captured.items()}
@@ -1018,9 +1048,11 @@ def pack_episode_coev1(
     has_aux = False
     major_num_steps = 0
     major_total_cands = 0
-    true_victory = False
-    max_turn = 0
-    alive_at_end: Dict[int, bool] = {}
+    true_victory = bool(outcomes.true_victory) if outcomes is not None else False
+    max_turn = int(outcomes.max_turn) if outcomes is not None else 0
+    alive_at_end: Dict[int, bool] = (
+        {int(k): bool(v) for k, v in outcomes.alive_at_end.items()} if outcomes is not None else {}
+    )
     player_stats: List[Tuple[Optional[str], Dict[str, float]]] = []
 
     if traj_bytes is not None and outcomes is not None:
@@ -1041,6 +1073,7 @@ def pack_episode_coev1(
                 summary_csv=summary_bytes,
                 wars_csv=wars_bytes,
                 events_csv=events_bytes,
+                victory_focus=bool(spec.get("victory_focus", False)),
             )
             term_r_win = np.array(
                 [
@@ -1241,7 +1274,7 @@ def pack_episode_coev1(
             except Exception:
                 pass
 
-    if not has_major and not minor_specs:
+    if not has_major and not minor_specs and not (eval_only and outcomes is not None):
         return None
 
     # Serialize player_stats / asi_stats cleanly (JSON list of [arch, dict])
@@ -1261,6 +1294,13 @@ def pack_episode_coev1(
         "sharp_opp_archetype": sharp_opp_arch,
         "fork_group_id": fork_group_id,
         "fork_k": fork_k,
+        "root_id": root_id,
+        "save_turn": save_turn,
+        "true_victory_rollout": true_victory_rollout,
+        "spec_turns": spec_turns_val,
+        "eval_only": eval_only,
+        "eval_round_id": eval_round_id,
+        "eval_suite": eval_suite,
         "nn_won": nn_won,
         "winner_player": winner_player,
         "true_victory": true_victory,
@@ -1347,6 +1387,35 @@ def unpack_episode_coev1(
     fork_group_id_raw = manifest.get("fork_group_id")
     fork_group_id: Optional[str] = str(fork_group_id_raw) if fork_group_id_raw else None
     fork_k = int(manifest.get("fork_k") or 0)
+    ms_raw = manifest.get("match_spec") or {}
+    root_id_raw = manifest.get("root_id") if manifest.get("root_id") is not None else ms_raw.get("root_id")
+    root_id: Optional[str] = str(root_id_raw) if root_id_raw else None
+    save_turn = int(
+        manifest.get("save_turn")
+        if manifest.get("save_turn") is not None
+        else (ms_raw.get("save_turn") or 0)
+    )
+    true_victory_rollout = bool(
+        manifest.get("true_victory_rollout", ms_raw.get("true_victory_rollout", False))
+    )
+    spec_turns_val = int(
+        manifest.get("spec_turns")
+        if manifest.get("spec_turns") is not None
+        else (ms_raw.get("turns") or 0)
+    )
+    eval_only = bool(manifest.get("eval_only", ms_raw.get("eval_only", False)))
+    eval_round_id_raw = (
+        manifest.get("eval_round_id")
+        if manifest.get("eval_round_id") is not None
+        else ms_raw.get("eval_round_id")
+    )
+    eval_round_id: Optional[str] = str(eval_round_id_raw) if eval_round_id_raw else None
+    eval_suite_raw = (
+        manifest.get("eval_suite")
+        if manifest.get("eval_suite") is not None
+        else ms_raw.get("eval_suite")
+    )
+    eval_suite: Optional[str] = str(eval_suite_raw) if eval_suite_raw else None
     nn_won_raw = manifest.get("nn_won")
     nn_won: Optional[bool] = None if nn_won_raw is None else bool(nn_won_raw)
     winner_player = int(manifest.get("winner_player", -1))
@@ -1467,6 +1536,10 @@ def unpack_episode_coev1(
             policy_version=major_ver,
             fork_group_id=fork_group_id,
             fork_k=fork_k,
+            root_id=root_id,
+            save_turn=save_turn,
+            true_victory_rollout=true_victory_rollout,
+            spec_turns=spec_turns_val,
         )
 
     # 2. Minor streams (compact raw byte slices; zero Major buffer retention)
@@ -1532,6 +1605,7 @@ def unpack_episode_coev1(
                 player_r_win=dict(player_r_win),
                 cities_captured=dict(cities_captured),
                 cities_lost=dict(cities_lost),
+                major_mask=major_mask,
             )
 
         diplo_meta = minor_specs.get("diplo")
@@ -1546,6 +1620,7 @@ def unpack_episode_coev1(
                 player_r_win=dict(player_r_win),
                 cities_captured=dict(cities_captured),
                 cities_lost=dict(cities_lost),
+                major_mask=major_mask,
             )
 
     civics_stream: Optional[ParsedCivicsStream] = None
@@ -1560,6 +1635,7 @@ def unpack_episode_coev1(
                 received_at=now,
                 match_id=match_id,
                 player_r_win=dict(player_r_win),
+                major_mask=major_mask,
             )
 
     econ_stream: Optional[ParsedEconStream] = None
@@ -1574,10 +1650,12 @@ def unpack_episode_coev1(
                 received_at=now,
                 match_id=match_id,
                 player_r_win=dict(player_r_win),
+                major_mask=major_mask,
             )
 
     if (
-        major_game is None
+        not eval_only
+        and major_game is None
         and cs_stream is None
         and barb_stream is None
         and tact_stream is None
@@ -1610,4 +1688,11 @@ def unpack_episode_coev1(
         winner_player=winner_player,
         fork_group_id=fork_group_id,
         fork_k=fork_k,
+        root_id=root_id,
+        save_turn=save_turn,
+        true_victory_rollout=true_victory_rollout,
+        spec_turns=spec_turns_val,
+        eval_only=eval_only,
+        eval_round_id=eval_round_id,
+        eval_suite=eval_suite,
     )

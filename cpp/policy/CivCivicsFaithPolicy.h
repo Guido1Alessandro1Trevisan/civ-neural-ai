@@ -1,4 +1,9 @@
 #pragma once
+#if defined(_MSC_VER)
+#pragma float_control(precise, on)
+#else
+#pragma STDC FP_CONTRACT OFF
+#endif
 // CivCivicsFaithPolicy.h — Self-contained, zero-allocation C++14 Pantheon,
 // Religion Belief & World Congress Reranker (`policy_civics.cvnn`, magic "CFNN" v1).
 //
@@ -596,7 +601,7 @@ public:
 
         float max_base = -1e30f;
         for (int i = 0; i < num_cands; ++i) {
-            float b = std::isfinite(base_scores_in[i]) ? base_scores_in[i] : 0.0f;
+            float b = std::isfinite(base_scores_in[i]) ? ClampF(base_scores_in[i], -1e6f, 1e6f) : 0.0f;
             out_base_scores[i] = b;
             if (b > max_base) max_base = b;
         }
@@ -605,7 +610,7 @@ public:
         }
 
         const int h = (hook_id < static_cast<uint8_t>(NUM_HOOKS)) ? static_cast<int>(hook_id) : 0;
-        const float beta = m_weightsLoaded ? m_w.beta[h] : 0.0f;
+        const float beta = (m_weightsLoaded && std::isfinite(m_w.beta[h])) ? m_w.beta[h] : 0.0f;
 
         if (!m_weightsLoaded || beta == 0.0f) {
             for (int i = 0; i < num_cands; ++i) {
@@ -698,7 +703,8 @@ public:
 #endif
         }
         for (int i = 0; i < num_cands; ++i) {
-            out_logits[i] = out_base_scores[i] + beta * delta_acc[i];
+            const float v = out_base_scores[i] + beta * delta_acc[i];
+            out_logits[i] = std::isfinite(v) ? ClampF(v, -1e6f, 1e6f) : out_base_scores[i];
         }
     }
 
@@ -830,12 +836,15 @@ private:
         float* out_probs,
         float* out_log_probs
     ) {
-        const float inv_t = 1.0f / (temp > 1e-4f ? temp : 1.0f);
+        const float inv_t = 1.0f / (std::isfinite(temp) && temp > 1e-4f ? temp : 1.0f);
         float max_v = -1e30f;
         float scaled[MAX_CANDS];
         for (int i = 0; i < n; ++i) {
-            scaled[i] = logits[i] * inv_t;
-            if (scaled[i] > max_v) max_v = scaled[i];
+            float v = logits[i] * inv_t;
+            if (!std::isfinite(v)) v = std::isnan(v) ? 0.0f : (v > 0.0f ? 1e6f : -1e6f);
+            else v = ClampF(v, -1e6f, 1e6f);
+            scaled[i] = v;
+            if (v > max_v) max_v = v;
         }
         double sum_exp = 0.0;
         for (int i = 0; i < n; ++i) {
@@ -1158,7 +1167,11 @@ inline void ExtractCivicsEmpireState(
     const float totalFaith = static_cast<float>(pPlayer->GetFaithTimes100()) * 0.01f;
     const float goldRate = static_cast<float>(pPlayer->calculateGoldRate());
     const float treasury = pPlayer->GetTreasury() ? static_cast<float>(pPlayer->GetTreasury()->GetGold()) : 0.0f;
+#ifdef MOD_BALANCE_VP
+    const float happy = static_cast<float>(pPlayer->GetExcessHappiness() - (MOD_BALANCE_VP ? GD_INT_GET(UNHAPPY_THRESHOLD) : 0));
+#else
     const float happy = static_cast<float>(pPlayer->GetExcessHappiness());
+#endif
     const float milMight = static_cast<float>(pPlayer->GetMilitaryMight());
     const int warMajor = GET_TEAM(pPlayer->getTeam()).getAtWarCount(true);
     const int score = std::max(1, pPlayer->GetScore());

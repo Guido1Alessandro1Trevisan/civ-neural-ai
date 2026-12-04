@@ -1,4 +1,9 @@
 #pragma once
+#if defined(_MSC_VER)
+#pragma float_control(precise, on)
+#else
+#pragma STDC FP_CONTRACT OFF
+#endif
 // CivCoEvMinorPolicy.h — Self-contained, zero-allocation C++14 header for
 // 3-Role Concurrent League Co-Evolution: independent City-State and Barbarian
 // neural policies running alongside Major-Civ CivNN (policy_v2.cvnn).
@@ -585,7 +590,7 @@ public:
         }
 
         const int h = (hook_id < static_cast<uint8_t>(NumHooks)) ? static_cast<int>(hook_id) : 0;
-        const float beta = m_weightsLoaded ? m_w.beta[h] : 0.0f;
+        const float beta = (m_weightsLoaded && std::isfinite(m_w.beta[h])) ? m_w.beta[h] : 0.0f;
 
         if (!m_weightsLoaded || beta == 0.0f) {
             for (int i = 0; i < num_cands; ++i) {
@@ -674,7 +679,8 @@ public:
 #endif
         }
         for (int i = 0; i < num_cands; ++i) {
-            out_logits[i] = out_base_scores[i] + beta * delta_acc[i];
+            const float v = out_base_scores[i] + beta * delta_acc[i];
+            out_logits[i] = std::isfinite(v) ? ClampF(v, -1e6f, 1e6f) : out_base_scores[i];
         }
     }
 
@@ -801,12 +807,15 @@ private:
         float* out_probs,
         float* out_log_probs
     ) {
-        const float inv_t = 1.0f / (temp > 1e-4f ? temp : 1.0f);
+        const float inv_t = 1.0f / (std::isfinite(temp) && temp > 1e-4f ? temp : 1.0f);
         float max_v = -1e30f;
         float scaled[MAX_CANDS];
         for (int i = 0; i < n; ++i) {
-            scaled[i] = logits[i] * inv_t;
-            if (scaled[i] > max_v) max_v = scaled[i];
+            float v = logits[i] * inv_t;
+            if (!std::isfinite(v)) v = std::isnan(v) ? 0.0f : (v > 0.0f ? 1e6f : -1e6f);
+            else v = ClampF(v, -1e6f, 1e6f);
+            scaled[i] = v;
+            if (v > max_v) max_v = v;
         }
         double sum_exp = 0.0;
         for (int i = 0; i < n; ++i) {

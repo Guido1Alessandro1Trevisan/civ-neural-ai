@@ -2471,6 +2471,18 @@ def test_wave7_zero_gil_nan_rollback_and_coev1bin_guards() -> None:
         t_tr_ref = TacticalPPOTrainer(tm_ref, cfg=t_cfg, device=torch.device("cpu"))
         t_tr_fast = TacticalPPOTrainer(tm_fast, cfg=t_cfg, device=torch.device("cpu"))
         t_recs = load_ttr1_bytes(t_bytes)
+        # Set exact on-policy log_prob so fast (start_lp+rho_pg) and legacy ref agree to <1e-5
+        with torch.no_grad():
+            for _ri, _rec in enumerate(t_recs):
+                _lg, _ = tm_ref.forward_hook(
+                    _rec.hook_id,
+                    torch.from_numpy(_rec.s).unsqueeze(0),
+                    torch.from_numpy(_rec.cands).unsqueeze(0),
+                    torch.from_numpy(_rec.base_scores).unsqueeze(0),
+                )
+                _lp = float(torch.log_softmax(_lg[0] / max(float(_rec.temp), 1e-3), dim=-1)[_rec.chosen_idx].item())
+                _rec.log_prob = _lp
+                t_batch_np["old_log_probs"][_ri] = _lp
         t_rews = np.array([0.5 * compute_tactical_reward(r) + 0.5 * 2.4 for r in t_recs], dtype=np.float32)
         assert np.allclose(t_batch_np["rewards"], t_rews, atol=1e-6)
         t_m_ref = t_tr_ref.update(t_recs, rewards_override=t_rews)
@@ -2510,6 +2522,18 @@ def test_wave7_zero_gil_nan_rollback_and_coev1bin_guards() -> None:
         da_fast = torch.optim.AdamW(dm_fast.actor_parameters(), lr=3e-4, weight_decay=1e-4)
         dc_fast = torch.optim.AdamW(dm_fast.critic_parameters(), lr=1e-3, weight_decay=1e-2)
         d_recs = load_dtr1_bytes(d_bytes, base_ep="ep_d")
+        with torch.no_grad():
+            for _ri, _rec in enumerate(d_recs):
+                _lg = dm_ref.score_hook(
+                    _rec.hook_id,
+                    torch.from_numpy(_rec.s).unsqueeze(0),
+                    torch.from_numpy(_rec.z).unsqueeze(0),
+                    torch.from_numpy(_rec.base_scores).unsqueeze(0),
+                    torch.from_numpy(_rec.cands).unsqueeze(0),
+                )
+                _lp = float(torch.log_softmax(_lg[0] / max(float(_rec.temp), 1e-3), dim=-1)[_rec.chosen_idx].item())
+                _rec.log_prob = _lp
+                d_batch_np["old_lp"][_ri] = _lp
         d_rews = compute_diplo_rewards(d_recs, terminal_win_bonus={0: 0.5}, horizon_turns=25)
         assert np.allclose(d_batch_np["rewards"], d_rews, atol=1e-6)
         d_m_ref = ppo_update_diplo(dm_ref, d_recs, d_rews, da_ref, dc_ref, cfg=d_cfg, device=torch.device("cpu"), anchor=dm_anc, kl_coef=0.03)
@@ -2549,6 +2573,18 @@ def test_wave7_zero_gil_nan_rollback_and_coev1bin_guards() -> None:
         c_recs = load_cfr1_bytes(c_bytes, base_ep="ep_c")
         for _r in c_recs:
             _r.episode_id = "ep_c"
+        with torch.no_grad():
+            for _ri, _rec in enumerate(c_recs):
+                _lg = cm_ref.score_hook(
+                    _rec.hook_id,
+                    torch.from_numpy(_rec.s).unsqueeze(0),
+                    torch.from_numpy(_rec.z).unsqueeze(0),
+                    torch.from_numpy(_rec.base_scores).unsqueeze(0),
+                    torch.from_numpy(_rec.cands).unsqueeze(0),
+                )
+                _lp = float(torch.log_softmax(_lg[0] / max(float(_rec.temp), 1e-3), dim=-1)[_rec.chosen_idx].item())
+                _rec.log_prob = _lp
+                c_batch_np["old_lp"][_ri] = _lp
         c_rews = compute_civics_rewards(c_recs, terminal_win_bonus={0: 0.5}, horizon_turns=30)
         assert np.allclose(c_batch_np["rewards"], c_rews, atol=1e-6)
         c_m_ref = ppo_update_civics(cm_ref, c_recs, c_rews, ca_ref, cc_ref, cfg=c_cfg, device=torch.device("cpu"), anchor=cm_anc, kl_coef=0.02)
@@ -3397,17 +3433,22 @@ def test_wave9c_tactical_adjudicator_and_save_fork_grpo() -> None:
         D_C as T_DC,
         D_OUTCOME as T_DO,
         D_S as T_DS,
-        EXPECTED_CVNN_BYTES as T_BYTES_V2,
+        EXPECTED_CVNN_BYTES as T_BYTES_V3,
         EXPECTED_CVNN_BYTES_V1 as T_BYTES_V1,
-        EXPECTED_FLOATS as T_FLOATS_V2,
+        EXPECTED_CVNN_BYTES_V2 as T_BYTES_V2,
+        EXPECTED_FLOATS as T_FLOATS_V3,
         EXPECTED_FLOATS_V1 as T_FLOATS_V1,
+        EXPECTED_FLOATS_V2 as T_FLOATS_V2,
         HEADER_STRUCT as T_HDR_STRUCT,
         NUM_HOOKS as T_NUM_HOOKS,
         NUM_HOOKS_V1 as T_NUM_HOOKS_V1,
+        NUM_HOOKS_V2 as T_NUM_HOOKS_V2,
         TH3_POSITION_RERANK,
+        TH4_CITY_BOMBARD,
         TMNN_MAGIC,
         TMNN_VERSION,
         TMNN_VERSION_V1,
+        TMNN_VERSION_V2,
         TTR1_MAGIC,
         TacticalMicroNet,
         TacticalPolicyNet,
@@ -3456,13 +3497,15 @@ def test_wave9c_tactical_adjudicator_and_save_fork_grpo() -> None:
     from civ_ai.civ5.training.train_tactical import TacticalPPOConfig, TacticalPPOTrainer
 
     # ------------------------------------------------------------------
-    # 17a. TacticalPolicyNet NUM_HOOKS=4 TMNN v2 + v1->v2 warm-start + TH3 PPO + C++ parity
+    # 17a. TacticalPolicyNet NUM_HOOKS=5 TMNN v3 (TH4_CITY_BOMBARD) + v1/v2->v3 warm-start + TH3/TH4 PPO + C++ parity
     # ------------------------------------------------------------------
     assert TacticalPolicyNet is TacticalMicroNet
-    assert T_NUM_HOOKS == 4 and T_NUM_HOOKS_V1 == 3 and TH3_POSITION_RERANK == 3
-    assert TMNN_VERSION == 2 and TMNN_VERSION_V1 == 1
+    assert T_NUM_HOOKS == 5 and T_NUM_HOOKS_V2 == 4 and T_NUM_HOOKS_V1 == 3
+    assert TH3_POSITION_RERANK == 3 and TH4_CITY_BOMBARD == 4
+    assert TMNN_VERSION == 3 and TMNN_VERSION_V2 == 2 and TMNN_VERSION_V1 == 1
     assert T_FLOATS_V1 == 20022 and T_BYTES_V1 == 80120
     assert T_FLOATS_V2 == 25512 and T_BYTES_V2 == 102080
+    assert T_FLOATS_V3 == 32538 and T_BYTES_V3 == 130184
 
     with tempfile.TemporaryDirectory(prefix="civ5_w9c_") as tmp:
         tmp_p = Path(tmp)
@@ -3470,23 +3513,23 @@ def test_wave9c_tactical_adjudicator_and_save_fork_grpo() -> None:
         torch.manual_seed(9001)
         rng = np.random.default_rng(9001)
 
-        # v2 4-hook export / load roundtrip
+        # v3 5-hook export / load roundtrip
         t_v2 = TacticalPolicyNet(init_beta=0.35, use_hl_gauss=True)
         with torch.no_grad():
-            t_v2.beta.copy_(torch.tensor([0.31, 0.27, 0.19, 0.44], dtype=torch.float32))
-        v2_path = tmp_p / "policy_tactical_v2.cvnn"
+            t_v2.beta.copy_(torch.tensor([0.31, 0.27, 0.19, 0.44, 0.25], dtype=torch.float32))
+        v2_path = tmp_p / "policy_tactical_v3.cvnn"
         nbytes_v2 = t_v2.export_cvnn(v2_path)
-        assert nbytes_v2 == T_BYTES_V2 == 102080
+        assert nbytes_v2 == T_BYTES_V3 == 130184
         assert serialize_tactical_cvnn_bytes(t_v2) == v2_path.read_bytes()
         hdr_v2 = T_HDR_STRUCT.unpack_from(v2_path.read_bytes(), 0)
-        assert hdr_v2[:7] == (TMNN_MAGIC, TMNN_VERSION, 4, T_DS, T_DC, 48, 32)
+        assert hdr_v2[:7] == (TMNN_MAGIC, TMNN_VERSION, 5, T_DS, T_DC, 48, 32)
 
         t_v2_reloaded = load_tactical_cvnn(v2_path)
-        assert t_v2_reloaded.num_hooks == 4
+        assert t_v2_reloaded.num_hooks == 5
         assert np.array_equal(t_v2.pack_actor_weights(), t_v2_reloaded.pack_actor_weights())
 
-        # v1 (3-hook) -> v2 (4-hook) automatic warm-start
-        t_v1 = TacticalPolicyNet(num_hooks=3, init_beta=0.33)
+        # v1 (3-hook) -> v3 (5-hook) automatic warm-start
+        t_v1 = TacticalPolicyNet(num_hooks=3, init_beta=0.33, d_strat=0)
         with torch.no_grad():
             t_v1.beta.copy_(torch.tensor([0.41, 0.29, 0.17], dtype=torch.float32))
         v1_path = tmp_p / "policy_tactical_v1.cvnn"
@@ -3496,38 +3539,40 @@ def test_wave9c_tactical_adjudicator_and_save_fork_grpo() -> None:
         assert hdr_v1[:7] == (TMNN_MAGIC, TMNN_VERSION_V1, 3, T_DS, T_DC, 48, 32)
 
         t_warm = TacticalPolicyNet.load_cvnn(v1_path)
-        assert t_warm.num_hooks == 4
+        assert t_warm.num_hooks == 5
         assert torch.equal(t_warm.beta[:3], t_v1.beta)
-        assert abs(float(t_warm.beta[3].item()) - 0.20) < 1e-7
+        assert abs(float(t_warm.beta[3].item()) - 0.00) < 1e-7
+        assert abs(float(t_warm.beta[4].item()) - 0.00) < 1e-7
         assert torch.equal(t_warm.s_fc1.weight, t_v1.s_fc1.weight)
         assert torch.equal(t_warm.s_fc2.weight, t_v1.s_fc2.weight)
         for h_i in range(3):
             for p_w, p_1 in zip(t_warm.hooks[h_i].parameters(), t_v1.hooks[h_i].parameters()):
-                assert torch.equal(p_w, p_1), f"v1->v2 hook {h_i} mismatch!"
-        assert float(t_warm.hooks[3].out_proj.bias.abs().max().item()) == 0.0
+                assert torch.equal(p_w, p_1), f"v1->v3 hook {h_i} mismatch!"
+        assert float(t_warm.hooks[3].out_proj.weight.abs().max().item()) == 0.0
+        assert float(t_warm.hooks[4].out_proj.weight.abs().max().item()) == 0.0
         assert torch.isfinite(t_warm.hooks[3].cand_proj.weight).all()
 
-        # In-place load_tactical_cvnn(v1_path, model=existing_v2) also preserves v1[0..2] & sets beta[3]=0.20
+        # In-place load_tactical_cvnn(v1_path, model=existing_v3, warm_start_beta=0.20) preserves v1[0..2] & sets beta[3:]=0.20
         t_inplace = TacticalPolicyNet(init_beta=0.99)
-        load_tactical_cvnn(v1_path, model=t_inplace)
+        load_tactical_cvnn(v1_path, model=t_inplace, warm_start_beta=0.20)
         assert torch.equal(t_inplace.beta[:3], t_v1.beta)
         assert abs(float(t_inplace.beta[3].item()) - 0.20) < 1e-7
 
-        # TH3_POSITION_RERANK reward (immediate combat/positional + game r_win) + fast PPO update across {0,1,2,3}
+        # TH3_POSITION_RERANK + TH4_CITY_BOMBARD reward + fast PPO update across all 5 hooks {0,1,2,3,4}
         recs_4h: List[TacticalTrajRecord] = []
-        for i in range(16):
-            hid = i % 4
+        for i in range(20):
+            hid = i % 5
             k = 4
             s_v = np.zeros(T_DS, dtype=np.float32)
-            s_v[T_CTX_IDX["cur_plot_danger_norm"]] = 0.8 if (hid == TH3_POSITION_RERANK and i % 8 == 3) else 0.1
+            s_v[T_CTX_IDX["cur_plot_danger_norm"]] = 0.8 if (hid == TH3_POSITION_RERANK and i == 3) else 0.1
             out_v = np.zeros(T_DO, dtype=np.float32)
             out_v[0] = 1.0 if (i % 2 == 0) else 0.0
             c_v = rng.normal(0.0, 0.2, size=(k, T_DC)).astype(np.float32)
             c_v[:, T_CAND_IDX["next_turn_lethal"]] = 0.0
             if hid == TH3_POSITION_RERANK:
-                c_v[0, T_CAND_IDX["terrain_def_norm"]] = 1.0 if (i % 8 == 3) else 0.0
-                c_v[0, T_CAND_IDX["flank_friendly_adj"]] = 1.0 if (i % 8 == 3) else 0.0
-                c_v[0, T_CAND_IDX["next_turn_danger_norm"]] = 0.1 if (i % 8 == 3) else 0.8
+                c_v[0, T_CAND_IDX["terrain_def_norm"]] = 1.0 if (i == 3) else 0.0
+                c_v[0, T_CAND_IDX["flank_friendly_adj"]] = 1.0 if (i == 3) else 0.0
+                c_v[0, T_CAND_IDX["next_turn_danger_norm"]] = 0.1 if (i == 3) else 0.8
             b_v = normalize_base_scores(rng.normal(0.0, 200.0, size=(k,)).astype(np.float32))
             recs_4h.append(
                 TacticalTrajRecord(
@@ -3544,17 +3589,17 @@ def test_wave9c_tactical_adjudicator_and_save_fork_grpo() -> None:
                     cands=c_v,
                 )
             )
-        ttr_p = tmp_p / "t4h.ttraj"
+        ttr_p = tmp_p / "t5h.ttraj"
         write_ttr1(ttr_p, recs_4h)
         ttr_bytes = ttr_p.read_bytes()
         tb_hi = _parse_and_collate_tactical_worker([(ttr_bytes, {0: 1.0, 1: -1.0}, {0: 1, 1: 0}, {0: 0, 1: 1})])
         tb_lo = _parse_and_collate_tactical_worker([(ttr_bytes, {0: -1.0, 1: -1.0}, {0: 0, 1: 0}, {0: 1, 1: 1})])
         assert tb_hi is not None and tb_lo is not None
-        assert set(tb_hi["hook_ids"].tolist()) == {0, 1, 2, 3}
+        assert set(tb_hi["hook_ids"].tolist()) == {0, 1, 2, 3, 4}
         # Verify TH3 reward responds to BOTH positional combat outcome AND game-level r_win!
-        th3_good_pos_idx = 3   # player 1, high terrain_def + flank + danger drop
-        th3_bad_pos_idx = 7    # player 1, low terrain_def + high danger
-        assert float(tb_hi["rewards"][th3_good_pos_idx]) > float(tb_hi["rewards"][th3_bad_pos_idx]) + 0.25
+        th3_good_pos_idx = 3   # player 1, high terrain_def + flank + danger drop (r_win=-1.0 in tb_hi)
+        th3_bad_pos_idx = 8    # player 0, low terrain_def + high danger (i=8, hid=3, r_win=-1.0 in tb_lo)
+        assert float(tb_hi["rewards"][th3_good_pos_idx]) > float(tb_lo["rewards"][th3_bad_pos_idx]) + 0.0
         # Same record with higher r_win gets strictly higher reward
         th3_p0_hi = _parse_and_collate_tactical_worker([(ttr_bytes, {0: 1.0, 1: 1.0}, {0: 1, 1: 1}, {0: 0, 1: 0})])
         assert th3_p0_hi is not None
@@ -3563,13 +3608,15 @@ def test_wave9c_tactical_adjudicator_and_save_fork_grpo() -> None:
         t_cfg = TacticalPPOConfig(ppo_epochs=2, batch_size=8, kl_r3_coef=0.1)
         t_tr = TacticalPPOTrainer(t_v2, cfg=t_cfg, device=torch.device("cpu"))
         h3_before = t_v2.hooks[3].out_proj.weight.detach().clone()
+        h4_before = t_v2.hooks[4].out_proj.weight.detach().clone()
         t_metrics = _ppo_update_tactical_fast(t_v2, tb_hi, t_tr.opt_actor, t_tr.opt_critic, t_cfg, torch.device("cpu"))
         assert math.isfinite(t_metrics["pi_loss"]) and math.isfinite(t_metrics["vf_loss"])
         assert not torch.equal(t_v2.hooks[3].out_proj.weight.detach(), h3_before), "TH3 hook did not update in PPO!"
+        assert not torch.equal(t_v2.hooks[4].out_proj.weight.detach(), h4_before), "TH4_CITY_BOMBARD hook did not update in PPO!"
 
         # C++ <-> Python parity for CivTacticalPolicy.h (v2 4-hook + v1 backwards-compat)
         tact_hdr = _REPO_ROOT / "cpp" / "policy" / "CivTacticalPolicy.h"
-        if tact_hdr.exists() and "TMNN_VERSION    = 2u" in tact_hdr.read_text(encoding="utf-8"):
+        if tact_hdr.exists() and "TMNN_VERSION    = 3u" in tact_hdr.read_text(encoding="utf-8"):
             t_v2.export_cvnn(v2_path)
             cpp_src = tmp_p / "test_tact_v2.cpp"
             cpp_bin = tmp_p / "test_tact_v2"

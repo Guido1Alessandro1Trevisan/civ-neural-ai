@@ -60,6 +60,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.parse
 import uuid
 from dataclasses import dataclass, field
 from http import HTTPStatus
@@ -262,33 +263,12 @@ from civ_ai.civ5.training.train_econ import (
 
 
 def serialize_tactical_cvnn_bytes(model: TacticalMicroNet) -> bytes:
-    ver = TMNN_VERSION_V1 if model.num_hooks == TACT_NUM_HOOKS_V1 else TMNN_VERSION
-    hdr = TACT_HEADER_STRUCT.pack(
-        TMNN_MAGIC,
-        ver,
-        model.num_hooks,
-        model.d_s,
-        model.d_c,
-        model.d_h,
-        model.d_p,
-        0,
-    )
-    return hdr + model.pack_actor_weights().astype("<f4").tobytes()
+    return model.serialize_cvnn_bytes()
 
 
 def serialize_diplo_cvnn_bytes(model: DiploCollabNet) -> bytes:
-    hdr = DIPLO_HEADER_STRUCT.pack(
-        DPNN_MAGIC,
-        DPNN_VERSION,
-        model.num_hooks,
-        model.d_s,
-        model.d_z,
-        model.d_c,
-        model.d_h,
-        model.d_p,
-        0,
-    )
-    return hdr + model.pack_actor_weights().astype("<f4").tobytes()
+    from civ_ai.civ5.models.diplo import serialize_diplo_cvnn_bytes as _ser_diplo
+    return _ser_diplo(model)
 
 
 def serialize_civics_cvnn_bytes(model: CivicsFaithNet) -> bytes:
@@ -471,6 +451,18 @@ _BUCKET_TO_ID: Dict[str, int] = {
 }
 
 
+def _is_game_asymmetric(game: Any) -> bool:
+    """True for hard_scenario, boss_raid, or Hard save_fork_grpo (scenario_ctx[2] > 0)."""
+    bucket = str(getattr(game, "match_type", None) or getattr(game, "bucket", "latest_coev") or "latest_coev")
+    if bucket in ("hard_scenario", "boss_raid"):
+        return True
+    if bucket == "save_fork_grpo":
+        sc = getattr(game, "scenario_ctx", None)
+        if sc is not None and len(sc) > 2 and float(sc[2]) > 0.0:
+            return True
+    return False
+
+
 def apply_save_fork_grpo_blend(
     adv_w_np: np.ndarray,
     game_idx_np: np.ndarray,
@@ -482,20 +474,25 @@ def apply_save_fork_grpo_blend(
     gamma_win: float,
     grpo_weight: float = 0.70,
     anchor_only_np: Optional[np.ndarray] = None,
+    min_std: float = 0.02,
+    skip_low_std: bool = False,
+    group_grpo_weights: Optional[Dict[int, float]] = None,
 ) -> Tuple[np.ndarray, int]:
     """Compute zero-variance CRN group-relative advantages for complete save-fork groups (>=2 branches).
 
     For each complete `(fork_group_idx >= 0, player_id)` group with `>=2` distinct branches `k`:
       `A_grpo[k] = (R_k - mean(R)) / max(std(R), 1e-6)`
       `adv_blended[t] = grpo_weight * A_grpo[k] * gamma_win^(T - t) + (1 - grpo_weight) * adv_w_vtrace[t]`
+    Groups with `std(R) < min_std` (default 0.02) never amplify FP noise into +/-1.0 (when
+    `skip_low_std=True`, the GRPO blend is skipped entirely so 100% of V-trace advantage is kept).
     """
     out = np.array(adv_w_np, dtype=np.float32, copy=True)
     if out.size == 0 or not np.any(fork_group_idx_np >= 0):
         return out, 0
 
     gw = float(gamma_win)
-    w_g = float(grpo_weight)
-    w_v = 1.0 - w_g
+    w_g_default = float(grpo_weight)
+    min_std_f = max(0.0, float(min_std))
     active_np = (~anchor_only_np) if anchor_only_np is not None else np.ones(out.shape[0], dtype=bool)
     n_groups_applied = 0
 
@@ -504,6 +501,8 @@ def apply_save_fork_grpo_blend(
         fg_rows = np.flatnonzero((fork_group_idx_np == fg_id) & active_np)
         if fg_rows.size == 0:
             continue
+        w_g = float(group_grpo_weights.get(int(fg_id), w_g_default)) if group_grpo_weights is not None else w_g_default
+        w_v = 1.0 - w_g
         uniq_pids = np.unique(pid_np[fg_rows])
         fg_applied = False
         for pid in uniq_pids.tolist():
@@ -524,8 +523,12 @@ def apply_save_fork_grpo_blend(
             r_arr = np.asarray(r_vals, dtype=np.float64)
             mean_r = float(np.mean(r_arr))
             std_r = float(np.std(r_arr))
-            denom = max(std_r, 1e-6)
-            a_grpo = (r_arr - mean_r) / denom
+            if std_r < min_std_f:
+                if skip_low_std:
+                    continue
+                a_grpo = np.zeros_like(r_arr)
+            else:
+                a_grpo = (r_arr - mean_r) / max(std_r, 1e-6)
             for (gi, g_rows), a_k in zip(branch_rows, a_grpo.tolist()):
                 t_max_g = max(int(game_max_turn_np[gi]), int(turn_np[g_rows].max()))
                 dt = np.maximum(0, t_max_g - turn_np[g_rows])
@@ -670,51 +673,79 @@ def _compute_target_budget_hook_weights(
     anchor_only: Optional[torch.Tensor] = None,
     num_hooks: int = 7,
     is_asym: Optional[torch.Tensor] = None,
+    old_ent_norm: Optional[torch.Tensor] = None,
+    k_valid: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute per-row (w_pi, w_v) Target-Budget Hook Weights (0.0 on anchor_only, mean 1.0 on active).
 
     When `is_asym` is supplied, enforces a minimum bucket weight floor so `hard_scenario + boss_raid`
     receive at least `min(0.25, actual_hard_share * 2.0)` of `pi_loss` weight whenever present.
+    Wave 11 Unbiased State-Only Decision-Importance Weighting:
+      - When `k_valid` is supplied, zeros `w_pi` on forced 1-candidate rows (`k_valid <= 1`) while
+        leaving `w_v` completely untouched.
+      - When `old_ent_norm` is supplied (detached `H(pi_old) / log(max(K_valid, 2))` from unscaled
+        logits), multiplies `w_pi` by per-hook mean-normalized `(1.0 + 0.40 * (old_ent_norm - 0.5)).clamp(0.6, 1.8)`
+        (strictly state-only => zero policy-gradient bias while preserving exact hook shares).
     """
     dev = hook_id.device
     n = int(hook_id.shape[0])
     if n == 0:
         z = torch.empty(0, dtype=torch.float32, device=dev)
         return z, z
-    active = (~anchor_only) if anchor_only is not None else torch.ones(n, dtype=torch.bool, device=dev)
-    n_act = int(active.sum().item())
-    if n_act == 0:
+    active_v = (~anchor_only) if anchor_only is not None else torch.ones(n, dtype=torch.bool, device=dev)
+    n_act_v = int(active_v.sum().item())
+    if n_act_v == 0:
         z = torch.zeros(n, dtype=torch.float32, device=dev)
         return z, z
-    counts = torch.bincount(hook_id[active].long(), minlength=num_hooks).float()
-    present = counts > 0.0
-    p_pi_raw = torch.tensor(TARGET_HOOK_PI_SHARES[:num_hooks], dtype=torch.float32, device=dev)
+    active_pi = active_v & (k_valid.to(device=dev) > 1) if k_valid is not None else active_v
+    n_act_pi = int(active_pi.sum().item())
+
+    h_idx = hook_id.long().clamp(0, num_hooks - 1)
+    counts_v = torch.bincount(h_idx[active_v], minlength=num_hooks).float()
+    present_v = counts_v > 0.0
     p_v_raw = torch.tensor(TARGET_HOOK_V_SHARES[:num_hooks], dtype=torch.float32, device=dev)
+    if p_v_raw.numel() < num_hooks:
+        pad = torch.full((num_hooks - p_v_raw.numel(),), 1.0 / float(num_hooks), dtype=torch.float32, device=dev)
+        p_v_raw = torch.cat([p_v_raw, pad], dim=0)
+    p_v_eff = torch.where(present_v, p_v_raw, torch.zeros_like(p_v_raw))
+    p_v_eff = p_v_eff / p_v_eff.sum().clamp(min=1e-8)
+    raw_v = p_v_eff * float(n_act_v) / counts_v.clamp(min=1.0)
+    table_v = torch.where(present_v, torch.clamp(raw_v, min=0.25, max=8.0), torch.zeros_like(raw_v))
+    w_v = torch.where(active_v, table_v[h_idx], torch.zeros(n, dtype=torch.float32, device=dev))
+    w_v = w_v / w_v[active_v].mean().clamp(min=1e-8)
+
+    if n_act_pi == 0:
+        return torch.zeros(n, dtype=torch.float32, device=dev), w_v
+
+    counts_pi = torch.bincount(h_idx[active_pi], minlength=num_hooks).float()
+    present_pi = counts_pi > 0.0
+    p_pi_raw = torch.tensor(TARGET_HOOK_PI_SHARES[:num_hooks], dtype=torch.float32, device=dev)
     if p_pi_raw.numel() < num_hooks:
         pad = torch.full((num_hooks - p_pi_raw.numel(),), 1.0 / float(num_hooks), dtype=torch.float32, device=dev)
         p_pi_raw = torch.cat([p_pi_raw, pad], dim=0)
-        p_v_raw = torch.cat([p_v_raw, pad], dim=0)
-    p_pi_eff = torch.where(present, p_pi_raw, torch.zeros_like(p_pi_raw))
+    p_pi_eff = torch.where(present_pi, p_pi_raw, torch.zeros_like(p_pi_raw))
     p_pi_eff = p_pi_eff / p_pi_eff.sum().clamp(min=1e-8)
-    p_v_eff = torch.where(present, p_v_raw, torch.zeros_like(p_v_raw))
-    p_v_eff = p_v_eff / p_v_eff.sum().clamp(min=1e-8)
+    raw_pi = p_pi_eff * float(n_act_pi) / counts_pi.clamp(min=1.0)
+    table_pi = torch.where(present_pi, torch.clamp(raw_pi, min=0.15, max=15.0), torch.zeros_like(raw_pi))
+    w_pi = torch.where(active_pi, table_pi[h_idx], torch.zeros(n, dtype=torch.float32, device=dev))
 
-    raw_pi = p_pi_eff * float(n_act) / counts.clamp(min=1.0)
-    raw_v = p_v_eff * float(n_act) / counts.clamp(min=1.0)
-    table_pi = torch.where(present, torch.clamp(raw_pi, min=0.15, max=15.0), torch.zeros_like(raw_pi))
-    table_v = torch.where(present, torch.clamp(raw_v, min=0.25, max=8.0), torch.zeros_like(raw_v))
+    if old_ent_norm is not None:
+        imp_raw = (1.0 + 0.40 * (old_ent_norm.to(device=dev, dtype=torch.float32).detach() - 0.5)).clamp(0.6, 1.8)
+        imp_act = torch.where(active_pi, imp_raw, torch.zeros_like(imp_raw))
+        h_sum = torch.zeros(num_hooks, dtype=torch.float32, device=dev)
+        h_sum.scatter_add_(0, h_idx, imp_act)
+        h_mean = torch.where(present_pi, h_sum / counts_pi.clamp(min=1.0), torch.ones_like(counts_pi))
+        imp_norm = imp_raw / h_mean[h_idx].clamp(min=1e-8)
+        w_pi = torch.where(active_pi, w_pi * imp_norm, torch.zeros_like(w_pi))
 
-    h_idx = hook_id.long()
-    w_pi = torch.where(active, table_pi[h_idx], torch.zeros(n, dtype=torch.float32, device=dev))
-    w_v = torch.where(active, table_v[h_idx], torch.zeros(n, dtype=torch.float32, device=dev))
     if is_asym is not None:
         asym_b = is_asym.to(device=dev, dtype=torch.bool)
-        hard_f = (active & asym_b).float()
-        fair_f = (active & (~asym_b)).float()
+        hard_f = (active_pi & asym_b).float()
+        fair_f = (active_pi & (~asym_b)).float()
         n_hard_t = hard_f.sum()
         n_fair_t = fair_f.sum()
         has_both = (n_hard_t > 0.0) & (n_fair_t > 0.0)
-        actual_hard_share = n_hard_t / float(n_act)
+        actual_hard_share = n_hard_t / float(n_act_pi)
         min_hard_share = torch.clamp(actual_hard_share * 2.0, max=0.25)
         w_hard_sum = (w_pi * hard_f).sum()
         w_fair_sum = (w_pi * fair_f).sum()
@@ -725,8 +756,7 @@ def _compute_target_budget_hook_weights(
         scale_f = ((1.0 - min_hard_share) * w_tot) / w_fair_sum.clamp(min=1e-8)
         boosted = torch.where(hard_f > 0.5, w_pi * scale_h, torch.where(fair_f > 0.5, w_pi * scale_f, w_pi))
         w_pi = torch.where(need_boost, boosted, w_pi)
-    w_pi = w_pi / w_pi[active].mean().clamp(min=1e-8)
-    w_v = w_v / w_v[active].mean().clamp(min=1e-8)
+    w_pi = w_pi / w_pi[active_pi].mean().clamp(min=1e-8)
     return w_pi, w_v
 
 
@@ -813,6 +843,7 @@ def _compute_regime_head_loss(
     civ_mb: torch.Tensor,
     turn_mb: torch.Tensor,
     handicap_strength_mb: torch.Tensor,
+    extra_valid_mask: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
     """Training-only regime_head loss: BCE-with-logits against `handicap_strength` masked to turn >= 15."""
     regime_pred: Optional[torch.Tensor] = None
@@ -863,10 +894,13 @@ def _compute_regime_head_loss(
             regime_pred = regime_head(m_mb)
     if regime_pred.ndim >= 2 and regime_pred.shape[-1] == 1:
         regime_pred = regime_pred.squeeze(-1)
+    vm = (turn_mb >= 15)
+    if extra_valid_mask is not None:
+        vm = vm & (extra_valid_mask > 0.5)
     return RegimeHeadV3.compute_loss(
         regime_pred,
         handicap_strength_mb,
-        valid_mask=(turn_mb >= 15),
+        valid_mask=vm,
     )
 
 
@@ -966,11 +1000,15 @@ def _standardize_per_bucket_and_hook(
     multi_bucket: Optional[bool] = None,
 ) -> torch.Tensor:
     """Vectorized zero-sync standardization of advantages per (matchmaking bucket, hook) with strict
-    Fair/Hard regime isolation:
-      - Fair buckets (`bucket_id < 3`): zero-mean unit-std per `(bucket, hook)`, falling back ONLY to `(Fair, hook)`.
-      - Asym/Hard buckets (`bucket_id >= 3`: hard_scenario, boss_raid): RMS scaling (NO mean subtraction,
-        so all-loss Hard batches stay negative instead of flipping 50% positive!), falling back ONLY to
-        `(Asym, hook)` or `(bucket_id)` — NEVER pooling Fair + Hard stats!
+    3-regime isolation:
+      - Regime 0 (Fair buckets `bucket_id < 3`: latest_coev, historical_mix, r3_baseline):
+        zero-mean unit-std per `(bucket, hook)`, falling back ONLY to `(Fair, hook)`.
+      - Regime 1 (Asym/Hard buckets `bucket_id in {3, 4}`: hard_scenario, boss_raid):
+        RMS scaling (NO mean subtraction, so all-loss Hard batches stay negative!), falling back
+        ONLY to `(Hard/Boss, hook)` or `(bucket_id)`.
+      - Regime 2 (Save-Fork CRN GRPO `bucket_id == 5`: save_fork_grpo):
+        RMS scaling isolated in its own regime, falling back ONLY to `(save_fork_grpo, hook)` or `(bucket_id)` —
+        NEVER pooling Fair + Hard + Save-Fork stats!
     """
     if vals.numel() == 0:
         return torch.zeros_like(vals)
@@ -980,13 +1018,18 @@ def _standardize_per_bucket_and_hook(
     vf = vals.to(dtype=stat_dtype)
     b_idx = bucket_id.long().clamp(0, n_buckets - 1)
     h_idx = hook_id.long().clamp(0, n_hooks - 1)
+    is_save_fork = b_idx == _BUCKET_TO_ID["save_fork_grpo"]
     is_asym = b_idx >= 3
-    regime_idx = is_asym.long()
+    regime_idx = torch.where(
+        is_save_fork,
+        torch.full_like(b_idx, 2),
+        (b_idx >= 3).long(),
+    )
     ones = torch.ones_like(vf)
 
-    # Regime-isolated (is_asym, hook_id) stats: 2 * n_hooks cells (NEVER pools Fair + Hard)
+    # Regime-isolated (regime_idx, hook_id) stats: 3 * n_hooks cells (0=Fair, 1=Hard/Boss, 2=Save-Fork GRPO)
     rh_key = regime_idx * n_hooks + h_idx
-    n_rh = 2 * n_hooks
+    n_rh = 3 * n_hooks
     rh_cnt = torch.zeros(n_rh, dtype=stat_dtype, device=vals.device)
     rh_s1 = torch.zeros(n_rh, dtype=stat_dtype, device=vals.device)
     rh_s2 = torch.zeros(n_rh, dtype=stat_dtype, device=vals.device)
@@ -1495,6 +1538,7 @@ def parse_coev_episode_tar_bytes(
         "summary.csv",
         "wars.csv",
         "events.csv",
+        "stdout.txt",
         "job.json",
     }
     if parse_cs_barb:
@@ -1550,6 +1594,13 @@ def parse_coev_episode_tar_bytes(
     sharp_opp_arch = str(spec.get("sharp_opp_archetype")) if spec.get("sharp_opp_archetype") else None
     fork_group_id = str(spec["fork_group_id"]) if spec.get("fork_group_id") else None
     fork_k = int(spec.get("fork_k") or 0)
+    root_id = str(spec["root_id"]) if spec.get("root_id") else None
+    save_turn = int(spec.get("save_turn") or 0)
+    true_victory_rollout = bool(spec.get("true_victory_rollout", False))
+    spec_turns_val = int(spec.get("turns") or 0)
+    eval_only = bool(spec.get("eval_only", False))
+    eval_round_id = str(spec["eval_round_id"]) if spec.get("eval_round_id") else None
+    eval_suite = str(spec["eval_suite"]) if spec.get("eval_suite") else None
 
     major_spec = spec.get("major_policy") or {}
     major_opp_spec = spec.get("major_opp_policy") or {}
@@ -1585,6 +1636,7 @@ def parse_coev_episode_tar_bytes(
     summary_bytes = members.get("summary.csv")
     wars_bytes = members.get("wars.csv")
     events_bytes = members.get("events.csv")
+    stdout_bytes = members.get("stdout.txt")
     job_bytes = members.get("job.json")
 
     outcomes = None
@@ -1601,7 +1653,12 @@ def parse_coev_episode_tar_bytes(
     )
     if summary_bytes:
         try:
-            outcomes = parse_game_outcomes_v2(summary_bytes, wars_csv=wars_bytes, events_csv=events_bytes)
+            outcomes = parse_game_outcomes_v2(
+                summary_bytes,
+                wars_csv=wars_bytes,
+                events_csv=events_bytes,
+                stdout_txt=stdout_bytes,
+            )
             _eff_rw_fn = getattr(ds_mod, "compute_effective_terminal_r_win", None)
             if callable(_eff_rw_fn):
                 eff_term_r_win = _eff_rw_fn(
@@ -1611,6 +1668,7 @@ def parse_coev_episode_tar_bytes(
                     summary_csv=summary_bytes,
                     wars_csv=wars_bytes,
                     events_csv=events_bytes,
+                    victory_focus=bool(spec.get("victory_focus", False)),
                 )
             else:
                 eff_term_r_win = outcomes.terminal_r_win
@@ -1644,6 +1702,7 @@ def parse_coev_episode_tar_bytes(
                 summary_csv=summary_bytes,
                 wars_csv=wars_bytes,
                 events_csv=events_bytes,
+                victory_focus=bool(spec.get("victory_focus", False)),
             )
             term_r_win = np.array(
                 [float(eff_term_r_win.get(int(pid), 0.0)) for pid in traj.player_id],
@@ -1685,6 +1744,10 @@ def parse_coev_episode_tar_bytes(
                 policy_version=major_ver,
                 fork_group_id=fork_group_id,
                 fork_k=fork_k,
+                root_id=root_id,
+                save_turn=save_turn,
+                true_victory_rollout=true_victory_rollout,
+                spec_turns=spec_turns_val,
             )
 
     # 2. City-State trajectory stream (derive true survival from summary.csv / events.csv in RAM)
@@ -1756,6 +1819,7 @@ def parse_coev_episode_tar_bytes(
                     player_r_win=dict(player_r_win),
                     cities_captured=dict(cities_captured),
                     cities_lost=dict(cities_lost),
+                    major_mask=major_mask,
                 )
         except Exception:
             tact_stream = None
@@ -1783,6 +1847,7 @@ def parse_coev_episode_tar_bytes(
                     player_r_win=dict(player_r_win),
                     cities_captured=dict(cities_captured),
                     cities_lost=dict(cities_lost),
+                    major_mask=major_mask,
                 )
         except Exception:
             diplo_stream = None
@@ -1813,6 +1878,7 @@ def parse_coev_episode_tar_bytes(
                     received_at=now,
                     match_id=match_id,
                     player_r_win=dict(player_r_win),
+                    major_mask=major_mask,
                 )
         except Exception:
             civics_stream = None
@@ -1843,12 +1909,14 @@ def parse_coev_episode_tar_bytes(
                     received_at=now,
                     match_id=match_id,
                     player_r_win=dict(player_r_win),
+                    major_mask=major_mask,
                 )
         except Exception:
             econ_stream = None
 
     if (
-        major_game is None
+        not (eval_only and outcomes is not None)
+        and major_game is None
         and cs_stream is None
         and barb_stream is None
         and tact_stream is None
@@ -1881,6 +1949,13 @@ def parse_coev_episode_tar_bytes(
         winner_player=winner_player,
         fork_group_id=fork_group_id,
         fork_k=fork_k,
+        root_id=root_id,
+        save_turn=save_turn,
+        true_victory_rollout=true_victory_rollout,
+        spec_turns=spec_turns_val,
+        eval_only=eval_only,
+        eval_round_id=eval_round_id,
+        eval_suite=eval_suite,
     )
 
 
@@ -2353,6 +2428,38 @@ class _CoEvRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, learner.sample_match_spec())
             return
 
+        if path == "/match_spec_batch":
+            if learner.is_budget_exhausted():
+                self._send_json(HTTPStatus.GONE, {"done": True, "reason": learner.done_reason()})
+                return
+            major_cap = learner.major_fresh_cap()
+            if (
+                learner._pending_parses >= max(1, int(learner.max_pending_parses * 0.85))
+                or learner._major_fresh >= max(1, int(major_cap * 0.85))
+            ):
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {
+                        "status": "backpressure",
+                        "pending_parses": learner._pending_parses,
+                        "major_fresh": learner._major_fresh,
+                        "major_fresh_cap": major_cap,
+                    },
+                    close_conn=True,
+                )
+                return
+            req_n = 16
+            if "?" in self.path:
+                qs = urllib.parse.parse_qs(self.path.split("?", 1)[1])
+                raw_n = (qs.get("n") or ["16"])[0]
+                try:
+                    req_n = max(1, min(64, int(raw_n)))
+                except (TypeError, ValueError):
+                    req_n = 16
+            specs = learner.sample_match_spec_batch(req_n)
+            self._send_json(HTTPStatus.OK, {"specs": specs, "count": len(specs)})
+            return
+
         if path == "/status":
             self._send_json(HTTPStatus.OK, learner.get_status())
             return
@@ -2748,11 +2855,17 @@ def _pack_epoch_minibatches(
     bs: int,
     device: torch.device,
     need_hook_dispatch: bool,
-) -> List[Tuple[torch.Tensor, Optional[PlanMemoryGroup], Optional[Tuple[torch.Tensor, torch.Tensor, List[int]]]]]:
+    pad_to_bs: bool = False,
+    num_cands_np: Optional[np.ndarray] = None,
+    return_pad_meta: bool = False,
+):
     """Pack one shuffled epoch of trajectories into GPU-resident minibatches with batched H2D transfers.
 
     Trajectories inside each minibatch are sorted by turn count descending so cuDNN's
     `pack_padded_sequence(..., enforce_sorted=True)` runs with zero H2D sort transfers.
+    When `pad_to_bs=True` (used with `--torch-compile`), pads each bin with `mb_len < bs` to exact
+    static length `bs` (emitting a float32 `valid_mb` mask) and computes `k_eff = 8 if max_k <= 8 else 16`
+    so CUDA graphs see at most 2 static shapes: `(bs, 8)` and `(bs, 16)`.
     """
     n_traj = len(traj_groups)
     if n_traj == 0:
@@ -2781,7 +2894,9 @@ def _pack_epoch_minibatches(
     valid_parts: List[np.ndarray] = []
     order_parts: List[np.ndarray] = []
     inv_parts: List[np.ndarray] = []
-    meta: List[Tuple[int, int, int, int, Optional[torch.Tensor], Optional[List[int]]]] = []
+    valid_mb_parts: List[np.ndarray] = []
+    meta: List[Tuple[int, int, int, int, Optional[torch.Tensor], Optional[List[int]], bool, int]] = []
+    emit_meta = bool(pad_to_bs or return_pad_meta)
 
     for g_bin in raw_bins:
         # Sort trajectories within this minibatch by turn-length descending for enforce_sorted=True!
@@ -2792,8 +2907,28 @@ def _pack_epoch_minibatches(
         cur_slots = [traj_turn_slots[g_o][1] for g_o in g_bin]
 
         mb_cat = np.concatenate(cur_idxs, axis=0)
-        mb_len = int(mb_cat.shape[0])
-        idx_parts.append(mb_cat)
+        real_len = int(mb_cat.shape[0])
+        pad_n = (bs - real_len) if (pad_to_bs and real_len < bs) else 0
+        eff_len = real_len + pad_n
+        has_pad = pad_n > 0
+
+        if has_pad:
+            mb_cat_eff = np.concatenate([mb_cat, np.repeat(mb_cat[-1:], pad_n)], axis=0)
+            v_mb_np = np.empty(eff_len, dtype=np.float32)
+            v_mb_np[:real_len] = 1.0
+            v_mb_np[real_len:] = 0.0
+            valid_mb_parts.append(v_mb_np)
+        else:
+            mb_cat_eff = mb_cat
+            if pad_to_bs:
+                valid_mb_parts.append(np.ones(eff_len, dtype=np.float32))
+        idx_parts.append(mb_cat_eff)
+
+        if pad_to_bs and num_cands_np is not None and real_len > 0:
+            max_k = int(num_cands_np[mb_cat].max())
+            k_eff = 8 if max_k <= 8 else MAJOR_MAX_CANDS
+        else:
+            k_eff = MAJOR_MAX_CANDS
 
         num_b = len(cur_lens)
         seq_lens = [int(f.shape[0]) for f in cur_firsts]
@@ -2811,6 +2946,9 @@ def _pack_epoch_minibatches(
                 offset += cur_lens[b_idx]
             step_traj_np = np.repeat(np.arange(num_b, dtype=np.int64), np.asarray(cur_lens, dtype=np.int64))
             step_turn_np = np.concatenate(cur_slots, axis=0)
+            if has_pad:
+                step_traj_np = np.concatenate([step_traj_np, np.repeat(step_traj_np[-1:], pad_n)], axis=0)
+                step_turn_np = np.concatenate([step_turn_np, np.repeat(step_turn_np[-1:], pad_n)], axis=0)
             sidx_parts.append(step_idx_np.reshape(-1))
             valid_parts.append(valid_np.reshape(-1))
             traj_parts.append(step_traj_np)
@@ -2821,15 +2959,15 @@ def _pack_epoch_minibatches(
 
         counts_mb: Optional[List[int]] = None
         if need_hook_dispatch:
-            h_mb = hook_np[mb_cat]
+            h_mb = hook_np[mb_cat_eff]
             counts_mb = np.bincount(h_mb, minlength=num_hooks).tolist()
             ord_np = np.argsort(h_mb, kind="stable").astype(np.int64, copy=False)
             inv_np = np.empty_like(ord_np)
-            inv_np[ord_np] = np.arange(mb_len, dtype=np.int64)
+            inv_np[ord_np] = np.arange(eff_len, dtype=np.int64)
             order_parts.append(ord_np)
             inv_parts.append(inv_np)
 
-        meta.append((mb_len, num_b, max_len, min_len, seq_lens_t, counts_mb))
+        meta.append((eff_len, num_b, max_len, min_len, seq_lens_t, counts_mb, has_pad, k_eff))
 
     # Single batched H2D transfer per index buffer for the whole epoch
     all_idx_t = _to_dev(torch.from_numpy(np.concatenate(idx_parts, axis=0)), device)
@@ -2839,23 +2977,28 @@ def _pack_epoch_minibatches(
     all_valid_t = _to_dev(torch.from_numpy(np.concatenate(valid_parts, axis=0)), device) if valid_parts else None
     all_ord_t = _to_dev(torch.from_numpy(np.concatenate(order_parts, axis=0)), device) if order_parts else None
     all_inv_t = _to_dev(torch.from_numpy(np.concatenate(inv_parts, axis=0)), device) if inv_parts else None
+    all_valid_mb_t = (
+        _to_dev(torch.from_numpy(np.concatenate(valid_mb_parts, axis=0)), device)
+        if valid_mb_parts
+        else None
+    )
 
-    out: List[Tuple[torch.Tensor, Optional[PlanMemoryGroup], Optional[Tuple[torch.Tensor, torch.Tensor, List[int]]]]] = []
+    out: List[Any] = []
     step_off = 0
     grid_off = 0
-    for mb_len, num_b, max_len, min_len, seq_lens_t, counts_mb in meta:
-        idx_sl = all_idx_t[step_off : step_off + mb_len]
+    for eff_len, num_b, max_len, min_len, seq_lens_t, counts_mb, has_pad, k_eff in meta:
+        idx_sl = all_idx_t[step_off : step_off + eff_len]
         if max_len > 0 and all_sidx_t is not None and all_valid_t is not None and all_traj_t is not None and all_turn_t is not None:
             g_elems = num_b * max_len
             mb_grp: Optional[PlanMemoryGroup] = PlanMemoryGroup(
-                num_steps=mb_len,
+                num_steps=eff_len,
                 num_traj=num_b,
                 max_len=max_len,
                 min_len=min_len,
                 step_idx=all_sidx_t[grid_off : grid_off + g_elems].view(num_b, max_len),
                 valid_mask=all_valid_t[grid_off : grid_off + g_elems].view(num_b, max_len),
-                step_traj_idx=all_traj_t[step_off : step_off + mb_len],
-                step_turn_slot=all_turn_t[step_off : step_off + mb_len],
+                step_traj_idx=all_traj_t[step_off : step_off + eff_len],
+                step_turn_slot=all_turn_t[step_off : step_off + eff_len],
                 step_src_idx=None,
                 seq_lens=seq_lens_t,
             )
@@ -2865,15 +3008,23 @@ def _pack_epoch_minibatches(
 
         if need_hook_dispatch and all_ord_t is not None and all_inv_t is not None and counts_mb is not None:
             mb_hd: Optional[Tuple[torch.Tensor, torch.Tensor, List[int]]] = (
-                all_ord_t[step_off : step_off + mb_len],
-                all_inv_t[step_off : step_off + mb_len],
+                all_ord_t[step_off : step_off + eff_len],
+                all_inv_t[step_off : step_off + eff_len],
                 counts_mb,
             )
         else:
             mb_hd = None
 
-        out.append((idx_sl, mb_grp, mb_hd))
-        step_off += mb_len
+        if emit_meta:
+            valid_mb_sl = (
+                all_valid_mb_t[step_off : step_off + eff_len]
+                if (all_valid_mb_t is not None and (has_pad or pad_to_bs))
+                else None
+            )
+            out.append((idx_sl, mb_grp, mb_hd, valid_mb_sl, k_eff))
+        else:
+            out.append((idx_sl, mb_grp, mb_hd))
+        step_off += eff_len
     return out
 
 
@@ -2992,7 +3143,29 @@ def _collate_role_streams_np(
     if raw_specs:
         if parse_pool is not None:
             try:
-                raw_np, failed = parse_pool.submit(_parse_and_collate_role_streams_worker, raw_specs).result()
+                max_w = max(1, int(getattr(parse_pool, "_max_workers", 4) or 4))
+                n_chunks = min(len(raw_specs), max_w)
+                if n_chunks > 1:
+                    chunk_sz = (len(raw_specs) + n_chunks - 1) // n_chunks
+                    futs = [
+                        parse_pool.submit(_parse_and_collate_role_streams_worker, raw_specs[i : i + chunk_sz])
+                        for i in range(0, len(raw_specs), chunk_sz)
+                    ]
+                    parts_np: List[Dict[str, np.ndarray]] = []
+                    for fut in futs:
+                        p_np, p_fail = fut.result()
+                        if p_fail:
+                            failed.extend(p_fail)
+                        if p_np is not None and int(p_np["hook_id"].shape[0]) > 0:
+                            parts_np.append(p_np)
+                    if len(parts_np) == 1:
+                        raw_np = parts_np[0]
+                    elif parts_np:
+                        raw_np = {k: np.concatenate([p[k] for p in parts_np], axis=0) for k in parts_np[0]}
+                    else:
+                        raw_np = _pack_role_records_np([], [])
+                else:
+                    raw_np, failed = parse_pool.submit(_parse_and_collate_role_streams_worker, raw_specs).result()
             except RuntimeError:
                 raw_np, failed = _parse_and_collate_role_streams_worker(raw_specs)
         else:
@@ -3023,18 +3196,24 @@ def _collate_role_streams(
 
 
 def _parse_and_collate_tactical_worker(
-    stream_specs: Sequence[Tuple[bytes, Dict[int, float], Dict[int, int], Dict[int, int]]],
+    stream_specs: Sequence[Tuple[Any, ...]],
     max_recs: int = 16384,
 ) -> Optional[Dict[str, np.ndarray]]:
     """ProcessPool worker: decode TTR1 bytes + compute blended rewards + stride + pack NumPy arrays (zero main GIL!)."""
     records: List[TacticalTrajRecord] = []
     rew_list: List[float] = []
-    for raw_bytes, player_r_win, cities_captured, cities_lost in stream_specs:
+    for sp_item in stream_specs:
+        raw_bytes, player_r_win, cities_captured, cities_lost = sp_item[:4]
+        major_mask = int(sp_item[4]) if len(sp_item) > 4 else -1
         if not raw_bytes:
             continue
         try:
             st_records = load_ttr1_bytes(raw_bytes)
         except Exception:
+            continue
+        if major_mask >= 0:
+            st_records = [r for r in st_records if (major_mask >> int(r.player_id)) & 1]
+        if not st_records:
             continue
         has_win = bool(player_r_win)
         for rec in st_records:
@@ -3157,18 +3336,111 @@ def _pack_bucketed_diplo_or_civics_np(
     }
 
 
+def _merge_tactical_parts_np(
+    parts: Sequence[Optional[Dict[str, np.ndarray]]],
+    max_recs: int = 16384,
+) -> Optional[Dict[str, np.ndarray]]:
+    valid = [p for p in parts if p is not None and int(p["hook_ids"].shape[0]) > 0]
+    if not valid:
+        return None
+    if len(valid) == 1:
+        out = valid[0]
+        n_tot = int(out["hook_ids"].shape[0])
+        if n_tot > max_recs:
+            stride = np.linspace(0, n_tot - 1, num=max_recs, dtype=np.int64)
+            return {k: v[stride] for k, v in out.items()}
+        return out
+    n_tot = sum(int(p["hook_ids"].shape[0]) for p in valid)
+    max_k = max(int(p["cands"].shape[1]) for p in valid)
+    c_arr = np.zeros((n_tot, max_k, TACT_D_C), dtype=np.float32)
+    b_arr = np.zeros((n_tot, max_k), dtype=np.float32)
+    m_arr = np.zeros((n_tot, max_k), dtype=np.bool_)
+    cur = 0
+    for p in valid:
+        m_p = int(p["hook_ids"].shape[0])
+        k_p = int(p["cands"].shape[1])
+        c_arr[cur : cur + m_p, :k_p] = p["cands"]
+        b_arr[cur : cur + m_p, :k_p] = p["base_scores"]
+        m_arr[cur : cur + m_p, :k_p] = p["mask"]
+        cur += m_p
+    merged = {
+        "s": np.concatenate([p["s"] for p in valid], axis=0),
+        "cands": c_arr,
+        "base_scores": b_arr,
+        "mask": m_arr,
+        "hook_ids": np.concatenate([p["hook_ids"] for p in valid], axis=0),
+        "actions": np.concatenate([p["actions"] for p in valid], axis=0),
+        "old_log_probs": np.concatenate([p["old_log_probs"] for p in valid], axis=0),
+        "temps": np.concatenate([p["temps"] for p in valid], axis=0),
+        "rewards": np.concatenate([p["rewards"] for p in valid], axis=0),
+    }
+    if n_tot > max_recs:
+        stride = np.linspace(0, n_tot - 1, num=max_recs, dtype=np.int64)
+        merged = {k: v[stride] for k, v in merged.items()}
+    return merged
+
+
+def _merge_bucketed_diplo_or_civics_parts(
+    parts: Sequence[Optional[Dict[str, Any]]],
+) -> Optional[Dict[str, Any]]:
+    valid = [p for p in parts if p is not None and int(p["hook_id"].shape[0]) > 0]
+    if not valid:
+        return None
+    if len(valid) == 1:
+        return valid[0]
+    gae_groups: List[Tuple[np.ndarray, np.ndarray]] = []
+    bucket_map: Dict[Tuple[int, int], Tuple[List[np.ndarray], List[np.ndarray], List[np.ndarray]]] = {}
+    offset = 0
+    for p in valid:
+        n_p = int(p["hook_id"].shape[0])
+        for idxs_arr, dt_arr in p["gae_groups"]:
+            gae_groups.append((idxs_arr + offset, dt_arr))
+        for hook_id, num_cands, idxs_arr, b_arr, c_arr in p["buckets"]:
+            key = (int(hook_id), int(num_cands))
+            if key not in bucket_map:
+                bucket_map[key] = ([], [], [])
+            bucket_map[key][0].append(idxs_arr + offset)
+            bucket_map[key][1].append(b_arr)
+            bucket_map[key][2].append(c_arr)
+        offset += n_p
+    buckets: List[Tuple[int, int, np.ndarray, np.ndarray, np.ndarray]] = []
+    for (hook_id, num_cands), (idx_parts, b_parts, c_parts) in bucket_map.items():
+        buckets.append((
+            hook_id,
+            num_cands,
+            np.concatenate(idx_parts, axis=0),
+            np.concatenate(b_parts, axis=0),
+            np.concatenate(c_parts, axis=0),
+        ))
+    return {
+        "s": np.concatenate([p["s"] for p in valid], axis=0),
+        "z": np.concatenate([p["z"] for p in valid], axis=0),
+        "hook_id": np.concatenate([p["hook_id"] for p in valid], axis=0),
+        "old_lp": np.concatenate([p["old_lp"] for p in valid], axis=0),
+        "chosen": np.concatenate([p["chosen"] for p in valid], axis=0),
+        "temp": np.concatenate([p["temp"] for p in valid], axis=0),
+        "rewards": np.concatenate([p["rewards"] for p in valid], axis=0),
+        "gae_groups": gae_groups,
+        "buckets": buckets,
+    }
+
+
 def _parse_and_collate_diplo_worker(
-    stream_specs: Sequence[Tuple[bytes, str, Dict[int, float]]],
+    stream_specs: Sequence[Tuple[Any, ...]],
     horizon_turns: int = 25,
 ) -> Optional[Dict[str, Any]]:
     """ProcessPool worker: decode DTR1 bytes + compute_diplo_rewards + pack NumPy arrays (zero main GIL!)."""
     records: List[DiploTrajRecord] = []
     rew_parts: List[np.ndarray] = []
-    for raw_bytes, match_id, player_r_win in stream_specs:
+    for sp_item in stream_specs:
+        raw_bytes, match_id, player_r_win = sp_item[:3]
+        major_mask = int(sp_item[3]) if len(sp_item) > 3 else -1
         try:
             st_recs = load_dtr1_bytes(raw_bytes, base_ep=match_id or "<bytes>")
         except Exception:
             continue
+        if major_mask >= 0:
+            st_recs = [r for r in st_recs if (major_mask >> int(r.player_id)) & 1]
         if not st_recs:
             continue
         st_rews = compute_diplo_rewards(
@@ -3185,17 +3457,21 @@ def _parse_and_collate_diplo_worker(
 
 
 def _parse_and_collate_civics_worker(
-    stream_specs: Sequence[Tuple[bytes, str, Dict[int, float]]],
+    stream_specs: Sequence[Tuple[Any, ...]],
     horizon_turns: int = 30,
 ) -> Optional[Dict[str, Any]]:
     """ProcessPool worker: decode CFR1 bytes + compute_civics_rewards + pack NumPy arrays (zero main GIL!)."""
     records: List[CivicsTrajRecord] = []
     rew_parts: List[np.ndarray] = []
-    for raw_bytes, match_id, player_r_win in stream_specs:
+    for sp_item in stream_specs:
+        raw_bytes, match_id, player_r_win = sp_item[:3]
+        major_mask = int(sp_item[3]) if len(sp_item) > 3 else -1
         try:
             st_recs = load_cfr1_bytes(raw_bytes, base_ep=match_id or "<bytes>")
         except Exception:
             continue
+        if major_mask >= 0:
+            st_recs = [r for r in st_recs if (major_mask >> int(r.player_id)) & 1]
         if not st_recs:
             continue
         if match_id:
@@ -3215,17 +3491,21 @@ def _parse_and_collate_civics_worker(
 
 
 def _parse_and_collate_econ_worker(
-    stream_specs: Sequence[Tuple[bytes, str, Dict[int, float]]],
+    stream_specs: Sequence[Tuple[Any, ...]],
     horizon_turns: int = 25,
 ) -> Optional[Dict[str, Any]]:
     """ProcessPool worker: decode ETR1 bytes + compute_econ_rewards + pack NumPy arrays (zero main GIL!)."""
     records: List[EconTrajRecord] = []
     rew_parts: List[np.ndarray] = []
-    for raw_bytes, match_id, player_r_win in stream_specs:
+    for sp_item in stream_specs:
+        raw_bytes, match_id, player_r_win = sp_item[:3]
+        major_mask = int(sp_item[3]) if len(sp_item) > 3 else -1
         try:
             st_recs = load_etr1_bytes(raw_bytes, base_ep=match_id or "<bytes>")
         except Exception:
             continue
+        if major_mask >= 0:
+            st_recs = [r for r in st_recs if (major_mask >> int(r.player_id)) & 1]
         if not st_recs:
             continue
         if match_id:
@@ -3289,13 +3569,14 @@ def _ppo_update_tactical_fast(
     cfg: TacticalPPOConfig,
     device: torch.device,
     unscaled_kl_ent: bool = False,
+    use_amp: bool = False,
+    clip_rho: float = 1.5,
 ) -> Dict[str, float]:
-    """Zero-sync fast PPO update for TacticalMicroNet (100% mathematically exact vs TacticalPPOTrainer.update)."""
+    """Zero-sync fast PPO update for TacticalMicroNet with off-policy start_lp + rho_pg IS correction."""
     n = int(batch_np["hook_ids"].shape[0])
     if n == 0:
         return {"num_records": 0.0}
 
-    model.train()
     s_all = _to_dev(torch.from_numpy(batch_np["s"]), device)
     c_all = _to_dev(torch.from_numpy(batch_np["cands"]), device)
     base_all = _to_dev(torch.from_numpy(batch_np["base_scores"]), device)
@@ -3303,12 +3584,16 @@ def _ppo_update_tactical_fast(
     hook_np = batch_np["hook_ids"]
     hook_all = _to_dev(torch.from_numpy(hook_np), device)
     act_all = _to_dev(torch.from_numpy(batch_np["actions"]), device)
-    old_lp_all = _to_dev(torch.from_numpy(batch_np["old_log_probs"]), device)
+    behav_lp_all = _to_dev(torch.from_numpy(batch_np["old_log_probs"]), device)
     temp_col = _to_dev(torch.from_numpy(batch_np["temps"]), device).unsqueeze(-1)
     rew_all = _to_dev(torch.from_numpy(batch_np["rewards"]), device)
 
+    bs = max(1, int(cfg.batch_size))
+    num_hooks = int(model.num_hooks)
+    clip_rho_v = float(clip_rho)
     use_hl_scale = bool(getattr(model, "use_hl_gauss", False))
     hl_scale = 3.0 if use_hl_scale else 1.0
+    model.eval()
     with torch.no_grad():
         init_values = model.value_head(s_all, hook_all) * hl_scale
         advantages = rew_all - init_values
@@ -3319,6 +3604,31 @@ def _ppo_update_tactical_fast(
             base_lp_all = F.log_softmax(base_all.masked_fill(~mask_all, -1e9), dim=-1)
         else:
             base_lp_all = F.log_softmax((base_all / temp_col).masked_fill(~mask_all, -1e9), dim=-1)
+        # Precompute current-policy start_lp before PPO epochs so PPO ratio & approx_kl are measured
+        # against start_lp and off-policy replay drift is weighted by clipped rho_pg!
+        start_lp_all = torch.empty(n, dtype=torch.float32, device=device)
+        eval_bs = max(bs, 4096)
+        for st_e in range(0, n, eval_bs):
+            en_e = min(st_e + eval_bs, n)
+            ord_e, inv_e, cnt_e = build_hook_dispatch(hook_np[st_e:en_e], num_hooks, device=device)
+            h_se = model.encode_state(s_all[st_e:en_e])
+            h_ses = h_se[ord_e]
+            c_es = c_all[st_e:en_e][ord_e]
+            base_es = base_all[st_e:en_e][ord_e]
+            lp_parts: List[torch.Tensor] = []
+            off_e = 0
+            for h_idx, cnt in enumerate(cnt_e):
+                if cnt == 0:
+                    continue
+                raw_de = model.hooks[h_idx](h_ses[off_e : off_e + cnt], c_es[off_e : off_e + cnt])
+                lp_parts.append(base_es[off_e : off_e + cnt] + model.beta[h_idx] * raw_de)
+                off_e += cnt
+            logits_es = lp_parts[0] if len(lp_parts) == 1 else torch.cat(lp_parts, dim=0)
+            logits_e = logits_es[inv_e].float().masked_fill(~mask_all[st_e:en_e], -1e9)
+            behav_lp_e = F.log_softmax((logits_e / temp_col[st_e:en_e]).masked_fill(~mask_all[st_e:en_e], -1e9), dim=-1)
+            start_lp_all[st_e:en_e] = behav_lp_e.gather(1, act_all[st_e:en_e].unsqueeze(1)).squeeze(1)
+        rho_pg_all = torch.clamp(torch.exp(torch.clamp(start_lp_all - behav_lp_all, -10.0, 10.0)), max=clip_rho_v)
+    model.train()
 
     actor_params = [p for name, p in model.named_parameters() if not name.startswith("value_head.")]
     critic_params = list(model.value_head.parameters())
@@ -3377,61 +3687,68 @@ def _ppo_update_tactical_fast(
             mask_b = mask_all[idx]
             hook_b = hook_all[idx]
             act_b = act_all[idx]
-            old_lp_b = old_lp_all[idx]
+            start_lp_b = start_lp_all[idx]
+            rho_pg_b = rho_pg_all[idx]
             temp_b = temp_col[idx]
             rew_b = rew_all[idx]
             adv_b = advantages[idx]
             base_lp_b = base_lp_all[idx]
 
-            # Exact equivalent of model.forward_mixed with zero nonzero() GPU syncs
-            h_s = model.encode_state(s_b)
-            h_s_s = h_s[order]
-            c_s = c_b[order]
-            base_s = base_b[order]
-            logit_parts: List[torch.Tensor] = []
-            off = 0
-            for h_idx, cnt in enumerate(counts):
-                if cnt == 0:
-                    continue
-                raw_d = model.hooks[h_idx](h_s_s[off : off + cnt], c_s[off : off + cnt])
-                logit_parts.append(base_s[off : off + cnt] + model.beta[h_idx] * raw_d)
-                off += cnt
-            logits_s = logit_parts[0] if len(logit_parts) == 1 else torch.cat(logit_parts, dim=0)
-            logits = logits_s[inv_order].masked_fill(~mask_b, -1e9)
+            amp_ctx_sp = (
+                torch.amp.autocast("cuda", dtype=torch.bfloat16)
+                if (use_amp and device.type == "cuda")
+                else contextlib.nullcontext()
+            )
+            with amp_ctx_sp:
+                # Exact equivalent of model.forward_mixed with zero nonzero() GPU syncs
+                h_s = model.encode_state(s_b)
+                h_s_s = h_s[order]
+                c_s = c_b[order]
+                base_s = base_b[order]
+                logit_parts: List[torch.Tensor] = []
+                off = 0
+                for h_idx, cnt in enumerate(counts):
+                    if cnt == 0:
+                        continue
+                    raw_d = model.hooks[h_idx](h_s_s[off : off + cnt], c_s[off : off + cnt])
+                    logit_parts.append(base_s[off : off + cnt] + model.beta[h_idx] * raw_d)
+                    off += cnt
+                logits_s = logit_parts[0] if len(logit_parts) == 1 else torch.cat(logit_parts, dim=0)
+                logits = logits_s[inv_order].float().masked_fill(~mask_b, -1e9)
 
-            scaled_logits = (logits / temp_b).masked_fill(~mask_b, -1e9)
-            behav_log_probs = F.log_softmax(scaled_logits, dim=-1)
-            new_lp = behav_log_probs.gather(1, act_b.unsqueeze(1)).squeeze(1)
+                scaled_logits = (logits / temp_b).masked_fill(~mask_b, -1e9)
+                behav_log_probs = F.log_softmax(scaled_logits, dim=-1)
+                new_lp = behav_log_probs.gather(1, act_b.unsqueeze(1)).squeeze(1)
 
-            if unscaled_kl_ent:
-                reg_log_probs = F.log_softmax(logits.masked_fill(~mask_b, -1e9), dim=-1)
-            else:
-                reg_log_probs = behav_log_probs
-            reg_probs = reg_log_probs.exp()
-            log_ratio = (new_lp - old_lp_b).clamp(-10.0, 10.0)
-            ratio = log_ratio.exp()
-            surr1 = ratio * adv_b
-            surr2 = ratio.clamp(1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv_b
-            pi_loss = -torch.min(surr1, surr2).mean()
-            ent = -(reg_probs * reg_log_probs.masked_fill(~mask_b, 0.0)).sum(dim=-1).mean()
-            kl_r3 = (reg_probs * (reg_log_probs - base_lp_b).masked_fill(~mask_b, 0.0)).sum(dim=-1).mean()
-
-            actor_loss = pi_loss - cfg.ent_coef * ent + cfg.kl_r3_coef * kl_r3
-            huber_beta = float(getattr(cfg, "critic_huber_beta", 1.0))
-            if v_target_hl_probs is not None:
-                v_logits = model.value_head.value_logits(s_b, hook_b)
-                with torch.amp.autocast(device_type=device.type, enabled=False):
-                    vf_loss = -(v_target_hl_probs[idx] * F.log_softmax(v_logits.float(), dim=-1)).sum(dim=-1).mean()
-            elif use_hl_scale and hasattr(model, "value_loss"):
-                vf_loss = model.value_loss(s_b, hook_b, (rew_b / hl_scale).clamp(-2.0, 2.0), huber_beta=huber_beta)
-            else:
-                values = model.value_head(s_b, hook_b)
-                if hasattr(model, "value_loss"):
-                    vf_loss = F.smooth_l1_loss(values, rew_b, beta=huber_beta)
+                if unscaled_kl_ent:
+                    reg_log_probs = F.log_softmax(logits.masked_fill(~mask_b, -1e9), dim=-1)
                 else:
-                    vf_loss = F.mse_loss(values, rew_b)
+                    reg_log_probs = behav_log_probs
+                reg_probs = reg_log_probs.exp()
+                log_ratio = (new_lp - start_lp_b).clamp(-4.0, 4.0)
+                ratio = log_ratio.exp()
+                surr1 = ratio * adv_b
+                surr2 = ratio.clamp(1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv_b
+                pi_loss = -(rho_pg_b * torch.min(surr1, surr2)).mean()
+                ent = -(reg_probs * reg_log_probs.masked_fill(~mask_b, 0.0)).sum(dim=-1).mean()
+                kl_r3 = (reg_probs * (reg_log_probs - base_lp_b).masked_fill(~mask_b, 0.0)).sum(dim=-1).mean()
 
-            total_loss = actor_loss + cfg.vf_coef * vf_loss
+                actor_loss = pi_loss - cfg.ent_coef * ent + cfg.kl_r3_coef * kl_r3
+                huber_beta = float(getattr(cfg, "critic_huber_beta", 1.0))
+                if v_target_hl_probs is not None:
+                    v_logits = model.value_head.value_logits(s_b, hook_b)
+                    with torch.amp.autocast(device_type=device.type, enabled=False):
+                        vf_loss = -(v_target_hl_probs[idx] * F.log_softmax(v_logits.float(), dim=-1)).sum(dim=-1).mean()
+                elif use_hl_scale and hasattr(model, "value_loss"):
+                    vf_loss = model.value_loss(s_b, hook_b, (rew_b / hl_scale).clamp(-2.0, 2.0), huber_beta=huber_beta)
+                else:
+                    values = model.value_head(s_b, hook_b).float()
+                    if hasattr(model, "value_loss"):
+                        vf_loss = F.smooth_l1_loss(values, rew_b, beta=huber_beta)
+                    else:
+                        vf_loss = F.mse_loss(values, rew_b)
+
+                total_loss = actor_loss + cfg.vf_coef * vf_loss
             opt_actor.zero_grad(set_to_none=True)
             opt_critic.zero_grad(set_to_none=True)
             # Strictly disjoint actor/critic parameters -> single backward is 100% identical
@@ -3505,8 +3822,10 @@ def _ppo_update_diplo_or_civics_fast(
     anchor: Optional[torch.nn.Module] = None,
     kl_coef: float = 0.0,
     unscaled_kl_ent: bool = False,
+    use_amp: bool = False,
+    clip_rho: float = 1.5,
 ) -> Dict[str, float]:
-    """Zero-sync fast PPO update for DiploCollabNet & CivicsFaithNet (100% mathematically exact)."""
+    """Zero-sync fast PPO update for DiploCollabNet & CivicsFaithNet with off-policy start_lp + rho_pg IS."""
     n = int(batch_np["hook_id"].shape[0])
     if n == 0:
         return {"actor_loss": 0.0, "critic_loss": 0.0, "entropy": 0.0, "approx_kl": 0.0, "kl_anchor": 0.0}
@@ -3514,13 +3833,15 @@ def _ppo_update_diplo_or_civics_fast(
     s_all = _to_dev(torch.from_numpy(batch_np["s"]), device)
     z_all = _to_dev(torch.from_numpy(batch_np["z"]), device)
     h_all = _to_dev(torch.from_numpy(batch_np["hook_id"]), device)
-    old_lp_all = _to_dev(torch.from_numpy(batch_np["old_lp"]), device)
+    behav_lp_all = _to_dev(torch.from_numpy(batch_np["old_lp"]), device)
     chosen_all = _to_dev(torch.from_numpy(batch_np["chosen"]), device)
     temp_col = _to_dev(torch.from_numpy(batch_np["temp"]), device).unsqueeze(-1)
     rewards_np = batch_np["rewards"]
+    clip_rho_v = float(clip_rho)
 
     use_hl_scale = bool(getattr(model, "use_hl_gauss", False))
     hl_scale = 5.0 if use_hl_scale else 1.0
+    model.eval()
     with torch.no_grad():
         values_np = (model.value(s_all, z_all, h_all) * hl_scale).cpu().numpy()
 
@@ -3541,19 +3862,25 @@ def _ppo_update_diplo_or_civics_fast(
         with torch.no_grad():
             ret_hl_probs = model.value_head.hl_head.target_probs((ret_all / hl_scale).clamp(-2.0, 2.0))
 
-    # Pre-upload buckets & precompute frozen anchor log-probs ONCE before epochs!
+    # Pre-upload buckets & precompute start_lp + frozen anchor log-probs ONCE before epochs!
     bucket_gpu: List[Tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]] = []
+    start_lp_all = torch.empty(n, dtype=torch.float32, device=device)
     use_anc = anchor is not None and float(kl_coef) > 0.0
-    for hook_id, _num_cands, idxs_np, b_arr, c_arr in batch_np["buckets"]:
-        idxs_t = _to_dev(torch.from_numpy(idxs_np), device)
-        b_t = _to_dev(torch.from_numpy(b_arr), device)
-        c_t = _to_dev(torch.from_numpy(c_arr), device)
-        anc_lp_t: Optional[torch.Tensor] = None
-        if use_anc and anchor is not None:
-            with torch.no_grad():
+    with torch.no_grad():
+        for hook_id, _num_cands, idxs_np, b_arr, c_arr in batch_np["buckets"]:
+            idxs_t = _to_dev(torch.from_numpy(idxs_np), device)
+            b_t = _to_dev(torch.from_numpy(b_arr), device)
+            c_t = _to_dev(torch.from_numpy(c_arr), device)
+            st_l = model.score_hook(hook_id, s_all[idxs_t], z_all[idxs_t], b_t, c_t).float()
+            st_behav_lp = F.log_softmax(st_l / temp_col[idxs_t], dim=-1)
+            start_lp_all[idxs_t] = st_behav_lp.gather(-1, chosen_all[idxs_t].unsqueeze(-1)).squeeze(-1)
+            anc_lp_t: Optional[torch.Tensor] = None
+            if use_anc and anchor is not None:
                 anc_l = anchor.score_hook(hook_id, s_all[idxs_t], z_all[idxs_t], b_t, c_t)
                 anc_lp_t = F.log_softmax(anc_l if unscaled_kl_ent else (anc_l / temp_col[idxs_t]), dim=-1)
-        bucket_gpu.append((hook_id, idxs_t, b_t, c_t, anc_lp_t))
+            bucket_gpu.append((hook_id, idxs_t, b_t, c_t, anc_lp_t))
+        rho_pg_all = torch.clamp(torch.exp(torch.clamp(start_lp_all - behav_lp_all, -10.0, 10.0)), max=clip_rho_v)
+    model.train()
 
     actor_params = list(model.actor_parameters())
     critic_params = list(model.critic_parameters())
@@ -3593,45 +3920,53 @@ def _ppo_update_diplo_or_civics_fast(
                 b_mb = b_t[sub_t]
                 c_mb = c_t[sub_t]
                 act_mb = chosen_all[g_idx]
-                old_lp_mb = old_lp_all[g_idx]
+                start_lp_mb = start_lp_all[g_idx]
+                rho_pg_mb = rho_pg_all[g_idx]
                 adv_mb = adv_all[g_idx]
                 ret_mb = ret_all[g_idx]
                 temp_mb = temp_col[g_idx]
 
-                logits = model.score_hook(hook_id, s_mb, z_mb, b_mb, c_mb)
-                behav_log_probs = F.log_softmax(logits / temp_mb, dim=-1)
-                new_lp = behav_log_probs.gather(-1, act_mb.unsqueeze(-1)).squeeze(-1)
-                reg_log_probs = F.log_softmax(logits, dim=-1) if unscaled_kl_ent else behav_log_probs
-                reg_probs = reg_log_probs.exp()
-                entropy = -(reg_probs * reg_log_probs).sum(dim=-1).mean()
+                amp_ctx_sp = (
+                    torch.amp.autocast("cuda", dtype=torch.bfloat16)
+                    if (use_amp and device.type == "cuda")
+                    else contextlib.nullcontext()
+                )
+                with amp_ctx_sp:
+                    logits = model.score_hook(hook_id, s_mb, z_mb, b_mb, c_mb).float()
+                    behav_log_probs = F.log_softmax(logits / temp_mb, dim=-1)
+                    new_lp = behav_log_probs.gather(-1, act_mb.unsqueeze(-1)).squeeze(-1)
+                    reg_log_probs = F.log_softmax(logits, dim=-1) if unscaled_kl_ent else behav_log_probs
+                    reg_probs = reg_log_probs.exp()
+                    entropy = -(reg_probs * reg_log_probs).sum(dim=-1).mean()
 
-                log_ratio = (new_lp - old_lp_mb).clamp(-10.0, 10.0)
-                ratio = log_ratio.exp()
-                surr1 = ratio * adv_mb
-                surr2 = ratio.clamp(1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv_mb
+                    log_ratio = (new_lp - start_lp_mb).clamp(-4.0, 4.0)
+                    ratio = log_ratio.exp()
+                    surr1 = ratio * adv_mb
+                    surr2 = ratio.clamp(1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv_mb
+                    pi_loss = -(rho_pg_mb * torch.min(surr1, surr2)).mean()
 
-                if anc_lp_t is not None:
-                    kl_anchor = (reg_probs * (reg_log_probs - anc_lp_t[sub_t])).sum(dim=-1).mean()
-                    actor_loss = -torch.min(surr1, surr2).mean() - cfg.entropy_coef * entropy + kl_c * kl_anchor
-                else:
-                    kl_anchor = torch.zeros((), dtype=torch.float32, device=device)
-                    actor_loss = -torch.min(surr1, surr2).mean() - cfg.entropy_coef * entropy
+                    if anc_lp_t is not None:
+                        kl_anchor = (reg_probs * (reg_log_probs - anc_lp_t[sub_t])).sum(dim=-1).mean()
+                        actor_loss = pi_loss - cfg.entropy_coef * entropy + kl_c * kl_anchor
+                    else:
+                        kl_anchor = torch.zeros((), dtype=torch.float32, device=device)
+                        actor_loss = pi_loss - cfg.entropy_coef * entropy
 
-                if ret_hl_probs is not None:
-                    v_logits = model.value_head.value_logits(s_mb, z_mb, h_mb)
-                    with torch.amp.autocast(device_type=device.type, enabled=False):
-                        critic_loss = cfg.value_coef * (
-                            -(ret_hl_probs[g_idx] * F.log_softmax(v_logits.float(), dim=-1)).sum(dim=-1).mean()
-                        )
-                elif hasattr(model, "value_loss"):
-                    huber_beta = float(getattr(cfg, "critic_huber_beta", 1.0))
-                    ret_target = (ret_mb / hl_scale).clamp(-2.0, 2.0) if use_hl_scale else ret_mb
-                    critic_loss = cfg.value_coef * model.value_loss(s_mb, z_mb, h_mb, ret_target, huber_beta=huber_beta)
-                else:
-                    v_pred = model.value(s_mb, z_mb, h_mb)
-                    critic_loss = cfg.value_coef * F.mse_loss(v_pred, ret_mb)
+                    if ret_hl_probs is not None:
+                        v_logits = model.value_head.value_logits(s_mb, z_mb, h_mb)
+                        with torch.amp.autocast(device_type=device.type, enabled=False):
+                            critic_loss = cfg.value_coef * (
+                                -(ret_hl_probs[g_idx] * F.log_softmax(v_logits.float(), dim=-1)).sum(dim=-1).mean()
+                            )
+                    elif hasattr(model, "value_loss"):
+                        huber_beta = float(getattr(cfg, "critic_huber_beta", 1.0))
+                        ret_target = (ret_mb / hl_scale).clamp(-2.0, 2.0) if use_hl_scale else ret_mb
+                        critic_loss = cfg.value_coef * model.value_loss(s_mb, z_mb, h_mb, ret_target, huber_beta=huber_beta)
+                    else:
+                        v_pred = model.value(s_mb, z_mb, h_mb).float()
+                        critic_loss = cfg.value_coef * F.mse_loss(v_pred, ret_mb)
 
-                total_loss = actor_loss + critic_loss
+                    total_loss = actor_loss + critic_loss
                 actor_opt.zero_grad(set_to_none=True)
                 critic_opt.zero_grad(set_to_none=True)
                 # Strictly disjoint actor/critic parameters -> single backward is 100% identical
@@ -3703,8 +4038,10 @@ def _ppo_update_econ_fast(
     anchor: Optional[EconPolicyNet] = None,
     kl_coef: float = 0.0,
     unscaled_kl_ent: bool = True,
+    use_amp: bool = False,
+    clip_rho: float = 1.5,
 ) -> Dict[str, float]:
-    """Zero-sync fast SPO/PPO + HL-Gauss update for EconPolicyNet (7th Brain)."""
+    """Zero-sync fast SPO/PPO + HL-Gauss update for EconPolicyNet (7th Brain) with start_lp + rho_pg IS."""
     n = int(batch_np["hook_id"].shape[0])
     if n == 0:
         return {"actor_loss": 0.0, "critic_loss": 0.0, "entropy": 0.0, "approx_kl": 0.0, "kl_anchor": 0.0}
@@ -3712,11 +4049,13 @@ def _ppo_update_econ_fast(
     s_all = _to_dev(torch.from_numpy(batch_np["s"]), device)
     z_all = _to_dev(torch.from_numpy(batch_np["z"]), device)
     h_all = _to_dev(torch.from_numpy(batch_np["hook_id"]), device)
-    old_lp_all = _to_dev(torch.from_numpy(batch_np["old_lp"]), device)
+    behav_lp_all = _to_dev(torch.from_numpy(batch_np["old_lp"]), device)
     chosen_all = _to_dev(torch.from_numpy(batch_np["chosen"]), device)
     temp_col = _to_dev(torch.from_numpy(batch_np["temp"]), device).unsqueeze(-1)
     rewards_np = batch_np["rewards"]
+    clip_rho_v = float(clip_rho)
 
+    model.eval()
     with torch.no_grad():
         values_np = model.value(s_all, z_all, h_all).cpu().numpy()
 
@@ -3727,17 +4066,23 @@ def _ppo_update_econ_fast(
     ret_all = _to_dev(torch.from_numpy(ret_np), device)
 
     bucket_gpu: List[Tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]] = []
+    start_lp_all = torch.empty(n, dtype=torch.float32, device=device)
     use_anc = anchor is not None and float(kl_coef) > 0.0
-    for hook_id, _num_cands, idxs_np, b_arr, c_arr in batch_np["buckets"]:
-        idxs_t = _to_dev(torch.from_numpy(idxs_np), device)
-        b_t = _to_dev(torch.from_numpy(b_arr), device)
-        c_t = _to_dev(torch.from_numpy(c_arr), device)
-        anc_lp_t: Optional[torch.Tensor] = None
-        if use_anc and anchor is not None:
-            with torch.no_grad():
+    with torch.no_grad():
+        for hook_id, _num_cands, idxs_np, b_arr, c_arr in batch_np["buckets"]:
+            idxs_t = _to_dev(torch.from_numpy(idxs_np), device)
+            b_t = _to_dev(torch.from_numpy(b_arr), device)
+            c_t = _to_dev(torch.from_numpy(c_arr), device)
+            st_l = model.score_hook(hook_id, s_all[idxs_t], z_all[idxs_t], b_t, c_t).float()
+            st_behav_lp = F.log_softmax(st_l / temp_col[idxs_t], dim=-1)
+            start_lp_all[idxs_t] = st_behav_lp.gather(-1, chosen_all[idxs_t].unsqueeze(-1)).squeeze(-1)
+            anc_lp_t: Optional[torch.Tensor] = None
+            if use_anc and anchor is not None:
                 anc_l = anchor.score_hook(hook_id, s_all[idxs_t], z_all[idxs_t], b_t, c_t)
                 anc_lp_t = F.log_softmax(anc_l if unscaled_kl_ent else (anc_l / temp_col[idxs_t]), dim=-1)
-        bucket_gpu.append((hook_id, idxs_t, b_t, c_t, anc_lp_t))
+            bucket_gpu.append((hook_id, idxs_t, b_t, c_t, anc_lp_t))
+        rho_pg_all = torch.clamp(torch.exp(torch.clamp(start_lp_all - behav_lp_all, -10.0, 10.0)), max=clip_rho_v)
+    model.train()
 
     actor_params = list(model.actor_parameters())
     critic_params = list(model.critic_parameters())
@@ -3785,47 +4130,54 @@ def _ppo_update_econ_fast(
                 b_mb = b_t[sub_t]
                 c_mb = c_t[sub_t]
                 act_mb = chosen_all[g_idx]
-                old_lp_mb = old_lp_all[g_idx]
+                start_lp_mb = start_lp_all[g_idx]
+                rho_pg_mb = rho_pg_all[g_idx]
                 adv_mb = adv_all[g_idx]
                 ret_mb = ret_all[g_idx]
                 temp_mb = temp_col[g_idx]
 
-                logits = model.score_hook(hook_id, s_mb, z_mb, b_mb, c_mb)
-                behav_log_probs = F.log_softmax(logits / temp_mb, dim=-1)
-                new_lp = behav_log_probs.gather(-1, act_mb.unsqueeze(-1)).squeeze(-1)
-                reg_log_probs = F.log_softmax(logits, dim=-1) if unscaled_kl_ent else behav_log_probs
-                reg_probs = reg_log_probs.exp()
-                entropy = -(reg_probs * reg_log_probs).sum(dim=-1).mean()
+                amp_ctx_sp = (
+                    torch.amp.autocast("cuda", dtype=torch.bfloat16)
+                    if (use_amp and device.type == "cuda")
+                    else contextlib.nullcontext()
+                )
+                with amp_ctx_sp:
+                    logits = model.score_hook(hook_id, s_mb, z_mb, b_mb, c_mb).float()
+                    behav_log_probs = F.log_softmax(logits / temp_mb, dim=-1)
+                    new_lp = behav_log_probs.gather(-1, act_mb.unsqueeze(-1)).squeeze(-1)
+                    reg_log_probs = F.log_softmax(logits, dim=-1) if unscaled_kl_ent else behav_log_probs
+                    reg_probs = reg_log_probs.exp()
+                    entropy = -(reg_probs * reg_log_probs).sum(dim=-1).mean()
 
-                log_ratio = (new_lp - old_lp_mb).clamp(-10.0, 10.0)
-                ratio = log_ratio.exp()
-                if use_spo:
-                    spo_obj = ratio * adv_mb - (adv_mb.abs() / (2.0 * max(float(cfg.clip_eps), 1e-6))) * (ratio - 1.0).pow(2)
-                    policy_loss = -spo_obj.mean()
-                else:
-                    surr1 = ratio * adv_mb
-                    surr2 = ratio.clamp(1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv_mb
-                    policy_loss = -torch.min(surr1, surr2).mean()
+                    log_ratio = (new_lp - start_lp_mb).clamp(-4.0, 4.0)
+                    ratio = log_ratio.exp()
+                    if use_spo:
+                        spo_obj = ratio * adv_mb - (adv_mb.abs() / (2.0 * max(float(cfg.clip_eps), 1e-6))) * (ratio - 1.0).pow(2)
+                        policy_loss = -(rho_pg_mb * spo_obj).mean()
+                    else:
+                        surr1 = ratio * adv_mb
+                        surr2 = ratio.clamp(1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv_mb
+                        policy_loss = -(rho_pg_mb * torch.min(surr1, surr2)).mean()
 
-                if anc_lp_t is not None:
-                    kl_anchor = (reg_probs * (reg_log_probs - anc_lp_t[sub_t])).sum(dim=-1).mean()
-                    actor_loss = policy_loss - cfg.entropy_coef * entropy + kl_c * kl_anchor
-                else:
-                    kl_anchor = torch.zeros((), dtype=torch.float32, device=device)
-                    actor_loss = policy_loss - cfg.entropy_coef * entropy
+                    if anc_lp_t is not None:
+                        kl_anchor = (reg_probs * (reg_log_probs - anc_lp_t[sub_t])).sum(dim=-1).mean()
+                        actor_loss = policy_loss - cfg.entropy_coef * entropy + kl_c * kl_anchor
+                    else:
+                        kl_anchor = torch.zeros((), dtype=torch.float32, device=device)
+                        actor_loss = policy_loss - cfg.entropy_coef * entropy
 
-                if ret_hl_probs is not None:
-                    v_logits = model.value_head.forward_logits(s_mb, z_mb, h_mb)
-                    with torch.amp.autocast(device_type=device.type, enabled=False):
-                        critic_loss = cfg.value_coef * (
-                            -(ret_hl_probs[g_idx] * F.log_softmax(v_logits.float(), dim=-1)).sum(dim=-1).mean()
+                    if ret_hl_probs is not None:
+                        v_logits = model.value_head.forward_logits(s_mb, z_mb, h_mb)
+                        with torch.amp.autocast(device_type=device.type, enabled=False):
+                            critic_loss = cfg.value_coef * (
+                                -(ret_hl_probs[g_idx] * F.log_softmax(v_logits.float(), dim=-1)).sum(dim=-1).mean()
+                            )
+                    else:
+                        critic_loss = cfg.value_coef * model.value_head.loss(
+                            s_mb, z_mb, h_mb, ret_mb, use_hl_gauss=False
                         )
-                else:
-                    critic_loss = cfg.value_coef * model.value_head.loss(
-                        s_mb, z_mb, h_mb, ret_mb, use_hl_gauss=False
-                    )
 
-                total_loss = actor_loss + critic_loss
+                    total_loss = actor_loss + critic_loss
                 actor_opt.zero_grad(set_to_none=True)
                 critic_opt.zero_grad(set_to_none=True)
                 total_loss.backward()
@@ -4026,11 +4378,12 @@ class CoEvLearnerServer:
                 f"(type={adj_w.model_type}, params={adj_w.param_count()}, sha={self.v_true_adjudicator_sha256[:12]})"
             )
 
-        # Wave 9C/10A: Paired-Seed Save-Fork & Turn-0 Hard CRN GRPO
+        # Wave 9C/10A/11: Paired-Seed Prioritized Save-Fork (T60-T380 + T180->T450) & Turn-0 Hard CRN GRPO
         self.save_fork_prob = max(0.0, min(1.0, float(getattr(args, "save_fork_prob", 0.0))))
         self.save_pool_manifest = str(getattr(args, "save_pool_manifest", "") or "").strip()
         self.fork_k = max(2, int(getattr(args, "fork_k", 4)))
         self.fork_horizon_turns = max(10, int(getattr(args, "fork_horizon_turns", 80)))
+        self.fork_max_turns = max(100, int(getattr(args, "fork_max_turns", 450)))
         self.crn_hard_grpo_prob = max(0.0, min(1.0, float(getattr(args, "crn_hard_grpo_prob", 0.0))))
         default_fg_to = 240.0 if self.crn_hard_grpo_prob > 0.0 else 90.0
         self.fork_group_timeout_s = max(1.0, float(getattr(args, "fork_group_timeout_s", default_fg_to)))
@@ -4057,6 +4410,7 @@ class CoEvLearnerServer:
             self.crn_hard_rungs = [("HANDICAP_KING", 100), ("HANDICAP_EMPEROR", 100), ("HANDICAP_IMMORTAL", 100), ("HANDICAP_DEITY", 100)]
         self._save_pool: List[Dict[str, Any]] = []
         self._save_pool_by_id: Dict[str, Tuple[Path, str]] = {}
+        self._save_pool_stats: Dict[str, Dict[str, float]] = {}
         self._pending_fork_groups: Deque[Dict[str, Any]] = collections.deque()
         self._fork_group_buffer: Dict[str, Dict[str, Any]] = {}
         if self.save_pool_manifest:
@@ -4068,12 +4422,28 @@ class CoEvLearnerServer:
                 f"rungs={[f'{h[9:]}:{p}' for h, p in self.crn_hard_rungs]}"
             )
 
+        # Wave 11: In-Fleet Continuous Screening Eval (--screen-eval-every, default 0 = disabled)
+        self.victory_focus = bool(getattr(args, "victory_focus", False))
+        self.screen_eval_every = max(0, int(getattr(args, "screen_eval_every", 0)))
+        self._screen_eval_lock = threading.Lock()
+        self._screen_eval_queue: Deque[Dict[str, Any]] = collections.deque()
+        self._screen_eval_poll_ctr: int = 0
+        self._screen_eval_rounds_active: Dict[str, Dict[str, Any]] = {}
+        self._screen_eval_latest: Optional[Dict[str, Any]] = None
+        self._screen_eval_best_score: float = -1e9
+        self._screen_eval_best_version: int = -1
+        self._screen_eval_rounds: int = 0
+
         torch.manual_seed(int(args.seed))
 
         # AMP configuration per device (BF16 only; non-BF16 GPUs run FP32 to avoid unscaled FP16 underflow)
+        self.use_amp = bool(args.amp)
         self.use_amp_major = bool(args.amp) and (
             self.major_device.type == "cpu"
             or (self.major_device.type == "cuda" and torch.cuda.is_bf16_supported())
+        )
+        self.use_amp_minor = bool(args.amp) and (
+            self.minor_device.type == "cuda" and torch.cuda.is_bf16_supported()
         )
         self.amp_dtype_major = torch.bfloat16
 
@@ -4116,13 +4486,23 @@ class CoEvLearnerServer:
             init_beta=float(args.minor_init_beta),
             use_hl_gauss=self.use_hl_gauss,
         ).to(self.minor_device)
+        self.enable_strat_memory = bool(getattr(args, "enable_strat_memory", False))
+        self.enable_new_hooks = bool(getattr(args, "enable_new_hooks", False))
+        self._tact_d_strat = 32 if self.enable_strat_memory else 0
+        self._diplo_d_strat = 32 if self.enable_strat_memory else 0
+        self._tact_num_hooks = 5 if self.enable_new_hooks else 4
+        self._diplo_num_hooks = 4 if self.enable_new_hooks else 3
         self.tact_model = TacticalMicroNet(
+            num_hooks=self._tact_num_hooks,
             init_beta=float(args.tactical_init_beta),
             use_hl_gauss=self.use_hl_gauss,
+            d_strat=self._tact_d_strat,
         ).to(self.minor_device)
         self.diplo_model = DiploCollabNet(
+            num_hooks=self._diplo_num_hooks,
             init_beta=float(args.diplo_init_beta),
             use_hl_gauss=self.use_hl_gauss,
+            d_strat=self._diplo_d_strat,
         ).to(self.minor_device)
         self.civics_model = CivicsFaithNet(
             init_beta=float(getattr(args, "civics_init_beta", 0.5)),
@@ -4269,8 +4649,10 @@ class CoEvLearnerServer:
         self.diplo_anchor: Optional[DiploCollabNet] = None
         if self.enable_all5 and float(getattr(args, "diplo_kl_coef", 0.03)) > 0.0:
             self.diplo_anchor = DiploCollabNet(
+                num_hooks=self._diplo_num_hooks,
                 init_beta=float(args.diplo_init_beta),
                 use_hl_gauss=self.use_hl_gauss,
+                d_strat=self._diplo_d_strat,
             ).to(self.minor_device)
             self.diplo_anchor.load_state_dict(self.diplo_model.state_dict())
             self.diplo_anchor.eval()
@@ -4641,6 +5023,18 @@ class CoEvLearnerServer:
             resumed = self._restore_state()
         if not resumed:
             self._publish_role_weights("major", version=0)
+            if self.major_anchor is not None:
+                anc_pt = self.ckpt_dir / "major_anchor.pt"
+                if not anc_pt.exists():
+                    try:
+                        tmp_anc = anc_pt.with_suffix(f".pt.{os.getpid()}.tmp")
+                        torch.save(
+                            {"arch": self.arch, "model": _cpu_clone_state(self.major_anchor.state_dict())},
+                            tmp_anc,
+                        )
+                        os.replace(tmp_anc, anc_pt)
+                    except Exception as exc:
+                        _log(f"[major] warning: failed to save initial major_anchor.pt: {exc}")
             self._publish_role_weights("citystate", version=0)
             self._publish_role_weights("barbarian", version=0)
             if self.enable_all5:
@@ -4656,14 +5050,25 @@ class CoEvLearnerServer:
             if self.enable_econ and self.pools["econ"].get_latest_version() < 0:
                 self._publish_role_weights("econ", version=0)
 
-        # Optional torch.compile(mode="default", dynamic=True) for variable trajectory-packed minibatches
+        # Optional torch.compile: mode="reduce-overhead" (CUDA graphs on 2 static shapes (bs, 8)/(bs, 16)) on CUDA,
+        # mode="default" on non-CUDA, with graceful fallback to eager on any compile error.
         if self.torch_compile and hasattr(torch, "compile"):
+            compile_mode = "reduce-overhead" if self.major_device.type == "cuda" else "default"
+            compile_dynamic = self.major_device.type != "cuda"
             try:
-                self.major_model = torch.compile(self._major_raw_model, mode="default", dynamic=True)
-                _log(f"[major] enabled torch.compile(mode='default', dynamic=True) for arch={self.arch}")
+                self.major_model = torch.compile(
+                    self._major_raw_model,
+                    mode=compile_mode,
+                    dynamic=compile_dynamic,
+                )
+                _log(
+                    f"[major] enabled torch.compile(mode={compile_mode!r}, dynamic={compile_dynamic}) "
+                    f"for arch={self.arch}"
+                )
             except Exception as exc:
                 _log(f"[major] warning: torch.compile failed ({exc}); staying in eager mode")
                 self.major_model = self._major_raw_model
+                self.torch_compile = False
 
         # ---- 5. Lifecycle, ProcessPoolExecutor(spawn), Async Ckpt, HTTP & Learner Threads ----
         self._stop_event = threading.Event()
@@ -5163,6 +5568,8 @@ class CoEvLearnerServer:
                 cand_rel = mp.parent / snap_p
                 if cand_rel.exists():
                     snap_p = cand_rel.resolve()
+            if not snap_p.is_file() or snap_p.stat().st_size <= 0:
+                continue
             root_id = str(item.get("root_id") or item.get("id") or snap_p.stem or f"root_{idx}")
             save_turn = int(
                 item["save_turn"]
@@ -5195,14 +5602,166 @@ class CoEvLearnerServer:
                 "bucket": bucket_v,
                 "sha256": sha,
             }
-            for opt_k in ("handicap", "opponent_handicap", "handicap_pct", "opponent_handicap_pct", "players", "num_civs", "size", "speed", "nn_mask", "major_mask"):
+            for opt_k in (
+                "handicap",
+                "opponent_handicap",
+                "handicap_pct",
+                "opponent_handicap_pct",
+                "players",
+                "num_civs",
+                "size",
+                "speed",
+                "nn_mask",
+                "major_mask",
+                "horizon_turns",
+                "max_turns",
+                "true_victory_rollout",
+                "timeout",
+                "tier",
+                "priority_mult",
+                "weight",
+                "temp",
+            ):
                 if item.get(opt_k) is not None:
                     entry_dict[opt_k] = item[opt_k]
             loaded.append(entry_dict)
+            self._save_pool_stats.setdefault(
+                root_id,
+                {"visits": 0.0, "spread_ema": 0.25, "td_err_ema": 0.25, "wr_ema": 0.50},
+            )
 
         self._save_pool = loaded
         self._save_pool_by_id = by_id
-        _log(f"[save-fork] loaded {len(loaded)} root saves from {mp.name} (fork_k={self.fork_k}, prob={self.save_fork_prob:.2f}, horizon={self.fork_horizon_turns}t)")
+        _log(
+            f"[save-fork] loaded {len(loaded)} root saves from {mp.name} "
+            f"(fork_k={self.fork_k}, prob={self.save_fork_prob:.2f}, "
+            f"horizon={self.fork_horizon_turns}t, max_turns={self.fork_max_turns}t)"
+        )
+
+    def _root_priority_score_locked(self, root_entry: Dict[str, Any]) -> float:
+        """Compute prioritized sampling weight for a mid-game root snapshot (must hold `self._match_lock`)."""
+        root_id = str(root_entry["root_id"])
+        st = self._save_pool_stats.get(root_id)
+        if st is None:
+            visits = 0.0
+            spread_ema = 0.25
+            td_err_ema = 0.25
+            wr_ema = 0.50
+        else:
+            visits = max(0.0, float(st.get("visits", 0.0)))
+            spread_ema = max(0.0, float(st.get("spread_ema", 0.25)))
+            td_err_ema = max(0.0, float(st.get("td_err_ema", 0.25)))
+            wr_ema = max(0.0, min(1.0, float(st.get("wr_ema", 0.50))))
+
+        spread_term = min(spread_ema, 2.0)
+        td_term = min(td_err_ema, 2.0)
+        frontier_term = 4.0 * wr_ema * (1.0 - wr_ema)
+        ucb_term = 0.5 / math.sqrt(visits + 1.0)
+        base_score = 0.10 + 1.20 * spread_term + 0.80 * td_term + 0.60 * frontier_term + ucb_term
+
+        save_turn = int(root_entry.get("save_turn", 60) or 60)
+        is_tv = bool(root_entry.get("true_victory_rollout", False))
+        tier_str = str(root_entry.get("tier") or "").strip().lower()
+        if is_tv or tier_str == "true_victory":
+            tier_mult = 1.40
+        elif save_turn >= 260:
+            tier_mult = 1.25
+        elif save_turn >= 160:
+            tier_mult = 1.15
+        elif save_turn >= 100:
+            tier_mult = 1.05
+        else:
+            tier_mult = 1.00
+
+        bucket_v = str(root_entry.get("bucket") or "prewar").strip().lower()
+        bucket_mult = {
+            "crisis": 1.35,
+            "active_war": 1.20,
+            "endgame_race": 1.30,
+            "victory_race": 1.30,
+            "late_war": 1.25,
+            "prewar": 0.90,
+        }.get(bucket_v, 1.00)
+
+        custom_mult = float(root_entry.get("priority_mult") or root_entry.get("weight") or 1.0)
+        return max(1e-4, base_score * tier_mult * bucket_mult * max(0.05, custom_mult))
+
+    def _sample_prioritized_root_locked(self) -> Dict[str, Any]:
+        """Sample a root from `self._save_pool` proportional to `_root_priority_score_locked` (must hold `_match_lock`)."""
+        if len(self._save_pool) == 1:
+            return self._save_pool[0]
+        weights = [self._root_priority_score_locked(e) for e in self._save_pool]
+        total = sum(weights)
+        if total <= 0.0:
+            return self._match_rng.choice(self._save_pool)
+        r = self._match_rng.random() * total
+        acc = 0.0
+        for entry, wt in zip(self._save_pool, weights):
+            acc += wt
+            if r <= acc:
+                return entry
+        return self._save_pool[-1]
+
+    def _update_save_pool_root_stats(
+        self,
+        root_id: Optional[str],
+        *,
+        branch_spread: Optional[float] = None,
+        td_err: Optional[float] = None,
+        win_rate: Optional[float] = None,
+        inc_visits: float = 0.0,
+    ) -> None:
+        """Thread-safe EMA update of `self._save_pool_stats[root_id]`."""
+        if not root_id:
+            return
+        rid = str(root_id)
+        with self._match_lock:
+            rec = self._save_pool_stats.get(rid)
+            if rec is None:
+                rec = {"visits": 0.0, "spread_ema": 0.25, "td_err_ema": 0.25, "wr_ema": 0.50}
+                self._save_pool_stats[rid] = rec
+            prev_v = float(rec.get("visits", 0.0))
+            if inc_visits > 0.0:
+                rec["visits"] = prev_v + float(inc_visits)
+            alpha_ema = 0.50 if prev_v <= 0.0 else 0.25
+            if branch_spread is not None and math.isfinite(branch_spread):
+                rec["spread_ema"] = (1.0 - alpha_ema) * float(rec["spread_ema"]) + alpha_ema * max(0.0, float(branch_spread))
+            if td_err is not None and math.isfinite(td_err):
+                rec["td_err_ema"] = (1.0 - alpha_ema) * float(rec["td_err_ema"]) + alpha_ema * max(0.0, float(td_err))
+            if win_rate is not None and math.isfinite(win_rate):
+                wr_c = max(0.0, min(1.0, float(win_rate)))
+                rec["wr_ema"] = (1.0 - alpha_ema) * float(rec["wr_ema"]) + alpha_ema * wr_c
+
+    def _record_fork_group_stats(
+        self,
+        root_id: Optional[str],
+        games_list: Sequence[Any],
+        nn_wons: Optional[Sequence[Optional[bool]]] = None,
+    ) -> None:
+        """Extract CRN branch spread & win-rate from a completed/flushed fork group and update `_save_pool_stats`."""
+        if not root_id or not games_list:
+            return
+        branch_r: List[float] = []
+        for g in games_list:
+            trw = getattr(g, "terminal_r_win", None)
+            if trw is None:
+                trw = getattr(g, "r_win", None)
+            if trw is not None and len(trw) > 0:
+                branch_r.append(float(np.mean(trw)))
+        spread = float(np.std(np.asarray(branch_r, dtype=np.float64))) if len(branch_r) >= 2 else None
+        wr_vals = [1.0 if bool(w) else 0.0 for w in (nn_wons or ()) if w is not None]
+        if wr_vals:
+            wr_obs: Optional[float] = sum(wr_vals) / float(len(wr_vals))
+        elif branch_r:
+            wr_obs = sum(1.0 for r in branch_r if r > 0.0) / float(len(branch_r))
+        else:
+            wr_obs = None
+        self._update_save_pool_root_stats(
+            root_id,
+            branch_spread=spread,
+            win_rate=wr_obs,
+            inc_visits=1.0,
+        )
 
     def get_save_snap_bytes(self, root_id: str) -> Optional[Tuple[bytes, str]]:
         """Serve raw `.civ5snap` bytes for `GET /save_snap/<root_id>` so remote actor VMs cache snapshots once."""
@@ -5219,22 +5778,25 @@ class CoEvLearnerServer:
         return data, sha
 
     def _flush_timed_out_fork_groups_locked(self, now: float) -> int:
-        """Flush any partial fork groups older than `fork_group_timeout_s` (must hold `self._major_cond`)."""
+        """Flush any partial fork groups older than their per-group timeout (must hold `self._major_cond`)."""
         if not self._fork_group_buffer:
             return 0
         expired = [
             gid
             for gid, entry in self._fork_group_buffer.items()
-            if (now - float(entry.get("first_at", now))) >= self.fork_group_timeout_s
+            if (now - float(entry.get("first_at", now))) >= float(entry.get("timeout_s", self.fork_group_timeout_s))
         ]
         if not expired:
             return 0
         flushed_games = 0
+        stats_updates: List[Tuple[Optional[str], List[Any], List[Optional[bool]]]] = []
         for gid in expired:
             entry = self._fork_group_buffer.pop(gid, None)
             if not entry:
                 continue
             games_list = entry.get("games") or []
+            if entry.get("root_id") and len(games_list) >= 2:
+                stats_updates.append((entry.get("root_id"), list(games_list), list(entry.get("nn_wons") or ())))
             for g in games_list:
                 self._major_ring.append(g)
                 self._major_fresh_queue.append(g)
@@ -5242,6 +5804,8 @@ class CoEvLearnerServer:
         if flushed_games > 0:
             self._major_fresh = len(self._major_fresh_queue)
             self._major_cond.notify_all()
+        for rid_u, gl_u, nw_u in stats_updates:
+            self._record_fork_group_stats(rid_u, gl_u, nw_u)
         return flushed_games
 
     # -- Budget & Status ----------------------------------------------------
@@ -5333,6 +5897,13 @@ class CoEvLearnerServer:
             fh_throttled = self._fair_health_throttled
             eff_hard_prob = self.mix_probs[3]
         min_pin_wr, pin_games = self.pools["major"].get_min_pinned_wr(min_total_games=24, min_entry_games=8)
+        with self._screen_eval_lock:
+            scr_queued = len(self._screen_eval_queue)
+            scr_active = len(self._screen_eval_rounds_active)
+            scr_completed = int(self._screen_eval_rounds)
+            scr_best_score = round(self._screen_eval_best_score, 4) if self._screen_eval_best_version >= 0 else None
+            scr_best_ver = int(self._screen_eval_best_version)
+            scr_latest = dict(self._screen_eval_latest) if self._screen_eval_latest is not None else None
         with self._metrics_lock:
             rm = {k: dict(v) for k, v in self._role_metrics.items()}
 
@@ -5431,9 +6002,20 @@ class CoEvLearnerServer:
                 "prob": round(self.save_fork_prob, 4),
                 "fork_k": int(self.fork_k),
                 "horizon_turns": int(self.fork_horizon_turns),
+                "max_turns": int(self.fork_max_turns),
                 "save_pool_size": len(self._save_pool),
+                "prioritized_roots_tracked": len(self._save_pool_stats),
                 "pending_branches": len(self._pending_fork_groups),
                 "staged_groups": len(self._fork_group_buffer),
+            },
+            "screening_eval": {
+                "every": int(self.screen_eval_every),
+                "queued": scr_queued,
+                "active_rounds": scr_active,
+                "completed_rounds": scr_completed,
+                "best_score": scr_best_score,
+                "best_version": scr_best_ver,
+                "latest": scr_latest,
             },
             "roles": rm,
             "ema_tau": self.ema_tau,
@@ -5449,7 +6031,21 @@ class CoEvLearnerServer:
         snap_path = str(root_entry["snapshot_path"])
         snap_sha = str(root_entry.get("sha256") or "")
         save_turn = int(root_entry["save_turn"])
-        turns = min(280, save_turn + int(self.fork_horizon_turns))
+        is_tv_rollout = bool(root_entry.get("true_victory_rollout", False))
+        default_horizon = (
+            max(int(self.fork_horizon_turns), 270) if is_tv_rollout else int(self.fork_horizon_turns)
+        )
+        root_horizon = (
+            max(10, int(root_entry["horizon_turns"]))
+            if root_entry.get("horizon_turns") is not None
+            else default_horizon
+        )
+        root_max_turns = (
+            max(save_turn + 10, int(root_entry["max_turns"]))
+            if root_entry.get("max_turns") is not None
+            else int(self.fork_max_turns)
+        )
+        turns = min(root_max_turns, save_turn + root_horizon)
         map_script = str(root_entry.get("map_script") or self.maps[0])
         num_civs = int(root_entry.get("players") or root_entry.get("num_civs") or self.args.num_civs)
         size = str(root_entry.get("size") or self.args.size)
@@ -5479,9 +6075,22 @@ class CoEvLearnerServer:
         diplo_entry = self.pools["diplo"].get_latest() if self.enable_all5 else None
         civics_entry = self.pools["civics"].get_latest() if self.enable_civics else None
         econ_entry = self.pools["econ"].get_latest() if self.enable_econ else None
-        match_temp = min(float(self.args.actor_temp), 0.35)
+        if root_entry.get("temp") is not None:
+            match_temp = max(0.05, float(root_entry["temp"]))
+        else:
+            match_temp = min(float(self.args.actor_temp), 0.35)
+        spec_timeout: Optional[int] = None
+        if root_entry.get("timeout") is not None:
+            spec_timeout = max(60, int(root_entry["timeout"]))
+        elif turns >= 320 or is_tv_rollout:
+            spec_timeout = max(600, int(turns * 2))
 
         used_seeds: set = set()
+        group_z_seed = (
+            int(root_entry["z_seed"])
+            if root_entry.get("z_seed") is not None
+            else self._match_rng.randint(1, 2_000_000_000)
+        )
         specs: List[Dict[str, Any]] = []
         for b_idx in range(k_branches):
             seed_b = self._match_rng.randint(1, 2_000_000_000)
@@ -5499,8 +6108,10 @@ class CoEvLearnerServer:
                 "save_snap_url": f"/save_snap/{root_id}",
                 "save_snap_sha256": snap_sha,
                 "save_turn": save_turn,
+                "true_victory_rollout": is_tv_rollout,
                 "reseed": True,
                 "seed": seed_b,
+                "z_seed": group_z_seed,
                 "turns": turns,
                 "map": map_script,
                 "size": size,
@@ -5534,10 +6145,13 @@ class CoEvLearnerServer:
                 "freeze_cs_barb": bool(getattr(self.args, "freeze_cs_barb", False)),
                 "major_gamma": float(self.gamma_win),
                 "major_gamma_shape": float(self.gamma_shape),
+                "victory_focus": bool(self.victory_focus),
                 "minor_gamma": float(self.args.minor_gamma),
                 "compute_aux": bool(self.arch == "v3" and self.aux_coef > 0.0),
                 "done": False,
             }
+            if spec_timeout is not None:
+                spec_b["timeout"] = spec_timeout
             if econ_entry is not None:
                 spec_b["econ_id"] = econ_entry.policy_id
                 spec_b["econ_weights"] = f"/weights/econ/{econ_entry.policy_id}"
@@ -5586,6 +6200,7 @@ class CoEvLearnerServer:
                 "fork_k": k_branches,
                 "fork_branch_idx": b_idx,
                 "seed": shared_map_seed,
+                "z_seed": shared_map_seed,
                 "nn_seed": nn_seed_b,
                 "turns": turns,
                 "map": map_script,
@@ -5619,6 +6234,7 @@ class CoEvLearnerServer:
                 "freeze_cs_barb": bool(getattr(self.args, "freeze_cs_barb", False)),
                 "major_gamma": float(self.gamma_win),
                 "major_gamma_shape": float(self.gamma_shape),
+                "victory_focus": bool(self.victory_focus),
                 "minor_gamma": float(self.args.minor_gamma),
                 "compute_aux": bool(self.arch == "v3" and self.aux_coef > 0.0),
                 "done": False,
@@ -5634,12 +6250,215 @@ class CoEvLearnerServer:
             specs.append(spec_b)
         return specs
 
+    # -- Wave 11: In-Fleet Continuous Screening Eval (36g Greedy Mirror) ----
+    def _maybe_enqueue_screen_eval(self, major_entry: LeagueEntry, major_upd: int) -> int:
+        """Enqueue 36 deterministic greedy mirror specs (12 Fair / 12 King:100 / 12 Emp:100) if queue empty."""
+        if self.screen_eval_every <= 0 or major_upd <= 0 or (major_upd % self.screen_eval_every != 0):
+            return 0
+        with self._screen_eval_lock:
+            if self._screen_eval_queue:
+                return 0
+            round_id = f"scr_u{int(major_upd)}_v{int(major_entry.version)}_{uuid.uuid4().hex[:6]}"
+            cs_entry = self.pools["citystate"].get_latest()
+            barb_entry = self.pools["barbarian"].get_latest()
+            tact_entry = self.pools["tactical"].get_latest() if self.enable_all5 else None
+            diplo_entry = self.pools["diplo"].get_latest() if self.enable_all5 else None
+            civics_entry = self.pools["civics"].get_latest() if self.enable_civics else None
+            econ_entry = self.pools["econ"].get_latest() if self.enable_econ else None
+
+            num_civs = max(2, int(self.args.num_civs))
+            even_mask = sum(1 << p for p in range(0, num_civs, 2))
+            odd_mask = sum(1 << p for p in range(1, num_civs, 2))
+            screen_maps = ("Continents.lua", "Pangaea.lua", "Archipelago.lua")
+            map_seeds: List[Tuple[str, int]] = [
+                (screen_maps[0], 10101),
+                (screen_maps[0], 10102),
+                (screen_maps[1], 10201),
+                (screen_maps[1], 10202),
+                (screen_maps[2], 10301),
+                (screen_maps[2], 10302),
+            ]
+            suites: Tuple[Tuple[str, str, int], ...] = (
+                ("fair", "HANDICAP_PRINCE", 100),
+                ("king100", "HANDICAP_KING", 100),
+                ("emp100", "HANDICAP_EMPEROR", 100),
+            )
+            eval_turns = 200
+            specs: List[Dict[str, Any]] = []
+            for suite_name, hc, hc_pct in suites:
+                for m_script, base_seed in map_seeds:
+                    for side_lbl, mask_v in (("e", even_mask), ("o", odd_mask)):
+                        sp: Dict[str, Any] = {
+                            "match_id": f"{round_id}_{suite_name}_{Path(m_script).stem[:4].lower()}_s{base_seed}_{side_lbl}",
+                            "bucket": "eval_screen",
+                            "eval_only": True,
+                            "eval_round_id": round_id,
+                            "eval_suite": suite_name,
+                            "eval_upd": int(major_upd),
+                            "eval_policy_id": major_entry.policy_id,
+                            "eval_policy_version": int(major_entry.version),
+                            "seed": int(base_seed),
+                            "turns": eval_turns,
+                            "map": m_script,
+                            "size": str(self.args.size),
+                            "speed": str(self.args.speed),
+                            "handicap": hc,
+                            "handicap_pct": hc_pct,
+                            "num_civs": num_civs,
+                            "sharp_opp_z": False,
+                            "temp": 0.0,
+                            "minor_temp": 0.0,
+                            "major_policy": major_entry.to_spec_dict(mode="greedy", mask=mask_v),
+                            "major_opp_policy": None,
+                            "cs_policy": cs_entry.to_spec_dict(mode="greedy", mask=-1),
+                            "barb_policy": barb_entry.to_spec_dict(mode="greedy", mask=-1),
+                            "tact_policy": tact_entry.to_spec_dict(mode="greedy", mask=mask_v) if tact_entry is not None else None,
+                            "diplo_policy": diplo_entry.to_spec_dict(mode="greedy", mask=mask_v) if diplo_entry is not None else None,
+                            "civics_policy": civics_entry.to_spec_dict(mode="greedy", mask=mask_v) if civics_entry is not None else None,
+                            "econ_policy": (
+                                dict(
+                                    econ_entry.to_spec_dict(mode="greedy", mask=mask_v),
+                                    url=f"/weights/econ/{econ_entry.policy_id}",
+                                )
+                                if econ_entry is not None
+                                else None
+                            ),
+                            "tact_temp": 0.0,
+                            "diplo_temp": 0.0,
+                            "civics_temp": 0.0,
+                            "econ_temp": 0.0,
+                            "freeze_minors": True,
+                            "freeze_cs_barb": True,
+                            "compute_aux": False,
+                            "done": False,
+                        }
+                        if hc != "HANDICAP_PRINCE":
+                            sp["opponent_handicap"] = hc
+                            sp["opponent_handicap_pct"] = hc_pct
+                        if econ_entry is not None:
+                            sp["econ_id"] = econ_entry.policy_id
+                            sp["econ_weights"] = f"/weights/econ/{econ_entry.policy_id}"
+                        specs.append(sp)
+            for sp in specs:
+                self._screen_eval_queue.append(sp)
+            self._screen_eval_rounds_active[round_id] = {
+                "round_id": round_id,
+                "upd": int(major_upd),
+                "policy_id": major_entry.policy_id,
+                "policy_version": int(major_entry.version),
+                "expected_total": len(specs),
+                "created_at": time.time(),
+                "results": {"fair": [], "king100": [], "emp100": []},
+                "seen_match_ids": set(),
+            }
+            # Trim stale incomplete rounds if > 3 accumulate
+            while len(self._screen_eval_rounds_active) > 3:
+                oldest_k = min(
+                    self._screen_eval_rounds_active.keys(),
+                    key=lambda k: float(self._screen_eval_rounds_active[k].get("created_at", 0.0)),
+                )
+                self._screen_eval_rounds_active.pop(oldest_k, None)
+            _log(
+                f"[screen-eval] enqueued {len(specs)} greedy mirror specs "
+                f"(round={round_id}, policy={major_entry.policy_id}, upd={major_upd})"
+            )
+            return len(specs)
+
+    def _record_screen_eval_episode(self, ep: ParsedCoEvEpisode) -> Optional[Dict[str, Any]]:
+        """Aggregate an `eval_screen` episode without touching any training buffer/counter."""
+        round_id = getattr(ep, "eval_round_id", None)
+        suite = getattr(ep, "eval_suite", None)
+        if not round_id or suite not in ("fair", "king100", "emp100"):
+            return None
+        summary: Optional[Dict[str, Any]] = None
+        save_best_pid: Optional[str] = None
+        with self._screen_eval_lock:
+            r_st = self._screen_eval_rounds_active.get(str(round_id))
+            if r_st is None:
+                return None
+            seen_ids: set = r_st["seen_match_ids"]
+            if ep.match_id in seen_ids:
+                return None
+            seen_ids.add(ep.match_id)
+            if ep.nn_won is None:
+                r_st["failed"] = int(r_st.get("failed", 0)) + 1
+            else:
+                r_st["results"][str(suite)].append(1.0 if bool(ep.nn_won) else 0.0)
+            # Finalize if all expected episodes accounted for OR round expired (>600s)
+            n_done = sum(len(v) for v in r_st["results"].values())
+            n_seen = n_done + int(r_st.get("failed", 0))
+            expired = (time.time() - float(r_st["created_at"])) > 600.0
+            if n_seen < int(r_st["expected_total"]) and not expired:
+                return None
+
+            self._screen_eval_rounds_active.pop(str(round_id), None)
+            fair_res = r_st["results"]["fair"]
+            king_res = r_st["results"]["king100"]
+            emp_res = r_st["results"]["emp100"]
+            fair_wr = (sum(fair_res) / float(len(fair_res))) if fair_res else 0.0
+            king_wr = (sum(king_res) / float(len(king_res))) if king_res else 0.0
+            emp_wr = (sum(emp_res) / float(len(emp_res))) if emp_res else 0.0
+            mean_wr = (fair_wr + king_wr + emp_wr) / 3.0
+            composite = 0.25 * fair_wr + 0.35 * king_wr + 0.40 * emp_wr
+            is_best = composite > self._screen_eval_best_score
+            if is_best:
+                self._screen_eval_best_score = composite
+                self._screen_eval_best_version = int(r_st["policy_version"])
+                save_best_pid = str(r_st["policy_id"])
+            summary = {
+                "round_id": str(round_id),
+                "timestamp": time.time(),
+                "upd": int(r_st["upd"]),
+                "policy_id": str(r_st["policy_id"]),
+                "policy_version": int(r_st["policy_version"]),
+                "games": int(n_done),
+                "fair_n": len(fair_res),
+                "fair_wr": round(fair_wr, 4),
+                "king100_n": len(king_res),
+                "king100_wr": round(king_wr, 4),
+                "emp100_n": len(emp_res),
+                "emp100_wr": round(emp_wr, 4),
+                "mean_wr": round(mean_wr, 4),
+                "composite_score": round(composite, 4),
+                "is_best": bool(is_best),
+                "best_score": round(self._screen_eval_best_score, 4),
+                "best_version": int(self._screen_eval_best_version),
+                "elapsed_s": round(time.time() - float(r_st["created_at"]), 1),
+            }
+            self._screen_eval_latest = summary
+            self._screen_eval_rounds += 1
+
+        if save_best_pid is not None:
+            pol_res = self.pools["major"].get_bytes(save_best_pid)
+            if pol_res is not None:
+                _atomic_write_bytes(self.work_dir / "policy_major_best_screen.cvnn", pol_res[1])
+        if summary is not None:
+            jsonl_path = self.work_dir / "screening_eval.jsonl"
+            with open(jsonl_path, "a", encoding="utf-8") as jf:
+                jf.write(json.dumps(summary) + "\n")
+                jf.flush()
+            best_tag = " *NEW BEST -> policy_major_best_screen.cvnn*" if summary["is_best"] else ""
+            _log(
+                f"[screen-eval] DONE {summary['policy_id']} (upd={summary['upd']}, {summary['games']}g): "
+                f"Fair={summary['fair_wr']*100:.1f}%, King100={summary['king100_wr']*100:.1f}%, "
+                f"Emp100={summary['emp100_wr']*100:.1f}%, comp={summary['composite_score']:.4f}{best_tag}"
+            )
+        return summary
+
     def sample_match_spec(self) -> Dict[str, Any]:
         p_latest, p_hist, p_base, p_hard, p_boss = self.mix_probs
         turns = self.current_turns()
         num_civs = int(self.args.num_civs)
 
         with self._match_lock:
+            # Wave 11: Dispense 1 in-fleet screening eval spec per 6 polls while queue is non-empty
+            with self._screen_eval_lock:
+                if self._screen_eval_queue:
+                    self._screen_eval_poll_ctr += 1
+                    if self._screen_eval_poll_ctr % 6 == 0:
+                        spec_ev = self._screen_eval_queue.popleft()
+                        self._match_counts["eval_screen"] = self._match_counts.get("eval_screen", 0) + 1
+                        return spec_ev
             # Wave 9C/10A: Dispense queued CRN group branches first so all K branches share one map/root & policy!
             if self._pending_fork_groups:
                 spec_fg = self._pending_fork_groups.popleft()
@@ -5662,7 +6481,7 @@ class CoEvLearnerServer:
                     else (p_sf / max(float(self.fork_k) * (1.0 - p_sf) + p_sf, 1e-9))
                 )
                 if self._match_rng.random() < q_trig:
-                    root_entry = self._match_rng.choice(self._save_pool)
+                    root_entry = self._sample_prioritized_root_locked()
                     group_specs = self._build_fork_group_specs_locked(root_entry)
                     for extra_spec in group_specs[1:]:
                         self._pending_fork_groups.append(extra_spec)
@@ -5799,6 +6618,9 @@ class CoEvLearnerServer:
 
             seed = self._match_rng.randint(1, 2_000_000_000)
 
+        # Fix historical_mix PFSP specialist rigging: whenever an NN opponent (`major_opp_entry`)
+        # is active, give BOTH sides identical specialists (mask=-1) so historical NN matches are fair!
+        specialist_mask = -1 if (major_opp_entry is not None and not major_opp_entry.is_baseline) else major_mask
         spec_out: Dict[str, Any] = {
             "match_id": uuid.uuid4().hex[:16],
             "bucket": bucket,
@@ -5817,12 +6639,12 @@ class CoEvLearnerServer:
             "major_opp_policy": major_opp_entry.to_spec_dict(mode="sample", mask=-1) if major_opp_entry is not None else None,
             "cs_policy": cs_entry.to_spec_dict(mode="sample", mask=-1),
             "barb_policy": barb_entry.to_spec_dict(mode="sample", mask=-1),
-            "tact_policy": tact_entry.to_spec_dict(mode="sample", mask=major_mask) if tact_entry is not None else None,
-            "diplo_policy": diplo_entry.to_spec_dict(mode="sample", mask=major_mask) if diplo_entry is not None else None,
-            "civics_policy": civics_entry.to_spec_dict(mode="sample", mask=major_mask) if civics_entry is not None else None,
+            "tact_policy": tact_entry.to_spec_dict(mode="sample", mask=specialist_mask) if tact_entry is not None else None,
+            "diplo_policy": diplo_entry.to_spec_dict(mode="sample", mask=specialist_mask) if diplo_entry is not None else None,
+            "civics_policy": civics_entry.to_spec_dict(mode="sample", mask=specialist_mask) if civics_entry is not None else None,
             "econ_policy": (
                 dict(
-                    econ_entry.to_spec_dict(mode="sample", mask=major_mask),
+                    econ_entry.to_spec_dict(mode="sample", mask=specialist_mask),
                     url=f"/weights/econ/{econ_entry.policy_id}",
                 )
                 if econ_entry is not None
@@ -5836,6 +6658,7 @@ class CoEvLearnerServer:
             "freeze_cs_barb": bool(getattr(self.args, "freeze_cs_barb", False)),
             "major_gamma": float(self.gamma_win),
             "major_gamma_shape": float(self.gamma_shape),
+            "victory_focus": bool(self.victory_focus),
             "minor_gamma": float(self.args.minor_gamma),
             "compute_aux": bool(self.arch == "v3" and self.aux_coef > 0.0),
             "done": False,
@@ -5863,6 +6686,11 @@ class CoEvLearnerServer:
                 "sha256": self.v_true_adjudicator_sha256,
             }
         return spec_out
+
+    def sample_match_spec_batch(self, n: int = 16) -> List[Dict[str, Any]]:
+        """Sample up to `n` match specs for batch leasing (`GET /match_spec_batch`)."""
+        count = max(1, min(64, int(n)))
+        return [self.sample_match_spec() for _ in range(count)]
 
     # -- Episode Ingestion + Fast HTTP Backpressure + PPO Policy-Lag --------
     def check_accept_backpressure(self) -> Tuple[bool, Dict[str, Any]]:
@@ -5978,6 +6806,7 @@ class CoEvLearnerServer:
                 "status": int(HTTPStatus.BAD_REQUEST),
             }
 
+        is_eval_only = bool(getattr(ep, "eval_only", False) or ep.bucket == "eval_screen")
         with self._global_lock:
             if self.is_budget_exhausted():
                 return False, {
@@ -5985,8 +6814,9 @@ class CoEvLearnerServer:
                     "reason": self.done_reason(),
                     "status": int(HTTPStatus.GONE),
                 }
-            self._games_accepted += 1
-            self._parsed_fast_received += 1
+            if not is_eval_only:
+                self._games_accepted += 1
+                self._parsed_fast_received += 1
 
         self._on_episode_parsed(ep)
         return True, {
@@ -6099,6 +6929,10 @@ class CoEvLearnerServer:
         self._on_episode_parsed(ep)
 
     def _on_episode_parsed(self, ep: ParsedCoEvEpisode) -> None:
+        if getattr(ep, "eval_only", False) or ep.bucket == "eval_screen":
+            self._record_screen_eval_episode(ep)
+            return
+
         with self._global_lock:
             self._games_received += 1
             self._arrival_times.append(ep.received_at)
@@ -6146,7 +6980,26 @@ class CoEvLearnerServer:
             shed_major = False
             fg_id = getattr(ep.major_game, "fork_group_id", None) or getattr(ep, "fork_group_id", None)
             fg_k = int(getattr(ep.major_game, "fork_k", 0) or getattr(ep, "fork_k", 0) or self.fork_k)
+            ep_root_id = getattr(ep.major_game, "root_id", None) or getattr(ep, "root_id", None)
+            ep_save_turn = int(getattr(ep.major_game, "save_turn", 0) or getattr(ep, "save_turn", 0) or 0)
+            ep_tv_rollout = bool(
+                getattr(ep.major_game, "true_victory_rollout", False)
+                or getattr(ep, "true_victory_rollout", False)
+            )
+            ep_spec_turns = int(
+                getattr(ep.major_game, "spec_turns", 0)
+                or getattr(ep, "spec_turns", 0)
+                or getattr(ep.major_game, "max_turn", 0)
+                or 0
+            )
+            ep.major_game.root_id = ep_root_id
+            ep.major_game.save_turn = ep_save_turn
+            ep.major_game.true_victory_rollout = ep_tv_rollout
+            ep.major_game.spec_turns = ep_spec_turns
+            is_long_fg = (ep_spec_turns >= 320) or (int(getattr(ep.major_game, "max_turn", 0) or 0) >= 320) or ep_tv_rollout
+            fg_timeout_s = max(float(self.fork_group_timeout_s), 480.0) if is_long_fg else float(self.fork_group_timeout_s)
             now_fg = time.time()
+            completed_fg_stats: Optional[Tuple[Optional[str], List[Any], List[Optional[bool]]]] = None
             with self._major_cond:
                 if ep.major_policy_version >= 0 and lag_m <= self.max_policy_lag:
                     if fg_id:
@@ -6156,11 +7009,26 @@ class CoEvLearnerServer:
                         ep.major_game.fork_k = target_k
                         st = self._fork_group_buffer.get(gid_s)
                         if st is None:
-                            st = {"games": [], "fork_k": target_k, "first_at": now_fg}
+                            st = {
+                                "games": [],
+                                "nn_wons": [],
+                                "fork_k": target_k,
+                                "first_at": now_fg,
+                                "timeout_s": fg_timeout_s,
+                                "root_id": ep_root_id,
+                            }
                             self._fork_group_buffer[gid_s] = st
+                        else:
+                            st["timeout_s"] = max(float(st.get("timeout_s", self.fork_group_timeout_s)), fg_timeout_s)
+                            if not st.get("root_id") and ep_root_id:
+                                st["root_id"] = ep_root_id
                         st["games"].append(ep.major_game)
+                        st["nn_wons"].append(ep.nn_won)
                         if len(st["games"]) >= int(st["fork_k"]):
-                            ready_games = self._fork_group_buffer.pop(gid_s)["games"]
+                            popped = self._fork_group_buffer.pop(gid_s)
+                            ready_games = popped["games"]
+                            if popped.get("root_id"):
+                                completed_fg_stats = (popped.get("root_id"), list(ready_games), list(popped.get("nn_wons") or ()))
                             if len(self._major_fresh_queue) >= major_fresh_cap + target_k:
                                 shed_major = True
                             else:
@@ -6179,6 +7047,8 @@ class CoEvLearnerServer:
                 else:
                     self._major_dropped_lag += 1
                 self._flush_timed_out_fork_groups_locked(now_fg)
+            if completed_fg_stats is not None:
+                self._record_fork_group_stats(*completed_fg_stats)
             if shed_major:
                 with self._global_lock:
                     self._dropped_backpressure += 1
@@ -6402,7 +7272,8 @@ class CoEvLearnerServer:
                     hard_units.append(unit)
                 else:
                     visited_gi.add(gi)
-                    if getattr(games[gi], "bucket", "latest_coev") == "hard_scenario":
+                    g_bkt = getattr(games[gi], "match_type", None) or getattr(games[gi], "bucket", "latest_coev")
+                    if g_bkt in ("hard_scenario", "boss_raid"):
                         hard_units.append([gi])
                     else:
                         other_units.append([gi])
@@ -6494,8 +7365,7 @@ class CoEvLearnerServer:
             [
                 np.full(
                     sl.shape[0],
-                    (getattr(games[gi], "match_type", None) or getattr(games[gi], "bucket", "latest_coev"))
-                    in ("hard_scenario", "boss_raid"),
+                    _is_game_asymmetric(games[gi]),
                     dtype=bool,
                 )
                 for gi, sl in kept_slices
@@ -6503,7 +7373,9 @@ class CoEvLearnerServer:
         ) if kept_slices else np.zeros(0, dtype=bool)
         is_save_fork_np = (bucket_id_np == _BUCKET_TO_ID["save_fork_grpo"]) if n_kept > 0 else np.zeros(0, dtype=bool)
         fg_id_to_idx: Dict[str, int] = {}
+        fg_is_true_victory: Dict[int, bool] = {}
         game_fg_idx: List[int] = []
+        game_root_ids: List[Optional[str]] = [getattr(g, "root_id", None) for g in games]
         game_max_turn_np = np.array([int(getattr(g, "max_turn", 0) or 0) for g in games], dtype=np.int64)
         for g in games:
             gid_g = getattr(g, "fork_group_id", None)
@@ -6511,9 +7383,13 @@ class CoEvLearnerServer:
                 gid_s = str(gid_g)
                 if gid_s not in fg_id_to_idx:
                     fg_id_to_idx[gid_s] = len(fg_id_to_idx)
-                game_fg_idx.append(fg_id_to_idx[gid_s])
+                fgi = fg_id_to_idx[gid_s]
+                game_fg_idx.append(fgi)
+                if bool(getattr(g, "true_victory_rollout", False)) or bool(getattr(g, "true_victory", False)):
+                    fg_is_true_victory[fgi] = True
             else:
                 game_fg_idx.append(-1)
+        num_cands_np = mask_np.sum(axis=-1).astype(np.int32, copy=False) if n_kept > 0 else np.zeros(0, dtype=np.int32)
         fork_group_idx_np = np.concatenate(
             [
                 np.full(sl.shape[0], game_fg_idx[gi], dtype=np.int64)
@@ -6644,6 +7520,9 @@ class CoEvLearnerServer:
             "is_save_fork": _to_dev_pinned(torch.from_numpy(is_save_fork_np), dev),
             "is_save_fork_np": is_save_fork_np,
             "fork_group_idx_np": fork_group_idx_np,
+            "fg_is_true_victory": fg_is_true_victory,
+            "game_root_ids": game_root_ids,
+            "num_cands_np": num_cands_np,
             "game_idx_np": game_idx_np,
             "pid_np": pid_np,
             "game_max_turn_np": game_max_turn_np,
@@ -6756,6 +7635,8 @@ class CoEvLearnerServer:
         old_v_win_risk: Optional[torch.Tensor] = torch.empty(n, dtype=torch.float32, device=dev) if need_cvar else None
         old_v_shape = torch.empty(n, dtype=torch.float32, device=dev)
         start_lp = torch.empty(n, dtype=torch.float32, device=dev)
+        old_ent_norm = torch.empty(n, dtype=torch.float32, device=dev)
+        k_valid_all = torch.empty(n, dtype=torch.int64, device=dev)
         k_max = int(data["base_scores"].shape[1])
         need_anc_fixed = bool(self.major_anchor is not None and kl_fixed_coef > 0.0)
         need_anc_ema = bool(self.major_ema_anchor is not None and kl_ema_coef > 0.0)
@@ -6878,14 +7759,16 @@ class CoEvLearnerServer:
                 en = min(st + eval_bs, n)
                 eval_kw: Dict[str, Any] = {"sparse_hooks": True}
                 anc_kw: Dict[str, Any] = {"sparse_hooks": True}
+                eval_use_eager = bool(self.torch_compile and dev.type == "cuda")
+                eval_model = raw_major if eval_use_eager else self.major_model
                 if use_v3_scen:
                     chunk_dispatch = (
                         build_hook_dispatch(hook_np[st:en], raw_major.num_hooks, device=dev)
-                        if (not self.torch_compile or not offload_anchors)
+                        if (eval_use_eager or not self.torch_compile or not offload_anchors)
                         else None
                     )
                     eval_kw["scenario_ctx"] = data["scenario_ctx"][st:en]
-                    if not self.torch_compile and chunk_dispatch is not None:
+                    if (eval_use_eager or not self.torch_compile) and chunk_dispatch is not None:
                         eval_kw["hook_dispatch"] = chunk_dispatch
                     if chunk_dispatch is not None:
                         anc_kw["hook_dispatch"] = chunk_dispatch
@@ -6900,12 +7783,26 @@ class CoEvLearnerServer:
                     else contextlib.nullcontext()
                 )
                 with amp_ctx_eval:
-                    eval_out = self.major_model(
-                        data["hook_id"][st:en], data["civ_id"][st:en], data["z"][st:en],
-                        m_eval[st:en], data["s"][st:en], data["base_scores"][st:en],
-                        data["cands"][st:en], mask_sl,
-                        **eval_kw,
-                    )
+                    try:
+                        eval_out = eval_model(
+                            data["hook_id"][st:en], data["civ_id"][st:en], data["z"][st:en],
+                            m_eval[st:en], data["s"][st:en], data["base_scores"][st:en],
+                            data["cands"][st:en], mask_sl,
+                            **eval_kw,
+                        )
+                    except Exception as exc:
+                        if eval_model is not raw_major:
+                            _log(f"[major] warning: torch.compile eval failed ({type(exc).__name__}: {exc}); falling back to eager")
+                            self.major_model = raw_major
+                            self.torch_compile = False
+                            eval_out = raw_major(
+                                data["hook_id"][st:en], data["civ_id"][st:en], data["z"][st:en],
+                                m_eval[st:en], data["s"][st:en], data["base_scores"][st:en],
+                                data["cands"][st:en], mask_sl,
+                                **eval_kw,
+                            )
+                        else:
+                            raise
                     if need_cvar:
                         logits, vw, vs, vw_l_eval, _ = eval_out
                     else:
@@ -6932,8 +7829,14 @@ class CoEvLearnerServer:
                         else None
                     )
                 with torch.amp.autocast(device_type=dev.type, enabled=False):
-                    lp, _, _ = masked_log_probs_and_entropy(logits.float() / temp_sl.float(), mask_sl)
+                    logits_f = logits.float()
+                    lp, _, _ = masked_log_probs_and_entropy(logits_f / temp_sl.float(), mask_sl)
                     start_lp[st:en] = lp.gather(1, data["chosen_idx"][st:en].unsqueeze(1)).squeeze(1)
+                    # Wave 11: Unbiased state-only decision-importance features from unscaled T=1.0 pi_old logits
+                    _, _, ent_old_raw = masked_log_probs_and_entropy(logits_f, mask_sl)
+                    kv_sl = mask_sl.sum(dim=-1)
+                    k_valid_all[st:en] = kv_sl
+                    old_ent_norm[st:en] = (ent_old_raw / torch.log(kv_sl.float().clamp(min=2.0))).detach()
                     vw_f = vw.float()
                     old_v_win[st:en] = vw_f
                     old_v_shape[st:en] = vs.float()
@@ -6986,9 +7889,31 @@ class CoEvLearnerServer:
                 clip_rho=clip_rho, return_rho_pg=True,
             )
 
-            # Wave 9C Paired-Seed Save-Fork GRPO: zero-variance CRN advantage blend on complete (>=2 branch) fork groups
+            # Wave 11: Update per-root critic |TD-error| EMA in `_save_pool_stats` for prioritized root sampling
+            game_root_ids_list: List[Optional[str]] = data.get("game_root_ids") or []
+            if any(game_root_ids_list):
+                g_idx_arr = data["game_idx_np"]
+                act_arr = ~data["anchor_only_np"]
+                td_abs_by_root: Dict[str, List[float]] = {}
+                for gi, rid in enumerate(game_root_ids_list):
+                    if not rid:
+                        continue
+                    gm = (g_idx_arr == gi) & act_arr
+                    if np.any(gm):
+                        td_abs_by_root.setdefault(str(rid), []).append(float(np.mean(np.abs(td_vw_np[gm]))))
+                for rid, vals_td in td_abs_by_root.items():
+                    self._update_save_pool_root_stats(rid, td_err=float(np.mean(vals_td)))
+
+            # Wave 9C/11 Paired-Seed Save-Fork GRPO: zero-variance CRN advantage blend on complete (>=2 branch) fork groups
+            # (skips low-std std_r < 0.02 groups; uses grpo_weight=0.80 on true-victory fork groups)
             fork_group_idx_np = data.get("fork_group_idx_np")
             if fork_group_idx_np is not None and np.any(fork_group_idx_np >= 0):
+                fg_tv_map = data.get("fg_is_true_victory") or {}
+                fg_weights_map: Optional[Dict[int, float]] = (
+                    {int(fg_i): 0.80 for fg_i, is_tv in fg_tv_map.items() if is_tv}
+                    if fg_tv_map
+                    else None
+                )
                 adv_w_np, _n_grpo_groups = apply_save_fork_grpo_blend(
                     adv_w_np=adv_w_np,
                     game_idx_np=data["game_idx_np"],
@@ -7000,6 +7925,9 @@ class CoEvLearnerServer:
                     gamma_win=self.gamma_win,
                     grpo_weight=0.70,
                     anchor_only_np=data["anchor_only_np"],
+                    min_std=0.02,
+                    skip_low_std=True,
+                    group_grpo_weights=fg_weights_map,
                 )
 
             # Single stacked H2D transfer for all 6 V-trace/UPGO/rho_pg arrays
@@ -7090,9 +8018,14 @@ class CoEvLearnerServer:
             adv_norm[active_idx] = adv_norm_act
             upgo_adv_pos[active_idx] = upgo_adv_pos_act
 
-            # Wave 8/9 Explicit Target-Budget Hook Weights + hard/boss minimum pi_loss weight floor
+            # Wave 8/9/11 Explicit Target-Budget Hook Weights + hard/boss floor + state-only decision-importance weighting
             w_pi_all, w_v_all = _compute_target_budget_hook_weights(
-                data["hook_id"], data["anchor_only"], num_hooks=raw_major.num_hooks, is_asym=is_asym_t,
+                data["hook_id"],
+                data["anchor_only"],
+                num_hooks=raw_major.num_hooks,
+                is_asym=is_asym_t,
+                old_ent_norm=old_ent_norm,
+                k_valid=k_valid_all,
             )
             # Skip kl_ema penalty on --reset-hooks indices for the first 15 updates
             reset_hook_mask_t: Optional[torch.Tensor] = None
@@ -7123,17 +8056,18 @@ class CoEvLearnerServer:
 
         ep_kl_fixed, ep_kl_ema, ep_clip, ep_aux, n_batches = 0.0, 0.0, 0.0, 0.0, 0
         early_stop = False
-        sync_interval = 8
         max_beta_val = float(getattr(self.args, "max_beta", 3.0))
         max_gn = float(self.args.max_grad_norm)
         max_cgn = float(self.args.max_critic_grad_norm)
         num_epochs = max(1, int(self.args.epochs))
         need_hd = bool(use_v3_scen and not self.torch_compile)
+        pad_mb = bool(self.torch_compile)
+        num_cands_np_all: Optional[np.ndarray] = data.get("num_cands_np")
         all_major_params = self.major_actor_params + self.major_critic_params
         major_opts = (self.major_actor_optimizer, self.major_critic_optimizer)
 
-        # Wave 7: Pre-pack ALL epochs' PlanMemoryGroups, GPU idx slices & hook_dispatches ONCE
-        # before entering the GPU training loop (zero CPU NumPy/argsort/H2D stalls between minibatches!)
+        # Wave 7/11: Pre-pack ALL epochs' PlanMemoryGroups, GPU idx slices & hook_dispatches ONCE
+        # before entering the GPU training loop (fixed-shape padded microbatches + k_eff in {8, 16} when compiled!)
         epoch_minibatch_plans = [
             _pack_epoch_minibatches(
                 traj_groups,
@@ -7143,6 +8077,9 @@ class CoEvLearnerServer:
                 bs,
                 dev,
                 need_hook_dispatch=need_hd,
+                pad_to_bs=pad_mb,
+                num_cands_np=num_cands_np_all,
+                return_pad_meta=True,
             )
             for _ in range(num_epochs)
         ]
@@ -7154,7 +8091,7 @@ class CoEvLearnerServer:
             raw_major.train()
 
             # Epoch-level snapshot guarantees zero model or AdamW moment corruption if NaN ever occurs,
-            # without per-8-MB .clone() overhead. Telemetry & non-finite check still sync every sync_interval=8 mbs.
+            # without per-MB .clone() overhead. Sync telemetry & non-finite check once per epoch.
             ep_snap_buf = _snapshot_model_and_optimizers(all_major_params, major_opts, buf=ep_snap_buf)
             ep_n_batches_start = n_batches
             ep_akl_t = torch.zeros((), dtype=torch.float32, device=dev)
@@ -7166,8 +8103,9 @@ class CoEvLearnerServer:
             ep_rolled_back = False
             ep_nb = 0
             num_mb = len(minibatches)
+            sync_interval = max(1, num_mb)
 
-            for mb_i, (idx, mb_plan_group, mb_hook_dispatch) in enumerate(minibatches):
+            for mb_i, (idx, mb_plan_group, mb_hook_dispatch, valid_mb, k_eff) in enumerate(minibatches):
 
                 self.major_actor_optimizer.zero_grad(set_to_none=True)
                 self.major_critic_optimizer.zero_grad(set_to_none=True)
@@ -7182,15 +8120,19 @@ class CoEvLearnerServer:
                     civ_mb = data["civ_id"][idx]
                     mb_hooks = data["hook_id"][idx]
                     w_pi_mb = w_pi_all[idx]
-                    w_pi_sum = w_pi_mb.sum()
-                    w_pi_norm = torch.where(
-                        w_pi_sum > 1e-8, w_pi_mb / w_pi_sum.clamp(min=1e-8), torch.zeros_like(w_pi_mb)
-                    )
                     w_v_mb = w_v_all[idx]
-                    w_v_sum = w_v_mb.sum()
-                    w_v_norm = torch.where(
-                        w_v_sum > 1e-8, w_v_mb / w_v_sum.clamp(min=1e-8), torch.zeros_like(w_v_mb)
-                    )
+                    w_aux_mb = data["w_aux"][idx]
+                    act_mb_f = active_mask[idx].float()
+                    if valid_mb is not None:
+                        w_pi_mb = w_pi_mb * valid_mb
+                        w_v_mb = w_v_mb * valid_mb
+                        w_aux_mb = w_aux_mb * valid_mb
+                        act_mb_f = act_mb_f * valid_mb
+                    # Divide by active valid row count (NOT w_pi_mb.sum()) so per-bucket scale_h/scale_f
+                    # boosts are preserved across all-Hard and all-Fair trajectory-packed minibatches!
+                    act_mb_den = act_mb_f.sum().clamp(min=1.0)
+                    w_pi_norm = w_pi_mb / act_mb_den
+                    w_v_norm = w_v_mb / act_mb_den
 
                     with torch.amp.autocast(device_type=dev.type, enabled=False):
                         m_mb = raw_major.unroll_plan_memory(
@@ -7205,14 +8147,48 @@ class CoEvLearnerServer:
                             fwd_kw["hook_dispatch"] = mb_hook_dispatch
                     if need_fwd_aux:
                         fwd_kw["return_aux"] = True
+                    base_mb = data["base_scores"][idx, :k_eff] if k_eff < k_max else data["base_scores"][idx]
+                    cands_mb = data["cands"][idx, :k_eff] if k_eff < k_max else data["cands"][idx]
+                    mask_mb = data["cand_mask"][idx, :k_eff] if k_eff < k_max else data["cand_mask"][idx]
+                    use_compiled_step = bool(
+                        self.torch_compile
+                        and self.major_model is not raw_major
+                        and (dev.type != "cuda" or int(idx.shape[0]) == bs)
+                    )
+                    step_model = self.major_model if use_compiled_step else raw_major
+                    if (
+                        use_compiled_step
+                        and dev.type == "cuda"
+                        and hasattr(torch, "compiler")
+                        and hasattr(torch.compiler, "cudagraph_mark_step_begin")
+                    ):
+                        torch.compiler.cudagraph_mark_step_begin()
                     if raw_major.use_hl_gauss:
-                        fwd_out = self.major_model(
-                            mb_hooks, civ_mb, z_mb,
-                            m_mb, s_mb, data["base_scores"][idx],
-                            data["cands"][idx], data["cand_mask"][idx],
-                            return_value_logits=True,
-                            **fwd_kw,
-                        )
+                        hl_fwd_kw = dict(fwd_kw)
+                        if use_v3_scen:
+                            hl_fwd_kw["compute_expectation"] = False
+                        try:
+                            fwd_out = step_model(
+                                mb_hooks, civ_mb, z_mb,
+                                m_mb, s_mb, base_mb,
+                                cands_mb, mask_mb,
+                                return_value_logits=True,
+                                **hl_fwd_kw,
+                            )
+                        except Exception as exc:
+                            if step_model is not raw_major:
+                                _log(f"[major] warning: torch.compile PPO forward failed ({type(exc).__name__}: {exc}); falling back to eager")
+                                self.major_model = raw_major
+                                self.torch_compile = False
+                                fwd_out = raw_major(
+                                    mb_hooks, civ_mb, z_mb,
+                                    m_mb, s_mb, base_mb,
+                                    cands_mb, mask_mb,
+                                    return_value_logits=True,
+                                    **hl_fwd_kw,
+                                )
+                            else:
+                                raise
                         if need_fwd_aux:
                             logits, vw, vs, vw_logits, vs_logits, aux_out = fwd_out
                         else:
@@ -7224,12 +8200,26 @@ class CoEvLearnerServer:
                             w_vf = w_v_norm.float()
                             v_loss = 0.5 * ((w_vf * ce_w).sum() + (w_vf * ce_s).sum())
                     else:
-                        fwd_out = self.major_model(
-                            mb_hooks, civ_mb, z_mb,
-                            m_mb, s_mb, data["base_scores"][idx],
-                            data["cands"][idx], data["cand_mask"][idx],
-                            **fwd_kw,
-                        )
+                        try:
+                            fwd_out = step_model(
+                                mb_hooks, civ_mb, z_mb,
+                                m_mb, s_mb, base_mb,
+                                cands_mb, mask_mb,
+                                **fwd_kw,
+                            )
+                        except Exception as exc:
+                            if step_model is not raw_major:
+                                _log(f"[major] warning: torch.compile PPO forward failed ({type(exc).__name__}: {exc}); falling back to eager")
+                                self.major_model = raw_major
+                                self.torch_compile = False
+                                fwd_out = raw_major(
+                                    mb_hooks, civ_mb, z_mb,
+                                    m_mb, s_mb, base_mb,
+                                    cands_mb, mask_mb,
+                                    **fwd_kw,
+                                )
+                            else:
+                                raise
                         if need_fwd_aux:
                             logits, vw, vs, aux_out = fwd_out
                         else:
@@ -7241,7 +8231,6 @@ class CoEvLearnerServer:
                             + (w_v_norm * torch.max((vs - v_shp_t[idx]) ** 2, (vs_c - v_shp_t[idx]) ** 2)).sum()
                         )
                     with torch.amp.autocast(device_type=dev.type, enabled=False):
-                        mask_mb = data["cand_mask"][idx]
                         scaled = logits.float() / temp_col[idx]
                         behav_log_p, _, _ = masked_log_probs_and_entropy(scaled, mask_mb)
                         new_lp = behav_log_p.gather(1, data["chosen_idx"][idx].unsqueeze(1)).squeeze(1)
@@ -7272,7 +8261,7 @@ class CoEvLearnerServer:
                         ratio_upgo = ratio
                     else:
                         ratio = torch.exp(torch.clamp(log_ratio, -10.0, 10.0))
-                        surr1 = torch.clamp(ratio, max=clip_rho) * adv_mb
+                        surr1 = ratio * adv_mb
                         surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv_mb
                         pi_loss = -(w_pi_norm * rho_pg_mb * torch.min(surr1, surr2)).sum()
                         ratio_upgo = torch.exp(log_ratio_c)
@@ -7290,12 +8279,14 @@ class CoEvLearnerServer:
                     # Dual-Magnet piKL / R-NaD KL (anchor's OWN plan_gru, unscaled T=1.0 logits + w_pi_norm)
                     kl_fixed_val = torch.zeros((), dtype=torch.float32, device=dev)
                     if anc_fixed_lp_all is not None and kl_fixed_coef > 0.0:
-                        kl_f_elem = masked_kl_div(raw_log_p, raw_probs, anc_fixed_lp_all[idx], mask_mb)
+                        anc_f_mb = anc_fixed_lp_all[idx, :k_eff] if k_eff < k_max else anc_fixed_lp_all[idx]
+                        kl_f_elem = masked_kl_div(raw_log_p, raw_probs, anc_f_mb, mask_mb)
                         kl_fixed_val = (w_pi_norm * kl_f_elem).sum()
 
                     kl_ema_val = torch.zeros((), dtype=torch.float32, device=dev)
                     if anc_ema_lp_all is not None and kl_ema_coef > 0.0:
-                        kl_e_elem = masked_kl_div(raw_log_p, raw_probs, anc_ema_lp_all[idx], mask_mb)
+                        anc_e_mb = anc_ema_lp_all[idx, :k_eff] if k_eff < k_max else anc_ema_lp_all[idx]
+                        kl_e_elem = masked_kl_div(raw_log_p, raw_probs, anc_e_mb, mask_mb)
                         if reset_hook_mask_t is not None:
                             kl_e_elem = torch.where(reset_hook_mask_t[mb_hooks], torch.zeros_like(kl_e_elem), kl_e_elem)
                         kl_ema_val = (w_pi_norm * kl_e_elem).sum()
@@ -7304,7 +8295,7 @@ class CoEvLearnerServer:
                     if use_aux and aux_out is not None:
                         aux_val = _compute_weighted_aux_loss(
                             aux_out,
-                            data["w_aux"][idx],
+                            w_aux_mb,
                             target_state_delta=data["aux_next_delta"][idx],
                             target_horizon_returns=data["aux_horizon_targets"][idx],
                             target_z=z_mb,
@@ -7323,13 +8314,14 @@ class CoEvLearnerServer:
                             civ_mb,
                             data["turn_t"][idx],
                             data["scenario_ctx"][idx, 2],
+                            extra_valid_mask=valid_mb,
                         )
                         if reg_l is not None:
                             regime_val = reg_l
 
                     parseval_val = torch.zeros((), dtype=torch.float32, device=dev)
-                    if parseval_coef > 0.0:
-                        parseval_val = _compute_civ_emb_parseval_loss(raw_major)
+                    if parseval_coef > 0.0 and (mb_i % 4 == 0):
+                        parseval_val = 4.0 * _compute_civ_emb_parseval_loss(raw_major)
 
                     loss = (
                         pi_loss
@@ -7357,8 +8349,6 @@ class CoEvLearnerServer:
                 self.major_critic_optimizer.step()
                 with torch.no_grad():
                     raw_major.beta.clamp_(0.5, max_beta_val)
-                    act_mb_f = active_mask[idx].float()
-                    act_mb_den = act_mb_f.sum().clamp(min=1.0)
                     ep_akl_t += (((ratio_upgo - 1.0) - log_ratio_c) * act_mb_f).sum().float() / act_mb_den
                     if use_cispo:
                         clip_hit = (((adv_mb >= 0.0) & (ratio > 1.28)) | ((adv_mb < 0.0) & (ratio > 1.20))).float()
@@ -7493,9 +8483,12 @@ class CoEvLearnerServer:
                             w_vc_sum > 1e-8, w_vc / w_vc_sum.clamp(min=1e-8), torch.zeros_like(w_vc)
                         )
                         if raw_major.use_hl_gauss:
+                            vh_hl_ckw = dict(vh_ckw)
+                            if use_v3_scen:
+                                vh_hl_ckw["compute_expectation"] = False
                             _, _, vw_l, vs_l = raw_major.value_head.forward_with_logits(
                                 data["s"][cidx], m_post[cidx], data["z"][cidx], e_civ[cidx], data["hook_id"][cidx],
-                                **vh_ckw,
+                                **vh_hl_ckw,
                             )
                             with torch.amp.autocast(device_type=dev.type, enabled=False):
                                 assert v_win_hl_probs is not None and v_shp_hl_probs is not None
@@ -7545,10 +8538,7 @@ class CoEvLearnerServer:
             ev_w = explained_variance(post_vw[active_idx], v_win_t[active_idx])
             ev_s = explained_variance(post_vs[active_idx], v_shp_t[active_idx])
         asi = compute_rolling_asi(all_ring)
-        fair_ring = [
-            g for g in all_ring
-            if (getattr(g, "match_type", None) or getattr(g, "bucket", "latest_coev")) not in ("hard_scenario", "boss_raid")
-        ]
+        fair_ring = [g for g in all_ring if not _is_game_asymmetric(g)]
         fair_asi = compute_rolling_asi(fair_ring) if fair_ring else asi
 
         # Soft-decay PFSP n_eff on each major update & update EMA shadow weights
@@ -7588,6 +8578,8 @@ class CoEvLearnerServer:
             rm["alpha"] = round(alpha, 4)
             upds = rm["updates"]
         self._refresh_fair_health_throttle()
+        if self.screen_eval_every > 0 and upds > 0 and (upds % self.screen_eval_every == 0):
+            self._maybe_enqueue_screen_eval(entry, upds)
         # Refresh ONLY the moving EMA magnet (`major_ema_anchor`) — NEVER overwrite immutable `major_anchor` (pi_0)!
         if (
             self.major_ema_anchor is not None
@@ -7702,28 +8694,30 @@ class CoEvLearnerServer:
                 raw_is = torch.exp(torch.clamp(start_lp - data["behav_log_prob"], -10.0, 10.0))
                 rho = torch.clamp(raw_is, max=clip_rho)
                 rho_v = torch.clamp(raw_is, max=1.0)
-                td = rho * (data["returns"] - old_v)
-                v_target = old_v + rho_v * (data["returns"] - old_v)
-                # Standardize advantages per-hook & compute inverse-frequency hook weights for multi-hook minor roles (CSH0_PROD vs CSH1_TACTICAL)
+                raw_td = data["returns"] - old_v
+                v_target = old_v + rho_v * raw_td
+                # Standardize unmultiplied (returns - old_v) BEFORE multiplying by rho so IS weights
+                # are never divided out or distorted by std normalization!
                 hook_w: Optional[torch.Tensor] = None
                 if model.num_hooks > 1:
-                    adv = torch.zeros_like(td)
+                    adv_std = torch.zeros_like(raw_td)
                     hook_w = torch.ones(n, dtype=torch.float32, device=dev)
                     counts_h = torch.bincount(data["hook_id"], minlength=model.num_hooks).cpu().tolist()
                     active_hooks = sum(1 for c in counts_h if c > 0)
                     for h, cnt_h in enumerate(counts_h):
                         if cnt_h > 1:
                             m_h = data["hook_id"] == h
-                            v_h = td[m_h]
-                            adv[m_h] = (v_h - v_h.mean()) / (v_h.std(unbiased=False) + 1e-6)
+                            v_h = raw_td[m_h]
+                            adv_std[m_h] = (v_h - v_h.mean()) / (v_h.std(unbiased=False) + 1e-6)
                         elif cnt_h == 1:
-                            adv[data["hook_id"] == h] = 0.0
+                            adv_std[data["hook_id"] == h] = 0.0
                     if active_hooks > 1:
                         for h, cnt_h in enumerate(counts_h):
                             if cnt_h > 0:
                                 hook_w[data["hook_id"] == h] = float(n) / float(active_hooks * cnt_h)
                 else:
-                    adv = (td - td.mean()) / (td.std(unbiased=False) + 1e-6) if n > 1 else td
+                    adv_std = (raw_td - raw_td.mean()) / (raw_td.std(unbiased=False) + 1e-6) if n > 1 else raw_td
+                adv = rho * adv_std
 
             ep_kl_t = torch.zeros((), dtype=torch.float32, device=dev)
             ep_clip_t = torch.zeros((), dtype=torch.float32, device=dev)
@@ -7763,34 +8757,41 @@ class CoEvLearnerServer:
                         break
                     idx = perm[st : st + bs]
                     optimizer.zero_grad(set_to_none=True)
-                    if use_minor_hl:
-                        logits, v_pred, v_logits = model(
-                            data["hook_id"][idx], data["s"][idx], data["base_scores"][idx],
-                            data["cands"][idx], data["cand_mask"][idx],
-                            return_value_logits=True,
-                        )
-                    else:
-                        logits, v_pred = model(
-                            data["hook_id"][idx], data["s"][idx], data["base_scores"][idx],
-                            data["cands"][idx], data["cand_mask"][idx],
-                        )
-                        v_logits = None
+                    minor_amp_ctx = (
+                        torch.amp.autocast("cuda", dtype=torch.bfloat16)
+                        if (self.use_amp_minor and dev.type == "cuda")
+                        else contextlib.nullcontext()
+                    )
+                    with minor_amp_ctx:
+                        if use_minor_hl:
+                            logits, v_pred, v_logits = model(
+                                data["hook_id"][idx], data["s"][idx], data["base_scores"][idx],
+                                data["cands"][idx], data["cand_mask"][idx],
+                                return_value_logits=True,
+                            )
+                        else:
+                            logits, v_pred = model(
+                                data["hook_id"][idx], data["s"][idx], data["base_scores"][idx],
+                                data["cands"][idx], data["cand_mask"][idx],
+                            )
+                            v_logits = None
                     mask_mb = data["cand_mask"][idx]
-                    scaled = logits / temp_col[idx]
+                    logits_f = logits.float()
+                    scaled = logits_f / temp_col[idx]
                     behav_log_p, _, _ = masked_log_probs_and_entropy(scaled, mask_mb)
                     new_lp = behav_log_p.gather(1, data["chosen_idx"][idx].unsqueeze(1)).squeeze(1)
-                    raw_log_p, raw_probs, ent = masked_log_probs_and_entropy(logits.float(), mask_mb)
+                    raw_log_p, raw_probs, ent = masked_log_probs_and_entropy(logits_f, mask_mb)
 
                     log_ratio = new_lp - start_lp[idx]
                     ratio = torch.exp(torch.clamp(log_ratio, -10.0, 10.0))
-                    surr1 = torch.clamp(ratio, max=clip_rho) * adv[idx]
+                    surr1 = ratio * adv[idx]
                     surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv[idx]
                     pi_elem = -torch.min(surr1, surr2)
                     if use_minor_hl and v_logits is not None and v_target_hl_probs is not None:
                         with torch.amp.autocast(device_type=dev.type, enabled=False):
                             v_elem = -(v_target_hl_probs[idx] * F.log_softmax(v_logits.float(), dim=-1)).sum(dim=-1)
                     else:
-                        v_elem = (v_pred - v_target[idx]).pow(2)
+                        v_elem = (v_pred.float() - v_target[idx]).pow(2)
                     if hook_w is not None:
                         w_mb = hook_w[idx]
                         w_sum = w_mb.sum().clamp(min=1e-6)
@@ -8051,6 +9052,7 @@ class CoEvLearnerServer:
                 dict(st.player_r_win) if st.player_r_win else {},
                 dict(st.cities_captured) if st.cities_captured else {},
                 dict(st.cities_lost) if st.cities_lost else {},
+                int(getattr(st, "major_mask", -1)),
             )
             for st in streams
             if st.raw_bytes and st.num_records > 0
@@ -8058,9 +9060,23 @@ class CoEvLearnerServer:
         if not stream_specs:
             return
         max_recs = 16384
-        # Wave 7: Offload pure-Python TTR1 parse + reward + collation to ProcessPoolExecutor (zero main GIL!)
+        # Offload & parallelize TTR1 parse + reward + collation across ProcessPool workers before awaiting .result()
         try:
-            batch_np = self._parse_pool.submit(_parse_and_collate_tactical_worker, stream_specs, max_recs).result()
+            max_w = max(1, int(getattr(self._parse_pool, "_max_workers", 4) or 4))
+            n_chunks = min(len(stream_specs), max_w)
+            if n_chunks > 1:
+                chunk_sz = (len(stream_specs) + n_chunks - 1) // n_chunks
+                futs = [
+                    self._parse_pool.submit(
+                        _parse_and_collate_tactical_worker,
+                        stream_specs[i : i + chunk_sz],
+                        max_recs,
+                    )
+                    for i in range(0, len(stream_specs), chunk_sz)
+                ]
+                batch_np = _merge_tactical_parts_np([f.result() for f in futs], max_recs=max_recs)
+            else:
+                batch_np = self._parse_pool.submit(_parse_and_collate_tactical_worker, stream_specs, max_recs).result()
         except RuntimeError:
             batch_np = _parse_and_collate_tactical_worker(stream_specs, max_recs)
         if batch_np is None or int(batch_np["hook_ids"].shape[0]) == 0:
@@ -8074,6 +9090,8 @@ class CoEvLearnerServer:
                 self.tact_trainer.cfg,
                 self.minor_device,
                 unscaled_kl_ent=True,
+                use_amp=self.use_amp_minor,
+                clip_rho=float(self.args.clip_rho),
             )
             self._update_ema("tactical", self.tact_model)
             entry = self._publish_role_weights("tactical")
@@ -8109,12 +9127,31 @@ class CoEvLearnerServer:
         if not kept_streams:
             return
         stream_specs = [
-            (st.raw_bytes, st.match_id or "<bytes>", dict(st.player_r_win) if st.player_r_win else {})
+            (
+                st.raw_bytes,
+                st.match_id or "<bytes>",
+                dict(st.player_r_win) if st.player_r_win else {},
+                int(getattr(st, "major_mask", -1)),
+            )
             for st in kept_streams
         ]
         horizon_t = int(getattr(self.diplo_ppo_cfg, "horizon_turns", 25))
         try:
-            batch_np = self._parse_pool.submit(_parse_and_collate_diplo_worker, stream_specs, horizon_t).result()
+            max_w = max(1, int(getattr(self._parse_pool, "_max_workers", 4) or 4))
+            n_chunks = min(len(stream_specs), max_w)
+            if n_chunks > 1:
+                chunk_sz = (len(stream_specs) + n_chunks - 1) // n_chunks
+                futs = [
+                    self._parse_pool.submit(
+                        _parse_and_collate_diplo_worker,
+                        stream_specs[i : i + chunk_sz],
+                        horizon_t,
+                    )
+                    for i in range(0, len(stream_specs), chunk_sz)
+                ]
+                batch_np = _merge_bucketed_diplo_or_civics_parts([f.result() for f in futs])
+            else:
+                batch_np = self._parse_pool.submit(_parse_and_collate_diplo_worker, stream_specs, horizon_t).result()
         except RuntimeError:
             batch_np = _parse_and_collate_diplo_worker(stream_specs, horizon_t)
         if batch_np is None or int(batch_np["hook_id"].shape[0]) == 0:
@@ -8131,6 +9168,8 @@ class CoEvLearnerServer:
                 anchor=self.diplo_anchor,
                 kl_coef=diplo_kl_coef,
                 unscaled_kl_ent=True,
+                use_amp=self.use_amp_minor,
+                clip_rho=float(self.args.clip_rho),
             )
             with torch.no_grad():
                 self.diplo_model.beta.clamp_(0.08, 0.80)
@@ -8231,12 +9270,31 @@ class CoEvLearnerServer:
         if not kept_streams:
             return
         stream_specs = [
-            (st.raw_bytes, st.match_id or "", dict(st.player_r_win) if st.player_r_win else {})
+            (
+                st.raw_bytes,
+                st.match_id or "",
+                dict(st.player_r_win) if st.player_r_win else {},
+                int(getattr(st, "major_mask", -1)),
+            )
             for st in kept_streams
         ]
         horizon_t = int(getattr(self.civics_ppo_cfg, "horizon_turns", 30))
         try:
-            batch_np = self._parse_pool.submit(_parse_and_collate_civics_worker, stream_specs, horizon_t).result()
+            max_w = max(1, int(getattr(self._parse_pool, "_max_workers", 4) or 4))
+            n_chunks = min(len(stream_specs), max_w)
+            if n_chunks > 1:
+                chunk_sz = (len(stream_specs) + n_chunks - 1) // n_chunks
+                futs = [
+                    self._parse_pool.submit(
+                        _parse_and_collate_civics_worker,
+                        stream_specs[i : i + chunk_sz],
+                        horizon_t,
+                    )
+                    for i in range(0, len(stream_specs), chunk_sz)
+                ]
+                batch_np = _merge_bucketed_diplo_or_civics_parts([f.result() for f in futs])
+            else:
+                batch_np = self._parse_pool.submit(_parse_and_collate_civics_worker, stream_specs, horizon_t).result()
         except RuntimeError:
             batch_np = _parse_and_collate_civics_worker(stream_specs, horizon_t)
         if batch_np is None or int(batch_np["hook_id"].shape[0]) == 0:
@@ -8253,6 +9311,8 @@ class CoEvLearnerServer:
                 anchor=self.civics_anchor,
                 kl_coef=civics_kl_coef,
                 unscaled_kl_ent=True,
+                use_amp=self.use_amp_minor,
+                clip_rho=float(self.args.clip_rho),
             )
             with torch.no_grad():
                 self.civics_model.beta.clamp_(0.08, 0.80)
@@ -8322,12 +9382,31 @@ class CoEvLearnerServer:
         if not kept_streams:
             return
         stream_specs = [
-            (st.raw_bytes, st.match_id or "", dict(st.player_r_win) if st.player_r_win else {})
+            (
+                st.raw_bytes,
+                st.match_id or "",
+                dict(st.player_r_win) if st.player_r_win else {},
+                int(getattr(st, "major_mask", -1)),
+            )
             for st in kept_streams
         ]
         horizon_t = int(getattr(self.econ_ppo_cfg, "horizon_turns", 25))
         try:
-            batch_np = self._parse_pool.submit(_parse_and_collate_econ_worker, stream_specs, horizon_t).result()
+            max_w = max(1, int(getattr(self._parse_pool, "_max_workers", 4) or 4))
+            n_chunks = min(len(stream_specs), max_w)
+            if n_chunks > 1:
+                chunk_sz = (len(stream_specs) + n_chunks - 1) // n_chunks
+                futs = [
+                    self._parse_pool.submit(
+                        _parse_and_collate_econ_worker,
+                        stream_specs[i : i + chunk_sz],
+                        horizon_t,
+                    )
+                    for i in range(0, len(stream_specs), chunk_sz)
+                ]
+                batch_np = _merge_bucketed_diplo_or_civics_parts([f.result() for f in futs])
+            else:
+                batch_np = self._parse_pool.submit(_parse_and_collate_econ_worker, stream_specs, horizon_t).result()
         except RuntimeError:
             batch_np = _parse_and_collate_econ_worker(stream_specs, horizon_t)
         if batch_np is None or int(batch_np["hook_id"].shape[0]) == 0:
@@ -8344,6 +9423,8 @@ class CoEvLearnerServer:
                 anchor=self.econ_anchor,
                 kl_coef=econ_kl_coef,
                 unscaled_kl_ent=True,
+                use_amp=self.use_amp_minor,
+                clip_rho=float(self.args.clip_rho),
             )
             with torch.no_grad():
                 self.econ_model.beta.clamp_(0.08, 0.80)
@@ -8430,6 +9511,14 @@ class CoEvLearnerServer:
                     "critic_optimizer": _cpu_clone_state(self.major_critic_optimizer.state_dict()),
                 },
             ))
+            if self.major_anchor is not None and not (self.ckpt_dir / "major_anchor.pt").exists():
+                pt_files.append((
+                    "major_anchor.pt",
+                    {
+                        "arch": self.arch,
+                        "model": _cpu_clone_state(self.major_anchor.state_dict()),
+                    },
+                ))
             if self.ema_tau > 0.0 and self._major_ema is not None:
                 with self._ema_lock:
                     major_ema_cpu = _cpu_clone_state(self._major_ema)
@@ -8540,7 +9629,12 @@ class CoEvLearnerServer:
                     ema_exports.append((
                         tact_ema_cpu,
                         tact_model_cpu,
-                        lambda: TacticalMicroNet(init_beta=float(self.args.tactical_init_beta), use_hl_gauss=self.use_hl_gauss),
+                        lambda: TacticalMicroNet(
+                            num_hooks=self._tact_num_hooks,
+                            init_beta=float(self.args.tactical_init_beta),
+                            use_hl_gauss=self.use_hl_gauss,
+                            d_strat=self._tact_d_strat,
+                        ),
                         serialize_tactical_cvnn_bytes,
                         self.work_dir / "policy_tactical_ema.cvnn",
                     ))
@@ -8559,7 +9653,12 @@ class CoEvLearnerServer:
                     ema_exports.append((
                         diplo_ema_cpu,
                         diplo_model_cpu,
-                        lambda: DiploCollabNet(init_beta=float(self.args.diplo_init_beta), use_hl_gauss=self.use_hl_gauss),
+                        lambda: DiploCollabNet(
+                            num_hooks=self._diplo_num_hooks,
+                            init_beta=float(self.args.diplo_init_beta),
+                            use_hl_gauss=self.use_hl_gauss,
+                            d_strat=self._diplo_d_strat,
+                        ),
                         serialize_diplo_cvnn_bytes,
                         self.work_dir / "policy_diplo_ema.cvnn",
                     ))
@@ -8624,6 +9723,13 @@ class CoEvLearnerServer:
 
         with self._global_lock:
             g_recv, g_acc = self._games_received, self._games_accepted
+        with self._screen_eval_lock:
+            scr_queued = len(self._screen_eval_queue)
+            scr_active = len(self._screen_eval_rounds_active)
+            scr_completed = int(self._screen_eval_rounds)
+            scr_best_score = round(self._screen_eval_best_score, 4) if self._screen_eval_best_version >= 0 else None
+            scr_best_ver = int(self._screen_eval_best_version)
+            scr_latest = dict(self._screen_eval_latest) if self._screen_eval_latest is not None else None
         with self._metrics_lock:
             rm = {k: dict(v) for k, v in self._role_metrics.items()}
         with self._match_lock:
@@ -8642,6 +9748,22 @@ class CoEvLearnerServer:
                 "throttled": bool(self._fair_health_throttled),
                 "throttled_at_upd": int(self._fair_health_throttled_at_upd),
             }
+            save_pool_stats_copy = {
+                str(rid): {
+                    "visits": float(rec.get("visits", 0.0)),
+                    "spread_ema": float(rec.get("spread_ema", 0.25)),
+                    "td_err_ema": float(rec.get("td_err_ema", 0.25)),
+                    "wr_ema": float(rec.get("wr_ema", 0.50)),
+                }
+                for rid, rec in self._save_pool_stats.items()
+            }
+        with self._screen_eval_lock:
+            screen_eval_state = {
+                "best_score": float(self._screen_eval_best_score) if self._screen_eval_best_version >= 0 else None,
+                "best_version": int(self._screen_eval_best_version),
+                "completed_rounds": int(self._screen_eval_rounds),
+                "latest": dict(self._screen_eval_latest) if self._screen_eval_latest is not None else None,
+            }
         with self._ema_lock:
             ema_upds_copy = dict(self._ema_updates)
 
@@ -8657,6 +9779,8 @@ class CoEvLearnerServer:
             "match_counts": mc,
             "handicap_ladder": ladder_state,
             "fair_health": fair_health_state,
+            "save_pool_stats": save_pool_stats_copy,
+            "screening_eval": screen_eval_state,
             "ema_updates": ema_upds_copy,
             "pools": {r: p.to_metadata() for r, p in self.pools.items()},
         }
@@ -8747,6 +9871,46 @@ class CoEvLearnerServer:
                             self.major_critic_optimizer.load_state_dict(ck["critic_optimizer"])
                         except Exception as opt_exc:
                             _log(f"warning: skipping major critic optimizer state on resume: {opt_exc}")
+            if self.major_anchor is not None and not (self.args.bc_anchor and Path(self.args.bc_anchor).exists()):
+                anc_pt = self.ckpt_dir / "major_anchor.pt"
+                if anc_pt.exists():
+                    ck_anc = torch.load(anc_pt, map_location=self.major_anchor_device, weights_only=False)
+                    sd_anc = ck_anc["model"] if isinstance(ck_anc, dict) and "model" in ck_anc else ck_anc
+                    if self.arch == "v3":
+                        self._load_v3_state_dict_compat(
+                            self.major_anchor, sd_anc, source_label="major_anchor.pt"
+                        )
+                    else:
+                        cur_anc_sd = self.major_anchor.state_dict()
+                        filt_anc = {k: v for k, v in sd_anc.items() if k in cur_anc_sd and cur_anc_sd[k].shape == v.shape}
+                        self.major_anchor.load_state_dict(filt_anc, strict=False)
+                    self.major_anchor.eval()
+                    for p in self.major_anchor.parameters():
+                        p.requires_grad_(False)
+                elif self.reset_hooks:
+                    # Legacy checkpoint without major_anchor.pt + --reset-hooks --resume:
+                    # NEVER leave major_anchor on freshly re-randomized hooks! Restore from saved major_v0
+                    # (the original post-reset v0 policy) if available, else from resumed _major_raw_model.
+                    v0_path = self.league_dir / "major" / "major_v0.cvnn"
+                    if v0_path.exists():
+                        self._load_major_weights(self.major_anchor, str(v0_path), device=self.major_anchor_device)
+                    else:
+                        self.major_anchor.load_state_dict(
+                            {k: v.to(self.major_anchor_device) for k, v in self._major_raw_model.state_dict().items()}
+                        )
+                    self.major_anchor.eval()
+                    for p in self.major_anchor.parameters():
+                        p.requires_grad_(False)
+                    try:
+                        tmp_anc = anc_pt.with_suffix(f".pt.{os.getpid()}.tmp")
+                        torch.save(
+                            {"arch": self.arch, "model": _cpu_clone_state(self.major_anchor.state_dict())},
+                            tmp_anc,
+                        )
+                        os.replace(tmp_anc, anc_pt)
+                    except Exception:
+                        pass
+
             def _load_specialist_ckpt(
                 model: torch.nn.Module,
                 ck_path: Path,
@@ -8891,6 +10055,27 @@ class CoEvLearnerServer:
                         self.mix_probs = self._compute_mix_probs(min(self.hard_prob, 0.15))
                     else:
                         self.mix_probs = self._base_mix_probs
+                sps = state.get("save_pool_stats")
+                if isinstance(sps, dict):
+                    for rid, rec in sps.items():
+                        if isinstance(rec, dict):
+                            self._save_pool_stats[str(rid)] = {
+                                "visits": float(rec.get("visits", 0.0)),
+                                "spread_ema": float(rec.get("spread_ema", 0.25)),
+                                "td_err_ema": float(rec.get("td_err_ema", 0.25)),
+                                "wr_ema": float(rec.get("wr_ema", 0.50)),
+                            }
+            ses = state.get("screening_eval")
+            if isinstance(ses, dict):
+                with self._screen_eval_lock:
+                    if ses.get("best_score") is not None:
+                        self._screen_eval_best_score = float(ses["best_score"])
+                    if ses.get("best_version") is not None:
+                        self._screen_eval_best_version = int(ses["best_version"])
+                    if ses.get("completed_rounds") is not None:
+                        self._screen_eval_rounds = int(ses["completed_rounds"])
+                    if isinstance(ses.get("latest"), dict):
+                        self._screen_eval_latest = dict(ses["latest"])
             _log(
                 f"resumed from {state_path}: games={self._games_received} "
                 f"versions={{major:{self.pools['major'].get_latest_version()}, "
@@ -9016,7 +10201,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--econ-kl-coef", type=float, default=0.02)
     ap.add_argument("--device", choices=["auto", "cuda", "mps", "cpu"], default="auto")
     ap.add_argument("--amp", action="store_true")
-    ap.add_argument("--torch-compile", action="store_true", default=False, help="Wrap major_model with torch.compile(..., mode='default', dynamic=True)")
+    ap.add_argument("--torch-compile", action="store_true", default=False, help="Wrap major_model with torch.compile (mode='reduce-overhead' + static padded MBs on CUDA; graceful fallback to eager)")
     ap.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
 
     # Budgets & curriculum (up to 250-300 turns)
@@ -9061,7 +10246,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--save-fork-prob", type=float, default=0.0, help="Target share of paired-seed save-fork GRPO episodes (default 0.0)")
     ap.add_argument("--save-pool-manifest", default="", help="Path to JSON manifest of RootSaveRecord entries for save-fork GRPO")
     ap.add_argument("--fork-k", type=int, default=4, help="Number of CRN counterfactual branches per save-fork/CRN group (default 4)")
-    ap.add_argument("--fork-horizon-turns", type=int, default=80, help="Additional turns played past root save_turn, capped at 280 (default 80)")
+    ap.add_argument("--fork-horizon-turns", type=int, default=80, help="Additional turns played past root save_turn, capped at --fork-max-turns (default 80)")
+    ap.add_argument("--fork-max-turns", type=int, default=450, help="Upper turn cap for save-fork rollouts (default 450, supporting T60-T380 & T180->T450 true-victory rollouts)")
+    ap.add_argument("--victory-focus", action=argparse.BooleanOptionalAction, default=False, help="Wave 11 Experiment 1 Arm B: emphasize engine-declared true victories (+1.25/-0.50/-1.10) and attenuate external cutoff VTS (0.35x)")
+    ap.add_argument("--enable-strat-memory", action=argparse.BooleanOptionalAction, default=False, help="Wave 11 Experiment 2: enable zero-init Major PlanMemoryGRU m[32] -> Tactical & Diplo W_strat adapter (default False)")
+    ap.add_argument("--enable-new-hooks", action=argparse.BooleanOptionalAction, default=False, help="Wave 11 Experiment 3: enable 5th Tactical hook TH4_CITY_BOMBARD & 4th Diplo hook DH3_WAR_BRIBE (default False)")
+    ap.add_argument("--screen-eval-every", type=int, default=0, help="Enqueue 36-game deterministic greedy mirror screening eval (12 Fair / 12 King:100 / 12 Emp:100) every N major updates (default 0 = disabled)")
     ap.add_argument("--crn-hard-grpo-prob", type=float, default=0.0, help="Target share of Turn-0 identical-map CRN GRPO episodes across --crn-hard-rungs (default 0.0)")
     ap.add_argument("--crn-hard-rungs", default="KING:100,EMPEROR:100,IMMORTAL:100,DEITY:100", help="Comma-separated HANDICAP:PCT rungs for Turn-0 CRN GRPO")
     ap.add_argument("--crn-hard-temp", type=float, default=0.75, help="Policy sampling temperature for Turn-0 CRN GRPO branches (default 0.75)")

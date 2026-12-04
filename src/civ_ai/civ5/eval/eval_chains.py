@@ -107,8 +107,8 @@ except ImportError:
             v = sum(wk * ((maps[k][p] / tots[k]) / u_alive - 1.0) for k, wk in norm_w)
             if has_hap:
                 v -= 0.20 * min(1.0, max(0.0, (-4.0 - t_rows[p]["happiness"]) / 10.0))
-            if has_gold and has_gpt and t_rows[p]["gold_raw"] <= 0.0 and t_rows[p]["gpt_raw"] < 0.0:
-                v -= 0.20
+            if has_gold and has_gpt and t_rows[p]["gold_raw"] <= 0.0:
+                v -= 0.20 * min(1.0, max(0.0, (-t_rows[p]["gpt_raw"] - 3.0) / 20.0))
             vts_raw[p] = float(v)
         leader = max(alive_players, key=lambda p: vts_raw[p])
         return {"vts_valid": True, "vts_leader": int(leader), "vts_raw": vts_raw, "turn": eval_turn, "players": players, "alive_players": alive_players}
@@ -334,6 +334,8 @@ def parse_game_result(gdir: Path) -> Optional[Dict[str, Any]]:
     # Check stdout.txt for explicit game-over victory type & winning team
     victory_type = "Score/TurnLimit"
     winner_pid: Optional[int] = None
+    vic_id: Optional[int] = None
+    win_team: int = -1
     stdout_path = gdir / "stdout.txt"
     if stdout_path.exists():
         try:
@@ -344,7 +346,10 @@ def parse_game_result(gdir: Path) -> Optional[Dict[str, Any]]:
                 vic_id = int(m.group(3))
                 if win_team >= 0:
                     winner_pid = win_team
-                victory_type = VICTORY_ID_MAP.get(vic_id, f"Victory_{vic_id}")
+                if vic_id < 0:
+                    victory_type = "Score/TurnLimit"
+                else:
+                    victory_type = VICTORY_ID_MAP.get(vic_id, f"Victory_{vic_id}")
         except Exception:
             pass
 
@@ -358,7 +363,7 @@ def parse_game_result(gdir: Path) -> Optional[Dict[str, Any]]:
     nn_won = 1 if ((mask >> winner_pid) & 1) else 0
 
     # Wave 9A: Compute real empire strength VTS winner (single-source-of-truth from dataset.py)
-    is_true_victory = victory_type != "Score/TurnLimit"
+    is_true_victory = (vic_id is not None and vic_id > 0 and win_team >= 0)
     vts_res = compute_vts_winner_from_summary(final_rows)
     vts_valid = bool(vts_res.get("vts_valid", False))
     if is_true_victory:
@@ -461,6 +466,7 @@ def parse_game_result(gdir: Path) -> Optional[Dict[str, Any]]:
         "opp_mean_share": float(np.mean(opp_shares)) if opp_shares else 0.0,
         "captures": captures,
         "victory_type": victory_type,
+        "is_true_victory": is_true_victory,
     }
 
 
@@ -843,8 +849,9 @@ def build_mirror_pair_jobs(
                 env["CIV5_NN_WEIGHTS"] = str(weights_a)
             if weights_b is not None:
                 env["CIV5_NN_OPP_WEIGHTS"] = str(weights_b)
-            if opp_handicap:
-                env["CIV5_NN_OPPONENT_HANDICAP"] = normalize_handicap(opp_handicap)
+            opp_h_norm = normalize_handicap(opp_handicap) if opp_handicap else None
+            if opp_h_norm and opp_h_norm != "HANDICAP_PRINCE":
+                env["CIV5_NN_OPPONENT_HANDICAP"] = opp_h_norm
                 if handicap_pct is not None:
                     env["CIV5_NN_OPPONENT_HANDICAP_PCT"] = str(int(handicap_pct))
             if tactical_weights is not None:
@@ -1196,6 +1203,7 @@ def run_remote_via_ssh(args: argparse.Namespace) -> int:
         ("--civics-weights", "civics_weights"),
         ("--cs-weights", "cs_weights"),
         ("--barb-weights", "barb_weights"),
+        ("--econ-weights", "econ_weights"),
     ):
         val = getattr(args, attr, None)
         if val:
@@ -1238,6 +1246,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--civics-weights", type=str, default=None, help="Optional policy_civics.cvnn for candidate seats")
     ap.add_argument("--cs-weights", type=str, default=None, help="Optional policy_citystate.cvnn")
     ap.add_argument("--barb-weights", type=str, default=None, help="Optional policy_barbarian.cvnn")
+    ap.add_argument("--econ-weights", type=str, default=None, help="Optional policy_econ.cvnn for candidate seats")
     ap.add_argument("--handicap-pct", type=int, default=None, help="Optional CIV5_NN_OPPONENT_HANDICAP_PCT (e.g. 50 or 100)")
     ap.add_argument("--specialists-all-seats", action="store_true", help="Enable Tactical/Diplo/Civics on all seats (0xFFFFFFFF) for fair Major-only H2H")
     ap.add_argument("--mimalloc", type=str, default="auto", help="Path to libmimalloc.so.2, 'auto' (default), or 'none'")
@@ -1279,6 +1288,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     civics_path = Path(args.civics_weights) if args.civics_weights else None
     cs_path = Path(args.cs_weights) if args.cs_weights else None
     barb_path = Path(args.barb_weights) if args.barb_weights else None
+    econ_path = Path(args.econ_weights) if args.econ_weights else None
     league_dir = Path(args.league_dir) if args.league_dir else None
     mimalloc_path = _resolve_mimalloc(args.mimalloc)
 
@@ -1311,7 +1321,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 civics_weights=civics_path,
                 cs_weights=cs_path,
                 barb_weights=barb_path,
-                specialists_all_seats=bool(args.specialists_all_seats),
+                econ_weights=econ_path,
+                specialists_all_seats=bool(args.specialists_all_seats or opp_path is not None),
             )
             run_job_batch(
                 jobs, r1_dir, args.binary, args.db, args.size, args.speed, args.workers,
@@ -1344,6 +1355,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     civics_weights=civics_path,
                     cs_weights=cs_path,
                     barb_weights=barb_path,
+                    econ_weights=econ_path,
                     specialists_all_seats=bool(args.specialists_all_seats),
                 )
                 for j in jobs:
@@ -1376,7 +1388,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             all_r3_jobs: List[Dict[str, Any]] = []
             # 1) Every v2/v3 entry vs r3_baseline (anchors the entire league)
             for idx_e, ent in enumerate(v2_entries):
-                is_cand = ent.get("role") == "candidate"
                 jobs = build_mirror_pair_jobs(
                     pairs=args.pairs,
                     seed0=args.seed0 + 50000 + idx_e * 500,
@@ -1386,11 +1397,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     player_b="r3_baseline",
                     weights_a=Path(ent["path"]),
                     binary=args.binary,
-                    tactical_weights=tact_path if is_cand else None,
-                    diplo_weights=diplo_path if is_cand else None,
-                    civics_weights=civics_path if is_cand else None,
+                    tactical_weights=tact_path,
+                    diplo_weights=diplo_path,
+                    civics_weights=civics_path,
                     cs_weights=cs_path,
                     barb_weights=barb_path,
+                    econ_weights=econ_path,
+                    specialists_all_seats=bool(args.specialists_all_seats),
                 )
                 for j in jobs:
                     j["out_dir"] = str(r3_dir / f"{ent['name']}_vs_r3_baseline" / j["dir"])
@@ -1410,6 +1423,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         weights_a=Path(ea["path"]),
                         weights_b=Path(eb["path"]),
                         binary=args.binary,
+                        tactical_weights=tact_path,
+                        diplo_weights=diplo_path,
+                        civics_weights=civics_path,
+                        cs_weights=cs_path,
+                        barb_weights=barb_path,
+                        econ_weights=econ_path,
+                        specialists_all_seats=True,
                     )
                     for j in jobs:
                         j["out_dir"] = str(r3_dir / f"{ea['name']}_vs_{eb['name']}" / j["dir"])

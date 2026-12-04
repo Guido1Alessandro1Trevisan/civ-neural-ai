@@ -8,12 +8,16 @@
 // Land + Naval/Amphibious + Air/Carrier Combat Micro Reranker (policy_tactical.cvnn).
 //
 // Standalone plug-in — ZERO change to policy_v2.cvnn binary contract.
-//   - Binary format: magic "TMNN" (0x4E4E4D54) v2, 4 hooks (backwards-compatible with v1 / 3 hooks):
-//       TH0_LAND_ASSIGN / TH0_ATTACK_ASSIGN     (0): Land combat/retreat/siege/flank/city-capture reranker
+//   - Binary format: magic "TMNN" (0x4E4E4D54) v3, 5 hooks + optional W_strat[48x32]
+//     (100% backwards-compatible with v1 / 3 hooks and v2 / 4 hooks / 102,080 B):
+//       TH0_LAND_ASSIGN / TH0_ATTACK_ASSIGN       (0): Land combat/retreat/siege/flank/city-capture reranker
 //       TH1_NAVAL_AMPHIB_ASSIGN / TH1_MOVE_ASSIGN (1): Naval, amphibious, embarked escort, carrier & submarine reranker
-//       TH2_AIR_CARRIER_ASSIGN                  (2): Air strike, bomber, missile, fighter air-sweep/intercept reranker
-//       TH3_POSITION_RERANK                     (3): Multi-unit completed battle position reranker (tactsim)
-//   - Size: v2 = 32B header + 25,512 float32 = 102,080 bytes (<120 KB); v1 = 32B + 20,022 float32 = 80,120 bytes.
+//       TH2_AIR_CARRIER_ASSIGN                    (2): Air strike, bomber, missile, fighter air-sweep/intercept reranker
+//       TH3_POSITION_RERANK                       (3): Multi-unit completed battle position reranker (tactsim)
+//       TH4_CITY_BOMBARD                          (4): City ranged-strike target selector (getBestRangedStrikeTarget)
+//   - Size: v3+strat = 32B header + 32,538 float32 = 130,184 B; v3 = 124,040 B; v2 = 102,080 B; v1 = 80,120 B.
+//   - Header reserved uint32 holds d_strat (0 or 32). When d_strat > 0, emits TTR2 (appending strat_m[32] after outcome);
+//     when d_strat == 0, emits TTR1.
 //   - Env:
 //       CIV5_TACTICAL_NN_WEIGHTS  (path to policy_tactical.cvnn, or "none")
 //       CIV5_TACTICAL_NN_MODE     ("off" | "log_only" | "sample" | "greedy")
@@ -45,16 +49,21 @@
 namespace CivTacticalNN {
 
 static const uint32_t TMNN_MAGIC      = 0x4E4E4D54u; // "TMNN" (little-endian)
-static const uint32_t TMNN_VERSION    = 2u;
 static const uint32_t TMNN_VERSION_V1 = 1u;
+static const uint32_t TMNN_VERSION_V2 = 2u;
+static const uint32_t TMNN_VERSION_V3 = 3u;
+static const uint32_t TMNN_VERSION    = TMNN_VERSION_V3;
 static const uint32_t TTR1_MAGIC      = 0x31525454u; // "TTR1" (little-endian)
+static const uint32_t TTR2_MAGIC      = 0x32525454u; // "TTR2" (little-endian, +strat_m[32] after outcome)
 
 static const int NUM_HOOKS_V1       = 3;
-static const int NUM_HOOKS          = 4;
+static const int NUM_HOOKS_V2       = 4;
+static const int NUM_HOOKS          = 5;
 static const int D_S                = 24;
 static const int D_C                = 16;
 static const int D_H                = 48;
 static const int D_P                = 32;
+static const int D_STRAT            = 32;
 static const int D_OUTCOME          = 8;
 static const int MAX_CANDS          = 16;
 static const int MAX_PLAYERS_MASK   = 64;
@@ -70,7 +79,8 @@ enum TacticalHookId : uint8_t {
     TH1_NAVAL_AMPHIB_ASSIGN = 1,
     TH1_MOVE_ASSIGN         = 1,
     TH2_AIR_CARRIER_ASSIGN  = 2,
-    TH3_POSITION_RERANK     = 3
+    TH3_POSITION_RERANK     = 3,
+    TH4_CITY_BOMBARD        = 4
 };
 
 enum DomainFlags : uint8_t {
@@ -133,12 +143,13 @@ struct HookWeights {
 };                             // Per hook  = 5489 floats
 
 struct TacticalWeights {
-    float beta[NUM_HOOKS];     // [4]       = 4
-    float W_s1[D_H * D_S];     // [48, 24]  = 1152
-    float b_s1[D_H];           // [48]      = 48
-    float W_s2[D_H * D_H];     // [48, 48]  = 2304
-    float b_s2[D_H];           // [48]      = 48
-    HookWeights hooks[NUM_HOOKS]; // 4 * 5489 = 21956
+    float beta[NUM_HOOKS];        // [5]       = 5
+    float W_s1[D_H * D_S];        // [48, 24]  = 1152
+    float b_s1[D_H];              // [48]      = 48
+    float W_s2[D_H * D_H];        // [48, 48]  = 2304
+    float b_s2[D_H];              // [48]      = 48
+    HookWeights hooks[NUM_HOOKS]; // 5 * 5489  = 27445
+    float W_strat[D_H * D_STRAT]; // [48, 32]  = 1536 (zero-init when d_strat == 0)
 };
 
 static const size_t EXPECTED_FLOATS_V1 =
@@ -151,7 +162,17 @@ static const size_t EXPECTED_FLOATS_V1 =
         + D_P + 1u
     ); // 3 + 3552 + 16467 = 20022 floats
 
-static const size_t EXPECTED_FLOATS =
+static const size_t EXPECTED_FLOATS_V2 =
+    static_cast<size_t>(NUM_HOOKS_V2)
+    + static_cast<size_t>(D_H) * D_S + D_H
+    + static_cast<size_t>(D_H) * D_H + D_H
+    + static_cast<size_t>(NUM_HOOKS_V2) * (
+        static_cast<size_t>(D_H) * D_C + D_H
+        + static_cast<size_t>(D_P) * (3 * D_H) + D_P
+        + D_P + 1u
+    ); // 4 + 3552 + 21956 = 25512 floats
+
+static const size_t EXPECTED_FLOATS_V3_NO_STRAT =
     static_cast<size_t>(NUM_HOOKS)
     + static_cast<size_t>(D_H) * D_S + D_H
     + static_cast<size_t>(D_H) * D_H + D_H
@@ -159,16 +180,25 @@ static const size_t EXPECTED_FLOATS =
         static_cast<size_t>(D_H) * D_C + D_H
         + static_cast<size_t>(D_P) * (3 * D_H) + D_P
         + D_P + 1u
-    ); // 4 + 3552 + 21956 = 25512 floats
+    ); // 5 + 3552 + 27445 = 31002 floats
+
+static const size_t EXPECTED_FLOATS =
+    EXPECTED_FLOATS_V3_NO_STRAT + static_cast<size_t>(D_H) * D_STRAT; // 31002 + 1536 = 32538 floats
+
+static const size_t EXPECTED_CVNN_BYTES_V2 =
+    sizeof(WeightHeader) + EXPECTED_FLOATS_V2 * sizeof(float); // 32 + 102048 = 102080 bytes
 
 static const size_t EXPECTED_CVNN_BYTES =
-    sizeof(WeightHeader) + EXPECTED_FLOATS * sizeof(float); // 32 + 102048 = 102080 bytes
+    sizeof(WeightHeader) + EXPECTED_FLOATS * sizeof(float); // 32 + 130152 = 130184 bytes
 
 static_assert(sizeof(TacticalWeights) == EXPECTED_FLOATS * sizeof(float),
               "TacticalWeights must be tightly packed contiguous float32s");
 static_assert(EXPECTED_FLOATS_V1 == 20022u, "Expected 20022 float32s for TMNN v1");
-static_assert(EXPECTED_FLOATS == 25512u, "Expected 25512 float32s for TacticalMicroPolicy v2");
-static_assert(EXPECTED_CVNN_BYTES == 102080u, "Expected 102080 bytes for policy_tactical.cvnn v2");
+static_assert(EXPECTED_FLOATS_V2 == 25512u, "Expected 25512 float32s for TMNN v2");
+static_assert(EXPECTED_CVNN_BYTES_V2 == 102080u, "Expected 102080 bytes for TMNN v2");
+static_assert(EXPECTED_FLOATS_V3_NO_STRAT == 31002u, "Expected 31002 float32s for TMNN v3 (no strat)");
+static_assert(EXPECTED_FLOATS == 32538u, "Expected 32538 float32s for TacticalMicroPolicy v3 (+W_strat)");
+static_assert(EXPECTED_CVNN_BYTES == 130184u, "Expected 130184 bytes for policy_tactical.cvnn v3 (+W_strat)");
 
 // ---- Deterministic PRNG (SplitMix64) ----
 inline uint64_t SplitMix64(uint64_t x) {
@@ -572,6 +602,22 @@ inline void GemmRow4x2SiLU(
     }
 }
 
+inline void GemvRow4Linear(const float* W, const float* x, float* out, int M, int K) {
+    int r = 0;
+#if defined(CIV5_TRAIN_AVX2) && defined(__AVX2__) && defined(__FMA__) && defined(__linux__)
+    for (; r + 7 < M; r += 8) {
+        _mm256_storeu_ps(out + r, Dot8RowsAVX(W, r, x, K));
+    }
+#elif defined(__SSE4_1__)
+    for (; r + 3 < M; r += 4) {
+        _mm_storeu_ps(out + r, Dot4RowsSSE(W + (r + 0) * K, W + (r + 1) * K, W + (r + 2) * K, W + (r + 3) * K, x, K));
+    }
+#endif
+    for (; r < M; ++r) {
+        out[r] = DotRowExact4Lane(W + r * K, x, K);
+    }
+}
+
 } // namespace detail
 
 inline float SiLU(float x) {
@@ -595,11 +641,14 @@ public:
         , m_temp(1.0f)
         , m_mask(-1LL)
         , m_weightsLoaded(false)
+        , m_hasStratAdapter(false)
+        , m_loadedVersion(0u)
         , m_logFile(NULL)
         , m_seedBase(0xA5A5F00D12345678ULL)
         , m_counter(0)
     {
         std::memset(&m_w, 0, sizeof(m_w));
+        InvalidateStratCacheLocked();
         InitFromEnv();
     }
 
@@ -620,6 +669,9 @@ public:
         }
         std::memset(&m_w, 0, sizeof(m_w));
         m_weightsLoaded = false;
+        m_hasStratAdapter = false;
+        m_loadedVersion = 0u;
+        InvalidateStratCacheLocked();
         m_temp = 1.0f;
         m_mask = -1LL;
         m_seedBase = 0xA5A5F00D12345678ULL;
@@ -736,6 +788,8 @@ public:
     float GetTemp() const { return m_temp; }
     bool IsLoaded() const { return m_weightsLoaded; }
     bool WeightsLoaded() const { return m_weightsLoaded; }
+    bool HasStratAdapter() const { return m_hasStratAdapter; }
+    uint32_t GetLoadedVersion() const { return m_loadedVersion; }
     bool IsLogging() const { return m_logFile != NULL; }
     const TacticalWeights& GetWeights() const { return m_w; }
 
@@ -775,7 +829,9 @@ public:
         const float* cands,
         float* out_base_scores,
         float* out_logits,
-        float* out_deltas = NULL
+        float* out_deltas = NULL,
+        const float* strat_m = NULL,
+        const float* precomputed_strat_bias = NULL
     ) const {
         if (num_cands <= 0) return;
         if (num_cands > MAX_CANDS) num_cands = MAX_CANDS;
@@ -799,6 +855,17 @@ public:
 
         float h_s[D_H];
         detail::GemvRow4ResSiLU(m_w.W_s2, h1, m_w.b_s2, h1, h_s, D_H, D_H);
+
+        // Optional Shared Strategic Context adapter: h_s += W_strat @ m_major (0.0 ULP no-op when !m_hasStratAdapter)
+        if (m_hasStratAdapter) {
+            if (precomputed_strat_bias != NULL) {
+                for (int j = 0; j < D_H; ++j) h_s[j] += precomputed_strat_bias[j];
+            } else if (strat_m != NULL) {
+                float strat_bias[D_H];
+                detail::GemvRow4Linear(m_w.W_strat, strat_m, strat_bias, D_H, D_STRAT);
+                for (int j = 0; j < D_H; ++j) h_s[j] += strat_bias[j];
+            }
+        }
 
         // Hook-specific candidate encoder (zero-pack SSE4.1 gemm_row4x2)
         const HookWeights& hw = m_w.hooks[h];
@@ -950,7 +1017,8 @@ public:
         const float* cands,
         float* out_log_prob = NULL,
         float* out_deltas = NULL,
-        bool log_now = true
+        bool log_now = true,
+        const float* strat_m = NULL
     ) {
         if (num_cands <= 1) {
             if (out_log_prob) *out_log_prob = 0.0f;
@@ -959,10 +1027,18 @@ public:
         }
         if (num_cands > MAX_CANDS) num_cands = MAX_CANDS;
 
+        float strat_bias[D_H];
+        const float* strat_bias_ptr = NULL;
+        if (m_hasStratAdapter && strat_m != NULL) {
+            if (GetOrComputeStratBias(turn, player_id, strat_m, strat_bias)) {
+                strat_bias_ptr = strat_bias;
+            }
+        }
+
         float base_scores[MAX_CANDS];
         float logits[MAX_CANDS];
         float deltas[MAX_CANDS];
-        ScoreCandidates(hook_id, s, num_cands, raw_scores, cands, base_scores, logits, deltas);
+        ScoreCandidates(hook_id, s, num_cands, raw_scores, cands, base_scores, logits, deltas, strat_m, strat_bias_ptr);
         if (out_deltas) {
             for (int i = 0; i < num_cands; ++i) out_deltas[i] = deltas[i];
         }
@@ -1034,7 +1110,7 @@ public:
             }
             WriteTrajectory(turn, player_id, domain_flags, hook_id,
                             static_cast<uint8_t>(num_cands), static_cast<uint8_t>(chosen),
-                            temp, lp, s, out_ptr, base_scores, cands);
+                            temp, lp, s, out_ptr, base_scores, cands, strat_m);
         }
         return chosen;
     }
@@ -1052,7 +1128,8 @@ public:
         const float s[D_S],
         const float outcome[D_OUTCOME],
         const float* raw_scores,
-        const float* cands
+        const float* cands,
+        const float* strat_m = NULL
     ) {
         if (!m_logFile || num_cands <= 1) return;
         if (num_cands > MAX_CANDS) num_cands = MAX_CANDS;
@@ -1070,7 +1147,7 @@ public:
         }
         WriteTrajectory(turn, player_id, domain_flags, hook_id,
                         static_cast<uint8_t>(num_cands), static_cast<uint8_t>(chosen_idx),
-                        temp, log_prob, s, out_ptr, base_scores, cands);
+                        temp, log_prob, s, out_ptr, base_scores, cands, strat_m);
     }
 
     // Converts a neural residual delta (in logit units) to r3 STacticalAssignment::iBonusScore
@@ -1125,7 +1202,8 @@ private:
         const float s[D_S],
         const float outcome[D_OUTCOME],
         const float* base_scores,
-        const float* cands
+        const float* cands,
+        const float* strat_m = NULL
     ) {
         if (!m_logFile) return;
 #if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
@@ -1136,7 +1214,7 @@ private:
             ? static_cast<size_t>(num_cands) : static_cast<size_t>(MAX_CANDS);
 
         TrajHeader hdr;
-        hdr.magic        = TTR1_MAGIC;
+        hdr.magic        = m_hasStratAdapter ? TTR2_MAGIC : TTR1_MAGIC;
         hdr.turn         = turn;
         hdr.player_id    = player_id;
         hdr.domain_flags = domain_flags;
@@ -1148,12 +1226,20 @@ private:
         hdr.log_prob     = log_prob;
 
         static const size_t MAX_REC_BYTES = sizeof(TrajHeader)
-            + sizeof(float) * (D_S + D_OUTCOME + MAX_CANDS + MAX_CANDS * D_C);
+            + sizeof(float) * (D_S + D_OUTCOME + D_STRAT + MAX_CANDS + MAX_CANDS * D_C);
         uint8_t buf[MAX_REC_BYTES];
         uint8_t* p = buf;
         std::memcpy(p, &hdr, sizeof(hdr));                   p += sizeof(hdr);
         std::memcpy(p, s, sizeof(float) * D_S);              p += sizeof(float) * D_S;
         std::memcpy(p, outcome, sizeof(float) * D_OUTCOME);  p += sizeof(float) * D_OUTCOME;
+        if (m_hasStratAdapter) {
+            if (strat_m != NULL) {
+                std::memcpy(p, strat_m, sizeof(float) * D_STRAT);
+            } else {
+                std::memset(p, 0, sizeof(float) * D_STRAT);
+            }
+            p += sizeof(float) * D_STRAT;
+        }
         std::memcpy(p, base_scores, sizeof(float) * nCands); p += sizeof(float) * nCands;
         std::memcpy(p, cands, sizeof(float) * nCands * D_C); p += sizeof(float) * nCands * D_C;
         const size_t totalBytes = static_cast<size_t>(p - buf);
@@ -1162,6 +1248,54 @@ private:
 #else
         std::fwrite(buf, 1, totalBytes, m_logFile);
 #endif
+    }
+
+    struct StratBiasCacheEntry {
+        bool valid;
+        uint16_t turn;
+        float strat_m[D_STRAT];
+        float strat_bias[D_H];
+    };
+
+    void InvalidateStratCacheLocked() {
+        for (int i = 0; i < MAX_PLAYERS_MASK; ++i) {
+            m_stratCache[i].valid = false;
+            m_stratCache[i].turn = 0;
+        }
+    }
+
+    bool GetOrComputeStratBias(
+        uint16_t turn,
+        uint8_t player_id,
+        const float* strat_m,
+        float out_bias[D_H]
+    ) const {
+        if (!m_hasStratAdapter || strat_m == NULL) return false;
+        const bool canCache = (player_id < static_cast<uint8_t>(MAX_PLAYERS_MASK));
+        if (canCache) {
+#if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
+            std::lock_guard<std::mutex> lk(m_mutex);
+#endif
+            const StratBiasCacheEntry& e = m_stratCache[player_id];
+            if (e.valid && e.turn == turn
+                && std::memcmp(e.strat_m, strat_m, sizeof(float) * D_STRAT) == 0) {
+                std::memcpy(out_bias, e.strat_bias, sizeof(float) * D_H);
+                return true;
+            }
+        }
+        detail::GemvRow4Linear(m_w.W_strat, strat_m, out_bias, D_H, D_STRAT);
+        if (canCache) {
+#if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
+            std::lock_guard<std::mutex> lk(m_mutex);
+#endif
+            StratBiasCacheEntry& dst = m_stratCache[player_id];
+            dst.valid = false;
+            dst.turn = turn;
+            std::memcpy(dst.strat_m, strat_m, sizeof(float) * D_STRAT);
+            std::memcpy(dst.strat_bias, out_bias, sizeof(float) * D_H);
+            dst.valid = true;
+        }
+        return true;
     }
 
     bool LoadWeightsLocked(const char* path) {
@@ -1182,18 +1316,44 @@ private:
             return false;
         }
 
+        const uint32_t dStrat = hdr.reserved;
+        if (dStrat != 0u && dStrat != static_cast<uint32_t>(D_STRAT)) {
+            std::fclose(fp);
+            return false;
+        }
+
         TacticalWeights tmp;
         std::memset(&tmp, 0, sizeof(tmp));
         bool ok = false;
-        if (hdr.version == TMNN_VERSION && hdr.num_hooks == static_cast<uint32_t>(NUM_HOOKS)) {
-            ok = (std::fread(&tmp, sizeof(float), EXPECTED_FLOATS, fp) == EXPECTED_FLOATS);
-        } else if (hdr.version == TMNN_VERSION_V1 && hdr.num_hooks == static_cast<uint32_t>(NUM_HOOKS_V1)) {
-            // Backwards-compatible load of TMNN v1 (3 hooks): hooks[3] & beta[3] remain zero-initialized.
+        bool hasStrat = false;
+
+        if (hdr.version == TMNN_VERSION_V3 && hdr.num_hooks == static_cast<uint32_t>(NUM_HOOKS)) {
+            ok = (std::fread(tmp.beta,  sizeof(float), static_cast<size_t>(NUM_HOOKS), fp) == static_cast<size_t>(NUM_HOOKS))
+              && (std::fread(tmp.W_s1,  sizeof(float), static_cast<size_t>(D_H * D_S), fp) == static_cast<size_t>(D_H * D_S))
+              && (std::fread(tmp.b_s1,  sizeof(float), static_cast<size_t>(D_H),       fp) == static_cast<size_t>(D_H))
+              && (std::fread(tmp.W_s2,  sizeof(float), static_cast<size_t>(D_H * D_H), fp) == static_cast<size_t>(D_H * D_H))
+              && (std::fread(tmp.b_s2,  sizeof(float), static_cast<size_t>(D_H),       fp) == static_cast<size_t>(D_H))
+              && (std::fread(tmp.hooks, sizeof(HookWeights), static_cast<size_t>(NUM_HOOKS), fp) == static_cast<size_t>(NUM_HOOKS));
+            if (ok && dStrat == static_cast<uint32_t>(D_STRAT)) {
+                ok = (std::fread(tmp.W_strat, sizeof(float), static_cast<size_t>(D_H * D_STRAT), fp) == static_cast<size_t>(D_H * D_STRAT));
+                hasStrat = ok;
+            }
+        } else if (hdr.version == TMNN_VERSION_V2 && hdr.num_hooks == static_cast<uint32_t>(NUM_HOOKS_V2) && dStrat == 0u) {
+            // Backwards-compatible load of TMNN v2 (4 hooks, 102,080 B M10/M10C):
+            // hooks[4] = 0, beta[4] = 0, W_strat = 0 -> 0.0 ULP bit-identical!
+            ok = (std::fread(tmp.beta,  sizeof(float), static_cast<size_t>(NUM_HOOKS_V2), fp) == static_cast<size_t>(NUM_HOOKS_V2))
+              && (std::fread(tmp.W_s1,  sizeof(float), static_cast<size_t>(D_H * D_S),    fp) == static_cast<size_t>(D_H * D_S))
+              && (std::fread(tmp.b_s1,  sizeof(float), static_cast<size_t>(D_H),          fp) == static_cast<size_t>(D_H))
+              && (std::fread(tmp.W_s2,  sizeof(float), static_cast<size_t>(D_H * D_H),    fp) == static_cast<size_t>(D_H * D_H))
+              && (std::fread(tmp.b_s2,  sizeof(float), static_cast<size_t>(D_H),          fp) == static_cast<size_t>(D_H))
+              && (std::fread(tmp.hooks, sizeof(HookWeights), static_cast<size_t>(NUM_HOOKS_V2), fp) == static_cast<size_t>(NUM_HOOKS_V2));
+        } else if (hdr.version == TMNN_VERSION_V1 && hdr.num_hooks == static_cast<uint32_t>(NUM_HOOKS_V1) && dStrat == 0u) {
+            // Backwards-compatible load of TMNN v1 (3 hooks): hooks[3..4] = 0, beta[3..4] = 0, W_strat = 0.
             ok = (std::fread(tmp.beta,  sizeof(float), static_cast<size_t>(NUM_HOOKS_V1), fp) == static_cast<size_t>(NUM_HOOKS_V1))
-              && (std::fread(tmp.W_s1,  sizeof(float), static_cast<size_t>(D_H * D_S),     fp) == static_cast<size_t>(D_H * D_S))
-              && (std::fread(tmp.b_s1,  sizeof(float), static_cast<size_t>(D_H),           fp) == static_cast<size_t>(D_H))
-              && (std::fread(tmp.W_s2,  sizeof(float), static_cast<size_t>(D_H * D_H),     fp) == static_cast<size_t>(D_H * D_H))
-              && (std::fread(tmp.b_s2,  sizeof(float), static_cast<size_t>(D_H),           fp) == static_cast<size_t>(D_H))
+              && (std::fread(tmp.W_s1,  sizeof(float), static_cast<size_t>(D_H * D_S),    fp) == static_cast<size_t>(D_H * D_S))
+              && (std::fread(tmp.b_s1,  sizeof(float), static_cast<size_t>(D_H),          fp) == static_cast<size_t>(D_H))
+              && (std::fread(tmp.W_s2,  sizeof(float), static_cast<size_t>(D_H * D_H),    fp) == static_cast<size_t>(D_H * D_H))
+              && (std::fread(tmp.b_s2,  sizeof(float), static_cast<size_t>(D_H),          fp) == static_cast<size_t>(D_H))
               && (std::fread(tmp.hooks, sizeof(HookWeights), static_cast<size_t>(NUM_HOOKS_V1), fp) == static_cast<size_t>(NUM_HOOKS_V1));
         }
         std::fclose(fp);
@@ -1207,6 +1367,9 @@ private:
             }
         }
         m_w = tmp;
+        m_hasStratAdapter = hasStrat;
+        m_loadedVersion = hdr.version;
+        InvalidateStratCacheLocked();
         return true;
     }
 
@@ -1215,10 +1378,13 @@ private:
     float m_temp;
     long long m_mask;
     bool m_weightsLoaded;
+    bool m_hasStratAdapter;
+    uint32_t m_loadedVersion;
     std::FILE* m_logFile;
     uint64_t m_seedBase;
     std::atomic<uint64_t> m_counter;
-    std::mutex m_mutex;
+    mutable StratBiasCacheEntry m_stratCache[MAX_PLAYERS_MASK];
+    mutable std::mutex m_mutex;
 };
 
 } // namespace CivTacticalNN

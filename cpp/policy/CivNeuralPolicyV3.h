@@ -835,6 +835,7 @@ public:
         , m_logFile(NULL)
         , m_seedBase(0x9E3779B97F4A7C15ULL)
         , m_counter(0)
+        , m_cacheGen(0)
     {
         std::memset(m_w, 0, sizeof(Weights));
         std::memset(m_hasZOverride, 0, sizeof(m_hasZOverride));
@@ -1081,6 +1082,7 @@ public:
     bool OppWeightsLoaded() const { return m_oppW != NULL; }
     const Weights& GetWeights() const { return *m_w; }
     const Weights* GetOppWeights() const { return m_oppW; }
+    uint32_t CacheGeneration() const { return m_cacheGen; }
 
     // True if player_id is in the primary bitmask (independent of m_mode).
     bool IsMaskedPrimary(int player_id) const {
@@ -1259,8 +1261,8 @@ public:
         }
         const float beta = ClampF(w.beta[h], BETA_MIN, BETA_MAX);
 
-        // 2. Encode-state cache (16 slots, FNV-1a 64-bit quick-hash + memcmp) storing h_s, s_q, s_k,
-        //    plus 4-slot FiLM(z) cache storing gamma[224], shift[224].
+        // 2. Encode-state cache (32 slots = 16 sets x 2-way hash probe, FNV-1a 64-bit + memcmp)
+        //    storing h_s, s_q, s_k, plus 16-slot FiLM(z) cache storing gamma[224], shift[224].
         const uint8_t uCiv = static_cast<uint8_t>(ClampCiv(static_cast<int>(civ_id)));
         const bool canCacheState = (&w == m_w || &w == m_oppW);
         const float gamma_a = w.gamma_attn[0];
@@ -1289,8 +1291,10 @@ public:
 #if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
             std::lock_guard<std::mutex> lk(m_mutex);
 #endif
-            for (int ci = 0; ci < STATE_CACHE_SIZE; ++ci) {
-                const StateCacheEntry& e = m_stateCache[ci];
+            const int setIdx = static_cast<int>(stateHash & static_cast<uint64_t>(STATE_CACHE_SETS - 1));
+            const int setBase = setIdx * 2;
+            for (int way = 0; way < 2; ++way) {
+                const StateCacheEntry& e = m_stateCache[setBase + way];
                 if (e.valid && e.hash == stateHash && e.wPtr == &w && e.civ_id == uCiv &&
                     std::memcmp(e.s, s, sizeof(float) * D_S) == 0 &&
                     std::memcmp(e.m, m, sizeof(float) * D_M) == 0 &&
@@ -1301,6 +1305,7 @@ public:
                         std::memcpy(s_k, e.s_k, sizeof(float) * ATTN_DIM);
                         sqkReady = true;
                     }
+                    m_stateCacheVictim[setIdx] = static_cast<uint8_t>(1 - way);
                     stateHit = true;
                     break;
                 }
@@ -1336,7 +1341,17 @@ public:
 #if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
                 std::lock_guard<std::mutex> lk(m_mutex);
 #endif
-                StateCacheEntry& dst = m_stateCache[m_stateCacheNext];
+                const int setIdx = static_cast<int>(stateHash & static_cast<uint64_t>(STATE_CACHE_SETS - 1));
+                const int setBase = setIdx * 2;
+                int way = 0;
+                if (!m_stateCache[setBase + 0].valid) {
+                    way = 0;
+                } else if (!m_stateCache[setBase + 1].valid) {
+                    way = 1;
+                } else {
+                    way = static_cast<int>(m_stateCacheVictim[setIdx] & 1u);
+                }
+                StateCacheEntry& dst = m_stateCache[setBase + way];
                 dst.valid = false;
                 dst.wPtr = &w;
                 dst.hash = stateHash;
@@ -1351,7 +1366,7 @@ public:
                     std::memcpy(dst.s_k, s_k, sizeof(float) * ATTN_DIM);
                 }
                 dst.valid = true;
-                m_stateCacheNext = (m_stateCacheNext + 1) & (STATE_CACHE_SIZE - 1);
+                m_stateCacheVictim[setIdx] = static_cast<uint8_t>(1 - way);
 
                 if (!filmHit) {
                     FilmCacheEntry& fdst = m_filmCache[m_filmCacheNext];
@@ -2170,8 +2185,9 @@ private:
         }
     }
 
-    static const int STATE_CACHE_SIZE = 16;
-    static const int FILM_CACHE_SIZE  = 4;
+    static const int STATE_CACHE_SIZE = 32;
+    static const int STATE_CACHE_SETS = STATE_CACHE_SIZE / 2;
+    static const int FILM_CACHE_SIZE  = 16;
     struct StateCacheEntry {
         const Weights* wPtr;
         uint64_t hash;
@@ -2202,13 +2218,14 @@ private:
             m_stateCache[i].hash = 0;
             m_stateCache[i].civ_id = 0;
         }
-        m_stateCacheNext = 0;
+        std::memset(m_stateCacheVictim, 0, sizeof(m_stateCacheVictim));
         for (int i = 0; i < FILM_CACHE_SIZE; ++i) {
             m_filmCache[i].valid = false;
             m_filmCache[i].wPtr = NULL;
             m_filmCache[i].hash = 0;
         }
         m_filmCacheNext = 0;
+        ++m_cacheGen;
     }
 
     Weights* m_w;
@@ -2220,6 +2237,7 @@ private:
     std::FILE* m_logFile;
     uint64_t m_seedBase;
     std::atomic<uint64_t> m_counter;
+    uint32_t m_cacheGen;
     bool m_hasZOverride[NN_MAX_PLAYERS];
     float m_zOverride[NN_MAX_PLAYERS][D_Z];
     bool m_zCacheValid[NN_MAX_PLAYERS];
@@ -2228,7 +2246,7 @@ private:
     float m_plan[NN_MAX_PLAYERS][D_M];
     int m_lastPlanTurn[NN_MAX_PLAYERS];
     mutable StateCacheEntry m_stateCache[STATE_CACHE_SIZE];
-    mutable int m_stateCacheNext;
+    mutable uint8_t m_stateCacheVictim[STATE_CACHE_SETS];
     mutable FilmCacheEntry m_filmCache[FILM_CACHE_SIZE];
     mutable int m_filmCacheNext;
     mutable std::mutex m_mutex;
@@ -2351,6 +2369,39 @@ inline void ExtractLeaderBias10D(CvPlayer* pPlayer, float z[D_Z]) {
     pol.SetCachedZ(pid, civId, z);
 }
 
+// Per-turn EmpireScanCache validated by 6 O(1) scalars (turn, numCities, numUnits, score, warMajor, numPolicies)
+// to skip redundant city/unit/CS/religion/opponent/luxury scans across the 15-35 calls/turn.
+struct EmpireScanCache {
+    bool valid;
+    uint32_t cacheGen;
+    int turn;
+    int numCities;
+    int numUnits;
+    int score;
+    int warMajor;
+    int numPolicies;
+    int coastalCities;
+    bool anyCitySieged;
+    int navalCombatUnits;
+    int totalCombatUnits;
+    int rangedUnits;
+    int siegeUnits;
+    int workerTradeUnits;
+    int csAllies;
+    int relCities;
+    int maxScore;
+    int myRank;
+    int aliveMajors;
+    float nearestMil;
+    float borderThreat;
+    int maxMetEnemyTechs;
+    bool hasNonCityTail;
+    int nTrad;
+    int nProg;
+    int nAuth;
+    int dupLuxTypes;
+};
+
 // 48D empire + Civ Traits + Unique-Unit Power-Spike + Local City State Extractor
 inline void ExtractEmpireStateV2Impl(CvPlayer* pPlayer, float s[D_S], CvCity* pCity, bool empireOnly) {
     std::memset(s, 0, sizeof(float) * D_S);
@@ -2384,53 +2435,169 @@ inline void ExtractEmpireStateV2Impl(CvPlayer* pPlayer, float s[D_S], CvCity* pC
     const int recMil = pPlayer->GetMilitaryAI() ? std::max(1, pPlayer->GetMilitaryAI()->GetRecommendedMilitarySize()) : 1;
     const int score = pPlayer->GetScore();
 
-    // Fused single city loop (coastalCities + anyCitySieged)
+    static EmpireScanCache s_empScanCache[NN_MAX_PLAYERS];
+    const int pid = static_cast<int>(pPlayer->GetID());
+    const uint32_t curCacheGen = Policy::Instance().CacheGeneration();
+    EmpireScanCache* pScanCache = (pid >= 0 && pid < NN_MAX_PLAYERS) ? &s_empScanCache[pid] : NULL;
+    const bool scanHit = (pScanCache != NULL
+        && pScanCache->valid
+        && pScanCache->cacheGen == curCacheGen
+        && pScanCache->turn == turn
+        && pScanCache->numCities == numCities
+        && pScanCache->numUnits == numUnits
+        && pScanCache->score == score
+        && pScanCache->warMajor == warMajor
+        && pScanCache->numPolicies == numPolicies);
+
     int coastalCities = 0;
     bool anyCitySieged = false;
-    int cityLoop = 0;
-    for (CvCity* c = pPlayer->firstCity(&cityLoop); c != NULL; c = pPlayer->nextCity(&cityLoop)) {
-        if (c->isCoastal()) ++coastalCities;
-        if (!anyCitySieged && c->isUnderSiege()) anyCitySieged = true;
-    }
-
-    // Fused single unit loop (naval/combat share + army composition when non-city tail needed)
-    const bool needNonCityTail = (!pCity && !empireOnly);
     int navalCombatUnits = 0;
     int totalCombatUnits = 0;
     int rangedUnits = 0;
     int siegeUnits = 0;
     int workerTradeUnits = 0;
-    int unitLoop = 0;
-    for (CvUnit* u = pPlayer->firstUnit(&unitLoop); u != NULL; u = pPlayer->nextUnit(&unitLoop)) {
-        if (u->IsCombatUnit()) {
-            ++totalCombatUnits;
-            if (u->getDomainType() == DOMAIN_SEA) ++navalCombatUnits;
-            if (needNonCityTail) {
+    int csAllies = 0;
+    int relCities = 0;
+    int maxScore = std::max(1, score);
+    int myRank = 0;
+    int aliveMajors = 0;
+    float nearestMil = 0.0f;
+    float borderThreat = 0.0f;
+    int maxMetEnemyTechs = -1;
+
+    (void)warAll;
+
+    if (scanHit) {
+        coastalCities    = pScanCache->coastalCities;
+        anyCitySieged    = pScanCache->anyCitySieged;
+        navalCombatUnits = pScanCache->navalCombatUnits;
+        totalCombatUnits = pScanCache->totalCombatUnits;
+        rangedUnits      = pScanCache->rangedUnits;
+        siegeUnits       = pScanCache->siegeUnits;
+        workerTradeUnits = pScanCache->workerTradeUnits;
+        csAllies         = pScanCache->csAllies;
+        relCities        = pScanCache->relCities;
+        maxScore         = pScanCache->maxScore;
+        myRank           = pScanCache->myRank;
+        aliveMajors      = pScanCache->aliveMajors;
+        nearestMil       = pScanCache->nearestMil;
+        borderThreat     = pScanCache->borderThreat;
+        maxMetEnemyTechs = pScanCache->maxMetEnemyTechs;
+    } else {
+        // Fused single city loop (coastalCities + anyCitySieged)
+        int cityLoop = 0;
+        for (CvCity* c = pPlayer->firstCity(&cityLoop); c != NULL; c = pPlayer->nextCity(&cityLoop)) {
+            if (c->isCoastal()) ++coastalCities;
+            if (!anyCitySieged && c->isUnderSiege()) anyCitySieged = true;
+        }
+
+        // Fused single unit loop (naval/combat share + army composition cached for all calls this turn)
+        int unitLoop = 0;
+        for (CvUnit* u = pPlayer->firstUnit(&unitLoop); u != NULL; u = pPlayer->nextUnit(&unitLoop)) {
+            if (u->IsCombatUnit()) {
+                ++totalCombatUnits;
+                if (u->getDomainType() == DOMAIN_SEA) ++navalCombatUnits;
                 const UnitAITypes eUAI = u->AI_getUnitAIType();
                 if (eUAI == UNITAI_CITY_BOMBARD) ++siegeUnits;
                 else if (u->IsCanAttackRanged()) ++rangedUnits;
-            }
-        } else if (needNonCityTail) {
-            const UnitAITypes eUAI = u->AI_getUnitAIType();
-            if (eUAI == UNITAI_WORKER || eUAI == UNITAI_WORKER_SEA || eUAI == UNITAI_TRADE_UNIT || u->isTrade()) {
-                ++workerTradeUnits;
+            } else {
+                const UnitAITypes eUAI = u->AI_getUnitAIType();
+                if (eUAI == UNITAI_WORKER || eUAI == UNITAI_WORKER_SEA || eUAI == UNITAI_TRADE_UNIT || u->isTrade()) {
+                    ++workerTradeUnits;
+                }
             }
         }
-    }
 
-    int csAllies = 0;
-    for (int iMinor = MAX_MAJOR_CIVS; iMinor < MAX_CIV_PLAYERS; ++iMinor) {
-        CvPlayer& kMinor = GET_PLAYER((PlayerTypes)iMinor);
-        if (kMinor.isAlive() && kMinor.isMinorCiv() && kMinor.GetMinorCivAI() && kMinor.GetMinorCivAI()->IsAllies(pPlayer->GetID())) {
-            ++csAllies;
+        for (int iMinor = MAX_MAJOR_CIVS; iMinor < MAX_CIV_PLAYERS; ++iMinor) {
+            CvPlayer& kMinor = GET_PLAYER((PlayerTypes)iMinor);
+            if (kMinor.isAlive() && kMinor.isMinorCiv() && kMinor.GetMinorCivAI() && kMinor.GetMinorCivAI()->IsAllies(pPlayer->GetID())) {
+                ++csAllies;
+            }
         }
-    }
 
-    int relCities = 0;
-    if (pPlayer->GetReligions()) {
-        ReligionTypes eRel = pPlayer->GetReligions()->GetOwnedReligion();
-        if (eRel != NO_RELIGION && GC.getGame().GetGameReligions()) {
-            relCities = GC.getGame().GetGameReligions()->GetNumCitiesFollowing(eRel);
+        if (pPlayer->GetReligions()) {
+            ReligionTypes eRel = pPlayer->GetReligions()->GetOwnedReligion();
+            if (eRel != NO_RELIGION && GC.getGame().GetGameReligions()) {
+                relCities = GC.getGame().GetGameReligions()->GetNumCitiesFollowing(eRel);
+            }
+        }
+
+        // Lightweight opponent observability scan (cached per turn)
+        int bestProx = -1;
+        CvDiplomacyAI* pDiplo = pPlayer->GetDiplomacyAI();
+        const CvTeam& kMyTeam = GET_TEAM(pPlayer->getTeam());
+        for (int iP = 0; iP < MAX_MAJOR_CIVS; ++iP) {
+            PlayerTypes eOther = (PlayerTypes)iP;
+            CvPlayer& kOther = GET_PLAYER(eOther);
+            if (!kOther.isAlive()) continue;
+            ++aliveMajors;
+            const int oScore = std::max(1, kOther.GetScore());
+            if (oScore > maxScore) maxScore = oScore;
+            if (eOther == pPlayer->GetID()) continue;
+            if (oScore > score) ++myRank;
+
+            // Strict fog-of-war fairness: never peek unmet civ tech, proximity, military might, or border threat.
+            if (!kMyTeam.isHasMet(kOther.getTeam())) continue;
+            const int oTechs = GET_TEAM(kOther.getTeam()).GetTeamTechs()->GetNumTechsKnown();
+            if (oTechs > maxMetEnemyTechs) maxMetEnemyTechs = oTechs;
+
+            const int prox = static_cast<int>(pPlayer->GetProximityToPlayer(eOther));
+            const float oMil = static_cast<float>(std::max(1, kOther.GetMilitaryMight()));
+            if (prox > bestProx || (prox == bestProx && oMil > nearestMil)) {
+                bestProx = prox;
+                nearestMil = oMil;
+            }
+            if (pDiplo && prox >= 2) {
+                float t = 0.0f;
+                if (pDiplo->IsAtWar(eOther)) {
+                    t = 1.0f;
+                } else {
+                    const CivApproachTypes eMyApp = pDiplo->GetCivApproach(eOther);
+                    float tMine = 0.0f;
+                    if (eMyApp <= CIV_APPROACH_HOSTILE) tMine = 0.65f;
+                    else if (eMyApp == CIV_APPROACH_DECEPTIVE || eMyApp == CIV_APPROACH_GUARDED) tMine = 0.35f;
+
+                    float tTheirs = 0.0f;
+                    CvDiplomacyAI* pOtherDiplo = kOther.GetDiplomacyAI();
+                    if (pOtherDiplo) {
+                        const CivApproachTypes eTheirApp = pOtherDiplo->GetSurfaceApproach(pPlayer->GetID());
+                        if (eTheirApp <= CIV_APPROACH_HOSTILE) tTheirs = 0.65f;
+                        else if (eTheirApp == CIV_APPROACH_DECEPTIVE || eTheirApp == CIV_APPROACH_GUARDED) tTheirs = 0.35f;
+                    }
+                    t = std::max(tMine, tTheirs);
+                }
+                t *= ClampF(static_cast<float>(prox) / 4.0f, 0.25f, 1.0f);
+                if (t > borderThreat) borderThreat = t;
+            }
+        }
+        if (anyCitySieged) borderThreat = ClampF(borderThreat + 0.5f, 0.0f, 2.0f);
+        borderThreat = ClampF(borderThreat, 0.0f, 2.0f);
+
+        if (pScanCache != NULL) {
+            pScanCache->valid            = true;
+            pScanCache->cacheGen         = curCacheGen;
+            pScanCache->turn             = turn;
+            pScanCache->numCities        = numCities;
+            pScanCache->numUnits         = numUnits;
+            pScanCache->score            = score;
+            pScanCache->warMajor         = warMajor;
+            pScanCache->numPolicies      = numPolicies;
+            pScanCache->coastalCities    = coastalCities;
+            pScanCache->anyCitySieged    = anyCitySieged;
+            pScanCache->navalCombatUnits = navalCombatUnits;
+            pScanCache->totalCombatUnits = totalCombatUnits;
+            pScanCache->rangedUnits      = rangedUnits;
+            pScanCache->siegeUnits       = siegeUnits;
+            pScanCache->workerTradeUnits = workerTradeUnits;
+            pScanCache->csAllies         = csAllies;
+            pScanCache->relCities        = relCities;
+            pScanCache->maxScore         = maxScore;
+            pScanCache->myRank           = myRank;
+            pScanCache->aliveMajors      = aliveMajors;
+            pScanCache->nearestMil       = nearestMil;
+            pScanCache->borderThreat     = borderThreat;
+            pScanCache->maxMetEnemyTechs = maxMetEnemyTechs;
+            pScanCache->hasNonCityTail   = false;
         }
     }
 
@@ -2513,65 +2680,6 @@ inline void ExtractEmpireStateV2Impl(CvPlayer* pPlayer, float s[D_S], CvCity* pC
     s[9]  = ClampF(happy / 25.0f, -2.0f, 2.0f);
     s[10] = ClampF(std::log1p(std::max(0.0f, milMight)) / 8.0f, -2.0f, 2.0f);
     s[11] = ClampF(std::log1p(static_cast<float>(std::max(0, numMil))) / 4.0f, -2.0f, 2.0f);
-    // Lightweight opponent observability scan BEFORE if (pCity) so BOTH H0_CITY_PROD and Plan Memory GRU
-    // (s[0..35]) see opponent tech gap, border threat, nearest military ratio, and runaway score ratio online.
-    (void)numUnits;
-    (void)warAll;
-    int maxScore = std::max(1, score);
-    int myRank = 0;
-    int aliveMajors = 0;
-    int bestProx = -1;
-    float nearestMil = 0.0f;
-    float borderThreat = 0.0f;
-    int maxMetEnemyTechs = -1;
-    CvDiplomacyAI* pDiplo = pPlayer->GetDiplomacyAI();
-    const CvTeam& kMyTeam = GET_TEAM(pPlayer->getTeam());
-    for (int iP = 0; iP < MAX_MAJOR_CIVS; ++iP) {
-        PlayerTypes eOther = (PlayerTypes)iP;
-        CvPlayer& kOther = GET_PLAYER(eOther);
-        if (!kOther.isAlive()) continue;
-        ++aliveMajors;
-        const int oScore = std::max(1, kOther.GetScore());
-        if (oScore > maxScore) maxScore = oScore;
-        if (eOther == pPlayer->GetID()) continue;
-        if (oScore > score) ++myRank;
-
-        // Strict fog-of-war fairness: never peek unmet civ tech, proximity, military might, or border threat.
-        if (!kMyTeam.isHasMet(kOther.getTeam())) continue;
-        const int oTechs = GET_TEAM(kOther.getTeam()).GetTeamTechs()->GetNumTechsKnown();
-        if (oTechs > maxMetEnemyTechs) maxMetEnemyTechs = oTechs;
-
-        const int prox = static_cast<int>(pPlayer->GetProximityToPlayer(eOther));
-        const float oMil = static_cast<float>(std::max(1, kOther.GetMilitaryMight()));
-        if (prox > bestProx || (prox == bestProx && oMil > nearestMil)) {
-            bestProx = prox;
-            nearestMil = oMil;
-        }
-        if (pDiplo && prox >= 2) {
-            float t = 0.0f;
-            if (pDiplo->IsAtWar(eOther)) {
-                t = 1.0f;
-            } else {
-                const CivApproachTypes eMyApp = pDiplo->GetCivApproach(eOther);
-                float tMine = 0.0f;
-                if (eMyApp <= CIV_APPROACH_HOSTILE) tMine = 0.65f;
-                else if (eMyApp == CIV_APPROACH_DECEPTIVE || eMyApp == CIV_APPROACH_GUARDED) tMine = 0.35f;
-
-                float tTheirs = 0.0f;
-                CvDiplomacyAI* pOtherDiplo = kOther.GetDiplomacyAI();
-                if (pOtherDiplo) {
-                    const CivApproachTypes eTheirApp = pOtherDiplo->GetSurfaceApproach(pPlayer->GetID());
-                    if (eTheirApp <= CIV_APPROACH_HOSTILE) tTheirs = 0.65f;
-                    else if (eTheirApp == CIV_APPROACH_DECEPTIVE || eTheirApp == CIV_APPROACH_GUARDED) tTheirs = 0.35f;
-                }
-                t = std::max(tMine, tTheirs);
-            }
-            t *= ClampF(static_cast<float>(prox) / 4.0f, 0.25f, 1.0f);
-            if (t > borderThreat) borderThreat = t;
-        }
-    }
-    if (anyCitySieged) borderThreat = ClampF(borderThreat + 0.5f, 0.0f, 2.0f);
-    borderThreat = ClampF(borderThreat, 0.0f, 2.0f);
     const float techGap = (maxMetEnemyTechs >= 0) ? ClampF(static_cast<float>(maxMetEnemyTechs - numTechs) / 10.0f, -1.5f, 2.0f) : 0.0f;
     const float nearestMilRatio = (nearestMil > 0.0f) ? ClampF(std::log((nearestMil + 1.0f) / (std::max(0.0f, milMight) + 1.0f)), -2.0f, 2.0f) : 0.0f;
     const float scoreRatio = ClampF(static_cast<float>(std::max(1, score)) / static_cast<float>(maxScore), 0.0f, 1.5f);
@@ -2627,41 +2735,55 @@ inline void ExtractEmpireStateV2Impl(CvPlayer* pPlayer, float s[D_S], CvCity* pC
         // Non-city hooks (H1..H6): pack Global Rank, Runaway Ratio, Nearest-Neighbor Threat,
         // Opening Policy Trees (cached IDs), Army Composition (fused loop) & Luxury/Happiness Pressure
         int nTrad = 0, nProg = 0, nAuth = 0;
-        if (pPlayer->GetPlayerPolicies()) {
-            static int s_cachedNumBranches = -1;
-            static PolicyBranchTypes s_eTrad = NO_POLICY_BRANCH_TYPE;
-            static PolicyBranchTypes s_eProg = NO_POLICY_BRANCH_TYPE;
-            static PolicyBranchTypes s_eAuth = NO_POLICY_BRANCH_TYPE;
-            const int numBranches = GC.getNumPolicyBranchInfos();
-            if (s_cachedNumBranches != numBranches) {
-                s_eTrad = (PolicyBranchTypes)GC.getInfoTypeForString("POLICY_BRANCH_TRADITION", true);
-                s_eProg = (PolicyBranchTypes)GC.getInfoTypeForString("POLICY_BRANCH_LIBERTY", true);
-                s_eAuth = (PolicyBranchTypes)GC.getInfoTypeForString("POLICY_BRANCH_HONOR", true);
-                s_cachedNumBranches = numBranches;
-            }
-            if (s_eTrad != NO_POLICY_BRANCH_TYPE) nTrad = pPlayer->GetPlayerPolicies()->GetNumPoliciesOwnedInBranch(s_eTrad);
-            if (s_eProg != NO_POLICY_BRANCH_TYPE) nProg = pPlayer->GetPlayerPolicies()->GetNumPoliciesOwnedInBranch(s_eProg);
-            if (s_eAuth != NO_POLICY_BRANCH_TYPE) nAuth = pPlayer->GetPlayerPolicies()->GetNumPoliciesOwnedInBranch(s_eAuth);
-        }
-
-        // Excess/duplicate tradeable luxuries (cached luxury resource ID list)
-        static int s_cachedNumRes = -1;
-        static int s_luxIds[128];
-        static int s_numLux = 0;
-        const int iNumRes = GC.getNumResourceInfos();
-        if (s_cachedNumRes != iNumRes) {
-            s_numLux = 0;
-            for (int r = 0; r < iNumRes; ++r) {
-                CvResourceInfo* pkRes = GC.getResourceInfo((ResourceTypes)r);
-                if (pkRes && pkRes->getResourceUsage() == RESOURCEUSAGE_LUXURY && s_numLux < 128) {
-                    s_luxIds[s_numLux++] = r;
-                }
-            }
-            s_cachedNumRes = iNumRes;
-        }
         int dupLuxTypes = 0;
-        for (int li = 0; li < s_numLux; ++li) {
-            if (pPlayer->getNumResourceTotal((ResourceTypes)s_luxIds[li], false) >= 2) ++dupLuxTypes;
+        if (pScanCache != NULL && pScanCache->hasNonCityTail) {
+            nTrad = pScanCache->nTrad;
+            nProg = pScanCache->nProg;
+            nAuth = pScanCache->nAuth;
+            dupLuxTypes = pScanCache->dupLuxTypes;
+        } else {
+            if (pPlayer->GetPlayerPolicies()) {
+                static int s_cachedNumBranches = -1;
+                static PolicyBranchTypes s_eTrad = NO_POLICY_BRANCH_TYPE;
+                static PolicyBranchTypes s_eProg = NO_POLICY_BRANCH_TYPE;
+                static PolicyBranchTypes s_eAuth = NO_POLICY_BRANCH_TYPE;
+                const int numBranches = GC.getNumPolicyBranchInfos();
+                if (s_cachedNumBranches != numBranches) {
+                    s_eTrad = (PolicyBranchTypes)GC.getInfoTypeForString("POLICY_BRANCH_TRADITION", true);
+                    s_eProg = (PolicyBranchTypes)GC.getInfoTypeForString("POLICY_BRANCH_LIBERTY", true);
+                    s_eAuth = (PolicyBranchTypes)GC.getInfoTypeForString("POLICY_BRANCH_HONOR", true);
+                    s_cachedNumBranches = numBranches;
+                }
+                if (s_eTrad != NO_POLICY_BRANCH_TYPE) nTrad = pPlayer->GetPlayerPolicies()->GetNumPoliciesOwnedInBranch(s_eTrad);
+                if (s_eProg != NO_POLICY_BRANCH_TYPE) nProg = pPlayer->GetPlayerPolicies()->GetNumPoliciesOwnedInBranch(s_eProg);
+                if (s_eAuth != NO_POLICY_BRANCH_TYPE) nAuth = pPlayer->GetPlayerPolicies()->GetNumPoliciesOwnedInBranch(s_eAuth);
+            }
+
+            // Excess/duplicate tradeable luxuries (cached luxury resource ID list)
+            static int s_cachedNumRes = -1;
+            static int s_luxIds[128];
+            static int s_numLux = 0;
+            const int iNumRes = GC.getNumResourceInfos();
+            if (s_cachedNumRes != iNumRes) {
+                s_numLux = 0;
+                for (int r = 0; r < iNumRes; ++r) {
+                    CvResourceInfo* pkRes = GC.getResourceInfo((ResourceTypes)r);
+                    if (pkRes && pkRes->getResourceUsage() == RESOURCEUSAGE_LUXURY && s_numLux < 128) {
+                        s_luxIds[s_numLux++] = r;
+                    }
+                }
+                s_cachedNumRes = iNumRes;
+            }
+            for (int li = 0; li < s_numLux; ++li) {
+                if (pPlayer->getNumResourceTotal((ResourceTypes)s_luxIds[li], false) >= 2) ++dupLuxTypes;
+            }
+            if (pScanCache != NULL) {
+                pScanCache->nTrad = nTrad;
+                pScanCache->nProg = nProg;
+                pScanCache->nAuth = nAuth;
+                pScanCache->dupLuxTypes = dupLuxTypes;
+                pScanCache->hasNonCityTail = true;
+            }
         }
 
         const int denomRank = std::max(1, aliveMajors - 1);

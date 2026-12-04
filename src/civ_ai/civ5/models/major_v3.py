@@ -459,13 +459,18 @@ class SimBaValueHeadV3(nn.Module):
         hook_id: torch.Tensor,
         scenario_ctx: Optional[torch.Tensor] = None,
         return_rank_logits: bool = False,
+        compute_expectation: bool = True,
     ):
         x = self.encode_trunk(s, m, z, e_civ_detached, hook_id, scenario_ctx=scenario_ctx)
         win_out = self.v_win(x)
         shape_out = self.v_shape(x)
         if self.use_hl_gauss:
-            v_win = (F.softmax(win_out.float(), dim=-1) * self.win_supports).sum(dim=-1)
-            v_shape = (F.softmax(shape_out.float(), dim=-1) * self.shape_supports).sum(dim=-1)
+            if compute_expectation:
+                v_win = (F.softmax(win_out.float(), dim=-1) * self.win_supports).sum(dim=-1)
+                v_shape = (F.softmax(shape_out.float(), dim=-1) * self.shape_supports).sum(dim=-1)
+            else:
+                v_win = None
+                v_shape = None
         else:
             v_win = win_out.squeeze(-1)
             v_shape = shape_out.squeeze(-1)
@@ -1098,8 +1103,9 @@ def build_hook_dispatch(
     order_t = torch.from_numpy(order_np)
     inv_t = torch.from_numpy(inv_np)
     if device is not None:
-        order_t = order_t.to(device)
-        inv_t = inv_t.to(device)
+        nb = (device.type == "cuda")
+        order_t = order_t.to(device, non_blocking=nb)
+        inv_t = inv_t.to(device, non_blocking=nb)
     return order_t, inv_t, counts
 
 
@@ -1508,6 +1514,7 @@ class CivNeuralPolicyNetV3(nn.Module):
         scenario_ctx: Optional[torch.Tensor] = None,
         hook_dispatch: Optional[Tuple[torch.Tensor, torch.Tensor, Sequence[int]]] = None,
         compute_value: bool = True,
+        compute_expectation: bool = True,
     ):
         """Compute candidate logits, decoupled HL-Gauss values, and optional aux predictions.
 
@@ -1749,7 +1756,13 @@ class CivNeuralPolicyNetV3(nn.Module):
         # Strictly decoupled SimBa HL-Gauss critic (zero critic grads leak to actor)
         if return_value_logits:
             v_win, v_shape, win_logits, shape_logits = self.value_head.forward_with_logits(
-                s, m.detach(), z, e_civ.detach(), hook_id, scenario_ctx=scenario_ctx
+                s,
+                m.detach(),
+                z,
+                e_civ.detach(),
+                hook_id,
+                scenario_ctx=scenario_ctx,
+                compute_expectation=compute_expectation,
             )
             if return_aux:
                 aux_out = self.aux_head(h_s, m)

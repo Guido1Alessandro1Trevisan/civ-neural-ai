@@ -19,6 +19,7 @@ import contextlib
 import csv
 import io
 import math
+import re
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -341,6 +342,42 @@ def _csv_source_available(src: Optional[Union[str, Path, bytes, bytearray, memor
     return Path(src).exists()
 
 
+_RE_STDOUT_GAME_OVER = re.compile(
+    r"game over on turn\s+(\d+):\s+winning team\s+(-?\d+),\s+victory type\s+(-?\d+)",
+    re.IGNORECASE,
+)
+_RE_VICTORY_ID = re.compile(r"victory_id\s*=\s*(-?\d+)", re.IGNORECASE)
+
+
+def _read_stdout_text(
+    src: Optional[Union[str, Path, bytes, bytearray, memoryview, io.BytesIO, io.StringIO]],
+) -> str:
+    """Read optional civ5-headless stdout from bytes, stream, Path, file-path str, or raw text."""
+    if src is None:
+        return ""
+    if isinstance(src, (bytes, bytearray, memoryview)):
+        return bytes(src).decode("utf-8", errors="replace")
+    if isinstance(src, io.BytesIO):
+        return src.getvalue().decode("utf-8", errors="replace")
+    if isinstance(src, io.StringIO):
+        return src.getvalue()
+    if isinstance(src, Path):
+        if src.is_file():
+            return src.read_text(encoding="utf-8", errors="replace")
+        return ""
+    s = str(src)
+    if not s:
+        return ""
+    if "\n" not in s and "\r" not in s and len(s) < 1024:
+        try:
+            p = Path(s)
+            if p.is_file():
+                return p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            pass
+    return s
+
+
 # Wave 9A Solvency-Gated VTS weights (zero Wonder points, zero culture distraction on T200):
 #   0.24*sci + 0.10*tech + 0.15*prod + 0.15*pop + 0.18*cities + 0.18*mil = 1.00
 VTS_CORE_WEIGHTS: Tuple[Tuple[str, float], ...] = (
@@ -535,6 +572,7 @@ def parse_game_outcomes_v2(
     wars_csv: Optional[Union[str, Path, bytes, bytearray, memoryview, io.BytesIO, io.StringIO]] = None,
     events_csv: Optional[Union[str, Path, bytes, bytearray, memoryview, io.BytesIO, io.StringIO]] = None,
     use_vts_terminal: bool = True,
+    stdout_txt: Optional[Union[str, Path, bytes, bytearray, memoryview, io.BytesIO, io.StringIO]] = None,
 ) -> GameOutcomeTableV2:
     """Parse summary.csv (+ optional wars.csv, events.csv) into 10D share-based potentials & R_win.
 
@@ -666,7 +704,23 @@ def parse_game_outcomes_v2(
                 pa = _safe_int(row, "a", -1)
                 pb = _safe_int(row, "b", -1)
                 if etype in ("victory", "win", "game_victory") and pa >= 0:
-                    true_winner_from_events = pa
+                    vic_id_ev: Optional[int] = None
+                    raw_vid = row.get("victory_id")
+                    if raw_vid is not None and str(raw_vid).strip() != "":
+                        try:
+                            vic_id_ev = int(str(raw_vid).strip())
+                        except ValueError:
+                            vic_id_ev = None
+                    if vic_id_ev is None:
+                        m_vid = _RE_VICTORY_ID.search(row.get("detail") or "")
+                        if m_vid is not None:
+                            try:
+                                vic_id_ev = int(m_vid.group(1))
+                            except ValueError:
+                                vic_id_ev = None
+                    # Exclude Time/Score (vic_id == 0) and non-victory/invalid (vic_id < 0)
+                    if vic_id_ev is None or vic_id_ev > 0:
+                        true_winner_from_events = pa
                 elif etype == "capture":
                     if pa in captures_by_player:
                         captures_by_player[pa].append(t)
@@ -692,6 +746,17 @@ def parse_game_outcomes_v2(
         losses_by_player[p].sort()
         opportunistic_by_player[p].sort()
 
+    # 3b. Read optional stdout.txt: parse "game over on turn X: winning team Y, victory type Z"
+    #     where vic_id > 0 (excluding vic_id == 0 Time/Score and vic_id < 0).
+    true_winner_from_stdout: int = -1
+    stdout_text = _read_stdout_text(stdout_txt)
+    if stdout_text:
+        for m_go in _RE_STDOUT_GAME_OVER.finditer(stdout_text):
+            win_team = int(m_go.group(2))
+            vic_id_out = int(m_go.group(3))
+            if vic_id_out > 0 and win_team >= 0:
+                true_winner_from_stdout = win_team
+
     # 4. Compute terminal R_win (distinguish true victory from turn-limit truncation)
     final_rows = by_turn[max_turn]
     alive_at_end: Dict[int, bool] = {
@@ -706,8 +771,12 @@ def parse_game_outcomes_v2(
     alive_players = [p for p in players if alive_at_end[p]]
     score_leader = max(alive_players, key=lambda p: final_scores[p]) if alive_players else -1
 
-    # Detect true victory from explicit summary/events victory columns or last-civ-standing
-    true_winner = true_winner_from_csv if true_winner_from_csv >= 0 else true_winner_from_events
+    # Detect true victory from explicit summary/events/stdout victory signals or last-civ-standing
+    true_winner = (
+        true_winner_from_csv
+        if true_winner_from_csv >= 0
+        else (true_winner_from_events if true_winner_from_events >= 0 else true_winner_from_stdout)
+    )
     if true_winner < 0 and len(alive_players) == 1 and len(players) > 1:
         true_winner = alive_players[0]
     true_victory = true_winner >= 0 and true_winner in players
@@ -1129,6 +1198,7 @@ def compute_effective_terminal_r_win(
     summary_csv: Optional[Any] = None,
     wars_csv: Optional[Any] = None,
     events_csv: Optional[Any] = None,
+    victory_focus: bool = False,
 ) -> Dict[int, float]:
     """Single-source-of-truth terminal `r_win` map shared by Major and all specialist brains.
 
@@ -1213,6 +1283,22 @@ def compute_effective_terminal_r_win(
                 leader_bonus = 0.15 if (outcomes.winner_player >= 0 and pid == outcomes.winner_player) else 0.0
                 term_w = float(max(-0.95, min(1.35, base_asym + leader_bonus)))
 
+        if victory_focus:
+            if outcomes.true_victory:
+                if outcomes.winner_player >= 0 and pid == outcomes.winner_player:
+                    term_w = 1.25
+                elif is_alive:
+                    term_w = -0.50
+                else:
+                    t_death = max(0, min(max_turn_denom, int(outcomes.last_alive_turn.get(pid, 0))))
+                    term_w = float(-1.20 + 0.15 * (float(t_death) / float(max_turn_denom)))
+            elif is_alive:
+                # External turn-limit cutoff: keep attenuated VTS tiebreak so true victories dominate
+                term_w = float(0.35 * term_w)
+            elif not is_asymmetric:
+                t_death = max(0, min(max_turn_denom, int(outcomes.last_alive_turn.get(pid, 0))))
+                term_w = float(-1.20 + 0.15 * (float(t_death) / float(max_turn_denom)))
+
         eff[int(pid)] = float(term_w)
     return eff
 
@@ -1229,6 +1315,7 @@ def compute_decomposed_returns_v2(
     summary_csv: Optional[Any] = None,
     wars_csv: Optional[Any] = None,
     events_csv: Optional[Any] = None,
+    victory_focus: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Compute per-step discounted (R_win, R_shape) for every decision in `traj`.
 
@@ -1513,6 +1600,7 @@ def compute_decomposed_returns_v2(
         summary_csv=summary_csv,
         wars_csv=wars_csv,
         events_csv=events_csv,
+        victory_focus=victory_focus,
     )
 
     for pid, p_idx in p_indices_map.items():
@@ -1770,10 +1858,12 @@ class CivTrajectoryDatasetV2(Dataset):
                 continue
             wars_path = gdir / "wars.csv"
             events_path = gdir / "events.csv"
+            stdout_path = gdir / "stdout.txt"
             outcomes = parse_game_outcomes_v2(
                 summary_path,
                 wars_csv=wars_path if wars_path.exists() else None,
                 events_csv=events_path if events_path.exists() else None,
+                stdout_txt=stdout_path if stdout_path.exists() else None,
             )
             rw, rs = compute_decomposed_returns_v2(
                 traj, outcomes, gamma=self.gamma, gamma_win=self.gamma_win, gamma_shape=self.gamma_shape
