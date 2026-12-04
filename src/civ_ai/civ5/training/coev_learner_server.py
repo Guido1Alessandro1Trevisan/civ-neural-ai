@@ -1594,6 +1594,11 @@ def parse_coev_episode_tar_bytes(
     nn_won: Optional[bool] = None
     winner_player: int = -1
     eff_term_r_win: Dict[int, float] = {}
+    is_asym_game = (bucket in ("hard_scenario", "boss_raid")) or (
+        bucket == "save_fork_grpo"
+        and str(handicap or "HANDICAP_PRINCE") != "HANDICAP_PRINCE"
+        and int(handicap_pct or 0) > 0
+    )
     if summary_bytes:
         try:
             outcomes = parse_game_outcomes_v2(summary_bytes, wars_csv=wars_bytes, events_csv=events_bytes)
@@ -1601,7 +1606,7 @@ def parse_coev_episode_tar_bytes(
             if callable(_eff_rw_fn):
                 eff_term_r_win = _eff_rw_fn(
                     outcomes,
-                    is_asymmetric=(bucket in ("hard_scenario", "boss_raid")),
+                    is_asymmetric=is_asym_game,
                     v_true_weights=v_true_adjudicator_path,
                     summary_csv=summary_bytes,
                     wars_csv=wars_bytes,
@@ -1634,7 +1639,7 @@ def parse_coev_episode_tar_bytes(
                 gamma=major_gamma,
                 gamma_win=major_gamma,
                 gamma_shape=major_gamma_shape,
-                is_asymmetric=(bucket in ("hard_scenario", "boss_raid")),
+                is_asymmetric=is_asym_game,
                 v_true_weights=v_true_adjudicator_path,
                 summary_csv=summary_bytes,
                 wars_csv=wars_bytes,
@@ -5558,7 +5563,10 @@ class CoEvLearnerServer:
         shared_map_seed = self._match_rng.randint(1, 2_000_000_000)
         num_civs = int(self.args.num_civs)
         turns = int(self.crn_hard_turns)
-        major_mask = 0x7 if self._match_rng.random() < 0.5 else 0x38
+        if handicap == "HANDICAP_PRINCE" and self._match_rng.random() < 0.30:
+            major_mask = 1 << self._match_rng.randrange(max(1, num_civs))
+        else:
+            major_mask = 0x7 if self._match_rng.random() < 0.5 else 0x38
 
         major_latest = self.pools["major"].get_latest()
         cs_latest = self.pools["citystate"].get_latest()

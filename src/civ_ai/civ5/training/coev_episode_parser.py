@@ -944,7 +944,11 @@ def pack_episode_coev1(
     job_bytes = _read_first_existing(gpath, ("job.json",))
     traj_bytes = _read_first_existing(gpath, ("traj_v2.cvtraj", "traj.cvtraj"))
 
-    is_asym = bucket in ("hard_scenario", "boss_raid")
+    is_asym = (bucket in ("hard_scenario", "boss_raid")) or (
+        bucket == "save_fork_grpo"
+        and handicap != "HANDICAP_PRINCE"
+        and handicap_pct > 0
+    )
     outcomes = None
     eff_r_win_map: Dict[int, float] = {}
     player_r_win: Dict[int, float] = {}

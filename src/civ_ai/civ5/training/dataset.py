@@ -912,7 +912,7 @@ def parse_game_outcomes_v2(
         cap_map = {p: float(cap_ptr[p]) for p in players}
         opp_map = {p: float(opp_ptr[p]) for p in players}
         tall_map = {
-            p: pop_map[p] / max(cities_map[p], 1.0)
+            p: pop_map[p] / math.sqrt(max(cities_map[p], 1.0))
             if t_rows.get(p, {}).get("alive", 1.0) > 0.5
             else 0.0
             for p in players
@@ -940,15 +940,15 @@ def parse_game_outcomes_v2(
             else:
                 diplo_gold = 0.55 * _centered_share(gpt_map, p) + 0.45 * _centered_share(gold_map, p)
 
-            # 5: wonder_culture
+            # 5: wonder_culture (policy + culture driven, capped wonder share to avoid suicidal T50 wonder spam)
             if has_culture_col:
                 wonder_cult = (
-                    0.40 * _centered_share(wonders_map, p)
-                    + 0.35 * _centered_share(policies_map, p)
-                    + 0.25 * _centered_share(culture_map, p)
+                    0.25 * _centered_share(wonders_map, p)
+                    + 0.45 * _centered_share(policies_map, p)
+                    + 0.30 * _centered_share(culture_map, p)
                 )
             else:
-                wonder_cult = 0.50 * _centered_share(wonders_map, p) + 0.50 * _centered_share(policies_map, p)
+                wonder_cult = 0.25 * _centered_share(wonders_map, p) + 0.75 * _centered_share(policies_map, p)
 
             # 6: backstab_opportunism (opportunistic strikes + efficient captures + positive warscore)
             opp_signal = (
