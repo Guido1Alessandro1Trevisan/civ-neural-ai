@@ -1,0 +1,261 @@
+diff --git a/cpd/CvGameCoreDLL_Expansion2/CvAStar.cpp b/cpd/CvGameCoreDLL_Expansion2/CvAStar.cpp
+--- a/cpd/CvGameCoreDLL_Expansion2/CvAStar.cpp
++++ b/cpd/CvGameCoreDLL_Expansion2/CvAStar.cpp
+@@ -595,9 +595,13 @@
+ 	}
+ }
+ 
+-void LogNodeAction(CvAStarNode* node, int iRound, NodeState state)
++static inline void LogNodeAction(CvAStarNode* node, int iRound, NodeState state)
+ {
++#if defined(__GNUC__) || defined(__clang__)
++	if (__builtin_expect(g_bPathFinderLogging, 0))
++#else
+ 	if (g_bPathFinderLogging)
++#endif
+ 		g_svPathLog.push_back(SLogNode(state, iRound, node->m_iX, node->m_iY, node->m_iKnownCost, node->m_iHeuristicCost, node->m_iTurns, node->m_iMoves));
+ }
+ 
+@@ -4429,7 +4433,8 @@
+ 	lookup.reserve(storage.size());
+ 	for (size_t i = 0; i < storage.size(); i++)
+ 		lookup.push_back( make_pair(storage[i].iPlotIndex,i) );
+-	std::stable_sort(lookup.begin(), lookup.end(), ReachablePlots_PairCompareFirst());
++	// Default pair<int, size_t> operator< breaks ties by insertion index i, matching stable_sort without heap allocation.
++	std::sort(lookup.begin(), lookup.end());
+ }
+ 
+ ReachablePlots::iterator ReachablePlots::find(int iPlotIndex)
+@@ -4462,9 +4467,10 @@
+ 
+ void ReachablePlots::insertWithIndex(const SMovePlot& plot)
+ {
+-	lookup.push_back( make_pair(plot.iPlotIndex,storage.size()) );
++	const std::pair<int, size_t> entry = make_pair(plot.iPlotIndex, storage.size());
+ 	storage.push_back(plot);
+-	std::stable_sort(lookup.begin(), lookup.end(), ReachablePlots_PairCompareFirst());
++	vector<pair<int, size_t>>::iterator it = std::upper_bound(lookup.begin(), lookup.end(), entry, ReachablePlots_PairCompareFirst());
++	lookup.insert(it, entry);
+ }
+ 
+ FDataStream & operator >> (FDataStream & kStream, CvPathNode & node)
+diff --git a/cpd/CvGameCoreDLL_Expansion2/CvPlot.cpp b/cpd/CvGameCoreDLL_Expansion2/CvPlot.cpp
+--- a/cpd/CvGameCoreDLL_Expansion2/CvPlot.cpp
++++ b/cpd/CvGameCoreDLL_Expansion2/CvPlot.cpp
+@@ -11991,10 +11991,7 @@
+ 
+ void CvPlot::ResetKnownVisibility()
+ {
+-	for (int iI = 0; iI < MAX_PLAYERS; iI++)
+-	{
+-		m_aiKnownVisibilityCount[iI] = 0;
+-	}
++	memset(m_aiKnownVisibilityCount, 0, sizeof(uint8) * MAX_PLAYERS);
+ }
+ 
+ //	--------------------------------------------------------------------------------
+diff --git a/cpd/CvGameCoreDLL_Expansion2/CvUnit.cpp b/cpd/CvGameCoreDLL_Expansion2/CvUnit.cpp
+--- a/cpd/CvGameCoreDLL_Expansion2/CvUnit.cpp
++++ b/cpd/CvGameCoreDLL_Expansion2/CvUnit.cpp
+@@ -16142,6 +16142,10 @@
+ 	// Barbs and City-States don't require resources
+ 	CvPlayerAI& kPlayer = GET_PLAYER(getOwner());
+ 	if (!kPlayer.isMajorCiv())
++		return 0;
++
++	const int iExhaustedPenalty = /*-50 in CP, 0 in VP*/ GD_INT_GET(STRATEGIC_RESOURCE_EXHAUSTED_PENALTY);
++	if (iExhaustedPenalty == 0)
+ 		return 0;
+ 
+ 	int iPenalty = 0;
+@@ -16151,12 +16155,12 @@
+ 	for (int iResourceLoop = 0; iResourceLoop < iNumResourceInfos; iResourceLoop++)
+ 	{
+ 		ResourceTypes eResource = (ResourceTypes) iResourceLoop;
+-		int iAvailable = kPlayer.getNumResourceAvailable(eResource);
+-
+-		// Over resource limit?
+-		if (iAvailable < 0)
++		// Check cheap unit requirement before expensive per-city/religion resource availability lookup.
++		if (m_pUnitInfo->GetResourceQuantityRequirement(eResource) > 0)
+ 		{
+-			if (m_pUnitInfo->GetResourceQuantityRequirement(eResource) > 0)
++			int iAvailable = kPlayer.getNumResourceAvailable(eResource);
++			// Over resource limit?
++			if (iAvailable < 0)
+ 			{
+ 				int iUsed = kPlayer.getNumResourceUsed(eResource);
+ 				int iMissing = iUsed - kPlayer.getNumResourceTotal(eResource);
+@@ -16169,13 +16173,13 @@
+ 					continue;
+ 
+ 				double dDeficit = (double) iMissing / (double) iUsed;
+-				iPenalty += (int) floor((dDeficit) * /*-50 in CP, 0 in VP*/ GD_INT_GET(STRATEGIC_RESOURCE_EXHAUSTED_PENALTY)); // round down (for larger negative penalty)
++				iPenalty += (int) floor((dDeficit) * iExhaustedPenalty); // round down (for larger negative penalty)
+ 			}
+ 		}
+ 	}
+ 
+ 	//value is negative!
+-	return max(iPenalty, /*-50 in CP, 0 in VP*/ GD_INT_GET(STRATEGIC_RESOURCE_EXHAUSTED_PENALTY));
++	return max(iPenalty, iExhaustedPenalty);
+ }
+ 
+ //	--------------------------------------------------------------------------------
+diff --git a/sim/host/database.cpp b/sim/host/database.cpp
+--- a/sim/host/database.cpp
++++ b/sim/host/database.cpp
+@@ -48,6 +48,14 @@
+         Close();
+         return false;
+     }
++    if (f & SQLITE_OPEN_READWRITE) {
++        // Ephemeral per-run DB copy: skip fsync and rollback journal I/O.
++        sqlite3_exec(m_db,
++                     "PRAGMA synchronous=OFF; PRAGMA journal_mode=OFF; "
++                     "PRAGMA locking_mode=EXCLUSIVE; PRAGMA temp_store=MEMORY; "
++                     "PRAGMA cache_size=-32000;",
++                     nullptr, nullptr, nullptr);
++    }
+     return true;
+ }
+ void Connection::Close() {
+diff --git a/sim/host/main.cpp b/sim/host/main.cpp
+--- a/sim/host/main.cpp
++++ b/sim/host/main.cpp
+@@ -26,6 +26,7 @@
+ #include <csignal>
+ #include <execinfo.h>
+ #include <sys/resource.h>
++#include <sys/wait.h>
+ 
+ extern "C" ICvGameContext1* DllGetGameContext();
+ 
+@@ -50,10 +51,23 @@
+ using headless::Options;
+ 
+ std::string g_run_db;
++bool g_is_fork_child = false;
++std::vector<unsigned> g_batch_seeds;
++int g_batch_parallel = 1;
+ 
++std::string expand_seed(const std::string& pattern, unsigned seed) {
++    if (pattern.empty()) return pattern;
++    std::string out = pattern;
++    const std::string tok = "{seed}";
++    const std::string rep = std::to_string(seed);
++    for (size_t pos = 0; (pos = out.find(tok, pos)) != std::string::npos; pos += rep.size())
++        out.replace(pos, tok.size(), rep);
++    return out;
++}
++
+ void on_crash(int sig) {
+     std::fprintf(stderr, "\n[headless] signal %d during stage \"%s\"\n", sig, headless::g_stage.c_str());
+-    if (!g_run_db.empty()) unlink(g_run_db.c_str());
++    if (!g_is_fork_child && !g_run_db.empty()) unlink(g_run_db.c_str());
+     void* frames[64];
+     const int n = backtrace(frames, 64);
+     backtrace_symbols_fd(frames, n, 2);
+@@ -94,6 +108,8 @@
+         "  --minors N         city-states (default: world size default)\n"
+         "  --turns N          turns to simulate (default 10)\n"
+         "  --seed N           random seed (default 1)\n"
++        "  --seeds S1,S2,...  fork after DB init to run multiple seeds (supports {seed} in output paths)\n"
++        "  --parallel N       max concurrent forked children with --seeds (default 1)\n"
+         "  --logs DIR         where the core's log files go (default logs; \"\" = none)\n"
+         "  --ai-logging       turn on the core's AI log files\n"
+         "  --builder-logging  with --ai-logging: also the worker AI's BuilderTaskingLog.csv (large)\n"
+@@ -126,6 +142,17 @@
+         else if (a == "--minors") o.minors = std::atoi(value().c_str());
+         else if (a == "--turns") o.turns = std::atoi(value().c_str());
+         else if (a == "--seed") o.seed = static_cast<unsigned>(std::strtoul(value().c_str(), nullptr, 10));
++        else if (a == "--seeds") {
++            const std::string list = value();
++            size_t start = 0;
++            while (start < list.size()) {
++                const size_t comma = list.find(',', start);
++                const std::string item = list.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
++                if (!item.empty()) g_batch_seeds.push_back(static_cast<unsigned>(std::strtoul(item.c_str(), nullptr, 10)));
++                if (comma == std::string::npos) break;
++                start = comma + 1;
++            }
++        } else if (a == "--parallel") g_batch_parallel = std::max(1, std::atoi(value().c_str()));
+         else if (a == "--logs") o.log_dir = value();
+         else if (a == "--ai-logging") o.ai_logging = true;
+         else if (a == "--builder-logging") o.builder_logging = true;
+@@ -345,7 +372,9 @@
+     if (!o.log_dir.empty()) mkdir(o.log_dir.c_str(), 0755);
+ 
+     // Each run works on its own copy of the database: the core writes to it.
+-    const std::string run_db = (o.log_dir.empty() ? std::string("/tmp") : o.log_dir) + "/run-" + std::to_string(getpid()) + ".db";
++    // Prefer /dev/shm (RAM tmpfs on Linux) to avoid overlayfs disk copy + fsync overhead.
++    const std::string db_dir = (access("/dev/shm", W_OK) == 0) ? std::string("/dev/shm") : (o.log_dir.empty() ? std::string("/tmp") : o.log_dir);
++    const std::string run_db = db_dir + "/civ5-run-" + std::to_string(getpid()) + ".db";
+     if (!copy_file(o.database, run_db)) { std::fprintf(stderr, "[headless] cannot copy %s\n", o.database.c_str()); return 2; }
+     o.database = run_db;
+     g_run_db = run_db;
+@@ -388,6 +417,54 @@
+                 GC.getNumCivilizationInfos(), GC.getNumPromotionInfos());
+     if (o.stop_after == "database") { std::puts("stopped after database"); unlink(run_db.c_str()); return 0; }
+ 
++    // Optional fork-after-DB-init batch mode: amortize DB load across multiple seeds via CoW.
++    if (!g_batch_seeds.empty()) {
++        // Close SQLite handle before fork() so no fcntl locks or FDs are shared across processes.
++        database->Close();
++        std::fflush(stdout);
++        std::fflush(stderr);
++        int active = 0;
++        int failures = 0;
++        for (unsigned seed : g_batch_seeds) {
++            while (active >= g_batch_parallel) {
++                int status = 0;
++                if (waitpid(-1, &status, 0) > 0) {
++                    --active;
++                    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) ++failures;
++                }
++            }
++            const pid_t pid = fork();
++            if (pid == 0) {
++                g_is_fork_child = true;
++                o.seed = seed;
++                o.summary = expand_seed(o.summary, seed);
++                o.events = expand_seed(o.events, seed);
++                o.wars = expand_seed(o.wars, seed);
++                o.cities = expand_seed(o.cities, seed);
++                o.plots = expand_seed(o.plots, seed);
++                o.log_dir = expand_seed(o.log_dir, seed);
++                if (!o.log_dir.empty()) mkdir(o.log_dir.c_str(), 0755);
++                if (!database->Open(run_db.c_str(), Database::OPEN_READONLY)) _exit(2);
++                goto run_single_game;
++            } else if (pid > 0) {
++                ++active;
++            } else {
++                std::fprintf(stderr, "[headless] fork() failed for seed %u\n", seed);
++                ++failures;
++            }
++        }
++        while (active > 0) {
++            int status = 0;
++            if (waitpid(-1, &status, 0) > 0) {
++                --active;
++                if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) ++failures;
++            }
++        }
++        unlink(run_db.c_str());
++        _exit(failures ? 1 : 0);
++    }
++
++run_single_game:
+     // 4. Lua.
+     headless::stage("lua");
+     headless::start_scripting();
+@@ -518,7 +595,7 @@
+                 game.getGameTurn() > first_turn ? (cpu_now() - cpu_loop) / (game.getGameTurn() - first_turn) : 0.0);
+     report_players();
+     headless::flush_logs();
+-    unlink(run_db.c_str());
++    if (!g_is_fork_child) unlink(run_db.c_str());
+     // Skip the core's global teardown: nothing here needs it and exit is faster.
+-    std::fflush(stdout);
++    std::fflush(NULL);
+     _exit(0);

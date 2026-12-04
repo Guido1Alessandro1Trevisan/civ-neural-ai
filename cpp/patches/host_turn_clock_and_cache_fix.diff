@@ -1,0 +1,71 @@
+diff --git a/host/main.cpp b/host/main.cpp
+--- a/host/main.cpp
++++ b/host/main.cpp
+@@ -464,7 +464,7 @@
+ 
+     // 7. Turn loop.
+     headless::stage("turns");
+-    const int first_turn = game.getGameTurn();
++    const int first_turn = game.getElapsedGameTurns();
+     const int last_turn = first_turn + o.turns;
+     long updates = 0;
+     int reported = first_turn;
+@@ -487,11 +487,11 @@
+     auto cpu_now = [] { timespec ts; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts); return ts.tv_sec + ts.tv_nsec * 1e-9; };
+     double t_turn = cpu_now();
+     const double cpu_loop = t_turn;
+-    while (game.getGameTurn() < last_turn && game.getGameState() != GAMESTATE_OVER && game.getWinner() == NO_TEAM) {
++    while (game.getElapsedGameTurns() < last_turn && game.getGameState() != GAMESTATE_OVER && game.getWinner() == NO_TEAM) {
+         game.update();
+         ++updates;
+-        if (game.getGameTurn() != reported) {
+-            reported = game.getGameTurn();
++        if (game.getElapsedGameTurns() != reported) {
++            reported = game.getElapsedGameTurns();
+             if (summary) write_summary(summary, reported);
+             const double t_now = cpu_now();
+             if (events) scan_events(events, wars, reported, t_now - t_turn);
+@@ -509,13 +509,14 @@
+     if (wars) std::fclose(wars);
+     if (cities) std::fclose(cities);
+     if (plots) std::fclose(plots);
++    const int final_turn = game.getElapsedGameTurns();
+     if (game.getGameState() == GAMESTATE_OVER || game.getWinner() != NO_TEAM)
+-        std::printf("game over on turn %d: winning team %d, victory type %d\n", game.getGameTurn(), static_cast<int>(game.getWinner()), static_cast<int>(game.getVictory()));
+-    std::printf("simulated %d turns (turn %d -> %d) in %.2fs, %ld updates, %.3fs per turn\n", game.getGameTurn() - first_turn,
+-                first_turn, game.getGameTurn(), t_end - t_loop, updates,
+-                game.getGameTurn() > first_turn ? (t_end - t_loop) / (game.getGameTurn() - first_turn) : 0.0);
++        std::printf("game over on turn %d: winning team %d, victory type %d\n", final_turn, static_cast<int>(game.getWinner()), static_cast<int>(game.getVictory()));
++    std::printf("simulated %d turns (turn %d -> %d) in %.2fs, %ld updates, %.3fs per turn\n", final_turn - first_turn,
++                first_turn, final_turn, t_end - t_loop, updates,
++                final_turn > first_turn ? (t_end - t_loop) / (final_turn - first_turn) : 0.0);
+     std::printf("cpu %.2fs in the turn loop, %.3fs per turn\n", cpu_now() - cpu_loop,
+-                game.getGameTurn() > first_turn ? (cpu_now() - cpu_loop) / (game.getGameTurn() - first_turn) : 0.0);
++                final_turn > first_turn ? (cpu_now() - cpu_loop) / (final_turn - first_turn) : 0.0);
+     report_players();
+     headless::flush_logs();
+     unlink(run_db.c_str());
+diff --git a/host/engine.cpp b/host/engine.cpp
+--- a/host/engine.cpp
++++ b/host/engine.cpp
+@@ -2,6 +2,7 @@
+ #include "CvPreGame.h"
+ #include "headless.h"
+ #include <sys/stat.h>
++#include <unistd.h>
+ 
+ namespace headless {
+ 
+@@ -27,7 +28,11 @@
+ const char* Engine::GetCacheFolderPath() {
+     static std::string path;
+     if (path.empty()) {
+-        path = (options().log_dir.empty() ? std::string(".") : options().log_dir) + "/cache/";
++#ifdef __linux__
++        path = "/dev/shm/civ5-cache-" + std::to_string(getpid()) + "/";
++#else
++        path = "/tmp/civ5-cache-" + std::to_string(getpid()) + "/";
++#endif
+         mkdir(path.c_str(), 0755);
+     }
+     return path.c_str();

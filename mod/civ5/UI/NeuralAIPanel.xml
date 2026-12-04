@@ -1,0 +1,143 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Context Font="TwCenMT18" FontStyle="Shadow" ColorSet="Beige_Black_Alpha" ConsumeMouse="1" ConsumeMouseButton="1" ConsumeMouseOver="1">
+    <Box Style="BGBlock_ClearTopBar"/>
+
+    <Grid Size="920,664" Anchor="C,C" Offset="0,24" Padding="0,0" Style="Grid9DetailFive140">
+        <!-- Upper Icon Treatment -->
+        <Image Anchor="C,T" AnchorSide="I.O" Size="256,64" Offset="0,-14" Texture="assets\UI\Art\Icons\Top512IconTrim.dds">
+            <Image ID="CivIconBG" Size="64,64" Anchor="C,C" Offset="-1,-1" TextureOffset="77,0" Texture="CivIconBGSizes.dds"/>
+            <Image ID="CivIconShadow" Size="48,48" Anchor="C,C" Offset="0,0" Texture="CivSymbolAtlas48.dds" Color="Black.128"/>
+            <Image ID="CivIcon" Size="48,48" Offset="-1,-1" Anchor="C,C" Texture="CivSymbolsColor512.dds"/>
+        </Image>
+
+        <!-- Side Treatments -->
+        <Box Style="MenuLeftSideTreatment"/>
+        <Box Style="MenuRightSideTreatment"/>
+
+        <!-- Panel Title -->
+        <Label Style="MenuTitleCaption" String="TXT_KEY_NEURAL_AI_TITLE" ID="Title"/>
+
+        <!-- Status Banner + 6-Brain v3-SimBa Summary -->
+        <Box Anchor="C,T" Offset="0,48" Size="864,52" Color="0,0,0,115">
+            <Label Anchor="L,T" Offset="14,6" Font="TwCenMT18" ColorSet="Beige_Black_Alpha" FontStyle="Shadow" String="TXT_KEY_NEURAL_AI_STATUS_STOCK" ID="StatusLabel"/>
+            <Label Anchor="L,B" Offset="14,6" Font="TwCenMT14" ColorSet="Beige_Black_Alpha" FontStyle="Shadow" String="TXT_KEY_NEURAL_AI_BRAINS_SUMMARY" ID="BrainsSummaryLabel"/>
+        </Box>
+
+        <Image Anchor="C,T" Offset="0,106" Texture="HorizontalTrim.dds" Size="864,5"/>
+
+        <!-- Controls Row: Active Toggle + Exploration Temperature Presets -->
+        <Box Anchor="C,T" Offset="0,116" Size="864,74" Color="0,0,0,0">
+            <!-- Active Toggle -->
+            <Box Anchor="L,T" Offset="0,0" Size="230,74" Color="0,0,0,70">
+                <Label Anchor="C,T" Offset="0,6" Font="TwCenMT16" ColorSet="Beige_Black_Alpha" FontStyle="Shadow" String="TXT_KEY_NEURAL_AI_ACTIVE_HEADER"/>
+                <GridButton Anchor="C,B" Offset="0,8" Style="SmallButton" Size="180,32" StateOffsetIncrement="0,0" ID="ActiveToggleButton" ToolTip="TXT_KEY_NEURAL_AI_TOGGLE_TT">
+                    <Label Anchor="C,C" Offset="0,0" Font="TwCenMT18" ColorSet="Beige_Black_Alpha" FontStyle="Shadow" String="TXT_KEY_NEURAL_AI_TOGGLE_ON" ID="ActiveToggleLabel"/>
+                </GridButton>
+            </Box>
+
+            <!-- Temperature Presets -->
+            <Box Anchor="R,T" Offset="0,0" Size="618,74" Color="0,0,0,70">
+                <Label Anchor="C,T" Offset="0,6" Font="TwCenMT16" ColorSet="Beige_Black_Alpha" FontStyle="Shadow" String="TXT_KEY_NEURAL_AI_TEMP_HEADER"/>
+                <Stack Anchor="C,B" Offset="0,8" StackGrowth="Right" Padding="14">
+                    <GridButton Style="SmallButton" Size="184,32" StateOffsetIncrement="0,0" ID="TempSharpButton" ToolTip="TXT_KEY_NEURAL_AI_TEMP_SHARP_TT">
+                        <Grid Anchor="C,C" Size="184,32" Style="Grid9FrameTurns" ID="TempSharpSelected" Hidden="1"/>
+                        <Label Anchor="C,C" Offset="0,0" Font="TwCenMT16" ColorSet="Beige_Black_Alpha" FontStyle="Shadow" String="TXT_KEY_NEURAL_AI_TEMP_SHARP" ID="TempSharpLabel"/>
+                    </GridButton>
+                    <GridButton Style="SmallButton" Size="184,32" StateOffsetIncrement="0,0" ID="TempBalancedButton" ToolTip="TXT_KEY_NEURAL_AI_TEMP_BALANCED_TT">
+                        <Grid Anchor="C,C" Size="184,32" Style="Grid9FrameTurns" ID="TempBalancedSelected" Hidden="1"/>
+                        <Label Anchor="C,C" Offset="0,0" Font="TwCenMT16" ColorSet="Beige_Black_Alpha" FontStyle="Shadow" String="TXT_KEY_NEURAL_AI_TEMP_BALANCED" ID="TempBalancedLabel"/>
+                    </GridButton>
+                    <GridButton Style="SmallButton" Size="184,32" StateOffsetIncrement="0,0" ID="TempCreativeButton" ToolTip="TXT_KEY_NEURAL_AI_TEMP_CREATIVE_TT">
+                        <Grid Anchor="C,C" Size="184,32" Style="Grid9FrameTurns" ID="TempCreativeSelected" Hidden="1"/>
+                        <Label Anchor="C,C" Offset="0,0" Font="TwCenMT16" ColorSet="Beige_Black_Alpha" FontStyle="Shadow" String="TXT_KEY_NEURAL_AI_TEMP_CREATIVE" ID="TempCreativeLabel"/>
+                    </GridButton>
+                </Stack>
+            </Box>
+        </Box>
+
+        <Image Anchor="C,T" Offset="0,196" Texture="HorizontalTrim.dds" Size="864,5"/>
+
+        <!-- Scout / Intel Header + Quick AI Turns (SP Only) + Observer Checkbox -->
+        <Box Anchor="C,T" Offset="0,206" Size="864,30" Color="0,0,0,0">
+            <Label Anchor="L,C" Offset="4,0" Font="TwCenMT18" ColorSet="Beige_Black_Alpha" FontStyle="Shadow" String="TXT_KEY_NEURAL_AI_INTEL_HEADER"/>
+            <CheckBox Anchor="R,C" Offset="445,0" TextAnchorSide="Right" TextOffset="34,0" IsChecked="0" ID="QuickAITurnsCheckBox" String="TXT_KEY_NEURAL_AI_QUICK_AI_CHECK" ToolTip="TXT_KEY_NEURAL_AI_QUICK_AI_TT"/>
+            <CheckBox Anchor="R,C" Offset="220,0" TextAnchorSide="Right" TextOffset="34,0" IsChecked="0" ID="ObserverCheckBox" String="TXT_KEY_NEURAL_AI_OBSERVER_CHECK" ToolTip="TXT_KEY_NEURAL_AI_OBSERVER_TT"/>
+        </Box>
+
+        <!-- Table Column Headers -->
+        <Box Anchor="C,T" Offset="0,242" Size="864,26" Color="0,0,0,140">
+            <Stack Anchor="L,C" StackGrowth="Right" Padding="0">
+                <Box Size="240,26" Color="0,0,0,0">
+                    <Label Anchor="L,C" Offset="12,0" Font="TwCenMT16" ColorSet="Beige_Black_Alpha" FontStyle="Shadow" String="TXT_KEY_NEURAL_AI_COL_CIV"/>
+                </Box>
+                <Box Size="125,26" Color="0,0,0,0">
+                    <Label Anchor="C,C" Font="TwCenMT16" ColorSet="Beige_Black_Alpha" FontStyle="Shadow" String="TXT_KEY_NEURAL_AI_COL_MILITARY"/>
+                </Box>
+                <Box Size="150,26" Color="0,0,0,0">
+                    <Label Anchor="C,C" Font="TwCenMT16" ColorSet="Beige_Black_Alpha" FontStyle="Shadow" String="TXT_KEY_NEURAL_AI_COL_SCIENCE"/>
+                </Box>
+                <Box Size="120,26" Color="0,0,0,0">
+                    <Label Anchor="C,C" Font="TwCenMT16" ColorSet="Beige_Black_Alpha" FontStyle="Shadow" String="TXT_KEY_NEURAL_AI_COL_NAVAL"/>
+                </Box>
+                <Box Size="229,26" Color="0,0,0,0">
+                    <Label Anchor="L,C" Offset="8,0" Font="TwCenMT16" ColorSet="Beige_Black_Alpha" FontStyle="Shadow" String="TXT_KEY_NEURAL_AI_COL_FOCUS"/>
+                </Box>
+            </Stack>
+        </Box>
+
+        <!-- Scrollable Intel Rows -->
+        <ScrollPanel Anchor="C,T" Offset="0,270" Size="864,296" Vertical="1" ID="IntelScrollPanel">
+            <ScrollBar Offset="0,18" Style="VertSlider" Anchor="R,T" Length="260" ID="IntelScrollBar"/>
+            <UpButton Offset="0,0" Style="ScrollBarUp" Anchor="R,T" ID="IntelUpButton"/>
+            <DownButton Offset="0,278" Style="ScrollBarDown" Anchor="R,T" ID="IntelDownButton"/>
+            <Stack Anchor="L,T" StackGrowth="Bottom" Padding="2" ID="IntelStack"/>
+        </ScrollPanel>
+
+        <!-- Empty State Label -->
+        <Label Anchor="C,T" Offset="0,390" Font="TwCenMT18" ColorSet="Beige_Black_Alpha" FontStyle="Shadow" String="TXT_KEY_NEURAL_AI_NO_CIVS" ID="EmptyIntelLabel" Hidden="1"/>
+
+        <Image Anchor="C,B" Offset="0,78" Texture="HorizontalTrim.dds" Size="864,5"/>
+
+        <!-- Bottom Button Row -->
+        <Box Anchor="C,B" Offset="0,22" Size="864,44" Color="0,0,0,0">
+            <GridButton Anchor="L,C" Style="SmallButton" Size="140,32" Offset="0,0" StateOffsetIncrement="0,0" ID="CloseButton">
+                <Label Anchor="C,C" Offset="0,0" String="TXT_KEY_CLOSE" Font="TwCenMT18" ColorSet="Beige_Black_Alpha" FontStyle="Shadow"/>
+            </GridButton>
+
+            <GridButton Anchor="R,C" Style="SmallButton" Size="140,32" Offset="0,0" StateOffsetIncrement="0,0" ID="RefreshButton">
+                <Label Anchor="C,C" Offset="0,0" String="TXT_KEY_NEURAL_AI_REFRESH" Font="TwCenMT18" ColorSet="Beige_Black_Alpha" FontStyle="Shadow"/>
+            </GridButton>
+        </Box>
+    </Grid>
+
+    <!-- Row Instance for each Major Civ in the Scout/Intel Table -->
+    <Instance Name="CivIntelRow">
+        <Box Anchor="L,T" Size="844,34" Color="0,0,0,85" ID="RowRoot">
+            <Stack Anchor="L,C" StackGrowth="Right" Padding="0">
+                <!-- Civilization Icon + Name -->
+                <Box Size="240,34" Color="0,0,0,0">
+                    <Image ID="RowCivIconBG" Size="32,32" Anchor="L,C" Offset="6,0" TextureOffset="32,0" Texture="CivIconBGSizes.dds"/>
+                    <Image ID="RowCivIconShadow" Size="24,24" Anchor="L,C" Offset="10,0" Texture="CivSymbolAtlas32.dds" Color="Black.128"/>
+                    <Image ID="RowCivIcon" Size="24,24" Anchor="L,C" Offset="10,0" Texture="CivSymbolsColor256.dds"/>
+                    <Label Anchor="L,C" Offset="42,0" Font="TwCenMT16" ColorSet="Beige_Black_Alpha" FontStyle="Shadow" TruncateWidth="194" ID="CivNameLabel"/>
+                </Box>
+                <!-- Military Posture -->
+                <Box Size="125,34" Color="0,0,0,0">
+                    <Label Anchor="C,C" Font="TwCenMT16" ColorSet="Beige_Black_Alpha" FontStyle="Shadow" ID="MilitaryLabel"/>
+                </Box>
+                <!-- Science Posture -->
+                <Box Size="150,34" Color="0,0,0,0">
+                    <Label Anchor="C,C" Font="TwCenMT16" ColorSet="Beige_Black_Alpha" FontStyle="Shadow" ID="ScienceLabel"/>
+                </Box>
+                <!-- Naval Posture -->
+                <Box Size="120,34" Color="0,0,0,0">
+                    <Label Anchor="C,C" Font="TwCenMT16" ColorSet="Beige_Black_Alpha" FontStyle="Shadow" ID="NavalLabel"/>
+                </Box>
+                <!-- 10D Neural Personality Focus -->
+                <Box Size="209,34" Color="0,0,0,0">
+                    <Label Anchor="L,C" Offset="8,0" Font="TwCenMT16" ColorSet="Beige_Black_Alpha" FontStyle="Shadow" TruncateWidth="198" ID="FocusLabel"/>
+                </Box>
+            </Stack>
+        </Box>
+    </Instance>
+</Context>

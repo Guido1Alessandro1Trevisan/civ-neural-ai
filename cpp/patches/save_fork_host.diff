@@ -1,0 +1,178 @@
+# Mid-Game Save-Forking & Late-Era Start patch for civ5-headless (sim/host).
+#
+# Adds five CLI flags to civ5-headless:
+#   --era TYPE        Starting era (ERA_ANCIENT default; e.g. ERA_CLASSICAL,
+#                     ERA_MEDIEVAL, ERA_RENAISSANCE) for instant mid-game starts.
+#   --save-turn N     Snapshot the live game at turn N into --save-out FILE
+#                     (serializes CvPreGame + CvGame via FMemoryStream).
+#   --save-out FILE   Output path for the Turn-N snapshot (.civ5snap).
+#   --load-save FILE  Load a snapshot created by --save-turn/--save-out and
+#                     simulate --turns additional turns from that state.
+#   --reseed          When combined with --load-save, reseed CvGame::getJonRand()
+#                     from --seed for Common-Random-Number counterfactual forks.
+#
+# Apply:
+#   (cd "$SIM_DIR" && git apply --ignore-whitespace save_fork_host.diff)
+
+diff --git a/host/headless.h b/host/headless.h
+--- a/host/headless.h
++++ b/host/headless.h
+@@ -17,11 +17,16 @@
+     std::string world_size = "WORLDSIZE_DUEL";
+     std::string game_speed = "GAMESPEED_QUICK";
+     std::string handicap = "HANDICAP_PRINCE";
++    std::string era = "ERA_ANCIENT";
+     int players = -1;       // major civs; -1 = world default
+     int minors = -1;        // city-states; -1 = world default
+     int turns = 10;
+     unsigned seed = 1;
+     bool verbose = false;
++    int save_turn = -1;     // if >= 0, write binary snapshot at this turn
++    std::string save_out;   // snapshot output path
++    std::string load_save;  // snapshot input path to resume from
++    bool reseed = false;    // with --load-save: reseed game RNG from --seed
+     bool ai_logging = false;
+     bool builder_logging = false;
+     std::vector<std::string> gameplay_lua;                  // run once the game exists (GameEvents listeners)
+diff --git a/host/main.cpp b/host/main.cpp
+--- a/host/main.cpp
++++ b/host/main.cpp
+@@ -90,10 +90,15 @@
+         "  --size TYPE        WORLDSIZE_* (default WORLDSIZE_DUEL)\n"
+         "  --speed TYPE       GAMESPEED_* (default GAMESPEED_QUICK)\n"
+         "  --handicap TYPE    HANDICAP_* (default HANDICAP_PRINCE)\n"
++        "  --era TYPE         ERA_* starting era (default ERA_ANCIENT)\n"
+         "  --players N        major civs (default: world size default)\n"
+         "  --minors N         city-states (default: world size default)\n"
+         "  --turns N          turns to simulate (default 10)\n"
+         "  --seed N           random seed (default 1)\n"
++        "  --save-turn N      write a binary snapshot at turn N (requires --save-out)\n"
++        "  --save-out FILE    output path for --save-turn snapshot\n"
++        "  --load-save FILE   resume from a snapshot written by --save-turn/--save-out\n"
++        "  --reseed           with --load-save: reseed game RNG from --seed for forks\n"
+         "  --logs DIR         where the core's log files go (default logs; \"\" = none)\n"
+         "  --ai-logging       turn on the core's AI log files\n"
+         "  --builder-logging  with --ai-logging: also the worker AI's BuilderTaskingLog.csv (large)\n"
+@@ -122,10 +127,15 @@
+         else if (a == "--size") o.world_size = value();
+         else if (a == "--speed") o.game_speed = value();
+         else if (a == "--handicap") o.handicap = value();
++        else if (a == "--era") o.era = value();
+         else if (a == "--players") o.players = std::atoi(value().c_str());
+         else if (a == "--minors") o.minors = std::atoi(value().c_str());
+         else if (a == "--turns") o.turns = std::atoi(value().c_str());
+         else if (a == "--seed") o.seed = static_cast<unsigned>(std::strtoul(value().c_str(), nullptr, 10));
++        else if (a == "--save-turn") o.save_turn = std::atoi(value().c_str());
++        else if (a == "--save-out") o.save_out = value();
++        else if (a == "--load-save") o.load_save = value();
++        else if (a == "--reseed") o.reseed = true;
+         else if (a == "--logs") o.log_dir = value();
+         else if (a == "--ai-logging") o.ai_logging = true;
+         else if (a == "--builder-logging") o.builder_logging = true;
+@@ -398,7 +408,7 @@
+     CvPreGame::setGameType(GAME_SINGLE_PLAYER, GAME_NEW);
+     CvPreGame::setWorldSize(static_cast<WorldSizeTypes>(info_id(o.world_size.c_str(), "world size")), true);
+     CvPreGame::setGameSpeed(static_cast<GameSpeedTypes>(info_id(o.game_speed.c_str(), "game speed")));
+-    CvPreGame::setEra(static_cast<EraTypes>(info_id("ERA_ANCIENT", "era")));
++    CvPreGame::setEra(static_cast<EraTypes>(info_id(o.era.c_str(), "era")));
+     CvPreGame::setClimate(static_cast<ClimateTypes>(info_id("CLIMATE_TEMPERATE", "climate")));
+     CvPreGame::setSeaLevel(static_cast<SeaLevelTypes>(info_id("SEALEVEL_MEDIUM", "sea level")));
+     CvPreGame::setCalendar(static_cast<CalendarTypes>(info_id("CALENDAR_DEFAULT", "calendar")));
+@@ -440,27 +450,58 @@
+     CvPreGame::setActivePlayer(static_cast<PlayerTypes>(0));
+     CvPreGame::setGameStarted(true);   // the core picks random civs and city-states here
+ 
+-    // 6. Game and map.
+-    headless::stage("game init");
++    // 6. Game and map (or load mid-game snapshot).
+     CvGame& game = GC.getGame();
+-    game.init(handicap);
+-    if (o.stop_after == "init") { std::puts("stopped after CvGame::init"); unlink(run_db.c_str()); return 0; }
+-    headless::stage("map and players (CvGame::init2)");
+-    if (!game.init2()) { std::fprintf(stderr, "[headless] CvGame::init2 failed\n"); return 4; }
+-    const double t_map = FTimer::Read();
+-    std::printf("map %dx%d (%d plots, %d land) from %s in %.2fs\n", GC.getMap().getGridWidth(), GC.getMap().getGridHeight(),
+-                GC.getMap().numPlots(), GC.getMap().getLandPlots(), o.map_script.c_str(), t_map - t_db);
+-    // The engine calls ICvPlayer1::GameStartInit for every player once the map
+-    // and players exist (owned-plot lists, the first danger update).
+-    for (int p = 0; p < MAX_PLAYERS; ++p) GET_PLAYER(static_cast<PlayerTypes>(p)).gameStartInit();
+-    report_players();
+-    if (o.stop_after == "map") { std::puts("stopped after map"); headless::flush_logs(); unlink(run_db.c_str()); return 0; }
+-
+-    for (const std::string& file : o.gameplay_lua)
+-        if (!headless::script_system()->LoadFile(headless::main_lua_state(), file.c_str())) return 5;
+-
+-    headless::stage("game started");
+-    game.DoGameStarted();
++    if (!o.load_save.empty()) {
++        headless::stage("load snapshot");
++        FILE* sf = std::fopen(o.load_save.c_str(), "rb");
++        if (!sf) { std::fprintf(stderr, "[headless] cannot open snapshot %s\n", o.load_save.c_str()); unlink(run_db.c_str()); return 6; }
++        std::fseek(sf, 0, SEEK_END);
++        const long sz = std::ftell(sf);
++        std::fseek(sf, 0, SEEK_SET);
++        if (sz <= 0) { std::fclose(sf); std::fprintf(stderr, "[headless] empty snapshot %s\n", o.load_save.c_str()); unlink(run_db.c_str()); return 6; }
++        std::vector<char> buf(static_cast<size_t>(sz));
++        if (std::fread(buf.data(), 1, static_cast<size_t>(sz), sf) != static_cast<size_t>(sz)) {
++            std::fclose(sf);
++            std::fprintf(stderr, "[headless] short read on snapshot %s\n", o.load_save.c_str());
++            unlink(run_db.c_str());
++            return 6;
++        }
++        std::fclose(sf);
++        FMemoryStream stream(static_cast<int>(sz), buf.data(), false);
++        CvPreGame::read(stream, true);
++        game.Read(stream);
++        if (o.reseed) {
++            CvPreGame::setMapRandomSeed(o.seed);
++            game.getJonRand().reseed(o.seed * 7919u + 13u);
++            std::fprintf(stderr, "[headless] loaded snapshot %s at turn %d (reseeded=%u)\n", o.load_save.c_str(), game.getGameTurn(), o.seed);
++        } else {
++            std::fprintf(stderr, "[headless] loaded snapshot %s at turn %d\n", o.load_save.c_str(), game.getGameTurn());
++        }
++        report_players();
++        for (const std::string& file : o.gameplay_lua)
++            if (!headless::script_system()->LoadFile(headless::main_lua_state(), file.c_str())) return 5;
++    } else {
++        headless::stage("game init");
++        game.init(handicap);
++        if (o.stop_after == "init") { std::puts("stopped after CvGame::init"); unlink(run_db.c_str()); return 0; }
++        headless::stage("map and players (CvGame::init2)");
++        if (!game.init2()) { std::fprintf(stderr, "[headless] CvGame::init2 failed\n"); return 4; }
++        const double t_map = FTimer::Read();
++        std::printf("map %dx%d (%d plots, %d land) from %s in %.2fs\n", GC.getMap().getGridWidth(), GC.getMap().getGridHeight(),
++                    GC.getMap().numPlots(), GC.getMap().getLandPlots(), o.map_script.c_str(), t_map - t_db);
++        // The engine calls ICvPlayer1::GameStartInit for every player once the map
++        // and players exist (owned-plot lists, the first danger update).
++        for (int p = 0; p < MAX_PLAYERS; ++p) GET_PLAYER(static_cast<PlayerTypes>(p)).gameStartInit();
++        report_players();
++        if (o.stop_after == "map") { std::puts("stopped after map"); headless::flush_logs(); unlink(run_db.c_str()); return 0; }
++
++        for (const std::string& file : o.gameplay_lua)
++            if (!headless::script_system()->LoadFile(headless::main_lua_state(), file.c_str())) return 5;
++
++        headless::stage("game started");
++        game.DoGameStarted();
++    }
+ 
+     // 7. Turn loop.
+     headless::stage("turns");
+@@ -495,6 +536,18 @@
+             if (summary) write_summary(summary, reported);
+             const double t_now = cpu_now();
+             if (events) scan_events(events, wars, reported, t_now - t_turn);
++            if (o.save_turn >= 0 && !o.save_out.empty() && reported == o.save_turn) {
++                FMemoryStream stream(true);
++                CvPreGame::write(stream);
++                game.Write(stream);
++                FILE* sf = std::fopen(o.save_out.c_str(), "wb");
++                if (!sf || std::fwrite(stream.GetBuf(), 1, stream.GetEOF(), sf) != stream.GetEOF()) {
++                    std::fprintf(stderr, "[headless] failed to write snapshot %s\n", o.save_out.c_str());
++                } else {
++                    std::fprintf(stderr, "[headless] saved snapshot %s at turn %d (%u bytes)\n", o.save_out.c_str(), reported, stream.GetEOF());
++                }
++                if (sf) std::fclose(sf);
++            }
+             t_turn = t_now;
+             if (cities && reported % 10 == 0) write_cities(cities, reported);
+             if (plots && reported % 50 == 0) write_plots(plots, reported);

@@ -1,0 +1,412 @@
+--- a/CvGameCoreDLL_Expansion2/CvAStar.cpp
++++ b/CvGameCoreDLL_Expansion2/CvAStar.cpp
+@@ -263,8 +263,11 @@
+ 	//will be set multiple times but who cares
+ 	g_bPathFinderLogging = false;
+ #if defined(MOD_CORE_DEBUGGING)
+-	g_svPathLog.clear();
+-	g_svPathLog.reserve(10000);
++	if (MOD_CORE_DEBUGGING)
++	{
++		g_svPathLog.clear();
++		g_svPathLog.reserve(10000);
++	}
+ #endif
+ }
+ 
+@@ -379,14 +382,18 @@
+ 	NodeAddedToPath(NULL, GetNodeMutable(iXstart,iYstart), 0, ASNC_INITIALADD);
+ 
+ #if defined(MOD_CORE_DEBUGGING)
+-	cvStopWatch timer("pathfinder",NULL,0,true);
+-	timer.StartPerfTest();
+-
+-	g_bPathFinderLogging = (m_sData.iUnitID == g_iInterestingUnitIDa || m_sData.iUnitID == g_iInterestingUnitIDb);
+-	if (g_bPathFinderLogging)
++	cvStopWatch* pTimer = NULL;
++	if (MOD_CORE_DEBUGGING)
+ 	{
+-		g_svPathLog.push_back( SLogNode( NS_INITIAL_FINAL, 0, m_iXstart, m_iYstart, 0, 0, 0, 0 ) );
+-		g_svPathLog.push_back( SLogNode( NS_INITIAL_FINAL, 0, m_iXdest, m_iYdest, 0, 0, 0, 0 ) );
++		pTimer = new cvStopWatch("pathfinder",NULL,0,true);
++		pTimer->StartPerfTest();
++
++		g_bPathFinderLogging = (m_sData.iUnitID == g_iInterestingUnitIDa || m_sData.iUnitID == g_iInterestingUnitIDb);
++		if (g_bPathFinderLogging)
++		{
++			g_svPathLog.push_back( SLogNode( NS_INITIAL_FINAL, 0, m_iXstart, m_iYstart, 0, 0, 0, 0 ) );
++			g_svPathLog.push_back( SLogNode( NS_INITIAL_FINAL, 0, m_iXdest, m_iYdest, 0, 0, 0, 0 ) );
++		}
+ 	}
+ #endif
+ 
+@@ -420,60 +427,64 @@
+ 	}
+ 
+ #if defined(MOD_CORE_DEBUGGING)
+-	//debugging!
+-	timer.EndPerfTest();
+-
+-	//statistics
+-	int iBin = min(99,int(timer.GetDeltaInSeconds()*1000));
+-	saiRuntimeHistogram[iBin]++;
++	if (pTimer)
++	{
++		//debugging!
++		pTimer->EndPerfTest();
+ 
+-	CvUnit* pUnit = m_sData.iUnitID > 0 ? GET_PLAYER(m_sData.ePlayer).getUnit(m_sData.iUnitID) : NULL;
++		//statistics
++		int iBin = min(99,int(pTimer->GetDeltaInSeconds()*1000));
++		saiRuntimeHistogram[iBin]++;
+ 
++		CvUnit* pUnit = m_sData.iUnitID > 0 ? GET_PLAYER(m_sData.ePlayer).getUnit(m_sData.iUnitID) : NULL;
++
+ #if defined(VPDEBUG)
+-	int iStartIndex = GC.getMap().plotNum(m_iXstart, m_iYstart);
+-	if ( timer.GetDeltaInSeconds()>0.1 && m_sData.ePath==PT_UNIT_MOVEMENT && HasValidDestination() )
+-	{
+-		int iDestIndex = GC.getMap().plotNum(m_iXdest, m_iYdest);
+-		if (iStartIndex == giLastStartIndex && iDestIndex == giLastDestIndex && iStartIndex > 0 && iDestIndex > 0 && giLastStartSlice==GC.getGame().getTurnSlice())
++		int iStartIndex = GC.getMap().plotNum(m_iXstart, m_iYstart);
++		if ( pTimer->GetDeltaInSeconds()>0.1 && m_sData.ePath==PT_UNIT_MOVEMENT && HasValidDestination() )
+ 		{
+-			// Add debug breakpoint here for investigation during development
+-			OutputDebugString("Repeated pathfinding start\n");
+-			ASSERT_DEBUG(false, "Repeated pathfinding detected - investigate call path");
+-		}
+-		giLastStartIndex = iStartIndex;
+-		giLastDestIndex = iDestIndex;
+-		giLastStartSlice = GC.getGame().getTurnSlice();
++			int iDestIndex = GC.getMap().plotNum(m_iXdest, m_iYdest);
++			if (iStartIndex == giLastStartIndex && iDestIndex == giLastDestIndex && iStartIndex > 0 && iDestIndex > 0 && giLastStartSlice==GC.getGame().getTurnSlice())
++			{
++				// Add debug breakpoint here for investigation during development
++				OutputDebugString("Repeated pathfinding start\n");
++				ASSERT_DEBUG(false, "Repeated pathfinding detected - investigate call path");
++			}
++			giLastStartIndex = iStartIndex;
++			giLastDestIndex = iDestIndex;
++			giLastStartSlice = GC.getGame().getTurnSlice();
+ 
+-		//in some cases we have no destination plot, so exhaustion is not always a "fail"
+-		CvString msg = CvString::format("Run %d: Path type %d %s (%s %d from %d,%d to %d,%d - flags %d), tested %d, processed %d nodes in %d rounds (%d%% of map) in %.2f ms\n",
+-			m_iCurrentGenerationID, m_sData.ePath, bSuccess || !HasValidDestination() ? "found" : "not found", pUnit ? pUnit->getName().c_str() : "unknown", pUnit->GetID(),
+-			m_iXstart, m_iYstart, m_iXdest, m_iYdest, m_sData.iFlags, m_iTestedNodes, m_iProcessedNodes, m_iRounds,
+-			(100 * m_iProcessedNodes) / GC.getMap().numPlots(), timer.GetDeltaInSeconds() * 1000);
+-		OutputDebugString(msg.c_str());
+-	}
++			//in some cases we have no destination plot, so exhaustion is not always a "fail"
++			CvString msg = CvString::format("Run %d: Path type %d %s (%s %d from %d,%d to %d,%d - flags %d), tested %d, processed %d nodes in %d rounds (%d%% of map) in %.2f ms\n",
++				m_iCurrentGenerationID, m_sData.ePath, bSuccess || !HasValidDestination() ? "found" : "not found", pUnit ? pUnit->getName().c_str() : "unknown", pUnit->GetID(),
++				m_iXstart, m_iYstart, m_iXdest, m_iYdest, m_sData.iFlags, m_iTestedNodes, m_iProcessedNodes, m_iRounds,
++				(100 * m_iProcessedNodes) / GC.getMap().numPlots(), pTimer->GetDeltaInSeconds() * 1000);
++			OutputDebugString(msg.c_str());
++		}
+ #endif
+ 
+-	if (g_bPathFinderLogging)
+-	{
+-		CvString fname = CvString::format("PathfindingRun%06d-u%04d.txt", m_iCurrentGenerationID, m_sData.iUnitID);
+-		FILogFile* pLog = LOGFILEMGR.GetLog(fname.c_str(), FILogFile::kDontTimeStamp);
+-		if (pLog)
++		if (g_bPathFinderLogging)
+ 		{
+-			if (pUnit)
+-			{
+-				pLog->Msg(CvString::format("# %s for %s (%d) from %d,%d to %d,%d for player %d, flags %d\n",
+-					GetName(), pUnit->getName().c_str(), pUnit->GetID(), m_iXstart, m_iYstart, m_iXdest, m_iYdest, pUnit->getOwner(), m_sData.iFlags).c_str());
+-			}
+-			else
++			CvString fname = CvString::format("PathfindingRun%06d-u%04d.txt", m_iCurrentGenerationID, m_sData.iUnitID);
++			FILogFile* pLog = LOGFILEMGR.GetLog(fname.c_str(), FILogFile::kDontTimeStamp);
++			if (pLog)
+ 			{
+-				pLog->Msg(CvString::format("# %s from %d,%d to %d,%d for player %d, type %d, flags %d\n",
+-					GetName(), m_iXstart, m_iYstart, m_iXdest, m_iYdest, m_sData.ePlayer, m_sData.ePath, m_sData.iFlags).c_str());
+-			}
+-
+-			for (size_t i = 0; i < g_svPathLog.size(); i++)
+-				pLog->Msg(CvString::format("%d,%d,%d,%d,%d,%d,%d,%d\n", g_svPathLog[i].round, g_svPathLog[i].type, g_svPathLog[i].x, g_svPathLog[i].y,
+-					g_svPathLog[i].kc, g_svPathLog[i].hc, g_svPathLog[i].t, g_svPathLog[i].m).c_str());
++				if (pUnit)
++				{
++					pLog->Msg(CvString::format("# %s for %s (%d) from %d,%d to %d,%d for player %d, flags %d\n",
++						GetName(), pUnit->getName().c_str(), pUnit->GetID(), m_iXstart, m_iYstart, m_iXdest, m_iYdest, pUnit->getOwner(), m_sData.iFlags).c_str());
++				}
++				else
++				{
++					pLog->Msg(CvString::format("# %s from %d,%d to %d,%d for player %d, type %d, flags %d\n",
++						GetName(), m_iXstart, m_iYstart, m_iXdest, m_iYdest, m_sData.ePlayer, m_sData.ePath, m_sData.iFlags).c_str());
++				}
++
++				for (size_t i = 0; i < g_svPathLog.size(); i++)
++					pLog->Msg(CvString::format("%d,%d,%d,%d,%d,%d,%d,%d\n", g_svPathLog[i].round, g_svPathLog[i].type, g_svPathLog[i].x, g_svPathLog[i].y,
++						g_svPathLog[i].kc, g_svPathLog[i].hc, g_svPathLog[i].t, g_svPathLog[i].m).c_str());
++			}
+ 		}
++		delete pTimer;
+ 	}
+ #endif
+ 
+--- a/CvGameCoreDLL_Expansion2/CvGame.cpp
++++ b/CvGameCoreDLL_Expansion2/CvGame.cpp
+@@ -10269,7 +10269,8 @@
+ 	}
+ 
+ #if defined(MOD_CORE_DEBUGGING)
+-	debugSyncChecksum();
++	if (MOD_CORE_DEBUGGING)
++		debugSyncChecksum();
+ #endif
+ 
+ 	return iValue & 0xFFFFFFFF;
+--- a/CvGameCoreDLL_Expansion2/CvTacticalAI.h
++++ b/CvGameCoreDLL_Expansion2/CvTacticalAI.h
+@@ -1195,6 +1195,7 @@
+ 	//------------
+ 	const ReachablePlots& getReachablePlotsForUnit(const SUnitStats& unit) const;
+ 	virtual void wipeDerived() = 0;
++	virtual void clearDerived() = 0;
+ 
+ 	//finding a particular unit
+ 	struct PrMatchingUnit
+@@ -1275,6 +1276,22 @@
+ 		iID = 0;
+ 	}
+ 
++	void clear()
++	{
++		// common fields (retain heap capacity on 64-bit)
++		plotScores.clear();
++		assignedMoves.clear();
++		availableUnits.clear();
++		notQuiteFinishedUnits.clear();
++		finishedUnits.clear();
++		freedPlots.clear();
++
++		// hook for derived classes
++		clearDerived();
++
++		iID = 0;
++	}
++
+ 	bool isExhausted() const;
+ 	const vector<SUnitStats>& getAvailableUnits() const { return availableUnits.read(); }
+ 	size_t GetNumAvailableUnits() const { return availableUnits.read().size(); }
+@@ -1360,6 +1377,14 @@
+ 		unitDamageDealt.wipe();
+ 	}
+ 
++	virtual void clearDerived()
++	{
++		tactPlotLookup.clear();
++		tactPlots.clear();
++		enemyPlots.clear();
++		unitDamageDealt.clear();
++	}
++
+ public:
+ 
+ 	//hard cap on the number of tactical plots stored per position (see
+@@ -1468,6 +1493,11 @@
+ 		finalCombatPositionUnits.wipe();
+ 	}
+ 
++	virtual void clearDerived()
++	{
++		finalCombatPositionUnits.clear();
++	}
++
+ public:
+ 	CvSupportPosition();
+ 
+@@ -1507,20 +1537,34 @@
+ class CvTactPosStorage
+ {
+ public:
+-	CvTactPosStorage(int iPreallocationSize) : iSize(iPreallocationSize), iCount(0), aPositions(new CvTacticalPosition[iPreallocationSize]), attackCache() {}
++	CvTactPosStorage(int iPreallocationSize) : iSize(iPreallocationSize), iCount(0), iHighWaterMark(0), aPositions(new CvTacticalPosition[iPreallocationSize]), attackCache() {}
+ 	~CvTactPosStorage() { delete[] aPositions; }
+ 	void reset(bool bHard);
+ 	int getSizeLimit() const { return iSize; }
+ 	int getSize() const { return iCount; }
+ 	CvTacticalPosition* first() { return aPositions; }
+-	CvTacticalPosition* peekNext() { return (iCount < iSize) ? aPositions + iCount : NULL; }
+-	int consumeOne() { return iCount++; }
++	CvTacticalPosition* peekNext()
++	{
++		if (iCount < iSize)
++		{
++			if (iCount + 1 > iHighWaterMark) iHighWaterMark = iCount + 1;
++			return aPositions + iCount;
++		}
++		return NULL;
++	}
++	int consumeOne()
++	{
++		int idx = iCount++;
++		if (iCount > iHighWaterMark) iHighWaterMark = iCount;
++		return idx;
++	}
+ 	CAttackCache& getAttackCache() { return attackCache; }
+ 	CDangerCache& getDangerCache() { return dangerCache; }
+ 
+ protected:
+ 	int iSize; //how many do we have
+ 	int iCount; //how many are currently in use
++	int iHighWaterMark; //highest slot index touched since last hard reset
+ 	CvTacticalPosition* aPositions; //preallocated block of N positions
+ 	CAttackCache attackCache; //performance optimization, unit strength calculation takes too long
+ 	CDangerCache dangerCache; //performance optimization, unit strength calculation takes too long
+@@ -1534,18 +1578,32 @@
+ class CvSupportPosStorage
+ {
+ public:
+-	CvSupportPosStorage(int iPreallocationSize) : iSize(iPreallocationSize), iCount(0), aPositions(new CvSupportPosition[iPreallocationSize]) {}
++	CvSupportPosStorage(int iPreallocationSize) : iSize(iPreallocationSize), iCount(0), iHighWaterMark(0), aPositions(new CvSupportPosition[iPreallocationSize]) {}
+ 	~CvSupportPosStorage() { delete[] aPositions; }
+ 	void reset(bool bHard);
+ 	int getSizeLimit() const { return iSize; }
+ 	int getSize() const { return iCount; }
+ 	CvSupportPosition* first() { return aPositions; }
+-	CvSupportPosition* peekNext() { return (iCount < iSize) ? aPositions + iCount : NULL; }
+-	int consumeOne() { return iCount++; }
++	CvSupportPosition* peekNext()
++	{
++		if (iCount < iSize)
++		{
++			if (iCount + 1 > iHighWaterMark) iHighWaterMark = iCount + 1;
++			return aPositions + iCount;
++		}
++		return NULL;
++	}
++	int consumeOne()
++	{
++		int idx = iCount++;
++		if (iCount > iHighWaterMark) iHighWaterMark = iCount;
++		return idx;
++	}
+ 
+ protected:
+ 	int iSize; //how many do we have
+ 	int iCount; //how many are currently in use
++	int iHighWaterMark; //highest slot index touched since last hard reset
+ 	CvSupportPosition* aPositions; //preallocated block of N positions
+ 
+ private:
+--- a/CvGameCoreDLL_Expansion2/CvTacticalAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvTacticalAI.cpp
+@@ -13004,8 +13004,15 @@
+ 	{
+ 		//PrintMemoryInfo("before hard reset");
+ 
+-		for (int i = 0; i < iSize; i++)
++		const int iLimit = (iHighWaterMark < iSize) ? iHighWaterMark : iSize;
++#if defined(__LP64__) || defined(_WIN64)
++		for (int i = 0; i < iLimit; i++)
++			aPositions[i].clear();
++#else
++		for (int i = 0; i < iLimit; i++)
+ 			aPositions[i].wipe();
++#endif
++		iHighWaterMark = 0;
+ 
+ 		//for some reason the memory usage is not affected immediately ... but the wiping works
+ 		//PrintMemoryInfo("after hard reset");
+@@ -13023,8 +13030,15 @@
+ 	{
+ 		//PrintMemoryInfo("before hard reset");
+ 
+-		for (int i = 0; i < iSize; i++)
++		const int iLimit = (iHighWaterMark < iSize) ? iHighWaterMark : iSize;
++#if defined(__LP64__) || defined(_WIN64)
++		for (int i = 0; i < iLimit; i++)
++			aPositions[i].clear();
++#else
++		for (int i = 0; i < iLimit; i++)
+ 			aPositions[i].wipe();
++#endif
++		iHighWaterMark = 0;
+ 
+ 		//for some reason the memory usage is not affected immediately ... but the wiping works
+ 		//PrintMemoryInfo("after hard reset");
+--- a/CvGameCoreDLL_Expansion2/CvDangerPlots.h
++++ b/CvGameCoreDLL_Expansion2/CvDangerPlots.h
+@@ -46,10 +46,17 @@
+ 		m_iImprovementDamage = 0;
+ 		m_iFogCount = 0;
+ 
++#if defined(__LP64__) || defined(_WIN64)
++		// On 64-bit, avoid per-plot vector deallocation/reallocation churn during danger rebuilds
++		m_apUnits.clear();
++		m_apCities.clear();
++		m_apCaptureUnits.clear();
++#else
+ 		//make sure the allocated size doesn't grow too much over time
+ 		m_apUnits.clear(); if (m_apUnits.capacity() > 5) { DangerUnitVector().swap(m_apUnits); m_apUnits.reserve(5); }
+ 		m_apCities.clear(); //cities are fairly static so don't care to prune
+ 		m_apCaptureUnits.clear(); if (m_apCaptureUnits.capacity() > 5) { DangerUnitVector().swap(m_apCaptureUnits); }
++#endif
+ 	};
+ 
+ 	int GetDanger(const CvUnit* pUnit, const SUnitIDValueContainer& extraUnitDamage, int iExtraDamage, AirActionType iAirAction);
+--- a/CvGameCoreDLL_Expansion2/CvPreGame.cpp
++++ b/CvGameCoreDLL_Expansion2/CvPreGame.cpp
+@@ -237,6 +237,8 @@
+ bool s_privateGame(false);
+ bool s_quickCombat(false);
+ bool s_quickCombatDefault(false);
++static bool s_quickMovement(false);
++static bool s_quickMovementValid(false);
+ HandicapTypes s_quickHandicap(NO_HANDICAP);
+ bool s_quickstart(false);
+ bool s_randomWorldSize(false);
+@@ -915,6 +917,7 @@
+ 			break;
+ 		}
+ 	}
++	s_quickMovementValid = false;
+ }
+ 
+ bool GetGameOption(const char* szOptionName, int& iValue)
+@@ -1696,10 +1699,20 @@
+ 
+ bool quickMovement()
+ {
+-	int iValue = 0;
+-	if(GetGameOption(GAMEOPTION_QUICK_MOVEMENT_KEY, iValue))
+-		return iValue != 0;
+-	return false;
++	if(!s_quickMovementValid)
++	{
++		int iValue = 0;
++		if(GetGameOption(GAMEOPTION_QUICK_MOVEMENT_KEY, iValue))
++		{
++			s_quickMovement = (iValue != 0);
++			s_quickMovementValid = true;
++		}
++		else
++		{
++			return false;
++		}
++	}
++	return s_quickMovement;
+ }
+ 
+ bool quickstart()
+--- a/CvGameCoreDLL_Expansion2/CvPlayer.cpp
++++ b/CvGameCoreDLL_Expansion2/CvPlayer.cpp
+@@ -10581,7 +10581,11 @@
+ 	m_kPlayerAchievements.StartTurn();
+ 	doTurnUnits();
+ 
+-	GC.GetEngineUserInterface()->setDirty(CityInfo_DIRTY_BIT, true);
++	PlayerTypes eActivePlayer = GC.getGame().getActivePlayer();
++	if (GetID() == eActivePlayer || (eActivePlayer != NO_PLAYER && GET_PLAYER(eActivePlayer).isObserver()))
++	{
++		GC.GetEngineUserInterface()->setDirty(CityInfo_DIRTY_BIT, true);
++	}
+ }
+ 
+ void CvPlayer::doTurnUnits()

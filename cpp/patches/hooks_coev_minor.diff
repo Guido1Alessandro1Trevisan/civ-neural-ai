@@ -1,0 +1,418 @@
+diff -ruN a/CvGameCoreDLL_Expansion2/CvCityStrategyAI.cpp b/CvGameCoreDLL_Expansion2/CvCityStrategyAI.cpp
+--- a/CvGameCoreDLL_Expansion2/CvCityStrategyAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvCityStrategyAI.cpp
+@@ -25,6 +25,7 @@
+ // must be included after all other headers
+ #define CIV5_GAMECORE_HOOKS
+ #include "CivNeuralPolicyV2.h"
++#include "CivCoEvMinorPolicy.h"
+ #include "LintFree.h"
+ 
+ #include "CvEnumMapSerialization.h"
+@@ -1181,6 +1182,107 @@
+ 					else
+ 					{
+ 						int iChosen = CivNN::Policy::Instance().SelectAction(uTurn, uPid, uCiv, CivNN::HOOK_CITY_PROD, z, s, iK, rawWeights, cands);
++						selection = m_Buildables.GetElement(iChosen);
++					}
++				}
++				else if (kPlayer.isMinorCiv() && !kPlayer.isHuman() && CivCoEvMinorNN::CityStatePolicy::Instance().IsActiveFor(kPlayer.GetID()) && m_Buildables.size() > 1)
++				{
++					const int iK = std::min((int)m_Buildables.size(), CivCoEvMinorNN::MAX_CANDS);
++					float s[CivCoEvMinorNN::D_S];
++					float outcome[CivCoEvMinorNN::D_OUTCOME];
++					float rawWeights[CivCoEvMinorNN::MAX_CANDS];
++					float cands[CivCoEvMinorNN::MAX_CANDS * CivCoEvMinorNN::D_C];
++					std::memset(cands, 0, sizeof(cands));
++					CivCoEvMinorNN::ExtractCityStateStateAndOutcome(&kPlayer, m_pCity, s, outcome);
++					const MinorCivTraitTypes eMinorTrait = kPlayer.GetMinorCivAI() ? kPlayer.GetMinorCivAI()->GetTrait() : NO_MINOR_CIV_TRAIT_TYPE;
++
++					for (int i = 0; i < iK; ++i)
++					{
++						const CvCityBuildable& b = m_Buildables.GetElement(i);
++						rawWeights[i] = (float)std::max(1, m_Buildables.GetWeight(i));
++						float* c = cands + i * CivCoEvMinorNN::D_C;
++						if (b.m_eBuildableType == CITY_BUILDABLE_BUILDING) c[0] = 1.0f;
++						else if (b.m_eBuildableType == CITY_BUILDABLE_UNIT) c[1] = 1.0f;
++						else if (b.m_eBuildableType == CITY_BUILDABLE_PROJECT || b.m_eBuildableType == CITY_BUILDABLE_PROCESS) c[2] = 1.0f;
++						else c[3] = 1.0f; // army/operation unit
++						c[4] = CivCoEvMinorNN::ClampF(std::log1p((float)std::max(0, b.m_iTurnsToConstruct)) / 4.0f, 0.0f, 2.0f);
++
++						if (b.m_eBuildableType == CITY_BUILDABLE_BUILDING)
++						{
++							CvBuildingEntry* pkBldg = GC.getBuildingInfo((BuildingTypes)b.m_iIndex);
++							if (pkBldg)
++							{
++								const int iFood = pkBldg->GetYieldChange(YIELD_FOOD);
++								const int iProd = pkBldg->GetYieldChange(YIELD_PRODUCTION);
++								const int iGold = pkBldg->GetYieldChange(YIELD_GOLD);
++								const int iSci = pkBldg->GetYieldChange(YIELD_SCIENCE);
++								const int iCult = pkBldg->GetYieldChange(YIELD_CULTURE);
++								const int iFaith = pkBldg->GetYieldChange(YIELD_FAITH);
++								const int iHappy = pkBldg->GetHappiness() + pkBldg->GetHappinessPerCity();
++								const int iMilXP = pkBldg->GetFreeExperience() + pkBldg->GetDomainFreeExperience(DOMAIN_LAND) + pkBldg->GetDomainFreeExperience(DOMAIN_SEA) + pkBldg->GetMilitaryProductionModifier();
++								const int iSeaYield = pkBldg->GetSeaPlotYieldChange(YIELD_FOOD) + pkBldg->GetSeaPlotYieldChange(YIELD_PRODUCTION) + pkBldg->GetSeaPlotYieldChange(YIELD_GOLD);
++								const bool bNavalBldg = pkBldg->IsWater() || iSeaYield > 0;
++								c[5] = CivCoEvMinorNN::ClampF((float)pkBldg->GetDefenseModifier() / 1000.0f, 0.0f, 2.0f);
++								c[6] = (pkBldg->GetDefenseModifier() > 0) ? 1.0f : 0.0f; // walls/castle/defense
++								c[7] = CivCoEvMinorNN::ClampF((float)(iFood + iProd) / 5.0f, -2.0f, 2.0f);
++								c[8] = CivCoEvMinorNN::ClampF((float)(iGold + iSci + iCult) / 5.0f, -2.0f, 2.0f);
++								c[9] = CivCoEvMinorNN::ClampF(std::log1p((float)std::max(0, pkBldg->GetProductionCost())) / 8.0f, 0.0f, 2.0f);
++								c[10] = CivCoEvMinorNN::ClampF((float)iFaith / 5.0f, -2.0f, 2.0f);
++								c[11] = CivCoEvMinorNN::ClampF((float)iHappy / 5.0f, -2.0f, 2.0f);
++								c[12] = CivCoEvMinorNN::ClampF((float)iMilXP / 25.0f, 0.0f, 2.0f);
++								c[13] = CivCoEvMinorNN::ClampF((pkBldg->IsWater() ? 0.5f : 0.0f) + (float)iSeaYield / 3.0f, 0.0f, 2.0f);
++								bool bMatchesTrait = false;
++								if (eMinorTrait == MINOR_CIV_TRAIT_CULTURED) bMatchesTrait = (iCult > 0);
++								else if (eMinorTrait == MINOR_CIV_TRAIT_MILITARISTIC) bMatchesTrait = (iMilXP > 0 || pkBldg->GetDefenseModifier() > 0);
++								else if (eMinorTrait == MINOR_CIV_TRAIT_MARITIME) bMatchesTrait = (iFood > 0 || bNavalBldg);
++								else if (eMinorTrait == MINOR_CIV_TRAIT_MERCANTILE) bMatchesTrait = (iGold > 0 || iHappy > 0);
++								else if (eMinorTrait == MINOR_CIV_TRAIT_RELIGIOUS) bMatchesTrait = (iFaith > 0);
++								c[14] = bMatchesTrait ? 1.0f : 0.0f;
++							}
++						}
++						else if (b.m_eBuildableType == CITY_BUILDABLE_UNIT || b.m_eBuildableType == CITY_BUILDABLE_UNIT_FOR_ARMY || b.m_eBuildableType == CITY_BUILDABLE_UNIT_FOR_OPERATION)
++						{
++							CvUnitEntry* pkUnit = GC.getUnitInfo((UnitTypes)b.m_iIndex);
++							if (pkUnit)
++							{
++								int iPow = std::max(pkUnit->GetCombat(), pkUnit->GetRangedCombat());
++								c[5] = CivCoEvMinorNN::ClampF((float)iPow / 50.0f, 0.0f, 2.0f);
++								c[6] = (iPow > 0) ? 1.0f : 0.0f; // combat unit
++								c[9] = CivCoEvMinorNN::ClampF(std::log1p((float)std::max(0, pkUnit->GetProductionCost())) / 8.0f, 0.0f, 2.0f);
++								c[10] = (pkUnit->GetRangedCombat() > 0) ? 1.0f : 0.0f;
++								c[11] = (pkUnit->GetDomainType() == DOMAIN_SEA) ? 1.0f : 0.0f;
++								c[12] = CivCoEvMinorNN::ClampF((float)pkUnit->GetMoves() / 6.0f, 0.0f, 2.0f);
++								c[13] = (iPow == 0) ? 1.0f : 0.0f; // civilian (worker/trade)
++								bool bUnitMatches = (iPow > 0 && ((s[11] > 0.5f && pkUnit->GetMoves() >= 2) || eMinorTrait == MINOR_CIV_TRAIT_MILITARISTIC)) || (eMinorTrait == MINOR_CIV_TRAIT_MARITIME && pkUnit->GetDomainType() == DOMAIN_SEA);
++								c[14] = bUnitMatches ? 1.0f : 0.0f;
++							}
++						}
++						c[15] = (float)i / (float)CivCoEvMinorNN::MAX_CANDS;
++					}
++
++					const uint16_t uTurn = (uint16_t)std::max(0, GC.getGame().getElapsedGameTurns());
++					const uint8_t uPid = (uint8_t)kPlayer.GetID();
++					if (CivCoEvMinorNN::CityStatePolicy::Instance().GetMode() == CivCoEvMinorNN::MODE_LOG_ONLY)
++					{
++						selection = m_Buildables.ChooseAbovePercentThreshold(GC.getGame().getHandicapInfo().getCityProductionChoiceCutoffThreshold(), CvSeeder::fromRaw(0x0e36d18b).mix(m_pCity->GetID()));
++						int iChosen = 0;
++						for (int i = 0; i < iK; ++i)
++						{
++							if (m_Buildables.GetElement(i).m_eBuildableType == selection.m_eBuildableType && m_Buildables.GetElement(i).m_iIndex == selection.m_iIndex)
++							{
++								iChosen = i;
++								break;
++							}
++						}
++						CivCoEvMinorNN::CityStatePolicy::Instance().LogBaselineDecision(
++							uTurn, uPid, CivCoEvMinorNN::CSH0_PROD,
++							s, outcome, iK, rawWeights, cands, iChosen);
++					}
++					else
++					{
++						int iChosen = CivCoEvMinorNN::CityStatePolicy::Instance().SelectAction(
++							uTurn, uPid, CivCoEvMinorNN::CSH0_PROD,
++							s, outcome, iK, rawWeights, cands);
+ 						selection = m_Buildables.GetElement(iChosen);
+ 					}
+ 				}
+diff -ruN a/CvGameCoreDLL_Expansion2/CvTacticalAnalysisMap.h b/CvGameCoreDLL_Expansion2/CvTacticalAnalysisMap.h
+--- a/CvGameCoreDLL_Expansion2/CvTacticalAnalysisMap.h
++++ b/CvGameCoreDLL_Expansion2/CvTacticalAnalysisMap.h
+@@ -88,6 +88,10 @@
+ 	inline eTacticalPosture GetPosture() const
+ 	{
+ 		return m_ePosture;
++	}
++	inline void SetPosture(eTacticalPosture ePosture)
++	{
++		m_ePosture = ePosture;
+ 	}
+ 
+ 	inline PlayerTypes GetOwner() const
+diff -ruN a/CvGameCoreDLL_Expansion2/CvTacticalAI.cpp b/CvGameCoreDLL_Expansion2/CvTacticalAI.cpp
+--- a/CvGameCoreDLL_Expansion2/CvTacticalAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvTacticalAI.cpp
+@@ -26,6 +26,7 @@
+ #include <cmath>
+ #define CIV5_GAMECORE_HOOKS
+ #include "CivNeuralPolicyV2.h"
++#include "CivCoEvMinorPolicy.h"
+ #include "LintFree.h"
+ 
+ //for easier debugging
+@@ -823,6 +824,79 @@
+ 				{
+ 					int iChosen = CivNN::Policy::Instance().SelectAction(uTurn, uPid, uCiv, CivNN::HOOK_TACTICAL_TEMPO, z, s, iK, rawWeights, cands);
+ 					eChosenPosture = vPostures[iChosen];
++				}
++			}
++			else if (m_pPlayer->isMinorCiv() && !m_pPlayer->isHuman() && pZone->GetOwner() != NO_PLAYER && CivCoEvMinorNN::CityStatePolicy::Instance().IsActiveFor(m_pPlayer->GetID()))
++			{
++				eTacticalPosture vPostures[7];
++				int iK = 0;
++				const eDominanceTerritoryTypes eTerr = pZone->GetTerritoryType();
++				CvCity* pZoneCity = pZone->GetZoneCity();
++				if (eTerr == TACTICAL_TERRITORY_FRIENDLY)
++				{
++					vPostures[iK++] = TACTICAL_POSTURE_HEDGEHOG;
++					vPostures[iK++] = TACTICAL_POSTURE_COUNTERATTACK;
++					vPostures[iK++] = TACTICAL_POSTURE_ATTRITION;
++					vPostures[iK++] = TACTICAL_POSTURE_WITHDRAW;
++				}
++				else
++				{
++					vPostures[iK++] = TACTICAL_POSTURE_WITHDRAW;
++					vPostures[iK++] = TACTICAL_POSTURE_ATTRITION;
++					vPostures[iK++] = TACTICAL_POSTURE_EXPLOIT_FLANKS;
++					vPostures[iK++] = TACTICAL_POSTURE_STEAMROLL;
++					if (pZoneCity != NULL)
++						vPostures[iK++] = TACTICAL_POSTURE_SURGICAL_CITY_STRIKE;
++				}
++
++				float s[CivCoEvMinorNN::D_S];
++				float outcome[CivCoEvMinorNN::D_OUTCOME];
++				float rawWeights[7];
++				float cands[7 * CivCoEvMinorNN::D_C];
++				std::memset(cands, 0, sizeof(cands));
++				CivCoEvMinorNN::ExtractCityStateStateAndOutcome(m_pPlayer, (pZoneCity && pZoneCity->getOwner() == m_pPlayer->GetID()) ? pZoneCity : m_pPlayer->getCapitalCity(), s, outcome);
++
++				const eTacticalDominanceFlags eDom = pZone->GetOverallDominanceFlag();
++				const float fStr = (float)std::max(1u, pZone->GetOverallFriendlyStrength());
++				const float eStr = (float)std::max(1u, pZone->GetOverallEnemyStrength());
++				const float strRatio = CivCoEvMinorNN::ClampF(fStr / eStr / 2.0f, 0.0f, 2.0f);
++				const float cityDmg = pZoneCity ? CivCoEvMinorNN::ClampF((float)pZoneCity->getDamage() / (float)std::max(1, pZoneCity->GetMaxHitPoints()), 0.0f, 1.0f) : 0.0f;
++
++				int iBaseIdx = 0;
++				for (int i = 0; i < iK; ++i)
++				{
++					const bool isVP = (vPostures[i] == eChosenPosture);
++					if (isVP) iBaseIdx = i;
++					rawWeights[i] = isVP ? 100.0f : 25.0f;
++					float* c = cands + i * CivCoEvMinorNN::D_C;
++					int pIdx = (int)vPostures[i] - 1;
++					if (pIdx >= 0 && pIdx < 7) c[pIdx] = 1.0f;
++					c[7] = (eTerr == TACTICAL_TERRITORY_FRIENDLY) ? 1.0f : 0.0f;
++					c[8] = (eTerr == TACTICAL_TERRITORY_ENEMY) ? 1.0f : 0.0f;
++					c[9] = (eDom == TACTICAL_DOMINANCE_FRIENDLY) ? 1.0f : 0.0f;
++					c[10] = (eDom == TACTICAL_DOMINANCE_ENEMY) ? 1.0f : 0.0f;
++					c[11] = strRatio;
++					c[12] = cityDmg;
++					c[13] = CivCoEvMinorNN::ClampF(std::log1p((float)iTargets) / 4.0f, 0.0f, 2.0f);
++					c[14] = isVP ? 1.0f : 0.0f;
++					c[15] = (float)i / (float)iK;
++				}
++
++				const uint16_t uTurn = (uint16_t)std::max(0, GC.getGame().getElapsedGameTurns());
++				const uint8_t uPid = (uint8_t)m_pPlayer->GetID();
++				if (CivCoEvMinorNN::CityStatePolicy::Instance().GetMode() == CivCoEvMinorNN::MODE_LOG_ONLY)
++				{
++					CivCoEvMinorNN::CityStatePolicy::Instance().LogBaselineDecision(
++						uTurn, uPid, CivCoEvMinorNN::CSH1_TACTICAL,
++						s, outcome, iK, rawWeights, cands, iBaseIdx);
++				}
++				else
++				{
++					int iChosen = CivCoEvMinorNN::CityStatePolicy::Instance().SelectAction(
++						uTurn, uPid, CivCoEvMinorNN::CSH1_TACTICAL,
++						s, outcome, iK, rawWeights, cands);
++					eChosenPosture = vPostures[iChosen];
++					pZone->SetPosture(eChosenPosture);
+ 				}
+ 			}
+ 
+@@ -934,6 +1008,184 @@
+ /// Choose which tactics to run and assign units to it (barbarian version)
+ void CvTacticalAI::AssignBarbarianMoves()
+ {
++	if (m_pPlayer->isBarbarian() && CivCoEvMinorNN::BarbarianPolicy::Instance().IsActiveFor(m_pPlayer->GetID()))
++	{
++		float s[CivCoEvMinorNN::D_S];
++		float outcome[CivCoEvMinorNN::D_OUTCOME];
++		float rawWeights[CivCoEvMinorNN::NUM_BARB_DOCTRINES];
++		float cands[CivCoEvMinorNN::NUM_BARB_DOCTRINES * CivCoEvMinorNN::D_C];
++		std::memset(cands, 0, sizeof(cands));
++		CivCoEvMinorNN::ExtractBarbarianStateAndOutcome(m_pPlayer, this, s, outcome);
++
++		rawWeights[CivCoEvMinorNN::BARB_DOC_BASELINE]          = 60.0f;
++		rawWeights[CivCoEvMinorNN::BARB_DOC_PILLAGE_MAYHEM]    = 55.0f;
++		rawWeights[CivCoEvMinorNN::BARB_DOC_CIVILIAN_SNATCH]   = 55.0f;
++		rawWeights[CivCoEvMinorNN::BARB_DOC_RAID_AND_EVADE]    = 50.0f;
++		rawWeights[CivCoEvMinorNN::BARB_DOC_FORTRESS_CAMP]     = 45.0f;
++		rawWeights[CivCoEvMinorNN::BARB_DOC_COORDINATED_SWARM] = 50.0f;
++
++		const float fCityNear = (s[16] > 0.0f) ? 1.0f : 0.25f;
++		for (int i = 0; i < CivCoEvMinorNN::NUM_BARB_DOCTRINES; ++i)
++		{
++			float* c = cands + i * CivCoEvMinorNN::D_C;
++			c[i] = 1.0f;
++			switch (i)
++			{
++			case CivCoEvMinorNN::BARB_DOC_BASELINE:
++				c[6]  = 0.5f * s[23] + 0.5f * s[15];
++				c[7]  = 0.25f * s[8];
++				c[8]  = 0.3f * s[17];
++				c[9]  = 0.3f * s[18];
++				c[10] = 0.0f;
++				c[11] = 0.5f * s[9];
++				c[12] = 0.0f;
++				c[13] = 0.2f * s[10];
++				c[14] = s[20];
++				break;
++			case CivCoEvMinorNN::BARB_DOC_PILLAGE_MAYHEM:
++				c[6]  = CivCoEvMinorNN::ClampF(s[11] + s[12] + s[13], 0.0f, 2.0f);
++				c[7]  = CivCoEvMinorNN::ClampF(s[8] * (0.5f + s[13]), 0.0f, 2.0f);
++				c[8]  = s[17];
++				c[9]  = 0.5f * s[18];
++				c[10] = 0.0f;
++				c[11] = s[9];
++				c[12] = CivCoEvMinorNN::ClampF((1.0f - s[19]) * s[23], -2.0f, 2.0f);
++				c[13] = 0.2f * s[10];
++				c[14] = s[20];
++				break;
++			case CivCoEvMinorNN::BARB_DOC_CIVILIAN_SNATCH:
++				c[6]  = CivCoEvMinorNN::ClampF(s[14] + s[13], 0.0f, 2.0f);
++				c[7]  = 0.5f * s[8];
++				c[8]  = 0.5f * s[17];
++				c[9]  = s[18];
++				c[10] = 0.0f;
++				c[11] = CivCoEvMinorNN::ClampF(s[9] * (1.0f - 0.5f * s[19]), 0.0f, 2.0f);
++				c[12] = CivCoEvMinorNN::ClampF((1.0f - s[19]) * s[23], -2.0f, 2.0f);
++				c[13] = CivCoEvMinorNN::ClampF(s[14] - 0.3f * s[10], -2.0f, 2.0f);
++				c[14] = s[20];
++				break;
++			case CivCoEvMinorNN::BARB_DOC_RAID_AND_EVADE:
++				c[6]  = CivCoEvMinorNN::ClampF(s[11] + s[14] + s[13], 0.0f, 2.0f);
++				c[7]  = CivCoEvMinorNN::ClampF(s[8] * (0.5f + s[13]), 0.0f, 2.0f);
++				c[8]  = 0.8f * s[17];
++				c[9]  = 0.8f * s[18];
++				c[10] = fCityNear;
++				c[11] = CivCoEvMinorNN::ClampF(s[7] + s[22], 0.0f, 2.0f);
++				c[12] = CivCoEvMinorNN::ClampF(s[19] * s[23], 0.0f, 2.0f);
++				c[13] = 0.7f * s[10];
++				c[14] = s[20];
++				break;
++			case CivCoEvMinorNN::BARB_DOC_FORTRESS_CAMP:
++				c[6]  = CivCoEvMinorNN::ClampF(s[3] * (1.0f + s[7]), 0.0f, 2.0f);
++				c[7]  = 0.0f;
++				c[8]  = 0.3f * s[17];
++				c[9]  = 0.3f * s[18];
++				c[10] = fCityNear;
++				c[11] = s[7];
++				c[12] = CivCoEvMinorNN::ClampF(s[19] - 0.5f * s[20], -2.0f, 2.0f);
++				c[13] = s[10];
++				c[14] = 0.0f;
++				break;
++			case CivCoEvMinorNN::BARB_DOC_COORDINATED_SWARM:
++				c[6]  = CivCoEvMinorNN::ClampF(s[15] + 0.5f * s[16], 0.0f, 2.0f);
++				c[7]  = 0.5f * s[8];
++				c[8]  = 0.5f * s[17];
++				c[9]  = 0.5f * s[18];
++				c[10] = 0.0f;
++				c[11] = CivCoEvMinorNN::ClampF(s[9] * s[4], 0.0f, 2.0f);
++				c[12] = CivCoEvMinorNN::ClampF(s[4] - 0.5f * s[19], -2.0f, 2.0f);
++				c[13] = 0.2f * s[10];
++				c[14] = s[20];
++				break;
++			}
++			c[15] = (float)i / (float)CivCoEvMinorNN::NUM_BARB_DOCTRINES;
++		}
++
++		const uint16_t uTurn = (uint16_t)std::max(0, GC.getGame().getElapsedGameTurns());
++		const uint8_t uPid = (uint8_t)m_pPlayer->GetID();
++		int iDoctrine = CivCoEvMinorNN::BARB_DOC_BASELINE;
++		if (CivCoEvMinorNN::BarbarianPolicy::Instance().GetMode() == CivCoEvMinorNN::MODE_LOG_ONLY)
++		{
++			CivCoEvMinorNN::BarbarianPolicy::Instance().LogBaselineDecision(
++				uTurn, uPid, CivCoEvMinorNN::BH0_BARB_TACTICAL,
++				s, outcome, CivCoEvMinorNN::NUM_BARB_DOCTRINES, rawWeights, cands, CivCoEvMinorNN::BARB_DOC_BASELINE);
++		}
++		else
++		{
++			iDoctrine = CivCoEvMinorNN::BarbarianPolicy::Instance().SelectAction(
++				uTurn, uPid, CivCoEvMinorNN::BH0_BARB_TACTICAL,
++				s, outcome, CivCoEvMinorNN::NUM_BARB_DOCTRINES, rawWeights, cands);
++		}
++
++		switch (iDoctrine)
++		{
++		case CivCoEvMinorNN::BARB_DOC_PILLAGE_MAYHEM:
++			PlotBarbarianCampDefense();
++			PlotPillageMoves(AI_TACTICAL_TARGET_IMPROVEMENT_RESOURCE, true);
++			PlotPillageMoves(AI_TACTICAL_TARGET_IMPROVEMENT, true);
++			PlotPlunderTradeUnitMoves(DOMAIN_LAND);
++			PlotPlunderTradeUnitMoves(DOMAIN_SEA);
++			PlotBlockadeMoves();
++			PlotCivilianAttackMoves();
++			PlotBarbarianAttacks();
++			PlotBarbarianRoaming();
++			PlotMovesToSafety(true);
++			PlotMovesToSafety(false);
++			return;
++		case CivCoEvMinorNN::BARB_DOC_CIVILIAN_SNATCH:
++			PlotBarbarianCampDefense();
++			PlotCivilianAttackMoves();
++			PlotPlunderTradeUnitMoves(DOMAIN_LAND);
++			PlotPlunderTradeUnitMoves(DOMAIN_SEA);
++			PlotPillageMoves(AI_TACTICAL_TARGET_IMPROVEMENT_RESOURCE, true);
++			PlotBarbarianAttacks();
++			PlotPillageMoves(AI_TACTICAL_TARGET_IMPROVEMENT, true);
++			PlotBarbarianRoaming();
++			PlotMovesToSafety(true);
++			PlotMovesToSafety(false);
++			return;
++		case CivCoEvMinorNN::BARB_DOC_RAID_AND_EVADE:
++			PlotBarbarianCampDefense();
++			PlotPillageMoves(AI_TACTICAL_TARGET_IMPROVEMENT_RESOURCE, true);
++			PlotCivilianAttackMoves();
++			PlotPlunderTradeUnitMoves(DOMAIN_LAND);
++			PlotPlunderTradeUnitMoves(DOMAIN_SEA);
++			PlotBlockadeMoves();
++			PlotPillageMoves(AI_TACTICAL_TARGET_IMPROVEMENT, true);
++			ClearCurrentMoveUnits(AI_TACTICAL_BARBARIAN_HUNT);
++			ExecuteBarbarianTheft();
++			PlotBarbarianRoaming();
++			PlotMovesToSafety(true);
++			PlotMovesToSafety(false);
++			return;
++		case CivCoEvMinorNN::BARB_DOC_FORTRESS_CAMP:
++			PlotBarbarianCampDefense();
++			PlotCivilianAttackMoves();
++			PlotPillageMoves(AI_TACTICAL_TARGET_IMPROVEMENT_RESOURCE, true);
++			ClearCurrentMoveUnits(AI_TACTICAL_BARBARIAN_HUNT);
++			ExecuteBarbarianTheft();
++			for (CvTacticalTarget* pTarget = GetFirstZoneTarget(AI_TACTICAL_TARGET_ENEMY_COMBAT_UNIT, AL_BRAVEHEART); pTarget != NULL; pTarget = GetNextZoneTarget(AL_BRAVEHEART))
++				ExecuteDestroyEnemyUnits(*pTarget, AL_BRAVEHEART);
++			PlotMovesToSafety(true);
++			PlotMovesToSafety(false);
++			return;
++		case CivCoEvMinorNN::BARB_DOC_COORDINATED_SWARM:
++			PlotBarbarianCampDefense();
++			PlotBarbarianAttacks();
++			PlotPillageMoves(AI_TACTICAL_TARGET_IMPROVEMENT_RESOURCE, true);
++			PlotCivilianAttackMoves();
++			PlotPlunderTradeUnitMoves(DOMAIN_LAND);
++			PlotPlunderTradeUnitMoves(DOMAIN_SEA);
++			PlotPillageMoves(AI_TACTICAL_TARGET_IMPROVEMENT, true);
++			PlotBarbarianRoaming();
++			PlotMovesToSafety(true);
++			PlotMovesToSafety(false);
++			return;
++		default:
++			break;
++		}
++	}
++
+ 	//even barbarians like their camps
+ 	PlotBarbarianCampDefense();
+ 
+@@ -1289,6 +1541,8 @@
+ 	ClearCurrentMoveUnits(AI_TACTICAL_PILLAGE);
+ 
+ 	int iBaseDamage = /*25*/ GD_INT_GET(PILLAGE_HEAL_AMOUNT);
++	if (eTarget == AI_TACTICAL_TARGET_ENEMY_CITADEL || eTarget == AI_TACTICAL_TARGET_IMPROVEMENT_RESOURCE || m_pPlayer->isBarbarian())
++		iBaseDamage = 0; //also undamaged units may pillage resources/citadels (and barbarians pillage in headless mode)
+ 	CvString szTargetName = "";
+ 	if(GC.getLogging() && GC.getAILogging())
+ 	{

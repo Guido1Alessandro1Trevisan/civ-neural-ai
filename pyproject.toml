@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "civ-neural-ai"
+version = "3.0.0"
+description = "Zero-cheat 6-Brain Neural AI (v3-SimBa) for Civilization V (Vox Populi) and Civilization VI AI roadmap"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+train = [
+    "torch>=2.2",
+]
+eval = [
+    "scipy>=1.11",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+all = [
+    "civ-neural-ai[train,eval,dev]",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["civ_ai*"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 110
+extend-exclude = [".venv", "runs", "weights", "cpp", "mod"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+python_files = ["test_*.py"]
+addopts = ["-ra", "--strict-markers"]

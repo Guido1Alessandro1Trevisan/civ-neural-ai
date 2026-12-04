@@ -1,0 +1,34 @@
+# Normalize line endings across macOS, Linux, and Windows
+* text=auto eol=lf
+
+# Source code, patches, scripts, mod files, and documentation
+*.py text eol=lf
+*.h text eol=lf
+*.hpp text eol=lf
+*.c text eol=lf
+*.cpp text eol=lf
+*.diff text eol=lf
+*.patch text eol=lf
+*.sh text eol=lf
+*.md text eol=lf
+*.lua text eol=lf
+*.xml text eol=lf
+*.sql text eol=lf
+*.modinfo text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+
+# Binary assets and neural weight formats
+*.png binary
+*.cvnn binary
+*.cvtraj binary
+*.pt binary
+*.pth binary
+*.dylib binary
+*.dll binary
+*.so binary
+*.tar binary
+*.gz binary
+*.zst binary

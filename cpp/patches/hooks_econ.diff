@@ -1,0 +1,487 @@
+diff --git a/CvGameCoreDLL_Expansion2/CvTradeClasses.cpp b/CvGameCoreDLL_Expansion2/CvTradeClasses.cpp
+--- a/CvGameCoreDLL_Expansion2/CvTradeClasses.cpp
++++ b/CvGameCoreDLL_Expansion2/CvTradeClasses.cpp
+@@ -25,6 +25,8 @@
+ 
+ #include "CvGrandStrategyAI.h"
+ 
++#define CIV5_GAMECORE_HOOKS
++#include "CivEconPolicy.h"
+ #include "LintFree.h"
+ #include "CvTradeClasses.h"
+ 
+@@ -6285,6 +6287,80 @@
+ 	// Sort the overall list from highest to lowest score
+ 	std::stable_sort(aTotalList.begin(), aTotalList.end(), SortTR());
+ 
++	// Economic 7th Brain (EH0_TRADE_ROUTE): rerank VP's sorted legal trade routes
++	if (m_pPlayer && m_pPlayer->isMajorCiv() && !m_pPlayer->isHuman()
++		&& aTotalList.size() > 1
++		&& CivEconNN::EconPolicy::Instance().IsActiveFor(m_pPlayer->GetID()))
++	{
++		const int iK = std::min(static_cast<int>(aTotalList.size()), CivEconNN::MAX_CANDS);
++		float s[CivEconNN::D_S];
++		float z[CivEconNN::D_Z];
++		float outcome[CivEconNN::D_OUTCOME];
++		float rawScores[CivEconNN::MAX_CANDS];
++		float cands[CivEconNN::MAX_CANDS * CivEconNN::D_C];
++		std::memset(cands, 0, sizeof(cands));
++
++		PlayerTypes eLeader = NO_PLAYER;
++		CivEconNN::ExtractLeaderBias10D(m_pPlayer, z);
++		CivEconNN::ExtractEconStateAndOutcome(m_pPlayer, s, outcome, &eLeader);
++		CvDiplomacyAI* pDiplo = m_pPlayer->GetDiplomacyAI();
++
++		for (int i = 0; i < iK; ++i)
++		{
++			const TRSortElement& el = aTotalList[i];
++			const TradeConnection& tc = el.m_kTradeConnection;
++			rawScores[i] = std::log1p(static_cast<float>(std::max(1, el.m_iScore)));
++			float* c = cands + i * CivEconNN::D_C;
++			c[0] = (tc.m_eConnectionType == TRADE_CONNECTION_INTERNATIONAL) ? 1.0f : 0.0f;
++			c[1] = (tc.m_eConnectionType == TRADE_CONNECTION_FOOD) ? 1.0f : 0.0f;
++			c[2] = (tc.m_eConnectionType == TRADE_CONNECTION_PRODUCTION) ? 1.0f : 0.0f;
++			c[3] = (tc.m_eConnectionType == TRADE_CONNECTION_WONDER_RESOURCE || tc.m_eConnectionType == TRADE_CONNECTION_GOLD_INTERNAL) ? 1.0f : 0.0f;
++			c[4] = (tc.m_eDomain == DOMAIN_SEA) ? 1.0f : 0.0f;
++			c[5] = CivEconNN::ClampF(static_cast<float>(el.m_iGoldScore) / 1000.0f, 0.0f, 3.0f);
++			c[6] = CivEconNN::ClampF(static_cast<float>(el.m_iScienceScore) / 500.0f, 0.0f, 3.0f);
++			c[7] = CivEconNN::ClampF(static_cast<float>(el.m_iCultureScore) / 500.0f, 0.0f, 3.0f);
++			c[8] = CivEconNN::ClampF(static_cast<float>(el.m_iReligionScore) / 500.0f, 0.0f, 3.0f);
++			c[9] = CivEconNN::ClampF(static_cast<float>(tc.m_aiOriginYields[YIELD_FOOD]) / 1000.0f, 0.0f, 3.0f);
++			c[10] = CivEconNN::ClampF(static_cast<float>(tc.m_aiOriginYields[YIELD_PRODUCTION]) / 1000.0f, 0.0f, 3.0f);
++			if (tc.m_eDestOwner != NO_PLAYER && tc.m_eDestOwner != m_pPlayer->GetID())
++			{
++				CvPlayer& kDest = GET_PLAYER(tc.m_eDestOwner);
++				c[11] = kDest.isMinorCiv() ? 1.0f : 0.0f;
++				if (kDest.isMinorCiv() && kDest.GetMinorCivAI())
++				{
++					if (kDest.GetMinorCivAI()->IsAllies(m_pPlayer->GetID())) c[12] = 1.0f;
++					else if (kDest.GetMinorCivAI()->IsFriends(m_pPlayer->GetID())) c[12] = 0.5f;
++				}
++				else if (pDiplo)
++				{
++					if (pDiplo->IsDoFAccepted(tc.m_eDestOwner) || pDiplo->IsHasDefensivePact(tc.m_eDestOwner)) c[12] = 1.0f;
++					else if (pDiplo->GetCivApproach(tc.m_eDestOwner) <= CIV_APPROACH_HOSTILE) c[12] = -1.0f;
++				}
++				c[13] = (tc.m_eDestOwner == eLeader) ? 1.0f : 0.0f;
++			}
++			CvPlot* pDestPlot = GC.getMap().plot(tc.m_iDestX, tc.m_iDestY);
++			CvCity* pDestCity = pDestPlot ? pDestPlot->getPlotCity() : NULL;
++			c[14] = pDestCity ? CivEconNN::ClampF(static_cast<float>(pDestCity->getPopulation()) / 20.0f, 0.0f, 2.0f) : 0.0f;
++			c[15] = static_cast<float>(i) / static_cast<float>(iK);
++		}
++
++		const uint16_t uTurn = static_cast<uint16_t>(std::max(0, GC.getGame().getElapsedGameTurns()));
++		const uint8_t uPid = static_cast<uint8_t>(m_pPlayer->GetID());
++		CivEconNN::EconPolicy& econPol = CivEconNN::EconPolicy::Instance();
++		if (econPol.GetMode() == CivEconNN::MODE_LOG_ONLY)
++		{
++			econPol.LogBaselineDecision(uTurn, uPid, CivEconNN::EH0_TRADE_ROUTE, 0, s, z, outcome, iK, rawScores, cands, 0);
++		}
++		else
++		{
++			int iChosen = econPol.SelectAction(uTurn, uPid, CivEconNN::EH0_TRADE_ROUTE, 0, s, z, outcome, iK, rawScores, cands);
++			if (iChosen > 0 && iChosen < iK)
++			{
++				std::rotate(aTotalList.begin(), aTotalList.begin() + iChosen, aTotalList.begin() + iChosen + 1);
++			}
++		}
++	}
++
+ 	// Now add the Trade Routes in the sorted order (without scores) to the return vector.
+ 	// A route can appear in several category lists (e.g. gold and production), so the merged
+ 	// list can be LARGER than the incoming route list's capacity. Release the old buffer and
+diff --git a/CvGameCoreDLL_Expansion2/CvEconomicAI.cpp b/CvGameCoreDLL_Expansion2/CvEconomicAI.cpp
+--- a/CvGameCoreDLL_Expansion2/CvEconomicAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvEconomicAI.cpp
+@@ -25,6 +25,8 @@
+ #include "SqliteLoggerRegistrations.h"
+ 
+ // must be included after all other headers
++#define CIV5_GAMECORE_HOOKS
++#include "CivEconPolicy.h"
+ #include "LintFree.h"
+ 
+ FDataStream& operator>>(FDataStream& loadFrom, PurchaseType& writeTo)
+@@ -3193,6 +3195,104 @@
+ 		return;
+ 
+ 	m_Buildables.StableSortItems();
++
++	// Economic 7th Brain (EH1_GOLD_FAITH_ALLOC / ALLOC_GOLD_HURRY): rerank gold hurries/investments
++	if (m_pPlayer && m_pPlayer->isMajorCiv() && !m_pPlayer->isHuman()
++		&& pTreasury && pTreasury->GetGold() > iTreasuryBuffer
++		&& m_Buildables.size() > 1
++		&& CivEconNN::EconPolicy::Instance().IsActiveFor(m_pPlayer->GetID()))
++	{
++		const int iK = std::min(m_Buildables.size(), CivEconNN::MAX_CANDS);
++		float s[CivEconNN::D_S];
++		float z[CivEconNN::D_Z];
++		float outcome[CivEconNN::D_OUTCOME];
++		float rawScores[CivEconNN::MAX_CANDS];
++		float cands[CivEconNN::MAX_CANDS * CivEconNN::D_C];
++		std::memset(cands, 0, sizeof(cands));
++
++		CivEconNN::ExtractLeaderBias10D(m_pPlayer, z);
++		CivEconNN::ExtractEconStateAndOutcome(m_pPlayer, s, outcome);
++		const float fTreasury = static_cast<float>(std::max(1, pTreasury->GetGold()));
++
++		for (int i = 0; i < iK; ++i)
++		{
++			const CvCityBuildable& b = m_Buildables.GetElement(i);
++			rawScores[i] = std::log1p(static_cast<float>(std::max(1, m_Buildables.GetWeight(i))));
++			float* c = cands + i * CivEconNN::D_C;
++			CvCity* pCity = m_pPlayer->getCity(b.m_iCityID);
++			const bool bIsUnit = (b.m_eBuildableType == CITY_BUILDABLE_UNIT
++				|| b.m_eBuildableType == CITY_BUILDABLE_UNIT_FOR_ARMY
++				|| b.m_eBuildableType == CITY_BUILDABLE_UNIT_FOR_OPERATION);
++			const bool bIsBldg = (b.m_eBuildableType == CITY_BUILDABLE_BUILDING);
++			c[0] = bIsUnit ? 1.0f : 0.0f;
++			c[1] = bIsBldg ? 1.0f : 0.0f;
++			if (pCity)
++			{
++				c[7] = pCity->isCapital() ? 1.0f : 0.0f;
++				c[8] = pCity->isUnderSiege() ? 1.0f : 0.0f;
++				c[9] = CivEconNN::ClampF(static_cast<float>(pCity->GetUnhappinessAggregated()) / 6.0f, 0.0f, 2.0f);
++				c[10] = CivEconNN::ClampF(static_cast<float>(pCity->getPopulation()) / 20.0f, 0.0f, 2.0f);
++			}
++			if (bIsUnit)
++			{
++				UnitTypes eU = static_cast<UnitTypes>(b.m_iIndex);
++				CvUnitEntry* pkUnit = GC.getUnitInfo(eU);
++				if (pkUnit)
++				{
++					const int iPow = std::max(pkUnit->GetCombat(), pkUnit->GetRangedCombat());
++					const UnitAITypes eUAI = pkUnit->GetDefaultUnitAIType();
++					c[2] = (iPow > 0) ? 1.0f : 0.0f;
++					c[3] = (pkUnit->GetRangedCombat() > 0 || eUAI == UNITAI_CITY_BOMBARD) ? 1.0f : 0.0f;
++					c[4] = (pkUnit->IsFound() || pkUnit->IsTrade() || eUAI == UNITAI_WORKER || eUAI == UNITAI_WORKER_SEA) ? 1.0f : 0.0f;
++					c[5] = (eUAI == UNITAI_MESSENGER || eUAI == UNITAI_DIPLOMAT) ? 1.0f : 0.0f;
++					c[6] = pCity ? CivEconNN::ClampF(static_cast<float>(pCity->GetPurchaseCost(eU)) / fTreasury, 0.0f, 2.0f) : 0.0f;
++					c[11] = CivEconNN::ClampF(static_cast<float>(iPow) / 50.0f, 0.0f, 2.0f);
++				}
++			}
++			else if (bIsBldg)
++			{
++				BuildingTypes eB = static_cast<BuildingTypes>(b.m_iIndex);
++				CvBuildingEntry* pkBldg = GC.getBuildingInfo(eB);
++				if (pkBldg)
++				{
++					c[6] = pCity ? CivEconNN::ClampF(static_cast<float>(pCity->GetPurchaseCost(eB)) / fTreasury, 0.0f, 2.0f) : 0.0f;
++					c[11] = CivEconNN::ClampF(static_cast<float>(pkBldg->GetDefenseModifier()) / 1000.0f, 0.0f, 2.0f);
++					const int iH = pkBldg->GetHappiness() + pkBldg->GetUnmoddedHappiness()
++					             + pkBldg->GetDistressFlatReduction() + pkBldg->GetPovertyFlatReduction()
++					             + pkBldg->GetIlliteracyFlatReduction() + pkBldg->GetBoredomFlatReduction()
++					             + pkBldg->GetReligiousUnrestFlatReduction();
++					c[12] = CivEconNN::ClampF(static_cast<float>(std::max(0, iH)) / 3.0f, 0.0f, 2.0f);
++					c[13] = CivEconNN::ClampF(static_cast<float>(pkBldg->GetYieldChange(YIELD_SCIENCE) + pkBldg->GetYieldChange(YIELD_CULTURE)) / 5.0f, -1.0f, 2.0f);
++				}
++			}
++			c[14] = 0.0f; // ALLOC_GOLD_HURRY
++			c[15] = static_cast<float>(i) / static_cast<float>(iK);
++		}
++
++		const uint16_t uTurn = static_cast<uint16_t>(std::max(0, GC.getGame().getElapsedGameTurns()));
++		const uint8_t uPid = static_cast<uint8_t>(m_pPlayer->GetID());
++		CivEconNN::EconPolicy& econPol = CivEconNN::EconPolicy::Instance();
++		if (econPol.GetMode() == CivEconNN::MODE_LOG_ONLY)
++		{
++			econPol.LogBaselineDecision(uTurn, uPid, CivEconNN::EH1_GOLD_FAITH_ALLOC, CivEconNN::ALLOC_GOLD_HURRY, s, z, outcome, iK, rawScores, cands, 0);
++		}
++		else
++		{
++			int iChosen = econPol.SelectAction(uTurn, uPid, CivEconNN::EH1_GOLD_FAITH_ALLOC, CivEconNN::ALLOC_GOLD_HURRY, s, z, outcome, iK, rawScores, cands);
++			if (iChosen > 0 && iChosen < iK)
++			{
++				CvCityBuildable chosenElem = m_Buildables.GetElement(iChosen);
++				int chosenWeight = m_Buildables.GetWeight(iChosen);
++				for (int j = iChosen; j > 0; --j)
++				{
++					m_Buildables.SetElement(j, m_Buildables.GetElement(j - 1));
++					m_Buildables.SetWeight(j, m_Buildables.GetWeight(j - 1));
++				}
++				m_Buildables.SetElement(0, chosenElem);
++				m_Buildables.SetWeight(0, chosenWeight);
++			}
++		}
++	}
+ 	LogPossibleHurries(m_Buildables);
+ 
+ 	int iSelection = 0;
+diff --git a/CvGameCoreDLL_Expansion2/CvReligionClasses.cpp b/CvGameCoreDLL_Expansion2/CvReligionClasses.cpp
+--- a/CvGameCoreDLL_Expansion2/CvReligionClasses.cpp
++++ b/CvGameCoreDLL_Expansion2/CvReligionClasses.cpp
+@@ -23,6 +23,7 @@
+ 
+ #define CIV5_GAMECORE_HOOKS
+ #include "CivCivicsFaithPolicy.h"
++#include "CivEconPolicy.h"
+ #include "LintFree.h"
+ 
+ // Helpers for logging religion choices to the SQLite stats database
+@@ -7279,7 +7280,101 @@
+ 			int iFaithStoredTimes100 = m_pPlayer->GetFaithTimes100();
+ 			int iFaithNeededTimes100 = pCapital->GetFaithPurchaseCost(eGPType, true) * 100;
+ 			int iTurnsRemaining = (iFaithNeededTimes100 - iFaithStoredTimes100) / max(1, iFaithPerTurnTimes100);
+-			if (iTurnsRemaining < max(13,23-iFlavorReligion))
++			bool bWantFaithGP = (iTurnsRemaining < max(13, 23 - iFlavorReligion));
++
++			// Economic 7th Brain (EH1_GOLD_FAITH_ALLOC / ALLOC_FAITH_GP): choose Faith GP vs defer
++			if (m_pPlayer->isMajorCiv() && !m_pPlayer->isHuman()
++				&& CivEconNN::EconPolicy::Instance().IsActiveFor(m_pPlayer->GetID()))
++			{
++				UnitTypes vCandUnits[CivEconNN::MAX_CANDS];
++				float rawScores[CivEconNN::MAX_CANDS];
++				float cands[CivEconNN::MAX_CANDS * CivEconNN::D_C];
++				std::memset(cands, 0, sizeof(cands));
++
++				// Candidate 0: defer Faith GP and spend faith elsewhere (missionary/buildings/units)
++				int iK = 0;
++				vCandUnits[iK] = NO_UNIT;
++				rawScores[iK] = bWantFaithGP ? 0.35f : 1.0f;
++				cands[iK * CivEconNN::D_C + 0] = 1.0f;
++				cands[iK * CivEconNN::D_C + 9] = CivEconNN::ClampF(static_cast<float>(std::max(0, iTurnsRemaining)) / 20.0f, 0.0f, 2.0f);
++				cands[iK * CivEconNN::D_C + 11] = bWantFaithGP ? 0.0f : 1.0f;
++				cands[iK * CivEconNN::D_C + 14] = 1.0f; // ALLOC_FAITH_GP
++				++iK;
++
++				int iBaseIdx = 0;
++				const SpecialUnitTypes eSpecialGP = static_cast<SpecialUnitTypes>(GC.getInfoTypeForString("SPECIALUNIT_PEOPLE"));
++				const float fFaithStored = static_cast<float>(std::max(100, iFaithStoredTimes100));
++				const bool bAtWar = GET_TEAM(m_pPlayer->getTeam()).getAtWarCount(true) > 0;
++				for (int iU = 0; iU < GC.getNumUnitInfos() && iK < CivEconNN::MAX_CANDS; ++iU)
++				{
++					const UnitTypes eU = static_cast<UnitTypes>(iU);
++					CvUnitEntry* pkU = GC.getUnitInfo(eU);
++					if (!pkU || pkU->GetProductionCost() != -1 || pkU->GetSpecialUnitType() != eSpecialGP) continue;
++					if (!m_pPlayer->canTrainUnit(eU, false, false, true)) continue;
++					if (!pCapital->IsCanPurchase(false, false, eU, NO_BUILDING, NO_PROJECT, YIELD_FAITH)) continue;
++					if (eU == eProphetType && pCapital->GetCityReligions()->GetReligiousMajority() != eReligionToSpread) continue;
++
++					const int iCost100 = pCapital->GetFaithPurchaseCost(eU, true) * 100;
++					const int iTurns = (iCost100 - iFaithStoredTimes100) / max(1, iFaithPerTurnTimes100);
++					const bool bIsVP = (eU == eGPType && bWantFaithGP);
++					if (bIsVP) iBaseIdx = iK;
++
++					vCandUnits[iK] = eU;
++					rawScores[iK] = bIsVP ? 1.0f : ((eU == eGPType) ? 0.65f : 0.40f);
++					float* c = cands + iK * CivEconNN::D_C;
++					const UnitAITypes eAI = pkU->GetDefaultUnitAIType();
++					c[1] = (eAI == UNITAI_SCIENTIST) ? 1.0f : 0.0f;
++					c[2] = (eAI == UNITAI_ENGINEER) ? 1.0f : 0.0f;
++					c[3] = (eAI == UNITAI_MERCHANT) ? 1.0f : 0.0f;
++					c[4] = (eAI == UNITAI_WRITER || eAI == UNITAI_ARTIST || eAI == UNITAI_MUSICIAN) ? 1.0f : 0.0f;
++					c[5] = (eAI == UNITAI_GENERAL || eAI == UNITAI_ADMIRAL) ? 1.0f : 0.0f;
++					c[6] = (eAI == UNITAI_PROPHET) ? 1.0f : 0.0f;
++					c[7] = (eAI == UNITAI_DIPLOMAT) ? 1.0f : 0.0f;
++					c[8] = CivEconNN::ClampF(static_cast<float>(iCost100) / fFaithStored, 0.0f, 3.0f);
++					c[9] = CivEconNN::ClampF(static_cast<float>(std::max(0, iTurns)) / 20.0f, 0.0f, 2.0f);
++					c[10] = (iFaithStoredTimes100 >= iCost100) ? 1.0f : 0.0f;
++					c[11] = bIsVP ? 1.0f : 0.0f;
++					c[12] = (m_pPlayer->GetDiplomacyAI() && (m_pPlayer->GetDiplomacyAI()->IsGoingForSpaceshipVictory() || m_pPlayer->GetDiplomacyAI()->IsGoingForCultureVictory())) ? 1.0f : 0.0f;
++					c[13] = bAtWar ? 1.0f : 0.0f;
++					c[14] = 1.0f; // ALLOC_FAITH_GP
++					c[15] = static_cast<float>(iK) / static_cast<float>(CivEconNN::MAX_CANDS);
++					++iK;
++				}
++
++				if (iK > 1)
++				{
++					float s[CivEconNN::D_S];
++					float z[CivEconNN::D_Z];
++					float outcome[CivEconNN::D_OUTCOME];
++					CivEconNN::ExtractLeaderBias10D(m_pPlayer, z);
++					CivEconNN::ExtractEconStateAndOutcome(m_pPlayer, s, outcome);
++					const uint16_t uTurn = static_cast<uint16_t>(std::max(0, GC.getGame().getElapsedGameTurns()));
++					const uint8_t uPid = static_cast<uint8_t>(m_pPlayer->GetID());
++					CivEconNN::EconPolicy& econPol = CivEconNN::EconPolicy::Instance();
++					if (econPol.GetMode() == CivEconNN::MODE_LOG_ONLY)
++					{
++						econPol.LogBaselineDecision(uTurn, uPid, CivEconNN::EH1_GOLD_FAITH_ALLOC, CivEconNN::ALLOC_FAITH_GP, s, z, outcome, iK, rawScores, cands, iBaseIdx);
++					}
++					else
++					{
++						int iChosen = econPol.SelectAction(uTurn, uPid, CivEconNN::EH1_GOLD_FAITH_ALLOC, CivEconNN::ALLOC_FAITH_GP, s, z, outcome, iK, rawScores, cands);
++						if (iChosen >= 0 && iChosen < iK)
++						{
++							if (vCandUnits[iChosen] == NO_UNIT)
++							{
++								bWantFaithGP = false;
++							}
++							else
++							{
++								eGPType = vCandUnits[iChosen];
++								bWantFaithGP = true;
++							}
++						}
++					}
++				}
++			}
++
++			if (bWantFaithGP)
+ 			{
+ 				if (BuyGreatPerson(eGPType, (eGPType == eProphetType) ? eReligionWeFounded : NO_RELIGION))
+ 				{
+diff --git a/CvGameCoreDLL_Expansion2/CvPlayerAI.cpp b/CvGameCoreDLL_Expansion2/CvPlayerAI.cpp
+--- a/CvGameCoreDLL_Expansion2/CvPlayerAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvPlayerAI.cpp
+@@ -39,6 +39,7 @@
+ // Include this after all other headers.
+ #define CIV5_GAMECORE_HOOKS
+ #include "CivNeuralPolicyV2.h"
++#include "CivEconPolicy.h"
+ #include "LintFree.h"
+ 
+ // statics
+@@ -1457,6 +1458,151 @@
+ 			continue; // Not a great person.
+ 		}
+ 
++		// Economic 7th Brain (EH2_GREAT_PERSON): rerank legal Great Person directives (bulb vs tile imp vs GW/GA)
++		if (isMajorCiv() && !isHuman()
++			&& eDirective != NO_GREAT_PEOPLE_DIRECTIVE_TYPE
++			&& CivEconNN::EconPolicy::Instance().IsActiveFor(GetID()))
++		{
++			const UnitAITypes eGPUnitAI = pLoopUnit->getUnitInfo().GetDefaultUnitAIType();
++			bool bCanTileImp = false;
++			for (int iB = 0; iB < GC.getNumBuildInfos(); ++iB)
++			{
++				BuildTypes eBld = static_cast<BuildTypes>(iB);
++				if (canBuild(NULL, eBld, true) && pLoopUnit->canBuild(NULL, eBld))
++				{
++					bCanTileImp = true;
++					break;
++				}
++			}
++			const bool bHasGWSlot = (pLoopUnit->getUnitInfo().IsGreatWorkUnit()
++				&& GetEconomicAI()->GetBestGreatWorkCity(pLoopUnit->plot(), pLoopUnit->GetGreatWork()) != NULL);
++
++			GreatPeopleDirectiveTypes vCandDirs[6];
++			int iK = 0;
++			auto addDir = [&](GreatPeopleDirectiveTypes eD) {
++				if (eD == NO_GREAT_PEOPLE_DIRECTIVE_TYPE || iK >= 6) return;
++				for (int j = 0; j < iK; ++j) if (vCandDirs[j] == eD) return;
++				vCandDirs[iK++] = eD;
++			};
++
++			addDir(eDirective); // Candidate 0 is always VP's legal default
++			uint8_t uGPSub = CivEconNN::GP_SCIENTIST;
++			switch (eGPUnitAI)
++			{
++			case UNITAI_SCIENTIST:
++				uGPSub = CivEconNN::GP_SCIENTIST;
++				addDir(GREAT_PEOPLE_DIRECTIVE_USE_POWER);
++				if (bCanTileImp) addDir(GREAT_PEOPLE_DIRECTIVE_CONSTRUCT_IMPROVEMENT);
++				break;
++			case UNITAI_ENGINEER:
++				uGPSub = CivEconNN::GP_ENGINEER;
++				addDir(GREAT_PEOPLE_DIRECTIVE_USE_POWER);
++				if (bCanTileImp) addDir(GREAT_PEOPLE_DIRECTIVE_CONSTRUCT_IMPROVEMENT);
++				break;
++			case UNITAI_MERCHANT:
++				uGPSub = CivEconNN::GP_MERCHANT;
++				addDir(GREAT_PEOPLE_DIRECTIVE_USE_POWER);
++				if (bCanTileImp) addDir(GREAT_PEOPLE_DIRECTIVE_CONSTRUCT_IMPROVEMENT);
++				break;
++			case UNITAI_WRITER:
++				uGPSub = CivEconNN::GP_WRITER;
++				addDir(GREAT_PEOPLE_DIRECTIVE_CULTURE_BLAST);
++				if (bHasGWSlot) addDir(GREAT_PEOPLE_DIRECTIVE_USE_POWER);
++				if (bCanTileImp) addDir(GREAT_PEOPLE_DIRECTIVE_CONSTRUCT_IMPROVEMENT);
++				break;
++			case UNITAI_ARTIST:
++				uGPSub = CivEconNN::GP_ARTIST;
++				addDir(GREAT_PEOPLE_DIRECTIVE_GOLDEN_AGE);
++				if (bHasGWSlot) addDir(GREAT_PEOPLE_DIRECTIVE_USE_POWER);
++				if (bCanTileImp) addDir(GREAT_PEOPLE_DIRECTIVE_CONSTRUCT_IMPROVEMENT);
++				break;
++			case UNITAI_MUSICIAN:
++				uGPSub = CivEconNN::GP_MUSICIAN;
++				addDir(GREAT_PEOPLE_DIRECTIVE_TOURISM_BLAST);
++				if (bHasGWSlot) addDir(GREAT_PEOPLE_DIRECTIVE_USE_POWER);
++				if (bCanTileImp) addDir(GREAT_PEOPLE_DIRECTIVE_CONSTRUCT_IMPROVEMENT);
++				break;
++			case UNITAI_GENERAL:
++				uGPSub = CivEconNN::GP_GENERAL;
++				addDir(GREAT_PEOPLE_DIRECTIVE_FIELD_COMMAND);
++				addDir(GREAT_PEOPLE_DIRECTIVE_USE_POWER);
++				break;
++			case UNITAI_ADMIRAL:
++				uGPSub = CivEconNN::GP_ADMIRAL;
++				addDir(GREAT_PEOPLE_DIRECTIVE_FIELD_COMMAND);
++				addDir(GREAT_PEOPLE_DIRECTIVE_USE_POWER);
++				break;
++			case UNITAI_PROPHET:
++				uGPSub = CivEconNN::GP_PROPHET;
++				addDir(GREAT_PEOPLE_DIRECTIVE_USE_POWER);
++				if (bCanTileImp) addDir(GREAT_PEOPLE_DIRECTIVE_CONSTRUCT_IMPROVEMENT);
++				break;
++			case UNITAI_DIPLOMAT:
++				uGPSub = CivEconNN::GP_DIPLOMAT;
++				addDir(GREAT_PEOPLE_DIRECTIVE_USE_POWER);
++				if (bCanTileImp) addDir(GREAT_PEOPLE_DIRECTIVE_CONSTRUCT_IMPROVEMENT);
++				break;
++			default:
++				break;
++			}
++
++			if (iK > 1)
++			{
++				float s[CivEconNN::D_S];
++				float z[CivEconNN::D_Z];
++				float outcome[CivEconNN::D_OUTCOME];
++				float rawScores[6];
++				float cands[6 * CivEconNN::D_C];
++				std::memset(cands, 0, sizeof(cands));
++
++				CivEconNN::ExtractLeaderBias10D(this, z);
++				CivEconNN::ExtractEconStateAndOutcome(this, s, outcome);
++				const int iEstEnd = GC.getGame().getEstimateEndTurn() * 80 / 100;
++				const int iTurnsLeft = std::max(0, iEstEnd - GC.getGame().getGameTurn());
++				const float fTurnsLeftNorm = CivEconNN::ClampF(static_cast<float>(iTurnsLeft) / 200.0f, 0.0f, 1.5f);
++				const bool bLosingWar = (IsAtWarAnyMajor() && GetDiplomacyAI()->GetStateAllWars() == STATE_ALL_WARS_LOSING);
++
++				for (int i = 0; i < iK; ++i)
++				{
++					const GreatPeopleDirectiveTypes eD = vCandDirs[i];
++					rawScores[i] = (i == 0) ? 1.0f : 0.35f;
++					float* c = cands + i * CivEconNN::D_C;
++					c[0] = (eD == GREAT_PEOPLE_DIRECTIVE_USE_POWER) ? 1.0f : 0.0f;
++					c[1] = (eD == GREAT_PEOPLE_DIRECTIVE_CONSTRUCT_IMPROVEMENT) ? 1.0f : 0.0f;
++					c[2] = (eD == GREAT_PEOPLE_DIRECTIVE_GOLDEN_AGE) ? 1.0f : 0.0f;
++					c[3] = (eD == GREAT_PEOPLE_DIRECTIVE_CULTURE_BLAST) ? 1.0f : 0.0f;
++					c[4] = (eD == GREAT_PEOPLE_DIRECTIVE_TOURISM_BLAST) ? 1.0f : 0.0f;
++					c[5] = (eD == GREAT_PEOPLE_DIRECTIVE_FIELD_COMMAND) ? 1.0f : 0.0f;
++					c[6] = (eGPUnitAI == UNITAI_SCIENTIST) ? 1.0f : 0.0f;
++					c[7] = (eGPUnitAI == UNITAI_ENGINEER) ? 1.0f : 0.0f;
++					c[8] = (eGPUnitAI == UNITAI_MERCHANT) ? 1.0f : 0.0f;
++					c[9] = (eGPUnitAI == UNITAI_WRITER || eGPUnitAI == UNITAI_ARTIST || eGPUnitAI == UNITAI_MUSICIAN) ? 1.0f : 0.0f;
++					c[10] = (eGPUnitAI == UNITAI_GENERAL || eGPUnitAI == UNITAI_ADMIRAL) ? 1.0f : 0.0f;
++					c[11] = (eGPUnitAI == UNITAI_PROPHET || eGPUnitAI == UNITAI_DIPLOMAT) ? 1.0f : 0.0f;
++					c[12] = fTurnsLeftNorm;
++					c[13] = (i == 0) ? 1.0f : 0.0f;
++					c[14] = bLosingWar ? 1.0f : 0.0f;
++					c[15] = bHasGWSlot ? 1.0f : (bCanTileImp ? 0.5f : 0.0f);
++				}
++
++				const uint16_t uTurn = static_cast<uint16_t>(std::max(0, GC.getGame().getElapsedGameTurns()));
++				const uint8_t uPid = static_cast<uint8_t>(GetID());
++				CivEconNN::EconPolicy& econPol = CivEconNN::EconPolicy::Instance();
++				if (econPol.GetMode() == CivEconNN::MODE_LOG_ONLY)
++				{
++					econPol.LogBaselineDecision(uTurn, uPid, CivEconNN::EH2_GREAT_PERSON, uGPSub, s, z, outcome, iK, rawScores, cands, 0);
++				}
++				else
++				{
++					int iChosen = econPol.SelectAction(uTurn, uPid, CivEconNN::EH2_GREAT_PERSON, uGPSub, s, z, outcome, iK, rawScores, cands);
++					if (iChosen >= 0 && iChosen < iK)
++					{
++						eDirective = vCandDirs[iChosen];
++					}
++				}
++			}
++		}
++
+ 		pLoopUnit->SetGreatPeopleDirective(eDirective);
+ 	}
+ }

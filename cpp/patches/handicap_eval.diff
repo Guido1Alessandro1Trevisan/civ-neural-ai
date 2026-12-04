@@ -1,0 +1,139 @@
+# Test-only asymmetric handicap patch for Rung 2 (Handicap Ladder) evaluation.
+#
+# Why this patch is needed:
+#   `civ5-headless` (host/main.cpp) only accepts a single global `--handicap` flag
+#   and passes it to every major player (`CvPreGame::setHandicap`) AND `CvGame::init`.
+#   In Community-Patch-DLL (Vox Populi), all AI cheat bonuses (AITrainPercent,
+#   AIConstructPercent, AIGrowthPercent, AIWorkRateModifier, AIFreeXP, starting
+#   units/workers, unhappiness modifiers, etc.) are gated on
+#   `CvPlayer::isHuman(ISHUMAN_HANDICAP)` and read from
+#   `GC.getGame().getHandicapInfo()`.
+#
+# How this patch works:
+#   When env var `CIV5_NN_OPPONENT_HANDICAP` is set (e.g. `HANDICAP_KING`,
+#   `HANDICAP_EMPEROR`, `HANDICAP_IMMORTAL`, `HANDICAP_DEITY`):
+#   1. host/main.cpp keeps Neural AI players (bits set in `CIV5_NN_MASK` /
+#      `CIV5_VARIANT_MASK`) at `--handicap` (default `HANDICAP_PRINCE`), assigns
+#      non-NN Vox Populi r3 opponents to `CIV5_NN_OPPONENT_HANDICAP`, and calls
+#      `game.init(opp_handicap)` so `GC.getGame().getHandicapInfo()` carries the
+#      exact Civ 5 AI handicap bonuses.
+#   2. CvPlayer.cpp returns `true` from `CvPlayer::isHuman(ISHUMAN_HANDICAP)`
+#      for Neural AI players only, so they receive 0-buff Prince human-parity
+#      rules while Vox Populi r3 receives exact Civ 5 AI handicap bonuses.
+#   3. When `CIV5_NN_OPPONENT_HANDICAP` is unset or empty, behavior is 100%
+#      identical to unpatched `civ5-headless`.
+#
+# Apply:
+#   (cd "$SIM_DIR" && patch -p1 < handicap_eval.diff)               # host/main.cpp hunk
+#   (cd "$DLL_DIR" && patch -p1 -l < ...)                           # CvPlayer.cpp hunk (CRLF)
+
+diff --git a/host/main.cpp b/host/main.cpp
+--- a/host/main.cpp
++++ b/host/main.cpp
+@@ -421,15 +421,32 @@ int main(int argc, char** argv) {
+     for (int v = 0; v < GC.getNumVictoryInfos(); ++v) CvPreGame::setVictory(static_cast<VictoryTypes>(v), true);
+ 
+     const HandicapTypes handicap = static_cast<HandicapTypes>(info_id(o.handicap.c_str(), "handicap"));
++    const char* opp_handicap_env = std::getenv("CIV5_NN_OPPONENT_HANDICAP");
++    const bool asym_handicap = (opp_handicap_env && opp_handicap_env[0] != '\0');
++    const HandicapTypes opp_handicap = asym_handicap
++        ? static_cast<HandicapTypes>(info_id(opp_handicap_env, "opponent handicap"))
++        : handicap;
++    const HandicapTypes ai_default_handicap = asym_handicap
++        ? static_cast<HandicapTypes>(info_id("HANDICAP_AI_DEFAULT", "AI default handicap"))
++        : handicap;
++    long long nn_mask = -1LL;
++    if (asym_handicap) {
++        const char* mask_env = std::getenv("CIV5_NN_MASK");
++        if (!mask_env || mask_env[0] == '\0') mask_env = std::getenv("CIV5_VARIANT_MASK");
++        if (mask_env && mask_env[0] != '\0') nn_mask = std::strtoll(mask_env, nullptr, 0);
++        std::fprintf(stderr, "[headless] asymmetric handicap: NN=%s (mask=0x%llx) vs opponent=%s\n",
++                     o.handicap.c_str(), static_cast<unsigned long long>(nn_mask), opp_handicap_env);
++    }
+     const int majors = o.players > 0 ? o.players : CvPreGame::worldInfo().getDefaultPlayers();
+     const int minors = o.minors >= 0 ? o.minors : CvPreGame::worldInfo().getDefaultMinorCivs();
+     for (int i = 0; i < MAX_MAJOR_CIVS; ++i) {
+         const PlayerTypes p = static_cast<PlayerTypes>(i);
+         if (i < majors) {
+             CvPreGame::setSlotStatus(p, SS_COMPUTER);
+             CvPreGame::setSlotClaim(p, SLOTCLAIM_ASSIGNED);
+             CvPreGame::setCivilization(p, NO_CIVILIZATION);   // random, resolved by the core
+-            CvPreGame::setHandicap(p, handicap);
++            const bool is_nn = (nn_mask == -1LL) || (((nn_mask >> i) & 1LL) != 0);
++            CvPreGame::setHandicap(p, (asym_handicap && !is_nn) ? ai_default_handicap : handicap);
+             CvPreGame::setTeamType(p, static_cast<TeamTypes>(i));
+         } else {
+             CvPreGame::resetPlayer(p);
+@@ -443,8 +460,8 @@ int main(int argc, char** argv) {
+     // 6. Game and map.
+     headless::stage("game init");
+     CvGame& game = GC.getGame();
+-    game.init(handicap);
++    game.init(asym_handicap ? opp_handicap : handicap);
+     if (o.stop_after == "init") { std::puts("stopped after CvGame::init"); unlink(run_db.c_str()); return 0; }
+     headless::stage("map and players (CvGame::init2)");
+     if (!game.init2()) { std::fprintf(stderr, "[headless] CvGame::init2 failed\n"); return 4; }
+
+diff --git a/CvGameCoreDLL_Expansion2/CvPlayer.cpp b/CvGameCoreDLL_Expansion2/CvPlayer.cpp
+--- a/CvGameCoreDLL_Expansion2/CvPlayer.cpp
++++ b/CvGameCoreDLL_Expansion2/CvPlayer.cpp
+@@ -9780,6 +9780,28 @@ bool CvPlayer::isHuman(IsHumanReason eIsHumanReason) const
+ 		return false;
+ 	}
+ 
++	if (eIsHumanReason == ISHUMAN_HANDICAP)
++	{
++		static int s_asymInit = 0;
++		static bool s_asymActive = false;
++		static long long s_asymNnMask = -1LL;
++		if (s_asymInit == 0)
++		{
++			const char* oppEnv = std::getenv("CIV5_NN_OPPONENT_HANDICAP");
++			s_asymActive = (oppEnv != NULL && oppEnv[0] != '\0');
++			const char* maskEnv = std::getenv("CIV5_NN_MASK");
++			if (!maskEnv || maskEnv[0] == '\0') maskEnv = std::getenv("CIV5_VARIANT_MASK");
++			if (maskEnv && maskEnv[0] != '\0') s_asymNnMask = std::strtoll(maskEnv, NULL, 0);
++			s_asymInit = 1;
++		}
++		if (s_asymActive)
++		{
++			const int pid = static_cast<int>(GetID());
++			if (isMajorCiv() && pid >= 0 && pid < 64 && (s_asymNnMask == -1LL || ((s_asymNnMask >> pid) & 1LL) != 0))
++				return true;
++		}
++	}
++
+ 	if (!CvPreGame::isHuman(GetID()))
+ 		return false;
+ 
+@@ -34568,6 +34590,30 @@ const CvHandicapInfo& CvPlayer::getHandicapInfo() const
+ {
+ 	static CvHandicapInfo emptyResult;
+ 
++	{
++		static int s_asymHInit = 0;
++		static bool s_asymHActive = false;
++		static long long s_asymHNnMask = -1LL;
++		if (s_asymHInit == 0)
++		{
++			const char* oppEnv = std::getenv("CIV5_NN_OPPONENT_HANDICAP");
++			s_asymHActive = (oppEnv != NULL && oppEnv[0] != '\0');
++			const char* maskEnv = std::getenv("CIV5_NN_MASK");
++			if (!maskEnv || maskEnv[0] == '\0') maskEnv = std::getenv("CIV5_VARIANT_MASK");
++			if (maskEnv && maskEnv[0] != '\0') s_asymHNnMask = std::strtoll(maskEnv, NULL, 0);
++			s_asymHInit = 1;
++		}
++		if (s_asymHActive && s_asymHNnMask != 0)
++		{
++			const int pid = static_cast<int>(GetID());
++			const bool bIsNnMajor = isMajorCiv() && pid >= 0 && pid < 64 && (s_asymHNnMask == -1LL || ((s_asymHNnMask >> pid) & 1LL) != 0);
++			if (bIsNnMajor)
++			{
++				return GC.getGame().getHandicapInfo();
++			}
++		}
++	}
++
+ 	CvHandicapInfo* pkHandicapInfo = GC.getHandicapInfo(getHandicapType());
+ 	if (pkHandicapInfo == NULL)
+ 	{
