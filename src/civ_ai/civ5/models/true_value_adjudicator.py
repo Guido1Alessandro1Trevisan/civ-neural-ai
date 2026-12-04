@@ -1765,6 +1765,7 @@ def train_adjudicator(
     weight_decay: float = 1e-2,
     dropout: float = 0.10,
     ridge_l2_grid: Sequence[float] = (0.25, 1.0, 4.0, 16.0),
+    exclude_features: Sequence[str] = (),
     seed: int = 42,
     device: Optional[str] = None,
 ) -> AdjudicatorTrainResult:
@@ -1793,6 +1794,19 @@ def train_adjudicator(
     Y_all = np.array([int(s.winner_idx) for s in parsed], dtype=np.int64)  # [G]
     VTS_all = np.stack([s.resolved_vts_scores() for s in parsed], axis=0)  # [G, N]
 
+    excl_idx: List[int] = []
+    if exclude_features:
+        f_names = FEATURE_NAMES if d_in == D_F else tuple(f"f_{i}" for i in range(d_in))
+        name_to_idx = {n: i for i, n in enumerate(f_names)}
+        for ef in exclude_features:
+            if isinstance(ef, int) and 0 <= ef < d_in:
+                excl_idx.append(int(ef))
+            elif str(ef) in name_to_idx:
+                excl_idx.append(name_to_idx[str(ef)])
+        excl_idx = sorted(set(excl_idx))
+        if excl_idx:
+            X_all[:, :, excl_idx] = 0.0
+
     # Sanity check winners are alive & in bounds
     for gi in range(n_total):
         wi = int(Y_all[gi])
@@ -1815,6 +1829,9 @@ def train_adjudicator(
     X_te, M_te, Y_te, VTS_te = X_all[test_idx], M_all[test_idx], Y_all[test_idx], VTS_all[test_idx]
 
     f_mean, f_std = _compute_feature_stats(X_tr, M_tr)
+    if excl_idx:
+        f_mean[excl_idx] = 0.0
+        f_std[excl_idx] = 1e9
     X_tr_norm = _standardize_features_np(X_tr, M_tr, f_mean, f_std)
     X_va_norm = _standardize_features_np(X_va, M_va, f_mean, f_std)
     X_te_norm = _standardize_features_np(X_te, M_te, f_mean, f_std)
@@ -1841,6 +1858,8 @@ def train_adjudicator(
             feature_names=FEATURE_NAMES if d_in == D_F else tuple(f"f_{i}" for i in range(d_in)),
         )
         rg.fit(X_tr_norm, Y_tr, M_tr)
+        if excl_idx and rg.w is not None:
+            rg.w[excl_idx] = 0.0
         rg_logits_va = rg.predict_logits(X_va, alive_mask=M_va)
         t_rg = fit_temperature_np(rg_logits_va, Y_va, M_va)
         rg.temperature = t_rg
@@ -1914,6 +1933,12 @@ def train_adjudicator(
 
     if best_state is not None:
         ds_model.load_state_dict(best_state)
+    if excl_idx:
+        with torch.no_grad():
+            for mod in ds_model.modules():
+                if isinstance(mod, nn.Linear) and mod.in_features == d_in:
+                    mod.weight[:, excl_idx] = 0.0
+                    break
     ds_model.eval()
 
     with torch.no_grad():
@@ -1955,6 +1980,7 @@ def train_adjudicator(
         "test_size": int(len(test_idx)),
         "selected_model_type": selected_type,
         "promoted": promoted,
+        "excluded_features": [str(x) for x in exclude_features],
         "deepsets": {
             "brier": round(ds_metrics.brier, 6),
             "auc": round(ds_metrics.auc, 6),

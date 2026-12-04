@@ -280,7 +280,19 @@ index f03607a..7a990c2 100644
 +        }
 +        std::fclose(sf);
 +        FMemoryStream stream(static_cast<int>(sz), buf.data(), false);
++        int32_t saved_civs[MAX_PLAYERS];
++        int32_t saved_leaders[MAX_PLAYERS];
++        for (int sp = 0; sp < MAX_PLAYERS; ++sp) {
++            stream >> saved_civs[sp] >> saved_leaders[sp];
++        }
 +        CvPreGame::read(stream, true);
++        for (int sp = 0; sp < MAX_PLAYERS; ++sp) {
++            const PlayerTypes ep = static_cast<PlayerTypes>(sp);
++            if (saved_civs[sp] != static_cast<int32_t>(NO_CIVILIZATION))
++                CvPreGame::setCivilization(ep, static_cast<CivilizationTypes>(saved_civs[sp]));
++            if (saved_leaders[sp] != static_cast<int32_t>(NO_LEADER))
++                CvPreGame::setLeaderHead(ep, static_cast<LeaderHeadTypes>(saved_leaders[sp]));
++        }
 +        game.Read(stream);
 +        GC.getMap().Read(stream);
 +        for (int t = 0; t < MAX_TEAMS; ++t) GET_TEAM(static_cast<TeamTypes>(t)).Read(stream);
@@ -404,6 +416,12 @@ index f03607a..7a990c2 100644
              if (events) scan_events(events, wars, reported, t_now - t_turn);
 +            if (o.save_turn >= 0 && !o.save_out.empty() && game.getElapsedGameTurns() == o.save_turn) {
 +                FMemoryStream stream(true);
++                for (int sp = 0; sp < MAX_PLAYERS; ++sp) {
++                    const PlayerTypes ep = static_cast<PlayerTypes>(sp);
++                    const int32_t c_id = static_cast<int32_t>(CvPreGame::civilization(ep));
++                    const int32_t l_id = static_cast<int32_t>(CvPreGame::leaderHead(ep));
++                    stream << c_id << l_id;
++                }
 +                CvPreGame::write(stream);
 +                game.Write(stream);
 +                GC.getMap().Write(stream);

@@ -1,0 +1,85 @@
+# Wave 9D: Extend H0_CITY_PROD candidate slot reservation to also guarantee
+# Worker (UNITAI_WORKER) and Trade Unit (UNITAI_TRADE_UNIT) visibility inside
+# the top-16 candidate window (zero binary contract change, zero rule mods).
+#
+# Apply on top of h0_slot_reserve.diff in CvGameCoreDLL_Expansion2/CvCityStrategyAI.cpp:
+#   (cd Community-Patch-DLL && patch -p1 --fuzz=0 < w9d_worker_trade_slot_reserve.diff)
+
+diff --git a/CvGameCoreDLL_Expansion2/CvCityStrategyAI.cpp b/CvGameCoreDLL_Expansion2/CvCityStrategyAI.cpp
+--- a/CvGameCoreDLL_Expansion2/CvCityStrategyAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvCityStrategyAI.cpp
+@@ -1125,6 +1125,8 @@
+ 						bool bHasSettler = false;
+ 						bool bHasDefender = false;
+ 						bool bHasGrowthSciDefBldg = false;
++						bool bHasWorker = false;
++						bool bHasTradeUnit = false;
+ 
+ 						for (int i = 0; i < iK; ++i)
+ 						{
+@@ -1140,6 +1142,16 @@
+ 										bHasSettler = true;
+ 										bSlotProtected[i] = true;
+ 									}
++									else if (!bHasWorker && pkUnit->GetDefaultUnitAIType() == UNITAI_WORKER)
++									{
++										bHasWorker = true;
++										bSlotProtected[i] = true;
++									}
++									else if (!bHasTradeUnit && pkUnit->GetDefaultUnitAIType() == UNITAI_TRADE_UNIT)
++									{
++										bHasTradeUnit = true;
++										bSlotProtected[i] = true;
++									}
+ 									else if (!bHasDefender && !pkUnit->IsFound() && pkUnit->GetDomainType() == DOMAIN_LAND && (pkUnit->GetRangedCombat() > 0 || pkUnit->GetCombat() > 0))
+ 									{
+ 										bHasDefender = true;
+@@ -1165,13 +1177,15 @@
+ 							}
+ 						}
+ 
+-						if (!bHasSettler || !bHasDefender || !bHasGrowthSciDefBldg)
++						if (!bHasSettler || !bHasWorker || !bHasTradeUnit || !bHasDefender || !bHasGrowthSciDefBldg)
+ 						{
+ 							int iResSettler = -1;
++							int iResWorker = -1;
++							int iResTradeUnit = -1;
+ 							int iResRanged = -1;
+ 							int iResMelee = -1;
+ 							int iResAnyCombat = -1;
+ 							int iResBldg = -1;
+ 
+ 							for (int j = iK; j < iTotal; ++j)
+ 							{
+@@ -1185,6 +1199,14 @@
+ 										{
+ 											iResSettler = j;
+ 										}
++										else if (!bHasWorker && iResWorker < 0 && pkUnit->GetDefaultUnitAIType() == UNITAI_WORKER)
++										{
++											iResWorker = j;
++										}
++										else if (!bHasTradeUnit && iResTradeUnit < 0 && pkUnit->GetDefaultUnitAIType() == UNITAI_TRADE_UNIT)
++										{
++											iResTradeUnit = j;
++										}
+ 										else if (!bHasDefender && !pkUnit->IsFound())
+ 										{
+ 											if (pkUnit->GetDomainType() == DOMAIN_LAND && pkUnit->GetRangedCombat() > 0)
+@@ -1218,13 +1240,13 @@
+ 										}
+ 									}
+ 								}
+-								if ((bHasSettler || iResSettler >= 0) && (bHasDefender || iResRanged >= 0) && (bHasGrowthSciDefBldg || iResBldg >= 0))
++								if ((bHasSettler || iResSettler >= 0) && (bHasWorker || iResWorker >= 0) && (bHasTradeUnit || iResTradeUnit >= 0) && (bHasDefender || iResRanged >= 0) && (bHasGrowthSciDefBldg || iResBldg >= 0))
+ 									break;
+ 							}
+ 
+ 							const int iResDefender = (iResRanged >= 0) ? iResRanged : ((iResMelee >= 0) ? iResMelee : iResAnyCombat);
+-							const int aReserve[3] = { iResSettler, iResDefender, iResBldg };
+-							for (int r = 0; r < 3; ++r)
++							const int aReserve[5] = { iResSettler, iResWorker, iResTradeUnit, iResDefender, iResBldg };
++							for (int r = 0; r < 5; ++r)
+ 							{
+ 								if (aReserve[r] < 0) continue;
+ 								for (int iSlot = iK - 1; iSlot >= 1; --iSlot)
