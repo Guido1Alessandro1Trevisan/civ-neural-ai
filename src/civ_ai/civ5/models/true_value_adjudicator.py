@@ -362,11 +362,17 @@ def compute_vts_baseline_scores(
     target_turn: int = 200,
     players: Optional[Sequence[int]] = None,
 ) -> np.ndarray:
-    """Compute the exact Wave 8 solvency-gated VTS vector at `target_turn` (matching dataset.py).
+    """Compute the exact Wave 9A solvency-gated VTS vector at `target_turn` (matching dataset.py).
 
     Returns float32 array `[N_civs]` aligned with `players` (or sorted players in `summary_rows`).
     Dead civs receive `-1.0`.
     """
+    from civ_ai.civ5.training.dataset import (
+        VTS_CORE_WEIGHTS,
+        VTS_PROD_WEIGHT,
+        compute_vts_unhappy_penalty,
+    )
+
     by_turn, sorted_turns, parsed_players, col_flags = _parse_summary_by_turn(summary_rows)
     plist = list(players) if players is not None else parsed_players
     n_players = len(plist)
@@ -382,18 +388,11 @@ def compute_vts_baseline_scores(
     if not alive_players:
         return out
 
-    core_weights: List[Tuple[str, float]] = [
-        ("science", 0.25),
-        ("techs", 0.15),
-        ("population", 0.15),
-        ("cities", 0.10),
-        ("military_might", 0.10),
-    ]
     metric_maps: Dict[str, Dict[int, float]] = {}
     metric_totals: Dict[str, float] = {}
     active_weights: List[Tuple[str, float]] = []
 
-    for k, w in core_weights:
+    for k, w in VTS_CORE_WEIGHTS:
         m = {p: max(cur_rows[p][k], 0.0) for p in alive_players}
         tot = sum(m.values())
         if tot > 1e-6:
@@ -407,15 +406,7 @@ def compute_vts_baseline_scores(
         if tot_prod > 1e-6:
             metric_maps["production"] = m_prod
             metric_totals["production"] = tot_prod
-            active_weights.append(("production", 0.15))
-
-    if col_flags["has_culture"]:
-        m_cult = {p: max(cur_rows[p]["culture"], 0.0) for p in alive_players}
-        tot_cult = sum(m_cult.values())
-        if tot_cult > 1e-6:
-            metric_maps["culture"] = m_cult
-            metric_totals["culture"] = tot_cult
-            active_weights.append(("culture", 0.10))
+            active_weights.append(("production", VTS_PROD_WEIGHT))
 
     if not active_weights:
         out[alive_mask] = 0.0
@@ -433,8 +424,8 @@ def compute_vts_baseline_scores(
         for k, w_k in norm_weights:
             share_k = metric_maps[k][p] / metric_totals[k]
             vts_val += w_k * (share_k / uniform_alive - 1.0)
-        if col_flags["has_happiness"] and cur_rows[p]["happiness"] < 0.0:
-            vts_val -= 0.20
+        if col_flags["has_happiness"]:
+            vts_val -= compute_vts_unhappy_penalty(cur_rows[p]["happiness"])
         if (
             col_flags["has_gold"]
             and col_flags["has_gpt"]
@@ -447,23 +438,26 @@ def compute_vts_baseline_scores(
 
 
 def compute_vts_from_features(features: np.ndarray) -> np.ndarray:
-    """Reconstruct Wave 8 solvency-gated VTS directly from `[N, D_F]` adjudicator features."""
+    """Reconstruct Wave 9A solvency-gated VTS directly from `[N, D_F]` adjudicator features."""
     feats = np.asarray(features, dtype=np.float32)
     alive = feats[:, FEATURE_INDEX["alive"]] > 0.5
-    # Wave 8 weights over core+production (culture absent in default summary.csv)
+    # Wave 9A Deity-Breaker VTS weights (zero Wonder points, zero culture distraction)
     w_items = (
-        ("share_science", 0.25),
-        ("share_techs", 0.15),
+        ("share_science", 0.24),
+        ("share_techs", 0.10),
         ("share_production", 0.15),
         ("share_population", 0.15),
-        ("share_cities", 0.10),
-        ("share_military_might", 0.10),
+        ("share_cities", 0.18),
+        ("share_military_might", 0.18),
     )
     w_sum = sum(w for _, w in w_items)
     vts = np.zeros(feats.shape[0], dtype=np.float32)
     for fname, w in w_items:
         vts += (w / w_sum) * feats[:, FEATURE_INDEX[fname]]
-    vts -= 0.20 * feats[:, FEATURE_INDEX["unhappy_flag"]]
+    hap_tanh = np.clip(feats[:, FEATURE_INDEX["happiness_tanh"]], -0.99999, 0.99999)
+    hap_est = 15.0 * np.arctanh(hap_tanh)
+    unhappy_pen = 0.20 * np.clip((-4.0 - hap_est) / 10.0, 0.0, 1.0)
+    vts -= unhappy_pen.astype(np.float32)
     vts -= 0.20 * feats[:, FEATURE_INDEX["bankrupt_flag"]]
     vts = np.where(alive, vts, -1.0).astype(np.float32)
     return vts

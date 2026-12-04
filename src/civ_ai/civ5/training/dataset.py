@@ -22,7 +22,7 @@ import math
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -339,6 +339,189 @@ def _csv_source_available(src: Optional[Union[str, Path, bytes, bytearray, memor
     return Path(src).exists()
 
 
+# Wave 9A Solvency-Gated VTS weights (zero Wonder points, zero culture distraction on T200):
+#   0.24*sci + 0.10*tech + 0.15*prod + 0.15*pop + 0.18*cities + 0.18*mil = 1.00
+VTS_CORE_WEIGHTS: Tuple[Tuple[str, float], ...] = (
+    ("science", 0.24),
+    ("techs", 0.10),
+    ("population", 0.15),
+    ("cities", 0.18),
+    ("military_might", 0.18),
+)
+VTS_PROD_WEIGHT: float = 0.15
+
+
+def compute_vts_unhappy_penalty(happiness: float) -> float:
+    """Smooth happiness penalty ONLY below -4 (brief -1..-3 dips when settling cities 3-4 are never punished)."""
+    return float(0.20 * min(1.0, max(0.0, (-4.0 - float(happiness)) / 10.0)))
+
+
+def _compute_vts_raw_from_maps(
+    final_rows: Mapping[int, Mapping[str, float]],
+    players: Sequence[int],
+    alive_at_end: Mapping[int, bool],
+    has_vts_cols: bool,
+    has_prod_col: bool,
+    has_happiness_col: bool,
+    has_gold_col: bool,
+    has_gpt_col: bool,
+) -> Tuple[bool, Dict[int, float], int]:
+    """Single-source-of-truth Wave 9A Solvency-Gated VTS computation at a single turn snapshot."""
+    alive_players = [p for p in players if alive_at_end.get(p, False)]
+    if (not has_vts_cols) or len(alive_players) < 1:
+        return False, {}, -1
+
+    core_maps = {
+        k: {p: max(float(final_rows[p].get(k, 0.0)), 0.0) for p in alive_players}
+        for k, _ in VTS_CORE_WEIGHTS
+    }
+    core_totals = {k: sum(m.values()) for k, m in core_maps.items()}
+    if not all(tot > 1e-6 for tot in core_totals.values()):
+        return False, {}, -1
+
+    metric_maps: Dict[str, Dict[int, float]] = dict(core_maps)
+    metric_totals: Dict[str, float] = dict(core_totals)
+    active_weights: List[Tuple[str, float]] = list(VTS_CORE_WEIGHTS)
+
+    if has_prod_col:
+        prod_final_map = {p: max(float(final_rows[p].get("production", 0.0)), 0.0) for p in alive_players}
+        prod_final_tot = sum(prod_final_map.values())
+        if prod_final_tot > 1e-6:
+            metric_maps["production"] = prod_final_map
+            metric_totals["production"] = prod_final_tot
+            active_weights.append(("production", VTS_PROD_WEIGHT))
+
+    w_sum = sum(w for _, w in active_weights)
+    vts_metric_weights = tuple((k, w / w_sum) for k, w in active_weights)
+
+    uniform_alive = 1.0 / float(len(alive_players))
+    terminal_vts_raw: Dict[int, float] = {}
+    for p in players:
+        if not alive_at_end.get(p, False):
+            terminal_vts_raw[p] = -1.0
+        else:
+            vts_val = 0.0
+            for k, w_k in vts_metric_weights:
+                share_k = metric_maps[k][p] / metric_totals[k]
+                s_k = share_k / uniform_alive - 1.0
+                vts_val += w_k * s_k
+            # Smooth solvency gate: brief -1..-3 happiness dips when settling cities 3-4 are never punished;
+            # smooth ramp strictly below -4 up to -0.20 at <= -14.
+            if has_happiness_col:
+                vts_val -= compute_vts_unhappy_penalty(float(final_rows[p].get("happiness", 0.0)))
+            if (
+                has_gold_col
+                and has_gpt_col
+                and float(final_rows[p].get("gold_raw", 0.0)) <= 0.0
+                and float(final_rows[p].get("gpt_raw", 0.0)) < 0.0
+            ):
+                vts_val -= 0.20
+            terminal_vts_raw[p] = float(vts_val)
+
+    vts_leader = max(alive_players, key=lambda p: terminal_vts_raw[p])
+    return True, terminal_vts_raw, int(vts_leader)
+
+
+def compute_vts_winner_from_summary(
+    rows: Union[
+        Sequence[Mapping[str, Any]],
+        str,
+        Path,
+        bytes,
+        bytearray,
+        memoryview,
+        io.BytesIO,
+        io.StringIO,
+    ],
+    target_turn: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Compute Wave 9A Solvency-Gated VTS scores and winner from summary.csv rows or CSV source.
+
+    Accepts either an in-memory sequence of row dicts (single-turn or multi-turn) or a
+    `summary.csv` path / bytes / StringIO. Evaluates at `target_turn` (nearest recorded turn
+    `<= target_turn`) if supplied, else at the final recorded turn.
+    """
+    raw_rows: List[Mapping[str, Any]]
+    fields: set = set()
+    if isinstance(rows, (str, Path, bytes, bytearray, memoryview, io.BytesIO, io.StringIO)):
+        with _open_csv_text(rows) as f:
+            reader = csv.DictReader(f)
+            fields = set(reader.fieldnames or [])
+            raw_rows = list(reader)
+    else:
+        raw_rows = list(rows)
+        for r in raw_rows:
+            fields.update(r.keys())
+
+    if not raw_rows:
+        return {
+            "vts_valid": False,
+            "vts_leader": -1,
+            "vts_raw": {},
+            "turn": 0,
+            "players": [],
+            "alive_players": [],
+        }
+
+    has_vts_cols = all(
+        col in fields for col in ("science", "techs", "population", "cities", "military_might")
+    )
+    has_prod_col = "production" in fields
+    has_happiness_col = "happiness" in fields
+    has_gold_col = "gold" in fields
+    has_gpt_col = "gold_per_turn" in fields
+
+    by_turn: Dict[int, Dict[int, Dict[str, float]]] = {}
+    players_set = set()
+    for row in raw_rows:
+        t = _safe_int(row, "turn")
+        p = _safe_int(row, "player")
+        players_set.add(p)
+        by_turn.setdefault(t, {})[p] = {
+            "alive": _safe_float(row, "alive", 1.0),
+            "cities": max(_safe_float(row, "cities"), 0.0),
+            "population": max(_safe_float(row, "population"), 0.0),
+            "production": max(_safe_float(row, "production"), 0.0),
+            "techs": max(_safe_float(row, "techs"), 0.0),
+            "science": max(_safe_float(row, "science"), 0.0),
+            "military_might": max(_safe_float(row, "military_might"), 0.0),
+            "happiness": _safe_float(row, "happiness", 0.0),
+            "gold_raw": _safe_float(row, "gold", 0.0),
+            "gpt_raw": _safe_float(row, "gold_per_turn", 0.0),
+        }
+
+    sorted_turns = sorted(by_turn.keys())
+    if target_turn is None:
+        eval_turn = sorted_turns[-1]
+    else:
+        le_turns = [t for t in sorted_turns if t <= int(target_turn)]
+        eval_turn = le_turns[-1] if le_turns else sorted_turns[0]
+
+    players = sorted(players_set)
+    turn_rows = by_turn[eval_turn]
+    alive_at_end = {p: (p in turn_rows and turn_rows[p]["alive"] > 0.5) for p in players}
+    alive_players = [p for p in players if alive_at_end[p]]
+
+    vts_valid, vts_raw, vts_leader = _compute_vts_raw_from_maps(
+        final_rows=turn_rows,
+        players=players,
+        alive_at_end=alive_at_end,
+        has_vts_cols=has_vts_cols,
+        has_prod_col=has_prod_col,
+        has_happiness_col=has_happiness_col,
+        has_gold_col=has_gold_col,
+        has_gpt_col=has_gpt_col,
+    )
+    return {
+        "vts_valid": vts_valid,
+        "vts_leader": vts_leader,
+        "vts_raw": vts_raw,
+        "turn": int(eval_turn),
+        "players": players,
+        "alive_players": alive_players,
+    }
+
+
 def parse_game_outcomes_v2(
     summary_csv: Union[str, Path, bytes, bytearray, memoryview, io.BytesIO, io.StringIO],
     wars_csv: Optional[Union[str, Path, bytes, bytearray, memoryview, io.BytesIO, io.StringIO]] = None,
@@ -581,97 +764,44 @@ def parse_game_outcomes_v2(
 
     terminal_r_win_score = _center_and_bound(terminal_r_win_score)
 
-    # 4b. Wave 8 Solvency-Gated, Production/Culture-Balanced VTS at terminal turn T:
-    # Eliminates both raw Civ 5 Wonder score inflation AND 60%-science Paper-Tiger hacking:
-    #   VTS_p(T) = 0.25*s_sci + 0.15*s_tech + 0.15*s_prod + 0.15*s_pop
-    #            + 0.10*s_cities + 0.10*s_cult + 0.10*s_mil - solvency_penalty
-    #   (gracefully renormalizing weights if `production` or `culture` is absent/zero,
-    #    and subtracting 0.20 if final happiness < 0 and 0.20 if gold <= 0 and gpt < 0).
-    vts_valid = False
-    terminal_vts_raw: Dict[int, float] = {}
+    # 4b. Wave 9A Solvency-Gated, Deity-Breaker VTS at terminal turn T:
+    # Eliminates raw Civ 5 Wonder score inflation, culture distraction on T200, and the
+    # binary happiness < 0 cliff (smooth penalty ONLY below -4):
+    #   VTS_p(T) = 0.24*s_sci + 0.10*s_tech + 0.15*s_prod + 0.15*s_pop
+    #            + 0.18*s_cities + 0.18*s_mil - solvency_penalty
+    #   (gracefully renormalizing weights if `production` is absent/zero, subtracting
+    #    0.20*min(1, max(0, (-4 - happiness)/10)) and 0.20 if gold <= 0 and gpt < 0).
+    vts_valid, terminal_vts_raw, vts_leader = _compute_vts_raw_from_maps(
+        final_rows=final_rows,
+        players=players,
+        alive_at_end=alive_at_end,
+        has_vts_cols=has_vts_cols,
+        has_prod_col=has_prod_col,
+        has_happiness_col=has_happiness_col,
+        has_gold_col=has_gold_col,
+        has_gpt_col=has_gpt_col,
+    )
     terminal_r_win_vts: Dict[int, float] = {}
-    vts_leader = -1
+    if vts_valid:
+        vts_order_keys = [
+            (1 if alive_at_end[p] else 0, float(terminal_vts_raw[p]) if alive_at_end[p] else -1e9)
+            for p in players
+        ]
+        r_rank_vts = _compute_rank_map(vts_order_keys)
 
-    if has_vts_cols and len(alive_players) >= 1:
-        core_vts_weights = (
-            ("science", 0.25),
-            ("techs", 0.15),
-            ("population", 0.15),
-            ("cities", 0.10),
-            ("military_might", 0.10),
-        )
-        core_maps = {
-            k: {p: max(final_rows[p][k], 0.0) for p in alive_players}
-            for k, _ in core_vts_weights
-        }
-        core_totals = {k: sum(m.values()) for k, m in core_maps.items()}
-        if all(tot > 1e-6 for tot in core_totals.values()):
-            metric_maps = dict(core_maps)
-            metric_totals = dict(core_totals)
-            active_weights: List[Tuple[str, float]] = list(core_vts_weights)
-
-            if has_prod_col:
-                prod_final_map = {p: max(final_rows[p]["production"], 0.0) for p in alive_players}
-                prod_final_tot = sum(prod_final_map.values())
-                if prod_final_tot > 1e-6:
-                    metric_maps["production"] = prod_final_map
-                    metric_totals["production"] = prod_final_tot
-                    active_weights.append(("production", 0.15))
-
-            if has_culture_col:
-                cult_final_map = {p: max(final_rows[p]["culture"], 0.0) for p in alive_players}
-                cult_final_tot = sum(cult_final_map.values())
-                if cult_final_tot > 1e-6:
-                    metric_maps["culture"] = cult_final_map
-                    metric_totals["culture"] = cult_final_tot
-                    active_weights.append(("culture", 0.10))
-
-            w_sum = sum(w for _, w in active_weights)
-            vts_metric_weights = tuple((k, w / w_sum) for k, w in active_weights)
-
-            vts_valid = True
-            uniform_alive = 1.0 / float(len(alive_players))
-            for p in players:
-                if not alive_at_end[p]:
-                    terminal_vts_raw[p] = -1.0
+        for p in players:
+            if not alive_at_end[p]:
+                terminal_r_win_vts[p] = -0.65 if true_victory else -1.0
+            else:
+                rel_vts = max(-1.0, min(1.5, float(terminal_vts_raw[p])))
+                if true_victory:
+                    win_bonus = 0.85 if p == true_winner else -0.15
+                    terminal_r_win_vts[p] = float(0.25 * rel_vts + 0.15 * r_rank_vts[p] + win_bonus)
                 else:
-                    vts_val = 0.0
-                    for k, w_k in vts_metric_weights:
-                        share_k = metric_maps[k][p] / metric_totals[k]
-                        s_k = share_k / uniform_alive - 1.0
-                        vts_val += w_k * s_k
-                    # Gentle solvency gate: prevent unhappy or bankrupt Paper Tigers from hacking VTS
-                    if has_happiness_col and final_rows[p]["happiness"] < 0.0:
-                        vts_val -= 0.20
-                    if (
-                        has_gold_col
-                        and has_gpt_col
-                        and final_rows[p]["gold_raw"] <= 0.0
-                        and final_rows[p]["gpt_raw"] < 0.0
-                    ):
-                        vts_val -= 0.20
-                    terminal_vts_raw[p] = float(vts_val)
+                    leader_bonus = 0.15 if p == vts_leader else 0.0
+                    terminal_r_win_vts[p] = float(0.45 * rel_vts + 0.35 * r_rank_vts[p] + leader_bonus)
 
-            vts_leader = max(alive_players, key=lambda p: terminal_vts_raw[p])
-            vts_order_keys = [
-                (1 if alive_at_end[p] else 0, float(terminal_vts_raw[p]) if alive_at_end[p] else -1e9)
-                for p in players
-            ]
-            r_rank_vts = _compute_rank_map(vts_order_keys)
-
-            for p in players:
-                if not alive_at_end[p]:
-                    terminal_r_win_vts[p] = -0.65 if true_victory else -1.0
-                else:
-                    rel_vts = max(-1.0, min(1.5, float(terminal_vts_raw[p])))
-                    if true_victory:
-                        win_bonus = 0.85 if p == true_winner else -0.15
-                        terminal_r_win_vts[p] = float(0.25 * rel_vts + 0.15 * r_rank_vts[p] + win_bonus)
-                    else:
-                        leader_bonus = 0.15 if p == vts_leader else 0.0
-                        terminal_r_win_vts[p] = float(0.45 * rel_vts + 0.35 * r_rank_vts[p] + leader_bonus)
-
-            terminal_r_win_vts = _center_and_bound(terminal_r_win_vts)
+        terminal_r_win_vts = _center_and_bound(terminal_r_win_vts)
 
     if not terminal_r_win_vts:
         terminal_r_win_vts = dict(terminal_r_win_score)
@@ -857,9 +987,10 @@ def parse_game_outcomes_v2(
             potentials[p][t] = np.clip(phi, -2.0, 2.0)
             gpt_centered[p][t] = _centered_share(gpt_map, p)
             econ_share[p][t] = float(
-                0.4 * _zero_sum_share(sci_map, p)
-                + 0.3 * _zero_sum_share(pop_map, p)
-                + 0.3 * _zero_sum_share(prod_or_cities_map, p)
+                0.35 * _zero_sum_share(sci_map, p)
+                + 0.20 * _zero_sum_share(pop_map, p)
+                + 0.25 * _zero_sum_share(prod_or_cities_map, p)
+                + 0.20 * _zero_sum_share(mil_map, p)
             )
             # Net city preservation & capture potential:
             # use net city loss max(0, peak_cities - cur_cities) so recapturing a flipped
@@ -1218,12 +1349,24 @@ def compute_decomposed_returns_v2(
             term_w = float(outcomes.terminal_r_win.get(pid, 0.0))
 
         if is_asymmetric and (not outcomes.true_victory):
+            # Wave 9A: drop flat 6th-place r_rank_vts on asymmetric games — put full terminal
+            # weight on continuous VTS share + military-inclusive catch-up velocity so moving
+            # from 2c Wonder -> 4c + 15 Archers ALWAYS gives a clean positive gradient!
+            if use_vts_terminal and outcomes.vts_valid and outcomes.terminal_vts_raw:
+                if outcomes.alive_at_end and not outcomes.alive_at_end.get(pid, True):
+                    base_asym = -1.0
+                else:
+                    base_asym = float(max(-1.0, min(1.5, outcomes.terminal_vts_raw.get(pid, 0.0))))
+            else:
+                base_asym = term_w
             e_map = outcomes.econ_share.get(pid)
             if e_map and sorted_turns:
                 e_T = _nearest_turn_value(e_map, sorted_turns, int(max_turn))
                 e_ref = _nearest_turn_value(e_map, sorted_turns, t_ref_asym)
                 catchup = float(np.clip((e_T - e_ref) / 0.15, -1.0, 1.0))
-                term_w = float(0.65 * term_w + 0.35 * catchup)
+                term_w = float(max(-1.25, min(1.35, 0.65 * base_asym + 0.35 * catchup)))
+            else:
+                term_w = float(max(-1.25, min(1.35, base_asym)))
 
         rw_p = disc_w_all[p_idx] * term_w
         r_win[p_idx] = np.where(np.isfinite(rw_p), rw_p, 0.0).astype(np.float32)

@@ -148,7 +148,7 @@ index 9174c7a..9cf6222 100644
  #include "LintFree.h"
  
  // statics
-@@ -1457,6 +1458,184 @@ void CvPlayerAI::ProcessGreatPeople(void)
+@@ -1457,6 +1458,189 @@ void CvPlayerAI::ProcessGreatPeople(void)
  			continue; // Not a great person.
  		}
  
@@ -254,7 +254,12 @@ index 9174c7a..9cf6222 100644
 +						}
 +					}
 +				}
-+				if (bCanUsePower) addDir(GREAT_PEOPLE_DIRECTIVE_USE_POWER);
++				if (bCanUsePower)
++				{
++					// Never let EH2_GREAT_PERSON override founding/enhancing a religion (prevents Prophet stranding)
++					iK = 0;
++					break;
++				}
 +				if (bCanTileImp && bFullStrength) addDir(GREAT_PEOPLE_DIRECTIVE_CONSTRUCT_IMPROVEMENT);
 +				if (!bFullStrength || (pOwnedRel && pOwnedRel->m_bEnhanced
 +					&& GetReligionAI() && GetReligionAI()->ChooseProphetConversionCity(pLoopUnit) != NULL))

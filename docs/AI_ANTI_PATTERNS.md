@@ -1,10 +1,10 @@
 # Civ 5 / 4X RL & Game-AI Anti-Patterns — Permanent Engineering Catalog
 
-Authoritative catalog of the **12 failure modes** discovered across Civ 5 Neural AI training, inference, and evaluation (`M0 → M4 → Wave 7`). Every wave design, reward change, C++ hook edit, and eval sweep must satisfy these structural guardrails before launch.
+Authoritative catalog of the **16 failure modes** discovered across Civ 5 Neural AI training, inference, and evaluation (`M0 → M4 → Wave 7 → Wave 8`). Every wave design, reward change, C++ hook edit, and eval sweep must satisfy these structural guardrails before launch.
 
 | # | Anti-Pattern | Silent Failure Mode | Structural Guardrail |
 | ---: | :--- | :--- | :--- |
-| 1 | Raw-Score Proxy Farming | Wonder spam inflates score while Production/Cities/Plots lag `-50%` | VTS / victory-progress shaping + T100 infrastructure gap audit (`loss_autopsy.py`) |
+| 1 | Raw-Score Wonder Illusion | `M4/M5/M6` `91.7–94.4%` raw score (`+100` Wonder pts) loses `39.9%` on real `VTS` & trails `VP_r3` in Cities/Prod/Sci/Plots | Always report Real Empire `VTS` Win% + T100/T200 yields; never celebrate/anchor to a yield-trailing ckpt |
 | 2 | Train-vs-Eval Metric Split | Policy optimizes VTS while PFSP/Ladder/Eval judge raw score | Single shared objective across learner return, PFSP win-rate, and eval winner |
 | 3 | `3v3` `EVEN_MASK` Lottery & 6-Clone Coexistence | Friendly fire + passive clone stalemate masks real 1vN strength | Mixed `1v5` / `2v4` / `3v3` training, un-pooled capture split (`nn_caps_from_nn`) |
 | 4 | Decentralized Multi-Brain Contradiction | Diplo/Civics/Econ optimize local proxies against Major victory | Unified Major-aligned terminal/shaping reward across all 7 brains |
@@ -16,16 +16,21 @@ Authoritative catalog of the **12 failure modes** discovered across Civ 5 Neural
 | 10 | Blind-Eye Feature Overwrites (`pCity != NULL`) | City-local features overwrite army comp & policy tree in `H0` | Dedicated non-overlapping slots in `s[48]` / `cands[24]`, verified by header tests |
 | 11 | Unbounded Scalar MSE Critics & Uncapped Minor Cadence | Outliers blow up critic grads; CS/Barb starve Major GPU & Python GIL | HL-Gauss distributional critics + `--cap-minor-cadence` + `ProcessPoolExecutor` offload |
 | 12 | Fair-Prince-Only Diagnosis of Hard-Difficulty Cliffs | Fair replays hide 100%-King/Emperor Pangaea `0%` collapse | Exact `(candidate, handicap%, opponent, map)` eval buckets + hard-tier replay capture |
+| 13 | Temp-Crushed Exploration + KL Anchor Straitjacket + Poisoned `H0/H4/H6` | `T=0.35` crushes `P(Settler)=0.00012`; `--bc-anchor M5` caps `kl_f=0.021`; poisoned `H0` (`0/8` Deity Settlers, `0/52` Ranged), `H4` (T32–52 suicidal DoWs), `H6` (`98.9%` override killing `Hedgehog` `85.5%`) | `--kl-fixed-coef 0.0` + R-NaD EMA (`0.010`/25u) + `--actor-temp 0.85` + `--ent-coef 0.012` + CISPO `0.28` + **`--reset-hooks 0,4,6`** |
+| 14 | Binary `<0` Happiness Cliff Punishing 4-City Expansion | `-0.20` cliff at `hap < 0` scores 4-city (`-0.730`) below 2-city Wonder spam (`-0.677`) | Smooth unhappiness ONLY `< -4`; Deity-macro VTS weights + `0.20*mil_share` catch-up; drop 6th-place `r_rank` on hard games |
+| 15 | Untested New Brain Shipped Into Co-Evolution RL | `policy_econ` stranded `34/34` Great Prophets, crashing Fair Prince `-356 Elo` (`86.1%→44.4%`) | Mandatory 30-second 36g Fair Prince ablation (`>= 0 Elo` vs baseline) BEFORE entering RL |
+| 16 | Hard-Rung Data Famine & `--torch-compile` Fork Deadlock | 11m/`120` upd, `hard_prob→0.05` at `t=43s`, `0` `DEITY:100` games; Inductor `fork()` hangs server | Never `--torch-compile` in multithreaded learner; `DEITY:100` in curriculum; `50k–150k+` games / `600–1,500+` upd |
 
 ---
 
-## 1. Raw-Score Proxy Farming (Wonder Spam Masking -50% Production/Plots)
+## 1. The Civ-5 Raw-Score Wonder Illusion (Biggest Discovery of the Project)
 
-- **Symptom:** NN wins `75–85%` on Fair-Prince Turn-200 score while building `1.0–1.7` World Wonders by T100 (`vs 0.0–0.3` for opponents), yet collapses to `0–19%` on 100%-King/Emperor Pangaea with `-40%` to `-55%` Production, `-1.5` to `-3.0` Cities, `0` Workers for `>15%` of post-T40 turns, and half the Improved Plots.
-- **Why It Silently Breaks Training/Eval:** Civ 5's legacy scoreboard awards massive flat points per World Wonder (`+25` score) that dwarf the score of a Settler, Worker, or Granary. Under a T200 score reward, `H0_CITY_PROD` learns to lock its 1–2 cities into early Wonders: this beats non-cheating Prince AI on Turn-200 raw score, while fatally starving the real snowball engine (Cities × Population × Production × Improved Plots × Science) needed to survive 100%-handicap AI military and tech pressure.
+- **Symptom:** `M4`/`M5`/`M6` achieved **`91.7–94.4%` Fair Prince win rate** on Civ 5 scoreboard while building **`4.14 vs 0.86` World Wonders at T200** (`+100` fake Wonder score), yet **trailed vanilla Prince `VP_r3` on every real empire metric**: Cities (`2.0 vs 4.0` at T100; `4.0 vs 5.9` at T200), Production (`18 vs 33` T100; `52 vs 61` T200), Science (`15 vs 20` T100; `57 vs 67` T200), and Improved Plots (`32 vs 52`). Scored on real empire strength (**`VTS`, zero Wonder points**), `M5` was actually **losing `39.9%` vs vanilla Prince**!
+- **Why It Silently Breaks Training/Eval:** Civ 5's legacy scoreboard awards massive flat points per World Wonder (`+25` score) that dwarf the score of a Settler, Worker, or Granary. Under a T200 raw-score lens, `H0_CITY_PROD` locks its 2 cities into early Wonders: this games non-cheating Prince AI on Turn-200 raw score while fatally starving the real snowball engine (Cities × Population × Production × Improved Plots × Science) required to win real late games or survive 100%-handicap King/Emperor/Immortal/Deity pressure.
 - **Structural Guardrail in `civ/`:**
-  - Terminal-anchored victory/economy shaping (`0.70·γ^(T-t)·Φ(T) + 0.30·Φ_bar`) + `DenseAuxHeadV3` predicting `+25t/+50t/+100t` Cities/Pop/Sci/Mil/Score (`v2/coevolution/coev_learner_server.py`).
-  - `v2/eval/loss_autopsy.py` flags `wonder_trap_underexpansion` and `worker_starvation` (`workers==0` >15% post-T40) and places structural T100 infrastructure collapse ahead of late-game war flags in `PRIMARY_CAUSE_PRIORITY`, with full T50/T100/T150/T200 `Production`, `Workers`, and `Improved Plots` gap tables.
+  - **Eval MUST ALWAYS report Real Empire `VTS` Win% + T100/T200 Cities/Prod/Sci/Workers/Improved Plots/Wonders** alongside Civ 5 Score and True Victory. **Never celebrate or `--bc-anchor` to a checkpoint that trails vanilla Prince `VP_r3` in real yields!**
+  - Terminal-anchored Deity-macro VTS shaping (`0.70·γ^(T-t)·Φ(T) + 0.30·Φ_bar`, zero Wonder points) + `DenseAuxHeadV3` predicting `+25t/+50t/+100t` Cities/Pop/Sci/Mil/Score (`coev_learner_server.py`).
+  - `loss_autopsy.py` flags `wonder_trap_underexpansion` and `worker_starvation` (`workers==0` >15% post-T40) and places structural T100 infrastructure collapse ahead of late-game war flags in `PRIMARY_CAUSE_PRIORITY`, with full T50/T100/T150/T200 `Production`, `Workers`, and `Improved Plots` gap tables.
 
 ---
 
@@ -147,4 +152,53 @@ Authoritative catalog of the **12 failure modes** discovered across Civ 5 Neural
 - **Why It Silently Breaks Training/Eval:** Fair-Prince opponents have zero production/unit/tech handicaps and rarely punish 1-city Wonder greed, `0`-worker periods, or poorly defended borders before T120. Debugging King/Emperor/Deity failure modes from Fair replays alone is diagnostic survivorship bias: the lethal failure mechanisms on Pangaea 100%-King/Emperor never trigger on Prince.
 - **Structural Guardrail in `civ/`:**
   - `v2/eval/loss_autopsy.py` keys every eval bucket by exact **`(candidate_variant, handicap_label_with_pct, opponent_type, map)`** — never pooling `50%` with `100%`, `live` with `ema`, or `r3_baseline` with `h2h_*`.
-  - Always capture and run `loss_autopsy.py` directly on **hard-difficulty (`100%-King` / `100%-Emperor` Pangaea) game directories** (`summary.csv`, `wars.csv`, `events.csv`, `.cvtraj`), reading the **Top 3 Actionable Wave Failures** block before designing the next wave.
+  - Always capture and run `loss_autopsy.py` directly on **hard-difficulty (`100%-King` / `100%-Emperor` / `100%-Deity` Pangaea) game directories** (`summary.csv`, `wars.csv`, `events.csv`, `.cvtraj`), reading the **Top 3 Actionable Wave Failures** block before designing the next wave.
+
+---
+
+## 13. Temperature-Crushed Exploration + KL Anchor Straitjacket + Poisoned `H0`/`H4`/`H6` Heads (Wave 8 Discovery)
+
+- **Symptom:** Even after switching the reward to real-empire `VTS`, the policy stays permanently stuck in `M5`'s 2-city Wonder-spam & suicidal-war equilibrium (`kl_f` stays flat around `0.021`), losing all early Deity games (`T62`/`T74`/`T81`) despite strong `Tactical Micro (TTR1)` (which cut `next_turn_lethal` `9.84% → 2.12%`, saving `1,241` units!).
+- **Why It Silently Breaks Training/Eval:**
+  - **Exploration + KL Straitjacket:** `M5`'s `H0` head had a `3.16` logit gap between Wonder (`p=0.94`) and Settler (`p=0.04`). Sharpening actor sampling with `--actor-temp 0.35` crushed `P(Settler)` to **`0.00012`** (`7e-10` at `T=0.15`), while pinning `--bc-anchor M5` (`kl_fixed=0.010`) capped `kl_f` at `0.021` — whereas shifting Settler `0.04 → 0.50` costs **`KL = 0.94` (`46×` larger)**.
+  - **Three Poisoned Major Heads (Detective #2 Forensics):**
+    - **`H0_CITY_PROD`:** T1–50 Settler keep-rate was **`8.3%` Hard (`0/8` on Deity!)** & **`8.6%` Fair** (`20/20` queued Settlers founded cities safely → **`100%` of the city deficit is `H0`!**); **`0.0%` (`0/52`!) Ranged keep-rate on Hard** (`6.5%` Fair), producing `2.4%` ranged / `0.7%` siege armies while spamming Warriors (`82%` of Settler→Melee overrides) and Wonders (`24.6%` Hard / `26.0%` Fair).
+    - **`H4_WAR_DEC_PEACE`:** ALL 3 early Deity eliminations (`T62`/`T74`/`T81`) were our own NN declaring war at **`T32–T52` with `2–3` units vs `13–23` Deity units**.
+    - **`H6_TACTICAL_TEMPO`:** Overrode **`98.9%` (`22,891/23,146`)**, rejecting **`Hedgehog (Land)` `85.5%`** of the time (`10,679 → 1,546`) in favor of suicidal `Exploit Flanks` even when outnumbered **`0.13×`** on Deity!
+- **Structural Guardrail in `civ/`:**
+  - **NEVER `--bc-anchor` to a Wonder-spamming checkpoint!**
+  - Use `--kl-fixed-coef 0.0` + moving R-NaD EMA magnet (`--kl-ema-coef 0.010`, refreshed every `25` updates) + `--actor-temp 0.85` (`sharp 0.50`) + `--ent-coef 0.012` + **CISPO Clip-Higher (`0.28`)** (`--use-cispo`), and pass **`--reset-hooks 0,4,6`** to surgically wipe poisoned `H0` (Settler/Ranged veto + Wonder/Warrior spam), `H4` (suicidal outnumbered DoWs), and `H6` (`98.9%` anti-`Hedgehog` sabotage) while preserving the healthy trunk + `H1/H2/H3/H5` + all 5 proven specialists (`TTR1`, `Diplo`, `Civics`, `CityState`, `Barbarian`).
+
+---
+
+## 14. Binary `<0` Happiness Cliff Punishing 4-City Expansion (Wave 8 Discovery)
+
+- **Symptom:** Under `VTS` shaping, the learner still prefers passive 2-city Wonder spam over standard 4-city Vox Populi openings, and hard-difficulty gradients collapse to a flat penalty signal.
+- **Why It Silently Breaks Training/Eval:**
+  - Settling cities 3–4 in Vox Populi naturally causes a brief transient happiness dip to `-1..-3` while local Needs buildings and luxuries connect. A binary `-0.20` cliff at `happiness < 0` scored 4-city expansion at **`-0.730`** — **WORSE than 2-city Wonder spam (`-0.677`)**!
+  - On asymmetric hard games (`100%-Emperor`/`Immortal`/`Deity`), retaining a flat 6th-place `r_rank` penalty and excluding military share from KataGo catch-up `econ_share` washes out credit assignment for surviving and scaling against handicapped leaders.
+- **Structural Guardrail in `civ/`:**
+  - Apply a **smooth unhappiness penalty ONLY below `-4`** (zero cliff in `-3..0`).
+  - Weight `VTS` toward real Deity-winning macro: **`0.24` Science, `0.18` Cities, `0.18` Military, `0.15` Production, `0.15` Population, `0.10` Tech** (zero Wonder points).
+  - Include **`0.20 * mil_share`** in KataGo catch-up `econ_share` and **drop flat 6th-place `r_rank`** on asymmetric hard games.
+
+---
+
+## 15. Shipping an Untested New Brain Directly Into Co-Evolution RL (`policy_econ` `-356 Elo`)
+
+- **Symptom:** Enabling a newly wired specialist brain (`policy_econ` in Wave 8B2) alongside Major/Tactical/Diplo/Civics causes Fair Prince win rate to plunge from **`86.1% → 44.4%` (`-356 Elo`)**, contaminating every trajectory in the training run.
+- **Why It Silently Breaks Training/Eval:** In Wave 8B2, `policy_econ` had an unverified Great Prophet action path that stranded **`34/34` (`100%`)** of Great Prophets away from founding or enhancing a religion. Because all brains share the same live rollouts, a single broken specialist immediately poisons Major's episode returns, PFSP win rates, and `Fair-Health` throttles before the learner can diagnose which brain caused the crash.
+- **Structural Guardrail in `civ/`:**
+  - **Mandatory 30-Second New-Brain Ablation Gate:** Every new or structurally modified specialist brain MUST pass a **30-second 36-game Fair Prince ablation check (`>= 0 Elo` delta vs baseline)** BEFORE entering co-evolution RL. Keep `policy_econ` OFF until BC-warmed and verified `>= 0 Elo` on 36g ablation.
+
+---
+
+## 16. Hard-Rung Data Famine & `--torch-compile` Multithreaded Fork Deadlock (Wave 8B2)
+
+- **Symptom:** Hard-difficulty rungs (`100%-Immortal`, `100%-Deity`) show zero improvement after a training wave, OR `coev_learner_server.py` deadlocks permanently during warmup.
+- **Why It Silently Breaks Training/Eval:**
+  - Wave 8B2 ran for only **11 minutes (`120` updates, `10.9k` games)**, `Fair-Health` throttled `hard_prob → 0.05` at **`t = 43s`** (starving hard trajectories from the very first minute), and **`DEITY:100` was not even in `DEFAULT_BOSS_RAID_RUNGS`** (`0` games of `DEITY:100`!).
+  - Passing `--torch-compile` inside multithreaded `coev_learner_server.py` triggered a **TorchInductor `fork()` deadlock** against the live HTTP server threads.
+- **Structural Guardrail in `civ/`:**
+  - **NEVER pass `--torch-compile`** in multithreaded `coev_learner_server.py`.
+  - Include **`DEITY:100` in `DEFAULT_BOSS_RAID_RUNGS`**, calibrate `Fair-Health` so transient warmup variance doesn't collapse `hard_prob → 0.05`, and scale Deity-breaker runs to **`50k–150k+` games / `600–1,500+` updates** (leveraging `cpp/patches/vp_lategame_speedups.diff` and the remaining `$186.57` Spot budget).

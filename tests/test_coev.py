@@ -1348,6 +1348,7 @@ def test_wave6_boss_raid_multiera_aux_cadence_and_v3_seeding() -> None:
                 ("HANDICAP_IMMORTAL", 75),
                 ("HANDICAP_IMMORTAL", 100),
                 ("HANDICAP_DEITY", 50),
+                ("HANDICAP_DEITY", 100),
             }
             for _ in range(n_draws):
                 spec = srv_m.sample_match_spec()
@@ -1797,6 +1798,7 @@ def test_wave6_sota_rl_and_anti_cycling_league() -> None:
             assert abs(temp_counts["sharp"] / 1600.0 - 0.30) < 0.05, f"sharp temp share off: {temp_counts}"
 
             # Fair-Health auto-throttle: low-WR R3 games -> hard_prob throttled to 0.05 (Wave 8 Schmitt-trigger), then recovery restores it
+            srv._role_metrics["major"]["updates"] = max(srv._role_metrics["major"]["updates"], srv.fair_health_min_updates)
             for idx_r in range(36):
                 ep_r3 = ParsedCoEvEpisode(
                     match_id=f"r3_bad_{idx_r}", bucket="r3_baseline",
@@ -2819,6 +2821,7 @@ def test_wave8_speed_hook_balance_bugfixes_and_deity_curriculum() -> None:
 
             # --- 15c: Schmitt-Trigger Fair-Health Hysteresis + major_fresh_cap + Fast Ladder Promotion ---
             assert srv.major_fresh_cap() == max(128, 4 * 32) == 128
+            srv._role_metrics["major"]["updates"] = max(srv._role_metrics["major"]["updates"], srv.fair_health_min_updates)
             # 20 R3 losses (< 24) MUST NOT trip throttle
             for i_r in range(20):
                 srv._record_r3_outcome(ParsedCoEvEpisode(
@@ -3108,6 +3111,259 @@ def test_wave8_speed_hook_balance_bugfixes_and_deity_curriculum() -> None:
             srv_ec.stop()
 
 
+def test_wave9a_deity_breaker_fixes() -> None:
+    print("[16] Wave 9A Deity-Breaker fixes (smooth < -4 happiness VTS, asym continuous gradient, --reset-hooks 0,4 / 0,4,6, --use-cispo, --parseval-coef, --max-hard-total, --fair-health-min-updates, eval VTS%/T100 Cit)...")
+    import io
+    from civ_ai.civ5.training.coev_learner_server import (
+        DEFAULT_BOSS_RAID_RUNGS,
+        _compute_civ_emb_parseval_loss,
+    )
+    from civ_ai.civ5.training.dataset import (
+        TrajBatchV2,
+        compute_decomposed_returns_v2,
+        compute_vts_unhappy_penalty,
+        compute_vts_winner_from_summary,
+        parse_game_outcomes_v2,
+    )
+    from civ_ai.civ5.eval import eval_chains as ec
+    from civ_ai.civ5.eval import beast_fast_eval as bfe
+
+    # 16a. DEITY:100 in DEFAULT_BOSS_RAID_RUNGS
+    assert "DEITY:100" in DEFAULT_BOSS_RAID_RUNGS, f"DEITY:100 missing: {DEFAULT_BOSS_RAID_RUNGS}"
+    assert DEFAULT_BOSS_RAID_RUNGS == ("EMPEROR:100", "IMMORTAL:75", "IMMORTAL:100", "DEITY:50", "DEITY:100")
+
+    # 16b. Smooth happiness penalty ONLY below -4 + 4-city (-2 hap) beats 2-city Wonder (+8 hap) in VTS!
+    assert compute_vts_unhappy_penalty(8.0) == 0.0
+    assert compute_vts_unhappy_penalty(0.0) == 0.0
+    assert compute_vts_unhappy_penalty(-2.0) == 0.0
+    assert compute_vts_unhappy_penalty(-4.0) == 0.0
+    assert abs(compute_vts_unhappy_penalty(-9.0) - 0.10) < 1e-7
+    assert abs(compute_vts_unhappy_penalty(-14.0) - 0.20) < 1e-7
+    assert abs(compute_vts_unhappy_penalty(-30.0) - 0.20) < 1e-7
+
+    # Construct 6-civ T200 summary:
+    #   Seat 0: 4-city empire at -2 happiness (solid prod/mil/sci, 0 Wonders, lower raw Civ5 score)
+    #   Seat 1: 2-city Wonder-spammer at +8 happiness (10 Wonders -> highest raw Civ5 score, weak cities/mil)
+    #   Seats 2..5: average peers
+    rows_w9 = [
+        {"turn": 100, "player": 0, "alive": 1, "cities": 4, "population": 22, "production": 70, "score": 320, "techs": 20, "policies": 6, "gold": 200, "gold_per_turn": 15, "science": 65, "land": 45, "military_might": 500, "wonders": 0, "happiness": -2, "culture": 20},
+        {"turn": 100, "player": 1, "alive": 1, "cities": 2, "population": 16, "production": 45, "score": 520, "techs": 20, "policies": 8, "gold": 300, "gold_per_turn": 20, "science": 60, "land": 22, "military_might": 220, "wonders": 6, "happiness": 8, "culture": 65},
+    ]
+    for p in range(2, 6):
+        rows_w9.append({"turn": 100, "player": p, "alive": 1, "cities": 3, "population": 18, "production": 50, "score": 340, "techs": 19, "policies": 6, "gold": 180, "gold_per_turn": 12, "science": 55, "land": 30, "military_might": 300, "wonders": 1, "happiness": 3, "culture": 25})
+    rows_w9 += [
+        {"turn": 200, "player": 0, "alive": 1, "cities": 4, "population": 42, "production": 140, "score": 680, "techs": 36, "policies": 12, "gold": 400, "gold_per_turn": 25, "science": 175, "land": 80, "military_might": 1200, "wonders": 0, "happiness": -2, "culture": 40},
+        {"turn": 200, "player": 1, "alive": 1, "cities": 2, "population": 30, "production": 90, "score": 980, "techs": 37, "policies": 16, "gold": 600, "gold_per_turn": 35, "science": 170, "land": 40, "military_might": 550, "wonders": 10, "happiness": 8, "culture": 180},
+    ]
+    for p in range(2, 6):
+        rows_w9.append({"turn": 200, "player": p, "alive": 1, "cities": 3, "population": 34, "production": 105, "score": 700, "techs": 35, "policies": 11, "gold": 350, "gold_per_turn": 20, "science": 150, "land": 55, "military_might": 700, "wonders": 1, "happiness": 4, "culture": 50})
+
+    buf_w9 = io.StringIO()
+    w_w9 = csv.DictWriter(buf_w9, fieldnames=list(rows_w9[0].keys()))
+    w_w9.writeheader()
+    w_w9.writerows(rows_w9)
+    csv_w9 = buf_w9.getvalue().encode("utf-8")
+
+    out_w9 = parse_game_outcomes_v2(csv_w9, use_vts_terminal=True)
+    vts_helper = compute_vts_winner_from_summary(rows_w9)
+    assert out_w9.vts_valid and vts_helper["vts_valid"]
+    assert out_w9.vts_leader == 0 and vts_helper["vts_leader"] == 0, (
+        f"Expected 4-city -2 hap (seat 0) to beat 2-city Wonder (seat 1): "
+        f"leader={out_w9.vts_leader}, raw={out_w9.terminal_vts_raw}"
+    )
+    assert out_w9.terminal_vts_raw[0] > out_w9.terminal_vts_raw[1] + 0.15
+    for p in range(6):
+        assert abs(out_w9.terminal_vts_raw[p] - vts_helper["vts_raw"][p]) < 1e-6
+
+    # 16c. Asymmetric continuous VTS + military catch-up velocity (no flat 6th-place rank floor!)
+    def _make_deity_loss_csv(nn_cities: int, nn_prod: float, nn_sci: float, nn_mil: float, nn_pop: float) -> bytes:
+        buf = io.StringIO()
+        cols = ["turn", "player", "alive", "cities", "population", "production", "score", "techs", "policies", "gold", "gold_per_turn", "science", "land", "military_might", "wonders", "happiness"]
+        wr = csv.DictWriter(buf, fieldnames=cols)
+        wr.writeheader()
+        # Turn 65 baseline: NN starts behind Deity peers
+        wr.writerow({"turn": 65, "player": 0, "alive": 1, "cities": 2, "population": 10, "production": 25, "score": 200, "techs": 10, "policies": 3, "gold": 100, "gold_per_turn": 5, "science": 25, "land": 18, "military_might": 150, "wonders": 1, "happiness": 2})
+        for p in range(1, 6):
+            wr.writerow({"turn": 65, "player": p, "alive": 1, "cities": 5, "population": 30, "production": 90, "score": 550, "techs": 18, "policies": 6, "gold": 400, "gold_per_turn": 40, "science": 80, "land": 60, "military_might": 800, "wonders": 1, "happiness": 15})
+        # Turn 200: NN still finishes 6th place behind all 5 Deity seats
+        wr.writerow({"turn": 200, "player": 0, "alive": 1, "cities": nn_cities, "population": nn_pop, "production": nn_prod, "score": 450, "techs": 28, "policies": 10, "gold": 250, "gold_per_turn": 15, "science": nn_sci, "land": 45, "military_might": nn_mil, "wonders": 0, "happiness": -2})
+        for p in range(1, 6):
+            wr.writerow({"turn": 200, "player": p, "alive": 1, "cities": 10, "population": 110, "production": 320, "score": 1800, "techs": 55, "policies": 18, "gold": 2000, "gold_per_turn": 150, "science": 500, "land": 150, "military_might": 3500, "wonders": 3, "happiness": 25})
+        return buf.getvalue().encode("utf-8")
+
+    out_2c = parse_game_outcomes_v2(_make_deity_loss_csv(2, 50.0, 80.0, 250.0, 18.0), use_vts_terminal=True)
+    out_4c = parse_game_outcomes_v2(_make_deity_loss_csv(4, 150.0, 180.0, 1400.0, 42.0), use_vts_terminal=True)
+    traj_1 = TrajBatchV2(
+        turn=np.array([180], dtype=np.int32),
+        player_id=np.array([0], dtype=np.int32),
+        civ_id=np.array([0], dtype=np.int64),
+        hook_id=np.array([0], dtype=np.int64),
+        num_cands=np.array([2], dtype=np.int32),
+        chosen_idx=np.array([0], dtype=np.int64),
+        temp=np.array([0.35], dtype=np.float32),
+        log_prob=np.array([-0.5], dtype=np.float32),
+        z=np.zeros((1, 10), dtype=np.float32),
+        m=np.zeros((1, 16), dtype=np.float32),
+        s=np.zeros((1, 48), dtype=np.float32),
+        base_scores=np.zeros((1, 16), dtype=np.float32),
+        cands=np.zeros((1, 16, 24), dtype=np.float32),
+        cand_mask=np.zeros((1, 16), dtype=bool),
+    )
+    rw_2c, _ = compute_decomposed_returns_v2(traj_1, out_2c, is_asymmetric=True)
+    rw_4c, _ = compute_decomposed_returns_v2(traj_1, out_4c, is_asymmetric=True)
+    assert float(rw_4c[0]) > float(rw_2c[0]) + 0.20, (
+        f"Asymmetric 4c+15 Archers did not beat 2c Wonder cleanly: {rw_4c[0]:.4f} vs {rw_2c[0]:.4f}"
+    )
+
+    # 16d. --reset-hooks 0,4 and 0,4,6 + --use-cispo + --parseval-coef + --max-hard-total + --fair-health-min-updates
+    with tempfile.TemporaryDirectory(prefix="civ5_w9a_") as tmp:
+        tmp_p = Path(tmp)
+        init_m = CivNeuralPolicyNetV3(init_beta=1.35, use_hl_gauss=True)
+        with torch.no_grad():
+            for h_i in range(7):
+                init_m.hooks[h_i].out_proj.weight.fill_(0.77 + 0.01 * h_i)
+                init_m.hooks[h_i].out_proj.bias.fill_(0.25)
+            init_m.beta.fill_(1.35)
+        init_pt = tmp_p / "m5_init.pt"
+        torch.save({"model": init_m.state_dict()}, init_pt)
+
+        for reset_spec, expected_reset in (("0,4", [0, 4]), ("0,4,6", [0, 4, 6])):
+            args_w9 = build_coev_parser().parse_args([
+                "--port", "0",
+                "--work-dir", str(tmp_p / f"work_{reset_spec.replace(',', '_')}"),
+                "--arch", "v3",
+                "--device", "cpu",
+                "--init-weights", str(init_pt),
+                "--reset-hooks", reset_spec,
+                "--use-cispo",
+                "--parseval-coef", "1e-4",
+                "--boss-raid-prob", "0.20",
+                "--hard-prob", "0.25",
+                "--max-hard-total", "0.45",
+                "--fair-health-min-updates", "15",
+                "--no-resume",
+                "--min-batch-games", "2",
+                "--batch-size", "32",
+                "--epochs", "1",
+            ])
+            srv_w9 = CoEvLearnerServer(args_w9)
+            try:
+                assert abs(srv_w9.boss_raid_prob - 0.20) < 1e-6
+                assert abs(srv_w9.hard_prob - 0.25) < 1e-6
+                assert srv_w9.use_cispo is True
+                assert abs(srv_w9.parseval_coef - 1e-4) < 1e-9
+                assert srv_w9.reset_hooks == expected_reset
+
+                raw_m = srv_w9._major_raw_model
+                # Preserved trunk / plan_gru / civ_emb / film_proj / cand_attn stay bit-identical
+                for mod_name in ("civ_emb", "plan_gru", "film_proj", "state_in", "state_blocks", "final_rms"):
+                    for p_cur, p_init in zip(getattr(raw_m, mod_name).parameters(), getattr(init_m, mod_name).parameters()):
+                        assert torch.equal(p_cur.cpu(), p_init.cpu()), f"Preserved module {mod_name} mutated!"
+                assert torch.equal(raw_m.cand_attn.q_proj.weight.cpu(), init_m.cand_attn.q_proj.weight.cpu())
+
+                for h_i in range(7):
+                    if h_i in expected_reset:
+                        assert abs(float(raw_m.beta[h_i].item()) - 0.45) < 1e-6, f"beta[{h_i}] != 0.45"
+                        assert not torch.allclose(raw_m.hooks[h_i].out_proj.weight.cpu(), init_m.hooks[h_i].out_proj.weight.cpu())
+                        assert float(raw_m.hooks[h_i].out_proj.bias.abs().max().item()) == 0.0
+                    else:
+                        assert abs(float(raw_m.beta[h_i].item()) - 1.35) < 1e-6, f"untouched beta[{h_i}] changed"
+                        assert torch.equal(raw_m.hooks[h_i].out_proj.weight.cpu(), init_m.hooks[h_i].out_proj.weight.cpu())
+
+                # Fair-health warm-up guard: 30 R3 losses at updates=0 MUST NOT throttle; at updates=15 IT MUST!
+                for idx_r in range(30):
+                    srv_w9._r3_outcomes.append(0.0)
+                srv_w9._refresh_fair_health_throttle()
+                assert srv_w9._fair_health_throttled is False, "Fair-health throttled before fair_health_min_updates=15!"
+                srv_w9._role_metrics["major"]["updates"] = 15
+                srv_w9._refresh_fair_health_throttle()
+                assert srv_w9._fair_health_throttled is True, "Fair-health failed to throttle at updates=15!"
+
+                # Verify CISPO + Parseval step runs cleanly on a synthetic batch with finite gradients
+                if reset_spec == "0,4":
+                    from civ_ai.civ5.training.coev_episode_parser import CoEvParsedGame
+                    p_loss = _compute_civ_emb_parseval_loss(raw_m)
+                    assert torch.isfinite(p_loss) and float(p_loss.item()) >= 0.0
+                    n_s = 64
+                    rng_w9 = np.random.default_rng(999)
+                    traj_cispo = TrajBatchV2(
+                        turn=np.arange(1, n_s + 1, dtype=np.int32),
+                        player_id=np.zeros(n_s, dtype=np.int32),
+                        civ_id=np.zeros(n_s, dtype=np.int64),
+                        hook_id=(np.arange(n_s, dtype=np.int64) % 7),
+                        num_cands=np.full(n_s, 3, dtype=np.int32),
+                        chosen_idx=np.zeros(n_s, dtype=np.int64),
+                        temp=np.full(n_s, 0.35, dtype=np.float32),
+                        log_prob=np.full(n_s, -1.1, dtype=np.float32),
+                        z=np.zeros((n_s, 10), dtype=np.float32),
+                        m=np.zeros((n_s, 16), dtype=np.float32),
+                        s=rng_w9.normal(0.0, 0.3, size=(n_s, 48)).astype(np.float32),
+                        base_scores=rng_w9.normal(0.0, 0.5, size=(n_s, 16)).astype(np.float32),
+                        cands=rng_w9.normal(0.0, 0.3, size=(n_s, 16, 24)).astype(np.float32),
+                        cand_mask=(np.arange(16)[None, :] < 3).repeat(n_s, axis=0),
+                    )
+                    game_cispo = CoEvParsedGame(
+                        traj=traj_cispo,
+                        r_win=rng_w9.normal(0.0, 0.5, size=(n_s,)).astype(np.float32),
+                        r_shape=rng_w9.normal(0.0, 0.2, size=(n_s,)).astype(np.float32),
+                        player_stats=[],
+                        received_at=time.time(),
+                        max_turn=200,
+                        terminal_r_win=np.full(n_s, 0.3, dtype=np.float32),
+                        bucket="hard_scenario",
+                        aux_horizon_targets=np.zeros((n_s, 3), dtype=np.float32),
+                        aux_horizon_mask=np.ones((n_s, 3), dtype=np.float32),
+                        aux_next_delta=np.zeros((n_s, 36), dtype=np.float32),
+                        aux_next_delta_mask=np.ones(n_s, dtype=np.float32),
+                        scenario_ctx=np.array([0.0, 1.0, 0.75, 0.67], dtype=np.float32),
+                    )
+                    civ_before = raw_m.civ_emb.weight.detach().clone()
+                    h0_before = raw_m.hooks[0].out_proj.weight.detach().clone()
+                    srv_w9._run_major_update_gpu([game_cispo], [game_cispo])
+                    assert not torch.equal(raw_m.civ_emb.weight.detach(), civ_before), "civ_emb did not update under Parseval+CISPO"
+                    assert not torch.equal(raw_m.hooks[0].out_proj.weight.detach(), h0_before), "H0 did not update under CISPO"
+            finally:
+                srv_w9.stop()
+
+        # 16e. eval_chains.py + beast_fast_eval.py: vts_nn_won exposes Wonder-score illusion!
+        gdir_ill = tmp_p / "s100_pangaea_e"
+        gdir_ill.mkdir(parents=True, exist_ok=True)
+        # NN is ODD seats (1,3,5) -> seat 1 has highest raw Civ5 Score (980 via 10 Wonders, 2 cities)
+        # Opp is EVEN seats (0,2,4) -> seat 0 has highest real VTS (4 cities, high prod/mil/sci, -2 hap)
+        (gdir_ill / "job.json").write_text(json.dumps({
+            "seed": 100, "map": "Pangaea.lua", "turns": 200, "pair_key": "s100_pangaea", "side": "o",
+            "player_a": "wonder_pad_nn", "player_b": "r3_baseline",
+            "env": {"CIV5_NN_MASK": ec.ODD_MASK},
+        }), encoding="utf-8")
+        (gdir_ill / "rc").write_text("0\n", encoding="utf-8")
+        (gdir_ill / "stdout.txt").write_text("simulated 200 turns\n", encoding="utf-8")
+        (gdir_ill / "summary.csv").write_bytes(csv_w9)
+
+        parsed_ill = ec.parse_game_result(gdir_ill)
+        assert parsed_ill is not None
+        assert parsed_ill["nn_won"] == 1, f"Expected Wonder-score NN win, got {parsed_ill}"
+        assert parsed_ill["vts_nn_won"] == 0, f"Expected real-VTS Opp win, got {parsed_ill}"
+        assert abs(parsed_ill["t100_cities_nn"] - (2 + 3 + 3) / 3.0) < 1e-2
+        assert abs(parsed_ill["t100_cities_opp"] - (4 + 3 + 3) / 3.0) < 1e-2
+        assert parsed_ill["t200_wonders_nn"] > parsed_ill["t200_wonders_opp"]
+        assert parsed_ill["t200_prod_opp"] > parsed_ill["t200_prod_nn"]
+
+        agg_ill = ec.aggregate_h2h_bucket([parsed_ill])
+        assert agg_ill["win_rate"] == 1.0 and agg_ill["vts_win_rate"] == 0.0
+        md_ec = ec.render_markdown_report({
+            "candidate": "wonder_pad_nn", "maps": ["Pangaea"], "timestamp": "now",
+            "rung1": {"overall": agg_ill, "by_map": {"Pangaea": agg_ill}},
+        })
+        assert "| VTS% |" in md_ec and "| T100 Cit |" in md_ec and "0.0%" in md_ec
+        md_bfe = bfe.render_fast_markdown(
+            {"timestamp": "now", "suites": {"R1": {"overall": agg_ill, "by_map": {"Pangaea": agg_ill}, "failed_games": 0}}},
+            wall_s=10.0, total_games=1,
+        )
+        assert "| VTS% |" in md_bfe and "| T100 Cit |" in md_bfe
+
+    print("    PASS: Wave 9A Deity-Breaker fixes (VTS smooth <-4 hap, asym continuous, reset-hooks 0,4/0,4,6, CISPO, Parseval, max-hard-total, eval VTS%/T100 Cit) ok")
+
+
 def main() -> None:
     test_cpp_compile_and_parity()
     test_actor_pure_numpy()
@@ -3122,7 +3378,8 @@ def main() -> None:
     test_coev1bin_bit_exact_and_zero_copy()
     test_wave7_zero_gil_nan_rollback_and_coev1bin_guards()
     test_wave8_speed_hook_balance_bugfixes_and_deity_curriculum()
-    print("\nALL 15 CO-EVOLUTION PIPELINE TESTS PASSED!")
+    test_wave9a_deity_breaker_fixes()
+    print("\nALL 16 CO-EVOLUTION PIPELINE TESTS PASSED!")
 
 
 if __name__ == "__main__":

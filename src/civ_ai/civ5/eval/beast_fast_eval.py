@@ -352,8 +352,8 @@ def render_fast_markdown(report: Dict[str, Any], wall_s: float, total_games: int
         f"- **Generated:** {report.get('timestamp', '')}",
         f"- **Total Games:** {total_games} completed in **{wall_s:.1f}s** (`{total_games / max(wall_s, 0.1):.1f} games/sec`)",
         "",
-        "| Suite | Games | Fail | W-L | Win% | Elo Delta | Pangaea | Continents | Archipelago | GSPRT | Cap/G |",
-        "| --- | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: |",
+        "| Suite | Games | Fail | W-L | Win% | VTS% | Elo Delta | T100 Cit | Pangaea | Continents | Archipelago | GSPRT | Cap/G |",
+        "| --- | ---: | ---: | :---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: | :---: | ---: |",
     ]
     for s_name, s_data in report.get("suites", {}).items():
         ov = s_data["overall"]
@@ -361,10 +361,14 @@ def render_fast_markdown(report: Dict[str, Any], wall_s: float, total_games: int
         def _m(k: str) -> str:
             d = bm.get(k)
             return f"{d['win_rate'] * 100:.1f}%" if d and d["games"] > 0 else "-"
+        vts_wr = float(ov.get("vts_win_rate", ov["win_rate"]))
+        c_nn = float(ov.get("t100_cities_nn", 0.0))
+        c_opp = float(ov.get("t100_cities_opp", 0.0))
         lines.append(
             f"| {s_name} | {ov['games']} | {s_data.get('failed_games', 0)} | "
             f"{ov['nn_wins']}-{ov['opp_wins']} | **{ov['win_rate'] * 100:.1f}%** | "
-            f"{ov['elo_delta']:+.1f} | {_m('Pangaea')} | {_m('Continents')} | {_m('Archipelago')} | "
+            f"**{vts_wr * 100:.1f}%** | {ov['elo_delta']:+.1f} | {c_nn:.1f}/{c_opp:.1f} | "
+            f"{_m('Pangaea')} | {_m('Continents')} | {_m('Archipelago')} | "
             f"{ov['gsprt']['decision']} | {ov['captures_per_game']:.2f} |"
         )
     lines.append("")

@@ -34,6 +34,85 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+# Ensure local repo `src/` is importable so `compute_vts_winner_from_summary` stays one source of truth
+_EVAL_SRC_ROOT = Path(__file__).resolve().parents[3]
+if _EVAL_SRC_ROOT.name == "src" and str(_EVAL_SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(_EVAL_SRC_ROOT))
+
+try:
+    from civ_ai.civ5.training.dataset import compute_vts_winner_from_summary
+except ImportError:
+    def compute_vts_winner_from_summary(
+        rows: Sequence[Dict[str, Any]],
+        target_turn: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Standalone fallback when `eval_chains.py` is SCP'd to a worker without `src/` on PYTHONPATH."""
+        raw_rows = list(rows)
+        if not raw_rows:
+            return {"vts_valid": False, "vts_leader": -1, "vts_raw": {}, "turn": 0, "players": [], "alive_players": []}
+        fields: set = set()
+        for r in raw_rows:
+            fields.update(r.keys())
+        has_vts_cols = all(c in fields for c in ("science", "techs", "population", "cities", "military_might"))
+        has_prod = "production" in fields
+        has_hap = "happiness" in fields
+        has_gold = "gold" in fields
+        has_gpt = "gold_per_turn" in fields
+        by_turn: Dict[int, Dict[int, Dict[str, float]]] = {}
+        players_set = set()
+        for r in raw_rows:
+            t = _safe_int(r.get("turn"))
+            p = _safe_int(r.get("player"))
+            players_set.add(p)
+            by_turn.setdefault(t, {})[p] = {
+                "alive": _safe_float(r.get("alive"), 1.0),
+                "cities": max(_safe_float(r.get("cities")), 0.0),
+                "population": max(_safe_float(r.get("population")), 0.0),
+                "production": max(_safe_float(r.get("production")), 0.0),
+                "techs": max(_safe_float(r.get("techs")), 0.0),
+                "science": max(_safe_float(r.get("science")), 0.0),
+                "military_might": max(_safe_float(r.get("military_might")), 0.0),
+                "happiness": _safe_float(r.get("happiness"), 0.0),
+                "gold_raw": _safe_float(r.get("gold"), 0.0),
+                "gpt_raw": _safe_float(r.get("gold_per_turn"), 0.0),
+            }
+        sorted_turns = sorted(by_turn.keys())
+        eval_turn = sorted_turns[-1] if target_turn is None else max([t for t in sorted_turns if t <= int(target_turn)], default=sorted_turns[0])
+        players = sorted(players_set)
+        t_rows = by_turn[eval_turn]
+        alive_players = [p for p in players if p in t_rows and t_rows[p]["alive"] > 0.5]
+        if (not has_vts_cols) or not alive_players:
+            return {"vts_valid": False, "vts_leader": -1, "vts_raw": {}, "turn": eval_turn, "players": players, "alive_players": alive_players}
+        core_w = (("science", 0.24), ("techs", 0.10), ("population", 0.15), ("cities", 0.18), ("military_might", 0.18))
+        maps = {k: {p: t_rows[p][k] for p in alive_players} for k, _ in core_w}
+        tots = {k: sum(m.values()) for k, m in maps.items()}
+        if not all(v > 1e-6 for v in tots.values()):
+            return {"vts_valid": False, "vts_leader": -1, "vts_raw": {}, "turn": eval_turn, "players": players, "alive_players": alive_players}
+        act_w = list(core_w)
+        if has_prod:
+            mp = {p: t_rows[p]["production"] for p in alive_players}
+            tp = sum(mp.values())
+            if tp > 1e-6:
+                maps["production"] = mp
+                tots["production"] = tp
+                act_w.append(("production", 0.15))
+        w_sum = sum(w for _, w in act_w)
+        norm_w = [(k, w / w_sum) for k, w in act_w]
+        u_alive = 1.0 / float(len(alive_players))
+        vts_raw: Dict[int, float] = {}
+        for p in players:
+            if p not in alive_players:
+                vts_raw[p] = -1.0
+                continue
+            v = sum(wk * ((maps[k][p] / tots[k]) / u_alive - 1.0) for k, wk in norm_w)
+            if has_hap:
+                v -= 0.20 * min(1.0, max(0.0, (-4.0 - t_rows[p]["happiness"]) / 10.0))
+            if has_gold and has_gpt and t_rows[p]["gold_raw"] <= 0.0 and t_rows[p]["gpt_raw"] < 0.0:
+                v -= 0.20
+            vts_raw[p] = float(v)
+        leader = max(alive_players, key=lambda p: vts_raw[p])
+        return {"vts_valid": True, "vts_leader": int(leader), "vts_raw": vts_raw, "turn": eval_turn, "players": players, "alive_players": alive_players}
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -278,6 +357,46 @@ def parse_game_result(gdir: Path) -> Optional[Dict[str, Any]]:
 
     nn_won = 1 if ((mask >> winner_pid) & 1) else 0
 
+    # Wave 9A: Compute real empire strength VTS winner (single-source-of-truth from dataset.py)
+    is_true_victory = victory_type != "Score/TurnLimit"
+    vts_res = compute_vts_winner_from_summary(final_rows)
+    vts_valid = bool(vts_res.get("vts_valid", False))
+    if is_true_victory:
+        vts_winner_pid = winner_pid
+    elif vts_valid and int(vts_res.get("vts_leader", -1)) >= 0:
+        vts_winner_pid = int(vts_res["vts_leader"])
+    else:
+        vts_winner_pid = winner_pid
+    vts_nn_won = 1 if ((mask >> vts_winner_pid) & 1) else 0
+
+    # Extract T100 & T200 empire metrics per side (NN vs Opp) to expose Wonder-padding vs empire power
+    sorted_turns = sorted(rows_by_turn.keys())
+    t100_turn = max([t for t in sorted_turns if t <= 100], default=sorted_turns[0])
+    t200_turn = max([t for t in sorted_turns if t <= 200], default=final_turn)
+
+    def _side_metric_means(turn_rows: Sequence[Dict[str, str]], col: str) -> Tuple[float, float]:
+        nn_vals: List[float] = []
+        opp_vals: List[float] = []
+        for r in turn_rows:
+            pid = _safe_int(r.get("player"))
+            val = max(_safe_float(r.get(col)), 0.0) if _safe_float(r.get("alive"), 1.0) > 0.5 else 0.0
+            if (mask >> pid) & 1:
+                nn_vals.append(val)
+            else:
+                opp_vals.append(val)
+        return (
+            float(np.mean(nn_vals)) if nn_vals else 0.0,
+            float(np.mean(opp_vals)) if opp_vals else 0.0,
+        )
+
+    t100_rows = rows_by_turn[t100_turn]
+    t200_rows = rows_by_turn[t200_turn]
+    t100_cities_nn, t100_cities_opp = _side_metric_means(t100_rows, "cities")
+    t200_cities_nn, t200_cities_opp = _side_metric_means(t200_rows, "cities")
+    t200_prod_nn, t200_prod_opp = _side_metric_means(t200_rows, "production")
+    t200_sci_nn, t200_sci_opp = _side_metric_means(t200_rows, "science")
+    t200_wonders_nn, t200_wonders_opp = _side_metric_means(t200_rows, "wonders")
+
     nn_shares: List[float] = []
     opp_shares: List[float] = []
     for r in final_rows:
@@ -325,6 +444,19 @@ def parse_game_result(gdir: Path) -> Optional[Dict[str, Any]]:
         "final_turn": final_turn,
         "winner_pid": winner_pid,
         "nn_won": nn_won,
+        "vts_valid": vts_valid,
+        "vts_winner_pid": vts_winner_pid,
+        "vts_nn_won": vts_nn_won,
+        "t100_cities_nn": round(t100_cities_nn, 3),
+        "t100_cities_opp": round(t100_cities_opp, 3),
+        "t200_cities_nn": round(t200_cities_nn, 3),
+        "t200_cities_opp": round(t200_cities_opp, 3),
+        "t200_prod_nn": round(t200_prod_nn, 3),
+        "t200_prod_opp": round(t200_prod_opp, 3),
+        "t200_sci_nn": round(t200_sci_nn, 3),
+        "t200_sci_opp": round(t200_sci_opp, 3),
+        "t200_wonders_nn": round(t200_wonders_nn, 3),
+        "t200_wonders_opp": round(t200_wonders_opp, 3),
         "nn_mean_share": float(np.mean(nn_shares)) if nn_shares else 0.0,
         "opp_mean_share": float(np.mean(opp_shares)) if opp_shares else 0.0,
         "captures": captures,
@@ -342,6 +474,20 @@ def aggregate_h2h_bucket(games: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
             "opp_wins": 0,
             "win_rate": 0.0,
             "elo_delta": 0.0,
+            "vts_nn_wins": 0,
+            "vts_opp_wins": 0,
+            "vts_win_rate": 0.0,
+            "vts_elo_delta": 0.0,
+            "t100_cities_nn": 0.0,
+            "t100_cities_opp": 0.0,
+            "t200_cities_nn": 0.0,
+            "t200_cities_opp": 0.0,
+            "t200_prod_nn": 0.0,
+            "t200_prod_opp": 0.0,
+            "t200_sci_nn": 0.0,
+            "t200_sci_opp": 0.0,
+            "t200_wonders_nn": 0.0,
+            "t200_wonders_opp": 0.0,
             "nn_mean_score_share": 0.0,
             "opp_mean_score_share": 0.0,
             "captures_per_game": 0.0,
@@ -353,6 +499,11 @@ def aggregate_h2h_bucket(games: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     opp_wins = n_games - nn_wins
     win_rate = nn_wins / n_games
     elo_delta = win_rate_to_elo_delta(win_rate)
+
+    vts_nn_wins = sum(int(g.get("vts_nn_won", g["nn_won"])) for g in games)
+    vts_opp_wins = n_games - vts_nn_wins
+    vts_win_rate = vts_nn_wins / n_games
+    vts_elo_delta = win_rate_to_elo_delta(vts_win_rate)
 
     pair_outcomes: Dict[str, Dict[str, int]] = {}
     victory_counts: Dict[str, int] = {}
@@ -384,6 +535,20 @@ def aggregate_h2h_bucket(games: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "opp_wins": opp_wins,
         "win_rate": round(win_rate, 4),
         "elo_delta": elo_delta,
+        "vts_nn_wins": vts_nn_wins,
+        "vts_opp_wins": vts_opp_wins,
+        "vts_win_rate": round(vts_win_rate, 4),
+        "vts_elo_delta": vts_elo_delta,
+        "t100_cities_nn": round(float(np.mean([float(g.get("t100_cities_nn", 0.0)) for g in games])), 3),
+        "t100_cities_opp": round(float(np.mean([float(g.get("t100_cities_opp", 0.0)) for g in games])), 3),
+        "t200_cities_nn": round(float(np.mean([float(g.get("t200_cities_nn", 0.0)) for g in games])), 3),
+        "t200_cities_opp": round(float(np.mean([float(g.get("t200_cities_opp", 0.0)) for g in games])), 3),
+        "t200_prod_nn": round(float(np.mean([float(g.get("t200_prod_nn", 0.0)) for g in games])), 3),
+        "t200_prod_opp": round(float(np.mean([float(g.get("t200_prod_opp", 0.0)) for g in games])), 3),
+        "t200_sci_nn": round(float(np.mean([float(g.get("t200_sci_nn", 0.0)) for g in games])), 3),
+        "t200_sci_opp": round(float(np.mean([float(g.get("t200_sci_opp", 0.0)) for g in games])), 3),
+        "t200_wonders_nn": round(float(np.mean([float(g.get("t200_wonders_nn", 0.0)) for g in games])), 3),
+        "t200_wonders_opp": round(float(np.mean([float(g.get("t200_wonders_opp", 0.0)) for g in games])), 3),
         "nn_mean_score_share": round(float(np.mean([g["nn_mean_share"] for g in games])), 4),
         "opp_mean_score_share": round(float(np.mean([g["opp_mean_share"] for g in games])), 4),
         "captures_per_game": round(float(np.mean([g["captures"] for g in games])), 3),
@@ -913,15 +1078,19 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
         lines += [
             "## Rung 1 — Fair H2H vs. Vox Populi r3 (Prince Parity)",
             "",
-            "| Slice | Games | W-L | Win% | Elo Delta | GSPRT LLR | GSPRT | Captures/G | Victory Types |",
-            "| --- | ---: | :---: | ---: | ---: | ---: | :---: | ---: | --- |",
+            "| Slice | Games | W-L | Win% | VTS% | Elo Delta | T100 Cit | GSPRT LLR | GSPRT | Captures/G | Victory Types |",
+            "| --- | ---: | :---: | ---: | ---: | ---: | :---: | ---: | :---: | ---: | --- |",
         ]
         rows = [("Overall", r1["overall"])] + list(r1.get("by_map", {}).items())
         for name, st in rows:
             g = st["gsprt"]
+            vts_wr = float(st.get("vts_win_rate", st["win_rate"]))
+            c_nn = float(st.get("t100_cities_nn", 0.0))
+            c_opp = float(st.get("t100_cities_opp", 0.0))
             lines.append(
                 f"| {name} | {st['games']} | {st['nn_wins']}-{st['opp_wins']} | "
-                f"{st['win_rate'] * 100:.1f}% | {st['elo_delta']:+.1f} | "
+                f"{st['win_rate'] * 100:.1f}% | {vts_wr * 100:.1f}% | {st['elo_delta']:+.1f} | "
+                f"{c_nn:.1f}/{c_opp:.1f} | "
                 f"{g['llr']:+.2f} | {g['decision']} | {st['captures_per_game']:.2f} | "
                 f"{_fmt_victory(st['victory_breakdown'])} |"
             )
@@ -932,23 +1101,31 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
         lines += [
             "## Rung 2 — Handicap Ladder (0-Buff Neural AI vs. Cheating r3)",
             "",
-            "| Opponent Handicap | Slice | Games | W-L | Win% | Elo Delta | GSPRT LLR | GSPRT | Captures/G |",
-            "| --- | --- | ---: | :---: | ---: | ---: | ---: | :---: | ---: |",
+            "| Opponent Handicap | Slice | Games | W-L | Win% | VTS% | Elo Delta | T100 Cit | GSPRT LLR | GSPRT | Captures/G |",
+            "| --- | --- | ---: | :---: | ---: | ---: | ---: | :---: | ---: | :---: | ---: |",
         ]
         for h_key, h_data in r2.get("by_handicap", {}).items():
             h_lbl = h_data.get("label", h_key)
             ov = h_data["overall"]
             g = ov["gsprt"]
+            ov_vts = float(ov.get("vts_win_rate", ov["win_rate"]))
+            ov_cnn = float(ov.get("t100_cities_nn", 0.0))
+            ov_copp = float(ov.get("t100_cities_opp", 0.0))
             lines.append(
                 f"| **{h_lbl}** | Overall | {ov['games']} | {ov['nn_wins']}-{ov['opp_wins']} | "
-                f"{ov['win_rate'] * 100:.1f}% | {ov['elo_delta']:+.1f} | "
+                f"{ov['win_rate'] * 100:.1f}% | {ov_vts * 100:.1f}% | {ov['elo_delta']:+.1f} | "
+                f"{ov_cnn:.1f}/{ov_copp:.1f} | "
                 f"{g['llr']:+.2f} | {g['decision']} | {ov['captures_per_game']:.2f} |"
             )
             for m_name, mst in h_data.get("by_map", {}).items():
                 mg = mst["gsprt"]
+                m_vts = float(mst.get("vts_win_rate", mst["win_rate"]))
+                m_cnn = float(mst.get("t100_cities_nn", 0.0))
+                m_copp = float(mst.get("t100_cities_opp", 0.0))
                 lines.append(
                     f"| {h_lbl} | {m_name} | {mst['games']} | {mst['nn_wins']}-{mst['opp_wins']} | "
-                    f"{mst['win_rate'] * 100:.1f}% | {mst['elo_delta']:+.1f} | "
+                    f"{mst['win_rate'] * 100:.1f}% | {m_vts * 100:.1f}% | {mst['elo_delta']:+.1f} | "
+                    f"{m_cnn:.1f}/{m_copp:.1f} | "
                     f"{mg['llr']:+.2f} | {mg['decision']} | {mst['captures_per_game']:.2f} |"
                 )
         lines.append("")

@@ -369,6 +369,7 @@ DEFAULT_BOSS_RAID_RUNGS = (
     "IMMORTAL:75",
     "IMMORTAL:100",
     "DEITY:50",
+    "DEITY:100",
 )
 ERA_SHIFT_POOL: Tuple[str, ...] = (
     "ERA_CLASSICAL",
@@ -461,6 +462,81 @@ def _build_scenario_ctx(
         ],
         dtype=np.float32,
     )
+
+
+def _parse_reset_hooks(raw: Optional[str], num_hooks: int = 7) -> List[int]:
+    """Parse comma-separated hook indices (e.g. '0,4' or '0,4,6') for surgical head reset."""
+    if not raw:
+        return []
+    out: List[int] = []
+    seen = set()
+    for tok in str(raw).split(","):
+        s = tok.strip()
+        if not s:
+            continue
+        h = int(s)
+        if not (0 <= h < num_hooks):
+            raise ValueError(f"--reset-hooks index {h} out of range (0..{num_hooks - 1})")
+        if h not in seen:
+            seen.add(h)
+            out.append(h)
+    return out
+
+
+def reset_major_hooks(
+    model: torch.nn.Module,
+    hook_indices: Sequence[int],
+    beta_val: float = 0.45,
+) -> List[int]:
+    """Surgically re-initialize specified HookHeadV3/HookHead modules with small Xavier/orthogonal
+    init and set beta[h] = beta_val, leaving trunk, plan_gru, civ_emb, film_proj, cand_attn,
+    value_head, and all other hooks untouched."""
+    if not hook_indices:
+        return []
+    hooks = getattr(model, "hooks", None)
+    if hooks is None:
+        return []
+    n_hooks = len(hooks)
+    reset_done: List[int] = []
+    with torch.no_grad():
+        for h in hook_indices:
+            h_i = int(h)
+            if not (0 <= h_i < n_hooks):
+                raise ValueError(f"Hook index {h_i} out of range (0..{n_hooks - 1})")
+            head = hooks[h_i]
+            for name, mod in head.named_modules():
+                if isinstance(mod, torch.nn.Linear):
+                    if name == "out_proj" or mod.out_features == 1:
+                        torch.nn.init.orthogonal_(mod.weight, gain=0.05)
+                    else:
+                        torch.nn.init.xavier_uniform_(mod.weight, gain=0.5)
+                    if mod.bias is not None:
+                        torch.nn.init.zeros_(mod.bias)
+                elif (
+                    hasattr(mod, "weight")
+                    and isinstance(mod.weight, torch.nn.Parameter)
+                    and mod.weight.ndim == 1
+                ):
+                    torch.nn.init.ones_(mod.weight)
+                    if hasattr(mod, "bias") and isinstance(mod.bias, torch.nn.Parameter):
+                        torch.nn.init.zeros_(mod.bias)
+            beta_param = getattr(model, "beta", None)
+            if isinstance(beta_param, torch.nn.Parameter) and h_i < int(beta_param.numel()):
+                beta_param[h_i].fill_(float(beta_val))
+            reset_done.append(h_i)
+    return reset_done
+
+
+def _compute_civ_emb_parseval_loss(raw_major: torch.nn.Module) -> torch.Tensor:
+    """Lightweight Parseval orthogonality penalty ||W_c^T W_c - I||_F^2 on column-normalized civ_emb."""
+    civ_emb = getattr(raw_major, "civ_emb", None)
+    if civ_emb is None or not hasattr(civ_emb, "weight"):
+        return torch.zeros((), dtype=torch.float32)
+    w = civ_emb.weight.float()
+    w_norm = F.normalize(w, p=2, dim=0, eps=1e-6)
+    gram = w_norm.T @ w_norm
+    eye = torch.eye(gram.shape[0], device=gram.device, dtype=gram.dtype)
+    return (gram - eye).pow(2).sum()
 
 
 def _compute_target_budget_hook_weights(
@@ -3537,6 +3613,11 @@ class CoEvLearnerServer:
         self.league_max_active = max(1, int(getattr(args, "league_max_active", 16)))
         self.replay_ratio = max(0.0, float(getattr(args, "replay_ratio", 1.0)))
         self.use_spo = bool(getattr(args, "use_spo", True))
+        self.use_cispo = bool(getattr(args, "use_cispo", False))
+        self.parseval_coef = max(0.0, float(getattr(args, "parseval_coef", 0.0)))
+        self.max_hard_total = max(0.0, min(0.50, float(getattr(args, "max_hard_total", 0.18))))
+        self.fair_health_min_updates = max(0, int(getattr(args, "fair_health_min_updates", 15)))
+        self.reset_hooks: List[int] = _parse_reset_hooks(getattr(args, "reset_hooks", ""), num_hooks=7)
         self.upgo_coef = max(0.0, float(getattr(args, "upgo_coef", 0.10)))
         self.kl_fixed_coef = max(0.0, float(getattr(args, "kl_fixed_coef", 0.010)))
         self.kl_ema_coef = max(0.0, float(getattr(args, "kl_ema_coef", 0.025)))
@@ -3557,16 +3638,20 @@ class CoEvLearnerServer:
         self._rung_promotions = 0
         self._rung_demotions = 0
 
-        # Anti-paranoia cap: whenever Boss Raid is enabled, enforce boss_raid_prob + hard_prob <= 0.18
+        # Anti-paranoia cap: whenever Boss Raid is enabled, enforce boss_raid_prob + hard_prob <= max_hard_total
+        # (default 0.18 keeps anti-paranoia default intact; explicit --max-hard-total allows up to 0.50)
         if self.boss_raid_prob > 0.0:
-            if self.boss_raid_prob > 0.18:
-                _log(f"[match] warning: clamping --boss-raid-prob {self.boss_raid_prob:.3f} -> 0.180 (anti-paranoia cap)")
-                self.boss_raid_prob = 0.18
-            if self.boss_raid_prob + self.hard_prob > 0.18 + 1e-9:
-                clamped_hard = max(0.0, round(0.18 - self.boss_raid_prob, 6))
+            if self.boss_raid_prob > self.max_hard_total:
+                _log(
+                    f"[match] warning: clamping --boss-raid-prob {self.boss_raid_prob:.3f} -> "
+                    f"{self.max_hard_total:.3f} (anti-paranoia cap --max-hard-total)"
+                )
+                self.boss_raid_prob = self.max_hard_total
+            if self.boss_raid_prob + self.hard_prob > self.max_hard_total + 1e-9:
+                clamped_hard = max(0.0, round(self.max_hard_total - self.boss_raid_prob, 6))
                 _log(
                     f"[match] warning: anti-paranoia cap boss_raid_prob ({self.boss_raid_prob:.3f}) + "
-                    f"hard_prob ({self.hard_prob:.3f}) > 0.18 -> clamping hard_prob to {clamped_hard:.3f}"
+                    f"hard_prob ({self.hard_prob:.3f}) > {self.max_hard_total:.3f} -> clamping hard_prob to {clamped_hard:.3f}"
                 )
                 self.hard_prob = clamped_hard
 
@@ -3681,6 +3766,9 @@ class CoEvLearnerServer:
             if self.arch == "v3" and hasattr(self._major_raw_model, "bump_gamma_attn"):
                 bumped_g = self._major_raw_model.bump_gamma_attn(0.05)
                 _log(f"[major] bump_gamma_attn(0.05) after loading {init_major_path.name} -> gamma_attn={bumped_g:+.4f}")
+        if self.reset_hooks:
+            done_hooks = reset_major_hooks(self._major_raw_model, self.reset_hooks, beta_val=0.45)
+            _log(f"[major] --reset-hooks surgically re-initialized hooks {done_hooks} (beta=0.45)")
         if args.init_cs_weights and Path(args.init_cs_weights).exists():
             _load_pt_or_cvnn(self.cs_model, args.init_cs_weights, self.minor_device, load_cvnn_role)
         if args.init_barb_weights and Path(args.init_barb_weights).exists():
@@ -3739,7 +3827,15 @@ class CoEvLearnerServer:
         if self.kl_fixed_coef > 0.0:
             anchor_path = args.bc_anchor or (str(init_major_path) if init_major_path else None)
             self.major_anchor = self._make_major_model().to(self.major_anchor_device)
-            if anchor_path and Path(anchor_path).exists():
+            if args.bc_anchor and Path(args.bc_anchor).exists():
+                self._load_major_weights(self.major_anchor, args.bc_anchor, device=self.major_anchor_device)
+            elif self.reset_hooks:
+                # Copy post-reset weights so pi_0 anchors preserved trunk/heads to init_weights
+                # without pulling surgically reset hooks back toward legacy Wonder-spam/DoW habits!
+                self.major_anchor.load_state_dict(
+                    {k: v.to(self.major_anchor_device) for k, v in self._major_raw_model.state_dict().items()}
+                )
+            elif anchor_path and Path(anchor_path).exists():
                 self._load_major_weights(self.major_anchor, anchor_path, device=self.major_anchor_device)
             else:
                 self.major_anchor.load_state_dict(
@@ -4223,9 +4319,16 @@ class CoEvLearnerServer:
 
     def _refresh_fair_health_throttle(self) -> None:
         """Schmitt-Trigger Fair-Health Hysteresis:
+        - Waits until `major` completes at least `--fair-health-min-updates` (default 15) so
+          early warm-up / `--reset-hooks` settling never permanently pins `hard_prob=0.05`.
         - Throttle hard_prob -> 0.05 ONLY when (r3_n >= 24 and r3_wr < 0.68) OR (min_pin_n >= 24 and min_pin_wr < 0.44).
         - Recover ONLY when (r3_wr is None or r3_wr >= 0.74) AND (min_pin_wr is None or min_pin_wr >= 0.49).
         """
+        if self.fair_health_min_updates > 0:
+            with self._metrics_lock:
+                major_updates = int(self._role_metrics["major"]["updates"])
+            if major_updates < self.fair_health_min_updates:
+                return
         min_pin_wr, min_pin_n = self.pools["major"].get_min_pinned_wr(min_total_games=24, min_entry_games=8)
         msg: Optional[str] = None
         with self._match_lock:
@@ -5770,6 +5873,8 @@ class CoEvLearnerServer:
         kl_ema_coef = float(self.kl_ema_coef)
         upgo_coef = float(self.upgo_coef)
         use_spo = bool(self.use_spo)
+        use_cispo = bool(self.use_cispo)
+        parseval_coef = float(self.parseval_coef)
         target_kl = float(self.args.target_kl)
         traj_groups: List[Tuple[int, int, np.ndarray]] = data["traj_groups"]
         traj_turn_slots: List[Tuple[np.ndarray, np.ndarray]] = data["traj_turn_slots"]
@@ -6270,23 +6375,32 @@ class CoEvLearnerServer:
                     log_ratio = new_lp - start_lp[idx]
                     log_ratio_c = torch.clamp(log_ratio, -4.0, 4.0)
                     adv_mb = adv_norm[idx]
-                    if use_spo:
+                    if use_cispo:
+                        # CISPO + DAPO Clip-Higher (eps_lo=0.20, eps_hi=0.28):
+                        # Detached clipped importance weight preserves gradients on rare low-prob fork actions!
+                        ratio = torch.exp(torch.clamp(log_ratio, -10.0, 10.0))
+                        w_is = torch.clamp(ratio, 1.0 - 0.20, 1.0 + 0.28).detach()
+                        pi_loss = -(w_pi_norm * w_is * new_lp * adv_mb).sum()
+                        ratio_upgo = torch.exp(log_ratio_c)
+                    elif use_spo:
                         # SPO (Simple Policy Optimization, Xie et al. 2024)
                         ratio = torch.exp(log_ratio_c)
                         spo_obj = ratio * adv_mb - (adv_mb.abs() / (2.0 * max(clip_eps, 1e-6))) * (ratio - 1.0).pow(2)
                         pi_loss = -(w_pi_norm * spo_obj).sum()
+                        ratio_upgo = ratio
                     else:
                         ratio = torch.exp(torch.clamp(log_ratio, -10.0, 10.0))
                         surr1 = torch.clamp(ratio, max=clip_rho) * adv_mb
                         surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv_mb
                         pi_loss = -(w_pi_norm * torch.min(surr1, surr2)).sum()
+                        ratio_upgo = torch.exp(log_ratio_c)
 
                     # AlphaStar UPGO positive-advantage loss (SPO trust-region surrogate + consistent w_pi_norm weighting)
                     upgo_loss = torch.zeros((), dtype=torch.float32, device=dev)
                     if upgo_coef > 0.0 and rho_upgo_all is not None:
                         rho_upgo = rho_upgo_all[idx]
                         upgo_pos = upgo_adv_pos[idx]
-                        upgo_spo = ratio * upgo_pos - (upgo_pos / (2.0 * max(clip_eps, 1e-6))) * (ratio - 1.0).pow(2)
+                        upgo_spo = ratio_upgo * upgo_pos - (upgo_pos / (2.0 * max(clip_eps, 1e-6))) * (ratio_upgo - 1.0).pow(2)
                         upgo_loss = -(w_pi_norm * rho_upgo * upgo_spo).sum()
 
                     ent_mean = (w_pi_norm * ent).sum()
@@ -6329,6 +6443,10 @@ class CoEvLearnerServer:
                         if reg_l is not None:
                             regime_val = reg_l
 
+                    parseval_val = torch.zeros((), dtype=torch.float32, device=dev)
+                    if parseval_coef > 0.0:
+                        parseval_val = _compute_civ_emb_parseval_loss(raw_major)
+
                     loss = (
                         pi_loss
                         + upgo_coef * upgo_loss
@@ -6338,6 +6456,7 @@ class CoEvLearnerServer:
                         + kl_ema_coef * kl_ema_val
                         + self.aux_coef * aux_val
                         + 0.05 * regime_val
+                        + parseval_coef * parseval_val
                     )
 
                 loss.backward()
@@ -6356,8 +6475,12 @@ class CoEvLearnerServer:
                     raw_major.beta.clamp_(0.5, max_beta_val)
                     act_mb_f = active_mask[idx].float()
                     act_mb_den = act_mb_f.sum().clamp(min=1.0)
-                    ep_akl_t += (((ratio - 1.0) - log_ratio_c) * act_mb_f).sum().float() / act_mb_den
-                    ep_clip_t += (((ratio - 1.0).abs() > clip_eps).float() * act_mb_f).sum() / act_mb_den
+                    ep_akl_t += (((ratio_upgo - 1.0) - log_ratio_c) * act_mb_f).sum().float() / act_mb_den
+                    if use_cispo:
+                        clip_hit = ((ratio < 0.80) | (ratio > 1.28)).float()
+                    else:
+                        clip_hit = ((ratio - 1.0).abs() > clip_eps).float()
+                    ep_clip_t += (clip_hit * act_mb_f).sum() / act_mb_den
                     ep_kl_fixed_t += kl_fixed_val.detach().float()
                     ep_kl_ema_t += kl_ema_val.detach().float()
                     ep_aux_t += aux_val.detach().float()
@@ -7977,7 +8100,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dynamic-handicap", action="store_true", help="Auto-advancing scaled handicap ladder (KING:50 -> DEITY:100)")
     ap.add_argument("--start-rung", default="KING:50", help="Starting rung for --dynamic-handicap (default KING:50)")
     ap.add_argument("--hard-prob", type=float, default=0.20, help="Cap on hard handicap match share when --dynamic-handicap is enabled (default 0.20)")
-    ap.add_argument("--boss-raid-prob", type=float, default=0.0, help="Probability of 5-vs-1 Boss Raid asymmetric scenario (default 0.0; capped with hard-prob <= 0.18)")
+    ap.add_argument("--boss-raid-prob", type=float, default=0.0, help="Probability of 5-vs-1 Boss Raid asymmetric scenario (default 0.0; capped with hard-prob <= --max-hard-total)")
+    ap.add_argument("--max-hard-total", type=float, default=0.18, help="Upper cap on boss_raid_prob + hard_prob (default 0.18; explicit opt-in up to 0.50 for hard-rung curriculum)")
+    ap.add_argument("--fair-health-min-updates", type=int, default=15, help="Minimum major updates before [fair-health] throttle can engage (default 15; prevents pinning hard_prob=0.05 during --reset-hooks warm-up)")
     ap.add_argument("--boss-raid-rungs", default=",".join(DEFAULT_BOSS_RAID_RUNGS), help="Comma-separated HANDICAP:PCT rungs for the 1 Boss seat in Boss Raid matches")
     ap.add_argument("--aux-coef", type=float, default=0.0, help="Weight for training-only DenseAuxHeadV3 multi-horizon snowball loss (v3 only; default 0.0, Wave 6 uses 0.15)")
     ap.add_argument("--sharp-opp-z-prob", type=float, default=0.25, help="Probability of corner-sharpened opponent 10D z sparring on Prince matches (default 0.25)")
@@ -8016,6 +8141,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--gamma-shape", type=float, default=0.992, help="Style shaping discount gamma_shape (default 0.992)")
     ap.add_argument("--init-beta", type=float, default=1.0)
     ap.add_argument("--use-spo", action=argparse.BooleanOptionalAction, default=True, help="Use Simple Policy Optimization (SPO, Xie et al. 2024) surrogate (default True)")
+    ap.add_argument("--use-cispo", action=argparse.BooleanOptionalAction, default=False, help="Use CISPO + DAPO Clip-Higher (eps_lo=0.20, eps_hi=0.28) detached clipped IS weight (default False)")
+    ap.add_argument("--reset-hooks", default="", help="Comma-separated major hook indices to surgically re-initialize after loading --init-weights (e.g. '0,4' or '0,4,6')")
+    ap.add_argument("--parseval-coef", type=float, default=0.0, help="Parseval orthogonality regularization coefficient on column-normalized civ_emb (default 0.0; Wave 9A uses 1e-4)")
     ap.add_argument("--upgo-coef", type=float, default=0.10, help="AlphaStar UPGO positive-advantage loss coefficient (default 0.10)")
     ap.add_argument("--clip-eps", type=float, default=0.20)
     ap.add_argument("--clip-rho", type=float, default=1.50)
