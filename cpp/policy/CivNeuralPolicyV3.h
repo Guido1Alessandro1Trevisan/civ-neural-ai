@@ -1148,10 +1148,14 @@ public:
             std::memset(out_m, 0, sizeof(float) * D_M);
             return;
         }
+#if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
+        std::lock_guard<std::mutex> lk(m_mutex);
+#endif
         std::memcpy(out_m, m_plan[player_id], sizeof(float) * D_M);
     }
 
-    // Once-per-turn 32D Plan Memory GRU update.
+    // Lazy once-per-(player_id, turn) 32D Plan Memory GRU update (invoked by SelectAction /
+    // LogBaselineDecision on the first eligible hook with num_cands > 1 per turn).
     // x_m = concat(s[0:36], z[0:10], e_civ[0:16], m_prev[0:32])  (dim 94)
     // g = sigmoid(W_mg @ x_m + b_mg); cand = tanh(W_mc @ x_m + b_mc)
     // m_new = (1 - g) * m_prev + g * cand
@@ -1163,6 +1167,9 @@ public:
         const float s_emp[D_S_EMP]
     ) {
         if (player_id >= NN_MAX_PLAYERS) return;
+#if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
+        std::lock_guard<std::mutex> lk(m_mutex);
+#endif
         const int iTurn = static_cast<int>(turn);
         if (iTurn < m_lastPlanTurn[player_id] || (iTurn == 0 && m_lastPlanTurn[player_id] != 0)) {
             std::memset(m_plan[player_id], 0, sizeof(float) * D_M);
@@ -1565,6 +1572,12 @@ public:
             : (IsOppFor(static_cast<int>(player_id)) ? m_oppW : NULL);
 
         const uint8_t uCiv = static_cast<uint8_t>(ClampCiv(static_cast<int>(civ_id)));
+        // Lazily tick PlanMemoryGRU once per (player_id, turn) using this hook's exact
+        // s[0:36] & z[0:10] before scoring/logging, matching Python unroll_plan_memory
+        // bit-for-bit (skips silent no-hook turns and num_cands <= 1 forced choices).
+        if (wPtr != NULL) {
+            UpdatePlanMemory(turn, player_id, uCiv, z, s);
+        }
         float m[D_M];
         GetPlanMemory(player_id, m);
 
@@ -1645,11 +1658,14 @@ public:
         const float* cands,
         int chosen_idx
     ) {
-        if (num_cands <= 0 || !m_logFile || !IsPrimaryFor(static_cast<int>(player_id))) return;
+        if (num_cands <= 1 || !m_logFile || !IsPrimaryFor(static_cast<int>(player_id))) return;
         if (num_cands > MAX_CANDS) num_cands = MAX_CANDS;
         if (chosen_idx < 0 || chosen_idx >= num_cands) chosen_idx = 0;
 
         const uint8_t uCiv = static_cast<uint8_t>(ClampCiv(static_cast<int>(civ_id)));
+        if (m_weightsLoaded) {
+            UpdatePlanMemory(turn, player_id, uCiv, z, s);
+        }
         float m[D_M];
         GetPlanMemory(player_id, m);
 

@@ -1,0 +1,2913 @@
+{
+  "kind": "gate1_merged_report",
+  "schema_version": 1,
+  "timestamp": "2026-12-04T19:23:04Z",
+  "suite": "gate1a",
+  "arm_a_name": "M10",
+  "arm_b_name": "M11",
+  "n_boot": 5000,
+  "alpha": 0.05,
+  "rng_seed": 42,
+  "accounting": {
+    "num_shards_expected": 7,
+    "num_shards_loaded": 7,
+    "missing_shards": [],
+    "scheduled_total": 648,
+    "counted_total": 648,
+    "duplicate_job_ids": [],
+    "unaccounted_job_ids": [],
+    "status_counts": {
+      "engine_victory": 119,
+      "time_victory": 0,
+      "external_cutoff": 529,
+      "missing": 0
+    },
+    "accounting_100pct": true,
+    "zero_missing": true
+  },
+  "blocks": {
+    "Solo1v5_T420_Fair": {
+      "accounting": {
+        "scheduled_per_arm": 36,
+        "scheduled_total": 72,
+        "counted_a": 36,
+        "counted_b": 36,
+        "counted_total": 72,
+        "exact_match": true,
+        "status_a": {
+          "engine_victory": 0,
+          "time_victory": 0,
+          "external_cutoff": 36,
+          "missing": 0
+        },
+        "status_b": {
+          "engine_victory": 0,
+          "time_victory": 0,
+          "external_cutoff": 36,
+          "missing": 0
+        },
+        "status_total": {
+          "engine_victory": 0,
+          "time_victory": 0,
+          "external_cutoff": 72,
+          "missing": 0
+        }
+      },
+      "metrics": {
+        "true_victory": {
+          "arm_a": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 36,
+            "n_seeds": 36,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "arm_b": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 36,
+            "n_seeds": 36,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.0,
+            "mean_b_paired": 0.0,
+            "delta": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "n_seeds": 36,
+            "n_pairs": 36,
+            "n01": 0,
+            "n10": 0,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+0.0% [+0.0, +0.0]"
+          }
+        },
+        "true_victory_conditional": {
+          "arm_a": {
+            "mean": null,
+            "ci_lo": null,
+            "ci_hi": null,
+            "wins": 0,
+            "n_games": 0,
+            "n_seeds": 0,
+            "formatted": "n/a"
+          },
+          "arm_b": {
+            "mean": null,
+            "ci_lo": null,
+            "ci_hi": null,
+            "wins": 0,
+            "n_games": 0,
+            "n_seeds": 0,
+            "formatted": "n/a"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": null,
+            "mean_b_paired": null,
+            "delta": null,
+            "ci_lo": null,
+            "ci_hi": null,
+            "n_seeds": 0,
+            "n_pairs": 0,
+            "n01": 0,
+            "n10": 0,
+            "mcnemar_p": null,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "n/a"
+          }
+        },
+        "vts": {
+          "arm_a": {
+            "mean": 0.7777777777777778,
+            "ci_lo": 0.6388888888888888,
+            "ci_hi": 0.9166666666666666,
+            "wins": 28,
+            "n_games": 36,
+            "n_seeds": 36,
+            "formatted": "77.8% [63.9, 91.7]"
+          },
+          "arm_b": {
+            "mean": 0.6666666666666666,
+            "ci_lo": 0.5,
+            "ci_hi": 0.8055555555555556,
+            "wins": 24,
+            "n_games": 36,
+            "n_seeds": 36,
+            "formatted": "66.7% [50.0, 80.6]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.7777777777777778,
+            "mean_b_paired": 0.6666666666666666,
+            "delta": -0.11111111111111116,
+            "ci_lo": -0.25,
+            "ci_hi": 0.02777777777777779,
+            "n_seeds": 36,
+            "n_pairs": 36,
+            "n01": 2,
+            "n10": 6,
+            "mcnemar_p": 0.2890625,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "-11.1% [-25.0, +2.8]"
+          }
+        },
+        "score": {
+          "arm_a": {
+            "mean": 0.8333333333333334,
+            "ci_lo": 0.6944444444444444,
+            "ci_hi": 0.9444444444444444,
+            "wins": 30,
+            "n_games": 36,
+            "n_seeds": 36,
+            "formatted": "83.3% [69.4, 94.4]"
+          },
+          "arm_b": {
+            "mean": 0.7222222222222222,
+            "ci_lo": 0.5555555555555556,
+            "ci_hi": 0.8611111111111112,
+            "wins": 26,
+            "n_games": 36,
+            "n_seeds": 36,
+            "formatted": "72.2% [55.6, 86.1]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.8333333333333334,
+            "mean_b_paired": 0.7222222222222222,
+            "delta": -0.11111111111111116,
+            "ci_lo": -0.2777777777777777,
+            "ci_hi": 0.02777777777777779,
+            "n_seeds": 36,
+            "n_pairs": 36,
+            "n01": 2,
+            "n10": 6,
+            "mcnemar_p": 0.2890625,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "-11.1% [-27.8, +2.8]"
+          }
+        }
+      },
+      "victory_breakdown_a": {
+        "ExternalCutoff": 36
+      },
+      "victory_breakdown_b": {
+        "ExternalCutoff": 36
+      },
+      "diagnostics": {
+        "mean_end_turn_a": 420.0,
+        "mean_end_turn_b": 420.0,
+        "mean_wall_sec_a": 179.93,
+        "mean_wall_sec_b": 180.78,
+        "c100_a": 2.17,
+        "c100_b": 2.39,
+        "w100_a": 1.11,
+        "w100_b": 1.0,
+        "p100_a": 20.36,
+        "p100_b": 22.14,
+        "won_a": 17.97,
+        "won_b": 18.22,
+        "caps_a": 2.56,
+        "caps_b": 1.83,
+        "lost_a": 0.11,
+        "lost_b": 0.19
+      },
+      "meta": {
+        "name": "Solo1v5_T420_Fair",
+        "tier": "primary",
+        "mode": "solo1v5",
+        "max_turns": 420,
+        "seeds_per_map": 12,
+        "opp_handicap": null,
+        "handicap_pct": null,
+        "games_per_arm": 36,
+        "expected_total_games": 72,
+        "clusters_per_arm": 36
+      }
+    },
+    "Solo1v5_T420_King100": {
+      "accounting": {
+        "scheduled_per_arm": 36,
+        "scheduled_total": 72,
+        "counted_a": 36,
+        "counted_b": 36,
+        "counted_total": 72,
+        "exact_match": true,
+        "status_a": {
+          "engine_victory": 7,
+          "time_victory": 0,
+          "external_cutoff": 29,
+          "missing": 0
+        },
+        "status_b": {
+          "engine_victory": 7,
+          "time_victory": 0,
+          "external_cutoff": 29,
+          "missing": 0
+        },
+        "status_total": {
+          "engine_victory": 14,
+          "time_victory": 0,
+          "external_cutoff": 58,
+          "missing": 0
+        }
+      },
+      "metrics": {
+        "true_victory": {
+          "arm_a": {
+            "mean": 0.027777777777777776,
+            "ci_lo": 0.0,
+            "ci_hi": 0.08333333333333333,
+            "wins": 1,
+            "n_games": 36,
+            "n_seeds": 36,
+            "formatted": "2.8% [0.0, 8.3]"
+          },
+          "arm_b": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 36,
+            "n_seeds": 36,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.027777777777777776,
+            "mean_b_paired": 0.0,
+            "delta": -0.027777777777777776,
+            "ci_lo": -0.08333333333333333,
+            "ci_hi": 0.0,
+            "n_seeds": 36,
+            "n_pairs": 36,
+            "n01": 0,
+            "n10": 1,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "-2.8% [-8.3, +0.0]"
+          }
+        },
+        "true_victory_conditional": {
+          "arm_a": {
+            "mean": 0.14285714285714285,
+            "ci_lo": 0.0,
+            "ci_hi": 0.42857142857142855,
+            "wins": 1,
+            "n_games": 7,
+            "n_seeds": 7,
+            "formatted": "14.3% [0.0, 42.9]"
+          },
+          "arm_b": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 7,
+            "n_seeds": 7,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.0,
+            "mean_b_paired": 0.0,
+            "delta": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "n_seeds": 1,
+            "n_pairs": 1,
+            "n01": 0,
+            "n10": 0,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+0.0% [+0.0, +0.0]"
+          }
+        },
+        "vts": {
+          "arm_a": {
+            "mean": 0.1111111111111111,
+            "ci_lo": 0.027777777777777776,
+            "ci_hi": 0.2222222222222222,
+            "wins": 4,
+            "n_games": 36,
+            "n_seeds": 36,
+            "formatted": "11.1% [2.8, 22.2]"
+          },
+          "arm_b": {
+            "mean": 0.08333333333333333,
+            "ci_lo": 0.0,
+            "ci_hi": 0.19444444444444445,
+            "wins": 3,
+            "n_games": 36,
+            "n_seeds": 36,
+            "formatted": "8.3% [0.0, 19.4]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.1111111111111111,
+            "mean_b_paired": 0.08333333333333333,
+            "delta": -0.027777777777777776,
+            "ci_lo": -0.1388888888888889,
+            "ci_hi": 0.08333333333333334,
+            "n_seeds": 36,
+            "n_pairs": 36,
+            "n01": 2,
+            "n10": 3,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "-2.8% [-13.9, +8.3]"
+          }
+        },
+        "score": {
+          "arm_a": {
+            "mean": 0.1388888888888889,
+            "ci_lo": 0.027777777777777776,
+            "ci_hi": 0.25,
+            "wins": 5,
+            "n_games": 36,
+            "n_seeds": 36,
+            "formatted": "13.9% [2.8, 25.0]"
+          },
+          "arm_b": {
+            "mean": 0.19444444444444445,
+            "ci_lo": 0.08333333333333333,
+            "ci_hi": 0.3333333333333333,
+            "wins": 7,
+            "n_games": 36,
+            "n_seeds": 36,
+            "formatted": "19.4% [8.3, 33.3]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.1388888888888889,
+            "mean_b_paired": 0.19444444444444445,
+            "delta": 0.05555555555555555,
+            "ci_lo": -0.08333333333333337,
+            "ci_hi": 0.19444444444444448,
+            "n_seeds": 36,
+            "n_pairs": 36,
+            "n01": 5,
+            "n10": 3,
+            "mcnemar_p": 0.7265625,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+5.6% [-8.3, +19.4]"
+          }
+        }
+      },
+      "victory_breakdown_a": {
+        "Cultural": 1,
+        "Diplomatic": 5,
+        "Domination": 1,
+        "ExternalCutoff": 29
+      },
+      "victory_breakdown_b": {
+        "Diplomatic": 6,
+        "Domination": 1,
+        "ExternalCutoff": 29
+      },
+      "diagnostics": {
+        "mean_end_turn_a": 416.22,
+        "mean_end_turn_b": 416.81,
+        "mean_wall_sec_a": 243.43,
+        "mean_wall_sec_b": 246.22,
+        "c100_a": 2.31,
+        "c100_b": 2.33,
+        "w100_a": 0.89,
+        "w100_b": 0.94,
+        "p100_a": 20.08,
+        "p100_b": 19.5,
+        "won_a": 6.78,
+        "won_b": 7.36,
+        "caps_a": 0.17,
+        "caps_b": 0.08,
+        "lost_a": 1.86,
+        "lost_b": 1.75
+      },
+      "meta": {
+        "name": "Solo1v5_T420_King100",
+        "tier": "primary",
+        "mode": "solo1v5",
+        "max_turns": 420,
+        "seeds_per_map": 12,
+        "opp_handicap": "HANDICAP_KING",
+        "handicap_pct": 100,
+        "games_per_arm": 36,
+        "expected_total_games": 72,
+        "clusters_per_arm": 36
+      }
+    },
+    "Solo1v5_T420_Emp100": {
+      "accounting": {
+        "scheduled_per_arm": 36,
+        "scheduled_total": 72,
+        "counted_a": 36,
+        "counted_b": 36,
+        "counted_total": 72,
+        "exact_match": true,
+        "status_a": {
+          "engine_victory": 6,
+          "time_victory": 0,
+          "external_cutoff": 30,
+          "missing": 0
+        },
+        "status_b": {
+          "engine_victory": 6,
+          "time_victory": 0,
+          "external_cutoff": 30,
+          "missing": 0
+        },
+        "status_total": {
+          "engine_victory": 12,
+          "time_victory": 0,
+          "external_cutoff": 60,
+          "missing": 0
+        }
+      },
+      "metrics": {
+        "true_victory": {
+          "arm_a": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 36,
+            "n_seeds": 36,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "arm_b": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 36,
+            "n_seeds": 36,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.0,
+            "mean_b_paired": 0.0,
+            "delta": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "n_seeds": 36,
+            "n_pairs": 36,
+            "n01": 0,
+            "n10": 0,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+0.0% [+0.0, +0.0]"
+          }
+        },
+        "true_victory_conditional": {
+          "arm_a": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 6,
+            "n_seeds": 6,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "arm_b": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 6,
+            "n_seeds": 6,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.0,
+            "mean_b_paired": 0.0,
+            "delta": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "n_seeds": 1,
+            "n_pairs": 1,
+            "n01": 0,
+            "n10": 0,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+0.0% [+0.0, +0.0]"
+          }
+        },
+        "vts": {
+          "arm_a": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 36,
+            "n_seeds": 36,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "arm_b": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 36,
+            "n_seeds": 36,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.0,
+            "mean_b_paired": 0.0,
+            "delta": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "n_seeds": 36,
+            "n_pairs": 36,
+            "n01": 0,
+            "n10": 0,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+0.0% [+0.0, +0.0]"
+          }
+        },
+        "score": {
+          "arm_a": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 36,
+            "n_seeds": 36,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "arm_b": {
+            "mean": 0.027777777777777776,
+            "ci_lo": 0.0,
+            "ci_hi": 0.08333333333333333,
+            "wins": 1,
+            "n_games": 36,
+            "n_seeds": 36,
+            "formatted": "2.8% [0.0, 8.3]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.0,
+            "mean_b_paired": 0.027777777777777776,
+            "delta": 0.027777777777777776,
+            "ci_lo": 0.0,
+            "ci_hi": 0.08333333333333333,
+            "n_seeds": 36,
+            "n_pairs": 36,
+            "n01": 1,
+            "n10": 0,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+2.8% [+0.0, +8.3]"
+          }
+        }
+      },
+      "victory_breakdown_a": {
+        "Cultural": 1,
+        "Diplomatic": 3,
+        "ExternalCutoff": 30,
+        "Space Race": 2
+      },
+      "victory_breakdown_b": {
+        "Diplomatic": 4,
+        "Domination": 1,
+        "ExternalCutoff": 30,
+        "Space Race": 1
+      },
+      "diagnostics": {
+        "mean_end_turn_a": 415.22,
+        "mean_end_turn_b": 415.61,
+        "mean_wall_sec_a": 281.96,
+        "mean_wall_sec_b": 280.33,
+        "c100_a": 2.47,
+        "c100_b": 2.42,
+        "w100_a": 0.97,
+        "w100_b": 1.0,
+        "p100_a": 20.0,
+        "p100_b": 20.33,
+        "won_a": 4.47,
+        "won_b": 4.44,
+        "caps_a": 0.08,
+        "caps_b": 0.28,
+        "lost_a": 2.08,
+        "lost_b": 2.47
+      },
+      "meta": {
+        "name": "Solo1v5_T420_Emp100",
+        "tier": "primary",
+        "mode": "solo1v5",
+        "max_turns": 420,
+        "seeds_per_map": 12,
+        "opp_handicap": "HANDICAP_EMPEROR",
+        "handicap_pct": 100,
+        "games_per_arm": 36,
+        "expected_total_games": 72,
+        "clusters_per_arm": 36
+      }
+    },
+    "Mirror3v3_T420_Fair": {
+      "accounting": {
+        "scheduled_per_arm": 36,
+        "scheduled_total": 72,
+        "counted_a": 36,
+        "counted_b": 36,
+        "counted_total": 72,
+        "exact_match": true,
+        "status_a": {
+          "engine_victory": 0,
+          "time_victory": 0,
+          "external_cutoff": 36,
+          "missing": 0
+        },
+        "status_b": {
+          "engine_victory": 2,
+          "time_victory": 0,
+          "external_cutoff": 34,
+          "missing": 0
+        },
+        "status_total": {
+          "engine_victory": 2,
+          "time_victory": 0,
+          "external_cutoff": 70,
+          "missing": 0
+        }
+      },
+      "metrics": {
+        "true_victory": {
+          "arm_a": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "arm_b": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.0,
+            "mean_b_paired": 0.0,
+            "delta": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "n_seeds": 18,
+            "n_pairs": 36,
+            "n01": 0,
+            "n10": 0,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+0.0% [+0.0, +0.0]"
+          }
+        },
+        "true_victory_conditional": {
+          "arm_a": {
+            "mean": null,
+            "ci_lo": null,
+            "ci_hi": null,
+            "wins": 0,
+            "n_games": 0,
+            "n_seeds": 0,
+            "formatted": "n/a"
+          },
+          "arm_b": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 2,
+            "n_seeds": 2,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": null,
+            "mean_b_paired": null,
+            "delta": null,
+            "ci_lo": null,
+            "ci_hi": null,
+            "n_seeds": 0,
+            "n_pairs": 0,
+            "n01": 0,
+            "n10": 0,
+            "mcnemar_p": null,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "n/a"
+          }
+        },
+        "vts": {
+          "arm_a": {
+            "mean": 0.9166666666666666,
+            "ci_lo": 0.8333333333333334,
+            "ci_hi": 1.0,
+            "wins": 33,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "91.7% [83.3, 100.0]"
+          },
+          "arm_b": {
+            "mean": 0.8888888888888888,
+            "ci_lo": 0.7777777777777778,
+            "ci_hi": 0.9722222222222222,
+            "wins": 32,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "88.9% [77.8, 97.2]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.9166666666666666,
+            "mean_b_paired": 0.8888888888888888,
+            "delta": -0.02777777777777779,
+            "ci_lo": -0.16666666666666663,
+            "ci_hi": 0.11111111111111105,
+            "n_seeds": 18,
+            "n_pairs": 36,
+            "n01": 3,
+            "n10": 4,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "-2.8% [-16.7, +11.1]"
+          }
+        },
+        "score": {
+          "arm_a": {
+            "mean": 0.9166666666666666,
+            "ci_lo": 0.8333333333333334,
+            "ci_hi": 1.0,
+            "wins": 33,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "91.7% [83.3, 100.0]"
+          },
+          "arm_b": {
+            "mean": 0.8888888888888888,
+            "ci_lo": 0.7777777777777778,
+            "ci_hi": 0.9722222222222222,
+            "wins": 32,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "88.9% [77.8, 97.2]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.9166666666666666,
+            "mean_b_paired": 0.8888888888888888,
+            "delta": -0.02777777777777779,
+            "ci_lo": -0.13888888888888884,
+            "ci_hi": 0.08333333333333337,
+            "n_seeds": 18,
+            "n_pairs": 36,
+            "n01": 2,
+            "n10": 3,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "-2.8% [-13.9, +8.3]"
+          }
+        }
+      },
+      "victory_breakdown_a": {
+        "ExternalCutoff": 36
+      },
+      "victory_breakdown_b": {
+        "Diplomatic": 2,
+        "ExternalCutoff": 34
+      },
+      "diagnostics": {
+        "mean_end_turn_a": 420.0,
+        "mean_end_turn_b": 419.83,
+        "mean_wall_sec_a": 183.92,
+        "mean_wall_sec_b": 195.77,
+        "c100_a": 2.33,
+        "c100_b": 2.4,
+        "w100_a": 1.11,
+        "w100_b": 1.18,
+        "p100_a": 20.86,
+        "p100_b": 22.09,
+        "won_a": 9.59,
+        "won_b": 9.92,
+        "caps_a": 2.69,
+        "caps_b": 2.58,
+        "lost_a": 0.64,
+        "lost_b": 0.86
+      },
+      "meta": {
+        "name": "Mirror3v3_T420_Fair",
+        "tier": "secondary",
+        "mode": "mirror",
+        "max_turns": 420,
+        "seeds_per_map": 6,
+        "opp_handicap": null,
+        "handicap_pct": null,
+        "games_per_arm": 36,
+        "expected_total_games": 72,
+        "clusters_per_arm": 18
+      }
+    },
+    "Mirror3v3_T420_King100": {
+      "accounting": {
+        "scheduled_per_arm": 36,
+        "scheduled_total": 72,
+        "counted_a": 36,
+        "counted_b": 36,
+        "counted_total": 72,
+        "exact_match": true,
+        "status_a": {
+          "engine_victory": 2,
+          "time_victory": 0,
+          "external_cutoff": 34,
+          "missing": 0
+        },
+        "status_b": {
+          "engine_victory": 2,
+          "time_victory": 0,
+          "external_cutoff": 34,
+          "missing": 0
+        },
+        "status_total": {
+          "engine_victory": 4,
+          "time_victory": 0,
+          "external_cutoff": 68,
+          "missing": 0
+        }
+      },
+      "metrics": {
+        "true_victory": {
+          "arm_a": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "arm_b": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.0,
+            "mean_b_paired": 0.0,
+            "delta": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "n_seeds": 18,
+            "n_pairs": 36,
+            "n01": 0,
+            "n10": 0,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+0.0% [+0.0, +0.0]"
+          }
+        },
+        "true_victory_conditional": {
+          "arm_a": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 2,
+            "n_seeds": 2,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "arm_b": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 2,
+            "n_seeds": 2,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": null,
+            "mean_b_paired": null,
+            "delta": null,
+            "ci_lo": null,
+            "ci_hi": null,
+            "n_seeds": 0,
+            "n_pairs": 0,
+            "n01": 0,
+            "n10": 0,
+            "mcnemar_p": null,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "n/a"
+          }
+        },
+        "vts": {
+          "arm_a": {
+            "mean": 0.3333333333333333,
+            "ci_lo": 0.19444444444444445,
+            "ci_hi": 0.4722222222222222,
+            "wins": 12,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "33.3% [19.4, 47.2]"
+          },
+          "arm_b": {
+            "mean": 0.16666666666666666,
+            "ci_lo": 0.05555555555555555,
+            "ci_hi": 0.2777777777777778,
+            "wins": 6,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "16.7% [5.6, 27.8]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.3333333333333333,
+            "mean_b_paired": 0.16666666666666666,
+            "delta": -0.16666666666666666,
+            "ci_lo": -0.33333333333333337,
+            "ci_hi": 0.0,
+            "n_seeds": 18,
+            "n_pairs": 36,
+            "n01": 2,
+            "n10": 8,
+            "mcnemar_p": 0.109375,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "-16.7% [-33.3, +0.0]"
+          }
+        },
+        "score": {
+          "arm_a": {
+            "mean": 0.3611111111111111,
+            "ci_lo": 0.2222222222222222,
+            "ci_hi": 0.5,
+            "wins": 13,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "36.1% [22.2, 50.0]"
+          },
+          "arm_b": {
+            "mean": 0.25,
+            "ci_lo": 0.1111111111111111,
+            "ci_hi": 0.4166666666666667,
+            "wins": 9,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "25.0% [11.1, 41.7]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.3611111111111111,
+            "mean_b_paired": 0.25,
+            "delta": -0.1111111111111111,
+            "ci_lo": -0.3333333333333333,
+            "ci_hi": 0.11180555555554547,
+            "n_seeds": 18,
+            "n_pairs": 36,
+            "n01": 4,
+            "n10": 8,
+            "mcnemar_p": 0.3876953125,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "-11.1% [-33.3, +11.2]"
+          }
+        }
+      },
+      "victory_breakdown_a": {
+        "Diplomatic": 1,
+        "Domination": 1,
+        "ExternalCutoff": 34
+      },
+      "victory_breakdown_b": {
+        "Diplomatic": 2,
+        "ExternalCutoff": 34
+      },
+      "diagnostics": {
+        "mean_end_turn_a": 418.5,
+        "mean_end_turn_b": 418.5,
+        "mean_wall_sec_a": 228.3,
+        "mean_wall_sec_b": 228.54,
+        "c100_a": 2.49,
+        "c100_b": 2.51,
+        "w100_a": 1.01,
+        "w100_b": 1.08,
+        "p100_a": 19.53,
+        "p100_b": 20.71,
+        "won_a": 5.61,
+        "won_b": 6.08,
+        "caps_a": 1.03,
+        "caps_b": 0.42,
+        "lost_a": 4.97,
+        "lost_b": 5.03
+      },
+      "meta": {
+        "name": "Mirror3v3_T420_King100",
+        "tier": "secondary",
+        "mode": "mirror",
+        "max_turns": 420,
+        "seeds_per_map": 6,
+        "opp_handicap": "HANDICAP_KING",
+        "handicap_pct": 100,
+        "games_per_arm": 36,
+        "expected_total_games": 72,
+        "clusters_per_arm": 18
+      }
+    },
+    "Mirror3v3_T420_Emp100": {
+      "accounting": {
+        "scheduled_per_arm": 36,
+        "scheduled_total": 72,
+        "counted_a": 36,
+        "counted_b": 36,
+        "counted_total": 72,
+        "exact_match": true,
+        "status_a": {
+          "engine_victory": 6,
+          "time_victory": 0,
+          "external_cutoff": 30,
+          "missing": 0
+        },
+        "status_b": {
+          "engine_victory": 9,
+          "time_victory": 0,
+          "external_cutoff": 27,
+          "missing": 0
+        },
+        "status_total": {
+          "engine_victory": 15,
+          "time_victory": 0,
+          "external_cutoff": 57,
+          "missing": 0
+        }
+      },
+      "metrics": {
+        "true_victory": {
+          "arm_a": {
+            "mean": 0.027777777777777776,
+            "ci_lo": 0.0,
+            "ci_hi": 0.08333333333333333,
+            "wins": 1,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "2.8% [0.0, 8.3]"
+          },
+          "arm_b": {
+            "mean": 0.05555555555555555,
+            "ci_lo": 0.0,
+            "ci_hi": 0.1388888888888889,
+            "wins": 2,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "5.6% [0.0, 13.9]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.027777777777777776,
+            "mean_b_paired": 0.05555555555555555,
+            "delta": 0.027777777777777776,
+            "ci_lo": 0.0,
+            "ci_hi": 0.08333333333333334,
+            "n_seeds": 18,
+            "n_pairs": 36,
+            "n01": 1,
+            "n10": 0,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+2.8% [+0.0, +8.3]"
+          }
+        },
+        "true_victory_conditional": {
+          "arm_a": {
+            "mean": 0.16666666666666666,
+            "ci_lo": 0.0,
+            "ci_hi": 0.6,
+            "wins": 1,
+            "n_games": 6,
+            "n_seeds": 5,
+            "formatted": "16.7% [0.0, 60.0]"
+          },
+          "arm_b": {
+            "mean": 0.2222222222222222,
+            "ci_lo": 0.0,
+            "ci_hi": 0.5555555555555556,
+            "wins": 2,
+            "n_games": 9,
+            "n_seeds": 9,
+            "formatted": "22.2% [0.0, 55.6]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.3333333333333333,
+            "mean_b_paired": 0.3333333333333333,
+            "delta": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "n_seeds": 3,
+            "n_pairs": 3,
+            "n01": 0,
+            "n10": 0,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+0.0% [+0.0, +0.0]"
+          }
+        },
+        "vts": {
+          "arm_a": {
+            "mean": 0.08333333333333333,
+            "ci_lo": 0.0,
+            "ci_hi": 0.16666666666666666,
+            "wins": 3,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "8.3% [0.0, 16.7]"
+          },
+          "arm_b": {
+            "mean": 0.05555555555555555,
+            "ci_lo": 0.0,
+            "ci_hi": 0.1388888888888889,
+            "wins": 2,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "5.6% [0.0, 13.9]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.08333333333333333,
+            "mean_b_paired": 0.05555555555555555,
+            "delta": -0.027777777777777776,
+            "ci_lo": -0.11111111111111112,
+            "ci_hi": 0.05555555555555555,
+            "n_seeds": 18,
+            "n_pairs": 36,
+            "n01": 1,
+            "n10": 2,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "-2.8% [-11.1, +5.6]"
+          }
+        },
+        "score": {
+          "arm_a": {
+            "mean": 0.08333333333333333,
+            "ci_lo": 0.0,
+            "ci_hi": 0.16666666666666666,
+            "wins": 3,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "8.3% [0.0, 16.7]"
+          },
+          "arm_b": {
+            "mean": 0.027777777777777776,
+            "ci_lo": 0.0,
+            "ci_hi": 0.08333333333333333,
+            "wins": 1,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "2.8% [0.0, 8.3]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.08333333333333333,
+            "mean_b_paired": 0.027777777777777776,
+            "delta": -0.05555555555555555,
+            "ci_lo": -0.16666666666666666,
+            "ci_hi": 0.05555555555555555,
+            "n_seeds": 18,
+            "n_pairs": 36,
+            "n01": 1,
+            "n10": 3,
+            "mcnemar_p": 0.625,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "-5.6% [-16.7, +5.6]"
+          }
+        }
+      },
+      "victory_breakdown_a": {
+        "Diplomatic": 4,
+        "ExternalCutoff": 30,
+        "Space Race": 2
+      },
+      "victory_breakdown_b": {
+        "Diplomatic": 5,
+        "Domination": 3,
+        "ExternalCutoff": 27,
+        "Space Race": 1
+      },
+      "diagnostics": {
+        "mean_end_turn_a": 417.56,
+        "mean_end_turn_b": 412.14,
+        "mean_wall_sec_a": 252.16,
+        "mean_wall_sec_b": 248.08,
+        "c100_a": 2.54,
+        "c100_b": 2.54,
+        "w100_a": 1.01,
+        "w100_b": 1.04,
+        "p100_a": 19.18,
+        "p100_b": 18.96,
+        "won_a": 4.13,
+        "won_b": 4.27,
+        "caps_a": 0.25,
+        "caps_b": 0.42,
+        "lost_a": 6.14,
+        "lost_b": 6.83
+      },
+      "meta": {
+        "name": "Mirror3v3_T420_Emp100",
+        "tier": "secondary",
+        "mode": "mirror",
+        "max_turns": 420,
+        "seeds_per_map": 6,
+        "opp_handicap": "HANDICAP_EMPEROR",
+        "handicap_pct": 100,
+        "games_per_arm": 36,
+        "expected_total_games": 72,
+        "clusters_per_arm": 18
+      }
+    },
+    "Mirror3v3_T420_Deity100": {
+      "accounting": {
+        "scheduled_per_arm": 36,
+        "scheduled_total": 72,
+        "counted_a": 36,
+        "counted_b": 36,
+        "counted_total": 72,
+        "exact_match": true,
+        "status_a": {
+          "engine_victory": 36,
+          "time_victory": 0,
+          "external_cutoff": 0,
+          "missing": 0
+        },
+        "status_b": {
+          "engine_victory": 36,
+          "time_victory": 0,
+          "external_cutoff": 0,
+          "missing": 0
+        },
+        "status_total": {
+          "engine_victory": 72,
+          "time_victory": 0,
+          "external_cutoff": 0,
+          "missing": 0
+        }
+      },
+      "metrics": {
+        "true_victory": {
+          "arm_a": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "arm_b": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.0,
+            "mean_b_paired": 0.0,
+            "delta": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "n_seeds": 18,
+            "n_pairs": 36,
+            "n01": 0,
+            "n10": 0,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+0.0% [+0.0, +0.0]"
+          }
+        },
+        "true_victory_conditional": {
+          "arm_a": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "arm_b": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.0,
+            "mean_b_paired": 0.0,
+            "delta": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "n_seeds": 18,
+            "n_pairs": 36,
+            "n01": 0,
+            "n10": 0,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+0.0% [+0.0, +0.0]"
+          }
+        },
+        "vts": {
+          "arm_a": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "arm_b": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.0,
+            "mean_b_paired": 0.0,
+            "delta": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "n_seeds": 18,
+            "n_pairs": 36,
+            "n01": 0,
+            "n10": 0,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+0.0% [+0.0, +0.0]"
+          }
+        },
+        "score": {
+          "arm_a": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "arm_b": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.0,
+            "mean_b_paired": 0.0,
+            "delta": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "n_seeds": 18,
+            "n_pairs": 36,
+            "n01": 0,
+            "n10": 0,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+0.0% [+0.0, +0.0]"
+          }
+        }
+      },
+      "victory_breakdown_a": {
+        "Cultural": 1,
+        "Diplomatic": 7,
+        "Domination": 10,
+        "Space Race": 18
+      },
+      "victory_breakdown_b": {
+        "Cultural": 4,
+        "Diplomatic": 5,
+        "Domination": 11,
+        "Space Race": 16
+      },
+      "diagnostics": {
+        "mean_end_turn_a": 334.03,
+        "mean_end_turn_b": 326.47,
+        "mean_wall_sec_a": 418.84,
+        "mean_wall_sec_b": 425.05,
+        "c100_a": 2.15,
+        "c100_b": 2.11,
+        "w100_a": 0.87,
+        "w100_b": 0.85,
+        "p100_a": 15.44,
+        "p100_b": 15.8,
+        "won_a": 0.55,
+        "won_b": 0.28,
+        "caps_a": 0.33,
+        "caps_b": 0.42,
+        "lost_a": 7.81,
+        "lost_b": 7.67
+      },
+      "meta": {
+        "name": "Mirror3v3_T420_Deity100",
+        "tier": "secondary",
+        "mode": "mirror",
+        "max_turns": 420,
+        "seeds_per_map": 6,
+        "opp_handicap": "HANDICAP_DEITY",
+        "handicap_pct": 100,
+        "games_per_arm": 36,
+        "expected_total_games": 72,
+        "clusters_per_arm": 18
+      }
+    },
+    "Mirror3v3_T200_King100": {
+      "accounting": {
+        "scheduled_per_arm": 36,
+        "scheduled_total": 72,
+        "counted_a": 36,
+        "counted_b": 36,
+        "counted_total": 72,
+        "exact_match": true,
+        "status_a": {
+          "engine_victory": 0,
+          "time_victory": 0,
+          "external_cutoff": 36,
+          "missing": 0
+        },
+        "status_b": {
+          "engine_victory": 0,
+          "time_victory": 0,
+          "external_cutoff": 36,
+          "missing": 0
+        },
+        "status_total": {
+          "engine_victory": 0,
+          "time_victory": 0,
+          "external_cutoff": 72,
+          "missing": 0
+        }
+      },
+      "metrics": {
+        "true_victory": {
+          "arm_a": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "arm_b": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.0,
+            "mean_b_paired": 0.0,
+            "delta": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "n_seeds": 18,
+            "n_pairs": 36,
+            "n01": 0,
+            "n10": 0,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+0.0% [+0.0, +0.0]"
+          }
+        },
+        "true_victory_conditional": {
+          "arm_a": {
+            "mean": null,
+            "ci_lo": null,
+            "ci_hi": null,
+            "wins": 0,
+            "n_games": 0,
+            "n_seeds": 0,
+            "formatted": "n/a"
+          },
+          "arm_b": {
+            "mean": null,
+            "ci_lo": null,
+            "ci_hi": null,
+            "wins": 0,
+            "n_games": 0,
+            "n_seeds": 0,
+            "formatted": "n/a"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": null,
+            "mean_b_paired": null,
+            "delta": null,
+            "ci_lo": null,
+            "ci_hi": null,
+            "n_seeds": 0,
+            "n_pairs": 0,
+            "n01": 0,
+            "n10": 0,
+            "mcnemar_p": null,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "n/a"
+          }
+        },
+        "vts": {
+          "arm_a": {
+            "mean": 0.08333333333333333,
+            "ci_lo": 0.0,
+            "ci_hi": 0.16666666666666666,
+            "wins": 3,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "8.3% [0.0, 16.7]"
+          },
+          "arm_b": {
+            "mean": 0.05555555555555555,
+            "ci_lo": 0.0,
+            "ci_hi": 0.1388888888888889,
+            "wins": 2,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "5.6% [0.0, 13.9]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.08333333333333333,
+            "mean_b_paired": 0.05555555555555555,
+            "delta": -0.027777777777777776,
+            "ci_lo": -0.08333333333333334,
+            "ci_hi": 0.0,
+            "n_seeds": 18,
+            "n_pairs": 36,
+            "n01": 0,
+            "n10": 1,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "-2.8% [-8.3, +0.0]"
+          }
+        },
+        "score": {
+          "arm_a": {
+            "mean": 0.1111111111111111,
+            "ci_lo": 0.027777777777777776,
+            "ci_hi": 0.2222222222222222,
+            "wins": 4,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "11.1% [2.8, 22.2]"
+          },
+          "arm_b": {
+            "mean": 0.25,
+            "ci_lo": 0.1388888888888889,
+            "ci_hi": 0.3611111111111111,
+            "wins": 9,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "25.0% [13.9, 36.1]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.1111111111111111,
+            "mean_b_paired": 0.25,
+            "delta": 0.1388888888888889,
+            "ci_lo": 0.0,
+            "ci_hi": 0.2777777777777778,
+            "n_seeds": 18,
+            "n_pairs": 36,
+            "n01": 6,
+            "n10": 1,
+            "mcnemar_p": 0.125,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+13.9% [+0.0, +27.8]"
+          }
+        }
+      },
+      "victory_breakdown_a": {
+        "ExternalCutoff": 36
+      },
+      "victory_breakdown_b": {
+        "ExternalCutoff": 36
+      },
+      "diagnostics": {
+        "mean_end_turn_a": 200.0,
+        "mean_end_turn_b": 200.0,
+        "mean_wall_sec_a": 61.72,
+        "mean_wall_sec_b": 62.32,
+        "c100_a": 2.47,
+        "c100_b": 2.48,
+        "w100_a": 1.0,
+        "w100_b": 1.06,
+        "p100_a": 18.71,
+        "p100_b": 19.87,
+        "won_a": 2.94,
+        "won_b": 3.34,
+        "caps_a": 0.0,
+        "caps_b": 0.14,
+        "lost_a": 0.44,
+        "lost_b": 0.47
+      },
+      "meta": {
+        "name": "Mirror3v3_T200_King100",
+        "tier": "secondary",
+        "mode": "mirror",
+        "max_turns": 200,
+        "seeds_per_map": 6,
+        "opp_handicap": "HANDICAP_KING",
+        "handicap_pct": 100,
+        "games_per_arm": 36,
+        "expected_total_games": 72,
+        "clusters_per_arm": 18
+      }
+    },
+    "Mirror3v3_T200_Emp100": {
+      "accounting": {
+        "scheduled_per_arm": 36,
+        "scheduled_total": 72,
+        "counted_a": 36,
+        "counted_b": 36,
+        "counted_total": 72,
+        "exact_match": true,
+        "status_a": {
+          "engine_victory": 0,
+          "time_victory": 0,
+          "external_cutoff": 36,
+          "missing": 0
+        },
+        "status_b": {
+          "engine_victory": 0,
+          "time_victory": 0,
+          "external_cutoff": 36,
+          "missing": 0
+        },
+        "status_total": {
+          "engine_victory": 0,
+          "time_victory": 0,
+          "external_cutoff": 72,
+          "missing": 0
+        }
+      },
+      "metrics": {
+        "true_victory": {
+          "arm_a": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "arm_b": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.0,
+            "mean_b_paired": 0.0,
+            "delta": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "n_seeds": 18,
+            "n_pairs": 36,
+            "n01": 0,
+            "n10": 0,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+0.0% [+0.0, +0.0]"
+          }
+        },
+        "true_victory_conditional": {
+          "arm_a": {
+            "mean": null,
+            "ci_lo": null,
+            "ci_hi": null,
+            "wins": 0,
+            "n_games": 0,
+            "n_seeds": 0,
+            "formatted": "n/a"
+          },
+          "arm_b": {
+            "mean": null,
+            "ci_lo": null,
+            "ci_hi": null,
+            "wins": 0,
+            "n_games": 0,
+            "n_seeds": 0,
+            "formatted": "n/a"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": null,
+            "mean_b_paired": null,
+            "delta": null,
+            "ci_lo": null,
+            "ci_hi": null,
+            "n_seeds": 0,
+            "n_pairs": 0,
+            "n01": 0,
+            "n10": 0,
+            "mcnemar_p": null,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "n/a"
+          }
+        },
+        "vts": {
+          "arm_a": {
+            "mean": 0.027777777777777776,
+            "ci_lo": 0.0,
+            "ci_hi": 0.08333333333333333,
+            "wins": 1,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "2.8% [0.0, 8.3]"
+          },
+          "arm_b": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.027777777777777776,
+            "mean_b_paired": 0.0,
+            "delta": -0.027777777777777776,
+            "ci_lo": -0.08333333333333333,
+            "ci_hi": 0.0,
+            "n_seeds": 18,
+            "n_pairs": 36,
+            "n01": 0,
+            "n10": 1,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "-2.8% [-8.3, +0.0]"
+          }
+        },
+        "score": {
+          "arm_a": {
+            "mean": 0.08333333333333333,
+            "ci_lo": 0.0,
+            "ci_hi": 0.16666666666666666,
+            "wins": 3,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "8.3% [0.0, 16.7]"
+          },
+          "arm_b": {
+            "mean": 0.08333333333333333,
+            "ci_lo": 0.0,
+            "ci_hi": 0.16666666666666666,
+            "wins": 3,
+            "n_games": 36,
+            "n_seeds": 18,
+            "formatted": "8.3% [0.0, 16.7]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.08333333333333333,
+            "mean_b_paired": 0.08333333333333333,
+            "delta": 0.0,
+            "ci_lo": -0.08333333333333333,
+            "ci_hi": 0.08333333333333333,
+            "n_seeds": 18,
+            "n_pairs": 36,
+            "n01": 1,
+            "n10": 1,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+0.0% [-8.3, +8.3]"
+          }
+        }
+      },
+      "victory_breakdown_a": {
+        "ExternalCutoff": 36
+      },
+      "victory_breakdown_b": {
+        "ExternalCutoff": 36
+      },
+      "diagnostics": {
+        "mean_end_turn_a": 200.0,
+        "mean_end_turn_b": 200.0,
+        "mean_wall_sec_a": 70.66,
+        "mean_wall_sec_b": 70.86,
+        "c100_a": 2.64,
+        "c100_b": 2.62,
+        "w100_a": 1.01,
+        "w100_b": 1.04,
+        "p100_a": 19.69,
+        "p100_b": 19.79,
+        "won_a": 2.74,
+        "won_b": 2.99,
+        "caps_a": 0.03,
+        "caps_b": 0.06,
+        "lost_a": 1.17,
+        "lost_b": 0.86
+      },
+      "meta": {
+        "name": "Mirror3v3_T200_Emp100",
+        "tier": "secondary",
+        "mode": "mirror",
+        "max_turns": 200,
+        "seeds_per_map": 6,
+        "opp_handicap": "HANDICAP_EMPEROR",
+        "handicap_pct": 100,
+        "games_per_arm": 36,
+        "expected_total_games": 72,
+        "clusters_per_arm": 18
+      }
+    }
+  },
+  "pooled": {
+    "PRIMARY": {
+      "accounting": {
+        "scheduled_per_arm": 108,
+        "scheduled_total": 216,
+        "counted_a": 108,
+        "counted_b": 108,
+        "counted_total": 216,
+        "exact_match": true,
+        "status_a": {
+          "engine_victory": 13,
+          "time_victory": 0,
+          "external_cutoff": 95,
+          "missing": 0
+        },
+        "status_b": {
+          "engine_victory": 13,
+          "time_victory": 0,
+          "external_cutoff": 95,
+          "missing": 0
+        },
+        "status_total": {
+          "engine_victory": 26,
+          "time_victory": 0,
+          "external_cutoff": 190,
+          "missing": 0
+        }
+      },
+      "metrics": {
+        "true_victory": {
+          "arm_a": {
+            "mean": 0.009259259259259259,
+            "ci_lo": 0.0,
+            "ci_hi": 0.027777777777777776,
+            "wins": 1,
+            "n_games": 108,
+            "n_seeds": 108,
+            "formatted": "0.9% [0.0, 2.8]"
+          },
+          "arm_b": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 108,
+            "n_seeds": 108,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.009259259259259259,
+            "mean_b_paired": 0.0,
+            "delta": -0.009259259259259259,
+            "ci_lo": -0.027777777777777776,
+            "ci_hi": 0.0,
+            "n_seeds": 108,
+            "n_pairs": 108,
+            "n01": 0,
+            "n10": 1,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "-0.9% [-2.8, +0.0]"
+          }
+        },
+        "true_victory_conditional": {
+          "arm_a": {
+            "mean": 0.07692307692307693,
+            "ci_lo": 0.0,
+            "ci_hi": 0.23076923076923078,
+            "wins": 1,
+            "n_games": 13,
+            "n_seeds": 13,
+            "formatted": "7.7% [0.0, 23.1]"
+          },
+          "arm_b": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 13,
+            "n_seeds": 13,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.0,
+            "mean_b_paired": 0.0,
+            "delta": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "n_seeds": 2,
+            "n_pairs": 2,
+            "n01": 0,
+            "n10": 0,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+0.0% [+0.0, +0.0]"
+          }
+        },
+        "vts": {
+          "arm_a": {
+            "mean": 0.2962962962962963,
+            "ci_lo": 0.21296296296296297,
+            "ci_hi": 0.37986111111110776,
+            "wins": 32,
+            "n_games": 108,
+            "n_seeds": 108,
+            "formatted": "29.6% [21.3, 38.0]"
+          },
+          "arm_b": {
+            "mean": 0.25,
+            "ci_lo": 0.16666666666666666,
+            "ci_hi": 0.3333333333333333,
+            "wins": 27,
+            "n_games": 108,
+            "n_seeds": 108,
+            "formatted": "25.0% [16.7, 33.3]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.2962962962962963,
+            "mean_b_paired": 0.25,
+            "delta": -0.04629629629629628,
+            "ci_lo": -0.11111111111111113,
+            "ci_hi": 0.018518518518518517,
+            "n_seeds": 108,
+            "n_pairs": 108,
+            "n01": 4,
+            "n10": 9,
+            "mcnemar_p": 0.266845703125,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "-4.6% [-11.1, +1.9]"
+          }
+        },
+        "score": {
+          "arm_a": {
+            "mean": 0.32407407407407407,
+            "ci_lo": 0.23148148148148148,
+            "ci_hi": 0.4166666666666667,
+            "wins": 35,
+            "n_games": 108,
+            "n_seeds": 108,
+            "formatted": "32.4% [23.1, 41.7]"
+          },
+          "arm_b": {
+            "mean": 0.3148148148148148,
+            "ci_lo": 0.23148148148148148,
+            "ci_hi": 0.4074074074074074,
+            "wins": 34,
+            "n_games": 108,
+            "n_seeds": 108,
+            "formatted": "31.5% [23.1, 40.7]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.32407407407407407,
+            "mean_b_paired": 0.3148148148148148,
+            "delta": -0.009259259259259245,
+            "ci_lo": -0.08333333333333334,
+            "ci_hi": 0.06481481481481483,
+            "n_seeds": 108,
+            "n_pairs": 108,
+            "n01": 8,
+            "n10": 9,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "-0.9% [-8.3, +6.5]"
+          }
+        }
+      },
+      "victory_breakdown_a": {
+        "Cultural": 2,
+        "Diplomatic": 8,
+        "Domination": 1,
+        "ExternalCutoff": 95,
+        "Space Race": 2
+      },
+      "victory_breakdown_b": {
+        "Diplomatic": 10,
+        "Domination": 2,
+        "ExternalCutoff": 95,
+        "Space Race": 1
+      },
+      "diagnostics": {
+        "mean_end_turn_a": 417.15,
+        "mean_end_turn_b": 417.47,
+        "mean_wall_sec_a": 235.1,
+        "mean_wall_sec_b": 235.78,
+        "c100_a": 2.31,
+        "c100_b": 2.38,
+        "w100_a": 0.99,
+        "w100_b": 0.98,
+        "p100_a": 20.15,
+        "p100_b": 20.66,
+        "won_a": 9.74,
+        "won_b": 10.01,
+        "caps_a": 0.94,
+        "caps_b": 0.73,
+        "lost_a": 1.35,
+        "lost_b": 1.47
+      }
+    },
+    "SECONDARY": {
+      "accounting": {
+        "scheduled_per_arm": 216,
+        "scheduled_total": 432,
+        "counted_a": 216,
+        "counted_b": 216,
+        "counted_total": 432,
+        "exact_match": true,
+        "status_a": {
+          "engine_victory": 44,
+          "time_victory": 0,
+          "external_cutoff": 172,
+          "missing": 0
+        },
+        "status_b": {
+          "engine_victory": 49,
+          "time_victory": 0,
+          "external_cutoff": 167,
+          "missing": 0
+        },
+        "status_total": {
+          "engine_victory": 93,
+          "time_victory": 0,
+          "external_cutoff": 339,
+          "missing": 0
+        }
+      },
+      "metrics": {
+        "true_victory": {
+          "arm_a": {
+            "mean": 0.004629629629629629,
+            "ci_lo": 0.0,
+            "ci_hi": 0.013888888888888888,
+            "wins": 1,
+            "n_games": 216,
+            "n_seeds": 108,
+            "formatted": "0.5% [0.0, 1.4]"
+          },
+          "arm_b": {
+            "mean": 0.009259259259259259,
+            "ci_lo": 0.0,
+            "ci_hi": 0.023148148148148147,
+            "wins": 2,
+            "n_games": 216,
+            "n_seeds": 108,
+            "formatted": "0.9% [0.0, 2.3]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.004629629629629629,
+            "mean_b_paired": 0.009259259259259259,
+            "delta": 0.004629629629629629,
+            "ci_lo": 0.0,
+            "ci_hi": 0.013888888888888888,
+            "n_seeds": 108,
+            "n_pairs": 216,
+            "n01": 1,
+            "n10": 0,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+0.5% [+0.0, +1.4]"
+          }
+        },
+        "true_victory_conditional": {
+          "arm_a": {
+            "mean": 0.022727272727272728,
+            "ci_lo": 0.0,
+            "ci_hi": 0.075,
+            "wins": 1,
+            "n_games": 44,
+            "n_seeds": 25,
+            "formatted": "2.3% [0.0, 7.5]"
+          },
+          "arm_b": {
+            "mean": 0.04081632653061224,
+            "ci_lo": 0.0,
+            "ci_hi": 0.10869565217391304,
+            "wins": 2,
+            "n_games": 49,
+            "n_seeds": 31,
+            "formatted": "4.1% [0.0, 10.9]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.02564102564102564,
+            "mean_b_paired": 0.02564102564102564,
+            "delta": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "n_seeds": 21,
+            "n_pairs": 39,
+            "n01": 0,
+            "n10": 0,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+0.0% [+0.0, +0.0]"
+          }
+        },
+        "vts": {
+          "arm_a": {
+            "mean": 0.24074074074074073,
+            "ci_lo": 0.1712962962962963,
+            "ci_hi": 0.3101851851851852,
+            "wins": 52,
+            "n_games": 216,
+            "n_seeds": 108,
+            "formatted": "24.1% [17.1, 31.0]"
+          },
+          "arm_b": {
+            "mean": 0.19444444444444445,
+            "ci_lo": 0.12962962962962962,
+            "ci_hi": 0.2638888888888889,
+            "wins": 42,
+            "n_games": 216,
+            "n_seeds": 108,
+            "formatted": "19.4% [13.0, 26.4]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.24074074074074073,
+            "mean_b_paired": 0.19444444444444445,
+            "delta": -0.04629629629629628,
+            "ci_lo": -0.08796296296296297,
+            "ci_hi": -0.0046296296296296224,
+            "n_seeds": 108,
+            "n_pairs": 216,
+            "n01": 6,
+            "n10": 16,
+            "mcnemar_p": 0.052478790283203125,
+            "significant_ci": true,
+            "significant_mcnemar": false,
+            "formatted": "-4.6% [-8.8, -0.5]"
+          }
+        },
+        "score": {
+          "arm_a": {
+            "mean": 0.25925925925925924,
+            "ci_lo": 0.18981481481481483,
+            "ci_hi": 0.3333333333333333,
+            "wins": 56,
+            "n_games": 216,
+            "n_seeds": 108,
+            "formatted": "25.9% [19.0, 33.3]"
+          },
+          "arm_b": {
+            "mean": 0.25,
+            "ci_lo": 0.18055555555555555,
+            "ci_hi": 0.32407407407407407,
+            "wins": 54,
+            "n_games": 216,
+            "n_seeds": 108,
+            "formatted": "25.0% [18.1, 32.4]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.25925925925925924,
+            "mean_b_paired": 0.25,
+            "delta": -0.009259259259259245,
+            "ci_lo": -0.0601851851851852,
+            "ci_hi": 0.04629629629629628,
+            "n_seeds": 108,
+            "n_pairs": 216,
+            "n01": 14,
+            "n10": 16,
+            "mcnemar_p": 0.855535551905632,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "-0.9% [-6.0, +4.6]"
+          }
+        }
+      },
+      "victory_breakdown_a": {
+        "Cultural": 1,
+        "Diplomatic": 12,
+        "Domination": 11,
+        "ExternalCutoff": 172,
+        "Space Race": 20
+      },
+      "victory_breakdown_b": {
+        "Cultural": 4,
+        "Diplomatic": 14,
+        "Domination": 14,
+        "ExternalCutoff": 167,
+        "Space Race": 17
+      },
+      "diagnostics": {
+        "mean_end_turn_a": 331.68,
+        "mean_end_turn_b": 329.49,
+        "mean_wall_sec_a": 202.6,
+        "mean_wall_sec_b": 205.1,
+        "c100_a": 2.44,
+        "c100_b": 2.44,
+        "w100_a": 1.0,
+        "w100_b": 1.04,
+        "p100_a": 18.9,
+        "p100_b": 19.54,
+        "won_a": 4.26,
+        "won_b": 4.48,
+        "caps_a": 0.72,
+        "caps_b": 0.67,
+        "lost_a": 3.53,
+        "lost_b": 3.62
+      }
+    },
+    "SECONDARY_T420": {
+      "accounting": {
+        "scheduled_per_arm": 144,
+        "scheduled_total": 288,
+        "counted_a": 144,
+        "counted_b": 144,
+        "counted_total": 288,
+        "exact_match": true,
+        "status_a": {
+          "engine_victory": 44,
+          "time_victory": 0,
+          "external_cutoff": 100,
+          "missing": 0
+        },
+        "status_b": {
+          "engine_victory": 49,
+          "time_victory": 0,
+          "external_cutoff": 95,
+          "missing": 0
+        },
+        "status_total": {
+          "engine_victory": 93,
+          "time_victory": 0,
+          "external_cutoff": 195,
+          "missing": 0
+        }
+      },
+      "metrics": {
+        "true_victory": {
+          "arm_a": {
+            "mean": 0.006944444444444444,
+            "ci_lo": 0.0,
+            "ci_hi": 0.020833333333333332,
+            "wins": 1,
+            "n_games": 144,
+            "n_seeds": 72,
+            "formatted": "0.7% [0.0, 2.1]"
+          },
+          "arm_b": {
+            "mean": 0.013888888888888888,
+            "ci_lo": 0.0,
+            "ci_hi": 0.034722222222222224,
+            "wins": 2,
+            "n_games": 144,
+            "n_seeds": 72,
+            "formatted": "1.4% [0.0, 3.5]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.006944444444444444,
+            "mean_b_paired": 0.013888888888888888,
+            "delta": 0.006944444444444444,
+            "ci_lo": 0.0,
+            "ci_hi": 0.020833333333333336,
+            "n_seeds": 72,
+            "n_pairs": 144,
+            "n01": 1,
+            "n10": 0,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+0.7% [+0.0, +2.1]"
+          }
+        },
+        "true_victory_conditional": {
+          "arm_a": {
+            "mean": 0.022727272727272728,
+            "ci_lo": 0.0,
+            "ci_hi": 0.075,
+            "wins": 1,
+            "n_games": 44,
+            "n_seeds": 25,
+            "formatted": "2.3% [0.0, 7.5]"
+          },
+          "arm_b": {
+            "mean": 0.04081632653061224,
+            "ci_lo": 0.0,
+            "ci_hi": 0.10869565217391304,
+            "wins": 2,
+            "n_games": 49,
+            "n_seeds": 31,
+            "formatted": "4.1% [0.0, 10.9]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.02564102564102564,
+            "mean_b_paired": 0.02564102564102564,
+            "delta": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "n_seeds": 21,
+            "n_pairs": 39,
+            "n01": 0,
+            "n10": 0,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+0.0% [+0.0, +0.0]"
+          }
+        },
+        "vts": {
+          "arm_a": {
+            "mean": 0.3333333333333333,
+            "ci_lo": 0.24305555555555555,
+            "ci_hi": 0.4305555555555556,
+            "wins": 48,
+            "n_games": 144,
+            "n_seeds": 72,
+            "formatted": "33.3% [24.3, 43.1]"
+          },
+          "arm_b": {
+            "mean": 0.2777777777777778,
+            "ci_lo": 0.1875,
+            "ci_hi": 0.36822916666666416,
+            "wins": 40,
+            "n_games": 144,
+            "n_seeds": 72,
+            "formatted": "27.8% [18.8, 36.8]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.3333333333333333,
+            "mean_b_paired": 0.2777777777777778,
+            "delta": -0.055555555555555525,
+            "ci_lo": -0.11805555555555558,
+            "ci_hi": 0.00694444444444442,
+            "n_seeds": 72,
+            "n_pairs": 144,
+            "n01": 6,
+            "n10": 14,
+            "mcnemar_p": 0.11531829833984375,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "-5.6% [-11.8, +0.7]"
+          }
+        },
+        "score": {
+          "arm_a": {
+            "mean": 0.3402777777777778,
+            "ci_lo": 0.25,
+            "ci_hi": 0.4375,
+            "wins": 49,
+            "n_games": 144,
+            "n_seeds": 72,
+            "formatted": "34.0% [25.0, 43.8]"
+          },
+          "arm_b": {
+            "mean": 0.2916666666666667,
+            "ci_lo": 0.2013888888888889,
+            "ci_hi": 0.3888888888888889,
+            "wins": 42,
+            "n_games": 144,
+            "n_seeds": 72,
+            "formatted": "29.2% [20.1, 38.9]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.3402777777777778,
+            "mean_b_paired": 0.2916666666666667,
+            "delta": -0.048611111111111105,
+            "ci_lo": -0.11805555555555558,
+            "ci_hi": 0.020833333333333343,
+            "n_seeds": 72,
+            "n_pairs": 144,
+            "n01": 7,
+            "n10": 14,
+            "mcnemar_p": 0.18924713134765625,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "-4.9% [-11.8, +2.1]"
+          }
+        }
+      },
+      "victory_breakdown_a": {
+        "Cultural": 1,
+        "Diplomatic": 12,
+        "Domination": 11,
+        "ExternalCutoff": 100,
+        "Space Race": 20
+      },
+      "victory_breakdown_b": {
+        "Cultural": 4,
+        "Diplomatic": 14,
+        "Domination": 14,
+        "ExternalCutoff": 95,
+        "Space Race": 17
+      },
+      "diagnostics": {
+        "mean_end_turn_a": 397.52,
+        "mean_end_turn_b": 394.24,
+        "mean_wall_sec_a": 270.81,
+        "mean_wall_sec_b": 274.36,
+        "c100_a": 2.38,
+        "c100_b": 2.39,
+        "w100_a": 1.0,
+        "w100_b": 1.04,
+        "p100_a": 18.75,
+        "p100_b": 19.39,
+        "won_a": 4.97,
+        "won_b": 5.14,
+        "caps_a": 1.08,
+        "caps_b": 0.96,
+        "lost_a": 4.89,
+        "lost_b": 5.1
+      }
+    },
+    "SECONDARY_T200": {
+      "accounting": {
+        "scheduled_per_arm": 72,
+        "scheduled_total": 144,
+        "counted_a": 72,
+        "counted_b": 72,
+        "counted_total": 144,
+        "exact_match": true,
+        "status_a": {
+          "engine_victory": 0,
+          "time_victory": 0,
+          "external_cutoff": 72,
+          "missing": 0
+        },
+        "status_b": {
+          "engine_victory": 0,
+          "time_victory": 0,
+          "external_cutoff": 72,
+          "missing": 0
+        },
+        "status_total": {
+          "engine_victory": 0,
+          "time_victory": 0,
+          "external_cutoff": 144,
+          "missing": 0
+        }
+      },
+      "metrics": {
+        "true_victory": {
+          "arm_a": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 72,
+            "n_seeds": 36,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "arm_b": {
+            "mean": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "wins": 0,
+            "n_games": 72,
+            "n_seeds": 36,
+            "formatted": "0.0% [0.0, 0.0]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.0,
+            "mean_b_paired": 0.0,
+            "delta": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "n_seeds": 36,
+            "n_pairs": 72,
+            "n01": 0,
+            "n10": 0,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+0.0% [+0.0, +0.0]"
+          }
+        },
+        "true_victory_conditional": {
+          "arm_a": {
+            "mean": null,
+            "ci_lo": null,
+            "ci_hi": null,
+            "wins": 0,
+            "n_games": 0,
+            "n_seeds": 0,
+            "formatted": "n/a"
+          },
+          "arm_b": {
+            "mean": null,
+            "ci_lo": null,
+            "ci_hi": null,
+            "wins": 0,
+            "n_games": 0,
+            "n_seeds": 0,
+            "formatted": "n/a"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": null,
+            "mean_b_paired": null,
+            "delta": null,
+            "ci_lo": null,
+            "ci_hi": null,
+            "n_seeds": 0,
+            "n_pairs": 0,
+            "n01": 0,
+            "n10": 0,
+            "mcnemar_p": null,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "n/a"
+          }
+        },
+        "vts": {
+          "arm_a": {
+            "mean": 0.05555555555555555,
+            "ci_lo": 0.013888888888888888,
+            "ci_hi": 0.1111111111111111,
+            "wins": 4,
+            "n_games": 72,
+            "n_seeds": 36,
+            "formatted": "5.6% [1.4, 11.1]"
+          },
+          "arm_b": {
+            "mean": 0.027777777777777776,
+            "ci_lo": 0.0,
+            "ci_hi": 0.06944444444444445,
+            "wins": 2,
+            "n_games": 72,
+            "n_seeds": 36,
+            "formatted": "2.8% [0.0, 6.9]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.05555555555555555,
+            "mean_b_paired": 0.027777777777777776,
+            "delta": -0.027777777777777776,
+            "ci_lo": -0.06944444444444445,
+            "ci_hi": 0.0,
+            "n_seeds": 36,
+            "n_pairs": 72,
+            "n01": 0,
+            "n10": 2,
+            "mcnemar_p": 0.5,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "-2.8% [-6.9, +0.0]"
+          }
+        },
+        "score": {
+          "arm_a": {
+            "mean": 0.09722222222222222,
+            "ci_lo": 0.041666666666666664,
+            "ci_hi": 0.16666666666666666,
+            "wins": 7,
+            "n_games": 72,
+            "n_seeds": 36,
+            "formatted": "9.7% [4.2, 16.7]"
+          },
+          "arm_b": {
+            "mean": 0.16666666666666666,
+            "ci_lo": 0.09722222222222222,
+            "ci_hi": 0.25,
+            "wins": 12,
+            "n_games": 72,
+            "n_seeds": 36,
+            "formatted": "16.7% [9.7, 25.0]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.09722222222222222,
+            "mean_b_paired": 0.16666666666666666,
+            "delta": 0.06944444444444443,
+            "ci_lo": 0.0,
+            "ci_hi": 0.1527777777777778,
+            "n_seeds": 36,
+            "n_pairs": 72,
+            "n01": 7,
+            "n10": 2,
+            "mcnemar_p": 0.1796875,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+6.9% [+0.0, +15.3]"
+          }
+        }
+      },
+      "victory_breakdown_a": {
+        "ExternalCutoff": 72
+      },
+      "victory_breakdown_b": {
+        "ExternalCutoff": 72
+      },
+      "diagnostics": {
+        "mean_end_turn_a": 200.0,
+        "mean_end_turn_b": 200.0,
+        "mean_wall_sec_a": 66.19,
+        "mean_wall_sec_b": 66.59,
+        "c100_a": 2.56,
+        "c100_b": 2.55,
+        "w100_a": 1.0,
+        "w100_b": 1.05,
+        "p100_a": 19.2,
+        "p100_b": 19.83,
+        "won_a": 2.84,
+        "won_b": 3.17,
+        "caps_a": 0.01,
+        "caps_b": 0.1,
+        "lost_a": 0.81,
+        "lost_b": 0.67
+      }
+    },
+    "OVERALL": {
+      "accounting": {
+        "scheduled_per_arm": 324,
+        "scheduled_total": 648,
+        "counted_a": 324,
+        "counted_b": 324,
+        "counted_total": 648,
+        "exact_match": true,
+        "status_a": {
+          "engine_victory": 57,
+          "time_victory": 0,
+          "external_cutoff": 267,
+          "missing": 0
+        },
+        "status_b": {
+          "engine_victory": 62,
+          "time_victory": 0,
+          "external_cutoff": 262,
+          "missing": 0
+        },
+        "status_total": {
+          "engine_victory": 119,
+          "time_victory": 0,
+          "external_cutoff": 529,
+          "missing": 0
+        }
+      },
+      "metrics": {
+        "true_victory": {
+          "arm_a": {
+            "mean": 0.006172839506172839,
+            "ci_lo": 0.0,
+            "ci_hi": 0.015625,
+            "wins": 2,
+            "n_games": 324,
+            "n_seeds": 216,
+            "formatted": "0.6% [0.0, 1.6]"
+          },
+          "arm_b": {
+            "mean": 0.006172839506172839,
+            "ci_lo": 0.0,
+            "ci_hi": 0.01557754088785045,
+            "wins": 2,
+            "n_games": 324,
+            "n_seeds": 216,
+            "formatted": "0.6% [0.0, 1.6]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.006172839506172839,
+            "mean_b_paired": 0.006172839506172839,
+            "delta": 0.0,
+            "ci_lo": -0.009230769230769232,
+            "ci_hi": 0.00923076923076923,
+            "n_seeds": 216,
+            "n_pairs": 324,
+            "n01": 1,
+            "n10": 1,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+0.0% [-0.9, +0.9]"
+          }
+        },
+        "true_victory_conditional": {
+          "arm_a": {
+            "mean": 0.03508771929824561,
+            "ci_lo": 0.0,
+            "ci_hi": 0.09433962264150944,
+            "wins": 2,
+            "n_games": 57,
+            "n_seeds": 38,
+            "formatted": "3.5% [0.0, 9.4]"
+          },
+          "arm_b": {
+            "mean": 0.03225806451612903,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0847457627118644,
+            "wins": 2,
+            "n_games": 62,
+            "n_seeds": 44,
+            "formatted": "3.2% [0.0, 8.5]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.024390243902439025,
+            "mean_b_paired": 0.024390243902439025,
+            "delta": 0.0,
+            "ci_lo": 0.0,
+            "ci_hi": 0.0,
+            "n_seeds": 23,
+            "n_pairs": 41,
+            "n01": 0,
+            "n10": 0,
+            "mcnemar_p": 1.0,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "+0.0% [+0.0, +0.0]"
+          }
+        },
+        "vts": {
+          "arm_a": {
+            "mean": 0.25925925925925924,
+            "ci_lo": 0.2049670446559158,
+            "ci_hi": 0.3130706371325636,
+            "wins": 84,
+            "n_games": 324,
+            "n_seeds": 216,
+            "formatted": "25.9% [20.5, 31.3]"
+          },
+          "arm_b": {
+            "mean": 0.21296296296296297,
+            "ci_lo": 0.16240971684822508,
+            "ci_hi": 0.2674772036474164,
+            "wins": 69,
+            "n_games": 324,
+            "n_seeds": 216,
+            "formatted": "21.3% [16.2, 26.7]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.25925925925925924,
+            "mean_b_paired": 0.21296296296296297,
+            "delta": -0.04629629629629628,
+            "ci_lo": -0.0823170731707317,
+            "ci_hi": -0.009523809523809518,
+            "n_seeds": 216,
+            "n_pairs": 324,
+            "n01": 10,
+            "n10": 25,
+            "mcnemar_p": 0.01667384780012071,
+            "significant_ci": true,
+            "significant_mcnemar": true,
+            "formatted": "-4.6% [-8.2, -1.0]"
+          }
+        },
+        "score": {
+          "arm_a": {
+            "mean": 0.2808641975308642,
+            "ci_lo": 0.22570532915360503,
+            "ci_hi": 0.3353663227016886,
+            "wins": 91,
+            "n_games": 324,
+            "n_seeds": 216,
+            "formatted": "28.1% [22.6, 33.5]"
+          },
+          "arm_b": {
+            "mean": 0.2716049382716049,
+            "ci_lo": 0.21779141104294478,
+            "ci_hi": 0.3272360541608894,
+            "wins": 88,
+            "n_games": 324,
+            "n_seeds": 216,
+            "formatted": "27.2% [21.8, 32.7]"
+          },
+          "delta_b_minus_a": {
+            "mean_a_paired": 0.2808641975308642,
+            "mean_b_paired": 0.2716049382716049,
+            "delta": -0.0092592592592593,
+            "ci_lo": -0.05151906604034266,
+            "ci_hi": 0.03448546952938623,
+            "n_seeds": 216,
+            "n_pairs": 324,
+            "n01": 22,
+            "n10": 25,
+            "mcnemar_p": 0.7708669945730264,
+            "significant_ci": false,
+            "significant_mcnemar": false,
+            "formatted": "-0.9% [-5.2, +3.4]"
+          }
+        }
+      },
+      "victory_breakdown_a": {
+        "Cultural": 3,
+        "Diplomatic": 20,
+        "Domination": 12,
+        "ExternalCutoff": 267,
+        "Space Race": 22
+      },
+      "victory_breakdown_b": {
+        "Cultural": 4,
+        "Diplomatic": 24,
+        "Domination": 16,
+        "ExternalCutoff": 262,
+        "Space Race": 18
+      },
+      "diagnostics": {
+        "mean_end_turn_a": 360.17,
+        "mean_end_turn_b": 358.82,
+        "mean_wall_sec_a": 213.43,
+        "mean_wall_sec_b": 215.33,
+        "c100_a": 2.4,
+        "c100_b": 2.42,
+        "w100_a": 1.0,
+        "w100_b": 1.02,
+        "p100_a": 19.32,
+        "p100_b": 19.91,
+        "won_a": 6.09,
+        "won_b": 6.32,
+        "caps_a": 0.79,
+        "caps_b": 0.69,
+        "lost_a": 2.8,
+        "lost_b": 2.9
+      }
+    }
+  }
+}

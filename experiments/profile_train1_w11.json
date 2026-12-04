@@ -1,0 +1,3550 @@
+{
+  "timestamp_utc": "2026-12-04T19:33:28.425899+00:00",
+  "host": {
+    "node": "civ5-rl-train-1",
+    "system": "Linux",
+    "machine": "x86_64",
+    "vcpus": 128,
+    "physical_cores": 64,
+    "cpu_model": "AMD EPYC 7B13",
+    "python": "3.11.2",
+    "has_coev1_preparser": true,
+    "mimalloc": "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"
+  },
+  "config": {
+    "stages": [
+      "bands",
+      "perf",
+      "seats",
+      "concurrency"
+    ],
+    "binaries": [
+      {
+        "name": "w9d",
+        "path": "/home/guido/civ5-work/bin/civ5-headless-v3-pgo-avx2-w9d"
+      },
+      {
+        "name": "clean",
+        "path": "/home/guido/civ5-work/bin/civ5-headless-v3-pgo-avx2-clean"
+      },
+      {
+        "name": "w11",
+        "path": "/home/guido/civ5-work/bin/civ5-headless-v3-pgo-avx2-w11"
+      }
+    ],
+    "primary_binary": "/home/guido/civ5-work/bin/civ5-headless-v3-pgo-avx2-w11",
+    "weights_dir": "/home/guido/civ5-work/weights/milestones/m11_v3_e10c_king19_emp11_th3",
+    "weights": {
+      "major": "/home/guido/civ5-work/weights/milestones/m11_v3_e10c_king19_emp11_th3/policy_major_ema.cvnn",
+      "tact": "/home/guido/civ5-work/weights/milestones/m11_v3_e10c_king19_emp11_th3/policy_tactical_ema.cvnn",
+      "diplo": "/home/guido/civ5-work/weights/milestones/m11_v3_e10c_king19_emp11_th3/policy_diplo_ema.cvnn",
+      "civics": "/home/guido/civ5-work/weights/milestones/m11_v3_e10c_king19_emp11_th3/policy_civics_ema.cvnn",
+      "cs": "/home/guido/civ5-work/weights/milestones/m11_v3_e10c_king19_emp11_th3/policy_citystate_ema.cvnn",
+      "barb": "/home/guido/civ5-work/weights/milestones/m11_v3_e10c_king19_emp11_th3/policy_barbarian_ema.cvnn"
+    },
+    "db_path": "/dev/shm/equal.db",
+    "maps": [
+      "Pangaea.lua"
+    ],
+    "seed0": 970001,
+    "execution_note": "Stages 1-3 ran pinned 1-per-physical-core (cores 0..43, 0 SMT contention); Stage 4 ran sequentially on the idle 128-vCPU host."
+  },
+  "results": {
+    "bands": {
+      "baseline": "w9d",
+      "mode": "cumulative",
+      "bands": [
+        "T0-100",
+        "T100-200",
+        "T200-320",
+        "T320-420"
+      ],
+      "comparison_note": "clean has identical gameplay to w9d (except bugfixes), isolating pure compute speedup; w11 also changes heuristics, so free-running wall times reflect BOTH compute speed AND trajectory changes.",
+      "summary": {
+        "w9d": {
+          "binary": "/home/guido/civ5-work/bin/civ5-headless-v3-pgo-avx2-w9d",
+          "bands": {
+            "T0-100": {
+              "n": 2,
+              "mean_sec": 13.12,
+              "p50_sec": 13.12,
+              "mean_ms_per_turn": 131.2
+            },
+            "T100-200": {
+              "n": 2,
+              "mean_sec": 30.993,
+              "p50_sec": 30.993,
+              "mean_ms_per_turn": 309.94
+            },
+            "T200-320": {
+              "n": 2,
+              "mean_sec": 61.077,
+              "p50_sec": 61.077,
+              "mean_ms_per_turn": 508.97
+            },
+            "T320-420": {
+              "n": 2,
+              "mean_sec": 68.316,
+              "p50_sec": 68.316,
+              "mean_ms_per_turn": 683.16
+            }
+          },
+          "cumulative": {
+            "T100": {
+              "n": 2,
+              "mean_sec": 13.12,
+              "p50_sec": 13.12,
+              "mean_actual_turns": 100.0
+            },
+            "T200": {
+              "n": 2,
+              "mean_sec": 44.114,
+              "p50_sec": 44.114,
+              "mean_actual_turns": 200.0
+            },
+            "T320": {
+              "n": 2,
+              "mean_sec": 105.191,
+              "p50_sec": 105.191,
+              "mean_actual_turns": 320.0
+            },
+            "T420": {
+              "n": 2,
+              "mean_sec": 173.507,
+              "p50_sec": 173.507,
+              "mean_actual_turns": 420.0
+            }
+          }
+        },
+        "clean": {
+          "binary": "/home/guido/civ5-work/bin/civ5-headless-v3-pgo-avx2-clean",
+          "bands": {
+            "T0-100": {
+              "n": 2,
+              "mean_sec": 12.945,
+              "p50_sec": 12.945,
+              "mean_ms_per_turn": 129.45
+            },
+            "T100-200": {
+              "n": 2,
+              "mean_sec": 33.424,
+              "p50_sec": 33.424,
+              "mean_ms_per_turn": 334.24
+            },
+            "T200-320": {
+              "n": 2,
+              "mean_sec": 60.752,
+              "p50_sec": 60.752,
+              "mean_ms_per_turn": 506.26
+            },
+            "T320-420": {
+              "n": 2,
+              "mean_sec": 63.605,
+              "p50_sec": 63.605,
+              "mean_ms_per_turn": 636.06
+            }
+          },
+          "cumulative": {
+            "T100": {
+              "n": 2,
+              "mean_sec": 12.945,
+              "p50_sec": 12.945,
+              "mean_actual_turns": 100.0
+            },
+            "T200": {
+              "n": 2,
+              "mean_sec": 46.369,
+              "p50_sec": 46.369,
+              "mean_actual_turns": 200.0
+            },
+            "T320": {
+              "n": 2,
+              "mean_sec": 107.121,
+              "p50_sec": 107.121,
+              "mean_actual_turns": 320.0
+            },
+            "T420": {
+              "n": 2,
+              "mean_sec": 170.726,
+              "p50_sec": 170.726,
+              "mean_actual_turns": 420.0
+            }
+          }
+        },
+        "w11": {
+          "binary": "/home/guido/civ5-work/bin/civ5-headless-v3-pgo-avx2-w11",
+          "bands": {
+            "T0-100": {
+              "n": 2,
+              "mean_sec": 12.902,
+              "p50_sec": 12.902,
+              "mean_ms_per_turn": 129.02
+            },
+            "T100-200": {
+              "n": 2,
+              "mean_sec": 34.779,
+              "p50_sec": 34.779,
+              "mean_ms_per_turn": 347.78
+            },
+            "T200-320": {
+              "n": 2,
+              "mean_sec": 59.025,
+              "p50_sec": 59.025,
+              "mean_ms_per_turn": 491.88
+            },
+            "T320-420": {
+              "n": 2,
+              "mean_sec": 64.422,
+              "p50_sec": 64.422,
+              "mean_ms_per_turn": 644.22
+            }
+          },
+          "cumulative": {
+            "T100": {
+              "n": 2,
+              "mean_sec": 12.902,
+              "p50_sec": 12.902,
+              "mean_actual_turns": 100.0
+            },
+            "T200": {
+              "n": 2,
+              "mean_sec": 47.68,
+              "p50_sec": 47.68,
+              "mean_actual_turns": 200.0
+            },
+            "T320": {
+              "n": 2,
+              "mean_sec": 106.706,
+              "p50_sec": 106.706,
+              "mean_actual_turns": 320.0
+            },
+            "T420": {
+              "n": 2,
+              "mean_sec": 171.128,
+              "p50_sec": 171.128,
+              "mean_actual_turns": 420.0
+            }
+          }
+        }
+      },
+      "speedups_vs_baseline": {
+        "w9d": {
+          "T0-100": 1.0,
+          "T100-200": 1.0,
+          "T200-320": 1.0,
+          "T320-420": 1.0,
+          "TOTAL_T420": 1.0
+        },
+        "clean": {
+          "T0-100": 1.014,
+          "T100-200": 0.927,
+          "T200-320": 1.005,
+          "T320-420": 1.074,
+          "TOTAL_T420": 1.016
+        },
+        "w11": {
+          "T0-100": 1.017,
+          "T100-200": 0.891,
+          "T200-320": 1.035,
+          "T320-420": 1.06,
+          "TOTAL_T420": 1.014
+        }
+      },
+      "raw": {
+        "w9d": [
+          {
+            "idx": 1,
+            "seed": 970001,
+            "map": "Pangaea.lua",
+            "target_turns": 100,
+            "actual_turns": 100,
+            "true_victory": false,
+            "rc": 0,
+            "sim_sec": 13.0452,
+            "parse_sec": 0.0,
+            "total_sec": 13.0487,
+            "io_bytes": 82512,
+            "io_breakdown": {
+              "cvtraj": 0,
+              "ttraj": 0,
+              "dtraj": 0,
+              "ctraj": 0,
+              "etraj": 0,
+              "mtr1": 0,
+              "csv": 79318,
+              "other": 3194
+            },
+            "coev1_bytes": 0,
+            "parse_ok": false,
+            "parse_err": null,
+            "t_start": 32.462629732,
+            "t_end": 45.511282316
+          },
+          {
+            "idx": 1,
+            "seed": 970001,
+            "map": "Pangaea.lua",
+            "target_turns": 200,
+            "actual_turns": 200,
+            "true_victory": false,
+            "rc": 0,
+            "sim_sec": 44.0638,
+            "parse_sec": 0.0,
+            "total_sec": 44.0693,
+            "io_bytes": 212526,
+            "io_breakdown": {
+              "cvtraj": 0,
+              "ttraj": 0,
+              "dtraj": 0,
+              "ctraj": 0,
+              "etraj": 0,
+              "mtr1": 0,
+              "csv": 209321,
+              "other": 3205
+            },
+            "coev1_bytes": 0,
+            "parse_ok": false,
+            "parse_err": null,
+            "t_start": 32.462657692,
+            "t_end": 76.531932419
+          },
+          {
+            "idx": 1,
+            "seed": 970001,
+            "map": "Pangaea.lua",
+            "target_turns": 320,
+            "actual_turns": 320,
+            "true_victory": false,
+            "rc": 0,
+            "sim_sec": 105.0423,
+            "parse_sec": 0.0,
+            "total_sec": 105.0501,
+            "io_bytes": 508317,
+            "io_breakdown": {
+              "cvtraj": 0,
+              "ttraj": 0,
+              "dtraj": 0,
+              "ctraj": 0,
+              "etraj": 0,
+              "mtr1": 0,
+              "csv": 505102,
+              "other": 3215
+            },
+            "coev1_bytes": 0,
+            "parse_ok": false,
+            "parse_err": null,
+            "t_start": 32.462555762,
+            "t_end": 137.512632145
+          },
+          {
+            "idx": 1,
+            "seed": 970001,
+            "map": "Pangaea.lua",
+            "target_turns": 420,
+            "actual_turns": 420,
+            "true_victory": false,
+            "rc": 0,
+            "sim_sec": 172.8307,
+            "parse_sec": 0.0,
+            "total_sec": 172.8404,
+            "io_bytes": 686866,
+            "io_breakdown": {
+              "cvtraj": 0,
+              "ttraj": 0,
+              "dtraj": 0,
+              "ctraj": 0,
+              "etraj": 0,
+              "mtr1": 0,
+              "csv": 683646,
+              "other": 3220
+            },
+            "coev1_bytes": 0,
+            "parse_ok": false,
+            "parse_err": null,
+            "t_start": 32.462554722,
+            "t_end": 205.302944327
+          },
+          {
+            "record_type": "band_delta",
+            "binary": "w9d",
+            "map": "Pangaea.lua",
+            "seed": 970001,
+            "band": "T0-100",
+            "delta_sec": 13.0452,
+            "band_turns": 100,
+            "ms_per_turn": 130.45,
+            "ok": true
+          },
+          {
+            "record_type": "band_delta",
+            "binary": "w9d",
+            "map": "Pangaea.lua",
+            "seed": 970001,
+            "band": "T100-200",
+            "delta_sec": 31.0186,
+            "band_turns": 100,
+            "ms_per_turn": 310.19,
+            "ok": true
+          },
+          {
+            "record_type": "band_delta",
+            "binary": "w9d",
+            "map": "Pangaea.lua",
+            "seed": 970001,
+            "band": "T200-320",
+            "delta_sec": 60.9785,
+            "band_turns": 120,
+            "ms_per_turn": 508.15,
+            "ok": true
+          },
+          {
+            "record_type": "band_delta",
+            "binary": "w9d",
+            "map": "Pangaea.lua",
+            "seed": 970001,
+            "band": "T320-420",
+            "delta_sec": 67.7884,
+            "band_turns": 100,
+            "ms_per_turn": 677.88,
+            "ok": true
+          },
+          {
+            "idx": 1,
+            "seed": 970002,
+            "map": "Pangaea.lua",
+            "target_turns": 100,
+            "actual_turns": 100,
+            "true_victory": false,
+            "rc": 0,
+            "sim_sec": 13.1956,
+            "parse_sec": 0.0,
+            "total_sec": 13.1989,
+            "io_bytes": 83319,
+            "io_breakdown": {
+              "cvtraj": 0,
+              "ttraj": 0,
+              "dtraj": 0,
+              "ctraj": 0,
+              "etraj": 0,
+              "mtr1": 0,
+              "csv": 80125,
+              "other": 3194
+            },
+            "coev1_bytes": 0,
+            "parse_ok": false,
+            "parse_err": null,
+            "t_start": 32.462572722,
+            "t_end": 45.661447915
+          },
+          {
+            "idx": 1,
+            "seed": 970002,
+            "map": "Pangaea.lua",
+            "target_turns": 200,
+            "actual_turns": 200,
+            "true_victory": false,
+            "rc": 0,
+            "sim_sec": 44.164,
+            "parse_sec": 0.0,
+            "total_sec": 44.1693,
+            "io_bytes": 190366,
+            "io_breakdown": {
+              "cvtraj": 0,
+              "ttraj": 0,
+              "dtraj": 0,
+              "ctraj": 0,
+              "etraj": 0,
+              "mtr1": 0,
+              "csv": 187155,
+              "other": 3211
+            },
+            "coev1_bytes": 0,
+            "parse_ok": false,
+            "parse_err": null,
+            "t_start": 32.462676612,
+            "t_end": 76.631997956
+          },
+          {
+            "idx": 1,
+            "seed": 970002,
+            "map": "Pangaea.lua",
+            "target_turns": 320,
+            "actual_turns": 320,
+            "true_victory": false,
+            "rc": 0,
+            "sim_sec": 105.339,
+            "parse_sec": 0.0,
+            "total_sec": 105.3467,
+            "io_bytes": 437083,
+            "io_breakdown": {
+              "cvtraj": 0,
+              "ttraj": 0,
+              "dtraj": 0,
+              "ctraj": 0,
+              "etraj": 0,
+              "mtr1": 0,
+              "csv": 433867,
+              "other": 3216
+            },
+            "coev1_bytes": 0,
+            "parse_ok": false,
+            "parse_err": null,
+            "t_start": 32.462624612,
+            "t_end": 137.809370547
+          },
+          {
+            "idx": 1,
+            "seed": 970002,
+            "map": "Pangaea.lua",
+            "target_turns": 420,
+            "actual_turns": 420,
+            "true_victory": false,
+            "rc": 0,
+            "sim_sec": 174.1833,
+            "parse_sec": 0.0,
+            "total_sec": 174.1933,
+            "io_bytes": 649729,
+            "io_breakdown": {
+              "cvtraj": 0,
+              "ttraj": 0,
+              "dtraj": 0,
+              "ctraj": 0,
+              "etraj": 0,
+              "mtr1": 0,
+              "csv": 646506,
+              "other": 3223
+            },
+            "coev1_bytes": 0,
+            "parse_ok": false,
+            "parse_err": null,
+            "t_start": 32.462638532,
+            "t_end": 206.655941351
+          },
+          {
+            "record_type": "band_delta",
+            "binary": "w9d",
+            "map": "Pangaea.lua",
+            "seed": 970002,
+            "band": "T0-100",
+            "delta_sec": 13.1956,
+            "band_turns": 100,
+            "ms_per_turn": 131.96,
+            "ok": true
+          },
+          {
+            "record_type": "band_delta",
+            "binary": "w9d",
+            "map": "Pangaea.lua",
+            "seed": 970002,
+            "band": "T100-200",
+            "delta_sec": 30.9684,
+            "band_turns": 100,
+            "ms_per_turn": 309.68,
+            "ok": true
+          },
+          {
+            "record_type": "band_delta",
+            "binary": "w9d",
+            "map": "Pangaea.lua",
+            "seed": 970002,
+            "band": "T200-320",
+            "delta_sec": 61.175,
+            "band_turns": 120,
+            "ms_per_turn": 509.79,
+            "ok": true
+          },
+          {
+            "record_type": "band_delta",
+            "binary": "w9d",
+            "map": "Pangaea.lua",
+            "seed": 970002,
+            "band": "T320-420",
+            "delta_sec": 68.8443,
+            "band_turns": 100,
+            "ms_per_turn": 688.44,
+            "ok": true
+          }
+        ],
+        "clean": [
+          {
+            "idx": 1,
+            "seed": 970001,
+            "map": "Pangaea.lua",
+            "target_turns": 100,
+            "actual_turns": 100,
+            "true_victory": false,
+            "rc": 0,
+            "sim_sec": 12.8949,
+            "parse_sec": 0.0,
+            "total_sec": 12.8981,
+            "io_bytes": 82380,
+            "io_breakdown": {
+              "cvtraj": 0,
+              "ttraj": 0,
+              "dtraj": 0,
+              "ctraj": 0,
+              "etraj": 0,
+              "mtr1": 0,
+              "csv": 79184,
+              "other": 3196
+            },
+            "coev1_bytes": 0,
+            "parse_ok": false,
+            "parse_err": null,
+            "t_start": 32.462549122,
+            "t_end": 45.360636432
+          },
+          {
+            "idx": 1,
+            "seed": 970001,
+            "map": "Pangaea.lua",
+            "target_turns": 200,
+            "actual_turns": 200,
+            "true_victory": false,
+            "rc": 0,
+            "sim_sec": 50.628,
+            "parse_sec": 0.0,
+            "total_sec": 50.6333,
+            "io_bytes": 254552,
+            "io_breakdown": {
+              "cvtraj": 0,
+              "ttraj": 0,
+              "dtraj": 0,
+              "ctraj": 0,
+              "etraj": 0,
+              "mtr1": 0,
+              "csv": 251345,
+              "other": 3207
+            },
+            "coev1_bytes": 0,
+            "parse_ok": false,
+            "parse_err": null,
+            "t_start": 32.462515672,
+            "t_end": 83.095802892
+          },
+          {
+            "idx": 1,
+            "seed": 970001,
+            "map": "Pangaea.lua",
+            "target_turns": 320,
+            "actual_turns": 320,
+            "true_victory": false,
+            "rc": 0,
+            "sim_sec": 112.1056,
+            "parse_sec": 0.0,
+            "total_sec": 112.1135,
+            "io_bytes": 501888,
+            "io_breakdown": {
+              "cvtraj": 0,
+              "ttraj": 0,
+              "dtraj": 0,
+              "ctraj": 0,
+              "etraj": 0,
+              "mtr1": 0,
+              "csv": 498673,
+              "other": 3215
+            },
+            "coev1_bytes": 0,
+            "parse_ok": false,
+            "parse_err": null,
+            "t_start": 32.462809323,
+            "t_end": 144.576284407
+          },
+          {
+            "idx": 1,
+            "seed": 970001,
+            "map": "Pangaea.lua",
+            "target_turns": 420,
+            "actual_turns": 420,
+            "true_victory": false,
+            "rc": 0,
+            "sim_sec": 174.3336,
+            "parse_sec": 0.0,
+            "total_sec": 174.3436,
+            "io_bytes": 709655,
+            "io_breakdown": {
+              "cvtraj": 0,
+              "ttraj": 0,
+              "dtraj": 0,
+              "ctraj": 0,
+              "etraj": 0,
+              "mtr1": 0,
+              "csv": 706431,
+              "other": 3224
+            },
+            "coev1_bytes": 0,
+            "parse_ok": false,
+            "parse_err": null,
+            "t_start": 32.462547422,
+            "t_end": 206.806128821
+          },
+          {
+            "record_type": "band_delta",
+            "binary": "clean",
+            "map": "Pangaea.lua",
+            "seed": 970001,
+            "band": "T0-100",
+            "delta_sec": 12.8949,
+            "band_turns": 100,
+            "ms_per_turn": 128.95,
+            "ok": true
+          },
+          {
+            "record_type": "band_delta",
+            "binary": "clean",
+            "map": "Pangaea.lua",
+            "seed": 970001,
+            "band": "T100-200",
+            "delta_sec": 37.7331,
+            "band_turns": 100,
+            "ms_per_turn": 377.33,
+            "ok": true
+          },
+          {
+            "record_type": "band_delta",
+            "binary": "clean",
+            "map": "Pangaea.lua",
+            "seed": 970001,
+            "band": "T200-320",
+            "delta_sec": 61.4776,
+            "band_turns": 120,
+            "ms_per_turn": 512.31,
+            "ok": true
+          },
+          {
+            "record_type": "band_delta",
+            "binary": "clean",
+            "map": "Pangaea.lua",
+            "seed": 970001,
+            "band": "T320-420",
+            "delta_sec": 62.228,
+            "band_turns": 100,
+            "ms_per_turn": 622.28,
+            "ok": true
+          },
+          {
+            "idx": 1,
+            "seed": 970002,
+            "map": "Pangaea.lua",
+            "target_turns": 100,
+            "actual_turns": 100,
+            "true_victory": false,
+            "rc": 0,
+            "sim_sec": 12.9952,
+            "parse_sec": 0.0,
+            "total_sec": 12.9986,
+            "io_bytes": 88075,
+            "io_breakdown": {
+              "cvtraj": 0,
+              "ttraj": 0,
+              "dtraj": 0,
+              "ctraj": 0,
+              "etraj": 0,
+              "mtr1": 0,
+              "csv": 84884,
+              "other": 3191
+            },
+            "coev1_bytes": 0,
+            "parse_ok": false,
+            "parse_err": null,
+            "t_start": 32.462531921,
+            "t_end": 45.461087119
+          },
+          {
+            "idx": 1,
+            "seed": 970002,
+            "map": "Pangaea.lua",
+            "target_turns": 200,
+            "actual_turns": 200,
+            "true_victory": false,
+            "rc": 0,
+            "sim_sec": 42.1093,
+            "parse_sec": 0.0,
+            "total_sec": 42.1146,
+            "io_bytes": 213188,
+            "io_breakdown": {
+              "cvtraj": 0,
+              "ttraj": 0,
+              "dtraj": 0,
+              "ctraj": 0,
+              "etraj": 0,
+              "mtr1": 0,
+              "csv": 209976,
+              "other": 3212
+            },
+            "coev1_bytes": 0,
+            "parse_ok": false,
+            "parse_err": null,
+            "t_start": 32.462547832,
+            "t_end": 74.57716042
+          },
+          {
+            "idx": 1,
+            "seed": 970002,
+            "map": "Pangaea.lua",
+            "target_turns": 320,
+            "actual_turns": 320,
+            "true_victory": false,
+            "rc": 0,
+            "sim_sec": 102.1362,
+            "parse_sec": 0.0,
+            "total_sec": 102.144,
+            "io_bytes": 471453,
+            "io_breakdown": {
+              "cvtraj": 0,
+              "ttraj": 0,
+              "dtraj": 0,
+              "ctraj": 0,
+              "etraj": 0,
+              "mtr1": 0,
+              "csv": 468238,
+              "other": 3215
+            },
+            "coev1_bytes": 0,
+            "parse_ok": false,
+            "parse_err": null,
+            "t_start": 32.462546102,
+            "t_end": 134.606533346
+          },
+          {
+            "idx": 1,
+            "seed": 970002,
+            "map": "Pangaea.lua",
+            "target_turns": 420,
+            "actual_turns": 420,
+            "true_victory": false,
+            "rc": 0,
+            "sim_sec": 167.1189,
+            "parse_sec": 0.0,
+            "total_sec": 167.1291,
+            "io_bytes": 715396,
+            "io_breakdown": {
+              "cvtraj": 0,
+              "ttraj": 0,
+              "dtraj": 0,
+              "ctraj": 0,
+              "etraj": 0,
+              "mtr1": 0,
+              "csv": 712173,
+              "other": 3223
+            },
+            "coev1_bytes": 0,
+            "parse_ok": false,
+            "parse_err": null,
+            "t_start": 32.462606072,
+            "t_end": 199.591725281
+          },
+          {
+            "record_type": "band_delta",
+            "binary": "clean",
+            "map": "Pangaea.lua",
+            "seed": 970002,
+            "band": "T0-100",
+            "delta_sec": 12.9952,
+            "band_turns": 100,
+            "ms_per_turn": 129.95,
+            "ok": true
+          },
+          {
+            "record_type": "band_delta",
+            "binary": "clean",
+            "map": "Pangaea.lua",
+            "seed": 970002,
+            "band": "T100-200",
+            "delta_sec": 29.1141,
+            "band_turns": 100,
+            "ms_per_turn": 291.14,
+            "ok": true
+          },
+          {
+            "record_type": "band_delta",
+            "binary": "clean",
+            "map": "Pangaea.lua",
+            "seed": 970002,
+            "band": "T200-320",
+            "delta_sec": 60.0269,
+            "band_turns": 120,
+            "ms_per_turn": 500.22,
+            "ok": true
+          },
+          {
+            "record_type": "band_delta",
+            "binary": "clean",
+            "map": "Pangaea.lua",
+            "seed": 970002,
+            "band": "T320-420",
+            "delta_sec": 64.9827,
+            "band_turns": 100,
+            "ms_per_turn": 649.83,
+            "ok": true
+          }
+        ],
+        "w11": [
+          {
+            "idx": 1,
+            "seed": 970001,
+            "map": "Pangaea.lua",
+            "target_turns": 100,
+            "actual_turns": 100,
+            "true_victory": false,
+            "rc": 0,
+            "sim_sec": 12.651,
+            "parse_sec": 0.0,
+            "total_sec": 12.6541,
+            "io_bytes": 82380,
+            "io_breakdown": {
+              "cvtraj": 0,
+              "ttraj": 0,
+              "dtraj": 0,
+              "ctraj": 0,
+              "etraj": 0,
+              "mtr1": 0,
+              "csv": 79184,
+              "other": 3196
+            },
+            "coev1_bytes": 0,
+            "parse_ok": false,
+            "parse_err": null,
+            "t_start": 32.462771123,
+            "t_end": 45.116900393
+          },
+          {
+            "idx": 1,
+            "seed": 970001,
+            "map": "Pangaea.lua",
+            "target_turns": 200,
+            "actual_turns": 200,
+            "true_victory": false,
+            "rc": 0,
+            "sim_sec": 48.1812,
+            "parse_sec": 0.0,
+            "total_sec": 48.1864,
+            "io_bytes": 231465,
+            "io_breakdown": {
+              "cvtraj": 0,
+              "ttraj": 0,
+              "dtraj": 0,
+              "ctraj": 0,
+              "etraj": 0,
+              "mtr1": 0,
+              "csv": 228258,
+              "other": 3207
+            },
+            "coev1_bytes": 0,
+            "parse_ok": false,
+            "parse_err": null,
+            "t_start": 32.462706473,
+            "t_end": 80.649074057
+          },
+          {
+            "idx": 1,
+            "seed": 970001,
+            "map": "Pangaea.lua",
+            "target_turns": 320,
+            "actual_turns": 320,
+            "true_victory": false,
+            "rc": 0,
+            "sim_sec": 107.5074,
+            "parse_sec": 0.0,
+            "total_sec": 107.5152,
+            "io_bytes": 522787,
+            "io_breakdown": {
+              "cvtraj": 0,
+              "ttraj": 0,
+              "dtraj": 0,
+              "ctraj": 0,
+              "etraj": 0,
+              "mtr1": 0,
+              "csv": 519570,
+              "other": 3217
+            },
+            "coev1_bytes": 0,
+            "parse_ok": false,
+            "parse_err": null,
+            "t_start": 32.462808473,
+            "t_end": 139.978050221
+          },
+          {
+            "idx": 1,
+            "seed": 970001,
+            "map": "Pangaea.lua",
+            "target_turns": 420,
+            "actual_turns": 420,
+            "true_victory": false,
+            "rc": 0,
+            "sim_sec": 168.7738,
+            "parse_sec": 0.0,
+            "total_sec": 168.784,
+            "io_bytes": 758210,
+            "io_breakdown": {
+              "cvtraj": 0,
+              "ttraj": 0,
+              "dtraj": 0,
+              "ctraj": 0,
+              "etraj": 0,
+              "mtr1": 0,
+              "csv": 754987,
+              "other": 3223
+            },
+            "coev1_bytes": 0,
+            "parse_ok": false,
+            "parse_err": null,
+            "t_start": 32.462797663,
+            "t_end": 201.24683401
+          },
+          {
+            "record_type": "band_delta",
+            "binary": "w11",
+            "map": "Pangaea.lua",
+            "seed": 970001,
+            "band": "T0-100",
+            "delta_sec": 12.651,
+            "band_turns": 100,
+            "ms_per_turn": 126.51,
+            "ok": true
+          },
+          {
+            "record_type": "band_delta",
+            "binary": "w11",
+            "map": "Pangaea.lua",
+            "seed": 970001,
+            "band": "T100-200",
+            "delta_sec": 35.5302,
+            "band_turns": 100,
+            "ms_per_turn": 355.3,
+            "ok": true
+          },
+          {
+            "record_type": "band_delta",
+            "binary": "w11",
+            "map": "Pangaea.lua",
+            "seed": 970001,
+            "band": "T200-320",
+            "delta_sec": 59.3262,
+            "band_turns": 120,
+            "ms_per_turn": 494.39,
+            "ok": true
+          },
+          {
+            "record_type": "band_delta",
+            "binary": "w11",
+            "map": "Pangaea.lua",
+            "seed": 970001,
+            "band": "T320-420",
+            "delta_sec": 61.2664,
+            "band_turns": 100,
+            "ms_per_turn": 612.66,
+            "ok": true
+          },
+          {
+            "idx": 1,
+            "seed": 970002,
+            "map": "Pangaea.lua",
+            "target_turns": 100,
+            "actual_turns": 100,
+            "true_victory": false,
+            "rc": 0,
+            "sim_sec": 13.1522,
+            "parse_sec": 0.0,
+            "total_sec": 13.1555,
+            "io_bytes": 88092,
+            "io_breakdown": {
+              "cvtraj": 0,
+              "ttraj": 0,
+              "dtraj": 0,
+              "ctraj": 0,
+              "etraj": 0,
+              "mtr1": 0,
+              "csv": 84902,
+              "other": 3190
+            },
+            "coev1_bytes": 0,
+            "parse_ok": false,
+            "parse_err": null,
+            "t_start": 32.462811843,
+            "t_end": 45.6183022
+          },
+          {
+            "idx": 1,
+            "seed": 970002,
+            "map": "Pangaea.lua",
+            "target_turns": 200,
+            "actual_turns": 200,
+            "true_victory": false,
+            "rc": 0,
+            "sim_sec": 47.1795,
+            "parse_sec": 0.0,
+            "total_sec": 47.185,
+            "io_bytes": 206018,
+            "io_breakdown": {
+              "cvtraj": 0,
+              "ttraj": 0,
+              "dtraj": 0,
+              "ctraj": 0,
+              "etraj": 0,
+              "mtr1": 0,
+              "csv": 202807,
+              "other": 3211
+            },
+            "coev1_bytes": 0,
+            "parse_ok": false,
+            "parse_err": null,
+            "t_start": 32.462757923,
+            "t_end": 79.64777139
+          },
+          {
+            "idx": 1,
+            "seed": 970002,
+            "map": "Pangaea.lua",
+            "target_turns": 320,
+            "actual_turns": 320,
+            "true_victory": false,
+            "rc": 0,
+            "sim_sec": 105.904,
+            "parse_sec": 0.0,
+            "total_sec": 105.9117,
+            "io_bytes": 423126,
+            "io_breakdown": {
+              "cvtraj": 0,
+              "ttraj": 0,
+              "dtraj": 0,
+              "ctraj": 0,
+              "etraj": 0,
+              "mtr1": 0,
+              "csv": 419910,
+              "other": 3216
+            },
+            "coev1_bytes": 0,
+            "parse_ok": false,
+            "parse_err": null,
+            "t_start": 32.462812663,
+            "t_end": 138.374548709
+          },
+          {
+            "idx": 1,
+            "seed": 970002,
+            "map": "Pangaea.lua",
+            "target_turns": 420,
+            "actual_turns": 420,
+            "true_victory": false,
+            "rc": 0,
+            "sim_sec": 173.4822,
+            "parse_sec": 0.0,
+            "total_sec": 173.4921,
+            "io_bytes": 632730,
+            "io_breakdown": {
+              "cvtraj": 0,
+              "ttraj": 0,
+              "dtraj": 0,
+              "ctraj": 0,
+              "etraj": 0,
+              "mtr1": 0,
+              "csv": 629509,
+              "other": 3221
+            },
+            "coev1_bytes": 0,
+            "parse_ok": false,
+            "parse_err": null,
+            "t_start": 32.462805563,
+            "t_end": 205.954907471
+          },
+          {
+            "record_type": "band_delta",
+            "binary": "w11",
+            "map": "Pangaea.lua",
+            "seed": 970002,
+            "band": "T0-100",
+            "delta_sec": 13.1522,
+            "band_turns": 100,
+            "ms_per_turn": 131.52,
+            "ok": true
+          },
+          {
+            "record_type": "band_delta",
+            "binary": "w11",
+            "map": "Pangaea.lua",
+            "seed": 970002,
+            "band": "T100-200",
+            "delta_sec": 34.0273,
+            "band_turns": 100,
+            "ms_per_turn": 340.27,
+            "ok": true
+          },
+          {
+            "record_type": "band_delta",
+            "binary": "w11",
+            "map": "Pangaea.lua",
+            "seed": 970002,
+            "band": "T200-320",
+            "delta_sec": 58.7245,
+            "band_turns": 120,
+            "ms_per_turn": 489.37,
+            "ok": true
+          },
+          {
+            "record_type": "band_delta",
+            "binary": "w11",
+            "map": "Pangaea.lua",
+            "seed": 970002,
+            "band": "T320-420",
+            "delta_sec": 67.5782,
+            "band_turns": 100,
+            "ms_per_turn": 675.78,
+            "ok": true
+          }
+        ]
+      }
+    },
+    "perf": {
+      "binary": "/home/guido/civ5-work/bin/civ5-headless-v3-pgo-avx2-w11",
+      "note": "Recorded with perf -F 999 -g --call-graph fp (dwarf perf report exceeded 180s timeout on the 25MB unstripped C++ binary).",
+      "profiles": {
+        "T200": {
+          "turns": 200,
+          "actual_turns": 200,
+          "ok": true,
+          "wall_sec": 50.392,
+          "ms_per_turn": 251.96,
+          "call_graph": "fp",
+          "freq_hz": 999,
+          "samples": "48K",
+          "event_count": 49029028980,
+          "perf_data_path": null,
+          "buckets": {
+            "raw_reported_pct": 92.79,
+            "residual_tail_pct": 7.21,
+            "total_pct": 100.0,
+            "major_buckets": {
+              "Native VP Planning": {
+                "self_pct": 15.11,
+                "est_sec": 7.614,
+                "amdahl_ceiling": 1.178,
+                "amdahl_50pct_cut": 1.082
+              },
+              "Game-Rule Execution": {
+                "self_pct": 43.43,
+                "est_sec": 21.885,
+                "amdahl_ceiling": 1.768,
+                "amdahl_50pct_cut": 1.277
+              },
+              "Neural Inference": {
+                "self_pct": 2.12,
+                "est_sec": 1.068,
+                "amdahl_ceiling": 1.022,
+                "amdahl_50pct_cut": 1.011
+              },
+              "SQLite / Lua / Trajectory I/O": {
+                "self_pct": 0.57,
+                "est_sec": 0.287,
+                "amdahl_ceiling": 1.006,
+                "amdahl_50pct_cut": 1.003
+              },
+              "other_runtime": {
+                "self_pct": 38.77,
+                "est_sec": 19.537,
+                "amdahl_ceiling": 1.633,
+                "amdahl_50pct_cut": 1.24
+              }
+            },
+            "sub_buckets": [
+              {
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Unmatched Symbols",
+                "self_pct": 26.31,
+                "est_sec": 13.258,
+                "amdahl_ceiling": 1.357
+              },
+              {
+                "major_bucket": "Game-Rule Execution",
+                "sub_bucket": "CvUnit",
+                "self_pct": 18.09,
+                "est_sec": 9.116,
+                "amdahl_ceiling": 1.221
+              },
+              {
+                "major_bucket": "Game-Rule Execution",
+                "sub_bucket": "CvPlot",
+                "self_pct": 13.0,
+                "est_sec": 6.551,
+                "amdahl_ceiling": 1.149
+              },
+              {
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Sub-Cutoff Tail (<0.01%)",
+                "self_pct": 7.21,
+                "est_sec": 3.633,
+                "amdahl_ceiling": 1.078
+              },
+              {
+                "major_bucket": "Native VP Planning",
+                "sub_bucket": "CvAStar / FPathFinder",
+                "self_pct": 6.91,
+                "est_sec": 3.482,
+                "amdahl_ceiling": 1.074
+              },
+              {
+                "major_bucket": "Game-Rule Execution",
+                "sub_bucket": "CvPlayer",
+                "self_pct": 6.08,
+                "est_sec": 3.064,
+                "amdahl_ceiling": 1.065
+              },
+              {
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Allocator / libc / libm",
+                "self_pct": 4.12,
+                "est_sec": 2.076,
+                "amdahl_ceiling": 1.043
+              },
+              {
+                "major_bucket": "Native VP Planning",
+                "sub_bucket": "Other VP AI",
+                "self_pct": 3.24,
+                "est_sec": 1.633,
+                "amdahl_ceiling": 1.033
+              },
+              {
+                "major_bucket": "Native VP Planning",
+                "sub_bucket": "CvTacticalAI",
+                "self_pct": 2.9,
+                "est_sec": 1.461,
+                "amdahl_ceiling": 1.03
+              },
+              {
+                "major_bucket": "Game-Rule Execution",
+                "sub_bucket": "CvTeam",
+                "self_pct": 2.9,
+                "est_sec": 1.461,
+                "amdahl_ceiling": 1.03
+              },
+              {
+                "major_bucket": "Game-Rule Execution",
+                "sub_bucket": "CvCity",
+                "self_pct": 1.98,
+                "est_sec": 0.998,
+                "amdahl_ceiling": 1.02
+              },
+              {
+                "major_bucket": "Neural Inference",
+                "sub_bucket": "CivNN",
+                "self_pct": 1.96,
+                "est_sec": 0.988,
+                "amdahl_ceiling": 1.02
+              },
+              {
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Kernel / OS",
+                "self_pct": 1.13,
+                "est_sec": 0.569,
+                "amdahl_ceiling": 1.011
+              },
+              {
+                "major_bucket": "Game-Rule Execution",
+                "sub_bucket": "CvMap",
+                "self_pct": 0.72,
+                "est_sec": 0.363,
+                "amdahl_ceiling": 1.007
+              },
+              {
+                "major_bucket": "Game-Rule Execution",
+                "sub_bucket": "CvGame",
+                "self_pct": 0.64,
+                "est_sec": 0.323,
+                "amdahl_ceiling": 1.006
+              },
+              {
+                "major_bucket": "Native VP Planning",
+                "sub_bucket": "CvDiplomacyAI",
+                "self_pct": 0.51,
+                "est_sec": 0.257,
+                "amdahl_ceiling": 1.005
+              },
+              {
+                "major_bucket": "Native VP Planning",
+                "sub_bucket": "CvBuilderTaskingAI",
+                "self_pct": 0.45,
+                "est_sec": 0.227,
+                "amdahl_ceiling": 1.005
+              },
+              {
+                "major_bucket": "SQLite / Lua / Trajectory I/O",
+                "sub_bucket": "SQLite",
+                "self_pct": 0.39,
+                "est_sec": 0.197,
+                "amdahl_ceiling": 1.004
+              },
+              {
+                "major_bucket": "Native VP Planning",
+                "sub_bucket": "CvDangerPlots",
+                "self_pct": 0.35,
+                "est_sec": 0.176,
+                "amdahl_ceiling": 1.004
+              },
+              {
+                "major_bucket": "Native VP Planning",
+                "sub_bucket": "CvEconomicAI",
+                "self_pct": 0.2,
+                "est_sec": 0.101,
+                "amdahl_ceiling": 1.002
+              },
+              {
+                "major_bucket": "SQLite / Lua / Trajectory I/O",
+                "sub_bucket": "Lua",
+                "self_pct": 0.18,
+                "est_sec": 0.091,
+                "amdahl_ceiling": 1.002
+              },
+              {
+                "major_bucket": "Native VP Planning",
+                "sub_bucket": "CvTechAI",
+                "self_pct": 0.15,
+                "est_sec": 0.076,
+                "amdahl_ceiling": 1.002
+              },
+              {
+                "major_bucket": "Native VP Planning",
+                "sub_bucket": "CvMilitaryAI",
+                "self_pct": 0.14,
+                "est_sec": 0.071,
+                "amdahl_ceiling": 1.001
+              },
+              {
+                "major_bucket": "Native VP Planning",
+                "sub_bucket": "CvHomelandAI",
+                "self_pct": 0.08,
+                "est_sec": 0.04,
+                "amdahl_ceiling": 1.001
+              },
+              {
+                "major_bucket": "Neural Inference",
+                "sub_bucket": "CivCoEvMinor",
+                "self_pct": 0.07,
+                "est_sec": 0.035,
+                "amdahl_ceiling": 1.001
+              },
+              {
+                "major_bucket": "Native VP Planning",
+                "sub_bucket": "CvReligionAI",
+                "self_pct": 0.07,
+                "est_sec": 0.035,
+                "amdahl_ceiling": 1.001
+              },
+              {
+                "major_bucket": "Native VP Planning",
+                "sub_bucket": "CvCityStrategyAI",
+                "self_pct": 0.06,
+                "est_sec": 0.03,
+                "amdahl_ceiling": 1.001
+              },
+              {
+                "major_bucket": "Neural Inference",
+                "sub_bucket": "CivDiploNN",
+                "self_pct": 0.05,
+                "est_sec": 0.025,
+                "amdahl_ceiling": 1.001
+              },
+              {
+                "major_bucket": "Neural Inference",
+                "sub_bucket": "CivTacticalNN",
+                "self_pct": 0.04,
+                "est_sec": 0.02,
+                "amdahl_ceiling": 1.0
+              },
+              {
+                "major_bucket": "Native VP Planning",
+                "sub_bucket": "CvPolicyAI",
+                "self_pct": 0.04,
+                "est_sec": 0.02,
+                "amdahl_ceiling": 1.0
+              },
+              {
+                "major_bucket": "Game-Rule Execution",
+                "sub_bucket": "CvPlotManager",
+                "self_pct": 0.02,
+                "est_sec": 0.01,
+                "amdahl_ceiling": 1.0
+              },
+              {
+                "major_bucket": "Native VP Planning",
+                "sub_bucket": "CvWonderProductionAI",
+                "self_pct": 0.01,
+                "est_sec": 0.005,
+                "amdahl_ceiling": 1.0
+              }
+            ],
+            "top_unmatched_symbols": [
+              {
+                "self_pct": 2.38,
+                "children_pct": 2.38,
+                "dso": "civ5-headless-v3-pgo-avx2-w11",
+                "symbol": "PathValid",
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Unmatched Symbols"
+              },
+              {
+                "self_pct": 1.73,
+                "children_pct": 1.73,
+                "dso": "civ5-headless-v3-pgo-avx2-w11",
+                "symbol": "PathCost",
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Unmatched Symbols"
+              },
+              {
+                "self_pct": 1.59,
+                "children_pct": 1.59,
+                "dso": "civ5-headless-v3-pgo-avx2-w11",
+                "symbol": "UpdateNodeCacheData",
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Unmatched Symbols"
+              },
+              {
+                "self_pct": 1.28,
+                "children_pct": 1.28,
+                "dso": "civ5-headless-v3-pgo-avx2-w11",
+                "symbol": "CvGlobals::getNumPromotionInfos",
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Unmatched Symbols"
+              },
+              {
+                "self_pct": 1.26,
+                "children_pct": 1.26,
+                "dso": "civ5-headless-v3-pgo-avx2-w11",
+                "symbol": "PathEndTurnCost",
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Unmatched Symbols"
+              },
+              {
+                "self_pct": 1.21,
+                "children_pct": 1.21,
+                "dso": "civ5-headless-v3-pgo-avx2-w11",
+                "symbol": "plotDirection",
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Unmatched Symbols"
+              },
+              {
+                "self_pct": 0.69,
+                "children_pct": 0.69,
+                "dso": "civ5-headless-v3-pgo-avx2-w11",
+                "symbol": "ArmyStepCost",
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Unmatched Symbols"
+              },
+              {
+                "self_pct": 0.69,
+                "children_pct": 0.69,
+                "dso": "civ5-headless-v3-pgo-avx2-w11",
+                "symbol": "CvDangerPlotContents::GetDanger",
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Unmatched Symbols"
+              },
+              {
+                "self_pct": 0.6,
+                "children_pct": 0.6,
+                "dso": "civ5-headless-v3-pgo-avx2-w11",
+                "symbol": "CvBasePosition::wipe",
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Unmatched Symbols"
+              },
+              {
+                "self_pct": 0.56,
+                "children_pct": 0.56,
+                "dso": "civ5-headless-v3-pgo-avx2-w11",
+                "symbol": "plotDistance",
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Unmatched Symbols"
+              }
+            ]
+          },
+          "top_self_symbols": [
+            {
+              "self_pct": 4.53,
+              "children_pct": 4.53,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvUnitMovement::GetCostsForMove",
+              "major_bucket": "Game-Rule Execution",
+              "sub_bucket": "CvUnit"
+            },
+            {
+              "self_pct": 2.47,
+              "children_pct": 2.47,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvUnitMovement::IsSlowedByZOC",
+              "major_bucket": "Game-Rule Execution",
+              "sub_bucket": "CvUnit"
+            },
+            {
+              "self_pct": 2.44,
+              "children_pct": 2.44,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvPlayerAI::getPlayer",
+              "major_bucket": "Native VP Planning",
+              "sub_bucket": "Other VP AI"
+            },
+            {
+              "self_pct": 2.38,
+              "children_pct": 2.38,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "PathValid",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Unmatched Symbols"
+            },
+            {
+              "self_pct": 2.0,
+              "children_pct": 2.0,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvUnit::canEnterTerrain",
+              "major_bucket": "Game-Rule Execution",
+              "sub_bucket": "CvUnit"
+            },
+            {
+              "self_pct": 1.93,
+              "children_pct": 1.93,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvPlot::isVisible",
+              "major_bucket": "Game-Rule Execution",
+              "sub_bucket": "CvPlot"
+            },
+            {
+              "self_pct": 1.73,
+              "children_pct": 1.73,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "PathCost",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Unmatched Symbols"
+            },
+            {
+              "self_pct": 1.59,
+              "children_pct": 1.59,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "UpdateNodeCacheData",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Unmatched Symbols"
+            },
+            {
+              "self_pct": 1.47,
+              "children_pct": 1.47,
+              "dso": "libmimalloc.so.2.0",
+              "symbol": "operator new[]",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Allocator / libc / libm"
+            },
+            {
+              "self_pct": 1.43,
+              "children_pct": 1.43,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvAStar::SiftDownOpenNode",
+              "major_bucket": "Native VP Planning",
+              "sub_bucket": "CvAStar / FPathFinder"
+            },
+            {
+              "self_pct": 1.4,
+              "children_pct": 1.4,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvAStar::CreateChildren",
+              "major_bucket": "Native VP Planning",
+              "sub_bucket": "CvAStar / FPathFinder"
+            },
+            {
+              "self_pct": 1.36,
+              "children_pct": 1.36,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvAStar::LinkChild",
+              "major_bucket": "Native VP Planning",
+              "sub_bucket": "CvAStar / FPathFinder"
+            },
+            {
+              "self_pct": 1.28,
+              "children_pct": 1.28,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvGlobals::getNumPromotionInfos",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Unmatched Symbols"
+            },
+            {
+              "self_pct": 1.26,
+              "children_pct": 1.26,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "PathEndTurnCost",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Unmatched Symbols"
+            },
+            {
+              "self_pct": 1.21,
+              "children_pct": 1.21,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "plotDirection",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Unmatched Symbols"
+            }
+          ],
+          "top_children_symbols": [
+            {
+              "self_pct": 4.53,
+              "children_pct": 4.53,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvUnitMovement::GetCostsForMove",
+              "major_bucket": "Game-Rule Execution",
+              "sub_bucket": "CvUnit"
+            },
+            {
+              "self_pct": 0.0,
+              "children_pct": 4.09,
+              "dso": "[unknown]",
+              "symbol": "0000000000000000",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Unmatched Symbols"
+            },
+            {
+              "self_pct": 0.0,
+              "children_pct": 2.88,
+              "dso": "[unknown]",
+              "symbol": "0x000000000000000f",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Unmatched Symbols"
+            },
+            {
+              "self_pct": 0.0,
+              "children_pct": 2.88,
+              "dso": "[unknown]",
+              "symbol": "0x3ea6058d48fb8948",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Unmatched Symbols"
+            },
+            {
+              "self_pct": 0.0,
+              "children_pct": 2.88,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvGlobals::~CvGlobals",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Unmatched Symbols"
+            },
+            {
+              "self_pct": 2.47,
+              "children_pct": 2.47,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvUnitMovement::IsSlowedByZOC",
+              "major_bucket": "Game-Rule Execution",
+              "sub_bucket": "CvUnit"
+            },
+            {
+              "self_pct": 2.44,
+              "children_pct": 2.44,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvPlayerAI::getPlayer",
+              "major_bucket": "Native VP Planning",
+              "sub_bucket": "Other VP AI"
+            },
+            {
+              "self_pct": 2.38,
+              "children_pct": 2.38,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "PathValid",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Unmatched Symbols"
+            },
+            {
+              "self_pct": 2.0,
+              "children_pct": 2.0,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvUnit::canEnterTerrain",
+              "major_bucket": "Game-Rule Execution",
+              "sub_bucket": "CvUnit"
+            },
+            {
+              "self_pct": 1.93,
+              "children_pct": 1.93,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvPlot::isVisible",
+              "major_bucket": "Game-Rule Execution",
+              "sub_bucket": "CvPlot"
+            },
+            {
+              "self_pct": 1.73,
+              "children_pct": 1.73,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "PathCost",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Unmatched Symbols"
+            },
+            {
+              "self_pct": 1.59,
+              "children_pct": 1.59,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "UpdateNodeCacheData",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Unmatched Symbols"
+            },
+            {
+              "self_pct": 1.47,
+              "children_pct": 1.47,
+              "dso": "libmimalloc.so.2.0",
+              "symbol": "operator new[]",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Allocator / libc / libm"
+            },
+            {
+              "self_pct": 1.43,
+              "children_pct": 1.43,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvAStar::SiftDownOpenNode",
+              "major_bucket": "Native VP Planning",
+              "sub_bucket": "CvAStar / FPathFinder"
+            },
+            {
+              "self_pct": 1.4,
+              "children_pct": 1.4,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvAStar::CreateChildren",
+              "major_bucket": "Native VP Planning",
+              "sub_bucket": "CvAStar / FPathFinder"
+            }
+          ]
+        },
+        "T360": {
+          "turns": 360,
+          "actual_turns": 360,
+          "ok": true,
+          "wall_sec": 134.303,
+          "ms_per_turn": 373.06,
+          "call_graph": "fp",
+          "freq_hz": 999,
+          "samples": "131K",
+          "event_count": 131370370239,
+          "perf_data_path": null,
+          "buckets": {
+            "raw_reported_pct": 92.43,
+            "residual_tail_pct": 7.57,
+            "total_pct": 100.0,
+            "major_buckets": {
+              "Native VP Planning": {
+                "self_pct": 15.42,
+                "est_sec": 20.71,
+                "amdahl_ceiling": 1.182,
+                "amdahl_50pct_cut": 1.084
+              },
+              "Game-Rule Execution": {
+                "self_pct": 41.3,
+                "est_sec": 55.467,
+                "amdahl_ceiling": 1.704,
+                "amdahl_50pct_cut": 1.26
+              },
+              "Neural Inference": {
+                "self_pct": 1.79,
+                "est_sec": 2.404,
+                "amdahl_ceiling": 1.018,
+                "amdahl_50pct_cut": 1.009
+              },
+              "SQLite / Lua / Trajectory I/O": {
+                "self_pct": 0.15,
+                "est_sec": 0.201,
+                "amdahl_ceiling": 1.002,
+                "amdahl_50pct_cut": 1.001
+              },
+              "other_runtime": {
+                "self_pct": 41.34,
+                "est_sec": 55.521,
+                "amdahl_ceiling": 1.705,
+                "amdahl_50pct_cut": 1.261
+              }
+            },
+            "sub_buckets": [
+              {
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Unmatched Symbols",
+                "self_pct": 28.05,
+                "est_sec": 37.672,
+                "amdahl_ceiling": 1.39
+              },
+              {
+                "major_bucket": "Game-Rule Execution",
+                "sub_bucket": "CvUnit",
+                "self_pct": 15.45,
+                "est_sec": 20.75,
+                "amdahl_ceiling": 1.183
+              },
+              {
+                "major_bucket": "Game-Rule Execution",
+                "sub_bucket": "CvPlot",
+                "self_pct": 12.01,
+                "est_sec": 16.13,
+                "amdahl_ceiling": 1.136
+              },
+              {
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Sub-Cutoff Tail (<0.01%)",
+                "self_pct": 7.57,
+                "est_sec": 10.167,
+                "amdahl_ceiling": 1.082
+              },
+              {
+                "major_bucket": "Native VP Planning",
+                "sub_bucket": "CvAStar / FPathFinder",
+                "self_pct": 7.04,
+                "est_sec": 9.455,
+                "amdahl_ceiling": 1.076
+              },
+              {
+                "major_bucket": "Game-Rule Execution",
+                "sub_bucket": "CvPlayer",
+                "self_pct": 6.89,
+                "est_sec": 9.253,
+                "amdahl_ceiling": 1.074
+              },
+              {
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Allocator / libc / libm",
+                "self_pct": 5.0,
+                "est_sec": 6.715,
+                "amdahl_ceiling": 1.053
+              },
+              {
+                "major_bucket": "Native VP Planning",
+                "sub_bucket": "CvTacticalAI",
+                "self_pct": 3.45,
+                "est_sec": 4.633,
+                "amdahl_ceiling": 1.036
+              },
+              {
+                "major_bucket": "Native VP Planning",
+                "sub_bucket": "Other VP AI",
+                "self_pct": 3.06,
+                "est_sec": 4.11,
+                "amdahl_ceiling": 1.032
+              },
+              {
+                "major_bucket": "Game-Rule Execution",
+                "sub_bucket": "CvTeam",
+                "self_pct": 2.97,
+                "est_sec": 3.989,
+                "amdahl_ceiling": 1.031
+              },
+              {
+                "major_bucket": "Game-Rule Execution",
+                "sub_bucket": "CvCity",
+                "self_pct": 2.58,
+                "est_sec": 3.465,
+                "amdahl_ceiling": 1.026
+              },
+              {
+                "major_bucket": "Neural Inference",
+                "sub_bucket": "CivNN",
+                "self_pct": 1.65,
+                "est_sec": 2.216,
+                "amdahl_ceiling": 1.017
+              },
+              {
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Kernel / OS",
+                "self_pct": 0.72,
+                "est_sec": 0.967,
+                "amdahl_ceiling": 1.007
+              },
+              {
+                "major_bucket": "Game-Rule Execution",
+                "sub_bucket": "CvGame",
+                "self_pct": 0.71,
+                "est_sec": 0.954,
+                "amdahl_ceiling": 1.007
+              },
+              {
+                "major_bucket": "Native VP Planning",
+                "sub_bucket": "CvBuilderTaskingAI",
+                "self_pct": 0.69,
+                "est_sec": 0.927,
+                "amdahl_ceiling": 1.007
+              },
+              {
+                "major_bucket": "Game-Rule Execution",
+                "sub_bucket": "CvMap",
+                "self_pct": 0.67,
+                "est_sec": 0.9,
+                "amdahl_ceiling": 1.007
+              },
+              {
+                "major_bucket": "Native VP Planning",
+                "sub_bucket": "CvDiplomacyAI",
+                "self_pct": 0.36,
+                "est_sec": 0.483,
+                "amdahl_ceiling": 1.004
+              },
+              {
+                "major_bucket": "Native VP Planning",
+                "sub_bucket": "CvDangerPlots",
+                "self_pct": 0.32,
+                "est_sec": 0.43,
+                "amdahl_ceiling": 1.003
+              },
+              {
+                "major_bucket": "Native VP Planning",
+                "sub_bucket": "CvEconomicAI",
+                "self_pct": 0.16,
+                "est_sec": 0.215,
+                "amdahl_ceiling": 1.002
+              },
+              {
+                "major_bucket": "SQLite / Lua / Trajectory I/O",
+                "sub_bucket": "SQLite",
+                "self_pct": 0.1,
+                "est_sec": 0.134,
+                "amdahl_ceiling": 1.001
+              },
+              {
+                "major_bucket": "Native VP Planning",
+                "sub_bucket": "CvHomelandAI",
+                "self_pct": 0.1,
+                "est_sec": 0.134,
+                "amdahl_ceiling": 1.001
+              },
+              {
+                "major_bucket": "Native VP Planning",
+                "sub_bucket": "CvMilitaryAI",
+                "self_pct": 0.09,
+                "est_sec": 0.121,
+                "amdahl_ceiling": 1.001
+              },
+              {
+                "major_bucket": "Native VP Planning",
+                "sub_bucket": "CvTechAI",
+                "self_pct": 0.08,
+                "est_sec": 0.107,
+                "amdahl_ceiling": 1.001
+              },
+              {
+                "major_bucket": "Neural Inference",
+                "sub_bucket": "CivCoEvMinor",
+                "self_pct": 0.07,
+                "est_sec": 0.094,
+                "amdahl_ceiling": 1.001
+              },
+              {
+                "major_bucket": "Native VP Planning",
+                "sub_bucket": "CvCityStrategyAI",
+                "self_pct": 0.05,
+                "est_sec": 0.067,
+                "amdahl_ceiling": 1.001
+              },
+              {
+                "major_bucket": "Neural Inference",
+                "sub_bucket": "CivTacticalNN",
+                "self_pct": 0.05,
+                "est_sec": 0.067,
+                "amdahl_ceiling": 1.001
+              },
+              {
+                "major_bucket": "SQLite / Lua / Trajectory I/O",
+                "sub_bucket": "Lua",
+                "self_pct": 0.05,
+                "est_sec": 0.067,
+                "amdahl_ceiling": 1.001
+              },
+              {
+                "major_bucket": "Neural Inference",
+                "sub_bucket": "CivDiploNN",
+                "self_pct": 0.02,
+                "est_sec": 0.027,
+                "amdahl_ceiling": 1.0
+              },
+              {
+                "major_bucket": "Game-Rule Execution",
+                "sub_bucket": "CvPlotManager",
+                "self_pct": 0.02,
+                "est_sec": 0.027,
+                "amdahl_ceiling": 1.0
+              },
+              {
+                "major_bucket": "Native VP Planning",
+                "sub_bucket": "CvPolicyAI",
+                "self_pct": 0.02,
+                "est_sec": 0.027,
+                "amdahl_ceiling": 1.0
+              }
+            ],
+            "top_unmatched_symbols": [
+              {
+                "self_pct": 1.67,
+                "children_pct": 1.67,
+                "dso": "civ5-headless-v3-pgo-avx2-w11",
+                "symbol": "PathValid",
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Unmatched Symbols"
+              },
+              {
+                "self_pct": 1.33,
+                "children_pct": 1.33,
+                "dso": "civ5-headless-v3-pgo-avx2-w11",
+                "symbol": "PathCost",
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Unmatched Symbols"
+              },
+              {
+                "self_pct": 1.32,
+                "children_pct": 1.32,
+                "dso": "civ5-headless-v3-pgo-avx2-w11",
+                "symbol": "UpdateNodeCacheData",
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Unmatched Symbols"
+              },
+              {
+                "self_pct": 1.23,
+                "children_pct": 1.23,
+                "dso": "civ5-headless-v3-pgo-avx2-w11",
+                "symbol": "plotDirection",
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Unmatched Symbols"
+              },
+              {
+                "self_pct": 1.13,
+                "children_pct": 1.13,
+                "dso": "civ5-headless-v3-pgo-avx2-w11",
+                "symbol": "CvGlobals::getNumPromotionInfos",
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Unmatched Symbols"
+              },
+              {
+                "self_pct": 0.83,
+                "children_pct": 0.83,
+                "dso": "civ5-headless-v3-pgo-avx2-w11",
+                "symbol": "ArmyStepCost",
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Unmatched Symbols"
+              },
+              {
+                "self_pct": 0.83,
+                "children_pct": 0.83,
+                "dso": "civ5-headless-v3-pgo-avx2-w11",
+                "symbol": "PathEndTurnCost",
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Unmatched Symbols"
+              },
+              {
+                "self_pct": 0.68,
+                "children_pct": 0.68,
+                "dso": "civ5-headless-v3-pgo-avx2-w11",
+                "symbol": "plotDistance",
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Unmatched Symbols"
+              },
+              {
+                "self_pct": 0.61,
+                "children_pct": 0.61,
+                "dso": "civ5-headless-v3-pgo-avx2-w11",
+                "symbol": "ArmyStepValidMixed",
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Unmatched Symbols"
+              },
+              {
+                "self_pct": 0.52,
+                "children_pct": 0.52,
+                "dso": "civ5-headless-v3-pgo-avx2-w11",
+                "symbol": "CvGlobals::getImprovementInfo",
+                "major_bucket": "other_runtime",
+                "sub_bucket": "Unmatched Symbols"
+              }
+            ]
+          },
+          "top_self_symbols": [
+            {
+              "self_pct": 3.22,
+              "children_pct": 3.22,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvUnitMovement::GetCostsForMove",
+              "major_bucket": "Game-Rule Execution",
+              "sub_bucket": "CvUnit"
+            },
+            {
+              "self_pct": 2.47,
+              "children_pct": 2.47,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvPlayerAI::getPlayer",
+              "major_bucket": "Native VP Planning",
+              "sub_bucket": "Other VP AI"
+            },
+            {
+              "self_pct": 1.71,
+              "children_pct": 1.71,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvUnitMovement::IsSlowedByZOC",
+              "major_bucket": "Game-Rule Execution",
+              "sub_bucket": "CvUnit"
+            },
+            {
+              "self_pct": 1.67,
+              "children_pct": 1.67,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "PathValid",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Unmatched Symbols"
+            },
+            {
+              "self_pct": 1.65,
+              "children_pct": 1.65,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvUnit::canEnterTerrain",
+              "major_bucket": "Game-Rule Execution",
+              "sub_bucket": "CvUnit"
+            },
+            {
+              "self_pct": 1.59,
+              "children_pct": 1.59,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvAStar::SiftDownOpenNode",
+              "major_bucket": "Native VP Planning",
+              "sub_bucket": "CvAStar / FPathFinder"
+            },
+            {
+              "self_pct": 1.52,
+              "children_pct": 1.52,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvAStar::CreateChildren",
+              "major_bucket": "Native VP Planning",
+              "sub_bucket": "CvAStar / FPathFinder"
+            },
+            {
+              "self_pct": 1.5,
+              "children_pct": 1.5,
+              "dso": "libmimalloc.so.2.0",
+              "symbol": "operator new[]",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Allocator / libc / libm"
+            },
+            {
+              "self_pct": 1.33,
+              "children_pct": 1.33,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "PathCost",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Unmatched Symbols"
+            },
+            {
+              "self_pct": 1.32,
+              "children_pct": 1.32,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "UpdateNodeCacheData",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Unmatched Symbols"
+            },
+            {
+              "self_pct": 1.32,
+              "children_pct": 1.32,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvAStar::LinkChild",
+              "major_bucket": "Native VP Planning",
+              "sub_bucket": "CvAStar / FPathFinder"
+            },
+            {
+              "self_pct": 1.29,
+              "children_pct": 1.29,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvPlayer::getUnit",
+              "major_bucket": "Game-Rule Execution",
+              "sub_bucket": "CvPlayer"
+            },
+            {
+              "self_pct": 1.26,
+              "children_pct": 1.26,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvPlot::isVisible",
+              "major_bucket": "Game-Rule Execution",
+              "sub_bucket": "CvPlot"
+            },
+            {
+              "self_pct": 1.23,
+              "children_pct": 1.23,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "plotDirection",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Unmatched Symbols"
+            },
+            {
+              "self_pct": 1.13,
+              "children_pct": 1.13,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvGlobals::getNumPromotionInfos",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Unmatched Symbols"
+            }
+          ],
+          "top_children_symbols": [
+            {
+              "self_pct": 0.0,
+              "children_pct": 4.69,
+              "dso": "[unknown]",
+              "symbol": "0000000000000000",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Unmatched Symbols"
+            },
+            {
+              "self_pct": 3.22,
+              "children_pct": 3.22,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvUnitMovement::GetCostsForMove",
+              "major_bucket": "Game-Rule Execution",
+              "sub_bucket": "CvUnit"
+            },
+            {
+              "self_pct": 2.47,
+              "children_pct": 2.47,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvPlayerAI::getPlayer",
+              "major_bucket": "Native VP Planning",
+              "sub_bucket": "Other VP AI"
+            },
+            {
+              "self_pct": 0.0,
+              "children_pct": 2.31,
+              "dso": "[unknown]",
+              "symbol": "0x000000000000000f",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Unmatched Symbols"
+            },
+            {
+              "self_pct": 0.0,
+              "children_pct": 2.3,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvGlobals::~CvGlobals",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Unmatched Symbols"
+            },
+            {
+              "self_pct": 0.0,
+              "children_pct": 1.76,
+              "dso": "[unknown]",
+              "symbol": "0x3ea6058d48fb8948",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Unmatched Symbols"
+            },
+            {
+              "self_pct": 1.71,
+              "children_pct": 1.71,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvUnitMovement::IsSlowedByZOC",
+              "major_bucket": "Game-Rule Execution",
+              "sub_bucket": "CvUnit"
+            },
+            {
+              "self_pct": 1.67,
+              "children_pct": 1.67,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "PathValid",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Unmatched Symbols"
+            },
+            {
+              "self_pct": 1.65,
+              "children_pct": 1.65,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvUnit::canEnterTerrain",
+              "major_bucket": "Game-Rule Execution",
+              "sub_bucket": "CvUnit"
+            },
+            {
+              "self_pct": 1.59,
+              "children_pct": 1.59,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvAStar::SiftDownOpenNode",
+              "major_bucket": "Native VP Planning",
+              "sub_bucket": "CvAStar / FPathFinder"
+            },
+            {
+              "self_pct": 1.52,
+              "children_pct": 1.52,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvAStar::CreateChildren",
+              "major_bucket": "Native VP Planning",
+              "sub_bucket": "CvAStar / FPathFinder"
+            },
+            {
+              "self_pct": 1.5,
+              "children_pct": 1.5,
+              "dso": "libmimalloc.so.2.0",
+              "symbol": "operator new[]",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Allocator / libc / libm"
+            },
+            {
+              "self_pct": 1.33,
+              "children_pct": 1.33,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "PathCost",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Unmatched Symbols"
+            },
+            {
+              "self_pct": 1.32,
+              "children_pct": 1.32,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "UpdateNodeCacheData",
+              "major_bucket": "other_runtime",
+              "sub_bucket": "Unmatched Symbols"
+            },
+            {
+              "self_pct": 1.32,
+              "children_pct": 1.32,
+              "dso": "civ5-headless-v3-pgo-avx2-w11",
+              "symbol": "CvAStar::LinkChild",
+              "major_bucket": "Native VP Planning",
+              "sub_bucket": "CvAStar / FPathFinder"
+            }
+          ]
+        }
+      }
+    },
+    "seats": {
+      "binary": "/home/guido/civ5-work/bin/civ5-headless-v3-pgo-avx2-w11",
+      "horizons": {
+        "T200": {
+          "turns": 200,
+          "seats": {
+            "0": {
+              "nn_seats": 0,
+              "label": "0 NN (Pure VP r3)",
+              "mask": null,
+              "n_ok": 2,
+              "n_total": 2,
+              "mean_sec": 34.425,
+              "p50_sec": 34.425,
+              "mean_ms_per_turn": 172.12,
+              "runs": [
+                {
+                  "idx": 1,
+                  "seed": 970001,
+                  "map": "Pangaea.lua",
+                  "target_turns": 200,
+                  "actual_turns": 200,
+                  "true_victory": false,
+                  "rc": 0,
+                  "sim_sec": 36.7548,
+                  "parse_sec": 0.0,
+                  "total_sec": 36.7601,
+                  "io_bytes": 217854,
+                  "io_breakdown": {
+                    "cvtraj": 0,
+                    "ttraj": 0,
+                    "dtraj": 0,
+                    "ctraj": 0,
+                    "etraj": 0,
+                    "mtr1": 0,
+                    "csv": 214647,
+                    "other": 3207
+                  },
+                  "coev1_bytes": 0,
+                  "parse_ok": false,
+                  "parse_err": null,
+                  "t_start": 32.462774033,
+                  "t_end": 69.222846079
+                },
+                {
+                  "idx": 1,
+                  "seed": 970002,
+                  "map": "Pangaea.lua",
+                  "target_turns": 200,
+                  "actual_turns": 200,
+                  "true_victory": false,
+                  "rc": 0,
+                  "sim_sec": 32.0945,
+                  "parse_sec": 0.0,
+                  "total_sec": 32.0999,
+                  "io_bytes": 191741,
+                  "io_breakdown": {
+                    "cvtraj": 0,
+                    "ttraj": 0,
+                    "dtraj": 0,
+                    "ctraj": 0,
+                    "etraj": 0,
+                    "mtr1": 0,
+                    "csv": 188532,
+                    "other": 3209
+                  },
+                  "coev1_bytes": 0,
+                  "parse_ok": false,
+                  "parse_err": null,
+                  "t_start": 32.462771893,
+                  "t_end": 64.562720606
+                }
+              ]
+            },
+            "1": {
+              "nn_seats": 1,
+              "label": "1 NN (Solo 1v5)",
+              "mask": "0x00000001",
+              "n_ok": 2,
+              "n_total": 2,
+              "mean_sec": 34.224,
+              "p50_sec": 34.224,
+              "mean_ms_per_turn": 171.12,
+              "runs": [
+                {
+                  "idx": 1,
+                  "seed": 970001,
+                  "map": "Pangaea.lua",
+                  "target_turns": 200,
+                  "actual_turns": 200,
+                  "true_victory": false,
+                  "rc": 0,
+                  "sim_sec": 36.4541,
+                  "parse_sec": 0.0,
+                  "total_sec": 36.4594,
+                  "io_bytes": 216959,
+                  "io_breakdown": {
+                    "cvtraj": 0,
+                    "ttraj": 0,
+                    "dtraj": 0,
+                    "ctraj": 0,
+                    "etraj": 0,
+                    "mtr1": 0,
+                    "csv": 213751,
+                    "other": 3208
+                  },
+                  "coev1_bytes": 0,
+                  "parse_ok": false,
+                  "parse_err": null,
+                  "t_start": 32.462721243,
+                  "t_end": 68.9221557
+                },
+                {
+                  "idx": 1,
+                  "seed": 970002,
+                  "map": "Pangaea.lua",
+                  "target_turns": 200,
+                  "actual_turns": 200,
+                  "true_victory": false,
+                  "rc": 0,
+                  "sim_sec": 31.9949,
+                  "parse_sec": 0.0,
+                  "total_sec": 32.0003,
+                  "io_bytes": 221571,
+                  "io_breakdown": {
+                    "cvtraj": 0,
+                    "ttraj": 0,
+                    "dtraj": 0,
+                    "ctraj": 0,
+                    "etraj": 0,
+                    "mtr1": 0,
+                    "csv": 218361,
+                    "other": 3210
+                  },
+                  "coev1_bytes": 0,
+                  "parse_ok": false,
+                  "parse_err": null,
+                  "t_start": 32.462678382,
+                  "t_end": 64.462961426
+                }
+              ]
+            },
+            "3": {
+              "nn_seats": 3,
+              "label": "3 NN (3v3)",
+              "mask": "0x00000015",
+              "n_ok": 2,
+              "n_total": 2,
+              "mean_sec": 34.675,
+              "p50_sec": 34.675,
+              "mean_ms_per_turn": 173.37,
+              "runs": [
+                {
+                  "idx": 1,
+                  "seed": 970001,
+                  "map": "Pangaea.lua",
+                  "target_turns": 200,
+                  "actual_turns": 200,
+                  "true_victory": false,
+                  "rc": 0,
+                  "sim_sec": 37.5058,
+                  "parse_sec": 0.0,
+                  "total_sec": 37.5109,
+                  "io_bytes": 213712,
+                  "io_breakdown": {
+                    "cvtraj": 0,
+                    "ttraj": 0,
+                    "dtraj": 0,
+                    "ctraj": 0,
+                    "etraj": 0,
+                    "mtr1": 0,
+                    "csv": 210505,
+                    "other": 3207
+                  },
+                  "coev1_bytes": 0,
+                  "parse_ok": false,
+                  "parse_err": null,
+                  "t_start": 32.462793833,
+                  "t_end": 69.973693226
+                },
+                {
+                  "idx": 1,
+                  "seed": 970002,
+                  "map": "Pangaea.lua",
+                  "target_turns": 200,
+                  "actual_turns": 200,
+                  "true_victory": false,
+                  "rc": 0,
+                  "sim_sec": 31.8432,
+                  "parse_sec": 0.0,
+                  "total_sec": 31.8484,
+                  "io_bytes": 207000,
+                  "io_breakdown": {
+                    "cvtraj": 0,
+                    "ttraj": 0,
+                    "dtraj": 0,
+                    "ctraj": 0,
+                    "etraj": 0,
+                    "mtr1": 0,
+                    "csv": 203790,
+                    "other": 3210
+                  },
+                  "coev1_bytes": 0,
+                  "parse_ok": false,
+                  "parse_err": null,
+                  "t_start": 32.462789663,
+                  "t_end": 64.311164286
+                }
+              ]
+            },
+            "6": {
+              "nn_seats": 6,
+              "label": "6 NN (All NN)",
+              "mask": "0x0000003F",
+              "n_ok": 2,
+              "n_total": 2,
+              "mean_sec": 39.861,
+              "p50_sec": 39.861,
+              "mean_ms_per_turn": 199.31,
+              "runs": [
+                {
+                  "idx": 1,
+                  "seed": 970001,
+                  "map": "Pangaea.lua",
+                  "target_turns": 200,
+                  "actual_turns": 200,
+                  "true_victory": false,
+                  "rc": 0,
+                  "sim_sec": 39.0594,
+                  "parse_sec": 0.0,
+                  "total_sec": 39.0647,
+                  "io_bytes": 206814,
+                  "io_breakdown": {
+                    "cvtraj": 0,
+                    "ttraj": 0,
+                    "dtraj": 0,
+                    "ctraj": 0,
+                    "etraj": 0,
+                    "mtr1": 0,
+                    "csv": 203606,
+                    "other": 3208
+                  },
+                  "coev1_bytes": 0,
+                  "parse_ok": false,
+                  "parse_err": null,
+                  "t_start": 32.462794423,
+                  "t_end": 71.527456643
+                },
+                {
+                  "idx": 1,
+                  "seed": 970002,
+                  "map": "Pangaea.lua",
+                  "target_turns": 200,
+                  "actual_turns": 200,
+                  "true_victory": false,
+                  "rc": 0,
+                  "sim_sec": 40.6628,
+                  "parse_sec": 0.0,
+                  "total_sec": 40.6679,
+                  "io_bytes": 233192,
+                  "io_breakdown": {
+                    "cvtraj": 0,
+                    "ttraj": 0,
+                    "dtraj": 0,
+                    "ctraj": 0,
+                    "etraj": 0,
+                    "mtr1": 0,
+                    "csv": 229982,
+                    "other": 3210
+                  },
+                  "coev1_bytes": 0,
+                  "parse_ok": false,
+                  "parse_err": null,
+                  "t_start": 32.462793093,
+                  "t_end": 73.130690847
+                }
+              ]
+            }
+          },
+          "ols_fit": {
+            "intercept": 33.4805,
+            "slope": 0.9263,
+            "r2": 0.8142
+          },
+          "marginal_1_to_6_sec_per_seat": 1.1274
+        },
+        "T360": {
+          "turns": 360,
+          "seats": {
+            "0": {
+              "nn_seats": 0,
+              "label": "0 NN (Pure VP r3)",
+              "mask": null,
+              "n_ok": 2,
+              "n_total": 2,
+              "mean_sec": 115.347,
+              "p50_sec": 115.347,
+              "mean_ms_per_turn": 320.41,
+              "runs": [
+                {
+                  "idx": 1,
+                  "seed": 970001,
+                  "map": "Pangaea.lua",
+                  "target_turns": 360,
+                  "actual_turns": 360,
+                  "true_victory": false,
+                  "rc": 0,
+                  "sim_sec": 122.3867,
+                  "parse_sec": 0.0,
+                  "total_sec": 122.3952,
+                  "io_bytes": 618846,
+                  "io_breakdown": {
+                    "cvtraj": 0,
+                    "ttraj": 0,
+                    "dtraj": 0,
+                    "ctraj": 0,
+                    "etraj": 0,
+                    "mtr1": 0,
+                    "csv": 615714,
+                    "other": 3132
+                  },
+                  "coev1_bytes": 0,
+                  "parse_ok": false,
+                  "parse_err": null,
+                  "t_start": 32.462792983,
+                  "t_end": 154.857971951
+                },
+                {
+                  "idx": 1,
+                  "seed": 970002,
+                  "map": "Pangaea.lua",
+                  "target_turns": 360,
+                  "actual_turns": 360,
+                  "true_victory": false,
+                  "rc": 0,
+                  "sim_sec": 108.3071,
+                  "parse_sec": 0.0,
+                  "total_sec": 108.3157,
+                  "io_bytes": 521627,
+                  "io_breakdown": {
+                    "cvtraj": 0,
+                    "ttraj": 0,
+                    "dtraj": 0,
+                    "ctraj": 0,
+                    "etraj": 0,
+                    "mtr1": 0,
+                    "csv": 518414,
+                    "other": 3213
+                  },
+                  "coev1_bytes": 0,
+                  "parse_ok": false,
+                  "parse_err": null,
+                  "t_start": 32.462807183,
+                  "t_end": 140.778536542
+                }
+              ]
+            },
+            "1": {
+              "nn_seats": 1,
+              "label": "1 NN (Solo 1v5)",
+              "mask": "0x00000001",
+              "n_ok": 2,
+              "n_total": 2,
+              "mean_sec": 113.142,
+              "p50_sec": 113.142,
+              "mean_ms_per_turn": 314.28,
+              "runs": [
+                {
+                  "idx": 1,
+                  "seed": 970001,
+                  "map": "Pangaea.lua",
+                  "target_turns": 360,
+                  "actual_turns": 360,
+                  "true_victory": false,
+                  "rc": 0,
+                  "sim_sec": 117.4763,
+                  "parse_sec": 0.0,
+                  "total_sec": 117.4846,
+                  "io_bytes": 634690,
+                  "io_breakdown": {
+                    "cvtraj": 0,
+                    "ttraj": 0,
+                    "dtraj": 0,
+                    "ctraj": 0,
+                    "etraj": 0,
+                    "mtr1": 0,
+                    "csv": 631641,
+                    "other": 3049
+                  },
+                  "coev1_bytes": 0,
+                  "parse_ok": false,
+                  "parse_err": null,
+                  "t_start": 32.462801993,
+                  "t_end": 149.947435226
+                },
+                {
+                  "idx": 1,
+                  "seed": 970002,
+                  "map": "Pangaea.lua",
+                  "target_turns": 360,
+                  "actual_turns": 360,
+                  "true_victory": false,
+                  "rc": 0,
+                  "sim_sec": 108.8082,
+                  "parse_sec": 0.0,
+                  "total_sec": 108.8165,
+                  "io_bytes": 592308,
+                  "io_breakdown": {
+                    "cvtraj": 0,
+                    "ttraj": 0,
+                    "dtraj": 0,
+                    "ctraj": 0,
+                    "etraj": 0,
+                    "mtr1": 0,
+                    "csv": 589176,
+                    "other": 3132
+                  },
+                  "coev1_bytes": 0,
+                  "parse_ok": false,
+                  "parse_err": null,
+                  "t_start": 32.462794113,
+                  "t_end": 141.279309147
+                }
+              ]
+            },
+            "3": {
+              "nn_seats": 3,
+              "label": "3 NN (3v3)",
+              "mask": "0x00000015",
+              "n_ok": 2,
+              "n_total": 2,
+              "mean_sec": 113.569,
+              "p50_sec": 113.569,
+              "mean_ms_per_turn": 315.47,
+              "runs": [
+                {
+                  "idx": 1,
+                  "seed": 970001,
+                  "map": "Pangaea.lua",
+                  "target_turns": 360,
+                  "actual_turns": 360,
+                  "true_victory": false,
+                  "rc": 0,
+                  "sim_sec": 123.6891,
+                  "parse_sec": 0.0,
+                  "total_sec": 123.6974,
+                  "io_bytes": 586331,
+                  "io_breakdown": {
+                    "cvtraj": 0,
+                    "ttraj": 0,
+                    "dtraj": 0,
+                    "ctraj": 0,
+                    "etraj": 0,
+                    "mtr1": 0,
+                    "csv": 583117,
+                    "other": 3214
+                  },
+                  "coev1_bytes": 0,
+                  "parse_ok": false,
+                  "parse_err": null,
+                  "t_start": 32.462745743,
+                  "t_end": 156.160132497
+                },
+                {
+                  "idx": 1,
+                  "seed": 970002,
+                  "map": "Pangaea.lua",
+                  "target_turns": 360,
+                  "actual_turns": 360,
+                  "true_victory": false,
+                  "rc": 0,
+                  "sim_sec": 103.4491,
+                  "parse_sec": 0.0,
+                  "total_sec": 103.4578,
+                  "io_bytes": 542570,
+                  "io_breakdown": {
+                    "cvtraj": 0,
+                    "ttraj": 0,
+                    "dtraj": 0,
+                    "ctraj": 0,
+                    "etraj": 0,
+                    "mtr1": 0,
+                    "csv": 539439,
+                    "other": 3131
+                  },
+                  "coev1_bytes": 0,
+                  "parse_ok": false,
+                  "parse_err": null,
+                  "t_start": 32.462746493,
+                  "t_end": 135.920564328
+                }
+              ]
+            },
+            "6": {
+              "nn_seats": 6,
+              "label": "6 NN (All NN)",
+              "mask": "0x0000003F",
+              "n_ok": 2,
+              "n_total": 2,
+              "mean_sec": 116.151,
+              "p50_sec": 116.151,
+              "mean_ms_per_turn": 322.64,
+              "runs": [
+                {
+                  "idx": 1,
+                  "seed": 970001,
+                  "map": "Pangaea.lua",
+                  "target_turns": 360,
+                  "actual_turns": 360,
+                  "true_victory": false,
+                  "rc": 0,
+                  "sim_sec": 117.5786,
+                  "parse_sec": 0.0,
+                  "total_sec": 117.587,
+                  "io_bytes": 546943,
+                  "io_breakdown": {
+                    "cvtraj": 0,
+                    "ttraj": 0,
+                    "dtraj": 0,
+                    "ctraj": 0,
+                    "etraj": 0,
+                    "mtr1": 0,
+                    "csv": 543728,
+                    "other": 3215
+                  },
+                  "coev1_bytes": 0,
+                  "parse_ok": false,
+                  "parse_err": null,
+                  "t_start": 32.462751853,
+                  "t_end": 150.049776756
+                },
+                {
+                  "idx": 1,
+                  "seed": 970002,
+                  "map": "Pangaea.lua",
+                  "target_turns": 360,
+                  "actual_turns": 360,
+                  "true_victory": false,
+                  "rc": 0,
+                  "sim_sec": 114.723,
+                  "parse_sec": 0.0,
+                  "total_sec": 114.7315,
+                  "io_bytes": 533512,
+                  "io_breakdown": {
+                    "cvtraj": 0,
+                    "ttraj": 0,
+                    "dtraj": 0,
+                    "ctraj": 0,
+                    "etraj": 0,
+                    "mtr1": 0,
+                    "csv": 530297,
+                    "other": 3215
+                  },
+                  "coev1_bytes": 0,
+                  "parse_ok": false,
+                  "parse_err": null,
+                  "t_start": 32.462746433,
+                  "t_end": 147.194263258
+                }
+              ]
+            }
+          },
+          "ols_fit": {
+            "intercept": 113.9293,
+            "slope": 0.2492,
+            "r2": 0.2122
+          },
+          "marginal_1_to_6_sec_per_seat": 0.6018
+        }
+      }
+    },
+    "concurrency": {
+      "binary": "/home/guido/civ5-work/bin/civ5-headless-v3-pgo-avx2-w11",
+      "host_vcpus": 128,
+      "fleet_vcpus": 928,
+      "grid": {
+        "T200_log_on": {
+          "turns": 200,
+          "logging_on": true,
+          "levels": [
+            {
+              "concurrency": 1,
+              "n_games": 1,
+              "n_ok": 1,
+              "wall_sec": 33.617,
+              "batch_gpm": 1.78,
+              "steady_gpm": 1.78,
+              "turns_per_sec": 5.9,
+              "per_core_eff_steady_pct": 100.0,
+              "per_core_eff_batch_pct": 100.0,
+              "sim_sec_mean": 33.438,
+              "sim_sec_p50": 33.438,
+              "sim_sec_p95": 33.438,
+              "parse_sec_mean": 0.169,
+              "parse_sec_p95": 0.169,
+              "parse_share_pct": 0.5,
+              "io_mb_mean": 24.65,
+              "io_mb_per_sec": 0.73,
+              "io_breakdown_mb_mean": {
+                "cvtraj": 11.366,
+                "ttraj": 5.372,
+                "dtraj": 3.113,
+                "ctraj": 0.016,
+                "etraj": 0.0,
+                "mtr1": 4.547,
+                "csv": 0.231,
+                "other": 0.005
+              },
+              "coev1_mb_mean": 26.265,
+              "fleet_928_steady_gpm": 12.9,
+              "fleet_928_batch_gpm": 12.9
+            },
+            {
+              "concurrency": 32,
+              "n_games": 32,
+              "n_ok": 32,
+              "wall_sec": 51.052,
+              "batch_gpm": 37.61,
+              "steady_gpm": 46.13,
+              "turns_per_sec": 125.4,
+              "per_core_eff_steady_pct": 81.0,
+              "per_core_eff_batch_pct": 66.0,
+              "sim_sec_mean": 41.453,
+              "sim_sec_p50": 40.756,
+              "sim_sec_p95": 49.163,
+              "parse_sec_mean": 0.1563,
+              "parse_sec_p95": 0.168,
+              "parse_share_pct": 0.38,
+              "io_mb_mean": 22.675,
+              "io_mb_per_sec": 14.21,
+              "io_breakdown_mb_mean": {
+                "cvtraj": 10.985,
+                "ttraj": 4.794,
+                "dtraj": 2.932,
+                "ctraj": 0.017,
+                "etraj": 0.0,
+                "mtr1": 3.736,
+                "csv": 0.206,
+                "other": 0.005
+              },
+              "coev1_mb_mean": 24.077,
+              "fleet_928_steady_gpm": 334.5,
+              "fleet_928_batch_gpm": 272.7
+            },
+            {
+              "concurrency": 64,
+              "n_games": 64,
+              "n_ok": 64,
+              "wall_sec": 53.254,
+              "batch_gpm": 72.11,
+              "steady_gpm": 88.02,
+              "turns_per_sec": 240.4,
+              "per_core_eff_steady_pct": 77.3,
+              "per_core_eff_batch_pct": 63.3,
+              "sim_sec_mean": 43.439,
+              "sim_sec_p50": 43.682,
+              "sim_sec_p95": 50.843,
+              "parse_sec_mean": 0.1734,
+              "parse_sec_p95": 0.2438,
+              "parse_share_pct": 0.4,
+              "io_mb_mean": 22.764,
+              "io_mb_per_sec": 27.36,
+              "io_breakdown_mb_mean": {
+                "cvtraj": 11.043,
+                "ttraj": 4.76,
+                "dtraj": 2.932,
+                "ctraj": 0.017,
+                "etraj": 0.0,
+                "mtr1": 3.8,
+                "csv": 0.207,
+                "other": 0.005
+              },
+              "coev1_mb_mean": 24.18,
+              "fleet_928_steady_gpm": 638.2,
+              "fleet_928_batch_gpm": 522.8
+            },
+            {
+              "concurrency": 96,
+              "n_games": 96,
+              "n_ok": 96,
+              "wall_sec": 70.028,
+              "batch_gpm": 82.25,
+              "steady_gpm": 103.76,
+              "turns_per_sec": 274.2,
+              "per_core_eff_steady_pct": 60.7,
+              "per_core_eff_batch_pct": 48.1,
+              "sim_sec_mean": 55.296,
+              "sim_sec_p50": 57.609,
+              "sim_sec_p95": 67.217,
+              "parse_sec_mean": 0.2038,
+              "parse_sec_p95": 0.2878,
+              "parse_share_pct": 0.37,
+              "io_mb_mean": 22.685,
+              "io_mb_per_sec": 31.1,
+              "io_breakdown_mb_mean": {
+                "cvtraj": 10.945,
+                "ttraj": 4.773,
+                "dtraj": 2.906,
+                "ctraj": 0.017,
+                "etraj": 0.0,
+                "mtr1": 3.832,
+                "csv": 0.208,
+                "other": 0.005
+              },
+              "coev1_mb_mean": 24.101,
+              "fleet_928_steady_gpm": 752.2,
+              "fleet_928_batch_gpm": 596.3
+            },
+            {
+              "concurrency": 120,
+              "n_games": 120,
+              "n_ok": 120,
+              "wall_sec": 79.954,
+              "batch_gpm": 90.05,
+              "steady_gpm": 107.57,
+              "turns_per_sec": 300.2,
+              "per_core_eff_steady_pct": 50.4,
+              "per_core_eff_batch_pct": 42.2,
+              "sim_sec_mean": 66.703,
+              "sim_sec_p50": 67.462,
+              "sim_sec_p95": 76.817,
+              "parse_sec_mean": 0.2143,
+              "parse_sec_p95": 0.287,
+              "parse_share_pct": 0.32,
+              "io_mb_mean": 22.544,
+              "io_mb_per_sec": 33.84,
+              "io_breakdown_mb_mean": {
+                "cvtraj": 10.856,
+                "ttraj": 4.731,
+                "dtraj": 2.908,
+                "ctraj": 0.017,
+                "etraj": 0.0,
+                "mtr1": 3.82,
+                "csv": 0.207,
+                "other": 0.005
+              },
+              "coev1_mb_mean": 23.943,
+              "fleet_928_steady_gpm": 779.9,
+              "fleet_928_batch_gpm": 652.9
+            }
+          ],
+          "peak": {
+            "concurrency": 120,
+            "n_games": 120,
+            "n_ok": 120,
+            "wall_sec": 79.954,
+            "batch_gpm": 90.05,
+            "steady_gpm": 107.57,
+            "turns_per_sec": 300.2,
+            "per_core_eff_steady_pct": 50.4,
+            "per_core_eff_batch_pct": 42.2,
+            "sim_sec_mean": 66.703,
+            "sim_sec_p50": 67.462,
+            "sim_sec_p95": 76.817,
+            "parse_sec_mean": 0.2143,
+            "parse_sec_p95": 0.287,
+            "parse_share_pct": 0.32,
+            "io_mb_mean": 22.544,
+            "io_mb_per_sec": 33.84,
+            "io_breakdown_mb_mean": {
+              "cvtraj": 10.856,
+              "ttraj": 4.731,
+              "dtraj": 2.908,
+              "ctraj": 0.017,
+              "etraj": 0.0,
+              "mtr1": 3.82,
+              "csv": 0.207,
+              "other": 0.005
+            },
+            "coev1_mb_mean": 23.943,
+            "fleet_928_steady_gpm": 779.9,
+            "fleet_928_batch_gpm": 652.9
+          }
+        },
+        "T200_log_off": {
+          "turns": 200,
+          "logging_on": false,
+          "levels": [
+            {
+              "concurrency": 64,
+              "n_games": 64,
+              "n_ok": 64,
+              "wall_sec": 52.995,
+              "batch_gpm": 72.46,
+              "steady_gpm": 88.6,
+              "turns_per_sec": 241.5,
+              "per_core_eff_steady_pct": 77.8,
+              "per_core_eff_batch_pct": 63.6,
+              "sim_sec_mean": 43.336,
+              "sim_sec_p50": 43.105,
+              "sim_sec_p95": 51.182,
+              "parse_sec_mean": 0.0,
+              "parse_sec_p95": 0.0,
+              "parse_share_pct": 0.0,
+              "io_mb_mean": 0.21,
+              "io_mb_per_sec": 0.25,
+              "io_breakdown_mb_mean": {
+                "cvtraj": 0.0,
+                "ttraj": 0.0,
+                "dtraj": 0.0,
+                "ctraj": 0.0,
+                "etraj": 0.0,
+                "mtr1": 0.0,
+                "csv": 0.207,
+                "other": 0.003
+              },
+              "coev1_mb_mean": 0.0,
+              "fleet_928_steady_gpm": 642.3,
+              "fleet_928_batch_gpm": 525.3
+            },
+            {
+              "concurrency": 120,
+              "n_games": 120,
+              "n_ok": 120,
+              "wall_sec": 80.424,
+              "batch_gpm": 89.53,
+              "steady_gpm": 108.37,
+              "turns_per_sec": 298.4,
+              "per_core_eff_steady_pct": 50.7,
+              "per_core_eff_batch_pct": 41.9,
+              "sim_sec_mean": 66.433,
+              "sim_sec_p50": 67.02,
+              "sim_sec_p95": 76.857,
+              "parse_sec_mean": 0.0,
+              "parse_sec_p95": 0.0,
+              "parse_share_pct": 0.0,
+              "io_mb_mean": 0.21,
+              "io_mb_per_sec": 0.31,
+              "io_breakdown_mb_mean": {
+                "cvtraj": 0.0,
+                "ttraj": 0.0,
+                "dtraj": 0.0,
+                "ctraj": 0.0,
+                "etraj": 0.0,
+                "mtr1": 0.0,
+                "csv": 0.207,
+                "other": 0.003
+              },
+              "coev1_mb_mean": 0.0,
+              "fleet_928_steady_gpm": 785.7,
+              "fleet_928_batch_gpm": 649.1
+            }
+          ],
+          "peak": {
+            "concurrency": 120,
+            "n_games": 120,
+            "n_ok": 120,
+            "wall_sec": 80.424,
+            "batch_gpm": 89.53,
+            "steady_gpm": 108.37,
+            "turns_per_sec": 298.4,
+            "per_core_eff_steady_pct": 50.7,
+            "per_core_eff_batch_pct": 41.9,
+            "sim_sec_mean": 66.433,
+            "sim_sec_p50": 67.02,
+            "sim_sec_p95": 76.857,
+            "parse_sec_mean": 0.0,
+            "parse_sec_p95": 0.0,
+            "parse_share_pct": 0.0,
+            "io_mb_mean": 0.21,
+            "io_mb_per_sec": 0.31,
+            "io_breakdown_mb_mean": {
+              "cvtraj": 0.0,
+              "ttraj": 0.0,
+              "dtraj": 0.0,
+              "ctraj": 0.0,
+              "etraj": 0.0,
+              "mtr1": 0.0,
+              "csv": 0.207,
+              "other": 0.003
+            },
+            "coev1_mb_mean": 0.0,
+            "fleet_928_steady_gpm": 785.7,
+            "fleet_928_batch_gpm": 649.1
+          }
+        },
+        "T360_log_on": {
+          "turns": 360,
+          "logging_on": true,
+          "levels": [
+            {
+              "concurrency": 1,
+              "n_games": 1,
+              "n_ok": 1,
+              "wall_sec": 101.984,
+              "batch_gpm": 0.59,
+              "steady_gpm": 0.59,
+              "turns_per_sec": 3.5,
+              "per_core_eff_steady_pct": 100.0,
+              "per_core_eff_batch_pct": 100.0,
+              "sim_sec_mean": 101.64,
+              "sim_sec_p50": 101.64,
+              "sim_sec_p95": 101.64,
+              "parse_sec_mean": 0.3224,
+              "parse_sec_p95": 0.3224,
+              "parse_share_pct": 0.32,
+              "io_mb_mean": 67.182,
+              "io_mb_per_sec": 0.66,
+              "io_breakdown_mb_mean": {
+                "cvtraj": 29.554,
+                "ttraj": 18.934,
+                "dtraj": 5.875,
+                "ctraj": 0.041,
+                "etraj": 0.0,
+                "mtr1": 12.233,
+                "csv": 0.54,
+                "other": 0.005
+              },
+              "coev1_mb_mean": 71.705,
+              "fleet_928_steady_gpm": 4.3,
+              "fleet_928_batch_gpm": 4.3
+            },
+            {
+              "concurrency": 64,
+              "n_games": 64,
+              "n_ok": 64,
+              "wall_sec": 149.239,
+              "batch_gpm": 25.73,
+              "steady_gpm": 29.73,
+              "turns_per_sec": 154.4,
+              "per_core_eff_steady_pct": 78.7,
+              "per_core_eff_batch_pct": 68.1,
+              "sim_sec_mean": 128.773,
+              "sim_sec_p50": 127.736,
+              "sim_sec_p95": 145.359,
+              "parse_sec_mean": 0.3554,
+              "parse_sec_p95": 0.4254,
+              "parse_share_pct": 0.28,
+              "io_mb_mean": 67.28,
+              "io_mb_per_sec": 28.85,
+              "io_breakdown_mb_mean": {
+                "cvtraj": 31.564,
+                "ttraj": 17.787,
+                "dtraj": 5.938,
+                "ctraj": 0.042,
+                "etraj": 0.0,
+                "mtr1": 11.405,
+                "csv": 0.539,
+                "other": 0.005
+              },
+              "coev1_mb_mean": 71.955,
+              "fleet_928_steady_gpm": 215.6,
+              "fleet_928_batch_gpm": 186.5
+            },
+            {
+              "concurrency": 120,
+              "n_games": 120,
+              "n_ok": 120,
+              "wall_sec": 231.071,
+              "batch_gpm": 31.16,
+              "steady_gpm": 35.45,
+              "turns_per_sec": 187.0,
+              "per_core_eff_steady_pct": 50.1,
+              "per_core_eff_batch_pct": 44.0,
+              "sim_sec_mean": 202.644,
+              "sim_sec_p50": 204.486,
+              "sim_sec_p95": 222.468,
+              "parse_sec_mean": 0.4515,
+              "parse_sec_p95": 0.6041,
+              "parse_share_pct": 0.22,
+              "io_mb_mean": 67.097,
+              "io_mb_per_sec": 34.84,
+              "io_breakdown_mb_mean": {
+                "cvtraj": 31.342,
+                "ttraj": 17.753,
+                "dtraj": 5.908,
+                "ctraj": 0.042,
+                "etraj": 0.0,
+                "mtr1": 11.506,
+                "csv": 0.541,
+                "other": 0.005
+              },
+              "coev1_mb_mean": 71.748,
+              "fleet_928_steady_gpm": 257.0,
+              "fleet_928_batch_gpm": 225.9
+            }
+          ],
+          "peak": {
+            "concurrency": 120,
+            "n_games": 120,
+            "n_ok": 120,
+            "wall_sec": 231.071,
+            "batch_gpm": 31.16,
+            "steady_gpm": 35.45,
+            "turns_per_sec": 187.0,
+            "per_core_eff_steady_pct": 50.1,
+            "per_core_eff_batch_pct": 44.0,
+            "sim_sec_mean": 202.644,
+            "sim_sec_p50": 204.486,
+            "sim_sec_p95": 222.468,
+            "parse_sec_mean": 0.4515,
+            "parse_sec_p95": 0.6041,
+            "parse_share_pct": 0.22,
+            "io_mb_mean": 67.097,
+            "io_mb_per_sec": 34.84,
+            "io_breakdown_mb_mean": {
+              "cvtraj": 31.342,
+              "ttraj": 17.753,
+              "dtraj": 5.908,
+              "ctraj": 0.042,
+              "etraj": 0.0,
+              "mtr1": 11.506,
+              "csv": 0.541,
+              "other": 0.005
+            },
+            "coev1_mb_mean": 71.748,
+            "fleet_928_steady_gpm": 257.0,
+            "fleet_928_batch_gpm": 225.9
+          }
+        },
+        "T360_log_off": {
+          "turns": 360,
+          "logging_on": false,
+          "levels": [
+            {
+              "concurrency": 64,
+              "n_games": 64,
+              "n_ok": 64,
+              "wall_sec": 147.958,
+              "batch_gpm": 25.95,
+              "steady_gpm": 29.85,
+              "turns_per_sec": 155.7,
+              "per_core_eff_steady_pct": 79.1,
+              "per_core_eff_batch_pct": 68.7,
+              "sim_sec_mean": 128.625,
+              "sim_sec_p50": 128.052,
+              "sim_sec_p95": 145.775,
+              "parse_sec_mean": 0.0,
+              "parse_sec_p95": 0.0,
+              "parse_share_pct": 0.0,
+              "io_mb_mean": 0.542,
+              "io_mb_per_sec": 0.23,
+              "io_breakdown_mb_mean": {
+                "cvtraj": 0.0,
+                "ttraj": 0.0,
+                "dtraj": 0.0,
+                "ctraj": 0.0,
+                "etraj": 0.0,
+                "mtr1": 0.0,
+                "csv": 0.539,
+                "other": 0.003
+              },
+              "coev1_mb_mean": 0.0,
+              "fleet_928_steady_gpm": 216.4,
+              "fleet_928_batch_gpm": 188.2
+            },
+            {
+              "concurrency": 120,
+              "n_games": 120,
+              "n_ok": 120,
+              "wall_sec": 231.604,
+              "batch_gpm": 31.09,
+              "steady_gpm": 35.74,
+              "turns_per_sec": 186.5,
+              "per_core_eff_steady_pct": 50.5,
+              "per_core_eff_batch_pct": 43.9,
+              "sim_sec_mean": 201.432,
+              "sim_sec_p50": 202.949,
+              "sim_sec_p95": 223.723,
+              "parse_sec_mean": 0.0,
+              "parse_sec_p95": 0.0,
+              "parse_share_pct": 0.0,
+              "io_mb_mean": 0.544,
+              "io_mb_per_sec": 0.28,
+              "io_breakdown_mb_mean": {
+                "cvtraj": 0.0,
+                "ttraj": 0.0,
+                "dtraj": 0.0,
+                "ctraj": 0.0,
+                "etraj": 0.0,
+                "mtr1": 0.0,
+                "csv": 0.541,
+                "other": 0.003
+              },
+              "coev1_mb_mean": 0.0,
+              "fleet_928_steady_gpm": 259.1,
+              "fleet_928_batch_gpm": 225.4
+            }
+          ],
+          "peak": {
+            "concurrency": 120,
+            "n_games": 120,
+            "n_ok": 120,
+            "wall_sec": 231.604,
+            "batch_gpm": 31.09,
+            "steady_gpm": 35.74,
+            "turns_per_sec": 186.5,
+            "per_core_eff_steady_pct": 50.5,
+            "per_core_eff_batch_pct": 43.9,
+            "sim_sec_mean": 201.432,
+            "sim_sec_p50": 202.949,
+            "sim_sec_p95": 223.723,
+            "parse_sec_mean": 0.0,
+            "parse_sec_p95": 0.0,
+            "parse_share_pct": 0.0,
+            "io_mb_mean": 0.544,
+            "io_mb_per_sec": 0.28,
+            "io_breakdown_mb_mean": {
+              "cvtraj": 0.0,
+              "ttraj": 0.0,
+              "dtraj": 0.0,
+              "ctraj": 0.0,
+              "etraj": 0.0,
+              "mtr1": 0.0,
+              "csv": 0.541,
+              "other": 0.003
+            },
+            "coev1_mb_mean": 0.0,
+            "fleet_928_steady_gpm": 259.1,
+            "fleet_928_batch_gpm": 225.4
+          }
+        }
+      },
+      "reconciliation": {
+        "host_vcpus": 128,
+        "fleet_vcpus": 928,
+        "observed_fleet_gpm": "400-512",
+        "mix_table": [
+          {
+            "mix": "100% T200 / 0% T360",
+            "fleet_gpm_log_on": 779.9,
+            "fleet_gpm_log_off": 785.7,
+            "logging_and_parse_tax_pct": 0.74
+          },
+          {
+            "mix": "85% T200 / 15% T360",
+            "fleet_gpm_log_on": 597.5,
+            "fleet_gpm_log_off": 602.1,
+            "logging_and_parse_tax_pct": 0.76
+          },
+          {
+            "mix": "70% T200 / 30% T360",
+            "fleet_gpm_log_on": 484.3,
+            "fleet_gpm_log_off": 488.1,
+            "logging_and_parse_tax_pct": 0.78
+          },
+          {
+            "mix": "60% T200 / 40% T360",
+            "fleet_gpm_log_on": 430.0,
+            "fleet_gpm_log_off": 433.4,
+            "logging_and_parse_tax_pct": 0.79
+          },
+          {
+            "mix": "50% T200 / 50% T360",
+            "fleet_gpm_log_on": 386.6,
+            "fleet_gpm_log_off": 389.7,
+            "logging_and_parse_tax_pct": 0.79
+          },
+          {
+            "mix": "0% T200 / 100% T360",
+            "fleet_gpm_log_on": 257.0,
+            "fleet_gpm_log_off": 259.1,
+            "logging_and_parse_tax_pct": 0.81
+          }
+        ]
+      }
+    }
+  }
+}

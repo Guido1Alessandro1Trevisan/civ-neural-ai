@@ -71,9 +71,12 @@ V3_D_S_EMPIRE = 36
 # Minor binary stream magic & packed record geometry (matches C++ headers byte-for-byte)
 MTR1_MAGIC = 0x3152544D  # "MTR1" (CS & Barbarian)
 TTR1_MAGIC = 0x31525454  # "TTR1" (Tactical Micro)
+TTR2_MAGIC = 0x32525454  # "TTR2" (Tactical Micro + strat_m[32])
 DTR1_MAGIC = 0x31525444  # "DTR1" (Diplomacy)
+DTR2_MAGIC = 0x32525444  # "DTR2" (Diplomacy + strat_m[32])
 CFR1_MAGIC = 0x31524643  # "CFR1" (Civics / Faith / World Congress)
 ETR1_MAGIC = 0x31525445  # "ETR1" (Economic & Great Person)
+_D_STRAT = 32
 
 ROLE_CITY_STATE = 0
 ROLE_BARBARIAN = 1
@@ -572,21 +575,37 @@ def count_packed_traj_records(
     fixed_floats: int,
     cand_stride_floats: int,
     expected_role: Optional[int] = None,
+    alt_magic_extra_floats: Optional[Dict[int, int]] = None,
 ) -> int:
-    """Fast header-only record counter for 20B-header MTR1/TTR1/DTR1/CFR1 streams."""
+    """Fast header-only record counter for 20B-header MTR1/TTR1/TTR2/DTR1/DTR2/CFR1/ETR1 streams."""
     mv = memoryview(data)
     total = len(mv)
     off = 0
     count = 0
     if expected_role is None:
+        v2_magic = -1
+        v2_extra = 0
+        if alt_magic_extra_floats is None:
+            if expected_magic == TTR1_MAGIC:
+                v2_magic = TTR2_MAGIC
+                v2_extra = _D_STRAT
+            elif expected_magic == DTR1_MAGIC:
+                v2_magic = DTR2_MAGIC
+                v2_extra = _D_STRAT
         unpack = _TRAJ_MAGIC_NC_STRUCT.unpack_from
         while off + 20 <= total:
             magic, num_cands = unpack(mv, off)
-            if magic != expected_magic:
+            if magic == expected_magic:
+                extra_f = 0
+            elif v2_magic >= 0 and magic == v2_magic:
+                extra_f = v2_extra
+            elif alt_magic_extra_floats is not None and magic in alt_magic_extra_floats:
+                extra_f = int(alt_magic_extra_floats[magic])
+            else:
                 raise ValueError(f"Bad traj magic at offset {off}: 0x{magic:08X}")
             if num_cands <= 0 or num_cands > max_cands:
                 raise ValueError(f"Invalid num_cands={num_cands} at offset {off}")
-            rec_bytes = 20 + (fixed_floats + num_cands * cand_stride_floats) * 4
+            rec_bytes = 20 + (fixed_floats + extra_f + num_cands * cand_stride_floats) * 4
             if off + rec_bytes > total:
                 break
             off += rec_bytes

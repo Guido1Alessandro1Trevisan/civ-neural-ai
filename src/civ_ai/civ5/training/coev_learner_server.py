@@ -3199,7 +3199,7 @@ def _parse_and_collate_tactical_worker(
     stream_specs: Sequence[Tuple[Any, ...]],
     max_recs: int = 16384,
 ) -> Optional[Dict[str, np.ndarray]]:
-    """ProcessPool worker: decode TTR1 bytes + compute blended rewards + stride + pack NumPy arrays (zero main GIL!)."""
+    """ProcessPool worker: decode TTR1/TTR2 bytes + compute blended rewards + stride + pack NumPy arrays (zero main GIL!)."""
     records: List[TacticalTrajRecord] = []
     rew_list: List[float] = []
     for sp_item in stream_specs:
@@ -3264,6 +3264,15 @@ def _parse_and_collate_tactical_worker(
     old_lp_arr = np.zeros((n,), dtype=np.float32)
     temp_arr = np.ones((n,), dtype=np.float32)
 
+    strat_dim = 0
+    for r in records:
+        if r.strat_m is not None:
+            strat_dim = int(r.strat_m.shape[0])
+            break
+    strat_arr: Optional[np.ndarray] = (
+        np.zeros((n, strat_dim), dtype=np.float32) if strat_dim > 0 else None
+    )
+
     for i, r in enumerate(records):
         k = min(max_k, r.cands.shape[0])
         s_arr[i] = r.s
@@ -3274,8 +3283,10 @@ def _parse_and_collate_tactical_worker(
         act_arr[i] = min(r.chosen_idx, k - 1)
         old_lp_arr[i] = r.log_prob
         temp_arr[i] = max(1e-3, r.temp)
+        if strat_arr is not None and r.strat_m is not None:
+            strat_arr[i] = r.strat_m
 
-    return {
+    out: Dict[str, np.ndarray] = {
         "s": s_arr,
         "cands": c_arr,
         "base_scores": base_arr,
@@ -3286,6 +3297,9 @@ def _parse_and_collate_tactical_worker(
         "temps": temp_arr,
         "rewards": rewards_arr.astype(np.float32, copy=False),
     }
+    if strat_arr is not None:
+        out["strat_m"] = strat_arr
+    return out
 
 
 def _pack_bucketed_diplo_or_civics_np(
@@ -3299,6 +3313,20 @@ def _pack_bucketed_diplo_or_civics_np(
     old_lp_all = np.asarray([r.log_prob for r in records], dtype=np.float32)
     chosen_all = np.asarray([r.chosen_idx for r in records], dtype=np.int64)
     temp_all = np.asarray([max(1e-4, r.temp) for r in records], dtype=np.float32)
+
+    strat_dim = 0
+    for r in records:
+        sm = getattr(r, "strat_m", None)
+        if sm is not None:
+            strat_dim = int(sm.shape[0])
+            break
+    strat_all: Optional[np.ndarray] = None
+    if strat_dim > 0:
+        strat_all = np.zeros((len(records), strat_dim), dtype=np.float32)
+        for idx, r in enumerate(records):
+            sm = getattr(r, "strat_m", None)
+            if sm is not None:
+                strat_all[idx] = sm
 
     by_ep_player: Dict[Tuple[str, int], List[int]] = collections.defaultdict(list)
     buckets_raw: Dict[Tuple[int, int], List[int]] = collections.defaultdict(list)
@@ -3323,7 +3351,7 @@ def _pack_bucketed_diplo_or_civics_np(
         c_arr = np.stack([records[i].cands for i in idxs]).astype(np.float32, copy=False)
         buckets.append((hook_id, num_cands, np.asarray(idxs, dtype=np.int64), b_arr, c_arr))
 
-    return {
+    out: Dict[str, Any] = {
         "s": s_all,
         "z": z_all,
         "hook_id": h_all,
@@ -3334,6 +3362,9 @@ def _pack_bucketed_diplo_or_civics_np(
         "gae_groups": gae_groups,
         "buckets": buckets,
     }
+    if strat_all is not None:
+        out["strat_m"] = strat_all
+    return out
 
 
 def _merge_tactical_parts_np(
@@ -3355,6 +3386,15 @@ def _merge_tactical_parts_np(
     c_arr = np.zeros((n_tot, max_k, TACT_D_C), dtype=np.float32)
     b_arr = np.zeros((n_tot, max_k), dtype=np.float32)
     m_arr = np.zeros((n_tot, max_k), dtype=np.bool_)
+    strat_dim = 0
+    for p in valid:
+        sm = p.get("strat_m")
+        if sm is not None:
+            strat_dim = int(sm.shape[1])
+            break
+    strat_arr: Optional[np.ndarray] = (
+        np.zeros((n_tot, strat_dim), dtype=np.float32) if strat_dim > 0 else None
+    )
     cur = 0
     for p in valid:
         m_p = int(p["hook_ids"].shape[0])
@@ -3362,8 +3402,12 @@ def _merge_tactical_parts_np(
         c_arr[cur : cur + m_p, :k_p] = p["cands"]
         b_arr[cur : cur + m_p, :k_p] = p["base_scores"]
         m_arr[cur : cur + m_p, :k_p] = p["mask"]
+        if strat_arr is not None:
+            sm_p = p.get("strat_m")
+            if sm_p is not None:
+                strat_arr[cur : cur + m_p] = sm_p
         cur += m_p
-    merged = {
+    merged: Dict[str, np.ndarray] = {
         "s": np.concatenate([p["s"] for p in valid], axis=0),
         "cands": c_arr,
         "base_scores": b_arr,
@@ -3374,6 +3418,8 @@ def _merge_tactical_parts_np(
         "temps": np.concatenate([p["temps"] for p in valid], axis=0),
         "rewards": np.concatenate([p["rewards"] for p in valid], axis=0),
     }
+    if strat_arr is not None:
+        merged["strat_m"] = strat_arr
     if n_tot > max_recs:
         stride = np.linspace(0, n_tot - 1, num=max_recs, dtype=np.int64)
         merged = {k: v[stride] for k, v in merged.items()}
@@ -3391,8 +3437,13 @@ def _merge_bucketed_diplo_or_civics_parts(
     gae_groups: List[Tuple[np.ndarray, np.ndarray]] = []
     bucket_map: Dict[Tuple[int, int], Tuple[List[np.ndarray], List[np.ndarray], List[np.ndarray]]] = {}
     offset = 0
+    strat_dim = 0
     for p in valid:
         n_p = int(p["hook_id"].shape[0])
+        if strat_dim == 0:
+            sm = p.get("strat_m")
+            if sm is not None:
+                strat_dim = int(sm.shape[1])
         for idxs_arr, dt_arr in p["gae_groups"]:
             gae_groups.append((idxs_arr + offset, dt_arr))
         for hook_id, num_cands, idxs_arr, b_arr, c_arr in p["buckets"]:
@@ -3412,7 +3463,7 @@ def _merge_bucketed_diplo_or_civics_parts(
             np.concatenate(b_parts, axis=0),
             np.concatenate(c_parts, axis=0),
         ))
-    return {
+    merged: Dict[str, Any] = {
         "s": np.concatenate([p["s"] for p in valid], axis=0),
         "z": np.concatenate([p["z"] for p in valid], axis=0),
         "hook_id": np.concatenate([p["hook_id"] for p in valid], axis=0),
@@ -3423,13 +3474,24 @@ def _merge_bucketed_diplo_or_civics_parts(
         "gae_groups": gae_groups,
         "buckets": buckets,
     }
+    if strat_dim > 0:
+        merged["strat_m"] = np.concatenate(
+            [
+                p["strat_m"]
+                if p.get("strat_m") is not None
+                else np.zeros((int(p["hook_id"].shape[0]), strat_dim), dtype=np.float32)
+                for p in valid
+            ],
+            axis=0,
+        )
+    return merged
 
 
 def _parse_and_collate_diplo_worker(
     stream_specs: Sequence[Tuple[Any, ...]],
     horizon_turns: int = 25,
 ) -> Optional[Dict[str, Any]]:
-    """ProcessPool worker: decode DTR1 bytes + compute_diplo_rewards + pack NumPy arrays (zero main GIL!)."""
+    """ProcessPool worker: decode DTR1/DTR2 bytes + compute_diplo_rewards + pack NumPy arrays (zero main GIL!)."""
     records: List[DiploTrajRecord] = []
     rew_parts: List[np.ndarray] = []
     for sp_item in stream_specs:
@@ -3587,6 +3649,12 @@ def _ppo_update_tactical_fast(
     behav_lp_all = _to_dev(torch.from_numpy(batch_np["old_log_probs"]), device)
     temp_col = _to_dev(torch.from_numpy(batch_np["temps"]), device).unsqueeze(-1)
     rew_all = _to_dev(torch.from_numpy(batch_np["rewards"]), device)
+    strat_np = batch_np.get("strat_m")
+    strat_all: Optional[torch.Tensor] = (
+        _to_dev(torch.from_numpy(strat_np), device)
+        if (strat_np is not None and int(getattr(model, "d_strat", 0)) > 0)
+        else None
+    )
 
     bs = max(1, int(cfg.batch_size))
     num_hooks = int(model.num_hooks)
@@ -3611,7 +3679,10 @@ def _ppo_update_tactical_fast(
         for st_e in range(0, n, eval_bs):
             en_e = min(st_e + eval_bs, n)
             ord_e, inv_e, cnt_e = build_hook_dispatch(hook_np[st_e:en_e], num_hooks, device=device)
-            h_se = model.encode_state(s_all[st_e:en_e])
+            if strat_all is not None:
+                h_se = model.encode_state(s_all[st_e:en_e], strat_m=strat_all[st_e:en_e])
+            else:
+                h_se = model.encode_state(s_all[st_e:en_e])
             h_ses = h_se[ord_e]
             c_es = c_all[st_e:en_e][ord_e]
             base_es = base_all[st_e:en_e][ord_e]
@@ -3701,7 +3772,10 @@ def _ppo_update_tactical_fast(
             )
             with amp_ctx_sp:
                 # Exact equivalent of model.forward_mixed with zero nonzero() GPU syncs
-                h_s = model.encode_state(s_b)
+                if strat_all is not None:
+                    h_s = model.encode_state(s_b, strat_m=strat_all[idx])
+                else:
+                    h_s = model.encode_state(s_b)
                 h_s_s = h_s[order]
                 c_s = c_b[order]
                 base_s = base_b[order]
@@ -3866,17 +3940,31 @@ def _ppo_update_diplo_or_civics_fast(
     bucket_gpu: List[Tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]] = []
     start_lp_all = torch.empty(n, dtype=torch.float32, device=device)
     use_anc = anchor is not None and float(kl_coef) > 0.0
+    strat_np = batch_np.get("strat_m")
+    use_strat = (strat_np is not None) and (int(getattr(model, "d_strat", 0)) > 0)
+    use_anc_strat = use_anc and (strat_np is not None) and (int(getattr(anchor, "d_strat", 0)) > 0)
+    strat_all: Optional[torch.Tensor] = (
+        _to_dev(torch.from_numpy(strat_np), device)
+        if (use_strat or use_anc_strat)
+        else None
+    )
     with torch.no_grad():
         for hook_id, _num_cands, idxs_np, b_arr, c_arr in batch_np["buckets"]:
             idxs_t = _to_dev(torch.from_numpy(idxs_np), device)
             b_t = _to_dev(torch.from_numpy(b_arr), device)
             c_t = _to_dev(torch.from_numpy(c_arr), device)
-            st_l = model.score_hook(hook_id, s_all[idxs_t], z_all[idxs_t], b_t, c_t).float()
+            if use_strat and strat_all is not None:
+                st_l = model.score_hook(hook_id, s_all[idxs_t], z_all[idxs_t], b_t, c_t, strat_m=strat_all[idxs_t]).float()
+            else:
+                st_l = model.score_hook(hook_id, s_all[idxs_t], z_all[idxs_t], b_t, c_t).float()
             st_behav_lp = F.log_softmax(st_l / temp_col[idxs_t], dim=-1)
             start_lp_all[idxs_t] = st_behav_lp.gather(-1, chosen_all[idxs_t].unsqueeze(-1)).squeeze(-1)
             anc_lp_t: Optional[torch.Tensor] = None
             if use_anc and anchor is not None:
-                anc_l = anchor.score_hook(hook_id, s_all[idxs_t], z_all[idxs_t], b_t, c_t)
+                if use_anc_strat and strat_all is not None:
+                    anc_l = anchor.score_hook(hook_id, s_all[idxs_t], z_all[idxs_t], b_t, c_t, strat_m=strat_all[idxs_t])
+                else:
+                    anc_l = anchor.score_hook(hook_id, s_all[idxs_t], z_all[idxs_t], b_t, c_t)
                 anc_lp_t = F.log_softmax(anc_l if unscaled_kl_ent else (anc_l / temp_col[idxs_t]), dim=-1)
             bucket_gpu.append((hook_id, idxs_t, b_t, c_t, anc_lp_t))
         rho_pg_all = torch.clamp(torch.exp(torch.clamp(start_lp_all - behav_lp_all, -10.0, 10.0)), max=clip_rho_v)
@@ -3932,7 +4020,10 @@ def _ppo_update_diplo_or_civics_fast(
                     else contextlib.nullcontext()
                 )
                 with amp_ctx_sp:
-                    logits = model.score_hook(hook_id, s_mb, z_mb, b_mb, c_mb).float()
+                    if use_strat and strat_all is not None:
+                        logits = model.score_hook(hook_id, s_mb, z_mb, b_mb, c_mb, strat_m=strat_all[g_idx]).float()
+                    else:
+                        logits = model.score_hook(hook_id, s_mb, z_mb, b_mb, c_mb).float()
                     behav_log_probs = F.log_softmax(logits / temp_mb, dim=-1)
                     new_lp = behav_log_probs.gather(-1, act_mb.unsqueeze(-1)).squeeze(-1)
                     reg_log_probs = F.log_softmax(logits, dim=-1) if unscaled_kl_ent else behav_log_probs

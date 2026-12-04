@@ -98,6 +98,15 @@ enum Mode : uint8_t {
     MODE_GREEDY   = 3
 };
 
+// Wave 9: Dynamic Per-Opponent Memory [Trust, Grudge, Fear, Greed].
+// Strictly updated from human-visible diplomatic/public/revealed events (zero fog-of-war peeks).
+struct OpponentMemory {
+    float trust;  // [-1, 1]: DoFs, war aid / co-op wars (+), backstabs / broken promises / denouncements (-)
+    float grudge; // [ 0, 1]: wonder snipes (met builder), forward settles (revealed), culture bombs, broken promises, backstabs
+    float fear;   // [ 0, 1]: close hostile/war neighbor military ratio & surprise war / backstab threat
+    float greed;  // [ 0, 1]: rival wonder builder / runaway competitor / contested borders
+};
+
 #pragma pack(push, 1)
 struct WeightHeader {
     uint32_t magic;
@@ -467,6 +476,8 @@ public:
         std::memset(m_dealCacheBucket, 0, sizeof(m_dealCacheBucket));
         std::memset(m_zCacheValid, 0, sizeof(m_zCacheValid));
         for (int i = 0; i < NN_MAX_PLAYERS; ++i) m_zCacheCiv[i] = -1;
+        std::memset(m_oppMem, 0, sizeof(m_oppMem));
+        for (int i = 0; i < NN_MAX_PLAYERS; ++i) m_oppMemLastDecayTurn[i] = -1;
         InvalidateTurnCachesLocked();
         InitFromEnv();
     }
@@ -493,6 +504,8 @@ public:
         std::memset(m_zOverride, 0, sizeof(m_zOverride));
         std::memset(m_zCacheValid, 0, sizeof(m_zCacheValid));
         for (int i = 0; i < NN_MAX_PLAYERS; ++i) m_zCacheCiv[i] = -1;
+        std::memset(m_oppMem, 0, sizeof(m_oppMem));
+        for (int i = 0; i < NN_MAX_PLAYERS; ++i) m_oppMemLastDecayTurn[i] = -1;
         m_weightsLoaded = false;
         m_hasStratAdapter = false;
         m_loadedVersion = 0u;
@@ -602,8 +615,75 @@ public:
         std::memset(m_dealCacheBucket, 0, sizeof(m_dealCacheBucket));
         std::memset(m_zCacheValid, 0, sizeof(m_zCacheValid));
         for (int i = 0; i < NN_MAX_PLAYERS; ++i) m_zCacheCiv[i] = -1;
+        std::memset(m_oppMem, 0, sizeof(m_oppMem));
+        for (int i = 0; i < NN_MAX_PLAYERS; ++i) m_oppMemLastDecayTurn[i] = -1;
         InvalidateTurnCachesLocked();
         m_counter.store(0, std::memory_order_relaxed);
+    }
+
+    // ---- Wave 9: Dynamic Per-Opponent Memory [Trust, Grudge, Fear, Greed] ----
+    void RecordOpponentEvent(int observer_id, int subject_id, float dTrust, float dGrudge, float dFear, float dGreed) {
+        if (observer_id < 0 || observer_id >= NN_MAX_PLAYERS || subject_id < 0 || subject_id >= NN_MAX_PLAYERS || observer_id == subject_id) {
+            return;
+        }
+#if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
+        std::lock_guard<std::mutex> lk(m_mutex);
+#endif
+        OpponentMemory& m = m_oppMem[observer_id][subject_id];
+        m.trust  = ClampF(m.trust  + dTrust,  -1.0f, 1.0f);
+        m.grudge = ClampF(m.grudge + dGrudge,  0.0f, 1.0f);
+        m.fear   = ClampF(m.fear   + dFear,    0.0f, 1.0f);
+        m.greed  = ClampF(m.greed  + dGreed,   0.0f, 1.0f);
+    }
+
+    bool DecayOpponentMemoryOncePerTurn(int observer_id, int turn, float decay = 0.985f) {
+        if (observer_id < 0 || observer_id >= NN_MAX_PLAYERS || turn < 0) {
+            return false;
+        }
+#if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
+        std::lock_guard<std::mutex> lk(m_mutex);
+#endif
+        if (m_oppMemLastDecayTurn[observer_id] == turn) {
+            return false;
+        }
+        m_oppMemLastDecayTurn[observer_id] = turn;
+        for (int j = 0; j < NN_MAX_PLAYERS; ++j) {
+            OpponentMemory& m = m_oppMem[observer_id][j];
+            m.trust  *= decay;
+            m.grudge *= decay;
+            m.fear   *= decay;
+            m.greed  *= decay;
+            if (std::fabs(m.trust)  < 1e-4f) m.trust  = 0.0f;
+            if (m.grudge < 1e-4f) m.grudge = 0.0f;
+            if (m.fear   < 1e-4f) m.fear   = 0.0f;
+            if (m.greed  < 1e-4f) m.greed  = 0.0f;
+        }
+        return true;
+    }
+
+    void UpdateOpponentFearGreedEMA(int observer_id, int subject_id, float targetFear, float targetGreed, float alpha = 0.15f) {
+        if (observer_id < 0 || observer_id >= NN_MAX_PLAYERS || subject_id < 0 || subject_id >= NN_MAX_PLAYERS || observer_id == subject_id) {
+            return;
+        }
+#if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
+        std::lock_guard<std::mutex> lk(m_mutex);
+#endif
+        OpponentMemory& m = m_oppMem[observer_id][subject_id];
+        const float tF = ClampF(targetFear,  0.0f, 1.0f);
+        const float tG = ClampF(targetGreed, 0.0f, 1.0f);
+        m.fear  = ClampF(m.fear  + alpha * (tF - m.fear),  0.0f, 1.0f);
+        m.greed = ClampF(m.greed + alpha * (tG - m.greed), 0.0f, 1.0f);
+    }
+
+    OpponentMemory GetOpponentMemory(int observer_id, int subject_id) const {
+        OpponentMemory zero = { 0.0f, 0.0f, 0.0f, 0.0f };
+        if (observer_id < 0 || observer_id >= NN_MAX_PLAYERS || subject_id < 0 || subject_id >= NN_MAX_PLAYERS || observer_id == subject_id) {
+            return zero;
+        }
+#if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
+        std::lock_guard<std::mutex> lk(m_mutex);
+#endif
+        return m_oppMem[observer_id][subject_id];
     }
 
     bool GetCachedZ(int player_id, int civ_id, float out_z[D_Z]) const {
@@ -1267,6 +1347,8 @@ private:
     bool                  m_zCacheValid[NN_MAX_PLAYERS];
     int                   m_zCacheCiv[NN_MAX_PLAYERS];
     float                 m_zCache[NN_MAX_PLAYERS][D_Z];
+    OpponentMemory        m_oppMem[NN_MAX_PLAYERS][NN_MAX_PLAYERS];
+    int                   m_oppMemLastDecayTurn[NN_MAX_PLAYERS];
     mutable HsCacheEntry        m_hsCache[NN_MAX_PLAYERS];
     mutable StratBiasCacheEntry m_stratCache[NN_MAX_PLAYERS];
     mutable std::mutex    m_mutex;
@@ -1577,6 +1659,9 @@ inline void FillPartnerBaseFeatures(
             trust = 1.0f;
         }
     }
+    const OpponentMemory om = DiploCollabPolicy::Instance().GetOpponentMemory(
+        static_cast<int>(pMe->GetID()), static_cast<int>(ePartner));
+    trust = ClampF(trust + 0.5f * om.trust - 0.5f * om.grudge, -1.0f, 1.0f);
 
     const int myTechs = GET_TEAM(pMe->getTeam()).GetTeamTechs()->GetNumTechsKnown();
     const int partnerTechs = GET_TEAM(kPartner.getTeam()).GetTeamTechs()->GetNumTechsKnown();

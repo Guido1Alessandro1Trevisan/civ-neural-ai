@@ -1,0 +1,102 @@
+# Wave 11 Lazy PlanMemoryGRU Cadence Fix (C++ <-> Python bit-exact parity).
+#
+# Root cause (confirmed by Gate 0 + Audit 1: mean|lp_diff|=0.007, max=0.258 on Turn-0 games):
+#   CvPlayerAI::doTurn() unconditionally called CivNN::UpdatePlanMemory(this) at the start
+#   of every turn using pre-hook start-of-turn s[0:36] (e.g. numCities=0 before Turn-0
+#   capital founding) and even on silent no-hook turns, whereas Python's
+#   CivNeuralPolicyNetV3.unroll_plan_memory() ticks PlanMemoryGRU only on logged hook turns
+#   using the first logged hook's exact s[0:36], z[0:10], civ_id -> m_t = GRU(m_{t-1}, s_t),
+#   and uses that same m_t for every hook on turn t (starting from m_{-1} = 0).
+#
+# Fix (2 files):
+#   1. cpp/policy/CivNeuralPolicyV3.h (installed as CvGameCoreDLL_Expansion2/CivNeuralPolicyV2.h):
+#      - Lazily call UpdatePlanMemory(turn, player_id, uCiv, z, s) inside SelectAction()
+#        (after num_cands <= 1 early exit, when wPtr != NULL) and LogBaselineDecision()
+#        (guarded on num_cands > 1, m_logFile != NULL, IsPrimaryFor, and m_weightsLoaded)
+#        immediately before GetPlanMemory / ScoreCandidates / WriteTrajectory.
+#      - Guard GetPlanMemory / UpdatePlanMemory with m_mutex outside GameCoreDLL (0 DLL cost).
+#      - Preserves ResetPlanMemory() (m_lastPlanTurn = -1, m_plan = 0) and NNST
+#        SavePlanState / LoadPlanState (preserves both m_plan and m_lastPlanTurn).
+#   2. CvGameCoreDLL_Expansion2/CvPlayerAI.cpp (after hooks_v2_r3_fast.diff + hooks_econ.diff):
+#      - Remove the unconditional CivNN::UpdatePlanMemory(this) call in CvPlayerAI::doTurn().
+#
+# Apply (AFTER Experiment #1 finishes; then copy updated CivNeuralPolicyV3.h -> CivNeuralPolicyV2.h):
+#   (cd "$CIV_REPO" && awk '/^diff --git a\/cpp\/policy\//,/^diff --git a\/CvGameCoreDLL_Expansion2\//{if(/^diff --git a\/CvGameCoreDLL_Expansion2\//)exit;print}' cpp/patches/w11_lazy_plan_gru.diff | patch -p1 --fuzz=0)
+#   cp -f "$CIV_REPO/cpp/policy/CivNeuralPolicyV3.h" "$DLL_DIR/CvGameCoreDLL_Expansion2/CivNeuralPolicyV2.h"
+#   (cd "$DLL_DIR" && awk '/^diff --git a\/CvGameCoreDLL_Expansion2\//,0' "$CIV_REPO/cpp/patches/w11_lazy_plan_gru.diff" | patch -p1 -l --fuzz=0)
+
+diff --git a/cpp/policy/CivNeuralPolicyV3.h b/cpp/policy/CivNeuralPolicyV3.h
+--- a/cpp/policy/CivNeuralPolicyV3.h
++++ b/cpp/policy/CivNeuralPolicyV3.h
+@@ -1148,10 +1148,14 @@
+             std::memset(out_m, 0, sizeof(float) * D_M);
+             return;
+         }
++#if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
++        std::lock_guard<std::mutex> lk(m_mutex);
++#endif
+         std::memcpy(out_m, m_plan[player_id], sizeof(float) * D_M);
+     }
+ 
+-    // Once-per-turn 32D Plan Memory GRU update.
++    // Lazy once-per-(player_id, turn) 32D Plan Memory GRU update (invoked by SelectAction /
++    // LogBaselineDecision on the first eligible hook with num_cands > 1 per turn).
+     // x_m = concat(s[0:36], z[0:10], e_civ[0:16], m_prev[0:32])  (dim 94)
+     // g = sigmoid(W_mg @ x_m + b_mg); cand = tanh(W_mc @ x_m + b_mc)
+     // m_new = (1 - g) * m_prev + g * cand
+@@ -1163,6 +1167,9 @@
+         const float s_emp[D_S_EMP]
+     ) {
+         if (player_id >= NN_MAX_PLAYERS) return;
++#if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
++        std::lock_guard<std::mutex> lk(m_mutex);
++#endif
+         const int iTurn = static_cast<int>(turn);
+         if (iTurn < m_lastPlanTurn[player_id] || (iTurn == 0 && m_lastPlanTurn[player_id] != 0)) {
+             std::memset(m_plan[player_id], 0, sizeof(float) * D_M);
+@@ -1565,6 +1572,12 @@
+             : (IsOppFor(static_cast<int>(player_id)) ? m_oppW : NULL);
+ 
+         const uint8_t uCiv = static_cast<uint8_t>(ClampCiv(static_cast<int>(civ_id)));
++        // Lazily tick PlanMemoryGRU once per (player_id, turn) using this hook's exact
++        // s[0:36] & z[0:10] before scoring/logging, matching Python unroll_plan_memory
++        // bit-for-bit (skips silent no-hook turns and num_cands <= 1 forced choices).
++        if (wPtr != NULL) {
++            UpdatePlanMemory(turn, player_id, uCiv, z, s);
++        }
+         float m[D_M];
+         GetPlanMemory(player_id, m);
+ 
+@@ -1645,11 +1658,14 @@
+         const float* cands,
+         int chosen_idx
+     ) {
+-        if (num_cands <= 0 || !m_logFile || !IsPrimaryFor(static_cast<int>(player_id))) return;
++        if (num_cands <= 1 || !m_logFile || !IsPrimaryFor(static_cast<int>(player_id))) return;
+         if (num_cands > MAX_CANDS) num_cands = MAX_CANDS;
+         if (chosen_idx < 0 || chosen_idx >= num_cands) chosen_idx = 0;
+ 
+         const uint8_t uCiv = static_cast<uint8_t>(ClampCiv(static_cast<int>(civ_id)));
++        if (m_weightsLoaded) {
++            UpdatePlanMemory(turn, player_id, uCiv, z, s);
++        }
+         float m[D_M];
+         GetPlanMemory(player_id, m);
+ 
+diff --git a/CvGameCoreDLL_Expansion2/CvPlayerAI.cpp b/CvGameCoreDLL_Expansion2/CvPlayerAI.cpp
+--- a/CvGameCoreDLL_Expansion2/CvPlayerAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvPlayerAI.cpp
+@@ -108,11 +108,8 @@ void CvPlayerAI::doTurn()
+ 	PRECONDITION(getPersonalityType() != NO_LEADER, "getPersonalityType() is not expected to be equal with NO_LEADER");
+ 	PRECONDITION(getLeaderType() != NO_LEADER, "getLeaderType() is not expected to be equal with NO_LEADER");
+ 	PRECONDITION(getCivilizationType() != NO_CIVILIZATION, "getCivilizationType() is not expected to be equal with NO_CIVILIZATION");
+-
+-	if (isMajorCiv() && !isHuman())
+-	{
+-		CivNN::UpdatePlanMemory(this);
+-	}
++	// PlanMemoryGRU ticks lazily inside CivNN::Policy::SelectAction / LogBaselineDecision
++	// on the first eligible hook (num_cands > 1) per (player_id, turn), matching Python unroll_plan_memory.
+ 
+ 	if (!isHuman(ISHUMAN_AI_UNITS))
+ 	{
