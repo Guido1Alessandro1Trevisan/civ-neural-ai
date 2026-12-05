@@ -501,6 +501,8 @@ def run_production_learner(args: argparse.Namespace) -> int:
         max_policy_lag=args.max_policy_lag,
         lr_actor=args.lr_actor,
         lr_critic=args.lr_critic,
+        ema_start_upd=1 if args.phase == "P4" else 75,
+        kl_ema_coef=0.018 if args.phase == "P4" else 0.010,
         work_dir=str(work_dir),
         torch_compile=False,
     )
