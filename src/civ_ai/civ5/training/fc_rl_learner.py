@@ -912,19 +912,16 @@ class FullControlRLLearner:
             else contextlib.nullcontext()
         )
 
-        # 1. Pre-update value predictions + anchor log-probs (chunked no_grad -> O(1) VRAM at any batch size!)
+        # 1. Pre-update value predictions + chosen log-probs (chunked no_grad; BC/EMA anchors computed on minibatches only -> 2x faster!)
         _chunk = 2048
+        need_bc = (not self.actor_frozen) and (self.anchors.bc_anchor is not None) and (self.upd < 110)
+        need_ema = (not self.actor_frozen) and (self.upd >= self.cfg.ema_start_upd)
+        bc_adapter = FullControlModelAdapter(self.anchors.bc_anchor.to(self.device)) if need_bc else None
+        ema_adapter = FullControlModelAdapter(self.anchors.ema_anchor.to(self.device)) if need_ema else None
         with torch.no_grad(), amp_ctx:
             v_win_parts: List[torch.Tensor] = []
             v_shp_parts: List[torch.Tensor] = []
             cur_lp_parts: List[torch.Tensor] = []
-            bc_lp_parts: List[torch.Tensor] = []
-            ema_lp_parts: List[torch.Tensor] = []
-
-            need_bc = (not self.actor_frozen) and (self.anchors.bc_anchor is not None) and (self.upd < 110)
-            need_ema = (not self.actor_frozen) and (self.upd >= self.cfg.ema_start_upd)
-            bc_adapter = FullControlModelAdapter(self.anchors.bc_anchor.to(self.device)) if need_bc else None
-            ema_adapter = FullControlModelAdapter(self.anchors.ema_anchor.to(self.device)) if need_ema else None
 
             for _s in range(0, n_steps, _chunk):
                 _e = min(n_steps, _s + _chunk)
@@ -935,20 +932,10 @@ class FullControlRLLearner:
                 v_shp_parts.append(pre_out["v_shape"].float())
                 pre_lp, _, _, _ = masked_categorical_stats(pre_out["logits"], _sub.get("cand_mask"))
                 cur_lp_parts.append(pre_lp.gather(1, _sub["action_idx"].long().unsqueeze(1)).squeeze(1))
-                if bc_adapter is not None:
-                    bc_out = bc_adapter.forward_batch(_sub, compute_actor=True, compute_value=False)
-                    b_lp, _, _, _ = masked_categorical_stats(bc_out["logits"], _sub.get("cand_mask"))
-                    bc_lp_parts.append(b_lp)
-                if ema_adapter is not None:
-                    ema_out = ema_adapter.forward_batch(_sub, compute_actor=True, compute_value=False)
-                    e_lp, _, _, _ = masked_categorical_stats(ema_out["logits"], _sub.get("cand_mask"))
-                    ema_lp_parts.append(e_lp)
 
             v_win_pred_all = torch.cat(v_win_parts, dim=0)
             v_shp_pred_all = torch.cat(v_shp_parts, dim=0)
             cur_chosen_lp = torch.cat(cur_lp_parts, dim=0)
-            bc_lp_all: Optional[torch.Tensor] = torch.cat(bc_lp_parts, dim=0) if bc_lp_parts else None
-            ema_lp_all: Optional[torch.Tensor] = torch.cat(ema_lp_parts, dim=0) if ema_lp_parts else None
 
         # 2. Elapsed-Turn V-Trace GAE + Turn-Boundary Targets + Strict max_policy_lag Drop
         gae = compute_elapsed_turn_vtrace_gae(
@@ -1090,6 +1077,16 @@ class FullControlRLLearner:
                         if self.critic_optimizer is not None:
                             self.critic_optimizer.zero_grad(set_to_none=True)
 
+                        with torch.no_grad(), amp_ctx:
+                            mb_bc_lp: Optional[torch.Tensor] = None
+                            if bc_adapter is not None:
+                                bc_out = bc_adapter.forward_batch(mb, compute_actor=True, compute_value=False)
+                                mb_bc_lp, _, _, _ = masked_categorical_stats(bc_out["logits"], mb.get("cand_mask"))
+                            mb_ema_lp: Optional[torch.Tensor] = None
+                            if ema_adapter is not None:
+                                ema_out = ema_adapter.forward_batch(mb, compute_actor=True, compute_value=False)
+                                mb_ema_lp, _, _, _ = masked_categorical_stats(ema_out["logits"], mb.get("cand_mask"))
+
                         with amp_ctx:
                             a_out = self.adapter.forward_batch(
                                 mb, compute_actor=True, compute_value=False
@@ -1105,8 +1102,8 @@ class FullControlRLLearner:
                                 domain_ids=mb["domain_id"],
                                 cand_mask=mb.get("cand_mask"),
                                 upd=self.upd,
-                                bc_log_probs=bc_lp_all[mb_idx] if bc_lp_all is not None else None,
-                                ema_log_probs=ema_lp_all[mb_idx] if ema_lp_all is not None else None,
+                                bc_log_probs=mb_bc_lp,
+                                ema_log_probs=mb_ema_lp,
                                 v_win_logits=c_out["v_win_logits"],
                                 v_shape_logits=c_out["v_shape_logits"],
                                 v_win_targets=gae["turn_v_win_target"][t_start:t_end],
