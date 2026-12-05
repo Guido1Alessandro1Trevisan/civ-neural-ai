@@ -654,7 +654,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
         max_policy_lag=args.max_policy_lag,
         lr_actor=args.lr_actor,
         lr_critic=args.lr_critic,
-        ema_start_upd=1 if args.phase == "P4" else 75,
+        ema_start_upd=int(args.ema_start_upd) if args.ema_start_upd > 0 else (1 if args.phase == "P4" else 75),
         kl_ema_coef=0.010,
         work_dir=str(work_dir),
         torch_compile=False,
@@ -752,6 +752,31 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_IMMORTAL", 100, "immortal_100"
                     else:
                         opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_DEITY", 100, "deity_100"
+                elif args.phase == "P4" and args.curriculum == "progressive_boss":
+                    # Strict <=18% hard-exposure progressive boss-raid ladder (AGENTS.md Rule #4):
+                    # - At r_idx==0 (fair_prince): 15% 6-seat self-play, 75% Fair Prince, 10% standing boss (5% King, 3% Emp, 2% Deity)
+                    # - At r_idx>=1 (hard rungs): 20% 6-seat self-play, 62% Fair Prince retention, 18% hard (12% current rung + 6% Deity/next)
+                    s100 = mc % 100
+                    if r_idx == 0:
+                        if s100 < 15:
+                            opp_kind, fc_mask, h, pct, rlabel = "self_play", 63, "HANDICAP_PRINCE", 100, "self_play_6seat"
+                        elif s100 < 90:
+                            opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_PRINCE", 100, "fair_prince"
+                        elif s100 < 95:
+                            opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_KING", 100, "king_100"
+                        elif s100 < 98:
+                            opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_EMPEROR", 100, "emperor_100"
+                        else:
+                            opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_DEITY", 100, "deity_100"
+                    else:
+                        if s100 < 20:
+                            opp_kind, fc_mask, h, pct, rlabel = "self_play", 63, "HANDICAP_PRINCE", 100, "self_play_6seat"
+                        elif s100 < 82:
+                            opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_PRINCE", 100, "fair_prince"
+                        elif s100 < 94:
+                            opp_kind, fc_mask, h, pct, rlabel = "cp", 1, opp_h, opp_pct, rung_name
+                        else:
+                            opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_DEITY", 100, "deity_100"
                 elif args.phase == "P4" and args.curriculum == "progressive":
                     # Auto-promoting ZPD Progressive Ladder:
                     # 15% 6-seat self-play (~45% of trajs), 10% Fair Prince retention,
@@ -1257,7 +1282,8 @@ def main() -> int:
     ap.add_argument("--max-policy-lag", type=int, default=4)
     ap.add_argument("--lr-actor", type=float, default=1.5e-4)
     ap.add_argument("--lr-critic", type=float, default=4.0e-4)
-    ap.add_argument("--curriculum", choices=("mix", "progressive", "deity_direct"), default="mix")
+    ap.add_argument("--curriculum", choices=("mix", "progressive", "progressive_boss", "deity_direct"), default="mix")
+    ap.add_argument("--ema-start-upd", type=int, default=0)
     ap.add_argument("--start-rung", type=int, default=0)
     ap.add_argument("--turns", type=int, default=220)
     ap.add_argument("--full-turns", type=int, default=360)
