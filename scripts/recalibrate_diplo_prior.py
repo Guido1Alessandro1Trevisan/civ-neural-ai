@@ -39,10 +39,11 @@ from civ_ai.civ5.models.pure_civformer import (
     export_cvfc_binary,
 )
 from civ_ai.civ5.training.fc_rl_learner import FullControlModelAdapter
+from civ_ai.civ5.training.fc_rl_ops import DOMAIN_TO_ID
 from civ_ai.civ5.training.fct1_stream_reader import cpp_fct1_to_rl_trajectory
 
 
-SUB_DIPLO = 12
+SUB_DIPLO = DOMAIN_TO_ID["DIPLOMACY_PROACTIVE"]
 
 
 def _build_diplo_soft_target(cand_feat: np.ndarray, k: int, turn: int) -> np.ndarray | None:
@@ -129,19 +130,34 @@ def _build_diplo_soft_target(cand_feat: np.ndarray, k: int, turn: int) -> np.nda
     return probs
 
 
-def _collate_steps(trajs: List[Dict[str, Any]], indices_list: List[np.ndarray]) -> Dict[str, torch.Tensor]:
+def _collate_steps(trajs: List[Dict[str, Any]], indices_list: List[np.ndarray]) -> Dict[str, Any]:
     keys = [
-        "world_feat", "world_type_id", "world_mask", "world_hex_qr", "world_rel_id",
-        "domain_id", "actor_feat", "cand_feat", "cand_ptr", "cand_mask",
-        "mem_prev", "plan_prev",
+        "world_feat", "world_type", "world_mask", "world_hex_qr", "world_rel",
+        "sub_id", "domain_id", "act_feat", "act_qr",
+        "cand_feat", "cand_ptr", "cand_verb", "cand_rel_qr", "cand_mask",
+        "mem_prev",
     ]
     out: Dict[str, List[np.ndarray]] = {k: [] for k in keys}
+    max_k = 0
     for tr, idx in zip(trajs, indices_list):
         if idx.size == 0:
             continue
+        max_k = max(max_k, int(np.asarray(tr["cand_feat"]).shape[1]))
+    for tr, idx in zip(trajs, indices_list):
+        if idx.size == 0:
+            continue
+        k_tr = int(np.asarray(tr["cand_feat"]).shape[1])
+        pad_k = max_k - k_tr
         for k in keys:
-            out[k].append(np.asarray(tr[k])[idx])
-    return {k: torch.from_numpy(np.concatenate(v, axis=0)) for k, v in out.items() if v}
+            arr = np.asarray(tr[k])[idx]
+            if pad_k > 0 and k.startswith("cand_"):
+                pad_widths = [(0, 0)] * arr.ndim
+                pad_widths[1] = (0, pad_k)
+                arr = np.pad(arr, pad_widths, mode="constant", constant_values=0)
+            out[k].append(arr)
+    res: Dict[str, Any] = {k: torch.from_numpy(np.concatenate(v, axis=0)) for k, v in out.items() if v}
+    res["map_w"] = int(trajs[0].get("map_w", 66))
+    return res
 
 
 def main() -> int:
@@ -188,7 +204,7 @@ def main() -> int:
         dom = np.asarray(tr["domain_id"])
         cf = np.asarray(tr["cand_feat"])
         cm = np.asarray(tr["cand_mask"])
-        turns = np.asarray(tr["turn"])
+        turns = np.asarray(tr.get("turns", tr.get("turn")))
         k_max = cf.shape[1]
 
         d_idxs = []
@@ -207,18 +223,26 @@ def main() -> int:
             o_all = rng.choice(o_all, size=600, replace=False)
         other_idx_list.append(o_all.astype(np.int64))
 
+    max_k_all = max(int(np.asarray(tr["cand_feat"]).shape[1]) for tr in trajs)
+    padded_targets = []
+    for t in diplo_targets:
+        if t.shape[0] < max_k_all:
+            t = np.pad(t, (0, max_k_all - t.shape[0]), mode="constant", constant_values=0.0)
+        padded_targets.append(t)
     diplo_batch = _collate_steps(trajs, diplo_idx_list)
     other_batch = _collate_steps(trajs, other_idx_list)
-    tgt_t = torch.from_numpy(np.stack(diplo_targets, axis=0)).to(dev)
+    tgt_t = torch.from_numpy(np.stack(padded_targets, axis=0)).to(dev)
     n_diplo = tgt_t.shape[0]
     n_other = other_batch["domain_id"].shape[0]
     print(f"[recal-diplo] arch={arch} n_diplo={n_diplo} n_other={n_other}", flush=True)
     assert n_diplo >= 10, f"Too few diplo frames ({n_diplo})"
 
     for k in diplo_batch:
-        diplo_batch[k] = diplo_batch[k].to(dev)
+        if isinstance(diplo_batch[k], torch.Tensor):
+            diplo_batch[k] = diplo_batch[k].to(dev)
     for k in other_batch:
-        other_batch[k] = other_batch[k].to(dev)
+        if isinstance(other_batch[k], torch.Tensor):
+            other_batch[k] = other_batch[k].to(dev)
 
     # Snapshot reference logits on non-diplo domains & before-stats on diplo
     model.eval()
@@ -241,8 +265,8 @@ def main() -> int:
         # Mini-batch diplo + anchor other
         di = torch.randint(0, n_diplo, (min(256, n_diplo),), device=dev)
         oi = torch.randint(0, n_other, (min(512, n_other),), device=dev)
-        db = {k: v[di] for k, v in diplo_batch.items()}
-        ob = {k: v[oi] for k, v in other_batch.items()}
+        db = {k: (v[di] if isinstance(v, torch.Tensor) else v) for k, v in diplo_batch.items()}
+        ob = {k: (v[oi] if isinstance(v, torch.Tensor) else v) for k, v in other_batch.items()}
 
         d_logits = adapter.forward_batch(db)["logits"].float()
         d_mask = db["cand_mask"].bool()

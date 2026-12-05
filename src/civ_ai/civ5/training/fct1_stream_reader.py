@@ -554,30 +554,44 @@ def _parse_final_rank(meta: Optional[Mapping[str, Any]], outcome: Optional[CppOu
 
 
 def _estimate_empire_vts_proxy(emp_feat: np.ndarray) -> float:
-    """Strict human-FoW real-economy score proxy in `[0, 1]` from `[EMP]` features (zero wonders)."""
-    cities = float(emp_feat[2])    # log1p(numCities) / 3.0
-    pop = float(emp_feat[3])       # log1p(totalPop) / 5.0
-    sci = float(emp_feat[6])       # log1p(sciencePT) / 6.0
-    cult = float(emp_feat[7])      # log1p(culturePT) / 6.0
-    prod = float(emp_feat[9])      # log1p(prodPT) / 6.0
-    techs = float(emp_feat[16])    # numTechs / 80.0
-    hap = float(emp_feat[10])      # excessHappiness / 20.0
-    at_war = float(emp_feat[15])   # active major wars normalized
-    unhappy_pen = 0.12 if float(emp_feat[21]) > 0.5 else 0.0
-    # Severe penalty for rebel-zone unhappiness (excessHappiness <= -9, i.e. hap <= -0.45)
-    rebel_pen = 0.25 if hap <= -0.45 else 0.0
-    # Penalize suicidal multi-front total war while still allowing focused 1-front wars
+    """Strict human-FoW real-economy + solvency score proxy in `[0, 1]` from `[EMP]` features (zero wonders)."""
+    cities = float(emp_feat[2])           # EF_CITIES_LOG: log1p(numCities) / 3.0
+    pop = float(emp_feat[3])              # EF_POP_LOG: log1p(totalPop) / 5.0
+    gold_log = float(emp_feat[4])         # EF_GOLD_LOG: log1p(max(0, treasury)) / 8.0
+    gpt = float(emp_feat[5])              # EF_GPT_NORM: clamp(netGPT / 100.0, -2, 4)
+    sci = float(emp_feat[6])              # EF_SCIENCE_LOG: log1p(sciencePT) / 6.0
+    cult = float(emp_feat[7])             # EF_CULTURE_LOG: log1p(culturePT) / 6.0
+    prod = float(emp_feat[9])             # EF_PROD_LOG: log1p(prodPT) / 6.0
+    hap = float(emp_feat[10])             # EF_HAPPINESS_NORM: clamp(netHappiness / 20.0, -2, 3)
+    mil_log = float(emp_feat[12])         # EF_NUM_MIL_LOG: log1p(numCombatUnits) / 4.0
+    wrk_per_city = float(emp_feat[13])    # EF_NUM_WORKERS_NORM: numWorkers / max(1, numCities)
+    at_war = float(emp_feat[15])          # EF_AT_WAR_COUNT: clamp(numMajorWars / 4.0, 0, 2)
+    techs = float(emp_feat[16])           # EF_NUM_TECHS_NORM: numTechs / 80.0
+    supply_ratio = float(emp_feat[20])    # EF_SUPPLY_RATIO: unitsSupplied / unitSupplyCap
+    is_unhappy = float(emp_feat[21]) > 0.5
+    rank_norm = float(emp_feat[23])       # EF_SCORE_RANK_NORM: 1.0 - rank / aliveMajors
+
+    # Solvency & military survival invariants (prevents 20-worker bankruptcy & -20 rebel collapse!)
+    unhappy_pen = (0.10 if is_unhappy else 0.0) + 0.25 * float(np.clip((-hap - 0.15) * 2.0, 0.0, 1.5))
+    bankrupt_pen = (0.18 if (gpt < -0.02 and gold_log < 0.45) else 0.0) + 0.08 * float(np.clip(-gpt * 3.0, 0.0, 1.0))
+    worker_bloat_pen = 0.10 * float(np.clip(wrk_per_city - 1.8, 0.0, 2.0))
+    supply_pen = 0.15 * float(np.clip(supply_ratio - 1.0, 0.0, 1.0))
     multiwar_pen = 0.10 * max(0.0, at_war - 0.35)
+
     raw = (
-        0.22 * cities
-        + 0.20 * pop
-        + 0.22 * sci
-        + 0.10 * cult
-        + 0.14 * prod
-        + 0.12 * techs
-        + 0.08 * float(np.clip(hap, -1.0, 0.5))
+        0.18 * cities
+        + 0.17 * pop
+        + 0.19 * sci
+        + 0.08 * cult
+        + 0.12 * prod
+        + 0.10 * techs
+        + 0.08 * mil_log
+        + 0.08 * float(np.clip(rank_norm, 0.0, 1.0))
+        + 0.06 * float(np.clip(hap, -1.0, 0.5))
         - unhappy_pen
-        - rebel_pen
+        - bankrupt_pen
+        - worker_bloat_pen
+        - supply_pen
         - multiwar_pen
     )
     return float(np.clip(raw, 0.0, 1.0))
