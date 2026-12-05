@@ -468,6 +468,18 @@ inline bool HasVisibleCaptureThreat(const CvPlot* pPlot,
     return false;
 }
 
+struct SettlerFailCache {
+    int failX[MAX_MAJOR_CIVS][16];
+    int failY[MAX_MAJOR_CIVS][16];
+    int failTurn[MAX_MAJOR_CIVS][16];
+    int failHead[MAX_MAJOR_CIVS];
+};
+
+inline SettlerFailCache& GetSettlerFailCache() {
+    static SettlerFailCache s_cache = {};
+    return s_cache;
+}
+
 // Safely advances pUnit 1 turn step along a revealed path toward pTarget without
 // ever setting MOVEFLAG_PRETEND_ALL_REVEALED.
 inline bool SafeStepToward(CvUnit* pUnit,
@@ -1784,19 +1796,70 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                     CvPlot* pLoop = plotXYWithRangeCheck(curX, curY, dx, dy, scanRadius);
                     if (pLoop == NULL || pLoop == pCurPlot) continue;
                     if (!pLoop->isRevealed(eTeam)) continue;
-                    if (pLoop->isWater() || pLoop->isImpassable(eTeam) || pLoop->isOwned() || pLoop->isCity()) continue;
-                    // Agent C #5 Fix: Strict revealed-only 3-tile city-distance check instead of remote canFoundCity()
-                    // so Settlers NEVER use canFoundCity() as a 3-tile radar through fog for unrevealed cities!
+                    if (pLoop->isWater() || pLoop->isMountain() || pLoop->IsNaturalWonder() ||
+                        pLoop->isImpassable(eTeam) || pLoop->isCity() ||
+                        (pLoop->isOwned() && pLoop->getOwner() != ePlayer)) continue;
+                    // Agent C #5 Fix: Strict revealed-only 3-tile city-distance check (ZERO fog radar!).
+                    // If ALL ring-3 tiles around pLoop are ALREADY revealed, kPlayer.canFoundCity() leaks zero fog
+                    // and enforces exact Civ 5 legality (min distance, landmass, feature, terrain).
+                    // Otherwise use revealed-only radius-3 city check.
                     bool tooCloseRevealed = false;
+                    bool allRing3Revealed = true;
+                    const int loopArea = pLoop->getArea();
                     for (int sx = -3; sx <= 3 && !tooCloseRevealed; ++sx) {
                         for (int sy = -3; sy <= 3 && !tooCloseRevealed; ++sy) {
                             const CvPlot* pNbr = plotXYWithRangeCheck(pLoop->getX(), pLoop->getY(), sx, sy, 3);
-                            if (pNbr != NULL && pNbr->isRevealed(eTeam) && pNbr->isCity()) {
-                                tooCloseRevealed = true;
+                            if (pNbr == NULL) continue;
+                            const int nd = plotDistance(pLoop->getX(), pLoop->getY(), pNbr->getX(), pNbr->getY());
+                            if (nd > 3) continue;
+                            if (!pNbr->isRevealed(eTeam)) {
+                                allRing3Revealed = false;
+                                continue;
+                            }
+                            if (pNbr->isCity()) {
+                                const int minDist = (pNbr->getArea() == loopArea) ? 3 : 2;
+                                if (nd <= minDist) {
+                                    tooCloseRevealed = true;
+                                }
                             }
                         }
                     }
                     if (tooCloseRevealed) continue;
+                    if (allRing3Revealed && !pUnit->canFoundCity(pLoop)) continue;
+                    // Human memory: skip plots where a settler already stood recently and saw Found City disabled!
+                    {
+                        UnitsDetail::SettlerFailCache& fc = UnitsDetail::GetSettlerFailCache();
+                        const int sp = static_cast<int>(ePlayer);
+                        if (sp >= 0 && sp < MAX_MAJOR_CIVS) {
+                            if (step == 0 && !bCanFoundHere && !pCurPlot->isWater()) {
+                                bool known = false;
+                                for (int fi = 0; fi < 16; ++fi) {
+                                    if (fc.failTurn[sp][fi] > 0 && fc.failX[sp][fi] == curX && fc.failY[sp][fi] == curY) {
+                                        fc.failTurn[sp][fi] = iTurn + 1;
+                                        known = true;
+                                        break;
+                                    }
+                                }
+                                if (!known) {
+                                    const int slot = fc.failHead[sp] & 15;
+                                    fc.failX[sp][slot] = curX;
+                                    fc.failY[sp][slot] = curY;
+                                    fc.failTurn[sp][slot] = iTurn + 1;
+                                    fc.failHead[sp] = (slot + 1) & 15;
+                                }
+                            }
+                            bool prevFailed = false;
+                            for (int fi = 0; fi < 16; ++fi) {
+                                const int age = (iTurn + 1) - fc.failTurn[sp][fi];
+                                if (fc.failTurn[sp][fi] > 0 && age >= 0 && age <= 12 &&
+                                    fc.failX[sp][fi] == pLoop->getX() && fc.failY[sp][fi] == pLoop->getY()) {
+                                    prevFailed = true;
+                                    break;
+                                }
+                            }
+                            if (prevFailed) continue;
+                        }
+                    }
 
                     // Require safe from visible 1-turn capture enemies
                     if (UnitsDetail::HasVisibleCaptureThreat(pLoop, ePlayer, eTeam)) {
@@ -2606,14 +2669,14 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                             CvUnit* pBlocker = pCapPlot->getUnitByIndex(ci);
                             if (pBlocker == NULL || pBlocker == pUnit || pBlocker->getOwner() != ePlayer) continue;
                             if (pBlocker->IsCombatUnit() || pBlocker->getUnitInfo().GetSpaceshipProject() != NO_PROJECT) continue;
-                            if (pBlocker->isTrade()) continue;
+                            if (pBlocker->isTrade() || pBlocker->getMoves() <= 0) continue;
                             for (int d = 0; d < static_cast<int>(NUM_DIRECTION_TYPES); ++d) {
                                 CvPlot* pOut = plotDirection(pCapPlot->getX(), pCapPlot->getY(), static_cast<DirectionTypes>(d));
                                 if (pOut == NULL || pOut == pCurPlot || pOut->isWater() || !pOut->isRevealed(eTeam)) continue;
                                 if (pBlocker->canMoveInto(*pOut, CvUnit::MOVEFLAG_DESTINATION) &&
                                     !UnitsDetail::HasVisibleCaptureThreat(pOut, ePlayer, eTeam)) {
                                     NeuralOrderScope scope(ePlayer, SUB_GREAT_PEOPLE);
-                                    pBlocker->setXY(pOut->getX(), pOut->getY(), false, true, false, false);
+                                    pBlocker->PushMission(CvTypes::getMISSION_MOVE_TO(), pOut->getX(), pOut->getY(), CvUnit::MOVEFLAG_DESTINATION);
                                     break;
                                 }
                             }
@@ -3747,20 +3810,21 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                 c.feat[5] = UnitsDetail::ClampF(static_cast<float>(passCount - 1 - idx) / 10.0f, 0.0f, 1.5f);
                 cands.push_back(c);
             }
-            // Disband obsolete/excess unit when over supply cap or deeply bankrupt (#14)!
+            // Disband obsolete/excess unit when over supply cap or truly bankrupt (#14)!
             {
                 const bool overSupply = (kPlayer.GetNumUnitsToSupply() > kPlayer.GetNumUnitsSupplied());
                 const int goldNow = (kPlayer.GetTreasury() != NULL) ? kPlayer.GetTreasury()->GetGold() : 0;
-                const bool deepBankrupt = (kPlayer.calculateGoldRate() <= -10 && goldNow < 100);
+                const bool deepBankrupt = (kPlayer.calculateGoldRate() <= -10 && goldNow <= 0);
                 if ((overSupply || deepBankrupt) && curThreat == 0 && pUnit->canScrap()) {
                     Candidate c = MakeCandidate(static_cast<int>(ACT_DISBAND),
                                                 uid, curX, curY,
                                                 "UNIT_DISBAND",
-                                                overSupply ? 0.4f : 0.1f);
-                    c.feat[0] = overSupply ? 1.2f : 0.7f;
-                    c.feat[1] = 0.8f;
-                    c.feat[2] = overSupply ? 0.9f : 0.4f;
-                    c.feat[3] = 0.5f;
+                                                -1.2f);
+                    c.feat[0] = 0.0f;
+                    c.feat[1] = 1.5f;
+                    c.feat[2] = overSupply ? 0.5f : 0.2f;
+                    c.feat[3] = 0.2f;
+                    c.feat[11] = overSupply ? 1.0f : 0.5f;
                     cands.push_back(c);
                 }
             }
@@ -3805,8 +3869,9 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                     pUnit->PushMission(CvTypes::getMISSION_PLUNDER_TRADE_ROUTE());
                     break;
                 case ACT_MOVE:
-                    // Agent B #3 Fix: MOVEFLAG_VISIBLE_ONLY prevents blind fog-pathing or stale multi-turn orders!
-                    pUnit->PushMission(CvTypes::getMISSION_MOVE_TO(), chosen.x, chosen.y, CvUnit::MOVEFLAG_VISIBLE_ONLY);
+                    // Human UI flag (0): strictly FoW-safe (never sets MOVEFLAG_PRETEND_ALL_REVEALED)
+                    // and allows Scouts/Cavalry/Ships to explore & cross non-visible revealed hexes!
+                    pUnit->PushMission(CvTypes::getMISSION_MOVE_TO(), chosen.x, chosen.y, 0);
                     break;
                 case ACT_AIR_REBASE:
                     pUnit->PushMission(CvTypes::getMISSION_REBASE(), chosen.x, chosen.y, 0);

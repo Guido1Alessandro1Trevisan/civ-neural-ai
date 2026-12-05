@@ -304,9 +304,11 @@ inline void RunFullControlUnits(CvPlayer& kPlayer) {
     if (lastTurn == iTurn) {
         int iLoop = 0;
         for (CvUnit* pUnit = kPlayer.firstUnit(&iLoop); pUnit != NULL; pUnit = kPlayer.nextUnit(&iLoop)) {
-            if (!pUnit->IsDead() && !pUnit->isDelayedDeath() && pUnit->canMove()) {
+            if (!pUnit->IsDead() && !pUnit->isDelayedDeath() &&
+                (pUnit->canMove() || pUnit->ReadyToMove()) && !pUnit->TurnProcessed()) {
                 NeuralOrderScope scope(ePlayer, SUB_UNIT_ORDER);
                 pUnit->finishMoves();
+                pUnit->SetTurnProcessed(true);
             }
         }
         return;
@@ -359,6 +361,22 @@ inline void RunFullControlUnits(CvPlayer& kPlayer) {
             tr.executed = true;
             PopulateStateSnapshotForTrace(kPlayer, tr);
             CommandTraceRecorder::Instance().Record(tr);
+        }
+    }
+
+    // Give any newly spawned or waiting Trade Unit a second chance before turn end, then cleanly finish
+    // any remaining ReadyToMove unit (e.g. idle Caravan/Cargo Ship with no legal routes, or mid-turn GG/GA/captured unit)
+    // inside NeuralOrderScope so CvGame::UpdateMoves -> EndTurnsForReadyUnits() NEVER triggers a PushMission cp_leak!
+    RunTradeRoutes(kPlayer, brain, audit);
+    {
+        int iEndLoop = 0;
+        for (CvUnit* pUnit = kPlayer.firstUnit(&iEndLoop); pUnit != NULL; pUnit = kPlayer.nextUnit(&iEndLoop)) {
+            if (!pUnit->IsDead() && !pUnit->isDelayedDeath() &&
+                (pUnit->canMove() || pUnit->ReadyToMove()) && !pUnit->TurnProcessed()) {
+                NeuralOrderScope scope(ePlayer, SUB_UNIT_ORDER);
+                pUnit->finishMoves();
+                pUnit->SetTurnProcessed(true);
+            }
         }
     }
 }

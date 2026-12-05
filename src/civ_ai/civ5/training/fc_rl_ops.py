@@ -1043,33 +1043,42 @@ class PerDomainAdvantageEMA:
         *,
         update_stats: bool = True,
     ) -> torch.Tensor:
-        """Normalize advantages per domain using running EMA stats and clip to `[-5, +5]`."""
-        adv_f = advantages.detach().float()
-        dom_l = domain_ids.detach().long()
-        out = torch.empty_like(adv_f)
-        for d in range(self.num_domains):
-            mask = dom_l == d
-            n_d = int(mask.sum().item())
-            if n_d == 0:
-                continue
-            vals = adv_f[mask]
-            if update_stats:
-                b_mean = float(vals.mean().item())
-                b_var = float(vals.var(unbiased=False).item()) if n_d >= 2 else 1.0
+        """Normalize advantages per domain using running EMA stats and clip to `[-5, +5]`.
+
+        Vectorized via `[14]` GPU tensors + `index_add_` with a SINGLE `.cpu()` sync!
+        """
+        adv_f = advantages.detach().float().reshape(-1)
+        dom_l = domain_ids.detach().long().reshape(-1).clamp(0, self.num_domains - 1)
+        dev = adv_f.device
+
+        if update_stats and adv_f.numel() > 0:
+            ones = torch.ones_like(adv_f)
+            counts_g = torch.zeros(self.num_domains, dtype=torch.float32, device=dev)
+            sums_g = torch.zeros(self.num_domains, dtype=torch.float32, device=dev)
+            sq_g = torch.zeros(self.num_domains, dtype=torch.float32, device=dev)
+            counts_g.index_add_(0, dom_l, ones)
+            sums_g.index_add_(0, dom_l, adv_f)
+            sq_g.index_add_(0, dom_l, adv_f * adv_f)
+            packed = torch.stack([counts_g, sums_g, sq_g], dim=0).cpu().numpy()
+            counts_np, sums_np, sq_np = packed[0], packed[1], packed[2]
+            for d in range(self.num_domains):
+                n_d = int(counts_np[d])
+                if n_d <= 0:
+                    continue
+                b_mean = float(sums_np[d]) / float(n_d)
+                b_var = max(0.0, float(sq_np[d]) / float(n_d) - b_mean * b_mean) if n_d >= 2 else 1.0
                 if not self.initialized[d]:
                     self.mean[d] = b_mean
                     self.var[d] = max(b_var, 1e-4)
                     self.initialized[d] = True
                 else:
-                    # Smooth weight prevents noisy <64-sample domains from jerking EMA
                     eff_alpha = (1.0 - self.tau) * min(1.0, float(n_d) / float(self.min_batch_for_direct))
                     self.mean[d] = (1.0 - eff_alpha) * self.mean[d] + eff_alpha * b_mean
                     self.var[d] = max(1e-6, (1.0 - eff_alpha) * self.var[d] + eff_alpha * b_var)
-            mu = float(self.mean[d])
-            sigma = math.sqrt(max(float(self.var[d]), 1e-8))
-            normed = ((vals - mu) / (sigma + 1e-5)).clamp(-self.clip_value, self.clip_value)
-            out[mask] = normed
-        return out
+
+        mu_t = torch.as_tensor(self.mean, dtype=torch.float32, device=dev)[dom_l]
+        sigma_t = torch.as_tensor(np.sqrt(np.maximum(self.var, 1e-8)), dtype=torch.float32, device=dev)[dom_l]
+        return ((adv_f - mu_t) / (sigma_t + 1e-5)).clamp(-self.clip_value, self.clip_value)
 
     def clamp_domain_loss(self, domain_id: int, loss_tensor: torch.Tensor, update_ema: bool = True) -> torch.Tensor:
         """Cap rare domain loss spikes at `3.0x` its running EMA magnitude (preserving sign/grad)."""
@@ -1336,107 +1345,179 @@ def compute_balanced_cispo_loss(
     )
     ema_coef_val = compute_ema_kl_coef(upd) if kl_ema_coef is None else float(kl_ema_coef)
 
-    actor_loss = torch.zeros((), dtype=torch.float32, device=dev)
+    # Vectorized per-step PPO/CISPO + KL + Entropy + Telemetry (eliminates ~100 .item() GPU sync stalls/mb!)
+    dom_clamped = dom_t.clamp(0, NUM_FC_DOMAINS - 1)
+    clip_low_vec = torch.tensor([spec.clip_low for spec in DOMAIN_RL_SPECS], dtype=torch.float32, device=dev)
+    clip_high_vec = torch.tensor([spec.clip_high for spec in DOMAIN_RL_SPECS], dtype=torch.float32, device=dev)
+    ent_floor_vec = torch.tensor([spec.ent_floor_ratio for spec in DOMAIN_RL_SPECS], dtype=torch.float32, device=dev)
+    bc_coef_list = [compute_bc_kl_coef(upd, d) for d in range(NUM_FC_DOMAINS)]
+    bc_coef_vec = torch.tensor(bc_coef_list, dtype=torch.float32, device=dev)
+
+    log_r = (chosen_lp - old_lp_t).clamp(-10.0, 10.0)
+    ratio = torch.exp(log_r)
+    lo_s = 1.0 - clip_low_vec[dom_clamped]
+    hi_s = 1.0 + clip_high_vec[dom_clamped]
+    ratio_clipped = torch.minimum(torch.maximum(ratio, lo_s), hi_s)
+    surr1 = ratio * adv_norm
+    surr2 = ratio_clipped * adv_norm
+    cispo_step = -torch.minimum(surr1, surr2)
+
+    cnt_d = torch.zeros(NUM_FC_DOMAINS, dtype=torch.float32, device=dev)
+    cnt_d.index_add_(0, dom_clamped, torch.ones_like(cispo_step))
+    active_d = (cnt_d > 0.0) & (domain_weights > 0.0)
+    safe_cnt_d = cnt_d.clamp(min=1.0)
+    w_eff_d = torch.where(active_d, domain_weights, torch.zeros_like(domain_weights))
+
+    cispo_sum_d = torch.zeros(NUM_FC_DOMAINS, dtype=torch.float32, device=dev)
+    cispo_sum_d.index_add_(0, dom_clamped, cispo_step)
+    actor_loss = (w_eff_d * (cispo_sum_d / safe_cnt_d)).sum()
+
+    # Decaying BC KL anchor (vectorized across all 14 domains)
     kl_bc_total = torch.zeros((), dtype=torch.float32, device=dev)
+    if bc_log_probs is not None and any(c > 0.0 for c in bc_coef_list):
+        kl_bc_step = (probs * torch.where(valid_mask_2d, log_probs - bc_log_probs.float(), torch.zeros_like(log_probs))).sum(dim=-1).clamp(min=0.0)
+        kl_bc_sum_d = torch.zeros(NUM_FC_DOMAINS, dtype=torch.float32, device=dev)
+        kl_bc_sum_d.index_add_(0, dom_clamped, kl_bc_step)
+        kl_bc_total = (w_eff_d * bc_coef_vec * (kl_bc_sum_d / safe_cnt_d)).sum()
+
+    # Moving R-NaD EMA KL anchor (vectorized)
     kl_ema_total = torch.zeros((), dtype=torch.float32, device=dev)
-    ent_bonus_total = torch.zeros((), dtype=torch.float32, device=dev)
+    if ema_log_probs is not None and ema_coef_val > 0.0:
+        kl_ema_step = (probs * torch.where(valid_mask_2d, log_probs - ema_log_probs.float(), torch.zeros_like(log_probs))).sum(dim=-1).clamp(min=0.0)
+        kl_ema_sum_d = torch.zeros(NUM_FC_DOMAINS, dtype=torch.float32, device=dev)
+        kl_ema_sum_d.index_add_(0, dom_clamped, kl_ema_step)
+        kl_ema_total = (w_eff_d * float(ema_coef_val) * (kl_ema_sum_d / safe_cnt_d)).sum()
+
+    # Per-domain entropy & floor hinge (vectorized)
+    ent_sum_d = torch.zeros(NUM_FC_DOMAINS, dtype=torch.float32, device=dev)
+    ent_sum_d.index_add_(0, dom_clamped, entropy)
+    ent_mean_d = ent_sum_d / safe_cnt_d
+
+    floor_step = ent_floor_vec[dom_clamped] * log_num_valid
+    floor_sum_d = torch.zeros(NUM_FC_DOMAINS, dtype=torch.float32, device=dev)
+    floor_sum_d.index_add_(0, dom_clamped, floor_step)
+    floor_mean_d = floor_sum_d / safe_cnt_d
+
+    if ent_controller is not None:
+        ent_coef_vec = torch.as_tensor(ent_controller.coefs, dtype=torch.float32, device=dev)
+    else:
+        ent_coef_vec = torch.tensor([spec.init_ent_coef for spec in DOMAIN_RL_SPECS], dtype=torch.float32, device=dev)
+
+    floor_hinge_d = torch.where(floor_mean_d > 0.0, F.relu(floor_mean_d - ent_mean_d), torch.zeros_like(ent_mean_d))
+    ent_bonus_total = (w_eff_d * (ent_coef_vec * ent_mean_d - 0.002 * floor_hinge_d)).sum()
+
+    total_loss = actor_loss + kl_bc_total + kl_ema_total - ent_bonus_total + float(value_coef) * val_loss
+
+    # Single batched GPU -> CPU telemetry readback (0 extra sync stalls!)
+    with torch.no_grad():
+        approx_kl_step = (ratio - 1.0) - log_r
+        clip_hit_step = ((ratio < lo_s) | (ratio > hi_s)).float()
+        non_forced = (log_num_valid > 1e-4).float()
+        h_over_logk_step = torch.where(
+            non_forced > 0.5,
+            entropy / log_num_valid.clamp(min=1e-4),
+            torch.zeros_like(entropy),
+        )
+        kl_sum_d = torch.zeros(NUM_FC_DOMAINS, dtype=torch.float32, device=dev)
+        clip_sum_d = torch.zeros(NUM_FC_DOMAINS, dtype=torch.float32, device=dev)
+        r_sum_d = torch.zeros(NUM_FC_DOMAINS, dtype=torch.float32, device=dev)
+        rsq_sum_d = torch.zeros(NUM_FC_DOMAINS, dtype=torch.float32, device=dev)
+        hnorm_sum_d = torch.zeros(NUM_FC_DOMAINS, dtype=torch.float32, device=dev)
+        hnorm_cnt_d = torch.zeros(NUM_FC_DOMAINS, dtype=torch.float32, device=dev)
+        adv_sum_d = torch.zeros(NUM_FC_DOMAINS, dtype=torch.float32, device=dev)
+        adv_sq_d = torch.zeros(NUM_FC_DOMAINS, dtype=torch.float32, device=dev)
+
+        kl_sum_d.index_add_(0, dom_clamped, approx_kl_step)
+        clip_sum_d.index_add_(0, dom_clamped, clip_hit_step)
+        r_sum_d.index_add_(0, dom_clamped, ratio)
+        rsq_sum_d.index_add_(0, dom_clamped, ratio * ratio)
+        hnorm_sum_d.index_add_(0, dom_clamped, h_over_logk_step)
+        hnorm_cnt_d.index_add_(0, dom_clamped, non_forced)
+        adv_sum_d.index_add_(0, dom_clamped, adv_t)
+        adv_sq_d.index_add_(0, dom_clamped, adv_t * adv_t)
+
+        # Stack all per-domain vectors [12, 14] + 8 scalar losses in 2 tiny syncs total!
+        dom_pack = torch.stack(
+            [
+                cnt_d,
+                domain_weights,
+                kl_sum_d,
+                ent_mean_d,
+                floor_mean_d,
+                clip_sum_d,
+                r_sum_d,
+                rsq_sum_d,
+                hnorm_sum_d,
+                hnorm_cnt_d,
+                adv_sum_d,
+                adv_sq_d,
+            ],
+            dim=0,
+        ).cpu().numpy()
+        scalar_pack = torch.stack(
+            [
+                total_loss.detach(),
+                actor_loss.detach(),
+                val_loss.detach(),
+                val_win_loss.detach(),
+                val_shp_loss.detach(),
+                kl_bc_total.detach(),
+                kl_ema_total.detach(),
+                (-ent_bonus_total).detach(),
+            ]
+        ).cpu().numpy()
+
+    cnt_np, w_np, kl_sum_np, ent_np, flr_np = dom_pack[0], dom_pack[1], dom_pack[2], dom_pack[3], dom_pack[4]
+    clip_sum_np, r_sum_np, rsq_sum_np = dom_pack[5], dom_pack[6], dom_pack[7]
+    hnorm_sum_np, hnorm_cnt_np, adv_sum_np, adv_sq_np = dom_pack[8], dom_pack[9], dom_pack[10], dom_pack[11]
 
     domain_kl_map: Dict[str, float] = {}
     domain_ent_map: Dict[str, float] = {}
-    domain_bc_coef_map: Dict[str, float] = {}
+    domain_bc_coef_map: Dict[str, float] = {FULL_CONTROL_DOMAINS[d]: bc_coef_list[d] for d in range(NUM_FC_DOMAINS)}
     kl_weighted_sum = 0.0
     kl_weight_acc = 0.0
-
     for d in range(NUM_FC_DOMAINS):
+        n_d = float(cnt_np[d])
+        w_d = float(w_np[d])
+        if n_d <= 0.0 or w_d <= 0.0:
+            continue
         name = FULL_CONTROL_DOMAINS[d]
-        bc_coef_d = compute_bc_kl_coef(upd, d)
-        domain_bc_coef_map[name] = bc_coef_d
-        w_d = float(domain_weights[d].item())
-        if w_d <= 0.0:
-            continue
-        d_mask = dom_t == d
-        if not bool(d_mask.any().item()):
-            continue
+        approx_kl_d = float(kl_sum_np[d]) / n_d
+        domain_kl_map[name] = approx_kl_d
+        domain_ent_map[name] = float(ent_np[d])
+        kl_weighted_sum += w_d * approx_kl_d
+        kl_weight_acc += w_d
+        if ent_controller is not None and update_ema_stats:
+            ent_controller.update(d, float(ent_np[d]), float(flr_np[d]))
 
-        spec = DOMAIN_RL_SPECS[d]
-        lp_d = chosen_lp[d_mask]
-        old_d = old_lp_t[d_mask]
-        adv_d = adv_norm[d_mask]
-
-        # Hard Trust-Region Clipped PPO (asymmetric clip-higher 0.28): zero gradient outside trust region!
-        log_r = (lp_d - old_d).clamp(-10.0, 10.0)
-        ratio = torch.exp(log_r)
-        ratio_clipped = ratio.clamp(1.0 - spec.clip_low, 1.0 + spec.clip_high)
-        surr1 = ratio * adv_d
-        surr2 = ratio_clipped * adv_d
-        cispo_d = -torch.minimum(surr1, surr2).mean()
-
-        actor_loss = actor_loss + w_d * cispo_d
-
-        # Approximate PPO KL for diagnostics & alarms
-        with torch.no_grad():
-            approx_kl_d = float(((ratio - 1.0) - log_r).mean().item())
-            domain_kl_map[name] = approx_kl_d
-            kl_weighted_sum += w_d * approx_kl_d
-            kl_weight_acc += w_d
-
-        # Decaying BC KL anchor (5x weaker on CITY_PRODUCTION & DIPLOMACY_PROACTIVE)
-        if bc_log_probs is not None and bc_coef_d > 0.0:
-            vm_d = valid_mask_2d[d_mask]
-            p_d = probs[d_mask]
-            lp_full_d = log_probs[d_mask]
-            bc_lp_d = bc_log_probs[d_mask].float()
-            kl_vec = (p_d * torch.where(vm_d, lp_full_d - bc_lp_d, torch.zeros_like(lp_full_d))).sum(dim=-1)
-            kl_bc_d = kl_vec.clamp(min=0.0).mean()
-            kl_bc_total = kl_bc_total + (w_d * bc_coef_d) * kl_bc_d
-
-        # Moving R-NaD EMA KL anchor (upd >= 75)
-        if ema_log_probs is not None and ema_coef_val > 0.0:
-            vm_d = valid_mask_2d[d_mask]
-            p_d = probs[d_mask]
-            lp_full_d = log_probs[d_mask]
-            ema_lp_d = ema_log_probs[d_mask].float()
-            kl_vec_e = (p_d * torch.where(vm_d, lp_full_d - ema_lp_d, torch.zeros_like(lp_full_d))).sum(dim=-1)
-            kl_ema_d = kl_vec_e.clamp(min=0.0).mean()
-            kl_ema_total = kl_ema_total + (w_d * ema_coef_val) * kl_ema_d
-
-        # Per-domain entropy floor & adaptive coefficient
-        ent_d = entropy[d_mask].mean()
-        floor_d = float((spec.ent_floor_ratio * log_num_valid[d_mask]).mean().item())
-        domain_ent_map[name] = float(ent_d.detach().item())
-        if ent_controller is not None:
-            ent_coef_d = ent_controller.get(d)
-            if update_ema_stats:
-                ent_controller.update(d, float(ent_d.detach().item()), floor_d)
-        else:
-            ent_coef_d = spec.init_ent_coef
-        # Gentle hinge push only when entropy collapses below a tiny safety floor (0.00 on rare_strategic)
-        floor_hinge = F.relu(torch.tensor(floor_d, device=dev, dtype=torch.float32) - ent_d) if floor_d > 0.0 else torch.zeros((), device=dev, dtype=torch.float32)
-        ent_bonus_total = ent_bonus_total + w_d * (ent_coef_d * ent_d - 0.002 * floor_hinge)
-
-    total_loss = actor_loss + kl_bc_total + kl_ema_total - ent_bonus_total + float(value_coef) * val_loss
-    micro_weight_share = float(
-        sum(float(domain_weights[d].item()) for d in MICRO_CAP_DOMAIN_IDS)
-    )
+    micro_weight_share = float(sum(float(w_np[d]) for d in MICRO_CAP_DOMAIN_IDS))
     approx_kl = kl_weighted_sum / max(kl_weight_acc, 1e-8)
 
     metrics: Dict[str, Any] = {
-        "total_loss": float(total_loss.detach().item()),
-        "actor_loss": float(actor_loss.detach().item()),
-        "value_loss": float(val_loss.detach().item()),
-        "value_win_loss": float(val_win_loss.detach().item()),
-        "value_shape_loss": float(val_shp_loss.detach().item()),
-        "kl_bc_loss": float(kl_bc_total.detach().item()),
-        "kl_ema_loss": float(kl_ema_total.detach().item()),
-        "entropy_loss": float((-ent_bonus_total).detach().item()),
+        "total_loss": float(scalar_pack[0]),
+        "actor_loss": float(scalar_pack[1]),
+        "value_loss": float(scalar_pack[2]),
+        "value_win_loss": float(scalar_pack[3]),
+        "value_shape_loss": float(scalar_pack[4]),
+        "kl_bc_loss": float(scalar_pack[5]),
+        "kl_ema_loss": float(scalar_pack[6]),
+        "entropy_loss": float(scalar_pack[7]),
         "approx_kl": float(approx_kl),
         "micro_weight_share": float(micro_weight_share),
-        "domain_weights": {
-            FULL_CONTROL_DOMAINS[d]: float(domain_weights[d].item()) for d in range(NUM_FC_DOMAINS)
-        },
+        "domain_weights": {FULL_CONTROL_DOMAINS[d]: float(w_np[d]) for d in range(NUM_FC_DOMAINS)},
         "domain_kl": domain_kl_map,
         "domain_bc_kl_coef": domain_bc_coef_map,
         "domain_entropy": domain_ent_map,
+        # Vectorized full-update telemetry accumulators (numpy [14] arrays)
+        "_dom_cnt": cnt_np,
+        "_dom_kl_sum": kl_sum_np,
+        "_dom_clip_sum": clip_sum_np,
+        "_dom_r_sum": r_sum_np,
+        "_dom_rsq_sum": rsq_sum_np,
+        "_dom_hnorm_sum": hnorm_sum_np,
+        "_dom_hnorm_cnt": hnorm_cnt_np,
+        "_dom_adv_sum": adv_sum_np,
+        "_dom_adv_sq": adv_sq_np,
         "critic_only": False,
     }
     return total_loss, metrics

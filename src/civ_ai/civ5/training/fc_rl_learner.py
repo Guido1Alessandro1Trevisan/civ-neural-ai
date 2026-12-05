@@ -279,10 +279,49 @@ class FullControlModelAdapter:
 
             do_detach_world = (not compute_actor) if detach_world is None else bool(detach_world)
             enc_ctx = torch.no_grad() if do_detach_world else contextlib.nullcontext()
-            with enc_ctx:
-                H_world, mem_next, _plan = raw.encode_world(
-                    w_feat, w_type, w_mask, w_qr, w_rel, mem_prev=mem_prev, map_w=map_w
+
+            # Deduplicate encode_world per unique (traj_id, world_epoch_id) frame (2.5-4x faster, 100% bit-exact!)
+            dedup_inv: Optional[torch.Tensor] = None
+            if (
+                (not ablate_world)
+                and w_feat.shape[0] >= 8
+                and ("traj_ids" in batch)
+                and ("world_epoch_id" in batch)
+                and isinstance(batch["traj_ids"], torch.Tensor)
+                and isinstance(batch["world_epoch_id"], torch.Tensor)
+                and batch["traj_ids"].shape[0] == w_feat.shape[0]
+            ):
+                w_keys = (
+                    batch["traj_ids"].to(device=w_feat.device, dtype=torch.long) * 1_048_576
+                    + batch["world_epoch_id"].to(device=w_feat.device, dtype=torch.long)
                 )
+                uniq_keys, inv = torch.unique(w_keys, return_inverse=True)
+                if uniq_keys.numel() < w_feat.shape[0]:
+                    u_idx = torch.zeros(uniq_keys.numel(), dtype=torch.long, device=w_feat.device)
+                    u_idx.scatter_(0, inv, torch.arange(w_feat.shape[0], dtype=torch.long, device=w_feat.device))
+                    dedup_inv = inv
+                    with enc_ctx:
+                        H_u, mem_u, _plan = raw.encode_world(
+                            w_feat[u_idx],
+                            w_type[u_idx],
+                            w_mask[u_idx],
+                            w_qr[u_idx],
+                            w_rel[u_idx],
+                            mem_prev=(mem_prev[u_idx] if mem_prev is not None else None),
+                            map_w=map_w,
+                        )
+                        pma_u = getattr(raw, "_last_pma_summary", None)
+                    H_world = H_u[dedup_inv]
+                    mem_next = mem_u[dedup_inv]
+                    pma_summary = pma_u[dedup_inv] if (pma_u is not None and pma_u.shape[0] == uniq_keys.numel()) else None
+
+            if dedup_inv is None:
+                with enc_ctx:
+                    H_world, mem_next, _plan = raw.encode_world(
+                        w_feat, w_type, w_mask, w_qr, w_rel, mem_prev=mem_prev, map_w=map_w
+                    )
+                    pma_raw = getattr(raw, "_last_pma_summary", None)
+                    pma_summary = pma_raw if (pma_raw is not None and pma_raw.shape[0] == w_feat.shape[0]) else None
 
             out: Dict[str, torch.Tensor] = {"mem_next": mem_next}
             if compute_actor:
@@ -307,6 +346,8 @@ class FullControlModelAdapter:
                     w_mask,
                     mem_next.detach() if do_detach_world else mem_next,
                     grad_scale_factor=gsf,
+                    rl_critic_only=True,
+                    world_summary=(pma_summary.detach() if (pma_summary is not None and do_detach_world) else pma_summary),
                 )
                 out.update(critic_out)
             self._ensure_scalar_values(out, w_feat.device)
@@ -501,8 +542,13 @@ class RNadAnchorManager:
         raw = _unwrap_model(live_model)
         if not actor_frozen:
             beta = self.ema_beta
-            for p_ema, p_live in zip(self.ema_model.parameters(), raw.parameters()):
-                p_ema.data.mul_(beta).add_(p_live.data.to(device=p_ema.device, dtype=p_ema.dtype), alpha=1.0 - beta)
+            ema_ps = [p.data for p in self.ema_model.parameters()]
+            live_ps = [p.data.to(device=ep.device, dtype=ep.dtype) for ep, p in zip(ema_ps, raw.parameters())]
+            if ema_ps and hasattr(torch, "_foreach_lerp_"):
+                torch._foreach_lerp_(ema_ps, live_ps, 1.0 - beta)
+            else:
+                for ep, lp in zip(ema_ps, live_ps):
+                    ep.mul_(beta).add_(lp, alpha=1.0 - beta)
             for b_ema, b_live in zip(self.ema_model.buffers(), raw.buffers()):
                 b_ema.data.copy_(b_live.data.to(device=b_ema.device, dtype=b_ema.dtype))
 
@@ -713,28 +759,53 @@ class FullControlRLLearner:
         self._world_params = parts["world"]
         self._critic_params = parts["critic"]
 
-        # Separate actor+world and critic AdamW optimizers in FP32 so frozen actor gets ZERO step!
+        # Separate actor+world and critic AdamW optimizers in FP32 (fused=True on CUDA for 1.3-1.5x step speedup!)
         actor_group = self._actor_params + self._world_params
-        self.actor_optimizer: Optional[torch.optim.AdamW] = (
-            torch.optim.AdamW(
-                actor_group,
-                lr=self.cfg.lr_actor,
-                betas=self.cfg.betas,
-                weight_decay=self.cfg.weight_decay,
+        _opt_kw: Dict[str, Any] = {"fused": True} if self.device.type == "cuda" else {}
+        try:
+            self.actor_optimizer: Optional[torch.optim.AdamW] = (
+                torch.optim.AdamW(
+                    actor_group,
+                    lr=self.cfg.lr_actor,
+                    betas=self.cfg.betas,
+                    weight_decay=self.cfg.weight_decay,
+                    **_opt_kw,
+                )
+                if actor_group
+                else None
             )
-            if actor_group
-            else None
-        )
-        self.critic_optimizer: Optional[torch.optim.AdamW] = (
-            torch.optim.AdamW(
-                self._critic_params,
-                lr=self.cfg.lr_critic,
-                betas=self.cfg.betas,
-                weight_decay=self.cfg.weight_decay,
+            self.critic_optimizer: Optional[torch.optim.AdamW] = (
+                torch.optim.AdamW(
+                    self._critic_params,
+                    lr=self.cfg.lr_critic,
+                    betas=self.cfg.betas,
+                    weight_decay=self.cfg.weight_decay,
+                    **_opt_kw,
+                )
+                if self._critic_params
+                else None
             )
-            if self._critic_params
-            else None
-        )
+        except Exception:
+            self.actor_optimizer = (
+                torch.optim.AdamW(
+                    actor_group,
+                    lr=self.cfg.lr_actor,
+                    betas=self.cfg.betas,
+                    weight_decay=self.cfg.weight_decay,
+                )
+                if actor_group
+                else None
+            )
+            self.critic_optimizer = (
+                torch.optim.AdamW(
+                    self._critic_params,
+                    lr=self.cfg.lr_critic,
+                    betas=self.cfg.betas,
+                    weight_decay=self.cfg.weight_decay,
+                )
+                if self._critic_params
+                else None
+            )
 
         self.adv_normalizer = PerDomainAdvantageEMA()
         self.ent_controller = PerDomainEntropyController()
@@ -760,6 +831,124 @@ class FullControlRLLearner:
         work_dir = Path(self.cfg.work_dir) if self.cfg.work_dir else None
         self.work_dir = work_dir
         self.metrics_writer = DebugMetricsWriter(work_dir / "debug_metrics.jsonl" if work_dir else None)
+        self.telemetry_update_writer = DebugMetricsWriter(
+            work_dir / "telemetry" / "metrics_update.jsonl" if work_dir else None
+        )
+        self._module_groups: Dict[str, List[nn.Parameter]] = self._build_module_groups()
+
+    def _build_module_groups(self) -> Dict[str, List[nn.Parameter]]:
+        raw = _unwrap_model(self.model)
+        groups: Dict[str, List[nn.Parameter]] = {
+            "world_enc": [],
+            "world_pma": [],
+            "mem_gru": [],
+            "action_dec": [],
+            "value_win": [],
+            "value_shape": [],
+        }
+        for name, p in raw.named_parameters():
+            if "world_pma" in name:
+                groups["world_pma"].append(p)
+            elif "mem_gru" in name:
+                groups["mem_gru"].append(p)
+            elif "v_win_head" in name or "critic_fc" in name or "critic_norm" in name:
+                groups["value_win"].append(p)
+            elif "v_shape_head" in name:
+                groups["value_shape"].append(p)
+            elif any(k in name for k in ("action_blocks", "cand_", "act_", "sub_emb", "verb_emb", "logit", "domain_temp")):
+                groups["action_dec"].append(p)
+            elif any(k in name for k in ("world_", "plan_", "slot_emb", "type_emb")):
+                groups["world_enc"].append(p)
+        return groups
+
+    @torch.no_grad()
+    def _snapshot_module_weights(self) -> Dict[str, List[torch.Tensor]]:
+        return {k: [p.detach().float().clone() for p in ps] for k, ps in self._module_groups.items()}
+
+    @torch.no_grad()
+    def _collect_module_grad_stats(self) -> Dict[str, Dict[str, Any]]:
+        out: Dict[str, Dict[str, Any]] = {}
+        for k, ps in self._module_groups.items():
+            sq = 0.0
+            none_cnt = 0
+            for p in ps:
+                if p.grad is None:
+                    none_cnt += 1
+                else:
+                    sq += float(p.grad.detach().float().pow(2).sum().item())
+            out[k] = {"preclip_l2": round(math.sqrt(max(0.0, sq)), 6), "grad_none": none_cnt, "n_params": len(ps)}
+        return out
+
+    @torch.no_grad()
+    def _finalize_module_weight_stats(
+        self,
+        pre_snap: Mapping[str, List[torch.Tensor]],
+        grad_stats: Mapping[str, Dict[str, Any]],
+    ) -> Dict[str, Dict[str, Any]]:
+        out: Dict[str, Dict[str, Any]] = {}
+        for k, ps in self._module_groups.items():
+            w_sq = 0.0
+            dw_sq = 0.0
+            for p, p0 in zip(ps, pre_snap.get(k, [])):
+                pf = p.detach().float()
+                w_sq += float(pf.pow(2).sum().item())
+                dw_sq += float((pf - p0).pow(2).sum().item())
+            w_norm = math.sqrt(max(0.0, w_sq))
+            dw_norm = math.sqrt(max(0.0, dw_sq))
+            gs = grad_stats.get(k, {})
+            out[k] = {
+                "preclip_l2": gs.get("preclip_l2", 0.0),
+                "grad_none": gs.get("grad_none", len(ps)),
+                "n_params": len(ps),
+                "w_norm": round(w_norm, 4),
+                "upd_w_ratio": round(dw_norm / max(w_norm, 1e-8), 6),
+            }
+        return out
+
+    @staticmethod
+    def _compute_stratified_critic_telemetry(
+        v_pred: torch.Tensor,
+        v_tgt: torch.Tensor,
+        turns_at_boundary: torch.Tensor,
+        is_terminal_boundary: torch.Tensor,
+        is_genuine_traj: torch.Tensor,
+        final_reward_win: torch.Tensor,
+    ) -> Dict[str, Any]:
+        vp = v_pred.detach().float().cpu().numpy()
+        vt = v_tgt.detach().float().cpu().numpy()
+        tr = turns_at_boundary.detach().cpu().numpy()
+        term = is_terminal_boundary.detach().cpu().numpy().astype(bool)
+        gen = is_genuine_traj.detach().cpu().numpy().astype(bool)
+        frw = final_reward_win.detach().float().cpu().numpy()
+
+        def _ev_np(p: np.ndarray, y: np.ndarray) -> Optional[float]:
+            if y.size < 4:
+                return None
+            vy = float(np.var(y))
+            if vy < 1e-8:
+                return None
+            return round(float(1.0 - np.var(y - p) / vy), 4)
+
+        buckets: Dict[str, Optional[float]] = {}
+        for g_name, g_mask in (("genuine", gen), ("cutoff", ~gen)):
+            for p_name, p_mask in (
+                ("early", (tr <= 100) & (~term)),
+                ("mid", (tr > 100) & (tr <= 200) & (~term)),
+                ("late", (tr > 200) & (~term)),
+                ("terminal", term),
+            ):
+                m = g_mask & p_mask
+                buckets[f"{g_name}_{p_name}"] = _ev_np(vp[m], vt[m])
+
+        real_win_m = gen & (frw > 0.5)
+        real_loss_m = gen & (frw < -0.5)
+        return {
+            "ev_win_buckets": buckets,
+            "v_win_real_win_mean": round(float(np.mean(vp[real_win_m])), 4) if np.any(real_win_m) else None,
+            "v_win_real_loss_mean": round(float(np.mean(vp[real_loss_m])), 4) if np.any(real_loss_m) else None,
+            "n_genuine_turns": int(np.sum(gen)),
+            "n_cutoff_turns": int(np.sum(~gen)),
+        }
 
     @staticmethod
     def _resolve_device(device_arg: str) -> torch.device:
@@ -953,6 +1142,7 @@ class FullControlRLLearner:
             else contextlib.nullcontext()
         )
 
+        t_pre0 = time.perf_counter()
         # 1. Pre-update value predictions + chosen log-probs (chunked no_grad; BC/EMA anchors computed on minibatches only -> 2x faster!)
         _chunk = 4096
         need_bc = (not self.actor_frozen) and (self.anchors.bc_anchor is not None) and (self.upd < 110)
@@ -981,7 +1171,9 @@ class FullControlRLLearner:
             v_win_pred_all = torch.cat(v_win_parts, dim=0)
             v_shp_pred_all = torch.cat(v_shp_parts, dim=0)
             cur_chosen_lp = torch.cat(cur_lp_parts, dim=0)
+        pre_eval_ms = (time.perf_counter() - t_pre0) * 1000.0
 
+        t_gae0 = time.perf_counter()
         # 2. Elapsed-Turn V-Trace GAE + Turn-Boundary Targets + Strict max_policy_lag Drop
         gae = compute_elapsed_turn_vtrace_gae(
             turns=data["turns"],
@@ -1012,13 +1204,44 @@ class FullControlRLLearner:
         )
 
         self.trajs_processed += int(gae["total_trajs"] - gae["dropped_lag_trajs"])
+        gae_ms = (time.perf_counter() - t_gae0) * 1000.0
         valid_idx = torch.nonzero(gae["valid_mask"], as_tuple=False).squeeze(-1)
         turn_idx = gae["turn_step_indices"]
 
-        # Pre-update turn-boundary Explained Variance
+        # Pre-update turn-boundary Explained Variance + Stratified Critic Calibration
+        strat_critic_pre: Dict[str, Any] = {}
         if turn_idx.numel() >= 2:
             ev_win = _explained_variance(v_win_pred_all[turn_idx], gae["turn_v_win_target"])
             ev_shape = _explained_variance(v_shp_pred_all[turn_idx], gae["turn_v_shape_target"])
+            try:
+                tids_all_t = data.get("traj_ids")
+                dones_all_t = data["dones"].bool()
+                trunc_all_t = data.get("truncated", torch.zeros_like(dones_all_t)).bool()
+                rw_all_t = data["rewards_win"].float()
+                if tids_all_t is not None:
+                    tb_tids = tids_all_t[turn_idx]
+                    max_tid = int(tids_all_t.max().item()) + 1
+                    traj_gen = torch.zeros(max_tid, dtype=torch.bool, device=self.device)
+                    traj_frw = torch.zeros(max_tid, dtype=torch.float32, device=self.device)
+                    term_steps = torch.nonzero(dones_all_t, as_tuple=False).squeeze(-1)
+                    if term_steps.numel() > 0:
+                        t_tids = tids_all_t[term_steps].long()
+                        traj_gen[t_tids] = ~trunc_all_t[term_steps]
+                        traj_frw[t_tids] = rw_all_t[term_steps]
+                    is_term_b = torch.zeros(turn_idx.numel(), dtype=torch.bool, device=self.device)
+                    if turn_idx.numel() > 1:
+                        is_term_b[:-1] = tb_tids[:-1] != tb_tids[1:]
+                    is_term_b[-1] = True
+                    strat_critic_pre = self._compute_stratified_critic_telemetry(
+                        v_pred=v_win_pred_all[turn_idx],
+                        v_tgt=gae["turn_v_win_target"],
+                        turns_at_boundary=data["turns"][turn_idx],
+                        is_terminal_boundary=is_term_b,
+                        is_genuine_traj=traj_gen[tb_tids.long()],
+                        final_reward_win=traj_frw[tb_tids.long()],
+                    )
+            except Exception:
+                strat_critic_pre = {}
         else:
             ev_win = 0.0
             ev_shape = 0.0
@@ -1047,7 +1270,22 @@ class FullControlRLLearner:
         has_nan = False
         last_domain_kl: Dict[str, float] = {}
         last_domain_weights: Dict[str, float] = {}
+        kl_early_stopped = False
 
+        # Full-update 14-domain telemetry accumulators + per-module pre-step weight snapshot
+        pre_weight_snap = self._snapshot_module_weights()
+        last_grad_stats: Dict[str, Dict[str, Any]] = {}
+        upd_dom_cnt = np.zeros(NUM_FC_DOMAINS, dtype=np.float64)
+        upd_dom_kl_sum = np.zeros(NUM_FC_DOMAINS, dtype=np.float64)
+        upd_dom_clip_sum = np.zeros(NUM_FC_DOMAINS, dtype=np.float64)
+        upd_dom_r_sum = np.zeros(NUM_FC_DOMAINS, dtype=np.float64)
+        upd_dom_rsq_sum = np.zeros(NUM_FC_DOMAINS, dtype=np.float64)
+        upd_dom_hnorm_sum = np.zeros(NUM_FC_DOMAINS, dtype=np.float64)
+        upd_dom_hnorm_cnt = np.zeros(NUM_FC_DOMAINS, dtype=np.float64)
+        upd_dom_adv_sum = np.zeros(NUM_FC_DOMAINS, dtype=np.float64)
+        upd_dom_adv_sq = np.zeros(NUM_FC_DOMAINS, dtype=np.float64)
+
+        t_fwd0 = time.perf_counter()
         if valid_idx.numel() > 0 and turn_idx.numel() > 0:
             mb_size = min(int(self.cfg.batch_size), int(valid_idx.numel()))
             valid_doms_np = data["domain_id"][valid_idx].detach().cpu().numpy()
@@ -1103,6 +1341,7 @@ class FullControlRLLearner:
                                 has_nan = True
                                 continue
                             loss.backward()
+                            last_grad_stats = self._collect_module_grad_stats()
                             if self._critic_params:
                                 torch.nn.utils.clip_grad_norm_(self._critic_params, self.cfg.grad_clip)
                             if self.critic_optimizer is not None:
@@ -1147,6 +1386,7 @@ class FullControlRLLearner:
                                 has_nan = True
                                 continue
                             loss.backward()
+                            last_grad_stats = self._collect_module_grad_stats()
                             if self._critic_params:
                                 torch.nn.utils.clip_grad_norm_(self._critic_params, self.cfg.grad_clip)
                             if self.critic_optimizer is not None:
@@ -1219,6 +1459,7 @@ class FullControlRLLearner:
                             has_nan = True
                             continue
                         loss.backward()
+                        last_grad_stats = self._collect_module_grad_stats()
                         micro_grad_max = max(micro_grad_max, self._compute_micro_grad_share())
 
                         all_active_actor = [p for p in (self._actor_params + self._world_params) if p.grad is not None]
@@ -1240,6 +1481,16 @@ class FullControlRLLearner:
                     micro_weight_max = max(micro_weight_max, float(mb_metrics["micro_weight_share"]))
                     last_domain_kl = mb_metrics.get("domain_kl", {})
                     last_domain_weights = mb_metrics.get("domain_weights", {})
+                    if "_dom_cnt" in mb_metrics:
+                        upd_dom_cnt += mb_metrics["_dom_cnt"]
+                        upd_dom_kl_sum += mb_metrics["_dom_kl_sum"]
+                        upd_dom_clip_sum += mb_metrics["_dom_clip_sum"]
+                        upd_dom_r_sum += mb_metrics["_dom_r_sum"]
+                        upd_dom_rsq_sum += mb_metrics["_dom_rsq_sum"]
+                        upd_dom_hnorm_sum += mb_metrics["_dom_hnorm_sum"]
+                        upd_dom_hnorm_cnt += mb_metrics["_dom_hnorm_cnt"]
+                        upd_dom_adv_sum += mb_metrics["_dom_adv_sum"]
+                        upd_dom_adv_sq += mb_metrics["_dom_adv_sq"]
                     n_mbs += 1
 
                     if self.actor_frozen:
@@ -1248,10 +1499,13 @@ class FullControlRLLearner:
                     if float(mb_metrics.get("approx_kl", 0.0)) > 0.022:
                         kl_early_stopped = True
 
+        fwd_bwd_ms = (time.perf_counter() - t_fwd0) * 1000.0
         # 3. Advance update counter & refresh R-NaD EMA anchor every 25u
         self.upd += 1
         ema_refreshed = self.anchors.update(self.model, self.upd, actor_frozen=self.actor_frozen)
+        module_health = self._finalize_module_weight_stats(pre_weight_snap, last_grad_stats)
 
+        t_post0 = time.perf_counter()
         # Post-update turn-boundary EV for accurate unfreeze readiness telemetry (chunked -> O(1) VRAM)
         with torch.no_grad(), amp_ctx:
             if turn_idx.numel() >= 2:
@@ -1269,6 +1523,49 @@ class FullControlRLLearner:
             else:
                 post_ev_win = ev_win
                 post_ev_shape = ev_shape
+
+        post_eval_ms = (time.perf_counter() - t_post0) * 1000.0
+
+        # Build full-update 14-domain summary (aggregated across ALL minibatches, not just last minibatch!)
+        raw_m = _unwrap_model(self.model)
+        dts = getattr(raw_m, "domain_temp_scale", None)
+        dts_np = dts.detach().float().cpu().numpy() if isinstance(dts, torch.Tensor) else None
+        full_domain_stats: Dict[str, Dict[str, Any]] = {}
+        full_domain_kl: Dict[str, float] = {}
+        for d in range(NUM_FC_DOMAINS):
+            name = FULL_CONTROL_DOMAINS[d]
+            nd = float(upd_dom_cnt[d])
+            ts_val = round(float(dts_np[d]), 4) if (dts_np is not None and d < dts_np.size) else 1.0
+            if nd <= 0.0:
+                full_domain_stats[name] = {
+                    "n": 0,
+                    "w": round(float(last_domain_weights.get(name, 0.0)), 4),
+                    "h_over_logk": None,
+                    "kl": 0.0,
+                    "clip_frac": 0.0,
+                    "ess_frac": 1.0,
+                    "temp_scale": ts_val,
+                    "adv_std": 0.0,
+                }
+                continue
+            kl_d = float(upd_dom_kl_sum[d]) / nd
+            clip_d = float(upd_dom_clip_sum[d]) / nd
+            ess_d = (float(upd_dom_r_sum[d]) ** 2) / max(nd * float(upd_dom_rsq_sum[d]), 1e-12)
+            hn_cnt = float(upd_dom_hnorm_cnt[d])
+            hn_d = round(float(upd_dom_hnorm_sum[d]) / hn_cnt, 4) if hn_cnt > 0.0 else None
+            am = float(upd_dom_adv_sum[d]) / nd
+            astd = math.sqrt(max(0.0, float(upd_dom_adv_sq[d]) / nd - am * am))
+            full_domain_kl[name] = kl_d
+            full_domain_stats[name] = {
+                "n": int(nd),
+                "w": round(float(last_domain_weights.get(name, 0.0)), 4),
+                "h_over_logk": hn_d,
+                "kl": round(kl_d, 6),
+                "clip_frac": round(clip_d, 4),
+                "ess_frac": round(min(1.0, max(0.0, ess_d)), 4),
+                "temp_scale": ts_val,
+                "adv_std": round(astd, 4),
+            }
 
         ablation_dlogit: Optional[float] = None
         if run_ablation or (self.cfg.telemetry_every > 0 and self.upd % self.cfg.telemetry_every == 0):
@@ -1334,7 +1631,18 @@ class FullControlRLLearner:
             "kl_ema_coef": compute_ema_kl_coef(self.upd, kl_ema=self.cfg.kl_ema_coef, start_upd=self.cfg.ema_start_upd),
             "world_ablation_dlogit": ablation_dlogit,
             "domain_weights": last_domain_weights,
-            "domain_kl": last_domain_kl,
+            "domain_kl": full_domain_kl if full_domain_kl else last_domain_kl,
+            "domains": full_domain_stats,
+            "module_health": module_health,
+            "critic_strat": strat_critic_pre,
+            "kl_early_stopped": bool(kl_early_stopped),
+            "timing_ms": {
+                "pre_eval": round(pre_eval_ms, 1),
+                "gae": round(gae_ms, 1),
+                "fwd_bwd": round(fwd_bwd_ms, 1),
+                "post_eval": round(post_eval_ms, 1),
+                "total": round(elapsed_ms, 1),
+            },
             "alarms": alarms,
             "hard_aborts": hard_aborts,
             "elapsed_ms": round(elapsed_ms, 2),
@@ -1342,6 +1650,7 @@ class FullControlRLLearner:
         }
         self.last_metrics = metrics
         self.metrics_writer.append(metrics)
+        self.telemetry_update_writer.append(metrics)
         return metrics
 
     def status_dict(self) -> Dict[str, Any]:

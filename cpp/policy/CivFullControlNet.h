@@ -3755,20 +3755,35 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         for (int idx = 0; idx < nPlots; ++idx) {
             CvPlot* pPlot = kMap.plotByIndexUnchecked(idx);
             if (pPlot == NULL || !pPlot->isRevealed(eTeam)) continue; // STRICT FoW!
-            if (pPlot->isWater() || pPlot->isImpassable(eTeam) || pPlot->isOwned() || pPlot->isCity()) continue;
+            if (pPlot->isWater() || pPlot->isMountain() || pPlot->IsNaturalWonder() ||
+                pPlot->isImpassable(eTeam) || pPlot->isCity() ||
+                (pPlot->isOwned() && pPlot->getOwner() != ePlayer)) continue;
             const int dCap = plotDistance(capX, capY, pPlot->getX(), pPlot->getY());
             if (dCap < 4 || dCap > 26) continue;
             // Agent C #5 Fix: Strict revealed-only 3-tile city check (NEVER call remote canFoundCity() radar through fog!)
             bool tooCloseRev = false;
+            bool allRing3Rev = true;
+            const int plotArea = pPlot->getArea();
             for (int sx = -3; sx <= 3 && !tooCloseRev; ++sx) {
                 for (int sy = -3; sy <= 3 && !tooCloseRev; ++sy) {
                     const CvPlot* pNbr = plotXYWithRangeCheck(pPlot->getX(), pPlot->getY(), sx, sy, 3);
-                    if (pNbr != NULL && pNbr->isRevealed(eTeam) && pNbr->isCity()) {
-                        tooCloseRev = true;
+                    if (pNbr == NULL) continue;
+                    const int nd = plotDistance(pPlot->getX(), pPlot->getY(), pNbr->getX(), pNbr->getY());
+                    if (nd > 3) continue;
+                    if (!pNbr->isRevealed(eTeam)) {
+                        allRing3Rev = false;
+                        continue;
+                    }
+                    if (pNbr->isCity()) {
+                        const int minDist = (pNbr->getArea() == plotArea) ? 3 : 2;
+                        if (nd <= minDist) {
+                            tooCloseRev = true;
+                        }
                     }
                 }
             }
             if (tooCloseRev) continue;
+            if (allRing3Rev && !kPlayer.canFoundCity(pPlot->getX(), pPlot->getY())) continue;
 
             float food = 0.0f, prod = 0.0f;
             int lux = 0, strat = 0;

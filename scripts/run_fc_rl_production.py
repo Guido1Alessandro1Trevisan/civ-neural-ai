@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import copy
 import csv
 import gzip
 import hashlib
@@ -124,7 +125,8 @@ def _mp_decode_episode(
     with tempfile.NamedTemporaryFile(dir="/dev/shm" if os.path.isdir("/dev/shm") else None, suffix=".fct1") as tf:
         tf.write(fct1_bytes)
         tf.flush()
-        traj = cpp_fct1_to_rl_trajectory(
+        # Wave A Speedup #4: Subsample routine micro BEFORE allocating dense (N,64,64) world_rel & world_feat!
+        compact = cpp_fct1_to_rl_trajectory(
             tf.name,
             policy_lag=lag,
             allow_truncated=True,
@@ -132,72 +134,16 @@ def _mp_decode_episode(
             external_won_by_seat=ext_won_map,
             external_vts_by_seat=ext_vts_map,
             external_alive_by_seat=ext_alive_map,
-        )
-
-    n_steps = int(traj["domain_id"].shape[0])
-    if n_steps < 4:
-        return None
-
-    # Blocker #4 Fix: Preserve 100% of rare high-leverage micro decisions (Found City, Settler moves/retreats,
-    # Worker builds, ALL Combat/Air/Nuke/Pillage attacks, City Captures, Goody Huts, Low-HP retreats)!
-    sub_arr = np.asarray(traj["sub_id"], dtype=np.int64)
-    act_idx_arr = np.asarray(traj["action_idx"], dtype=np.int64)
-    step_range = np.arange(n_steps, dtype=np.int64)
-    chosen_verb = np.asarray(traj["cand_verb"], dtype=np.int64)[step_range, act_idx_arr]
-    chosen_feat = np.asarray(traj["cand_feat"], dtype=np.float32)[step_range, act_idx_arr]
-    is_hl_settler_worker = (sub_arr == 9) & np.isin(chosen_verb, (36, 37, 38))
-    is_hl_combat = (sub_arr == 11) & (
-        np.isin(chosen_verb, (44, 45, 46, 47))
-        | (chosen_feat[:, 9] > 0.5)
-        | (chosen_feat[:, 10] > 0.5)
-        | (chosen_feat[:, 3] < 0.40)
-    )
-    must_keep = (
-        np.asarray(traj["dones"], dtype=bool)
-        | np.asarray(traj["truncated"], dtype=bool)
-        | (np.abs(np.asarray(traj["rewards_win"], dtype=np.float32)) > 1e-6)
-        | (np.abs(np.asarray(traj["rewards_shape"], dtype=np.float32)) > 1e-6)
-        | is_hl_settler_worker
-        | is_hl_combat
-    )
-    # Bug #2 Fix: Run subsample_trajectory_micro PER seat trajectory (`traj_id`), so 6-seat
-    # self-play gives EVERY seat its own full 256 routine-micro budget (not 42/seat!).
-    rng = np.random.default_rng(int(seed_int))
-    traj_ids_arr = np.asarray(traj["traj_ids"], dtype=np.int64)
-    uniq_tids = np.unique(traj_ids_arr)
-    keep_parts: List[np.ndarray] = []
-    eff_counts_total = np.zeros((14,), dtype=np.float32)
-    for tid in uniq_tids:
-        t_indices = np.flatnonzero(traj_ids_arr == tid)
-        if t_indices.size == 0:
-            continue
-        sub = subsample_trajectory_micro(
-            traj["domain_id"][t_indices],
-            is_high_leverage=must_keep[t_indices],
-            routine_keep_prob=0.15,
+            subsample_routine_prob=0.15,
             max_routine_micro=256,
-            rng=rng,
+            subsample_seed=int(seed_int),
         )
-        keep_parts.append(t_indices[sub["keep_indices"]])
-        ec = np.asarray(sub["effective_domain_counts"], dtype=np.float32)
-        eff_counts_total[: min(len(ec), 14)] += ec[: min(len(ec), 14)]
-    if not keep_parts:
+
+    n_keep = int(compact["domain_id"].shape[0])
+    if n_keep < 4:
         return None
-    keep = np.sort(np.concatenate(keep_parts, axis=0))
-    compact: Dict[str, Any] = {
-        "map_w": int(traj["map_w"]),
-        "effective_domain_counts": np.ascontiguousarray(eff_counts_total),
-        "ep_policy_version": int(meta.get("policy_version", 0)),
-    }
-    for k, v in traj.items():
-        if k == "map_w":
-            continue
-        arr = np.asarray(v)
-        if arr.ndim >= 1 and arr.shape[0] == n_steps:
-            compact[k] = np.ascontiguousarray(arr[keep])
-        else:
-            compact[k] = np.ascontiguousarray(arr)
-    compact["sample_temp"] = np.full((len(keep),), max(0.05, float(ep_temp)), dtype=np.float32)
+    compact["ep_policy_version"] = int(meta.get("policy_version", 0))
+    compact["sample_temp"] = np.full((n_keep,), max(0.05, float(ep_temp)), dtype=np.float32)
     return meta, compact
 
 
@@ -438,7 +384,9 @@ class ProductionActorFleet:
             fct1_path = gdir / "traj.fct1"
             summary_path = gdir / "summary.csv"
             local_db = gdir / "equal.db"
-            shutil.copyfile(self.db_path, local_db)
+            shm_base_db = self.shm_dir / "_base_equal.db"
+            src_db = shm_base_db if shm_base_db.is_file() else Path(self.db_path)
+            shutil.copyfile(src_db, local_db)
 
             cmd = [
                 self.binary,
@@ -461,11 +409,15 @@ class ProductionActorFleet:
                 cmd.extend(["--load-save", str(spec["load_save"]), "--reseed"])
 
             env = {k: v for k, v in os.environ.items() if not k.startswith("CIV5_")}
+            env.setdefault("MIMALLOC_ALLOW_LARGE_OS_PAGES", "1")
+            env.setdefault("MIMALLOC_PURGE_DELAY", "-1")
             fc_mask = int(spec.get("fc_mask", 63))
             env["CIV5_FULL_CONTROL_MASK"] = str(fc_mask)
             env["CIV5_FC_WEIGHTS"] = str(pol_path)
             env["CIV5_FC_FCT1_PATH"] = str(fct1_path)
             env["CIV5_FC_TEMP"] = f"{float(spec.get('temp', 1.0)):.3f}"
+            audit_path = gdir / "audit.json"
+            env["CIV5_FC_AUDIT_PATH"] = str(audit_path)
 
             opp_kind = str(spec.get("opponent_kind", "self_play"))
             opp_h = str(spec.get("opponent_handicap", "HANDICAP_PRINCE"))
@@ -502,8 +454,15 @@ class ProductionActorFleet:
                 return
 
             stats = parse_summary_csv_stats(summary_path, seat=0)
+            audit_info: Dict[str, Any] = {}
+            if audit_path.is_file():
+                try:
+                    audit_info = json.loads(audit_path.read_text(encoding="utf-8", errors="replace"))
+                except Exception:
+                    audit_info = {}
             meta = {
                 "match_id": mid,
+                "worker_host": os.uname().nodename,
                 "policy_version": int(spec.get("policy_version", 0)),
                 "policy_id": str(spec.get("policy_id", "")),
                 "fc_mask": fc_mask,
@@ -519,6 +478,7 @@ class ProductionActorFleet:
                 "is_full_game": bool(spec.get("is_full_game", False)),
                 "elapsed_s": round(elapsed, 2),
                 "stats": stats,
+                "audit": audit_info,
             }
             payload = pack_episode_envelope(meta, fct1_path.read_bytes())
             code = self._submit(payload)
@@ -548,6 +508,12 @@ class ProductionActorFleet:
 
     def run_forever(self) -> None:
         self.shm_dir.mkdir(parents=True, exist_ok=True)
+        # Wave A Worker Freebie: stage equal.db once in /dev/shm RAM so 120 workers copy RAM->RAM!
+        shm_base_db = self.shm_dir / "_base_equal.db"
+        try:
+            shutil.copyfile(self.db_path, shm_base_db)
+        except Exception:
+            pass
         _log("actor", f"starting workers={self.workers} -> {self.learner_url} bin={self.binary}")
         # Bug #4 Fix: Just-in-time spec fetching (NO 2*workers stale prefetch queue -> zero 404 churn!).
         q_cap = max(4, min(16, self.workers // 4))
@@ -706,7 +672,15 @@ def run_production_learner(args: argparse.Namespace) -> int:
         # governs trust-region smoothly without pulling back to old init weights.
         learner.anchors.bc_anchor = None
 
-    # Atomic CVFC publisher
+    # Atomic CVFC publisher + in-memory policy bytes cache (zero disk I/O for 14 workers!)
+    telemetry_dir = work_dir / "telemetry"
+    telemetry_dir.mkdir(parents=True, exist_ok=True)
+    ep_telemetry_path = telemetry_dir / "metrics_episodes.jsonl"
+    fleet_telemetry_path = telemetry_dir / "metrics_fleet.jsonl"
+    telemetry_io_lock = threading.Lock()
+    policy_bytes_cache: Dict[str, bytes] = {}
+    ckpt_save_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+
     state_lock = threading.Lock()
     shared_state: Dict[str, Any] = {
         "policy_id": "fc_u000000",
@@ -718,7 +692,13 @@ def run_production_learner(args: argparse.Namespace) -> int:
         "episodes_decoded": 0,
         "decode_errors": 0,
         "http_503_count": 0,
+        "dec_evicted": 0,
+        "updates_since_publish": 0,
         "done": False,
+        "recent_lags": deque(maxlen=256),
+        "worker_last_seen": {},
+        "worker_ep_counts": {},
+        "worker_sim_s": {},
         "rung_wins": deque(maxlen=80),
         "rung_rank1": deque(maxlen=80),
         "rung_t100_cities": deque(maxlen=80),
@@ -734,15 +714,22 @@ def run_production_learner(args: argparse.Namespace) -> int:
         pid = f"fc_u{upd:06d}"
         out_path = policy_dir / f"{pid}.cvfc"
         tmp_path = policy_dir / f".{pid}.tmp"
-        # Export without stalling GPU longer than ~15ms
         export_cvfc_binary(learner.model, tmp_path)
+        blob = tmp_path.read_bytes()
         os.replace(tmp_path, out_path)
-        sha = hashlib.sha256(out_path.read_bytes()).hexdigest()
+        sha = hashlib.sha256(blob).hexdigest()
         with state_lock:
             new_pver = 0 if upd == 0 else (shared_state["policy_version"] + 1)
             shared_state["policy_id"] = pid
             shared_state["policy_version"] = new_pver
             shared_state["policy_sha256"] = sha
+            shared_state["updates_since_publish"] = 0
+            policy_bytes_cache[pid] = blob
+            while len(policy_bytes_cache) > 64:
+                oldest_k = next(iter(policy_bytes_cache))
+                if oldest_k == pid:
+                    break
+                policy_bytes_cache.pop(oldest_k, None)
         # Bug #4 Fix: Keep latest 64 policy files so slow 360T workers NEVER hit HTTP 404!
         try:
             old_files = sorted(policy_dir.glob("fc_u*.cvfc"), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -942,6 +929,11 @@ def run_production_learner(args: argparse.Namespace) -> int:
             _nt_win = 1.0 if (_is_official_end and _term_r > 1.1) else 0.0
             with state_lock:
                 shared_state["episodes_decoded"] += 1
+                wh = str(meta.get("worker_host", "unknown"))
+                shared_state["worker_last_seen"][wh] = time.time()
+                shared_state["worker_ep_counts"][wh] = int(shared_state["worker_ep_counts"].get(wh, 0)) + 1
+                w_sims = shared_state["worker_sim_s"].setdefault(wh, deque(maxlen=40))
+                w_sims.append(float(meta.get("elapsed_s", 0.0)))
                 cur_rung_name = DIFFICULTY_LADDER[min(shared_state["rung_idx"], len(DIFFICULTY_LADDER) - 1)][0]
                 if rname == "fair_prince" and _is_official_end and meta.get("is_full_game", True):
                     shared_state["fair_off_wins"].append(_off_win)
@@ -958,9 +950,46 @@ def run_production_learner(args: argparse.Namespace) -> int:
                     shared_state["deity_wins"].append(won_i)
                     shared_state["deity_rank1"].append(rk1_i)
 
+            # Append 1 structured row to telemetry/metrics_episodes.jsonl
+            try:
+                vt_arr = np.asarray(compact.get("victory_type", np.array([-1])), dtype=np.int64)
+                vt_code = int(vt_arr[-1]) if vt_arr.size > 0 else -1
+                vt_names = {0: "TIME", 1: "SPACE", 2: "DOM", 3: "CULT", 4: "DIPLO"}
+                vt_label = vt_names.get(vt_code, "CUTOFF" if not _is_official_end else f"VT_{vt_code}")
+                ep_row = {
+                    "ts": round(time.time(), 2),
+                    "match_id": meta.get("match_id", ""),
+                    "worker": meta.get("worker_host", "unknown"),
+                    "rung": rname,
+                    "map": meta.get("map", ""),
+                    "era": meta.get("era", ""),
+                    "fc_mask": int(meta.get("fc_mask", 1)),
+                    "policy_ver": int(meta.get("policy_version", 0)),
+                    "sim_s": float(meta.get("elapsed_s", 0.0)),
+                    "victory_type": vt_label,
+                    "official_end": bool(_is_official_end),
+                    "off_win": bool(_off_win > 0.5),
+                    "non_time_win": bool(_nt_win > 0.5),
+                    "seat0_rank": int(st.get("seat0_rank", 6)),
+                    "final_turn": int(st.get("final_turn", 0)),
+                    "t100_cities": int(st.get("t100_cities", 0)),
+                    "final_cities": int(st.get("final_cities", 0)),
+                    "final_pop": int(st.get("final_pop", 0)),
+                    "final_score": int(st.get("final_score", 0)),
+                    "n_kept_steps": int(compact["domain_id"].shape[0]),
+                    "audit": meta.get("audit", {}),
+                }
+                with telemetry_io_lock:
+                    with open(ep_telemetry_path, "a", encoding="utf-8") as ef:
+                        ef.write(json.dumps(ep_row, separators=(",", ":")) + "\n")
+            except Exception:
+                pass
+
             while decoded_queue.full():
                 try:
                     decoded_queue.get_nowait()
+                    with state_lock:
+                        shared_state["dec_evicted"] += 1
                 except queue.Empty:
                     break
             try:
@@ -1086,9 +1115,13 @@ def run_production_learner(args: argparse.Namespace) -> int:
 
             if p.startswith("/policy/fc/"):
                 pid = p[len("/policy/fc/") :].strip("/")
-                fpath = policy_dir / f"{pid}.cvfc"
-                if fpath.is_file():
-                    data = fpath.read_bytes()
+                with state_lock:
+                    data = policy_bytes_cache.get(pid)
+                if data is None:
+                    fpath = policy_dir / f"{pid}.cvfc"
+                    if fpath.is_file():
+                        data = fpath.read_bytes()
+                if data is not None:
                     self.send_response(200)
                     self.send_header("Content-Type", "application/octet-stream")
                     self.send_header("Content-Length", str(len(data)))
@@ -1181,9 +1214,69 @@ def run_production_learner(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
     signal.signal(signal.SIGINT, lambda *_: stop_event.set())
 
+    # Periodic 30-second fleet telemetry thread -> telemetry/metrics_fleet.jsonl
+    t_run_start = time.time()
+    def _fleet_telemetry_loop() -> None:
+        while not stop_event.wait(30.0):
+            try:
+                now = time.time()
+                elapsed_h = max(1e-6, (now - t_run_start) / 3600.0)
+                with state_lock:
+                    ep_rx = int(shared_state["episodes_received"])
+                    ep_dec = int(shared_state["episodes_decoded"])
+                    dec_err = int(shared_state["decode_errors"])
+                    c503 = int(shared_state["http_503_count"])
+                    devict = int(shared_state["dec_evicted"])
+                    lags = list(shared_state["recent_lags"])
+                    w_seen = dict(shared_state["worker_last_seen"])
+                    w_cnt = dict(shared_state["worker_ep_counts"])
+                    w_sim = {k: list(v) for k, v in shared_state["worker_sim_s"].items()}
+                    usp = int(shared_state["updates_since_publish"])
+                lag_p95 = round(float(np.percentile(lags, 95)), 2) if lags else 0.0
+                active_workers = sum(1 for ts_w in w_seen.values() if (now - ts_w) <= 180.0)
+                # Est fleet burn: 2xA100 ($7.40/hr) + ~$0.40/hr per Spot 112-vCPU worker
+                est_rate_hr = 7.40 + 0.40 * max(1, active_workers)
+                est_cum_usd = est_rate_hr * elapsed_h
+                row = {
+                    "ts": round(now, 2),
+                    "upd": int(learner.upd),
+                    "elapsed_min": round(elapsed_h * 60.0, 2),
+                    "active_workers": active_workers,
+                    "ep_rx": ep_rx,
+                    "ep_dec": ep_dec,
+                    "games_per_min": round(ep_dec / max(1e-3, elapsed_h * 60.0), 2),
+                    "decode_errors": dec_err,
+                    "http_503": c503,
+                    "dec_evicted": devict,
+                    "raw_q": raw_queue.qsize(),
+                    "dec_q": decoded_queue.qsize(),
+                    "lag_p95": lag_p95,
+                    "updates_since_publish": usp,
+                    "est_usd_per_hr": round(est_rate_hr, 2),
+                    "est_cum_usd": round(est_cum_usd, 2),
+                    "est_usd_per_upd": round(est_cum_usd / max(1, learner.upd), 4),
+                    "workers": {
+                        wk: {
+                            "ep": int(w_cnt.get(wk, 0)),
+                            "sim_p50_s": round(float(np.median(w_sim[wk])), 1) if w_sim.get(wk) else 0.0,
+                            "age_s": round(now - w_seen[wk], 1),
+                        }
+                        for wk in sorted(w_seen.keys())
+                    },
+                }
+                with telemetry_io_lock:
+                    with open(fleet_telemetry_path, "a", encoding="utf-8") as ff:
+                        ff.write(json.dumps(row, separators=(",", ":")) + "\n")
+            except Exception:
+                pass
+
+    fleet_tel_thread = threading.Thread(target=_fleet_telemetry_loop, daemon=True)
+    fleet_tel_thread.start()
+
     t_start = time.monotonic()
     pending_trajs: List[Dict[str, Any]] = []
     pending_traj_count = 0
+    t_wait0 = time.perf_counter()
 
     try:
         while not stop_event.is_set():
@@ -1208,31 +1301,47 @@ def run_production_learner(args: argparse.Namespace) -> int:
             pending_traj_count += n_t
 
             if pending_traj_count >= int(args.trajs_per_update):
+                wait_batch_ms = (time.perf_counter() - t_wait0) * 1000.0
+                t_col0 = time.perf_counter()
                 with state_lock:
                     rw = list(shared_state["rung_wins"])
                     rr1 = list(shared_state["rung_rank1"])
                     r_idx = shared_state["rung_idx"]
                     cur_pver_now = int(shared_state["policy_version"])
                     rung_wr = (sum(rr1) / len(rr1)) if rr1 else 0.0
+                    for pt in pending_trajs:
+                        ep_v = int(pt.get("ep_policy_version", cur_pver_now))
+                        shared_state["recent_lags"].append(0 if learner.actor_frozen else max(0, cur_pver_now - ep_v))
                 batch = _collate_trajs(pending_trajs, cur_policy_ver=cur_pver_now, actor_frozen=learner.actor_frozen)
+                collate_ms = (time.perf_counter() - t_col0) * 1000.0
                 pending_trajs = []
                 pending_traj_count = 0
 
-                gpu_updating.set()
-                try:
-                    metrics = learner.step_update(batch, rung_wr=rung_wr)
-                finally:
-                    gpu_updating.clear()
-                # Blocker #3 Fix: Block policy publish on hard_aborts or nonfinite KL!
-                hard_aborts = int(metrics.get("hard_aborts", 0))
+                metrics = learner.step_update(batch, rung_wr=rung_wr)
+                t_pub0 = time.perf_counter()
+                # Blocker #3 Fix: Block policy publish on hard_aborts (list!) or nonfinite KL!
+                ha_raw = metrics.get("hard_aborts", [])
+                n_hard_aborts = len(ha_raw) if isinstance(ha_raw, (list, tuple)) else int(ha_raw)
                 kl_val = float(metrics.get("approx_kl", 0.0))
+                published_now = False
                 if (
                     not learner.actor_frozen
-                    and hard_aborts == 0
+                    and n_hard_aborts == 0
                     and np.isfinite(kl_val)
                     and int(metrics.get("n_valid_steps", 0)) >= 32000
                 ):
                     publish_cvfc(learner.upd)
+                    published_now = True
+                elif not learner.actor_frozen:
+                    with state_lock:
+                        shared_state["updates_since_publish"] += 1
+                publish_ms = (time.perf_counter() - t_pub0) * 1000.0
+                if isinstance(metrics.get("timing_ms"), dict):
+                    metrics["timing_ms"]["wait_batch"] = round(wait_batch_ms, 1)
+                    metrics["timing_ms"]["collate"] = round(collate_ms, 1)
+                    metrics["timing_ms"]["publish"] = round(publish_ms, 1)
+                    metrics["published"] = published_now
+                t_wait0 = time.perf_counter()
 
                 # Ladder Progression: promote ONLY on genuine official win rate >= 50% (never T240 cutoffs!)
                 with state_lock:
@@ -1278,18 +1387,18 @@ def run_production_learner(args: argparse.Namespace) -> int:
                 if learner.upd % max(1, args.save_every) == 0:
                     ckpt_pt = ckpt_dir / f"rl_{arch}_u{learner.upd:06d}.pt"
                     ckpt_cvfc = ckpt_dir / f"rl_{arch}_u{learner.upd:06d}.cvfc"
-                    torch.save(
-                        {
-                            "upd": learner.upd,
-                            "arch": arch,
-                            "arch_kwargs": arch_kwargs,
-                            "state_dict": learner.model.state_dict(),
-                            "metrics": metrics,
-                        },
-                        ckpt_pt,
-                    )
+                    # Async CPU-cloned checkpoint save so GPU never stalls on disk I/O!
+                    cpu_sd = {k: v.detach().cpu().clone() for k, v in learner.model.state_dict().items()}
+                    ckpt_payload = {
+                        "upd": learner.upd,
+                        "arch": arch,
+                        "arch_kwargs": arch_kwargs,
+                        "state_dict": cpu_sd,
+                        "metrics": copy.deepcopy(metrics),
+                    }
                     export_cvfc_binary(learner.model, ckpt_cvfc)
                     shutil.copy2(ckpt_cvfc, work_dir / f"latest_{arch}.cvfc")
+                    ckpt_save_pool.submit(torch.save, ckpt_payload, ckpt_pt)
     finally:
         with state_lock:
             shared_state["done"] = True

@@ -377,9 +377,11 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(self.dim, dtype=torch.float32))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if hasattr(F, "rms_norm"):
+            return F.rms_norm(x, (self.dim,), self.weight.to(dtype=x.dtype), self.eps)
         x_f = x.float()
         inv_rms = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        return (x_f * inv_rms).to(dtype=x.dtype) * self.weight
+        return (x_f * inv_rms * self.weight).to(dtype=x.dtype)
 
 
 class SwiGLU(nn.Module):
@@ -577,8 +579,6 @@ class WorldSelfAttentionBlock(nn.Module):
         k = qkv[:, :, 1].transpose(1, 2)
         v = qkv[:, :, 2].transpose(1, 2)
 
-        scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale  # [B, H, L, L]
-
         # Additive 2D hex relative spatial bias + relation bias (zero-contention bincount backward on CUDA!)
         flat_geom_idx = (b_dist * N_DIR_BUCKETS + b_dir).clamp(0, N_DIST_BUCKETS * N_DIR_BUCKETS - 1)  # [B, L, L]
         geom_flat = self.hex_bias_geom.view(H, N_DIST_BUCKETS * N_DIR_BUCKETS)  # [H, 77]
@@ -587,11 +587,20 @@ class WorldSelfAttentionBlock(nn.Module):
         rel_idx = world_rel.to(dtype=torch.long).clamp(0, N_REL_BUCKETS - 1)  # [B, L, L]
         rel_bias = _fast_bias_lookup(self.hex_bias_rel, rel_idx)  # [B, H, L, L]
 
-        scores = scores + geom_bias.to(dtype=scores.dtype) + rel_bias.to(dtype=scores.dtype)
-
         key_mask = world_mask.to(dtype=torch.bool).view(B, 1, 1, L)
-        attn = _masked_softmax(scores, key_mask)
-        ctx = torch.matmul(attn, v).transpose(1, 2).contiguous().view(B, L, D)
+        if not return_attn:
+            any_valid = key_mask.any(dim=-1, keepdim=True)
+            safe_mask = torch.where(any_valid, key_mask, torch.ones_like(key_mask))
+            neg_val = -1e4 if q.dtype in (torch.float16, torch.bfloat16) else -1e9
+            attn_bias = (geom_bias + rel_bias).to(dtype=q.dtype).masked_fill(~safe_mask, neg_val)
+            ctx_h = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias)
+            ctx = (ctx_h * any_valid.to(dtype=ctx_h.dtype)).transpose(1, 2).contiguous().view(B, L, D)
+            attn = None
+        else:
+            scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale  # [B, H, L, L]
+            scores = scores + geom_bias.to(dtype=scores.dtype) + rel_bias.to(dtype=scores.dtype)
+            attn = _masked_softmax(scores, key_mask)
+            ctx = torch.matmul(attn, v).transpose(1, 2).contiguous().view(B, L, D)
         x = x + self.out_proj(ctx)
         x = x + self.ffn(self.norm2(x))
         # Zero padded slots cleanly
@@ -637,10 +646,11 @@ class PoolingByMultiheadAttention(nn.Module):
         k = kv[:, :, 0].transpose(1, 2)  # [B, H, L, Dh]
         v = kv[:, :, 1].transpose(1, 2)
 
-        scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale  # [B, H, S, L]
         key_mask = world_mask.to(dtype=torch.bool).view(B, 1, 1, L)
-        attn = _masked_softmax(scores, key_mask)
-        out = torch.matmul(attn, v).transpose(1, 2).contiguous().view(B, S, D)
+        any_valid = key_mask.any(dim=-1, keepdim=True)
+        safe_mask = torch.where(any_valid, key_mask, torch.ones_like(key_mask))
+        out_h = F.scaled_dot_product_attention(q, k, v, attn_mask=safe_mask)
+        out = (out_h * any_valid.to(dtype=out_h.dtype)).transpose(1, 2).contiguous().view(B, S, D)
         out = self.out_proj(out) + q_in
         return self.summary_proj(out.reshape(B, S * D))
 
@@ -710,10 +720,11 @@ class ActionDecoderBlock(nn.Module):
         q = qkv[:, :, 0].transpose(1, 2)  # [B, H, K, Dh]
         k = qkv[:, :, 1].transpose(1, 2)
         v = qkv[:, :, 2].transpose(1, 2)
-        sa_scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale
         sa_key_mask = cand_mask.to(dtype=torch.bool).view(B, 1, 1, K)
-        sa_attn = _masked_softmax(sa_scores, sa_key_mask)
-        sa_ctx = torch.matmul(sa_attn, v).transpose(1, 2).contiguous().view(B, K, D)
+        sa_any = sa_key_mask.any(dim=-1, keepdim=True)
+        sa_safe = torch.where(sa_any, sa_key_mask, torch.ones_like(sa_key_mask))
+        sa_h = F.scaled_dot_product_attention(q, k, v, attn_mask=sa_safe)
+        sa_ctx = (sa_h * sa_any.to(dtype=sa_h.dtype)).transpose(1, 2).contiguous().view(B, K, D)
         c = c + self.sa_out(sa_ctx)
 
         # (b) Candidate-to-World (+ live [ACT]) Cross-Attention with 2D hex spatial bias
@@ -722,15 +733,23 @@ class ActionDecoderBlock(nn.Module):
         k_ca = kv_ca[:, :, 0].transpose(1, 2)  # [B, H, L_kv, Dh]
         v_ca = kv_ca[:, :, 1].transpose(1, 2)
 
-        ca_scores = torch.matmul(q_ca, k_ca.transpose(-2, -1)) * self.scale  # [B, H, K, L_kv]
         flat_geom_idx = (ca_b_dist * N_DIR_BUCKETS + ca_b_dir).clamp(0, N_DIST_BUCKETS * N_DIR_BUCKETS - 1)
         geom_flat = self.ca_hex_bias_geom.view(H, N_DIST_BUCKETS * N_DIR_BUCKETS)
         geom_bias = _fast_bias_lookup(geom_flat, flat_geom_idx)  # [B, H, K, L_kv]
-        ca_scores = ca_scores + geom_bias.to(dtype=ca_scores.dtype)
-
         ca_key_mask = kv_mask.to(dtype=torch.bool).view(B, 1, 1, L_kv)
-        ca_attn = _masked_softmax(ca_scores, ca_key_mask)
-        ca_ctx = torch.matmul(ca_attn, v_ca).transpose(1, 2).contiguous().view(B, K, D)
+        if not return_attn:
+            ca_any = ca_key_mask.any(dim=-1, keepdim=True)
+            ca_safe = torch.where(ca_any, ca_key_mask, torch.ones_like(ca_key_mask))
+            neg_val = -1e4 if q_ca.dtype in (torch.float16, torch.bfloat16) else -1e9
+            ca_bias = geom_bias.to(dtype=q_ca.dtype).masked_fill(~ca_safe, neg_val)
+            ca_h = F.scaled_dot_product_attention(q_ca, k_ca, v_ca, attn_mask=ca_bias)
+            ca_ctx = (ca_h * ca_any.to(dtype=ca_h.dtype)).transpose(1, 2).contiguous().view(B, K, D)
+            ca_attn = None
+        else:
+            ca_scores = torch.matmul(q_ca, k_ca.transpose(-2, -1)) * self.scale  # [B, H, K, L_kv]
+            ca_scores = ca_scores + geom_bias.to(dtype=ca_scores.dtype)
+            ca_attn = _masked_softmax(ca_scores, ca_key_mask)
+            ca_ctx = torch.matmul(ca_attn, v_ca).transpose(1, 2).contiguous().view(B, K, D)
         c = c + self.ca_out(ca_ctx)
 
         # (c) SwiGLU FFN
@@ -814,6 +833,7 @@ class TrainingCriticAndAuxHeads(nn.Module):
         world_summary: torch.Tensor,
         mem_next: torch.Tensor,
         grad_scale_factor: float = 1.0,
+        rl_critic_only: bool = False,
     ) -> Dict[str, torch.Tensor]:
         # Scale grads optionally for RL (default 1.0 in BC), NEVER detached!
         hw = grad_scale(h_world, grad_scale_factor)
@@ -827,6 +847,13 @@ class TrainingCriticAndAuxHeads(nn.Module):
         c = F.silu(self.critic_norm2(self.critic_fc2(c)))
         v_win_logits = self.v_win_head(c)
         v_shape_logits = self.v_shape_head(c)
+        if rl_critic_only:
+            return {
+                "v_win_logits": v_win_logits,
+                "v_win": self.expected_v_win(v_win_logits),
+                "v_shape_logits": v_shape_logits,
+                "v_shape": self.expected_v_shape(v_shape_logits),
+            }
         rank_logits = self.rank_head(c)
 
         a = self.aux_trunk(state)
@@ -1112,18 +1139,30 @@ class _CivFormerBase(nn.Module):
         world_mask: torch.Tensor,
         mem_next: torch.Tensor,
         grad_scale_factor: float = 1.0,
+        *,
+        rl_critic_only: bool = False,
+        world_summary: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
-        """Compute training-only HL-Gauss critics + aux heads.
+        """Compute training-only HL-Gauss critics (+ optional BC aux heads).
 
-        When grad_scale_factor == 0.0 (Stage A critic-only warmup), compute _world_summary under
+        When grad_scale_factor == 0.0 (Stage A critic-only warmup), compute/use world_summary under
         torch.no_grad() so world_pma.grad stays None (preventing AdamW weight_decay from erasing world_pma!).
         """
         if float(grad_scale_factor) == 0.0:
-            with torch.no_grad():
-                ws = self._world_summary(H_world, world_mask)
-            return self.training_heads(H_world.detach(), ws.detach(), mem_next.detach(), grad_scale_factor=0.0)
-        ws = self._world_summary(H_world, world_mask)
-        return self.training_heads(H_world, ws, mem_next, grad_scale_factor=grad_scale_factor)
+            if world_summary is not None:
+                ws = world_summary.detach()
+            else:
+                with torch.no_grad():
+                    ws = self._world_summary(H_world, world_mask)
+            return self.training_heads(
+                H_world.detach(), ws.detach(), mem_next.detach(),
+                grad_scale_factor=0.0, rl_critic_only=rl_critic_only,
+            )
+        ws = world_summary if world_summary is not None else self._world_summary(H_world, world_mask)
+        return self.training_heads(
+            H_world, ws, mem_next,
+            grad_scale_factor=grad_scale_factor, rl_critic_only=rl_critic_only,
+        )
 
     def count_inference_params(self) -> int:
         return sum(t.numel() for _, t in self.iter_inference_tensors())
@@ -1302,6 +1341,7 @@ class PureCivFormer(_CivFormerBase):
 
         H_world = self.world_final_norm(x) * world_mask.to(dtype=x.dtype).unsqueeze(-1)
         pma_summary = self.world_pma(H_world, world_mask)
+        self._last_pma_summary = pma_summary
         gru_in = torch.cat([H_world[:, WORLD_SLOT_EMP, :], pma_summary], dim=-1)
         mem_next = self.mem_gru(gru_in.float(), mem.float()).to(dtype=H_world.dtype)
         return H_world, mem_next, plan_probs
