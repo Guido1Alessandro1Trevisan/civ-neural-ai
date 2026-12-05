@@ -257,6 +257,7 @@ class FullControlModelAdapter:
         compute_actor: bool = True,
         compute_value: bool = True,
         ablate_world: bool = False,
+        detach_world: Optional[bool] = None,
     ) -> Dict[str, torch.Tensor]:
         """Run unified forward returning `logits`, `v_win`, `v_shape`, `v_win_logits`, `v_shape_logits`."""
         raw = _unwrap_model(self.model)
@@ -276,7 +277,8 @@ class FullControlModelAdapter:
                 w_mask = torch.zeros_like(w_mask)
                 w_mask[:, 0] = True  # keep slot 0 alive to avoid all-masked NaN
 
-            enc_ctx = torch.no_grad() if (not compute_actor) else contextlib.nullcontext()
+            do_detach_world = (not compute_actor) if detach_world is None else bool(detach_world)
+            enc_ctx = torch.no_grad() if do_detach_world else contextlib.nullcontext()
             with enc_ctx:
                 H_world, mem_next, _plan = raw.encode_world(
                     w_feat, w_type, w_mask, w_qr, w_rel, mem_prev=mem_prev, map_w=map_w
@@ -299,11 +301,11 @@ class FullControlModelAdapter:
                     map_w=map_w,
                 )
             if compute_value:
-                gsf = 0.0 if (not compute_actor) else float(batch.get("grad_scale_factor", 0.25))
+                gsf = 0.0 if do_detach_world else float(batch.get("grad_scale_factor", 0.25))
                 critic_out = raw.compute_critic_and_aux(
-                    H_world.detach() if not compute_actor else H_world,
+                    H_world.detach() if do_detach_world else H_world,
                     w_mask,
-                    mem_next.detach() if not compute_actor else mem_next,
+                    mem_next.detach() if do_detach_world else mem_next,
                     grad_scale_factor=gsf,
                 )
                 out.update(critic_out)
@@ -1053,16 +1055,22 @@ class FullControlRLLearner:
             kl_early_stopped = False
 
             for _epoch in range(max(1, int(self.cfg.ppo_epochs))):
-                if kl_early_stopped:
-                    break
+                # Bug #5 Fix: Shuffle turn-boundary indices every epoch so early/mid/late/terminal
+                # turns are evenly covered even if actor kl_early_stopped fires!
+                n_turns_ep = int(turn_idx.numel())
+                turn_perm_np = self.rng.permutation(n_turns_ep)
+                turn_perm = torch.as_tensor(turn_perm_np, dtype=torch.long, device=self.device)
+                shuf_turn_idx = turn_idx[turn_perm]
+                shuf_v_win_tgt = gae["turn_v_win_target"][turn_perm]
+                shuf_v_shp_tgt = gae["turn_v_shape_target"][turn_perm]
+
                 for mb_i in range(n_mb_per_epoch):
                     if self.actor_frozen:
-                        # Critic-only warmup: iterate over turn-boundary states in O(1)-VRAM minibatches!
-                        n_turns = int(turn_idx.numel())
-                        t_mb = min(2048, max(1, n_turns))
-                        for _ts in range(0, n_turns, t_mb):
-                            _te = min(n_turns, _ts + t_mb)
-                            t_batch = self._slice_batch(data, turn_idx[_ts:_te])
+                        # Critic-only warmup: iterate over shuffled turn-boundary states in O(1)-VRAM minibatches!
+                        t_mb = min(2048, max(1, n_turns_ep))
+                        for _ts in range(0, n_turns_ep, t_mb):
+                            _te = min(n_turns_ep, _ts + t_mb)
+                            t_batch = self._slice_batch(data, shuf_turn_idx[_ts:_te])
                             if self.critic_optimizer is not None:
                                 self.critic_optimizer.zero_grad(set_to_none=True)
                             if self.actor_optimizer is not None:
@@ -1070,7 +1078,7 @@ class FullControlRLLearner:
 
                             with amp_ctx:
                                 c_out = self.adapter.forward_batch(
-                                    t_batch, compute_actor=False, compute_value=True
+                                    t_batch, compute_actor=False, compute_value=True, detach_world=True
                                 )
                                 loss, mb_metrics = compute_balanced_cispo_loss(
                                     logits=c_out.get("logits", torch.zeros((_te - _ts, 1), device=self.device)),
@@ -1081,8 +1089,8 @@ class FullControlRLLearner:
                                     upd=self.upd,
                                     v_win_logits=c_out["v_win_logits"],
                                     v_shape_logits=c_out["v_shape_logits"],
-                                    v_win_targets=gae["turn_v_win_target"][_ts:_te],
-                                    v_shape_targets=gae["turn_v_shape_target"][_ts:_te],
+                                    v_win_targets=shuf_v_win_tgt[_ts:_te],
+                                    v_shape_targets=shuf_v_shp_tgt[_ts:_te],
                                     win_supports=win_sup,
                                     shape_supports=shp_sup,
                                     win_sigma=win_sig,
@@ -1101,19 +1109,57 @@ class FullControlRLLearner:
                                 self.critic_optimizer.step()
                         # Actor optimizer is NEVER stepped during critic-only warmup!
                     else:
+                        # Turn-boundary critic slice for this minibatch (shuffled 1 target per turn!)
+                        t_chunk_size = max(1, math.ceil(n_turns_ep / n_mb_per_epoch))
+                        t_start = (mb_i * t_chunk_size) % n_turns_ep
+                        t_end = min(n_turns_ep, t_start + t_chunk_size)
+                        mb_turn_idx = shuf_turn_idx[t_start:t_end]
+                        mb_turn_batch = self._slice_batch(data, mb_turn_idx)
+
+                        if kl_early_stopped:
+                            # Bug #5 Fix: Decouple critic updates from actor kl_early_stopped so
+                            # late/terminal turns STILL get full critic training!
+                            if self.critic_optimizer is not None:
+                                self.critic_optimizer.zero_grad(set_to_none=True)
+                            with amp_ctx:
+                                c_out = self.adapter.forward_batch(
+                                    mb_turn_batch, compute_actor=False, compute_value=True, detach_world=True
+                                )
+                                loss, mb_metrics = compute_balanced_cispo_loss(
+                                    logits=c_out.get("logits", torch.zeros((t_end - t_start, 1), device=self.device)),
+                                    action_idx=mb_turn_batch["action_idx"],
+                                    old_log_probs=mb_turn_batch["old_log_probs"],
+                                    advantages=torch.zeros(t_end - t_start, device=self.device),
+                                    domain_ids=mb_turn_batch["domain_id"],
+                                    upd=self.upd,
+                                    v_win_logits=c_out["v_win_logits"],
+                                    v_shape_logits=c_out["v_shape_logits"],
+                                    v_win_targets=shuf_v_win_tgt[t_start:t_end],
+                                    v_shape_targets=shuf_v_shp_tgt[t_start:t_end],
+                                    win_supports=win_sup,
+                                    shape_supports=shp_sup,
+                                    win_sigma=win_sig,
+                                    shape_sigma=shp_sig,
+                                    value_coef=self.cfg.value_coef,
+                                    critic_only=True,
+                                )
+                            if not torch.isfinite(loss):
+                                has_nan = True
+                                continue
+                            loss.backward()
+                            if self._critic_params:
+                                torch.nn.utils.clip_grad_norm_(self._critic_params, self.cfg.grad_clip)
+                            if self.critic_optimizer is not None:
+                                self.critic_optimizer.step()
+                            val_loss_acc += float(mb_metrics["value_loss"])
+                            continue
+
                         # Full balanced CISPO + turn-boundary HL-Gauss critic step
                         local_sel = sample_domain_stratified_indices(
                             valid_doms_np, batch_size=mb_size, rng=self.rng
                         )
                         mb_idx = valid_idx[torch.as_tensor(local_sel, dtype=torch.long, device=self.device)]
                         mb = self._slice_batch(data, mb_idx)
-
-                        # Turn-boundary critic slice for this minibatch (1 target per turn, no duplication!)
-                        t_chunk_size = max(1, math.ceil(int(turn_idx.numel()) / n_mb_per_epoch))
-                        t_start = (mb_i * t_chunk_size) % int(turn_idx.numel())
-                        t_end = min(int(turn_idx.numel()), t_start + t_chunk_size)
-                        mb_turn_idx = turn_idx[t_start:t_end]
-                        mb_turn_batch = self._slice_batch(data, mb_turn_idx)
 
                         if self.actor_optimizer is not None:
                             self.actor_optimizer.zero_grad(set_to_none=True)
@@ -1134,8 +1180,10 @@ class FullControlRLLearner:
                             a_out = self.adapter.forward_batch(
                                 mb, compute_actor=True, compute_value=False
                             )
+                            # Bug #1 Fix: detach_world=False in Stage B/C so world_pma & mem_gru
+                            # receive 0.25x scaled critic gradients instead of zero tensors!
                             c_out = self.adapter.forward_batch(
-                                mb_turn_batch, compute_actor=False, compute_value=True
+                                mb_turn_batch, compute_actor=False, compute_value=True, detach_world=False
                             )
                             loss, mb_metrics = compute_balanced_cispo_loss(
                                 logits=a_out["logits"],
@@ -1149,8 +1197,8 @@ class FullControlRLLearner:
                                 ema_log_probs=mb_ema_lp,
                                 v_win_logits=c_out["v_win_logits"],
                                 v_shape_logits=c_out["v_shape_logits"],
-                                v_win_targets=gae["turn_v_win_target"][t_start:t_end],
-                                v_shape_targets=gae["turn_v_shape_target"][t_start:t_end],
+                                v_win_targets=shuf_v_win_tgt[t_start:t_end],
+                                v_shape_targets=shuf_v_shp_tgt[t_start:t_end],
                                 win_supports=win_sup,
                                 shape_supports=shp_sup,
                                 win_sigma=win_sig,
@@ -1163,7 +1211,7 @@ class FullControlRLLearner:
                                 ent_controller=self.ent_controller,
                                 domain_effective_counts=data.get("effective_domain_counts"),
                                 critic_only=False,
-                                update_ema_stats=(_epoch == 0),
+                                update_ema_stats=(_epoch == 0 and mb_i == 0),
                                 sample_temp=mb.get("sample_temp"),
                             )
 
@@ -1199,7 +1247,6 @@ class FullControlRLLearner:
                         break
                     if float(mb_metrics.get("approx_kl", 0.0)) > 0.022:
                         kl_early_stopped = True
-                        break
 
         # 3. Advance update counter & refresh R-NaD EMA anchor every 25u
         self.upd += 1

@@ -42,13 +42,18 @@ namespace CivFC {
 // ============================================================================
 
 enum ProactiveDiploAction {
-    DIPLO_WAIT                 = 0,
-    DIPLO_PROPOSE_PEACE        = 1,
-    DIPLO_DECLARE_WAR          = 2,
-    DIPLO_PROPOSE_LUXURY_SWAP  = 3,
-    DIPLO_PROPOSE_OPEN_BORDERS = 4,
-    DIPLO_DENOUNCE             = 5,
-    DIPLO_BRIBE_WAR            = 6
+    DIPLO_WAIT                       = 0,
+    DIPLO_PROPOSE_PEACE              = 1,
+    DIPLO_DECLARE_WAR                = 2,
+    DIPLO_PROPOSE_LUXURY_SWAP        = 3,
+    DIPLO_PROPOSE_OPEN_BORDERS       = 4,
+    DIPLO_DENOUNCE                   = 5,
+    DIPLO_BRIBE_WAR                  = 6,
+    DIPLO_PROPOSE_DOF                = 7,
+    DIPLO_PROPOSE_EMBASSY            = 8,
+    DIPLO_PROPOSE_RESEARCH_AGREEMENT = 9,
+    DIPLO_PROPOSE_DEFENSIVE_PACT     = 10,
+    DIPLO_BUY_ONEWAY_OPEN_BORDERS    = 11
 };
 
 enum IncomingDealAction {
@@ -61,7 +66,9 @@ enum CityStateDiploAction {
     CS_DIPLO_PLEDGE_TO_PROTECT = 1,
     CS_DIPLO_GIFT_GOLD_SMALL   = 2,
     CS_DIPLO_GIFT_GOLD_MEDIUM  = 3,
-    CS_DIPLO_GIFT_GOLD_LARGE   = 4
+    CS_DIPLO_GIFT_GOLD_LARGE   = 4,
+    CS_DIPLO_MAKE_PEACE        = 5,
+    CS_DIPLO_DEMAND_TRIBUTE    = 6
 };
 
 static const int FC_DIPLO_MIN_WAR_TURNS_FOR_PEACE   = 5;
@@ -200,13 +207,30 @@ inline void FillDiploEmpireFeatures(const CvPlayer& kPlayer, float outFeat[EMPIR
                                           static_cast<float>(iAliveMajors > 0 ? iAliveMajors : 1));
 }
 
+// Strict human FoW: only compute exact CapitalDistance when kB's capital plot is revealed to kA!
 inline int CapitalDistance(const CvPlayer& kA, const CvPlayer& kB) {
     const CvCity* pCapA = kA.getCapitalCity();
     const CvCity* pCapB = kB.getCapitalCity();
-    if (pCapA == NULL || pCapB == NULL) {
+    if (pCapA == NULL || pCapB == NULL || pCapB->plot() == NULL) {
+        return 30;
+    }
+    if (!pCapB->plot()->isRevealed(kA.getTeam())) {
         return 30;
     }
     return plotDistance(pCapA->getX(), pCapA->getY(), pCapB->getX(), pCapB->getY());
+}
+
+// Strict human FoW (#41): coarse 7-tier human Military Advisor ratio (returns myMil / theirMil bucketed
+// exactly like Civ 5's Military Advisor comparison — never exposes exact hidden rival soldier counts!).
+inline float CoarseMilitaryAdvisorRatio(int iMyMil, int iTheirMil) {
+    const float raw = static_cast<float>(std::max(1, iMyMil)) / static_cast<float>(std::max(1, iTheirMil));
+    if (raw < 0.40f) return 0.30f; // They could wipe us off the planet
+    if (raw < 0.67f) return 0.55f; // Strong vs us
+    if (raw < 0.85f) return 0.78f; // Slightly stronger
+    if (raw < 1.18f) return 1.00f; // Roughly average / equal
+    if (raw < 1.50f) return 1.35f; // Slightly weaker
+    if (raw < 2.50f) return 1.90f; // Pathetic / much weaker
+    return 3.00f;                  // Overwhelmingly weaker
 }
 
 // Check if a rival AI accepts a non-peace trade deal using ONLY the rival's CvDealAI.
@@ -531,20 +555,25 @@ inline void FindOurSpareTradeables(const CvPlayer& kPlayer,
     }
 }
 
-// Find either a White Peace or an affordable Paid Peace deal (GPT/gold/spare lux/strat, NEVER cities)
+// Find either White Peace, Peace Extraction (when winning!), or affordable Paid Peace (GPT/gold/spare lux/strat, NEVER cities)
 // using ONLY the rival's CvDiplomacyAI & CvDealAI.
 struct PeaceDealProposal {
     bool   valid;
     bool   is_paid;
+    bool   is_extract;
     int    our_gpt;
     int    our_gold;
     ResourceTypes our_res;
     int    our_res_qty;
+    int    their_gpt;
+    int    their_gold;
+    ResourceTypes their_lux;
     int    cost_score;
 
     PeaceDealProposal()
-        : valid(false), is_paid(false), our_gpt(0), our_gold(0),
-          our_res(NO_RESOURCE), our_res_qty(0), cost_score(0) {}
+        : valid(false), is_paid(false), is_extract(false), our_gpt(0), our_gold(0),
+          our_res(NO_RESOURCE), our_res_qty(0), their_gpt(0), their_gold(0),
+          their_lux(NO_RESOURCE), cost_score(0) {}
 };
 
 inline bool BuildPeaceDeal(PlayerTypes eMyPlayer,
@@ -561,9 +590,11 @@ inline bool BuildPeaceDeal(PlayerTypes eMyPlayer,
         !kDealOut.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_PEACE_TREATY)) {
         return false;
     }
-    kDealOut.SetPeaceTreatyType(prop.is_paid ? PEACE_TREATY_ARMISTICE : PEACE_TREATY_WHITE_PEACE);
+    kDealOut.SetPeaceTreatyType((prop.is_paid || prop.is_extract) ? PEACE_TREATY_ARMISTICE : PEACE_TREATY_WHITE_PEACE);
     if (prop.is_paid) {
         kDealOut.SetSurrenderingPlayer(eMyPlayer);
+    } else if (prop.is_extract) {
+        kDealOut.SetSurrenderingPlayer(eOther);
     }
     kDealOut.AddPeaceTreaty(eMyPlayer, iPeaceDur);
     kDealOut.AddPeaceTreaty(eOther, iPeaceDur);
@@ -589,6 +620,24 @@ inline bool BuildPeaceDeal(PlayerTypes eMyPlayer,
         }
         kDealOut.AddResourceTrade(eMyPlayer, prop.our_res, prop.our_res_qty, iDealDur);
     }
+    if (prop.their_gpt > 0) {
+        if (!kDealOut.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_GOLD_PER_TURN, prop.their_gpt, iDealDur)) {
+            return false;
+        }
+        kDealOut.AddGoldPerTurnTrade(eOther, prop.their_gpt, iDealDur);
+    }
+    if (prop.their_gold > 0) {
+        if (!kDealOut.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_GOLD, prop.their_gold)) {
+            return false;
+        }
+        kDealOut.AddGoldTrade(eOther, prop.their_gold);
+    }
+    if (prop.their_lux != NO_RESOURCE) {
+        if (!kDealOut.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_RESOURCES, prop.their_lux, 1)) {
+            return false;
+        }
+        kDealOut.AddResourceTrade(eOther, prop.their_lux, 1, iDealDur);
+    }
     return true;
 }
 
@@ -608,7 +657,48 @@ inline PeaceDealProposal FindPeaceDeal(const CvPlayer& kPlayer,
         return best;
     }
 
-    // 1. White peace (preferred, zero cost)
+    // 1A. Winning Peace Extraction (#11): if rival is willing to offer concessions above White Peace, extract gold/GPT/lux!
+    const PeaceTreatyTypes eOffer = pRivalDiplo->GetTreatyWillingToOffer(eMyPlayer);
+    if (eOffer > PEACE_TREATY_WHITE_PEACE) {
+        const int iTheirGold = (kOther.GetTreasury() != NULL) ? kOther.GetTreasury()->GetGold() : 0;
+        const int iTheirGpt  = std::max(0, kOther.calculateGoldRate());
+        ResourceTypes eTheirLux = NO_RESOURCE;
+        const int iNumRes = GC.getNumResourceInfos();
+        for (int r = 0; r < iNumRes; ++r) {
+            const ResourceTypes eR = static_cast<ResourceTypes>(r);
+            const CvResourceInfo* pkR = GC.getResourceInfo(eR);
+            if (pkR != NULL && pkR->getResourceUsage() == RESOURCEUSAGE_LUXURY &&
+                kOther.getNumResourceAvailable(eR, true) > 0 &&
+                kPlayer.getNumResourceAvailable(eR, true) == 0) {
+                eTheirLux = eR;
+                break;
+            }
+        }
+        struct ExtTier { int gpt; int gold; ResourceTypes lux; };
+        std::vector<ExtTier> extTiers;
+        if (eTheirLux != NO_RESOURCE && iTheirGpt >= 6) extTiers.push_back({std::min(15, iTheirGpt), std::min(250, iTheirGold), eTheirLux});
+        if (iTheirGpt >= 8)  extTiers.push_back({std::min(12, iTheirGpt), std::min(180, iTheirGold), NO_RESOURCE});
+        if (eTheirLux != NO_RESOURCE) extTiers.push_back({0, std::min(100, iTheirGold), eTheirLux});
+        if (iTheirGpt >= 4)  extTiers.push_back({std::min(6, iTheirGpt), 0, NO_RESOURCE});
+        if (iTheirGold >= 80) extTiers.push_back({0, std::min(150, iTheirGold), NO_RESOURCE});
+
+        for (size_t i = 0; i < extTiers.size(); ++i) {
+            PeaceDealProposal cand;
+            cand.is_extract = true;
+            cand.their_gpt  = extTiers[i].gpt;
+            cand.their_gold = extTiers[i].gold;
+            cand.their_lux  = extTiers[i].lux;
+            cand.cost_score = -2;
+            CvDeal kDeal(eMyPlayer, eOther);
+            if (BuildPeaceDeal(eMyPlayer, eOther, iDealDur, iPeaceDur, cand, kDeal) &&
+                RivalAcceptsTradeDeal(eOther, kDeal)) {
+                cand.valid = true;
+                return cand;
+            }
+        }
+    }
+
+    // 1B. White peace (preferred baseline, zero cost)
     if (RivalAcceptsWhitePeace(eMyPlayer, eOther)) {
         best.valid = true;
         best.is_paid = false;
@@ -749,7 +839,8 @@ inline WarBribeProposal FindWarBribeDeal(const CvPlayer& kPlayer,
         if (kOtherTeam.isAtWar(eTTeam) || !kOtherTeam.canDeclareWar(eTTeam, eOther)) continue;
 
         const bool bAtWarWithUs = kMyTeam.isAtWar(eTTeam);
-        const float fTMilRatio  = static_cast<float>(std::max(1, kT.GetMilitaryMight())) / static_cast<float>(iMyMil);
+        // Strict human FoW: coarse 7-tier Military Advisor ratio (never exact rival soldier integer!)
+        const float fTMilRatio  = 1.0f / diplo_detail::CoarseMilitaryAdvisorRatio(iMyMil, kT.GetMilitaryMight());
         const float fTScRatio   = static_cast<float>(std::max(1, kT.GetScore())) / static_cast<float>(iMyScore);
         if (!bAtWarWithUs && fTMilRatio < 1.25f && fTScRatio < 1.25f) continue;
 
@@ -894,9 +985,9 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
         const bool  bAtWar        = kMyTeam.isAtWar(eOtherTeam);
         const int   iWarTurns     = bAtWar ? kMyTeam.GetNumTurnsAtWar(eOtherTeam) : 0;
         const int   iMetTurns     = kMyTeam.GetTurnsSinceMeetingTeam(eOtherTeam);
-        const float fOtherMil     = static_cast<float>(std::max(1, kOther.GetMilitaryMight()));
         const float fOtherScore   = static_cast<float>(std::max(1, kOther.GetScore()));
-        const float fMilRatio     = diplo_detail::ClampF(fMyMil / fOtherMil, 0.1f, 5.0f);
+        // Strict human FoW: coarse 7-tier Military Advisor ratio (never exact hidden rival soldier count!)
+        const float fMilRatio     = diplo_detail::CoarseMilitaryAdvisorRatio(kPlayer.GetMilitaryMight(), kOther.GetMilitaryMight());
         const float fScoreRatio   = diplo_detail::ClampF(fMyScore / fOtherScore, 0.1f, 5.0f);
         const int   iCapDist      = diplo_detail::CapitalDistance(kPlayer, kOther);
         const float fDistNorm     = diplo_detail::ClampF(static_cast<float>(iCapDist) / 40.0f, 0.0f, 2.0f);
@@ -1097,6 +1188,120 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
             }
         }
 
+        // 7. DIPLO_PROPOSE_DOF (Declaration of Friendship — unlocks Research Agreements & Defensive Pacts! #11)
+        if (!bAtWar && !bDoF && !bWeDenRival && !bRivalDenUs &&
+            !pRivalDiplo->IsTooEarlyForDoF(eMyPlayer) &&
+            pRivalDiplo->IsDoFAcceptable(eMyPlayer)) {
+            const float fPrior = 0.65f;
+            Candidate cDoF = MakeCandidate(DIPLO_PROPOSE_DOF, iOther, -1, -1, "diplo_propose_dof", fPrior);
+            cDoF.feat[0] = 0.85f;
+            cDoF.feat[1] = 0.05f;
+            cDoF.feat[2] = 0.50f;
+            cDoF.feat[3] = 0.90f;
+            cDoF.feat[4] = 0.70f;
+            cDoF.feat[5] = 0.0f;
+            fillSharedRivalFeats(cDoF);
+            cands.push_back(cDoF);
+        }
+
+        // 8. DIPLO_PROPOSE_EMBASSY (Mutual Embassy Exchange — unlocks RA/DefPact/Cap Vision! #11)
+        if (!bAtWar && !bPropExists &&
+            (iTurn - cd.last_trade_prop_turn[iSeat][iOther] >= FC_DIPLO_TRADE_PROP_COOLDOWN_TURNS)) {
+            CvDeal kEmbDeal(eMyPlayer, eOther);
+            kEmbDeal.SetFromPlayer(eMyPlayer);
+            kEmbDeal.SetToPlayer(eOther);
+            kEmbDeal.SetDuration(iDealDur);
+            if (kEmbDeal.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_ALLOW_EMBASSY) &&
+                kEmbDeal.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_ALLOW_EMBASSY)) {
+                kEmbDeal.AddAllowEmbassy(eMyPlayer);
+                kEmbDeal.AddAllowEmbassy(eOther);
+                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kEmbDeal)) {
+                    Candidate cEmb = MakeCandidate(DIPLO_PROPOSE_EMBASSY, iOther, -1, -1, "diplo_propose_embassy", 0.55f);
+                    cEmb.feat[0] = 0.65f;
+                    cEmb.feat[1] = 0.05f;
+                    cEmb.feat[2] = 0.35f;
+                    cEmb.feat[3] = 0.90f;
+                    cEmb.feat[4] = 0.50f;
+                    fillSharedRivalFeats(cEmb);
+                    cands.push_back(cEmb);
+                }
+            }
+        }
+
+        // 9. DIPLO_PROPOSE_RESEARCH_AGREEMENT (huge Science boost with DoF allies! #11)
+        if (!bAtWar && bDoF && !bPropExists &&
+            (iTurn - cd.last_trade_prop_turn[iSeat][iOther] >= FC_DIPLO_TRADE_PROP_COOLDOWN_TURNS)) {
+            CvDeal kRADeal(eMyPlayer, eOther);
+            kRADeal.SetFromPlayer(eMyPlayer);
+            kRADeal.SetToPlayer(eOther);
+            kRADeal.SetDuration(iDealDur);
+            if (kRADeal.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_RESEARCH_AGREEMENT) &&
+                kRADeal.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_RESEARCH_AGREEMENT)) {
+                kRADeal.AddResearchAgreement(eMyPlayer, iDealDur);
+                kRADeal.AddResearchAgreement(eOther, iDealDur);
+                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kRADeal)) {
+                    Candidate cRA = MakeCandidate(DIPLO_PROPOSE_RESEARCH_AGREEMENT, iOther, -1, -1, "diplo_research_agreement", 0.95f);
+                    cRA.feat[0] = 1.35f;
+                    cRA.feat[1] = 0.25f;
+                    cRA.feat[2] = 0.85f;
+                    cRA.feat[3] = 0.90f;
+                    cRA.feat[4] = 1.25f;
+                    fillSharedRivalFeats(cRA);
+                    cands.push_back(cRA);
+                }
+            }
+        }
+
+        // 10. DIPLO_PROPOSE_DEFENSIVE_PACT (deters Deity warmongers! #11)
+        if (!bAtWar && bDoF && !bPropExists &&
+            (iTurn - cd.last_trade_prop_turn[iSeat][iOther] >= FC_DIPLO_TRADE_PROP_COOLDOWN_TURNS)) {
+            CvDeal kDPDeal(eMyPlayer, eOther);
+            kDPDeal.SetFromPlayer(eMyPlayer);
+            kDPDeal.SetToPlayer(eOther);
+            kDPDeal.SetDuration(iDealDur);
+            if (kDPDeal.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_DEFENSIVE_PACT) &&
+                kDPDeal.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_DEFENSIVE_PACT)) {
+                kDPDeal.AddDefensivePact(eMyPlayer, iDealDur);
+                kDPDeal.AddDefensivePact(eOther, iDealDur);
+                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kDPDeal)) {
+                    Candidate cDP = MakeCandidate(DIPLO_PROPOSE_DEFENSIVE_PACT, iOther, -1, -1, "diplo_defensive_pact", 0.45f);
+                    cDP.feat[0] = 0.70f;
+                    cDP.feat[1] = 0.20f;
+                    cDP.feat[2] = (fMilRatio < 0.90f) ? 0.75f : 0.20f;
+                    cDP.feat[3] = 0.80f;
+                    cDP.feat[4] = 0.55f;
+                    fillSharedRivalFeats(cDP);
+                    cands.push_back(cDP);
+                }
+            }
+        }
+
+        // 11. DIPLO_BUY_ONEWAY_OPEN_BORDERS (buy rival OB for 2 GPT / 50g for +25% Tourism & scouting! #11)
+        if (!bAtWar && !bPropExists &&
+            !GET_TEAM(eOtherTeam).IsAllowsOpenBordersToTeam(eMyTeam) &&
+            kMyTeam.isOpenBordersTradingAllowedWithTeam(eOtherTeam) &&
+            (iTurn - cd.last_trade_prop_turn[iSeat][iOther] >= FC_DIPLO_TRADE_PROP_COOLDOWN_TURNS)) {
+            CvDeal kOBBuy(eMyPlayer, eOther);
+            kOBBuy.SetFromPlayer(eMyPlayer);
+            kOBBuy.SetToPlayer(eOther);
+            kOBBuy.SetDuration(iDealDur);
+            if (kOBBuy.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_OPEN_BORDERS, iDealDur) &&
+                kOBBuy.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_GOLD_PER_TURN, 2, iDealDur)) {
+                kOBBuy.AddOpenBorders(eOther, iDealDur);
+                kOBBuy.AddGoldPerTurnTrade(eMyPlayer, 2, iDealDur);
+                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kOBBuy)) {
+                    Candidate cOB1 = MakeCandidate(DIPLO_BUY_ONEWAY_OPEN_BORDERS, iOther, -1, -1, "diplo_buy_open_borders", 0.15f);
+                    cOB1.feat[0] = 0.45f;
+                    cOB1.feat[1] = 0.15f;
+                    cOB1.feat[2] = 0.15f;
+                    cOB1.feat[3] = 0.85f;
+                    cOB1.feat[4] = 0.45f;
+                    fillSharedRivalFeats(cOB1);
+                    cands.push_back(cOB1);
+                }
+            }
+        }
+
         // Skip brain query if only DIPLO_WAIT is legal for this rival.
         if (cands.size() <= 1u) {
             continue;
@@ -1204,6 +1409,82 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
             if (bDenounced) {
                 ++actionsExecuted;
             }
+        } else if (chosen.id == DIPLO_PROPOSE_DOF) {
+            bool bOk = false;
+            if (!pRivalDiplo->IsDoFAccepted(eMyPlayer)) {
+                pRivalDiplo->DoFromUIDiploEvent(eMyPlayer, FROM_UI_DIPLO_EVENT_HUMAN_DISCUSSION_WORK_WITH_US, 0, 0);
+                bOk = pRivalDiplo->IsDoFAccepted(eMyPlayer);
+            }
+            audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE, "FC::Diplo::ProposeDoF", bOk, iTurn);
+            if (bOk) ++actionsExecuted;
+        } else if (chosen.id == DIPLO_PROPOSE_EMBASSY) {
+            cd.last_trade_prop_turn[iSeat][iOther] = iTurn;
+            bool bOk = false;
+            CvDeal kDeal(eMyPlayer, eOther);
+            kDeal.SetFromPlayer(eMyPlayer);
+            kDeal.SetToPlayer(eOther);
+            kDeal.SetDuration(iDealDur);
+            if (kDeal.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_ALLOW_EMBASSY) &&
+                kDeal.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_ALLOW_EMBASSY)) {
+                kDeal.AddAllowEmbassy(eMyPlayer);
+                kDeal.AddAllowEmbassy(eOther);
+                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kDeal)) {
+                    bOk = diplo_detail::CommitDeal(eMyPlayer, eOther, kDeal);
+                }
+            }
+            audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE, "FC::Diplo::ProposeEmbassy", bOk, iTurn);
+            if (bOk) ++actionsExecuted;
+        } else if (chosen.id == DIPLO_PROPOSE_RESEARCH_AGREEMENT) {
+            cd.last_trade_prop_turn[iSeat][iOther] = iTurn;
+            bool bOk = false;
+            CvDeal kDeal(eMyPlayer, eOther);
+            kDeal.SetFromPlayer(eMyPlayer);
+            kDeal.SetToPlayer(eOther);
+            kDeal.SetDuration(iDealDur);
+            if (kDeal.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_RESEARCH_AGREEMENT) &&
+                kDeal.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_RESEARCH_AGREEMENT)) {
+                kDeal.AddResearchAgreement(eMyPlayer, iDealDur);
+                kDeal.AddResearchAgreement(eOther, iDealDur);
+                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kDeal)) {
+                    bOk = diplo_detail::CommitDeal(eMyPlayer, eOther, kDeal);
+                }
+            }
+            audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE, "FC::Diplo::ResearchAgreement", bOk, iTurn);
+            if (bOk) ++actionsExecuted;
+        } else if (chosen.id == DIPLO_PROPOSE_DEFENSIVE_PACT) {
+            cd.last_trade_prop_turn[iSeat][iOther] = iTurn;
+            bool bOk = false;
+            CvDeal kDeal(eMyPlayer, eOther);
+            kDeal.SetFromPlayer(eMyPlayer);
+            kDeal.SetToPlayer(eOther);
+            kDeal.SetDuration(iDealDur);
+            if (kDeal.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_DEFENSIVE_PACT) &&
+                kDeal.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_DEFENSIVE_PACT)) {
+                kDeal.AddDefensivePact(eMyPlayer, iDealDur);
+                kDeal.AddDefensivePact(eOther, iDealDur);
+                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kDeal)) {
+                    bOk = diplo_detail::CommitDeal(eMyPlayer, eOther, kDeal);
+                }
+            }
+            audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE, "FC::Diplo::DefensivePact", bOk, iTurn);
+            if (bOk) ++actionsExecuted;
+        } else if (chosen.id == DIPLO_BUY_ONEWAY_OPEN_BORDERS) {
+            cd.last_trade_prop_turn[iSeat][iOther] = iTurn;
+            bool bOk = false;
+            CvDeal kDeal(eMyPlayer, eOther);
+            kDeal.SetFromPlayer(eMyPlayer);
+            kDeal.SetToPlayer(eOther);
+            kDeal.SetDuration(iDealDur);
+            if (kDeal.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_OPEN_BORDERS, iDealDur) &&
+                kDeal.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_GOLD_PER_TURN, 2, iDealDur)) {
+                kDeal.AddOpenBorders(eOther, iDealDur);
+                kDeal.AddGoldPerTurnTrade(eMyPlayer, 2, iDealDur);
+                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kDeal)) {
+                    bOk = diplo_detail::CommitDeal(eMyPlayer, eOther, kDeal);
+                }
+            }
+            audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE, "FC::Diplo::BuyOpenBorders", bOk, iTurn);
+            if (bOk) ++actionsExecuted;
         }
     }
 
@@ -1262,6 +1543,10 @@ inline bool EvaluateIncomingDeal(CvPlayer& kPlayer,
     bool bDefPact = false;
     bool bResearchAgr = false;
     bool bThirdPartyWar = false;
+    bool bEmbassyFromThem = false;
+    bool bEmbassyFromUs = false;
+    int  iVoteCommitFromThem = 0;
+    int  iVoteCommitFromUs = 0;
 
     for (TradedItemList::const_iterator it = pDeal->m_TradedItems.begin();
          it != pDeal->m_TradedItems.end(); ++it) {
@@ -1295,16 +1580,21 @@ inline bool EvaluateIncomingDeal(CvPlayer& kPlayer,
             bResearchAgr = true;
         } else if (it->m_eItemType == TRADE_ITEM_THIRD_PARTY_WAR) {
             bThirdPartyWar = true;
+        } else if (it->m_eItemType == TRADE_ITEM_ALLOW_EMBASSY) {
+            if (bFromThem) bEmbassyFromThem = true;
+            else if (bFromUs) bEmbassyFromUs = true;
+        } else if (it->m_eItemType == TRADE_ITEM_VOTE_COMMITMENT) {
+            if (bFromThem) ++iVoteCommitFromThem;
+            else if (bFromUs) ++iVoteCommitFromUs;
         }
     }
 
     const int   iDealDur   = std::max(1, GC.getGame().getGameSpeedInfo().GetDealDuration());
-    const float fMyMil     = static_cast<float>(std::max(1, kPlayer.GetMilitaryMight()));
-    const float fFromMil   = static_cast<float>(std::max(1, kFrom.GetMilitaryMight()));
-    const float fMilRatio  = diplo_detail::ClampF(fMyMil / fFromMil, 0.1f, 5.0f);
+    // Strict human FoW: coarse 7-tier Military Advisor ratio!
+    const float fMilRatio  = diplo_detail::CoarseMilitaryAdvisorRatio(kPlayer.GetMilitaryMight(), kFrom.GetMilitaryMight());
     const int   iWarTurns  = kMyTeam.isAtWar(eFromTeam) ? kMyTeam.GetNumTurnsAtWar(eFromTeam) : 0;
 
-    // Pure transparent gold-equivalent value balance (zero CP DealAI dependency).
+    // Pure transparent gold-equivalent value balance (zero CP DealAI dependency; protects WC Votes!).
     const float fInVal =
         static_cast<float>(iGoldFromThem) +
         static_cast<float>(iGptFromThem * iDealDur) * 0.85f +
@@ -1313,6 +1603,8 @@ inline bool EvaluateIncomingDeal(CvPlayer& kPlayer,
         static_cast<float>(std::max(0, iLuxFromThem - iLuxFromThemNew)) * 60.0f +
         static_cast<float>(iStratFromThem) * 35.0f +
         (bObFromThem ? 45.0f : 0.0f) +
+        (bEmbassyFromThem ? 40.0f : 0.0f) +
+        static_cast<float>(iVoteCommitFromThem) * 450.0f +
         (bResearchAgr ? 200.0f : 0.0f) +
         (bDefPact ? 40.0f : 0.0f);
 
@@ -1324,6 +1616,8 @@ inline bool EvaluateIncomingDeal(CvPlayer& kPlayer,
         static_cast<float>(iLuxFromUsLastCopy) * 420.0f +
         static_cast<float>(iStratFromUs) * 45.0f +
         (bObFromUs ? 50.0f : 0.0f) +
+        (bEmbassyFromUs ? 40.0f : 0.0f) +
+        static_cast<float>(iVoteCommitFromUs) * 650.0f +
         (bThirdPartyWar ? 350.0f : 0.0f);
 
     float fNetNorm = diplo_detail::ClampF((fInVal - fOutVal) / 300.0f, -3.0f, 3.0f);
@@ -1482,12 +1776,40 @@ inline int RunCityStateDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
         if (pMinorAI == NULL) {
             continue;
         }
-        if (!pMinorAI->IsHasMetPlayer(eMyPlayer) ||
-            pMinorAI->IsAtWarWithPlayersTeam(eMyPlayer) ||
-            pMinorAI->IsPermanentWar(eMyTeam)) {
+        if (!pMinorAI->IsHasMetPlayer(eMyPlayer) || pMinorAI->IsPermanentWar(eMyTeam)) {
             continue;
         }
 
+        // CS Peace option when at war with a City-State (#13)!
+        if (pMinorAI->IsAtWarWithPlayersTeam(eMyPlayer)) {
+            CvTeam& kMyTeamMut = GET_TEAM(eMyTeam);
+            const TeamTypes eMinorTeam = kMinor.getTeam();
+            if (!pMinorAI->IsPeaceBlocked(eMyTeam) && kMyTeamMut.canChangeWarPeace(eMinorTeam)) {
+                std::vector<Candidate> peaceCands;
+                Candidate cWait = MakeCandidate(CS_DIPLO_WAIT, iMinor, 0, -1, "cs_war_wait", -0.20f);
+                cWait.feat[0] = 0.15f; cWait.feat[3] = 0.50f;
+                peaceCands.push_back(cWait);
+
+                Candidate cPeace = MakeCandidate(CS_DIPLO_MAKE_PEACE, iMinor, 0, -1, "cs_make_peace", 0.90f);
+                cPeace.feat[0] = 1.15f; cPeace.feat[2] = 0.70f; cPeace.feat[3] = 0.95f;
+                peaceCands.push_back(cPeace);
+
+                DecisionContext ctx;
+                ctx.turn = iTurn; ctx.seat = iSeat; ctx.sub = SUB_DIPLOMACY_PROACTIVE; ctx.actor_id = iMinor;
+                std::memcpy(ctx.empire_feat, empireFeat, sizeof(empireFeat));
+                const int chosenIdx = brain.SelectCandidate(ctx, peaceCands);
+                if (chosenIdx == 1) {
+                    kMyTeamMut.makePeace(eMinorTeam, true, false, eMyPlayer);
+                    const bool bOk = !kMyTeamMut.isAtWar(eMinorTeam);
+                    audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE, "FC::CS::MakePeace", bOk, iTurn);
+                    if (bOk) ++actionsExecuted;
+                }
+            }
+            continue;
+        }
+
+        // Multi-gift buyout loop (up to 3 gifts/turn when UN WL threat is active, 1 otherwise) (#13)!
+        for (int csPass = 0; csPass < 3; ++csPass) {
         const int iGold = pTreasury->GetGold();
         const int iInfluence    = pMinorAI->GetEffectiveFriendshipWithMajor(eMyPlayer);
         const int iFriendThresh = pMinorAI->GetFriendsThreshold(eMyPlayer);
@@ -1501,13 +1823,13 @@ inline int RunCityStateDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
         const int iRivalAllyInf = bHasMetRivalAlly
                                       ? pMinorAI->GetEffectiveFriendshipWithMajor(eAlly)
                                       : iAllyThresh;
-        // Strictly human-visible WL threat: NEVER peeks hidden non-ally runner-up influence!
-        // When UN is active, flipping a CS allied to a >=65%-WL rival (or protecting our own slipping CS
-        // when any met rival is >=65% WL) is a pivotal 4-delegate swing.
         const float fAllyRivalWc = bHasMetRivalAlly ? rivalWcRatio[static_cast<int>(eAlly)] : 0.0f;
         const bool bBlocksWLThreat = bDiploVicOn && bIsUN &&
                                      ((bHasMetRivalAlly && fAllyRivalWc >= 0.65f) ||
                                       (bIsAlly && fMaxAnyMetRivalWc >= 0.65f));
+        if (csPass > 0 && (!bBlocksWLThreat || bIsAlly)) {
+            break;
+        }
         const int iTargetAlly   = std::max(iAllyThresh, iRivalAllyInf + 1);
         const int iGapToAlly    = std::max(0, iTargetAlly - iInfluence);
         const int iGapToFriend  = std::max(0, iFriendThresh - iInfluence);
@@ -1522,11 +1844,27 @@ inline int RunCityStateDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
         const int iDist = diplo_detail::CapitalDistance(kPlayer, kMinor);
         const float fDistNorm = diplo_detail::ClampF(static_cast<float>(iDist) / 40.0f, 0.0f, 2.0f);
 
-        const bool bCanPledge = !bProtected && pMinorAI->CanMajorStartProtection(eMyPlayer);
+        // Count active City-State Quests for eMyPlayer (#14)!
+        static const MinorCivQuestTypes kTrackedQuests[9] = {
+            MINOR_CIV_QUEST_KILL_CAMP, MINOR_CIV_QUEST_CONNECT_RESOURCE, MINOR_CIV_QUEST_ROUTE,
+            MINOR_CIV_QUEST_CONSTRUCT_WONDER, MINOR_CIV_QUEST_GREAT_PERSON, MINOR_CIV_QUEST_TRADE_ROUTE,
+            MINOR_CIV_QUEST_SPREAD_RELIGION, MINOR_CIV_QUEST_GIVE_GOLD, MINOR_CIV_QUEST_INVEST
+        };
+        int activeQuestCnt = 0;
+        bool hasGoldQuest = false;
+        for (int q = 0; q < 9; ++q) {
+            if (pMinorAI->IsActiveQuestForPlayer(eMyPlayer, kTrackedQuests[q])) {
+                ++activeQuestCnt;
+                if (kTrackedQuests[q] == MINOR_CIV_QUEST_GIVE_GOLD || kTrackedQuests[q] == MINOR_CIV_QUEST_INVEST) {
+                    hasGoldQuest = true;
+                }
+            }
+        }
+
+        const bool bCanPledge = (csPass == 0) && !bProtected && pMinorAI->CanMajorStartProtection(eMyPlayer);
+        const bool bCanTribute = (csPass == 0) && !bIsAlly && !bProtected && pMinorAI->CanMajorBullyGold(eMyPlayer);
 
         // Determine whether gold gifting is meaningful (strictly human-visible influence vs ally threshold)
-        // Allow defending allies well past 72 influence (up to +35 under UN WL pressure, +25 normally)
-        // so rivals at 85+ influence cannot steal key CS allies uncontested!
         const bool bAllySlipping = bIsAlly && (iInfluence < iAllyThresh + (bBlocksWLThreat ? 40 : 25));
         const bool bAllowGift =
             !pMinorAI->IsNoAlly() &&
@@ -1545,7 +1883,7 @@ inline int RunCityStateDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
         };
 
         std::vector<Candidate> cands;
-        cands.reserve(5);
+        cands.reserve(7);
 
         auto fillCSFeats = [&](Candidate& c) {
             c.feat[6]  = diplo_detail::ClampF(static_cast<float>(iInfluence) / 100.0f, -0.5f, 2.5f);
@@ -1555,9 +1893,9 @@ inline int RunCityStateDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
             c.feat[10] = bIsFriend ? 1.0f : 0.0f;
             c.feat[11] = bProtected ? 1.0f : 0.0f;
             c.feat[12] = fTraitVal;
-            c.feat[13] = diplo_detail::ClampF(static_cast<float>(iLackedRes) / 3.0f, 0.0f, 2.0f);
+            c.feat[13] = diplo_detail::ClampF((static_cast<float>(iLackedRes) + 0.5f * static_cast<float>(activeQuestCnt)) / 3.0f, 0.0f, 2.5f);
             c.feat[14] = diplo_detail::ClampF(static_cast<float>(iGold) / 1000.0f, 0.0f, 3.0f);
-            c.feat[15] = fDistNorm;
+            c.feat[15] = hasGoldQuest ? (fDistNorm + 0.5f) : fDistNorm;
         };
 
         // 0. CS_DIPLO_WAIT
@@ -1580,6 +1918,22 @@ inline int RunCityStateDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
             cPledge.feat[5] = fDistNorm * 0.2f;
             fillCSFeats(cPledge);
             cands.push_back(cPledge);
+        }
+
+        // 1.5. CS_DIPLO_DEMAND_TRIBUTE (gold tribute when strong & cash-strapped! #13)
+        if (bCanTribute) {
+            const int iTribGold = pMinorAI->GetBullyGoldAmount(eMyPlayer);
+            if (iTribGold > 0) {
+                const float fCashNeed = (iGold < 200 || iMyNetGPT < 0) ? 0.85f : 0.25f;
+                Candidate cTrib = MakeCandidate(CS_DIPLO_DEMAND_TRIBUTE, iMinor, iTribGold, -1, "cs_demand_tribute",
+                                                (iGold < 150 && !bIsFriend) ? 0.55f : -0.15f);
+                cTrib.feat[0] = fCashNeed + diplo_detail::ClampF(static_cast<float>(iTribGold) / 250.0f, 0.0f, 1.0f);
+                cTrib.feat[1] = bIsFriend ? 0.70f : 0.25f; // influence penalty
+                cTrib.feat[2] = (iMyNetGPT < 0) ? 0.65f : 0.15f;
+                cTrib.feat[3] = 0.85f;
+                fillCSFeats(cTrib);
+                cands.push_back(cTrib);
+            }
         }
 
         // 2..4. Gold gifts (only when treasury has reserve surplus and gift meaningfully advances threshold,
@@ -1631,7 +1985,7 @@ inline int RunCityStateDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
         }
 
         if (cands.size() <= 1u) {
-            continue;
+            break;
         }
 
         DecisionContext ctx;
@@ -1643,12 +1997,12 @@ inline int RunCityStateDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
 
         const int chosenIdx = brain.SelectCandidate(ctx, cands);
         if (chosenIdx < 0 || static_cast<size_t>(chosenIdx) >= cands.size()) {
-            continue;
+            break;
         }
 
         const Candidate& chosen = cands[static_cast<size_t>(chosenIdx)];
         if (chosen.id == CS_DIPLO_WAIT) {
-            continue;
+            break;
         }
 
         if (chosen.id == CS_DIPLO_PLEDGE_TO_PROTECT) {
@@ -1662,9 +2016,18 @@ inline int RunCityStateDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
                 bOk = pMinorAI->IsProtectedByMajor(eMyPlayer);
             }
             audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE, "FC::CS::PledgeProtect", bOk, iTurn);
-            if (bOk) {
-                ++actionsExecuted;
+            if (bOk) ++actionsExecuted;
+            break;
+        } else if (chosen.id == CS_DIPLO_DEMAND_TRIBUTE) {
+            bool bOk = false;
+            if (pMinorAI->CanMajorBullyGold(eMyPlayer)) {
+                const int iGoldBefore = pTreasury->GetGold();
+                pMinorAI->DoMajorBullyGold(eMyPlayer, chosen.x);
+                bOk = (pTreasury->GetGold() > iGoldBefore);
             }
+            audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE, "FC::CS::DemandTribute", bOk, iTurn);
+            if (bOk) ++actionsExecuted;
+            break;
         } else if (chosen.id == CS_DIPLO_GIFT_GOLD_SMALL ||
                    chosen.id == CS_DIPLO_GIFT_GOLD_MEDIUM ||
                    chosen.id == CS_DIPLO_GIFT_GOLD_LARGE) {
@@ -1678,8 +2041,12 @@ inline int RunCityStateDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
             audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE, "FC::CS::GoldGift", bOk, iTurn);
             if (bOk) {
                 ++actionsExecuted;
+            } else {
+                break;
             }
+            if (!bBlocksWLThreat) break;
         }
+        } // end multi-gift csPass loop
     }
 
     return actionsExecuted;

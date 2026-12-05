@@ -491,10 +491,10 @@ inline bool SafeStepToward(CvUnit* pUnit,
         return !HasVisibleCaptureThreat(pCand, ePlayer, eTeam);
     };
 
-    // Fast O(1) path for 1-hex adjacent legal moves (avoids full A* GeneratePath).
+    // Fast O(1) path for 1-hex adjacent legal moves (Agent B #2 Fix: include MOVEFLAG_DESTINATION!).
     if (plotDistance(pUnit->getX(), pUnit->getY(), pTarget->getX(), pTarget->getY()) == 1 &&
         pTarget->isRevealed(eTeam) &&
-        pUnit->canMoveInto(*pTarget, safeFlags)) {
+        pUnit->canMoveInto(*pTarget, safeFlags | CvUnit::MOVEFLAG_DESTINATION)) {
         if (!isSafeStepForCiv(pTarget)) {
             return false;
         }
@@ -564,13 +564,25 @@ inline float EvaluateCitySiteFoW(const CvPlot* pSite,
     if (pSite->isRiver())      score += 1.5f;
     if (pSite->isHills())      score += 1.4f; // +1 prod & defense
     if (pSite->isCoastalLand()) score += 0.9f;
+    // Adjacent Mountain unlocks Observatory (+50% City Science) & Machu Picchu / Neuschwanstein!
+    bool adjMountain = false;
+    for (int md = 0; md < static_cast<int>(NUM_DIRECTION_TYPES); ++md) {
+        const CvPlot* pM = plotDirection(sx, sy, static_cast<DirectionTypes>(md));
+        if (pM != NULL && pM->isRevealed(eTeam) && pM->isMountain()) {
+            adjMountain = true;
+            break;
+        }
+    }
+    if (adjMountain) score += 1.8f;
 
     int foodSum = 0;
     int prodSum = 0;
     int goldSum = 0;
-    int luxCount = 0;
+    int uniqueLuxCount = 0;
+    int dupLuxCount = 0;
     int stratCount = 0;
     int bonusCount = 0;
+    int natWonderCount = 0;
     int revealedCount = 0;
 
     for (int dx = -3; dx <= 3; ++dx) {
@@ -587,6 +599,9 @@ inline float EvaluateCitySiteFoW(const CvPlot* pSite,
             }
 
             ++revealedCount;
+            if (pLoop->IsNaturalWonder()) {
+                ++natWonderCount;
+            }
             const int weight = (dist == 1) ? 3 : ((dist == 2) ? 2 : 1);
             foodSum += pLoop->getYield(YIELD_FOOD) * weight;
             prodSum += pLoop->getYield(YIELD_PRODUCTION) * weight;
@@ -598,7 +613,11 @@ inline float EvaluateCitySiteFoW(const CvPlot* pSite,
                 if (pkRes != NULL) {
                     const ResourceUsageTypes eUsage = pkRes->getResourceUsage();
                     if (eUsage == RESOURCEUSAGE_LUXURY) {
-                        ++luxCount;
+                        if (kPlayer.getNumResourceTotal(eRes, false) == 0) {
+                            ++uniqueLuxCount;
+                        } else {
+                            ++dupLuxCount;
+                        }
                     } else if (eUsage == RESOURCEUSAGE_STRATEGIC) {
                         ++stratCount;
                     } else if (eUsage == RESOURCEUSAGE_BONUS) {
@@ -612,9 +631,11 @@ inline float EvaluateCitySiteFoW(const CvPlot* pSite,
     score += static_cast<float>(foodSum) * 0.085f;
     score += static_cast<float>(prodSum) * 0.090f;
     score += static_cast<float>(goldSum) * 0.030f;
-    score += static_cast<float>(std::min(luxCount, 4)) * 2.4f;
+    score += static_cast<float>(std::min(uniqueLuxCount, 4)) * 2.8f;
+    score += static_cast<float>(std::min(dupLuxCount, 3)) * 0.9f;
     score += static_cast<float>(std::min(stratCount, 4)) * 1.6f;
     score += static_cast<float>(std::min(bonusCount, 4)) * 0.9f;
+    score += static_cast<float>(std::min(natWonderCount, 2)) * 4.0f;
     score += static_cast<float>(std::min(revealedCount, 18)) * 0.05f;
 
     // Spacing relative to nearest existing owned city
@@ -654,7 +675,11 @@ inline float ScoreWorkerBuild(CvPlayer& kPlayer,
     const PlayerTypes ePlayer = kPlayer.GetID();
     const TeamTypes eTeam = kPlayer.getTeam();
 
-    // Work boats consume themselves on sea resources; land workers should not use kill builds.
+    // Work boats consume themselves on sea resources; Archaeologists consume themselves on Antiquity Site digs!
+    const bool isArchDig = (pkBuild->GetType() != NULL && std::strstr(pkBuild->GetType(), "ARCHAEOLOGY") != NULL);
+    if (isArchDig) {
+        return 11.5f;
+    }
     if (pkBuild->isKill() && pUnit->getDomainType() != DOMAIN_SEA) {
         return -50.0f;
     }
@@ -775,12 +800,12 @@ inline float ScoreWorkerBuild(CvPlayer& kPlayer,
         return yieldScore;
     }
 
-    // 3. Route builds (roads/railroads) — only when an unconnected city exists & plot connects toward capital
+    // 3. Route builds (roads/railroads) — allow neutral corridor tiles too & GPT >= 0 (#10)!
     if (eNewRoute != NO_ROUTE) {
         if (pPlot->isRoute() && pPlot->getRouteType() >= eNewRoute) {
             return -10.0f;
         }
-        if (kPlayer.getNumCities() < 2 || kPlayer.calculateGoldRate() < 2) {
+        if (kPlayer.getNumCities() < 2 || kPlayer.calculateGoldRate() < 0) {
             return -4.0f;
         }
         const CvCity* pCap = kPlayer.getCapitalCity();
@@ -815,13 +840,13 @@ inline float ScoreWorkerBuild(CvPlayer& kPlayer,
         bool adjCityOrRoute = false;
         for (int d = 0; d < static_cast<int>(NUM_DIRECTION_TYPES); ++d) {
             const CvPlot* pAdj = plotDirection(px, py, static_cast<DirectionTypes>(d));
-            if (pAdj != NULL && pAdj->getOwner() == ePlayer &&
+            if (pAdj != NULL && (pAdj->getOwner() == ePlayer || !pAdj->isOwned()) &&
                 (pAdj->isCity() || pAdj->isRoute())) {
                 adjCityOrRoute = true;
                 break;
             }
         }
-        return adjCityOrRoute ? 2.4f : -1.5f;
+        return adjCityOrRoute ? 2.6f : -1.2f;
     }
 
     // 4. Feature-remove-only builds (chop/drain)
@@ -837,13 +862,15 @@ inline float ScoreWorkerBuild(CvPlayer& kPlayer,
 }
 
 // Finds a revealed staging plot 3-4 hexes from (targetX, targetY) in the direction of (homeX, homeY).
+// Supports water staging hexes when allowWater==true (coastal cities + naval operations, #32)!
 inline void FindStagingPlotFoW(TeamTypes eTeam,
                                int targetX,
                                int targetY,
                                int homeX,
                                int homeY,
                                int& outStageX,
-                               int& outStageY) {
+                               int& outStageY,
+                               bool allowWater = false) {
     outStageX = targetX;
     outStageY = targetY;
 
@@ -854,7 +881,8 @@ inline void FindStagingPlotFoW(TeamTypes eTeam,
         for (int dy = -4; dy <= 4; ++dy) {
             const CvPlot* pLoop = plotXYWithRangeCheck(targetX, targetY, dx, dy, 4);
             if (pLoop == NULL || !pLoop->isRevealed(eTeam)) continue;
-            if (pLoop->isImpassable(eTeam) || pLoop->isWater() || pLoop->isCity()) continue;
+            if (pLoop->isImpassable(eTeam) || pLoop->isCity()) continue;
+            if (!allowWater && pLoop->isWater()) continue;
 
             const int dTarget = plotDistance(targetX, targetY, pLoop->getX(), pLoop->getY());
             if (dTarget < 3 || dTarget > 4) continue;
@@ -1149,7 +1177,12 @@ inline MilitaryOpPlan SelectMilitaryOperations(CvPlayer& kPlayer,
             const int ty = pEnemyCity->getY();
             int stageX = tx;
             int stageY = ty;
-            UnitsDetail::FindStagingPlotFoW(eTeam, tx, ty, homeX, homeY, stageX, stageY);
+            bool hasNavalForce = false;
+            for (size_t fi = 0; fi < friendlyCombat.size(); ++fi) {
+                if (friendlyCombat[fi].isNaval) { hasNavalForce = true; break; }
+            }
+            UnitsDetail::FindStagingPlotFoW(eTeam, tx, ty, homeX, homeY, stageX, stageY,
+                                            pEnemyCity->isCoastal() && hasNavalForce);
 
             // Count visible defenders near enemy city (strictly isVisible(eTeam)!)
             int visDefCount = 0;
@@ -1432,8 +1465,9 @@ inline void RunPromotionsAndUpgrades(CvPlayer& kPlayer,
 
                 const bool bInstaHeal = pkPromo->IsInstaHeal();
                 const int combatPct = pkPromo->GetCombatPercent();
-                const int openPct = pkPromo->GetOpenAttackPercent();
-                const int roughPct = pkPromo->GetRoughAttackPercent();
+                const int openPct = pkPromo->GetOpenAttackPercent() + pkPromo->GetOpenRangedAttackMod();
+                const int roughPct = pkPromo->GetRoughAttackPercent() + pkPromo->GetRoughRangedAttackMod();
+                const int defTerrainPct = pkPromo->GetOpenDefensePercent() + pkPromo->GetRoughDefensePercent() + pkPromo->GetDefenseMod();
                 const int cityPct = pkPromo->GetCityAttackPercent();
                 const int rangeChg = pkPromo->GetRangeChange();
                 const int movesChg = pkPromo->GetMovesChange();
@@ -1442,9 +1476,21 @@ inline void RunPromotionsAndUpgrades(CvPlayer& kPlayer,
                 const int rangedDef = pkPromo->GetRangedDefenseMod();
                 const int healChg = pkPromo->GetFriendlyHealChange() +
                                     pkPromo->GetNeutralHealChange() +
-                                    pkPromo->GetEnemyHealChange();
+                                    pkPromo->GetEnemyHealChange() +
+                                    pkPromo->GetSameTileHealChange() +
+                                    pkPromo->GetAdjacentTileHealChange();
                 const int flankMod = pkPromo->GetFlankAttackModifier();
                 const bool bBlitz = pkPromo->IsBlitz();
+                const bool bMarch = pkPromo->IsAlwaysHeal();            // March / Air Repair!
+                const bool bIndirect = pkPromo->IsRangeAttackIgnoreLOS(); // Indirect Fire!
+                const int airSpecMod = pkPromo->GetAirSweepCombatModifier() + pkPromo->GetInterceptionCombatModifier();
+                const int killHeal = pkPromo->GetHPHealedIfDefeatEnemy();
+                // Sum specialized vs-UnitCombat bonuses (Formation vs Mounted, Ambush vs Armor, etc.)
+                int vsClassPct = 0;
+                const int nUC = GC.getNumUnitCombatClassInfos();
+                for (int uc = 0; uc < nUC; ++uc) {
+                    vsClassPct += std::max(0, pkPromo->GetUnitCombatModifierPercent(uc));
+                }
 
                 float primaryVal = 0.0f;
                 float costPen = 0.0f;
@@ -1467,17 +1513,26 @@ inline void RunPromotionsAndUpgrades(CvPlayer& kPlayer,
                 } else {
                     primaryVal += static_cast<float>(combatPct) * 0.14f;
                     primaryVal += static_cast<float>(openPct + roughPct) * 0.09f;
+                    primaryVal += static_cast<float>(defTerrainPct) * 0.05f;
                     primaryVal += static_cast<float>(cityPct) * (bSiege ? 0.14f : (bRanged ? 0.07f : 0.05f));
                     primaryVal += static_cast<float>(rangeChg) * (bRanged ? 5.0f : 1.0f);
                     primaryVal += static_cast<float>(extraAtk) * 4.5f;
                     primaryVal += bBlitz ? 3.5f : 0.0f;
+                    primaryVal += bMarch ? 4.2f : 0.0f;
+                    primaryVal += bIndirect ? (bRanged ? 3.8f : 1.0f) : 0.0f;
+                    primaryVal += static_cast<float>(vsClassPct) * 0.06f;
+                    primaryVal += static_cast<float>(airSpecMod) * 0.07f;
+                    primaryVal += static_cast<float>(killHeal) * 0.12f;
                     primaryVal += static_cast<float>(movesChg) * (bRecon ? 2.8f : 1.5f);
                     primaryVal += static_cast<float>(visChg) * (bRecon ? 3.2f : 1.2f);
                     primaryVal += static_cast<float>(flankMod) * 0.06f;
 
-                    survival += static_cast<float>(rangedDef) * 0.09f + static_cast<float>(healChg) * 0.18f;
+                    survival += static_cast<float>(rangedDef) * 0.09f + static_cast<float>(healChg) * 0.18f +
+                                (bMarch ? 2.5f : 0.0f);
                     synergy += (bRanged && rangeChg > 0 ? 3.0f : 0.0f) +
+                               (bRanged && bIndirect ? 2.2f : 0.0f) +
                                (extraAtk > 0 ? 2.5f : 0.0f) +
+                               (bMarch ? 2.0f : 0.0f) +
                                (bSiege && cityPct > 0 ? 2.0f : 0.0f);
                     if (primaryVal < 0.5f && survival < 0.5f) {
                         primaryVal = 1.0f; // Ensure permanent promotions beat unused insta-heal
@@ -1490,22 +1545,22 @@ inline void RunPromotionsAndUpgrades(CvPlayer& kPlayer,
                                                pUnit->getY(),
                                                "PROMOTE_UNIT",
                                                0.0f);
-                cand.feat[0] = primaryVal;
-                cand.feat[1] = costPen;
-                cand.feat[2] = urgency;
-                cand.feat[3] = survival;
-                cand.feat[4] = synergy;
-                cand.feat[5] = 0.0f;
-                cand.feat[6] = static_cast<float>(combatPct) / 50.0f;
-                cand.feat[7] = static_cast<float>(openPct) / 50.0f;
-                cand.feat[8] = static_cast<float>(roughPct) / 50.0f;
-                cand.feat[9] = static_cast<float>(cityPct) / 50.0f;
-                cand.feat[10] = static_cast<float>(rangeChg);
-                cand.feat[11] = static_cast<float>(movesChg);
-                cand.feat[12] = static_cast<float>(visChg);
+                cand.feat[0]  = primaryVal;
+                cand.feat[1]  = costPen;
+                cand.feat[2]  = urgency;
+                cand.feat[3]  = survival;
+                cand.feat[4]  = synergy;
+                cand.feat[5]  = bMarch ? 1.0f : (bIndirect ? 0.5f : (static_cast<float>(vsClassPct) / 100.0f));
+                cand.feat[6]  = static_cast<float>(combatPct + airSpecMod) / 50.0f;
+                cand.feat[7]  = static_cast<float>(openPct) / 50.0f;
+                cand.feat[8]  = static_cast<float>(roughPct) / 50.0f;
+                cand.feat[9]  = static_cast<float>(cityPct) / 50.0f;
+                cand.feat[10] = static_cast<float>(rangeChg) + (bIndirect ? 0.5f : 0.0f);
+                cand.feat[11] = static_cast<float>(movesChg) + (bBlitz ? 0.5f : 0.0f);
+                cand.feat[12] = static_cast<float>(visChg) + static_cast<float>(healChg) / 20.0f;
                 cand.feat[13] = static_cast<float>(extraAtk);
-                cand.feat[14] = static_cast<float>(rangedDef) / 50.0f;
-                cand.feat[15] = bInstaHeal ? 1.0f : 0.0f;
+                cand.feat[14] = static_cast<float>(rangedDef + defTerrainPct) / 50.0f;
+                cand.feat[15] = bInstaHeal ? 1.0f : UnitsDetail::ClampF(static_cast<float>(p + 1) / 200.0f, 0.0f, 0.9f);
 
                 cands.push_back(cand);
             }
@@ -1631,9 +1686,9 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
          pUnit != NULL;
          pUnit = kPlayer.nextUnit(&uIter)) {
         if (!UnitsDetail::IsUnitMovable(pUnit)) continue;
-        if (pUnit->isFound()) {
+        if (pUnit->isFound() && !pUnit->IsCombatUnit()) {
             settlerIds.push_back(pUnit->GetID());
-        } else if (pUnit->IsWork() && !UnitsDetail::IsGreatOrReligiousUnit(pUnit)) {
+        } else if (pUnit->IsWork() && !pUnit->IsCombatUnit() && !UnitsDetail::IsGreatOrReligiousUnit(pUnit)) {
             workerIds.push_back(pUnit->GetID());
         }
     }
@@ -1729,8 +1784,19 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                     CvPlot* pLoop = plotXYWithRangeCheck(curX, curY, dx, dy, scanRadius);
                     if (pLoop == NULL || pLoop == pCurPlot) continue;
                     if (!pLoop->isRevealed(eTeam)) continue;
-                    if (pLoop->isWater() || pLoop->isImpassable(eTeam)) continue;
-                    if (!pUnit->canFoundCity(pLoop)) continue;
+                    if (pLoop->isWater() || pLoop->isImpassable(eTeam) || pLoop->isOwned() || pLoop->isCity()) continue;
+                    // Agent C #5 Fix: Strict revealed-only 3-tile city-distance check instead of remote canFoundCity()
+                    // so Settlers NEVER use canFoundCity() as a 3-tile radar through fog for unrevealed cities!
+                    bool tooCloseRevealed = false;
+                    for (int sx = -3; sx <= 3 && !tooCloseRevealed; ++sx) {
+                        for (int sy = -3; sy <= 3 && !tooCloseRevealed; ++sy) {
+                            const CvPlot* pNbr = plotXYWithRangeCheck(pLoop->getX(), pLoop->getY(), sx, sy, 3);
+                            if (pNbr != NULL && pNbr->isRevealed(eTeam) && pNbr->isCity()) {
+                                tooCloseRevealed = true;
+                            }
+                        }
+                    }
+                    if (tooCloseRevealed) continue;
 
                     // Require safe from visible 1-turn capture enemies
                     if (UnitsDetail::HasVisibleCaptureThreat(pLoop, ePlayer, eTeam)) {
@@ -1853,7 +1919,9 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                 } else if (chosen.id == static_cast<int>(SET_MOVE_SITE) ||
                            chosen.id == static_cast<int>(SET_RETREAT)) {
                     CvPlot* pDest = GC.getMap().plot(chosen.x, chosen.y);
-                    ok = UnitsDetail::SafeStepToward(pUnit, pDest, CvUnit::MOVEFLAG_NO_ENEMY_TERRITORY, 6);
+                    // Agent B #2 Fix: Drop MOVEFLAG_NO_ENEMY_TERRITORY on retreat so threatened units can escape!
+                    const int setFlags = (chosen.id == static_cast<int>(SET_RETREAT)) ? 0 : CvUnit::MOVEFLAG_NO_ENEMY_TERRITORY;
+                    ok = UnitsDetail::SafeStepToward(pUnit, pDest, setFlags, 12);
                     if (!ok) {
                         pUnit->finishMoves();
                     }
@@ -2020,11 +2088,13 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                 }
             }
 
-            // 3. Enumerate legal builds on current plot + top unimproved owned plots nearby
+            // 3. Enumerate legal builds on current plot (owned, neutral road/dig, or foreign open-borders dig!)
+            const bool isArchaeologist = (pUnit->getUnitInfo().GetDefaultUnitAIType() == UNITAI_ARCHAEOLOGIST);
             std::vector<Candidate> cands;
             cands.reserve(16);
 
-            if (pCurPlot->getOwner() == ePlayer && !pCurPlot->isCity()) {
+            if (!pCurPlot->isCity() &&
+                (pCurPlot->getOwner() == ePlayer || !pCurPlot->isOwned() || isArchaeologist)) {
                 for (int b = 0; b < numBuilds; ++b) {
                     const BuildTypes eBuild = static_cast<BuildTypes>(b);
                     if (!pUnit->canBuild(pCurPlot, eBuild, false, true)) continue;
@@ -2051,8 +2121,8 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                 }
             }
 
-            // Scan unimproved / pillaged owned plots within radius 6 (10 for sea Work Boats)
-            const int workRadius = bSeaWorker ? 10 : 6;
+            // Scan unimproved / pillaged owned plots + neutral road corridors + revealed Antiquity Sites (for Archaeologists!)
+            const int workRadius = (bSeaWorker || isArchaeologist) ? 10 : 6;
             struct WorkTarget {
                 CvPlot*    plot;
                 BuildTypes bestBuild;
@@ -2066,8 +2136,10 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
             for (int dx = -workRadius; dx <= workRadius; ++dx) {
                 for (int dy = -workRadius; dy <= workRadius; ++dy) {
                     CvPlot* pLoop = plotXYWithRangeCheck(curX, curY, dx, dy, workRadius);
-                    if (pLoop == NULL || pLoop == pCurPlot) continue;
-                    if (pLoop->getOwner() != ePlayer) continue;
+                    if (pLoop == NULL || pLoop == pCurPlot || !pLoop->isRevealed(eTeam)) continue;
+                    const bool isOwnPlot = (pLoop->getOwner() == ePlayer);
+                    const bool isNeutralPlot = !pLoop->isOwned();
+                    if (!isOwnPlot && !isNeutralPlot && !isArchaeologist) continue;
                     if (pLoop->isCity() || pLoop->isImpassable(eTeam)) continue;
                     if (bSeaWorker && !pLoop->isWater()) continue;
                     if (!bSeaWorker && pLoop->isWater()) continue;
@@ -2152,6 +2224,17 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                                     continue;
                                 }
                                 if (pLoop->getImprovementType() == NO_IMPROVEMENT || pLoop->IsImprovementPillaged()) {
+                                    // Agent B #2 Fix: Verify worker can actually execute a legal build on pLoop!
+                                    bool canLegalBuild = false;
+                                    for (int b = 0; b < numBuilds; ++b) {
+                                        const BuildTypes eB = static_cast<BuildTypes>(b);
+                                        if (pUnit->canBuild(pLoop, eB, false, true) &&
+                                            UnitsDetail::ScoreWorkerBuild(kPlayer, pUnit, pLoop, eB, bUnhappy) > 0.5f) {
+                                            canLegalBuild = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!canLegalBuild) continue;
                                     bestRemoteDist = d;
                                     pRemoteBest = pLoop;
                                     break;
@@ -2354,21 +2437,28 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
             if (pUnit->canCreateGreatWork(pCurPlot)) {
                 Candidate c = MakeCandidate(static_cast<int>(GP_GREAT_WORK), -1, curX, curY, "GP_GREAT_WORK", 8.0f);
                 c.feat[0] = 8.0f; c.feat[2] = 2.5f; c.feat[3] = 1.0f;
+                c.feat[8] = 1.0f; // Great Work permanent Tourism/Culture
                 cands.push_back(c);
             }
             if (pUnit->canGoldenAge(pCurPlot)) {
                 Candidate c = MakeCandidate(static_cast<int>(GP_GOLDEN_AGE), -1, curX, curY, "GP_GOLDEN_AGE", 7.8f);
                 c.feat[0] = 7.8f; c.feat[2] = kPlayer.isGoldenAge() ? 1.0f : 3.0f; c.feat[3] = 1.0f;
+                c.feat[10] = 1.0f; // Golden Age
                 cands.push_back(c);
             }
             if (pUnit->canGivePolicies(pCurPlot)) {
                 Candidate c = MakeCandidate(static_cast<int>(GP_GIVE_POLICIES), -1, curX, curY, "GP_GIVE_POLICIES", 8.4f);
                 c.feat[0] = 8.4f; c.feat[2] = 3.0f; c.feat[3] = 1.0f;
+                c.feat[11] = 1.0f; // Political Treatise
                 cands.push_back(c);
             }
             if (pUnit->canBlastTourism(pCurPlot)) {
-                Candidate c = MakeCandidate(static_cast<int>(GP_BLAST_TOURISM), -1, curX, curY, "GP_BLAST_TOURISM", 8.0f);
-                c.feat[0] = 8.0f; c.feat[2] = 2.5f; c.feat[3] = 1.0f;
+                const float tourBlast = UnitsDetail::ClampF(
+                    std::log(1.0f + static_cast<float>(std::max(0, pUnit->GetTourismBlastStrength()))) / 8.0f, 0.0f, 2.0f);
+                Candidate c = MakeCandidate(static_cast<int>(GP_BLAST_TOURISM), -1, curX, curY, "GP_BLAST_TOURISM", 8.2f);
+                c.feat[0] = 8.2f; c.feat[2] = 2.5f; c.feat[3] = 1.0f;
+                c.feat[6] = tourBlast;
+                c.feat[9] = 1.0f; // Concert Tour one-shot Tourism blast!
                 cands.push_back(c);
             }
             if (pUnit->canDiscover(pCurPlot)) {
@@ -2393,10 +2483,18 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
             }
             if (pUnit->canHurry(pCurPlot)) {
                 const CvCity* pCityHere = pCurPlot->getPlotCity();
+                const BuildingTypes eProdB = (pCityHere != NULL) ? pCityHere->getProductionBuilding() : NO_BUILDING;
+                const UnitTypes eProdU     = (pCityHere != NULL) ? pCityHere->getProductionUnit() : NO_UNIT;
+                const bool isWW = (eProdB != NO_BUILDING && GC.getBuildingInfo(eProdB) != NULL &&
+                                   GC.getBuildingInfo(eProdB)->GetBuildingClassInfo().getMaxGlobalInstances() == 1);
+                const bool isSS = (eProdU != NO_UNIT && GC.getUnitInfo(eProdU) != NULL &&
+                                   GC.getUnitInfo(eProdU)->GetSpaceshipProject() != NO_PROJECT);
                 const bool activeProd = (pCityHere != NULL && pCityHere->isProduction());
-                const float hurryScore = activeProd ? 9.2f : 5.0f;
+                // Only strongly encourage GE Hurry on World Wonders or Spaceship Parts (#33)!
+                const float hurryScore = (isWW || isSS) ? 9.8f : (activeProd ? 3.2f : 1.0f);
                 Candidate c = MakeCandidate(static_cast<int>(GP_HURRY), -1, curX, curY, "GP_HURRY", hurryScore);
-                c.feat[0] = hurryScore; c.feat[2] = activeProd ? 3.5f : 0.5f; c.feat[3] = 1.0f;
+                c.feat[0] = hurryScore; c.feat[2] = (isWW || isSS) ? 4.0f : 0.4f; c.feat[3] = 1.0f;
+                c.feat[12] = (isWW || isSS) ? 1.0f : 0.0f;
                 cands.push_back(c);
             }
             if (pUnit->canTrade(pCurPlot)) {
@@ -2445,22 +2543,24 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
             // and CvUnit::canConstruct() is a Civ 4 stub that illegally spawns foreign UBs (IDs 0..9).
             // Great People use real Civ 5 missions (Discover, Hurry, Great Work, Golden Age, Trade, Tile Imp).
 
-            // GP tile improvement (Academy, Manufactory, Customs House, Holy Site — NOT Citadel unless at war at border)
-            if (!bGeneralOrAdmiral && pCurPlot->getOwner() == ePlayer && !pCurPlot->isCity() &&
-                pCurPlot->getResourceType(eTeam) == NO_RESOURCE) {
+            // GP tile improvement (Academy, Manufactory, Customs House, Holy Site, AND GG Citadel at war! #30)
+            const bool allowGGCitadel = (bGeneralOrAdmiral && !bAdmiral && opPlan.op_type != OP_NONE &&
+                                         pCurPlot->getOwner() != NO_PLAYER && !pCurPlot->isCity());
+            if ((!bGeneralOrAdmiral || allowGGCitadel) && !pCurPlot->isCity() &&
+                (allowGGCitadel || (pCurPlot->getOwner() == ePlayer && pCurPlot->getResourceType(eTeam) == NO_RESOURCE))) {
                 for (int b = 0; b < numBuilds; ++b) {
                     const BuildTypes eBuild = static_cast<BuildTypes>(b);
                     if (!pUnit->canBuild(pCurPlot, eBuild, false, true)) continue;
                     const CvBuildInfo* pkB = GC.getBuildInfo(eBuild);
                     if (pkB == NULL || pkB->getImprovement() == NO_IMPROVEMENT) continue;
-                    // Prefer early-game GP tile improvements (Academy/Manufactory) when turn < 160
-                    const float gpImpScore = (iTurn < 160) ? 8.5f : 5.5f;
+                    // Prefer early-game GP tile improvements (Academy/Manufactory) when turn < 160; Citadel when contested
+                    const float gpImpScore = allowGGCitadel ? 5.5f : ((iTurn < 160) ? 8.5f : 5.5f);
                     Candidate c = MakeCandidate(static_cast<int>(GP_BUILD_IMP),
                                                 static_cast<int>(eBuild),
                                                 curX, curY,
-                                                "GP_BUILD_IMPROVEMENT",
+                                                allowGGCitadel ? "GG_BUILD_CITADEL" : "GP_BUILD_IMPROVEMENT",
                                                 gpImpScore);
-                    c.feat[0] = gpImpScore; c.feat[2] = 2.0f; c.feat[3] = 1.0f;
+                    c.feat[0] = gpImpScore; c.feat[2] = allowGGCitadel ? 2.5f : 2.0f; c.feat[3] = 1.0f;
                     cands.push_back(c);
                     break;
                 }
@@ -2494,14 +2594,36 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                 }
             } else if (kInfo.GetSpaceshipProject() != NO_PROJECT) {
                 const CvCity* pCap = kPlayer.getCapitalCity();
-                const CvPlot* pCapPlot = (pCap != NULL) ? pCap->plot() : NULL;
+                CvPlot* pCapPlot = (pCap != NULL) ? const_cast<CvPlot*>(pCap->plot()) : NULL;
                 if (pCapPlot != NULL && pCapPlot != pCurPlot) {
                     const int destFlags = CvUnit::MOVEFLAG_DESTINATION | CvUnit::MOVEFLAG_NO_ENEMY_TERRITORY;
                     const int distToCap = plotDistance(curX, curY, pCapPlot->getX(), pCapPlot->getY());
+                    // Spaceship Capital 1UPT Unblock (#9): if a friendly non-spaceship civilian occupies the Capital
+                    // while a Spaceship part is within 2 hexes, step that civilian 1 hex aside so delivery NEVER deadlocks!
+                    if (distToCap <= 2 && !pUnit->canMoveInto(*pCapPlot, destFlags)) {
+                        const int nuCap = pCapPlot->getNumUnits();
+                        for (int ci = 0; ci < nuCap; ++ci) {
+                            CvUnit* pBlocker = pCapPlot->getUnitByIndex(ci);
+                            if (pBlocker == NULL || pBlocker == pUnit || pBlocker->getOwner() != ePlayer) continue;
+                            if (pBlocker->IsCombatUnit() || pBlocker->getUnitInfo().GetSpaceshipProject() != NO_PROJECT) continue;
+                            if (pBlocker->isTrade()) continue;
+                            for (int d = 0; d < static_cast<int>(NUM_DIRECTION_TYPES); ++d) {
+                                CvPlot* pOut = plotDirection(pCapPlot->getX(), pCapPlot->getY(), static_cast<DirectionTypes>(d));
+                                if (pOut == NULL || pOut == pCurPlot || pOut->isWater() || !pOut->isRevealed(eTeam)) continue;
+                                if (pBlocker->canMoveInto(*pOut, CvUnit::MOVEFLAG_DESTINATION) &&
+                                    !UnitsDetail::HasVisibleCaptureThreat(pOut, ePlayer, eTeam)) {
+                                    NeuralOrderScope scope(ePlayer, SUB_GREAT_PEOPLE);
+                                    pBlocker->setXY(pOut->getX(), pOut->getY(), false, true, false, false);
+                                    break;
+                                }
+                            }
+                            if (pUnit->canMoveInto(*pCapPlot, destFlags)) break;
+                        }
+                    }
                     if (pUnit->canMoveInto(*pCapPlot, destFlags)) {
                         pGoal = pCapPlot;
                     } else if (distToCap > 1) {
-                        // Capital tile is currently occupied by another friendly civilian (1UPT): route to nearest open adjacent hex!
+                        // Capital tile is currently occupied: route to nearest open adjacent hex!
                         int bestAdjDist = 999999;
                         for (int d = 0; d < static_cast<int>(NUM_DIRECTION_TYPES); ++d) {
                             CvPlot* pAdj = plotDirection(pCapPlot->getX(), pCapPlot->getY(), static_cast<DirectionTypes>(d));
@@ -2515,7 +2637,6 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                             }
                         }
                     }
-                    // If distToCap == 1 and Capital is temporarily blocked, stay put (wait) rather than orbiting!
                     moveTag = "GP_SPACESHIP_TO_CAPITAL";
                 }
             } else if (kInfo.IsSpreadReligion() || kInfo.IsRemoveHeresy()) {
@@ -2548,6 +2669,7 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                         if (eOther == ePlayer) continue;
                         CvPlayer& kOther = GET_PLAYER(eOther);
                         if (!kOther.isAlive()) continue;
+                        if (!GET_TEAM(eTeam).isHasMet(kOther.getTeam())) continue; // Agent C #5 Strict FoW!
                         if (GET_TEAM(eTeam).isAtWar(kOther.getTeam())) continue;
                         int ocIter = 0;
                         for (const CvCity* pCity = kOther.firstCity(&ocIter);
@@ -2587,12 +2709,52 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                         moveTag = "GM_MOVE_TO_CS";
                     }
                 }
+            } else if (kInfo.GetDefaultUnitAIType() == UNITAI_MUSICIAN && pUnit->GetTourismBlastStrength() > 0) {
+                // Great Musician Concert Tour (#33): march toward met foreign civ with Open Borders or at war!
+                int bestDist = 999999;
+                for (int iOther = 0; iOther < MAX_MAJOR_CIVS; ++iOther) {
+                    const PlayerTypes eOther = static_cast<PlayerTypes>(iOther);
+                    if (eOther == ePlayer) continue;
+                    CvPlayer& kOther = GET_PLAYER(eOther);
+                    if (!kOther.isAlive() || !GET_TEAM(eTeam).isHasMet(kOther.getTeam())) continue;
+                    const bool canEnter = GET_TEAM(kOther.getTeam()).IsAllowsOpenBordersToTeam(eTeam) ||
+                                          GET_TEAM(eTeam).isAtWar(kOther.getTeam());
+                    if (!canEnter) continue;
+                    const CvCity* pOCap = kOther.getCapitalCity();
+                    if (pOCap == NULL || !UnitsDetail::IsPlotRevealed(pOCap->plot(), eTeam)) continue;
+                    const int d = plotDistance(curX, curY, pOCap->getX(), pOCap->getY());
+                    if (d < bestDist) {
+                        bestDist = d;
+                        pGoal = pOCap->plot();
+                        moveTag = "GMU_CONCERT_TOUR";
+                    }
+                }
             } else if (kInfo.GetBaseHurry() > 0) {
-                // Great Engineer: move to capital / active production city
+                // Great Engineer: move to capital if rushing Wonder/Spaceship, OR walk out to plant a Manufactory (#33)!
                 const CvCity* pCap = kPlayer.getCapitalCity();
-                if (pCap != NULL && pCap->plot() != pCurPlot) {
+                const bool capBuildingWonder = (pCap != NULL && pCap->getProductionBuilding() != NO_BUILDING &&
+                                                GC.getBuildingInfo(pCap->getProductionBuilding()) != NULL &&
+                                                GC.getBuildingInfo(pCap->getProductionBuilding())->GetBuildingClassInfo().getMaxGlobalInstances() == 1);
+                if (pCap != NULL && pCap->plot() != pCurPlot && capBuildingWonder) {
                     pGoal = pCap->plot();
-                    moveTag = "GE_MOVE_TO_CITY";
+                    moveTag = "GE_MOVE_TO_WONDER";
+                } else if (pCurPlot->isCity() && !capBuildingWonder && iTurn < 165) {
+                    int bestDist = 99;
+                    for (int dx = -3; dx <= 3; ++dx) {
+                        for (int dy = -3; dy <= 3; ++dy) {
+                            CvPlot* pLoop = plotXYWithRangeCheck(curX, curY, dx, dy, 3);
+                            if (pLoop == NULL || pLoop == pCurPlot || pLoop->isCity() || pLoop->isWater()) continue;
+                            if (pLoop->getOwner() != ePlayer || pLoop->getResourceType(eTeam) != NO_RESOURCE) continue;
+                            if (!pUnit->canMoveInto(*pLoop, CvUnit::MOVEFLAG_DESTINATION)) continue;
+                            if (UnitsDetail::HasVisibleCaptureThreat(pLoop, ePlayer, eTeam)) continue;
+                            const int d = plotDistance(curX, curY, pLoop->getX(), pLoop->getY());
+                            if (d < bestDist) {
+                                bestDist = d;
+                                pGoal = pLoop;
+                                moveTag = "GE_MOVE_MANUFACTORY_SITE";
+                            }
+                        }
+                    }
                 }
             } else if (pCurPlot->getOwner() != ePlayer) {
                 // Any other GP outside own territory: return to capital
@@ -2708,8 +2870,13 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                 case GP_BUILD_IMP:        pUnit->PushMission(CvTypes::getMISSION_BUILD(), chosen.sub_id, -1); break;
                 case GP_MOVE_GOAL: {
                     CvPlot* pDest = GC.getMap().plot(chosen.x, chosen.y);
-                    const int maxTurns = (kInfo.GetSpaceshipProject() != NO_PROJECT) ? 20 : 6;
-                    ok = UnitsDetail::SafeStepToward(pUnit, pDest, CvUnit::MOVEFLAG_NO_ENEMY_TERRITORY, maxTurns);
+                    const int maxTurns = (kInfo.GetSpaceshipProject() != NO_PROJECT) ? 20 : 12;
+                    // Allow Great Generals/Admirals, Great Musicians, AND threatened GP retreats to move through enemy borders!
+                    const bool isRetreat = (std::strcmp(chosen.tag, "GP_RETREAT_SAFE") == 0);
+                    const int gpMoveFlags = (bGeneralOrAdmiral || isRetreat || kInfo.GetDefaultUnitAIType() == UNITAI_MUSICIAN)
+                                                ? 0
+                                                : CvUnit::MOVEFLAG_NO_ENEMY_TERRITORY;
+                    ok = UnitsDetail::SafeStepToward(pUnit, pDest, gpMoveFlags, maxTurns);
                     if (!ok) {
                         pUnit->finishMoves();
                     }
@@ -2787,9 +2954,9 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
          pUnit != NULL;
          pUnit = kPlayer.nextUnit(&uIter)) {
         if (!UnitsDetail::IsUnitMovable(pUnit)) continue;
-        // Skip trade units (Empire controller), Settlers/Workers, and Great People
+        // Skip trade units (Empire controller), non-combat Settlers/Workers (keep Rome Legion, Japan Samurai, Spain Conquistador!), and Great People
         if (pUnit->isTrade()) continue;
-        if (pUnit->isFound() || pUnit->IsWork()) continue;
+        if (!pUnit->IsCombatUnit() && (pUnit->isFound() || pUnit->IsWork())) continue;
         if (UnitsDetail::IsGreatOrReligiousUnit(pUnit)) continue;
 
         int prio = 50;
@@ -2831,7 +2998,11 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
         ACT_HEAL         = 9,
         ACT_FORTIFY      = 10,
         ACT_SKIP         = 11,
-        ACT_DEFER        = 12
+        ACT_DEFER        = 12,
+        ACT_NUKE         = 13,
+        ACT_PARADROP     = 14,
+        ACT_SWAP_UNIT    = 15,
+        ACT_DISBAND      = 16
     };
 
     static const int MAX_ACTIONS_PER_UNIT = 4;
@@ -2870,10 +3041,10 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
             cands.reserve(28);
 
             // ----------------------------------------------------------
-            // A) Air Sweep (Fighters)
+            // A) Air Sweep (Fighters) — unclipped up to range 24 (#23)
             // ----------------------------------------------------------
             if (bAir && pUnit->canAirSweep() && !pUnit->isOutOfAttacks()) {
-                const int airRange = std::min(12, pUnit->GetRange());
+                const int airRange = std::min(24, pUnit->GetRange());
                 int sweepAdded = 0;
                 for (int dx = -airRange; dx <= airRange && sweepAdded < 3; ++dx) {
                     for (int dy = -airRange; dy <= airRange && sweepAdded < 3; ++dy) {
@@ -2896,10 +3067,77 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
             }
 
             // ----------------------------------------------------------
-            // B) Ranged / Siege / Air Strikes (strict human FoW!)
+            // A2) Nuclear Strikes (Atomic Bombs & Nuclear Missiles, #24)
+            // ----------------------------------------------------------
+            if (pUnit->canNuke() && !pUnit->isOutOfAttacks()) {
+                const int nukeRange = std::min(24, std::max(1, pUnit->GetRange()));
+                struct ScoredNuke {
+                    Candidate cand;
+                    float     sortKey;
+                };
+                std::vector<ScoredNuke> nukePool;
+                nukePool.reserve(8);
+
+                for (int dx = -nukeRange; dx <= nukeRange; ++dx) {
+                    for (int dy = -nukeRange; dy <= nukeRange; ++dy) {
+                        CvPlot* pTarg = plotXYWithRangeCheck(curX, curY, dx, dy, nukeRange);
+                        if (pTarg == NULL || !pTarg->isRevealed(eTeam)) continue;
+                        const int tx = pTarg->getX();
+                        const int ty = pTarg->getY();
+                        const bool isEnemyCity = pTarg->isEnemyCity(*pUnit);
+                        const bool isEnemyUnit = (pTarg->isVisible(eTeam) && pTarg->isVisibleEnemyUnit(ePlayer));
+                        if (!isEnemyCity && !isEnemyUnit) continue;
+                        if (!pUnit->canNukeAt(pCurPlot, tx, ty)) continue;
+
+                        // Never self-nuke own cities or adjacent friendly clusters!
+                        bool hitsOwnCity = false;
+                        int cLoop = 0;
+                        for (const CvCity* pOwn = kPlayer.firstCity(&cLoop); pOwn != NULL; pOwn = kPlayer.nextCity(&cLoop)) {
+                            if (plotDistance(tx, ty, pOwn->getX(), pOwn->getY()) <= 2) {
+                                hitsOwnCity = true;
+                                break;
+                            }
+                        }
+                        if (hitsOwnCity) continue;
+
+                        int blastUnits = 0;
+                        for (int bx = -2; bx <= 2; ++bx) {
+                            for (int by = -2; by <= 2; ++by) {
+                                const CvPlot* pB = plotXYWithRangeCheck(tx, ty, bx, by, 2);
+                                if (pB != NULL && pB->isVisible(eTeam) && pB->isVisibleEnemyUnit(ePlayer)) {
+                                    ++blastUnits;
+                                }
+                            }
+                        }
+                        const float val = (isEnemyCity ? 8.5f : 3.5f) + static_cast<float>(blastUnits) * 1.4f;
+                        Candidate c = MakeCandidate(static_cast<int>(ACT_NUKE),
+                                                    isEnemyCity && pTarg->getPlotCity() ? pTarg->getPlotCity()->GetID() : uid,
+                                                    tx, ty,
+                                                    isEnemyCity ? "NUKE_CITY" : "NUKE_ARMY",
+                                                    isEnemyCity ? 6.0f : 3.5f);
+                        c.feat[0] = val;
+                        c.feat[2] = isEnemyCity ? 4.0f : 2.5f;
+                        c.feat[3] = 1.0f;
+                        c.feat[8] = isEnemyCity ? 1.0f : 0.0f;
+                        c.feat[10] = static_cast<float>(blastUnits) / 5.0f;
+                        ScoredNuke sn;
+                        sn.cand = c;
+                        sn.sortKey = val;
+                        nukePool.push_back(sn);
+                    }
+                }
+                std::sort(nukePool.begin(), nukePool.end(),
+                          [](const ScoredNuke& a, const ScoredNuke& b) { return a.sortKey > b.sortKey; });
+                for (size_t i = 0; i < nukePool.size() && i < 4; ++i) {
+                    cands.push_back(nukePool[i].cand);
+                }
+            }
+
+            // ----------------------------------------------------------
+            // B) Ranged / Siege / Air Strikes (strict human FoW, Stealth Bomber range up to 24!)
             // ----------------------------------------------------------
             if (pUnit->canRangeStrike() && !pUnit->isOutOfAttacks()) {
-                const int iRange = std::min(12, pUnit->GetRange());
+                const int iRange = std::min(24, pUnit->GetRange());
                 struct ScoredRanged {
                     Candidate cand;
                     float     sortKey;
@@ -3102,6 +3340,8 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                     c.feat[11] = riverCross ? 1.0f : 0.0f;
                     c.feat[12] = static_cast<float>(defMod) / 100.0f;
                     c.feat[13] = bCivilianCapture ? 1.0f : 0.0f;
+                    // Last-city elimination warning (#38: massive warmonger penalty if capturing civ's final city!)
+                    c.feat[14] = (pEnemyCity != NULL && GET_PLAYER(pEnemyCity->getOwner()).getNumCities() == 1) ? 1.0f : 0.0f;
                     cands.push_back(c);
                 }
             }
@@ -3132,28 +3372,57 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
             }
 
             // ----------------------------------------------------------
-            // E) Air Rebase & Air Patrol (DOMAIN_AIR)
+            // E) Air Rebase (ANY Friendly City OR Carrier/Cruiser/Sub, #23) & Air Patrol
             // ----------------------------------------------------------
             if (bAir) {
-                if (pUnit->canRebase(false) && opPlan.target_x >= 0) {
-                    const int curDistOp = plotDistance(curX, curY, opPlan.target_x, opPlan.target_y);
-                    int cIter = 0;
+                if (pUnit->canRebase(false)) {
+                    const int opX = (opPlan.defend_threat_strength > 0 && opPlan.defend_x >= 0) ? opPlan.defend_x : opPlan.target_x;
+                    const int opY = (opPlan.defend_threat_strength > 0 && opPlan.defend_x >= 0) ? opPlan.defend_y : opPlan.target_y;
+                    const int curDistOp = (opX >= 0) ? plotDistance(curX, curY, opX, opY) : 0;
+                    const bool curCityThreat = (curThreat > 0 && pCurPlot->isCity());
                     int rebAdded = 0;
+
+                    // 1. Friendly cities (offensive closer OR defensive/evacuation rebasing!)
+                    int cIter = 0;
                     for (const CvCity* pCity = kPlayer.firstCity(&cIter);
-                         pCity != NULL && rebAdded < 4;
+                         pCity != NULL && rebAdded < 5;
                          pCity = kPlayer.nextCity(&cIter)) {
                         if (pCity->plot() == pCurPlot) continue;
-                        const int newDistOp = plotDistance(pCity->getX(), pCity->getY(), opPlan.target_x, opPlan.target_y);
-                        if (newDistOp >= curDistOp) continue;
                         if (!pUnit->canRebaseAt(pCity->getX(), pCity->getY(), false)) continue;
-
+                        const int newDistOp = (opX >= 0) ? plotDistance(pCity->getX(), pCity->getY(), opX, opY) : 0;
+                        const float progress = static_cast<float>(curDistOp - newDistOp);
+                        const float val = (curCityThreat ? 2.5f : 0.4f) + progress * 0.45f;
                         Candidate c = MakeCandidate(static_cast<int>(ACT_AIR_REBASE),
                                                     pCity->GetID(), pCity->getX(), pCity->getY(),
-                                                    "AIR_REBASE_CLOSER",
-                                                    1.5f);
-                        c.feat[0] = static_cast<float>(curDistOp - newDistOp) * 0.5f;
-                        c.feat[2] = 1.5f;
+                                                    (progress > 0.0f) ? "AIR_REBASE_CLOSER" : "AIR_REBASE_RELOCATE",
+                                                    (progress > 0.0f || curCityThreat) ? 1.5f : 0.1f);
+                        c.feat[0] = val;
+                        c.feat[2] = (progress > 0.0f || curCityThreat) ? 1.5f : 0.2f;
                         c.feat[3] = hpFrac;
+                        c.feat[6] = progress * 0.2f;
+                        cands.push_back(c);
+                        ++rebAdded;
+                    }
+
+                    // 2. Friendly Aircraft Carriers / Missile Cruisers / Nuclear Submarines (#23)!
+                    int uCarIter = 0;
+                    for (const CvUnit* pCar = kPlayer.firstUnit(&uCarIter);
+                         pCar != NULL && rebAdded < 8;
+                         pCar = kPlayer.nextUnit(&uCarIter)) {
+                        if (!UnitsDetail::IsUnitUsable(pCar) || pCar->plot() == pCurPlot) continue;
+                        if (pCar->cargoSpace() <= 0) continue;
+                        if (!pUnit->canRebaseAt(pCar->getX(), pCar->getY(), false)) continue;
+                        const int newDistOp = (opX >= 0) ? plotDistance(pCar->getX(), pCar->getY(), opX, opY) : 0;
+                        const float progress = static_cast<float>(curDistOp - newDistOp);
+                        Candidate c = MakeCandidate(static_cast<int>(ACT_AIR_REBASE),
+                                                    pCar->GetID(), pCar->getX(), pCar->getY(),
+                                                    "AIR_REBASE_CARRIER",
+                                                    (progress > 0.0f) ? 1.8f : 0.3f);
+                        c.feat[0] = 0.8f + progress * 0.45f;
+                        c.feat[2] = 1.2f;
+                        c.feat[3] = hpFrac;
+                        c.feat[6] = progress * 0.2f;
+                        c.feat[10] = 1.0f; // carrier rebase
                         cands.push_back(c);
                         ++rebAdded;
                     }
@@ -3164,6 +3433,80 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                                                 "AIR_PATROL",
                                                 0.4f);
                     c.feat[0] = 1.2f; c.feat[3] = hpFrac;
+                    cands.push_back(c);
+                }
+            }
+
+            // ----------------------------------------------------------
+            // E2) Paradrop (Paratroopers & XCOM Squads, #24)
+            // ----------------------------------------------------------
+            if (!bAir && pUnit->canParadrop(pCurPlot, false)) {
+                const int dropRange = std::min(12, std::max(1, pUnit->getDropRange()));
+                const int opX = (opPlan.target_x >= 0) ? opPlan.target_x : curX;
+                const int opY = (opPlan.target_y >= 0) ? opPlan.target_y : curY;
+                const int curOpD = plotDistance(curX, curY, opX, opY);
+                struct ScoredDrop {
+                    Candidate cand;
+                    float     sortKey;
+                };
+                std::vector<ScoredDrop> dropPool;
+                dropPool.reserve(16);
+
+                for (int dx = -dropRange; dx <= dropRange; ++dx) {
+                    for (int dy = -dropRange; dy <= dropRange; ++dy) {
+                        CvPlot* pDrop = plotXYWithRangeCheck(curX, curY, dx, dy, dropRange);
+                        if (pDrop == NULL || pDrop == pCurPlot || !pDrop->isRevealed(eTeam)) continue;
+                        if (pDrop->isWater() || pDrop->isCity()) continue;
+                        if (!pUnit->canParadropAt(pCurPlot, pDrop->getX(), pDrop->getY(), false)) continue;
+
+                        const int dOp = plotDistance(pDrop->getX(), pDrop->getY(), opX, opY);
+                        const float prog = static_cast<float>(curOpD - dOp);
+                        const int dropThreat = UnitsDetail::EstimateVisibleThreatAt(pDrop, ePlayer, eTeam, 2);
+                        const float val = 2.0f + prog * 0.8f - static_cast<float>(dropThreat) * 0.04f;
+                        Candidate c = MakeCandidate(static_cast<int>(ACT_PARADROP),
+                                                    uid, pDrop->getX(), pDrop->getY(),
+                                                    "UNIT_PARADROP",
+                                                    (prog >= 3.0f) ? 2.5f : 0.4f);
+                        c.feat[0] = val;
+                        c.feat[1] = static_cast<float>(dropThreat) * 0.04f;
+                        c.feat[2] = (prog >= 3.0f) ? 2.0f : 0.4f;
+                        c.feat[3] = hpFrac;
+                        c.feat[6] = prog * 0.25f;
+                        ScoredDrop sd;
+                        sd.cand = c;
+                        sd.sortKey = val;
+                        dropPool.push_back(sd);
+                    }
+                }
+                std::sort(dropPool.begin(), dropPool.end(),
+                          [](const ScoredDrop& a, const ScoredDrop& b) { return a.sortKey > b.sortKey; });
+                for (size_t i = 0; i < dropPool.size() && i < 4; ++i) {
+                    cands.push_back(dropPool[i].cand);
+                }
+            }
+
+            // ----------------------------------------------------------
+            // E3) Adjacent Friendly Unit Swap (MISSION_SWAP_UNITS, #7)
+            // ----------------------------------------------------------
+            if (!bAir && !pUnit->IsImmobile() && pUnit->IsCombatUnit()) {
+                for (int d = 0; d < static_cast<int>(NUM_DIRECTION_TYPES); ++d) {
+                    CvPlot* pAdj = plotDirection(curX, curY, static_cast<DirectionTypes>(d));
+                    if (pAdj == NULL || !pAdj->isRevealed(eTeam)) continue;
+                    if (!pUnit->CanSwapWithUnitHere(*pAdj)) continue;
+                    const CvUnit* pMate = pAdj->getBestDefender(ePlayer);
+                    if (pMate == NULL || pMate == pUnit || !pMate->IsCombatUnit()) continue;
+                    const float mateHp = UnitsDetail::UnitHpFraction(pMate);
+                    const int adjThreat = UnitsDetail::EstimateVisibleThreatAt(pAdj, ePlayer, eTeam, 2);
+                    const bool swapOutHurt = (hpFrac < 0.55f && mateHp > hpFrac + 0.20f && curThreat > adjThreat);
+                    const float swapVal = swapOutHurt ? 3.2f : 0.6f;
+                    Candidate c = MakeCandidate(static_cast<int>(ACT_SWAP_UNIT),
+                                                pMate->GetID(), pAdj->getX(), pAdj->getY(),
+                                                "UNIT_SWAP",
+                                                swapOutHurt ? 2.5f : 0.1f);
+                    c.feat[0] = swapVal;
+                    c.feat[2] = swapOutHurt ? 2.2f : 0.2f;
+                    c.feat[3] = UnitsDetail::ClampF(1.0f - static_cast<float>(adjThreat) / 100.0f, 0.0f, 1.0f);
+                    c.feat[6] = mateHp - hpFrac;
                     cands.push_back(c);
                 }
             }
@@ -3284,15 +3627,24 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                     }
 
                     float val = goalProgress * 1.6f;
-                    if (bGoody) val += 8.0f;
-                    if (bRecon || bGoalIsExplore) {
-                        val += static_cast<float>(unrev) * 1.4f;
-                        if (pHex->isHills()) val += 0.5f;
+                    const bool bPostAttackRetreat = pUnit->isOutOfAttacks();
+                    if (bPostAttackRetreat) {
+                        // Wave 5 #40 Boat/Cavalry/Keshik hit-and-run: once unit has fired and still has moves,
+                        // strongly surface safe retreat hexes outside enemy threat & enemy city range in top-12!
+                        val = static_cast<float>(curThreat - hexThreat) * 0.09f +
+                              ((hexThreat == 0 && curThreat > 0) ? 3.5f : 0.0f) +
+                              static_cast<float>(defMod) * 0.02f;
+                    } else {
+                        if (bGoody) val += 8.0f;
+                        if (bRecon || bGoalIsExplore) {
+                            val += static_cast<float>(unrev) * 1.4f;
+                            if (pHex->isHills()) val += 0.5f;
+                        }
+                        if (bGoalIsWithdraw) {
+                            val += static_cast<float>(curThreat - hexThreat) * 0.05f;
+                        }
+                        val += static_cast<float>(defMod) * 0.015f;
                     }
-                    if (bGoalIsWithdraw) {
-                        val += static_cast<float>(curThreat - hexThreat) * 0.05f;
-                    }
-                    val += static_cast<float>(defMod) * 0.015f;
 
                     float riskPen = 0.0f;
                     if (bWillEmbark && hexThreat > 0) riskPen += 4.5f;
@@ -3330,6 +3682,7 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                     c.feat[9] = bGoody ? 1.0f : 0.0f;
                     c.feat[10] = bWillEmbark ? 1.0f : 0.0f;
                     c.feat[11] = static_cast<float>(hexThreat) / 100.0f;
+                    c.feat[12] = pUnit->isOutOfAttacks() ? 1.0f : 0.0f; // Wave 5 #40 hit-and-run post-attack state!
 
                     ScoredMove sm;
                     sm.cand = c;
@@ -3382,7 +3735,9 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                 c.feat[3] = 0.5f;
                 cands.push_back(c);
             }
-            if (bCanDefer && step == 0 && !bAir && !pUnit->IsImmobile()) {
+            // Wave 5 #40: Allow ACT_DEFER at ANY step >= 0 AND for air/carrier units (strictly once on pass == 0!)
+            // Enables Carrier sail-in (step 0) -> Carrier defer (step 1) -> Bombers strike -> Carrier sail-out (Pass 1)!
+            if (bCanDefer && !pUnit->IsImmobile()) {
                 Candidate c = MakeCandidate(static_cast<int>(ACT_DEFER),
                                             uid, curX, curY,
                                             "UNIT_DEFER",
@@ -3391,6 +3746,23 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                 c.feat[3] = 0.7f;
                 c.feat[5] = UnitsDetail::ClampF(static_cast<float>(passCount - 1 - idx) / 10.0f, 0.0f, 1.5f);
                 cands.push_back(c);
+            }
+            // Disband obsolete/excess unit when over supply cap or deeply bankrupt (#14)!
+            {
+                const bool overSupply = (kPlayer.GetNumUnitsToSupply() > kPlayer.GetNumUnitsSupplied());
+                const int goldNow = (kPlayer.GetTreasury() != NULL) ? kPlayer.GetTreasury()->GetGold() : 0;
+                const bool deepBankrupt = (kPlayer.calculateGoldRate() <= -10 && goldNow < 100);
+                if ((overSupply || deepBankrupt) && curThreat == 0 && pUnit->canScrap()) {
+                    Candidate c = MakeCandidate(static_cast<int>(ACT_DISBAND),
+                                                uid, curX, curY,
+                                                "UNIT_DISBAND",
+                                                overSupply ? 0.4f : 0.1f);
+                    c.feat[0] = overSupply ? 1.2f : 0.7f;
+                    c.feat[1] = 0.8f;
+                    c.feat[2] = overSupply ? 0.9f : 0.4f;
+                    c.feat[3] = 0.5f;
+                    cands.push_back(c);
+                }
             }
 
             // ----------------------------------------------------------
@@ -3417,12 +3789,11 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                 case ACT_AIR_STRIKE:
                     // Verified in CvUnitMission.cpp L459 & CvUnit.cpp L30374:
                     // DOMAIN_AIR strikes via MISSION_MOVE_TO with MOVEFLAG_ATTACK.
+                    // Wave 4 #28: Do NOT force terminalAction=true so Logistics Bombers/Fighters get their 2nd strike!
                     pUnit->PushMission(CvTypes::getMISSION_MOVE_TO(), chosen.x, chosen.y, CvUnit::MOVEFLAG_ATTACK);
-                    terminalAction = true;
                     break;
                 case ACT_AIR_SWEEP:
                     pUnit->PushMission(CvTypes::getMISSION_AIR_SWEEP(), chosen.x, chosen.y, 0);
-                    terminalAction = true;
                     break;
                 case ACT_MELEE_ATTACK:
                     pUnit->PushMission(CvTypes::getMISSION_MOVE_TO(), chosen.x, chosen.y, CvUnit::MOVEFLAG_ATTACK);
@@ -3434,7 +3805,8 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                     pUnit->PushMission(CvTypes::getMISSION_PLUNDER_TRADE_ROUTE());
                     break;
                 case ACT_MOVE:
-                    pUnit->PushMission(CvTypes::getMISSION_MOVE_TO(), chosen.x, chosen.y, 0);
+                    // Agent B #3 Fix: MOVEFLAG_VISIBLE_ONLY prevents blind fog-pathing or stale multi-turn orders!
+                    pUnit->PushMission(CvTypes::getMISSION_MOVE_TO(), chosen.x, chosen.y, CvUnit::MOVEFLAG_VISIBLE_ONLY);
                     break;
                 case ACT_AIR_REBASE:
                     pUnit->PushMission(CvTypes::getMISSION_REBASE(), chosen.x, chosen.y, 0);
@@ -3456,6 +3828,20 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                     deferredIds.push_back(uid);
                     unitDeferred = true;
                     break;
+                case ACT_NUKE:
+                    pUnit->PushMission(CvTypes::getMISSION_NUKE(), chosen.x, chosen.y, 0);
+                    terminalAction = true;
+                    break;
+                case ACT_PARADROP:
+                    pUnit->PushMission(CvTypes::getMISSION_PARADROP(), chosen.x, chosen.y, 0);
+                    break;
+                case ACT_SWAP_UNIT:
+                    pUnit->PushMission(CvTypes::getMISSION_SWAP_UNITS(), chosen.x, chosen.y, 0);
+                    break;
+                case ACT_DISBAND:
+                    pUnit->scrap(true);
+                    terminalAction = true;
+                    break;
                 case ACT_SKIP:
                 default:
                     pUnit->finishMoves();
@@ -3469,8 +3855,29 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                 break; // Keep moves intact and revisit in Pass 1 after teammates act!
             }
 
+            // Live mid-turn WorldEncodeCache refresh (#7): notify cache of moves & combat kills!
+            const CombatAction eDoneAct = static_cast<CombatAction>(chosen.id);
+            if (eDoneAct == ACT_MOVE || eDoneAct == ACT_PARADROP || eDoneAct == ACT_SWAP_UNIT || eDoneAct == ACT_AIR_REBASE) {
+                NotifyWorldUnitMoved(ePlayer);
+            } else if (eDoneAct == ACT_MELEE_ATTACK || eDoneAct == ACT_RANGE_ATTACK ||
+                       eDoneAct == ACT_AIR_STRIKE || eDoneAct == ACT_NUKE) {
+                NotifyWorldUnitMoved(ePlayer);
+                if (chosen.sub_id >= 0) {
+                    const CvPlot* pTargPlot = GC.getMap().plot(chosen.x, chosen.y);
+                    if (pTargPlot != NULL && pTargPlot->isVisible(eTeam) && !pTargPlot->isVisibleEnemyUnit(ePlayer)) {
+                        NotifyWorldEntityDead(ePlayer, chosen.sub_id);
+                    }
+                }
+            } else if (eDoneAct == ACT_DISBAND) {
+                NotifyWorldEntityDead(ePlayer, uid);
+            }
+
             // Re-fetch unit safely (it may have died in melee/air combat!)
             pUnit = kPlayer.getUnit(uid);
+            if (pUnit == NULL || pUnit->IsDead() || pUnit->isDelayedDeath()) {
+                NotifyWorldEntityDead(ePlayer, uid);
+                break;
+            }
             if (!UnitsDetail::IsUnitMovable(pUnit)) {
                 break;
             }
@@ -3519,6 +3926,9 @@ inline MilitaryOpPlan RunAllUnits(CvPlayer& kPlayer,
     RunSettlersAndWorkers(kPlayer, brain, audit);
     RunGreatPeople(kPlayer, opPlan, brain, audit);
     RunCombatAndReconUnits(kPlayer, opPlan, brain, audit);
+    // Post-movement promotion & upgrade pass (#15): units that stepped inside friendly borders
+    // or earned combat XP during the turn can immediately promote & upgrade on timing pushes!
+    RunPromotionsAndUpgrades(kPlayer, brain, audit);
     return opPlan;
 }
 

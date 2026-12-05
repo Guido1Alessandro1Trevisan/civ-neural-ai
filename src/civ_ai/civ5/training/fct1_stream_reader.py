@@ -1095,12 +1095,18 @@ def cpp_fct1_to_rl_trajectory(
     stream = read_cpp_fct1_stream(path, allow_truncated=allow_truncated)
 
     # Filter valid decisions and group by seat in chronological order
+    # Blocker #2 Fix: Strictly reject any RL episode containing a non-neural fallback (origin_code != 1)!
     by_seat: Dict[int, List[Tuple[CppDecisionFrame, CppWorldFrame]]] = {}
     for dec in stream.decisions:
         if seat is not None and dec.seat != int(seat):
             continue
         if (not include_teacher) and dec.is_teacher:
             continue
+        if (not include_teacher) and int(dec.origin_code) != 1:
+            raise ValueError(
+                f"Rejected RL episode containing non-neural fallback decision "
+                f"(origin_code={dec.origin_code}, seat={dec.seat}, turn={dec.turn}, sub={dec.sub_id})"
+            )
         if dec.num_cands <= 0 or dec.chosen_idx < 0 or dec.chosen_idx >= dec.num_cands:
             continue
         w = stream.get_world(dec.seat, dec.world_epoch_id)
@@ -1202,9 +1208,8 @@ def cpp_fct1_to_rl_trajectory(
 
     for seat_ord, (s_id, start, end) in enumerate(seat_slices):
         tid = int(traj_id_offset) + seat_ord
-        prev_mem_vec = np.zeros((D_MEM,), dtype=np.float32)
-        last_epoch_seen: Optional[int] = None
         prev_turn_seen: Optional[int] = None
+        prev_turn_first_idx: Optional[int] = None
         prev_pot: Optional[float] = None
         cum_shape = 0.0
 
@@ -1216,14 +1221,12 @@ def cpp_fct1_to_rl_trajectory(
             world_hex_qr[idx] = w.hex_qr
             world_rel[idx] = w.rel_id
 
-            # Preserve causal `mem_prev` across epochs (since C++ records post-encode `cache.mem`)
-            if last_epoch_seen is None or w.world_epoch_id != last_epoch_seen:
-                mem_prev[idx] = prev_mem_vec
-                if w.has_mem_plan and w.mem is not None:
-                    prev_mem_vec = w.mem
-                last_epoch_seen = w.world_epoch_id
+            # Bug #3 Fix: C++ now records exact pre-GRU `cache.mem_prev_used` in `w.mem`,
+            # giving 100% bit-exact C++<->Python mem_prev parity even across 0-decision turns!
+            if w.has_mem_plan and w.mem is not None:
+                mem_prev[idx] = w.mem
             else:
-                mem_prev[idx] = mem_prev[idx - 1]
+                mem_prev[idx] = 0.0
 
             act_feat[idx] = dec.act_feat
             act_qr[idx] = dec.act_qr
@@ -1233,7 +1236,10 @@ def cpp_fct1_to_rl_trajectory(
 
             k = dec.num_cands
             cand_feat[idx, :k] = dec.cand_feat
-            cand_verb[idx, :k] = dec.cand_verb.astype(np.int64) % N_VERBS
+            verbs_i = dec.cand_verb.astype(np.int64)
+            if np.any((verbs_i < 0) | (verbs_i >= N_VERBS)):
+                raise ValueError(f"Out-of-range cand_verb in FCT1 stream: min={verbs_i.min()} max={verbs_i.max()} N_VERBS={N_VERBS}")
+            cand_verb[idx, :k] = verbs_i
             cand_ptr[idx, :k] = dec.cand_ptr.astype(np.int64)
             cand_rel_qr[idx, :k] = dec.cand_rel_qr
             cand_mask[idx, :k] = True
@@ -1244,16 +1250,19 @@ def cpp_fct1_to_rl_trajectory(
             traj_ids[idx] = tid
             seats_arr[idx] = int(s_id)
 
-            # Turn-boundary potential shaping delta (capped strictly at SHAPING_CUMULATIVE_CAP = 0.50)
+            # Bug #5 Fix: Turn-boundary PBRS shaping delta attributed to `prev_turn_first_idx`
+            # (the turn whose actions caused the transition prev_pot -> cur_pot, not +1 turn late!)
             if prev_turn_seen is None or dec.turn != prev_turn_seen:
                 cur_pot = _estimate_empire_vts_proxy(w.feat[WORLD_SLOT_EMP])
-                if prev_pot is not None:
-                    raw_delta = float(cur_pot - prev_pot)
+                if prev_pot is not None and prev_turn_first_idx is not None:
+                    dt = max(1, int(dec.turn) - int(prev_turn_seen))
+                    raw_delta = float((0.97 ** dt) * cur_pot - prev_pot)
                     clipped_cum = float(np.clip(cum_shape + raw_delta, -SHAPING_CUMULATIVE_CAP, SHAPING_CUMULATIVE_CAP))
-                    rewards_shape[idx] = clipped_cum - cum_shape
+                    rewards_shape[prev_turn_first_idx] = clipped_cum - cum_shape
                     cum_shape = clipped_cum
                 prev_pot = cur_pot
                 prev_turn_seen = dec.turn
+                prev_turn_first_idx = idx
 
         # Attach strict genuine-ending terminal rewards inside HL-Gauss [-1.25, +1.25] vs Pardo-2018 bootstrapping:
         #   - Official Non-Time Victory (Space/Dom/Cult/Diplo): +1.25, truncated=False

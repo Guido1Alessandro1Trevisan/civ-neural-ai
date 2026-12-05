@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""60-second GCP Spot Watchdog for Full-Control RL Actor Fleet (14 Spot workers, ~1,568 vCPUs).
+
+Monitors all configured Spot CPU workers:
+  1. Checks learner `/status` — exits cleanly as soon as learner reports `done=True` or stops.
+  2. Restarts any GCP-preempted (`TERMINATED`) Spot worker automatically via `gcloud compute instances start`.
+  3. Verifies every `RUNNING` worker has an active `run_fc_rl_production.py --mode actor` process;
+     if missing (fresh boot / crash / preemption restart), syncs the latest binary & script and relaunches actors!
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+SSH_KEY = str(Path.home() / ".ssh" / "civ5_gcp_ed25519")
+SSH_OPTS = [
+    "-i", SSH_KEY,
+    "-o", "StrictHostKeyChecking=no",
+    "-o", "ConnectTimeout=10",
+    "-o", "BatchMode=yes",
+]
+
+# Full 14-worker Spot Fleet (~1,568 vCPUs, ~1,440 parallel games)
+DEFAULT_FLEET: List[Tuple[str, str, int, int]] = [
+    # (vm_name, zone, vcpus, actor_workers)
+    ("civ5-rl-train-1", "us-central1-a", 128, 120),
+    ("civ5-rl-exp3",    "us-central1-b",  96,  88),
+    ("civ5-rl-big-c1",  "us-central1-c",  96,  88),
+    ("civ5-rl-exp2",    "us-east1-b",    128, 120),
+    ("civ5-rl-big-e1",  "us-east1-c",     96,  88),
+    ("civ5-rl-exp4",    "us-east4-a",    128, 120),
+    ("civ5-rl-big-e4",  "us-east4-b",     96,  88),
+    ("civ5-rl-big-w4",  "us-west4-a",    128, 120),
+    ("civ5-rl-big-s1",  "us-south1-a",   128, 120),
+    ("civ5-rl-big-e5",  "us-east5-a",    128, 120),
+    ("civ5-rl-big-w2",  "us-west2-a",    128, 120),
+    ("civ5-rl-big-w4n", "us-west4-b",     96,  88),
+    ("civ5-rl-big-s1n", "us-south1-b",    96,  88),
+    ("civ5-rl-big-e5n", "us-east5-b",     96,  88),
+]
+
+
+def _log(msg: str) -> None:
+    ts = time.strftime("%H:%M:%S", time.gmtime())
+    print(f"[{ts}] [spot-watchdog] {msg}", flush=True)
+
+
+def check_learner(learner_url: str) -> Tuple[bool, Dict[str, Any]]:
+    try:
+        with urllib.request.urlopen(f"{learner_url}/status", timeout=8.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return (not bool(data.get("done", False))), data
+    except Exception as exc:
+        return False, {"error": str(exc)}
+
+
+def list_instances(project: str) -> Dict[str, Dict[str, str]]:
+    cmd = [
+        "gcloud", "compute", "instances", "list",
+        f"--project={project}",
+        "--format=json(name,zone,status,networkInterfaces[0].networkIP)",
+    ]
+    out = subprocess.check_output(cmd, text=True, timeout=30)
+    rows = json.loads(out)
+    res: Dict[str, Dict[str, str]] = {}
+    for r in rows:
+        name = r.get("name", "")
+        zone = str(r.get("zone", "")).split("/")[-1]
+        status = r.get("status", "")
+        nics = r.get("networkInterfaces") or []
+        ip = nics[0].get("networkIP", "") if nics else ""
+        res[name] = {"zone": zone, "status": status, "ip": ip}
+    return res
+
+
+def start_instance(project: str, name: str, zone: str) -> bool:
+    try:
+        p = subprocess.run(
+            ["gcloud", "compute", "instances", "start", name, f"--zone={zone}", f"--project={project}", "--quiet"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=90,
+        )
+        if p.returncode != 0:
+            _log(f"start {name} ({zone}) failed: {p.stderr.strip()[:160]}")
+            return False
+        _log(f"restarted preempted Spot VM {name} ({zone})")
+        return True
+    except Exception as exc:
+        _log(f"start {name} exception: {exc}")
+        return False
+
+
+def ensure_actor_running(
+    name: str,
+    ip: str,
+    workers: int,
+    learner_url: str,
+    binary_remote: str,
+    script_local: str,
+    binary_source_host: str,
+) -> bool:
+    if not ip:
+        return False
+    check_cmd = [
+        "ssh", *SSH_OPTS, f"guido@{ip}",
+        "pgrep -f 'run_fc_rl_production.py --mode actor' >/dev/null 2>&1 && echo ALIVE || echo DEAD",
+    ]
+    try:
+        p = subprocess.run(check_cmd, capture_output=True, text=True, timeout=15)
+        if p.returncode == 0 and "ALIVE" in p.stdout:
+            return True
+    except Exception:
+        return False
+
+    # Not running -> ensure binary & script exist, then launch cleanly!
+    _log(f"launching {workers} actors on {name} ({ip})...")
+    try:
+        # Copy latest runner script
+        subprocess.run(
+            ["scp", *SSH_OPTS, script_local, f"guido@{ip}:/home/guido/civ5-work/run_fc_rl_production.py"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20, check=False,
+        )
+        # Ensure binary exists on target (pull from controller/train-1 if missing or stale)
+        launch_sh = (
+            f"set -e; "
+            f"mkdir -p /home/guido/civ5-work/bin /dev/shm/fc_rl_actor; "
+            f"if [ ! -x {binary_remote} ]; then "
+            f"  scp -i ~/.ssh/civ5_gcp_ed25519 -o StrictHostKeyChecking=no "
+            f"    guido@{binary_source_host}:{binary_remote} {binary_remote}.tmp && "
+            f"    mv -f {binary_remote}.tmp {binary_remote} && chmod +x {binary_remote}; "
+            f"fi; "
+            f"pkill -f 'run_fc_rl_production.py --mode actor' || true; "
+            f"pkill -9 -f 'civ5-headless' || true; "
+            f"rm -rf /dev/shm/fc_rl_actor/*; "
+            f"LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libmimalloc.so.2 "
+            f"nohup python3 -u /home/guido/civ5-work/run_fc_rl_production.py "
+            f"  --mode actor --learner-url {learner_url} --workers {workers} "
+            f"  --binary {binary_remote} --db-path /home/guido/civ5-work/data/equal.db "
+            f"  --lua-root /home/guido/civ5-work/data/lua --shm-dir /dev/shm/fc_rl_actor "
+            f"  > /home/guido/civ5-work/actor.log 2>&1 < /dev/null &"
+        )
+        r = subprocess.run(["ssh", *SSH_OPTS, f"guido@{ip}", launch_sh], capture_output=True, text=True, timeout=45)
+        if r.returncode == 0:
+            _log(f"started {workers} actors on {name} ({ip})")
+            return True
+        _log(f"launch failed on {name} ({ip}): {r.stderr.strip()[:180]}")
+        return False
+    except Exception as exc:
+        _log(f"launch exception on {name}: {exc}")
+        return False
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="60-second GCP Spot Watchdog for FC RL Fleet")
+    ap.add_argument("--project", default="reinforcenow")
+    ap.add_argument("--learner-url", default="http://10.128.0.6:8765")
+    ap.add_argument("--binary", default="/home/guido/civ5-work/bin/civ5-headless-fc-pure-v15-avx2")
+    ap.add_argument("--script", default="/home/guido/civ/scripts/run_fc_rl_production.py")
+    ap.add_argument("--binary-source-host", default="10.128.0.2")
+    ap.add_argument("--interval", type=int, default=60)
+    ap.add_argument("--max-dead-checks", type=int, default=3)
+    args = ap.parse_args()
+
+    dead_streak = 0
+    total_restarts = 0
+    _log(f"watching {len(DEFAULT_FLEET)} Spot workers for learner {args.learner_url} (interval={args.interval}s)")
+
+    while True:
+        alive, st = check_learner(args.learner_url)
+        if not alive:
+            dead_streak += 1
+            _log(f"learner unreachable/done ({dead_streak}/{args.max_dead_checks}): {st.get('error', 'done')}")
+            if dead_streak >= args.max_dead_checks:
+                _log("learner finished; exiting watchdog cleanly.")
+                return 0
+            time.sleep(min(20, args.interval))
+            continue
+        dead_streak = 0
+
+        try:
+            vms = list_instances(args.project)
+        except Exception as exc:
+            _log(f"gcloud list error: {exc}")
+            time.sleep(args.interval)
+            continue
+
+        active_vms = 0
+        active_vcpus = 0
+        active_games = 0
+        for name, zone, vcpus, workers in DEFAULT_FLEET:
+            info = vms.get(name)
+            if info is None:
+                continue  # VM not created yet
+            status = info["status"]
+            if status == "TERMINATED":
+                if start_instance(args.project, name, zone):
+                    total_restarts += 1
+            elif status == "RUNNING":
+                if ensure_actor_running(
+                    name, info["ip"], workers, args.learner_url,
+                    args.binary, args.script, args.binary_source_host,
+                ):
+                    active_vms += 1
+                    active_vcpus += vcpus
+                    active_games += workers
+
+        _log(
+            f"active={active_vms}/{len(DEFAULT_FLEET)} vcpus={active_vcpus} games={active_games} "
+            f"restarts={total_restarts} upd={st.get('upd', '?')} ep_rx={st.get('episodes_received', '?')} "
+            f"raw_q={st.get('raw_q', '?')} dec_q={st.get('dec_q', '?')} rung={st.get('current_rung', '?')}"
+        )
+        time.sleep(args.interval)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

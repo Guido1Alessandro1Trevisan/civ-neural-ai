@@ -114,7 +114,31 @@ inline uint32_t& WorldEpochCounterForSeat(PlayerTypes ePlayer) {
     return (idx >= 0 && idx < MAX_SEATS) ? s_epochs[idx] : s_dummy;
 }
 
+inline void RefreshWorldSnapshotAndEncode(CvPlayer& kPlayer, bool isNewTurn, bool forceExtract);
+
+inline void OnWorldUnitMovedBridge(int seat) {
+    CivFCNet::WorldEncodeCache& cache = CivFCNet::FullControlNetRuntime::Instance().SeatCache(seat);
+    cache.OnUnitMoved(false);
+    // Re-extract full 64-token FoW snapshot immediately when move threshold flips dirty_flag
+    // (never let ScoreForFullControl fall back to a 3-token empty snapshot!).
+    if (cache.IsDirty() && seat >= 0 && seat < MAX_MAJOR_CIVS) {
+        CvPlayer& kP = GET_PLAYER(static_cast<PlayerTypes>(seat));
+        if (kP.isAlive()) {
+            RefreshWorldSnapshotAndEncode(kP, false, false);
+        }
+    }
+}
+
+inline void OnWorldEntityDeadBridge(int seat, int entityId) {
+    CivFCNet::FullControlNetRuntime::Instance().SeatCache(seat).MarkEntityDead(entityId);
+}
+
 inline void RefreshWorldSnapshotAndEncode(CvPlayer& kPlayer, bool isNewTurn, bool forceExtract) {
+    static bool s_cacheHooksWired = false;
+    if (!s_cacheHooksWired) {
+        RegisterWorldCacheHooks(&OnWorldUnitMovedBridge, &OnWorldEntityDeadBridge);
+        s_cacheHooksWired = true;
+    }
     CivFCNet::FullControlNetRuntime& rt = CivFCNet::FullControlNetRuntime::Instance();
     rt.EnsureLoadedAndRegisteredFromEnv();
     rt.EnsureFCT1CallbackFromEnv();
@@ -352,6 +376,16 @@ inline void RunFullControlTurnPost(CvPlayer& kPlayer) {
     RunPoliciesAndReligion(kPlayer, brain, audit);
     RunTradeRoutes(kPlayer, brain, audit);
     RunVictoryAndMisc(kPlayer, brain, audit);
+}
+
+inline void RunFullControlConquerCity(CvPlayer& kPlayer, CvCity* pCity, bool bGift, bool bAllowSphereRemoval) {
+    const PlayerTypes ePlayer = kPlayer.GetID();
+    if (!IsFullControlSeat(ePlayer) || !kPlayer.isAlive() || !kPlayer.isMajorCiv() || pCity == NULL) return;
+    OwnershipAudit& audit = OwnershipAudit::Instance();
+    audit.SetCurrentTurn(GC.getGame().getGameTurn());
+    RefreshWorldSnapshotAndEncode(kPlayer, false, true);
+    IPlayerBrain& brain = GetActiveBrain();
+    HandleConqueredCity(kPlayer, pCity, bGift, bAllowSphereRemoval, brain, audit);
 }
 
 inline bool EvaluateIncomingDealFC(CvPlayer& kPlayer, PlayerTypes eFromPlayer, CvDeal* pDeal) {

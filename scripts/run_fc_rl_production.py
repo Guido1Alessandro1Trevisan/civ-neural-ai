@@ -138,24 +138,56 @@ def _mp_decode_episode(
     if n_steps < 4:
         return None
 
+    # Blocker #4 Fix: Preserve 100% of rare high-leverage micro decisions (Found City, Settler moves/retreats,
+    # Worker builds, ALL Combat/Air/Nuke/Pillage attacks, City Captures, Goody Huts, Low-HP retreats)!
+    sub_arr = np.asarray(traj["sub_id"], dtype=np.int64)
+    act_idx_arr = np.asarray(traj["action_idx"], dtype=np.int64)
+    step_range = np.arange(n_steps, dtype=np.int64)
+    chosen_verb = np.asarray(traj["cand_verb"], dtype=np.int64)[step_range, act_idx_arr]
+    chosen_feat = np.asarray(traj["cand_feat"], dtype=np.float32)[step_range, act_idx_arr]
+    is_hl_settler_worker = (sub_arr == 9) & np.isin(chosen_verb, (36, 37, 38))
+    is_hl_combat = (sub_arr == 11) & (
+        np.isin(chosen_verb, (44, 45, 46, 47))
+        | (chosen_feat[:, 9] > 0.5)
+        | (chosen_feat[:, 10] > 0.5)
+        | (chosen_feat[:, 3] < 0.40)
+    )
     must_keep = (
         np.asarray(traj["dones"], dtype=bool)
         | np.asarray(traj["truncated"], dtype=bool)
         | (np.abs(np.asarray(traj["rewards_win"], dtype=np.float32)) > 1e-6)
         | (np.abs(np.asarray(traj["rewards_shape"], dtype=np.float32)) > 1e-6)
+        | is_hl_settler_worker
+        | is_hl_combat
     )
+    # Bug #2 Fix: Run subsample_trajectory_micro PER seat trajectory (`traj_id`), so 6-seat
+    # self-play gives EVERY seat its own full 256 routine-micro budget (not 42/seat!).
     rng = np.random.default_rng(int(seed_int))
-    sub = subsample_trajectory_micro(
-        traj["domain_id"],
-        is_high_leverage=must_keep,
-        routine_keep_prob=0.12,
-        max_routine_micro=256,
-        rng=rng,
-    )
-    keep = sub["keep_indices"]
+    traj_ids_arr = np.asarray(traj["traj_ids"], dtype=np.int64)
+    uniq_tids = np.unique(traj_ids_arr)
+    keep_parts: List[np.ndarray] = []
+    eff_counts_total = np.zeros((14,), dtype=np.float32)
+    for tid in uniq_tids:
+        t_indices = np.flatnonzero(traj_ids_arr == tid)
+        if t_indices.size == 0:
+            continue
+        sub = subsample_trajectory_micro(
+            traj["domain_id"][t_indices],
+            is_high_leverage=must_keep[t_indices],
+            routine_keep_prob=0.15,
+            max_routine_micro=256,
+            rng=rng,
+        )
+        keep_parts.append(t_indices[sub["keep_indices"]])
+        ec = np.asarray(sub["effective_domain_counts"], dtype=np.float32)
+        eff_counts_total[: min(len(ec), 14)] += ec[: min(len(ec), 14)]
+    if not keep_parts:
+        return None
+    keep = np.sort(np.concatenate(keep_parts, axis=0))
     compact: Dict[str, Any] = {
         "map_w": int(traj["map_w"]),
-        "effective_domain_counts": np.ascontiguousarray(sub["effective_domain_counts"]),
+        "effective_domain_counts": np.ascontiguousarray(eff_counts_total),
+        "ep_policy_version": int(meta.get("policy_version", 0)),
     }
     for k, v in traj.items():
         if k == "map_w":
@@ -423,6 +455,8 @@ class ProductionActorFleet:
                 "--seed", str(int(spec.get("seed", 1))),
                 "--summary", str(summary_path),
             ]
+            if spec.get("era"):
+                cmd.extend(["--era", str(spec["era"])])
             if spec.get("load_save"):
                 cmd.extend(["--load-save", str(spec["load_save"]), "--reseed"])
 
@@ -480,6 +514,8 @@ class ProductionActorFleet:
                 "map": str(spec.get("map", "Pangaea.lua")),
                 "seed": int(spec.get("seed", 1)),
                 "turns": int(spec.get("turns", 220)),
+                "era": str(spec.get("era", "")),
+                "temp": float(spec.get("temp", 1.0)),
                 "is_full_game": bool(spec.get("is_full_game", False)),
                 "elapsed_s": round(elapsed, 2),
                 "stats": stats,
@@ -513,7 +549,10 @@ class ProductionActorFleet:
     def run_forever(self) -> None:
         self.shm_dir.mkdir(parents=True, exist_ok=True)
         _log("actor", f"starting workers={self.workers} -> {self.learner_url} bin={self.binary}")
-        spec_q: queue.Queue[Dict[str, Any]] = queue.Queue(maxsize=self.workers * 2)
+        # Bug #4 Fix: Just-in-time spec fetching (NO 2*workers stale prefetch queue -> zero 404 churn!).
+        q_cap = max(4, min(16, self.workers // 4))
+        q_low = max(2, min(8, self.workers // 8))
+        spec_q: queue.Queue[Dict[str, Any]] = queue.Queue(maxsize=q_cap)
 
         def _worker_loop() -> None:
             while not self._stop.is_set():
@@ -529,8 +568,8 @@ class ProductionActorFleet:
 
         try:
             while not self._stop.is_set():
-                if spec_q.qsize() < self.workers:
-                    want = min(64, max(8, self.workers - spec_q.qsize()))
+                if spec_q.qsize() < q_low:
+                    want = min(16, max(4, q_cap - spec_q.qsize()))
                     code, specs = self._fetch_specs(want)
                     if code == 410:
                         _log("actor", "learner signaled 410 Gone; exiting cleanly.")
@@ -597,7 +636,9 @@ def run_production_learner(args: argparse.Namespace) -> int:
     }
     bc_state = None
     cvfc_loaded_model = None
-    if args.init_ckpt and Path(args.init_ckpt).is_file():
+    if args.init_ckpt:
+        if not Path(args.init_ckpt).is_file():
+            raise FileNotFoundError(f"--init-ckpt specified but file does not exist: {args.init_ckpt}")
         if str(args.init_ckpt).endswith(".cvfc"):
             cvfc_loaded_model = load_cvfc_binary(args.init_ckpt, device="cpu")
             _log("learner", f"loaded CVFC init binary {args.init_ckpt} arch={type(cvfc_loaded_model).__name__}")
@@ -702,10 +743,10 @@ def run_production_learner(args: argparse.Namespace) -> int:
             shared_state["policy_id"] = pid
             shared_state["policy_version"] = new_pver
             shared_state["policy_sha256"] = sha
-        # Prune older policy files (keep latest 12)
+        # Bug #4 Fix: Keep latest 64 policy files so slow 360T workers NEVER hit HTTP 404!
         try:
             old_files = sorted(policy_dir.glob("fc_u*.cvfc"), key=lambda p: p.stat().st_mtime, reverse=True)
-            for old in old_files[12:]:
+            for old in old_files[64:]:
                 old.unlink(missing_ok=True)
         except Exception:
             pass
@@ -828,10 +869,18 @@ def run_production_learner(args: argparse.Namespace) -> int:
                     # Prune oldest half without stalling
                     for _old_k in list(spec_temp_by_mid.keys())[:4096]:
                         spec_temp_by_mid.pop(_old_k, None)
-                # Experiment #3: run a random/periodic share of ordinary games ALL THE WAY to
-                # genuine official completion (360T, Time=T330), including games where Seat 0 is behind!
-                is_full_game = ((mc % 100) < int(round(100.0 * float(args.genuine_ending_prob))))
-                ep_turns = int(args.full_turns) if is_full_game else int(args.turns)
+                # Optional late-era branching (Codex Council: ~12% Industrial/Modern/Atomic 120T starts
+                # alongside >=85% full Turn-0 360T games so Carriers/Bombers/Nukes/Ideologies/Spaceships get 5-10x RL reps!)
+                late_era = ""
+                late_pct = int(round(100.0 * float(getattr(args, "late_era_prob", 0.0))))
+                if late_pct > 0 and ((mc * 37) % 100) < late_pct:
+                    late_eras = ("ERA_INDUSTRIAL", "ERA_MODERN", "ERA_ATOMIC")
+                    late_era = late_eras[(mc // 3) % len(late_eras)]
+                    is_full_game = True
+                    ep_turns = 120
+                else:
+                    is_full_game = ((mc % 100) < int(round(100.0 * float(args.genuine_ending_prob))))
+                    ep_turns = int(args.full_turns) if is_full_game else int(args.turns)
                 specs.append(
                     {
                         "match_id": mid,
@@ -848,6 +897,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         "speed": "GAMESPEED_QUICK",
                         "players": 6,
                         "turns": ep_turns,
+                        "era": late_era,
                         "is_full_game": is_full_game,
                         "seed": seed,
                         "temp": spec_temp,
@@ -855,8 +905,9 @@ def run_production_learner(args: argparse.Namespace) -> int:
                 )
         return specs
 
-    raw_queue: queue.Queue[bytes] = queue.Queue(maxsize=256)
-    decoded_queue: queue.Queue[Tuple[Dict[str, Any], Dict[str, Any]]] = queue.Queue(maxsize=256)
+    # Blocker #3 Fix: 14-worker (1,568-vCPU) queue sizing + strict backpressure (no silent drop of acked episodes!)
+    raw_queue: queue.Queue[bytes] = queue.Queue(maxsize=1024)
+    decoded_queue: queue.Queue[Tuple[Dict[str, Any], Dict[str, Any]]] = queue.Queue(maxsize=1024)
     stop_event = threading.Event()
     gpu_updating = threading.Event()
 
@@ -927,7 +978,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
     def _decode_feeder() -> None:
         seed_ctr = int(time.time() * 1000) % (2**31)
         while not stop_event.is_set():
-            if decoded_queue.qsize() >= 224:
+            if decoded_queue.qsize() >= 896:
                 time.sleep(0.05)
                 continue
             if not in_flight_sem.acquire(timeout=0.2):
@@ -1060,12 +1111,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
                     return
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length) if length > 0 else b""
-            # Drop-oldest freshness ring: always prefer the freshest on-policy episode!
-            while raw_queue.full():
-                try:
-                    raw_queue.get_nowait()
-                except queue.Empty:
-                    break
+            # Blocker #3 Fix: True HTTP 503 backpressure when raw_queue is full (NEVER silently evict acked games!)
             try:
                 raw_queue.put_nowait(body)
                 with state_lock:
@@ -1086,8 +1132,9 @@ def run_production_learner(args: argparse.Namespace) -> int:
         f"trajs/upd={args.trajs_per_update} max_upd={args.max_updates} max_min={args.max_minutes}",
     )
 
-    def _collate_trajs(items: List[Dict[str, Any]]) -> Dict[str, Any]:
-        # Pad candidate dimension K to batch max K and offset traj_ids cleanly
+    def _collate_trajs(items: List[Dict[str, Any]], cur_policy_ver: int, actor_frozen: bool) -> Dict[str, Any]:
+        # Pad candidate dimension K to batch max K and offset traj_ids cleanly;
+        # Bug #4 Fix: Recompute exact true policy_lag right before step_update!
         k_max = max(int(t["cand_feat"].shape[1]) for t in items)
         tid_offset = 0
         padded: Dict[str, List[np.ndarray]] = {}
@@ -1098,17 +1145,21 @@ def run_production_learner(args: argparse.Namespace) -> int:
             if "effective_domain_counts" in t:
                 ec = np.asarray(t["effective_domain_counts"], dtype=np.float64)
                 eff_counts[: min(len(ec), 14)] += ec[: min(len(ec), 14)]
+            ep_pver = int(t.get("ep_policy_version", cur_policy_ver))
+            live_lag = 0 if actor_frozen else max(0, int(cur_policy_ver) - ep_pver)
             tids = np.asarray(t["traj_ids"], dtype=np.int64)
             n_t = int(tids.max()) + 1 if tids.size > 0 else 0
             k_cur = int(t["cand_feat"].shape[1])
             pad_k = k_max - k_cur
 
             for key, arr in t.items():
-                if key in ("map_w", "effective_domain_counts"):
+                if key in ("map_w", "effective_domain_counts", "ep_policy_version"):
                     continue
                 a = np.asarray(arr)
                 if key == "traj_ids":
                     a = a + tid_offset
+                elif key == "policy_lag":
+                    a = np.full_like(a, live_lag)
                 elif pad_k > 0 and key == "cand_feat":
                     a = np.pad(a, ((0, 0), (0, pad_k), (0, 0)), constant_values=0.0)
                 elif pad_k > 0 and key == "cand_verb":
@@ -1157,22 +1208,30 @@ def run_production_learner(args: argparse.Namespace) -> int:
             pending_traj_count += n_t
 
             if pending_traj_count >= int(args.trajs_per_update):
-                batch = _collate_trajs(pending_trajs)
-                pending_trajs = []
-                pending_traj_count = 0
-
                 with state_lock:
                     rw = list(shared_state["rung_wins"])
                     rr1 = list(shared_state["rung_rank1"])
                     r_idx = shared_state["rung_idx"]
+                    cur_pver_now = int(shared_state["policy_version"])
                     rung_wr = (sum(rr1) / len(rr1)) if rr1 else 0.0
+                batch = _collate_trajs(pending_trajs, cur_policy_ver=cur_pver_now, actor_frozen=learner.actor_frozen)
+                pending_trajs = []
+                pending_traj_count = 0
 
                 gpu_updating.set()
                 try:
                     metrics = learner.step_update(batch, rung_wr=rung_wr)
                 finally:
                     gpu_updating.clear()
-                if not learner.actor_frozen and int(metrics.get("n_valid_steps", 0)) >= 32000:
+                # Blocker #3 Fix: Block policy publish on hard_aborts or nonfinite KL!
+                hard_aborts = int(metrics.get("hard_aborts", 0))
+                kl_val = float(metrics.get("approx_kl", 0.0))
+                if (
+                    not learner.actor_frozen
+                    and hard_aborts == 0
+                    and np.isfinite(kl_val)
+                    and int(metrics.get("n_valid_steps", 0)) >= 32000
+                ):
                     publish_cvfc(learner.upd)
 
                 # Ladder Progression: promote ONLY on genuine official win rate >= 50% (never T240 cutoffs!)
@@ -1288,6 +1347,7 @@ def main() -> int:
     ap.add_argument("--turns", type=int, default=220)
     ap.add_argument("--full-turns", type=int, default=360)
     ap.add_argument("--genuine-ending-prob", type=float, default=0.50)
+    ap.add_argument("--late-era-prob", type=float, default=0.0)
     ap.add_argument("--disable-auto-promote", action="store_true")
     ap.add_argument("--max-updates", type=int, default=0)
     ap.add_argument("--max-minutes", type=float, default=110.0)

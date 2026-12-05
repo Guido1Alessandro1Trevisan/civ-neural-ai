@@ -1096,7 +1096,7 @@ class _CivFormerBase(nn.Module):
         bilin = torch.einsum("bd,bkd->bk", q_act, k_cand) / math.sqrt(float(D_HEAD))
 
         sub_idx = sub_id.to(dtype=torch.long).clamp(0, self.n_subsystems - 1)
-        scale = self.domain_temp_scale[sub_idx].to(dtype=mlp_logit.dtype).unsqueeze(-1)
+        scale = self.domain_temp_scale[sub_idx].clamp(min=0.10, max=4.0).to(dtype=mlp_logit.dtype).unsqueeze(-1)
         logits = (mlp_logit + bilin) * scale
 
         legal = cand_mask.to(dtype=torch.bool)
@@ -1113,7 +1113,15 @@ class _CivFormerBase(nn.Module):
         mem_next: torch.Tensor,
         grad_scale_factor: float = 1.0,
     ) -> Dict[str, torch.Tensor]:
-        """Compute training-only HL-Gauss critics + aux heads (backprop ENABLED into World Encoder)."""
+        """Compute training-only HL-Gauss critics + aux heads.
+
+        When grad_scale_factor == 0.0 (Stage A critic-only warmup), compute _world_summary under
+        torch.no_grad() so world_pma.grad stays None (preventing AdamW weight_decay from erasing world_pma!).
+        """
+        if float(grad_scale_factor) == 0.0:
+            with torch.no_grad():
+                ws = self._world_summary(H_world, world_mask)
+            return self.training_heads(H_world.detach(), ws.detach(), mem_next.detach(), grad_scale_factor=0.0)
         ws = self._world_summary(H_world, world_mask)
         return self.training_heads(H_world, ws, mem_next, grad_scale_factor=grad_scale_factor)
 

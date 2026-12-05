@@ -476,7 +476,10 @@ struct WorldEncodeCache {
     float       V_ca[MAX_ACTION_LAYERS][L_WORLD][MAX_D_MODEL];
 
     // Turn-level recurrent memory and differentiable [PLAN] posture
+    // Bug #3 Fix: mem_prev_used snapshots exact pre-GRU cache.mem used during EncodeWorld
+    // so .fct1 records the exact mem_prev input (100% C++<->Python parity even across 0-decision turns!).
     float       mem[MAX_D_MEM];
+    float       mem_prev_used[MAX_D_MEM];
     float       plan_probs[NUM_PLAN_CATS];
 
     // Baseline treasury/faith/happiness captured at world_epoch for live deltas in [ACT]
@@ -505,6 +508,7 @@ struct WorldEncodeCache {
         std::memset(K_ca, 0, sizeof(K_ca));
         std::memset(V_ca, 0, sizeof(V_ca));
         std::memset(mem, 0, sizeof(mem));
+        std::memset(mem_prev_used, 0, sizeof(mem_prev_used));
         for (int i = 0; i < NUM_PLAN_CATS; ++i) {
             plan_probs[i] = 1.0f / static_cast<float>(NUM_PLAN_CATS);
         }
@@ -524,8 +528,8 @@ struct WorldEncodeCache {
         return dirty_flag || !has_encoded;
     }
 
-    void OnTurnStart(int turn) {
-        last_turn          = turn;
+    void OnTurnStart(int /*turn*/) {
+        // Agent B #3 Fix: Do NOT overwrite last_turn here; EncodeWorld updates last_turn so mem_gru never skips!
         moves_since_encode = 0;
         MarkDirty(DIRTY_TURN_START);
     }
@@ -1236,6 +1240,9 @@ public:
             }
         }
         std::memcpy(h_emp_raw, sc.x_buf[SLOT_EMP], static_cast<size_t>(d) * sizeof(float));
+
+        // Bug #3 Fix: Snapshot exact pre-GRU mem_prev BEFORE EncodeWorld updates cache.mem!
+        std::memcpy(cache.mem_prev_used, cache.mem, sizeof(cache.mem));
 
         // [MEM] token at slot 1
         kernels::Gemv(m_ptrs.mem_to_tok_w, cache.mem, m_ptrs.mem_to_tok_b, sc.x_buf[SLOT_MEM], d, dm);
@@ -2614,6 +2621,7 @@ inline uint8_t InferCanonicalVerb(CivFC::Subsystem sub, const CivFC::Candidate& 
         return static_cast<uint8_t>(20 + ((cand.id >= 0) ? (cand.id % 4) : 0));
     case CivFC::SUB_POLICY_CIVICS:
         if (cand.sub_id == 0) return 24; // Branch opener
+        if (cand.sub_id == 2) return 27; // Ideology switch
         return static_cast<uint8_t>((cand.feat[7] > 0.5f) ? 26 : 25); // Ideology/Tenet vs Regular Policy
     case CivFC::SUB_RELIGION:
         return static_cast<uint8_t>(28 + ((cand.sub_id >= 0) ? (cand.sub_id % 4) : 0));
@@ -2628,14 +2636,17 @@ inline uint8_t InferCanonicalVerb(CivFC::Subsystem sub, const CivFC::Candidate& 
         switch (cand.id) {
         case 0:  return 44; // ACT_RANGE_ATTACK
         case 1:
-        case 2:  return 45; // ACT_AIR_STRIKE / ACT_AIR_SWEEP
+        case 2:
+        case 13: return 45; // ACT_AIR_STRIKE / ACT_AIR_SWEEP / ACT_NUKE
         case 3:  return 46; // ACT_MELEE_ATTACK
         case 4:
         case 5:  return 47; // ACT_PILLAGE / ACT_PLUNDER_TR
-        case 6:  return 60; // ACT_MOVE
+        case 6:
+        case 14:
+        case 15: return 60; // ACT_MOVE / ACT_PARADROP / ACT_SWAP_UNIT
         case 9:  return 61; // ACT_HEAL
         case 10: return 62; // ACT_FORTIFY
-        default: return 63; // ACT_SKIP / ACT_DEFER / ACT_AIR_REBASE / ACT_AIR_PATROL
+        default: return 63; // ACT_SKIP / ACT_DEFER / ACT_AIR_REBASE / ACT_AIR_PATROL / ACT_DISBAND
         }
     case CivFC::SUB_DIPLOMACY_PROACTIVE:
         return static_cast<uint8_t>(48 + ((cand.id >= 0) ? (cand.id % 4) : 0));
@@ -2935,7 +2946,7 @@ public:
             dec.cand_rel_qr[k][0] = act.cand_rel_qr[k][0];
             dec.cand_rel_qr[k][1] = act.cand_rel_qr[k][1];
         }
-        FCT1Recorder::Instance().RecordDecision(cache.snapshot, dec, cache.mem, cache.plan_probs);
+        FCT1Recorder::Instance().RecordDecision(cache.snapshot, dec, cache.mem_prev_used, cache.plan_probs);
     }
 
     static void RecordTeacherDecisionToFCT1(const WorldEncodeCache& cache,
@@ -2978,7 +2989,7 @@ public:
             dec.cand_rel_qr[k][0] = act.cand_rel_qr[k][0];
             dec.cand_rel_qr[k][1] = act.cand_rel_qr[k][1];
         }
-        FCT1Recorder::Instance().RecordDecision(cache.snapshot, dec, cache.mem, cache.plan_probs);
+        FCT1Recorder::Instance().RecordDecision(cache.snapshot, dec, cache.mem_prev_used, cache.plan_probs);
     }
 
 private:
@@ -3388,13 +3399,28 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         const float wcRatio = (diploVicEnabled && pActiveLeague != NULL) ? oppWCRatio[pid] : 0.0f;
         const bool isVicThreat = (ssParts >= 2 || (isUN && wcRatio >= 0.70f) || infFrac >= 0.60f);
 
+        // Strict human FoW (#41): coarse 7-tier human Military Advisor ratio (theirMil / myMil) — never leaks exact rival integer!
+        const float rawTheirOverMy = static_cast<float>(std::max(1, kOther.GetMilitaryMight())) / myMilF;
+        const float coarseMilTier =
+            (rawTheirOverMy < 0.40f) ? 0.30f :
+            (rawTheirOverMy < 0.67f) ? 0.55f :
+            (rawTheirOverMy < 0.85f) ? 0.78f :
+            (rawTheirOverMy < 1.18f) ? 1.00f :
+            (rawTheirOverMy < 1.50f) ? 1.35f :
+            (rawTheirOverMy < 2.50f) ? 1.90f : 3.00f;
+        const CvDiplomacyAI* pOtherDiplo = kOther.GetDiplomacyAI();
+        const float diploRelSign = (pOtherDiplo != NULL)
+                                       ? (pOtherDiplo->IsDoFAccepted(ePlayer) ? 1.0f
+                                          : (pOtherDiplo->IsDenouncedPlayer(ePlayer) ? -1.0f : 0.0f))
+                                       : 0.0f;
+
         float* f = out.feat[slot];
         f[0]  = 1.0f;
         f[1]  = atWar ? 1.0f : 0.0f;
         f[2]  = kTeam.IsAllowsOpenBordersToTeam(eOtherTeam) ? 1.0f : 0.0f;
         f[3]  = kOtherTeam.IsAllowsOpenBordersToTeam(eTeam) ? 1.0f : 0.0f;
         f[4]  = detail::ClampF(static_cast<float>(kOther.GetScore()) / myScoreF, 0.0f, 3.0f);
-        f[5]  = detail::ClampF(static_cast<float>(kOther.GetMilitaryMight()) / myMilF, 0.0f, 3.0f);
+        f[5]  = coarseMilTier;
         f[6]  = detail::ClampF(static_cast<float>(otherTechs) / static_cast<float>(std::max(1, numTechs)), 0.0f, 2.0f);
         f[7]  = detail::ClampF(static_cast<float>(kOther.getNumCities()) / static_cast<float>(std::max(1, numCities)), 0.0f, 3.0f);
         f[8]  = detail::ClampF(static_cast<float>(kOther.GetCurrentEra()) / 7.0f, 0.0f, 1.5f);
@@ -3406,7 +3432,7 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         f[13] = hasApollo ? 1.0f : 0.0f;
         f[14] = (infFrac >= 0.40f) ? infFrac : 0.0f;
         f[15] = (isUN && wcRatio >= 0.50f) ? wcRatio : 0.0f;
-        f[16] = 0.0f;
+        f[16] = diploRelSign; // +1 DoF, -1 Denounced, 0 Neutral (100% public diplo state)
         f[17] = wlUrgency;
         f[18] = isVicThreat ? 1.0f : 0.0f;
         f[19] = (oppOrigCaps[pid] > 1)
@@ -3500,6 +3526,28 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
             f[10] = wlUrgency;
             f[11] = 1.0f;
         }
+        // Active City-State Quest visibility (#14):
+        {
+            static const MinorCivQuestTypes kTokenQuests[9] = {
+                MINOR_CIV_QUEST_KILL_CAMP, MINOR_CIV_QUEST_CONNECT_RESOURCE, MINOR_CIV_QUEST_ROUTE,
+                MINOR_CIV_QUEST_CONSTRUCT_WONDER, MINOR_CIV_QUEST_GREAT_PERSON, MINOR_CIV_QUEST_TRADE_ROUTE,
+                MINOR_CIV_QUEST_SPREAD_RELIGION, MINOR_CIV_QUEST_GIVE_GOLD, MINOR_CIV_QUEST_INVEST
+            };
+            int qCnt = 0;
+            bool hasActionableQ = false;
+            for (int q = 0; q < 9; ++q) {
+                if (pMinorAI->IsActiveQuestForPlayer(ePlayer, kTokenQuests[q])) {
+                    ++qCnt;
+                    if (kTokenQuests[q] == MINOR_CIV_QUEST_KILL_CAMP ||
+                        kTokenQuests[q] == MINOR_CIV_QUEST_GIVE_GOLD ||
+                        kTokenQuests[q] == MINOR_CIV_QUEST_INVEST) {
+                        hasActionableQ = true;
+                    }
+                }
+            }
+            f[12] = detail::ClampF(static_cast<float>(qCnt) / 4.0f, 0.0f, 2.0f);
+            f[13] = hasActionableQ ? 1.0f : 0.0f;
+        }
     }
 
     // Slots 32..45: Own Units (top 14) + Slot 62 [OVF_OWN]
@@ -3562,6 +3610,11 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         f[13] = (pU->cityAttackModifier() > 0) ? 1.0f : 0.0f;
         f[14] = detail::ClampF(static_cast<float>(ownUnits[static_cast<size_t>(i)].dist_to_cap) / 30.0f, 0.0f, 2.0f);
         f[15] = pU->canMove() ? 1.0f : 0.0f;
+        // Key unit capabilities (#29): Range, March/AirRepair, Move-After-Attack (hit-and-run!), Carrier cargo!
+        f[16] = detail::ClampF(static_cast<float>(pU->GetRange()) / 4.0f, 0.0f, 5.0f);
+        f[17] = pU->isAlwaysHeal() ? 1.0f : 0.0f;
+        f[18] = pU->canMoveAfterAttacking() ? 1.0f : 0.0f;
+        f[19] = (pU->cargoSpace() > 0) ? 1.0f : 0.0f;
     }
 
     if (static_cast<int>(ownUnits.size()) > COUNT_OWN_UNIT) {
@@ -3702,10 +3755,20 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         for (int idx = 0; idx < nPlots; ++idx) {
             CvPlot* pPlot = kMap.plotByIndexUnchecked(idx);
             if (pPlot == NULL || !pPlot->isRevealed(eTeam)) continue; // STRICT FoW!
-            if (pPlot->isWater() || pPlot->isImpassable() || pPlot->isOwned()) continue;
+            if (pPlot->isWater() || pPlot->isImpassable(eTeam) || pPlot->isOwned() || pPlot->isCity()) continue;
             const int dCap = plotDistance(capX, capY, pPlot->getX(), pPlot->getY());
             if (dCap < 4 || dCap > 26) continue;
-            if (!kPlayer.canFoundCity(pPlot->getX(), pPlot->getY())) continue;
+            // Agent C #5 Fix: Strict revealed-only 3-tile city check (NEVER call remote canFoundCity() radar through fog!)
+            bool tooCloseRev = false;
+            for (int sx = -3; sx <= 3 && !tooCloseRev; ++sx) {
+                for (int sy = -3; sy <= 3 && !tooCloseRev; ++sy) {
+                    const CvPlot* pNbr = plotXYWithRangeCheck(pPlot->getX(), pPlot->getY(), sx, sy, 3);
+                    if (pNbr != NULL && pNbr->isRevealed(eTeam) && pNbr->isCity()) {
+                        tooCloseRev = true;
+                    }
+                }
+            }
+            if (tooCloseRev) continue;
 
             float food = 0.0f, prod = 0.0f;
             int lux = 0, strat = 0;

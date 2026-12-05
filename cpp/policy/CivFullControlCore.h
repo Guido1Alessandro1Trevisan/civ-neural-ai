@@ -158,6 +158,31 @@ enum EmpireFeatIndex {
     EF_SCORE_RANK_NORM  = 23  // 1.0f - rank / max(1, aliveMajors) (public scoreboard)
 };
 
+// Lightweight mid-turn WorldEncodeCache refresh hooks (wired by CivFullControlPlayer.h to FullControlNetRuntime).
+typedef void (*WorldEntityMovedFn)(int seat);
+typedef void (*WorldEntityDeadFn)(int seat, int entityId);
+
+inline WorldEntityMovedFn& RegisteredWorldMovedHook() {
+    static WorldEntityMovedFn s_fn = NULL;
+    return s_fn;
+}
+inline WorldEntityDeadFn& RegisteredWorldDeadHook() {
+    static WorldEntityDeadFn s_fn = NULL;
+    return s_fn;
+}
+inline void RegisterWorldCacheHooks(WorldEntityMovedFn movedFn, WorldEntityDeadFn deadFn) {
+    RegisteredWorldMovedHook() = movedFn;
+    RegisteredWorldDeadHook()  = deadFn;
+}
+inline void NotifyWorldUnitMoved(PlayerTypes ePlayer) {
+    WorldEntityMovedFn fn = RegisteredWorldMovedHook();
+    if (fn != NULL) fn(static_cast<int>(ePlayer));
+}
+inline void NotifyWorldEntityDead(PlayerTypes ePlayer, int entityId) {
+    WorldEntityDeadFn fn = RegisteredWorldDeadHook();
+    if (fn != NULL && entityId >= 0) fn(static_cast<int>(ePlayer), entityId);
+}
+
 // ============================================================================
 // Runtime Configuration
 // ============================================================================
@@ -1732,14 +1757,40 @@ public:
     virtual DecisionResult SelectCandidateDetailed(const DecisionContext& ctx,
                                                    const std::vector<Candidate>& cands) {
         DecisionResult res;
-        const int n = static_cast<int>(cands.size());
-        if (n <= 0) {
+        const int nRaw = static_cast<int>(cands.size());
+        if (nRaw <= 0) {
             return res;
         }
 
         if (m_recordAuditAndBC && ctx.seat >= 0) {
             OwnershipAudit::Instance().RecordDecisionOffered(
                 static_cast<PlayerTypes>(ctx.seat), ctx.sub, ctx.turn);
+        }
+
+        // Blocker #1 Fix: Strictly cap candidate set to MAX_SCORED_CANDS (64) BEFORE scoring,
+        // sampling, and .fct1 recording so sampling support == recorded .fct1 support 100% of the time!
+        static const int MAX_SCORED_CANDS = 64;
+        std::vector<int> origIdx;
+        std::vector<Candidate> cappedCands;
+        const Candidate* pScoreCands = &cands[0];
+        int n = nRaw;
+        if (nRaw > MAX_SCORED_CANDS) {
+            origIdx.resize(static_cast<size_t>(nRaw));
+            for (int i = 0; i < nRaw; ++i) origIdx[static_cast<size_t>(i)] = i;
+            std::stable_sort(origIdx.begin(), origIdx.end(), [&](int a, int b) {
+                const Candidate& ca = cands[static_cast<size_t>(a)];
+                const Candidate& cb = cands[static_cast<size_t>(b)];
+                const float sa = ca.prior_score + ca.feat[0] - 0.35f * ca.feat[1] + ca.feat[2];
+                const float sb = cb.prior_score + cb.feat[0] - 0.35f * cb.feat[1] + cb.feat[2];
+                return sa > sb;
+            });
+            origIdx.resize(static_cast<size_t>(MAX_SCORED_CANDS));
+            cappedCands.reserve(static_cast<size_t>(MAX_SCORED_CANDS));
+            for (int i = 0; i < MAX_SCORED_CANDS; ++i) {
+                cappedCands.push_back(cands[static_cast<size_t>(origIdx[static_cast<size_t>(i)])]);
+            }
+            pScoreCands = &cappedCands[0];
+            n = MAX_SCORED_CANDS;
         }
 
         std::vector<float> scores(static_cast<size_t>(n), 0.0f);
@@ -1755,7 +1806,7 @@ public:
 
         if (fn != NULL) {
             // Neural mode: Candidate::prior_score is strictly ignored!
-            if (fn(ctx, &cands[0], n, &scores[0], userData)) {
+            if (fn(ctx, pScoreCands, n, &scores[0], userData)) {
                 bool allFinite = true;
                 for (int i = 0; i < n; ++i) {
                     if (!std::isfinite(scores[static_cast<size_t>(i)])) {
@@ -1772,7 +1823,7 @@ public:
         if (!usedNeural) {
             for (int i = 0; i < n; ++i) {
                 scores[static_cast<size_t>(i)] =
-                    ScoreBootstrapCandidate(ctx, cands[static_cast<size_t>(i)]);
+                    ScoreBootstrapCandidate(ctx, pScoreCands[i]);
             }
         }
 
@@ -1792,7 +1843,8 @@ public:
             }
         }
 
-        const float invTemp = (m_temperature > 0.0f) ? (1.0f / m_temperature) : 1.0f;
+        const float safeTemp = (m_temperature > 0.0f) ? std::max(1e-4f, m_temperature) : 0.0f;
+        const float invTemp = (safeTemp > 0.0f) ? (1.0f / safeTemp) : 1.0f;
         std::vector<double> probs(static_cast<size_t>(n), 0.0);
         double sumExp = 0.0;
         for (int i = 0; i < n; ++i) {
@@ -1838,7 +1890,8 @@ public:
             }
         }
 
-        res.chosen_idx   = bestIdx;
+        const int mappedIdx = (!origIdx.empty()) ? origIdx[static_cast<size_t>(bestIdx)] : bestIdx;
+        res.chosen_idx   = mappedIdx;
         res.chosen_score = scores[static_cast<size_t>(bestIdx)];
         res.confidence   = static_cast<float>(probs[static_cast<size_t>(bestIdx)]);
         res.used_neural  = usedNeural;
@@ -1857,14 +1910,14 @@ public:
             postUser = m_postUserData;
         }
         if (postFn != NULL) {
-            postFn(ctx, &cands[0], n, res.chosen_idx, chosenLogProb, usedNeural, postUser);
+            postFn(ctx, pScoreCands, n, bestIdx, chosenLogProb, usedNeural, postUser);
         }
 
         if (m_recordAuditAndBC) {
             BCActionRecorder::Instance().Record(
                 ctx,
-                cands,
-                res.chosen_idx,
+                (!cappedCands.empty()) ? cappedCands : cands,
+                bestIdx,
                 res.initiated_by,
                 res.chosen_score);
         }
