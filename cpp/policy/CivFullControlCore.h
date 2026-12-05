@@ -33,6 +33,9 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#ifdef __APPLE__
+#include <unistd.h>
+#endif
 
 #ifndef CVENUMS_H
 // Standalone compilation outside CvGameCoreDLL (unit tests / offline tools):
@@ -208,9 +211,33 @@ inline std::string ParseStringEnv(const char* name) {
     return std::string(raw);
 }
 
+inline std::string DefaultMacFCWeightsPath() {
+#ifdef __APPLE__
+    const char* home = std::getenv("HOME");
+    if (home != NULL && home[0] != '\0') {
+        return std::string(home) +
+               "/Library/Application Support/Sid Meier's Civilization 5/MODS/Civ5 Neural AI (v 1)/policy_full_control.cvfc";
+    }
+#endif
+    return std::string();
+}
+
 inline Config LoadConfigFromEnv() {
     Config cfg;
+    const char* maskEnv = std::getenv("CIV5_FULL_CONTROL_MASK");
     cfg.full_control_mask = ParseUint64Env("CIV5_FULL_CONTROL_MASK", 0ULL);
+    bool macAutoEnabled = false;
+#ifdef __APPLE__
+    if ((maskEnv == NULL || maskEnv[0] == '\0') &&
+        (std::getenv("CIV5_NN_MASK") == NULL || std::getenv("CIV5_NN_MASK")[0] == '\0') &&
+        (std::getenv("CIV5_FC_TEACHER_MASK") == NULL || std::getenv("CIV5_FC_TEACHER_MASK")[0] == '\0')) {
+        const std::string defPath = DefaultMacFCWeightsPath();
+        if (!defPath.empty() && ::access(defPath.c_str(), R_OK) == 0) {
+            cfg.full_control_mask = ~0ULL;
+            macAutoEnabled = true;
+        }
+    }
+#endif
 
     const char* strictRaw = std::getenv("CIV5_FULL_CONTROL_STRICT");
     if (strictRaw != NULL && strictRaw[0] != '\0') {
@@ -218,8 +245,8 @@ inline Config LoadConfigFromEnv() {
                             std::strcmp(strictRaw, "false") != 0 &&
                             std::strcmp(strictRaw, "FALSE") != 0);
     } else {
-        // Default strict=1 whenever Full-Control mask is active.
-        cfg.strict_audit = (cfg.full_control_mask != 0ULL);
+        // Default strict=1 whenever explicit Full-Control mask is active (0 in GUI auto-load).
+        cfg.strict_audit = (cfg.full_control_mask != 0ULL) && !macAutoEnabled;
     }
 
     cfg.audit_path         = ParseStringEnv("CIV5_FC_AUDIT_PATH");
@@ -413,6 +440,11 @@ inline bool IsFullControlSeat(PlayerTypes ePlayer) {
     if (pid < 0 || pid >= MAX_SEATS) {
         return false;
     }
+#ifdef _CvPreGame_H
+    if (CvPreGame::isHuman(ePlayer)) {
+        return false;
+    }
+#endif
     const uint64_t mask = GetConfig().full_control_mask;
     if (mask == 0ULL) {
         return false;

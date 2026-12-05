@@ -2586,15 +2586,27 @@ public:
     bool EnsureLoadedAndRegisteredFromEnv() {
         std::lock_guard<std::mutex> lock(m_mtx);
         if (m_model.IsLoaded()) return true;
-        const char* weightsPath = std::getenv("CIV5_FC_WEIGHTS");
-        if (weightsPath == NULL || weightsPath[0] == '\0') return false;
-        if (!m_model.LoadFromFile(weightsPath)) {
-            std::fprintf(stderr, "[FC-NET-ERROR] failed to load CIV5_FC_WEIGHTS: %s\n", weightsPath);
+        std::string weightsPathStr;
+        const char* weightsPathEnv = std::getenv("CIV5_FC_WEIGHTS");
+        bool usedMacDefault = false;
+        if (weightsPathEnv != NULL && weightsPathEnv[0] != '\0') {
+            weightsPathStr = weightsPathEnv;
+        } else {
+            weightsPathStr = CivFC::detail::DefaultMacFCWeightsPath();
+            usedMacDefault = !weightsPathStr.empty();
+        }
+        if (weightsPathStr.empty()) return false;
+        if (!m_model.LoadFromFile(weightsPathStr.c_str())) {
+            if (!usedMacDefault) {
+                std::fprintf(stderr, "[FC-NET-ERROR] failed to load CIV5_FC_WEIGHTS: %s\n", weightsPathStr.c_str());
+            }
             return false;
         }
         const char* tempEnv = std::getenv("CIV5_FC_TEMP");
         if (tempEnv != NULL && tempEnv[0] != '\0') {
             CivFC::GetDefaultBrain().SetTemperature(static_cast<float>(std::atof(tempEnv)));
+        } else if (usedMacDefault) {
+            CivFC::GetDefaultBrain().SetTemperature(0.25f);
         }
         CivFC::GetDefaultBrain().SetNeuralScorer(&FullControlNetRuntime::ScoreForFullControl, this);
         const char* fct1Env = std::getenv("CIV5_FC_FCT1_PATH");
