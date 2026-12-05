@@ -106,18 +106,52 @@ def parse_summary_csv_stats(summary_path: Path, seat: int = 0) -> Dict[str, Any]
         if rows_by_turn:
             last_t = max(rows_by_turn.keys())
             last_rows = rows_by_turn[last_t]
-            scores = sorted(
-                [(int(float(r.get("score", 0) or 0)), int(float(r.get("player", r.get("seat", -1)) or -1)))
-                 for r in last_rows],
-                reverse=True,
-            )
-            for rk, (_, pid) in enumerate(scores, start=1):
+
+            def _fv(r: Dict[str, str], *keys: str) -> float:
+                for k in keys:
+                    if k in r and r[k] not in (None, ""):
+                        try:
+                            return float(r[k])
+                        except Exception:
+                            pass
+                return 0.0
+
+            # Compute exact Zero-Wonder Real Empire VTS share across all 6 major civs
+            # (0.24*sci + 0.18*cities + 0.18*mil_might + 0.15*prod + 0.15*pop + 0.10*techs; 0.0 if eliminated!)
+            # Strictly ZERO reward for World Wonders (eliminates Wonder-museum reward hacking!).
+            tot_sci = max(1e-6, sum(max(0.0, _fv(r, "science")) for r in last_rows))
+            tot_cit = max(1e-6, sum(max(0.0, _fv(r, "cities")) for r in last_rows))
+            tot_mil = max(1e-6, sum(max(0.0, _fv(r, "military_might", "might")) for r in last_rows))
+            tot_prd = max(1e-6, sum(max(0.0, _fv(r, "production")) for r in last_rows))
+            tot_pop = max(1e-6, sum(max(0.0, _fv(r, "population", "pop")) for r in last_rows))
+            tot_tec = max(1e-6, sum(max(0.0, _fv(r, "techs")) for r in last_rows))
+
+            vts_entries: List[Tuple[float, int]] = []
+            for r in last_rows:
+                pid = int(_fv(r, "player", "seat"))
+                c_i = max(0.0, _fv(r, "cities"))
+                if c_i <= 0.0:
+                    vts_val = -1.0
+                else:
+                    vts_val = (
+                        0.24 * (max(0.0, _fv(r, "science")) / tot_sci)
+                        + 0.18 * (c_i / tot_cit)
+                        + 0.18 * (max(0.0, _fv(r, "military_might", "might")) / tot_mil)
+                        + 0.15 * (max(0.0, _fv(r, "production")) / tot_prd)
+                        + 0.15 * (max(0.0, _fv(r, "population", "pop")) / tot_pop)
+                        + 0.10 * (max(0.0, _fv(r, "techs")) / tot_tec)
+                    )
+                vts_entries.append((vts_val, pid))
+            vts_entries.sort(reverse=True)
+            vts_ranks: Dict[int, int] = {}
+            for rk, (vv, pid) in enumerate(vts_entries, start=1):
+                # Eliminated seats ALWAYS receive bottom rank (6) so dying is never rewarded!
+                eff_rk = 6 if vv < 0.0 else rk
+                vts_ranks[pid] = eff_rk
                 if pid == seat:
-                    out["seat0_rank"] = rk
-                    if rk == 1 and not out["won"]:
-                        # Score leader on terminal turn if engine victory didn't trigger
-                        pass
-                    break
+                    out["seat0_rank"] = eff_rk
+                    out["seat0_vts"] = round(max(0.0, vv), 4)
+            out["all_seat_ranks"] = vts_ranks
     except Exception:
         pass
     return out
@@ -700,11 +734,13 @@ def run_production_learner(args: argparse.Namespace) -> int:
                 # Write to /dev/shm tempfile briefly or pass directly via BytesIO?
                 # cpp_fct1_to_rl_trajectory takes a path; /dev/shm write+read is <0.3ms!
                 st_meta = meta.get("stats", {}) if isinstance(meta, dict) else {}
-                ext_rk_map = (
-                    {0: int(st_meta["seat0_rank"])}
-                    if int(meta.get("fc_mask", 63)) == 1 and 1 <= int(st_meta.get("seat0_rank", 0)) <= 6
-                    else None
-                )
+                raw_all_ranks = st_meta.get("all_seat_ranks") if isinstance(st_meta, dict) else None
+                if isinstance(raw_all_ranks, dict) and raw_all_ranks:
+                    ext_rk_map = {int(k): int(v) for k, v in raw_all_ranks.items() if 1 <= int(v) <= 6}
+                elif int(meta.get("fc_mask", 63)) == 1 and 1 <= int(st_meta.get("seat0_rank", 0)) <= 6:
+                    ext_rk_map = {0: int(st_meta["seat0_rank"])}
+                else:
+                    ext_rk_map = None
                 ext_won_map = (
                     {0: bool(st_meta.get("won", False))}
                     if int(meta.get("fc_mask", 63)) == 1
@@ -991,7 +1027,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
                     metrics = learner.step_update(batch, rung_wr=rung_wr)
                 finally:
                     gpu_updating.clear()
-                if not learner.actor_frozen:
+                if not learner.actor_frozen and int(metrics.get("n_valid_steps", 0)) >= 32000:
                     publish_cvfc(learner.upd)
 
                 # Automatic Difficulty Ladder Progression (Prince -> King -> Emperor -> Immortal -> 100% Deity!)
