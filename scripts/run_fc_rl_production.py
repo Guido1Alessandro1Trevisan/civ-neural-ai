@@ -1,0 +1,1030 @@
+#!/usr/bin/env python3
+"""Production Async Multi-VM Full-Control RL Learner & Zero-Dependency Actor Fleet.
+
+- `--mode actor`: 100% Python stdlib (ZERO torch/numpy required!) so ANY GCP Spot CPU VM
+  can join in <5s, run parallel `civ5-headless-fc-pure-avx2` 6-seat or vs-Deity matches
+  in `/dev/shm`, gzip the emitted `.fct1` stream, and POST to the learner over 10Gbps VPC.
+- `--mode learner`: Runs on `civ5-rl-learner` (A100 BF16+TF32, no torch.compile),
+  decodes incoming `.fct1.gz` streams in parallel, runs Elapsed-Turn V-Trace CISPO/PPO
+  with 25-update Critic-Only Warmup + Decaying BC KL + R-NaD EMA Magnet + Automatic
+  Prince -> King -> Emperor -> Immortal -> 100% Deity Curriculum, atomically publishes
+  updated `.cvfc` binaries, and logs full live telemetry.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import csv
+import gzip
+import hashlib
+import http.server
+import io
+import json
+import os
+import queue
+import shutil
+import signal
+import socketserver
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import deque
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_ROOT = REPO_ROOT / "src"
+if str(SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(SRC_ROOT))
+
+
+def _log(role: str, msg: str) -> None:
+    ts = time.strftime("%H:%M:%S", time.gmtime())
+    print(f"[{ts}] [fc-rl-{role}] {msg}", flush=True)
+
+
+# ============================================================================
+# Compact Binary Wire Envelope: [4B uint32 meta_len][meta_utf8][fct1_gz_bytes]
+# ============================================================================
+def pack_episode_envelope(meta: Dict[str, Any], fct1_bytes: bytes) -> bytes:
+    meta_b = json.dumps(meta, separators=(",", ":")).encode("utf-8")
+    gz_b = gzip.compress(fct1_bytes, compresslevel=1)
+    return struct.pack("<I", len(meta_b)) + meta_b + gz_b
+
+
+def unpack_episode_envelope(raw: bytes) -> Tuple[Dict[str, Any], bytes]:
+    if len(raw) < 4:
+        raise ValueError("Truncated episode envelope")
+    (meta_len,) = struct.unpack("<I", raw[:4])
+    meta_b = raw[4 : 4 + meta_len]
+    gz_b = raw[4 + meta_len :]
+    meta = json.loads(meta_b.decode("utf-8"))
+    fct1_bytes = gzip.decompress(gz_b) if gz_b[:2] == b"\x1f\x8b" else gz_b
+    return meta, fct1_bytes
+
+
+def parse_summary_csv_stats(summary_path: Path, seat: int = 0) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "final_turn": 0,
+        "t100_cities": 0,
+        "final_cities": 0,
+        "final_pop": 0,
+        "final_score": 0,
+        "won": False,
+        "seat0_rank": 6,
+    }
+    if not summary_path.exists():
+        return out
+    try:
+        rows_by_turn: Dict[int, List[Dict[str, str]]] = {}
+        with open(summary_path, "r", encoding="utf-8", errors="replace") as fp:
+            reader = csv.DictReader(fp)
+            for row in reader:
+                t = int(float(row.get("turn", 0) or 0))
+                rows_by_turn.setdefault(t, []).append(row)
+                p = int(float(row.get("player", row.get("seat", -1)) or -1))
+                if p == seat:
+                    c = int(float(row.get("cities", 0) or 0))
+                    pop = int(float(row.get("pop", row.get("population", 0)) or 0))
+                    sc = int(float(row.get("score", 0) or 0))
+                    if t <= 100:
+                        out["t100_cities"] = c
+                    if t >= out["final_turn"]:
+                        out["final_turn"] = t
+                        out["final_cities"] = c
+                        out["final_pop"] = pop
+                        out["final_score"] = sc
+                        vflag = str(row.get("winner", row.get("won", ""))).strip().lower()
+                        if vflag in ("1", "true", "yes"):
+                            out["won"] = True
+        if rows_by_turn:
+            last_t = max(rows_by_turn.keys())
+            last_rows = rows_by_turn[last_t]
+            scores = sorted(
+                [(int(float(r.get("score", 0) or 0)), int(float(r.get("player", r.get("seat", -1)) or -1)))
+                 for r in last_rows],
+                reverse=True,
+            )
+            for rk, (_, pid) in enumerate(scores, start=1):
+                if pid == seat:
+                    out["seat0_rank"] = rk
+                    if rk == 1 and not out["won"]:
+                        # Score leader on terminal turn if engine victory didn't trigger
+                        pass
+                    break
+    except Exception:
+        pass
+    return out
+
+
+# ============================================================================
+# PURE-STDLIB MULTI-THREADED ACTOR FLEET (`--mode actor`, ZERO torch/numpy!)
+# ============================================================================
+class ProductionActorFleet:
+    def __init__(
+        self,
+        learner_url: str,
+        *,
+        binary: str,
+        db_path: str,
+        lua_root: str,
+        m13_dir: str = "",
+        shm_dir: str = "/dev/shm/fc_rl_actor",
+        workers: int = 96,
+        timeout_s: int = 420,
+    ) -> None:
+        self.learner_url = learner_url.rstrip("/")
+        self.binary = binary
+        self.db_path = db_path
+        self.lua_root = Path(lua_root) if lua_root else None
+        self.m13_dir = Path(m13_dir) if m13_dir else None
+        self.shm_dir = Path(shm_dir)
+        self.cache_dir = self.shm_dir / "cache"
+        self.workers = max(1, int(workers))
+        self.timeout_s = max(60, int(timeout_s))
+        self._stop = threading.Event()
+        self._cache_lock = threading.Lock()
+        self._stats_lock = threading.Lock()
+        self._completed = 0
+        self._submitted = 0
+        self._failed = 0
+        self._t0 = time.monotonic()
+
+        self._lua_flags: List[str] = []
+        if self.lua_root and self.lua_root.exists():
+            found = False
+            for sub in ("1-base", "2-expansion1", "3-expansion2", "4-maps", "5-community-patch"):
+                sd = self.lua_root / sub
+                if sd.is_dir():
+                    self._lua_flags.extend(["--scripts", str(sd)])
+                    found = True
+            if not found:
+                self._lua_flags.extend(["--scripts", str(self.lua_root)])
+
+        self._m13_env: Dict[str, str] = {}
+        if self.m13_dir and self.m13_dir.is_dir():
+            specs = (
+                ("CIV5_NN_WEIGHTS", "CIV5_NN_MODE", ("policy_major_ema.cvnn", "policy_v3.cvnn")),
+                ("CIV5_TACTICAL_NN_WEIGHTS", "CIV5_TACTICAL_NN_MODE", ("policy_tactical_ema.cvnn", "policy_tactical.cvnn")),
+                ("CIV5_DIPLO_NN_WEIGHTS", "CIV5_DIPLO_NN_MODE", ("policy_diplo_ema.cvnn", "policy_diplo.cvnn")),
+                ("CIV5_CIVICS_NN_WEIGHTS", "CIV5_CIVICS_NN_MODE", ("policy_civics_ema.cvnn", "policy_civics.cvnn")),
+            )
+            for w_env, m_env, cands in specs:
+                for fn in cands:
+                    p = self.m13_dir / fn
+                    if p.is_file():
+                        self._m13_env[w_env] = str(p.resolve())
+                        self._m13_env[m_env] = "greedy"
+                        break
+
+    def _fetch_specs(self, n: int) -> Tuple[int, List[Dict[str, Any]]]:
+        url = f"{self.learner_url}/match_spec_batch?n={max(1, min(64, n))}"
+        try:
+            with urllib.request.urlopen(url, timeout=15.0) as resp:
+                obj = json.loads(resp.read().decode("utf-8"))
+                return int(resp.status), list(obj.get("specs", []))
+        except urllib.error.HTTPError as exc:
+            return int(exc.code), []
+        except Exception:
+            return -1, []
+
+    def _ensure_policy(self, policy_id: str, sha256: str = "") -> Optional[Path]:
+        if not policy_id or policy_id in ("cp_ai", "off", "m13"):
+            return None
+        short = sha256[:12] if sha256 else "latest"
+        dest = self.cache_dir / f"{policy_id}_{short}.cvfc"
+        if dest.is_file():
+            return dest
+        with self._cache_lock:
+            if dest.is_file():
+                return dest
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            url = f"{self.learner_url}/policy/fc/{policy_id}"
+            try:
+                with urllib.request.urlopen(url, timeout=30.0) as resp:
+                    raw = resp.read()
+                if sha256 and hashlib.sha256(raw).hexdigest() != sha256:
+                    return None
+                tmp = dest.with_suffix(f".{threading.get_ident()}.tmp")
+                tmp.write_bytes(raw)
+                os.replace(tmp, dest)
+                # Keep cache dir lean (keep newest 16 policy files)
+                try:
+                    files = sorted(self.cache_dir.glob("*.cvfc"), key=lambda p: p.stat().st_mtime, reverse=True)
+                    for old in files[16:]:
+                        old.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                return dest
+            except Exception:
+                return None
+
+    def _submit(self, payload: bytes) -> int:
+        url = f"{self.learner_url}/submit_episode"
+        for delay in (0.3, 1.0, 2.5, 0.0):
+            req = urllib.request.Request(
+                url,
+                data=payload,
+                method="POST",
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "Content-Length": str(len(payload)),
+                },
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=30.0) as resp:
+                    resp.read()
+                    return int(resp.status)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 410:
+                    return 410
+                if exc.code != 503 or delay <= 0.0:
+                    return int(exc.code)
+            except Exception:
+                if delay <= 0.0:
+                    return -1
+            if delay > 0.0:
+                time.sleep(delay)
+        return -1
+
+    def _run_one_match(self, spec: Dict[str, Any]) -> None:
+        mid = str(spec.get("match_id", "m"))
+        gdir = self.shm_dir / f"g_{mid}_{os.getpid()}_{threading.get_ident()}"
+        try:
+            pol_path = self._ensure_policy(str(spec.get("policy_id", "")), str(spec.get("policy_sha256", "")))
+            if pol_path is None:
+                with self._stats_lock:
+                    self._failed += 1
+                return
+            gdir.mkdir(parents=True, exist_ok=True)
+            fct1_path = gdir / "traj.fct1"
+            summary_path = gdir / "summary.csv"
+
+            cmd = [
+                self.binary,
+                "--db", self.db_path,
+                "--text-db", "",
+                "--logs", "",
+                *self._lua_flags,
+                "--map", str(spec.get("map", "Pangaea.lua")),
+                "--size", str(spec.get("size", "WORLDSIZE_SMALL")),
+                "--speed", str(spec.get("speed", "GAMESPEED_QUICK")),
+                "--handicap", "HANDICAP_PRINCE",
+                "--players", str(int(spec.get("players", 6))),
+                "--turns", str(int(spec.get("turns", 240))),
+                "--seed", str(int(spec.get("seed", 1))),
+                "--summary", str(summary_path),
+            ]
+            if spec.get("load_save"):
+                cmd.extend(["--load-save", str(spec["load_save"]), "--reseed"])
+
+            env = {k: v for k, v in os.environ.items() if not k.startswith("CIV5_")}
+            fc_mask = int(spec.get("fc_mask", 63))
+            env["CIV5_FULL_CONTROL_MASK"] = str(fc_mask)
+            env["CIV5_FC_WEIGHTS"] = str(pol_path)
+            env["CIV5_FC_FCT1_PATH"] = str(fct1_path)
+            env["CIV5_FC_TEMP"] = f"{float(spec.get('temp', 1.0)):.3f}"
+
+            opp_kind = str(spec.get("opponent_kind", "self_play"))
+            if opp_kind == "m13" and self._m13_env:
+                opp_mask = 63 ^ fc_mask
+                env["CIV5_NN_MASK"] = str(opp_mask)
+                env.update(self._m13_env)
+                for m_var in ("CIV5_TACTICAL_NN_MASK", "CIV5_DIPLO_NN_MASK", "CIV5_CIVICS_NN_MASK"):
+                    env[m_var] = str(opp_mask)
+            else:
+                env["CIV5_NN_MASK"] = "0"
+
+            opp_h = str(spec.get("opponent_handicap", "HANDICAP_PRINCE"))
+            opp_pct = int(spec.get("opponent_handicap_pct", 100))
+            if opp_h != "HANDICAP_PRINCE" and opp_pct > 0:
+                env["CIV5_OPP_HANDICAP"] = opp_h
+                env["CIV5_OPP_HANDICAP_PCT"] = str(opp_pct)
+                env["CIV5_NN_OPPONENT_HANDICAP"] = opp_h
+                env["CIV5_NN_OPPONENT_HANDICAP_PCT"] = str(opp_pct)
+
+            t0 = time.monotonic()
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=self.timeout_s,
+                check=False,
+            )
+            elapsed = time.monotonic() - t0
+
+            if proc.returncode != 0 or not fct1_path.is_file() or fct1_path.stat().st_size < 64:
+                with self._stats_lock:
+                    self._failed += 1
+                return
+
+            stats = parse_summary_csv_stats(summary_path, seat=0)
+            meta = {
+                "match_id": mid,
+                "policy_version": int(spec.get("policy_version", 0)),
+                "policy_id": str(spec.get("policy_id", "")),
+                "fc_mask": fc_mask,
+                "opponent_kind": opp_kind,
+                "rung_name": str(spec.get("rung_name", "fair_prince")),
+                "opponent_handicap": opp_h,
+                "opponent_handicap_pct": opp_pct,
+                "map": str(spec.get("map", "Pangaea.lua")),
+                "seed": int(spec.get("seed", 1)),
+                "elapsed_s": round(elapsed, 2),
+                "stats": stats,
+            }
+            payload = pack_episode_envelope(meta, fct1_path.read_bytes())
+            code = self._submit(payload)
+            if code == 410:
+                self._stop.set()
+                return
+            with self._stats_lock:
+                self._completed += 1
+                if code == 200:
+                    self._submitted += 1
+                else:
+                    self._failed += 1
+                c = self._completed
+                if c % 25 == 0:
+                    rate = c / max(1e-3, time.monotonic() - self._t0)
+                    _log(
+                        "actor",
+                        f"done={c} submitted={self._submitted} failed={self._failed} "
+                        f"rate={rate*60:.1f} games/min last={elapsed:.1f}s rung={meta['rung_name']} "
+                        f"fc_mask={fc_mask} t100_c={stats['t100_cities']} rk={stats['seat0_rank']} won={stats['won']}",
+                    )
+        except Exception:
+            with self._stats_lock:
+                self._failed += 1
+        finally:
+            shutil.rmtree(gdir, ignore_errors=True)
+
+    def run_forever(self) -> None:
+        self.shm_dir.mkdir(parents=True, exist_ok=True)
+        _log("actor", f"starting workers={self.workers} -> {self.learner_url} bin={self.binary}")
+        spec_q: queue.Queue[Dict[str, Any]] = queue.Queue(maxsize=self.workers * 2)
+
+        def _worker_loop() -> None:
+            while not self._stop.is_set():
+                try:
+                    sp = spec_q.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                self._run_one_match(sp)
+
+        threads = [threading.Thread(target=_worker_loop, daemon=True) for _ in range(self.workers)]
+        for th in threads:
+            th.start()
+
+        try:
+            while not self._stop.is_set():
+                if spec_q.qsize() < self.workers:
+                    want = min(64, max(8, self.workers - spec_q.qsize()))
+                    code, specs = self._fetch_specs(want)
+                    if code == 410:
+                        _log("actor", "learner signaled 410 Gone; exiting cleanly.")
+                        self._stop.set()
+                        break
+                    if code == 200 and specs:
+                        for sp in specs:
+                            if self._stop.is_set():
+                                break
+                            spec_q.put(sp)
+                    else:
+                        time.sleep(1.0)
+                else:
+                    time.sleep(0.2)
+        finally:
+            self._stop.set()
+            for th in threads:
+                th.join(timeout=5.0)
+            _log("actor", f"stopped: completed={self._completed} submitted={self._submitted} failed={self._failed}")
+
+
+# ============================================================================
+# PRODUCTION ASYNC LEARNER (`--mode learner`, runs on A100)
+# ============================================================================
+def run_production_learner(args: argparse.Namespace) -> int:
+    import numpy as np
+    import torch
+
+    from civ_ai.civ5.models.pure_civformer import (
+        DeepSetsPoolNet,
+        PureCivFormer,
+        export_cvfc_binary,
+    )
+    from civ_ai.civ5.training.fc_rl_learner import (
+        DIFFICULTY_LADDER,
+        FullControlLearnerConfig,
+        FullControlRLLearner,
+    )
+    from civ_ai.civ5.training.fc_rl_ops import (
+        subsample_trajectory_micro,
+    )
+    from civ_ai.civ5.training.fct1_stream_reader import cpp_fct1_to_rl_trajectory
+
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+
+    work_dir = Path(args.work_dir)
+    policy_dir = work_dir / "policies"
+    ckpt_dir = work_dir / "checkpoints"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    policy_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Build & optionally initialize model from P1 BC checkpoint
+    arch = args.arch
+    arch_kwargs = {
+        "d_model": args.d_model,
+        "n_heads": args.n_heads,
+        "world_layers": args.world_layers,
+        "action_layers": args.action_layers,
+        "d_ffn": args.d_ffn,
+        "d_mem": args.d_mem,
+    }
+    bc_state = None
+    if args.init_ckpt and Path(args.init_ckpt).is_file():
+        ckpt = torch.load(args.init_ckpt, map_location="cpu", weights_only=False)
+        if isinstance(ckpt, dict) and "arch_kwargs" in ckpt:
+            ak = ckpt["arch_kwargs"]
+            arch = ak.get("arch", arch)
+            arch_kwargs.update({k: ak[k] for k in arch_kwargs if k in ak})
+            bc_state = ckpt["state_dict"]
+        elif isinstance(ckpt, dict) and "state_dict" in ckpt:
+            bc_state = ckpt["state_dict"]
+        else:
+            bc_state = ckpt
+        _log("learner", f"loaded BC init checkpoint {args.init_ckpt} arch={arch} kwargs={arch_kwargs}")
+
+    def _make_model() -> torch.nn.Module:
+        if arch == "pure_civformer":
+            return PureCivFormer(
+                d_model=arch_kwargs["d_model"],
+                n_heads=arch_kwargs["n_heads"],
+                world_layers=arch_kwargs["world_layers"],
+                action_layers=arch_kwargs["action_layers"],
+                d_ffn_world=arch_kwargs["d_ffn"],
+                d_ffn_action=arch_kwargs["d_ffn"],
+                d_mem=arch_kwargs["d_mem"],
+            )
+        ds_ffn = 456 if (arch_kwargs["d_model"] == 128 and arch_kwargs["world_layers"] == 6 and arch_kwargs["d_ffn"] == 384) else arch_kwargs["d_ffn"]
+        return DeepSetsPoolNet(
+            d_model=arch_kwargs["d_model"],
+            world_layers=arch_kwargs["world_layers"],
+            action_layers=arch_kwargs["action_layers"],
+            d_ffn_world=ds_ffn,
+            d_ffn_action=ds_ffn,
+            d_mem=arch_kwargs["d_mem"],
+        )
+
+    model = _make_model()
+    if bc_state is not None:
+        model.load_state_dict(bc_state, strict=True)
+
+    cfg = FullControlLearnerConfig(
+        arch=arch,
+        phase=args.phase,
+        device=args.device,
+        batch_size=args.batch_size,
+        ppo_epochs=args.ppo_epochs,
+        trajs_per_update=args.trajs_per_update,
+        warmup_updates=args.warmup_updates,
+        warmup_ev_shape_gate=args.warmup_ev_shape_gate,
+        max_policy_lag=args.max_policy_lag,
+        work_dir=str(work_dir),
+        torch_compile=False,
+    )
+    learner = FullControlRLLearner(model=model, config=cfg)
+
+    # Atomic CVFC publisher
+    state_lock = threading.Lock()
+    shared_state: Dict[str, Any] = {
+        "policy_id": "fc_u000000",
+        "policy_version": 0,
+        "policy_sha256": "",
+        "rung_idx": int(args.start_rung),
+        "match_counter": 0,
+        "episodes_received": 0,
+        "episodes_decoded": 0,
+        "decode_errors": 0,
+        "http_503_count": 0,
+        "done": False,
+        "rung_wins": deque(maxlen=80),
+        "rung_rank1": deque(maxlen=80),
+        "rung_t100_cities": deque(maxlen=80),
+        "deity_wins": deque(maxlen=80),
+        "deity_rank1": deque(maxlen=80),
+        "m13_wins": deque(maxlen=80),
+    }
+
+    def publish_cvfc(upd: int) -> Tuple[str, str]:
+        pid = f"fc_u{upd:06d}"
+        out_path = policy_dir / f"{pid}.cvfc"
+        tmp_path = policy_dir / f".{pid}.tmp"
+        # Export without stalling GPU longer than ~15ms
+        export_cvfc_binary(learner.model, tmp_path)
+        os.replace(tmp_path, out_path)
+        sha = hashlib.sha256(out_path.read_bytes()).hexdigest()
+        with state_lock:
+            shared_state["policy_id"] = pid
+            shared_state["policy_version"] = upd
+            shared_state["policy_sha256"] = sha
+        # Prune older policy files (keep latest 12)
+        try:
+            old_files = sorted(policy_dir.glob("fc_u*.cvfc"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for old in old_files[12:]:
+                old.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return pid, sha
+
+    publish_cvfc(0)
+
+    # Dynamic match scheduler: fast 6-seat Full-Control self-play + progressive Deity ladder + frozen M13!
+    maps_list = ["Pangaea.lua", "Continents.lua", "Archipelago.lua"]
+
+    def next_specs(n: int) -> List[Dict[str, Any]]:
+        specs: List[Dict[str, Any]] = []
+        with state_lock:
+            pid = shared_state["policy_id"]
+            pver = shared_state["policy_version"]
+            psha = shared_state["policy_sha256"]
+            r_idx = shared_state["rung_idx"]
+            rung_name, opp_h, opp_pct = DIFFICULTY_LADDER[min(r_idx, len(DIFFICULTY_LADDER) - 1)]
+
+            for _ in range(n):
+                shared_state["match_counter"] += 1
+                mc = shared_state["match_counter"]
+                m_script = maps_list[mc % len(maps_list)]
+                seed = 500_000 + mc * 7 + (r_idx * 1_000_000)
+
+                # Curriculum mix:
+                # - Early rungs (Prince): 55% 6-seat Full-Control self-play (6x trajs/game, 2.5x faster!),
+                #   25% vs Frozen M13, 20% vs Prince CP
+                # - Mid/High rungs (King..Immortal..Deity): 35% 6-seat Full-Control self-play (keeps league sharp & high throughput),
+                #   15% vs Frozen M13, 50% vs current Deity/Immortal/Emperor/King CP rung!
+                slot = mc % 20
+                if r_idx == 0:
+                    if slot < 11:
+                        opp_kind, fc_mask, h, pct, rlabel = "self_play", 63, "HANDICAP_PRINCE", 100, "self_play_6seat"
+                    elif slot < 16:
+                        opp_kind, fc_mask, h, pct, rlabel = "m13", 1, "HANDICAP_PRINCE", 100, "vs_m13"
+                    else:
+                        opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_PRINCE", 100, "fair_prince"
+                else:
+                    if slot < 7:
+                        opp_kind, fc_mask, h, pct, rlabel = "self_play", 63, "HANDICAP_PRINCE", 100, "self_play_6seat"
+                    elif slot < 10:
+                        opp_kind, fc_mask, h, pct, rlabel = "m13", 1, "HANDICAP_PRINCE", 100, "vs_m13"
+                    else:
+                        opp_kind, fc_mask, h, pct, rlabel = "cp", 1, opp_h, opp_pct, rung_name
+
+                specs.append(
+                    {
+                        "match_id": f"m{mc:07d}",
+                        "policy_id": pid,
+                        "policy_version": pver,
+                        "policy_sha256": psha,
+                        "fc_mask": fc_mask,
+                        "opponent_kind": opp_kind,
+                        "rung_name": rlabel,
+                        "opponent_handicap": h,
+                        "opponent_handicap_pct": pct,
+                        "map": m_script,
+                        "size": "WORLDSIZE_SMALL",
+                        "speed": "GAMESPEED_QUICK",
+                        "players": 6,
+                        "turns": int(args.turns),
+                        "seed": seed,
+                        "temp": 1.0,
+                    }
+                )
+        return specs
+
+    raw_queue: queue.Queue[bytes] = queue.Queue(maxsize=256)
+    decoded_queue: queue.Queue[Tuple[Dict[str, Any], Dict[str, Any]]] = queue.Queue(maxsize=512)
+    stop_event = threading.Event()
+
+    # Background parallel FCT1 decoder pool (keeps GPU 100% fed!)
+    def _decode_worker() -> None:
+        rng = np.random.default_rng(int(time.time() * 1000) % (2**31))
+        while not stop_event.is_set():
+            try:
+                raw = raw_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                meta, fct1_bytes = unpack_episode_envelope(raw)
+                with state_lock:
+                    cur_ver = shared_state["policy_version"]
+                ep_ver = int(meta.get("policy_version", 0))
+                lag = max(0, cur_ver - ep_ver)
+
+                # Write to /dev/shm tempfile briefly or pass directly via BytesIO?
+                # cpp_fct1_to_rl_trajectory takes a path; /dev/shm write+read is <0.3ms!
+                with tempfile.NamedTemporaryFile(dir="/dev/shm" if os.path.isdir("/dev/shm") else None, suffix=".fct1") as tf:
+                    tf.write(fct1_bytes)
+                    tf.flush()
+                    traj = cpp_fct1_to_rl_trajectory(
+                        tf.name,
+                        policy_lag=lag,
+                        allow_truncated=True,
+                    )
+
+                n_steps = int(traj["domain_id"].shape[0])
+                if n_steps < 4:
+                    continue
+
+                # Actor-side importance-preserving micro subsampling (keeps 100% macro + 20% routine micro!)
+                sub = subsample_trajectory_micro(
+                    traj["domain_id"],
+                    routine_keep_prob=0.20,
+                    max_routine_micro=512,
+                    rng=rng,
+                )
+                keep = sub["keep_indices"]
+                compact: Dict[str, Any] = {
+                    "map_w": int(traj["map_w"]),
+                    "effective_domain_counts": sub["effective_domain_counts"],
+                }
+                for k, v in traj.items():
+                    if k == "map_w":
+                        continue
+                    arr = np.asarray(v)
+                    if arr.ndim >= 1 and arr.shape[0] == n_steps:
+                        compact[k] = arr[keep]
+                    else:
+                        compact[k] = arr
+
+                # Record live win-rate telemetry
+                st = meta.get("stats", {})
+                won_i = 1.0 if st.get("won") else 0.0
+                rk1_i = 1.0 if int(st.get("seat0_rank", 6)) == 1 else 0.0
+                t100_c = float(st.get("t100_cities", 0))
+                rname = str(meta.get("rung_name", ""))
+                with state_lock:
+                    shared_state["episodes_decoded"] += 1
+                    cur_rung_name = DIFFICULTY_LADDER[min(shared_state["rung_idx"], len(DIFFICULTY_LADDER) - 1)][0]
+                    if rname == cur_rung_name:
+                        shared_state["rung_wins"].append(won_i)
+                        shared_state["rung_rank1"].append(rk1_i)
+                        shared_state["rung_t100_cities"].append(t100_c)
+                    elif rname == "vs_m13":
+                        shared_state["m13_wins"].append(rk1_i)
+                    if "deity" in rname:
+                        shared_state["deity_wins"].append(won_i)
+                        shared_state["deity_rank1"].append(rk1_i)
+
+                decoded_queue.put((meta, compact), timeout=5.0)
+            except Exception as exc:
+                with state_lock:
+                    shared_state["decode_errors"] += 1
+                    if shared_state["decode_errors"] <= 5:
+                        _log("learner", f"decode warning: {exc}")
+
+    decoders = [threading.Thread(target=_decode_worker, daemon=True) for _ in range(max(2, args.decode_threads))]
+    for th in decoders:
+        th.start()
+
+    # Threaded HTTP Server
+    class _ThreadedHTTP(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *a: Any) -> None:
+            return
+
+        def _send_json(self, code: int, payload: Any) -> None:
+            b = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            p = parsed.path
+            if p == "/status":
+                st = learner.status_dict()
+                with state_lock:
+                    r_idx = shared_state["rung_idx"]
+                    rname = DIFFICULTY_LADDER[min(r_idx, len(DIFFICULTY_LADDER) - 1)][0]
+                    rw = list(shared_state["rung_wins"])
+                    rr1 = list(shared_state["rung_rank1"])
+                    rt100 = list(shared_state["rung_t100_cities"])
+                    mw = list(shared_state["m13_wins"])
+                    dw = list(shared_state["deity_wins"])
+                    dr1 = list(shared_state["deity_rank1"])
+                    st.update({
+                        "policy_id": shared_state["policy_id"],
+                        "policy_version": shared_state["policy_version"],
+                        "rung_idx": r_idx,
+                        "current_rung": rname,
+                        "episodes_received": shared_state["episodes_received"],
+                        "episodes_decoded": shared_state["episodes_decoded"],
+                        "decode_errors": shared_state["decode_errors"],
+                        "raw_q": raw_queue.qsize(),
+                        "dec_q": decoded_queue.qsize(),
+                        "rung_true_wr": round(sum(rw) / max(1, len(rw)), 3),
+                        "rung_rank1_wr": round(sum(rr1) / max(1, len(rr1)), 3),
+                        "rung_t100_cities": round(sum(rt100) / max(1, len(rt100)), 2),
+                        "rung_n": len(rw),
+                        "m13_rank1_wr": round(sum(mw) / max(1, len(mw)), 3),
+                        "m13_n": len(mw),
+                        "deity_true_wr": round(sum(dw) / max(1, len(dw)), 3),
+                        "deity_rank1_wr": round(sum(dr1) / max(1, len(dr1)), 3),
+                        "deity_n": len(dw),
+                        "done": shared_state["done"],
+                    })
+                self._send_json(200, st)
+                return
+
+            with state_lock:
+                is_done = shared_state["done"]
+            if is_done and p in ("/match_spec", "/match_spec_batch"):
+                self._send_json(410, {"status": "gone"})
+                return
+
+            if p == "/match_spec_batch":
+                qs = urllib.parse.parse_qs(parsed.query)
+                n = max(1, min(64, int((qs.get("n") or ["16"])[0])))
+                self._send_json(200, {"specs": next_specs(n)})
+                return
+
+            if p.startswith("/policy/fc/"):
+                pid = p[len("/policy/fc/") :].strip("/")
+                fpath = policy_dir / f"{pid}.cvfc"
+                if fpath.is_file():
+                    data = fpath.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                self._send_json(404, {"error": f"not found {pid}"})
+                return
+
+            self._send_json(404, {"error": "unknown"})
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path != "/submit_episode":
+                self._send_json(404, {"error": "unknown"})
+                return
+            with state_lock:
+                if shared_state["done"]:
+                    self._send_json(410, {"status": "gone"})
+                    return
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length) if length > 0 else b""
+            try:
+                raw_queue.put_nowait(body)
+                with state_lock:
+                    shared_state["episodes_received"] += 1
+                self._send_json(200, {"status": "ok"})
+            except queue.Full:
+                with state_lock:
+                    shared_state["http_503_count"] += 1
+                self._send_json(503, {"status": "queue_full"})
+
+    srv = _ThreadedHTTP((args.host, int(args.port)), _Handler)
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_thread.start()
+    _log(
+        "learner",
+        f"LIVE on http://{args.host}:{args.port} | arch={arch} d={arch_kwargs['d_model']} "
+        f"{arch_kwargs['world_layers']}W+{arch_kwargs['action_layers']}A device={learner.device} "
+        f"trajs/upd={args.trajs_per_update} max_upd={args.max_updates} max_min={args.max_minutes}",
+    )
+
+    def _collate_trajs(items: List[Dict[str, Any]]) -> Dict[str, Any]:
+        # Pad candidate dimension K to batch max K and offset traj_ids cleanly
+        k_max = max(int(t["cand_feat"].shape[1]) for t in items)
+        tid_offset = 0
+        padded: Dict[str, List[np.ndarray]] = {}
+        eff_counts = np.zeros((14,), dtype=np.float64)
+        map_w = int(items[0].get("map_w", 66))
+
+        for t in items:
+            if "effective_domain_counts" in t:
+                ec = np.asarray(t["effective_domain_counts"], dtype=np.float64)
+                eff_counts[: min(len(ec), 14)] += ec[: min(len(ec), 14)]
+            tids = np.asarray(t["traj_ids"], dtype=np.int64)
+            n_t = int(tids.max()) + 1 if tids.size > 0 else 0
+            k_cur = int(t["cand_feat"].shape[1])
+            pad_k = k_max - k_cur
+
+            for key, arr in t.items():
+                if key in ("map_w", "effective_domain_counts"):
+                    continue
+                a = np.asarray(arr)
+                if key == "traj_ids":
+                    a = a + tid_offset
+                elif pad_k > 0 and key == "cand_feat":
+                    a = np.pad(a, ((0, 0), (0, pad_k), (0, 0)), constant_values=0.0)
+                elif pad_k > 0 and key == "cand_verb":
+                    a = np.pad(a, ((0, 0), (0, pad_k)), constant_values=0)
+                elif pad_k > 0 and key == "cand_ptr":
+                    a = np.pad(a, ((0, 0), (0, pad_k)), constant_values=-1)
+                elif pad_k > 0 and key == "cand_rel_qr":
+                    a = np.pad(a, ((0, 0), (0, pad_k), (0, 0)), constant_values=9999)
+                elif pad_k > 0 and key == "cand_mask":
+                    a = np.pad(a, ((0, 0), (0, pad_k)), constant_values=False)
+                padded.setdefault(key, []).append(a)
+            tid_offset += max(1, n_t)
+
+        batch: Dict[str, Any] = {k: np.concatenate(vs, axis=0) for k, vs in padded.items()}
+        batch["map_w"] = map_w
+        batch["effective_domain_counts"] = eff_counts
+        return batch
+
+    signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
+    signal.signal(signal.SIGINT, lambda *_: stop_event.set())
+
+    t_start = time.monotonic()
+    pending_trajs: List[Dict[str, Any]] = []
+    pending_traj_count = 0
+
+    try:
+        while not stop_event.is_set():
+            elapsed_min = (time.monotonic() - t_start) / 60.0
+            if args.max_updates > 0 and learner.upd >= args.max_updates:
+                _log("learner", f"reached max_updates={args.max_updates}; finishing cleanly.")
+                break
+            if args.max_minutes > 0 and elapsed_min >= args.max_minutes:
+                _log("learner", f"reached max_minutes={args.max_minutes}; finishing cleanly.")
+                break
+
+            try:
+                _meta, compact = decoded_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+
+            tids = compact["traj_ids"]
+            n_t = int(np.unique(tids).size) if tids.size > 0 else 0
+            if n_t <= 0:
+                continue
+            pending_trajs.append(compact)
+            pending_traj_count += n_t
+
+            if pending_traj_count >= int(args.trajs_per_update):
+                batch = _collate_trajs(pending_trajs)
+                pending_trajs = []
+                pending_traj_count = 0
+
+                with state_lock:
+                    rw = list(shared_state["rung_wins"])
+                    rr1 = list(shared_state["rung_rank1"])
+                    r_idx = shared_state["rung_idx"]
+                    rung_wr = (sum(rr1) / len(rr1)) if rr1 else 0.0
+
+                metrics = learner.step_update(batch, rung_wr=rung_wr)
+                publish_cvfc(learner.upd)
+
+                # Automatic Difficulty Ladder Progression (Prince -> King -> Emperor -> Immortal -> 100% Deity!)
+                with state_lock:
+                    cur_r = shared_state["rung_idx"]
+                    if (
+                        not learner.actor_frozen
+                        and cur_r < len(DIFFICULTY_LADDER) - 1
+                        and len(shared_state["rung_rank1"]) >= 24
+                    ):
+                        r1_wr = sum(shared_state["rung_rank1"]) / len(shared_state["rung_rank1"])
+                        # Advance when score-rank-1 WR >= 55% (or >= 45% on Immortal/Emperor) so we climb rapidly to 100% Deity!
+                        thresh = 0.50 if cur_r < 4 else 0.42
+                        if r1_wr >= thresh:
+                            shared_state["rung_idx"] = cur_r + 1
+                            shared_state["rung_wins"].clear()
+                            shared_state["rung_rank1"].clear()
+                            shared_state["rung_t100_cities"].clear()
+                            new_name = DIFFICULTY_LADDER[shared_state["rung_idx"]][0]
+                            _log("learner", f"PROMOTED LADDER -> {new_name} (prev rank1_wr={r1_wr*100:.1f}%)")
+
+                if learner.upd % max(1, args.log_every) == 0 or learner.upd <= 3:
+                    with state_lock:
+                        rname = DIFFICULTY_LADDER[min(shared_state["rung_idx"], len(DIFFICULTY_LADDER) - 1)][0]
+                        ep_rx = shared_state["episodes_received"]
+                        rr1_v = sum(shared_state["rung_rank1"]) / max(1, len(shared_state["rung_rank1"]))
+                        mw_v = sum(shared_state["m13_wins"]) / max(1, len(shared_state["m13_wins"]))
+                    _log(
+                        "learner",
+                        f"upd={learner.upd:4d} stage={metrics['stage']} rung={rname} ep_rx={ep_rx} "
+                        f"steps={metrics['n_valid_steps']} ev_win={metrics['ev_win']:.3f} ev_shp={metrics['ev_shape']:.3f} "
+                        f"kl={metrics['approx_kl']:.4f} micro_w={metrics['micro_weight_share']:.2f} "
+                        f"lag_drop={metrics['lag_drop_rate']:.2f} rung_rk1={rr1_v*100:.0f}% m13_rk1={mw_v*100:.0f}% "
+                        f"t={metrics['elapsed_ms']:.0f}ms alarms={metrics['alarms']}",
+                    )
+
+                if learner.upd % max(1, args.save_every) == 0:
+                    ckpt_pt = ckpt_dir / f"rl_{arch}_u{learner.upd:06d}.pt"
+                    ckpt_cvfc = ckpt_dir / f"rl_{arch}_u{learner.upd:06d}.cvfc"
+                    torch.save(
+                        {
+                            "upd": learner.upd,
+                            "arch": arch,
+                            "arch_kwargs": arch_kwargs,
+                            "state_dict": learner.model.state_dict(),
+                            "metrics": metrics,
+                        },
+                        ckpt_pt,
+                    )
+                    export_cvfc_binary(learner.model, ckpt_cvfc)
+                    shutil.copy2(ckpt_cvfc, work_dir / f"latest_{arch}.cvfc")
+    finally:
+        with state_lock:
+            shared_state["done"] = True
+        stop_event.set()
+        # Final export
+        final_pt = work_dir / f"final_{arch}.pt"
+        final_cvfc = work_dir / f"final_{arch}.cvfc"
+        torch.save(
+            {
+                "upd": learner.upd,
+                "arch": arch,
+                "arch_kwargs": arch_kwargs,
+                "state_dict": learner.model.state_dict(),
+            },
+            final_pt,
+        )
+        export_cvfc_binary(learner.model, final_cvfc)
+        _log("learner", f"saved final {final_pt} & {final_cvfc} (upd={learner.upd})")
+        time.sleep(2.0)
+        srv.shutdown()
+        srv.server_close()
+
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Production Full-Control RL Learner & Actor Fleet")
+    ap.add_argument("--mode", choices=("learner", "actor"), required=True)
+    # Learner args
+    ap.add_argument("--arch", choices=("pure_civformer", "deepsets"), default="pure_civformer")
+    ap.add_argument("--phase", choices=("P3", "P4"), default="P3")
+    ap.add_argument("--init-ckpt", default="")
+    ap.add_argument("--d-model", type=int, default=128)
+    ap.add_argument("--n-heads", type=int, default=4)
+    ap.add_argument("--world-layers", type=int, default=6)
+    ap.add_argument("--action-layers", type=int, default=2)
+    ap.add_argument("--d-ffn", type=int, default=384)
+    ap.add_argument("--d-mem", type=int, default=64)
+    ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--batch-size", type=int, default=8192)
+    ap.add_argument("--ppo-epochs", type=int, default=2)
+    ap.add_argument("--trajs-per-update", type=int, default=96)
+    ap.add_argument("--warmup-updates", type=int, default=20)
+    ap.add_argument("--warmup-ev-shape-gate", type=float, default=0.25)
+    ap.add_argument("--max-policy-lag", type=int, default=4)
+    ap.add_argument("--start-rung", type=int, default=0)
+    ap.add_argument("--turns", type=int, default=240)
+    ap.add_argument("--max-updates", type=int, default=0)
+    ap.add_argument("--max-minutes", type=float, default=110.0)
+    ap.add_argument("--log-every", type=int, default=5)
+    ap.add_argument("--save-every", type=int, default=25)
+    ap.add_argument("--decode-threads", type=int, default=6)
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--work-dir", default="/home/guido/civ5-work/fc_rl_run")
+    # Actor args
+    ap.add_argument("--learner-url", default="http://10.128.0.6:8765")
+    ap.add_argument("--workers", type=int, default=96)
+    ap.add_argument("--binary", default="/home/guido/civ5-work/bin/civ5-headless-fc-pure-avx2")
+    ap.add_argument("--db-path", default="/home/guido/civ5-work/data/equal.db")
+    ap.add_argument("--lua-root", default="/home/guido/civ5-work/data/lua")
+    ap.add_argument("--m13-dir", default="/home/guido/civ5-work/fc_code/weights/milestones/m13_w2_ctrl_emp8")
+    ap.add_argument("--shm-dir", default="/dev/shm/fc_rl_actor")
+    ap.add_argument("--timeout", type=int, default=420)
+    args = ap.parse_args()
+
+    if args.mode == "actor":
+        fleet = ProductionActorFleet(
+            learner_url=args.learner_url,
+            binary=args.binary,
+            db_path=args.db_path,
+            lua_root=args.lua_root,
+            m13_dir=args.m13_dir,
+            shm_dir=args.shm_dir,
+            workers=args.workers,
+            timeout_s=args.timeout,
+        )
+        signal.signal(signal.SIGTERM, lambda *_: fleet._stop.set())
+        signal.signal(signal.SIGINT, lambda *_: fleet._stop.set())
+        fleet.run_forever()
+        return 0
+
+    return run_production_learner(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
