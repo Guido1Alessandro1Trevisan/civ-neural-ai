@@ -635,6 +635,17 @@ def run_production_learner(args: argparse.Namespace) -> int:
 
                 # Write to /dev/shm tempfile briefly or pass directly via BytesIO?
                 # cpp_fct1_to_rl_trajectory takes a path; /dev/shm write+read is <0.3ms!
+                st_meta = meta.get("stats", {}) if isinstance(meta, dict) else {}
+                ext_rk_map = (
+                    {0: int(st_meta["seat0_rank"])}
+                    if int(meta.get("fc_mask", 63)) == 1 and 1 <= int(st_meta.get("seat0_rank", 0)) <= 6
+                    else None
+                )
+                ext_won_map = (
+                    {0: bool(st_meta.get("won", False))}
+                    if int(meta.get("fc_mask", 63)) == 1
+                    else None
+                )
                 with tempfile.NamedTemporaryFile(dir="/dev/shm" if os.path.isdir("/dev/shm") else None, suffix=".fct1") as tf:
                     tf.write(fct1_bytes)
                     tf.flush()
@@ -642,6 +653,8 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         tf.name,
                         policy_lag=lag,
                         allow_truncated=True,
+                        external_rank_by_seat=ext_rk_map,
+                        external_won_by_seat=ext_won_map,
                     )
 
                 n_steps = int(traj["domain_id"].shape[0])

@@ -1059,6 +1059,8 @@ def cpp_fct1_to_rl_trajectory(
     policy_lag: int = 0,
     include_teacher: bool = False,
     allow_truncated: bool = False,
+    external_rank_by_seat: Optional[Mapping[int, int]] = None,
+    external_won_by_seat: Optional[Mapping[int, bool]] = None,
 ) -> Dict[str, Any]:
     """Convert a single C++ `.fct1` stream into the exact rollout dict for `fc_rl_learner.py`.
 
@@ -1154,6 +1156,25 @@ def cpp_fct1_to_rl_trajectory(
     delta_local = np.zeros((n_steps,), dtype=np.float32)
     seats_arr = np.zeros((n_steps,), dtype=np.int64)
 
+    # Compute exact multi-seat relative rank (1..N) when >= 2 seats are recorded in the same game
+    # (6-seat Full-Control self-play emits all 6 seats' oc.real_vts + final world frames!).
+    inferred_rank_by_seat: Dict[int, int] = {}
+    if len(seat_slices) >= 2:
+        seat_scores: List[Tuple[float, int]] = []
+        for s_id, _st, _en in seat_slices:
+            oc_s = stream.outcome_by_seat.get(s_id)
+            _, _last_dec, last_w = ordered_pairs[_en - 1]
+            base_vts = float(oc_s.real_vts) if (oc_s is not None and math.isfinite(oc_s.real_vts)) else 0.0
+            emp_proxy = _estimate_empire_vts_proxy(last_w.feat[WORLD_SLOT_EMP])
+            if oc_s is not None and oc_s.won_flag:
+                base_vts += 100_000.0
+            seat_scores.append((base_vts + 50.0 * emp_proxy, s_id))
+        seat_scores.sort(key=lambda x: x[0], reverse=True)
+        for rk_i, (_sc, s_id) in enumerate(seat_scores, start=1):
+            inferred_rank_by_seat[s_id] = rk_i
+
+    _RANK_REWARDS_6 = {1: 0.85, 2: 0.35, 3: 0.05, 4: -0.25, 5: -0.60, 6: -1.00}
+
     for seat_ord, (s_id, start, end) in enumerate(seat_slices):
         tid = int(traj_id_offset) + seat_ord
         prev_mem_vec = np.zeros((D_MEM,), dtype=np.float32)
@@ -1209,24 +1230,38 @@ def cpp_fct1_to_rl_trajectory(
                 prev_pot = cur_pot
                 prev_turn_seen = dec.turn
 
-        # Attach terminal win/loss reward & done/truncated flags on final step of this seat's trajectory
+        # Attach true competitive terminal reward in [-1.0, +1.25] & done/truncated flags
         last_idx = end - 1
         oc = stream.outcome_by_seat.get(s_id)
+        ext_won = bool(external_won_by_seat.get(s_id, False)) if external_won_by_seat else False
+        ext_rk = int(external_rank_by_seat.get(s_id, 0)) if external_rank_by_seat else 0
         if oc is not None:
             dones[last_idx] = True
-            has_winner = oc.won_flag or (oc.victory_type >= 0 and oc.victory_type < 10 and oc.final_rank > 0)
-            if oc.won_flag:
+            won_now = bool(oc.won_flag) or ext_won
+            has_winner = won_now or (oc.victory_type >= 0 and oc.victory_type < 10 and oc.final_rank > 0)
+            if won_now:
                 rewards_win[last_idx] = 1.0
                 truncated[last_idx] = False
             elif has_winner:
                 rewards_win[last_idx] = -1.0
                 truncated[last_idx] = False
             else:
-                rewards_win[last_idx] = -1.0 if oc.final_rank > 1 else 0.0
-                truncated[last_idx] = (oc.final_rank == 0)
+                eff_rk = ext_rk if 1 <= ext_rk <= 6 else (
+                    int(oc.final_rank) if 1 <= int(oc.final_rank) <= 6 else inferred_rank_by_seat.get(s_id, 0)
+                )
+                if 1 <= eff_rk <= 6:
+                    rewards_win[last_idx] = float(_RANK_REWARDS_6[eff_rk])
+                    truncated[last_idx] = False
+                else:
+                    rewards_win[last_idx] = -1.0 if oc.final_rank > 1 else 0.0
+                    truncated[last_idx] = (oc.final_rank == 0)
         else:
             dones[last_idx] = True
-            truncated[last_idx] = True
+            if 1 <= ext_rk <= 6:
+                rewards_win[last_idx] = float(_RANK_REWARDS_6[ext_rk])
+                truncated[last_idx] = False
+            else:
+                truncated[last_idx] = True
 
     return {
         "world_feat": world_feat,
