@@ -145,32 +145,32 @@ _TIER_SPECS: Dict[str, DomainRLSpec] = {
         tier="core_macro",
         clip_low=0.15,
         clip_high=0.28,
-        init_ent_coef=0.012,
-        ent_floor_ratio=0.35,
+        init_ent_coef=0.0005,
+        ent_floor_ratio=0.05,
         kl_abort=0.05,
     ),
     "rare_strategic": DomainRLSpec(
         tier="rare_strategic",
         clip_low=0.10,
         clip_high=0.20,
-        init_ent_coef=0.015,
-        ent_floor_ratio=0.35,
+        init_ent_coef=0.0002,
+        ent_floor_ratio=0.00,
         kl_abort=0.025,
     ),
     "worker_settler": DomainRLSpec(
         tier="worker_settler",
         clip_low=0.18,
         clip_high=0.28,
-        init_ent_coef=0.012,
-        ent_floor_ratio=0.25,
+        init_ent_coef=0.0005,
+        ent_floor_ratio=0.05,
         kl_abort=0.04,
     ),
     "tactical_micro": DomainRLSpec(
         tier="tactical_micro",
         clip_low=0.20,
         clip_high=0.28,
-        init_ent_coef=0.005,
-        ent_floor_ratio=0.20,
+        init_ent_coef=0.0003,
+        ent_floor_ratio=0.05,
         kl_abort=0.06,
     ),
 }
@@ -1094,9 +1094,9 @@ class PerDomainEntropyController:
 
     def __init__(
         self,
-        min_coef: float = 1e-4,
-        max_coef: float = 0.03,
-        step_lr: float = 0.05,
+        min_coef: float = 1e-5,
+        max_coef: float = 0.0015,
+        step_lr: float = 0.02,
     ) -> None:
         self.min_coef = float(min_coef)
         self.max_coef = float(max_coef)
@@ -1351,8 +1351,6 @@ def compute_balanced_cispo_loss(
         surr1 = ratio * adv_d
         surr2 = ratio_clipped * adv_d
         cispo_d = -torch.minimum(surr1, surr2).mean()
-        if adv_normalizer is not None:
-            cispo_d = adv_normalizer.clamp_domain_loss(d, cispo_d, update_ema=update_ema_stats)
 
         actor_loss = actor_loss + w_d * cispo_d
 
@@ -1393,9 +1391,9 @@ def compute_balanced_cispo_loss(
                 ent_controller.update(d, float(ent_d.detach().item()), floor_d)
         else:
             ent_coef_d = spec.init_ent_coef
-        # Extra hinge push when entropy dips below floor
-        floor_hinge = F.relu(torch.tensor(floor_d, device=dev, dtype=torch.float32) - ent_d)
-        ent_bonus_total = ent_bonus_total + w_d * (ent_coef_d * ent_d - 0.05 * floor_hinge)
+        # Gentle hinge push only when entropy collapses below a tiny safety floor (0.00 on rare_strategic)
+        floor_hinge = F.relu(torch.tensor(floor_d, device=dev, dtype=torch.float32) - ent_d) if floor_d > 0.0 else torch.zeros((), device=dev, dtype=torch.float32)
+        ent_bonus_total = ent_bonus_total + w_d * (ent_coef_d * ent_d - 0.002 * floor_hinge)
 
     total_loss = actor_loss + kl_bc_total + kl_ema_total - ent_bonus_total + float(value_coef) * val_loss
     micro_weight_share = float(
