@@ -746,8 +746,8 @@ class FullControlRLLearner:
         self.rng = np.random.default_rng(int(self.cfg.seed))
 
         self.upd: int = 0
-        self.unfreeze_upd: Optional[int] = None
         self.actor_frozen: bool = self.cfg.warmup_updates > 0
+        self.unfreeze_upd: Optional[int] = None if self.actor_frozen else 0
         self._apply_freeze_state()
 
         self.last_metrics: Dict[str, Any] = {}
@@ -1215,6 +1215,7 @@ class FullControlRLLearner:
             "upd": self.upd,
             "stage": stage,
             "actor_frozen": self.actor_frozen,
+            "actor_lr": self._current_actor_lr(),
             "just_unfroze": just_unfroze,
             "n_steps": n_steps,
             "n_valid_steps": int(valid_idx.numel()),

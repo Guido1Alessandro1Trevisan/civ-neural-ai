@@ -605,7 +605,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         "players": 6,
                         "turns": int(args.turns),
                         "seed": seed,
-                        "temp": 1.0,
+                        "temp": 1.0 if opp_kind == "self_play" else 0.70,
                     }
                 )
         return specs
@@ -938,7 +938,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         mw_v = sum(shared_state["m13_wins"]) / max(1, len(shared_state["m13_wins"]))
                     _log(
                         "learner",
-                        f"upd={learner.upd:4d} stage={metrics['stage']} rung={rname} ep_rx={ep_rx} "
+                        f"upd={learner.upd:4d} stage={metrics['stage']} lr={metrics.get('actor_lr', 0.0):.1e} rung={rname} ep_rx={ep_rx} "
                         f"steps={metrics['n_valid_steps']} ev_win={metrics['ev_win']:.3f} ev_shp={metrics['ev_shape']:.3f} "
                         f"kl={metrics['approx_kl']:.4f} micro_w={metrics['micro_weight_share']:.2f} "
                         f"lag_drop={metrics['lag_drop_rate']:.2f} rung_rk1={rr1_v*100:.0f}% m13_rk1={mw_v*100:.0f}% "
