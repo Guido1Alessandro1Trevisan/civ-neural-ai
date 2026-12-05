@@ -72,6 +72,8 @@ struct EmpireProdSummary {
     int   num_settlers;
     int   num_combat_units;
     int   num_ranged_units;
+    int   num_melee_units;
+    int   num_siege_units;
     int   num_naval_units;
     int   num_trade_units_total;
     int   max_trade_routes;
@@ -93,6 +95,8 @@ struct EmpireProdSummary {
           num_settlers(0),
           num_combat_units(0),
           num_ranged_units(0),
+          num_melee_units(0),
+          num_siege_units(0),
           num_naval_units(0),
           num_trade_units_total(0),
           max_trade_routes(0),
@@ -134,6 +138,7 @@ inline EmpireProdSummary CollectEmpireSummary(CvPlayer& kPlayer) {
                     if (pkUnit->IsFound()) ++s.num_settlers;
                     if (pkUnit->GetWorkRate() > 0 && pkUnit->GetDomainType() == DOMAIN_LAND) ++s.num_workers;
                     if (pkUnit->IsTrade()) ++s.num_trade_units_total;
+                    if (pkUnit->GetDefaultUnitAIType() == UNITAI_CITY_BOMBARD) ++s.num_siege_units;
                 }
             }
         }
@@ -147,7 +152,14 @@ inline EmpireProdSummary CollectEmpireSummary(CvPlayer& kPlayer) {
         if (pUnit->isTrade() && !pUnit->IsAutomated() && pUnit->GetAutomateType() != AUTOMATE_TRADE) ++s.num_trade_units_total;
         if (pUnit->IsCombatUnit()) {
             ++s.num_combat_units;
-            if (pUnit->IsCanAttackRanged()) ++s.num_ranged_units;
+            const bool bSiege = (pUnit->getUnitInfo().GetDefaultUnitAIType() == UNITAI_CITY_BOMBARD);
+            if (bSiege) {
+                ++s.num_siege_units;
+            } else if (pUnit->IsCanAttackRanged()) {
+                ++s.num_ranged_units;
+            } else if (pUnit->getDomainType() == DOMAIN_LAND) {
+                ++s.num_melee_units;
+            }
             if (pUnit->getDomainType() == DOMAIN_SEA) ++s.num_naval_units;
         }
     }
@@ -760,9 +772,12 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
             const bool isNaval     = (pkU->GetDomainType() == DOMAIN_SEA && !isTrade && !isWorkBoat);
             const bool isAir       = (pkU->GetDomainType() == DOMAIN_AIR);
             const bool isSiege     = (pkU->GetDefaultUnitAIType() == UNITAI_CITY_BOMBARD);
-            const bool isRanged    = (pkU->GetRangedCombat() > 0 && !isAir);
+            const bool isRanged    = (pkU->GetRangedCombat() > 0 && !isAir && !isSiege);
             const bool isCombat    = (pkU->GetCombat() > 0 || pkU->GetRangedCombat() > 0);
             const bool isScout     = (pkU->GetDefaultUnitAIType() == UNITAI_EXPLORE);
+            const bool isMelee     = (isCombat && !isRanged && !isSiege && !isNaval && !isAir && !isScout);
+            const bool isBankrupt  = (summary.net_gpt <= -3 && summary.treasury_gold < 90);
+            const bool isCashTight = (summary.net_gpt < 0 && summary.treasury_gold < 120);
 
             float val = 0.25f;
             float urgency = 0.0f;
@@ -784,24 +799,44 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
                 synergy = needWorker ? 0.90f : 0.0f;
             } else if (isTrade) {
                 const bool hasSlot = (summary.num_trade_units_total < summary.max_trade_routes);
-                val = hasSlot ? 1.35f : 0.05f;
+                val = hasSlot ? (isCashTight ? 1.95f : 1.35f) : 0.05f;
                 synergy = hasSlot ? 1.00f : 0.0f;
+                if (hasSlot && isCashTight) {
+                    urgency += isBankrupt ? 1.25f : 0.75f;
+                }
             } else if (isCombat) {
                 const float strNorm = empire_detail::ClampF(
                     static_cast<float>(std::max(pkU->GetCombat(), pkU->GetRangedCombat())) / 60.0f, 0.0f, 2.0f);
                 const int desiredMil = std::max(3, summary.num_cities * 2 + summary.num_major_wars * 3);
                 const bool needMil = (summary.num_combat_units < desiredMil) || underThreat || summary.num_major_wars > 0;
-                val = (needMil ? 0.85f : 0.20f) + 0.45f * strNorm + (isRanged ? 0.20f : 0.0f);
+                const bool needMeleeBlocker = (summary.num_melee_units < std::max(2, summary.num_ranged_units / 2 + 1));
+                const bool siegeAllowed = (!underThreat && summary.num_siege_units < 2 &&
+                                           summary.num_melee_units >= 2 && summary.num_ranged_units >= 2);
+                val = (needMil ? 0.85f : 0.20f) + 0.45f * strNorm;
+                if (isSiege) {
+                    if (!siegeAllowed) {
+                        val -= 1.20f;
+                    } else {
+                        val += 0.10f;
+                    }
+                } else if (isRanged) {
+                    val += (summary.num_ranged_units <= summary.num_melee_units + 3) ? 0.25f : -0.10f;
+                } else if (isMelee && needMil && needMeleeBlocker) {
+                    val += 0.35f;
+                }
                 if (isScout && turn < 40 && summary.num_combat_units < 3) {
                     val += 0.45f;
                 }
-                if (underThreat) {
-                    urgency += 1.60f + (isRanged ? 0.35f : 0.0f);
-                } else if (summary.num_major_wars > 0) {
+                if (underThreat && !isSiege) {
+                    urgency += 1.60f + (isRanged ? 0.35f : (isMelee && summary.num_melee_units < 2 ? 0.45f : 0.0f));
+                } else if (summary.num_major_wars > 0 && !isSiege) {
                     urgency += 0.85f;
                 }
                 if (nearSupplyCap && !underThreat) {
                     val -= 0.90f;
+                }
+                if (isBankrupt && !underThreat && summary.num_combat_units >= std::max(3, summary.num_cities * 2)) {
+                    val -= 0.80f;
                 }
             } else if (isWorkBoat && isCoastal) {
                 val = 0.55f;
@@ -872,7 +907,20 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
             if (isFoodBldg) { val += 0.75f; synergy += 0.60f; }
             if (isCultBldg) { val += 0.55f; synergy += 0.30f; }
             if (isFaithBldg && turn < 120) { val += 0.45f; synergy += 0.25f; }
-            if (isGoldBldg) { val += (summary.net_gpt < 5 ? 0.80f : 0.35f); }
+            if (isGoldBldg) {
+                const bool isBankrupt = (summary.net_gpt <= -3 && summary.treasury_gold < 90);
+                if (isBankrupt) {
+                    val += 1.35f;
+                    urgency += 1.15f;
+                } else if (summary.net_gpt < 0) {
+                    val += 0.85f;
+                    urgency += 0.35f;
+                } else if (summary.net_gpt < 5) {
+                    val += 0.65f;
+                } else {
+                    val += 0.35f;
+                }
+            }
             if (isHapBldg)  {
                 val += (summary.is_unhappy ? 1.25f : (summary.excess_happiness < 4 ? 0.65f : 0.25f));
                 if (summary.is_unhappy) urgency += 1.25f;
@@ -958,13 +1006,14 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
 
             const bool isSciProc  = (pkM->getProductionToYieldModifier(YIELD_SCIENCE) > 0);
             const bool isGoldProc = (pkM->getProductionToYieldModifier(YIELD_GOLD) > 0);
-            const float val = isSciProc ? 0.35f : (isGoldProc && summary.net_gpt < 0 ? 0.50f : 0.20f);
+            const bool isBankrupt = (summary.net_gpt <= -5 && summary.treasury_gold < 60);
+            const float val = isSciProc ? 0.35f : (isGoldProc && isBankrupt ? 1.05f : (isGoldProc && summary.net_gpt < -2 ? 0.50f : 0.20f));
 
             Candidate c = MakeCandidate(m, static_cast<int>(ORDER_MAINTAIN), pCity->getX(), pCity->getY(),
                                         empire_detail::SafeStr(pkM->GetType(), "PROCESS"));
             c.feat[0]  = val;
             c.feat[1]  = 0.1f;
-            c.feat[2]  = (isGoldProc && summary.net_gpt < -5) ? 0.6f : 0.0f;
+            c.feat[2]  = (isGoldProc && isBankrupt) ? 0.95f : ((isGoldProc && summary.net_gpt < -5) ? 0.6f : 0.0f);
             c.feat[3]  = 0.2f;
             c.feat[4]  = isSciProc ? 0.4f : 0.1f;
             c.feat[5]  = 0.0f;

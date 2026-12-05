@@ -630,12 +630,17 @@ def run_production_learner(args: argparse.Namespace) -> int:
                     else:
                         opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_DEITY", 100, "deity_100"
                 elif args.phase == "P4" and args.curriculum == "progressive":
-                    # Auto-promoting Progressive Ladder: 15% 6-seat self-play (~45% of trajs),
-                    # 10% Fair Prince retention, 75% current ladder rung (~55% of trajs directly vs boss!)
+                    # Auto-promoting ZPD Progressive Ladder:
+                    # 15% 6-seat self-play (~45% of trajs), 10% Fair Prince retention,
+                    # 15% previous rung (when r_idx >= 2) for positive boss-win gradient signal,
+                    # 60% (or 75% when r_idx < 2) current ladder rung!
                     if slot < 3:
                         opp_kind, fc_mask, h, pct, rlabel = "self_play", 63, "HANDICAP_PRINCE", 100, "self_play_6seat"
                     elif slot < 5:
                         opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_PRINCE", 100, "fair_prince"
+                    elif slot < 8 and r_idx >= 2:
+                        prev_name, prev_h, prev_pct = DIFFICULTY_LADDER[r_idx - 1]
+                        opp_kind, fc_mask, h, pct, rlabel = "cp", 1, prev_h, prev_pct, prev_name
                     else:
                         opp_kind, fc_mask, h, pct, rlabel = "cp", 1, opp_h, opp_pct, rung_name
                 elif args.phase == "P4":
@@ -1039,8 +1044,8 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         and len(shared_state["rung_rank1"]) >= 24
                     ):
                         r1_wr = sum(shared_state["rung_rank1"]) / len(shared_state["rung_rank1"])
-                        # Advance when score-rank-1 WR >= 55% (or >= 45% on Immortal/Emperor) so we climb rapidly to 100% Deity!
-                        thresh = 0.50 if cur_r < 4 else 0.42
+                        # Advance when Zero-Wonder VTS rank-1 WR >= 50% (or >= 45% on Emperor-100+/Immortal/Deity-50)
+                        thresh = 0.50 if cur_r < 4 else 0.45
                         if r1_wr >= thresh:
                             shared_state["rung_idx"] = cur_r + 1
                             shared_state["rung_wins"].clear()

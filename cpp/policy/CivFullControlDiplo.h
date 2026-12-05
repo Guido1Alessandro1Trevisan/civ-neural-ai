@@ -47,7 +47,8 @@ enum ProactiveDiploAction {
     DIPLO_DECLARE_WAR          = 2,
     DIPLO_PROPOSE_LUXURY_SWAP  = 3,
     DIPLO_PROPOSE_OPEN_BORDERS = 4,
-    DIPLO_DENOUNCE             = 5
+    DIPLO_DENOUNCE             = 5,
+    DIPLO_BRIBE_WAR            = 6
 };
 
 enum IncomingDealAction {
@@ -249,6 +250,7 @@ inline bool CommitDeal(PlayerTypes eFrom, PlayerTypes eTo, CvDeal& kDeal) {
 struct LuxuryTradeProposal {
     bool          valid;
     ResourceTypes our_lux;    // NO_RESOURCE when buying rival's surplus luxury with our GPT
+    int           our_res_qty;
     ResourceTypes their_lux;  // NO_RESOURCE when selling for rival GPT/gold
     int           their_gpt;
     int           their_gold;
@@ -258,6 +260,7 @@ struct LuxuryTradeProposal {
     LuxuryTradeProposal()
         : valid(false),
           our_lux(NO_RESOURCE),
+          our_res_qty(1),
           their_lux(NO_RESOURCE),
           their_gpt(0),
           their_gold(0),
@@ -291,10 +294,11 @@ inline bool BuildLuxuryDeal(PlayerTypes eMyPlayer,
     if (prop.our_lux == NO_RESOURCE) {
         return false;
     }
-    if (!kDealOut.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_RESOURCES, prop.our_lux, 1)) {
+    const int iQty = (prop.our_res_qty > 0) ? prop.our_res_qty : 1;
+    if (!kDealOut.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_RESOURCES, prop.our_lux, iQty)) {
         return false;
     }
-    kDealOut.AddResourceTrade(eMyPlayer, prop.our_lux, 1, prop.deal_duration);
+    kDealOut.AddResourceTrade(eMyPlayer, prop.our_lux, iQty, prop.deal_duration);
 
     if (prop.their_lux != NO_RESOURCE) {
         if (!kDealOut.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_RESOURCES, prop.their_lux, 1)) {
@@ -395,45 +399,405 @@ inline LuxuryTradeProposal FindSurplusLuxuryTrade(const CvPlayer& kPlayer, const
         }
     }
 
-    if (ourSurplus.empty()) {
+    if (!ourSurplus.empty()) {
+        // Priority 3: Sell surplus luxury for rival GPT (try 7, 5, 3 GPT)
+        static const int kGptTiers[3] = {7, 5, 3};
+        for (int t = 0; t < 3; ++t) {
+            LuxuryTradeProposal cand;
+            cand.our_lux       = ourSurplus[0];
+            cand.our_res_qty   = 1;
+            cand.their_gpt     = kGptTiers[t];
+            cand.deal_duration = best.deal_duration;
+            CvDeal kDeal(eMyPlayer, eOther);
+            if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
+                RivalAcceptsTradeDeal(eOther, kDeal)) {
+                cand.valid = true;
+                return cand;
+            }
+        }
+
+        // Priority 4: Sell surplus luxury for rival lump gold (try 200, 140, 90 gold)
+        static const int kGoldTiers[3] = {200, 140, 90};
+        CvTreasury* pOtherTreas = kOther.GetTreasury();
+        const int iOtherGold = (pOtherTreas != NULL) ? pOtherTreas->GetGold() : 0;
+        for (int t = 0; t < 3; ++t) {
+            if (iOtherGold < kGoldTiers[t]) {
+                continue;
+            }
+            LuxuryTradeProposal cand;
+            cand.our_lux       = ourSurplus[0];
+            cand.our_res_qty   = 1;
+            cand.their_gold    = kGoldTiers[t];
+            cand.deal_duration = best.deal_duration;
+            CvDeal kDeal(eMyPlayer, eOther);
+            if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
+                RivalAcceptsTradeDeal(eOther, kDeal)) {
+                cand.valid = true;
+                return cand;
+            }
+        }
+    }
+
+    // Priority 5: Sell spare strategic resources (Horses/Iron/Coal/Oil/Alum) for rival GPT or lump gold.
+    // Standard human-Deity income lever: cures early -GPT bankruptcy and funds military upgrades!
+    for (int iRes = 0; iRes < iNumRes; ++iRes) {
+        const ResourceTypes eRes = static_cast<ResourceTypes>(iRes);
+        const CvResourceInfo* pkInfo = GC.getResourceInfo(eRes);
+        if (pkInfo == NULL || pkInfo->getResourceUsage() != RESOURCEUSAGE_STRATEGIC) {
+            continue;
+        }
+        const int iMyAvail = kPlayer.getNumResourceAvailable(eRes, /*bIncludeImport*/ false);
+        if (iMyAvail < 2 && !(iMyAvail >= 1 && iMyGpt < 2)) {
+            continue;
+        }
+        const int iQty = (iMyAvail >= 4 && iMyGpt < 4) ? 2 : 1;
+        if (!kProbe.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_RESOURCES, eRes, iQty)) {
+            continue;
+        }
+        // Try rival GPT first (2/unit, then 1/unit)
+        const int stratGptTiers[2] = {2 * iQty, 1 * iQty};
+        for (int t = 0; t < 2; ++t) {
+            LuxuryTradeProposal cand;
+            cand.our_lux       = eRes;
+            cand.our_res_qty   = iQty;
+            cand.their_gpt     = stratGptTiers[t];
+            cand.deal_duration = best.deal_duration;
+            CvDeal kDeal(eMyPlayer, eOther);
+            if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
+                RivalAcceptsTradeDeal(eOther, kDeal)) {
+                cand.valid = true;
+                return cand;
+            }
+        }
+        // Fallback: lump gold (40/unit, then 25/unit)
+        CvTreasury* pOtherTreas2 = kOther.GetTreasury();
+        const int iOtherGold2 = (pOtherTreas2 != NULL) ? pOtherTreas2->GetGold() : 0;
+        const int stratGoldTiers[2] = {40 * iQty, 25 * iQty};
+        for (int t = 0; t < 2; ++t) {
+            if (iOtherGold2 < stratGoldTiers[t]) continue;
+            LuxuryTradeProposal cand;
+            cand.our_lux       = eRes;
+            cand.our_res_qty   = iQty;
+            cand.their_gold    = stratGoldTiers[t];
+            cand.deal_duration = best.deal_duration;
+            CvDeal kDeal(eMyPlayer, eOther);
+            if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
+                RivalAcceptsTradeDeal(eOther, kDeal)) {
+                cand.valid = true;
+                return cand;
+            }
+        }
+    }
+
+    return best;
+}
+
+// Helper: find one tradeable spare luxury (avail > 1) and one spare strategic (avail >= 2) we can offer in deals.
+inline void FindOurSpareTradeables(const CvPlayer& kPlayer,
+                                   const CvPlayer& kOther,
+                                   int iDealDur,
+                                   ResourceTypes& eSpareLuxOut,
+                                   ResourceTypes& eSpareStratOut,
+                                   int& iSpareStratQtyOut) {
+    eSpareLuxOut = NO_RESOURCE;
+    eSpareStratOut = NO_RESOURCE;
+    iSpareStratQtyOut = 0;
+    const PlayerTypes eMyPlayer = kPlayer.GetID();
+    const PlayerTypes eOther    = kOther.GetID();
+    const int iNumRes = GC.getNumResourceInfos();
+    CvDeal kProbe(eMyPlayer, eOther);
+    kProbe.SetDuration(iDealDur);
+    for (int iRes = 0; iRes < iNumRes; ++iRes) {
+        const ResourceTypes eRes = static_cast<ResourceTypes>(iRes);
+        const CvResourceInfo* pkInfo = GC.getResourceInfo(eRes);
+        if (pkInfo == NULL) continue;
+        const ResourceUsageTypes eUsage = pkInfo->getResourceUsage();
+        if (eUsage == RESOURCEUSAGE_LUXURY && eSpareLuxOut == NO_RESOURCE) {
+            const int iMyAvail    = kPlayer.getNumResourceAvailable(eRes, true);
+            const int iTheirAvail = kOther.getNumResourceAvailable(eRes, true);
+            if (iMyAvail > 1 && iTheirAvail == 0 &&
+                kProbe.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_RESOURCES, eRes, 1)) {
+                eSpareLuxOut = eRes;
+            }
+        } else if (eUsage == RESOURCEUSAGE_STRATEGIC && eSpareStratOut == NO_RESOURCE) {
+            const int iMyAvail = kPlayer.getNumResourceAvailable(eRes, false);
+            const int iQty = (iMyAvail >= 3) ? 2 : ((iMyAvail >= 1) ? 1 : 0);
+            if (iQty > 0 &&
+                kProbe.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_RESOURCES, eRes, iQty)) {
+                eSpareStratOut = eRes;
+                iSpareStratQtyOut = iQty;
+            }
+        }
+    }
+}
+
+// Find either a White Peace or an affordable Paid Peace deal (GPT/gold/spare lux/strat, NEVER cities)
+// using ONLY the rival's CvDiplomacyAI & CvDealAI.
+struct PeaceDealProposal {
+    bool   valid;
+    bool   is_paid;
+    int    our_gpt;
+    int    our_gold;
+    ResourceTypes our_res;
+    int    our_res_qty;
+    int    cost_score;
+
+    PeaceDealProposal()
+        : valid(false), is_paid(false), our_gpt(0), our_gold(0),
+          our_res(NO_RESOURCE), our_res_qty(0), cost_score(0) {}
+};
+
+inline bool BuildPeaceDeal(PlayerTypes eMyPlayer,
+                           PlayerTypes eOther,
+                           int iDealDur,
+                           int iPeaceDur,
+                           const PeaceDealProposal& prop,
+                           CvDeal& kDealOut) {
+    kDealOut.ClearItems();
+    kDealOut.SetFromPlayer(eMyPlayer);
+    kDealOut.SetToPlayer(eOther);
+    kDealOut.SetDuration(iDealDur);
+    if (!kDealOut.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_PEACE_TREATY) ||
+        !kDealOut.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_PEACE_TREATY)) {
+        return false;
+    }
+    kDealOut.SetPeaceTreatyType(prop.is_paid ? PEACE_TREATY_ARMISTICE : PEACE_TREATY_WHITE_PEACE);
+    if (prop.is_paid) {
+        kDealOut.SetSurrenderingPlayer(eMyPlayer);
+    }
+    kDealOut.AddPeaceTreaty(eMyPlayer, iPeaceDur);
+    kDealOut.AddPeaceTreaty(eOther, iPeaceDur);
+    CvDealAI* pRivalDealAI = GET_PLAYER(eOther).GetDealAI();
+    if (pRivalDealAI != NULL) {
+        pRivalDealAI->DoAddPlayersAlliesToTreaty(eMyPlayer, &kDealOut);
+    }
+    if (prop.our_gpt > 0) {
+        if (!kDealOut.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_GOLD_PER_TURN, prop.our_gpt, iDealDur)) {
+            return false;
+        }
+        kDealOut.AddGoldPerTurnTrade(eMyPlayer, prop.our_gpt, iDealDur);
+    }
+    if (prop.our_gold > 0) {
+        if (!kDealOut.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_GOLD, prop.our_gold)) {
+            return false;
+        }
+        kDealOut.AddGoldTrade(eMyPlayer, prop.our_gold);
+    }
+    if (prop.our_res != NO_RESOURCE && prop.our_res_qty > 0) {
+        if (!kDealOut.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_RESOURCES, prop.our_res, prop.our_res_qty)) {
+            return false;
+        }
+        kDealOut.AddResourceTrade(eMyPlayer, prop.our_res, prop.our_res_qty, iDealDur);
+    }
+    return true;
+}
+
+inline PeaceDealProposal FindPeaceDeal(const CvPlayer& kPlayer,
+                                       const CvPlayer& kOther,
+                                       int iDealDur,
+                                       int iPeaceDur) {
+    PeaceDealProposal best;
+    const PlayerTypes eMyPlayer = kPlayer.GetID();
+    const PlayerTypes eOther    = kOther.GetID();
+    CvDiplomacyAI* pRivalDiplo  = GET_PLAYER(eOther).GetDiplomacyAI();
+    CvDealAI*      pRivalDealAI = GET_PLAYER(eOther).GetDealAI();
+    if (pRivalDiplo == NULL || pRivalDealAI == NULL) {
+        return best;
+    }
+    if (pRivalDiplo->IsPeaceBlocked(eMyPlayer)) {
         return best;
     }
 
-    // Priority 2: Sell surplus luxury for rival GPT (try 7, 5, 3 GPT)
-    static const int kGptTiers[3] = {7, 5, 3};
-    for (int t = 0; t < 3; ++t) {
-        LuxuryTradeProposal cand;
-        cand.our_lux       = ourSurplus[0];
-        cand.their_gpt     = kGptTiers[t];
-        cand.deal_duration = best.deal_duration;
-        CvDeal kDeal(eMyPlayer, eOther);
-        if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
-            RivalAcceptsTradeDeal(eOther, kDeal)) {
-            cand.valid = true;
-            return cand;
-        }
+    // 1. White peace (preferred, zero cost)
+    if (RivalAcceptsWhitePeace(eMyPlayer, eOther)) {
+        best.valid = true;
+        best.is_paid = false;
+        best.cost_score = 0;
+        return best;
     }
 
-    // Priority 3: Sell surplus luxury for rival lump gold (try 200, 140, 90 gold)
-    static const int kGoldTiers[3] = {200, 140, 90};
-    CvTreasury* pOtherTreas = kOther.GetTreasury();
-    const int iOtherGold = (pOtherTreas != NULL) ? pOtherTreas->GetGold() : 0;
-    for (int t = 0; t < 3; ++t) {
-        if (iOtherGold < kGoldTiers[t]) {
+    // 2. Paid peace when rival is open to concessions (up to PEACE_TREATY_SUBMISSION; never cities!)
+    const PeaceTreatyTypes eAccept = pRivalDiplo->GetTreatyWillingToAccept(eMyPlayer);
+    if (eAccept <= PEACE_TREATY_WHITE_PEACE || eAccept > PEACE_TREATY_SUBMISSION) {
+        return best;
+    }
+
+    const int iWarLoss = std::max(5, -kPlayer.GetWarScore(eOther));
+    const int iReqVal  = std::max(80, iWarLoss * 12);
+    const int iMyGold  = (kPlayer.GetTreasury() != NULL) ? kPlayer.GetTreasury()->GetGold() : 0;
+    const int iMyGpt   = kPlayer.calculateGoldRate();
+
+    ResourceTypes eSpareLux = NO_RESOURCE;
+    ResourceTypes eSpareStrat = NO_RESOURCE;
+    int iSpareStratQty = 0;
+    FindOurSpareTradeables(kPlayer, kOther, iDealDur, eSpareLux, eSpareStrat, iSpareStratQty);
+
+    // Ascending affordable concession tiers: GPT only -> spare resource -> resource + GPT -> gold + GPT
+    struct Tier { int gpt; int gold; ResourceTypes res; int qty; int cost; };
+    std::vector<Tier> tiers;
+    if (iMyGpt >= 1)  tiers.push_back({3, 0, NO_RESOURCE, 0, 1});
+    if (eSpareStrat != NO_RESOURCE) tiers.push_back({0, 0, eSpareStrat, iSpareStratQty, 1});
+    if (iMyGpt >= 4)  tiers.push_back({6, 0, NO_RESOURCE, 0, 2});
+    if (eSpareLux != NO_RESOURCE) tiers.push_back({0, 0, eSpareLux, 1, 2});
+    if (eSpareStrat != NO_RESOURCE && iMyGpt >= 2) tiers.push_back({4, 0, eSpareStrat, iSpareStratQty, 2});
+    if (iMyGpt >= 8)  tiers.push_back({10, 0, NO_RESOURCE, 0, 3});
+    if (eSpareLux != NO_RESOURCE && iMyGpt >= 3) tiers.push_back({5, 0, eSpareLux, 1, 3});
+    if (iMyGold >= 80) tiers.push_back({std::max(0, std::min(6, iMyGpt + 2)), std::min(iMyGold, 150), eSpareLux, (eSpareLux != NO_RESOURCE ? 1 : 0), 4});
+
+    for (size_t i = 0; i < tiers.size(); ++i) {
+        PeaceDealProposal cand;
+        cand.is_paid     = true;
+        cand.our_gpt     = tiers[i].gpt;
+        cand.our_gold    = tiers[i].gold;
+        cand.our_res     = tiers[i].res;
+        cand.our_res_qty = tiers[i].qty;
+        cand.cost_score  = tiers[i].cost;
+        CvDeal kDeal(eMyPlayer, eOther);
+        if (!BuildPeaceDeal(eMyPlayer, eOther, iDealDur, iPeaceDur, cand, kDeal)) {
             continue;
         }
-        LuxuryTradeProposal cand;
-        cand.our_lux       = ourSurplus[0];
-        cand.their_gold    = kGoldTiers[t];
-        cand.deal_duration = best.deal_duration;
+        const int iVal = pRivalDealAI->GetDealValue(&kDeal);
+        if (iVal != INT_MAX && iVal != -INT_MAX && iVal >= iReqVal) {
+            cand.valid = true;
+            return cand;
+        }
+    }
+    return best;
+}
+
+// Find a legal, rival-acceptable Third-Party War Bribe deal (pay kOther to declare war on a dangerous eTarget).
+struct WarBribeProposal {
+    bool          valid;
+    PlayerTypes   target_player;
+    TeamTypes     target_team;
+    bool          target_at_war_with_us;
+    int           our_gpt;
+    int           our_gold;
+    ResourceTypes our_res;
+    int           our_res_qty;
+    int           cost_score;
+
+    WarBribeProposal()
+        : valid(false), target_player(NO_PLAYER), target_team(NO_TEAM),
+          target_at_war_with_us(false), our_gpt(0), our_gold(0),
+          our_res(NO_RESOURCE), our_res_qty(0), cost_score(0) {}
+};
+
+inline bool BuildWarBribeDeal(PlayerTypes eMyPlayer,
+                              PlayerTypes eOther,
+                              int iDealDur,
+                              const WarBribeProposal& prop,
+                              CvDeal& kDealOut) {
+    if (prop.target_team == NO_TEAM) return false;
+    kDealOut.ClearItems();
+    kDealOut.SetFromPlayer(eMyPlayer);
+    kDealOut.SetToPlayer(eOther);
+    kDealOut.SetDuration(iDealDur);
+    if (!kDealOut.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_THIRD_PARTY_WAR, static_cast<int>(prop.target_team))) {
+        return false;
+    }
+    kDealOut.AddThirdPartyWar(eOther, prop.target_team);
+    if (prop.our_gpt > 0) {
+        if (!kDealOut.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_GOLD_PER_TURN, prop.our_gpt, iDealDur)) {
+            return false;
+        }
+        kDealOut.AddGoldPerTurnTrade(eMyPlayer, prop.our_gpt, iDealDur);
+    }
+    if (prop.our_gold > 0) {
+        if (!kDealOut.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_GOLD, prop.our_gold)) {
+            return false;
+        }
+        kDealOut.AddGoldTrade(eMyPlayer, prop.our_gold);
+    }
+    if (prop.our_res != NO_RESOURCE && prop.our_res_qty > 0) {
+        if (!kDealOut.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_RESOURCES, prop.our_res, prop.our_res_qty)) {
+            return false;
+        }
+        kDealOut.AddResourceTrade(eMyPlayer, prop.our_res, prop.our_res_qty, iDealDur);
+    }
+    return true;
+}
+
+inline WarBribeProposal FindWarBribeDeal(const CvPlayer& kPlayer,
+                                         const CvPlayer& kOther,
+                                         int iDealDur) {
+    WarBribeProposal best;
+    const PlayerTypes eMyPlayer  = kPlayer.GetID();
+    const PlayerTypes eOther     = kOther.GetID();
+    const TeamTypes   eMyTeam    = kPlayer.getTeam();
+    const TeamTypes   eOtherTeam = kOther.getTeam();
+    const CvTeam&     kMyTeam    = GET_TEAM(eMyTeam);
+    CvTeam&           kOtherTeam = GET_TEAM(eOtherTeam);
+
+    const int iMyMil   = std::max(1, kPlayer.GetMilitaryMight());
+    const int iMyScore = std::max(1, kPlayer.GetScore());
+    const int iMyGold  = (kPlayer.GetTreasury() != NULL) ? kPlayer.GetTreasury()->GetGold() : 0;
+    const int iMyGpt   = kPlayer.calculateGoldRate();
+
+    // Pick the most threatening valid target (prefer civs currently at war with us, else strongest nearby rival).
+    PlayerTypes eBestTarget = NO_PLAYER;
+    float fBestThreat = 0.0f;
+    bool bBestAtWar = false;
+    for (int t = 0; t < MAX_MAJOR_CIVS; ++t) {
+        const PlayerTypes eT = static_cast<PlayerTypes>(t);
+        if (eT == eMyPlayer || eT == eOther) continue;
+        const CvPlayer& kT = GET_PLAYER(eT);
+        if (!kT.isMajorCiv() || !kT.isAlive()) continue;
+        const TeamTypes eTTeam = kT.getTeam();
+        if (eTTeam == eMyTeam || eTTeam == eOtherTeam) continue;
+        if (!kMyTeam.isHasMet(eTTeam) || !kOtherTeam.isHasMet(eTTeam)) continue;
+        if (kOtherTeam.isAtWar(eTTeam) || !kOtherTeam.canDeclareWar(eTTeam, eOther)) continue;
+
+        const bool bAtWarWithUs = kMyTeam.isAtWar(eTTeam);
+        const float fTMilRatio  = static_cast<float>(std::max(1, kT.GetMilitaryMight())) / static_cast<float>(iMyMil);
+        const float fTScRatio   = static_cast<float>(std::max(1, kT.GetScore())) / static_cast<float>(iMyScore);
+        if (!bAtWarWithUs && fTMilRatio < 1.25f && fTScRatio < 1.25f) continue;
+
+        const float fThreat = (bAtWarWithUs ? 3.0f : 0.0f) + fTMilRatio + 0.5f * fTScRatio;
+        if (fThreat > fBestThreat) {
+            fBestThreat = fThreat;
+            eBestTarget = eT;
+            bBestAtWar  = bAtWarWithUs;
+        }
+    }
+    if (eBestTarget == NO_PLAYER) {
+        return best;
+    }
+
+    ResourceTypes eSpareLux = NO_RESOURCE;
+    ResourceTypes eSpareStrat = NO_RESOURCE;
+    int iSpareStratQty = 0;
+    FindOurSpareTradeables(kPlayer, kOther, iDealDur, eSpareLux, eSpareStrat, iSpareStratQty);
+
+    struct BribeTier { int gpt; int gold; ResourceTypes res; int qty; int cost; };
+    std::vector<BribeTier> tiers;
+    if (eSpareLux != NO_RESOURCE) tiers.push_back({0, 0, eSpareLux, 1, 1});
+    if (eSpareStrat != NO_RESOURCE) tiers.push_back({0, 0, eSpareStrat, iSpareStratQty, 1});
+    if (iMyGpt >= 6)  tiers.push_back({4, 0, NO_RESOURCE, 0, 1});
+    if (eSpareLux != NO_RESOURCE && iMyGpt >= 5) tiers.push_back({4, 0, eSpareLux, 1, 2});
+    if (iMyGpt >= 10) tiers.push_back({8, 0, NO_RESOURCE, 0, 2});
+    if (iMyGold >= 150) tiers.push_back({0, 140, eSpareLux, (eSpareLux != NO_RESOURCE ? 1 : 0), 2});
+    if (bBestAtWar && eSpareLux != NO_RESOURCE && iMyGpt >= 8) tiers.push_back({8, 0, eSpareLux, 1, 3});
+    if (bBestAtWar && iMyGpt >= 14) tiers.push_back({12, 0, NO_RESOURCE, 0, 3});
+
+    const TeamTypes eTargetTeam = GET_PLAYER(eBestTarget).getTeam();
+    for (size_t i = 0; i < tiers.size(); ++i) {
+        WarBribeProposal cand;
+        cand.target_player         = eBestTarget;
+        cand.target_team           = eTargetTeam;
+        cand.target_at_war_with_us = bBestAtWar;
+        cand.our_gpt               = tiers[i].gpt;
+        cand.our_gold              = tiers[i].gold;
+        cand.our_res               = tiers[i].res;
+        cand.our_res_qty           = tiers[i].qty;
+        cand.cost_score            = tiers[i].cost;
         CvDeal kDeal(eMyPlayer, eOther);
-        if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
+        if (BuildWarBribeDeal(eMyPlayer, eOther, iDealDur, cand, kDeal) &&
             RivalAcceptsTradeDeal(eOther, kDeal)) {
             cand.valid = true;
             return cand;
         }
     }
-
     return best;
 }
 
@@ -549,7 +913,7 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
         std::memcpy(ctx.empire_feat, empireFeat, sizeof(empireFeat));
 
         std::vector<Candidate> cands;
-        cands.reserve(6);
+        cands.reserve(7);
 
         // Helper to populate shared rival-context features into slots [6..15]
         auto fillSharedRivalFeats = [&](Candidate& c) {
@@ -578,29 +942,35 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
             cands.push_back(cWait);
         }
 
-        // 1. DIPLO_PROPOSE_PEACE
+        // 1. DIPLO_PROPOSE_PEACE (White Peace or affordable Paid Peace when losing / multi-war)
+        diplo_detail::PeaceDealProposal peaceProp;
         if (bAtWar &&
             kMyTeam.canChangeWarPeace(eOtherTeam) &&
             !kMyTeam.isPermanentWarPeace(eOtherTeam) &&
             iWarTurns >= FC_DIPLO_MIN_WAR_TURNS_FOR_PEACE &&
             !bPropExists &&
-            (iTurn - cd.last_peace_prop_turn[iSeat][iOther] >= FC_DIPLO_PEACE_PROP_COOLDOWN_TURNS) &&
-            diplo_detail::RivalAcceptsWhitePeace(eMyPlayer, eOther)) {
-            const float fExhaust = diplo_detail::ClampF(static_cast<float>(iWarTurns) / 25.0f, 0.0f, 1.5f);
-            const float fUnderdog = (fMilRatio < 0.85f) ? (1.0f - fMilRatio) : 0.0f;
-            const float fMultiWar = (iMyWars >= 2) ? 0.50f : 0.0f;
-            const float fPrior = (fMilRatio < 0.75f || iWarTurns >= 20 || iMyWars >= 2 || iMyHap < -4)
-                                     ? 0.45f
-                                     : -0.15f;
-            Candidate cPeace = MakeCandidate(DIPLO_PROPOSE_PEACE, iOther, -1, -1, "diplo_propose_peace", fPrior);
-            cPeace.feat[0] = fExhaust * 0.5f + fUnderdog + fMultiWar;
-            cPeace.feat[1] = (fMilRatio > 1.35f) ? 0.60f : 0.05f;
-            cPeace.feat[2] = fUnderdog + (iMyHap < 0 ? 0.40f : 0.0f);
-            cPeace.feat[3] = 1.0f;  // rival willing to accept white peace
-            cPeace.feat[4] = 0.25f;
-            cPeace.feat[5] = 0.0f;
-            fillSharedRivalFeats(cPeace);
-            cands.push_back(cPeace);
+            (iTurn - cd.last_peace_prop_turn[iSeat][iOther] >= FC_DIPLO_PEACE_PROP_COOLDOWN_TURNS)) {
+            peaceProp = diplo_detail::FindPeaceDeal(kPlayer, kOther, iDealDur, iPeaceDur);
+            if (peaceProp.valid) {
+                const float fExhaust = diplo_detail::ClampF(static_cast<float>(iWarTurns) / 25.0f, 0.0f, 1.5f);
+                const float fUnderdog = (fMilRatio < 0.85f) ? (1.0f - fMilRatio) : 0.0f;
+                const float fMultiWar = (iMyWars >= 2) ? 0.50f : 0.0f;
+                const float fCostPen  = peaceProp.is_paid ? (0.12f * static_cast<float>(peaceProp.cost_score)) : 0.0f;
+                const float fPrior = (fMilRatio < 0.75f || iWarTurns >= 20 || iMyWars >= 2 || iMyHap < -4)
+                                         ? (0.60f - fCostPen)
+                                         : (-0.15f - fCostPen);
+                Candidate cPeace = MakeCandidate(
+                    DIPLO_PROPOSE_PEACE, iOther, peaceProp.is_paid ? 1 : 0, peaceProp.cost_score,
+                    peaceProp.is_paid ? "diplo_propose_paid_peace" : "diplo_propose_peace", fPrior);
+                cPeace.feat[0] = fExhaust * 0.5f + fUnderdog + fMultiWar;
+                cPeace.feat[1] = ((fMilRatio > 1.35f) ? 0.60f : 0.05f) + fCostPen;
+                cPeace.feat[2] = fUnderdog + (iMyHap < 0 ? 0.40f : 0.0f) + fMultiWar;
+                cPeace.feat[3] = peaceProp.is_paid ? 0.75f : 1.0f;
+                cPeace.feat[4] = 0.25f;
+                cPeace.feat[5] = peaceProp.is_paid ? static_cast<float>(peaceProp.cost_score) * 0.25f : 0.0f;
+                fillSharedRivalFeats(cPeace);
+                cands.push_back(cPeace);
+            }
         }
 
         // 2. DIPLO_DECLARE_WAR
@@ -692,6 +1062,36 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
             cands.push_back(cDen);
         }
 
+        // 6. DIPLO_BRIBE_WAR (Third-Party War Bribe: pay kOther to attack a dangerous rival/enemy)
+        diplo_detail::WarBribeProposal bribeProp;
+        if (!bAtWar &&
+            !bPropExists &&
+            iTurn >= 25 &&
+            (iTurn - cd.last_trade_prop_turn[iSeat][iOther] >= FC_DIPLO_TRADE_PROP_COOLDOWN_TURNS)) {
+            bribeProp = diplo_detail::FindWarBribeDeal(kPlayer, kOther, iDealDur);
+            if (bribeProp.valid) {
+                const float fCostNorm = 0.25f * static_cast<float>(bribeProp.cost_score);
+                const float fPrior = bribeProp.target_at_war_with_us
+                                         ? (0.65f - 0.15f * static_cast<float>(bribeProp.cost_score))
+                                         : (-0.20f - 0.10f * static_cast<float>(bribeProp.cost_score));
+                Candidate cBribe = MakeCandidate(
+                    DIPLO_BRIBE_WAR,
+                    iOther,
+                    static_cast<int>(bribeProp.target_player),
+                    bribeProp.cost_score,
+                    "diplo_bribe_war",
+                    fPrior);
+                cBribe.feat[0] = bribeProp.target_at_war_with_us ? 1.20f : 0.70f;
+                cBribe.feat[1] = fCostNorm;
+                cBribe.feat[2] = bribeProp.target_at_war_with_us ? 1.00f : 0.45f;
+                cBribe.feat[3] = 1.0f;
+                cBribe.feat[4] = 0.60f;
+                cBribe.feat[5] = fCostNorm;
+                fillSharedRivalFeats(cBribe);
+                cands.push_back(cBribe);
+            }
+        }
+
         // Skip brain query if only DIPLO_WAIT is legal for this rival.
         if (cands.size() <= 1u) {
             continue;
@@ -710,25 +1110,20 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
         if (chosen.id == DIPLO_PROPOSE_PEACE) {
             cd.last_peace_prop_turn[iSeat][iOther] = iTurn;
             bool bPeaceMade = false;
-            if (diplo_detail::RivalAcceptsWhitePeace(eMyPlayer, eOther)) {
+            if (peaceProp.valid) {
                 CvDeal kDeal(eMyPlayer, eOther);
-                kDeal.SetFromPlayer(eMyPlayer);
-                kDeal.SetToPlayer(eOther);
-                kDeal.SetDuration(iDealDur);
-                kDeal.SetPeaceTreatyType(PEACE_TREATY_WHITE_PEACE);
-                if (kDeal.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_PEACE_TREATY) &&
-                    kDeal.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_PEACE_TREATY)) {
-                    kDeal.AddPeaceTreaty(eMyPlayer, iPeaceDur);
-                    kDeal.AddPeaceTreaty(eOther, iPeaceDur);
-                    pRivalDealAI->DoAddPlayersAlliesToTreaty(eMyPlayer, &kDeal);
+                if (diplo_detail::BuildPeaceDeal(eMyPlayer, eOther, iDealDur, iPeaceDur, peaceProp, kDeal)) {
                     bPeaceMade = diplo_detail::CommitDeal(eMyPlayer, eOther, kDeal);
                 }
-                if (!bPeaceMade && kMyTeam.isAtWar(eOtherTeam) && kMyTeam.canChangeWarPeace(eOtherTeam)) {
+                if (!bPeaceMade && !peaceProp.is_paid &&
+                    kMyTeam.isAtWar(eOtherTeam) && kMyTeam.canChangeWarPeace(eOtherTeam)) {
                     kMyTeam.makePeace(eOtherTeam, /*bBumpUnits*/ true, /*bSuppressNotification*/ false, eMyPlayer);
                     bPeaceMade = !kMyTeam.isAtWar(eOtherTeam);
                 }
             }
-            audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE, "FC::Diplo::ProposePeace", bPeaceMade, iTurn);
+            audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE,
+                                       peaceProp.is_paid ? "FC::Diplo::ProposePaidPeace" : "FC::Diplo::ProposePeace",
+                                       bPeaceMade, iTurn);
             if (bPeaceMade) {
                 ++actionsExecuted;
             }
@@ -776,6 +1171,20 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
             }
             audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE, "FC::Diplo::ProposeOpenBorders", bObDone, iTurn);
             if (bObDone) {
+                ++actionsExecuted;
+            }
+        } else if (chosen.id == DIPLO_BRIBE_WAR) {
+            cd.last_trade_prop_turn[iSeat][iOther] = iTurn;
+            bool bBribeDone = false;
+            if (bribeProp.valid) {
+                CvDeal kDeal(eMyPlayer, eOther);
+                if (diplo_detail::BuildWarBribeDeal(eMyPlayer, eOther, iDealDur, bribeProp, kDeal) &&
+                    diplo_detail::RivalAcceptsTradeDeal(eOther, kDeal)) {
+                    bBribeDone = diplo_detail::CommitDeal(eMyPlayer, eOther, kDeal);
+                }
+            }
+            audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE, "FC::Diplo::BribeWar", bBribeDone, iTurn);
+            if (bBribeDone) {
                 ++actionsExecuted;
             }
         } else if (chosen.id == DIPLO_DENOUNCE) {

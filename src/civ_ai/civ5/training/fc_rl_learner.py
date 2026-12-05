@@ -1290,8 +1290,11 @@ DIFFICULTY_LADDER: Tuple[Tuple[str, str, int], ...] = (
     ("fair_prince", "HANDICAP_PRINCE", 100),
     ("king_50", "HANDICAP_KING", 50),
     ("king_100", "HANDICAP_KING", 100),
-    ("emperor", "HANDICAP_EMPEROR", 100),
-    ("immortal", "HANDICAP_IMMORTAL", 100),
+    ("emperor_50", "HANDICAP_EMPEROR", 50),
+    ("emperor_100", "HANDICAP_EMPEROR", 100),
+    ("immortal_50", "HANDICAP_IMMORTAL", 50),
+    ("immortal_100", "HANDICAP_IMMORTAL", 100),
+    ("deity_50", "HANDICAP_DEITY", 50),
     ("deity_100", "HANDICAP_DEITY", 100),
 )
 
