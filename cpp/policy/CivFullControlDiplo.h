@@ -1432,6 +1432,35 @@ inline int RunCityStateDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
     float empireFeat[EMPIRE_FEAT_DIM];
     diplo_detail::FillDiploEmpireFeatures(kPlayer, empireFeat);
     const int iMyHap = kPlayer.GetExcessHappiness();
+    const int iMyNetGPT = pTreasury->CalculateBaseNetGold();
+    const CvTeam& kMyTeam = GET_TEAM(eMyTeam);
+
+    // Public World Congress / Diplomatic Victory threat context (100% human-visible, met civs only)
+    CvLeague* pActiveLeague = (GC.getGame().GetGameLeagues() != NULL &&
+                               GC.getGame().GetGameLeagues()->GetNumActiveLeagues() > 0)
+                                  ? GC.getGame().GetGameLeagues()->GetActiveLeague()
+                                  : NULL;
+    const int iRawVotesForWL = GC.getGame().GetVotesNeededForDiploVictory();
+    const bool bDiploVicOn = (iRawVotesForWL > 0);
+    const bool bIsUN = (pActiveLeague != NULL && pActiveLeague->IsUnitedNations());
+    const int iTurnsToWL = (pActiveLeague != NULL && bIsUN) ? pActiveLeague->GetTurnsUntilVictorySession() : 99;
+    const float fWlUrgency = (bDiploVicOn && bIsUN && iTurnsToWL >= 0)
+                                 ? diplo_detail::ClampF(1.0f - static_cast<float>(iTurnsToWL) / 20.0f, 0.15f, 1.0f)
+                                 : 0.0f;
+    float rivalWcRatio[MAX_MAJOR_CIVS];
+    float fMaxAnyMetRivalWc = 0.0f;
+    for (int r = 0; r < MAX_MAJOR_CIVS; ++r) {
+        rivalWcRatio[r] = 0.0f;
+        const PlayerTypes eR = static_cast<PlayerTypes>(r);
+        if (eR == eMyPlayer) continue;
+        const CvPlayer& kR = GET_PLAYER(eR);
+        if (bDiploVicOn && pActiveLeague != NULL && kR.isAlive() &&
+            kMyTeam.isHasMet(kR.getTeam()) && pActiveLeague->IsMember(eR)) {
+            const int v = pActiveLeague->CalculateStartingVotesForMember(eR, false);
+            rivalWcRatio[r] = diplo_detail::ClampF(static_cast<float>(v) / static_cast<float>(iRawVotesForWL), 0.0f, 2.0f);
+            if (rivalWcRatio[r] > fMaxAnyMetRivalWc) fMaxAnyMetRivalWc = rivalWcRatio[r];
+        }
+    }
 
     int actionsExecuted = 0;
 
@@ -1462,9 +1491,18 @@ inline int RunCityStateDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
         const bool bIsFriend    = pMinorAI->IsFriends(eMyPlayer);
         const bool bProtected   = pMinorAI->IsProtectedByMajor(eMyPlayer);
         const PlayerTypes eAlly = pMinorAI->GetAlly();
-        const int iRivalAllyInf = (eAlly != NO_PLAYER && eAlly != eMyPlayer)
+        const bool bHasMetRivalAlly = (!bIsAlly && eAlly >= 0 && static_cast<int>(eAlly) < MAX_MAJOR_CIVS &&
+                                       kMyTeam.isHasMet(GET_PLAYER(eAlly).getTeam()));
+        const int iRivalAllyInf = bHasMetRivalAlly
                                       ? pMinorAI->GetEffectiveFriendshipWithMajor(eAlly)
                                       : iAllyThresh;
+        // Strictly human-visible WL threat: NEVER peeks hidden non-ally runner-up influence!
+        // When UN is active, flipping a CS allied to a >=65%-WL rival (or protecting our own slipping CS
+        // when any met rival is >=65% WL) is a pivotal 4-delegate swing.
+        const float fAllyRivalWc = bHasMetRivalAlly ? rivalWcRatio[static_cast<int>(eAlly)] : 0.0f;
+        const bool bBlocksWLThreat = bDiploVicOn && bIsUN &&
+                                     ((bHasMetRivalAlly && fAllyRivalWc >= 0.65f) ||
+                                      (bIsAlly && fMaxAnyMetRivalWc >= 0.65f));
         const int iTargetAlly   = std::max(iAllyThresh, iRivalAllyInf + 1);
         const int iGapToAlly    = std::max(0, iTargetAlly - iInfluence);
         const int iGapToFriend  = std::max(0, iFriendThresh - iInfluence);
@@ -1481,10 +1519,11 @@ inline int RunCityStateDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
 
         const bool bCanPledge = !bProtected && pMinorAI->CanMajorStartProtection(eMyPlayer);
 
-        // Determine whether gold gifting is meaningful (treasury surplus & near friend/ally threshold or ally slipping)
+        // Determine whether gold gifting is meaningful (strictly human-visible influence vs ally threshold)
+        const bool bAllySlipping = bIsAlly && (iInfluence < iAllyThresh + (bBlocksWLThreat ? 20 : 12));
         const bool bAllowGift =
             !pMinorAI->IsNoAlly() &&
-            (!bIsAlly || iInfluence < iAllyThresh + 12);
+            (!bIsAlly || bAllySlipping);
 
         struct GiftOption {
             CityStateDiploAction action;
@@ -1536,41 +1575,49 @@ inline int RunCityStateDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
             cands.push_back(cPledge);
         }
 
-        // 2..4. Gold gifts (only when treasury has reserve surplus and gift meaningfully advances threshold)
+        // 2..4. Gold gifts (only when treasury has reserve surplus and gift meaningfully advances threshold,
+        // or when flipping/defending a CS blocks a rival Diplomatic Victory during active UN!)
         if (bAllowGift) {
+            // Keep solvency floor when net GPT is negative so we never bankrupt science!
+            const int iGoldReserve = (bBlocksWLThreat && iMyNetGPT >= 0) ? 0 : FC_DIPLO_CS_GOLD_RESERVE;
+            const int iGapMult     = bBlocksWLThreat ? 3 : 2;
             for (int g = 0; g < 3; ++g) {
                 const int iCost = kGifts[g].gold_cost;
                 const int iGain = kGifts[g].inf_gain;
                 if (iCost <= 0 || iGain <= 0) {
                     continue;
                 }
-                if (iGold < iCost + FC_DIPLO_CS_GOLD_RESERVE) {
+                if (iGold < iCost + iGoldReserve) {
                     continue;
                 }
                 const bool bReachesAlly   = !bIsAlly && (iInfluence + iGain >= iTargetAlly);
                 const bool bReachesFriend = !bIsFriend && (iInfluence + iGain >= iFriendThresh);
-                const bool bKeepsAlly     = bIsAlly && (iInfluence < iAllyThresh + 12);
-                const bool bNearAlly      = !bIsAlly && (iGapToAlly <= iGain * 2);
+                const bool bKeepsAlly     = bAllySlipping;
+                const bool bNearAlly      = !bIsAlly && (iGapToAlly <= iGain * iGapMult);
 
                 if (!bReachesAlly && !bReachesFriend && !bKeepsAlly && !bNearAlly) {
                     continue;
                 }
 
+                // Only apply WL swing urgency to gifts that actually flip or protect Ally status (never partial drain loops!)
+                const bool bImmediateWLSwing = bBlocksWLThreat && (bReachesAlly || bKeepsAlly);
+                const float fWlSwingBonus = bImmediateWLSwing ? (0.90f + 0.60f * fWlUrgency) : 0.0f;
                 const float fCostRatio = diplo_detail::ClampF(
                     static_cast<float>(iCost) / static_cast<float>(std::max(1, iGold)), 0.0f, 1.0f);
                 const float fPrior =
-                    bReachesAlly ? (0.80f + 0.20f * static_cast<float>(iLackedRes > 0 ? 1 : 0) - 0.35f * fCostRatio)
-                                 : (bKeepsAlly ? 0.55f - 0.30f * fCostRatio
-                                               : (bReachesFriend && iGold >= iCost + 400 ? 0.40f : -0.25f));
+                    (bReachesAlly ? (0.80f + 0.20f * static_cast<float>(iLackedRes > 0 ? 1 : 0) - 0.35f * fCostRatio)
+                                  : (bKeepsAlly ? 0.55f - 0.30f * fCostRatio
+                                                : (bReachesFriend && iGold >= iCost + 400 ? 0.40f : -0.25f))) +
+                    fWlSwingBonus;
 
                 Candidate cGift = MakeCandidate(kGifts[g].action, iMinor, iCost, iGain, kGifts[g].tag, fPrior);
                 cGift.feat[0] = (bReachesAlly ? 1.00f : (bReachesFriend ? 0.55f : 0.30f)) * fTraitVal +
-                                0.15f * static_cast<float>(iLackedRes);
+                                0.15f * static_cast<float>(iLackedRes) + fWlSwingBonus;
                 cGift.feat[1] = fCostRatio;
-                cGift.feat[2] = bReachesAlly ? 0.80f : (bKeepsAlly ? 0.60f : 0.20f);
+                cGift.feat[2] = (bReachesAlly ? 0.80f : (bKeepsAlly ? 0.60f : 0.20f)) + fWlSwingBonus;
                 cGift.feat[3] = diplo_detail::ClampF(1.0f - fCostRatio, 0.0f, 1.0f);
                 cGift.feat[4] = diplo_detail::ClampF(static_cast<float>(iGain) / 60.0f, 0.0f, 2.0f);
-                cGift.feat[5] = fDistNorm * 0.2f;
+                cGift.feat[5] = bImmediateWLSwing ? (1.0f + fWlUrgency) : (fDistNorm * 0.2f);
                 fillCSFeats(cGift);
                 cands.push_back(cGift);
             }

@@ -25,6 +25,7 @@
 //     CivFC::IPlayerBrain / DefaultBootstrapBrain / NeuralBrain or test mocks.
 
 #include "CivFullControlCore.h"
+#include "CvDiplomacyAI.h"
 
 #include <algorithm>
 #include <cmath>
@@ -267,26 +268,31 @@ inline DecisionContext BuildEmpireContext(CvPlayer& kPlayer,
     return ctx;
 }
 
-// Strict-FoW visible enemy threat near a city.
+// Strict-FoW visible enemy threat near a city (tracks both active war units and pre-war border massing).
 struct CityThreatInfo {
     int   visible_enemy_combat;
     int   visible_enemy_strength;
     int   closest_enemy_dist;
+    int   visible_border_massing; // Non-war, non-DoF major civ combat units massing near city
 
     CityThreatInfo()
         : visible_enemy_combat(0),
           visible_enemy_strength(0),
-          closest_enemy_dist(99) {}
+          closest_enemy_dist(99),
+          visible_border_massing(0) {}
 };
 
 inline CityThreatInfo ComputeCityFoWThreat(const CvPlayer& kPlayer, const CvCity* pCity, int iRadius) {
     CityThreatInfo info;
     if (pCity == NULL || pCity->plot() == NULL) return info;
 
+    const PlayerTypes eMyPlayer = kPlayer.GetID();
     const TeamTypes eTeam = kPlayer.getTeam();
     const CvTeam& kTeam = GET_TEAM(eTeam);
     const int cx = pCity->getX();
     const int cy = pCity->getY();
+    int perCivMassing[MAX_MAJOR_CIVS];
+    std::memset(perCivMassing, 0, sizeof(perCivMassing));
 
     for (int dx = -iRadius; dx <= iRadius; ++dx) {
         for (int dy = -iRadius; dy <= iRadius; ++dy) {
@@ -299,21 +305,51 @@ inline CityThreatInfo ComputeCityFoWThreat(const CvPlayer& kPlayer, const CvCity
             for (int u = 0; u < nUnits; ++u) {
                 const CvUnit* pUnit = pPlot->getUnitByIndex(u);
                 if (pUnit == NULL || pUnit->IsDead() || pUnit->isDelayedDeath()) continue;
+                if (pUnit->isInvisible(eTeam, false)) continue; // STRICT FoW!
                 const TeamTypes eUnitTeam = pUnit->getTeam();
                 if (eUnitTeam == eTeam) continue;
-                if (!kTeam.isAtWar(eUnitTeam)) continue;
                 if (!pUnit->IsCombatUnit()) continue;
 
-                ++info.visible_enemy_combat;
-                const int str = std::max(pUnit->GetBaseCombatStrength(), pUnit->GetBaseRangedCombatStrength());
-                info.visible_enemy_strength += str;
-                if (dist < info.closest_enemy_dist) {
-                    info.closest_enemy_dist = dist;
+                const bool bWar = kTeam.isAtWar(eUnitTeam);
+                if (bWar) {
+                    ++info.visible_enemy_combat;
+                    const int str = std::max(pUnit->GetBaseCombatStrength(), pUnit->GetBaseRangedCombatStrength());
+                    info.visible_enemy_strength += str;
+                    if (dist < info.closest_enemy_dist) {
+                        info.closest_enemy_dist = dist;
+                    }
+                } else {
+                    // Pre-war border massing check (strictly per-civ, non-recon, outside their own borders, non-DoF):
+                    if (pUnit->getUnitInfo().GetDefaultUnitAIType() == UNITAI_EXPLORE) continue;
+                    const PlayerTypes eOwner = pUnit->getOwner();
+                    if (eOwner >= 0 && static_cast<int>(eOwner) < MAX_MAJOR_CIVS && eOwner != eMyPlayer) {
+                        // Restraint: units peacefully inside their own territory do not trigger invasion panic.
+                        if (pPlot->getOwner() == eOwner) continue;
+                        CvPlayer& kOwner = GET_PLAYER(eOwner);
+                        if (kOwner.isMajorCiv() && kOwner.isAlive()) {
+                            const bool bDoF = (kOwner.GetDiplomacyAI() != NULL &&
+                                               kOwner.GetDiplomacyAI()->IsDoFAccepted(eMyPlayer));
+                            if (!bDoF) {
+                                const int idx = static_cast<int>(eOwner);
+                                ++perCivMassing[idx];
+                                if (perCivMassing[idx] > info.visible_border_massing) {
+                                    info.visible_border_massing = perCivMassing[idx];
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
     return info;
+}
+
+inline bool IsSpaceshipOrApolloProject(const CvProjectEntry* pkP) {
+    if (pkP == NULL) return false;
+    if (pkP->IsSpaceship()) return true;
+    const char* sType = pkP->GetType();
+    return (sType != NULL && std::strstr(sType, "APOLLO") != NULL);
 }
 
 struct TechUnlockProfile {
@@ -385,12 +421,12 @@ inline TechUnlockProfile AnalyzeTechUnlocks(TechTypes eTech) {
         }
     }
 
-    // Projects unlocked by this tech.
+    // Projects unlocked by this tech (includes PROJECT_APOLLO_PROGRAM whose equal.db Spaceship flag is 0!).
     const int nProjs = GC.getNumProjectInfos();
     for (int j = 0; j < nProjs; ++j) {
         const CvProjectEntry* pkP = GC.getProjectInfo(static_cast<ProjectTypes>(j));
         if (pkP == NULL || pkP->GetTechPrereq() != iTech) continue;
-        if (pkP->IsSpaceship()) {
+        if (IsSpaceshipOrApolloProject(pkP)) {
             p.unlocks_spaceship = 1.0f;
         }
     }
@@ -734,20 +770,27 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
             continue;
         }
         const bool bIsProcess = pCity->isProductionProcess();
-        const empire_detail::CityThreatInfo threat = empire_detail::ComputeCityFoWThreat(kPlayer, pCity, 5);
+        const int scanRad = pCity->isCapital() ? 6 : 5;
+        const empire_detail::CityThreatInfo threat = empire_detail::ComputeCityFoWThreat(kPlayer, pCity, scanRad);
         const bool underThreat = (threat.visible_enemy_combat > 0);
         bool bEmergencyInterrupt = false;
         if (pCity->getOrderQueueLength() > 0 && !bIsProcess) {
             // Allow emergency interruption ONCE (only when queue length == 1) if city is under heavy visible siege
-            // (>= 2 enemy combat units) and currently building a non-military/non-defense order.
-            if (pCity->getOrderQueueLength() == 1 && threat.visible_enemy_combat >= 2) {
+            // (>= 2 war combat units) and currently building non-military/non-defense.
+            const bool heavySiege = (threat.visible_enemy_combat >= 2);
+            if (pCity->getOrderQueueLength() == 1 && heavySiege) {
                 const UnitTypes eCurU = pCity->getProductionUnit();
                 const BuildingTypes eCurB = pCity->getProductionBuilding();
+                const ProjectTypes eCurP = pCity->getProductionProject();
                 const bool curIsMil = (eCurU != NO_UNIT && GC.getUnitInfo(eCurU) != NULL &&
                                        (GC.getUnitInfo(eCurU)->GetCombat() > 0 || GC.getUnitInfo(eCurU)->GetRangedCombat() > 0));
                 const bool curIsDef = (eCurB != NO_BUILDING && GC.getBuildingInfo(eCurB) != NULL &&
                                        (GC.getBuildingInfo(eCurB)->GetDefenseModifier() > 0 || GC.getBuildingInfo(eCurB)->GetExtraCityHitPoints() > 0));
-                if (!curIsMil && !curIsDef) {
+                const bool curIsSpaceship = (eCurU != NO_UNIT && GC.getUnitInfo(eCurU) != NULL &&
+                                             GC.getUnitInfo(eCurU)->GetSpaceshipProject() != NO_PROJECT) ||
+                                            (eCurP != NO_PROJECT && empire_detail::IsSpaceshipOrApolloProject(GC.getProjectInfo(eCurP)));
+                // Never interrupt Spaceship/Apollo builds on non-war border massing (only true active siege)!
+                if (!curIsMil && !curIsDef && (!curIsSpaceship || threat.visible_enemy_combat >= 2)) {
                     bEmergencyInterrupt = true;
                 }
             }
@@ -830,8 +873,9 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
             float synergy = 0.0f;
 
             if (isSpaceship) {
-                val = 3.0f;
-                urgency = 2.5f;
+                val = 3.20f;
+                urgency = 2.60f;
+                synergy = 2.00f;
             } else if (isSettler) {
                 const bool wantExpand = (!summary.is_unhappy && summary.num_cities < 5 &&
                                          summary.num_settlers < 2 && cityPop >= 3 && !underThreat &&
@@ -1051,10 +1095,11 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
             const int estTurns   = std::max(1, pCity->getProductionTurnsLeft(eProj, 0));
             const float costLog   = empire_detail::Log1pNorm(static_cast<float>(prodNeeded), 7.0f);
             const float turnsNorm = empire_detail::ClampF(static_cast<float>(estTurns) / 25.0f, 0.0f, 3.0f);
-            const bool isSpaceship = pkP->IsSpaceship();
+            // Fix Blind Spot #2: PROJECT_APOLLO_PROGRAM has Spaceship=0 in equal.db!
+            const bool isSpaceship = empire_detail::IsSpaceshipOrApolloProject(pkP);
 
-            const float val = isSpaceship ? 2.50f : 1.00f;
-            const float urgency = isSpaceship ? 2.00f : 0.30f;
+            const float val = isSpaceship ? 3.00f : 1.00f;
+            const float urgency = isSpaceship ? 2.50f : 0.30f;
 
             Candidate c = MakeCandidate(j, static_cast<int>(ORDER_CREATE), pCity->getX(), pCity->getY(),
                                         empire_detail::SafeStr(pkP->GetType(), "PROJECT"));
@@ -1062,7 +1107,7 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
             c.feat[1]  = turnsNorm;
             c.feat[2]  = urgency;
             c.feat[3]  = 0.3f;
-            c.feat[4]  = isSpaceship ? 1.5f : 0.5f;
+            c.feat[4]  = isSpaceship ? 2.0f : 0.5f;
             c.feat[5]  = 0.25f * costLog;
             c.feat[6]  = costLog;
             c.feat[7]  = turnsNorm;
@@ -1070,7 +1115,8 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
             c.feat[13] = empire_detail::Log1pNorm(static_cast<float>(cityPop), 3.5f);
             c.feat[14] = empire_detail::Log1pNorm(cityProd, 4.5f);
             c.feat[15] = threatFlag;
-            c.prior_score = 0.45f * val + 0.35f * urgency - 0.10f * turnsNorm;
+            c.prior_score = isSpaceship ? (2.20f - 0.05f * turnsNorm)
+                                        : (0.45f * val + 0.35f * urgency - 0.10f * turnsNorm);
             cands.push_back(c);
         }
 
@@ -1336,6 +1382,24 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer, BrainT& brain, AuditT&
             const bool underThreat = (threat.visible_enemy_combat > 0);
             const CityAIFocusTypes curFocus = pCitizens->GetFocusType();
 
+            // Expose open Scientist specialist slots gently in feat[5] ONLY (do NOT override FOOD/DEFAULT prior so pop growth never stunts!)
+            int sciSpecSlots = 0;
+            if (pCity->GetCityBuildings() != NULL) {
+                const int nB = GC.getNumBuildingInfos();
+                for (int b = 0; b < nB; ++b) {
+                    const BuildingTypes eB = static_cast<BuildingTypes>(b);
+                    if (pCity->GetCityBuildings()->GetNumBuilding(eB) <= 0) continue;
+                    const CvBuildingEntry* pkB = GC.getBuildingInfo(eB);
+                    if (pkB == NULL || pkB->GetSpecialistCount() <= 0) continue;
+                    if (pkB->GetYieldChange(YIELD_SCIENCE) > 0 ||
+                        pkB->GetYieldModifier(YIELD_SCIENCE) > 0 ||
+                        pkB->GetYieldChangePerPop(YIELD_SCIENCE) > 0) {
+                        sciSpecSlots += pkB->GetSpecialistCount();
+                    }
+                }
+            }
+            const float sciSlotsNorm = empire_detail::ClampF(static_cast<float>(sciSpecSlots) / 4.0f, 0.0f, 1.5f);
+
             std::vector<Candidate> cands;
             cands.reserve(static_cast<size_t>(nFocusOpts));
             for (int f = 0; f < nFocusOpts; ++f) {
@@ -1376,6 +1440,7 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer, BrainT& brain, AuditT&
                 c.feat[2] = urg;
                 c.feat[3] = (eFocus == curFocus) ? 0.15f : 0.0f;
                 c.feat[4] = empire_detail::Log1pNorm(static_cast<float>(pop), 3.5f);
+                c.feat[5] = 0.0f;
                 c.feat[6 + (f < 10 ? f : 9)] = 1.0f;
                 c.prior_score = 0.35f * val + 0.25f * urg;
                 cands.push_back(c);
@@ -2676,7 +2741,23 @@ inline void RunVictoryAndMisc(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
                     } else if (eDec == RESOLUTION_DECISION_MAJOR_CIV_MEMBER ||
                                eDec == RESOLUTION_DECISION_ANY_MEMBER ||
                                eDec == RESOLUTION_DECISION_OTHER_MAJOR_CIV_MEMBER) {
-                        val = (iChoice == static_cast<int>(ePlayer)) ? 2.00f : 0.45f;
+                        if (iChoice == static_cast<int>(ePlayer)) {
+                            val = 2.50f;
+                        } else if (iChoice >= 0 && iChoice < MAX_MAJOR_CIVS) {
+                            // Never hand World Leader / Host votes to the rival closest to Diplomatic Victory!
+                            const int rawVotesForWL = GC.getGame().GetVotesNeededForDiploVictory();
+                            const PlayerTypes eChoice = static_cast<PlayerTypes>(iChoice);
+                            if (rawVotesForWL > 0 && pLeague->IsMember(eChoice)) {
+                                const int rVotes = pLeague->CalculateStartingVotesForMember(eChoice, false);
+                                const float rRatio = empire_detail::ClampF(
+                                    static_cast<float>(rVotes) / static_cast<float>(rawVotesForWL), 0.0f, 1.5f);
+                                val = 0.55f - 0.45f * rRatio;
+                            } else {
+                                val = 0.45f;
+                            }
+                        } else {
+                            val = 0.45f;
+                        }
                     }
 
                     Candidate c = MakeCandidate(prop.GetID(), iChoice, 1, static_cast<int>(prop.GetType()),

@@ -176,11 +176,15 @@ def run_one(job: Dict[str, Any]) -> Dict[str, Any]:
         t200_sc_rk, t200_vts_rk, t200_s0 = _rank_rows_at_turn(rows_by_t.get(t200_key, []), seat=0)
         fin_sc_rk, fin_vts_rk, fin_s0 = _rank_rows_at_turn(rows_by_t.get(last_t, []), seat=0)
 
-        # Also check events.csv for victory line if stdout was buffered/truncated
-        if (not official_ended) and events_csv.is_file():
+        # Parse events.csv for victory line (if stdout was buffered), Seat 0 DoWs, and capital/city losses
+        seat0_dows = 0
+        seat0_cities_lost = 0
+        seat0_cap_lost = False
+        if events_csv.is_file():
             with open(events_csv, "r", encoding="utf-8", errors="replace") as fp:
                 for row in csv.DictReader(fp):
-                    if row.get("type") == "victory":
+                    etype = str(row.get("type", ""))
+                    if (not official_ended) and etype == "victory":
                         official_ended = True
                         end_turn = int(float(row.get("turn", end_turn) or end_turn))
                         winner_team = int(float(row.get("a", -1) or -1))
@@ -188,6 +192,28 @@ def run_one(job: Dict[str, Any]) -> Dict[str, Any]:
                         vm = re.search(r"victory_id=(-?\d+)", det)
                         if vm:
                             victory_id = int(vm.group(1))
+                    elif etype == "war":
+                        try:
+                            a_id = int(float(row.get("a", -1) or -1))
+                            b_id = int(float(row.get("b", -1) or -1))
+                        except Exception:
+                            a_id, b_id = -1, -1
+                        det = str(row.get("detail", ""))
+                        # Count proactive war declarations by Seat 0 against major civs (b < 22)
+                        if a_id == 0 and 0 < b_id < 22 and "declared" in det:
+                            seat0_dows += 1
+                    elif etype in ("city_capture", "city_captured", "capture"):
+                        try:
+                            b_id = int(float(row.get("b", -1) or -1))
+                        except Exception:
+                            b_id = -1
+                        det = str(row.get("detail", "")).lower()
+                        if b_id == 0:
+                            seat0_cities_lost += 1
+                            if "capital" in det:
+                                seat0_cap_lost = True
+        if not fin_s0["alive"]:
+            seat0_cap_lost = True
 
         vic_name = VICTORY_NAMES.get(victory_id, f"VICTORY_{victory_id}") if official_ended else "HARNESS_CUTOFF"
         return {
@@ -204,6 +230,9 @@ def run_one(job: Dict[str, Any]) -> Dict[str, Any]:
             "seat0_official_win": bool(official_ended and winner_team == 0),
             "seat0_non_time_win": bool(official_ended and winner_team == 0 and victory_id != 0),
             "seat0_time_win": bool(official_ended and winner_team == 0 and victory_id == 0),
+            "seat0_dows": seat0_dows,
+            "seat0_cities_lost": seat0_cities_lost,
+            "seat0_cap_lost": seat0_cap_lost,
             "t200_turn": t200_key,
             "t200_sc_rk": t200_sc_rk,
             "t200_vts_rk": t200_vts_rk,
@@ -334,6 +363,8 @@ def main() -> int:
                 "time_win_pct": round(100.0 * tm_win / n, 1),
                 "alive_t200_pct": round(100.0 * alive_200 / n, 1),
                 "alive_end_pct": round(100.0 * alive_end / n, 1),
+                "cap_lost_pct": round(100.0 * sum(1 for r in rs if r.get("seat0_cap_lost")) / n, 1),
+                "avg_s0_dows": round(sum(r.get("seat0_dows", 0) for r in rs) / n, 2),
                 "t200_sc_rk1": len(t200_rk1),
                 "t200_sc_rk1_conv": f"{sum(1 for r in t200_rk1 if r['seat0_official_win'])}/{len(t200_rk1)}",
                 "t200_sc_top2_conv": f"{sum(1 for r in t200_top2 if r['seat0_official_win'])}/{len(t200_top2)}",

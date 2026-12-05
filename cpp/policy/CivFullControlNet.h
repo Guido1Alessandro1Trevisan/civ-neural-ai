@@ -3047,10 +3047,13 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         ownCities.push_back(pCity);
     }
 
-    // Slots 3..14: Own Cities (up to 12)
+    // Slots 3..14: Own Cities (up to 12) — prioritize Capital, then threatened/damaged cities, then population
     std::sort(ownCities.begin(), ownCities.end(),
               [](const CvCity* a, const CvCity* b) {
                   if (a->isCapital() != b->isCapital()) return a->isCapital();
+                  const bool aThreat = (a->getDamage() > 0 || a->getDamageTakenLastTurn() > 0);
+                  const bool bThreat = (b->getDamage() > 0 || b->getDamageTakenLastTurn() > 0);
+                  if (aThreat != bThreat) return aThreat;
                   return a->getPopulation() > b->getPopulation();
               });
     const int nOwnC = std::min(COUNT_OWN_CITY, static_cast<int>(ownCities.size()));
@@ -3091,10 +3094,13 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
     }
 
     // Slots 15..22: Revealed/Visible Enemy Cities (up to 8, STRICT FoW)
+    // Prioritize wartime Major cities & capitals over City-States so CS allies never crowd out enemy Major capitals!
     struct VisEnemyCity {
         const CvCity* city;
         int           dist_own;
         bool          at_war;
+        bool          is_major;
+        bool          is_capital;
     };
     std::vector<VisEnemyCity> enemyCities;
     for (int pid = 0; pid < MAX_CIV_PLAYERS; ++pid) {
@@ -3105,6 +3111,7 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         const TeamTypes eOtherTeam = kOther.getTeam();
         if (eOtherTeam == eTeam || !kTeam.isHasMet(eOtherTeam)) continue;
         const bool atWar = kTeam.isAtWar(eOtherTeam);
+        const bool isMajor = kOther.isMajorCiv();
 
         int cLoop = 0;
         for (const CvCity* pC = kOther.firstCity(&cLoop); pC != NULL; pC = kOther.nextCity(&cLoop)) {
@@ -3116,15 +3123,24 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
                 if (d < minDist) minDist = d;
             }
             VisEnemyCity ec;
-            ec.city     = pC;
-            ec.dist_own = minDist;
-            ec.at_war   = atWar;
+            ec.city       = pC;
+            ec.dist_own   = minDist;
+            ec.at_war     = atWar;
+            ec.is_major   = isMajor;
+            ec.is_capital = pC->isCapital();
             enemyCities.push_back(ec);
         }
     }
     std::sort(enemyCities.begin(), enemyCities.end(),
               [](const VisEnemyCity& a, const VisEnemyCity& b) {
-                  if (a.at_war != b.at_war) return a.at_war;
+                  const int aTier = (a.at_war && a.is_major) ? 4 :
+                                    (a.is_major && a.is_capital) ? 3 :
+                                    (a.at_war ? 2 : (a.is_major ? 1 : 0));
+                  const int bTier = (b.at_war && b.is_major) ? 4 :
+                                    (b.is_major && b.is_capital) ? 3 :
+                                    (b.at_war ? 2 : (b.is_major ? 1 : 0));
+                  if (aTier != bTier) return aTier > bTier;
+                  if (a.is_capital != b.is_capital) return a.is_capital;
                   return a.dist_own < b.dist_own;
               });
     const int nEnC = std::min(COUNT_ENEMY_CITY, static_cast<int>(enemyCities.size()));
@@ -3159,6 +3175,53 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         f[10] = (isVisNow && pC->GetGarrisonedUnit() != NULL) ? 1.0f : 0.0f;
     }
 
+    // Public Victory-Progress & World Congress context (100% human-visible, strictly met civs)
+    CvLeague* pActiveLeague = (GC.getGame().GetGameLeagues() != NULL &&
+                               GC.getGame().GetGameLeagues()->GetNumActiveLeagues() > 0)
+                                  ? GC.getGame().GetGameLeagues()->GetActiveLeague()
+                                  : NULL;
+    const int rawVotesForWL = GC.getGame().GetVotesNeededForDiploVictory();
+    const bool diploVicEnabled = (rawVotesForWL > 0);
+    const bool isUN = (pActiveLeague != NULL && pActiveLeague->IsUnitedNations());
+    const int turnsToWL = (pActiveLeague != NULL && isUN) ? pActiveLeague->GetTurnsUntilVictorySession() : 99;
+    const float wlUrgency = (diploVicEnabled && isUN && turnsToWL >= 0)
+                                ? detail::ClampF(1.0f - static_cast<float>(turnsToWL) / 20.0f, 0.10f, 1.0f)
+                                : 0.0f;
+
+    int totalOrigMajors = 0;
+    int oppOrigCaps[MAX_MAJOR_CIVS];
+    int oppMetCSAllies[MAX_MAJOR_CIVS];
+    float oppWCRatio[MAX_MAJOR_CIVS];
+    for (int i = 0; i < MAX_MAJOR_CIVS; ++i) {
+        oppOrigCaps[i] = 0;
+        oppMetCSAllies[i] = 0;
+        oppWCRatio[i] = 0.0f;
+        const PlayerTypes eP = static_cast<PlayerTypes>(i);
+        CvPlayer& kP = GET_PLAYER(eP);
+        if (kP.isEverAlive()) ++totalOrigMajors;
+        if (!kP.isAlive()) continue;
+        if (eP != ePlayer && !kTeam.isHasMet(kP.getTeam())) continue;
+        int cL = 0;
+        for (const CvCity* pC = kP.firstCity(&cL); pC != NULL; pC = kP.nextCity(&cL)) {
+            if (pC->IsOriginalMajorCapital()) ++oppOrigCaps[i];
+        }
+        if (diploVicEnabled && pActiveLeague != NULL && pActiveLeague->IsMember(eP)) {
+            const int v = pActiveLeague->CalculateStartingVotesForMember(eP, false);
+            oppWCRatio[i] = detail::ClampF(static_cast<float>(v) / static_cast<float>(rawVotesForWL), 0.0f, 2.0f);
+        }
+    }
+    for (int pid = MAX_MAJOR_CIVS; pid < MAX_CIV_PLAYERS; ++pid) {
+        const CvPlayer& kMinor = GET_PLAYER(static_cast<PlayerTypes>(pid));
+        if (!kMinor.isAlive() || !kMinor.isMinorCiv() || !kTeam.isHasMet(kMinor.getTeam())) continue;
+        CvMinorCivAI* pMinorAI = kMinor.GetMinorCivAI();
+        if (pMinorAI == NULL) continue;
+        const PlayerTypes eAlly = pMinorAI->GetAlly();
+        if (eAlly >= 0 && static_cast<int>(eAlly) < MAX_MAJOR_CIVS &&
+            (eAlly == ePlayer || kTeam.isHasMet(GET_PLAYER(eAlly).getTeam()))) {
+            ++oppMetCSAllies[static_cast<int>(eAlly)];
+        }
+    }
+
     // Slots 23..27: Met Major Opponent Civs (up to 5, STRICT FoW)
     int oppIdx = 0;
     for (int pid = 0; pid < MAX_MAJOR_CIVS && oppIdx < COUNT_OPP; ++pid) {
@@ -3178,7 +3241,8 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
 
         const float myScoreF = static_cast<float>(std::max(1, myScore));
         const float myMilF   = static_cast<float>(std::max(1, kPlayer.GetMilitaryMight()));
-        const CvTeamTechs* pOtherTechs = GET_TEAM(eOtherTeam).GetTeamTechs();
+        const CvTeam& kOtherTeam = GET_TEAM(eOtherTeam);
+        const CvTeamTechs* pOtherTechs = kOtherTeam.GetTeamTechs();
         const int otherTechs = (pOtherTechs != NULL) ? pOtherTechs->GetNumTechsKnown() : 0;
 
         int minCityDist = 99;
@@ -3190,11 +3254,35 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
             }
         }
 
+        // Public Spaceship parts & Apollo Program progress
+        int ssParts = 0;
+        bool hasApollo = false;
+        const int nProjs = GC.getNumProjectInfos();
+        for (int j = 0; j < nProjs; ++j) {
+            const ProjectTypes eProj = static_cast<ProjectTypes>(j);
+            const CvProjectEntry* pkP = GC.getProjectInfo(eProj);
+            if (pkP == NULL) continue;
+            const int cnt = std::max(0, kOtherTeam.getProjectCount(eProj));
+            if (cnt <= 0) continue;
+            if (pkP->IsSpaceship()) {
+                ssParts += cnt;
+            } else if (pkP->GetType() != NULL && std::strstr(pkP->GetType(), "APOLLO") != NULL) {
+                hasApollo = true;
+            }
+        }
+        const float infFrac = (kOther.GetCulture() != NULL)
+                                  ? detail::ClampF(static_cast<float>(kOther.GetCulture()->GetNumCivsInfluentialOn()) /
+                                                       static_cast<float>(std::max(1, aliveMajors - 1)),
+                                                   0.0f, 1.0f)
+                                  : 0.0f;
+        const float wcRatio = (diploVicEnabled && pActiveLeague != NULL) ? oppWCRatio[pid] : 0.0f;
+        const bool isVicThreat = (ssParts >= 2 || (isUN && wcRatio >= 0.70f) || infFrac >= 0.60f);
+
         float* f = out.feat[slot];
         f[0]  = 1.0f;
         f[1]  = atWar ? 1.0f : 0.0f;
         f[2]  = kTeam.IsAllowsOpenBordersToTeam(eOtherTeam) ? 1.0f : 0.0f;
-        f[3]  = GET_TEAM(eOtherTeam).IsAllowsOpenBordersToTeam(eTeam) ? 1.0f : 0.0f;
+        f[3]  = kOtherTeam.IsAllowsOpenBordersToTeam(eTeam) ? 1.0f : 0.0f;
         f[4]  = detail::ClampF(static_cast<float>(kOther.GetScore()) / myScoreF, 0.0f, 3.0f);
         f[5]  = detail::ClampF(static_cast<float>(kOther.GetMilitaryMight()) / myMilF, 0.0f, 3.0f);
         f[6]  = detail::ClampF(static_cast<float>(otherTechs) / static_cast<float>(std::max(1, numTechs)), 0.0f, 2.0f);
@@ -3203,14 +3291,30 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         f[9]  = detail::ClampF(static_cast<float>(minCityDist) / 40.0f, 0.0f, 2.0f);
         f[10] = detail::Log1pNorm(static_cast<float>(std::max(0, kOther.GetScore())), 7.0f);
         f[11] = static_cast<float>(pid) / 16.0f;
+        // Zero-perturbation late-game victory-threat signals (strictly 0.0 during normal early/mid game):
+        f[12] = detail::ClampF(static_cast<float>(ssParts) / 6.0f, 0.0f, 1.5f);
+        f[13] = hasApollo ? 1.0f : 0.0f;
+        f[14] = (infFrac >= 0.40f) ? infFrac : 0.0f;
+        f[15] = (isUN && wcRatio >= 0.50f) ? wcRatio : 0.0f;
+        f[16] = 0.0f;
+        f[17] = wlUrgency;
+        f[18] = isVicThreat ? 1.0f : 0.0f;
+        f[19] = (oppOrigCaps[pid] > 1)
+                    ? detail::ClampF(static_cast<float>(oppOrigCaps[pid] - 1) / static_cast<float>(std::max(1, totalOrigMajors)), 0.0f, 1.0f)
+                    : 0.0f;
     }
 
     // Slots 28..31: Met City-States (up to 4, STRICT FoW)
+    // Prioritize pivotal City-States allied to a World-Leader threat so they survive the 4-slot cap!
     struct MetCS {
         PlayerTypes pid;
         int         dist_cap;
         int         influence;
+        int         gap_to_ally;
         bool        is_ally;
+        bool        has_rival_ally;
+        float       rival_wc_ratio;
+        bool        pivotal_wl_swing;
     };
     std::vector<MetCS> metCS;
     for (int pid = MAX_MAJOR_CIVS; pid < MAX_CIV_PLAYERS; ++pid) {
@@ -3221,24 +3325,42 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         CvMinorCivAI* pMinorAI = kMinor.GetMinorCivAI();
         if (pMinorAI == NULL) continue;
         const CvCity* pMCap = kMinor.getCapitalCity();
+        const PlayerTypes eAlly = pMinorAI->GetAlly();
+        const bool isOurAlly = pMinorAI->IsAllies(ePlayer);
+        const bool hasMetRivalAlly = (!isOurAlly && eAlly >= 0 && static_cast<int>(eAlly) < MAX_MAJOR_CIVS &&
+                                      kTeam.isHasMet(GET_PLAYER(eAlly).getTeam()));
+        const float rWc = hasMetRivalAlly ? oppWCRatio[static_cast<int>(eAlly)] : 0.0f;
+        const int allyThresh = pMinorAI->GetAlliesThreshold(ePlayer);
+        const int rivalInf = hasMetRivalAlly ? pMinorAI->GetEffectiveFriendshipWithMajor(eAlly) : allyThresh;
+        const int myInf = pMinorAI->GetEffectiveFriendshipWithMajor(ePlayer);
+        const int gap = std::max(0, std::max(allyThresh, rivalInf + 1) - myInf);
         MetCS m;
-        m.pid       = eMinor;
-        m.dist_cap  = (pMCap != NULL && pMCap->plot() != NULL && pMCap->plot()->isRevealed(eTeam))
-                          ? engine_detail::SafePlotDist(pMCap->plot(), pCapPlot)
-                          : 50;
-        m.influence = pMinorAI->GetEffectiveFriendshipWithMajor(ePlayer);
-        m.is_ally   = pMinorAI->IsAllies(ePlayer);
+        m.pid              = eMinor;
+        m.dist_cap         = (pMCap != NULL && pMCap->plot() != NULL && pMCap->plot()->isRevealed(eTeam))
+                                 ? engine_detail::SafePlotDist(pMCap->plot(), pCapPlot)
+                                 : 50;
+        m.influence        = myInf;
+        m.gap_to_ally      = gap;
+        m.is_ally          = isOurAlly;
+        m.has_rival_ally   = hasMetRivalAlly;
+        m.rival_wc_ratio   = rWc;
+        m.pivotal_wl_swing = (diploVicEnabled && isUN && hasMetRivalAlly && rWc >= 0.60f);
         metCS.push_back(m);
     }
     std::sort(metCS.begin(), metCS.end(),
               [](const MetCS& a, const MetCS& b) {
+                  if (a.pivotal_wl_swing != b.pivotal_wl_swing) return a.pivotal_wl_swing;
+                  if (a.pivotal_wl_swing && a.rival_wc_ratio != b.rival_wc_ratio) {
+                      return a.rival_wc_ratio > b.rival_wc_ratio;
+                  }
                   if (a.is_ally != b.is_ally) return a.is_ally;
                   if (a.influence != b.influence) return a.influence > b.influence;
                   return a.dist_cap < b.dist_cap;
               });
     const int nCS = std::min(COUNT_CS, static_cast<int>(metCS.size()));
     for (int i = 0; i < nCS; ++i) {
-        const CvPlayer& kMinor = GET_PLAYER(metCS[static_cast<size_t>(i)].pid);
+        const MetCS& mc        = metCS[static_cast<size_t>(i)];
+        const CvPlayer& kMinor = GET_PLAYER(mc.pid);
         CvMinorCivAI* pMinorAI = kMinor.GetMinorCivAI();
         const CvCity* pMCap    = kMinor.getCapitalCity();
         const bool atWar       = kTeam.isAtWar(kMinor.getTeam());
@@ -3246,20 +3368,28 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
 
         out.mask[slot]      = 1u;
         out.type_id[slot]   = static_cast<uint8_t>(TOK_CITY_STATE);
-        out.entity_id[slot] = static_cast<int32_t>(metCS[static_cast<size_t>(i)].pid);
-        slot_side[slot]     = atWar ? 1u : (metCS[static_cast<size_t>(i)].is_ally ? 0u : 2u);
+        out.entity_id[slot] = static_cast<int32_t>(mc.pid);
+        slot_side[slot]     = atWar ? 1u : (mc.is_ally ? 0u : 2u);
         if (pMCap != NULL && pMCap->plot() != NULL && pMCap->plot()->isRevealed(eTeam)) {
             OffsetToAxial(pMCap->getX(), pMCap->getY(), out.hex_qr[slot][0], out.hex_qr[slot][1]);
         }
 
         float* f = out.feat[slot];
-        f[0] = static_cast<float>(pMinorAI->GetTrait()) / 5.0f;
-        f[1] = pMinorAI->IsAllies(ePlayer) ? 1.0f : 0.0f;
-        f[2] = pMinorAI->IsFriends(ePlayer) ? 1.0f : 0.0f;
-        f[3] = detail::ClampF(static_cast<float>(metCS[static_cast<size_t>(i)].influence) / 100.0f, -1.0f, 3.0f);
-        f[4] = atWar ? 1.0f : 0.0f;
-        f[5] = detail::ClampF(static_cast<float>(metCS[static_cast<size_t>(i)].dist_cap) / 30.0f, 0.0f, 2.0f);
-        f[6] = pMinorAI->IsPlayerHasOpenBorders(ePlayer) ? 1.0f : 0.0f;
+        f[0]  = static_cast<float>(pMinorAI->GetTrait()) / 5.0f;
+        f[1]  = mc.is_ally ? 1.0f : 0.0f;
+        f[2]  = pMinorAI->IsFriends(ePlayer) ? 1.0f : 0.0f;
+        f[3]  = detail::ClampF(static_cast<float>(mc.influence) / 100.0f, -1.0f, 3.0f);
+        f[4]  = atWar ? 1.0f : 0.0f;
+        f[5]  = detail::ClampF(static_cast<float>(mc.dist_cap) / 30.0f, 0.0f, 2.0f);
+        f[6]  = pMinorAI->IsPlayerHasOpenBorders(ePlayer) ? 1.0f : 0.0f;
+        // Zero-perturbation UN World-Leader swing signals (strictly 0.0 until UN pivotal threat):
+        if (mc.pivotal_wl_swing) {
+            f[7]  = 1.0f;
+            f[8]  = mc.rival_wc_ratio;
+            f[9]  = detail::ClampF(static_cast<float>(mc.gap_to_ally) / 100.0f, 0.0f, 3.0f);
+            f[10] = wlUrgency;
+            f[11] = 1.0f;
+        }
     }
 
     // Slots 32..45: Own Units (top 14) + Slot 62 [OVF_OWN]
@@ -3270,6 +3400,7 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         const int maxHp = std::max(1, pU->GetMaxHitPoints());
         const float hpFrac = static_cast<float>(maxHp - pU->getDamage()) / static_cast<float>(maxHp);
         float prio = 0.0f;
+        if (pU->getUnitInfo().GetSpaceshipProject() != NO_PROJECT) prio += 120.0f;
         if (hpFrac < 0.7f && pU->IsCombatUnit()) prio += 100.0f * (1.0f - hpFrac);
         if (pU->IsCombatUnit()) prio += 40.0f + (pU->canMove() ? 20.0f : 0.0f);
         if (pU->isFound()) prio += 70.0f;
@@ -3370,7 +3501,7 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         for (const CvUnit* pU = kOther.firstUnit(&uLoop); pU != NULL; pU = kOther.nextUnit(&uLoop)) {
             if (pU->IsDead() || pU->isDelayedDeath()) continue;
             const CvPlot* pPlot = pU->plot();
-            if (pPlot == NULL || !pPlot->isVisible(eTeam)) continue; // STRICT FoW!
+            if (pPlot == NULL || !pPlot->isVisible(eTeam) || pU->isInvisible(eTeam, false)) continue; // STRICT FoW!
 
             int minDist = 99;
             for (size_t oi = 0; oi < ownCities.size(); ++oi) {
@@ -3378,7 +3509,14 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
                 if (d < minDist) minDist = d;
             }
             const int str = std::max(pU->GetBaseCombatStrength(), pU->GetBaseRangedCombatStrength());
-            float prio = (atWar ? 100.0f : 10.0f) + static_cast<float>(str) - static_cast<float>(minDist) * 3.0f;
+            // Prioritize wartime Major units & border-massing Major stacks near our cities over distant Barbarians!
+            const bool isMajorBorderStack = (!isBarb && kOther.isMajorCiv() && pU->IsCombatUnit() && minDist <= 6);
+            float basePrio = 10.0f;
+            if (atWar && !isBarb) basePrio = 120.0f;
+            else if (isMajorBorderStack) basePrio = 85.0f;
+            else if (isBarb && minDist <= 6) basePrio = 75.0f;
+            else if (isBarb) basePrio = 35.0f;
+            float prio = basePrio + static_cast<float>(str) - static_cast<float>(minDist) * 3.0f;
 
             VisEnemyUnit eu;
             eu.unit     = pU;
@@ -3456,7 +3594,7 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
             if (pPlot == NULL || !pPlot->isRevealed(eTeam)) continue; // STRICT FoW!
             if (pPlot->isWater() || pPlot->isImpassable() || pPlot->isOwned()) continue;
             const int dCap = plotDistance(capX, capY, pPlot->getX(), pPlot->getY());
-            if (dCap < 4 || dCap > 14) continue;
+            if (dCap < 4 || dCap > 26) continue;
             if (!kPlayer.canFoundCity(pPlot->getX(), pPlot->getY())) continue;
 
             float food = 0.0f, prod = 0.0f;

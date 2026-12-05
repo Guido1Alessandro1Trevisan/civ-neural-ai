@@ -305,10 +305,12 @@ class ProductionActorFleet:
             gdir.mkdir(parents=True, exist_ok=True)
             fct1_path = gdir / "traj.fct1"
             summary_path = gdir / "summary.csv"
+            local_db = gdir / "equal.db"
+            shutil.copyfile(self.db_path, local_db)
 
             cmd = [
                 self.binary,
-                "--db", self.db_path,
+                "--db", str(local_db),
                 "--text-db", "",
                 "--logs", "",
                 *self._lua_flags,
@@ -461,6 +463,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
         DeepSetsPoolNet,
         PureCivFormer,
         export_cvfc_binary,
+        load_cvfc_binary,
     )
     from civ_ai.civ5.training.fc_rl_learner import (
         DIFFICULTY_LADDER,
@@ -493,18 +496,23 @@ def run_production_learner(args: argparse.Namespace) -> int:
         "d_mem": args.d_mem,
     }
     bc_state = None
+    cvfc_loaded_model = None
     if args.init_ckpt and Path(args.init_ckpt).is_file():
-        ckpt = torch.load(args.init_ckpt, map_location="cpu", weights_only=False)
-        if isinstance(ckpt, dict) and "arch_kwargs" in ckpt:
-            ak = ckpt["arch_kwargs"]
-            arch = ak.get("arch", arch)
-            arch_kwargs.update({k: ak[k] for k in arch_kwargs if k in ak})
-            bc_state = ckpt["state_dict"]
-        elif isinstance(ckpt, dict) and "state_dict" in ckpt:
-            bc_state = ckpt["state_dict"]
+        if str(args.init_ckpt).endswith(".cvfc"):
+            cvfc_loaded_model = load_cvfc_binary(args.init_ckpt, device="cpu")
+            _log("learner", f"loaded CVFC init binary {args.init_ckpt} arch={type(cvfc_loaded_model).__name__}")
         else:
-            bc_state = ckpt
-        _log("learner", f"loaded BC init checkpoint {args.init_ckpt} arch={arch} kwargs={arch_kwargs}")
+            ckpt = torch.load(args.init_ckpt, map_location="cpu", weights_only=False)
+            if isinstance(ckpt, dict) and "arch_kwargs" in ckpt:
+                ak = ckpt["arch_kwargs"]
+                arch = ak.get("arch", arch)
+                arch_kwargs.update({k: ak[k] for k in arch_kwargs if k in ak})
+                bc_state = ckpt["state_dict"]
+            elif isinstance(ckpt, dict) and "state_dict" in ckpt:
+                bc_state = ckpt["state_dict"]
+            else:
+                bc_state = ckpt
+            _log("learner", f"loaded BC init checkpoint {args.init_ckpt} arch={arch} kwargs={arch_kwargs}")
 
     def _make_model() -> torch.nn.Module:
         if arch == "pure_civformer":
@@ -527,9 +535,12 @@ def run_production_learner(args: argparse.Namespace) -> int:
             d_mem=arch_kwargs["d_mem"],
         )
 
-    model = _make_model()
-    if bc_state is not None:
-        model.load_state_dict(bc_state, strict=True)
+    if cvfc_loaded_model is not None:
+        model = cvfc_loaded_model
+    else:
+        model = _make_model()
+        if bc_state is not None:
+            model.load_state_dict(bc_state, strict=True)
 
     cfg = FullControlLearnerConfig(
         arch=arch,
@@ -572,6 +583,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
         "rung_t100_cities": deque(maxlen=80),
         "rung_off_wins": deque(maxlen=80),
         "rung_nt_wins": deque(maxlen=80),
+        "fair_off_wins": deque(maxlen=60),
         "deity_wins": deque(maxlen=80),
         "deity_rank1": deque(maxlen=80),
         "m13_wins": deque(maxlen=80),
@@ -844,6 +856,8 @@ def run_production_learner(args: argparse.Namespace) -> int:
                 with state_lock:
                     shared_state["episodes_decoded"] += 1
                     cur_rung_name = DIFFICULTY_LADDER[min(shared_state["rung_idx"], len(DIFFICULTY_LADDER) - 1)][0]
+                    if rname == "fair_prince" and _is_official_end and meta.get("is_full_game", True):
+                        shared_state["fair_off_wins"].append(_off_win)
                     if rname == cur_rung_name or (args.curriculum == "deity_direct" and rname == "king_100"):
                         shared_state["rung_wins"].append(won_i)
                         shared_state["rung_rank1"].append(rk1_i)
@@ -1114,13 +1128,15 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         ow_v = sum(shared_state["rung_off_wins"]) / max(1, len(shared_state["rung_off_wins"]))
                         nt_v = sum(shared_state["rung_nt_wins"]) / max(1, len(shared_state["rung_nt_wins"]))
                         ow_n = len(shared_state["rung_off_wins"])
+                        fp_v = sum(shared_state["fair_off_wins"]) / max(1, len(shared_state["fair_off_wins"]))
+                        fp_n = len(shared_state["fair_off_wins"])
                         mw_v = sum(shared_state["m13_wins"]) / max(1, len(shared_state["m13_wins"]))
                     _log(
                         "learner",
                         f"upd={learner.upd:4d} stage={metrics['stage']} lr={metrics.get('actor_lr', 0.0):.1e} rung={rname} ep_rx={ep_rx} "
                         f"steps={metrics['n_valid_steps']} ev_win={metrics['ev_win']:.3f} ev_shp={metrics['ev_shape']:.3f} "
                         f"kl={metrics['approx_kl']:.4f} micro_w={metrics['micro_weight_share']:.2f} "
-                        f"lag_drop={metrics['lag_drop_rate']:.2f} off_wr={ow_v*100:.0f}%(n={ow_n}) nt_wr={nt_v*100:.0f}% rung_rk1={rr1_v*100:.0f}% m13_rk1={mw_v*100:.0f}% "
+                        f"lag_drop={metrics['lag_drop_rate']:.2f} off_wr={ow_v*100:.0f}%(n={ow_n}) nt_wr={nt_v*100:.0f}% fp_wr={fp_v*100:.0f}%(n={fp_n}) rung_rk1={rr1_v*100:.0f}% m13_rk1={mw_v*100:.0f}% "
                         f"t={metrics['elapsed_ms']:.0f}ms alarms={metrics['alarms']}",
                     )
 
@@ -1208,7 +1224,7 @@ def main() -> int:
     ap.add_argument("--lua-root", default="/home/guido/civ5-work/data/lua")
     ap.add_argument("--m13-dir", default="/home/guido/civ5-work/fc_code/weights/milestones/m13_w2_ctrl_emp8")
     ap.add_argument("--shm-dir", default="/dev/shm/fc_rl_actor")
-    ap.add_argument("--timeout", type=int, default=420)
+    ap.add_argument("--timeout", type=int, default=900)
     args = ap.parse_args()
 
     if args.mode == "actor":

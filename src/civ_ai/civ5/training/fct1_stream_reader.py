@@ -568,11 +568,12 @@ def _estimate_empire_vts_proxy(emp_feat: np.ndarray) -> float:
     at_war = float(emp_feat[15])          # EF_AT_WAR_COUNT: clamp(numMajorWars / 4.0, 0, 2)
     techs = float(emp_feat[16])           # EF_NUM_TECHS_NORM: numTechs / 80.0
     supply_ratio = float(emp_feat[20])    # EF_SUPPLY_RATIO: unitsSupplied / unitSupplyCap
-    is_unhappy = float(emp_feat[21]) > 0.5
     rank_norm = float(emp_feat[23])       # EF_SCORE_RANK_NORM: 1.0 - rank / aliveMajors
 
     # Solvency & military survival invariants (prevents 20-worker bankruptcy & -20 rebel collapse!)
-    unhappy_pen = (0.10 if is_unhappy else 0.0) + 0.25 * float(np.clip((-hap - 0.15) * 2.0, 0.0, 1.5))
+    # Smooth unhappiness penalty ONLY below -4 (hap = excess_happiness / 20.0 < -0.20) so
+    # transient -1..-3 dips when founding cities 3-4 are never punished by a cliff at <0.
+    unhappy_pen = 0.30 * float(np.clip((-hap - 0.20) * 2.0, 0.0, 1.5))
     bankrupt_pen = (0.18 if (gpt < -0.02 and gold_log < 0.45) else 0.0) + 0.08 * float(np.clip(-gpt * 3.0, 0.0, 1.0))
     worker_bloat_pen = 0.10 * float(np.clip(wrk_per_city - 1.8, 0.0, 2.0))
     supply_pen = 0.15 * float(np.clip(supply_ratio - 1.0, 0.0, 1.0))
