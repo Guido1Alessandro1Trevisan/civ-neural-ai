@@ -1019,9 +1019,12 @@ class FullControlRLLearner:
         if valid_idx.numel() > 0 and turn_idx.numel() > 0:
             mb_size = min(int(self.cfg.batch_size), int(valid_idx.numel()))
             valid_doms_np = data["domain_id"][valid_idx].detach().cpu().numpy()
-            n_mb_per_epoch = max(1, math.ceil(int(valid_idx.numel()) / max(1, mb_size)))
+            n_mb_per_epoch = min(16, max(1, math.ceil(int(valid_idx.numel()) / max(1, mb_size))))
+            kl_early_stopped = False
 
             for _epoch in range(max(1, int(self.cfg.ppo_epochs))):
+                if kl_early_stopped:
+                    break
                 for mb_i in range(n_mb_per_epoch):
                     if self.actor_frozen:
                         # Critic-only warmup: iterate over turn-boundary states in O(1)-VRAM minibatches!
@@ -1152,6 +1155,9 @@ class FullControlRLLearner:
 
                     if self.actor_frozen:
                         # One full turn-boundary critic pass per epoch during warmup
+                        break
+                    if float(mb_metrics.get("approx_kl", 0.0)) > 0.04:
+                        kl_early_stopped = True
                         break
 
         # 3. Advance update counter & refresh R-NaD EMA anchor every 25u

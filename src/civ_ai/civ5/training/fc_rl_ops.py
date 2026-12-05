@@ -1335,11 +1335,13 @@ def compute_balanced_cispo_loss(
         old_d = old_lp_t[d_mask]
         adv_d = adv_norm[d_mask]
 
-        # CISPO: -sg(clip(r, 1 - eps_low, 1 + eps_high)) * A_hat * log pi(a|s)
+        # Hard Trust-Region Clipped PPO (asymmetric clip-higher 0.28): zero gradient outside trust region!
         log_r = (lp_d - old_d).clamp(-10.0, 10.0)
         ratio = torch.exp(log_r)
-        ratio_clipped = ratio.clamp(1.0 - spec.clip_low, 1.0 + spec.clip_high).detach()
-        cispo_d = -(ratio_clipped * adv_d * lp_d).mean()
+        ratio_clipped = ratio.clamp(1.0 - spec.clip_low, 1.0 + spec.clip_high)
+        surr1 = ratio * adv_d
+        surr2 = ratio_clipped * adv_d
+        cispo_d = -torch.minimum(surr1, surr2).mean()
         if adv_normalizer is not None:
             cispo_d = adv_normalizer.clamp_domain_loss(d, cispo_d, update_ema=update_ema_stats)
 
