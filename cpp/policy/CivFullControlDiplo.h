@@ -248,10 +248,11 @@ inline bool CommitDeal(PlayerTypes eFrom, PlayerTypes eTo, CvDeal& kDeal) {
 // Candidate description for a legal surplus luxury trade with a rival.
 struct LuxuryTradeProposal {
     bool          valid;
-    ResourceTypes our_lux;
+    ResourceTypes our_lux;    // NO_RESOURCE when buying rival's surplus luxury with our GPT
     ResourceTypes their_lux;  // NO_RESOURCE when selling for rival GPT/gold
     int           their_gpt;
     int           their_gold;
+    int           our_gpt;
     int           deal_duration;
 
     LuxuryTradeProposal()
@@ -260,6 +261,7 @@ struct LuxuryTradeProposal {
           their_lux(NO_RESOURCE),
           their_gpt(0),
           their_gold(0),
+          our_gpt(0),
           deal_duration(30) {}
 };
 
@@ -272,6 +274,19 @@ inline bool BuildLuxuryDeal(PlayerTypes eMyPlayer,
     kDealOut.SetFromPlayer(eMyPlayer);
     kDealOut.SetToPlayer(eOther);
     kDealOut.SetDuration(prop.deal_duration);
+
+    // Case A: Buy rival's surplus luxury with our GPT (when we lack happiness & have GPT surplus)
+    if (prop.our_lux == NO_RESOURCE && prop.their_lux != NO_RESOURCE && prop.our_gpt > 0) {
+        if (!kDealOut.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_GOLD_PER_TURN, prop.our_gpt, prop.deal_duration)) {
+            return false;
+        }
+        if (!kDealOut.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_RESOURCES, prop.their_lux, 1)) {
+            return false;
+        }
+        kDealOut.AddGoldPerTurnTrade(eMyPlayer, prop.our_gpt, prop.deal_duration);
+        kDealOut.AddResourceTrade(eOther, prop.their_lux, 1, prop.deal_duration);
+        return true;
+    }
 
     if (prop.our_lux == NO_RESOURCE) {
         return false;
@@ -344,10 +359,6 @@ inline LuxuryTradeProposal FindSurplusLuxuryTrade(const CvPlayer& kPlayer, const
         }
     }
 
-    if (ourSurplus.empty()) {
-        return best;
-    }
-
     // Priority 1: 1-for-1 surplus luxury swap
     for (size_t i = 0; i < ourSurplus.size(); ++i) {
         for (size_t j = 0; j < theirSurplus.size(); ++j) {
@@ -362,6 +373,30 @@ inline LuxuryTradeProposal FindSurplusLuxuryTrade(const CvPlayer& kPlayer, const
                 return cand;
             }
         }
+    }
+
+    // Priority 2: Buy rival's surplus luxury with our GPT when happiness is tight (< 6) & GPT is healthy
+    const int iMyHap = kPlayer.GetExcessHappiness();
+    const int iMyGpt = kPlayer.calculateGoldRate();
+    if (!theirSurplus.empty() && iMyHap < 6 && iMyGpt >= 10) {
+        static const int kBuyGptTiers[3] = {7, 9, 11};
+        for (int t = 0; t < 3; ++t) {
+            if (iMyGpt < kBuyGptTiers[t] + 2) continue;
+            LuxuryTradeProposal cand;
+            cand.their_lux     = theirSurplus[0];
+            cand.our_gpt       = kBuyGptTiers[t];
+            cand.deal_duration = best.deal_duration;
+            CvDeal kDeal(eMyPlayer, eOther);
+            if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
+                RivalAcceptsTradeDeal(eOther, kDeal)) {
+                cand.valid = true;
+                return cand;
+            }
+        }
+    }
+
+    if (ourSurplus.empty()) {
+        return best;
     }
 
     // Priority 2: Sell surplus luxury for rival GPT (try 7, 5, 3 GPT)

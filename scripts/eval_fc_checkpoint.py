@@ -82,10 +82,12 @@ def run_one_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
     gdir = Path(job["shm_dir"]) / f"eval_{job['arm']}_{job['rung']}_s{job['seed']}_{os.getpid()}"
     gdir.mkdir(parents=True, exist_ok=True)
     summary_csv = gdir / "summary.csv"
+    local_db = gdir / "equal.db"
     try:
+        shutil.copyfile(job["db"], local_db)
         cmd = [
             job["binary"],
-            "--db", job["db"],
+            "--db", str(local_db),
             "--text-db", "",
             "--logs", "",
             *job["lua_flags"],

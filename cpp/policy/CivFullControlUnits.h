@@ -608,11 +608,16 @@ inline float ScoreWorkerBuild(CvPlayer& kPlayer,
             }
         }
 
-        const ImprovementTypes eNeededForRes =
-            pPlot->getImprovementTypeNeededToImproveResource(ePlayer);
+        // Matches luxury, strategic, or bonus resource requirement on this plot!
+        // NOTE: Check pkImp directly (and ignore GP special improvements) because
+        // CvPlot::getImprovementTypeNeededToImproveResource(ePlayer) with default
+        // bIgnoreSpecialImprovements=false gets overwritten by IMPROVEMENT_HOLY_SITE/CITADEL!
+        const bool bMatchesRes = (eRes != NO_RESOURCE &&
+                                  !pkImp->IsCreatedByGreatPerson() &&
+                                  (pkImp->IsConnectsResource(eRes) ||
+                                   pkImp->IsImprovementResourceMakesValid(eRes)));
 
-        // Matches resource requirement on this plot!
-        if (eRes != NO_RESOURCE && eNeededForRes == eNewImp) {
+        if (bMatchesRes) {
             if (eCurrImp == eNewImp && !pPlot->IsImprovementPillaged()) {
                 return -10.0f;
             }
@@ -662,6 +667,19 @@ inline float ScoreWorkerBuild(CvPlayer& kPlayer,
                      2.2f * static_cast<float>(sciGain) +
                      1.8f * static_cast<float>(cultGain);
 
+        // Never build zero-yield improvements (e.g. Forts) on resource tiles or inside city working radii!
+        if (yieldScore <= 0.0f) {
+            return -10.0f;
+        }
+        // Never pave over an unimproved luxury/strategic/bonus resource with a non-matching improvement!
+        if (eRes != NO_RESOURCE) {
+            const ImprovementTypes eNeededNonGP =
+                pPlot->getImprovementTypeNeededToImproveResource(ePlayer, true, true);
+            if (eNeededNonGP != NO_IMPROVEMENT && eNewImp != eNeededNonGP) {
+                return -12.0f;
+            }
+        }
+
         if (pPlot->isBeingWorked()) {
             yieldScore += 1.5f;
         }
@@ -678,20 +696,46 @@ inline float ScoreWorkerBuild(CvPlayer& kPlayer,
         return yieldScore;
     }
 
-    // 3. Route builds (roads/railroads) — only when connecting multiple cities & affordable
+    // 3. Route builds (roads/railroads) — only when an unconnected city exists & plot connects toward capital
     if (eNewRoute != NO_ROUTE) {
         if (pPlot->isRoute() && pPlot->getRouteType() >= eNewRoute) {
             return -10.0f;
         }
-        if (kPlayer.getNumCities() < 2 || kPlayer.calculateGoldRate() < 0) {
+        if (kPlayer.getNumCities() < 2 || kPlayer.calculateGoldRate() < 2) {
             return -4.0f;
         }
-        // Prefer plots adjacent to an existing city or existing route
+        const CvCity* pCap = kPlayer.getCapitalCity();
+        if (pCap == NULL) {
+            return -4.0f;
+        }
+        // Find if there is any non-capital city needing a road/railroad connection
+        bool needConnect = false;
+        bool onCorridor = false;
+        const int px = pPlot->getX();
+        const int py = pPlot->getY();
+        const int dCap = plotDistance(px, py, pCap->getX(), pCap->getY());
+        int cIter = 0;
+        for (const CvCity* pCity = kPlayer.firstCity(&cIter); pCity != NULL; pCity = kPlayer.nextCity(&cIter)) {
+            if (pCity == pCap) continue;
+            const bool connected = (eNewRoute > static_cast<RouteTypes>(0))
+                                       ? pCity->IsIndustrialRouteToCapitalConnected()
+                                       : pCity->IsRouteToCapitalConnected();
+            if (!connected) {
+                needConnect = true;
+                const int cityDist = plotDistance(pCity->getX(), pCity->getY(), pCap->getX(), pCap->getY());
+                const int dCity = plotDistance(px, py, pCity->getX(), pCity->getY());
+                if (dCap + dCity <= cityDist + 1) {
+                    onCorridor = true;
+                    break;
+                }
+            }
+        }
+        if (!needConnect || !onCorridor) {
+            return -4.0f;
+        }
         bool adjCityOrRoute = false;
-        const int cx = pPlot->getX();
-        const int cy = pPlot->getY();
         for (int d = 0; d < static_cast<int>(NUM_DIRECTION_TYPES); ++d) {
-            const CvPlot* pAdj = plotDirection(cx, cy, static_cast<DirectionTypes>(d));
+            const CvPlot* pAdj = plotDirection(px, py, static_cast<DirectionTypes>(d));
             if (pAdj != NULL && pAdj->getOwner() == ePlayer &&
                 (pAdj->isCity() || pAdj->isRoute())) {
                 adjCityOrRoute = true;
@@ -1482,7 +1526,7 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
         if (!UnitsDetail::IsUnitMovable(pUnit)) continue;
         if (pUnit->isFound()) {
             settlerIds.push_back(pUnit->GetID());
-        } else if (pUnit->IsWork()) {
+        } else if (pUnit->IsWork() && !UnitsDetail::IsGreatOrReligiousUnit(pUnit)) {
             workerIds.push_back(pUnit->GetID());
         }
     }
@@ -1875,7 +1919,7 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                                                      static_cast<int>(eBuild),
                                                      curX, curY,
                                                      "WORKER_BUILD_HERE",
-                                                     1.2f);
+                                                     std::min(4.0f, bScore * 0.35f));
                     cBuild.feat[0] = bScore;
                     cBuild.feat[1] = static_cast<float>(kPlayer.getBuildCost(pCurPlot, eBuild)) / 100.0f;
                     cBuild.feat[2] = (pCurPlot->IsImprovementPillaged() ? 3.0f : 0.0f) +
@@ -2097,7 +2141,7 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
          pUnit != NULL;
          pUnit = kPlayer.nextUnit(&uIter)) {
         if (!UnitsDetail::IsUnitMovable(pUnit)) continue;
-        if (pUnit->isTrade() || pUnit->isFound() || pUnit->IsWork()) continue;
+        if (pUnit->isTrade() || pUnit->isFound()) continue;
         if (UnitsDetail::IsGreatOrReligiousUnit(pUnit)) {
             gpIds.push_back(pUnit->GetID());
         }
@@ -2266,22 +2310,9 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                 cands.push_back(c);
             }
 
-            // Building construct check (if standing in own city)
-            if (pCurPlot->isCity() && pCurPlot->getOwner() == ePlayer) {
-                for (int b = 0; b < numBuildings; ++b) {
-                    const BuildingTypes eBldg = static_cast<BuildingTypes>(b);
-                    if (pUnit->canConstruct(pCurPlot, eBldg)) {
-                        Candidate c = MakeCandidate(static_cast<int>(GP_CONSTRUCT),
-                                                    static_cast<int>(eBldg),
-                                                    curX, curY,
-                                                    "GP_CONSTRUCT",
-                                                    8.0f);
-                        c.feat[0] = 8.0f; c.feat[2] = 2.0f; c.feat[3] = 1.0f;
-                        cands.push_back(c);
-                        break;
-                    }
-                }
-            }
+            // NOTE: MISSION_CONSTRUCT (Unit_Buildings) is unused in Civ 5 BNW (Unit_Buildings is empty)
+            // and CvUnit::canConstruct() is a Civ 4 stub that illegally spawns foreign UBs (IDs 0..9).
+            // Great People use real Civ 5 missions (Discover, Hurry, Great Work, Golden Age, Trade, Tile Imp).
 
             // GP tile improvement (Academy, Manufactory, Customs House, Holy Site — NOT Citadel unless at war at border)
             if (!bGeneralOrAdmiral && pCurPlot->getOwner() == ePlayer && !pCurPlot->isCity() &&

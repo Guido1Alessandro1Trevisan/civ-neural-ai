@@ -143,8 +143,8 @@ inline EmpireProdSummary CollectEmpireSummary(CvPlayer& kPlayer) {
     for (const CvUnit* pUnit = kPlayer.firstUnit(&iUnitLoop); pUnit != NULL; pUnit = kPlayer.nextUnit(&iUnitLoop)) {
         if (pUnit->IsDead() || pUnit->isDelayedDeath()) continue;
         if (pUnit->isFound()) ++s.num_settlers;
-        if (pUnit->IsWork() && pUnit->getDomainType() == DOMAIN_LAND) ++s.num_workers;
-        if (pUnit->isTrade()) ++s.num_trade_units_total;
+        if (pUnit->IsWork() && pUnit->getDomainType() == DOMAIN_LAND && !pUnit->IsGreatPerson()) ++s.num_workers;
+        if (pUnit->isTrade() && !pUnit->IsAutomated() && pUnit->GetAutomateType() != AUTOMATE_TRADE) ++s.num_trade_units_total;
         if (pUnit->IsCombatUnit()) {
             ++s.num_combat_units;
             if (pUnit->IsCanAttackRanged()) ++s.num_ranged_units;
@@ -738,12 +738,14 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
         std::vector<Candidate> cands;
         cands.reserve(96);
 
-        // --- ORDER_TRAIN (Units) ---
+        // --- ORDER_TRAIN (Units: strictly civ-legal overrides only) ---
+        const CvCivilizationInfo& kCivInfo = kPlayer.getCivilizationInfo();
         for (int u = 0; u < nUnits; ++u) {
             const UnitTypes eUnit = static_cast<UnitTypes>(u);
-            if (!pCity->canTrain(eUnit)) continue;
             const CvUnitEntry* pkU = GC.getUnitInfo(eUnit);
             if (pkU == NULL) continue;
+            if (kCivInfo.getCivilizationUnits(pkU->GetUnitClassType()) != u) continue;
+            if (!pCity->canTrain(eUnit)) continue;
 
             const int prodNeeded = std::max(1, pCity->getProductionNeeded(eUnit));
             const int estTurns   = std::max(1, pCity->getProductionTurnsLeft(eUnit, 0));
@@ -828,12 +830,13 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
             cands.push_back(c);
         }
 
-        // --- ORDER_CONSTRUCT (Buildings & Wonders) ---
+        // --- ORDER_CONSTRUCT (Buildings & Wonders: strictly civ-legal overrides only) ---
         for (int b = 0; b < nBldgs; ++b) {
             const BuildingTypes eBldg = static_cast<BuildingTypes>(b);
-            if (!pCity->canConstruct(eBldg)) continue;
             const CvBuildingEntry* pkB = GC.getBuildingInfo(eBldg);
             if (pkB == NULL) continue;
+            if (kCivInfo.getCivilizationBuildings(pkB->GetBuildingClassType()) != b) continue;
+            if (!pCity->canConstruct(eBldg)) continue;
 
             const int prodNeeded = std::max(1, pCity->getProductionNeeded(eBldg));
             const int estTurns   = std::max(1, pCity->getProductionTurnsLeft(eBldg, 0));
@@ -1139,28 +1142,31 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer, BrainT& brain, AuditT&
         static const CityAIFocusTypes kFocusOptions[] = {
             NO_CITY_AI_FOCUS_TYPE,
             CITY_AI_FOCUS_TYPE_FOOD,
-            CITY_AI_FOCUS_TYPE_PRODUCTION,
+            CITY_AI_FOCUS_TYPE_PROD_GROWTH,
             CITY_AI_FOCUS_TYPE_SCIENCE,
-            CITY_AI_FOCUS_TYPE_GOLD,
+            CITY_AI_FOCUS_TYPE_GOLD_GROWTH,
             CITY_AI_FOCUS_TYPE_CULTURE,
-            CITY_AI_FOCUS_TYPE_FAITH
+            CITY_AI_FOCUS_TYPE_PRODUCTION
         };
         static const char* kFocusTags[] = {
             "FOCUS_DEFAULT",
             "FOCUS_FOOD",
-            "FOCUS_PRODUCTION",
+            "FOCUS_PROD_GROWTH",
             "FOCUS_SCIENCE",
-            "FOCUS_GOLD",
+            "FOCUS_GOLD_GROWTH",
             "FOCUS_CULTURE",
-            "FOCUS_FAITH"
+            "FOCUS_PRODUCTION"
         };
         const int nFocusOpts = static_cast<int>(sizeof(kFocusOptions) / sizeof(kFocusOptions[0]));
 
         int iCityLoop = 0;
         for (CvCity* pCity = kPlayer.firstCity(&iCityLoop); pCity != NULL; pCity = kPlayer.nextCity(&iCityLoop)) {
-            if (pCity->IsPuppet() || pCity->IsRazing() || pCity->IsResistance()) continue;
             CvCityCitizens* pCitizens = pCity->GetCityCitizens();
             if (pCitizens == NULL) continue;
+            // Pure Civ 5 game-rule tick (zero AI): accumulate specialist & Wonder Great Person points.
+            // (Skipped in CvCity::doTurn when GetCityCitizens()->DoTurn() is bypassed for Full-Control!)
+            pCitizens->DoSpecialists();
+            if (pCity->IsPuppet() || pCity->IsRazing() || pCity->IsResistance()) continue;
 
             const int pop = pCity->getPopulation();
             const bool buildingSettler = (pCity->getProductionUnit() != NO_UNIT &&
@@ -1179,33 +1185,31 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer, BrainT& brain, AuditT&
                 const CityAIFocusTypes eFocus = kFocusOptions[f];
                 Candidate c = MakeCandidate(static_cast<int>(eFocus), pCity->GetID(),
                                             pCity->getX(), pCity->getY(), kFocusTags[f]);
-                float val = 0.45f;
+                float val = 0.40f;
                 float urg = 0.0f;
                 switch (eFocus) {
                 case NO_CITY_AI_FOCUS_TYPE:
-                    val = 0.70f;
+                    val = (!underThreat && !buildingSettler) ? 0.95f : 0.65f;
                     break;
                 case CITY_AI_FOCUS_TYPE_FOOD:
-                    val = (!summary.is_unhappy && pop < 6 && !buildingSettler && !underThreat) ? 1.05f : 0.25f;
+                    val = (!summary.is_unhappy && pop < 10 && !buildingSettler && !underThreat) ? 1.05f : 0.30f;
                     break;
-                case CITY_AI_FOCUS_TYPE_PRODUCTION:
-                    val = (buildingSettler || buildingWonder || underThreat || summary.num_major_wars > 0)
-                              ? 1.15f
-                              : (pop >= 6 ? 0.85f : 0.45f);
-                    if (underThreat) urg = 0.85f;
+                case CITY_AI_FOCUS_TYPE_PROD_GROWTH:
+                    val = (buildingWonder || (pop >= 8 && !summary.is_unhappy)) ? 0.95f : 0.55f;
                     break;
                 case CITY_AI_FOCUS_TYPE_SCIENCE:
-                    val = (pop >= 8 && !underThreat && summary.current_era >= 2) ? 0.95f : 0.35f;
+                    val = (pop >= 10 && !underThreat && summary.current_era >= 2) ? 0.85f : 0.30f;
                     break;
-                case CITY_AI_FOCUS_TYPE_GOLD:
-                    val = (summary.net_gpt < 0 && summary.treasury_gold < 100) ? 1.20f : 0.25f;
-                    if (summary.net_gpt < -5) urg = 0.90f;
+                case CITY_AI_FOCUS_TYPE_GOLD_GROWTH:
+                    val = (summary.net_gpt < 0 && summary.treasury_gold < 100) ? 1.00f : 0.25f;
+                    if (summary.net_gpt < -5) urg = 0.65f;
                     break;
                 case CITY_AI_FOCUS_TYPE_CULTURE:
-                    val = 0.30f;
+                    val = 0.25f;
                     break;
-                case CITY_AI_FOCUS_TYPE_FAITH:
-                    val = (turn < 80 && !kPlayer.GetReligions()->HasCreatedReligion()) ? 0.55f : 0.20f;
+                case CITY_AI_FOCUS_TYPE_PRODUCTION:
+                    val = (buildingSettler || underThreat) ? 1.15f : 0.20f;
+                    if (underThreat) urg = 0.95f;
                     break;
                 default:
                     break;
@@ -1228,6 +1232,9 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer, BrainT& brain, AuditT&
 
             {
                 NeuralOrderScope scope(ePlayer, SUB_CITY_CITIZENS);
+                if (!summary.is_unhappy && pCitizens->IsForcedAvoidGrowth()) {
+                    pCitizens->SetForcedAvoidGrowth(false);
+                }
                 if (eChosenFocus != curFocus) {
                     pCitizens->SetFocusType(eChosenFocus, true);
                 } else {
@@ -1380,11 +1387,13 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer, BrainT& brain, AuditT&
                                      (ePurchaseYield == YIELD_FAITH && budget >= 400);
             if (!underThreat && !highSurplus && !pCity->isCapital()) continue;
 
-            // Check high-value units (combat defenders under threat, workers/settlers/trade when rich, faith GP).
+            // Check high-value units (civ-legal overrides only: combat defenders under threat, workers/settlers/trade when rich, faith GP).
+            const CvCivilizationInfo& kPurchCivInfo = kPlayer.getCivilizationInfo();
             for (int u = 0; u < nUnits; ++u) {
                 const UnitTypes eUnit = static_cast<UnitTypes>(u);
                 const CvUnitEntry* pkU = GC.getUnitInfo(eUnit);
                 if (pkU == NULL) continue;
+                if (kPurchCivInfo.getCivilizationUnits(pkU->GetUnitClassType()) != u) continue;
                 const bool isCombat = (pkU->GetCombat() > 0 || pkU->GetRangedCombat() > 0);
                 const bool isWorker = (pkU->GetWorkRate() > 0 && pkU->GetDomainType() == DOMAIN_LAND);
                 const bool isTrade  = pkU->IsTrade();
@@ -1427,11 +1436,12 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer, BrainT& brain, AuditT&
                 cands.push_back(c);
             }
 
-            // Check high-value buildings (science, happiness when unhappy, courthouse, faith buildings).
+            // Check high-value buildings (civ-legal overrides only: science, happiness when unhappy, courthouse, faith buildings).
             for (int b = 0; b < nBldgs; ++b) {
                 const BuildingTypes eBldg = static_cast<BuildingTypes>(b);
                 const CvBuildingEntry* pkB = GC.getBuildingInfo(eBldg);
                 if (pkB == NULL) continue;
+                if (kPurchCivInfo.getCivilizationBuildings(pkB->GetBuildingClassType()) != b) continue;
                 const bool isSci = (pkB->GetYieldChange(YIELD_SCIENCE) > 0 || pkB->GetYieldModifier(YIELD_SCIENCE) > 0);
                 const bool isHap = (pkB->GetHappiness() > 0 || pkB->GetUnmoddedHappiness() > 0 || pkB->IsNoOccupiedUnhappiness());
                 const bool isProd = (pkB->GetYieldChange(YIELD_PRODUCTION) > 0 || pkB->GetYieldModifier(YIELD_PRODUCTION) > 0);
@@ -2082,6 +2092,8 @@ inline void RunTradeRoutes(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
         for (const CvUnit* pUnit = kPlayer.firstUnit(&iUnitLoop); pUnit != NULL; pUnit = kPlayer.nextUnit(&iUnitLoop)) {
             if (pUnit->IsDead() || pUnit->isDelayedDeath()) continue;
             if (!pUnit->isTrade()) continue;
+            // Skip physical trade units already executing an active trade route (prevents infinite Caravan cloning!)
+            if (pUnit->IsAutomated() || pUnit->GetAutomateType() == AUTOMATE_TRADE) continue;
             if (pUnit->movesLeft() <= 0) continue;
             idleTradeUnitIds.push_back(pUnit->GetID());
         }
