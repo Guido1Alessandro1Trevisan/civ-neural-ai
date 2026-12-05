@@ -20,6 +20,7 @@ import hashlib
 import http.server
 import io
 import json
+import multiprocessing
 import os
 import queue
 import shutil
@@ -67,6 +68,105 @@ def unpack_episode_envelope(raw: bytes) -> Tuple[Dict[str, Any], bytes]:
     meta = json.loads(meta_b.decode("utf-8"))
     fct1_bytes = gzip.decompress(gz_b) if gz_b[:2] == b"\x1f\x8b" else gz_b
     return meta, fct1_bytes
+
+
+def _peek_envelope_meta(raw: bytes) -> Tuple[Dict[str, Any], bytes]:
+    if len(raw) < 4:
+        raise ValueError("Truncated episode envelope")
+    (meta_len,) = struct.unpack("<I", raw[:4])
+    meta = json.loads(raw[4 : 4 + meta_len].decode("utf-8"))
+    return meta, raw[4 + meta_len :]
+
+
+def _mp_decode_init() -> None:
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("MKL_NUM_THREADS", "1")
+
+
+def _mp_decode_episode(
+    meta: Dict[str, Any],
+    gz_b: bytes,
+    lag: int,
+    ep_temp: float,
+    seed_int: int,
+) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    import numpy as np
+    from civ_ai.civ5.training.fc_rl_ops import subsample_trajectory_micro
+    from civ_ai.civ5.training.fct1_stream_reader import cpp_fct1_to_rl_trajectory
+
+    fct1_bytes = gzip.decompress(gz_b) if gz_b[:2] == b"\x1f\x8b" else gz_b
+    st_meta = meta.get("stats", {}) if isinstance(meta, dict) else {}
+    raw_all_ranks = st_meta.get("all_seat_ranks") if isinstance(st_meta, dict) else None
+    if isinstance(raw_all_ranks, dict) and raw_all_ranks:
+        ext_rk_map = {int(k): int(v) for k, v in raw_all_ranks.items() if 1 <= int(v) <= 6}
+    elif int(meta.get("fc_mask", 63)) == 1 and 1 <= int(st_meta.get("seat0_rank", 0)) <= 6:
+        ext_rk_map = {0: int(st_meta["seat0_rank"])}
+    else:
+        ext_rk_map = None
+    ext_won_map = (
+        {0: bool(st_meta.get("won", False))}
+        if int(meta.get("fc_mask", 63)) == 1
+        else None
+    )
+    raw_all_vts = st_meta.get("all_seat_vts") if isinstance(st_meta, dict) else None
+    raw_all_alive = st_meta.get("all_seat_alive") if isinstance(st_meta, dict) else None
+    ext_vts_map = (
+        {int(k): float(v) for k, v in raw_all_vts.items()}
+        if isinstance(raw_all_vts, dict) and raw_all_vts
+        else ({0: float(st_meta.get("seat0_vts", 0.0))} if int(meta.get("fc_mask", 63)) == 1 else None)
+    )
+    ext_alive_map = (
+        {int(k): bool(v) for k, v in raw_all_alive.items()}
+        if isinstance(raw_all_alive, dict) and raw_all_alive
+        else ({0: (not bool(st_meta.get("cap_fell", False)))} if int(meta.get("fc_mask", 63)) == 1 else None)
+    )
+    with tempfile.NamedTemporaryFile(dir="/dev/shm" if os.path.isdir("/dev/shm") else None, suffix=".fct1") as tf:
+        tf.write(fct1_bytes)
+        tf.flush()
+        traj = cpp_fct1_to_rl_trajectory(
+            tf.name,
+            policy_lag=lag,
+            allow_truncated=True,
+            external_rank_by_seat=ext_rk_map,
+            external_won_by_seat=ext_won_map,
+            external_vts_by_seat=ext_vts_map,
+            external_alive_by_seat=ext_alive_map,
+        )
+
+    n_steps = int(traj["domain_id"].shape[0])
+    if n_steps < 4:
+        return None
+
+    must_keep = (
+        np.asarray(traj["dones"], dtype=bool)
+        | np.asarray(traj["truncated"], dtype=bool)
+        | (np.abs(np.asarray(traj["rewards_win"], dtype=np.float32)) > 1e-6)
+        | (np.abs(np.asarray(traj["rewards_shape"], dtype=np.float32)) > 1e-6)
+    )
+    rng = np.random.default_rng(int(seed_int))
+    sub = subsample_trajectory_micro(
+        traj["domain_id"],
+        is_high_leverage=must_keep,
+        routine_keep_prob=0.12,
+        max_routine_micro=256,
+        rng=rng,
+    )
+    keep = sub["keep_indices"]
+    compact: Dict[str, Any] = {
+        "map_w": int(traj["map_w"]),
+        "effective_domain_counts": np.ascontiguousarray(sub["effective_domain_counts"]),
+    }
+    for k, v in traj.items():
+        if k == "map_w":
+            continue
+        arr = np.asarray(v)
+        if arr.ndim >= 1 and arr.shape[0] == n_steps:
+            compact[k] = np.ascontiguousarray(arr[keep])
+        else:
+            compact[k] = np.ascontiguousarray(arr)
+    compact["sample_temp"] = np.full((len(keep),), max(0.05, float(ep_temp)), dtype=np.float32)
+    return meta, compact
 
 
 def parse_summary_csv_stats(summary_path: Path, seat: int = 0) -> Dict[str, Any]:
@@ -731,26 +831,92 @@ def run_production_learner(args: argparse.Namespace) -> int:
         return specs
 
     raw_queue: queue.Queue[bytes] = queue.Queue(maxsize=256)
-    decoded_queue: queue.Queue[Tuple[Dict[str, Any], Dict[str, Any]]] = queue.Queue(maxsize=128)
+    decoded_queue: queue.Queue[Tuple[Dict[str, Any], Dict[str, Any]]] = queue.Queue(maxsize=256)
     stop_event = threading.Event()
     gpu_updating = threading.Event()
 
-    # Background FCT1 decoder pool (yields while GPU is in step_update or decoded_queue is healthy -> zero GIL starvation!)
-    def _decode_worker() -> None:
-        rng = np.random.default_rng(int(time.time() * 1000) % (2**31))
+    # True multi-process FCT1 decoder pool (spawn -> zero CUDA/fork hazard, zero GIL contention with GPU!)
+    n_dec_procs = max(2, int(args.decode_threads))
+    decode_pool = concurrent.futures.ProcessPoolExecutor(
+        max_workers=n_dec_procs,
+        mp_context=multiprocessing.get_context("spawn"),
+        initializer=_mp_decode_init,
+    )
+    in_flight_sem = threading.Semaphore(max(16, n_dec_procs * 2))
+
+    def _on_decoded(fut: concurrent.futures.Future) -> None:
+        try:
+            res = fut.result()
+            if res is None:
+                return
+            meta, compact = res
+            # Record live win-rate telemetry (strictly separating official endings from cutoffs!)
+            st = meta.get("stats", {})
+            won_i = 1.0 if st.get("won") else 0.0
+            rk1_i = 1.0 if int(st.get("seat0_rank", 6)) == 1 else 0.0
+            t100_c = float(st.get("t100_cities", 0))
+            rname = str(meta.get("rung_name", ""))
+            _rw_arr = np.asarray(compact["rewards_win"], dtype=np.float32)
+            _tr_arr = np.asarray(compact["truncated"], dtype=bool)
+            _dn_arr = np.asarray(compact["dones"], dtype=bool)
+            _term_mask = _dn_arr & (~_tr_arr)
+            _is_official_end = bool(np.any(_term_mask))
+            _term_r = float(_rw_arr[_term_mask][-1]) if _is_official_end else 0.0
+            _off_win = 1.0 if (_is_official_end and _term_r > 0.5) else 0.0
+            _nt_win = 1.0 if (_is_official_end and _term_r > 1.1) else 0.0
+            with state_lock:
+                shared_state["episodes_decoded"] += 1
+                cur_rung_name = DIFFICULTY_LADDER[min(shared_state["rung_idx"], len(DIFFICULTY_LADDER) - 1)][0]
+                if rname == "fair_prince" and _is_official_end and meta.get("is_full_game", True):
+                    shared_state["fair_off_wins"].append(_off_win)
+                if rname == cur_rung_name or (args.curriculum == "deity_direct" and rname == "king_100"):
+                    shared_state["rung_wins"].append(won_i)
+                    shared_state["rung_rank1"].append(rk1_i)
+                    shared_state["rung_t100_cities"].append(t100_c)
+                    if _is_official_end and meta.get("is_full_game", True):
+                        shared_state["rung_off_wins"].append(_off_win)
+                        shared_state["rung_nt_wins"].append(_nt_win)
+                elif rname == "vs_m13":
+                    shared_state["m13_wins"].append(rk1_i)
+                if "deity" in rname:
+                    shared_state["deity_wins"].append(won_i)
+                    shared_state["deity_rank1"].append(rk1_i)
+
+            while decoded_queue.full():
+                try:
+                    decoded_queue.get_nowait()
+                except queue.Empty:
+                    break
+            try:
+                decoded_queue.put_nowait((meta, compact))
+            except queue.Full:
+                pass
+        except Exception as exc:
+            with state_lock:
+                shared_state["decode_errors"] += 1
+                if shared_state["decode_errors"] <= 5:
+                    _log("learner", f"decode warning: {exc}")
+        finally:
+            in_flight_sem.release()
+
+    def _decode_feeder() -> None:
+        seed_ctr = int(time.time() * 1000) % (2**31)
         while not stop_event.is_set():
-            if gpu_updating.is_set() or decoded_queue.qsize() >= 112:
-                time.sleep(0.10)
+            if decoded_queue.qsize() >= 224:
+                time.sleep(0.05)
+                continue
+            if not in_flight_sem.acquire(timeout=0.2):
                 continue
             try:
-                raw = raw_queue.get(timeout=0.5)
+                raw = raw_queue.get(timeout=0.2)
             except queue.Empty:
+                in_flight_sem.release()
                 continue
             try:
-                meta, fct1_bytes = unpack_episode_envelope(raw)
+                meta, gz_b = _peek_envelope_meta(raw)
                 ep_mid = str(meta.get("match_id", ""))
                 if not ep_mid.startswith(f"{run_tag}_"):
-                    # Drop stale episodes from previous hot-reloaded run cleanly!
+                    in_flight_sem.release()
                     continue
                 with state_lock:
                     cur_ver = shared_state["policy_version"]
@@ -761,134 +927,19 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         )
                     )
                 ep_ver = int(meta.get("policy_version", 0))
-                # While actor is frozen (Stage A critic warmup), policy weights are identical -> lag=0!
                 lag = 0 if learner.actor_frozen else max(0, cur_ver - ep_ver)
-
-                # Write to /dev/shm tempfile briefly or pass directly via BytesIO?
-                # cpp_fct1_to_rl_trajectory takes a path; /dev/shm write+read is <0.3ms!
-                st_meta = meta.get("stats", {}) if isinstance(meta, dict) else {}
-                raw_all_ranks = st_meta.get("all_seat_ranks") if isinstance(st_meta, dict) else None
-                if isinstance(raw_all_ranks, dict) and raw_all_ranks:
-                    ext_rk_map = {int(k): int(v) for k, v in raw_all_ranks.items() if 1 <= int(v) <= 6}
-                elif int(meta.get("fc_mask", 63)) == 1 and 1 <= int(st_meta.get("seat0_rank", 0)) <= 6:
-                    ext_rk_map = {0: int(st_meta["seat0_rank"])}
-                else:
-                    ext_rk_map = None
-                ext_won_map = (
-                    {0: bool(st_meta.get("won", False))}
-                    if int(meta.get("fc_mask", 63)) == 1
-                    else None
-                )
-                raw_all_vts = st_meta.get("all_seat_vts") if isinstance(st_meta, dict) else None
-                raw_all_alive = st_meta.get("all_seat_alive") if isinstance(st_meta, dict) else None
-                ext_vts_map = (
-                    {int(k): float(v) for k, v in raw_all_vts.items()}
-                    if isinstance(raw_all_vts, dict) and raw_all_vts
-                    else ({0: float(st_meta.get("seat0_vts", 0.0))} if int(meta.get("fc_mask", 63)) == 1 else None)
-                )
-                ext_alive_map = (
-                    {int(k): bool(v) for k, v in raw_all_alive.items()}
-                    if isinstance(raw_all_alive, dict) and raw_all_alive
-                    else ({0: (not bool(st_meta.get("cap_fell", False)))} if int(meta.get("fc_mask", 63)) == 1 else None)
-                )
-                with tempfile.NamedTemporaryFile(dir="/dev/shm" if os.path.isdir("/dev/shm") else None, suffix=".fct1") as tf:
-                    tf.write(fct1_bytes)
-                    tf.flush()
-                    traj = cpp_fct1_to_rl_trajectory(
-                        tf.name,
-                        policy_lag=lag,
-                        allow_truncated=True,
-                        external_rank_by_seat=ext_rk_map,
-                        external_won_by_seat=ext_won_map,
-                        external_vts_by_seat=ext_vts_map,
-                        external_alive_by_seat=ext_alive_map,
-                    )
-
-                n_steps = int(traj["domain_id"].shape[0])
-                if n_steps < 4:
-                    continue
-
-                # CRITICAL FIX: preserve 100% of terminal/truncated/reward-bearing steps so micro
-                # subsampling NEVER drops dones[last_idx] or rewards_win[last_idx]!
-                must_keep = (
-                    np.asarray(traj["dones"], dtype=bool)
-                    | np.asarray(traj["truncated"], dtype=bool)
-                    | (np.abs(np.asarray(traj["rewards_win"], dtype=np.float32)) > 1e-6)
-                    | (np.abs(np.asarray(traj["rewards_shape"], dtype=np.float32)) > 1e-6)
-                )
-                sub = subsample_trajectory_micro(
-                    traj["domain_id"],
-                    is_high_leverage=must_keep,
-                    routine_keep_prob=0.12,
-                    max_routine_micro=256,
-                    rng=rng,
-                )
-                keep = sub["keep_indices"]
-                compact: Dict[str, Any] = {
-                    "map_w": int(traj["map_w"]),
-                    "effective_domain_counts": sub["effective_domain_counts"],
-                }
-                for k, v in traj.items():
-                    if k == "map_w":
-                        continue
-                    arr = np.asarray(v)
-                    if arr.ndim >= 1 and arr.shape[0] == n_steps:
-                        compact[k] = arr[keep]
-                    else:
-                        compact[k] = arr
-                compact["sample_temp"] = np.full((len(keep),), max(0.05, ep_temp), dtype=np.float32)
-
-                # Record live win-rate telemetry (strictly separating official endings from cutoffs!)
-                st = meta.get("stats", {})
-                won_i = 1.0 if st.get("won") else 0.0
-                rk1_i = 1.0 if int(st.get("seat0_rank", 6)) == 1 else 0.0
-                t100_c = float(st.get("t100_cities", 0))
-                rname = str(meta.get("rung_name", ""))
-                # Check genuine official ending directly from trajectory terminal rewards_win / truncated
-                _rw_arr = np.asarray(compact["rewards_win"], dtype=np.float32)
-                _tr_arr = np.asarray(compact["truncated"], dtype=bool)
-                _dn_arr = np.asarray(compact["dones"], dtype=bool)
-                _term_mask = _dn_arr & (~_tr_arr)
-                _is_official_end = bool(np.any(_term_mask))
-                _term_r = float(_rw_arr[_term_mask][-1]) if _is_official_end else 0.0
-                _off_win = 1.0 if (_is_official_end and _term_r > 0.5) else 0.0
-                _nt_win = 1.0 if (_is_official_end and _term_r > 1.1) else 0.0
-                with state_lock:
-                    shared_state["episodes_decoded"] += 1
-                    cur_rung_name = DIFFICULTY_LADDER[min(shared_state["rung_idx"], len(DIFFICULTY_LADDER) - 1)][0]
-                    if rname == "fair_prince" and _is_official_end and meta.get("is_full_game", True):
-                        shared_state["fair_off_wins"].append(_off_win)
-                    if rname == cur_rung_name or (args.curriculum == "deity_direct" and rname == "king_100"):
-                        shared_state["rung_wins"].append(won_i)
-                        shared_state["rung_rank1"].append(rk1_i)
-                        shared_state["rung_t100_cities"].append(t100_c)
-                        if _is_official_end and meta.get("is_full_game", True):
-                            shared_state["rung_off_wins"].append(_off_win)
-                            shared_state["rung_nt_wins"].append(_nt_win)
-                    elif rname == "vs_m13":
-                        shared_state["m13_wins"].append(rk1_i)
-                    if "deity" in rname:
-                        shared_state["deity_wins"].append(won_i)
-                        shared_state["deity_rank1"].append(rk1_i)
-
-                while decoded_queue.full():
-                    try:
-                        decoded_queue.get_nowait()
-                    except queue.Empty:
-                        break
-                try:
-                    decoded_queue.put_nowait((meta, compact))
-                except queue.Full:
-                    pass
+                seed_ctr = (seed_ctr + 1) & 0x7FFFFFFF
+                fut = decode_pool.submit(_mp_decode_episode, meta, gz_b, lag, ep_temp, seed_ctr)
+                fut.add_done_callback(_on_decoded)
             except Exception as exc:
+                in_flight_sem.release()
                 with state_lock:
                     shared_state["decode_errors"] += 1
                     if shared_state["decode_errors"] <= 5:
-                        _log("learner", f"decode warning: {exc}")
+                        _log("learner", f"decode feeder warning: {exc}")
 
-    decoders = [threading.Thread(target=_decode_worker, daemon=True) for _ in range(max(2, args.decode_threads))]
-    for th in decoders:
-        th.start()
+    feeder_thread = threading.Thread(target=_decode_feeder, daemon=True)
+    feeder_thread.start()
 
     # Threaded HTTP Server
     class _ThreadedHTTP(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -1174,6 +1225,10 @@ def run_production_learner(args: argparse.Namespace) -> int:
         export_cvfc_binary(learner.model, final_cvfc)
         _log("learner", f"saved final {final_pt} & {final_cvfc} (upd={learner.upd})")
         time.sleep(2.0)
+        try:
+            decode_pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
         srv.shutdown()
         srv.server_close()
 

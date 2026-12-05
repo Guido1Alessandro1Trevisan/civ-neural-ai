@@ -801,10 +801,31 @@ class FullControlRLLearner:
         self._apply_freeze_state()
         return True
 
+    _CPU_STAGED_KEYS = frozenset({
+        "world_feat",
+        "world_type",
+        "world_mask",
+        "world_hex_qr",
+        "world_rel",
+        "mem_prev",
+        "act_feat",
+        "act_qr",
+        "sub_id",
+        "cand_feat",
+        "cand_verb",
+        "cand_ptr",
+        "cand_rel_qr",
+        "cand_mask",
+        "s",
+        "cands",
+    })
+
     def _slice_batch(self, data: Mapping[str, Any], idx: torch.Tensor) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
         ref_t = data.get("domain_id") if isinstance(data.get("domain_id"), torch.Tensor) else data.get("s")
         n_total = int(ref_t.shape[0]) if ref_t is not None else 0
+        idx_gpu = idx.to(self.device, dtype=torch.long) if idx.device != self.device else idx.long()
+        idx_cpu: Optional[torch.Tensor] = None
         for k, v in data.items():
             if isinstance(v, torch.Tensor) and v.ndim >= 1 and v.shape[0] == n_total and k not in (
                 "ent_city",
@@ -812,7 +833,12 @@ class FullControlRLLearner:
                 "ent_unit",
                 "ent_counts",
             ):
-                out[k] = v[idx]
+                if v.device.type == "cpu" and self.device.type != "cpu":
+                    if idx_cpu is None:
+                        idx_cpu = idx.detach().cpu().long()
+                    out[k] = v[idx_cpu].to(self.device, non_blocking=True)
+                else:
+                    out[k] = v[idx_gpu]
             else:
                 out[k] = v
         # Keep entity tensors aligned if per-step (no ent_snap_idx)
@@ -820,7 +846,12 @@ class FullControlRLLearner:
             for ek in ("ent_city", "ent_opp", "ent_unit", "ent_counts"):
                 ev = data.get(ek)
                 if isinstance(ev, torch.Tensor) and ev.shape[0] == n_total:
-                    out[ek] = ev[idx]
+                    if ev.device.type == "cpu" and self.device.type != "cpu":
+                        if idx_cpu is None:
+                            idx_cpu = idx.detach().cpu().long()
+                        out[ek] = ev[idx_cpu].to(self.device, non_blocking=True)
+                    else:
+                        out[ek] = ev[idx_gpu]
         return out
 
     @torch.no_grad()
@@ -895,13 +926,21 @@ class FullControlRLLearner:
         t0 = time.perf_counter()
         self.model.train()
 
-        # Move rollout tensors onto learner device
+        # Keep heavy per-step world/candidate tensors staged on CPU RAM (sliced to GPU per minibatch)
+        # so 600k+ step rollouts use ~12 GiB VRAM instead of 39+ GiB and never OOM!
         data: Dict[str, Any] = {}
+        stage_on_cpu = self.device.type != "cpu"
         for k, v in rollout.items():
             if isinstance(v, torch.Tensor):
-                data[k] = v.to(self.device)
+                if stage_on_cpu and k in self._CPU_STAGED_KEYS:
+                    data[k] = v.detach().cpu() if v.device.type != "cpu" else v
+                else:
+                    data[k] = v.to(self.device)
             elif isinstance(v, np.ndarray):
-                data[k] = torch.as_tensor(v, device=self.device)
+                if stage_on_cpu and k in self._CPU_STAGED_KEYS:
+                    data[k] = torch.from_numpy(np.ascontiguousarray(v))
+                else:
+                    data[k] = torch.as_tensor(v, device=self.device)
             else:
                 data[k] = v
 
@@ -913,7 +952,7 @@ class FullControlRLLearner:
         )
 
         # 1. Pre-update value predictions + chosen log-probs (chunked no_grad; BC/EMA anchors computed on minibatches only -> 2x faster!)
-        _chunk = 2048
+        _chunk = 4096
         need_bc = (not self.actor_frozen) and (self.anchors.bc_anchor is not None) and (self.upd < 110)
         need_ema = (not self.actor_frozen) and (self.upd >= self.cfg.ema_start_upd)
         bc_adapter = FullControlModelAdapter(self.anchors.bc_anchor.to(self.device)) if need_bc else None
@@ -1172,8 +1211,8 @@ class FullControlRLLearner:
                 pw_parts: List[torch.Tensor] = []
                 ps_parts: List[torch.Tensor] = []
                 n_t_eval = int(turn_idx.numel())
-                for _ts in range(0, n_t_eval, 2048):
-                    _te = min(n_t_eval, _ts + 2048)
+                for _ts in range(0, n_t_eval, 4096):
+                    _te = min(n_t_eval, _ts + 4096)
                     ptb = self._slice_batch(data, turn_idx[_ts:_te])
                     pc = self.adapter.forward_batch(ptb, compute_actor=False, compute_value=True)
                     pw_parts.append(pc["v_win"].float())
