@@ -1584,8 +1584,9 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                         prior = 14.0f;
                     }
                 } else {
-                    urgency = (hereScore >= 7.0f) ? 3.0f : 1.0f;
-                    prior = (hereScore >= 7.0f && adjEnemies == 0) ? 2.5f : 0.0f;
+                    const float goodThresh = (iTurn >= 55) ? 4.5f : 6.5f;
+                    urgency = (hereScore >= goodThresh) ? 3.5f : 1.5f;
+                    prior = (hereScore >= goodThresh && adjEnemies == 0) ? 3.2f : 0.4f;
                 }
 
                 Candidate cFound = MakeCandidate(static_cast<int>(SET_FOUND_HERE),
@@ -3097,7 +3098,16 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
 
                     float riskPen = 0.0f;
                     if (bWillEmbark && hexThreat > 0) riskPen += 4.5f;
-                    if (bRanged && hexThreat > 0) riskPen += static_cast<float>(hexThreat) * 0.05f;
+                    const int hexAdjEnemies = UnitsDetail::CountAdjacentVisibleEnemies(pHex, ePlayer, eTeam);
+                    const int curAdjEnemies = UnitsDetail::CountAdjacentVisibleEnemies(pCurPlot, ePlayer, eTeam);
+                    if ((bRanged || bSiege) && !bAir) {
+                        if (hexAdjEnemies > 0) riskPen += 4.2f + static_cast<float>(hexAdjEnemies) * 1.5f;
+                        if (curAdjEnemies > 0 && hexAdjEnemies == 0 && !pCurPlot->isCity()) {
+                            // Strong tactical kite reward: step ranged/siege unit out of adjacent melee range!
+                            val += 3.5f;
+                        }
+                        if (hexThreat > 0) riskPen += static_cast<float>(hexThreat) * 0.06f;
+                    }
                     if (hpFrac < 0.55f && hexThreat > curThreat) {
                         riskPen += static_cast<float>(hexThreat - curThreat) * 0.06f;
                     }

@@ -144,14 +144,20 @@ def parse_summary_csv_stats(summary_path: Path, seat: int = 0) -> Dict[str, Any]
                 vts_entries.append((vts_val, pid))
             vts_entries.sort(reverse=True)
             vts_ranks: Dict[int, int] = {}
+            vts_vals: Dict[int, float] = {}
+            alive_map: Dict[int, bool] = {}
             for rk, (vv, pid) in enumerate(vts_entries, start=1):
                 # Eliminated seats ALWAYS receive bottom rank (6) so dying is never rewarded!
                 eff_rk = 6 if vv < 0.0 else rk
                 vts_ranks[pid] = eff_rk
+                vts_vals[pid] = round(max(0.0, vv), 4)
+                alive_map[pid] = (vv >= 0.0)
                 if pid == seat:
                     out["seat0_rank"] = eff_rk
-                    out["seat0_vts"] = round(max(0.0, vv), 4)
+                    out["seat0_vts"] = vts_vals[pid]
             out["all_seat_ranks"] = vts_ranks
+            out["all_seat_vts"] = vts_vals
+            out["all_seat_alive"] = alive_map
     except Exception:
         pass
     return out
@@ -674,7 +680,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         opp_kind, fc_mask, h, pct, rlabel = "cp", 1, opp_h, opp_pct, rung_name
 
                 mid = f"{run_tag}_m{mc:07d}"
-                spec_temp = 0.85 if opp_kind == "self_play" else 0.45
+                spec_temp = 0.75 if opp_kind == "self_play" else 0.35
                 spec_temp_by_mid[mid] = spec_temp
                 if len(spec_temp_by_mid) > 8192:
                     # Prune oldest half without stalling
@@ -751,6 +757,18 @@ def run_production_learner(args: argparse.Namespace) -> int:
                     if int(meta.get("fc_mask", 63)) == 1
                     else None
                 )
+                raw_all_vts = st_meta.get("all_seat_vts") if isinstance(st_meta, dict) else None
+                raw_all_alive = st_meta.get("all_seat_alive") if isinstance(st_meta, dict) else None
+                ext_vts_map = (
+                    {int(k): float(v) for k, v in raw_all_vts.items()}
+                    if isinstance(raw_all_vts, dict) and raw_all_vts
+                    else ({0: float(st_meta.get("seat0_vts", 0.0))} if int(meta.get("fc_mask", 63)) == 1 else None)
+                )
+                ext_alive_map = (
+                    {int(k): bool(v) for k, v in raw_all_alive.items()}
+                    if isinstance(raw_all_alive, dict) and raw_all_alive
+                    else ({0: (not bool(st_meta.get("cap_fell", False)))} if int(meta.get("fc_mask", 63)) == 1 else None)
+                )
                 with tempfile.NamedTemporaryFile(dir="/dev/shm" if os.path.isdir("/dev/shm") else None, suffix=".fct1") as tf:
                     tf.write(fct1_bytes)
                     tf.flush()
@@ -760,6 +778,8 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         allow_truncated=True,
                         external_rank_by_seat=ext_rk_map,
                         external_won_by_seat=ext_won_map,
+                        external_vts_by_seat=ext_vts_map,
+                        external_alive_by_seat=ext_alive_map,
                     )
 
                 n_steps = int(traj["domain_id"].shape[0])

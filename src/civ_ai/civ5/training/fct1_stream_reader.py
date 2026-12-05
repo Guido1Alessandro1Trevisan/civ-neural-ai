@@ -1083,6 +1083,8 @@ def cpp_fct1_to_rl_trajectory(
     allow_truncated: bool = False,
     external_rank_by_seat: Optional[Mapping[int, int]] = None,
     external_won_by_seat: Optional[Mapping[int, bool]] = None,
+    external_vts_by_seat: Optional[Mapping[int, float]] = None,
+    external_alive_by_seat: Optional[Mapping[int, bool]] = None,
 ) -> Dict[str, Any]:
     """Convert a single C++ `.fct1` stream into the exact rollout dict for `fc_rl_learner.py`.
 
@@ -1252,27 +1254,43 @@ def cpp_fct1_to_rl_trajectory(
                 prev_pot = cur_pot
                 prev_turn_seen = dec.turn
 
-        # Attach true competitive terminal reward in [-1.0, +1.25] & done/truncated flags
+        # Attach true competitive terminal reward in [-1.25, +1.25] & done/truncated flags.
+        # Smooth Zero-Wonder VTS progress bonus for surviving non-1st seats breaks flat Rank-6 plateaus
+        # on King/Emperor/Immortal/Deity while keeping Rank 1 (+1.00) & True Victory (+1.25) strictly highest!
         last_idx = end - 1
         oc = stream.outcome_by_seat.get(s_id)
         ext_won = bool(external_won_by_seat.get(s_id, False)) if external_won_by_seat else False
         ext_rk = int(external_rank_by_seat.get(s_id, 0)) if external_rank_by_seat else 0
+        ext_vts = float(external_vts_by_seat.get(s_id, -1.0)) if external_vts_by_seat else -1.0
+        ext_alive = bool(external_alive_by_seat.get(s_id, True)) if external_alive_by_seat else True
+
+        def _rank_reward_with_vts(rk: int) -> float:
+            base = float(_RANK_REWARDS_6[rk])
+            if rk == 1:
+                return base
+            if not ext_alive:
+                return max(-1.25, base - 0.20)
+            if ext_vts >= 0.0:
+                vts_bonus = 0.28 * min(1.0, max(0.0, ext_vts / 0.25))
+                return min(0.65, base + vts_bonus)
+            return base
+
         if oc is not None:
             dones[last_idx] = True
             won_now = bool(oc.won_flag) or ext_won
             has_winner = won_now or (oc.victory_type >= 0 and oc.victory_type < 10 and oc.final_rank > 0)
             if won_now:
-                rewards_win[last_idx] = 1.0
+                rewards_win[last_idx] = 1.25
                 truncated[last_idx] = False
             elif has_winner:
-                rewards_win[last_idx] = -1.0
+                rewards_win[last_idx] = -1.25 if not ext_alive else -1.0
                 truncated[last_idx] = False
             else:
                 eff_rk = ext_rk if 1 <= ext_rk <= 6 else (
                     int(oc.final_rank) if 1 <= int(oc.final_rank) <= 6 else inferred_rank_by_seat.get(s_id, 0)
                 )
                 if 1 <= eff_rk <= 6:
-                    rewards_win[last_idx] = float(_RANK_REWARDS_6[eff_rk])
+                    rewards_win[last_idx] = _rank_reward_with_vts(eff_rk)
                     truncated[last_idx] = False
                 else:
                     rewards_win[last_idx] = -1.0 if oc.final_rank > 1 else 0.0
@@ -1280,7 +1298,7 @@ def cpp_fct1_to_rl_trajectory(
         else:
             dones[last_idx] = True
             if 1 <= ext_rk <= 6:
-                rewards_win[last_idx] = float(_RANK_REWARDS_6[ext_rk])
+                rewards_win[last_idx] = _rank_reward_with_vts(ext_rk)
                 truncated[last_idx] = False
             else:
                 truncated[last_idx] = True

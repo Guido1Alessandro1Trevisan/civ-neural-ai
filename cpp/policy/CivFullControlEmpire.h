@@ -650,12 +650,13 @@ inline void RunResearch(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
             const float costLog  = empire_detail::Log1pNorm(static_cast<float>(cost), 8.0f);
             const float turnsNorm = empire_detail::ClampF(static_cast<float>(turns) / 25.0f, 0.0f, 3.0f);
 
-            const float immediateVal = 0.85f * u.unlocks_science + 0.65f * u.unlocks_prod +
-                                       0.55f * u.unlocks_food + 0.55f * u.unlocks_military +
-                                       0.40f * u.unlocks_trade + 0.30f * u.unlocks_wonder +
-                                       1.10f * u.unlocks_spaceship + 0.35f * u.prereq_fanout;
+            const float immediateVal = 1.25f * u.unlocks_science + 0.70f * u.unlocks_prod +
+                                       0.60f * u.unlocks_food + 0.55f * u.unlocks_military +
+                                       0.40f * u.unlocks_trade + 0.25f * u.unlocks_wonder +
+                                       1.20f * u.unlocks_spaceship + 0.35f * u.prereq_fanout;
             const float urgency = (summary.num_major_wars > 0 ? 0.90f * u.unlocks_military : 0.0f) +
                                   (summary.is_unhappy ? 0.70f * u.unlocks_happiness : 0.0f) +
+                                  (u.unlocks_science > 0.0f ? 0.55f * u.unlocks_science : 0.0f) +
                                   1.20f * u.unlocks_spaceship;
 
             c.feat[0]  = empire_detail::ClampF(immediateVal, 0.0f, 4.0f);
@@ -732,8 +733,27 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
         if (pCity->IsPuppet() || pCity->IsRazing() || pCity->IsResistance()) {
             continue;
         }
-        if (pCity->getOrderQueueLength() > 0) {
-            continue;
+        const bool bIsProcess = pCity->isProductionProcess();
+        const empire_detail::CityThreatInfo threat = empire_detail::ComputeCityFoWThreat(kPlayer, pCity, 5);
+        const bool underThreat = (threat.visible_enemy_combat > 0);
+        bool bEmergencyInterrupt = false;
+        if (pCity->getOrderQueueLength() > 0 && !bIsProcess) {
+            // Allow emergency interruption ONCE (only when queue length == 1) if city is under heavy visible siege
+            // (>= 2 enemy combat units) and currently building a non-military/non-defense order.
+            if (pCity->getOrderQueueLength() == 1 && threat.visible_enemy_combat >= 2) {
+                const UnitTypes eCurU = pCity->getProductionUnit();
+                const BuildingTypes eCurB = pCity->getProductionBuilding();
+                const bool curIsMil = (eCurU != NO_UNIT && GC.getUnitInfo(eCurU) != NULL &&
+                                       (GC.getUnitInfo(eCurU)->GetCombat() > 0 || GC.getUnitInfo(eCurU)->GetRangedCombat() > 0));
+                const bool curIsDef = (eCurB != NO_BUILDING && GC.getBuildingInfo(eCurB) != NULL &&
+                                       (GC.getBuildingInfo(eCurB)->GetDefenseModifier() > 0 || GC.getBuildingInfo(eCurB)->GetExtraCityHitPoints() > 0));
+                if (!curIsMil && !curIsDef) {
+                    bEmergencyInterrupt = true;
+                }
+            }
+            if (!bEmergencyInterrupt) {
+                continue;
+            }
         }
 
         const int cityId   = pCity->GetID();
@@ -742,10 +762,36 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
         const bool isCapital = pCity->isCapital();
         const bool isCoastal = pCity->isCoastal();
         const bool needsCourthouse = (pCity->IsOccupied() && !pCity->IsNoOccupiedUnhappiness());
-
-        const empire_detail::CityThreatInfo threat = empire_detail::ComputeCityFoWThreat(kPlayer, pCity, 5);
-        const bool underThreat = (threat.visible_enemy_combat > 0);
         const float threatFlag = underThreat ? 1.0f : 0.0f;
+
+        // Pure-FoW check: is there at least one revealed unowned habitable land tile >= 4 hexes from any revealed city?
+        // Prevents building stranded idle Settlers once the map is already filled.
+        bool hasRevealedCitySite = false;
+        if (!underThreat && turn < 110 && summary.num_cities < 5 && summary.num_settlers < 2 && cityPop >= 3) {
+            const TeamTypes eTeam = kPlayer.getTeam();
+            const int cx = pCity->getX();
+            const int cy = pCity->getY();
+            for (int dx = -12; dx <= 12 && !hasRevealedCitySite; ++dx) {
+                for (int dy = -12; dy <= 12 && !hasRevealedCitySite; ++dy) {
+                    CvPlot* pSite = plotXYWithRangeCheck(cx, cy, dx, dy, 12);
+                    if (pSite == NULL || !pSite->isRevealed(eTeam)) continue;
+                    if (pSite->isWater() || pSite->isImpassable(eTeam) || pSite->isOwned() || pSite->isCity()) continue;
+                    if (pSite->getTerrainType() == TERRAIN_SNOW) continue;
+                    bool tooClose = false;
+                    for (int sx = -3; sx <= 3 && !tooClose; ++sx) {
+                        for (int sy = -3; sy <= 3 && !tooClose; ++sy) {
+                            CvPlot* pNbr = plotXYWithRangeCheck(pSite->getX(), pSite->getY(), sx, sy, 3);
+                            if (pNbr != NULL && pNbr->isRevealed(eTeam) && pNbr->isCity()) {
+                                tooClose = true;
+                            }
+                        }
+                    }
+                    if (!tooClose) {
+                        hasRevealedCitySite = true;
+                    }
+                }
+            }
+        }
 
         std::vector<Candidate> cands;
         cands.reserve(96);
@@ -788,15 +834,21 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
                 urgency = 2.5f;
             } else if (isSettler) {
                 const bool wantExpand = (!summary.is_unhappy && summary.num_cities < 5 &&
-                                         summary.num_settlers < 2 && cityPop >= 3 && !underThreat);
-                val = wantExpand ? 1.55f : 0.15f;
+                                         summary.num_settlers < 2 && cityPop >= 3 && !underThreat &&
+                                         turn < 110 && hasRevealedCitySite);
+                val = wantExpand ? 1.55f : 0.05f;
                 synergy = wantExpand ? 1.10f : 0.0f;
-                if (summary.is_unhappy || underThreat) val -= 0.70f;
+                if (summary.is_unhappy || underThreat || !hasRevealedCitySite) val -= 0.90f;
             } else if (isWorker) {
-                const int targetWorkers = std::max(1, summary.num_cities + 1);
+                const int targetWorkers = std::max(2, summary.num_cities + 1);
                 const bool needWorker = (summary.num_workers < targetWorkers);
-                val = needWorker ? 1.25f : 0.10f;
-                synergy = needWorker ? 0.90f : 0.0f;
+                val = needWorker ? (summary.num_workers == 0 ? 1.75f : 1.35f) : 0.10f;
+                synergy = needWorker ? 1.00f : 0.0f;
+                if (!underThreat && summary.num_workers == 0 && turn >= 15) {
+                    urgency += 1.45f;
+                } else if (!underThreat && summary.num_workers < summary.num_cities && turn >= 35) {
+                    urgency += 0.65f;
+                }
             } else if (isTrade) {
                 const bool hasSlot = (summary.num_trade_units_total < summary.max_trade_routes);
                 val = hasSlot ? (isCashTight ? 1.95f : 1.35f) : 0.05f;
@@ -835,8 +887,14 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
                 if (nearSupplyCap && !underThreat) {
                     val -= 0.90f;
                 }
-                if (isBankrupt && !underThreat && summary.num_combat_units >= std::max(3, summary.num_cities * 2)) {
-                    val -= 0.80f;
+                // Hard solvency brake: stop bankrupting Science to 1-2/turn with 12+ early units!
+                if (isBankrupt && summary.num_combat_units >= std::max(4, summary.num_cities * 2)) {
+                    val -= 1.25f;
+                    urgency *= 0.25f;
+                } else if (summary.net_gpt < 2 && summary.treasury_gold < 80 &&
+                           summary.num_combat_units >= std::max(6, summary.num_cities * 2 + 2)) {
+                    val -= 0.75f;
+                    urgency *= 0.50f;
                 }
             } else if (isWorkBoat && isCoastal) {
                 val = 0.55f;
@@ -883,10 +941,11 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
             const bool isNationalWonder = (!isWorldWonder && kClassInfo.getMaxPlayerInstances() == 1);
             const bool isCourthouse     = pkB->IsNoOccupiedUnhappiness();
 
-            const bool isSciBldg  = (pkB->GetYieldChange(YIELD_SCIENCE) > 0 || pkB->GetYieldModifier(YIELD_SCIENCE) > 0 ||
-                                     pkB->GetYieldChangePerPop(YIELD_SCIENCE) > 0);
+            const bool isSciMult  = (pkB->GetYieldModifier(YIELD_SCIENCE) > 0 || pkB->GetYieldChangePerPop(YIELD_SCIENCE) > 0);
+            const bool isSciBldg  = (pkB->GetYieldChange(YIELD_SCIENCE) > 0 || isSciMult);
             const bool isProdBldg = (pkB->GetYieldChange(YIELD_PRODUCTION) > 0 || pkB->GetYieldModifier(YIELD_PRODUCTION) > 0);
-            const bool isFoodBldg = (pkB->GetYieldChange(YIELD_FOOD) > 0 || pkB->GetYieldModifier(YIELD_FOOD) > 0);
+            const bool isFoodBldg = (pkB->GetYieldChange(YIELD_FOOD) > 0 || pkB->GetYieldModifier(YIELD_FOOD) > 0 ||
+                                     pkB->GetFoodKept() > 0);
             const bool isGoldBldg = (pkB->GetYieldChange(YIELD_GOLD) > 0 || pkB->GetYieldModifier(YIELD_GOLD) > 0);
             const bool isCultBldg = (pkB->GetYieldChange(YIELD_CULTURE) > 0 || pkB->GetYieldModifier(YIELD_CULTURE) > 0);
             const bool isFaithBldg = (pkB->GetYieldChange(YIELD_FAITH) > 0 || pkB->GetYieldModifier(YIELD_FAITH) > 0);
@@ -902,11 +961,24 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
                 val = 2.0f;
                 urgency = 1.6f;
             }
-            if (isSciBldg)  { val += 0.95f; synergy += 0.70f; }
-            if (isProdBldg) { val += 0.85f; synergy += 0.60f; }
-            if (isFoodBldg) { val += 0.75f; synergy += 0.60f; }
-            if (isCultBldg) { val += 0.55f; synergy += 0.30f; }
-            if (isFaithBldg && turn < 120) { val += 0.45f; synergy += 0.25f; }
+            if (isSciBldg)  {
+                val += isSciMult ? 1.45f : 1.05f;
+                synergy += isSciMult ? 1.15f : 0.75f;
+                if (isSciMult && !underThreat) urgency += 0.45f;
+            }
+            if (isProdBldg) {
+                val += 1.10f;
+                synergy += 0.85f;
+            }
+            if (isFoodBldg) {
+                val += (pkB->GetFoodKept() > 0 ? 1.15f : 1.00f);
+                synergy += 0.85f;
+            }
+            if (isCultBldg) {
+                val += (estTurns <= 10 && cityPop <= 8) ? 0.85f : 0.55f;
+                synergy += 0.40f;
+            }
+            if (isFaithBldg && turn < 100) { val += 0.55f; synergy += 0.30f; }
             if (isGoldBldg) {
                 const bool isBankrupt = (summary.net_gpt <= -3 && summary.treasury_gold < 90);
                 if (isBankrupt) {
@@ -922,22 +994,27 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
                 }
             }
             if (isHapBldg)  {
-                val += (summary.is_unhappy ? 1.25f : (summary.excess_happiness < 4 ? 0.65f : 0.25f));
-                if (summary.is_unhappy) urgency += 1.25f;
+                val += (summary.is_unhappy ? 1.35f : (summary.excess_happiness < 4 ? 0.65f : 0.20f));
+                if (summary.is_unhappy) urgency += 1.30f;
             }
-            if (isDefBldg && underThreat) {
-                val += 0.85f;
-                urgency += 1.00f;
+            if (isDefBldg) {
+                if (underThreat) {
+                    val += 1.35f;
+                    urgency += 1.45f;
+                } else if (summary.num_major_wars > 0 || (turn >= 55 && estTurns <= 8)) {
+                    val += 0.45f;
+                }
             }
             if (isNationalWonder) {
-                val += 0.65f;
-                synergy += 0.50f;
+                val += isSciBldg ? 1.05f : 0.65f;
+                synergy += 0.65f;
+                if (isSciBldg && !underThreat) urgency += 0.50f;
             }
             if (isWorldWonder) {
-                if (estTurns <= 22 && !underThreat && isCapital) {
-                    val += 0.55f;
+                if (estTurns <= 16 && !underThreat && isCapital && summary.num_cities >= 3) {
+                    val += 0.40f;
                 } else {
-                    val -= 0.45f; // Avoid slow/risky wonder traps under threat or in small cities.
+                    val -= 0.70f; // Avoid slow/risky wonder traps under threat or before core expansion/infrastructure.
                 }
             }
 
@@ -1006,22 +1083,22 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
 
             const bool isSciProc  = (pkM->getProductionToYieldModifier(YIELD_SCIENCE) > 0);
             const bool isGoldProc = (pkM->getProductionToYieldModifier(YIELD_GOLD) > 0);
-            const bool isBankrupt = (summary.net_gpt <= -5 && summary.treasury_gold < 60);
-            const float val = isSciProc ? 0.35f : (isGoldProc && isBankrupt ? 1.05f : (isGoldProc && summary.net_gpt < -2 ? 0.50f : 0.20f));
+            const bool isSevereBankrupt = (summary.net_gpt <= -6 && summary.treasury_gold < 40 && !underThreat);
+            const float val = isSciProc ? 0.25f : (isGoldProc && isSevereBankrupt ? 0.75f : 0.10f);
 
             Candidate c = MakeCandidate(m, static_cast<int>(ORDER_MAINTAIN), pCity->getX(), pCity->getY(),
                                         empire_detail::SafeStr(pkM->GetType(), "PROCESS"));
             c.feat[0]  = val;
             c.feat[1]  = 0.1f;
-            c.feat[2]  = (isGoldProc && isBankrupt) ? 0.95f : ((isGoldProc && summary.net_gpt < -5) ? 0.6f : 0.0f);
+            c.feat[2]  = (isGoldProc && isSevereBankrupt) ? 0.55f : 0.0f;
             c.feat[3]  = 0.2f;
-            c.feat[4]  = isSciProc ? 0.4f : 0.1f;
+            c.feat[4]  = isSciProc ? 0.3f : 0.05f;
             c.feat[5]  = 0.0f;
             c.feat[8]  = isSciProc ? 1.0f : 0.0f;
             c.feat[13] = empire_detail::Log1pNorm(static_cast<float>(cityPop), 3.5f);
             c.feat[14] = empire_detail::Log1pNorm(cityProd, 4.5f);
             c.feat[15] = threatFlag;
-            c.prior_score = val - 0.15f; // Prefer concrete units/buildings unless none better.
+            c.prior_score = val - 0.35f; // Prefer concrete buildings/units unless truly bankrupt or queue empty.
             cands.push_back(c);
         }
 
@@ -1046,8 +1123,33 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
         bool entered = false;
         {
             NeuralOrderScope scope(ePlayer, SUB_CITY_PRODUCTION);
-            pCity->pushOrder(eOrder, chosen.id, -1, false, false, false, false);
-            entered = (pCity->getOrderQueueLength() > 0);
+            const bool sameProcess = (bIsProcess && eOrder == ORDER_MAINTAIN &&
+                                      chosen.id == static_cast<int>(pCity->getProductionProcess()));
+            if (sameProcess) {
+                entered = true;
+            } else if (bEmergencyInterrupt) {
+                // Only prepend during emergency siege if the neural policy actually chose a defender or defensive building!
+                bool chosenIsMilOrDef = false;
+                if (eOrder == ORDER_TRAIN && chosen.id >= 0 && GC.getUnitInfo(static_cast<UnitTypes>(chosen.id)) != NULL) {
+                    const CvUnitEntry* pkCU = GC.getUnitInfo(static_cast<UnitTypes>(chosen.id));
+                    chosenIsMilOrDef = (pkCU->GetCombat() > 0 || pkCU->GetRangedCombat() > 0);
+                } else if (eOrder == ORDER_CONSTRUCT && chosen.id >= 0 && GC.getBuildingInfo(static_cast<BuildingTypes>(chosen.id)) != NULL) {
+                    const CvBuildingEntry* pkCB = GC.getBuildingInfo(static_cast<BuildingTypes>(chosen.id));
+                    chosenIsMilOrDef = (pkCB->GetDefenseModifier() > 0 || pkCB->GetExtraCityHitPoints() > 0);
+                }
+                if (chosenIsMilOrDef) {
+                    pCity->pushOrder(eOrder, chosen.id, -1, false, false, false, false);
+                    entered = (pCity->getOrderQueueLength() > 0);
+                } else {
+                    entered = true; // Keep existing build cleanly without stacking the queue.
+                }
+            } else {
+                if (bIsProcess) {
+                    pCity->popOrder(0, false, false);
+                }
+                pCity->pushOrder(eOrder, chosen.id, -1, false, false, false, false);
+                entered = (pCity->getOrderQueueLength() > 0);
+            }
             if (entered) {
                 audit.RecordQueueEntered(ePlayer, SUB_CITY_PRODUCTION);
                 if (chosen.sub_id == ORDER_TRAIN && chosen.id >= 0 && GC.getUnitInfo(static_cast<UnitTypes>(chosen.id)) && GC.getUnitInfo(static_cast<UnitTypes>(chosen.id))->IsFound()) {
@@ -1064,7 +1166,13 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
                 if (pkU->IsFound()) ++summary.num_settlers;
                 if (pkU->GetWorkRate() > 0 && pkU->GetDomainType() == DOMAIN_LAND) ++summary.num_workers;
                 if (pkU->IsTrade()) ++summary.num_trade_units_total;
-                if (pkU->GetCombat() > 0 || pkU->GetRangedCombat() > 0) ++summary.num_combat_units;
+                if (pkU->GetCombat() > 0 || pkU->GetRangedCombat() > 0) {
+                    ++summary.num_combat_units;
+                    const bool bSiege = (pkU->GetDefaultUnitAIType() == UNITAI_CITY_BOMBARD);
+                    if (bSiege) ++summary.num_siege_units;
+                    else if (pkU->GetRangedCombat() > 0 && pkU->GetDomainType() != DOMAIN_AIR) ++summary.num_ranged_units;
+                    else if (pkU->GetDomainType() == DOMAIN_LAND && pkU->GetDefaultUnitAIType() != UNITAI_EXPLORE) ++summary.num_melee_units;
+                }
             }
         }
     }
@@ -1241,13 +1349,13 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer, BrainT& brain, AuditT&
                     val = (!underThreat && !buildingSettler) ? 0.95f : 0.65f;
                     break;
                 case CITY_AI_FOCUS_TYPE_FOOD:
-                    val = (!summary.is_unhappy && pop < 10 && !buildingSettler && !underThreat) ? 1.05f : 0.30f;
+                    val = (!summary.is_unhappy && pop < 12 && !buildingSettler && !underThreat) ? 1.05f : 0.30f;
                     break;
                 case CITY_AI_FOCUS_TYPE_PROD_GROWTH:
                     val = (buildingWonder || (pop >= 8 && !summary.is_unhappy)) ? 0.95f : 0.55f;
                     break;
                 case CITY_AI_FOCUS_TYPE_SCIENCE:
-                    val = (pop >= 10 && !underThreat && summary.current_era >= 2) ? 0.85f : 0.30f;
+                    val = (pop >= 8 && !underThreat && summary.current_era >= 2) ? 0.95f : 0.30f;
                     break;
                 case CITY_AI_FOCUS_TYPE_GOLD_GROWTH:
                     val = (summary.net_gpt < 0 && summary.treasury_gold < 100) ? 1.00f : 0.25f;
@@ -1286,8 +1394,9 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer, BrainT& brain, AuditT&
                 }
                 if (eChosenFocus != curFocus) {
                     pCitizens->SetFocusType(eChosenFocus, true);
-                } else {
-                    pCitizens->DoReallocateCitizens(false, false);
+                } else if ((turn % 2 == 0) || pCitizens->NeedReworkCitizens()) {
+                    // Force periodic reallocation so newly improved Farms/Mines/Luxuries & University/Workshop specialist slots are worked!
+                    pCitizens->DoReallocateCitizens(true, false);
                 }
                 audit.RecordOrderExecution(ePlayer, SUB_CITY_CITIZENS, "Empire::CityCitizens", true, turn);
             }

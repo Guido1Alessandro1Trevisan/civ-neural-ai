@@ -107,18 +107,20 @@ def _target_for_step(
         if not (abs(float(f0[0]) - 0.20) < 0.03 and abs(float(f0[3]) - 0.50) < 0.03 and abs(float(f0[4])) < 0.02 and abs(float(f0[5])) < 0.02):
             return None
         probs = np.zeros((k,), dtype=np.float32)
-        if float(f0[6]) > 0.5:  # at war
-            peace_idx = next((j for j in range(1, k) if float(f[j, 3]) > 0.90 and float(f[j, 4]) > 0.20), -1)
+        if float(f0[6]) > 0.5:  # at war (White Peace f3=1.0 OR Paid Peace f3=0.75!)
+            peace_idx = next((j for j in range(1, k) if float(f[j, 3]) > 0.70 and float(f[j, 4]) > 0.20), -1)
             if peace_idx < 0:
                 return None
             if float(f[peace_idx, 0]) >= 0.45:
-                probs[peace_idx], probs[0] = 0.72, 0.28
+                probs[peace_idx], probs[0] = 0.78, 0.22
             else:
-                probs[0], probs[peace_idx] = 0.75, 0.25
+                probs[0], probs[peace_idx] = 0.72, 0.28
             return probs
-        war_idx = lux_idx = ob_idx = den_idx = -1
+        war_idx = lux_idx = ob_idx = den_idx = bribe_idx = -1
         for j in range(1, k):
-            if float(f[j, 3]) > 0.90 and float(f[j, 4]) >= 0.38:
+            if float(f[j, 3]) > 0.90 and abs(float(f[j, 4]) - 0.60) < 0.03:
+                bribe_idx = j
+            elif float(f[j, 3]) > 0.90 and float(f[j, 4]) >= 0.38:
                 lux_idx = j
             elif 0.70 < float(f[j, 3]) < 0.90 and 0.28 < float(f[j, 4]) < 0.38:
                 ob_idx = j
@@ -126,21 +128,27 @@ def _target_for_step(
                 war_idx = j
             elif float(f[j, 4]) < 0.05 and float(f[j, 5]) <= 0.01 and float(f[j, 1]) > 0.20:
                 den_idx = j
-        if war_idx < 0 and lux_idx < 0 and ob_idx < 0 and den_idx < 0:
+        if war_idx < 0 and lux_idx < 0 and ob_idx < 0 and den_idx < 0 and bribe_idx < 0:
             return None
-        if lux_idx >= 0:
-            probs[lux_idx], probs[0] = 0.72, 0.26
+        if bribe_idx >= 0 and float(f[bribe_idx, 0]) > 1.0:
+            # Active war emergency: strongly prefer bribing a 3rd party to attack our attacker!
+            probs[bribe_idx], probs[0] = 0.68, 0.20
+            if lux_idx >= 0: probs[lux_idx] = 0.12
+        elif lux_idx >= 0:
+            probs[lux_idx], probs[0] = 0.72, 0.24
             if ob_idx >= 0: probs[ob_idx] = 0.02
+            if bribe_idx >= 0: probs[bribe_idx] = 0.02
         else:
             favorable = (war_idx >= 0 and float(f[war_idx, 8]) >= 1.75 and float(f[war_idx, 10]) <= 0.45 and float(f[war_idx, 1]) < 0.40 and turn >= 45)
             if favorable:
                 probs[0], probs[war_idx] = 0.58, 0.38
                 if ob_idx >= 0: probs[ob_idx] = 0.04
             else:
-                probs[0] = 0.94
+                probs[0] = 0.92
                 if war_idx >= 0: probs[war_idx] = 0.015
                 if ob_idx >= 0: probs[ob_idx] = 0.035
                 if den_idx >= 0: probs[den_idx] = 0.010
+                if bribe_idx >= 0: probs[bribe_idx] = 0.020
         probs /= max(1e-8, float(probs.sum()))
         return probs
 
