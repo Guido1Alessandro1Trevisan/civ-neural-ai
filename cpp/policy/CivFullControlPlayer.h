@@ -292,10 +292,31 @@ inline void RunFullControlUnits(CvPlayer& kPlayer) {
     RefreshWorldSnapshotAndEncode(kPlayer, false, true);
     const int citiesBefore = kPlayer.getNumCities();
     IPlayerBrain& brain = GetActiveBrain();
-    if (kPlayer.isTurnActive()) {
-        RunCityManagementAndCombat(kPlayer, brain, audit, true);
+    if (GetConfig().tactical_substitute) {
+        // Diagnostic Experiment #2: PureCivFormer owns 100% of macro (research,
+        // policies, diplomacy, production, trade, promotions, upgrades, settlers,
+        // workers, Great People, exploration); frozen M13 TacticalAI substitutes
+        // ONLY combat unit tactics + city fire under identical human FoW.
+        RunPromotionsAndUpgrades(kPlayer, brain, audit);
+        MilitaryOpPlan opPlan = SelectMilitaryOperations(kPlayer, brain, audit);
+        RunSettlersAndWorkers(kPlayer, brain, audit);
+        RunGreatPeople(kPlayer, opPlan, brain, audit);
+        if (CivFC::IsTeacherRecordSeat(ePlayer)) {
+            EnsureTeacherFCT1BridgeRegistered();
+        }
+        kPlayer.UpdateDangerPlots();
+        kPlayer.GetTacticalAI()->Update();
+        kPlayer.GetTacticalAI()->CleanUp();
+        if (kPlayer.isTurnActive()) {
+            RunCityManagementAndCombat(kPlayer, brain, audit, true);
+        }
+        RunCombatAndReconUnits(kPlayer, opPlan, brain, audit);
+    } else {
+        if (kPlayer.isTurnActive()) {
+            RunCityManagementAndCombat(kPlayer, brain, audit, true);
+        }
+        RunAllUnits(kPlayer, brain, audit);
     }
-    RunAllUnits(kPlayer, brain, audit);
 
     const int citiesAfter = kPlayer.getNumCities();
     if (citiesAfter > citiesBefore) {
@@ -375,12 +396,32 @@ inline void OnGameEndFullControl(int finalTurn) {
         }
         if (writeOutcome && (isFc || isTch)) {
             const CvPlayer& kP = GET_PLAYER(eP);
+            const bool pWon = (winTeam != NO_TEAM && kP.getTeam() == winTeam);
+            const bool pAlive = kP.isAlive() && kP.getNumCities() > 0;
+            const int pScore = kP.GetScore();
+            int rank = 1;
+            if (!pWon) {
+                for (int j = 0; j < MAX_MAJOR_CIVS; ++j) {
+                    if (j == i) continue;
+                    const CvPlayer& kO = GET_PLAYER(static_cast<PlayerTypes>(j));
+                    const bool oWon = (winTeam != NO_TEAM && kO.getTeam() == winTeam);
+                    const bool oAlive = kO.isAlive() && kO.getNumCities() > 0;
+                    if (oWon) {
+                        ++rank;
+                    } else if (oAlive != pAlive) {
+                        if (oAlive) ++rank;
+                    } else if (kO.GetScore() > pScore) {
+                        ++rank;
+                    }
+                }
+            }
             CivFCNet::FCT1OutcomeRecord out;
             out.seat         = i;
             out.final_turn   = finalTurn;
-            out.won_flag     = (winTeam != NO_TEAM && kP.getTeam() == winTeam) ? 1u : 0u;
+            out.won_flag     = pWon ? 1u : 0u;
+            out.final_rank   = static_cast<uint8_t>(rank);
             out.victory_type = (winTeam != NO_TEAM && static_cast<int>(winVic) >= 0) ? static_cast<uint8_t>(winVic) : 255u;
-            out.real_vts     = static_cast<float>(kP.GetScore());
+            out.real_vts     = static_cast<float>(pScore);
             CivFCNet::FCT1Recorder::Instance().RecordOutcome(out);
         }
     }

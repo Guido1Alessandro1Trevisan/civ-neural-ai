@@ -170,6 +170,7 @@ struct Config {
     std::string replay_script_path;
     std::string trace_path;
     uint64_t    seed;
+    bool        tactical_substitute;
 
     Config()
         : full_control_mask(0ULL),
@@ -178,7 +179,8 @@ struct Config {
           record_bc_path(),
           replay_script_path(),
           trace_path(),
-          seed(0x5EEDFC01ULL) {}
+          seed(0x5EEDFC01ULL),
+          tactical_substitute(false) {}
 };
 
 namespace detail {
@@ -254,6 +256,11 @@ inline Config LoadConfigFromEnv() {
     cfg.replay_script_path = ParseStringEnv("CIV5_FC_REPLAY_SCRIPT");
     cfg.trace_path         = ParseStringEnv("CIV5_FC_TRACE_PATH");
     cfg.seed               = ParseUint64Env("CIV5_FC_SEED", 0x5EEDFC01ULL);
+    const char* tactSubRaw = std::getenv("CIV5_FC_TACTICAL_SUBSTITUTE");
+    cfg.tactical_substitute = (tactSubRaw != NULL && tactSubRaw[0] != '\0' &&
+                               std::strcmp(tactSubRaw, "0") != 0 &&
+                               std::strcmp(tactSubRaw, "false") != 0 &&
+                               std::strcmp(tactSubRaw, "FALSE") != 0);
     return cfg;
 }
 

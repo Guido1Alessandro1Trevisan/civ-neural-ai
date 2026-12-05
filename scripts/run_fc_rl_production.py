@@ -377,6 +377,8 @@ class ProductionActorFleet:
                 "opponent_handicap_pct": opp_pct,
                 "map": str(spec.get("map", "Pangaea.lua")),
                 "seed": int(spec.get("seed", 1)),
+                "turns": int(spec.get("turns", 220)),
+                "is_full_game": bool(spec.get("is_full_game", False)),
                 "elapsed_s": round(elapsed, 2),
                 "stats": stats,
             }
@@ -568,6 +570,8 @@ def run_production_learner(args: argparse.Namespace) -> int:
         "rung_wins": deque(maxlen=80),
         "rung_rank1": deque(maxlen=80),
         "rung_t100_cities": deque(maxlen=80),
+        "rung_off_wins": deque(maxlen=80),
+        "rung_nt_wins": deque(maxlen=80),
         "deity_wins": deque(maxlen=80),
         "deity_rank1": deque(maxlen=80),
         "m13_wins": deque(maxlen=80),
@@ -615,7 +619,8 @@ def run_production_learner(args: argparse.Namespace) -> int:
                 shared_state["match_counter"] += 1
                 mc = shared_state["match_counter"]
                 m_script = maps_list[mc % len(maps_list)]
-                seed = 500_000 + mc * 7 + (r_idx * 1_000_000)
+                # Strictly disjoint from debug (100001..), dev (700001..710018), and sealed (900001..900036)
+                seed = 1_500_000 + mc * 7 + (r_idx * 1_000_000)
 
                 # Curriculum mix:
                 # - Phase P4 Deity-Forge Mix: 30% 6-seat self-play, 15% vs Frozen M13,
@@ -686,6 +691,10 @@ def run_production_learner(args: argparse.Namespace) -> int:
                     # Prune oldest half without stalling
                     for _old_k in list(spec_temp_by_mid.keys())[:4096]:
                         spec_temp_by_mid.pop(_old_k, None)
+                # Experiment #3: run a random/periodic share of ordinary games ALL THE WAY to
+                # genuine official completion (360T, Time=T330), including games where Seat 0 is behind!
+                is_full_game = ((mc % 100) < int(round(100.0 * float(args.genuine_ending_prob))))
+                ep_turns = int(args.full_turns) if is_full_game else int(args.turns)
                 specs.append(
                     {
                         "match_id": mid,
@@ -701,7 +710,8 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         "size": "WORLDSIZE_SMALL",
                         "speed": "GAMESPEED_QUICK",
                         "players": 6,
-                        "turns": int(args.turns),
+                        "turns": ep_turns,
+                        "is_full_game": is_full_game,
                         "seed": seed,
                         "temp": spec_temp,
                     }
@@ -786,9 +796,17 @@ def run_production_learner(args: argparse.Namespace) -> int:
                 if n_steps < 4:
                     continue
 
-                # Actor-side importance-preserving micro subsampling (keeps 100% macro + 12% routine micro -> 3x faster GPU updates!)
+                # CRITICAL FIX: preserve 100% of terminal/truncated/reward-bearing steps so micro
+                # subsampling NEVER drops dones[last_idx] or rewards_win[last_idx]!
+                must_keep = (
+                    np.asarray(traj["dones"], dtype=bool)
+                    | np.asarray(traj["truncated"], dtype=bool)
+                    | (np.abs(np.asarray(traj["rewards_win"], dtype=np.float32)) > 1e-6)
+                    | (np.abs(np.asarray(traj["rewards_shape"], dtype=np.float32)) > 1e-6)
+                )
                 sub = subsample_trajectory_micro(
                     traj["domain_id"],
+                    is_high_leverage=must_keep,
                     routine_keep_prob=0.12,
                     max_routine_micro=256,
                     rng=rng,
@@ -808,12 +826,21 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         compact[k] = arr
                 compact["sample_temp"] = np.full((len(keep),), max(0.05, ep_temp), dtype=np.float32)
 
-                # Record live win-rate telemetry
+                # Record live win-rate telemetry (strictly separating official endings from cutoffs!)
                 st = meta.get("stats", {})
                 won_i = 1.0 if st.get("won") else 0.0
                 rk1_i = 1.0 if int(st.get("seat0_rank", 6)) == 1 else 0.0
                 t100_c = float(st.get("t100_cities", 0))
                 rname = str(meta.get("rung_name", ""))
+                # Check genuine official ending directly from trajectory terminal rewards_win / truncated
+                _rw_arr = np.asarray(compact["rewards_win"], dtype=np.float32)
+                _tr_arr = np.asarray(compact["truncated"], dtype=bool)
+                _dn_arr = np.asarray(compact["dones"], dtype=bool)
+                _term_mask = _dn_arr & (~_tr_arr)
+                _is_official_end = bool(np.any(_term_mask))
+                _term_r = float(_rw_arr[_term_mask][-1]) if _is_official_end else 0.0
+                _off_win = 1.0 if (_is_official_end and _term_r > 0.5) else 0.0
+                _nt_win = 1.0 if (_is_official_end and _term_r > 1.1) else 0.0
                 with state_lock:
                     shared_state["episodes_decoded"] += 1
                     cur_rung_name = DIFFICULTY_LADDER[min(shared_state["rung_idx"], len(DIFFICULTY_LADDER) - 1)][0]
@@ -821,6 +848,9 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         shared_state["rung_wins"].append(won_i)
                         shared_state["rung_rank1"].append(rk1_i)
                         shared_state["rung_t100_cities"].append(t100_c)
+                        if _is_official_end and meta.get("is_full_game", True):
+                            shared_state["rung_off_wins"].append(_off_win)
+                            shared_state["rung_nt_wins"].append(_nt_win)
                     elif rname == "vs_m13":
                         shared_state["m13_wins"].append(rk1_i)
                     if "deity" in rname:
@@ -1055,37 +1085,42 @@ def run_production_learner(args: argparse.Namespace) -> int:
                 if not learner.actor_frozen and int(metrics.get("n_valid_steps", 0)) >= 32000:
                     publish_cvfc(learner.upd)
 
-                # Automatic Difficulty Ladder Progression (Prince -> King -> Emperor -> Immortal -> 100% Deity!)
+                # Ladder Progression: promote ONLY on genuine official win rate >= 50% (never T240 cutoffs!)
                 with state_lock:
                     cur_r = shared_state["rung_idx"]
                     if (
-                        not learner.actor_frozen
+                        not args.disable_auto_promote
+                        and not learner.actor_frozen
                         and cur_r < len(DIFFICULTY_LADDER) - 1
-                        and len(shared_state["rung_rank1"]) >= 24
+                        and len(shared_state["rung_off_wins"]) >= 24
                     ):
-                        r1_wr = sum(shared_state["rung_rank1"]) / len(shared_state["rung_rank1"])
-                        # Advance when Zero-Wonder VTS rank-1 WR >= 50% (or >= 45% on Emperor-100+/Immortal/Deity-50)
-                        thresh = 0.50 if cur_r < 4 else 0.45
-                        if r1_wr >= thresh:
+                        off_wr = sum(shared_state["rung_off_wins"]) / len(shared_state["rung_off_wins"])
+                        thresh = 0.50
+                        if off_wr >= thresh:
                             shared_state["rung_idx"] = cur_r + 1
                             shared_state["rung_wins"].clear()
                             shared_state["rung_rank1"].clear()
                             shared_state["rung_t100_cities"].clear()
+                            shared_state["rung_off_wins"].clear()
+                            shared_state["rung_nt_wins"].clear()
                             new_name = DIFFICULTY_LADDER[shared_state["rung_idx"]][0]
-                            _log("learner", f"PROMOTED LADDER -> {new_name} (prev rank1_wr={r1_wr*100:.1f}%)")
+                            _log("learner", f"PROMOTED LADDER -> {new_name} (prev official_wr={off_wr*100:.1f}%)")
 
                 if learner.upd % max(1, args.log_every) == 0 or learner.upd <= 3:
                     with state_lock:
                         rname = DIFFICULTY_LADDER[min(shared_state["rung_idx"], len(DIFFICULTY_LADDER) - 1)][0]
                         ep_rx = shared_state["episodes_received"]
                         rr1_v = sum(shared_state["rung_rank1"]) / max(1, len(shared_state["rung_rank1"]))
+                        ow_v = sum(shared_state["rung_off_wins"]) / max(1, len(shared_state["rung_off_wins"]))
+                        nt_v = sum(shared_state["rung_nt_wins"]) / max(1, len(shared_state["rung_nt_wins"]))
+                        ow_n = len(shared_state["rung_off_wins"])
                         mw_v = sum(shared_state["m13_wins"]) / max(1, len(shared_state["m13_wins"]))
                     _log(
                         "learner",
                         f"upd={learner.upd:4d} stage={metrics['stage']} lr={metrics.get('actor_lr', 0.0):.1e} rung={rname} ep_rx={ep_rx} "
                         f"steps={metrics['n_valid_steps']} ev_win={metrics['ev_win']:.3f} ev_shp={metrics['ev_shape']:.3f} "
                         f"kl={metrics['approx_kl']:.4f} micro_w={metrics['micro_weight_share']:.2f} "
-                        f"lag_drop={metrics['lag_drop_rate']:.2f} rung_rk1={rr1_v*100:.0f}% m13_rk1={mw_v*100:.0f}% "
+                        f"lag_drop={metrics['lag_drop_rate']:.2f} off_wr={ow_v*100:.0f}%(n={ow_n}) nt_wr={nt_v*100:.0f}% rung_rk1={rr1_v*100:.0f}% m13_rk1={mw_v*100:.0f}% "
                         f"t={metrics['elapsed_ms']:.0f}ms alarms={metrics['alarms']}",
                     )
 
@@ -1153,7 +1188,10 @@ def main() -> int:
     ap.add_argument("--lr-critic", type=float, default=4.0e-4)
     ap.add_argument("--curriculum", choices=("mix", "progressive", "deity_direct"), default="mix")
     ap.add_argument("--start-rung", type=int, default=0)
-    ap.add_argument("--turns", type=int, default=240)
+    ap.add_argument("--turns", type=int, default=220)
+    ap.add_argument("--full-turns", type=int, default=360)
+    ap.add_argument("--genuine-ending-prob", type=float, default=0.50)
+    ap.add_argument("--disable-auto-promote", action="store_true")
     ap.add_argument("--max-updates", type=int, default=0)
     ap.add_argument("--max-minutes", type=float, default=110.0)
     ap.add_argument("--log-every", type=int, default=5)

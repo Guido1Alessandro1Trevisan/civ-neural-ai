@@ -1254,53 +1254,45 @@ def cpp_fct1_to_rl_trajectory(
                 prev_pot = cur_pot
                 prev_turn_seen = dec.turn
 
-        # Attach true competitive terminal reward in [-1.25, +1.25] & done/truncated flags.
-        # Smooth Zero-Wonder VTS progress bonus for surviving non-1st seats breaks flat Rank-6 plateaus
-        # on King/Emperor/Immortal/Deity while keeping Rank 1 (+1.00) & True Victory (+1.25) strictly highest!
+        # Attach strict genuine-ending terminal rewards inside HL-Gauss [-1.25, +1.25] vs Pardo-2018 bootstrapping:
+        #   - Official Non-Time Victory (Space/Dom/Cult/Diplo): +1.25, truncated=False
+        #   - Official Time Victory (victory_type == 0):        +0.90, truncated=False
+        #   - Official Rival Victory (genuine loss!):           -1.00 alive / -1.25 eliminated, truncated=False
+        #     (NEVER falls back to positive VTS rank when an official winner exists!)
+        #   - Eliminated before cutoff:                         -1.25, truncated=False (true terminal death)
+        #   - Alive at harness cutoff (no official winner):      0.00, truncated=True  (bootstrap from V(s_end)!)
         last_idx = end - 1
         oc = stream.outcome_by_seat.get(s_id)
         ext_won = bool(external_won_by_seat.get(s_id, False)) if external_won_by_seat else False
-        ext_rk = int(external_rank_by_seat.get(s_id, 0)) if external_rank_by_seat else 0
-        ext_vts = float(external_vts_by_seat.get(s_id, -1.0)) if external_vts_by_seat else -1.0
         ext_alive = bool(external_alive_by_seat.get(s_id, True)) if external_alive_by_seat else True
 
-        def _rank_reward_with_vts(rk: int) -> float:
-            base = float(_RANK_REWARDS_6[rk])
-            if rk == 1:
-                return base
-            if not ext_alive:
-                return max(-1.25, base - 0.20)
-            if ext_vts >= 0.0:
-                vts_bonus = 0.28 * min(1.0, max(0.0, ext_vts / 0.25))
-                return min(0.65, base + vts_bonus)
-            return base
-
+        dones[last_idx] = True
         if oc is not None:
-            dones[last_idx] = True
             won_now = bool(oc.won_flag) or ext_won
-            has_winner = won_now or (oc.victory_type >= 0 and oc.victory_type < 10 and oc.final_rank > 0)
+            has_official_winner = won_now or (0 <= int(oc.victory_type) < 10)
             if won_now:
+                is_time_win = (int(oc.victory_type) == 0)
+                rewards_win[last_idx] = 0.90 if is_time_win else 1.25
+                truncated[last_idx] = False
+            elif has_official_winner:
+                rewards_win[last_idx] = -1.25 if not ext_alive else -1.00
+                truncated[last_idx] = False
+            elif not ext_alive:
+                rewards_win[last_idx] = -1.25
+                truncated[last_idx] = False
+            else:
+                # Alive at harness time-limit cutoff: true truncation -> bootstrap from V_win(s_end)!
+                rewards_win[last_idx] = 0.0
+                truncated[last_idx] = True
+        else:
+            if ext_won:
                 rewards_win[last_idx] = 1.25
                 truncated[last_idx] = False
-            elif has_winner:
-                rewards_win[last_idx] = -1.25 if not ext_alive else -1.0
+            elif not ext_alive:
+                rewards_win[last_idx] = -1.25
                 truncated[last_idx] = False
             else:
-                eff_rk = ext_rk if 1 <= ext_rk <= 6 else (
-                    int(oc.final_rank) if 1 <= int(oc.final_rank) <= 6 else inferred_rank_by_seat.get(s_id, 0)
-                )
-                if 1 <= eff_rk <= 6:
-                    rewards_win[last_idx] = _rank_reward_with_vts(eff_rk)
-                    truncated[last_idx] = False
-                else:
-                    rewards_win[last_idx] = -1.0 if oc.final_rank > 1 else 0.0
-                    truncated[last_idx] = (oc.final_rank == 0)
-        else:
-            dones[last_idx] = True
-            if 1 <= ext_rk <= 6:
-                rewards_win[last_idx] = _rank_reward_with_vts(ext_rk)
-                truncated[last_idx] = False
-            else:
+                rewards_win[last_idx] = 0.0
                 truncated[last_idx] = True
 
     return {

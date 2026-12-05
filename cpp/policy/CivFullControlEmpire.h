@@ -2298,8 +2298,10 @@ inline void RunTradeRoutes(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
                     tmpConn.m_eConnectionType = eConnType;
 
                     const YieldTypes ePrimaryYield = (eConnType == TRADE_CONNECTION_FOOD) ? YIELD_FOOD : YIELD_PRODUCTION;
+                    // Internal Food/Production routes deliver to the DESTINATION city (bFrom = false);
+                    // passing bFrom = true previously returned 0.0 for every internal route!
                     const float yieldVal = static_cast<float>(
-                        pTrade->GetTradeConnectionValueTimes100(tmpConn, ePrimaryYield, true)) / 100.0f;
+                        pTrade->GetTradeConnectionValueTimes100(tmpConn, ePrimaryYield, false)) / 100.0f;
                     const float normYield = empire_detail::ClampF(yieldVal / 8.0f, 0.0f, 2.5f);
                     const bool toCapital = pDest->isCapital();
 

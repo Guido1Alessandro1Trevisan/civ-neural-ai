@@ -489,6 +489,10 @@ def compute_elapsed_turn_vtrace_gae(
                 end_bw = float(boot_w_arr[t_ord])
             else:
                 end_bw = float(boot_w_arr[0])
+        elif u_trunc[n_turns - 1] and bootstrap_v_win is None:
+            # Pardo et al. (2018): when truncated at harness cutoff with no explicit external bootstrap,
+            # bootstrap from the critic's own terminal state estimate V_win(s_end), NOT zero!
+            end_bw = float(u_v_win[n_turns - 1])
         else:
             end_bw = float(boot_w_scalar)
 
@@ -499,6 +503,8 @@ def compute_elapsed_turn_vtrace_gae(
                 end_bs = float(boot_s_arr[t_ord])
             else:
                 end_bs = float(boot_s_arr[0])
+        elif u_trunc[n_turns - 1] and bootstrap_v_shape is None:
+            end_bs = float(u_v_shp[n_turns - 1])
         else:
             end_bs = float(boot_s_scalar)
 
