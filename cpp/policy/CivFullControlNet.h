@@ -554,24 +554,60 @@ struct WorldEncodeCache {
         MarkDirty(DIRTY_UNIT_KILL_SPAWN);
     }
 
-    int ResolvePointerSlot(int32_t targetEntityId, int16_t targetQ, int16_t targetR) const {
-        if (targetEntityId >= 0) {
-            for (int i = SLOT_OWN_CITY_START; i < SLOT_OVF_OWN; ++i) {
-                if (alive_mask[i] != 0u && snapshot.entity_id[i] == targetEntityId) {
-                    return i;
-                }
-            }
-        }
-        if (IsValidAxial(targetQ, targetR)) {
-            for (int i = SLOT_OWN_CITY_START; i < SLOT_OVF_OWN; ++i) {
-                if (alive_mask[i] != 0u &&
-                    snapshot.hex_qr[i][0] == targetQ &&
-                    snapshot.hex_qr[i][1] == targetR) {
-                    return i;
-                }
+    enum PointerNamespace {
+        PTR_NONE          = 0,
+        PTR_OWN_CITY      = 1,
+        PTR_OWN_UNIT      = 2,
+        PTR_PLAYER        = 3,
+        PTR_SPATIAL_COORD = 4
+    };
+
+    int ResolvePointerSlotByCoord(int16_t targetQ, int16_t targetR) const {
+        if (!IsValidAxial(targetQ, targetR)) return -1;
+        for (int i = SLOT_OWN_CITY_START; i < SLOT_OVF_OWN; ++i) {
+            if (alive_mask[i] != 0u &&
+                snapshot.hex_qr[i][0] == targetQ &&
+                snapshot.hex_qr[i][1] == targetR) {
+                return i;
             }
         }
         return -1;
+    }
+
+    int ResolvePointerSlotTyped(PointerNamespace ns,
+                                int32_t targetEntityId,
+                                int16_t targetQ,
+                                int16_t targetR) const {
+        if (ns == PTR_NONE) return -1;
+        if (ns == PTR_OWN_CITY && targetEntityId >= 0) {
+            for (int i = SLOT_OWN_CITY_START; i < SLOT_OWN_CITY_START + COUNT_OWN_CITY; ++i) {
+                if (alive_mask[i] != 0u && snapshot.entity_id[i] == targetEntityId) return i;
+            }
+            return ResolvePointerSlotByCoord(targetQ, targetR);
+        }
+        if (ns == PTR_OWN_UNIT && targetEntityId >= 0) {
+            for (int i = SLOT_OWN_UNIT_START; i < SLOT_OWN_UNIT_START + COUNT_OWN_UNIT; ++i) {
+                if (alive_mask[i] != 0u && snapshot.entity_id[i] == targetEntityId) return i;
+            }
+            return ResolvePointerSlotByCoord(targetQ, targetR);
+        }
+        if (ns == PTR_PLAYER && targetEntityId >= 0) {
+            for (int i = SLOT_OPP_START; i < SLOT_OPP_START + COUNT_OPP; ++i) {
+                if (alive_mask[i] != 0u && snapshot.entity_id[i] == targetEntityId) return i;
+            }
+            for (int i = SLOT_CS_START; i < SLOT_CS_START + COUNT_CS; ++i) {
+                if (alive_mask[i] != 0u && snapshot.entity_id[i] == targetEntityId) return i;
+            }
+            return -1;
+        }
+        if (ns == PTR_SPATIAL_COORD) {
+            return ResolvePointerSlotByCoord(targetQ, targetR);
+        }
+        return -1;
+    }
+
+    int ResolvePointerSlot(int32_t targetEntityId, int16_t targetQ, int16_t targetR) const {
+        return ResolvePointerSlotByCoord(targetQ, targetR);
     }
 };
 
@@ -2556,10 +2592,124 @@ private:
 // CivFC::NeuralScorerFn Adapter & CIV5_FC_WEIGHTS Auto-Registration
 // ============================================================================
 
+// Tier-0 Fix #1: Action-type-aware canonical verb mapping into [0..63] without breaking CVFC format.
+// Preserves SUB_RESEARCH (0..1), SUB_CITY_PRODUCTION (4..7), SUB_CITY_COMBAT (16..19), SUB_RELIGION (28..31)
+// while giving distinct verbs to Combat (8 verbs via 44..47 + spare 60..63), Diplomacy, GP, Policy, Trade, Citizens!
 inline uint8_t InferCanonicalVerb(CivFC::Subsystem sub, const CivFC::Candidate& cand) {
-    const int base   = (static_cast<int>(sub) % NUM_SUBSYSTEMS) * 4;
-    const int offset = (cand.sub_id >= 0) ? (cand.sub_id % 4) : 0;
-    return static_cast<uint8_t>((base + offset) % NUM_VERBS);
+    switch (sub) {
+    case CivFC::SUB_RESEARCH:
+        return static_cast<uint8_t>((cand.sub_id == 1) ? 1 : 0);
+    case CivFC::SUB_CITY_PRODUCTION:
+        return static_cast<uint8_t>(4 + ((cand.sub_id >= 0) ? (cand.sub_id % 4) : 0));
+    case CivFC::SUB_CITY_CITIZENS:
+        return static_cast<uint8_t>(8 + (((cand.id + 1) & 3)));
+    case CivFC::SUB_CITY_PURCHASE: {
+        if (cand.id < 0) return 12; // HOLD
+        const int kind = (cand.sub_id == 99) ? 3 : ((cand.sub_id >= 0) ? ((cand.sub_id & 3) % 3 + 1) : 1);
+        return static_cast<uint8_t>(12 + (kind & 3));
+    }
+    case CivFC::SUB_CITY_COMBAT:
+        return static_cast<uint8_t>(16 + ((cand.sub_id >= 0) ? (cand.sub_id % 4) : 0));
+    case CivFC::SUB_CITY_CONQUEST:
+        return static_cast<uint8_t>(20 + ((cand.id >= 0) ? (cand.id % 4) : 0));
+    case CivFC::SUB_POLICY_CIVICS:
+        if (cand.sub_id == 0) return 24; // Branch opener
+        return static_cast<uint8_t>((cand.feat[7] > 0.5f) ? 26 : 25); // Ideology/Tenet vs Regular Policy
+    case CivFC::SUB_RELIGION:
+        return static_cast<uint8_t>(28 + ((cand.sub_id >= 0) ? (cand.sub_id % 4) : 0));
+    case CivFC::SUB_TRADE_ROUTE:
+        if (cand.sub_id < 0) return 35; // TR_RELOCATE
+        return static_cast<uint8_t>(32 + (cand.sub_id % 3));
+    case CivFC::SUB_SETTLER_WORKER:
+        return static_cast<uint8_t>(36 + ((cand.id >= 0) ? (cand.id % 4) : 0));
+    case CivFC::SUB_MILITARY_OP:
+        return static_cast<uint8_t>(40 + ((cand.id >= 0) ? (cand.id % 4) : 0));
+    case CivFC::SUB_UNIT_ORDER:
+        switch (cand.id) {
+        case 0:  return 44; // ACT_RANGE_ATTACK
+        case 1:
+        case 2:  return 45; // ACT_AIR_STRIKE / ACT_AIR_SWEEP
+        case 3:  return 46; // ACT_MELEE_ATTACK
+        case 4:
+        case 5:  return 47; // ACT_PILLAGE / ACT_PLUNDER_TR
+        case 6:  return 60; // ACT_MOVE
+        case 9:  return 61; // ACT_HEAL
+        case 10: return 62; // ACT_FORTIFY
+        default: return 63; // ACT_SKIP / ACT_DEFER / ACT_AIR_REBASE / ACT_AIR_PATROL
+        }
+    case CivFC::SUB_DIPLOMACY_PROACTIVE:
+        return static_cast<uint8_t>(48 + ((cand.id >= 0) ? (cand.id % 4) : 0));
+    case CivFC::SUB_ESPIONAGE_CONGRESS:
+        return static_cast<uint8_t>(52 + ((cand.id >= 0) ? (cand.id % 4) : 0));
+    case CivFC::SUB_GREAT_PEOPLE:
+        return static_cast<uint8_t>(56 + ((cand.id >= 0) ? (cand.id % 4) : 0));
+    default:
+        return static_cast<uint8_t>((static_cast<int>(sub) * 4) % NUM_VERBS);
+    }
+}
+
+// Tier-0 Fix #2 & #3: Typed actor/candidate pointer namespaces + strict spatial-coord gating.
+inline WorldEncodeCache::PointerNamespace ActorPointerNamespace(CivFC::Subsystem sub) {
+    switch (sub) {
+    case CivFC::SUB_CITY_PRODUCTION:
+    case CivFC::SUB_CITY_CITIZENS:
+    case CivFC::SUB_CITY_COMBAT:
+        return WorldEncodeCache::PTR_OWN_CITY;
+    case CivFC::SUB_TRADE_ROUTE:
+    case CivFC::SUB_SETTLER_WORKER:
+    case CivFC::SUB_UNIT_ORDER:
+    case CivFC::SUB_GREAT_PEOPLE:
+        return WorldEncodeCache::PTR_OWN_UNIT;
+    default:
+        return WorldEncodeCache::PTR_NONE;
+    }
+}
+
+inline bool IsSpatialCandidate(CivFC::Subsystem sub, const CivFC::Candidate& c) {
+    if (c.x < 0 || c.y < 0) return false;
+    switch (sub) {
+    case CivFC::SUB_CITY_PRODUCTION:
+    case CivFC::SUB_CITY_CITIZENS:
+    case CivFC::SUB_CITY_PURCHASE:
+    case CivFC::SUB_CITY_COMBAT:
+    case CivFC::SUB_CITY_CONQUEST:
+    case CivFC::SUB_TRADE_ROUTE:
+    case CivFC::SUB_SETTLER_WORKER:
+    case CivFC::SUB_MILITARY_OP:
+    case CivFC::SUB_UNIT_ORDER:
+    case CivFC::SUB_GREAT_PEOPLE:
+        return true;
+    default:
+        // RESEARCH, POLICY_CIVICS, RELIGION, DIPLOMACY_PROACTIVE, ESPIONAGE_CONGRESS
+        // NEVER carry map hex coords in (c.x, c.y)!
+        return false;
+    }
+}
+
+inline int ResolveCandidatePointerTyped(const WorldEncodeCache& cache,
+                                        CivFC::Subsystem sub,
+                                        const CivFC::Candidate& c,
+                                        int16_t cq,
+                                        int16_t cr) {
+    switch (sub) {
+    case CivFC::SUB_DIPLOMACY_PROACTIVE:
+        return (c.sub_id >= 0 && c.sub_id < MAX_CIV_PLAYERS)
+            ? cache.ResolvePointerSlotTyped(WorldEncodeCache::PTR_PLAYER, c.sub_id, NON_SPATIAL_COORD, NON_SPATIAL_COORD)
+            : -1;
+    case CivFC::SUB_CITY_COMBAT:
+    case CivFC::SUB_CITY_CONQUEST:
+    case CivFC::SUB_TRADE_ROUTE:
+    case CivFC::SUB_SETTLER_WORKER:
+    case CivFC::SUB_MILITARY_OP:
+    case CivFC::SUB_UNIT_ORDER:
+    case CivFC::SUB_GREAT_PEOPLE:
+        return IsSpatialCandidate(sub, c)
+            ? cache.ResolvePointerSlotTyped(WorldEncodeCache::PTR_SPATIAL_COORD, -1, cq, cr)
+            : -1;
+    default:
+        // TechTypes, UnitTypes, BuildingTypes, FocusTypes, PolicyTypes, BeliefTypes NEVER collide with Opponent/CS pids!
+        return -1;
+    }
 }
 
 class FullControlNetRuntime {
@@ -2675,52 +2825,7 @@ public:
         while (offset < num_cands) {
             const int chunk = (num_cands - offset > MAX_CANDS) ? MAX_CANDS : (num_cands - offset);
             ActionInputs act;
-            act.sub_id    = static_cast<int>(ctx.sub);
-            act.num_cands = chunk;
-
-            int actorSlot = -1;
-            if (ctx.actor_id >= 0) {
-                actorSlot = cache.ResolvePointerSlot(ctx.actor_id, NON_SPATIAL_COORD, NON_SPATIAL_COORD);
-            }
-            if (actorSlot >= 0) {
-                act.act_qr[0] = cache.snapshot.hex_qr[actorSlot][0];
-                act.act_qr[1] = cache.snapshot.hex_qr[actorSlot][1];
-                for (int i = 0; i < 12; ++i) act.act_feat[i] = cache.snapshot.feat[actorSlot][i];
-            } else {
-                act.act_feat[0] = ctx.empire_feat[CivFC::EF_TURN_NORM];
-                act.act_feat[1] = ctx.empire_feat[CivFC::EF_ERA_NORM];
-                act.act_feat[2] = ctx.empire_feat[CivFC::EF_GOLD_LOG];
-                act.act_feat[3] = ctx.empire_feat[CivFC::EF_GPT_NORM];
-                act.act_feat[4] = ctx.empire_feat[CivFC::EF_FAITH_LOG];
-                act.act_feat[5] = ctx.empire_feat[CivFC::EF_HAPPINESS_NORM];
-                act.act_feat[6] = ctx.empire_feat[CivFC::EF_AT_WAR_COUNT];
-                act.act_feat[7] = ctx.empire_feat[CivFC::EF_IS_UNHAPPY];
-            }
-            act.act_feat[12] = ctx.empire_feat[CivFC::EF_GOLD_LOG] - cache.snapshot.feat[SLOT_EMP][CivFC::EF_GOLD_LOG];
-            act.act_feat[13] = ctx.empire_feat[CivFC::EF_FAITH_LOG] - cache.snapshot.feat[SLOT_EMP][CivFC::EF_FAITH_LOG];
-            act.act_feat[14] = ctx.empire_feat[CivFC::EF_HAPPINESS_NORM] - cache.snapshot.feat[SLOT_EMP][CivFC::EF_HAPPINESS_NORM];
-            act.act_feat[15] = static_cast<float>(ctx.sub) / static_cast<float>(NUM_SUBSYSTEMS);
-
-            for (int k = 0; k < chunk; ++k) {
-                const CivFC::Candidate& c = cands[offset + k];
-                for (int f = 0; f < D_CAND; ++f) {
-                    act.cand_feat[k][f] = CivFC::detail::SanitizeFloat(c.feat[f]);
-                }
-                act.cand_verb[k] = InferCanonicalVerb(ctx.sub, c);
-                int16_t cq = NON_SPATIAL_COORD, cr = NON_SPATIAL_COORD;
-                OffsetToAxial(c.x, c.y, cq, cr);
-                if (IsValidAxial(act.act_qr[0], act.act_qr[1]) && IsValidAxial(cq, cr)) {
-                    int dq = 0, dr = 0, ds = 0;
-                    ComputeHexDelta(act.act_qr[0], act.act_qr[1], cq, cr, mapW, wrapX, dq, dr, ds);
-                    act.cand_rel_qr[k][0] = static_cast<int16_t>(dq);
-                    act.cand_rel_qr[k][1] = static_cast<int16_t>(dr);
-                } else {
-                    act.cand_rel_qr[k][0] = NON_SPATIAL_REL_VAL;
-                    act.cand_rel_qr[k][1] = NON_SPATIAL_REL_VAL;
-                }
-                act.cand_ptr[k]   = static_cast<int8_t>(cache.ResolvePointerSlot(c.id, cq, cr));
-                act.legal_mask[k] = 1u;
-            }
+            BuildActionInputsForCache(cache, ctx, cands + offset, chunk, act);
 
             if (!self->m_model.ScoreActions(cache, act, out_logits + offset)) {
                 return false;
@@ -2731,7 +2836,7 @@ public:
         return true;
     }
 
-    // Build exact ActionInputs matching ScoreForFullControl & record into FCT1Recorder.
+    // Single source of truth for ActionInputs (used by BOTH ScoreForFullControl & FCT1Recorder -> 100% parity!).
     static void BuildActionInputsForCache(const WorldEncodeCache& cache,
                                           const CivFC::DecisionContext& ctx,
                                           const CivFC::Candidate* cands,
@@ -2745,14 +2850,17 @@ public:
         act.num_cands = chunk;
 
         int actorSlot = -1;
-        if (ctx.actor_id >= 0) {
-            actorSlot = cache.ResolvePointerSlot(ctx.actor_id, NON_SPATIAL_COORD, NON_SPATIAL_COORD);
+        const WorldEncodeCache::PointerNamespace actNs = ActorPointerNamespace(ctx.sub);
+        if (actNs != WorldEncodeCache::PTR_NONE && ctx.actor_id >= 0) {
+            actorSlot = cache.ResolvePointerSlotTyped(actNs, ctx.actor_id, NON_SPATIAL_COORD, NON_SPATIAL_COORD);
         }
         if (actorSlot >= 0) {
             act.act_qr[0] = cache.snapshot.hex_qr[actorSlot][0];
             act.act_qr[1] = cache.snapshot.hex_qr[actorSlot][1];
             for (int i = 0; i < 12; ++i) act.act_feat[i] = cache.snapshot.feat[actorSlot][i];
         } else {
+            act.act_qr[0] = NON_SPATIAL_COORD;
+            act.act_qr[1] = NON_SPATIAL_COORD;
             act.act_feat[0] = ctx.empire_feat[CivFC::EF_TURN_NORM];
             act.act_feat[1] = ctx.empire_feat[CivFC::EF_ERA_NORM];
             act.act_feat[2] = ctx.empire_feat[CivFC::EF_GOLD_LOG];
@@ -2774,7 +2882,9 @@ public:
             }
             act.cand_verb[k] = InferCanonicalVerb(ctx.sub, c);
             int16_t cq = NON_SPATIAL_COORD, cr = NON_SPATIAL_COORD;
-            OffsetToAxial(c.x, c.y, cq, cr);
+            if (IsSpatialCandidate(ctx.sub, c)) {
+                OffsetToAxial(c.x, c.y, cq, cr);
+            }
             if (IsValidAxial(act.act_qr[0], act.act_qr[1]) && IsValidAxial(cq, cr)) {
                 int dq = 0, dr = 0, ds = 0;
                 ComputeHexDelta(act.act_qr[0], act.act_qr[1], cq, cr, mapW, wrapX, dq, dr, ds);
@@ -2784,7 +2894,7 @@ public:
                 act.cand_rel_qr[k][0] = NON_SPATIAL_REL_VAL;
                 act.cand_rel_qr[k][1] = NON_SPATIAL_REL_VAL;
             }
-            act.cand_ptr[k]   = static_cast<int8_t>(cache.ResolvePointerSlot(c.id, cq, cr));
+            act.cand_ptr[k]   = static_cast<int8_t>(ResolveCandidatePointerTyped(cache, ctx.sub, c, cq, cr));
             act.legal_mask[k] = 1u;
         }
     }

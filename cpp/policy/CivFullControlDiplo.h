@@ -1004,24 +1004,29 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
             (iTurn - cd.last_trade_prop_turn[iSeat][iOther] >= FC_DIPLO_TRADE_PROP_COOLDOWN_TURNS)) {
             luxProp = diplo_detail::FindSurplusLuxuryTrade(kPlayer, kOther);
             if (luxProp.valid) {
-                const bool bIsSwap = (luxProp.their_lux != NO_RESOURCE);
+                const bool bIsBuy  = (luxProp.our_lux == NO_RESOURCE && luxProp.their_lux != NO_RESOURCE);
+                const bool bIsSwap = (luxProp.our_lux != NO_RESOURCE && luxProp.their_lux != NO_RESOURCE);
                 const float fHapNeed = (iMyHap < 4) ? 0.60f : 0.25f;
                 const float fVal = bIsSwap ? (0.85f + fHapNeed)
-                                           : (0.55f + 0.05f * static_cast<float>(luxProp.their_gpt) +
-                                              0.002f * static_cast<float>(luxProp.their_gold));
+                                           : (bIsBuy ? (0.45f + fHapNeed)
+                                                     : (0.55f + 0.05f * static_cast<float>(luxProp.their_gpt) +
+                                                        0.002f * static_cast<float>(luxProp.their_gold)));
+                const float fCost = bIsBuy
+                    ? diplo_detail::ClampF(static_cast<float>(luxProp.our_gpt) / 15.0f, 0.15f, 1.5f)
+                    : 0.05f;
                 Candidate cLux = MakeCandidate(
                     DIPLO_PROPOSE_LUXURY_SWAP,
                     iOther,
                     static_cast<int>(luxProp.our_lux),
                     static_cast<int>(luxProp.their_lux),
-                    bIsSwap ? "diplo_lux_swap" : "diplo_lux_sell",
-                    bIsSwap ? 0.90f : 0.65f);
+                    bIsSwap ? "diplo_lux_swap" : (bIsBuy ? "diplo_lux_buy" : "diplo_lux_sell"),
+                    bIsSwap ? 0.90f : (bIsBuy ? 0.20f : 0.65f));
                 cLux.feat[0] = fVal;
-                cLux.feat[1] = 0.05f;
-                cLux.feat[2] = bIsSwap ? fHapNeed : 0.20f;
-                cLux.feat[3] = 1.0f;
-                cLux.feat[4] = bIsSwap ? 0.70f : 0.40f;
-                cLux.feat[5] = 0.0f;
+                cLux.feat[1] = fCost;
+                cLux.feat[2] = (bIsSwap || bIsBuy) ? fHapNeed : 0.20f;
+                cLux.feat[3] = bIsBuy ? 0.70f : 1.0f;
+                cLux.feat[4] = bIsSwap ? 0.70f : (bIsBuy ? 0.35f : 0.40f);
+                cLux.feat[5] = bIsBuy ? fCost : 0.0f;
                 fillSharedRivalFeats(cLux);
                 cands.push_back(cLux);
             }
@@ -1520,7 +1525,9 @@ inline int RunCityStateDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
         const bool bCanPledge = !bProtected && pMinorAI->CanMajorStartProtection(eMyPlayer);
 
         // Determine whether gold gifting is meaningful (strictly human-visible influence vs ally threshold)
-        const bool bAllySlipping = bIsAlly && (iInfluence < iAllyThresh + (bBlocksWLThreat ? 20 : 12));
+        // Allow defending allies well past 72 influence (up to +35 under UN WL pressure, +25 normally)
+        // so rivals at 85+ influence cannot steal key CS allies uncontested!
+        const bool bAllySlipping = bIsAlly && (iInfluence < iAllyThresh + (bBlocksWLThreat ? 40 : 25));
         const bool bAllowGift =
             !pMinorAI->IsNoAlly() &&
             (!bIsAlly || bAllySlipping);
