@@ -534,8 +534,9 @@ def run_production_learner(args: argparse.Namespace) -> int:
         os.replace(tmp_path, out_path)
         sha = hashlib.sha256(out_path.read_bytes()).hexdigest()
         with state_lock:
+            new_pver = 0 if upd == 0 else (shared_state["policy_version"] + 1)
             shared_state["policy_id"] = pid
-            shared_state["policy_version"] = upd
+            shared_state["policy_version"] = new_pver
             shared_state["policy_sha256"] = sha
         # Prune older policy files (keep latest 12)
         try:
@@ -609,8 +610,8 @@ def run_production_learner(args: argparse.Namespace) -> int:
                 )
         return specs
 
-    raw_queue: queue.Queue[bytes] = queue.Queue(maxsize=256)
-    decoded_queue: queue.Queue[Tuple[Dict[str, Any], Dict[str, Any]]] = queue.Queue(maxsize=512)
+    raw_queue: queue.Queue[bytes] = queue.Queue(maxsize=1024)
+    decoded_queue: queue.Queue[Tuple[Dict[str, Any], Dict[str, Any]]] = queue.Queue(maxsize=1024)
     stop_event = threading.Event()
 
     # Background parallel FCT1 decoder pool (keeps GPU 100% fed!)
@@ -626,7 +627,8 @@ def run_production_learner(args: argparse.Namespace) -> int:
                 with state_lock:
                     cur_ver = shared_state["policy_version"]
                 ep_ver = int(meta.get("policy_version", 0))
-                lag = max(0, cur_ver - ep_ver)
+                # While actor is frozen (Stage A critic warmup), policy weights are identical -> lag=0!
+                lag = 0 if learner.actor_frozen else max(0, cur_ver - ep_ver)
 
                 # Write to /dev/shm tempfile briefly or pass directly via BytesIO?
                 # cpp_fct1_to_rl_trajectory takes a path; /dev/shm write+read is <0.3ms!
@@ -890,7 +892,8 @@ def run_production_learner(args: argparse.Namespace) -> int:
                     rung_wr = (sum(rr1) / len(rr1)) if rr1 else 0.0
 
                 metrics = learner.step_update(batch, rung_wr=rung_wr)
-                publish_cvfc(learner.upd)
+                if not learner.actor_frozen:
+                    publish_cvfc(learner.upd)
 
                 # Automatic Difficulty Ladder Progression (Prince -> King -> Emperor -> Immortal -> 100% Deity!)
                 with state_lock:
