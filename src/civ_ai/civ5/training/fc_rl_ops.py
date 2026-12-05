@@ -74,7 +74,7 @@ MACRO_ADV_DOMAIN_IDS: Tuple[int, ...] = tuple(DOMAIN_TO_ID[d] for d in MACRO_ADV
 # Hard <= 35% combined loss-weight ceiling pair (Section 2.3)
 MICRO_CAP_DOMAIN_NAMES: Tuple[str, ...] = ("UNIT_ORDER", "SETTLER_WORKER")
 MICRO_CAP_DOMAIN_IDS: Tuple[int, ...] = tuple(DOMAIN_TO_ID[d] for d in MICRO_CAP_DOMAIN_NAMES)
-MICRO_LOSS_WEIGHT_CAP: float = 0.35
+MICRO_LOSS_WEIGHT_CAP: float = 0.30
 
 # Domains with 5x weaker BC KL anchor (0.005 vs 0.025, Section 3.1)
 WEAK_BC_KL_DOMAIN_NAMES: Tuple[str, ...] = ("CITY_PRODUCTION", "DIPLOMACY_PROACTIVE")
@@ -113,15 +113,15 @@ HIGH_LEVERAGE_SETTLER_WORKER_TAGS: frozenset[str] = frozenset(
     }
 )
 
-# Default RL hyperparameters from Council 2 Blueprint
-GAMMA_WIN_TURN: float = 0.997
-GAMMA_SHAPE_TURN: float = 0.990
-LAMBDA_TURN: float = 0.95
+# Default RL hyperparameters (long-horizon Civ 5 credit assignment)
+GAMMA_WIN_TURN: float = 0.9985
+GAMMA_SHAPE_TURN: float = 0.985
+LAMBDA_TURN: float = 0.992
 VTRACE_BAR_C: float = 1.0
 VTRACE_BAR_RHO: float = 1.0
 VTRACE_LOG_RATIO_CLIP: float = 0.5
 MAX_POLICY_LAG: int = 2
-SHAPING_CUMULATIVE_CAP: float = 0.50
+SHAPING_CUMULATIVE_CAP: float = 1.00
 DELTA_LOCAL_CLIP: float = 0.15
 HL_GAUSS_NUM_BINS: int = 51
 HL_GAUSS_RANGE: Tuple[float, float] = (-1.5, 1.5)
@@ -951,6 +951,19 @@ def compute_domain_loss_weights(
     """
     counts = _to_tensor(domain_counts, dtype=torch.float32).reshape(NUM_FC_DOMAINS).clamp(min=0.0)
     raw = torch.sqrt(counts)
+    # Strategic macro priority multipliers so CITY_PRODUCTION (~22%), RESEARCH (~10%),
+    # POLICY_RELIGION (~5%) & CITY_COMBAT lead learning instead of getting drowned by
+    # high-frequency CITY_MGMT / DIPLOMACY_PROACTIVE no-op ticks.
+    prio = torch.ones(NUM_FC_DOMAINS, dtype=torch.float32, device=counts.device)
+    prio[DOMAIN_TO_ID["CITY_PRODUCTION"]] = 3.8
+    prio[DOMAIN_TO_ID["RESEARCH"]] = 3.0
+    prio[DOMAIN_TO_ID["POLICY_RELIGION"]] = 2.4
+    prio[DOMAIN_TO_ID["CITY_COMBAT"]] = 1.8
+    prio[DOMAIN_TO_ID["DIPLOMACY_PROACTIVE"]] = 0.35
+    prio[DOMAIN_TO_ID["CITY_MGMT"]] = 0.55
+    prio[DOMAIN_TO_ID["TRADE_ROUTE"]] = 0.55
+    prio[DOMAIN_TO_ID["MILITARY_OP"]] = 0.55
+    raw = raw * prio
     total = raw.sum()
     if float(total.item()) <= 0.0:
         return torch.zeros(NUM_FC_DOMAINS, dtype=torch.float32, device=counts.device)

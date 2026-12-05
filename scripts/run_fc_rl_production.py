@@ -502,7 +502,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
         lr_actor=args.lr_actor,
         lr_critic=args.lr_critic,
         ema_start_upd=1 if args.phase == "P4" else 75,
-        kl_ema_coef=0.030 if args.phase == "P4" else 0.010,
+        kl_ema_coef=0.010,
         work_dir=str(work_dir),
         torch_compile=False,
     )
@@ -596,11 +596,11 @@ def run_production_learner(args: argparse.Namespace) -> int:
                     else:
                         opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_DEITY", 100, "deity_100"
                 elif args.phase == "P4" and args.curriculum == "progressive":
-                    # Auto-promoting Progressive Ladder: 30% 6-seat self-play, 10% Fair Prince retention,
-                    # 60% current ladder rung (starts at rung_idx -> climbs Prince -> King -> Emperor -> Immortal -> 100% Deity!)
-                    if slot < 6:
+                    # Auto-promoting Progressive Ladder: 15% 6-seat self-play (~45% of trajs),
+                    # 10% Fair Prince retention, 75% current ladder rung (~55% of trajs directly vs boss!)
+                    if slot < 3:
                         opp_kind, fc_mask, h, pct, rlabel = "self_play", 63, "HANDICAP_PRINCE", 100, "self_play_6seat"
-                    elif slot < 8:
+                    elif slot < 5:
                         opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_PRINCE", 100, "fair_prince"
                     else:
                         opp_kind, fc_mask, h, pct, rlabel = "cp", 1, opp_h, opp_pct, rung_name
