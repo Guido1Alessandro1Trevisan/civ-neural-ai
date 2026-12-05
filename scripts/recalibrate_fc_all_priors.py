@@ -296,10 +296,11 @@ def main() -> int:
     model_cpu = model.cpu()
     export_cvfc_binary(model_cpu, Path(args.out_cvfc))
     if args.out_pt:
+        arch_name = "pure_civformer" if type(model_cpu).__name__ == "PureCivFormer" else "deepsets"
         torch.save({
-            "arch": "pure_civformer" if model_cpu.arch_type == 1 else "deepsets",
+            "arch": arch_name,
             "arch_kwargs": {
-                "arch": "pure_civformer" if model_cpu.arch_type == 1 else "deepsets",
+                "arch": arch_name,
                 "d_model": int(model_cpu.d_model),
                 "n_heads": int(model_cpu.n_heads),
                 "world_layers": int(model_cpu.world_layers),
