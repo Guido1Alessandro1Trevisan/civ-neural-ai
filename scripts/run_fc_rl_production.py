@@ -610,14 +610,17 @@ def run_production_learner(args: argparse.Namespace) -> int:
                 )
         return specs
 
-    raw_queue: queue.Queue[bytes] = queue.Queue(maxsize=1024)
-    decoded_queue: queue.Queue[Tuple[Dict[str, Any], Dict[str, Any]]] = queue.Queue(maxsize=1024)
+    raw_queue: queue.Queue[bytes] = queue.Queue(maxsize=128)
+    decoded_queue: queue.Queue[Tuple[Dict[str, Any], Dict[str, Any]]] = queue.Queue(maxsize=64)
     stop_event = threading.Event()
 
-    # Background parallel FCT1 decoder pool (keeps GPU 100% fed!)
+    # Background FCT1 decoder pool (yields when decoded_queue is healthy -> zero GIL starvation of GPU!)
     def _decode_worker() -> None:
         rng = np.random.default_rng(int(time.time() * 1000) % (2**31))
         while not stop_event.is_set():
+            if decoded_queue.qsize() >= 48:
+                time.sleep(0.15)
+                continue
             try:
                 raw = raw_queue.get(timeout=0.5)
             except queue.Empty:
