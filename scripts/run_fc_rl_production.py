@@ -502,7 +502,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
         lr_actor=args.lr_actor,
         lr_critic=args.lr_critic,
         ema_start_upd=1 if args.phase == "P4" else 75,
-        kl_ema_coef=0.015 if args.phase == "P4" else 0.010,
+        kl_ema_coef=0.030 if args.phase == "P4" else 0.010,
         work_dir=str(work_dir),
         torch_compile=False,
     )
@@ -654,8 +654,8 @@ def run_production_learner(args: argparse.Namespace) -> int:
                 )
         return specs
 
-    raw_queue: queue.Queue[bytes] = queue.Queue(maxsize=128)
-    decoded_queue: queue.Queue[Tuple[Dict[str, Any], Dict[str, Any]]] = queue.Queue(maxsize=64)
+    raw_queue: queue.Queue[bytes] = queue.Queue(maxsize=24)
+    decoded_queue: queue.Queue[Tuple[Dict[str, Any], Dict[str, Any]]] = queue.Queue(maxsize=16)
     stop_event = threading.Event()
 
     # Background FCT1 decoder pool (yields when decoded_queue is healthy -> zero GIL starvation of GPU!)
@@ -735,7 +735,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
                 with state_lock:
                     shared_state["episodes_decoded"] += 1
                     cur_rung_name = DIFFICULTY_LADDER[min(shared_state["rung_idx"], len(DIFFICULTY_LADDER) - 1)][0]
-                    if rname == cur_rung_name:
+                    if rname == cur_rung_name or (args.curriculum == "deity_direct" and rname == "king_100"):
                         shared_state["rung_wins"].append(won_i)
                         shared_state["rung_rank1"].append(rk1_i)
                         shared_state["rung_t100_cities"].append(t100_c)
@@ -850,6 +850,12 @@ def run_production_learner(args: argparse.Namespace) -> int:
                     return
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length) if length > 0 else b""
+            # Drop-oldest freshness ring: always prefer the freshest on-policy episode!
+            while raw_queue.full():
+                try:
+                    raw_queue.get_nowait()
+                except queue.Empty:
+                    break
             try:
                 raw_queue.put_nowait(body)
                 with state_lock:

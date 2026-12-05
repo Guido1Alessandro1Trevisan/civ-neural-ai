@@ -1153,7 +1153,7 @@ class FullControlRLLearner:
                     if self.actor_frozen:
                         # One full turn-boundary critic pass per epoch during warmup
                         break
-                    if float(mb_metrics.get("approx_kl", 0.0)) > 0.04:
+                    if float(mb_metrics.get("approx_kl", 0.0)) > 0.022:
                         kl_early_stopped = True
                         break
 
