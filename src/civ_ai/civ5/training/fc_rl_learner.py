@@ -912,25 +912,43 @@ class FullControlRLLearner:
             else contextlib.nullcontext()
         )
 
-        # 1. Pre-update value predictions + anchor log-probs (no grad, once per update!)
+        # 1. Pre-update value predictions + anchor log-probs (chunked no_grad -> O(1) VRAM at any batch size!)
+        _chunk = 2048
         with torch.no_grad(), amp_ctx:
-            pre_out = self.adapter.forward_batch(data, compute_actor=True, compute_value=True)
-            v_win_pred_all = pre_out["v_win"].float()
-            v_shp_pred_all = pre_out["v_shape"].float()
-            pre_lp, _, _, _ = masked_categorical_stats(pre_out["logits"], data.get("cand_mask"))
-            cur_chosen_lp = pre_lp.gather(1, data["action_idx"].long().unsqueeze(1)).squeeze(1)
+            v_win_parts: List[torch.Tensor] = []
+            v_shp_parts: List[torch.Tensor] = []
+            cur_lp_parts: List[torch.Tensor] = []
+            bc_lp_parts: List[torch.Tensor] = []
+            ema_lp_parts: List[torch.Tensor] = []
 
-            bc_lp_all: Optional[torch.Tensor] = None
-            if not self.actor_frozen and self.anchors.bc_anchor is not None and 25 <= self.upd < 110:
-                bc_adapter = FullControlModelAdapter(self.anchors.bc_anchor.to(self.device))
-                bc_out = bc_adapter.forward_batch(data, compute_actor=True, compute_value=False)
-                bc_lp_all, _, _, _ = masked_categorical_stats(bc_out["logits"], data.get("cand_mask"))
+            need_bc = (not self.actor_frozen) and (self.anchors.bc_anchor is not None) and (self.upd < 110)
+            need_ema = (not self.actor_frozen) and (self.upd >= self.cfg.ema_start_upd)
+            bc_adapter = FullControlModelAdapter(self.anchors.bc_anchor.to(self.device)) if need_bc else None
+            ema_adapter = FullControlModelAdapter(self.anchors.ema_anchor.to(self.device)) if need_ema else None
 
-            ema_lp_all: Optional[torch.Tensor] = None
-            if not self.actor_frozen and self.upd >= self.cfg.ema_start_upd:
-                ema_adapter = FullControlModelAdapter(self.anchors.ema_anchor.to(self.device))
-                ema_out = ema_adapter.forward_batch(data, compute_actor=True, compute_value=False)
-                ema_lp_all, _, _, _ = masked_categorical_stats(ema_out["logits"], data.get("cand_mask"))
+            for _s in range(0, n_steps, _chunk):
+                _e = min(n_steps, _s + _chunk)
+                _idx = torch.arange(_s, _e, device=self.device, dtype=torch.long)
+                _sub = self._slice_batch(data, _idx)
+                pre_out = self.adapter.forward_batch(_sub, compute_actor=True, compute_value=True)
+                v_win_parts.append(pre_out["v_win"].float())
+                v_shp_parts.append(pre_out["v_shape"].float())
+                pre_lp, _, _, _ = masked_categorical_stats(pre_out["logits"], _sub.get("cand_mask"))
+                cur_lp_parts.append(pre_lp.gather(1, _sub["action_idx"].long().unsqueeze(1)).squeeze(1))
+                if bc_adapter is not None:
+                    bc_out = bc_adapter.forward_batch(_sub, compute_actor=True, compute_value=False)
+                    b_lp, _, _, _ = masked_categorical_stats(bc_out["logits"], _sub.get("cand_mask"))
+                    bc_lp_parts.append(b_lp)
+                if ema_adapter is not None:
+                    ema_out = ema_adapter.forward_batch(_sub, compute_actor=True, compute_value=False)
+                    e_lp, _, _, _ = masked_categorical_stats(ema_out["logits"], _sub.get("cand_mask"))
+                    ema_lp_parts.append(e_lp)
+
+            v_win_pred_all = torch.cat(v_win_parts, dim=0)
+            v_shp_pred_all = torch.cat(v_shp_parts, dim=0)
+            cur_chosen_lp = torch.cat(cur_lp_parts, dim=0)
+            bc_lp_all: Optional[torch.Tensor] = torch.cat(bc_lp_parts, dim=0) if bc_lp_parts else None
+            ema_lp_all: Optional[torch.Tensor] = torch.cat(ema_lp_parts, dim=0) if ema_lp_parts else None
 
         # 2. Elapsed-Turn V-Trace GAE + Turn-Boundary Targets + Strict max_policy_lag Drop
         gae = compute_elapsed_turn_vtrace_gae(
@@ -1006,44 +1024,48 @@ class FullControlRLLearner:
             for _epoch in range(max(1, int(self.cfg.ppo_epochs))):
                 for mb_i in range(n_mb_per_epoch):
                     if self.actor_frozen:
-                        # Critic-only warmup: iterate directly over turn-boundary states!
-                        t_batch = self._slice_batch(data, turn_idx)
-                        if self.critic_optimizer is not None:
-                            self.critic_optimizer.zero_grad(set_to_none=True)
-                        if self.actor_optimizer is not None:
-                            self.actor_optimizer.zero_grad(set_to_none=True)
+                        # Critic-only warmup: iterate over turn-boundary states in O(1)-VRAM minibatches!
+                        n_turns = int(turn_idx.numel())
+                        t_mb = min(2048, max(1, n_turns))
+                        for _ts in range(0, n_turns, t_mb):
+                            _te = min(n_turns, _ts + t_mb)
+                            t_batch = self._slice_batch(data, turn_idx[_ts:_te])
+                            if self.critic_optimizer is not None:
+                                self.critic_optimizer.zero_grad(set_to_none=True)
+                            if self.actor_optimizer is not None:
+                                self.actor_optimizer.zero_grad(set_to_none=True)
 
-                        with amp_ctx:
-                            c_out = self.adapter.forward_batch(
-                                t_batch, compute_actor=False, compute_value=True
-                            )
-                            loss, mb_metrics = compute_balanced_cispo_loss(
-                                logits=c_out.get("logits", torch.zeros((turn_idx.numel(), 1), device=self.device)),
-                                action_idx=t_batch["action_idx"],
-                                old_log_probs=t_batch["old_log_probs"],
-                                advantages=torch.zeros(turn_idx.numel(), device=self.device),
-                                domain_ids=t_batch["domain_id"],
-                                upd=self.upd,
-                                v_win_logits=c_out["v_win_logits"],
-                                v_shape_logits=c_out["v_shape_logits"],
-                                v_win_targets=gae["turn_v_win_target"],
-                                v_shape_targets=gae["turn_v_shape_target"],
-                                win_supports=win_sup,
-                                shape_supports=shp_sup,
-                                win_sigma=win_sig,
-                                shape_sigma=shp_sig,
-                                value_coef=self.cfg.value_coef,
-                                critic_only=True,
-                            )
+                            with amp_ctx:
+                                c_out = self.adapter.forward_batch(
+                                    t_batch, compute_actor=False, compute_value=True
+                                )
+                                loss, mb_metrics = compute_balanced_cispo_loss(
+                                    logits=c_out.get("logits", torch.zeros((_te - _ts, 1), device=self.device)),
+                                    action_idx=t_batch["action_idx"],
+                                    old_log_probs=t_batch["old_log_probs"],
+                                    advantages=torch.zeros(_te - _ts, device=self.device),
+                                    domain_ids=t_batch["domain_id"],
+                                    upd=self.upd,
+                                    v_win_logits=c_out["v_win_logits"],
+                                    v_shape_logits=c_out["v_shape_logits"],
+                                    v_win_targets=gae["turn_v_win_target"][_ts:_te],
+                                    v_shape_targets=gae["turn_v_shape_target"][_ts:_te],
+                                    win_supports=win_sup,
+                                    shape_supports=shp_sup,
+                                    win_sigma=win_sig,
+                                    shape_sigma=shp_sig,
+                                    value_coef=self.cfg.value_coef,
+                                    critic_only=True,
+                                )
 
-                        if not torch.isfinite(loss):
-                            has_nan = True
-                            continue
-                        loss.backward()
-                        if self._critic_params:
-                            torch.nn.utils.clip_grad_norm_(self._critic_params, self.cfg.grad_clip)
-                        if self.critic_optimizer is not None:
-                            self.critic_optimizer.step()
+                            if not torch.isfinite(loss):
+                                has_nan = True
+                                continue
+                            loss.backward()
+                            if self._critic_params:
+                                torch.nn.utils.clip_grad_norm_(self._critic_params, self.cfg.grad_clip)
+                            if self.critic_optimizer is not None:
+                                self.critic_optimizer.step()
                         # Actor optimizer is NEVER stepped during critic-only warmup!
                     else:
                         # Full balanced CISPO + turn-boundary HL-Gauss critic step
@@ -1136,20 +1158,29 @@ class FullControlRLLearner:
         self.upd += 1
         ema_refreshed = self.anchors.update(self.model, self.upd, actor_frozen=self.actor_frozen)
 
-        # Post-update turn-boundary EV for accurate unfreeze readiness telemetry
+        # Post-update turn-boundary EV for accurate unfreeze readiness telemetry (chunked -> O(1) VRAM)
         with torch.no_grad(), amp_ctx:
             if turn_idx.numel() >= 2:
-                post_turn_batch = self._slice_batch(data, turn_idx)
-                post_c = self.adapter.forward_batch(post_turn_batch, compute_actor=False, compute_value=True)
-                post_ev_win = _explained_variance(post_c["v_win"], gae["turn_v_win_target"])
-                post_ev_shape = _explained_variance(post_c["v_shape"], gae["turn_v_shape_target"])
+                pw_parts: List[torch.Tensor] = []
+                ps_parts: List[torch.Tensor] = []
+                n_t_eval = int(turn_idx.numel())
+                for _ts in range(0, n_t_eval, 2048):
+                    _te = min(n_t_eval, _ts + 2048)
+                    ptb = self._slice_batch(data, turn_idx[_ts:_te])
+                    pc = self.adapter.forward_batch(ptb, compute_actor=False, compute_value=True)
+                    pw_parts.append(pc["v_win"].float())
+                    ps_parts.append(pc["v_shape"].float())
+                post_ev_win = _explained_variance(torch.cat(pw_parts, dim=0), gae["turn_v_win_target"])
+                post_ev_shape = _explained_variance(torch.cat(ps_parts, dim=0), gae["turn_v_shape_target"])
             else:
                 post_ev_win = ev_win
                 post_ev_shape = ev_shape
 
         ablation_dlogit: Optional[float] = None
         if run_ablation or (self.cfg.telemetry_every > 0 and self.upd % self.cfg.telemetry_every == 0):
-            ablation_dlogit = self.eval_world_attention_ablation(data)
+            ab_n = min(512, n_steps)
+            ab_idx = torch.arange(0, ab_n, device=self.device, dtype=torch.long)
+            ablation_dlogit = self.eval_world_attention_ablation(self._slice_batch(data, ab_idx))
 
         denom = float(max(1, n_mbs))
         avg_approx_kl = approx_kl_acc / denom
