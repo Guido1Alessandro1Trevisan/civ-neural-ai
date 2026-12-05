@@ -730,8 +730,8 @@ def run_production_learner(args: argparse.Namespace) -> int:
                 )
         return specs
 
-    raw_queue: queue.Queue[bytes] = queue.Queue(maxsize=48)
-    decoded_queue: queue.Queue[Tuple[Dict[str, Any], Dict[str, Any]]] = queue.Queue(maxsize=32)
+    raw_queue: queue.Queue[bytes] = queue.Queue(maxsize=256)
+    decoded_queue: queue.Queue[Tuple[Dict[str, Any], Dict[str, Any]]] = queue.Queue(maxsize=128)
     stop_event = threading.Event()
     gpu_updating = threading.Event()
 
@@ -739,7 +739,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
     def _decode_worker() -> None:
         rng = np.random.default_rng(int(time.time() * 1000) % (2**31))
         while not stop_event.is_set():
-            if gpu_updating.is_set() or decoded_queue.qsize() >= 24:
+            if gpu_updating.is_set() or decoded_queue.qsize() >= 112:
                 time.sleep(0.10)
                 continue
             try:
