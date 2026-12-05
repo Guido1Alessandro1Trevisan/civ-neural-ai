@@ -975,9 +975,8 @@ def compute_domain_loss_weights(
 def compute_bc_kl_coef(upd: int, domain_id: int) -> float:
     """Decaying BC KL anchor: `0.025 -> 0.0` linearly from upd `25` to `110`.
 
-    `0.0` on `DIPLOMACY_PROACTIVE` (positive-only event hooks in BC have no `DIPLO_WAIT`
-    negatives, so RL must learn diplomacy freely without BC war-spam pull), and `5x`
-    weaker (`0.005 -> 0.0`) on `CITY_PRODUCTION`.
+    `0.0` on `DIPLOMACY_PROACTIVE` and when running R-NaD EMA-anchored P4 Deity
+    refinement (controlled by learner), `5x` weaker on `CITY_PRODUCTION`.
     """
     if int(domain_id) == DOMAIN_TO_ID["DIPLOMACY_PROACTIVE"]:
         return 0.0

@@ -1194,7 +1194,7 @@ def cpp_fct1_to_rl_trajectory(
         for rk_i, (_sc, s_id) in enumerate(seat_scores, start=1):
             inferred_rank_by_seat[s_id] = rk_i
 
-    _RANK_REWARDS_6 = {1: 0.85, 2: 0.35, 3: 0.05, 4: -0.25, 5: -0.60, 6: -1.00}
+    _RANK_REWARDS_6 = {1: 1.00, 2: 0.25, 3: -0.05, 4: -0.35, 5: -0.70, 6: -1.05}
 
     for seat_ord, (s_id, start, end) in enumerate(seat_slices):
         tid = int(traj_id_offset) + seat_ord

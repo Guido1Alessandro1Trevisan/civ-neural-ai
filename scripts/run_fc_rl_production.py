@@ -502,11 +502,15 @@ def run_production_learner(args: argparse.Namespace) -> int:
         lr_actor=args.lr_actor,
         lr_critic=args.lr_critic,
         ema_start_upd=1 if args.phase == "P4" else 75,
-        kl_ema_coef=0.018 if args.phase == "P4" else 0.010,
+        kl_ema_coef=0.015 if args.phase == "P4" else 0.010,
         work_dir=str(work_dir),
         torch_compile=False,
     )
     learner = FullControlRLLearner(model=model, config=cfg)
+    if args.phase == "P4":
+        # Release static BC anchor immediately in P4 so the moving R-NaD EMA magnet
+        # governs trust-region smoothly without pulling back to old init weights.
+        learner.anchors.bc_anchor = None
 
     # Atomic CVFC publisher
     state_lock = threading.Lock()
@@ -577,7 +581,28 @@ def run_production_learner(args: argparse.Namespace) -> int:
                 #   (and as rung_idx climbs, shifts even heavier into Immortal/Deity!)
                 # - Phase P3: 55% 6-seat self-play, 25% vs M13, 20% Fair Prince
                 slot = mc % 20
-                if args.phase == "P4":
+                if args.phase == "P4" and args.curriculum == "deity_direct":
+                    # High-pressure Deity-Forge: 25% 6-seat self-play, 15% King, 20% Emperor, 20% Immortal, 20% 100% Deity
+                    if slot < 5:
+                        opp_kind, fc_mask, h, pct, rlabel = "self_play", 63, "HANDICAP_PRINCE", 100, "self_play_6seat"
+                    elif slot < 8:
+                        opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_KING", 100, "king_100"
+                    elif slot < 12:
+                        opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_EMPEROR", 100, "emperor_100"
+                    elif slot < 16:
+                        opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_IMMORTAL", 100, "immortal_100"
+                    else:
+                        opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_DEITY", 100, "deity_100"
+                elif args.phase == "P4" and args.curriculum == "progressive":
+                    # Auto-promoting Progressive Ladder: 30% 6-seat self-play, 10% Fair Prince retention,
+                    # 60% current ladder rung (starts at rung_idx -> climbs Prince -> King -> Emperor -> Immortal -> 100% Deity!)
+                    if slot < 6:
+                        opp_kind, fc_mask, h, pct, rlabel = "self_play", 63, "HANDICAP_PRINCE", 100, "self_play_6seat"
+                    elif slot < 8:
+                        opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_PRINCE", 100, "fair_prince"
+                    else:
+                        opp_kind, fc_mask, h, pct, rlabel = "cp", 1, opp_h, opp_pct, rung_name
+                elif args.phase == "P4":
                     if slot < 6:
                         opp_kind, fc_mask, h, pct, rlabel = "self_play", 63, "HANDICAP_PRINCE", 100, "self_play_6seat"
                     elif slot < 9:
@@ -624,7 +649,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         "players": 6,
                         "turns": int(args.turns),
                         "seed": seed,
-                        "temp": 0.90 if opp_kind == "self_play" else 0.55,
+                        "temp": 0.85 if opp_kind == "self_play" else 0.45,
                     }
                 )
         return specs
@@ -1026,6 +1051,7 @@ def main() -> int:
     ap.add_argument("--max-policy-lag", type=int, default=4)
     ap.add_argument("--lr-actor", type=float, default=1.5e-4)
     ap.add_argument("--lr-critic", type=float, default=4.0e-4)
+    ap.add_argument("--curriculum", choices=("mix", "progressive", "deity_direct"), default="mix")
     ap.add_argument("--start-rung", type=int, default=0)
     ap.add_argument("--turns", type=int, default=240)
     ap.add_argument("--max-updates", type=int, default=0)
