@@ -663,16 +663,17 @@ def run_production_learner(args: argparse.Namespace) -> int:
                 )
         return specs
 
-    raw_queue: queue.Queue[bytes] = queue.Queue(maxsize=24)
-    decoded_queue: queue.Queue[Tuple[Dict[str, Any], Dict[str, Any]]] = queue.Queue(maxsize=16)
+    raw_queue: queue.Queue[bytes] = queue.Queue(maxsize=48)
+    decoded_queue: queue.Queue[Tuple[Dict[str, Any], Dict[str, Any]]] = queue.Queue(maxsize=32)
     stop_event = threading.Event()
+    gpu_updating = threading.Event()
 
-    # Background FCT1 decoder pool (yields when decoded_queue is healthy -> zero GIL starvation of GPU!)
+    # Background FCT1 decoder pool (yields while GPU is in step_update or decoded_queue is healthy -> zero GIL starvation!)
     def _decode_worker() -> None:
         rng = np.random.default_rng(int(time.time() * 1000) % (2**31))
         while not stop_event.is_set():
-            if decoded_queue.qsize() >= 48:
-                time.sleep(0.15)
+            if gpu_updating.is_set() or decoded_queue.qsize() >= 24:
+                time.sleep(0.10)
                 continue
             try:
                 raw = raw_queue.get(timeout=0.5)
@@ -985,7 +986,11 @@ def run_production_learner(args: argparse.Namespace) -> int:
                     r_idx = shared_state["rung_idx"]
                     rung_wr = (sum(rr1) / len(rr1)) if rr1 else 0.0
 
-                metrics = learner.step_update(batch, rung_wr=rung_wr)
+                gpu_updating.set()
+                try:
+                    metrics = learner.step_update(batch, rung_wr=rung_wr)
+                finally:
+                    gpu_updating.clear()
                 if not learner.actor_frozen:
                     publish_cvfc(learner.upd)
 
