@@ -292,22 +292,22 @@ class ProductionActorFleet:
             env["CIV5_FC_TEMP"] = f"{float(spec.get('temp', 1.0)):.3f}"
 
             opp_kind = str(spec.get("opponent_kind", "self_play"))
+            opp_h = str(spec.get("opponent_handicap", "HANDICAP_PRINCE"))
+            opp_pct = int(spec.get("opponent_handicap_pct", 100))
             if opp_kind == "m13" and self._m13_env:
                 opp_mask = 63 ^ fc_mask
                 env["CIV5_NN_MASK"] = str(opp_mask)
                 env.update(self._m13_env)
                 for m_var in ("CIV5_TACTICAL_NN_MASK", "CIV5_DIPLO_NN_MASK", "CIV5_CIVICS_NN_MASK"):
                     env[m_var] = str(opp_mask)
-            else:
-                env["CIV5_NN_MASK"] = "0"
-
-            opp_h = str(spec.get("opponent_handicap", "HANDICAP_PRINCE"))
-            opp_pct = int(spec.get("opponent_handicap_pct", 100))
-            if opp_h != "HANDICAP_PRINCE" and opp_pct > 0:
-                env["CIV5_OPP_HANDICAP"] = opp_h
-                env["CIV5_OPP_HANDICAP_PCT"] = str(opp_pct)
+            elif opp_h != "HANDICAP_PRINCE" and opp_pct > 0:
+                # Omit CIV5_NN_MASK and set CIV5_VARIANT_MASK=fc_mask so handicap_eval.diff
+                # keeps our FC seat on strict HANDICAP_PRINCE while rivals get true King..Deity!
+                env["CIV5_VARIANT_MASK"] = str(fc_mask)
                 env["CIV5_NN_OPPONENT_HANDICAP"] = opp_h
                 env["CIV5_NN_OPPONENT_HANDICAP_PCT"] = str(opp_pct)
+            else:
+                env["CIV5_NN_MASK"] = "0"
 
             t0 = time.monotonic()
             proc = subprocess.run(
@@ -499,6 +499,8 @@ def run_production_learner(args: argparse.Namespace) -> int:
         warmup_updates=args.warmup_updates,
         warmup_ev_shape_gate=args.warmup_ev_shape_gate,
         max_policy_lag=args.max_policy_lag,
+        lr_actor=args.lr_actor,
+        lr_critic=args.lr_critic,
         work_dir=str(work_dir),
         torch_compile=False,
     )
@@ -568,12 +570,27 @@ def run_production_learner(args: argparse.Namespace) -> int:
                 seed = 500_000 + mc * 7 + (r_idx * 1_000_000)
 
                 # Curriculum mix:
-                # - Early rungs (Prince): 55% 6-seat Full-Control self-play (6x trajs/game, 2.5x faster!),
-                #   25% vs Frozen M13, 20% vs Prince CP
-                # - Mid/High rungs (King..Immortal..Deity): 35% 6-seat Full-Control self-play (keeps league sharp & high throughput),
-                #   15% vs Frozen M13, 50% vs current Deity/Immortal/Emperor/King CP rung!
+                # - Phase P4 Deity-Forge Mix: 30% 6-seat self-play, 15% vs Frozen M13,
+                #   15% Fair Prince, 10% King, 10% Emperor, 10% Immortal, 10% 100% Deity
+                #   (and as rung_idx climbs, shifts even heavier into Immortal/Deity!)
+                # - Phase P3: 55% 6-seat self-play, 25% vs M13, 20% Fair Prince
                 slot = mc % 20
-                if r_idx == 0:
+                if args.phase == "P4":
+                    if slot < 6:
+                        opp_kind, fc_mask, h, pct, rlabel = "self_play", 63, "HANDICAP_PRINCE", 100, "self_play_6seat"
+                    elif slot < 9:
+                        opp_kind, fc_mask, h, pct, rlabel = "m13", 1, "HANDICAP_PRINCE", 100, "vs_m13"
+                    elif slot < 12:
+                        opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_PRINCE", 100, "fair_prince"
+                    elif slot < 14:
+                        opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_KING", 100, "king_100"
+                    elif slot < 16:
+                        opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_EMPEROR", 100, "emperor_100"
+                    elif slot < 18:
+                        opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_IMMORTAL", 100, "immortal_100"
+                    else:
+                        opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_DEITY", 100, "deity_100"
+                elif r_idx == 0:
                     if slot < 11:
                         opp_kind, fc_mask, h, pct, rlabel = "self_play", 63, "HANDICAP_PRINCE", 100, "self_play_6seat"
                     elif slot < 16:
@@ -605,7 +622,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         "players": 6,
                         "turns": int(args.turns),
                         "seed": seed,
-                        "temp": 1.0 if opp_kind == "self_play" else 0.70,
+                        "temp": 0.90 if opp_kind == "self_play" else 0.55,
                     }
                 )
         return specs
@@ -1005,6 +1022,8 @@ def main() -> int:
     ap.add_argument("--warmup-updates", type=int, default=20)
     ap.add_argument("--warmup-ev-shape-gate", type=float, default=0.25)
     ap.add_argument("--max-policy-lag", type=int, default=4)
+    ap.add_argument("--lr-actor", type=float, default=1.5e-4)
+    ap.add_argument("--lr-critic", type=float, default=4.0e-4)
     ap.add_argument("--start-rung", type=int, default=0)
     ap.add_argument("--turns", type=int, default=240)
     ap.add_argument("--max-updates", type=int, default=0)

@@ -562,7 +562,12 @@ def _estimate_empire_vts_proxy(emp_feat: np.ndarray) -> float:
     prod = float(emp_feat[9])      # log1p(prodPT) / 6.0
     techs = float(emp_feat[16])    # numTechs / 80.0
     hap = float(emp_feat[10])      # excessHappiness / 20.0
-    unhappy_pen = 0.15 if float(emp_feat[21]) > 0.5 else 0.0
+    at_war = float(emp_feat[15])   # active major wars normalized
+    unhappy_pen = 0.12 if float(emp_feat[21]) > 0.5 else 0.0
+    # Severe penalty for rebel-zone unhappiness (excessHappiness <= -9, i.e. hap <= -0.45)
+    rebel_pen = 0.25 if hap <= -0.45 else 0.0
+    # Penalize suicidal multi-front total war while still allowing focused 1-front wars
+    multiwar_pen = 0.10 * max(0.0, at_war - 0.35)
     raw = (
         0.22 * cities
         + 0.20 * pop
@@ -570,8 +575,10 @@ def _estimate_empire_vts_proxy(emp_feat: np.ndarray) -> float:
         + 0.10 * cult
         + 0.14 * prod
         + 0.12 * techs
-        + 0.05 * float(np.clip(hap, -1.0, 1.0))
+        + 0.08 * float(np.clip(hap, -1.0, 0.5))
         - unhappy_pen
+        - rebel_pen
+        - multiwar_pen
     )
     return float(np.clip(raw, 0.0, 1.0))
 

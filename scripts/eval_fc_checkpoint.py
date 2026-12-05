@@ -100,24 +100,34 @@ def run_one_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
         ]
         env = {k: v for k, v in os.environ.items() if not k.startswith("CIV5_")}
         arm_kind = job["arm_kind"]
+        opp_h = job["opp_handicap"]
         if arm_kind == "fc":
             env["CIV5_FULL_CONTROL_MASK"] = "1"
             env["CIV5_FC_WEIGHTS"] = job["weights"]
             env["CIV5_FC_TEMP"] = f"{float(job.get('temp', 0.35)):.3f}"
-            env["CIV5_NN_MASK"] = "0"
+            if opp_h != "HANDICAP_PRINCE":
+                env["CIV5_VARIANT_MASK"] = "1"
+                env["CIV5_NN_OPPONENT_HANDICAP"] = opp_h
+                env["CIV5_NN_OPPONENT_HANDICAP_PCT"] = "100"
+            else:
+                env["CIV5_NN_MASK"] = "0"
         elif arm_kind == "m13":
             env["CIV5_FULL_CONTROL_MASK"] = "0"
             env["CIV5_NN_MASK"] = "1"
             env.update(job["m13_env"])
             for mv in ("CIV5_TACTICAL_NN_MASK", "CIV5_DIPLO_NN_MASK", "CIV5_CIVICS_NN_MASK"):
                 env[mv] = "1"
+            if opp_h != "HANDICAP_PRINCE":
+                env["CIV5_NN_OPPONENT_HANDICAP"] = opp_h
+                env["CIV5_NN_OPPONENT_HANDICAP_PCT"] = "100"
         else:  # cp baseline
             env["CIV5_FULL_CONTROL_MASK"] = "0"
-            env["CIV5_NN_MASK"] = "0"
-
-        opp_h = job["opp_handicap"]
-        if opp_h != "HANDICAP_PRINCE":
-            env["CIV5_OPP_HANDICAP"] = opp_h
+            if opp_h != "HANDICAP_PRINCE":
+                env["CIV5_VARIANT_MASK"] = "1"
+                env["CIV5_NN_OPPONENT_HANDICAP"] = opp_h
+                env["CIV5_NN_OPPONENT_HANDICAP_PCT"] = "100"
+            else:
+                env["CIV5_NN_MASK"] = "0"
             env["CIV5_OPP_HANDICAP_PCT"] = "100"
             env["CIV5_NN_OPPONENT_HANDICAP"] = opp_h
             env["CIV5_NN_OPPONENT_HANDICAP_PCT"] = "100"
