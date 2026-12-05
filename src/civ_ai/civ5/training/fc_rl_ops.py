@@ -1231,6 +1231,7 @@ def compute_balanced_cispo_loss(
     micro_cap: float = MICRO_LOSS_WEIGHT_CAP,
     critic_only: bool = False,
     update_ema_stats: bool = True,
+    sample_temp: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Dict[str, Any]]:
     """Compute balanced Full-Control CISPO + BC/R-NaD KL + Entropy + 51-bin HL-Gauss loss.
 
@@ -1302,7 +1303,12 @@ def compute_balanced_cispo_loss(
     domain_weights = compute_domain_loss_weights(eff_counts, micro_cap=micro_cap)
 
     log_probs, probs, entropy, log_num_valid = masked_categorical_stats(logits, cand_mask)
-    chosen_lp = log_probs.gather(1, act_t.unsqueeze(1)).squeeze(1)
+    if sample_temp is not None:
+        st_t = sample_temp.to(device=dev, dtype=torch.float32).reshape(-1, 1).clamp(min=0.05)
+        beh_log_probs, _, _, _ = masked_categorical_stats(logits / st_t, cand_mask)
+        chosen_lp = beh_log_probs.gather(1, act_t.unsqueeze(1)).squeeze(1)
+    else:
+        chosen_lp = log_probs.gather(1, act_t.unsqueeze(1)).squeeze(1)
 
     valid_mask_2d = (
         cand_mask.to(device=dev, dtype=torch.bool)

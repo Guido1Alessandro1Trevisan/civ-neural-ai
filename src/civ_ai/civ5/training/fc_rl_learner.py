@@ -930,7 +930,11 @@ class FullControlRLLearner:
                 pre_out = self.adapter.forward_batch(_sub, compute_actor=True, compute_value=True)
                 v_win_parts.append(pre_out["v_win"].float())
                 v_shp_parts.append(pre_out["v_shape"].float())
-                pre_lp, _, _, _ = masked_categorical_stats(pre_out["logits"], _sub.get("cand_mask"))
+                pre_logits = pre_out["logits"]
+                if "sample_temp" in _sub:
+                    st_pre = _sub["sample_temp"].to(device=self.device, dtype=torch.float32).reshape(-1, 1).clamp(min=0.05)
+                    pre_logits = pre_logits / st_pre
+                pre_lp, _, _, _ = masked_categorical_stats(pre_logits, _sub.get("cand_mask"))
                 cur_lp_parts.append(pre_lp.gather(1, _sub["action_idx"].long().unsqueeze(1)).squeeze(1))
 
             v_win_pred_all = torch.cat(v_win_parts, dim=0)
@@ -1121,6 +1125,7 @@ class FullControlRLLearner:
                                 domain_effective_counts=data.get("effective_domain_counts"),
                                 critic_only=False,
                                 update_ema_stats=(_epoch == 0),
+                                sample_temp=mb.get("sample_temp"),
                             )
 
                         if not torch.isfinite(loss):

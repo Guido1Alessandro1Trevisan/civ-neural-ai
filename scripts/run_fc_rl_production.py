@@ -559,6 +559,8 @@ def run_production_learner(args: argparse.Namespace) -> int:
 
     # Dynamic match scheduler: fast 6-seat Full-Control self-play + progressive Deity ladder + frozen M13!
     maps_list = ["Pangaea.lua", "Continents.lua", "Archipelago.lua"]
+    run_tag = f"r{int(time.time()) % 1000000:06d}p{int(args.port)}"
+    spec_temp_by_mid: Dict[str, float] = {}
 
     def next_specs(n: int) -> List[Dict[str, Any]]:
         specs: List[Dict[str, Any]] = []
@@ -632,9 +634,16 @@ def run_production_learner(args: argparse.Namespace) -> int:
                     else:
                         opp_kind, fc_mask, h, pct, rlabel = "cp", 1, opp_h, opp_pct, rung_name
 
+                mid = f"{run_tag}_m{mc:07d}"
+                spec_temp = 0.85 if opp_kind == "self_play" else 0.45
+                spec_temp_by_mid[mid] = spec_temp
+                if len(spec_temp_by_mid) > 8192:
+                    # Prune oldest half without stalling
+                    for _old_k in list(spec_temp_by_mid.keys())[:4096]:
+                        spec_temp_by_mid.pop(_old_k, None)
                 specs.append(
                     {
-                        "match_id": f"m{mc:07d}",
+                        "match_id": mid,
                         "policy_id": pid,
                         "policy_version": pver,
                         "policy_sha256": psha,
@@ -649,7 +658,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         "players": 6,
                         "turns": int(args.turns),
                         "seed": seed,
-                        "temp": 0.85 if opp_kind == "self_play" else 0.45,
+                        "temp": spec_temp,
                     }
                 )
         return specs
@@ -671,8 +680,18 @@ def run_production_learner(args: argparse.Namespace) -> int:
                 continue
             try:
                 meta, fct1_bytes = unpack_episode_envelope(raw)
+                ep_mid = str(meta.get("match_id", ""))
+                if not ep_mid.startswith(f"{run_tag}_"):
+                    # Drop stale episodes from previous hot-reloaded run cleanly!
+                    continue
                 with state_lock:
                     cur_ver = shared_state["policy_version"]
+                    ep_temp = float(
+                        spec_temp_by_mid.get(
+                            ep_mid,
+                            meta.get("temp", 0.85 if meta.get("opponent_kind") == "self_play" else 0.45),
+                        )
+                    )
                 ep_ver = int(meta.get("policy_version", 0))
                 # While actor is frozen (Stage A critic warmup), policy weights are identical -> lag=0!
                 lag = 0 if learner.actor_frozen else max(0, cur_ver - ep_ver)
@@ -725,6 +744,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         compact[k] = arr[keep]
                     else:
                         compact[k] = arr
+                compact["sample_temp"] = np.full((len(keep),), max(0.05, ep_temp), dtype=np.float32)
 
                 # Record live win-rate telemetry
                 st = meta.get("stats", {})
@@ -745,7 +765,15 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         shared_state["deity_wins"].append(won_i)
                         shared_state["deity_rank1"].append(rk1_i)
 
-                decoded_queue.put((meta, compact), timeout=5.0)
+                while decoded_queue.full():
+                    try:
+                        decoded_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                try:
+                    decoded_queue.put_nowait((meta, compact))
+                except queue.Full:
+                    pass
             except Exception as exc:
                 with state_lock:
                     shared_state["decode_errors"] += 1
