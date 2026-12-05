@@ -1,0 +1,3535 @@
+#pragma once
+#if defined(_MSC_VER)
+#pragma float_control(precise, on)
+#else
+#pragma STDC FP_CONTRACT OFF
+#endif
+// CivFullControlNet.h — C++14 Allocation-Free PureCivFormer / DeepSetsPoolNet Inference Engine,
+// L=64 Strict-FoW World Tokenizer, Two-Tier Dirty-Epoch World Cache & FCT1 Binary Recorder.
+//
+// Exact 1:1 binary & mathematical parity with:
+//   - src/civ_ai/civ5/models/pure_civformer.py (CVFC v1 binary export/load, PureCivFormer arch_type=0,
+//     DeepSetsPoolNet arch_type=1)
+//   - docs/council_training_arch_bc.md (L=64 FoW World Schema, 2D Hex Spatial Bias, Dirty-Epoch Cache)
+//   - cpp/policy/CivFullControlCore.h (NeuralScorerFn, DecisionContext, Candidate, Subsystem)
+//
+// Architecture:
+//   - L = 64 strict human-FoW world tokens (D_W = 24):
+//       [0]      [EMP]                (1, type 0)
+//       [1]      [MEM]                (1, type 1)
+//       [2]      [PLAN]               (1, type 2)
+//       [3..14]  Own Cities          (12, type 3)
+//       [15..22] Visible Enemy Cities (8, type 4)
+//       [23..27] Opponent Civs        (5, type 5)
+//       [28..31] City-States          (4, type 6)
+//       [32..45] Own Units           (14, type 7)
+//       [46..57] Vis Enemy/Barb Units(12, type 8)
+//       [58..61] Top Settle Sites     (4, type 9)
+//       [62..63] Overflow Own/Enemy   (2, type 10)
+//   - Exact cylindrical-wrap 2D hex relative spatial bias per head & per layer.
+//   - Two-Tier Dirty-Epoch Cache: pre-projects Cross-Attention K/V (or world mean/max pools for
+//     DeepSetsPoolNet) once per dirty epoch; per-decision scoring runs ONLY the lightweight 2L
+//     Action Decoder with always-live [ACT] + candidates and ZERO heap allocations.
+//   - Compact binary FCT1 trajectory & teacher-action recorder with per-epoch world deduplication.
+//   - Compiles both standalone (-std=c++14 -O2 -Wall -Wextra -Werror) and inside CvGameCoreDLLPCH.h.
+
+#include "CivFullControlCore.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+namespace CivFCNet {
+
+// ============================================================================
+// Canonical Dimensions & Constants (Exact Match with pure_civformer.py)
+// ============================================================================
+
+static const int L_WORLD                  = 64;
+static const int L_WORLD_PLUS_ACT         = 65;  // 64 cached world tokens + 1 live [ACT] token
+static const int D_W                      = 24;  // raw world token feature dim
+static const int D_ACT                    = 16;  // raw live [ACT] feature dim
+static const int D_CAND                   = 16;  // CivFC::CAND_FEAT_DIM
+static const int MAX_CANDS                = 64;  // max legal candidates per decision
+
+static const int NUM_SUBSYSTEMS           = CivFC::SUB_COUNT; // 15
+static const int NUM_VERBS                = 64;  // canonical action verbs 0..63
+static const int NUM_PLAN_CATS            = 10;  // differentiable [PLAN] posture mixture
+static const int NUM_WORLD_TYPES          = 16;  // 0..10 canonical + 5 reserved aligned slots
+static const int NUM_DIST_BUCKETS         = 11;  // {0,1,2,3,4,5,6-7,8-11,12-17,18+,NON_SPATIAL=10}
+static const int NUM_DIR_SECTORS          = 7;   // 6 cube sextants (0..5) + SAME_OR_NON_SPATIAL (6)
+static const int NUM_REL_BUCKETS          = 4;   // {own-own, own-war_enemy, own-peace_civ, neutral/site}
+static const int NUM_PMA_SEEDS            = 4;   // PMA_4(H_world)
+static const int BILINEAR_DIM             = 32;  // D_HEAD for (act_q(H_ACT) . cand_k(c_k)) / sqrt(32)
+
+static const int MAX_D_MODEL              = 256;
+static const int MAX_D_FFN                = 1024;
+static const int MAX_D_MEM                = 128;
+static const int MAX_N_HEADS              = 8;
+static const int MAX_WORLD_LAYERS         = 8;
+static const int MAX_ACTION_LAYERS        = 4;
+
+static const float RMS_EPS                = 1e-5f;
+static const float MASK_NEG_INF           = -1e9f;
+
+static const int16_t NON_SPATIAL_COORD    = static_cast<int16_t>(-1);
+static const int16_t NON_SPATIAL_REL_VAL  = static_cast<int16_t>(9999);
+static const int     NON_SPATIAL_SENTINEL = 9000;
+
+// Exact L=64 slot map (1+1+1+12+8+5+4+14+12+4+2 = 64)
+static const int SLOT_EMP              = 0;
+static const int SLOT_MEM              = 1;
+static const int SLOT_PLAN             = 2;
+static const int SLOT_OWN_CITY_START   = 3;   static const int COUNT_OWN_CITY   = 12; // 3..14
+static const int SLOT_ENEMY_CITY_START = 15;  static const int COUNT_ENEMY_CITY = 8;  // 15..22
+static const int SLOT_OPP_START        = 23;  static const int COUNT_OPP        = 5;  // 23..27
+static const int SLOT_CS_START         = 28;  static const int COUNT_CS         = 4;  // 28..31
+static const int SLOT_OWN_UNIT_START   = 32;  static const int COUNT_OWN_UNIT   = 14; // 32..45
+static const int SLOT_ENEMY_UNIT_START = 46;  static const int COUNT_ENEMY_UNIT = 12; // 46..57
+static const int SLOT_SETTLE_START     = 58;  static const int COUNT_SETTLE     = 4;  // 58..61
+static const int SLOT_OVF_OWN          = 62;  // 1
+static const int SLOT_OVF_ENEMY        = 63;  // 1
+
+enum WorldTokenType {
+    TOK_EMP        = 0,
+    TOK_MEM        = 1,
+    TOK_PLAN       = 2,
+    TOK_OWN_CITY   = 3,
+    TOK_ENEMY_CITY = 4,
+    TOK_OPP_CIV    = 5,
+    TOK_CITY_STATE = 6,
+    TOK_OWN_UNIT   = 7,
+    TOK_ENEMY_UNIT = 8,
+    TOK_SETTLE     = 9,
+    TOK_OVERFLOW   = 10
+};
+
+enum RelBucket {
+    REL_OWN_OWN       = 0,
+    REL_OWN_WAR_ENEMY = 1,
+    REL_OWN_PEACE_CIV = 2,
+    REL_NEUTRAL_SITE  = 3
+};
+
+static const uint32_t CVFC_MAGIC          = 0x43465643u; // "CVFC"
+static const uint32_t CVFC_VERSION        = 1u;
+static const uint32_t ARCH_PURE_CIVFORMER = 0u;
+static const uint32_t ARCH_DEEPSETS_POOL  = 1u;
+
+static const uint32_t FCT1_MAGIC          = 0x31544346u; // "FCT1"
+static const uint32_t FCT1_VERSION        = 1u;
+static const uint32_t FCT1_DTYPE_FP32     = 0u;
+static const uint32_t FCT1_DTYPE_FP16     = 1u;
+
+enum FCT1FrameType {
+    FCT1_FRAME_WORLD    = 1,
+    FCT1_FRAME_DECISION = 2,
+    FCT1_FRAME_OUTCOME  = 3
+};
+
+// ============================================================================
+// Utility & Exact 2D Hex Geometry Math (Exact Match with pure_civformer.py)
+// ============================================================================
+
+namespace detail {
+
+inline float ClampF(float v, float lo, float hi) {
+    if (!std::isfinite(v)) return lo;
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+inline float Log1pNorm(float v, float denom) {
+    if (!std::isfinite(v) || v <= 0.0f) return 0.0f;
+    return std::log(1.0f + v) / (denom > 0.0f ? denom : 1.0f);
+}
+
+inline float SigmoidF(float x) {
+    if (x >= 0.0f) {
+        const float z = std::exp(-x);
+        return 1.0f / (1.0f + z);
+    }
+    const float z = std::exp(x);
+    return z / (1.0f + z);
+}
+
+inline float SiLUF(float x) {
+    return x * SigmoidF(x);
+}
+
+// IEEE-754 binary16 (FP16) <-> FP32 conversion (zero external deps, deterministic).
+inline uint16_t FloatToHalf(float f) {
+    if (!std::isfinite(f)) {
+        return 0u;
+    }
+    uint32_t x = 0u;
+    std::memcpy(&x, &f, sizeof(x));
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) {
+            return static_cast<uint16_t>(sign);
+        }
+        mant = (mant | 0x00800000u) >> (1 - exp);
+        return static_cast<uint16_t>(sign | ((mant + 0x00001000u) >> 13));
+    }
+    if (exp >= 31) {
+        return static_cast<uint16_t>(sign | 0x7BFFu);
+    }
+    const uint32_t rounded = mant + 0x00001000u;
+    if (rounded & 0x00800000u) {
+        ++exp;
+        if (exp >= 31) {
+            return static_cast<uint16_t>(sign | 0x7BFFu);
+        }
+        return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10));
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (rounded >> 13));
+}
+
+inline float HalfToFloat(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t out = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            out = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t e = -14;
+            while ((m & 0x0400u) == 0u) {
+                m <<= 1;
+                --e;
+            }
+            m &= 0x03FFu;
+            out = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
+        }
+    } else if (exp == 31u) {
+        out = sign | 0x7F800000u | (mant << 13);
+    } else {
+        out = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &out, sizeof(f));
+    return f;
+}
+
+inline int AbsI(int v) {
+    return (v < 0) ? -v : v;
+}
+
+inline int Max3I(int a, int b, int c) {
+    const int ab = (a >= b) ? a : b;
+    return (ab >= c) ? ab : c;
+}
+
+} // namespace detail
+
+// Exact Civ 5 odd-r offset (x, y) -> axial (q, r).
+// Invalid/non-spatial tiles (x < 0 or y < 0) map to (-1, -1).
+inline void OffsetToAxial(int x, int y, int16_t& out_q, int16_t& out_r) {
+    if (x < 0 || y < 0) {
+        out_q = NON_SPATIAL_COORD;
+        out_r = NON_SPATIAL_COORD;
+        return;
+    }
+    const int q = x - ((y - (y & 1)) / 2);
+    out_q = static_cast<int16_t>(q);
+    out_r = static_cast<int16_t>(y);
+}
+
+inline bool IsValidAxial(int16_t q, int16_t r) {
+    return (r >= 0) && (detail::AbsI(static_cast<int>(q)) < NON_SPATIAL_SENTINEL);
+}
+
+inline uint8_t HexDistToBucket(int d) {
+    if (d < 0)   return 10u; // NON_SPATIAL
+    if (d <= 5)  return static_cast<uint8_t>(d); // 0..5
+    if (d <= 7)  return 6u;  // 6..7
+    if (d <= 11) return 7u;  // 8..11
+    if (d <= 17) return 8u;  // 12..17
+    return 9u;               // 18+
+}
+
+// Exact mutually-exclusive & exhaustive 6 cube wedges + SAME/NON_SPATIAL (6),
+// matching pure_civformer.py::_bucketize_hex_deltas bit-for-bit.
+inline uint8_t HexDeltaToDirSector(int dq, int dr, int ds) {
+    if (dq == 0 && dr == 0 && ds == 0) {
+        return 6u;
+    }
+    if (dq > 0 && dr <= 0 && ds < 0)  return 0u;
+    if (dq > 0 && dr < 0  && ds >= 0) return 1u;
+    if (dq <= 0 && dr < 0 && ds > 0)  return 2u;
+    if (dq < 0 && dr >= 0 && ds > 0)  return 3u;
+    if (dq < 0 && dr > 0  && ds <= 0) return 4u;
+    if (dq >= 0 && dr > 0 && ds < 0)  return 5u;
+    return 6u;
+}
+
+inline void ComputeHexRelBuckets(int16_t rel_q, int16_t rel_r, uint8_t& out_dist, uint8_t& out_dir) {
+    const int dq = static_cast<int>(rel_q);
+    const int dr = static_cast<int>(rel_r);
+    if (detail::AbsI(dq) >= NON_SPATIAL_SENTINEL || detail::AbsI(dr) >= NON_SPATIAL_SENTINEL) {
+        out_dist = 10u;
+        out_dir  = 6u;
+        return;
+    }
+    const int ds = -dq - dr;
+    const int d  = detail::Max3I(detail::AbsI(dq), detail::AbsI(dr), detail::AbsI(ds));
+    out_dist = HexDistToBucket(d);
+    out_dir  = (d > 0) ? HexDeltaToDirSector(dq, dr, ds) : 6u;
+}
+
+// Exact match with pure_civformer.py::compute_hex_bias_indices (cylindrical X-wrap along q).
+inline int ComputeHexDelta(int16_t q1,
+                           int16_t r1,
+                           int16_t q2,
+                           int16_t r2,
+                           int map_w,
+                           bool wrap_x,
+                           int& out_dq,
+                           int& out_dr,
+                           int& out_ds) {
+    int dq = static_cast<int>(q2) - static_cast<int>(q1);
+    const int dr = static_cast<int>(r2) - static_cast<int>(r1);
+    if (wrap_x && map_w > 0) {
+        const float xf = (static_cast<float>(dq) + 0.5f * static_cast<float>(dr)) / static_cast<float>(map_w);
+        const int k_base = static_cast<int>(std::nearbyint(xf));
+        const int dq0  = dq - k_base * map_w;
+        const int dq_m = dq0 - map_w;
+        const int dq_p = dq0 + map_w;
+
+        const int d0 = detail::Max3I(detail::AbsI(dq0),  detail::AbsI(dr), detail::AbsI(dq0 + dr));
+        const int dm = detail::Max3I(detail::AbsI(dq_m), detail::AbsI(dr), detail::AbsI(dq_m + dr));
+        const int dp = detail::Max3I(detail::AbsI(dq_p), detail::AbsI(dr), detail::AbsI(dq_p + dr));
+
+        int best_dq = (dm < d0) ? dq_m : dq0;
+        int best_d  = (dm < d0) ? dm : d0;
+        if (dp < best_d) {
+            best_dq = dq_p;
+        }
+        dq = best_dq;
+    }
+    const int ds = -dq - dr;
+    out_dq = dq;
+    out_dr = dr;
+    out_ds = ds;
+    return detail::Max3I(detail::AbsI(dq), detail::AbsI(dr), detail::AbsI(ds));
+}
+
+inline void ComputeHexBuckets(int16_t q1,
+                              int16_t r1,
+                              int16_t q2,
+                              int16_t r2,
+                              int map_w,
+                              bool wrap_x,
+                              uint8_t& out_dist,
+                              uint8_t& out_dir) {
+    if (!IsValidAxial(q1, r1) || !IsValidAxial(q2, r2)) {
+        out_dist = 10u;
+        out_dir  = 6u;
+        return;
+    }
+    int dq = 0, dr = 0, ds = 0;
+    const int d = ComputeHexDelta(q1, r1, q2, r2, map_w, wrap_x, dq, dr, ds);
+    out_dist = HexDistToBucket(d);
+    out_dir  = (d > 0) ? HexDeltaToDirSector(dq, dr, ds) : 6u;
+}
+
+// ============================================================================
+// WorldTokenSnapshot64 (L = 64, D_W = 24, Strict Human FoW)
+// ============================================================================
+
+struct WorldTokenSnapshot64 {
+    float    feat[L_WORLD][D_W];
+    uint8_t  type_id[L_WORLD];
+    uint8_t  mask[L_WORLD];
+    int16_t  hex_qr[L_WORLD][2];
+    uint8_t  rel_id[L_WORLD][L_WORLD]; // 0..3 pairwise relation bucket
+    int32_t  entity_id[L_WORLD];       // engine entity ID (city/unit/player/plotIdx), -1 if none
+    int16_t  map_w;
+    int16_t  map_h;
+    uint8_t  wrap_x;
+    uint8_t  reserved[3];
+    uint32_t world_epoch_id;
+    int32_t  turn;
+    int32_t  seat;
+
+    WorldTokenSnapshot64() {
+        Clear();
+    }
+
+    void Clear() {
+        std::memset(feat, 0, sizeof(feat));
+        std::memset(mask, 0, sizeof(mask));
+        std::memset(rel_id, REL_NEUTRAL_SITE, sizeof(rel_id));
+        for (int i = 0; i < L_WORLD; ++i) {
+            type_id[i]   = DefaultSlotType(i);
+            hex_qr[i][0] = NON_SPATIAL_COORD;
+            hex_qr[i][1] = NON_SPATIAL_COORD;
+            entity_id[i] = -1;
+        }
+        map_w          = 0;
+        map_h          = 0;
+        wrap_x         = 1u;
+        reserved[0]    = 0u;
+        reserved[1]    = 0u;
+        reserved[2]    = 0u;
+        world_epoch_id = 0u;
+        turn           = 0;
+        seat           = -1;
+    }
+
+    static uint8_t DefaultSlotType(int slot) {
+        if (slot == SLOT_EMP)  return static_cast<uint8_t>(TOK_EMP);
+        if (slot == SLOT_MEM)  return static_cast<uint8_t>(TOK_MEM);
+        if (slot == SLOT_PLAN) return static_cast<uint8_t>(TOK_PLAN);
+        if (slot < SLOT_ENEMY_CITY_START) return static_cast<uint8_t>(TOK_OWN_CITY);
+        if (slot < SLOT_OPP_START)        return static_cast<uint8_t>(TOK_ENEMY_CITY);
+        if (slot < SLOT_CS_START)         return static_cast<uint8_t>(TOK_OPP_CIV);
+        if (slot < SLOT_OWN_UNIT_START)   return static_cast<uint8_t>(TOK_CITY_STATE);
+        if (slot < SLOT_ENEMY_UNIT_START) return static_cast<uint8_t>(TOK_OWN_UNIT);
+        if (slot < SLOT_SETTLE_START)     return static_cast<uint8_t>(TOK_ENEMY_UNIT);
+        if (slot < SLOT_OVF_OWN)          return static_cast<uint8_t>(TOK_SETTLE);
+        return static_cast<uint8_t>(TOK_OVERFLOW);
+    }
+
+    int CountActive() const {
+        int c = 0;
+        for (int i = 0; i < L_WORLD; ++i) {
+            if (mask[i] != 0u) ++c;
+        }
+        return c;
+    }
+
+    // Populates pairwise rel_id[64][64] from per-slot allegiance codes:
+    //   slot_side[i]: 0 = own, 1 = war_enemy/barb, 2 = peace_civ/cs, 3 = neutral/settle
+    void PopulatePairwiseRelations(const uint8_t slot_side[L_WORLD]) {
+        for (int i = 0; i < L_WORLD; ++i) {
+            const uint8_t si = slot_side[i];
+            for (int j = 0; j < L_WORLD; ++j) {
+                const uint8_t sj = slot_side[j];
+                if (mask[i] == 0u || mask[j] == 0u || si == 3u || sj == 3u) {
+                    rel_id[i][j] = static_cast<uint8_t>(REL_NEUTRAL_SITE);
+                } else if (si == 0u && sj == 0u) {
+                    rel_id[i][j] = static_cast<uint8_t>(REL_OWN_OWN);
+                } else if ((si == 0u && sj == 1u) || (si == 1u && sj == 0u)) {
+                    rel_id[i][j] = static_cast<uint8_t>(REL_OWN_WAR_ENEMY);
+                } else if ((si == 0u && sj == 2u) || (si == 2u && sj == 0u)) {
+                    rel_id[i][j] = static_cast<uint8_t>(REL_OWN_PEACE_CIV);
+                } else if (si == sj) {
+                    rel_id[i][j] = static_cast<uint8_t>(REL_OWN_PEACE_CIV);
+                } else {
+                    rel_id[i][j] = static_cast<uint8_t>(REL_NEUTRAL_SITE);
+                }
+            }
+        }
+    }
+};
+
+// ============================================================================
+// Two-Tier Dirty-Epoch World Cache
+// ============================================================================
+
+enum DirtyReason {
+    DIRTY_NONE             = 0,
+    DIRTY_TURN_START       = 1,
+    DIRTY_PHASE_CITIES     = 2,
+    DIRTY_PHASE_UNITS      = 3,
+    DIRTY_CITY_MUTATION    = 4,
+    DIRTY_DIPLO_WAR_PEACE  = 5,
+    DIRTY_UNIT_KILL_SPAWN  = 6,
+    DIRTY_ENEMY_REVEALED_4 = 7,
+    DIRTY_MOVE_CAP_8       = 8,
+    DIRTY_MANUAL_FORCE     = 9
+};
+
+struct WorldEncodeCache {
+    uint32_t    last_epoch_id;
+    int32_t     last_turn;
+    int32_t     moves_since_encode;
+    bool        dirty_flag;
+    bool        has_encoded;
+    DirtyReason last_dirty_reason;
+
+    WorldTokenSnapshot64 snapshot;
+    uint8_t     alive_mask[L_WORLD]; // dead-entity guard mask
+
+    // Tier-1 cached representations
+    float       H_world[L_WORLD][MAX_D_MODEL];
+    // Pre-projected Cross-Attention K, V per action layer: ca_kv(norm_ca_kv(H_world))
+    float       K_ca[MAX_ACTION_LAYERS][L_WORLD][MAX_D_MODEL];
+    float       V_ca[MAX_ACTION_LAYERS][L_WORLD][MAX_D_MODEL];
+
+    // Turn-level recurrent memory and differentiable [PLAN] posture
+    float       mem[MAX_D_MEM];
+    float       plan_probs[NUM_PLAN_CATS];
+
+    // Baseline treasury/faith/happiness captured at world_epoch for live deltas in [ACT]
+    int32_t     epoch_gold;
+    int32_t     epoch_faith;
+    int32_t     epoch_happiness;
+
+    // Diagnostics
+    uint64_t    total_world_encodes;
+    uint64_t    total_action_scores;
+
+    WorldEncodeCache() {
+        Reset();
+    }
+
+    void Reset() {
+        last_epoch_id       = 0u;
+        last_turn           = -1;
+        moves_since_encode  = 0;
+        dirty_flag          = true;
+        has_encoded         = false;
+        last_dirty_reason   = DIRTY_TURN_START;
+        snapshot.Clear();
+        std::memset(alive_mask, 0, sizeof(alive_mask));
+        std::memset(H_world, 0, sizeof(H_world));
+        std::memset(K_ca, 0, sizeof(K_ca));
+        std::memset(V_ca, 0, sizeof(V_ca));
+        std::memset(mem, 0, sizeof(mem));
+        for (int i = 0; i < NUM_PLAN_CATS; ++i) {
+            plan_probs[i] = 1.0f / static_cast<float>(NUM_PLAN_CATS);
+        }
+        epoch_gold          = 0;
+        epoch_faith         = 0;
+        epoch_happiness     = 0;
+        total_world_encodes = 0ULL;
+        total_action_scores = 0ULL;
+    }
+
+    void MarkDirty(DirtyReason reason) {
+        dirty_flag        = true;
+        last_dirty_reason = reason;
+    }
+
+    bool IsDirty() const {
+        return dirty_flag || !has_encoded;
+    }
+
+    void OnTurnStart(int turn) {
+        last_turn          = turn;
+        moves_since_encode = 0;
+        MarkDirty(DIRTY_TURN_START);
+    }
+
+    void OnPhaseEntry(bool isUnitsPhase) {
+        MarkDirty(isUnitsPhase ? DIRTY_PHASE_UNITS : DIRTY_PHASE_CITIES);
+    }
+
+    void OnUnitMoved(bool revealedNewEnemyWithin4Hexes) {
+        ++moves_since_encode;
+        if (revealedNewEnemyWithin4Hexes) {
+            MarkDirty(DIRTY_ENEMY_REVEALED_4);
+        } else if (moves_since_encode >= 8) {
+            MarkDirty(DIRTY_MOVE_CAP_8);
+        }
+    }
+
+    void MarkEntityDead(int32_t engineEntityId) {
+        if (engineEntityId >= 0) {
+            for (int i = SLOT_OWN_CITY_START; i < SLOT_OVF_OWN; ++i) {
+                if (snapshot.entity_id[i] == engineEntityId) {
+                    alive_mask[i] = 0u;
+                }
+            }
+        }
+        MarkDirty(DIRTY_UNIT_KILL_SPAWN);
+    }
+
+    int ResolvePointerSlot(int32_t targetEntityId, int16_t targetQ, int16_t targetR) const {
+        if (targetEntityId >= 0) {
+            for (int i = SLOT_OWN_CITY_START; i < SLOT_OVF_OWN; ++i) {
+                if (alive_mask[i] != 0u && snapshot.entity_id[i] == targetEntityId) {
+                    return i;
+                }
+            }
+        }
+        if (IsValidAxial(targetQ, targetR)) {
+            for (int i = SLOT_OWN_CITY_START; i < SLOT_OVF_OWN; ++i) {
+                if (alive_mask[i] != 0u &&
+                    snapshot.hex_qr[i][0] == targetQ &&
+                    snapshot.hex_qr[i][1] == targetR) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+};
+
+// ============================================================================
+// CVFC v1 Binary Header & Exact Weight Layout (1:1 with pure_civformer.py)
+// ============================================================================
+
+struct CVFCHeader {
+    uint32_t magic;         // [0]  0x43465643 ("CVFC")
+    uint32_t version;       // [1]  1
+    uint32_t arch_type;     // [2]  0 = PureCivFormer, 1 = DeepSetsPoolNet
+    uint32_t d_model;       // [3]  128
+    uint32_t n_heads;       // [4]  4
+    uint32_t world_layers;  // [5]  4
+    uint32_t action_layers; // [6]  2
+    uint32_t d_ffn_world;   // [7]  384 (PureCivFormer) | 528 (DeepSetsPoolNet)
+    uint32_t d_ffn_action;  // [8]  384
+    uint32_t l_world;       // [9]  64
+    uint32_t d_world_in;    // [10] 24
+    uint32_t d_mem;         // [11] 64
+    uint32_t n_plans;       // [12] 10
+    uint32_t n_subsystems;  // [13] 15
+    uint32_t n_verbs;       // [14] 64
+    uint32_t total_floats;  // [15] exact count of float32 values following header
+
+    CVFCHeader()
+        : magic(CVFC_MAGIC),
+          version(CVFC_VERSION),
+          arch_type(ARCH_PURE_CIVFORMER),
+          d_model(128u),
+          n_heads(4u),
+          world_layers(4u),
+          action_layers(2u),
+          d_ffn_world(384u),
+          d_ffn_action(384u),
+          l_world(static_cast<uint32_t>(L_WORLD)),
+          d_world_in(static_cast<uint32_t>(D_W)),
+          d_mem(64u),
+          n_plans(static_cast<uint32_t>(NUM_PLAN_CATS)),
+          n_subsystems(static_cast<uint32_t>(NUM_SUBSYSTEMS)),
+          n_verbs(static_cast<uint32_t>(NUM_VERBS)),
+          total_floats(0u) {}
+
+    bool IsShapeValid() const {
+        if (magic != CVFC_MAGIC || version != CVFC_VERSION) return false;
+        if (arch_type != ARCH_PURE_CIVFORMER && arch_type != ARCH_DEEPSETS_POOL) return false;
+        if (d_model == 0u || d_model > static_cast<uint32_t>(MAX_D_MODEL)) return false;
+        if (n_heads == 0u || n_heads > static_cast<uint32_t>(MAX_N_HEADS)) return false;
+        if (d_model % n_heads != 0u) return false;
+        if (world_layers == 0u || world_layers > static_cast<uint32_t>(MAX_WORLD_LAYERS)) return false;
+        if (action_layers == 0u || action_layers > static_cast<uint32_t>(MAX_ACTION_LAYERS)) return false;
+        if (d_ffn_world == 0u || d_ffn_world > static_cast<uint32_t>(MAX_D_FFN)) return false;
+        if (d_ffn_action == 0u || d_ffn_action > static_cast<uint32_t>(MAX_D_FFN)) return false;
+        if (l_world != static_cast<uint32_t>(L_WORLD)) return false;
+        if (d_world_in != static_cast<uint32_t>(D_W)) return false;
+        if (d_mem == 0u || d_mem > static_cast<uint32_t>(MAX_D_MEM)) return false;
+        if (n_plans != static_cast<uint32_t>(NUM_PLAN_CATS)) return false;
+        if (n_subsystems != static_cast<uint32_t>(NUM_SUBSYSTEMS)) return false;
+        if (n_verbs != static_cast<uint32_t>(NUM_VERBS)) return false;
+        return true;
+    }
+};
+
+// Exact deterministic flat-float count matching pure_civformer.py::iter_inference_tensors().
+inline size_t ExpectedCVFCFloats(const CVFCHeader& h) {
+    const size_t d    = h.d_model;
+    const size_t nh   = h.n_heads;
+    const size_t nw   = h.world_layers;
+    const size_t na   = h.action_layers;
+    const size_t dfw  = h.d_ffn_world;
+    const size_t dfa  = h.d_ffn_action;
+    const size_t dw   = h.d_world_in;
+    const size_t dm   = h.d_mem;
+    const size_t np   = h.n_plans;
+    const size_t nsub = h.n_subsystems;
+    const size_t nv   = h.n_verbs;
+
+    size_t n = 0;
+
+    // 1. World input & memory/plan embeddings
+    n += d * dw + d;                     // world_in_fc1.weight [d, 24], bias [d]
+    n += d * d + d;                      // world_in_fc2.weight [d, d],  bias [d]
+    n += NUM_WORLD_TYPES * d;            // world_type_emb.weight [16, d]
+    n += d;                              // world_in_norm.weight [d]
+    n += d * dm + d;                     // mem_to_tok.weight [d, dm], bias [d]
+    n += d * (d + dm) + d;               // plan_fc1.weight [d, d+dm], bias [d]
+    n += np * d + np;                    // plan_fc2.weight [np, d],   bias [np]
+    n += np * d;                         // plan_basis [np, d]
+    if (h.arch_type == ARCH_DEEPSETS_POOL) {
+        n += (NUM_DIST_BUCKETS * NUM_DIR_SECTORS) * d; // rel_cap_emb.weight [77, d]
+    }
+
+    // 2. World Encoder (nw layers)
+    if (h.arch_type == ARCH_PURE_CIVFORMER) {
+        for (size_t l = 0; l < nw; ++l) {
+            n += d;                                    // norm1.weight [d]
+            n += (3 * d) * d;                          // qkv.weight [3*d, d]
+            n += d * d;                                // out_proj.weight [d, d]
+            n += nh * NUM_DIST_BUCKETS * NUM_DIR_SECTORS; // hex_bias_geom [nh, 11, 7]
+            n += nh * NUM_REL_BUCKETS;                 // hex_bias_rel [nh, 4]
+            n += d;                                    // norm2.weight [d]
+            n += 3 * dfw * d;                          // ffn.w_gate, w_up, w_down
+        }
+    } else {
+        for (size_t l = 0; l < nw; ++l) {
+            n += d;            // norm1.weight [d]
+            n += d + 1;        // pool_gate.weight [1, d], bias [1]
+            n += d * (3 * d);  // pool_proj.weight [d, 3*d]
+            n += d;            // norm2.weight [d]
+            n += 3 * dfw * d;  // ffn.w_gate, w_up, w_down
+        }
+    }
+
+    // 3. World Final Norm + Summary/PMA + Turn-Level GRU [MEM]
+    n += d; // world_final_norm.weight [d]
+    if (h.arch_type == ARCH_PURE_CIVFORMER) {
+        n += NUM_PMA_SEEDS * d;           // world_pma.seeds [4, d]
+        n += d + d;                       // norm_q.weight [d], norm_kv.weight [d]
+        n += d * d;                       // q_proj.weight [d, d]
+        n += (2 * d) * d;                 // kv_proj.weight [2*d, d]
+        n += d * d;                       // out_proj.weight [d, d]
+        n += d * (NUM_PMA_SEEDS * d) + d; // summary_proj.weight [d, 4*d], bias [d]
+    } else {
+        n += d * (2 * d) + d;             // world_summary_proj.weight [d, 2*d], bias [d]
+    }
+    // mem_gru: weight_ih [3*dm, 2*d], weight_hh [3*dm, dm], bias_ih [3*dm], bias_hh [3*dm]
+    n += (3 * dm) * (2 * d) + (3 * dm) * dm + (3 * dm) + (3 * dm);
+
+    // 4. Live [ACT] & Candidate Tokenization
+    n += d * D_ACT + d;                   // act_fc1.weight [d, 16], bias [d]
+    n += d * d + d;                       // act_fc2.weight [d, d],  bias [d]
+    n += d;                               // act_norm.weight [d]
+    n += d * D_CAND + d;                  // cand_fc1.weight [d, 16], bias [d]
+    n += d * d + d;                       // cand_fc2.weight [d, d],  bias [d]
+    n += nsub * d;                        // sub_emb.weight [15, d]
+    n += nv * d;                          // verb_emb.weight [64, d]
+    n += (NUM_DIST_BUCKETS * NUM_DIR_SECTORS) * d; // rel_act_emb.weight [77, d]
+    n += d * d;                           // ptr_proj.weight [d, d]
+    n += d;                               // null_ptr_emb [d]
+    n += d;                               // cand_in_norm.weight [d]
+    n += nsub * d;                        // sub_film_gamma.weight [15, d]
+    n += nsub * d;                        // sub_film_beta.weight [15, d]
+
+    // 5. Unified Action Decoder (na layers)
+    if (h.arch_type == ARCH_PURE_CIVFORMER) {
+        for (size_t l = 0; l < na; ++l) {
+            n += d;                                    // norm_sa.weight [d]
+            n += (3 * d) * d;                          // sa_qkv.weight [3*d, d]
+            n += d * d;                                // sa_out.weight [d, d]
+            n += d + d;                                // norm_ca_q.weight [d], norm_ca_kv.weight [d]
+            n += d * d;                                // ca_q.weight [d, d]
+            n += (2 * d) * d;                          // ca_kv.weight [2*d, d]
+            n += d * d;                                // ca_out.weight [d, d]
+            n += nh * NUM_DIST_BUCKETS * NUM_DIR_SECTORS; // ca_hex_bias_geom [nh, 11, 7]
+            n += d;                                    // norm_ffn.weight [d]
+            n += 3 * dfa * d;                          // ffn.w_gate, w_up, w_down
+        }
+    } else {
+        for (size_t l = 0; l < na; ++l) {
+            n += d;            // norm_fuse.weight [d]
+            n += d * (6 * d);  // fuse_proj.weight [d, 6*d]
+            n += d;            // norm_ffn.weight [d]
+            n += 3 * dfa * d;  // ffn.w_gate, w_up, w_down
+        }
+    }
+
+    // 6. Shared Scalar Logit Head & Calibrated Domain Temperature Scale
+    n += d;                // logit_norm.weight [d]
+    n += d * d + d;        // logit_hid.weight [d, d], bias [d]
+    n += d + 1;            // logit_out.weight [1, d], bias [1]
+    n += BILINEAR_DIM * d; // act_q.weight [32, d]
+    n += BILINEAR_DIM * d; // cand_k.weight [32, d]
+    n += nsub;             // domain_temp_scale [15]
+
+    return n;
+}
+
+// ============================================================================
+// Allocation-Free Compute Kernels (Deterministic FP32 + Optional AVX2 / NEON)
+// ============================================================================
+
+namespace kernels {
+
+inline float Dot(const float* a, const float* b, int n) {
+#if defined(__AVX2__)
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+        acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8)));
+    }
+    for (; i + 8 <= n; i += 8) {
+        acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    alignas(32) float tmp[8];
+    _mm256_store_ps(tmp, acc0);
+    float sum = (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]) + (tmp[4] + tmp[5]) + (tmp[6] + tmp[7]);
+    for (; i < n; ++i) {
+        sum += a[i] * b[i];
+    }
+    return sum;
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        acc0 = vaddq_f32(acc0, vmulq_f32(vld1q_f32(a + i), vld1q_f32(b + i)));
+        acc1 = vaddq_f32(acc1, vmulq_f32(vld1q_f32(a + i + 4), vld1q_f32(b + i + 4)));
+    }
+    for (; i + 4 <= n; i += 4) {
+        acc0 = vaddq_f32(acc0, vmulq_f32(vld1q_f32(a + i), vld1q_f32(b + i)));
+    }
+    acc0 = vaddq_f32(acc0, acc1);
+    float tmp[4];
+    vst1q_f32(tmp, acc0);
+    float sum = (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]);
+    for (; i < n; ++i) {
+        sum += a[i] * b[i];
+    }
+    return sum;
+#else
+    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        sum0 += a[i]     * b[i];
+        sum1 += a[i + 1] * b[i + 1];
+        sum2 += a[i + 2] * b[i + 2];
+        sum3 += a[i + 3] * b[i + 3];
+    }
+    float sum = (sum0 + sum1) + (sum2 + sum3);
+    for (; i < n; ++i) {
+        sum += a[i] * b[i];
+    }
+    return sum;
+#endif
+}
+
+// y[out_dim] = W[out_dim, in_dim] * x[in_dim] + (b ? b[out_dim] : 0)
+inline void Gemv(const float* W, const float* x, const float* b, float* y, int out_dim, int in_dim) {
+    for (int o = 0; o < out_dim; ++o) {
+        const float acc = Dot(W + static_cast<size_t>(o) * static_cast<size_t>(in_dim), x, in_dim);
+        y[o] = (b != NULL) ? (acc + b[o]) : acc;
+    }
+}
+
+// y[out_dim] += W[out_dim, in_dim] * x[in_dim]
+inline void GemvAccum(const float* W, const float* x, float* y, int out_dim, int in_dim) {
+    for (int o = 0; o < out_dim; ++o) {
+        y[o] += Dot(W + static_cast<size_t>(o) * static_cast<size_t>(in_dim), x, in_dim);
+    }
+}
+
+// Strided GEMV slice for fused matrices like fuse_proj[d, 6*d]:
+// y[o] = sum_i W[o * row_stride + col_offset + i] * x[i]
+inline void GemvStrided(const float* W,
+                        int row_stride,
+                        int col_offset,
+                        const float* x,
+                        float* y,
+                        int out_dim,
+                        int in_dim,
+                        bool accumulate) {
+    for (int o = 0; o < out_dim; ++o) {
+        const float* row = W + static_cast<size_t>(o) * static_cast<size_t>(row_stride) + static_cast<size_t>(col_offset);
+        const float acc = Dot(row, x, in_dim);
+        if (accumulate) y[o] += acc;
+        else            y[o]  = acc;
+    }
+}
+
+inline void RMSNorm(const float* x, const float* gain, float* out, int d, float eps = RMS_EPS) {
+    const float ss = Dot(x, x, d) / static_cast<float>(d);
+    const float inv_rms = 1.0f / std::sqrt(ss + eps);
+#if defined(__AVX2__)
+    const __m256 vscale = _mm256_set1_ps(inv_rms);
+    int i = 0;
+    for (; i + 8 <= d; i += 8) {
+        const __m256 vx = _mm256_loadu_ps(x + i);
+        const __m256 vg = _mm256_loadu_ps(gain + i);
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(_mm256_mul_ps(vx, vscale), vg));
+    }
+    for (; i < d; ++i) {
+        out[i] = x[i] * inv_rms * gain[i];
+    }
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    const float32x4_t vscale = vdupq_n_f32(inv_rms);
+    int i = 0;
+    for (; i + 4 <= d; i += 4) {
+        const float32x4_t vx = vld1q_f32(x + i);
+        const float32x4_t vg = vld1q_f32(gain + i);
+        vst1q_f32(out + i, vmulq_f32(vmulq_f32(vx, vscale), vg));
+    }
+    for (; i < d; ++i) {
+        out[i] = x[i] * inv_rms * gain[i];
+    }
+#else
+    for (int i = 0; i < d; ++i) {
+        out[i] = x[i] * inv_rms * gain[i];
+    }
+#endif
+}
+
+inline void SoftmaxInPlace(float* x, int n) {
+    if (n <= 0) return;
+    float mx = x[0];
+    for (int i = 1; i < n; ++i) {
+        if (x[i] > mx) mx = x[i];
+    }
+    float sum = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        const float z = x[i] - mx;
+        const float e = (z < -60.0f) ? 0.0f : std::exp(z);
+        x[i] = e;
+        sum += e;
+    }
+    const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+    for (int i = 0; i < n; ++i) {
+        x[i] *= inv;
+    }
+}
+
+inline void MaskedSoftmaxInPlace(float* x, const uint8_t* mask, int n) {
+    float mx = -1e30f;
+    bool anyValid = false;
+    for (int i = 0; i < n; ++i) {
+        if (mask[i] != 0u) {
+            if (!anyValid || x[i] > mx) {
+                mx = x[i];
+                anyValid = true;
+            }
+        }
+    }
+    if (!anyValid) {
+        for (int i = 0; i < n; ++i) x[i] = 0.0f;
+        return;
+    }
+    float sum = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        if (mask[i] != 0u) {
+            const float z = x[i] - mx;
+            const float e = (z < -60.0f) ? 0.0f : std::exp(z);
+            x[i] = e;
+            sum += e;
+        } else {
+            x[i] = 0.0f;
+        }
+    }
+    const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+    for (int i = 0; i < n; ++i) {
+        x[i] *= inv;
+    }
+}
+
+inline void SwiGLUResidual(const float* x,
+                           const float* W_gate,
+                           const float* W_up,
+                           const float* W_down,
+                           float* gate_buf,
+                           float* up_buf,
+                           float* y_accum,
+                           int d,
+                           int df) {
+    Gemv(W_gate, x, NULL, gate_buf, df, d);
+    Gemv(W_up, x, NULL, up_buf, df, d);
+    for (int i = 0; i < df; ++i) {
+        gate_buf[i] = detail::SiLUF(gate_buf[i]) * up_buf[i];
+    }
+    GemvAccum(W_down, gate_buf, y_accum, d, df);
+}
+
+inline void Axpy(float alpha, const float* x, float* y, int n) {
+#if defined(__AVX2__)
+    const __m256 va = _mm256_set1_ps(alpha);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(y + i, _mm256_add_ps(_mm256_loadu_ps(y + i), _mm256_mul_ps(va, _mm256_loadu_ps(x + i))));
+    }
+    for (; i < n; ++i) {
+        y[i] += alpha * x[i];
+    }
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    const float32x4_t va = vdupq_n_f32(alpha);
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        vst1q_f32(y + i, vaddq_f32(vld1q_f32(y + i), vmulq_f32(va, vld1q_f32(x + i))));
+    }
+    for (; i < n; ++i) {
+        y[i] += alpha * x[i];
+    }
+#else
+    for (int i = 0; i < n; ++i) {
+        y[i] += alpha * x[i];
+    }
+#endif
+}
+
+inline void MaskedMeanMaxPool(const float (*x)[MAX_D_MODEL],
+                              const uint8_t* mask,
+                              int n,
+                              int d,
+                              float* out_mean,
+                              float* out_max) {
+    std::memset(out_mean, 0, static_cast<size_t>(d) * sizeof(float));
+    bool anyValid = false;
+    int count = 0;
+    for (int i = 0; i < n; ++i) {
+        if (mask[i] == 0u) continue;
+        ++count;
+        if (!anyValid) {
+            std::memcpy(out_max, x[i], static_cast<size_t>(d) * sizeof(float));
+            anyValid = true;
+        }
+        for (int j = 0; j < d; ++j) {
+            out_mean[j] += x[i][j];
+            if (x[i][j] > out_max[j]) out_max[j] = x[i][j];
+        }
+    }
+    if (count > 0) {
+        const float inv = 1.0f / static_cast<float>(count);
+        for (int j = 0; j < d; ++j) out_mean[j] *= inv;
+    } else {
+        std::memset(out_max, 0, static_cast<size_t>(d) * sizeof(float));
+    }
+}
+
+} // namespace kernels
+
+// ============================================================================
+// PureCivFormer / DeepSetsPoolNet Deterministic FP32 Inference Engine
+// ============================================================================
+
+struct ActionInputs {
+    int      sub_id;
+    float    act_feat[D_ACT];
+    int16_t  act_qr[2];
+    int      num_cands;
+    float    cand_feat[MAX_CANDS][D_CAND];
+    uint8_t  cand_verb[MAX_CANDS];
+    int8_t   cand_ptr[MAX_CANDS];        // -1 = null ptr, else 0..63
+    int16_t  cand_rel_qr[MAX_CANDS][2];  // relative axial (dq, dr) from act_qr (NON_SPATIAL_REL_VAL if none)
+    uint8_t  legal_mask[MAX_CANDS];      // 1 = legal, 0 = illegal
+
+    ActionInputs() {
+        Clear();
+    }
+
+    void Clear() {
+        sub_id = 0;
+        std::memset(act_feat, 0, sizeof(act_feat));
+        act_qr[0] = NON_SPATIAL_COORD;
+        act_qr[1] = NON_SPATIAL_COORD;
+        num_cands = 0;
+        std::memset(cand_feat, 0, sizeof(cand_feat));
+        std::memset(cand_verb, 0, sizeof(cand_verb));
+        std::memset(cand_ptr, -1, sizeof(cand_ptr));
+        for (int k = 0; k < MAX_CANDS; ++k) {
+            cand_rel_qr[k][0] = NON_SPATIAL_REL_VAL;
+            cand_rel_qr[k][1] = NON_SPATIAL_REL_VAL;
+            legal_mask[k]     = 0u;
+        }
+    }
+};
+
+// Fixed-size scratch workspace: ZERO heap allocations during EncodeWorld / ScoreActions!
+struct InferenceScratch {
+    float   x_buf[L_WORLD][MAX_D_MODEL];
+    float   xn_buf[L_WORLD][MAX_D_MODEL];
+    float   q_buf[L_WORLD][MAX_D_MODEL];
+    float   k_buf[L_WORLD][MAX_D_MODEL];
+    float   v_buf[L_WORLD][MAX_D_MODEL];
+    float   attn_out[L_WORLD][MAX_D_MODEL];
+    float   attn_scores[L_WORLD];
+    float   ffn_gate[MAX_D_FFN];
+    float   ffn_up[MAX_D_FFN];
+
+    // DeepSets world pool scratch
+    float   pool_scores[L_WORLD];
+    float   pool_3d[3 * MAX_D_MODEL];
+    float   pool_out[MAX_D_MODEL];
+
+    // Pairwise hex buckets for L_WORLD x L_WORLD
+    uint8_t dist_mat[L_WORLD][L_WORLD];
+    uint8_t dir_mat[L_WORLD][L_WORLD];
+
+    // PMA + GRU scratch
+    float   pma_k[L_WORLD][MAX_D_MODEL];
+    float   pma_v[L_WORLD][MAX_D_MODEL];
+    float   pma_concat[NUM_PMA_SEEDS * MAX_D_MODEL];
+    float   pma_out[MAX_D_MODEL];
+    float   gru_in[2 * MAX_D_MODEL];
+    float   gru_gi[3 * MAX_D_MEM];
+    float   gru_gh[3 * MAX_D_MEM];
+
+    // Action decoder scratch
+    float   h_act[MAX_D_MODEL];
+    float   ca_k_act[MAX_D_MODEL];
+    float   ca_v_act[MAX_D_MODEL];
+    float   c_buf[MAX_CANDS][MAX_D_MODEL];
+    float   cn_buf[MAX_CANDS][MAX_D_MODEL];
+    float   cq_buf[MAX_CANDS][MAX_D_MODEL];
+    float   ck_buf[MAX_CANDS][MAX_D_MODEL];
+    float   cv_buf[MAX_CANDS][MAX_D_MODEL];
+    float   c_attn_out[MAX_CANDS][MAX_D_MODEL];
+    float   ca_scores[L_WORLD_PLUS_ACT];
+    uint8_t ca_mask[L_WORLD_PLUS_ACT];
+    uint8_t ca_dist[MAX_CANDS][L_WORLD_PLUS_ACT];
+    uint8_t ca_dir[MAX_CANDS][L_WORLD_PLUS_ACT];
+    float   world_mean[MAX_D_MODEL];
+    float   world_max[MAX_D_MODEL];
+    float   cand_mean[MAX_D_MODEL];
+    float   cand_max[MAX_D_MODEL];
+    float   ds_ctx_5d[5 * MAX_D_MODEL];
+    float   ds_ctx_proj[MAX_D_MODEL];
+    float   head_hid[MAX_D_MODEL];
+    float   q_act_bi[BILINEAR_DIM];
+    float   k_cand_bi[BILINEAR_DIM];
+};
+
+class PureCivFormerInference {
+public:
+    PureCivFormerInference()
+        : m_loaded(false), m_hdr(), m_weights(), m_ptrs(), m_scratch() {}
+
+    bool IsLoaded() const { return m_loaded; }
+    const CVFCHeader& Header() const { return m_hdr; }
+
+    bool LoadFromMemory(const CVFCHeader& hdr, const float* data, size_t numFloats) {
+        if (!hdr.IsShapeValid() || data == NULL) {
+            return false;
+        }
+        const size_t expected = ExpectedCVFCFloats(hdr);
+        if (numFloats != expected) {
+            return false;
+        }
+        if (hdr.total_floats != 0u && static_cast<size_t>(hdr.total_floats) != expected) {
+            return false;
+        }
+        m_hdr              = hdr;
+        m_hdr.total_floats = static_cast<uint32_t>(expected);
+        m_weights.assign(data, data + expected);
+        BindWeightPointers();
+        m_loaded = true;
+        return true;
+    }
+
+    bool LoadFromFile(const std::string& path) {
+        if (path.empty()) return false;
+        std::FILE* fp = std::fopen(path.c_str(), "rb");
+        if (fp == NULL) return false;
+        CVFCHeader hdr;
+        if (std::fread(&hdr, sizeof(hdr), 1, fp) != 1 || !hdr.IsShapeValid()) {
+            std::fclose(fp);
+            return false;
+        }
+        const size_t expected = ExpectedCVFCFloats(hdr);
+        if (static_cast<size_t>(hdr.total_floats) != expected) {
+            std::fclose(fp);
+            return false;
+        }
+        std::vector<float> buf(expected, 0.0f);
+        const size_t got = std::fread(&buf[0], sizeof(float), expected, fp);
+        std::fclose(fp);
+        if (got != expected) return false;
+
+        m_hdr = hdr;
+        m_weights.swap(buf);
+        BindWeightPointers();
+        m_loaded = true;
+        return true;
+    }
+
+    bool SaveToFile(const std::string& path) const {
+        if (!m_loaded || path.empty()) return false;
+        std::FILE* fp = std::fopen(path.c_str(), "wb");
+        if (fp == NULL) return false;
+        const bool ok = (std::fwrite(&m_hdr, sizeof(m_hdr), 1, fp) == 1) &&
+                        (std::fwrite(&m_weights[0], sizeof(float), m_weights.size(), fp) == m_weights.size());
+        std::fclose(fp);
+        return ok;
+    }
+
+    // Tier-1 Full World Encode (ZERO heap allocations!).
+    // Updates cache.H_world, cache.plan_probs, cache.K_ca/V_ca (Tier-1 pre-projection),
+    // cache.snapshot, cache.alive_mask, and (when update_turn_mem == true) cache.mem via GRU.
+    bool EncodeWorld(const WorldTokenSnapshot64& snap,
+                     WorldEncodeCache& cache,
+                     bool update_turn_mem = true) const {
+        if (!m_loaded) return false;
+        return EncodeWorldWithScratch(snap, cache, m_scratch, update_turn_mem);
+    }
+
+    bool EncodeWorldWithScratch(const WorldTokenSnapshot64& snap,
+                                WorldEncodeCache& cache,
+                                InferenceScratch& sc,
+                                bool update_turn_mem = true) const {
+        if (!m_loaded) return false;
+
+        const int d    = static_cast<int>(m_hdr.d_model);
+        const int nh   = static_cast<int>(m_hdr.n_heads);
+        const int dh   = d / nh;
+        const int nw   = static_cast<int>(m_hdr.world_layers);
+        const int na   = static_cast<int>(m_hdr.action_layers);
+        const int dfw  = static_cast<int>(m_hdr.d_ffn_world);
+        const int dm   = static_cast<int>(m_hdr.d_mem);
+        const int np   = static_cast<int>(m_hdr.n_plans);
+        const int mapW = (snap.wrap_x != 0u && snap.map_w > 0) ? static_cast<int>(snap.map_w) : 0;
+        const bool wrapX = (mapW > 0);
+
+        cache.snapshot = snap;
+        for (int i = 0; i < L_WORLD; ++i) {
+            cache.alive_mask[i] = snap.mask[i];
+        }
+
+        // 1. Build initial world input tokens (_build_world_input_tokens)
+        float tmp_h[MAX_D_MODEL];
+        float h_emp_raw[MAX_D_MODEL];
+        for (int i = 0; i < L_WORLD; ++i) {
+            if (i == SLOT_EMP || (i >= SLOT_OWN_CITY_START && snap.mask[i] != 0u)) {
+                kernels::Gemv(m_ptrs.world_in_fc1_w, snap.feat[i], m_ptrs.world_in_fc1_b, tmp_h, d, D_W);
+                for (int j = 0; j < d; ++j) tmp_h[j] = detail::SiLUF(tmp_h[j]);
+                kernels::Gemv(m_ptrs.world_in_fc2_w, tmp_h, m_ptrs.world_in_fc2_b, sc.x_buf[i], d, d);
+            } else {
+                std::memset(sc.x_buf[i], 0, static_cast<size_t>(d) * sizeof(float));
+            }
+        }
+        std::memcpy(h_emp_raw, sc.x_buf[SLOT_EMP], static_cast<size_t>(d) * sizeof(float));
+
+        // [MEM] token at slot 1
+        kernels::Gemv(m_ptrs.mem_to_tok_w, cache.mem, m_ptrs.mem_to_tok_b, sc.x_buf[SLOT_MEM], d, dm);
+
+        // Differentiable [PLAN] token at slot 2 from [EMP]_raw || mem_prev
+        float plan_in[MAX_D_MODEL + MAX_D_MEM];
+        std::memcpy(plan_in, h_emp_raw, static_cast<size_t>(d) * sizeof(float));
+        std::memcpy(plan_in + d, cache.mem, static_cast<size_t>(dm) * sizeof(float));
+        kernels::Gemv(m_ptrs.plan_fc1_w, plan_in, m_ptrs.plan_fc1_b, tmp_h, d, d + dm);
+        for (int j = 0; j < d; ++j) tmp_h[j] = detail::SiLUF(tmp_h[j]);
+        kernels::Gemv(m_ptrs.plan_fc2_w, tmp_h, m_ptrs.plan_fc2_b, cache.plan_probs, np, d);
+        kernels::SoftmaxInPlace(cache.plan_probs, np);
+
+        std::memset(sc.x_buf[SLOT_PLAN], 0, static_cast<size_t>(d) * sizeof(float));
+        for (int c = 0; c < np; ++c) {
+            kernels::Axpy(cache.plan_probs[c],
+                          m_ptrs.plan_basis + static_cast<size_t>(c) * static_cast<size_t>(d),
+                          sc.x_buf[SLOT_PLAN], d);
+        }
+
+        // Add world_type_emb + world_in_norm + world_mask
+        for (int i = 0; i < L_WORLD; ++i) {
+            if (snap.mask[i] == 0u) {
+                std::memset(sc.x_buf[i], 0, static_cast<size_t>(d) * sizeof(float));
+                continue;
+            }
+            const int tid = (snap.type_id[i] < NUM_WORLD_TYPES) ? static_cast<int>(snap.type_id[i]) : 0;
+            const float* te = m_ptrs.world_type_emb + static_cast<size_t>(tid) * static_cast<size_t>(d);
+            for (int j = 0; j < d; ++j) tmp_h[j] = sc.x_buf[i][j] + te[j];
+            kernels::RMSNorm(tmp_h, m_ptrs.world_in_norm, sc.x_buf[i], d);
+        }
+
+        // 2. Run World Encoder (nw layers)
+        if (m_hdr.arch_type == ARCH_PURE_CIVFORMER) {
+            for (int i = 0; i < L_WORLD; ++i) {
+                for (int j = 0; j < L_WORLD; ++j) {
+                    ComputeHexBuckets(snap.hex_qr[i][0], snap.hex_qr[i][1],
+                                      snap.hex_qr[j][0], snap.hex_qr[j][1],
+                                      mapW, wrapX,
+                                      sc.dist_mat[i][j], sc.dir_mat[i][j]);
+                }
+            }
+            const float inv_sqrt_dh = 1.0f / std::sqrt(static_cast<float>(dh));
+
+            for (int l = 0; l < nw; ++l) {
+                const WorldAttnLayerPtrs& wl = m_ptrs.w_attn[l];
+                const float* W_q = wl.qkv_w;
+                const float* W_k = wl.qkv_w + static_cast<size_t>(d) * static_cast<size_t>(d);
+                const float* W_v = wl.qkv_w + static_cast<size_t>(2 * d) * static_cast<size_t>(d);
+
+                for (int i = 0; i < L_WORLD; ++i) {
+                    if (snap.mask[i] == 0u) continue;
+                    kernels::RMSNorm(sc.x_buf[i], wl.norm1, sc.xn_buf[i], d);
+                    kernels::Gemv(W_q, sc.xn_buf[i], NULL, sc.q_buf[i], d, d);
+                    kernels::Gemv(W_k, sc.xn_buf[i], NULL, sc.k_buf[i], d, d);
+                    kernels::Gemv(W_v, sc.xn_buf[i], NULL, sc.v_buf[i], d, d);
+                }
+
+                for (int i = 0; i < L_WORLD; ++i) {
+                    if (snap.mask[i] == 0u) continue;
+                    std::memset(sc.attn_out[i], 0, static_cast<size_t>(d) * sizeof(float));
+
+                    for (int h = 0; h < nh; ++h) {
+                        const int hoff = h * dh;
+                        const float* qh = sc.q_buf[i] + hoff;
+                        const float* b_geom_h = wl.hex_bias_geom +
+                            static_cast<size_t>(h) * (NUM_DIST_BUCKETS * NUM_DIR_SECTORS);
+                        const float* b_rel_h = wl.hex_bias_rel +
+                            static_cast<size_t>(h) * NUM_REL_BUCKETS;
+
+                        for (int j = 0; j < L_WORLD; ++j) {
+                            if (snap.mask[j] == 0u) {
+                                sc.attn_scores[j] = MASK_NEG_INF;
+                                continue;
+                            }
+                            const float dot = kernels::Dot(qh, sc.k_buf[j] + hoff, dh) * inv_sqrt_dh;
+                            const int gidx = static_cast<int>(sc.dist_mat[i][j]) * NUM_DIR_SECTORS +
+                                             static_cast<int>(sc.dir_mat[i][j]);
+                            const int ridx = (snap.rel_id[i][j] < NUM_REL_BUCKETS)
+                                                 ? static_cast<int>(snap.rel_id[i][j])
+                                                 : static_cast<int>(REL_NEUTRAL_SITE);
+                            sc.attn_scores[j] = dot + b_geom_h[gidx] + b_rel_h[ridx];
+                        }
+                        kernels::MaskedSoftmaxInPlace(sc.attn_scores, snap.mask, L_WORLD);
+                        float* out_h = sc.attn_out[i] + hoff;
+                        for (int j = 0; j < L_WORLD; ++j) {
+                            if (sc.attn_scores[j] > 0.0f) {
+                                kernels::Axpy(sc.attn_scores[j], sc.v_buf[j] + hoff, out_h, dh);
+                            }
+                        }
+                    }
+                    kernels::GemvAccum(wl.out_proj, sc.attn_out[i], sc.x_buf[i], d, d);
+                }
+
+                for (int i = 0; i < L_WORLD; ++i) {
+                    if (snap.mask[i] == 0u) continue;
+                    kernels::RMSNorm(sc.x_buf[i], wl.norm2, sc.xn_buf[i], d);
+                    kernels::SwiGLUResidual(sc.xn_buf[i], wl.w_gate, wl.w_up, wl.w_down,
+                                            sc.ffn_gate, sc.ffn_up, sc.x_buf[i], d, dfw);
+                }
+            }
+        } else {
+            // DeepSetsPoolNet: add rel_cap_emb from capital slot (slot 3) to each active token
+            const int16_t capQ = snap.hex_qr[SLOT_OWN_CITY_START][0];
+            const int16_t capR = snap.hex_qr[SLOT_OWN_CITY_START][1];
+            for (int i = 0; i < L_WORLD; ++i) {
+                if (snap.mask[i] == 0u) continue;
+                uint8_t bd = 10u, bdir = 6u;
+                ComputeHexBuckets(capQ, capR, snap.hex_qr[i][0], snap.hex_qr[i][1], mapW, wrapX, bd, bdir);
+                const int idx = static_cast<int>(bd) * NUM_DIR_SECTORS + static_cast<int>(bdir);
+                const float* re = m_ptrs.rel_cap_emb + static_cast<size_t>(idx) * static_cast<size_t>(d);
+                for (int j = 0; j < d; ++j) sc.x_buf[i][j] += re[j];
+            }
+
+            for (int l = 0; l < nw; ++l) {
+                const WorldDeepSetsLayerPtrs& wl = m_ptrs.w_ds[l];
+
+                for (int i = 0; i < L_WORLD; ++i) {
+                    if (snap.mask[i] == 0u) {
+                        sc.pool_scores[i] = MASK_NEG_INF;
+                        continue;
+                    }
+                    kernels::RMSNorm(sc.x_buf[i], wl.norm1, sc.xn_buf[i], d);
+                    sc.pool_scores[i] = kernels::Dot(wl.pool_gate_w, sc.xn_buf[i], d) + wl.pool_gate_b[0];
+                }
+
+                float* mean_p = sc.pool_3d;
+                float* max_p  = sc.pool_3d + d;
+                float* w_p    = sc.pool_3d + 2 * d;
+                kernels::MaskedMeanMaxPool(sc.xn_buf, snap.mask, L_WORLD, d, mean_p, max_p);
+                kernels::MaskedSoftmaxInPlace(sc.pool_scores, snap.mask, L_WORLD);
+                std::memset(w_p, 0, static_cast<size_t>(d) * sizeof(float));
+                for (int i = 0; i < L_WORLD; ++i) {
+                    if (snap.mask[i] != 0u && sc.pool_scores[i] > 0.0f) {
+                        kernels::Axpy(sc.pool_scores[i], sc.xn_buf[i], w_p, d);
+                    }
+                }
+                kernels::Gemv(wl.pool_proj, sc.pool_3d, NULL, sc.pool_out, d, 3 * d);
+
+                for (int i = 0; i < L_WORLD; ++i) {
+                    if (snap.mask[i] == 0u) continue;
+                    for (int j = 0; j < d; ++j) sc.x_buf[i][j] += sc.pool_out[j];
+                    kernels::RMSNorm(sc.x_buf[i], wl.norm2, sc.xn_buf[i], d);
+                    kernels::SwiGLUResidual(sc.xn_buf[i], wl.w_gate, wl.w_up, wl.w_down,
+                                            sc.ffn_gate, sc.ffn_up, sc.x_buf[i], d, dfw);
+                }
+            }
+        }
+
+        // 3. Final World RMSNorm -> cache.H_world
+        for (int i = 0; i < L_WORLD; ++i) {
+            if (snap.mask[i] == 0u) {
+                std::memset(cache.H_world[i], 0, static_cast<size_t>(d) * sizeof(float));
+            } else {
+                kernels::RMSNorm(sc.x_buf[i], m_ptrs.world_final_norm, cache.H_world[i], d);
+            }
+        }
+
+        // 4. Tier-1 Cache Pre-Projection of Cross-Attention K_ca / V_ca for all action layers!
+        // Computes ca_kv(norm_ca_kv(H_world[i])) ONCE per dirty epoch instead of per decision.
+        if (m_hdr.arch_type == ARCH_PURE_CIVFORMER) {
+            for (int l = 0; l < na; ++l) {
+                const ActionAttnLayerPtrs& al = m_ptrs.a_attn[l];
+                const float* W_ca_k = al.ca_kv_w;
+                const float* W_ca_v = al.ca_kv_w + static_cast<size_t>(d) * static_cast<size_t>(d);
+                for (int i = 0; i < L_WORLD; ++i) {
+                    if (snap.mask[i] == 0u) {
+                        std::memset(cache.K_ca[l][i], 0, static_cast<size_t>(d) * sizeof(float));
+                        std::memset(cache.V_ca[l][i], 0, static_cast<size_t>(d) * sizeof(float));
+                    } else {
+                        kernels::RMSNorm(cache.H_world[i], al.norm_ca_kv, tmp_h, d);
+                        kernels::Gemv(W_ca_k, tmp_h, NULL, cache.K_ca[l][i], d, d);
+                        kernels::Gemv(W_ca_v, tmp_h, NULL, cache.V_ca[l][i], d, d);
+                    }
+                }
+            }
+        }
+
+        // 5. Turn-Level GRU Memory Update via PMA_4 (or world_summary_proj for DeepSets)
+        if (update_turn_mem) {
+            UpdateTurnMemoryWithScratch(cache, sc);
+        }
+
+        cache.last_epoch_id      = snap.world_epoch_id;
+        cache.last_turn          = snap.turn;
+        cache.moves_since_encode = 0;
+        cache.dirty_flag         = false;
+        cache.has_encoded        = true;
+        ++cache.total_world_encodes;
+        return true;
+    }
+
+    void UpdateTurnMemory(WorldEncodeCache& cache) const {
+        if (!m_loaded || !cache.has_encoded) return;
+        UpdateTurnMemoryWithScratch(cache, m_scratch);
+    }
+
+    void UpdateTurnMemoryWithScratch(WorldEncodeCache& cache, InferenceScratch& sc) const {
+        const int d  = static_cast<int>(m_hdr.d_model);
+        const int nh = static_cast<int>(m_hdr.n_heads);
+        const int dh = d / nh;
+        const int dm = static_cast<int>(m_hdr.d_mem);
+
+        if (m_hdr.arch_type == ARCH_PURE_CIVFORMER) {
+            const float inv_sqrt_dh = 1.0f / std::sqrt(static_cast<float>(dh));
+            const float* W_pma_k = m_ptrs.pma_kv_proj;
+            const float* W_pma_v = m_ptrs.pma_kv_proj + static_cast<size_t>(d) * static_cast<size_t>(d);
+
+            float kv_norm[MAX_D_MODEL];
+            for (int i = 0; i < L_WORLD; ++i) {
+                if (cache.alive_mask[i] == 0u) continue;
+                kernels::RMSNorm(cache.H_world[i], m_ptrs.pma_norm_kv, kv_norm, d);
+                kernels::Gemv(W_pma_k, kv_norm, NULL, sc.pma_k[i], d, d);
+                kernels::Gemv(W_pma_v, kv_norm, NULL, sc.pma_v[i], d, d);
+            }
+
+            float q_in[MAX_D_MODEL];
+            float q_proj_out[MAX_D_MODEL];
+            float seed_attn[MAX_D_MODEL];
+            for (int s = 0; s < NUM_PMA_SEEDS; ++s) {
+                const float* seed_raw = m_ptrs.pma_seeds + static_cast<size_t>(s) * static_cast<size_t>(d);
+                kernels::RMSNorm(seed_raw, m_ptrs.pma_norm_q, q_in, d);
+                kernels::Gemv(m_ptrs.pma_q_proj, q_in, NULL, q_proj_out, d, d);
+                std::memset(seed_attn, 0, static_cast<size_t>(d) * sizeof(float));
+
+                for (int h = 0; h < nh; ++h) {
+                    const int hoff = h * dh;
+                    for (int j = 0; j < L_WORLD; ++j) {
+                        if (cache.alive_mask[j] == 0u) {
+                            sc.attn_scores[j] = MASK_NEG_INF;
+                        } else {
+                            sc.attn_scores[j] = kernels::Dot(q_proj_out + hoff, sc.pma_k[j] + hoff, dh) * inv_sqrt_dh;
+                        }
+                    }
+                    kernels::MaskedSoftmaxInPlace(sc.attn_scores, cache.alive_mask, L_WORLD);
+                    for (int j = 0; j < L_WORLD; ++j) {
+                        if (sc.attn_scores[j] > 0.0f) {
+                            kernels::Axpy(sc.attn_scores[j], sc.pma_v[j] + hoff, seed_attn + hoff, dh);
+                        }
+                    }
+                }
+                float* dst = sc.pma_concat + static_cast<size_t>(s) * static_cast<size_t>(d);
+                kernels::Gemv(m_ptrs.pma_out_proj, seed_attn, NULL, dst, d, d);
+                for (int j = 0; j < d; ++j) dst[j] += q_in[j]; // residual + q_in
+            }
+            kernels::Gemv(m_ptrs.pma_summary_w, sc.pma_concat, m_ptrs.pma_summary_b, sc.pma_out, d, NUM_PMA_SEEDS * d);
+        } else {
+            kernels::MaskedMeanMaxPool(cache.H_world, cache.alive_mask, L_WORLD, d, sc.world_mean, sc.world_max);
+            float wm2[2 * MAX_D_MODEL];
+            std::memcpy(wm2, sc.world_mean, static_cast<size_t>(d) * sizeof(float));
+            std::memcpy(wm2 + d, sc.world_max, static_cast<size_t>(d) * sizeof(float));
+            kernels::Gemv(m_ptrs.ds_summary_w, wm2, m_ptrs.ds_summary_b, sc.pma_out, d, 2 * d);
+        }
+
+        // Standard PyTorch GRUCell: r, z, n
+        std::memcpy(sc.gru_in, cache.H_world[SLOT_EMP], static_cast<size_t>(d) * sizeof(float));
+        std::memcpy(sc.gru_in + d, sc.pma_out, static_cast<size_t>(d) * sizeof(float));
+        kernels::Gemv(m_ptrs.gru_W_ih, sc.gru_in, m_ptrs.gru_b_ih, sc.gru_gi, 3 * dm, 2 * d);
+        kernels::Gemv(m_ptrs.gru_W_hh, cache.mem, m_ptrs.gru_b_hh, sc.gru_gh, 3 * dm, dm);
+        for (int i = 0; i < dm; ++i) {
+            const float r = detail::SigmoidF(sc.gru_gi[i] + sc.gru_gh[i]);
+            const float z = detail::SigmoidF(sc.gru_gi[dm + i] + sc.gru_gh[dm + i]);
+            const float n = std::tanh(sc.gru_gi[2 * dm + i] + r * sc.gru_gh[2 * dm + i]);
+            cache.mem[i]  = (1.0f - z) * n + z * cache.mem[i];
+        }
+    }
+
+    // Tier-2 Per-Decision Action Scoring (ZERO heap allocations!).
+    bool ScoreActions(const WorldEncodeCache& cache,
+                      const ActionInputs& act,
+                      float* out_logits) const {
+        if (!m_loaded || !cache.has_encoded || out_logits == NULL) return false;
+        return ScoreActionsWithScratch(cache, act, m_scratch, out_logits);
+    }
+
+    bool ScoreActionsWithScratch(const WorldEncodeCache& cache,
+                                 const ActionInputs& act,
+                                 InferenceScratch& sc,
+                                 float* out_logits) const {
+        if (!m_loaded || !cache.has_encoded || out_logits == NULL) return false;
+        const int K = act.num_cands;
+        if (K <= 0 || K > MAX_CANDS) return false;
+
+        const int d    = static_cast<int>(m_hdr.d_model);
+        const int nh   = static_cast<int>(m_hdr.n_heads);
+        const int dh   = d / nh;
+        const int na   = static_cast<int>(m_hdr.action_layers);
+        const int dfa  = static_cast<int>(m_hdr.d_ffn_action);
+        const int sub  = (act.sub_id >= 0 && act.sub_id < NUM_SUBSYSTEMS) ? act.sub_id : 0;
+        const int mapW = (cache.snapshot.wrap_x != 0u && cache.snapshot.map_w > 0)
+                             ? static_cast<int>(cache.snapshot.map_w)
+                             : 0;
+        const bool wrapX = (mapW > 0);
+
+        // 1. Live [ACT] token: act_norm(act_fc2(SiLU(act_fc1(act_feat))))
+        float tmp1[MAX_D_MODEL];
+        float tmp2[MAX_D_MODEL];
+        kernels::Gemv(m_ptrs.act_fc1_w, act.act_feat, m_ptrs.act_fc1_b, tmp1, d, D_ACT);
+        for (int j = 0; j < d; ++j) tmp1[j] = detail::SiLUF(tmp1[j]);
+        kernels::Gemv(m_ptrs.act_fc2_w, tmp1, m_ptrs.act_fc2_b, tmp2, d, d);
+        kernels::RMSNorm(tmp2, m_ptrs.act_norm, sc.h_act, d);
+
+        // 2. Construct Candidate tokens + Subsystem FiLM (_encode_act_and_candidates)
+        const float* e_sub     = m_ptrs.sub_emb + static_cast<size_t>(sub) * static_cast<size_t>(d);
+        const float* gamma_sub = m_ptrs.sub_film_gamma + static_cast<size_t>(sub) * static_cast<size_t>(d);
+        const float* beta_sub  = m_ptrs.sub_film_beta + static_cast<size_t>(sub) * static_cast<size_t>(d);
+
+        for (int k = 0; k < K; ++k) {
+            if (act.legal_mask[k] == 0u) {
+                std::memset(sc.c_buf[k], 0, static_cast<size_t>(d) * sizeof(float));
+                continue;
+            }
+            kernels::Gemv(m_ptrs.cand_fc1_w, act.cand_feat[k], m_ptrs.cand_fc1_b, tmp1, d, D_CAND);
+            for (int j = 0; j < d; ++j) tmp1[j] = detail::SiLUF(tmp1[j]);
+            kernels::Gemv(m_ptrs.cand_fc2_w, tmp1, m_ptrs.cand_fc2_b, tmp2, d, d);
+
+            const int verb = (act.cand_verb[k] < NUM_VERBS) ? static_cast<int>(act.cand_verb[k]) : 0;
+            const float* e_verb = m_ptrs.verb_emb + static_cast<size_t>(verb) * static_cast<size_t>(d);
+
+            uint8_t bd = 10u, bdir = 6u;
+            ComputeHexRelBuckets(act.cand_rel_qr[k][0], act.cand_rel_qr[k][1], bd, bdir);
+            const int ridx = static_cast<int>(bd) * NUM_DIR_SECTORS + static_cast<int>(bdir);
+            const float* e_rel = m_ptrs.rel_act_emb + static_cast<size_t>(ridx) * static_cast<size_t>(d);
+
+            for (int j = 0; j < d; ++j) {
+                tmp2[j] += e_sub[j] + e_verb[j] + e_rel[j];
+            }
+
+            const int ptr = static_cast<int>(act.cand_ptr[k]);
+            if (ptr >= 0 && ptr < L_WORLD && cache.alive_mask[ptr] != 0u) {
+                kernels::GemvAccum(m_ptrs.ptr_proj, cache.H_world[ptr], tmp2, d, d);
+            } else {
+                for (int j = 0; j < d; ++j) tmp2[j] += m_ptrs.null_ptr_emb[j];
+            }
+
+            kernels::RMSNorm(tmp2, m_ptrs.cand_in_norm, sc.cn_buf[k], d);
+            for (int j = 0; j < d; ++j) {
+                sc.c_buf[k][j] = (1.0f + gamma_sub[j]) * sc.cn_buf[k][j] + beta_sub[j];
+            }
+        }
+
+        // 3. Action Decoder (na = 2 layers)
+        if (m_hdr.arch_type == ARCH_PURE_CIVFORMER) {
+            const float inv_sqrt_dh = 1.0f / std::sqrt(static_cast<float>(dh));
+            for (int j = 0; j < L_WORLD; ++j) sc.ca_mask[j] = cache.alive_mask[j];
+            sc.ca_mask[L_WORLD] = 1u;
+
+            // Derive candidate absolute axial hex from live act_qr + cand_rel_qr
+            const bool actValid = (act.act_qr[1] >= 0);
+            for (int k = 0; k < K; ++k) {
+                if (act.legal_mask[k] == 0u) continue;
+                const bool relValid =
+                    (detail::AbsI(static_cast<int>(act.cand_rel_qr[k][0])) < NON_SPATIAL_SENTINEL) &&
+                    (detail::AbsI(static_cast<int>(act.cand_rel_qr[k][1])) < NON_SPATIAL_SENTINEL);
+                const int16_t cq = (actValid && relValid)
+                                       ? static_cast<int16_t>(act.act_qr[0] + act.cand_rel_qr[k][0])
+                                       : NON_SPATIAL_COORD;
+                const int16_t cr = (actValid && relValid)
+                                       ? static_cast<int16_t>(act.act_qr[1] + act.cand_rel_qr[k][1])
+                                       : NON_SPATIAL_COORD;
+
+                for (int j = 0; j < L_WORLD; ++j) {
+                    ComputeHexBuckets(cq, cr,
+                                      cache.snapshot.hex_qr[j][0], cache.snapshot.hex_qr[j][1],
+                                      mapW, wrapX, sc.ca_dist[k][j], sc.ca_dir[k][j]);
+                }
+                ComputeHexBuckets(cq, cr, act.act_qr[0], act.act_qr[1],
+                                  mapW, wrapX, sc.ca_dist[k][L_WORLD], sc.ca_dir[k][L_WORLD]);
+            }
+
+            for (int l = 0; l < na; ++l) {
+                const ActionAttnLayerPtrs& al = m_ptrs.a_attn[l];
+                const float* W_sa_q = al.sa_qkv_w;
+                const float* W_sa_k = al.sa_qkv_w + static_cast<size_t>(d) * static_cast<size_t>(d);
+                const float* W_sa_v = al.sa_qkv_w + static_cast<size_t>(2 * d) * static_cast<size_t>(d);
+                const float* W_ca_k = al.ca_kv_w;
+                const float* W_ca_v = al.ca_kv_w + static_cast<size_t>(d) * static_cast<size_t>(d);
+
+                // (a) Masked Candidate-to-Candidate Self-Attention
+                for (int k = 0; k < K; ++k) {
+                    if (act.legal_mask[k] == 0u) continue;
+                    kernels::RMSNorm(sc.c_buf[k], al.norm_sa, sc.cn_buf[k], d);
+                    kernels::Gemv(W_sa_q, sc.cn_buf[k], NULL, sc.cq_buf[k], d, d);
+                    kernels::Gemv(W_sa_k, sc.cn_buf[k], NULL, sc.ck_buf[k], d, d);
+                    kernels::Gemv(W_sa_v, sc.cn_buf[k], NULL, sc.cv_buf[k], d, d);
+                }
+                for (int k = 0; k < K; ++k) {
+                    if (act.legal_mask[k] == 0u) continue;
+                    std::memset(sc.c_attn_out[k], 0, static_cast<size_t>(d) * sizeof(float));
+                    for (int h = 0; h < nh; ++h) {
+                        const int hoff = h * dh;
+                        float sa_scores[MAX_CANDS];
+                        for (int j = 0; j < K; ++j) {
+                            if (act.legal_mask[j] == 0u) {
+                                sa_scores[j] = MASK_NEG_INF;
+                            } else {
+                                sa_scores[j] = kernels::Dot(sc.cq_buf[k] + hoff, sc.ck_buf[j] + hoff, dh) * inv_sqrt_dh;
+                            }
+                        }
+                        kernels::MaskedSoftmaxInPlace(sa_scores, act.legal_mask, K);
+                        float* out_h = sc.c_attn_out[k] + hoff;
+                        for (int j = 0; j < K; ++j) {
+                            if (sa_scores[j] > 0.0f) {
+                                kernels::Axpy(sa_scores[j], sc.cv_buf[j] + hoff, out_h, dh);
+                            }
+                        }
+                    }
+                    kernels::GemvAccum(al.sa_out, sc.c_attn_out[k], sc.c_buf[k], d, d);
+                }
+
+                // (b) Candidate-to-World (+ live [ACT]) Cross-Attention
+                // Project ONLY live [ACT] slot 64; slots 0..63 come pre-projected from cache.K_ca/V_ca!
+                kernels::RMSNorm(sc.h_act, al.norm_ca_kv, tmp1, d);
+                kernels::Gemv(W_ca_k, tmp1, NULL, sc.ca_k_act, d, d);
+                kernels::Gemv(W_ca_v, tmp1, NULL, sc.ca_v_act, d, d);
+
+                for (int k = 0; k < K; ++k) {
+                    if (act.legal_mask[k] == 0u) continue;
+                    kernels::RMSNorm(sc.c_buf[k], al.norm_ca_q, sc.cn_buf[k], d);
+                    kernels::Gemv(al.ca_q, sc.cn_buf[k], NULL, sc.cq_buf[k], d, d);
+                    std::memset(sc.c_attn_out[k], 0, static_cast<size_t>(d) * sizeof(float));
+
+                    for (int h = 0; h < nh; ++h) {
+                        const int hoff = h * dh;
+                        const float* qh = sc.cq_buf[k] + hoff;
+                        const float* b_geom_h = al.ca_hex_bias_geom +
+                            static_cast<size_t>(h) * (NUM_DIST_BUCKETS * NUM_DIR_SECTORS);
+
+                        for (int j = 0; j < L_WORLD; ++j) {
+                            if (sc.ca_mask[j] == 0u) {
+                                sc.ca_scores[j] = MASK_NEG_INF;
+                                continue;
+                            }
+                            const float dot = kernels::Dot(qh, cache.K_ca[l][j] + hoff, dh) * inv_sqrt_dh;
+                            const int gidx = static_cast<int>(sc.ca_dist[k][j]) * NUM_DIR_SECTORS +
+                                             static_cast<int>(sc.ca_dir[k][j]);
+                            sc.ca_scores[j] = dot + b_geom_h[gidx];
+                        }
+                        {
+                            const float dot = kernels::Dot(qh, sc.ca_k_act + hoff, dh) * inv_sqrt_dh;
+                            const int gidx = static_cast<int>(sc.ca_dist[k][L_WORLD]) * NUM_DIR_SECTORS +
+                                             static_cast<int>(sc.ca_dir[k][L_WORLD]);
+                            sc.ca_scores[L_WORLD] = dot + b_geom_h[gidx];
+                        }
+
+                        kernels::MaskedSoftmaxInPlace(sc.ca_scores, sc.ca_mask, L_WORLD_PLUS_ACT);
+                        float* out_h = sc.c_attn_out[k] + hoff;
+                        for (int j = 0; j < L_WORLD; ++j) {
+                            if (sc.ca_scores[j] > 0.0f) {
+                                kernels::Axpy(sc.ca_scores[j], cache.V_ca[l][j] + hoff, out_h, dh);
+                            }
+                        }
+                        if (sc.ca_scores[L_WORLD] > 0.0f) {
+                            kernels::Axpy(sc.ca_scores[L_WORLD], sc.ca_v_act + hoff, out_h, dh);
+                        }
+                    }
+                    kernels::GemvAccum(al.ca_out, sc.c_attn_out[k], sc.c_buf[k], d, d);
+                }
+
+                // (c) SwiGLU FFN
+                for (int k = 0; k < K; ++k) {
+                    if (act.legal_mask[k] == 0u) continue;
+                    kernels::RMSNorm(sc.c_buf[k], al.norm_ffn, sc.cn_buf[k], d);
+                    kernels::SwiGLUResidual(sc.cn_buf[k], al.w_gate, al.w_up, al.w_down,
+                                            sc.ffn_gate, sc.ffn_up, sc.c_buf[k], d, dfa);
+                }
+            }
+        } else {
+            // DeepSetsPoolNet Action Decoder (exact match with DeepSetsActionBlock)
+            kernels::MaskedMeanMaxPool(cache.H_world, cache.alive_mask, L_WORLD, d, sc.world_mean, sc.world_max);
+            std::memcpy(sc.ds_ctx_5d,         sc.world_mean, static_cast<size_t>(d) * sizeof(float));
+            std::memcpy(sc.ds_ctx_5d + d,     sc.world_max,  static_cast<size_t>(d) * sizeof(float));
+            std::memcpy(sc.ds_ctx_5d + 4 * d, sc.h_act,      static_cast<size_t>(d) * sizeof(float));
+
+            for (int l = 0; l < na; ++l) {
+                const ActionDeepSetsLayerPtrs& al = m_ptrs.a_ds[l];
+
+                for (int k = 0; k < K; ++k) {
+                    if (act.legal_mask[k] == 0u) continue;
+                    kernels::RMSNorm(sc.c_buf[k], al.norm_fuse, sc.cn_buf[k], d);
+                }
+                kernels::MaskedMeanMaxPool(sc.cn_buf, act.legal_mask, K, d, sc.cand_mean, sc.cand_max);
+                std::memcpy(sc.ds_ctx_5d + 2 * d, sc.cand_mean, static_cast<size_t>(d) * sizeof(float));
+                std::memcpy(sc.ds_ctx_5d + 3 * d, sc.cand_max,  static_cast<size_t>(d) * sizeof(float));
+
+                // Precompute shared 5*D context projection ONCE per layer (exact algebra of fuse_proj[:, d:6d] * ctx)
+                kernels::GemvStrided(al.fuse_proj, 6 * d, d, sc.ds_ctx_5d, sc.ds_ctx_proj, d, 5 * d, false);
+
+                for (int k = 0; k < K; ++k) {
+                    if (act.legal_mask[k] == 0u) continue;
+                    // c += fuse_proj[:, 0:d] * c_norm[k] + ds_ctx_proj
+                    kernels::GemvStrided(al.fuse_proj, 6 * d, 0, sc.cn_buf[k], sc.c_buf[k], d, d, true);
+                    for (int j = 0; j < d; ++j) sc.c_buf[k][j] += sc.ds_ctx_proj[j];
+
+                    kernels::RMSNorm(sc.c_buf[k], al.norm_ffn, sc.cn_buf[k], d);
+                    kernels::SwiGLUResidual(sc.cn_buf[k], al.w_gate, al.w_up, al.w_down,
+                                            sc.ffn_gate, sc.ffn_up, sc.c_buf[k], d, dfa);
+                }
+            }
+        }
+
+        // 4. Shared Scalar Logit Head + Bilinear [ACT] + Domain Temperature Scale
+        kernels::Gemv(m_ptrs.act_q, sc.h_act, NULL, sc.q_act_bi, BILINEAR_DIM, d);
+        const float inv_sqrt_bi = 1.0f / std::sqrt(static_cast<float>(BILINEAR_DIM));
+        const float dom_scale   = m_ptrs.domain_temp_scale[sub];
+
+        for (int k = 0; k < K; ++k) {
+            if (act.legal_mask[k] == 0u) {
+                out_logits[k] = MASK_NEG_INF;
+                continue;
+            }
+            kernels::RMSNorm(sc.c_buf[k], m_ptrs.logit_norm, sc.cn_buf[k], d);
+            kernels::Gemv(m_ptrs.logit_hid_w, sc.cn_buf[k], m_ptrs.logit_hid_b, sc.head_hid, d, d);
+            for (int j = 0; j < d; ++j) sc.head_hid[j] = detail::SiLUF(sc.head_hid[j]);
+            const float mlp_logit = kernels::Dot(m_ptrs.logit_out_w, sc.head_hid, d) + m_ptrs.logit_out_b[0];
+
+            // Note: pure_civformer.py applies cand_k directly to c (post-decoder)
+            kernels::Gemv(m_ptrs.cand_k, sc.c_buf[k], NULL, sc.k_cand_bi, BILINEAR_DIM, d);
+            const float bilin = kernels::Dot(sc.q_act_bi, sc.k_cand_bi, BILINEAR_DIM) * inv_sqrt_bi;
+
+            out_logits[k] = (mlp_logit + bilin) * dom_scale;
+        }
+
+        return true;
+    }
+
+private:
+    struct WorldAttnLayerPtrs {
+        const float* norm1;
+        const float* qkv_w;
+        const float* out_proj;
+        const float* hex_bias_geom;
+        const float* hex_bias_rel;
+        const float* norm2;
+        const float* w_gate;
+        const float* w_up;
+        const float* w_down;
+    };
+
+    struct WorldDeepSetsLayerPtrs {
+        const float* norm1;
+        const float* pool_gate_w;
+        const float* pool_gate_b;
+        const float* pool_proj;
+        const float* norm2;
+        const float* w_gate;
+        const float* w_up;
+        const float* w_down;
+    };
+
+    struct ActionAttnLayerPtrs {
+        const float* norm_sa;
+        const float* sa_qkv_w;
+        const float* sa_out;
+        const float* norm_ca_q;
+        const float* norm_ca_kv;
+        const float* ca_q;
+        const float* ca_kv_w;
+        const float* ca_out;
+        const float* ca_hex_bias_geom;
+        const float* norm_ffn;
+        const float* w_gate;
+        const float* w_up;
+        const float* w_down;
+    };
+
+    struct ActionDeepSetsLayerPtrs {
+        const float* norm_fuse;
+        const float* fuse_proj;
+        const float* norm_ffn;
+        const float* w_gate;
+        const float* w_up;
+        const float* w_down;
+    };
+
+    struct WeightPtrs {
+        // 1. World input & memory/plan embeddings
+        const float* world_in_fc1_w;
+        const float* world_in_fc1_b;
+        const float* world_in_fc2_w;
+        const float* world_in_fc2_b;
+        const float* world_type_emb;
+        const float* world_in_norm;
+        const float* mem_to_tok_w;
+        const float* mem_to_tok_b;
+        const float* plan_fc1_w;
+        const float* plan_fc1_b;
+        const float* plan_fc2_w;
+        const float* plan_fc2_b;
+        const float* plan_basis;
+        const float* rel_cap_emb; // DeepSets only
+
+        // 2. World Encoder
+        WorldAttnLayerPtrs     w_attn[MAX_WORLD_LAYERS];
+        WorldDeepSetsLayerPtrs w_ds[MAX_WORLD_LAYERS];
+
+        // 3. World Final Norm + Summary/PMA + GRU
+        const float* world_final_norm;
+        const float* pma_seeds;
+        const float* pma_norm_q;
+        const float* pma_norm_kv;
+        const float* pma_q_proj;
+        const float* pma_kv_proj;
+        const float* pma_out_proj;
+        const float* pma_summary_w;
+        const float* pma_summary_b;
+        const float* ds_summary_w;
+        const float* ds_summary_b;
+        const float* gru_W_ih;
+        const float* gru_W_hh;
+        const float* gru_b_ih;
+        const float* gru_b_hh;
+
+        // 4. Live [ACT] & Candidate Tokenization
+        const float* act_fc1_w;
+        const float* act_fc1_b;
+        const float* act_fc2_w;
+        const float* act_fc2_b;
+        const float* act_norm;
+        const float* cand_fc1_w;
+        const float* cand_fc1_b;
+        const float* cand_fc2_w;
+        const float* cand_fc2_b;
+        const float* sub_emb;
+        const float* verb_emb;
+        const float* rel_act_emb;
+        const float* ptr_proj;
+        const float* null_ptr_emb;
+        const float* cand_in_norm;
+        const float* sub_film_gamma;
+        const float* sub_film_beta;
+
+        // 5. Action Decoder
+        ActionAttnLayerPtrs     a_attn[MAX_ACTION_LAYERS];
+        ActionDeepSetsLayerPtrs a_ds[MAX_ACTION_LAYERS];
+
+        // 6. Logit Head
+        const float* logit_norm;
+        const float* logit_hid_w;
+        const float* logit_hid_b;
+        const float* logit_out_w;
+        const float* logit_out_b;
+        const float* act_q;
+        const float* cand_k;
+        const float* domain_temp_scale;
+    };
+
+    void BindWeightPointers() {
+        const float* p = &m_weights[0];
+        const size_t d    = m_hdr.d_model;
+        const size_t nh   = m_hdr.n_heads;
+        const size_t nw   = m_hdr.world_layers;
+        const size_t na   = m_hdr.action_layers;
+        const size_t dfw  = m_hdr.d_ffn_world;
+        const size_t dfa  = m_hdr.d_ffn_action;
+        const size_t dw   = m_hdr.d_world_in;
+        const size_t dm   = m_hdr.d_mem;
+        const size_t np   = m_hdr.n_plans;
+        const size_t nsub = m_hdr.n_subsystems;
+        const size_t nv   = m_hdr.n_verbs;
+
+        std::memset(&m_ptrs, 0, sizeof(m_ptrs));
+
+        auto take = [&p](size_t count) -> const float* {
+            const float* cur = p;
+            p += count;
+            return cur;
+        };
+
+        // 1. World input & memory/plan embeddings
+        m_ptrs.world_in_fc1_w = take(d * dw);
+        m_ptrs.world_in_fc1_b = take(d);
+        m_ptrs.world_in_fc2_w = take(d * d);
+        m_ptrs.world_in_fc2_b = take(d);
+        m_ptrs.world_type_emb = take(NUM_WORLD_TYPES * d);
+        m_ptrs.world_in_norm  = take(d);
+        m_ptrs.mem_to_tok_w   = take(d * dm);
+        m_ptrs.mem_to_tok_b   = take(d);
+        m_ptrs.plan_fc1_w     = take(d * (d + dm));
+        m_ptrs.plan_fc1_b     = take(d);
+        m_ptrs.plan_fc2_w     = take(np * d);
+        m_ptrs.plan_fc2_b     = take(np);
+        m_ptrs.plan_basis     = take(np * d);
+        if (m_hdr.arch_type == ARCH_DEEPSETS_POOL) {
+            m_ptrs.rel_cap_emb = take((NUM_DIST_BUCKETS * NUM_DIR_SECTORS) * d);
+        }
+
+        // 2. World Encoder
+        if (m_hdr.arch_type == ARCH_PURE_CIVFORMER) {
+            for (size_t l = 0; l < nw; ++l) {
+                WorldAttnLayerPtrs& wl = m_ptrs.w_attn[l];
+                wl.norm1         = take(d);
+                wl.qkv_w         = take((3 * d) * d);
+                wl.out_proj      = take(d * d);
+                wl.hex_bias_geom = take(nh * NUM_DIST_BUCKETS * NUM_DIR_SECTORS);
+                wl.hex_bias_rel  = take(nh * NUM_REL_BUCKETS);
+                wl.norm2         = take(d);
+                wl.w_gate        = take(dfw * d);
+                wl.w_up          = take(dfw * d);
+                wl.w_down        = take(d * dfw);
+            }
+        } else {
+            for (size_t l = 0; l < nw; ++l) {
+                WorldDeepSetsLayerPtrs& wl = m_ptrs.w_ds[l];
+                wl.norm1       = take(d);
+                wl.pool_gate_w = take(d);
+                wl.pool_gate_b = take(1);
+                wl.pool_proj   = take(d * (3 * d));
+                wl.norm2       = take(d);
+                wl.w_gate      = take(dfw * d);
+                wl.w_up        = take(dfw * d);
+                wl.w_down      = take(d * dfw);
+            }
+        }
+
+        // 3. World Final Norm + Summary/PMA + GRU
+        m_ptrs.world_final_norm = take(d);
+        if (m_hdr.arch_type == ARCH_PURE_CIVFORMER) {
+            m_ptrs.pma_seeds     = take(NUM_PMA_SEEDS * d);
+            m_ptrs.pma_norm_q    = take(d);
+            m_ptrs.pma_norm_kv   = take(d);
+            m_ptrs.pma_q_proj    = take(d * d);
+            m_ptrs.pma_kv_proj   = take((2 * d) * d);
+            m_ptrs.pma_out_proj  = take(d * d);
+            m_ptrs.pma_summary_w = take(d * (NUM_PMA_SEEDS * d));
+            m_ptrs.pma_summary_b = take(d);
+        } else {
+            m_ptrs.ds_summary_w = take(d * (2 * d));
+            m_ptrs.ds_summary_b = take(d);
+        }
+        m_ptrs.gru_W_ih = take((3 * dm) * (2 * d));
+        m_ptrs.gru_W_hh = take((3 * dm) * dm);
+        m_ptrs.gru_b_ih = take(3 * dm);
+        m_ptrs.gru_b_hh = take(3 * dm);
+
+        // 4. Live [ACT] & Candidate Tokenization
+        m_ptrs.act_fc1_w      = take(d * D_ACT);
+        m_ptrs.act_fc1_b      = take(d);
+        m_ptrs.act_fc2_w      = take(d * d);
+        m_ptrs.act_fc2_b      = take(d);
+        m_ptrs.act_norm       = take(d);
+        m_ptrs.cand_fc1_w     = take(d * D_CAND);
+        m_ptrs.cand_fc1_b     = take(d);
+        m_ptrs.cand_fc2_w     = take(d * d);
+        m_ptrs.cand_fc2_b     = take(d);
+        m_ptrs.sub_emb        = take(nsub * d);
+        m_ptrs.verb_emb       = take(nv * d);
+        m_ptrs.rel_act_emb    = take((NUM_DIST_BUCKETS * NUM_DIR_SECTORS) * d);
+        m_ptrs.ptr_proj       = take(d * d);
+        m_ptrs.null_ptr_emb   = take(d);
+        m_ptrs.cand_in_norm   = take(d);
+        m_ptrs.sub_film_gamma = take(nsub * d);
+        m_ptrs.sub_film_beta  = take(nsub * d);
+
+        // 5. Action Decoder
+        if (m_hdr.arch_type == ARCH_PURE_CIVFORMER) {
+            for (size_t l = 0; l < na; ++l) {
+                ActionAttnLayerPtrs& al = m_ptrs.a_attn[l];
+                al.norm_sa          = take(d);
+                al.sa_qkv_w         = take((3 * d) * d);
+                al.sa_out           = take(d * d);
+                al.norm_ca_q        = take(d);
+                al.norm_ca_kv       = take(d);
+                al.ca_q             = take(d * d);
+                al.ca_kv_w          = take((2 * d) * d);
+                al.ca_out           = take(d * d);
+                al.ca_hex_bias_geom = take(nh * NUM_DIST_BUCKETS * NUM_DIR_SECTORS);
+                al.norm_ffn         = take(d);
+                al.w_gate           = take(dfa * d);
+                al.w_up             = take(dfa * d);
+                al.w_down           = take(d * dfa);
+            }
+        } else {
+            for (size_t l = 0; l < na; ++l) {
+                ActionDeepSetsLayerPtrs& al = m_ptrs.a_ds[l];
+                al.norm_fuse = take(d);
+                al.fuse_proj = take(d * (6 * d));
+                al.norm_ffn  = take(d);
+                al.w_gate    = take(dfa * d);
+                al.w_up      = take(dfa * d);
+                al.w_down    = take(d * dfa);
+            }
+        }
+
+        // 6. Logit Head
+        m_ptrs.logit_norm        = take(d);
+        m_ptrs.logit_hid_w       = take(d * d);
+        m_ptrs.logit_hid_b       = take(d);
+        m_ptrs.logit_out_w       = take(d);
+        m_ptrs.logit_out_b       = take(1);
+        m_ptrs.act_q             = take(BILINEAR_DIM * d);
+        m_ptrs.cand_k            = take(BILINEAR_DIM * d);
+        m_ptrs.domain_temp_scale = take(nsub);
+    }
+
+    bool                     m_loaded;
+    CVFCHeader               m_hdr;
+    std::vector<float>       m_weights;
+    WeightPtrs               m_ptrs;
+    mutable InferenceScratch m_scratch;
+};
+
+// ============================================================================
+// Compact Binary FCT1 Trajectory & Teacher-Action Recorder + Reader
+// ============================================================================
+
+struct FCT1Header {
+    uint32_t magic;      // FCT1_MAGIC ("FCT1")
+    uint32_t version;    // FCT1_VERSION (1)
+    uint32_t d_w;        // 24
+    uint32_t d_cand;     // 16
+    uint32_t feat_dtype; // FCT1_DTYPE_FP16 (default) or FCT1_DTYPE_FP32
+    uint32_t reserved;
+
+    FCT1Header()
+        : magic(FCT1_MAGIC),
+          version(FCT1_VERSION),
+          d_w(static_cast<uint32_t>(D_W)),
+          d_cand(static_cast<uint32_t>(D_CAND)),
+          feat_dtype(FCT1_DTYPE_FP16),
+          reserved(0u) {}
+};
+
+struct FCT1DecisionRecord {
+    int32_t  turn;
+    int32_t  seat;
+    uint8_t  sub_id;
+    uint8_t  is_teacher;
+    uint8_t  origin_code; // 0=neural, 1=bootstrap, 2=m13_teacher, 3=cp_teacher, 4=replay
+    uint8_t  num_cands;   // K <= MAX_CANDS
+    uint32_t world_epoch_id;
+    int16_t  act_qr[2];
+    int16_t  chosen_idx;
+    int16_t  reserved;
+    float    log_prob;
+    float    value_est;
+    float    act_feat[D_ACT];
+    float    cand_feat[MAX_CANDS][D_CAND];
+    uint8_t  cand_verb[MAX_CANDS];
+    int8_t   cand_ptr[MAX_CANDS];
+    int16_t  cand_rel_qr[MAX_CANDS][2];
+
+    FCT1DecisionRecord() {
+        Clear();
+    }
+
+    void Clear() {
+        turn           = 0;
+        seat           = -1;
+        sub_id         = 0u;
+        is_teacher     = 0u;
+        origin_code    = 0u;
+        num_cands      = 0u;
+        world_epoch_id = 0u;
+        act_qr[0]      = NON_SPATIAL_COORD;
+        act_qr[1]      = NON_SPATIAL_COORD;
+        chosen_idx     = -1;
+        reserved       = 0;
+        log_prob       = 0.0f;
+        value_est      = 0.0f;
+        std::memset(act_feat, 0, sizeof(act_feat));
+        std::memset(cand_feat, 0, sizeof(cand_feat));
+        std::memset(cand_verb, 0, sizeof(cand_verb));
+        std::memset(cand_ptr, -1, sizeof(cand_ptr));
+        for (int k = 0; k < MAX_CANDS; ++k) {
+            cand_rel_qr[k][0] = NON_SPATIAL_REL_VAL;
+            cand_rel_qr[k][1] = NON_SPATIAL_REL_VAL;
+        }
+    }
+};
+
+struct FCT1OutcomeRecord {
+    int32_t seat;
+    int32_t final_turn;
+    uint8_t final_rank;
+    uint8_t won_flag;
+    uint8_t victory_type;
+    uint8_t reserved;
+    float   real_vts;
+
+    FCT1OutcomeRecord()
+        : seat(-1), final_turn(0), final_rank(0u), won_flag(0u),
+          victory_type(0u), reserved(0u), real_vts(0.0f) {}
+};
+
+class FCT1Recorder {
+public:
+    static FCT1Recorder& Instance() {
+        static FCT1Recorder s_inst;
+        return s_inst;
+    }
+
+    bool Open(const std::string& path, uint32_t featDtype = FCT1_DTYPE_FP16) {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        CloseLocked();
+        if (path.empty()) return false;
+        m_fp = std::fopen(path.c_str(), "wb");
+        if (m_fp == NULL) return false;
+        m_path = path;
+        m_attemptedAutoOpen = true;
+        m_hdr = FCT1Header();
+        m_hdr.feat_dtype = (featDtype == FCT1_DTYPE_FP32) ? FCT1_DTYPE_FP32 : FCT1_DTYPE_FP16;
+        if (std::fwrite(&m_hdr, sizeof(m_hdr), 1, m_fp) != 1) {
+            CloseLocked();
+            return false;
+        }
+        m_bytesWritten += sizeof(m_hdr);
+        ResetEpochTrackingLocked();
+        return true;
+    }
+
+    void Close() {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        CloseLocked();
+    }
+
+    void Flush() {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        if (m_fp != NULL) std::fflush(m_fp);
+    }
+
+    void ResetForTest() {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        CloseLocked();
+        m_worldsWritten     = 0ULL;
+        m_decisionsWritten  = 0ULL;
+        m_bytesWritten      = 0ULL;
+        m_attemptedAutoOpen = false;
+        ResetEpochTrackingLocked();
+    }
+
+    bool IsEnabled() const {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        if (m_fp != NULL) return true;
+        const char* envPath = std::getenv("CIV5_FC_FCT1_PATH");
+        return (envPath != NULL && envPath[0] != '\0');
+    }
+
+    uint64_t WorldsWritten() const {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_worldsWritten;
+    }
+
+    uint64_t DecisionsWritten() const {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_decisionsWritten;
+    }
+
+    uint64_t BytesWritten() const {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_bytesWritten;
+    }
+
+    bool RecordDecision(const WorldTokenSnapshot64& snap,
+                        const FCT1DecisionRecord& dec,
+                        const float* mem64 = NULL,
+                        const float* plan10 = NULL) {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        if (!EnsureOpenLocked()) return false;
+        const int seatIdx = (snap.seat >= 0 && snap.seat < CivFC::MAX_SEATS) ? snap.seat : 0;
+        if (!m_hasWrittenEpoch[seatIdx] || m_lastWrittenEpoch[seatIdx] != snap.world_epoch_id) {
+            if (!WriteWorldFrameLocked(snap, mem64, plan10)) return false;
+            m_hasWrittenEpoch[seatIdx]  = true;
+            m_lastWrittenEpoch[seatIdx] = snap.world_epoch_id;
+        }
+        return WriteDecisionFrameLocked(dec);
+    }
+
+    bool RecordOutcome(const FCT1OutcomeRecord& out) {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        if (!EnsureOpenLocked()) return false;
+        const uint32_t ftype = static_cast<uint32_t>(FCT1_FRAME_OUTCOME);
+        if (std::fwrite(&ftype, sizeof(ftype), 1, m_fp) != 1 ||
+            std::fwrite(&out, sizeof(out), 1, m_fp) != 1) {
+            return false;
+        }
+        m_bytesWritten += sizeof(ftype) + sizeof(out);
+        return true;
+    }
+
+private:
+    FCT1Recorder()
+        : m_fp(NULL),
+          m_path(),
+          m_hdr(),
+          m_worldsWritten(0ULL),
+          m_decisionsWritten(0ULL),
+          m_bytesWritten(0ULL),
+          m_attemptedAutoOpen(false) {
+        ResetEpochTrackingLocked();
+    }
+
+    ~FCT1Recorder() {
+        CloseLocked();
+    }
+
+    void ResetEpochTrackingLocked() {
+        for (int i = 0; i < CivFC::MAX_SEATS; ++i) {
+            m_hasWrittenEpoch[i]  = false;
+            m_lastWrittenEpoch[i] = 0u;
+        }
+    }
+
+    void CloseLocked() {
+        if (m_fp != NULL) {
+            std::fflush(m_fp);
+            std::fclose(m_fp);
+            m_fp = NULL;
+        }
+        m_path.clear();
+    }
+
+    bool EnsureOpenLocked() {
+        if (m_fp != NULL) return true;
+        if (m_attemptedAutoOpen) return false;
+        m_attemptedAutoOpen = true;
+        const char* envPath = std::getenv("CIV5_FC_FCT1_PATH");
+        if (envPath == NULL || envPath[0] == '\0') return false;
+        m_fp = std::fopen(envPath, "wb");
+        if (m_fp == NULL) return false;
+        m_path = envPath;
+        m_hdr = FCT1Header();
+        if (std::fwrite(&m_hdr, sizeof(m_hdr), 1, m_fp) != 1) {
+            CloseLocked();
+            return false;
+        }
+        m_bytesWritten += sizeof(m_hdr);
+        ResetEpochTrackingLocked();
+        return true;
+    }
+
+    bool WriteFloatVecLocked(const float* src, int n) {
+        if (m_hdr.feat_dtype == FCT1_DTYPE_FP16) {
+            uint16_t tmp[64];
+            int pos = 0;
+            while (pos < n) {
+                const int chunk = (n - pos > 64) ? 64 : (n - pos);
+                for (int i = 0; i < chunk; ++i) tmp[i] = detail::FloatToHalf(src[pos + i]);
+                if (std::fwrite(tmp, sizeof(uint16_t), static_cast<size_t>(chunk), m_fp) != static_cast<size_t>(chunk)) {
+                    return false;
+                }
+                m_bytesWritten += static_cast<uint64_t>(chunk) * sizeof(uint16_t);
+                pos += chunk;
+            }
+            return true;
+        }
+        if (std::fwrite(src, sizeof(float), static_cast<size_t>(n), m_fp) != static_cast<size_t>(n)) return false;
+        m_bytesWritten += static_cast<uint64_t>(n) * sizeof(float);
+        return true;
+    }
+
+    bool WriteWorldFrameLocked(const WorldTokenSnapshot64& snap,
+                               const float* mem64,
+                               const float* plan10) {
+        const uint32_t ftype = static_cast<uint32_t>(FCT1_FRAME_WORLD);
+        struct WorldMeta {
+            uint32_t world_epoch_id;
+            int32_t  turn;
+            int32_t  seat;
+            int16_t  map_w;
+            int16_t  map_h;
+            uint8_t  wrap_x;
+            uint8_t  n_active;
+            uint8_t  has_mem_plan;
+            uint8_t  reserved;
+        } meta;
+
+        meta.world_epoch_id = snap.world_epoch_id;
+        meta.turn           = snap.turn;
+        meta.seat           = snap.seat;
+        meta.map_w          = snap.map_w;
+        meta.map_h          = snap.map_h;
+        meta.wrap_x         = snap.wrap_x;
+        meta.n_active       = static_cast<uint8_t>(snap.CountActive());
+        meta.has_mem_plan   = (mem64 != NULL && plan10 != NULL) ? 1u : 0u;
+        meta.reserved       = 0u;
+
+        uint8_t rel_packed[L_WORLD * L_WORLD / 4];
+        std::memset(rel_packed, 0, sizeof(rel_packed));
+        for (int i = 0; i < L_WORLD; ++i) {
+            for (int j = 0; j < L_WORLD; ++j) {
+                const int flat = i * L_WORLD + j;
+                const uint8_t v = snap.rel_id[i][j] & 0x3u;
+                rel_packed[flat >> 2] |= static_cast<uint8_t>(v << ((flat & 3) * 2));
+            }
+        }
+
+        if (std::fwrite(&ftype, sizeof(ftype), 1, m_fp) != 1 ||
+            std::fwrite(&meta, sizeof(meta), 1, m_fp) != 1 ||
+            std::fwrite(snap.type_id, 1, L_WORLD, m_fp) != L_WORLD ||
+            std::fwrite(snap.mask, 1, L_WORLD, m_fp) != L_WORLD ||
+            std::fwrite(snap.hex_qr, sizeof(int16_t), L_WORLD * 2, m_fp) != L_WORLD * 2 ||
+            std::fwrite(rel_packed, 1, sizeof(rel_packed), m_fp) != sizeof(rel_packed)) {
+            return false;
+        }
+        m_bytesWritten += sizeof(ftype) + sizeof(meta) + L_WORLD + L_WORLD +
+                          L_WORLD * 2 * sizeof(int16_t) + sizeof(rel_packed);
+
+        for (int i = 0; i < L_WORLD; ++i) {
+            if (snap.mask[i] != 0u) {
+                if (!WriteFloatVecLocked(snap.feat[i], D_W)) return false;
+            }
+        }
+        if (meta.has_mem_plan != 0u) {
+            if (!WriteFloatVecLocked(mem64, 64) || !WriteFloatVecLocked(plan10, NUM_PLAN_CATS)) return false;
+        }
+        ++m_worldsWritten;
+        return true;
+    }
+
+    bool WriteDecisionFrameLocked(const FCT1DecisionRecord& dec) {
+        const uint32_t ftype = static_cast<uint32_t>(FCT1_FRAME_DECISION);
+        const int K = (dec.num_cands <= MAX_CANDS) ? static_cast<int>(dec.num_cands) : MAX_CANDS;
+
+        struct DecMeta {
+            int32_t  turn;
+            int32_t  seat;
+            uint8_t  sub_id;
+            uint8_t  is_teacher;
+            uint8_t  origin_code;
+            uint8_t  num_cands;
+            uint32_t world_epoch_id;
+            int16_t  act_qr[2];
+            int16_t  chosen_idx;
+            int16_t  reserved;
+            float    log_prob;
+            float    value_est;
+        } meta;
+
+        meta.turn           = dec.turn;
+        meta.seat           = dec.seat;
+        meta.sub_id         = dec.sub_id;
+        meta.is_teacher     = dec.is_teacher;
+        meta.origin_code    = dec.origin_code;
+        meta.num_cands      = static_cast<uint8_t>(K);
+        meta.world_epoch_id = dec.world_epoch_id;
+        meta.act_qr[0]      = dec.act_qr[0];
+        meta.act_qr[1]      = dec.act_qr[1];
+        meta.chosen_idx     = dec.chosen_idx;
+        meta.reserved       = 0;
+        meta.log_prob       = dec.log_prob;
+        meta.value_est      = dec.value_est;
+
+        if (std::fwrite(&ftype, sizeof(ftype), 1, m_fp) != 1 ||
+            std::fwrite(&meta, sizeof(meta), 1, m_fp) != 1) {
+            return false;
+        }
+        m_bytesWritten += sizeof(ftype) + sizeof(meta);
+
+        if (!WriteFloatVecLocked(dec.act_feat, D_ACT)) return false;
+        if (K > 0) {
+            if (std::fwrite(dec.cand_verb, 1, static_cast<size_t>(K), m_fp) != static_cast<size_t>(K) ||
+                std::fwrite(dec.cand_ptr, 1, static_cast<size_t>(K), m_fp) != static_cast<size_t>(K) ||
+                std::fwrite(dec.cand_rel_qr, sizeof(int16_t) * 2, static_cast<size_t>(K), m_fp) != static_cast<size_t>(K)) {
+                return false;
+            }
+            m_bytesWritten += static_cast<uint64_t>(K) * (1 + 1 + 4);
+            for (int k = 0; k < K; ++k) {
+                if (!WriteFloatVecLocked(dec.cand_feat[k], D_CAND)) return false;
+            }
+        }
+        ++m_decisionsWritten;
+        return true;
+    }
+
+    FCT1Recorder(const FCT1Recorder&);
+    FCT1Recorder& operator=(const FCT1Recorder&);
+
+    mutable std::mutex m_mtx;
+    std::FILE*         m_fp;
+    std::string        m_path;
+    FCT1Header         m_hdr;
+    uint64_t           m_worldsWritten;
+    uint64_t           m_decisionsWritten;
+    uint64_t           m_bytesWritten;
+    bool               m_attemptedAutoOpen;
+    bool               m_hasWrittenEpoch[CivFC::MAX_SEATS];
+    uint32_t           m_lastWrittenEpoch[CivFC::MAX_SEATS];
+};
+
+struct FCT1ParsedFile {
+    FCT1Header                        header;
+    std::vector<WorldTokenSnapshot64> worlds;
+    std::vector<FCT1DecisionRecord>   decisions;
+    std::vector<FCT1OutcomeRecord>    outcomes;
+};
+
+class FCT1Reader {
+public:
+    static bool ReadFile(const std::string& path, FCT1ParsedFile& out) {
+        out.worlds.clear();
+        out.decisions.clear();
+        out.outcomes.clear();
+
+        std::FILE* fp = std::fopen(path.c_str(), "rb");
+        if (fp == NULL) return false;
+
+        if (std::fread(&out.header, sizeof(out.header), 1, fp) != 1 ||
+            out.header.magic != FCT1_MAGIC ||
+            out.header.version != FCT1_VERSION ||
+            out.header.d_w != static_cast<uint32_t>(D_W) ||
+            out.header.d_cand != static_cast<uint32_t>(D_CAND)) {
+            std::fclose(fp);
+            return false;
+        }
+
+        uint32_t ftype = 0u;
+        while (std::fread(&ftype, sizeof(ftype), 1, fp) == 1) {
+            if (ftype == static_cast<uint32_t>(FCT1_FRAME_WORLD)) {
+                struct WorldMeta {
+                    uint32_t world_epoch_id;
+                    int32_t  turn;
+                    int32_t  seat;
+                    int16_t  map_w;
+                    int16_t  map_h;
+                    uint8_t  wrap_x;
+                    uint8_t  n_active;
+                    uint8_t  has_mem_plan;
+                    uint8_t  reserved;
+                } meta;
+                if (std::fread(&meta, sizeof(meta), 1, fp) != 1) {
+                    std::fclose(fp);
+                    return false;
+                }
+                WorldTokenSnapshot64 snap;
+                snap.world_epoch_id = meta.world_epoch_id;
+                snap.turn           = meta.turn;
+                snap.seat           = meta.seat;
+                snap.map_w          = meta.map_w;
+                snap.map_h          = meta.map_h;
+                snap.wrap_x         = meta.wrap_x;
+
+                uint8_t rel_packed[L_WORLD * L_WORLD / 4];
+                if (std::fread(snap.type_id, 1, L_WORLD, fp) != L_WORLD ||
+                    std::fread(snap.mask, 1, L_WORLD, fp) != L_WORLD ||
+                    std::fread(snap.hex_qr, sizeof(int16_t), L_WORLD * 2, fp) != L_WORLD * 2 ||
+                    std::fread(rel_packed, 1, sizeof(rel_packed), fp) != sizeof(rel_packed)) {
+                    std::fclose(fp);
+                    return false;
+                }
+                for (int i = 0; i < L_WORLD; ++i) {
+                    for (int j = 0; j < L_WORLD; ++j) {
+                        const int flat = i * L_WORLD + j;
+                        snap.rel_id[i][j] = static_cast<uint8_t>((rel_packed[flat >> 2] >> ((flat & 3) * 2)) & 0x3u);
+                    }
+                }
+                for (int i = 0; i < L_WORLD; ++i) {
+                    if (snap.mask[i] != 0u) {
+                        if (!ReadFloatVec(fp, out.header.feat_dtype, snap.feat[i], D_W)) {
+                            std::fclose(fp);
+                            return false;
+                        }
+                    }
+                }
+                if (meta.has_mem_plan != 0u) {
+                    float dummyMem[64];
+                    float dummyPlan[NUM_PLAN_CATS];
+                    if (!ReadFloatVec(fp, out.header.feat_dtype, dummyMem, 64) ||
+                        !ReadFloatVec(fp, out.header.feat_dtype, dummyPlan, NUM_PLAN_CATS)) {
+                        std::fclose(fp);
+                        return false;
+                    }
+                }
+                out.worlds.push_back(snap);
+            } else if (ftype == static_cast<uint32_t>(FCT1_FRAME_DECISION)) {
+                struct DecMeta {
+                    int32_t  turn;
+                    int32_t  seat;
+                    uint8_t  sub_id;
+                    uint8_t  is_teacher;
+                    uint8_t  origin_code;
+                    uint8_t  num_cands;
+                    uint32_t world_epoch_id;
+                    int16_t  act_qr[2];
+                    int16_t  chosen_idx;
+                    int16_t  reserved;
+                    float    log_prob;
+                    float    value_est;
+                } meta;
+                if (std::fread(&meta, sizeof(meta), 1, fp) != 1 || meta.num_cands > MAX_CANDS) {
+                    std::fclose(fp);
+                    return false;
+                }
+                FCT1DecisionRecord dec;
+                dec.turn           = meta.turn;
+                dec.seat           = meta.seat;
+                dec.sub_id         = meta.sub_id;
+                dec.is_teacher     = meta.is_teacher;
+                dec.origin_code    = meta.origin_code;
+                dec.num_cands      = meta.num_cands;
+                dec.world_epoch_id = meta.world_epoch_id;
+                dec.act_qr[0]      = meta.act_qr[0];
+                dec.act_qr[1]      = meta.act_qr[1];
+                dec.chosen_idx     = meta.chosen_idx;
+                dec.log_prob       = meta.log_prob;
+                dec.value_est      = meta.value_est;
+
+                if (!ReadFloatVec(fp, out.header.feat_dtype, dec.act_feat, D_ACT)) {
+                    std::fclose(fp);
+                    return false;
+                }
+                const int K = static_cast<int>(dec.num_cands);
+                if (K > 0) {
+                    if (std::fread(dec.cand_verb, 1, static_cast<size_t>(K), fp) != static_cast<size_t>(K) ||
+                        std::fread(dec.cand_ptr, 1, static_cast<size_t>(K), fp) != static_cast<size_t>(K) ||
+                        std::fread(dec.cand_rel_qr, sizeof(int16_t) * 2, static_cast<size_t>(K), fp) != static_cast<size_t>(K)) {
+                        std::fclose(fp);
+                        return false;
+                    }
+                    for (int k = 0; k < K; ++k) {
+                        if (!ReadFloatVec(fp, out.header.feat_dtype, dec.cand_feat[k], D_CAND)) {
+                            std::fclose(fp);
+                            return false;
+                        }
+                    }
+                }
+                out.decisions.push_back(dec);
+            } else if (ftype == static_cast<uint32_t>(FCT1_FRAME_OUTCOME)) {
+                FCT1OutcomeRecord rec;
+                if (std::fread(&rec, sizeof(rec), 1, fp) != 1) {
+                    std::fclose(fp);
+                    return false;
+                }
+                out.outcomes.push_back(rec);
+            } else {
+                std::fclose(fp);
+                return false;
+            }
+        }
+        std::fclose(fp);
+        return true;
+    }
+
+private:
+    static bool ReadFloatVec(std::FILE* fp, uint32_t dtype, float* dst, int n) {
+        if (dtype == FCT1_DTYPE_FP16) {
+            uint16_t tmp[64];
+            int pos = 0;
+            while (pos < n) {
+                const int chunk = (n - pos > 64) ? 64 : (n - pos);
+                if (std::fread(tmp, sizeof(uint16_t), static_cast<size_t>(chunk), fp) != static_cast<size_t>(chunk)) {
+                    return false;
+                }
+                for (int i = 0; i < chunk; ++i) dst[pos + i] = detail::HalfToFloat(tmp[i]);
+                pos += chunk;
+            }
+            return true;
+        }
+        return std::fread(dst, sizeof(float), static_cast<size_t>(n), fp) == static_cast<size_t>(n);
+    }
+};
+
+// ============================================================================
+// CivFC::NeuralScorerFn Adapter & CIV5_FC_WEIGHTS Auto-Registration
+// ============================================================================
+
+inline uint8_t InferCanonicalVerb(CivFC::Subsystem sub, const CivFC::Candidate& cand) {
+    const int base   = (static_cast<int>(sub) % NUM_SUBSYSTEMS) * 4;
+    const int offset = (cand.sub_id >= 0) ? (cand.sub_id % 4) : 0;
+    return static_cast<uint8_t>((base + offset) % NUM_VERBS);
+}
+
+class FullControlNetRuntime {
+public:
+    static FullControlNetRuntime& Instance() {
+        static FullControlNetRuntime s_inst;
+        return s_inst;
+    }
+
+    PureCivFormerInference& Model() { return m_model; }
+    const PureCivFormerInference& Model() const { return m_model; }
+
+    WorldEncodeCache& SeatCache(int seat) {
+        const int idx = (seat >= 0 && seat < CivFC::MAX_SEATS) ? seat : 0;
+        return m_caches[idx];
+    }
+
+    void ResetAllSeats() {
+        for (int i = 0; i < CivFC::MAX_SEATS; ++i) {
+            m_caches[i].Reset();
+        }
+    }
+
+    bool EnsureLoadedAndRegisteredFromEnv() {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        if (m_model.IsLoaded()) return true;
+        const char* weightsPath = std::getenv("CIV5_FC_WEIGHTS");
+        if (weightsPath == NULL || weightsPath[0] == '\0') return false;
+        if (!m_model.LoadFromFile(weightsPath)) {
+            std::fprintf(stderr, "[FC-NET-ERROR] failed to load CIV5_FC_WEIGHTS: %s\n", weightsPath);
+            return false;
+        }
+        const char* tempEnv = std::getenv("CIV5_FC_TEMP");
+        if (tempEnv != NULL && tempEnv[0] != '\0') {
+            CivFC::GetDefaultBrain().SetTemperature(static_cast<float>(std::atof(tempEnv)));
+        }
+        CivFC::GetDefaultBrain().SetNeuralScorer(&FullControlNetRuntime::ScoreForFullControl, this);
+        const char* fct1Env = std::getenv("CIV5_FC_FCT1_PATH");
+        if (fct1Env != NULL && fct1Env[0] != '\0') {
+            CivFC::GetDefaultBrain().SetPostDecisionCallback(&FullControlNetRuntime::OnDecisionSelected, this);
+        }
+        return true;
+    }
+
+    void EnsureFCT1CallbackFromEnv() {
+        const char* fct1Env = std::getenv("CIV5_FC_FCT1_PATH");
+        if (fct1Env != NULL && fct1Env[0] != '\0') {
+            CivFC::GetDefaultBrain().SetPostDecisionCallback(&FullControlNetRuntime::OnDecisionSelected, this);
+        }
+    }
+
+    bool LoadAndRegister(const std::string& weightsPath) {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        if (!m_model.LoadFromFile(weightsPath)) return false;
+        CivFC::GetDefaultBrain().SetNeuralScorer(&FullControlNetRuntime::ScoreForFullControl, this);
+        return true;
+    }
+
+    // Exact CivFC::NeuralScorerFn adapter (strictly ignores Candidate::prior_score).
+    static bool ScoreForFullControl(const CivFC::DecisionContext& ctx,
+                                    const CivFC::Candidate* cands,
+                                    int num_cands,
+                                    float* out_logits,
+                                    void* user_data) {
+        FullControlNetRuntime* self = (user_data != NULL)
+                                          ? static_cast<FullControlNetRuntime*>(user_data)
+                                          : &Instance();
+        if (!self->m_model.IsLoaded() || cands == NULL || out_logits == NULL || num_cands <= 0) {
+            return false;
+        }
+
+        WorldEncodeCache& cache = self->SeatCache(ctx.seat);
+
+        if (cache.IsDirty()) {
+            if (ctx.world_entities_ptr != NULL) {
+                const WorldTokenSnapshot64* extSnap =
+                    static_cast<const WorldTokenSnapshot64*>(ctx.world_entities_ptr);
+                const bool isNewTurn = (extSnap->turn != cache.last_turn);
+                self->m_model.EncodeWorld(*extSnap, cache, isNewTurn);
+            } else {
+                WorldTokenSnapshot64 fallbackSnap;
+                fallbackSnap.turn            = ctx.turn;
+                fallbackSnap.seat            = ctx.seat;
+                fallbackSnap.world_epoch_id  = cache.last_epoch_id + 1u;
+                fallbackSnap.mask[SLOT_EMP]  = 1u;
+                fallbackSnap.mask[SLOT_MEM]  = 1u;
+                fallbackSnap.mask[SLOT_PLAN] = 1u;
+                std::memcpy(fallbackSnap.feat[SLOT_EMP], ctx.empire_feat,
+                            static_cast<size_t>(D_W) * sizeof(float));
+                const bool isNewTurn = (ctx.turn != cache.last_turn);
+                self->m_model.EncodeWorld(fallbackSnap, cache, isNewTurn);
+            }
+        }
+
+        const int mapW   = (cache.snapshot.wrap_x != 0u && cache.snapshot.map_w > 0)
+                               ? static_cast<int>(cache.snapshot.map_w)
+                               : 0;
+        const bool wrapX = (mapW > 0);
+
+        int offset = 0;
+        while (offset < num_cands) {
+            const int chunk = (num_cands - offset > MAX_CANDS) ? MAX_CANDS : (num_cands - offset);
+            ActionInputs act;
+            act.sub_id    = static_cast<int>(ctx.sub);
+            act.num_cands = chunk;
+
+            int actorSlot = -1;
+            if (ctx.actor_id >= 0) {
+                actorSlot = cache.ResolvePointerSlot(ctx.actor_id, NON_SPATIAL_COORD, NON_SPATIAL_COORD);
+            }
+            if (actorSlot >= 0) {
+                act.act_qr[0] = cache.snapshot.hex_qr[actorSlot][0];
+                act.act_qr[1] = cache.snapshot.hex_qr[actorSlot][1];
+                for (int i = 0; i < 12; ++i) act.act_feat[i] = cache.snapshot.feat[actorSlot][i];
+            } else {
+                act.act_feat[0] = ctx.empire_feat[CivFC::EF_TURN_NORM];
+                act.act_feat[1] = ctx.empire_feat[CivFC::EF_ERA_NORM];
+                act.act_feat[2] = ctx.empire_feat[CivFC::EF_GOLD_LOG];
+                act.act_feat[3] = ctx.empire_feat[CivFC::EF_GPT_NORM];
+                act.act_feat[4] = ctx.empire_feat[CivFC::EF_FAITH_LOG];
+                act.act_feat[5] = ctx.empire_feat[CivFC::EF_HAPPINESS_NORM];
+                act.act_feat[6] = ctx.empire_feat[CivFC::EF_AT_WAR_COUNT];
+                act.act_feat[7] = ctx.empire_feat[CivFC::EF_IS_UNHAPPY];
+            }
+            act.act_feat[12] = ctx.empire_feat[CivFC::EF_GOLD_LOG] - cache.snapshot.feat[SLOT_EMP][CivFC::EF_GOLD_LOG];
+            act.act_feat[13] = ctx.empire_feat[CivFC::EF_FAITH_LOG] - cache.snapshot.feat[SLOT_EMP][CivFC::EF_FAITH_LOG];
+            act.act_feat[14] = ctx.empire_feat[CivFC::EF_HAPPINESS_NORM] - cache.snapshot.feat[SLOT_EMP][CivFC::EF_HAPPINESS_NORM];
+            act.act_feat[15] = static_cast<float>(ctx.sub) / static_cast<float>(NUM_SUBSYSTEMS);
+
+            for (int k = 0; k < chunk; ++k) {
+                const CivFC::Candidate& c = cands[offset + k];
+                for (int f = 0; f < D_CAND; ++f) {
+                    act.cand_feat[k][f] = CivFC::detail::SanitizeFloat(c.feat[f]);
+                }
+                act.cand_verb[k] = InferCanonicalVerb(ctx.sub, c);
+                int16_t cq = NON_SPATIAL_COORD, cr = NON_SPATIAL_COORD;
+                OffsetToAxial(c.x, c.y, cq, cr);
+                if (IsValidAxial(act.act_qr[0], act.act_qr[1]) && IsValidAxial(cq, cr)) {
+                    int dq = 0, dr = 0, ds = 0;
+                    ComputeHexDelta(act.act_qr[0], act.act_qr[1], cq, cr, mapW, wrapX, dq, dr, ds);
+                    act.cand_rel_qr[k][0] = static_cast<int16_t>(dq);
+                    act.cand_rel_qr[k][1] = static_cast<int16_t>(dr);
+                } else {
+                    act.cand_rel_qr[k][0] = NON_SPATIAL_REL_VAL;
+                    act.cand_rel_qr[k][1] = NON_SPATIAL_REL_VAL;
+                }
+                act.cand_ptr[k]   = static_cast<int8_t>(cache.ResolvePointerSlot(c.id, cq, cr));
+                act.legal_mask[k] = 1u;
+            }
+
+            if (!self->m_model.ScoreActions(cache, act, out_logits + offset)) {
+                return false;
+            }
+            offset += chunk;
+        }
+        ++cache.total_action_scores;
+        return true;
+    }
+
+    // Build exact ActionInputs matching ScoreForFullControl & record into FCT1Recorder.
+    static void BuildActionInputsForCache(const WorldEncodeCache& cache,
+                                          const CivFC::DecisionContext& ctx,
+                                          const CivFC::Candidate* cands,
+                                          int num_cands,
+                                          ActionInputs& act) {
+        const int chunk = (num_cands > MAX_CANDS) ? MAX_CANDS : num_cands;
+        const int mapW   = (cache.snapshot.wrap_x != 0u && cache.snapshot.map_w > 0)
+                               ? static_cast<int>(cache.snapshot.map_w) : 0;
+        const bool wrapX = (mapW > 0);
+        act.sub_id    = static_cast<int>(ctx.sub);
+        act.num_cands = chunk;
+
+        int actorSlot = -1;
+        if (ctx.actor_id >= 0) {
+            actorSlot = cache.ResolvePointerSlot(ctx.actor_id, NON_SPATIAL_COORD, NON_SPATIAL_COORD);
+        }
+        if (actorSlot >= 0) {
+            act.act_qr[0] = cache.snapshot.hex_qr[actorSlot][0];
+            act.act_qr[1] = cache.snapshot.hex_qr[actorSlot][1];
+            for (int i = 0; i < 12; ++i) act.act_feat[i] = cache.snapshot.feat[actorSlot][i];
+        } else {
+            act.act_feat[0] = ctx.empire_feat[CivFC::EF_TURN_NORM];
+            act.act_feat[1] = ctx.empire_feat[CivFC::EF_ERA_NORM];
+            act.act_feat[2] = ctx.empire_feat[CivFC::EF_GOLD_LOG];
+            act.act_feat[3] = ctx.empire_feat[CivFC::EF_GPT_NORM];
+            act.act_feat[4] = ctx.empire_feat[CivFC::EF_FAITH_LOG];
+            act.act_feat[5] = ctx.empire_feat[CivFC::EF_HAPPINESS_NORM];
+            act.act_feat[6] = ctx.empire_feat[CivFC::EF_AT_WAR_COUNT];
+            act.act_feat[7] = ctx.empire_feat[CivFC::EF_IS_UNHAPPY];
+        }
+        act.act_feat[12] = ctx.empire_feat[CivFC::EF_GOLD_LOG] - cache.snapshot.feat[SLOT_EMP][CivFC::EF_GOLD_LOG];
+        act.act_feat[13] = ctx.empire_feat[CivFC::EF_FAITH_LOG] - cache.snapshot.feat[SLOT_EMP][CivFC::EF_FAITH_LOG];
+        act.act_feat[14] = ctx.empire_feat[CivFC::EF_HAPPINESS_NORM] - cache.snapshot.feat[SLOT_EMP][CivFC::EF_HAPPINESS_NORM];
+        act.act_feat[15] = static_cast<float>(ctx.sub) / static_cast<float>(NUM_SUBSYSTEMS);
+
+        for (int k = 0; k < chunk; ++k) {
+            const CivFC::Candidate& c = cands[k];
+            for (int f = 0; f < D_CAND; ++f) {
+                act.cand_feat[k][f] = CivFC::detail::SanitizeFloat(c.feat[f]);
+            }
+            act.cand_verb[k] = InferCanonicalVerb(ctx.sub, c);
+            int16_t cq = NON_SPATIAL_COORD, cr = NON_SPATIAL_COORD;
+            OffsetToAxial(c.x, c.y, cq, cr);
+            if (IsValidAxial(act.act_qr[0], act.act_qr[1]) && IsValidAxial(cq, cr)) {
+                int dq = 0, dr = 0, ds = 0;
+                ComputeHexDelta(act.act_qr[0], act.act_qr[1], cq, cr, mapW, wrapX, dq, dr, ds);
+                act.cand_rel_qr[k][0] = static_cast<int16_t>(dq);
+                act.cand_rel_qr[k][1] = static_cast<int16_t>(dr);
+            } else {
+                act.cand_rel_qr[k][0] = NON_SPATIAL_REL_VAL;
+                act.cand_rel_qr[k][1] = NON_SPATIAL_REL_VAL;
+            }
+            act.cand_ptr[k]   = static_cast<int8_t>(cache.ResolvePointerSlot(c.id, cq, cr));
+            act.legal_mask[k] = 1u;
+        }
+    }
+
+    static void OnDecisionSelected(const CivFC::DecisionContext& ctx,
+                                   const CivFC::Candidate* cands,
+                                   int num_cands,
+                                   int chosen_idx,
+                                   float log_prob,
+                                   bool used_neural,
+                                   void* user_data) {
+        if (cands == NULL || num_cands <= 0 || chosen_idx < 0 || chosen_idx >= MAX_CANDS) return;
+        FullControlNetRuntime* self = (user_data != NULL)
+                                          ? static_cast<FullControlNetRuntime*>(user_data)
+                                          : &Instance();
+        const WorldEncodeCache& cache = self->SeatCache(ctx.seat);
+        ActionInputs act;
+        BuildActionInputsForCache(cache, ctx, cands, num_cands, act);
+
+        FCT1DecisionRecord dec;
+        dec.world_epoch_id = cache.snapshot.world_epoch_id;
+        dec.turn           = static_cast<int16_t>(ctx.turn);
+        dec.seat           = static_cast<int8_t>(ctx.seat);
+        dec.sub_id         = static_cast<uint8_t>(ctx.sub);
+        dec.num_cands      = static_cast<uint8_t>(act.num_cands);
+        dec.chosen_idx     = static_cast<uint8_t>(chosen_idx);
+        dec.is_teacher     = 0u;
+        dec.origin_code    = used_neural ? 1u : 2u;
+        dec.act_qr[0]      = act.act_qr[0];
+        dec.act_qr[1]      = act.act_qr[1];
+        std::memcpy(dec.act_feat, act.act_feat, sizeof(dec.act_feat));
+        dec.log_prob       = log_prob;
+        dec.value_est      = 0.0f;
+        for (int k = 0; k < act.num_cands; ++k) {
+            std::memcpy(dec.cand_feat[k], act.cand_feat[k], sizeof(dec.cand_feat[k]));
+            dec.cand_verb[k]      = act.cand_verb[k];
+            dec.cand_ptr[k]       = act.cand_ptr[k];
+            dec.cand_rel_qr[k][0] = act.cand_rel_qr[k][0];
+            dec.cand_rel_qr[k][1] = act.cand_rel_qr[k][1];
+        }
+        FCT1Recorder::Instance().RecordDecision(cache.snapshot, dec, cache.mem, cache.plan_probs);
+    }
+
+    static void RecordTeacherDecisionToFCT1(const WorldEncodeCache& cache,
+                                            int turn,
+                                            int seat,
+                                            CivFC::Subsystem sub,
+                                            int actor_id,
+                                            const float empire_feat[24],
+                                            const CivFC::Candidate* cands,
+                                            int num_cands,
+                                            int chosen_idx) {
+        if (cands == NULL || num_cands <= 0 || chosen_idx < 0 || chosen_idx >= MAX_CANDS) return;
+        CivFC::DecisionContext ctx;
+        ctx.turn     = turn;
+        ctx.seat     = seat;
+        ctx.sub      = sub;
+        ctx.actor_id = actor_id;
+        std::memcpy(ctx.empire_feat, empire_feat, sizeof(ctx.empire_feat));
+        ActionInputs act;
+        BuildActionInputsForCache(cache, ctx, cands, num_cands, act);
+
+        FCT1DecisionRecord dec;
+        dec.world_epoch_id = cache.snapshot.world_epoch_id;
+        dec.turn           = static_cast<int16_t>(turn);
+        dec.seat           = static_cast<int8_t>(seat);
+        dec.sub_id         = static_cast<uint8_t>(sub);
+        dec.num_cands      = static_cast<uint8_t>(act.num_cands);
+        dec.chosen_idx     = static_cast<uint8_t>(chosen_idx);
+        dec.is_teacher     = 1u;
+        dec.origin_code    = 3u;
+        dec.act_qr[0]      = act.act_qr[0];
+        dec.act_qr[1]      = act.act_qr[1];
+        std::memcpy(dec.act_feat, act.act_feat, sizeof(dec.act_feat));
+        dec.log_prob       = 0.0f;
+        dec.value_est      = 0.0f;
+        for (int k = 0; k < act.num_cands; ++k) {
+            std::memcpy(dec.cand_feat[k], act.cand_feat[k], sizeof(dec.cand_feat[k]));
+            dec.cand_verb[k]      = act.cand_verb[k];
+            dec.cand_ptr[k]       = act.cand_ptr[k];
+            dec.cand_rel_qr[k][0] = act.cand_rel_qr[k][0];
+            dec.cand_rel_qr[k][1] = act.cand_rel_qr[k][1];
+        }
+        FCT1Recorder::Instance().RecordDecision(cache.snapshot, dec, cache.mem, cache.plan_probs);
+    }
+
+private:
+    FullControlNetRuntime() {}
+    FullControlNetRuntime(const FullControlNetRuntime&);
+    FullControlNetRuntime& operator=(const FullControlNetRuntime&);
+
+    mutable std::mutex     m_mtx;
+    PureCivFormerInference m_model;
+    WorldEncodeCache       m_caches[CivFC::MAX_SEATS];
+};
+
+// ============================================================================
+// Civ 5 Engine Strict Human-FoW L=64 World Tokenizer
+// (Compiled ONLY when Civ 5 core headers are included!)
+// ============================================================================
+#if defined(CVGAMECOREDLLPCH_H) || defined(CIV5_CORE_AVAILABLE)
+
+namespace engine_detail {
+
+struct ScoredUnitSlot {
+    const CvUnit* unit;
+    float         priority;
+    int           dist_to_cap;
+};
+
+struct ScoredSiteSlot {
+    const CvPlot* plot;
+    float         score;
+    float         food;
+    float         prod;
+    int           lux_count;
+    int           strat_count;
+    bool          fresh_water;
+    bool          coastal;
+    bool          hill;
+    int           dist_cap;
+    int           dist_enemy;
+};
+
+inline int SafePlotDist(const CvPlot* a, const CvPlot* b) {
+    if (a == NULL || b == NULL) return 99;
+    return plotDistance(a->getX(), a->getY(), b->getX(), b->getY());
+}
+
+} // namespace engine_detail
+
+inline void ExtractWorldTokens64(CvPlayer& kPlayer,
+                                 WorldTokenSnapshot64& out,
+                                 uint32_t worldEpochId = 0u) {
+    out.Clear();
+
+    const PlayerTypes ePlayer = kPlayer.GetID();
+    const TeamTypes eTeam     = kPlayer.getTeam();
+    const CvTeam& kTeam       = GET_TEAM(eTeam);
+    CvMap& kMap               = GC.getMap();
+    const int iTurn           = GC.getGame().getGameTurn();
+
+    out.world_epoch_id = worldEpochId;
+    out.turn           = iTurn;
+    out.seat           = static_cast<int>(ePlayer);
+    out.map_w          = static_cast<int16_t>(kMap.getGridWidth());
+    out.map_h          = static_cast<int16_t>(kMap.getGridHeight());
+    out.wrap_x         = kMap.isWrapX() ? 1u : 0u;
+
+    uint8_t slot_side[L_WORLD];
+    std::memset(slot_side, 3u, sizeof(slot_side));
+
+    const CvCity* pCap     = kPlayer.getCapitalCity();
+    const CvPlot* pCapPlot = (pCap != NULL) ? pCap->plot() : NULL;
+
+    int numCities     = kPlayer.getNumCities();
+    int totalPop      = kPlayer.getTotalPopulation();
+    int treasuryGold  = (kPlayer.GetTreasury() != NULL) ? kPlayer.GetTreasury()->GetGold() : 0;
+    int netGPT        = kPlayer.calculateGoldRate();
+    float sciencePT   = static_cast<float>(kPlayer.GetScienceTimes100()) / 100.0f;
+    float culturePT   = static_cast<float>(kPlayer.GetTotalJONSCulturePerTurnTimes100()) / 100.0f;
+    float faithPT     = static_cast<float>(kPlayer.GetTotalFaithPerTurnTimes100()) / 100.0f;
+    int totalProdPT   = 0;
+    int numWorkers    = 0;
+    int numSettlers   = 0;
+    int numCombat     = 0;
+    int numMajorWars  = 0;
+    int numCSAllies   = 0;
+
+    int iLoop = 0;
+    for (const CvCity* pCity = kPlayer.firstCity(&iLoop); pCity != NULL; pCity = kPlayer.nextCity(&iLoop)) {
+        totalProdPT += pCity->getYieldRateTimes100(YIELD_PRODUCTION) / 100;
+    }
+    iLoop = 0;
+    for (const CvUnit* pUnit = kPlayer.firstUnit(&iLoop); pUnit != NULL; pUnit = kPlayer.nextUnit(&iLoop)) {
+        if (pUnit->IsDead() || pUnit->isDelayedDeath()) continue;
+        if (pUnit->isFound()) ++numSettlers;
+        if (pUnit->IsWork() && pUnit->getDomainType() == DOMAIN_LAND) ++numWorkers;
+        if (pUnit->IsCombatUnit()) ++numCombat;
+    }
+
+    for (int i = 0; i < MAX_MAJOR_CIVS; ++i) {
+        const PlayerTypes eOther = static_cast<PlayerTypes>(i);
+        if (eOther == ePlayer) continue;
+        const CvPlayer& kOther = GET_PLAYER(eOther);
+        if (!kOther.isAlive()) continue;
+        const TeamTypes eOtherTeam = kOther.getTeam();
+        if (eOtherTeam != eTeam && kTeam.isHasMet(eOtherTeam) && kTeam.isAtWar(eOtherTeam)) {
+            ++numMajorWars;
+        }
+    }
+    for (int i = MAX_MAJOR_CIVS; i < MAX_CIV_PLAYERS; ++i) {
+        const PlayerTypes eMinor = static_cast<PlayerTypes>(i);
+        const CvPlayer& kMinor = GET_PLAYER(eMinor);
+        if (!kMinor.isAlive() || !kMinor.isMinorCiv()) continue;
+        if (kTeam.isHasMet(kMinor.getTeam()) &&
+            kMinor.GetMinorCivAI() != NULL &&
+            kMinor.GetMinorCivAI()->IsAllies(ePlayer)) {
+            ++numCSAllies;
+        }
+    }
+
+    int aliveMajors = 0;
+    int betterScore = 0;
+    const int myScore = kPlayer.GetScore();
+    for (int i = 0; i < MAX_MAJOR_CIVS; ++i) {
+        const CvPlayer& kOther = GET_PLAYER(static_cast<PlayerTypes>(i));
+        if (!kOther.isAlive()) continue;
+        ++aliveMajors;
+        if (kOther.GetID() != ePlayer && kOther.GetScore() > myScore) ++betterScore;
+    }
+
+    const CvTeamTechs* pTeamTechs = kTeam.GetTeamTechs();
+    const int numTechs    = (pTeamTechs != NULL) ? pTeamTechs->GetNumTechsKnown() : 0;
+    const int numPolicies = kPlayer.GetNumPolicies();
+    const int unitsSup    = kPlayer.GetNumUnitsToSupply();
+    const int supCap      = std::max(1, kPlayer.GetNumUnitsSupplied());
+    int maxTR = 0, activeTR = 0;
+    if (kPlayer.GetTrade() != NULL) {
+        maxTR = static_cast<int>(kPlayer.GetTrade()->GetNumTradeRoutesPossible());
+    }
+    if (GC.getGame().GetGameTrade() != NULL) {
+        activeTR = static_cast<int>(GC.getGame().GetGameTrade()->GetTradeConnectionsForPlayer(ePlayer).size());
+    }
+
+    // Slots 0, 1, 2: [EMP], [MEM], [PLAN]
+    out.mask[SLOT_EMP]  = 1u; slot_side[SLOT_EMP]  = 0u;
+    out.mask[SLOT_MEM]  = 1u; slot_side[SLOT_MEM]  = 0u;
+    out.mask[SLOT_PLAN] = 1u; slot_side[SLOT_PLAN] = 0u;
+
+    float* ef = out.feat[SLOT_EMP];
+    ef[CivFC::EF_TURN_NORM]        = detail::ClampF(static_cast<float>(iTurn) / 300.0f, 0.0f, 3.0f);
+    ef[CivFC::EF_ERA_NORM]         = detail::ClampF(static_cast<float>(kPlayer.GetCurrentEra()) / 7.0f, 0.0f, 1.5f);
+    ef[CivFC::EF_CITIES_LOG]       = detail::Log1pNorm(static_cast<float>(numCities), 3.0f);
+    ef[CivFC::EF_POP_LOG]          = detail::Log1pNorm(static_cast<float>(totalPop), 5.0f);
+    ef[CivFC::EF_GOLD_LOG]         = detail::Log1pNorm(static_cast<float>(std::max(0, treasuryGold)), 8.0f);
+    ef[CivFC::EF_GPT_NORM]         = detail::ClampF(static_cast<float>(netGPT) / 100.0f, -2.0f, 4.0f);
+    ef[CivFC::EF_SCIENCE_LOG]      = detail::Log1pNorm(std::max(0.0f, sciencePT), 6.0f);
+    ef[CivFC::EF_CULTURE_LOG]      = detail::Log1pNorm(std::max(0.0f, culturePT), 6.0f);
+    ef[CivFC::EF_FAITH_LOG]        = detail::Log1pNorm(std::max(0.0f, faithPT), 5.0f);
+    ef[CivFC::EF_PROD_LOG]         = detail::Log1pNorm(static_cast<float>(std::max(0, totalProdPT)), 6.0f);
+    ef[CivFC::EF_HAPPINESS_NORM]   = detail::ClampF(static_cast<float>(kPlayer.GetExcessHappiness()) / 20.0f, -2.0f, 3.0f);
+    ef[CivFC::EF_MIL_STR_LOG]      = detail::Log1pNorm(static_cast<float>(std::max(0, kPlayer.GetMilitaryMight())), 10.0f);
+    ef[CivFC::EF_NUM_MIL_LOG]      = detail::Log1pNorm(static_cast<float>(numCombat), 4.0f);
+    ef[CivFC::EF_NUM_WORKERS_NORM] = detail::ClampF(static_cast<float>(numWorkers) / static_cast<float>(std::max(1, numCities)), 0.0f, 4.0f);
+    ef[CivFC::EF_NUM_SETTLERS]     = detail::ClampF(static_cast<float>(numSettlers) / 4.0f, 0.0f, 2.0f);
+    ef[CivFC::EF_AT_WAR_COUNT]     = detail::ClampF(static_cast<float>(numMajorWars) / 4.0f, 0.0f, 2.0f);
+    ef[CivFC::EF_NUM_TECHS_NORM]   = detail::ClampF(static_cast<float>(numTechs) / 80.0f, 0.0f, 1.5f);
+    ef[CivFC::EF_NUM_POLICIES]     = detail::ClampF(static_cast<float>(numPolicies) / 30.0f, 0.0f, 2.0f);
+    ef[CivFC::EF_IS_GOLDEN_AGE]    = kPlayer.isGoldenAge() ? 1.0f : 0.0f;
+    ef[CivFC::EF_TRADE_USED_RATIO] = detail::ClampF(static_cast<float>(activeTR) / static_cast<float>(std::max(1, maxTR)), 0.0f, 1.5f);
+    ef[CivFC::EF_SUPPLY_RATIO]     = detail::ClampF(static_cast<float>(unitsSup) / static_cast<float>(supCap), 0.0f, 2.0f);
+    ef[CivFC::EF_IS_UNHAPPY]       = kPlayer.IsEmpireUnhappy() ? 1.0f : 0.0f;
+    ef[CivFC::EF_NUM_CS_ALLIES]    = detail::ClampF(static_cast<float>(numCSAllies) / 8.0f, 0.0f, 2.0f);
+    ef[CivFC::EF_SCORE_RANK_NORM]  = detail::ClampF(1.0f - static_cast<float>(betterScore) / static_cast<float>(std::max(1, aliveMajors)), 0.0f, 1.0f);
+
+    std::vector<const CvCity*> ownCities;
+    iLoop = 0;
+    for (const CvCity* pCity = kPlayer.firstCity(&iLoop); pCity != NULL; pCity = kPlayer.nextCity(&iLoop)) {
+        ownCities.push_back(pCity);
+    }
+
+    // Slots 3..14: Own Cities (up to 12)
+    std::sort(ownCities.begin(), ownCities.end(),
+              [](const CvCity* a, const CvCity* b) {
+                  if (a->isCapital() != b->isCapital()) return a->isCapital();
+                  return a->getPopulation() > b->getPopulation();
+              });
+    const int nOwnC = std::min(COUNT_OWN_CITY, static_cast<int>(ownCities.size()));
+    for (int i = 0; i < nOwnC; ++i) {
+        const CvCity* pCity = ownCities[static_cast<size_t>(i)];
+        const int slot = SLOT_OWN_CITY_START + i;
+        out.mask[slot]      = 1u;
+        out.type_id[slot]   = static_cast<uint8_t>(TOK_OWN_CITY);
+        out.entity_id[slot] = pCity->GetID();
+        slot_side[slot]     = 0u;
+        OffsetToAxial(pCity->getX(), pCity->getY(), out.hex_qr[slot][0], out.hex_qr[slot][1]);
+
+        const int maxHp = std::max(1, pCity->GetMaxHitPoints());
+        const float hpRatio = detail::ClampF(static_cast<float>(maxHp - pCity->getDamage()) / static_cast<float>(maxHp), 0.0f, 1.0f);
+        const int distCap = engine_detail::SafePlotDist(pCity->plot(), pCapPlot);
+
+        float* f = out.feat[slot];
+        f[0]  = detail::Log1pNorm(static_cast<float>(pCity->getPopulation()), 3.5f);
+        f[1]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getYieldRateTimes100(YIELD_FOOD) / 100)), 4.0f);
+        f[2]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getYieldRateTimes100(YIELD_PRODUCTION) / 100)), 4.5f);
+        f[3]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getYieldRateTimes100(YIELD_GOLD) / 100)), 4.5f);
+        f[4]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getYieldRateTimes100(YIELD_SCIENCE) / 100)), 4.5f);
+        f[5]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getYieldRateTimes100(YIELD_CULTURE) / 100)), 4.0f);
+        f[6]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getYieldRateTimes100(YIELD_FAITH) / 100)), 3.5f);
+        f[7]  = hpRatio;
+        f[8]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getStrengthValue())), 5.0f);
+        f[9]  = detail::ClampF(static_cast<float>(distCap) / 30.0f, 0.0f, 2.0f);
+        f[10] = pCity->isCoastal() ? 1.0f : 0.0f;
+        f[11] = pCity->isCapital() ? 1.0f : 0.0f;
+        f[12] = pCity->IsPuppet() ? 1.0f : 0.0f;
+        f[13] = (pCity->getProductionUnit() != NO_UNIT) ? 1.0f : 0.0f;
+        f[14] = (pCity->getProductionBuilding() != NO_BUILDING) ? 1.0f : 0.0f;
+        f[15] = (pCity->getProductionProject() != NO_PROJECT) ? 1.0f : 0.0f;
+        f[16] = detail::ClampF(static_cast<float>(pCity->getProductionTurnsLeft()) / 30.0f, 0.0f, 2.0f);
+        f[17] = detail::ClampF(static_cast<float>(pCity->getDamageTakenLastTurn()) / static_cast<float>(maxHp), 0.0f, 1.0f);
+        f[18] = (pCity->GetGarrisonedUnit() != NULL) ? 1.0f : 0.0f;
+        f[19] = (pCity->getOrderQueueLength() == 0) ? 1.0f : 0.0f;
+    }
+
+    // Slots 15..22: Revealed/Visible Enemy Cities (up to 8, STRICT FoW)
+    struct VisEnemyCity {
+        const CvCity* city;
+        int           dist_own;
+        bool          at_war;
+    };
+    std::vector<VisEnemyCity> enemyCities;
+    for (int pid = 0; pid < MAX_CIV_PLAYERS; ++pid) {
+        const PlayerTypes eOther = static_cast<PlayerTypes>(pid);
+        if (eOther == ePlayer) continue;
+        const CvPlayer& kOther = GET_PLAYER(eOther);
+        if (!kOther.isAlive()) continue;
+        const TeamTypes eOtherTeam = kOther.getTeam();
+        if (eOtherTeam == eTeam || !kTeam.isHasMet(eOtherTeam)) continue;
+        const bool atWar = kTeam.isAtWar(eOtherTeam);
+
+        int cLoop = 0;
+        for (const CvCity* pC = kOther.firstCity(&cLoop); pC != NULL; pC = kOther.nextCity(&cLoop)) {
+            const CvPlot* pPlot = pC->plot();
+            if (pPlot == NULL || !pPlot->isRevealed(eTeam)) continue; // STRICT FoW!
+            int minDist = 99;
+            for (size_t oi = 0; oi < ownCities.size(); ++oi) {
+                const int d = engine_detail::SafePlotDist(pPlot, ownCities[oi]->plot());
+                if (d < minDist) minDist = d;
+            }
+            VisEnemyCity ec;
+            ec.city     = pC;
+            ec.dist_own = minDist;
+            ec.at_war   = atWar;
+            enemyCities.push_back(ec);
+        }
+    }
+    std::sort(enemyCities.begin(), enemyCities.end(),
+              [](const VisEnemyCity& a, const VisEnemyCity& b) {
+                  if (a.at_war != b.at_war) return a.at_war;
+                  return a.dist_own < b.dist_own;
+              });
+    const int nEnC = std::min(COUNT_ENEMY_CITY, static_cast<int>(enemyCities.size()));
+    for (int i = 0; i < nEnC; ++i) {
+        const VisEnemyCity& ec = enemyCities[static_cast<size_t>(i)];
+        const CvCity* pC       = ec.city;
+        const CvPlot* pPlot    = pC->plot();
+        const bool isVisNow    = (pPlot != NULL && pPlot->isVisible(eTeam));
+        const int slot         = SLOT_ENEMY_CITY_START + i;
+
+        out.mask[slot]      = 1u;
+        out.type_id[slot]   = static_cast<uint8_t>(TOK_ENEMY_CITY);
+        out.entity_id[slot] = pC->GetID();
+        slot_side[slot]     = ec.at_war ? 1u : 2u;
+        OffsetToAxial(pC->getX(), pC->getY(), out.hex_qr[slot][0], out.hex_qr[slot][1]);
+
+        const int maxHp = std::max(1, pC->GetMaxHitPoints());
+        const float hpRatio = isVisNow
+                                  ? detail::ClampF(static_cast<float>(maxHp - pC->getDamage()) / static_cast<float>(maxHp), 0.0f, 1.0f)
+                                  : 1.0f;
+        float* f = out.feat[slot];
+        f[0]  = static_cast<float>(pC->getOwner()) / 24.0f;
+        f[1]  = detail::Log1pNorm(static_cast<float>(pC->getPopulation()), 3.5f);
+        f[2]  = hpRatio;
+        f[3]  = detail::Log1pNorm(static_cast<float>(std::max(0, pC->getStrengthValue())), 5.0f);
+        f[4]  = pC->isCapital() ? 1.0f : 0.0f;
+        f[5]  = ec.at_war ? 1.0f : 0.0f;
+        f[6]  = detail::ClampF(static_cast<float>(ec.dist_own) / 30.0f, 0.0f, 2.0f);
+        f[7]  = pC->isCoastal() ? 1.0f : 0.0f;
+        f[8]  = isVisNow ? 1.0f : 0.0f;
+        f[9]  = GET_PLAYER(pC->getOwner()).isMinorCiv() ? 1.0f : 0.0f;
+        f[10] = (isVisNow && pC->GetGarrisonedUnit() != NULL) ? 1.0f : 0.0f;
+    }
+
+    // Slots 23..27: Met Major Opponent Civs (up to 5, STRICT FoW)
+    int oppIdx = 0;
+    for (int pid = 0; pid < MAX_MAJOR_CIVS && oppIdx < COUNT_OPP; ++pid) {
+        const PlayerTypes eOther = static_cast<PlayerTypes>(pid);
+        if (eOther == ePlayer) continue;
+        const CvPlayer& kOther = GET_PLAYER(eOther);
+        if (!kOther.isAlive()) continue;
+        const TeamTypes eOtherTeam = kOther.getTeam();
+        if (eOtherTeam == eTeam || !kTeam.isHasMet(eOtherTeam)) continue;
+
+        const bool atWar = kTeam.isAtWar(eOtherTeam);
+        const int slot   = SLOT_OPP_START + oppIdx++;
+        out.mask[slot]      = 1u;
+        out.type_id[slot]   = static_cast<uint8_t>(TOK_OPP_CIV);
+        out.entity_id[slot] = pid;
+        slot_side[slot]     = atWar ? 1u : 2u;
+
+        const float myScoreF = static_cast<float>(std::max(1, myScore));
+        const float myMilF   = static_cast<float>(std::max(1, kPlayer.GetMilitaryMight()));
+        const CvTeamTechs* pOtherTechs = GET_TEAM(eOtherTeam).GetTeamTechs();
+        const int otherTechs = (pOtherTechs != NULL) ? pOtherTechs->GetNumTechsKnown() : 0;
+
+        int minCityDist = 99;
+        int cLoop = 0;
+        for (const CvCity* pC = kOther.firstCity(&cLoop); pC != NULL; pC = kOther.nextCity(&cLoop)) {
+            if (pC->plot() != NULL && pC->plot()->isRevealed(eTeam)) {
+                const int d = engine_detail::SafePlotDist(pC->plot(), pCapPlot);
+                if (d < minCityDist) minCityDist = d;
+            }
+        }
+
+        float* f = out.feat[slot];
+        f[0]  = 1.0f;
+        f[1]  = atWar ? 1.0f : 0.0f;
+        f[2]  = kTeam.IsAllowsOpenBordersToTeam(eOtherTeam) ? 1.0f : 0.0f;
+        f[3]  = GET_TEAM(eOtherTeam).IsAllowsOpenBordersToTeam(eTeam) ? 1.0f : 0.0f;
+        f[4]  = detail::ClampF(static_cast<float>(kOther.GetScore()) / myScoreF, 0.0f, 3.0f);
+        f[5]  = detail::ClampF(static_cast<float>(kOther.GetMilitaryMight()) / myMilF, 0.0f, 3.0f);
+        f[6]  = detail::ClampF(static_cast<float>(otherTechs) / static_cast<float>(std::max(1, numTechs)), 0.0f, 2.0f);
+        f[7]  = detail::ClampF(static_cast<float>(kOther.getNumCities()) / static_cast<float>(std::max(1, numCities)), 0.0f, 3.0f);
+        f[8]  = detail::ClampF(static_cast<float>(kOther.GetCurrentEra()) / 7.0f, 0.0f, 1.5f);
+        f[9]  = detail::ClampF(static_cast<float>(minCityDist) / 40.0f, 0.0f, 2.0f);
+        f[10] = detail::Log1pNorm(static_cast<float>(std::max(0, kOther.GetScore())), 7.0f);
+        f[11] = static_cast<float>(pid) / 16.0f;
+    }
+
+    // Slots 28..31: Met City-States (up to 4, STRICT FoW)
+    struct MetCS {
+        PlayerTypes pid;
+        int         dist_cap;
+        int         influence;
+        bool        is_ally;
+    };
+    std::vector<MetCS> metCS;
+    for (int pid = MAX_MAJOR_CIVS; pid < MAX_CIV_PLAYERS; ++pid) {
+        const PlayerTypes eMinor = static_cast<PlayerTypes>(pid);
+        const CvPlayer& kMinor   = GET_PLAYER(eMinor);
+        if (!kMinor.isAlive() || !kMinor.isMinorCiv()) continue;
+        if (!kTeam.isHasMet(kMinor.getTeam())) continue;
+        CvMinorCivAI* pMinorAI = kMinor.GetMinorCivAI();
+        if (pMinorAI == NULL) continue;
+        const CvCity* pMCap = kMinor.getCapitalCity();
+        MetCS m;
+        m.pid       = eMinor;
+        m.dist_cap  = (pMCap != NULL && pMCap->plot() != NULL && pMCap->plot()->isRevealed(eTeam))
+                          ? engine_detail::SafePlotDist(pMCap->plot(), pCapPlot)
+                          : 50;
+        m.influence = pMinorAI->GetEffectiveFriendshipWithMajor(ePlayer);
+        m.is_ally   = pMinorAI->IsAllies(ePlayer);
+        metCS.push_back(m);
+    }
+    std::sort(metCS.begin(), metCS.end(),
+              [](const MetCS& a, const MetCS& b) {
+                  if (a.is_ally != b.is_ally) return a.is_ally;
+                  if (a.influence != b.influence) return a.influence > b.influence;
+                  return a.dist_cap < b.dist_cap;
+              });
+    const int nCS = std::min(COUNT_CS, static_cast<int>(metCS.size()));
+    for (int i = 0; i < nCS; ++i) {
+        const CvPlayer& kMinor = GET_PLAYER(metCS[static_cast<size_t>(i)].pid);
+        CvMinorCivAI* pMinorAI = kMinor.GetMinorCivAI();
+        const CvCity* pMCap    = kMinor.getCapitalCity();
+        const bool atWar       = kTeam.isAtWar(kMinor.getTeam());
+        const int slot         = SLOT_CS_START + i;
+
+        out.mask[slot]      = 1u;
+        out.type_id[slot]   = static_cast<uint8_t>(TOK_CITY_STATE);
+        out.entity_id[slot] = static_cast<int32_t>(metCS[static_cast<size_t>(i)].pid);
+        slot_side[slot]     = atWar ? 1u : (metCS[static_cast<size_t>(i)].is_ally ? 0u : 2u);
+        if (pMCap != NULL && pMCap->plot() != NULL && pMCap->plot()->isRevealed(eTeam)) {
+            OffsetToAxial(pMCap->getX(), pMCap->getY(), out.hex_qr[slot][0], out.hex_qr[slot][1]);
+        }
+
+        float* f = out.feat[slot];
+        f[0] = static_cast<float>(pMinorAI->GetTrait()) / 5.0f;
+        f[1] = pMinorAI->IsAllies(ePlayer) ? 1.0f : 0.0f;
+        f[2] = pMinorAI->IsFriends(ePlayer) ? 1.0f : 0.0f;
+        f[3] = detail::ClampF(static_cast<float>(metCS[static_cast<size_t>(i)].influence) / 100.0f, -1.0f, 3.0f);
+        f[4] = atWar ? 1.0f : 0.0f;
+        f[5] = detail::ClampF(static_cast<float>(metCS[static_cast<size_t>(i)].dist_cap) / 30.0f, 0.0f, 2.0f);
+        f[6] = pMinorAI->IsPlayerHasOpenBorders(ePlayer) ? 1.0f : 0.0f;
+    }
+
+    // Slots 32..45: Own Units (top 14) + Slot 62 [OVF_OWN]
+    std::vector<engine_detail::ScoredUnitSlot> ownUnits;
+    iLoop = 0;
+    for (const CvUnit* pU = kPlayer.firstUnit(&iLoop); pU != NULL; pU = kPlayer.nextUnit(&iLoop)) {
+        if (pU->IsDead() || pU->isDelayedDeath() || pU->plot() == NULL) continue;
+        const int maxHp = std::max(1, pU->GetMaxHitPoints());
+        const float hpFrac = static_cast<float>(maxHp - pU->getDamage()) / static_cast<float>(maxHp);
+        float prio = 0.0f;
+        if (hpFrac < 0.7f && pU->IsCombatUnit()) prio += 100.0f * (1.0f - hpFrac);
+        if (pU->IsCombatUnit()) prio += 40.0f + (pU->canMove() ? 20.0f : 0.0f);
+        if (pU->isFound()) prio += 70.0f;
+        if (pU->IsWork()) prio += 30.0f;
+        if (pU->IsGreatPerson()) prio += 50.0f;
+        const int str = std::max(pU->GetBaseCombatStrength(), pU->GetBaseRangedCombatStrength());
+        prio += static_cast<float>(str) * 0.25f;
+
+        engine_detail::ScoredUnitSlot su;
+        su.unit        = pU;
+        su.priority    = prio;
+        su.dist_to_cap = engine_detail::SafePlotDist(pU->plot(), pCapPlot);
+        ownUnits.push_back(su);
+    }
+    std::sort(ownUnits.begin(), ownUnits.end(),
+              [](const engine_detail::ScoredUnitSlot& a, const engine_detail::ScoredUnitSlot& b) {
+                  return a.priority > b.priority;
+              });
+
+    const int nOwnU = std::min(COUNT_OWN_UNIT, static_cast<int>(ownUnits.size()));
+    for (int i = 0; i < nOwnU; ++i) {
+        const CvUnit* pU = ownUnits[static_cast<size_t>(i)].unit;
+        const int slot = SLOT_OWN_UNIT_START + i;
+        out.mask[slot]      = 1u;
+        out.type_id[slot]   = static_cast<uint8_t>(TOK_OWN_UNIT);
+        out.entity_id[slot] = pU->GetID();
+        slot_side[slot]     = 0u;
+        OffsetToAxial(pU->getX(), pU->getY(), out.hex_qr[slot][0], out.hex_qr[slot][1]);
+
+        const int maxHp = std::max(1, pU->GetMaxHitPoints());
+        const int maxMv = std::max(1, pU->maxMoves());
+        const int str   = pU->GetBaseCombatStrength();
+        const int rStr  = pU->GetBaseRangedCombatStrength();
+
+        float* f = out.feat[slot];
+        f[0]  = pU->IsCombatUnit() ? 1.0f : 0.0f;
+        f[1]  = (rStr > 0 && pU->GetRange() > 0) ? 1.0f : 0.0f;
+        f[2]  = pU->isFound() ? 1.0f : 0.0f;
+        f[3]  = pU->IsWork() ? 1.0f : 0.0f;
+        f[4]  = pU->IsGreatPerson() ? 1.0f : 0.0f;
+        f[5]  = detail::ClampF(static_cast<float>(maxHp - pU->getDamage()) / static_cast<float>(maxHp), 0.0f, 1.0f);
+        f[6]  = detail::Log1pNorm(static_cast<float>(std::max(0, str)), 5.0f);
+        f[7]  = detail::Log1pNorm(static_cast<float>(std::max(0, rStr)), 5.0f);
+        f[8]  = detail::ClampF(static_cast<float>(pU->getMoves()) / static_cast<float>(maxMv), 0.0f, 2.0f);
+        f[9]  = detail::ClampF(static_cast<float>(pU->getLevel()) / 10.0f, 0.0f, 2.0f);
+        f[10] = pU->isEmbarked() ? 1.0f : 0.0f;
+        f[11] = (pU->getDomainType() == DOMAIN_SEA) ? 1.0f : 0.0f;
+        f[12] = (pU->getDomainType() == DOMAIN_AIR) ? 1.0f : 0.0f;
+        f[13] = (pU->cityAttackModifier() > 0) ? 1.0f : 0.0f;
+        f[14] = detail::ClampF(static_cast<float>(ownUnits[static_cast<size_t>(i)].dist_to_cap) / 30.0f, 0.0f, 2.0f);
+        f[15] = pU->canMove() ? 1.0f : 0.0f;
+    }
+
+    if (static_cast<int>(ownUnits.size()) > COUNT_OWN_UNIT) {
+        out.mask[SLOT_OVF_OWN]    = 1u;
+        out.type_id[SLOT_OVF_OWN] = static_cast<uint8_t>(TOK_OVERFLOW);
+        slot_side[SLOT_OVF_OWN]   = 0u;
+        float ovfCnt = 0.0f, ovfStr = 0.0f, ovfMelee = 0.0f, ovfRanged = 0.0f, ovfNaval = 0.0f, ovfDist = 0.0f;
+        for (size_t i = static_cast<size_t>(COUNT_OWN_UNIT); i < ownUnits.size(); ++i) {
+            const CvUnit* pU = ownUnits[i].unit;
+            ovfCnt += 1.0f;
+            ovfStr += static_cast<float>(std::max(pU->GetBaseCombatStrength(), pU->GetBaseRangedCombatStrength()));
+            if (pU->GetBaseRangedCombatStrength() > 0 && pU->GetRange() > 0) ovfRanged += 1.0f;
+            else if (pU->IsCombatUnit()) ovfMelee += 1.0f;
+            if (pU->getDomainType() == DOMAIN_SEA) ovfNaval += 1.0f;
+            ovfDist += static_cast<float>(ownUnits[i].dist_to_cap);
+        }
+        float* f = out.feat[SLOT_OVF_OWN];
+        f[0] = detail::Log1pNorm(ovfCnt, 4.0f);
+        f[1] = detail::Log1pNorm(ovfStr, 7.0f);
+        f[2] = ovfMelee / std::max(1.0f, ovfCnt);
+        f[3] = ovfRanged / std::max(1.0f, ovfCnt);
+        f[4] = ovfNaval / std::max(1.0f, ovfCnt);
+        f[5] = detail::ClampF((ovfDist / std::max(1.0f, ovfCnt)) / 30.0f, 0.0f, 2.0f);
+    }
+
+    // Slots 46..57: Visible Enemy & Barbarian Units (top 12, STRICT FoW) + Slot 63 [OVF_ENEMY]
+    struct VisEnemyUnit {
+        const CvUnit* unit;
+        int           dist_own;
+        bool          at_war;
+        bool          is_barb;
+        float         priority;
+    };
+    std::vector<VisEnemyUnit> enemyUnits;
+    for (int pid = 0; pid < MAX_PLAYERS; ++pid) {
+        const PlayerTypes eOther = static_cast<PlayerTypes>(pid);
+        if (eOther == ePlayer) continue;
+        const CvPlayer& kOther = GET_PLAYER(eOther);
+        if (!kOther.isAlive()) continue;
+        const TeamTypes eOtherTeam = kOther.getTeam();
+        if (eOtherTeam == eTeam) continue;
+        const bool isBarb = kOther.isBarbarian();
+        const bool atWar  = isBarb || kTeam.isAtWar(eOtherTeam);
+        if (!isBarb && !kTeam.isHasMet(eOtherTeam)) continue;
+
+        int uLoop = 0;
+        for (const CvUnit* pU = kOther.firstUnit(&uLoop); pU != NULL; pU = kOther.nextUnit(&uLoop)) {
+            if (pU->IsDead() || pU->isDelayedDeath()) continue;
+            const CvPlot* pPlot = pU->plot();
+            if (pPlot == NULL || !pPlot->isVisible(eTeam)) continue; // STRICT FoW!
+
+            int minDist = 99;
+            for (size_t oi = 0; oi < ownCities.size(); ++oi) {
+                const int d = engine_detail::SafePlotDist(pPlot, ownCities[oi]->plot());
+                if (d < minDist) minDist = d;
+            }
+            const int str = std::max(pU->GetBaseCombatStrength(), pU->GetBaseRangedCombatStrength());
+            float prio = (atWar ? 100.0f : 10.0f) + static_cast<float>(str) - static_cast<float>(minDist) * 3.0f;
+
+            VisEnemyUnit eu;
+            eu.unit     = pU;
+            eu.dist_own = minDist;
+            eu.at_war   = atWar;
+            eu.is_barb  = isBarb;
+            eu.priority = prio;
+            enemyUnits.push_back(eu);
+        }
+    }
+    std::sort(enemyUnits.begin(), enemyUnits.end(),
+              [](const VisEnemyUnit& a, const VisEnemyUnit& b) {
+                  return a.priority > b.priority;
+              });
+
+    const int nEnU = std::min(COUNT_ENEMY_UNIT, static_cast<int>(enemyUnits.size()));
+    for (int i = 0; i < nEnU; ++i) {
+        const VisEnemyUnit& eu = enemyUnits[static_cast<size_t>(i)];
+        const CvUnit* pU       = eu.unit;
+        const int slot         = SLOT_ENEMY_UNIT_START + i;
+
+        out.mask[slot]      = 1u;
+        out.type_id[slot]   = static_cast<uint8_t>(TOK_ENEMY_UNIT);
+        out.entity_id[slot] = pU->GetID();
+        slot_side[slot]     = eu.at_war ? 1u : 2u;
+        OffsetToAxial(pU->getX(), pU->getY(), out.hex_qr[slot][0], out.hex_qr[slot][1]);
+
+        const int maxHp = std::max(1, pU->GetMaxHitPoints());
+        const int str   = pU->GetBaseCombatStrength();
+        const int rStr  = pU->GetBaseRangedCombatStrength();
+
+        float* f = out.feat[slot];
+        f[0]  = eu.is_barb ? 1.0f : 0.0f;
+        f[1]  = eu.at_war ? 1.0f : 0.0f;
+        f[2]  = pU->IsCombatUnit() ? 1.0f : 0.0f;
+        f[3]  = (rStr > 0 && pU->GetRange() > 0) ? 1.0f : 0.0f;
+        f[4]  = detail::ClampF(static_cast<float>(maxHp - pU->getDamage()) / static_cast<float>(maxHp), 0.0f, 1.0f);
+        f[5]  = detail::Log1pNorm(static_cast<float>(std::max(0, str)), 5.0f);
+        f[6]  = detail::Log1pNorm(static_cast<float>(std::max(0, rStr)), 5.0f);
+        f[7]  = detail::ClampF(static_cast<float>(eu.dist_own) / 25.0f, 0.0f, 2.0f);
+        f[8]  = pU->isEmbarked() ? 1.0f : 0.0f;
+        f[9]  = (pU->getDomainType() == DOMAIN_SEA) ? 1.0f : 0.0f;
+        f[10] = (pU->cityAttackModifier() > 0) ? 1.0f : 0.0f;
+        f[11] = pU->isFound() ? 1.0f : 0.0f;
+        f[12] = static_cast<float>(pU->getOwner()) / 24.0f;
+    }
+
+    if (static_cast<int>(enemyUnits.size()) > COUNT_ENEMY_UNIT) {
+        out.mask[SLOT_OVF_ENEMY]    = 1u;
+        out.type_id[SLOT_OVF_ENEMY] = static_cast<uint8_t>(TOK_OVERFLOW);
+        slot_side[SLOT_OVF_ENEMY]   = 1u;
+        float ovfCnt = 0.0f, ovfStr = 0.0f, ovfRanged = 0.0f, ovfDist = 0.0f;
+        for (size_t i = static_cast<size_t>(COUNT_ENEMY_UNIT); i < enemyUnits.size(); ++i) {
+            const CvUnit* pU = enemyUnits[i].unit;
+            ovfCnt += 1.0f;
+            ovfStr += static_cast<float>(std::max(pU->GetBaseCombatStrength(), pU->GetBaseRangedCombatStrength()));
+            if (pU->GetBaseRangedCombatStrength() > 0 && pU->GetRange() > 0) ovfRanged += 1.0f;
+            ovfDist += static_cast<float>(enemyUnits[i].dist_own);
+        }
+        float* f = out.feat[SLOT_OVF_ENEMY];
+        f[0] = detail::Log1pNorm(ovfCnt, 4.0f);
+        f[1] = detail::Log1pNorm(ovfStr, 7.0f);
+        f[2] = ovfRanged / std::max(1.0f, ovfCnt);
+        f[3] = detail::ClampF((ovfDist / std::max(1.0f, ovfCnt)) / 25.0f, 0.0f, 2.0f);
+    }
+
+    // Slots 58..61: Top 4 Legal Revealed Settle-Site Hexes (STRICT FoW)
+    if (pCapPlot != NULL) {
+        std::vector<engine_detail::ScoredSiteSlot> sites;
+        const int capX = pCapPlot->getX();
+        const int capY = pCapPlot->getY();
+        const int nPlots = kMap.numPlots();
+        for (int idx = 0; idx < nPlots; ++idx) {
+            CvPlot* pPlot = kMap.plotByIndexUnchecked(idx);
+            if (pPlot == NULL || !pPlot->isRevealed(eTeam)) continue; // STRICT FoW!
+            if (pPlot->isWater() || pPlot->isImpassable() || pPlot->isOwned()) continue;
+            const int dCap = plotDistance(capX, capY, pPlot->getX(), pPlot->getY());
+            if (dCap < 4 || dCap > 14) continue;
+            if (!kPlayer.canFoundCity(pPlot->getX(), pPlot->getY())) continue;
+
+            float food = 0.0f, prod = 0.0f;
+            int lux = 0, strat = 0;
+            for (int dir = 0; dir < NUM_DIRECTION_TYPES; ++dir) {
+                CvPlot* pAdj = plotDirection(pPlot->getX(), pPlot->getY(), static_cast<DirectionTypes>(dir));
+                if (pAdj == NULL || !pAdj->isRevealed(eTeam)) continue;
+                food += static_cast<float>(pAdj->getYield(YIELD_FOOD));
+                prod += static_cast<float>(pAdj->getYield(YIELD_PRODUCTION));
+                const ResourceTypes eRes = pAdj->getResourceType(eTeam);
+                if (eRes != NO_RESOURCE) {
+                    const CvResourceInfo* pRes = GC.getResourceInfo(eRes);
+                    if (pRes != NULL) {
+                        if (pRes->getResourceUsage() == RESOURCEUSAGE_LUXURY) ++lux;
+                        else if (pRes->getResourceUsage() == RESOURCEUSAGE_STRATEGIC) ++strat;
+                    }
+                }
+            }
+            const bool fresh = pPlot->isFreshWater();
+            const bool coast = pPlot->isCoastalLand();
+            const bool hill  = pPlot->isHills();
+            int distEnemy = 30;
+            for (size_t ei = 0; ei < enemyCities.size(); ++ei) {
+                const int de = engine_detail::SafePlotDist(pPlot, enemyCities[ei].city->plot());
+                if (de < distEnemy) distEnemy = de;
+            }
+            const float score = food + 1.1f * prod + 6.0f * static_cast<float>(lux) +
+                                3.0f * static_cast<float>(strat) +
+                                (fresh ? 4.0f : 0.0f) + (coast ? 2.0f : 0.0f) + (hill ? 2.5f : 0.0f) -
+                                0.5f * static_cast<float>(dCap);
+            engine_detail::ScoredSiteSlot ss;
+            ss.plot        = pPlot;
+            ss.score       = score;
+            ss.food        = food;
+            ss.prod        = prod;
+            ss.lux_count   = lux;
+            ss.strat_count = strat;
+            ss.fresh_water = fresh;
+            ss.coastal     = coast;
+            ss.hill        = hill;
+            ss.dist_cap    = dCap;
+            ss.dist_enemy  = distEnemy;
+            sites.push_back(ss);
+        }
+        std::sort(sites.begin(), sites.end(),
+                  [](const engine_detail::ScoredSiteSlot& a, const engine_detail::ScoredSiteSlot& b) {
+                      return a.score > b.score;
+                  });
+        int chosen = 0;
+        const CvPlot* picked[COUNT_SETTLE];
+        for (size_t i = 0; i < sites.size() && chosen < COUNT_SETTLE; ++i) {
+            bool tooClose = false;
+            for (int p = 0; p < chosen; ++p) {
+                if (engine_detail::SafePlotDist(sites[i].plot, picked[p]) < 4) {
+                    tooClose = true;
+                    break;
+                }
+            }
+            if (tooClose) continue;
+            picked[chosen] = sites[i].plot;
+            const int slot = SLOT_SETTLE_START + chosen++;
+            out.mask[slot]      = 1u;
+            out.type_id[slot]   = static_cast<uint8_t>(TOK_SETTLE);
+            out.entity_id[slot] = sites[i].plot->GetPlotIndex();
+            slot_side[slot]     = 3u;
+            OffsetToAxial(sites[i].plot->getX(), sites[i].plot->getY(),
+                          out.hex_qr[slot][0], out.hex_qr[slot][1]);
+
+            float* f = out.feat[slot];
+            f[0] = detail::ClampF(sites[i].food / 20.0f, 0.0f, 2.0f);
+            f[1] = detail::ClampF(sites[i].prod / 15.0f, 0.0f, 2.0f);
+            f[2] = detail::ClampF(static_cast<float>(sites[i].lux_count) / 3.0f, 0.0f, 2.0f);
+            f[3] = detail::ClampF(static_cast<float>(sites[i].strat_count) / 3.0f, 0.0f, 2.0f);
+            f[4] = sites[i].fresh_water ? 1.0f : 0.0f;
+            f[5] = sites[i].coastal ? 1.0f : 0.0f;
+            f[6] = sites[i].hill ? 1.0f : 0.0f;
+            f[7] = detail::ClampF(static_cast<float>(sites[i].dist_cap) / 20.0f, 0.0f, 2.0f);
+            f[8] = detail::ClampF(static_cast<float>(sites[i].dist_enemy) / 25.0f, 0.0f, 2.0f);
+            f[9] = detail::ClampF(sites[i].score / 40.0f, 0.0f, 2.0f);
+        }
+    }
+
+    out.PopulatePairwiseRelations(slot_side);
+}
+
+#endif // CVGAMECOREDLLPCH_H || CIV5_CORE_AVAILABLE
+
+} // namespace CivFCNet

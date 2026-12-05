@@ -42,6 +42,8 @@ CVNN_V3_VERSION = 3
 CVTRAJ_MAGIC = 0x54524132     # "TRA2" (little-endian, shared with CVT2)
 
 NUM_HOOKS = 7
+NUM_HOOKS_W13 = 8
+MAX_HOOKS = 8
 HOOK_CITY_PROD = 0
 HOOK_TECH = 1
 HOOK_POLICY = 2
@@ -49,6 +51,7 @@ HOOK_MILITARY_NAVAL_OP = 3
 HOOK_WAR_DEC_PEACE = 4
 HOOK_SETTLE = 5
 HOOK_TACTICAL_TEMPO = 6
+HOOK_PEACE_TREATY = 7
 HOOK_NAMES = (
     "CITY_PROD",
     "TECH",
@@ -58,6 +61,7 @@ HOOK_NAMES = (
     "SETTLE",
     "TACTICAL_TEMPO",
 )
+HOOK_NAMES_W13 = HOOK_NAMES + ("PEACE_TREATY",)
 
 NUM_CIVS = 48
 D_CIV = 16
@@ -1872,8 +1876,76 @@ def expected_cvnn_v3_num_floats(
     return beta_n + civ_n + gru_n + trunk_in_n + blocks_n + final_film_n + attn_n + num_hooks * per_hook_n
 
 
+def expected_cvnn_v3_bytes(
+    num_hooks: int = NUM_HOOKS,
+    num_civs: int = NUM_CIVS,
+    d_civ: int = D_CIV,
+    d_z: int = D_Z,
+    d_m: int = D_M,
+    d_s: int = D_S,
+    d_c: int = D_C,
+    d_h: int = D_H,
+    d_ff: int = D_FF,
+    num_blocks: int = NUM_BLOCKS,
+    d_p: int = D_P,
+    attn_dim: int = ATTN_DIM,
+) -> int:
+    """Exact total byte size of a `CVN3` file for the given hook/backbone configuration."""
+    return HEADER_STRUCT_V3.size + expected_cvnn_v3_num_floats(
+        num_hooks, num_civs, d_civ, d_z, d_m, d_s, d_c, d_h, d_ff, num_blocks, d_p, attn_dim
+    ) * 4
+
+
 EXPECTED_CVNN_V3_FLOATS = expected_cvnn_v3_num_floats()
 EXPECTED_CVNN_V3_BYTES = HEADER_STRUCT_V3.size + EXPECTED_CVNN_V3_FLOATS * 4
+
+
+def warm_start_split_peace_from_h4_(
+    model: CivNeuralPolicyNetV3,
+    *,
+    init_beta_peace: Optional[float] = 1.0,
+    peace_init: str = "copy_h4",
+) -> CivNeuralPolicyNetV3:
+    """Initialize 8th hook `H7_PEACE_TREATY` from `H4_WAR_DEC_PEACE` in-place.
+
+    Args:
+        model: `CivNeuralPolicyNetV3` (or `V4` subclass) with `num_hooks == 8`.
+        init_beta_peace: Value for `beta[7]`. If `None`, copies `beta[4]` for exact 0.0
+            logit parity with a 7-hook checkpoint on PeaceTreaty decisions.
+        peace_init:
+            - `"copy_h4"` (default): copy full `H4` head (`cand_proj`, `cand_rms`,
+              `pair_proj`, `out_proj`) into `hooks[7]`.
+            - `"zero"`: copy `H4` feature layers (`cand_proj`, `cand_rms`, `pair_proj`)
+              and zero `out_proj` (`weight=0, bias=0`) for exact 0.0 residual delta at step 0
+              with non-zero step-1 gradient flow.
+    """
+    m = model
+    while hasattr(m, "_orig_mod") or hasattr(m, "module"):
+        m = m._orig_mod if hasattr(m, "_orig_mod") else m.module
+    if m.num_hooks <= HOOK_PEACE_TREATY:
+        raise ValueError(f"warm_start_split_peace_from_h4_ requires num_hooks >= 8, got {m.num_hooks}")
+    if peace_init not in ("copy_h4", "zero"):
+        raise ValueError(f"Unsupported peace_init={peace_init!r}; expected 'copy_h4' or 'zero'")
+
+    src_head = m.hooks[HOOK_WAR_DEC_PEACE]
+    dst_head = m.hooks[HOOK_PEACE_TREATY]
+    with torch.no_grad():
+        dst_head.cand_proj.weight.copy_(src_head.cand_proj.weight)
+        dst_head.cand_proj.bias.copy_(src_head.cand_proj.bias)
+        dst_head.cand_rms.weight.copy_(src_head.cand_rms.weight)
+        dst_head.pair_proj.weight.copy_(src_head.pair_proj.weight)
+        dst_head.pair_proj.bias.copy_(src_head.pair_proj.bias)
+        if peace_init == "zero":
+            dst_head.out_proj.weight.zero_()
+            dst_head.out_proj.bias.zero_()
+        else:
+            dst_head.out_proj.weight.copy_(src_head.out_proj.weight)
+            dst_head.out_proj.bias.copy_(src_head.out_proj.bias)
+        if init_beta_peace is None:
+            m.beta[HOOK_PEACE_TREATY].copy_(m.beta[HOOK_WAR_DEC_PEACE])
+        else:
+            m.beta[HOOK_PEACE_TREATY].fill_(float(init_beta_peace))
+    return m
 
 
 def serialize_cvnn_v3_bytes(model: CivNeuralPolicyNetV3) -> bytes:
@@ -1990,8 +2062,18 @@ def export_cvnn_v3(model: CivNeuralPolicyNetV3, path: Union[str, os.PathLike]) -
     return len(payload)
 
 
-def load_cvnn_v3(model: CivNeuralPolicyNetV3, path: Union[str, os.PathLike]) -> CivNeuralPolicyNetV3:
-    """Load policy actor weights from a `.cvnn` v3 (`CVN3`) binary file into `model` in-place."""
+def load_cvnn_v3(
+    model: CivNeuralPolicyNetV3,
+    path: Union[str, os.PathLike],
+    *,
+    init_beta_peace: Optional[float] = 1.0,
+    peace_init: str = "copy_h4",
+) -> CivNeuralPolicyNetV3:
+    """Load policy actor weights from a `.cvnn` v3 (`CVN3`) binary file into `model` in-place.
+
+    Supports exact same-hook load AND `7 -> 8` hook warm-start (`HOOK_PEACE_TREATY` initialized
+    from `HOOK_WAR_DEC_PEACE` via `warm_start_split_peace_from_h4_`).
+    """
     m = model
     while hasattr(m, "_orig_mod") or hasattr(m, "module"):
         m = m._orig_mod if hasattr(m, "_orig_mod") else m.module
@@ -2023,8 +2105,8 @@ def load_cvnn_v3(model: CivNeuralPolicyNetV3, path: Union[str, os.PathLike]) -> 
     if version != CVNN_V3_VERSION:
         raise ValueError(f"Unsupported CVN3 version: {version} (expected {CVNN_V3_VERSION})")
 
-    file_cfg = (
-        num_hooks,
+    is_7_to_8 = (num_hooks == NUM_HOOKS and m.num_hooks == NUM_HOOKS_W13)
+    file_backbone = (
         num_civs,
         d_civ,
         d_z,
@@ -2038,8 +2120,7 @@ def load_cvnn_v3(model: CivNeuralPolicyNetV3, path: Union[str, os.PathLike]) -> 
         attn_heads,
         attn_dim,
     )
-    model_cfg = (
-        m.num_hooks,
+    model_backbone = (
         m.num_civs,
         m.d_civ,
         m.d_z,
@@ -2053,8 +2134,10 @@ def load_cvnn_v3(model: CivNeuralPolicyNetV3, path: Union[str, os.PathLike]) -> 
         m.attn_heads,
         m.attn_dim,
     )
-    if file_cfg != model_cfg:
-        raise ValueError(f"CVN3 shape mismatch: file={file_cfg} vs model={model_cfg}")
+    if file_backbone != model_backbone or (num_hooks != m.num_hooks and not is_7_to_8):
+        raise ValueError(
+            f"CVN3 shape mismatch: file={(num_hooks,) + file_backbone} vs model={(m.num_hooks,) + model_backbone}"
+        )
 
     exp_floats = expected_cvnn_v3_num_floats(
         num_hooks,
@@ -2088,7 +2171,7 @@ def load_cvnn_v3(model: CivNeuralPolicyNetV3, path: Union[str, os.PathLike]) -> 
     d_in_s = m.d_s + m.d_m + m.d_z + m.d_civ
 
     with torch.no_grad():
-        m.beta.copy_(pop((m.num_hooks,)))
+        m.beta[:num_hooks].copy_(pop((num_hooks,)))
         m.civ_emb.weight.copy_(pop((m.num_civs, m.d_civ)))
         m.plan_gru.gate_proj.weight.copy_(pop((m.d_m, d_in_m)))
         m.plan_gru.gate_proj.bias.copy_(pop((m.d_m,)))
@@ -2116,7 +2199,7 @@ def load_cvnn_v3(model: CivNeuralPolicyNetV3, path: Union[str, os.PathLike]) -> 
         m.cand_attn.o_proj.weight.copy_(pop((m.d_h, m.attn_dim)))
         m.cand_attn.gamma_attn.copy_(pop((1,)))
 
-        for h in range(m.num_hooks):
+        for h in range(num_hooks):
             head = m.hooks[h]
             head.cand_proj.weight.copy_(pop((m.d_h, m.d_c)))
             head.cand_proj.bias.copy_(pop((m.d_h,)))
@@ -2127,4 +2210,6 @@ def load_cvnn_v3(model: CivNeuralPolicyNetV3, path: Union[str, os.PathLike]) -> 
             head.out_proj.bias.copy_(pop((1,)))
 
     assert offset == exp_floats
+    if is_7_to_8:
+        warm_start_split_peace_from_h4_(m, init_beta_peace=init_beta_peace, peace_init=peace_init)
     return m

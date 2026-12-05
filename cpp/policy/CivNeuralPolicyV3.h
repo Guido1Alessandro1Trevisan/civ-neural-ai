@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -32,15 +33,47 @@
 #include "CvMinorCivAI.h"
 #include "CvTraitClasses.h"
 #include "CvReligionClasses.h"
+#if defined(__has_include)
+#if __has_include("CivDiploPolicy.h")
+#include "CivDiploPolicy.h"
+#define CIV5_NN_HAS_DIPLO_POLICY_H 1
+#endif
+#endif
 #endif
 
 namespace CivNN {
 
-static const uint32_t CVNN_MAGIC   = 0x334E5643u; // "CVN3"
-static const uint32_t CVNN_VERSION = 3u;
-static const uint32_t CVTRAJ_MAGIC = 0x54524132u; // "TRA2" (CVT2 trajectory compatibility)
+static const uint32_t CVNN_MAGIC      = 0x334E5643u; // "CVN3"
+static const uint32_t CVNN_VERSION    = 3u;
+static const uint32_t CVNN_V4_MAGIC   = 0x344E5643u; // "CVN4"
+static const uint32_t CVNN_V4_VERSION = 4u;
+static const uint32_t CVTRAJ_MAGIC    = 0x54524132u; // "TRA2" (CVT2 trajectory compatibility)
+static const uint32_t CVENT_MAGIC     = 0x31544E45u; // "ENT1" (little-endian v4 entity snapshot)
+
+// v4 Compact World-Entity Encoder (CivFormer) constants & upper bounds (zero hot-path heap allocs).
+// Supports all Wave 3 arms (1L-d64, 2L-d128, 4L-d128) in ONE compiled binary.
+static const uint32_t ENT_VERSION_V1 = 1u;
+static const int ENT_K_CITY     = 12;
+static const int ENT_D_CITY     = 16;
+static const int ENT_K_OPP      = 5;
+static const int ENT_D_OPP      = 16;
+static const int ENT_K_UNIT     = 16;
+static const int ENT_D_UNIT     = 12;
+static const int ENT_L_MAX      = ENT_K_CITY + ENT_K_OPP + ENT_K_UNIT; // 33
+static const int MAX_D_E        = 128;
+static const int MAX_D_FFN      = 256;
+static const int MAX_ENT_LAYERS = 4;
+static const int MAX_ENT_HEADS  = 8;
+static const int MAX_PMA_SEEDS  = 4;
+static const int MAX_PMA_FLAT   = MAX_PMA_SEEDS * MAX_D_E; // 512
+
+// CVN4 ent_flags bitmask (header ext[6])
+static const uint32_t ENT_FLAG_SPATIAL_BIAS = 1u << 0; // relative spatial distance bias per head
+static const uint32_t ENT_FLAG_GTRXL_GATE   = 1u << 1; // GTrXL sigmoid residual gates (attn & FFN)
 
 static const int NUM_HOOKS      = 7;
+static const int NUM_HOOKS_W13  = 8; // Wave 13 Split PeaceTreaty (H0..H6 + H7_PEACE_TREATY)
+static const int MAX_HOOKS      = 8;
 static const int NUM_CIVS       = 48;
 static const int D_CIV          = 16;
 static const int D_Z            = 10;
@@ -76,7 +109,8 @@ enum HookId : uint8_t {
     HOOK_MILITARY_NAVAL  = 3,
     HOOK_WAR_DEC_PEACE   = 4,
     HOOK_SETTLE          = 5,
-    HOOK_TACTICAL_TEMPO  = 6
+    HOOK_TACTICAL_TEMPO  = 6,
+    HOOK_PEACE_TREATY    = 7
 };
 
 enum Mode : uint8_t {
@@ -120,10 +154,43 @@ struct TrajHeader {
     float    temp;
     float    log_prob;
 };
+
+// 32-byte CVN4 header extension (8 x uint32) appended after the 64-byte CVN3 header.
+struct WeightHeaderV4Ext {
+    uint32_t ent_version;  // 1
+    uint32_t d_e;          // 64 or 128
+    uint32_t n_ent_heads;  // 4
+    uint32_t n_ent_layers; // 1, 2, or 4
+    uint32_t n_pma_seeds;  // 4
+    uint32_t d_ffn;        // 2 * d_e (128 or 256)
+    uint32_t ent_flags;    // bit0=spatial_bias, bit1=gtrxl_gate
+    uint32_t reserved;     // 0
+};
+
+// 96-byte little-endian CVN4 header (24 x uint32 = 64B CVN3 base + 32B v4 extension).
+struct WeightHeaderV4 {
+    WeightHeader      base;
+    WeightHeaderV4Ext ext;
+};
+
+// 16-byte packed ENT1 entity snapshot header (<IHBBBBHI).
+struct EntTrajHeader {
+    uint32_t magic;     // "ENT1" = 0x31544E45u
+    uint16_t turn;
+    uint8_t  player_id;
+    uint8_t  n_city;
+    uint8_t  n_opp;
+    uint8_t  n_unit;
+    uint16_t flags;
+    uint32_t snap_seq;
+};
 #pragma pack(pop)
 
 static_assert(sizeof(WeightHeader) == 64, "WeightHeader must be 64 bytes (16 x uint32)");
+static_assert(sizeof(WeightHeaderV4Ext) == 32, "WeightHeaderV4Ext must be 32 bytes (8 x uint32)");
+static_assert(sizeof(WeightHeaderV4) == 96, "WeightHeaderV4 must be 96 bytes (24 x uint32)");
 static_assert(sizeof(TrajHeader) == 20, "TrajHeader (<IHBBBBBBff) must be 20 bytes");
+static_assert(sizeof(EntTrajHeader) == 16, "EntTrajHeader (<IHBBBBHI) must be 16 bytes");
 
 struct SimBaBlockWeights {
     float rms[D_H];
@@ -206,6 +273,354 @@ static const size_t EXPECTED_CVNN_BYTES =
 
 static_assert(sizeof(Weights) == EXPECTED_WEIGHT_FLOATS * sizeof(float),
               "Weights layout must match contiguous CVN3 binary contract");
+static_assert(offsetof(Weights, civ_emb) == static_cast<size_t>(NUM_HOOKS) * sizeof(float),
+              "Weights::civ_emb must immediately follow beta[NUM_HOOKS]");
+static_assert(sizeof(HookWeights) % sizeof(float) == 0,
+              "HookWeights must be contiguous float32");
+static_assert(offsetof(Weights, hooks) + static_cast<size_t>(NUM_HOOKS) * sizeof(HookWeights) == sizeof(Weights),
+              "Weights::hooks must terminate Weights contiguously");
+
+// Companion storage for optional 8th hook (HOOK_PEACE_TREATY = 7, Wave 13 Split Peace).
+// Keeps `struct Weights` bit-identical to 7-hook CVN3/CVN4 while supporting both 7-hook
+// and 8-hook binaries seamlessly in ONE compiled DLL.
+struct ExtraHookWeights {
+    int         num_hooks; // 7 (copied from H4) or 8 (loaded from 8-hook CVN3/CVN4)
+    float       beta7;     // beta[7]
+    HookWeights hook7;     // hooks[7]
+
+    void Clear() {
+        num_hooks = NUM_HOOKS;
+        beta7 = 1.0f;
+        std::memset(&hook7, 0, sizeof(hook7));
+    }
+};
+
+// Compute exact float32 count for CVN4 entity weight block given header extension parameters.
+inline size_t ExpectedEntityV4Floats(
+    uint32_t d_e,
+    uint32_t n_ent_heads,
+    uint32_t n_ent_layers,
+    uint32_t n_pma_seeds,
+    uint32_t d_ffn,
+    uint32_t ent_flags
+) {
+    const size_t de = static_cast<size_t>(d_e);
+    const size_t df = static_cast<size_t>(d_ffn);
+    const size_t nh = static_cast<size_t>(n_ent_heads);
+    const size_t nl = static_cast<size_t>(n_ent_layers);
+    const size_t ns = static_cast<size_t>(n_pma_seeds);
+
+    // 1. Per-type encoders + type_emb[3 * d_e]
+    const size_t type_floats =
+        (de * ENT_D_CITY + 2u * de)
+        + (de * ENT_D_OPP + 2u * de)
+        + (de * ENT_D_UNIT + 2u * de)
+        + (3u * de);
+
+    // 2. Per Transformer layer (x n_ent_layers)
+    size_t per_layer =
+        de               // g_ln1
+        + 3u * de * de   // W_qkv
+        + de * de        // W_o
+        + de             // g_ln2
+        + df * de + df   // W_ff1, b_ff1
+        + de * df + de;  // W_ff2, b_ff2
+    if ((ent_flags & ENT_FLAG_SPATIAL_BIAS) != 0u) per_layer += nh;
+    if ((ent_flags & ENT_FLAG_GTRXL_GATE) != 0u)   per_layer += 2u * de;
+
+    // 3. PMA pool: pma_seeds, g_pma_q, g_pma_kv, W_pma_q, W_pma_kv, W_pma_o, W_pma_proj, g_ectx
+    const size_t pma_floats =
+        ns * de + de + de
+        + de * de + 2u * de * de + de * de
+        + de * (ns * de) + de;
+
+    // 4. Zero-init plug-ins: W_ent_trunk[224*d_e], W_me_g[32*d_e], W_me_c[32*d_e]
+    const size_t plugin_floats =
+        static_cast<size_t>(D_H) * de + 2u * static_cast<size_t>(D_M) * de;
+
+    // 5. Cand-to-Entity cross-attn: W_ceq[d_e*224], W_cekv[2*d_e*d_e], W_ceo[224*d_e], gamma_ce[1]
+    const size_t ce_floats =
+        de * static_cast<size_t>(D_H)
+        + 2u * de * de
+        + static_cast<size_t>(D_H) * de
+        + 1u;
+
+    return type_floats + nl * per_layer + pma_floats + plugin_floats + ce_floats;
+}
+
+struct EntityLayerPtrsV4 {
+    const float* g_ln1;
+    const float* W_q;
+    const float* W_k;
+    const float* W_v;
+    const float* W_o;
+    const float* g_ln2;
+    const float* W_ff1;
+    const float* b_ff1;
+    const float* W_ff2;
+    const float* b_ff2;
+    const float* w_dist;    // NULL unless (ent_flags & ENT_FLAG_SPATIAL_BIAS)
+    const float* gate_attn; // NULL unless (ent_flags & ENT_FLAG_GTRXL_GATE)
+    const float* gate_ffn;  // NULL unless (ent_flags & ENT_FLAG_GTRXL_GATE)
+    float sig_gate_attn[MAX_D_E];
+    float sig_gate_ffn[MAX_D_E];
+};
+
+// Dynamic multi-arm v4 World-Entity Encoder weights (1L-d64, 2L-d128, 4L-d128).
+// Single contiguous heap buffer allocated once on weight load; zero per-inference heap allocs.
+struct EntityWeightsV4 {
+    int      d_e;
+    int      n_heads;
+    int      d_head;
+    int      n_layers;
+    int      n_pma_seeds;
+    int      d_ffn;
+    uint32_t ent_flags;
+    size_t   num_floats;
+    bool     has_nz_trunk;
+    bool     has_nz_gru;
+    bool     has_nz_ce;
+    float*   data;
+
+    // 1. Per-type encoders
+    const float* W_city;
+    const float* b_city;
+    const float* g_city;
+    const float* W_opp;
+    const float* b_opp;
+    const float* g_opp;
+    const float* W_unit;
+    const float* b_unit;
+    const float* g_unit;
+    const float* type_emb; // [3 * d_e]
+
+    // 2. Transformer layers [0 .. n_layers - 1]
+    EntityLayerPtrsV4 layers[MAX_ENT_LAYERS];
+
+    // 3. PMA pool
+    const float* pma_seeds;  // [n_pma_seeds * d_e]
+    const float* g_pma_q;    // [d_e]
+    const float* g_pma_kv;   // [d_e]
+    const float* W_pma_q;    // [d_e * d_e]
+    const float* W_pma_k;    // [d_e * d_e] (first half of W_pma_kv)
+    const float* W_pma_v;    // [d_e * d_e] (second half of W_pma_kv)
+    const float* W_pma_o;    // [d_e * d_e]
+    const float* W_pma_proj; // [d_e * (n_pma_seeds * d_e)]
+    const float* g_ectx;     // [d_e]
+
+    // 4. Zero-init plug-ins
+    const float* W_ent_trunk; // [D_H * d_e]
+    const float* W_me_g;      // [D_M * d_e]
+    const float* W_me_c;      // [D_M * d_e]
+
+    // 5. Candidate-to-Entity cross-attention
+    const float* W_ceq;    // [d_e * D_H]
+    const float* W_cek;    // [d_e * d_e] (first half of W_cekv)
+    const float* W_cev;    // [d_e * d_e] (second half of W_cekv)
+    const float* W_ceo;    // [D_H * d_e]
+    const float* gamma_ce; // [1]
+
+    EntityWeightsV4()
+        : d_e(0), n_heads(0), d_head(0), n_layers(0), n_pma_seeds(0), d_ffn(0)
+        , ent_flags(0u), num_floats(0), has_nz_trunk(false), has_nz_gru(false), has_nz_ce(false)
+        , data(NULL)
+        , W_city(NULL), b_city(NULL), g_city(NULL)
+        , W_opp(NULL), b_opp(NULL), g_opp(NULL)
+        , W_unit(NULL), b_unit(NULL), g_unit(NULL), type_emb(NULL)
+        , pma_seeds(NULL), g_pma_q(NULL), g_pma_kv(NULL)
+        , W_pma_q(NULL), W_pma_k(NULL), W_pma_v(NULL), W_pma_o(NULL), W_pma_proj(NULL), g_ectx(NULL)
+        , W_ent_trunk(NULL), W_me_g(NULL), W_me_c(NULL)
+        , W_ceq(NULL), W_cek(NULL), W_cev(NULL), W_ceo(NULL), gamma_ce(NULL)
+    {
+        std::memset(layers, 0, sizeof(layers));
+    }
+
+    ~EntityWeightsV4() {
+        delete[] data;
+        data = NULL;
+    }
+
+    EntityWeightsV4(const EntityWeightsV4&) = delete;
+    EntityWeightsV4& operator=(const EntityWeightsV4&) = delete;
+
+    // Bind all typed pointers into `data` in exact CVN4 contiguous order and precompute gates/flags.
+    bool BindPointers() {
+        if (!data) return false;
+        const size_t de = static_cast<size_t>(d_e);
+        const size_t df = static_cast<size_t>(d_ffn);
+        const size_t nh = static_cast<size_t>(n_heads);
+        const size_t ns = static_cast<size_t>(n_pma_seeds);
+        const float* p = data;
+
+        W_city   = p; p += de * ENT_D_CITY;
+        b_city   = p; p += de;
+        g_city   = p; p += de;
+        W_opp    = p; p += de * ENT_D_OPP;
+        b_opp    = p; p += de;
+        g_opp    = p; p += de;
+        W_unit   = p; p += de * ENT_D_UNIT;
+        b_unit   = p; p += de;
+        g_unit   = p; p += de;
+        type_emb = p; p += 3u * de;
+
+        for (int l = 0; l < n_layers; ++l) {
+            EntityLayerPtrsV4& lp = layers[l];
+            lp.g_ln1 = p; p += de;
+            lp.W_q   = p; p += de * de;
+            lp.W_k   = p; p += de * de;
+            lp.W_v   = p; p += de * de;
+            lp.W_o   = p; p += de * de;
+            lp.g_ln2 = p; p += de;
+            lp.W_ff1 = p; p += df * de;
+            lp.b_ff1 = p; p += df;
+            lp.W_ff2 = p; p += de * df;
+            lp.b_ff2 = p; p += de;
+            if ((ent_flags & ENT_FLAG_SPATIAL_BIAS) != 0u) {
+                lp.w_dist = p; p += nh;
+            } else {
+                lp.w_dist = NULL;
+            }
+            if ((ent_flags & ENT_FLAG_GTRXL_GATE) != 0u) {
+                lp.gate_attn = p; p += de;
+                lp.gate_ffn  = p; p += de;
+                for (int j = 0; j < d_e; ++j) {
+                    const float ga = lp.gate_attn[j];
+                    lp.sig_gate_attn[j] = (ga >= 0.0f) ? (1.0f / (1.0f + std::exp(-ga))) : (std::exp(ga) / (1.0f + std::exp(ga)));
+                    const float gf = lp.gate_ffn[j];
+                    lp.sig_gate_ffn[j] = (gf >= 0.0f) ? (1.0f / (1.0f + std::exp(-gf))) : (std::exp(gf) / (1.0f + std::exp(gf)));
+                }
+            } else {
+                lp.gate_attn = NULL;
+                lp.gate_ffn  = NULL;
+                for (int j = 0; j < d_e; ++j) {
+                    lp.sig_gate_attn[j] = 1.0f;
+                    lp.sig_gate_ffn[j]  = 1.0f;
+                }
+            }
+        }
+
+        pma_seeds  = p; p += ns * de;
+        g_pma_q    = p; p += de;
+        g_pma_kv   = p; p += de;
+        W_pma_q    = p; p += de * de;
+        W_pma_k    = p; p += de * de;
+        W_pma_v    = p; p += de * de;
+        W_pma_o    = p; p += de * de;
+        W_pma_proj = p; p += de * (ns * de);
+        g_ectx     = p; p += de;
+
+        W_ent_trunk = p; p += static_cast<size_t>(D_H) * de;
+        W_me_g      = p; p += static_cast<size_t>(D_M) * de;
+        W_me_c      = p; p += static_cast<size_t>(D_M) * de;
+
+        W_ceq    = p; p += de * static_cast<size_t>(D_H);
+        W_cek    = p; p += de * de;
+        W_cev    = p; p += de * de;
+        W_ceo    = p; p += static_cast<size_t>(D_H) * de;
+        gamma_ce = p; p += 1u;
+
+        if (static_cast<size_t>(p - data) != num_floats) return false;
+
+        has_nz_trunk = false;
+        const size_t nTrunk = static_cast<size_t>(D_H) * de;
+        for (size_t i = 0; i < nTrunk; ++i) {
+            if (W_ent_trunk[i] != 0.0f) { has_nz_trunk = true; break; }
+        }
+        has_nz_gru = false;
+        const size_t nGru = static_cast<size_t>(D_M) * de;
+        for (size_t i = 0; i < nGru; ++i) {
+            if (W_me_g[i] != 0.0f || W_me_c[i] != 0.0f) { has_nz_gru = true; break; }
+        }
+        has_nz_ce = (gamma_ce[0] != 0.0f);
+        return true;
+    }
+};
+
+// Strict human-FoW world entity snapshot for one (player_id, turn).
+// city[14..15] and unit[10..11] carry relative map coords ((dx)/40, (dy)/24) for spatial attention bias.
+struct WorldEntitySnapshot {
+    uint8_t  n_city;
+    uint8_t  n_opp;
+    uint8_t  n_unit;
+    uint8_t  pad0;
+    uint64_t snap_hash;
+    float    cities[ENT_K_CITY * ENT_D_CITY];
+    float    opps[ENT_K_OPP * ENT_D_OPP];
+    float    units[ENT_K_UNIT * ENT_D_UNIT];
+
+    void Clear() {
+        n_city = 0;
+        n_opp = 0;
+        n_unit = 0;
+        pad0 = 0;
+        snap_hash = 0;
+        std::memset(cities, 0, sizeof(cities));
+        std::memset(opps, 0, sizeof(opps));
+        std::memset(units, 0, sizeof(units));
+    }
+};
+
+// Cached per-(player_id, turn) encoded entity state (fixed upper bounds MAX_D_E=128; zero hot-path malloc).
+struct EncodedEntities {
+    int      num_tokens;
+    int      d_e;
+    bool     has_ce;
+    bool     has_trunk_bias;
+    uint64_t snap_hash;
+    float    e_ctx[MAX_D_E];
+    float    ent_trunk_bias[D_H];
+    float    K_ce[ENT_L_MAX][MAX_D_E];
+    float    V_ce[ENT_L_MAX][MAX_D_E];
+
+    void Clear() {
+        num_tokens = 0;
+        d_e = 0;
+        has_ce = false;
+        has_trunk_bias = false;
+        snap_hash = 0;
+        std::memset(e_ctx, 0, sizeof(e_ctx));
+        std::memset(ent_trunk_bias, 0, sizeof(ent_trunk_bias));
+    }
+};
+
+// Runtime gate for Wave 12 surgical hook calibration (CIV5_W12_HOOK_CAL=1, default 0).
+inline bool& W12HookCalFlagStorage() {
+    static bool s_enabled = []() {
+        const char* env = std::getenv("CIV5_W12_HOOK_CAL");
+        return (env != NULL && env[0] == '1' && env[1] == '\0');
+    }();
+    return s_enabled;
+}
+
+inline bool IsW12HookCalEnabled() {
+    return W12HookCalFlagStorage();
+}
+
+inline void RefreshW12HookCalFromEnv() {
+    const char* env = std::getenv("CIV5_W12_HOOK_CAL");
+    W12HookCalFlagStorage() = (env != NULL && env[0] == '1' && env[1] == '\0');
+}
+
+// Runtime gate for Wave 13 Split PeaceTreaty hook (CIV5_W13_SPLIT_PEACE=1, default 0).
+// When 0: 0.0 ULP unchanged from Wave 12 (Mode 0 & Mode 1 both use HOOK_WAR_DEC_PEACE).
+// When 1: Mode 1 (PeaceTreaty) dispatches to dedicated HOOK_PEACE_TREATY (7) with 0.5x spread
+// compression, while Mode 0 (Approach/DoW) preserves VP's -3.5 floor (no -1.5 DoW compression).
+inline bool& W13SplitPeaceFlagStorage() {
+    static bool s_enabled = []() {
+        const char* env = std::getenv("CIV5_W13_SPLIT_PEACE");
+        return (env != NULL && env[0] == '1' && env[1] == '\0');
+    }();
+    return s_enabled;
+}
+
+inline bool IsW13SplitPeaceEnabled() {
+    return W13SplitPeaceFlagStorage();
+}
+
+inline void RefreshW13SplitPeaceFromEnv() {
+    const char* env = std::getenv("CIV5_W13_SPLIT_PEACE");
+    W13SplitPeaceFlagStorage() = (env != NULL && env[0] == '1' && env[1] == '\0');
+}
 
 // ---- Deterministic PRNG (SplitMix64) ----
 inline uint64_t SplitMix64(uint64_t x) {
@@ -778,6 +1193,506 @@ inline void GemmRow4x2BatchScaledAdd(
     }
 }
 
+// Row-outer, pair-inner GEMM with optional bias + residual add: Y += W @ X + bias.
+inline void GemmRow4x2BatchAdd(
+    const float* W, const float* X, int X_stride, const float* bias,
+    float* Y, int Y_stride, int M, int K, int num_rows
+) {
+    int r = 0;
+#if defined(CIV5_TRAIN_AVX2) && defined(__AVX2__) && defined(__FMA__) && defined(__linux__)
+    for (; r + 3 < M; r += 4) {
+        const float* w0 = W + (r + 0) * K;
+        const float* w1 = W + (r + 1) * K;
+        const float* w2 = W + (r + 2) * K;
+        const float* w3 = W + (r + 3) * K;
+        const __m128 vb = bias ? _mm_loadu_ps(bias + r) : _mm_setzero_ps();
+        int i = 0;
+        for (; i + 1 < num_rows; i += 2) {
+            __m128 v0, v1;
+            Dot4Rows2CandsAVX2(w0, w1, w2, w3, X + i * X_stride, X + (i + 1) * X_stride, K, v0, v1);
+            if (bias) {
+                v0 = _mm_add_ps(v0, vb);
+                v1 = _mm_add_ps(v1, vb);
+            }
+            float* y0 = Y + i * Y_stride + r;
+            float* y1 = Y + (i + 1) * Y_stride + r;
+            _mm_storeu_ps(y0, _mm_add_ps(_mm_loadu_ps(y0), v0));
+            _mm_storeu_ps(y1, _mm_add_ps(_mm_loadu_ps(y1), v1));
+        }
+        if (i < num_rows) {
+            __m128 v0 = Dot4RowsAVX2(w0, w1, w2, w3, X + i * X_stride, K);
+            if (bias) v0 = _mm_add_ps(v0, vb);
+            float* y0 = Y + i * Y_stride + r;
+            _mm_storeu_ps(y0, _mm_add_ps(_mm_loadu_ps(y0), v0));
+        }
+    }
+#elif defined(__SSE4_1__)
+    for (; r + 3 < M; r += 4) {
+        const float* w0 = W + (r + 0) * K;
+        const float* w1 = W + (r + 1) * K;
+        const float* w2 = W + (r + 2) * K;
+        const float* w3 = W + (r + 3) * K;
+        const __m128 vb = bias ? _mm_loadu_ps(bias + r) : _mm_setzero_ps();
+        int i = 0;
+        for (; i + 1 < num_rows; i += 2) {
+            __m128 v0, v1;
+            Dot4Rows2CandsSSE(w0, w1, w2, w3, X + i * X_stride, X + (i + 1) * X_stride, K, v0, v1);
+            if (bias) {
+                v0 = _mm_add_ps(v0, vb);
+                v1 = _mm_add_ps(v1, vb);
+            }
+            float* y0 = Y + i * Y_stride + r;
+            float* y1 = Y + (i + 1) * Y_stride + r;
+            _mm_storeu_ps(y0, _mm_add_ps(_mm_loadu_ps(y0), v0));
+            _mm_storeu_ps(y1, _mm_add_ps(_mm_loadu_ps(y1), v1));
+        }
+        if (i < num_rows) {
+            __m128 v0 = Dot4RowsSSE(w0, w1, w2, w3, X + i * X_stride, K);
+            if (bias) v0 = _mm_add_ps(v0, vb);
+            float* y0 = Y + i * Y_stride + r;
+            _mm_storeu_ps(y0, _mm_add_ps(_mm_loadu_ps(y0), v0));
+        }
+    }
+#endif
+    for (; r < M; ++r) {
+        const float* wr = W + r * K;
+        const float b = bias ? bias[r] : 0.0f;
+        for (int i = 0; i < num_rows; ++i) {
+            Y[i * Y_stride + r] += DotRowExact4Lane(wr, X + i * X_stride, K) + b;
+        }
+    }
+}
+
+// Row-outer, pair-inner GEMM + bias + SiLU activation: Y = SiLU(W @ X + bias).
+inline void GemmRow4x2BatchSiLU(
+    const float* W, const float* X, int X_stride, const float* bias,
+    float* Y, int Y_stride, int M, int K, int num_rows
+) {
+    int r = 0;
+#if defined(CIV5_TRAIN_AVX2) && defined(__AVX2__) && defined(__FMA__) && defined(__linux__)
+    for (; r + 7 < M; r += 8) {
+        const float* w0 = W + (r + 0) * K;
+        const float* w1 = W + (r + 1) * K;
+        const float* w2 = W + (r + 2) * K;
+        const float* w3 = W + (r + 3) * K;
+        const float* w4 = W + (r + 4) * K;
+        const float* w5 = W + (r + 5) * K;
+        const float* w6 = W + (r + 6) * K;
+        const float* w7 = W + (r + 7) * K;
+        const __m256 vb = bias ? _mm256_loadu_ps(bias + r) : _mm256_setzero_ps();
+        int i = 0;
+        for (; i + 1 < num_rows; i += 2) {
+            __m128 lo0, lo1, hi0, hi1;
+            Dot4Rows2CandsAVX2(w0, w1, w2, w3, X + i * X_stride, X + (i + 1) * X_stride, K, lo0, lo1);
+            Dot4Rows2CandsAVX2(w4, w5, w6, w7, X + i * X_stride, X + (i + 1) * X_stride, K, hi0, hi1);
+            __m256 v0 = _mm256_insertf128_ps(_mm256_castps128_ps256(lo0), hi0, 1);
+            __m256 v1 = _mm256_insertf128_ps(_mm256_castps128_ps256(lo1), hi1, 1);
+            if (bias) {
+                v0 = _mm256_add_ps(v0, vb);
+                v1 = _mm256_add_ps(v1, vb);
+            }
+            _mm256_storeu_ps(Y + i * Y_stride + r,       FastSiLU8(v0));
+            _mm256_storeu_ps(Y + (i + 1) * Y_stride + r, FastSiLU8(v1));
+        }
+        if (i < num_rows) {
+            const __m128 lo0 = Dot4RowsAVX2(w0, w1, w2, w3, X + i * X_stride, K);
+            const __m128 hi0 = Dot4RowsAVX2(w4, w5, w6, w7, X + i * X_stride, K);
+            __m256 v0 = _mm256_insertf128_ps(_mm256_castps128_ps256(lo0), hi0, 1);
+            if (bias) v0 = _mm256_add_ps(v0, vb);
+            _mm256_storeu_ps(Y + i * Y_stride + r, FastSiLU8(v0));
+        }
+    }
+    for (; r + 3 < M; r += 4) {
+        const float* w0 = W + (r + 0) * K;
+        const float* w1 = W + (r + 1) * K;
+        const float* w2 = W + (r + 2) * K;
+        const float* w3 = W + (r + 3) * K;
+        const __m128 vb = bias ? _mm_loadu_ps(bias + r) : _mm_setzero_ps();
+        int i = 0;
+        for (; i + 1 < num_rows; i += 2) {
+            __m128 v0, v1;
+            Dot4Rows2CandsAVX2(w0, w1, w2, w3, X + i * X_stride, X + (i + 1) * X_stride, K, v0, v1);
+            if (bias) { v0 = _mm_add_ps(v0, vb); v1 = _mm_add_ps(v1, vb); }
+            _mm_storeu_ps(Y + i * Y_stride + r,       FastSiLU4(v0));
+            _mm_storeu_ps(Y + (i + 1) * Y_stride + r, FastSiLU4(v1));
+        }
+        if (i < num_rows) {
+            __m128 v0 = Dot4RowsAVX2(w0, w1, w2, w3, X + i * X_stride, K);
+            if (bias) v0 = _mm_add_ps(v0, vb);
+            _mm_storeu_ps(Y + i * Y_stride + r, FastSiLU4(v0));
+        }
+    }
+#elif defined(__SSE4_1__)
+    for (; r + 3 < M; r += 4) {
+        const float* w0 = W + (r + 0) * K;
+        const float* w1 = W + (r + 1) * K;
+        const float* w2 = W + (r + 2) * K;
+        const float* w3 = W + (r + 3) * K;
+        const __m128 vb = bias ? _mm_loadu_ps(bias + r) : _mm_setzero_ps();
+        int i = 0;
+        for (; i + 1 < num_rows; i += 2) {
+            __m128 v0, v1;
+            Dot4Rows2CandsSSE(w0, w1, w2, w3, X + i * X_stride, X + (i + 1) * X_stride, K, v0, v1);
+            if (bias) { v0 = _mm_add_ps(v0, vb); v1 = _mm_add_ps(v1, vb); }
+            _mm_storeu_ps(Y + i * Y_stride + r,       FastSiLU4(v0));
+            _mm_storeu_ps(Y + (i + 1) * Y_stride + r, FastSiLU4(v1));
+        }
+        if (i < num_rows) {
+            __m128 v0 = Dot4RowsSSE(w0, w1, w2, w3, X + i * X_stride, K);
+            if (bias) v0 = _mm_add_ps(v0, vb);
+            _mm_storeu_ps(Y + i * Y_stride + r, FastSiLU4(v0));
+        }
+    }
+#endif
+    for (; r < M; ++r) {
+        const float* wr = W + r * K;
+        const float b = bias ? bias[r] : 0.0f;
+        for (int i = 0; i < num_rows; ++i) {
+            Y[i * Y_stride + r] = SiLUScalar(DotRowExact4Lane(wr, X + i * X_stride, K) + b);
+        }
+    }
+}
+
+// Row-outer, pair-inner GEMM with optional bias + optional per-channel gate residual add:
+// Y[i, r] += (gate ? gate[r] : 1.0f) * ((W @ X)[i, r] + (bias ? bias[r] : 0.0f)).
+inline void GemmRow4x2BatchGatedAdd(
+    const float* W, const float* X, int X_stride, const float* bias, const float* gate,
+    float* Y, int Y_stride, int M, int K, int num_rows
+) {
+    if (!gate) {
+        GemmRow4x2BatchAdd(W, X, X_stride, bias, Y, Y_stride, M, K, num_rows);
+        return;
+    }
+    int r = 0;
+#if defined(CIV5_TRAIN_AVX2) && defined(__AVX2__) && defined(__FMA__) && defined(__linux__)
+    for (; r + 3 < M; r += 4) {
+        const float* w0 = W + (r + 0) * K;
+        const float* w1 = W + (r + 1) * K;
+        const float* w2 = W + (r + 2) * K;
+        const float* w3 = W + (r + 3) * K;
+        const __m128 vb = bias ? _mm_loadu_ps(bias + r) : _mm_setzero_ps();
+        const __m128 vg = _mm_loadu_ps(gate + r);
+        int i = 0;
+        for (; i + 1 < num_rows; i += 2) {
+            __m128 v0, v1;
+            Dot4Rows2CandsAVX2(w0, w1, w2, w3, X + i * X_stride, X + (i + 1) * X_stride, K, v0, v1);
+            if (bias) { v0 = _mm_add_ps(v0, vb); v1 = _mm_add_ps(v1, vb); }
+            float* y0 = Y + i * Y_stride + r;
+            float* y1 = Y + (i + 1) * Y_stride + r;
+            _mm_storeu_ps(y0, _mm_fmadd_ps(vg, v0, _mm_loadu_ps(y0)));
+            _mm_storeu_ps(y1, _mm_fmadd_ps(vg, v1, _mm_loadu_ps(y1)));
+        }
+        if (i < num_rows) {
+            __m128 v0 = Dot4RowsAVX2(w0, w1, w2, w3, X + i * X_stride, K);
+            if (bias) v0 = _mm_add_ps(v0, vb);
+            float* y0 = Y + i * Y_stride + r;
+            _mm_storeu_ps(y0, _mm_fmadd_ps(vg, v0, _mm_loadu_ps(y0)));
+        }
+    }
+#elif defined(__SSE4_1__)
+    for (; r + 3 < M; r += 4) {
+        const float* w0 = W + (r + 0) * K;
+        const float* w1 = W + (r + 1) * K;
+        const float* w2 = W + (r + 2) * K;
+        const float* w3 = W + (r + 3) * K;
+        const __m128 vb = bias ? _mm_loadu_ps(bias + r) : _mm_setzero_ps();
+        const __m128 vg = _mm_loadu_ps(gate + r);
+        int i = 0;
+        for (; i + 1 < num_rows; i += 2) {
+            __m128 v0, v1;
+            Dot4Rows2CandsSSE(w0, w1, w2, w3, X + i * X_stride, X + (i + 1) * X_stride, K, v0, v1);
+            if (bias) { v0 = _mm_add_ps(v0, vb); v1 = _mm_add_ps(v1, vb); }
+            float* y0 = Y + i * Y_stride + r;
+            float* y1 = Y + (i + 1) * Y_stride + r;
+            _mm_storeu_ps(y0, _mm_add_ps(_mm_loadu_ps(y0), _mm_mul_ps(vg, v0)));
+            _mm_storeu_ps(y1, _mm_add_ps(_mm_loadu_ps(y1), _mm_mul_ps(vg, v1)));
+        }
+        if (i < num_rows) {
+            __m128 v0 = Dot4RowsSSE(w0, w1, w2, w3, X + i * X_stride, K);
+            if (bias) v0 = _mm_add_ps(v0, vb);
+            float* y0 = Y + i * Y_stride + r;
+            _mm_storeu_ps(y0, _mm_add_ps(_mm_loadu_ps(y0), _mm_mul_ps(vg, v0)));
+        }
+    }
+#endif
+    for (; r < M; ++r) {
+        const float* wr = W + r * K;
+        const float b = bias ? bias[r] : 0.0f;
+        const float g = gate[r];
+        for (int i = 0; i < num_rows; ++i) {
+            Y[i * Y_stride + r] += g * (DotRowExact4Lane(wr, X + i * X_stride, K) + b);
+        }
+    }
+}
+
+// Runtime-D RMSNorm (requires D multiple of 8, e.g. 64 or 128).
+inline void ApplyRMSNormDyn(const float* in, const float* rms_w, float* out, int D) {
+#if defined(CIV5_TRAIN_AVX2) && defined(__AVX2__) && defined(__FMA__) && defined(__linux__)
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    int j = 0;
+    for (; j + 15 < D; j += 16) {
+        const __m256 v0 = _mm256_loadu_ps(in + j);
+        const __m256 v1 = _mm256_loadu_ps(in + j + 8);
+        acc0 = _mm256_fmadd_ps(v0, v0, acc0);
+        acc1 = _mm256_fmadd_ps(v1, v1, acc1);
+    }
+    for (; j < D; j += 8) {
+        const __m256 v0 = _mm256_loadu_ps(in + j);
+        acc0 = _mm256_fmadd_ps(v0, v0, acc0);
+    }
+    const float mean_sq = HSum8AVX2(_mm256_add_ps(acc0, acc1)) / static_cast<float>(D);
+    const float inv_rms = 1.0f / std::sqrt(mean_sq + RMS_EPS);
+    const __m256 v_inv = _mm256_set1_ps(inv_rms);
+    for (j = 0; j < D; j += 8) {
+        const __m256 v = _mm256_loadu_ps(in + j);
+        const __m256 w = _mm256_loadu_ps(rms_w + j);
+        _mm256_storeu_ps(out + j, _mm256_mul_ps(_mm256_mul_ps(v, v_inv), w));
+    }
+#elif defined(__SSE4_1__)
+    __m128 acc0 = _mm_setzero_ps();
+    __m128 acc1 = _mm_setzero_ps();
+    for (int j = 0; j < D; j += 8) {
+        const __m128 v0 = _mm_loadu_ps(in + j);
+        const __m128 v1 = _mm_loadu_ps(in + j + 4);
+        acc0 = _mm_add_ps(acc0, _mm_mul_ps(v0, v0));
+        acc1 = _mm_add_ps(acc1, _mm_mul_ps(v1, v1));
+    }
+    const float mean_sq = HSum4SSE(_mm_add_ps(acc0, acc1)) / static_cast<float>(D);
+    const float inv_rms = 1.0f / std::sqrt(mean_sq + RMS_EPS);
+    const __m128 v_inv = _mm_set1_ps(inv_rms);
+    for (int j = 0; j < D; j += 4) {
+        const __m128 v = _mm_loadu_ps(in + j);
+        const __m128 w = _mm_loadu_ps(rms_w + j);
+        _mm_storeu_ps(out + j, _mm_mul_ps(_mm_mul_ps(v, v_inv), w));
+    }
+#else
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+    for (int j = 0; j < D; j += 8) {
+        s0 += in[j + 0] * in[j + 0]; s1 += in[j + 1] * in[j + 1];
+        s2 += in[j + 2] * in[j + 2]; s3 += in[j + 3] * in[j + 3];
+        s4 += in[j + 4] * in[j + 4]; s5 += in[j + 5] * in[j + 5];
+        s6 += in[j + 6] * in[j + 6]; s7 += in[j + 7] * in[j + 7];
+    }
+    const float mean_sq = (((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))) / static_cast<float>(D);
+    const float inv_rms = 1.0f / std::sqrt(mean_sq + RMS_EPS);
+    for (int j = 0; j < D; ++j) {
+        out[j] = (in[j] * inv_rms) * rms_w[j];
+    }
+#endif
+}
+
+// Runtime-D RMSNorm + SiLU + optional additive embedding (e.g., type_emb[type_id]).
+inline void ApplyRMSNormSiLUAddDyn(
+    const float* in, const float* rms_w, const float* add_vec, float* out, int D
+) {
+#if defined(CIV5_TRAIN_AVX2) && defined(__AVX2__) && defined(__FMA__) && defined(__linux__)
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    int j = 0;
+    for (; j + 15 < D; j += 16) {
+        const __m256 v0 = _mm256_loadu_ps(in + j);
+        const __m256 v1 = _mm256_loadu_ps(in + j + 8);
+        acc0 = _mm256_fmadd_ps(v0, v0, acc0);
+        acc1 = _mm256_fmadd_ps(v1, v1, acc1);
+    }
+    for (; j < D; j += 8) {
+        const __m256 v0 = _mm256_loadu_ps(in + j);
+        acc0 = _mm256_fmadd_ps(v0, v0, acc0);
+    }
+    const float mean_sq = HSum8AVX2(_mm256_add_ps(acc0, acc1)) / static_cast<float>(D);
+    const float inv_rms = 1.0f / std::sqrt(mean_sq + RMS_EPS);
+    const __m256 v_inv = _mm256_set1_ps(inv_rms);
+    for (j = 0; j < D; j += 8) {
+        const __m256 v = _mm256_loadu_ps(in + j);
+        const __m256 w = _mm256_loadu_ps(rms_w + j);
+        __m256 y = FastSiLU8(_mm256_mul_ps(_mm256_mul_ps(v, v_inv), w));
+        if (add_vec) y = _mm256_add_ps(y, _mm256_loadu_ps(add_vec + j));
+        _mm256_storeu_ps(out + j, y);
+    }
+#elif defined(__SSE4_1__)
+    __m128 acc0 = _mm_setzero_ps();
+    __m128 acc1 = _mm_setzero_ps();
+    for (int j = 0; j < D; j += 8) {
+        const __m128 v0 = _mm_loadu_ps(in + j);
+        const __m128 v1 = _mm_loadu_ps(in + j + 4);
+        acc0 = _mm_add_ps(acc0, _mm_mul_ps(v0, v0));
+        acc1 = _mm_add_ps(acc1, _mm_mul_ps(v1, v1));
+    }
+    const float mean_sq = HSum4SSE(_mm_add_ps(acc0, acc1)) / static_cast<float>(D);
+    const float inv_rms = 1.0f / std::sqrt(mean_sq + RMS_EPS);
+    const __m128 v_inv = _mm_set1_ps(inv_rms);
+    for (int j = 0; j < D; j += 4) {
+        const __m128 v = _mm_loadu_ps(in + j);
+        const __m128 w = _mm_loadu_ps(rms_w + j);
+        __m128 y = FastSiLU4(_mm_mul_ps(_mm_mul_ps(v, v_inv), w));
+        if (add_vec) y = _mm_add_ps(y, _mm_loadu_ps(add_vec + j));
+        _mm_storeu_ps(out + j, y);
+    }
+#else
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+    for (int j = 0; j < D; j += 8) {
+        s0 += in[j + 0] * in[j + 0]; s1 += in[j + 1] * in[j + 1];
+        s2 += in[j + 2] * in[j + 2]; s3 += in[j + 3] * in[j + 3];
+        s4 += in[j + 4] * in[j + 4]; s5 += in[j + 5] * in[j + 5];
+        s6 += in[j + 6] * in[j + 6]; s7 += in[j + 7] * in[j + 7];
+    }
+    const float mean_sq = (((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))) / static_cast<float>(D);
+    const float inv_rms = 1.0f / std::sqrt(mean_sq + RMS_EPS);
+    for (int j = 0; j < D; ++j) {
+        const float y = SiLUScalar((in[j] * inv_rms) * rms_w[j]);
+        out[j] = add_vec ? (y + add_vec[j]) : y;
+    }
+#endif
+}
+
+// Dynamic Multi-Head SDPA supporting d_e in {64, 128} (d_head in {16, 32} or general multiples of 4)
+// and optional per-head relative spatial distance bias: score += w_dist[hd] * dist_mat[i][j].
+inline void MultiHeadSDPADyn(
+    const float* Q, int Q_stride, int n_q,
+    const float* K, int K_stride,
+    const float* V, int V_stride, int n_k,
+    int d_e, int n_heads,
+    float* out, int out_stride,
+    const float (*dist_mat)[ENT_L_MAX] = NULL,
+    const float* w_dist = NULL
+) {
+    const int d_head = d_e / n_heads;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(d_head));
+    float scores[ENT_L_MAX];
+    for (int hd = 0; hd < n_heads; ++hd) {
+        const int off = hd * d_head;
+        const float wd = (dist_mat != NULL && w_dist != NULL) ? w_dist[hd] : 0.0f;
+        const bool useDist = (dist_mat != NULL && w_dist != NULL && wd != 0.0f);
+        for (int i = 0; i < n_q; ++i) {
+            const float* qi = Q + i * Q_stride + off;
+            const float* di = useDist ? dist_mat[i] : NULL;
+            float max_s = -1e30f;
+            for (int j = 0; j < n_k; ++j) {
+                const float* kj = K + j * K_stride + off;
+                float dot = 0.0f;
+#if defined(CIV5_TRAIN_AVX2) && defined(__AVX2__) && defined(__FMA__) && defined(__linux__)
+                __m256 acc = _mm256_setzero_ps();
+                int d = 0;
+                for (; d + 7 < d_head; d += 8) {
+                    acc = _mm256_fmadd_ps(_mm256_loadu_ps(qi + d), _mm256_loadu_ps(kj + d), acc);
+                }
+                dot = HSum8AVX2(acc);
+                for (; d < d_head; ++d) dot += qi[d] * kj[d];
+#elif defined(__SSE4_1__)
+                __m128 acc0 = _mm_setzero_ps();
+                __m128 acc1 = _mm_setzero_ps();
+                int d = 0;
+                for (; d + 7 < d_head; d += 8) {
+                    acc0 = _mm_add_ps(acc0, _mm_mul_ps(_mm_loadu_ps(qi + d),     _mm_loadu_ps(kj + d)));
+                    acc1 = _mm_add_ps(acc1, _mm_mul_ps(_mm_loadu_ps(qi + d + 4), _mm_loadu_ps(kj + d + 4)));
+                }
+                for (; d + 3 < d_head; d += 4) {
+                    acc0 = _mm_add_ps(acc0, _mm_mul_ps(_mm_loadu_ps(qi + d), _mm_loadu_ps(kj + d)));
+                }
+                dot = HSum4SSE(_mm_add_ps(acc0, acc1));
+                for (; d < d_head; ++d) dot += qi[d] * kj[d];
+#else
+                dot = DotRowExact4Lane(qi, kj, d_head);
+#endif
+                float sc = dot * scale;
+                if (useDist) sc += wd * di[j];
+                scores[j] = sc;
+                if (sc > max_s) max_s = sc;
+            }
+            float sum_e = 0.0f;
+            for (int j = 0; j < n_k; ++j) {
+                scores[j] = FastExpScalar(scores[j] - max_s);
+                sum_e += scores[j];
+            }
+            const float inv_e = 1.0f / (sum_e > 1e-30f ? sum_e : 1.0f);
+            float* dst = out + i * out_stride + off;
+#if defined(CIV5_TRAIN_AVX2) && defined(__AVX2__) && defined(__FMA__) && defined(__linux__)
+            int d = 0;
+            for (; d + 7 < d_head; d += 8) {
+                __m256 acc = _mm256_setzero_ps();
+                for (int j = 0; j < n_k; ++j) {
+                    const __m256 wj = _mm256_set1_ps(scores[j] * inv_e);
+                    acc = _mm256_fmadd_ps(wj, _mm256_loadu_ps(V + j * V_stride + off + d), acc);
+                }
+                _mm256_storeu_ps(dst + d, acc);
+            }
+            for (; d < d_head; ++d) {
+                float acc = 0.0f;
+                for (int j = 0; j < n_k; ++j) acc += (scores[j] * inv_e) * V[j * V_stride + off + d];
+                dst[d] = acc;
+            }
+#elif defined(__SSE4_1__)
+            int d = 0;
+            for (; d + 7 < d_head; d += 8) {
+                __m128 c0 = _mm_setzero_ps();
+                __m128 c1 = _mm_setzero_ps();
+                for (int j = 0; j < n_k; ++j) {
+                    const __m128 wj = _mm_set1_ps(scores[j] * inv_e);
+                    const float* vj = V + j * V_stride + off + d;
+                    c0 = _mm_add_ps(c0, _mm_mul_ps(wj, _mm_loadu_ps(vj + 0)));
+                    c1 = _mm_add_ps(c1, _mm_mul_ps(wj, _mm_loadu_ps(vj + 4)));
+                }
+                _mm_storeu_ps(dst + d + 0, c0);
+                _mm_storeu_ps(dst + d + 4, c1);
+            }
+            for (; d + 3 < d_head; d += 4) {
+                __m128 c0 = _mm_setzero_ps();
+                for (int j = 0; j < n_k; ++j) {
+                    const __m128 wj = _mm_set1_ps(scores[j] * inv_e);
+                    c0 = _mm_add_ps(c0, _mm_mul_ps(wj, _mm_loadu_ps(V + j * V_stride + off + d)));
+                }
+                _mm_storeu_ps(dst + d, c0);
+            }
+            for (; d < d_head; ++d) {
+                float acc = 0.0f;
+                for (int j = 0; j < n_k; ++j) acc += (scores[j] * inv_e) * V[j * V_stride + off + d];
+                dst[d] = acc;
+            }
+#else
+            for (int d = 0; d < d_head; ++d) {
+                float acc = 0.0f;
+                for (int j = 0; j < n_k; ++j) {
+                    acc += (scores[j] * inv_e) * V[j * V_stride + off + d];
+                }
+                dst[d] = acc;
+            }
+#endif
+        }
+    }
+}
+
+inline uint64_t HashEntitySnapshot(const WorldEntitySnapshot& snap) {
+    const int nc = (snap.n_city <= ENT_K_CITY) ? static_cast<int>(snap.n_city) : ENT_K_CITY;
+    const int no = (snap.n_opp  <= ENT_K_OPP)  ? static_cast<int>(snap.n_opp)  : ENT_K_OPP;
+    const int nu = (snap.n_unit <= ENT_K_UNIT) ? static_cast<int>(snap.n_unit) : ENT_K_UNIT;
+    const uint8_t counts[4] = {
+        static_cast<uint8_t>(nc),
+        static_cast<uint8_t>(no),
+        static_cast<uint8_t>(nu),
+        0u
+    };
+    uint64_t h = 0xCBF29CE484222325ULL;
+    h = FNV1aMix64(h, counts, sizeof(counts));
+    if (nc > 0) h = FNV1aMix64(h, snap.cities, sizeof(float) * static_cast<size_t>(nc * ENT_D_CITY));
+    if (no > 0) h = FNV1aMix64(h, snap.opps,   sizeof(float) * static_cast<size_t>(no * ENT_D_OPP));
+    if (nu > 0) h = FNV1aMix64(h, snap.units,  sizeof(float) * static_cast<size_t>(nu * ENT_D_UNIT));
+    return h;
+}
+
+inline bool EntitySnapshotsEqual(const WorldEntitySnapshot& a, const WorldEntitySnapshot& b) {
+    if (a.n_city != b.n_city || a.n_opp != b.n_opp || a.n_unit != b.n_unit) return false;
+    const int nc = (a.n_city <= ENT_K_CITY) ? static_cast<int>(a.n_city) : ENT_K_CITY;
+    const int no = (a.n_opp  <= ENT_K_OPP)  ? static_cast<int>(a.n_opp)  : ENT_K_OPP;
+    const int nu = (a.n_unit <= ENT_K_UNIT) ? static_cast<int>(a.n_unit) : ENT_K_UNIT;
+    if (nc > 0 && std::memcmp(a.cities, b.cities, sizeof(float) * static_cast<size_t>(nc * ENT_D_CITY)) != 0) return false;
+    if (no > 0 && std::memcmp(a.opps,   b.opps,   sizeof(float) * static_cast<size_t>(no * ENT_D_OPP)) != 0) return false;
+    if (nu > 0 && std::memcmp(a.units,  b.units,  sizeof(float) * static_cast<size_t>(nu * ENT_D_UNIT)) != 0) return false;
+    return true;
+}
+
 } // namespace detail
 
 inline float SiLU(float x) {
@@ -828,16 +1743,26 @@ public:
     Policy()
         : m_w(new Weights())
         , m_oppW(NULL)
+        , m_extraW(new ExtraHookWeights())
+        , m_oppExtraW(NULL)
+        , m_entW(NULL)
+        , m_oppEntW(NULL)
+        , m_entityCache(new EntityCacheEntry[NN_MAX_PLAYERS])
         , m_mode(MODE_OFF)
         , m_temp(1.0f)
         , m_mask(-1LL)
         , m_weightsLoaded(false)
+        , m_hasEntityV4(false)
+        , m_oppHasEntityV4(false)
+        , m_logEntitiesEnv(false)
         , m_logFile(NULL)
         , m_seedBase(0x9E3779B97F4A7C15ULL)
         , m_counter(0)
         , m_cacheGen(0)
+        , m_entSnapSeq(0)
     {
         std::memset(m_w, 0, sizeof(Weights));
+        m_extraW->Clear();
         std::memset(m_hasZOverride, 0, sizeof(m_hasZOverride));
         std::memset(m_zOverride, 0, sizeof(m_zOverride));
         ResetPlanMemoryLocked();
@@ -851,6 +1776,16 @@ public:
             std::fclose(m_logFile);
             m_logFile = NULL;
         }
+        delete[] m_entityCache;
+        m_entityCache = NULL;
+        delete m_oppEntW;
+        m_oppEntW = NULL;
+        delete m_entW;
+        m_entW = NULL;
+        delete m_oppExtraW;
+        m_oppExtraW = NULL;
+        delete m_extraW;
+        m_extraW = NULL;
         delete m_oppW;
         m_oppW = NULL;
         delete m_w;
@@ -862,33 +1797,50 @@ public:
 
     void InitFromEnv() {
         std::lock_guard<std::mutex> lk(m_mutex);
+        RefreshW12HookCalFromEnv();
+        RefreshW13SplitPeaceFromEnv();
         if (m_logFile) {
             std::fflush(m_logFile);
             std::fclose(m_logFile);
             m_logFile = NULL;
         }
+        delete m_oppEntW;
+        m_oppEntW = NULL;
+        delete m_entW;
+        m_entW = NULL;
+        delete m_oppExtraW;
+        m_oppExtraW = NULL;
         delete m_oppW;
         m_oppW = NULL;
         std::memset(m_w, 0, sizeof(Weights));
+        m_extraW->Clear();
         std::memset(m_hasZOverride, 0, sizeof(m_hasZOverride));
         std::memset(m_zOverride, 0, sizeof(m_zOverride));
+        m_weightsLoaded = false;
+        m_hasEntityV4 = false;
+        m_oppHasEntityV4 = false;
+        m_logEntitiesEnv = false;
         ResetPlanMemoryLocked();
         InvalidateStateCacheLocked();
-        m_weightsLoaded = false;
         m_temp = 1.0f;
         m_mask = -1LL;
         m_seedBase = 0x9E3779B97F4A7C15ULL;
         m_counter.store(0, std::memory_order_relaxed);
 
-        const char* envWeights    = std::getenv("CIV5_NN_WEIGHTS");
-        const char* envOppWeights = std::getenv("CIV5_NN_OPP_WEIGHTS");
-        const char* envMode       = std::getenv("CIV5_NN_MODE");
-        const char* envTemp       = std::getenv("CIV5_NN_TEMP");
-        const char* envLog        = std::getenv("CIV5_NN_LOG");
-        const char* envMask       = std::getenv("CIV5_NN_MASK");
-        const char* envVarMask    = std::getenv("CIV5_VARIANT_MASK");
-        const char* envZ          = std::getenv("CIV5_NN_Z");
-        const char* envSeed       = std::getenv("CIV5_NN_SEED");
+        const char* envWeights     = std::getenv("CIV5_NN_WEIGHTS");
+        const char* envOppWeights  = std::getenv("CIV5_NN_OPP_WEIGHTS");
+        const char* envMode        = std::getenv("CIV5_NN_MODE");
+        const char* envTemp        = std::getenv("CIV5_NN_TEMP");
+        const char* envLog         = std::getenv("CIV5_NN_LOG");
+        const char* envLogEntities = std::getenv("CIV5_NN_LOG_ENTITIES");
+        const char* envMask        = std::getenv("CIV5_NN_MASK");
+        const char* envVarMask     = std::getenv("CIV5_VARIANT_MASK");
+        const char* envZ           = std::getenv("CIV5_NN_Z");
+        const char* envSeed        = std::getenv("CIV5_NN_SEED");
+
+        if (envLogEntities && envLogEntities[0] == '1' && envLogEntities[1] == '\0') {
+            m_logEntitiesEnv = true;
+        }
 
         if (envWeights && envWeights[0] != '\0') {
             m_weightsLoaded = LoadWeightsLocked(envWeights);
@@ -981,6 +1933,9 @@ public:
 
     void ClearOppWeights() {
         std::lock_guard<std::mutex> lk(m_mutex);
+        delete m_oppEntW;
+        m_oppEntW = NULL;
+        m_oppHasEntityV4 = false;
         delete m_oppW;
         m_oppW = NULL;
         InvalidateStateCacheLocked();
@@ -990,6 +1945,10 @@ public:
     void SetTemp(float temp) { if (std::isfinite(temp) && temp > 1e-4f) m_temp = temp; }
     void SetMask(long long mask) { m_mask = mask; }
     void SetSeedBase(uint64_t seed) { m_seedBase = seed; m_counter.store(0, std::memory_order_relaxed); }
+    void SetLogEntities(bool enabled) {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_logEntitiesEnv = enabled;
+    }
 
     struct PlanStateBlob {
         char     magic[4];                       // "NNST"
@@ -1060,6 +2019,7 @@ public:
             std::fclose(m_logFile);
             m_logFile = NULL;
         }
+        ResetEntityLogDedupLocked();
         if (path && path[0] != '\0') {
             m_logFile = std::fopen(path, "ab");
             if (m_logFile) std::setvbuf(m_logFile, NULL, _IOFBF, 262144);
@@ -1074,15 +2034,41 @@ public:
             std::fclose(m_logFile);
             m_logFile = NULL;
         }
+        ResetEntityLogDedupLocked();
     }
 
     Mode GetMode() const { return m_mode; }
     float GetTemp() const { return m_temp; }
     bool WeightsLoaded() const { return m_weightsLoaded; }
     bool OppWeightsLoaded() const { return m_oppW != NULL; }
+    bool HasEntityV4() const { return m_hasEntityV4; }
+    bool OppHasEntityV4() const { return m_oppHasEntityV4; }
+    uint32_t EntityFlags() const { return (m_hasEntityV4 && m_entW) ? m_entW->ent_flags : 0u; }
+    int EntityDim() const { return (m_hasEntityV4 && m_entW) ? m_entW->d_e : 0; }
+    int EntityLayers() const { return (m_hasEntityV4 && m_entW) ? m_entW->n_layers : 0; }
+    int EntityHeads() const { return (m_hasEntityV4 && m_entW) ? m_entW->n_heads : 0; }
+    int EntityFfnDim() const { return (m_hasEntityV4 && m_entW) ? m_entW->d_ffn : 0; }
+    bool LogEntitiesEnabled() const { return m_logEntitiesEnv; }
     const Weights& GetWeights() const { return *m_w; }
     const Weights* GetOppWeights() const { return m_oppW; }
+    int LoadedNumHooks() const { return m_extraW ? m_extraW->num_hooks : NUM_HOOKS; }
+    int OppLoadedNumHooks() const { return m_oppExtraW ? m_oppExtraW->num_hooks : NUM_HOOKS; }
+    const ExtraHookWeights& GetExtraHookWeights() const { return *m_extraW; }
+    const ExtraHookWeights* GetOppExtraHookWeights() const { return m_oppExtraW; }
+    const EntityWeightsV4* GetEntityWeights() const { return m_hasEntityV4 ? m_entW : NULL; }
+    const EntityWeightsV4* GetOppEntityWeights() const { return m_oppHasEntityV4 ? m_oppEntW : NULL; }
     uint32_t CacheGeneration() const { return m_cacheGen; }
+
+    // True if player_id requires world-entity extraction (CVN4 active or CIV5_NN_LOG_ENTITIES=1).
+    bool NeedsEntitiesFor(int player_id) const {
+        if (IsPrimaryFor(player_id)) {
+            return m_hasEntityV4 || (m_logEntitiesEnv && m_logFile != NULL);
+        }
+        if (IsOppFor(player_id)) {
+            return m_oppHasEntityV4;
+        }
+        return false;
+    }
 
     // True if player_id is in the primary bitmask (independent of m_mode).
     bool IsMaskedPrimary(int player_id) const {
@@ -1157,14 +2143,15 @@ public:
     // Lazy once-per-(player_id, turn) 32D Plan Memory GRU update (invoked by SelectAction /
     // LogBaselineDecision on the first eligible hook with num_cands > 1 per turn).
     // x_m = concat(s[0:36], z[0:10], e_civ[0:16], m_prev[0:32])  (dim 94)
-    // g = sigmoid(W_mg @ x_m + b_mg); cand = tanh(W_mc @ x_m + b_mc)
+    // g = sigmoid(W_mg @ x_m + b_mg [+ W_me_g @ e_ctx]); cand = tanh(W_mc @ x_m + b_mc [+ W_me_c @ e_ctx])
     // m_new = (1 - g) * m_prev + g * cand
     void UpdatePlanMemory(
         uint16_t turn,
         uint8_t player_id,
         uint8_t civ_id,
         const float z[D_Z],
-        const float s_emp[D_S_EMP]
+        const float s_emp[D_S_EMP],
+        const float* e_ctx = NULL
     ) {
         if (player_id >= NN_MAX_PLAYERS) return;
 #if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
@@ -1175,15 +2162,22 @@ public:
             std::memset(m_plan[player_id], 0, sizeof(float) * D_M);
             m_lastPlanTurn[player_id] = -1;
             m_zCacheValid[player_id] = false;
+            if (m_entityCache) m_entityCache[player_id].valid = false;
+            m_lastLoggedEntTurn[player_id] = -1;
+            m_lastLoggedEntHash[player_id] = 0;
         }
         if (iTurn == m_lastPlanTurn[player_id]) return;
         m_lastPlanTurn[player_id] = iTurn;
 
-        const Weights* wPtr = IsMaskedPrimary(static_cast<int>(player_id))
+        const bool isPrimSeat = IsMaskedPrimary(static_cast<int>(player_id));
+        const Weights* wPtr = isPrimSeat
             ? (m_weightsLoaded ? m_w : NULL)
             : m_oppW;
         if (!wPtr) return;
         const Weights& w = *wPtr;
+        const EntityWeightsV4* entW = isPrimSeat
+            ? (m_hasEntityV4 ? m_entW : NULL)
+            : (m_oppHasEntityV4 ? m_oppEntW : NULL);
 
         const float* e_civ = w.civ_emb + ClampCiv(static_cast<int>(civ_id)) * D_CIV;
         float x_m[D_IN_M];
@@ -1196,6 +2190,10 @@ public:
         float c_lin[D_M];
         detail::GemvRow4(w.W_mg, x_m, w.b_mg, g_lin, D_M, D_IN_M, false);
         detail::GemvRow4(w.W_mc, x_m, w.b_mc, c_lin, D_M, D_IN_M, false);
+        if (entW != NULL && e_ctx != NULL && entW->has_nz_gru) {
+            detail::GemvRow4Add(entW->W_me_g, e_ctx, NULL, g_lin, D_M, entW->d_e);
+            detail::GemvRow4Add(entW->W_me_c, e_ctx, NULL, c_lin, D_M, entW->d_e);
+        }
 
         float m_new[D_M];
         for (int j = 0; j < D_M; ++j) {
@@ -1207,7 +2205,210 @@ public:
         std::memcpy(m_plan[player_id], m_new, sizeof(float) * D_M);
     }
 
-    // Core forward pass using primary weights m_w.
+    // Encode a world-entity snapshot through the dynamic multi-arm CivFormer encoder
+    // (1L-d64, 2L-d128, or 4L-d128) into e_ctx[d_e], ent_trunk_bias[224], and K_ce/V_ce.
+    // Zero heap allocations; runs once per (player_id, turn) and is cached in m_entityCache.
+    static void EncodeWorldEntities(
+        const EntityWeightsV4& ew,
+        const WorldEntitySnapshot& snap,
+        EncodedEntities& out
+    ) {
+        const int nc = (snap.n_city <= ENT_K_CITY) ? static_cast<int>(snap.n_city) : ENT_K_CITY;
+        const int no = (snap.n_opp  <= ENT_K_OPP)  ? static_cast<int>(snap.n_opp)  : ENT_K_OPP;
+        const int nu = (snap.n_unit <= ENT_K_UNIT) ? static_cast<int>(snap.n_unit) : ENT_K_UNIT;
+        const int L = nc + no + nu;
+        const int d_e = ew.d_e;
+        const int d_ffn = ew.d_ffn;
+        const int n_heads = ew.n_heads;
+        const int n_seeds = ew.n_pma_seeds;
+        out.num_tokens = L;
+        out.d_e = d_e;
+        out.snap_hash = (snap.snap_hash != 0ULL) ? snap.snap_hash : detail::HashEntitySnapshot(snap);
+        if (L <= 0 || d_e <= 0 || d_e > MAX_D_E) {
+            out.has_ce = false;
+            out.has_trunk_bias = false;
+            std::memset(out.e_ctx, 0, sizeof(out.e_ctx));
+            std::memset(out.ent_trunk_bias, 0, sizeof(out.ent_trunk_bias));
+            return;
+        }
+
+        // 1. Per-type encoders: Linear -> RMSNorm -> SiLU + type_emb[type_id] into E[L][MAX_D_E]
+        float E[ENT_L_MAX][MAX_D_E];
+        int off = 0;
+        if (nc > 0) {
+            detail::GemmRow4x2Batch(ew.W_city, snap.cities, ENT_D_CITY, ew.b_city, &E[off][0], MAX_D_E, d_e, ENT_D_CITY, nc);
+            const float* tEmb = ew.type_emb + 0 * d_e;
+            for (int i = 0; i < nc; ++i) {
+                detail::ApplyRMSNormSiLUAddDyn(E[off + i], ew.g_city, tEmb, E[off + i], d_e);
+            }
+            off += nc;
+        }
+        if (no > 0) {
+            detail::GemmRow4x2Batch(ew.W_opp, snap.opps, ENT_D_OPP, ew.b_opp, &E[off][0], MAX_D_E, d_e, ENT_D_OPP, no);
+            const float* tEmb = ew.type_emb + 1 * d_e;
+            for (int i = 0; i < no; ++i) {
+                detail::ApplyRMSNormSiLUAddDyn(E[off + i], ew.g_opp, tEmb, E[off + i], d_e);
+            }
+            off += no;
+        }
+        if (nu > 0) {
+            detail::GemmRow4x2Batch(ew.W_unit, snap.units, ENT_D_UNIT, ew.b_unit, &E[off][0], MAX_D_E, d_e, ENT_D_UNIT, nu);
+            const float* tEmb = ew.type_emb + 2 * d_e;
+            for (int i = 0; i < nu; ++i) {
+                detail::ApplyRMSNormSiLUAddDyn(E[off + i], ew.g_unit, tEmb, E[off + i], d_e);
+            }
+        }
+
+        // Optional precomputed pairwise Euclidean distance matrix for spatial tokens (cities & units)
+        const bool useSpatial = ((ew.ent_flags & ENT_FLAG_SPATIAL_BIAS) != 0u);
+        const bool useGtrxl   = ((ew.ent_flags & ENT_FLAG_GTRXL_GATE) != 0u);
+        float distMat[ENT_L_MAX][ENT_L_MAX];
+        if (useSpatial) {
+            bool isSpatial[ENT_L_MAX];
+            float px[ENT_L_MAX];
+            float py[ENT_L_MAX];
+            int idx = 0;
+            for (int i = 0; i < nc; ++i, ++idx) {
+                isSpatial[idx] = true;
+                px[idx] = snap.cities[i * ENT_D_CITY + 14];
+                py[idx] = snap.cities[i * ENT_D_CITY + 15];
+            }
+            for (int i = 0; i < no; ++i, ++idx) {
+                isSpatial[idx] = false;
+                px[idx] = 0.0f;
+                py[idx] = 0.0f;
+            }
+            for (int i = 0; i < nu; ++i, ++idx) {
+                isSpatial[idx] = true;
+                px[idx] = snap.units[i * ENT_D_UNIT + 10];
+                py[idx] = snap.units[i * ENT_D_UNIT + 11];
+            }
+            for (int i = 0; i < L; ++i) {
+                distMat[i][i] = 0.0f;
+                for (int j = i + 1; j < L; ++j) {
+                    float d = 0.0f;
+                    if (isSpatial[i] && isSpatial[j]) {
+                        const float dx = px[i] - px[j];
+                        const float dy = py[i] - py[j];
+                        d = std::sqrt(dx * dx + dy * dy);
+                    }
+                    distMat[i][j] = d;
+                    distMat[j][i] = d;
+                }
+            }
+        }
+
+        // 2. Dynamic n_ent_layers Pre-RMSNorm Transformer Blocks (1, 2, or 4 layers)
+        float E_norm[ENT_L_MAX][MAX_D_E];
+        for (int l = 0; l < ew.n_layers; ++l) {
+            const EntityLayerPtrsV4& lp = ew.layers[l];
+            for (int t = 0; t < L; ++t) {
+                detail::ApplyRMSNormDyn(E[t], lp.g_ln1, E_norm[t], d_e);
+            }
+            {
+                float Q[ENT_L_MAX][MAX_D_E];
+                float K[ENT_L_MAX][MAX_D_E];
+                float V[ENT_L_MAX][MAX_D_E];
+                float ctx[ENT_L_MAX][MAX_D_E];
+                detail::GemmRow4x2Batch(lp.W_q, &E_norm[0][0], MAX_D_E, NULL, &Q[0][0], MAX_D_E, d_e, d_e, L);
+                detail::GemmRow4x2Batch(lp.W_k, &E_norm[0][0], MAX_D_E, NULL, &K[0][0], MAX_D_E, d_e, d_e, L);
+                detail::GemmRow4x2Batch(lp.W_v, &E_norm[0][0], MAX_D_E, NULL, &V[0][0], MAX_D_E, d_e, d_e, L);
+                detail::MultiHeadSDPADyn(
+                    &Q[0][0], MAX_D_E, L,
+                    &K[0][0], MAX_D_E,
+                    &V[0][0], MAX_D_E, L,
+                    d_e, n_heads,
+                    &ctx[0][0], MAX_D_E,
+                    useSpatial ? distMat : NULL,
+                    useSpatial ? lp.w_dist : NULL
+                );
+                detail::GemmRow4x2BatchGatedAdd(
+                    lp.W_o, &ctx[0][0], MAX_D_E, NULL,
+                    useGtrxl ? lp.sig_gate_attn : NULL,
+                    &E[0][0], MAX_D_E, d_e, d_e, L
+                );
+            }
+
+            for (int t = 0; t < L; ++t) {
+                detail::ApplyRMSNormDyn(E[t], lp.g_ln2, E_norm[t], d_e);
+            }
+            {
+                float H_ff[ENT_L_MAX][MAX_D_FFN];
+                detail::GemmRow4x2BatchSiLU(lp.W_ff1, &E_norm[0][0], MAX_D_E, lp.b_ff1, &H_ff[0][0], MAX_D_FFN, d_ffn, d_e, L);
+                detail::GemmRow4x2BatchGatedAdd(
+                    lp.W_ff2, &H_ff[0][0], MAX_D_FFN, lp.b_ff2,
+                    useGtrxl ? lp.sig_gate_ffn : NULL,
+                    &E[0][0], MAX_D_E, d_e, d_ffn, L
+                );
+            }
+        }
+
+        // 3. Shared post-block RMSNorm -> E_kv (stored in E_norm)
+        for (int t = 0; t < L; ++t) {
+            detail::ApplyRMSNormDyn(E[t], ew.g_pma_kv, E_norm[t], d_e);
+        }
+
+        // 4A. Set-Transformer PMA Pool (Pre-RMSNorm cross-attention + residual + linear proj + RMSNorm -> e_ctx[d_e])
+        {
+            float S_norm[MAX_PMA_SEEDS][MAX_D_E];
+            for (int s = 0; s < n_seeds; ++s) {
+                detail::ApplyRMSNormDyn(ew.pma_seeds + s * d_e, ew.g_pma_q, S_norm[s], d_e);
+            }
+            float Q_p[MAX_PMA_SEEDS][MAX_D_E];
+            float K_p[ENT_L_MAX][MAX_D_E];
+            float V_p[ENT_L_MAX][MAX_D_E];
+            float ctx_p[MAX_PMA_SEEDS][MAX_D_E];
+            detail::GemmRow4x2Batch(ew.W_pma_q, &S_norm[0][0], MAX_D_E, NULL, &Q_p[0][0], MAX_D_E, d_e, d_e, n_seeds);
+            detail::GemmRow4x2Batch(ew.W_pma_k, &E_norm[0][0], MAX_D_E, NULL, &K_p[0][0], MAX_D_E, d_e, d_e, L);
+            detail::GemmRow4x2Batch(ew.W_pma_v, &E_norm[0][0], MAX_D_E, NULL, &V_p[0][0], MAX_D_E, d_e, d_e, L);
+            detail::MultiHeadSDPADyn(
+                &Q_p[0][0], MAX_D_E, n_seeds,
+                &K_p[0][0], MAX_D_E,
+                &V_p[0][0], MAX_D_E, L,
+                d_e, n_heads,
+                &ctx_p[0][0], MAX_D_E
+            );
+            float pma_flat[MAX_PMA_FLAT];
+            for (int s = 0; s < n_seeds; ++s) {
+                std::memcpy(pma_flat + s * d_e, ew.pma_seeds + s * d_e, sizeof(float) * static_cast<size_t>(d_e));
+            }
+            detail::GemmRow4x2BatchAdd(ew.W_pma_o, &ctx_p[0][0], MAX_D_E, NULL, pma_flat, d_e, d_e, d_e, n_seeds);
+
+            float e_pre[MAX_D_E];
+            detail::GemvRow4(ew.W_pma_proj, pma_flat, NULL, e_pre, d_e, n_seeds * d_e, false);
+            detail::ApplyRMSNormDyn(e_pre, ew.g_ectx, out.e_ctx, d_e);
+            for (int j = d_e; j < MAX_D_E; ++j) out.e_ctx[j] = 0.0f;
+        }
+
+        // Precompute W_ent_trunk @ e_ctx once per turn (exact 0.0 ULP skip when zero-init)
+        if (ew.has_nz_trunk) {
+            detail::GemvRow4(ew.W_ent_trunk, out.e_ctx, NULL, out.ent_trunk_bias, D_H, d_e, false);
+            out.has_trunk_bias = true;
+        } else {
+            out.has_trunk_bias = false;
+        }
+
+        // 4B. Precompute K_ce, V_ce once per turn (skip when gamma_ce == 0.0f)
+        if (ew.has_nz_ce) {
+            detail::GemmRow4x2Batch(ew.W_cek, &E_norm[0][0], MAX_D_E, NULL, &out.K_ce[0][0], MAX_D_E, d_e, d_e, L);
+            detail::GemmRow4x2Batch(ew.W_cev, &E_norm[0][0], MAX_D_E, NULL, &out.V_ce[0][0], MAX_D_E, d_e, d_e, L);
+            out.has_ce = true;
+        } else {
+            out.has_ce = false;
+        }
+    }
+
+    // Convenience helper for standalone tests / benchmarks using primary m_entW.
+    bool EncodePrimaryEntities(const WorldEntitySnapshot& snap, EncodedEntities& out) const {
+        if (!m_hasEntityV4 || !m_entW) {
+            out.Clear();
+            return false;
+        }
+        EncodeWorldEntities(*m_entW, snap, out);
+        return true;
+    }
+
+    // Core forward pass using primary weights m_w (and m_entW when CVN4 loaded & ent != NULL).
     void ScoreCandidates(
         uint8_t hook_id,
         uint8_t civ_id,
@@ -1218,15 +2419,27 @@ public:
         const float* raw_weights,
         const float* cands, // [num_cands * D_C]
         float* out_base_scores,
-        float* out_logits
+        float* out_logits,
+        const WorldEntitySnapshot* ent = NULL
     ) const {
+        if (m_hasEntityV4 && m_entW != NULL && ent != NULL) {
+            EncodedEntities enc;
+            EncodeWorldEntities(*m_entW, *ent, enc);
+            ScoreCandidatesWithWeights(
+                *m_w, m_weightsLoaded, hook_id, civ_id, z, m, s,
+                num_cands, raw_weights, cands, out_base_scores, out_logits,
+                m_entW, &enc, m_extraW
+            );
+            return;
+        }
         ScoreCandidatesWithWeights(
             *m_w, m_weightsLoaded, hook_id, civ_id, z, m, s,
-            num_cands, raw_weights, cands, out_base_scores, out_logits
+            num_cands, raw_weights, cands, out_base_scores, out_logits,
+            NULL, NULL, m_extraW
         );
     }
 
-    // Core forward pass parameterized by explicit Weights (supports both m_w and m_oppW).
+    // Core forward pass parameterized by explicit Weights + optional v4 EncodedEntities + optional ExtraHookWeights.
     // Zero heap allocations; stack frame < 36 KB.
     void ScoreCandidatesWithWeights(
         const Weights& w,
@@ -1240,7 +2453,10 @@ public:
         const float* raw_weights,
         const float* cands, // [num_cands * D_C]
         float* out_base_scores,
-        float* out_logits
+        float* out_logits,
+        const EntityWeightsV4* entW = NULL,
+        const EncodedEntities* encEnt = NULL,
+        const ExtraHookWeights* extraW = NULL
     ) const {
         if (num_cands <= 0) return;
         if (num_cands > MAX_CANDS) num_cands = MAX_CANDS;
@@ -1259,21 +2475,31 @@ public:
             out_base_scores[i] = ClampF(out_base_scores[i] - max_base, -3.5f, 0.0f);
         }
 
-        const int h = (hook_id < NUM_HOOKS) ? static_cast<int>(hook_id) : 0;
         if (!weightsLoaded) {
             for (int i = 0; i < num_cands; ++i) {
                 out_logits[i] = out_base_scores[i];
             }
             return;
         }
-        const float beta = ClampF(w.beta[h], BETA_MIN, BETA_MAX);
+
+        const ExtraHookWeights* effExtra = extraW ? extraW
+            : ((&w == m_w) ? m_extraW : ((&w == m_oppW) ? m_oppExtraW : NULL));
+        const bool usePeaceHead = (hook_id == HOOK_PEACE_TREATY && effExtra != NULL);
+        const int h = (hook_id < NUM_HOOKS)
+            ? static_cast<int>(hook_id)
+            : ((hook_id == HOOK_PEACE_TREATY) ? static_cast<int>(HOOK_WAR_DEC_PEACE) : 0);
+        const float beta = ClampF(usePeaceHead ? effExtra->beta7 : w.beta[h], BETA_MIN, BETA_MAX);
 
         // 2. Encode-state cache (32 slots = 16 sets x 2-way hash probe, FNV-1a 64-bit + memcmp)
         //    storing h_s, s_q, s_k, plus 16-slot FiLM(z) cache storing gamma[224], shift[224].
+        //    When v4 entity trunk bias is active, mixes e_ctx[64] for collision-free bit-exactness.
         const uint8_t uCiv = static_cast<uint8_t>(ClampCiv(static_cast<int>(civ_id)));
         const bool canCacheState = (&w == m_w || &w == m_oppW);
         const float gamma_a = w.gamma_attn[0];
         const bool needAttn = (gamma_a != 0.0f);
+        const bool useEntTrunk = (entW != NULL && encEnt != NULL && encEnt->num_tokens > 0 && encEnt->has_trunk_bias);
+        const bool useCandXAttn = (entW != NULL && encEnt != NULL && encEnt->num_tokens > 0 && encEnt->has_ce && entW->has_nz_ce);
+        const int eCtxDim = useEntTrunk ? encEnt->d_e : 0;
 
         float h_s[D_H];
         float s_q[ATTN_DIM];
@@ -1294,6 +2520,9 @@ public:
             stateHash = detail::FNV1aMix64(stateHash, s, sizeof(float) * D_S);
             stateHash = detail::FNV1aMix64(stateHash, m, sizeof(float) * D_M);
             stateHash = detail::FNV1aMix64(stateHash, z, sizeof(float) * D_Z);
+            if (useEntTrunk) {
+                stateHash = detail::FNV1aMix64(stateHash, encEnt->e_ctx, sizeof(float) * static_cast<size_t>(eCtxDim));
+            }
 
 #if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
             std::lock_guard<std::mutex> lk(m_mutex);
@@ -1303,9 +2532,11 @@ public:
             for (int way = 0; way < 2; ++way) {
                 const StateCacheEntry& e = m_stateCache[setBase + way];
                 if (e.valid && e.hash == stateHash && e.wPtr == &w && e.civ_id == uCiv &&
+                    e.has_ent == useEntTrunk && e.e_ctx_dim == eCtxDim &&
                     std::memcmp(e.s, s, sizeof(float) * D_S) == 0 &&
                     std::memcmp(e.m, m, sizeof(float) * D_M) == 0 &&
-                    std::memcmp(e.z, z, sizeof(float) * D_Z) == 0) {
+                    std::memcmp(e.z, z, sizeof(float) * D_Z) == 0 &&
+                    (!useEntTrunk || std::memcmp(e.e_ctx, encEnt->e_ctx, sizeof(float) * static_cast<size_t>(eCtxDim)) == 0)) {
                     std::memcpy(h_s, e.h_s, sizeof(float) * D_H);
                     if (needAttn && e.has_sqk) {
                         std::memcpy(s_q, e.s_q, sizeof(float) * ATTN_DIM);
@@ -1338,7 +2569,8 @@ public:
             if (!filmHit) {
                 ComputeFiLM(w.W_film, w.b_film, z, filmGamma, filmShift);
             }
-            EncodeStateWithFiLM(w, uCiv, s, m, z, filmGamma, filmShift, h_s);
+            EncodeStateWithFiLM(w, uCiv, s, m, z, filmGamma, filmShift, h_s,
+                                useEntTrunk ? encEnt->ent_trunk_bias : NULL);
             if (needAttn) {
                 detail::GemvRow4(w.W_sq, h_s, NULL, s_q, ATTN_DIM, D_H, false);
                 detail::GemvRow4(w.W_sk, h_s, NULL, s_k, ATTN_DIM, D_H, false);
@@ -1364,9 +2596,14 @@ public:
                 dst.hash = stateHash;
                 dst.civ_id = uCiv;
                 dst.has_sqk = sqkReady;
+                dst.has_ent = useEntTrunk;
+                dst.e_ctx_dim = eCtxDim;
                 std::memcpy(dst.s, s, sizeof(float) * D_S);
                 std::memcpy(dst.m, m, sizeof(float) * D_M);
                 std::memcpy(dst.z, z, sizeof(float) * D_Z);
+                if (useEntTrunk) {
+                    std::memcpy(dst.e_ctx, encEnt->e_ctx, sizeof(float) * static_cast<size_t>(eCtxDim));
+                }
                 std::memcpy(dst.h_s, h_s, sizeof(float) * D_H);
                 if (sqkReady) {
                     std::memcpy(dst.s_q, s_q, sizeof(float) * ATTN_DIM);
@@ -1394,7 +2631,7 @@ public:
 
         // 3. Per-hook candidate encoder: h_c[i] = SiLU(RMSNorm(W_c[h] @ c_i + b_c[h]))
         //    Row-outer zero-pack SSE4.1 gemm_row4x2 streams W_c once from L2, then RMSNorm+SiLU in-place.
-        const HookWeights& hw = w.hooks[h];
+        const HookWeights& hw = usePeaceHead ? effExtra->hook7 : w.hooks[h];
         float h_c[MAX_CANDS][D_H];
         detail::GemmRow4x2Batch(hw.W_c, cands, D_C, hw.b_c, &h_c[0][0], D_H, D_H, D_C, num_cands);
         for (int i = 0; i < num_cands; ++i) {
@@ -1404,6 +2641,11 @@ public:
         // 4. Shared State-Conditioned Cross-Candidate Self-Attention (ReZero; exact even for K=1)
         if (needAttn) {
             ApplyStateConditionedAttention(w, s_q, s_k, h_c, num_cands, gamma_a);
+        }
+
+        // 4.5. v4 Candidate-to-Entity Cross-Attention (ReZero; skipped when gamma_ce == 0.0f or L == 0)
+        if (useCandXAttn) {
+            ApplyCandEntityCrossAttention(*entW, *encEnt, h_c, num_cands, entW->gamma_ce[0]);
         }
 
         // 5. Per-hook pairwise head via exact algebraic factorization (4-row L1 tile):
@@ -1547,7 +2789,8 @@ public:
     }
 
     // Select an action in MODE_SAMPLE or MODE_GREEDY.
-    // Primary (masked) seats use m_w and log CVT2 .cvtraj; opponent seats use m_oppW without logging.
+    // Primary (masked) seats use m_w and log CVT2 .cvtraj (+ ENT1 when CVN4 or CIV5_NN_LOG_ENTITIES=1);
+    // opponent seats use m_oppW without logging.
     int SelectAction(
         uint16_t turn,
         uint8_t player_id,
@@ -1558,7 +2801,8 @@ public:
         int num_cands,
         const float* raw_weights,
         const float* cands, // [num_cands * D_C]
-        float* out_log_prob = NULL
+        float* out_log_prob = NULL,
+        const WorldEntitySnapshot* ent = NULL
     ) {
         if (num_cands <= 1) {
             if (out_log_prob) *out_log_prob = 0.0f;
@@ -1570,13 +2814,33 @@ public:
         const Weights* wPtr = isPrimary
             ? (m_weightsLoaded ? m_w : NULL)
             : (IsOppFor(static_cast<int>(player_id)) ? m_oppW : NULL);
+        const ExtraHookWeights* extraW = isPrimary
+            ? (m_weightsLoaded ? m_extraW : NULL)
+            : (IsOppFor(static_cast<int>(player_id)) ? m_oppExtraW : NULL);
+        const EntityWeightsV4* entW = isPrimary
+            ? (m_hasEntityV4 ? m_entW : NULL)
+            : (IsOppFor(static_cast<int>(player_id)) && m_oppHasEntityV4 ? m_oppEntW : NULL);
+
+        // Per-(player_id, turn) cached entity encoding (0-copy in single-threaded DLL; mutex-safe otherwise).
+        const EncodedEntities* pEnc = NULL;
+#if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
+        EncodedEntities localEnc;
+#endif
+        if (entW != NULL && ent != NULL) {
+#if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
+            pEnc = GetOrEncodeEntitiesCopy(entW, player_id, turn, *ent, localEnc);
+#else
+            pEnc = GetOrEncodeEntitiesPtr(entW, player_id, turn, *ent);
+#endif
+        }
 
         const uint8_t uCiv = static_cast<uint8_t>(ClampCiv(static_cast<int>(civ_id)));
         // Lazily tick PlanMemoryGRU once per (player_id, turn) using this hook's exact
-        // s[0:36] & z[0:10] before scoring/logging, matching Python unroll_plan_memory
-        // bit-for-bit (skips silent no-hook turns and num_cands <= 1 forced choices).
+        // s[0:36], z[0:10], and (if CVN4) e_ctx[0:64] before scoring/logging, matching
+        // Python unroll_plan_memory bit-for-bit.
         if (wPtr != NULL) {
-            UpdatePlanMemory(turn, player_id, uCiv, z, s);
+            const float* pECtx = (pEnc != NULL && pEnc->num_tokens > 0) ? pEnc->e_ctx : NULL;
+            UpdatePlanMemory(turn, player_id, uCiv, z, s, pECtx);
         }
         float m[D_M];
         GetPlanMemory(player_id, m);
@@ -1585,7 +2849,8 @@ public:
         float logits[MAX_CANDS];
         ScoreCandidatesWithWeights(
             wPtr ? *wPtr : *m_w, wPtr != NULL,
-            hook_id, uCiv, z, m, s, num_cands, raw_weights, cands, base_scores, logits
+            hook_id, uCiv, z, m, s, num_cands, raw_weights, cands, base_scores, logits,
+            entW, pEnc, extraW
         );
 
         // Fast path: skip dead ComputeSoftmax in greedy mode with no logging or out_log_prob
@@ -1639,6 +2904,11 @@ public:
         if (out_log_prob) *out_log_prob = lp;
 
         if (needLog) {
+            if ((m_hasEntityV4 || m_logEntitiesEnv) && ent != NULL) {
+                const uint64_t sh = (pEnc != NULL) ? pEnc->snap_hash
+                    : ((ent->snap_hash != 0ULL) ? ent->snap_hash : detail::HashEntitySnapshot(*ent));
+                WriteEntitySnapshot(turn, player_id, *ent, sh);
+            }
             WriteTrajectory(turn, player_id, uCiv, hook_id, static_cast<uint8_t>(num_cands),
                             static_cast<uint8_t>(chosen), temp, lp, z, m, s, base_scores, cands);
         }
@@ -1656,30 +2926,120 @@ public:
         int num_cands,
         const float* raw_weights,
         const float* cands,
-        int chosen_idx
+        int chosen_idx,
+        const WorldEntitySnapshot* ent = NULL
     ) {
         if (num_cands <= 1 || !m_logFile || !IsPrimaryFor(static_cast<int>(player_id))) return;
         if (num_cands > MAX_CANDS) num_cands = MAX_CANDS;
         if (chosen_idx < 0 || chosen_idx >= num_cands) chosen_idx = 0;
 
+        const EntityWeightsV4* entW = m_hasEntityV4 ? m_entW : NULL;
+        const EncodedEntities* pEnc = NULL;
+#if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
+        EncodedEntities localEnc;
+#endif
+        if (entW != NULL && ent != NULL) {
+#if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
+            pEnc = GetOrEncodeEntitiesCopy(entW, player_id, turn, *ent, localEnc);
+#else
+            pEnc = GetOrEncodeEntitiesPtr(entW, player_id, turn, *ent);
+#endif
+        }
+
         const uint8_t uCiv = static_cast<uint8_t>(ClampCiv(static_cast<int>(civ_id)));
         if (m_weightsLoaded) {
-            UpdatePlanMemory(turn, player_id, uCiv, z, s);
+            const float* pECtx = (pEnc != NULL && pEnc->num_tokens > 0) ? pEnc->e_ctx : NULL;
+            UpdatePlanMemory(turn, player_id, uCiv, z, s, pECtx);
         }
         float m[D_M];
         GetPlanMemory(player_id, m);
 
         float base_scores[MAX_CANDS];
         float logits[MAX_CANDS];
-        ScoreCandidates(hook_id, uCiv, z, m, s, num_cands, raw_weights, cands, base_scores, logits);
+        ScoreCandidatesWithWeights(
+            *m_w, m_weightsLoaded, hook_id, uCiv, z, m, s,
+            num_cands, raw_weights, cands, base_scores, logits,
+            entW, pEnc, m_extraW
+        );
 
         float probs[MAX_CANDS];
         float log_probs[MAX_CANDS];
         ComputeSoftmax(logits, num_cands, m_temp, probs, log_probs);
 
+        if ((m_hasEntityV4 || m_logEntitiesEnv) && ent != NULL) {
+            const uint64_t sh = (pEnc != NULL) ? pEnc->snap_hash
+                : ((ent->snap_hash != 0ULL) ? ent->snap_hash : detail::HashEntitySnapshot(*ent));
+            WriteEntitySnapshot(turn, player_id, *ent, sh);
+        }
         WriteTrajectory(turn, player_id, uCiv, hook_id, static_cast<uint8_t>(num_cands),
                         static_cast<uint8_t>(chosen_idx), m_temp, log_probs[chosen_idx],
                         z, m, s, base_scores, cands);
+    }
+
+    // Emit a per-(player_id, turn) deduplicated ragged ENT1 record immediately before TRA2.
+    // Returns true if a new ENT1 record was written, false if deduplicated or logging disabled.
+    bool WriteEntitySnapshot(
+        uint16_t turn,
+        uint8_t player_id,
+        const WorldEntitySnapshot& ent,
+        uint64_t snapHash = 0ULL
+    ) {
+        if (!m_logFile || player_id >= NN_MAX_PLAYERS) return false;
+#if !defined(CIV5_GAMECORE_HOOKS) || defined(CIV5_NN_THREADSAFE)
+        std::lock_guard<std::mutex> lk(m_mutex);
+        if (!m_logFile) return false;
+#endif
+        const uint64_t sh = (snapHash != 0ULL) ? snapHash
+            : ((ent.snap_hash != 0ULL) ? ent.snap_hash : detail::HashEntitySnapshot(ent));
+        const int iTurn = static_cast<int>(turn);
+        if (m_lastLoggedEntTurn[player_id] == iTurn && m_lastLoggedEntHash[player_id] == sh) {
+            return false;
+        }
+        m_lastLoggedEntTurn[player_id] = iTurn;
+        m_lastLoggedEntHash[player_id] = sh;
+
+        const uint8_t nc = (ent.n_city <= ENT_K_CITY) ? ent.n_city : static_cast<uint8_t>(ENT_K_CITY);
+        const uint8_t no = (ent.n_opp  <= ENT_K_OPP)  ? ent.n_opp  : static_cast<uint8_t>(ENT_K_OPP);
+        const uint8_t nu = (ent.n_unit <= ENT_K_UNIT) ? ent.n_unit : static_cast<uint8_t>(ENT_K_UNIT);
+
+        EntTrajHeader hdr;
+        hdr.magic     = CVENT_MAGIC;
+        hdr.turn      = turn;
+        hdr.player_id = player_id;
+        hdr.n_city    = nc;
+        hdr.n_opp     = no;
+        hdr.n_unit    = nu;
+        hdr.flags     = 0u;
+        hdr.snap_seq  = m_entSnapSeq++;
+
+        static const size_t MAX_ENT_BYTES = sizeof(EntTrajHeader)
+            + sizeof(float) * (ENT_K_CITY * ENT_D_CITY + ENT_K_OPP * ENT_D_OPP + ENT_K_UNIT * ENT_D_UNIT);
+        uint8_t buf[MAX_ENT_BYTES];
+        uint8_t* p = buf;
+        std::memcpy(p, &hdr, sizeof(hdr));
+        p += sizeof(hdr);
+        if (nc > 0) {
+            const size_t bytes = sizeof(float) * static_cast<size_t>(nc) * ENT_D_CITY;
+            std::memcpy(p, ent.cities, bytes);
+            p += bytes;
+        }
+        if (no > 0) {
+            const size_t bytes = sizeof(float) * static_cast<size_t>(no) * ENT_D_OPP;
+            std::memcpy(p, ent.opps, bytes);
+            p += bytes;
+        }
+        if (nu > 0) {
+            const size_t bytes = sizeof(float) * static_cast<size_t>(nu) * ENT_D_UNIT;
+            std::memcpy(p, ent.units, bytes);
+            p += bytes;
+        }
+        const size_t totalBytes = static_cast<size_t>(p - buf);
+#if defined(__linux__) && (defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE))
+        fwrite_unlocked(buf, 1, totalBytes, m_logFile);
+#else
+        std::fwrite(buf, 1, totalBytes, m_logFile);
+#endif
+        return true;
     }
 
     // Write a single CVT2 ("TRA2") binary trajectory record (thread-safe, 256 KB buffered).
@@ -1739,6 +3099,14 @@ public:
     }
 
 private:
+    void ResetEntityLogDedupLocked() {
+        for (int i = 0; i < NN_MAX_PLAYERS; ++i) {
+            m_lastLoggedEntTurn[i] = -1;
+            m_lastLoggedEntHash[i] = 0ULL;
+        }
+        m_entSnapSeq = 0u;
+    }
+
     void ResetPlanMemoryLocked() {
         std::memset(m_plan, 0, sizeof(m_plan));
         std::memset(m_zCacheValid, 0, sizeof(m_zCacheValid));
@@ -1746,6 +3114,7 @@ private:
             m_lastPlanTurn[i] = -1;
             m_zCacheCiv[i] = -1;
         }
+        ResetEntityLogDedupLocked();
     }
 
     static float DotVec(const float* a, const float* b, int n) {
@@ -1880,6 +3249,7 @@ private:
     }
 
     // SimBa Pre-RMSNorm Residual Trunk + Final RMSNorm + 10D Personality FiLM
+    // (+ optional v4 ent_trunk_bias[D_H] = W_ent_trunk @ e_ctx added to trunk input).
     static void EncodeStateWithFiLM(
         const Weights& w,
         uint8_t uCiv,
@@ -1888,7 +3258,8 @@ private:
         const float z[D_Z],
         const float gamma[D_H],
         const float shift[D_H],
-        float h_s[D_H]
+        float h_s[D_H],
+        const float* ent_trunk_bias = NULL
     ) {
         const float* e_civ = w.civ_emb + static_cast<int>(uCiv) * D_CIV;
         float x_s[D_IN_S];
@@ -1897,9 +3268,24 @@ private:
         std::memcpy(x_s + D_S + D_M, z, sizeof(float) * D_Z);
         std::memcpy(x_s + D_S + D_M + D_Z, e_civ, sizeof(float) * D_CIV);
 
-        // Input projection: Linear(106 -> D_H)
+        // Input projection: Linear(106 -> D_H) [+ W_ent_trunk @ e_ctx]
         float x[D_H];
         detail::GemvRow4(w.W_in, x_s, w.b_in, x, D_H, D_IN_S, false);
+        if (ent_trunk_bias != NULL) {
+#if defined(CIV5_TRAIN_AVX2) && defined(__AVX2__) && defined(__FMA__) && defined(__linux__)
+            for (int j = 0; j < D_H; j += 8) {
+                _mm256_storeu_ps(x + j, _mm256_add_ps(_mm256_loadu_ps(x + j), _mm256_loadu_ps(ent_trunk_bias + j)));
+            }
+#elif defined(__SSE4_1__)
+            for (int j = 0; j < D_H; j += 4) {
+                _mm_storeu_ps(x + j, _mm_add_ps(_mm_loadu_ps(x + j), _mm_loadu_ps(ent_trunk_bias + j)));
+            }
+#else
+            for (int j = 0; j < D_H; ++j) {
+                x[j] += ent_trunk_bias[j];
+            }
+#endif
+        }
 
         // 3 SimBa Pre-RMSNorm Residual Blocks: x = x + W2(SiLU(W1(RMSNorm(x))))
         float x_norm[D_H];
@@ -2056,6 +3442,32 @@ private:
         detail::GemmRow4x2BatchScaledAdd(w.W_o, &ctx[0][0], ATTN_DIM, gamma_a, &h_c[0][0], D_H, D_H, ATTN_DIM, num_cands);
     }
 
+    // v4 Candidate-to-Entity Cross-Attention using cached K_ce, V_ce (ReZero gamma_ce).
+    // Q_ce = W_ceq @ h_c -> MultiHeadSDPA(Q_ce, K_ce, V_ce) -> h_c += gamma_ce * (W_ceo @ ctx_ce).
+    static void ApplyCandEntityCrossAttention(
+        const EntityWeightsV4& ew,
+        const EncodedEntities& enc,
+        float h_c[MAX_CANDS][D_H],
+        int num_cands,
+        float gamma_ce
+    ) {
+        const int L = enc.num_tokens;
+        const int d_e = ew.d_e;
+        if (L <= 0 || num_cands <= 0 || gamma_ce == 0.0f) return;
+
+        float Q_ce[MAX_CANDS][MAX_D_E];
+        float ctx_ce[MAX_CANDS][MAX_D_E];
+        detail::GemmRow4x2Batch(ew.W_ceq, &h_c[0][0], D_H, NULL, &Q_ce[0][0], MAX_D_E, d_e, D_H, num_cands);
+        detail::MultiHeadSDPADyn(
+            &Q_ce[0][0], MAX_D_E, num_cands,
+            &enc.K_ce[0][0], MAX_D_E,
+            &enc.V_ce[0][0], MAX_D_E, L,
+            d_e, ew.n_heads,
+            &ctx_ce[0][0], MAX_D_E
+        );
+        detail::GemmRow4x2BatchScaledAdd(ew.W_ceo, &ctx_ce[0][0], MAX_D_E, gamma_ce, &h_c[0][0], D_H, D_H, d_e, num_cands);
+    }
+
     static void ComputeSoftmax(
         const float* logits,
         int n,
@@ -2087,7 +3499,15 @@ private:
         }
     }
 
-    static bool LoadWeightsFromFile(const char* path, Weights& dst) {
+    // Dual CVN3 (64B header) / CVN4 (96B header + dynamic CivFormer) loader supporting both
+    // 7-hook (H0..H6) and Wave 13 8-hook (H0..H6 + H7_PEACE_TREATY) binary files.
+    static bool LoadWeightsFromFile(
+        const char* path,
+        Weights& dst,
+        ExtraHookWeights& dstExtra,
+        EntityWeightsV4*& dstEnt,
+        bool& dstHasV4
+    ) {
         std::FILE* fp = std::fopen(path, "rb");
         if (!fp) return false;
 
@@ -2096,9 +3516,12 @@ private:
             std::fclose(fp);
             return false;
         }
-        if (hdr.magic != CVNN_MAGIC ||
-            hdr.version != CVNN_VERSION ||
-            hdr.num_hooks != static_cast<uint32_t>(NUM_HOOKS) ||
+        const bool isV3 = (hdr.magic == CVNN_MAGIC && hdr.version == CVNN_VERSION);
+        const bool isV4 = (hdr.magic == CVNN_V4_MAGIC && (hdr.version == CVNN_V4_VERSION || hdr.version == CVNN_VERSION));
+        const bool validHooks = (hdr.num_hooks == static_cast<uint32_t>(NUM_HOOKS) ||
+                                 hdr.num_hooks == static_cast<uint32_t>(NUM_HOOKS_W13));
+        if ((!isV3 && !isV4) ||
+            !validHooks ||
             hdr.num_civs != static_cast<uint32_t>(NUM_CIVS) ||
             hdr.d_civ != static_cast<uint32_t>(D_CIV) ||
             hdr.d_z != static_cast<uint32_t>(D_Z) ||
@@ -2115,37 +3538,157 @@ private:
             return false;
         }
 
+        WeightHeaderV4Ext ext;
+        std::memset(&ext, 0, sizeof(ext));
+        size_t entFloats = 0;
+        if (isV4) {
+            if (std::fread(&ext, sizeof(ext), 1, fp) != 1) {
+                std::fclose(fp);
+                return false;
+            }
+            if (ext.ent_version != ENT_VERSION_V1 ||
+                ext.d_e == 0u || ext.d_e > static_cast<uint32_t>(MAX_D_E) || (ext.d_e % 8u) != 0u ||
+                ext.n_ent_heads == 0u || ext.n_ent_heads > static_cast<uint32_t>(MAX_ENT_HEADS) ||
+                (ext.d_e % ext.n_ent_heads) != 0u ||
+                ext.n_ent_layers > static_cast<uint32_t>(MAX_ENT_LAYERS) ||
+                ext.n_pma_seeds == 0u || ext.n_pma_seeds > static_cast<uint32_t>(MAX_PMA_SEEDS) ||
+                ext.d_ffn == 0u || ext.d_ffn > static_cast<uint32_t>(MAX_D_FFN) || (ext.d_ffn % 8u) != 0u) {
+                std::fclose(fp);
+                return false;
+            }
+            entFloats = ExpectedEntityV4Floats(
+                ext.d_e, ext.n_ent_heads, ext.n_ent_layers, ext.n_pma_seeds, ext.d_ffn, ext.ent_flags
+            );
+        }
+
         Weights* tmp = new Weights();
-        size_t nread = std::fread(tmp, sizeof(float), EXPECTED_WEIGHT_FLOATS, fp);
-        std::fclose(fp);
-        if (nread != EXPECTED_WEIGHT_FLOATS) {
+        ExtraHookWeights* tmpExtra = new ExtraHookWeights();
+        tmpExtra->Clear();
+        tmpExtra->num_hooks = static_cast<int>(hdr.num_hooks);
+
+        bool readOk = false;
+        if (hdr.num_hooks == static_cast<uint32_t>(NUM_HOOKS)) {
+            readOk = (std::fread(tmp, sizeof(float), EXPECTED_WEIGHT_FLOATS, fp) == EXPECTED_WEIGHT_FLOATS);
+            if (readOk) {
+                tmpExtra->beta7 = tmp->beta[HOOK_WAR_DEC_PEACE];
+                tmpExtra->hook7 = tmp->hooks[HOOK_WAR_DEC_PEACE];
+            }
+        } else {
+            // 8-hook layout: beta[0..6], beta[7], civ_emb..gamma_attn, hooks[0..6], hooks[7]
+            const size_t bodyFloats = (offsetof(Weights, hooks) - offsetof(Weights, civ_emb)) / sizeof(float);
+            const size_t hookFloats = sizeof(HookWeights) / sizeof(float);
+            readOk =
+                (std::fread(tmp->beta, sizeof(float), static_cast<size_t>(NUM_HOOKS), fp) == static_cast<size_t>(NUM_HOOKS)) &&
+                (std::fread(&tmpExtra->beta7, sizeof(float), 1u, fp) == 1u) &&
+                (std::fread(tmp->civ_emb, sizeof(float), bodyFloats, fp) == bodyFloats) &&
+                (std::fread(tmp->hooks, sizeof(float), static_cast<size_t>(NUM_HOOKS) * hookFloats, fp) == static_cast<size_t>(NUM_HOOKS) * hookFloats) &&
+                (std::fread(&tmpExtra->hook7, sizeof(float), hookFloats, fp) == hookFloats);
+        }
+        if (!readOk) {
+            std::fclose(fp);
+            delete tmpExtra;
             delete tmp;
             return false;
         }
         const float* fp_arr = reinterpret_cast<const float*>(tmp);
         for (size_t i = 0; i < EXPECTED_WEIGHT_FLOATS; ++i) {
             if (!std::isfinite(fp_arr[i])) {
+                std::fclose(fp);
+                delete tmpExtra;
                 delete tmp;
                 return false;
             }
         }
+        if (!std::isfinite(tmpExtra->beta7)) {
+            std::fclose(fp);
+            delete tmpExtra;
+            delete tmp;
+            return false;
+        }
+        const float* h7_arr = reinterpret_cast<const float*>(&tmpExtra->hook7);
+        const size_t h7_floats = sizeof(HookWeights) / sizeof(float);
+        for (size_t i = 0; i < h7_floats; ++i) {
+            if (!std::isfinite(h7_arr[i])) {
+                std::fclose(fp);
+                delete tmpExtra;
+                delete tmp;
+                return false;
+            }
+        }
+
+        EntityWeightsV4* nextEnt = NULL;
+        if (isV4) {
+            nextEnt = new EntityWeightsV4();
+            nextEnt->d_e         = static_cast<int>(ext.d_e);
+            nextEnt->n_heads     = static_cast<int>(ext.n_ent_heads);
+            nextEnt->d_head      = static_cast<int>(ext.d_e / ext.n_ent_heads);
+            nextEnt->n_layers    = static_cast<int>(ext.n_ent_layers);
+            nextEnt->n_pma_seeds = static_cast<int>(ext.n_pma_seeds);
+            nextEnt->d_ffn       = static_cast<int>(ext.d_ffn);
+            nextEnt->ent_flags   = ext.ent_flags;
+            nextEnt->num_floats  = entFloats;
+            nextEnt->data        = new float[entFloats];
+
+            const size_t nreadEnt = std::fread(nextEnt->data, sizeof(float), entFloats, fp);
+            if (nreadEnt != entFloats) {
+                std::fclose(fp);
+                delete nextEnt;
+                delete tmpExtra;
+                delete tmp;
+                return false;
+            }
+            for (size_t i = 0; i < entFloats; ++i) {
+                if (!std::isfinite(nextEnt->data[i])) {
+                    std::fclose(fp);
+                    delete nextEnt;
+                    delete tmpExtra;
+                    delete tmp;
+                    return false;
+                }
+            }
+            if (!nextEnt->BindPointers()) {
+                std::fclose(fp);
+                delete nextEnt;
+                delete tmpExtra;
+                delete tmp;
+                return false;
+            }
+        }
+
+        std::fclose(fp);
         std::memcpy(&dst, tmp, sizeof(Weights));
+        std::memcpy(&dstExtra, tmpExtra, sizeof(ExtraHookWeights));
+        delete tmpExtra;
         delete tmp;
+        delete dstEnt;
+        dstEnt = nextEnt;
+        dstHasV4 = isV4;
         return true;
     }
 
     bool LoadWeightsLocked(const char* path) {
-        const bool ok = LoadWeightsFromFile(path, *m_w);
+        const bool ok = LoadWeightsFromFile(path, *m_w, *m_extraW, m_entW, m_hasEntityV4);
         InvalidateStateCacheLocked();
         return ok;
     }
 
     bool LoadOppWeightsLocked(const char* path) {
         Weights* nextOpp = new Weights();
-        if (!LoadWeightsFromFile(path, *nextOpp)) {
+        ExtraHookWeights* nextOppExtra = new ExtraHookWeights();
+        nextOppExtra->Clear();
+        EntityWeightsV4* nextOppEnt = NULL;
+        bool nextOppHasV4 = false;
+        if (!LoadWeightsFromFile(path, *nextOpp, *nextOppExtra, nextOppEnt, nextOppHasV4)) {
+            delete nextOppEnt;
+            delete nextOppExtra;
             delete nextOpp;
             return false;
         }
+        delete m_oppEntW;
+        m_oppEntW = nextOppEnt;
+        m_oppHasEntityV4 = nextOppHasV4;
+        delete m_oppExtraW;
+        m_oppExtraW = nextOppExtra;
         delete m_oppW;
         m_oppW = nextOpp;
         InvalidateStateCacheLocked();
@@ -2210,9 +3753,12 @@ private:
         uint8_t civ_id;
         bool valid;
         bool has_sqk;
+        bool has_ent;
+        int  e_ctx_dim;
         float s[D_S];
         float m[D_M];
         float z[D_Z];
+        float e_ctx[MAX_D_E];
         float h_s[D_H];
         float s_q[ATTN_DIM];
         float s_k[ATTN_DIM];
@@ -2225,11 +3771,76 @@ private:
         float gamma[D_H];
         float shift[D_H];
     };
+    struct EntityCacheEntry {
+        bool valid;
+        uint32_t cache_gen;
+        const EntityWeightsV4* ent_w;
+        int turn;
+        uint64_t snap_hash;
+        WorldEntitySnapshot last_snap;
+        EncodedEntities encoded;
+    };
+
+    const EncodedEntities* GetOrEncodeEntitiesPtr(
+        const EntityWeightsV4* entW,
+        uint8_t player_id,
+        uint16_t turn,
+        const WorldEntitySnapshot& snap
+    ) const {
+        if (!entW || !m_entityCache || player_id >= NN_MAX_PLAYERS) return NULL;
+        const uint64_t sh = (snap.snap_hash != 0ULL) ? snap.snap_hash : detail::HashEntitySnapshot(snap);
+        const int iTurn = static_cast<int>(turn);
+        EntityCacheEntry& ce = m_entityCache[player_id];
+        if (ce.valid && ce.cache_gen == m_cacheGen && ce.ent_w == entW &&
+            ce.turn == iTurn && ce.snap_hash == sh &&
+            detail::EntitySnapshotsEqual(ce.last_snap, snap)) {
+            return &ce.encoded;
+        }
+        ce.valid = false;
+        ce.cache_gen = m_cacheGen;
+        ce.ent_w = entW;
+        ce.turn = iTurn;
+        ce.snap_hash = sh;
+        ce.last_snap.n_city = snap.n_city;
+        ce.last_snap.n_opp  = snap.n_opp;
+        ce.last_snap.n_unit = snap.n_unit;
+        ce.last_snap.snap_hash = sh;
+        const int nc = (snap.n_city <= ENT_K_CITY) ? static_cast<int>(snap.n_city) : ENT_K_CITY;
+        const int no = (snap.n_opp  <= ENT_K_OPP)  ? static_cast<int>(snap.n_opp)  : ENT_K_OPP;
+        const int nu = (snap.n_unit <= ENT_K_UNIT) ? static_cast<int>(snap.n_unit) : ENT_K_UNIT;
+        if (nc > 0) std::memcpy(ce.last_snap.cities, snap.cities, sizeof(float) * static_cast<size_t>(nc * ENT_D_CITY));
+        if (no > 0) std::memcpy(ce.last_snap.opps,   snap.opps,   sizeof(float) * static_cast<size_t>(no * ENT_D_OPP));
+        if (nu > 0) std::memcpy(ce.last_snap.units,  snap.units,  sizeof(float) * static_cast<size_t>(nu * ENT_D_UNIT));
+        EncodeWorldEntities(*entW, snap, ce.encoded);
+        ce.encoded.snap_hash = sh;
+        ce.valid = true;
+        return &ce.encoded;
+    }
+
+    const EncodedEntities* GetOrEncodeEntitiesCopy(
+        const EntityWeightsV4* entW,
+        uint8_t player_id,
+        uint16_t turn,
+        const WorldEntitySnapshot& snap,
+        EncodedEntities& outCopy
+    ) const {
+        if (!entW) return NULL;
+        std::lock_guard<std::mutex> lk(m_mutex);
+        const EncodedEntities* ptr = GetOrEncodeEntitiesPtr(entW, player_id, turn, snap);
+        if (!ptr) {
+            EncodeWorldEntities(*entW, snap, outCopy);
+            return &outCopy;
+        }
+        outCopy = *ptr;
+        return &outCopy;
+    }
 
     void InvalidateStateCacheLocked() {
         for (int i = 0; i < STATE_CACHE_SIZE; ++i) {
             m_stateCache[i].valid = false;
             m_stateCache[i].has_sqk = false;
+            m_stateCache[i].has_ent = false;
+            m_stateCache[i].e_ctx_dim = 0;
             m_stateCache[i].wPtr = NULL;
             m_stateCache[i].hash = 0;
             m_stateCache[i].civ_id = 0;
@@ -2241,19 +3852,36 @@ private:
             m_filmCache[i].hash = 0;
         }
         m_filmCacheNext = 0;
+        if (m_entityCache) {
+            for (int i = 0; i < NN_MAX_PLAYERS; ++i) {
+                m_entityCache[i].valid = false;
+                m_entityCache[i].ent_w = NULL;
+                m_entityCache[i].turn = -1;
+                m_entityCache[i].snap_hash = 0ULL;
+            }
+        }
         ++m_cacheGen;
     }
 
     Weights* m_w;
     Weights* m_oppW;
+    ExtraHookWeights* m_extraW;
+    ExtraHookWeights* m_oppExtraW;
+    EntityWeightsV4* m_entW;
+    EntityWeightsV4* m_oppEntW;
+    mutable EntityCacheEntry* m_entityCache;
     Mode m_mode;
     float m_temp;
     long long m_mask;
     bool m_weightsLoaded;
+    bool m_hasEntityV4;
+    bool m_oppHasEntityV4;
+    bool m_logEntitiesEnv;
     std::FILE* m_logFile;
     uint64_t m_seedBase;
     std::atomic<uint64_t> m_counter;
     uint32_t m_cacheGen;
+    uint32_t m_entSnapSeq;
     bool m_hasZOverride[NN_MAX_PLAYERS];
     float m_zOverride[NN_MAX_PLAYERS][D_Z];
     bool m_zCacheValid[NN_MAX_PLAYERS];
@@ -2261,6 +3889,8 @@ private:
     float m_zCache[NN_MAX_PLAYERS][D_Z];
     float m_plan[NN_MAX_PLAYERS][D_M];
     int m_lastPlanTurn[NN_MAX_PLAYERS];
+    int m_lastLoggedEntTurn[NN_MAX_PLAYERS];
+    uint64_t m_lastLoggedEntHash[NN_MAX_PLAYERS];
     mutable StateCacheEntry m_stateCache[STATE_CACHE_SIZE];
     mutable uint8_t m_stateCacheVictim[STATE_CACHE_SETS];
     mutable FilmCacheEntry m_filmCache[FILM_CACHE_SIZE];
@@ -2843,6 +4473,656 @@ inline float EntryFlavor(const EntryT* pEntry, const char* name) {
     int fid = SafeFlavorId(name);
     if (fid == NO_FLAVOR) return 0.0f;
     return static_cast<float>(pEntry->GetFlavorValue(fid));
+}
+
+namespace detail {
+
+template <typename PlayerT>
+inline auto SafeGetCityDangerImpl(PlayerT* pPlayer, const CvCity* pCity, int)
+    -> decltype(pPlayer->GetCachedCityDanger(pCity)) {
+    return pPlayer->GetCachedCityDanger(pCity);
+}
+
+template <typename PlayerT>
+inline int SafeGetCityDangerImpl(PlayerT* pPlayer, const CvCity* pCity, long) {
+    return pPlayer ? pPlayer->GetPlotDanger(pCity) : 0;
+}
+
+inline int SafeGetCityDanger(CvPlayer* pPlayer, const CvCity* pCity) {
+    if (!pPlayer || !pCity) return 0;
+    return SafeGetCityDangerImpl(pPlayer, pCity, 0);
+}
+
+inline int WrappedCoordDelta(int x, int ref, int span, bool wrap) {
+    int d = x - ref;
+    if (wrap && span > 0) {
+        const int half = span / 2;
+        if (d > half) d -= span;
+        else if (d < -half) d += span;
+    }
+    return d;
+}
+
+} // namespace detail
+
+// Strict Human-FoW World-Entity Snapshot Extractor (Cities <=12x16, Met Opponents <=5x16, Visible Units <=16x12).
+// Zero heap allocations; 100% FoW-legal (zero unmet civ reads, zero fogged HP/defense/walls/yields,
+// zero invisible/fogged unit reads, zero opponent internal approach reads).
+// Relative map coords ((dx)/40, (dy)/24) are encoded in city[14..15] and unit[10..11] for CivFormer spatial bias.
+inline void ExtractWorldEntities(CvPlayer* pPlayer, WorldEntitySnapshot& out) {
+    out.Clear();
+    if (!pPlayer || !pPlayer->isMajorCiv()) return;
+
+    const PlayerTypes myId = pPlayer->GetID();
+    const TeamTypes eMyTeam = pPlayer->getTeam();
+    const CvTeam& kMyTeam = GET_TEAM(eMyTeam);
+    const CvDiplomacyAI* pMyDiplo = pPlayer->GetDiplomacyAI();
+    const int myEra = static_cast<int>(pPlayer->GetCurrentEra());
+    const float myMil = static_cast<float>(std::max(0, pPlayer->GetMilitaryMight()));
+    const float myScore = static_cast<float>(std::max(0, pPlayer->GetScore()));
+    const int myTechs = kMyTeam.GetTeamTechs() ? kMyTeam.GetTeamTechs()->GetNumTechsKnown() : 0;
+    const int totalTechs = std::max(1, GC.getNumTechInfos());
+    const int foodPerPop = GD_INT_GET(FOOD_CONSUMPTION_PER_POPULATION);
+    const int mapW = GC.getMap().getGridWidth();
+    const int mapH = GC.getMap().getGridHeight();
+    const bool wrapX = GC.getMap().isWrapX();
+    const bool wrapY = GC.getMap().isWrapY();
+
+    // Cache spaceship project IDs once per database load
+    static int s_cachedNumProjects = -1;
+    static int s_ssProjectIds[16];
+    static int s_numSsProjects = 0;
+    const int numProjects = GC.getNumProjectInfos();
+    if (s_cachedNumProjects != numProjects) {
+        s_numSsProjects = 0;
+        for (int pr = 0; pr < numProjects; ++pr) {
+            CvProjectEntry* pkProj = GC.getProjectInfo((ProjectTypes)pr);
+            if (pkProj && pkProj->IsSpaceship() && s_numSsProjects < 16) {
+                s_ssProjectIds[s_numSsProjects++] = pr;
+            }
+        }
+        s_cachedNumProjects = numProjects;
+    }
+
+    // Collect own city coordinates + reference capital origin (capX, capY)
+    static const int MAX_TRACK_OWN_CITIES = 32;
+    int ownCityX[MAX_TRACK_OWN_CITIES];
+    int ownCityY[MAX_TRACK_OWN_CITIES];
+    int nOwnCityCoords = 0;
+    int capX = 0, capY = 0;
+    bool hasOrigin = false;
+    if (CvCity* pCap = pPlayer->getCapitalCity()) {
+        capX = pCap->getX();
+        capY = pCap->getY();
+        hasOrigin = true;
+    }
+    {
+        int cityLoop = 0;
+        for (CvCity* c = pPlayer->firstCity(&cityLoop); c != NULL; c = pPlayer->nextCity(&cityLoop)) {
+            if (!hasOrigin) {
+                capX = c->getX();
+                capY = c->getY();
+                hasOrigin = true;
+            }
+            if (nOwnCityCoords < MAX_TRACK_OWN_CITIES) {
+                ownCityX[nOwnCityCoords] = c->getX();
+                ownCityY[nOwnCityCoords] = c->getY();
+                ++nOwnCityCoords;
+            }
+        }
+    }
+
+    // Collect own combat unit coords (for foreign city threat_near & fallback Turn-0 origin)
+    static const int MAX_TRACK_OWN_COMBAT = 64;
+    int ownCombatX[MAX_TRACK_OWN_COMBAT];
+    int ownCombatY[MAX_TRACK_OWN_COMBAT];
+    int nOwnCombat = 0;
+    {
+        int uLoop = 0;
+        for (CvUnit* u = pPlayer->firstUnit(&uLoop); u != NULL; u = pPlayer->nextUnit(&uLoop)) {
+            if (!hasOrigin && u->plot() != NULL) {
+                capX = u->getX();
+                capY = u->getY();
+                hasOrigin = true;
+            }
+            if (u->IsCombatUnit() && u->plot() != NULL && nOwnCombat < MAX_TRACK_OWN_COMBAT) {
+                ownCombatX[nOwnCombat] = u->getX();
+                ownCombatY[nOwnCombat] = u->getY();
+                ++nOwnCombat;
+            }
+        }
+    }
+
+    auto minDistToOwnCities = [&](int x, int y) -> int {
+        if (nOwnCityCoords == 0) return 45;
+        int best = 999;
+        for (int i = 0; i < nOwnCityCoords; ++i) {
+            const int d = plotDistance(x, y, ownCityX[i], ownCityY[i]);
+            if (d < best) best = d;
+        }
+        return best;
+    };
+
+    // ---- 1. Visible Cities (K_city <= 12, D_CITY = 16) ----
+    struct CityCand {
+        CvCity* pCity;
+        PlayerTypes ownerId;
+        bool isOwn;
+        bool isWar;
+        bool isCS;
+        bool hasQuest;
+        bool isCSAlly;
+        bool isCap;
+        float sortPrimary;
+        int sortSecondary;
+        int id;
+    };
+    CityCand ownCands[MAX_TRACK_OWN_CITIES];
+    int nOwnCands = 0;
+    {
+        int cityLoop = 0;
+        for (CvCity* c = pPlayer->firstCity(&cityLoop); c != NULL && nOwnCands < MAX_TRACK_OWN_CITIES; c = pPlayer->nextCity(&cityLoop)) {
+            const int maxHP = std::max(1, c->GetMaxHitPoints());
+            const int danger = detail::SafeGetCityDanger(pPlayer, c);
+            const float urg = (c->isUnderSiege() ? 10.0f : 0.0f) + static_cast<float>(danger) / static_cast<float>(maxHP);
+            CityCand& cc = ownCands[nOwnCands++];
+            cc.pCity = c;
+            cc.ownerId = myId;
+            cc.isOwn = true;
+            cc.isWar = false;
+            cc.isCS = false;
+            cc.hasQuest = false;
+            cc.isCSAlly = false;
+            cc.isCap = c->isCapital();
+            cc.sortPrimary = urg;
+            cc.sortSecondary = c->getPopulation();
+            cc.id = c->GetID();
+        }
+        std::sort(ownCands, ownCands + nOwnCands, [](const CityCand& a, const CityCand& b) {
+            if (a.isCap != b.isCap) return a.isCap > b.isCap;
+            if (a.sortPrimary != b.sortPrimary) return a.sortPrimary > b.sortPrimary;
+            if (a.sortSecondary != b.sortSecondary) return a.sortSecondary > b.sortSecondary;
+            return a.id < b.id;
+        });
+    }
+
+    static const int MAX_TRACK_FOREIGN_CITIES = 96;
+    CityCand warCands[MAX_TRACK_FOREIGN_CITIES];
+    int nWarCands = 0;
+    CityCand otherCands[MAX_TRACK_FOREIGN_CITIES];
+    int nOtherCands = 0;
+
+    // Also track per-opponent min revealed city distance & original capitals held
+    int oppMinRevDist[MAX_MAJOR_CIVS];
+    bool oppHasRevCity[MAX_MAJOR_CIVS];
+    int oppOrigCaps[MAX_MAJOR_CIVS];
+    int oppMetCSAllies[MAX_MAJOR_CIVS];
+    for (int i = 0; i < MAX_MAJOR_CIVS; ++i) {
+        oppMinRevDist[i] = 999;
+        oppHasRevCity[i] = false;
+        oppOrigCaps[i] = 0;
+        oppMetCSAllies[i] = 0;
+    }
+
+    int aliveMajors = 0;
+    int totalOrigMajors = 0;
+    for (int iP = 0; iP < MAX_MAJOR_CIVS; ++iP) {
+        CvPlayer& kP = GET_PLAYER((PlayerTypes)iP);
+        if (kP.isEverAlive()) ++totalOrigMajors;
+        if (kP.isAlive()) ++aliveMajors;
+    }
+
+    for (int iP = 0; iP < MAX_CIV_PLAYERS; ++iP) {
+        const PlayerTypes eOther = (PlayerTypes)iP;
+        if (eOther == myId) continue;
+        CvPlayer& kOther = GET_PLAYER(eOther);
+        if (!kOther.isAlive()) continue;
+        const bool bMet = kMyTeam.isHasMet(kOther.getTeam());
+        if (!bMet) continue;
+        const bool bWar = kMyTeam.isAtWar(kOther.getTeam());
+        const bool bCS = kOther.isMinorCiv();
+
+        if (bCS && kOther.GetMinorCivAI()) {
+            const PlayerTypes eAlly = kOther.GetMinorCivAI()->GetAlly();
+            if (eAlly >= 0 && eAlly < MAX_MAJOR_CIVS) {
+                ++oppMetCSAllies[(int)eAlly];
+            }
+        }
+
+        const bool bCSQuest = (bCS && kOther.GetMinorCivAI() && kOther.GetMinorCivAI()->GetNumActiveQuestsForPlayer(myId) > 0);
+        const bool bCSAlly  = (bCS && kOther.GetMinorCivAI() && kOther.GetMinorCivAI()->IsAllies(myId));
+
+        int cityLoop = 0;
+        for (CvCity* c = kOther.firstCity(&cityLoop); c != NULL; c = kOther.nextCity(&cityLoop)) {
+            if (!bCS && iP < MAX_MAJOR_CIVS && c->IsOriginalMajorCapital()) {
+                ++oppOrigCaps[iP];
+            }
+            if (!c->plot() || !c->plot()->isRevealed(eMyTeam, false)) continue;
+            const int dOwn = minDistToOwnCities(c->getX(), c->getY());
+            if (!bCS && iP < MAX_MAJOR_CIVS) {
+                oppHasRevCity[iP] = true;
+                if (dOwn < oppMinRevDist[iP]) oppMinRevDist[iP] = dOwn;
+            }
+            CityCand cc;
+            cc.pCity = c;
+            cc.ownerId = eOther;
+            cc.isOwn = false;
+            cc.isWar = bWar;
+            cc.isCS = bCS;
+            cc.hasQuest = bCSQuest;
+            cc.isCSAlly = bCSAlly;
+            cc.isCap = (c->isCapital() || c->IsOriginalMajorCapital());
+            cc.sortPrimary = static_cast<float>(dOwn);
+            cc.sortSecondary = c->IsOriginalMajorCapital() ? 1 : 0;
+            cc.id = c->GetID();
+            if (bWar) {
+                if (nWarCands < MAX_TRACK_FOREIGN_CITIES) warCands[nWarCands++] = cc;
+            } else {
+                if (nOtherCands < MAX_TRACK_FOREIGN_CITIES) otherCands[nOtherCands++] = cc;
+            }
+        }
+    }
+
+    std::sort(warCands, warCands + nWarCands, [](const CityCand& a, const CityCand& b) {
+        if (a.sortPrimary != b.sortPrimary) return a.sortPrimary < b.sortPrimary;
+        if (a.sortSecondary != b.sortSecondary) return a.sortSecondary > b.sortSecondary;
+        return a.id < b.id;
+    });
+    std::sort(otherCands, otherCands + nOtherCands, [](const CityCand& a, const CityCand& b) {
+        const int pa = (a.isCS && a.hasQuest) ? 2 : (a.isCSAlly ? 1 : 0);
+        const int pb = (b.isCS && b.hasQuest) ? 2 : (b.isCSAlly ? 1 : 0);
+        if (pa != pb) return pa > pb;
+        if (a.sortPrimary != b.sortPrimary) return a.sortPrimary < b.sortPrimary;
+        return a.id < b.id;
+    });
+
+    // Assemble up to 12 selected cities: up to 8 own, up to 4 war, then other, then backfill remaining war
+    CityCand selCities[ENT_K_CITY];
+    int nSelCities = 0;
+    const int nTakeOwn = std::min(nOwnCands, 8);
+    for (int i = 0; i < nTakeOwn && nSelCities < ENT_K_CITY; ++i) selCities[nSelCities++] = ownCands[i];
+    const int nTakeWar1 = std::min(nWarCands, std::min(4, ENT_K_CITY - nSelCities));
+    for (int i = 0; i < nTakeWar1 && nSelCities < ENT_K_CITY; ++i) selCities[nSelCities++] = warCands[i];
+    for (int i = 0; i < nOtherCands && nSelCities < ENT_K_CITY; ++i) selCities[nSelCities++] = otherCands[i];
+    for (int i = nTakeWar1; i < nWarCands && nSelCities < ENT_K_CITY; ++i) selCities[nSelCities++] = warCands[i];
+
+    out.n_city = static_cast<uint8_t>(nSelCities);
+    for (int i = 0; i < nSelCities; ++i) {
+        const CityCand& cc = selCities[i];
+        CvCity* c = cc.pCity;
+        float* f = out.cities + i * ENT_D_CITY;
+        const int pop = std::max(0, c->getPopulation());
+        const int maxHP = std::max(1, c->GetMaxHitPoints());
+        const bool bVis = cc.isOwn || (c->plot() != NULL && c->plot()->isVisible(eMyTeam));
+
+        f[0] = cc.isOwn ? 1.0f : 0.0f;
+        f[1] = cc.isCS ? 1.0f : 0.0f;
+        if (cc.isOwn) {
+            f[2] = 0.0f;
+        } else if (cc.isCS) {
+            CvPlayer& kCS = GET_PLAYER(cc.ownerId);
+            if (cc.isWar) f[2] = -1.0f;
+            else if (kCS.GetMinorCivAI() && kCS.GetMinorCivAI()->IsAllies(myId)) f[2] = 1.0f;
+            else if (kCS.GetMinorCivAI() && kCS.GetMinorCivAI()->IsFriends(myId)) f[2] = 0.5f;
+            else f[2] = -0.5f;
+        } else {
+            if (cc.isWar) f[2] = -1.0f;
+            else if (pMyDiplo && (pMyDiplo->IsDoFAccepted(cc.ownerId) || pMyDiplo->IsHasDefensivePact(cc.ownerId))) f[2] = 1.0f;
+            else f[2] = 0.0f;
+        }
+        f[3] = bVis ? 1.0f : 0.0f;
+        f[4] = cc.isCap ? 1.0f : 0.0f;
+        f[5] = c->isCoastal() ? 1.0f : 0.0f;
+        f[6] = ClampF(std::log1p(static_cast<float>(pop)) / 4.0f, 0.0f, 2.0f);
+        f[7] = bVis ? ClampF(1.0f - static_cast<float>(c->getDamage()) / static_cast<float>(maxHP), 0.0f, 1.0f) : 1.0f;
+        f[8] = bVis ? ClampF(static_cast<float>(c->getStrengthValue()) / 5000.0f, 0.0f, 2.0f) : 0.0f;
+
+        if (cc.isOwn) {
+            const int danger = detail::SafeGetCityDanger(pPlayer, c);
+            f[9]  = ClampF(static_cast<float>(danger) / static_cast<float>(maxHP) + (c->isUnderSiege() ? 0.5f : 0.0f), 0.0f, 2.0f);
+            const float foodPT = static_cast<float>(c->getYieldRateTimes100(YIELD_FOOD)) * 0.01f;
+            const float prodPT = static_cast<float>(c->getYieldRateTimes100(YIELD_PRODUCTION)) * 0.01f;
+            f[10] = ClampF((foodPT - static_cast<float>(pop * foodPerPop)) / 10.0f, -2.0f, 2.0f);
+            f[11] = ClampF(std::log1p(std::max(0.0f, prodPT)) / 4.0f, 0.0f, 2.0f);
+            f[12] = ClampF(std::log1p(static_cast<float>(std::max(0, c->getProductionTurnsLeft()))) / 4.0f, 0.0f, 2.0f);
+        } else {
+            int nearOwn = 0;
+            if (bVis) {
+                for (int u = 0; u < nOwnCombat; ++u) {
+                    if (plotDistance(c->getX(), c->getY(), ownCombatX[u], ownCombatY[u]) <= 3) ++nearOwn;
+                }
+            }
+            f[9]  = bVis ? ClampF(static_cast<float>(nearOwn) / 4.0f, 0.0f, 2.0f) : 0.0f;
+            f[10] = 0.0f;
+            f[11] = 0.0f;
+            f[12] = (cc.isCS && cc.hasQuest) ? 1.0f : 0.0f;
+        }
+        const bool hasWall = (c->GetCityBuildings() != NULL && c->GetCityBuildings()->GetBuildingDefense() > 0);
+        f[13] = (bVis && hasWall) ? 1.0f : 0.0f;
+
+        // Relative map coordinates for CivFormer spatial distance attention bias
+        const int dx = detail::WrappedCoordDelta(c->getX(), capX, mapW, wrapX);
+        const int dy = detail::WrappedCoordDelta(c->getY(), capY, mapH, wrapY);
+        f[14] = ClampF(static_cast<float>(dx) / 40.0f, -2.0f, 2.0f);
+        f[15] = ClampF(static_cast<float>(dy) / 24.0f, -2.0f, 2.0f);
+    }
+
+    // ---- 2. Met Opponents (K_opp <= 5, D_OPP = 16) ----
+    // Pre-count strictly visible combat units of each met major within 6 hexes of own cities
+    int oppBorderTroops[MAX_MAJOR_CIVS];
+    std::memset(oppBorderTroops, 0, sizeof(oppBorderTroops));
+    for (int iP = 0; iP < MAX_MAJOR_CIVS; ++iP) {
+        const PlayerTypes eOther = (PlayerTypes)iP;
+        if (eOther == myId) continue;
+        CvPlayer& kOther = GET_PLAYER(eOther);
+        if (!kOther.isAlive() || !kMyTeam.isHasMet(kOther.getTeam())) continue;
+        int uLoop = 0;
+        for (CvUnit* u = kOther.firstUnit(&uLoop); u != NULL; u = kOther.nextUnit(&uLoop)) {
+            if (!u->IsCombatUnit() || !u->plot()) continue;
+            if (!u->plot()->isVisible(eMyTeam) || u->isInvisible(eMyTeam, false)) continue;
+            if (minDistToOwnCities(u->getX(), u->getY()) <= 6) {
+                ++oppBorderTroops[iP];
+            }
+        }
+    }
+
+    struct OppCand {
+        PlayerTypes id;
+        int sortKey;
+    };
+    OppCand oppCands[MAX_MAJOR_CIVS];
+    int nOppCands = 0;
+    for (int iP = 0; iP < MAX_MAJOR_CIVS; ++iP) {
+        const PlayerTypes eOther = (PlayerTypes)iP;
+        if (eOther == myId) continue;
+        CvPlayer& kOther = GET_PLAYER(eOther);
+        if (!kOther.isAlive() || !kMyTeam.isHasMet(kOther.getTeam())) continue;
+        const bool bWar = kMyTeam.isAtWar(kOther.getTeam());
+        const int prox = static_cast<int>(pPlayer->GetProximityToPlayer(eOther));
+        oppCands[nOppCands].id = eOther;
+        oppCands[nOppCands].sortKey = (bWar ? 1000000 : 0) + prox * 10000 + std::max(0, kOther.GetScore());
+        ++nOppCands;
+    }
+    std::sort(oppCands, oppCands + nOppCands, [](const OppCand& a, const OppCand& b) {
+        if (a.sortKey != b.sortKey) return a.sortKey > b.sortKey;
+        return static_cast<int>(a.id) < static_cast<int>(b.id);
+    });
+
+    CvLeague* pActiveLeague = (GC.getGame().GetGameLeagues() && GC.getGame().GetGameLeagues()->GetNumActiveLeagues() > 0)
+        ? GC.getGame().GetGameLeagues()->GetActiveLeague()
+        : NULL;
+    const int votesForWL = std::max(1, GC.getGame().GetVotesNeededForDiploVictory());
+
+    const int nSelOpps = std::min(nOppCands, ENT_K_OPP);
+    out.n_opp = static_cast<uint8_t>(nSelOpps);
+    for (int i = 0; i < nSelOpps; ++i) {
+        const PlayerTypes eOther = oppCands[i].id;
+        const int iOther = static_cast<int>(eOther);
+        CvPlayer& kOther = GET_PLAYER(eOther);
+        const TeamTypes eOtherTeam = kOther.getTeam();
+        const CvTeam& kOtherTeam = GET_TEAM(eOtherTeam);
+        float* f = out.opps + i * ENT_D_OPP;
+
+        const float oMil = static_cast<float>(std::max(0, kOther.GetMilitaryMight()));
+        const float oScore = static_cast<float>(std::max(0, kOther.GetScore()));
+        const int oTechs = kOtherTeam.GetTeamTechs() ? kOtherTeam.GetTeamTechs()->GetNumTechsKnown() : 0;
+        const int prox = static_cast<int>(pPlayer->GetProximityToPlayer(eOther));
+        const bool bWar = kMyTeam.isAtWar(eOtherTeam);
+
+        f[0] = ClampF(std::log((oMil + 1.0f) / (myMil + 1.0f)), -4.0f, 4.0f) / 2.0f;
+        f[1] = ClampF(static_cast<float>(oTechs - myTechs) / 15.0f, -2.0f, 2.0f);
+        f[2] = ClampF(std::log((oScore + 1.0f) / (myScore + 1.0f)), -3.0f, 3.0f) / 1.5f;
+        f[3] = ClampF(std::log1p(static_cast<float>(std::max(0, kOther.getNumCities()))) / 3.0f, 0.0f, 2.0f);
+        f[4] = oppHasRevCity[iOther]
+            ? ClampF(static_cast<float>(oppMinRevDist[iOther]) / 30.0f, 0.0f, 2.0f)
+            : ClampF(1.5f - 0.3f * static_cast<float>(prox), 0.0f, 2.0f);
+        f[5] = bWar ? 1.0f : 0.0f;
+        f[6] = bWar ? ClampF(static_cast<float>(pPlayer->GetWarScore(eOther)) / 100.0f, -1.0f, 1.0f) : 0.0f;
+
+        // Public diplomacy stance ONLY (never peeks opponent's hidden internal GetCivApproach!)
+        float stance = 0.0f;
+        if (pMyDiplo && (pMyDiplo->IsDoFAccepted(eOther) || pMyDiplo->IsHasDefensivePact(eOther))) {
+            stance = 1.0f;
+        } else if (pMyDiplo && (pMyDiplo->IsDenouncedPlayer(eOther) || pMyDiplo->IsDenouncingPlayer(eOther))) {
+            stance = -1.0f;
+        } else if (CvDiplomacyAI* pOtherDiplo = kOther.GetDiplomacyAI()) {
+            const CivApproachTypes eSurf = pOtherDiplo->GetSurfaceApproach(myId);
+            if (eSurf == CIV_APPROACH_FRIENDLY) stance = 0.35f;
+            else if (eSurf == CIV_APPROACH_GUARDED || eSurf == CIV_APPROACH_HOSTILE || eSurf == CIV_APPROACH_WAR) stance = -0.45f;
+            else stance = 0.0f;
+        }
+        f[7] = stance;
+
+#ifdef CIV5_NN_HAS_DIPLO_POLICY_H
+        {
+            const CivDiploNN::OpponentMemory om = CivDiploNN::DiploCollabPolicy::Instance().GetOpponentMemory(
+                static_cast<int>(myId), iOther);
+            f[8] = ClampF(0.5f * (om.trust - om.grudge) - 0.25f * om.fear, -1.0f, 1.0f);
+        }
+#else
+        f[8] = 0.0f;
+#endif
+        f[9]  = ClampF(static_cast<float>(oppBorderTroops[iOther]) / 8.0f, 0.0f, 2.0f);
+        f[10] = ClampF(static_cast<float>(kOther.GetNumWonders()) / 8.0f, 0.0f, 2.0f);
+
+        int thirdWars = 0;
+        for (int iT = 0; iT < MAX_MAJOR_CIVS; ++iT) {
+            const PlayerTypes eThird = (PlayerTypes)iT;
+            if (eThird == myId || eThird == eOther) continue;
+            CvPlayer& kThird = GET_PLAYER(eThird);
+            if (!kThird.isAlive() || !kMyTeam.isHasMet(kThird.getTeam())) continue;
+            if (kOtherTeam.isAtWar(kThird.getTeam())) ++thirdWars;
+        }
+        f[11] = ClampF(static_cast<float>(thirdWars) / 3.0f, 0.0f, 2.0f);
+
+        int ssParts = 0;
+        for (int sp = 0; sp < s_numSsProjects; ++sp) {
+            ssParts += std::max(0, kOtherTeam.getProjectCount((ProjectTypes)s_ssProjectIds[sp]));
+        }
+        f[12] = 0.5f * ClampF(static_cast<float>(oTechs) / static_cast<float>(totalTechs), 0.0f, 1.0f)
+              + 0.5f * ClampF(static_cast<float>(ssParts) / 6.0f, 0.0f, 1.0f);
+        f[13] = kOther.GetCulture()
+            ? ClampF(static_cast<float>(kOther.GetCulture()->GetNumCivsInfluentialOn()) / static_cast<float>(std::max(1, aliveMajors - 1)), 0.0f, 1.0f)
+            : 0.0f;
+        f[14] = pActiveLeague
+            ? ClampF(static_cast<float>(pActiveLeague->GetRemainingVotesForMember(eOther)) / static_cast<float>(votesForWL), 0.0f, 1.0f)
+            : ClampF(static_cast<float>(oppMetCSAllies[iOther]) / 6.0f, 0.0f, 1.0f);
+        f[15] = ClampF(static_cast<float>(oppOrigCaps[iOther]) / static_cast<float>(std::max(1, totalOrigMajors)), 0.0f, 1.0f);
+    }
+
+    // ---- 3. Top Visible Tactical/Strategic Units (K_unit <= 16, D_UNIT = 12) ----
+    struct UnitCand {
+        CvUnit* pUnit;
+        float sideFlag; // +1.0 own, -1.0 enemy/barb, -0.5 neutral/guarded foreign
+        float sortScore;
+        int id;
+    };
+    static const int MAX_TRACK_UNITS = 128;
+    UnitCand ownSettlers[8];   int nOwnSettlers = 0;
+    UnitCand ownCivilians[16]; int nOwnCivilians = 0;
+    UnitCand ownCombats[MAX_TRACK_UNITS]; int nOwnCombats = 0;
+    UnitCand visEnemies[MAX_TRACK_UNITS]; int nVisEnemies = 0;
+
+    // Collect strictly visible enemy/barbarian/border-massing units first so own combat units know threat distance
+    for (int iP = 0; iP < MAX_PLAYERS; ++iP) {
+        const PlayerTypes eOther = (PlayerTypes)iP;
+        if (eOther == myId) continue;
+        CvPlayer& kOther = GET_PLAYER(eOther);
+        if (!kOther.isAlive()) continue;
+        const bool bBarb = (eOther == BARBARIAN_PLAYER);
+        if (!bBarb && !kMyTeam.isHasMet(kOther.getTeam())) continue;
+        const bool bWar = bBarb || kMyTeam.isAtWar(kOther.getTeam());
+        if (!bWar && kOther.isMinorCiv()) continue;
+
+        int uLoop = 0;
+        for (CvUnit* u = kOther.firstUnit(&uLoop); u != NULL; u = kOther.nextUnit(&uLoop)) {
+            if (!u->plot() || !u->plot()->isVisible(eMyTeam) || u->isInvisible(eMyTeam, false)) continue;
+            const int dOwn = minDistToOwnCities(u->getX(), u->getY());
+            if (!bWar) {
+                if (!u->IsCombatUnit() || dOwn > 6) continue;
+            } else if (bBarb) {
+                if (dOwn > 8) continue;
+            }
+            if (nVisEnemies < MAX_TRACK_UNITS) {
+                const int str = std::max(u->GetBaseCombatStrength(), u->GetBaseRangedCombatStrength());
+                const bool isSiege = (u->AI_getUnitAIType() == UNITAI_CITY_BOMBARD);
+                const float sc = (bWar ? 100.0f : 0.0f)
+                    + static_cast<float>(str) / static_cast<float>(std::max(1, dOwn))
+                    + (isSiege ? 30.0f : 0.0f)
+                    + (u->isFound() ? 20.0f : 0.0f);
+                visEnemies[nVisEnemies].pUnit = u;
+                visEnemies[nVisEnemies].sideFlag = bWar ? -1.0f : -0.5f;
+                visEnemies[nVisEnemies].sortScore = sc;
+                visEnemies[nVisEnemies].id = u->GetID();
+                ++nVisEnemies;
+            }
+        }
+    }
+
+    auto minDistToVisibleThreat = [&](int x, int y) -> int {
+        int best = 20;
+        for (int i = 0; i < nVisEnemies; ++i) {
+            const int d = plotDistance(x, y, visEnemies[i].pUnit->getX(), visEnemies[i].pUnit->getY());
+            if (d < best) best = d;
+        }
+        return best;
+    };
+
+    {
+        int uLoop = 0;
+        for (CvUnit* u = pPlayer->firstUnit(&uLoop); u != NULL; u = pPlayer->nextUnit(&uLoop)) {
+            if (!u->plot()) continue;
+            const UnitAITypes eUAI = u->AI_getUnitAIType();
+            if (u->isFound()) {
+                if (nOwnSettlers < 8) {
+                    ownSettlers[nOwnSettlers++] = { u, 1.0f, 1000.0f, u->GetID() };
+                }
+            } else if (eUAI == UNITAI_WORKER || eUAI == UNITAI_WORKER_SEA || eUAI == UNITAI_TRADE_UNIT || u->isTrade()) {
+                if (nOwnCivilians < 16) {
+                    ownCivilians[nOwnCivilians++] = { u, 1.0f, 500.0f, u->GetID() };
+                }
+            } else if (u->IsCombatUnit()) {
+                if (nOwnCombats < MAX_TRACK_UNITS) {
+                    const int str = std::max(u->GetBaseCombatStrength(), u->GetBaseRangedCombatStrength());
+                    const int dThr = minDistToVisibleThreat(u->getX(), u->getY());
+                    const bool isSiege = (eUAI == UNITAI_CITY_BOMBARD);
+                    const bool isRanged = (u->IsCanAttackRanged() && !isSiege);
+                    const float sc = static_cast<float>(str) * (1.0f + 2.0f / static_cast<float>(std::max(1, dThr)))
+                        + (isSiege ? 30.0f : 0.0f)
+                        + (isRanged ? 15.0f : 0.0f);
+                    ownCombats[nOwnCombats++] = { u, 1.0f, sc, u->GetID() };
+                }
+            }
+        }
+    }
+
+    auto cmpUnit = [](const UnitCand& a, const UnitCand& b) {
+        if (a.sortScore != b.sortScore) return a.sortScore > b.sortScore;
+        return a.id < b.id;
+    };
+    std::sort(ownCombats, ownCombats + nOwnCombats, cmpUnit);
+    std::sort(visEnemies, visEnemies + nVisEnemies, cmpUnit);
+
+    // Ordered own unit list: <=2 Settlers, <=2 Workers/Trade, then top combat units
+    UnitCand orderedOwn[ENT_K_UNIT];
+    int nOrderedOwn = 0;
+    for (int i = 0; i < std::min(nOwnSettlers, 2) && nOrderedOwn < ENT_K_UNIT; ++i) orderedOwn[nOrderedOwn++] = ownSettlers[i];
+    for (int i = 0; i < std::min(nOwnCivilians, 2) && nOrderedOwn < ENT_K_UNIT; ++i) orderedOwn[nOrderedOwn++] = ownCivilians[i];
+    for (int i = 0; i < nOwnCombats && nOrderedOwn < ENT_K_UNIT; ++i) orderedOwn[nOrderedOwn++] = ownCombats[i];
+
+    // Balanced up to 8 own + up to 8 enemy, with cross-backfill up to 16 total
+    int takeOwn = std::min(nOrderedOwn, 8);
+    int takeEne = std::min(nVisEnemies, 8);
+    if (takeOwn + takeEne < ENT_K_UNIT) {
+        const int extraOwn = std::min(nOrderedOwn - takeOwn, ENT_K_UNIT - (takeOwn + takeEne));
+        takeOwn += extraOwn;
+        const int extraEne = std::min(nVisEnemies - takeEne, ENT_K_UNIT - (takeOwn + takeEne));
+        takeEne += extraEne;
+    }
+
+    UnitCand selUnits[ENT_K_UNIT];
+    int nSelUnits = 0;
+    for (int i = 0; i < takeOwn; ++i) selUnits[nSelUnits++] = orderedOwn[i];
+    for (int i = 0; i < takeEne; ++i) selUnits[nSelUnits++] = visEnemies[i];
+
+    const float eraStrRef = std::max(10.0f, 10.0f + 10.0f * static_cast<float>(myEra));
+    out.n_unit = static_cast<uint8_t>(nSelUnits);
+    for (int i = 0; i < nSelUnits; ++i) {
+        const UnitCand& uc = selUnits[i];
+        CvUnit* u = uc.pUnit;
+        float* f = out.units + i * ENT_D_UNIT;
+        const DomainTypes eDom = u->getDomainType();
+        const UnitAITypes eUAI = u->AI_getUnitAIType();
+        const bool isSiege = (eUAI == UNITAI_CITY_BOMBARD);
+        const bool isRanged = (u->IsCanAttackRanged() && !isSiege && eDom != DOMAIN_AIR);
+        const bool isLandMelee = (eDom == DOMAIN_LAND && u->IsCombatUnit() && !u->IsCanAttackRanged() && !isSiege);
+        const bool isWorkerOrTrade = (eUAI == UNITAI_WORKER || eUAI == UNITAI_WORKER_SEA || eUAI == UNITAI_TRADE_UNIT || u->isTrade());
+
+        f[0] = uc.sideFlag;
+        f[1] = isLandMelee ? ((u->getUnitInfo().GetMoves() >= 3) ? 1.5f : 1.0f) : 0.0f;
+        f[2] = isRanged ? 1.0f : 0.0f;
+        f[3] = isSiege ? 1.0f : 0.0f;
+        f[4] = (eDom == DOMAIN_SEA) ? 1.0f : (u->isEmbarked() ? 0.5f : ((eDom == DOMAIN_AIR) ? -1.0f : 0.0f));
+        f[5] = u->isFound() ? 1.0f : 0.0f;
+        f[6] = isWorkerOrTrade ? 1.0f : (u->IsGreatPerson() ? -1.0f : 0.0f);
+        f[7] = ClampF(static_cast<float>(u->GetCurrHitPoints()) / static_cast<float>(std::max(1, u->GetMaxHitPoints())), 0.0f, 1.0f);
+        f[8] = ClampF(static_cast<float>(std::max(u->GetBaseCombatStrength(), u->GetBaseRangedCombatStrength())) / eraStrRef, 0.0f, 2.5f);
+        f[9] = ClampF(static_cast<float>(minDistToOwnCities(u->getX(), u->getY())) / 25.0f, 0.0f, 2.0f);
+
+        // Relative map coordinates for CivFormer spatial distance attention bias
+        const int dx = detail::WrappedCoordDelta(u->getX(), capX, mapW, wrapX);
+        const int dy = detail::WrappedCoordDelta(u->getY(), capY, mapH, wrapY);
+        f[10] = ClampF(static_cast<float>(dx) / 40.0f, -2.0f, 2.0f);
+        f[11] = ClampF(static_cast<float>(dy) / 24.0f, -2.0f, 2.0f);
+    }
+
+    out.snap_hash = detail::HashEntitySnapshot(out);
+}
+
+inline void ExtractWorldEntities(CvPlayerAI& kPlayer, WorldEntitySnapshot& out) {
+    ExtractWorldEntities(static_cast<CvPlayer*>(&kPlayer), out);
+}
+
+// Per-player cached snapshot extractor. Returns NULL immediately (0 ns, 0.0 ULP) for CVN3 runs
+// unless CIV5_NN_LOG_ENTITIES=1 is enabled.
+inline const WorldEntitySnapshot* ExtractWorldEntitiesCached(CvPlayer* pPlayer) {
+    if (!pPlayer || !pPlayer->isMajorCiv() || pPlayer->isHuman()) return NULL;
+    const int pid = static_cast<int>(pPlayer->GetID());
+    if (pid < 0 || pid >= NN_MAX_PLAYERS) return NULL;
+    const Policy& pol = Policy::Instance();
+    if (!pol.NeedsEntitiesFor(pid)) return NULL;
+
+    struct SnapCacheSlot {
+        bool valid;
+        uint32_t cacheGen;
+        int turn;
+        int numCities;
+        int numUnits;
+        int warMajor;
+        WorldEntitySnapshot snap;
+    };
+    static SnapCacheSlot s_snapCache[NN_MAX_PLAYERS];
+
+    const uint32_t gen = pol.CacheGeneration();
+    const int turn = GC.getGame().getElapsedGameTurns();
+    const int numCities = pPlayer->getNumCities();
+    const int numUnits = pPlayer->getNumUnits();
+    const int warMajor = GET_TEAM(pPlayer->getTeam()).getAtWarCount(true);
+
+    SnapCacheSlot& slot = s_snapCache[pid];
+    if (slot.valid && slot.cacheGen == gen && slot.turn == turn &&
+        slot.numCities == numCities && slot.numUnits == numUnits && slot.warMajor == warMajor) {
+        return &slot.snap;
+    }
+
+    ExtractWorldEntities(pPlayer, slot.snap);
+    slot.cacheGen = gen;
+    slot.turn = turn;
+    slot.numCities = numCities;
+    slot.numUnits = numUnits;
+    slot.warMajor = warMajor;
+    slot.valid = true;
+    return &slot.snap;
 }
 
 #endif // CIV5_GAMECORE_HOOKS

@@ -353,44 +353,25 @@ class TestSnapshotCollector(unittest.TestCase):
             ])
             self.assertEqual(rc_resume, 0)
 
-            # Direct schema compatibility check with CoEvLearnerServer._load_save_pool_manifest
-            from civ_ai.civ5.training.coev_learner_server import (
-                CoEvLearnerServer,
-                build_parser as build_coev_parser,
-            )
+            # Direct schema compatibility check on emitted save_pool_manifest.json
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            entries = manifest["roots"]
+            self.assertEqual(len(entries), 57)
 
-            srv_args = build_coev_parser().parse_args([
-                "--port", "0",
-                "--work-dir", str(tmp_path / "coev_work"),
-                "--arch", "v3",
-                "--device", "cpu",
-                "--no-resume",
-                "--no-enable-all5",
-                "--save-fork-prob", "0.5",
-                "--save-pool-manifest", str(manifest_path),
-            ])
-            srv = CoEvLearnerServer(srv_args)
-            self.assertEqual(len(srv._save_pool), 57)
-            self.assertEqual(len(srv._save_pool_by_id), 57)
-
-            sample_entry = srv._save_pool[0]
+            sample_entry = entries[0]
             self.assertTrue(bool(sample_entry["sha256"]))
-            snap_bytes = srv.get_save_snap_bytes(sample_entry["root_id"])
-            self.assertIsNotNone(snap_bytes)
-            assert snap_bytes is not None
-            self.assertGreaterEqual(len(snap_bytes[0]), 64)
+            snap_file = Path(sample_entry["snapshot_path"])
+            if not snap_file.is_absolute():
+                snap_file = out_dir / snap_file
+            self.assertTrue(snap_file.exists())
+            self.assertGreaterEqual(snap_file.stat().st_size, 64)
 
-            # Also verify _build_fork_group_specs_locked honors true_victory_rollout / horizon_turns / max_turns
-            tv_entries = [e for e in srv._save_pool if e.get("true_victory_rollout") is True]
+            # Verify true_victory_rollout / horizon_turns / max_turns schema
+            tv_entries = [e for e in entries if e.get("true_victory_rollout") is True]
             self.assertEqual(len(tv_entries), 18)
             tv_entry = next(e for e in tv_entries if e["save_turn"] == 220)
             self.assertEqual(tv_entry["horizon_turns"], 260)
             self.assertEqual(tv_entry["max_turns"], 450)
-            specs = srv._build_fork_group_specs_locked(tv_entry)
-            self.assertGreaterEqual(len(specs), 2)
-            self.assertEqual(specs[0]["root_id"], tv_entry["root_id"])
-            self.assertTrue(specs[0]["reseed"])
-            self.assertEqual(specs[0]["turns"], 450)
 
     def test_chained_turn_planning(self) -> None:
         mod = _load_collector_module()

@@ -10,7 +10,7 @@
 // Standalone 7th Brain plug-in (zero change to any existing .cvnn binary contract):
 //   - Env: CIV5_ECON_NN_WEIGHTS, CIV5_ECON_NN_MODE, CIV5_ECON_NN_TEMP,
 //          CIV5_ECON_NN_LOG, CIV5_ECON_NN_MASK (fallback CIV5_NN_MASK),
-//          CIV5_ECON_NN_SEED
+//          CIV5_ECON_NN_SEED, CIV5_ECON_TRADE_ONLY (default 0; 1 = EH0_TRADE_ROUTE only)
 //   - Optional macOS/Windows auto-load from:
 //       .../MODS/Civ5 Neural AI (v 1)/policy_econ.cvnn
 //     Silent no-op if absent.
@@ -608,6 +608,7 @@ public:
         , m_temp(1.0f)
         , m_mask(-1LL)
         , m_weightsLoaded(false)
+        , m_tradeOnly(false)
         , m_logFile(NULL)
         , m_seedBase(0xEC04B4A140000001ULL)
         , m_counter(0)
@@ -644,19 +645,26 @@ public:
         for (int i = 0; i < MAX_PLAYERS_MASK; ++i) m_zCacheCiv[i] = -1;
         m_lastZTurn = -1;
         m_weightsLoaded = false;
+        m_tradeOnly = false;
         m_temp = 1.0f;
         m_mask = -1LL;
         m_seedBase = 0xEC04B4A140000001ULL;
         m_counter.store(0, std::memory_order_relaxed);
 
-        const char* envWeights  = std::getenv("CIV5_ECON_NN_WEIGHTS");
-        const char* envMode     = std::getenv("CIV5_ECON_NN_MODE");
-        const char* envTemp     = std::getenv("CIV5_ECON_NN_TEMP");
-        const char* envLog      = std::getenv("CIV5_ECON_NN_LOG");
-        const char* envMask     = std::getenv("CIV5_ECON_NN_MASK");
-        const char* envMainMask = std::getenv("CIV5_NN_MASK");
-        const char* envVarMask  = std::getenv("CIV5_VARIANT_MASK");
-        const char* envSeed     = std::getenv("CIV5_ECON_NN_SEED");
+        const char* envWeights   = std::getenv("CIV5_ECON_NN_WEIGHTS");
+        const char* envMode      = std::getenv("CIV5_ECON_NN_MODE");
+        const char* envTemp      = std::getenv("CIV5_ECON_NN_TEMP");
+        const char* envLog       = std::getenv("CIV5_ECON_NN_LOG");
+        const char* envMask      = std::getenv("CIV5_ECON_NN_MASK");
+        const char* envMainMask  = std::getenv("CIV5_NN_MASK");
+        const char* envVarMask   = std::getenv("CIV5_VARIANT_MASK");
+        const char* envSeed      = std::getenv("CIV5_ECON_NN_SEED");
+        const char* envTradeOnly = std::getenv("CIV5_ECON_TRADE_ONLY");
+        if (envTradeOnly && envTradeOnly[0] != '\0') {
+            m_tradeOnly = (std::atoi(envTradeOnly) != 0)
+                || (std::strcmp(envTradeOnly, "true") == 0)
+                || (std::strcmp(envTradeOnly, "TRUE") == 0);
+        }
 
         if (envWeights && envWeights[0] != '\0') {
             if (std::strcmp(envWeights, "none") != 0) {
@@ -734,6 +742,7 @@ public:
     void SetTemp(float temp) { if (std::isfinite(temp) && temp > 1e-4f) m_temp = temp; }
     void SetMask(long long mask) { m_mask = mask; }
     void SetSeedBase(uint64_t seed) { m_seedBase = seed; m_counter.store(0, std::memory_order_relaxed); }
+    void SetTradeOnly(bool tradeOnly) { m_tradeOnly = tradeOnly; }
 
     bool OpenLogFile(const char* path) {
         std::lock_guard<std::mutex> lk(m_mutex);
@@ -761,6 +770,10 @@ public:
     Mode GetMode() const { return m_mode; }
     float GetTemp() const { return m_temp; }
     bool IsLoaded() const { return m_weightsLoaded; }
+    bool IsTradeOnly() const { return m_tradeOnly; }
+    bool IsHookEnabled(uint8_t hook_id) const {
+        return !m_tradeOnly || hook_id == static_cast<uint8_t>(EH0_TRADE_ROUTE);
+    }
     const EconWeights& GetWeights() const { return m_w; }
 
     bool GetZOverride(int player_id, float out[D_Z]) const {
@@ -810,6 +823,10 @@ public:
         if (player_id < 0 || player_id >= MAX_PLAYERS_MASK) return false;
         if (m_mask == -1LL) return true;
         return ((m_mask >> player_id) & 1LL) != 0;
+    }
+
+    bool IsActiveForHook(int player_id, uint8_t hook_id) const {
+        return IsHookEnabled(hook_id) && IsActiveFor(player_id);
     }
 
     // Zero-allocation forward pass matching model_econ.py to < 1e-5.
@@ -1002,6 +1019,10 @@ public:
         const float* cands,
         float* out_log_prob = NULL
     ) {
+        if (!IsHookEnabled(hook_id)) {
+            if (out_log_prob) *out_log_prob = 0.0f;
+            return -1; // Native VP no-op across all hooks (safe for ALLOC_FAITH_GP where idx 0 is defer)
+        }
         if (num_cands <= 1) {
             if (out_log_prob) *out_log_prob = 0.0f;
             return 0;
@@ -1086,6 +1107,7 @@ public:
         const float* cands,
         int chosen_idx
     ) {
+        if (!IsHookEnabled(hook_id)) return;
         if (num_cands <= 0 || !m_logFile) return;
         if (num_cands > MAX_CANDS) num_cands = MAX_CANDS;
         if (chosen_idx < 0 || chosen_idx >= num_cands) chosen_idx = 0;
@@ -1323,6 +1345,7 @@ private:
     float              m_temp;
     long long          m_mask;
     bool               m_weightsLoaded;
+    bool               m_tradeOnly;
     std::FILE*         m_logFile;
     uint64_t           m_seedBase;
     std::atomic<uint64_t> m_counter;

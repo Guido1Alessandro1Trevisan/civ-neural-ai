@@ -1,0 +1,18 @@
+--- a/sim/host/main.cpp
++++ b/sim/host/main.cpp
+@@ -3,6 +3,7 @@
+ // interfaces, give it the game database, fill in the pregame setup, build the
+ // map from the Lua map script, then pump CvGame::update() with every civ on AI.
+ #include "CvGameCoreDLLPCH.h"
++#include "CivFullControlPlayer.h"
+ #include "CvDllContext.h"
+ #include "CvPreGame.h"
+ #include "CvGame.h"
+@@ -764,6 +765,7 @@
+                 final_turn > first_turn ? (t_end - t_loop) / (final_turn - first_turn) : 0.0);
+     std::printf("cpu %.2fs in the turn loop, %.3fs per turn\n", cpu_now() - cpu_loop,
+                 final_turn > first_turn ? (cpu_now() - cpu_loop) / (final_turn - first_turn) : 0.0);
++    CivFC::OnGameEndFullControl(final_turn);
+     report_players();
+     headless::flush_logs();
+     unlink(run_db.c_str());

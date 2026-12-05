@@ -1,0 +1,2597 @@
+#pragma once
+#if defined(_MSC_VER)
+#pragma float_control(precise, on)
+#else
+#pragma STDC FP_CONTRACT OFF
+#endif
+// CivFullControlEmpire.h — Full-Control Empire, City, Economy, Tech, Policy,
+// Religion, Trade, Espionage, World Congress & Victory Controller (Milestone 1+).
+//
+// Design Guarantees:
+//   - 100% pure Civ 5 public core legality & execution APIs.
+//   - ZERO calls to Community Patch AI subsystems:
+//       * NO CvCityStrategyAI, NO CvTechAI, NO CvPolicyAI, NO CvEconomicAI,
+//         NO CvReligionAI, NO CvEspionageAI, NO CvTradeAI, NO CvLeagueAI,
+//         NO CvDiplomacyAI, NO CvMilitaryAI.
+//       * Avoids internal wrappers that secretly delegate to CP AI
+//         (e.g., CvCityCitizens::DoTurn, CvPlayerPolicies::DoPolicyAI,
+//          CvPlayerPolicies::DoChooseIdeology, CvUnit::DoFoundReligion,
+//          CvUnit::DoEnhanceReligion, CvPlayerAI::AI_*).
+//   - Strict human Fog-of-War: only inspects own empire state, revealed/visible
+//     plots (isVisible/isRevealed), met civilizations, and public scoreboard.
+//   - Every engine mutation executes inside CivFC::NeuralOrderScope(ePlayer, sub)
+//     and records exact telemetry into OwnershipAudit.
+//   - C++14 header-only, templated on <BrainT, AuditT> for seamless use with
+//     CivFC::IPlayerBrain / DefaultBootstrapBrain / NeuralBrain or test mocks.
+
+#include "CivFullControlCore.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace CivFC {
+
+static const int EMPIRE_K_MAX = 64;
+
+namespace empire_detail {
+
+inline float ClampF(float v, float lo, float hi) {
+    if (!std::isfinite(v)) return lo;
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+inline float Log1pNorm(float v, float denom) {
+    if (!std::isfinite(v) || v <= 0.0f) return 0.0f;
+    return std::log(1.0f + v) / (denom > 0.0f ? denom : 1.0f);
+}
+
+inline const char* SafeStr(const char* s, const char* fallback) {
+    return (s != NULL && s[0] != '\0') ? s : fallback;
+}
+
+inline void TruncateCandidatesByPriority(std::vector<Candidate>& cands, int maxK) {
+    if (static_cast<int>(cands.size()) <= maxK) {
+        return;
+    }
+    std::stable_sort(cands.begin(), cands.end(),
+                     [](const Candidate& a, const Candidate& b) {
+                         const float sa = a.prior_score + a.feat[0] - 0.35f * a.feat[1] + a.feat[2];
+                         const float sb = b.prior_score + b.feat[0] - 0.35f * b.feat[1] + b.feat[2];
+                         return sa > sb;
+                     });
+    cands.resize(static_cast<size_t>(maxK));
+}
+
+struct EmpireProdSummary {
+    int   num_cities;
+    int   total_pop;
+    int   num_workers;
+    int   num_settlers;
+    int   num_combat_units;
+    int   num_ranged_units;
+    int   num_naval_units;
+    int   num_trade_units_total;
+    int   max_trade_routes;
+    int   active_trade_routes;
+    int   num_major_wars;
+    int   num_cs_allies;
+    int   current_era;
+    int   treasury_gold;
+    int   net_gpt;
+    int   excess_happiness;
+    int   total_prod_pt;
+    bool  is_unhappy;
+    bool  is_very_unhappy;
+
+    EmpireProdSummary()
+        : num_cities(0),
+          total_pop(0),
+          num_workers(0),
+          num_settlers(0),
+          num_combat_units(0),
+          num_ranged_units(0),
+          num_naval_units(0),
+          num_trade_units_total(0),
+          max_trade_routes(0),
+          active_trade_routes(0),
+          num_major_wars(0),
+          num_cs_allies(0),
+          current_era(0),
+          treasury_gold(0),
+          net_gpt(0),
+          excess_happiness(0),
+          total_prod_pt(0),
+          is_unhappy(false),
+          is_very_unhappy(false) {}
+};
+
+inline EmpireProdSummary CollectEmpireSummary(CvPlayer& kPlayer) {
+    EmpireProdSummary s;
+    const PlayerTypes ePlayer = kPlayer.GetID();
+    const TeamTypes eTeam = kPlayer.getTeam();
+    const CvTeam& kTeam = GET_TEAM(eTeam);
+
+    s.num_cities       = kPlayer.getNumCities();
+    s.total_pop        = kPlayer.getTotalPopulation();
+    s.current_era      = static_cast<int>(kPlayer.GetCurrentEra());
+    s.treasury_gold    = (kPlayer.GetTreasury() != NULL) ? kPlayer.GetTreasury()->GetGold() : 0;
+    s.net_gpt          = kPlayer.calculateGoldRate();
+    s.excess_happiness = kPlayer.GetExcessHappiness();
+    s.is_unhappy       = kPlayer.IsEmpireUnhappy();
+    s.is_very_unhappy  = kPlayer.IsEmpireVeryUnhappy();
+
+    int iCityLoop = 0;
+    for (const CvCity* pCity = kPlayer.firstCity(&iCityLoop); pCity != NULL; pCity = kPlayer.nextCity(&iCityLoop)) {
+        s.total_prod_pt += pCity->getYieldRateTimes100(YIELD_PRODUCTION) / 100;
+        if (pCity->getOrderQueueLength() > 0) {
+            const UnitTypes eProdUnit = pCity->getProductionUnit();
+            if (eProdUnit != NO_UNIT) {
+                const CvUnitEntry* pkUnit = GC.getUnitInfo(eProdUnit);
+                if (pkUnit != NULL) {
+                    if (pkUnit->IsFound()) ++s.num_settlers;
+                    if (pkUnit->GetWorkRate() > 0 && pkUnit->GetDomainType() == DOMAIN_LAND) ++s.num_workers;
+                    if (pkUnit->IsTrade()) ++s.num_trade_units_total;
+                }
+            }
+        }
+    }
+
+    int iUnitLoop = 0;
+    for (const CvUnit* pUnit = kPlayer.firstUnit(&iUnitLoop); pUnit != NULL; pUnit = kPlayer.nextUnit(&iUnitLoop)) {
+        if (pUnit->IsDead() || pUnit->isDelayedDeath()) continue;
+        if (pUnit->isFound()) ++s.num_settlers;
+        if (pUnit->IsWork() && pUnit->getDomainType() == DOMAIN_LAND) ++s.num_workers;
+        if (pUnit->isTrade()) ++s.num_trade_units_total;
+        if (pUnit->IsCombatUnit()) {
+            ++s.num_combat_units;
+            if (pUnit->IsCanAttackRanged()) ++s.num_ranged_units;
+            if (pUnit->getDomainType() == DOMAIN_SEA) ++s.num_naval_units;
+        }
+    }
+
+    if (kPlayer.GetTrade() != NULL) {
+        s.max_trade_routes = static_cast<int>(kPlayer.GetTrade()->GetNumTradeRoutesPossible());
+    }
+    if (GC.getGame().GetGameTrade() != NULL) {
+        s.active_trade_routes = static_cast<int>(
+            GC.getGame().GetGameTrade()->GetTradeConnectionsForPlayer(ePlayer).size());
+        s.num_trade_units_total += s.active_trade_routes;
+    }
+
+    for (int i = 0; i < MAX_MAJOR_CIVS; ++i) {
+        const PlayerTypes eOther = static_cast<PlayerTypes>(i);
+        if (eOther == ePlayer) continue;
+        const CvPlayer& kOther = GET_PLAYER(eOther);
+        if (!kOther.isAlive()) continue;
+        const TeamTypes eOtherTeam = kOther.getTeam();
+        if (eOtherTeam != eTeam && kTeam.isHasMet(eOtherTeam) && kTeam.isAtWar(eOtherTeam)) {
+            ++s.num_major_wars;
+        }
+    }
+
+    for (int i = MAX_MAJOR_CIVS; i < MAX_CIV_PLAYERS; ++i) {
+        const PlayerTypes eMinor = static_cast<PlayerTypes>(i);
+        const CvPlayer& kMinor = GET_PLAYER(eMinor);
+        if (!kMinor.isAlive() || !kMinor.isMinorCiv()) continue;
+        if (kMinor.GetMinorCivAI() != NULL && kMinor.GetMinorCivAI()->IsAllies(ePlayer)) {
+            ++s.num_cs_allies;
+        }
+    }
+
+    return s;
+}
+
+inline DecisionContext BuildEmpireContext(CvPlayer& kPlayer,
+                                          Subsystem sub,
+                                          int actorId,
+                                          const EmpireProdSummary* pCached = NULL) {
+    EmpireProdSummary localSummary;
+    const EmpireProdSummary& s = (pCached != NULL) ? *pCached : (localSummary = CollectEmpireSummary(kPlayer));
+
+    DecisionContext ctx;
+    ctx.turn     = GC.getGame().getGameTurn();
+    ctx.seat     = static_cast<int>(kPlayer.GetID());
+    ctx.sub      = sub;
+    ctx.actor_id = actorId;
+
+    const float sciencePT = static_cast<float>(kPlayer.GetScienceTimes100()) / 100.0f;
+    const float culturePT = static_cast<float>(kPlayer.GetTotalJONSCulturePerTurnTimes100()) / 100.0f;
+    const float faithPT   = static_cast<float>(kPlayer.GetTotalFaithPerTurnTimes100()) / 100.0f;
+
+    const CvTeamTechs* pTeamTechs = GET_TEAM(kPlayer.getTeam()).GetTeamTechs();
+    const int numTechs = (pTeamTechs != NULL) ? pTeamTechs->GetNumTechsKnown() : 0;
+    const int numPolicies = (kPlayer.GetPlayerPolicies() != NULL)
+                                ? kPlayer.GetPlayerPolicies()->GetNumPoliciesOwned()
+                                : kPlayer.GetNumPolicies();
+
+    const int unitsSupplied = kPlayer.GetNumUnitsToSupply();
+    const int supplyCap     = std::max(1, kPlayer.GetNumUnitsSupplied());
+
+    // Public scoreboard rank (strictly public game information).
+    int aliveMajors = 0;
+    int betterScoreCount = 0;
+    const int myScore = kPlayer.GetScore();
+    for (int i = 0; i < MAX_MAJOR_CIVS; ++i) {
+        const CvPlayer& kOther = GET_PLAYER(static_cast<PlayerTypes>(i));
+        if (!kOther.isAlive()) continue;
+        ++aliveMajors;
+        if (kOther.GetID() != kPlayer.GetID() && kOther.GetScore() > myScore) {
+            ++betterScoreCount;
+        }
+    }
+
+    ctx.empire_feat[EF_TURN_NORM]        = ClampF(static_cast<float>(ctx.turn) / 300.0f, 0.0f, 3.0f);
+    ctx.empire_feat[EF_ERA_NORM]         = ClampF(static_cast<float>(s.current_era) / 7.0f, 0.0f, 1.5f);
+    ctx.empire_feat[EF_CITIES_LOG]       = Log1pNorm(static_cast<float>(s.num_cities), 3.0f);
+    ctx.empire_feat[EF_POP_LOG]          = Log1pNorm(static_cast<float>(s.total_pop), 5.0f);
+    ctx.empire_feat[EF_GOLD_LOG]         = Log1pNorm(static_cast<float>(std::max(0, s.treasury_gold)), 8.0f);
+    ctx.empire_feat[EF_GPT_NORM]         = ClampF(static_cast<float>(s.net_gpt) / 100.0f, -2.0f, 4.0f);
+    ctx.empire_feat[EF_SCIENCE_LOG]      = Log1pNorm(std::max(0.0f, sciencePT), 6.0f);
+    ctx.empire_feat[EF_CULTURE_LOG]      = Log1pNorm(std::max(0.0f, culturePT), 6.0f);
+    ctx.empire_feat[EF_FAITH_LOG]        = Log1pNorm(std::max(0.0f, faithPT), 5.0f);
+    ctx.empire_feat[EF_PROD_LOG]         = Log1pNorm(static_cast<float>(std::max(0, s.total_prod_pt)), 6.0f);
+    ctx.empire_feat[EF_HAPPINESS_NORM]   = ClampF(static_cast<float>(s.excess_happiness) / 20.0f, -2.0f, 3.0f);
+    ctx.empire_feat[EF_MIL_STR_LOG]      = Log1pNorm(static_cast<float>(std::max(0, kPlayer.GetMilitaryMight())), 10.0f);
+    ctx.empire_feat[EF_NUM_MIL_LOG]      = Log1pNorm(static_cast<float>(s.num_combat_units), 4.0f);
+    ctx.empire_feat[EF_NUM_WORKERS_NORM] = ClampF(
+        static_cast<float>(s.num_workers) / static_cast<float>(std::max(1, s.num_cities)), 0.0f, 4.0f);
+    ctx.empire_feat[EF_NUM_SETTLERS]     = ClampF(static_cast<float>(s.num_settlers) / 4.0f, 0.0f, 2.0f);
+    ctx.empire_feat[EF_AT_WAR_COUNT]     = ClampF(static_cast<float>(s.num_major_wars) / 4.0f, 0.0f, 2.0f);
+    ctx.empire_feat[EF_NUM_TECHS_NORM]   = ClampF(static_cast<float>(numTechs) / 80.0f, 0.0f, 1.5f);
+    ctx.empire_feat[EF_NUM_POLICIES]     = ClampF(static_cast<float>(numPolicies) / 30.0f, 0.0f, 2.0f);
+    ctx.empire_feat[EF_IS_GOLDEN_AGE]    = kPlayer.isGoldenAge() ? 1.0f : 0.0f;
+    ctx.empire_feat[EF_TRADE_USED_RATIO] = ClampF(
+        static_cast<float>(s.active_trade_routes) / static_cast<float>(std::max(1, s.max_trade_routes)), 0.0f, 1.5f);
+    ctx.empire_feat[EF_SUPPLY_RATIO]     = ClampF(
+        static_cast<float>(unitsSupplied) / static_cast<float>(supplyCap), 0.0f, 2.0f);
+    ctx.empire_feat[EF_IS_UNHAPPY]       = s.is_unhappy ? 1.0f : 0.0f;
+    ctx.empire_feat[EF_NUM_CS_ALLIES]    = ClampF(static_cast<float>(s.num_cs_allies) / 8.0f, 0.0f, 2.0f);
+    ctx.empire_feat[EF_SCORE_RANK_NORM]  = ClampF(
+        1.0f - static_cast<float>(betterScoreCount) / static_cast<float>(std::max(1, aliveMajors)), 0.0f, 1.0f);
+
+    return ctx;
+}
+
+// Strict-FoW visible enemy threat near a city.
+struct CityThreatInfo {
+    int   visible_enemy_combat;
+    int   visible_enemy_strength;
+    int   closest_enemy_dist;
+
+    CityThreatInfo()
+        : visible_enemy_combat(0),
+          visible_enemy_strength(0),
+          closest_enemy_dist(99) {}
+};
+
+inline CityThreatInfo ComputeCityFoWThreat(const CvPlayer& kPlayer, const CvCity* pCity, int iRadius) {
+    CityThreatInfo info;
+    if (pCity == NULL || pCity->plot() == NULL) return info;
+
+    const TeamTypes eTeam = kPlayer.getTeam();
+    const CvTeam& kTeam = GET_TEAM(eTeam);
+    const int cx = pCity->getX();
+    const int cy = pCity->getY();
+
+    for (int dx = -iRadius; dx <= iRadius; ++dx) {
+        for (int dy = -iRadius; dy <= iRadius; ++dy) {
+            CvPlot* pPlot = plotXYWithRangeCheck(cx, cy, dx, dy, iRadius);
+            if (pPlot == NULL || !pPlot->isVisible(eTeam)) continue;
+            const int nUnits = pPlot->getNumUnits();
+            if (nUnits <= 0) continue;
+
+            const int dist = plotDistance(cx, cy, pPlot->getX(), pPlot->getY());
+            for (int u = 0; u < nUnits; ++u) {
+                const CvUnit* pUnit = pPlot->getUnitByIndex(u);
+                if (pUnit == NULL || pUnit->IsDead() || pUnit->isDelayedDeath()) continue;
+                const TeamTypes eUnitTeam = pUnit->getTeam();
+                if (eUnitTeam == eTeam) continue;
+                if (!kTeam.isAtWar(eUnitTeam)) continue;
+                if (!pUnit->IsCombatUnit()) continue;
+
+                ++info.visible_enemy_combat;
+                const int str = std::max(pUnit->GetBaseCombatStrength(), pUnit->GetBaseRangedCombatStrength());
+                info.visible_enemy_strength += str;
+                if (dist < info.closest_enemy_dist) {
+                    info.closest_enemy_dist = dist;
+                }
+            }
+        }
+    }
+    return info;
+}
+
+struct TechUnlockProfile {
+    float unlocks_science;
+    float unlocks_prod;
+    float unlocks_food;
+    float unlocks_happiness;
+    float unlocks_military;
+    float unlocks_wonder;
+    float unlocks_spaceship;
+    float unlocks_trade;
+    float prereq_fanout;
+
+    TechUnlockProfile()
+        : unlocks_science(0.0f),
+          unlocks_prod(0.0f),
+          unlocks_food(0.0f),
+          unlocks_happiness(0.0f),
+          unlocks_military(0.0f),
+          unlocks_wonder(0.0f),
+          unlocks_spaceship(0.0f),
+          unlocks_trade(0.0f),
+          prereq_fanout(0.0f) {}
+};
+
+inline TechUnlockProfile AnalyzeTechUnlocks(TechTypes eTech) {
+    TechUnlockProfile p;
+    const int iTech = static_cast<int>(eTech);
+
+    // Buildings unlocked by this tech.
+    const int nBldgs = GC.getNumBuildingInfos();
+    for (int b = 0; b < nBldgs; ++b) {
+        const CvBuildingEntry* pkB = GC.getBuildingInfo(static_cast<BuildingTypes>(b));
+        if (pkB == NULL || pkB->GetPrereqAndTech() != iTech) continue;
+
+        const bool isWorldWonder = (pkB->GetBuildingClassInfo().getMaxGlobalInstances() == 1);
+        if (isWorldWonder) {
+            p.unlocks_wonder = 1.0f;
+        }
+        if (pkB->GetYieldChange(YIELD_SCIENCE) > 0 || pkB->GetYieldModifier(YIELD_SCIENCE) > 0 ||
+            pkB->GetYieldChangePerPop(YIELD_SCIENCE) > 0) {
+            p.unlocks_science = 1.0f;
+        }
+        if (pkB->GetYieldChange(YIELD_PRODUCTION) > 0 || pkB->GetYieldModifier(YIELD_PRODUCTION) > 0) {
+            p.unlocks_prod = 1.0f;
+        }
+        if (pkB->GetYieldChange(YIELD_FOOD) > 0 || pkB->GetYieldModifier(YIELD_FOOD) > 0) {
+            p.unlocks_food = 1.0f;
+        }
+        if (pkB->GetHappiness() > 0 || pkB->GetUnmoddedHappiness() > 0 || pkB->IsNoOccupiedUnhappiness()) {
+            p.unlocks_happiness = 1.0f;
+        }
+    }
+
+    // Units unlocked by this tech.
+    const int nUnits = GC.getNumUnitInfos();
+    for (int u = 0; u < nUnits; ++u) {
+        const CvUnitEntry* pkU = GC.getUnitInfo(static_cast<UnitTypes>(u));
+        if (pkU == NULL || pkU->GetPrereqAndTech() != iTech) continue;
+
+        if (pkU->GetSpaceshipProject() != NO_PROJECT) {
+            p.unlocks_spaceship = 1.0f;
+        }
+        if (pkU->IsTrade()) {
+            p.unlocks_trade = 1.0f;
+        }
+        if (pkU->GetCombat() > 0 || pkU->GetRangedCombat() > 0) {
+            p.unlocks_military = 1.0f;
+        }
+    }
+
+    // Projects unlocked by this tech.
+    const int nProjs = GC.getNumProjectInfos();
+    for (int j = 0; j < nProjs; ++j) {
+        const CvProjectEntry* pkP = GC.getProjectInfo(static_cast<ProjectTypes>(j));
+        if (pkP == NULL || pkP->GetTechPrereq() != iTech) continue;
+        if (pkP->IsSpaceship()) {
+            p.unlocks_spaceship = 1.0f;
+        }
+    }
+
+    // Outgoing tech tree fan-out (how many techs list this tech as a prereq).
+    int fanout = 0;
+    const int nTechs = GC.getNumTechInfos();
+    const int nAndPrereqs = GD_INT_GET(NUM_AND_TECH_PREREQS);
+    for (int t = 0; t < nTechs; ++t) {
+        const CvTechEntry* pkT = GC.getTechInfo(static_cast<TechTypes>(t));
+        if (pkT == NULL) continue;
+        for (int k = 0; k < nAndPrereqs; ++k) {
+            if (pkT->GetPrereqAndTechs(k) == iTech) {
+                ++fanout;
+                break;
+            }
+        }
+    }
+    p.prereq_fanout = ClampF(static_cast<float>(fanout) / 4.0f, 0.0f, 1.5f);
+    return p;
+}
+
+inline Candidate BuildBeliefCandidate(BeliefTypes eBelief, int slotKind) {
+    const CvBeliefEntry* pkB = GC.getBeliefInfo(eBelief);
+    const char* tag = (pkB != NULL) ? SafeStr(pkB->GetType(), "BELIEF") : "BELIEF";
+    Candidate c = MakeCandidate(static_cast<int>(eBelief), slotKind, -1, -1, tag, 0.0f);
+    if (pkB == NULL) {
+        return c;
+    }
+
+    const float cityFood  = static_cast<float>(pkB->GetCityYieldChange(YIELD_FOOD));
+    const float cityProd  = static_cast<float>(pkB->GetCityYieldChange(YIELD_PRODUCTION));
+    const float cityGold  = static_cast<float>(pkB->GetCityYieldChange(YIELD_GOLD));
+    const float citySci   = static_cast<float>(pkB->GetCityYieldChange(YIELD_SCIENCE));
+    const float cityCult  = static_cast<float>(pkB->GetCityYieldChange(YIELD_CULTURE));
+    const float cityFaith = static_cast<float>(pkB->GetCityYieldChange(YIELD_FAITH));
+    const float hapPerCity = pkB->GetHappinessPerFollowingCity();
+    const float goldPerCity = static_cast<float>(pkB->GetGoldPerFollowingCity());
+
+    float specSum = 0.0f;
+    for (int y = 0; y < NUM_YIELD_TYPES; ++y) {
+        specSum += static_cast<float>(pkB->GetYieldChangeAnySpecialist(y));
+    }
+
+    const float yieldVal = 0.35f * cityFood + 0.35f * cityProd + 0.45f * citySci +
+                           0.30f * cityCult + 0.30f * cityFaith + 0.15f * cityGold +
+                           0.40f * hapPerCity + 0.10f * goldPerCity + 0.25f * specSum;
+
+    c.feat[0] = ClampF(0.30f + yieldVal * 0.25f, 0.0f, 3.0f);
+    c.feat[1] = 0.0f;
+    c.feat[2] = ClampF((citySci + cityProd + hapPerCity) * 0.25f, 0.0f, 2.0f);
+    c.feat[3] = ClampF(hapPerCity * 0.40f, 0.0f, 2.0f);
+    c.feat[4] = ClampF((cityFood + citySci + cityFaith) * 0.25f, 0.0f, 2.0f);
+    c.feat[5] = 0.0f;
+    c.feat[6] = ClampF(cityFood / 4.0f, 0.0f, 2.0f);
+    c.feat[7] = ClampF(cityProd / 4.0f, 0.0f, 2.0f);
+    c.feat[8] = ClampF(citySci / 4.0f, 0.0f, 2.0f);
+    c.feat[9] = ClampF(cityCult / 4.0f, 0.0f, 2.0f);
+    c.feat[10] = ClampF(cityFaith / 4.0f, 0.0f, 2.0f);
+    c.feat[11] = ClampF(hapPerCity / 2.0f, 0.0f, 2.0f);
+    c.feat[12] = ClampF(goldPerCity / 4.0f, 0.0f, 2.0f);
+    c.feat[13] = ClampF(specSum / 4.0f, 0.0f, 2.0f);
+    c.feat[14] = static_cast<float>(slotKind) / 5.0f;
+    c.feat[15] = pkB->IsPantheonBelief() ? 1.0f : 0.0f;
+    c.prior_score = 0.25f * yieldVal;
+    return c;
+}
+
+template <typename BrainT>
+inline BeliefTypes SelectBeliefFromList(CvPlayer& kPlayer,
+                                        BrainT& brain,
+                                        const EmpireProdSummary& summary,
+                                        const std::vector<BeliefTypes>& available,
+                                        int slotKind,
+                                        BeliefTypes exclude0 = NO_BELIEF,
+                                        BeliefTypes exclude1 = NO_BELIEF,
+                                        BeliefTypes exclude2 = NO_BELIEF) {
+    std::vector<Candidate> cands;
+    cands.reserve(available.size());
+    for (size_t i = 0; i < available.size(); ++i) {
+        const BeliefTypes eB = available[i];
+        if (eB == NO_BELIEF) continue;
+        if (eB == exclude0 || eB == exclude1 || eB == exclude2) continue;
+        cands.push_back(BuildBeliefCandidate(eB, slotKind));
+    }
+    if (cands.empty()) {
+        return NO_BELIEF;
+    }
+    TruncateCandidatesByPriority(cands, EMPIRE_K_MAX);
+    const DecisionContext ctx = BuildEmpireContext(kPlayer, SUB_RELIGION, slotKind, &summary);
+    const int idx = brain.SelectCandidate(ctx, cands);
+    if (idx < 0 || idx >= static_cast<int>(cands.size())) {
+        return static_cast<BeliefTypes>(cands[0].id);
+    }
+    return static_cast<BeliefTypes>(cands[static_cast<size_t>(idx)].id);
+}
+
+inline void ConsumeProphetAfterAction(CvPlayer& kPlayer, CvUnit* pUnit, bool bFounding) {
+    if (pUnit == NULL || pUnit->IsDead()) return;
+    bool bIndiaKeep = false;
+    if (kPlayer.GetPlayerTraits() != NULL && kPlayer.GetPlayerTraits()->IsProphetFervor()) {
+        pUnit->GetReligionDataMutable()->IncrementSpreadsUsed();
+        if (bFounding || pUnit->GetReligionData()->GetSpreadsLeft(pUnit) > 0) {
+            bIndiaKeep = true;
+        }
+        pUnit->finishMoves();
+    }
+    if (!bIndiaKeep) {
+        kPlayer.DoGreatPersonExpended(pUnit->getUnitType(), pUnit);
+        pUnit->kill(true);
+    }
+}
+
+} // namespace empire_detail
+
+// ============================================================================
+// 1. Research & Free Tech Controller
+// ============================================================================
+
+template <typename BrainT, typename AuditT>
+inline void RunResearch(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
+    if (!kPlayer.isAlive() || kPlayer.isBarbarian() || kPlayer.isMinorCiv() || kPlayer.getNumCities() <= 0) {
+        return;
+    }
+    if (GC.getGame().isOption(GAMEOPTION_NO_SCIENCE)) {
+        return;
+    }
+    CvPlayerTechs* pTechs = kPlayer.GetPlayerTechs();
+    if (pTechs == NULL) {
+        return;
+    }
+
+    const PlayerTypes ePlayer = kPlayer.GetID();
+    const TeamTypes eTeam = kPlayer.getTeam();
+    CvTeam& kTeam = GET_TEAM(eTeam);
+    CvTeamTechs* pTeamTechs = kTeam.GetTeamTechs();
+    if (pTeamTechs == NULL) {
+        return;
+    }
+
+    const int turn = GC.getGame().getGameTurn();
+    const int numTechInfos = GC.getNumTechInfos();
+    const empire_detail::EmpireProdSummary summary = empire_detail::CollectEmpireSummary(kPlayer);
+
+    // Phase 1A: Consume all pending Free Techs first.
+    int freeGuard = 0;
+    while (kPlayer.GetNumFreeTechs() > 0 && freeGuard < 16) {
+        ++freeGuard;
+        std::vector<Candidate> cands;
+        cands.reserve(32);
+
+        for (int t = 0; t < numTechInfos; ++t) {
+            const TechTypes eTech = static_cast<TechTypes>(t);
+            const CvTechEntry* pkTech = GC.getTechInfo(eTech);
+            if (pkTech == NULL) continue;
+            if (pTeamTechs->HasTech(eTech) && !pkTech->IsRepeat()) continue;
+            if (!pTechs->CanResearchForFree(eTech)) continue;
+
+            const int cost = std::max(1, pTechs->GetResearchCost(eTech));
+            const int era  = pkTech->GetEra();
+            const empire_detail::TechUnlockProfile u = empire_detail::AnalyzeTechUnlocks(eTech);
+
+            Candidate c = MakeCandidate(t, 1, -1, -1, empire_detail::SafeStr(pkTech->GetType(), "TECH"));
+            const float costLog = empire_detail::Log1pNorm(static_cast<float>(cost), 8.0f);
+            // For free tech: higher research cost is strictly more valuable!
+            const float immediateVal = 1.20f * costLog + 0.65f * u.unlocks_science +
+                                       0.45f * u.unlocks_prod + 0.45f * u.unlocks_military +
+                                       0.80f * u.unlocks_spaceship + 0.35f * u.unlocks_wonder;
+            const float urgency = (summary.num_major_wars > 0 ? 0.85f * u.unlocks_military : 0.0f) +
+                                  (summary.is_unhappy ? 0.60f * u.unlocks_happiness : 0.0f) +
+                                  1.00f * u.unlocks_spaceship;
+
+            c.feat[0] = empire_detail::ClampF(immediateVal, 0.0f, 4.0f);
+            c.feat[1] = 0.0f; // Free tech has zero turn cost!
+            c.feat[2] = empire_detail::ClampF(urgency, 0.0f, 3.0f);
+            c.feat[3] = u.prereq_fanout;
+            c.feat[4] = empire_detail::ClampF(0.60f * u.unlocks_science + 0.40f * u.unlocks_food +
+                                              0.40f * u.unlocks_prod + 0.30f * u.unlocks_trade, 0.0f, 2.0f);
+            c.feat[5] = 0.0f;
+            c.feat[6] = costLog;
+            c.feat[7] = 0.0f;
+            c.feat[8] = empire_detail::ClampF(static_cast<float>(era) / 7.0f, 0.0f, 1.5f);
+            c.feat[9]  = u.unlocks_science;
+            c.feat[10] = u.unlocks_prod;
+            c.feat[11] = u.unlocks_military;
+            c.feat[12] = u.unlocks_wonder;
+            c.feat[13] = u.unlocks_spaceship;
+            c.feat[14] = 1.0f; // is_free_tech
+            c.feat[15] = pkTech->IsRepeat() ? 1.0f : 0.0f;
+            c.prior_score = 0.40f * costLog + 0.25f * u.unlocks_science + 0.40f * u.unlocks_spaceship;
+            cands.push_back(c);
+        }
+
+        if (cands.empty()) {
+            // Fallback: check CanResearch() in case only repeat tech remains.
+            for (int t = 0; t < numTechInfos; ++t) {
+                const TechTypes eTech = static_cast<TechTypes>(t);
+                const CvTechEntry* pkTech = GC.getTechInfo(eTech);
+                if (pkTech == NULL) continue;
+                if (!pTechs->CanResearch(eTech)) continue;
+                cands.push_back(MakeCandidate(t, 1, -1, -1, empire_detail::SafeStr(pkTech->GetType(), "TECH"), 0.1f));
+            }
+        }
+
+        if (cands.empty()) {
+            audit.RecordUnhandledEvent(ePlayer, SUB_RESEARCH, turn, "FreeTech_NoLegalTech");
+            kPlayer.SetNumFreeTechs(0);
+            break;
+        }
+
+        empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX);
+        const DecisionContext ctx = empire_detail::BuildEmpireContext(kPlayer, SUB_RESEARCH, 1, &summary);
+        int chosenIdx = brain.SelectCandidate(ctx, cands);
+        if (chosenIdx < 0 || chosenIdx >= static_cast<int>(cands.size())) {
+            chosenIdx = 0;
+        }
+        const TechTypes eChosen = static_cast<TechTypes>(cands[static_cast<size_t>(chosenIdx)].id);
+
+        const int beforeFree = kPlayer.GetNumFreeTechs();
+        {
+            NeuralOrderScope scope(ePlayer, SUB_RESEARCH);
+            kPlayer.clearResearchQueue();
+            kTeam.setHasTech(eChosen, true, ePlayer, true, true);
+            if (kPlayer.GetNumFreeTechs() >= beforeFree) {
+                kPlayer.SetNumFreeTechs(std::max(0, beforeFree - 1));
+            }
+            const bool ok = pTeamTechs->HasTech(eChosen);
+            audit.RecordOrderExecution(ePlayer, SUB_RESEARCH, "Empire::FreeTech", ok, turn);
+        }
+    }
+
+    // Phase 1B: Choose active research if none is currently queued.
+    if (pTechs->GetCurrentResearch() != NO_TECH) {
+        return;
+    }
+
+    std::vector<Candidate> cands;
+    cands.reserve(32);
+
+    // First pass: non-repeat unresearched legal techs.
+    for (int pass = 0; pass < 2 && cands.empty(); ++pass) {
+        const bool allowRepeat = (pass == 1);
+        for (int t = 0; t < numTechInfos; ++t) {
+            const TechTypes eTech = static_cast<TechTypes>(t);
+            const CvTechEntry* pkTech = GC.getTechInfo(eTech);
+            if (pkTech == NULL) continue;
+            if (!allowRepeat && pkTech->IsRepeat()) continue;
+            if (!pkTech->IsRepeat() && pTeamTechs->HasTech(eTech)) continue;
+            if (!pTechs->CanResearch(eTech)) continue;
+
+            const int cost  = std::max(1, pTechs->GetResearchCost(eTech));
+            const int turns = std::max(1, pTechs->GetResearchTurnsLeft(eTech, true));
+            const int era   = pkTech->GetEra();
+            const empire_detail::TechUnlockProfile u = empire_detail::AnalyzeTechUnlocks(eTech);
+
+            Candidate c = MakeCandidate(t, 0, -1, -1, empire_detail::SafeStr(pkTech->GetType(), "TECH"));
+            const float costLog  = empire_detail::Log1pNorm(static_cast<float>(cost), 8.0f);
+            const float turnsNorm = empire_detail::ClampF(static_cast<float>(turns) / 25.0f, 0.0f, 3.0f);
+
+            const float immediateVal = 0.85f * u.unlocks_science + 0.65f * u.unlocks_prod +
+                                       0.55f * u.unlocks_food + 0.55f * u.unlocks_military +
+                                       0.40f * u.unlocks_trade + 0.30f * u.unlocks_wonder +
+                                       1.10f * u.unlocks_spaceship + 0.35f * u.prereq_fanout;
+            const float urgency = (summary.num_major_wars > 0 ? 0.90f * u.unlocks_military : 0.0f) +
+                                  (summary.is_unhappy ? 0.70f * u.unlocks_happiness : 0.0f) +
+                                  1.20f * u.unlocks_spaceship;
+
+            c.feat[0]  = empire_detail::ClampF(immediateVal, 0.0f, 4.0f);
+            c.feat[1]  = turnsNorm;
+            c.feat[2]  = empire_detail::ClampF(urgency, 0.0f, 3.0f);
+            c.feat[3]  = u.prereq_fanout;
+            c.feat[4]  = empire_detail::ClampF(0.70f * u.unlocks_science + 0.45f * u.unlocks_food +
+                                               0.45f * u.unlocks_prod, 0.0f, 2.0f);
+            c.feat[5]  = empire_detail::ClampF(
+                static_cast<float>(std::max(0, era - summary.current_era)) * 0.5f, 0.0f, 2.0f);
+            c.feat[6]  = costLog;
+            c.feat[7]  = turnsNorm;
+            c.feat[8]  = empire_detail::ClampF(static_cast<float>(era) / 7.0f, 0.0f, 1.5f);
+            c.feat[9]  = u.unlocks_science;
+            c.feat[10] = u.unlocks_prod;
+            c.feat[11] = u.unlocks_military;
+            c.feat[12] = u.unlocks_wonder;
+            c.feat[13] = u.unlocks_spaceship;
+            c.feat[14] = 0.0f; // normal research
+            c.feat[15] = pkTech->IsRepeat() ? 1.0f : 0.0f;
+            c.prior_score = 0.35f * u.unlocks_science + 0.25f * u.unlocks_prod +
+                            0.20f * u.unlocks_food + 0.50f * u.unlocks_spaceship - 0.15f * turnsNorm;
+            cands.push_back(c);
+        }
+    }
+
+    if (cands.empty()) {
+        audit.RecordUnhandledEvent(ePlayer, SUB_RESEARCH, turn, "SetResearch_NoLegalTech");
+        return;
+    }
+
+    empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX);
+    const DecisionContext ctx = empire_detail::BuildEmpireContext(kPlayer, SUB_RESEARCH, 0, &summary);
+    int chosenIdx = brain.SelectCandidate(ctx, cands);
+    if (chosenIdx < 0 || chosenIdx >= static_cast<int>(cands.size())) {
+        chosenIdx = 0;
+    }
+    const TechTypes eChosen = static_cast<TechTypes>(cands[static_cast<size_t>(chosenIdx)].id);
+
+    {
+        NeuralOrderScope scope(ePlayer, SUB_RESEARCH);
+        kPlayer.clearResearchQueue();
+        const bool pushed = kPlayer.pushResearch(eChosen, true);
+        const bool accepted = pushed && (pTechs->GetCurrentResearch() == eChosen);
+        audit.RecordOrderExecution(ePlayer, SUB_RESEARCH, "Empire::SetResearch", accepted, turn);
+    }
+}
+
+// ============================================================================
+// 2. City Production Controller (ORDER_TRAIN / CONSTRUCT / CREATE / MAINTAIN)
+// ============================================================================
+
+template <typename BrainT, typename AuditT>
+inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
+    if (!kPlayer.isAlive() || kPlayer.isBarbarian() || kPlayer.isMinorCiv()) {
+        return;
+    }
+
+    const PlayerTypes ePlayer = kPlayer.GetID();
+    const int turn = GC.getGame().getGameTurn();
+    empire_detail::EmpireProdSummary summary = empire_detail::CollectEmpireSummary(kPlayer);
+
+    const int nUnits  = GC.getNumUnitInfos();
+    const int nBldgs  = GC.getNumBuildingInfos();
+    const int nProjs  = GC.getNumProjectInfos();
+    const int nProcs  = GC.getNumProcessInfos();
+
+    const int supplyUsed = kPlayer.GetNumUnitsToSupply();
+    const int supplyCap  = std::max(1, kPlayer.GetNumUnitsSupplied());
+    const bool nearSupplyCap = (supplyUsed >= supplyCap);
+
+    int iCityLoop = 0;
+    for (CvCity* pCity = kPlayer.firstCity(&iCityLoop); pCity != NULL; pCity = kPlayer.nextCity(&iCityLoop)) {
+        if (pCity->IsPuppet() || pCity->IsRazing() || pCity->IsResistance()) {
+            continue;
+        }
+        if (pCity->getOrderQueueLength() > 0) {
+            continue;
+        }
+
+        const int cityId   = pCity->GetID();
+        const int cityPop  = pCity->getPopulation();
+        const float cityProd = static_cast<float>(std::max(1, pCity->getYieldRateTimes100(YIELD_PRODUCTION))) / 100.0f;
+        const bool isCapital = pCity->isCapital();
+        const bool isCoastal = pCity->isCoastal();
+        const bool needsCourthouse = (pCity->IsOccupied() && !pCity->IsNoOccupiedUnhappiness());
+
+        const empire_detail::CityThreatInfo threat = empire_detail::ComputeCityFoWThreat(kPlayer, pCity, 5);
+        const bool underThreat = (threat.visible_enemy_combat > 0);
+        const float threatFlag = underThreat ? 1.0f : 0.0f;
+
+        std::vector<Candidate> cands;
+        cands.reserve(96);
+
+        // --- ORDER_TRAIN (Units) ---
+        for (int u = 0; u < nUnits; ++u) {
+            const UnitTypes eUnit = static_cast<UnitTypes>(u);
+            if (!pCity->canTrain(eUnit)) continue;
+            const CvUnitEntry* pkU = GC.getUnitInfo(eUnit);
+            if (pkU == NULL) continue;
+
+            const int prodNeeded = std::max(1, pCity->getProductionNeeded(eUnit));
+            const int estTurns   = std::max(1, pCity->getProductionTurnsLeft(eUnit, 0));
+            const float costLog   = empire_detail::Log1pNorm(static_cast<float>(prodNeeded), 7.0f);
+            const float turnsNorm = empire_detail::ClampF(static_cast<float>(estTurns) / 25.0f, 0.0f, 3.0f);
+
+            const bool isSettler   = pkU->IsFound();
+            const bool isWorker    = (pkU->GetWorkRate() > 0 && pkU->GetDomainType() == DOMAIN_LAND);
+            const bool isWorkBoat  = (pkU->GetWorkRate() > 0 && pkU->GetDomainType() == DOMAIN_SEA);
+            const bool isTrade     = pkU->IsTrade();
+            const bool isSpaceship = (pkU->GetSpaceshipProject() != NO_PROJECT);
+            const bool isNaval     = (pkU->GetDomainType() == DOMAIN_SEA && !isTrade && !isWorkBoat);
+            const bool isAir       = (pkU->GetDomainType() == DOMAIN_AIR);
+            const bool isSiege     = (pkU->GetDefaultUnitAIType() == UNITAI_CITY_BOMBARD);
+            const bool isRanged    = (pkU->GetRangedCombat() > 0 && !isAir);
+            const bool isCombat    = (pkU->GetCombat() > 0 || pkU->GetRangedCombat() > 0);
+            const bool isScout     = (pkU->GetDefaultUnitAIType() == UNITAI_EXPLORE);
+
+            float val = 0.25f;
+            float urgency = 0.0f;
+            float synergy = 0.0f;
+
+            if (isSpaceship) {
+                val = 3.0f;
+                urgency = 2.5f;
+            } else if (isSettler) {
+                const bool wantExpand = (!summary.is_unhappy && summary.num_cities < 5 &&
+                                         summary.num_settlers < 2 && cityPop >= 3 && !underThreat);
+                val = wantExpand ? 1.55f : 0.15f;
+                synergy = wantExpand ? 1.10f : 0.0f;
+                if (summary.is_unhappy || underThreat) val -= 0.70f;
+            } else if (isWorker) {
+                const int targetWorkers = std::max(1, summary.num_cities + 1);
+                const bool needWorker = (summary.num_workers < targetWorkers);
+                val = needWorker ? 1.25f : 0.10f;
+                synergy = needWorker ? 0.90f : 0.0f;
+            } else if (isTrade) {
+                const bool hasSlot = (summary.num_trade_units_total < summary.max_trade_routes);
+                val = hasSlot ? 1.35f : 0.05f;
+                synergy = hasSlot ? 1.00f : 0.0f;
+            } else if (isCombat) {
+                const float strNorm = empire_detail::ClampF(
+                    static_cast<float>(std::max(pkU->GetCombat(), pkU->GetRangedCombat())) / 60.0f, 0.0f, 2.0f);
+                const int desiredMil = std::max(3, summary.num_cities * 2 + summary.num_major_wars * 3);
+                const bool needMil = (summary.num_combat_units < desiredMil) || underThreat || summary.num_major_wars > 0;
+                val = (needMil ? 0.85f : 0.20f) + 0.45f * strNorm + (isRanged ? 0.20f : 0.0f);
+                if (isScout && turn < 40 && summary.num_combat_units < 3) {
+                    val += 0.45f;
+                }
+                if (underThreat) {
+                    urgency += 1.60f + (isRanged ? 0.35f : 0.0f);
+                } else if (summary.num_major_wars > 0) {
+                    urgency += 0.85f;
+                }
+                if (nearSupplyCap && !underThreat) {
+                    val -= 0.90f;
+                }
+            } else if (isWorkBoat && isCoastal) {
+                val = 0.55f;
+                synergy = 0.40f;
+            }
+
+            Candidate c = MakeCandidate(u, static_cast<int>(ORDER_TRAIN), pCity->getX(), pCity->getY(),
+                                        empire_detail::SafeStr(pkU->GetType(), "UNIT"));
+            c.feat[0]  = empire_detail::ClampF(val, -1.0f, 4.0f);
+            c.feat[1]  = turnsNorm;
+            c.feat[2]  = empire_detail::ClampF(urgency, 0.0f, 3.0f);
+            c.feat[3]  = nearSupplyCap ? -0.5f : 0.4f;
+            c.feat[4]  = empire_detail::ClampF(synergy, 0.0f, 2.0f);
+            c.feat[5]  = 0.25f * costLog;
+            c.feat[6]  = costLog;
+            c.feat[7]  = turnsNorm;
+            c.feat[8]  = isSettler ? 1.0f : (isWorker ? 0.5f : 0.0f);
+            c.feat[9]  = isCombat ? 1.0f : 0.0f;
+            c.feat[10] = isSiege ? 1.0f : (isRanged ? 0.5f : 0.0f);
+            c.feat[11] = isNaval ? 1.0f : (isTrade ? -1.0f : 0.0f);
+            c.feat[12] = isSpaceship ? 1.0f : 0.0f;
+            c.feat[13] = empire_detail::Log1pNorm(static_cast<float>(cityPop), 3.5f);
+            c.feat[14] = empire_detail::Log1pNorm(cityProd, 4.5f);
+            c.feat[15] = threatFlag;
+            c.prior_score = 0.35f * val + 0.35f * urgency - 0.15f * turnsNorm;
+            cands.push_back(c);
+        }
+
+        // --- ORDER_CONSTRUCT (Buildings & Wonders) ---
+        for (int b = 0; b < nBldgs; ++b) {
+            const BuildingTypes eBldg = static_cast<BuildingTypes>(b);
+            if (!pCity->canConstruct(eBldg)) continue;
+            const CvBuildingEntry* pkB = GC.getBuildingInfo(eBldg);
+            if (pkB == NULL) continue;
+
+            const int prodNeeded = std::max(1, pCity->getProductionNeeded(eBldg));
+            const int estTurns   = std::max(1, pCity->getProductionTurnsLeft(eBldg, 0));
+            const float costLog   = empire_detail::Log1pNorm(static_cast<float>(prodNeeded), 7.0f);
+            const float turnsNorm = empire_detail::ClampF(static_cast<float>(estTurns) / 25.0f, 0.0f, 3.0f);
+
+            const CvBuildingClassInfo& kClassInfo = pkB->GetBuildingClassInfo();
+            const bool isWorldWonder    = (kClassInfo.getMaxGlobalInstances() == 1);
+            const bool isNationalWonder = (!isWorldWonder && kClassInfo.getMaxPlayerInstances() == 1);
+            const bool isCourthouse     = pkB->IsNoOccupiedUnhappiness();
+
+            const bool isSciBldg  = (pkB->GetYieldChange(YIELD_SCIENCE) > 0 || pkB->GetYieldModifier(YIELD_SCIENCE) > 0 ||
+                                     pkB->GetYieldChangePerPop(YIELD_SCIENCE) > 0);
+            const bool isProdBldg = (pkB->GetYieldChange(YIELD_PRODUCTION) > 0 || pkB->GetYieldModifier(YIELD_PRODUCTION) > 0);
+            const bool isFoodBldg = (pkB->GetYieldChange(YIELD_FOOD) > 0 || pkB->GetYieldModifier(YIELD_FOOD) > 0);
+            const bool isGoldBldg = (pkB->GetYieldChange(YIELD_GOLD) > 0 || pkB->GetYieldModifier(YIELD_GOLD) > 0);
+            const bool isCultBldg = (pkB->GetYieldChange(YIELD_CULTURE) > 0 || pkB->GetYieldModifier(YIELD_CULTURE) > 0);
+            const bool isFaithBldg = (pkB->GetYieldChange(YIELD_FAITH) > 0 || pkB->GetYieldModifier(YIELD_FAITH) > 0);
+            const bool isHapBldg  = (pkB->GetHappiness() > 0 || pkB->GetUnmoddedHappiness() > 0 ||
+                                     pkB->GetHappinessPerCity() > 0);
+            const bool isDefBldg  = (pkB->GetDefenseModifier() > 0 || pkB->GetExtraCityHitPoints() > 0);
+
+            float val = 0.45f;
+            float urgency = 0.0f;
+            float synergy = 0.0f;
+
+            if (isCourthouse && needsCourthouse) {
+                val = 2.0f;
+                urgency = 1.6f;
+            }
+            if (isSciBldg)  { val += 0.95f; synergy += 0.70f; }
+            if (isProdBldg) { val += 0.85f; synergy += 0.60f; }
+            if (isFoodBldg) { val += 0.75f; synergy += 0.60f; }
+            if (isCultBldg) { val += 0.55f; synergy += 0.30f; }
+            if (isFaithBldg && turn < 120) { val += 0.45f; synergy += 0.25f; }
+            if (isGoldBldg) { val += (summary.net_gpt < 5 ? 0.80f : 0.35f); }
+            if (isHapBldg)  {
+                val += (summary.is_unhappy ? 1.25f : (summary.excess_happiness < 4 ? 0.65f : 0.25f));
+                if (summary.is_unhappy) urgency += 1.25f;
+            }
+            if (isDefBldg && underThreat) {
+                val += 0.85f;
+                urgency += 1.00f;
+            }
+            if (isNationalWonder) {
+                val += 0.65f;
+                synergy += 0.50f;
+            }
+            if (isWorldWonder) {
+                if (estTurns <= 22 && !underThreat && isCapital) {
+                    val += 0.55f;
+                } else {
+                    val -= 0.45f; // Avoid slow/risky wonder traps under threat or in small cities.
+                }
+            }
+
+            Candidate c = MakeCandidate(b, static_cast<int>(ORDER_CONSTRUCT), pCity->getX(), pCity->getY(),
+                                        empire_detail::SafeStr(pkB->GetType(), "BUILDING"));
+            c.feat[0]  = empire_detail::ClampF(val, -1.0f, 4.0f);
+            c.feat[1]  = turnsNorm;
+            c.feat[2]  = empire_detail::ClampF(urgency, 0.0f, 3.0f);
+            c.feat[3]  = isDefBldg ? 0.7f : 0.3f;
+            c.feat[4]  = empire_detail::ClampF(synergy, 0.0f, 2.5f);
+            c.feat[5]  = (isWorldWonder ? 0.50f : 0.20f) * costLog;
+            c.feat[6]  = costLog;
+            c.feat[7]  = turnsNorm;
+            c.feat[8]  = isSciBldg ? 1.0f : 0.0f;
+            c.feat[9]  = isProdBldg ? 1.0f : 0.0f;
+            c.feat[10] = isFoodBldg ? 1.0f : 0.0f;
+            c.feat[11] = isHapBldg ? 1.0f : 0.0f;
+            c.feat[12] = isWorldWonder ? 1.0f : (isNationalWonder ? 0.5f : 0.0f);
+            c.feat[13] = empire_detail::Log1pNorm(static_cast<float>(cityPop), 3.5f);
+            c.feat[14] = empire_detail::Log1pNorm(cityProd, 4.5f);
+            c.feat[15] = threatFlag;
+            c.prior_score = 0.35f * val + 0.30f * urgency - 0.15f * turnsNorm;
+            cands.push_back(c);
+        }
+
+        // --- ORDER_CREATE (Projects: Apollo Program, Manhattan, World Congress projects, etc.) ---
+        for (int j = 0; j < nProjs; ++j) {
+            const ProjectTypes eProj = static_cast<ProjectTypes>(j);
+            if (!pCity->canCreate(eProj)) continue;
+            const CvProjectEntry* pkP = GC.getProjectInfo(eProj);
+            if (pkP == NULL) continue;
+
+            const int prodNeeded = std::max(1, pCity->getProductionNeeded(eProj));
+            const int estTurns   = std::max(1, pCity->getProductionTurnsLeft(eProj, 0));
+            const float costLog   = empire_detail::Log1pNorm(static_cast<float>(prodNeeded), 7.0f);
+            const float turnsNorm = empire_detail::ClampF(static_cast<float>(estTurns) / 25.0f, 0.0f, 3.0f);
+            const bool isSpaceship = pkP->IsSpaceship();
+
+            const float val = isSpaceship ? 2.50f : 1.00f;
+            const float urgency = isSpaceship ? 2.00f : 0.30f;
+
+            Candidate c = MakeCandidate(j, static_cast<int>(ORDER_CREATE), pCity->getX(), pCity->getY(),
+                                        empire_detail::SafeStr(pkP->GetType(), "PROJECT"));
+            c.feat[0]  = val;
+            c.feat[1]  = turnsNorm;
+            c.feat[2]  = urgency;
+            c.feat[3]  = 0.3f;
+            c.feat[4]  = isSpaceship ? 1.5f : 0.5f;
+            c.feat[5]  = 0.25f * costLog;
+            c.feat[6]  = costLog;
+            c.feat[7]  = turnsNorm;
+            c.feat[12] = isSpaceship ? 1.0f : 0.5f;
+            c.feat[13] = empire_detail::Log1pNorm(static_cast<float>(cityPop), 3.5f);
+            c.feat[14] = empire_detail::Log1pNorm(cityProd, 4.5f);
+            c.feat[15] = threatFlag;
+            c.prior_score = 0.45f * val + 0.35f * urgency - 0.10f * turnsNorm;
+            cands.push_back(c);
+        }
+
+        // --- ORDER_MAINTAIN (Processes: Wealth, Research, etc.) ---
+        for (int m = 0; m < nProcs; ++m) {
+            const ProcessTypes eProc = static_cast<ProcessTypes>(m);
+            if (!pCity->canMaintain(eProc)) continue;
+            const CvProcessInfo* pkM = GC.getProcessInfo(eProc);
+            if (pkM == NULL) continue;
+
+            const bool isSciProc  = (pkM->getProductionToYieldModifier(YIELD_SCIENCE) > 0);
+            const bool isGoldProc = (pkM->getProductionToYieldModifier(YIELD_GOLD) > 0);
+            const float val = isSciProc ? 0.35f : (isGoldProc && summary.net_gpt < 0 ? 0.50f : 0.20f);
+
+            Candidate c = MakeCandidate(m, static_cast<int>(ORDER_MAINTAIN), pCity->getX(), pCity->getY(),
+                                        empire_detail::SafeStr(pkM->GetType(), "PROCESS"));
+            c.feat[0]  = val;
+            c.feat[1]  = 0.1f;
+            c.feat[2]  = (isGoldProc && summary.net_gpt < -5) ? 0.6f : 0.0f;
+            c.feat[3]  = 0.2f;
+            c.feat[4]  = isSciProc ? 0.4f : 0.1f;
+            c.feat[5]  = 0.0f;
+            c.feat[8]  = isSciProc ? 1.0f : 0.0f;
+            c.feat[13] = empire_detail::Log1pNorm(static_cast<float>(cityPop), 3.5f);
+            c.feat[14] = empire_detail::Log1pNorm(cityProd, 4.5f);
+            c.feat[15] = threatFlag;
+            c.prior_score = val - 0.15f; // Prefer concrete units/buildings unless none better.
+            cands.push_back(c);
+        }
+
+        if (cands.empty()) {
+            audit.RecordUnhandledEvent(ePlayer, SUB_CITY_PRODUCTION, turn, "CityProduction_NoLegalOrder");
+            continue;
+        }
+
+        empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX);
+        const DecisionContext ctx = empire_detail::BuildEmpireContext(kPlayer, SUB_CITY_PRODUCTION, cityId, &summary);
+        int chosenIdx = brain.SelectCandidate(ctx, cands);
+        if (chosenIdx < 0 || chosenIdx >= static_cast<int>(cands.size())) {
+            chosenIdx = 0;
+        }
+        const Candidate& chosen = cands[static_cast<size_t>(chosenIdx)];
+        const OrderTypes eOrder = static_cast<OrderTypes>(chosen.sub_id);
+
+        audit.RecordQueueRequested(ePlayer, SUB_CITY_PRODUCTION);
+            if (chosen.sub_id == ORDER_TRAIN && chosen.id >= 0 && GC.getUnitInfo(static_cast<UnitTypes>(chosen.id)) && GC.getUnitInfo(static_cast<UnitTypes>(chosen.id))->IsFound()) {
+                audit.RecordSettlerRequested(ePlayer);
+            }
+        bool entered = false;
+        {
+            NeuralOrderScope scope(ePlayer, SUB_CITY_PRODUCTION);
+            pCity->pushOrder(eOrder, chosen.id, -1, false, false, false, false);
+            entered = (pCity->getOrderQueueLength() > 0);
+            if (entered) {
+                audit.RecordQueueEntered(ePlayer, SUB_CITY_PRODUCTION);
+                if (chosen.sub_id == ORDER_TRAIN && chosen.id >= 0 && GC.getUnitInfo(static_cast<UnitTypes>(chosen.id)) && GC.getUnitInfo(static_cast<UnitTypes>(chosen.id))->IsFound()) {
+                    audit.RecordSettlerQueued(ePlayer);
+                }
+            }
+            audit.RecordOrderExecution(ePlayer, SUB_CITY_PRODUCTION, "Empire::CityProduction", entered, turn);
+        }
+
+        // Refresh local empire counts if we just queued a settler/worker/trade/combat unit.
+        if (entered && eOrder == ORDER_TRAIN) {
+            const CvUnitEntry* pkU = GC.getUnitInfo(static_cast<UnitTypes>(chosen.id));
+            if (pkU != NULL) {
+                if (pkU->IsFound()) ++summary.num_settlers;
+                if (pkU->GetWorkRate() > 0 && pkU->GetDomainType() == DOMAIN_LAND) ++summary.num_workers;
+                if (pkU->IsTrade()) ++summary.num_trade_units_total;
+                if (pkU->GetCombat() > 0 || pkU->GetRangedCombat() > 0) ++summary.num_combat_units;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 3. City Management (Conquest/Annex, Citizens Focus), City Ranged Strike,
+//    and Gold/Faith Purchases & Tile Buys
+// ============================================================================
+
+template <typename BrainT, typename AuditT>
+inline void RunCityManagementAndCombat(CvPlayer& kPlayer, BrainT& brain, AuditT& audit, bool bCombatOnly = false) {
+    if (!kPlayer.isAlive() || kPlayer.isBarbarian() || kPlayer.isMinorCiv()) {
+        return;
+    }
+
+    const PlayerTypes ePlayer = kPlayer.GetID();
+    const TeamTypes eTeam = kPlayer.getTeam();
+    const CvTeam& kTeam = GET_TEAM(eTeam);
+    const int turn = GC.getGame().getGameTurn();
+    const empire_detail::EmpireProdSummary summary = empire_detail::CollectEmpireSummary(kPlayer);
+
+    // ------------------------------------------------------------------------
+    // Part 3A: Conquered Cities — Annex vs Puppet vs Raze (SUB_CITY_CONQUEST)
+    // ------------------------------------------------------------------------
+    if (!bCombatOnly) {
+    const bool noAnnexTrait = (kPlayer.GetPlayerTraits() != NULL && kPlayer.GetPlayerTraits()->IsNoAnnexing());
+
+    // Always rescue capital if puppeted or being razed.
+    CvCity* pCapital = kPlayer.getCapitalCity();
+    if (pCapital != NULL) {
+        if (pCapital->IsRazing()) {
+            NeuralOrderScope scope(ePlayer, SUB_CITY_CONQUEST);
+            kPlayer.unraze(pCapital);
+            audit.RecordOrderExecution(ePlayer, SUB_CITY_CONQUEST, "Empire::UnrazeCapital", !pCapital->IsRazing(), turn);
+        }
+        if (pCapital->IsPuppet()) {
+            NeuralOrderScope scope(ePlayer, SUB_CITY_CONQUEST);
+            pCapital->DoAnnex(false);
+            audit.RecordOrderExecution(ePlayer, SUB_CITY_CONQUEST, "Empire::AnnexCapital", !pCapital->IsPuppet(), turn);
+        }
+    }
+
+    // Check if we already have an occupied city without a courthouse.
+    bool hasUnconvertedOccupied = false;
+    {
+        int iCheckLoop = 0;
+        for (const CvCity* pC = kPlayer.firstCity(&iCheckLoop); pC != NULL; pC = kPlayer.nextCity(&iCheckLoop)) {
+            if (pC->IsOccupied() && !pC->IsNoOccupiedUnhappiness()) {
+                hasUnconvertedOccupied = true;
+                break;
+            }
+        }
+    }
+
+    {
+        int iCityLoop = 0;
+        for (CvCity* pCity = kPlayer.firstCity(&iCityLoop); pCity != NULL; pCity = kPlayer.nextCity(&iCityLoop)) {
+            if (pCity->isCapital() || pCity->IsResistance()) continue;
+
+            if (pCity->IsPuppet()) {
+                std::vector<Candidate> cands;
+                const int pop = pCity->getPopulation();
+                const float prodPT = static_cast<float>(pCity->getYieldRateTimes100(YIELD_PRODUCTION)) / 100.0f;
+
+                // Option 0: Keep Puppet
+                Candidate cKeep = MakeCandidate(0, pCity->GetID(), pCity->getX(), pCity->getY(), "KEEP_PUPPET");
+                cKeep.feat[0] = summary.is_unhappy ? 1.1f : 0.65f;
+                cKeep.feat[3] = 0.8f;
+                cKeep.prior_score = summary.is_unhappy ? 0.6f : 0.35f;
+                cands.push_back(cKeep);
+
+                // Option 1: Annex (only if allowed by trait, happy, and not already converting another)
+                if (!noAnnexTrait && !summary.is_unhappy && !hasUnconvertedOccupied &&
+                    summary.excess_happiness >= 4) {
+                    Candidate cAnnex = MakeCandidate(1, pCity->GetID(), pCity->getX(), pCity->getY(), "ANNEX");
+                    const float val = (pop >= 5 && prodPT >= 8.0f) ? 1.35f : 0.40f;
+                    cAnnex.feat[0] = val;
+                    cAnnex.feat[1] = 0.35f; // Courthouse / happiness cost
+                    cAnnex.feat[4] = empire_detail::Log1pNorm(static_cast<float>(pop), 3.0f);
+                    cAnnex.prior_score = (pop >= 6 && summary.excess_happiness >= 6) ? 0.65f : 0.15f;
+                    cands.push_back(cAnnex);
+                }
+
+                // Option 2: Raze (only if legal and city is tiny while empire is deeply unhappy)
+                if (kPlayer.canRaze(pCity)) {
+                    Candidate cRaze = MakeCandidate(2, pCity->GetID(), pCity->getX(), pCity->getY(), "RAZE");
+                    const bool badJunkCity = (summary.is_very_unhappy && pop <= 3 && !pCity->IsOriginalCapital());
+                    cRaze.feat[0] = badJunkCity ? 1.40f : 0.05f;
+                    cRaze.feat[2] = badJunkCity ? 0.90f : 0.0f;
+                    cRaze.feat[3] = badJunkCity ? 0.50f : -0.50f;
+                    cRaze.prior_score = badJunkCity ? 0.80f : -0.60f;
+                    cands.push_back(cRaze);
+                }
+
+                if (cands.size() > 1) {
+                    const DecisionContext ctx = empire_detail::BuildEmpireContext(
+                        kPlayer, SUB_CITY_CONQUEST, pCity->GetID(), &summary);
+                    int idx = brain.SelectCandidate(ctx, cands);
+                    if (idx < 0 || idx >= static_cast<int>(cands.size())) idx = 0;
+                    const int choice = cands[static_cast<size_t>(idx)].id;
+                    if (choice == 1) {
+                        NeuralOrderScope scope(ePlayer, SUB_CITY_CONQUEST);
+                        pCity->DoAnnex(false);
+                        const bool ok = !pCity->IsPuppet();
+                        if (ok) hasUnconvertedOccupied = true;
+                        audit.RecordOrderExecution(ePlayer, SUB_CITY_CONQUEST, "Empire::AnnexCity", ok, turn);
+                    } else if (choice == 2) {
+                        NeuralOrderScope scope(ePlayer, SUB_CITY_CONQUEST);
+                        kPlayer.raze(pCity);
+                        audit.RecordOrderExecution(ePlayer, SUB_CITY_CONQUEST, "Empire::RazeCity", pCity->IsRazing(), turn);
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Part 3B: City Focus & Citizen Allocation (SUB_CITY_CITIZENS)
+    // NOTE: Strictly calls SetFocusType / DoReallocateCitizens — NEVER DoTurn()
+    //       because CvCityCitizens::DoTurn() queries EconomicAI & CityStrategyAI!
+    // ------------------------------------------------------------------------
+    {
+        static const CityAIFocusTypes kFocusOptions[] = {
+            NO_CITY_AI_FOCUS_TYPE,
+            CITY_AI_FOCUS_TYPE_FOOD,
+            CITY_AI_FOCUS_TYPE_PRODUCTION,
+            CITY_AI_FOCUS_TYPE_SCIENCE,
+            CITY_AI_FOCUS_TYPE_GOLD,
+            CITY_AI_FOCUS_TYPE_CULTURE,
+            CITY_AI_FOCUS_TYPE_FAITH
+        };
+        static const char* kFocusTags[] = {
+            "FOCUS_DEFAULT",
+            "FOCUS_FOOD",
+            "FOCUS_PRODUCTION",
+            "FOCUS_SCIENCE",
+            "FOCUS_GOLD",
+            "FOCUS_CULTURE",
+            "FOCUS_FAITH"
+        };
+        const int nFocusOpts = static_cast<int>(sizeof(kFocusOptions) / sizeof(kFocusOptions[0]));
+
+        int iCityLoop = 0;
+        for (CvCity* pCity = kPlayer.firstCity(&iCityLoop); pCity != NULL; pCity = kPlayer.nextCity(&iCityLoop)) {
+            if (pCity->IsPuppet() || pCity->IsRazing() || pCity->IsResistance()) continue;
+            CvCityCitizens* pCitizens = pCity->GetCityCitizens();
+            if (pCitizens == NULL) continue;
+
+            const int pop = pCity->getPopulation();
+            const bool buildingSettler = (pCity->getProductionUnit() != NO_UNIT &&
+                                          GC.getUnitInfo(pCity->getProductionUnit()) != NULL &&
+                                          GC.getUnitInfo(pCity->getProductionUnit())->IsFound());
+            const bool buildingWonder = (pCity->getProductionBuilding() != NO_BUILDING &&
+                                         GC.getBuildingInfo(pCity->getProductionBuilding()) != NULL &&
+                                         GC.getBuildingInfo(pCity->getProductionBuilding())->GetBuildingClassInfo().getMaxGlobalInstances() == 1);
+            const empire_detail::CityThreatInfo threat = empire_detail::ComputeCityFoWThreat(kPlayer, pCity, 4);
+            const bool underThreat = (threat.visible_enemy_combat > 0);
+            const CityAIFocusTypes curFocus = pCitizens->GetFocusType();
+
+            std::vector<Candidate> cands;
+            cands.reserve(static_cast<size_t>(nFocusOpts));
+            for (int f = 0; f < nFocusOpts; ++f) {
+                const CityAIFocusTypes eFocus = kFocusOptions[f];
+                Candidate c = MakeCandidate(static_cast<int>(eFocus), pCity->GetID(),
+                                            pCity->getX(), pCity->getY(), kFocusTags[f]);
+                float val = 0.45f;
+                float urg = 0.0f;
+                switch (eFocus) {
+                case NO_CITY_AI_FOCUS_TYPE:
+                    val = 0.70f;
+                    break;
+                case CITY_AI_FOCUS_TYPE_FOOD:
+                    val = (!summary.is_unhappy && pop < 6 && !buildingSettler && !underThreat) ? 1.05f : 0.25f;
+                    break;
+                case CITY_AI_FOCUS_TYPE_PRODUCTION:
+                    val = (buildingSettler || buildingWonder || underThreat || summary.num_major_wars > 0)
+                              ? 1.15f
+                              : (pop >= 6 ? 0.85f : 0.45f);
+                    if (underThreat) urg = 0.85f;
+                    break;
+                case CITY_AI_FOCUS_TYPE_SCIENCE:
+                    val = (pop >= 8 && !underThreat && summary.current_era >= 2) ? 0.95f : 0.35f;
+                    break;
+                case CITY_AI_FOCUS_TYPE_GOLD:
+                    val = (summary.net_gpt < 0 && summary.treasury_gold < 100) ? 1.20f : 0.25f;
+                    if (summary.net_gpt < -5) urg = 0.90f;
+                    break;
+                case CITY_AI_FOCUS_TYPE_CULTURE:
+                    val = 0.30f;
+                    break;
+                case CITY_AI_FOCUS_TYPE_FAITH:
+                    val = (turn < 80 && !kPlayer.GetReligions()->HasCreatedReligion()) ? 0.55f : 0.20f;
+                    break;
+                default:
+                    break;
+                }
+                c.feat[0] = val;
+                c.feat[1] = 0.0f;
+                c.feat[2] = urg;
+                c.feat[3] = (eFocus == curFocus) ? 0.15f : 0.0f;
+                c.feat[4] = empire_detail::Log1pNorm(static_cast<float>(pop), 3.5f);
+                c.feat[6 + (f < 10 ? f : 9)] = 1.0f;
+                c.prior_score = 0.35f * val + 0.25f * urg;
+                cands.push_back(c);
+            }
+
+            const DecisionContext ctx = empire_detail::BuildEmpireContext(
+                kPlayer, SUB_CITY_CITIZENS, pCity->GetID(), &summary);
+            int idx = brain.SelectCandidate(ctx, cands);
+            if (idx < 0 || idx >= static_cast<int>(cands.size())) idx = 0;
+            const CityAIFocusTypes eChosenFocus = static_cast<CityAIFocusTypes>(cands[static_cast<size_t>(idx)].id);
+
+            {
+                NeuralOrderScope scope(ePlayer, SUB_CITY_CITIZENS);
+                if (eChosenFocus != curFocus) {
+                    pCitizens->SetFocusType(eChosenFocus, true);
+                } else {
+                    pCitizens->DoReallocateCitizens(false, false);
+                }
+                audit.RecordOrderExecution(ePlayer, SUB_CITY_CITIZENS, "Empire::CityCitizens", true, turn);
+            }
+        }
+    }
+
+    } // end if (!bCombatOnly) for 3A & 3B
+
+    // ------------------------------------------------------------------------
+    // Part 3C: City Ranged Strike (SUB_CITY_COMBAT)
+    // ------------------------------------------------------------------------
+    {
+        int iCityLoop = 0;
+        for (CvCity* pCity = kPlayer.firstCity(&iCityLoop); pCity != NULL; pCity = kPlayer.nextCity(&iCityLoop)) {
+            if (!kPlayer.isTurnActive()) break;
+            if (!pCity->canRangeStrike() || pCity->isMadeAttack() || pCity->plot() == NULL) continue;
+
+            bool bIndirectFire = false;
+            int iRange = pCity->getBombardRange(bIndirectFire);
+            if (iRange < 1) iRange = 2;
+            if (iRange > 4) iRange = 4;
+
+            const int cx = pCity->getX();
+            const int cy = pCity->getY();
+            std::vector<Candidate> cands;
+            cands.reserve(24);
+
+            for (int dx = -iRange; dx <= iRange; ++dx) {
+                for (int dy = -iRange; dy <= iRange; ++dy) {
+                    CvPlot* pPlot = plotXYWithRangeCheck(cx, cy, dx, dy, iRange);
+                    if (pPlot == NULL || !pPlot->isVisible(eTeam)) continue;
+                    const int px = pPlot->getX();
+                    const int py = pPlot->getY();
+                    if (!pCity->canRangeStrikeAt(px, py)) continue;
+
+                    // Find best visible enemy unit on this plot for target features.
+                    const CvUnit* pBestUnit = NULL;
+                    int bestStr = -1;
+                    const int nUnits = pPlot->getNumUnits();
+                    for (int u = 0; u < nUnits; ++u) {
+                        const CvUnit* pU = pPlot->getUnitByIndex(u);
+                        if (pU == NULL || pU->IsDead() || pU->isDelayedDeath()) continue;
+                        if (pU->getTeam() == eTeam || !kTeam.isAtWar(pU->getTeam())) continue;
+                        const int str = std::max(pU->GetBaseCombatStrength(), pU->GetBaseRangedCombatStrength());
+                        if (pBestUnit == NULL || str > bestStr) {
+                            pBestUnit = pU;
+                            bestStr = str;
+                        }
+                    }
+                    if (pBestUnit == NULL) continue;
+
+                    const int estDmg = pCity->rangeCombatDamage(pBestUnit, false, pPlot, false);
+                    const int curHP  = std::max(1, pBestUnit->GetCurrHitPoints());
+                    const int maxHP  = std::max(1, pBestUnit->GetMaxHitPoints());
+                    const bool isKill = (estDmg >= curHP);
+                    const bool isSiege = (pBestUnit->getUnitInfo().GetDefaultUnitAIType() == UNITAI_CITY_BOMBARD);
+                    const bool isRanged = pBestUnit->IsCanAttackRanged();
+                    const bool isEmbarked = pBestUnit->isEmbarked();
+                    const int dist = plotDistance(cx, cy, px, py);
+
+                    const float dmgRatio = empire_detail::ClampF(static_cast<float>(estDmg) / static_cast<float>(maxHP), 0.0f, 1.5f);
+                    const float hpFrac   = empire_detail::ClampF(static_cast<float>(curHP) / static_cast<float>(maxHP), 0.0f, 1.0f);
+                    const float val      = 1.20f * dmgRatio + (isKill ? 1.50f : 0.0f) + (isSiege ? 0.65f : 0.0f) +
+                                           (isRanged ? 0.35f : 0.0f) + (isEmbarked ? 0.50f : 0.0f);
+
+                    Candidate c = MakeCandidate(pBestUnit->GetID(), pPlot->GetPlotIndex(), px, py,
+                                                empire_detail::SafeStr(pBestUnit->getUnitInfo().GetType(), "TARGET"));
+                    c.feat[0]  = empire_detail::ClampF(val, 0.0f, 4.0f);
+                    c.feat[1]  = 0.0f; // City ranged strike takes zero retaliation damage!
+                    c.feat[2]  = (isKill ? 1.2f : 0.3f) + (isSiege ? 0.7f : 0.0f);
+                    c.feat[3]  = 1.0f; // Zero self-risk
+                    c.feat[4]  = 1.0f - hpFrac; // Finish wounded units
+                    c.feat[5]  = empire_detail::ClampF(static_cast<float>(dist) / 4.0f, 0.0f, 1.5f);
+                    c.feat[6]  = dmgRatio;
+                    c.feat[7]  = hpFrac;
+                    c.feat[8]  = isKill ? 1.0f : 0.0f;
+                    c.feat[9]  = isSiege ? 1.0f : 0.0f;
+                    c.feat[10] = isRanged ? 1.0f : 0.0f;
+                    c.feat[11] = isEmbarked ? 1.0f : 0.0f;
+                    c.feat[12] = empire_detail::ClampF(static_cast<float>(bestStr) / 60.0f, 0.0f, 2.0f);
+                    c.prior_score = 0.50f * val;
+                    cands.push_back(c);
+                }
+            }
+
+            if (cands.empty()) continue;
+
+            empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX);
+            const DecisionContext ctx = empire_detail::BuildEmpireContext(
+                kPlayer, SUB_CITY_COMBAT, pCity->GetID(), &summary);
+            int idx = brain.SelectCandidate(ctx, cands);
+            if (idx < 0 || idx >= static_cast<int>(cands.size())) idx = 0;
+            const Candidate& target = cands[static_cast<size_t>(idx)];
+
+            {
+                NeuralOrderScope scope(ePlayer, SUB_CITY_COMBAT);
+                const CityTaskResult res = pCity->rangeStrike(target.x, target.y);
+                const bool fired = (res != TASK_ABORTED);
+                audit.RecordOrderExecution(ePlayer, SUB_CITY_COMBAT, "Empire::CityRangeStrike", fired, turn);
+            }
+        }
+    }
+
+    if (bCombatOnly) return;
+
+    // ------------------------------------------------------------------------
+    // Part 3D: Legal Gold/Faith Purchases & Resource Tile Buys (SUB_CITY_PURCHASE)
+    // ------------------------------------------------------------------------
+    const int nUnits = GC.getNumUnitInfos();
+    const int nBldgs = GC.getNumBuildingInfos();
+
+    // 3D-1: Gold & Faith unit/building purchases (at most 1 gold + 1 faith purchase per turn).
+    for (int yieldPass = 0; yieldPass < 2; ++yieldPass) {
+        const YieldTypes ePurchaseYield = (yieldPass == 0) ? YIELD_GOLD : YIELD_FAITH;
+        const int budget = (ePurchaseYield == YIELD_GOLD)
+                               ? (kPlayer.GetTreasury() != NULL ? kPlayer.GetTreasury()->GetGold() : 0)
+                               : (kPlayer.GetFaithTimes100() / 100);
+        // Keep a small gold reserve unless under threat; save early faith before founding religion.
+        if (ePurchaseYield == YIELD_GOLD && budget < 180) continue;
+        if (ePurchaseYield == YIELD_FAITH) {
+            if (budget < 200) continue;
+            if (turn < 120 && kPlayer.GetReligions() != NULL && !kPlayer.GetReligions()->HasCreatedReligion()) {
+                continue; // Save early faith for Pantheon / Great Prophet!
+            }
+        }
+
+        std::vector<Candidate> cands;
+        cands.reserve(32);
+
+        // Candidate 0: Hold / Save Treasury or Faith.
+        Candidate cHold = MakeCandidate(-1, 0, -1, -1,
+                                        (ePurchaseYield == YIELD_GOLD) ? "HOLD_GOLD" : "HOLD_FAITH");
+        cHold.feat[0] = (ePurchaseYield == YIELD_GOLD && budget < 600) ? 1.10f : 0.70f;
+        cHold.feat[3] = 0.80f;
+        cHold.prior_score = (ePurchaseYield == YIELD_GOLD && budget < 600) ? 0.55f : 0.25f;
+        cands.push_back(cHold);
+
+        int iCityLoop = 0;
+        for (CvCity* pCity = kPlayer.firstCity(&iCityLoop); pCity != NULL; pCity = kPlayer.nextCity(&iCityLoop)) {
+            if (pCity->IsRazing() || pCity->IsResistance()) continue;
+            if (pCity->IsPuppet() && !pCity->IsAllowPuppetPurchase()) continue;
+
+            const empire_detail::CityThreatInfo threat = empire_detail::ComputeCityFoWThreat(kPlayer, pCity, 4);
+            const bool underThreat = (threat.visible_enemy_combat > 0);
+            const bool highSurplus = (ePurchaseYield == YIELD_GOLD && budget >= 700) ||
+                                     (ePurchaseYield == YIELD_FAITH && budget >= 400);
+            if (!underThreat && !highSurplus && !pCity->isCapital()) continue;
+
+            // Check high-value units (combat defenders under threat, workers/settlers/trade when rich, faith GP).
+            for (int u = 0; u < nUnits; ++u) {
+                const UnitTypes eUnit = static_cast<UnitTypes>(u);
+                const CvUnitEntry* pkU = GC.getUnitInfo(eUnit);
+                if (pkU == NULL) continue;
+                const bool isCombat = (pkU->GetCombat() > 0 || pkU->GetRangedCombat() > 0);
+                const bool isWorker = (pkU->GetWorkRate() > 0 && pkU->GetDomainType() == DOMAIN_LAND);
+                const bool isTrade  = pkU->IsTrade();
+                const bool isGP     = (pkU->GetSpecialUnitType() != NO_SPECIALUNIT);
+                if (!isCombat && !isWorker && !isTrade && !isGP) continue;
+                if (!pCity->IsCanPurchase(true, true, eUnit, NO_BUILDING, NO_PROJECT, ePurchaseYield)) continue;
+
+                const int cost = (ePurchaseYield == YIELD_GOLD)
+                                     ? pCity->GetPurchaseCost(eUnit)
+                                     : pCity->GetFaithPurchaseCost(eUnit, true);
+                if (cost <= 0 || cost > budget) continue;
+
+                float val = 0.35f;
+                float urg = 0.0f;
+                if (isCombat && underThreat) {
+                    val = 1.65f;
+                    urg = 1.75f;
+                } else if (isGP && ePurchaseYield == YIELD_FAITH) {
+                    val = 1.60f;
+                    urg = 0.90f;
+                } else if (isWorker && summary.num_workers < summary.num_cities && highSurplus) {
+                    val = 1.15f;
+                } else if (isTrade && summary.num_trade_units_total < summary.max_trade_routes && highSurplus) {
+                    val = 1.20f;
+                }
+
+                // sub_id encodes: (cityId << 2) | 1 (unit purchase)
+                Candidate c = MakeCandidate(u, (pCity->GetID() << 2) | 1, pCity->getX(), pCity->getY(),
+                                            empire_detail::SafeStr(pkU->GetType(), "BUY_UNIT"));
+                const float costRatio = empire_detail::ClampF(static_cast<float>(cost) / static_cast<float>(std::max(1, budget)), 0.0f, 1.0f);
+                c.feat[0] = val;
+                c.feat[1] = costRatio;
+                c.feat[2] = urg;
+                c.feat[3] = 1.0f - costRatio;
+                c.feat[4] = (ePurchaseYield == YIELD_FAITH) ? 1.0f : 0.4f;
+                c.feat[6] = costRatio;
+                c.feat[7] = underThreat ? 1.0f : 0.0f;
+                c.feat[8] = isCombat ? 1.0f : 0.0f;
+                c.prior_score = 0.40f * val + 0.35f * urg - 0.30f * costRatio;
+                cands.push_back(c);
+            }
+
+            // Check high-value buildings (science, happiness when unhappy, courthouse, faith buildings).
+            for (int b = 0; b < nBldgs; ++b) {
+                const BuildingTypes eBldg = static_cast<BuildingTypes>(b);
+                const CvBuildingEntry* pkB = GC.getBuildingInfo(eBldg);
+                if (pkB == NULL) continue;
+                const bool isSci = (pkB->GetYieldChange(YIELD_SCIENCE) > 0 || pkB->GetYieldModifier(YIELD_SCIENCE) > 0);
+                const bool isHap = (pkB->GetHappiness() > 0 || pkB->GetUnmoddedHappiness() > 0 || pkB->IsNoOccupiedUnhappiness());
+                const bool isProd = (pkB->GetYieldChange(YIELD_PRODUCTION) > 0 || pkB->GetYieldModifier(YIELD_PRODUCTION) > 0);
+                const bool isFaithBldg = (ePurchaseYield == YIELD_FAITH);
+                if (!isSci && !isHap && !isProd && !isFaithBldg) continue;
+                if (!pCity->IsCanPurchase(true, true, NO_UNIT, eBldg, NO_PROJECT, ePurchaseYield)) continue;
+
+                const int cost = (ePurchaseYield == YIELD_GOLD)
+                                     ? pCity->GetPurchaseCost(eBldg)
+                                     : pCity->GetFaithPurchaseCost(eBldg);
+                if (cost <= 0 || cost > budget) continue;
+
+                float val = 0.40f;
+                float urg = 0.0f;
+                if (pkB->IsNoOccupiedUnhappiness() && pCity->IsOccupied() && !pCity->IsNoOccupiedUnhappiness()) {
+                    val = 1.75f;
+                    urg = 1.40f;
+                } else if (isHap && summary.is_unhappy) {
+                    val = 1.45f;
+                    urg = 1.25f;
+                } else if (isSci && highSurplus) {
+                    val = 1.30f;
+                } else if (isFaithBldg) {
+                    val = 1.35f;
+                } else if (isProd && highSurplus) {
+                    val = 1.05f;
+                }
+
+                // sub_id encodes: (cityId << 2) | 2 (building purchase)
+                Candidate c = MakeCandidate(b, (pCity->GetID() << 2) | 2, pCity->getX(), pCity->getY(),
+                                            empire_detail::SafeStr(pkB->GetType(), "BUY_BLDG"));
+                const float costRatio = empire_detail::ClampF(static_cast<float>(cost) / static_cast<float>(std::max(1, budget)), 0.0f, 1.0f);
+                c.feat[0] = val;
+                c.feat[1] = costRatio;
+                c.feat[2] = urg;
+                c.feat[3] = 1.0f - costRatio;
+                c.feat[4] = isSci ? 1.0f : 0.4f;
+                c.feat[6] = costRatio;
+                c.feat[9] = isSci ? 1.0f : 0.0f;
+                c.feat[10] = isHap ? 1.0f : 0.0f;
+                c.prior_score = 0.40f * val + 0.30f * urg - 0.30f * costRatio;
+                cands.push_back(c);
+            }
+        }
+
+        if (cands.size() <= 1) continue;
+
+        empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX);
+        const DecisionContext ctx = empire_detail::BuildEmpireContext(
+            kPlayer, SUB_CITY_PURCHASE, static_cast<int>(ePurchaseYield), &summary);
+        int idx = brain.SelectCandidate(ctx, cands);
+        if (idx < 0 || idx >= static_cast<int>(cands.size())) idx = 0;
+        const Candidate& chosen = cands[static_cast<size_t>(idx)];
+        if (chosen.id < 0) continue; // Chose HOLD
+
+        const int kind   = chosen.sub_id & 3;
+        const int cityId = chosen.sub_id >> 2;
+        CvCity* pTargetCity = kPlayer.getCity(cityId);
+        if (pTargetCity == NULL) continue;
+
+        {
+            NeuralOrderScope scope(ePlayer, SUB_CITY_PURCHASE);
+            bool ok = false;
+            if (kind == 1) {
+                CvUnit* pNewUnit = pTargetCity->PurchaseUnit(static_cast<UnitTypes>(chosen.id), ePurchaseYield);
+                ok = (pNewUnit != NULL);
+            } else if (kind == 2) {
+                ok = pTargetCity->PurchaseBuilding(static_cast<BuildingTypes>(chosen.id), ePurchaseYield);
+            }
+            audit.RecordOrderExecution(ePlayer, SUB_CITY_PURCHASE,
+                                       (ePurchaseYield == YIELD_GOLD) ? "Empire::GoldPurchase" : "Empire::FaithPurchase",
+                                       ok, turn);
+        }
+    }
+
+    // 3D-2: Key adjacent resource tile buys (at most 1 plot buy per turn when affordable).
+    const int goldNow = (kPlayer.GetTreasury() != NULL) ? kPlayer.GetTreasury()->GetGold() : 0;
+    if (goldNow >= 160 && summary.net_gpt >= 0) {
+        std::vector<Candidate> cands;
+        cands.reserve(32);
+
+        Candidate cHold = MakeCandidate(-1, 0, -1, -1, "HOLD_TILE_BUY");
+        cHold.feat[0] = (goldNow < 400) ? 1.05f : 0.70f;
+        cHold.feat[3] = 0.75f;
+        cHold.prior_score = (goldNow < 400) ? 0.50f : 0.25f;
+        cands.push_back(cHold);
+
+        int iCityLoop = 0;
+        for (CvCity* pCity = kPlayer.firstCity(&iCityLoop); pCity != NULL; pCity = kPlayer.nextCity(&iCityLoop)) {
+            if (pCity->IsPuppet() || pCity->IsRazing() || pCity->IsResistance()) continue;
+            if (!pCity->CanBuyAnyPlot()) continue;
+
+            const int maxDist = std::min(3, std::max(1, pCity->getBuyPlotDistance()));
+            const int cx = pCity->getX();
+            const int cy = pCity->getY();
+            for (int dx = -maxDist; dx <= maxDist; ++dx) {
+                for (int dy = -maxDist; dy <= maxDist; ++dy) {
+                    CvPlot* pPlot = plotXYWithRangeCheck(cx, cy, dx, dy, maxDist);
+                    if (pPlot == NULL || !pPlot->isRevealed(eTeam)) continue;
+                    const int px = pPlot->getX();
+                    const int py = pPlot->getY();
+                    if (!pCity->CanBuyPlot(px, py, false)) continue;
+
+                    const int cost = pCity->GetBuyPlotCost(px, py);
+                    if (cost <= 0 || cost > goldNow) continue;
+
+                    const ResourceTypes eRes = pPlot->getResourceType(eTeam);
+                    const CvResourceInfo* pkRes = (eRes != NO_RESOURCE) ? GC.getResourceInfo(eRes) : NULL;
+                    const bool isLuxury    = (pkRes != NULL && pkRes->getResourceUsage() == RESOURCEUSAGE_LUXURY);
+                    const bool isStrategic = (pkRes != NULL && pkRes->getResourceUsage() == RESOURCEUSAGE_STRATEGIC);
+                    const bool isBonus     = (pkRes != NULL && pkRes->getResourceUsage() == RESOURCEUSAGE_BONUS);
+                    const int yieldSum     = pPlot->getYield(YIELD_FOOD) + pPlot->getYield(YIELD_PRODUCTION) +
+                                             pPlot->getYield(YIELD_GOLD);
+                    // Only consider plots with a resource or high natural yield.
+                    if (!isLuxury && !isStrategic && !isBonus && yieldSum < 4) continue;
+
+                    const float costRatio = empire_detail::ClampF(
+                        static_cast<float>(cost) / static_cast<float>(std::max(1, goldNow)), 0.0f, 1.0f);
+                    float val = 0.20f * static_cast<float>(yieldSum);
+                    float urg = 0.0f;
+                    if (isLuxury)    { val += 1.25f; urg += (summary.is_unhappy ? 1.0f : 0.4f); }
+                    if (isStrategic) { val += 1.05f; urg += (summary.num_major_wars > 0 ? 0.8f : 0.3f); }
+                    if (isBonus)     { val += 0.55f; }
+
+                    Candidate c = MakeCandidate(pPlot->GetPlotIndex(), pCity->GetID(), px, py,
+                                                isLuxury ? "BUY_LUX_PLOT" : (isStrategic ? "BUY_STRAT_PLOT" : "BUY_YIELD_PLOT"));
+                    c.feat[0] = empire_detail::ClampF(val, 0.0f, 3.0f);
+                    c.feat[1] = costRatio;
+                    c.feat[2] = urg;
+                    c.feat[3] = 1.0f - costRatio;
+                    c.feat[4] = empire_detail::ClampF(static_cast<float>(yieldSum) / 6.0f, 0.0f, 1.5f);
+                    c.feat[6] = isLuxury ? 1.0f : 0.0f;
+                    c.feat[7] = isStrategic ? 1.0f : 0.0f;
+                    c.feat[8] = isBonus ? 1.0f : 0.0f;
+                    c.prior_score = 0.40f * val + 0.25f * urg - 0.35f * costRatio;
+                    cands.push_back(c);
+                }
+            }
+        }
+
+        if (cands.size() > 1) {
+            empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX);
+            const DecisionContext ctx = empire_detail::BuildEmpireContext(
+                kPlayer, SUB_CITY_PURCHASE, 99, &summary);
+            int idx = brain.SelectCandidate(ctx, cands);
+            if (idx < 0 || idx >= static_cast<int>(cands.size())) idx = 0;
+            const Candidate& chosen = cands[static_cast<size_t>(idx)];
+            if (chosen.id >= 0) {
+                CvCity* pTargetCity = kPlayer.getCity(chosen.sub_id);
+                if (pTargetCity != NULL && pTargetCity->CanBuyPlot(chosen.x, chosen.y, false)) {
+                    NeuralOrderScope scope(ePlayer, SUB_CITY_PURCHASE);
+                    pTargetCity->BuyPlot(chosen.x, chosen.y, false);
+                    const CvPlot* pBought = GC.getMap().plot(chosen.x, chosen.y);
+                    const bool ok = (pBought != NULL && pBought->getOwner() == ePlayer);
+                    audit.RecordOrderExecution(ePlayer, SUB_CITY_PURCHASE, "Empire::BuyPlot", ok, turn);
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 4. Social Policies, Ideology, Free Tenets, Free Great People & Religion
+// ============================================================================
+
+template <typename BrainT, typename AuditT>
+inline void RunPoliciesAndReligion(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
+    if (!kPlayer.isAlive() || kPlayer.isBarbarian() || kPlayer.isMinorCiv()) {
+        return;
+    }
+
+    const PlayerTypes ePlayer = kPlayer.GetID();
+    const int turn = GC.getGame().getGameTurn();
+    const empire_detail::EmpireProdSummary summary = empire_detail::CollectEmpireSummary(kPlayer);
+
+    // ------------------------------------------------------------------------
+    // Part 4A: Ideology Selection (SUB_POLICY_CIVICS)
+    // ------------------------------------------------------------------------
+    CvPlayerPolicies* pPolicies = kPlayer.GetPlayerPolicies();
+    if (pPolicies != NULL && !GC.getGame().isOption(GAMEOPTION_NO_POLICIES)) {
+        if (pPolicies->IsTimeToChooseIdeology() &&
+            pPolicies->GetLateGamePolicyTree() == NO_POLICY_BRANCH_TYPE) {
+
+            // Respect Vassal constraint: vassals must adopt master's ideology if master has one.
+            PolicyBranchTypes eForcedMasterIdeology = NO_POLICY_BRANCH_TYPE;
+            const TeamTypes eMasterTeam = GET_TEAM(kPlayer.getTeam()).GetMaster();
+            if (eMasterTeam != NO_TEAM) {
+                const std::vector<PlayerTypes>& vMasterPlayers = GET_TEAM(eMasterTeam).getPlayers();
+                for (size_t i = 0; i < vMasterPlayers.size(); ++i) {
+                    const CvPlayer& kMaster = GET_PLAYER(vMasterPlayers[i]);
+                    if (kMaster.isAlive() && kMaster.getNumCities() > 0 && kMaster.GetPlayerPolicies() != NULL) {
+                        const PolicyBranchTypes eMI = kMaster.GetPlayerPolicies()->GetLateGamePolicyTree();
+                        if (eMI != NO_POLICY_BRANCH_TYPE) {
+                            eForcedMasterIdeology = eMI;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            std::vector<Candidate> cands;
+            const int nBranches = GC.getNumPolicyBranchInfos();
+            for (int b = 0; b < nBranches; ++b) {
+                const PolicyBranchTypes eBranch = static_cast<PolicyBranchTypes>(b);
+                const CvPolicyBranchEntry* pkBranch = GC.getPolicyBranchInfo(eBranch);
+                if (pkBranch == NULL || !pkBranch->IsPurchaseByLevel()) continue;
+                if (eForcedMasterIdeology != NO_POLICY_BRANCH_TYPE && eBranch != eForcedMasterIdeology) continue;
+                if (!pPolicies->CanAdoptIdeology(eBranch) && eForcedMasterIdeology == NO_POLICY_BRANCH_TYPE) continue;
+
+                // Count early-adopter bonus (whether any other major civ already adopted this ideology).
+                int otherAdopters = 0;
+                for (int p = 0; p < MAX_MAJOR_CIVS; ++p) {
+                    const CvPlayer& kOther = GET_PLAYER(static_cast<PlayerTypes>(p));
+                    if (kOther.GetID() == ePlayer || !kOther.isAlive() || kOther.GetPlayerPolicies() == NULL) continue;
+                    if (kOther.GetPlayerPolicies()->GetLateGamePolicyTree() == eBranch) {
+                        ++otherAdopters;
+                    }
+                }
+
+                Candidate c = MakeCandidate(b, 1, -1, -1, empire_detail::SafeStr(pkBranch->GetType(), "IDEOLOGY"));
+                const float earlyBonus = (otherAdopters == 0) ? 0.65f : (otherAdopters == 1 ? 0.30f : 0.0f);
+                c.feat[0] = 0.80f + earlyBonus;
+                c.feat[1] = 0.0f;
+                c.feat[2] = 0.50f;
+                c.feat[3] = 1.0f;
+                c.feat[4] = earlyBonus;
+                c.feat[6] = static_cast<float>(otherAdopters) / 4.0f;
+                c.prior_score = 0.50f + earlyBonus;
+                cands.push_back(c);
+            }
+
+            if (!cands.empty()) {
+                // Honor IsAdoptionFreeTech() trait (e.g. Poland/VP traits) without calling CP AI.
+                if (kPlayer.GetPlayerTraits() != NULL && kPlayer.GetPlayerTraits()->IsAdoptionFreeTech()) {
+                    kPlayer.SetNumFreeTechs(kPlayer.GetNumFreeTechs() + 1);
+                }
+
+                const DecisionContext ctx = empire_detail::BuildEmpireContext(
+                    kPlayer, SUB_POLICY_CIVICS, 1, &summary);
+                int idx = brain.SelectCandidate(ctx, cands);
+                if (idx < 0 || idx >= static_cast<int>(cands.size())) idx = 0;
+                const PolicyBranchTypes eChosen = static_cast<PolicyBranchTypes>(cands[static_cast<size_t>(idx)].id);
+
+                {
+                    NeuralOrderScope scope(ePlayer, SUB_POLICY_CIVICS);
+                    pPolicies->SetPolicyBranchUnlocked(eChosen, true, false);
+                    const bool ok = (pPolicies->GetLateGamePolicyTree() == eChosen);
+                    audit.RecordOrderExecution(ePlayer, SUB_POLICY_CIVICS, "Empire::AdoptIdeology", ok, turn);
+                }
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // Part 4B: Regular Social Policies, Branches & Free Tenets
+        // --------------------------------------------------------------------
+        int policyGuard = 0;
+        const int nBranches = GC.getNumPolicyBranchInfos();
+        const int nPolicies = GC.getNumPolicyInfos();
+
+        while (policyGuard < 16) {
+            ++policyGuard;
+            const int freeTenets   = kPlayer.GetNumFreeTenets();
+            const int freePolicies = kPlayer.GetNumFreePolicies();
+            const int nextCost     = kPlayer.getNextPolicyCost();
+            const int cultureX100  = kPlayer.getJONSCultureTimes100();
+            const bool canBuyRegular = (freePolicies > 0) || (nextCost > 0 && cultureX100 >= nextCost * 100);
+            const bool onlyFreeTenets = (freeTenets > 0 && !canBuyRegular);
+
+            if (!canBuyRegular && freeTenets <= 0) {
+                break;
+            }
+
+            std::vector<Candidate> cands;
+            cands.reserve(48);
+
+            // Unlockable non-ideology policy branches (sub_id == 0 => branch unlock).
+            if (!onlyFreeTenets) {
+                for (int b = 0; b < nBranches; ++b) {
+                    const PolicyBranchTypes eBranch = static_cast<PolicyBranchTypes>(b);
+                    const CvPolicyBranchEntry* pkBranch = GC.getPolicyBranchInfo(eBranch);
+                    if (pkBranch == NULL || pkBranch->IsPurchaseByLevel()) continue;
+                    if (pPolicies->IsPolicyBranchUnlocked(eBranch)) continue;
+                    if (!pPolicies->CanUnlockPolicyBranch(eBranch)) continue;
+
+                    const int numUnlocked = pPolicies->GetNumPolicyBranchesUnlocked();
+                    // Prefer finishing started branches before opening too many new ones.
+                    const float openVal = (numUnlocked == 0) ? 1.35f : (numUnlocked <= 2 ? 0.75f : 0.40f);
+                    Candidate c = MakeCandidate(b, 0, -1, -1, empire_detail::SafeStr(pkBranch->GetType(), "BRANCH"));
+                    c.feat[0] = openVal;
+                    c.feat[2] = (numUnlocked == 0) ? 0.80f : 0.20f;
+                    c.feat[3] = 0.60f;
+                    c.feat[4] = 0.60f;
+                    c.feat[6] = 1.0f; // is_branch_opener
+                    c.feat[7] = empire_detail::ClampF(static_cast<float>(pkBranch->GetEraPrereq()) / 7.0f, 0.0f, 1.5f);
+                    c.prior_score = openVal;
+                    cands.push_back(c);
+                }
+            }
+
+            // Adoptable policies & ideology tenets (sub_id == 1 => doAdoptPolicy).
+            for (int p = 0; p < nPolicies; ++p) {
+                const PolicyTypes ePolicy = static_cast<PolicyTypes>(p);
+                const CvPolicyEntry* pkPol = GC.getPolicyInfo(ePolicy);
+                if (pkPol == NULL) continue;
+                if (pPolicies->HasPolicy(ePolicy)) continue;
+                if (!kPlayer.canAdoptPolicy(ePolicy)) continue;
+
+                const PolicyBranchTypes eBranch = static_cast<PolicyBranchTypes>(pkPol->GetPolicyBranchType());
+                const CvPolicyBranchEntry* pkBranch =
+                    (eBranch != NO_POLICY_BRANCH_TYPE) ? GC.getPolicyBranchInfo(eBranch) : NULL;
+                const bool isTenet = (pkBranch != NULL && pkBranch->IsPurchaseByLevel());
+                if (onlyFreeTenets && !isTenet) continue;
+
+                const int level = pkPol->GetLevel();
+                const int ownedInBranch = (eBranch != NO_POLICY_BRANCH_TYPE)
+                                              ? pPolicies->GetNumPoliciesOwnedInBranch(eBranch)
+                                              : 0;
+                const float sciMod  = static_cast<float>(pkPol->GetYieldModifier(YIELD_SCIENCE) +
+                                                         pkPol->GetCityYieldChange(YIELD_SCIENCE) +
+                                                         pkPol->GetCapitalYieldChange(YIELD_SCIENCE));
+                const float prodMod = static_cast<float>(pkPol->GetYieldModifier(YIELD_PRODUCTION) +
+                                                         pkPol->GetCityYieldChange(YIELD_PRODUCTION) +
+                                                         pkPol->GetCapitalYieldChange(YIELD_PRODUCTION));
+                const float foodMod = static_cast<float>(pkPol->GetYieldModifier(YIELD_FOOD) +
+                                                         pkPol->GetCityYieldChange(YIELD_FOOD) +
+                                                         pkPol->GetCapitalYieldChange(YIELD_FOOD));
+                const float goldMod = static_cast<float>(pkPol->GetYieldModifier(YIELD_GOLD) +
+                                                         pkPol->GetCityYieldChange(YIELD_GOLD));
+
+                const float val = 0.85f + 0.12f * static_cast<float>(ownedInBranch) +
+                                  (isTenet ? 0.35f + 0.20f * static_cast<float>(level) : 0.0f) +
+                                  0.04f * (sciMod + prodMod + foodMod) + 0.02f * goldMod;
+
+                Candidate c = MakeCandidate(p, 1, -1, -1, empire_detail::SafeStr(pkPol->GetType(), "POLICY"));
+                c.feat[0]  = empire_detail::ClampF(val, 0.0f, 3.5f);
+                c.feat[1]  = 0.0f;
+                c.feat[2]  = isTenet ? 0.60f : 0.25f;
+                c.feat[3]  = 0.70f;
+                c.feat[4]  = empire_detail::ClampF(0.10f * (sciMod + foodMod + prodMod), 0.0f, 2.0f);
+                c.feat[6]  = 0.0f; // is_policy
+                c.feat[7]  = isTenet ? 1.0f : 0.0f;
+                c.feat[8]  = empire_detail::ClampF(static_cast<float>(level) / 3.0f, 0.0f, 1.5f);
+                c.feat[9]  = empire_detail::ClampF(static_cast<float>(ownedInBranch) / 5.0f, 0.0f, 1.5f);
+                c.feat[10] = empire_detail::ClampF(sciMod / 15.0f, 0.0f, 2.0f);
+                c.feat[11] = empire_detail::ClampF(prodMod / 15.0f, 0.0f, 2.0f);
+                c.feat[12] = empire_detail::ClampF(foodMod / 15.0f, 0.0f, 2.0f);
+                c.prior_score = val;
+                cands.push_back(c);
+            }
+
+            if (cands.empty()) {
+                if (freePolicies > 0 || freeTenets > 0) {
+                    audit.RecordUnhandledEvent(ePlayer, SUB_POLICY_CIVICS, turn, "Policy_NoLegalCandidate");
+                }
+                break;
+            }
+
+            empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX);
+            const DecisionContext ctx = empire_detail::BuildEmpireContext(
+                kPlayer, SUB_POLICY_CIVICS, policyGuard, &summary);
+            int idx = brain.SelectCandidate(ctx, cands);
+            if (idx < 0 || idx >= static_cast<int>(cands.size())) idx = 0;
+            const Candidate& chosen = cands[static_cast<size_t>(idx)];
+
+            const int prevOwned = pPolicies->GetNumPoliciesOwned();
+            const int prevBranches = pPolicies->GetNumPolicyBranchesUnlocked();
+            {
+                NeuralOrderScope scope(ePlayer, SUB_POLICY_CIVICS);
+                if (chosen.sub_id == 0) {
+                    pPolicies->DoUnlockPolicyBranch(static_cast<PolicyBranchTypes>(chosen.id));
+                } else {
+                    kPlayer.doAdoptPolicy(static_cast<PolicyTypes>(chosen.id));
+                }
+                const bool progressed = (pPolicies->GetNumPoliciesOwned() > prevOwned) ||
+                                        (pPolicies->GetNumPolicyBranchesUnlocked() > prevBranches) ||
+                                        (kPlayer.GetNumFreePolicies() < freePolicies) ||
+                                        (kPlayer.GetNumFreeTenets() < freeTenets) ||
+                                        (kPlayer.getJONSCultureTimes100() < cultureX100);
+                audit.RecordOrderExecution(ePlayer, SUB_POLICY_CIVICS,
+                                           chosen.sub_id == 0 ? "Empire::UnlockBranch" : "Empire::AdoptPolicy",
+                                           progressed, turn);
+                if (!progressed) {
+                    break;
+                }
+            }
+        }
+    }
+
+    // If policy adoption granted a free tech, resolve it immediately so nothing blocks.
+    if (kPlayer.GetNumFreeTechs() > 0) {
+        RunResearch(kPlayer, brain, audit);
+    }
+
+    // ------------------------------------------------------------------------
+    // Part 4C: Free Great People (SUB_GREAT_PEOPLE)
+    // ------------------------------------------------------------------------
+    {
+        static const char* kGreatPersonClasses[] = {
+            "UNITCLASS_SCIENTIST",
+            "UNITCLASS_ENGINEER",
+            "UNITCLASS_WRITER",
+            "UNITCLASS_ARTIST",
+            "UNITCLASS_MUSICIAN",
+            "UNITCLASS_MERCHANT",
+            "UNITCLASS_GREAT_GENERAL",
+            "UNITCLASS_GREAT_ADMIRAL",
+            "UNITCLASS_PROPHET",
+            "UNITCLASS_GREAT_DIPLOMAT"
+        };
+        const int nGPClasses = static_cast<int>(sizeof(kGreatPersonClasses) / sizeof(kGreatPersonClasses[0]));
+
+        int gpGuard = 0;
+        while (kPlayer.GetNumFreeGreatPeople() > 0 && gpGuard < 8) {
+            ++gpGuard;
+            CvCity* pSpawnCity = kPlayer.getCapitalCity();
+            if (pSpawnCity == NULL) {
+                int iLoop = 0;
+                pSpawnCity = kPlayer.firstCity(&iLoop);
+            }
+            if (pSpawnCity == NULL || pSpawnCity->GetCityCitizens() == NULL) {
+                audit.RecordUnhandledEvent(ePlayer, SUB_GREAT_PEOPLE, turn, "FreeGP_NoCity");
+                break;
+            }
+
+            std::vector<Candidate> cands;
+            cands.reserve(static_cast<size_t>(nGPClasses));
+            for (int g = 0; g < nGPClasses; ++g) {
+                const UnitTypes eGP = kPlayer.GetSpecificUnitType(kGreatPersonClasses[g], true);
+                if (eGP == NO_UNIT) continue;
+                const CvUnitEntry* pkU = GC.getUnitInfo(eGP);
+                if (pkU == NULL) continue;
+
+                // Great Scientist & Engineer are universally strong; Prophet useful before religion.
+                float val = 0.70f;
+                if (g == 0) val = 1.45f; // Scientist
+                else if (g == 1) val = 1.25f; // Engineer
+                else if (g == 2 || g == 3) val = 0.90f; // Writer / Artist
+                else if (g == 6 && summary.num_major_wars > 0) val = 1.15f; // General during war
+                else if (g == 8 && kPlayer.GetReligions() != NULL && !kPlayer.GetReligions()->HasCreatedReligion()) {
+                    val = 1.20f; // Prophet when no religion yet
+                }
+
+                Candidate c = MakeCandidate(static_cast<int>(eGP), g, pSpawnCity->getX(), pSpawnCity->getY(),
+                                            empire_detail::SafeStr(pkU->GetType(), kGreatPersonClasses[g]));
+                c.feat[0] = val;
+                c.feat[2] = (g == 0) ? 0.6f : (g == 6 && summary.num_major_wars > 0 ? 0.8f : 0.2f);
+                c.feat[3] = 1.0f;
+                c.feat[4] = (g == 0 || g == 1) ? 0.9f : 0.4f;
+                c.feat[6 + (g < 10 ? g : 9)] = 1.0f;
+                c.prior_score = val;
+                cands.push_back(c);
+            }
+
+            if (cands.empty()) {
+                audit.RecordUnhandledEvent(ePlayer, SUB_GREAT_PEOPLE, turn, "FreeGP_NoValidUnitType");
+                break;
+            }
+
+            const DecisionContext ctx = empire_detail::BuildEmpireContext(
+                kPlayer, SUB_GREAT_PEOPLE, gpGuard, &summary);
+            int idx = brain.SelectCandidate(ctx, cands);
+            if (idx < 0 || idx >= static_cast<int>(cands.size())) idx = 0;
+            const UnitTypes eChosenGP = static_cast<UnitTypes>(cands[static_cast<size_t>(idx)].id);
+
+            {
+                NeuralOrderScope scope(ePlayer, SUB_GREAT_PEOPLE);
+                pSpawnCity->GetCityCitizens()->DoSpawnGreatPerson(
+                    eChosenGP, true, false, MOD_GLOBAL_TRULY_FREE_GP);
+                kPlayer.ChangeNumFreeGreatPeople(-1);
+                audit.RecordOrderExecution(ePlayer, SUB_GREAT_PEOPLE, "Empire::FreeGreatPerson", true, turn);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Part 4D: Religion — Pantheon, Found, Enhance & Reformation (SUB_RELIGION)
+    // ------------------------------------------------------------------------
+    if (GC.getGame().isOption(GAMEOPTION_NO_RELIGION)) {
+        return;
+    }
+    CvGameReligions* pGameReligions = GC.getGame().GetGameReligions();
+    CvPlayerReligions* pPlayerReligions = kPlayer.GetReligions();
+    if (pGameReligions == NULL || pPlayerReligions == NULL) {
+        return;
+    }
+
+    // 4D-1: Found Pantheon when legal.
+    if (pGameReligions->CanCreatePantheon(ePlayer, true) == CvGameReligions::FOUNDING_OK) {
+        const std::vector<BeliefTypes> vPantheons = pGameReligions->GetAvailablePantheonBeliefs(ePlayer);
+        const BeliefTypes eBestPantheon = empire_detail::SelectBeliefFromList(
+            kPlayer, brain, summary, vPantheons, 0);
+        if (eBestPantheon != NO_BELIEF) {
+            NeuralOrderScope scope(ePlayer, SUB_RELIGION);
+            pGameReligions->FoundPantheon(ePlayer, eBestPantheon);
+            audit.RecordOrderExecution(ePlayer, SUB_RELIGION, "Empire::FoundPantheon",
+                                       pPlayerReligions->HasCreatedPantheon(), turn);
+        }
+    }
+
+    // 4D-2: Found Religion (pending IsFoundingReligion flag OR Great Prophet on a city).
+    {
+        CvUnit* pProphetFound = NULL;
+        CvCity* pHolyCity = NULL;
+
+        // Collect first eligible Great Prophet able to found a religion.
+        int iUnitLoop = 0;
+        for (CvUnit* pU = kPlayer.firstUnit(&iUnitLoop); pU != NULL; pU = kPlayer.nextUnit(&iUnitLoop)) {
+            if (pU->IsDead() || pU->isDelayedDeath() || pU->plot() == NULL) continue;
+            if (pU->CanFoundReligion(pU->plot()) && pU->plot()->getPlotCity() != NULL) {
+                pProphetFound = pU;
+                pHolyCity = pU->plot()->getPlotCity();
+                break;
+            }
+        }
+        if (pProphetFound == NULL && pPlayerReligions->IsFoundingReligion()) {
+            pHolyCity = kPlayer.getCapitalCity();
+            if (pHolyCity == NULL) {
+                int iCLoop = 0;
+                pHolyCity = kPlayer.firstCity(&iCLoop);
+            }
+        }
+
+        if (pHolyCity != NULL && !pPlayerReligions->HasCreatedReligion()) {
+            const ReligionTypes eReligion = pGameReligions->GetReligionToFound(ePlayer);
+            if (eReligion != NO_RELIGION) {
+                BeliefTypes eBeliefs[4] = {NO_BELIEF, NO_BELIEF, NO_BELIEF, NO_BELIEF};
+                int bIdx = 0;
+                if (!pPlayerReligions->HasCreatedPantheon()) {
+                    eBeliefs[bIdx++] = empire_detail::SelectBeliefFromList(
+                        kPlayer, brain, summary,
+                        pGameReligions->GetAvailablePantheonBeliefs(ePlayer), 0);
+                }
+                eBeliefs[bIdx++] = empire_detail::SelectBeliefFromList(
+                    kPlayer, brain, summary,
+                    pGameReligions->GetAvailableFounderBeliefs(ePlayer, eReligion), 1,
+                    eBeliefs[0]);
+                eBeliefs[bIdx++] = empire_detail::SelectBeliefFromList(
+                    kPlayer, brain, summary,
+                    pGameReligions->GetAvailableFollowerBeliefs(ePlayer, eReligion), 2,
+                    eBeliefs[0], eBeliefs[1]);
+                if (bIdx < 4 && kPlayer.GetPlayerTraits() != NULL &&
+                    kPlayer.GetPlayerTraits()->IsBonusReligiousBelief()) {
+                    eBeliefs[bIdx++] = empire_detail::SelectBeliefFromList(
+                        kPlayer, brain, summary,
+                        pGameReligions->GetAvailableBonusBeliefs(ePlayer, eReligion), 3,
+                        eBeliefs[0], eBeliefs[1], eBeliefs[2]);
+                }
+
+                if (pGameReligions->CanFoundReligion(
+                        ePlayer, eReligion, NULL,
+                        eBeliefs[0], eBeliefs[1], eBeliefs[2], eBeliefs[3],
+                        pHolyCity) == CvGameReligions::FOUNDING_OK) {
+                    NeuralOrderScope scope(ePlayer, SUB_RELIGION);
+                    pGameReligions->FoundReligion(
+                        ePlayer, eReligion, NULL,
+                        eBeliefs[0], eBeliefs[1], eBeliefs[2], eBeliefs[3],
+                        pHolyCity);
+                    pPlayerReligions->SetFoundingReligion(false);
+                    if (pProphetFound != NULL) {
+                        empire_detail::ConsumeProphetAfterAction(kPlayer, pProphetFound, true);
+                    }
+                    audit.RecordOrderExecution(ePlayer, SUB_RELIGION, "Empire::FoundReligion",
+                                               pPlayerReligions->HasCreatedReligion(), turn);
+                }
+            }
+        }
+    }
+
+    // 4D-3: Enhance Religion (any owned Great Prophet able to enhance).
+    {
+        CvUnit* pProphetEnhance = NULL;
+        int iUnitLoop = 0;
+        for (CvUnit* pU = kPlayer.firstUnit(&iUnitLoop); pU != NULL; pU = kPlayer.nextUnit(&iUnitLoop)) {
+            if (pU->IsDead() || pU->isDelayedDeath() || pU->plot() == NULL) continue;
+            if (pU->CanEnhanceReligion(pU->plot()) && pU->plot()->getPlotCity() != NULL) {
+                pProphetEnhance = pU;
+                break;
+            }
+        }
+
+        if (pProphetEnhance != NULL) {
+            const ReligionTypes eOwnedReligion = pPlayerReligions->GetOwnedReligion();
+            if (eOwnedReligion != NO_RELIGION) {
+                const BeliefTypes eFollower = empire_detail::SelectBeliefFromList(
+                    kPlayer, brain, summary,
+                    pGameReligions->GetAvailableFollowerBeliefs(ePlayer, eOwnedReligion), 2);
+                const BeliefTypes eEnhancer = empire_detail::SelectBeliefFromList(
+                    kPlayer, brain, summary,
+                    pGameReligions->GetAvailableEnhancerBeliefs(ePlayer, eOwnedReligion), 4,
+                    eFollower);
+
+                if (pGameReligions->CanEnhanceReligion(ePlayer, eOwnedReligion, eFollower, eEnhancer) ==
+                    CvGameReligions::FOUNDING_OK) {
+                    NeuralOrderScope scope(ePlayer, SUB_RELIGION);
+                    pGameReligions->EnhanceReligion(ePlayer, eOwnedReligion, eFollower, eEnhancer);
+                    empire_detail::ConsumeProphetAfterAction(kPlayer, pProphetEnhance, false);
+                    audit.RecordOrderExecution(ePlayer, SUB_RELIGION, "Empire::EnhanceReligion", true, turn);
+                }
+            }
+        }
+    }
+
+    // 4D-4: Reformation Belief (when unlocked by policy/trait and not yet picked).
+    {
+        const ReligionTypes eOwnedReligion = pPlayerReligions->GetOwnedReligion();
+        const bool canReform = (eOwnedReligion != NO_RELIGION &&
+                                !pGameReligions->HasAddedReformationBelief(ePlayer) &&
+                                ((pPolicies != NULL && pPolicies->HasPolicyGrantingReformationBelief()) ||
+                                 kPlayer.IsReformation()));
+        if (canReform) {
+            const BeliefTypes eRef = empire_detail::SelectBeliefFromList(
+                kPlayer, brain, summary,
+                pGameReligions->GetAvailableReformationBeliefs(ePlayer, eOwnedReligion), 5);
+            if (eRef != NO_BELIEF) {
+                NeuralOrderScope scope(ePlayer, SUB_RELIGION);
+                pGameReligions->AddReformationBelief(ePlayer, eOwnedReligion, eRef);
+                audit.RecordOrderExecution(ePlayer, SUB_RELIGION, "Empire::ReformationBelief",
+                                           pGameReligions->HasAddedReformationBelief(ePlayer), turn);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 5. Trade Route Controller (Internal Food/Prod & External Gold/Science)
+// ============================================================================
+
+template <typename BrainT, typename AuditT>
+inline void RunTradeRoutes(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
+    if (!kPlayer.isAlive() || kPlayer.isBarbarian() || kPlayer.isMinorCiv()) {
+        return;
+    }
+    CvPlayerTrade* pTrade = kPlayer.GetTrade();
+    if (pTrade == NULL) {
+        return;
+    }
+
+    const PlayerTypes ePlayer = kPlayer.GetID();
+    const TeamTypes eTeam = kPlayer.getTeam();
+    const CvTeam& kTeam = GET_TEAM(eTeam);
+    const int turn = GC.getGame().getGameTurn();
+    const empire_detail::EmpireProdSummary summary = empire_detail::CollectEmpireSummary(kPlayer);
+
+    // Snapshot idle trade unit IDs first (makeTradeRoute destroys the unit on success).
+    std::vector<int> idleTradeUnitIds;
+    {
+        int iUnitLoop = 0;
+        for (const CvUnit* pUnit = kPlayer.firstUnit(&iUnitLoop); pUnit != NULL; pUnit = kPlayer.nextUnit(&iUnitLoop)) {
+            if (pUnit->IsDead() || pUnit->isDelayedDeath()) continue;
+            if (!pUnit->isTrade()) continue;
+            if (pUnit->movesLeft() <= 0) continue;
+            idleTradeUnitIds.push_back(pUnit->GetID());
+        }
+    }
+
+    if (idleTradeUnitIds.empty()) {
+        return;
+    }
+
+    for (size_t uIdx = 0; uIdx < idleTradeUnitIds.size(); ++uIdx) {
+        CvUnit* pUnit = kPlayer.getUnit(idleTradeUnitIds[uIdx]);
+        if (pUnit == NULL || pUnit->IsDead() || pUnit->isDelayedDeath() || pUnit->movesLeft() <= 0) {
+            continue;
+        }
+        CvPlot* pOriginPlot = pUnit->plot();
+        CvCity* pOriginCity = (pOriginPlot != NULL) ? pOriginPlot->getPlotCity() : NULL;
+        if (pOriginPlot == NULL || pOriginCity == NULL) {
+            continue;
+        }
+
+        const DomainTypes eDomain = pUnit->getDomainType();
+        std::vector<Candidate> cands;
+        cands.reserve(48);
+
+        // 5A: Internal trade routes (Food & Production to other owned cities).
+        {
+            static const TradeConnectionType kInternalTypes[2] = {
+                TRADE_CONNECTION_FOOD,
+                TRADE_CONNECTION_PRODUCTION
+            };
+            int iDestLoop = 0;
+            for (CvCity* pDest = kPlayer.firstCity(&iDestLoop); pDest != NULL; pDest = kPlayer.nextCity(&iDestLoop)) {
+                if (pDest == pOriginCity || pDest->plot() == NULL) continue;
+                const int dx = pDest->getX();
+                const int dy = pDest->getY();
+
+                for (int k = 0; k < 2; ++k) {
+                    const TradeConnectionType eConnType = kInternalTypes[k];
+                    if (!pUnit->canMakeTradeRouteAt(pOriginPlot, dx, dy, eConnType)) continue;
+
+                    TradeConnection tmpConn;
+                    tmpConn.SetCities(pOriginCity, pDest);
+                    tmpConn.m_eDomain = eDomain;
+                    tmpConn.m_eConnectionType = eConnType;
+
+                    const YieldTypes ePrimaryYield = (eConnType == TRADE_CONNECTION_FOOD) ? YIELD_FOOD : YIELD_PRODUCTION;
+                    const float yieldVal = static_cast<float>(
+                        pTrade->GetTradeConnectionValueTimes100(tmpConn, ePrimaryYield, true)) / 100.0f;
+                    const float normYield = empire_detail::ClampF(yieldVal / 8.0f, 0.0f, 2.5f);
+                    const bool toCapital = pDest->isCapital();
+
+                    Candidate c = MakeCandidate(pDest->GetID(), static_cast<int>(eConnType), dx, dy,
+                                                (eConnType == TRADE_CONNECTION_FOOD) ? "TR_INT_FOOD" : "TR_INT_PROD");
+                    c.feat[0]  = 0.85f * normYield + (toCapital ? 0.35f : 0.0f);
+                    c.feat[1]  = 0.0f;
+                    c.feat[2]  = (summary.num_major_wars > 0) ? 0.45f : 0.15f; // Internal routes are safer during war!
+                    c.feat[3]  = 0.90f; // Safe internal route
+                    c.feat[4]  = normYield;
+                    c.feat[5]  = 0.0f;
+                    c.feat[6]  = (eConnType == TRADE_CONNECTION_FOOD) ? normYield : 0.0f;
+                    c.feat[7]  = (eConnType == TRADE_CONNECTION_PRODUCTION) ? normYield : 0.0f;
+                    c.feat[8]  = 0.0f; // gold
+                    c.feat[9]  = 0.0f; // science
+                    c.feat[10] = 1.0f; // is_internal
+                    c.feat[11] = toCapital ? 1.0f : 0.0f;
+                    c.feat[12] = (eDomain == DOMAIN_SEA) ? 1.0f : 0.0f;
+                    c.prior_score = 0.45f * normYield + (toCapital ? 0.25f : 0.0f);
+                    cands.push_back(c);
+                }
+            }
+        }
+
+        // 5B: External international trade routes (Gold & Science to met, non-at-war Major & Minor civs).
+        for (int p = 0; p < MAX_CIV_PLAYERS; ++p) {
+            const PlayerTypes eOther = static_cast<PlayerTypes>(p);
+            if (eOther == ePlayer) continue;
+            CvPlayer& kOther = GET_PLAYER(eOther);
+            if (!kOther.isAlive() || kOther.isBarbarian()) continue;
+            const TeamTypes eOtherTeam = kOther.getTeam();
+            if (eOtherTeam == eTeam) continue;
+            if (!kTeam.isHasMet(eOtherTeam) || kTeam.isAtWar(eOtherTeam)) continue;
+
+            int iDestLoop = 0;
+            for (CvCity* pDest = kOther.firstCity(&iDestLoop); pDest != NULL; pDest = kOther.nextCity(&iDestLoop)) {
+                if (pDest->plot() == NULL || !pDest->plot()->isRevealed(eTeam)) continue;
+                const int dx = pDest->getX();
+                const int dy = pDest->getY();
+                if (!pUnit->canMakeTradeRouteAt(pOriginPlot, dx, dy, TRADE_CONNECTION_INTERNATIONAL)) continue;
+
+                TradeConnection tmpConn;
+                tmpConn.SetCities(pOriginCity, pDest);
+                tmpConn.m_eDomain = eDomain;
+                tmpConn.m_eConnectionType = TRADE_CONNECTION_INTERNATIONAL;
+
+                const float goldVal = static_cast<float>(
+                    pTrade->GetTradeConnectionValueTimes100(tmpConn, YIELD_GOLD, true)) / 100.0f;
+                const float sciVal = static_cast<float>(
+                    pTrade->GetTradeConnectionValueTimes100(tmpConn, YIELD_SCIENCE, true)) / 100.0f;
+                const float normGold = empire_detail::ClampF(goldVal / 12.0f, 0.0f, 2.5f);
+                const float normSci  = empire_detail::ClampF(sciVal / 6.0f, 0.0f, 2.5f);
+
+                const bool isMinor = kOther.isMinorCiv();
+                const float val = 0.65f * normGold + 0.90f * normSci +
+                                  (summary.net_gpt < 5 ? 0.50f * normGold : 0.0f);
+
+                Candidate c = MakeCandidate(pDest->GetID(), static_cast<int>(TRADE_CONNECTION_INTERNATIONAL), dx, dy,
+                                            isMinor ? "TR_EXT_CS" : "TR_EXT_MAJOR");
+                c.feat[0]  = val;
+                c.feat[1]  = 0.0f;
+                c.feat[2]  = (summary.net_gpt < 0) ? 0.70f * normGold : 0.30f * normSci;
+                c.feat[3]  = isMinor ? 0.75f : 0.55f;
+                c.feat[4]  = normSci;
+                c.feat[5]  = (summary.num_major_wars > 0) ? 0.40f : 0.10f;
+                c.feat[6]  = 0.0f;
+                c.feat[7]  = 0.0f;
+                c.feat[8]  = normGold;
+                c.feat[9]  = normSci;
+                c.feat[10] = 0.0f; // is_external
+                c.feat[11] = isMinor ? 1.0f : 0.0f;
+                c.feat[12] = (eDomain == DOMAIN_SEA) ? 1.0f : 0.0f;
+                c.prior_score = 0.40f * normGold + 0.50f * normSci;
+                cands.push_back(c);
+            }
+        }
+
+        if (!cands.empty()) {
+            empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX);
+            const DecisionContext ctx = empire_detail::BuildEmpireContext(
+                kPlayer, SUB_TRADE_ROUTE, pUnit->GetID(), &summary);
+            int idx = brain.SelectCandidate(ctx, cands);
+            if (idx < 0 || idx >= static_cast<int>(cands.size())) idx = 0;
+            const Candidate& chosen = cands[static_cast<size_t>(idx)];
+            const TradeConnectionType eChosenType = static_cast<TradeConnectionType>(chosen.sub_id);
+
+            {
+                NeuralOrderScope scope(ePlayer, SUB_TRADE_ROUTE);
+                const bool ok = pUnit->makeTradeRoute(chosen.x, chosen.y, eChosenType);
+                audit.RecordOrderExecution(ePlayer, SUB_TRADE_ROUTE, "Empire::CreateTradeRoute", ok, turn);
+            }
+            continue;
+        }
+
+        // 5C: No legal route from current home city — try relocating trade unit to another owned city.
+        std::vector<Candidate> relocCands;
+        int iRelocLoop = 0;
+        for (CvCity* pOtherCity = kPlayer.firstCity(&iRelocLoop); pOtherCity != NULL;
+             pOtherCity = kPlayer.nextCity(&iRelocLoop)) {
+            if (pOtherCity == pOriginCity || pOtherCity->plot() == NULL) continue;
+            const int rx = pOtherCity->getX();
+            const int ry = pOtherCity->getY();
+            if (!pUnit->canChangeTradeUnitHomeCityAt(pOriginPlot, rx, ry)) continue;
+
+            const int potConns = pTrade->GetNumPotentialConnections(pOtherCity, eDomain, false);
+            if (potConns <= 0) continue;
+
+            Candidate c = MakeCandidate(pOtherCity->GetID(), -1, rx, ry, "TR_RELOCATE");
+            c.feat[0] = empire_detail::Log1pNorm(static_cast<float>(potConns), 3.0f);
+            c.feat[3] = 0.8f;
+            c.prior_score = c.feat[0];
+            relocCands.push_back(c);
+        }
+
+        if (!relocCands.empty()) {
+            empire_detail::TruncateCandidatesByPriority(relocCands, EMPIRE_K_MAX);
+            const DecisionContext ctx = empire_detail::BuildEmpireContext(
+                kPlayer, SUB_TRADE_ROUTE, pUnit->GetID(), &summary);
+            int idx = brain.SelectCandidate(ctx, relocCands);
+            if (idx < 0 || idx >= static_cast<int>(relocCands.size())) idx = 0;
+            const Candidate& chosen = relocCands[static_cast<size_t>(idx)];
+
+            {
+                NeuralOrderScope scope(ePlayer, SUB_TRADE_ROUTE);
+                const bool ok = pUnit->changeTradeUnitHomeCity(chosen.x, chosen.y);
+                audit.RecordOrderExecution(ePlayer, SUB_TRADE_ROUTE, "Empire::RelocateTradeUnit", ok, turn);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 6. Victory Launch, Espionage Spy Assignment & World Congress Controller
+// ============================================================================
+
+template <typename BrainT, typename AuditT>
+inline void RunVictoryAndMisc(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
+    if (!kPlayer.isAlive() || kPlayer.isBarbarian() || kPlayer.isMinorCiv()) {
+        return;
+    }
+
+    const PlayerTypes ePlayer = kPlayer.GetID();
+    const TeamTypes eTeam = kPlayer.getTeam();
+    const CvTeam& kTeam = GET_TEAM(eTeam);
+    const int turn = GC.getGame().getGameTurn();
+    const empire_detail::EmpireProdSummary summary = empire_detail::CollectEmpireSummary(kPlayer);
+
+    // ------------------------------------------------------------------------
+    // Part 6A: Spaceship Victory Launch
+    // ------------------------------------------------------------------------
+    const int nVictories = GC.getNumVictoryInfos();
+    for (int v = 0; v < nVictories; ++v) {
+        const VictoryTypes eVictory = static_cast<VictoryTypes>(v);
+        if (!GC.getGame().isVictoryValid(eVictory)) continue;
+        if (kTeam.canLaunch(eVictory)) {
+            NeuralOrderScope scope(ePlayer, SUB_ESPIONAGE_CONGRESS);
+            kPlayer.launch(eVictory);
+            audit.RecordOrderExecution(ePlayer, SUB_ESPIONAGE_CONGRESS, "Empire::SpaceshipLaunch", true, turn);
+            return;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Part 6B: Espionage — Assign Any Unassigned Spies (SUB_ESPIONAGE_CONGRESS)
+    // ------------------------------------------------------------------------
+    CvPlayerEspionage* pEsp = kPlayer.GetEspionage();
+    if (pEsp != NULL && !GC.getGame().isOption(GAMEOPTION_NO_ESPIONAGE)) {
+        const uint numSpies = static_cast<uint>(pEsp->m_aSpyList.size());
+        for (uint spyIdx = 0; spyIdx < numSpies; ++spyIdx) {
+            const CvEspionageSpy* pSpy = pEsp->GetSpyByID(spyIdx);
+            if (pSpy == NULL || pSpy->GetSpyState() != SPY_STATE_UNASSIGNED) continue;
+
+            std::vector<Candidate> cands;
+            cands.reserve(48);
+
+            // 1. Own top cities (counter-espionage).
+            {
+                int iLoop = 0;
+                for (CvCity* pCity = kPlayer.firstCity(&iLoop); pCity != NULL; pCity = kPlayer.nextCity(&iLoop)) {
+                    if (!pEsp->CanMoveSpyTo(pCity, spyIdx, false)) continue;
+                    const float popNorm = empire_detail::Log1pNorm(static_cast<float>(pCity->getPopulation()), 3.5f);
+                    const float val = (pCity->isCapital() ? 0.95f : 0.40f) + 0.30f * popNorm;
+                    Candidate c = MakeCandidate(pCity->GetID(), static_cast<int>(ePlayer) * 2 + 0,
+                                                pCity->getX(), pCity->getY(), "SPY_COUNTER_INTEL");
+                    c.feat[0] = val;
+                    c.feat[3] = 1.0f;
+                    c.feat[6] = 1.0f; // own city counter-intel
+                    c.feat[7] = popNorm;
+                    c.prior_score = val;
+                    cands.push_back(c);
+                }
+            }
+
+            // 2. Revealed foreign major civ cities (tech stealing / intrigue) & met City-States (rig elections).
+            for (int p = 0; p < MAX_CIV_PLAYERS; ++p) {
+                const PlayerTypes eOther = static_cast<PlayerTypes>(p);
+                if (eOther == ePlayer) continue;
+                CvPlayer& kOther = GET_PLAYER(eOther);
+                if (!kOther.isAlive() || kOther.isBarbarian()) continue;
+                if (!kTeam.isHasMet(kOther.getTeam())) continue;
+
+                const bool isMinor = kOther.isMinorCiv();
+                int iLoop = 0;
+                for (CvCity* pCity = kOther.firstCity(&iLoop); pCity != NULL; pCity = kOther.nextCity(&iLoop)) {
+                    if (pCity->plot() == NULL || !pCity->plot()->isRevealed(eTeam)) continue;
+                    if (!pEsp->CanMoveSpyTo(pCity, spyIdx, false)) continue;
+
+                    const float popNorm = empire_detail::Log1pNorm(static_cast<float>(pCity->getPopulation()), 3.5f);
+                    const bool isCap = pCity->isCapital();
+                    const float val = isMinor
+                                          ? (0.75f + 0.20f * popNorm)
+                                          : ((isCap ? 1.15f : 0.65f) + 0.35f * popNorm);
+                    Candidate c = MakeCandidate(pCity->GetID(), static_cast<int>(eOther) * 2 + 0,
+                                                pCity->getX(), pCity->getY(),
+                                                isMinor ? "SPY_RIG_CS" : "SPY_FOREIGN_INTEL");
+                    c.feat[0] = val;
+                    c.feat[2] = isCap ? 0.55f : 0.25f;
+                    c.feat[3] = isMinor ? 0.85f : 0.60f;
+                    c.feat[4] = popNorm;
+                    c.feat[6] = 0.0f;
+                    c.feat[7] = popNorm;
+                    c.feat[8] = isMinor ? 1.0f : 0.0f;
+                    c.feat[9] = isCap ? 1.0f : 0.0f;
+                    c.prior_score = val;
+                    cands.push_back(c);
+                }
+            }
+
+            if (cands.empty()) continue;
+
+            empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX);
+            const DecisionContext ctx = empire_detail::BuildEmpireContext(
+                kPlayer, SUB_ESPIONAGE_CONGRESS, static_cast<int>(spyIdx), &summary);
+            int idx = brain.SelectCandidate(ctx, cands);
+            if (idx < 0 || idx >= static_cast<int>(cands.size())) idx = 0;
+            const Candidate& chosen = cands[static_cast<size_t>(idx)];
+            const PlayerTypes eTargetOwner = static_cast<PlayerTypes>(chosen.sub_id / 2);
+            const bool bAsDiplomat = ((chosen.sub_id & 1) != 0);
+            CvCity* pTargetCity = GET_PLAYER(eTargetOwner).getCity(chosen.id);
+            if (pTargetCity != NULL) {
+                NeuralOrderScope scope(ePlayer, SUB_ESPIONAGE_CONGRESS);
+                const bool ok = pEsp->MoveSpyTo(pTargetCity, spyIdx, bAsDiplomat);
+                audit.RecordOrderExecution(ePlayer, SUB_ESPIONAGE_CONGRESS, "Empire::MoveSpy", ok, turn);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Part 6C: World Congress Proposals & Voting (SUB_ESPIONAGE_CONGRESS)
+    // ------------------------------------------------------------------------
+    CvGameLeagues* pGameLeagues = GC.getGame().GetGameLeagues();
+    if (pGameLeagues == NULL || pGameLeagues->GetNumActiveLeagues() <= 0) {
+        return;
+    }
+    CvLeague* pLeague = pGameLeagues->GetActiveLeague();
+    if (pLeague == NULL || !pLeague->IsMember(ePlayer)) {
+        return;
+    }
+
+    // 6C-1: Pending Proposals (CanPropose).
+    {
+        int propGuard = 0;
+        while (pLeague->CanPropose(ePlayer) && propGuard < 8) {
+            ++propGuard;
+            const int remBefore = pLeague->GetRemainingProposalsForMember(ePlayer);
+            std::vector<Candidate> cands;
+            cands.reserve(48);
+
+            // Legal Enact proposals.
+            const std::vector<ResolutionTypes> vInactive = pLeague->GetInactiveResolutions();
+            for (size_t i = 0; i < vInactive.size(); ++i) {
+                const ResolutionTypes eRes = vInactive[i];
+                const CvResolutionEntry* pkRes = GC.getResolutionInfo(eRes);
+                if (pkRes == NULL) continue;
+                if (!pLeague->CanProposeEnactAnyChoice(eRes, ePlayer)) continue;
+
+                const ResolutionDecisionTypes ePropDec = pkRes->GetProposerDecision();
+                if (ePropDec == RESOLUTION_DECISION_NONE) {
+                    if (pLeague->CanProposeEnact(eRes, ePlayer, LeagueHelpers::CHOICE_NONE)) {
+                        Candidate c = MakeCandidate(static_cast<int>(eRes), LeagueHelpers::CHOICE_NONE, 1, -1,
+                                                    empire_detail::SafeStr(pkRes->GetType(), "PROPOSE_ENACT"));
+                        c.feat[0] = 0.80f;
+                        c.feat[3] = 0.80f;
+                        c.feat[6] = 1.0f; // enact
+                        c.prior_score = 0.70f;
+                        cands.push_back(c);
+                    }
+                } else {
+                    const std::vector<int> vChoices = pLeague->GetChoicesForDecision(ePropDec, ePlayer);
+                    for (size_t j = 0; j < vChoices.size(); ++j) {
+                        const int iChoice = vChoices[j];
+                        if (!pLeague->CanProposeEnact(eRes, ePlayer, iChoice)) continue;
+                        Candidate c = MakeCandidate(static_cast<int>(eRes), iChoice, 1, -1,
+                                                    empire_detail::SafeStr(pkRes->GetType(), "PROPOSE_ENACT_CHOICE"));
+                        const bool isSelfChoice = (iChoice == static_cast<int>(ePlayer));
+                        c.feat[0] = isSelfChoice ? 1.10f : 0.65f;
+                        c.feat[3] = 0.75f;
+                        c.feat[6] = 1.0f;
+                        c.prior_score = c.feat[0];
+                        cands.push_back(c);
+                        if (cands.size() >= 56) break;
+                    }
+                }
+                if (cands.size() >= 56) break;
+            }
+
+            // Legal Repeal proposals (x == 0 marks repeal, id = resolution ID).
+            const ActiveResolutionList& vActive = pLeague->GetActiveResolutions();
+            for (size_t i = 0; i < vActive.size(); ++i) {
+                const int iResID = vActive[i].GetID();
+                if (!pLeague->CanProposeRepeal(iResID, ePlayer)) continue;
+                Candidate c = MakeCandidate(iResID, LeagueHelpers::CHOICE_NONE, 0, -1, "PROPOSE_REPEAL");
+                c.feat[0] = 0.55f;
+                c.feat[3] = 0.75f;
+                c.feat[6] = 0.0f; // repeal
+                c.prior_score = 0.45f;
+                cands.push_back(c);
+            }
+
+            if (cands.empty()) {
+                audit.RecordUnhandledEvent(ePlayer, SUB_ESPIONAGE_CONGRESS, turn, "League_NoLegalProposal");
+                break;
+            }
+
+            empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX);
+            const DecisionContext ctx = empire_detail::BuildEmpireContext(
+                kPlayer, SUB_ESPIONAGE_CONGRESS, 100 + propGuard, &summary);
+            int idx = brain.SelectCandidate(ctx, cands);
+            if (idx < 0 || idx >= static_cast<int>(cands.size())) idx = 0;
+            const Candidate& chosen = cands[static_cast<size_t>(idx)];
+
+            {
+                NeuralOrderScope scope(ePlayer, SUB_ESPIONAGE_CONGRESS);
+                if (chosen.x == 1) {
+                    pLeague->DoProposeEnact(static_cast<ResolutionTypes>(chosen.id), ePlayer, chosen.sub_id);
+                } else {
+                    pLeague->DoProposeRepeal(chosen.id, ePlayer);
+                }
+                const bool progressed = (pLeague->GetRemainingProposalsForMember(ePlayer) < remBefore);
+                audit.RecordOrderExecution(ePlayer, SUB_ESPIONAGE_CONGRESS, "Empire::LeaguePropose", progressed, turn);
+                if (!progressed) break;
+            }
+        }
+    }
+
+    // 6C-2: Pending Votes (CanVote — covers both regular sessions & Host / World Leader special sessions!).
+    {
+        int voteGuard = 0;
+        while (pLeague->CanVote(ePlayer) && pLeague->GetRemainingVotesForMember(ePlayer) > 0 && voteGuard < 16) {
+            ++voteGuard;
+            const int remVotes = pLeague->GetRemainingVotesForMember(ePlayer);
+            std::vector<Candidate> cands;
+            cands.reserve(32);
+
+            // Enact proposals (x == 1).
+            EnactProposalList vEnacts = pLeague->GetEnactProposals();
+            for (size_t i = 0; i < vEnacts.size(); ++i) {
+                CvEnactProposal& prop = vEnacts[i];
+                const ResolutionDecisionTypes eDec = prop.GetVoterDecision()->GetType();
+                const std::vector<int> vChoices = pLeague->GetChoicesForDecision(eDec, ePlayer);
+                const bool isOwnProposal = (prop.GetProposalPlayer() == ePlayer);
+
+                for (size_t j = 0; j < vChoices.size(); ++j) {
+                    const int iChoice = vChoices[j];
+                    float val = 0.50f;
+                    if (eDec == RESOLUTION_DECISION_YES_OR_NO) {
+                        if (iChoice == LeagueHelpers::CHOICE_YES) {
+                            val = isOwnProposal ? 1.40f : 0.55f;
+                        } else {
+                            val = isOwnProposal ? 0.15f : 0.65f;
+                        }
+                    } else if (eDec == RESOLUTION_DECISION_MAJOR_CIV_MEMBER ||
+                               eDec == RESOLUTION_DECISION_ANY_MEMBER ||
+                               eDec == RESOLUTION_DECISION_OTHER_MAJOR_CIV_MEMBER) {
+                        val = (iChoice == static_cast<int>(ePlayer)) ? 2.00f : 0.45f;
+                    }
+
+                    Candidate c = MakeCandidate(prop.GetID(), iChoice, 1, static_cast<int>(prop.GetType()),
+                                                "VOTE_ENACT");
+                    c.feat[0] = val;
+                    c.feat[2] = (iChoice == static_cast<int>(ePlayer) || isOwnProposal) ? 0.90f : 0.20f;
+                    c.feat[3] = 0.85f;
+                    c.feat[6] = 1.0f;
+                    c.prior_score = val;
+                    cands.push_back(c);
+                }
+            }
+
+            // Repeal proposals (x == 2; id = target resolution ID for DoVoteRepeal).
+            RepealProposalList vRepeals = pLeague->GetRepealProposals();
+            for (size_t i = 0; i < vRepeals.size(); ++i) {
+                CvRepealProposal& prop = vRepeals[i];
+                const ResolutionDecisionTypes eDec = prop.GetRepealDecision()->GetType();
+                const std::vector<int> vChoices = pLeague->GetChoicesForDecision(eDec, ePlayer);
+                const bool isOwnProposal = (prop.GetProposalPlayer() == ePlayer);
+
+                for (size_t j = 0; j < vChoices.size(); ++j) {
+                    const int iChoice = vChoices[j];
+                    const float val = (iChoice == LeagueHelpers::CHOICE_YES)
+                                          ? (isOwnProposal ? 1.35f : 0.55f)
+                                          : (isOwnProposal ? 0.20f : 0.60f);
+                    Candidate c = MakeCandidate(prop.GetTargetResolutionID(), iChoice, 2, static_cast<int>(prop.GetType()),
+                                                "VOTE_REPEAL");
+                    c.feat[0] = val;
+                    c.feat[2] = isOwnProposal ? 0.80f : 0.20f;
+                    c.feat[3] = 0.85f;
+                    c.feat[6] = 0.5f;
+                    c.prior_score = val;
+                    cands.push_back(c);
+                }
+            }
+
+            // Abstain option (x == 0).
+            Candidate cAbstain = MakeCandidate(-1, LeagueHelpers::CHOICE_NONE, 0, -1, "VOTE_ABSTAIN");
+            cAbstain.feat[0] = 0.25f;
+            cAbstain.feat[3] = 0.50f;
+            cAbstain.prior_score = 0.10f;
+            cands.push_back(cAbstain);
+
+            empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX);
+            const DecisionContext ctx = empire_detail::BuildEmpireContext(
+                kPlayer, SUB_ESPIONAGE_CONGRESS, 200 + voteGuard, &summary);
+            int idx = brain.SelectCandidate(ctx, cands);
+            if (idx < 0 || idx >= static_cast<int>(cands.size())) idx = 0;
+            const Candidate& chosen = cands[static_cast<size_t>(idx)];
+
+            {
+                NeuralOrderScope scope(ePlayer, SUB_ESPIONAGE_CONGRESS);
+                if (chosen.x == 1) {
+                    pLeague->DoVoteEnact(chosen.id, ePlayer, remVotes, chosen.sub_id);
+                } else if (chosen.x == 2) {
+                    pLeague->DoVoteRepeal(chosen.id, ePlayer, remVotes, chosen.sub_id);
+                } else {
+                    pLeague->DoVoteAbstain(ePlayer, remVotes);
+                }
+                const bool progressed = (pLeague->GetRemainingVotesForMember(ePlayer) < remVotes);
+                audit.RecordOrderExecution(ePlayer, SUB_ESPIONAGE_CONGRESS, "Empire::LeagueVote", progressed, turn);
+                if (!progressed) {
+                    // Safety valve: guarantee no turn stall on Congress vote!
+                    pLeague->DoVoteAbstain(ePlayer, pLeague->GetRemainingVotesForMember(ePlayer));
+                    break;
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Master Empire Turn Driver (calls all 6 empire controllers in clean order)
+// ============================================================================
+
+template <typename BrainT, typename AuditT>
+inline void RunEmpireTurn(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
+    if (!kPlayer.isAlive() || kPlayer.isBarbarian() || kPlayer.isMinorCiv()) {
+        return;
+    }
+    RunResearch(kPlayer, brain, audit);
+    RunPoliciesAndReligion(kPlayer, brain, audit);
+    RunCityManagementAndCombat(kPlayer, brain, audit);
+    RunCityProduction(kPlayer, brain, audit);
+    RunTradeRoutes(kPlayer, brain, audit);
+    RunVictoryAndMisc(kPlayer, brain, audit);
+}
+
+} // namespace CivFC

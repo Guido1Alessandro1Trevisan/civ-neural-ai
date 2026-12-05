@@ -1,0 +1,69 @@
+# Wave 13: Runtime-Gated Split H7_PEACE_TREATY Hook (CIV5_W13_SPLIT_PEACE=1, default 0).
+#
+# Requires updated `cpp/policy/CivNeuralPolicyV3.h` installed as `CvGameCoreDLL_Expansion2/CivNeuralPolicyV2.h`
+# (provides `CivNN::HOOK_PEACE_TREATY = 7`, `CivNN::IsW13SplitPeaceEnabled()`, and dual 7-hook / 8-hook
+#  `CVN3` / `CVN4` weight loading with zero-breakage fallback to `H4` for legacy 7-hook checkpoints).
+#
+# Applies cleanly (--fuzz=0) directly on top of `cpp/patches/w12_v4_entity_and_hook_cal.diff`.
+#
+# Behavior:
+#   - When `CIV5_W13_SPLIT_PEACE=0` (default): 0.0 ULP unchanged from Wave 12.
+#   - When `CIV5_W13_SPLIT_PEACE=1`:
+#       1. Mode 0 (`SelectBestApproachTowardsMajorCiv`) skips W12's `-1.5` DoW floor compression
+#          so VP's `-3.5` floor is preserved (prevents early suicide wars).
+#       2. Mode 1 (`DoUpdatePeaceTreatyOffers`) dispatches to dedicated `CivNN::HOOK_PEACE_TREATY` (slot 7)
+#          with 0.5x sqrt base_score compression and full v4 World-Entity Transformer (`pEnt`) +
+#          PlanMemoryGRU visibility, decoupling PeaceTreaty from the 25x-more-frequent Mode 0 stream.
+#
+# Apply (after `w12_v4_entity_and_hook_cal.diff`):
+#   cp -f "$CIV_REPO/cpp/policy/CivNeuralPolicyV3.h" "$DLL_DIR/CvGameCoreDLL_Expansion2/CivNeuralPolicyV2.h"
+#   (cd "$DLL_DIR" && patch -p1 -l --batch --forward --fuzz=0 < "$CIV_REPO/cpp/patches/w13_split_peace.diff")
+
+diff --git a/CvGameCoreDLL_Expansion2/CvDiplomacyAI.cpp b/CvGameCoreDLL_Expansion2/CvDiplomacyAI.cpp
+index 84610ab..bd78bdf 100644
+--- a/CvGameCoreDLL_Expansion2/CvDiplomacyAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvDiplomacyAI.cpp
+@@ -21153,10 +21153,11 @@ void CvDiplomacyAI::SelectBestApproachTowardsMajorCiv(PlayerTypes ePlayer, bool
+ 
+ 		if (iK > 1)
+ 		{
+-			if (CivNN::IsW12HookCalEnabled())
++			if (CivNN::IsW12HookCalEnabled() && !CivNN::IsW13SplitPeaceEnabled())
+ 			{
+ 				// Wave 12 Hook Cal (CIV5_W12_HOOK_CAL=1): compress H4 Mode 0 base_score floor from -3.5 to -1.5
+ 				// via ClampF(log((raw+10)/(top+10)), -1.5f, 0.0f) so CIV_APPROACH_WAR is not buried at -3.5.
++				// Wave 13 Split Peace (CIV5_W13_SPLIT_PEACE=1) skips this DoW floor lowering to avoid early suicide wars.
+ 				float fTopRaw = 1.0f;
+ 				for (int i = 0; i < iK; ++i)
+ 				{
+@@ -26666,9 +26667,9 @@ void CvDiplomacyAI::DoUpdatePeaceTreatyOffers(vector<TeamTypes>& vMakePeaceTeams
+ 				rawWeights[0] = (float)std::max(10, 40 - iWillingToOfferScore);
+ 				rawWeights[1] = (eTreatyWillingToOffer == PEACE_TREATY_WHITE_PEACE && eTreatyWillingToAccept == PEACE_TREATY_WHITE_PEACE) ? 80.0f : 35.0f;
+ 				rawWeights[2] = 100.0f;
+-				if (CivNN::IsW12HookCalEnabled())
++				if (CivNN::IsW12HookCalEnabled() || CivNN::IsW13SplitPeaceEnabled())
+ 				{
+-					// Wave 12 Hook Cal (CIV5_W12_HOOK_CAL=1): compress H4 Mode 1 PeaceTreaty base_score spread by 0.5x
++					// Wave 12 Hook Cal / Wave 13 Split Peace: compress PeaceTreaty base_score spread by 0.5x
+ 					// via sqrt(rawWeight) (log(sqrt(rw)) - log(sqrt(top)) = 0.5 * (log(rw) - log(top))).
+ 					for (int i = 0; i < 3; ++i)
+ 						rawWeights[i] = std::sqrt(std::max(1.0f, rawWeights[i]));
+@@ -26693,13 +26694,16 @@ void CvDiplomacyAI::DoUpdatePeaceTreatyOffers(vector<TeamTypes>& vMakePeaceTeams
+ 				const uint8_t uPid = (uint8_t)GetPlayer()->GetID();
+ 				const uint8_t uCiv = CivNN::GetCivId(GetPlayer());
+ 				const CivNN::WorldEntitySnapshot* pEnt = CivNN::ExtractWorldEntitiesCached(GetPlayer());
++				const uint8_t uPeaceHook = CivNN::IsW13SplitPeaceEnabled()
++					? static_cast<uint8_t>(CivNN::HOOK_PEACE_TREATY)
++					: static_cast<uint8_t>(CivNN::HOOK_WAR_DEC_PEACE);
+ 				if (CivNN::Policy::Instance().GetMode() == CivNN::MODE_LOG_ONLY)
+ 				{
+-					CivNN::Policy::Instance().LogBaselineDecision(uTurn, uPid, uCiv, CivNN::HOOK_WAR_DEC_PEACE, z, s, 3, rawWeights, cands, 2, pEnt);
++					CivNN::Policy::Instance().LogBaselineDecision(uTurn, uPid, uCiv, uPeaceHook, z, s, 3, rawWeights, cands, 2, pEnt);
+ 				}
+ 				else
+ 				{
+-					int iChosen = CivNN::Policy::Instance().SelectAction(uTurn, uPid, uCiv, CivNN::HOOK_WAR_DEC_PEACE, z, s, 3, rawWeights, cands, NULL, pEnt);
++					int iChosen = CivNN::Policy::Instance().SelectAction(uTurn, uPid, uCiv, uPeaceHook, z, s, 3, rawWeights, cands, NULL, pEnt);
+ 					if (iChosen == 0)
+ 					{
+ 						eTreatyWillingToOffer = NO_PEACE_TREATY_TYPE;

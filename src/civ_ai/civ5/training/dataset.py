@@ -58,19 +58,34 @@ except ImportError:
     D_C = 24
     MAX_CANDS = 16
 
+MAX_HOOKS = 8  # H0..H6 (legacy 7-hook) + H7_PEACE_TREATY (Wave 13 Split Peace)
+
 # 20-byte little-endian record header (docs/BINARY_CONTRACT_V2.md section 2):
 # uint32 magic, uint16 turn, uint8 player_id, uint8 civ_id, uint8 hook_id,
 # uint8 num_cands, uint8 chosen_idx, uint8 reserved, float32 temp, float32 log_prob
 TRAJ_HEADER_STRUCT_V2 = struct.Struct("<IHBBBBBBff")
 assert TRAJ_HEADER_STRUCT_V2.size == 20
 _TRAJ_SCAN_STRUCT_V2 = struct.Struct("<I4xBBB")
+_TRAJ_SCAN_PT_STRUCT_V2 = struct.Struct("<IHBBBBB")
 _CAND_MASK_LUT_V2 = (np.arange(MAX_CANDS)[None, :] < np.arange(MAX_CANDS + 1)[:, None])
 _FIXED_PAYLOAD_FLOATS_V2 = D_Z + D_M + D_S
 _CAND_STRIDE_FLOATS_V2 = 1 + D_C
 
+# v4 Compact World-Entity Snapshot record ("ENT1", docs/v4_world_entity_encoder_spec.md Sec 4.2)
+ENT1_MAGIC = 0x31544E45  # "ENT1" (little-endian)
+ENT1_HEADER_STRUCT = struct.Struct("<IHBBBBHI")
+assert ENT1_HEADER_STRUCT.size == 16
+ENT_K_CITY_MAX = 12
+ENT_D_CITY = 16
+ENT_K_OPP_MAX = 5
+ENT_D_OPP = 16
+ENT_K_UNIT_MAX = 16
+ENT_D_UNIT = 12
+_U32_STRUCT = struct.Struct("<I")
+
 
 # ---------------------------------------------------------------------------
-# Binary .cvtraj v2 Reader & Writer
+# Binary .cvtraj v2 Reader & Writer (+ Interleaved v4 ENT1 Snapshot Support)
 # ---------------------------------------------------------------------------
 @dataclass
 class TrajBatchV2:
@@ -90,9 +105,131 @@ class TrajBatchV2:
     base_scores: np.ndarray   # [N, MAX_CANDS] float32 (padded with 0.0)
     cands: np.ndarray         # [N, MAX_CANDS, D_C] float32 (padded with 0.0)
     cand_mask: np.ndarray     # [N, MAX_CANDS] bool
+    # Optional v4 deduplicated ragged world-entity snapshot table (None for pure TRA2 streams)
+    step_to_snap: Optional[np.ndarray] = None       # [N] int32 (-1 if no snapshot)
+    ent_city_offsets: Optional[np.ndarray] = None   # [N_snap + 1] int64
+    ent_opp_offsets: Optional[np.ndarray] = None    # [N_snap + 1] int64
+    ent_unit_offsets: Optional[np.ndarray] = None   # [N_snap + 1] int64
+    ent_cities_flat: Optional[np.ndarray] = None    # [sum_n_c, 16] float32
+    ent_opps_flat: Optional[np.ndarray] = None      # [sum_n_o, 16] float32
+    ent_units_flat: Optional[np.ndarray] = None     # [sum_n_u, 12] float32
 
     def __len__(self) -> int:
         return int(self.turn.shape[0])
+
+    @property
+    def has_entities(self) -> bool:
+        return (
+            self.step_to_snap is not None
+            and self.ent_city_offsets is not None
+            and self.ent_opp_offsets is not None
+            and self.ent_unit_offsets is not None
+            and self.ent_cities_flat is not None
+            and self.ent_opps_flat is not None
+            and self.ent_units_flat is not None
+        )
+
+    @property
+    def num_entity_snaps(self) -> int:
+        if not self.has_entities or self.ent_city_offsets is None:
+            return 0
+        return max(0, int(self.ent_city_offsets.shape[0]) - 1)
+
+    @property
+    def ent_snap_idx(self) -> Optional[np.ndarray]:
+        return self.step_to_snap
+
+
+def write_ent1_record(
+    fp,
+    turn: int,
+    player_id: int,
+    cities: np.ndarray,
+    opps: np.ndarray,
+    units: np.ndarray,
+    flags: int = 0,
+    snap_seq: int = 0,
+) -> None:
+    """Append a single v4 `ENT1` ragged world-entity snapshot record."""
+    c_arr = np.asarray(cities, dtype="<f4").reshape(-1, ENT_D_CITY)
+    o_arr = np.asarray(opps, dtype="<f4").reshape(-1, ENT_D_OPP)
+    u_arr = np.asarray(units, dtype="<f4").reshape(-1, ENT_D_UNIT)
+    n_city = int(c_arr.shape[0])
+    n_opp = int(o_arr.shape[0])
+    n_unit = int(u_arr.shape[0])
+    if not (0 <= n_city <= ENT_K_CITY_MAX):
+        raise ValueError(f"n_city must be in 0..{ENT_K_CITY_MAX}, got {n_city}")
+    if not (0 <= n_opp <= ENT_K_OPP_MAX):
+        raise ValueError(f"n_opp must be in 0..{ENT_K_OPP_MAX}, got {n_opp}")
+    if not (0 <= n_unit <= ENT_K_UNIT_MAX):
+        raise ValueError(f"n_unit must be in 0..{ENT_K_UNIT_MAX}, got {n_unit}")
+    hdr = ENT1_HEADER_STRUCT.pack(
+        ENT1_MAGIC,
+        int(turn) & 0xFFFF,
+        int(player_id) & 0xFF,
+        n_city,
+        n_opp,
+        n_unit,
+        int(flags) & 0xFFFF,
+        int(snap_seq) & 0xFFFFFFFF,
+    )
+    fp.write(hdr)
+    if n_city > 0:
+        fp.write(c_arr.tobytes())
+    if n_opp > 0:
+        fp.write(o_arr.tobytes())
+    if n_unit > 0:
+        fp.write(u_arr.tobytes())
+
+
+def _extract_ent1_tables(
+    mv: memoryview,
+    ent_recs: List[Tuple[int, int, int, int]],
+    step_snap_list: List[int],
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Pack scanned `ENT1` record spans into compact ragged NumPy arrays."""
+    n_snap = len(ent_recs)
+    step_to_snap = np.asarray(step_snap_list, dtype=np.int32)
+    c_counts = np.empty(n_snap, dtype=np.int64)
+    o_counts = np.empty(n_snap, dtype=np.int64)
+    u_counts = np.empty(n_snap, dtype=np.int64)
+    for i, (_pos, nc, no, nu) in enumerate(ent_recs):
+        c_counts[i] = nc
+        o_counts[i] = no
+        u_counts[i] = nu
+
+    city_offs = np.zeros(n_snap + 1, dtype=np.int64)
+    opp_offs = np.zeros(n_snap + 1, dtype=np.int64)
+    unit_offs = np.zeros(n_snap + 1, dtype=np.int64)
+    np.cumsum(c_counts, dtype=np.int64, out=city_offs[1:])
+    np.cumsum(o_counts, dtype=np.int64, out=opp_offs[1:])
+    np.cumsum(u_counts, dtype=np.int64, out=unit_offs[1:])
+
+    cities_flat = np.empty((int(city_offs[-1]), ENT_D_CITY), dtype=np.float32)
+    opps_flat = np.empty((int(opp_offs[-1]), ENT_D_OPP), dtype=np.float32)
+    units_flat = np.empty((int(unit_offs[-1]), ENT_D_UNIT), dtype=np.float32)
+
+    hdr_b = ENT1_HEADER_STRUCT.size
+    for i, (pos, nc, no, nu) in enumerate(ent_recs):
+        p = pos + hdr_b
+        if nc > 0:
+            nb = nc * ENT_D_CITY * 4
+            cities_flat[city_offs[i] : city_offs[i + 1]] = np.frombuffer(
+                mv, dtype="<f4", count=nc * ENT_D_CITY, offset=p
+            ).reshape(nc, ENT_D_CITY)
+            p += nb
+        if no > 0:
+            nb = no * ENT_D_OPP * 4
+            opps_flat[opp_offs[i] : opp_offs[i + 1]] = np.frombuffer(
+                mv, dtype="<f4", count=no * ENT_D_OPP, offset=p
+            ).reshape(no, ENT_D_OPP)
+            p += nb
+        if nu > 0:
+            units_flat[unit_offs[i] : unit_offs[i + 1]] = np.frombuffer(
+                mv, dtype="<f4", count=nu * ENT_D_UNIT, offset=p
+            ).reshape(nu, ENT_D_UNIT)
+
+    return step_to_snap, city_offs, opp_offs, unit_offs, cities_flat, opps_flat, units_flat
 
 
 def write_cvtraj_v2_record(
@@ -116,8 +253,8 @@ def write_cvtraj_v2_record(
         raise ValueError(f"num_cands must be in 1..{MAX_CANDS}, got {num_cands}")
     if not (0 <= chosen_idx < num_cands):
         raise ValueError(f"chosen_idx {chosen_idx} out of range for num_cands={num_cands}")
-    if not (0 <= hook_id < NUM_HOOKS):
-        raise ValueError(f"hook_id {hook_id} out of range (0..{NUM_HOOKS - 1})")
+    if not (0 <= hook_id < MAX_HOOKS):
+        raise ValueError(f"hook_id {hook_id} out of range (0..{MAX_HOOKS - 1})")
     civ_clamped = max(0, min(NUM_CIVS - 1, int(civ_id)))
 
     z_arr = np.asarray(z, dtype="<f4").reshape(D_Z)
@@ -147,7 +284,7 @@ def write_cvtraj_v2_record(
 
 
 def read_cvtraj_v2_bytes(raw: Union[bytes, bytearray, memoryview], source: str = "<bytes>") -> TrajBatchV2:
-    """Parse raw v2 `.cvtraj` bytes in memory into columnar NumPy arrays.
+    """Parse raw v2 `.cvtraj` bytes (pure `TRA2` or interleaved `ENT1`+`TRA2`) into columnar NumPy arrays.
 
     Uses aligned `np.frombuffer` views and per-`num_cands` grouped gather for fast
     C-level extraction while preserving exact magic, bounds, and truncated-tail checks.
@@ -156,26 +293,53 @@ def read_cvtraj_v2_bytes(raw: Union[bytes, bytearray, memoryview], source: str =
     total = len(mv)
 
     rec_offs: List[int] = []
+    ent_recs: List[Tuple[int, int, int, int]] = []
+    step_snap_list: List[int] = []
+    active_snap_by_pt: Dict[Tuple[int, int], int] = {}
+
     pos = 0
     hdr_size = TRAJ_HEADER_STRUCT_V2.size
-    unpack_scan = _TRAJ_SCAN_STRUCT_V2.unpack_from
+    ent_hdr_size = ENT1_HEADER_STRUCT.size
+    unpack_u32 = _U32_STRUCT.unpack_from
+    unpack_traj = _TRAJ_SCAN_PT_STRUCT_V2.unpack_from
+    unpack_ent = ENT1_HEADER_STRUCT.unpack_from
     fixed_f = _FIXED_PAYLOAD_FLOATS_V2
     stride_f = _CAND_STRIDE_FLOATS_V2
-    while pos + hdr_size <= total:
-        magic, hook_id, num_cands, chosen_idx = unpack_scan(mv, pos)
-        if magic != CVTRAJ_MAGIC:
+    while pos + 4 <= total:
+        magic = unpack_u32(mv, pos)[0]
+        if magic == CVTRAJ_MAGIC:
+            if pos + hdr_size > total:
+                break
+            _m, turn_v, pid_v, _civ_v, hook_id, num_cands, chosen_idx = unpack_traj(mv, pos)
+            if not (1 <= num_cands <= MAX_CANDS) or hook_id >= MAX_HOOKS or chosen_idx >= num_cands:
+                break
+            rec_bytes = hdr_size + (fixed_f + num_cands * stride_f) * 4
+            if pos + rec_bytes > total:
+                # Truncated trailing record; stop cleanly
+                break
+            rec_offs.append(pos)
+            step_snap_list.append(active_snap_by_pt.get((pid_v, turn_v), -1))
+            pos += rec_bytes
+        elif magic == ENT1_MAGIC:
+            if pos + ent_hdr_size > total:
+                break
+            _m, turn_v, pid_v, n_city, n_opp, n_unit, _flags, _snap_seq = unpack_ent(mv, pos)
+            if n_city > ENT_K_CITY_MAX or n_opp > ENT_K_OPP_MAX or n_unit > ENT_K_UNIT_MAX:
+                break
+            rec_bytes = ent_hdr_size + (n_city * ENT_D_CITY + n_opp * ENT_D_OPP + n_unit * ENT_D_UNIT) * 4
+            if pos + rec_bytes > total:
+                break
+            snap_id = len(ent_recs)
+            ent_recs.append((pos, n_city, n_opp, n_unit))
+            active_snap_by_pt[(pid_v, turn_v)] = snap_id
+            pos += rec_bytes
+        else:
+            if pos + hdr_size > total:
+                break
             raise ValueError(
                 f"Corrupt v2 .cvtraj magic 0x{magic:08X} at byte {pos} in {source} "
-                f"(expected 0x{CVTRAJ_MAGIC:08X})"
+                f"(expected 0x{CVTRAJ_MAGIC:08X} or 0x{ENT1_MAGIC:08X})"
             )
-        if not (1 <= num_cands <= MAX_CANDS) or hook_id >= NUM_HOOKS or chosen_idx >= num_cands:
-            break
-        rec_bytes = hdr_size + (fixed_f + num_cands * stride_f) * 4
-        if pos + rec_bytes > total:
-            # Truncated trailing record; stop cleanly
-            break
-        rec_offs.append(pos)
-        pos += rec_bytes
 
     n = len(rec_offs)
     if n == 0:
@@ -240,6 +404,25 @@ def read_cvtraj_v2_bytes(raw: Union[bytes, bytearray, memoryview], source: str =
             base_arr[r_sl, :nc] = block[:, p2:p3]
             cands_arr[r_sl, :nc] = block[:, p3:].reshape(-1, nc, D_C)
 
+    if ent_recs:
+        (
+            step_to_snap,
+            ent_city_offsets,
+            ent_opp_offsets,
+            ent_unit_offsets,
+            ent_cities_flat,
+            ent_opps_flat,
+            ent_units_flat,
+        ) = _extract_ent1_tables(mv, ent_recs, step_snap_list)
+    else:
+        step_to_snap = None
+        ent_city_offsets = None
+        ent_opp_offsets = None
+        ent_unit_offsets = None
+        ent_cities_flat = None
+        ent_opps_flat = None
+        ent_units_flat = None
+
     return TrajBatchV2(
         turn=turn_arr,
         player_id=player_arr,
@@ -255,6 +438,13 @@ def read_cvtraj_v2_bytes(raw: Union[bytes, bytearray, memoryview], source: str =
         base_scores=base_arr,
         cands=cands_arr,
         cand_mask=mask_arr,
+        step_to_snap=step_to_snap,
+        ent_city_offsets=ent_city_offsets,
+        ent_opp_offsets=ent_opp_offsets,
+        ent_unit_offsets=ent_unit_offsets,
+        ent_cities_flat=ent_cities_flat,
+        ent_opps_flat=ent_opps_flat,
+        ent_units_flat=ent_units_flat,
     )
 
 

@@ -381,7 +381,8 @@ def evaluate_dataset_pass_v2(
     on_dev = dataset.hook_id.device == device
 
     stat_dtype = torch.float32 if device.type == "mps" else torch.float64
-    hook_stats = torch.zeros((NUM_HOOKS, 6), dtype=stat_dtype, device=device)
+    n_hooks = int(getattr(raw_model, "num_hooks", NUM_HOOKS))
+    hook_stats = torch.zeros((n_hooks, 6), dtype=stat_dtype, device=device)
 
     if is_sharded:
         v_win_all = torch.empty(n, dtype=torch.float32, device=device)
@@ -426,7 +427,7 @@ def evaluate_dataset_pass_v2(
                 abs_res = (logits.masked_fill(~cand_mask, 0.0) - base_centered).abs() * cand_mask.float()
                 mean_abs_res = abs_res.sum(dim=-1) / num_cands.float().clamp(min=1.0)
 
-                for h in range(NUM_HOOKS):
+                for h in range(n_hooks):
                     m_h = multi & (hook_id == h)
                     if m_h.any():
                         hook_stats[h, 0] += float(m_h.sum().item())
@@ -495,7 +496,7 @@ def evaluate_dataset_pass_v2(
                 abs_res = (logits.masked_fill(~cand_mask, 0.0) - base_centered).abs() * cand_mask.float()
                 mean_abs_res = abs_res.sum(dim=-1) / num_cands.float().clamp(min=1.0)
 
-                for h in range(NUM_HOOKS):
+                for h in range(n_hooks):
                     m_h = multi & (hook_id == h)
                     if m_h.any():
                         hook_stats[h, 0] += float(m_h.sum().item())
@@ -529,8 +530,9 @@ def evaluate_dataset_pass_v2(
     beta_per_hook: Dict[str, float] = {}
 
     beta_vals = raw_model.beta.detach().cpu().tolist()
-    for h in range(NUM_HOOKS):
-        name = HOOK_NAMES[h]
+    hook_names_all = tuple(HOOK_NAMES) + ("PEACE_TREATY",)
+    for h in range(n_hooks):
+        name = hook_names_all[h] if h < len(hook_names_all) else f"H{h}"
         cnt = float(hs_cpu[h, 0].item())
         beta_per_hook[name] = round(float(beta_vals[h]), 5)
         if cnt > 0:
@@ -582,10 +584,12 @@ def _standardize_per_hook(
     indices: Optional[torch.Tensor],
     device: torch.device,
     is_ddp: bool,
+    num_hooks: int = NUM_HOOKS,
 ) -> torch.Tensor:
-    """Standardize a 1D tensor separately per hook across all 7 hooks via dist.all_reduce."""
+    """Standardize a 1D tensor separately per hook across all hooks via dist.all_reduce."""
     stat_dtype = torch.float32 if device.type == "mps" else torch.float64
-    hook_moments = torch.zeros((NUM_HOOKS, 3), dtype=stat_dtype, device=device)
+    n_hooks = max(int(num_hooks), int(hook_id.max().item()) + 1 if hook_id.numel() > 0 else int(num_hooks))
+    hook_moments = torch.zeros((n_hooks, 3), dtype=stat_dtype, device=device)
 
     if indices is None:
         shard_hooks = hook_id
@@ -594,7 +598,7 @@ def _standardize_per_hook(
         shard_hooks = hook_id[indices]
         shard_vals = vals[indices]
 
-    for h in range(NUM_HOOKS):
+    for h in range(n_hooks):
         m_h = shard_hooks == h
         if m_h.any():
             v_h = shard_vals[m_h].to(device=device, dtype=stat_dtype)
@@ -607,7 +611,7 @@ def _standardize_per_hook(
 
     hm_cpu = hook_moments.cpu()
     out = torch.zeros_like(vals)
-    for h in range(NUM_HOOKS):
+    for h in range(n_hooks):
         cnt = float(hm_cpu[h, 0].item())
         if cnt <= 0.0:
             continue

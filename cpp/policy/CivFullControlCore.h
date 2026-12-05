@@ -1,0 +1,2262 @@
+#pragma once
+#if defined(_MSC_VER)
+#pragma float_control(precise, on)
+#else
+#pragma STDC FP_CONTRACT OFF
+#endif
+// CivFullControlCore.h — Shared Core Interface, Ownership Auditor, Expansion-Chain Tracker,
+// Scripted Replay Brain & Zero-CP Bootstrap Brain for Civ 5 Full-Control Mode (Milestone 1+).
+//
+// Architecture Rules:
+//   - NEVER spoof CvPlayer::isHuman(...). Community Patch checks isHuman(ISHUMAN_AI_*) inside
+//     city citizen management (CvCityCitizens.cpp) and game mechanics that can alter benchmark
+//     rules/handicaps. Leave CvPlayer::isHuman(...) 100% untouched!
+//   - Route Full-Control seats exclusively via CivFC::IsFullControlSeat(PlayerTypes ePlayer)
+//     (controlled by CIV5_FULL_CONTROL_MASK) at CP AI entry points (CvPlayerAI, CvCityStrategyAI,
+//     CvCityAI, CvDiplomacyAI, CvEconomicAI, CvTechAI, CvPolicyAI, CvReligionAI, CvTacticalAI,
+//     CvHomelandAI, CvLeagueAI, CvEspionageAI, CvTradeAI).
+//   - Strictly measurable ownership via RAII NeuralOrderScope + engine-hook OwnershipAudit.
+//   - Clean, self-contained C++14 header-only library (zero external dependencies; compiles both
+//     standalone and inside CvGameCoreDLL_Expansion2 under -std=c++14 -Wall -Wextra -Werror).
+//   - Plug-and-play NeuralScorerFn interface for CivFormer (CVN4 World-Entity Encoder + shared
+//     z_strat), plus ScriptedReplayBrain (CIV5_FC_REPLAY_SCRIPT), CommandTraceRecorder
+//     (CIV5_FC_TRACE_PATH), ExpansionChainStats, DefaultBootstrapBrain, and BCActionRecorder.
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#ifndef CVENUMS_H
+// Standalone compilation outside CvGameCoreDLL (unit tests / offline tools):
+// CvEnums.h defines global `enum PlayerTypes`; provide an int alias when absent.
+#ifndef CIVFC_STANDALONE_PLAYER_TYPES
+#define CIVFC_STANDALONE_PLAYER_TYPES 1
+typedef int PlayerTypes;
+#endif
+#endif
+
+namespace CivFC {
+
+// ============================================================================
+// Constants & Decision Subsystems
+// ============================================================================
+
+static const int MAX_SEATS         = 64;
+static const int CAND_FEAT_DIM     = 16;
+static const int EMPIRE_FEAT_DIM   = 24;
+static const int CAND_TAG_LEN      = 48;
+static const int MAX_SCOPE_DEPTH   = 32;
+static const int MAX_AUDIT_SAMPLES = 64;
+
+enum Subsystem {
+    SUB_RESEARCH            = 0,
+    SUB_CITY_PRODUCTION     = 1,
+    SUB_CITY_CITIZENS       = 2,
+    SUB_CITY_PURCHASE       = 3,
+    SUB_CITY_COMBAT         = 4,
+    SUB_CITY_CONQUEST       = 5,
+    SUB_POLICY_CIVICS       = 6,
+    SUB_RELIGION            = 7,
+    SUB_TRADE_ROUTE         = 8,
+    SUB_SETTLER_WORKER      = 9,
+    SUB_MILITARY_OP         = 10,
+    SUB_UNIT_ORDER          = 11,
+    SUB_DIPLOMACY_PROACTIVE = 12,
+    SUB_ESPIONAGE_CONGRESS  = 13,
+    SUB_GREAT_PEOPLE        = 14,
+    SUB_COUNT               = 15
+};
+
+inline const char* SubsystemName(Subsystem sub) {
+    switch (sub) {
+    case SUB_RESEARCH:            return "SUB_RESEARCH";
+    case SUB_CITY_PRODUCTION:     return "SUB_CITY_PRODUCTION";
+    case SUB_CITY_CITIZENS:       return "SUB_CITY_CITIZENS";
+    case SUB_CITY_PURCHASE:       return "SUB_CITY_PURCHASE";
+    case SUB_CITY_COMBAT:         return "SUB_CITY_COMBAT";
+    case SUB_CITY_CONQUEST:       return "SUB_CITY_CONQUEST";
+    case SUB_POLICY_CIVICS:       return "SUB_POLICY_CIVICS";
+    case SUB_RELIGION:            return "SUB_RELIGION";
+    case SUB_TRADE_ROUTE:         return "SUB_TRADE_ROUTE";
+    case SUB_SETTLER_WORKER:      return "SUB_SETTLER_WORKER";
+    case SUB_MILITARY_OP:         return "SUB_MILITARY_OP";
+    case SUB_UNIT_ORDER:          return "SUB_UNIT_ORDER";
+    case SUB_DIPLOMACY_PROACTIVE: return "SUB_DIPLOMACY_PROACTIVE";
+    case SUB_ESPIONAGE_CONGRESS:  return "SUB_ESPIONAGE_CONGRESS";
+    case SUB_GREAT_PEOPLE:        return "SUB_GREAT_PEOPLE";
+    default:                      return "SUB_UNKNOWN";
+    }
+}
+
+inline bool IsValidSubsystem(Subsystem sub) {
+    const int idx = static_cast<int>(sub);
+    return idx >= 0 && idx < static_cast<int>(SUB_COUNT);
+}
+
+// Parses either canonical name ("SUB_RESEARCH"), short name ("RESEARCH"), or integer ("0").
+inline bool ParseSubsystem(const char* name, Subsystem& out) {
+    if (name == NULL || name[0] == '\0') {
+        return false;
+    }
+    char* endPtr = NULL;
+    const long numeric = std::strtol(name, &endPtr, 10);
+    if (endPtr != name && *endPtr == '\0') {
+        if (numeric >= 0 && numeric < static_cast<long>(SUB_COUNT)) {
+            out = static_cast<Subsystem>(numeric);
+            return true;
+        }
+        return false;
+    }
+    for (int i = 0; i < static_cast<int>(SUB_COUNT); ++i) {
+        const Subsystem s = static_cast<Subsystem>(i);
+        const char* full = SubsystemName(s);
+        if (std::strcmp(name, full) == 0 ||
+            (std::strncmp(full, "SUB_", 4) == 0 && std::strcmp(name, full + 4) == 0)) {
+            out = s;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Canonical indices for DecisionContext::empire_feat[24] (100% strict human FoW).
+enum EmpireFeatIndex {
+    EF_TURN_NORM        = 0,  // turn / 300.0f
+    EF_ERA_NORM         = 1,  // era / 7.0f
+    EF_CITIES_LOG       = 2,  // log1p(numCities) / 3.0f
+    EF_POP_LOG          = 3,  // log1p(totalPop) / 5.0f
+    EF_GOLD_LOG         = 4,  // log1p(max(0, treasury)) / 8.0f
+    EF_GPT_NORM         = 5,  // clamp(netGPT / 100.0f, -2, 4)
+    EF_SCIENCE_LOG      = 6,  // log1p(max(0, sciencePT)) / 6.0f
+    EF_CULTURE_LOG      = 7,  // log1p(max(0, culturePT)) / 6.0f
+    EF_FAITH_LOG        = 8,  // log1p(max(0, faithPT)) / 5.0f
+    EF_PROD_LOG         = 9,  // log1p(max(0, totalProdPT)) / 6.0f
+    EF_HAPPINESS_NORM   = 10, // clamp(netHappiness / 20.0f, -2, 3)
+    EF_MIL_STR_LOG      = 11, // log1p(max(0, milStrength)) / 10.0f
+    EF_NUM_MIL_LOG      = 12, // log1p(numCombatUnits) / 4.0f
+    EF_NUM_WORKERS_NORM = 13, // numWorkers / max(1, numCities)
+    EF_NUM_SETTLERS     = 14, // clamp(numSettlers / 4.0f, 0, 2)
+    EF_AT_WAR_COUNT     = 15, // clamp(numMajorWars / 4.0f, 0, 2)
+    EF_NUM_TECHS_NORM   = 16, // numTechs / 80.0f
+    EF_NUM_POLICIES     = 17, // numPolicies / 30.0f
+    EF_IS_GOLDEN_AGE    = 18, // isGoldenAge ? 1.0f : 0.0f
+    EF_TRADE_USED_RATIO = 19, // usedTradeRoutes / max(1, maxTradeRoutes)
+    EF_SUPPLY_RATIO     = 20, // unitsSupplied / max(1, unitSupplyCap)
+    EF_IS_UNHAPPY       = 21, // isUnhappy ? 1.0f : 0.0f
+    EF_NUM_CS_ALLIES    = 22, // clamp(numCSAllies / 8.0f, 0, 2)
+    EF_SCORE_RANK_NORM  = 23  // 1.0f - rank / max(1, aliveMajors) (public scoreboard)
+};
+
+// ============================================================================
+// Runtime Configuration
+// ============================================================================
+
+struct Config {
+    uint64_t    full_control_mask;
+    bool        strict_audit;
+    std::string audit_path;
+    std::string record_bc_path;
+    std::string replay_script_path;
+    std::string trace_path;
+    uint64_t    seed;
+
+    Config()
+        : full_control_mask(0ULL),
+          strict_audit(false),
+          audit_path(),
+          record_bc_path(),
+          replay_script_path(),
+          trace_path(),
+          seed(0x5EEDFC01ULL) {}
+};
+
+namespace detail {
+
+inline uint64_t ParseUint64Env(const char* name, uint64_t defaultVal) {
+    const char* raw = std::getenv(name);
+    if (raw == NULL || raw[0] == '\0') {
+        return defaultVal;
+    }
+    char* endPtr = NULL;
+    if (raw[0] == '-') {
+        const long long signedVal = std::strtoll(raw, &endPtr, 0);
+        if (endPtr == raw) {
+            return defaultVal;
+        }
+        return static_cast<uint64_t>(signedVal);
+    }
+    const unsigned long long val = std::strtoull(raw, &endPtr, 0);
+    if (endPtr == raw) {
+        return defaultVal;
+    }
+    return static_cast<uint64_t>(val);
+}
+
+inline std::string ParseStringEnv(const char* name) {
+    const char* raw = std::getenv(name);
+    if (raw == NULL || raw[0] == '\0') {
+        return std::string();
+    }
+    return std::string(raw);
+}
+
+inline Config LoadConfigFromEnv() {
+    Config cfg;
+    cfg.full_control_mask = ParseUint64Env("CIV5_FULL_CONTROL_MASK", 0ULL);
+
+    const char* strictRaw = std::getenv("CIV5_FULL_CONTROL_STRICT");
+    if (strictRaw != NULL && strictRaw[0] != '\0') {
+        cfg.strict_audit = (std::strcmp(strictRaw, "0") != 0 &&
+                            std::strcmp(strictRaw, "false") != 0 &&
+                            std::strcmp(strictRaw, "FALSE") != 0);
+    } else {
+        // Default strict=1 whenever Full-Control mask is active.
+        cfg.strict_audit = (cfg.full_control_mask != 0ULL);
+    }
+
+    cfg.audit_path         = ParseStringEnv("CIV5_FC_AUDIT_PATH");
+    cfg.record_bc_path     = ParseStringEnv("CIV5_FC_RECORD_BC_PATH");
+    cfg.replay_script_path = ParseStringEnv("CIV5_FC_REPLAY_SCRIPT");
+    cfg.trace_path         = ParseStringEnv("CIV5_FC_TRACE_PATH");
+    cfg.seed               = ParseUint64Env("CIV5_FC_SEED", 0x5EEDFC01ULL);
+    return cfg;
+}
+
+inline Config& ConfigSingleton() {
+    static Config s_cfg = LoadConfigFromEnv();
+    return s_cfg;
+}
+
+inline std::mutex& ConfigMutex() {
+    static std::mutex s_mtx;
+    return s_mtx;
+}
+
+inline float SanitizeFloat(float v) {
+    return std::isfinite(v) ? v : 0.0f;
+}
+
+inline uint64_t SplitMix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+inline void AppendJsonEscaped(std::string& out, const char* s) {
+    out.push_back('"');
+    if (s != NULL) {
+        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p != '\0'; ++p) {
+            const unsigned char c = *p;
+            switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b";  break;
+            case '\f': out += "\\f";  break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            case '\t': out += "\\t";  break;
+            default:
+                if (c < 0x20u) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+            }
+        }
+    }
+    out.push_back('"');
+}
+
+inline void AppendFloatArrayJson(std::string& out, const float* arr, int n) {
+    out.push_back('[');
+    char buf[32];
+    for (int i = 0; i < n; ++i) {
+        if (i > 0) out.push_back(',');
+        const float v = SanitizeFloat(arr[i]);
+        if (v == 0.0f) {
+            out.push_back('0');
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.5g", static_cast<double>(v));
+            out += buf;
+        }
+    }
+    out.push_back(']');
+}
+
+inline std::string TrimWhitespace(const std::string& s) {
+    size_t start = 0;
+    while (start < s.size() &&
+           (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n')) {
+        ++start;
+    }
+    size_t end = s.size();
+    while (end > start &&
+           (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n')) {
+        --end;
+    }
+    return s.substr(start, end - start);
+}
+
+// Lightweight flat JSON object field extractors (for JSONL replay script lines, no external deps).
+inline bool ExtractJsonStringField(const std::string& line, const char* key, std::string& out) {
+    std::string pat = "\"";
+    pat += key;
+    pat += "\"";
+    size_t pos = line.find(pat);
+    if (pos == std::string::npos) return false;
+    pos = line.find(':', pos + pat.size());
+    if (pos == std::string::npos) return false;
+    ++pos;
+    while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
+    if (pos >= line.size() || line[pos] != '"') return false;
+    ++pos;
+    std::string val;
+    while (pos < line.size() && line[pos] != '"') {
+        if (line[pos] == '\\' && pos + 1 < line.size()) {
+            ++pos;
+            switch (line[pos]) {
+            case 'n':  val.push_back('\n'); break;
+            case 't':  val.push_back('\t'); break;
+            case 'r':  val.push_back('\r'); break;
+            case '"':  val.push_back('"');  break;
+            case '\\': val.push_back('\\'); break;
+            default:   val.push_back(line[pos]); break;
+            }
+        } else {
+            val.push_back(line[pos]);
+        }
+        ++pos;
+    }
+    if (pos >= line.size() || line[pos] != '"') return false;
+    out = val;
+    return true;
+}
+
+inline bool ExtractJsonIntField(const std::string& line, const char* key, int& out) {
+    std::string pat = "\"";
+    pat += key;
+    pat += "\"";
+    size_t pos = line.find(pat);
+    if (pos == std::string::npos) return false;
+    pos = line.find(':', pos + pat.size());
+    if (pos == std::string::npos) return false;
+    ++pos;
+    while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
+    if (pos >= line.size()) return false;
+    char* endPtr = NULL;
+    const long v = std::strtol(line.c_str() + pos, &endPtr, 10);
+    if (endPtr == line.c_str() + pos) return false;
+    out = static_cast<int>(v);
+    return true;
+}
+
+inline bool ExtractJsonBoolField(const std::string& line, const char* key, bool& out) {
+    std::string pat = "\"";
+    pat += key;
+    pat += "\"";
+    size_t pos = line.find(pat);
+    if (pos == std::string::npos) return false;
+    pos = line.find(':', pos + pat.size());
+    if (pos == std::string::npos) return false;
+    ++pos;
+    while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
+    if (line.compare(pos, 4, "true") == 0) {
+        out = true;
+        return true;
+    }
+    if (line.compare(pos, 5, "false") == 0) {
+        out = false;
+        return true;
+    }
+    return false;
+}
+
+} // namespace detail
+
+inline const Config& GetConfig() {
+    return detail::ConfigSingleton();
+}
+
+// Re-reads environment variables into the singleton Config (primarily for tests).
+inline const Config& ReloadConfigFromEnv() {
+    std::lock_guard<std::mutex> lock(detail::ConfigMutex());
+    detail::ConfigSingleton() = detail::LoadConfigFromEnv();
+    return detail::ConfigSingleton();
+}
+
+// Direct programmatic override (primarily for tests / harness injection).
+inline void SetConfigForTest(const Config& cfg) {
+    std::lock_guard<std::mutex> lock(detail::ConfigMutex());
+    detail::ConfigSingleton() = cfg;
+}
+
+inline bool IsAnyFullControlActive() {
+    return GetConfig().full_control_mask != 0ULL;
+}
+
+// Dedicated Full-Control seat predicate used at every CP AI entry point.
+// CvPlayer::isHuman(...) is NEVER spoofed so game rules/handicaps stay 100% authentic.
+inline bool IsFullControlSeat(PlayerTypes ePlayer) {
+    const int pid = static_cast<int>(ePlayer);
+    if (pid < 0 || pid >= MAX_SEATS) {
+        return false;
+    }
+    const uint64_t mask = GetConfig().full_control_mask;
+    if (mask == 0ULL) {
+        return false;
+    }
+    return ((mask >> static_cast<unsigned>(pid)) & 1ULL) != 0ULL;
+}
+
+#ifdef CVENUMS_H
+inline bool IsFullControlSeat(int iPlayer) {
+    return IsFullControlSeat(static_cast<PlayerTypes>(iPlayer));
+}
+#endif
+
+// ============================================================================
+// RAII NeuralOrderScope, Expansion-Chain Tracker & Strict Ownership Auditor
+// ============================================================================
+
+enum OrderOrigin {
+    ORIGIN_NEURAL         = 0,
+    ORIGIN_CP_LEAK        = 1,
+    ORIGIN_IGNORED_NON_FC = 2
+};
+
+inline const char* OrderOriginName(OrderOrigin o) {
+    switch (o) {
+    case ORIGIN_NEURAL:         return "neural";
+    case ORIGIN_CP_LEAK:        return "cp_leak";
+    case ORIGIN_IGNORED_NON_FC: return "non_fc";
+    default:                    return "unknown";
+    }
+}
+
+namespace detail {
+
+struct ScopeEntry {
+    int       player_id;
+    Subsystem sub;
+};
+
+struct ThreadScopeStack {
+    int        depth;
+    ScopeEntry entries[MAX_SCOPE_DEPTH];
+};
+
+inline ThreadScopeStack& GetThreadScopeStack() {
+    static thread_local ThreadScopeStack s_stack = {0, {}};
+    return s_stack;
+}
+
+} // namespace detail
+
+// RAII guard marking that engine order execution inside this dynamic extent
+// originates from our Full-Control AI for (ePlayer, sub) rather than CP AI.
+class NeuralOrderScope {
+public:
+    NeuralOrderScope(PlayerTypes ePlayer, Subsystem sub)
+        : m_pushed(false) {
+        detail::ThreadScopeStack& st = detail::GetThreadScopeStack();
+        if (st.depth < MAX_SCOPE_DEPTH) {
+            st.entries[st.depth].player_id = static_cast<int>(ePlayer);
+            st.entries[st.depth].sub       = sub;
+            ++st.depth;
+            m_pushed = true;
+        }
+    }
+
+    ~NeuralOrderScope() {
+        if (m_pushed) {
+            detail::ThreadScopeStack& st = detail::GetThreadScopeStack();
+            if (st.depth > 0) {
+                --st.depth;
+            }
+        }
+    }
+
+    static bool IsActiveFor(PlayerTypes ePlayer, Subsystem* pOutSub = NULL) {
+        const int pid = static_cast<int>(ePlayer);
+        const detail::ThreadScopeStack& st = detail::GetThreadScopeStack();
+        for (int i = st.depth - 1; i >= 0; --i) {
+            if (st.entries[i].player_id == pid) {
+                if (pOutSub != NULL) {
+                    *pOutSub = st.entries[i].sub;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static int Depth() {
+        return detail::GetThreadScopeStack().depth;
+    }
+
+private:
+    NeuralOrderScope(const NeuralOrderScope&);
+    NeuralOrderScope& operator=(const NeuralOrderScope&);
+    bool m_pushed;
+};
+
+struct SubsystemStats {
+    uint64_t decisions_offered;
+    uint64_t orders_neural;
+    uint64_t orders_cp_leak;
+    uint64_t orders_rejected;
+    uint64_t unhandled_events;
+    uint64_t queue_requested;
+    uint64_t queue_entered;
+    uint64_t queue_completed;
+    uint64_t queue_interrupted;
+
+    SubsystemStats()
+        : decisions_offered(0),
+          orders_neural(0),
+          orders_cp_leak(0),
+          orders_rejected(0),
+          unhandled_events(0),
+          queue_requested(0),
+          queue_entered(0),
+          queue_completed(0),
+          queue_interrupted(0) {}
+};
+
+// Explicit Milestone-1 Expansion-Chain Tracker: proves end-to-end opening execution
+// from Settler legality -> production request -> queue entry -> completion -> site
+// selection -> arrival -> second city founding.
+struct ExpansionChainStats {
+    uint64_t settler_legal_turns;
+    uint64_t settler_requested;
+    uint64_t settler_queued;
+    uint64_t settler_completed;
+    uint64_t site_chosen;
+    uint64_t settler_arrived;
+    int      second_city_founded_turn; // -1 if not yet founded
+
+    ExpansionChainStats()
+        : settler_legal_turns(0),
+          settler_requested(0),
+          settler_queued(0),
+          settler_completed(0),
+          site_chosen(0),
+          settler_arrived(0),
+          second_city_founded_turn(-1) {}
+};
+
+struct TurnAuditStats {
+    int      turn;
+    uint64_t decisions_offered;
+    uint64_t orders_neural;
+    uint64_t orders_cp_leak;
+    uint64_t orders_rejected;
+    uint64_t unhandled_events;
+
+    TurnAuditStats()
+        : turn(0),
+          decisions_offered(0),
+          orders_neural(0),
+          orders_cp_leak(0),
+          orders_rejected(0),
+          unhandled_events(0) {}
+};
+
+struct AuditEventSample {
+    int         turn;
+    Subsystem   sub;
+    bool        accepted;
+    std::string caller;
+    std::string detail_msg;
+
+    AuditEventSample()
+        : turn(-1), sub(SUB_RESEARCH), accepted(false), caller(), detail_msg() {}
+};
+
+struct SeatAuditTotals {
+    uint64_t            decisions_offered;
+    uint64_t            orders_neural;
+    uint64_t            orders_cp_leak;
+    uint64_t            orders_rejected;
+    uint64_t            unhandled_events;
+    uint64_t            queue_requested;
+    uint64_t            queue_entered;
+    uint64_t            queue_completed;
+    uint64_t            queue_interrupted;
+    double              neural_ownership_pct;
+    ExpansionChainStats expansion_chain;
+
+    SeatAuditTotals()
+        : decisions_offered(0),
+          orders_neural(0),
+          orders_cp_leak(0),
+          orders_rejected(0),
+          unhandled_events(0),
+          queue_requested(0),
+          queue_entered(0),
+          queue_completed(0),
+          queue_interrupted(0),
+          neural_ownership_pct(0.0),
+          expansion_chain() {}
+};
+
+class OwnershipAudit {
+public:
+    static OwnershipAudit& Instance() {
+        static OwnershipAudit s_inst;
+        return s_inst;
+    }
+
+    void Reset() {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        m_currentTurn = 0;
+        for (int s = 0; s < MAX_SEATS; ++s) {
+            m_seats[s].Reset();
+        }
+    }
+
+    void ResetSeat(PlayerTypes ePlayer) {
+        const int pid = static_cast<int>(ePlayer);
+        if (pid < 0 || pid >= MAX_SEATS) return;
+        std::lock_guard<std::mutex> lock(m_mtx);
+        m_seats[pid].Reset();
+    }
+
+    void SetCurrentTurn(int turn) {
+        m_currentTurn.store(turn, std::memory_order_relaxed);
+    }
+
+    int GetCurrentTurn() const {
+        return m_currentTurn.load(std::memory_order_relaxed);
+    }
+
+    void RecordDecisionOffered(PlayerTypes ePlayer, Subsystem sub, int turn = -1) {
+        if (!IsFullControlSeat(ePlayer)) return;
+        const int pid = static_cast<int>(ePlayer);
+        const int sIdx = ClampSubIdx(sub);
+        const int effTurn = (turn >= 0) ? turn : GetCurrentTurn();
+
+        std::lock_guard<std::mutex> lock(m_mtx);
+        SeatData& sd = m_seats[pid];
+        ++sd.subs[sIdx].decisions_offered;
+        TurnAuditStats& ts = sd.GetOrAddTurn(effTurn);
+        ++ts.decisions_offered;
+    }
+
+    OrderOrigin RecordOrderExecution(PlayerTypes ePlayer,
+                                     Subsystem sub,
+                                     const char* callerTag,
+                                     bool accepted,
+                                     int turn = -1) {
+        if (!IsFullControlSeat(ePlayer)) {
+            return ORIGIN_IGNORED_NON_FC;
+        }
+        const int pid = static_cast<int>(ePlayer);
+        const int sIdx = ClampSubIdx(sub);
+        const int effTurn = (turn >= 0) ? turn : GetCurrentTurn();
+        const bool inNeuralScope = NeuralOrderScope::IsActiveFor(ePlayer);
+        const char* safeCaller = (callerTag != NULL) ? callerTag : "unknown";
+
+        if (inNeuralScope) {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            SeatData& sd = m_seats[pid];
+            ++sd.subs[sIdx].orders_neural;
+            TurnAuditStats& ts = sd.GetOrAddTurn(effTurn);
+            ++ts.orders_neural;
+            if (!accepted) {
+                ++sd.subs[sIdx].orders_rejected;
+                ++ts.orders_rejected;
+            }
+            return ORIGIN_NEURAL;
+        }
+
+        // CP AI leak detected!
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            SeatData& sd = m_seats[pid];
+            ++sd.subs[sIdx].orders_cp_leak;
+            TurnAuditStats& ts = sd.GetOrAddTurn(effTurn);
+            ++ts.orders_cp_leak;
+            if (!accepted) {
+                ++sd.subs[sIdx].orders_rejected;
+                ++ts.orders_rejected;
+            }
+            if (static_cast<int>(sd.leak_samples.size()) < MAX_AUDIT_SAMPLES) {
+                AuditEventSample sample;
+                sample.turn     = effTurn;
+                sample.sub      = static_cast<Subsystem>(sIdx);
+                sample.accepted = accepted;
+                sample.caller   = safeCaller;
+                sd.leak_samples.push_back(sample);
+            }
+        }
+
+        if (GetConfig().strict_audit) {
+            std::fprintf(stderr,
+                         "[FC-LEAK] seat=%d turn=%d sub=%s caller=%s accepted=%d\n",
+                         pid,
+                         effTurn,
+                         SubsystemName(static_cast<Subsystem>(sIdx)),
+                         safeCaller,
+                         accepted ? 1 : 0);
+            std::fflush(stderr);
+        }
+        return ORIGIN_CP_LEAK;
+    }
+
+    void RecordUnhandledEvent(PlayerTypes ePlayer,
+                              Subsystem sub,
+                              int turn,
+                              const char* desc) {
+        if (!IsFullControlSeat(ePlayer)) return;
+        const int pid = static_cast<int>(ePlayer);
+        const int sIdx = ClampSubIdx(sub);
+        const int effTurn = (turn >= 0) ? turn : GetCurrentTurn();
+        const char* safeDesc = (desc != NULL) ? desc : "unspecified";
+
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            SeatData& sd = m_seats[pid];
+            ++sd.subs[sIdx].unhandled_events;
+            TurnAuditStats& ts = sd.GetOrAddTurn(effTurn);
+            ++ts.unhandled_events;
+            if (static_cast<int>(sd.unhandled_samples.size()) < MAX_AUDIT_SAMPLES) {
+                AuditEventSample sample;
+                sample.turn       = effTurn;
+                sample.sub        = static_cast<Subsystem>(sIdx);
+                sample.accepted   = false;
+                sample.detail_msg = safeDesc;
+                sd.unhandled_samples.push_back(sample);
+            }
+        }
+
+        if (GetConfig().strict_audit) {
+            std::fprintf(stderr,
+                         "[FC-UNHANDLED] seat=%d turn=%d sub=%s desc=%s\n",
+                         pid,
+                         effTurn,
+                         SubsystemName(static_cast<Subsystem>(sIdx)),
+                         safeDesc);
+            std::fflush(stderr);
+        }
+    }
+
+    // Queue lifecycle instrumentation (production / mission queues)
+    void RecordQueueRequested(PlayerTypes ePlayer, Subsystem sub) {
+        if (!IsFullControlSeat(ePlayer)) return;
+        std::lock_guard<std::mutex> lock(m_mtx);
+        ++m_seats[static_cast<int>(ePlayer)].subs[ClampSubIdx(sub)].queue_requested;
+    }
+
+    void RecordQueueEntered(PlayerTypes ePlayer, Subsystem sub) {
+        if (!IsFullControlSeat(ePlayer)) return;
+        std::lock_guard<std::mutex> lock(m_mtx);
+        ++m_seats[static_cast<int>(ePlayer)].subs[ClampSubIdx(sub)].queue_entered;
+    }
+
+    void RecordQueueCompleted(PlayerTypes ePlayer, Subsystem sub) {
+        if (!IsFullControlSeat(ePlayer)) return;
+        std::lock_guard<std::mutex> lock(m_mtx);
+        ++m_seats[static_cast<int>(ePlayer)].subs[ClampSubIdx(sub)].queue_completed;
+    }
+
+    void RecordQueueInterrupted(PlayerTypes ePlayer, Subsystem sub) {
+        if (!IsFullControlSeat(ePlayer)) return;
+        std::lock_guard<std::mutex> lock(m_mtx);
+        ++m_seats[static_cast<int>(ePlayer)].subs[ClampSubIdx(sub)].queue_interrupted;
+    }
+
+    // Expansion-Chain Tracker hooks (Settler -> 2nd City end-to-end verification)
+    void RecordSettlerLegalTurn(PlayerTypes ePlayer) {
+        if (!IsFullControlSeat(ePlayer)) return;
+        std::lock_guard<std::mutex> lock(m_mtx);
+        ++m_seats[static_cast<int>(ePlayer)].expansion.settler_legal_turns;
+    }
+
+    void RecordSettlerRequested(PlayerTypes ePlayer) {
+        if (!IsFullControlSeat(ePlayer)) return;
+        std::lock_guard<std::mutex> lock(m_mtx);
+        ++m_seats[static_cast<int>(ePlayer)].expansion.settler_requested;
+    }
+
+    void RecordSettlerQueued(PlayerTypes ePlayer) {
+        if (!IsFullControlSeat(ePlayer)) return;
+        std::lock_guard<std::mutex> lock(m_mtx);
+        ++m_seats[static_cast<int>(ePlayer)].expansion.settler_queued;
+    }
+
+    void RecordSettlerCompleted(PlayerTypes ePlayer) {
+        if (!IsFullControlSeat(ePlayer)) return;
+        std::lock_guard<std::mutex> lock(m_mtx);
+        ++m_seats[static_cast<int>(ePlayer)].expansion.settler_completed;
+    }
+
+    void RecordSettlerSiteChosen(PlayerTypes ePlayer) {
+        if (!IsFullControlSeat(ePlayer)) return;
+        std::lock_guard<std::mutex> lock(m_mtx);
+        ++m_seats[static_cast<int>(ePlayer)].expansion.site_chosen;
+    }
+
+    void RecordSettlerArrived(PlayerTypes ePlayer) {
+        if (!IsFullControlSeat(ePlayer)) return;
+        std::lock_guard<std::mutex> lock(m_mtx);
+        ++m_seats[static_cast<int>(ePlayer)].expansion.settler_arrived;
+    }
+
+    void RecordSecondCityFounded(PlayerTypes ePlayer, int turn) {
+        if (!IsFullControlSeat(ePlayer)) return;
+        const int effTurn = (turn >= 0) ? turn : GetCurrentTurn();
+        std::lock_guard<std::mutex> lock(m_mtx);
+        ExpansionChainStats& ex = m_seats[static_cast<int>(ePlayer)].expansion;
+        if (ex.second_city_founded_turn < 0) {
+            ex.second_city_founded_turn = effTurn;
+        }
+    }
+
+    ExpansionChainStats GetExpansionChainStats(PlayerTypes ePlayer) const {
+        const int pid = static_cast<int>(ePlayer);
+        if (pid < 0 || pid >= MAX_SEATS) {
+            return ExpansionChainStats();
+        }
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_seats[pid].expansion;
+    }
+
+    static double ComputeOwnershipPct(uint64_t totalNeural, uint64_t totalCpLeak) {
+        const uint64_t denom = totalNeural + totalCpLeak;
+        const uint64_t safeDenom = (denom > 0ULL) ? denom : 1ULL;
+        return 100.0 * static_cast<double>(totalNeural) / static_cast<double>(safeDenom);
+    }
+
+    SubsystemStats GetSubsystemStats(PlayerTypes ePlayer, Subsystem sub) const {
+        const int pid = static_cast<int>(ePlayer);
+        if (pid < 0 || pid >= MAX_SEATS || !IsValidSubsystem(sub)) {
+            return SubsystemStats();
+        }
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_seats[pid].subs[static_cast<int>(sub)];
+    }
+
+    SeatAuditTotals GetSeatTotals(PlayerTypes ePlayer) const {
+        SeatAuditTotals totals;
+        const int pid = static_cast<int>(ePlayer);
+        if (pid < 0 || pid >= MAX_SEATS) {
+            return totals;
+        }
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return ComputeTotalsLocked(m_seats[pid]);
+    }
+
+    std::string FormatSummaryJson(PlayerTypes ePlayer, int finalTurn) const {
+        const int pid = static_cast<int>(ePlayer);
+        if (pid < 0 || pid >= MAX_SEATS) {
+            return "{}";
+        }
+
+        std::lock_guard<std::mutex> lock(m_mtx);
+        const SeatData& sd = m_seats[pid];
+        const SeatAuditTotals tot = ComputeTotalsLocked(sd);
+        const ExpansionChainStats& ex = sd.expansion;
+
+        std::string out;
+        out.reserve(4096);
+        char buf[1024];
+
+        std::snprintf(buf, sizeof(buf),
+                      "{\n"
+                      "  \"seat\": %d,\n"
+                      "  \"final_turn\": %d,\n"
+                      "  \"neural_ownership_pct\": %.6f,\n"
+                      "  \"totals\": {\n"
+                      "    \"decisions_offered\": %llu,\n"
+                      "    \"orders_neural\": %llu,\n"
+                      "    \"orders_cp_leak\": %llu,\n"
+                      "    \"orders_rejected\": %llu,\n"
+                      "    \"unhandled_events\": %llu,\n"
+                      "    \"queue_requested\": %llu,\n"
+                      "    \"queue_entered\": %llu,\n"
+                      "    \"queue_completed\": %llu,\n"
+                      "    \"queue_interrupted\": %llu\n"
+                      "  },\n"
+                      "  \"expansion_chain\": {\n"
+                      "    \"settler_legal_turns\": %llu,\n"
+                      "    \"settler_requested\": %llu,\n"
+                      "    \"settler_queued\": %llu,\n"
+                      "    \"settler_completed\": %llu,\n"
+                      "    \"site_chosen\": %llu,\n"
+                      "    \"settler_arrived\": %llu,\n"
+                      "    \"second_city_founded_turn\": %d\n"
+                      "  },\n"
+                      "  \"subsystems\": {\n",
+                      pid,
+                      finalTurn,
+                      tot.neural_ownership_pct,
+                      static_cast<unsigned long long>(tot.decisions_offered),
+                      static_cast<unsigned long long>(tot.orders_neural),
+                      static_cast<unsigned long long>(tot.orders_cp_leak),
+                      static_cast<unsigned long long>(tot.orders_rejected),
+                      static_cast<unsigned long long>(tot.unhandled_events),
+                      static_cast<unsigned long long>(tot.queue_requested),
+                      static_cast<unsigned long long>(tot.queue_entered),
+                      static_cast<unsigned long long>(tot.queue_completed),
+                      static_cast<unsigned long long>(tot.queue_interrupted),
+                      static_cast<unsigned long long>(ex.settler_legal_turns),
+                      static_cast<unsigned long long>(ex.settler_requested),
+                      static_cast<unsigned long long>(ex.settler_queued),
+                      static_cast<unsigned long long>(ex.settler_completed),
+                      static_cast<unsigned long long>(ex.site_chosen),
+                      static_cast<unsigned long long>(ex.settler_arrived),
+                      ex.second_city_founded_turn);
+        out += buf;
+
+        for (int i = 0; i < static_cast<int>(SUB_COUNT); ++i) {
+            const SubsystemStats& st = sd.subs[i];
+            const double subPct = ComputeOwnershipPct(st.orders_neural, st.orders_cp_leak);
+            out += "    ";
+            detail::AppendJsonEscaped(out, SubsystemName(static_cast<Subsystem>(i)));
+            std::snprintf(buf, sizeof(buf),
+                          ": {\"decisions_offered\": %llu, \"orders_neural\": %llu, "
+                          "\"orders_cp_leak\": %llu, \"orders_rejected\": %llu, "
+                          "\"unhandled_events\": %llu, \"queue_requested\": %llu, "
+                          "\"queue_entered\": %llu, \"queue_completed\": %llu, "
+                          "\"queue_interrupted\": %llu, \"neural_ownership_pct\": %.4f}%s\n",
+                          static_cast<unsigned long long>(st.decisions_offered),
+                          static_cast<unsigned long long>(st.orders_neural),
+                          static_cast<unsigned long long>(st.orders_cp_leak),
+                          static_cast<unsigned long long>(st.orders_rejected),
+                          static_cast<unsigned long long>(st.unhandled_events),
+                          static_cast<unsigned long long>(st.queue_requested),
+                          static_cast<unsigned long long>(st.queue_entered),
+                          static_cast<unsigned long long>(st.queue_completed),
+                          static_cast<unsigned long long>(st.queue_interrupted),
+                          subPct,
+                          (i + 1 < static_cast<int>(SUB_COUNT)) ? "," : "");
+            out += buf;
+        }
+        out += "  },\n  \"per_turn\": [\n";
+
+        for (size_t i = 0; i < sd.turns.size(); ++i) {
+            const TurnAuditStats& ts = sd.turns[i];
+            std::snprintf(buf, sizeof(buf),
+                          "    {\"turn\": %d, \"decisions_offered\": %llu, \"orders_neural\": %llu, "
+                          "\"orders_cp_leak\": %llu, \"orders_rejected\": %llu, \"unhandled_events\": %llu}%s\n",
+                          ts.turn,
+                          static_cast<unsigned long long>(ts.decisions_offered),
+                          static_cast<unsigned long long>(ts.orders_neural),
+                          static_cast<unsigned long long>(ts.orders_cp_leak),
+                          static_cast<unsigned long long>(ts.orders_rejected),
+                          static_cast<unsigned long long>(ts.unhandled_events),
+                          (i + 1 < sd.turns.size()) ? "," : "");
+            out += buf;
+        }
+        out += "  ],\n  \"leak_samples\": [\n";
+
+        for (size_t i = 0; i < sd.leak_samples.size(); ++i) {
+            const AuditEventSample& s = sd.leak_samples[i];
+            std::snprintf(buf, sizeof(buf), "    {\"turn\": %d, \"subsystem\": ", s.turn);
+            out += buf;
+            detail::AppendJsonEscaped(out, SubsystemName(s.sub));
+            out += ", \"caller\": ";
+            detail::AppendJsonEscaped(out, s.caller.c_str());
+            std::snprintf(buf, sizeof(buf), ", \"accepted\": %s}%s\n",
+                          s.accepted ? "true" : "false",
+                          (i + 1 < sd.leak_samples.size()) ? "," : "");
+            out += buf;
+        }
+        out += "  ],\n  \"unhandled_samples\": [\n";
+
+        for (size_t i = 0; i < sd.unhandled_samples.size(); ++i) {
+            const AuditEventSample& s = sd.unhandled_samples[i];
+            std::snprintf(buf, sizeof(buf), "    {\"turn\": %d, \"subsystem\": ", s.turn);
+            out += buf;
+            detail::AppendJsonEscaped(out, SubsystemName(s.sub));
+            out += ", \"desc\": ";
+            detail::AppendJsonEscaped(out, s.detail_msg.c_str());
+            out += (i + 1 < sd.unhandled_samples.size()) ? "},\n" : "}\n";
+        }
+        out += "  ]\n}\n";
+        return out;
+    }
+
+    bool EmitSummary(PlayerTypes ePlayer, int finalTurn, const char* overridePath = NULL) const {
+        const int pid = static_cast<int>(ePlayer);
+        if (pid < 0 || pid >= MAX_SEATS) {
+            return false;
+        }
+
+        const SeatAuditTotals tot = GetSeatTotals(ePlayer);
+        const ExpansionChainStats& ex = tot.expansion_chain;
+        std::fprintf(stderr,
+                     "\n[FC-OWNERSHIP-SUMMARY] seat=%d final_turn=%d "
+                     "neural_ownership_pct=%.4f%% neural=%llu cp_leak=%llu "
+                     "rejected=%llu offered=%llu unhandled=%llu "
+                     "queue(req=%llu ent=%llu cmp=%llu int=%llu)\n"
+                     "[FC-EXPANSION-CHAIN]   seat=%d legal_turns=%llu req=%llu queued=%llu "
+                     "completed=%llu site_chosen=%llu arrived=%llu second_city_turn=%d\n",
+                     pid,
+                     finalTurn,
+                     tot.neural_ownership_pct,
+                     static_cast<unsigned long long>(tot.orders_neural),
+                     static_cast<unsigned long long>(tot.orders_cp_leak),
+                     static_cast<unsigned long long>(tot.orders_rejected),
+                     static_cast<unsigned long long>(tot.decisions_offered),
+                     static_cast<unsigned long long>(tot.unhandled_events),
+                     static_cast<unsigned long long>(tot.queue_requested),
+                     static_cast<unsigned long long>(tot.queue_entered),
+                     static_cast<unsigned long long>(tot.queue_completed),
+                     static_cast<unsigned long long>(tot.queue_interrupted),
+                     pid,
+                     static_cast<unsigned long long>(ex.settler_legal_turns),
+                     static_cast<unsigned long long>(ex.settler_requested),
+                     static_cast<unsigned long long>(ex.settler_queued),
+                     static_cast<unsigned long long>(ex.settler_completed),
+                     static_cast<unsigned long long>(ex.site_chosen),
+                     static_cast<unsigned long long>(ex.settler_arrived),
+                     ex.second_city_founded_turn);
+
+        for (int i = 0; i < static_cast<int>(SUB_COUNT); ++i) {
+            const Subsystem sub = static_cast<Subsystem>(i);
+            const SubsystemStats st = GetSubsystemStats(ePlayer, sub);
+            if (st.decisions_offered == 0 && st.orders_neural == 0 &&
+                st.orders_cp_leak == 0 && st.unhandled_events == 0 &&
+                st.queue_requested == 0) {
+                continue;
+            }
+            const double subPct = ComputeOwnershipPct(st.orders_neural, st.orders_cp_leak);
+            std::fprintf(stderr,
+                         "  %-24s own=%6.2f%% offered=%-6llu neural=%-6llu leak=%-4llu "
+                         "rej=%-4llu unhand=%-4llu q(%llu/%llu/%llu/%llu)\n",
+                         SubsystemName(sub),
+                         subPct,
+                         static_cast<unsigned long long>(st.decisions_offered),
+                         static_cast<unsigned long long>(st.orders_neural),
+                         static_cast<unsigned long long>(st.orders_cp_leak),
+                         static_cast<unsigned long long>(st.orders_rejected),
+                         static_cast<unsigned long long>(st.unhandled_events),
+                         static_cast<unsigned long long>(st.queue_requested),
+                         static_cast<unsigned long long>(st.queue_entered),
+                         static_cast<unsigned long long>(st.queue_completed),
+                         static_cast<unsigned long long>(st.queue_interrupted));
+        }
+        std::fflush(stderr);
+
+        std::string targetPath;
+        if (overridePath != NULL && overridePath[0] != '\0') {
+            targetPath = overridePath;
+        } else {
+            targetPath = GetConfig().audit_path;
+        }
+
+        if (targetPath.empty()) {
+            return true;
+        }
+
+        const std::string json = FormatSummaryJson(ePlayer, finalTurn);
+        std::FILE* fp = std::fopen(targetPath.c_str(), "wb");
+        if (fp == NULL) {
+            std::fprintf(stderr,
+                         "[FC-AUDIT-ERROR] failed to open audit output path: %s\n",
+                         targetPath.c_str());
+            return false;
+        }
+        const size_t written = std::fwrite(json.data(), 1, json.size(), fp);
+        std::fclose(fp);
+        return written == json.size();
+    }
+
+private:
+    struct SeatData {
+        SubsystemStats                subs[SUB_COUNT];
+        ExpansionChainStats           expansion;
+        std::vector<TurnAuditStats>   turns;
+        std::vector<AuditEventSample> leak_samples;
+        std::vector<AuditEventSample> unhandled_samples;
+
+        void Reset() {
+            for (int i = 0; i < static_cast<int>(SUB_COUNT); ++i) {
+                subs[i] = SubsystemStats();
+            }
+            expansion = ExpansionChainStats();
+            turns.clear();
+            leak_samples.clear();
+            unhandled_samples.clear();
+        }
+
+        TurnAuditStats& GetOrAddTurn(int turn) {
+            if (!turns.empty() && turns.back().turn == turn) {
+                return turns.back();
+            }
+            for (size_t i = turns.size(); i > 0; --i) {
+                if (turns[i - 1].turn == turn) {
+                    return turns[i - 1];
+                }
+            }
+            TurnAuditStats ts;
+            ts.turn = turn;
+            turns.push_back(ts);
+            return turns.back();
+        }
+    };
+
+    static int ClampSubIdx(Subsystem sub) {
+        const int idx = static_cast<int>(sub);
+        if (idx < 0 || idx >= static_cast<int>(SUB_COUNT)) {
+            return 0;
+        }
+        return idx;
+    }
+
+    static SeatAuditTotals ComputeTotalsLocked(const SeatData& sd) {
+        SeatAuditTotals tot;
+        for (int i = 0; i < static_cast<int>(SUB_COUNT); ++i) {
+            tot.decisions_offered += sd.subs[i].decisions_offered;
+            tot.orders_neural     += sd.subs[i].orders_neural;
+            tot.orders_cp_leak    += sd.subs[i].orders_cp_leak;
+            tot.orders_rejected   += sd.subs[i].orders_rejected;
+            tot.unhandled_events  += sd.subs[i].unhandled_events;
+            tot.queue_requested   += sd.subs[i].queue_requested;
+            tot.queue_entered     += sd.subs[i].queue_entered;
+            tot.queue_completed   += sd.subs[i].queue_completed;
+            tot.queue_interrupted += sd.subs[i].queue_interrupted;
+        }
+        tot.neural_ownership_pct = ComputeOwnershipPct(tot.orders_neural, tot.orders_cp_leak);
+        tot.expansion_chain      = sd.expansion;
+        return tot;
+    }
+
+    OwnershipAudit() : m_currentTurn(0) {}
+    OwnershipAudit(const OwnershipAudit&);
+    OwnershipAudit& operator=(const OwnershipAudit&);
+
+    mutable std::mutex m_mtx;
+    std::atomic<int>   m_currentTurn;
+    SeatData           m_seats[MAX_SEATS];
+};
+
+// ============================================================================
+// Per-Command State Snapshot & Ownership Trace (Milestone-1 Replay & Audit)
+// ============================================================================
+
+struct CommandTraceEntry {
+    int         turn;
+    Subsystem   sub;
+    std::string initiated_by;           // e.g. "replay_script", "bootstrap", "neural", "cp_leak"
+    std::string command;                // e.g. "FOUND_CAPITAL(14,22)", "TECH_POTTERY", "UNIT_SETTLER"
+    bool        executed;
+    std::string deferred_or_interrupted; // "" if clean, else reason string
+    int         cities;
+    int         pop;
+    std::string tech;
+    std::string prod_queue;
+    int         improved_tiles;
+    int         gold;
+
+    CommandTraceEntry()
+        : turn(0),
+          sub(SUB_RESEARCH),
+          initiated_by(),
+          command(),
+          executed(false),
+          deferred_or_interrupted(),
+          cities(0),
+          pop(0),
+          tech(),
+          prod_queue(),
+          improved_tiles(0),
+          gold(0) {}
+};
+
+class CommandTraceRecorder {
+public:
+    static CommandTraceRecorder& Instance() {
+        static CommandTraceRecorder s_inst;
+        return s_inst;
+    }
+
+    bool Open(const std::string& path) {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        CloseLocked();
+        if (path.empty()) return false;
+        m_fp = std::fopen(path.c_str(), "wb");
+        if (m_fp == NULL) {
+            std::fprintf(stderr,
+                         "[FC-TRACE-ERROR] failed to open trace output path: %s\n",
+                         path.c_str());
+            return false;
+        }
+        m_path = path;
+        m_attemptedAutoOpen = true;
+        return true;
+    }
+
+    void Close() {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        CloseLocked();
+    }
+
+    void Flush() {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        if (m_fp != NULL) {
+            std::fflush(m_fp);
+        }
+    }
+
+    void ResetForTest() {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        CloseLocked();
+        m_entries.clear();
+        m_writtenCount = 0;
+        m_attemptedAutoOpen = false;
+    }
+
+    static std::string FormatEntryJson(const CommandTraceEntry& e) {
+        std::string line;
+        line.reserve(256);
+        char buf[128];
+
+        std::snprintf(buf, sizeof(buf), "{\"turn\":%d,\"subsystem\":", e.turn);
+        line += buf;
+        detail::AppendJsonEscaped(line, SubsystemName(e.sub));
+
+        line += ",\"initiated_by\":";
+        detail::AppendJsonEscaped(line, e.initiated_by.c_str());
+
+        line += ",\"command\":";
+        detail::AppendJsonEscaped(line, e.command.c_str());
+
+        std::snprintf(buf, sizeof(buf), ",\"executed\":%s,\"deferred_or_interrupted\":",
+                      e.executed ? "true" : "false");
+        line += buf;
+        detail::AppendJsonEscaped(line, e.deferred_or_interrupted.c_str());
+
+        std::snprintf(buf, sizeof(buf), ",\"cities\":%d,\"pop\":%d,\"tech\":",
+                      e.cities, e.pop);
+        line += buf;
+        detail::AppendJsonEscaped(line, e.tech.c_str());
+
+        line += ",\"prod_queue\":";
+        detail::AppendJsonEscaped(line, e.prod_queue.c_str());
+
+        std::snprintf(buf, sizeof(buf), ",\"improved_tiles\":%d,\"gold\":%d}\n",
+                      e.improved_tiles, e.gold);
+        line += buf;
+        return line;
+    }
+
+    bool Record(const CommandTraceEntry& entry) {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        m_entries.push_back(entry);
+
+        if (m_fp == NULL) {
+            const std::string& envPath = GetConfig().trace_path;
+            if (!envPath.empty() && !m_attemptedAutoOpen) {
+                m_attemptedAutoOpen = true;
+                m_fp = std::fopen(envPath.c_str(), "wb");
+                if (m_fp == NULL) {
+                    std::fprintf(stderr,
+                                 "[FC-TRACE-ERROR] failed to open trace output path: %s\n",
+                                 envPath.c_str());
+                } else {
+                    m_path = envPath;
+                }
+            }
+        }
+
+        if (m_fp != NULL) {
+            const std::string line = FormatEntryJson(entry);
+            const size_t written = std::fwrite(line.data(), 1, line.size(), m_fp);
+            if (written == line.size()) {
+                ++m_writtenCount;
+                return true;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    std::vector<CommandTraceEntry> SnapshotEntries() const {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_entries;
+    }
+
+    uint64_t WrittenToFileCount() const {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_writtenCount;
+    }
+
+private:
+    CommandTraceRecorder()
+        : m_fp(NULL),
+          m_path(),
+          m_entries(),
+          m_writtenCount(0),
+          m_attemptedAutoOpen(false) {}
+
+    ~CommandTraceRecorder() {
+        CloseLocked();
+    }
+
+    void CloseLocked() {
+        if (m_fp != NULL) {
+            std::fflush(m_fp);
+            std::fclose(m_fp);
+            m_fp = NULL;
+        }
+        m_path.clear();
+    }
+
+    CommandTraceRecorder(const CommandTraceRecorder&);
+    CommandTraceRecorder& operator=(const CommandTraceRecorder&);
+
+    mutable std::mutex             m_mtx;
+    std::FILE*                     m_fp;
+    std::string                    m_path;
+    std::vector<CommandTraceEntry> m_entries;
+    uint64_t                       m_writtenCount;
+    bool                           m_attemptedAutoOpen;
+};
+
+// ============================================================================
+// Unified Candidate, Observation & Decision Structs
+// ============================================================================
+
+struct Candidate {
+    int   id;
+    int   sub_id;
+    int   x;
+    int   y;
+    float feat[CAND_FEAT_DIM];
+    // Optional lightweight legal-feasibility/heuristic score ONLY for Milestone-1
+    // bootstrap sanity BEFORE BC/NN weights are loaded. Explicitly IGNORED in neural mode!
+    float prior_score;
+    char  tag[CAND_TAG_LEN];
+
+    Candidate()
+        : id(-1), sub_id(-1), x(-1), y(-1), prior_score(0.0f) {
+        std::memset(feat, 0, sizeof(feat));
+        std::memset(tag, 0, sizeof(tag));
+    }
+
+    void SetTag(const char* s) {
+        std::memset(tag, 0, sizeof(tag));
+        if (s != NULL) {
+            std::strncpy(tag, s, CAND_TAG_LEN - 1);
+            tag[CAND_TAG_LEN - 1] = '\0';
+        }
+    }
+};
+
+inline Candidate MakeCandidate(int id,
+                               int sub_id = -1,
+                               int x = -1,
+                               int y = -1,
+                               const char* tag = NULL,
+                               float prior_score = 0.0f) {
+    Candidate c;
+    c.id          = id;
+    c.sub_id      = sub_id;
+    c.x           = x;
+    c.y           = y;
+    c.prior_score = detail::SanitizeFloat(prior_score);
+    c.SetTag(tag);
+    return c;
+}
+
+struct DecisionContext {
+    int         turn;
+    int         seat;
+    Subsystem   sub;
+    int         actor_id;
+    float       empire_feat[EMPIRE_FEAT_DIM];
+    // Optional non-owning pointer to CivNN::WorldEntitySnapshot for CivFormer (CVN4) scoring.
+    const void* world_entities_ptr;
+
+    DecisionContext()
+        : turn(0),
+          seat(-1),
+          sub(SUB_RESEARCH),
+          actor_id(-1),
+          world_entities_ptr(NULL) {
+        std::memset(empire_feat, 0, sizeof(empire_feat));
+    }
+};
+
+struct DecisionResult {
+    int         chosen_idx;
+    float       chosen_score;
+    float       confidence;
+    bool        used_neural;
+    bool        used_replay;
+    OrderOrigin origin;
+    const char* initiated_by;
+
+    DecisionResult()
+        : chosen_idx(-1),
+          chosen_score(0.0f),
+          confidence(0.0f),
+          used_neural(false),
+          used_replay(false),
+          origin(ORIGIN_NEURAL),
+          initiated_by("bootstrap") {}
+};
+
+// ============================================================================
+// BC Action Recorder (JSONL for Behavioral Cloning / Offline RL)
+// ============================================================================
+
+class BCActionRecorder {
+public:
+    static BCActionRecorder& Instance() {
+        static BCActionRecorder s_inst;
+        return s_inst;
+    }
+
+    bool Open(const std::string& path) {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        CloseLocked();
+        if (path.empty()) {
+            return false;
+        }
+        m_fp = std::fopen(path.c_str(), "ab");
+        if (m_fp == NULL) {
+            std::fprintf(stderr,
+                         "[FC-BC-ERROR] failed to open BC recorder path: %s\n",
+                         path.c_str());
+            return false;
+        }
+        m_path = path;
+        m_attemptedAutoOpen = true;
+        return true;
+    }
+
+    void Close() {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        CloseLocked();
+    }
+
+    void Flush() {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        if (m_fp != NULL) {
+            std::fflush(m_fp);
+        }
+    }
+
+    void ResetForTest() {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        CloseLocked();
+        m_recordsWritten = 0;
+        m_attemptedAutoOpen = false;
+    }
+
+    bool IsEnabled() const {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        if (m_fp != NULL) return true;
+        return !GetConfig().record_bc_path.empty();
+    }
+
+    uint64_t RecordsWritten() const {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_recordsWritten;
+    }
+
+    bool Record(const DecisionContext& ctx,
+                const std::vector<Candidate>& cands,
+                int chosen_idx,
+                const char* origin_tag,
+                float chosen_score = 0.0f) {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        if (m_fp == NULL) {
+            const std::string& envPath = GetConfig().record_bc_path;
+            if (envPath.empty() || m_attemptedAutoOpen) {
+                return false;
+            }
+            m_attemptedAutoOpen = true;
+            m_fp = std::fopen(envPath.c_str(), "ab");
+            if (m_fp == NULL) {
+                std::fprintf(stderr,
+                             "[FC-BC-ERROR] failed to open BC recorder path: %s\n",
+                             envPath.c_str());
+                return false;
+            }
+            m_path = envPath;
+        }
+
+        std::string line;
+        line.reserve(512 + cands.size() * 128);
+        char buf[160];
+
+        std::snprintf(buf, sizeof(buf),
+                      "{\"turn\":%d,\"seat\":%d,\"sub_id\":%d,\"subsystem\":",
+                      ctx.turn,
+                      ctx.seat,
+                      static_cast<int>(ctx.sub));
+        line += buf;
+        detail::AppendJsonEscaped(line, SubsystemName(ctx.sub));
+
+        std::snprintf(buf, sizeof(buf),
+                      ",\"actor_id\":%d,\"chosen_idx\":%d,\"chosen_score\":%.5g,\"origin\":",
+                      ctx.actor_id,
+                      chosen_idx,
+                      static_cast<double>(detail::SanitizeFloat(chosen_score)));
+        line += buf;
+        detail::AppendJsonEscaped(line, (origin_tag != NULL) ? origin_tag : "unknown");
+
+        line += ",\"state_summary\":";
+        detail::AppendFloatArrayJson(line, ctx.empire_feat, EMPIRE_FEAT_DIM);
+
+        line += ",\"candidates\":[";
+        for (size_t i = 0; i < cands.size(); ++i) {
+            const Candidate& c = cands[i];
+            if (i > 0) line.push_back(',');
+            std::snprintf(buf, sizeof(buf),
+                          "{\"id\":%d,\"sub_id\":%d,\"x\":%d,\"y\":%d,\"tag\":",
+                          c.id, c.sub_id, c.x, c.y);
+            line += buf;
+            detail::AppendJsonEscaped(line, c.tag);
+            line += ",\"feat\":";
+            detail::AppendFloatArrayJson(line, c.feat, CAND_FEAT_DIM);
+            line.push_back('}');
+        }
+        line += "]}\n";
+
+        const size_t written = std::fwrite(line.data(), 1, line.size(), m_fp);
+        if (written == line.size()) {
+            ++m_recordsWritten;
+            return true;
+        }
+        return false;
+    }
+
+private:
+    BCActionRecorder()
+        : m_fp(NULL),
+          m_path(),
+          m_recordsWritten(0),
+          m_attemptedAutoOpen(false) {}
+
+    ~BCActionRecorder() {
+        CloseLocked();
+    }
+
+    void CloseLocked() {
+        if (m_fp != NULL) {
+            std::fflush(m_fp);
+            std::fclose(m_fp);
+            m_fp = NULL;
+        }
+        m_path.clear();
+    }
+
+    BCActionRecorder(const BCActionRecorder&);
+    BCActionRecorder& operator=(const BCActionRecorder&);
+
+    mutable std::mutex m_mtx;
+    std::FILE*         m_fp;
+    std::string        m_path;
+    uint64_t           m_recordsWritten;
+    bool               m_attemptedAutoOpen;
+};
+
+// ============================================================================
+// Pluggable Brain Interface, DefaultBootstrapBrain & ScriptedReplayBrain
+// ============================================================================
+
+// Pluggable neural scorer callback (e.g. CivFormer CVN4 + shared z_strat).
+// Must write one finite logit per candidate into out_logits[0..num_cands-1] and return true.
+// When this returns true, Candidate::prior_score is strictly ignored!
+typedef bool (*NeuralScorerFn)(const DecisionContext& ctx,
+                               const Candidate* cands,
+                               int num_cands,
+                               float* out_logits,
+                               void* user_data);
+
+typedef void (*PostDecisionCallbackFn)(const DecisionContext& ctx,
+                                       const Candidate* cands,
+                                       int num_cands,
+                                       int chosen_idx,
+                                       float log_prob,
+                                       bool used_neural,
+                                       void* user_data);
+
+class IPlayerBrain {
+public:
+    virtual ~IPlayerBrain() {}
+
+    virtual int SelectCandidate(const DecisionContext& ctx,
+                                const std::vector<Candidate>& cands) = 0;
+
+    virtual DecisionResult SelectCandidateDetailed(const DecisionContext& ctx,
+                                                   const std::vector<Candidate>& cands) {
+        DecisionResult r;
+        if (cands.empty()) {
+            return r;
+        }
+        r.chosen_idx   = SelectCandidate(ctx, cands);
+        r.confidence   = 1.0f;
+        r.used_neural  = false;
+        r.used_replay  = false;
+        r.origin       = ORIGIN_NEURAL;
+        r.initiated_by = BrainName();
+        return r;
+    }
+
+    virtual const char* BrainName() const = 0;
+};
+
+class DefaultBootstrapBrain : public IPlayerBrain {
+public:
+    DefaultBootstrapBrain()
+        : m_neuralFn(NULL),
+          m_neuralUserData(NULL),
+          m_postFn(NULL),
+          m_postUserData(NULL),
+          m_temperature(0.0f),
+          m_recordAuditAndBC(true),
+          m_rngCounter(0ULL) {}
+
+    void SetNeuralScorer(NeuralScorerFn fn, void* userData = NULL) {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        m_neuralFn       = fn;
+        m_neuralUserData = userData;
+    }
+
+    void SetPostDecisionCallback(PostDecisionCallbackFn fn, void* userData = NULL) {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        m_postFn       = fn;
+        m_postUserData = userData;
+    }
+
+    void ClearNeuralScorer() {
+        SetNeuralScorer(NULL, NULL);
+    }
+
+    bool HasNeuralScorer() const {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_neuralFn != NULL;
+    }
+
+    // temperature <= 0 => deterministic argmax; > 0 => deterministic seeded softmax sampling.
+    void SetTemperature(float temp) {
+        m_temperature = (std::isfinite(temp) && temp > 0.0f) ? temp : 0.0f;
+    }
+
+    void SetAuditAndBCRecording(bool enabled) {
+        m_recordAuditAndBC = enabled;
+    }
+
+    virtual const char* BrainName() const {
+        return HasNeuralScorer() ? "CivFC::NeuralBrain" : "CivFC::DefaultBootstrapBrain";
+    }
+
+    // Pure zero-CP semantic feature scoring used ONLY when no neural scorer is active.
+    // Convention across FC engineers:
+    //   feat[0] = primary immediate value / yield / damage / score proxy (higher better)
+    //   feat[1] = cost / turns / risk penalty (lower better, subtracted)
+    //   feat[2] = strategic urgency / threat / victory bonus (higher better)
+    //   feat[3] = survival / legality margin / HP safety (higher better)
+    //   feat[4] = synergy / growth / food / science weight (higher better)
+    //   feat[5] = distance / exposure penalty (lower better, subtracted)
+    //   prior_score = optional Milestone-1 bootstrap hint (ignored completely in neural mode).
+    static float ScoreBootstrapCandidate(const DecisionContext& ctx, const Candidate& c) {
+        const float f0 = detail::SanitizeFloat(c.feat[0]);
+        const float f1 = detail::SanitizeFloat(c.feat[1]);
+        const float f2 = detail::SanitizeFloat(c.feat[2]);
+        const float f3 = detail::SanitizeFloat(c.feat[3]);
+        const float f4 = detail::SanitizeFloat(c.feat[4]);
+        const float f5 = detail::SanitizeFloat(c.feat[5]);
+        const float prior = detail::SanitizeFloat(c.prior_score);
+
+        // Lightweight empire-state modulation (strictly from human FoW empire_feat).
+        const float atWar     = detail::SanitizeFloat(ctx.empire_feat[EF_AT_WAR_COUNT]);
+        const float unhappy   = detail::SanitizeFloat(ctx.empire_feat[EF_IS_UNHAPPY]);
+        const float urgencyW  = 0.75f + 0.50f * (atWar > 0.0f ? 1.0f : 0.0f)
+                                      + 0.25f * (unhappy > 0.0f ? 1.0f : 0.0f);
+
+        const float semantic =
+            1.00f * f0 - 0.35f * f1 + urgencyW * f2 + 0.40f * f3 + 0.30f * f4 - 0.25f * f5;
+
+        return prior + semantic;
+    }
+
+    virtual DecisionResult SelectCandidateDetailed(const DecisionContext& ctx,
+                                                   const std::vector<Candidate>& cands) {
+        DecisionResult res;
+        const int n = static_cast<int>(cands.size());
+        if (n <= 0) {
+            return res;
+        }
+
+        if (m_recordAuditAndBC && ctx.seat >= 0) {
+            OwnershipAudit::Instance().RecordDecisionOffered(
+                static_cast<PlayerTypes>(ctx.seat), ctx.sub, ctx.turn);
+        }
+
+        std::vector<float> scores(static_cast<size_t>(n), 0.0f);
+        bool usedNeural = false;
+
+        NeuralScorerFn fn = NULL;
+        void* userData = NULL;
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            fn       = m_neuralFn;
+            userData = m_neuralUserData;
+        }
+
+        if (fn != NULL) {
+            // Neural mode: Candidate::prior_score is strictly ignored!
+            if (fn(ctx, &cands[0], n, &scores[0], userData)) {
+                bool allFinite = true;
+                for (int i = 0; i < n; ++i) {
+                    if (!std::isfinite(scores[static_cast<size_t>(i)])) {
+                        allFinite = false;
+                        break;
+                    }
+                }
+                if (allFinite) {
+                    usedNeural = true;
+                }
+            }
+        }
+
+        if (!usedNeural) {
+            for (int i = 0; i < n; ++i) {
+                scores[static_cast<size_t>(i)] =
+                    ScoreBootstrapCandidate(ctx, cands[static_cast<size_t>(i)]);
+            }
+        }
+
+        const uint64_t stepSeq = ++m_rngCounter;
+        const uint64_t baseSeed =
+            GetConfig().seed ^
+            (static_cast<uint64_t>(static_cast<uint32_t>(ctx.turn)) << 32) ^
+            (static_cast<uint64_t>(static_cast<uint32_t>(ctx.seat + 17)) << 16) ^
+            (static_cast<uint64_t>(static_cast<uint32_t>(ctx.sub)) << 8) ^
+            static_cast<uint64_t>(static_cast<uint32_t>(ctx.actor_id + 131)) ^
+            (stepSeq * 0x9E3779B97F4A7C15ULL);
+
+        float maxScore = scores[0];
+        for (int i = 1; i < n; ++i) {
+            if (scores[static_cast<size_t>(i)] > maxScore) {
+                maxScore = scores[static_cast<size_t>(i)];
+            }
+        }
+
+        const float invTemp = (m_temperature > 0.0f) ? (1.0f / m_temperature) : 1.0f;
+        std::vector<double> probs(static_cast<size_t>(n), 0.0);
+        double sumExp = 0.0;
+        for (int i = 0; i < n; ++i) {
+            const double z = static_cast<double>(scores[static_cast<size_t>(i)] - maxScore) *
+                             static_cast<double>(invTemp);
+            const double e = std::exp(z < -60.0 ? -60.0 : (z > 0.0 ? 0.0 : z));
+            probs[static_cast<size_t>(i)] = e;
+            sumExp += e;
+        }
+        if (sumExp <= 0.0) {
+            sumExp = 1.0;
+        }
+        for (int i = 0; i < n; ++i) {
+            probs[static_cast<size_t>(i)] /= sumExp;
+        }
+
+        int bestIdx = 0;
+        if (m_temperature > 0.0f && n > 1) {
+            const uint64_t h = detail::SplitMix64(baseSeed);
+            const double u = static_cast<double>(h >> 11) * (1.0 / 9007199254740992.0);
+            double cdf = 0.0;
+            bestIdx = n - 1;
+            for (int i = 0; i < n; ++i) {
+                cdf += probs[static_cast<size_t>(i)];
+                if (u <= cdf) {
+                    bestIdx = i;
+                    break;
+                }
+            }
+        } else {
+            float bestVal = scores[0];
+            uint64_t bestTie = detail::SplitMix64(baseSeed ^ 0xA5A5A5A5ULL);
+            bestIdx = 0;
+            for (int i = 1; i < n; ++i) {
+                const float v = scores[static_cast<size_t>(i)];
+                const uint64_t tie =
+                    detail::SplitMix64(baseSeed ^ (static_cast<uint64_t>(i) * 0x9E3779B97F4A7C15ULL));
+                if (v > bestVal + 1e-7f || (std::fabs(v - bestVal) <= 1e-7f && tie > bestTie)) {
+                    bestVal = v;
+                    bestTie = tie;
+                    bestIdx = i;
+                }
+            }
+        }
+
+        res.chosen_idx   = bestIdx;
+        res.chosen_score = scores[static_cast<size_t>(bestIdx)];
+        res.confidence   = static_cast<float>(probs[static_cast<size_t>(bestIdx)]);
+        res.used_neural  = usedNeural;
+        res.used_replay  = false;
+        res.origin       = ORIGIN_NEURAL;
+        res.initiated_by = usedNeural ? "neural" : "bootstrap";
+
+        const double chosenP = probs[static_cast<size_t>(bestIdx)];
+        const float chosenLogProb = static_cast<float>(std::log(chosenP > 1e-12 ? chosenP : 1e-12));
+
+        PostDecisionCallbackFn postFn = NULL;
+        void* postUser = NULL;
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            postFn   = m_postFn;
+            postUser = m_postUserData;
+        }
+        if (postFn != NULL) {
+            postFn(ctx, &cands[0], n, res.chosen_idx, chosenLogProb, usedNeural, postUser);
+        }
+
+        if (m_recordAuditAndBC) {
+            BCActionRecorder::Instance().Record(
+                ctx,
+                cands,
+                res.chosen_idx,
+                res.initiated_by,
+                res.chosen_score);
+        }
+        return res;
+    }
+
+    virtual int SelectCandidate(const DecisionContext& ctx,
+                                const std::vector<Candidate>& cands) {
+        return SelectCandidateDetailed(ctx, cands).chosen_idx;
+    }
+
+private:
+    mutable std::mutex     m_mtx;
+    NeuralScorerFn         m_neuralFn;
+    void*                  m_neuralUserData;
+    PostDecisionCallbackFn m_postFn;
+    void*                  m_postUserData;
+    float                  m_temperature;
+    bool                   m_recordAuditAndBC;
+    uint64_t               m_rngCounter;
+};
+
+// ============================================================================
+// Scripted Replay Brain (Milestone-1 Deterministic Opening Verification)
+// ============================================================================
+
+struct ReplayCommand {
+    int         min_turn;      // -1 => match any turn; >= 0 => match ctx.turn >= min_turn (or exact)
+    bool        exact_turn;    // true => ctx.turn == min_turn; false => ctx.turn >= min_turn
+    Subsystem   sub;
+    int         actor_id;      // -1 => match any actor
+    std::string match_tag;     // empty => ignored; else matches Candidate::tag (exact or prefix/substr)
+    int         match_id;      // -1 => ignored
+    int         match_sub_id;  // -1 => ignored
+    int         match_x;       // -1 => ignored (both x and y must be >= 0 to match coords)
+    int         match_y;       // -1 => ignored
+    bool        consume_once;  // true => fire once when legal; false => reusable rule
+    bool        consumed;
+
+    ReplayCommand()
+        : min_turn(-1),
+          exact_turn(false),
+          sub(SUB_RESEARCH),
+          actor_id(-1),
+          match_tag(),
+          match_id(-1),
+          match_sub_id(-1),
+          match_x(-1),
+          match_y(-1),
+          consume_once(true),
+          consumed(false) {}
+};
+
+// Replays a scripted opening (JSONL or TSV via CIV5_FC_REPLAY_SCRIPT or programmatic API)
+// through the exact CivFullControl controller, delegating unscripted decisions to a
+// zero-CP fallback brain (DefaultBootstrapBrain by default).
+class ScriptedReplayBrain : public IPlayerBrain {
+public:
+    explicit ScriptedReplayBrain(IPlayerBrain* fallback = NULL)
+        : m_fallback(fallback),
+          m_commands(),
+          m_matchedCount(0),
+          m_fallbackCount(0),
+          m_recordAuditAndBC(true) {}
+
+    void SetFallbackBrain(IPlayerBrain* fallback) {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        m_fallback = fallback;
+    }
+
+    void SetAuditAndBCRecording(bool enabled) {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        m_recordAuditAndBC = enabled;
+    }
+
+    void Clear() {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        m_commands.clear();
+        m_matchedCount  = 0;
+        m_fallbackCount = 0;
+    }
+
+    void AddCommand(const ReplayCommand& cmd) {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        m_commands.push_back(cmd);
+    }
+
+    // Supports both JSONL lines:
+    //   {"turn":0,"subsystem":"SUB_RESEARCH","tag":"TECH_POTTERY","exact_turn":false}
+    // and TSV lines (comments start with '#'):
+    //   turn<TAB>subsystem<TAB>tag_or_id<TAB>actor_id<TAB>xy
+    // where turn="*" or "-1" matches any turn, "0+" means min_turn=0 (exact_turn=false),
+    // "0" means exact_turn=true.
+    size_t LoadFromString(const std::string& content) {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        size_t loaded = 0;
+        size_t pos = 0;
+        while (pos < content.size()) {
+            size_t nl = content.find('\n', pos);
+            if (nl == std::string::npos) {
+                nl = content.size();
+            }
+            std::string line = detail::TrimWhitespace(content.substr(pos, nl - pos));
+            pos = nl + 1;
+            if (line.empty() || line[0] == '#') {
+                continue;
+            }
+            ReplayCommand cmd;
+            bool ok = false;
+            if (line[0] == '{') {
+                ok = ParseJsonLine(line, cmd);
+            } else {
+                ok = ParseTsvLine(line, cmd);
+            }
+            if (ok) {
+                m_commands.push_back(cmd);
+                ++loaded;
+            }
+        }
+        return loaded;
+    }
+
+    size_t LoadFromFile(const std::string& path) {
+        if (path.empty()) return 0;
+        std::FILE* fp = std::fopen(path.c_str(), "rb");
+        if (fp == NULL) {
+            std::fprintf(stderr,
+                         "[FC-REPLAY-ERROR] failed to open replay script: %s\n",
+                         path.c_str());
+            return 0;
+        }
+        std::string buf;
+        char chunk[4096];
+        size_t n = 0;
+        while ((n = std::fread(chunk, 1, sizeof(chunk), fp)) > 0) {
+            buf.append(chunk, n);
+        }
+        std::fclose(fp);
+        return LoadFromString(buf);
+    }
+
+    virtual const char* BrainName() const {
+        return "CivFC::ScriptedReplayBrain";
+    }
+
+    virtual DecisionResult SelectCandidateDetailed(const DecisionContext& ctx,
+                                                   const std::vector<Candidate>& cands) {
+        DecisionResult res;
+        if (cands.empty()) {
+            return res;
+        }
+
+        int matchedCandIdx = -1;
+        bool recordAuditBC = true;
+        IPlayerBrain* fallback = NULL;
+
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            recordAuditBC = m_recordAuditAndBC;
+            fallback      = m_fallback;
+
+            for (size_t ci = 0; ci < m_commands.size(); ++ci) {
+                ReplayCommand& cmd = m_commands[ci];
+                if (cmd.consumed) continue;
+                if (cmd.sub != ctx.sub) continue;
+                if (cmd.actor_id >= 0 && cmd.actor_id != ctx.actor_id) continue;
+                if (cmd.min_turn >= 0) {
+                    if (cmd.exact_turn && ctx.turn != cmd.min_turn) continue;
+                    if (!cmd.exact_turn && ctx.turn < cmd.min_turn) continue;
+                }
+
+                const int idx = FindMatchingCandidate(cmd, cands);
+                if (idx >= 0) {
+                    matchedCandIdx = idx;
+                    if (cmd.consume_once) {
+                        cmd.consumed = true;
+                    }
+                    ++m_matchedCount;
+                    break;
+                }
+            }
+            if (matchedCandIdx < 0) {
+                ++m_fallbackCount;
+            }
+        }
+
+        if (matchedCandIdx >= 0) {
+            if (recordAuditBC && ctx.seat >= 0) {
+                OwnershipAudit::Instance().RecordDecisionOffered(
+                    static_cast<PlayerTypes>(ctx.seat), ctx.sub, ctx.turn);
+            }
+            res.chosen_idx   = matchedCandIdx;
+            res.chosen_score = 1.0f;
+            res.confidence   = 1.0f;
+            res.used_neural  = false;
+            res.used_replay  = true;
+            res.origin       = ORIGIN_NEURAL;
+            res.initiated_by = "replay_script";
+            if (recordAuditBC) {
+                BCActionRecorder::Instance().Record(
+                    ctx, cands, res.chosen_idx, "replay_script", 1.0f);
+            }
+            return res;
+        }
+
+        if (fallback != NULL) {
+            return fallback->SelectCandidateDetailed(ctx, cands);
+        }
+
+        // Default zero-CP fallback if no explicit fallback brain was installed.
+        DefaultBootstrapBrain localBootstrap;
+        localBootstrap.SetAuditAndBCRecording(recordAuditBC);
+        return localBootstrap.SelectCandidateDetailed(ctx, cands);
+    }
+
+    virtual int SelectCandidate(const DecisionContext& ctx,
+                                const std::vector<Candidate>& cands) {
+        return SelectCandidateDetailed(ctx, cands).chosen_idx;
+    }
+
+    uint64_t CommandsMatched() const {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_matchedCount;
+    }
+
+    uint64_t FallbackDecisions() const {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_fallbackCount;
+    }
+
+    size_t CommandsTotal() const {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_commands.size();
+    }
+
+    size_t CommandsRemaining() const {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        size_t rem = 0;
+        for (size_t i = 0; i < m_commands.size(); ++i) {
+            if (!m_commands[i].consumed) ++rem;
+        }
+        return rem;
+    }
+
+private:
+    static int FindMatchingCandidate(const ReplayCommand& cmd,
+                                     const std::vector<Candidate>& cands) {
+        const bool hasCriteria = !cmd.match_tag.empty() || cmd.match_id >= 0 ||
+                                 cmd.match_sub_id >= 0 || (cmd.match_x >= 0 && cmd.match_y >= 0);
+        if (!hasCriteria) {
+            return -1;
+        }
+        // Pass 1: exact tag match (preferred) + all numeric criteria.
+        for (size_t i = 0; i < cands.size(); ++i) {
+            const Candidate& c = cands[i];
+            if (cmd.match_id >= 0 && c.id != cmd.match_id) continue;
+            if (cmd.match_sub_id >= 0 && c.sub_id != cmd.match_sub_id) continue;
+            if (cmd.match_x >= 0 && cmd.match_y >= 0 && (c.x != cmd.match_x || c.y != cmd.match_y)) continue;
+            if (!cmd.match_tag.empty() && cmd.match_tag != c.tag) continue;
+            return static_cast<int>(i);
+        }
+        // Pass 2: substring tag match (if match_tag specified).
+        if (!cmd.match_tag.empty()) {
+            for (size_t i = 0; i < cands.size(); ++i) {
+                const Candidate& c = cands[i];
+                if (cmd.match_id >= 0 && c.id != cmd.match_id) continue;
+                if (cmd.match_sub_id >= 0 && c.sub_id != cmd.match_sub_id) continue;
+                if (cmd.match_x >= 0 && cmd.match_y >= 0 && (c.x != cmd.match_x || c.y != cmd.match_y)) continue;
+                if (std::strstr(c.tag, cmd.match_tag.c_str()) != NULL) {
+                    return static_cast<int>(i);
+                }
+            }
+        }
+        return -1;
+    }
+
+    static bool ParseJsonLine(const std::string& line, ReplayCommand& cmd) {
+        std::string subStr;
+        if (!detail::ExtractJsonStringField(line, "subsystem", subStr)) {
+            int subInt = -1;
+            if (!detail::ExtractJsonIntField(line, "sub_id", subInt) ||
+                subInt < 0 || subInt >= static_cast<int>(SUB_COUNT)) {
+                return false;
+            }
+            cmd.sub = static_cast<Subsystem>(subInt);
+        } else {
+            if (!ParseSubsystem(subStr.c_str(), cmd.sub)) {
+                return false;
+            }
+        }
+
+        int turnVal = -1;
+        if (detail::ExtractJsonIntField(line, "turn", turnVal)) {
+            cmd.min_turn = turnVal;
+            cmd.exact_turn = (turnVal >= 0);
+        } else if (detail::ExtractJsonIntField(line, "min_turn", turnVal)) {
+            cmd.min_turn = turnVal;
+            cmd.exact_turn = false;
+        }
+        bool exactFlag = cmd.exact_turn;
+        if (detail::ExtractJsonBoolField(line, "exact_turn", exactFlag)) {
+            cmd.exact_turn = exactFlag;
+        }
+        bool consumeOnce = true;
+        if (detail::ExtractJsonBoolField(line, "consume_once", consumeOnce)) {
+            cmd.consume_once = consumeOnce;
+        }
+
+        detail::ExtractJsonIntField(line, "actor_id", cmd.actor_id);
+        detail::ExtractJsonStringField(line, "tag", cmd.match_tag);
+        detail::ExtractJsonIntField(line, "id", cmd.match_id);
+        detail::ExtractJsonIntField(line, "cand_sub_id", cmd.match_sub_id);
+        detail::ExtractJsonIntField(line, "x", cmd.match_x);
+        detail::ExtractJsonIntField(line, "y", cmd.match_y);
+        return true;
+    }
+
+    static bool ParseTsvLine(const std::string& line, ReplayCommand& cmd) {
+        // Format: turn\tsubsystem\tmatch_tag_or_id[\tactor_id[\tx,y[\tconsume_once]]]
+        std::vector<std::string> cols;
+        size_t pos = 0;
+        while (pos <= line.size()) {
+            size_t tab = line.find('\t', pos);
+            if (tab == std::string::npos) {
+                cols.push_back(detail::TrimWhitespace(line.substr(pos)));
+                break;
+            }
+            cols.push_back(detail::TrimWhitespace(line.substr(pos, tab - pos)));
+            pos = tab + 1;
+        }
+        if (cols.size() < 3) {
+            return false;
+        }
+        // Col 0: turn ("*", "-1", "0", "5+")
+        const std::string& tCol = cols[0];
+        if (tCol == "*" || tCol == "-1" || tCol.empty()) {
+            cmd.min_turn   = -1;
+            cmd.exact_turn = false;
+        } else if (tCol.back() == '+') {
+            cmd.min_turn   = std::atoi(tCol.c_str());
+            cmd.exact_turn = false;
+        } else {
+            cmd.min_turn   = std::atoi(tCol.c_str());
+            cmd.exact_turn = true;
+        }
+
+        // Col 1: subsystem
+        if (!ParseSubsystem(cols[1].c_str(), cmd.sub)) {
+            return false;
+        }
+
+        // Col 2: tag or "id:N"
+        if (cols[2].compare(0, 3, "id:") == 0) {
+            cmd.match_id = std::atoi(cols[2].c_str() + 3);
+        } else if (cols[2] != "*" && !cols[2].empty()) {
+            cmd.match_tag = cols[2];
+        }
+
+        // Col 3 (optional): actor_id
+        if (cols.size() >= 4 && !cols[3].empty() && cols[3] != "*") {
+            cmd.actor_id = std::atoi(cols[3].c_str());
+        }
+
+        // Col 4 (optional): x,y
+        if (cols.size() >= 5 && !cols[4].empty() && cols[4] != "*") {
+            size_t comma = cols[4].find(',');
+            if (comma != std::string::npos) {
+                cmd.match_x = std::atoi(cols[4].c_str());
+                cmd.match_y = std::atoi(cols[4].c_str() + comma + 1);
+            }
+        }
+
+        // Col 5 (optional): repeat / once
+        if (cols.size() >= 6 && cols[5] == "repeat") {
+            cmd.consume_once = false;
+        }
+        return true;
+    }
+
+    mutable std::mutex         m_mtx;
+    IPlayerBrain*              m_fallback;
+    std::vector<ReplayCommand> m_commands;
+    uint64_t                   m_matchedCount;
+    uint64_t                   m_fallbackCount;
+    bool                       m_recordAuditAndBC;
+};
+
+// ============================================================================
+// Process-Wide Default Brain Accessors
+// ============================================================================
+
+inline DefaultBootstrapBrain& GetDefaultBrain() {
+    static DefaultBootstrapBrain s_brain;
+    return s_brain;
+}
+
+inline ScriptedReplayBrain& GetReplayBrain() {
+    static ScriptedReplayBrain s_replay(&GetDefaultBrain());
+    return s_replay;
+}
+
+inline IPlayerBrain*& ActiveBrainSlot() {
+    static IPlayerBrain* s_active = NULL;
+    return s_active;
+}
+
+inline void SetActiveBrain(IPlayerBrain* brain) {
+    ActiveBrainSlot() = brain;
+}
+
+// Returns explicitly installed brain if set; else auto-activates ScriptedReplayBrain if
+// CIV5_FC_REPLAY_SCRIPT is configured; else returns DefaultBootstrapBrain.
+inline IPlayerBrain& GetActiveBrain() {
+    IPlayerBrain* p = ActiveBrainSlot();
+    if (p != NULL) {
+        return *p;
+    }
+    const std::string& scriptPath = GetConfig().replay_script_path;
+    if (!scriptPath.empty()) {
+        static std::mutex s_loadMtx;
+        static std::string s_loadedPath;
+        std::lock_guard<std::mutex> lock(s_loadMtx);
+        if (s_loadedPath != scriptPath) {
+            GetReplayBrain().Clear();
+            GetReplayBrain().SetFallbackBrain(&GetDefaultBrain());
+            GetReplayBrain().LoadFromFile(scriptPath);
+            s_loadedPath = scriptPath;
+        }
+        return GetReplayBrain();
+    }
+    return GetDefaultBrain();
+}
+
+} // namespace CivFC

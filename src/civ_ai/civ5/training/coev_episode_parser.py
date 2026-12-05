@@ -42,18 +42,31 @@ from civ_ai.civ5.training.dataset import (
     D_M,
     D_S,
     D_Z,
+    ENT1_HEADER_STRUCT,
+    ENT1_MAGIC,
+    ENT_D_CITY,
+    ENT_D_OPP,
+    ENT_D_UNIT,
+    ENT_K_CITY_MAX,
+    ENT_K_OPP_MAX,
+    ENT_K_UNIT_MAX,
     MAX_CANDS,
+    MAX_HOOKS,
     NUM_CIVS,
     NUM_HOOKS,
     TRAJ_HEADER_STRUCT_V2,
     _CAND_MASK_LUT_V2,
     _CAND_STRIDE_FLOATS_V2,
     _FIXED_PAYLOAD_FLOATS_V2,
+    _TRAJ_SCAN_PT_STRUCT_V2,
     _TRAJ_SCAN_STRUCT_V2,
+    _U32_STRUCT,
+    _extract_ent1_tables,
     compute_aux_targets_v3,
     compute_decomposed_returns_v2,
     compute_effective_terminal_r_win,
     parse_game_outcomes_v2,
+    write_ent1_record,
 )
 
 # ---------------------------------------------------------------------------
@@ -61,6 +74,7 @@ from civ_ai.civ5.training.dataset import (
 # ---------------------------------------------------------------------------
 COEV1_MAGIC = b"COEV1BIN"
 COEV1_SCHEMA_VERSION = 1
+COEV1_SCHEMA_VERSION_V2 = 2
 _COEV1_HDR_STRUCT = struct.Struct("<8sI")
 assert _COEV1_HDR_STRUCT.size == 12
 _PAD_ZEROS = tuple(b"\x00" * i for i in range(8))
@@ -163,6 +177,14 @@ class ParsedMajorTraj:
     flat_base: Optional[np.ndarray] = None      # [sum_K] float32
     flat_cands: Optional[np.ndarray] = None     # [sum_K, D_C] float32
     cand_offsets: Optional[np.ndarray] = None   # [N + 1] int64
+    # Optional v4 deduplicated ragged world-entity snapshot table (COEV1BIN schema_version=2)
+    step_to_snap: Optional[np.ndarray] = None       # [N] int32 (-1 if no snapshot)
+    ent_city_offsets: Optional[np.ndarray] = None   # [N_snap + 1] int64
+    ent_opp_offsets: Optional[np.ndarray] = None    # [N_snap + 1] int64
+    ent_unit_offsets: Optional[np.ndarray] = None   # [N_snap + 1] int64
+    ent_cities_flat: Optional[np.ndarray] = None    # [sum_n_c, 16] float32
+    ent_opps_flat: Optional[np.ndarray] = None      # [sum_n_o, 16] float32
+    ent_units_flat: Optional[np.ndarray] = None     # [sum_n_u, 12] float32
     # Keeps owning COEV1BIN bytes alive while zero-copy numpy views reference it
     _owner_buf: Optional[bytes] = field(default=None, repr=False, compare=False)
     # Lazy cached argmax(base_scores) per row as uint8[N] for fast H4/H6 filtering across replay reuses
@@ -177,6 +199,46 @@ class ParsedMajorTraj:
             self.flat_base is not None
             and self.flat_cands is not None
             and self.cand_offsets is not None
+        )
+
+    @property
+    def has_entities(self) -> bool:
+        return (
+            self.step_to_snap is not None
+            and self.ent_city_offsets is not None
+            and self.ent_opp_offsets is not None
+            and self.ent_unit_offsets is not None
+            and self.ent_cities_flat is not None
+            and self.ent_opps_flat is not None
+            and self.ent_units_flat is not None
+        )
+
+    @property
+    def num_entity_snaps(self) -> int:
+        if not self.has_entities or self.ent_city_offsets is None:
+            return 0
+        return max(0, int(self.ent_city_offsets.shape[0]) - 1)
+
+    @property
+    def ent_snap_idx(self) -> Optional[np.ndarray]:
+        return self.step_to_snap
+
+    @property
+    def ent_counts(self) -> Optional[np.ndarray]:
+        if not self.has_entities:
+            return None
+        assert (
+            self.ent_city_offsets is not None
+            and self.ent_opp_offsets is not None
+            and self.ent_unit_offsets is not None
+        )
+        return np.stack(
+            [
+                (self.ent_city_offsets[1:] - self.ent_city_offsets[:-1]).astype(np.int32),
+                (self.ent_opp_offsets[1:] - self.ent_opp_offsets[:-1]).astype(np.int32),
+                (self.ent_unit_offsets[1:] - self.ent_unit_offsets[:-1]).astype(np.int32),
+            ],
+            axis=1,
         )
 
     def get_r3_default(self) -> Optional[np.ndarray]:
@@ -306,6 +368,18 @@ class CoEvParsedGame:
     true_victory_rollout: bool = False
     spec_turns: int = 0
 
+    @property
+    def has_entities(self) -> bool:
+        return bool(getattr(self.traj, "has_entities", False))
+
+    @property
+    def ent_snap_idx(self) -> Optional[np.ndarray]:
+        return getattr(self.traj, "step_to_snap", None)
+
+    @property
+    def ent_counts(self) -> Optional[np.ndarray]:
+        return getattr(self.traj, "ent_counts", None)
+
 
 @dataclass
 class ParsedCoEvEpisode:
@@ -347,7 +421,7 @@ def read_cvtraj_v2_bytes_ragged(
     raw: Union[bytes, bytearray, memoryview],
     source: str = "<bytes>",
 ) -> ParsedMajorTraj:
-    """Parse raw v2 `.cvtraj` bytes directly into compact ragged NumPy arrays.
+    """Parse raw v2 `.cvtraj` bytes (pure `TRA2` or interleaved `ENT1`+`TRA2`) into compact ragged NumPy arrays.
 
     Skips allocating the ~24 MB padded `[N, 16, 24]` candidate array entirely while
     producing bit-exact fields matching `read_cvtraj_v2_bytes`.
@@ -356,25 +430,52 @@ def read_cvtraj_v2_bytes_ragged(
     total = len(mv)
 
     rec_offs: List[int] = []
+    ent_recs: List[Tuple[int, int, int, int]] = []
+    step_snap_list: List[int] = []
+    active_snap_by_pt: Dict[Tuple[int, int], int] = {}
+
     pos = 0
     hdr_size = TRAJ_HEADER_STRUCT_V2.size
-    unpack_scan = _TRAJ_SCAN_STRUCT_V2.unpack_from
+    ent_hdr_size = ENT1_HEADER_STRUCT.size
+    unpack_u32 = _U32_STRUCT.unpack_from
+    unpack_traj = _TRAJ_SCAN_PT_STRUCT_V2.unpack_from
+    unpack_ent = ENT1_HEADER_STRUCT.unpack_from
     fixed_f = _FIXED_PAYLOAD_FLOATS_V2
     stride_f = _CAND_STRIDE_FLOATS_V2
-    while pos + hdr_size <= total:
-        magic, hook_id, num_cands, chosen_idx = unpack_scan(mv, pos)
-        if magic != CVTRAJ_MAGIC:
+    while pos + 4 <= total:
+        magic = unpack_u32(mv, pos)[0]
+        if magic == CVTRAJ_MAGIC:
+            if pos + hdr_size > total:
+                break
+            _m, turn_v, pid_v, _civ_v, hook_id, num_cands, chosen_idx = unpack_traj(mv, pos)
+            if not (1 <= num_cands <= MAX_CANDS) or hook_id >= MAX_HOOKS or chosen_idx >= num_cands:
+                break
+            rec_bytes = hdr_size + (fixed_f + num_cands * stride_f) * 4
+            if pos + rec_bytes > total:
+                break
+            rec_offs.append(pos)
+            step_snap_list.append(active_snap_by_pt.get((pid_v, turn_v), -1))
+            pos += rec_bytes
+        elif magic == ENT1_MAGIC:
+            if pos + ent_hdr_size > total:
+                break
+            _m, turn_v, pid_v, n_city, n_opp, n_unit, _flags, _snap_seq = unpack_ent(mv, pos)
+            if n_city > ENT_K_CITY_MAX or n_opp > ENT_K_OPP_MAX or n_unit > ENT_K_UNIT_MAX:
+                break
+            rec_bytes = ent_hdr_size + (n_city * ENT_D_CITY + n_opp * ENT_D_OPP + n_unit * ENT_D_UNIT) * 4
+            if pos + rec_bytes > total:
+                break
+            snap_id = len(ent_recs)
+            ent_recs.append((pos, n_city, n_opp, n_unit))
+            active_snap_by_pt[(pid_v, turn_v)] = snap_id
+            pos += rec_bytes
+        else:
+            if pos + hdr_size > total:
+                break
             raise ValueError(
                 f"Corrupt v2 .cvtraj magic 0x{magic:08X} at byte {pos} in {source} "
-                f"(expected 0x{CVTRAJ_MAGIC:08X})"
+                f"(expected 0x{CVTRAJ_MAGIC:08X} or 0x{ENT1_MAGIC:08X})"
             )
-        if not (1 <= num_cands <= MAX_CANDS) or hook_id >= NUM_HOOKS or chosen_idx >= num_cands:
-            break
-        rec_bytes = hdr_size + (fixed_f + num_cands * stride_f) * 4
-        if pos + rec_bytes > total:
-            break
-        rec_offs.append(pos)
-        pos += rec_bytes
 
     n = len(rec_offs)
     if n == 0:
@@ -442,6 +543,25 @@ def read_cvtraj_v2_bytes_ragged(
             flat_base[dst_k] = block[:, p2:p3].reshape(-1)
             flat_cands[dst_k] = block[:, p3:].reshape(-1, D_C)
 
+    if ent_recs:
+        (
+            step_to_snap,
+            ent_city_offsets,
+            ent_opp_offsets,
+            ent_unit_offsets,
+            ent_cities_flat,
+            ent_opps_flat,
+            ent_units_flat,
+        ) = _extract_ent1_tables(mv, ent_recs, step_snap_list)
+    else:
+        step_to_snap = None
+        ent_city_offsets = None
+        ent_opp_offsets = None
+        ent_unit_offsets = None
+        ent_cities_flat = None
+        ent_opps_flat = None
+        ent_units_flat = None
+
     return ParsedMajorTraj(
         turn=turn_arr,
         player_id=player_arr,
@@ -456,7 +576,78 @@ def read_cvtraj_v2_bytes_ragged(
         flat_base=flat_base,
         flat_cands=flat_cands,
         cand_offsets=cand_offsets,
+        step_to_snap=step_to_snap,
+        ent_city_offsets=ent_city_offsets,
+        ent_opp_offsets=ent_opp_offsets,
+        ent_unit_offsets=ent_unit_offsets,
+        ent_cities_flat=ent_cities_flat,
+        ent_opps_flat=ent_opps_flat,
+        ent_units_flat=ent_units_flat,
     )
+
+
+def expand_entities_into(
+    traj: Any,
+    snap_ids: np.ndarray,
+    out_city: np.ndarray,
+    out_opp: np.ndarray,
+    out_unit: np.ndarray,
+    out_counts: np.ndarray,
+) -> None:
+    """Vectorized scatter of selected entity snapshots `snap_ids` into pre-zeroed padded outputs.
+
+    `out_city` ([m, 12, 16]), `out_opp` ([m, 5, 16]), and `out_unit` ([m, 16, 12]) must be
+    pre-zeroed by the caller so padded slots remain exact 0.0.
+    """
+    m = int(snap_ids.shape[0])
+    if m == 0:
+        return
+    assert (
+        traj.ent_city_offsets is not None
+        and traj.ent_opp_offsets is not None
+        and traj.ent_unit_offsets is not None
+        and traj.ent_cities_flat is not None
+        and traj.ent_opps_flat is not None
+        and traj.ent_units_flat is not None
+    )
+
+    def _scatter(offsets: np.ndarray, flat: np.ndarray, out_buf: np.ndarray) -> np.ndarray:
+        starts = offsets[snap_ids]
+        counts = (offsets[snap_ids + 1] - starts).astype(np.int64, copy=False)
+        total_e = int(counts.sum())
+        if total_e > 0:
+            row_ids = np.repeat(np.arange(m, dtype=np.int64), counts)
+            ends_out = np.cumsum(counts, dtype=np.int64)
+            starts_out = ends_out - counts
+            col_ids = np.arange(total_e, dtype=np.int64) - np.repeat(starts_out, counts)
+            src_idx = np.repeat(starts, counts) + col_ids
+            out_buf[row_ids, col_ids] = flat[src_idx]
+        return counts
+
+    out_counts[:, 0] = _scatter(traj.ent_city_offsets, traj.ent_cities_flat, out_city)
+    out_counts[:, 1] = _scatter(traj.ent_opp_offsets, traj.ent_opps_flat, out_opp)
+    out_counts[:, 2] = _scatter(traj.ent_unit_offsets, traj.ent_units_flat, out_unit)
+
+
+def materialize_entities_padded(
+    traj: Any,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Expand all unique snapshots of `traj` into padded `(ent_city, ent_opp, ent_unit, ent_counts)`."""
+    n_snap = int(getattr(traj, "num_entity_snaps", 0))
+    out_city = np.zeros((n_snap, ENT_K_CITY_MAX, ENT_D_CITY), dtype=np.float32)
+    out_opp = np.zeros((n_snap, ENT_K_OPP_MAX, ENT_D_OPP), dtype=np.float32)
+    out_unit = np.zeros((n_snap, ENT_K_UNIT_MAX, ENT_D_UNIT), dtype=np.float32)
+    out_counts = np.zeros((n_snap, 3), dtype=np.int32)
+    if n_snap > 0:
+        expand_entities_into(
+            traj,
+            np.arange(n_snap, dtype=np.int64),
+            out_city,
+            out_opp,
+            out_unit,
+            out_counts,
+        )
+    return out_city, out_opp, out_unit, out_counts
 
 
 def expand_ragged_into(
@@ -1062,9 +1253,11 @@ def pack_episode_coev1(
             payload_off += nb + pad
         return off, nb
 
-    # 1. Major trajectory (ragged!) + returns + ASI + optional aux targets
+    # 1. Major trajectory (ragged!) + returns + ASI + optional aux targets + optional v4 ENT1 entities
     has_major = False
     has_aux = False
+    has_entities = False
+    num_entity_snaps = 0
     major_num_steps = 0
     major_total_cands = 0
     true_victory = bool(outcomes.true_victory) if outcomes is not None else False
@@ -1144,6 +1337,26 @@ def pack_episode_coev1(
                 _append_array("aux_horizon_mask", aux_h_m, "<f4")
                 _append_array("aux_next_delta", aux_d_t, "<f4")
                 _append_array("aux_next_delta_mask", aux_d_m, "<f4")
+
+            if traj.has_entities:
+                assert (
+                    traj.step_to_snap is not None
+                    and traj.ent_city_offsets is not None
+                    and traj.ent_opp_offsets is not None
+                    and traj.ent_unit_offsets is not None
+                    and traj.ent_cities_flat is not None
+                    and traj.ent_opps_flat is not None
+                    and traj.ent_units_flat is not None
+                )
+                has_entities = True
+                num_entity_snaps = traj.num_entity_snaps
+                _append_array("step_to_snap", traj.step_to_snap, "<i4")
+                _append_array("ent_city_offsets", traj.ent_city_offsets, "<i8")
+                _append_array("ent_opp_offsets", traj.ent_opp_offsets, "<i8")
+                _append_array("ent_unit_offsets", traj.ent_unit_offsets, "<i8")
+                _append_array("ent_cities_flat", traj.ent_cities_flat, "<f4")
+                _append_array("ent_opps_flat", traj.ent_opps_flat, "<f4")
+                _append_array("ent_units_flat", traj.ent_units_flat, "<f4")
 
     # 2. Minor streams (raw byte slices + fast header-only record counts!)
     cs_alive_at_end: Dict[int, bool] = {}
@@ -1298,8 +1511,9 @@ def pack_episode_coev1(
 
     # Serialize player_stats / asi_stats cleanly (JSON list of [arch, dict])
     stats_json = [[arch, vals] for arch, vals in player_stats]
+    schema_ver_out = COEV1_SCHEMA_VERSION_V2 if has_entities else COEV1_SCHEMA_VERSION
     manifest: Dict[str, Any] = {
-        "schema_version": COEV1_SCHEMA_VERSION,
+        "schema_version": schema_ver_out,
         "match_spec": spec,
         "match_id": match_id,
         "bucket": bucket,
@@ -1335,6 +1549,8 @@ def pack_episode_coev1(
         "minor_gamma": eff_minor_gamma,
         "has_major": has_major,
         "has_aux": has_aux,
+        "has_entities": has_entities,
+        "num_entity_snaps": num_entity_snaps,
         "major_num_steps": major_num_steps,
         "major_total_cands": major_total_cands,
         "arrays": array_specs,
@@ -1385,7 +1601,7 @@ def unpack_episode_coev1(
 
     manifest = json.loads(mv[_COEV1_HDR_STRUCT.size : payload_base].tobytes().decode("utf-8"))
     schema_ver = int(manifest.get("schema_version", 0))
-    if schema_ver != COEV1_SCHEMA_VERSION:
+    if schema_ver not in (COEV1_SCHEMA_VERSION, COEV1_SCHEMA_VERSION_V2):
         raise ValueError(f"Unsupported COEV1BIN schema_version={schema_ver}")
 
     now = float(received_at) if received_at is not None else time.time()
@@ -1511,6 +1727,48 @@ def unpack_episode_coev1(
             ):
                 raise ValueError("COEV1BIN cand_offsets/num_cands mismatch or out-of-range num_cands")
 
+        # Optional v4 ragged world-entity arrays (COEV1BIN schema_version=2)
+        has_ent_v2 = bool(schema_ver >= COEV1_SCHEMA_VERSION_V2 and manifest.get("has_entities", False))
+        step_to_snap: Optional[np.ndarray] = None
+        ent_city_offsets: Optional[np.ndarray] = None
+        ent_opp_offsets: Optional[np.ndarray] = None
+        ent_unit_offsets: Optional[np.ndarray] = None
+        ent_cities_flat: Optional[np.ndarray] = None
+        ent_opps_flat: Optional[np.ndarray] = None
+        ent_units_flat: Optional[np.ndarray] = None
+        if has_ent_v2:
+            step_to_snap = arrs["step_to_snap"]
+            ent_city_offsets = arrs["ent_city_offsets"]
+            ent_opp_offsets = arrs["ent_opp_offsets"]
+            ent_unit_offsets = arrs["ent_unit_offsets"]
+            ent_cities_flat = arrs["ent_cities_flat"]
+            ent_opps_flat = arrs["ent_opps_flat"]
+            ent_units_flat = arrs["ent_units_flat"]
+            if step_to_snap.shape != (n_steps,):
+                raise ValueError(f"COEV1BIN step_to_snap shape mismatch: {step_to_snap.shape} vs ({n_steps},)")
+            n_snaps = int(ent_city_offsets.shape[0]) - 1
+            if (
+                n_snaps < 0
+                or ent_opp_offsets.shape != (n_snaps + 1,)
+                or ent_unit_offsets.shape != (n_snaps + 1,)
+            ):
+                raise ValueError("COEV1BIN entity offset array shape mismatch")
+            for lbl, offs, flat_a, k_lim, d_exp in (
+                ("city", ent_city_offsets, ent_cities_flat, ENT_K_CITY_MAX, ENT_D_CITY),
+                ("opp", ent_opp_offsets, ent_opps_flat, ENT_K_OPP_MAX, ENT_D_OPP),
+                ("unit", ent_unit_offsets, ent_units_flat, ENT_K_UNIT_MAX, ENT_D_UNIT),
+            ):
+                if int(offs[0]) != 0 or int(offs[-1]) != int(flat_a.shape[0]):
+                    raise ValueError(f"COEV1BIN ent_{lbl}_offsets bounds mismatch")
+                if flat_a.ndim != 2 or int(flat_a.shape[1]) != d_exp:
+                    raise ValueError(f"COEV1BIN ent_{lbl}_flat shape mismatch: {flat_a.shape}")
+                if n_snaps > 0:
+                    cnts = offs[1:] - offs[:-1]
+                    if not bool(np.all((cnts >= 0) & (cnts <= k_lim))):
+                        raise ValueError(f"COEV1BIN ent_{lbl} counts out of range [0, {k_lim}]")
+            if n_steps > 0 and not bool(np.all((step_to_snap >= -1) & (step_to_snap < n_snaps))):
+                raise ValueError(f"COEV1BIN step_to_snap out of range [-1, {n_snaps})")
+
         traj = ParsedMajorTraj(
             turn=arrs["turn"],
             player_id=arrs["player_id"],
@@ -1525,6 +1783,13 @@ def unpack_episode_coev1(
             flat_base=flat_base,
             flat_cands=flat_cands,
             cand_offsets=cand_offsets,
+            step_to_snap=step_to_snap,
+            ent_city_offsets=ent_city_offsets,
+            ent_opp_offsets=ent_opp_offsets,
+            ent_unit_offsets=ent_unit_offsets,
+            ent_cities_flat=ent_cities_flat,
+            ent_opps_flat=ent_opps_flat,
+            ent_units_flat=ent_units_flat,
             _owner_buf=major_owner,
         )
         raw_stats = manifest.get("player_stats")

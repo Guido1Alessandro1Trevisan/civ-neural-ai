@@ -1,0 +1,442 @@
+--- a/CvGameCoreDLL_Expansion2/CvPlayerAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvPlayerAI.cpp
+@@ -7,6 +7,7 @@
+ 	------------------------------------------------------------------------------------------------------- */
+ 
+ #include "CvGameCoreDLLPCH.h"
++#include "CivFullControlPlayer.h"
+ #include "CvPlayerAI.h"
+ #include "CvRandom.h"
+ #include "CvGlobals.h"
+@@ -105,6 +106,12 @@
+ 
+ void CvPlayerAI::AI_doTurnPre()
+ {
++	if (CivFC::IsFullControlSeat(GetID()))
++	{
++		CivFC::RunFullControlTurnPre(*this);
++		return;
++	}
++	CivFC::OnTeacherTurnStartForSeat(*this);
+ 	PRECONDITION(getPersonalityType() != NO_LEADER, "getPersonalityType() is not expected to be equal with NO_LEADER");
+ 	PRECONDITION(getLeaderType() != NO_LEADER, "getLeaderType() is not expected to be equal with NO_LEADER");
+ 	PRECONDITION(getCivilizationType() != NO_CIVILIZATION, "getCivilizationType() is not expected to be equal with NO_CIVILIZATION");
+@@ -138,6 +145,11 @@
+ 
+ void CvPlayerAI::AI_doTurnPost()
+ {
++	if (CivFC::IsFullControlSeat(GetID()))
++	{
++		CivFC::RunFullControlTurnPost(*this);
++		return;
++	}
+ 	if(isBarbarian())
+ 	{
+ 		return;
+@@ -215,7 +227,7 @@
+ 	CvUnit* pLoopUnit = NULL;
+ 	int iLoop = 0;
+ 
+-	if(!isHuman(ISHUMAN_AI_UNIT_PROMOTIONS))
++	if(!isHuman(ISHUMAN_AI_UNIT_PROMOTIONS) && !CivFC::IsFullControlSeat(GetID()))
+ 	{
+ 		for(pLoopUnit = firstUnit(&iLoop); pLoopUnit != NULL; pLoopUnit = nextUnit(&iLoop))
+ 		{
+@@ -273,7 +285,13 @@
+ 
+ 	// this was a !hasBusyUnit around the entire rest of the function, so I tried to make it a bit flatter.
+ 	if(hasBusyUnitOrCity())
++	{
++		return;
++	}
++
++	if(CivFC::IsFullControlSeat(GetID()))
+ 	{
++		CivFC::RunFullControlUnits(*this);
+ 		return;
+ 	}
+ 
+@@ -297,6 +315,7 @@
+ 
+ void CvPlayerAI::AI_conquerCity(CvCity* pCity, bool bGift, bool bAllowSphereRemoval)
+ {
++	if (CivFC::IsFullControlSeat(GetID())) return;
+ 	if (isHuman(ISHUMAN_AI_CITY_MANAGEMENT))
+ 		return;
+ 
+@@ -667,6 +686,7 @@
+ 
+ void CvPlayerAI::AI_chooseFreeGreatPerson()
+ {
++	if (CivFC::IsFullControlSeat(GetID())) return;
+ 	while(GetNumFreeGreatPeople() > 0)
+ 	{
+ 		UnitTypes eDesiredGreatPerson = NO_UNIT;
+@@ -718,6 +738,7 @@
+ 
+ void CvPlayerAI::AI_chooseFreeTech()
+ {
++	if (CivFC::IsFullControlSeat(GetID())) return;
+ 	TechTypes eBestTech = NO_TECH;
+ 
+ 	if(GC.getGame().isOption(GAMEOPTION_NO_SCIENCE))
+@@ -752,6 +773,7 @@
+ 
+ void CvPlayerAI::AI_chooseResearch()
+ {
++	if (CivFC::IsFullControlSeat(GetID())) return;
+ 	AI_PERF("AI-perf.csv", "AI_chooseResearch");
+ 
+ 	TechTypes eBestTech = NO_TECH;
+@@ -808,6 +830,7 @@
+ 
+ void CvPlayerAI::AI_ChoosePolicy()
+ {
++	if (CivFC::IsFullControlSeat(GetID())) return;
+ 	AI_PERF("AI-perf.csv", "AI_ChoosePolicy");
+ 
+ 	// Adopting a policy or opening a branch can grant instant yields that end up back here (culture
+@@ -853,6 +876,7 @@
+ 
+ void CvPlayerAI::AI_considerAnnex()
+ {
++	if (CivFC::IsFullControlSeat(GetID())) return;
+ 	if (isHuman(ISHUMAN_AI_CITY_MANAGEMENT))
+ 		return;
+ 
+@@ -1006,6 +1030,7 @@
+ 
+ void CvPlayerAI::AI_considerRaze()
+ {
++	if (CivFC::IsFullControlSeat(GetID())) return;
+ 	if (isHuman(ISHUMAN_AI_CITY_MANAGEMENT) || !isMajorCiv())
+ 		return;
+ 
+@@ -1454,6 +1479,7 @@
+ 
+ void CvPlayerAI::AI_launch(VictoryTypes eVictory)
+ {
++	if (CivFC::IsFullControlSeat(GetID())) return;
+ 	if(GET_TEAM(getTeam()).isHuman())
+ 	{
+ 		return;
+@@ -1553,6 +1579,7 @@
+ 
+ void CvPlayerAI::ProcessGreatPeople(void)
+ {
++	if (CivFC::IsFullControlSeat(GetID())) return;
+ 	SpecialUnitTypes eSpecialUnitGreatPerson = (SpecialUnitTypes) GC.getInfoTypeForString("SPECIALUNIT_PEOPLE");
+ 
+ 	ASSERT(isAlive());
+@@ -2871,6 +2898,7 @@
+ /// if going for spaceship victory, the results from GetBestCitiesForSpaceshipParts are used to overwrite normal AI city production selection
+ void CvPlayerAI::AI_doSpaceshipAndUtopiaProduction()
+ {
++	if (CivFC::IsFullControlSeat(GetID())) return;
+ 	if (isHuman(ISHUMAN_AI_CITY_PRODUCTION) || isMinorCiv())
+ 		return;
+ 
+--- a/CvGameCoreDLL_Expansion2/CvPlayer.cpp
++++ b/CvGameCoreDLL_Expansion2/CvPlayer.cpp
+@@ -7,6 +7,7 @@
+ 	------------------------------------------------------------------------------------------------------- */
+ 
+ #include "CvGameCoreDLLPCH.h"
++#include "CivFullControlPlayer.h"
+ #include "CvGlobals.h"
+ #include "CvArea.h"
+ #include "CvMap.h"
+@@ -10310,8 +10311,12 @@
+ 	}
+ 
+ 	bool bHasActiveDiploRequest = false;
+-	if (isAlive() && isMajorCiv())
++	if (isAlive() && isMajorCiv() && CivFC::IsFullControlSeat(GetID()))
+ 	{
++		CivFC::RunFullControlDiplomacy(*this);
++	}
++	else if (isAlive() && isMajorCiv())
++	{
+ 		GetGrandStrategyAI()->DoTurn();
+ 
+ 		if (GC.getGame().isReallyNetworkMultiPlayer() && MOD_ACTIVE_DIPLOMACY)
+@@ -10366,7 +10371,7 @@
+ 		UpdatePlots();
+ 		UpdateAreaEffectUnits();
+ 		UpdateAreaEffectPlots();
+-		UpdateDangerPlots();
++		if (!CivFC::IsFullControlSeat(GetID())) UpdateDangerPlots();
+ 		GetTacticalAI()->GetTacticalAnalysisMap()->Invalidate();
+ 		UpdateMilitaryStats();
+ 		GET_TEAM(getTeam()).ClearWarDeclarationCache();
+@@ -10374,15 +10379,18 @@
+ 
+ 		if (!isBarbarian())
+ 		{
+-			GetEconomicAI()->DoTurn();
+-			GetMilitaryAI()->DoTurn();
+-
+-			if (isMajorCiv())
++			if (!CivFC::IsFullControlSeat(GetID()))
+ 			{
+-				GetReligionAI()->DoTurn();
+-				GetTradeAI()->DoTurn();
+-				GetCitySpecializationAI()->DoTurn();
+-				GetLeagueAI()->DoTurn();
++				GetEconomicAI()->DoTurn();
++				GetMilitaryAI()->DoTurn();
++
++				if (isMajorCiv())
++				{
++					GetReligionAI()->DoTurn();
++					GetTradeAI()->DoTurn();
++					GetCitySpecializationAI()->DoTurn();
++					GetLeagueAI()->DoTurn();
++				}
+ 			}
+ 		}
+ 		else
+@@ -10467,6 +10475,10 @@
+ 				pLoopCity->doTurn();
+ 			}
+ 		}
++		if (CivFC::IsFullControlSeat(GetID()))
++		{
++			CivFC::RunFullControlCities(*this);
++		}
+ 	}
+ 
+ 	// Gold
+@@ -24385,6 +24397,10 @@
+ 
+ void CvPlayer::doAdoptPolicy(PolicyTypes ePolicy)
+ {
++	if (CivFC::IsFullControlSeat(GetID()) && !CivFC::NeuralOrderScope::IsActiveFor(GetID()))
++		CivFC::OwnershipAudit::Instance().RecordOrderExecution(GetID(), CivFC::SUB_POLICY_CIVICS, "CvPlayer::doAdoptPolicy", true, GC.getGame().getGameTurn());
++	else if (CivFC::IsTeacherRecordSeat(GetID()))
++		CivFC::RecordTeacherAdoptPolicy(*this, ePolicy);
+ 	CvPolicyEntry* pkPolicyInfo = GC.getPolicyInfo(ePolicy);
+ 	ASSERT(pkPolicyInfo != NULL);
+ 	if(pkPolicyInfo == NULL)
+@@ -41463,6 +41479,10 @@
+ //	research immediately and should be used with clear.  Clear will clear the entire queue.
+ bool CvPlayer::pushResearch(TechTypes eTech, bool bClear)
+ {
++	if (CivFC::IsFullControlSeat(GetID()) && !CivFC::NeuralOrderScope::IsActiveFor(GetID()))
++		CivFC::OwnershipAudit::Instance().RecordOrderExecution(GetID(), CivFC::SUB_RESEARCH, "CvPlayer::pushResearch", true, GC.getGame().getGameTurn());
++	else if (CivFC::IsTeacherRecordSeat(GetID()))
++		CivFC::RecordTeacherPushResearch(*this, eTech, false);
+ 	int i = 0;
+ 	int iNumSteps = 0;
+ 	int iShortestPath = 0;
+--- a/CvGameCoreDLL_Expansion2/CvCityAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvCityAI.cpp
+@@ -7,6 +7,7 @@
+ 	------------------------------------------------------------------------------------------------------- */
+ 
+ #include "CvGameCoreDLLPCH.h"
++#include "CivFullControlCore.h"
+ #include "CvGlobals.h"
+ #include "CvGameCoreUtils.h"
+ #include "CvCityAI.h"
+@@ -74,6 +75,7 @@
+ void CvCityAI::AI_chooseProduction(bool bInterruptWonders, bool bInterruptBuildings)
+ {
+ 	VALIDATE_OBJECT();
++	if (CivFC::IsFullControlSeat(getOwner())) return;
+ 	CvPlayerAI& kOwner = GET_PLAYER(getOwner());
+ 	CvCitySpecializationAI* pSpecializationAI = kOwner.GetCitySpecializationAI();
+ 	
+--- a/CvGameCoreDLL_Expansion2/CvCity.cpp
++++ b/CvGameCoreDLL_Expansion2/CvCity.cpp
+@@ -7,6 +7,7 @@
+ 	------------------------------------------------------------------------------------------------------- */
+ 
+ #include "CvGameCoreDLLPCH.h"
++#include "CivFullControlTeacher.h"
+ #include "CvGlobals.h"
+ #include "CvCity.h"
+ #include "CvArea.h"
+@@ -2479,8 +2480,11 @@
+ 	UpdateTerrainImprovementNeed();
+ 	UpdateOceanStatus();
+ 
+-	GetCityStrategyAI()->DoTurn();
+-	AI_doTurn();
++	if (!CivFC::IsFullControlSeat(getOwner()))
++	{
++		GetCityStrategyAI()->DoTurn();
++		AI_doTurn();
++	}
+ 
+ 	if (GetUnitPurchaseCooldown() > 0)
+ 	{
+@@ -2674,7 +2678,8 @@
+ 		{
+ 			doGrowth();
+ 		}
+-		GetCityCitizens()->DoTurn();
++		if (!CivFC::IsFullControlSeat(getOwner()))
++			GetCityCitizens()->DoTurn();
+ 
+ 		// sending notifications on when routes are connected to the capital
+ 		if (!isCapital())
+@@ -29317,6 +29322,10 @@
+ void CvCity::pushOrder(OrderTypes eOrder, int iData1, int iData2, bool bSave, bool bPop, bool bAppend, bool bRush)
+ {
+ 	VALIDATE_OBJECT();
++	if (CivFC::IsFullControlSeat(getOwner()) && !CivFC::NeuralOrderScope::IsActiveFor(getOwner()))
++		CivFC::OwnershipAudit::Instance().RecordOrderExecution(getOwner(), CivFC::SUB_CITY_PRODUCTION, "CvCity::pushOrder", true, GC.getGame().getGameTurn());
++	else if (CivFC::IsTeacherRecordSeat(getOwner()))
++		CivFC::RecordTeacherPushOrder(*this, eOrder, iData1, iData2);
+ 	OrderData order;
+ 	bool bValid = false;
+ 
+@@ -33105,6 +33114,8 @@
+ CityTaskResult CvCity::rangeStrike(int iX, int iY)
+ {
+ 	VALIDATE_OBJECT();
++	if (CivFC::IsTeacherRecordSeat(getOwner()) && canRangeStrikeAt(iX, iY))
++		CivFC::RecordTeacherCityRangeStrike(*this, iX, iY);
+ 	CvPlot* pPlot = GC.getMap().plot(iX, iY);
+ 	if (!pPlot)
+ 		return TASK_ABORTED;
+--- a/CvGameCoreDLL_Expansion2/CvUnit.cpp
++++ b/CvGameCoreDLL_Expansion2/CvUnit.cpp
+@@ -7,6 +7,7 @@
+ 	------------------------------------------------------------------------------------------------------- */
+ 
+ #include "CvGameCoreDLLPCH.h"
++#include "CivFullControlTeacher.h"
+ #include "CvUnit.h"
+ 
+ #include "CvAStar.h"
+@@ -9144,6 +9145,8 @@
+ 	{
+ 		return false;
+ 	}
++	if (CivFC::IsTeacherRecordSeat(getOwner()))
++		CivFC::RecordTeacherMakeTradeRoute(*this, iX, iY, eConnectionType);
+ 
+ 	CvCity* pFromCity = NULL;
+ 	CvCity* pToCity = NULL;
+@@ -31120,6 +31123,10 @@
+ void CvUnit::PushMission(MissionTypes eMission, int iData1, int iData2, int iFlags, bool bAppend, bool bManual, MissionAITypes eMissionAI, CvPlot* pMissionAIPlot, CvUnit* pMissionAIUnit)
+ {
+ 	VALIDATE_OBJECT();
++	if (CivFC::IsFullControlSeat(getOwner()) && !CivFC::NeuralOrderScope::IsActiveFor(getOwner()))
++		CivFC::OwnershipAudit::Instance().RecordOrderExecution(getOwner(), CivFC::SUB_UNIT_ORDER, "CvUnit::PushMission", true, GC.getGame().getGameTurn());
++	else if (CivFC::IsTeacherRecordSeat(getOwner()))
++		CivFC::RecordTeacherPushMission(*this, eMission, iData1, iData2, iFlags);
+ 
+ 	//for debugging
+ 	if (g_bFreezeUnits)
+--- a/CvGameCoreDLL_Expansion2/CvReligionClasses.cpp
++++ b/CvGameCoreDLL_Expansion2/CvReligionClasses.cpp
+@@ -6,6 +6,7 @@
+ 	All rights reserved. 
+ 	------------------------------------------------------------------------------------------------------- */
+ #include "CvGameCoreDLLPCH.h"
++#include "CivFullControlTeacher.h"
+ #include "CvGameCoreDLLUtil.h"
+ #include "ICvDLLUserInterface.h"
+ #include "CvGameCoreUtils.h"
+@@ -698,7 +699,7 @@
+ 					pNotifications->Add(NOTIFICATION_FOUND_PANTHEON, strBuffer, strSummary, -1, -1, -1);
+ 				}
+ 			}
+-			else
++			else if (!CivFC::IsFullControlSeat(ePlayer))
+ 			{
+ 				const BeliefTypes eBelief = kPlayer.GetReligionAI()->ChoosePantheonBelief(ePlayer);
+ 				FoundPantheon(ePlayer, eBelief);
+@@ -720,7 +721,7 @@
+ 	ReligionTypes eOwnedReligion = GET_PLAYER(ePlayer).GetReligions()->GetOwnedReligion();
+ 	if (eOwnedReligion != NO_RELIGION && !HasAddedReformationBelief(ePlayer) && (kPlayer.GetPlayerPolicies()->HasPolicyGrantingReformationBelief() || kPlayer.IsReformation()))
+ 	{
+-		if (!kPlayer.isHuman(ISHUMAN_AI_RELIGION_CHOICE)) // continue from here
++		if (!kPlayer.isHuman(ISHUMAN_AI_RELIGION_CHOICE) && !CivFC::IsFullControlSeat(ePlayer)) // continue from here
+ 		{
+ 			BeliefTypes eReformationBelief = kPlayer.GetReligionAI()->ChooseReformationBelief(ePlayer, eOwnedReligion);
+ 			AddReformationBelief(ePlayer, eOwnedReligion, eReformationBelief);
+@@ -1099,6 +1100,8 @@
+ /// Tell the game a new pantheon has been created
+ void CvGameReligions::FoundPantheon(PlayerTypes ePlayer, BeliefTypes eBelief)
+ {
++	if (CivFC::IsTeacherRecordSeat(ePlayer))
++		CivFC::RecordTeacherFoundPantheon(GET_PLAYER(ePlayer), eBelief);
+ 	CvGame& kGame = GC.getGame();
+ 	CvPlayer& kPlayer = GET_PLAYER(ePlayer);
+ 
+--- a/CvGameCoreDLL_Expansion2/CvVotingClasses.cpp
++++ b/CvGameCoreDLL_Expansion2/CvVotingClasses.cpp
+@@ -7,6 +7,7 @@
+ 	------------------------------------------------------------------------------------------------------- */
+ 
+ #include "CvGameCoreDLLPCH.h"
++#include "CivFullControlCore.h"
+ #include "CvGameCoreDLLUtil.h"
+ #include "ICvDLLUserInterface.h"
+ #include "CvGameCoreUtils.h"
+@@ -9511,7 +9512,7 @@
+ 								bAllUsed = true;
+ 						}
+ 						
+-						if (!bAllUsed)
++						if (!bAllUsed && !CivFC::IsFullControlSeat(kPlayer.GetID()))
+ 							kPlayer.GetLeagueAI()->DoProposals(&(*it));
+ 					}
+ 				}
+@@ -9562,7 +9563,7 @@
+ 										bAllUsed = true;
+ 								}
+ 						
+-								if (!bAllUsed)
++								if (!bAllUsed && !CivFC::IsFullControlSeat(kPlayer.GetID()))
+ 									kPlayer.GetLeagueAI()->DoVotes(&(*it));
+ 							}
+ 						}
+--- a/CvGameCoreDLL_Expansion2/CvDealClasses.cpp
++++ b/CvGameCoreDLL_Expansion2/CvDealClasses.cpp
+@@ -7,6 +7,7 @@
+ 	------------------------------------------------------------------------------------------------------- */
+ 
+ #include "CvGameCoreDLLPCH.h"
++#include "CivFullControlPlayer.h"
+ #include "ICvDLLUserInterface.h"
+ #include "CvGameCoreUtils.h"
+ #include "CvDiplomacyAI.h"
+@@ -4452,6 +4453,14 @@
+ 			}
+ 		}
+ 
++		if (bValid && bAccepted && CivFC::IsFullControlSeat(eToPlayer) && !CivFC::NeuralOrderScope::IsActiveFor(eToPlayer))
++		{
++			bAccepted = CivFC::EvaluateIncomingDealFC(GET_PLAYER(eToPlayer), eFromPlayer, &kDeal);
++		}
++		if (bValid && (CivFC::IsTeacherRecordSeat(eFromPlayer) || CivFC::IsTeacherRecordSeat(eToPlayer)))
++		{
++			CivFC::RecordTeacherFinalizeDeal(eFromPlayer, eToPlayer, kDeal, bAccepted);
++		}
+ 		if (bValid && bAccepted)
+ 			ActivateDeal(eFromPlayer, eToPlayer, kDeal, veNowAtPeacePairs);
+ 	}
+--- a/CvGameCoreDLL_Expansion2/CvTeam.cpp
++++ b/CvGameCoreDLL_Expansion2/CvTeam.cpp
+@@ -7,6 +7,7 @@
+ 	------------------------------------------------------------------------------------------------------- */
+ 
+ #include "CvGameCoreDLLPCH.h"
++#include "CivFullControlTeacher.h"
+ #include "CvPlayerAI.h"
+ #include "CvDefines.h"
+ #include "CvGameCoreUtils.h"
+@@ -1188,6 +1189,8 @@
+ //	-----------------------------------------------------------------------------------------------
+ void CvTeam::declareWar(TeamTypes eTeam, bool bDefensivePact, PlayerTypes eOriginatingPlayer)
+ {
++	if (CivFC::GetTeacherConfig().teacher_mask != 0ULL)
++		CivFC::RecordTeacherDeclareWar(GetID(), eTeam, eOriginatingPlayer);
+ 	if (GET_TEAM(eTeam).getNumMembers() == 0)
+ 		return;
+ 

@@ -1,0 +1,346 @@
+# Wave 12: v4 CivFormer World-Entity Hooks + Runtime-Gated Surgical Hook Calibration.
+#
+# Requires updated `cpp/policy/CivNeuralPolicyV3.h` installed as `CvGameCoreDLL_Expansion2/CivNeuralPolicyV2.h`
+# (provides `CivNN::ExtractWorldEntities`, `CivNN::ExtractWorldEntitiesCached`, `CivNN::IsW12HookCalEnabled`,
+#  multi-arm `CVN4` 1L-d64 / 2L-d128 / 4L-d128 encoder, and per-(player_id, turn) deduplicated `ENT1` emission).
+#
+# Contains two strictly orthogonal changes across 7 Community-Patch-DLL files (post-Wave 11 stack):
+#   1. All 7 Major NN hooks (`CvCityStrategyAI.cpp`, `CvDiplomacyAI.cpp` Mode 0+1, `CvMilitaryAI.cpp`,
+#      `CvPlayer.cpp`, `CvPolicyAI.cpp`, `CvTechAI.cpp`, `CvTacticalAI.cpp`):
+#      - Pass `CivNN::ExtractWorldEntitiesCached(...)` into `SelectAction` & `LogBaselineDecision`.
+#      - Returns `NULL` immediately (0 ns, 0.0 ULP) for `CVN3` runs unless `CIV5_NN_LOG_ENTITIES=1`.
+#   2. Surgical Hook Calibration gated strictly on `CIV5_W12_HOOK_CAL=1` (default OFF = 0.0 ULP unchanged):
+#      - H0 (`CvCityStrategyAI.cpp`): inject legally trainable (`canTrain`) Settler (`cities < 6 && pop >= 2`),
+#        Worker (`workers < cities + 1`), and best Siege unit when omitted by VP, with `max(1, topWeight / 20)`.
+#      - H4 Mode 0 (`CvDiplomacyAI.cpp`): compress `base_score` floor `-3.5 -> -1.5` via `ClampF(log((raw+10)/(top+10)), -1.5, 0.0)`.
+#      - H4 Mode 1 (`CvDiplomacyAI.cpp`): compress PeaceTreaty `base_score` spread by `0.5x` via `sqrt(rawWeight)`.
+#      - H3 (`CvMilitaryAI.cpp`): compress Military/Naval Op `base_score` by `0.6x` (floor `-2.0f`).
+#      - Tactical TH0/TH1 (`CvTacticalAI.cpp`): enable gen `0..3` up to `gTactSimNNCalls < 48` alongside gen `0`.
+#
+# Apply (after Wave 9-11 patches, and after copying `cpp/policy/CivNeuralPolicyV3.h` -> `CivNeuralPolicyV2.h`):
+#   cp -f "$CIV_REPO/cpp/policy/CivNeuralPolicyV3.h" "$DLL_DIR/CvGameCoreDLL_Expansion2/CivNeuralPolicyV2.h"
+#   (cd "$DLL_DIR" && patch -p1 -l --batch --forward --fuzz=0 < "$CIV_REPO/cpp/patches/w12_v4_entity_and_hook_cal.diff")
+
+diff --git a/CvGameCoreDLL_Expansion2/CvCityStrategyAI.cpp b/CvGameCoreDLL_Expansion2/CvCityStrategyAI.cpp
+index 52196bd..1508a94 100644
+--- a/CvGameCoreDLL_Expansion2/CvCityStrategyAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvCityStrategyAI.cpp
+@@ -1097,6 +1097,78 @@ void CvCityStrategyAI::ChooseProduction(BuildingTypes eIgnoreBldg, UnitTypes eIg
+ 			{
+ 				if (kPlayer.isMajorCiv() && !kPlayer.isHuman() && CivNN::Policy::Instance().IsActiveFor(kPlayer.GetID()) && m_Buildables.size() > 1)
+ 				{
++					if (CivNN::IsW12HookCalEnabled())
++					{
++						// Wave 12 Hook Cal (CIV5_W12_HOOK_CAL=1): inject legally trainable Settler / Worker / Siege
++						// omitted by VP (weight 0) with low non-zero fallback raw weight max(1, topWeight / 20).
++						bool bListHasSettler = false;
++						bool bListHasWorker = false;
++						bool bListHasSiege = false;
++						for (int iB = 0; iB < (int)m_Buildables.size(); ++iB)
++						{
++							const CvCityBuildable& bChk = m_Buildables.GetElement(iB);
++							if (bChk.m_eBuildableType == CITY_BUILDABLE_UNIT || bChk.m_eBuildableType == CITY_BUILDABLE_UNIT_FOR_ARMY || bChk.m_eBuildableType == CITY_BUILDABLE_UNIT_FOR_OPERATION)
++							{
++								CvUnitEntry* pkChk = GC.getUnitInfo((UnitTypes)bChk.m_iIndex);
++								if (pkChk)
++								{
++									const UnitAITypes eChkAI = pkChk->GetDefaultUnitAIType();
++									if (pkChk->IsFound()) bListHasSettler = true;
++									if (eChkAI == UNITAI_WORKER) bListHasWorker = true;
++									if (eChkAI == UNITAI_CITY_BOMBARD) bListHasSiege = true;
++								}
++							}
++						}
++						const bool bNoAnnex = (kPlayer.GetPlayerTraits() && kPlayer.GetPlayerTraits()->IsNoAnnexing());
++						const bool bWantSettler = !bListHasSettler && !bNoAnnex && (kPlayer.getNumCities() < 6) && (m_pCity->getPopulation() >= 2);
++						const int iCalWorkers = kPlayer.GetNumUnitsWithUnitAI(UNITAI_WORKER, true);
++						const bool bWantWorker = !bListHasWorker && (iCalWorkers < kPlayer.getNumCities() + 1);
++						const bool bWantSiege = !bListHasSiege;
++						if (bWantSettler || bWantWorker || bWantSiege)
++						{
++							UnitTypes eBestSettler = NO_UNIT;
++							UnitTypes eBestWorker = NO_UNIT;
++							UnitTypes eBestSiege = NO_UNIT;
++							int iBestSiegeStr = -1;
++							const CvCivilizationInfo& kCivInfo = kPlayer.getCivilizationInfo();
++							const int iNumUC = GC.getNumUnitClassInfos();
++							for (int iUC = 0; iUC < iNumUC; ++iUC)
++							{
++								const UnitTypes eU = (UnitTypes)kCivInfo.getCivilizationUnits(iUC);
++								if (eU == NO_UNIT) continue;
++								CvUnitEntry* pkU = GC.getUnitInfo(eU);
++								if (!pkU) continue;
++								const UnitAITypes eUAI = pkU->GetDefaultUnitAIType();
++								const bool bMatchSet = bWantSettler && eBestSettler == NO_UNIT && pkU->IsFound();
++								const bool bMatchWrk = bWantWorker && eBestWorker == NO_UNIT && eUAI == UNITAI_WORKER;
++								const bool bMatchSge = bWantSiege && eUAI == UNITAI_CITY_BOMBARD;
++								if (!bMatchSet && !bMatchWrk && !bMatchSge) continue;
++								if (!m_pCity->canTrain(eU, false, false, false, false)) continue;
++								if (bMatchSet) eBestSettler = eU;
++								if (bMatchWrk) eBestWorker = eU;
++								if (bMatchSge)
++								{
++									const int iStr = std::max(pkU->GetCombat(), pkU->GetRangedCombat());
++									if (iStr > iBestSiegeStr)
++									{
++										iBestSiegeStr = iStr;
++										eBestSiege = eU;
++									}
++								}
++							}
++							const int iFallbackW = std::max(1, std::max(1, m_Buildables.GetWeight(0)) / 20);
++							const UnitTypes aInj[3] = { eBestSettler, eBestWorker, eBestSiege };
++							for (int iInj = 0; iInj < 3; ++iInj)
++							{
++								if (aInj[iInj] == NO_UNIT) continue;
++								CvCityBuildable kInj;
++								kInj.m_eBuildableType = CITY_BUILDABLE_UNIT;
++								kInj.m_iIndex = static_cast<int>(aInj[iInj]);
++								kInj.m_iTurnsToConstruct = m_pCity->getProductionTurnsLeft(aInj[iInj], 0);
++								m_Buildables.push_back(kInj, iFallbackW);
++							}
++						}
++					}
+ 					const int iTotal = (int)m_Buildables.size();
+ 					const int iK = std::min(iTotal, CivNN::MAX_CANDS);
+ 					int candIdx[CivNN::MAX_CANDS];
+@@ -1496,6 +1568,7 @@ void CvCityStrategyAI::ChooseProduction(BuildingTypes eIgnoreBldg, UnitTypes eIg
+ 					const uint16_t uTurn = (uint16_t)std::max(0, GC.getGame().getElapsedGameTurns());
+ 					const uint8_t uPid = (uint8_t)kPlayer.GetID();
+ 					const uint8_t uCiv = CivNN::GetCivId(&kPlayer);
++					const CivNN::WorldEntitySnapshot* pEnt = CivNN::ExtractWorldEntitiesCached(&kPlayer);
+ 					if (CivNN::Policy::Instance().GetMode() == CivNN::MODE_LOG_ONLY)
+ 					{
+ 						selection = m_Buildables.ChooseAbovePercentThreshold(GC.getGame().getHandicapInfo().getCityProductionChoiceCutoffThreshold(), CvSeeder::fromRaw(0x0e36d18b).mix(m_pCity->GetID()));
+@@ -1508,11 +1581,11 @@ void CvCityStrategyAI::ChooseProduction(BuildingTypes eIgnoreBldg, UnitTypes eIg
+ 								break;
+ 							}
+ 						}
+-						CivNN::Policy::Instance().LogBaselineDecision(uTurn, uPid, uCiv, CivNN::HOOK_CITY_PROD, z, s, iK, rawWeights, cands, iChosen);
++						CivNN::Policy::Instance().LogBaselineDecision(uTurn, uPid, uCiv, CivNN::HOOK_CITY_PROD, z, s, iK, rawWeights, cands, iChosen, pEnt);
+ 					}
+ 					else
+ 					{
+-						int iAct = CivNN::Policy::Instance().SelectAction(uTurn, uPid, uCiv, CivNN::HOOK_CITY_PROD, z, s, iK, rawWeights, cands);
++						int iAct = CivNN::Policy::Instance().SelectAction(uTurn, uPid, uCiv, CivNN::HOOK_CITY_PROD, z, s, iK, rawWeights, cands, NULL, pEnt);
+ 						int iChosen = (iAct >= 0 && iAct < iK) ? candIdx[iAct] : 0;
+ 						selection = m_Buildables.GetElement(iChosen);
+ 					}
+diff --git a/CvGameCoreDLL_Expansion2/CvDiplomacyAI.cpp b/CvGameCoreDLL_Expansion2/CvDiplomacyAI.cpp
+index af7c074..05ef8d5 100644
+--- a/CvGameCoreDLL_Expansion2/CvDiplomacyAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvDiplomacyAI.cpp
+@@ -21159,6 +21159,21 @@ void CvDiplomacyAI::SelectBestApproachTowardsMajorCiv(PlayerTypes ePlayer, bool
+ 
+ 		if (iK > 1)
+ 		{
++			if (CivNN::IsW12HookCalEnabled())
++			{
++				// Wave 12 Hook Cal (CIV5_W12_HOOK_CAL=1): compress H4 Mode 0 base_score floor from -3.5 to -1.5
++				// via ClampF(log((raw+10)/(top+10)), -1.5f, 0.0f) so CIV_APPROACH_WAR is not buried at -3.5.
++				float fTopRaw = 1.0f;
++				for (int i = 0; i < iK; ++i)
++				{
++					if (rawWeights[i] > fTopRaw) fTopRaw = rawWeights[i];
++				}
++				for (int i = 0; i < iK; ++i)
++				{
++					const float fCalBase = CivNN::ClampF(std::log((rawWeights[i] + 10.0f) / (fTopRaw + 10.0f)), -1.5f, 0.0f);
++					rawWeights[i] = std::exp(fCalBase + 3.5f);
++				}
++			}
+ 			float z[CivNN::D_Z];
+ 			float s[CivNN::D_S];
+ 			CivNN::ExtractLeaderBias10D(GetPlayer(), z);
+@@ -21166,13 +21181,14 @@ void CvDiplomacyAI::SelectBestApproachTowardsMajorCiv(PlayerTypes ePlayer, bool
+ 			const uint16_t uTurn = (uint16_t)std::max(0, GC.getGame().getElapsedGameTurns());
+ 			const uint8_t uPid = (uint8_t)GetPlayer()->GetID();
+ 			const uint8_t uCiv = CivNN::GetCivId(GetPlayer());
++			const CivNN::WorldEntitySnapshot* pEnt = CivNN::ExtractWorldEntitiesCached(GetPlayer());
+ 			if (CivNN::Policy::Instance().GetMode() == CivNN::MODE_LOG_ONLY)
+ 			{
+-				CivNN::Policy::Instance().LogBaselineDecision(uTurn, uPid, uCiv, CivNN::HOOK_WAR_DEC_PEACE, z, s, iK, rawWeights, cands, iBaselineIdx);
++				CivNN::Policy::Instance().LogBaselineDecision(uTurn, uPid, uCiv, CivNN::HOOK_WAR_DEC_PEACE, z, s, iK, rawWeights, cands, iBaselineIdx, pEnt);
+ 			}
+ 			else
+ 			{
+-				int iChosen = CivNN::Policy::Instance().SelectAction(uTurn, uPid, uCiv, CivNN::HOOK_WAR_DEC_PEACE, z, s, iK, rawWeights, cands);
++				int iChosen = CivNN::Policy::Instance().SelectAction(uTurn, uPid, uCiv, CivNN::HOOK_WAR_DEC_PEACE, z, s, iK, rawWeights, cands, NULL, pEnt);
+ 				eApproach = candApp[iChosen];
+ 				int iHi = 0;
+ 				for (int iA = 0; iA < NUM_CIV_APPROACHES; ++iA)
+@@ -26662,6 +26678,13 @@ void CvDiplomacyAI::DoUpdatePeaceTreatyOffers(vector<TeamTypes>& vMakePeaceTeams
+ 				rawWeights[0] = (float)std::max(10, 40 - iWillingToOfferScore);
+ 				rawWeights[1] = (eTreatyWillingToOffer == PEACE_TREATY_WHITE_PEACE && eTreatyWillingToAccept == PEACE_TREATY_WHITE_PEACE) ? 80.0f : 35.0f;
+ 				rawWeights[2] = 100.0f;
++				if (CivNN::IsW12HookCalEnabled())
++				{
++					// Wave 12 Hook Cal (CIV5_W12_HOOK_CAL=1): compress H4 Mode 1 PeaceTreaty base_score spread by 0.5x
++					// via sqrt(rawWeight) (log(sqrt(rw)) - log(sqrt(top)) = 0.5 * (log(rw) - log(top))).
++					for (int i = 0; i < 3; ++i)
++						rawWeights[i] = std::sqrt(std::max(1.0f, rawWeights[i]));
++				}
+ 
+ 				for (int i = 0; i < 3; ++i)
+ 				{
+@@ -26681,13 +26704,14 @@ void CvDiplomacyAI::DoUpdatePeaceTreatyOffers(vector<TeamTypes>& vMakePeaceTeams
+ 				const uint16_t uTurn = (uint16_t)std::max(0, GC.getGame().getElapsedGameTurns());
+ 				const uint8_t uPid = (uint8_t)GetPlayer()->GetID();
+ 				const uint8_t uCiv = CivNN::GetCivId(GetPlayer());
++				const CivNN::WorldEntitySnapshot* pEnt = CivNN::ExtractWorldEntitiesCached(GetPlayer());
+ 				if (CivNN::Policy::Instance().GetMode() == CivNN::MODE_LOG_ONLY)
+ 				{
+-					CivNN::Policy::Instance().LogBaselineDecision(uTurn, uPid, uCiv, CivNN::HOOK_WAR_DEC_PEACE, z, s, 3, rawWeights, cands, 2);
++					CivNN::Policy::Instance().LogBaselineDecision(uTurn, uPid, uCiv, CivNN::HOOK_WAR_DEC_PEACE, z, s, 3, rawWeights, cands, 2, pEnt);
+ 				}
+ 				else
+ 				{
+-					int iChosen = CivNN::Policy::Instance().SelectAction(uTurn, uPid, uCiv, CivNN::HOOK_WAR_DEC_PEACE, z, s, 3, rawWeights, cands);
++					int iChosen = CivNN::Policy::Instance().SelectAction(uTurn, uPid, uCiv, CivNN::HOOK_WAR_DEC_PEACE, z, s, 3, rawWeights, cands, NULL, pEnt);
+ 					if (iChosen == 0)
+ 					{
+ 						eTreatyWillingToOffer = NO_PEACE_TREATY_TYPE;
+diff --git a/CvGameCoreDLL_Expansion2/CvMilitaryAI.cpp b/CvGameCoreDLL_Expansion2/CvMilitaryAI.cpp
+index 183c985..6648896 100644
+--- a/CvGameCoreDLL_Expansion2/CvMilitaryAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvMilitaryAI.cpp
+@@ -969,16 +969,33 @@ size_t CvMilitaryAI::UpdateAttackTargets()
+ 					c[23] = (float)i / (float)CivNN::MAX_CANDS;
+ 				}
+ 
++				if (CivNN::IsW12HookCalEnabled())
++				{
++					// Wave 12 Hook Cal (CIV5_W12_HOOK_CAL=1): scale H3 base_score spread by 0.6x (floor -2.0f).
++					float fTopRaw = 1.0f;
++					for (int i = 0; i < iK; ++i)
++					{
++						if (rawWeights[i] > fTopRaw) fTopRaw = rawWeights[i];
++					}
++					const float fLogTop = std::log(std::max(1.0f, fTopRaw));
++					for (int i = 0; i < iK; ++i)
++					{
++						const float fOrig = CivNN::ClampF(std::log(std::max(1.0f, rawWeights[i])) - fLogTop, -3.5f, 0.0f);
++						const float fCal  = CivNN::ClampF(0.6f * fOrig, -2.0f, 0.0f);
++						rawWeights[i] = std::exp(fCal + 3.5f);
++					}
++				}
+ 				const uint16_t uTurn = (uint16_t)std::max(0, GC.getGame().getElapsedGameTurns());
+ 				const uint8_t uPid = (uint8_t)m_pPlayer->GetID();
+ 				const uint8_t uCiv = CivNN::GetCivId(m_pPlayer);
++				const CivNN::WorldEntitySnapshot* pEnt = CivNN::ExtractWorldEntitiesCached(m_pPlayer);
+ 				if (CivNN::Policy::Instance().GetMode() == CivNN::MODE_LOG_ONLY)
+ 				{
+-					CivNN::Policy::Instance().LogBaselineDecision(uTurn, uPid, uCiv, CivNN::HOOK_MILITARY_NAVAL, z, s, iK, rawWeights, cands, 0);
++					CivNN::Policy::Instance().LogBaselineDecision(uTurn, uPid, uCiv, CivNN::HOOK_MILITARY_NAVAL, z, s, iK, rawWeights, cands, 0, pEnt);
+ 				}
+ 				else
+ 				{
+-					int iChosen = CivNN::Policy::Instance().SelectAction(uTurn, uPid, uCiv, CivNN::HOOK_MILITARY_NAVAL, z, s, iK, rawWeights, cands);
++					int iChosen = CivNN::Policy::Instance().SelectAction(uTurn, uPid, uCiv, CivNN::HOOK_MILITARY_NAVAL, z, s, iK, rawWeights, cands, NULL, pEnt);
+ 					if (iChosen > 0 && iChosen < iK)
+ 					{
+ 						int iTopScore = vAttackOptions.front().score;
+diff --git a/CvGameCoreDLL_Expansion2/CvPlayer.cpp b/CvGameCoreDLL_Expansion2/CvPlayer.cpp
+index 66977ab..84967da 100644
+--- a/CvGameCoreDLL_Expansion2/CvPlayer.cpp
++++ b/CvGameCoreDLL_Expansion2/CvPlayer.cpp
+@@ -48126,12 +48126,13 @@ CvPlot* CvPlayer::GetBestSettlePlot(CvUnit* pUnit, CvAIOperation* pOpToIgnore, b
+ 	const uint16_t uTurn = (uint16_t)std::max(0, GC.getGame().getElapsedGameTurns());
+ 	const uint8_t uPid = (uint8_t)GetID();
+ 	const uint8_t uCiv = CivNN::GetCivId(pSelf);
++	const CivNN::WorldEntitySnapshot* pEnt = CivNN::ExtractWorldEntitiesCached(pSelf);
+ 	if (CivNN::Policy::Instance().GetMode() == CivNN::MODE_LOG_ONLY)
+ 	{
+-		CivNN::Policy::Instance().LogBaselineDecision(uTurn, uPid, uCiv, CivNN::HOOK_SETTLE, z, s, iK, rawWeights, cands, 0);
++		CivNN::Policy::Instance().LogBaselineDecision(uTurn, uPid, uCiv, CivNN::HOOK_SETTLE, z, s, iK, rawWeights, cands, 0, pEnt);
+ 		return vReachable[0].pPlot;
+ 	}
+-	int iChosen = CivNN::Policy::Instance().SelectAction(uTurn, uPid, uCiv, CivNN::HOOK_SETTLE, z, s, iK, rawWeights, cands);
++	int iChosen = CivNN::Policy::Instance().SelectAction(uTurn, uPid, uCiv, CivNN::HOOK_SETTLE, z, s, iK, rawWeights, cands, NULL, pEnt);
+ 	return vReachable[iChosen].pPlot;
+ }
+ 
+diff --git a/CvGameCoreDLL_Expansion2/CvPolicyAI.cpp b/CvGameCoreDLL_Expansion2/CvPolicyAI.cpp
+index 59afc3c..e4b2090 100644
+--- a/CvGameCoreDLL_Expansion2/CvPolicyAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvPolicyAI.cpp
+@@ -312,6 +312,7 @@ int CvPolicyAI::ChooseNextPolicy(CvPlayer* pPlayer)
+ 			const uint16_t uTurn = (uint16_t)std::max(0, GC.getGame().getElapsedGameTurns());
+ 			const uint8_t uPid = (uint8_t)pPlayer->GetID();
+ 			const uint8_t uCiv = CivNN::GetCivId(pPlayer);
++			const CivNN::WorldEntitySnapshot* pEnt = CivNN::ExtractWorldEntitiesCached(pPlayer);
+ 			if (CivNN::Policy::Instance().GetMode() == CivNN::MODE_LOG_ONLY)
+ 			{
+ 				iRtnValue = m_AdoptablePolicies.ChooseAbovePercentThreshold(GC.getGame().getHandicapInfo().getPolicyChoiceCutoffThreshold(), CvSeeder::fromRaw(0x5fef0474).mix(pPlayer->GetID()).mix(pPlayer->GetPlayerPolicies()->GetNumPoliciesOwned(false, false, true)));
+@@ -320,11 +321,11 @@ int CvPolicyAI::ChooseNextPolicy(CvPlayer* pPlayer)
+ 				{
+ 					if (m_AdoptablePolicies.GetElement(i) == iRtnValue) { iChosen = i; break; }
+ 				}
+-				CivNN::Policy::Instance().LogBaselineDecision(uTurn, uPid, uCiv, CivNN::HOOK_POLICY, z, s, iK, rawWeights, cands, iChosen);
++				CivNN::Policy::Instance().LogBaselineDecision(uTurn, uPid, uCiv, CivNN::HOOK_POLICY, z, s, iK, rawWeights, cands, iChosen, pEnt);
+ 			}
+ 			else
+ 			{
+-				int iChosen = CivNN::Policy::Instance().SelectAction(uTurn, uPid, uCiv, CivNN::HOOK_POLICY, z, s, iK, rawWeights, cands);
++				int iChosen = CivNN::Policy::Instance().SelectAction(uTurn, uPid, uCiv, CivNN::HOOK_POLICY, z, s, iK, rawWeights, cands, NULL, pEnt);
+ 				iRtnValue = m_AdoptablePolicies.GetElement(iChosen);
+ 			}
+ 		}
+diff --git a/CvGameCoreDLL_Expansion2/CvTacticalAI.cpp b/CvGameCoreDLL_Expansion2/CvTacticalAI.cpp
+index 04ba08e..0097e3f 100644
+--- a/CvGameCoreDLL_Expansion2/CvTacticalAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvTacticalAI.cpp
+@@ -833,13 +833,14 @@ void CvTacticalAI::ProcessDominanceZones()
+ 				const uint16_t uTurn = (uint16_t)std::max(0, GC.getGame().getElapsedGameTurns());
+ 				const uint8_t uPid = (uint8_t)m_pPlayer->GetID();
+ 				const uint8_t uCiv = CivNN::GetCivId(m_pPlayer);
++				const CivNN::WorldEntitySnapshot* pEnt = CivNN::ExtractWorldEntitiesCached(m_pPlayer);
+ 				if (CivNN::Policy::Instance().GetMode() == CivNN::MODE_LOG_ONLY)
+ 				{
+-					CivNN::Policy::Instance().LogBaselineDecision(uTurn, uPid, uCiv, CivNN::HOOK_TACTICAL_TEMPO, z, s, iK, rawWeights, cands, iBaseIdx);
++					CivNN::Policy::Instance().LogBaselineDecision(uTurn, uPid, uCiv, CivNN::HOOK_TACTICAL_TEMPO, z, s, iK, rawWeights, cands, iBaseIdx, pEnt);
+ 				}
+ 				else
+ 				{
+-					int iChosen = CivNN::Policy::Instance().SelectAction(uTurn, uPid, uCiv, CivNN::HOOK_TACTICAL_TEMPO, z, s, iK, rawWeights, cands);
++					int iChosen = CivNN::Policy::Instance().SelectAction(uTurn, uPid, uCiv, CivNN::HOOK_TACTICAL_TEMPO, z, s, iK, rawWeights, cands, NULL, pEnt);
+ 					eChosenPosture = vPostures[iChosen];
+ 					pZone->SetPosture(eChosenPosture);
+ 				}
+@@ -9842,8 +9843,8 @@ void CvTacticalPosition::getPreferredAssignmentsForUnit(const SUnitStats& unit,
+ 	std::stable_sort(gPossibleMoves.begin(),gPossibleMoves.end());
+ 
+ 	// Tactical Combat Micro Reranker (policy_tactical.cvnn): strictly reranks r3's already-validated
+-	// legal shortlist symmetrically across all units at root generation 0 (0% illegal moves).
+-	if (getGeneration() == 0
++	// legal shortlist at root generation 0 (and gen 0..3 up to 48 calls when CIV5_W12_HOOK_CAL=1).
++	if ((getGeneration() == 0 || (CivNN::IsW12HookCalEnabled() && getGeneration() <= 3 && gTactSimNNCalls < 48))
+ 		&& nMaxCount > 1
+ 		&& gPossibleMoves.size() > 1
+ 		&& GET_PLAYER(getPlayer()).isMajorCiv()
+diff --git a/CvGameCoreDLL_Expansion2/CvTechAI.cpp b/CvGameCoreDLL_Expansion2/CvTechAI.cpp
+index e6d04b0..a3d9c8e 100644
+--- a/CvGameCoreDLL_Expansion2/CvTechAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvTechAI.cpp
+@@ -215,6 +215,7 @@ TechTypes CvTechAI::ChooseNextTech(CvPlayer *pPlayer, bool bFreeTech)
+ 			const uint16_t uTurn = (uint16_t)std::max(0, GC.getGame().getElapsedGameTurns());
+ 			const uint8_t uPid = (uint8_t)pPlayer->GetID();
+ 			const uint8_t uCiv = CivNN::GetCivId(pPlayer);
++			const CivNN::WorldEntitySnapshot* pEnt = CivNN::ExtractWorldEntitiesCached(pPlayer);
+ 			if (CivNN::Policy::Instance().GetMode() == CivNN::MODE_LOG_ONLY)
+ 			{
+ 				rtnValue = (TechTypes)m_ResearchableTechs.ChooseAbovePercentThreshold(GC.getGame().getHandicapInfo().getTechChoiceCutoffThreshold(), CvSeeder::fromRaw(0xd0b45b02).mix(pPlayer->GetID()).mix(GET_TEAM(pPlayer->getTeam()).GetTeamTechs()->GetNumTechsKnown()));
+@@ -223,11 +224,11 @@ TechTypes CvTechAI::ChooseNextTech(CvPlayer *pPlayer, bool bFreeTech)
+ 				{
+ 					if ((TechTypes)m_ResearchableTechs.GetElement(i) == rtnValue) { iChosen = i; break; }
+ 				}
+-				CivNN::Policy::Instance().LogBaselineDecision(uTurn, uPid, uCiv, CivNN::HOOK_TECH, z, s, iK, rawWeights, cands, iChosen);
++				CivNN::Policy::Instance().LogBaselineDecision(uTurn, uPid, uCiv, CivNN::HOOK_TECH, z, s, iK, rawWeights, cands, iChosen, pEnt);
+ 			}
+ 			else
+ 			{
+-				int iChosen = CivNN::Policy::Instance().SelectAction(uTurn, uPid, uCiv, CivNN::HOOK_TECH, z, s, iK, rawWeights, cands);
++				int iChosen = CivNN::Policy::Instance().SelectAction(uTurn, uPid, uCiv, CivNN::HOOK_TECH, z, s, iK, rawWeights, cands, NULL, pEnt);
+ 				rtnValue = (TechTypes)m_ResearchableTechs.GetElement(iChosen);
+ 			}
+ 		}

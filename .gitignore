@@ -53,7 +53,9 @@ compile_commands.json
 *.onnx
 *.safetensors
 *.cvnn
+*.cvfc
 *.cvtraj
+*.fct1
 *.tar
 *.tar.gz
 *.tgz

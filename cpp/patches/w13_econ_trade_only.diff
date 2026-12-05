@@ -1,0 +1,265 @@
+# Wave 13 / Wave 4: Trade-Route-Only 7th Brain Gate (`CIV5_ECON_TRADE_ONLY=1`) + FoW Feature Fixes + H4 Trade-At-Risk.
+#
+# Requires updated `cpp/policy/CivEconPolicy.h` installed in `CvGameCoreDLL_Expansion2/`
+# (provides `CivEconNN::EconPolicy::IsTradeOnly()`, `IsHookEnabled(hook_id)`, `IsActiveForHook(pid, hook_id)`).
+#
+# Runtime-gated strictly on `CIV5_ECON_TRADE_ONLY=1` (default 0 = 0.0 ULP unchanged across all 7 brains):
+#   1. `CvEconomicAI.cpp` (`DoHurry`, EH1_GOLD_FAITH_ALLOC), `CvReligionClasses.cpp` (`DoFaithPurchases`,
+#      EH1_GOLD_FAITH_ALLOC), `CvPlayerAI.cpp` (`ProcessGreatPeople` EH2_GREAT_PERSON + Wave 9 conquest
+#      city allocation EH1_GOLD_FAITH_ALLOC):
+#      - Gate entry on `IsActiveForHook(..., hook_id)` so Gold Hurry, Faith GP, Great Person, and Conquest
+#        city allocation stay 100% native VP with zero feature-extraction overhead and zero ETR1 records
+#        when `CIV5_ECON_TRADE_ONLY=1`.
+#   2. `CvTradeClasses.cpp` (`GetPrioritizedTradeRoutes`, EH0_TRADE_ROUTE):
+#      - Gate on `IsActiveForHook(..., EH0_TRADE_ROUTE)`.
+#      - When `CIV5_ECON_TRADE_ONLY=1`, fix broken `c[9]`/`c[10]` (previously always 0.0f because `GetAvailableTR`
+#        leaves `tc.m_aiOriginYields` zeroed and internal Food/Prod are dest yields) via canonical
+#        `GetTradeConnectionValueTimes100(tc, YIELD_FOOD/YIELD_PRODUCTION, false) / 1000.0f`.
+#      - Enrich strict human-FoW features within `D_C=16` (preserving ECNN v1 binary layout):
+#        - `c[11]`: Foreign CS (+0.5 active `MINOR_CIV_QUEST_TRADE_ROUTE`) / Internal receiving-city strategic purpose
+#          (+1.0 World Wonder or Spaceship Part, +0.5 Capital, +0.5 Famine/Isolated).
+#        - `c[12]`: Foreign partner relation & war-risk (DoF/DP +1, Hostile/War -1, Guarded/Deceptive -0.5,
+#          target at-war plunder penalty -0.25) / Internal origin-city strength (pop/20 + 0.5 capital).
+#        - `c[15]`: O(1) cached strict human-FoW visible route danger (`STradePathInfo::iDangerScore / 200.0f`).
+#   3. `CvDiplomacyAI.cpp` (`SelectBestApproachTowardsMajorCiv`, H4 Mode 0):
+#      - Populate previously unused slot `c[22]` (0.0f when `CIV5_ECON_TRADE_ONLY=0`) with strict human-FoW
+#        active trade yield at risk of destruction if war is declared on target civ `ePlayer`.
+#
+# Apply (after `hooks_econ.diff` and Wave 9-12 patches, with updated `CivEconPolicy.h` installed):
+#   cp -f "$CIV_REPO/cpp/policy/CivEconPolicy.h" "$DLL_DIR/CvGameCoreDLL_Expansion2/CivEconPolicy.h"
+#   (cd "$DLL_DIR" && patch -p1 -l --batch --forward --fuzz=0 < "$CIV_REPO/cpp/patches/w13_econ_trade_only.diff")
+
+diff --git a/CvGameCoreDLL_Expansion2/CvDiplomacyAI.cpp b/CvGameCoreDLL_Expansion2/CvDiplomacyAI.cpp
+index 42b1c83..a09fd89 100644
+--- a/CvGameCoreDLL_Expansion2/CvDiplomacyAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvDiplomacyAI.cpp
+@@ -25,6 +25,7 @@
+ #define CIV5_GAMECORE_HOOKS
+ #include "CivNeuralPolicyV2.h"
+ #include "CivDiploPolicy.h"
++#include "CivEconPolicy.h"
+ #include "LintFree.h"
+ 
+ #ifdef _MSC_VER
+@@ -21250,6 +21251,19 @@ void CvDiplomacyAI::SelectBestApproachTowardsMajorCiv(PlayerTypes ePlayer, bool
+ 			if (pTC->isCoastal()) ++tgtCoastal;
+ 		}
+ 		const float tgtCoastalRatio = tgtRevealed > 0 ? ((float)tgtCoastal / (float)tgtRevealed) : 0.0f;
++		float tradeAtRiskNorm = 0.0f;
++		if (CivEconNN::EconPolicy::Instance().IsTradeOnly() && GetPlayer()->GetTrade())
++		{
++			const int iTrGold = GetPlayer()->GetTrade()->GetAllTradeValueFromPlayerTimes100(YIELD_GOLD, ePlayer);
++			const int iTrSci  = GetPlayer()->GetTrade()->GetAllTradeValueFromPlayerTimes100(YIELD_SCIENCE, ePlayer);
++			const int iTrCult = GetPlayer()->GetTrade()->GetAllTradeValueFromPlayerTimes100(YIELD_CULTURE, ePlayer);
++			const int iTrFood = GetPlayer()->GetTrade()->GetAllTradeValueFromPlayerTimes100(YIELD_FOOD, ePlayer);
++			const int iTrProd = GetPlayer()->GetTrade()->GetAllTradeValueFromPlayerTimes100(YIELD_PRODUCTION, ePlayer);
++			const float fYieldAtRisk = (float)std::max(0, iTrGold)
++				+ 2.0f * (float)std::max(0, iTrSci + iTrCult)
++				+ 1.5f * (float)std::max(0, iTrFood + iTrProd);
++			tradeAtRiskNorm = CivNN::ClampF(std::log1p(fYieldAtRisk / 500.0f) / 2.5f, 0.0f, 2.0f);
++		}
+ 
+ 		int iK = 0;
+ 		int iBaselineIdx = 0;
+@@ -21280,6 +21294,7 @@ void CvDiplomacyAI::SelectBestApproachTowardsMajorCiv(PlayerTypes ePlayer, bool
+ 			c[19] = om.grudge;
+ 			c[20] = om.fear;
+ 			c[21] = om.greed;
++			c[22] = tradeAtRiskNorm;
+ 			c[23] = (float)iK / (float)CivNN::MAX_CANDS;
+ 			++iK;
+ 		}
+diff --git a/CvGameCoreDLL_Expansion2/CvEconomicAI.cpp b/CvGameCoreDLL_Expansion2/CvEconomicAI.cpp
+index 3a91cce..5ab7f95 100644
+--- a/CvGameCoreDLL_Expansion2/CvEconomicAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvEconomicAI.cpp
+@@ -3200,7 +3200,7 @@ void CvEconomicAI::DoHurry()
+ 	if (m_pPlayer && m_pPlayer->isMajorCiv() && !m_pPlayer->isHuman()
+ 		&& pTreasury && pTreasury->GetGold() > iTreasuryBuffer
+ 		&& m_Buildables.size() > 1
+-		&& CivEconNN::EconPolicy::Instance().IsActiveFor(m_pPlayer->GetID()))
++		&& CivEconNN::EconPolicy::Instance().IsActiveForHook(m_pPlayer->GetID(), CivEconNN::EH1_GOLD_FAITH_ALLOC))
+ 	{
+ 		const int iK = std::min(m_Buildables.size(), CivEconNN::MAX_CANDS);
+ 		float s[CivEconNN::D_S];
+diff --git a/CvGameCoreDLL_Expansion2/CvPlayerAI.cpp b/CvGameCoreDLL_Expansion2/CvPlayerAI.cpp
+index 7ee024a..bec98de 100644
+--- a/CvGameCoreDLL_Expansion2/CvPlayerAI.cpp
++++ b/CvGameCoreDLL_Expansion2/CvPlayerAI.cpp
+@@ -407,7 +407,7 @@ void CvPlayerAI::AI_conquerCity(CvCity* pCity, bool bGift, bool bAllowSphereRemo
+ 		s_conqNnInit = 1;
+ 	}
+ 	if (s_conqNnEnabled && isMajorCiv() && !isHuman() && !bAllowSphereRemoval
+-		&& CivEconNN::EconPolicy::Instance().IsActiveFor(GetID()))
++		&& CivEconNN::EconPolicy::Instance().IsActiveForHook(GetID(), CivEconNN::EH1_GOLD_FAITH_ALLOC))
+ 	{
+ 		enum ConquestAction : uint8_t {
+ 			CONQ_PUPPET          = 0,
+@@ -1628,7 +1628,7 @@ void CvPlayerAI::ProcessGreatPeople(void)
+ 		// Economic 7th Brain (EH2_GREAT_PERSON): rerank legal Great Person directives (bulb vs tile imp vs GW/GA)
+ 		if (isMajorCiv() && !isHuman()
+ 			&& eDirective != NO_GREAT_PEOPLE_DIRECTIVE_TYPE
+-			&& CivEconNN::EconPolicy::Instance().IsActiveFor(GetID()))
++			&& CivEconNN::EconPolicy::Instance().IsActiveForHook(GetID(), CivEconNN::EH2_GREAT_PERSON))
+ 		{
+ 			const UnitAITypes eGPUnitAI = pLoopUnit->getUnitInfo().GetDefaultUnitAIType();
+ 			bool bCanTileImp = false;
+diff --git a/CvGameCoreDLL_Expansion2/CvReligionClasses.cpp b/CvGameCoreDLL_Expansion2/CvReligionClasses.cpp
+index b510b0a..ecd5cee 100644
+--- a/CvGameCoreDLL_Expansion2/CvReligionClasses.cpp
++++ b/CvGameCoreDLL_Expansion2/CvReligionClasses.cpp
+@@ -7285,7 +7285,7 @@ bool CvReligionAI::DoFaithPurchases()
+ 			// Economic 7th Brain (EH1_GOLD_FAITH_ALLOC / ALLOC_FAITH_GP): choose Faith GP vs defer
+ 			if (bWantFaithGP
+ 				&& m_pPlayer->isMajorCiv() && !m_pPlayer->isHuman()
+-				&& CivEconNN::EconPolicy::Instance().IsActiveFor(m_pPlayer->GetID()))
++				&& CivEconNN::EconPolicy::Instance().IsActiveForHook(m_pPlayer->GetID(), CivEconNN::EH1_GOLD_FAITH_ALLOC))
+ 			{
+ 				UnitTypes vCandUnits[CivEconNN::MAX_CANDS];
+ 				float rawScores[CivEconNN::MAX_CANDS];
+diff --git a/CvGameCoreDLL_Expansion2/CvTradeClasses.cpp b/CvGameCoreDLL_Expansion2/CvTradeClasses.cpp
+index bb74a02..0c5bd45 100644
+--- a/CvGameCoreDLL_Expansion2/CvTradeClasses.cpp
++++ b/CvGameCoreDLL_Expansion2/CvTradeClasses.cpp
+@@ -6290,7 +6290,7 @@ void CvTradeAI::GetPrioritizedTradeRoutes(TradeConnectionList& aTradeConnectionL
+ 	// Economic 7th Brain (EH0_TRADE_ROUTE): rerank VP's sorted legal trade routes
+ 	if (m_pPlayer && m_pPlayer->isMajorCiv() && !m_pPlayer->isHuman()
+ 		&& aTotalList.size() > 1
+-		&& CivEconNN::EconPolicy::Instance().IsActiveFor(m_pPlayer->GetID()))
++		&& CivEconNN::EconPolicy::Instance().IsActiveForHook(m_pPlayer->GetID(), CivEconNN::EH0_TRADE_ROUTE))
+ 	{
+ 		const int iK = std::min(static_cast<int>(aTotalList.size()), CivEconNN::MAX_CANDS);
+ 		float s[CivEconNN::D_S];
+@@ -6304,6 +6304,8 @@ void CvTradeAI::GetPrioritizedTradeRoutes(TradeConnectionList& aTradeConnectionL
+ 		CivEconNN::ExtractLeaderBias10D(m_pPlayer, z);
+ 		CivEconNN::ExtractEconStateAndOutcome(m_pPlayer, s, outcome, &eLeader);
+ 		CvDiplomacyAI* pDiplo = m_pPlayer->GetDiplomacyAI();
++		const bool bTradeOnlyFeats = CivEconNN::EconPolicy::Instance().IsTradeOnly();
++		CvPlayerTrade* pPlayerTrade = m_pPlayer->GetTrade();
+ 
+ 		for (int i = 0; i < iK; ++i)
+ 		{
+@@ -6320,28 +6322,107 @@ void CvTradeAI::GetPrioritizedTradeRoutes(TradeConnectionList& aTradeConnectionL
+ 			c[6] = CivEconNN::ClampF(static_cast<float>(el.m_iScienceScore) / 500.0f, 0.0f, 3.0f);
+ 			c[7] = CivEconNN::ClampF(static_cast<float>(el.m_iCultureScore) / 500.0f, 0.0f, 3.0f);
+ 			c[8] = CivEconNN::ClampF(static_cast<float>(el.m_iReligionScore) / 500.0f, 0.0f, 3.0f);
+-			c[9] = CivEconNN::ClampF(static_cast<float>(tc.m_aiOriginYields[YIELD_FOOD]) / 1000.0f, 0.0f, 3.0f);
+-			c[10] = CivEconNN::ClampF(static_cast<float>(tc.m_aiOriginYields[YIELD_PRODUCTION]) / 1000.0f, 0.0f, 3.0f);
+-			if (tc.m_eDestOwner != NO_PLAYER && tc.m_eDestOwner != m_pPlayer->GetID())
++			CvPlot* pOriginPlot = GC.getMap().plot(tc.m_iOriginX, tc.m_iOriginY);
++			CvCity* pOriginCity = pOriginPlot ? pOriginPlot->getPlotCity() : NULL;
++			CvPlot* pDestPlot = GC.getMap().plot(tc.m_iDestX, tc.m_iDestY);
++			CvCity* pDestCity = pDestPlot ? pDestPlot->getPlotCity() : NULL;
++			if (bTradeOnlyFeats)
+ 			{
+-				CvPlayer& kDest = GET_PLAYER(tc.m_eDestOwner);
+-				c[11] = kDest.isMinorCiv() ? 1.0f : 0.0f;
+-				if (kDest.isMinorCiv() && kDest.GetMinorCivAI())
++				// Wave 4 / W13 strict human-FoW EH0 feature fixes:
++				// - c[9], c[10]: actual internal Food/Prod yield (GetAvailableTR leaves tc.m_aiOriginYields zeroed!)
++				// - c[11]: Foreign CS (+0.5 active TR quest) / Internal receiving-city strategic purpose
++				// - c[12]: Foreign relation & war-risk / Internal origin-city strength
++				// - c[15]: O(1) cached human-FoW visible route danger (STradePathInfo::iDangerScore)
++				if (pPlayerTrade && tc.m_eConnectionType == TRADE_CONNECTION_FOOD)
++				{
++					c[9] = CivEconNN::ClampF(static_cast<float>(pPlayerTrade->GetTradeConnectionValueTimes100(tc, YIELD_FOOD, false)) / 1000.0f, 0.0f, 3.0f);
++				}
++				if (pPlayerTrade && tc.m_eConnectionType == TRADE_CONNECTION_PRODUCTION)
++				{
++					c[10] = CivEconNN::ClampF(static_cast<float>(pPlayerTrade->GetTradeConnectionValueTimes100(tc, YIELD_PRODUCTION, false)) / 1000.0f, 0.0f, 3.0f);
++				}
++				if (tc.m_eDestOwner != NO_PLAYER && tc.m_eDestOwner != m_pPlayer->GetID())
+ 				{
+-					if (kDest.GetMinorCivAI()->IsAllies(m_pPlayer->GetID())) c[12] = 1.0f;
+-					else if (kDest.GetMinorCivAI()->IsFriends(m_pPlayer->GetID())) c[12] = 0.5f;
++					CvPlayer& kDest = GET_PLAYER(tc.m_eDestOwner);
++					if (kDest.isMinorCiv())
++					{
++						const bool bQuestTR = kDest.GetMinorCivAI()
++							&& kDest.GetMinorCivAI()->IsActiveQuestForPlayer(m_pPlayer->GetID(), MINOR_CIV_QUEST_TRADE_ROUTE);
++						c[11] = bQuestTR ? 1.5f : 1.0f;
++						if (kDest.GetMinorCivAI())
++						{
++							if (kDest.GetMinorCivAI()->IsAllies(m_pPlayer->GetID())) c[12] = 1.0f;
++							else if (kDest.GetMinorCivAI()->IsFriends(m_pPlayer->GetID())) c[12] = 0.5f;
++						}
++					}
++					else if (pDiplo)
++					{
++						float fRel = 0.0f;
++						const CivApproachTypes eApp = pDiplo->GetCivApproach(tc.m_eDestOwner);
++						if (pDiplo->IsDoFAccepted(tc.m_eDestOwner) || pDiplo->IsHasDefensivePact(tc.m_eDestOwner)) fRel = 1.0f;
++						else if (eApp <= CIV_APPROACH_HOSTILE) fRel = -1.0f;
++						else if (eApp == CIV_APPROACH_GUARDED || eApp == CIV_APPROACH_DECEPTIVE) fRel = -0.5f;
++						if (GET_TEAM(kDest.getTeam()).getAtWarCount(true) > 0) fRel -= 0.25f;
++						c[12] = CivEconNN::ClampF(fRel, -1.5f, 1.0f);
++					}
++					c[13] = (tc.m_eDestOwner == eLeader) ? 1.0f : 0.0f;
+ 				}
+-				else if (pDiplo)
++				else
+ 				{
+-					if (pDiplo->IsDoFAccepted(tc.m_eDestOwner) || pDiplo->IsHasDefensivePact(tc.m_eDestOwner)) c[12] = 1.0f;
+-					else if (pDiplo->GetCivApproach(tc.m_eDestOwner) <= CIV_APPROACH_HOSTILE) c[12] = -1.0f;
++					// Internal route: c[11] = receiving city strategic priority, c[12] = origin city strength
++					if (pDestCity)
++					{
++						float fPurpose = 0.0f;
++						bool bBuildingMajorProj = pDestCity->isProductionSpaceshipPart();
++						if (!bBuildingMajorProj)
++						{
++							BuildingTypes eDestBldg = pDestCity->getProductionBuilding();
++							if (eDestBldg != NO_BUILDING)
++							{
++								CvBuildingEntry* pBI = GC.getBuildingInfo(eDestBldg);
++								CvBuildingClassInfo* pBCI = pBI ? GC.getBuildingClassInfo(pBI->GetBuildingClassType()) : NULL;
++								if (pBCI && pBCI->getMaxGlobalInstances() == 1) bBuildingMajorProj = true;
++							}
++						}
++						if (bBuildingMajorProj) fPurpose += 1.0f;
++						if (pDestCity->isCapital()) fPurpose += 0.5f;
++						if (pDestCity->GetUnhappinessFromFamine() > 0 || pDestCity->GetUnhappinessFromIsolation() > 0) fPurpose += 0.5f;
++						c[11] = CivEconNN::ClampF(fPurpose, 0.0f, 2.0f);
++					}
++					if (pOriginCity)
++					{
++						c[12] = CivEconNN::ClampF(static_cast<float>(pOriginCity->getPopulation()) / 20.0f + (pOriginCity->isCapital() ? 0.5f : 0.0f), 0.0f, 2.0f);
++					}
+ 				}
+-				c[13] = (tc.m_eDestOwner == eLeader) ? 1.0f : 0.0f;
++				c[14] = pDestCity ? CivEconNN::ClampF(static_cast<float>(pDestCity->getPopulation()) / 20.0f, 0.0f, 2.0f) : 0.0f;
++				const STradePathInfo* pPathInfo = (pOriginCity && pDestCity)
++					? GC.getGame().GetGameTrade()->GetCachedTradePathInfo(pOriginCity, pDestCity, tc.m_eDomain)
++					: NULL;
++				c[15] = pPathInfo ? CivEconNN::ClampF(static_cast<float>(pPathInfo->iDangerScore) / 200.0f, 0.0f, 3.0f) : 0.0f;
++			}
++			else
++			{
++				c[9] = CivEconNN::ClampF(static_cast<float>(tc.m_aiOriginYields[YIELD_FOOD]) / 1000.0f, 0.0f, 3.0f);
++				c[10] = CivEconNN::ClampF(static_cast<float>(tc.m_aiOriginYields[YIELD_PRODUCTION]) / 1000.0f, 0.0f, 3.0f);
++				if (tc.m_eDestOwner != NO_PLAYER && tc.m_eDestOwner != m_pPlayer->GetID())
++				{
++					CvPlayer& kDest = GET_PLAYER(tc.m_eDestOwner);
++					c[11] = kDest.isMinorCiv() ? 1.0f : 0.0f;
++					if (kDest.isMinorCiv() && kDest.GetMinorCivAI())
++					{
++						if (kDest.GetMinorCivAI()->IsAllies(m_pPlayer->GetID())) c[12] = 1.0f;
++						else if (kDest.GetMinorCivAI()->IsFriends(m_pPlayer->GetID())) c[12] = 0.5f;
++					}
++					else if (pDiplo)
++					{
++						if (pDiplo->IsDoFAccepted(tc.m_eDestOwner) || pDiplo->IsHasDefensivePact(tc.m_eDestOwner)) c[12] = 1.0f;
++						else if (pDiplo->GetCivApproach(tc.m_eDestOwner) <= CIV_APPROACH_HOSTILE) c[12] = -1.0f;
++					}
++					c[13] = (tc.m_eDestOwner == eLeader) ? 1.0f : 0.0f;
++				}
++				c[14] = pDestCity ? CivEconNN::ClampF(static_cast<float>(pDestCity->getPopulation()) / 20.0f, 0.0f, 2.0f) : 0.0f;
++				c[15] = static_cast<float>(i) / static_cast<float>(iK);
+ 			}
+-			CvPlot* pDestPlot = GC.getMap().plot(tc.m_iDestX, tc.m_iDestY);
+-			CvCity* pDestCity = pDestPlot ? pDestPlot->getPlotCity() : NULL;
+-			c[14] = pDestCity ? CivEconNN::ClampF(static_cast<float>(pDestCity->getPopulation()) / 20.0f, 0.0f, 2.0f) : 0.0f;
+-			c[15] = static_cast<float>(i) / static_cast<float>(iK);
+ 		}
+ 
+ 		const uint16_t uTurn = static_cast<uint16_t>(std::max(0, GC.getGame().getElapsedGameTurns()));

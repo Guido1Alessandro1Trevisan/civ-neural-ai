@@ -1,0 +1,1281 @@
+"""Fast Python/NumPy bridge for C++ `CivFCNet::FCT1Recorder` binary streams.
+
+Matches `cpp/policy/CivFullControlNet.h` (`FCT1Header`, `FCT1_FRAME_WORLD`,
+`FCT1_FRAME_DECISION`, `FCT1_FRAME_OUTCOME`, `WriteWorldFrameLocked`,
+`WriteDecisionFrameLocked`, `RecordOutcome`) byte-for-byte, including:
+  - 2-bit packed pairwise `rel_id[64][64]` (`1024` bytes per world frame)
+  - Active-only world token features (`feat_dtype` = FP16 or FP32)
+  - Optional trailing `mem[64]` and `plan_probs[10]` vectors per world frame
+  - Variable-K candidate arrays (`cand_verb[K]`, `cand_ptr[K]`, `cand_rel_qr[K][2]`,
+    `cand_feat[K][16]`)
+
+Public API:
+  - `read_cpp_fct1_stream(path, *, allow_truncated=False) -> CppFCT1Stream`
+  - `cpp_fct1_files_to_bc_dataset(paths, filter_meta_by_path=None, micro_keep_rate=0.15, scrub_wonders=True, ...)`
+  - `verify_live_fct1_logprob_parity(fct1_path, model, max_decisions=200, ...)`
+  - `cpp_fct1_to_rl_trajectory(path, ...)`
+"""
+from __future__ import annotations
+
+import gzip
+import json
+import math
+import os
+import struct
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+from civ_ai.civ5.models.pure_civformer import (
+    D_ACT_IN,
+    D_CAND_IN,
+    D_MEM,
+    D_WORLD_IN,
+    L_WORLD,
+    N_ENTITY_AUX_TARGETS,
+    N_PLANS,
+    N_SUBSYSTEMS,
+    N_VERBS,
+    NON_SPATIAL_REL_SENTINEL,
+    WORLD_SLOT_EMP,
+    _CivFormerBase,
+)
+from civ_ai.civ5.training.fc_rl_ops import (
+    DOMAIN_TO_ID,
+    GAMMA_WIN_TURN,
+    SHAPING_CUMULATIVE_CAP,
+)
+from civ_ai.civ5.training.pure_civformer_bc import (
+    DecisionRecord,
+    PureCivFormerBCDataset,
+    WorldEpochRecord,
+)
+
+# Public alias matching prompt & training scripts
+BCDataset = PureCivFormerBCDataset
+
+# ============================================================================
+# Exact C++ FCT1Recorder Binary Constants (cpp/policy/CivFullControlNet.h)
+# ============================================================================
+
+CPP_FCT1_MAGIC: int = 0x31544346  # Little-endian ASCII "FCT1"
+CPP_FCT1_VERSION: int = 1
+CPP_FCT1_DTYPE_FP32: int = 0
+CPP_FCT1_DTYPE_FP16: int = 1
+
+FCT1_FRAME_WORLD: int = 1
+FCT1_FRAME_DECISION: int = 2
+FCT1_FRAME_OUTCOME: int = 3
+
+MAX_CANDS: int = 64
+
+# Exact struct layouts verified against CivFullControlNet.h (LP64 / LLP64 little-endian, 0 padding):
+#   FCT1Header:        magic(u32), version(u32), d_w(u32), d_cand(u32), feat_dtype(u32), reserved(u32) -> 24B
+#   WorldMeta:         world_epoch_id(u32), turn(i32), seat(i32), map_w(i16), map_h(i16),
+#                      wrap_x(u8), n_active(u8), has_mem_plan(u8), reserved(u8) -> 20B
+#   DecMeta:           turn(i32), seat(i32), sub_id(u8), is_teacher(u8), origin_code(u8), num_cands(u8),
+#                      world_epoch_id(u32), act_q(i16), act_r(i16), chosen_idx(i16), reserved(i16),
+#                      log_prob(f32), value_est(f32) -> 32B
+#   FCT1OutcomeRecord: seat(i32), final_turn(i32), final_rank(u8), won_flag(u8), victory_type(u8),
+#                      reserved(u8), real_vts(f32) -> 16B
+_HEADER_STRUCT = struct.Struct("<6I")
+_FRAME_TYPE_STRUCT = struct.Struct("<I")
+_WORLD_META_STRUCT = struct.Struct("<Iii2h4B")
+_DEC_META_STRUCT = struct.Struct("<2i4BI4h2f")
+_OUTCOME_STRUCT = struct.Struct("<2i4Bf")
+
+assert _HEADER_STRUCT.size == 24
+assert _WORLD_META_STRUCT.size == 20
+assert _DEC_META_STRUCT.size == 32
+assert _OUTCOME_STRUCT.size == 16
+
+_REL_PACKED_BYTES: int = (L_WORLD * L_WORLD) // 4  # 1024 bytes
+_HEX_QR_BYTES: int = L_WORLD * 2 * 2               # 256 bytes
+
+# Exact mapping from C++ CivFC::Subsystem (0..14) -> fc_rl_ops.FULL_CONTROL_DOMAINS (0..13)
+SUBSYSTEM_TO_RL_DOMAIN_ID: Tuple[int, ...] = (
+    DOMAIN_TO_ID["RESEARCH"],             # 0  SUB_RESEARCH
+    DOMAIN_TO_ID["CITY_PRODUCTION"],      # 1  SUB_CITY_PRODUCTION
+    DOMAIN_TO_ID["CITY_MGMT"],            # 2  SUB_CITY_CITIZENS
+    DOMAIN_TO_ID["CITY_MGMT"],            # 3  SUB_CITY_PURCHASE
+    DOMAIN_TO_ID["CITY_COMBAT"],          # 4  SUB_CITY_COMBAT
+    DOMAIN_TO_ID["CITY_MGMT"],            # 5  SUB_CITY_CONQUEST
+    DOMAIN_TO_ID["POLICY_RELIGION"],      # 6  SUB_POLICY_CIVICS
+    DOMAIN_TO_ID["POLICY_RELIGION"],      # 7  SUB_RELIGION
+    DOMAIN_TO_ID["TRADE_ROUTE"],          # 8  SUB_TRADE_ROUTE
+    DOMAIN_TO_ID["SETTLER_WORKER"],       # 9  SUB_SETTLER_WORKER
+    DOMAIN_TO_ID["MILITARY_OP"],          # 10 SUB_MILITARY_OP
+    DOMAIN_TO_ID["UNIT_ORDER"],           # 11 SUB_UNIT_ORDER
+    DOMAIN_TO_ID["DIPLOMACY_PROACTIVE"],  # 12 SUB_DIPLOMACY_PROACTIVE
+    DOMAIN_TO_ID["CITY_STATE_DIPLO"],     # 13 SUB_ESPIONAGE_CONGRESS
+    DOMAIN_TO_ID["GREAT_PERSON"],         # 14 SUB_GREAT_PEOPLE
+)
+assert len(SUBSYSTEM_TO_RL_DOMAIN_ID) == N_SUBSYSTEMS
+
+# Civ 5 victory name -> 5-way win_type class (0..4)
+_VICTORY_NAME_TO_CLASS: Dict[str, int] = {
+    "VICTORY_DOMINATION": 0,
+    "DOMINATION": 0,
+    "VICTORY_SPACE_RACE": 1,
+    "SPACE_RACE": 1,
+    "SCIENCE": 1,
+    "VICTORY_CULTURAL": 2,
+    "CULTURAL": 2,
+    "CULTURE": 2,
+    "VICTORY_DIPLOMATIC": 3,
+    "DIPLOMATIC": 3,
+    "DIPLO": 3,
+    "VICTORY_TIME": 4,
+    "TIME": 4,
+    "SCORE": 4,
+}
+
+
+# ============================================================================
+# Parsed C++ FCT1 Stream Dataclasses
+# ============================================================================
+
+@dataclass
+class CppFCT1Header:
+    magic: int
+    version: int
+    d_w: int
+    d_cand: int
+    feat_dtype: int
+    reserved: int
+
+    @property
+    def dtype_name(self) -> str:
+        return "fp16" if self.feat_dtype == CPP_FCT1_DTYPE_FP16 else "fp32"
+
+
+@dataclass
+class CppWorldFrame:
+    world_epoch_id: int
+    turn: int
+    seat: int
+    map_w: int
+    map_h: int
+    wrap_x: bool
+    n_active: int
+    has_mem_plan: bool
+    type_id: np.ndarray               # [64] uint8
+    mask: np.ndarray                  # [64] bool
+    hex_qr: np.ndarray                # [64, 2] int16
+    rel_id: np.ndarray                # [64, 64] uint8
+    feat: np.ndarray                  # [64, 24] float32
+    mem: Optional[np.ndarray] = None  # [64] float32
+    plan_probs: Optional[np.ndarray] = None  # [10] float32
+
+    @property
+    def effective_map_w(self) -> int:
+        return int(self.map_w) if (self.wrap_x and self.map_w > 0) else 0
+
+
+@dataclass
+class CppDecisionFrame:
+    turn: int
+    seat: int
+    sub_id: int
+    is_teacher: bool
+    origin_code: int
+    num_cands: int
+    world_epoch_id: int
+    act_qr: np.ndarray       # [2] int16
+    chosen_idx: int
+    log_prob: float
+    value_est: float
+    act_feat: np.ndarray     # [16] float32
+    cand_verb: np.ndarray    # [K] uint8
+    cand_ptr: np.ndarray     # [K] int8
+    cand_rel_qr: np.ndarray  # [K, 2] int16
+    cand_feat: np.ndarray    # [K, 16] float32
+
+
+@dataclass
+class CppOutcomeFrame:
+    seat: int
+    final_turn: int
+    final_rank: int
+    won_flag: bool
+    victory_type: int
+    real_vts: float
+
+
+@dataclass
+class CppFCT1Stream:
+    header: CppFCT1Header
+    worlds: List[CppWorldFrame]
+    decisions: List[CppDecisionFrame]
+    outcomes: List[CppOutcomeFrame]
+    bytes_read: int = 0
+    world_index_by_seat_epoch: Dict[Tuple[int, int], int] = field(default_factory=dict)
+    outcome_by_seat: Dict[int, CppOutcomeFrame] = field(default_factory=dict)
+
+    def get_world(self, seat: int, world_epoch_id: int) -> Optional[CppWorldFrame]:
+        idx = self.world_index_by_seat_epoch.get((int(seat), int(world_epoch_id)))
+        return self.worlds[idx] if idx is not None else None
+
+
+# ============================================================================
+# Fast Vectorized Binary Stream Reader (`read_cpp_fct1_stream`)
+# ============================================================================
+
+def _read_raw_bytes(path: Union[str, os.PathLike[str]]) -> bytes:
+    p = str(path)
+    if p.endswith(".zst"):
+        try:
+            import zstandard as zstd  # type: ignore
+        except ImportError as exc:
+            raise ImportError("Reading .zst FCT1 streams requires `zstandard` installed") from exc
+        with open(p, "rb") as fp:
+            return zstd.ZstdDecompressor().decompress(fp.read())
+    if p.endswith(".gz"):
+        with gzip.open(p, "rb") as fp:
+            return fp.read()
+    with open(p, "rb") as fp:
+        return fp.read()
+
+
+def _unpack_rel_2bit(packed_1024: np.ndarray) -> np.ndarray:
+    """Vectorized unpack of 1024 bytes -> `[64, 64]` uint8 2-bit relation buckets."""
+    out = np.empty(L_WORLD * L_WORLD, dtype=np.uint8)
+    out[0::4] = packed_1024 & 0x03
+    out[1::4] = (packed_1024 >> 2) & 0x03
+    out[2::4] = (packed_1024 >> 4) & 0x03
+    out[3::4] = (packed_1024 >> 6) & 0x03
+    return out.reshape(L_WORLD, L_WORLD)
+
+
+def read_cpp_fct1_stream(
+    path: Union[str, os.PathLike[str]],
+    *,
+    allow_truncated: bool = False,
+) -> CppFCT1Stream:
+    """Parse a C++ `CivFCNet::FCT1Recorder` streaming `.fct1` file byte-for-byte.
+
+    Supports raw `.fct1`, `.fct1.gz`, and `.fct1.zst` (when `zstandard` is installed),
+    both `FCT1_DTYPE_FP16` and `FCT1_DTYPE_FP32`, 2-bit packed `rel_id[64][64]`,
+    active-only world features, and optional `[MEM]/[PLAN]` payloads.
+    """
+    raw = _read_raw_bytes(path)
+    n_bytes = len(raw)
+    if n_bytes < _HEADER_STRUCT.size:
+        raise ValueError(f"Truncated C++ FCT1 header ({n_bytes}B < 24B) in {path}")
+
+    magic, version, d_w, d_cand, feat_dtype, reserved = _HEADER_STRUCT.unpack_from(raw, 0)
+    if magic != CPP_FCT1_MAGIC:
+        raise ValueError(f"Invalid C++ FCT1 magic 0x{magic:08x} in {path}")
+    if version != CPP_FCT1_VERSION:
+        raise ValueError(f"Unsupported C++ FCT1 version {version} in {path}")
+    if d_w != D_WORLD_IN or d_cand != D_CAND_IN:
+        raise ValueError(
+            f"C++ FCT1 dims (d_w={d_w}, d_cand={d_cand}) != expected ({D_WORLD_IN}, {D_CAND_IN}) in {path}"
+        )
+    if feat_dtype not in (CPP_FCT1_DTYPE_FP32, CPP_FCT1_DTYPE_FP16):
+        raise ValueError(f"Unsupported C++ FCT1 feat_dtype={feat_dtype} in {path}")
+
+    header = CppFCT1Header(
+        magic=int(magic),
+        version=int(version),
+        d_w=int(d_w),
+        d_cand=int(d_cand),
+        feat_dtype=int(feat_dtype),
+        reserved=int(reserved),
+    )
+
+    is_fp16 = feat_dtype == CPP_FCT1_DTYPE_FP16
+    f_dtype = np.dtype("<f2") if is_fp16 else np.dtype("<f4")
+    f_elem_bytes = 2 if is_fp16 else 4
+
+    mv = memoryview(raw)
+    pos = _HEADER_STRUCT.size
+
+    worlds: List[CppWorldFrame] = []
+    decisions: List[CppDecisionFrame] = []
+    outcomes: List[CppOutcomeFrame] = []
+    world_idx_map: Dict[Tuple[int, int], int] = {}
+    outcome_map: Dict[int, CppOutcomeFrame] = {}
+
+    world_fixed_tail = L_WORLD + L_WORLD + _HEX_QR_BYTES + _REL_PACKED_BYTES  # 64+64+256+1024 = 1408
+    mem_plan_bytes = (D_MEM + N_PLANS) * f_elem_bytes
+    act_feat_bytes = D_ACT_IN * f_elem_bytes
+
+    while pos < n_bytes:
+        if pos + 4 > n_bytes:
+            if allow_truncated:
+                break
+            raise ValueError(f"Truncated frame header at offset {pos}/{n_bytes} in {path}")
+        (ftype,) = _FRAME_TYPE_STRUCT.unpack_from(mv, pos)
+        pos += 4
+
+        if ftype == FCT1_FRAME_WORLD:
+            if pos + _WORLD_META_STRUCT.size + world_fixed_tail > n_bytes:
+                if allow_truncated:
+                    break
+                raise ValueError(f"Truncated WORLD frame header at offset {pos}/{n_bytes} in {path}")
+
+            (
+                world_epoch_id,
+                turn,
+                seat,
+                map_w,
+                map_h,
+                wrap_x,
+                n_active_meta,
+                has_mem_plan,
+                _w_res,
+            ) = _WORLD_META_STRUCT.unpack_from(mv, pos)
+            pos += _WORLD_META_STRUCT.size
+
+            type_id = np.frombuffer(mv, dtype=np.uint8, count=L_WORLD, offset=pos).copy()
+            pos += L_WORLD
+            mask_u8 = np.frombuffer(mv, dtype=np.uint8, count=L_WORLD, offset=pos)
+            mask = (mask_u8 != 0).copy()
+            pos += L_WORLD
+            hex_qr = np.frombuffer(mv, dtype="<i2", count=L_WORLD * 2, offset=pos).reshape(L_WORLD, 2).copy()
+            pos += _HEX_QR_BYTES
+            rel_packed = np.frombuffer(mv, dtype=np.uint8, count=_REL_PACKED_BYTES, offset=pos)
+            rel_id = _unpack_rel_2bit(rel_packed)
+            pos += _REL_PACKED_BYTES
+
+            # Active-only features in ascending slot order (matches C++ `for i in 0..63: if mask[i]`)
+            n_active_mask = int(np.count_nonzero(mask))
+            feat_bytes = n_active_mask * D_WORLD_IN * f_elem_bytes
+            extra_mp_bytes = mem_plan_bytes if has_mem_plan != 0 else 0
+            if pos + feat_bytes + extra_mp_bytes > n_bytes:
+                if allow_truncated:
+                    break
+                raise ValueError(f"Truncated WORLD payload at offset {pos}/{n_bytes} in {path}")
+
+            feat = np.zeros((L_WORLD, D_WORLD_IN), dtype=np.float32)
+            if n_active_mask > 0:
+                active_vals = np.frombuffer(
+                    mv, dtype=f_dtype, count=n_active_mask * D_WORLD_IN, offset=pos
+                )
+                feat[mask] = active_vals.astype(np.float32, copy=False).reshape(n_active_mask, D_WORLD_IN)
+                pos += feat_bytes
+
+            mem_vec: Optional[np.ndarray] = None
+            plan_vec: Optional[np.ndarray] = None
+            if has_mem_plan != 0:
+                mem_vec = np.frombuffer(mv, dtype=f_dtype, count=D_MEM, offset=pos).astype(np.float32).copy()
+                pos += D_MEM * f_elem_bytes
+                plan_vec = np.frombuffer(mv, dtype=f_dtype, count=N_PLANS, offset=pos).astype(np.float32).copy()
+                pos += N_PLANS * f_elem_bytes
+
+            wf = CppWorldFrame(
+                world_epoch_id=int(world_epoch_id),
+                turn=int(turn),
+                seat=int(seat),
+                map_w=int(map_w),
+                map_h=int(map_h),
+                wrap_x=bool(wrap_x != 0),
+                n_active=int(n_active_meta),
+                has_mem_plan=bool(has_mem_plan != 0),
+                type_id=type_id,
+                mask=mask,
+                hex_qr=hex_qr,
+                rel_id=rel_id,
+                feat=feat,
+                mem=mem_vec,
+                plan_probs=plan_vec,
+            )
+            world_idx_map[(wf.seat, wf.world_epoch_id)] = len(worlds)
+            worlds.append(wf)
+
+        elif ftype == FCT1_FRAME_DECISION:
+            if pos + _DEC_META_STRUCT.size + act_feat_bytes > n_bytes:
+                if allow_truncated:
+                    break
+                raise ValueError(f"Truncated DECISION frame header at offset {pos}/{n_bytes} in {path}")
+
+            (
+                turn,
+                seat,
+                sub_id,
+                is_teacher,
+                origin_code,
+                num_cands,
+                world_epoch_id,
+                act_q,
+                act_r,
+                chosen_idx,
+                _d_res,
+                log_prob,
+                value_est,
+            ) = _DEC_META_STRUCT.unpack_from(mv, pos)
+            pos += _DEC_META_STRUCT.size
+
+            if num_cands > MAX_CANDS:
+                raise ValueError(f"Invalid num_cands={num_cands} > {MAX_CANDS} at offset {pos} in {path}")
+
+            k = int(num_cands)
+            cands_bytes = k * (1 + 1 + 4 + D_CAND_IN * f_elem_bytes)
+            if pos + act_feat_bytes + cands_bytes > n_bytes:
+                if allow_truncated:
+                    break
+                raise ValueError(f"Truncated DECISION payload at offset {pos}/{n_bytes} in {path}")
+
+            act_feat = np.frombuffer(mv, dtype=f_dtype, count=D_ACT_IN, offset=pos).astype(np.float32).copy()
+            pos += act_feat_bytes
+
+            if k > 0:
+                cand_verb = np.frombuffer(mv, dtype=np.uint8, count=k, offset=pos).copy()
+                pos += k
+                cand_ptr = np.frombuffer(mv, dtype=np.int8, count=k, offset=pos).copy()
+                pos += k
+                cand_rel_qr = np.frombuffer(mv, dtype="<i2", count=k * 2, offset=pos).reshape(k, 2).copy()
+                pos += k * 4
+                cand_feat = (
+                    np.frombuffer(mv, dtype=f_dtype, count=k * D_CAND_IN, offset=pos)
+                    .astype(np.float32)
+                    .reshape(k, D_CAND_IN)
+                    .copy()
+                )
+                pos += k * D_CAND_IN * f_elem_bytes
+            else:
+                cand_verb = np.empty((0,), dtype=np.uint8)
+                cand_ptr = np.empty((0,), dtype=np.int8)
+                cand_rel_qr = np.empty((0, 2), dtype=np.int16)
+                cand_feat = np.empty((0, D_CAND_IN), dtype=np.float32)
+
+            decisions.append(
+                CppDecisionFrame(
+                    turn=int(turn),
+                    seat=int(seat),
+                    sub_id=int(sub_id),
+                    is_teacher=bool(is_teacher != 0),
+                    origin_code=int(origin_code),
+                    num_cands=k,
+                    world_epoch_id=int(world_epoch_id),
+                    act_qr=np.array([act_q, act_r], dtype=np.int16),
+                    chosen_idx=int(chosen_idx),
+                    log_prob=float(log_prob),
+                    value_est=float(value_est),
+                    act_feat=act_feat,
+                    cand_verb=cand_verb,
+                    cand_ptr=cand_ptr,
+                    cand_rel_qr=cand_rel_qr,
+                    cand_feat=cand_feat,
+                )
+            )
+
+        elif ftype == FCT1_FRAME_OUTCOME:
+            if pos + _OUTCOME_STRUCT.size > n_bytes:
+                if allow_truncated:
+                    break
+                raise ValueError(f"Truncated OUTCOME frame at offset {pos}/{n_bytes} in {path}")
+            seat, final_turn, final_rank, won_flag, victory_type, _o_res, real_vts = _OUTCOME_STRUCT.unpack_from(
+                mv, pos
+            )
+            pos += _OUTCOME_STRUCT.size
+            oc = CppOutcomeFrame(
+                seat=int(seat),
+                final_turn=int(final_turn),
+                final_rank=int(final_rank),
+                won_flag=bool(won_flag != 0),
+                victory_type=int(victory_type),
+                real_vts=float(real_vts),
+            )
+            outcomes.append(oc)
+            outcome_map[oc.seat] = oc
+
+        else:
+            raise ValueError(f"Unknown C++ FCT1 frame type {ftype} at offset {pos - 4}/{n_bytes} in {path}")
+
+    return CppFCT1Stream(
+        header=header,
+        worlds=worlds,
+        decisions=decisions,
+        outcomes=outcomes,
+        bytes_read=pos,
+        world_index_by_seat_epoch=world_idx_map,
+        outcome_by_seat=outcome_map,
+    )
+
+
+# ============================================================================
+# Council 1/2 P0 Hygiene & Target Extraction Helpers
+# ============================================================================
+
+def _lookup_meta_for_path(
+    path: Union[str, os.PathLike[str]],
+    filter_meta_by_path: Optional[Mapping[Any, Mapping[str, Any]]],
+) -> Optional[Mapping[str, Any]]:
+    if not filter_meta_by_path:
+        return None
+    p = Path(path)
+    for key in (p, str(p), str(p.resolve()), p.name, p.stem):
+        if key in filter_meta_by_path:
+            return filter_meta_by_path[key]
+    return None
+
+
+def _parse_win_type(meta: Optional[Mapping[str, Any]], outcome: Optional[CppOutcomeFrame]) -> int:
+    if meta is not None:
+        vname = str(meta.get("final_victory_type", "")).strip().upper()
+        if vname in _VICTORY_NAME_TO_CLASS:
+            return _VICTORY_NAME_TO_CLASS[vname]
+        vid = meta.get("final_victory_id")
+        if vid is not None:
+            iv = int(vid)
+            if 0 <= iv < 5:
+                return iv
+    if outcome is not None and outcome.won_flag:
+        iv = int(outcome.victory_type)
+        if 0 <= iv < 5:
+            return iv
+    return -1
+
+
+def _parse_final_rank(meta: Optional[Mapping[str, Any]], outcome: Optional[CppOutcomeFrame], won: bool) -> int:
+    if outcome is not None:
+        r = int(outcome.final_rank)
+        if won:
+            # Handle both 1-based (1 = 1st place) and 0-based (0 = 1st place) conventions cleanly
+            if r == 1 or r == 0:
+                return 0
+        if 1 <= r <= 6:
+            return r - 1
+    if won:
+        return 0
+    if meta is not None and "final_rank" in meta and meta["final_rank"] is not None:
+        r = int(meta["final_rank"])
+        if 0 <= r < 6:
+            return r
+        if 1 <= r <= 6:
+            return r - 1
+    return -1
+
+
+def _estimate_empire_vts_proxy(emp_feat: np.ndarray) -> float:
+    """Strict human-FoW real-economy score proxy in `[0, 1]` from `[EMP]` features (zero wonders)."""
+    cities = float(emp_feat[2])    # log1p(numCities) / 3.0
+    pop = float(emp_feat[3])       # log1p(totalPop) / 5.0
+    sci = float(emp_feat[6])       # log1p(sciencePT) / 6.0
+    cult = float(emp_feat[7])      # log1p(culturePT) / 6.0
+    prod = float(emp_feat[9])      # log1p(prodPT) / 6.0
+    techs = float(emp_feat[16])    # numTechs / 80.0
+    hap = float(emp_feat[10])      # excessHappiness / 20.0
+    unhappy_pen = 0.15 if float(emp_feat[21]) > 0.5 else 0.0
+    raw = (
+        0.22 * cities
+        + 0.20 * pop
+        + 0.22 * sci
+        + 0.10 * cult
+        + 0.14 * prod
+        + 0.12 * techs
+        + 0.05 * float(np.clip(hap, -1.0, 1.0))
+        - unhappy_pen
+    )
+    return float(np.clip(raw, 0.0, 1.0))
+
+
+def _estimate_num_cities(world: CppWorldFrame) -> int:
+    # Active Own City slots are 3..14 (12 slots); combine with [EMP] EF_CITIES_LOG = log1p(n)/3.0
+    slot_cities = int(np.count_nonzero(world.mask[3:15]))
+    c_log = float(world.feat[WORLD_SLOT_EMP, 2])
+    ef_cities = int(round(math.expm1(max(0.0, c_log * 3.0)))) if c_log > 1e-4 else 0
+    return max(1, slot_cities, ef_cities)
+
+
+def _infer_plan_label(
+    world: CppWorldFrame,
+    win_type: int,
+) -> int:
+    if world.has_mem_plan and world.plan_probs is not None:
+        if float(world.plan_probs.sum()) > 0.5 and float(np.max(world.plan_probs)) > 0.105:
+            return int(np.argmax(world.plan_probs)) % N_PLANS
+    # Clean heuristic-free fallback from terminal victory class / empire posture
+    ef = world.feat[WORLD_SLOT_EMP]
+    at_war = float(ef[15]) > 0.05
+    if at_war:
+        return 5  # Active War posture
+    if win_type == 0:
+        return 4  # Domination buildup
+    if win_type == 1:
+        return 1  # Science push
+    if win_type == 2:
+        return 2  # Culture push
+    if win_type == 3:
+        return 3  # Diplomatic push
+    if world.turn < 80:
+        return 0  # Early expansion
+    return -1
+
+
+def _is_high_leverage_micro(dec: CppDecisionFrame) -> bool:
+    """Return True if a `SUB_SETTLER_WORKER` (9) or `SUB_UNIT_ORDER` (11) decision must be kept at 100%.
+
+    Per Council 1/2 P0 hygiene:
+      - 100% of combat attacks / city strikes / kills / enemy-targeting orders
+      - 100% of settler founding / settle-site moves and worker improvement builds
+    """
+    k = dec.num_cands
+    c = dec.chosen_idx
+    if k <= 0 or c < 0 or c >= k:
+        return False
+    cf = dec.cand_feat[c]
+    ptr = int(dec.cand_ptr[c])
+
+    if dec.sub_id == 9:  # SUB_SETTLER_WORKER
+        # Keep 100% of settler founding, settle-site moves (slots 58..61), and worker build/improve actions.
+        # Only pure wait/skip idle candidates (near-zero action value & non-site target) are subsampled.
+        if 58 <= ptr < 62:
+            return True
+        if float(cf[0]) > 0.25 or float(cf[2]) > 0.25 or float(cf[4]) > 0.25:
+            return True
+        return False
+
+    if dec.sub_id == 11:  # SUB_UNIT_ORDER
+        # Enemy city slots [15..22] or enemy/barb unit slots [46..57]
+        if (15 <= ptr < 23) or (46 <= ptr < 58):
+            return True
+        # Combat damage / kill / city-attack signals from CivFullControlTeacher.h & CivFullControlSubsystems.h
+        if float(cf[6]) > 0.01 or float(cf[11]) > 0.5 or float(cf[8]) > 0.5:
+            return True
+        # High-value attack / pillage / retreat actions
+        if float(cf[0]) > 2.0 and float(cf[2]) >= 0.5:
+            return True
+        return False
+
+    return True
+
+
+def _is_wonder_production_choice(dec: CppDecisionFrame) -> bool:
+    """Detect World Wonder production choices in `SUB_CITY_PRODUCTION` (sub_id == 1)."""
+    if dec.sub_id != 1 or dec.chosen_idx < 0 or dec.chosen_idx >= dec.num_cands:
+        return False
+    c = dec.chosen_idx
+    # In CivFullControlTeacher.h / CivFullControlSubsystems.h:
+    #   ORDER_CONSTRUCT (building) has cand.sub_id == 1 -> cand_verb % 4 == 1
+    #   cand_feat[12] = 1.0f for World Wonder, 0.5f for National Wonder, 0.0f otherwise
+    verb_offset = int(dec.cand_verb[c]) % 4
+    return verb_offset == 1 and float(dec.cand_feat[c, 12]) > 0.75
+
+
+def cpp_fct1_files_to_bc_dataset(
+    paths: Sequence[Union[str, os.PathLike[str]]],
+    filter_meta_by_path: Optional[Mapping[Any, Mapping[str, Any]]] = None,
+    micro_keep_rate: float = 0.15,
+    scrub_wonders: bool = True,
+    *,
+    seed: int = 42,
+    seats: Optional[Sequence[int]] = None,
+    allow_truncated: bool = False,
+) -> PureCivFormerBCDataset:
+    """Convert per-game C++ `.fct1` streams into a deduplicated `PureCivFormerBCDataset`.
+
+    Applies Council 1/2 P0 hygiene:
+      - Optionally scrubs games failing `t150_wonder_scrub_pass` (`T150_wonders > 2`) when
+        `scrub_wonders=True` and metadata is provided.
+      - Keeps 100% of all macro/strategic/city decisions (`sub_id not in {9, 11}`) +
+        100% of combat attacks and settler/worker-build decisions + `micro_keep_rate`
+        (default `15%`) of routine micro movement/idle decisions.
+      - Computes clean epoch targets (`v_win`, `v_shape`, `final_rank`, `win_type`,
+        `victory_clock`, `vts25`, `vts50`, `plan_label`, `num_cities`, `num_wonders`)
+        ready to save with `pure_civformer_bc.write_fct1_shard(...)`.
+    """
+    rng = np.random.default_rng(int(seed))
+    keep_rate = float(np.clip(micro_keep_rate, 0.0, 1.0))
+    allowed_seats = set(int(s) for s in seats) if seats is not None else None
+
+    all_epochs: List[WorldEpochRecord] = []
+    all_decisions: List[DecisionRecord] = []
+    next_game_id = 0
+
+    for raw_path in paths:
+        meta = _lookup_meta_for_path(raw_path, filter_meta_by_path)
+        if scrub_wonders and meta is not None:
+            scrub_pass = meta.get("t150_wonder_scrub_pass")
+            t150_w = meta.get("T150_wonders")
+            if scrub_pass is False or (t150_w is not None and int(t150_w) > 2):
+                continue
+
+        stream = read_cpp_fct1_stream(raw_path, allow_truncated=allow_truncated)
+        if not stream.decisions or not stream.worlds:
+            continue
+
+        # Group worlds by seat to compute T+25 / T+50 future real-economy VTS targets
+        worlds_by_seat: Dict[int, List[CppWorldFrame]] = {}
+        for w in stream.worlds:
+            worlds_by_seat.setdefault(w.seat, []).append(w)
+
+        vts_timeline_by_seat: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+        for s_id, w_list in worlds_by_seat.items():
+            # Deduplicate by turn (last snapshot of each turn)
+            by_turn: Dict[int, float] = {}
+            for w in w_list:
+                by_turn[w.turn] = _estimate_empire_vts_proxy(w.feat[WORLD_SLOT_EMP])
+            sorted_turns = np.array(sorted(by_turn.keys()), dtype=np.int64)
+            sorted_vts = np.array([by_turn[int(t)] for t in sorted_turns], dtype=np.float32)
+            vts_timeline_by_seat[s_id] = (sorted_turns, sorted_vts)
+
+        # Assign distinct game_id per (file, seat) so train/val splits never leak across turns
+        seat_to_game_id: Dict[int, int] = {}
+        local_epoch_map: Dict[Tuple[int, int], int] = {}
+
+        # Precompute per-seat outcome summaries
+        seat_outcome_cache: Dict[int, Tuple[bool, int, int, int, float, int, int]] = {}
+        present_seats = sorted({d.seat for d in stream.decisions})
+        for s_id in present_seats:
+            if allowed_seats is not None and s_id not in allowed_seats:
+                continue
+            oc = stream.outcome_by_seat.get(s_id)
+            meta_matches_seat = meta is not None and (meta.get("seat") is None or int(meta["seat"]) == s_id)
+            m_seat = meta if meta_matches_seat else None
+
+            if oc is not None:
+                won = bool(oc.won_flag)
+            elif m_seat is not None and "won" in m_seat:
+                won = bool(m_seat["won"])
+            else:
+                won = False
+
+            max_t = max((w.turn for w in worlds_by_seat.get(s_id, [])), default=0)
+            if oc is not None and oc.final_turn > 0:
+                final_turn = int(oc.final_turn)
+            elif m_seat is not None and m_seat.get("final_turn") is not None:
+                final_turn = int(m_seat["final_turn"])
+            else:
+                final_turn = max(1, max_t)
+
+            final_rank = _parse_final_rank(m_seat, oc, won)
+            win_type = _parse_win_type(m_seat, oc)
+
+            if m_seat is not None and m_seat.get("real_vts_no_wonders") is not None:
+                real_vts = float(m_seat["real_vts_no_wonders"])
+            elif oc is not None and math.isfinite(oc.real_vts):
+                real_vts = float(oc.real_vts)
+            else:
+                real_vts = 0.0
+
+            t150_wonders = int(m_seat.get("T150_wonders", 0)) if m_seat is not None else 0
+            final_wonders = int(m_seat.get("final_wonders", t150_wonders)) if m_seat is not None else 0
+            seat_outcome_cache[s_id] = (won, final_turn, final_rank, win_type, real_vts, t150_wonders, final_wonders)
+
+        def _future_vts(s_id: int, cur_turn: int, horizon: int) -> float:
+            tl = vts_timeline_by_seat.get(s_id)
+            if tl is None or tl[0].size == 0:
+                return -1.0
+            turns_arr, vts_arr = tl
+            target_t = cur_turn + horizon
+            if target_t > int(turns_arr[-1]):
+                return -1.0
+            idx = int(np.searchsorted(turns_arr, target_t, side="left"))
+            if idx >= turns_arr.size:
+                return -1.0
+            return float(vts_arr[idx])
+
+        for dec in stream.decisions:
+            if allowed_seats is not None and dec.seat not in allowed_seats:
+                continue
+            if dec.num_cands <= 0 or dec.chosen_idx < 0 or dec.chosen_idx >= dec.num_cands:
+                continue
+            if not (0 <= dec.sub_id < N_SUBSYSTEMS):
+                continue
+
+            # Council 1/2 P0 micro subsampling hygiene
+            if dec.sub_id in (9, 11) and not _is_high_leverage_micro(dec):
+                if keep_rate <= 0.0 or (keep_rate < 1.0 and float(rng.random()) >= keep_rate):
+                    continue
+
+            world = stream.get_world(dec.seat, dec.world_epoch_id)
+            if world is None:
+                continue
+
+            key = (dec.seat, dec.world_epoch_id)
+            ep_idx = local_epoch_map.get(key)
+            if ep_idx is None:
+                gid = seat_to_game_id.get(dec.seat)
+                if gid is None:
+                    gid = next_game_id
+                    seat_to_game_id[dec.seat] = gid
+                    next_game_id += 1
+
+                won, final_turn, final_rank, win_type, real_vts, t150_w, final_w = seat_outcome_cache[dec.seat]
+                dt_rem = max(0, final_turn - world.turn)
+                term_sign = 1.0 if won else -1.0
+                target_v_win = float(np.clip(term_sign * (GAMMA_WIN_TURN ** dt_rem), -1.25, 1.25))
+
+                cur_proxy = _estimate_empire_vts_proxy(world.feat[WORLD_SLOT_EMP])
+                # Centered shaping target in [-0.6, +0.6] blending local real-economy progress + final real_vts
+                vts_term = float(np.tanh(real_vts / 50.0)) if abs(real_vts) > 1e-6 else (2.0 * cur_proxy - 1.0)
+                target_v_shape = float(np.clip(0.35 * vts_term + 0.25 * (2.0 * cur_proxy - 1.0), -0.60, 0.60))
+
+                target_clock = float(np.clip(dt_rem / 450.0, 0.0, 1.0)) if final_turn > 0 else -1.0
+                vts25 = _future_vts(dec.seat, world.turn, 25)
+                vts50 = _future_vts(dec.seat, world.turn, 50)
+                plan_label = _infer_plan_label(world, win_type)
+                num_cities = _estimate_num_cities(world)
+
+                # Estimate wonders owned by this turn for per-decision wonder scrubbing
+                if world.turn <= 150 and t150_w > 0:
+                    est_wonders = int(round(t150_w * min(1.0, max(0.0, world.turn / 150.0))))
+                elif final_w > 0 and final_turn > 0:
+                    est_wonders = int(round(final_w * min(1.0, max(0.0, world.turn / float(final_turn)))))
+                else:
+                    est_wonders = 0
+
+                ep_rec = WorldEpochRecord(
+                    epoch_id=int(world.world_epoch_id),
+                    game_id=int(gid),
+                    turn=int(world.turn),
+                    world_feat=world.feat.astype(np.float32, copy=True),
+                    world_type=world.type_id.astype(np.int64, copy=True),
+                    world_mask=world.mask.astype(bool, copy=True),
+                    world_hex_qr=world.hex_qr.astype(np.int32, copy=True),
+                    world_rel=world.rel_id.astype(np.uint8, copy=True),
+                    target_v_win=target_v_win,
+                    target_v_shape=target_v_shape,
+                    target_rank=int(final_rank),
+                    target_win_type=int(win_type),
+                    target_clock=target_clock,
+                    target_vts_t25=vts25,
+                    target_vts_t50=vts50,
+                    target_plan=int(plan_label),
+                    num_cities=int(num_cities),
+                    num_wonders_owned=int(est_wonders),
+                    target_ent_aux=np.full((L_WORLD, N_ENTITY_AUX_TARGETS), -1, dtype=np.int8),
+                )
+                ep_idx = len(all_epochs)
+                local_epoch_map[key] = ep_idx
+                all_epochs.append(ep_rec)
+
+            ep_ref = all_epochs[ep_idx]
+            is_wonder = _is_wonder_production_choice(dec)
+            all_decisions.append(
+                DecisionRecord(
+                    epoch_idx=ep_idx,
+                    sub_id=int(dec.sub_id),
+                    chosen_idx=int(dec.chosen_idx),
+                    cand_feat=dec.cand_feat.astype(np.float32, copy=True),
+                    cand_verb=dec.cand_verb.astype(np.int64, copy=True) % N_VERBS,
+                    cand_ptr=dec.cand_ptr.astype(np.int64, copy=True),
+                    cand_rel_qr=dec.cand_rel_qr.astype(np.int32, copy=True),
+                    act_feat=dec.act_feat.astype(np.float32, copy=True),
+                    act_qr=dec.act_qr.astype(np.int32, copy=True),
+                    is_wonder_choice=is_wonder,
+                    return_lambda=float(ep_ref.target_v_win),
+                    has_return=True,
+                )
+            )
+
+    return PureCivFormerBCDataset(all_epochs, all_decisions)
+
+
+# ============================================================================
+# Live C++ <-> Python FCT1 Log-Prob Parity Verifier
+# ============================================================================
+
+def _cpp_exact_chosen_log_prob(logits_1d: np.ndarray, chosen_idx: int, temperature: float = 1.0) -> float:
+    """Replicate `CivFullControlCore.h` exact float64 softmax + clamped log_prob."""
+    scores = np.asarray(logits_1d, dtype=np.float64)
+    inv_temp = (1.0 / float(temperature)) if float(temperature) > 0.0 else 1.0
+    z = (scores - float(np.max(scores))) * inv_temp
+    z = np.clip(z, -60.0, 0.0)
+    exps = np.exp(z)
+    probs = exps / max(float(np.sum(exps)), 1e-30)
+    chosen_p = float(probs[int(chosen_idx)])
+    return float(math.log(chosen_p if chosen_p > 1e-12 else 1e-12))
+
+
+@torch.no_grad()
+def verify_live_fct1_logprob_parity(
+    fct1_path: Union[str, os.PathLike[str]],
+    model: nn.Module,
+    max_decisions: int = 200,
+    *,
+    temperature: float = 1.0,
+    device: Union[str, torch.device] = "cpu",
+) -> Dict[str, Any]:
+    """Replay recorded world epochs + decisions from a C++ `.fct1` file through Python `model`
+    (`PureCivFormer` or `DeepSetsPoolNet`) and verify recomputed `log_prob` against C++ `dec.log_prob`.
+
+    Handles both live C++ multi-epoch GRU memory propagation (where `cache.mem` is updated on new turns
+    and written as `mem_next` into the world frame) and single-epoch / custom-`mem_prev` synthetic streams.
+    """
+    stream = read_cpp_fct1_stream(fct1_path)
+    dev = torch.device(device)
+    was_training = model.training
+    model.eval()
+    model.to(dev)
+
+    d_mem = int(getattr(model, "d_mem", D_MEM))
+    mem_by_seat: Dict[int, torch.Tensor] = {}
+    last_turn_by_seat: Dict[int, Optional[int]] = {}
+    encoded_cache: Dict[Tuple[int, int], Tuple[torch.Tensor, CppWorldFrame]] = {}
+
+    def _encode_seat_world(w: CppWorldFrame) -> torch.Tensor:
+        key = (w.seat, w.world_epoch_id)
+        if key in encoded_cache:
+            return encoded_cache[key][0]
+
+        mem_tracked = mem_by_seat.get(w.seat)
+        if mem_tracked is None:
+            mem_tracked = torch.zeros((1, d_mem), dtype=torch.float32, device=dev)
+
+        wf_t = torch.from_numpy(w.feat).unsqueeze(0).to(dev)
+        wt_t = torch.from_numpy(w.type_id.astype(np.int64)).unsqueeze(0).to(dev)
+        wm_t = torch.from_numpy(w.mask).unsqueeze(0).to(dev)
+        wqr_t = torch.from_numpy(w.hex_qr.astype(np.int64)).unsqueeze(0).to(dev)
+        wrel_t = torch.from_numpy(w.rel_id.astype(np.int64)).unsqueeze(0).to(dev)
+        eff_map_w = w.effective_map_w
+
+        H_world, mem_next, plan_probs = model.encode_world(
+            wf_t, wt_t, wm_t, wqr_t, wrel_t, mem_prev=mem_tracked, map_w=eff_map_w
+        )
+
+        # Resolve mem_prev vs mem_next unambiguously when world frame includes (mem, plan_probs)
+        used_mem_prev = mem_tracked
+        if w.has_mem_plan and w.mem is not None and w.plan_probs is not None:
+            rec_plan = torch.from_numpy(w.plan_probs).unsqueeze(0).to(dev)
+            rec_mem = torch.from_numpy(w.mem).unsqueeze(0).to(dev)
+            plan_err_tracked = float((plan_probs - rec_plan).abs().max().item())
+            if plan_err_tracked > 5e-4:
+                # Stream may have started mid-game or recorded mem_prev directly; test rec_mem as mem_prev
+                H_alt, mem_next_alt, plan_alt = model.encode_world(
+                    wf_t, wt_t, wm_t, wqr_t, wrel_t, mem_prev=rec_mem, map_w=eff_map_w
+                )
+                plan_err_alt = float((plan_alt - rec_plan).abs().max().item())
+                if plan_err_alt < plan_err_tracked:
+                    H_world, mem_next, plan_probs = H_alt, mem_next_alt, plan_alt
+                    used_mem_prev = rec_mem
+
+            # Decide whether C++ called EncodeWorld with update_turn_mem=true or false,
+            # while keeping full FP32 `mem_next` / `used_mem_prev` to avoid FP16 drift across turns!
+            err_after = float((mem_next - rec_mem).abs().max().item())
+            err_before = float((used_mem_prev - rec_mem).abs().max().item())
+            if err_after <= err_before:
+                mem_by_seat[w.seat] = mem_next
+            else:
+                mem_by_seat[w.seat] = used_mem_prev
+        else:
+            prev_t = last_turn_by_seat.get(w.seat)
+            if prev_t is None or prev_t != w.turn:
+                mem_by_seat[w.seat] = mem_next
+            else:
+                mem_by_seat[w.seat] = used_mem_prev
+
+        last_turn_by_seat[w.seat] = w.turn
+        encoded_cache[key] = (H_world, w)
+        return H_world
+
+    # Pre-encode worlds in stream order only up to what decisions need, while preserving exact turn order
+    world_order_cursor = 0
+    diffs: List[float] = []
+    worst_diff = -1.0
+    worst_info: Dict[str, Any] = {
+        "worst_decision_idx": -1,
+        "worst_sub_id": -1,
+        "worst_py_log_prob": 0.0,
+        "worst_cpp_log_prob": 0.0,
+    }
+
+    try:
+        for dec_idx, dec in enumerate(stream.decisions):
+            if len(diffs) >= int(max_decisions):
+                break
+            if dec.is_teacher:
+                continue
+            if dec.num_cands <= 0 or dec.chosen_idx < 0 or dec.chosen_idx >= dec.num_cands:
+                continue
+
+            target_w_idx = stream.world_index_by_seat_epoch.get((dec.seat, dec.world_epoch_id))
+            if target_w_idx is None:
+                continue
+
+            # Ensure all prior worlds up to target_w_idx are encoded in chronological order
+            while world_order_cursor <= target_w_idx:
+                _encode_seat_world(stream.worlds[world_order_cursor])
+                world_order_cursor += 1
+
+            H_world, w = encoded_cache[(dec.seat, dec.world_epoch_id)]
+            wm_t = torch.from_numpy(w.mask).unsqueeze(0).to(dev)
+            wqr_t = torch.from_numpy(w.hex_qr.astype(np.int64)).unsqueeze(0).to(dev)
+            act_feat_t = torch.from_numpy(dec.act_feat).unsqueeze(0).to(dev)
+            act_qr_t = torch.from_numpy(dec.act_qr.astype(np.int64)).unsqueeze(0).to(dev)
+            sub_id_t = torch.tensor([dec.sub_id], dtype=torch.long, device=dev)
+            cand_feat_t = torch.from_numpy(dec.cand_feat).unsqueeze(0).to(dev)
+            cand_verb_t = torch.from_numpy(dec.cand_verb.astype(np.int64)).unsqueeze(0).to(dev)
+            cand_ptr_t = torch.from_numpy(dec.cand_ptr.astype(np.int64)).unsqueeze(0).to(dev)
+            cand_rel_t = torch.from_numpy(dec.cand_rel_qr.astype(np.int64)).unsqueeze(0).to(dev)
+            cand_mask_t = torch.ones((1, dec.num_cands), dtype=torch.bool, device=dev)
+
+            logits = model.score_actions(
+                H_world=H_world,
+                world_mask=wm_t,
+                world_hex_qr=wqr_t,
+                act_feat=act_feat_t,
+                act_qr=act_qr_t,
+                sub_id=sub_id_t,
+                cand_feat=cand_feat_t,
+                cand_verb=cand_verb_t,
+                cand_ptr=cand_ptr_t,
+                cand_rel_qr=cand_rel_t,
+                cand_mask=cand_mask_t,
+                map_w=w.effective_map_w,
+            )
+            logits_np = logits[0].detach().cpu().numpy()
+            py_lp = _cpp_exact_chosen_log_prob(logits_np, dec.chosen_idx, temperature=temperature)
+            diff = abs(py_lp - float(dec.log_prob))
+            diffs.append(diff)
+            if diff > worst_diff:
+                worst_diff = diff
+                worst_info = {
+                    "worst_decision_idx": dec_idx,
+                    "worst_sub_id": int(dec.sub_id),
+                    "worst_py_log_prob": float(py_lp),
+                    "worst_cpp_log_prob": float(dec.log_prob),
+                }
+    finally:
+        if was_training:
+            model.train()
+
+    n_checked = len(diffs)
+    return {
+        "max_abs_diff": float(max(diffs)) if n_checked > 0 else 0.0,
+        "mean_abs_diff": float(sum(diffs) / n_checked) if n_checked > 0 else 0.0,
+        "n_checked": n_checked,
+        "feat_dtype": stream.header.dtype_name,
+        **worst_info,
+    }
+
+
+# ============================================================================
+# RL Trajectory Bridge (`cpp_fct1_to_rl_trajectory` -> `fc_rl_learner.py`)
+# ============================================================================
+
+def cpp_fct1_to_rl_trajectory(
+    path: Union[str, os.PathLike[str]],
+    *,
+    seat: Optional[int] = None,
+    traj_id_offset: int = 0,
+    policy_lag: int = 0,
+    include_teacher: bool = False,
+    allow_truncated: bool = False,
+) -> Dict[str, Any]:
+    """Convert a single C++ `.fct1` stream into the exact rollout dict for `fc_rl_learner.py`.
+
+    Returns a dictionary of contiguous NumPy arrays (plus scalar `map_w`) accepted directly by
+    `FullControlRLLearner.step_update(rollout)` and `FullControlActorClient.pack_subsampled_episode(...)`.
+    """
+    stream = read_cpp_fct1_stream(path, allow_truncated=allow_truncated)
+
+    # Filter valid decisions and group by seat in chronological order
+    by_seat: Dict[int, List[Tuple[CppDecisionFrame, CppWorldFrame]]] = {}
+    for dec in stream.decisions:
+        if seat is not None and dec.seat != int(seat):
+            continue
+        if (not include_teacher) and dec.is_teacher:
+            continue
+        if dec.num_cands <= 0 or dec.chosen_idx < 0 or dec.chosen_idx >= dec.num_cands:
+            continue
+        w = stream.get_world(dec.seat, dec.world_epoch_id)
+        if w is None:
+            continue
+        by_seat.setdefault(dec.seat, []).append((dec, w))
+
+    ordered_pairs: List[Tuple[int, CppDecisionFrame, CppWorldFrame]] = []
+    seat_slices: List[Tuple[int, int, int]] = []  # (seat_id, start_idx, end_idx)
+    for s_id in sorted(by_seat.keys()):
+        start = len(ordered_pairs)
+        for dec, w in by_seat[s_id]:
+            ordered_pairs.append((s_id, dec, w))
+        seat_slices.append((s_id, start, len(ordered_pairs)))
+
+    n_steps = len(ordered_pairs)
+    if n_steps == 0:
+        return {
+            "world_feat": np.zeros((0, L_WORLD, D_WORLD_IN), dtype=np.float32),
+            "world_type": np.zeros((0, L_WORLD), dtype=np.int64),
+            "world_mask": np.zeros((0, L_WORLD), dtype=bool),
+            "world_hex_qr": np.full((0, L_WORLD, 2), -1, dtype=np.int64),
+            "world_rel": np.full((0, L_WORLD, L_WORLD), 3, dtype=np.uint8),
+            "mem_prev": np.zeros((0, D_MEM), dtype=np.float32),
+            "map_w": 0,
+            "act_feat": np.zeros((0, D_ACT_IN), dtype=np.float32),
+            "act_qr": np.full((0, 2), -1, dtype=np.int64),
+            "sub_id": np.zeros((0,), dtype=np.int64),
+            "domain_id": np.zeros((0,), dtype=np.int64),
+            "cand_feat": np.zeros((0, 1, D_CAND_IN), dtype=np.float32),
+            "cand_verb": np.zeros((0, 1), dtype=np.int64),
+            "cand_ptr": np.full((0, 1), -1, dtype=np.int64),
+            "cand_rel_qr": np.full((0, 1, 2), NON_SPATIAL_REL_SENTINEL, dtype=np.int64),
+            "cand_mask": np.zeros((0, 1), dtype=bool),
+            "action_idx": np.zeros((0,), dtype=np.int64),
+            "old_log_probs": np.zeros((0,), dtype=np.float32),
+            "turns": np.zeros((0,), dtype=np.int64),
+            "traj_ids": np.zeros((0,), dtype=np.int64),
+            "rewards_win": np.zeros((0,), dtype=np.float32),
+            "rewards_shape": np.zeros((0,), dtype=np.float32),
+            "dones": np.zeros((0,), dtype=bool),
+            "truncated": np.zeros((0,), dtype=bool),
+            "policy_lag": np.zeros((0,), dtype=np.int64),
+            "delta_local": np.zeros((0,), dtype=np.float32),
+            "seats": np.zeros((0,), dtype=np.int64),
+        }
+
+    k_max = max(dec.num_cands for _, dec, _ in ordered_pairs)
+    map_w = ordered_pairs[0][2].effective_map_w
+
+    world_feat = np.zeros((n_steps, L_WORLD, D_WORLD_IN), dtype=np.float32)
+    world_type = np.zeros((n_steps, L_WORLD), dtype=np.int64)
+    world_mask = np.zeros((n_steps, L_WORLD), dtype=bool)
+    world_hex_qr = np.full((n_steps, L_WORLD, 2), -1, dtype=np.int64)
+    world_rel = np.full((n_steps, L_WORLD, L_WORLD), 3, dtype=np.uint8)
+    mem_prev = np.zeros((n_steps, D_MEM), dtype=np.float32)
+
+    act_feat = np.zeros((n_steps, D_ACT_IN), dtype=np.float32)
+    act_qr = np.full((n_steps, 2), -1, dtype=np.int64)
+    sub_id = np.zeros((n_steps,), dtype=np.int64)
+    domain_id = np.zeros((n_steps,), dtype=np.int64)
+
+    cand_feat = np.zeros((n_steps, k_max, D_CAND_IN), dtype=np.float32)
+    cand_verb = np.zeros((n_steps, k_max), dtype=np.int64)
+    cand_ptr = np.full((n_steps, k_max), -1, dtype=np.int64)
+    cand_rel_qr = np.full((n_steps, k_max, 2), NON_SPATIAL_REL_SENTINEL, dtype=np.int64)
+    cand_mask = np.zeros((n_steps, k_max), dtype=bool)
+
+    action_idx = np.zeros((n_steps,), dtype=np.int64)
+    old_log_probs = np.zeros((n_steps,), dtype=np.float32)
+    turns = np.zeros((n_steps,), dtype=np.int64)
+    traj_ids = np.zeros((n_steps,), dtype=np.int64)
+    rewards_win = np.zeros((n_steps,), dtype=np.float32)
+    rewards_shape = np.zeros((n_steps,), dtype=np.float32)
+    dones = np.zeros((n_steps,), dtype=bool)
+    truncated = np.zeros((n_steps,), dtype=bool)
+    policy_lag_arr = np.full((n_steps,), int(policy_lag), dtype=np.int64)
+    delta_local = np.zeros((n_steps,), dtype=np.float32)
+    seats_arr = np.zeros((n_steps,), dtype=np.int64)
+
+    for seat_ord, (s_id, start, end) in enumerate(seat_slices):
+        tid = int(traj_id_offset) + seat_ord
+        prev_mem_vec = np.zeros((D_MEM,), dtype=np.float32)
+        last_epoch_seen: Optional[int] = None
+        prev_turn_seen: Optional[int] = None
+        prev_pot: Optional[float] = None
+        cum_shape = 0.0
+
+        for idx in range(start, end):
+            _, dec, w = ordered_pairs[idx]
+            world_feat[idx] = w.feat
+            world_type[idx] = w.type_id
+            world_mask[idx] = w.mask
+            world_hex_qr[idx] = w.hex_qr
+            world_rel[idx] = w.rel_id
+
+            # Preserve causal `mem_prev` across epochs (since C++ records post-encode `cache.mem`)
+            if last_epoch_seen is None or w.world_epoch_id != last_epoch_seen:
+                mem_prev[idx] = prev_mem_vec
+                if w.has_mem_plan and w.mem is not None:
+                    prev_mem_vec = w.mem
+                last_epoch_seen = w.world_epoch_id
+            else:
+                mem_prev[idx] = mem_prev[idx - 1]
+
+            act_feat[idx] = dec.act_feat
+            act_qr[idx] = dec.act_qr
+            sub_clamped = int(dec.sub_id) % N_SUBSYSTEMS
+            sub_id[idx] = sub_clamped
+            domain_id[idx] = SUBSYSTEM_TO_RL_DOMAIN_ID[sub_clamped]
+
+            k = dec.num_cands
+            cand_feat[idx, :k] = dec.cand_feat
+            cand_verb[idx, :k] = dec.cand_verb.astype(np.int64) % N_VERBS
+            cand_ptr[idx, :k] = dec.cand_ptr.astype(np.int64)
+            cand_rel_qr[idx, :k] = dec.cand_rel_qr
+            cand_mask[idx, :k] = True
+
+            action_idx[idx] = int(dec.chosen_idx)
+            old_log_probs[idx] = float(dec.log_prob)
+            turns[idx] = int(dec.turn)
+            traj_ids[idx] = tid
+            seats_arr[idx] = int(s_id)
+
+            # Turn-boundary potential shaping delta (capped strictly at SHAPING_CUMULATIVE_CAP = 0.50)
+            if prev_turn_seen is None or dec.turn != prev_turn_seen:
+                cur_pot = _estimate_empire_vts_proxy(w.feat[WORLD_SLOT_EMP])
+                if prev_pot is not None:
+                    raw_delta = float(cur_pot - prev_pot)
+                    clipped_cum = float(np.clip(cum_shape + raw_delta, -SHAPING_CUMULATIVE_CAP, SHAPING_CUMULATIVE_CAP))
+                    rewards_shape[idx] = clipped_cum - cum_shape
+                    cum_shape = clipped_cum
+                prev_pot = cur_pot
+                prev_turn_seen = dec.turn
+
+        # Attach terminal win/loss reward & done/truncated flags on final step of this seat's trajectory
+        last_idx = end - 1
+        oc = stream.outcome_by_seat.get(s_id)
+        if oc is not None:
+            dones[last_idx] = True
+            has_winner = oc.won_flag or (oc.victory_type >= 0 and oc.victory_type < 10 and oc.final_rank > 0)
+            if oc.won_flag:
+                rewards_win[last_idx] = 1.0
+                truncated[last_idx] = False
+            elif has_winner:
+                rewards_win[last_idx] = -1.0
+                truncated[last_idx] = False
+            else:
+                rewards_win[last_idx] = -1.0 if oc.final_rank > 1 else 0.0
+                truncated[last_idx] = (oc.final_rank == 0)
+        else:
+            dones[last_idx] = True
+            truncated[last_idx] = True
+
+    return {
+        "world_feat": world_feat,
+        "world_type": world_type,
+        "world_mask": world_mask,
+        "world_hex_qr": world_hex_qr,
+        "world_rel": world_rel,
+        "mem_prev": mem_prev,
+        "map_w": int(map_w),
+        "act_feat": act_feat,
+        "act_qr": act_qr,
+        "sub_id": sub_id,
+        "domain_id": domain_id,
+        "cand_feat": cand_feat,
+        "cand_verb": cand_verb,
+        "cand_ptr": cand_ptr,
+        "cand_rel_qr": cand_rel_qr,
+        "cand_mask": cand_mask,
+        "action_idx": action_idx,
+        "old_log_probs": old_log_probs,
+        "turns": turns,
+        "traj_ids": traj_ids,
+        "rewards_win": rewards_win,
+        "rewards_shape": rewards_shape,
+        "dones": dones,
+        "truncated": truncated,
+        "policy_lag": policy_lag_arr,
+        "delta_local": delta_local,
+        "seats": seats_arr,
+    }
+
+
+__all__ = [
+    "BCDataset",
+    "CPP_FCT1_MAGIC",
+    "CPP_FCT1_VERSION",
+    "CPP_FCT1_DTYPE_FP32",
+    "CPP_FCT1_DTYPE_FP16",
+    "FCT1_FRAME_WORLD",
+    "FCT1_FRAME_DECISION",
+    "FCT1_FRAME_OUTCOME",
+    "SUBSYSTEM_TO_RL_DOMAIN_ID",
+    "CppFCT1Header",
+    "CppWorldFrame",
+    "CppDecisionFrame",
+    "CppOutcomeFrame",
+    "CppFCT1Stream",
+    "read_cpp_fct1_stream",
+    "cpp_fct1_files_to_bc_dataset",
+    "verify_live_fct1_logprob_parity",
+    "cpp_fct1_to_rl_trajectory",
+]
