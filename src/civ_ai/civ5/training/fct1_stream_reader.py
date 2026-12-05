@@ -579,13 +579,14 @@ def _estimate_empire_vts_proxy(emp_feat: np.ndarray) -> float:
     multiwar_pen = 0.10 * max(0.0, at_war - 0.35)
 
     raw = (
-        0.18 * cities
-        + 0.17 * pop
-        + 0.19 * sci
-        + 0.08 * cult
-        + 0.12 * prod
-        + 0.10 * techs
-        + 0.08 * mil_log
+        0.17 * cities
+        + 0.16 * pop
+        + 0.18 * sci
+        + 0.07 * cult
+        + 0.11 * prod
+        + 0.09 * techs
+        + 0.12 * mil_log
+        + 0.06 * float(np.clip(wrk_per_city, 0.0, 1.0))
         + 0.08 * float(np.clip(rank_norm, 0.0, 1.0))
         + 0.06 * float(np.clip(hap, -1.0, 0.5))
         - unhappy_pen
