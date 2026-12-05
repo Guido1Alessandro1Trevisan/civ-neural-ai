@@ -761,7 +761,9 @@ class FullControlRLLearner:
 
     @staticmethod
     def _resolve_device(device_arg: str) -> torch.device:
-        if device_arg == "cuda" or (device_arg == "auto" and torch.cuda.is_available()):
+        if device_arg.startswith("cuda") and torch.cuda.is_available():
+            return torch.device(device_arg if ":" in device_arg else "cuda:0")
+        if device_arg == "auto" and torch.cuda.is_available():
             return torch.device("cuda:0")
         if device_arg == "mps" or (device_arg == "auto" and torch.backends.mps.is_available()):
             return torch.device("mps")
