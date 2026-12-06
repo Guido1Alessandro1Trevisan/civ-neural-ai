@@ -286,6 +286,16 @@ inline void FillUnitEmpireFeatures(CvPlayer& kPlayer, float outFeat[EMPIRE_FEAT_
 // P0-2 Fix: Civ 5's GetBestAttackStrength(), GetMaxAttackStrength(), GetMaxDefenseStrength(), and
 // CvCity::getStrengthValue() ALL return strength * 100 (e.g. Warrior=800, 20-str City=2000)!
 // Convert cleanly to 1x strength everywhere so threat/riskPen/movePool/NN features stay in [0..50] scale.
+// Explicitly versioned pure-factual candidate feature schema (CIV5_FC_FEAT_SCHEMA=2 default in v18)
+inline int GetUnitFeatSchemaVersion() {
+    static int s_ver = -1;
+    if (s_ver < 0) {
+        const char* ev = std::getenv("CIV5_FC_FEAT_SCHEMA");
+        s_ver = (ev != NULL && ev[0] == '1') ? 1 : 2;
+    }
+    return s_ver;
+}
+
 inline int UnitBestAttackStr1x(const CvUnit* pU) {
     return (pU != NULL) ? std::max(5, pU->GetBestAttackStrength() / 100) : 5;
 }
@@ -3426,25 +3436,39 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                                               (nearDefCity ? 2.2f : 0.0f) +
                                               (wouldKill ? 1.5f : 0.0f);
 
+                        const int targId = bIsCity ? pCity->GetID() : (pDef != NULL ? pDef->GetID() : -1);
                         Candidate c = MakeCandidate(static_cast<int>(bAir ? ACT_AIR_STRIKE : ACT_RANGE_ATTACK),
-                                                    bIsCity ? pCity->GetID() : (pDef != NULL ? pDef->GetID() : -1),
+                                                    targId,
                                                     tx, ty,
                                                     bAir ? "AIR_STRIKE" : (bIsCity ? "RANGE_STRIKE_CITY" : "RANGE_STRIKE_UNIT"),
-                                                    (selfAaRisk < pUnit->GetCurrHitPoints()) ? 2.5f : -2.0f);
-                        c.feat[0] = value;
-                        c.feat[1] = aaPen;
-                        c.feat[2] = urgency;
-                        c.feat[3] = hpFrac;
-                        c.feat[4] = (bSiege && bIsCity) ? 2.0f : 0.0f;
-                        c.feat[5] = static_cast<float>(plotDistance(curX, curY, tx, ty)) * 0.1f;
-                        c.feat[6] = static_cast<float>(estDmg) / 100.0f;
-                        c.feat[7] = targHpFrac;
-                        c.feat[8] = bIsCity ? 1.0f : 0.0f;
-                        c.feat[9] = (bSiege && bIsCity) ? 1.0f : 0.0f;
-                        c.feat[10] = static_cast<float>(targetStr) / 100.0f;
+                                                    0.0f);
+                        if (UnitsDetail::GetUnitFeatSchemaVersion() >= 2) {
+                            // FEAT_SCHEMA_V2: 100% pure raw factual observations + direct target stats!
+                            c.feat[0] = dmgFrac;
+                            c.feat[1] = static_cast<float>(selfAaRisk) / static_cast<float>(std::max(1, pUnit->GetCurrHitPoints()));
+                            c.feat[2] = static_cast<float>(curThreat) / 50.0f;
+                            c.feat[3] = hpFrac;
+                            c.feat[4] = targHpFrac;
+                            c.feat[5] = static_cast<float>(plotDistance(curX, curY, tx, ty)) * 0.1f;
+                        } else {
+                            c.feat[0] = value;
+                            c.feat[1] = aaPen;
+                            c.feat[2] = urgency;
+                            c.feat[3] = hpFrac;
+                            c.feat[4] = (bSiege && bIsCity) ? 2.0f : 0.0f;
+                            c.feat[5] = static_cast<float>(plotDistance(curX, curY, tx, ty)) * 0.1f;
+                        }
+                        c.feat[6]  = static_cast<float>(estDmg) / 100.0f;
+                        c.feat[7]  = targHpFrac;
+                        c.feat[8]  = bIsCity ? 1.0f : 0.0f;
+                        c.feat[9]  = (bSiege && bIsCity) ? 1.0f : 0.0f;
+                        c.feat[10] = static_cast<float>(targetStr) / 50.0f;
                         c.feat[11] = wouldKill ? 1.0f : 0.0f;
                         c.feat[12] = isOpTarget ? 1.0f : 0.0f;
                         c.feat[13] = nearDefCity ? 1.0f : 0.0f;
+                        c.feat[14] = (!bIsCity && pDef != NULL && (pDef->GetRange() > 0 || UnitsDetail::IsSiegeUnit(pDef))) ? 1.0f : 0.0f;
+                        // Direct target identity disambiguator (even when outside 64 world slots!)
+                        c.feat[15] = static_cast<float>((targId >= 0 ? (targId % 97) : 0)) / 97.0f;
 
                         ScoredRanged sr;
                         sr.cand = c;
@@ -3534,29 +3558,40 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
 
                     if (riverCross) riskPen += 0.6f;
 
+                    const int mTargId = pEnemyCity != NULL ? pEnemyCity->GetID() : (pDef != NULL ? pDef->GetID() : -1);
                     Candidate c = MakeCandidate(static_cast<int>(ACT_MELEE_ATTACK),
-                                                pEnemyCity != NULL ? pEnemyCity->GetID() : (pDef != NULL ? pDef->GetID() : -1),
+                                                mTargId,
                                                 pAdj->getX(), pAdj->getY(),
                                                 bCanCaptureCity ? "MELEE_CAPTURE_CITY" :
                                                 (bCivilianCapture ? "MELEE_CAPTURE_CIVILIAN" :
                                                 (pEnemyCity != NULL ? "MELEE_ATTACK_CITY" : "MELEE_ATTACK_UNIT")),
-                                                prior);
-                    c.feat[0] = value;
-                    c.feat[1] = riskPen;
-                    c.feat[2] = (bCanCaptureCity ? 5.0f : 0.0f) + (isOpTarget ? 2.0f : 0.0f) + (nearDefCity ? 2.0f : 0.0f);
-                    c.feat[3] = hpFrac;
-                    c.feat[4] = (1.0f - defHpFrac) * 1.5f;
-                    c.feat[5] = static_cast<float>(postThreat) * 0.015f;
-                    c.feat[6] = ratio;
-                    c.feat[7] = hpFrac;
-                    c.feat[8] = defHpFrac;
-                    c.feat[9] = (pEnemyCity != NULL) ? 1.0f : 0.0f;
+                                                0.0f);
+                    if (UnitsDetail::GetUnitFeatSchemaVersion() >= 2) {
+                        // FEAT_SCHEMA_V2: 100% pure raw factual observations + direct target stats!
+                        c.feat[0] = ratio;
+                        c.feat[1] = static_cast<float>(postThreat) / 50.0f;
+                        c.feat[2] = static_cast<float>(curThreat) / 50.0f;
+                        c.feat[3] = hpFrac;
+                        c.feat[4] = defHpFrac;
+                        c.feat[5] = static_cast<float>(defStr) / 50.0f;
+                    } else {
+                        c.feat[0] = value;
+                        c.feat[1] = riskPen;
+                        c.feat[2] = (bCanCaptureCity ? 5.0f : 0.0f) + (isOpTarget ? 2.0f : 0.0f) + (nearDefCity ? 2.0f : 0.0f);
+                        c.feat[3] = hpFrac;
+                        c.feat[4] = (1.0f - defHpFrac) * 1.5f;
+                        c.feat[5] = static_cast<float>(postThreat) * 0.015f;
+                    }
+                    c.feat[6]  = ratio;
+                    c.feat[7]  = hpFrac;
+                    c.feat[8]  = defHpFrac;
+                    c.feat[9]  = (pEnemyCity != NULL) ? 1.0f : 0.0f;
                     c.feat[10] = bCanCaptureCity ? 1.0f : 0.0f;
                     c.feat[11] = riverCross ? 1.0f : 0.0f;
                     c.feat[12] = static_cast<float>(defMod) / 100.0f;
                     c.feat[13] = bCivilianCapture ? 1.0f : 0.0f;
-                    // Last-city elimination warning (#38: massive warmonger penalty if capturing civ's final city!)
                     c.feat[14] = (pEnemyCity != NULL && GET_PLAYER(pEnemyCity->getOwner()).getNumCities() == 1) ? 1.0f : 0.0f;
+                    c.feat[15] = static_cast<float>((mTargId >= 0 ? (mTargId % 97) : 0)) / 97.0f;
                     cands.push_back(c);
                 }
             }
@@ -3885,22 +3920,35 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                                                 bGoody ? "MOVE_GOODY_HUT" :
                                                 (bGoalIsWithdraw ? "MOVE_WITHDRAW" :
                                                 (bGoalIsExplore ? "MOVE_EXPLORE" : "MOVE_TACTICAL")),
-                                                bGoody ? 4.5f : 0.2f);
-                    c.feat[0] = val;
-                    c.feat[1] = riskPen;
-                    c.feat[2] = (bGoody ? 3.0f : 0.0f) +
-                                (goalProgress > 0.0f && opPlan.op_type != OP_NONE ? 1.2f : 0.0f);
-                    c.feat[3] = UnitsDetail::ClampF(1.0f - static_cast<float>(hexThreat) / 100.0f, 0.0f, 1.0f) +
-                                static_cast<float>(defMod) / 100.0f;
-                    c.feat[4] = static_cast<float>(unrev) * 0.4f;
-                    c.feat[5] = static_cast<float>(hexThreat) * 0.02f;
-                    c.feat[6] = goalProgress;
-                    c.feat[7] = static_cast<float>(defMod) / 100.0f;
-                    c.feat[8] = static_cast<float>(unrev) / 6.0f;
-                    c.feat[9] = bGoody ? 1.0f : 0.0f;
+                                                0.0f);
+                    if (UnitsDetail::GetUnitFeatSchemaVersion() >= 2) {
+                        // FEAT_SCHEMA_V2: 100% pure raw factual observations (ZERO val / riskPen!)
+                        c.feat[0] = goalProgress;
+                        c.feat[1] = static_cast<float>(hexThreat) / 50.0f;
+                        c.feat[2] = static_cast<float>(curThreat) / 50.0f;
+                        c.feat[3] = hpFrac;
+                        c.feat[4] = static_cast<float>(defMod) / 100.0f;
+                        c.feat[5] = static_cast<float>(hexAdjEnemies) / 4.0f;
+                    } else {
+                        c.feat[0] = val;
+                        c.feat[1] = riskPen;
+                        c.feat[2] = (bGoody ? 3.0f : 0.0f) +
+                                    (goalProgress > 0.0f && opPlan.op_type != OP_NONE ? 1.2f : 0.0f);
+                        c.feat[3] = UnitsDetail::ClampF(1.0f - static_cast<float>(hexThreat) / 100.0f, 0.0f, 1.0f) +
+                                    static_cast<float>(defMod) / 100.0f;
+                        c.feat[4] = static_cast<float>(unrev) * 0.4f;
+                        c.feat[5] = static_cast<float>(hexThreat) * 0.02f;
+                    }
+                    c.feat[6]  = goalProgress;
+                    c.feat[7]  = static_cast<float>(defMod) / 100.0f;
+                    c.feat[8]  = static_cast<float>(unrev) / 6.0f;
+                    c.feat[9]  = bGoody ? 1.0f : 0.0f;
                     c.feat[10] = bWillEmbark ? 1.0f : 0.0f;
-                    c.feat[11] = static_cast<float>(hexThreat) / 100.0f;
-                    c.feat[12] = pUnit->isOutOfAttacks() ? 1.0f : 0.0f; // Wave 5 #40 hit-and-run post-attack state!
+                    c.feat[11] = static_cast<float>(hexThreat) / 50.0f;
+                    c.feat[12] = pUnit->isOutOfAttacks() ? 1.0f : 0.0f;
+                    c.feat[13] = pHex->isHills() ? 1.0f : (pHex->isRoughGround() ? 0.5f : 0.0f);
+                    c.feat[14] = pHex->IsFriendlyTerritory(ePlayer) ? 1.0f : 0.0f;
+                    c.feat[15] = static_cast<float>((hx * 17 + hy) % 97) / 97.0f;
 
                     ScoredMove sm;
                     sm.cand = c;

@@ -53,18 +53,29 @@ inline const char* SafeStr(const char* s, const char* fallback) {
     return (s != NULL && s[0] != '\0') ? s : fallback;
 }
 
+// Explicitly versioned pure-factual candidate feature schema (CIV5_FC_FEAT_SCHEMA=2 default in v18;
+// set =1 ONLY for legacy v1-schema A/B comparison on unadapted checkpoints!).
+inline int GetFeatSchemaVersion() {
+    static int s_ver = -1;
+    if (s_ver < 0) {
+        const char* ev = std::getenv("CIV5_FC_FEAT_SCHEMA");
+        s_ver = (ev != NULL && ev[0] == '1') ? 1 : 2;
+    }
+    return s_ver;
+}
+
 inline void TruncateCandidatesByPriority(std::vector<Candidate>& cands, int maxK) {
     if (static_cast<int>(cands.size()) <= maxK) {
         return;
     }
-    // Pure-Neural Pruning Guard: NEVER use legacy prior_score; unconditionally preserve Settlers,
+    // Pure-Neural Pruning Guard (V2): NEVER use legacy prior_score; unconditionally preserve Settlers,
     // Apollo/Spaceship Parts, Science/Prod core buildings, and Military units inside K <= 64!
     std::stable_sort(cands.begin(), cands.end(),
                      [](const Candidate& a, const Candidate& b) {
                          const float keepA = ((a.feat[8] > 0.75f || a.feat[9] > 0.75f || a.feat[12] > 0.75f) ? 6.0f : 0.0f);
                          const float keepB = ((b.feat[8] > 0.75f || b.feat[9] > 0.75f || b.feat[12] > 0.75f) ? 6.0f : 0.0f);
-                         const float sa = keepA + a.feat[0] - 0.35f * a.feat[1] + a.feat[2];
-                         const float sb = keepB + b.feat[0] - 0.35f * b.feat[1] + b.feat[2];
+                         const float sa = keepA - 0.35f * a.feat[7] - 0.20f * a.feat[6];
+                         const float sb = keepB - 0.35f * b.feat[7] - 0.20f * b.feat[6];
                          return sa > sb;
                      });
     cands.resize(static_cast<size_t>(maxK));
@@ -1180,12 +1191,36 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
 
             Candidate c = MakeCandidate(u, static_cast<int>(ORDER_TRAIN), pCity->getX(), pCity->getY(),
                                         empire_detail::SafeStr(pkU->GetType(), "UNIT"));
-            c.feat[0]  = empire_detail::ClampF(val, -1.0f, 4.0f);
-            c.feat[1]  = turnsNorm;
-            c.feat[2]  = empire_detail::ClampF(urgency, 0.0f, 3.0f);
-            c.feat[3]  = nearSupplyCap ? -0.5f : 0.4f;
-            c.feat[4]  = empire_detail::ClampF(synergy, 0.0f, 2.0f);
-            c.feat[5]  = (!pkU->IsNoMaintenance()) ? (nearSupplyCap ? 1.5f : 0.6f) : 0.0f; // Factual unit maintenance / supply cost
+            if (empire_detail::GetFeatSchemaVersion() >= 2) {
+                // FEAT_SCHEMA_V2: 100% pure raw factual observations (ZERO val / urgency / synergy!)
+                const float unitStr1x = empire_detail::ClampF(
+                    static_cast<float>(std::max(pkU->GetCombat(), pkU->GetRangedCombat())) / 60.0f, 0.0f, 2.5f);
+                const float roleFact =
+                    isSettler   ? (hasRevealedCitySite ? 1.0f : 0.0f) :
+                    isSpaceship ? 1.5f :
+                    isCombat    ? unitStr1x :
+                    isTrade     ? (summary.num_trade_units_total < summary.max_trade_routes ? 1.0f : 0.0f) :
+                    isWorker    ? empire_detail::ClampF(static_cast<float>(summary.num_workers) / static_cast<float>(std::max(1, summary.num_cities)), 0.0f, 2.0f) :
+                                  0.0f;
+                const float existFact =
+                    isSettler ? empire_detail::ClampF(static_cast<float>(summary.num_settlers) / 3.0f, 0.0f, 2.0f) :
+                    isCombat  ? empire_detail::ClampF(static_cast<float>(summary.num_combat_units) / static_cast<float>(std::max(1, summary.num_cities * 2)), 0.0f, 2.5f) :
+                    isTrade   ? empire_detail::ClampF(static_cast<float>(summary.num_trade_units_total) / static_cast<float>(std::max(1, summary.max_trade_routes)), 0.0f, 2.0f) :
+                                0.0f;
+                c.feat[0] = turnsNorm;
+                c.feat[1] = costLog;
+                c.feat[2] = (!pkU->IsNoMaintenance()) ? (nearSupplyCap ? 1.5f : 0.6f) : 0.0f;
+                c.feat[3] = roleFact;
+                c.feat[4] = existFact;
+                c.feat[5] = nearSupplyCap ? 1.0f : 0.0f;
+            } else {
+                c.feat[0] = empire_detail::ClampF(val, -1.0f, 4.0f);
+                c.feat[1] = turnsNorm;
+                c.feat[2] = empire_detail::ClampF(urgency, 0.0f, 3.0f);
+                c.feat[3] = nearSupplyCap ? -0.5f : 0.4f;
+                c.feat[4] = empire_detail::ClampF(synergy, 0.0f, 2.0f);
+                c.feat[5] = (!pkU->IsNoMaintenance()) ? (nearSupplyCap ? 1.5f : 0.6f) : 0.0f;
+            }
             c.feat[6]  = costLog;
             c.feat[7]  = turnsNorm;
             c.feat[8]  = isSettler ? 1.0f : (isWorker ? 0.5f : 0.0f);
@@ -1196,7 +1231,7 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
             c.feat[13] = empire_detail::Log1pNorm(static_cast<float>(cityPop), 3.5f);
             c.feat[14] = empire_detail::Log1pNorm(cityProd, 4.5f);
             c.feat[15] = threatFlag;
-            c.prior_score = 0.35f * val + 0.35f * urgency - 0.15f * turnsNorm;
+            c.prior_score = 0.0f;
             cands.push_back(c);
         }
 
@@ -1339,12 +1374,36 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
 
             Candidate c = MakeCandidate(b, static_cast<int>(ORDER_CONSTRUCT), pCity->getX(), pCity->getY(),
                                         empire_detail::SafeStr(pkB->GetType(), "BUILDING"));
-            c.feat[0]  = empire_detail::ClampF(val, -1.0f, 4.0f);
-            c.feat[1]  = turnsNorm;
-            c.feat[2]  = empire_detail::ClampF(urgency, 0.0f, 3.0f);
-            c.feat[3]  = isDefBldg ? 0.7f : (unitXpBonus > 0 ? 0.55f : 0.3f);
-            c.feat[4]  = empire_detail::ClampF(synergy, 0.0f, 2.5f);
-            c.feat[5]  = empire_detail::ClampF(static_cast<float>(std::max(0, pkB->GetGoldMaintenance())) / 5.0f, 0.0f, 2.0f); // Factual building GPT maintenance
+            const float maintNorm = empire_detail::ClampF(static_cast<float>(std::max(0, pkB->GetGoldMaintenance())) / 5.0f, 0.0f, 2.0f);
+            if (empire_detail::GetFeatSchemaVersion() >= 2) {
+                // FEAT_SCHEMA_V2: 100% pure raw factual observations from equal.db (ZERO val/urgency/synergy!)
+                const float rawYieldSum =
+                    static_cast<float>(std::max(0, pkB->GetYieldChange(YIELD_SCIENCE)) +
+                                       std::max(0, pkB->GetYieldChange(YIELD_PRODUCTION)) +
+                                       std::max(0, pkB->GetYieldChange(YIELD_FOOD)) +
+                                       std::max(0, pkB->GetYieldChange(YIELD_GOLD)) +
+                                       std::max(0, pkB->GetYieldChange(YIELD_CULTURE)) +
+                                       std::max(0, pkB->GetHappiness())) +
+                    0.10f * static_cast<float>(std::max(0, pkB->GetYieldModifier(YIELD_SCIENCE)) +
+                                               std::max(0, pkB->GetYieldModifier(YIELD_PRODUCTION)) +
+                                               std::max(0, pkB->GetYieldModifier(YIELD_GOLD))) +
+                    0.05f * static_cast<float>(std::max(0, pkB->GetYieldChangePerPop(YIELD_SCIENCE)));
+                const bool hasSpecial = (freeTechs > 0 || freePols > 0 || freeGPs > 0 || spaceMod > 0 ||
+                                         extraTR > 0 || ideoTrigger || isCourthouse);
+                c.feat[0] = turnsNorm;
+                c.feat[1] = costLog;
+                c.feat[2] = maintNorm;
+                c.feat[3] = empire_detail::ClampF(rawYieldSum / 8.0f, 0.0f, 3.0f);
+                c.feat[4] = hasSpecial ? 1.0f : (isDefBldg ? 0.5f : (unitXpBonus > 0 ? 0.25f : 0.0f));
+                c.feat[5] = isCapital ? 1.0f : (isCoastal ? 0.5f : 0.0f);
+            } else {
+                c.feat[0] = empire_detail::ClampF(val, -1.0f, 4.0f);
+                c.feat[1] = turnsNorm;
+                c.feat[2] = empire_detail::ClampF(urgency, 0.0f, 3.0f);
+                c.feat[3] = isDefBldg ? 0.7f : (unitXpBonus > 0 ? 0.55f : 0.3f);
+                c.feat[4] = empire_detail::ClampF(synergy, 0.0f, 2.5f);
+                c.feat[5] = maintNorm;
+            }
             c.feat[6]  = costLog;
             c.feat[7]  = turnsNorm;
             c.feat[8]  = isSciBldg ? 1.0f : (freeGPs > 0 || gpRateMod > 0 ? 0.5f : 0.0f);
@@ -1355,7 +1414,7 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
             c.feat[13] = empire_detail::Log1pNorm(static_cast<float>(cityPop), 3.5f);
             c.feat[14] = empire_detail::Log1pNorm(cityProd, 4.5f);
             c.feat[15] = threatFlag;
-            c.prior_score = 0.35f * val + 0.30f * urgency - 0.15f * turnsNorm;
+            c.prior_score = 0.0f;
             cands.push_back(c);
         }
 
@@ -1378,20 +1437,28 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
 
             Candidate c = MakeCandidate(j, static_cast<int>(ORDER_CREATE), pCity->getX(), pCity->getY(),
                                         empire_detail::SafeStr(pkP->GetType(), "PROJECT"));
-            c.feat[0]  = val;
-            c.feat[1]  = turnsNorm;
-            c.feat[2]  = urgency;
-            c.feat[3]  = 0.3f;
-            c.feat[4]  = isSpaceship ? 2.0f : 0.5f;
-            c.feat[5]  = 0.0f; // Projects have 0 GPT maintenance
+            if (empire_detail::GetFeatSchemaVersion() >= 2) {
+                c.feat[0] = turnsNorm;
+                c.feat[1] = costLog;
+                c.feat[2] = 0.0f;
+                c.feat[3] = isSpaceship ? 1.5f : 0.5f;
+                c.feat[4] = 1.0f;
+                c.feat[5] = isCapital ? 1.0f : 0.0f;
+            } else {
+                c.feat[0] = val;
+                c.feat[1] = turnsNorm;
+                c.feat[2] = urgency;
+                c.feat[3] = 0.3f;
+                c.feat[4] = isSpaceship ? 2.0f : 0.5f;
+                c.feat[5] = 0.0f;
+            }
             c.feat[6]  = costLog;
             c.feat[7]  = turnsNorm;
             c.feat[12] = isSpaceship ? 1.0f : 0.5f;
             c.feat[13] = empire_detail::Log1pNorm(static_cast<float>(cityPop), 3.5f);
             c.feat[14] = empire_detail::Log1pNorm(cityProd, 4.5f);
             c.feat[15] = threatFlag;
-            c.prior_score = isSpaceship ? (2.20f - 0.05f * turnsNorm)
-                                        : (0.45f * val + 0.35f * urgency - 0.10f * turnsNorm);
+            c.prior_score = 0.0f;
             cands.push_back(c);
         }
 
@@ -1887,17 +1954,33 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer, BrainT& brain, AuditT&
                 c.feat[2] = urg;
                 c.feat[3] = (eFocus == curFocus) ? 0.15f : 0.0f;
                 c.feat[4] = empire_detail::Log1pNorm(static_cast<float>(pop), 3.5f);
-                c.feat[5] = 0.0f;
+                c.feat[5] = sciSlotsNorm;
                 c.feat[6 + (f < 10 ? f : 9)] = 1.0f;
-                c.prior_score = 0.35f * val + 0.25f * urg;
+                c.prior_score = 0.0f;
                 cands.push_back(c);
+            }
+            // V18 Explicit Specialist Staffing Choice (eliminates silent focus-only engine delegation!):
+            if (sciSpecSlots > 0 && pop >= 4) {
+                Candidate cSpec = MakeCandidate(99, pCity->GetID(), pCity->getX(), pCity->getY(), "FOCUS_STAFF_SCIENTISTS");
+                cSpec.feat[0] = sciSlotsNorm;
+                cSpec.feat[1] = 0.0f;
+                cSpec.feat[2] = underThreat ? 1.0f : 0.0f;
+                cSpec.feat[3] = (curFocus == CITY_AI_FOCUS_TYPE_SCIENCE) ? 0.15f : 0.0f;
+                cSpec.feat[4] = empire_detail::Log1pNorm(static_cast<float>(pop), 3.5f);
+                cSpec.feat[5] = sciSlotsNorm;
+                cSpec.feat[13] = 1.0f;
+                cSpec.prior_score = 0.0f;
+                cands.push_back(cSpec);
             }
 
             const DecisionContext ctx = empire_detail::BuildEmpireContext(
                 kPlayer, SUB_CITY_CITIZENS, pCity->GetID(), &summary);
             int idx = brain.SelectCandidate(ctx, cands);
             if (idx < 0 || idx >= static_cast<int>(cands.size())) idx = 0;
-            const CityAIFocusTypes eChosenFocus = static_cast<CityAIFocusTypes>(cands[static_cast<size_t>(idx)].id);
+            const bool bExplicitStaffSci = (cands[static_cast<size_t>(idx)].id == 99);
+            const CityAIFocusTypes eChosenFocus = bExplicitStaffSci
+                ? CITY_AI_FOCUS_TYPE_SCIENCE
+                : static_cast<CityAIFocusTypes>(cands[static_cast<size_t>(idx)].id);
 
             {
                 NeuralOrderScope scope(ePlayer, SUB_CITY_CITIZENS);
@@ -1906,9 +1989,25 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer, BrainT& brain, AuditT&
                 }
                 if (eChosenFocus != curFocus) {
                     pCitizens->SetFocusType(eChosenFocus, true);
-                } else if ((turn % 2 == 0) || pCitizens->NeedReworkCitizens()) {
-                    // Force periodic reallocation so newly improved Farms/Mines/Luxuries & University/Workshop specialist slots are worked!
+                } else if ((turn % 2 == 0) || pCitizens->NeedReworkCitizens() || bExplicitStaffSci) {
+                    // Force reallocation so newly improved tiles & University/Workshop specialist slots are worked!
                     pCitizens->DoReallocateCitizens(true, false);
+                }
+                if (bExplicitStaffSci && pCity->GetCityBuildings() != NULL) {
+                    // Explicitly staff open Scientist specialist slots (University / Public School / Research Lab)
+                    const int nB = GC.getNumBuildingInfos();
+                    for (int b = 0; b < nB; ++b) {
+                        const BuildingTypes eB = static_cast<BuildingTypes>(b);
+                        if (pCity->GetCityBuildings()->GetNumBuilding(eB) <= 0) continue;
+                        const CvBuildingEntry* pkB = GC.getBuildingInfo(eB);
+                        if (pkB == NULL || pkB->GetSpecialistCount() <= 0) continue;
+                        if (pkB->GetYieldChange(YIELD_SCIENCE) > 0 || pkB->GetYieldModifier(YIELD_SCIENCE) > 0 ||
+                            pkB->GetYieldChangePerPop(YIELD_SCIENCE) > 0) {
+                            while (pCitizens->IsCanAddSpecialistToBuilding(eB)) {
+                                pCitizens->DoAddSpecialistToBuilding(eB, true);
+                            }
+                        }
+                    }
                 }
                 // Growth-safe deterministic specialist-to-tile swap (Fix D):
                 // Prevent focus=7 (GOLD_GROWTH) or similar from jamming 7/10 citizens into specialists and starving

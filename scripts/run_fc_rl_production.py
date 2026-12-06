@@ -661,6 +661,20 @@ def run_production_learner(args: argparse.Namespace) -> int:
         if bc_state is not None:
             model.load_state_dict(bc_state, strict=True)
 
+    # V18 FEAT_SCHEMA_V2 Warm-Start Adapter:
+    # Cleanly re-init changed cand_fc1 input columns [0..5] (pure raw facts replacing legacy val/urgency/riskPen)
+    # and zero-init TOK_CIV_TRAIT (world_type_emb[11]) while preserving 100% of world_blocks, world_pma, mem_gru,
+    # action_blocks, verb_emb, and unchanged cand_fc1 columns [6..15]!
+    if bool(getattr(args, "reinit_cand_fc1_v2", False)):
+        with torch.no_grad():
+            if hasattr(model, "cand_fc1") and isinstance(model.cand_fc1, torch.nn.Linear):
+                torch.nn.init.normal_(model.cand_fc1.weight[:, :6], mean=0.0, std=0.04)
+                _log("learner", "re-initialized cand_fc1.weight[:, :6] (std=0.04) for FEAT_SCHEMA_V2")
+            if hasattr(model, "world_type_emb") and isinstance(model.world_type_emb, torch.nn.Embedding):
+                if model.world_type_emb.weight.shape[0] > 11:
+                    model.world_type_emb.weight[11].zero_()
+                    _log("learner", "zero-initialized world_type_emb.weight[11] for TOK_CIV_TRAIT")
+
     cfg = FullControlLearnerConfig(
         arch=arch,
         phase=args.phase,
@@ -1493,6 +1507,7 @@ def main() -> int:
     ap.add_argument("--arch", choices=("pure_civformer", "deepsets"), default="pure_civformer")
     ap.add_argument("--phase", choices=("P3", "P4"), default="P3")
     ap.add_argument("--init-ckpt", default="")
+    ap.add_argument("--reinit-cand-fc1-v2", action="store_true", help="Re-init cand_fc1[:, :6] for FEAT_SCHEMA_V2 + zero-init TOK_CIV_TRAIT[11]")
     ap.add_argument("--d-model", type=int, default=128)
     ap.add_argument("--n-heads", type=int, default=4)
     ap.add_argument("--world-layers", type=int, default=6)

@@ -240,7 +240,8 @@ WORLD_TYPE_RANGES: Tuple[Tuple[int, int, int], ...] = (
     (5, 23, 28),  # Opponent Civs (5)
     (6, 28, 32),  # City-States (4)
     (7, 32, 46),  # Own Units (14)
-    (8, 46, 58),  # Visible Enemy / Barb Units (12)
+    (8, 46, 57),  # Visible Enemy / Barb Units (11)
+    (11, 57, 58), # [CIV_TRAIT] Factual BNW Civilization Abilities (1)
     (9, 58, 62),  # Top Legal Settle Sites (4)
     (10, 62, 64), # Overflow Pools [OVF_OWN], [OVF_ENEMY] (2)
 )
@@ -1344,6 +1345,16 @@ class PureCivFormer(_CivFormerBase):
         self._last_pma_summary = pma_summary
         gru_in = torch.cat([H_world[:, WORLD_SLOT_EMP, :], pma_summary], dim=-1)
         mem_next = self.mem_gru(gru_in.float(), mem.float()).to(dtype=H_world.dtype)
+        # V18 Actor-Gradient Fix: Inject live mem_next residual into [MEM] slot BEFORE action cross-attention
+        # so BOTH world_pma AND mem_gru receive full end-to-end actor PPO policy gradient on every decision!
+        # (Exact 1:1 match with CivFullControlNet.h::EncodeWorld; zero new weights / zero .cvfc v1 format change!)
+        mem_tok_live = self.world_in_norm(self.mem_to_tok(mem_next))
+        if H_world.shape[1] > WORLD_SLOT_MEM:
+            h_mem_upd = (H_world[:, WORLD_SLOT_MEM, :] + mem_tok_live) * world_mask[:, WORLD_SLOT_MEM].to(dtype=H_world.dtype).unsqueeze(-1)
+            H_world = torch.cat(
+                [H_world[:, :WORLD_SLOT_MEM, :], h_mem_upd.unsqueeze(1), H_world[:, WORLD_SLOT_MEM + 1 :, :]],
+                dim=1,
+            )
         return H_world, mem_next, plan_probs
 
     def score_actions(

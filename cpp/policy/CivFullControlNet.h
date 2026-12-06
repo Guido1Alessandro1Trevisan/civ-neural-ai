@@ -89,7 +89,7 @@ static const int16_t NON_SPATIAL_COORD    = static_cast<int16_t>(-1);
 static const int16_t NON_SPATIAL_REL_VAL  = static_cast<int16_t>(9999);
 static const int     NON_SPATIAL_SENTINEL = 9000;
 
-// Exact L=64 slot map (1+1+1+12+8+5+4+14+12+4+2 = 64)
+// Exact L=64 slot map (1+1+1+12+8+5+4+14+11+1+4+2 = 64)
 static const int SLOT_EMP              = 0;
 static const int SLOT_MEM              = 1;
 static const int SLOT_PLAN             = 2;
@@ -98,7 +98,8 @@ static const int SLOT_ENEMY_CITY_START = 15;  static const int COUNT_ENEMY_CITY 
 static const int SLOT_OPP_START        = 23;  static const int COUNT_OPP        = 5;  // 23..27
 static const int SLOT_CS_START         = 28;  static const int COUNT_CS         = 4;  // 28..31
 static const int SLOT_OWN_UNIT_START   = 32;  static const int COUNT_OWN_UNIT   = 14; // 32..45
-static const int SLOT_ENEMY_UNIT_START = 46;  static const int COUNT_ENEMY_UNIT = 12; // 46..57
+static const int SLOT_ENEMY_UNIT_START = 46;  static const int COUNT_ENEMY_UNIT = 11; // 46..56
+static const int SLOT_CIV_TRAIT        = 57;  // 1: Factual BNW Civilization Abilities from equal.db (v18!)
 static const int SLOT_SETTLE_START     = 58;  static const int COUNT_SETTLE     = 4;  // 58..61
 static const int SLOT_OVF_OWN          = 62;  // 1
 static const int SLOT_OVF_ENEMY        = 63;  // 1
@@ -114,7 +115,8 @@ enum WorldTokenType {
     TOK_OWN_UNIT   = 7,
     TOK_ENEMY_UNIT = 8,
     TOK_SETTLE     = 9,
-    TOK_OVERFLOW   = 10
+    TOK_OVERFLOW   = 10,
+    TOK_CIV_TRAIT  = 11
 };
 
 enum RelBucket {
@@ -403,7 +405,8 @@ struct WorldTokenSnapshot64 {
         if (slot < SLOT_CS_START)         return static_cast<uint8_t>(TOK_OPP_CIV);
         if (slot < SLOT_OWN_UNIT_START)   return static_cast<uint8_t>(TOK_CITY_STATE);
         if (slot < SLOT_ENEMY_UNIT_START) return static_cast<uint8_t>(TOK_OWN_UNIT);
-        if (slot < SLOT_SETTLE_START)     return static_cast<uint8_t>(TOK_ENEMY_UNIT);
+        if (slot < SLOT_CIV_TRAIT)        return static_cast<uint8_t>(TOK_ENEMY_UNIT);
+        if (slot == SLOT_CIV_TRAIT)       return static_cast<uint8_t>(TOK_CIV_TRAIT);
         if (slot < SLOT_OVF_OWN)          return static_cast<uint8_t>(TOK_SETTLE);
         return static_cast<uint8_t>(TOK_OVERFLOW);
     }
@@ -1416,7 +1419,26 @@ public:
             }
         }
 
-        // 4. Tier-1 Cache Pre-Projection of Cross-Attention K_ca / V_ca for all action layers!
+        // 4. Turn-Level GRU Memory + Live [MEM] Residual Injection (V18 Actor-Gradient Fix!)
+        // Always compute mem_next = GRU(gru_in, cache.mem_prev_used) BEFORE pre-projecting K_ca/V_ca so
+        // action cross-attention reads live mem_next (exact 1:1 parity with pure_civformer.py::encode_world!).
+        // Only commit mem_next -> cache.mem on true turn boundaries (update_turn_mem == true).
+        float mem_next_tmp[MAX_D_MEM];
+        ComputeNextMemoryWithScratch(cache, sc, mem_next_tmp);
+        if (update_turn_mem) {
+            std::memcpy(cache.mem, mem_next_tmp, static_cast<size_t>(m_hdr.d_mem) * sizeof(float));
+        }
+        if (snap.mask[SLOT_MEM] != 0u) {
+            float mem_lin[MAX_D_MODEL];
+            float mem_tok_live[MAX_D_MODEL];
+            kernels::Gemv(m_ptrs.mem_to_tok_w, mem_next_tmp, m_ptrs.mem_to_tok_b, mem_lin, d, static_cast<int>(m_hdr.d_mem));
+            kernels::RMSNorm(mem_lin, m_ptrs.world_in_norm, mem_tok_live, d);
+            for (int j = 0; j < d; ++j) {
+                cache.H_world[SLOT_MEM][j] += mem_tok_live[j];
+            }
+        }
+
+        // 5. Tier-1 Cache Pre-Projection of Cross-Attention K_ca / V_ca for all action layers!
         // Computes ca_kv(norm_ca_kv(H_world[i])) ONCE per dirty epoch instead of per decision.
         if (m_hdr.arch_type == ARCH_PURE_CIVFORMER) {
             for (int l = 0; l < na; ++l) {
@@ -1436,11 +1458,6 @@ public:
             }
         }
 
-        // 5. Turn-Level GRU Memory Update via PMA_4 (or world_summary_proj for DeepSets)
-        if (update_turn_mem) {
-            UpdateTurnMemoryWithScratch(cache, sc);
-        }
-
         cache.last_epoch_id      = snap.world_epoch_id;
         cache.last_turn          = snap.turn;
         cache.moves_since_encode = 0;
@@ -1452,10 +1469,12 @@ public:
 
     void UpdateTurnMemory(WorldEncodeCache& cache) const {
         if (!m_loaded || !cache.has_encoded) return;
-        UpdateTurnMemoryWithScratch(cache, m_scratch);
+        float mem_next_tmp[MAX_D_MEM];
+        ComputeNextMemoryWithScratch(cache, m_scratch, mem_next_tmp);
+        std::memcpy(cache.mem, mem_next_tmp, static_cast<size_t>(m_hdr.d_mem) * sizeof(float));
     }
 
-    void UpdateTurnMemoryWithScratch(WorldEncodeCache& cache, InferenceScratch& sc) const {
+    void ComputeNextMemoryWithScratch(const WorldEncodeCache& cache, InferenceScratch& sc, float* out_mem) const {
         const int d  = static_cast<int>(m_hdr.d_model);
         const int nh = static_cast<int>(m_hdr.n_heads);
         const int dh = d / nh;
@@ -1512,16 +1531,16 @@ public:
             kernels::Gemv(m_ptrs.ds_summary_w, wm2, m_ptrs.ds_summary_b, sc.pma_out, d, 2 * d);
         }
 
-        // Standard PyTorch GRUCell: r, z, n
+        // Standard PyTorch GRUCell: r, z, n (reads cache.mem_prev_used for 100% C++<->Python parity!)
         std::memcpy(sc.gru_in, cache.H_world[SLOT_EMP], static_cast<size_t>(d) * sizeof(float));
         std::memcpy(sc.gru_in + d, sc.pma_out, static_cast<size_t>(d) * sizeof(float));
         kernels::Gemv(m_ptrs.gru_W_ih, sc.gru_in, m_ptrs.gru_b_ih, sc.gru_gi, 3 * dm, 2 * d);
-        kernels::Gemv(m_ptrs.gru_W_hh, cache.mem, m_ptrs.gru_b_hh, sc.gru_gh, 3 * dm, dm);
+        kernels::Gemv(m_ptrs.gru_W_hh, cache.mem_prev_used, m_ptrs.gru_b_hh, sc.gru_gh, 3 * dm, dm);
         for (int i = 0; i < dm; ++i) {
             const float r = detail::SigmoidF(sc.gru_gi[i] + sc.gru_gh[i]);
             const float z = detail::SigmoidF(sc.gru_gi[dm + i] + sc.gru_gh[dm + i]);
             const float n = std::tanh(sc.gru_gi[2 * dm + i] + r * sc.gru_gh[2 * dm + i]);
-            cache.mem[i]  = (1.0f - z) * n + z * cache.mem[i];
+            out_mem[i]    = (1.0f - z) * n + z * cache.mem_prev_used[i];
         }
     }
 
@@ -3839,6 +3858,79 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         f[1] = detail::Log1pNorm(ovfStr, 7.0f);
         f[2] = ovfRanged / std::max(1.0f, ovfCnt);
         f[3] = detail::ClampF((ovfDist / std::max(1.0f, ovfCnt)) / 25.0f, 0.0f, 2.0f);
+    }
+
+    // Slot 57: [CIV_TRAIT] — 24 factual BNW Civilization Abilities from equal.db (V18; Leader Personality kept isolated for v19!)
+    {
+        out.mask[SLOT_CIV_TRAIT]      = 1u;
+        out.type_id[SLOT_CIV_TRAIT]   = static_cast<uint8_t>(TOK_CIV_TRAIT);
+        out.entity_id[SLOT_CIV_TRAIT] = static_cast<int32_t>(kPlayer.getCivilizationType());
+        slot_side[SLOT_CIV_TRAIT]     = 0u;
+        float* tf = out.feat[SLOT_CIV_TRAIT];
+        const CvPlayerTraits* pTr = kPlayer.GetPlayerTraits();
+        if (pTr != NULL) {
+            tf[0]  = detail::ClampF(static_cast<float>(pTr->GetGreatScientistRateModifier()) / 50.0f, -1.0f, 2.0f);
+            tf[1]  = detail::ClampF(static_cast<float>(pTr->GetGreatPeopleRateModifier()) / 50.0f, -1.0f, 2.0f);
+            tf[2]  = detail::ClampF(static_cast<float>(pTr->GetFreeSocialPoliciesPerEra()), 0.0f, 2.0f);
+            int specSci = 0;
+            const int nSpecs = GC.getNumSpecialistInfos();
+            for (int si = 0; si < nSpecs; ++si) {
+                specSci = std::max(specSci, pTr->GetSpecialistYieldChange(static_cast<SpecialistTypes>(si), YIELD_SCIENCE));
+            }
+            tf[3]  = detail::ClampF(static_cast<float>(specSci) / 2.0f, 0.0f, 2.0f);
+            tf[4]  = detail::ClampF(static_cast<float>(pTr->GetNumTradeRoutesModifier()) / 100.0f, -1.0f, 2.0f);
+            tf[5]  = pTr->IsNoAnnexing() ? 1.0f : 0.0f;
+            tf[6]  = detail::ClampF(static_cast<float>(pTr->GetExtraSpies()) / 2.0f, 0.0f, 2.0f);
+            tf[7]  = detail::ClampF(static_cast<float>(-pTr->GetLandUnitMaintenanceModifier()) / 50.0f, -1.0f, 2.0f);
+            tf[8]  = detail::ClampF(static_cast<float>(-pTr->GetNavalUnitMaintenanceModifier()) / 50.0f, -1.0f, 2.0f);
+            tf[9]  = detail::ClampF(static_cast<float>(pTr->GetWonderProductionModifier()) / 25.0f, -1.0f, 2.0f);
+            tf[10] = detail::ClampF(static_cast<float>(pTr->GetCapitalBuildingModifier()) / 25.0f, -1.0f, 2.0f);
+            tf[11] = detail::ClampF(static_cast<float>(pTr->GetCityUnhappinessModifier()) / 100.0f, -1.0f, 2.0f);
+            tf[12] = detail::ClampF(static_cast<float>(-pTr->GetPopulationUnhappinessModifier()) / 50.0f, -1.0f, 2.0f);
+            tf[13] = detail::ClampF(static_cast<float>(pTr->GetCityStateFriendshipModifier()) / 100.0f, -1.0f, 2.0f);
+            tf[14] = detail::ClampF(static_cast<float>(pTr->GetCityStateBonusModifier()) / 50.0f, -1.0f, 2.0f);
+            tf[15] = detail::ClampF(static_cast<float>(pTr->GetGoldenAgeDurationModifier()) / 50.0f, -1.0f, 2.0f);
+            tf[16] = detail::ClampF(
+                static_cast<float>(pTr->GetGoldenAgeCombatModifier()) / 15.0f +
+                static_cast<float>(pTr->GetGoldenAgeTourismModifier()) / 50.0f, 0.0f, 2.5f);
+            tf[17] = detail::ClampF(
+                static_cast<float>(pTr->GetCultureFromKills() + pTr->GetFaithFromKills()) / 100.0f, 0.0f, 2.0f);
+            tf[18] = detail::ClampF(static_cast<float>(pTr->GetExtraFoundedCityTerritoryClaimRange()) / 3.0f, 0.0f, 2.0f);
+            tf[19] = detail::ClampF(static_cast<float>(pTr->GetNaturalWonderYieldModifier()) / 100.0f, 0.0f, 2.0f);
+            tf[20] = detail::ClampF(static_cast<float>(pTr->GetTradeRouteResourceModifier()) / 100.0f, 0.0f, 2.0f);
+            tf[21] = pTr->IsAbleToAnnexCityStates() ? 1.0f : (pTr->IsBonusReligiousBelief() ? 0.5f : (pTr->IsFasterInHills() ? -0.5f : 0.0f));
+        }
+        const CvCivilizationInfo& kCiv = kPlayer.getCivilizationInfo();
+        const int curEra = static_cast<int>(kPlayer.GetCurrentEra());
+        float uuReady = 0.0f;
+        float ubFlag  = 0.0f;
+        const int nUClasses = GC.getNumUnitClassInfos();
+        for (int uc = 0; uc < nUClasses; ++uc) {
+            const int civU = kCiv.getCivilizationUnits(uc);
+            const CvUnitClassInfo* pUC = GC.getUnitClassInfo(static_cast<UnitClassTypes>(uc));
+            if (pUC != NULL && civU >= 0 && civU != pUC->getDefaultUnitIndex()) {
+                const CvUnitEntry* pUE = GC.getUnitInfo(static_cast<UnitTypes>(civU));
+                if (pUE != NULL && (pUE->GetCombat() > 0 || pUE->GetRangedCombat() > 0)) {
+                    const TechTypes ePrereq = static_cast<TechTypes>(pUE->GetPrereqAndTech());
+                    const int uuEra = (ePrereq != NO_TECH && GC.getTechInfo(ePrereq) != NULL)
+                        ? static_cast<int>(GC.getTechInfo(ePrereq)->GetEra()) : 0;
+                    if (uuEra >= curEra - 1 && uuEra <= curEra + 1) {
+                        uuReady = (uuEra == curEra) ? 1.0f : std::max(uuReady, 0.5f);
+                    }
+                }
+            }
+        }
+        const int nBClasses = GC.getNumBuildingClassInfos();
+        for (int bc = 0; bc < nBClasses; ++bc) {
+            const int civB = kCiv.getCivilizationBuildings(bc);
+            const CvBuildingClassInfo* pBC = GC.getBuildingClassInfo(static_cast<BuildingClassTypes>(bc));
+            if (pBC != NULL && civB >= 0 && civB != pBC->getDefaultBuildingIndex()) {
+                ubFlag = 1.0f;
+                break;
+            }
+        }
+        tf[22] = uuReady;
+        tf[23] = ubFlag;
     }
 
     // Slots 58..61: Top 4 Legal Revealed Settle-Site Hexes (STRICT FoW)
