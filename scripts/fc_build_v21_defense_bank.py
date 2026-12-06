@@ -184,7 +184,7 @@ def save_one(job: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if p.returncode != 0 or not raw_save.is_file() or raw_save.stat().st_size < 10000:
             return None
         raw_bytes = raw_save.read_bytes()
-        sha = hashlib.sha256(raw_bytes).hexdigest()[:16]
+        sha = hashlib.sha256(raw_bytes).hexdigest()
         gz_path = Path(job["out_dir"]) / f"{sid}.Civ5Save.gz"
         with gzip.open(gz_path, "wb", compresslevel=5) as fp:
             fp.write(raw_bytes)
