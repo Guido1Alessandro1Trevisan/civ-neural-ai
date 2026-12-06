@@ -299,21 +299,24 @@ class FullControlModelAdapter:
                 if uniq_keys.numel() < w_feat.shape[0]:
                     u_idx = torch.zeros(uniq_keys.numel(), dtype=torch.long, device=w_feat.device)
                     u_idx.scatter_(0, inv, torch.arange(w_feat.shape[0], dtype=torch.long, device=w_feat.device))
-                    dedup_inv = inv
-                    with enc_ctx:
-                        H_u, mem_u, _plan = raw.encode_world(
-                            w_feat[u_idx],
-                            w_type[u_idx],
-                            w_mask[u_idx],
-                            w_qr[u_idx],
-                            w_rel[u_idx],
-                            mem_prev=(mem_prev[u_idx] if mem_prev is not None else None),
-                            map_w=map_w,
-                        )
-                        pma_u = getattr(raw, "_last_pma_summary", None)
-                    H_world = H_u[dedup_inv]
-                    mem_next = mem_u[dedup_inv]
-                    pma_summary = pma_u[dedup_inv] if (pma_u is not None and pma_u.shape[0] == uniq_keys.numel()) else None
+                    # Safety invariant: confirm all rows sharing (traj_id, world_epoch_id) also share exact mem_prev
+                    mem_ok = (mem_prev is None) or bool((mem_prev == mem_prev[u_idx][inv]).all().item())
+                    if mem_ok:
+                        dedup_inv = inv
+                        with enc_ctx:
+                            H_u, mem_u, _plan = raw.encode_world(
+                                w_feat[u_idx],
+                                w_type[u_idx],
+                                w_mask[u_idx],
+                                w_qr[u_idx],
+                                w_rel[u_idx],
+                                mem_prev=(mem_prev[u_idx] if mem_prev is not None else None),
+                                map_w=map_w,
+                            )
+                            pma_u = getattr(raw, "_last_pma_summary", None)
+                        H_world = H_u[dedup_inv]
+                        mem_next = mem_u[dedup_inv]
+                        pma_summary = pma_u[dedup_inv] if (pma_u is not None and pma_u.shape[0] == uniq_keys.numel()) else None
 
             if dedup_inv is None:
                 with enc_ctx:
