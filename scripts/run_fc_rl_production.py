@@ -460,6 +460,13 @@ class ProductionActorFleet:
             env["CIV5_FC_FEAT_SCHEMA"] = "2"
             env["CIV5_FC_FCT1_PATH"] = str(fct1_path)
             env["CIV5_FC_TEMP"] = f"{float(spec.get('temp', 1.0)):.3f}"
+            # P0 Fix (v22 Spend Gate): set unique per-match 64-bit CIV5_FC_SEED so save-fork rollouts
+            # (and Turn-0 openers) NEVER collapse into deterministic clones sharing default 0x5EEDFC01ULL!
+            _fc_seed_bytes = hashlib.blake2b(
+                f"{spec.get('match_id', '')}:{spec.get('seed', 1)}".encode("utf-8"),
+                digest_size=8,
+            ).digest()
+            env["CIV5_FC_SEED"] = str(int.from_bytes(_fc_seed_bytes, "little"))
             meps = float(spec.get("macro_eps", 0.0) or 0.0)
             if meps > 0.0:
                 env["CIV5_FC_MACRO_EPS"] = f"{meps:.4f}"
@@ -1036,8 +1043,18 @@ def run_production_learner(args: argparse.Namespace) -> int:
 
                 if sf_pct > 0 and save_bank_by_rung.get(rlabel) and h_mode < sf_pct:
                     # Within-stratum Saved-Position Practice: matches exact opponent/difficulty & absolute horizon!
-                    # Filter saves strictly earlier than abs_target - 30 (never silently extend short horizons!)
+                    # Filter saves strictly earlier than abs_target - 30; if bank contains late-game closing saves
+                    # (e.g. ERA_FUTURE fork_turn 280..315 > 190), promote ONLY those save-fork matches to full_turns
+                    # so late-game banks retain exact sf_pct without altering the 75% Ancient Turn-0 horizon mix!
                     elig_saves = [s for s in save_bank_by_rung[rlabel] if int(s["fork_turn"]) <= abs_target - 30]
+                    if not elig_saves and int(args.full_turns) > abs_target:
+                        elig_saves = [
+                            s for s in save_bank_by_rung[rlabel]
+                            if int(s["fork_turn"]) <= int(args.full_turns) - 20
+                        ]
+                        if elig_saves:
+                            is_full_game = True
+                            abs_target = int(args.full_turns)
                     if elig_saves:
                         s_ent = elig_saves[h_pick % len(elig_saves)]
                         load_save_id = str(s_ent["save_id"])
