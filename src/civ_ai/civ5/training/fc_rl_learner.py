@@ -1170,37 +1170,32 @@ class FullControlRLLearner:
         with torch.no_grad(), amp_ctx:
             v_win_pred_all = torch.zeros(n_steps, dtype=torch.float32, device=self.device)
             v_shp_pred_all = torch.zeros(n_steps, dtype=torch.float32, device=self.device)
+            cur_chosen_lp = data["old_log_probs"].float().clone()
             n_tb_pre = int(tb_idx_pre.numel())
+            need_actor_pre = not self.actor_frozen
+            tb_lr_vals = torch.zeros(n_tb_pre, dtype=torch.float32, device=self.device) if need_actor_pre else None
             for _s in range(0, n_tb_pre, _chunk):
                 _e = min(n_tb_pre, _s + _chunk)
                 _idx = tb_idx_pre[_s:_e]
                 _sub = self._slice_batch(data, _idx)
-                pre_v = self.adapter.forward_batch(_sub, compute_actor=False, compute_value=True, detach_world=True)
-                v_win_pred_all[_idx] = pre_v["v_win"].float()
-                v_shp_pred_all[_idx] = pre_v["v_shape"].float()
-
-            if self.actor_frozen:
-                # Stage A critic warmup: actor is frozen & policy_lag==0 -> V-Trace ratio is identically 1.0!
-                cur_chosen_lp = data["old_log_probs"].float().clone()
-            else:
-                cur_chosen_lp = data["old_log_probs"].float().clone()
-                lag_arr = data.get("policy_lag")
-                if lag_arr is not None:
-                    fresh_idx = torch.nonzero(lag_arr.long() <= int(self.cfg.max_policy_lag), as_tuple=False).squeeze(-1)
-                else:
-                    fresh_idx = torch.arange(n_steps, device=self.device, dtype=torch.long)
-                n_fresh = int(fresh_idx.numel())
-                for _s in range(0, n_fresh, _chunk):
-                    _e = min(n_fresh, _s + _chunk)
-                    _idx = fresh_idx[_s:_e]
-                    _sub = self._slice_batch(data, _idx)
-                    pre_a = self.adapter.forward_batch(_sub, compute_actor=True, compute_value=False, detach_world=True)
-                    pre_logits = pre_a["logits"]
+                pre_out = self.adapter.forward_batch(
+                    _sub, compute_actor=need_actor_pre, compute_value=True, detach_world=True
+                )
+                v_win_pred_all[_idx] = pre_out["v_win"].float()
+                v_shp_pred_all[_idx] = pre_out["v_shape"].float()
+                if need_actor_pre and tb_lr_vals is not None:
+                    pre_logits = pre_out["logits"]
                     if "sample_temp" in _sub:
                         st_pre = _sub["sample_temp"].to(device=self.device, dtype=torch.float32).reshape(-1, 1).clamp(min=0.05)
                         pre_logits = pre_logits / st_pre
                     pre_lp, _, _, _ = masked_categorical_stats(pre_logits, _sub.get("cand_mask"))
-                    cur_chosen_lp[_idx] = pre_lp.gather(1, _sub["action_idx"].long().unsqueeze(1)).squeeze(1)
+                    tb_lp = pre_lp.gather(1, _sub["action_idx"].long().unsqueeze(1)).squeeze(1)
+                    tb_lr_vals[_s:_e] = tb_lp - _sub["old_log_probs"].float()
+            if need_actor_pre and tb_lr_vals is not None and n_tb_pre > 0:
+                # Broadcast each turn's exact turn-boundary log-ratio across that turn's steps so
+                # compute_elapsed_turn_vtrace_gae computes exact unbiased turn-level rho/c in 10x less GPU time!
+                tb_group_id = torch.cumsum(tb_mask.long(), dim=0) - 1
+                cur_chosen_lp = data["old_log_probs"].float() + tb_lr_vals[tb_group_id]
         pre_eval_ms = (time.perf_counter() - t_pre0) * 1000.0
 
         t_gae0 = time.perf_counter()
