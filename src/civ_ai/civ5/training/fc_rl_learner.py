@@ -1333,8 +1333,8 @@ class FullControlRLLearner:
                     mac_rel = torch.nonzero((sub_v == 0) | (sub_v == 1) | (sub_v == 3), as_tuple=False).squeeze(-1)
                     if mac_rel.numel() > 0:
                         mac_idx = valid_idx[mac_rel]
-                        for _ms in range(0, int(mac_idx.numel()), 2048):
-                            _me = min(int(mac_idx.numel()), _ms + 2048)
+                        for _ms in range(0, int(mac_idx.numel()), 1024):
+                            _me = min(int(mac_idx.numel()), _ms + 1024)
                             _mi = mac_idx[_ms:_me]
                             _msub = self._slice_batch(data, _mi)
                             with amp_ctx:
@@ -1347,6 +1347,9 @@ class FullControlRLLearner:
                                 _mlog = _mlog / _mst
                             _mlp, _, _, _ = masked_categorical_stats(_mlog, _msub.get("cand_mask"))
                             kl_ref_lp_all[_mi] = _mlp.gather(1, _msub["action_idx"].long().unsqueeze(1)).squeeze(1)
+                            del _msub, _mout, _mlog, _mlp
+                        if self.device.type == "cuda":
+                            torch.cuda.empty_cache()
             mb_size = min(int(self.cfg.batch_size), int(valid_idx.numel()))
             valid_doms_np = data["domain_id"][valid_idx].detach().cpu().numpy()
             n_mb_per_epoch = min(16, max(1, math.ceil(int(valid_idx.numel()) / max(1, mb_size))))
