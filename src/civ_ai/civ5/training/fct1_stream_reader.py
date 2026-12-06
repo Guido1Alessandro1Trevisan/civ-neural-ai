@@ -1338,7 +1338,6 @@ def cpp_fct1_to_rl_trajectory(
         #   - On Genuine Non-Time Victory (SPACE/DOM/CULT/DIPLO): +1.25..+1.60 (~7-8x higher than TIME Rk1!)
         #     using elapsed turns (fin_t - start_t) so --era late-era starts never produce negative speed bonus.
         _VTS_TIME_RANK_REWARD = {1: 0.20, 2: -0.05, 3: -0.25, 4: -0.50, 5: -0.75, 6: -1.00}
-        start_turn_seat = int(turns_all[start]) if end > start else 0
         if oc is not None:
             won_now = bool(oc.won_flag) or ext_won
             eng_won_all[last_idx] = won_now
@@ -1355,9 +1354,10 @@ def cpp_fct1_to_rl_trajectory(
                     rw_all[last_idx] = 0.20 if won_now else -1.00
                 trunc_all[last_idx] = False
             elif won_now:
-                # Genuine Non-Time Official Victory (SPACE / DOM / CULT / DIPLO) with elapsed-turn speed bonus!
-                elapsed_t = max(1, int(oc.final_turn) - start_turn_seat)
-                speed_bonus = 0.35 * float(np.clip(1.0 - float(elapsed_t) / 330.0, 0.0, 1.0))
+                # Genuine Non-Time Official Victory (SPACE/DOM/CULT/DIPLO) using absolute final_turn
+                # so Turn-0 and midgame save-fork arms receive BIT-IDENTICAL rewards for identical wins!
+                fin_t = max(1, int(oc.final_turn))
+                speed_bonus = 0.35 * float(np.clip(1.0 - float(fin_t) / 330.0, 0.0, 1.0))
                 rw_all[last_idx] = float(1.25 + speed_bonus)
                 trunc_all[last_idx] = False
             elif has_official_winner:

@@ -353,6 +353,32 @@ class ProductionActorFleet:
             except Exception:
                 return None
 
+    def _ensure_save(self, save_id: str, sha256: str = "") -> Optional[Path]:
+        if not save_id:
+            return None
+        short = sha256[:12] if sha256 else "latest"
+        sdir = self.cache_dir / "saves"
+        dest = sdir / f"{save_id}_{short}.Civ5Save"
+        if dest.is_file() and dest.stat().st_size > 10000:
+            return dest
+        with self._cache_lock:
+            if dest.is_file() and dest.stat().st_size > 10000:
+                return dest
+            sdir.mkdir(parents=True, exist_ok=True)
+            url = f"{self.learner_url}/save/{save_id}"
+            try:
+                with urllib.request.urlopen(url, timeout=45.0) as resp:
+                    gz_data = resp.read()
+                raw_data = gzip.decompress(gz_data)
+                if sha256 and hashlib.sha256(raw_data).hexdigest() != sha256:
+                    return None
+                tmp = sdir / f".{save_id}_{os.getpid()}_{threading.get_ident()}.tmp"
+                tmp.write_bytes(raw_data)
+                os.replace(tmp, dest)
+                return dest
+            except Exception:
+                return None
+
     def _submit(self, payload: bytes) -> int:
         url = f"{self.learner_url}/submit_episode"
         for delay in (0.3, 1.0, 2.5, 0.0):
@@ -415,7 +441,14 @@ class ProductionActorFleet:
             ]
             if spec.get("era"):
                 cmd.extend(["--era", str(spec["era"])])
-            if spec.get("load_save"):
+            if spec.get("load_save_id"):
+                save_path = self._ensure_save(str(spec["load_save_id"]), str(spec.get("load_save_sha", "")))
+                if save_path is None:
+                    with self._stats_lock:
+                        self._failed += 1
+                    return
+                cmd.extend(["--load-save", str(save_path), "--reseed"])
+            elif spec.get("load_save"):
                 cmd.extend(["--load-save", str(spec["load_save"]), "--reseed"])
 
             env = {k: v for k, v in os.environ.items() if not k.startswith("CIV5_")}
@@ -497,6 +530,8 @@ class ProductionActorFleet:
                 "seed": int(spec.get("seed", 1)),
                 "turns": int(spec.get("turns", 220)),
                 "era": str(spec.get("era", "")),
+                "is_save_fork": bool(spec.get("is_save_fork", False)),
+                "fork_turn": int(spec.get("fork_turn", 0)),
                 "temp": float(spec.get("temp", 1.0)),
                 "is_full_game": bool(spec.get("is_full_game", False)),
                 "elapsed_s": round(elapsed, 2),
@@ -798,6 +833,19 @@ def run_production_learner(args: argparse.Namespace) -> int:
 
     publish_cvfc(0)
 
+    # Optional v19 Saved-Position Practice bank (strictly disjoint seeds, within-stratum replacement)
+    save_bank_dir = Path(args.save_fork_dir) if getattr(args, "save_fork_dir", "") else None
+    save_bank_by_rung: Dict[str, List[Dict[str, Any]]] = {}
+    save_bank_files: Dict[str, Path] = {}
+    if save_bank_dir is not None and (save_bank_dir / "manifest.json").is_file():
+        _mf = json.loads((save_bank_dir / "manifest.json").read_text(encoding="utf-8"))
+        for _ent in _mf.get("entries", []):
+            _fp = save_bank_dir / str(_ent["filename"])
+            if _fp.is_file():
+                save_bank_by_rung.setdefault(str(_ent["rung_name"]), []).append(_ent)
+                save_bank_files[str(_ent["save_id"])] = _fp
+        _log("learner", f"loaded save-fork bank {save_bank_dir}: {len(save_bank_files)} saves across { {k: len(v) for k, v in save_bank_by_rung.items()} }")
+
     # Dynamic match scheduler: fast 6-seat Full-Control self-play + progressive Deity ladder + frozen M13!
     maps_list = ["Pangaea.lua", "Continents.lua", "Archipelago.lua"]
     run_tag = f"r{int(time.time()) % 1000000:06d}p{int(args.port)}"
@@ -959,17 +1007,33 @@ def run_production_learner(args: argparse.Namespace) -> int:
                     # Prune oldest half without stalling
                     for _old_k in list(spec_temp_by_mid.keys())[:4096]:
                         spec_temp_by_mid.pop(_old_k, None)
-                # Optional late-era branching (Codex Council: ~12% Industrial/Modern/Atomic 120T starts
-                # alongside >=85% full Turn-0 360T games so Carriers/Bombers/Nukes/Ideologies/Spaceships get 5-10x RL reps!)
+                # Decoupled full-game horizon check (fixes mc % 100 confound so hard CP rungs get identical 360T share!)
                 late_era = ""
+                load_save_id = ""
+                load_save_sha = ""
+                fork_turn = 0
+                is_save_fork = False
                 late_pct = int(round(100.0 * float(getattr(args, "late_era_prob", 0.0))))
-                if late_pct > 0 and ((mc * 37) % 100) < late_pct:
+                sf_pct = int(round(100.0 * float(getattr(args, "save_fork_prob", 0.0))))
+                if sf_pct > 0 and save_bank_by_rung.get(rlabel) and ((mc * 43 + 11) % 100) < sf_pct:
+                    # Within-stratum Saved-Position Practice: matches exact opponent/difficulty & absolute horizon!
+                    cand_saves = save_bank_by_rung[rlabel]
+                    s_ent = cand_saves[(mc // 3) % len(cand_saves)]
+                    load_save_id = str(s_ent["save_id"])
+                    load_save_sha = str(s_ent.get("sha256", ""))
+                    fork_turn = int(s_ent["fork_turn"])
+                    m_script = str(s_ent["map"])
+                    is_save_fork = True
+                    is_full_game = (((mc * 31 + 17) % 100) < int(round(100.0 * float(args.genuine_ending_prob))))
+                    abs_target = int(args.full_turns) if is_full_game else int(args.turns)
+                    ep_turns = max(20, abs_target - fork_turn)
+                elif late_pct > 0 and ((mc * 37) % 100) < late_pct:
                     late_eras = ("ERA_INDUSTRIAL", "ERA_MODERN", "ERA_ATOMIC")
                     late_era = late_eras[(mc // 3) % len(late_eras)]
                     is_full_game = True
                     ep_turns = 120
                 else:
-                    is_full_game = ((mc % 100) < int(round(100.0 * float(args.genuine_ending_prob))))
+                    is_full_game = (((mc * 31 + 17) % 100) < int(round(100.0 * float(args.genuine_ending_prob))))
                     ep_turns = int(args.full_turns) if is_full_game else int(args.turns)
                 specs.append(
                     {
@@ -990,6 +1054,10 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         "players": 6,
                         "turns": ep_turns,
                         "era": late_era,
+                        "load_save_id": load_save_id,
+                        "load_save_sha": load_save_sha,
+                        "is_save_fork": is_save_fork,
+                        "fork_turn": fork_turn,
                         "is_full_game": is_full_game,
                         "seed": seed,
                         "temp": spec_temp,
@@ -1097,6 +1165,8 @@ def run_production_learner(args: argparse.Namespace) -> int:
                     "opp_policy_id": str(meta.get("opp_policy_id", "")),
                     "map": meta.get("map", ""),
                     "era": meta.get("era", ""),
+                    "is_save_fork": bool(meta.get("is_save_fork", False)),
+                    "fork_turn": int(meta.get("fork_turn", 0)),
                     "fc_mask": int(meta.get("fc_mask", 1)),
                     "policy_ver": int(meta.get("policy_version", 0)),
                     "sim_s": float(meta.get("elapsed_s", 0.0)),
@@ -1245,6 +1315,20 @@ def run_production_learner(args: argparse.Namespace) -> int:
                 qs = urllib.parse.parse_qs(parsed.query)
                 n = max(1, min(64, int((qs.get("n") or ["16"])[0])))
                 self._send_json(200, {"specs": next_specs(n)})
+                return
+
+            if p.startswith("/save/"):
+                sid = p[len("/save/") :].strip("/")
+                sfp = save_bank_files.get(sid)
+                if sfp is not None and sfp.is_file():
+                    sdata = sfp.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/gzip")
+                    self.send_header("Content-Length", str(len(sdata)))
+                    self.end_headers()
+                    self.wfile.write(sdata)
+                    return
+                self._send_json(404, {"error": f"save not found {sid}"})
                 return
 
             if p.startswith("/policy/fc/"):
@@ -1618,6 +1702,8 @@ def main() -> int:
     ap.add_argument("--full-turns", type=int, default=360)
     ap.add_argument("--genuine-ending-prob", type=float, default=0.50)
     ap.add_argument("--late-era-prob", type=float, default=0.0)
+    ap.add_argument("--save-fork-dir", default="", help="Directory containing manifest.json + .Civ5Save.gz files for Saved-Position Practice")
+    ap.add_argument("--save-fork-prob", type=float, default=0.0, help="Fraction of matches per stratum started from curated midgame save-forks")
     ap.add_argument("--disable-auto-promote", action="store_true")
     ap.add_argument("--max-updates", type=int, default=0)
     ap.add_argument("--max-minutes", type=float, default=110.0)
