@@ -66,12 +66,16 @@ def extract_winner_seat_fct1(raw_fct1: Path, out_gz: Path) -> Dict[str, Any]:
         (ftype,) = _FT_ST.unpack_from(mv, pos)
         pos += 4
         if ftype == 1:  # WORLD
-            if pos + 20 > n_bytes:
+            if pos + 20 + 64 + 64 + 256 + 1024 > n_bytes:
                 break
-            _eid, _turn, seat, _mw, _mh, _wx, n_active, has_mp, _r = _WM_ST.unpack_from(mv, pos)
-            pos += 20 + 64 + 64 + 256 + 1024 + int(n_active) * int(d_w) * elem_bytes
+            _eid, _turn, seat, _mw, _mh, _wx, _n_active_meta, has_mp, _r = _WM_ST.unpack_from(mv, pos)
+            pos += 20
+            # Count exact nonzero mask bytes (matches fct1_stream_reader.py line 347)
+            mask_slice = mv[pos + 64 : pos + 128]
+            n_active = sum(1 for b in mask_slice if b != 0)
+            pos += 64 + 64 + 256 + 1024 + n_active * int(d_w) * elem_bytes
             if has_mp:
-                pos += 64 * 4 + 10 * 4
+                pos += (64 + 10) * elem_bytes
             if pos > n_bytes:
                 break
             frames.append((1, int(seat), f_start, pos))
@@ -80,7 +84,7 @@ def extract_winner_seat_fct1(raw_fct1: Path, out_gz: Path) -> Dict[str, Any]:
                 break
             _turn, seat, _sub, _it, _oc, nc, _eid, _aq, _ar, _cidx, _r, _lp, _ve = _DM_ST.unpack_from(mv, pos)
             k = int(nc)
-            pos += 32 + 16 * 4 + k + k + k * 4 + k * int(d_cand) * 4
+            pos += 32 + 16 * elem_bytes + k + k + k * 4 + k * int(d_cand) * elem_bytes
             if pos > n_bytes:
                 break
             frames.append((2, int(seat), f_start, pos))
