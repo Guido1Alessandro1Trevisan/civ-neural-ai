@@ -2628,8 +2628,24 @@ inline uint8_t InferCanonicalVerb(CivFC::Subsystem sub, const CivFC::Candidate& 
     case CivFC::SUB_TRADE_ROUTE:
         if (cand.sub_id < 0) return 35; // TR_RELOCATE
         return static_cast<uint8_t>(32 + (cand.sub_id % 3));
-    case CivFC::SUB_SETTLER_WORKER:
-        return static_cast<uint8_t>(36 + ((cand.id >= 0) ? (cand.id % 4) : 0));
+    case CivFC::SUB_SETTLER_WORKER: {
+        // Collision-free semantic verbs across Settlers & Workers:
+        //   36 = Found City / Start or Continue Worker Build
+        //   37 = Move to City Site / Move to Work or Remote City
+        //   38 = Retreat from Threat
+        //   39 = Wait / Idle (fixes WRK_WAIT=4 % 4 == 0 colliding with verb 36!)
+        const bool isWorkerTag = (cand.tag[0] == 'W' && cand.tag[1] == 'O' && cand.tag[2] == 'R');
+        if (isWorkerTag) {
+            if (cand.id == 0 || cand.id == 1) return 36u; // WRK_CONTINUE_BUILD / WRK_START_BUILD
+            if (cand.id == 2) return 37u;                 // WRK_MOVE_WORK
+            if (cand.id == 3) return 38u;                 // WRK_RETREAT
+            return 39u;                                   // WRK_WAIT
+        }
+        if (cand.id == 0) return 36u; // SET_FOUND
+        if (cand.id == 1) return 37u; // SET_MOVE_SITE
+        if (cand.id == 2) return 38u; // SET_RETREAT
+        return 39u;                   // SET_WAIT
+    }
     case CivFC::SUB_MILITARY_OP:
         return static_cast<uint8_t>(40 + ((cand.id >= 0) ? (cand.id % 4) : 0));
     case CivFC::SUB_UNIT_ORDER:

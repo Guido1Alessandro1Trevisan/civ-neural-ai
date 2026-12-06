@@ -70,6 +70,7 @@ struct TeacherConfig {
     std::string teacher_bin_path;   // CIV5_FC_TEACHER_BIN_PATH (optional FCT1 binary stream)
     std::string teacher_meta_path;  // CIV5_FC_TEACHER_META_PATH (optional P0 metadata JSON)
     int         max_k;              // Max candidates per decision (default 64)
+    bool        strict_match;       // CIV5_FC_TEACHER_STRICT_MATCH=1: drop !matchedInPool & unpinned truncation
 
     TeacherConfig()
         : teacher_mask(0ULL),
@@ -77,7 +78,8 @@ struct TeacherConfig {
           teacher_bc_path(),
           teacher_bin_path(),
           teacher_meta_path(),
-          max_k(TEACHER_K_MAX) {}
+          max_k(TEACHER_K_MAX),
+          strict_match(false) {}
 };
 
 namespace teacher_detail {
@@ -95,6 +97,7 @@ inline TeacherConfig LoadTeacherConfigFromEnv() {
 
     const uint64_t envK = detail::ParseUint64Env("CIV5_FC_TEACHER_MAX_K", static_cast<uint64_t>(TEACHER_K_MAX));
     cfg.max_k = static_cast<int>(std::max<uint64_t>(4ULL, std::min<uint64_t>(envK, 128ULL)));
+    cfg.strict_match = (detail::ParseUint64Env("CIV5_FC_TEACHER_STRICT_MATCH", 0ULL) != 0ULL);
     return cfg;
 }
 
@@ -124,21 +127,23 @@ inline const char* SafeStr(const char* s, const char* fallback) {
 
 inline void TruncateCandidatesPreservingChosen(std::vector<Candidate>& cands,
                                                int& chosenIdx,
-                                               int maxK) {
+                                               int maxK,
+                                               bool strictUnpinned = false) {
     if (maxK < 1) maxK = 1;
     const int n = static_cast<int>(cands.size());
     if (n <= maxK) {
         return;
     }
 
-    // Build index ordering by prior_score desc, keeping chosenIdx pinned at front if valid.
     std::vector<int> order(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) order[static_cast<size_t>(i)] = i;
 
     std::stable_sort(order.begin(), order.end(),
                      [&](int a, int b) {
-                         if (a == chosenIdx) return true;
-                         if (b == chosenIdx) return false;
+                         if (!strictUnpinned) {
+                             if (a == chosenIdx) return true;
+                             if (b == chosenIdx) return false;
+                         }
                          return cands[static_cast<size_t>(a)].prior_score >
                                 cands[static_cast<size_t>(b)].prior_score;
                      });
@@ -1170,19 +1175,160 @@ inline void FinalizeAndEmitSample(CvPlayer& kPlayer,
                                   std::vector<Candidate>& cands,
                                   int chosenIdx,
                                   bool matchedInPool) {
+    const TeacherConfig& cfg = GetTeacherConfig();
+    if (cfg.strict_match && !matchedInPool) {
+        TeacherMetadataTracker::Instance().RecordSampleStats(kPlayer.GetID(), ctx.sub, false);
+        return;
+    }
     if (cands.empty() || chosenIdx < 0 || chosenIdx >= static_cast<int>(cands.size())) {
         return;
     }
-    const int maxK = GetTeacherConfig().max_k;
-    TruncateCandidatesPreservingChosen(cands, chosenIdx, maxK);
+    const int maxK = cfg.max_k;
+    TruncateCandidatesPreservingChosen(cands, chosenIdx, maxK, cfg.strict_match);
     if (chosenIdx < 0 || chosenIdx >= static_cast<int>(cands.size())) {
+        if (cfg.strict_match) {
+            TeacherMetadataTracker::Instance().RecordSampleStats(kPlayer.GetID(), ctx.sub, false);
+        }
         return;
     }
 
     MaybeCaptureMilestoneSnapshots(kPlayer);
     TeacherMetadataTracker::Instance().RecordSampleStats(kPlayer.GetID(), ctx.sub, matchedInPool);
     TeacherFrameSink::Instance().EmitFrame(
-        ctx, cands, chosenIdx, GetTeacherConfig().teacher_tag.c_str());
+        ctx, cands, chosenIdx, cfg.teacher_tag.c_str());
+}
+
+// v15 Policy effect summary helpers (exact match to empire_detail::SummarizePolicyEffects/BranchEffects)
+struct TeacherPolicyEffectSummary {
+    float sci, growth, prod_gold, hap, cs_diplo, mil_faith_cult, freebies;
+    TeacherPolicyEffectSummary()
+        : sci(0.0f), growth(0.0f), prod_gold(0.0f), hap(0.0f),
+          cs_diplo(0.0f), mil_faith_cult(0.0f), freebies(0.0f) {}
+};
+
+inline TeacherPolicyEffectSummary SummarizePolicyEffectsTeacher(const CvPolicyEntry* pkPol) {
+    TeacherPolicyEffectSummary s;
+    if (pkPol == NULL) return s;
+
+    const int specSci   = std::max(0, pkPol->GetSpecialistExtraYield(YIELD_SCIENCE));
+    const int freeTechs = std::max(0, pkPol->GetNumFreeTechs());
+    const int freePols  = std::max(0, pkPol->GetNumFreePolicies());
+    const int freeGPs   = std::max(0, pkPol->GetNumFreeGreatPeople());
+    const int gsRate    = std::max(0, pkPol->GetGreatScientistRateModifier());
+    const int gpRate    = std::max(0, pkPol->GetGreatPeopleRateModifier());
+    const int hapToSci  = std::max(0, pkPol->GetHappinessToScience());
+
+    s.sci = static_cast<float>(
+        pkPol->GetYieldModifier(YIELD_SCIENCE) +
+        pkPol->GetCityYieldChange(YIELD_SCIENCE) +
+        pkPol->GetCapitalYieldChange(YIELD_SCIENCE) +
+        8 * specSci + 15 * freeTechs + hapToSci) +
+        0.35f * static_cast<float>(gsRate) +
+        0.20f * static_cast<float>(gpRate) +
+        8.0f * static_cast<float>(freeGPs);
+
+    int freeSettlers = 0, freeWorkers = 0, freeOtherUnits = 0;
+    const int nUC = GC.getNumUnitClassInfos();
+    for (int uc = 0; uc < nUC; ++uc) {
+        const int cnt = pkPol->GetNumFreeUnitsByClass(uc);
+        if (cnt <= 0) continue;
+        const CvUnitClassInfo* pkUC = GC.getUnitClassInfo(static_cast<UnitClassTypes>(uc));
+        const UnitTypes eDefU = (pkUC != NULL) ? static_cast<UnitTypes>(pkUC->getDefaultUnitIndex()) : NO_UNIT;
+        const CvUnitEntry* pkU = (eDefU != NO_UNIT) ? GC.getUnitInfo(eDefU) : NULL;
+        if (pkU != NULL && pkU->IsFound()) freeSettlers += cnt;
+        else if (pkU != NULL && pkU->GetWorkRate() > 0) freeWorkers += cnt;
+        else freeOtherUnits += cnt;
+    }
+    const int freeFoodBldgs = std::max(0, pkPol->GetNumCitiesFreeFoodBuilding());
+    const int freeCultBldgs = std::max(0, pkPol->GetNumCitiesFreeCultureBuilding());
+
+    s.growth = static_cast<float>(
+        pkPol->GetYieldModifier(YIELD_FOOD) +
+        pkPol->GetCityYieldChange(YIELD_FOOD) +
+        pkPol->GetCapitalYieldChange(YIELD_FOOD) +
+        12 * freeSettlers + 6 * freeWorkers + 3 * freeFoodBldgs) +
+        0.40f * static_cast<float>(std::max(0, pkPol->GetCapitalGrowthMod())) +
+        0.35f * static_cast<float>(std::max(0, pkPol->GetSettlerProductionModifier()));
+
+    const int coastProd = std::max(0, pkPol->GetCoastalCityYieldChange(YIELD_PRODUCTION));
+    const int coastGold = std::max(0, pkPol->GetCoastalCityYieldChange(YIELD_GOLD));
+    s.prod_gold = static_cast<float>(
+        pkPol->GetYieldModifier(YIELD_PRODUCTION) +
+        pkPol->GetCityYieldChange(YIELD_PRODUCTION) +
+        pkPol->GetCapitalYieldChange(YIELD_PRODUCTION) +
+        3 * coastProd + 2 * coastGold) +
+        0.25f * static_cast<float>(std::max(0, pkPol->GetWorkerSpeedModifier())) +
+        0.50f * static_cast<float>(pkPol->GetYieldModifier(YIELD_GOLD) + pkPol->GetCityYieldChange(YIELD_GOLD));
+
+    s.hap = static_cast<float>(
+        pkPol->GetExtraHappiness() +
+        2 * pkPol->GetExtraHappinessPerCity() +
+        pkPol->GetExtraHappinessPerLuxury() +
+        pkPol->GetHappinessPerGarrisonedUnit() +
+        pkPol->GetHappinessPerTradeRoute()) -
+        0.25f * static_cast<float>(pkPol->GetUnhappinessMod()) +
+        (pkPol->GetHappinessPerXPopulation() > 0 ? 12.0f / static_cast<float>(pkPol->GetHappinessPerXPopulation()) : 0.0f) +
+        (pkPol->GetHappinessPerXPopulationGlobal() > 0 ? 12.0f / static_cast<float>(pkPol->GetHappinessPerXPopulationGlobal()) : 0.0f);
+
+    s.cs_diplo = 0.20f * static_cast<float>(std::max(0, pkPol->GetMinorFriendshipMinimum())) -
+                 0.20f * static_cast<float>(pkPol->GetMinorFriendshipDecayMod()) +
+                 0.15f * static_cast<float>(std::max(0, pkPol->GetMinorGoldFriendshipMod())) +
+                 0.15f * static_cast<float>(std::max(0, pkPol->GetMinorQuestFriendshipMod()));
+
+    s.mil_faith_cult = 0.25f * static_cast<float>(std::max(0, pkPol->GetMilitaryProductionModifier())) +
+                       0.20f * static_cast<float>(std::max(0, pkPol->GetBarbarianCombatBonus())) -
+                       0.20f * static_cast<float>(std::min(0, pkPol->GetFaithCostModifier())) +
+                       2.5f * static_cast<float>(std::max(0, pkPol->GetCulturePerCity()) + freeCultBldgs) +
+                       static_cast<float>(std::max(0, pkPol->GetCityYieldChange(YIELD_CULTURE) + pkPol->GetCapitalYieldChange(YIELD_CULTURE)));
+
+    s.freebies = static_cast<float>(freeTechs + freePols + freeGPs + freeSettlers + freeWorkers + freeOtherUnits) +
+                 0.5f * static_cast<float>(freeFoodBldgs + freeCultBldgs);
+    return s;
+}
+
+inline TeacherPolicyEffectSummary SummarizePolicyBranchEffectsTeacher(PolicyBranchTypes eBranch) {
+    TeacherPolicyEffectSummary tot;
+    const CvPolicyBranchEntry* pkBranch = GC.getPolicyBranchInfo(eBranch);
+    if (pkBranch == NULL) return tot;
+
+    const int nPolicies = GC.getNumPolicyInfos();
+    const int iOpen = pkBranch->GetFreePolicy();
+    const int iFin  = pkBranch->GetFreeFinishingPolicy();
+    int count = 0;
+    auto addPol = [&](int pid, float w) {
+        if (pid < 0 || pid >= nPolicies) return;
+        const TeacherPolicyEffectSummary s = SummarizePolicyEffectsTeacher(GC.getPolicyInfo(static_cast<PolicyTypes>(pid)));
+        tot.sci            += w * s.sci;
+        tot.growth         += w * s.growth;
+        tot.prod_gold      += w * s.prod_gold;
+        tot.hap            += w * s.hap;
+        tot.cs_diplo       += w * s.cs_diplo;
+        tot.mil_faith_cult += w * s.mil_faith_cult;
+        tot.freebies       += w * s.freebies;
+    };
+    addPol(iOpen, 1.5f);
+    addPol(iFin,  1.2f);
+    for (int p = 0; p < nPolicies; ++p) {
+        if (p == iOpen || p == iFin) continue;
+        const CvPolicyEntry* pkP = GC.getPolicyInfo(static_cast<PolicyTypes>(p));
+        if (pkP == NULL || pkP->GetPolicyBranchType() != static_cast<int>(eBranch)) continue;
+        ++count;
+    }
+    const float memberW = (count > 0) ? (5.0f / static_cast<float>(count)) : 1.0f;
+    for (int p = 0; p < nPolicies; ++p) {
+        if (p == iOpen || p == iFin) continue;
+        const CvPolicyEntry* pkP = GC.getPolicyInfo(static_cast<PolicyTypes>(p));
+        if (pkP == NULL || pkP->GetPolicyBranchType() != static_cast<int>(eBranch)) continue;
+        addPol(p, memberW);
+    }
+    return tot;
+}
+
+inline bool IsSpaceshipOrApolloProjectTeacher(const CvProjectEntry* pkP) {
+    if (pkP == NULL) return false;
+    if (pkP->IsSpaceship()) return true;
+    const char* sType = pkP->GetType();
+    return (sType != NULL && std::strstr(sType, "APOLLO") != NULL);
 }
 
 // Exact Wave 9A Solvency-Gated VTS (zero Wonder points, zero Culture distraction).
@@ -1496,7 +1642,7 @@ inline void RecordTeacherPushOrder(CvCity& kCity, OrderTypes eOrder, int iData1,
         c.feat[2]  = teacher_detail::ClampF(urgency, 0.0f, 3.0f);
         c.feat[3]  = nearSupplyCap ? -0.5f : 0.4f;
         c.feat[4]  = teacher_detail::ClampF(synergy, 0.0f, 2.0f);
-        c.feat[5]  = 0.25f * costLog;
+        c.feat[5]  = (pkU != NULL && !pkU->IsNoMaintenance()) ? (nearSupplyCap ? 1.5f : 0.6f) : 0.0f; // Factual unit maintenance / supply cost
         c.feat[6]  = costLog;
         c.feat[7]  = turnsNorm;
         c.feat[8]  = isSettler ? 1.0f : (isWorker ? 0.5f : 0.0f);
@@ -1522,32 +1668,79 @@ inline void RecordTeacherPushOrder(CvCity& kCity, OrderTypes eOrder, int iData1,
         const bool isWorldWonder    = (pkB != NULL && pkB->GetBuildingClassInfo().getMaxGlobalInstances() == 1);
         const bool isNationalWonder = (pkB != NULL && !isWorldWonder && pkB->GetBuildingClassInfo().getMaxPlayerInstances() == 1);
         const bool isCourthouse     = (pkB != NULL && pkB->IsNoOccupiedUnhappiness());
-        const bool isSciBldg  = (pkB != NULL && (pkB->GetYieldChange(YIELD_SCIENCE) > 0 || pkB->GetYieldModifier(YIELD_SCIENCE) > 0 || pkB->GetYieldChangePerPop(YIELD_SCIENCE) > 0));
-        const bool isProdBldg = (pkB != NULL && (pkB->GetYieldChange(YIELD_PRODUCTION) > 0 || pkB->GetYieldModifier(YIELD_PRODUCTION) > 0));
-        const bool isFoodBldg = (pkB != NULL && (pkB->GetYieldChange(YIELD_FOOD) > 0 || pkB->GetYieldModifier(YIELD_FOOD) > 0));
-        const bool isGoldBldg = (pkB != NULL && (pkB->GetYieldChange(YIELD_GOLD) > 0 || pkB->GetYieldModifier(YIELD_GOLD) > 0));
-        const bool isCultBldg = (pkB != NULL && (pkB->GetYieldChange(YIELD_CULTURE) > 0 || pkB->GetYieldModifier(YIELD_CULTURE) > 0));
+
+        const int freeTechs   = (pkB != NULL) ? std::max(0, pkB->GetFreeTechs()) : 0;
+        const int freePols    = (pkB != NULL) ? std::max(0, pkB->GetFreePolicies()) : 0;
+        const int freeGPs     = (pkB != NULL) ? std::max(0, pkB->GetFreeGreatPeople()) : 0;
+        const int spaceMod    = (pkB != NULL) ? (std::max(0, pkB->GetSpaceProductionModifier()) + std::max(0, pkB->GetGlobalSpaceProductionModifier())) : 0;
+        const int extraTR     = (pkB != NULL) ? std::max(0, pkB->GetNumTradeRouteBonus()) : 0;
+        const int gpRateMod   = (pkB != NULL) ? std::max(0, pkB->GetGreatPeopleRateModifier()) : 0;
+        const int leagueVotes = (pkB != NULL) ? std::max(0, pkB->GetExtraLeagueVotes()) : 0;
+        const bool grantsBldg = (pkB != NULL && pkB->GetFreeBuildingClass() != NO_BUILDINGCLASS);
+        const int tourismMod  = (pkB != NULL) ? (std::max(0, pkB->GetLandmarksTourismPercent()) + std::max(0, pkB->GetGreatWorksTourismModifier())) : 0;
+        const int unitXpBonus = (pkB != NULL) ? (std::max(0, pkB->GetDomainFreeExperience(DOMAIN_LAND)) + std::max(0, pkB->GetDomainFreeExperienceGlobal(DOMAIN_LAND))) : 0;
+        const int riverProd   = (pkB != NULL) ? std::max(0, pkB->GetRiverPlotYieldChange(YIELD_PRODUCTION)) : 0;
+        const bool ideoTrigger = (pkB != NULL && pkB->GetXBuiltTriggersIdeologyChoice() > 0);
+
+        const bool isSciMult  = (pkB != NULL && (pkB->GetYieldModifier(YIELD_SCIENCE) > 0 || pkB->GetYieldChangePerPop(YIELD_SCIENCE) > 0 || freeTechs > 0 || spaceMod > 0));
+        const bool isSciBldg  = (pkB != NULL && (pkB->GetYieldChange(YIELD_SCIENCE) > 0 || isSciMult));
+        const bool isProdBldg = (pkB != NULL && (pkB->GetYieldChange(YIELD_PRODUCTION) > 0 || pkB->GetYieldModifier(YIELD_PRODUCTION) > 0 || riverProd > 0 || spaceMod > 0));
+        const bool isFoodBldg = (pkB != NULL && (pkB->GetYieldChange(YIELD_FOOD) > 0 || pkB->GetYieldModifier(YIELD_FOOD) > 0 || pkB->GetFoodKept() > 0));
+        const bool isGoldBldg = (pkB != NULL && (pkB->GetYieldChange(YIELD_GOLD) > 0 || pkB->GetYieldModifier(YIELD_GOLD) > 0 || extraTR > 0));
+        const bool isCultBldg = (pkB != NULL && (pkB->GetYieldChange(YIELD_CULTURE) > 0 || pkB->GetYieldModifier(YIELD_CULTURE) > 0 || freePols > 0 || tourismMod > 0));
         const bool isFaithBldg = (pkB != NULL && (pkB->GetYieldChange(YIELD_FAITH) > 0 || pkB->GetYieldModifier(YIELD_FAITH) > 0));
         const bool isHapBldg  = (pkB != NULL && (pkB->GetHappiness() > 0 || pkB->GetUnmoddedHappiness() > 0 || pkB->GetHappinessPerCity() > 0));
         const bool isDefBldg  = (pkB != NULL && (pkB->GetDefenseModifier() > 0 || pkB->GetExtraCityHitPoints() > 0));
 
         float val = 0.45f, urgency = 0.0f, synergy = 0.0f;
         if (isCourthouse && needsCourthouse) { val = 2.0f; urgency = 1.6f; }
-        if (isSciBldg)  { val += 0.95f; synergy += 0.70f; }
-        if (isProdBldg) { val += 0.85f; synergy += 0.60f; }
-        if (isFoodBldg) { val += 0.75f; synergy += 0.60f; }
-        if (isCultBldg) { val += 0.55f; synergy += 0.30f; }
-        if (isFaithBldg && turn < 120) { val += 0.45f; synergy += 0.25f; }
-        if (isGoldBldg) { val += (summary.net_gpt < 5 ? 0.80f : 0.35f); }
-        if (isHapBldg)  {
-            val += (summary.is_unhappy ? 1.25f : (summary.excess_happiness < 4 ? 0.65f : 0.25f));
-            if (summary.is_unhappy) urgency += 1.25f;
+        if (isSciBldg)  {
+            val += isSciMult ? 1.45f : 1.05f;
+            synergy += isSciMult ? 1.15f : 0.75f;
+            if (isSciMult && !underThreat) urgency += 0.45f;
         }
-        if (isDefBldg && underThreat) { val += 0.85f; urgency += 1.00f; }
-        if (isNationalWonder) { val += 0.65f; synergy += 0.50f; }
+        if (isProdBldg) { val += 1.10f; synergy += 0.85f; }
+        if (isFoodBldg) { val += ((pkB != NULL && pkB->GetFoodKept() > 0) ? 1.15f : 1.00f); synergy += 0.85f; }
+        if (isCultBldg) { val += (estTurns <= 10 && cityPop <= 8) ? 0.85f : 0.55f; synergy += 0.40f; }
+        if (isFaithBldg && turn < 100) { val += 0.55f; synergy += 0.30f; }
+        if (isGoldBldg) {
+            const bool isBankrupt = (summary.net_gpt <= -3 && summary.treasury_gold < 90);
+            if (isBankrupt) { val += 1.35f; urgency += 1.15f; }
+            else if (summary.net_gpt < 0) { val += 0.85f; urgency += 0.35f; }
+            else if (summary.net_gpt < 5) { val += 0.65f; }
+            else { val += 0.35f; }
+        }
+        if (isHapBldg)  {
+            val += (summary.is_unhappy ? 1.35f : (summary.excess_happiness < 4 ? 0.65f : 0.20f));
+            if (summary.is_unhappy) urgency += 1.30f;
+        }
+        if (isDefBldg) {
+            if (underThreat) { val += 1.35f; urgency += 1.45f; }
+            else if (summary.num_major_wars > 0 || (turn >= 55 && estTurns <= 8)) { val += 0.45f; }
+        }
+        if (freeTechs > 0)   { val += 1.10f * static_cast<float>(freeTechs); synergy += 1.00f; if (!underThreat) urgency += 0.60f; }
+        if (freePols > 0)    { val += 0.80f * static_cast<float>(freePols);  synergy += 0.65f; }
+        if (freeGPs > 0)     { val += 0.85f * static_cast<float>(freeGPs);   synergy += 0.75f; }
+        if (spaceMod > 0)    { val += 1.40f; synergy += 1.25f; urgency += 0.90f; }
+        if (extraTR > 0)     { val += 0.70f * static_cast<float>(extraTR);   synergy += 0.60f; }
+        if (gpRateMod > 0)   { val += 0.45f; synergy += 0.55f; }
+        if (leagueVotes > 0) { val += 0.80f; synergy += 0.70f; }
+        if (grantsBldg)      { val += 0.45f; synergy += 0.40f; }
+        if (tourismMod > 0)  { val += 0.50f; synergy += 0.45f; }
+        if (unitXpBonus > 0) { val += (summary.num_major_wars > 0 ? 0.60f : 0.25f); synergy += 0.30f; }
+        if (ideoTrigger && kPlayer.GetPlayerPolicies() != NULL &&
+            kPlayer.GetPlayerPolicies()->GetLateGamePolicyTree() == NO_POLICY_BRANCH_TYPE) {
+            val += 0.75f; synergy += 0.80f; if (!underThreat) urgency += 0.50f;
+        }
+        if (isNationalWonder) {
+            val += isSciBldg ? 1.05f : 0.65f;
+            synergy += 0.65f;
+            if (isSciBldg && !underThreat) urgency += 0.50f;
+        }
         if (isWorldWonder) {
-            if (estTurns <= 22 && !underThreat && isCapital) val += 0.55f;
-            else val -= 0.45f;
+            if (spaceMod > 0 && !underThreat) val += 0.70f;
+            else if (estTurns <= 16 && !underThreat && isCapital && summary.num_cities >= 3) val += 0.40f;
+            else val -= 0.70f;
         }
 
         Candidate c = MakeCandidate(b, static_cast<int>(ORDER_CONSTRUCT), kCity.getX(), kCity.getY(),
@@ -1555,15 +1748,15 @@ inline void RecordTeacherPushOrder(CvCity& kCity, OrderTypes eOrder, int iData1,
         c.feat[0]  = teacher_detail::ClampF(val, -1.0f, 4.0f);
         c.feat[1]  = turnsNorm;
         c.feat[2]  = teacher_detail::ClampF(urgency, 0.0f, 3.0f);
-        c.feat[3]  = isDefBldg ? 0.7f : 0.3f;
+        c.feat[3]  = isDefBldg ? 0.7f : (unitXpBonus > 0 ? 0.55f : 0.3f);
         c.feat[4]  = teacher_detail::ClampF(synergy, 0.0f, 2.5f);
-        c.feat[5]  = (isWorldWonder ? 0.50f : 0.20f) * costLog;
+        c.feat[5]  = (pkB != NULL) ? teacher_detail::ClampF(static_cast<float>(std::max(0, pkB->GetGoldMaintenance())) / 5.0f, 0.0f, 2.0f) : 0.0f; // Factual building GPT maintenance
         c.feat[6]  = costLog;
         c.feat[7]  = turnsNorm;
-        c.feat[8]  = isSciBldg ? 1.0f : 0.0f;
-        c.feat[9]  = isProdBldg ? 1.0f : 0.0f;
-        c.feat[10] = isFoodBldg ? 1.0f : 0.0f;
-        c.feat[11] = isHapBldg ? 1.0f : 0.0f;
+        c.feat[8]  = isSciBldg ? 1.0f : (freeGPs > 0 || gpRateMod > 0 ? 0.5f : 0.0f);
+        c.feat[9]  = isProdBldg ? 1.0f : (ideoTrigger ? 0.75f : 0.0f);
+        c.feat[10] = isFoodBldg ? 1.0f : (extraTR > 0 ? 0.6f : 0.0f);
+        c.feat[11] = isHapBldg ? 1.0f : (leagueVotes > 0 || tourismMod > 0 ? 0.5f : 0.0f);
         c.feat[12] = isWorldWonder ? 1.0f : (isNationalWonder ? 0.5f : 0.0f);
         c.feat[13] = teacher_detail::Log1pNorm(static_cast<float>(cityPop), 3.5f);
         c.feat[14] = teacher_detail::Log1pNorm(cityProd, 4.5f);
@@ -1579,9 +1772,9 @@ inline void RecordTeacherPushOrder(CvCity& kCity, OrderTypes eOrder, int iData1,
         const int estTurns    = std::max(1, kCity.getProductionTurnsLeft(eProj, 0));
         const float costLog   = teacher_detail::Log1pNorm(static_cast<float>(prodNeeded), 7.0f);
         const float turnsNorm = teacher_detail::ClampF(static_cast<float>(estTurns) / 25.0f, 0.0f, 3.0f);
-        const bool isSpaceship = (pkP != NULL && pkP->IsSpaceship());
-        const float val = isSpaceship ? 2.50f : 1.00f;
-        const float urgency = isSpaceship ? 2.00f : 0.30f;
+        const bool isSpaceship = teacher_detail::IsSpaceshipOrApolloProjectTeacher(pkP);
+        const float val = isSpaceship ? 3.00f : 1.00f;
+        const float urgency = isSpaceship ? 2.50f : 0.30f;
 
         Candidate c = MakeCandidate(j, static_cast<int>(ORDER_CREATE), kCity.getX(), kCity.getY(),
                                     pkP != NULL ? teacher_detail::SafeStr(pkP->GetType(), "PROJECT") : "PROJECT");
@@ -1589,15 +1782,16 @@ inline void RecordTeacherPushOrder(CvCity& kCity, OrderTypes eOrder, int iData1,
         c.feat[1]  = turnsNorm;
         c.feat[2]  = urgency;
         c.feat[3]  = 0.3f;
-        c.feat[4]  = isSpaceship ? 1.5f : 0.5f;
-        c.feat[5]  = 0.25f * costLog;
+        c.feat[4]  = isSpaceship ? 2.0f : 0.5f;
+        c.feat[5]  = 0.0f; // Projects have 0 GPT maintenance
         c.feat[6]  = costLog;
         c.feat[7]  = turnsNorm;
         c.feat[12] = isSpaceship ? 1.0f : 0.5f;
         c.feat[13] = teacher_detail::Log1pNorm(static_cast<float>(cityPop), 3.5f);
         c.feat[14] = teacher_detail::Log1pNorm(cityProd, 4.5f);
         c.feat[15] = threatFlag;
-        c.prior_score = 0.45f * val + 0.35f * urgency - 0.10f * turnsNorm;
+        c.prior_score = isSpaceship ? (2.20f - 0.05f * turnsNorm)
+                                    : (0.45f * val + 0.35f * urgency - 0.10f * turnsNorm);
         return c;
     };
 
@@ -1606,16 +1800,21 @@ inline void RecordTeacherPushOrder(CvCity& kCity, OrderTypes eOrder, int iData1,
         const CvProcessInfo* pkM = GC.getProcessInfo(eProc);
         const bool isSciProc  = (pkM != NULL && pkM->getProductionToYieldModifier(YIELD_SCIENCE) > 0);
         const bool isGoldProc = (pkM != NULL && pkM->getProductionToYieldModifier(YIELD_GOLD) > 0);
-        const float val = isSciProc ? 0.35f : (isGoldProc && summary.net_gpt < 0 ? 0.50f : 0.20f);
+        const bool isWCProj   = (!isSciProc && !isGoldProc);
+        const bool isSevereBankrupt = (summary.net_gpt <= -6 && summary.treasury_gold < 40 && !underThreat);
+        const float val = isWCProj ? (underThreat ? 0.45f : 1.40f)
+                                   : (isSciProc ? 0.25f : (isGoldProc && isSevereBankrupt ? 0.75f : 0.10f));
 
         Candidate c = MakeCandidate(m, static_cast<int>(ORDER_MAINTAIN), kCity.getX(), kCity.getY(),
                                     pkM != NULL ? teacher_detail::SafeStr(pkM->GetType(), "PROCESS") : "PROCESS");
         c.feat[0]  = val;
         c.feat[1]  = 0.1f;
-        c.feat[2]  = (isGoldProc && summary.net_gpt < -5) ? 0.6f : 0.0f;
-        c.feat[3]  = 0.2f;
-        c.feat[4]  = isSciProc ? 0.4f : 0.1f;
+        c.feat[2]  = isWCProj ? (underThreat ? 0.10f : 0.85f)
+                              : ((isGoldProc && isSevereBankrupt) ? 0.55f : 0.0f);
+        c.feat[3]  = isWCProj ? 0.75f : 0.2f;
+        c.feat[4]  = isWCProj ? 1.15f : (isSciProc ? 0.3f : 0.05f);
         c.feat[8]  = isSciProc ? 1.0f : 0.0f;
+        c.feat[12] = isWCProj ? 1.0f : 0.0f;
         c.feat[13] = teacher_detail::Log1pNorm(static_cast<float>(cityPop), 3.5f);
         c.feat[14] = teacher_detail::Log1pNorm(cityProd, 4.5f);
         c.feat[15] = threatFlag;
@@ -1710,6 +1909,17 @@ inline void RecordTeacherPolicyOrBranch(CvPlayer& kPlayer,
         c.feat[7] = (pkBranch != NULL)
                         ? teacher_detail::ClampF(static_cast<float>(pkBranch->GetEraPrereq()) / 7.0f, 0.0f, 1.5f)
                         : 0.0f;
+        {
+            const teacher_detail::TeacherPolicyEffectSummary bs = teacher_detail::SummarizePolicyBranchEffectsTeacher(eBranch);
+            c.feat[8]  = teacher_detail::ClampF(static_cast<float>(b + 1) / 12.0f, 0.0f, 1.5f);
+            c.feat[9]  = teacher_detail::ClampF(bs.sci / 30.0f, 0.0f, 2.0f);
+            c.feat[10] = teacher_detail::ClampF(bs.prod_gold / 30.0f, 0.0f, 2.0f);
+            c.feat[11] = teacher_detail::ClampF(bs.growth / 30.0f, 0.0f, 2.0f);
+            c.feat[12] = teacher_detail::ClampF(bs.hap / 15.0f, 0.0f, 2.0f);
+            c.feat[13] = teacher_detail::ClampF(bs.cs_diplo / 15.0f, 0.0f, 2.0f);
+            c.feat[14] = teacher_detail::ClampF(bs.mil_faith_cult / 25.0f, 0.0f, 2.0f);
+            c.feat[15] = teacher_detail::ClampF(bs.freebies / 4.0f, 0.0f, 2.0f);
+        }
         c.prior_score = openVal;
         return c;
     };
@@ -1755,9 +1965,23 @@ inline void RecordTeacherPolicyOrBranch(CvPlayer& kPlayer,
         c.feat[7]  = isTenet ? 1.0f : 0.0f;
         c.feat[8]  = teacher_detail::ClampF(static_cast<float>(level) / 3.0f, 0.0f, 1.5f);
         c.feat[9]  = teacher_detail::ClampF(static_cast<float>(ownedInBranch) / 5.0f, 0.0f, 1.5f);
-        c.feat[10] = teacher_detail::ClampF(sciMod / 15.0f, 0.0f, 2.0f);
-        c.feat[11] = teacher_detail::ClampF(prodMod / 15.0f, 0.0f, 2.0f);
-        c.feat[12] = teacher_detail::ClampF(foodMod / 15.0f, 0.0f, 2.0f);
+        {
+            teacher_detail::TeacherPolicyEffectSummary ps = teacher_detail::SummarizePolicyEffectsTeacher(pkPol);
+            if (!isTenet && pkBranch != NULL && ownedInBranch >= 4 && pkBranch->GetFreeFinishingPolicy() >= 0) {
+                const teacher_detail::TeacherPolicyEffectSummary fs =
+                    teacher_detail::SummarizePolicyEffectsTeacher(GC.getPolicyInfo(static_cast<PolicyTypes>(pkBranch->GetFreeFinishingPolicy())));
+                ps.sci += fs.sci; ps.growth += fs.growth; ps.prod_gold += fs.prod_gold;
+                ps.hap += fs.hap; ps.cs_diplo += fs.cs_diplo; ps.mil_faith_cult += fs.mil_faith_cult; ps.freebies += fs.freebies;
+            }
+            c.feat[10] = teacher_detail::ClampF(ps.sci / 15.0f, 0.0f, 2.0f);
+            c.feat[11] = teacher_detail::ClampF(ps.prod_gold / 15.0f, 0.0f, 2.0f);
+            c.feat[12] = teacher_detail::ClampF(ps.growth / 15.0f, 0.0f, 2.0f);
+            c.feat[13] = teacher_detail::ClampF(ps.hap / 8.0f, 0.0f, 2.0f);
+            c.feat[14] = teacher_detail::ClampF((ps.cs_diplo / 8.0f) + 0.5f * ps.freebies + (ps.mil_faith_cult / 20.0f), 0.0f, 2.0f);
+            c.feat[15] = (eBranch != NO_POLICY_BRANCH_TYPE)
+                             ? teacher_detail::ClampF(static_cast<float>(static_cast<int>(eBranch) + 1) / 12.0f, 0.0f, 1.5f)
+                             : 0.0f;
+        }
         c.prior_score = val;
         return c;
     };
@@ -2255,7 +2479,7 @@ inline void RecordTeacherPushMission(CvUnit& kUnit,
         cands.reserve(24);
         int chosenIdx = -1;
 
-        if (pCurPlot->getOwner() == ePlayer && !pCurPlot->isCity()) {
+        if ((pCurPlot->getOwner() == ePlayer || !pCurPlot->isOwned()) && !pCurPlot->isCity()) {
             for (int b = 0; b < numBuilds; ++b) {
                 const BuildTypes eBuild = static_cast<BuildTypes>(b);
                 if (!kUnit.canBuild(pCurPlot, eBuild, false, true)) continue;
@@ -2275,14 +2499,15 @@ inline void RecordTeacherPushMission(CvUnit& kUnit,
             }
         }
 
-        const int workRadius = bSeaWorker ? 8 : 5;
+        const int workRadius = bSeaWorker ? 10 : 6;
         struct WorkCand { CvPlot* plot; BuildTypes build; float raw; float net; int dist; };
         std::vector<WorkCand> targets;
         targets.reserve(32);
         for (int dx = -workRadius; dx <= workRadius; ++dx) {
             for (int dy = -workRadius; dy <= workRadius; ++dy) {
                 CvPlot* pLoop = plotXYWithRangeCheck(curX, curY, dx, dy, workRadius);
-                if (pLoop == NULL || pLoop == pCurPlot || pLoop->getOwner() != ePlayer) continue;
+                if (pLoop == NULL || pLoop == pCurPlot || !pLoop->isRevealed(eTeam)) continue;
+                if (pLoop->getOwner() != ePlayer && pLoop->isOwned()) continue;
                 if (pLoop->isCity() || pLoop->isImpassable(eTeam)) continue;
                 if (bSeaWorker != pLoop->isWater()) continue;
 
@@ -2306,7 +2531,7 @@ inline void RecordTeacherPushMission(CvUnit& kUnit,
         std::sort(targets.begin(), targets.end(),
                   [](const WorkCand& a, const WorkCand& b) { return a.net > b.net; });
 
-        for (size_t i = 0; i < targets.size() && i < 8; ++i) {
+        for (size_t i = 0; i < targets.size() && i < 4; ++i) {
             const int tx = targets[i].plot->getX();
             const int ty = targets[i].plot->getY();
             Candidate cMove = MakeCandidate(WRK_MOVE_WORK, static_cast<int>(targets[i].build), tx, ty,
@@ -2323,6 +2548,77 @@ inline void RecordTeacherPushMission(CvUnit& kUnit,
                 chosenIdx = static_cast<int>(cands.size());
             }
             cands.push_back(cMove);
+        }
+
+        // Mirror v15 WORKER_MOVE_REMOTE_CITY candidates (up to 2 under-improved remote cities)
+        if (!bSeaWorker && kPlayer.getNumCities() >= 2) {
+            struct RemoteCityT { const CvCity* city; const CvPlot* plot; BuildTypes build; float raw; float urgency; float unimpFrac; int dist; };
+            std::vector<RemoteCityT> remList;
+            remList.reserve(8);
+            int cIter = 0;
+            for (const CvCity* pCity = kPlayer.firstCity(&cIter); pCity != NULL; pCity = kPlayer.nextCity(&cIter)) {
+                const int d = plotDistance(curX, curY, pCity->getX(), pCity->getY());
+                if (d <= 3) continue;
+                int totalWorkable = 0, unimpCnt = 0, unimpWorked = 0;
+                const CvPlot* pBestP = NULL;
+                BuildTypes bestB = NO_BUILD;
+                float bestS = 0.0f;
+                for (int dx = -2; dx <= 2; ++dx) {
+                    for (int dy = -2; dy <= 2; ++dy) {
+                        CvPlot* pLoop = plotXYWithRangeCheck(pCity->getX(), pCity->getY(), dx, dy, 2);
+                        if (pLoop == NULL || !pLoop->isRevealed(eTeam) || pLoop->getOwner() != ePlayer ||
+                            pLoop->isCity() || pLoop->isWater() || pLoop->isImpassable(eTeam)) continue;
+                        ++totalWorkable;
+                        if (pLoop->getImprovementType() != NO_IMPROVEMENT && !pLoop->IsImprovementPillaged()) continue;
+                        BuildTypes lb = NO_BUILD;
+                        float ls = 0.0f;
+                        for (int b = 0; b < numBuilds; ++b) {
+                            const BuildTypes eB = static_cast<BuildTypes>(b);
+                            if (!kUnit.canBuild(pLoop, eB, false, true)) continue;
+                            const float s = teacher_detail::ScoreWorkerBuildReadOnly(kPlayer, pLoop, eB, summary.is_unhappy);
+                            if (s > ls) { ls = s; lb = eB; }
+                        }
+                        if (lb != NO_BUILD && ls > 0.5f) {
+                            ++unimpCnt;
+                            if (pLoop->isBeingWorked()) ++unimpWorked;
+                            if (ls > bestS) { bestS = ls; bestB = lb; pBestP = pLoop; }
+                        }
+                    }
+                }
+                if (pBestP == NULL || unimpCnt <= 0) continue;
+                const float unimpFrac = static_cast<float>(unimpCnt) / static_cast<float>(std::max(1, totalWorkable));
+                RemoteCityT rt;
+                rt.city = pCity; rt.plot = pBestP; rt.build = bestB; rt.raw = bestS;
+                rt.unimpFrac = unimpFrac; rt.dist = d;
+                rt.urgency = bestS + 2.0f * static_cast<float>(unimpWorked) + 4.0f * unimpFrac - 0.35f * static_cast<float>(d);
+                remList.push_back(rt);
+            }
+            std::sort(remList.begin(), remList.end(),
+                      [](const RemoteCityT& a, const RemoteCityT& b) { return a.urgency > b.urgency; });
+            for (size_t i = 0; i < remList.size() && i < 2; ++i) {
+                const RemoteCityT& rt = remList[i];
+                const int rx = rt.plot->getX();
+                const int ry = rt.plot->getY();
+                Candidate cRem = MakeCandidate(WRK_MOVE_WORK, static_cast<int>(rt.build), rx, ry,
+                                               "WORKER_MOVE_REMOTE_CITY", std::min(3.0f, std::max(0.5f, rt.urgency * 0.25f)));
+                cRem.feat[0] = rt.raw;
+                cRem.feat[1] = static_cast<float>(std::max(1, rt.dist)) * 0.85f;
+                cRem.feat[2] = (rt.plot->IsImprovementPillaged() ? 2.5f : 0.0f) +
+                               (rt.plot->getResourceType(eTeam) != NO_RESOURCE ? 2.0f : 0.3f) + 2.0f * rt.unimpFrac;
+                cRem.feat[3] = 1.0f;
+                cRem.feat[4] = rt.plot->isBeingWorked() ? 1.0f : 0.5f;
+                cRem.feat[5] = static_cast<float>(rt.dist) * 0.5f;
+                cRem.feat[6] = static_cast<float>(rt.dist) / 10.0f;
+                cRem.feat[7] = rt.unimpFrac;
+                // Match if Teacher is stepping into or targeting this remote city's 2-ring!
+                if (isMoveMission && chosenIdx < 0 &&
+                    (plotDistance(iData1, iData2, rt.city->getX(), rt.city->getY()) <= 2 ||
+                     (plotDistance(iData1, iData2, rx, ry) < plotDistance(curX, curY, rx, ry) &&
+                      plotDistance(curX, curY, rt.city->getX(), rt.city->getY()) > 4))) {
+                    chosenIdx = static_cast<int>(cands.size());
+                }
+                cands.push_back(cRem);
+            }
         }
 
         Candidate cWait = MakeCandidate(WRK_WAIT, uid, curX, curY, "WORKER_WAIT", -2.0f);

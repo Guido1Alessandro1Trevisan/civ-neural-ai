@@ -1195,7 +1195,7 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
             c.feat[2]  = empire_detail::ClampF(urgency, 0.0f, 3.0f);
             c.feat[3]  = nearSupplyCap ? -0.5f : 0.4f;
             c.feat[4]  = empire_detail::ClampF(synergy, 0.0f, 2.0f);
-            c.feat[5]  = 0.25f * costLog;
+            c.feat[5]  = (!pkU->IsNoMaintenance()) ? (nearSupplyCap ? 1.5f : 0.6f) : 0.0f; // Factual unit maintenance / supply cost
             c.feat[6]  = costLog;
             c.feat[7]  = turnsNorm;
             c.feat[8]  = isSettler ? 1.0f : (isWorker ? 0.5f : 0.0f);
@@ -1354,7 +1354,7 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
             c.feat[2]  = empire_detail::ClampF(urgency, 0.0f, 3.0f);
             c.feat[3]  = isDefBldg ? 0.7f : (unitXpBonus > 0 ? 0.55f : 0.3f);
             c.feat[4]  = empire_detail::ClampF(synergy, 0.0f, 2.5f);
-            c.feat[5]  = (isWorldWonder ? 0.50f : 0.20f) * costLog;
+            c.feat[5]  = empire_detail::ClampF(static_cast<float>(std::max(0, pkB->GetGoldMaintenance())) / 5.0f, 0.0f, 2.0f); // Factual building GPT maintenance
             c.feat[6]  = costLog;
             c.feat[7]  = turnsNorm;
             c.feat[8]  = isSciBldg ? 1.0f : (freeGPs > 0 || gpRateMod > 0 ? 0.5f : 0.0f);
@@ -1393,7 +1393,7 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
             c.feat[2]  = urgency;
             c.feat[3]  = 0.3f;
             c.feat[4]  = isSpaceship ? 2.0f : 0.5f;
-            c.feat[5]  = 0.25f * costLog;
+            c.feat[5]  = 0.0f; // Projects have 0 GPT maintenance
             c.feat[6]  = costLog;
             c.feat[7]  = turnsNorm;
             c.feat[12] = isSpaceship ? 1.0f : 0.5f;

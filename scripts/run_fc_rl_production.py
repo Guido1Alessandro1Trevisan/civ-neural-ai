@@ -552,8 +552,10 @@ class ProductionActorFleet:
                     time.sleep(0.2)
         finally:
             self._stop.set()
+            deadline = time.monotonic() + 5.0
             for th in threads:
-                th.join(timeout=5.0)
+                rem = max(0.01, deadline - time.monotonic())
+                th.join(timeout=rem)
             _log("actor", f"stopped: completed={self._completed} submitted={self._submitted} failed={self._failed}")
 
 
@@ -892,9 +894,9 @@ def run_production_learner(args: argparse.Namespace) -> int:
                 )
         return specs
 
-    # Blocker #3 Fix: 14-worker (1,568-vCPU) queue sizing + strict backpressure (no silent drop of acked episodes!)
-    raw_queue: queue.Queue[bytes] = queue.Queue(maxsize=1024)
-    decoded_queue: queue.Queue[Tuple[Dict[str, Any], Dict[str, Any]]] = queue.Queue(maxsize=1024)
+    # Freshest-first LIFO queues so 14 Spot workers NEVER build a 5-min stale FIFO lag backlog!
+    raw_queue: queue.LifoQueue[bytes] = queue.LifoQueue(maxsize=512)
+    decoded_queue: queue.LifoQueue[Tuple[Dict[str, Any], Dict[str, Any]]] = queue.LifoQueue(maxsize=1024)
     stop_event = threading.Event()
     gpu_updating = threading.Event()
 

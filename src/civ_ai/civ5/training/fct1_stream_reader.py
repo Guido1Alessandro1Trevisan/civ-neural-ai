@@ -554,42 +554,49 @@ def _parse_final_rank(meta: Optional[Mapping[str, Any]], outcome: Optional[CppOu
 
 
 def _estimate_empire_vts_proxy(emp_feat: np.ndarray) -> float:
-    """Strict human-FoW real-economy + solvency score proxy in `[0, 1]` from `[EMP]` features (zero wonders)."""
+    """Strict human-FoW real-economy, military-strength & solvency potential in `[0, 1]` (ZERO Wonder/Score gaming!)."""
     cities = float(emp_feat[2])           # EF_CITIES_LOG: log1p(numCities) / 3.0
     pop = float(emp_feat[3])              # EF_POP_LOG: log1p(totalPop) / 5.0
     gold_log = float(emp_feat[4])         # EF_GOLD_LOG: log1p(max(0, treasury)) / 8.0
     gpt = float(emp_feat[5])              # EF_GPT_NORM: clamp(netGPT / 100.0, -2, 4)
-    sci = float(emp_feat[6])              # EF_SCIENCE_LOG: log1p(sciencePT) / 6.0
+    sci = float(emp_feat[6])              # EF_SCIENCE_LOG: log1p(netSciencePT) / 6.0 (includes budget deficit!)
     cult = float(emp_feat[7])             # EF_CULTURE_LOG: log1p(culturePT) / 6.0
     prod = float(emp_feat[9])             # EF_PROD_LOG: log1p(prodPT) / 6.0
     hap = float(emp_feat[10])             # EF_HAPPINESS_NORM: clamp(netHappiness / 20.0, -2, 3)
-    mil_log = float(emp_feat[12])         # EF_NUM_MIL_LOG: log1p(numCombatUnits) / 4.0
+    mil_str = float(emp_feat[11])         # EF_MIL_STR_LOG: log1p(GetMilitaryMight()) / 10.0 (upgraded combat power!)
+    mil_num = float(emp_feat[12])         # EF_NUM_MIL_LOG: log1p(numCombatUnits) / 4.0
     wrk_per_city = float(emp_feat[13])    # EF_NUM_WORKERS_NORM: numWorkers / max(1, numCities)
     at_war = float(emp_feat[15])          # EF_AT_WAR_COUNT: clamp(numMajorWars / 4.0, 0, 2)
     techs = float(emp_feat[16])           # EF_NUM_TECHS_NORM: numTechs / 80.0
+    trade_ratio = float(emp_feat[19])     # EF_TRADE_USED_RATIO: activeTR / maxTR
     supply_ratio = float(emp_feat[20])    # EF_SUPPLY_RATIO: unitsSupplied / unitSupplyCap
-    rank_norm = float(emp_feat[23])       # EF_SCORE_RANK_NORM: 1.0 - rank / aliveMajors
 
-    # Solvency & military survival invariants (prevents 20-worker bankruptcy & -20 rebel collapse!)
     # Smooth unhappiness penalty ONLY below -4 (hap = excess_happiness / 20.0 < -0.20) so
     # transient -1..-3 dips when founding cities 3-4 are never punished by a cliff at <0.
-    unhappy_pen = 0.30 * float(np.clip((-hap - 0.20) * 2.0, 0.0, 1.5))
-    bankrupt_pen = (0.18 if (gpt < -0.02 and gold_log < 0.45) else 0.0) + 0.08 * float(np.clip(-gpt * 3.0, 0.0, 1.0))
-    worker_bloat_pen = 0.10 * float(np.clip(wrk_per_city - 1.8, 0.0, 2.0))
+    unhappy_pen = 0.28 * float(np.clip((-hap - 0.20) * 2.0, 0.0, 1.5))
+    # Steep true-bankruptcy penalty when Treasury is empty/low and GPT < 0 (reflects real Civ 5 science deficit & disband!)
+    bankrupt_pen = (
+        (0.30 * float(np.clip(-gpt * 2.5, 0.0, 1.5)) if (gpt < 0.0 and gold_log < 0.35) else 0.0)
+        + 0.12 * float(np.clip(-gpt * 3.0, 0.0, 1.5))
+    )
+    worker_bloat_pen = 0.08 * float(np.clip(wrk_per_city - 1.8, 0.0, 2.0))
     supply_pen = 0.15 * float(np.clip(supply_ratio - 1.0, 0.0, 1.0))
     multiwar_pen = 0.10 * max(0.0, at_war - 0.35)
 
+    # Zero EF_SCORE_RANK_NORM (eliminates Wonder-score gaming!); uses real MilitaryMight + GPT solvency + Trade Routes!
     raw = (
-        0.17 * cities
-        + 0.16 * pop
-        + 0.18 * sci
-        + 0.07 * cult
-        + 0.11 * prod
-        + 0.09 * techs
-        + 0.12 * mil_log
-        + 0.06 * float(np.clip(wrk_per_city, 0.0, 1.0))
-        + 0.08 * float(np.clip(rank_norm, 0.0, 1.0))
-        + 0.06 * float(np.clip(hap, -1.0, 0.5))
+        0.18 * cities
+        + 0.17 * pop
+        + 0.20 * sci
+        + 0.05 * cult
+        + 0.13 * prod
+        + 0.10 * techs
+        + 0.15 * mil_str
+        + 0.03 * mil_num
+        + 0.05 * float(np.clip(wrk_per_city, 0.0, 1.0))
+        + 0.05 * float(np.clip(trade_ratio, 0.0, 1.0))
+        + 0.07 * float(np.clip(gpt * 2.0, -0.5, 1.0))
+        + 0.05 * float(np.clip(hap, -1.0, 0.5))
         - unhappy_pen
         - bankrupt_pen
         - worker_bloat_pen
@@ -1203,12 +1210,12 @@ def cpp_fct1_to_rl_trajectory(
                 # 100% preserve Combat Ranged/Air/Nuke/Melee/Pillage, Goody Huts, Embark/Capture!
                 hl_all[idx] = True
 
-            # Bug #5 Fix: Turn-boundary PBRS shaping delta attributed to `prev_turn_first_idx`
+            # Bug #5 + Saturation Fix: Exact telescoping turn-boundary potential delta attributed to
+            # `prev_turn_first_idx` (no 0.97**dt bleed-out that hit -1.00 by T125 and silenced T125..T360!).
             if prev_turn_seen is None or dec.turn != prev_turn_seen:
                 cur_pot = _estimate_empire_vts_proxy(w.feat[WORLD_SLOT_EMP])
                 if prev_pot is not None and prev_turn_first_idx is not None:
-                    dt = max(1, int(dec.turn) - int(prev_turn_seen))
-                    raw_delta = float((0.97 ** dt) * cur_pot - prev_pot)
+                    raw_delta = float(cur_pot - prev_pot)
                     clipped_cum = float(np.clip(cum_shape + raw_delta, -SHAPING_CUMULATIVE_CAP, SHAPING_CUMULATIVE_CAP))
                     rs_all[prev_turn_first_idx] = clipped_cum - cum_shape
                     cum_shape = clipped_cum

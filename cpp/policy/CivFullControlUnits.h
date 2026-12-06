@@ -812,27 +812,31 @@ inline float ScoreWorkerBuild(CvPlayer& kPlayer,
         return yieldScore;
     }
 
-    // 3. Route builds (roads/railroads) — allow neutral corridor tiles too & GPT >= 0 (#10)!
+    // 3. Route builds (roads/railroads) — allow neutral corridor tiles too; allow mild negative GPT when connecting Pop>=3 cities!
     if (eNewRoute != NO_ROUTE) {
         if (pPlot->isRoute() && pPlot->getRouteType() >= eNewRoute) {
             return -10.0f;
         }
-        if (kPlayer.getNumCities() < 2 || kPlayer.calculateGoldRate() < 0) {
+        const int curGpt = kPlayer.calculateGoldRate();
+        const int curGold = (kPlayer.GetTreasury() != NULL) ? kPlayer.GetTreasury()->GetGold() : 0;
+        if (kPlayer.getNumCities() < 2 || (curGpt < -15 && curGold < 50)) {
             return -4.0f;
         }
         const CvCity* pCap = kPlayer.getCapitalCity();
         if (pCap == NULL) {
             return -4.0f;
         }
-        // Find if there is any non-capital city needing a road/railroad connection
+        // Find if there is any non-capital city (Pop >= 3 or already positive GPT) needing a road/railroad connection
         bool needConnect = false;
         bool onCorridor = false;
+        int bestConnPop = 0;
         const int px = pPlot->getX();
         const int py = pPlot->getY();
         const int dCap = plotDistance(px, py, pCap->getX(), pCap->getY());
         int cIter = 0;
         for (const CvCity* pCity = kPlayer.firstCity(&cIter); pCity != NULL; pCity = kPlayer.nextCity(&cIter)) {
             if (pCity == pCap) continue;
+            if (curGpt < 0 && pCity->getPopulation() < 3) continue;
             const bool connected = (eNewRoute > static_cast<RouteTypes>(0))
                                        ? pCity->IsIndustrialRouteToCapitalConnected()
                                        : pCity->IsRouteToCapitalConnected();
@@ -842,7 +846,9 @@ inline float ScoreWorkerBuild(CvPlayer& kPlayer,
                 const int dCity = plotDistance(px, py, pCity->getX(), pCity->getY());
                 if (dCap + dCity <= cityDist + 1) {
                     onCorridor = true;
-                    break;
+                    if (pCity->getPopulation() > bestConnPop) {
+                        bestConnPop = pCity->getPopulation();
+                    }
                 }
             }
         }
@@ -858,7 +864,9 @@ inline float ScoreWorkerBuild(CvPlayer& kPlayer,
                 break;
             }
         }
-        return adjCityOrRoute ? 2.6f : -1.2f;
+        // Road connections generate 1.1*pop + 0.15*capPop GPT (~5-12 GPT) and solve negative-GPT spirals!
+        const float roadScore = 4.6f + std::min(2.4f, 0.25f * static_cast<float>(bestConnPop));
+        return adjCityOrRoute ? roadScore : -1.2f;
     }
 
     // 4. Feature-remove-only builds (chop/drain)
@@ -2243,11 +2251,13 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
             int addedWorkMoves = 0;
             for (size_t i = 0; i < targets.size() && addedWorkMoves < 4; ++i) {
                 int pathTurns = plotDistance(pUnit->getX(), pUnit->getY(), targets[i].plot->getX(), targets[i].plot->getY());
-                const int flags = CvUnit::MOVEFLAG_VISIBLE_ONLY | CvUnit::MOVEFLAG_NO_ENEMY_TERRITORY;
+                // Strict FoW via pLoop->isRevealed(eTeam) + SafeStepToward; do NOT set MOVEFLAG_VISIBLE_ONLY
+                // which blocks workers from crossing fogged revealed hexes between cities!
+                const int flags = CvUnit::MOVEFLAG_NO_ENEMY_TERRITORY;
                 if (pathTurns == 1) {
-                    if (!pUnit->canMoveInto(*targets[i].plot, flags)) continue;
+                    if (!pUnit->canMoveInto(*targets[i].plot, flags | CvUnit::MOVEFLAG_DESTINATION)) continue;
                 } else {
-                    if (!pUnit->GeneratePath(targets[i].plot, flags, 4, &pathTurns)) {
+                    if (!pUnit->GeneratePath(targets[i].plot, flags, 8, &pathTurns)) {
                         continue;
                     }
                 }
@@ -2269,51 +2279,135 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                 ++addedWorkMoves;
             }
 
-            // Fallback: if nothing nearby, check owned cities for any unimproved tile in their 2-ring
-            if (cands.empty() && !bSeaWorker) {
+            // Always offer remote under-improved cities (NOT gated behind cands.empty()!) so Workers
+            // actually disperse from the Capital to improve expansion cities and connect roads!
+            if (!bSeaWorker && !isArchaeologist && kPlayer.getNumCities() >= 2) {
+                struct RemoteCityTarget {
+                    const CvPlot* plot;
+                    BuildTypes    bestBuild;
+                    float         bestPlotScore;
+                    float         urgencyScore;
+                    float         unimpFrac;
+                    int           dist;
+                    int           pathTurns;
+                };
+                std::vector<RemoteCityTarget> remoteTargets;
+                remoteTargets.reserve(8);
+
                 int cIter = 0;
-                const CvPlot* pRemoteBest = NULL;
-                int bestRemoteDist = 999999;
                 for (const CvCity* pCity = kPlayer.firstCity(&cIter);
                      pCity != NULL;
                      pCity = kPlayer.nextCity(&cIter)) {
                     const int d = plotDistance(curX, curY, pCity->getX(), pCity->getY());
-                    if (d > workRadius && d < bestRemoteDist) {
-                        for (int dx = -2; dx <= 2; ++dx) {
-                            for (int dy = -2; dy <= 2; ++dy) {
-                                CvPlot* pLoop = plotXYWithRangeCheck(pCity->getX(), pCity->getY(), dx, dy, 2);
-                                if (pLoop == NULL || pLoop->getOwner() != ePlayer ||
-                                    pLoop->isCity() || pLoop->isWater() || pLoop->isImpassable(eTeam)) {
-                                    continue;
-                                }
-                                if (pLoop->getImprovementType() == NO_IMPROVEMENT || pLoop->IsImprovementPillaged()) {
-                                    // Agent B #2 Fix: Verify worker can actually execute a legal build on pLoop!
-                                    bool canLegalBuild = false;
-                                    for (int b = 0; b < numBuilds; ++b) {
-                                        const BuildTypes eB = static_cast<BuildTypes>(b);
-                                        if (pUnit->canBuild(pLoop, eB, false, true) &&
-                                            UnitsDetail::ScoreWorkerBuild(kPlayer, pUnit, pLoop, eB, bUnhappy) > 0.5f) {
-                                            canLegalBuild = true;
-                                            break;
-                                        }
-                                    }
-                                    if (!canLegalBuild) continue;
-                                    bestRemoteDist = d;
-                                    pRemoteBest = pLoop;
-                                    break;
-                                }
-                            }
-                            if (pRemoteBest != NULL && bestRemoteDist == d) break;
+                    if (d <= 3) continue; // Already covered by local workRadius
+
+                    // Count friendly workers already servicing this city (within 3 hexes)
+                    int workersNearCity = 0;
+                    int uIter = 0;
+                    for (const CvUnit* pOtherW = kPlayer.firstUnit(&uIter);
+                         pOtherW != NULL;
+                         pOtherW = kPlayer.nextUnit(&uIter)) {
+                        if (pOtherW->GetID() == uid || pOtherW->IsDead() || pOtherW->isDelayedDeath()) continue;
+                        if (pOtherW->workRate(false) <= 0 || pOtherW->getDomainType() != DOMAIN_LAND) continue;
+                        if (plotDistance(pOtherW->getX(), pOtherW->getY(), pCity->getX(), pCity->getY()) <= 3) {
+                            ++workersNearCity;
                         }
                     }
+
+                    int totalWorkable = 0;
+                    int unimprovedCount = 0;
+                    int unimpWorkedCount = 0;
+                    const CvPlot* pBestPlot = NULL;
+                    BuildTypes bestBuild = NO_BUILD;
+                    float bestPlotScore = 0.0f;
+
+                    for (int dx = -2; dx <= 2; ++dx) {
+                        for (int dy = -2; dy <= 2; ++dy) {
+                            CvPlot* pLoop = plotXYWithRangeCheck(pCity->getX(), pCity->getY(), dx, dy, 2);
+                            if (pLoop == NULL || !pLoop->isRevealed(eTeam) || pLoop->getOwner() != ePlayer ||
+                                pLoop->isCity() || pLoop->isWater() || pLoop->isImpassable(eTeam)) {
+                                continue;
+                            }
+                            ++totalWorkable;
+                            const bool isUnimp = (pLoop->getImprovementType() == NO_IMPROVEMENT || pLoop->IsImprovementPillaged());
+                            if (!isUnimp) continue;
+                            if (UnitsDetail::HasOtherFriendlyWorkerOnPlot(pLoop, ePlayer, uid)) continue;
+                            if (UnitsDetail::CountAdjacentVisibleEnemies(pLoop, ePlayer, eTeam) > 0 &&
+                                pLoop->getNumDefenders(ePlayer) == 0) {
+                                continue;
+                            }
+
+                            BuildTypes localBestB = NO_BUILD;
+                            float localBestS = 0.0f;
+                            for (int b = 0; b < numBuilds; ++b) {
+                                const BuildTypes eB = static_cast<BuildTypes>(b);
+                                if (!pUnit->canBuild(pLoop, eB, false, true)) continue;
+                                const float s = UnitsDetail::ScoreWorkerBuild(kPlayer, pUnit, pLoop, eB, bUnhappy);
+                                if (s > localBestS) {
+                                    localBestS = s;
+                                    localBestB = eB;
+                                }
+                            }
+                            if (localBestB != NO_BUILD && localBestS > 0.5f) {
+                                ++unimprovedCount;
+                                if (pLoop->isBeingWorked()) ++unimpWorkedCount;
+                                if (localBestS > bestPlotScore) {
+                                    bestPlotScore = localBestS;
+                                    bestBuild = localBestB;
+                                    pBestPlot = pLoop;
+                                }
+                            }
+                        }
+                    }
+
+                    if (pBestPlot == NULL || unimprovedCount <= 0) continue;
+                    // Offer whenever city has zero local workers OR heavy unimproved backlog (>=3 tiles)
+                    if (workersNearCity >= 1 && unimprovedCount < 3 && !cands.empty()) continue;
+
+                    int pathTurns = d;
+                    const int flags = CvUnit::MOVEFLAG_NO_ENEMY_TERRITORY;
+                    if (!pUnit->GeneratePath(const_cast<CvPlot*>(pBestPlot), flags, 16, &pathTurns)) {
+                        continue;
+                    }
+
+                    const float unimpFrac = static_cast<float>(unimprovedCount) / static_cast<float>(std::max(1, totalWorkable));
+                    const float urgency = (bestPlotScore + 2.0f * static_cast<float>(unimpWorkedCount) + 4.0f * unimpFrac) /
+                                          static_cast<float>(workersNearCity + 1) -
+                                          0.35f * static_cast<float>(std::max(1, pathTurns));
+
+                    RemoteCityTarget rt;
+                    rt.plot = pBestPlot;
+                    rt.bestBuild = bestBuild;
+                    rt.bestPlotScore = bestPlotScore;
+                    rt.urgencyScore = urgency;
+                    rt.unimpFrac = unimpFrac;
+                    rt.dist = d;
+                    rt.pathTurns = std::max(1, pathTurns);
+                    remoteTargets.push_back(rt);
                 }
-                if (pRemoteBest != NULL) {
+
+                std::sort(remoteTargets.begin(), remoteTargets.end(),
+                          [](const RemoteCityTarget& a, const RemoteCityTarget& b) {
+                              return a.urgencyScore > b.urgencyScore;
+                          });
+
+                for (size_t i = 0; i < remoteTargets.size() && i < 2; ++i) {
+                    const RemoteCityTarget& rt = remoteTargets[i];
                     Candidate cRemote = MakeCandidate(static_cast<int>(WRK_MOVE_WORK),
-                                                      -1, pRemoteBest->getX(), pRemoteBest->getY(),
+                                                      static_cast<int>(rt.bestBuild),
+                                                      rt.plot->getX(), rt.plot->getY(),
                                                       "WORKER_MOVE_REMOTE_CITY",
-                                                      0.5f);
-                    cRemote.feat[0] = 2.0f;
-                    cRemote.feat[3] = 0.8f;
+                                                      0.0f);
+                    cRemote.feat[0] = rt.bestPlotScore;
+                    cRemote.feat[1] = static_cast<float>(rt.pathTurns) * 0.85f;
+                    cRemote.feat[2] = (rt.plot->IsImprovementPillaged() ? 2.5f : 0.0f) +
+                                      (rt.plot->getResourceType(eTeam) != NO_RESOURCE ? 2.0f : 0.3f) +
+                                      2.0f * rt.unimpFrac;
+                    cRemote.feat[3] = 1.0f;
+                    cRemote.feat[4] = rt.plot->isBeingWorked() ? 1.0f : 0.5f;
+                    cRemote.feat[5] = static_cast<float>(rt.dist) * 0.5f;
+                    cRemote.feat[6] = static_cast<float>(rt.pathTurns) / 10.0f;
+                    cRemote.feat[7] = rt.unimpFrac; // signals remote city under-improvement!
                     cands.push_back(cRemote);
                 }
             }
@@ -2345,8 +2439,8 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                     pUnit->PushMission(CvTypes::getMISSION_BUILD(), chosen.sub_id, -1);
                 } else if (chosen.id == static_cast<int>(WRK_MOVE_WORK)) {
                     CvPlot* pDest = GC.getMap().plot(chosen.x, chosen.y);
-                    const int flags = CvUnit::MOVEFLAG_VISIBLE_ONLY | CvUnit::MOVEFLAG_NO_ENEMY_TERRITORY;
-                    ok = UnitsDetail::SafeStepToward(pUnit, pDest, flags, 6);
+                    const int flags = CvUnit::MOVEFLAG_NO_ENEMY_TERRITORY;
+                    ok = UnitsDetail::SafeStepToward(pUnit, pDest, flags, 16);
                     if (!ok) {
                         pUnit->finishMoves();
                     }

@@ -125,13 +125,14 @@ def run_single_game(job: Dict[str, Any]) -> Dict[str, Any]:
     cp_leak = int(m_own.group(2)) if m_own else -1
     unhandled = int(m_own.group(3)) if m_own else -1
 
-    # Detect official victory from stdout or events.csv
+    # Detect official victory from stdout (`game over on turn T: winning team W, victory type V`) or events.csv
+    vt_map = {0: "TIME", 1: "SPACE", 2: "DOM", 3: "CULT", 4: "DIPLO"}
     vic_type = "CUTOFF"
     winner_seat = -1
-    m_v = re.search(r"VICTORY.*player[=:]?\s*(\d+).*type[=:]?\s*([A-Z_0-9]+)", out, re.I)
+    m_v = re.search(r"game over on turn\s+\d+:\s+winning team\s+(-?\d+),\s+victory type\s+(-?\d+)", out, re.I)
     if m_v:
         winner_seat = int(m_v.group(1))
-        vic_type = m_v.group(2).upper()
+        vic_type = vt_map.get(int(m_v.group(2)), f"VT_{m_v.group(2)}")
 
     rows_by_turn: Dict[int, List[Dict[str, str]]] = {}
     s0_rows: List[Dict[str, str]] = []
@@ -163,7 +164,11 @@ def run_single_game(job: Dict[str, Any]) -> Dict[str, Any]:
             parts = ln.split(",")
             if len(parts) >= 4 and parts[1] == "victory":
                 winner_seat = int(parts[2])
-                vic_type = parts[-1].strip().upper() or "OFFICIAL"
+                m_vid = re.search(r"victory_id=(-?\d+)", ln)
+                if m_vid:
+                    vic_type = vt_map.get(int(m_vid.group(1)), f"VT_{m_vid.group(1)}")
+                else:
+                    vic_type = parts[-1].strip().upper() or "OFFICIAL"
 
     # Also check summary.csv winner column & Time victory at turn == 330/360
     if winner_seat < 0 and end_turn in rows_by_turn:
