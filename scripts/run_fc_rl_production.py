@@ -432,7 +432,18 @@ class ProductionActorFleet:
             opp_kind = str(spec.get("opponent_kind", "self_play"))
             opp_h = str(spec.get("opponent_handicap", "HANDICAP_PRINCE"))
             opp_pct = int(spec.get("opponent_handicap_pct", 100))
-            if opp_kind == "m13" and self._m13_env:
+            opp_pid = str(spec.get("opp_policy_id", ""))
+            opp_psha = str(spec.get("opp_policy_sha256", ""))
+            if opp_kind == "league_pfsp" and opp_pid:
+                opp_path = self._ensure_policy(opp_pid, opp_psha)
+                if opp_path is None:
+                    with self._stats_lock:
+                        self._failed += 1
+                    return
+                env["CIV5_FC_OPP_WEIGHTS"] = str(opp_path)
+                env["CIV5_FC_RECORD_SEAT0_ONLY"] = "1"
+                env["CIV5_NN_MASK"] = "0"
+            elif opp_kind == "m13" and self._m13_env:
                 opp_mask = 63 ^ fc_mask
                 env["CIV5_NN_MASK"] = str(opp_mask)
                 env.update(self._m13_env)
@@ -475,6 +486,7 @@ class ProductionActorFleet:
                 "worker_host": os.uname().nodename,
                 "policy_version": int(spec.get("policy_version", 0)),
                 "policy_id": str(spec.get("policy_id", "")),
+                "opp_policy_id": opp_pid,
                 "fc_mask": fc_mask,
                 "opponent_kind": opp_kind,
                 "rung_name": str(spec.get("rung_name", "fair_prince")),
@@ -735,6 +747,10 @@ def run_production_learner(args: argparse.Namespace) -> int:
         "deity_wins": deque(maxlen=80),
         "deity_rank1": deque(maxlen=80),
         "m13_wins": deque(maxlen=80),
+        # Per-Seat Historical PFSP League Self-Play state:
+        "league_pool": [],          # list of (pid, sha256) historical snapshots
+        "league_opp_wins": {},      # opp_pid -> deque(maxlen=40) of Seat-0 win/rank1 outcomes
+        "league_h2h_wins": deque(maxlen=80),
     }
 
     def publish_cvfc(upd: int) -> Tuple[str, str]:
@@ -745,6 +761,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
         blob = tmp_path.read_bytes()
         os.replace(tmp_path, out_path)
         sha = hashlib.sha256(blob).hexdigest()
+        league_every = max(1, int(getattr(args, "league_add_every", 10)))
         with state_lock:
             new_pver = 0 if upd == 0 else (shared_state["policy_version"] + 1)
             shared_state["policy_id"] = pid
@@ -752,16 +769,28 @@ def run_production_learner(args: argparse.Namespace) -> int:
             shared_state["policy_sha256"] = sha
             shared_state["updates_since_publish"] = 0
             policy_bytes_cache[pid] = blob
-            while len(policy_bytes_cache) > 64:
-                oldest_k = next(iter(policy_bytes_cache))
-                if oldest_k == pid:
+            # Snapshot into PFSP League Pool at upd==0 and every league_add_every updates (cap 32, preserve u0!)
+            if upd == 0 or (upd % league_every == 0):
+                pool = shared_state["league_pool"]
+                if not any(p_id == pid for p_id, _ in pool):
+                    pool.append((pid, sha))
+                    if len(pool) > 32:
+                        # Keep u0 anchor + thin oldest non-anchor snapshot
+                        ev_pid, _ = pool.pop(1)
+                        shared_state["league_opp_wins"].pop(ev_pid, None)
+            protected_pids = {p_id for p_id, _ in shared_state["league_pool"]}
+            protected_pids.add(pid)
+            while len(policy_bytes_cache) > 96:
+                evict_k = next((k for k in policy_bytes_cache if k not in protected_pids), None)
+                if evict_k is None:
                     break
-                policy_bytes_cache.pop(oldest_k, None)
-        # Bug #4 Fix: Keep latest 64 policy files so slow 360T workers NEVER hit HTTP 404!
+                policy_bytes_cache.pop(evict_k, None)
+        # Bug #4 Fix: Keep latest 64 policy files AND never delete any active PFSP league snapshot!
         try:
             old_files = sorted(policy_dir.glob("fc_u*.cvfc"), key=lambda p: p.stat().st_mtime, reverse=True)
             for old in old_files[64:]:
-                old.unlink(missing_ok=True)
+                if old.stem not in protected_pids:
+                    old.unlink(missing_ok=True)
         except Exception:
             pass
         return pid, sha
@@ -790,12 +819,53 @@ def run_production_learner(args: argparse.Namespace) -> int:
                 seed = 1_500_000 + mc * 7 + (r_idx * 1_000_000)
 
                 # Curriculum mix:
-                # - Phase P4 Deity-Forge Mix: 30% 6-seat self-play, 15% vs Frozen M13,
-                #   15% Fair Prince, 10% King, 10% Emperor, 10% Immortal, 10% 100% Deity
-                #   (and as rung_idx climbs, shifts even heavier into Immortal/Deity!)
-                # - Phase P3: 55% 6-seat self-play, 25% vs M13, 20% Fair Prince
+                # - Phase P4 League PFSP (Owner Directive #10): ~60% League Self-Play (30% current 6-seat
+                #   self-play + 30% PFSP historical opponents via CIV5_FC_OPP_WEIGHTS) + ~40% CP Grounding
+                #   (24% Fair Prince + 16% standing Boss Ladder <= 18% hard cap with DEITY:100 from u1!)
                 slot = mc % 20
-                if args.phase == "P4" and args.curriculum == "deity_direct":
+                opp_pid, opp_psha = "", ""
+                if args.phase == "P4" and args.curriculum == "league_pfsp":
+                    s100 = mc % 100
+                    if s100 < 30:
+                        opp_kind, fc_mask, h, pct, rlabel = "self_play", 63, "HANDICAP_PRINCE", 100, "self_play_6seat"
+                    elif s100 < 60:
+                        # PFSP historical opponent sampling weighted by (1 - win_rate)^2 + 0.08
+                        pool = shared_state["league_pool"]
+                        if pool:
+                            weights = []
+                            for p_id, _ in pool:
+                                wq = shared_state["league_opp_wins"].get(p_id)
+                                wr = (sum(wq) / len(wq)) if (wq and len(wq) >= 2) else 0.25
+                                weights.append(((1.0 - wr) ** 2.0) + 0.08)
+                            tot_w = sum(weights)
+                            # Deterministic-hash-free fast weighted pick via PRNG seeded per match
+                            u = ((mc * 2654435761) & 0xFFFFFFFF) / float(0x100000000) * tot_w
+                            acc = 0.0
+                            chosen = pool[-1]
+                            for item, w in zip(pool, weights):
+                                acc += w
+                                if u <= acc:
+                                    chosen = item
+                                    break
+                            opp_pid, opp_psha = chosen
+                        opp_kind, fc_mask, h, pct, rlabel = "league_pfsp", 63, "HANDICAP_PRINCE", 100, "league_pfsp"
+                    elif s100 < 84:
+                        opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_PRINCE", 100, "fair_prince"
+                    elif r_idx == 0:
+                        if s100 < 88:
+                            opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_KING", 100, "king_100"
+                        elif s100 < 92:
+                            opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_EMPEROR", 100, "emperor_100"
+                        elif s100 < 96:
+                            opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_IMMORTAL", 100, "immortal_100"
+                        else:
+                            opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_DEITY", 100, "deity_100"
+                    else:
+                        if s100 < 94:
+                            opp_kind, fc_mask, h, pct, rlabel = "cp", 1, opp_h, opp_pct, rung_name
+                        else:
+                            opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_DEITY", 100, "deity_100"
+                elif args.phase == "P4" and args.curriculum == "deity_direct":
                     # High-pressure Deity-Forge: 25% 6-seat self-play, 15% King, 20% Emperor, 20% Immortal, 20% 100% Deity
                     if slot < 5:
                         opp_kind, fc_mask, h, pct, rlabel = "self_play", 63, "HANDICAP_PRINCE", 100, "self_play_6seat"
@@ -879,7 +949,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
 
                 mid = f"{run_tag}_m{mc:07d}"
                 # P1-2 Fix: Harmonize CP sampling temp to 0.65 (was 0.35 -> 2.86x grad & 8.16x KL spike!)
-                spec_temp = 0.75 if opp_kind == "self_play" else 0.65
+                spec_temp = 0.75 if opp_kind in ("self_play", "league_pfsp") else 0.65
                 spec_temp_by_mid[mid] = spec_temp
                 if len(spec_temp_by_mid) > 8192:
                     # Prune oldest half without stalling
@@ -903,6 +973,8 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         "policy_id": pid,
                         "policy_version": pver,
                         "policy_sha256": psha,
+                        "opp_policy_id": opp_pid,
+                        "opp_policy_sha256": opp_psha,
                         "fc_mask": fc_mask,
                         "opponent_kind": opp_kind,
                         "rung_name": rlabel,
@@ -991,6 +1063,12 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         shared_state["rung_nt_wins"].append(_nt_win)
                 elif rname == "vs_m13":
                     shared_state["m13_wins"].append(rk1_i)
+                elif rname == "league_pfsp":
+                    _lg_res = _off_win if _is_official_end else rk1_i
+                    shared_state["league_h2h_wins"].append(_lg_res)
+                    _opp_p = str(meta.get("opp_policy_id", ""))
+                    if _opp_p:
+                        shared_state["league_opp_wins"].setdefault(_opp_p, deque(maxlen=40)).append(_lg_res)
                 if "deity" in rname:
                     shared_state["deity_wins"].append(won_i)
                     shared_state["deity_rank1"].append(rk1_i)
@@ -1012,6 +1090,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
                     "match_id": meta.get("match_id", ""),
                     "worker": meta.get("worker_host", "unknown"),
                     "rung": rname,
+                    "opp_policy_id": str(meta.get("opp_policy_id", "")),
                     "map": meta.get("map", ""),
                     "era": meta.get("era", ""),
                     "fc_mask": int(meta.get("fc_mask", 1)),
@@ -1447,12 +1526,15 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         fp_v = sum(shared_state["fair_off_wins"]) / max(1, len(shared_state["fair_off_wins"]))
                         fp_n = len(shared_state["fair_off_wins"])
                         mw_v = sum(shared_state["m13_wins"]) / max(1, len(shared_state["m13_wins"]))
+                        lg_v = sum(shared_state["league_h2h_wins"]) / max(1, len(shared_state["league_h2h_wins"]))
+                        lg_n = len(shared_state["league_h2h_wins"])
+                        lg_pool_n = len(shared_state["league_pool"])
                     _log(
                         "learner",
                         f"upd={learner.upd:4d} stage={metrics['stage']} lr={metrics.get('actor_lr', 0.0):.1e} rung={rname} ep_rx={ep_rx} "
                         f"steps={metrics['n_valid_steps']} ev_win={metrics['ev_win']:.3f} ev_shp={metrics['ev_shape']:.3f} "
                         f"kl={metrics['approx_kl']:.4f} micro_w={metrics['micro_weight_share']:.2f} "
-                        f"lag_drop={metrics['lag_drop_rate']:.2f} off_wr={ow_v*100:.0f}%(n={ow_n}) nt_wr={nt_v*100:.0f}% fp_wr={fp_v*100:.0f}%(n={fp_n}) rung_rk1={rr1_v*100:.0f}% m13_rk1={mw_v*100:.0f}% "
+                        f"lag_drop={metrics['lag_drop_rate']:.2f} off_wr={ow_v*100:.0f}%(n={ow_n}) nt_wr={nt_v*100:.0f}% fp_wr={fp_v*100:.0f}%(n={fp_n}) lg_h2h={lg_v*100:.0f}%(n={lg_n},pool={lg_pool_n}) rung_rk1={rr1_v*100:.0f}% m13_rk1={mw_v*100:.0f}% "
                         f"t={metrics['elapsed_ms']:.0f}ms alarms={metrics['alarms']}",
                     )
 
@@ -1523,7 +1605,8 @@ def main() -> int:
     ap.add_argument("--max-policy-lag", type=int, default=4)
     ap.add_argument("--lr-actor", type=float, default=1.5e-4)
     ap.add_argument("--lr-critic", type=float, default=4.0e-4)
-    ap.add_argument("--curriculum", choices=("mix", "progressive", "progressive_boss", "deity_direct"), default="mix")
+    ap.add_argument("--curriculum", choices=("mix", "progressive", "progressive_boss", "deity_direct", "league_pfsp"), default="mix")
+    ap.add_argument("--league-add-every", type=int, default=10, help="Add published snapshot to PFSP league pool every N updates")
     ap.add_argument("--alpha-adv", type=float, default=0.15)
     ap.add_argument("--ema-start-upd", type=int, default=0)
     ap.add_argument("--start-rung", type=int, default=0)

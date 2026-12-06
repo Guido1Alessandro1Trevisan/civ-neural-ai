@@ -167,7 +167,7 @@ inline void RefreshWorldSnapshotAndEncode(CvPlayer& kPlayer, bool isNewTurn, boo
     CivFCNet::ExtractWorldTokens64(kPlayer, snap, epochId);
 
     if (hasModel) {
-        rt.Model().EncodeWorld(snap, cache, isNewTurn);
+        rt.ModelForSeat(seat).EncodeWorld(snap, cache, isNewTurn);
     } else {
         // Recording-only mode (e.g. Teacher recording or bootstrap FCT1): populate cache snapshot directly
         cache.snapshot = snap;

@@ -2831,6 +2831,13 @@ public:
 
     PureCivFormerInference& Model() { return m_model; }
     const PureCivFormerInference& Model() const { return m_model; }
+    PureCivFormerInference& ModelForSeat(int seat) {
+        return (seat != 0 && m_oppModel.IsLoaded()) ? m_oppModel : m_model;
+    }
+    const PureCivFormerInference& ModelForSeat(int seat) const {
+        return (seat != 0 && m_oppModel.IsLoaded()) ? m_oppModel : m_model;
+    }
+    bool RecordSeat0Only() const { return m_recordSeat0Only; }
 
     WorldEncodeCache& SeatCache(int seat) {
         const int idx = (seat >= 0 && seat < CivFC::MAX_SEATS) ? seat : 0;
@@ -2861,6 +2868,19 @@ public:
                 std::fprintf(stderr, "[FC-NET-ERROR] failed to load CIV5_FC_WEIGHTS: %s\n", weightsPathStr.c_str());
             }
             return false;
+        }
+        // Per-Seat Historical PFSP League Self-Play: optional 2nd 8.37 MiB opponent weight buffer for Seats 1..5!
+        const char* oppWeightsEnv = std::getenv("CIV5_FC_OPP_WEIGHTS");
+        if (oppWeightsEnv != NULL && oppWeightsEnv[0] != '\0') {
+            if (m_oppModel.LoadFromFile(oppWeightsEnv)) {
+                m_recordSeat0Only = true;
+            } else {
+                std::fprintf(stderr, "[FC-NET-WARN] failed to load CIV5_FC_OPP_WEIGHTS: %s (falling back to mirror)\n", oppWeightsEnv);
+            }
+        }
+        const char* rec0Env = std::getenv("CIV5_FC_RECORD_SEAT0_ONLY");
+        if (rec0Env != NULL && rec0Env[0] == '1') {
+            m_recordSeat0Only = true;
         }
         const char* tempEnv = std::getenv("CIV5_FC_TEMP");
         if (tempEnv != NULL && tempEnv[0] != '\0') {
@@ -2904,13 +2924,14 @@ public:
         }
 
         WorldEncodeCache& cache = self->SeatCache(ctx.seat);
+        const PureCivFormerInference& seatModel = self->ModelForSeat(ctx.seat);
 
         if (cache.IsDirty()) {
             if (ctx.world_entities_ptr != NULL) {
                 const WorldTokenSnapshot64* extSnap =
                     static_cast<const WorldTokenSnapshot64*>(ctx.world_entities_ptr);
                 const bool isNewTurn = (extSnap->turn != cache.last_turn);
-                self->m_model.EncodeWorld(*extSnap, cache, isNewTurn);
+                seatModel.EncodeWorld(*extSnap, cache, isNewTurn);
             } else if (!cache.has_encoded) {
                 // Only use minimal 3-token bootstrap snapshot if NO 64-token world has ever been encoded yet!
                 // P0-1 Belt-and-Suspenders Guard: NEVER overwrite a valid 64-token cache with a 3-token blackout!
@@ -2924,7 +2945,7 @@ public:
                 std::memcpy(fallbackSnap.feat[SLOT_EMP], ctx.empire_feat,
                             static_cast<size_t>(D_W) * sizeof(float));
                 const bool isNewTurn = (ctx.turn != cache.last_turn);
-                self->m_model.EncodeWorld(fallbackSnap, cache, isNewTurn);
+                seatModel.EncodeWorld(fallbackSnap, cache, isNewTurn);
             } else {
                 // Preserve existing 64-token snapshot with updated [EMP] stats until next full refresh
                 cache.dirty_flag = false;
@@ -2942,7 +2963,7 @@ public:
             ActionInputs act;
             BuildActionInputsForCache(cache, ctx, cands + offset, chunk, act);
 
-            if (!self->m_model.ScoreActions(cache, act, out_logits + offset)) {
+            if (!seatModel.ScoreActions(cache, act, out_logits + offset)) {
                 return false;
             }
             offset += chunk;
@@ -3029,6 +3050,8 @@ public:
         FullControlNetRuntime* self = (user_data != NULL)
                                           ? static_cast<FullControlNetRuntime*>(user_data)
                                           : &Instance();
+        // League PFSP: when Seats 1..5 run historical CIV5_FC_OPP_WEIGHTS, record ONLY Seat 0 on-policy!
+        if (self->m_recordSeat0Only && ctx.seat != 0) return;
         const WorldEncodeCache& cache = self->SeatCache(ctx.seat);
         ActionInputs act;
         BuildActionInputsForCache(cache, ctx, cands, num_cands, act);
@@ -3101,12 +3124,14 @@ public:
     }
 
 private:
-    FullControlNetRuntime() {}
+    FullControlNetRuntime() : m_recordSeat0Only(false) {}
     FullControlNetRuntime(const FullControlNetRuntime&);
     FullControlNetRuntime& operator=(const FullControlNetRuntime&);
 
     mutable std::mutex     m_mtx;
     PureCivFormerInference m_model;
+    PureCivFormerInference m_oppModel;
+    bool                   m_recordSeat0Only;
     WorldEncodeCache       m_caches[CivFC::MAX_SEATS];
 };
 

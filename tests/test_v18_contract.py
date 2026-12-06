@@ -158,7 +158,7 @@ def test_fct1_stream(fct1_path: str, cvfc_path: str = "") -> None:
     )
     if cvfc_path:
         from civ_ai.civ5.models.pure_civformer import load_cvfc_binary
-        model, _ = load_cvfc_binary(cvfc_path)
+        model = load_cvfc_binary(cvfc_path)
         par = verify_live_fct1_logprob_parity(fct1_path, model, max_decisions=256, temperature=1.0)
         print(f"[PASS] C++ <-> Python .fct1 parity: {par}")
 
