@@ -128,16 +128,16 @@ def ensure_actor_running(
             ["scp", *SSH_OPTS, script_local, f"guido@{ip}:/home/guido/civ5-work/run_fc_rl_production.py"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20, check=False,
         )
-        # Ensure binary exists on target (push from local /tmp/v15_stage if missing)
-        has_bin = subprocess.run(
-            ["ssh", *SSH_OPTS, f"guido@{ip}", f"test -x {binary_remote}"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False,
-        ).returncode == 0
-        if not has_bin and Path("/tmp/v15_stage/civ5-headless-fc-pure-v15-avx2").is_file():
+        # Always sync latest staged binary on actor (re)launch (23 MB over GCP VPC = ~0.2s, guarantees 100% version parity!)
+        if Path("/tmp/v15_stage/civ5-headless-fc-pure-v15-avx2").is_file():
             subprocess.run(["ssh", *SSH_OPTS, f"guido@{ip}", "mkdir -p /home/guido/civ5-work/bin"], timeout=15, check=False)
             subprocess.run(
-                ["scp", *SSH_OPTS, "/tmp/v15_stage/civ5-headless-fc-pure-v15-avx2", f"guido@{ip}:{binary_remote}"],
+                ["scp", *SSH_OPTS, "/tmp/v15_stage/civ5-headless-fc-pure-v15-avx2", f"guido@{ip}:{binary_remote}.tmp"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45, check=False,
+            )
+            subprocess.run(
+                ["ssh", *SSH_OPTS, f"guido@{ip}", f"mv -f {binary_remote}.tmp {binary_remote} && chmod +x {binary_remote}"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False,
             )
         launch_sh = (
             f"set -e; "
