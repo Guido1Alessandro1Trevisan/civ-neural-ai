@@ -1312,6 +1312,15 @@ class FullControlRLLearner:
 
         t_fwd0 = time.perf_counter()
         if valid_idx.numel() > 0 and turn_idx.numel() > 0:
+            # P0-B Fix (GPT-6.2-Astra Autopsy): Update per-domain advantage normalizer ONCE over the
+            # entire valid batch before PPO epochs (never on only a single stratified minibatch!).
+            if not self.actor_frozen and self.adv_normalizer is not None:
+                with torch.no_grad():
+                    self.adv_normalizer.normalize(
+                        gae["advantages"][valid_idx],
+                        data["domain_id"][valid_idx],
+                        update_stats=True,
+                    )
             mb_size = min(int(self.cfg.batch_size), int(valid_idx.numel()))
             valid_doms_np = data["domain_id"][valid_idx].detach().cpu().numpy()
             n_mb_per_epoch = min(16, max(1, math.ceil(int(valid_idx.numel()) / max(1, mb_size))))
@@ -1372,6 +1381,8 @@ class FullControlRLLearner:
                             if self.critic_optimizer is not None:
                                 self.critic_optimizer.step()
                         # Actor optimizer is NEVER stepped during critic-only warmup!
+                        # Run full turn-boundary critic sweep ONCE per epoch (not 16x per epoch!).
+                        break
                     else:
                         # Turn-boundary critic slice for this minibatch (shuffled 1 target per turn!)
                         t_chunk_size = max(1, math.ceil(n_turns_ep / n_mb_per_epoch))
@@ -1473,7 +1484,7 @@ class FullControlRLLearner:
                                 ent_controller=self.ent_controller,
                                 domain_effective_counts=data.get("effective_domain_counts"),
                                 critic_only=False,
-                                update_ema_stats=(_epoch == 0 and mb_i == 0),
+                                update_ema_stats=False,
                                 sample_temp=mb.get("sample_temp"),
                             )
 

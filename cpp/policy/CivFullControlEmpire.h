@@ -256,7 +256,7 @@ inline DecisionContext BuildEmpireContext(CvPlayer& kPlayer,
     ctx.empire_feat[EF_CITIES_LOG]       = Log1pNorm(static_cast<float>(s.num_cities), 3.0f);
     ctx.empire_feat[EF_POP_LOG]          = Log1pNorm(static_cast<float>(s.total_pop), 5.0f);
     ctx.empire_feat[EF_GOLD_LOG]         = Log1pNorm(static_cast<float>(std::max(0, s.treasury_gold)), 8.0f);
-    ctx.empire_feat[EF_GPT_NORM]         = ClampF(static_cast<float>(s.net_gpt) / 100.0f, -2.0f, 4.0f);
+    ctx.empire_feat[EF_GPT_NORM]         = ClampF(static_cast<float>(s.net_gpt) / 100.0f, -8.0f, 4.0f);
     ctx.empire_feat[EF_SCIENCE_LOG]      = Log1pNorm(std::max(0.0f, sciencePT), 6.0f);
     ctx.empire_feat[EF_CULTURE_LOG]      = Log1pNorm(std::max(0.0f, culturePT), 6.0f);
     ctx.empire_feat[EF_FAITH_LOG]        = Log1pNorm(std::max(0.0f, faithPT), 5.0f);
@@ -266,7 +266,7 @@ inline DecisionContext BuildEmpireContext(CvPlayer& kPlayer,
     ctx.empire_feat[EF_NUM_MIL_LOG]      = Log1pNorm(static_cast<float>(s.num_combat_units), 4.0f);
     ctx.empire_feat[EF_NUM_WORKERS_NORM] = ClampF(
         static_cast<float>(s.num_workers) / static_cast<float>(std::max(1, s.num_cities)), 0.0f, 4.0f);
-    ctx.empire_feat[EF_NUM_SETTLERS]     = ClampF(static_cast<float>(s.num_settlers) / 4.0f, 0.0f, 2.0f);
+    ctx.empire_feat[EF_NUM_SETTLERS]     = Log1pNorm(static_cast<float>(s.num_settlers), 3.0f);
     ctx.empire_feat[EF_AT_WAR_COUNT]     = ClampF(static_cast<float>(s.num_major_wars) / 4.0f, 0.0f, 2.0f);
     ctx.empire_feat[EF_NUM_TECHS_NORM]   = ClampF(static_cast<float>(numTechs) / 80.0f, 0.0f, 1.5f);
     ctx.empire_feat[EF_NUM_POLICIES]     = ClampF(static_cast<float>(numPolicies) / 30.0f, 0.0f, 2.0f);
@@ -1056,19 +1056,33 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
         const float threatFlag = underThreat ? 1.0f : ((threat.visible_border_massing >= 3) ? 0.5f : 0.0f);
 
         // Pure-FoW Factual Observation (ZERO turn cutoff, ZERO num_cities cutoff, ZERO num_settlers cutoff!):
-        // Is there at least one revealed unowned habitable land tile >= 4 hexes from any revealed city?
-        bool hasRevealedCitySite = false;
+        // Count distinct reachable revealed unowned habitable city sites >= 4 hexes apart (strict human FoW:
+        // uses getRevealedOwner(eTeam) and area-reachability / CanEmbark so unreachable ocean islands or
+        // fogged enemy cities never keep a 1-bit flag pinned true forever!).
+        int revealedCitySites = 0;
         {
             const TeamTypes eTeam = kPlayer.getTeam();
             const int cx = pCity->getX();
             const int cy = pCity->getY();
-            for (int dx = -14; dx <= 14 && !hasRevealedCitySite; ++dx) {
-                for (int dy = -14; dy <= 14 && !hasRevealedCitySite; ++dy) {
+            const int cityArea = pCity->getArea();
+            const bool canEmbark = kPlayer.CanEmbark();
+            int siteX[6];
+            int siteY[6];
+            for (int dx = -14; dx <= 14 && revealedCitySites < 6; ++dx) {
+                for (int dy = -14; dy <= 14 && revealedCitySites < 6; ++dy) {
                     CvPlot* pSite = plotXYWithRangeCheck(cx, cy, dx, dy, 14);
                     if (pSite == NULL || !pSite->isRevealed(eTeam)) continue;
-                    if (pSite->isWater() || pSite->isImpassable(eTeam) || pSite->isOwned() || pSite->isCity()) continue;
+                    if (pSite->isWater() || pSite->isImpassable(eTeam)) continue;
+                    if (pSite->getRevealedOwner(eTeam) != NO_PLAYER) continue;
                     if (pSite->getTerrainType() == TERRAIN_SNOW) continue;
+                    if (!canEmbark && pSite->getArea() != cityArea) continue;
                     bool tooClose = false;
+                    for (int k = 0; k < revealedCitySites; ++k) {
+                        if (plotDistance(pSite->getX(), pSite->getY(), siteX[k], siteY[k]) <= 3) {
+                            tooClose = true;
+                            break;
+                        }
+                    }
                     for (int sx = -3; sx <= 3 && !tooClose; ++sx) {
                         for (int sy = -3; sy <= 3 && !tooClose; ++sy) {
                             CvPlot* pNbr = plotXYWithRangeCheck(pSite->getX(), pSite->getY(), sx, sy, 3);
@@ -1078,11 +1092,21 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
                         }
                     }
                     if (!tooClose) {
-                        hasRevealedCitySite = true;
+                        siteX[revealedCitySites] = pSite->getX();
+                        siteY[revealedCitySites] = pSite->getY();
+                        ++revealedCitySites;
                     }
                 }
             }
         }
+        const bool hasRevealedCitySite = (revealedCitySites > 0);
+        const float unitMaintPT = (kPlayer.GetTreasury() != NULL)
+                                      ? static_cast<float>(std::max(0, kPlayer.GetTreasury()->CalculateUnitCost()))
+                                      : 0.0f;
+        const float grossGoldPT = (kPlayer.GetTreasury() != NULL)
+                                      ? static_cast<float>(std::max(10, kPlayer.GetTreasury()->CalculateGrossGold()))
+                                      : 10.0f;
+        const float unitCostRatio = empire_detail::ClampF(unitMaintPT / grossGoldPT, 0.0f, 4.0f);
 
         std::vector<Candidate> cands;
         cands.reserve(96);
@@ -1192,23 +1216,27 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
             Candidate c = MakeCandidate(u, static_cast<int>(ORDER_TRAIN), pCity->getX(), pCity->getY(),
                                         empire_detail::SafeStr(pkU->GetType(), "UNIT"));
             // FEAT_SCHEMA_V2: 100% pure raw factual observations (ZERO val / urgency / synergy!)
+            // P0-C Fix (GPT-6.2-Astra Autopsy):
+            //   - Unbounded Log1pNorm(num_settlers) so 6 vs 15 vs 48 Settlers NEVER alias!
+            //   - Factual distinct reachable revealedCitySites count (not a 1-bit unreachable alias!)
+            //   - Factual unitCostRatio = unit_maint / max(10, gross_gold) so 0.2x vs 6.4x bankruptcy is visible!
             const float unitStr1x = empire_detail::ClampF(
                 static_cast<float>(std::max(pkU->GetCombat(), pkU->GetRangedCombat())) / 60.0f, 0.0f, 2.5f);
             const float roleFact =
-                isSettler   ? (hasRevealedCitySite ? 1.0f : 0.0f) :
+                isSettler   ? empire_detail::ClampF(static_cast<float>(revealedCitySites) / 4.0f, 0.0f, 1.5f) :
                 isSpaceship ? 1.5f :
                 isCombat    ? unitStr1x :
                 isTrade     ? (summary.num_trade_units_total < summary.max_trade_routes ? 1.0f : 0.0f) :
                 isWorker    ? empire_detail::ClampF(static_cast<float>(summary.num_workers) / static_cast<float>(std::max(1, summary.num_cities)), 0.0f, 2.0f) :
                               0.0f;
             const float existFact =
-                isSettler ? empire_detail::ClampF(static_cast<float>(summary.num_settlers) / 3.0f, 0.0f, 2.0f) :
+                isSettler ? empire_detail::Log1pNorm(static_cast<float>(summary.num_settlers), 3.5f) :
                 isCombat  ? empire_detail::ClampF(static_cast<float>(summary.num_combat_units) / static_cast<float>(std::max(1, summary.num_cities * 2)), 0.0f, 2.5f) :
                 isTrade   ? empire_detail::ClampF(static_cast<float>(summary.num_trade_units_total) / static_cast<float>(std::max(1, summary.max_trade_routes)), 0.0f, 2.0f) :
                             0.0f;
             c.v2_feat[0] = turnsNorm;
             c.v2_feat[1] = costLog;
-            c.v2_feat[2] = (!pkU->IsNoMaintenance()) ? (nearSupplyCap ? 1.5f : 0.6f) : 0.0f;
+            c.v2_feat[2] = (!pkU->IsNoMaintenance()) ? unitCostRatio : 0.0f;
             c.v2_feat[3] = roleFact;
             c.v2_feat[4] = existFact;
             c.v2_feat[5] = nearSupplyCap ? 1.0f : 0.0f;

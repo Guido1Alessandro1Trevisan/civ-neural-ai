@@ -638,10 +638,12 @@ def _estimate_empire_vts_proxy(emp_feat: np.ndarray) -> float:
 
     # Smooth unhappiness penalty ONLY below -4 (hap = excess_happiness / 20.0 < -0.20)
     unhappy_pen = 0.22 * float(np.clip((-hap - 0.20) * 2.0, 0.0, 1.5))
-    # True-bankruptcy penalty when Treasury is empty/low and GPT < 0
+    # Unbounded log bankruptcy penalty (fixes P0 saturation at -60 GPT so -60 -> -200 -> -746 GPT
+    # keeps penalizing unit-maintenance bankruptcy spirals monotonically!)
+    neg_gpt = max(0.0, -gpt * 100.0)
     bankrupt_pen = (
-        (0.25 * float(np.clip(-gpt * 2.5, 0.0, 1.5)) if (gpt < 0.0 and gold_log < 0.35) else 0.0)
-        + 0.08 * float(np.clip(-gpt * 3.0, 0.0, 1.5))
+        (0.24 * math.log1p(neg_gpt / 25.0) if (gpt < 0.0 and gold_log < 0.35) else 0.0)
+        + 0.06 * math.log1p(neg_gpt / 30.0)
     )
     worker_bloat_pen = 0.05 * float(np.clip(wrk_per_city - 1.8, 0.0, 2.0))
     supply_pen = 0.12 * float(np.clip(supply_ratio - 1.0, 0.0, 1.0))
@@ -1188,24 +1190,13 @@ def cpp_fct1_to_rl_trajectory(
             continue
         by_seat.setdefault(dec.seat, []).append((dec, w))
 
-    # P1-2 Fix: On 6-seat self-play, cap recorded seats (e.g. max_seats_to_keep=2: Rank-1/winner + 1 random rival)
-    # so 6-seat self-play drops from 76.4% down to ~41% of trajectories while Fair Prince + Boss Ladder reaches ~59%!
+    # P0-A Fix (GPT-6.2-Astra Autopsy): Draw max_seats_to_keep seats UNIFORMLY AT RANDOM before reading outcomes!
+    # Never force-keep Rank-1 (which 3x-oversampled winners and discarded 80% of losing bankruptcy trajectories!).
     if max_seats_to_keep is not None and len(by_seat) > int(max_seats_to_keep):
         seat_keys = sorted(by_seat.keys())
         rng_s = np.random.default_rng(int(subsample_seed) ^ 0x5EA7)
-        top_seat = None
-        if external_rank_by_seat:
-            ranked_present = [s for s in seat_keys if s in external_rank_by_seat]
-            if ranked_present:
-                top_seat = min(ranked_present, key=lambda s: int(external_rank_by_seat[s]))
-        picked_seats: List[int] = []
-        if top_seat is not None:
-            picked_seats.append(top_seat)
-        rem = [s for s in seat_keys if s not in picked_seats]
-        need_more = max(0, int(max_seats_to_keep) - len(picked_seats))
-        if need_more > 0 and rem:
-            chosen_more = rng_s.choice(rem, size=min(need_more, len(rem)), replace=False)
-            picked_seats.extend(int(x) for x in chosen_more)
+        k_pick = min(int(max_seats_to_keep), len(seat_keys))
+        picked_seats = [int(x) for x in rng_s.choice(seat_keys, size=k_pick, replace=False)]
         by_seat = {s: by_seat[s] for s in sorted(picked_seats)}
 
     ordered_pairs: List[Tuple[int, CppDecisionFrame, CppWorldFrame]] = []
@@ -1354,11 +1345,15 @@ def cpp_fct1_to_rl_trajectory(
             if is_time_end:
                 if not ext_alive:
                     rw_all[last_idx] = -1.25
+                elif won_now:
+                    # Official TIME winner always receives >= +0.35 (never scored below a TIME loser!)
+                    rk_r = float(_VTS_TIME_RANK_REWARD[max(1, min(6, ext_rk))]) if ext_rk is not None else 0.35
+                    rw_all[last_idx] = max(0.35, rk_r)
                 elif ext_rk is not None:
                     rk_clamped = max(1, min(6, ext_rk))
-                    rw_all[last_idx] = float(_VTS_TIME_RANK_REWARD[rk_clamped])
+                    rw_all[last_idx] = min(0.15, float(_VTS_TIME_RANK_REWARD[rk_clamped]))
                 else:
-                    rw_all[last_idx] = 0.35 if won_now else -1.00
+                    rw_all[last_idx] = -1.00
                 trunc_all[last_idx] = False
             elif won_now:
                 # Genuine Non-Time Official Victory (SPACE / DOM / CULT / DIPLO) with speed bonus!
@@ -1376,9 +1371,13 @@ def cpp_fct1_to_rl_trajectory(
                 rw_all[last_idx] = 0.0
                 trunc_all[last_idx] = True
         else:
-            # P0-6 Fix: Missing FCT1 outcome -> NEVER blindly award +1.25; only mark eliminated or truncated!
+            # P0-6 Fix: Missing FCT1 outcome -> respect authoritative ext_won/ext_alive cleanly!
             if not ext_alive:
                 rw_all[last_idx] = -1.25
+                trunc_all[last_idx] = False
+            elif ext_won:
+                eng_won_all[last_idx] = True
+                rw_all[last_idx] = 1.00
                 trunc_all[last_idx] = False
             else:
                 rw_all[last_idx] = 0.0

@@ -1358,9 +1358,8 @@ def compute_balanced_cispo_loss(
     lo_s = 1.0 - clip_low_vec[dom_clamped]
     hi_s = 1.0 + clip_high_vec[dom_clamped]
     ratio_clipped = torch.minimum(torch.maximum(ratio, lo_s), hi_s)
-    surr1 = ratio * adv_norm
-    surr2 = ratio_clipped * adv_norm
-    cispo_step = -torch.minimum(surr1, surr2)
+    # P0-B Fix (GPT-6.2-Astra Autopsy): True detached-weight CISPO objective (never zero-grad past clip bounds!)
+    cispo_step = -(ratio_clipped.detach() * adv_norm.detach() * chosen_lp)
 
     cnt_d = torch.zeros(NUM_FC_DOMAINS, dtype=torch.float32, device=dev)
     cnt_d.index_add_(0, dom_clamped, torch.ones_like(cispo_step))
