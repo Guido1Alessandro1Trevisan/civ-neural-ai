@@ -1064,7 +1064,7 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
             const TeamTypes eTeam = kPlayer.getTeam();
             const int cx = pCity->getX();
             const int cy = pCity->getY();
-            const int cityArea = pCity->getArea();
+            const int cityArea = (pCity->plot() != NULL) ? pCity->plot()->getArea() : -1;
             const bool canEmbark = kPlayer.CanEmbark();
             int siteX[6];
             int siteY[6];
