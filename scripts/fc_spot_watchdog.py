@@ -112,7 +112,7 @@ def ensure_actor_running(
     bin_base = Path(binary_remote).name
     check_cmd = [
         "ssh", *SSH_OPTS, f"guido@{ip}",
-        f"pgrep -f '[r]un_fc_rl_production.py --mode actor.*{bin_base}' >/dev/null 2>&1 && [ \"$(pgrep -c -f '/bin/[c]iv5-headless.*{bin_base}' 2>/dev/null || echo 0)\" -ge 8 ] && echo ALIVE || echo DEAD",
+        f"pgrep -f '^python3.*run_fc_rl_production.py --mode actor.*{bin_base}' >/dev/null 2>&1 && [ \"$(pgrep -c -f '^/home/guido/civ5-work/bin/{bin_base}' 2>/dev/null || echo 0)\" -ge 8 ] && echo ALIVE || echo DEAD",
     ]
     try:
         p = subprocess.run(check_cmd, capture_output=True, text=True, timeout=15)
@@ -144,8 +144,8 @@ def ensure_actor_running(
             f"set -e; "
             f"mkdir -p /home/guido/civ5-work/bin /dev/shm/fc_rl_actor; "
             f"chmod +x {binary_remote}; "
-            f"for p in $(pgrep -f '[r]un_fc_rl_production.py' || true); do [ \"$p\" != \"$$\" ] && kill \"$p\" 2>/dev/null || true; done; "
-            f"pkill -9 -f '[c]iv5-headless-fc-pure' 2>/dev/null || true; "
+            f"pkill -f '^python3.*run_fc_rl_production.py' 2>/dev/null || true; "
+            f"pkill -9 -f '^/home/guido/civ5-work/bin/civ5-headless' 2>/dev/null || true; "
             f"rm -rf /dev/shm/fc_rl_actor/*; "
             f"LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libmimalloc.so.2 "
             f"MIMALLOC_ALLOW_LARGE_OS_PAGES=1 MIMALLOC_PURGE_DELAY=-1 "
