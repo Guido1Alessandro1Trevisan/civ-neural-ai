@@ -1328,8 +1328,8 @@ class FullControlRLLearner:
                 # explored subsystems (sub_id in {0, 1, 3}) against pre-update `log pi_{theta_pre}(a|s)`
                 # so exploration mixture eps never triggers false KL_SPIKE alarms at zero learner drift!
                 with torch.no_grad():
-                    kl_ref_lp_all = data["old_log_probs"].float().clone()
-                    sub_v = data["sub_id"][valid_idx]
+                    kl_ref_lp_all = data["old_log_probs"].to(device=self.device, dtype=torch.float32).clone()
+                    sub_v = data["sub_id"].to(device=self.device)[valid_idx]
                     mac_rel = torch.nonzero((sub_v == 0) | (sub_v == 1) | (sub_v == 3), as_tuple=False).squeeze(-1)
                     if mac_rel.numel() > 0:
                         mac_idx = valid_idx[mac_rel]
