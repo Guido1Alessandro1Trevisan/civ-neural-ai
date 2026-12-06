@@ -65,6 +65,7 @@ def run_match(job: Dict[str, Any]) -> Dict[str, Any]:
         env["MIMALLOC_PURGE_DELAY"] = "-1"
     env["CIV5_FULL_CONTROL_MASK"] = str(job["fc_mask"])
     env["CIV5_FC_WEIGHTS"] = job["seat0_model"]
+    env["CIV5_FC_FEAT_SCHEMA"] = "2"
     env["CIV5_FC_TEMP"] = str(job["temp"])
     if job.get("opp_model"):
         env["CIV5_FC_OPP_WEIGHTS"] = job["opp_model"]
@@ -99,8 +100,10 @@ def run_match(job: Dict[str, Any]) -> Dict[str, Any]:
                 if int(float(r.get("player", -1) or -1)) == 0:
                     s0_rows.append(r)
 
+    summary_valid = bool(rows_by_t and s0_rows)
     end_t = max(rows_by_t.keys()) if rows_by_t else 0
-    s0_200 = next((r for r in s0_rows if int(float(r.get("turn", 0) or 0)) == 200), s0_rows[-1] if s0_rows else {})
+    s0_200 = next((r for r in s0_rows if int(float(r.get("turn", 0) or 0)) == 200), None)
+    alive_t200 = (s0_200 is not None and int(float(s0_200.get("cities", 0) or 0)) > 0)
     s0_end = s0_rows[-1] if s0_rows else {}
 
     # Compute zero-wonder VTS rank of Seat 0
@@ -134,7 +137,7 @@ def run_match(job: Dict[str, Any]) -> Dict[str, Any]:
                 vts_rank = 6 if vv < 0 else rk
                 break
 
-    caps_by_s0 = lost_by_s0 = major_wars = 0
+    caps_by_s0 = lost_by_s0 = s0_wars = 0
     if ev_csv.is_file():
         for ln in ev_csv.read_text(encoding="utf-8", errors="replace").splitlines()[1:]:
             parts = ln.split(",")
@@ -145,14 +148,15 @@ def run_match(job: Dict[str, Any]) -> Dict[str, Any]:
             if parts[1] == "capture":
                 if a == 0: caps_by_s0 += 1
                 if b == 0: lost_by_s0 += 1
-            elif parts[1] == "war" and ln.endswith(",declared") and 0 <= a < 6 and 0 <= b < 6:
-                major_wars += 1
+            elif parts[1] == "war" and ln.endswith(",declared") and (a == 0 or b == 0) and 0 <= a < 6 and 0 <= b < 6:
+                s0_wars += 1
 
     local_db.unlink(missing_ok=True)
     return {
         "kind": job["kind"],
         "seed": job["seed"],
         "rc": p.returncode,
+        "summary_valid": summary_valid,
         "dt_s": round(dt, 1),
         "end_turn": end_t,
         "winner_seat": winner_seat,
@@ -161,12 +165,13 @@ def run_match(job: Dict[str, Any]) -> Dict[str, Any]:
         "s0_nt_win": (winner_seat == 0 and vic_type != "TIME"),
         "s0_vts_rk1": (vts_rank == 1),
         "s0_vts_rank": vts_rank,
-        "t200_c": int(float(s0_200.get("cities", 0) or 0)),
-        "t200_sci": int(float(s0_200.get("science", 0) or 0)),
-        "t200_wnd": int(float(s0_200.get("wonders", 0) or 0)),
+        "alive_t200": alive_t200,
+        "t200_c": int(float(s0_200.get("cities", 0) or 0)) if s0_200 else 0,
+        "t200_sci": int(float(s0_200.get("science", 0) or 0)) if s0_200 else 0,
+        "t200_wnd": int(float(s0_200.get("wonders", 0) or 0)) if s0_200 else 0,
         "caps_by_s0": caps_by_s0,
         "lost_by_s0": lost_by_s0,
-        "major_wars": major_wars,
+        "s0_wars": s0_wars,
     }
 
 
@@ -206,44 +211,60 @@ def main() -> int:
     print(f"\n=== FISHTEST HEAD-TO-HEAD NEURAL ELO & FAIL-FAST GATE ({len(results)} games in {wall_s:.1f}s) ===")
     summary: Dict[str, Any] = {}
     for kind in ("h2h_cand_s0", "h2h_anc_s0", "cp_fp", "cp_king"):
-        rs = [r for r in results if r["kind"] == kind and r["rc"] == 0]
+        rs = [r for r in results if r["kind"] == kind and r["rc"] == 0 and r.get("summary_valid", False)]
         n = max(1, len(rs))
         w = sum(r["s0_win"] for r in rs)
         nt = sum(r["s0_nt_win"] for r in rs)
         rk1 = sum(r["s0_vts_rk1"] for r in rs)
-        avg_rk = statistics.mean(r["s0_vts_rank"] for r in rs)
-        c200 = statistics.mean(r["t200_c"] for r in rs)
-        s200 = statistics.mean(r["t200_sci"] for r in rs)
-        w200 = statistics.mean(r["t200_wnd"] for r in rs)
+        avg_rk = statistics.mean(r["s0_vts_rank"] for r in rs) if rs else 6.0
+        rs_t200 = [r for r in rs if r.get("alive_t200", False)]
+        c200 = statistics.mean(r["t200_c"] for r in rs_t200) if rs_t200 else 0.0
+        s200 = statistics.mean(r["t200_sci"] for r in rs_t200) if rs_t200 else 0.0
+        w200 = statistics.mean(r["t200_wnd"] for r in rs_t200) if rs_t200 else 0.0
         caps = sum(r["caps_by_s0"] for r in rs)
         lost = sum(r["lost_by_s0"] for r in rs)
-        wars = statistics.mean(r["major_wars"] for r in rs)
-        summary[kind] = dict(n=len(rs), off_win=w, nt_win=nt, vts_rk1=rk1, avg_rk=round(avg_rk, 2), c200=round(c200, 2), s200=round(s200, 1), w200=round(w200, 2), caps=caps, lost=lost, wars=round(wars, 2))
-        print(f"  {kind:12s} (N={len(rs):2d}): off_win={w}/{len(rs)} ({100*w/n:4.1f}%) nt={nt} vts_rk1={rk1}/{len(rs)} ({100*rk1/n:4.1f}%) avg_rk={avg_rk:.2f} | T200(c={c200:.2f}, sci={s200:.1f}, wnd={w200:.2f}) | cap/lost={caps}/{lost} wars={wars:.1f}/g")
+        wars = statistics.mean(r["s0_wars"] for r in rs) if rs else 0.0
+        summary[kind] = dict(n=len(rs), alive_t200=len(rs_t200), off_win=w, nt_win=nt, vts_rk1=rk1, avg_rk=round(avg_rk, 2), c200=round(c200, 2), s200=round(s200, 1), w200=round(w200, 2), caps=caps, lost=lost, wars=round(wars, 2))
+        print(f"  {kind:12s} (N={len(rs):2d}, a200={len(rs_t200):2d}): off_win={w}/{len(rs)} ({100*w/n:4.1f}%) nt={nt} vts_rk1={rk1}/{len(rs)} ({100*rk1/n:4.1f}%) avg_rk={avg_rk:.2f} | T200(c={c200:.2f}, sci={s200:.1f}, wnd={w200:.2f}) | cap/lost={caps}/{lost} s0_wars={wars:.2f}/g")
 
-    # Paired Head-to-Head Net Score: Candidate Seat-0 VTS Rank vs Swapped Anchor Seat-0 VTS Rank
-    c_rk1 = summary["h2h_cand_s0"]["vts_rk1"]
-    a_rk1 = summary["h2h_anc_s0"]["vts_rk1"]
+    # Strict Paired Head-to-Head Scoring: require complete (cand_s0, anc_s0) pairs per seed!
+    c_by_s = {r["seed"]: r for r in results if r["kind"] == "h2h_cand_s0" and r["rc"] == 0 and r.get("summary_valid", False)}
+    a_by_s = {r["seed"]: r for r in results if r["kind"] == "h2h_anc_s0" and r["rc"] == 0 and r.get("summary_valid", False)}
+    common_seeds = sorted(set(c_by_s.keys()) & set(a_by_s.keys()))
+    pair_w = pair_l = pair_d = 0
+    for s in common_seeds:
+        cr, ar = c_by_s[s], a_by_s[s]
+        c_key = (1 if cr["s0_win"] else 0, -cr["s0_vts_rank"])
+        a_key = (1 if ar["s0_win"] else 0, -ar["s0_vts_rank"])
+        if c_key > a_key:
+            pair_w += 1
+        elif c_key < a_key:
+            pair_l += 1
+        else:
+            pair_d += 1
+    p_h2h = (pair_w + 0.5 * pair_d + 0.5) / max(1.0, len(common_seeds) + 1.0)
+    elo_delta = 400.0 * math.log10(p_h2h / max(1e-6, 1.0 - p_h2h))
     c_avg = summary["h2h_cand_s0"]["avg_rk"]
     a_avg = summary["h2h_anc_s0"]["avg_rk"]
-    # Convert paired win share into Elo delta (clamped for small N)
-    p_h2h = (c_rk1 + 0.5) / max(1.0, c_rk1 + a_rk1 + 1.0)
-    elo_delta = 400.0 * math.log10(p_h2h / max(1e-6, 1.0 - p_h2h))
-    print(f"\n  H2H NEURAL ELO DELTA (Cand vs Anchor): VTS_Rk1 {c_rk1} vs {a_rk1} | avg_rank {c_avg:.2f} vs {a_avg:.2f} -> est {elo_delta:+.0f} Elo")
+    print(f"\n  PAIRED H2H NEURAL ELO ({len(common_seeds)}/{args.n_seeds} pairs): W/L/D = {pair_w}/{pair_l}/{pair_d} | avg_rank {c_avg:.2f} vs {a_avg:.2f} -> est {elo_delta:+.0f} Elo")
 
-    # Fail-Fast Red Flags
+    # Fail-Fast Red Flags (including King CP regression & incomplete pairs)
     flags = []
-    if c_avg > a_avg + 0.25 and c_rk1 <= a_rk1:
+    if len(common_seeds) < max(4, args.n_seeds // 2):
+        flags.append("INCOMPLETE_H2H_PAIRS")
+    if elo_delta < -35.0 or (c_avg > a_avg + 0.25 and pair_w <= pair_l):
         flags.append("H2H_ELO_REGRESSION")
-    if summary["h2h_cand_s0"]["wars"] < 0.25 and summary["h2h_cand_s0"]["nt_win"] == 0:
+    if summary["h2h_cand_s0"]["wars"] < 0.15 and summary["h2h_cand_s0"]["nt_win"] == 0:
         flags.append("PASSIVE_MIRROR_COLLUSION")
     if summary["cp_fp"]["s200"] < 140.0 and summary["cp_fp"]["vts_rk1"] < 2:
         flags.append("CP_FP_REGRESSION")
+    if summary["cp_king"]["alive_t200"] < max(2, args.n_seeds // 4) and summary["cp_king"]["off_win"] == 0:
+        flags.append("CP_KING_COLLAPSE")
     verdict = "PASS" if not flags else f"FAIL_FAST({','.join(flags)})"
     print(f"  VERDICT: {verdict}")
 
-    Path(args.out_json).write_text(json.dumps({"summary": summary, "elo_delta": round(elo_delta, 1), "verdict": verdict, "results": results}, indent=2))
-    return 0
+    Path(args.out_json).write_text(json.dumps({"summary": summary, "paired_wld": [pair_w, pair_l, pair_d], "elo_delta": round(elo_delta, 1), "verdict": verdict, "results": results}, indent=2))
+    return 0 if not flags else 2
 
 
 if __name__ == "__main__":

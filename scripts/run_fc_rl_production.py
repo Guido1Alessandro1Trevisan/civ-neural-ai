@@ -424,6 +424,7 @@ class ProductionActorFleet:
             fc_mask = int(spec.get("fc_mask", 63))
             env["CIV5_FULL_CONTROL_MASK"] = str(fc_mask)
             env["CIV5_FC_WEIGHTS"] = str(pol_path)
+            env["CIV5_FC_FEAT_SCHEMA"] = "2"
             env["CIV5_FC_FCT1_PATH"] = str(fct1_path)
             env["CIV5_FC_TEMP"] = f"{float(spec.get('temp', 1.0)):.3f}"
             audit_path = gdir / "audit.json"

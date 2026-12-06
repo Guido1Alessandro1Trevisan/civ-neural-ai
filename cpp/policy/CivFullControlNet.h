@@ -2870,12 +2870,14 @@ public:
             return false;
         }
         // Per-Seat Historical PFSP League Self-Play: optional 2nd 8.37 MiB opponent weight buffer for Seats 1..5!
+        // Hard-fail if explicitly requested opponent weights fail to load (NEVER silently degrade H2H into self-play!).
         const char* oppWeightsEnv = std::getenv("CIV5_FC_OPP_WEIGHTS");
         if (oppWeightsEnv != NULL && oppWeightsEnv[0] != '\0') {
             if (m_oppModel.LoadFromFile(oppWeightsEnv)) {
                 m_recordSeat0Only = true;
             } else {
-                std::fprintf(stderr, "[FC-NET-WARN] failed to load CIV5_FC_OPP_WEIGHTS: %s (falling back to mirror)\n", oppWeightsEnv);
+                std::fprintf(stderr, "[FC-NET-FATAL] failed to load CIV5_FC_OPP_WEIGHTS: %s\n", oppWeightsEnv);
+                return false;
             }
         }
         const char* rec0Env = std::getenv("CIV5_FC_RECORD_SEAT0_ONLY");

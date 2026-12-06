@@ -4,6 +4,13 @@
 Takes .fct1 streams recorded with CIV5_FC_FEAT_SCHEMA=1 + CIV5_FC_RECORD_V2_FEAT=1
 (where action selection used u150 on v1 and recorded features are 100% pure raw FEAT_SCHEMA_V2)
 and adapts PureCivFormer cleanly in ~60 seconds on A100 without lobotomizing unchanged subsystems.
+
+Fixes from GPT-6.2-Astra pre-launch audit:
+  1. Strict game-level train/val split (zero duplicate leakage across splits).
+  2. Exact Algorithm-R reservoir sampling using true `seen_count[sub_id]`.
+  3. Strict `origin_code == 1 and not is_teacher` filtering (never trains on fallback/teacher rows).
+  4. Passes exact `map_w` (wrapped-map parity) and verifies exported `.cvfc` reload parity (< 1e-5 fp32).
+  5. Refuses to export on empty/undersized dataset (`n_tr >= 10_000`).
 """
 from __future__ import annotations
 
@@ -13,7 +20,7 @@ import random
 import time
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 import numpy as np
 import torch
@@ -27,75 +34,14 @@ from civ_ai.civ5.models.pure_civformer import (
 from civ_ai.civ5.training.fct1_stream_reader import read_cpp_fct1_stream
 
 
-def load_dataset(fct1_glob: str, max_per_sub: int = 120_000) -> Dict[str, np.ndarray]:
-    paths = sorted(glob.glob(fct1_glob))
-    assert paths, f"No .fct1 files matched {fct1_glob}"
-
-    by_sub: Dict[int, List[tuple]] = defaultdict(list)
-    rng = random.Random(42)
-    zero_mem = np.zeros((64,), dtype=np.float16)
-
-    for p in paths:
-        try:
-            st = read_cpp_fct1_stream(p)
-        except Exception as exc:
-            print(f"[distill] skip {p}: {exc}", flush=True)
-            continue
-        w_map = {(w.seat, w.world_epoch_id): w for w in st.worlds}
-        for d in st.decisions:
-            if d.num_cands < 2 or d.chosen_idx < 0 or d.chosen_idx >= d.num_cands:
-                continue
-            w = w_map.get((d.seat, d.world_epoch_id))
-            if w is None:
-                continue
-            lst = by_sub[int(d.sub_id)]
-            mp = w.mem.astype(np.float16) if w.mem is not None else zero_mem
-            item = (
-                w.type_id,
-                w.mask,
-                w.feat.astype(np.float16),
-                w.hex_qr,
-                w.rel_id,
-                mp,
-                int(d.sub_id),
-                d.act_feat.astype(np.float16),
-                d.act_qr,
-                d.cand_verb,
-                d.cand_ptr,
-                d.cand_rel_qr,
-                d.cand_feat.astype(np.float16),
-                int(d.num_cands),
-                int(d.chosen_idx),
-            )
-            if len(lst) < max_per_sub:
-                lst.append(item)
-            else:
-                j = rng.randrange(len(lst) + 1)
-                if j < max_per_sub:
-                    lst[j] = item
-
-    samples: List[tuple] = []
-    sub_counts: Dict[int, int] = {}
-    for sub_id, lst in sorted(by_sub.items()):
-        sub_counts[sub_id] = len(lst)
-        if sub_id == 1:
-            # Upweight CITY_PRODUCTION (2x) so v2 building/unit production adaptation is rock-solid
-            samples.extend(lst * 2)
-        elif sub_id in (11, 2, 9):
-            rng.shuffle(lst)
-            samples.extend(lst[:80_000])
-        else:
-            samples.extend(lst)
-
-    rng.shuffle(samples)
+def _pack_samples(samples: List[tuple]) -> Dict[str, np.ndarray]:
     N = len(samples)
-    print(f"[distill] loaded {N} balanced decisions from {len(paths)} files | raw sub_counts={sub_counts}", flush=True)
-
     w_type = np.zeros((N, 64), dtype=np.int64)
     w_mask = np.zeros((N, 64), dtype=np.bool_)
     w_feat = np.zeros((N, 64, 24), dtype=np.float16)
     w_hex = np.zeros((N, 64, 2), dtype=np.int16)
     w_rel = np.zeros((N, 64, 64), dtype=np.uint8)
+    w_mapw = np.zeros((N,), dtype=np.int32)
     mem_prev = np.zeros((N, 64), dtype=np.float16)
     sub_id_arr = np.zeros((N,), dtype=np.int64)
     act_feat = np.zeros((N, 16), dtype=np.float16)
@@ -108,12 +54,13 @@ def load_dataset(fct1_glob: str, max_per_sub: int = 120_000) -> Dict[str, np.nda
     chosen = np.zeros((N,), dtype=np.int64)
 
     for i, s in enumerate(samples):
-        wt, wm, wf, wh, wr, mp, sid, af, aqr, cv, cp, cr, cf, nc, ch = s
+        wt, wm, wf, wh, wr, mw, mp, sid, af, aqr, cv, cp, cr, cf, nc, ch = s
         w_type[i] = wt
         w_mask[i] = wm
         w_feat[i] = wf
         w_hex[i] = wh
         w_rel[i] = wr
+        w_mapw[i] = mw
         mem_prev[i] = mp
         sub_id_arr[i] = sid
         act_feat[i] = af
@@ -131,6 +78,7 @@ def load_dataset(fct1_glob: str, max_per_sub: int = 120_000) -> Dict[str, np.nda
         "w_feat": w_feat,
         "w_hex": w_hex,
         "w_rel": w_rel,
+        "w_mapw": w_mapw,
         "mem_prev": mem_prev,
         "sub_id": sub_id_arr,
         "act_feat": act_feat,
@@ -142,6 +90,73 @@ def load_dataset(fct1_glob: str, max_per_sub: int = 120_000) -> Dict[str, np.nda
         "cand_mask": cand_mask,
         "chosen": chosen,
     }
+
+
+def _collect_from_files(
+    paths: List[str],
+    max_per_sub: int,
+    upsample_prod: bool,
+    rng: random.Random,
+) -> Tuple[Dict[str, np.ndarray], Dict[int, int]]:
+    by_sub: Dict[int, List[tuple]] = defaultdict(list)
+    seen_sub: Dict[int, int] = defaultdict(int)
+    zero_mem = np.zeros((64,), dtype=np.float16)
+
+    for p in paths:
+        try:
+            st = read_cpp_fct1_stream(p)
+        except Exception as exc:
+            print(f"[distill] skip {p}: {exc}", flush=True)
+            continue
+        w_map = {(w.seat, w.world_epoch_id): w for w in st.worlds}
+        for d in st.decisions:
+            if d.is_teacher or int(d.origin_code) != 1:
+                continue
+            if d.num_cands < 2 or d.num_cands > 64 or d.chosen_idx < 0 or d.chosen_idx >= d.num_cands:
+                continue
+            w = w_map.get((d.seat, d.world_epoch_id))
+            if w is None:
+                continue
+            sid = int(d.sub_id)
+            seen_sub[sid] += 1
+            mp = w.mem.astype(np.float16) if w.mem is not None else zero_mem
+            item = (
+                w.type_id,
+                w.mask,
+                w.feat.astype(np.float16),
+                w.hex_qr,
+                w.rel_id,
+                int(w.effective_map_w),
+                mp,
+                sid,
+                d.act_feat.astype(np.float16),
+                d.act_qr,
+                d.cand_verb,
+                d.cand_ptr,
+                d.cand_rel_qr,
+                d.cand_feat.astype(np.float16),
+                int(d.num_cands),
+                int(d.chosen_idx),
+            )
+            lst = by_sub[sid]
+            if len(lst) < max_per_sub:
+                lst.append(item)
+            else:
+                j = rng.randrange(seen_sub[sid])
+                if j < max_per_sub:
+                    lst[j] = item
+
+    samples: List[tuple] = []
+    for sid, lst in sorted(by_sub.items()):
+        if upsample_prod and sid == 1:
+            samples.extend(lst * 2)
+        elif upsample_prod and sid in (11, 2, 9):
+            rng.shuffle(lst)
+            samples.extend(lst[:80_000])
+        else:
+            samples.extend(lst)
+    rng.shuffle(samples)
+    return _pack_samples(samples), dict(seen_sub)
 
 
 def main() -> int:
@@ -156,10 +171,20 @@ def main() -> int:
     args = ap.parse_args()
 
     t0 = time.monotonic()
-    ds = load_dataset(args.fct1_glob)
-    N = ds["chosen"].shape[0]
-    n_val = min(16_384, max(2048, N // 20))
-    n_tr = N - n_val
+    all_paths = sorted(glob.glob(args.fct1_glob))
+    assert len(all_paths) >= 10, f"Need >= 10 .fct1 files, got {len(all_paths)}"
+    rng = random.Random(42)
+    rng.shuffle(all_paths)
+    n_val_files = max(4, len(all_paths) // 10)
+    val_paths = all_paths[:n_val_files]
+    tr_paths = all_paths[n_val_files:]
+
+    tr_ds, tr_seen = _collect_from_files(tr_paths, max_per_sub=120_000, upsample_prod=True, rng=rng)
+    va_ds, va_seen = _collect_from_files(val_paths, max_per_sub=4_000, upsample_prod=False, rng=rng)
+    n_tr = int(tr_ds["chosen"].shape[0])
+    n_va = int(va_ds["chosen"].shape[0])
+    assert n_tr >= 10_000 and n_va >= 500, f"Undersized dataset: n_tr={n_tr} n_va={n_va}"
+    print(f"[distill] game-split: tr={len(tr_paths)} files ({n_tr} rows, seen={tr_seen}) | va={len(val_paths)} files ({n_va} rows)", flush=True)
 
     device = torch.device(args.device)
     model: PureCivFormer = load_cvfc_binary(args.init_cvfc, device="cpu").to(device)
@@ -167,7 +192,6 @@ def main() -> int:
         if model.world_type_emb.weight.shape[0] > 11:
             model.world_type_emb.weight[11].zero_()
 
-    # Higher LR on cand_fc1 + action_blocks + logit_out, gentle 0.25x LR on world encoder
     fast_params, slow_params = [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
@@ -186,7 +210,7 @@ def main() -> int:
     total_steps = args.epochs * ((n_tr + args.batch_size - 1) // args.batch_size)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, total_steps), eta_min=args.lr * 0.05)
 
-    def _run_batch(idx: np.ndarray):
+    def _run_batch(ds: Dict[str, np.ndarray], idx: np.ndarray, m_ref: PureCivFormer = model):
         wt = torch.from_numpy(ds["w_type"][idx]).to(device, non_blocking=True)
         wm = torch.from_numpy(ds["w_mask"][idx]).to(device, non_blocking=True)
         wf = torch.from_numpy(ds["w_feat"][idx]).to(device, dtype=torch.float32, non_blocking=True)
@@ -202,16 +226,20 @@ def main() -> int:
         cf = torch.from_numpy(ds["cand_feat"][idx]).to(device, dtype=torch.float32, non_blocking=True)
         cm = torch.from_numpy(ds["cand_mask"][idx]).to(device, non_blocking=True)
         ch = torch.from_numpy(ds["chosen"][idx]).to(device, non_blocking=True)
+        # All Small games share map_w (typically 66) — pass exact mode map_w for cylindrical wrap parity
+        mw_vals = ds["w_mapw"][idx]
+        map_w = int(np.median(mw_vals)) if mw_vals.size > 0 else 0
 
-        H_world, _, _ = model.encode_world(
+        H_world, _, _ = m_ref.encode_world(
             world_feat=wf,
             world_type=wt,
             world_mask=wm,
             world_hex_qr=wh,
             world_rel=wr,
             mem_prev=mp,
+            map_w=map_w,
         )
-        logits = model.score_actions(
+        logits = m_ref.score_actions(
             H_world=H_world,
             world_mask=wm,
             world_hex_qr=wh,
@@ -223,22 +251,23 @@ def main() -> int:
             cand_ptr=cp,
             cand_rel_qr=cr,
             cand_mask=cm,
+            map_w=map_w,
         )
         logits = logits.masked_fill(~cm, -1e9)
         loss = F.cross_entropy(logits, ch)
         acc = (logits.argmax(dim=-1) == ch).float().mean()
-        return loss, acc, sid, (logits.argmax(dim=-1) == ch)
+        return loss, acc, sid, (logits.argmax(dim=-1) == ch), logits
 
     def _eval(tag: str) -> None:
         model.eval()
-        val_idx = np.arange(n_tr, N)
+        val_idx = np.arange(n_va)
         tot_loss, tot_acc, n_b = 0.0, 0.0, 0
         prod_ok, prod_n = 0, 0
         unit_ok, unit_n = 0, 0
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
             for s in range(0, len(val_idx), args.batch_size):
                 b = val_idx[s : s + args.batch_size]
-                l, a, sid, hit = _run_batch(b)
+                l, a, sid, hit, _ = _run_batch(va_ds, b)
                 tot_loss += float(l.item())
                 tot_acc += float(a.item())
                 n_b += 1
@@ -268,7 +297,7 @@ def main() -> int:
             b = tr_idx[s : s + args.batch_size]
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                loss, _, _, _ = _run_batch(b)
+                loss, _, _, _, _ = _run_batch(tr_ds, b)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
@@ -279,8 +308,20 @@ def main() -> int:
 
     out_p = Path(args.out_cvfc)
     out_p.parent.mkdir(parents=True, exist_ok=True)
+    model.eval()
     export_cvfc_binary(model.cpu(), out_p)
-    print(f"[distill] exported {out_p} in {time.monotonic() - t0:.1f}s", flush=True)
+
+    # Exact fp32 reload parity check on exported .cvfc
+    model.to(device)
+    reloaded = load_cvfc_binary(str(out_p), device="cpu").to(device).eval()
+    chk_idx = np.arange(min(64, n_va))
+    with torch.no_grad():
+        _, _, _, _, l1 = _run_batch(va_ds, chk_idx, m_ref=model)
+        _, _, _, _, l2 = _run_batch(va_ds, chk_idx, m_ref=reloaded)
+        cm = torch.from_numpy(va_ds["cand_mask"][chk_idx]).to(device)
+        max_diff = float((l1[cm] - l2[cm]).abs().max().item())
+    assert max_diff < 1e-5, f"CVFC export reload mismatch: max_abs_diff={max_diff}"
+    print(f"[distill] exported {out_p} (reload fp32 max_abs_diff={max_diff:.2e}) in {time.monotonic() - t0:.1f}s", flush=True)
     return 0
 
 
