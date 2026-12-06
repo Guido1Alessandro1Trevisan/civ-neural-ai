@@ -105,13 +105,14 @@ def ensure_actor_running(
     learner_url: str,
     binary_remote: str,
     script_local: str,
-    binary_source_host: str,
+    staged_binary: str,
 ) -> bool:
     if not ip:
         return False
+    bin_base = Path(binary_remote).name
     check_cmd = [
         "ssh", *SSH_OPTS, f"guido@{ip}",
-        "pgrep -f 'run_fc_rl_production.py --mode actor' >/dev/null 2>&1 && [ \"$(pgrep -c civ5-headless 2>/dev/null || echo 0)\" -ge 8 ] && echo ALIVE || echo DEAD",
+        f"pgrep -f 'run_fc_rl_production.py --mode actor.*{bin_base}' >/dev/null 2>&1 && [ \"$(pgrep -c -f '{bin_base}' 2>/dev/null || echo 0)\" -ge 8 ] && echo ALIVE || echo DEAD",
     ]
     try:
         p = subprocess.run(check_cmd, capture_output=True, text=True, timeout=15)
@@ -129,10 +130,10 @@ def ensure_actor_running(
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20, check=False,
         )
         # Always sync latest staged binary on actor (re)launch (23 MB over GCP VPC = ~0.2s, guarantees 100% version parity!)
-        if Path("/tmp/v15_stage/civ5-headless-fc-pure-v15-avx2").is_file():
+        if staged_binary and Path(staged_binary).is_file():
             subprocess.run(["ssh", *SSH_OPTS, f"guido@{ip}", "mkdir -p /home/guido/civ5-work/bin"], timeout=15, check=False)
             subprocess.run(
-                ["scp", *SSH_OPTS, "/tmp/v15_stage/civ5-headless-fc-pure-v15-avx2", f"guido@{ip}:{binary_remote}.tmp"],
+                ["scp", *SSH_OPTS, staged_binary, f"guido@{ip}:{binary_remote}.tmp"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45, check=False,
             )
             subprocess.run(
@@ -144,7 +145,7 @@ def ensure_actor_running(
             f"mkdir -p /home/guido/civ5-work/bin /dev/shm/fc_rl_actor; "
             f"chmod +x {binary_remote}; "
             f"for p in $(pgrep -f 'run_fc_rl_production.py' || true); do [ \"$p\" != \"$$\" ] && kill \"$p\" 2>/dev/null || true; done; "
-            f"pkill -9 -x civ5-headless-fc-pure-v15-avx2 2>/dev/null || true; "
+            f"pkill -9 -f 'civ5-headless-fc-pure' 2>/dev/null || true; "
             f"rm -rf /dev/shm/fc_rl_actor/*; "
             f"LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libmimalloc.so.2 "
             f"MIMALLOC_ALLOW_LARGE_OS_PAGES=1 MIMALLOC_PURGE_DELAY=-1 "
@@ -169,9 +170,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="60-second GCP Spot Watchdog for FC RL Fleet")
     ap.add_argument("--project", default="reinforcenow")
     ap.add_argument("--learner-url", default="http://10.128.0.6:8765")
-    ap.add_argument("--binary", default="/home/guido/civ5-work/bin/civ5-headless-fc-pure-v15-avx2")
+    ap.add_argument("--binary", default="/home/guido/civ5-work/bin/civ5-headless-fc-pure-v18-avx2")
+    ap.add_argument("--staged-binary", default="/tmp/v18_stage/civ5-headless-fc-pure-v18-avx2")
     ap.add_argument("--script", default="/home/guido/civ/scripts/run_fc_rl_production.py")
-    ap.add_argument("--binary-source-host", default="10.128.0.2")
     ap.add_argument("--interval", type=int, default=60)
     ap.add_argument("--max-dead-checks", type=int, default=3)
     args = ap.parse_args()
@@ -213,7 +214,7 @@ def main() -> int:
             elif status == "RUNNING":
                 if ensure_actor_running(
                     name, info["ip"], workers, args.learner_url,
-                    args.binary, args.script, args.binary_source_host,
+                    args.binary, args.script, args.staged_binary,
                 ):
                     active_vms += 1
                     active_vcpus += vcpus
