@@ -28,7 +28,7 @@ MAPS = ("Pangaea.lua", "Continents.lua", "Archipelago.lua")
 
 # 96 balanced save specs across all training strata (selecting peaceful expansion T45..T115
 # AND visible-invasion / hard-CP defense T55..T150 strictly from information at fork_turn!)
-STRATUM_PLAN = [
+STRATUM_PLAN_V19 = [
     # (rung_name, opp_kind, fc_mask, opp_h, opp_pct, count, fork_turns)
     ("fair_prince",     "cp",          1,  "HANDICAP_PRINCE",   100, 24, (45, 65, 85, 110)),
     ("self_play_6seat", "self_play",   63, "HANDICAP_PRINCE",   100, 16, (50, 75, 100, 130)),
@@ -39,6 +39,22 @@ STRATUM_PLAN = [
     ("immortal_100",    "cp",          1,  "HANDICAP_IMMORTAL", 100,  8, (50, 75, 100)),
     ("deity_100",       "cp",          1,  "HANDICAP_DEITY",    100,  8, (45, 65, 85)),
 ]
+
+# v20 Astra-Upgraded Bank (160 saves, seeds 8_500_001+):
+#   50% Early Opening Forks (T15..T45, BEFORE T29 Wonder-spam lock-in & BEFORE T50 Deity eliminations!)
+#   50% Pivotal Midgame Forks (T55..T125, preserving proven v19 +218 VTS-Elo signal!)
+STRATUM_PLAN_V20 = [
+    # (rung_name, opp_kind, fc_mask, opp_h, opp_pct, count, fork_turns)
+    ("fair_prince",     "cp",          1,  "HANDICAP_PRINCE",   100, 32, (15, 25, 35, 45, 65, 85, 105, 125)),
+    ("self_play_6seat", "self_play",   63, "HANDICAP_PRINCE",   100, 24, (15, 25, 35, 45, 65, 85, 105, 125)),
+    ("league_pfsp",     "league_pfsp", 63, "HANDICAP_PRINCE",   100, 24, (15, 25, 35, 45, 65, 85, 105, 125)),
+    ("vs_m13",          "m13",         1,  "HANDICAP_PRINCE",   100, 16, (15, 25, 35, 45, 65, 85, 105, 125)),
+    ("king_100",        "cp",          1,  "HANDICAP_KING",     100, 20, (15, 25, 35, 45, 65, 85, 105, 125)),
+    ("emperor_100",     "cp",          1,  "HANDICAP_EMPEROR",  100, 16, (15, 25, 35, 45, 60, 80, 100, 120)),
+    ("immortal_100",    "cp",          1,  "HANDICAP_IMMORTAL", 100, 16, (15, 25, 35, 45, 60, 75,  90, 110)),
+    ("deity_100",       "cp",          1,  "HANDICAP_DEITY",    100, 12, (15, 25, 35, 40, 50, 65)),
+]
+STRATUM_PLAN = STRATUM_PLAN_V19
 
 
 def _load_m13_env(m13_dir: Path) -> Dict[str, str]:
@@ -164,6 +180,7 @@ def main() -> int:
     ap.add_argument("--lua-root", default="/home/guido/civ5-work/data/lua")
     ap.add_argument("--m13-dir", default="/home/guido/civ5-work/fc_code/weights/milestones/m13_w2_ctrl_emp8")
     ap.add_argument("--out-dir", default="/tmp/v19_save_bank")
+    ap.add_argument("--profile", choices=("v19", "v20"), default="v19")
     ap.add_argument("--workers", type=int, default=96)
     args = ap.parse_args()
 
@@ -172,9 +189,10 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     m13_env = _load_m13_env(Path(args.m13_dir))
 
+    plan = STRATUM_PLAN_V20 if args.profile == "v20" else STRATUM_PLAN_V19
     jobs: List[Dict[str, Any]] = []
-    seed_cur = 8_000_001
-    for rname, opp_kind, fc_mask, opp_h, opp_pct, cnt, fturns in STRATUM_PLAN:
+    seed_cur = 8_500_001 if args.profile == "v20" else 8_000_001
+    for rname, opp_kind, fc_mask, opp_h, opp_pct, cnt, fturns in plan:
         for i in range(cnt):
             ft = fturns[i % len(fturns)]
             mp = MAPS[seed_cur % len(MAPS)]

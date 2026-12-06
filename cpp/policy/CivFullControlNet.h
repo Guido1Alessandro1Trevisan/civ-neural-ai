@@ -2890,6 +2890,11 @@ public:
         } else if (usedMacDefault) {
             CivFC::GetDefaultBrain().SetTemperature(0.25f);
         }
+        const char* macroEpsEnv = std::getenv("CIV5_FC_MACRO_EPS");
+        if (macroEpsEnv != NULL && macroEpsEnv[0] != '\0') {
+            const float meps = static_cast<float>(std::atof(macroEpsEnv));
+            CivFC::GetDefaultBrain().SetMacroExploreEps(meps, m_recordSeat0Only);
+        }
         CivFC::GetDefaultBrain().SetNeuralScorer(&FullControlNetRuntime::ScoreForFullControl, this);
         const char* fct1Env = std::getenv("CIV5_FC_FCT1_PATH");
         if (fct1Env != NULL && fct1Env[0] != '\0') {

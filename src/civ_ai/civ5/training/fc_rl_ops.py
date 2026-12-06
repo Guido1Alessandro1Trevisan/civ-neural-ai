@@ -1260,6 +1260,7 @@ def compute_balanced_cispo_loss(
     critic_only: bool = False,
     update_ema_stats: bool = True,
     sample_temp: Optional[torch.Tensor] = None,
+    kl_ref_log_probs: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Dict[str, Any]]:
     """Compute balanced Full-Control CISPO + BC/R-NaD KL + Entropy + 51-bin HL-Gauss loss.
 
@@ -1409,7 +1410,12 @@ def compute_balanced_cispo_loss(
 
     # Single batched GPU -> CPU telemetry readback (0 extra sync stalls!)
     with torch.no_grad():
-        approx_kl_step = (ratio - 1.0) - log_r
+        if kl_ref_log_probs is not None:
+            kl_ref_t = kl_ref_log_probs.to(device=dev, dtype=torch.float32).reshape(-1)
+            log_r_kl = (chosen_lp - kl_ref_t).clamp(-20.0, 20.0)
+            approx_kl_step = (torch.exp(log_r_kl) - 1.0) - log_r_kl
+        else:
+            approx_kl_step = (ratio - 1.0) - log_r
         clip_hit_step = ((ratio < lo_s) | (ratio > hi_s)).float()
         non_forced = (log_num_valid > 1e-4).float()
         h_over_logk_step = torch.where(

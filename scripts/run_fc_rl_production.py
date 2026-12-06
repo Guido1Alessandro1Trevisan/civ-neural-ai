@@ -460,6 +460,9 @@ class ProductionActorFleet:
             env["CIV5_FC_FEAT_SCHEMA"] = "2"
             env["CIV5_FC_FCT1_PATH"] = str(fct1_path)
             env["CIV5_FC_TEMP"] = f"{float(spec.get('temp', 1.0)):.3f}"
+            meps = float(spec.get("macro_eps", 0.0) or 0.0)
+            if meps > 0.0:
+                env["CIV5_FC_MACRO_EPS"] = f"{meps:.4f}"
             audit_path = gdir / "audit.json"
             env["CIV5_FC_AUDIT_PATH"] = str(audit_path)
 
@@ -1000,14 +1003,26 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         opp_kind, fc_mask, h, pct, rlabel = "cp", 1, opp_h, opp_pct, rung_name
 
                 mid = f"{run_tag}_m{mc:07d}"
-                # P1-2 Fix: Harmonize CP sampling temp to 0.65 (was 0.35 -> 2.86x grad & 8.16x KL spike!)
-                spec_temp = 0.75 if opp_kind in ("self_play", "league_pfsp") else 0.65
+                # v20 Pure-RL Exploration: uniform T=0.75 across all rungs + logged macro_eps mixture!
+                spec_temp = 0.75
+                spec_macro_eps = max(0.0, min(0.25, float(getattr(args, "macro_eps", 0.0))))
                 spec_temp_by_mid[mid] = spec_temp
                 if len(spec_temp_by_mid) > 8192:
                     # Prune oldest half without stalling
                     for _old_k in list(spec_temp_by_mid.keys())[:4096]:
                         spec_temp_by_mid.pop(_old_k, None)
-                # Decoupled full-game horizon check (fixes mc % 100 confound so hard CP rungs get identical 360T share!)
+
+                # Astra P0-1 Fix: Independent 64-bit SplitMix hashes (ZERO `mc % 100` rung aliasing!)
+                # Guarantees unbiased save-fork, late-era, and full-horizon coverage across ALL 8 rungs!
+                def _smix64(val: int) -> int:
+                    z = (val + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+                    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+                    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+                    return (z ^ (z >> 31)) & 0xFFFFFFFFFFFFFFFF
+
+                h_mode = _smix64(mc * 1000003 + 17) % 100
+                h_full = _smix64(mc * 2000003 + 53) % 100
+                h_pick = _smix64(mc * 3000017 + 97)
                 late_era = ""
                 load_save_id = ""
                 load_save_sha = ""
@@ -1015,26 +1030,32 @@ def run_production_learner(args: argparse.Namespace) -> int:
                 is_save_fork = False
                 late_pct = int(round(100.0 * float(getattr(args, "late_era_prob", 0.0))))
                 sf_pct = int(round(100.0 * float(getattr(args, "save_fork_prob", 0.0))))
-                if sf_pct > 0 and save_bank_by_rung.get(rlabel) and ((mc * 43 + 11) % 100) < sf_pct:
+                full_pct = int(round(100.0 * float(args.genuine_ending_prob)))
+                is_full_game = (h_full < full_pct)
+                abs_target = int(args.full_turns) if is_full_game else int(args.turns)
+
+                if sf_pct > 0 and save_bank_by_rung.get(rlabel) and h_mode < sf_pct:
                     # Within-stratum Saved-Position Practice: matches exact opponent/difficulty & absolute horizon!
-                    cand_saves = save_bank_by_rung[rlabel]
-                    s_ent = cand_saves[(mc // 3) % len(cand_saves)]
-                    load_save_id = str(s_ent["save_id"])
-                    load_save_sha = str(s_ent.get("sha256", ""))
-                    fork_turn = int(s_ent["fork_turn"])
-                    m_script = str(s_ent["map"])
-                    is_save_fork = True
-                    is_full_game = (((mc * 31 + 17) % 100) < int(round(100.0 * float(args.genuine_ending_prob))))
-                    abs_target = int(args.full_turns) if is_full_game else int(args.turns)
-                    ep_turns = max(20, abs_target - fork_turn)
-                elif late_pct > 0 and ((mc * 37) % 100) < late_pct:
-                    late_eras = ("ERA_INDUSTRIAL", "ERA_MODERN", "ERA_ATOMIC")
-                    late_era = late_eras[(mc // 3) % len(late_eras)]
+                    # Filter saves strictly earlier than abs_target - 30 (never silently extend short horizons!)
+                    elig_saves = [s for s in save_bank_by_rung[rlabel] if int(s["fork_turn"]) <= abs_target - 30]
+                    if elig_saves:
+                        s_ent = elig_saves[h_pick % len(elig_saves)]
+                        load_save_id = str(s_ent["save_id"])
+                        load_save_sha = str(s_ent.get("sha256", ""))
+                        fork_turn = int(s_ent["fork_turn"])
+                        m_script = str(s_ent["map"])
+                        is_save_fork = True
+                        ep_turns = abs_target - fork_turn
+                    else:
+                        ep_turns = abs_target
+                elif late_pct > 0 and h_mode >= sf_pct and h_mode < (sf_pct + late_pct):
+                    # Backwards-Closing Late-Era Curriculum (real BNW equal.db enums:
+                    # ERA_FUTURE=Information 70T, ERA_POSTMODERN=Atomic 95T, ERA_MODERN=Modern 130T)
+                    late_eras = (("ERA_FUTURE", 70), ("ERA_POSTMODERN", 95), ("ERA_MODERN", 130))
+                    late_era, ep_turns = late_eras[h_pick % len(late_eras)]
                     is_full_game = True
-                    ep_turns = 120
                 else:
-                    is_full_game = (((mc * 31 + 17) % 100) < int(round(100.0 * float(args.genuine_ending_prob))))
-                    ep_turns = int(args.full_turns) if is_full_game else int(args.turns)
+                    ep_turns = abs_target
                 specs.append(
                     {
                         "match_id": mid,
@@ -1061,6 +1082,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         "is_full_game": is_full_game,
                         "seed": seed,
                         "temp": spec_temp,
+                        "macro_eps": spec_macro_eps,
                     }
                 )
         return specs
@@ -1704,6 +1726,7 @@ def main() -> int:
     ap.add_argument("--late-era-prob", type=float, default=0.0)
     ap.add_argument("--save-fork-dir", default="", help="Directory containing manifest.json + .Civ5Save.gz files for Saved-Position Practice")
     ap.add_argument("--save-fork-prob", type=float, default=0.0, help="Fraction of matches per stratum started from curated midgame save-forks")
+    ap.add_argument("--macro-eps", type=float, default=0.0, help="Logged uniform legal-action exploration mixture eps on macro subsystems (CIV5_FC_MACRO_EPS)")
     ap.add_argument("--disable-auto-promote", action="store_true")
     ap.add_argument("--max-updates", type=int, default=0)
     ap.add_argument("--max-minutes", type=float, default=110.0)

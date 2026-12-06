@@ -124,6 +124,7 @@ def run_single_game(job: Dict[str, Any]) -> Dict[str, Any]:
         env["MIMALLOC_PURGE_DELAY"] = "-1"
     env["CIV5_FULL_CONTROL_MASK"] = "1"
     env["CIV5_FC_WEIGHTS"] = job["model"]
+    env["CIV5_FC_FEAT_SCHEMA"] = str(job.get("feat_schema", 2))
     env["CIV5_FC_TEMP"] = "0.0"
     if job.get("record_fct1"):
         env["CIV5_FC_FCT1_PATH"] = str(gdir / "g.fct1")
@@ -274,6 +275,7 @@ def main() -> int:
     ap.add_argument("--timeout", type=int, default=900)
     ap.add_argument("--work-dir", default="/tmp/fc_eval_360t")
     ap.add_argument("--out-json", required=True)
+    ap.add_argument("--feat-schema", type=int, default=2)
     ap.add_argument("--keep-artifacts", action="store_true")
     ap.add_argument("--record-fct1", action="store_true", help="Record g.fct1 + audit.json for exact Science-Funnel & Nuance diagnostics")
     ap.add_argument("--sealed", action="store_true", help="Explicitly required to touch 900001..900036")
@@ -299,6 +301,7 @@ def main() -> int:
                 "turns": args.turns,
                 "timeout": args.timeout,
                 "work_dir": args.work_dir,
+                "feat_schema": args.feat_schema,
                 "keep_artifacts": args.keep_artifacts,
                 "record_fct1": args.record_fct1,
             })

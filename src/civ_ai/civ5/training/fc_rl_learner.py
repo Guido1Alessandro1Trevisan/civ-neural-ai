@@ -1314,13 +1314,39 @@ class FullControlRLLearner:
         if valid_idx.numel() > 0 and turn_idx.numel() > 0:
             # P0-B Fix (GPT-6.2-Astra Autopsy): Update per-domain advantage normalizer ONCE over the
             # entire valid batch before PPO epochs (never on only a single stratified minibatch!).
-            if not self.actor_frozen and self.adv_normalizer is not None:
+            kl_ref_lp_all: Optional[torch.Tensor] = None
+            if not self.actor_frozen:
+                if self.adv_normalizer is not None:
+                    with torch.no_grad():
+                        self.adv_normalizer.normalize(
+                            gae["advantages"][valid_idx],
+                            data["domain_id"][valid_idx],
+                            update_stats=True,
+                        )
+                # Astra P1 Fix (Logged Macro Exploration): Keep exact `old_log_probs = log(mu_b)` for
+                # CISPO & V-trace importance ratios, while measuring update drift `approx_kl` on macro
+                # explored subsystems (sub_id in {0, 1, 3}) against pre-update `log pi_{theta_pre}(a|s)`
+                # so exploration mixture eps never triggers false KL_SPIKE alarms at zero learner drift!
                 with torch.no_grad():
-                    self.adv_normalizer.normalize(
-                        gae["advantages"][valid_idx],
-                        data["domain_id"][valid_idx],
-                        update_stats=True,
-                    )
+                    kl_ref_lp_all = data["old_log_probs"].float().clone()
+                    sub_v = data["sub_id"][valid_idx]
+                    mac_rel = torch.nonzero((sub_v == 0) | (sub_v == 1) | (sub_v == 3), as_tuple=False).squeeze(-1)
+                    if mac_rel.numel() > 0:
+                        mac_idx = valid_idx[mac_rel]
+                        for _ms in range(0, int(mac_idx.numel()), 2048):
+                            _me = min(int(mac_idx.numel()), _ms + 2048)
+                            _mi = mac_idx[_ms:_me]
+                            _msub = self._slice_batch(data, _mi)
+                            with amp_ctx:
+                                _mout = self.adapter.forward_batch(
+                                    _msub, compute_actor=True, compute_value=False, detach_world=True
+                                )
+                            _mlog = _mout["logits"].float()
+                            if "sample_temp" in _msub:
+                                _mst = _msub["sample_temp"].to(device=self.device, dtype=torch.float32).reshape(-1, 1).clamp(min=0.05)
+                                _mlog = _mlog / _mst
+                            _mlp, _, _, _ = masked_categorical_stats(_mlog, _msub.get("cand_mask"))
+                            kl_ref_lp_all[_mi] = _mlp.gather(1, _msub["action_idx"].long().unsqueeze(1)).squeeze(1)
             mb_size = min(int(self.cfg.batch_size), int(valid_idx.numel()))
             valid_doms_np = data["domain_id"][valid_idx].detach().cpu().numpy()
             n_mb_per_epoch = min(16, max(1, math.ceil(int(valid_idx.numel()) / max(1, mb_size))))
@@ -1486,6 +1512,7 @@ class FullControlRLLearner:
                                 critic_only=False,
                                 update_ema_stats=False,
                                 sample_temp=mb.get("sample_temp"),
+                                kl_ref_log_probs=(kl_ref_lp_all[mb_idx] if kl_ref_lp_all is not None else None),
                             )
 
                         if not torch.isfinite(a_loss):

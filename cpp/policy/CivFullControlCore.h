@@ -1703,6 +1703,8 @@ public:
           m_postFn(NULL),
           m_postUserData(NULL),
           m_temperature(0.0f),
+          m_macroEps(0.0f),
+          m_macroEpsSeat0Only(false),
           m_recordAuditAndBC(true),
           m_rngCounter(0ULL) {}
 
@@ -1730,6 +1732,11 @@ public:
     // temperature <= 0 => deterministic argmax; > 0 => deterministic seeded softmax sampling.
     void SetTemperature(float temp) {
         m_temperature = (std::isfinite(temp) && temp > 0.0f) ? temp : 0.0f;
+    }
+
+    void SetMacroExploreEps(float eps, bool seat0Only = false) {
+        m_macroEps = (std::isfinite(eps) && eps > 0.0f) ? std::min(0.25f, eps) : 0.0f;
+        m_macroEpsSeat0Only = seat0Only;
     }
 
     void SetAuditAndBCRecording(bool enabled) {
@@ -1881,6 +1888,20 @@ public:
             probs[static_cast<size_t>(i)] /= sumExp;
         }
 
+        // v20 Pure-RL Logged Uniform Legal-Action Exploration on Macro Subsystems (zero strategy labels):
+        // Mix probs[i] = (1 - eps) * softmax[i] + eps / n BEFORE sampling and BEFORE logging chosenLogProb,
+        // so recorded log_prob is the EXACT behavior distribution mu(a|s) for off-policy CISPO / V-trace.
+        if (m_temperature > 0.0f && m_macroEps > 0.0f && n > 1 &&
+            (!m_macroEpsSeat0Only || ctx.seat == 0) &&
+            (ctx.sub == SUB_CITY_PRODUCTION || ctx.sub == SUB_RESEARCH ||
+             ctx.sub == SUB_CITY_PURCHASE)) {
+            const double eps = static_cast<double>(m_macroEps);
+            const double unif = eps / static_cast<double>(n);
+            for (int i = 0; i < n; ++i) {
+                probs[static_cast<size_t>(i)] = (1.0 - eps) * probs[static_cast<size_t>(i)] + unif;
+            }
+        }
+
         int bestIdx = 0;
         if (m_temperature > 0.0f && n > 1) {
             const uint64_t h = detail::SplitMix64(baseSeed);
@@ -1956,6 +1977,8 @@ private:
     PostDecisionCallbackFn m_postFn;
     void*                  m_postUserData;
     float                  m_temperature;
+    float                  m_macroEps;
+    bool                   m_macroEpsSeat0Only;
     bool                   m_recordAuditAndBC;
     uint64_t               m_rngCounter;
 };

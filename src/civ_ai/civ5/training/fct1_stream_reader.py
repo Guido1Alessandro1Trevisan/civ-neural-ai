@@ -46,6 +46,7 @@ from civ_ai.civ5.models.pure_civformer import (
 )
 from civ_ai.civ5.training.fc_rl_ops import (
     DOMAIN_TO_ID,
+    GAMMA_SHAPE_TURN,
     GAMMA_WIN_TURN,
     SHAPING_CUMULATIVE_CAP,
 )
@@ -641,23 +642,32 @@ def _estimate_empire_vts_proxy(emp_feat: np.ndarray) -> float:
     # Unbounded log bankruptcy penalty (fixes P0 saturation at -60 GPT so -60 -> -200 -> -746 GPT
     # keeps penalizing unit-maintenance bankruptcy spirals monotonically!)
     neg_gpt = max(0.0, -gpt * 100.0)
+    # Smooth treasury factor (no abrupt discontinuity at gold_log == 0.35!)
+    low_gold_w = float(np.clip((0.40 - gold_log) / 0.25, 0.0, 1.0))
     bankrupt_pen = (
-        (0.24 * math.log1p(neg_gpt / 25.0) if (gpt < 0.0 and gold_log < 0.35) else 0.0)
+        (0.24 * low_gold_w * math.log1p(neg_gpt / 25.0) if gpt < 0.0 else 0.0)
         + 0.06 * math.log1p(neg_gpt / 30.0)
     )
-    worker_bloat_pen = 0.05 * float(np.clip(wrk_per_city - 1.8, 0.0, 2.0))
+    # Astra P0-2 Fix (Zero-Dilution Productive Capacity):
+    # Previously `wrk_per_city` subtracted -0.010 out of +0.014 when founding city #3 and gave 0.0 to a 3rd worker!
+    # Recover monotonic total workers (`n_workers = wrk_per_city * n_cities`) so founding a city NEVER penalizes
+    # workers and training workers 1..10 monotonically increases productive potential.
+    n_cities = max(1.0, math.expm1(max(0.0, cities * 3.0)))
+    n_workers = max(0.0, wrk_per_city * n_cities)
+    workers_log = math.log1p(n_workers) / 2.5  # ~0.44 at 2 wrk, ~0.78 at 6 wrk, ~0.96 at 10 wrk
+    worker_bloat_pen = 0.05 * float(np.clip(wrk_per_city - 2.2, 0.0, 2.0))
     supply_pen = 0.12 * float(np.clip(supply_ratio - 1.0, 0.0, 1.0))
 
     # Calibrated linear-headroom potential: ~0.12 (T10) -> ~0.38 (T100) -> ~0.62 (T200) -> ~0.88 (T330)
     raw = (
-        0.15 * float(np.clip(cities / 1.0, 0.0, 1.2))
-        + 0.14 * float(np.clip(pop / 1.15, 0.0, 1.2))
-        + 0.22 * float(np.clip(sci / 1.25, 0.0, 1.25))
+        0.17 * float(np.clip(cities / 1.0, 0.0, 1.2))
+        + 0.13 * float(np.clip(pop / 1.15, 0.0, 1.2))
+        + 0.23 * float(np.clip(sci / 1.25, 0.0, 1.25))
         + 0.04 * float(np.clip(cult / 1.15, 0.0, 1.2))
         + 0.13 * float(np.clip(prod / 1.20, 0.0, 1.2))
-        + 0.14 * float(np.clip(techs, 0.0, 1.1))
-        + 0.14 * float(np.clip(mil_str / 1.15, 0.0, 1.2))
-        + 0.03 * float(np.clip(wrk_per_city, 0.0, 1.0))
+        + 0.13 * float(np.clip(techs, 0.0, 1.1))
+        + 0.13 * float(np.clip(mil_str / 1.15, 0.0, 1.2))
+        + 0.06 * float(np.clip(workers_log, 0.0, 1.2))
         + 0.04 * float(np.clip(trade_ratio, 0.0, 1.0))
         + 0.04 * float(np.clip(gpt * 1.5, -0.5, 1.0))
         + 0.03 * float(np.clip(hap, -1.0, 0.5))
@@ -1263,6 +1273,8 @@ def cpp_fct1_to_rl_trajectory(
         prev_turn_first_idx: Optional[int] = None
         prev_pot: Optional[float] = None
         cum_shape = 0.0
+        apollo_done_s = False
+        ss_parts_added_s = 0
 
         oc = stream.outcome_by_seat.get(s_id)
         vt_seat = int(oc.victory_type) if oc is not None else -1
@@ -1282,7 +1294,12 @@ def cpp_fct1_to_rl_trajectory(
             k_n = int(dec.num_cands)
             c_verbs = dec.cand_verb[:k_n]
             c_feats = dec.cand_feat[:k_n]
-            if sub_clamped == 9:
+            if sub_clamped == 1 and not apollo_done_s:
+                # Monotonic engine-completion detector (ZERO queue-churn possible):
+                # UNIT_SS_* (verb==4, feat[12]==1.0) ONLY becomes legal after PROJECT_APOLLO_PROGRAM completes!
+                if bool(np.any((c_verbs == 4) & (c_feats[:, 12] > 0.75))):
+                    apollo_done_s = True
+            elif sub_clamped == 9:
                 # Settler/Worker: retain 100% of states where Found/MoveSite/Retreat (36/37/38) is legal for Settler
                 # OR Worker build/retreat under threat!
                 is_settler_actor = (float(dec.act_feat[2]) > 0.5)
@@ -1314,15 +1331,21 @@ def cpp_fct1_to_rl_trajectory(
             elif sub_clamped == 9 and cv == 36 and float(dec.act_feat[2]) > 0.5:
                 # Settler actually founding a city!
                 dloc_all[idx] = 0.10
+            elif sub_clamped == 14 and float(cf[12]) > 0.75 and float(cf[0]) >= 3.5 and float(cf[2]) >= 2.5:
+                # GP_SPACESHIP permanently consumes an SS part into the spaceship (ZERO churn possible!)
+                ss_parts_added_s = min(6, ss_parts_added_s + 1)
 
-            # Exact telescoping turn-boundary potential delta attributed to `prev_turn_first_idx`
+            # Astra P0-3 Fix: Exact discounted telescoping PBRS `gamma_shape^dt * Phi(s') - Phi(s)`
+            # WITHOUT path-dependent cumulative clipping, including monotonic Space Victory milestones!
             if prev_turn_seen is None or dec.turn != prev_turn_seen:
-                cur_pot = _estimate_empire_vts_proxy(w.feat[WORLD_SLOT_EMP])
+                cur_pot = (
+                    _estimate_empire_vts_proxy(w.feat[WORLD_SLOT_EMP])
+                    + (0.12 if apollo_done_s else 0.0)
+                    + 0.06 * float(ss_parts_added_s)
+                )
                 if prev_pot is not None and prev_turn_first_idx is not None:
-                    raw_delta = float(cur_pot - prev_pot)
-                    clipped_cum = float(np.clip(cum_shape + raw_delta, -SHAPING_CUMULATIVE_CAP, SHAPING_CUMULATIVE_CAP))
-                    rs_all[prev_turn_first_idx] = clipped_cum - cum_shape
-                    cum_shape = clipped_cum
+                    dt_t = max(1, int(dec.turn) - int(prev_turn_seen))
+                    rs_all[prev_turn_first_idx] = float((float(GAMMA_SHAPE_TURN) ** dt_t) * cur_pot - prev_pot)
                 prev_pot = cur_pot
                 prev_turn_seen = dec.turn
                 prev_turn_first_idx = idx
@@ -1347,12 +1370,15 @@ def cpp_fct1_to_rl_trajectory(
             if is_time_end:
                 if not ext_alive:
                     rw_all[last_idx] = -1.25
+                    trunc_all[last_idx] = False
                 elif ext_rk is not None:
                     rk_clamped = max(1, min(6, ext_rk))
                     rw_all[last_idx] = float(_VTS_TIME_RANK_REWARD[rk_clamped])
+                    trunc_all[last_idx] = False
                 else:
-                    rw_all[last_idx] = 0.20 if won_now else -1.00
-                trunc_all[last_idx] = False
+                    # Astra P0-5 Fix: NEVER fall back to Civ 5 Wonder-Score `won_now` on TIME when VTS rank is missing!
+                    rw_all[last_idx] = 0.0
+                    trunc_all[last_idx] = True
             elif won_now:
                 # Genuine Non-Time Official Victory (SPACE/DOM/CULT/DIPLO) using absolute final_turn
                 # so Turn-0 and midgame save-fork arms receive BIT-IDENTICAL rewards for identical wins!
@@ -1370,13 +1396,9 @@ def cpp_fct1_to_rl_trajectory(
                 rw_all[last_idx] = 0.0
                 trunc_all[last_idx] = True
         else:
-            # P0-6 Fix: Missing FCT1 outcome -> respect authoritative ext_won/ext_alive cleanly!
+            # Astra P0-5 Fix: Missing FCT1 outcome -> never award +1.00 for unverified victory type (could be TIME score!).
             if not ext_alive:
                 rw_all[last_idx] = -1.25
-                trunc_all[last_idx] = False
-            elif ext_won:
-                eng_won_all[last_idx] = True
-                rw_all[last_idx] = 1.00
                 trunc_all[last_idx] = False
             else:
                 rw_all[last_idx] = 0.0
