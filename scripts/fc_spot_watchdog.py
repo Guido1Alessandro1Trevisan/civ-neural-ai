@@ -111,7 +111,7 @@ def ensure_actor_running(
         return False
     check_cmd = [
         "ssh", *SSH_OPTS, f"guido@{ip}",
-        "pgrep -f 'run_fc_rl_production.py --mode actor' >/dev/null 2>&1 && echo ALIVE || echo DEAD",
+        "pgrep -f 'run_fc_rl_production.py --mode actor' >/dev/null 2>&1 && [ \"$(pgrep -c civ5-headless 2>/dev/null || echo 0)\" -ge 8 ] && echo ALIVE || echo DEAD",
     ]
     try:
         p = subprocess.run(check_cmd, capture_output=True, text=True, timeout=15)
