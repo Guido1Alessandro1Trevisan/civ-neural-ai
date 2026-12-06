@@ -665,6 +665,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
         lr_critic=args.lr_critic,
         ema_start_upd=int(args.ema_start_upd) if args.ema_start_upd > 0 else (1 if args.phase == "P4" else 75),
         kl_ema_coef=0.010,
+        alpha_adv=float(args.alpha_adv),
         work_dir=str(work_dir),
         torch_compile=False,
     )
@@ -784,22 +785,23 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_DEITY", 100, "deity_100"
                 elif args.phase == "P4" and args.curriculum == "progressive_boss":
                     # Strict <=18% hard-exposure progressive boss-raid ladder (AGENTS.md Rule #4):
-                    # - At r_idx==0 (fair_prince): 15% 6-seat self-play, 75% Fair Prince, 10% standing boss (5% King, 3% Emp, 2% Deity)
-                    # - At r_idx>=1 (hard rungs): 20% 6-seat self-play, 62% Fair Prince retention, 18% hard (12% current rung + 6% Deity/next)
+                    #   - 82% pure Prince: 35% 6-seat self-play (guaranteed +1.25 vs -1.00 win contrast!)
+                    #     + 47% Fair Prince CP retention (locks in crushing Vanilla Prince!)
+                    #   - 18% Hard Boss Ladder: explicit DEITY:100 standing rung from Update 1!
                     s100 = mc % 100
                     if r_idx == 0:
-                        if s100 < 15:
+                        if s100 < 35:
                             opp_kind, fc_mask, h, pct, rlabel = "self_play", 63, "HANDICAP_PRINCE", 100, "self_play_6seat"
-                        elif s100 < 90:
+                        elif s100 < 82:
                             opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_PRINCE", 100, "fair_prince"
-                        elif s100 < 95:
+                        elif s100 < 88:
                             opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_KING", 100, "king_100"
-                        elif s100 < 98:
+                        elif s100 < 94:
                             opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_EMPEROR", 100, "emperor_100"
                         else:
                             opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_DEITY", 100, "deity_100"
                     else:
-                        if s100 < 20:
+                        if s100 < 35:
                             opp_kind, fc_mask, h, pct, rlabel = "self_play", 63, "HANDICAP_PRINCE", 100, "self_play_6seat"
                         elif s100 < 82:
                             opp_kind, fc_mask, h, pct, rlabel = "cp", 1, "HANDICAP_PRINCE", 100, "fair_prince"
@@ -1453,6 +1455,7 @@ def main() -> int:
     ap.add_argument("--lr-actor", type=float, default=1.5e-4)
     ap.add_argument("--lr-critic", type=float, default=4.0e-4)
     ap.add_argument("--curriculum", choices=("mix", "progressive", "progressive_boss", "deity_direct"), default="mix")
+    ap.add_argument("--alpha-adv", type=float, default=0.15)
     ap.add_argument("--ema-start-upd", type=int, default=0)
     ap.add_argument("--start-rung", type=int, default=0)
     ap.add_argument("--turns", type=int, default=220)
