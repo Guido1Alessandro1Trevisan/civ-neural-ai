@@ -960,6 +960,12 @@ def run_production_learner(args: argparse.Namespace) -> int:
                 vt_code = int(vt_arr[-1]) if vt_arr.size > 0 else -1
                 vt_names = {0: "TIME", 1: "SPACE", 2: "DOM", 3: "CULT", 4: "DIPLO"}
                 vt_label = vt_names.get(vt_code, "CUTOFF" if not _is_official_end else f"VT_{vt_code}")
+                raw_audit = meta.get("audit", {})
+                compact_audit = (
+                    {k: v for k, v in raw_audit.items() if k != "per_turn"}
+                    if isinstance(raw_audit, dict)
+                    else {}
+                )
                 ep_row = {
                     "ts": round(time.time(), 2),
                     "match_id": meta.get("match_id", ""),
@@ -981,7 +987,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
                     "final_pop": int(st.get("final_pop", 0)),
                     "final_score": int(st.get("final_score", 0)),
                     "n_kept_steps": int(compact["domain_id"].shape[0]),
-                    "audit": meta.get("audit", {}),
+                    "audit": compact_audit,
                 }
                 with telemetry_io_lock:
                     with open(ep_telemetry_path, "a", encoding="utf-8") as ef:

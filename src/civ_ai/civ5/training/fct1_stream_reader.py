@@ -1226,13 +1226,32 @@ def cpp_fct1_to_rl_trajectory(
         last_idx = end - 1
         ext_won = bool(external_won_by_seat.get(s_id, False)) if external_won_by_seat else False
         ext_alive = bool(external_alive_by_seat.get(s_id, True)) if external_alive_by_seat else True
+        ext_rk = int(external_rank_by_seat[s_id]) if (external_rank_by_seat and s_id in external_rank_by_seat) else None
         dones_all[last_idx] = True
+        # Zero-Wonder Real-Empire VTS rank reward table for Turn-330 VICTORY_TIME endings:
+        # Eliminates fake +25/Wonder score-farming (v16_b_u150 built 15.4 Wonders for T330 TIME
+        # while trailing rivals in Cities/Science/Military!) while keeping genuine Non-Time
+        # victories (SPACE/DOM/CULT/DIPLO) strictly higher at +1.25!
+        _VTS_TIME_RANK_REWARD = {1: 0.85, 2: 0.35, 3: -0.10, 4: -0.45, 5: -0.75, 6: -1.00}
         if oc is not None:
             won_now = bool(oc.won_flag) or ext_won
-            has_official_winner = won_now or (0 <= int(oc.victory_type) < 10)
-            if won_now:
-                is_time_win = (int(oc.victory_type) == 0)
-                rw_all[last_idx] = 0.90 if is_time_win else 1.25
+            vt_code = int(oc.victory_type)
+            is_time_end = (vt_code == 0)
+            has_official_winner = won_now or (0 <= vt_code < 10)
+            if is_time_end:
+                # Turn-330 TIME ending: NEVER reward Civ 5 Wonder-padded engine score!
+                # Grade strictly by Zero-Wonder Real-Empire VTS rank (or -1.25 if eliminated).
+                if not ext_alive:
+                    rw_all[last_idx] = -1.25
+                elif ext_rk is not None:
+                    rk_clamped = max(1, min(6, ext_rk))
+                    rw_all[last_idx] = float(_VTS_TIME_RANK_REWARD[rk_clamped])
+                else:
+                    rw_all[last_idx] = 0.85 if won_now else -1.00
+                trunc_all[last_idx] = False
+            elif won_now:
+                # Genuine Non-Time Official Victory (SPACE / DOM / CULT / DIPLO)!
+                rw_all[last_idx] = 1.25
                 trunc_all[last_idx] = False
             elif has_official_winner:
                 rw_all[last_idx] = -1.25 if not ext_alive else -1.00
