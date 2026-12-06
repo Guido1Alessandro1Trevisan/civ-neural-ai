@@ -2004,7 +2004,7 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer, BrainT& brain, AuditT&
                         if (pkB->GetYieldChange(YIELD_SCIENCE) > 0 || pkB->GetYieldModifier(YIELD_SCIENCE) > 0 ||
                             pkB->GetYieldChangePerPop(YIELD_SCIENCE) > 0) {
                             while (pCitizens->IsCanAddSpecialistToBuilding(eB)) {
-                                pCitizens->DoAddSpecialistToBuilding(eB, true);
+                                pCitizens->DoAddSpecialistToBuilding(eB, true, CvCity::YIELD_UPDATE_GLOBAL);
                             }
                         }
                     }
