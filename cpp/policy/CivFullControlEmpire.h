@@ -1191,28 +1191,30 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
 
             Candidate c = MakeCandidate(u, static_cast<int>(ORDER_TRAIN), pCity->getX(), pCity->getY(),
                                         empire_detail::SafeStr(pkU->GetType(), "UNIT"));
+            // FEAT_SCHEMA_V2: 100% pure raw factual observations (ZERO val / urgency / synergy!)
+            const float unitStr1x = empire_detail::ClampF(
+                static_cast<float>(std::max(pkU->GetCombat(), pkU->GetRangedCombat())) / 60.0f, 0.0f, 2.5f);
+            const float roleFact =
+                isSettler   ? (hasRevealedCitySite ? 1.0f : 0.0f) :
+                isSpaceship ? 1.5f :
+                isCombat    ? unitStr1x :
+                isTrade     ? (summary.num_trade_units_total < summary.max_trade_routes ? 1.0f : 0.0f) :
+                isWorker    ? empire_detail::ClampF(static_cast<float>(summary.num_workers) / static_cast<float>(std::max(1, summary.num_cities)), 0.0f, 2.0f) :
+                              0.0f;
+            const float existFact =
+                isSettler ? empire_detail::ClampF(static_cast<float>(summary.num_settlers) / 3.0f, 0.0f, 2.0f) :
+                isCombat  ? empire_detail::ClampF(static_cast<float>(summary.num_combat_units) / static_cast<float>(std::max(1, summary.num_cities * 2)), 0.0f, 2.5f) :
+                isTrade   ? empire_detail::ClampF(static_cast<float>(summary.num_trade_units_total) / static_cast<float>(std::max(1, summary.max_trade_routes)), 0.0f, 2.0f) :
+                            0.0f;
+            c.v2_feat[0] = turnsNorm;
+            c.v2_feat[1] = costLog;
+            c.v2_feat[2] = (!pkU->IsNoMaintenance()) ? (nearSupplyCap ? 1.5f : 0.6f) : 0.0f;
+            c.v2_feat[3] = roleFact;
+            c.v2_feat[4] = existFact;
+            c.v2_feat[5] = nearSupplyCap ? 1.0f : 0.0f;
+            c.has_v2_feat = true;
             if (empire_detail::GetFeatSchemaVersion() >= 2) {
-                // FEAT_SCHEMA_V2: 100% pure raw factual observations (ZERO val / urgency / synergy!)
-                const float unitStr1x = empire_detail::ClampF(
-                    static_cast<float>(std::max(pkU->GetCombat(), pkU->GetRangedCombat())) / 60.0f, 0.0f, 2.5f);
-                const float roleFact =
-                    isSettler   ? (hasRevealedCitySite ? 1.0f : 0.0f) :
-                    isSpaceship ? 1.5f :
-                    isCombat    ? unitStr1x :
-                    isTrade     ? (summary.num_trade_units_total < summary.max_trade_routes ? 1.0f : 0.0f) :
-                    isWorker    ? empire_detail::ClampF(static_cast<float>(summary.num_workers) / static_cast<float>(std::max(1, summary.num_cities)), 0.0f, 2.0f) :
-                                  0.0f;
-                const float existFact =
-                    isSettler ? empire_detail::ClampF(static_cast<float>(summary.num_settlers) / 3.0f, 0.0f, 2.0f) :
-                    isCombat  ? empire_detail::ClampF(static_cast<float>(summary.num_combat_units) / static_cast<float>(std::max(1, summary.num_cities * 2)), 0.0f, 2.5f) :
-                    isTrade   ? empire_detail::ClampF(static_cast<float>(summary.num_trade_units_total) / static_cast<float>(std::max(1, summary.max_trade_routes)), 0.0f, 2.0f) :
-                                0.0f;
-                c.feat[0] = turnsNorm;
-                c.feat[1] = costLog;
-                c.feat[2] = (!pkU->IsNoMaintenance()) ? (nearSupplyCap ? 1.5f : 0.6f) : 0.0f;
-                c.feat[3] = roleFact;
-                c.feat[4] = existFact;
-                c.feat[5] = nearSupplyCap ? 1.0f : 0.0f;
+                std::memcpy(c.feat, c.v2_feat, sizeof(c.v2_feat));
             } else {
                 c.feat[0] = empire_detail::ClampF(val, -1.0f, 4.0f);
                 c.feat[1] = turnsNorm;
@@ -1375,27 +1377,29 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
             Candidate c = MakeCandidate(b, static_cast<int>(ORDER_CONSTRUCT), pCity->getX(), pCity->getY(),
                                         empire_detail::SafeStr(pkB->GetType(), "BUILDING"));
             const float maintNorm = empire_detail::ClampF(static_cast<float>(std::max(0, pkB->GetGoldMaintenance())) / 5.0f, 0.0f, 2.0f);
+            // FEAT_SCHEMA_V2: 100% pure raw factual observations from equal.db (ZERO val/urgency/synergy!)
+            const float rawYieldSum =
+                static_cast<float>(std::max(0, pkB->GetYieldChange(YIELD_SCIENCE)) +
+                                   std::max(0, pkB->GetYieldChange(YIELD_PRODUCTION)) +
+                                   std::max(0, pkB->GetYieldChange(YIELD_FOOD)) +
+                                   std::max(0, pkB->GetYieldChange(YIELD_GOLD)) +
+                                   std::max(0, pkB->GetYieldChange(YIELD_CULTURE)) +
+                                   std::max(0, pkB->GetHappiness())) +
+                0.10f * static_cast<float>(std::max(0, pkB->GetYieldModifier(YIELD_SCIENCE)) +
+                                           std::max(0, pkB->GetYieldModifier(YIELD_PRODUCTION)) +
+                                           std::max(0, pkB->GetYieldModifier(YIELD_GOLD))) +
+                0.05f * static_cast<float>(std::max(0, pkB->GetYieldChangePerPop(YIELD_SCIENCE)));
+            const bool hasSpecial = (freeTechs > 0 || freePols > 0 || freeGPs > 0 || spaceMod > 0 ||
+                                     extraTR > 0 || ideoTrigger || isCourthouse);
+            c.v2_feat[0] = turnsNorm;
+            c.v2_feat[1] = costLog;
+            c.v2_feat[2] = maintNorm;
+            c.v2_feat[3] = empire_detail::ClampF(rawYieldSum / 8.0f, 0.0f, 3.0f);
+            c.v2_feat[4] = hasSpecial ? 1.0f : (isDefBldg ? 0.5f : (unitXpBonus > 0 ? 0.25f : 0.0f));
+            c.v2_feat[5] = isCapital ? 1.0f : (isCoastal ? 0.5f : 0.0f);
+            c.has_v2_feat = true;
             if (empire_detail::GetFeatSchemaVersion() >= 2) {
-                // FEAT_SCHEMA_V2: 100% pure raw factual observations from equal.db (ZERO val/urgency/synergy!)
-                const float rawYieldSum =
-                    static_cast<float>(std::max(0, pkB->GetYieldChange(YIELD_SCIENCE)) +
-                                       std::max(0, pkB->GetYieldChange(YIELD_PRODUCTION)) +
-                                       std::max(0, pkB->GetYieldChange(YIELD_FOOD)) +
-                                       std::max(0, pkB->GetYieldChange(YIELD_GOLD)) +
-                                       std::max(0, pkB->GetYieldChange(YIELD_CULTURE)) +
-                                       std::max(0, pkB->GetHappiness())) +
-                    0.10f * static_cast<float>(std::max(0, pkB->GetYieldModifier(YIELD_SCIENCE)) +
-                                               std::max(0, pkB->GetYieldModifier(YIELD_PRODUCTION)) +
-                                               std::max(0, pkB->GetYieldModifier(YIELD_GOLD))) +
-                    0.05f * static_cast<float>(std::max(0, pkB->GetYieldChangePerPop(YIELD_SCIENCE)));
-                const bool hasSpecial = (freeTechs > 0 || freePols > 0 || freeGPs > 0 || spaceMod > 0 ||
-                                         extraTR > 0 || ideoTrigger || isCourthouse);
-                c.feat[0] = turnsNorm;
-                c.feat[1] = costLog;
-                c.feat[2] = maintNorm;
-                c.feat[3] = empire_detail::ClampF(rawYieldSum / 8.0f, 0.0f, 3.0f);
-                c.feat[4] = hasSpecial ? 1.0f : (isDefBldg ? 0.5f : (unitXpBonus > 0 ? 0.25f : 0.0f));
-                c.feat[5] = isCapital ? 1.0f : (isCoastal ? 0.5f : 0.0f);
+                std::memcpy(c.feat, c.v2_feat, sizeof(c.v2_feat));
             } else {
                 c.feat[0] = empire_detail::ClampF(val, -1.0f, 4.0f);
                 c.feat[1] = turnsNorm;

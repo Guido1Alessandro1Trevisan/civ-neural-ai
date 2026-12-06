@@ -3442,14 +3442,16 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                                                     tx, ty,
                                                     bAir ? "AIR_STRIKE" : (bIsCity ? "RANGE_STRIKE_CITY" : "RANGE_STRIKE_UNIT"),
                                                     0.0f);
+                        // FEAT_SCHEMA_V2: 100% pure raw factual observations + direct target stats!
+                        c.v2_feat[0] = dmgFrac;
+                        c.v2_feat[1] = static_cast<float>(selfAaRisk) / static_cast<float>(std::max(1, pUnit->GetCurrHitPoints()));
+                        c.v2_feat[2] = static_cast<float>(curThreat) / 50.0f;
+                        c.v2_feat[3] = hpFrac;
+                        c.v2_feat[4] = targHpFrac;
+                        c.v2_feat[5] = static_cast<float>(plotDistance(curX, curY, tx, ty)) * 0.1f;
+                        c.has_v2_feat = true;
                         if (UnitsDetail::GetUnitFeatSchemaVersion() >= 2) {
-                            // FEAT_SCHEMA_V2: 100% pure raw factual observations + direct target stats!
-                            c.feat[0] = dmgFrac;
-                            c.feat[1] = static_cast<float>(selfAaRisk) / static_cast<float>(std::max(1, pUnit->GetCurrHitPoints()));
-                            c.feat[2] = static_cast<float>(curThreat) / 50.0f;
-                            c.feat[3] = hpFrac;
-                            c.feat[4] = targHpFrac;
-                            c.feat[5] = static_cast<float>(plotDistance(curX, curY, tx, ty)) * 0.1f;
+                            std::memcpy(c.feat, c.v2_feat, sizeof(c.v2_feat));
                         } else {
                             c.feat[0] = value;
                             c.feat[1] = aaPen;
@@ -3566,14 +3568,16 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                                                 (bCivilianCapture ? "MELEE_CAPTURE_CIVILIAN" :
                                                 (pEnemyCity != NULL ? "MELEE_ATTACK_CITY" : "MELEE_ATTACK_UNIT")),
                                                 0.0f);
+                    // FEAT_SCHEMA_V2: 100% pure raw factual observations + direct target stats!
+                    c.v2_feat[0] = ratio;
+                    c.v2_feat[1] = static_cast<float>(postThreat) / 50.0f;
+                    c.v2_feat[2] = static_cast<float>(curThreat) / 50.0f;
+                    c.v2_feat[3] = hpFrac;
+                    c.v2_feat[4] = defHpFrac;
+                    c.v2_feat[5] = static_cast<float>(defStr) / 50.0f;
+                    c.has_v2_feat = true;
                     if (UnitsDetail::GetUnitFeatSchemaVersion() >= 2) {
-                        // FEAT_SCHEMA_V2: 100% pure raw factual observations + direct target stats!
-                        c.feat[0] = ratio;
-                        c.feat[1] = static_cast<float>(postThreat) / 50.0f;
-                        c.feat[2] = static_cast<float>(curThreat) / 50.0f;
-                        c.feat[3] = hpFrac;
-                        c.feat[4] = defHpFrac;
-                        c.feat[5] = static_cast<float>(defStr) / 50.0f;
+                        std::memcpy(c.feat, c.v2_feat, sizeof(c.v2_feat));
                     } else {
                         c.feat[0] = value;
                         c.feat[1] = riskPen;
@@ -3921,14 +3925,16 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                                                 (bGoalIsWithdraw ? "MOVE_WITHDRAW" :
                                                 (bGoalIsExplore ? "MOVE_EXPLORE" : "MOVE_TACTICAL")),
                                                 0.0f);
+                    // FEAT_SCHEMA_V2: 100% pure raw factual observations (ZERO val / riskPen!)
+                    c.v2_feat[0] = goalProgress;
+                    c.v2_feat[1] = static_cast<float>(hexThreat) / 50.0f;
+                    c.v2_feat[2] = static_cast<float>(curThreat) / 50.0f;
+                    c.v2_feat[3] = hpFrac;
+                    c.v2_feat[4] = static_cast<float>(defMod) / 100.0f;
+                    c.v2_feat[5] = static_cast<float>(hexAdjEnemies) / 4.0f;
+                    c.has_v2_feat = true;
                     if (UnitsDetail::GetUnitFeatSchemaVersion() >= 2) {
-                        // FEAT_SCHEMA_V2: 100% pure raw factual observations (ZERO val / riskPen!)
-                        c.feat[0] = goalProgress;
-                        c.feat[1] = static_cast<float>(hexThreat) / 50.0f;
-                        c.feat[2] = static_cast<float>(curThreat) / 50.0f;
-                        c.feat[3] = hpFrac;
-                        c.feat[4] = static_cast<float>(defMod) / 100.0f;
-                        c.feat[5] = static_cast<float>(hexAdjEnemies) / 4.0f;
+                        std::memcpy(c.feat, c.v2_feat, sizeof(c.v2_feat));
                     } else {
                         c.feat[0] = val;
                         c.feat[1] = riskPen;

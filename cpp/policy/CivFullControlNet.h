@@ -3070,8 +3070,16 @@ public:
         std::memcpy(dec.act_feat, act.act_feat, sizeof(dec.act_feat));
         dec.log_prob       = log_prob;
         dec.value_est      = 0.0f;
+        static int s_recV2 = -1;
+        if (s_recV2 < 0) {
+            const char* ev = std::getenv("CIV5_FC_RECORD_V2_FEAT");
+            s_recV2 = (ev != NULL && ev[0] == '1') ? 1 : 0;
+        }
         for (int k = 0; k < act.num_cands; ++k) {
             std::memcpy(dec.cand_feat[k], act.cand_feat[k], sizeof(dec.cand_feat[k]));
+            if (s_recV2 == 1 && k < num_cands && cands[k].has_v2_feat) {
+                std::memcpy(dec.cand_feat[k], cands[k].v2_feat, sizeof(cands[k].v2_feat));
+            }
             dec.cand_verb[k]      = act.cand_verb[k];
             dec.cand_ptr[k]       = act.cand_ptr[k];
             dec.cand_rel_qr[k][0] = act.cand_rel_qr[k][0];
@@ -3113,8 +3121,16 @@ public:
         std::memcpy(dec.act_feat, act.act_feat, sizeof(dec.act_feat));
         dec.log_prob       = 0.0f;
         dec.value_est      = 0.0f;
+        static int s_recV2 = -1;
+        if (s_recV2 < 0) {
+            const char* ev = std::getenv("CIV5_FC_RECORD_V2_FEAT");
+            s_recV2 = (ev != NULL && ev[0] == '1') ? 1 : 0;
+        }
         for (int k = 0; k < act.num_cands; ++k) {
             std::memcpy(dec.cand_feat[k], act.cand_feat[k], sizeof(dec.cand_feat[k]));
+            if (s_recV2 == 1 && k < num_cands && cands[k].has_v2_feat) {
+                std::memcpy(dec.cand_feat[k], cands[k].v2_feat, sizeof(cands[k].v2_feat));
+            }
             dec.cand_verb[k]      = act.cand_verb[k];
             dec.cand_ptr[k]       = act.cand_ptr[k];
             dec.cand_rel_qr[k][0] = act.cand_rel_qr[k][0];

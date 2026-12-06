@@ -1403,14 +1403,19 @@ struct Candidate {
     int   x;
     int   y;
     float feat[CAND_FEAT_DIM];
+    // Optional paired pure-factual v2 features[0..5] for offline v1->v2 schema distillation
+    // (used ONLY when CIV5_FC_RECORD_V2_FEAT=1; zero effect during normal v2 inference/RL).
+    float v2_feat[6];
+    bool  has_v2_feat;
     // Optional lightweight legal-feasibility/heuristic score ONLY for Milestone-1
     // bootstrap sanity BEFORE BC/NN weights are loaded. Explicitly IGNORED in neural mode!
     float prior_score;
     char  tag[CAND_TAG_LEN];
 
     Candidate()
-        : id(-1), sub_id(-1), x(-1), y(-1), prior_score(0.0f) {
+        : id(-1), sub_id(-1), x(-1), y(-1), has_v2_feat(false), prior_score(0.0f) {
         std::memset(feat, 0, sizeof(feat));
+        std::memset(v2_feat, 0, sizeof(v2_feat));
         std::memset(tag, 0, sizeof(tag));
     }
 
