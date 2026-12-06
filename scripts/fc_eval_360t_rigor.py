@@ -103,6 +103,9 @@ def run_single_game(job: Dict[str, Any]) -> Dict[str, Any]:
     env["CIV5_FULL_CONTROL_MASK"] = "1"
     env["CIV5_FC_WEIGHTS"] = job["model"]
     env["CIV5_FC_TEMP"] = "0.0"
+    if job.get("record_fct1"):
+        env["CIV5_FC_FCT1_PATH"] = str(gdir / "g.fct1")
+        env["CIV5_FC_AUDIT_PATH"] = str(gdir / "audit.json")
     if hcap != "HANDICAP_PRINCE":
         env["CIV5_VARIANT_MASK"] = "1"
         env["CIV5_NN_OPPONENT_HANDICAP"] = hcap
@@ -258,6 +261,7 @@ def main() -> int:
     ap.add_argument("--work-dir", default="/tmp/fc_eval_360t")
     ap.add_argument("--out-json", required=True)
     ap.add_argument("--keep-artifacts", action="store_true")
+    ap.add_argument("--record-fct1", action="store_true", help="Record g.fct1 + audit.json for exact Science-Funnel & Nuance diagnostics")
     ap.add_argument("--sealed", action="store_true", help="Explicitly required to touch 900001..900036")
     args = ap.parse_args()
 
@@ -282,6 +286,7 @@ def main() -> int:
                 "timeout": args.timeout,
                 "work_dir": args.work_dir,
                 "keep_artifacts": args.keep_artifacts,
+                "record_fct1": args.record_fct1,
             })
 
     t0 = time.monotonic()
