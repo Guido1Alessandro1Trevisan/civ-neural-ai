@@ -897,8 +897,8 @@ def run_production_learner(args: argparse.Namespace) -> int:
         return specs
 
     # Freshest-first LIFO queues so 14 Spot workers NEVER build a 5-min stale FIFO lag backlog!
-    raw_queue: queue.LifoQueue[bytes] = queue.LifoQueue(maxsize=512)
-    decoded_queue: queue.LifoQueue[Tuple[Dict[str, Any], Dict[str, Any]]] = queue.LifoQueue(maxsize=1024)
+    raw_queue: queue.LifoQueue[bytes] = queue.LifoQueue(maxsize=256)
+    decoded_queue: queue.LifoQueue[Tuple[Dict[str, Any], Dict[str, Any]]] = queue.LifoQueue(maxsize=max(192, int(args.trajs_per_update)))
     stop_event = threading.Event()
     gpu_updating = threading.Event()
 
