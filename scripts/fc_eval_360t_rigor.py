@@ -149,11 +149,18 @@ def run_single_game(job: Dict[str, Any]) -> Dict[str, Any]:
     s0_t200 = next((r for r in s0_rows if int(float(r.get("turn", 0) or 0)) == 200), None)
     s0_end = s0_rows[-1] if s0_rows else None
 
-    alive_t200 = int(float(s0_t200.get("alive", 0) or 0)) == 1 if s0_t200 else False
+    reached_t200 = (s0_t200 is not None)
     alive_end = int(float(s0_end.get("alive", 0) or 0)) == 1 if s0_end else False
+    alive_t200_strict = (int(float(s0_t200.get("alive", 0) or 0)) == 1) if reached_t200 else False
+    ended_pre_t200_alive = (not reached_t200) and alive_end
+    # Distinguish pre-T200 game endings (e.g. T194 rival Diplo win while Seat 0 is alive!) from pre-T200 eliminations!
+    alive_t200 = alive_t200_strict or ended_pre_t200_alive
     t100_c = int(float(s0_t100.get("cities", 0) or 0)) if s0_t100 else 0
-    t200_c = int(float(s0_t200.get("cities", 0) or 0)) if s0_t200 else 0
-    t200_sci = int(float(s0_t200.get("science", 0) or 0)) if s0_t200 else 0
+    s0_200_or_end = s0_t200 if reached_t200 else s0_end
+    t200_c = int(float(s0_200_or_end.get("cities", 0) or 0)) if s0_200_or_end else 0
+    t200_sci = int(float(s0_200_or_end.get("science", 0) or 0)) if s0_200_or_end else 0
+    t200_wnd = int(float(s0_200_or_end.get("wonders", 0) or 0)) if s0_200_or_end else 0
+    end_wnd = int(float(s0_end.get("wonders", 0) or 0)) if s0_end else 0
 
     # Parse events.csv for official victory / s0 DoWs / eliminations
     s0_dows = 0
@@ -210,6 +217,9 @@ def run_single_game(job: Dict[str, Any]) -> Dict[str, Any]:
         "rc": rc,
         "dt_s": round(dt, 1),
         "end_turn": end_turn,
+        "reached_t200": reached_t200,
+        "alive_t200_strict": alive_t200_strict,
+        "ended_pre_t200_alive": ended_pre_t200_alive,
         "alive_t200": alive_t200,
         "alive_end": alive_end,
         "winner_seat": winner_seat,
@@ -221,6 +231,8 @@ def run_single_game(job: Dict[str, Any]) -> Dict[str, Any]:
         "t100_c": t100_c,
         "t200_c": t200_c,
         "t200_sci": t200_sci,
+        "t200_wnd": t200_wnd,
+        "end_wnd": end_wnd,
         "vts_rank": vts_rank,
         "own_pct": own_pct,
         "cp_leak": cp_leak,
@@ -282,13 +294,15 @@ def main() -> int:
 
     seed_rng = f"{seeds[0]}..{seeds[-1]}"
     print(f"\nDONE {len(results)} complete {args.turns}T games in {wall_s:.1f}s")
-    print("| checkpoint | engine | seeds | diff | alive_T200 | alive_end | official_win% (95% CI) | non_time / time | rival_win% | med_end_T | t100_c | t200_c | t200_sci | vts_rk1% | leaks | dows |")
-    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    print("| checkpoint | engine | seeds | diff | alive_T200 (preT200_end) | alive_end | official_win% (95% CI) | non_time / time | rival_win% | med_end_T | t100_c | t200_c | t200_sci | t200_wnd | vts_rk1% | leaks | dows |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for diff in diffs:
         rs = [r for r in results if r["diff"] == diff and r["rc"] == 0]
         n = len(rs)
         if n == 0:
             continue
+        at200_strict = sum(r["alive_t200_strict"] for r in rs)
+        n_early_alive = sum(r["ended_pre_t200_alive"] for r in rs)
         at200 = sum(r["alive_t200"] for r in rs)
         aend = sum(r["alive_end"] for r in rs)
         ow = sum(r["official_win"] for r in rs)
@@ -301,12 +315,14 @@ def main() -> int:
         mt100 = statistics.mean(r["t100_c"] for r in rs)
         mt200 = statistics.mean(r["t200_c"] for r in rs)
         msci = statistics.mean(r["t200_sci"] for r in rs)
+        mwnd = statistics.mean(r["t200_wnd"] for r in rs)
         leaks = sum(max(0, r["cp_leak"]) for r in rs)
         mdow = statistics.mean(r["s0_dows"] for r in rs)
+        t200_str = f"{at200}/{n} ({100*at200/n:.1f}%)" + (f" [+{n_early_alive}<T200]" if n_early_alive > 0 else "")
         print(
-            f"| {args.tag} | {args.engine} | {seed_rng} | {diff} | {at200}/{n} ({100*at200/n:.1f}%) | "
+            f"| {args.tag} | {args.engine} | {seed_rng} | {diff} | {t200_str} | "
             f"{aend}/{n} ({100*aend/n:.1f}%) | {ow}/{n} {100*ow/n:.1f}% [{100*lo:.1f},{100*hi:.1f}] | "
-            f"{ntw}/{tw} | {100*rw/n:.1f}% | {med_t:.0f} | {mt100:.2f} | {mt200:.2f} | {msci:.1f} | "
+            f"{ntw}/{tw} | {100*rw/n:.1f}% | {med_t:.0f} | {mt100:.2f} | {mt200:.2f} | {msci:.1f} | {mwnd:.2f} | "
             f"{100*v1/n:.1f}% | {leaks} | {mdow:.2f} |"
         )
     return 0
