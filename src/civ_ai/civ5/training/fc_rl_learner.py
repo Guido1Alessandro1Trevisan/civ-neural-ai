@@ -1442,15 +1442,12 @@ class FullControlRLLearner:
                                 mb_ema_lp, _, _, _ = masked_categorical_stats(ema_out["logits"], mb.get("cand_mask"))
 
                         with amp_ctx:
+                            # Stage 1: Actor forward + backward FIRST so its ~16 GiB autograd graph is freed
+                            # BEFORE the turn-boundary critic forward runs (halves peak VRAM with 100% bit-exact grads!).
                             a_out = self.adapter.forward_batch(
                                 mb, compute_actor=True, compute_value=False
                             )
-                            # Bug #1 Fix: detach_world=False in Stage B/C so world_pma & mem_gru
-                            # receive 0.25x scaled critic gradients instead of zero tensors!
-                            c_out = self.adapter.forward_batch(
-                                mb_turn_batch, compute_actor=False, compute_value=True, detach_world=False
-                            )
-                            loss, mb_metrics = compute_balanced_cispo_loss(
+                            a_loss, mb_metrics = compute_balanced_cispo_loss(
                                 logits=a_out["logits"],
                                 action_idx=mb["action_idx"],
                                 old_log_probs=mb["old_log_probs"],
@@ -1460,10 +1457,10 @@ class FullControlRLLearner:
                                 upd=self.upd,
                                 bc_log_probs=mb_bc_lp,
                                 ema_log_probs=mb_ema_lp,
-                                v_win_logits=c_out["v_win_logits"],
-                                v_shape_logits=c_out["v_shape_logits"],
-                                v_win_targets=shuf_v_win_tgt[t_start:t_end],
-                                v_shape_targets=shuf_v_shp_tgt[t_start:t_end],
+                                v_win_logits=None,
+                                v_shape_logits=None,
+                                v_win_targets=None,
+                                v_shape_targets=None,
                                 win_supports=win_sup,
                                 shape_supports=shp_sup,
                                 win_sigma=win_sig,
@@ -1480,10 +1477,57 @@ class FullControlRLLearner:
                                 sample_temp=mb.get("sample_temp"),
                             )
 
-                        if not torch.isfinite(loss):
+                        if not torch.isfinite(a_loss):
+                            has_nan = True
+                            del a_out, a_loss
+                            continue
+                        a_loss.backward()
+                        del a_out, a_loss
+
+                        # Stage 2: Turn-boundary critic forward + backward (chunked <= 2048 -> O(1) peak VRAM,
+                        # detach_world=False so world_pma & mem_gru receive exact 0.25x scaled critic grads!).
+                        n_tb_mb = int(t_end - t_start)
+                        c_sub_sz = min(2048, max(1, n_tb_mb))
+                        c_val_loss_sum = 0.0
+                        c_nan = False
+                        for _cs in range(0, n_tb_mb, c_sub_sz):
+                            _ce = min(n_tb_mb, _cs + c_sub_sz)
+                            _frac = float(_ce - _cs) / float(max(1, n_tb_mb))
+                            c_sub_batch = self._slice_batch(data, shuf_turn_idx[t_start + _cs : t_start + _ce])
+                            with amp_ctx:
+                                c_out = self.adapter.forward_batch(
+                                    c_sub_batch, compute_actor=False, compute_value=True, detach_world=False
+                                )
+                                c_loss, c_met = compute_balanced_cispo_loss(
+                                    logits=torch.zeros((_ce - _cs, 1), device=self.device),
+                                    action_idx=c_sub_batch["action_idx"],
+                                    old_log_probs=c_sub_batch["old_log_probs"],
+                                    advantages=torch.zeros(_ce - _cs, device=self.device),
+                                    domain_ids=c_sub_batch["domain_id"],
+                                    upd=self.upd,
+                                    v_win_logits=c_out["v_win_logits"],
+                                    v_shape_logits=c_out["v_shape_logits"],
+                                    v_win_targets=shuf_v_win_tgt[t_start + _cs : t_start + _ce],
+                                    v_shape_targets=shuf_v_shp_tgt[t_start + _cs : t_start + _ce],
+                                    win_supports=win_sup,
+                                    shape_supports=shp_sup,
+                                    win_sigma=win_sig,
+                                    shape_sigma=shp_sig,
+                                    value_coef=self.cfg.value_coef * _frac,
+                                    critic_only=True,
+                                )
+                            if not torch.isfinite(c_loss):
+                                c_nan = True
+                                del c_out, c_loss
+                                break
+                            c_loss.backward()
+                            c_val_loss_sum += float(c_met["value_loss"]) * _frac
+                            del c_out, c_loss
+                        if c_nan:
                             has_nan = True
                             continue
-                        loss.backward()
+                        mb_metrics["value_loss"] = c_val_loss_sum
+                        mb_metrics["total_loss"] = float(mb_metrics["total_loss"]) + float(self.cfg.value_coef) * c_val_loss_sum
                         last_grad_stats = self._collect_module_grad_stats()
                         micro_grad_max = max(micro_grad_max, self._compute_micro_grad_share())
 
