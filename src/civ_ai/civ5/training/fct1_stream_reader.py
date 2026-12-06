@@ -1196,9 +1196,11 @@ def cpp_fct1_to_rl_trajectory(
             c_idx = int(dec.chosen_idx)
             cv = int(dec.cand_verb[c_idx])
             cf = dec.cand_feat[c_idx]
-            if sub_clamped == 9 and cv in (36, 37, 38):
+            if sub_clamped == 9 and cv == 36:
+                # 100% preserve Found City & Worker Start Build (routine moves use 256/seat budget!)
                 hl_all[idx] = True
-            elif sub_clamped == 11 and (cv in (44, 45, 46, 47) or float(cf[9]) > 0.5 or float(cf[10]) > 0.5 or float(cf[3]) < 0.40):
+            elif sub_clamped == 11 and (cv in (44, 45, 46, 47) or float(cf[9]) > 0.5 or float(cf[10]) > 0.5):
+                # 100% preserve Combat Ranged/Air/Nuke/Melee/Pillage, Goody Huts, Embark/Capture!
                 hl_all[idx] = True
 
             # Bug #5 Fix: Turn-boundary PBRS shaping delta attributed to `prev_turn_first_idx`

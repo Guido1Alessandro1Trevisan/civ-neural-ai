@@ -1143,34 +1143,61 @@ class FullControlRLLearner:
         )
 
         t_pre0 = time.perf_counter()
-        # 1. Pre-update value predictions + chosen log-probs (chunked no_grad; BC/EMA anchors computed on minibatches only -> 2x faster!)
+        # 1. Pre-update value predictions (ONLY at turn boundaries -> 10-15x fewer value rows!)
+        #    + chosen log-probs (ONLY needed when actor is unfrozen and lag <= max_policy_lag!)
         _chunk = 4096
         need_bc = (not self.actor_frozen) and (self.anchors.bc_anchor is not None) and (self.upd < 110)
         need_ema = (not self.actor_frozen) and (self.upd >= self.cfg.ema_start_upd)
         bc_adapter = FullControlModelAdapter(self.anchors.bc_anchor.to(self.device)) if need_bc else None
         ema_adapter = FullControlModelAdapter(self.anchors.ema_anchor.to(self.device)) if need_ema else None
+
+        # Identify exact turn-boundary rows (first step of each (traj_id, turn) run)
+        turns_d = data["turns"].long()
+        tids_d = data.get("traj_ids")
+        tb_mask = torch.ones(n_steps, dtype=torch.bool, device=self.device)
+        if n_steps > 1:
+            same_turn = turns_d[1:] == turns_d[:-1]
+            if tids_d is not None:
+                same_turn = same_turn & (tids_d[1:].long() == tids_d[:-1].long())
+            tb_mask[1:] = ~same_turn
+        # Also include trajectory end steps if bootstrap uses last step
+        tb_mask = tb_mask | data["dones"].bool()
+        tb_idx_pre = torch.nonzero(tb_mask, as_tuple=False).squeeze(-1)
+
         with torch.no_grad(), amp_ctx:
-            v_win_parts: List[torch.Tensor] = []
-            v_shp_parts: List[torch.Tensor] = []
-            cur_lp_parts: List[torch.Tensor] = []
-
-            for _s in range(0, n_steps, _chunk):
-                _e = min(n_steps, _s + _chunk)
-                _idx = torch.arange(_s, _e, device=self.device, dtype=torch.long)
+            v_win_pred_all = torch.zeros(n_steps, dtype=torch.float32, device=self.device)
+            v_shp_pred_all = torch.zeros(n_steps, dtype=torch.float32, device=self.device)
+            n_tb_pre = int(tb_idx_pre.numel())
+            for _s in range(0, n_tb_pre, _chunk):
+                _e = min(n_tb_pre, _s + _chunk)
+                _idx = tb_idx_pre[_s:_e]
                 _sub = self._slice_batch(data, _idx)
-                pre_out = self.adapter.forward_batch(_sub, compute_actor=True, compute_value=True)
-                v_win_parts.append(pre_out["v_win"].float())
-                v_shp_parts.append(pre_out["v_shape"].float())
-                pre_logits = pre_out["logits"]
-                if "sample_temp" in _sub:
-                    st_pre = _sub["sample_temp"].to(device=self.device, dtype=torch.float32).reshape(-1, 1).clamp(min=0.05)
-                    pre_logits = pre_logits / st_pre
-                pre_lp, _, _, _ = masked_categorical_stats(pre_logits, _sub.get("cand_mask"))
-                cur_lp_parts.append(pre_lp.gather(1, _sub["action_idx"].long().unsqueeze(1)).squeeze(1))
+                pre_v = self.adapter.forward_batch(_sub, compute_actor=False, compute_value=True, detach_world=True)
+                v_win_pred_all[_idx] = pre_v["v_win"].float()
+                v_shp_pred_all[_idx] = pre_v["v_shape"].float()
 
-            v_win_pred_all = torch.cat(v_win_parts, dim=0)
-            v_shp_pred_all = torch.cat(v_shp_parts, dim=0)
-            cur_chosen_lp = torch.cat(cur_lp_parts, dim=0)
+            if self.actor_frozen:
+                # Stage A critic warmup: actor is frozen & policy_lag==0 -> V-Trace ratio is identically 1.0!
+                cur_chosen_lp = data["old_log_probs"].float().clone()
+            else:
+                cur_chosen_lp = data["old_log_probs"].float().clone()
+                lag_arr = data.get("policy_lag")
+                if lag_arr is not None:
+                    fresh_idx = torch.nonzero(lag_arr.long() <= int(self.cfg.max_policy_lag), as_tuple=False).squeeze(-1)
+                else:
+                    fresh_idx = torch.arange(n_steps, device=self.device, dtype=torch.long)
+                n_fresh = int(fresh_idx.numel())
+                for _s in range(0, n_fresh, _chunk):
+                    _e = min(n_fresh, _s + _chunk)
+                    _idx = fresh_idx[_s:_e]
+                    _sub = self._slice_batch(data, _idx)
+                    pre_a = self.adapter.forward_batch(_sub, compute_actor=True, compute_value=False, detach_world=True)
+                    pre_logits = pre_a["logits"]
+                    if "sample_temp" in _sub:
+                        st_pre = _sub["sample_temp"].to(device=self.device, dtype=torch.float32).reshape(-1, 1).clamp(min=0.05)
+                        pre_logits = pre_logits / st_pre
+                    pre_lp, _, _, _ = masked_categorical_stats(pre_logits, _sub.get("cand_mask"))
+                    cur_chosen_lp[_idx] = pre_lp.gather(1, _sub["action_idx"].long().unsqueeze(1)).squeeze(1)
         pre_eval_ms = (time.perf_counter() - t_pre0) * 1000.0
 
         t_gae0 = time.perf_counter()
