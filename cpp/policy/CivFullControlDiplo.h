@@ -712,10 +712,8 @@ inline PeaceDealProposal FindPeaceDeal(const CvPlayer& kPlayer,
         return best;
     }
 
-    // P1-7 Fix: Use realistic Civ 5 deal valuation threshold instead of inflated iWarLoss * 12
-    // (which blocked affordable paid peace during dangerous multi-front/Deity wars!).
-    const int iWarLoss = std::max(5, -kPlayer.GetWarScore(eOther));
-    const int iReqVal  = std::max(20, iWarLoss * 3);
+    // Pure-Neural Paid Peace: offer any legal affordable deal the rival ACTUALLY accepts (iVal >= 0)
+    // instead of a hardcoded iWarLoss*12 gate — let the model freely decide whether to accept or reject!
     const int iMyGold  = (kPlayer.GetTreasury() != NULL) ? kPlayer.GetTreasury()->GetGold() : 0;
     const int iMyGpt   = kPlayer.calculateGoldRate();
 
@@ -749,7 +747,7 @@ inline PeaceDealProposal FindPeaceDeal(const CvPlayer& kPlayer,
             continue;
         }
         const int iVal = pRivalDealAI->GetDealValue(&kDeal);
-        if (iVal != INT_MAX && iVal != -INT_MAX && iVal >= iReqVal) {
+        if (iVal != INT_MAX && iVal != -INT_MAX && iVal >= 0) {
             cand.valid = true;
             return cand;
         }

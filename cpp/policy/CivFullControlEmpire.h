@@ -57,10 +57,14 @@ inline void TruncateCandidatesByPriority(std::vector<Candidate>& cands, int maxK
     if (static_cast<int>(cands.size()) <= maxK) {
         return;
     }
+    // Pure-Neural Pruning Guard: NEVER use legacy prior_score; unconditionally preserve Settlers,
+    // Apollo/Spaceship Parts, Science/Prod core buildings, and Military units inside K <= 64!
     std::stable_sort(cands.begin(), cands.end(),
                      [](const Candidate& a, const Candidate& b) {
-                         const float sa = a.prior_score + a.feat[0] - 0.35f * a.feat[1] + a.feat[2];
-                         const float sb = b.prior_score + b.feat[0] - 0.35f * b.feat[1] + b.feat[2];
+                         const float keepA = ((a.feat[8] > 0.75f || a.feat[9] > 0.75f || a.feat[12] > 0.75f) ? 6.0f : 0.0f);
+                         const float keepB = ((b.feat[8] > 0.75f || b.feat[9] > 0.75f || b.feat[12] > 0.75f) ? 6.0f : 0.0f);
+                         const float sa = keepA + a.feat[0] - 0.35f * a.feat[1] + a.feat[2];
+                         const float sb = keepB + b.feat[0] - 0.35f * b.feat[1] + b.feat[2];
                          return sa > sb;
                      });
     cands.resize(static_cast<size_t>(maxK));
@@ -1008,10 +1012,10 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
         const bool underThreat = (threat.visible_enemy_combat > 0);
         bool bEmergencyInterrupt = false;
         if (pCity->getOrderQueueLength() > 0 && !bIsProcess) {
-            // Allow emergency interruption ONCE (only when queue length == 1) if city is under heavy visible siege
-            // (>= 2 war combat units) and currently building non-military/non-defense.
-            const bool heavySiege = (threat.visible_enemy_combat >= 2);
-            if (pCity->getOrderQueueLength() == 1 && heavySiege) {
+            // Pure-Neural Emergency Switch: when ANY visible war enemy OR credible border massing (>=3)
+            // is present and queue length == 1, let the neural model freely decide whether to switch or stay!
+            const bool anyThreatOrMassing = (threat.visible_enemy_combat >= 1 || threat.visible_border_massing >= 3);
+            if (pCity->getOrderQueueLength() == 1 && anyThreatOrMassing) {
                 const UnitTypes eCurU = pCity->getProductionUnit();
                 const BuildingTypes eCurB = pCity->getProductionBuilding();
                 const ProjectTypes eCurP = pCity->getProductionProject();
@@ -1022,8 +1026,7 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
                 const bool curIsSpaceship = (eCurU != NO_UNIT && GC.getUnitInfo(eCurU) != NULL &&
                                              GC.getUnitInfo(eCurU)->GetSpaceshipProject() != NO_PROJECT) ||
                                             (eCurP != NO_PROJECT && empire_detail::IsSpaceshipOrApolloProject(GC.getProjectInfo(eCurP)));
-                // Never interrupt Spaceship/Apollo builds on non-war border massing (only true active siege)!
-                if (!curIsMil && !curIsDef && (!curIsSpaceship || threat.visible_enemy_combat >= 2)) {
+                if (!curIsMil && !curIsDef && (!curIsSpaceship || threat.visible_enemy_combat >= 1)) {
                     bEmergencyInterrupt = true;
                 }
             }
@@ -1038,19 +1041,19 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
         const bool isCapital = pCity->isCapital();
         const bool isCoastal = pCity->isCoastal();
         const bool needsCourthouse = (pCity->IsOccupied() && !pCity->IsNoOccupiedUnhappiness());
-        // P1-7 Fix: Expose credible pre-war border massing (>=3 non-DoF major units outside their borders) as 0.5f!
+        // Expose credible pre-war border massing (>=3 non-DoF major units outside their borders) as 0.5f!
         const float threatFlag = underThreat ? 1.0f : ((threat.visible_border_massing >= 3) ? 0.5f : 0.0f);
 
-        // Pure-FoW check (P0-4 Fix): widen site scan to turn < 220 && num_cities < 10 && num_settlers < 3
-        // so cities 5..10 are NEVER artificially blocked by a hardcoded T110 / 4-city ceiling!
+        // Pure-FoW Factual Observation (ZERO turn cutoff, ZERO num_cities cutoff, ZERO num_settlers cutoff!):
+        // Is there at least one revealed unowned habitable land tile >= 4 hexes from any revealed city?
         bool hasRevealedCitySite = false;
-        if (!underThreat && turn < 220 && summary.num_cities < 10 && summary.num_settlers < 3 && cityPop >= 2) {
+        {
             const TeamTypes eTeam = kPlayer.getTeam();
             const int cx = pCity->getX();
             const int cy = pCity->getY();
-            for (int dx = -12; dx <= 12 && !hasRevealedCitySite; ++dx) {
-                for (int dy = -12; dy <= 12 && !hasRevealedCitySite; ++dy) {
-                    CvPlot* pSite = plotXYWithRangeCheck(cx, cy, dx, dy, 12);
+            for (int dx = -14; dx <= 14 && !hasRevealedCitySite; ++dx) {
+                for (int dy = -14; dy <= 14 && !hasRevealedCitySite; ++dy) {
+                    CvPlot* pSite = plotXYWithRangeCheck(cx, cy, dx, dy, 14);
                     if (pSite == NULL || !pSite->isRevealed(eTeam)) continue;
                     if (pSite->isWater() || pSite->isImpassable(eTeam) || pSite->isOwned() || pSite->isCity()) continue;
                     if (pSite->getTerrainType() == TERRAIN_SNOW) continue;
@@ -1111,15 +1114,10 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
                 urgency = 2.60f;
                 synergy = 2.00f;
             } else if (isSettler) {
-                // P0-4 Fix: Use exact summary.num_settlers (no double-count!), widen cap to < 10 cities / turn < 220,
-                // and remove anti-expansion penalty whenever legal habitable sites exist!
-                const int totalSettlers = summary.num_settlers;
-                const bool wantExpand = (!summary.is_very_unhappy && (summary.num_cities + totalSettlers) < 10 &&
-                                         totalSettlers < 3 && cityPop >= 2 && !underThreat &&
-                                         turn < 220 && hasRevealedCitySite);
-                val = wantExpand ? 1.55f : 0.25f;
-                synergy = wantExpand ? 1.10f : 0.0f;
-                if (summary.is_very_unhappy || underThreat || !hasRevealedCitySite) val -= 0.65f;
+                // Pure-Neural Settler Offering: ZERO turn cap, ZERO num_cities cap, ZERO anti-Settler penalty!
+                // Expose purely factual revealed-site availability and accurate live+queued settler count!
+                val = hasRevealedCitySite ? 1.55f : 0.35f;
+                synergy = hasRevealedCitySite ? 1.10f : 0.0f;
             } else if (isWorker) {
                 const int targetWorkers = std::max(2, summary.num_cities + 1);
                 const bool needWorker = (summary.num_workers < targetWorkers);
@@ -1143,26 +1141,24 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
                 const int desiredMil = std::max(3, summary.num_cities * 2 + summary.num_major_wars * 3);
                 const bool needMil = (summary.num_combat_units < desiredMil) || underThreat || summary.num_major_wars > 0;
                 const bool needMeleeBlocker = (summary.num_melee_units < std::max(2, summary.num_ranged_units / 2 + 1));
-                const bool siegeAllowed = (!underThreat && summary.num_siege_units < 2 &&
-                                           summary.num_melee_units >= 2 && summary.num_ranged_units >= 2);
-                val = (needMil ? 0.85f : 0.20f) + 0.45f * strNorm;
+                val = (needMil ? 0.85f : 0.35f) + 0.45f * strNorm;
+                // Pure-Neural Siege/Ranged/Melee: ZERO hardcoded -1.20f Siege penalty — let the model decide!
                 if (isSiege) {
-                    if (!siegeAllowed) {
-                        val -= 1.20f;
-                    } else {
-                        val += 0.10f;
-                    }
+                    val += 0.15f;
+                    synergy = empire_detail::ClampF(static_cast<float>(summary.num_melee_units + summary.num_ranged_units) / 4.0f, 0.0f, 1.5f);
                 } else if (isRanged) {
-                    val += (summary.num_ranged_units <= summary.num_melee_units + 3) ? 0.25f : -0.10f;
+                    val += (summary.num_ranged_units <= summary.num_melee_units + 3) ? 0.25f : 0.0f;
                 } else if (isMelee && needMil && needMeleeBlocker) {
                     val += 0.35f;
                 }
                 if (isScout && turn < 40 && summary.num_combat_units < 3) {
                     val += 0.45f;
                 }
-                if (underThreat && !isSiege) {
+                if (underThreat) {
                     urgency += 1.60f + (isRanged ? 0.35f : (isMelee && summary.num_melee_units < 2 ? 0.45f : 0.0f));
-                } else if (summary.num_major_wars > 0 && !isSiege) {
+                } else if (threat.visible_border_massing >= 3) {
+                    urgency += 0.90f;
+                } else if (summary.num_major_wars > 0) {
                     urgency += 0.85f;
                 }
                 if (nearSupplyCap && !underThreat) {
