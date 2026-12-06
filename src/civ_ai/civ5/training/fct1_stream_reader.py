@@ -1332,10 +1332,13 @@ def cpp_fct1_to_rl_trajectory(
         ext_alive = bool(external_alive_by_seat.get(s_id, True)) if external_alive_by_seat else True
         ext_rk = int(external_rank_by_seat[s_id]) if (external_rank_by_seat and s_id in external_rank_by_seat) else None
         dones_all[last_idx] = True
-        # P0-6 Fix: Compressed Turn-330 TIME rewards (Rank-2 SimCity = 0.0, Rank-1 = +0.35) +
-        # Non-Time Victory speed bonus (1.00 + 0.25*(1 - T/330)) so real SPACE/DOM/CULT/DIPLO wins
-        # strictly dominate passive TIME games, and engine won_flag is tracked separately!
-        _VTS_TIME_RANK_REWARD = {1: 0.35, 2: 0.00, 3: -0.25, 4: -0.50, 5: -0.75, 6: -1.00}
+        # P0-6 + Anti-Wonder-Collusion Fix (v18_b):
+        #   - On Turn-330 TIME (vt_code == 0): rank STRICTLY by unified Zero-Wonder Real-Empire VTS
+        #     (ZERO Civ5 Wonder-Score override! Eliminated always -1.25 < surviving Rank-6 -1.00).
+        #   - On Genuine Non-Time Victory (SPACE/DOM/CULT/DIPLO): +1.25..+1.60 (~7-8x higher than TIME Rk1!)
+        #     using elapsed turns (fin_t - start_t) so --era late-era starts never produce negative speed bonus.
+        _VTS_TIME_RANK_REWARD = {1: 0.20, 2: -0.05, 3: -0.25, 4: -0.50, 5: -0.75, 6: -1.00}
+        start_turn_seat = int(turns_all[start]) if end > start else 0
         if oc is not None:
             won_now = bool(oc.won_flag) or ext_won
             eng_won_all[last_idx] = won_now
@@ -1345,21 +1348,17 @@ def cpp_fct1_to_rl_trajectory(
             if is_time_end:
                 if not ext_alive:
                     rw_all[last_idx] = -1.25
-                elif won_now:
-                    # Official TIME winner always receives >= +0.35 (never scored below a TIME loser!)
-                    rk_r = float(_VTS_TIME_RANK_REWARD[max(1, min(6, ext_rk))]) if ext_rk is not None else 0.35
-                    rw_all[last_idx] = max(0.35, rk_r)
                 elif ext_rk is not None:
                     rk_clamped = max(1, min(6, ext_rk))
-                    rw_all[last_idx] = min(0.15, float(_VTS_TIME_RANK_REWARD[rk_clamped]))
+                    rw_all[last_idx] = float(_VTS_TIME_RANK_REWARD[rk_clamped])
                 else:
-                    rw_all[last_idx] = -1.00
+                    rw_all[last_idx] = 0.20 if won_now else -1.00
                 trunc_all[last_idx] = False
             elif won_now:
-                # Genuine Non-Time Official Victory (SPACE / DOM / CULT / DIPLO) with speed bonus!
-                fin_t = max(1, int(oc.final_turn))
-                speed_bonus = 0.25 * float(np.clip(1.0 - float(fin_t) / 330.0, 0.0, 1.0))
-                rw_all[last_idx] = float(1.00 + speed_bonus)
+                # Genuine Non-Time Official Victory (SPACE / DOM / CULT / DIPLO) with elapsed-turn speed bonus!
+                elapsed_t = max(1, int(oc.final_turn) - start_turn_seat)
+                speed_bonus = 0.35 * float(np.clip(1.0 - float(elapsed_t) / 330.0, 0.0, 1.0))
+                rw_all[last_idx] = float(1.25 + speed_bonus)
                 trunc_all[last_idx] = False
             elif has_official_winner:
                 rw_all[last_idx] = -1.25 if not ext_alive else -1.00

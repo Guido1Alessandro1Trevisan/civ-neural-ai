@@ -820,15 +820,18 @@ def run_production_learner(args: argparse.Namespace) -> int:
                 seed = 1_500_000 + mc * 7 + (r_idx * 1_000_000)
 
                 # Curriculum mix:
-                # - Phase P4 League PFSP (Owner Directive #10): ~60% League Self-Play (30% current 6-seat
-                #   self-play + 30% PFSP historical opponents via CIV5_FC_OPP_WEIGHTS) + ~40% CP Grounding
-                #   (24% Fair Prince + 16% standing Boss Ladder <= 18% hard cap with DEITY:100 from u1!)
+                # - Phase P4 League PFSP (Owner Directive #10 + Anti-Collusion v18_b):
+                #   20% current 6-seat self-play + 30% PFSP historical opponents (CIV5_FC_OPP_WEIGHTS)
+                #   + 10% aggressive battle-hardened neural exploiter (vs_m13, strict Prince!)
+                #   + 24% Fair Prince CP + 16% standing Boss Ladder (<= 18% hard cap, DEITY:100 from u1!)
                 slot = mc % 20
                 opp_pid, opp_psha = "", ""
                 if args.phase == "P4" and args.curriculum == "league_pfsp":
                     s100 = mc % 100
-                    if s100 < 30:
+                    if s100 < 20:
                         opp_kind, fc_mask, h, pct, rlabel = "self_play", 63, "HANDICAP_PRINCE", 100, "self_play_6seat"
+                    elif s100 < 30:
+                        opp_kind, fc_mask, h, pct, rlabel = "m13", 1, "HANDICAP_PRINCE", 100, "vs_m13"
                     elif s100 < 60:
                         # PFSP historical opponent sampling weighted by (1 - win_rate)^2 + 0.08
                         pool = shared_state["league_pool"]
