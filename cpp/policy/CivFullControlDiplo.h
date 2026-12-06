@@ -712,8 +712,10 @@ inline PeaceDealProposal FindPeaceDeal(const CvPlayer& kPlayer,
         return best;
     }
 
+    // P1-7 Fix: Use realistic Civ 5 deal valuation threshold instead of inflated iWarLoss * 12
+    // (which blocked affordable paid peace during dangerous multi-front/Deity wars!).
     const int iWarLoss = std::max(5, -kPlayer.GetWarScore(eOther));
-    const int iReqVal  = std::max(80, iWarLoss * 12);
+    const int iReqVal  = std::max(20, iWarLoss * 3);
     const int iMyGold  = (kPlayer.GetTreasury() != NULL) ? kPlayer.GetTreasury()->GetGold() : 0;
     const int iMyGpt   = kPlayer.calculateGoldRate();
 
@@ -725,14 +727,14 @@ inline PeaceDealProposal FindPeaceDeal(const CvPlayer& kPlayer,
     // Ascending affordable concession tiers: GPT only -> spare resource -> resource + GPT -> gold + GPT
     struct Tier { int gpt; int gold; ResourceTypes res; int qty; int cost; };
     std::vector<Tier> tiers;
-    if (iMyGpt >= 1)  tiers.push_back({3, 0, NO_RESOURCE, 0, 1});
+    if (iMyGpt >= 1)  tiers.push_back({std::min(3, iMyGpt), 0, NO_RESOURCE, 0, 1});
     if (eSpareStrat != NO_RESOURCE) tiers.push_back({0, 0, eSpareStrat, iSpareStratQty, 1});
     if (iMyGpt >= 4)  tiers.push_back({6, 0, NO_RESOURCE, 0, 2});
     if (eSpareLux != NO_RESOURCE) tiers.push_back({0, 0, eSpareLux, 1, 2});
     if (eSpareStrat != NO_RESOURCE && iMyGpt >= 2) tiers.push_back({4, 0, eSpareStrat, iSpareStratQty, 2});
     if (iMyGpt >= 8)  tiers.push_back({10, 0, NO_RESOURCE, 0, 3});
     if (eSpareLux != NO_RESOURCE && iMyGpt >= 3) tiers.push_back({5, 0, eSpareLux, 1, 3});
-    if (iMyGold >= 80) tiers.push_back({std::max(0, std::min(6, iMyGpt + 2)), std::min(iMyGold, 150), eSpareLux, (eSpareLux != NO_RESOURCE ? 1 : 0), 4});
+    if (iMyGold >= 40) tiers.push_back({std::max(0, std::min(6, iMyGpt)), std::min(iMyGold, 150), eSpareLux, (eSpareLux != NO_RESOURCE ? 1 : 0), 4});
 
     for (size_t i = 0; i < tiers.size(); ++i) {
         PeaceDealProposal cand;

@@ -991,17 +991,8 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
     const int supplyCap  = std::max(1, kPlayer.GetNumUnitsSupplied());
     const bool nearSupplyCap = (supplyUsed >= supplyCap);
 
-    // Count queued Settlers across all cities so live + queued commitments share the 2-Settler budget.
-    int queuedSettlers = 0;
-    {
-        int qLoop = 0;
-        for (const CvCity* pQC = kPlayer.firstCity(&qLoop); pQC != NULL; pQC = kPlayer.nextCity(&qLoop)) {
-            const UnitTypes eQU = pQC->getProductionUnit();
-            if (eQU != NO_UNIT && GC.getUnitInfo(eQU) != NULL && GC.getUnitInfo(eQU)->IsFound()) {
-                ++queuedSettlers;
-            }
-        }
-    }
+    // Note: summary.num_settlers already counts BOTH queued Settlers (CollectEmpireSummary L139)
+    // AND live Settlers (L151), and is incremented on queue entry (L1502) — no duplicate queuedSettlers counter!
 
     int iCityLoop = 0;
     for (CvCity* pCity = kPlayer.firstCity(&iCityLoop); pCity != NULL; pCity = kPlayer.nextCity(&iCityLoop)) {
@@ -1047,12 +1038,13 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
         const bool isCapital = pCity->isCapital();
         const bool isCoastal = pCity->isCoastal();
         const bool needsCourthouse = (pCity->IsOccupied() && !pCity->IsNoOccupiedUnhappiness());
-        const float threatFlag = underThreat ? 1.0f : 0.0f;
+        // P1-7 Fix: Expose credible pre-war border massing (>=3 non-DoF major units outside their borders) as 0.5f!
+        const float threatFlag = underThreat ? 1.0f : ((threat.visible_border_massing >= 3) ? 0.5f : 0.0f);
 
-        // Pure-FoW check: is there at least one revealed unowned habitable land tile >= 4 hexes from any revealed city?
-        // Prevents building stranded idle Settlers once the map is already filled.
+        // Pure-FoW check (P0-4 Fix): widen site scan to turn < 220 && num_cities < 10 && num_settlers < 3
+        // so cities 5..10 are NEVER artificially blocked by a hardcoded T110 / 4-city ceiling!
         bool hasRevealedCitySite = false;
-        if (!underThreat && turn < 110 && summary.num_cities < 5 && summary.num_settlers < 2 && cityPop >= 3) {
+        if (!underThreat && turn < 220 && summary.num_cities < 10 && summary.num_settlers < 3 && cityPop >= 2) {
             const TeamTypes eTeam = kPlayer.getTeam();
             const int cx = pCity->getX();
             const int cy = pCity->getY();
@@ -1119,13 +1111,15 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
                 urgency = 2.60f;
                 synergy = 2.00f;
             } else if (isSettler) {
-                const int totalSettlers = summary.num_settlers + queuedSettlers;
-                const bool wantExpand = (!summary.is_unhappy && (summary.num_cities + totalSettlers) < 7 &&
-                                         totalSettlers < 2 && cityPop >= 3 && !underThreat &&
-                                         turn < 200 && hasRevealedCitySite);
-                val = wantExpand ? 1.55f : 0.05f;
+                // P0-4 Fix: Use exact summary.num_settlers (no double-count!), widen cap to < 10 cities / turn < 220,
+                // and remove anti-expansion penalty whenever legal habitable sites exist!
+                const int totalSettlers = summary.num_settlers;
+                const bool wantExpand = (!summary.is_very_unhappy && (summary.num_cities + totalSettlers) < 10 &&
+                                         totalSettlers < 3 && cityPop >= 2 && !underThreat &&
+                                         turn < 220 && hasRevealedCitySite);
+                val = wantExpand ? 1.55f : 0.25f;
                 synergy = wantExpand ? 1.10f : 0.0f;
-                if (summary.is_unhappy || underThreat || !hasRevealedCitySite) val -= 0.90f;
+                if (summary.is_very_unhappy || underThreat || !hasRevealedCitySite) val -= 0.65f;
             } else if (isWorker) {
                 const int targetWorkers = std::max(2, summary.num_cities + 1);
                 const bool needWorker = (summary.num_workers < targetWorkers);
@@ -1454,7 +1448,6 @@ inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
         audit.RecordQueueRequested(ePlayer, SUB_CITY_PRODUCTION);
             if (chosen.sub_id == ORDER_TRAIN && chosen.id >= 0 && GC.getUnitInfo(static_cast<UnitTypes>(chosen.id)) && GC.getUnitInfo(static_cast<UnitTypes>(chosen.id))->IsFound()) {
                 audit.RecordSettlerRequested(ePlayer);
-                ++queuedSettlers;
             }
         bool entered = false;
         {
@@ -3334,7 +3327,8 @@ inline void RunVictoryAndMisc(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
                     const bool isCap = pCity->isCapital();
 
                     if (pEsp->CanMoveSpyTo(pCity, spyIdx, false)) {
-                        const float stealBonus = isMinor ? 0.0f : (stealable > 0 ? 0.45f : -0.50f);
+                        // P1-7 Fix: Do NOT penalize unspied foreign capitals -0.50 (GetNumTechsToSteal==0 before surveillance!)
+                        const float stealBonus = isMinor ? 0.0f : (stealable > 0 ? 0.45f : 0.0f);
                         const float val = isMinor
                                               ? (0.75f + 0.20f * popNorm)
                                               : ((isCap ? 1.15f : 0.65f) + 0.35f * popNorm + stealBonus);

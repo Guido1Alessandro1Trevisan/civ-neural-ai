@@ -596,11 +596,11 @@ def compute_elapsed_turn_vtrace_gae(
     gamma_shape_step_t = torch.pow(torch.full_like(dt_f, gs), dt_f)
     lambda_step_t = torch.pow(torch.full_like(dt_f, lt), dt_f)
 
-    # Domain-matched advantage composition (Section 2.1)
+    # Domain-matched advantage composition (P0-3 Fix: honor alpha_adv cleanly for BOTH macro & micro + bounded delta_local!)
     micro_id_tensor = torch.tensor(MICRO_ADV_DOMAIN_IDS, dtype=torch.long, device=ref_dev)
     is_micro = torch.isin(dom_t, micro_id_tensor)
     macro_adv = adv_win_t + float(alpha_adv) * adv_shp_t
-    micro_adv = 0.50 * adv_win_t + 0.50 * adv_shp_t + float(beta_micro) * dloc_t
+    micro_adv = adv_win_t + float(alpha_adv) * adv_shp_t + float(beta_micro) * dloc_t
     composed_adv = torch.where(is_micro, micro_adv, macro_adv)
 
     # Optional CRN Paired-Seed Advantage Blending (Section 3.2)
@@ -968,7 +968,7 @@ def compute_domain_loss_weights(
     prio[DOMAIN_TO_ID["DIPLOMACY_PROACTIVE"]] = 0.35
     prio[DOMAIN_TO_ID["CITY_MGMT"]] = 0.55
     prio[DOMAIN_TO_ID["TRADE_ROUTE"]] = 0.55
-    prio[DOMAIN_TO_ID["MILITARY_OP"]] = 0.55
+    prio[DOMAIN_TO_ID["MILITARY_OP"]] = 2.0
     raw = raw * prio
     total = raw.sum()
     if float(total.item()) <= 0.0:
@@ -1533,7 +1533,8 @@ def subsample_trajectory_micro(
     is_high_leverage: Optional[Union[torch.Tensor, np.ndarray, Sequence[bool]]] = None,
     unit_hp_frac: Optional[Union[torch.Tensor, np.ndarray, Sequence[float]]] = None,
     routine_keep_prob: float = 0.20,
-    max_routine_micro: int = 256,
+    max_routine_micro: int = 512,
+    max_routine_sw: int = 256,
     rng: Optional[np.random.Generator] = None,
 ) -> Dict[str, Any]:
     """Importance-preserving micro subsampler (Section 2.3).
@@ -1594,12 +1595,19 @@ def subsample_trajectory_micro(
 
     if n_routine_in > 0:
         prob = max(0.0, min(1.0, float(routine_keep_prob)))
-        draws = gen.random(n_routine_in) < prob
-        kept_routine = routine_idx[draws]
-        cap = max(0, int(max_routine_micro))
-        if kept_routine.size > cap:
-            chosen = gen.choice(kept_routine.size, size=cap, replace=False)
-            kept_routine = np.sort(kept_routine[chosen])
+        # P0-3 Fix: Split routine caps cleanly between UNIT_ORDER (max_routine_micro=512) and SETTLER_WORKER (max_routine_sw=256)!
+        unit_dom = DOMAIN_TO_ID["UNIT_ORDER"]
+        sw_dom = DOMAIN_TO_ID["SETTLER_WORKER"]
+        kept_parts: List[np.ndarray] = []
+        for d_id, cap_d in ((unit_dom, max(0, int(max_routine_micro))), (sw_dom, max(0, int(max_routine_sw)))):
+            r_d = np.flatnonzero((dom == d_id) & (~high_lev))
+            if r_d.size == 0:
+                continue
+            kr = r_d[gen.random(r_d.size) < prob]
+            if kr.size > cap_d:
+                kr = np.sort(kr[gen.choice(kr.size, size=cap_d, replace=False)])
+            kept_parts.append(kr)
+        kept_routine = np.sort(np.concatenate(kept_parts, axis=0)) if kept_parts else np.zeros((0,), dtype=np.int64)
         keep_mask[kept_routine] = True
         n_routine_kept = int(kept_routine.size)
     else:

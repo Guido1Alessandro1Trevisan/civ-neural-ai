@@ -283,6 +283,17 @@ inline void FillUnitEmpireFeatures(CvPlayer& kPlayer, float outFeat[EMPIRE_FEAT_
     outFeat[EF_SCORE_RANK_NORM]  = 1.0f - static_cast<float>(iBetterRank) / static_cast<float>(std::max(1, iAliveMajors));
 }
 
+// P0-2 Fix: Civ 5's GetBestAttackStrength(), GetMaxAttackStrength(), GetMaxDefenseStrength(), and
+// CvCity::getStrengthValue() ALL return strength * 100 (e.g. Warrior=800, 20-str City=2000)!
+// Convert cleanly to 1x strength everywhere so threat/riskPen/movePool/NN features stay in [0..50] scale.
+inline int UnitBestAttackStr1x(const CvUnit* pU) {
+    return (pU != NULL) ? std::max(5, pU->GetBestAttackStrength() / 100) : 5;
+}
+
+inline int CityStrength1x(const CvCity* pC) {
+    return (pC != NULL) ? std::max(10, pC->getStrengthValue() / 100) : 10;
+}
+
 inline DecisionContext MakeContext(CvPlayer& kPlayer,
                                    Subsystem sub,
                                    int actorId,
@@ -294,6 +305,33 @@ inline DecisionContext MakeContext(CvPlayer& kPlayer,
     ctx.actor_id = actorId;
     std::memcpy(ctx.empire_feat, empireFeat, sizeof(float) * EMPIRE_FEAT_DIM);
     ctx.world_entities_ptr = NULL;
+    // P1-5 Fix: Always populate direct live acting-unit coords & features (exact match to TOK_OWN_UNIT)
+    // so own unit #15+ in L_WORLD=64 overflow NEVER loses hex geometry or swaps to empire features!
+    if (actorId >= 0 &&
+        (sub == SUB_UNIT_ORDER || sub == SUB_SETTLER_WORKER || sub == SUB_GREAT_PEOPLE)) {
+        const CvUnit* pU = kPlayer.getUnit(actorId);
+        if (pU != NULL && !pU->IsDead() && !pU->isDelayedDeath() && pU->plot() != NULL) {
+            ctx.has_live_actor = true;
+            ctx.actor_x = pU->getX();
+            ctx.actor_y = pU->getY();
+            const int maxHp = std::max(1, pU->GetMaxHitPoints());
+            const int maxMv = std::max(1, pU->maxMoves());
+            const int str   = pU->GetBaseCombatStrength();
+            const int rStr  = pU->GetBaseRangedCombatStrength();
+            ctx.actor_feat[0]  = pU->IsCombatUnit() ? 1.0f : 0.0f;
+            ctx.actor_feat[1]  = (rStr > 0 && pU->GetRange() > 0) ? 1.0f : 0.0f;
+            ctx.actor_feat[2]  = pU->isFound() ? 1.0f : 0.0f;
+            ctx.actor_feat[3]  = pU->IsWork() ? 1.0f : 0.0f;
+            ctx.actor_feat[4]  = pU->IsGreatPerson() ? 1.0f : 0.0f;
+            ctx.actor_feat[5]  = ClampF(static_cast<float>(maxHp - pU->getDamage()) / static_cast<float>(maxHp), 0.0f, 1.0f);
+            ctx.actor_feat[6]  = std::log(1.0f + static_cast<float>(std::max(0, str))) / 5.0f;
+            ctx.actor_feat[7]  = std::log(1.0f + static_cast<float>(std::max(0, rStr))) / 5.0f;
+            ctx.actor_feat[8]  = ClampF(static_cast<float>(pU->getMoves()) / static_cast<float>(maxMv), 0.0f, 2.0f);
+            ctx.actor_feat[9]  = ClampF(static_cast<float>(pU->getLevel()) / 10.0f, 0.0f, 2.0f);
+            ctx.actor_feat[10] = pU->isEmbarked() ? 1.0f : 0.0f;
+            ctx.actor_feat[11] = (pU->getDomainType() == DOMAIN_SEA) ? 1.0f : 0.0f;
+        }
+    }
     return ctx;
 }
 
@@ -317,7 +355,7 @@ inline int CountAdjacentVisibleEnemies(const CvPlot* pPlot,
             ++count;
             const CvUnit* pDef = pAdj->getVisibleEnemyDefender(ePlayer);
             if (pDef != NULL) {
-                totalStr += std::max(5, pDef->GetBestAttackStrength());
+                totalStr += UnitBestAttackStr1x(pDef);
             } else {
                 totalStr += 10;
             }
@@ -348,7 +386,7 @@ inline int EstimateVisibleThreatAt(const CvPlot* pPlot,
             if (pLoop->isVisibleEnemyUnit(ePlayer)) {
                 const CvUnit* pEnemy = pLoop->getVisibleEnemyDefender(ePlayer);
                 if (pEnemy != NULL && pEnemy->IsCombatUnit()) {
-                    const int s = std::max(5, pEnemy->GetBestAttackStrength());
+                    const int s = UnitBestAttackStr1x(pEnemy);
                     const bool canReach = (dist <= 1) ||
                                           (pEnemy->GetRange() >= dist) ||
                                           (pEnemy->baseMoves(false) >= dist);
@@ -363,7 +401,7 @@ inline int EstimateVisibleThreatAt(const CvPlot* pPlot,
                 const CvCity* pCity = pLoop->getPlotCity();
                 if (pCity != NULL && pCity->getTeam() != eTeam &&
                     GET_TEAM(eTeam).isAtWar(pCity->getTeam()) && dist <= 2) {
-                    threat += std::max(10, pCity->getStrengthValue() / 2);
+                    threat += std::max(10, CityStrength1x(pCity) / 2);
                 }
             }
         }
@@ -1014,7 +1052,7 @@ inline MilitaryOpPlan SelectMilitaryOperations(CvPlayer& kPlayer,
             FriendlyUnitSnap s;
             s.x = pUnit->getX();
             s.y = pUnit->getY();
-            s.strength = std::max(5, pUnit->GetBestAttackStrength());
+            s.strength = UnitsDetail::UnitBestAttackStr1x(pUnit);
             s.isSiege = UnitsDetail::IsSiegeUnit(pUnit);
             s.isNaval = (pUnit->getDomainType() == DOMAIN_SEA);
             s.hpFrac = UnitsDetail::UnitHpFraction(pUnit);
@@ -1067,6 +1105,8 @@ inline MilitaryOpPlan SelectMilitaryOperations(CvPlayer& kPlayer,
 
         int threatCount = 0;
         int threatStr = 0;
+        int majorThreatCount = 0;
+        int barbThreatCount = 0;
         int perCivMassCount[MAX_MAJOR_CIVS];
         int perCivMassStr[MAX_MAJOR_CIVS];
         std::memset(perCivMassCount, 0, sizeof(perCivMassCount));
@@ -1079,7 +1119,9 @@ inline MilitaryOpPlan SelectMilitaryOperations(CvPlayer& kPlayer,
                     const CvUnit* pEnemy = pLoop->getVisibleEnemyDefender(ePlayer);
                     if (pEnemy != NULL && pEnemy->IsCombatUnit()) {
                         ++threatCount;
-                        threatStr += std::max(5, pEnemy->GetBestAttackStrength());
+                        if (pEnemy->isBarbarian()) ++barbThreatCount;
+                        else ++majorThreatCount;
+                        threatStr += UnitsDetail::UnitBestAttackStr1x(pEnemy);
                     }
                 } else if (pCity->isCapital()) {
                     const int nu = pLoop->getNumUnits();
@@ -1100,18 +1142,33 @@ inline MilitaryOpPlan SelectMilitaryOperations(CvPlayer& kPlayer,
                         if (!bDoF) {
                             const int idx = static_cast<int>(eOwner);
                             ++perCivMassCount[idx];
-                            perCivMassStr[idx] += std::max(5, pU->GetBestAttackStrength());
+                            perCivMassStr[idx] += UnitsDetail::UnitBestAttackStr1x(pU);
                         }
                     }
                 }
             }
         }
 
-        // Keep OP_DEFEND_CITY strictly for active war enemies so peaceful neighbors never stall expansion/offense!
-        if (threatCount <= 0) continue;
+        // P1-7 Fix: Wire perCivMassCount (>=3 non-DoF major units outside their borders near Capital!)
+        // AND prevent 1 lone rear Barbarian Scout from hijacking the entire army off an active major war front!
+        int maxMassCnt = 0;
+        int maxMassStr = 0;
+        for (int mi = 0; mi < MAX_MAJOR_CIVS; ++mi) {
+            if (perCivMassCount[mi] > maxMassCnt) {
+                maxMassCnt = perCivMassCount[mi];
+                maxMassStr = perCivMassStr[mi];
+            }
+        }
+        const bool hasMajorWar = (empireFeat[EF_AT_WAR_COUNT] > 0.0f);
+        const bool credibleBorderMass = (pCity->isCapital() && maxMassCnt >= 3);
+        const bool loneRearBarb = (majorThreatCount == 0 && barbThreatCount <= 1 && hasMajorWar && !pCity->isCapital());
+        if ((threatCount <= 0 && !credibleBorderMass) || loneRearBarb) continue;
 
-        if (threatStr > plan.defend_threat_strength) {
-            plan.defend_threat_strength = threatStr;
+        const int effThreatStr = (threatCount > 0) ? threatStr : (maxMassStr / 2);
+        const int effThreatCnt = (threatCount > 0) ? threatCount : maxMassCnt;
+
+        if (effThreatStr > plan.defend_threat_strength) {
+            plan.defend_threat_strength = effThreatStr;
             plan.defend_city_id = pCity->GetID();
             plan.defend_x = cx;
             plan.defend_y = cy;
@@ -1132,8 +1189,8 @@ inline MilitaryOpPlan SelectMilitaryOperations(CvPlayer& kPlayer,
         const float cityHpFrac = UnitsDetail::ClampF(
             static_cast<float>(cityMaxHp - pCity->getDamage()) / static_cast<float>(cityMaxHp),
             0.0f, 1.0f);
-        const int cityDef = std::max(10, pCity->getStrengthValue());
-        const float threatRatio = static_cast<float>(threatStr) / static_cast<float>(cityDef + nearStr);
+        const int cityDef = UnitsDetail::CityStrength1x(pCity);
+        const float threatRatio = static_cast<float>(effThreatStr) / static_cast<float>(cityDef + nearStr);
 
         Candidate cand = MakeCandidate(static_cast<int>(OP_DEFEND_CITY),
                                        pCity->GetID(),
@@ -1145,9 +1202,9 @@ inline MilitaryOpPlan SelectMilitaryOperations(CvPlayer& kPlayer,
         cand.feat[2] = (pCity->isCapital() ? 3.5f : 2.0f) + (1.0f - cityHpFrac) * 4.0f;
         cand.feat[3] = cityHpFrac;
         cand.feat[4] = static_cast<float>(nearFriendly) * 0.25f;
-        cand.feat[5] = 0.0f;
-        cand.feat[6] = static_cast<float>(threatCount) / 6.0f;
-        cand.feat[7] = static_cast<float>(threatStr) / 100.0f;
+        cand.feat[5] = credibleBorderMass ? 1.0f : 0.0f;
+        cand.feat[6] = static_cast<float>(effThreatCnt) / 6.0f;
+        cand.feat[7] = static_cast<float>(effThreatStr) / 100.0f;
         cand.feat[8] = static_cast<float>(nearStr) / 100.0f;
         cand.feat[9] = pCity->isCapital() ? 1.0f : 0.0f;
 
@@ -1162,9 +1219,9 @@ inline MilitaryOpPlan SelectMilitaryOperations(CvPlayer& kPlayer,
         m.assembled_combat = nearFriendly;
         m.assembled_siege = nearSiege;
         m.assembled_str = nearStr;
-        m.required_str = threatStr;
-        m.threat_cnt = threatCount;
-        m.threat_str = threatStr;
+        m.required_str = effThreatStr;
+        m.threat_cnt = effThreatCnt;
+        m.threat_str = effThreatStr;
 
         cands.push_back(cand);
         metas.push_back(m);
@@ -1215,7 +1272,7 @@ inline MilitaryOpPlan SelectMilitaryOperations(CvPlayer& kPlayer,
                         const CvUnit* pDef = pLoop->getVisibleEnemyDefender(ePlayer);
                         if (pDef != NULL && pDef->IsCombatUnit()) {
                             ++visDefCount;
-                            visDefStr += std::max(5, pDef->GetBestAttackStrength());
+                            visDefStr += UnitsDetail::UnitBestAttackStr1x(pDef);
                         }
                     }
                 }
@@ -1235,7 +1292,7 @@ inline MilitaryOpPlan SelectMilitaryOperations(CvPlayer& kPlayer,
                 }
             }
 
-            const int cityStr = std::max(10, pEnemyCity->getStrengthValue());
+            const int cityStr = UnitsDetail::CityStrength1x(pEnemyCity);
             const int cityMaxHp = std::max(1, pEnemyCity->GetMaxHitPoints());
             const float enemyCityHpFrac = UnitsDetail::IsPlotVisible(pCityPlot, eTeam)
                 ? UnitsDetail::ClampF(static_cast<float>(cityMaxHp - pEnemyCity->getDamage()) /
@@ -3174,7 +3231,8 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
     const size_t passCount = (pass == 0) ? orderedUnits.size() : deferredIds.size();
     for (size_t idx = 0; idx < passCount; ++idx) {
         const int uid = (pass == 0) ? orderedUnits[idx].id : deferredIds[idx];
-        const bool bCanDefer = (pass == 0) && (idx + 1 < passCount);
+        // P1-7 Fix: Allow last unit in Pass 0 to defer if teammates already deferred (or remain ahead in Pass 0).
+        const bool bCanDefer = (pass == 0) && ((idx + 1 < passCount) || !deferredIds.empty());
         bool unitDeferred = false;
 
         for (int step = 0; step < MAX_ACTIONS_PER_UNIT; ++step) {
@@ -3336,7 +3394,7 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                             }
                             targetMaxHp = std::max(1, pCity->GetMaxHitPoints());
                             targetCurrHp = std::max(1, targetMaxHp - pCity->getDamage());
-                            targetStr = std::max(5, pCity->getStrengthValue());
+                            targetStr = UnitsDetail::CityStrength1x(pCity);
                         } else {
                             int iUnused = 0;
                             estDmg = bAir
@@ -3347,7 +3405,7 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                             }
                             targetMaxHp = std::max(1, pDef->GetMaxHitPoints());
                             targetCurrHp = std::max(1, pDef->GetCurrHitPoints());
-                            targetStr = std::max(5, pDef->GetBestAttackStrength());
+                            targetStr = UnitsDetail::UnitBestAttackStr1x(pDef);
                         }
 
                         const float dmgFrac = static_cast<float>(estDmg) / static_cast<float>(targetMaxHp);
@@ -3418,14 +3476,14 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                     const CvCity* pEnemyCity = isEnemyCity ? pAdj->getPlotCity() : NULL;
                     const CvUnit* pDef = pAdj->getVisibleEnemyDefender(ePlayer);
 
-                    const int atkStr = std::max(1, pUnit->GetMaxAttackStrength(pCurPlot, pAdj, pDef));
+                    const int atkStr = std::max(1, pUnit->GetMaxAttackStrength(pCurPlot, pAdj, pDef) / 100);
                     int defStr = 1;
                     float defHpFrac = 1.0f;
                     bool bCivilianCapture = false;
                     bool bCanCaptureCity = false;
 
                     if (pEnemyCity != NULL) {
-                        defStr = std::max(5, pEnemyCity->getStrengthValue());
+                        defStr = UnitsDetail::CityStrength1x(pEnemyCity);
                         const int cMaxHp = std::max(1, pEnemyCity->GetMaxHitPoints());
                         const int cCurrHp = std::max(1, cMaxHp - pEnemyCity->getDamage());
                         defHpFrac = static_cast<float>(cCurrHp) / static_cast<float>(cMaxHp);
@@ -3438,7 +3496,7 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                             defStr = 1;
                             defHpFrac = 0.0f;
                         } else {
-                            defStr = std::max(1, pDef->GetMaxDefenseStrength(pAdj, pUnit, pCurPlot));
+                            defStr = std::max(1, pDef->GetMaxDefenseStrength(pAdj, pUnit, pCurPlot) / 100);
                             defHpFrac = UnitsDetail::UnitHpFraction(pDef);
                         }
                     }
@@ -3598,7 +3656,8 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
             // E2) Paradrop (Paratroopers & XCOM Squads, #24)
             // ----------------------------------------------------------
             if (!bAir && pUnit->canParadrop(pCurPlot, false)) {
-                const int dropRange = std::min(12, std::max(1, pUnit->getDropRange()));
+                // P1-7 Fix: Do not clip XCOM Squad 40-hex paradrop range to 12!
+                const int dropRange = std::min(40, std::max(1, pUnit->getDropRange()));
                 const int opX = (opPlan.target_x >= 0) ? opPlan.target_x : curX;
                 const int opY = (opPlan.target_y >= 0) ? opPlan.target_y : curY;
                 const int curOpD = plotDistance(curX, curY, opX, opY);
@@ -3742,7 +3801,9 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                     const int maxGoalTurns = bDefending ? 6 : 4;
                     const int gDist = plotDistance(pCurPlot->getX(), pCurPlot->getY(), pGoal->getX(), pGoal->getY());
                     if (gDist > 2 && gDist <= maxGoalDist) {
-                        const int pathFlags = (opPlan.op_type == OP_ADVANCE_TARGET)
+                        // P1-7 Fix: Allow OP_ASSEMBLE_TARGET (as well as OP_ADVANCE_TARGET) to path through
+                        // enemy territory during war so armies actually reach staging hexes & unlock assault!
+                        const int pathFlags = (opPlan.op_type == OP_ADVANCE_TARGET || opPlan.op_type == OP_ASSEMBLE_TARGET)
                             ? 0
                             : CvUnit::MOVEFLAG_NO_ENEMY_TERRITORY;
                         if (pUnit->GeneratePath(pGoal, pathFlags, maxGoalTurns, NULL)) {
@@ -4014,27 +4075,35 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                 break; // Keep moves intact and revisit in Pass 1 after teammates act!
             }
 
-            // Live mid-turn WorldEncodeCache refresh (#7): notify cache of moves & combat kills!
+            // Live mid-turn WorldEncodeCache refresh (P0-1 Fix):
+            //  - Pass real newly-revealed enemy flag within 4 hexes on moves so DIRTY_ENEMY_REVEALED_4 works!
+            //  - Only fire NotifyWorldEntityDead on ACTUAL unit kill (NEVER on surviving melee/ranged city attacks!)
+            //  - Always pass typed namespace (2=own_unit, 3=enemy_unit) so MarkEntityDead never collides IDs!
             const CombatAction eDoneAct = static_cast<CombatAction>(chosen.id);
+            const bool attackedCityTag = (std::strstr(chosen.tag, "CITY") != NULL);
             if (eDoneAct == ACT_MOVE || eDoneAct == ACT_PARADROP || eDoneAct == ACT_SWAP_UNIT || eDoneAct == ACT_AIR_REBASE) {
-                NotifyWorldUnitMoved(ePlayer);
+                const CvUnit* pMovedU = kPlayer.getUnit(uid);
+                const bool revealedEnemy4 = (pMovedU != NULL && pMovedU->plot() != NULL &&
+                                             (pMovedU->getX() != prevX || pMovedU->getY() != prevY) &&
+                                             UnitsDetail::EstimateVisibleThreatAt(pMovedU->plot(), ePlayer, eTeam, 4) > curThreat);
+                NotifyWorldUnitMoved(ePlayer, revealedEnemy4);
             } else if (eDoneAct == ACT_MELEE_ATTACK || eDoneAct == ACT_RANGE_ATTACK ||
                        eDoneAct == ACT_AIR_STRIKE || eDoneAct == ACT_NUKE) {
-                NotifyWorldUnitMoved(ePlayer);
-                if (chosen.sub_id >= 0) {
+                NotifyWorldUnitMoved(ePlayer, false);
+                if (!attackedCityTag && chosen.sub_id >= 0) {
                     const CvPlot* pTargPlot = GC.getMap().plot(chosen.x, chosen.y);
                     if (pTargPlot != NULL && pTargPlot->isVisible(eTeam) && !pTargPlot->isVisibleEnemyUnit(ePlayer)) {
-                        NotifyWorldEntityDead(ePlayer, chosen.sub_id);
+                        NotifyWorldEntityDead(ePlayer, chosen.sub_id, 3);
                     }
                 }
             } else if (eDoneAct == ACT_DISBAND) {
-                NotifyWorldEntityDead(ePlayer, uid);
+                NotifyWorldEntityDead(ePlayer, uid, 2);
             }
 
             // Re-fetch unit safely (it may have died in melee/air combat!)
             pUnit = kPlayer.getUnit(uid);
             if (pUnit == NULL || pUnit->IsDead() || pUnit->isDelayedDeath()) {
-                NotifyWorldEntityDead(ePlayer, uid);
+                NotifyWorldEntityDead(ePlayer, uid, 2);
                 break;
             }
             if (!UnitsDetail::IsUnitMovable(pUnit)) {

@@ -547,9 +547,24 @@ struct WorldEncodeCache {
         }
     }
 
-    void MarkEntityDead(int32_t engineEntityId) {
+    void MarkEntityDead(int32_t engineEntityId, int entityNs = 0) {
         if (engineEntityId >= 0) {
-            for (int i = SLOT_OWN_CITY_START; i < SLOT_OVF_OWN; ++i) {
+            int sBegin = SLOT_OWN_CITY_START;
+            int sEnd   = SLOT_OVF_OWN;
+            if (entityNs == 1) {
+                sBegin = SLOT_OWN_CITY_START;
+                sEnd   = SLOT_OWN_CITY_START + COUNT_OWN_CITY;
+            } else if (entityNs == 2) {
+                sBegin = SLOT_OWN_UNIT_START;
+                sEnd   = SLOT_OWN_UNIT_START + COUNT_OWN_UNIT;
+            } else if (entityNs == 3) {
+                sBegin = SLOT_ENEMY_UNIT_START;
+                sEnd   = SLOT_ENEMY_UNIT_START + COUNT_ENEMY_UNIT;
+            } else if (entityNs == 4) {
+                sBegin = SLOT_ENEMY_CITY_START;
+                sEnd   = SLOT_ENEMY_CITY_START + COUNT_ENEMY_CITY;
+            }
+            for (int i = sBegin; i < sEnd; ++i) {
                 if (snapshot.entity_id[i] == engineEntityId) {
                     alive_mask[i] = 0u;
                 }
@@ -1747,7 +1762,7 @@ public:
         // 4. Shared Scalar Logit Head + Bilinear [ACT] + Domain Temperature Scale
         kernels::Gemv(m_ptrs.act_q, sc.h_act, NULL, sc.q_act_bi, BILINEAR_DIM, d);
         const float inv_sqrt_bi = 1.0f / std::sqrt(static_cast<float>(BILINEAR_DIM));
-        const float dom_scale   = m_ptrs.domain_temp_scale[sub];
+        const float dom_scale   = detail::ClampF(m_ptrs.domain_temp_scale[sub], 0.10f, 4.0f);
 
         for (int k = 0; k < K; ++k) {
             if (act.legal_mask[k] == 0u) {
@@ -2602,7 +2617,7 @@ private:
 // Tier-0 Fix #1: Action-type-aware canonical verb mapping into [0..63] without breaking CVFC format.
 // Preserves SUB_RESEARCH (0..1), SUB_CITY_PRODUCTION (4..7), SUB_CITY_COMBAT (16..19), SUB_RELIGION (28..31)
 // while giving distinct verbs to Combat (8 verbs via 44..47 + spare 60..63), Diplomacy, GP, Policy, Trade, Citizens!
-inline uint8_t InferCanonicalVerb(CivFC::Subsystem sub, const CivFC::Candidate& cand) {
+inline uint8_t InferCanonicalVerb(CivFC::Subsystem sub, const CivFC::Candidate& cand, int actorId = -1) {
     switch (sub) {
     case CivFC::SUB_RESEARCH:
         return static_cast<uint8_t>((cand.sub_id == 1) ? 1 : 0);
@@ -2611,12 +2626,19 @@ inline uint8_t InferCanonicalVerb(CivFC::Subsystem sub, const CivFC::Candidate& 
     case CivFC::SUB_CITY_CITIZENS:
         return static_cast<uint8_t>(8 + (((cand.id + 1) & 3)));
     case CivFC::SUB_CITY_PURCHASE: {
-        if (cand.id < 0) return 12; // HOLD
-        const int kind = (cand.sub_id == 99) ? 3 : ((cand.sub_id >= 0) ? ((cand.sub_id & 3) % 3 + 1) : 1);
-        return static_cast<uint8_t>(12 + (kind & 3));
+        // P1-4 Fix: Plot buy passes actor_id==99 (not cand.sub_id==99); kind is packed in low 2 bits of cand.sub_id.
+        if (cand.id < 0) return 12u;          // HOLD
+        if (actorId == 99 || cand.sub_id == 99 || std::strncmp(cand.tag, "BUY_PLOT", 8) == 0) return 15u; // BUY_PLOT
+        const int kind = (cand.sub_id >= 0) ? (cand.sub_id & 3) : 1;
+        return static_cast<uint8_t>((kind == 2) ? 14u : 13u); // 13=BUY_UNIT, 14=BUY_BUILDING
     }
-    case CivFC::SUB_CITY_COMBAT:
-        return static_cast<uint8_t>(16 + ((cand.sub_id >= 0) ? (cand.sub_id % 4) : 0));
+    case CivFC::SUB_CITY_COMBAT: {
+        // P1-4 Fix: Semantic city fire verbs instead of plotIndex % 4 hash!
+        if (cand.id < 0) return 16u;               // HOLD / SKIP
+        if (cand.feat[11] > 0.5f) return 18u;      // LETHAL_KILL
+        if (cand.feat[9] > 0.5f) return 19u;       // ANTI_SIEGE / PRIORITY
+        return 17u;                                // STANDARD_BOMBARD
+    }
     case CivFC::SUB_CITY_CONQUEST:
         return static_cast<uint8_t>(20 + ((cand.id >= 0) ? (cand.id % 4) : 0));
     case CivFC::SUB_POLICY_CIVICS:
@@ -2647,29 +2669,71 @@ inline uint8_t InferCanonicalVerb(CivFC::Subsystem sub, const CivFC::Candidate& 
         return 39u;                   // SET_WAIT
     }
     case CivFC::SUB_MILITARY_OP:
-        return static_cast<uint8_t>(40 + ((cand.id >= 0) ? (cand.id % 4) : 0));
-    case CivFC::SUB_UNIT_ORDER:
+        // P1-4 Fix: Separate OP_WITHDRAW(4) from OP_NONE(0) using free verb slot 2!
+        if (cand.id == 4) return 2u;  // OP_WITHDRAW
+        return static_cast<uint8_t>(40 + ((cand.id >= 0 && cand.id < 4) ? cand.id : 0));
+    case CivFC::SUB_UNIT_ORDER: {
+        // P1-4 Fix: Promotions & Upgrades NEVER hash onto Attack/Move/Heal/Fortify!
+        if (std::strncmp(cand.tag, "PROMOTE", 7) == 0 ||
+            std::strncmp(cand.tag, "UPGRADE", 7) == 0 ||
+            std::strncmp(cand.tag, "HOLD_UPGRADE", 12) == 0) {
+            return 3u; // Dedicated PROMO / UPGRADE verb (free slot 3!)
+        }
         switch (cand.id) {
-        case 0:  return 44; // ACT_RANGE_ATTACK
+        case 0:  return 44u; // ACT_RANGE_ATTACK
         case 1:
         case 2:
-        case 13: return 45; // ACT_AIR_STRIKE / ACT_AIR_SWEEP / ACT_NUKE
-        case 3:  return 46; // ACT_MELEE_ATTACK
+        case 13: return 45u; // ACT_AIR_STRIKE / ACT_AIR_SWEEP / ACT_NUKE
+        case 3:  return 46u; // ACT_MELEE_ATTACK
         case 4:
-        case 5:  return 47; // ACT_PILLAGE / ACT_PLUNDER_TR
+        case 5:  return 47u; // ACT_PILLAGE / ACT_PLUNDER_TR
         case 6:
         case 14:
-        case 15: return 60; // ACT_MOVE / ACT_PARADROP / ACT_SWAP_UNIT
-        case 9:  return 61; // ACT_HEAL
-        case 10: return 62; // ACT_FORTIFY
-        default: return 63; // ACT_SKIP / ACT_DEFER / ACT_AIR_REBASE / ACT_AIR_PATROL / ACT_DISBAND
+        case 15: return 60u; // ACT_MOVE / ACT_PARADROP / ACT_SWAP_UNIT
+        case 9:  return 61u; // ACT_HEAL
+        case 10: return 62u; // ACT_FORTIFY
+        case 7:
+        case 8:
+        case 12: return 2u;  // ACT_AIR_REBASE / ACT_AIR_PATROL / ACT_DEFER (separated from SKIP & DISBAND!)
+        case 16: return 59u; // ACT_DISBAND (separated from SKIP & DEFER!)
+        default: return 63u; // ACT_SKIP
         }
-    case CivFC::SUB_DIPLOMACY_PROACTIVE:
-        return static_cast<uint8_t>(48 + ((cand.id >= 0) ? (cand.id % 4) : 0));
-    case CivFC::SUB_ESPIONAGE_CONGRESS:
-        return static_cast<uint8_t>(52 + ((cand.id >= 0) ? (cand.id % 4) : 0));
-    case CivFC::SUB_GREAT_PEOPLE:
-        return static_cast<uint8_t>(56 + ((cand.id >= 0) ? (cand.id % 4) : 0));
+    }
+    case CivFC::SUB_DIPLOMACY_PROACTIVE: {
+        // P1-4 Fix: Strictly semantic diplomacy verbs (NEVER collide DECLARE_WAR with DEFENSIVE_PACT/CS_GIFT
+        // or PROPOSE_PEACE with DENOUNCE/RESEARCH_AGREEMENT!):
+        //   48 = WAIT / REJECT
+        //   49 = PEACE / ACCEPT_DEAL
+        //   50 = HOSTILE (DECLARE_WAR / DENOUNCE / BRIBE_WAR / DEMAND_TRIBUTE)
+        //   51 = TRADE / COOPERATIVE / FRIENDLY / CS_GIFT / PLEDGE
+        if (std::strncmp(cand.tag, "cs_", 3) == 0) {
+            if (cand.id == 0) return 48u; // CS_DIPLO_WAIT
+            if (cand.id == 5) return 49u; // CS_DIPLO_MAKE_PEACE
+            if (cand.id == 6) return 50u; // CS_DIPLO_DEMAND_TRIBUTE
+            return 51u;                   // CS_PLEDGE / CS_GIFT_GOLD_*
+        }
+        if (std::strstr(cand.tag, "incoming") != NULL || std::strstr(cand.tag, "reject") != NULL || std::strstr(cand.tag, "accept") != NULL) {
+            return (cand.id == 1) ? 49u : 48u; // ACCEPT vs REJECT
+        }
+        if (cand.id == 0) return 48u; // DIPLO_WAIT
+        if (cand.id == 1) return 49u; // DIPLO_PROPOSE_PEACE
+        if (cand.id == 2 || cand.id == 5 || cand.id == 6) return 50u; // DECLARE_WAR / DENOUNCE / BRIBE_WAR
+        return 51u; // LUXURY / OPEN_BORDERS / DOF / EMBASSY / RA / DEFENSIVE_PACT / BUY_OB
+    }
+    case CivFC::SUB_ESPIONAGE_CONGRESS: {
+        // P1-4 Fix: Semantic espionage & World Congress verbs instead of cityId % 4!
+        if (cand.id < 0 || std::strstr(cand.tag, "HOLD") != NULL) return 52u;
+        if (std::strstr(cand.tag, "DEFEND") != NULL || std::strstr(cand.tag, "COUNTER") != NULL) return 53u;
+        if (std::strstr(cand.tag, "DIPLOMAT") != NULL || std::strstr(cand.tag, "WC_") != NULL || std::strstr(cand.tag, "VOTE") != NULL) return 55u;
+        return 54u; // SPY_FOREIGN_INTEL / SPY_RIG_CS / SPY_COUP
+    }
+    case CivFC::SUB_GREAT_PEOPLE: {
+        // P1-4 Fix: Semantic GP verbs instead of id % 4!
+        if (cand.id == 19) return 56u; // GP_SKIP
+        if (cand.id == 18) return 57u; // GP_MOVE_GOAL
+        if (cand.id == 17) return 58u; // GP_BUILD_IMP (Academy / Citadel / Holy Site / Customs House)
+        return 59u;                    // GP active ability (Bulb / Hurry / Culture Bomb / Trade Mission / Found Religion / SS Part!)
+    }
     default:
         return static_cast<uint8_t>((static_cast<int>(sub) * 4) % NUM_VERBS);
     }
@@ -2828,7 +2892,9 @@ public:
                     static_cast<const WorldTokenSnapshot64*>(ctx.world_entities_ptr);
                 const bool isNewTurn = (extSnap->turn != cache.last_turn);
                 self->m_model.EncodeWorld(*extSnap, cache, isNewTurn);
-            } else {
+            } else if (!cache.has_encoded) {
+                // Only use minimal 3-token bootstrap snapshot if NO 64-token world has ever been encoded yet!
+                // P0-1 Belt-and-Suspenders Guard: NEVER overwrite a valid 64-token cache with a 3-token blackout!
                 WorldTokenSnapshot64 fallbackSnap;
                 fallbackSnap.turn            = ctx.turn;
                 fallbackSnap.seat            = ctx.seat;
@@ -2840,6 +2906,9 @@ public:
                             static_cast<size_t>(D_W) * sizeof(float));
                 const bool isNewTurn = (ctx.turn != cache.last_turn);
                 self->m_model.EncodeWorld(fallbackSnap, cache, isNewTurn);
+            } else {
+                // Preserve existing 64-token snapshot with updated [EMP] stats until next full refresh
+                cache.dirty_flag = false;
             }
         }
 
@@ -2885,6 +2954,10 @@ public:
             act.act_qr[0] = cache.snapshot.hex_qr[actorSlot][0];
             act.act_qr[1] = cache.snapshot.hex_qr[actorSlot][1];
             for (int i = 0; i < 12; ++i) act.act_feat[i] = cache.snapshot.feat[actorSlot][i];
+        } else if (ctx.has_live_actor) {
+            // P1-5 Fix: Overflow unit/city (#15+ own unit or #13+ own city) keeps exact axial coords & live features!
+            OffsetToAxial(ctx.actor_x, ctx.actor_y, act.act_qr[0], act.act_qr[1]);
+            for (int i = 0; i < 12; ++i) act.act_feat[i] = CivFC::detail::SanitizeFloat(ctx.actor_feat[i]);
         } else {
             act.act_qr[0] = NON_SPATIAL_COORD;
             act.act_qr[1] = NON_SPATIAL_COORD;
@@ -2907,7 +2980,7 @@ public:
             for (int f = 0; f < D_CAND; ++f) {
                 act.cand_feat[k][f] = CivFC::detail::SanitizeFloat(c.feat[f]);
             }
-            act.cand_verb[k] = InferCanonicalVerb(ctx.sub, c);
+            act.cand_verb[k] = InferCanonicalVerb(ctx.sub, c, ctx.actor_id);
             int16_t cq = NON_SPATIAL_COORD, cr = NON_SPATIAL_COORD;
             if (IsSpatialCandidate(ctx.sub, c)) {
                 OffsetToAxial(c.x, c.y, cq, cr);
@@ -3124,14 +3197,17 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         }
     }
 
+    // P1-8 Fix: Score rank strictly over self + MET major civs only (zero unmet FoW leak!)
     int aliveMajors = 0;
     int betterScore = 0;
     const int myScore = kPlayer.GetScore();
     for (int i = 0; i < MAX_MAJOR_CIVS; ++i) {
-        const CvPlayer& kOther = GET_PLAYER(static_cast<PlayerTypes>(i));
+        const PlayerTypes eOther = static_cast<PlayerTypes>(i);
+        const CvPlayer& kOther = GET_PLAYER(eOther);
         if (!kOther.isAlive()) continue;
+        if (eOther != ePlayer && !kTeam.isHasMet(kOther.getTeam())) continue;
         ++aliveMajors;
-        if (kOther.GetID() != ePlayer && kOther.GetScore() > myScore) ++betterScore;
+        if (eOther != ePlayer && kOther.GetScore() > myScore) ++betterScore;
     }
 
     const CvTeamTechs* pTeamTechs = kTeam.GetTeamTechs();
@@ -3216,7 +3292,7 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         f[5]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getYieldRateTimes100(YIELD_CULTURE) / 100)), 4.0f);
         f[6]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getYieldRateTimes100(YIELD_FAITH) / 100)), 3.5f);
         f[7]  = hpRatio;
-        f[8]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getStrengthValue())), 5.0f);
+        f[8]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getStrengthValue() / 100)), 5.0f);
         f[9]  = detail::ClampF(static_cast<float>(distCap) / 30.0f, 0.0f, 2.0f);
         f[10] = pCity->isCoastal() ? 1.0f : 0.0f;
         f[11] = pCity->isCapital() ? 1.0f : 0.0f;
@@ -3300,9 +3376,10 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
                                   : 1.0f;
         float* f = out.feat[slot];
         f[0]  = static_cast<float>(pC->getOwner()) / 24.0f;
-        f[1]  = detail::Log1pNorm(static_cast<float>(pC->getPopulation()), 3.5f);
+        // P1-8 Fix: Strict human FoW — gate live enemy city population & strength on isVisNow!
+        f[1]  = isVisNow ? detail::Log1pNorm(static_cast<float>(pC->getPopulation()), 3.5f) : 0.0f;
         f[2]  = hpRatio;
-        f[3]  = detail::Log1pNorm(static_cast<float>(std::max(0, pC->getStrengthValue())), 5.0f);
+        f[3]  = isVisNow ? detail::Log1pNorm(static_cast<float>(std::max(0, pC->getStrengthValue() / 100)), 5.0f) : 0.0f;
         f[4]  = pC->isCapital() ? 1.0f : 0.0f;
         f[5]  = ec.at_war ? 1.0f : 0.0f;
         f[6]  = detail::ClampF(static_cast<float>(ec.dist_own) / 30.0f, 0.0f, 2.0f);
@@ -3379,8 +3456,10 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         const float myScoreF = static_cast<float>(std::max(1, myScore));
         const float myMilF   = static_cast<float>(std::max(1, kPlayer.GetMilitaryMight()));
         const CvTeam& kOtherTeam = GET_TEAM(eOtherTeam);
-        const CvTeamTechs* pOtherTechs = kOtherTeam.GetTeamTechs();
-        const int otherTechs = (pOtherTechs != NULL) ? pOtherTechs->GetNumTechsKnown() : 0;
+        // P1-8 Fix: Strict human FoW — met-civ coarse tech-era comparison (never leaks exact secret tech integer!)
+        const float rawEraRatio = static_cast<float>(kOther.GetCurrentEra() + 1) /
+                                  static_cast<float>(std::max(1, static_cast<int>(kPlayer.GetCurrentEra()) + 1));
+        const float coarseTechRatio = detail::ClampF(rawEraRatio, 0.25f, 2.0f);
 
         int minCityDist = 99;
         int cLoop = 0;
@@ -3437,7 +3516,7 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         f[3]  = kOtherTeam.IsAllowsOpenBordersToTeam(eTeam) ? 1.0f : 0.0f;
         f[4]  = detail::ClampF(static_cast<float>(kOther.GetScore()) / myScoreF, 0.0f, 3.0f);
         f[5]  = coarseMilTier;
-        f[6]  = detail::ClampF(static_cast<float>(otherTechs) / static_cast<float>(std::max(1, numTechs)), 0.0f, 2.0f);
+        f[6]  = coarseTechRatio;
         f[7]  = detail::ClampF(static_cast<float>(kOther.getNumCities()) / static_cast<float>(std::max(1, numCities)), 0.0f, 3.0f);
         f[8]  = detail::ClampF(static_cast<float>(kOther.GetCurrentEra()) / 7.0f, 0.0f, 1.5f);
         f[9]  = detail::ClampF(static_cast<float>(minCityDist) / 40.0f, 0.0f, 2.0f);

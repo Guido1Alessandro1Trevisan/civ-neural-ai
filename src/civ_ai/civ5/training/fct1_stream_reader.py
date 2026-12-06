@@ -553,55 +553,116 @@ def _parse_final_rank(meta: Optional[Mapping[str, Any]], outcome: Optional[CppOu
     return -1
 
 
+def compute_zero_wonder_vts_ranks(
+    last_rows: Sequence[Mapping[str, Any]],
+    *,
+    ss_parts_by_seat: Optional[Mapping[int, int]] = None,
+    orig_caps_by_seat: Optional[Mapping[int, int]] = None,
+) -> Tuple[Dict[int, int], Dict[int, float], Dict[int, bool]]:
+    """Canonical unified Zero-Wonder Real-Empire VTS ranker shared by BOTH Training & Eval (P0-6 Fix).
+
+    Uses exact `summary.csv` columns (`science`, `cities`, `military_might`, `production`,
+    `population`, `techs`) with STRICTLY ZERO World Wonder or Civ 5 engine score credit.
+    Optional SS parts / captured original capitals tiebreaker rewards real win progression.
+    Eliminated seats (`alive == 0` or `cities <= 0`) ALWAYS receive rank 6 (`vts = -1.0`).
+    """
+    def _fv(r: Mapping[str, Any], *keys: str) -> float:
+        for k in keys:
+            if k in r and r[k] not in (None, ""):
+                try:
+                    return float(r[k])
+                except Exception:
+                    pass
+        return 0.0
+
+    tot_sci = max(1e-6, sum(max(0.0, _fv(r, "science")) for r in last_rows))
+    tot_cit = max(1e-6, sum(max(0.0, _fv(r, "cities")) for r in last_rows))
+    tot_mil = max(1e-6, sum(max(0.0, _fv(r, "military_might", "might")) for r in last_rows))
+    tot_prd = max(1e-6, sum(max(0.0, _fv(r, "production")) for r in last_rows))
+    tot_pop = max(1e-6, sum(max(0.0, _fv(r, "population", "pop")) for r in last_rows))
+    tot_tec = max(1e-6, sum(max(0.0, _fv(r, "techs")) for r in last_rows))
+
+    vts_entries: List[Tuple[float, int]] = []
+    for r in last_rows:
+        pid = int(_fv(r, "player", "seat"))
+        c_i = max(0.0, _fv(r, "cities"))
+        al_raw = r.get("alive", None)
+        is_alive = (c_i > 0.0) and (al_raw in (None, "") or int(float(al_raw)) == 1)
+        if not is_alive:
+            vts_val = -1.0
+        else:
+            ss_bonus = 0.03 * float(max(0, ss_parts_by_seat.get(pid, 0))) if ss_parts_by_seat else 0.0
+            cap_bonus = 0.03 * float(max(0, orig_caps_by_seat.get(pid, 1) - 1)) if orig_caps_by_seat else 0.0
+            vts_val = (
+                0.24 * (max(0.0, _fv(r, "science")) / tot_sci)
+                + 0.18 * (c_i / tot_cit)
+                + 0.18 * (max(0.0, _fv(r, "military_might", "might")) / tot_mil)
+                + 0.15 * (max(0.0, _fv(r, "production")) / tot_prd)
+                + 0.15 * (max(0.0, _fv(r, "population", "pop")) / tot_pop)
+                + 0.10 * (max(0.0, _fv(r, "techs")) / tot_tec)
+                + ss_bonus
+                + cap_bonus
+            )
+        vts_entries.append((vts_val, pid))
+    vts_entries.sort(reverse=True)
+    vts_ranks: Dict[int, int] = {}
+    vts_vals: Dict[int, float] = {}
+    alive_map: Dict[int, bool] = {}
+    for rk, (vv, pid) in enumerate(vts_entries, start=1):
+        eff_rk = 6 if vv < 0.0 else rk
+        vts_ranks[pid] = eff_rk
+        vts_vals[pid] = round(max(0.0, vv), 4)
+        alive_map[pid] = (vv >= 0.0)
+    return vts_ranks, vts_vals, alive_map
+
+
 def _estimate_empire_vts_proxy(emp_feat: np.ndarray) -> float:
-    """Strict human-FoW real-economy, military-strength & solvency potential in `[0, 1]` (ZERO Wonder/Score gaming!)."""
-    cities = float(emp_feat[2])           # EF_CITIES_LOG: log1p(numCities) / 3.0
-    pop = float(emp_feat[3])              # EF_POP_LOG: log1p(totalPop) / 5.0
+    """Strict human-FoW real-economy, military-strength & solvency potential in `[0, 1]` (ZERO Wonder/Score gaming!).
+
+    P1-1 Fix: Calibrated with full T0..T330 headroom so late-game empires NEVER saturate at 1.00 by T180,
+    and removed asymmetric multi-war penalty that punished defending/counter-attacking!
+    """
+    cities = float(emp_feat[2])           # EF_CITIES_LOG: log1p(numCities) / 3.0 (~0.80 at 10 cities)
+    pop = float(emp_feat[3])              # EF_POP_LOG: log1p(totalPop) / 5.0 (~1.00 at 150 pop)
     gold_log = float(emp_feat[4])         # EF_GOLD_LOG: log1p(max(0, treasury)) / 8.0
     gpt = float(emp_feat[5])              # EF_GPT_NORM: clamp(netGPT / 100.0, -2, 4)
-    sci = float(emp_feat[6])              # EF_SCIENCE_LOG: log1p(netSciencePT) / 6.0 (includes budget deficit!)
+    sci = float(emp_feat[6])              # EF_SCIENCE_LOG: log1p(netSciencePT) / 6.0 (~1.15 at 1000 sci)
     cult = float(emp_feat[7])             # EF_CULTURE_LOG: log1p(culturePT) / 6.0
     prod = float(emp_feat[9])             # EF_PROD_LOG: log1p(prodPT) / 6.0
     hap = float(emp_feat[10])             # EF_HAPPINESS_NORM: clamp(netHappiness / 20.0, -2, 3)
-    mil_str = float(emp_feat[11])         # EF_MIL_STR_LOG: log1p(GetMilitaryMight()) / 10.0 (upgraded combat power!)
-    mil_num = float(emp_feat[12])         # EF_NUM_MIL_LOG: log1p(numCombatUnits) / 4.0
+    mil_str = float(emp_feat[11])         # EF_MIL_STR_LOG: log1p(GetMilitaryMight()) / 10.0
     wrk_per_city = float(emp_feat[13])    # EF_NUM_WORKERS_NORM: numWorkers / max(1, numCities)
-    at_war = float(emp_feat[15])          # EF_AT_WAR_COUNT: clamp(numMajorWars / 4.0, 0, 2)
     techs = float(emp_feat[16])           # EF_NUM_TECHS_NORM: numTechs / 80.0
     trade_ratio = float(emp_feat[19])     # EF_TRADE_USED_RATIO: activeTR / maxTR
     supply_ratio = float(emp_feat[20])    # EF_SUPPLY_RATIO: unitsSupplied / unitSupplyCap
 
-    # Smooth unhappiness penalty ONLY below -4 (hap = excess_happiness / 20.0 < -0.20) so
-    # transient -1..-3 dips when founding cities 3-4 are never punished by a cliff at <0.
-    unhappy_pen = 0.28 * float(np.clip((-hap - 0.20) * 2.0, 0.0, 1.5))
-    # Steep true-bankruptcy penalty when Treasury is empty/low and GPT < 0 (reflects real Civ 5 science deficit & disband!)
+    # Smooth unhappiness penalty ONLY below -4 (hap = excess_happiness / 20.0 < -0.20)
+    unhappy_pen = 0.22 * float(np.clip((-hap - 0.20) * 2.0, 0.0, 1.5))
+    # True-bankruptcy penalty when Treasury is empty/low and GPT < 0
     bankrupt_pen = (
-        (0.30 * float(np.clip(-gpt * 2.5, 0.0, 1.5)) if (gpt < 0.0 and gold_log < 0.35) else 0.0)
-        + 0.12 * float(np.clip(-gpt * 3.0, 0.0, 1.5))
+        (0.25 * float(np.clip(-gpt * 2.5, 0.0, 1.5)) if (gpt < 0.0 and gold_log < 0.35) else 0.0)
+        + 0.08 * float(np.clip(-gpt * 3.0, 0.0, 1.5))
     )
-    worker_bloat_pen = 0.08 * float(np.clip(wrk_per_city - 1.8, 0.0, 2.0))
-    supply_pen = 0.15 * float(np.clip(supply_ratio - 1.0, 0.0, 1.0))
-    multiwar_pen = 0.10 * max(0.0, at_war - 0.35)
+    worker_bloat_pen = 0.05 * float(np.clip(wrk_per_city - 1.8, 0.0, 2.0))
+    supply_pen = 0.12 * float(np.clip(supply_ratio - 1.0, 0.0, 1.0))
 
-    # Zero EF_SCORE_RANK_NORM (eliminates Wonder-score gaming!); uses real MilitaryMight + GPT solvency + Trade Routes!
+    # Calibrated linear-headroom potential: ~0.12 (T10) -> ~0.38 (T100) -> ~0.62 (T200) -> ~0.88 (T330)
     raw = (
-        0.18 * cities
-        + 0.17 * pop
-        + 0.20 * sci
-        + 0.05 * cult
-        + 0.13 * prod
-        + 0.10 * techs
-        + 0.15 * mil_str
-        + 0.03 * mil_num
-        + 0.05 * float(np.clip(wrk_per_city, 0.0, 1.0))
-        + 0.05 * float(np.clip(trade_ratio, 0.0, 1.0))
-        + 0.07 * float(np.clip(gpt * 2.0, -0.5, 1.0))
-        + 0.05 * float(np.clip(hap, -1.0, 0.5))
+        0.15 * float(np.clip(cities / 1.0, 0.0, 1.2))
+        + 0.14 * float(np.clip(pop / 1.15, 0.0, 1.2))
+        + 0.22 * float(np.clip(sci / 1.25, 0.0, 1.25))
+        + 0.04 * float(np.clip(cult / 1.15, 0.0, 1.2))
+        + 0.13 * float(np.clip(prod / 1.20, 0.0, 1.2))
+        + 0.14 * float(np.clip(techs, 0.0, 1.1))
+        + 0.14 * float(np.clip(mil_str / 1.15, 0.0, 1.2))
+        + 0.03 * float(np.clip(wrk_per_city, 0.0, 1.0))
+        + 0.04 * float(np.clip(trade_ratio, 0.0, 1.0))
+        + 0.04 * float(np.clip(gpt * 1.5, -0.5, 1.0))
+        + 0.03 * float(np.clip(hap, -1.0, 0.5))
         - unhappy_pen
         - bankrupt_pen
         - worker_bloat_pen
         - supply_pen
-        - multiwar_pen
     )
     return float(np.clip(raw, 0.0, 1.0))
 
@@ -1094,7 +1155,9 @@ def cpp_fct1_to_rl_trajectory(
     external_vts_by_seat: Optional[Mapping[int, float]] = None,
     external_alive_by_seat: Optional[Mapping[int, bool]] = None,
     subsample_routine_prob: Optional[float] = None,
-    max_routine_micro: int = 256,
+    max_routine_micro: int = 512,
+    max_routine_sw: int = 256,
+    max_seats_to_keep: Optional[int] = None,
     subsample_seed: int = 0,
 ) -> Dict[str, Any]:
     """Convert a single C++ `.fct1` stream into the exact rollout dict for `fc_rl_learner.py`.
@@ -1124,6 +1187,26 @@ def cpp_fct1_to_rl_trajectory(
         if w is None:
             continue
         by_seat.setdefault(dec.seat, []).append((dec, w))
+
+    # P1-2 Fix: On 6-seat self-play, cap recorded seats (e.g. max_seats_to_keep=2: Rank-1/winner + 1 random rival)
+    # so 6-seat self-play drops from 76.4% down to ~41% of trajectories while Fair Prince + Boss Ladder reaches ~59%!
+    if max_seats_to_keep is not None and len(by_seat) > int(max_seats_to_keep):
+        seat_keys = sorted(by_seat.keys())
+        rng_s = np.random.default_rng(int(subsample_seed) ^ 0x5EA7)
+        top_seat = None
+        if external_rank_by_seat:
+            ranked_present = [s for s in seat_keys if s in external_rank_by_seat]
+            if ranked_present:
+                top_seat = min(ranked_present, key=lambda s: int(external_rank_by_seat[s]))
+        picked_seats: List[int] = []
+        if top_seat is not None:
+            picked_seats.append(top_seat)
+        rem = [s for s in seat_keys if s not in picked_seats]
+        need_more = max(0, int(max_seats_to_keep) - len(picked_seats))
+        if need_more > 0 and rem:
+            chosen_more = rng_s.choice(rem, size=min(need_more, len(rem)), replace=False)
+            picked_seats.extend(int(x) for x in chosen_more)
+        by_seat = {s: by_seat[s] for s in sorted(picked_seats)}
 
     ordered_pairs: List[Tuple[int, CppDecisionFrame, CppWorldFrame]] = []
     seat_slices: List[Tuple[int, int, int]] = []  # (seat_id, start_idx, end_idx)
@@ -1176,9 +1259,11 @@ def cpp_fct1_to_rl_trajectory(
     tids_all = np.zeros((n_steps,), dtype=np.int64)
     rw_all = np.zeros((n_steps,), dtype=np.float32)
     rs_all = np.zeros((n_steps,), dtype=np.float32)
+    dloc_all = np.zeros((n_steps,), dtype=np.float32)
     dones_all = np.zeros((n_steps,), dtype=bool)
     trunc_all = np.zeros((n_steps,), dtype=bool)
     vtype_all = np.full((n_steps,), -1, dtype=np.int64)
+    eng_won_all = np.zeros((n_steps,), dtype=bool)
     hl_all = np.zeros((n_steps,), dtype=bool)
 
     for seat_ord, (s_id, start, end) in enumerate(seat_slices):
@@ -1200,18 +1285,46 @@ def cpp_fct1_to_rl_trajectory(
             tids_all[idx] = tid
             vtype_all[idx] = vt_seat
 
+            # P0-3 Fix: Key hl_all strictly on STATE / LEGAL-ACTION AVAILABILITY (NEVER on chosen_idx!)
+            # so attacking/founding vs retreating/skipping in the EXACT same state have IDENTICAL inclusion prob
+            # (eliminating the 7x-50x action-selection passivity bias!).
+            k_n = int(dec.num_cands)
+            c_verbs = dec.cand_verb[:k_n]
+            c_feats = dec.cand_feat[:k_n]
+            if sub_clamped == 9:
+                # Settler/Worker: retain 100% of states where Found/MoveSite/Retreat (36/37/38) is legal for Settler
+                # OR Worker build/retreat under threat!
+                is_settler_actor = (float(dec.act_feat[2]) > 0.5)
+                has_hl_sw = bool(np.any((c_verbs == 36) | (c_verbs == 38))) or (
+                    is_settler_actor and bool(np.any(c_verbs == 37))
+                )
+                if has_hl_sw:
+                    hl_all[idx] = True
+            elif sub_clamped == 11:
+                # Unit Order: retain 100% of states where ANY Attack/Pillage (44..47), Goody/Capture,
+                # OR low-HP survival (<40% HP: act_feat[5] < 0.40) is present!
+                has_combat_legal = bool(np.any((c_verbs >= 44) & (c_verbs <= 47)))
+                has_special_legal = bool(np.any((c_feats[:, 9] > 0.5) | (c_feats[:, 10] > 0.5)))
+                is_low_hp = (float(dec.act_feat[0]) > 0.5 and float(dec.act_feat[5]) < 0.40)
+                if has_combat_legal or has_special_legal or is_low_hp:
+                    hl_all[idx] = True
+
+            # Bounded local micro credit signal delta_local in [-0.20, +0.20] for decisive combat/capture/founding
             c_idx = int(dec.chosen_idx)
             cv = int(dec.cand_verb[c_idx])
             cf = dec.cand_feat[c_idx]
-            if sub_clamped == 9 and cv == 36:
-                # 100% preserve Found City & Worker Start Build (routine moves use 256/seat budget!)
-                hl_all[idx] = True
-            elif sub_clamped == 11 and (cv in (44, 45, 46, 47) or float(cf[9]) > 0.5 or float(cf[10]) > 0.5):
-                # 100% preserve Combat Ranged/Air/Nuke/Melee/Pillage, Goody Huts, Embark/Capture!
-                hl_all[idx] = True
+            if sub_clamped == 11:
+                if cv in (44, 45, 46) and (float(cf[10]) > 0.5 or float(cf[11]) > 0.5):
+                    # City capture or lethal enemy kill!
+                    dloc_all[idx] = 0.15 if float(cf[10]) > 0.5 else 0.06
+                elif cv == 60 and float(cf[9]) > 0.5:
+                    # Goody hut collection
+                    dloc_all[idx] = 0.04
+            elif sub_clamped == 9 and cv == 36 and float(dec.act_feat[2]) > 0.5:
+                # Settler actually founding a city!
+                dloc_all[idx] = 0.10
 
-            # Bug #5 + Saturation Fix: Exact telescoping turn-boundary potential delta attributed to
-            # `prev_turn_first_idx` (no 0.97**dt bleed-out that hit -1.00 by T125 and silenced T125..T360!).
+            # Exact telescoping turn-boundary potential delta attributed to `prev_turn_first_idx`
             if prev_turn_seen is None or dec.turn != prev_turn_seen:
                 cur_pot = _estimate_empire_vts_proxy(w.feat[WORLD_SLOT_EMP])
                 if prev_pot is not None and prev_turn_first_idx is not None:
@@ -1228,30 +1341,30 @@ def cpp_fct1_to_rl_trajectory(
         ext_alive = bool(external_alive_by_seat.get(s_id, True)) if external_alive_by_seat else True
         ext_rk = int(external_rank_by_seat[s_id]) if (external_rank_by_seat and s_id in external_rank_by_seat) else None
         dones_all[last_idx] = True
-        # Zero-Wonder Real-Empire VTS rank reward table for Turn-330 VICTORY_TIME endings:
-        # Eliminates fake +25/Wonder score-farming (v16_b_u150 built 15.4 Wonders for T330 TIME
-        # while trailing rivals in Cities/Science/Military!) while keeping genuine Non-Time
-        # victories (SPACE/DOM/CULT/DIPLO) strictly higher at +1.25!
-        _VTS_TIME_RANK_REWARD = {1: 0.85, 2: 0.35, 3: -0.10, 4: -0.45, 5: -0.75, 6: -1.00}
+        # P0-6 Fix: Compressed Turn-330 TIME rewards (Rank-2 SimCity = 0.0, Rank-1 = +0.35) +
+        # Non-Time Victory speed bonus (1.00 + 0.25*(1 - T/330)) so real SPACE/DOM/CULT/DIPLO wins
+        # strictly dominate passive TIME games, and engine won_flag is tracked separately!
+        _VTS_TIME_RANK_REWARD = {1: 0.35, 2: 0.00, 3: -0.25, 4: -0.50, 5: -0.75, 6: -1.00}
         if oc is not None:
             won_now = bool(oc.won_flag) or ext_won
+            eng_won_all[last_idx] = won_now
             vt_code = int(oc.victory_type)
             is_time_end = (vt_code == 0)
             has_official_winner = won_now or (0 <= vt_code < 10)
             if is_time_end:
-                # Turn-330 TIME ending: NEVER reward Civ 5 Wonder-padded engine score!
-                # Grade strictly by Zero-Wonder Real-Empire VTS rank (or -1.25 if eliminated).
                 if not ext_alive:
                     rw_all[last_idx] = -1.25
                 elif ext_rk is not None:
                     rk_clamped = max(1, min(6, ext_rk))
                     rw_all[last_idx] = float(_VTS_TIME_RANK_REWARD[rk_clamped])
                 else:
-                    rw_all[last_idx] = 0.85 if won_now else -1.00
+                    rw_all[last_idx] = 0.35 if won_now else -1.00
                 trunc_all[last_idx] = False
             elif won_now:
-                # Genuine Non-Time Official Victory (SPACE / DOM / CULT / DIPLO)!
-                rw_all[last_idx] = 1.25
+                # Genuine Non-Time Official Victory (SPACE / DOM / CULT / DIPLO) with speed bonus!
+                fin_t = max(1, int(oc.final_turn))
+                speed_bonus = 0.25 * float(np.clip(1.0 - float(fin_t) / 330.0, 0.0, 1.0))
+                rw_all[last_idx] = float(1.00 + speed_bonus)
                 trunc_all[last_idx] = False
             elif has_official_winner:
                 rw_all[last_idx] = -1.25 if not ext_alive else -1.00
@@ -1263,10 +1376,8 @@ def cpp_fct1_to_rl_trajectory(
                 rw_all[last_idx] = 0.0
                 trunc_all[last_idx] = True
         else:
-            if ext_won:
-                rw_all[last_idx] = 1.25
-                trunc_all[last_idx] = False
-            elif not ext_alive:
+            # P0-6 Fix: Missing FCT1 outcome -> NEVER blindly award +1.25; only mark eliminated or truncated!
+            if not ext_alive:
                 rw_all[last_idx] = -1.25
                 trunc_all[last_idx] = False
             else:
@@ -1289,6 +1400,7 @@ def cpp_fct1_to_rl_trajectory(
                 is_high_leverage=must_keep[start:end],
                 routine_keep_prob=float(subsample_routine_prob),
                 max_routine_micro=int(max_routine_micro),
+                max_routine_sw=int(max_routine_sw),
                 rng=rng,
             )
             keep_parts.append(start + np.asarray(sub["keep_indices"], dtype=np.int64))
@@ -1408,10 +1520,11 @@ def cpp_fct1_to_rl_trajectory(
         "dones": np.ascontiguousarray(dones_all[keep_indices]),
         "truncated": np.ascontiguousarray(trunc_all[keep_indices]),
         "policy_lag": policy_lag_arr,
-        "delta_local": delta_local,
+        "delta_local": np.ascontiguousarray(dloc_all[keep_indices]),
         "seats": seats_arr,
         "world_epoch_id": world_epoch_arr,
         "victory_type": np.ascontiguousarray(vtype_all[keep_indices]),
+        "engine_won": np.ascontiguousarray(eng_won_all[keep_indices]),
     }
     if eff_counts_total is not None:
         out_dict["effective_domain_counts"] = np.ascontiguousarray(eff_counts_total)
@@ -1436,5 +1549,6 @@ __all__ = [
     "read_cpp_fct1_stream",
     "cpp_fct1_files_to_bc_dataset",
     "verify_live_fct1_logprob_parity",
+    "compute_zero_wonder_vts_ranks",
     "cpp_fct1_to_rl_trajectory",
 ]

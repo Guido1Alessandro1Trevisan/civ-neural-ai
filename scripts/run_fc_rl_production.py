@@ -98,13 +98,16 @@ def _mp_decode_episode(
 
     fct1_bytes = gzip.decompress(gz_b) if gz_b[:2] == b"\x1f\x8b" else gz_b
     st_meta = meta.get("stats", {}) if isinstance(meta, dict) else {}
+    # P0-6 Fix: Quarantine missing/incomplete summaries instead of silently defaulting to seat0_rank=6 (-1.00)!
+    if not bool(st_meta.get("summary_valid", False)):
+        return None
     raw_all_ranks = st_meta.get("all_seat_ranks") if isinstance(st_meta, dict) else None
     if isinstance(raw_all_ranks, dict) and raw_all_ranks:
         ext_rk_map = {int(k): int(v) for k, v in raw_all_ranks.items() if 1 <= int(v) <= 6}
     elif int(meta.get("fc_mask", 63)) == 1 and 1 <= int(st_meta.get("seat0_rank", 0)) <= 6:
         ext_rk_map = {0: int(st_meta["seat0_rank"])}
     else:
-        ext_rk_map = None
+        return None
     ext_won_map = (
         {0: bool(st_meta.get("won", False))}
         if int(meta.get("fc_mask", 63)) == 1
@@ -122,10 +125,13 @@ def _mp_decode_episode(
         if isinstance(raw_all_alive, dict) and raw_all_alive
         else ({0: (not bool(st_meta.get("cap_fell", False)))} if int(meta.get("fc_mask", 63)) == 1 else None)
     )
+    is_6seat_sp = (int(meta.get("fc_mask", 63)) == 63)
     with tempfile.NamedTemporaryFile(dir="/dev/shm" if os.path.isdir("/dev/shm") else None, suffix=".fct1") as tf:
         tf.write(fct1_bytes)
         tf.flush()
-        # Wave A Speedup #4: Subsample routine micro BEFORE allocating dense (N,64,64) world_rel & world_feat!
+        # Wave A Speedup #4 + P0-3 + P1-2 Fix:
+        #   - State-triggered high-leverage micro retention + split caps (512 unit / 256 sw)
+        #   - Cap 6-seat self-play to 2 recorded seats (winner/rank-1 + 1 random rival) so Fair Prince + Boss >= 55%!
         compact = cpp_fct1_to_rl_trajectory(
             tf.name,
             policy_lag=lag,
@@ -135,7 +141,9 @@ def _mp_decode_episode(
             external_vts_by_seat=ext_vts_map,
             external_alive_by_seat=ext_alive_map,
             subsample_routine_prob=0.15,
-            max_routine_micro=256,
+            max_routine_micro=512,
+            max_routine_sw=256,
+            max_seats_to_keep=2 if is_6seat_sp else None,
             subsample_seed=int(seed_int),
         )
 
@@ -143,12 +151,14 @@ def _mp_decode_episode(
     if n_keep < 4:
         return None
     compact["ep_policy_version"] = int(meta.get("policy_version", 0))
+    compact["is_full_game"] = bool(meta.get("is_full_game", True))
     compact["sample_temp"] = np.full((n_keep,), max(0.05, float(ep_temp)), dtype=np.float32)
     return meta, compact
 
 
 def parse_summary_csv_stats(summary_path: Path, seat: int = 0) -> Dict[str, Any]:
     out: Dict[str, Any] = {
+        "summary_valid": False,
         "final_turn": 0,
         "t100_cities": 0,
         "final_cities": 0,
@@ -184,58 +194,58 @@ def parse_summary_csv_stats(summary_path: Path, seat: int = 0) -> Dict[str, Any]
         if rows_by_turn:
             last_t = max(rows_by_turn.keys())
             last_rows = rows_by_turn[last_t]
+            if len(last_rows) >= 2:
+                # P0-6 Fix: Use unified canonical Zero-Wonder Real-Empire VTS share ranker!
+                def _fv(r: Dict[str, str], *keys: str) -> float:
+                    for k in keys:
+                        if k in r and r[k] not in (None, ""):
+                            try:
+                                return float(r[k])
+                            except Exception:
+                                pass
+                    return 0.0
 
-            def _fv(r: Dict[str, str], *keys: str) -> float:
-                for k in keys:
-                    if k in r and r[k] not in (None, ""):
-                        try:
-                            return float(r[k])
-                        except Exception:
-                            pass
-                return 0.0
+                tot_sci = max(1e-6, sum(max(0.0, _fv(r, "science")) for r in last_rows))
+                tot_cit = max(1e-6, sum(max(0.0, _fv(r, "cities")) for r in last_rows))
+                tot_mil = max(1e-6, sum(max(0.0, _fv(r, "military_might", "might")) for r in last_rows))
+                tot_prd = max(1e-6, sum(max(0.0, _fv(r, "production")) for r in last_rows))
+                tot_pop = max(1e-6, sum(max(0.0, _fv(r, "population", "pop")) for r in last_rows))
+                tot_tec = max(1e-6, sum(max(0.0, _fv(r, "techs")) for r in last_rows))
 
-            # Compute exact Zero-Wonder Real Empire VTS share across all 6 major civs
-            # (0.24*sci + 0.18*cities + 0.18*mil_might + 0.15*prod + 0.15*pop + 0.10*techs; 0.0 if eliminated!)
-            # Strictly ZERO reward for World Wonders (eliminates Wonder-museum reward hacking!).
-            tot_sci = max(1e-6, sum(max(0.0, _fv(r, "science")) for r in last_rows))
-            tot_cit = max(1e-6, sum(max(0.0, _fv(r, "cities")) for r in last_rows))
-            tot_mil = max(1e-6, sum(max(0.0, _fv(r, "military_might", "might")) for r in last_rows))
-            tot_prd = max(1e-6, sum(max(0.0, _fv(r, "production")) for r in last_rows))
-            tot_pop = max(1e-6, sum(max(0.0, _fv(r, "population", "pop")) for r in last_rows))
-            tot_tec = max(1e-6, sum(max(0.0, _fv(r, "techs")) for r in last_rows))
-
-            vts_entries: List[Tuple[float, int]] = []
-            for r in last_rows:
-                pid = int(_fv(r, "player", "seat"))
-                c_i = max(0.0, _fv(r, "cities"))
-                if c_i <= 0.0:
-                    vts_val = -1.0
-                else:
-                    vts_val = (
-                        0.24 * (max(0.0, _fv(r, "science")) / tot_sci)
-                        + 0.18 * (c_i / tot_cit)
-                        + 0.18 * (max(0.0, _fv(r, "military_might", "might")) / tot_mil)
-                        + 0.15 * (max(0.0, _fv(r, "production")) / tot_prd)
-                        + 0.15 * (max(0.0, _fv(r, "population", "pop")) / tot_pop)
-                        + 0.10 * (max(0.0, _fv(r, "techs")) / tot_tec)
-                    )
-                vts_entries.append((vts_val, pid))
-            vts_entries.sort(reverse=True)
-            vts_ranks: Dict[int, int] = {}
-            vts_vals: Dict[int, float] = {}
-            alive_map: Dict[int, bool] = {}
-            for rk, (vv, pid) in enumerate(vts_entries, start=1):
-                # Eliminated seats ALWAYS receive bottom rank (6) so dying is never rewarded!
-                eff_rk = 6 if vv < 0.0 else rk
-                vts_ranks[pid] = eff_rk
-                vts_vals[pid] = round(max(0.0, vv), 4)
-                alive_map[pid] = (vv >= 0.0)
-                if pid == seat:
-                    out["seat0_rank"] = eff_rk
-                    out["seat0_vts"] = vts_vals[pid]
-            out["all_seat_ranks"] = vts_ranks
-            out["all_seat_vts"] = vts_vals
-            out["all_seat_alive"] = alive_map
+                vts_entries: List[Tuple[float, int]] = []
+                for r in last_rows:
+                    pid = int(_fv(r, "player", "seat"))
+                    c_i = max(0.0, _fv(r, "cities"))
+                    al_raw = r.get("alive", None)
+                    is_alive = (c_i > 0.0) and (al_raw in (None, "") or int(float(al_raw)) == 1)
+                    if not is_alive:
+                        vts_val = -1.0
+                    else:
+                        vts_val = (
+                            0.24 * (max(0.0, _fv(r, "science")) / tot_sci)
+                            + 0.18 * (c_i / tot_cit)
+                            + 0.18 * (max(0.0, _fv(r, "military_might", "might")) / tot_mil)
+                            + 0.15 * (max(0.0, _fv(r, "production")) / tot_prd)
+                            + 0.15 * (max(0.0, _fv(r, "population", "pop")) / tot_pop)
+                            + 0.10 * (max(0.0, _fv(r, "techs")) / tot_tec)
+                        )
+                    vts_entries.append((vts_val, pid))
+                vts_entries.sort(reverse=True)
+                vts_ranks: Dict[int, int] = {}
+                vts_vals: Dict[int, float] = {}
+                alive_map: Dict[int, bool] = {}
+                for rk, (vv, pid) in enumerate(vts_entries, start=1):
+                    eff_rk = 6 if vv < 0.0 else rk
+                    vts_ranks[pid] = eff_rk
+                    vts_vals[pid] = round(max(0.0, vv), 4)
+                    alive_map[pid] = (vv >= 0.0)
+                    if pid == seat:
+                        out["seat0_rank"] = eff_rk
+                        out["seat0_vts"] = vts_vals[pid]
+                out["all_seat_ranks"] = vts_ranks
+                out["all_seat_vts"] = vts_vals
+                out["all_seat_alive"] = alive_map
+                out["summary_valid"] = True
     except Exception:
         pass
     return out
@@ -854,7 +864,8 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         opp_kind, fc_mask, h, pct, rlabel = "cp", 1, opp_h, opp_pct, rung_name
 
                 mid = f"{run_tag}_m{mc:07d}"
-                spec_temp = 0.75 if opp_kind == "self_play" else 0.35
+                # P1-2 Fix: Harmonize CP sampling temp to 0.65 (was 0.35 -> 2.86x grad & 8.16x KL spike!)
+                spec_temp = 0.75 if opp_kind == "self_play" else 0.65
                 spec_temp_by_mid[mid] = spec_temp
                 if len(spec_temp_by_mid) > 8192:
                     # Prune oldest half without stalling
@@ -896,9 +907,13 @@ def run_production_learner(args: argparse.Namespace) -> int:
                 )
         return specs
 
-    # Freshest-first LIFO queues so 14 Spot workers NEVER build a 5-min stale FIFO lag backlog!
-    raw_queue: queue.LifoQueue[bytes] = queue.LifoQueue(maxsize=256)
-    decoded_queue: queue.LifoQueue[Tuple[Dict[str, Any], Dict[str, Any]]] = queue.LifoQueue(maxsize=max(192, int(args.trajs_per_update)))
+    # P0-5 Fix: Thread-safe lock-guarded deque evicting OLDEST (popleft) on overflow (LifoQueue.get_nowait
+    # was evicting the NEWEST episode while pinning stale ones at the bottom!) + active 0.9*maxsize backpressure!
+    raw_queue_max = 256
+    decoded_queue_max = max(256, int(args.trajs_per_update) * 2)
+    raw_queue: queue.LifoQueue[bytes] = queue.LifoQueue(maxsize=raw_queue_max)
+    decoded_deque: deque = deque()
+    decoded_cond = threading.Condition()
     stop_event = threading.Event()
     gpu_updating = threading.Event()
 
@@ -926,11 +941,23 @@ def run_production_learner(args: argparse.Namespace) -> int:
             _rw_arr = np.asarray(compact["rewards_win"], dtype=np.float32)
             _tr_arr = np.asarray(compact["truncated"], dtype=bool)
             _dn_arr = np.asarray(compact["dones"], dtype=bool)
+            _ew_arr = np.asarray(compact.get("engine_won", np.zeros_like(_dn_arr)), dtype=bool)
+            _vt_arr = np.asarray(compact.get("victory_type", np.full_like(_dn_arr, -1, dtype=np.int64)), dtype=np.int64)
             _term_mask = _dn_arr & (~_tr_arr)
             _is_official_end = bool(np.any(_term_mask))
-            _term_r = float(_rw_arr[_term_mask][-1]) if _is_official_end else 0.0
-            _off_win = 1.0 if (_is_official_end and _term_r > 0.5) else 0.0
-            _nt_win = 1.0 if (_is_official_end and _term_r > 1.1) else 0.0
+            # P0-6 Fix: Official win & Non-Time win strictly from engine won_flag + victory_type (NEVER _term_r > 0.5!)
+            _seat0_mask = _term_mask & (np.asarray(compact.get("seats", np.zeros_like(_dn_arr)), dtype=np.int64) == 0)
+            _s0_term_idx = np.flatnonzero(_seat0_mask)
+            if _s0_term_idx.size > 0:
+                _s0_last = int(_s0_term_idx[-1])
+                _eng_won = bool(_ew_arr[_s0_last])
+                _vt_s0 = int(_vt_arr[_s0_last])
+                _off_win = 1.0 if _eng_won else 0.0
+                _nt_win = 1.0 if (_eng_won and _vt_s0 in (1, 2, 3, 4)) else 0.0
+            else:
+                _off_win = 1.0 if (_is_official_end and bool(st.get("won", False))) else 0.0
+                _vt_s0 = int(_vt_arr[-1]) if _vt_arr.size > 0 else -1
+                _nt_win = 1.0 if (_off_win > 0.5 and _vt_s0 in (1, 2, 3, 4)) else 0.0
             with state_lock:
                 shared_state["episodes_decoded"] += 1
                 wh = str(meta.get("worker_host", "unknown"))
@@ -995,17 +1022,14 @@ def run_production_learner(args: argparse.Namespace) -> int:
             except Exception:
                 pass
 
-            while decoded_queue.full():
-                try:
-                    decoded_queue.get_nowait()
+            # P0-5 Fix: Evict OLDEST episode (popleft) when full so fresh episodes are NEVER discarded!
+            with decoded_cond:
+                while len(decoded_deque) >= decoded_queue_max:
+                    decoded_deque.popleft()
                     with state_lock:
                         shared_state["dec_evicted"] += 1
-                except queue.Empty:
-                    break
-            try:
-                decoded_queue.put_nowait((meta, compact))
-            except queue.Full:
-                pass
+                decoded_deque.append((meta, compact))
+                decoded_cond.notify()
         except Exception as exc:
             with state_lock:
                 shared_state["decode_errors"] += 1
@@ -1016,8 +1040,11 @@ def run_production_learner(args: argparse.Namespace) -> int:
 
     def _decode_feeder() -> None:
         seed_ctr = int(time.time() * 1000) % (2**31)
+        dec_throttle = int(0.9 * decoded_queue_max)
         while not stop_event.is_set():
-            if decoded_queue.qsize() >= 896:
+            with decoded_cond:
+                dq_len = len(decoded_deque)
+            if dq_len >= dec_throttle:
                 time.sleep(0.05)
                 continue
             if not in_flight_sem.acquire(timeout=0.2):
@@ -1096,7 +1123,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         "episodes_decoded": shared_state["episodes_decoded"],
                         "decode_errors": shared_state["decode_errors"],
                         "raw_q": raw_queue.qsize(),
-                        "dec_q": decoded_queue.qsize(),
+                        "dec_q": len(decoded_deque),
                         "rung_true_wr": round(sum(rw) / max(1, len(rw)), 3),
                         "rung_rank1_wr": round(sum(rr1) / max(1, len(rr1)), 3),
                         "rung_t100_cities": round(sum(rt100) / max(1, len(rt100)), 2),
@@ -1196,7 +1223,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
             pad_k = k_max - k_cur
 
             for key, arr in t.items():
-                if key in ("map_w", "effective_domain_counts", "ep_policy_version"):
+                if key in ("map_w", "effective_domain_counts", "ep_policy_version", "is_full_game", "engine_won"):
                     continue
                 a = np.asarray(arr)
                 if key == "traj_ids":
@@ -1259,7 +1286,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
                     "http_503": c503,
                     "dec_evicted": devict,
                     "raw_q": raw_queue.qsize(),
-                    "dec_q": decoded_queue.qsize(),
+                    "dec_q": len(decoded_deque),
                     "lag_p95": lag_p95,
                     "updates_since_publish": usp,
                     "est_usd_per_hr": round(est_rate_hr, 2),
@@ -1286,6 +1313,8 @@ def run_production_learner(args: argparse.Namespace) -> int:
     t_start = time.monotonic()
     pending_trajs: List[Dict[str, Any]] = []
     pending_traj_count = 0
+    pending_cutoff_count = 0
+    max_cutoff_quota = int(0.50 * int(args.trajs_per_update))
     t_wait0 = time.perf_counter()
 
     try:
@@ -1298,15 +1327,32 @@ def run_production_learner(args: argparse.Namespace) -> int:
                 _log("learner", f"reached max_minutes={args.max_minutes}; finishing cleanly.")
                 break
 
-            try:
-                _meta, compact = decoded_queue.get(timeout=0.5)
-            except queue.Empty:
+            with decoded_cond:
+                if not decoded_deque:
+                    decoded_cond.wait(timeout=0.5)
+                if not decoded_deque:
+                    continue
+                _meta, compact = decoded_deque.pop()
+
+            # P0-5 Fix: Immediately drop stale lag > max_policy_lag on pop (never waste batch slots/GPU!)
+            with state_lock:
+                cur_pver_check = int(shared_state["policy_version"])
+            ep_pver_check = int(compact.get("ep_policy_version", cur_pver_check))
+            if (not learner.actor_frozen) and (cur_pver_check - ep_pver_check) > int(args.max_policy_lag):
                 continue
 
             tids = compact["traj_ids"]
             n_t = int(np.unique(tids).size) if tids.size > 0 else 0
             if n_t <= 0:
                 continue
+
+            # P0-5 Fix: Reserve >= 50% of batch trajectories for genuine full 360T games!
+            is_fg = bool(compact.get("is_full_game", True))
+            if (not is_fg) and (pending_cutoff_count >= max_cutoff_quota):
+                continue
+            if not is_fg:
+                pending_cutoff_count += n_t
+
             pending_trajs.append(compact)
             pending_traj_count += n_t
 
@@ -1326,6 +1372,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
                 collate_ms = (time.perf_counter() - t_col0) * 1000.0
                 pending_trajs = []
                 pending_traj_count = 0
+                pending_cutoff_count = 0
 
                 metrics = learner.step_update(batch, rung_wr=rung_wr)
                 t_pub0 = time.perf_counter()
@@ -1353,7 +1400,8 @@ def run_production_learner(args: argparse.Namespace) -> int:
                     metrics["published"] = published_now
                 t_wait0 = time.perf_counter()
 
-                # Ladder Progression: promote ONLY on genuine official win rate >= 50% (never T240 cutoffs!)
+                # Ladder Progression (P0-6 Fix): promote strictly on engine official win rate >= 50%
+                # AND Non-Time victory floor >= 10% (never promote on TIME-only VTS rank or Wonder farming!)
                 with state_lock:
                     cur_r = shared_state["rung_idx"]
                     if (
@@ -1363,8 +1411,8 @@ def run_production_learner(args: argparse.Namespace) -> int:
                         and len(shared_state["rung_off_wins"]) >= 24
                     ):
                         off_wr = sum(shared_state["rung_off_wins"]) / len(shared_state["rung_off_wins"])
-                        thresh = 0.50
-                        if off_wr >= thresh:
+                        nt_wr_now = sum(shared_state["rung_nt_wins"]) / max(1, len(shared_state["rung_nt_wins"]))
+                        if off_wr >= 0.50 and nt_wr_now >= 0.10:
                             shared_state["rung_idx"] = cur_r + 1
                             shared_state["rung_wins"].clear()
                             shared_state["rung_rank1"].clear()
@@ -1372,7 +1420,7 @@ def run_production_learner(args: argparse.Namespace) -> int:
                             shared_state["rung_off_wins"].clear()
                             shared_state["rung_nt_wins"].clear()
                             new_name = DIFFICULTY_LADDER[shared_state["rung_idx"]][0]
-                            _log("learner", f"PROMOTED LADDER -> {new_name} (prev official_wr={off_wr*100:.1f}%)")
+                            _log("learner", f"PROMOTED LADDER -> {new_name} (prev official_wr={off_wr*100:.1f}%, nt_wr={nt_wr_now*100:.1f}%)")
 
                 if learner.upd % max(1, args.log_every) == 0 or learner.upd <= 3:
                     with state_lock:

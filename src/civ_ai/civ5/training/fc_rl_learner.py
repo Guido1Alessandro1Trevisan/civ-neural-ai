@@ -511,7 +511,7 @@ class RNadAnchorManager:
         self,
         model: nn.Module,
         *,
-        ema_beta: float = 0.995,
+        ema_beta: float = 0.92,
         ema_start_upd: int = 75,
         ema_refresh_every: int = 25,
         bc_release_upd: int = 110,
@@ -719,7 +719,7 @@ class FullControlLearnerConfig:
     lambda_turn: float = LAMBDA_TURN
     alpha_adv: float = 0.25
     beta_micro: float = 0.20
-    ema_beta: float = 0.995
+    ema_beta: float = 0.92
     ema_start_upd: int = 75
     ema_refresh_every: int = 25
     kl_ema_coef: float = 0.010
@@ -1149,10 +1149,6 @@ class FullControlRLLearner:
         # 1. Pre-update value predictions (ONLY at turn boundaries -> 10-15x fewer value rows!)
         #    + chosen log-probs (ONLY needed when actor is unfrozen and lag <= max_policy_lag!)
         _chunk = 4096
-        need_bc = (not self.actor_frozen) and (self.anchors.bc_anchor is not None) and (self.upd < 110)
-        need_ema = (not self.actor_frozen) and (self.upd >= self.cfg.ema_start_upd)
-        bc_adapter = FullControlModelAdapter(self.anchors.bc_anchor.to(self.device)) if need_bc else None
-        ema_adapter = FullControlModelAdapter(self.anchors.ema_anchor.to(self.device)) if need_ema else None
 
         # Identify exact turn-boundary rows (first step of each (traj_id, turn) run)
         turns_d = data["turns"].long()
@@ -1271,8 +1267,12 @@ class FullControlRLLearner:
             ev_win = 0.0
             ev_shape = 0.0
 
-        # Check Critic-Only Warmup auto-unfreeze gate BEFORE running this update
+        # Check Critic-Only Warmup auto-unfreeze gate BEFORE creating BC/EMA anchor adapters (P1-3 Fix!)
         just_unfroze = self._check_unfreeze_gate(ev_shape=ev_shape, ev_win=ev_win)
+        need_bc = (not self.actor_frozen) and (self.anchors.bc_anchor is not None) and (self.upd < 110)
+        need_ema = (not self.actor_frozen) and (self.upd >= self.cfg.ema_start_upd)
+        bc_adapter = FullControlModelAdapter(self.anchors.bc_anchor.to(self.device)) if need_bc else None
+        ema_adapter = FullControlModelAdapter(self.anchors.ema_anchor.to(self.device)) if need_ema else None
 
         # Update actor LR ramp if active
         if not self.actor_frozen and self.actor_optimizer is not None:
@@ -1655,7 +1655,7 @@ class FullControlRLLearner:
             shaping_cap_breached=bool(shaping_cap_breached),
             world_ablation_dlogit=ablation_dlogit,
             approx_kl=avg_approx_kl,
-            domain_kl=last_domain_kl,
+            domain_kl=full_domain_kl,
             has_nan=has_nan,
             tracker=self.alarm_tracker,
         )

@@ -50,22 +50,44 @@ def wilson_ci_95(k: int, n: int) -> Tuple[float, float]:
     return max(0.0, center - half), min(1.0, center + half)
 
 
-def compute_zero_wonder_vts(row: Dict[str, str]) -> float:
-    def _f(k: str) -> float:
-        try:
-            return float(row.get(k, 0) or 0)
-        except Exception:
-            return 0.0
+def compute_zero_wonder_vts_ranks(last_rows: List[Dict[str, str]]) -> Dict[int, int]:
+    """Unified Zero-Wonder Real-Empire VTS share ranker (100% identical to Training VTS — P0-6 Fix!)."""
+    def _fv(r: Dict[str, str], *keys: str) -> float:
+        for k in keys:
+            if k in r and r[k] not in (None, ""):
+                try:
+                    return float(r[k])
+                except Exception:
+                    pass
+        return 0.0
 
-    # Zero-Wonder Real Empire VTS (strictly excluding Wonders & Civ 5 Score!)
-    return (
-        0.24 * _f("science")
-        + 0.18 * (_f("cities") * 12.0)
-        + 0.18 * (_f("military_might") * 0.25)
-        + 0.15 * (_f("population") * 3.0)
-        + 0.15 * (_f("land") * 1.5)
-        + 0.10 * (_f("techs") * 5.0)
-    )
+    tot_sci = max(1e-6, sum(max(0.0, _fv(r, "science")) for r in last_rows))
+    tot_cit = max(1e-6, sum(max(0.0, _fv(r, "cities")) for r in last_rows))
+    tot_mil = max(1e-6, sum(max(0.0, _fv(r, "military_might", "might")) for r in last_rows))
+    tot_prd = max(1e-6, sum(max(0.0, _fv(r, "production")) for r in last_rows))
+    tot_pop = max(1e-6, sum(max(0.0, _fv(r, "population", "pop")) for r in last_rows))
+    tot_tec = max(1e-6, sum(max(0.0, _fv(r, "techs")) for r in last_rows))
+
+    scored = []
+    for r in last_rows:
+        pid = int(_fv(r, "player", "seat"))
+        c_i = max(0.0, _fv(r, "cities"))
+        al_raw = r.get("alive", None)
+        is_alive = (c_i > 0.0) and (al_raw in (None, "") or int(float(al_raw)) == 1)
+        if not is_alive:
+            vv = -1.0
+        else:
+            vv = (
+                0.24 * (max(0.0, _fv(r, "science")) / tot_sci)
+                + 0.18 * (c_i / tot_cit)
+                + 0.18 * (max(0.0, _fv(r, "military_might", "might")) / tot_mil)
+                + 0.15 * (max(0.0, _fv(r, "production")) / tot_prd)
+                + 0.15 * (max(0.0, _fv(r, "population", "pop")) / tot_pop)
+                + 0.10 * (max(0.0, _fv(r, "techs")) / tot_tec)
+            )
+        scored.append((vv, pid))
+    scored.sort(reverse=True)
+    return {pid: (6 if vv < 0.0 else rk) for rk, (vv, pid) in enumerate(scored, start=1)}
 
 
 def run_single_game(job: Dict[str, Any]) -> Dict[str, Any]:
@@ -188,19 +210,11 @@ def run_single_game(job: Dict[str, Any]) -> Dict[str, Any]:
                 vic_type = "TIME" if end_turn >= 330 else "OFFICIAL"
                 break
 
-    # Compute zero-wonder VTS rank at end_turn
+    # Compute unified zero-wonder VTS share rank at end_turn (100% identical to Training VTS!)
     vts_rank = 6
     if end_turn in rows_by_turn:
-        scored = []
-        for r in rows_by_turn[end_turn]:
-            p_id = int(float(r.get("player", -1) or -1))
-            al = int(float(r.get("alive", 0) or 0))
-            scored.append((al, compute_zero_wonder_vts(r), p_id))
-        scored.sort(reverse=True)
-        for rk, (_, _, p_id) in enumerate(scored, start=1):
-            if p_id == 0:
-                vts_rank = rk
-                break
+        rk_map = compute_zero_wonder_vts_ranks(rows_by_turn[end_turn])
+        vts_rank = rk_map.get(0, 6)
 
     official_win = (winner_seat == 0)
     time_win = official_win and ("TIME" in vic_type)

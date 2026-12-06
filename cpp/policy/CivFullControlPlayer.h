@@ -116,10 +116,10 @@ inline uint32_t& WorldEpochCounterForSeat(PlayerTypes ePlayer) {
 
 inline void RefreshWorldSnapshotAndEncode(CvPlayer& kPlayer, bool isNewTurn, bool forceExtract);
 
-inline void OnWorldUnitMovedBridge(int seat) {
+inline void OnWorldUnitMovedBridge(int seat, bool revealedNewEnemy) {
     CivFCNet::WorldEncodeCache& cache = CivFCNet::FullControlNetRuntime::Instance().SeatCache(seat);
-    cache.OnUnitMoved(false);
-    // Re-extract full 64-token FoW snapshot immediately when move threshold flips dirty_flag
+    cache.OnUnitMoved(revealedNewEnemy);
+    // Re-extract full 64-token FoW snapshot immediately when move/reveal flips dirty_flag
     // (never let ScoreForFullControl fall back to a 3-token empty snapshot!).
     if (cache.IsDirty() && seat >= 0 && seat < MAX_MAJOR_CIVS) {
         CvPlayer& kP = GET_PLAYER(static_cast<PlayerTypes>(seat));
@@ -129,8 +129,17 @@ inline void OnWorldUnitMovedBridge(int seat) {
     }
 }
 
-inline void OnWorldEntityDeadBridge(int seat, int entityId) {
-    CivFCNet::FullControlNetRuntime::Instance().SeatCache(seat).MarkEntityDead(entityId);
+inline void OnWorldEntityDeadBridge(int seat, int entityId, int entityNs) {
+    CivFCNet::WorldEncodeCache& cache = CivFCNet::FullControlNetRuntime::Instance().SeatCache(seat);
+    cache.MarkEntityDead(entityId, entityNs);
+    // P0-1 Fix: Immediately re-extract full 64-token FoW snapshot right after kill/death so
+    // ScoreForFullControl NEVER hits the 3-token empty world blackout fallback for the next 8 moves!
+    if (cache.IsDirty() && seat >= 0 && seat < MAX_MAJOR_CIVS) {
+        CvPlayer& kP = GET_PLAYER(static_cast<PlayerTypes>(seat));
+        if (kP.isAlive()) {
+            RefreshWorldSnapshotAndEncode(kP, false, false);
+        }
+    }
 }
 
 inline void RefreshWorldSnapshotAndEncode(CvPlayer& kPlayer, bool isNewTurn, bool forceExtract) {
@@ -196,6 +205,9 @@ inline void TeacherFrameToFCT1Bridge(const CivFC::FCT1FrameHeader& hdr,
         for (int f = 0; f < 16; ++f) {
             c.feat[f] = cands[k].feat[f];
         }
+        // P1-4 Fix: Preserve candidate tag on Teacher FCT1 frames so Worker/Settler/Promo verbs match 1:1!
+        std::memcpy(c.tag, cands[k].tag, sizeof(c.tag));
+        c.tag[CAND_TAG_LEN - 1] = '\0';
         fcCands.push_back(c);
     }
     CivFCNet::FullControlNetRuntime::RecordTeacherDecisionToFCT1(
@@ -342,6 +354,11 @@ inline void RunFullControlUnits(CvPlayer& kPlayer) {
             RunCityManagementAndCombat(kPlayer, brain, audit, true);
         }
         RunAllUnits(kPlayer, brain, audit);
+        // P1-7 Fix: Post-move city bombardment pass (allows cities to finish enemies revealed/weakened by units!)
+        if (kPlayer.isTurnActive()) {
+            RefreshWorldSnapshotAndEncode(kPlayer, false, false);
+            RunCityManagementAndCombat(kPlayer, brain, audit, true);
+        }
     }
 
     const int citiesAfter = kPlayer.getNumCities();

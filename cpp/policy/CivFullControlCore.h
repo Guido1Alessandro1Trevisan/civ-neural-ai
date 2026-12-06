@@ -159,8 +159,9 @@ enum EmpireFeatIndex {
 };
 
 // Lightweight mid-turn WorldEncodeCache refresh hooks (wired by CivFullControlPlayer.h to FullControlNetRuntime).
-typedef void (*WorldEntityMovedFn)(int seat);
-typedef void (*WorldEntityDeadFn)(int seat, int entityId);
+// entityNs: 0=any, 1=own_city, 2=own_unit, 3=enemy_unit, 4=enemy_city (prevents cross-namespace ID collisions!)
+typedef void (*WorldEntityMovedFn)(int seat, bool revealedNewEnemy);
+typedef void (*WorldEntityDeadFn)(int seat, int entityId, int entityNs);
 
 inline WorldEntityMovedFn& RegisteredWorldMovedHook() {
     static WorldEntityMovedFn s_fn = NULL;
@@ -174,13 +175,13 @@ inline void RegisterWorldCacheHooks(WorldEntityMovedFn movedFn, WorldEntityDeadF
     RegisteredWorldMovedHook() = movedFn;
     RegisteredWorldDeadHook()  = deadFn;
 }
-inline void NotifyWorldUnitMoved(PlayerTypes ePlayer) {
+inline void NotifyWorldUnitMoved(PlayerTypes ePlayer, bool revealedNewEnemy = false) {
     WorldEntityMovedFn fn = RegisteredWorldMovedHook();
-    if (fn != NULL) fn(static_cast<int>(ePlayer));
+    if (fn != NULL) fn(static_cast<int>(ePlayer), revealedNewEnemy);
 }
-inline void NotifyWorldEntityDead(PlayerTypes ePlayer, int entityId) {
+inline void NotifyWorldEntityDead(PlayerTypes ePlayer, int entityId, int entityNs = 0) {
     WorldEntityDeadFn fn = RegisteredWorldDeadHook();
-    if (fn != NULL && entityId >= 0) fn(static_cast<int>(ePlayer), entityId);
+    if (fn != NULL && entityId >= 0) fn(static_cast<int>(ePlayer), entityId, entityNs);
 }
 
 // ============================================================================
@@ -1446,14 +1447,24 @@ struct DecisionContext {
     float       empire_feat[EMPIRE_FEAT_DIM];
     // Optional non-owning pointer to CivNN::WorldEntitySnapshot for CivFormer (CVN4) scoring.
     const void* world_entities_ptr;
+    // P1-5 Fix: Direct live acting-entity coordinates & features so L_WORLD=64 overflow units/cities
+    // NEVER degrade to act_qr=(-1,-1) or silently substitute empire features!
+    bool        has_live_actor;
+    int         actor_x;
+    int         actor_y;
+    float       actor_feat[12];
 
     DecisionContext()
         : turn(0),
           seat(-1),
           sub(SUB_RESEARCH),
           actor_id(-1),
-          world_entities_ptr(NULL) {
+          world_entities_ptr(NULL),
+          has_live_actor(false),
+          actor_x(-1),
+          actor_y(-1) {
         std::memset(empire_feat, 0, sizeof(empire_feat));
+        std::memset(actor_feat, 0, sizeof(actor_feat));
     }
 };
 
@@ -1780,8 +1791,12 @@ public:
             std::stable_sort(origIdx.begin(), origIdx.end(), [&](int a, int b) {
                 const Candidate& ca = cands[static_cast<size_t>(a)];
                 const Candidate& cb = cands[static_cast<size_t>(b)];
-                const float sa = ca.prior_score + ca.feat[0] - 0.35f * ca.feat[1] + ca.feat[2];
-                const float sb = cb.prior_score + cb.feat[0] - 0.35f * cb.feat[1] + cb.feat[2];
+                // P1-8 Fix: Do not leak hand-tuned prior_score into K>64 candidate pruning; rank purely by
+                // factual candidate features (value/risk/urgency) + unconditional keep for spaceship/settler!
+                const float sa = ca.feat[0] - 0.35f * ca.feat[1] + ca.feat[2] +
+                                 ((ca.feat[12] > 0.75f || ca.feat[8] > 0.75f) ? 4.0f : 0.0f);
+                const float sb = cb.feat[0] - 0.35f * cb.feat[1] + cb.feat[2] +
+                                 ((cb.feat[12] > 0.75f || cb.feat[8] > 0.75f) ? 4.0f : 0.0f);
                 return sa > sb;
             });
             origIdx.resize(static_cast<size_t>(MAX_SCORED_CANDS));
