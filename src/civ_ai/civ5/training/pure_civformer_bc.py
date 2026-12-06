@@ -1806,8 +1806,12 @@ class PureCivFormerBCTrainer:
         self,
         train_dataset: PureCivFormerBCDataset,
         val_dataset: Optional[PureCivFormerBCDataset] = None,
+        on_epoch_end: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """Train BC warm-start across `cfg.epochs` and run Epoch-1 Attention-Wakeup Gates."""
+        import concurrent.futures as _cf
+        import time as _time
+
         if val_dataset is None:
             val_dataset = train_dataset
 
@@ -1828,6 +1832,7 @@ class PureCivFormerBCTrainer:
         last_gate: Optional[WakeupGateReport] = None
 
         for epoch in range(1, self.cfg.epochs + 1):
+            t_ep = _time.perf_counter()
             awbc_beta = 1.0
             awbc_ess = 1.0
             if epoch >= self.cfg.awbc_start_epoch:
@@ -1845,40 +1850,71 @@ class PureCivFormerBCTrainer:
             }
             steps_run = 0
 
-            for batch_indices in sampler:
-                lr = self._lr_for_step(self.global_step, total_steps)
-                for pg in self.optimizer.param_groups:
-                    pg["lr"] = lr
-
-                batch = collate_bc_batch(
+            # Overlap CPU batch collation with GPU BF16 forward/backward via 2-worker prefetch!
+            idx_list = list(sampler)
+            def _collate_cpu(args_pair):
+                b_idx, b_seed = args_pair
+                return collate_bc_batch(
                     train_dataset,
-                    batch_indices,
-                    device=self.device,
+                    b_idx,
+                    device=torch.device("cpu"),
                     permute_entities=self.cfg.permute_entities,
                     world_token_dropout=self.cfg.world_token_dropout,
                     mask_recon_prob=self.cfg.mask_recon_prob,
-                    rng=self.rng,
+                    rng=np.random.default_rng(b_seed),
                 )
 
-                self.optimizer.zero_grad(set_to_none=True)
-                with torch.amp.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=use_amp):
-                    loss, step_m = compute_bc_losses(
-                        self.model,
-                        batch,
-                        cand_feat_dropout=self.cfg.cand_feat_dropout,
-                        aux_weight=self.cfg.aux_weight,
-                        mask_recon_weight=self.cfg.mask_recon_weight,
-                        map_w=self.cfg.map_w,
-                    )
+            base_seed = int(self.cfg.seed) * 100003 + epoch * 9973
+            with _cf.ThreadPoolExecutor(max_workers=2) as pf_ex:
+                in_flight = []
+                next_submit = 0
+                while next_submit < min(3, len(idx_list)):
+                    in_flight.append(pf_ex.submit(_collate_cpu, (idx_list[next_submit], base_seed + next_submit)))
+                    next_submit += 1
 
-                loss.backward()
-                nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.grad_clip)
-                self.optimizer.step()
+                for s_i in range(len(idx_list)):
+                    batch_cpu = in_flight.pop(0).result()
+                    if next_submit < len(idx_list):
+                        in_flight.append(pf_ex.submit(_collate_cpu, (idx_list[next_submit], base_seed + next_submit)))
+                        next_submit += 1
 
-                self.global_step += 1
-                steps_run += 1
-                for k, v in step_m.items():
-                    ep_metrics[k] += v
+                    batch = {
+                        k: (v.to(self.device, non_blocking=True) if isinstance(v, torch.Tensor) else v)
+                        for k, v in batch_cpu.items()
+                    }
+                    lr = self._lr_for_step(self.global_step, total_steps)
+                    for pg in self.optimizer.param_groups:
+                        pg["lr"] = lr
+
+                    self.optimizer.zero_grad(set_to_none=True)
+                    with torch.amp.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=use_amp):
+                        loss, step_m = compute_bc_losses(
+                            self.model,
+                            batch,
+                            cand_feat_dropout=self.cfg.cand_feat_dropout,
+                            aux_weight=self.cfg.aux_weight,
+                            mask_recon_weight=self.cfg.mask_recon_weight,
+                            map_w=self.cfg.map_w,
+                        )
+
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.grad_clip)
+                    self.optimizer.step()
+
+                    self.global_step += 1
+                    steps_run += 1
+                    for k, v in step_m.items():
+                        ep_metrics[k] += v
+
+                    if steps_run % 200 == 0 or steps_run == len(idx_list):
+                        dt_ep = _time.perf_counter() - t_ep
+                        print(
+                            f"  [bc ep={epoch}/{self.cfg.epochs} step={steps_run}/{len(idx_list)} {dt_ep:.1f}s] "
+                            f"loss={ep_metrics['loss_total']/steps_run:.4f} "
+                            f"pol={ep_metrics['loss_policy']/steps_run:.4f} "
+                            f"top1={100.0*ep_metrics['top1']/steps_run:.1f}% lr={lr:.2e}",
+                            flush=True,
+                        )
 
             for k in ep_metrics:
                 ep_metrics[k] /= float(max(steps_run, 1))
@@ -1888,20 +1924,29 @@ class PureCivFormerBCTrainer:
                 epoch1_gate = gate
             last_gate = gate
 
-            history.append(
-                {
-                    "epoch": epoch,
-                    "steps": steps_run,
-                    "awbc_beta": awbc_beta,
-                    "awbc_ess": awbc_ess,
-                    **ep_metrics,
-                    "val_macro_top1_pct": gate.macro_top1_pct,
-                    "val_ablation_flip_pct": gate.world_ablation_flip_pct,
-                    "val_shuffle_flip_pct": gate.world_shuffle_flip_pct,
-                    "wakeup_passed": gate.passed,
-                    "wakeup_hard_alarm": gate.hard_alarm,
-                }
+            ep_rec = {
+                "epoch": epoch,
+                "steps": steps_run,
+                "awbc_beta": awbc_beta,
+                "awbc_ess": awbc_ess,
+                **ep_metrics,
+                "val_macro_top1_pct": gate.macro_top1_pct,
+                "val_ablation_flip_pct": gate.world_ablation_flip_pct,
+                "val_shuffle_flip_pct": gate.world_shuffle_flip_pct,
+                "wakeup_passed": gate.passed,
+                "wakeup_hard_alarm": gate.hard_alarm,
+            }
+            history.append(ep_rec)
+            print(
+                f"  [bc ep={epoch} DONE {_time.perf_counter()-t_ep:.1f}s] "
+                f"val_macro_top1={gate.macro_top1_pct:.1f}% "
+                f"ablation_flip={gate.world_ablation_flip_pct:.1f}% "
+                f"shuffle_flip={gate.world_shuffle_flip_pct:.1f}% "
+                f"wakeup_pass={gate.passed}",
+                flush=True,
             )
+            if on_epoch_end is not None:
+                on_epoch_end(epoch, self.model, ep_rec, gate)
 
         calibration: Optional[Dict[str, Any]] = None
         if self.cfg.calibrate_temps:

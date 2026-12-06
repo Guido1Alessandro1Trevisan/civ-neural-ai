@@ -226,7 +226,33 @@ def main() -> int:
 
     t0 = time.perf_counter()
     trainer = PureCivFormerBCTrainer(model, config=cfg, device=args.device)
-    result = trainer.fit(train_ds, val_ds)
+
+    arch_kwargs = {
+        "arch": args.arch,
+        "d_model": args.d_model,
+        "n_heads": args.n_heads,
+        "world_layers": args.world_layers,
+        "action_layers": args.action_layers,
+        "d_ffn": args.d_ffn,
+        "d_mem": args.d_mem,
+    }
+
+    def _save_epoch_ckpt(ep: int, mdl: torch.nn.Module, ep_rec: Dict, _gate: object) -> None:
+        sd_cpu = {k: v.detach().cpu() for k, v in mdl.state_dict().items()}
+        ep_pt = args.out_dir / f"bc_{args.arch}_ep{ep}.pt"
+        torch.save({"arch": args.arch, "arch_kwargs": arch_kwargs, "state_dict": sd_cpu, "epoch": ep, "metrics": ep_rec}, ep_pt)
+        # Also export .cvfc immediately so Spot preemption NEVER loses a trained epoch!
+        mdl_tmp = build_model(
+            args.arch, d_model=args.d_model, n_heads=args.n_heads,
+            world_layers=args.world_layers, action_layers=args.action_layers,
+            d_ffn=args.d_ffn, d_mem=args.d_mem,
+        )
+        mdl_tmp.load_state_dict(sd_cpu, strict=True)
+        mdl_tmp.eval()
+        export_cvfc_binary(mdl_tmp, args.out_dir / f"bc_{args.arch}_ep{ep}.cvfc")
+        _log(f"saved Spot-safe epoch checkpoint: {ep_pt.name} & bc_{args.arch}_ep{ep}.cvfc")
+
+    result = trainer.fit(train_ds, val_ds, on_epoch_end=_save_epoch_ckpt)
     wall_s = time.perf_counter() - t0
 
     for h in result["history"]:
