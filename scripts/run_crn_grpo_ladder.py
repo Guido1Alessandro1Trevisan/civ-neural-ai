@@ -111,7 +111,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--start-iter", type=int, default=1)
     ap.add_argument("--mix", default="prince:10,king:16,emperor:4,selfplay:6")
     ap.add_argument("--group-k", type=int, default=4)
-    ap.add_argument("--temp", type=float, default=0.22)
+    ap.add_argument("--temp", type=float, default=0.45)
+    ap.add_argument("--macro-eps", type=float, default=0.12)
+    ap.add_argument("--unit-keep-prob", type=float, default=0.12)
+    ap.add_argument("--micro-keep-prob", type=float, default=0.10)
     ap.add_argument("--seed-base", type=int, default=850001)
     ap.add_argument("--max-samples", type=int, default=160000)
     ap.add_argument("--vms", type=int, default=6)
@@ -145,7 +148,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "--seed-start", str(seed_s),
             "--turns", "360",
             "--temp", str(args.temp),
-            "--unit-keep-prob", "0.25",
+            "--macro-eps", str(args.macro_eps),
+            "--unit-keep-prob", str(args.unit_keep_prob),
+            "--micro-keep-prob", str(args.micro_keep_prob),
             "--max-samples", str(args.max_samples),
             "--vms", str(args.vms),
             "--fleet-offset", "0",

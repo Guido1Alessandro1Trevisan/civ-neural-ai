@@ -105,3 +105,19 @@ Baseline champion: `v20_u50.cvfc` (`Prince 33.3% OffWin / 49.1T BankrT / 154.5 T
 2. **Why single-iteration real-BNW RL plateaued:** Anchoring real-BNW RL with `preserve_coef=0.40–0.50` to `v20_u50` pulled every update back toward `v20_u50`'s `49T`-bankrupt / 8-Wonder / `0%`-King optimum, and single-rollout maps had high spawn-luck variance.
 3. **Launching Phase C-4 — Iterative Identical-Map `K=4` CRN GRPO Ladder (`scripts/run_crn_grpo_ladder.py`):**
    - `36` seeds × `K=4` rollouts = `144` identical-map real-BNW games per iteration (`prince:10,king:16,emperor:4,selfplay:6`), **ZERO stale `v20_u50` anchor** (PPO trust-region to `π_old` only + light `0.10` turn-augmented Live-V2 Space CE), true tech-speed `sci/(1+0.05*(C-1))`, city cap `6`, strong `-0.032`/T anti-bankruptcy, zero Wonder reward, fail-fast eval gate at Iter 2!
+
+---
+
+## STEP 3 — Phase C-4: Identical-Map `K=4` CRN GRPO (Iter 1–3) (`2026-12-07 07:05–07:45 UTC`)
+- Executed 3 continuous Identical-Map `K=4` CRN GRPO iterations (`432/432` real-BNW games, `480K` decisions, `~$1.10`, zero stale `v20` anchor) from `c2_bnw_rl_econ_spv2`, and evaluated `iter02` and `iter03` on `prince,king,emperor` + H2H (`288` Turn-0 360T games):
+
+| Checkpoint | Prince OffWin% | Prince VTS_Rk1% | Prince T100_C/W | Prince T200_Sci | Prince Apollo | King OffWin% | King T200_Sci | King BankrT | Emp T100_C/W | Emp T200_Sci | H2H Elo |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v20_u50` (base) | 33.3% | 16.7% | 3.44/3.5 | 154.5 | 5 | 0.0% | 66.7 | 40.6T | 2.39/1.7 | 66.9 | 0.0 |
+| **`crn_grpo_iter02`** | **55.6%** | **33.3%** | 3.67/3.3 | **191.0 (rec!)** | **8 (rec!)** | **5.6% (1/18)** | 88.2 | 29.5T | 2.56/2.6 | **75.8** | -93.6 |
+| `crn_grpo_iter03` | 22.2% | 16.7% | **4.11/3.0 (rec!)** | 181.6 | 3 | 0.0% | 92.3 | **28.2T** | **3.00/2.7 (rec!)** | 63.6 | +0.0 (8-8-2) |
+
+### Two Major Phase C-4 Bottlenecks Fixed for Phase C-5
+1. **Subsystem Gradient Drowning:** `CITIZENS (24%) + DIPLO_PRO (21%) + UNIT_ORDER (19%) + SETTLER_WORKER (15%)` ate `80%` of PPO gradients while `RESEARCH (1.1%) + CITY_PRODUCTION (5.6%)` got `<7%`. **Fixed:** subsample `{2,9,11,12}` down to `10%–12%` while keeping **`100%`** of all macro & combat subsystems (`~8×` more macro gradient share!).
+2. **Low Macro Exploration (`temp=0.22, macro_eps=0`):** All `K=4` CRN GRPO rollouts played nearly identical early build orders (71.5% buildings/wonders, <11% combat units). **Fixed:** enabled **`CIV5_FC_MACRO_EPS=0.12`** + **`CIV5_FC_TEMP=0.45`** so `K=4` identical-map rollouts genuinely explore competing build orders (Army vs Wonder vs Science vs Economy)!
+- **Launching Phase C-5:** 5 continuous Macro-Balanced `K=4` CRN GRPO iterations (`720` real-BNW games) from `crn_grpo_iter02`.

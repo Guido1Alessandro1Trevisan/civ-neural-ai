@@ -208,6 +208,7 @@ def parse_fct1_with_returns(
     *,
     seed: int,
     unit_order_keep_prob: float = 0.25,
+    micro_keep_prob: float = 0.10,
     rng: np.random.Generator,
 ) -> List[Dict[str, Any]]:
     """Parse Seat-0 decisions from `.fct1(.gz)` with exact `old_logp` and per-turn return `G_t`."""
@@ -293,8 +294,14 @@ def parse_fct1_with_returns(
             if int(seat) != 0 or k < 2 or k > bm.MAX_CANDS or chosen_idx < 0 or chosen_idx >= k:
                 pos += act_feat_bytes + cands_bytes
                 continue
-            # Subsample high-volume SUB_UNIT_ORDER (11) unconditionally (state-only, NEVER action-dependent!)
-            if int(sub_id) == 11 and unit_order_keep_prob < 1.0 and rng.random() > unit_order_keep_prob:
+            # Subsample high-volume micro/no-op subsystems unconditionally (state-only, NEVER action-dependent!)
+            # so RESEARCH(0), CITY_PRODUCTION(1), PURCHASE(3), CITY_COMBAT(4), CONQUEST(5), POLICY(6),
+            # RELIGION(7), TRADE_ROUTE(8), MIL_OP(10), ESPIONAGE(13), GREAT_PEOPLE(14) get 100% coverage!
+            sid_i = int(sub_id)
+            if sid_i == 11 and unit_order_keep_prob < 1.0 and rng.random() > unit_order_keep_prob:
+                pos += act_feat_bytes + cands_bytes
+                continue
+            if sid_i in (2, 9, 12) and micro_keep_prob < 1.0 and rng.random() > micro_keep_prob:
                 pos += act_feat_bytes + cands_bytes
                 continue
             w = worlds.get(int(w_epoch))
@@ -423,6 +430,7 @@ def _collect_shard_on_vm(
     jobs: List[Tuple[int, str, str, str, int]],
     turns: int,
     temp: float,
+    macro_eps: float,
     ckpt_name: str,
     opp_name: Optional[str],
     binary: str,
@@ -472,6 +480,8 @@ def run_one(job):
     env["CIV5_FC_WEIGHTS"] = "{rr}/weights/{ckpt_name}"
     env["CIV5_FC_FEAT_SCHEMA"] = "2"
     env["CIV5_FC_TEMP"] = "{temp:.3f}"
+    if {macro_eps:.4f} > 0.0:
+        env["CIV5_FC_MACRO_EPS"] = "{macro_eps:.4f}"
     env["CIV5_FC_SEED"] = str(((seed * 2654435761) ^ ((rep + 7) * 0x9E3779B97F4A7C15) ^ (len(diff) * 131)) & 0xFFFFFFFFFFFFFFFF)
     env["CIV5_FC_FCT1_PATH"] = str(fct1)
     env["CIV5_FC_RECORD_SEAT0_ONLY"] = "1"
@@ -598,6 +608,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
                         jobs=sharded[i],
                         turns=args.turns,
                         temp=args.temp,
+                        macro_eps=args.macro_eps,
                         ckpt_name=ckpt.name,
                         opp_name=(opp.name if opp else None),
                         binary=fleet.DEFAULT_BIN,
@@ -636,7 +647,10 @@ def cmd_collect(args: argparse.Namespace) -> int:
         meta["rep"] = rep_num
         game_metas.append(meta)
         recs = parse_fct1_with_returns(
-            f, G_by_turn, seed=s_num, unit_order_keep_prob=args.unit_keep_prob, rng=rng
+            f, G_by_turn, seed=s_num,
+            unit_order_keep_prob=args.unit_keep_prob,
+            micro_keep_prob=args.micro_keep_prob,
+            rng=rng,
         )
         did = DIFF_TO_ID.get(diff, 0)
         for rec in recs:
@@ -981,8 +995,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     c.add_argument("--seed-start", type=int, default=840001)
     c.add_argument("--turns", type=int, default=360)
     c.add_argument("--temp", type=float, default=0.20)
+    c.add_argument("--macro-eps", type=float, default=0.0, help="CIV5_FC_MACRO_EPS exploration on macro subsystems (e.g. 0.12 for CRN GRPO build-order diversity!)")
     c.add_argument("--gamma-turn", type=float, default=0.992)
-    c.add_argument("--unit-keep-prob", type=float, default=0.25)
+    c.add_argument("--unit-keep-prob", type=float, default=0.12)
+    c.add_argument("--micro-keep-prob", type=float, default=0.10, help="Subsample rate for repetitive CITIZENS(2)/SETTLER_WORKER(9)/DIPLO_PRO(12) so macro gets 8x more gradient share")
     c.add_argument("--max-samples", type=int, default=90000)
     c.add_argument("--vms", type=int, default=5)
     c.add_argument("--fleet-offset", type=int, default=0)
