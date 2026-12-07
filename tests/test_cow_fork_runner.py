@@ -37,6 +37,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import fc_cf_engine as cf  # noqa: E402
 import verify_cow_fork_parity as parity  # noqa: E402
+import bench_cow_fork_k248 as bench_k248  # noqa: E402
 
 
 def _make_sample_manifest() -> cf.ExperimentManifest:
@@ -329,6 +330,120 @@ class TestCpp14RealPosixForkReset(unittest.TestCase):
             self.skipTest("g++ not available in environment")
         res = parity.run_cpp_fork_selftest(compiler="g++", repo_root=REPO_ROOT)
         self.assertTrue(res["passed"], f"C++14 fork CoW selftest failed: {res}")
+
+
+class TestCowTimingAmdahlAndK248Benchmark(unittest.TestCase):
+    def test_parse_cow_and_cold_timing_stderr(self) -> None:
+        stderr_cow = (
+            "[headless] loaded snapshot foo.Civ5Save at turn 120\n"
+            "[FC-COW-TIMING] save_id=king_s897001_t120 branches=4 parallel=2 failed=0 "
+            "parent_load_s=45.1234 fork_wall_s=67.8901 total_wall_s=113.0135 "
+            "max_rss_kb=524288 parent_max_rss_kb=460800 child_max_rss_kb=524288 peak_tree_pss_kb=614400\n"
+            "[headless-cow-fork] save_id=king_s897001_t120 branches=4 parallel=2 failed=0 fork_wall_s=67.89\n"
+        )
+        parsed = cf.parse_cow_timing_stderr(stderr_cow)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["source"], "FC-COW-TIMING")
+        self.assertEqual(parsed["save_id"], "king_s897001_t120")
+        self.assertEqual(parsed["branches"], 4)
+        self.assertEqual(parsed["parallel"], 2)
+        self.assertAlmostEqual(parsed["parent_load_s"], 45.1234, places=4)
+        self.assertAlmostEqual(parsed["fork_wall_s"], 67.8901, places=4)
+        self.assertAlmostEqual(parsed["total_wall_s"], 113.0135, places=4)
+        self.assertEqual(parsed["max_rss_kb"], 524288)
+        self.assertAlmostEqual(parsed["peak_rss_mb"], 512.0, places=2)
+        self.assertAlmostEqual(parsed["peak_tree_pss_mb"], 600.0, places=2)
+
+        # Legacy fallback when only [headless-cow-fork] is present
+        legacy = cf.parse_cow_timing_stderr(
+            "[headless-cow-fork] save_id=s1 branches=2 parallel=1 failed=0 fork_wall_s=22.50\n"
+        )
+        self.assertIsNotNone(legacy)
+        assert legacy is not None
+        self.assertEqual(legacy["source"], "headless-cow-fork")
+        self.assertAlmostEqual(legacy["fork_wall_s"], 22.50, places=2)
+
+        cold = cf.parse_cold_timing_stderr(
+            "[FC-COLD-TIMING] load_s=44.9000 total_wall_s=78.7000 max_rss_kb=491520\n"
+        )
+        self.assertIsNotNone(cold)
+        assert cold is not None
+        self.assertAlmostEqual(cold["load_s"], 44.9, places=3)
+        self.assertAlmostEqual(cold["peak_rss_mb"], 480.0, places=2)
+
+    def test_amdahl_expectations_k248_under_571_load_share(self) -> None:
+        self.assertAlmostEqual(cf.compute_amdahl_cow_speedup(2), 1.400, delta=0.01)
+        self.assertAlmostEqual(cf.compute_amdahl_cow_speedup(4), 1.750, delta=0.01)
+        self.assertAlmostEqual(cf.compute_amdahl_cow_speedup(8), 2.000, delta=0.01)
+
+    def test_headless_cow_fork_diff_hunks_are_mathematically_valid(self) -> None:
+        import re
+
+        diff_path = REPO_ROOT / "cpp" / "patches" / "headless_cow_fork.diff"
+        lines = diff_path.read_text(encoding="utf-8").splitlines()
+        hunk_re = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+        i = 0
+        cum_delta = 0
+        hunk_count = 0
+        while i < len(lines):
+            ln = lines[i]
+            if ln.startswith("diff --git "):
+                cum_delta = 0
+                i += 1
+                continue
+            m = hunk_re.match(ln)
+            if m:
+                hunk_count += 1
+                os_, ol = int(m.group(1)), int(m.group(2) or 1)
+                ns, nl = int(m.group(3)), int(m.group(4) or 1)
+                j = i + 1
+                actual_old = 0
+                actual_new = 0
+                while j < len(lines) and not lines[j].startswith(("diff --git ", "@@ ", "--- ", "+++ ")):
+                    c = lines[j][:1]
+                    if c == " ":
+                        actual_old += 1
+                        actual_new += 1
+                    elif c == "-":
+                        actual_old += 1
+                    elif c == "+":
+                        actual_new += 1
+                    j += 1
+                self.assertEqual(actual_old, ol, f"old len mismatch at line {i+1}")
+                self.assertEqual(actual_new, nl, f"new len mismatch at line {i+1}")
+                self.assertEqual(ns, os_ + cum_delta, f"new_start mismatch at line {i+1}")
+                cum_delta += actual_new - actual_old
+                i = j
+                continue
+            i += 1
+        self.assertGreaterEqual(hunk_count, 8)
+        diff_text = "\n".join(lines)
+        self.assertIn("EmitCowTimingLine", diff_text)
+        self.assertIn("EmitColdTimingLine", diff_text)
+
+    def test_bench_cow_fork_k248_selftest_and_reports(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "bench_out"
+            report = bench_k248.run_selftest(out_dir=out_dir, record_fct1=True)
+            self.assertTrue(report["all_passed"], report.get("selftest_checks"))
+            self.assertEqual(report["cp_leak_total"], 0)
+            self.assertEqual([r["k_branches"] for r in report["results"]], [2, 4, 8])
+            for r in report["results"]:
+                self.assertTrue(r["parity"]["all_passed"])
+                self.assertTrue(r["parity"]["launch_order_independent"])
+                self.assertEqual(r["parity"]["cp_leak_total"], 0)
+                self.assertGreater(r["cow_fwd"]["parent_load_s"], 0.0)
+                self.assertGreater(r["cold"]["peak_rss_mb"], 0.0)
+                self.assertGreater(r["cow_fwd"]["peak_rss_mb"], 0.0)
+                self.assertGreater(r["cow_rev"]["peak_pss_mb"], 0.0)
+                self.assertIn("g.fct1", r["parity"]["checked_artifacts"])
+            self.assertTrue((out_dir / "bench_cow_fork_k248.json").is_file())
+            md_path = out_dir / "bench_cow_fork_k248.md"
+            self.assertTrue(md_path.is_file())
+            md_text = md_path.read_text(encoding="utf-8")
+            self.assertIn("Cold Launch vs CoW Fork", md_text)
+            self.assertIn("Rev Order Parity", md_text)
 
 
 if __name__ == "__main__":

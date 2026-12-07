@@ -42,7 +42,7 @@ diff --git a/host/engine.cpp b/host/engine.cpp
  
  void cleanup_cache_dir() {
      if (g_cache_dir_buf[0] == '\0') return;
-@@ -28,11 +29,18 @@ void cleanup_cache_dir() {
+@@ -28,8 +29,15 @@ void cleanup_cache_dir() {
      rmdir(g_cache_dir_buf);
  }
  
@@ -98,12 +98,14 @@ diff --git a/host/main.cpp b/host/main.cpp
  
  extern "C" ICvGameContext1* DllGetGameContext();
  
-@@ -78,10 +80,17 @@ namespace {
+@@ -78,10 +80,18 @@ namespace {
  using headless::Options;
  
  std::string g_run_db;
 +bool g_is_fork_child = false;
 +std::string g_child_run_db;
++const double g_proc_start_wall_s = CivFC::ForkReset::MonotonicWallSeconds();
++double g_cold_load_wall_s = 0.0;
  
  void on_crash(int sig) {
      std::fprintf(stderr, "\n[headless] signal %d during stage \"%s\"\n", sig, headless::g_stage.c_str());
@@ -116,7 +118,7 @@ diff --git a/host/main.cpp b/host/main.cpp
      headless::cleanup_cache_dir();
      void* frames[64];
      const int n = backtrace(frames, 64);
-@@ -129,6 +138,8 @@ void usage() {
+@@ -129,6 +139,8 @@ void usage() {
          "  --save-out FILE    output path for --save-turn snapshot\n"
          "  --load-save FILE   resume from a snapshot written by --save-turn/--save-out\n"
          "  --reseed           with --load-save: reseed game & NN RNG from --seed for forks\n"
@@ -125,7 +127,7 @@ diff --git a/host/main.cpp b/host/main.cpp
          "  --logs DIR         where the core's log files go (default logs; \"\" = none)\n"
          "  --ai-logging       turn on the core's AI log files\n"
          "  --builder-logging  with --ai-logging: also the worker AI's BuilderTaskingLog.csv (large)\n"
-@@ -167,6 +178,8 @@ Options parse(int argc, char** argv) {
+@@ -167,6 +179,8 @@ Options parse(int argc, char** argv) {
          else if (a == "--save-out") o.save_out = value();
          else if (a == "--load-save") o.load_save = value();
          else if (a == "--reseed") o.reseed = true;
@@ -134,7 +136,7 @@ diff --git a/host/main.cpp b/host/main.cpp
          else if (a == "--logs") o.log_dir = value();
          else if (a == "--ai-logging") o.ai_logging = true;
          else if (a == "--builder-logging") o.builder_logging = true;
-@@ -630,6 +643,167 @@ int main(int argc, char** argv) {
+@@ -630,6 +644,200 @@ int main(int argc, char** argv) {
          game.DoGameStarted();
      }
  
@@ -180,17 +182,25 @@ diff --git a/host/main.cpp b/host/main.cpp
 +        database->Close();
 +        std::fflush(NULL);
 +
++        const double wall_pre_fork_s = CivFC::ForkReset::MonotonicWallSeconds();
++        const double parent_load_s = std::max(0.0, wall_pre_fork_s - g_proc_start_wall_s);
 +        const double t_fork_start = FTimer::Read();
 +        const pid_t parent_pid = getpid();
 +        const std::string db_dir = (access("/dev/shm", W_OK) == 0) ? std::string("/dev/shm") : std::string("/tmp");
 +        int active = 0;
 +        int failures = 0;
++        std::vector<long> active_pids;
++        long peak_tree_pss_kb = CivFC::ForkReset::SampleProcessTreePssKb(static_cast<long>(parent_pid), active_pids);
 +
 +        for (size_t bIdx = 0; bIdx < forkManifest.branches.size(); ++bIdx) {
 +            while (active >= maxParallel) {
++                const long cur_pss = CivFC::ForkReset::SampleProcessTreePssKb(static_cast<long>(parent_pid), active_pids);
++                if (cur_pss > peak_tree_pss_kb) peak_tree_pss_kb = cur_pss;
 +                int status = 0;
-+                if (waitpid(-1, &status, 0) > 0) {
++                const pid_t reaped = waitpid(-1, &status, 0);
++                if (reaped > 0) {
 +                    --active;
++                    active_pids.erase(std::remove(active_pids.begin(), active_pids.end(), static_cast<long>(reaped)), active_pids.end());
 +                    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) ++failures;
 +                }
 +            }
@@ -281,6 +291,9 @@ diff --git a/host/main.cpp b/host/main.cpp
 +                goto run_turn_loop;
 +            } else if (pid > 0) {
 +                ++active;
++                active_pids.push_back(static_cast<long>(pid));
++                const long cur_pss = CivFC::ForkReset::SampleProcessTreePssKb(static_cast<long>(parent_pid), active_pids);
++                if (cur_pss > peak_tree_pss_kb) peak_tree_pss_kb = cur_pss;
 +            } else {
 +                std::fprintf(stderr, "[headless-cow-fork] fork() failed for branch %s (errno=%d)\n",
 +                             br.branch_id.c_str(), errno);
@@ -289,17 +302,28 @@ diff --git a/host/main.cpp b/host/main.cpp
 +        }
 +
 +        while (active > 0) {
++            const long cur_pss = CivFC::ForkReset::SampleProcessTreePssKb(static_cast<long>(parent_pid), active_pids);
++            if (cur_pss > peak_tree_pss_kb) peak_tree_pss_kb = cur_pss;
 +            int status = 0;
-+            if (waitpid(-1, &status, 0) > 0) {
++            const pid_t reaped = waitpid(-1, &status, 0);
++            if (reaped > 0) {
 +                --active;
++                active_pids.erase(std::remove(active_pids.begin(), active_pids.end(), static_cast<long>(reaped)), active_pids.end());
 +                if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) ++failures;
 +            }
 +        }
 +        const double t_fork_end = FTimer::Read();
++        const double wall_end_s = CivFC::ForkReset::MonotonicWallSeconds();
++        const double fork_wall_s = std::max(0.0, t_fork_end - t_fork_start);
++        const double total_wall_s = std::max(parent_load_s + fork_wall_s, wall_end_s - g_proc_start_wall_s);
++        CivFC::ForkReset::EmitCowTimingLine(
++            forkManifest.save_id, forkManifest.branches.size(),
++            maxParallel, failures,
++            parent_load_s, fork_wall_s, total_wall_s, peak_tree_pss_kb);
 +        std::fprintf(stderr,
 +                     "[headless-cow-fork] save_id=%s branches=%zu parallel=%d failed=%d fork_wall_s=%.2f\n",
 +                     forkManifest.save_id.c_str(), forkManifest.branches.size(),
-+                     maxParallel, failures, t_fork_end - t_fork_start);
++                     maxParallel, failures, fork_wall_s);
 +        unlink(run_db.c_str());
 +        headless::cleanup_cache_dir();
 +        std::fflush(NULL);
@@ -307,15 +331,21 @@ diff --git a/host/main.cpp b/host/main.cpp
 +    }
 +
 +run_turn_loop:
++    if (!g_is_fork_child) {
++        g_cold_load_wall_s = std::max(0.0, CivFC::ForkReset::MonotonicWallSeconds() - g_proc_start_wall_s);
++    }
      // 7. Turn loop.
      headless::stage("turns");
      const int first_turn = game.getElapsedGameTurns();
-@@ -766,8 +940,15 @@ int main(int argc, char** argv) {
+@@ -766,11 +974,22 @@ int main(int argc, char** argv) {
      std::printf("cpu %.2fs in the turn loop, %.3fs per turn\n", cpu_now() - cpu_loop,
                  final_turn > first_turn ? (cpu_now() - cpu_loop) / (final_turn - first_turn) : 0.0);
      CivFC::OnGameEndFullControl(final_turn);
 +    if (g_is_fork_child) {
 +        CivFC::ForkReset::OnChildExitFlush();
++    } else {
++        const double cold_total_wall_s = std::max(0.0, CivFC::ForkReset::MonotonicWallSeconds() - g_proc_start_wall_s);
++        CivFC::ForkReset::EmitColdTimingLine(g_cold_load_wall_s, cold_total_wall_s);
 +    }
      report_players();
      headless::flush_logs();

@@ -273,6 +273,24 @@ void TestSingleThreadGate() {
     CHECK(afterThreads == 1);
 }
 
+void TestTimingAndMemoryHelpers() {
+    const double t0 = CivFC::ForkReset::MonotonicWallSeconds();
+    usleep(5000);
+    const double t1 = CivFC::ForkReset::MonotonicWallSeconds();
+    CHECK(t1 > t0);
+
+    const long selfRssKb = CivFC::ForkReset::ReadSelfMaxRssKb();
+    CHECK(selfRssKb > 0L);
+
+    const CivFC::ForkReset::PidMemorySample sample = CivFC::ForkReset::ReadPidMemoryKb(static_cast<long>(getpid()));
+    CHECK(sample.rss_kb > 0L);
+    CHECK(sample.pss_kb > 0L);
+
+    std::vector<long> noChildren;
+    const long treePss = CivFC::ForkReset::SampleProcessTreePssKb(static_cast<long>(getpid()), noChildren);
+    CHECK(treePss > 0L);
+}
+
 void TestRealPosixForkIsolationAndBitExactParity() {
     const std::string tmpDir = "/tmp/test_cow_fork_" + std::to_string(static_cast<long>(getpid()));
     mkdir(tmpDir.c_str(), 0755);
@@ -493,6 +511,54 @@ void TestRealPosixForkIsolationAndBitExactParity() {
     // And Child 2 chose different scores because it reloaded alt.cvfc!
     CHECK(ReadWholeFile(altChoices) != cowChoiceBytes);
 
+    // Launch-order independence: fork the EXACT SAME branches in REVERSED order [2, 1, 0]
+    // and assert byte-for-byte identical outputs vs forward order & cold reference!
+    CivFC::ForkReset::ForkBranchSpec brCowRev = brCow;
+    brCowRev.branch_id = "cow_reuse_rev";
+    brCowRev.audit_path = tmpDir + "/cow_rev_audit.json";
+    brCowRev.fct1_path = tmpDir + "/cow_rev.fct1";
+    brCowRev.override_trace_path = tmpDir + "/cow_rev_ov.jsonl";
+
+    CivFC::ForkReset::ForkBranchSpec brAltRev = brAlt;
+    brAltRev.branch_id = "alt_weights_rev";
+    brAltRev.audit_path = tmpDir + "/alt_rev_audit.json";
+
+    const std::string cowRevChoices = tmpDir + "/cow_rev_choices.csv";
+    const std::string altRevChoices = tmpDir + "/alt_rev_choices.csv";
+
+    pid_t pr2 = fork();
+    if (pr2 == 0) {
+        CivFC::ForkReset::ForkResetReport rep;
+        if (!CivFC::ForkReset::PostForkResetChild(brAltRev, &rep)) _exit(51);
+        runWorkload(altRevChoices, false);
+        _exit(0);
+    }
+    int sr2 = 0;
+    CHECK(waitpid(pr2, &sr2, 0) == pr2);
+    CHECK(WIFEXITED(sr2) && WEXITSTATUS(sr2) == 0);
+
+    pid_t pr0 = fork();
+    if (pr0 == 0) {
+        CivFC::ForkReset::ForkResetReport rep;
+        if (!CivFC::ForkReset::PostForkResetChild(brCowRev, &rep)) _exit(52);
+        if (!rep.reused_cow_main_weights || rep.reloaded_main_weights) _exit(53);
+        runWorkload(cowRevChoices, true);
+        _exit(0);
+    }
+    int sr0 = 0;
+    CHECK(waitpid(pr0, &sr0, 0) == pr0);
+    CHECK(WIFEXITED(sr0) && WEXITSTATUS(sr0) == 0);
+
+    CHECK(ReadWholeFile(cowRevChoices) == coldChoiceBytes);
+    CHECK(ReadWholeFile(brCowRev.audit_path) == coldAuditBytes);
+    CHECK(ReadWholeFile(brCowRev.fct1_path) == coldFct1Bytes);
+    CHECK(ReadWholeFile(brCowRev.override_trace_path) == coldOvBytes);
+    CHECK(ReadWholeFile(altRevChoices) == ReadWholeFile(altChoices));
+    CHECK(ReadWholeFile(brAltRev.audit_path) == altAuditBytes);
+
+    // Verify children max RSS is populated after waitpid()
+    CHECK(CivFC::ForkReset::ReadChildrenMaxRssKb() > 0L);
+
     // Cleanup temp files
     std::remove(wChamp.c_str());
     std::remove(wAlt.c_str());
@@ -503,13 +569,19 @@ void TestRealPosixForkIsolationAndBitExactParity() {
     std::remove(cowChoices.c_str());
     std::remove(coldChoices.c_str());
     std::remove(altChoices.c_str());
+    std::remove(cowRevChoices.c_str());
+    std::remove(altRevChoices.c_str());
     std::remove(brCow.audit_path.c_str());
     std::remove(brCold.audit_path.c_str());
     std::remove(brAlt.audit_path.c_str());
+    std::remove(brCowRev.audit_path.c_str());
+    std::remove(brAltRev.audit_path.c_str());
     std::remove(brCow.fct1_path.c_str());
     std::remove(brCold.fct1_path.c_str());
+    std::remove(brCowRev.fct1_path.c_str());
     std::remove(brCow.override_trace_path.c_str());
     std::remove(brCold.override_trace_path.c_str());
+    std::remove(brCowRev.override_trace_path.c_str());
     rmdir(tmpDir.c_str());
 }
 
@@ -518,6 +590,7 @@ void TestRealPosixForkIsolationAndBitExactParity() {
 int main() {
     TestManifestParserAndValidation();
     TestSingleThreadGate();
+    TestTimingAndMemoryHelpers();
     TestRealPosixForkIsolationAndBitExactParity();
 
     if (g_failures > 0) {
