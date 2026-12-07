@@ -474,7 +474,8 @@ class GPURLConfig:
     seed: int = 42
     max_cands: int = 16
     ruleset: str = "retail_bnw"
-    # Optional distillation (Deep-128 teacher -> Lite-64 student)
+    strategic_mode: bool = False
+    # Optional distillation / KL anchor (Deep-128 teacher -> Lite-64 student or frozen v20 anchor)
     distill_coef: float = 0.0
     distill_temp: float = 1.0
     teacher_cvfc_path: Optional[str] = None
@@ -540,6 +541,7 @@ class GPUOnDevicePPOTrainer:
                 compact_obs=True,
                 incremental=True,
                 ruleset=cfg.ruleset,
+                strategic_mode=cfg.strategic_mode,
                 max_cands=cfg.max_cands,
                 seed=cfg.seed + self.rank * 100003,
             )
@@ -1272,6 +1274,7 @@ def main() -> int:
     ap.add_argument("--output-dir", type=str, default=None)
     ap.add_argument("--export-every", type=int, default=10)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--strategic-mode", action="store_true", help="Enable Stage 2-3 strategic BNW subsystems (81-tech DAG, econ/bankruptcy, diplo, victories)")
     args = ap.parse_args()
 
     cfg = GPURLConfig(
@@ -1294,6 +1297,7 @@ def main() -> int:
         output_dir=args.output_dir,
         export_every=args.export_every,
         seed=args.seed,
+        strategic_mode=args.strategic_mode,
     )
 
     if args.ddp:
