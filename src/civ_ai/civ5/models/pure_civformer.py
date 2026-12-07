@@ -554,7 +554,7 @@ class _FastSmallTableLookup(torch.autograd.Function):
 
 
 def _fast_bias_lookup(table: torch.Tensor, flat_idx: torch.Tensor) -> torch.Tensor:
-    if table.is_cuda and torch.is_grad_enabled() and table.requires_grad:
+    if torch.is_grad_enabled() and table.requires_grad:
         return _FastSmallTableLookup.apply(table, flat_idx)
     return table[:, flat_idx].permute(1, 0, 2, 3)
 
