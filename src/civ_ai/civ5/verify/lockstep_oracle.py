@@ -29,11 +29,21 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import heapq
+import importlib
+import importlib.util
 import json
 import math
+import os
 import random
+import shutil
+import subprocess
+import sys
+import sysconfig
+import tempfile
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Sequence, Tuple, runtime_checkable
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Sequence, Set, Tuple, runtime_checkable
 
 # ============================================================================
 # Canonical BNW Rule Constants (Pure-Python Mirror — Zero PyTorch Dependency)
@@ -45,7 +55,23 @@ RANGE_SAME_STR_MIN_DMG: int = 2400
 RANGE_SAME_STR_EXTRA_DMG: int = 1200
 MAX_UNIT_HP: int = 100
 MAX_CITY_HP: int = 200
-WOUNDED_DMG_MULT_GPU_DEFAULT: int = 34  # Matches equal.db / bnw_rules.py; Retail BNW is 33
+RULESET_RETAIL_BNW: str = "retail_bnw"
+RULESET_EQUAL_DB: str = "equal_db"
+WOUNDED_DMG_MULT_RETAIL: int = 33       # Retail BNW 1.0.3.279 Civ5DebugDatabase.db
+WOUNDED_DMG_MULT_EQUAL_DB: int = 34     # Frozen headless reference equal.db
+WOUNDED_DMG_MULT_GPU_DEFAULT: int = WOUNDED_DMG_MULT_EQUAL_DB
+
+
+def wounded_damage_multiplier_for_ruleset(ruleset: str = RULESET_EQUAL_DB) -> int:
+    """Return exact BNW wounded combat modifier multiplier (`33` for retail_bnw, `34` for equal_db)."""
+    rs = str(ruleset).strip().lower()
+    if rs == RULESET_RETAIL_BNW:
+        return WOUNDED_DMG_MULT_RETAIL
+    if rs == RULESET_EQUAL_DB:
+        return WOUNDED_DMG_MULT_EQUAL_DB
+    raise ValueError(
+        f"Unknown ruleset: {ruleset!r} (expected {RULESET_RETAIL_BNW!r} or {RULESET_EQUAL_DB!r})"
+    )
 HILLS_DEFENSE_PCT: int = 25
 FOREST_DEFENSE_PCT: int = 25
 JUNGLE_DEFENSE_PCT: int = 25
@@ -517,6 +543,10 @@ class LockstepEnvAdapter(Protocol):
     def restore_state(self, token: Any) -> None: ...
 
 
+# Canonical alias for callers expecting `SimulationAdapter`
+SimulationAdapter = LockstepEnvAdapter
+
+
 class GPUBatchedCivEnvAdapter:
     """Direct adapter wrapping one environment slot `env_idx` of `GPUBatchedCivEnv`."""
 
@@ -681,7 +711,7 @@ class MutationConfig:
     silent_drop_unit: bool = False     # Disables overflow flag so full buffer silently drops unit
     extra_rng_draw: bool = False       # Injects 1 spurious RNG draw on combat
     econ_prod_delta: int = 0           # +1 injects +1 city production per turn bug
-    wounded_dmg_mult: int = WOUNDED_DMG_MULT_GPU_DEFAULT
+    wounded_dmg_mult: Optional[int] = None  # None -> enforce adapter ruleset (33 retail_bnw | 34 equal_db)
 
 
 def _hex_offset_to_axial(x: int, y: int) -> Tuple[int, int]:
@@ -733,6 +763,7 @@ class ScalarBNWReferenceAdapter:
         max_cands: int = 16,
         combat_mode: str = "bnw_ratio",
         deterministic_combat: bool = False,
+        ruleset: str = RULESET_EQUAL_DB,
         tape_rng: Optional[TapeRNG] = None,
         mutation: Optional[MutationConfig] = None,
     ) -> None:
@@ -741,6 +772,8 @@ class ScalarBNWReferenceAdapter:
         self.max_cands = int(max_cands)
         self.combat_mode = str(combat_mode)
         self.deterministic_combat = bool(deterministic_combat)
+        self.ruleset = str(ruleset).strip().lower()
+        self.wounded_dmg_mult = wounded_damage_multiplier_for_ruleset(self.ruleset)
         self.mutation = mutation if mutation is not None else MutationConfig()
 
         self.W = int(self.state.tiles["map_w"])
@@ -764,16 +797,19 @@ class ScalarBNWReferenceAdapter:
         env: Any,
         env_idx: int = 0,
         *,
+        ruleset: Optional[str] = None,
         tape_rng: Optional[TapeRNG] = None,
         mutation: Optional[MutationConfig] = None,
     ) -> "ScalarBNWReferenceAdapter":
         snap = GPUBatchedCivEnvAdapter(env, env_idx=env_idx).get_canonical_state()
+        eff_ruleset = ruleset if ruleset is not None else getattr(env.cfg, "ruleset", RULESET_EQUAL_DB)
         return cls(
             snap,
             max_turns=int(env.cfg.max_turns),
             max_cands=int(env.K),
             combat_mode=str(env.cfg.combat_mode),
             deterministic_combat=bool(env.cfg.deterministic_combat),
+            ruleset=eff_ruleset,
             tape_rng=tape_rng,
             mutation=mutation,
         )
@@ -962,7 +998,12 @@ class ScalarBNWReferenceAdapter:
     ) -> int:
         base100 = max(100, int(base_str) * 100)
         dmg = max(0, min(MAX_UNIT_HP, MAX_UNIT_HP - int(hp)))
-        mod = -_scalar_trunc_div(dmg * self.mutation.wounded_dmg_mult, 100)
+        w_mult = (
+            int(self.mutation.wounded_dmg_mult)
+            if self.mutation.wounded_dmg_mult is not None
+            else self.wounded_dmg_mult
+        )
+        mod = -_scalar_trunc_div(dmg * w_mult, 100)
         if is_defender:
             if on_hill:
                 mod += HILLS_DEFENSE_PCT
@@ -2058,3 +2099,983 @@ class DeltaDebugMinimizer:
             final_rep = v.verify_actions(ref_factory(), cand_factory(), repro.minimized_actions)
             repro.last_divergence = final_rep.first_divergence
         return repro
+
+
+# ============================================================================
+# 8. Independent Reference Multi-Tile BNW Hex Dijkstra Oracle (`scalar_bnw_pathfind`)
+# ============================================================================
+
+PATHFIND_INF: int = 10**9
+
+
+@dataclass
+class PathfindResult:
+    """Exact pure-Python BNW multi-tile hex Dijkstra pathfinding output."""
+
+    reachable: bool
+    turns: int                  # 0 if start==goal, 1 if reachable this turn, 2 next turn, ... (-1 if unreachable)
+    total_mp_cost: int          # Cumulative movement points spent (-1 if unreachable)
+    remaining_mp: int           # Remaining MP on arrival turn (0 if unreachable)
+    first_step_tile: int        # First tile after start_tile (-1 if start==goal or unreachable)
+    first_step_dir: int         # Direction 0..5 of first step (-1 if start==goal or unreachable)
+    path: List[int]             # Full tile index sequence [start_tile, ..., goal_tile] ([] if unreachable)
+    dist_cost: List[int]        # Per-tile min cumulative MP cost (PATHFIND_INF if unreachable)
+    dist_turns: List[int]       # Per-tile min turns needed (PATHFIND_INF if unreachable)
+
+
+def _scalar_hex_neighbors(tile: int, map_w: int, map_h: int, wrap_x: bool) -> List[int]:
+    x = tile % map_w
+    y = tile // map_w
+    dirs = _ODD_R_ODD_DIRS if (y & 1) else _ODD_R_EVEN_DIRS
+    out: List[int] = []
+    for dx, dy in dirs:
+        nx = x + dx
+        ny = y + dy
+        if wrap_x:
+            nx %= map_w
+        if 0 <= nx < map_w and 0 <= ny < map_h:
+            out.append(ny * map_w + nx)
+        else:
+            out.append(-1)
+    return out
+
+
+def _scalar_tile_move_cost(elev: int, feat: int, terr: int) -> int:
+    """Exact BNW land tile movement cost matching `bnw_rules.py` & `civrl_gpu_state.h`."""
+    if elev == ELEV_MOUNTAIN or terr in (TERRAIN_OCEAN, TERRAIN_COAST, TERRAIN_MOUNTAIN):
+        return 99
+    if feat == FEATURE_MARSH:
+        return 3
+    if elev == ELEV_HILL or feat in (FEATURE_FOREST, FEATURE_JUNGLE):
+        return 2
+    return 1
+
+
+def scalar_bnw_pathfind(
+    *,
+    map_w: int,
+    map_h: int,
+    elevation: Sequence[int],
+    feature: Sequence[int],
+    terrain: Sequence[int],
+    river_mask: Sequence[int],
+    start_tile: int,
+    goal_tile: int,
+    cur_moves: int,
+    max_moves: int,
+    wrap_x: bool = False,
+    blocked_tiles: Iterable[int] = (),
+    enemy_combat_tiles: Iterable[int] = (),
+    max_turns: Optional[int] = None,
+    allow_goal_occupied: bool = False,
+) -> PathfindResult:
+    """Independent pure-Python BNW multi-tile hex Dijkstra pathfinding oracle (zero PyTorch!).
+
+    Enforces exact Civilization V: Brave New World land movement rules:
+      - Odd-r hex neighbor geometry with optional cylindrical `wrap_x` seam (`x=0 <-> x=W-1`).
+      - Exact terrain/elevation/feature MP costs: flat=1, hill/forest/jungle (incl. hill+forest)=2,
+        marsh=3, mountain/coast/ocean=impassable (99).
+      - River crossing (`river_mask[u] & (1 << d)`) consumes ALL remaining MP on that turn (`rem -> 0`).
+      - Zone of Control (ZoC): moving from any tile adjacent to an enemy combat unit to another
+        tile adjacent to an enemy combat unit drains ALL remaining MP on that turn (`rem -> 0`).
+      - 1UPT blocking: cannot enter or pass through `blocked_tiles` (unless `allow_goal_occupied=True`
+        and the tile is `goal_tile`).
+      - Any unit with `avail_mp > 0` can always enter an adjacent passable tile even if
+        `tile_cost > avail_mp` (ending that turn with `rem = 0`).
+      - Lexicographically optimal `(turn_idx, max_moves - rem_mp, total_mp_spent, hops)` Dijkstra.
+    """
+    W = int(map_w)
+    H = int(map_h)
+    N = W * H
+    start = int(start_tile)
+    goal = int(goal_tile)
+    init_mp = max(0, int(cur_moves))
+    cap_mp = max(1, int(max_moves))
+
+    dist_cost = [PATHFIND_INF] * N
+    dist_turns = [PATHFIND_INF] * N
+
+    if not (0 <= start < N) or not (0 <= goal < N):
+        return PathfindResult(
+            reachable=False,
+            turns=-1,
+            total_mp_cost=-1,
+            remaining_mp=0,
+            first_step_tile=-1,
+            first_step_dir=-1,
+            path=[],
+            dist_cost=dist_cost,
+            dist_turns=dist_turns,
+        )
+
+    if start == goal:
+        dist_cost[start] = 0
+        dist_turns[start] = 0
+        return PathfindResult(
+            reachable=True,
+            turns=0,
+            total_mp_cost=0,
+            remaining_mp=init_mp,
+            first_step_tile=-1,
+            first_step_dir=-1,
+            path=[start],
+            dist_cost=dist_cost,
+            dist_turns=dist_turns,
+        )
+
+    # Precompute neighbor adjacency and tile costs once for this map
+    nbrs: List[List[int]] = [_scalar_hex_neighbors(t, W, H, wrap_x) for t in range(N)]
+    costs: List[int] = [
+        _scalar_tile_move_cost(int(elevation[t]), int(feature[t]), int(terrain[t]))
+        for t in range(N)
+    ]
+
+    blocked: Set[int] = {int(t) for t in blocked_tiles if 0 <= int(t) < N}
+    blocked.discard(start)
+    if allow_goal_occupied:
+        blocked.discard(goal)
+
+    # Precompute enemy ZoC footprint (all tiles adjacent to any living enemy combat unit)
+    zoc_tiles: Set[int] = set()
+    for et in enemy_combat_tiles:
+        eti = int(et)
+        if 0 <= eti < N:
+            for nt in nbrs[eti]:
+                if nt >= 0:
+                    zoc_tiles.add(nt)
+
+    # Best state key per tile: (turn_idx, -rem_mp, total_mp, hops)
+    # turn_idx = 0 means settled at start; step_turn = 1 means reached on current turn,
+    # step_turn = 2 means next turn, etc.
+    best_key: Dict[int, Tuple[int, int, int, int]] = {start: (0, -init_mp, 0, 0)}
+    parent: Dict[int, Tuple[int, int]] = {}  # tile -> (prev_tile, dir_from_prev)
+    best_rem: Dict[int, int] = {start: init_mp}
+    dist_cost[start] = 0
+    dist_turns[start] = 0
+
+    # Priority heap entries: (turn_idx, -rem_mp, total_mp, hops, tile)
+    heap: List[Tuple[int, int, int, int, int]] = [(0, -init_mp, 0, 0, start)]
+
+    while heap:
+        t_turns, neg_rem, tot_mp, hops, u = heapq.heappop(heap)
+        if (t_turns, neg_rem, tot_mp, hops) != best_key.get(u):
+            continue
+        rem = -neg_rem
+        u_in_zoc = u in zoc_tiles
+        u_river = int(river_mask[u])
+
+        for d, v in enumerate(nbrs[u]):
+            if v < 0 or costs[v] >= 99 or v in blocked:
+                continue
+
+            if rem > 0:
+                step_turns = 1 if t_turns == 0 else t_turns
+                avail_mp = rem
+            else:
+                step_turns = (1 if t_turns == 0 else t_turns) + 1
+                avail_mp = cap_mp
+
+            if max_turns is not None and step_turns > int(max_turns):
+                continue
+
+            across_river = bool(u_river & (1 << d))
+            hit_zoc = u_in_zoc and (v in zoc_tiles)
+            if across_river or hit_zoc:
+                spent = avail_mp
+                next_rem = 0
+            else:
+                spent = min(avail_mp, costs[v])
+                next_rem = avail_mp - spent
+
+            new_tot_mp = tot_mp + spent
+            new_hops = hops + 1
+            cand_key = (step_turns, -next_rem, new_tot_mp, new_hops)
+            prev_best = best_key.get(v)
+            if prev_best is None or cand_key < prev_best:
+                best_key[v] = cand_key
+                best_rem[v] = next_rem
+                parent[v] = (u, d)
+                dist_cost[v] = new_tot_mp
+                dist_turns[v] = step_turns
+                heapq.heappush(heap, (step_turns, -next_rem, new_tot_mp, new_hops, v))
+
+    if goal not in best_key:
+        return PathfindResult(
+            reachable=False,
+            turns=-1,
+            total_mp_cost=-1,
+            remaining_mp=0,
+            first_step_tile=-1,
+            first_step_dir=-1,
+            path=[],
+            dist_cost=dist_cost,
+            dist_turns=dist_turns,
+        )
+
+    # Reconstruct exact path & first step from parent pointers
+    rev_path: List[int] = [goal]
+    cur = goal
+    first_dir = -1
+    while cur != start:
+        prev_t, step_d = parent[cur]
+        if prev_t == start:
+            first_dir = step_d
+        rev_path.append(prev_t)
+        cur = prev_t
+    rev_path.reverse()
+
+    g_turns, _, g_mp, _ = best_key[goal]
+    return PathfindResult(
+        reachable=True,
+        turns=g_turns,
+        total_mp_cost=g_mp,
+        remaining_mp=best_rem[goal],
+        first_step_tile=rev_path[1] if len(rev_path) > 1 else -1,
+        first_step_dir=first_dir,
+        path=rev_path,
+        dist_cost=dist_cost,
+        dist_turns=dist_turns,
+    )
+
+
+def scalar_bnw_pathfind_from_state(
+    state: CanonicalState,
+    unit_idx: int,
+    goal_tile: int,
+    *,
+    max_turns: Optional[int] = None,
+    allow_goal_occupied: bool = False,
+) -> PathfindResult:
+    """Run `scalar_bnw_pathfind` directly on a `CanonicalState` for `state.units[unit_idx]`."""
+    tiles = state.tiles
+    W = int(tiles["map_w"])
+    H = int(tiles["map_h"])
+    u = state.units[int(unit_idx)]
+    owner = int(u["owner"])
+    start_tile = int(u["y"]) * W + int(u["x"])
+
+    blocked: List[int] = []
+    enemy_combat: List[int] = []
+    for other in state.units:
+        if not other["alive"] or int(other["id"]) == int(u["id"]):
+            continue
+        ot = int(other["y"]) * W + int(other["x"])
+        blocked.append(ot)
+        if int(other["owner"]) != owner and (int(other["str"]) > 0 or int(other["ranged_str"]) > 0):
+            enemy_combat.append(ot)
+    for c in state.cities:
+        if c["alive"] and int(c["owner"]) != owner:
+            blocked.append(int(c["y"]) * W + int(c["x"]))
+
+    return scalar_bnw_pathfind(
+        map_w=W,
+        map_h=H,
+        elevation=tiles["elevation"],
+        feature=tiles["feature"],
+        terrain=tiles["terrain"],
+        river_mask=tiles["river_mask"],
+        start_tile=start_tile,
+        goal_tile=int(goal_tile),
+        cur_moves=int(u["moves"]),
+        max_moves=int(u["max_moves"]),
+        wrap_x=bool(tiles["wrap_x"]),
+        blocked_tiles=blocked,
+        enemy_combat_tiles=enemy_combat,
+        max_turns=max_turns,
+        allow_goal_occupied=allow_goal_occupied,
+    )
+
+
+# ============================================================================
+# 9. Native C++/CUDA Extension Adapter (`NativeCppCivRLAdapter`)
+# ============================================================================
+
+_CACHED_EXT_MODULE: Optional[Any] = None
+
+
+def _default_repo_root() -> Path:
+    # src/civ_ai/civ5/verify/lockstep_oracle.py -> repo root is 4 parents up
+    return Path(__file__).resolve().parents[4]
+
+
+def try_load_civrl_gpu_ext(
+    *,
+    build_if_missing: bool = False,
+    repo_root: Optional[Path] = None,
+    cache_dir: Optional[Path] = None,
+) -> Optional[Any]:
+    """Import prebuilt `civrl_gpu_ext` or optionally compile it with C++20 into a temp cache.
+
+    Uses direct compiler invocation with proper argv quoting so workspace paths containing
+    spaces (e.g. `menlo insurance/civ`) compile cleanly on macOS and Linux.
+    """
+    global _CACHED_EXT_MODULE
+    if _CACHED_EXT_MODULE is not None:
+        return _CACHED_EXT_MODULE
+
+    try:
+        mod = importlib.import_module("civrl_gpu_ext")
+        _CACHED_EXT_MODULE = mod
+        return mod
+    except Exception:
+        pass
+
+    if not build_if_missing:
+        return None
+
+    root = repo_root if repo_root is not None else _default_repo_root()
+    cpp_dir = root / "cpp" / "civrl_gpu"
+    binding_cpp = cpp_dir / "civrl_gpu_binding.cpp"
+    state_h = cpp_dir / "civrl_gpu_state.h"
+    if not binding_cpp.exists() or not state_h.exists():
+        return None
+
+    compiler = shutil.which("clang++") or shutil.which("c++") or shutil.which("g++")
+    if compiler is None:
+        return None
+
+    try:
+        import torch
+        from torch.utils.cpp_extension import include_paths, library_paths
+    except Exception:
+        return None
+
+    # Fingerprint all C++ sources + Python/PyTorch ABI so cache auto-invalidates on any edit
+    h = hashlib.sha256()
+    h.update(f"{sys.version_info[:2]}:{torch.__version__}:{sys.platform}".encode("utf-8"))
+    for p in sorted(cpp_dir.glob("*.h")) + [binding_cpp]:
+        h.update(p.name.encode("utf-8"))
+        h.update(p.read_bytes())
+    digest = h.hexdigest()[:16]
+
+    base_cache = cache_dir if cache_dir is not None else (Path(tempfile.gettempdir()) / "civrl_gpu_ext_cache")
+    out_dir = base_cache / digest
+    out_dir.mkdir(parents=True, exist_ok=True)
+    so_path = out_dir / "civrl_gpu_ext.so"
+
+    if not so_path.exists():
+        tmp_so = out_dir / f"civrl_gpu_ext.{os.getpid()}.tmp.so"
+        cmd: List[str] = [
+            compiler,
+            "-O2",
+            "-std=c++20",
+            "-fPIC",
+            "-shared",
+            "-DTORCH_EXTENSION_NAME=civrl_gpu_ext",
+            "-DTORCH_API_INCLUDE_EXTENSION_H",
+        ]
+        py_inc = sysconfig.get_path("include")
+        incs = list(include_paths()) + ([py_inc] if py_inc else [])
+        for inc in incs:
+            cmd.extend(["-isystem", inc])
+        cmd.append(str(binding_cpp))
+        for lp in library_paths():
+            cmd.extend([f"-L{lp}", f"-Wl,-rpath,{lp}"])
+        cmd.extend(["-lc10", "-ltorch_cpu", "-ltorch", "-ltorch_python"])
+        if sys.platform == "darwin":
+            cmd.extend(["-undefined", "dynamic_lookup"])
+        cmd.extend(["-o", str(tmp_so)])
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            if tmp_so.exists():
+                tmp_so.unlink(missing_ok=True)
+            return None
+        tmp_so.replace(so_path)
+
+    spec = importlib.util.spec_from_file_location("civrl_gpu_ext", so_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _CACHED_EXT_MODULE = mod
+    return mod
+
+
+def is_civrl_gpu_ext_available(*, build_if_missing: bool = False) -> bool:
+    return try_load_civrl_gpu_ext(build_if_missing=build_if_missing) is not None
+
+
+def allocate_native_state_dict(
+    *,
+    num_envs: int,
+    map_w: int,
+    map_h: int,
+    max_units: int,
+    max_cities: int,
+    num_players: int,
+    wrap_x: bool = False,
+    combat_mode: str = "bnw_ratio",
+    ruleset: str = RULESET_EQUAL_DB,
+    device: str = "cpu",
+) -> Dict[str, Any]:
+    """Allocate exact zero-copy SoA tensor dictionary expected by `civrl_gpu_ext`."""
+    import torch
+
+    B = int(num_envs)
+    W = int(map_w)
+    H = int(map_h)
+    N = W * H
+    U = int(max_units)
+    C = int(max_cities)
+    P = int(num_players)
+    fow_words = (N + 63) // 64
+    dev = torch.device(device)
+    rs_norm = str(ruleset).strip().lower()
+    wounded_damage_multiplier_for_ruleset(rs_norm)
+    ruleset_mode = 0 if rs_norm == RULESET_RETAIL_BNW else 1
+    cmode = 1 if str(combat_mode).strip().lower() == "exp25" else 0
+
+    return {
+        "map_w": W,
+        "map_h": H,
+        "wrap_x": 1 if wrap_x else 0,
+        "combat_mode": cmode,
+        "ruleset_mode": ruleset_mode,
+        # Map SoA [B, N]
+        "plot_terrain": torch.zeros((B, N), dtype=torch.int8, device=dev),
+        "plot_feature": torch.zeros((B, N), dtype=torch.int8, device=dev),
+        "plot_elevation": torch.zeros((B, N), dtype=torch.int8, device=dev),
+        "plot_river_mask": torch.zeros((B, N), dtype=torch.uint8, device=dev),
+        "plot_owner": torch.full((B, N), -1, dtype=torch.int8, device=dev),
+        "plot_improvement": torch.zeros((B, N), dtype=torch.int8, device=dev),
+        "plot_threat": torch.zeros((B, P, N), dtype=torch.int16, device=dev),
+        # Unit SoA [B, U]
+        "u_x": torch.zeros((B, U), dtype=torch.int16, device=dev),
+        "u_y": torch.zeros((B, U), dtype=torch.int16, device=dev),
+        "u_hp": torch.zeros((B, U), dtype=torch.int16, device=dev),
+        "u_max_hp": torch.full((B, U), MAX_UNIT_HP, dtype=torch.int16, device=dev),
+        "u_moves": torch.zeros((B, U), dtype=torch.int16, device=dev),
+        "u_max_moves": torch.zeros((B, U), dtype=torch.int16, device=dev),
+        "u_combat_str": torch.zeros((B, U), dtype=torch.int16, device=dev),
+        "u_ranged_str": torch.zeros((B, U), dtype=torch.int16, device=dev),
+        "u_range": torch.zeros((B, U), dtype=torch.int8, device=dev),
+        "u_owner": torch.zeros((B, U), dtype=torch.int8, device=dev),
+        "u_type": torch.zeros((B, U), dtype=torch.int8, device=dev),
+        "u_domain": torch.zeros((B, U), dtype=torch.int8, device=dev),
+        "u_fortify_turns": torch.zeros((B, U), dtype=torch.int8, device=dev),
+        "u_xp": torch.zeros((B, U), dtype=torch.int16, device=dev),
+        "u_alive": torch.zeros((B, U), dtype=torch.uint8, device=dev),
+        "u_acted": torch.zeros((B, U), dtype=torch.uint8, device=dev),
+        # City SoA [B, C]
+        "c_x": torch.zeros((B, C), dtype=torch.int16, device=dev),
+        "c_y": torch.zeros((B, C), dtype=torch.int16, device=dev),
+        "c_hp": torch.zeros((B, C), dtype=torch.int16, device=dev),
+        "c_max_hp": torch.full((B, C), MAX_CITY_HP, dtype=torch.int16, device=dev),
+        "c_pop": torch.zeros((B, C), dtype=torch.int16, device=dev),
+        "c_strength": torch.zeros((B, C), dtype=torch.int32, device=dev),
+        "c_food": torch.zeros((B, C), dtype=torch.int16, device=dev),
+        "c_food_stored": torch.zeros((B, C), dtype=torch.int16, device=dev),
+        "c_prod": torch.zeros((B, C), dtype=torch.int16, device=dev),
+        "c_sci": torch.zeros((B, C), dtype=torch.int16, device=dev),
+        "c_gold": torch.zeros((B, C), dtype=torch.int16, device=dev),
+        "c_owner": torch.zeros((B, C), dtype=torch.int8, device=dev),
+        "c_build_id": torch.zeros((B, C), dtype=torch.int8, device=dev),
+        "c_build_prog": torch.zeros((B, C), dtype=torch.int16, device=dev),
+        "c_buildings": torch.zeros((B, C), dtype=torch.int16, device=dev),
+        "c_dmg_last": torch.zeros((B, C), dtype=torch.int16, device=dev),
+        "c_is_cap": torch.zeros((B, C), dtype=torch.uint8, device=dev),
+        "c_alive": torch.zeros((B, C), dtype=torch.uint8, device=dev),
+        "c_acted": torch.zeros((B, C), dtype=torch.uint8, device=dev),
+        # Player SoA [B, P]
+        "p_gold": torch.zeros((B, P), dtype=torch.int32, device=dev),
+        "p_sci": torch.zeros((B, P), dtype=torch.int32, device=dev),
+        "p_culture": torch.zeros((B, P), dtype=torch.int32, device=dev),
+        "p_happiness": torch.full((B, P), BASE_HAPPINESS_PRINCE, dtype=torch.int16, device=dev),
+        "p_techs": torch.ones((B, P), dtype=torch.int16, device=dev),
+        "p_score": torch.zeros((B, P), dtype=torch.int32, device=dev),
+        "p_war_mask": torch.zeros((B, P), dtype=torch.uint8, device=dev),
+        "p_alive": torch.ones((B, P), dtype=torch.uint8, device=dev),
+        # FoW bitmasks [B, P, fow_words]
+        "fow_revealed": torch.zeros((B, P, fow_words), dtype=torch.int64, device=dev),
+        "fow_visible": torch.zeros((B, P, fow_words), dtype=torch.int64, device=dev),
+        # Env scalars [B]
+        "turn": torch.zeros((B,), dtype=torch.int32, device=dev),
+        "active_player": torch.zeros((B,), dtype=torch.int32, device=dev),
+        "active_unit": torch.full((B,), -1, dtype=torch.int32, device=dev),
+        "rng_state": torch.zeros((B,), dtype=torch.int64, device=dev),
+        "done": torch.zeros((B,), dtype=torch.uint8, device=dev),
+        "winner": torch.full((B,), -1, dtype=torch.int8, device=dev),
+        "reward": torch.zeros((B,), dtype=torch.float32, device=dev),
+        "unit_overflow_flag": torch.zeros((B,), dtype=torch.uint8, device=dev),
+        "city_overflow_flag": torch.zeros((B,), dtype=torch.uint8, device=dev),
+        # Incremental update dirty masks [B] (honored by incremental C++/CUDA kernels)
+        "dirty_fow_mask": torch.ones((B,), dtype=torch.uint8, device=dev),
+        "dirty_obs_mask": torch.ones((B,), dtype=torch.uint8, device=dev),
+    }
+
+
+def allocate_native_obs_dict(
+    *,
+    num_envs: int,
+    max_cands: int = 16,
+    device: str = "cpu",
+) -> Dict[str, Any]:
+    """Allocate exact zero-copy PureCivFormer observation dict expected by `civrl_gpu_ext`."""
+    import torch
+
+    B = int(num_envs)
+    K = int(max_cands)
+    dev = torch.device(device)
+    return {
+        "world_feat": torch.zeros((B, 64, 24), dtype=torch.float32, device=dev),
+        "world_type": torch.zeros((B, 64), dtype=torch.int64, device=dev),
+        "world_mask": torch.zeros((B, 64), dtype=torch.bool, device=dev),
+        "world_hex_qr": torch.full((B, 64, 2), -1, dtype=torch.int64, device=dev),
+        "world_rel": torch.full((B, 64, 64), 3, dtype=torch.int64, device=dev),
+        # Compact side/relation buffers (64B / 1KB per env) populated when supported by extension
+        "world_side": torch.full((B, 64), 3, dtype=torch.int8, device=dev),
+        "world_rel_packed": torch.full((B, 64, 16), 0xFF, dtype=torch.uint8, device=dev),
+        "act_feat": torch.zeros((B, 16), dtype=torch.float32, device=dev),
+        "act_qr": torch.full((B, 2), -1, dtype=torch.int64, device=dev),
+        "sub_id": torch.zeros((B,), dtype=torch.int64, device=dev),
+        "cand_feat": torch.zeros((B, K, 16), dtype=torch.float32, device=dev),
+        "cand_verb": torch.zeros((B, K), dtype=torch.int64, device=dev),
+        "cand_ptr": torch.full((B, K), -1, dtype=torch.int64, device=dev),
+        "cand_rel_qr": torch.full((B, K, 2), -999, dtype=torch.int64, device=dev),
+        "cand_mask": torch.zeros((B, K), dtype=torch.bool, device=dev),
+        "cand_kind": torch.zeros((B, K), dtype=torch.int64, device=dev),
+        "cand_target_tile": torch.full((B, K), -1, dtype=torch.int64, device=dev),
+        "cand_target_unit": torch.full((B, K), -1, dtype=torch.int64, device=dev),
+        "cand_target_city": torch.full((B, K), -1, dtype=torch.int64, device=dev),
+    }
+
+
+class NativeCppCivRLAdapter:
+    """`LockstepEnvAdapter` (`SimulationAdapter`) wrapping compiled `civrl_gpu_ext` (CPU or CUDA).
+
+    Enables `LockstepVerifier` and `HierarchicalStateHasher` to differentially compare:
+      1. `NativeCppCivRLAdapter` (CPU or CUDA) vs `ScalarBNWReferenceAdapter`
+      2. `NativeCppCivRLAdapter(incremental_mode=True)` vs `NativeCppCivRLAdapter(incremental_mode=False)`
+      3. `NativeCppCivRLAdapter` vs `GPUBatchedCivEnvAdapter`
+      4. Native `ext.pathfind_batch(...)` vs pure-Python `scalar_bnw_pathfind(...)`
+    """
+
+    def __init__(
+        self,
+        ext: Any,
+        state_dict: Dict[str, Any],
+        obs_dict: Dict[str, Any],
+        *,
+        env_idx: int = 0,
+        max_turns: int = 40,
+        incremental_mode: bool = True,
+        tile_yields_template: Optional[Dict[str, List[int]]] = None,
+    ) -> None:
+        if ext is None:
+            raise ImportError("NativeCppCivRLAdapter requires a loaded `civrl_gpu_ext` module")
+        self.ext = ext
+        self.state_dict = state_dict
+        self.obs_dict = obs_dict
+        self.env_idx = int(env_idx)
+        self.max_turns = int(max_turns)
+        self.incremental_mode = bool(incremental_mode)
+
+        self.B = int(state_dict["plot_terrain"].shape[0])
+        self.W = int(state_dict["map_w"])
+        self.H = int(state_dict["map_h"])
+        self.N = self.W * self.H
+        self.U = int(state_dict["u_x"].shape[1])
+        self.C = int(state_dict["c_x"].shape[1])
+        self.P = int(state_dict["p_gold"].shape[1])
+        self.K = int(obs_dict["cand_mask"].shape[1])
+        self.device = state_dict["plot_terrain"].device
+
+        if tile_yields_template is not None:
+            self._tile_yields = {k: list(v) for k, v in tile_yields_template.items()}
+        else:
+            self._tile_yields = {
+                "tile_food": [2] * self.N,
+                "tile_prod": [1] * self.N,
+                "tile_gold": [0] * self.N,
+            }
+
+        self._refresh_fow()
+        self._refresh_obs()
+
+    @classmethod
+    def from_scenario(
+        cls,
+        ext: Any,
+        *,
+        scenario_id: int = 0,
+        num_envs: int = 1,
+        env_idx: int = 0,
+        map_w: int = 12,
+        map_h: int = 12,
+        max_units: int = 16,
+        max_cities: int = 8,
+        num_players: int = 2,
+        max_cands: int = 16,
+        max_turns: int = 40,
+        wrap_x: bool = False,
+        combat_mode: str = "bnw_ratio",
+        ruleset: str = RULESET_EQUAL_DB,
+        seed: int = 42,
+        device: str = "cpu",
+        incremental_mode: bool = True,
+    ) -> "NativeCppCivRLAdapter":
+        state_dict = allocate_native_state_dict(
+            num_envs=num_envs,
+            map_w=map_w,
+            map_h=map_h,
+            max_units=max_units,
+            max_cities=max_cities,
+            num_players=num_players,
+            wrap_x=wrap_x,
+            combat_mode=combat_mode,
+            ruleset=ruleset,
+            device=device,
+        )
+        obs_dict = allocate_native_obs_dict(num_envs=num_envs, max_cands=max_cands, device=device)
+        ext.reset_or_clone_envs(state_dict, None, None, int(scenario_id), int(seed), True)
+        # Ensure active unit is selected for active player
+        adapter = cls(
+            ext,
+            state_dict,
+            obs_dict,
+            env_idx=env_idx,
+            max_turns=max_turns,
+            incremental_mode=incremental_mode,
+        )
+        adapter._select_next_active_unit_all()
+        adapter._refresh_obs()
+        return adapter
+
+    @classmethod
+    def from_canonical_state(
+        cls,
+        ext: Any,
+        state: CanonicalState,
+        *,
+        num_envs: int = 1,
+        env_idx: int = 0,
+        max_cands: int = 16,
+        max_turns: int = 40,
+        combat_mode: str = "bnw_ratio",
+        ruleset: str = RULESET_EQUAL_DB,
+        device: str = "cpu",
+        incremental_mode: bool = True,
+    ) -> "NativeCppCivRLAdapter":
+        import torch
+
+        W = int(state.tiles["map_w"])
+        H = int(state.tiles["map_h"])
+        U = len(state.units)
+        C = len(state.cities)
+        P = len(state.econ["p_gold"])
+        sd = allocate_native_state_dict(
+            num_envs=num_envs,
+            map_w=W,
+            map_h=H,
+            max_units=U,
+            max_cities=C,
+            num_players=P,
+            wrap_x=bool(state.tiles["wrap_x"]),
+            combat_mode=combat_mode,
+            ruleset=ruleset,
+            device=device,
+        )
+        od = allocate_native_obs_dict(num_envs=num_envs, max_cands=max_cands, device=device)
+        dev = torch.device(device)
+        i = int(env_idx)
+
+        sd["plot_terrain"][i] = torch.tensor(state.tiles["terrain"], dtype=torch.int8, device=dev)
+        sd["plot_feature"][i] = torch.tensor(state.tiles["feature"], dtype=torch.int8, device=dev)
+        sd["plot_elevation"][i] = torch.tensor(state.tiles["elevation"], dtype=torch.int8, device=dev)
+        sd["plot_river_mask"][i] = torch.tensor(state.tiles["river_mask"], dtype=torch.uint8, device=dev)
+        sd["plot_owner"][i] = torch.tensor(state.tiles["tile_owner"], dtype=torch.int8, device=dev)
+
+        for u in state.units:
+            uid = int(u["id"])
+            sd["u_x"][i, uid] = int(u["x"])
+            sd["u_y"][i, uid] = int(u["y"])
+            sd["u_hp"][i, uid] = int(u["hp"])
+            sd["u_max_hp"][i, uid] = MAX_UNIT_HP
+            sd["u_moves"][i, uid] = int(u["moves"])
+            sd["u_max_moves"][i, uid] = int(u["max_moves"])
+            sd["u_combat_str"][i, uid] = int(u["str"])
+            sd["u_ranged_str"][i, uid] = int(u["ranged_str"])
+            sd["u_range"][i, uid] = int(u["range"])
+            sd["u_owner"][i, uid] = int(u["owner"])
+            sd["u_type"][i, uid] = int(u["type"])
+            sd["u_domain"][i, uid] = int(u["domain"])
+            sd["u_fortify_turns"][i, uid] = int(u["fortified"])
+            sd["u_xp"][i, uid] = int(u["xp"])
+            sd["u_alive"][i, uid] = 1 if u["alive"] else 0
+            sd["u_acted"][i, uid] = 1 if u["acted"] else 0
+
+        for c in state.cities:
+            cid = int(c["id"])
+            sd["c_x"][i, cid] = int(c["x"])
+            sd["c_y"][i, cid] = int(c["y"])
+            sd["c_hp"][i, cid] = int(c["hp"])
+            has_walls = (int(c["buildings_mask"]) & BLDG_BIT_WALLS) != 0
+            sd["c_max_hp"][i, cid] = MAX_CITY_HP + (CITY_WALLS_HP_BONUS if has_walls else 0)
+            sd["c_pop"][i, cid] = int(c["pop"])
+            sd["c_strength"][i, cid] = int(c["str"])
+            sd["c_food"][i, cid] = int(c["food"])
+            sd["c_food_stored"][i, cid] = int(c["food_stored"])
+            sd["c_prod"][i, cid] = int(c["prod"])
+            sd["c_sci"][i, cid] = int(c["sci"])
+            sd["c_gold"][i, cid] = int(c["gold"])
+            sd["c_owner"][i, cid] = int(c["owner"])
+            sd["c_build_id"][i, cid] = int(c["build_item"])
+            sd["c_build_prog"][i, cid] = int(c["build_progress"])
+            sd["c_buildings"][i, cid] = int(c["buildings_mask"])
+            sd["c_dmg_last"][i, cid] = int(c["dmg_last"])
+            sd["c_is_cap"][i, cid] = 1 if c["is_cap"] else 0
+            sd["c_alive"][i, cid] = 1 if c["alive"] else 0
+            sd["c_acted"][i, cid] = 0
+
+        for p in range(P):
+            sd["p_gold"][i, p] = int(state.econ["p_gold"][p])
+            sd["p_sci"][i, p] = int(state.econ["p_sci"][p])
+            sd["p_culture"][i, p] = int(state.econ["p_culture"][p])
+            sd["p_happiness"][i, p] = int(state.econ["p_happiness"][p])
+            sd["p_techs"][i, p] = int(state.econ["p_techs"][p])
+            sd["p_score"][i, p] = int(state.econ["p_score"][p])
+            sd["p_alive"][i, p] = 1 if state.econ["p_alive"][p] else 0
+            wmask = 0
+            for q in range(P):
+                if state.diplo["war_matrix"][p][q]:
+                    wmask |= 1 << q
+            sd["p_war_mask"][i, p] = wmask
+
+            for w_idx, word_u64 in enumerate(state.fow["vis_bits"][p]):
+                sd["fow_visible"][i, p, w_idx] = u64_to_signed_i64(word_u64)
+            for w_idx, word_u64 in enumerate(state.fow["rev_bits"][p]):
+                sd["fow_revealed"][i, p, w_idx] = u64_to_signed_i64(word_u64)
+
+        sd["turn"][i] = int(state.econ["turn"])
+        sd["active_player"][i] = int(state.econ["active_player"])
+        sd["active_unit"][i] = int(state.econ["active_unit_idx"])
+        sd["done"][i] = 1 if state.econ["done"] else 0
+        sd["winner"][i] = int(state.econ["winner"])
+        sd["rng_state"][i] = u64_to_signed_i64(int(state.rng["rng_state_u64"]))
+        sd["unit_overflow_flag"][i] = 1 if state.overflow.get("unit_overflow", False) else 0
+        sd["city_overflow_flag"][i] = 1 if state.overflow.get("city_overflow", False) else 0
+
+        return cls(
+            ext,
+            sd,
+            od,
+            env_idx=i,
+            max_turns=max_turns,
+            incremental_mode=incremental_mode,
+            tile_yields_template={
+                "tile_food": list(state.tiles["tile_food"]),
+                "tile_prod": list(state.tiles["tile_prod"]),
+                "tile_gold": list(state.tiles["tile_gold"]),
+            },
+        )
+
+    def _refresh_fow(self) -> None:
+        if not self.incremental_mode and "dirty_fow_mask" in self.state_dict:
+            self.state_dict["dirty_fow_mask"].fill_(1)
+        self.ext.update_fow_and_threats(self.state_dict)
+
+    def _refresh_obs(self) -> None:
+        if not self.incremental_mode and "dirty_obs_mask" in self.state_dict:
+            self.state_dict["dirty_obs_mask"].fill_(1)
+        self.ext.extract_observations(self.state_dict, self.obs_dict)
+
+    def _select_next_active_unit_all(self) -> None:
+        sd = self.state_dict
+        for b in range(self.B):
+            if int(sd["done"][b].item()) != 0:
+                sd["active_unit"][b] = -1
+                continue
+            ap = int(sd["active_player"][b].item())
+            chosen = -1
+            for u in range(self.U):
+                if (
+                    int(sd["u_alive"][b, u].item()) != 0
+                    and int(sd["u_owner"][b, u].item()) == ap
+                    and int(sd["u_moves"][b, u].item()) > 0
+                    and int(sd["u_acted"][b, u].item()) == 0
+                ):
+                    chosen = u
+                    break
+            sd["active_unit"][b] = chosen
+
+    def get_canonical_state(self) -> CanonicalState:
+        sd = self.state_dict
+        i = self.env_idx
+        units: List[Dict[str, Any]] = []
+        for u in range(self.U):
+            units.append({
+                "id": u,
+                "x": int(sd["u_x"][i, u].item()),
+                "y": int(sd["u_y"][i, u].item()),
+                "hp": int(sd["u_hp"][i, u].item()),
+                "moves": int(sd["u_moves"][i, u].item()),
+                "max_moves": int(sd["u_max_moves"][i, u].item()),
+                "str": int(sd["u_combat_str"][i, u].item()),
+                "ranged_str": int(sd["u_ranged_str"][i, u].item()),
+                "range": int(sd["u_range"][i, u].item()),
+                "domain": int(sd["u_domain"][i, u].item()),
+                "owner": int(sd["u_owner"][i, u].item()),
+                "type": int(sd["u_type"][i, u].item()),
+                "fortified": int(sd["u_fortify_turns"][i, u].item()),
+                "xp": int(sd["u_xp"][i, u].item()),
+                "alive": bool(int(sd["u_alive"][i, u].item()) != 0),
+                "acted": bool(int(sd["u_acted"][i, u].item()) != 0),
+            })
+        cities: List[Dict[str, Any]] = []
+        for c in range(self.C):
+            cities.append({
+                "id": c,
+                "x": int(sd["c_x"][i, c].item()),
+                "y": int(sd["c_y"][i, c].item()),
+                "hp": int(sd["c_hp"][i, c].item()),
+                "pop": int(sd["c_pop"][i, c].item()),
+                "str": int(sd["c_strength"][i, c].item()),
+                "food": int(sd["c_food"][i, c].item()),
+                "food_stored": int(sd["c_food_stored"][i, c].item()),
+                "prod": int(sd["c_prod"][i, c].item()),
+                "sci": int(sd["c_sci"][i, c].item()),
+                "gold": int(sd["c_gold"][i, c].item()),
+                "owner": int(sd["c_owner"][i, c].item()),
+                "is_cap": bool(int(sd["c_is_cap"][i, c].item()) != 0),
+                "alive": bool(int(sd["c_alive"][i, c].item()) != 0),
+                "build_item": int(sd["c_build_id"][i, c].item()),
+                "build_progress": int(sd["c_build_prog"][i, c].item()),
+                "buildings_mask": int(sd["c_buildings"][i, c].item()) & 0xFFFF,
+                "dmg_last": int(sd["c_dmg_last"][i, c].item()),
+            })
+        tiles = {
+            "map_w": self.W,
+            "map_h": self.H,
+            "wrap_x": bool(sd["wrap_x"]),
+            "terrain": [int(v) for v in sd["plot_terrain"][i].detach().cpu().tolist()],
+            "feature": [int(v) for v in sd["plot_feature"][i].detach().cpu().tolist()],
+            "elevation": [int(v) for v in sd["plot_elevation"][i].detach().cpu().tolist()],
+            "river_mask": [int(v) for v in sd["plot_river_mask"][i].detach().cpu().tolist()],
+            "tile_owner": [int(v) for v in sd["plot_owner"][i].detach().cpu().tolist()],
+            "tile_food": list(self._tile_yields["tile_food"]),
+            "tile_prod": list(self._tile_yields["tile_prod"]),
+            "tile_gold": list(self._tile_yields["tile_gold"]),
+        }
+        vis_bits = [
+            [signed_i64_to_u64(w) for w in row]
+            for row in sd["fow_visible"][i].detach().cpu().tolist()
+        ]
+        rev_bits = [
+            [signed_i64_to_u64(w) for w in row]
+            for row in sd["fow_revealed"][i].detach().cpu().tolist()
+        ]
+        fow = {"vis_bits": vis_bits, "rev_bits": rev_bits}
+        econ = {
+            "turn": int(sd["turn"][i].item()),
+            "active_player": int(sd["active_player"][i].item()),
+            "active_unit_idx": int(sd["active_unit"][i].item()),
+            "done": bool(int(sd["done"][i].item()) != 0),
+            "winner": int(sd["winner"][i].item()),
+            "p_gold": [int(v) for v in sd["p_gold"][i].detach().cpu().tolist()],
+            "p_sci": [int(v) for v in sd["p_sci"][i].detach().cpu().tolist()],
+            "p_culture": [int(v) for v in sd["p_culture"][i].detach().cpu().tolist()],
+            "p_happiness": [int(v) for v in sd["p_happiness"][i].detach().cpu().tolist()],
+            "p_techs": [int(v) for v in sd["p_techs"][i].detach().cpu().tolist()],
+            "p_score": [int(v) for v in sd["p_score"][i].detach().cpu().tolist()],
+            "p_alive": [bool(int(v) != 0) for v in sd["p_alive"][i].detach().cpu().tolist()],
+        }
+        war_masks = [int(v) for v in sd["p_war_mask"][i].detach().cpu().tolist()]
+        diplo = {
+            "war_matrix": [[bool((war_masks[p] >> q) & 1) for q in range(self.P)] for p in range(self.P)],
+            "peace_turns": [[0 for _ in range(self.P)] for _ in range(self.P)],
+        }
+        rng = {"rng_state_u64": signed_i64_to_u64(int(sd["rng_state"][i].item()))}
+        overflow = {
+            "unit_overflow": bool(int(sd["unit_overflow_flag"][i].item()) != 0),
+            "city_overflow": bool(int(sd["city_overflow_flag"][i].item()) != 0),
+            "dropped_units": 0,
+            "dropped_cities": 0,
+        }
+        return CanonicalState(
+            units=units,
+            cities=cities,
+            tiles=tiles,
+            fow=fow,
+            econ=econ,
+            diplo=diplo,
+            rng=rng,
+            overflow=overflow,
+        )
+
+    def get_legal_mask(self) -> List[bool]:
+        self._refresh_obs()
+        return [bool(v) for v in self.obs_dict["cand_mask"][self.env_idx].detach().cpu().tolist()]
+
+    def get_observation_dict(self) -> Dict[str, Any]:
+        self._refresh_obs()
+        i = self.env_idx
+        return {k: v[i].detach().cpu().clone() for k, v in self.obs_dict.items()}
+
+    def step_action(self, action_idx: int) -> Tuple[float, bool, int]:
+        import torch
+
+        sd = self.state_dict
+        i = self.env_idx
+        self._refresh_obs()
+        sd["reward"].zero_()
+
+        actions = torch.full((self.B,), self.K - 1, dtype=torch.int64, device=self.device)
+        actions[i] = int(action_idx)
+        self.ext.step_unit_actions_from_cands(sd, self.obs_dict, actions)
+
+        # Advance active unit; if no ready unit remains for active_player, run city economy & flip turn
+        self._select_next_active_unit_all()
+        if int(sd["active_unit"][i].item()) < 0 and int(sd["done"][i].item()) == 0:
+            cur_p = int(sd["active_player"][i].item())
+            self.ext.step_city_economy(sd, None, False)
+            next_p = (cur_p + 1) % self.P
+            sd["active_player"][i] = next_p
+            if next_p == 0:
+                sd["turn"][i] = int(sd["turn"][i].item()) + 1
+            for u in range(self.U):
+                if int(sd["u_alive"][i, u].item()) != 0 and int(sd["u_owner"][i, u].item()) == next_p:
+                    sd["u_moves"][i, u] = sd["u_max_moves"][i, u]
+                    sd["u_acted"][i, u] = 0
+            self._select_next_active_unit_all()
+
+        self._refresh_fow()
+        self._refresh_obs()
+        return (
+            float(sd["reward"][i].item()),
+            bool(int(sd["done"][i].item()) != 0),
+            int(sd["winner"][i].item()),
+        )
+
+    def pathfind_batch(self, *args: Any, **kwargs: Any) -> Any:
+        """Forward to Agent A's native `civrl_gpu_ext.pathfind_batch` when compiled."""
+        if not hasattr(self.ext, "pathfind_batch"):
+            raise NotImplementedError("Loaded civrl_gpu_ext does not expose `pathfind_batch`")
+        return self.ext.pathfind_batch(self.state_dict, *args, **kwargs)
+
+    def clone_state(self) -> Any:
+        import torch
+
+        sd_copy = {
+            k: (v.clone() if isinstance(v, torch.Tensor) else copy.deepcopy(v))
+            for k, v in self.state_dict.items()
+        }
+        od_copy = {
+            k: (v.clone() if isinstance(v, torch.Tensor) else copy.deepcopy(v))
+            for k, v in self.obs_dict.items()
+        }
+        return (sd_copy, od_copy)
+
+    def restore_state(self, token: Any) -> None:
+        import torch
+
+        sd_copy, od_copy = token
+        for k, v in sd_copy.items():
+            if isinstance(v, torch.Tensor):
+                self.state_dict[k].copy_(v)
+            else:
+                self.state_dict[k] = copy.deepcopy(v)
+        for k, v in od_copy.items():
+            if isinstance(v, torch.Tensor):
+                self.obs_dict[k].copy_(v)
+            else:
+                self.obs_dict[k] = copy.deepcopy(v)

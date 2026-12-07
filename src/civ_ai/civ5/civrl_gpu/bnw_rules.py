@@ -59,9 +59,27 @@ class BNWConstants:
     MAX_CITY_HP: int = 200
 
     # Combat modifiers (percent)
+    RULESET_RETAIL_BNW: str = "retail_bnw"
+    RULESET_EQUAL_DB: str = "equal_db"
     WOUNDED_DAMAGE_MULTIPLIER_RETAIL: int = 33   # Retail BNW Civ5DebugDatabase.db (1.0.3.279)
     WOUNDED_DAMAGE_MULTIPLIER_EQUAL_DB: int = 34 # Headless reference equal.db
-    WOUNDED_DAMAGE_MULTIPLIER: int = 34          # Default: equal.db reference parity (override with 33 for Retail BNW)
+    WOUNDED_DAMAGE_MULTIPLIER: int = 34          # Default: equal.db reference parity (override with ruleset="retail_bnw" for 33)
+
+    @classmethod
+    def wounded_damage_multiplier(cls, ruleset: str = "equal_db") -> int:
+        """Return exact BNW wounded combat modifier multiplier for `ruleset`.
+
+        - `"retail_bnw"`: 33 (stock Firaxis Retail BNW 1.0.3.279 Civ5DebugDatabase.db)
+        - `"equal_db"`:   34 (frozen headless C++ reference equal.db)
+        """
+        rs = str(ruleset).strip().lower()
+        if rs == cls.RULESET_RETAIL_BNW:
+            return cls.WOUNDED_DAMAGE_MULTIPLIER_RETAIL
+        if rs == cls.RULESET_EQUAL_DB:
+            return cls.WOUNDED_DAMAGE_MULTIPLIER_EQUAL_DB
+        raise ValueError(
+            f"Unknown ruleset: {ruleset!r} (expected {cls.RULESET_RETAIL_BNW!r} or {cls.RULESET_EQUAL_DB!r})"
+        )
     HILLS_EXTRA_DEFENSE: int = 25              # +25% defense on hills
     FOREST_DEFENSE: int = 25                   # +25% defense in forest
     JUNGLE_DEFENSE: int = 25                   # +25% defense in jungle
@@ -531,11 +549,13 @@ def compute_effective_strength(
     fortify_turns: Optional[torch.Tensor] = None,
     flanking_friends: Optional[torch.Tensor] = None,
     extra_mod_pct: Optional[torch.Tensor] = None,
+    ruleset: str = "equal_db",
 ) -> torch.Tensor:
     """Compute exact BNW effective combat strength in hundredths (`str100`, int32/int64).
 
     Matches `CvUnit::GetMaxAttackStrength` / `GetMaxDefenseStrength` / `GetDamageCombatModifier`:
-      - Wounded penalty: `-(damage * 34) // 100` (integer truncation toward zero)
+      - Wounded penalty: `-(damage * mult) // 100` (integer truncation toward zero),
+        where `mult = 33` for `ruleset="retail_bnw"` and `34` for `ruleset="equal_db"`
       - Defender hill: `+25%`
       - Defender feature: Forest/Jungle `+25%`, Marsh `-15%`, Flood Plains `-10%`
       - Attacker river crossing: `-20%`
@@ -545,8 +565,9 @@ def compute_effective_strength(
     """
     base100 = (base_str.to(dtype=torch.int64) * 100).clamp(min=100)
     damage = (int(max_hp) - hp.to(dtype=torch.int64)).clamp(min=0, max=int(max_hp))
-    # Exact CvUnit.cpp:16252 integer truncation: -((damage * 34) / 100)
-    wounded_mod = -torch.div(damage * BNWConstants.WOUNDED_DAMAGE_MULTIPLIER, 100, rounding_mode="trunc")
+    wounded_mult = BNWConstants.wounded_damage_multiplier(ruleset)
+    # Exact CvUnit.cpp:16252 integer truncation: -((damage * wounded_mult) / 100)
+    wounded_mod = -torch.div(damage * wounded_mult, 100, rounding_mode="trunc")
 
     mod = wounded_mod
     if is_defender:
@@ -576,6 +597,10 @@ def compute_effective_strength(
     eff_pct = (100 + mod).clamp(min=1)
     str100 = torch.div(base100 * eff_pct, 100, rounding_mode="trunc").clamp(min=1)
     return str100
+
+
+# Canonical alias matching C++ `civrl::bnw_effective_strength100`
+bnw_effective_strength100 = compute_effective_strength
 
 
 def compute_city_strength100(
@@ -761,6 +786,57 @@ def tile_move_cost(
 
 def _log1p_norm(x: torch.Tensor, denom: float) -> torch.Tensor:
     return torch.log1p(x.clamp(min=0.0)) / float(denom)
+
+
+def world_side_to_rel(
+    world_side: torch.Tensor,
+    world_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Expand compact `world_side [..., 64]` (64B/env int8) + `world_mask [..., 64]` (bool)
+    into the exact dense pairwise relation matrix `world_rel [..., 64, 64]` (`int64`, 32KB/env).
+
+    Bit-exact match to `WorldTokenSnapshot64::PopulatePairwiseRelations` and
+    `cpp/civrl_gpu/civrl_gpu_state.h`:
+      - Side classes: 0=OWN, 1=WAR_ENEMY, 2=PEACE_CIV, 3=NEUTRAL_SITE.
+      - Any masked slot OR side==3 yields `REL_NEUTRAL_SITE (3)`.
+      - `(0, 0)` -> `REL_OWN_OWN (0)`
+      - `(0, 1)` or `(1, 0)` -> `REL_OWN_WAR_ENEMY (1)`
+      - Any other valid pair (e.g. `(1, 1)`, `(0, 2)`, `(2, 0)`, `(1, 2)`, `(2, 1)`, `(2, 2)`)
+        -> `REL_OWN_PEACE_CIV (2)`.
+    """
+    side_l = world_side.to(dtype=torch.long)
+    valid = world_mask.to(dtype=torch.bool) & (side_l != REL_NEUTRAL_SITE)
+    both_valid = valid.unsqueeze(-1) & valid.unsqueeze(-2)
+    si = side_l.unsqueeze(-1)
+    sj = side_l.unsqueeze(-2)
+
+    is_own_own = both_valid & (si == 0) & (sj == 0)
+    is_war = both_valid & (((si == 0) & (sj == 1)) | ((si == 1) & (sj == 0)))
+    is_peace = both_valid & (~is_own_own) & (~is_war)
+
+    rel = torch.full(both_valid.shape, REL_NEUTRAL_SITE, dtype=torch.long, device=world_side.device)
+    rel = torch.where(is_own_own, torch.full_like(rel, REL_OWN_OWN), rel)
+    rel = torch.where(is_war, torch.full_like(rel, REL_OWN_WAR_ENEMY), rel)
+    rel = torch.where(is_peace, torch.full_like(rel, REL_OWN_PEACE_CIV), rel)
+    return rel
+
+
+def pack_world_rel_2bit(world_rel: torch.Tensor) -> torch.Tensor:
+    """Pack dense `world_rel [..., 64, 64]` (values 0..3) into 2-bit `uint8 [..., 64, 16]` (1KB/env)."""
+    r = (world_rel.to(dtype=torch.uint8) & 0x03).view(*world_rel.shape[:-1], 16, 4)
+    return r[..., 0] | (r[..., 1] << 2) | (r[..., 2] << 4) | (r[..., 3] << 6)
+
+
+def unpack_world_rel_2bit(world_rel_packed: torch.Tensor) -> torch.Tensor:
+    """Unpack 2-bit `uint8 [..., 64, 16]` (or `[..., 1024]`) into dense `world_rel [..., 64, 64]` (`int64`)."""
+    p = world_rel_packed.to(dtype=torch.uint8)
+    if p.ndim >= 1 and p.shape[-1] == 1024:
+        p = p.view(*p.shape[:-1], 64, 16)
+    b0 = p & 0x03
+    b1 = (p >> 2) & 0x03
+    b2 = (p >> 4) & 0x03
+    b3 = (p >> 6) & 0x03
+    return torch.stack((b0, b1, b2, b3), dim=-1).reshape(*p.shape[:-2], 64, 64).to(dtype=torch.long)
 
 
 def build_world_tokens_64(
@@ -1068,29 +1144,17 @@ def build_world_tokens_64(
     eu_f[:, :, 12] = u_owner.gather(1, eu_idx).to(torch.float32) / 24.0
     eu_f[:, :, :] = eu_f * eu_valid.unsqueeze(-1).to(torch.float32)
 
-    # --- Pairwise World Relation Matrix [B, 64, 64] ---
+    # --- Compact `world_side [B, 64]` (64B) & Pairwise World Relation Matrix [B, 64, 64] ---
     # Exact match to WorldTokenSnapshot64::PopulatePairwiseRelations
-    si = slot_side.unsqueeze(2)  # [B, 64, 1]
-    sj = slot_side.unsqueeze(1)  # [B, 1, 64]
-    both_valid = world_mask.unsqueeze(2) & world_mask.unsqueeze(1) & (si != 3) & (sj != 3)
-    world_rel = torch.full((B, L_WORLD, L_WORLD), REL_NEUTRAL_SITE, dtype=torch.long, device=dev)
-    world_rel = torch.where(both_valid & (si == 0) & (sj == 0), torch.full_like(world_rel, REL_OWN_OWN), world_rel)
-    world_rel = torch.where(
-        both_valid & (((si == 0) & (sj == 1)) | ((si == 1) & (sj == 0))),
-        torch.full_like(world_rel, REL_OWN_WAR_ENEMY),
-        world_rel,
-    )
-    world_rel = torch.where(
-        both_valid & (si == 1) & (sj == 1),
-        torch.full_like(world_rel, REL_OWN_PEACE_CIV),
-        world_rel,
-    )
+    world_side = slot_side.to(dtype=torch.int8)
+    world_rel = world_side_to_rel(world_side, world_mask)
 
     return {
         "world_feat": world_feat,
         "world_type": world_type,
         "world_mask": world_mask,
         "world_hex_qr": world_hex_qr,
+        "world_side": world_side,
         "world_rel": world_rel,
         "own_unit_slot_entity": ou_idx,
         "enemy_unit_slot_entity": eu_idx,
@@ -1130,6 +1194,7 @@ def build_action_candidates(
     world_obs: Dict[str, torch.Tensor],
     max_cands: int = 16,
     combat_mode: str = "bnw_ratio",
+    ruleset: str = "equal_db",
 ) -> Dict[str, torch.Tensor]:
     """Build exact `PureCivFormer.score_actions(...)` candidate tensors directly on GPU!
 
@@ -1259,6 +1324,7 @@ def build_action_candidates(
         a_hp.unsqueeze(1).expand(B, 6),
         is_defender=False,
         across_river=across_river_nbr,
+        ruleset=ruleset,
     )
     def_u_str = u_str.gather(1, en_u_nbr_idx)
     def_u_hp = u_hp.gather(1, en_u_nbr_idx)
@@ -1270,6 +1336,7 @@ def build_action_candidates(
         on_hill=(elevation.gather(1, nbr_safe) == ELEV_HILL),
         feature=feature.gather(1, nbr_safe),
         fortify_turns=def_u_fort,
+        ruleset=ruleset,
     )
     est_dmg_u, est_self_u = compute_combat_damage(
         atk_s100, def_u_s100, a_hp.unsqueeze(1).expand(B, 6), def_u_hp, mode=combat_mode
@@ -1351,8 +1418,12 @@ def build_action_candidates(
             on_hill=(elevation.gather(1, ru_tile) == ELEV_HILL),
             feature=feature.gather(1, ru_tile),
             fortify_turns=u_fortified.gather(1, ru_idx),
+            ruleset=ruleset,
         )
-        atk_rs100 = compute_effective_strength(a_rstr.unsqueeze(1).expand(B, k_ru), a_hp.unsqueeze(1).expand(B, k_ru), is_defender=False)
+        atk_rs100 = compute_effective_strength(
+            a_rstr.unsqueeze(1).expand(B, k_ru), a_hp.unsqueeze(1).expand(B, k_ru),
+            is_defender=False, ruleset=ruleset,
+        )
         est_rdmg_u = compute_ranged_damage(atk_rs100, ru_s100, mode=combat_mode).to(torch.float32)
 
         s_ru = slice(6, 6 + k_ru)
@@ -1382,7 +1453,10 @@ def build_action_candidates(
             rc_tile = c_tile_all.gather(1, rc_idx)
             rc_qr = hex_tables.tile_qr[rc_tile]
             rc_s100 = c_str.gather(1, rc_idx).clamp(min=100)
-            atk_rs100_c = compute_effective_strength(a_rstr.unsqueeze(1).expand(B, k_rc), a_hp.unsqueeze(1).expand(B, k_rc), is_defender=False)
+            atk_rs100_c = compute_effective_strength(
+                a_rstr.unsqueeze(1).expand(B, k_rc), a_hp.unsqueeze(1).expand(B, k_rc),
+                is_defender=False, ruleset=ruleset,
+            )
             est_rdmg_c = compute_ranged_damage(atk_rs100_c, rc_s100, mode=combat_mode).to(torch.float32)
 
             s_rc = slice(6 + k_ru, 6 + k_ru + k_rc)

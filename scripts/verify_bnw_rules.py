@@ -333,12 +333,122 @@ def audit_bnw_database(db_path: Path, cpp_dir: Optional[Path] = None) -> List[Ru
             status="PASS" if not gpu_mismatches else "FAIL",
             detail="; ".join(gpu_mismatches[:5]),
         ))
+
+        # 11. Dual-Ruleset Retail BNW (33) vs equal.db (34) Combat Enforcement Check
+        import torch
+        from civ_ai.civ5.civrl_gpu.bnw_rules import bnw_effective_strength100
+
+        m_retail = BNWConstants.wounded_damage_multiplier("retail_bnw")
+        m_equal = BNWConstants.wounded_damage_multiplier("equal_db")
+        s_retail = int(bnw_effective_strength100(torch.tensor([10]), torch.tensor([50]), ruleset="retail_bnw").item())
+        s_equal = int(bnw_effective_strength100(torch.tensor([10]), torch.tensor([50]), ruleset="equal_db").item())
+        ruleset_ok = (m_retail == 33 and m_equal == 34 and s_retail == 840 and s_equal == 830)
+        checks.append(RuleCheck(
+            category="RetailBNWMode",
+            name="WoundedMultiplierEnforcement",
+            expected="(33, 34, str50=840/830)",
+            actual=f"({m_retail}, {m_equal}, str50={s_retail}/{s_equal})",
+            status="PASS" if ruleset_ok else "FAIL",
+            detail="Verifies ruleset='retail_bnw' enforces 33 (-16% at 50dmg) vs 'equal_db' 34 (-17% at 50dmg)",
+        ))
     except Exception as exc:
         checks.append(RuleCheck(
             category="GPUCoreParity",
             name="bnw_rules.py import",
             expected="clean import",
             actual=str(exc),
+            status="FAIL",
+        ))
+
+    # 12. Validate all 48 tracked Retail BNW vs equal.db diffs in bnw_tables.json vs bnw_compatibility_matrix.json
+    tables_path = REPO_ROOT / "src/civ_ai/civ5/civrl_gpu/bnw_tables.json"
+    matrix_path = REPO_ROOT / "docs/bnw_compatibility_matrix.json"
+    if tables_path.exists() and matrix_path.exists():
+        try:
+            tables_data = json.loads(tables_path.read_text(encoding="utf-8"))
+            matrix_data = json.loads(matrix_path.read_text(encoding="utf-8"))
+            rd = tables_data.get("asset_manifest", {}).get("retail_vs_headless_diff", {})
+            expected_diffs: Dict[str, Tuple[Any, Any]] = {}
+            for tbl, items in rd.get("details", {}).items():
+                for it in items:
+                    if tbl == "defines":
+                        did = f"defines.{it['name']}"
+                    else:
+                        did = f"{tbl}.{it['type']}.{it['field']}"
+                    expected_diffs[did] = (it["retail"], it["headless"])
+
+            mat_diffs_sec = matrix_data.get("retail_vs_equal_db_diffs", {})
+            mat_entries = mat_diffs_sec.get("entries", [])
+            classified: Dict[str, Dict[str, Any]] = {}
+            schema_errors: List[str] = []
+            for entry in mat_entries:
+                eid = str(entry.get("id", ""))
+                if not eid or eid in classified:
+                    schema_errors.append(f"duplicate_or_empty_id:{eid}")
+                    continue
+                for req_k in ("retail_bnw_value", "equal_db_value", "vanilla_mode_enforced", "impact_category"):
+                    if req_k not in entry:
+                        schema_errors.append(f"{eid}:missing_{req_k}")
+                if not isinstance(entry.get("vanilla_mode_enforced"), bool):
+                    schema_errors.append(f"{eid}:vanilla_mode_enforced_not_bool")
+                if not str(entry.get("impact_category", "")).strip():
+                    schema_errors.append(f"{eid}:empty_impact_category")
+                classified[eid] = entry
+
+            missing_ids = sorted(set(expected_diffs.keys()) - set(classified.keys()))
+            extra_ids = sorted(set(classified.keys()) - set(expected_diffs.keys()))
+            value_mismatches: List[str] = []
+            for eid, (exp_ret, exp_eq) in expected_diffs.items():
+                if eid in classified:
+                    ent = classified[eid]
+                    if ent.get("retail_bnw_value") != exp_ret or ent.get("equal_db_value") != exp_eq:
+                        value_mismatches.append(
+                            f"{eid}: matrix=({ent.get('retail_bnw_value')},{ent.get('equal_db_value')}) "
+                            f"tables=({exp_ret},{exp_eq})"
+                        )
+
+            w_ent = classified.get("defines.WOUNDED_DAMAGE_MULTIPLIER", {})
+            w_enforced = (
+                w_ent.get("vanilla_mode_enforced") is True
+                and w_ent.get("retail_bnw_value") == 33
+                and w_ent.get("equal_db_value") == 34
+                and w_ent.get("impact_category") == "combat_math"
+            )
+            all_ok = (
+                len(expected_diffs) == int(rd.get("total_divergences", -1))
+                and len(missing_ids) == 0
+                and len(extra_ids) == 0
+                and len(schema_errors) == 0
+                and len(value_mismatches) == 0
+                and w_enforced
+            )
+            checks.append(RuleCheck(
+                category="RetailDiffAudit",
+                name="48TrackedRetailVsEqualDBDiffs",
+                expected=f"{len(expected_diffs)}/48 classified, 0 missing, 0 mismatches",
+                actual=(
+                    f"{len(classified)}/{len(expected_diffs)} classified "
+                    f"(missing={len(missing_ids)}, extra={len(extra_ids)}, "
+                    f"schema_err={len(schema_errors)}, val_err={len(value_mismatches)}, "
+                    f"wounded_enforced={w_enforced})"
+                ),
+                status="PASS" if all_ok else "FAIL",
+                detail="; ".join((missing_ids + extra_ids + schema_errors + value_mismatches)[:5]),
+            ))
+        except Exception as exc:
+            checks.append(RuleCheck(
+                category="RetailDiffAudit",
+                name="48TrackedRetailVsEqualDBDiffs",
+                expected="clean JSON validation",
+                actual=str(exc),
+                status="FAIL",
+            ))
+    else:
+        checks.append(RuleCheck(
+            category="RetailDiffAudit",
+            name="48TrackedRetailVsEqualDBDiffs",
+            expected="bnw_tables.json & bnw_compatibility_matrix.json present",
+            actual=f"tables={tables_path.exists()}, matrix={matrix_path.exists()}",
             status="FAIL",
         ))
 

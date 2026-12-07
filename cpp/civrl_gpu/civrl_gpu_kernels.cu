@@ -185,12 +185,16 @@ __global__ void k_step_city_economy(
     bnw_step_city_economy_env(v, b, p);
     if (advance_turn_on_player0 && p == 0 && !v.done[b]) {
         v.turn[b] += 1;
+        v.mark_dirty_obs(b);
     }
 }
 
 // ============================================================================
 // Kernel 5: Zero-Copy PureCivFormer Deep-128 World64 + Candidate Extractor
 //           (Block-Per-Env 64-Thread Coalesced HBM2e Kernel — 100% Coalesced!)
+//           Supports incremental dirty_obs_mask, compact world_side [B,64],
+//           2-bit packed world_rel_packed [B,64,16], optional world_rel [B,64,64],
+//           and variable feature strides (24/16/16 or 32/32/24).
 // ============================================================================
 __global__ void k_extract_observations(CivRLBatchView v, CivRLObsView obs) {
     static constexpr int64_t STATIC_WT[WORLD_TOKENS] = {
@@ -210,14 +214,22 @@ __global__ void k_extract_observations(CivRLBatchView v, CivRLObsView obs) {
     int32_t tid = static_cast<int32_t>(threadIdx.x); // 0..63
     if (b >= v.B) return;
 
-    __shared__ int8_t s_side[WORLD_TOKENS];
-    __shared__ uint8_t s_mask[WORLD_TOKENS];
+    // Incremental fast-path: skip full World64 rebuild when dirty_obs_mask[b] == 0
+    bool need_world = (v.dirty_obs_mask == nullptr) || (v.dirty_obs_mask[b] != 0);
+    if (!need_world) {
+        if (tid == 0) {
+            build_unit_candidates_device(v, obs, b, nullptr, nullptr);
+        }
+        return;
+    }
 
-    float* wf_base = obs.world_feat + static_cast<int64_t>(b) * WORLD_TOKENS * WORLD_FEAT_DIM;
+    __shared__ int8_t s_side[WORLD_TOKENS];
+
+    int32_t wf_dim = obs.eff_world_feat_dim();
+    float* wf_base = obs.world_feat + static_cast<int64_t>(b) * WORLD_TOKENS * wf_dim;
     int64_t* wt_base = obs.world_type + static_cast<int64_t>(b) * WORLD_TOKENS;
     uint8_t* wm_base = obs.world_mask + static_cast<int64_t>(b) * WORLD_TOKENS;
     int64_t* wqr_base = obs.world_hex_qr + static_cast<int64_t>(b) * WORLD_TOKENS * 2;
-    int64_t* wrel_base = obs.world_rel + static_cast<int64_t>(b) * WORLD_TOKENS * WORLD_TOKENS;
 
     // Phase 1: 100% coalesced parallel zeroing & token header init (2 warps = 64 threads)
     wt_base[tid] = STATIC_WT[tid];
@@ -225,7 +237,8 @@ __global__ void k_extract_observations(CivRLBatchView v, CivRLObsView obs) {
     wqr_base[2 * tid] = -1;
     wqr_base[2 * tid + 1] = -1;
     s_side[tid] = static_cast<int8_t>(REL_NEUTRAL_SITE);
-    for (int32_t idx = tid; idx < WORLD_TOKENS * WORLD_FEAT_DIM; idx += WORLD_TOKENS) {
+    int32_t total_wf = WORLD_TOKENS * wf_dim;
+    for (int32_t idx = tid; idx < total_wf; idx += WORLD_TOKENS) {
         wf_base[idx] = 0.0f;
     }
     __syncthreads();
@@ -241,26 +254,66 @@ __global__ void k_extract_observations(CivRLBatchView v, CivRLObsView obs) {
             /*skip_zero_and_rel=*/true, s_side
         );
         build_unit_candidates_device(v, obs, b, en_u_slots, en_c_slots);
+        if (v.dirty_obs_mask != nullptr) v.dirty_obs_mask[b] = 0;
+        if (v.world_epoch != nullptr) v.world_epoch[b] += 1;
     }
     __syncthreads();
 
-    // Phase 3: 100% coalesced [64, 64] pairwise world_rel fill (64 consecutive int64 writes/row!)
-    s_mask[tid] = wm_base[tid];
+    // Phase 3: Sanitize per-slot side (masked slots ALWAYS -> 3) & emit compact/packed/full rel
+    int8_t my_side = (wm_base[tid] != 0) ? s_side[tid] : static_cast<int8_t>(REL_NEUTRAL_SITE);
+    s_side[tid] = my_side;
     __syncthreads();
 
-    int8_t sj = s_side[tid];
-    bool vj = (s_mask[tid] != 0) && (sj != REL_NEUTRAL_SITE);
-    for (int32_t i = 0; i < WORLD_TOKENS; ++i) {
-        int8_t si = s_side[i];
-        bool vi = (s_mask[i] != 0) && (si != REL_NEUTRAL_SITE);
-        int64_t rel = REL_NEUTRAL_SITE;
-        if (vi && vj) {
-            if (si == 0 && sj == 0) rel = REL_OWN_OWN;
-            else if ((si == 0 && sj == 1) || (si == 1 && sj == 0)) rel = REL_OWN_WAR_ENEMY;
-            else rel = REL_OWN_PEACE_CIV;
+    // 3a. 512x-smaller compact world_side [B, 64] int8 (1 coalesced 64-byte store/env!)
+    if (obs.world_side != nullptr) {
+        obs.world_side[static_cast<int64_t>(b) * WORLD_TOKENS + tid] = my_side;
+    }
+
+    // 3b. Optional 2-bit packed world_rel_packed [B, 64, 16] uint8 (16 coalesced 64-byte stores/env!)
+    if (obs.world_rel_packed != nullptr) {
+        uint8_t* wpack_base = obs.world_rel_packed
+                            + static_cast<int64_t>(b) * WORLD_TOKENS * WORLD_REL_PACKED_BYTES;
+        for (int32_t idx = tid; idx < WORLD_TOKENS * WORLD_REL_PACKED_BYTES; idx += WORLD_TOKENS) {
+            int32_t i = idx >> 4;
+            int32_t j0 = (idx & 15) << 2;
+            int8_t si = s_side[i];
+            uint8_t r0 = bnw_pair_rel_from_sides(si, s_side[j0 + 0]);
+            uint8_t r1 = bnw_pair_rel_from_sides(si, s_side[j0 + 1]);
+            uint8_t r2 = bnw_pair_rel_from_sides(si, s_side[j0 + 2]);
+            uint8_t r3 = bnw_pair_rel_from_sides(si, s_side[j0 + 3]);
+            wpack_base[idx] = static_cast<uint8_t>(r0 | (r1 << 2) | (r2 << 4) | (r3 << 6));
         }
-        wrel_base[i * WORLD_TOKENS + tid] = rel;
     }
+
+    // 3c. Optional legacy full [B, 64, 64] int64 world_rel (SKIPPED completely when nullptr!)
+    if (obs.world_rel != nullptr) {
+        int64_t* wrel_base = obs.world_rel + static_cast<int64_t>(b) * WORLD_TOKENS * WORLD_TOKENS;
+        int8_t sj = s_side[tid];
+        for (int32_t i = 0; i < WORLD_TOKENS; ++i) {
+            wrel_base[i * WORLD_TOKENS + tid] = static_cast<int64_t>(
+                bnw_pair_rel_from_sides(s_side[i], sj));
+        }
+    }
+}
+
+// ============================================================================
+// Kernel 6: Batched GPU-Native Multi-Tile BNW Hex Pathfinding
+// ============================================================================
+__global__ void k_gpu_pathfind_batch(
+    CivRLBatchView v,
+    const int32_t* __restrict__ unit_idx,
+    const int32_t* __restrict__ target_tile,
+    int32_t max_turns,
+    int32_t* __restrict__ out_next_tile,
+    int32_t* __restrict__ out_total_mp_cost,
+    int32_t* __restrict__ out_reachable_turns
+) {
+    int32_t b = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (b >= v.B) return;
+    PathfindResult res = bnw_pathfind_step_to_target(v, b, unit_idx[b], target_tile[b], max_turns);
+    out_next_tile[b] = res.next_tile;
+    out_total_mp_cost[b] = res.total_mp_cost;
+    out_reachable_turns[b] = res.reachable_turns;
 }
 
 #endif // __CUDACC__
@@ -436,6 +489,29 @@ void civrl_cuda_wavefront_full_step(
 #else
     (void)v; (void)obs; (void)action_idx; (void)run_city_economy;
     (void)auto_reset_done; (void)scenario_id; (void)reset_salt; (void)cuda_stream;
+#endif
+}
+
+void civrl_cuda_pathfind_batch(
+    civrl::CivRLBatchView v,
+    const int32_t* unit_idx,
+    const int32_t* target_tile,
+    int32_t max_turns,
+    int32_t* out_next_tile,
+    int32_t* out_total_mp_cost,
+    int32_t* out_reachable_turns,
+    void* cuda_stream
+) {
+#ifdef __CUDACC__
+    if (v.B <= 0) return;
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+    civrl::k_gpu_pathfind_batch<<<civrl::grid_for_envs(v.B), civrl::DEFAULT_BLOCK_SIZE, 0, stream>>>(
+        v, unit_idx, target_tile, max_turns,
+        out_next_tile, out_total_mp_cost, out_reachable_turns
+    );
+#else
+    (void)v; (void)unit_idx; (void)target_tile; (void)max_turns;
+    (void)out_next_tile; (void)out_total_mp_cost; (void)out_reachable_turns; (void)cuda_stream;
 #endif
 }
 

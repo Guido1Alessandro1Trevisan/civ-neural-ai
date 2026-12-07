@@ -315,6 +315,50 @@ def compute_hex_rel_indices(rel_qr: torch.Tensor) -> Tuple[torch.Tensor, torch.T
     return _bucketize_hex_deltas(dq, dr, valid)
 
 
+# ============================================================================
+# Compact world_side -> Pairwise world_rel LUT (Zero 32 KB/env Buffer!)
+# ============================================================================
+
+# Exact CivRL relation rules matching civrl_gpu_state.h & bnw_rules.py:
+#   side encoding: 0=own, 1=war_enemy, 2=peace_civ, 3=neutral/masked
+#   (0,0)->0 (OWN_OWN), (0,1)/(1,0)->1 (OWN_WAR), (3,*)/(*,3)->3 (NEUTRAL), else->2 (PEACE)
+_WORLD_SIDE_REL_LUT: torch.Tensor = torch.tensor(
+    [
+        [0, 1, 2, 3],
+        [1, 2, 2, 3],
+        [2, 2, 2, 3],
+        [3, 3, 3, 3],
+    ],
+    dtype=torch.long,
+)
+_WORLD_SIDE_LUT_CACHE: Dict[torch.device, torch.Tensor] = {}
+
+
+def world_side_to_rel_matrix(
+    world_side: torch.Tensor,
+    world_mask: Optional[torch.Tensor] = None,
+    lut: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Expand compact `world_side [..., L]` (int8/long in 0..3) into exact pairwise
+    `world_rel [..., L, L]` (int64 in 0..3) using a 4x4 lookup table.
+
+    Produces BIT-EXACT identical indices to the materialized `[B, 64, 64]` `world_rel`
+    emitted by `civrl_gpu_state.h` and `bnw_rules.py`, saving 32 KB/env in HBM/rollouts.
+    """
+    side = world_side.to(dtype=torch.long).clamp(0, N_REL_BUCKETS - 1)
+    if world_mask is not None:
+        side = torch.where(world_mask.to(dtype=torch.bool), side, torch.full_like(side, 3))
+    if lut is None:
+        dev = side.device
+        lut_dev = _WORLD_SIDE_LUT_CACHE.get(dev)
+        if lut_dev is None:
+            lut_dev = _WORLD_SIDE_REL_LUT.to(device=dev)
+            _WORLD_SIDE_LUT_CACHE[dev] = lut_dev
+    else:
+        lut_dev = lut if lut.device == side.device else lut.to(device=side.device)
+    return lut_dev[side.unsqueeze(-1), side.unsqueeze(-2)]
+
+
 def compute_hex_bias_indices(
     qr_i: torch.Tensor,
     qr_j: torch.Tensor,
@@ -570,6 +614,7 @@ class WorldSelfAttentionBlock(nn.Module):
         b_dir: torch.Tensor,
         world_rel: torch.Tensor,
         return_attn: bool = False,
+        use_sdpa: Optional[bool] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         B, L, D = x.shape
         H, Dh = self.n_heads, self.d_head
@@ -589,13 +634,15 @@ class WorldSelfAttentionBlock(nn.Module):
         rel_bias = _fast_bias_lookup(self.hex_bias_rel, rel_idx)  # [B, H, L, L]
 
         key_mask = world_mask.to(dtype=torch.bool).view(B, 1, 1, L)
-        if not return_attn:
+        effective_sdpa = (q.is_cuda if use_sdpa is None else bool(use_sdpa)) and (not return_attn)
+        if effective_sdpa:
             any_valid = key_mask.any(dim=-1, keepdim=True)
             safe_mask = torch.where(any_valid, key_mask, torch.ones_like(key_mask))
             neg_val = -1e4 if q.dtype in (torch.float16, torch.bfloat16) else -1e9
             attn_bias = (geom_bias + rel_bias).to(dtype=q.dtype).masked_fill(~safe_mask, neg_val)
             ctx_h = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias)
-            ctx = (ctx_h * any_valid.to(dtype=ctx_h.dtype)).transpose(1, 2).contiguous().view(B, L, D)
+            ctx_h = torch.where(any_valid, ctx_h, torch.zeros_like(ctx_h))
+            ctx = ctx_h.transpose(1, 2).contiguous().view(B, L, D)
             attn = None
         else:
             scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale  # [B, H, L, L]
@@ -635,7 +682,12 @@ class PoolingByMultiheadAttention(nn.Module):
         nn.init.normal_(self.summary_proj.weight, mean=0.0, std=1.0 / math.sqrt(float(self.n_seeds * self.d_model)))
         nn.init.zeros_(self.summary_proj.bias)
 
-    def forward(self, h_world: torch.Tensor, world_mask: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        h_world: torch.Tensor,
+        world_mask: torch.Tensor,
+        use_sdpa: Optional[bool] = None,
+    ) -> torch.Tensor:
         B, L, D = h_world.shape
         H, Dh, S = self.n_heads, self.d_head, self.n_seeds
 
@@ -648,10 +700,17 @@ class PoolingByMultiheadAttention(nn.Module):
         v = kv[:, :, 1].transpose(1, 2)
 
         key_mask = world_mask.to(dtype=torch.bool).view(B, 1, 1, L)
-        any_valid = key_mask.any(dim=-1, keepdim=True)
-        safe_mask = torch.where(any_valid, key_mask, torch.ones_like(key_mask))
-        out_h = F.scaled_dot_product_attention(q, k, v, attn_mask=safe_mask)
-        out = (out_h * any_valid.to(dtype=out_h.dtype)).transpose(1, 2).contiguous().view(B, S, D)
+        effective_sdpa = q.is_cuda if use_sdpa is None else bool(use_sdpa)
+        if effective_sdpa:
+            any_valid = key_mask.any(dim=-1, keepdim=True)
+            safe_mask = torch.where(any_valid, key_mask, torch.ones_like(key_mask))
+            out_h = F.scaled_dot_product_attention(q, k, v, attn_mask=safe_mask)
+            out_h = torch.where(any_valid, out_h, torch.zeros_like(out_h))
+            out = out_h.transpose(1, 2).contiguous().view(B, S, D)
+        else:
+            scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale
+            attn = _masked_softmax(scores, key_mask)
+            out = torch.matmul(attn, v).transpose(1, 2).contiguous().view(B, S, D)
         out = self.out_proj(out) + q_in
         return self.summary_proj(out.reshape(B, S * D))
 
@@ -710,6 +769,7 @@ class ActionDecoderBlock(nn.Module):
         ca_b_dist: torch.Tensor,
         ca_b_dir: torch.Tensor,
         return_attn: bool = False,
+        use_sdpa: Optional[bool] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         B, K, D = c.shape
         L_kv = kv_tokens.shape[1]
@@ -722,10 +782,17 @@ class ActionDecoderBlock(nn.Module):
         k = qkv[:, :, 1].transpose(1, 2)
         v = qkv[:, :, 2].transpose(1, 2)
         sa_key_mask = cand_mask.to(dtype=torch.bool).view(B, 1, 1, K)
-        sa_any = sa_key_mask.any(dim=-1, keepdim=True)
-        sa_safe = torch.where(sa_any, sa_key_mask, torch.ones_like(sa_key_mask))
-        sa_h = F.scaled_dot_product_attention(q, k, v, attn_mask=sa_safe)
-        sa_ctx = (sa_h * sa_any.to(dtype=sa_h.dtype)).transpose(1, 2).contiguous().view(B, K, D)
+        sa_use_sdpa = q.is_cuda if use_sdpa is None else bool(use_sdpa)
+        if sa_use_sdpa:
+            sa_any = sa_key_mask.any(dim=-1, keepdim=True)
+            sa_safe = torch.where(sa_any, sa_key_mask, torch.ones_like(sa_key_mask))
+            sa_h = F.scaled_dot_product_attention(q, k, v, attn_mask=sa_safe)
+            sa_h = torch.where(sa_any, sa_h, torch.zeros_like(sa_h))
+            sa_ctx = sa_h.transpose(1, 2).contiguous().view(B, K, D)
+        else:
+            sa_scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale
+            sa_attn = _masked_softmax(sa_scores, sa_key_mask)
+            sa_ctx = torch.matmul(sa_attn, v).transpose(1, 2).contiguous().view(B, K, D)
         c = c + self.sa_out(sa_ctx)
 
         # (b) Candidate-to-World (+ live [ACT]) Cross-Attention with 2D hex spatial bias
@@ -738,13 +805,15 @@ class ActionDecoderBlock(nn.Module):
         geom_flat = self.ca_hex_bias_geom.view(H, N_DIST_BUCKETS * N_DIR_BUCKETS)
         geom_bias = _fast_bias_lookup(geom_flat, flat_geom_idx)  # [B, H, K, L_kv]
         ca_key_mask = kv_mask.to(dtype=torch.bool).view(B, 1, 1, L_kv)
-        if not return_attn:
+        ca_use_sdpa = (q_ca.is_cuda if use_sdpa is None else bool(use_sdpa)) and (not return_attn)
+        if ca_use_sdpa:
             ca_any = ca_key_mask.any(dim=-1, keepdim=True)
             ca_safe = torch.where(ca_any, ca_key_mask, torch.ones_like(ca_key_mask))
             neg_val = -1e4 if q_ca.dtype in (torch.float16, torch.bfloat16) else -1e9
             ca_bias = geom_bias.to(dtype=q_ca.dtype).masked_fill(~ca_safe, neg_val)
             ca_h = F.scaled_dot_product_attention(q_ca, k_ca, v_ca, attn_mask=ca_bias)
-            ca_ctx = (ca_h * ca_any.to(dtype=ca_h.dtype)).transpose(1, 2).contiguous().view(B, K, D)
+            ca_h = torch.where(ca_any, ca_h, torch.zeros_like(ca_h))
+            ca_ctx = ca_h.transpose(1, 2).contiguous().view(B, K, D)
             ca_attn = None
         else:
             ca_scores = torch.matmul(q_ca, k_ca.transpose(-2, -1)) * self.scale  # [B, H, K, L_kv]
@@ -969,6 +1038,11 @@ class _CivFormerBase(nn.Module):
             hl_bins=HL_BINS,
         )
 
+        # Non-persistent 4x4 LUT buffer for compact world_side -> world_rel expansion
+        # (never exported to .cvfc or state_dict)
+        self.register_buffer("_world_side_rel_lut", _WORLD_SIDE_REL_LUT.clone(), persistent=False)
+        self.use_sdpa: Optional[bool] = None
+
         self._init_shared_weights()
 
     def _init_shared_weights(self) -> None:
@@ -1183,7 +1257,7 @@ class _CivFormerBase(nn.Module):
         world_type: torch.Tensor,
         world_mask: torch.Tensor,
         world_hex_qr: torch.Tensor,
-        world_rel: torch.Tensor,
+        world_rel: Optional[torch.Tensor],
         mem_prev: Optional[torch.Tensor],
         act_feat: torch.Tensor,
         act_qr: torch.Tensor,
@@ -1196,9 +1270,20 @@ class _CivFormerBase(nn.Module):
         map_w: int = 0,
         with_training_heads: bool = False,
         grad_scale_factor: float = 1.0,
+        *,
+        world_side: Optional[torch.Tensor] = None,
+        use_sdpa: Optional[bool] = None,
     ) -> Dict[str, torch.Tensor]:
         H_world, mem_next, plan_probs = self.encode_world(
-            world_feat, world_type, world_mask, world_hex_qr, world_rel, mem_prev, map_w=map_w
+            world_feat,
+            world_type,
+            world_mask,
+            world_hex_qr,
+            world_rel,
+            mem_prev,
+            world_side=world_side,
+            map_w=map_w,
+            use_sdpa=use_sdpa,
         )
         logits = self.score_actions(
             H_world,
@@ -1213,6 +1298,7 @@ class _CivFormerBase(nn.Module):
             cand_rel_qr,
             cand_mask,
             map_w=map_w,
+            use_sdpa=use_sdpa,
         )
         out: Dict[str, torch.Tensor] = {
             "logits": logits,
@@ -1299,7 +1385,7 @@ class PureCivFormer(_CivFormerBase):
         self._last_plan_logits: Optional[torch.Tensor] = None
 
     def _world_summary(self, H_world: torch.Tensor, world_mask: torch.Tensor) -> torch.Tensor:
-        return self.world_pma(H_world, world_mask)
+        return self.world_pma(H_world, world_mask, use_sdpa=self.use_sdpa)
 
     def get_spatial_bias_parameters(self) -> List[torch.Tensor]:
         params: List[torch.Tensor] = []
@@ -1315,18 +1401,31 @@ class PureCivFormer(_CivFormerBase):
         world_type: torch.Tensor,
         world_mask: torch.Tensor,
         world_hex_qr: torch.Tensor,
-        world_rel: torch.Tensor,
+        world_rel: Optional[torch.Tensor] = None,
         mem_prev: Optional[torch.Tensor] = None,
         *,
+        world_side: Optional[torch.Tensor] = None,
         map_w: int = 0,
         masked_token_bool: Optional[torch.Tensor] = None,
         capture_attn: bool = False,
+        use_sdpa: Optional[bool] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run World Self-Attention Encoder once per dirty epoch.
 
+        Accepts either full `world_rel [B, 64, 64]` OR compact `world_side [B, 64] int8`
+        (expanding via exact 4x4 LUT with bit-exact parity and saving 32 KB/env).
+
         Returns:
-            `(H_world [B, 64, 128], mem_next [B, 64], plan_probs [B, 10])`
+            `(H_world [B, 64, D], mem_next [B, d_mem], plan_probs [B, 10])`
         """
+        if world_rel is None:
+            if world_side is None:
+                raise ValueError("encode_world requires either world_rel or world_side")
+            world_rel = world_side_to_rel_matrix(
+                world_side, world_mask=world_mask, lut=self._world_side_rel_lut
+            )
+
+        eff_sdpa = self.use_sdpa if use_sdpa is None else use_sdpa
         x, mem, plan_probs, plan_logits = self._build_world_input_tokens(
             world_feat, world_type, world_mask, mem_prev, masked_token_bool=masked_token_bool
         )
@@ -1335,13 +1434,16 @@ class PureCivFormer(_CivFormerBase):
         b_dist, b_dir = compute_hex_bias_indices(world_hex_qr, world_hex_qr, map_w=map_w)
         attns: List[torch.Tensor] = []
         for blk in self.world_blocks:
-            x, attn = blk(x, world_mask, b_dist, b_dir, world_rel, return_attn=capture_attn)
+            x, attn = blk(
+                x, world_mask, b_dist, b_dir, world_rel,
+                return_attn=capture_attn, use_sdpa=eff_sdpa,
+            )
             if capture_attn and attn is not None:
                 attns.append(attn)
         self._last_world_attns = attns
 
         H_world = self.world_final_norm(x) * world_mask.to(dtype=x.dtype).unsqueeze(-1)
-        pma_summary = self.world_pma(H_world, world_mask)
+        pma_summary = self.world_pma(H_world, world_mask, use_sdpa=eff_sdpa)
         self._last_pma_summary = pma_summary
         gru_in = torch.cat([H_world[:, WORLD_SLOT_EMP, :], pma_summary], dim=-1)
         mem_next = self.mem_gru(gru_in.float(), mem.float()).to(dtype=H_world.dtype)
@@ -1356,6 +1458,152 @@ class PureCivFormer(_CivFormerBase):
                 dim=1,
             )
         return H_world, mem_next, plan_probs
+
+    def encode_world_cached(
+        self,
+        world_feat: torch.Tensor,
+        world_type: torch.Tensor,
+        world_mask: torch.Tensor,
+        world_hex_qr: torch.Tensor,
+        world_rel: Optional[torch.Tensor] = None,
+        mem_prev: Optional[torch.Tensor] = None,
+        *,
+        world_side: Optional[torch.Tensor] = None,
+        prev_H_world: Optional[torch.Tensor] = None,
+        prev_mem_next: Optional[torch.Tensor] = None,
+        prev_plan_probs: Optional[torch.Tensor] = None,
+        dirty_mask: Optional[torch.Tensor] = None,
+        map_w: int = 0,
+        use_sdpa: Optional[bool] = None,
+        zero_sync: bool = False,
+        in_place: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Incremental world-embedding reuse across rollout steps.
+
+        - If `prev_H_world is None` or `dirty_mask is None`: runs full `encode_world`.
+        - If `zero_sync=True`: runs full `encode_world` and merges cleanly on-device via
+          `torch.where` with ZERO CPU-GPU synchronization (CUDA-Graph safe).
+        - If `zero_sync=False` (default): skips clean envs completely — returns cached
+          `prev_H_world` directly when 0 envs are dirty, or runs `encode_world` ONLY on
+          the dirty slice and scatters back into `H_world` (in-place when `in_place=True`
+          and autograd is disabled, otherwise autograd-safe out-of-place `index_copy`).
+        """
+        if prev_H_world is None or dirty_mask is None:
+            return self.encode_world(
+                world_feat,
+                world_type,
+                world_mask,
+                world_hex_qr,
+                world_rel,
+                mem_prev,
+                world_side=world_side,
+                map_w=map_w,
+                use_sdpa=use_sdpa,
+            )
+
+        B = world_feat.shape[0]
+        device = world_feat.device
+        dirty = dirty_mask.to(device=device, dtype=torch.bool)
+        base_mem = (
+            prev_mem_next
+            if prev_mem_next is not None
+            else (mem_prev if mem_prev is not None else torch.zeros(B, self.d_mem, device=device, dtype=prev_H_world.dtype))
+        )
+        base_plan = (
+            prev_plan_probs
+            if prev_plan_probs is not None
+            else torch.full((B, self.n_plans), 1.0 / float(self.n_plans), device=device, dtype=prev_H_world.dtype)
+        )
+
+        if zero_sync:
+            H_new, mem_new, plan_new = self.encode_world(
+                world_feat,
+                world_type,
+                world_mask,
+                world_hex_qr,
+                world_rel,
+                mem_prev,
+                world_side=world_side,
+                map_w=map_w,
+                use_sdpa=use_sdpa,
+            )
+            dm3 = dirty.view(B, 1, 1)
+            dm2 = dirty.view(B, 1)
+            if in_place and not torch.is_grad_enabled():
+                torch.where(dm3, H_new.to(dtype=prev_H_world.dtype), prev_H_world, out=prev_H_world)
+                if prev_mem_next is not None:
+                    torch.where(dm2, mem_new.to(dtype=prev_mem_next.dtype), prev_mem_next, out=prev_mem_next)
+                    mem_out = prev_mem_next
+                else:
+                    mem_out = torch.where(dm2, mem_new.to(dtype=base_mem.dtype), base_mem)
+                if prev_plan_probs is not None:
+                    torch.where(dm2, plan_new.to(dtype=prev_plan_probs.dtype), prev_plan_probs, out=prev_plan_probs)
+                    plan_out = prev_plan_probs
+                else:
+                    plan_out = torch.where(dm2, plan_new.to(dtype=base_plan.dtype), base_plan)
+                return prev_H_world, mem_out, plan_out
+            H_out = torch.where(dm3, H_new.to(dtype=prev_H_world.dtype), prev_H_world)
+            mem_out = torch.where(dm2, mem_new.to(dtype=base_mem.dtype), base_mem)
+            plan_out = torch.where(dm2, plan_new.to(dtype=base_plan.dtype), base_plan)
+            return H_out, mem_out, plan_out
+
+        dirty_idx = torch.nonzero(dirty, as_tuple=False).squeeze(-1)
+        n_dirty = int(dirty_idx.numel())
+        if n_dirty == 0:
+            return prev_H_world, base_mem, base_plan
+
+        if n_dirty == B:
+            H_new, mem_new, plan_new = self.encode_world(
+                world_feat,
+                world_type,
+                world_mask,
+                world_hex_qr,
+                world_rel,
+                mem_prev,
+                world_side=world_side,
+                map_w=map_w,
+                use_sdpa=use_sdpa,
+            )
+            if in_place and not torch.is_grad_enabled():
+                prev_H_world.copy_(H_new.to(dtype=prev_H_world.dtype))
+                if prev_mem_next is not None:
+                    prev_mem_next.copy_(mem_new.to(dtype=prev_mem_next.dtype))
+                    mem_new = prev_mem_next
+                if prev_plan_probs is not None:
+                    prev_plan_probs.copy_(plan_new.to(dtype=prev_plan_probs.dtype))
+                    plan_new = prev_plan_probs
+                return prev_H_world, mem_new, plan_new
+            return H_new, mem_new, plan_new
+
+        H_d, mem_d, plan_d = self.encode_world(
+            world_feat.index_select(0, dirty_idx),
+            world_type.index_select(0, dirty_idx),
+            world_mask.index_select(0, dirty_idx),
+            world_hex_qr.index_select(0, dirty_idx),
+            world_rel.index_select(0, dirty_idx) if world_rel is not None else None,
+            mem_prev.index_select(0, dirty_idx) if mem_prev is not None else None,
+            world_side=world_side.index_select(0, dirty_idx) if world_side is not None else None,
+            map_w=map_w,
+            use_sdpa=use_sdpa,
+        )
+        if in_place and not torch.is_grad_enabled():
+            prev_H_world.index_copy_(0, dirty_idx, H_d.to(dtype=prev_H_world.dtype))
+            if prev_mem_next is not None:
+                prev_mem_next.index_copy_(0, dirty_idx, mem_d.to(dtype=prev_mem_next.dtype))
+                mem_out = prev_mem_next
+            else:
+                mem_out = base_mem.index_copy(0, dirty_idx, mem_d.to(dtype=base_mem.dtype))
+            if prev_plan_probs is not None:
+                prev_plan_probs.index_copy_(0, dirty_idx, plan_d.to(dtype=prev_plan_probs.dtype))
+                plan_out = prev_plan_probs
+            else:
+                plan_out = base_plan.index_copy(0, dirty_idx, plan_d.to(dtype=base_plan.dtype))
+            return prev_H_world, mem_out, plan_out
+
+        H_out = prev_H_world.index_copy(0, dirty_idx, H_d.to(dtype=prev_H_world.dtype))
+        mem_out = base_mem.index_copy(0, dirty_idx, mem_d.to(dtype=base_mem.dtype))
+        plan_out = base_plan.index_copy(0, dirty_idx, plan_d.to(dtype=base_plan.dtype))
+        return H_out, mem_out, plan_out
 
     def score_actions(
         self,
@@ -1374,12 +1622,14 @@ class PureCivFormer(_CivFormerBase):
         map_w: int = 0,
         cand_feat_dropout: float = 0.0,
         capture_attn: bool = False,
+        use_sdpa: Optional[bool] = None,
     ) -> torch.Tensor:
         """Score variable `K` legal candidates using cached `H_world` + live `[ACT]`.
 
         Returns:
             `logits [B, K]` (illegal positions masked to `-1e9` in fp32 / `-1e4` in fp16/bf16).
         """
+        eff_sdpa = self.use_sdpa if use_sdpa is None else use_sdpa
         B = H_world.shape[0]
         h_act, c = self._encode_act_and_candidates(
             H_world=H_world,
@@ -1414,7 +1664,10 @@ class PureCivFormer(_CivFormerBase):
 
         attns: List[torch.Tensor] = []
         for blk in self.action_blocks:
-            c, ca_attn = blk(c, cand_mask, kv_tokens, kv_mask, ca_b_dist, ca_b_dir, return_attn=capture_attn)
+            c, ca_attn = blk(
+                c, cand_mask, kv_tokens, kv_mask, ca_b_dist, ca_b_dir,
+                return_attn=capture_attn, use_sdpa=eff_sdpa,
+            )
             if capture_attn and ca_attn is not None:
                 attns.append(ca_attn)
         self._last_action_attns = attns
@@ -1696,14 +1949,16 @@ class DeepSetsPoolNet(_CivFormerBase):
         world_type: torch.Tensor,
         world_mask: torch.Tensor,
         world_hex_qr: torch.Tensor,
-        world_rel: torch.Tensor,
+        world_rel: Optional[torch.Tensor] = None,
         mem_prev: Optional[torch.Tensor] = None,
         *,
+        world_side: Optional[torch.Tensor] = None,
         map_w: int = 0,
         masked_token_bool: Optional[torch.Tensor] = None,
         capture_attn: bool = False,
+        use_sdpa: Optional[bool] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        del world_rel, capture_attn  # Pooled MLP baseline does not use pairwise attention
+        del world_rel, world_side, capture_attn, use_sdpa  # Pooled MLP baseline does not use pairwise attention
         x, mem, plan_probs, plan_logits = self._build_world_input_tokens(
             world_feat, world_type, world_mask, mem_prev, masked_token_bool=masked_token_bool
         )
@@ -1745,8 +2000,9 @@ class DeepSetsPoolNet(_CivFormerBase):
         map_w: int = 0,
         cand_feat_dropout: float = 0.0,
         capture_attn: bool = False,
+        use_sdpa: Optional[bool] = None,
     ) -> torch.Tensor:
-        del world_hex_qr, act_qr, map_w, capture_attn  # Pooled MLP reads relative hex via cand_rel_qr
+        del world_hex_qr, act_qr, map_w, capture_attn, use_sdpa  # Pooled MLP reads relative hex via cand_rel_qr
         h_act, c = self._encode_act_and_candidates(
             H_world=H_world,
             world_mask=world_mask,
@@ -1984,3 +2240,74 @@ def load_cvfc_binary(
     if device is not None:
         model = model.to(device=device)
     return model
+
+
+# ============================================================================
+# 4. Distilled Compact Student Factory (`PureCivFormerLite`) & Masked KL Loss
+# ============================================================================
+
+def make_pure_civformer_lite(
+    *,
+    d_model: int = 64,
+    n_heads: int = 4,
+    world_layers: int = 2,
+    action_layers: int = 1,
+    d_ffn_world: int = 192,
+    d_ffn_action: int = 192,
+    d_mem: int = D_MEM,
+    **kwargs: Any,
+) -> PureCivFormer:
+    """Create a compact distilled student using the exact `PureCivFormer` class
+    (~6x fewer inference params and >4x fewer FLOPs than Deep-128, 100% `.cvfc v1` compatible).
+    """
+    return PureCivFormer(
+        d_model=d_model,
+        n_heads=n_heads,
+        world_layers=world_layers,
+        action_layers=action_layers,
+        d_ffn_world=d_ffn_world,
+        d_ffn_action=d_ffn_action,
+        d_mem=d_mem,
+        **kwargs,
+    )
+
+
+PureCivFormerLite = make_pure_civformer_lite
+
+
+def distill_kl_loss(
+    student_logits: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    cand_mask: torch.Tensor,
+    temperature: float = 1.0,
+    reduction: str = "mean",
+) -> torch.Tensor:
+    """Masked policy distillation KL divergence `KL(softmax(teacher/T) || softmax(student/T)) * T^2`.
+
+    Strictly masks illegal actions via `cand_mask`, runs in FP32 under AMP, and handles
+    degenerate all-masked rows cleanly without NaN.
+    """
+    with torch.amp.autocast(device_type=student_logits.device.type, enabled=False):
+        legal = cand_mask.to(device=student_logits.device, dtype=torch.bool)
+        any_legal = legal.any(dim=-1)
+        safe_legal = torch.where(any_legal.unsqueeze(-1), legal, torch.ones_like(legal))
+
+        t = max(float(temperature), 1e-4)
+        s_scaled = (student_logits.float() / t).masked_fill(~safe_legal, -1e9)
+        t_scaled = (teacher_logits.detach().float() / t).masked_fill(~safe_legal, -1e9)
+
+        t_probs = F.softmax(t_scaled, dim=-1)
+        t_log_probs = F.log_softmax(t_scaled, dim=-1)
+        s_log_probs = F.log_softmax(s_scaled, dim=-1)
+
+        kl_elem = torch.where(legal, t_probs * (t_log_probs - s_log_probs), torch.zeros_like(t_probs))
+        kl_per_row = kl_elem.sum(dim=-1) * (t * t)
+        kl_per_row = torch.where(any_legal, kl_per_row, torch.zeros_like(kl_per_row))
+
+        if reduction == "none":
+            return kl_per_row
+        if reduction == "sum":
+            return kl_per_row.sum()
+        if reduction == "mean":
+            return kl_per_row.sum() / any_legal.float().sum().clamp(min=1.0)
+        raise ValueError(f"Unsupported reduction: {reduction!r}")
