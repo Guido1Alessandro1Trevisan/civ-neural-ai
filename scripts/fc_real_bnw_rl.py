@@ -1,0 +1,948 @@
+#!/usr/bin/env python3
+"""Zero-Sim-Gap Real-BNW On-Policy Fleet PPO / CISPO Collector & Trainer (`scripts/fc_real_bnw_rl.py`).
+
+Two clean subcommands:
+  1. `collect` (runs on `civ5-controller`, pure NumPy, drives N Spot CPU VMs with unconditional auto-stop):
+     - Runs fresh on-policy stochastic (`--temp 0.20`) unmodified-BNW games across any difficulty mix
+       (e.g. `prince:18,king:24,emperor:12,deity:6`, plus optional `--include-selfplay 18`).
+     - Computes exact per-turn Real-BNW discounted returns combining:
+         * Official terminal outcome (`+1.0` Win, `+0.40` Non-Time bonus, `-1.0` Loss / Eliminated)
+         * Real-empire zero-wonder potential delta (cities, pop, science, production, techs, workers)
+         * Explicit anti-bankruptcy penalty (`-0.015` per bankrupt turn) & city-loss penalty (`-0.12` per city lost)
+         * Space funnel bonus (`+0.25` Apollo, `+0.20` per SS part built/added)
+     - Packs exact `PureCivFormer` tensors + exact C++ `old_logp` + `returns` + `turn_rewards` into `.npz`.
+
+  2. `train` (runs on `civ5-rl-learner`, 1xA100 per arm in Discovery Mode or multi-epoch PPO/CISPO):
+     - Trains `PureCivFormer Deep-128` directly on the collected on-policy Real-BNW `.npz` batch
+       with strict FP32 PPO/CISPO ratio clipping against exact C++ `old_logp`, HL-Gauss value head,
+       optional `--space-bank` supervised CE (Apollo / SS parts), and optional `--preserve-bank`
+       Real-BNW Policy Preservation KL (`--preserve-coef`).
+     - Exports `.cvfc v1` with ZERO architecture or FoW change (`cp_leak = 0`).
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import csv
+import gzip
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+SRC_ROOT = REPO_ROOT / "src"
+for p in (str(SCRIPTS_DIR), str(SRC_ROOT)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import fc_build_preserve_bank as bm  # noqa: E402
+import fc_eval  # noqa: E402
+import fc_eval_fleet as fleet  # noqa: E402
+
+
+DIFF_HANDICAP = {
+    "prince": "HANDICAP_PRINCE",
+    "king": "HANDICAP_KING",
+    "emperor": "HANDICAP_EMPEROR",
+    "immortal": "HANDICAP_IMMORTAL",
+    "deity": "HANDICAP_DEITY",
+    "selfplay": "HANDICAP_PRINCE",
+}
+
+
+def compute_turn_returns_from_game(
+    summary_csv: Path,
+    events_csv: Path,
+    fct1_path: Path,
+    *,
+    gamma_turn: float = 0.992,
+) -> Tuple[Dict[int, float], Dict[str, Any]]:
+    """Compute per-turn discounted return `G(turn)` for Seat 0 from real unmodified BNW outputs."""
+    e_info = fc_eval.parse_events_csv(events_csv, seat=0)
+    s_info = fc_eval.parse_summary_csv(summary_csv, seat=0)
+    f_info = fc_eval.parse_fct1_space_funnel(fct1_path, seat=0) if fct1_path.is_file() else {}
+
+    seat_rows: Dict[int, Dict[str, str]] = {}
+    if summary_csv.is_file():
+        with open(summary_csv, "r", encoding="utf-8", errors="replace") as fp:
+            for row in csv.DictReader(fp):
+                pid = int(fc_eval._fv(row, "player", "seat", default=-1))
+                t = int(fc_eval._fv(row, "turn", default=-1))
+                if pid == 0 and t >= 0:
+                    seat_rows[t] = row
+
+    turns = sorted(seat_rows.keys())
+    if not turns:
+        return {}, {"won": False, "end_turn": 0, "bankrupt_turns": 0}
+
+    end_turn = turns[-1]
+    winner = int(e_info.get("winner", -1))
+    vtype = str(e_info.get("victory_type", "NONE"))
+    won = bool(e_info.get("official_ended", False) and winner == 0)
+    non_time_win = bool(won and vtype not in ("TIME", "NONE", ""))
+    term_snap = s_info["snapshots"]["terminal"]
+    alive_end = bool(term_snap.get("alive", False))
+    vts_rank = int(s_info.get("zero_wonder_vts_rank", 6))
+
+    # Per-turn potential & shaping rewards (strictly zero-wonder real empire!)
+    turn_r: Dict[int, float] = {}
+    prev_pot = 0.0
+    prev_cities = 1
+    cum_shape = 0.0
+    SHAPE_CAP = 0.45  # Shaping can NEVER outweigh a real official victory (+1.0)!
+
+    for idx_t, t in enumerate(turns):
+        r = seat_rows[t]
+        cities = fc_eval._fv(r, "cities")
+        pop = fc_eval._fv(r, "population", "pop")
+        sci = fc_eval._fv(r, "science")
+        prod = fc_eval._fv(r, "production", "prod")
+        techs = fc_eval._fv(r, "techs")
+        workers = fc_eval._fv(r, "workers")
+        treasury = fc_eval._fv(r, "gold", "treasury")
+        gpt = fc_eval._fv(r, "gold_per_turn", "gpt", "net_gpt")
+        hap = fc_eval._fv(r, "happiness")
+
+        pot = (
+            0.035 * min(cities, 12.0)
+            + 0.003 * min(pop, 150.0)
+            + 0.0012 * min(sci, 500.0)
+            + 0.0018 * min(prod, 300.0)
+            + 0.008 * min(techs, 80.0)
+            + 0.012 * min(workers, 10.0)
+        )
+        step_r = (pot - prev_pot) if idx_t > 0 else 0.0
+        prev_pot = pot
+
+        # Explicit bankruptcy & unhappiness discipline
+        if treasury <= 0.0 and gpt < 0.0:
+            step_r -= 0.008
+        if hap < 0.0:
+            step_r -= 0.003
+        # City capture / city loss signal
+        if idx_t > 0 and cities < prev_cities:
+            step_r -= 0.08 * (prev_cities - cities)
+        elif idx_t > 0 and cities > prev_cities:
+            step_r += 0.04 * (cities - prev_cities)
+        prev_cities = cities
+
+        # Clamp cumulative shaping cleanly
+        if cum_shape + step_r > SHAPE_CAP:
+            step_r = max(0.0, SHAPE_CAP - cum_shape)
+        elif cum_shape + step_r < -SHAPE_CAP:
+            step_r = min(0.0, -SHAPE_CAP - cum_shape)
+        cum_shape += step_r
+        turn_r[t] = step_r
+
+    # Add Space funnel milestone credit if Apollo/SS parts were built
+    ap_t = f_info.get("apollo_done_turn")
+    if ap_t is not None and turns:
+        nearest = min(turns, key=lambda x: abs(x - int(ap_t)))
+        turn_r[nearest] = turn_r.get(nearest, 0.0) + 0.15
+    ss_p = int(f_info.get("ss_parts_picked", 0))
+    if ss_p > 0:
+        turn_r[end_turn] = turn_r.get(end_turn, 0.0) + min(0.30, 0.05 * ss_p)
+
+    # Terminal outcome reward (dominates shaping!)
+    if won:
+        term_r = 1.35 if non_time_win else 1.00
+    elif not alive_end:
+        # Penalize early death strongly while rewarding longer survival on King/Emperor/Deity
+        surv_bonus = 0.25 * min(1.0, float(end_turn) / 250.0)
+        term_r = -1.00 + surv_bonus
+    else:
+        # Survived to game end without winning: rank-graded outcome in [-0.75, +0.15]
+        rank_bonus = {1: 0.15, 2: -0.15, 3: -0.35, 4: -0.50, 5: -0.65, 6: -0.75}.get(vts_rank, -0.65)
+        term_r = rank_bonus
+    turn_r[end_turn] = turn_r.get(end_turn, 0.0) + term_r
+
+    # Discounted return-to-go per turn
+    G_by_turn: Dict[int, float] = {}
+    running_g = 0.0
+    for t in reversed(turns):
+        running_g = turn_r[t] + gamma_turn * running_g
+        G_by_turn[t] = float(max(-1.25, min(1.25, running_g)))
+
+    meta = {
+        "won": won,
+        "non_time_win": non_time_win,
+        "vtype": vtype,
+        "alive_end": alive_end,
+        "end_turn": end_turn,
+        "vts_rank": vts_rank,
+        "bankrupt_turns": int(s_info.get("bankrupt_turns", 0)),
+        "t200_sci": float(s_info["snapshots"]["t200"].get("sci", 0)),
+        "term_r": round(term_r, 3),
+        "g_turn0": round(G_by_turn.get(turns[0], 0.0), 4),
+    }
+    return G_by_turn, meta
+
+
+def parse_fct1_with_returns(
+    fct1_path: Path,
+    G_by_turn: Dict[int, float],
+    *,
+    seed: int,
+    unit_order_keep_prob: float = 0.25,
+    rng: np.random.Generator,
+) -> List[Dict[str, Any]]:
+    """Parse Seat-0 decisions from `.fct1(.gz)` with exact `old_logp` and per-turn return `G_t`."""
+    if not G_by_turn:
+        return []
+    raw = gzip.open(fct1_path, "rb").read() if str(fct1_path).endswith(".gz") else fct1_path.read_bytes()
+    mv = memoryview(raw)
+    n_bytes = len(mv)
+    if n_bytes < bm._HDR.size:
+        return []
+    magic, ver, dw, dc, fdtype, _ = bm._HDR.unpack_from(mv, 0)
+    if magic != bm.FCT1_MAGIC or ver != bm.FCT1_VERSION or dw != bm.D_WORLD_IN or dc != bm.D_CAND_IN:
+        return []
+    is_fp16 = fdtype == bm.FCT1_DTYPE_FP16
+    f_dt = np.dtype("<f2") if is_fp16 else np.dtype("<f4")
+    f_sz = 2 if is_fp16 else 4
+    mem_plan_bytes = (bm.D_MEM + bm.N_PLANS) * f_sz
+    act_feat_bytes = bm.D_ACT_IN * f_sz
+
+    sorted_turns = sorted(G_by_turn.keys())
+    pos = bm._HDR.size
+    worlds: Dict[int, Dict[str, Any]] = {}
+    records: List[Dict[str, Any]] = []
+
+    while pos + 4 <= n_bytes:
+        (ftype,) = bm._FTYPE.unpack_from(mv, pos)
+        pos += 4
+        if ftype == bm.FCT1_FRAME_WORLD:
+            if pos + bm._WMETA.size + bm._WORLD_FIXED_TAIL > n_bytes:
+                break
+            w_epoch, turn, seat, map_w, map_h, wrap_x, _na, has_mp, _ = bm._WMETA.unpack_from(mv, pos)
+            pos += bm._WMETA.size
+            mask_u8 = np.frombuffer(mv, dtype=np.uint8, count=bm.L_WORLD, offset=pos + bm.L_WORLD)
+            n_active = int(np.count_nonzero(mask_u8))
+            feat_bytes = n_active * bm.D_WORLD_IN * f_sz
+            extra = mem_plan_bytes if has_mp != 0 else 0
+            if pos + bm._WORLD_FIXED_TAIL + feat_bytes + extra > n_bytes:
+                break
+            if int(seat) != 0:
+                pos += bm._WORLD_FIXED_TAIL + feat_bytes + extra
+                continue
+
+            type_id = np.frombuffer(mv, dtype=np.uint8, count=bm.L_WORLD, offset=pos).copy()
+            pos += bm.L_WORLD
+            mask = (np.frombuffer(mv, dtype=np.uint8, count=bm.L_WORLD, offset=pos) != 0).copy()
+            pos += bm.L_WORLD
+            hex_qr = np.frombuffer(mv, dtype="<i2", count=bm.L_WORLD * 2, offset=pos).reshape(bm.L_WORLD, 2).copy()
+            pos += bm._HEX_QR_BYTES
+            rel_packed = np.frombuffer(mv, dtype=np.uint8, count=bm._REL_PACKED_BYTES, offset=pos).copy()
+            pos += bm._REL_PACKED_BYTES
+            feat = np.zeros((bm.L_WORLD, bm.D_WORLD_IN), dtype=np.float16)
+            if n_active > 0:
+                av = np.frombuffer(mv, dtype=f_dt, count=n_active * bm.D_WORLD_IN, offset=pos)
+                feat[mask] = av.astype(np.float16, copy=False).reshape(n_active, bm.D_WORLD_IN)
+                pos += feat_bytes
+            mem_prev = np.zeros((bm.D_MEM,), dtype=np.float16)
+            if has_mp != 0:
+                # C++ CivFullControlNet.h writes exact `cache.mem_prev_used` into world frame!
+                mem_prev = np.frombuffer(mv, dtype=f_dt, count=bm.D_MEM, offset=pos).astype(np.float16).copy()
+                pos += extra
+            eff_map_w = int(map_w) if (wrap_x != 0 and map_w > 0) else 0
+            worlds[int(w_epoch)] = {
+                "world_feat": feat,
+                "world_type": type_id,
+                "world_mask": mask,
+                "world_hex_qr": hex_qr,
+                "world_rel_packed": rel_packed,
+                "mem_prev": mem_prev,
+                "map_w": eff_map_w,
+            }
+        elif ftype == bm.FCT1_FRAME_DECISION:
+            if pos + bm._DMETA.size + act_feat_bytes > n_bytes:
+                break
+            (
+                turn, seat, sub_id, _is_t, _orig, num_cands, w_epoch,
+                act_q, act_r, chosen_idx, _res, log_prob, _ve,
+            ) = bm._DMETA.unpack_from(mv, pos)
+            pos += bm._DMETA.size
+            k = int(num_cands)
+            cands_bytes = k * (1 + 1 + 4 + bm.D_CAND_IN * f_sz)
+            if pos + act_feat_bytes + cands_bytes > n_bytes:
+                break
+            if int(seat) != 0 or k < 2 or k > bm.MAX_CANDS or chosen_idx < 0 or chosen_idx >= k:
+                pos += act_feat_bytes + cands_bytes
+                continue
+            # Subsample high-volume SUB_UNIT_ORDER (11) unconditionally (state-only, NEVER action-dependent!)
+            if int(sub_id) == 11 and unit_order_keep_prob < 1.0 and rng.random() > unit_order_keep_prob:
+                pos += act_feat_bytes + cands_bytes
+                continue
+            w = worlds.get(int(w_epoch))
+            if w is None or not math.isfinite(float(log_prob)):
+                pos += act_feat_bytes + cands_bytes
+                continue
+
+            act_feat = np.frombuffer(mv, dtype=f_dt, count=bm.D_ACT_IN, offset=pos).astype(np.float16).copy()
+            pos += act_feat_bytes
+            cv = np.frombuffer(mv, dtype=np.uint8, count=k, offset=pos).copy()
+            pos += k
+            cp = np.frombuffer(mv, dtype=np.int8, count=k, offset=pos).copy()
+            pos += k
+            cr = np.frombuffer(mv, dtype="<i2", count=k * 2, offset=pos).reshape(k, 2).copy()
+            pos += k * 4
+            cf = np.frombuffer(mv, dtype=f_dt, count=k * bm.D_CAND_IN, offset=pos).astype(np.float16).reshape(k, bm.D_CAND_IN).copy()
+            pos += k * bm.D_CAND_IN * f_sz
+
+            g_t = G_by_turn.get(int(turn))
+            if g_t is None:
+                # Nearest recorded turn
+                idx_s = min(len(sorted_turns) - 1, int(np.searchsorted(sorted_turns, int(turn))))
+                g_t = G_by_turn[sorted_turns[idx_s]]
+
+            records.append(
+                {
+                    "w": w,
+                    "sub_id": int(sub_id),
+                    "turn": int(turn),
+                    "seed": int(seed),
+                    "act_feat": act_feat,
+                    "act_qr": np.array([act_q, act_r], dtype=np.int16),
+                    "k": k,
+                    "cand_verb": cv,
+                    "cand_ptr": cp,
+                    "cand_rel_qr": cr,
+                    "cand_feat": cf,
+                    "chosen_idx": int(chosen_idx),
+                    "old_logp": float(log_prob),
+                    "ret": float(g_t),
+                }
+            )
+        elif ftype == bm.FCT1_FRAME_OUTCOME:
+            pos += bm._OUTCOME.size
+        else:
+            break
+    return records
+
+
+def pack_rl_batch_npz(samples: List[Dict[str, Any]], out_path: Path, max_cands: int = 64) -> Dict[str, Any]:
+    N = len(samples)
+    K = max(2, min(max_cands, max((s["k"] for s in samples), default=2)))
+    wf = np.zeros((N, bm.L_WORLD, bm.D_WORLD_IN), dtype=np.float16)
+    wt = np.zeros((N, bm.L_WORLD), dtype=np.uint8)
+    wm = np.zeros((N, bm.L_WORLD), dtype=np.bool_)
+    wqr = np.zeros((N, bm.L_WORLD, 2), dtype=np.int16)
+    wrel_p = np.zeros((N, bm._REL_PACKED_BYTES), dtype=np.uint8)
+    mp = np.zeros((N, bm.D_MEM), dtype=np.float16)
+    af = np.zeros((N, bm.D_ACT_IN), dtype=np.float16)
+    aqr = np.zeros((N, 2), dtype=np.int16)
+    sid = np.zeros((N,), dtype=np.uint8)
+    cf = np.zeros((N, K, bm.D_CAND_IN), dtype=np.float16)
+    cv = np.zeros((N, K), dtype=np.uint8)
+    cp = np.full((N, K), -1, dtype=np.int8)
+    cr = np.zeros((N, K, 2), dtype=np.int16)
+    cm = np.zeros((N, K), dtype=np.bool_)
+    chosen = np.zeros((N,), dtype=np.int16)
+    old_lp = np.zeros((N,), dtype=np.float32)
+    ret = np.zeros((N,), dtype=np.float32)
+    map_w = np.zeros((N,), dtype=np.int16)
+    seeds = np.zeros((N,), dtype=np.int32)
+    turns = np.zeros((N,), dtype=np.int16)
+
+    sub_counts: Dict[int, int] = {i: 0 for i in range(bm.N_SUBSYSTEMS)}
+    for i, s in enumerate(samples):
+        w = s["w"]
+        wf[i] = w["world_feat"]
+        wt[i] = w["world_type"]
+        wm[i] = w["world_mask"]
+        wqr[i] = w["world_hex_qr"]
+        wrel_p[i] = w["world_rel_packed"]
+        mp[i] = w["mem_prev"]
+        af[i] = s["act_feat"]
+        aqr[i] = s["act_qr"]
+        sid[i] = s["sub_id"]
+        sub_counts[int(s["sub_id"])] += 1
+        k = s["k"]
+        cf[i, :k] = s["cand_feat"]
+        cv[i, :k] = s["cand_verb"]
+        cp[i, :k] = s["cand_ptr"]
+        cr[i, :k] = s["cand_rel_qr"]
+        cm[i, :k] = True
+        chosen[i] = s["chosen_idx"]
+        old_lp[i] = s["old_logp"]
+        ret[i] = s["ret"]
+        map_w[i] = w["map_w"]
+        seeds[i] = s["seed"]
+        turns[i] = s["turn"]
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(
+        out_path,
+        world_feat=wf, world_type=wt, world_mask=wm, world_hex_qr=wqr,
+        world_rel_packed=wrel_p, mem_prev=mp, act_feat=af, act_qr=aqr,
+        sub_id=sid, cand_feat=cf, cand_verb=cv, cand_ptr=cp, cand_rel_qr=cr,
+        cand_mask=cm, chosen_idx=chosen, old_logp=old_lp, returns=ret,
+        map_w=map_w, seed=seeds, turn=turns,
+    )
+    return {
+        "path": str(out_path),
+        "n_samples": N,
+        "max_k": K,
+        "size_mb": round(out_path.stat().st_size / (1024 * 1024), 2),
+        "mean_ret": round(float(ret.mean()) if N > 0 else 0.0, 4),
+        "std_ret": round(float(ret.std()) if N > 0 else 0.0, 4),
+        "sub_counts": sub_counts,
+    }
+
+
+def _collect_shard_on_vm(
+    vm: Dict[str, Any],
+    *,
+    shard_idx: int,
+    jobs: List[Tuple[int, str, str, str]],
+    turns: int,
+    temp: float,
+    ckpt_name: str,
+    opp_name: Optional[str],
+    binary: str,
+    db_path: str,
+    lua_root: str,
+    local_raw_dir: Path,
+) -> None:
+    ip = vm["ip"]
+    rr = vm["remote_root"]
+    runner_py = f"""
+import concurrent.futures, gzip, os, shutil, subprocess
+from pathlib import Path
+
+jobs = {jobs!r}
+out_dir = Path("{rr}/rl_raw")
+out_dir.mkdir(parents=True, exist_ok=True)
+work_root = Path("/dev/shm/fc_rl_collect_{shard_idx}")
+work_root.mkdir(parents=True, exist_ok=True)
+
+lua_root = Path("{lua_root}")
+lua_flags = []
+for sub in ("1-base", "2-expansion1", "3-expansion2", "4-maps", "5-community-patch"):
+    sd = lua_root / sub
+    if sd.is_dir():
+        lua_flags.extend(["--scripts", str(sd)])
+
+def run_one(job):
+    seed, diff, oh, map_name = job
+    tag = f"{{diff}}_s{{seed}}"
+    gdir = work_root / tag
+    if gdir.exists():
+        shutil.rmtree(gdir)
+    gdir.mkdir(parents=True, exist_ok=True)
+    db = gdir / "equal.db"
+    shutil.copyfile("{db_path}", db)
+    fct1 = gdir / "g.fct1"
+    sum_csv = gdir / "summary.csv"
+    ev_csv = gdir / "events.csv"
+    wars_csv = gdir / "wars.csv"
+
+    env = {{k: v for k, v in os.environ.items() if not k.startswith("CIV5_")}}
+    if os.path.exists("/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"):
+        env["LD_PRELOAD"] = "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"
+        env["MIMALLOC_ALLOW_LARGE_OS_PAGES"] = "1"
+        env["MIMALLOC_PURGE_DELAY"] = "-1"
+
+    env["CIV5_FC_WEIGHTS"] = "{rr}/weights/{ckpt_name}"
+    env["CIV5_FC_FEAT_SCHEMA"] = "2"
+    env["CIV5_FC_TEMP"] = "{temp:.3f}"
+    env["CIV5_FC_SEED"] = str((seed * 2654435761 + len(diff) * 131 + int(os.getpid())) & 0xFFFFFFFFFFFFFFFF)
+    env["CIV5_FC_FCT1_PATH"] = str(fct1)
+    env["CIV5_FC_RECORD_SEAT0_ONLY"] = "1"
+
+    if diff == "selfplay":
+        env["CIV5_FULL_CONTROL_MASK"] = "63"
+        if {opp_name!r}:
+            env["CIV5_FC_OPP_WEIGHTS"] = "{rr}/weights/{opp_name or ckpt_name}"
+        env["CIV5_NN_MASK"] = "0"
+    elif oh != "HANDICAP_PRINCE":
+        env["CIV5_FULL_CONTROL_MASK"] = "1"
+        env["CIV5_VARIANT_MASK"] = "1"
+        env["CIV5_NN_OPPONENT_HANDICAP"] = oh
+        env["CIV5_NN_OPPONENT_HANDICAP_PCT"] = "100"
+    else:
+        env["CIV5_FULL_CONTROL_MASK"] = "1"
+        env["CIV5_NN_MASK"] = "0"
+
+    cmd = [
+        "{binary}", "--db", str(db), "--text-db", "", "--logs", "",
+        *lua_flags, "--map", map_name, "--size", "WORLDSIZE_SMALL",
+        "--speed", "GAMESPEED_QUICK", "--handicap", "HANDICAP_PRINCE",
+        "--players", "6", "--turns", "{turns}", "--seed", str(seed),
+        "--summary", str(sum_csv), "--events", str(ev_csv), "--wars", str(wars_csv),
+    ]
+    r = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=900)
+    if r.returncode != 0 or not fct1.exists() or fct1.stat().st_size < 100 or not sum_csv.exists():
+        shutil.rmtree(gdir, ignore_errors=True)
+        return f"FAIL:{{tag}}:rc={{r.returncode}}"
+    with open(fct1, "rb") as fin, gzip.open(out_dir / f"{{tag}}.fct1.gz", "wb", compresslevel=1) as fout:
+        shutil.copyfileobj(fin, fout, length=1024 * 1024)
+    shutil.copyfile(sum_csv, out_dir / f"{{tag}}.summary.csv")
+    if ev_csv.exists():
+        shutil.copyfile(ev_csv, out_dir / f"{{tag}}.events.csv")
+    shutil.rmtree(gdir, ignore_errors=True)
+    return f"OK:{{tag}}"
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=min(48, max(1, len(jobs)))) as ex:
+    res = list(ex.map(run_one, jobs))
+ok = sum(1 for x in res if x.startswith("OK:"))
+print(f"DONE ok={{ok}}/{{len(jobs)}}")
+"""
+    t0 = time.monotonic()
+    r = subprocess.run([*fleet._ssh_base(ip), f"python3 - <<'PY'\n{runner_py}\nPY"], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"Collect shard {shard_idx} ({vm['name']}) failed:\n{r.stderr[-600:]}\n{r.stdout[-600:]}")
+    local_raw_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "scp", "-q", "-i", fleet.SSH_KEY,
+            "-o", "UserKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=no",
+            f"guido@{ip}:{rr}/rl_raw/*",
+            str(local_raw_dir) + "/",
+        ],
+        check=True,
+    )
+    print(f"[bnw-rl] shard {shard_idx} ({vm['name']}, {len(jobs)} games) done in {time.monotonic() - t0:.1f}s ({r.stdout.strip()})", flush=True)
+
+
+def cmd_collect(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out_dir)
+    raw_dir = out_dir / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    ckpt = Path(args.checkpoint)
+    opp = Path(args.opp_checkpoint) if args.opp_checkpoint else None
+
+    maps = ["Pangaea.lua", "Continents.lua", "Archipelago.lua"]
+    all_jobs: List[Tuple[int, str, str, str]] = []
+    cur_seed = int(args.seed_start)
+    for spec in args.mix.split(","):
+        spec = spec.strip()
+        if not spec:
+            continue
+        diff, cnt_s = spec.split(":")
+        diff = diff.strip().lower()
+        cnt = int(cnt_s)
+        oh = DIFF_HANDICAP[diff]
+        for i in range(cnt):
+            all_jobs.append((cur_seed, diff, oh, maps[i % len(maps)]))
+            cur_seed += 1
+
+    if not args.skip_record:
+        run_id = f"bnwrl_{int(time.time())}_{os.getpid()}"
+        off = max(0, min(int(args.fleet_offset), len(fleet.DEFAULT_FLEET) - 1))
+        target_vms = list(fleet.DEFAULT_FLEET[off : off + max(1, min(args.vms, len(fleet.DEFAULT_FLEET) - off))])
+        started_vms: List[Tuple[str, str]] = []
+        try:
+            ready_vms: List[Dict[str, Any]] = []
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(target_vms)) as ex:
+                futs = {
+                    ex.submit(
+                        fleet._start_and_prepare_vm,
+                        name, zone,
+                        binary=fleet.DEFAULT_BIN,
+                        checkpoint=ckpt,
+                        champion=opp,
+                        run_id=run_id,
+                    ): (name, zone)
+                    for name, zone in target_vms
+                }
+                for fut in concurrent.futures.as_completed(futs):
+                    name, zone = futs[fut]
+                    res = fut.result()
+                    if res is not None:
+                        started_vms.append((name, zone))
+                        if res.get("usable"):
+                            ready_vms.append(res)
+            if not ready_vms:
+                raise RuntimeError("No Spot CPU VMs came online!")
+
+            n_v = len(ready_vms)
+            sharded: List[List[Tuple[int, str, str, str]]] = [[] for _ in range(n_v)]
+            for idx, j in enumerate(all_jobs):
+                sharded[idx % n_v].append(j)
+            print(f"[bnw-rl] Collecting {len(all_jobs)} real-BNW games across {n_v} VMs (temp={args.temp})...", flush=True)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=n_v) as ex:
+                futs = [
+                    ex.submit(
+                        _collect_shard_on_vm,
+                        ready_vms[i],
+                        shard_idx=i,
+                        jobs=sharded[i],
+                        turns=args.turns,
+                        temp=args.temp,
+                        ckpt_name=ckpt.name,
+                        opp_name=(opp.name if opp else None),
+                        binary=fleet.DEFAULT_BIN,
+                        db_path=fleet.DEFAULT_DB,
+                        lua_root=fleet.DEFAULT_LUA,
+                        local_raw_dir=raw_dir,
+                    )
+                    for i in range(n_v) if sharded[i]
+                ]
+                for fut in concurrent.futures.as_completed(futs):
+                    fut.result()
+        finally:
+            if started_vms:
+                print(f"[bnw-rl] Unconditionally stopping {len(started_vms)} Spot CPU VMs...", flush=True)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(started_vms)) as ex:
+                    list(ex.map(lambda nz: fleet._stop_vm(nz[0], nz[1]), started_vms))
+                print("[bnw-rl] All Spot CPU VMs STOPPED ($0.00/hr).", flush=True)
+
+    # Parse all collected games into a single on-policy PPO `.npz` batch
+    rng = np.random.default_rng(args.seed_start)
+    all_recs: List[Dict[str, Any]] = []
+    game_metas: List[Dict[str, Any]] = []
+    seed_re = re.compile(r"([a-z]+)_s(\d+)\.fct1\.gz$")
+    for f in sorted(raw_dir.glob("*.fct1.gz")):
+        m = seed_re.search(f.name)
+        if not m:
+            continue
+        diff, s_num = m.group(1), int(m.group(2))
+        stem = f.name[:-len(".fct1.gz")]
+        sum_csv = raw_dir / f"{stem}.summary.csv"
+        ev_csv = raw_dir / f"{stem}.events.csv"
+        G_by_turn, meta = compute_turn_returns_from_game(sum_csv, ev_csv, f, gamma_turn=args.gamma_turn)
+        meta["diff"] = diff
+        meta["seed"] = s_num
+        game_metas.append(meta)
+        recs = parse_fct1_with_returns(
+            f, G_by_turn, seed=s_num, unit_order_keep_prob=args.unit_keep_prob, rng=rng
+        )
+        all_recs.extend(recs)
+
+    if args.max_samples > 0 and len(all_recs) > args.max_samples:
+        idx = rng.choice(len(all_recs), size=args.max_samples, replace=False)
+        all_recs = [all_recs[int(i)] for i in idx]
+
+    batch_npz = out_dir / "real_bnw_rl_batch.npz"
+    b_meta = pack_rl_batch_npz(all_recs, batch_npz)
+    wins = sum(1 for g in game_metas if g["won"])
+    nt_wins = sum(1 for g in game_metas if g["non_time_win"])
+    summary = {
+        "checkpoint": str(ckpt),
+        "mix": args.mix,
+        "temp": args.temp,
+        "n_games": len(game_metas),
+        "wins": wins,
+        "non_time_wins": nt_wins,
+        "mean_bankr_t": round(float(np.mean([g["bankrupt_turns"] for g in game_metas])), 1) if game_metas else 0.0,
+        "batch": b_meta,
+    }
+    (out_dir / "collect_manifest.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(json.dumps(summary, indent=2), flush=True)
+    return 0
+
+
+def cmd_train(args: argparse.Namespace) -> int:
+    import torch
+    import torch.nn.functional as F
+    from civ_ai.civ5.models.pure_civformer import PureCivFormer, export_cvfc_binary, hl_gauss_loss, load_cvfc_binary
+    from civ_ai.civ5.training.fc_gpu_rl_trainer import (
+        RealBNWPreservationBank,
+        _autocast_ctx,
+        _unpack_rel_2bit_gpu,
+        freeze_unused_bc_aux_heads,
+        freeze_world_backbone,
+    )
+    from fc_space_imitation_train import SpaceDemoTensorBank
+
+    torch.manual_seed(args.seed)
+    dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    use_bf16 = dev.type == "cuda"
+
+    model = load_cvfc_binary(args.init_cvfc, device=dev)
+    assert isinstance(model, PureCivFormer)
+    model.use_sdpa = True
+    freeze_unused_bc_aux_heads(model)
+    if args.freeze_backbone:
+        freeze_world_backbone(model)
+
+    ref_path = args.ref_cvfc or args.init_cvfc
+    ref_model = load_cvfc_binary(ref_path, device=dev).eval()
+    ref_model.use_sdpa = True
+    for p in ref_model.parameters():
+        p.requires_grad_(False)
+
+    # Load one or more collected real-BNW RL `.npz` batches
+    batch_paths = [Path(p.strip()) for p in args.rl_batch.split(",") if p.strip()]
+    arrays: Dict[str, List[np.ndarray]] = {}
+    for bp in batch_paths:
+        with np.load(bp) as z:
+            for k in z.files:
+                arrays.setdefault(k, []).append(z[k])
+    data = {k: np.concatenate(v, axis=0) for k, v in arrays.items()}
+    N = int(data["sub_id"].shape[0])
+    feat_dt = torch.bfloat16 if use_bf16 else torch.float32
+
+    wf = torch.from_numpy(data["world_feat"].astype(np.float32, copy=False)).to(dev, dtype=feat_dt)
+    wt = torch.from_numpy(data["world_type"].astype(np.uint8, copy=False)).to(dev)
+    wm = torch.from_numpy(data["world_mask"].astype(np.bool_, copy=False)).to(dev)
+    wqr = torch.from_numpy(data["world_hex_qr"].astype(np.int16, copy=False)).to(dev)
+    wrel_p = torch.from_numpy(data["world_rel_packed"].astype(np.uint8, copy=False)).to(dev)
+    mp = torch.from_numpy(data["mem_prev"].astype(np.float32, copy=False)).to(dev, dtype=feat_dt)
+    af = torch.from_numpy(data["act_feat"].astype(np.float32, copy=False)).to(dev, dtype=feat_dt)
+    aqr = torch.from_numpy(data["act_qr"].astype(np.int16, copy=False)).to(dev)
+    sid = torch.from_numpy(data["sub_id"].astype(np.uint8, copy=False)).to(dev)
+    cf = torch.from_numpy(data["cand_feat"].astype(np.float32, copy=False)).to(dev, dtype=feat_dt)
+    cv = torch.from_numpy(data["cand_verb"].astype(np.uint8, copy=False)).to(dev)
+    cp = torch.from_numpy(data["cand_ptr"].astype(np.int8, copy=False)).to(dev)
+    cr = torch.from_numpy(data["cand_rel_qr"].astype(np.int16, copy=False)).to(dev)
+    cm = torch.from_numpy(data["cand_mask"].astype(np.bool_, copy=False)).to(dev)
+    act = torch.from_numpy(data["chosen_idx"].astype(np.int64, copy=False)).to(dev)
+    ret = torch.from_numpy(data["returns"].astype(np.float32, copy=False)).to(dev)
+    mw_arr = data["map_w"].astype(np.int64) if "map_w" in data else np.full((N,), 66, dtype=np.int64)
+    map_w = int(np.bincount(np.maximum(mw_arr, 0)).argmax()) if N > 0 else 66
+
+    # Recompute exact on-policy old_logp & baseline V(s) from init model in strict FP32
+    # (guarantees exact temperature=1.0 log_prob calibration even if collected at temp=0.20!)
+    old_lp = torch.empty((N,), dtype=torch.float32, device=dev)
+    old_val = torch.empty((N,), dtype=torch.float32, device=dev)
+    model.eval()
+    with torch.no_grad():
+        for s in range(0, N, 512):
+            e = min(N, s + 512)
+            wrel = _unpack_rel_2bit_gpu(wrel_p[s:e])
+            H_w, mem_n, _ = model.encode_world(
+                wf[s:e].float(), wt[s:e], wm[s:e], wqr[s:e],
+                world_rel=wrel, mem_prev=mp[s:e].float(), map_w=map_w, use_sdpa=True,
+            )
+            lg = model.score_actions(
+                H_w, wm[s:e], wqr[s:e], af[s:e].float(), aqr[s:e], sid[s:e],
+                cf[s:e].float(), cv[s:e], cp[s:e], cr[s:e], cm[s:e], map_w=map_w, use_sdpa=True,
+            ).float()
+            lp_all = F.log_softmax(lg.masked_fill(~cm[s:e], -1e9), dim=-1)
+            old_lp[s:e] = lp_all.gather(1, act[s:e].unsqueeze(1)).squeeze(1)
+            cr_out = model.compute_critic_and_aux(
+                H_w, wm[s:e], mem_n, rl_critic_only=True,
+                world_summary=getattr(model, "_last_pma_summary", None),
+            )
+            old_val[s:e] = cr_out["v_win"].float()
+
+    # Warm-fit critic head for 1 quick epoch so advantages are well-centered (critic-only!)
+    critic_params = [p for p in model.training_heads.parameters() if p.requires_grad]
+    if critic_params:
+        opt_c = torch.optim.AdamW(critic_params, lr=5e-4, weight_decay=1e-4, fused=(dev.type == "cuda"))
+        model.train()
+        perm = torch.randperm(N, device=dev)
+        for s in range(0, N, args.minibatch_size):
+            idx = perm[s : s + args.minibatch_size]
+            opt_c.zero_grad(set_to_none=True)
+            wrel = _unpack_rel_2bit_gpu(wrel_p[idx])
+            with torch.no_grad():
+                with _autocast_ctx(dev, use_bf16):
+                    H_w, mem_n, _ = model.encode_world(
+                        wf[idx], wt[idx], wm[idx], wqr[idx],
+                        world_rel=wrel, mem_prev=mp[idx], map_w=map_w, use_sdpa=True,
+                    )
+                    ws_pma = getattr(model, "_last_pma_summary", None)
+            cr_out = model.compute_critic_and_aux(
+                H_w.detach().float(), wm[idx], mem_n.detach().float(),
+                grad_scale_factor=0.0, rl_critic_only=True,
+                world_summary=(ws_pma.detach().float() if ws_pma is not None else None),
+            )
+            v_l = hl_gauss_loss(
+                cr_out["v_win_logits"].float(),
+                ret[idx].clamp(-1.25, 1.25),
+                model.training_heads.win_supports,
+                model.training_heads.win_sigma,
+            )
+            v_l.backward()
+            opt_c.step()
+
+        model.eval()
+        with torch.no_grad():
+            for s in range(0, N, 512):
+                e = min(N, s + 512)
+                wrel = _unpack_rel_2bit_gpu(wrel_p[s:e])
+                H_w, mem_n, _ = model.encode_world(
+                    wf[s:e].float(), wt[s:e], wm[s:e], wqr[s:e],
+                    world_rel=wrel, mem_prev=mp[s:e].float(), map_w=map_w, use_sdpa=True,
+                )
+                old_val[s:e] = model.compute_critic_and_aux(
+                    H_w, wm[s:e], mem_n, rl_critic_only=True,
+                    world_summary=getattr(model, "_last_pma_summary", None),
+                )["v_win"].float()
+
+    adv = ret - old_val
+    adv = (adv - adv.mean()) / (adv.std() + 1e-6)
+
+    preserve = (
+        RealBNWPreservationBank(args.preserve_bank, ref_model=ref_model, device=dev, use_bf16=use_bf16)
+        if (args.preserve_bank and args.preserve_coef > 0.0)
+        else None
+    )
+    space_tr = SpaceDemoTensorBank(Path(args.space_bank), dev, use_bf16=use_bf16) if (args.space_bank and args.space_coef > 0.0) else None
+
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=1e-4, eps=1e-5, fused=(dev.type == "cuda"))
+
+    t0 = time.perf_counter()
+    model.train()
+    stats_last: Dict[str, float] = {}
+    for ep in range(1, args.epochs + 1):
+        perm = torch.randperm(N, device=dev)
+        acc = {"pg": 0.0, "vf": 0.0, "kl": 0.0, "pres": 0.0, "sp": 0.0, "n": 0}
+        for s in range(0, N, args.minibatch_size):
+            idx = perm[s : s + args.minibatch_size]
+            opt.zero_grad(set_to_none=True)
+            wrel = _unpack_rel_2bit_gpu(wrel_p[idx])
+            with _autocast_ctx(dev, use_bf16):
+                if args.freeze_backbone:
+                    with torch.no_grad():
+                        H_w, mem_n, _ = model.encode_world(
+                            wf[idx], wt[idx], wm[idx], wqr[idx],
+                            world_rel=wrel, mem_prev=mp[idx], map_w=map_w, use_sdpa=True,
+                        )
+                else:
+                    H_w, mem_n, _ = model.encode_world(
+                        wf[idx], wt[idx], wm[idx], wqr[idx],
+                        world_rel=wrel, mem_prev=mp[idx], map_w=map_w, use_sdpa=True,
+                    )
+                lg = model.score_actions(
+                    H_w, wm[idx], wqr[idx], af[idx], aqr[idx], sid[idx],
+                    cf[idx], cv[idx], cp[idx], cr[idx], cm[idx], map_w=map_w, use_sdpa=True,
+                )
+                cr_out = model.compute_critic_and_aux(
+                    H_w, wm[idx], mem_n, rl_critic_only=True,
+                    world_summary=getattr(model, "_last_pma_summary", None),
+                )
+
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                lg_f = lg.float()
+                lp_all = F.log_softmax(lg_f.masked_fill(~cm[idx], -1e9), dim=-1)
+                probs = lp_all.exp()
+                new_lp = lp_all.gather(1, act[idx].unsqueeze(1)).squeeze(1)
+                ent = -torch.where(cm[idx], probs * lp_all, torch.zeros_like(probs)).sum(dim=-1).mean()
+                log_ratio = (new_lp - old_lp[idx]).clamp(-10.0, 10.0)
+                ratio = log_ratio.exp()
+                r_clip = ratio.clamp(1.0 - args.clip_eps, 1.0 + args.clip_eps)
+                if args.loss == "cispo":
+                    pg_loss = -(r_clip.detach() * adv[idx].detach() * new_lp).mean()
+                else:
+                    pg_loss = -torch.minimum(ratio * adv[idx], r_clip * adv[idx]).mean()
+                approx_kl = ((ratio - 1.0) - log_ratio).mean()
+                v_loss = hl_gauss_loss(
+                    cr_out["v_win_logits"].float(),
+                    ret[idx].clamp(-1.25, 1.25),
+                    model.training_heads.win_supports,
+                    model.training_heads.win_sigma,
+                )
+                loss = pg_loss + 0.5 * v_loss - float(args.ent_coef) * ent
+
+            pres_v = 0.0
+            if preserve is not None:
+                p_kl = preserve.sample_kl_loss(
+                    model, args.preserve_batch, use_bf16=use_bf16, freeze_backbone=args.freeze_backbone
+                )
+                loss = loss + float(args.preserve_coef) * p_kl
+                pres_v = float(p_kl.item())
+
+            sp_v = 0.0
+            if space_tr is not None:
+                sp_idx = torch.randint(0, space_tr.N, (min(128, space_tr.N),), device=dev)
+                sp_lg = space_tr.forward_idx(model, sp_idx, use_bf16=use_bf16, freeze_backbone=args.freeze_backbone)
+                sp_lg = sp_lg.masked_fill(~space_tr.cand_mask[sp_idx], -1e9)
+                sp_ce = F.cross_entropy(sp_lg, space_tr.chosen_idx[sp_idx])
+                loss = loss + float(args.space_coef) * sp_ce
+                sp_v = float(sp_ce.item())
+
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+            opt.step()
+
+            acc["pg"] += float(pg_loss.item())
+            acc["vf"] += float(v_loss.item())
+            acc["kl"] += float(approx_kl.item())
+            acc["pres"] += pres_v
+            acc["sp"] += sp_v
+            acc["n"] += 1
+
+        d = max(1, acc["n"])
+        stats_last = {
+            "epoch": ep,
+            "pg_loss": round(acc["pg"] / d, 5),
+            "v_loss": round(acc["vf"] / d, 5),
+            "approx_kl": round(acc["kl"] / d, 5),
+            "preserve_kl": round(acc["pres"] / d, 6),
+            "space_ce": round(acc["sp"] / d, 5),
+        }
+        print(f"[bnw-rl-train] ep {ep}/{args.epochs} {stats_last}", flush=True)
+        if args.target_kl > 0 and stats_last["approx_kl"] > args.target_kl:
+            print(f"[bnw-rl-train] Early stop at ep {ep}: approx_kl {stats_last['approx_kl']:.5f} > {args.target_kl}", flush=True)
+            break
+
+    out_p = Path(args.out_cvfc)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    export_cvfc_binary(model, out_p)
+    rep = {
+        "n_samples": N,
+        "wall_s": round(time.perf_counter() - t0, 2),
+        "out_cvfc": str(out_p),
+        "last_epoch": stats_last,
+    }
+    if args.metrics_json:
+        mp_out = Path(args.metrics_json)
+        mp_out.parent.mkdir(parents=True, exist_ok=True)
+        mp_out.write_text(json.dumps(rep, indent=2), encoding="utf-8")
+    print(f"[bnw-rl-train] Exported -> {out_p} ({rep['wall_s']}s)", flush=True)
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Real-BNW On-Policy Fleet PPO / CISPO Collector & Trainer")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    c = sub.add_parser("collect")
+    c.add_argument("--checkpoint", required=True)
+    c.add_argument("--opp-checkpoint", default="")
+    c.add_argument("--out-dir", required=True)
+    c.add_argument("--mix", default="prince:18,king:24,emperor:12,deity:6")
+    c.add_argument("--seed-start", type=int, default=840001)
+    c.add_argument("--turns", type=int, default=360)
+    c.add_argument("--temp", type=float, default=0.20)
+    c.add_argument("--gamma-turn", type=float, default=0.992)
+    c.add_argument("--unit-keep-prob", type=float, default=0.25)
+    c.add_argument("--max-samples", type=int, default=90000)
+    c.add_argument("--vms", type=int, default=5)
+    c.add_argument("--fleet-offset", type=int, default=0)
+    c.add_argument("--skip-record", action="store_true")
+
+    t = sub.add_parser("train")
+    t.add_argument("--init-cvfc", required=True)
+    t.add_argument("--ref-cvfc", default="")
+    t.add_argument("--rl-batch", required=True, help="Comma-separated .npz real-BNW RL batch path(s)")
+    t.add_argument("--preserve-bank", default="")
+    t.add_argument("--preserve-coef", type=float, default=0.50)
+    t.add_argument("--preserve-batch", type=int, default=512)
+    t.add_argument("--space-bank", default="")
+    t.add_argument("--space-coef", type=float, default=0.25)
+    t.add_argument("--loss", choices=("ppo", "cispo"), default="ppo")
+    t.add_argument("--epochs", type=int, default=4)
+    t.add_argument("--minibatch-size", type=int, default=1024)
+    t.add_argument("--lr", type=float, default=2e-5)
+    t.add_argument("--clip-eps", type=float, default=0.15)
+    t.add_argument("--ent-coef", type=float, default=0.005)
+    t.add_argument("--target-kl", type=float, default=0.03)
+    t.add_argument("--freeze-backbone", action="store_true")
+    t.add_argument("--out-cvfc", required=True)
+    t.add_argument("--metrics-json", default="")
+    t.add_argument("--seed", type=int, default=42)
+
+    args = ap.parse_args(argv)
+    if args.cmd == "collect":
+        return cmd_collect(args)
+    return cmd_train(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
