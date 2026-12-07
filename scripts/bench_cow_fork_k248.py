@@ -1180,13 +1180,15 @@ def run_live_single_vm(args: argparse.Namespace) -> Dict[str, Any]:
         r = subprocess.run([*fleet._ssh_base(ip), remote_cmd], capture_output=True, text=True)
         if r.stdout:
             print(r.stdout, flush=True)
-        if r.returncode != 0:
-            raise RuntimeError(f"Remote benchmark failed (rc={r.returncode}):\n{r.stderr[-1200:]}")
-
         out_dir = Path(args.out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
-        fleet._scp_from(ip, f"{rem_out_dir}/bench_cow_fork_k248.json", out_dir / "bench_cow_fork_k248.json")
-        fleet._scp_from(ip, f"{rem_out_dir}/bench_cow_fork_k248.md", out_dir / "bench_cow_fork_k248.md")
+        for fn in ("bench_cow_fork_k248.json", "bench_cow_fork_k248.md"):
+            try:
+                fleet._scp_from(ip, f"{rem_out_dir}/{fn}", out_dir / fn)
+            except Exception as exc:
+                print(f"[bench-cow-k248] WARN: could not fetch {fn}: {exc}", flush=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"Remote benchmark failed (rc={r.returncode}):\n{r.stderr[-1200:]}")
         report = json.loads((out_dir / "bench_cow_fork_k248.json").read_text(encoding="utf-8"))
         report["mode"] = "live"
         report["vm"] = {"name": vm_name, "zone": vm_zone}

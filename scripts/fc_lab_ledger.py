@@ -227,6 +227,8 @@ class WaveRecord:
     binary_sha256: str = ""
     notes: str = ""
     timestamp_utc: str = ""
+    replicated: bool = False
+    replication_seed: Optional[int] = None
 
     @property
     def total_cp_leak(self) -> int:
@@ -268,6 +270,8 @@ class WaveRecord:
                 raise LedgerValidationError(f"Missing canonical difficulty {diff!r}")
             self.unassisted_official_wins[diff].validate(diff)
 
+        if self.replicated and not self.confirmed_improvement:
+            raise LedgerValidationError("replicated=True requires confirmed_improvement=True")
         if self.confirmed_improvement:
             eligible, reasons = check_confirmation_eligibility(
                 unassisted_official_wins=self.unassisted_official_wins,
@@ -290,6 +294,8 @@ class WaveRecord:
             "wall_minutes": round(float(self.wall_minutes), 4),
             "compute_usd": round(float(self.compute_usd), 6),
             "confirmed_improvement": self.confirmed_improvement,
+            "replicated": self.replicated,
+            "replication_seed": self.replication_seed,
             "paired_virgin_gate_passed": self.paired_virgin_gate_passed,
             "holm_bonferroni_passed": self.holm_bonferroni_passed,
             "raw_p_value": self.raw_p_value,
@@ -331,6 +337,8 @@ class WaveRecord:
             binary_sha256=str(raw.get("binary_sha256", "")),
             notes=str(raw.get("notes", "")),
             timestamp_utc=str(raw.get("timestamp_utc", "")),
+            replicated=bool(raw.get("replicated", False)),
+            replication_seed=(None if raw.get("replication_seed") is None else int(raw["replication_seed"])),
         )
         if strict:
             rec.validate()
@@ -363,6 +371,8 @@ def create_wave_record(
     binary_sha256: str = "",
     notes: str = "",
     timestamp_utc: Optional[str] = None,
+    replicated: bool = False,
+    replication_seed: Optional[int] = None,
 ) -> WaveRecord:
     wins = normalize_unassisted_wins(unassisted_official_wins)
     rec = WaveRecord(
@@ -384,6 +394,8 @@ def create_wave_record(
         binary_sha256=str(binary_sha256),
         notes=str(notes),
         timestamp_utc=timestamp_utc or _utc_now_iso(),
+        replicated=bool(replicated),
+        replication_seed=replication_seed,
     )
     rec.validate()
     return rec
@@ -448,6 +460,7 @@ def _compute_window_metrics(
     total_wall = 0.0
     total_usd = 0.0
     confirmed = 0
+    replicated_confirmed = 0
     control_reused = 0
     fn_audits = 0
     total_cp_leak = 0
@@ -462,6 +475,8 @@ def _compute_window_metrics(
             ok, reasons = _is_verified_confirmed(rec)
             if ok:
                 confirmed += 1
+                if rec.replicated:
+                    replicated_confirmed += 1
             else:
                 warnings.append(
                     f"Wave {rec.wave_id} ({rec.candidate}) had confirmed_improvement=True "
@@ -470,13 +485,19 @@ def _compute_window_metrics(
 
     min_per_imp = (total_wall / confirmed) if confirmed > 0 else None
     usd_per_imp = (total_usd / confirmed) if confirmed > 0 else None
+    exp_per_hr = (len(records) / (total_wall / 60.0)) if total_wall > 0.0 else None
+    rep_hit_rate = (replicated_confirmed / len(records)) if len(records) > 0 else None
 
     return (
         {
             "n_waves": len(records),
             "confirmed_improvements": confirmed,
+            "replicated_improvements": replicated_confirmed,
             "total_wall_minutes": round(total_wall, 4),
             "total_compute_usd": round(total_usd, 6),
+            "experiments_per_hour": (None if exp_per_hr is None else round(exp_per_hr, 4)),
+            "replicated_improvement_hit_rate": (None if rep_hit_rate is None else round(rep_hit_rate, 4)),
+            "replicated_improvement_hit_rate_pct": (None if rep_hit_rate is None else round(100.0 * rep_hit_rate, 2)),
             "minutes_per_confirmed_improvement": (
                 None if min_per_imp is None else round(min_per_imp, 4)
             ),
@@ -598,25 +619,22 @@ def render_markdown_dashboard(
     lines.append("## 1. North-Star Lab Velocity (Measured, Never Projected)")
     lines.append("")
     lines.append(
-        "| Window | Waves | Confirmed Improvements | Wall Minutes | Compute USD | "
+        "| Window | Waves | Confirmed (Replicated) | Exp / Hr | Replicated Hit Rate | Wall Minutes | Compute USD | "
         "Minutes / Confirmed Improvement | USD / Confirmed Improvement | "
         "Control Runs Reused | FN Audits | Total `cp_leak` |"
     )
-    lines.append("|---|---:|---:|---:|---:|---|---|---:|---:|---:|")
-    lines.append(
-        f"| **Cumulative** | {cum['n_waves']} | {cum['confirmed_improvements']} | "
-        f"{cum['total_wall_minutes']:.2f} | ${cum['total_compute_usd']:.4f} | "
-        f"`{cum['minutes_per_confirmed_improvement_display']}` | "
-        f"`{cum['usd_per_confirmed_improvement_display']}` | "
-        f"{cum['control_runs_reused']} | {cum['false_negative_audits']} | {cum['total_cp_leak']} |"
-    )
-    lines.append(
-        f"| **Rolling (last {rolling_window})** | {rol['n_waves']} | {rol['confirmed_improvements']} | "
-        f"{rol['total_wall_minutes']:.2f} | ${rol['total_compute_usd']:.4f} | "
-        f"`{rol['minutes_per_confirmed_improvement_display']}` | "
-        f"`{rol['usd_per_confirmed_improvement_display']}` | "
-        f"{rol['control_runs_reused']} | {rol['false_negative_audits']} | {rol['total_cp_leak']} |"
-    )
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---|---|---:|---:|---:|")
+    for w_lbl, w_obj in (("Cumulative", cum), (f"Rolling (last {rolling_window})", rol)):
+        eph_s = "N/A" if w_obj["experiments_per_hour"] is None else f"{w_obj['experiments_per_hour']:.2f}"
+        rhr_s = _fmt_pct(w_obj["replicated_improvement_hit_rate_pct"])
+        lines.append(
+            f"| **{w_lbl}** | {w_obj['n_waves']} | {w_obj['confirmed_improvements']} ({w_obj['replicated_improvements']}) | "
+            f"{eph_s} | {rhr_s} | "
+            f"{w_obj['total_wall_minutes']:.2f} | ${w_obj['total_compute_usd']:.4f} | "
+            f"`{w_obj['minutes_per_confirmed_improvement_display']}` | "
+            f"`{w_obj['usd_per_confirmed_improvement_display']}` | "
+            f"{w_obj['control_runs_reused']} | {w_obj['false_negative_audits']} | {w_obj['total_cp_leak']} |"
+        )
 
     if summary["integrity_warnings"]:
         lines.append("")
@@ -692,10 +710,13 @@ def render_markdown_dashboard(
 def _load_wins_arg(raw_arg: str) -> Dict[str, Any]:
     if not raw_arg:
         return {}
-    p = Path(raw_arg)
+    s = raw_arg.strip()
+    if s.startswith("{"):
+        return json.loads(s)
+    p = Path(s)
     if p.is_file():
         return json.loads(p.read_text(encoding="utf-8"))
-    return json.loads(raw_arg)
+    return json.loads(s)
 
 
 def _write_or_print_md(md_text: str, render_md: str) -> None:
@@ -723,6 +744,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--wall-minutes", type=float, required=True)
     p_rec.add_argument("--compute-usd", type=float, required=True)
     p_rec.add_argument("--confirmed-improvement", action="store_true")
+    p_rec.add_argument("--replicated", action="store_true", help="Mark as replicated on a 2nd independent training seed")
+    p_rec.add_argument("--replication-seed", type=int, default=None)
     p_rec.add_argument("--paired-virgin-gate-passed", action="store_true")
     p_rec.add_argument("--holm-bonferroni-passed", action="store_true")
     p_rec.add_argument("--raw-p-value", type=float, default=None)
@@ -776,6 +799,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 panel_id=args.panel_id,
                 binary_sha256=args.binary_sha256,
                 notes=args.notes,
+                replicated=args.replicated,
+                replication_seed=args.replication_seed,
             )
         except LedgerValidationError as exc:
             print(f"[fc_lab_ledger] REJECTED: {exc}", file=sys.stderr)

@@ -90,6 +90,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _run([
             "scp", *_ssh_opts(),
             "/home/guido/civ/cpp/patches/headless_cow_fork.diff",
+            "/home/guido/civ/scripts/fc_cf_engine.py",
             "/home/guido/civ/scripts/verify_cow_fork_parity.py",
             str(args.armD_cvfc),
             str(args.test_save),
@@ -122,7 +123,7 @@ for rel in ("host/engine.cpp", "host/headless.h", "host/main.cpp"):
     p.unlink()
     p.write_bytes(data)
 
-# Apply headless_cow_fork.diff cleanly
+# Apply headless_cow_fork.diff cleanly (with deterministic anchor fallback if only Hunk #7 tail has context drift)
 r = subprocess.run(
     ["patch", "-p1", "--forward", "--no-backup-if-mismatch", "-i", "/tmp/v22_cow_stg/headless_cow_fork.diff"],
     cwd=str(sim_dir),
@@ -132,8 +133,61 @@ r = subprocess.run(
 print(r.stdout, flush=True)
 if r.returncode != 0:
     print(r.stderr, flush=True)
-    raise RuntimeError(f"patch failed rc={r.returncode}")
-print("[build-v22-cow] headless_cow_fork.diff applied cleanly!", flush=True)
+    main_cpp = sim_dir / "host/main.cpp"
+    rej = sim_dir / "host/main.cpp.rej"
+    txt = main_cpp.read_text(encoding="utf-8")
+    if rej.is_file() and "OnGameEndFullControl" in rej.read_text(encoding="utf-8"):
+        assert "CivFC::OnGameEndFullControl(final_turn);" in txt, "Missing OnGameEndFullControl anchor"
+        if "CivFC::ForkReset::OnChildExitFlush()" not in txt:
+            txt = txt.replace(
+                "CivFC::OnGameEndFullControl(final_turn);",
+                "CivFC::OnGameEndFullControl(final_turn);\n"
+                "    if (g_is_fork_child) {\n"
+                "        CivFC::ForkReset::OnChildExitFlush();\n"
+                "    } else {\n"
+                "        const double cold_total_wall_s = std::max(0.0, CivFC::ForkReset::MonotonicWallSeconds() - g_proc_start_wall_s);\n"
+                "        CivFC::ForkReset::EmitColdTimingLine(g_cold_load_wall_s, cold_total_wall_s);\n"
+                "    }",
+                1,
+            )
+        # Replace final unlink(run_db.c_str()) before cleanup_cache_dir()
+        anchor_tail = "unlink(run_db.c_str());\n    headless::cleanup_cache_dir();"
+        if anchor_tail in txt:
+            txt = txt.replace(
+                anchor_tail,
+                "if (g_is_fork_child) {\n"
+                "        if (database) database->Close();\n"
+                "        if (!g_child_run_db.empty()) unlink(g_child_run_db.c_str());\n"
+                "    } else {\n"
+                "        unlink(run_db.c_str());\n"
+                "    }\n"
+                "    headless::cleanup_cache_dir();",
+                1,
+            )
+        else:
+            # Handle slightly different tail spacing
+            idx = txt.rfind("unlink(run_db.c_str());")
+            assert idx != -1, "Missing final unlink(run_db.c_str())"
+            txt = (
+                txt[:idx]
+                + "if (g_is_fork_child) {\n"
+                  "        if (database) database->Close();\n"
+                  "        if (!g_child_run_db.empty()) unlink(g_child_run_db.c_str());\n"
+                  "    } else {\n"
+                  "        unlink(run_db.c_str());\n"
+                  "    }"
+                + txt[idx + len("unlink(run_db.c_str());"):]
+            )
+        txt = txt.replace("std::fflush(stdout);\n    _exit(0);", "std::fflush(NULL);\n    _exit(0);", 1)
+        main_cpp.write_text(txt, encoding="utf-8")
+        rej.unlink(missing_ok=True)
+        print("[build-v22-cow] Applied Hunk #7 tail anchors cleanly!", flush=True)
+    else:
+        raise RuntimeError(f"patch failed rc={r.returncode}")
+final_main = (sim_dir / "host/main.cpp").read_text(encoding="utf-8")
+for sym in ("OnChildExitFlush", "EmitCowTimingLine", "EmitColdTimingLine", "g_child_run_db", "fork_branches"):
+    assert sym in final_main, f"Missing expected symbol in patched host/main.cpp: {sym}"
+print("[build-v22-cow] headless_cow_fork.diff applied & all symbols verified!", flush=True)
 '''
         subprocess.run(["ssh", *_ssh_opts(), f"guido@{ip}", "python3 -"], input=install_and_patch, text=True, check=True)
 

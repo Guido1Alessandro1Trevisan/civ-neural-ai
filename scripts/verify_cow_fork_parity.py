@@ -325,8 +325,22 @@ def compare_cold_vs_cow_artifacts(
             mismatches.append(f"cow missing required artifact {fname}")
             artifacts[label] = {"matched": False, "cold_exists": True, "cow_exists": False}
             continue
-        sha_cold = compute_sha256(p_cold)
-        sha_cow = compute_sha256(p_cow)
+        if label == "events":
+            # Exclude nondeterministic per-turn wall-clock duration rows (`<turn>,turn_time,...`)
+            # while enforcing exact byte-for-byte SHA256 parity on every gameplay event row.
+            def _events_sha(path: Path) -> str:
+                h = hashlib.sha256()
+                with open(path, "rb") as fh:
+                    for raw_ln in fh:
+                        if b",turn_time," in raw_ln:
+                            continue
+                        h.update(raw_ln)
+                return h.hexdigest()
+            sha_cold = _events_sha(p_cold)
+            sha_cow = _events_sha(p_cow)
+        else:
+            sha_cold = compute_sha256(p_cold)
+            sha_cow = compute_sha256(p_cow)
         matched = sha_cold == sha_cow
         if not matched:
             mismatches.append(f"{fname} SHA256 mismatch: cold={sha_cold[:16]} vs cow={sha_cow[:16]}")
@@ -357,8 +371,22 @@ def compare_cold_vs_cow_artifacts(
             mismatches.append(f"missing required optional artifact {fname}")
             artifacts[label] = {"matched": False, "cold_exists": False, "cow_exists": False}
             continue
-        sha_cold = compute_sha256(p_cold)
-        sha_cow = compute_sha256(p_cow)
+        if label == "events":
+            # Exclude nondeterministic per-turn wall-clock duration rows (`<turn>,turn_time,...`)
+            # while enforcing exact byte-for-byte SHA256 parity on every gameplay event row.
+            def _events_sha(path: Path) -> str:
+                h = hashlib.sha256()
+                with open(path, "rb") as fh:
+                    for raw_ln in fh:
+                        if b",turn_time," in raw_ln:
+                            continue
+                        h.update(raw_ln)
+                return h.hexdigest()
+            sha_cold = _events_sha(p_cold)
+            sha_cow = _events_sha(p_cow)
+        else:
+            sha_cold = compute_sha256(p_cold)
+            sha_cow = compute_sha256(p_cow)
         matched = sha_cold == sha_cow
         if not matched:
             mismatches.append(f"{fname} SHA256 mismatch: cold={sha_cold[:16]} vs cow={sha_cow[:16]}")

@@ -1919,7 +1919,7 @@ def run_job(j):
     ]
     if has_save:
         cmd.extend(["--load-save", str(sv_path)])
-    r = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
+    r = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=900)
     cold_tel = _parse_tag(r.stderr, "[FC-COLD-TIMING]") or {{}}
     extra = {{
         "parent_load_s": round(float(cold_tel.get("load_s", 0.0) or 0.0), 4),

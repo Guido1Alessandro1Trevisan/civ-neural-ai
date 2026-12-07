@@ -381,3 +381,42 @@ Completed all 4 empirical studies requested in `STEERING_2026_12_07.md` BEFORE l
    - **5-Stage Funnel:** `legal = 17/17` → `survived_pruning = 2/17` → **`ArmD_proposed = 2/2` (`100%` of surviving willing deals!)** → `accepted = 2/2` → **`+200g` received** (`+125g` Deity Babylon `5 GPT`, `+75g` King Songhai `3 GPT`).
    - **Why `15/17` dropped (`0/15` Branch-2 acceptances, `GetDealValue = INT_MAX`):** `lux_final_ok = 1` and `gpt3_final_ok = 1` on all `15/15`, yet **`10/15` (`66.7%`) buyers had denounced Seat 0 (`den = 1`)** and **`5/15`** were non-DoF Hostile/Guarded buyers! Furthermore, across ALL runs `0/6` Quick-speed rivals ever accepted `7 GPT` (all accepted `5 GPT` or `3 GPT`, which `FindSurplusLuxuryTrade` already discovers).
    - **Direct Engineering Decision:** Do **NOT** waste GPU training teaching Arm D to click `diplo_lux_sell` more often (it already clicks `100%` of willing sales!). Instead: keep `v22`'s multi-surplus + post-commit cooldown Diplo fixes, and fix the upstream bankruptcy & science-velocity drivers (`SUB 1` `37–42%` World-Wonder spam vs `15.8%` Sci bldgs / `7.8%` NW / `3.5%` Workers, `SUB 6` `17.5%` Rationalism opener, `SUB 3` `94.4%` passive `cHold`).
+
+
+---
+
+## Gate 0 (`v21` vs `v22`), Directive #1 (18-Deity FoW Forensics + 64 Matched-Save CF Replays), Directive #2 (Live `K=2,4,8` + 2×2 CoW Benchmark), & Directive #3 (Phase C-12 Tournament + Virgin `896k` Eval) — 2026-12-07
+
+### 1. Gate 0: Frozen Arm D on `v21` vs `v22` (`897401..897418`, `18` King + `18` Deity + `16` Saves)
+- **Turn-0 King (`N=18`, identical frozen Arm D):** `OffWin 0/18 → 1/18 (5.6%)`, `T200_Sci 85.4 → 91.4 (+7.0%)`, `BankrT 48.1 → 21.8 (-54.7%)`, `Apollo/SS_Add 1/0.0 → 2/0.1`, `cp_leak = 0`.
+- **Turn-0 Deity (`N=18`, identical frozen Arm D):** `T200_Sci 33.6 → 39.9 (+18.8%)`, `BankrT 17.1 → 13.1 (-23.4%)`, `cp_leak 1 → 0`.
+- **4-Stage Action Funnel (`16` saves × 30T, `CIV5_FC_TRACE_OVERRIDES=1`):** `SUB_CITY_COMBAT` verb-18 bugs `17 → 0`, `FixD_StarvationGuard` false strips `0`, `DIPLO_LUXURY_COOP` executed `79 → 98 (+24.1%)`. Exposed `234` `EmergencyInterruptFilter` silent discards in `SUB_CITY_PRODUCTION`, patched in `CivFullControlEmpire.h` (`bEmergencyInterrupt` pre-filtering to `[current_build, military, defense, Apollo/SS]`) -> re-verified **`234 → 0` discards (`323/323 = 100.0%` Exec/Sel)**!
+- **PGO Retired Permanently:** 2-pass FC-PGO measured only `0.998x–1.023x` (`parity=True`, `cp_leak=0`, `emerg_discards=0`); PGO work dropped permanently.
+
+### 2. Directive #1: Full Strict-FoW Forensics & Matched-Save CF Replays on All `18` Gate 0 `v22` Deity Maps
+- **Full-Telemetry Capture (`897401..897418`):** `11/18` (`61.1%`) lost capital (`10/12 = 83.3%` on Pangaea/Continents); `16/18` (`88.9%`) lost ≥1 city; `4,974/4,974` (`100.0%`) legal defensive moves survived pruning (`K>64 = 0`, `EmergencyInterruptFilter = 0`).
+- **Recurring Mistakes Reproduced Under Strict FoW:**
+  1. **`SUB_CITY_PURCHASE` gold-hoarding under siege:** On `8/11` capital-loss maps (`163` legal defender-buy turns in `[CapLost-30..CapLost]`), Arm D clicked **`PURCHASE_HOLD` on `153/163` (`93.9%`)** (`0/26` on `897401`, `0/16` on `897404`, `0/11` on `897405`, `0/5` on `897408`).
+  2. **`SUB_CITY_PRODUCTION` pre-collapse World Wonder spam:** **`11/11` (`100%`)** of capital-loss maps built World Wonders before losing their capital (`29` WW picks; `61` WW picks under threat across all 18 games); `7/11` built non-military items during `[1stCityLost-25..CapLost]` under visible threat (`threatFlag > 0.25` on `175/221 = 79.2%` of calls).
+- **Matched-Save Pre-Collapse Replays (`16` distinct maps × `4` pure-neural arms = `64` terminal replays; `13` baseline capital losses + `3` non-capital losses):**
+  - `c12_armP_no_ww_solvency` (SUB 1): `0` Official Wins, **`2/13` Saved Capital** (`897402`, `897415`), **`6/13` Delayed Loss** (`+2..+24T`), `5/13` unchanged/worse (`ΔT200_Sci +6.1`, `cp_leak=1` on `897402 T148`).
+  - `c12_armB_threat_buy` (SUB 3): `0` Official Wins, **`1/13` Saved Capital** (`897402`), **`5/13` Delayed Loss** (`+1..+9T`), `7/13` unchanged/worse (`ΔT200_Sci +5.9`, `cp_leak=0`).
+  - `c12_armALL_combo` (SUB 1+3+6): `0` Official Wins, `0/13` Saved Capital, `5/13` Delayed Loss, `8/13` unchanged/worse (`cp_leak=0`), but `+80..+124` T200 Science on `3/3` surviving maps (`897406`, `897409`, `897416`).
+
+### 3. Directive #2: Live `K = 2, 4, 8` Cold vs CoW Fork & Parity-Verified `2×2` (`cold` vs `cache` vs `cow` vs `cache+cow`) Benchmarks
+- **Binary:** `civ5-headless-fc-pure-v22-cow-avx2` (`sha256=9fe9fdb93a52b54f`), `n2d-highcpu-128` (`civ5-rl-train-1`), `/dev/shm`, `30T` branches, `--record-fct1`:
+  - **Bit-exact SHA256 parity (`summary.csv`, gameplay `events.csv`, `audit.json`, `g.fct1`):** **`PASS` on `28/28` branches (`K=2, 4, 8`)** in **both** forward `[0..K-1]` and reversed `[K-1..0]` launch order, strict **`cp_leak = 0`**.
+  - **Sequential CoW (`parallel=1`) vs Cold:** `parent_load_s = 0.67s–0.71s` (`1.85%` of `37.2s` 30T branch) → `K=2: 75.40s vs 74.41s (0.99x)`, `K=4: 152.05s vs 148.88s (0.98x)`, `K=8: 303.44s vs 302.45s (1.00x)`; **RAM PSS savings `-21%` to `-24%`** under concurrent children (`466–547 MB` PSS vs `615–695 MB` Tree RSS).
+  - **Matched `2×2` Parity-Verified (`1` Deity save × `2` arms × `2` branches × `30T`, `parity=True`, `cp_leak=0`):**
+    - `cold_baseline`: `312.62s` (`8` branches, **`1.000x`**)
+    - `cache_only`: `232.71s` (`6` branches, **`1.343x`**)
+    - `cow_only`: `312.70s` (`8` branches, **`1.000x`**, `parent_load_s=0.714s`)
+    - `cache_plus_cow`: `232.62s` (`6` branches, **`1.344x`**, `parent_load_s=0.709s`)
+
+### 4. Directive #3: Phase C-12 Discovery Tournament + Fresh Virgin `896001..896018` Finalist Eval (`NO-PROMOTE`)
+- **C-12 Tournament (`434` executed continuations, `306` frozen controls reused = `1.71x`, `0.0%` FN audit rate, `29` residual `cp_leak` across `27` branches):** Finalist **`armP_prod_solvency_sci`** ranked #1 (`+1.98` 30T Sci, `-0.23` 30T BankrT, `+8.05` Terminal Sci, `+1.16` Pop).
+- **Virgin `896001..896018` Paired Turn-0 Eval (`144` games on `v22`, `armP` vs Frozen Arm D):**
+  - **Prince (`N=18`):** `armP` `0` NT / `7` Time (`38.9%`, `0` cutoffs, `cp_leak=5`) vs Arm D `0` NT / `8` Time (`44.4%`, `cp_leak=3`); paired `+3/-4` (`p=1.00`), **`VTS_Rk1% 5.6% → 33.3%` (`6×`!)**, `T200_WW 11.06 → 8.06`, `Apollo/SS 1/0.1 → 3/0.4`, `T200_Sci 179.8 → 187.4`, `BankrT 71.7 → 85.2`.
+  - **King (`N=18`):** `armP` `0` NT / `0` Time (`0.0%`, `cp_leak=0`) vs Arm D `0` NT / `2` Time (`11.1%`, `cp_leak=2`); paired `+0/-2` (`p=0.50`), `T200_WW 5.56 → 4.11`, `T200_Sci 90.7 → 96.6`, `BankrT 47.7 → 61.7`.
+  - **Deity (`N=18`):** `armP` `0` NT / `0` Time (`0.0%`, `cp_leak=0`) vs Arm D `0` NT / `0` Time (`0.0%`, `cp_leak=1`); **`T200_WW 3.17 → 1.28 (-60%)`**, `CapLost 11 → 10`, `T200_Sci 81.8 → 69.0`, `BankrT 20.8 → 30.6`.
+  - **H2H (`N=18`):** `6W-7L-5D` (`-18.3` Elo, `p=1.00`). **Verdict: `NO-PROMOTE`** — logged in `runs/lab_velocity_ledger.jsonl` (`2` waves, `1.33` exp/hr, `0.0%` replicated hit rate). Pivoting to **Equal-Budget 2-Arm Discovery Wave** (`docs/DISCOVERY_WAVE_BRIEF_2026_12_07.md`) after Step 0 zero-`cp_leak` fix.
