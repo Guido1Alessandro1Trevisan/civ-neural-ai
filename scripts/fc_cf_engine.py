@@ -269,6 +269,12 @@ class BranchResult:
     wall_s: float = 0.0
     from_control_cache: bool = False
     control_cache_key: str = ""
+    parent_load_s: float = 0.0
+    peak_rss_mb: float = 0.0
+    peak_pss_mb: float = 0.0
+    cow_fork_used: bool = False
+    cow_group_wall_s: float = 0.0
+    cow_fork_wall_s: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return dataclasses.asdict(self)
@@ -1488,6 +1494,133 @@ def estimate_cow_fork_speedup(
     }
 
 
+def compute_amdahl_cow_speedup(
+    k_branches: int,
+    *,
+    load_share: float = 45.0738 / (45.0738 + 30.0 * 1.1268),
+) -> float:
+    """Return Amdahl speedup `1 / (f/K + (1 - f))` for `K` branches under cold load share `f`.
+
+    Under the live 30T profile load share (`f ≈ 0.5714`), yields ~1.400x at K=2, ~1.750x at K=4,
+    ~2.000x at K=8, and ~2.333x asymptotically.
+    """
+    k = max(1, int(k_branches))
+    f = min(0.999999, max(0.0, float(load_share)))
+    return round(1.0 / ((f / float(k)) + (1.0 - f)), 4)
+
+
+_KV_TOKEN_RE = re.compile(r"([A-Za-z0-9_]+)=([^\s]+)")
+
+
+def _parse_tagged_kv_line(text: str, tag: str) -> Optional[Dict[str, str]]:
+    if not text:
+        return None
+    found: Optional[Dict[str, str]] = None
+    for line in text.splitlines():
+        idx = line.find(tag)
+        if idx >= 0:
+            payload = line[idx + len(tag) :]
+            kv = {m.group(1): m.group(2) for m in _KV_TOKEN_RE.finditer(payload)}
+            if kv:
+                found = kv
+    return found
+
+
+def parse_cow_timing_stderr(stderr_text: str) -> Optional[Dict[str, Any]]:
+    """Parse `[FC-COW-TIMING] parent_load_s=... total_wall_s=... max_rss_kb=...` from C++ stderr.
+
+    Falls back gracefully to `[headless-cow-fork]` if an older binary without `[FC-COW-TIMING]` ran.
+    """
+    kv = _parse_tagged_kv_line(stderr_text, "[FC-COW-TIMING]")
+    if kv is not None:
+        def _f(key: str, default: float = 0.0) -> float:
+            try:
+                return float(kv[key])
+            except Exception:
+                return default
+
+        def _i(key: str, default: int = 0) -> int:
+            try:
+                return int(float(kv[key]))
+            except Exception:
+                return default
+
+        max_rss_kb = _i("max_rss_kb", 0)
+        parent_rss_kb = _i("parent_max_rss_kb", 0)
+        child_rss_kb = _i("child_max_rss_kb", 0)
+        tree_pss_kb = _i("peak_tree_pss_kb", 0)
+        return {
+            "source": "FC-COW-TIMING",
+            "save_id": kv.get("save_id", ""),
+            "branches": _i("branches", 0),
+            "parallel": _i("parallel", 1),
+            "failed": _i("failed", 0),
+            "parent_load_s": round(_f("parent_load_s", 0.0), 4),
+            "fork_wall_s": round(_f("fork_wall_s", 0.0), 4),
+            "total_wall_s": round(_f("total_wall_s", 0.0), 4),
+            "max_rss_kb": max_rss_kb,
+            "peak_rss_mb": round(max_rss_kb / 1024.0, 2),
+            "parent_max_rss_kb": parent_rss_kb,
+            "parent_max_rss_mb": round(parent_rss_kb / 1024.0, 2),
+            "child_max_rss_kb": child_rss_kb,
+            "child_max_rss_mb": round(child_rss_kb / 1024.0, 2),
+            "peak_tree_pss_kb": tree_pss_kb,
+            "peak_tree_pss_mb": round(tree_pss_kb / 1024.0, 2),
+        }
+
+    legacy = _parse_tagged_kv_line(stderr_text, "[headless-cow-fork]")
+    if legacy is not None and "fork_wall_s" in legacy:
+        try:
+            fw = float(legacy.get("fork_wall_s", 0.0))
+        except Exception:
+            fw = 0.0
+        return {
+            "source": "headless-cow-fork",
+            "save_id": legacy.get("save_id", ""),
+            "branches": int(float(legacy.get("branches", 0) or 0)),
+            "parallel": int(float(legacy.get("parallel", 1) or 1)),
+            "failed": int(float(legacy.get("failed", 0) or 0)),
+            "parent_load_s": None,
+            "fork_wall_s": round(fw, 4),
+            "total_wall_s": None,
+            "max_rss_kb": 0,
+            "peak_rss_mb": 0.0,
+            "parent_max_rss_kb": 0,
+            "parent_max_rss_mb": 0.0,
+            "child_max_rss_kb": 0,
+            "child_max_rss_mb": 0.0,
+            "peak_tree_pss_kb": 0,
+            "peak_tree_pss_mb": 0.0,
+        }
+    return None
+
+
+def parse_cold_timing_stderr(stderr_text: str) -> Optional[Dict[str, Any]]:
+    """Parse `[FC-COLD-TIMING] load_s=... total_wall_s=... max_rss_kb=...` from C++ stderr."""
+    kv = _parse_tagged_kv_line(stderr_text, "[FC-COLD-TIMING]")
+    if kv is None:
+        return None
+    try:
+        load_s = float(kv.get("load_s", 0.0))
+    except Exception:
+        load_s = 0.0
+    try:
+        total_s = float(kv.get("total_wall_s", 0.0))
+    except Exception:
+        total_s = 0.0
+    try:
+        max_rss_kb = int(float(kv.get("max_rss_kb", 0)))
+    except Exception:
+        max_rss_kb = 0
+    return {
+        "source": "FC-COLD-TIMING",
+        "load_s": round(load_s, 4),
+        "total_wall_s": round(total_s, 4),
+        "max_rss_kb": max_rss_kb,
+        "peak_rss_mb": round(max_rss_kb / 1024.0, 2),
+    }
+
+
 class SpotFleetRunner:
     """Dispatches `BranchTask` batches across our 7-VM Spot CPU fleet with unconditional `finally:` stop."""
 
@@ -1654,7 +1787,7 @@ class SpotFleetRunner:
             )
 
         runner_py = f"""
-import concurrent.futures, csv, json, os, shutil, subprocess, time
+import concurrent.futures, csv, json, os, re, shutil, subprocess, time
 from pathlib import Path
 
 BIN = {self.manifest.binary!r}
@@ -1667,12 +1800,24 @@ COW_FORK = {self.cow_fork!r}
 COW_FORK_PARALLEL = {self.cow_fork_parallel!r}
 COW_FORK_DB_MODE = {self.cow_fork_db_mode!r}
 
+_KV_RE = re.compile(r"([A-Za-z0-9_]+)=([^\\s]+)")
+
+def _parse_tag(stderr_text, tag):
+    found = None
+    for ln in (stderr_text or "").splitlines():
+        idx = ln.find(tag)
+        if idx >= 0:
+            kv = {{m.group(1): m.group(2) for m in _KV_RE.finditer(ln[idx + len(tag):])}}
+            if kv:
+                found = kv
+    return found
+
 lua_flags = []
 for sub in ("1-base", "2-expansion1", "3-expansion2", "4-maps", "5-community-patch"):
     if (LUA / sub).is_dir():
         lua_flags.extend(["--scripts", str(LUA / sub)])
 
-def parse_branch_outputs(j, sc, ev, aud, rc, wall_s, strict_audit_enabled):
+def parse_branch_outputs(j, sc, ev, aud, rc, wall_s, strict_audit_enabled, extra_tel=None):
     cp_leak, orders_neural, forced_actions, fow_viol = 0, 0, 0, 0
     if aud.is_file():
         try:
@@ -1731,7 +1876,7 @@ def parse_branch_outputs(j, sc, ev, aud, rc, wall_s, strict_audit_enabled):
                 "cities": float(sl.get("cities", 0) or 0),
                 "bankrupt_turns": float(sb),
             }}
-    return {{
+    row_out = {{
         "save_id": j["save_id"], "seed": j["seed"], "map_name": j["map_name"], "difficulty": j["difficulty"],
         "save_t": j["save_t"], "intervention": j["intervention"], "is_baseline": j["is_baseline"],
         "forced_probe_arm": j["forced_probe_arm"], "branch_idx": j["branch_idx"], "rung": j["rung"],
@@ -1740,8 +1885,11 @@ def parse_branch_outputs(j, sc, ev, aud, rc, wall_s, strict_audit_enabled):
         "cp_leak": cp_leak, "forced_probe_actions": forced_actions, "fow_violations": fow_viol,
         "orders_neural": orders_neural, "strict_audit_enabled": strict_audit_enabled,
         "metrics": {{"emp_sci": emp_sci, "city_sci": emp_sci / max(1.0, cities), "pop": pop, "bankrupt_turns": float(bankr), "gold_received": 0.0, "cities": cities}},
-        "horizon_snapshots": snaps, "wall_s": round(wall_s, 2),
+        "horizon_snapshots": snaps, "wall_s": round(wall_s, 3),
     }}
+    if extra_tel:
+        row_out.update(extra_tel)
+    return row_out
 
 def run_job(j):
     t0 = time.monotonic()
@@ -1759,19 +1907,27 @@ def run_job(j):
         env["MIMALLOC_PURGE_DELAY"] = "-1"
     env.update(j["env"])
     env["CIV5_FC_AUDIT_PATH"] = str(aud)
+    sv_path = (SAVE_DIR / j["save_file"]) if j["save_file"] else None
+    has_save = bool(sv_path is not None and sv_path.is_file())
+    sim_turns = max(1, int(j["target_turn"]) - int(j["save_t"])) if has_save else int(j["target_turn"])
     cmd = [
         BIN, "--db", str(db), "--text-db", "", "--logs", "", *lua_flags,
         "--map", j["map_name"], "--size", "WORLDSIZE_SMALL", "--speed", "GAMESPEED_QUICK",
         "--handicap", "HANDICAP_PRINCE", "--players", "6",
-        "--turns", str(j["target_turn"]), "--seed", str(j["game_seed"]),
+        "--turns", str(sim_turns), "--seed", str(j["game_seed"]),
         "--summary", str(sc), "--events", str(ev),
     ]
-    if j["save_file"]:
-        sv_path = SAVE_DIR / j["save_file"]
-        if sv_path.is_file():
-            cmd.extend(["--load-save", str(sv_path)])
+    if has_save:
+        cmd.extend(["--load-save", str(sv_path)])
     r = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
-    row = parse_branch_outputs(j, sc, ev, aud, r.returncode, time.monotonic() - t0, env.get("CIV5_FC_STRICT_AUDIT") == "1")
+    cold_tel = _parse_tag(r.stderr, "[FC-COLD-TIMING]") or {{}}
+    extra = {{
+        "parent_load_s": round(float(cold_tel.get("load_s", 0.0) or 0.0), 4),
+        "peak_rss_mb": round(float(cold_tel.get("max_rss_kb", 0.0) or 0.0) / 1024.0, 2),
+        "peak_pss_mb": round(float(cold_tel.get("max_rss_kb", 0.0) or 0.0) / 1024.0, 2),
+        "cow_fork_used": False,
+    }}
+    row = parse_branch_outputs(j, sc, ev, aud, r.returncode, time.monotonic() - t0, env.get("CIV5_FC_STRICT_AUDIT") == "1", extra_tel=extra)
     shutil.rmtree(work, ignore_errors=True)
     return row
 
@@ -1802,9 +1958,10 @@ def run_cow_group(grp, per_group_parallel):
         ow = benv.get("CIV5_FC_OPP_WEIGHTS", "")
         if ow:
             opp_counts[ow] = opp_counts.get(ow, 0) + 1
+        sim_turns = max(1, int(j["target_turn"]) - int(j["save_t"]))
         branches.append({{
             "branch_id": f"{{j['save_id']}}_{{j['intervention']}}_b{{j['branch_idx']}}_j{{j['job_idx']}}",
-            "turns": int(j["target_turn"]),
+            "turns": sim_turns,
             "game_seed": int(j["game_seed"]),
             "reseed": False,
             "summary": str(sc),
@@ -1843,21 +2000,38 @@ def run_cow_group(grp, per_group_parallel):
     if parent_ow:
         penv["CIV5_FC_OPP_WEIGHTS"] = parent_ow
 
+    parent_sim_turns = max(1, int(first["target_turn"]) - int(first["save_t"]))
     cmd = [
         BIN, "--db", str(db), "--text-db", "", "--logs", "", *lua_flags,
         "--map", first["map_name"], "--size", "WORLDSIZE_SMALL", "--speed", "GAMESPEED_QUICK",
         "--handicap", "HANDICAP_PRINCE", "--players", "6",
-        "--turns", str(first["target_turn"]), "--seed", str(first["game_seed"]),
+        "--turns", str(parent_sim_turns), "--seed", str(first["game_seed"]),
         "--load-save", str(sv_path),
         "--fork-branches", str(mpath),
         "--fork-parallel", str(max(1, int(per_group_parallel))),
     ]
     r = subprocess.run(cmd, env=penv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=max(600, 120 * len(grp)))
-    dt_each = (time.monotonic() - t0) / max(1, len(grp))
+    grp_wall_s = time.monotonic() - t0
+    dt_each = grp_wall_s / max(1, len(grp))
+    cow_tel = _parse_tag(r.stderr, "[FC-COW-TIMING]") or _parse_tag(r.stderr, "[headless-cow-fork]") or {{}}
+    p_load_s = round(float(cow_tel.get("parent_load_s", 0.0) or 0.0), 4)
+    f_wall_s = round(float(cow_tel.get("fork_wall_s", 0.0) or 0.0), 4)
+    if p_load_s <= 0.0 and f_wall_s > 0.0 and grp_wall_s > f_wall_s:
+        p_load_s = round(grp_wall_s - f_wall_s, 4)
+    max_rss_mb = round(float(cow_tel.get("max_rss_kb", 0.0) or 0.0) / 1024.0, 2)
+    peak_pss_mb = round(float(cow_tel.get("peak_tree_pss_kb", 0.0) or 0.0) / 1024.0, 2)
+    extra = {{
+        "parent_load_s": p_load_s,
+        "peak_rss_mb": max_rss_mb,
+        "peak_pss_mb": peak_pss_mb if peak_pss_mb > 0.0 else max_rss_mb,
+        "cow_fork_used": True,
+        "cow_group_wall_s": round(grp_wall_s, 3),
+        "cow_fork_wall_s": f_wall_s,
+    }}
     rows_out = []
     for j, sc, ev, aud, strict_on in out_paths:
         br_rc = 0 if (r.returncode == 0 and sc.is_file()) else (r.returncode if r.returncode != 0 else 1)
-        rows_out.append(parse_branch_outputs(j, sc, ev, aud, br_rc, dt_each, strict_on))
+        rows_out.append(parse_branch_outputs(j, sc, ev, aud, br_rc, dt_each, strict_on, extra_tel=extra))
     shutil.rmtree(gdir, ignore_errors=True)
     return rows_out
 
@@ -2676,6 +2850,31 @@ class CounterfactualEngine:
             ),
         }
 
+        cow_exec = [r for r in executed_results if r.cow_fork_used]
+        cold_exec = [r for r in executed_results if not r.cow_fork_used]
+        cow_fork_telemetry = {
+            "cow_fork_branches": len(cow_exec),
+            "cold_launch_branches": len(cold_exec),
+            "mean_parent_load_s": round(
+                float(np.mean([r.parent_load_s for r in executed_results if r.parent_load_s > 0.0]))
+                if any(r.parent_load_s > 0.0 for r in executed_results)
+                else 0.0,
+                4,
+            ),
+            "max_peak_rss_mb": round(
+                max((r.peak_rss_mb for r in executed_results), default=0.0), 2
+            ),
+            "max_peak_pss_mb": round(
+                max((r.peak_pss_mb for r in executed_results), default=0.0), 2
+            ),
+            "mean_cow_group_wall_s": round(
+                float(np.mean([r.cow_group_wall_s for r in cow_exec if r.cow_group_wall_s > 0.0]))
+                if any(r.cow_group_wall_s > 0.0 for r in cow_exec)
+                else 0.0,
+                3,
+            ),
+        }
+
         summary = {
             "experiment": self.manifest.name,
             "description": self.manifest.description,
@@ -2696,6 +2895,7 @@ class CounterfactualEngine:
             "integrity": integrity,
             "prefix_savings": prefix_savings,
             "control_cache": control_cache_stats,
+            "cow_fork_telemetry": cow_fork_telemetry,
             "screening": screening_report,
             "adaptive_branching": adaptive_stats,
             "arm_summaries": arm_summaries,

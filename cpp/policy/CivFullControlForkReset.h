@@ -45,6 +45,8 @@
 #include <vector>
 
 #if defined(__unix__) || defined(__APPLE__)
+#include <sys/resource.h>
+#include <time.h>
 #include <unistd.h>
 extern char** environ;
 #endif
@@ -734,6 +736,151 @@ inline bool CheckSingleThreadedPreFork(int* outThreadCount = NULL) {
         *outThreadCount = threads;
     }
     return threads <= 1;
+}
+
+// ============================================================================
+// Timing & RSS / CoW PSS Telemetry Helpers (getrusage + /proc smaps_rollup)
+// ============================================================================
+
+inline double MonotonicWallSeconds() {
+#if defined(__unix__) || defined(__APPLE__)
+    struct timespec ts;
+    std::memset(&ts, 0, sizeof(ts));
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
+    }
+#endif
+    return 0.0;
+}
+
+inline long ReadSelfMaxRssKb() {
+#if defined(__unix__) || defined(__APPLE__)
+    struct rusage ru;
+    std::memset(&ru, 0, sizeof(ru));
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+#if defined(__APPLE__)
+        return static_cast<long>(ru.ru_maxrss / 1024L);
+#else
+        return static_cast<long>(ru.ru_maxrss);
+#endif
+    }
+#endif
+    return 0L;
+}
+
+inline long ReadChildrenMaxRssKb() {
+#if defined(__unix__) || defined(__APPLE__)
+    struct rusage ru;
+    std::memset(&ru, 0, sizeof(ru));
+    if (getrusage(RUSAGE_CHILDREN, &ru) == 0) {
+#if defined(__APPLE__)
+        return static_cast<long>(ru.ru_maxrss / 1024L);
+#else
+        return static_cast<long>(ru.ru_maxrss);
+#endif
+    }
+#endif
+    return 0L;
+}
+
+struct PidMemorySample {
+    long rss_kb;
+    long pss_kb;
+    long hwm_kb;
+
+    PidMemorySample() : rss_kb(0L), pss_kb(0L), hwm_kb(0L) {}
+};
+
+inline PidMemorySample ReadPidMemoryKb(long pid) {
+    PidMemorySample sample;
+#if defined(__linux__)
+    char pathBuf[128];
+    char line[256];
+    if (pid <= 0) {
+        std::snprintf(pathBuf, sizeof(pathBuf), "/proc/self/smaps_rollup");
+    } else {
+        std::snprintf(pathBuf, sizeof(pathBuf), "/proc/%ld/smaps_rollup", pid);
+    }
+    std::FILE* fp = std::fopen(pathBuf, "rb");
+    if (fp != NULL) {
+        while (std::fgets(line, sizeof(line), fp) != NULL) {
+            if (std::strncmp(line, "Rss:", 4) == 0) {
+                sample.rss_kb = std::strtol(line + 4, NULL, 10);
+            } else if (std::strncmp(line, "Pss:", 4) == 0) {
+                sample.pss_kb = std::strtol(line + 4, NULL, 10);
+            }
+        }
+        std::fclose(fp);
+    }
+
+    if (pid <= 0) {
+        std::snprintf(pathBuf, sizeof(pathBuf), "/proc/self/status");
+    } else {
+        std::snprintf(pathBuf, sizeof(pathBuf), "/proc/%ld/status", pid);
+    }
+    fp = std::fopen(pathBuf, "rb");
+    if (fp != NULL) {
+        while (std::fgets(line, sizeof(line), fp) != NULL) {
+            if (std::strncmp(line, "VmHWM:", 6) == 0) {
+                sample.hwm_kb = std::strtol(line + 6, NULL, 10);
+            } else if (sample.rss_kb <= 0L && std::strncmp(line, "VmRSS:", 6) == 0) {
+                sample.rss_kb = std::strtol(line + 6, NULL, 10);
+            }
+        }
+        std::fclose(fp);
+    }
+    if (sample.pss_kb <= 0L && sample.rss_kb > 0L) {
+        sample.pss_kb = sample.rss_kb;
+    }
+#else
+    (void)pid;
+    sample.hwm_kb = ReadSelfMaxRssKb();
+    sample.rss_kb = sample.hwm_kb;
+    sample.pss_kb = sample.hwm_kb;
+#endif
+    return sample;
+}
+
+inline long SampleProcessTreePssKb(long parentPid, const std::vector<long>& activeChildPids) {
+    long totalPss = 0L;
+    const PidMemorySample pSample = ReadPidMemoryKb(parentPid);
+    totalPss += (pSample.pss_kb > 0L) ? pSample.pss_kb : pSample.rss_kb;
+    for (size_t i = 0; i < activeChildPids.size(); ++i) {
+        const PidMemorySample cSample = ReadPidMemoryKb(activeChildPids[i]);
+        totalPss += (cSample.pss_kb > 0L) ? cSample.pss_kb : cSample.rss_kb;
+    }
+    return totalPss;
+}
+
+inline void EmitCowTimingLine(const std::string& saveId,
+                              size_t branches,
+                              int parallel,
+                              int failed,
+                              double parentLoadS,
+                              double forkWallS,
+                              double totalWallS,
+                              long peakTreePssKb) {
+    const long parentMaxRssKb = ReadSelfMaxRssKb();
+    const long childMaxRssKb  = ReadChildrenMaxRssKb();
+    const long maxRssKb       = (parentMaxRssKb >= childMaxRssKb) ? parentMaxRssKb : childMaxRssKb;
+    std::fprintf(stderr,
+                 "[FC-COW-TIMING] save_id=%s branches=%zu parallel=%d failed=%d "
+                 "parent_load_s=%.4f fork_wall_s=%.4f total_wall_s=%.4f "
+                 "max_rss_kb=%ld parent_max_rss_kb=%ld child_max_rss_kb=%ld peak_tree_pss_kb=%ld\n",
+                 saveId.c_str(), branches, parallel, failed,
+                 parentLoadS < 0.0 ? 0.0 : parentLoadS,
+                 forkWallS < 0.0 ? 0.0 : forkWallS,
+                 totalWallS < 0.0 ? 0.0 : totalWallS,
+                 maxRssKb, parentMaxRssKb, childMaxRssKb, peakTreePssKb);
+}
+
+inline void EmitColdTimingLine(double loadWallS, double totalWallS) {
+    const long maxRssKb = ReadSelfMaxRssKb();
+    std::fprintf(stderr,
+                 "[FC-COLD-TIMING] load_s=%.4f total_wall_s=%.4f max_rss_kb=%ld\n",
+                 loadWallS < 0.0 ? 0.0 : loadWallS,
+                 totalWallS < 0.0 ? 0.0 : totalWallS,
+                 maxRssKb);
 }
 
 // ============================================================================
