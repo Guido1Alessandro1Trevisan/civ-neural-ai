@@ -41,7 +41,7 @@ DEFAULT_FLEET: Tuple[Tuple[str, str], ...] = (
 GCP_ACCOUNT = os.environ.get("CIV5_GCP_ACCOUNT", "")
 GCP_PROJECT = os.environ.get("CIV5_GCP_PROJECT", "reinforcenow")
 SSH_KEY = str(Path.home() / ".ssh" / "civ5_gcp_ed25519")
-DEFAULT_BIN = "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v20-avx2"
+DEFAULT_BIN = "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v21-avx2"
 DEFAULT_DB = "/home/guido/civ5-work/data/equal.db"
 DEFAULT_LUA = "/home/guido/civ5-work/data/lua"
 
@@ -145,14 +145,29 @@ def _start_and_prepare_vm(
         )
         ip = d.stdout.strip()
         if ip:
+            local_bin = REPO_ROOT / "runs" / "bin" / Path(binary).name
+            expected_sha = ""
+            if local_bin.is_file():
+                import hashlib
+                expected_sha = hashlib.sha256(local_bin.read_bytes()).hexdigest()
+            chk_cmd = (
+                f"if [ -x {binary} ]; then sha256sum {binary} | awk '{{print $1}}'; else echo NEED_BIN; fi"
+            )
             chk = subprocess.run(
-                [*_ssh_base(ip), f"test -x {binary} && echo READY"],
+                [*_ssh_base(ip), chk_cmd],
                 capture_output=True,
                 text=True,
             )
-            if chk.returncode == 0 and "READY" in chk.stdout:
+            rem_out = chk.stdout.strip()
+            if chk.returncode == 0 and rem_out != "NEED_BIN" and (not expected_sha or rem_out == expected_sha):
                 break
-            elif chk.returncode == 0:
+            elif chk.returncode == 0 and local_bin.is_file():
+                reason = "missing" if rem_out == "NEED_BIN" else f"stale sha ({rem_out[:12]} != {expected_sha[:12]})"
+                print(f"[fleet] {name} uploading verified binary {local_bin.name} ({reason})...", flush=True)
+                subprocess.run([*_ssh_base(ip), f"mkdir -p {Path(binary).parent}"], check=True)
+                _scp_to([local_bin], ip, binary)
+                subprocess.run([*_ssh_base(ip), f"chmod +x {binary}"], check=True)
+                break
                 print(f"[fleet] {name} missing binary {binary}; skipping.", flush=True)
                 return {"name": name, "zone": zone, "ip": ip, "usable": False}
         time.sleep(3)
@@ -398,7 +413,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run_id = f"{int(time.time())}_{os.getpid()}"
     off = max(0, min(int(args.fleet_offset), len(DEFAULT_FLEET) - 1))
     target_vms = list(DEFAULT_FLEET[off : off + max(1, min(args.vms, len(DEFAULT_FLEET) - off))])
-    started_vms: List[Tuple[str, str]] = []
+    started_vms: List[Tuple[str, str]] = list(target_vms)
 
     t0 = time.monotonic()
     try:
@@ -419,11 +434,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             }
             for fut in concurrent.futures.as_completed(futs):
                 name, zone = futs[fut]
-                res = fut.result()
-                if res is not None:
-                    started_vms.append((name, zone))
-                    if res.get("usable"):
-                        ready_vms.append(res)
+                try:
+                    res = fut.result()
+                except Exception as exc:
+                    print(f"[fleet] WARN: {name} ({zone}) prep failed ({exc}); continuing with remaining VMs.", flush=True)
+                    res = None
+                if res is not None and res.get("usable"):
+                    ready_vms.append(res)
 
         if not ready_vms:
             raise RuntimeError("No Spot CPU VMs came online with the target binary!")
