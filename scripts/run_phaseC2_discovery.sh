@@ -19,8 +19,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo ">>> Starting $GPU_VM..."
-gcloud compute instances start "$GPU_VM" --zone="$GPU_ZONE" --project="$GCP_PROJECT" --quiet
+echo ">>> Starting $GPU_VM (auto-fallback 4g -> 2g on Spot stockout)..."
+if ! gcloud compute instances start "$GPU_VM" --zone="$GPU_ZONE" --project="$GCP_PROJECT" --quiet; then
+  echo ">>> Spot stockout on current machine type; switching to a2-highgpu-2g and retrying..."
+  gcloud compute instances set-machine-type "$GPU_VM" --zone="$GPU_ZONE" --machine-type=a2-highgpu-2g --project="$GCP_PROJECT" --quiet
+  gcloud compute instances start "$GPU_VM" --zone="$GPU_ZONE" --project="$GCP_PROJECT" --quiet
+fi
 
 for i in $(seq 1 40); do
   if ssh -i "$SSH_KEY" -o StrictHostKeyChecking=no -o ConnectTimeout=5 "guido@$GPU_IP" 'nvidia-smi -L' >/dev/null 2>&1; then
@@ -69,7 +73,10 @@ SP_VA=/home/guido/civ/data/space_closing_demos_v2/space_v2_val.npz
 rm -rf "$OUT"/*
 mkdir -p "$OUT/c2_priv_gpu"
 
-# GPU 0: Pure KL-Anchored LIVE V2 Space-Closing Imitation from armB_freeze_bb
+N_GPUS=$(nvidia-smi -L | wc -l)
+echo ">>> Detected $N_GPUS GPUs; scheduling 4 Phase C-2 Discovery Mode arms..."
+
+# Wave 1 (GPUs 0 & 1)
 CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src:scripts python3 scripts/fc_space_imitation_train.py \
   --init-cvfc "$ARMB" --ref-cvfc "$ARMB" \
   --space-train "$SP_TR" --space-val "$SP_VA" \
@@ -80,8 +87,8 @@ CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src:scripts python3 scripts/fc_space_imitation
   > "$OUT/c2_space_v2_armB.log" 2>&1 &
 PID0=$!
 
-# GPU 1: Live V2 Space-Closing Imitation from c1_space_only (+18.3 Elo, 188.4 Prince Sci, 1/18 King win!)
-CUDA_VISIBLE_DEVICES=1 PYTHONPATH=src:scripts python3 scripts/fc_space_imitation_train.py \
+G1=$((1 % N_GPUS))
+CUDA_VISIBLE_DEVICES=$G1 PYTHONPATH=src:scripts python3 scripts/fc_space_imitation_train.py \
   --init-cvfc "$C1SP" --ref-cvfc "$C1SP" \
   --space-train "$SP_TR" --space-val "$SP_VA" \
   --preserve-bank "$PRES" --preserve-coef 2.5 --preserve-batch 512 \
@@ -91,8 +98,14 @@ CUDA_VISIBLE_DEVICES=1 PYTHONPATH=src:scripts python3 scripts/fc_space_imitation
   > "$OUT/c2_space_v2_fromC1.log" 2>&1 &
 PID1=$!
 
-# GPU 2: Upgraded Anti-Bankruptcy + Military + Science Real-BNW On-Policy PPO + Live V2 Space CE
-CUDA_VISIBLE_DEVICES=2 PYTHONPATH=src:scripts python3 scripts/fc_real_bnw_rl.py train \
+if [ "$N_GPUS" -lt 4 ]; then
+  wait $PID0 || { echo "ARM 0 FAILED"; tail -n 30 "$OUT/c2_space_v2_armB.log"; exit 1; }
+  wait $PID1 || { echo "ARM 1 FAILED"; tail -n 30 "$OUT/c2_space_v2_fromC1.log"; exit 1; }
+fi
+
+# Wave 2 (GPUs 2 & 3 on 4g, or GPUs 0 & 1 on 2g)
+G2=$((2 % N_GPUS))
+CUDA_VISIBLE_DEVICES=$G2 PYTHONPATH=src:scripts python3 scripts/fc_real_bnw_rl.py train \
   --init-cvfc "$C1SP" --ref-cvfc "$C1SP" \
   --rl-batch "$RLB" \
   --preserve-bank "$PRES" --preserve-coef 0.25 --preserve-batch 512 \
@@ -103,9 +116,9 @@ CUDA_VISIBLE_DEVICES=2 PYTHONPATH=src:scripts python3 scripts/fc_real_bnw_rl.py 
   > "$OUT/c2_bnw_rl_econ_spv2.log" 2>&1 &
 PID2=$!
 
-# GPU 3: Longer Privileged-Critic 6CIV GPU RL (160 upd) + Live V2 Space-Closing Imitation
+G3=$((3 % N_GPUS))
 (
-  CUDA_VISIBLE_DEVICES=3 PYTHONPATH=src python3 src/civ_ai/civ5/training/fc_gpu_rl_trainer.py \
+  CUDA_VISIBLE_DEVICES=$G3 PYTHONPATH=src python3 src/civ_ai/civ5/training/fc_gpu_rl_trainer.py \
     --scenario STANDARD_LATE_6CIV --strategic-mode --privileged-critic \
     --batch-size 256 --rollout-len 32 --updates 160 \
     --ppo-epochs 2 --minibatch-size 4096 \
@@ -114,7 +127,7 @@ PID2=$!
     --seed 304 \
     --init-cvfc "$C1SP" --teacher-cvfc "$C1SP" \
     --export-every 160 --output-dir "$OUT/c2_priv_gpu" && \
-  CUDA_VISIBLE_DEVICES=3 PYTHONPATH=src:scripts python3 scripts/fc_space_imitation_train.py \
+  CUDA_VISIBLE_DEVICES=$G3 PYTHONPATH=src:scripts python3 scripts/fc_space_imitation_train.py \
     --init-cvfc "$OUT/c2_priv_gpu/checkpoints/latest.cvfc" --ref-cvfc "$OUT/c2_priv_gpu/checkpoints/latest.cvfc" \
     --space-train "$SP_TR" --space-val "$SP_VA" \
     --preserve-bank "$PRES" --preserve-coef 2.5 --preserve-batch 512 \
@@ -124,10 +137,11 @@ PID2=$!
 ) > "$OUT/c2_priv160_spv2.log" 2>&1 &
 PID3=$!
 
-echo "Launched 4 Phase C-2 GPUs: PIDs $PID0 $PID1 $PID2 $PID3"
 FAIL=0
-wait $PID0 || { echo "GPU 0 FAILED"; tail -n 30 "$OUT/c2_space_v2_armB.log"; FAIL=1; }
-wait $PID1 || { echo "GPU 1 FAILED"; tail -n 30 "$OUT/c2_space_v2_fromC1.log"; FAIL=1; }
+if [ "$N_GPUS" -ge 4 ]; then
+  wait $PID0 || { echo "GPU 0 FAILED"; tail -n 30 "$OUT/c2_space_v2_armB.log"; FAIL=1; }
+  wait $PID1 || { echo "GPU 1 FAILED"; tail -n 30 "$OUT/c2_space_v2_fromC1.log"; FAIL=1; }
+fi
 wait $PID2 || { echo "GPU 2 FAILED"; tail -n 30 "$OUT/c2_bnw_rl_econ_spv2.log"; FAIL=1; }
 wait $PID3 || { echo "GPU 3 FAILED"; tail -n 30 "$OUT/c2_priv160_spv2.log"; FAIL=1; }
 if [ "$FAIL" -ne 0 ]; then exit 1; fi
