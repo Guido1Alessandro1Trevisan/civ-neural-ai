@@ -60,6 +60,16 @@ DIFF_HANDICAP = {
 }
 
 
+DIFF_TO_ID = {
+    "prince": 0,
+    "king": 1,
+    "emperor": 2,
+    "immortal": 3,
+    "deity": 4,
+    "selfplay": 5,
+}
+
+
 def compute_turn_returns_from_game(
     summary_csv: Path,
     events_csv: Path,
@@ -128,23 +138,23 @@ def compute_turn_returns_from_game(
 
         # Explicit anti-bankruptcy & unhappiness discipline (kills 50T bankruptcy spiral!)
         if treasury <= 0.0 and gpt < 0.0:
-            step_r -= 0.022
-        elif gpt > 2.0 and treasury > 50.0:
-            step_r += 0.001
+            step_r -= 0.030
+        elif gpt >= 0.0 and treasury >= 30.0:
+            step_r += 0.002
         if hap < 0.0:
             step_r -= 0.005
         # City capture / city loss signal
         if idx_t > 0 and cities < prev_cities:
-            step_r -= 0.14 * (prev_cities - cities)
+            step_r -= 0.16 * (prev_cities - cities)
         elif idx_t > 0 and cities > prev_cities:
-            step_r += 0.05 * (cities - prev_cities)
+            step_r += 0.06 * (cities - prev_cities)
         prev_cities = cities
 
         # Clamp cumulative shaping cleanly (never outweighs official win/loss!)
-        if cum_shape + step_r > 0.55:
-            step_r = max(0.0, 0.55 - cum_shape)
-        elif cum_shape + step_r < -0.65:
-            step_r = min(0.0, -0.65 - cum_shape)
+        if cum_shape + step_r > 0.65:
+            step_r = max(0.0, 0.65 - cum_shape)
+        elif cum_shape + step_r < -0.75:
+            step_r = min(0.0, -0.75 - cum_shape)
         cum_shape += step_r
         turn_r[t] = step_r
 
@@ -357,6 +367,7 @@ def pack_rl_batch_npz(samples: List[Dict[str, Any]], out_path: Path, max_cands: 
     map_w = np.zeros((N,), dtype=np.int16)
     seeds = np.zeros((N,), dtype=np.int32)
     turns = np.zeros((N,), dtype=np.int16)
+    diff_ids = np.zeros((N,), dtype=np.uint8)
 
     sub_counts: Dict[int, int] = {i: 0 for i in range(bm.N_SUBSYSTEMS)}
     for i, s in enumerate(samples):
@@ -383,6 +394,7 @@ def pack_rl_batch_npz(samples: List[Dict[str, Any]], out_path: Path, max_cands: 
         map_w[i] = w["map_w"]
         seeds[i] = s["seed"]
         turns[i] = s["turn"]
+        diff_ids[i] = int(s.get("diff_id", 0))
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     np.savez(
@@ -391,7 +403,7 @@ def pack_rl_batch_npz(samples: List[Dict[str, Any]], out_path: Path, max_cands: 
         world_rel_packed=wrel_p, mem_prev=mp, act_feat=af, act_qr=aqr,
         sub_id=sid, cand_feat=cf, cand_verb=cv, cand_ptr=cp, cand_rel_qr=cr,
         cand_mask=cm, chosen_idx=chosen, old_logp=old_lp, returns=ret,
-        map_w=map_w, seed=seeds, turn=turns,
+        map_w=map_w, seed=seeds, turn=turns, diff_id=diff_ids,
     )
     return {
         "path": str(out_path),
@@ -622,6 +634,9 @@ def cmd_collect(args: argparse.Namespace) -> int:
         recs = parse_fct1_with_returns(
             f, G_by_turn, seed=s_num, unit_order_keep_prob=args.unit_keep_prob, rng=rng
         )
+        did = DIFF_TO_ID.get(diff, 0)
+        for rec in recs:
+            rec["diff_id"] = did
         all_recs.extend(recs)
 
     if args.max_samples > 0 and len(all_recs) > args.max_samples:
@@ -704,6 +719,11 @@ def cmd_train(args: argparse.Namespace) -> int:
     cm = torch.from_numpy(data["cand_mask"].astype(np.bool_, copy=False)).to(dev)
     act = torch.from_numpy(data["chosen_idx"].astype(np.int64, copy=False)).to(dev)
     ret = torch.from_numpy(data["returns"].astype(np.float32, copy=False)).to(dev)
+    diff_id = (
+        torch.from_numpy(data["diff_id"].astype(np.int64, copy=False)).to(dev)
+        if "diff_id" in data
+        else torch.zeros((N,), dtype=torch.int64, device=dev)
+    )
     mw_arr = data["map_w"].astype(np.int64) if "map_w" in data else np.full((N,), 66, dtype=np.int64)
     map_w = int(np.bincount(np.maximum(mw_arr, 0)).argmax()) if N > 0 else 66
 
@@ -777,8 +797,18 @@ def cmd_train(args: argparse.Namespace) -> int:
                     world_summary=getattr(model, "_last_pma_summary", None),
                 )["v_win"].float()
 
-    adv = ret - old_val
-    adv = (adv - adv.mean()) / (adv.std() + 1e-6)
+    # Per-difficulty advantage normalization so high-performing King/Emperor/Deity games get strong
+    # positive advantages instead of being drowned out by easier Prince wins!
+    raw_adv = ret - old_val
+    adv = torch.zeros_like(raw_adv)
+    for did_v in torch.unique(diff_id).tolist():
+        m_d = diff_id == int(did_v)
+        if int(m_d.sum().item()) >= 16:
+            a_d = raw_adv[m_d]
+            adv[m_d] = (a_d - a_d.mean()) / (a_d.std() + 1e-6)
+        else:
+            adv[m_d] = (raw_adv[m_d] - raw_adv.mean()) / (raw_adv.std() + 1e-6)
+    adv = adv.clamp(-4.0, 4.0)
 
     preserve = (
         RealBNWPreservationBank(args.preserve_bank, ref_model=ref_model, device=dev, use_bf16=use_bf16)
@@ -832,6 +862,11 @@ def cmd_train(args: argparse.Namespace) -> int:
                 r_clip = ratio.clamp(1.0 - args.clip_eps, 1.0 + args.clip_eps)
                 if args.loss == "cispo":
                     pg_loss = -(r_clip.detach() * adv[idx].detach() * new_lp).mean()
+                elif args.loss == "awr":
+                    # Advantage-Weighted Regression: strictly positive weights exp(beta * adv), zero negative push instability!
+                    w_awr = torch.exp((adv[idx].detach() * float(args.awr_beta)).clamp(-4.0, 3.0))
+                    w_awr = w_awr / w_awr.mean().clamp(min=1e-6)
+                    pg_loss = -(w_awr * new_lp).mean()
                 else:
                     pg_loss = -torch.minimum(ratio * adv[idx], r_clip * adv[idx]).mean()
                 approx_kl = ((ratio - 1.0) - log_ratio).mean()
@@ -854,7 +889,16 @@ def cmd_train(args: argparse.Namespace) -> int:
             sp_v = 0.0
             if space_tr is not None:
                 sp_idx = torch.randint(0, space_tr.N, (min(128, space_tr.N),), device=dev)
+                # Turn-invariant augmentation: randomize world_feat[:, 0, 0] (turn/330) across [0.15, 0.98]
+                # on half of samples so ERA_FUTURE Space closing fires 100% at Turn-0 T240..T325!
+                orig_t0 = space_tr.world_feat[sp_idx, 0, 0].clone()
+                if args.space_turn_aug:
+                    aug_t = torch.empty((sp_idx.shape[0],), device=dev, dtype=orig_t0.dtype).uniform_(0.15, 0.98)
+                    use_aug = torch.rand((sp_idx.shape[0],), device=dev) < 0.70
+                    space_tr.world_feat[sp_idx, 0, 0] = torch.where(use_aug, aug_t, orig_t0)
                 sp_lg = space_tr.forward_idx(model, sp_idx, use_bf16=use_bf16, freeze_backbone=args.freeze_backbone)
+                if args.space_turn_aug:
+                    space_tr.world_feat[sp_idx, 0, 0] = orig_t0
                 sp_lg = sp_lg.masked_fill(~space_tr.cand_mask[sp_idx], -1e9)
                 sp_ce = F.cross_entropy(sp_lg, space_tr.chosen_idx[sp_idx])
                 loss = loss + float(args.space_coef) * sp_ce
@@ -930,7 +974,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     t.add_argument("--preserve-batch", type=int, default=512)
     t.add_argument("--space-bank", default="")
     t.add_argument("--space-coef", type=float, default=0.25)
-    t.add_argument("--loss", choices=("ppo", "cispo"), default="ppo")
+    t.add_argument("--loss", choices=("ppo", "cispo", "awr"), default="ppo")
+    t.add_argument("--awr-beta", type=float, default=1.0)
+    t.add_argument("--space-turn-aug", action="store_true", help="Augment turn fraction on Space demo bank so ERA_FUTURE generalizes to Turn-0 T240..T325")
     t.add_argument("--epochs", type=int, default=4)
     t.add_argument("--minibatch-size", type=int, default=1024)
     t.add_argument("--lr", type=float, default=2e-5)

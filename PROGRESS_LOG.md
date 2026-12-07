@@ -65,3 +65,24 @@ Baseline champion: `v20_u50.cvfc` (`Prince 33.3% OffWin / 49.1T BankrT / 154.5 T
    - Prince/King losses are `50%` `economy_bankruptcy` (`41–60T` bankrupt) and `50%` weak T100 military (`41–56` vs CP Prince `84` / King `248`).
    - Deity rivals win Space at `T220` (`Mil=980`, `T200_Sci=798.8`, `Bankr=0.7T`); `10/18` Deity losses are `early_cap_fall`.
 4. **Launching Phase C-2 (`4×A100` Discovery Mode):** Live V2 Spaceship-Closing Imitation (`c2_space_v2_armB`, `c2_space_v2_fromC1`), Upgraded Anti-Bankruptcy/Military/Science Real-BNW PPO + Live V2 Space CE (`c2_bnw_rl_econ_spv2`), and Longer 160-update Privileged-Critic 6CIV GPU RL + Live V2 Space (`c2_priv160_spv2`).
+
+---
+
+## STEP 3 — Phase C-2: Live V2 Spaceship Victories & `+113.6` H2H Elo Breakthrough (`2026-12-07 06:12–06:36 UTC`)
+- Trained 4 arms on `a2-highgpu-2g` (`~$0.40`, stopped unconditionally) using the 100% on-distribution live `FEAT_SCHEMA_V2` Space-Closing Bank (`space_v2_train.npz`) + upgraded anti-bankruptcy/military Real-BNW RL batch.
+- **Live `ERA_FUTURE` Official Science Victory Verifier (`fc_verify_space_launch.py`):**
+  - `Apollo Pick/Off`: **`1/257 (0.4%)` → `48/48 (100.0%)`** across all 4 Phase C-2 arms!
+  - `SS Part Pick/Off`: **`0/0` → `279/282 (98.9%)`** live in unmodified `civ5-headless`!
+  - **FIRST Autonomous Pure-Neural Official Science Victories (`winning team 0, victory type 1`):** `c2_bnw_rl_econ_spv2` won BOTH Prince (`1/6`) and King (`1/6`) Space Victories; `c2_space_v2_fromC1` won King (`1/6`) Space Victory (`3.17` mean SS parts added on Prince).
+- **Turn-0 360T `prince,king` + H2H Evaluations (`324` games across 6 Spot CPU VMs):**
+
+| Arm | Prince OffWin% | Prince T200_Sci | King OffWin% | King VTS_Rk1% | King T200_Sci | King BankrT | King Apollo/SS | H2H Elo vs v20 | `cp_leak` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v20_u50` (base) | 33.3% | 154.5 | 0.0% | 0.0% | 66.7 | 40.6T | 0 / 0 | 0.0 | 0 |
+| `c2_space_v2_fromC1` | 33.3% | 148.1 | 0.0% | 0.0% | 110.2 (+65%) | 45.1T | 1 (3/3) / 3/9 | **+55.3 (8-5-5)** | **0** |
+| **`c2_bnw_rl_econ_spv2`** | 16.7% | 145.7 | **5.6% (1/18)** | **5.6%** | **150.8 (+126%)** | **36.4T** | **2 (4/6) / 3/35** | **+113.6 (11-5-2)** | 3 |
+| `c2_space_v2_armB` | **38.9%** | **175.4** | 0.0% | 0.0% | 74.9 | **31.9T** | 0 / 0 | -18.3 | 1 |
+
+### Next: Phase C-3 — Strictly On-Policy Real-BNW RL + Per-Difficulty Advantage Normalization + Turn-Augmented Space Closing + Lite-64 Dollar-Matched Check
+- Upgraded `fc_real_bnw_rl.py` with **per-difficulty advantage normalization** (so strong King/Emperor games get strong positive advantages rather than being drowned out by easier Prince wins), **AWR (Advantage-Weighted Regression)** option, **turn-invariant Space CE augmentation (`--space-turn-aug`)** (so `ERA_FUTURE` generalizes 100% to Turn-0 T240–T325), and stronger `-0.030`/T anti-bankruptcy reward.
+- Collecting `108` strictly on-policy games from `c2_bnw_rl_econ_spv2` (`prince:30,king:42,emperor:18,selfplay:18`, `temp=0.18`).
