@@ -2,7 +2,7 @@
   "name": "c12_deity_macro_tournament",
   "description": "Phase C-12 Discovery Factorial Tournament (H02-H05): screens 4 pure-neural Deep-128 .cvfc v1 arms (prod_solvency_sci_only, policy_rationalism_only, purchase_smart_only, deity_sci_solvency_combo) against frozen leak-free Arm D baseline on King/Deity saves with 10/30/60/terminal horizons, adaptive 2->8 branching, strict FoW, and strict cp_leak=0.",
   "champion": "runs/cf_discovery_prep/cf_trade_plus_sci_safe_c6.cvfc",
-  "binary": "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v21-avx2",
+  "binary": "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v22-avx2",
   "save_bank": "runs/phaseC11_informative_saves/save_bank/save_bank_manifest.json",
   "difficulties": [
     "king",
@@ -42,7 +42,7 @@
       "temperature": 0.0,
       "opp_weights": null,
       "subsystem_mask": null,
-      "weights": "runs/c12_discovery/armP_prod_solvency_sci.cvfc",
+      "weights": "runs/phaseC12_discovery/armP_prod_solvency_sci.cvfc",
       "env": {
         "CIV5_FC_STRICT_AUDIT": "1",
         "CIV5_FC_FEAT_SCHEMA": "2",
@@ -57,7 +57,7 @@
       "temperature": 0.0,
       "opp_weights": null,
       "subsystem_mask": null,
-      "weights": "runs/c12_discovery/armR_policy_rationalism.cvfc",
+      "weights": "runs/phaseC12_discovery/armR_policy_rationalism.cvfc",
       "env": {
         "CIV5_FC_STRICT_AUDIT": "1",
         "CIV5_FC_FEAT_SCHEMA": "2",
@@ -72,7 +72,7 @@
       "temperature": 0.0,
       "opp_weights": null,
       "subsystem_mask": null,
-      "weights": "runs/c12_discovery/armB_purchase_smart.cvfc",
+      "weights": "runs/phaseC12_discovery/armB_purchase_smart.cvfc",
       "env": {
         "CIV5_FC_STRICT_AUDIT": "1",
         "CIV5_FC_FEAT_SCHEMA": "2",
@@ -87,7 +87,7 @@
       "temperature": 0.0,
       "opp_weights": null,
       "subsystem_mask": null,
-      "weights": "runs/c12_discovery/armALL_deity_sci_solvency.cvfc",
+      "weights": "runs/phaseC12_discovery/armALL_deity_sci_solvency.cvfc",
       "env": {
         "CIV5_FC_STRICT_AUDIT": "1",
         "CIV5_FC_FEAT_SCHEMA": "2",

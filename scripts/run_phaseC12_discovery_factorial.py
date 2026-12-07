@@ -141,10 +141,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # Build remote banks list from existing high-coverage V2 banks on learner + optional fresh bank
         bank_probe = _run([
             "ssh", *_ssh_opts(), f"guido@{ip}",
-            "ls /home/guido/civ/runs/phaseC4_preserve/preserve_bank_v2.npz "
-            "/home/guido/civ/runs/phaseC6_discovery/rl_batch_c6.npz "
-            "/home/guido/civ/runs/c11_ladder/iter_02/save_branches_rl_batch.npz "
-            "/home/guido/civ/runs/c11_ladder/turn0_rl_batch.npz 2>/dev/null || true",
+            "ls /home/guido/civ/data/real_bnw_v20_bank/preserve_bank_820001_820012.npz "
+            "/home/guido/civ/runs/c11_ladder/iter_04/branch_batch.npz "
+            "/home/guido/civ/runs/c11_ladder/turn0_batch.npz 2>/dev/null || true",
         ], check=True, capture=True).stdout.strip().splitlines()
         rem_banks = [b.strip() for b in bank_probe if b.strip()]
         if args.extra_bank and Path(args.extra_bank).exists():
@@ -156,6 +155,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         banks_arg = ",".join(rem_banks)
         print(f"[c12-train] Using remote V2 banks: {rem_banks}", flush=True)
 
+        # Auto-resolve space train/val paths on learner
+        sp_tr = "/home/guido/civ/data/space_closing_demos_v2/space_v2_train.npz"
+        sp_va = "/home/guido/civ/data/space_closing_demos_v2/space_v2_val.npz"
+
         results = {}
         for arm_name, preset in ARMS:
             rem_out = f"{rem_dir}/{arm_name}.cvfc"
@@ -165,8 +168,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"cd /home/guido/civ && PYTHONPATH=src:scripts python3 scripts/fc_macro_explore_distill.py "
                 f"--init-cvfc {rem_init} "
                 f"--banks '{banks_arg}' "
-                f"--space-train /home/guido/civ/runs/phaseC4_space_live_v2/space_live_v2_train.npz "
-                f"--space-val /home/guido/civ/runs/phaseC4_space_live_v2/space_live_v2_val.npz "
+                f"--space-train {sp_tr} "
+                f"--space-val {sp_va} "
                 f"--preset {preset} --steps {args.steps} --lr {args.lr} "
                 f"--preserve-weight {args.preserve_weight} --space-coef {args.space_coef} "
                 f"--out-cvfc {rem_out} --metrics-json {rem_json} 2>&1 | tee {rem_log}"

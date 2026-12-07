@@ -3366,7 +3366,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # Subcommand: rank
     p_rk = subparsers.add_parser(
         "rank",
-        help="Rank training ideas by Turn-0 Opportunity Frequency x Causal Impact with 95% CIs",
+        help="Rank training ideas by Turn-0 Opportunity Frequency x Causal Impact with 95%% CIs",
     )
     p_rk.add_argument("--opportunities", required=True, help="JSON file of opportunity & causal lift records")
     p_rk.add_argument("--out-md", default="", help="Optional output path for Markdown ROI ranking")

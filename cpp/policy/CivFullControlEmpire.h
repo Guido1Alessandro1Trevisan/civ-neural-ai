@@ -1632,6 +1632,49 @@ inline void RunCityProduction(CvPlayer& kPlayer,
             continue;
         }
 
+        const UnitTypes eCurProdU = bEmergencyInterrupt ? pCity->getProductionUnit() : NO_UNIT;
+        const BuildingTypes eCurProdB = bEmergencyInterrupt ? pCity->getProductionBuilding() : NO_BUILDING;
+        const ProjectTypes eCurProdP = bEmergencyInterrupt ? pCity->getProductionProject() : NO_PROJECT;
+        if (bEmergencyInterrupt) {
+            // Gate 0 Fix: Present ONLY executable choices during emergency siege interrupts:
+            //   (1) the city's current in-progress build (continue existing build cleanly), OR
+            //   (2) emergency military units, defense buildings, and Apollo / Spaceship Parts.
+            // Eliminates 100% of silent accepted=true discards and keeps .fct1 trajectories faithful.
+            std::vector<Candidate> filtered;
+            filtered.reserve(cands.size());
+            bool hasNonCurrentEmergency = false;
+            for (size_t ci = 0; ci < cands.size(); ++ci) {
+                const Candidate& cand = cands[ci];
+                const OrderTypes ord = static_cast<OrderTypes>(cand.sub_id);
+                const bool isCurrent =
+                    (ord == ORDER_TRAIN && eCurProdU != NO_UNIT && cand.id == static_cast<int>(eCurProdU)) ||
+                    (ord == ORDER_CONSTRUCT && eCurProdB != NO_BUILDING && cand.id == static_cast<int>(eCurProdB)) ||
+                    (ord == ORDER_CREATE && eCurProdP != NO_PROJECT && cand.id == static_cast<int>(eCurProdP));
+                bool isEmerg = false;
+                if (ord == ORDER_TRAIN && cand.id >= 0 && GC.getUnitInfo(static_cast<UnitTypes>(cand.id)) != NULL) {
+                    const CvUnitEntry* pkCU = GC.getUnitInfo(static_cast<UnitTypes>(cand.id));
+                    isEmerg = (pkCU->GetCombat() > 0 || pkCU->GetRangedCombat() > 0 ||
+                               pkCU->GetSpaceshipProject() != NO_PROJECT);
+                } else if (ord == ORDER_CONSTRUCT && cand.id >= 0 && GC.getBuildingInfo(static_cast<BuildingTypes>(cand.id)) != NULL) {
+                    const CvBuildingEntry* pkCB = GC.getBuildingInfo(static_cast<BuildingTypes>(cand.id));
+                    isEmerg = (pkCB->GetDefenseModifier() > 0 || pkCB->GetExtraCityHitPoints() > 0);
+                } else if (ord == ORDER_CREATE && cand.id >= 0 && GC.getProjectInfo(static_cast<ProjectTypes>(cand.id)) != NULL) {
+                    const CvProjectEntry* pkCP = GC.getProjectInfo(static_cast<ProjectTypes>(cand.id));
+                    isEmerg = empire_detail::IsSpaceshipOrApolloProject(pkCP);
+                }
+                if (isCurrent || isEmerg) {
+                    if (isEmerg && !isCurrent) {
+                        hasNonCurrentEmergency = true;
+                    }
+                    filtered.push_back(cand);
+                }
+            }
+            if (!hasNonCurrentEmergency || filtered.size() <= 1) {
+                continue;
+            }
+            cands.swap(filtered);
+        }
+
         empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX, SUB_CITY_PRODUCTION, turn, static_cast<int>(ePlayer));
         const DecisionContext ctx = empire_detail::BuildEmpireContext(kPlayer, SUB_CITY_PRODUCTION, cityId, &summary);
         int chosenIdx = brain.SelectCandidate(ctx, cands);
@@ -1653,6 +1696,13 @@ inline void RunCityProduction(CvPlayer& kPlayer,
             if (sameProcess) {
                 entered = true;
             } else if (bEmergencyInterrupt) {
+                const bool choseCurrent =
+                    (eOrder == ORDER_TRAIN && eCurProdU != NO_UNIT && chosen.id == static_cast<int>(eCurProdU)) ||
+                    (eOrder == ORDER_CONSTRUCT && eCurProdB != NO_BUILDING && chosen.id == static_cast<int>(eCurProdB)) ||
+                    (eOrder == ORDER_CREATE && eCurProdP != NO_PROJECT && chosen.id == static_cast<int>(eCurProdP));
+                if (choseCurrent) {
+                    entered = true; // Neural policy explicitly chose to keep current build.
+                } else {
                 // Only prepend during emergency siege if the neural policy chose a defender,
                 // defensive building, or victory-critical Apollo / Spaceship Part!
                 bool chosenIsAllowed = false;
@@ -1682,6 +1732,7 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                                           "EmergencyInterruptFilter", "non_mil_def_space_discarded", deltaBuf);
                     }
                     entered = true; // Keep existing build cleanly without stacking the queue.
+                }
                 }
             } else {
                 if (bIsProcess) {

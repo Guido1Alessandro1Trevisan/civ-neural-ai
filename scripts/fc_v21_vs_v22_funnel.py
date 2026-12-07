@@ -765,6 +765,8 @@ def discover_arm_files(arm_dir: Path) -> Tuple[List[Path], List[Path], List[Path
         elif low.endswith(".fct1") or low.endswith(".fct1.gz"):
             fct1s.append(p)
         elif low.endswith(".jsonl"):
+            if low.startswith("shard_") and (p.parent / "eval_games.jsonl").is_file():
+                continue
             jsonls.append(p)
         elif low.endswith(".json") and "audit" in low:
             audits.append(p)
@@ -1969,9 +1971,10 @@ def load_save_entries(
                     continue
                 sf = it.get("save_path") or it.get("save_file") or ""
                 if sf and not Path(sf).is_absolute():
-                    cand = save_bank.parent / sf
-                    if cand.exists():
-                        sf = str(cand)
+                    for cand in (save_bank.parent / sf, save_bank.parent / "saves" / sf):
+                        if cand.exists():
+                            sf = str(cand)
+                            break
                 entries.append(
                     {
                         "save_id": str(it.get("save_id", it.get("tag", f"save_{idx:03d}"))),
@@ -2011,25 +2014,34 @@ def build_save_replay_command(
     fct1_path = gdir / "g.fct1"
     trace_path = gdir / "override_trace.jsonl"
 
-    target_turn = int(save_entry.get("save_t", 0) or 0) + int(replay_turns)
+    # With --load-save, civ5-headless interprets --turns as additional turns from save_t.
+    has_save = bool(save_entry.get("save_path"))
+    run_turns = int(replay_turns) if has_save else (int(save_entry.get("save_t", 0) or 0) + int(replay_turns))
+    lua_root_p = Path(lua_root)
+    lua_flags: List[str] = []
+    for _sub in ("1-base", "2-expansion1", "3-expansion2", "4-maps", "5-community-patch"):
+        if (lua_root_p / _sub).is_dir():
+            lua_flags.extend(["--scripts", str(lua_root_p / _sub)])
+    if not lua_flags and lua_root:
+        lua_flags = ["--scripts", str(lua_root)]
     cmd = [
         binary,
         "--db", str(local_db),
         "--text-db", "",
         "--logs", "",
-        "--lua-root", lua_root,
+        *lua_flags,
         "--map", str(save_entry.get("map", "Pangaea.lua")),
         "--size", "WORLDSIZE_SMALL",
         "--speed", "GAMESPEED_QUICK",
         "--handicap", "HANDICAP_PRINCE",
         "--players", "6",
-        "--turns", str(target_turn),
+        "--turns", str(run_turns),
         "--seed", str(int(save_entry.get("seed", 890001))),
         "--summary", str(sum_csv),
         "--events", str(ev_csv),
         "--wars", str(wars_csv),
     ]
-    if save_entry.get("save_path"):
+    if has_save:
         cmd.extend(["--load-save", str(save_entry["save_path"])])
 
     env = {

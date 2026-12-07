@@ -1534,7 +1534,8 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=min(WORKERS, max(1, len(J
     rows = list(ex.map(run_job, JOBS))
 print(json.dumps(rows))
 """
-        r = subprocess.run([*fleet._ssh_base(ip), f"python3 - <<'PY'\n{runner_py}\nPY"], capture_output=True, text=True)
+        ssh_stdin_cmd = [a for a in fleet._ssh_base(ip) if a != "-n"]
+        r = subprocess.run([*ssh_stdin_cmd, "python3 -"], input=runner_py, capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeError(f"CF shard {shard_idx} ({vm['name']}) failed:\n{r.stderr[-600:]}")
         lines = [ln for ln in r.stdout.strip().splitlines() if ln.strip()]

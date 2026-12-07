@@ -59,7 +59,12 @@ new_civ = """CivilizationTypes eInitCiv = NO_CIVILIZATION;
                     if (s0civ[0] != '\\0') eInitCiv = static_cast<CivilizationTypes>(info_id(s0civ, "civ"));
                 }
             }
-            CvPreGame::setCivilization(p, eInitCiv);"""
+            CvPreGame::setCivilization(p, eInitCiv);
+            if (i == 0) {
+                if (const char* s0ldr = std::getenv("CIV5_SEAT0_LEADER")) {
+                    if (s0ldr[0] != '\\0') CvPreGame::setLeaderHead(p, static_cast<LeaderHeadTypes>(info_id(s0ldr, "leader")));
+                }
+            }"""
 t_main = t_main.replace(old_civ, new_civ, 1)
 p_main.write_text(t_main)
 print("[patch] main.cpp patched OK")
@@ -194,7 +199,7 @@ emp_pre = r"""            int idx = brain.SelectCandidate(ctx, cands);
                                     (p1ForceCity < 0 || pCity->GetID() == p1ForceCity));
             const bool p1ForceStaff = (p1DoForce && std::strcmp(p1ForceMode, "staff_sci") == 0 && sciSpecSlots > 0);
             const bool p1ForceAltTile = (p1DoForce && std::strcmp(p1ForceMode, "alt_tile") == 0);
-            const int p1NetFoodBefore = pCity->getYieldRateTimes100(YIELD_FOOD, false, false, false) - pCity->getFoodConsumptionTimes100();
+            const int p1NetFoodBefore = pCity->getYieldRateTimes100(YIELD_FOOD, false, false, false);
             const int p1CitySciBefore = pCity->getYieldRateTimes100(YIELD_SCIENCE, false, false, false);
             int p1BestAltFood = -1, p1BestAltProd = 0, p1BestAltSci = 0, p1AltTileCount = 0;
             for (int k = 1; k < pCity->GetNumWorkablePlots(); ++k) {
@@ -263,7 +268,7 @@ emp_post = r"""                if (p1ForceAltTile) {
                             }
                         }
                     }
-                    const int p1NetFoodAfter = pCity->getYieldRateTimes100(YIELD_FOOD, false, false, false) - pCity->getFoodConsumptionTimes100();
+                    const int p1NetFoodAfter = pCity->getYieldRateTimes100(YIELD_FOOD, false, false, false);
                     const int p1CitySciAfter = pCity->getYieldRateTimes100(YIELD_SCIENCE, false, false, false);
                     const int empSci = kPlayer.GetScience();
                     const CvCivilizationInfo& kCiv = kPlayer.getCivilizationInfo();
@@ -441,10 +446,15 @@ diplo_funnel_hook = r"""        // [PROBE2_FUNNEL_HOOK] Measure exact 5-stage sp
                 const CvResourceInfo* pkLux = GC.getResourceInfo(eSpareLux);
                 const char* luxName = (pkLux != NULL && pkLux->GetType() != NULL) ? pkLux->GetType() : "LUX";
                 const char* buyerCiv = kOther.getCivilizationInfo().GetType();
+                const int buyerApproach = bDoF ? 2 : (bRivalDenUs ? -2 : (bWeDenRival ? -1 : 0));
+                const int buyerHap = kOther.GetExcessHappiness();
+                // Diagnose exact INT_MAX cause for 7/5/3 GPT: check IsPossibleToTradeItem(..., true) on both sides
+                int luxFinalOk = kP2Probe.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_RESOURCES, eSpareLux, 1, -1, false, true) ? 1 : 0;
+                int gpt3FinalOk = kP2Probe.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_GOLD_PER_TURN, 3, iDealDur, -1, false, true) ? 1 : 0;
                 FILE* fp = std::fopen(p2Log, "a");
                 if (fp != NULL) {
-                    std::fprintf(fp, "{\"type\":\"probe2_funnel\",\"turn\":%d,\"lux\":\"%s\",\"spare_avail\":%d,\"buyer_id\":%d,\"buyer_civ\":\"%s\",\"buyer_gpt\":%d,\"buyer_gold\":%d,\"my_gpt\":%d,\"my_gold\":%d,\"deal_dur\":%d,\"legal\":%d,\"survived_pruning\":%d,\"drop_reason\":\"%s\",\"n_cands\":%d,\"armD_chosen\":\"%s\",\"armD_proposed_sell\":%d,\"tiers\":{\"g7\":[%d,%d,%d],\"g5\":[%d,%d,%d],\"g3\":[%d,%d,%d],\"l200\":[%d,%d,%d],\"l140\":[%d,%d,%d],\"l90\":[%d,%d,%d]},\"probe_forced_action\":\"%s\",\"forced_gpt\":%d,\"forced_lump\":%d,\"forced_deal_val\":%d,\"forced_accepted\":%d,\"forced_committed\":%d}\n",
-                                 iTurn, luxName, spareAvail, iOther, buyerCiv, thGpt, thGold, myGptNow, myGoldNow, iDealDur,
+                    std::fprintf(fp, "{\"type\":\"probe2_funnel\",\"turn\":%d,\"lux\":\"%s\",\"spare_avail\":%d,\"buyer_id\":%d,\"buyer_civ\":\"%s\",\"buyer_gpt\":%d,\"buyer_gold\":%d,\"buyer_hap\":%d,\"buyer_approach\":%d,\"buyer_dof\":%d,\"buyer_den_us\":%d,\"lux_final_ok\":%d,\"gpt3_final_ok\":%d,\"my_gpt\":%d,\"my_gold\":%d,\"deal_dur\":%d,\"legal\":%d,\"survived_pruning\":%d,\"drop_reason\":\"%s\",\"n_cands\":%d,\"armD_chosen\":\"%s\",\"armD_proposed_sell\":%d,\"tiers\":{\"g7\":[%d,%d,%d],\"g5\":[%d,%d,%d],\"g3\":[%d,%d,%d],\"l200\":[%d,%d,%d],\"l140\":[%d,%d,%d],\"l90\":[%d,%d,%d]},\"probe_forced_action\":\"%s\",\"forced_gpt\":%d,\"forced_lump\":%d,\"forced_deal_val\":%d,\"forced_accepted\":%d,\"forced_committed\":%d}\n",
+                                 iTurn, luxName, spareAvail, iOther, buyerCiv, thGpt, thGold, buyerHap, buyerApproach, bDoF ? 1 : 0, bRivalDenUs ? 1 : 0, luxFinalOk, gpt3FinalOk, myGptNow, myGoldNow, iDealDur,
                                  legalAnyPrice ? 1 : 0, (sellCandIdx >= 0) ? 1 : 0, dropReason, static_cast<int>(cands.size()),
                                  chosenTag, armDProposedSell,
                                  possGpt7, valGpt7, accGpt7, possGpt5, valGpt5, accGpt5, possGpt3, valGpt3, accGpt3,
@@ -543,10 +553,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 set -euo pipefail
 mkdir -p /home/guido/civ5-work/build-probe-v21
 cd /home/guido/civ5-work/build-probe-v21
-if [ ! -f build.ninja ] && [ ! -f Makefile ]; then
-    rm -rf CMakeCache.txt CMakeFiles
+if [ ! -f build.ninja ] || grep -q "flto=thin" build.ninja 2>/dev/null; then
+    rm -rf CMakeCache.txt CMakeFiles build.ninja rules.ninja
     python3 - <<'PY' > /tmp/probe_cmake_cmd.sh
-import shlex
+import re, shlex
 from pathlib import Path
 c = Path("/home/guido/civ5-work/build-v3-avx2/CMakeCache.txt").read_text()
 kv = {}
@@ -556,6 +566,10 @@ for line in c.splitlines():
         if ":INTERNAL=" in line and not k.startswith("CMAKE_HOME_DIRECTORY") and not k.startswith("CMAKE_GENERATOR"):
             continue
         kv[k.split(":")[0]] = v
+def strip_lto(s: str) -> str:
+    s = re.sub(r"-flto(?:=\S+)?", "", s)
+    s = re.sub(r"-Wl,--(?:thin)?lto\S*", "", s)
+    return " ".join(s.split())
 src_dir = kv.get("CMAKE_HOME_DIRECTORY", "/home/guido/civ5-work/src-v3-pgo/sim").replace("src-v3-pgo", "src-probe-v21")
 args = ["cmake", src_dir]
 gen = kv.get("CMAKE_GENERATOR", "")
@@ -563,8 +577,9 @@ if gen:
     args += ["-G", gen]
 for key, val in kv.items():
     if key in ("CMAKE_C_COMPILER", "CMAKE_CXX_COMPILER", "CMAKE_BUILD_TYPE", "CMAKE_CXX_FLAGS", "CMAKE_CXX_FLAGS_RELEASE", "CMAKE_C_FLAGS", "CMAKE_C_FLAGS_RELEASE", "CMAKE_EXE_LINKER_FLAGS"):
-        if val.strip():
-            args.append(f"-D{key}={val.strip()}")
+        v = strip_lto(val.strip())
+        if v:
+            args.append(f"-D{key}={v}")
     elif any(key.startswith(p) for p in ("VP_", "CIV5_", "HEADLESS_", "CPD_", "SIM_", "BUILD_", "ENABLE_", "USE_", "LUA_", "SQLITE_")):
         if val.strip():
             args.append(f"-D{key}={val.strip().replace('src-v3-pgo', 'src-probe-v21')}")
