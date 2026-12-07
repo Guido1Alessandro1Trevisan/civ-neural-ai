@@ -232,7 +232,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cand_model.use_sdpa = True
         cand_logits = forward_logits_batched(cand_model, bank, device=dev, batch_size=args.batch_size)
         rep = compute_forgetting_report(base_logits, cand_logits, cand_mask, sub_id)
-        name = Path(cand_path).name
+        cp = Path(cand_path)
+        name = cp.name
+        if name in all_reports["candidates"] or name == "latest.cvfc":
+            parent_tag = cp.parents[1].name if (len(cp.parents) >= 2 and cp.parent.name == "checkpoints") else cp.parent.name
+            name = f"{parent_tag}/{cp.name}"
         all_reports["candidates"][name] = rep
 
         print(f"\n=== FORGETTING PROBE: {name} vs {Path(args.baseline).name} (N={rep['n_nontrivial']}) ===")
