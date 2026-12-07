@@ -234,13 +234,26 @@ inline float CoarseMilitaryAdvisorRatio(int iMyMil, int iTheirMil) {
 }
 
 // Check if a rival AI accepts a non-peace trade deal using ONLY the rival's CvDealAI.
-inline bool RivalAcceptsTradeDeal(PlayerTypes eRival, CvDeal& kDeal) {
+inline bool RivalAcceptsTradeDeal(PlayerTypes eRival, CvDeal& kDeal, PlayerTypes eMyPlayer = NO_PLAYER) {
     CvDealAI* pRivalDealAI = GET_PLAYER(eRival).GetDealAI();
     if (pRivalDealAI == NULL) {
         return false;
     }
     const int iVal = pRivalDealAI->GetDealValue(&kDeal);
     if (iVal == INT_MAX || iVal == -INT_MAX) {
+        if (IsOverrideTraceEnabled()) {
+            char deltaBuf[128];
+            std::snprintf(deltaBuf, sizeof(deltaBuf),
+                          "{\"rival\":%d,\"deal_val\":%d}",
+                          static_cast<int>(eRival), iVal);
+            EmitOverrideTrace(GC.getGame().getGameTurn(),
+                              (eMyPlayer != NO_PLAYER) ? static_cast<int>(eMyPlayer) : -1,
+                              SUB_DIPLOMACY_PROACTIVE,
+                              51, static_cast<int>(eRival), false,
+                              "RivalDealAI_Sentinel",
+                              (iVal == INT_MAX) ? "GetDealValue_INT_MAX" : "GetDealValue_NEG_INT_MAX",
+                              deltaBuf);
+        }
         return false;
     }
     return (iVal >= 0) || pRivalDealAI->WithinAcceptableRange(iVal);
@@ -428,7 +441,7 @@ inline LuxuryTradeProposal FindSurplusLuxuryTrade(const CvPlayer& kPlayer, const
                 cand.deal_duration = best.deal_duration;
                 CvDeal kDeal(eMyPlayer, eOther);
                 if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
-                    RivalAcceptsTradeDeal(eOther, kDeal)) {
+                    RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
                     cand.valid = true;
                     return cand;
                 }
@@ -443,38 +456,42 @@ inline LuxuryTradeProposal FindSurplusLuxuryTrade(const CvPlayer& kPlayer, const
                 static const int kBuyGptTiers[3] = {7, 9, 11};
                 for (int t = 0; t < 3; ++t) {
                     if (iGptNow < kBuyGptTiers[t] + 2) continue;
-                    LuxuryTradeProposal cand;
-                    cand.their_lux     = theirSurplus[0];
-                    cand.our_gpt       = kBuyGptTiers[t];
-                    cand.deal_duration = best.deal_duration;
-                    CvDeal kDeal(eMyPlayer, eOther);
-                    if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
-                        RivalAcceptsTradeDeal(eOther, kDeal)) {
-                        cand.valid = true;
-                        return cand;
+                    for (size_t j = 0; j < theirSurplus.size(); ++j) {
+                        LuxuryTradeProposal cand;
+                        cand.their_lux     = theirSurplus[j];
+                        cand.our_gpt       = kBuyGptTiers[t];
+                        cand.deal_duration = best.deal_duration;
+                        CvDeal kDeal(eMyPlayer, eOther);
+                        if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
+                            RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
+                            cand.valid = true;
+                            return cand;
+                        }
                     }
                 }
             }
         }
 
         if (!ourSurplus.empty()) {
-            // Priority 3: Sell surplus luxury for rival GPT (try 7, 5, 3 GPT)
+            // Priority 3: Sell surplus luxury for rival GPT (try 7, 5, 3 GPT across ALL ourSurplus luxuries)
             static const int kGptTiers[3] = {7, 5, 3};
             for (int t = 0; t < 3; ++t) {
-                LuxuryTradeProposal cand;
-                cand.our_lux       = ourSurplus[0];
-                cand.our_res_qty   = 1;
-                cand.their_gpt     = kGptTiers[t];
-                cand.deal_duration = best.deal_duration;
-                CvDeal kDeal(eMyPlayer, eOther);
-                if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
-                    RivalAcceptsTradeDeal(eOther, kDeal)) {
-                    cand.valid = true;
-                    return cand;
+                for (size_t i = 0; i < ourSurplus.size(); ++i) {
+                    LuxuryTradeProposal cand;
+                    cand.our_lux       = ourSurplus[i];
+                    cand.our_res_qty   = 1;
+                    cand.their_gpt     = kGptTiers[t];
+                    cand.deal_duration = best.deal_duration;
+                    CvDeal kDeal(eMyPlayer, eOther);
+                    if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
+                        RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
+                        cand.valid = true;
+                        return cand;
+                    }
                 }
             }
 
-            // Priority 4: Sell surplus luxury for rival lump gold (try 200, 140, 90 gold)
+            // Priority 4: Sell surplus luxury for rival lump gold (try 200, 140, 90 gold across ALL ourSurplus luxuries)
             static const int kGoldTiers[3] = {200, 140, 90};
             CvTreasury* pOtherTreas = kOther.GetTreasury();
             const int iOtherGold = (pOtherTreas != NULL) ? pOtherTreas->GetGold() : 0;
@@ -482,16 +499,18 @@ inline LuxuryTradeProposal FindSurplusLuxuryTrade(const CvPlayer& kPlayer, const
                 if (iOtherGold < kGoldTiers[t]) {
                     continue;
                 }
-                LuxuryTradeProposal cand;
-                cand.our_lux       = ourSurplus[0];
-                cand.our_res_qty   = 1;
-                cand.their_gold    = kGoldTiers[t];
-                cand.deal_duration = best.deal_duration;
-                CvDeal kDeal(eMyPlayer, eOther);
-                if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
-                    RivalAcceptsTradeDeal(eOther, kDeal)) {
-                    cand.valid = true;
-                    return cand;
+                for (size_t i = 0; i < ourSurplus.size(); ++i) {
+                    LuxuryTradeProposal cand;
+                    cand.our_lux       = ourSurplus[i];
+                    cand.our_res_qty   = 1;
+                    cand.their_gold    = kGoldTiers[t];
+                    cand.deal_duration = best.deal_duration;
+                    CvDeal kDeal(eMyPlayer, eOther);
+                    if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
+                        RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
+                        cand.valid = true;
+                        return cand;
+                    }
                 }
             }
         }
@@ -524,7 +543,7 @@ inline LuxuryTradeProposal FindSurplusLuxuryTrade(const CvPlayer& kPlayer, const
             cand.deal_duration = best.deal_duration;
             CvDeal kDeal(eMyPlayer, eOther);
             if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
-                RivalAcceptsTradeDeal(eOther, kDeal)) {
+                RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
                 cand.valid = true;
                 return cand;
             }
@@ -542,7 +561,7 @@ inline LuxuryTradeProposal FindSurplusLuxuryTrade(const CvPlayer& kPlayer, const
             cand.deal_duration = best.deal_duration;
             CvDeal kDeal(eMyPlayer, eOther);
             if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
-                RivalAcceptsTradeDeal(eOther, kDeal)) {
+                RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
                 cand.valid = true;
                 return cand;
             }
@@ -727,7 +746,7 @@ inline PeaceDealProposal FindPeaceDeal(const CvPlayer& kPlayer,
             cand.cost_score = -2;
             CvDeal kDeal(eMyPlayer, eOther);
             if (BuildPeaceDeal(eMyPlayer, eOther, iDealDur, iPeaceDur, cand, kDeal) &&
-                RivalAcceptsTradeDeal(eOther, kDeal)) {
+                RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
                 cand.valid = true;
                 return cand;
             }
@@ -920,7 +939,7 @@ inline WarBribeProposal FindWarBribeDeal(const CvPlayer& kPlayer,
         cand.cost_score            = tiers[i].cost;
         CvDeal kDeal(eMyPlayer, eOther);
         if (BuildWarBribeDeal(eMyPlayer, eOther, iDealDur, cand, kDeal) &&
-            RivalAcceptsTradeDeal(eOther, kDeal)) {
+            RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
             cand.valid = true;
             return cand;
         }
@@ -955,7 +974,7 @@ inline bool CanProposeMutualOpenBorders(const CvPlayer& kPlayer,
     }
     kDeal.AddOpenBorders(eMyPlayer, iDealDur);
     kDeal.AddOpenBorders(eOther, iDealDur);
-    return RivalAcceptsTradeDeal(eOther, kDeal);
+    return RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer);
 }
 
 } // namespace diplo_detail
@@ -1251,7 +1270,7 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
                 kEmbDeal.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_ALLOW_EMBASSY)) {
                 kEmbDeal.AddAllowEmbassy(eMyPlayer);
                 kEmbDeal.AddAllowEmbassy(eOther);
-                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kEmbDeal)) {
+                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kEmbDeal, eMyPlayer)) {
                     Candidate cEmb = MakeCandidate(DIPLO_PROPOSE_EMBASSY, iOther, -1, -1, "diplo_propose_embassy", 0.55f);
                     cEmb.feat[0] = 0.65f;
                     cEmb.feat[1] = 0.05f;
@@ -1275,7 +1294,7 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
                 kRADeal.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_RESEARCH_AGREEMENT)) {
                 kRADeal.AddResearchAgreement(eMyPlayer, iDealDur);
                 kRADeal.AddResearchAgreement(eOther, iDealDur);
-                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kRADeal)) {
+                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kRADeal, eMyPlayer)) {
                     Candidate cRA = MakeCandidate(DIPLO_PROPOSE_RESEARCH_AGREEMENT, iOther, -1, -1, "diplo_research_agreement", 0.95f);
                     cRA.feat[0] = 1.35f;
                     cRA.feat[1] = 0.25f;
@@ -1299,7 +1318,7 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
                 kDPDeal.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_DEFENSIVE_PACT)) {
                 kDPDeal.AddDefensivePact(eMyPlayer, iDealDur);
                 kDPDeal.AddDefensivePact(eOther, iDealDur);
-                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kDPDeal)) {
+                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kDPDeal, eMyPlayer)) {
                     Candidate cDP = MakeCandidate(DIPLO_PROPOSE_DEFENSIVE_PACT, iOther, -1, -1, "diplo_defensive_pact", 0.45f);
                     cDP.feat[0] = 0.70f;
                     cDP.feat[1] = 0.20f;
@@ -1325,7 +1344,7 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
                 kOBBuy.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_GOLD_PER_TURN, 2, iDealDur)) {
                 kOBBuy.AddOpenBorders(eOther, iDealDur);
                 kOBBuy.AddGoldPerTurnTrade(eMyPlayer, 2, iDealDur);
-                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kOBBuy)) {
+                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kOBBuy, eMyPlayer)) {
                     Candidate cOB1 = MakeCandidate(DIPLO_BUY_ONEWAY_OPEN_BORDERS, iOther, -1, -1, "diplo_buy_open_borders", 0.15f);
                     cOB1.feat[0] = 0.45f;
                     cOB1.feat[1] = 0.15f;
@@ -1352,6 +1371,16 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
         if (chosen.id == DIPLO_WAIT) {
             continue;
         }
+
+        auto traceCommitFail = [&](int reqVerb, const char* actionName) {
+            if (!IsOverrideTraceEnabled()) return;
+            char deltaBuf[160];
+            std::snprintf(deltaBuf, sizeof(deltaBuf),
+                          "{\"rival\":%d,\"action\":\"%s\"}", iOther, actionName);
+            EmitOverrideTrace(iTurn, iSeat, SUB_DIPLOMACY_PROACTIVE,
+                              reqVerb, chosen.id, false,
+                              "EngineDealReject", "CommitDeal_false", deltaBuf);
+        };
 
         if (chosen.id == DIPLO_PROPOSE_PEACE) {
             cd.last_peace_prop_turn[iSeat][iOther] = iTurn;
@@ -1387,21 +1416,23 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
                 ++actionsExecuted;
             }
         } else if (chosen.id == DIPLO_PROPOSE_LUXURY_SWAP) {
-            cd.last_trade_prop_turn[iSeat][iOther] = iTurn;
             bool bTradeDone = false;
             if (luxProp.valid) {
                 CvDeal kDeal(eMyPlayer, eOther);
                 if (diplo_detail::BuildLuxuryDeal(eMyPlayer, eOther, luxProp, kDeal) &&
-                    diplo_detail::RivalAcceptsTradeDeal(eOther, kDeal)) {
+                    diplo_detail::RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
                     bTradeDone = diplo_detail::CommitDeal(eMyPlayer, eOther, kDeal);
+                    if (!bTradeDone) {
+                        traceCommitFail(51, "ProposeLuxuryTrade");
+                    }
                 }
             }
             audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE, "FC::Diplo::ProposeLuxuryTrade", bTradeDone, iTurn);
             if (bTradeDone) {
+                cd.last_trade_prop_turn[iSeat][iOther] = iTurn;
                 ++actionsExecuted;
             }
         } else if (chosen.id == DIPLO_PROPOSE_OPEN_BORDERS) {
-            cd.last_trade_prop_turn[iSeat][iOther] = iTurn;
             bool bObDone = false;
             CvDeal kDeal(eMyPlayer, eOther);
             kDeal.SetFromPlayer(eMyPlayer);
@@ -1411,26 +1442,33 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
                 kDeal.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_OPEN_BORDERS, iDealDur)) {
                 kDeal.AddOpenBorders(eMyPlayer, iDealDur);
                 kDeal.AddOpenBorders(eOther, iDealDur);
-                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kDeal)) {
+                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
                     bObDone = diplo_detail::CommitDeal(eMyPlayer, eOther, kDeal);
+                    if (!bObDone) {
+                        traceCommitFail(51, "ProposeOpenBorders");
+                    }
                 }
             }
             audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE, "FC::Diplo::ProposeOpenBorders", bObDone, iTurn);
             if (bObDone) {
+                cd.last_trade_prop_turn[iSeat][iOther] = iTurn;
                 ++actionsExecuted;
             }
         } else if (chosen.id == DIPLO_BRIBE_WAR) {
-            cd.last_trade_prop_turn[iSeat][iOther] = iTurn;
             bool bBribeDone = false;
             if (bribeProp.valid) {
                 CvDeal kDeal(eMyPlayer, eOther);
                 if (diplo_detail::BuildWarBribeDeal(eMyPlayer, eOther, iDealDur, bribeProp, kDeal) &&
-                    diplo_detail::RivalAcceptsTradeDeal(eOther, kDeal)) {
+                    diplo_detail::RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
                     bBribeDone = diplo_detail::CommitDeal(eMyPlayer, eOther, kDeal);
+                    if (!bBribeDone) {
+                        traceCommitFail(50, "BribeWar");
+                    }
                 }
             }
             audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE, "FC::Diplo::BribeWar", bBribeDone, iTurn);
             if (bBribeDone) {
+                cd.last_trade_prop_turn[iSeat][iOther] = iTurn;
                 ++actionsExecuted;
             }
         } else if (chosen.id == DIPLO_DENOUNCE) {
@@ -1454,7 +1492,6 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
             audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE, "FC::Diplo::ProposeDoF", bOk, iTurn);
             if (bOk) ++actionsExecuted;
         } else if (chosen.id == DIPLO_PROPOSE_EMBASSY) {
-            cd.last_trade_prop_turn[iSeat][iOther] = iTurn;
             bool bOk = false;
             CvDeal kDeal(eMyPlayer, eOther);
             kDeal.SetFromPlayer(eMyPlayer);
@@ -1464,14 +1501,19 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
                 kDeal.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_ALLOW_EMBASSY)) {
                 kDeal.AddAllowEmbassy(eMyPlayer);
                 kDeal.AddAllowEmbassy(eOther);
-                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kDeal)) {
+                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
                     bOk = diplo_detail::CommitDeal(eMyPlayer, eOther, kDeal);
+                    if (!bOk) {
+                        traceCommitFail(51, "ProposeEmbassy");
+                    }
                 }
             }
             audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE, "FC::Diplo::ProposeEmbassy", bOk, iTurn);
-            if (bOk) ++actionsExecuted;
+            if (bOk) {
+                cd.last_trade_prop_turn[iSeat][iOther] = iTurn;
+                ++actionsExecuted;
+            }
         } else if (chosen.id == DIPLO_PROPOSE_RESEARCH_AGREEMENT) {
-            cd.last_trade_prop_turn[iSeat][iOther] = iTurn;
             bool bOk = false;
             CvDeal kDeal(eMyPlayer, eOther);
             kDeal.SetFromPlayer(eMyPlayer);
@@ -1481,14 +1523,19 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
                 kDeal.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_RESEARCH_AGREEMENT)) {
                 kDeal.AddResearchAgreement(eMyPlayer, iDealDur);
                 kDeal.AddResearchAgreement(eOther, iDealDur);
-                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kDeal)) {
+                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
                     bOk = diplo_detail::CommitDeal(eMyPlayer, eOther, kDeal);
+                    if (!bOk) {
+                        traceCommitFail(51, "ResearchAgreement");
+                    }
                 }
             }
             audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE, "FC::Diplo::ResearchAgreement", bOk, iTurn);
-            if (bOk) ++actionsExecuted;
+            if (bOk) {
+                cd.last_trade_prop_turn[iSeat][iOther] = iTurn;
+                ++actionsExecuted;
+            }
         } else if (chosen.id == DIPLO_PROPOSE_DEFENSIVE_PACT) {
-            cd.last_trade_prop_turn[iSeat][iOther] = iTurn;
             bool bOk = false;
             CvDeal kDeal(eMyPlayer, eOther);
             kDeal.SetFromPlayer(eMyPlayer);
@@ -1498,14 +1545,19 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
                 kDeal.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_DEFENSIVE_PACT)) {
                 kDeal.AddDefensivePact(eMyPlayer, iDealDur);
                 kDeal.AddDefensivePact(eOther, iDealDur);
-                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kDeal)) {
+                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
                     bOk = diplo_detail::CommitDeal(eMyPlayer, eOther, kDeal);
+                    if (!bOk) {
+                        traceCommitFail(51, "DefensivePact");
+                    }
                 }
             }
             audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE, "FC::Diplo::DefensivePact", bOk, iTurn);
-            if (bOk) ++actionsExecuted;
+            if (bOk) {
+                cd.last_trade_prop_turn[iSeat][iOther] = iTurn;
+                ++actionsExecuted;
+            }
         } else if (chosen.id == DIPLO_BUY_ONEWAY_OPEN_BORDERS) {
-            cd.last_trade_prop_turn[iSeat][iOther] = iTurn;
             bool bOk = false;
             CvDeal kDeal(eMyPlayer, eOther);
             kDeal.SetFromPlayer(eMyPlayer);
@@ -1515,12 +1567,18 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
                 kDeal.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_GOLD_PER_TURN, 2, iDealDur)) {
                 kDeal.AddOpenBorders(eOther, iDealDur);
                 kDeal.AddGoldPerTurnTrade(eMyPlayer, 2, iDealDur);
-                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kDeal)) {
+                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
                     bOk = diplo_detail::CommitDeal(eMyPlayer, eOther, kDeal);
+                    if (!bOk) {
+                        traceCommitFail(51, "BuyOpenBorders");
+                    }
                 }
             }
             audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE, "FC::Diplo::BuyOpenBorders", bOk, iTurn);
-            if (bOk) ++actionsExecuted;
+            if (bOk) {
+                cd.last_trade_prop_turn[iSeat][iOther] = iTurn;
+                ++actionsExecuted;
+            }
         }
     }
 

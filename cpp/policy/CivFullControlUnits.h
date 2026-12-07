@@ -918,6 +918,7 @@ inline bool SafeStepToward(CvUnit* pUnit,
     const int safeFlags = iMoveFlags & ~CvUnit::MOVEFLAG_PRETEND_ALL_REVEALED;
     const bool bUnescortedCivilian =
         (pUnit->isFound() || pUnit->workRate(false) > 0) &&
+        !pUnit->IsGreatPerson() &&
         pUnit->getUnitInfo().GetSpaceshipProject() == NO_PROJECT &&
         pUnit->getDomainType() == DOMAIN_LAND;
 
@@ -932,6 +933,16 @@ inline bool SafeStepToward(CvUnit* pUnit,
         pTarget->isRevealed(eTeam) &&
         pUnit->canMoveInto(*pTarget, safeFlags | CvUnit::MOVEFLAG_DESTINATION)) {
         if (!isSafeStepForCiv(pTarget)) {
+            if (IsOverrideTraceEnabled()) {
+                char deltaBuf[160];
+                std::snprintf(deltaBuf, sizeof(deltaBuf),
+                              "{\"unit_id\":%d,\"from_x\":%d,\"from_y\":%d,\"target_x\":%d,\"target_y\":%d}",
+                              pUnit->GetID(), pUnit->getX(), pUnit->getY(),
+                              pTarget->getX(), pTarget->getY());
+                EmitOverrideTrace(GC.getGame().getGameTurn(), static_cast<int>(ePlayer),
+                                  SUB_SETTLER_WORKER, 37, pUnit->GetID(), false,
+                                  "SafeStepToward_Cancel", "capture_threat_adjacent", deltaBuf);
+            }
             return false;
         }
         pUnit->PushMission(CvTypes::getMISSION_MOVE_TO(),
@@ -972,8 +983,28 @@ inline bool SafeStepToward(CvUnit* pUnit,
             }
         }
         if (pBestSafe != NULL) {
+            if (IsOverrideTraceEnabled()) {
+                char deltaBuf[192];
+                std::snprintf(deltaBuf, sizeof(deltaBuf),
+                              "{\"unit_id\":%d,\"orig_x\":%d,\"orig_y\":%d,\"reroute_x\":%d,\"reroute_y\":%d}",
+                              pUnit->GetID(), pStep->getX(), pStep->getY(),
+                              pBestSafe->getX(), pBestSafe->getY());
+                EmitOverrideTrace(GC.getGame().getGameTurn(), static_cast<int>(ePlayer),
+                                  SUB_SETTLER_WORKER, 37, pUnit->GetID(), true,
+                                  "SafeStepToward_Reroute", "capture_threat_reroute", deltaBuf);
+            }
             pStep = pBestSafe;
         } else {
+            if (IsOverrideTraceEnabled()) {
+                char deltaBuf[160];
+                std::snprintf(deltaBuf, sizeof(deltaBuf),
+                              "{\"unit_id\":%d,\"from_x\":%d,\"from_y\":%d,\"blocked_x\":%d,\"blocked_y\":%d}",
+                              pUnit->GetID(), pCur->getX(), pCur->getY(),
+                              pStep->getX(), pStep->getY());
+                EmitOverrideTrace(GC.getGame().getGameTurn(), static_cast<int>(ePlayer),
+                                  SUB_SETTLER_WORKER, 37, pUnit->GetID(), false,
+                                  "SafeStepToward_Cancel", "capture_threat_no_safe_step", deltaBuf);
+            }
             return false;
         }
     }
