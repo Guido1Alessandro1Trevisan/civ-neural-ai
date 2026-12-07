@@ -239,6 +239,46 @@ inline uint64_t ParseUint64Env(const char* name, uint64_t defaultVal) {
     return static_cast<uint64_t>(val);
 }
 
+inline int ParseIntEnv(const char* name, int defaultVal) {
+    const char* raw = std::getenv(name);
+    if (raw == NULL || raw[0] == '\0') {
+        return defaultVal;
+    }
+    char* endPtr = NULL;
+    const long v = std::strtol(raw, &endPtr, 10);
+    if (endPtr == raw) {
+        return defaultVal;
+    }
+    return static_cast<int>(v);
+}
+
+inline float ParseFloatEnv(const char* name, float defaultVal) {
+    const char* raw = std::getenv(name);
+    if (raw == NULL || raw[0] == '\0') {
+        return defaultVal;
+    }
+    char* endPtr = NULL;
+    const float v = static_cast<float>(std::strtod(raw, &endPtr));
+    if (endPtr == raw || !std::isfinite(v)) {
+        return defaultVal;
+    }
+    return v;
+}
+
+inline bool EqualsIgnoreCaseAscii(const char* a, const char* b) {
+    if (a == NULL || b == NULL) return false;
+    while (*a != '\0' && *b != '\0') {
+        unsigned char ca = static_cast<unsigned char>(*a);
+        unsigned char cb = static_cast<unsigned char>(*b);
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+        if (ca != cb) return false;
+        ++a;
+        ++b;
+    }
+    return (*a == '\0' && *b == '\0');
+}
+
 inline std::string ParseStringEnv(const char* name) {
     const char* raw = std::getenv(name);
     if (raw == NULL || raw[0] == '\0') {
@@ -1818,6 +1858,38 @@ public:
     virtual const char* BrainName() const = 0;
 };
 
+enum PlanBiasMode {
+    PLAN_BIAS_NONE               = 0,
+    PLAN_BIAS_BUY_DEFENDER       = 1,
+    PLAN_BIAS_REPOSITION_UNITS   = 2,
+    PLAN_BIAS_BUY_AND_REPOSITION = 3
+};
+
+inline const char* PlanBiasModeName(PlanBiasMode mode) {
+    switch (mode) {
+    case PLAN_BIAS_BUY_DEFENDER:       return "buy_defender";
+    case PLAN_BIAS_REPOSITION_UNITS:   return "reposition_units";
+    case PLAN_BIAS_BUY_AND_REPOSITION: return "buy_and_reposition";
+    default:                           return "none";
+    }
+}
+
+inline PlanBiasMode ParsePlanBiasMode(const char* raw) {
+    if (raw == NULL || raw[0] == '\0') {
+        return PLAN_BIAS_NONE;
+    }
+    if (detail::EqualsIgnoreCaseAscii(raw, "buy_defender")) {
+        return PLAN_BIAS_BUY_DEFENDER;
+    }
+    if (detail::EqualsIgnoreCaseAscii(raw, "reposition_units")) {
+        return PLAN_BIAS_REPOSITION_UNITS;
+    }
+    if (detail::EqualsIgnoreCaseAscii(raw, "buy_and_reposition")) {
+        return PLAN_BIAS_BUY_AND_REPOSITION;
+    }
+    return PLAN_BIAS_NONE;
+}
+
 class DefaultBootstrapBrain : public IPlayerBrain {
 public:
     DefaultBootstrapBrain()
@@ -1828,8 +1900,15 @@ public:
           m_temperature(0.0f),
           m_macroEps(0.0f),
           m_macroEpsSeat0Only(false),
+          m_planStartTurn(-1),
+          m_planEndTurn(-1),
+          m_planSubMask(0xFFFFFFFFu),
+          m_planBias(PLAN_BIAS_NONE),
+          m_planBiasStrength(4.0f),
           m_recordAuditAndBC(true),
-          m_rngCounter(0ULL) {}
+          m_rngCounter(0ULL) {
+        SyncPlanControlsFromEnvLocked();
+    }
 
     void SetNeuralScorer(NeuralScorerFn fn, void* userData = NULL) {
         std::lock_guard<std::mutex> lock(m_mtx);
@@ -1854,12 +1933,74 @@ public:
 
     // temperature <= 0 => deterministic argmax; > 0 => deterministic seeded softmax sampling.
     void SetTemperature(float temp) {
+        std::lock_guard<std::mutex> lock(m_mtx);
         m_temperature = (std::isfinite(temp) && temp > 0.0f) ? temp : 0.0f;
     }
 
     void SetMacroExploreEps(float eps, bool seat0Only = false) {
+        std::lock_guard<std::mutex> lock(m_mtx);
         m_macroEps = (std::isfinite(eps) && eps > 0.0f) ? std::min(0.25f, eps) : 0.0f;
         m_macroEpsSeat0Only = seat0Only;
+    }
+
+    void SetPlanWindow(int startTurn, int endTurn, uint32_t subMask = 0xFFFFFFFFu) {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        m_planStartTurn = startTurn;
+        m_planEndTurn   = endTurn;
+        m_planSubMask   = subMask;
+    }
+
+    void SetPlanBias(PlanBiasMode mode, float strength = 4.0f) {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        m_planBias         = mode;
+        m_planBiasStrength = std::isfinite(strength) ? strength : 4.0f;
+    }
+
+    float Temperature() const {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_temperature;
+    }
+
+    float MacroExploreEps() const {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_macroEps;
+    }
+
+    int PlanStartTurn() const {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_planStartTurn;
+    }
+
+    int PlanEndTurn() const {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_planEndTurn;
+    }
+
+    uint32_t PlanSubMask() const {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_planSubMask;
+    }
+
+    PlanBiasMode PlanBias() const {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_planBias;
+    }
+
+    float PlanBiasStrength() const {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_planBiasStrength;
+    }
+
+    // Reloads only the 5 finite-window plan-control env vars (leaves temperature/macroEps untouched).
+    void SyncPlanControlsFromEnv() {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        SyncPlanControlsFromEnvLocked();
+    }
+
+    // Reloads temperature, macro exploration eps, seat0-only flag, and all 5 finite-window plan-control env vars.
+    void SyncFromEnv() {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        SyncSamplingAndPlanFromEnvLocked();
     }
 
     void SetAuditAndBCRecording(bool enabled) {
@@ -1867,7 +2008,7 @@ public:
     }
 
     // Resident-worker episode reset: resets deterministic RNG step counter and reloads
-    // episode-varying env controls (CIV5_FC_SEED, CIV5_FC_TEMP, CIV5_FC_MACRO_EPS).
+    // episode-varying env controls (CIV5_FC_SEED, CIV5_FC_TEMP, CIV5_FC_MACRO_EPS, CIV5_FC_PLAN_*).
     void ResetForNewEpisode() {
         std::lock_guard<std::mutex> lock(m_mtx);
         m_rngCounter = 0ULL;
@@ -1876,25 +2017,103 @@ public:
             std::lock_guard<std::mutex> cfgLock(detail::ConfigMutex());
             detail::ConfigSingleton().seed = detail::ParseUint64Env("CIV5_FC_SEED", 0x5EEDFC01ULL);
         }
-        const char* tempEnv = std::getenv("CIV5_FC_TEMP");
-        if (tempEnv != NULL && tempEnv[0] != '\0') {
-            const float t = static_cast<float>(std::atof(tempEnv));
-            m_temperature = (std::isfinite(t) && t > 0.0f) ? t : 0.0f;
-        } else {
-            m_temperature = 0.0f;
+        SyncSamplingAndPlanFromEnvLocked();
+    }
+
+    // Pure neural logit proposal tilt strictly on legal candidates (NEVER touches legality or cp_leak).
+    // Feature indices verified against CivFullControlEmpire.h and CivFullControlUnits.h (v22):
+    //   - SUB_CITY_PURCHASE (3):
+    //       * Unit/Building buy (ctx.actor_id != 99, c.id >= 0):
+    //           (c.sub_id & 3) == 1 -> combat unit has feat[8] == 1.0f (spaceship == 2.0f, civilian == 0.0f).
+    //           (c.sub_id & 3) == 2 -> defense building (Walls/Castle) has feat[10] == 0.5f (happiness == 1.0f).
+    //       * Tile buy (ctx.actor_id == 99) & HOLD (c.id < 0): never tilted.
+    //   - SUB_CITY_PRODUCTION (1):
+    //       * ORDER_TRAIN (c.sub_id == 0): combat unit has feat[9] == 1.0f (v1 & v2).
+    //       * ORDER_CONSTRUCT (c.sub_id == 1): defense building has v2_feat[4]/feat[4] == 0.5f and not wonder (feat[12] < 0.25f).
+    //   - SUB_UNIT_ORDER (11):
+    //       * Excludes PROMOTE / UPGRADE / SKIP_UPGRADE / HOLD_UPGRADE decisions.
+    //       * CombatAction c.id: active attacks (0,1,2,3), active/defensive moves (6 with feat[0]>0 || feat[7]>0 || feat[14]>0.5f),
+    //         rebase/paradrop/swap (7,14,15). Never tilts HEAL(9), FORTIFY(10), SKIP(11), DEFER(12), DISBAND(16).
+    //   - SUB_MILITARY_OP (10):
+    //       * OP_DEFEND_CITY(1) -> +strength; other non-none ops (2,3,4) -> +0.5f * strength; OP_NONE(0) -> 0.
+    static float ComputePlanBiasTilt(const DecisionContext& ctx,
+                                     const Candidate& c,
+                                     PlanBiasMode mode,
+                                     float strength) {
+        if (mode == PLAN_BIAS_NONE || !std::isfinite(strength) || strength == 0.0f) {
+            return 0.0f;
         }
-        const char* macroEpsEnv = std::getenv("CIV5_FC_MACRO_EPS");
-        if (macroEpsEnv != NULL && macroEpsEnv[0] != '\0') {
-            const float eps = static_cast<float>(std::atof(macroEpsEnv));
-            m_macroEps = (std::isfinite(eps) && eps > 0.0f) ? std::min(0.25f, eps) : 0.0f;
-        } else {
-            m_macroEps = 0.0f;
+        const bool wantBuy =
+            (mode == PLAN_BIAS_BUY_DEFENDER || mode == PLAN_BIAS_BUY_AND_REPOSITION);
+        const bool wantReposition =
+            (mode == PLAN_BIAS_REPOSITION_UNITS || mode == PLAN_BIAS_BUY_AND_REPOSITION);
+
+        if (wantBuy) {
+            if (ctx.sub == SUB_CITY_PURCHASE) {
+                if (ctx.actor_id == 99 || c.id < 0) {
+                    return 0.0f;
+                }
+                const int kind = (c.sub_id >= 0) ? (c.sub_id & 3) : 0;
+                if (kind == 1) {
+                    if (c.feat[8] > 0.5f && c.feat[8] < 1.5f) {
+                        return strength;
+                    }
+                } else if (kind == 2) {
+                    if (c.feat[10] > 0.25f && c.feat[10] < 0.75f) {
+                        return strength;
+                    }
+                }
+                return 0.0f;
+            }
+            if (ctx.sub == SUB_CITY_PRODUCTION) {
+                if (c.sub_id == 0) {
+                    if (c.feat[9] > 0.5f) {
+                        return strength;
+                    }
+                } else if (c.sub_id == 1) {
+                    const float defSlot = c.has_v2_feat ? c.v2_feat[4] : c.feat[4];
+                    if (defSlot > 0.4f && defSlot < 0.6f && c.feat[12] < 0.25f) {
+                        return strength;
+                    }
+                }
+                return 0.0f;
+            }
         }
-        const char* rec0Env = std::getenv("CIV5_FC_RECORD_SEAT0_ONLY");
-        const char* oppEnv  = std::getenv("CIV5_FC_OPP_WEIGHTS");
-        m_macroEpsSeat0Only =
-            (rec0Env != NULL && rec0Env[0] == '1') ||
-            (oppEnv != NULL && oppEnv[0] != '\0');
+
+        if (wantReposition) {
+            if (ctx.sub == SUB_UNIT_ORDER) {
+                if (std::strncmp(c.tag, "PROMOTE", 7) == 0 ||
+                    std::strncmp(c.tag, "UPGRADE", 7) == 0 ||
+                    std::strncmp(c.tag, "SKIP_UPGRADE", 12) == 0 ||
+                    std::strncmp(c.tag, "HOLD_UPGRADE", 12) == 0) {
+                    return 0.0f;
+                }
+                if (c.id == 0 || c.id == 1 || c.id == 2 || c.id == 3) {
+                    return strength;
+                }
+                if (c.id == 6) {
+                    if (c.feat[0] > 0.0f || c.feat[7] > 0.0f || c.feat[14] > 0.5f) {
+                        return strength;
+                    }
+                    return 0.0f;
+                }
+                if (c.id == 7 || c.id == 14 || c.id == 15) {
+                    return strength;
+                }
+                return 0.0f;
+            }
+            if (ctx.sub == SUB_MILITARY_OP) {
+                if (c.id == 1) {
+                    return strength;
+                }
+                if (c.id > 1) {
+                    return 0.5f * strength;
+                }
+                return 0.0f;
+            }
+        }
+
+        return 0.0f;
     }
 
     virtual const char* BrainName() const {
@@ -1996,10 +2215,26 @@ public:
 
         NeuralScorerFn fn = NULL;
         void* userData = NULL;
+        float baseTemp = 0.0f;
+        float baseMacroEps = 0.0f;
+        bool baseMacroEpsSeat0Only = false;
+        int planStart = -1;
+        int planEnd = -1;
+        uint32_t planSubMask = 0xFFFFFFFFu;
+        PlanBiasMode planBias = PLAN_BIAS_NONE;
+        float planBiasStrength = 4.0f;
         {
             std::lock_guard<std::mutex> lock(m_mtx);
-            fn       = m_neuralFn;
-            userData = m_neuralUserData;
+            fn                    = m_neuralFn;
+            userData              = m_neuralUserData;
+            baseTemp              = m_temperature;
+            baseMacroEps          = m_macroEps;
+            baseMacroEpsSeat0Only = m_macroEpsSeat0Only;
+            planStart             = m_planStartTurn;
+            planEnd               = m_planEndTurn;
+            planSubMask           = m_planSubMask;
+            planBias              = m_planBias;
+            planBiasStrength      = m_planBiasStrength;
         }
 
         if (fn != NULL) {
@@ -2028,6 +2263,52 @@ public:
             }
         }
 
+        // Finite-window per-subsystem plan controls:
+        // 100% bit-exact no-op when unset (planStart < 0 && planEnd < 0 && planSubMask == 0xFFFFFFFFu && planBias == NONE).
+        const bool planControlActive =
+            (planStart >= 0) ||
+            (planEnd >= 0) ||
+            (planSubMask != 0xFFFFFFFFu) ||
+            (planBias != PLAN_BIAS_NONE);
+
+        float effTemp = baseTemp;
+        float effEps  = baseMacroEps;
+        bool macroEpsSubAllowed =
+            (!baseMacroEpsSeat0Only || ctx.seat == 0) &&
+            (ctx.sub == SUB_CITY_PRODUCTION || ctx.sub == SUB_RESEARCH ||
+             ctx.sub == SUB_CITY_PURCHASE);
+        int tiltedCount = 0;
+
+        if (planControlActive) {
+            const uint32_t subBit = IsValidSubsystem(ctx.sub)
+                                        ? (1u << static_cast<uint32_t>(ctx.sub))
+                                        : 0u;
+            const bool inWindow =
+                (planStart < 0 || ctx.turn >= planStart) &&
+                (planEnd < 0 || ctx.turn <= planEnd);
+            const bool subAllowed = ((planSubMask & subBit) != 0u);
+            if (ctx.seat != 0 || !inWindow || !subAllowed) {
+                effTemp = 0.0f;
+                effEps  = 0.0f;
+                macroEpsSubAllowed = false;
+            } else {
+                macroEpsSubAllowed =
+                    (planSubMask != 0xFFFFFFFFu)
+                        ? true
+                        : (ctx.sub == SUB_CITY_PRODUCTION || ctx.sub == SUB_RESEARCH ||
+                           ctx.sub == SUB_CITY_PURCHASE);
+                if (planBias != PLAN_BIAS_NONE && planBiasStrength != 0.0f) {
+                    for (int i = 0; i < n; ++i) {
+                        const float tilt = ComputePlanBiasTilt(ctx, pScoreCands[i], planBias, planBiasStrength);
+                        if (tilt != 0.0f) {
+                            scores[i] += tilt;
+                            ++tiltedCount;
+                        }
+                    }
+                }
+            }
+        }
+
         const uint64_t stepSeq = ++m_rngCounter;
         const uint64_t baseSeed =
             GetConfig().seed ^
@@ -2044,7 +2325,7 @@ public:
             }
         }
 
-        const float safeTemp = (m_temperature > 0.0f) ? std::max(1e-4f, m_temperature) : 0.0f;
+        const float safeTemp = (effTemp > 0.0f) ? std::max(1e-4f, effTemp) : 0.0f;
         const float invTemp = (safeTemp > 0.0f) ? (1.0f / safeTemp) : 1.0f;
         double probs[MAX_SCORED_CANDS];
         double sumExp = 0.0;
@@ -2065,11 +2346,8 @@ public:
         // v20 Pure-RL Logged Uniform Legal-Action Exploration on Macro Subsystems (zero strategy labels):
         // Mix probs[i] = (1 - eps) * softmax[i] + eps / n BEFORE sampling and BEFORE logging chosenLogProb,
         // so recorded log_prob is the EXACT behavior distribution mu(a|s) for off-policy CISPO / V-trace.
-        if (m_temperature > 0.0f && m_macroEps > 0.0f && n > 1 &&
-            (!m_macroEpsSeat0Only || ctx.seat == 0) &&
-            (ctx.sub == SUB_CITY_PRODUCTION || ctx.sub == SUB_RESEARCH ||
-             ctx.sub == SUB_CITY_PURCHASE)) {
-            const double eps = static_cast<double>(m_macroEps);
+        if (effTemp > 0.0f && effEps > 0.0f && n > 1 && macroEpsSubAllowed) {
+            const double eps = static_cast<double>(effEps);
             const double unif = eps / static_cast<double>(n);
             for (int i = 0; i < n; ++i) {
                 probs[i] = (1.0 - eps) * probs[i] + unif;
@@ -2077,7 +2355,7 @@ public:
         }
 
         int bestIdx = 0;
-        if (m_temperature > 0.0f && n > 1) {
+        if (effTemp > 0.0f && n > 1) {
             const uint64_t h = detail::SplitMix64(baseSeed);
             const double u = static_cast<double>(h >> 11) * (1.0 / 9007199254740992.0);
             double cdf = 0.0;
@@ -2103,6 +2381,18 @@ public:
                     bestIdx = i;
                 }
             }
+        }
+
+        if (tiltedCount > 0 && IsOverrideTraceEnabled()) {
+            char deltaBuf[160];
+            std::snprintf(deltaBuf, sizeof(deltaBuf),
+                          "{\"bias\":\"%s\",\"strength\":%.3g,\"tilted\":%d,\"k\":%d,\"chosen_idx\":%d}",
+                          PlanBiasModeName(planBias),
+                          static_cast<double>(planBiasStrength),
+                          tiltedCount, n, bestIdx);
+            EmitOverrideTrace(ctx.turn, ctx.seat, ctx.sub,
+                              pScoreCands[bestIdx].sub_id, pScoreCands[bestIdx].id,
+                              true, "PlanWindowBias", PlanBiasModeName(planBias), deltaBuf);
         }
 
         const int mappedIdx = hasOrigIdx ? origIdxBuf[bestIdx] : bestIdx;
@@ -2149,6 +2439,37 @@ public:
     }
 
 private:
+    void SyncPlanControlsFromEnvLocked() {
+        m_planStartTurn    = detail::ParseIntEnv("CIV5_FC_PLAN_START_TURN", -1);
+        m_planEndTurn      = detail::ParseIntEnv("CIV5_FC_PLAN_END_TURN", -1);
+        m_planSubMask      = static_cast<uint32_t>(detail::ParseUint64Env("CIV5_FC_PLAN_SUB_MASK", 0xFFFFFFFFULL));
+        m_planBias         = ParsePlanBiasMode(std::getenv("CIV5_FC_PLAN_BIAS"));
+        m_planBiasStrength = detail::ParseFloatEnv("CIV5_FC_PLAN_BIAS_STRENGTH", 4.0f);
+    }
+
+    void SyncSamplingAndPlanFromEnvLocked() {
+        const char* tempEnv = std::getenv("CIV5_FC_TEMP");
+        if (tempEnv != NULL && tempEnv[0] != '\0') {
+            const float t = static_cast<float>(std::atof(tempEnv));
+            m_temperature = (std::isfinite(t) && t > 0.0f) ? t : 0.0f;
+        } else {
+            m_temperature = 0.0f;
+        }
+        const char* macroEpsEnv = std::getenv("CIV5_FC_MACRO_EPS");
+        if (macroEpsEnv != NULL && macroEpsEnv[0] != '\0') {
+            const float eps = static_cast<float>(std::atof(macroEpsEnv));
+            m_macroEps = (std::isfinite(eps) && eps > 0.0f) ? std::min(0.25f, eps) : 0.0f;
+        } else {
+            m_macroEps = 0.0f;
+        }
+        const char* rec0Env = std::getenv("CIV5_FC_RECORD_SEAT0_ONLY");
+        const char* oppEnv  = std::getenv("CIV5_FC_OPP_WEIGHTS");
+        m_macroEpsSeat0Only =
+            (rec0Env != NULL && rec0Env[0] == '1') ||
+            (oppEnv != NULL && oppEnv[0] != '\0');
+        SyncPlanControlsFromEnvLocked();
+    }
+
     mutable std::mutex     m_mtx;
     NeuralScorerFn         m_neuralFn;
     void*                  m_neuralUserData;
@@ -2157,6 +2478,11 @@ private:
     float                  m_temperature;
     float                  m_macroEps;
     bool                   m_macroEpsSeat0Only;
+    int                    m_planStartTurn;
+    int                    m_planEndTurn;
+    uint32_t               m_planSubMask;
+    PlanBiasMode           m_planBias;
+    float                  m_planBiasStrength;
     bool                   m_recordAuditAndBC;
     uint64_t               m_rngCounter;
 };

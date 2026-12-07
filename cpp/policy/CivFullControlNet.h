@@ -3840,6 +3840,7 @@ public:
         } else {
             CivFC::GetDefaultBrain().SetMacroExploreEps(0.0f, m_recordSeat0Only);
         }
+        CivFC::GetDefaultBrain().SyncPlanControlsFromEnv();
         if (m_model.IsLoaded()) {
             CivFC::GetDefaultBrain().SetNeuralScorer(&FullControlNetRuntime::ScoreForFullControl, this);
         } else {
@@ -3933,6 +3934,7 @@ public:
         } else {
             CivFC::GetDefaultBrain().SetMacroExploreEps(0.0f, m_recordSeat0Only);
         }
+        CivFC::GetDefaultBrain().SyncPlanControlsFromEnv();
         if (m_model.IsLoaded()) {
             CivFC::GetDefaultBrain().SetNeuralScorer(&FullControlNetRuntime::ScoreForFullControl, this);
         } else {
