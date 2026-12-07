@@ -453,6 +453,54 @@ inline bool ExtractJsonBoolField(const std::string& line, const char* key, bool&
 
 } // namespace detail
 
+// Zero-cost opt-in override & pruning tracer (CIV5_FC_TRACE_OVERRIDES=1,
+// optional output path CIV5_FC_TRACE_OVERRIDES_PATH; defaults to stderr).
+// Single cached branch when disabled: zero syscalls and zero allocations.
+inline bool IsOverrideTraceEnabled() {
+    static int s_enabled = -1;
+    if (s_enabled < 0) {
+        const char* ev = std::getenv("CIV5_FC_TRACE_OVERRIDES");
+        s_enabled = (ev != NULL && ev[0] == '1') ? 1 : 0;
+    }
+    return s_enabled == 1;
+}
+
+inline void EmitOverrideTrace(int turn, int seat, Subsystem sub,
+                              int requestedVerb, int requestedId,
+                              bool executed,
+                              const char* overriddenBy,
+                              const char* overrideReason,
+                              const char* stateDeltaJson = "{}") {
+    if (!IsOverrideTraceEnabled()) return; // single cached branch when OFF
+    static std::mutex s_mtx;
+    static std::FILE* s_fp = NULL;
+    static bool s_inited = false;
+    std::lock_guard<std::mutex> lock(s_mtx);
+    if (!s_inited) {
+        s_inited = true;
+        const char* path = std::getenv("CIV5_FC_TRACE_OVERRIDES_PATH");
+        s_fp = (path != NULL && path[0] != '\0') ? std::fopen(path, "ab") : stderr;
+    }
+    if (s_fp == NULL) return;
+    std::string line;
+    line.reserve(256);
+    char buf[160];
+    std::snprintf(buf, sizeof(buf),
+                  "{\"turn\":%d,\"seat\":%d,\"sub_id\":%d,\"requested_verb\":%d,"
+                  "\"requested_id\":%d,\"executed\":%s,\"overridden_by\":",
+                  turn, seat, static_cast<int>(sub), requestedVerb, requestedId,
+                  executed ? "true" : "false");
+    line += buf;
+    detail::AppendJsonEscaped(line, overriddenBy ? overriddenBy : "");
+    line += ",\"override_reason\":";
+    detail::AppendJsonEscaped(line, overrideReason ? overrideReason : "");
+    line += ",\"state_delta\":";
+    line += (stateDeltaJson && stateDeltaJson[0] != '\0') ? stateDeltaJson : "{}";
+    line += "}\n";
+    std::fwrite(line.data(), 1, line.size(), s_fp);
+    std::fflush(s_fp);
+}
+
 inline const Config& GetConfig() {
     return detail::ConfigSingleton();
 }
@@ -1843,17 +1891,31 @@ public:
         const Candidate* pScoreCands = &cands[0];
         int n = nRaw;
         if (nRaw > MAX_SCORED_CANDS) {
+            if (IsOverrideTraceEnabled()) {
+                char deltaBuf[96];
+                std::snprintf(deltaBuf, sizeof(deltaBuf),
+                              "{\"raw_k\":%d,\"kept_k\":%d}", nRaw, MAX_SCORED_CANDS);
+                EmitOverrideTrace(ctx.turn, ctx.seat, ctx.sub, -1, -1, true,
+                                  "SelectCandidateDetailed_Truncate", "raw_k>64", deltaBuf);
+            }
             std::vector<int> sortIdx(static_cast<size_t>(nRaw));
             for (int i = 0; i < nRaw; ++i) sortIdx[static_cast<size_t>(i)] = i;
+            const bool isProdSub = (ctx.sub == SUB_CITY_PRODUCTION);
             std::stable_sort(sortIdx.begin(), sortIdx.end(), [&](int a, int b) {
                 const Candidate& ca = cands[static_cast<size_t>(a)];
                 const Candidate& cb = cands[static_cast<size_t>(b)];
-                // P1-8 Fix: Do not leak hand-tuned prior_score into K>64 candidate pruning; rank purely by
-                // factual candidate features (value/risk/urgency) + unconditional keep for spaceship/settler!
-                const float sa = ca.feat[0] - 0.35f * ca.feat[1] + ca.feat[2] +
-                                 ((ca.feat[12] > 0.75f || ca.feat[8] > 0.75f) ? 4.0f : 0.0f);
-                const float sb = cb.feat[0] - 0.35f * cb.feat[1] + cb.feat[2] +
-                                 ((cb.feat[12] > 0.75f || cb.feat[8] > 0.75f) ? 4.0f : 0.0f);
+                if (isProdSub) {
+                    // Production-only K>64 pruning: preserve spaceship/settler (feat[8/12]) without prior_score leak.
+                    const float sa = detail::SanitizeFloat(ca.feat[0]) - 0.35f * detail::SanitizeFloat(ca.feat[1]) +
+                                     detail::SanitizeFloat(ca.feat[2]) +
+                                     ((ca.feat[12] > 0.75f || ca.feat[8] > 0.75f) ? 4.0f : 0.0f);
+                    const float sb = detail::SanitizeFloat(cb.feat[0]) - 0.35f * detail::SanitizeFloat(cb.feat[1]) +
+                                     detail::SanitizeFloat(cb.feat[2]) +
+                                     ((cb.feat[12] > 0.75f || cb.feat[8] > 0.75f) ? 4.0f : 0.0f);
+                    return sa > sb;
+                }
+                const float sa = detail::SanitizeFloat(ca.prior_score) + detail::SanitizeFloat(ca.feat[0]);
+                const float sb = detail::SanitizeFloat(cb.prior_score) + detail::SanitizeFloat(cb.feat[0]);
                 return sa > sb;
             });
             for (int i = 0; i < MAX_SCORED_CANDS; ++i) {
@@ -1894,6 +1956,10 @@ public:
         }
 
         if (!usedNeural) {
+            if (fn != NULL && IsOverrideTraceEnabled()) {
+                EmitOverrideTrace(ctx.turn, ctx.seat, ctx.sub, -1, ctx.actor_id, true,
+                                  "BootstrapFallback", "scorer_false_or_nonfinite", "{}");
+            }
             for (int i = 0; i < n; ++i) {
                 scores[i] = ScoreBootstrapCandidate(ctx, pScoreCands[i]);
             }

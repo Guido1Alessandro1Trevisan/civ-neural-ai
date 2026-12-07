@@ -3516,9 +3516,9 @@ inline uint8_t InferCanonicalVerb(CivFC::Subsystem sub, const CivFC::Candidate& 
         return static_cast<uint8_t>((kind == 2) ? 14u : 13u); // 13=BUY_UNIT, 14=BUY_BUILDING
     }
     case CivFC::SUB_CITY_COMBAT: {
-        // P1-4 Fix: Semantic city fire verbs instead of plotIndex % 4 hash!
+        // P1-4 / P1-1 Fix: Semantic city fire verbs using feat[8] (isKill), NOT feat[11] (isEmbarked)!
         if (cand.id < 0) return 16u;               // HOLD / SKIP
-        if (cand.feat[11] > 0.5f) return 18u;      // LETHAL_KILL
+        if (cand.feat[8] > 0.5f) return 18u;       // LETHAL_KILL
         if (cand.feat[9] > 0.5f) return 19u;       // ANTI_SIEGE / PRIORITY
         return 17u;                                // STANDARD_BOMBARD
     }
