@@ -141,3 +141,21 @@ Baseline champion: `v20_u50.cvfc` (`Prince 33.3% OffWin / 49.1T BankrT / 154.5 T
   1. Added **Moving R-NaD KL Magnet (`--ema-kl-coef`)** anchoring directly to `init_model` on the current real-BNW batch (zero stale `v20` anchor, zero unchecked drift!).
   2. Added **V-Trace IS Weighting (`--use-behavior-logp`)** `exp(old_lp - beh_lp).clamp(max=1.2)` against exact C++ behavior log-probs, and locked `macro_eps=0.0`, `temp <= 0.25` for clean on-policy collection.
 - **Launching Phase C-6 Discovery Mode (`scripts/run_phaseC6_discovery.sh`):** 4 clean arms — `c6_soup_top3` (50/25/25 Model Soup of `c2_bnw_rl_econ_spv2`, `crn_grpo_iter02`, `armB_freeze_bb`), `c6_gpu_scale_400u` (400u Privileged-Critic 6CIV + Preserve + Space polish), `c6_gpu_l2_300u` (300u Freeze-BB Privileged-Critic L2_SIEGE), and `c6_rnad_bnw_rl` (Moving R-NaD KL `0.08` Real-BNW PPO on clean 240K batch).
+
+---
+
+## STEP 3 — Phase C-6: Model Soup + Scaled GPU RL (400u/300u) + Moving R-NaD Real-BNW PPO (`2026-12-07 08:55–09:28 UTC`)
+- Tested 4 arms on `2×A100` (`18 min`, `~$1.10`) and evaluated ALL 4 arms in parallel across `576` Turn-0 360T games (`prince,king,deity` + H2H vs `v20_u50`, `~$0.35`, all VMs auto-stopped):
+
+| Checkpoint | Space Val | Prince OffWin% | Prince T200_Sci | King OffWin% | King T200 Alive | King T200_Sci | King BankrT | Deity T100 Alive | Deity T100_C/W | Deity T200_Sci | H2H Elo vs v20 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v20_u50` (base) | — | 33.3% | 154.5 | 0.0% | 9/18 | 66.7 | 40.6T | 9/18 | 1.83/1.8 | 49.8 | 0.0 |
+| `c6_soup_top3` (50/25/25 soup) | 99.87% | 33.3% | **191.6 (rec!)** | **5.6%** | 13/18 | 109.1 | 37.0T | 12/18 | **2.72/2.3 (rec!)** | **61.2 (rec!)** | +93.6 (10-5-3) |
+| `c6_gpu_scale_400u` (400u 6CIV+Pres) | 100.0% | 38.9% | 176.4 | **5.6%** | 12/18 | 90.7 | 40.3T | 10/18 | 2.67/1.9 | 59.9 | -36.7 (6-8-4) |
+| `c6_gpu_l2_300u` (300u Freeze-BB L2) | 99.87% | 27.8% | 153.2 | 0.0% | 11/18 | 102.3 | **28.7T** | 11/18 | 2.56/2.3 | 13.5 | -74.3 (6-10-2) |
+| **`c6_rnad_bnw_rl` (Moving R-NaD 0.08)** | **100.0%** | **50.0%** | 187.5 | 0.0% | **16/18 (rec!)** | **153.3 (rec!)** | 31.2T | **13/18 (rec!)** | 2.33/2.4 | 59.3 | **+113.6 (10-4-4, rec!)** |
+
+### Key Conclusions from Phase C-6
+1. **Moving R-NaD KL Magnet (`c6_rnad_bnw_rl`) + Model Soup (`c6_soup_top3`) WON DECISIVELY:** `c6_rnad_bnw_rl` is our strongest all-around checkpoint ever (`+113.6` H2H Elo `10W-4L-4D`, `16/18` King T200 survival vs `9/18`, **all-time record King `T200_Sci = 153.3 (+130%)`**, **record Deity T100 survival `13/18 (72.2%)`**, `100.0%` Live-V2 Space Val, `King T200 GPT = +8.8`, `Deity T200 GPT = +13.6`).
+2. **GPU Sim Macro Ceiling Confirmed:** Scaling `CivRL-GPU` to `300–400` updates regressed H2H Elo (`-36.7`, `-74.3`) because GPU sim macro diverges from BNW's exact Wonder/Tech/Economy tree -> **shift primary climb compute to Real-BNW R-NaD RL + Macro/Science/Defense Exploration**.
+3. **Exact Bottleneck Blocking Turn-0 Non-Time Wins & King/Deity Breakthrough:** Even `c6_rnad_bnw_rl` still builds **`14.1` World Wonders by T200** (`Pop = 52`, `Sci = 187`, `Tech = 39.9`), because (a) `v20` priors strongly prefer Wonders, and (b) `fc_real_bnw_rl.py` gave `+1.00` for Wonder-padded Prince Time wins (nearly equal to `+1.35` Non-Time wins!), trapping RL inside the Wonder-spam Time-win local optimum.
