@@ -224,6 +224,98 @@ PRESETS: Dict[str, Dict[str, float]] = {
         "wc_abstain_pen": -3.5,      # Never abstain when self-vote is available
         "spy_cs_boost": 2.2,         # Prioritize SPY_RIG_CS / SPY_COUP (verb==54 & feat[3] > 0.80)
     },
+    "prod_solvency_sci_only": {
+        # Phase C-12 Arm P: Touch ONLY SUB_CITY_PRODUCTION (1) — kill 37-42% World-Wonder addiction,
+        # boost National College / Science / Food / Prod / Trade-Unit / Worker, + solvency brake on
+        # non-threat unit spam when unitCostRatio (feat[2]) > 0.65! Zero distortion to SUB 2/8/0/combat.
+        "sub1_only": 1.0,
+        "ww_pen": -2.6,
+        "ww_spec_pen": -0.3,
+        "nw_boost": 2.2,
+        "sci_bldg": 2.2,
+        "food_bldg": 1.5,
+        "prod_bldg": 1.0,
+        "hap_bldg": 0.7,
+        "def_threat": 1.6,
+        "worker_need": 1.4,
+        "trade_open": 2.2,
+        "combat_threat": 2.2,
+        "combat_thin": 0.2,
+        "combat_bankr_pen": -2.2,
+        "research_sci": 0.0, "research_prod": 0.0, "research_mil": 0.0, "research_ww": 0.0, "research_space": 0.0,
+        "tr_reloc_pen": 0.0, "tr_ext_gold": 0.0, "tr_ext_sci": 0.0, "tr_int_food": 0.0, "tr_int_cap": 0.0, "tr_int_prod": 0.0,
+        "cit_staff_sci": 0.0, "cit_food": 0.0, "cit_starve_pen": 0.0,
+    },
+    "policy_rationalism_only": {
+        # Phase C-12 Arm R: Touch ONLY SUB_POLICY_CIVICS (6) — Tradition opener/completion,
+        # Rationalism opener (17.5% -> 90%+) & Rationalism policies (35.1% -> 90%+), anti-branch-sprawl,
+        # Order/Freedom Ideology + Science/Production/Happiness tenets!
+        "sub6_only": 1.0,
+        "ww_pen": 0.0, "ww_spec_pen": 0.0, "nw_boost": 0.0, "sci_bldg": 0.0, "food_bldg": 0.0,
+        "prod_bldg": 0.0, "hap_bldg": 0.0, "def_threat": 0.0, "worker_need": 0.0, "trade_open": 0.0,
+        "combat_threat": 0.0, "combat_thin": 0.0, "research_sci": 0.0, "research_prod": 0.0,
+        "research_mil": 0.0, "research_ww": 0.0, "research_space": 0.0,
+        "tr_reloc_pen": 0.0, "tr_ext_gold": 0.0, "tr_ext_sci": 0.0, "tr_int_food": 0.0, "tr_int_cap": 0.0, "tr_int_prod": 0.0,
+        "cit_staff_sci": 0.0, "cit_food": 0.0, "cit_starve_pen": 0.0,
+        "pol_rat_open": 3.8,
+        "pol_rat_pick": 3.2,
+        "pol_trad_open": 2.4,
+        "pol_trad_pick": 2.0,
+        "pol_sprawl_pen": -1.4,
+        "pol_ideo_sci": 1.5,
+        "pol_tenet_sci": 1.8,
+    },
+    "purchase_smart_only": {
+        # Phase C-12 Arm B: Touch ONLY SUB_CITY_PURCHASE (3) — break 94.4% passive cHold!
+        # Faith-buy Great Scientists (3.9% -> 85%+), emergency defenders/walls under threat, Spaceship parts, Sci bldgs!
+        "sub3_only": 1.0,
+        "ww_pen": 0.0, "ww_spec_pen": 0.0, "nw_boost": 0.0, "sci_bldg": 0.0, "food_bldg": 0.0,
+        "prod_bldg": 0.0, "hap_bldg": 0.0, "def_threat": 0.0, "worker_need": 0.0, "trade_open": 0.0,
+        "combat_threat": 0.0, "combat_thin": 0.0, "research_sci": 0.0, "research_prod": 0.0,
+        "research_mil": 0.0, "research_ww": 0.0, "research_space": 0.0,
+        "tr_reloc_pen": 0.0, "tr_ext_gold": 0.0, "tr_ext_sci": 0.0, "tr_int_food": 0.0, "tr_int_cap": 0.0, "tr_int_prod": 0.0,
+        "cit_staff_sci": 0.0, "cit_food": 0.0, "cit_starve_pen": 0.0,
+        "buy_space": 4.0,
+        "buy_faith_gs": 3.8,
+        "buy_threat_unit": 2.8,
+        "buy_threat_def": 2.2,
+        "buy_sci_bldg": 1.8,
+        "buy_trade_unit": 1.2,
+    },
+    "deity_sci_solvency_combo": {
+        # Phase C-12 Arm ALL: Combine SUB 1 (Anti-WW + Sci/NW/Solvency) + SUB 6 (Tradition->Rationalism)
+        # + SUB 3 (Faith-GS / Emergency Defense / Sci Purchase), anchored tightly on SUB 0/2/8/combat/Space!
+        "sub1_3_6_only": 1.0,
+        "ww_pen": -2.6,
+        "ww_spec_pen": -0.3,
+        "nw_boost": 2.2,
+        "sci_bldg": 2.2,
+        "food_bldg": 1.5,
+        "prod_bldg": 1.0,
+        "hap_bldg": 0.7,
+        "def_threat": 1.6,
+        "worker_need": 1.4,
+        "trade_open": 2.2,
+        "combat_threat": 2.2,
+        "combat_thin": 0.2,
+        "combat_bankr_pen": -2.2,
+        "research_sci": 0.0, "research_prod": 0.0, "research_mil": 0.0, "research_ww": 0.0, "research_space": 0.0,
+        "tr_reloc_pen": 0.0, "tr_ext_gold": 0.0, "tr_ext_sci": 0.0, "tr_int_food": 0.0, "tr_int_cap": 0.0, "tr_int_prod": 0.0,
+        "cit_staff_sci": 0.0, "cit_food": 0.0, "cit_starve_pen": 0.0,
+        "pol_rat_open": 3.8,
+        "pol_rat_pick": 3.2,
+        "pol_trad_open": 2.4,
+        "pol_trad_pick": 2.0,
+        "pol_sprawl_pen": -1.4,
+        "pol_ideo_sci": 1.5,
+        "pol_tenet_sci": 1.8,
+        "buy_space": 4.0,
+        "buy_faith_gs": 3.8,
+        "buy_threat_unit": 2.8,
+        "buy_threat_def": 2.2,
+        "buy_sci_bldg": 1.8,
+        "buy_trade_unit": 1.2,
+    },
 }
 
 
@@ -289,6 +381,10 @@ def compute_macro_delta(
         d_unit = d_unit + torch.where(is_trade_open, cfg["trade_open"], 0.0)
         d_unit = d_unit + torch.where(is_ranged_or_melee & is_threat, cfg["combat_threat"], 0.0)
         d_unit = d_unit + torch.where(is_ranged_or_melee & (~is_threat) & is_thin_and_solvent, cfg["combat_thin"], 0.0)
+        # Solvency brake: penalize non-threat combat spam when unit maintenance ratio (feat[2]) > 0.65 or near supply cap
+        if cfg.get("combat_bankr_pen", 0.0) != 0.0:
+            is_unit_overbuilt = is_combat & (~is_threat) & ((cf[..., 2] > 0.65) | (cf[..., 5] > 0.5))
+            d_unit = d_unit + torch.where(is_unit_overbuilt, cfg["combat_bankr_pen"], 0.0)
 
         delta = torch.where(is_bldg, d_bldg, delta)
         delta = torch.where(is_unit, d_unit, delta)
@@ -346,6 +442,65 @@ def compute_macro_delta(
             d8 = d8 + torch.where(is_int_food, cfg.get("tr_int_food", 0.0) * cf[..., 6] + cfg.get("tr_int_cap", 0.0) * cf[..., 11], 0.0)
             d8 = d8 + torch.where(is_int_prod, cfg.get("tr_int_prod", 0.0) * cf[..., 7], 0.0)
             delta = torch.where(m8, d8, delta)
+
+    # --- SUB_POLICY_CIVICS (6): Tradition -> Rationalism -> Science/Order/Freedom Ideology ---
+    if cfg.get("pol_rat_open", 0.0) != 0.0 or cfg.get("pol_trad_open", 0.0) != 0.0:
+        m6 = (sid == 6).unsqueeze(1) & cm
+        if m6.any():
+            # Branch Opener: feat[6] > 0.5 (not ideology); branch_1based = round(feat[8]*12) (1=Tradition, 9=Rationalism)
+            is_br_open = m6 & (cf[..., 6] > 0.5) & (cf[..., 7] < 0.9)
+            br_id_open = torch.round(cf[..., 8] * 12.0)
+            is_rat_open = is_br_open & (br_id_open == 9)
+            is_trad_open = is_br_open & (br_id_open == 1)
+            is_other_extra_open = is_br_open & (~is_rat_open) & (~is_trad_open) & (cf[..., 2] < 0.5)
+
+            # Regular Policy: feat[6] < 0.5 & feat[7] < 0.5; branch_1based = round(feat[15]*12)
+            is_pol = m6 & (cf[..., 6] < 0.5) & (cf[..., 7] < 0.5)
+            br_id_pol = torch.round(cf[..., 15] * 12.0)
+            is_rat_pol = is_pol & (br_id_pol == 9)
+            is_trad_pol = is_pol & (br_id_pol == 1)
+
+            # Ideology Selection: feat[7] > 0.5 & feat[3] > 0.90; branch_1based = round(feat[8]*12) (10=Freedom, 11=Order, 12=Autocracy)
+            is_ideo_sel = m6 & (cf[..., 7] > 0.5) & (cf[..., 3] > 0.90)
+            ideo_id = torch.round(cf[..., 8] * 12.0)
+            is_ideo_sci = is_ideo_sel & ((ideo_id == 10) | (ideo_id == 11))
+            is_ideo_auto = is_ideo_sel & (ideo_id == 12)
+
+            # Ideology Tenet: feat[7] > 0.5 & feat[3] <= 0.90
+            is_tenet = m6 & (cf[..., 7] > 0.5) & (cf[..., 3] <= 0.90)
+
+            d6 = torch.zeros_like(delta)
+            d6 = d6 + torch.where(is_rat_open, cfg.get("pol_rat_open", 0.0), 0.0)
+            d6 = d6 + torch.where(is_trad_open, cfg.get("pol_trad_open", 0.0), 0.0)
+            d6 = d6 + torch.where(is_other_extra_open, cfg.get("pol_sprawl_pen", 0.0), 0.0)
+            d6 = d6 + torch.where(is_rat_pol, cfg.get("pol_rat_pick", 0.0) + 1.0 * cf[..., 10], 0.0)
+            d6 = d6 + torch.where(is_trad_pol, cfg.get("pol_trad_pick", 0.0) + 0.6 * cf[..., 9], 0.0)
+            d6 = d6 + torch.where(is_ideo_sci, cfg.get("pol_ideo_sci", 0.0), 0.0)
+            d6 = d6 + torch.where(is_ideo_auto, -0.7 * cfg.get("pol_ideo_sci", 0.0), 0.0)
+            d6 = d6 + torch.where(is_tenet, cfg.get("pol_tenet_sci", 0.0) * cf[..., 10] + 0.5 * cfg.get("pol_tenet_sci", 0.0) * (cf[..., 11] + cf[..., 13]), 0.0)
+            delta = torch.where(m6, d6, delta)
+
+    # --- SUB_CITY_PURCHASE (3): Faith-GS, Spaceship Parts, Emergency Defense, Sci Building Rush ---
+    if cfg.get("buy_faith_gs", 0.0) != 0.0 or cfg.get("buy_threat_unit", 0.0) != 0.0:
+        m3 = (sid == 3).unsqueeze(1) & cm
+        if m3.any():
+            is_buy_unit = m3 & (cv == 13)
+            is_buy_bldg = m3 & (cv == 14)
+            is_sp_buy = is_buy_unit & (cf[..., 8] > 1.5)
+            is_faith_gs = is_buy_unit & (cf[..., 4] > 0.90) & (cf[..., 9] > 0.75)
+            is_threat_u = is_buy_unit & (cf[..., 7] > 0.5) & (cf[..., 8] > 0.5) & (cf[..., 8] <= 1.5)
+            is_trade_u = is_buy_unit & (cf[..., 11] > 0.25) & (cf[..., 11] < 0.75) & (cf[..., 6] < 0.75)
+            is_threat_b = is_buy_bldg & (cf[..., 7] > 0.5) & (cf[..., 10] > 0.25) & (cf[..., 10] < 0.75)
+            is_sci_b = is_buy_bldg & (cf[..., 9] > 0.75) & (cf[..., 6] < 0.70)
+
+            d3 = torch.zeros_like(delta)
+            d3 = d3 + torch.where(is_sp_buy, cfg.get("buy_space", 0.0), 0.0)
+            d3 = d3 + torch.where(is_faith_gs, cfg.get("buy_faith_gs", 0.0), 0.0)
+            d3 = d3 + torch.where(is_threat_u, cfg.get("buy_threat_unit", 0.0), 0.0)
+            d3 = d3 + torch.where(is_trade_u, cfg.get("buy_trade_unit", 0.0), 0.0)
+            d3 = d3 + torch.where(is_threat_b, cfg.get("buy_threat_def", 0.0), 0.0)
+            d3 = d3 + torch.where(is_sci_b, cfg.get("buy_sci_bldg", 0.0), 0.0)
+            delta = torch.where(m3, d3, delta)
 
     return delta
 
@@ -411,6 +566,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         target_mask = (sid_np == 2)
     elif cfg.get("sub2_and_8_only", 0.0) > 0.5:
         target_mask = (sid_np == 2) | (sid_np == 8)
+    elif cfg.get("sub1_only", 0.0) > 0.5:
+        target_mask = (sid_np == 1)
+    elif cfg.get("sub6_only", 0.0) > 0.5:
+        target_mask = (sid_np == 6)
+    elif cfg.get("sub3_only", 0.0) > 0.5:
+        target_mask = (sid_np == 3)
+    elif cfg.get("sub1_3_6_only", 0.0) > 0.5:
+        target_mask = (sid_np == 1) | (sid_np == 3) | (sid_np == 6)
     elif cfg.get("diplo_un_mode", 0.0) > 0.5:
         target_mask = (sid_np == 8) | (sid_np == 12) | (sid_np == 13)
     elif cfg.get("tr_reloc_pen", 0.0) != 0.0 or cfg.get("cit_staff_sci", 0.0) != 0.0:
@@ -465,6 +628,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ww_pick, sci_pick, food_pick, prod_pick, unit_pick, nw_pick, n1 = 0, 0, 0, 0, 0, 0, 0
         tr_reloc_act, tr_act_n, tr_ext, tr_food = 0, 0, 0, 0
         cit_sci_pick, cit_sci_avail, cit_food_pick, n2 = 0, 0, 0, 0
+        rat_open_pick, rat_open_avail, rat_pol_pick, rat_pol_avail, n6 = 0, 0, 0, 0, 0
+        buy_gs_pick, buy_gs_avail, buy_thr_pick, buy_thr_avail, buy_hold, n3 = 0, 0, 0, 0, 0, 0
         for s in range(0, len(sub), 512):
             idx = sub[s : s + 512]
             wrel = _unpack_rel_2bit_gpu(wrel_p[idx])
@@ -510,6 +675,41 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 cit_sci_avail += int(avail_s.sum().item())
                 cit_sci_pick += int((f[:, 13] > 0.5).sum().item())
                 cit_food_pick += int((f[:, 7] > 0.5).sum().item())
+            m6_i = sid[idx] == 6
+            if m6_i.any():
+                ii = torch.where(m6_i)[0]
+                aa = a[ii]
+                f = cf[idx[ii], aa].float()
+                cf_all = cf[idx[ii]].float()
+                cm_all = cm[idx[ii]]
+                n6 += int(len(ii))
+                ro_av = ((cf_all[:, :, 6] > 0.5) & (cf_all[:, :, 7] < 0.9) & (torch.round(cf_all[:, :, 8] * 12.0) == 9) & cm_all).any(dim=1)
+                ro_pk = (f[:, 6] > 0.5) & (f[:, 7] < 0.9) & (torch.round(f[:, 8] * 12.0) == 9)
+                rp_av = ((cf_all[:, :, 6] < 0.5) & (cf_all[:, :, 7] < 0.5) & (torch.round(cf_all[:, :, 15] * 12.0) == 9) & cm_all).any(dim=1)
+                rp_pk = (f[:, 6] < 0.5) & (f[:, 7] < 0.5) & (torch.round(f[:, 15] * 12.0) == 9)
+                rat_open_avail += int(ro_av.sum().item())
+                rat_open_pick += int(ro_pk.sum().item())
+                rat_pol_avail += int(rp_av.sum().item())
+                rat_pol_pick += int(rp_pk.sum().item())
+            m3_i = sid[idx] == 3
+            if m3_i.any():
+                ii = torch.where(m3_i)[0]
+                aa = a[ii]
+                v = cv[idx[ii], aa]
+                f = cf[idx[ii], aa].float()
+                cf_all = cf[idx[ii]].float()
+                cv_all = cv[idx[ii]]
+                cm_all = cm[idx[ii]]
+                n3 += int(len(ii))
+                buy_hold += int((v == 12).sum().item())
+                gs_av = ((cv_all == 13) & (cf_all[:, :, 4] > 0.9) & (cf_all[:, :, 9] > 0.75) & cm_all).any(dim=1)
+                gs_pk = (v == 13) & (f[:, 4] > 0.9) & (f[:, 9] > 0.75)
+                th_av = ((cv_all == 13) & (cf_all[:, :, 7] > 0.5) & (cf_all[:, :, 8] > 0.5) & cm_all).any(dim=1)
+                th_pk = (v == 13) & (f[:, 7] > 0.5) & (f[:, 8] > 0.5)
+                buy_gs_avail += int(gs_av.sum().item())
+                buy_gs_pick += int(gs_pk.sum().item())
+                buy_thr_avail += int(th_av.sum().item())
+                buy_thr_pick += int(th_pk.sum().item())
         m.train()
         d = max(1, n1)
         return {
@@ -524,6 +724,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "tr_food_n": tr_food,
             "cit_sci_pct": round(100.0 * cit_sci_pick / max(1, cit_sci_avail), 2),
             "cit_food_pct": round(100.0 * cit_food_pick / max(1, n2), 2),
+            "rat_open_pct": round(100.0 * rat_open_pick / max(1, rat_open_avail), 2),
+            "rat_pol_pct": round(100.0 * rat_pol_pick / max(1, rat_pol_avail), 2),
+            "buy_hold_pct": round(100.0 * buy_hold / max(1, n3), 2),
+            "buy_gs_pct": round(100.0 * buy_gs_pick / max(1, buy_gs_avail), 2),
+            "buy_thr_pct": round(100.0 * buy_thr_pick / max(1, buy_thr_avail), 2),
         }
 
     pre_audit = audit_macro(model)
