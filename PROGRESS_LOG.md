@@ -250,3 +250,33 @@ Deep per-subsystem audit of real-BNW V2 decisions (`forgetting_probe_820013_8200
   - **7/7 leaks (`100%`)** came from `[FC-LEAK] seat=0 sub=SUB_UNIT_ORDER caller=CvUnit::PushMission accepted=1` (e.g., Turn 46 on Deity `810017`).
   - **Exact Root Cause:** `CivFC::RunFullControlTurnPost` (`cpp/policy/CivFullControlPlayer.h`) spawns free policy/religion units AFTER `RunFullControlUnits`'s end-of-turn sweep, so `CvGame::UpdateMoves -> EndTurnsForReadyUnits` calls `PushMission(MISSION_SKIP)` outside `NeuralOrderScope`. Patched (`9f99c22`) and building/verifying `civ5-headless-fc-pure-v21-avx2` for strict `cp_leak == 0`!
 - **Active Parallel CPU Counterfactual Discovery Studies:** Study 1 (Diplomacy UN World Leader flip audit on `12` real rival `DIPLO` saves) + Study 2 (2×2 Factorial `Trade × Safe-Scientist` Arms A/B/C/D on fresh unseen `880001..880018`) running now!
+
+---
+
+## STEP 3 — CPU Counterfactual Discovery Suite (Studies 1, 2, 3) & `K=4` Outcome Variance (`2026-12-07 15:00–15:46 UTC`)
+Completed all 4 empirical studies requested in `STEERING_2026_12_07.md` BEFORE launching the next GPU wave:
+
+### 1. Study 1 — Diplomacy UN World Leader Counterfactual (`12` King/Deity/Prince rival `DIPLO` loss saves)
+- **`8/12 (66.7%)`** had Seat 0 alive 35–40 turns before the UN vote (`T_save = 175..285`).
+- **Causal flip rate from `T_end - 40` using existing treasury:** **`0/8` (`0%`)** — Seat 0 arrived with only **`217g` mean treasury** (`0g–747g`), insufficient for even one `1,000g` CS ally buyout, whereas several of those same saves already had **`Sci = 379–465`** at `T260–T275`.
+- **Verdict:** Do NOT pursue a standalone late-game UN buyout hack; invest in solvency + science/closing speed (which simultaneously creates treasury and accelerates Space launch).
+
+### 2. Study 2 — 2×2 Factorial `Trade × Safe-Scientist` (`576` fresh unseen `880001..880018` games) — WINNER!
+
+| 2×2 Arm (`880001..880018`) | Trade (`SUB 8`) | Safe Sci (`SUB 2`) | Prince OffWin% | Prince VTS_Rk1% | Prince T200_Sci | Prince BankrT | King T200_Sci | Deity T200_Sci | H2H Elo vs v20 | `cp_leak` |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Arm A (`c6_rnad_bnw_rl`) | — | — | 44.4% | 5.6% | 162.8 | 84.8T | 92.6 | **108.3** | **+113.6 (10-4-4)** | 3 |
+| Arm B (`c9b_trade_gold_c6`) | Ext Gold/Sci | — | 27.8% | 5.6% | 152.7 | 73.4T | **131.2** | 61.4 | +18.3 (9-8-1) | 2 |
+| Arm C (`cf_cit_sci_safe_c6`) | — | `pop>=8 & !threat` | 38.9% | 16.7% | 164.8 | **63.1T** | 112.9 | 81.7 | -74.3 (5-9-4) | 2 |
+| **Arm D (`cf_trade_plus_sci_safe_c6`)** | **Ext Gold/Sci** | **`pop>=8 & !threat`** | **50.0%** | **27.8% (5×!)** | **168.6** | **67.7T (-17T)** | **121.6 (+31%)** | 69.4 | **+113.6 (10-4-4)** | **0** |
+
+- **Causal Verdict:** Strong super-additive synergy in **Arm D (`cf_trade_plus_sci_safe_c6`)**: best Prince OffWin (`50.0%`), `5×` Prince `VTS_Rk1` (`27.8%`), `-17.1T` BankrT, `+31%` King `T200_Sci`, tied best H2H (`+113.6`), and **`cp_leak = 0`** across all 54 challenger games! Also confirmed `c6_rnad_bnw_rl` replicated `+113.6` H2H (`20W-8L-8D`, `p=0.036` over `N=36` combined `810k+880k`).
+
+### 3. Study 3 — Conquest Capital-Capture Counterfactual (`12` King & Deity midgame saves)
+- Across `10/12` valid saves (45T `armB_freeze_bb` tactical push -> return control to `c6_rnad_bnw_rl` to natural endings): **`0/10` flips (`0%`)** (`2` rival `DIPLO` denials still ended in rival `SPACE`/`TIME`).
+- **Causal Verdict:** Do **NOT** fund a dedicated Conquest GPU wave.
+
+### 4. `K=4` CRN Outcome Variance Audit (`112` games on clean `v20` with `c6_rnad_bnw_rl`)
+- **Prince (`6` groups × 4):** `15/24` wins (`62.5%`), `T200_Sci = 262.4`, **`win_variance_rate = 83.3%`**.
+- **King / Emperor / Deity (`22` groups × 4 = `88` games):** **`win_variance_rate = 0.0%`** across ALL 22 Turn-0 groups (`outcome_variance_rate = 100% / 66.7% / 33.3%` across rival victory types only).
+- **Causal Verdict:** Turn-0 GRPO has zero win/loss contrast on King/Emperor/Deity -> **Phase C-11 moves immediately to Adaptive `2→4` Branch Backward Informative-Save RL + Turn-0 Hybrid anchored with fixed-anchor `preserve_kl = 0.25` to our 2×2 winner (`cf_trade_plus_sci_safe_c6`)!**
