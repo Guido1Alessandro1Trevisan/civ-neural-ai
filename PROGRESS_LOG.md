@@ -178,3 +178,23 @@ Baseline champion: `v20_u50.cvfc` (`Prince 33.3% OffWin / 49.1T BankrT / 154.5 T
 - **COLD-START BARRIER BROKEN:** First-ever Turn-0 autonomous pure-neural Official **Science Victories** (`HANDICAP_PRINCE`, strict FoW, zero cheats) on BOTH **Fair Prince** (`c7_basin_sci_def`: `s=810004` T310 Space Win with `T200 Sci=407, Pop=107`, `s=810014` T329 Space Win with `T200 Sci=407`) AND **King** (`c7_basin_sci_growth`: `s=810014` T311 King Space Win with `T200 Sci=336, Pop=81, Tech=50`)!
 - **Exact Remaining Bottleneck:** Boosting maintenance-heavy Science/Growth/Unit buildings without Gold/Solvency discipline spiked Prince BankrT to `87–101T` (`GPT = -71..-84`!), burning ~50% of science to bankruptcy penalties.
 - **Next Action (Phase C-8):** Launch 5-iteration Real-BNW Multi-Temp `K=4` CRN GRPO + Moving R-NaD KL (`0.05`) + V-Trace IS + `non_time_v2` zero-wonder anti-bankruptcy reward (`720` games across `prince,king,emperor,deity,selfplay`) from `45/35/20` soup (`c7_basin_sci_def + c7_basin_sci_growth + c6_rnad_bnw_rl`) to crush bankruptcy and scale Turn-0 Space/Non-Time wins across Prince -> King -> Emperor -> Deity!
+
+---
+
+## STEP 3 — Phase C-8: 5-Iter Real-BNW Multi-Temp `K=4` CRN GRPO + Moving R-NaD RL (`2026-12-07 10:05–11:22 UTC`)
+- Ran 5 continuous Real-BNW Multi-Temp `K=4` CRN GRPO + Moving R-NaD (`0.05`) + V-Trace IS + `non_time_v2` iterations (`720` games across `prince,king,emperor,deity,selfplay`, `~$2.50`, `a2-highgpu-1g` auto-stopped every iter). Training wins climbed monotonically `13 -> 15 -> 19 -> 20 -> 24 / 144` (`+85%`) with zero collapse (`approx_kl = 0.0072 -> 0.0147`).
+- Evaluated `c8_iter03`, `c8_iter04`, and `c8_iter05` in parallel (`432` greedy Turn-0 360T dev games, `~$0.25`):
+
+| Checkpoint | Prince OffWin% | Prince VTS_Rk1% | Prince T200_Sci | Prince BankrT | King OffWin% (NonTime%) | King T200_Sci | King BankrT | King Apollo | Deity T200_Sci (alive) | H2H Elo vs v20 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v20_u50` (base) | 33.3% | 16.7% | 154.5 | 49.1T | 0.0% (0.0%) | 66.7 | 40.6T | 0 | 49.8 (128.0) | 0.0 |
+| `c7_basin_sci_def` (parent) | 27.8% | 27.8% | 211.8 | 90.9T | 0.0% (0.0%) | 116.9 | 52.5T | 0 | 71.6 (214.7) | +113.6 |
+| `c8_iter03` | **44.4%** | 27.8% | 165.5 | 71.4T | 5.6% (0.0%) | 125.7 | 32.5T | **4 (rec!)** | 43.0 | -18.3 |
+| **`c8_iter04`** | 33.3% | 22.2% | 166.2 | 61.1T | **5.6% (5.6% Space!)** | 115.8 | 37.9T | 2 | 61.3 | -18.3 |
+| **`c8_iter05`** | **44.4%** | **33.3% (2×!)** | 191.1 | **53.9T (-37T!)** | 5.6% (0.0%) | 99.9 | **24.9T (-28T!)** | 1 | 60.2 (**216.8**) | -18.3 |
+
+### MASSIVE FORENSIC BREAKTHROUGH — TWO HIDDEN SUBSYSTEM PARALYSIS LOOPS FOUND!
+Deep per-subsystem audit of real-BNW V2 decisions (`forgetting_probe_820013_820018.npz`) exposed why cities stayed stuck at `50 Pop` and `BankrT = 50–90T`:
+1. **`SUB_TRADE_ROUTE (8)` INFINITE `TR_RELOCATE` PING-PONG (`80.3%`!):** Out of `867` trade-route decisions where an active External Gold/Science or Internal Food/Prod route was legal, the neural policy picked **`TR_RELOCATE` (`verb=35`) `696` times (`80.3%`)** — teleporting Caravans/Cargo Ships endlessly for **ZERO Gold, ZERO Science, ZERO Food**!
+2. **`SUB_CITY_CITIZENS (2)` UNSTAFFED SCIENTIST SLOTS (`7.3%`!):** When University / Public School / Research Lab specialist slots were open (`n=381`), **`FOCUS_STAFF_SCIENTISTS` (`feat[13]==1`) was picked ONLY `28` times (`7.3%`)**, starving Science and Great Scientist generation!
+- **Next Action (Phase C-9):** Fix `SUB_TRADE_ROUTE` (`TR_RELOCATE` ping-pong) + `SUB_CITY_CITIZENS` (Scientist staffing + Food growth) + `SUB_RESEARCH`/`SUB_CITY_PRODUCTION` jointly across 3 clean pure-neural `.cvfc v1` Boltzmann Full-Economy basins (`c9_econ_from_c8`, `c9_econ_from_c6`, `c9_deity_turbo_all`), eval in parallel on `prince,king,deity` + H2H, and then scale R-NaD CRN GRPO from the breakthrough winner!

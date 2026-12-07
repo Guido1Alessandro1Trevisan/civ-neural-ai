@@ -92,6 +92,66 @@ PRESETS: Dict[str, Dict[str, float]] = {
         "research_ww": -0.6,
         "research_space": 2.5,
     },
+    "full_econ_v1": {
+        # Mild SUB 0/1 nudge (preserves c8/c6 solvency!) + FULL SUB 8 Trade-Route fix + FULL SUB 2 Scientist Staffing!
+        "ww_pen": -2.0,
+        "ww_spec_pen": -0.4,
+        "nw_boost": 1.6,
+        "sci_bldg": 1.6,
+        "food_bldg": 1.3,
+        "prod_bldg": 0.9,
+        "hap_bldg": 0.8,
+        "def_threat": 1.4,
+        "worker_need": 1.2,
+        "trade_open": 1.8,      # Build Caravans/Cargo Ships whenever trade slots open!
+        "combat_threat": 1.6,
+        "combat_thin": 0.6,
+        "research_sci": 1.3,
+        "research_prod": 0.5,
+        "research_mil": 0.4,
+        "research_ww": -0.4,
+        "research_space": 2.2,
+        # SUB 8 TRADE_ROUTE: kill 80.3% TR_RELOCATE ping-pong loop!
+        "tr_reloc_pen": -4.5,
+        "tr_ext_gold": 1.6,
+        "tr_ext_sci": 2.2,
+        "tr_int_food": 1.8,
+        "tr_int_cap": 0.8,
+        "tr_int_prod": 0.8,
+        # SUB 2 CITIZENS: staff Scientist slots (7.3% -> 70%+) + grow cities with Food!
+        "cit_staff_sci": 2.4,
+        "cit_food": 0.9,
+        "cit_starve_pen": -0.6,
+    },
+    "deity_turbo_econ": {
+        # Full-strength Anti-Wonder + Science + Defense + Trade-Route + Scientist Staffing!
+        "ww_pen": -2.8,
+        "ww_spec_pen": -0.5,
+        "nw_boost": 2.0,
+        "sci_bldg": 2.1,
+        "food_bldg": 1.6,
+        "prod_bldg": 1.0,
+        "hap_bldg": 1.0,
+        "def_threat": 1.8,
+        "worker_need": 1.4,
+        "trade_open": 2.2,
+        "combat_threat": 2.2,
+        "combat_thin": 0.9,
+        "research_sci": 1.6,
+        "research_prod": 0.5,
+        "research_mil": 0.6,
+        "research_ww": -0.6,
+        "research_space": 2.5,
+        "tr_reloc_pen": -5.0,
+        "tr_ext_gold": 1.8,
+        "tr_ext_sci": 2.5,
+        "tr_int_food": 2.1,
+        "tr_int_cap": 1.0,
+        "tr_int_prod": 0.8,
+        "cit_staff_sci": 2.8,
+        "cit_food": 1.1,
+        "cit_starve_pen": -0.8,
+    },
 }
 
 
@@ -161,6 +221,35 @@ def compute_macro_delta(
         delta = torch.where(is_bldg, d_bldg, delta)
         delta = torch.where(is_unit, d_unit, delta)
 
+    # --- SUB_CITY_CITIZENS (2): Staff University/Public School/Research Lab Scientists & grow cities! ---
+    if cfg.get("cit_staff_sci", 0.0) != 0.0 or cfg.get("cit_food", 0.0) != 0.0:
+        m2 = (sid == 2).unsqueeze(1) & cm
+        if m2.any():
+            not_threat = cf[..., 2] < 0.5
+            has_sci_slots = cf[..., 5] > 0.10
+            d2 = torch.zeros_like(delta)
+            d2 = d2 + torch.where(m2 & (cf[..., 13] > 0.5) & not_threat, cfg.get("cit_staff_sci", 0.0), 0.0)
+            d2 = d2 + torch.where(m2 & (cf[..., 9] > 0.5) & has_sci_slots & not_threat, 0.45 * cfg.get("cit_staff_sci", 0.0), 0.0)
+            d2 = d2 + torch.where(m2 & (cf[..., 7] > 0.5) & (~has_sci_slots) & not_threat, cfg.get("cit_food", 0.0), 0.0)
+            d2 = d2 + torch.where(m2 & (cf[..., 12] > 0.5) & not_threat, cfg.get("cit_starve_pen", 0.0), 0.0)
+            delta = torch.where(m2, d2, delta)
+
+    # --- SUB_TRADE_ROUTE (8): Eliminate 80.3% TR_RELOCATE infinite ping-pong loop! ---
+    if cfg.get("tr_reloc_pen", 0.0) != 0.0:
+        m8 = (sid == 8).unsqueeze(1) & cm
+        if m8.any():
+            has_active_route = ((cv != 35) & cm).any(dim=1, keepdim=True)
+            is_reloc = m8 & ((cv == 35) | (cf[..., 13] > 0.5))
+            is_ext = m8 & (cv == 32)
+            is_int_food = m8 & (cv == 33)
+            is_int_prod = m8 & (cv == 34)
+            d8 = torch.zeros_like(delta)
+            d8 = d8 + torch.where(is_reloc & has_active_route, cfg.get("tr_reloc_pen", 0.0), 0.0)
+            d8 = d8 + torch.where(is_ext, cfg.get("tr_ext_gold", 0.0) * cf[..., 8] + cfg.get("tr_ext_sci", 0.0) * cf[..., 9], 0.0)
+            d8 = d8 + torch.where(is_int_food, cfg.get("tr_int_food", 0.0) * cf[..., 6] + cfg.get("tr_int_cap", 0.0) * cf[..., 11], 0.0)
+            d8 = d8 + torch.where(is_int_prod, cfg.get("tr_int_prod", 0.0) * cf[..., 7], 0.0)
+            delta = torch.where(m8, d8, delta)
+
     return delta
 
 
@@ -217,11 +306,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     map_w = int(data["map_w"][0])
     cfg = PRESETS[args.preset]
 
-    # Split indices into macro ({0, 1}) vs other 13 subsystems so macro gets rich gradient coverage
+    # Split indices into target-shaped subsystems vs other anchored subsystems
     sid_np = data["sub_id"].astype(np.int64)
-    macro_idx_np = np.where((sid_np == 0) | (sid_np == 1))[0]
-    other_idx_np = np.where((sid_np != 0) & (sid_np != 1))[0]
-    print(f"[macro-basin:{args.preset}] Loaded N={N} real-BNW V2 states (macro={len(macro_idx_np)}, other={len(other_idx_np)}, map_w={map_w})", flush=True)
+    if cfg.get("tr_reloc_pen", 0.0) != 0.0 or cfg.get("cit_staff_sci", 0.0) != 0.0:
+        target_mask = (sid_np == 0) | (sid_np == 1) | (sid_np == 2) | (sid_np == 8)
+    else:
+        target_mask = (sid_np == 0) | (sid_np == 1)
+    macro_idx_np = np.where(target_mask)[0]
+    other_idx_np = np.where(~target_mask)[0]
+    print(f"[macro-basin:{args.preset}] Loaded N={N} real-BNW V2 states (shaped={len(macro_idx_np)}, anchored={len(other_idx_np)}, map_w={map_w})", flush=True)
 
     # Move bank tensors to GPU (compact FP16/int8 -> ~1.6 GB total)
     wf = torch.from_numpy(data["world_feat"].astype(np.float16, copy=False)).to(dev)
@@ -262,8 +355,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     @torch.no_grad()
     def audit_macro(m: PureCivFormer) -> Dict[str, float]:
         m.eval()
-        sub = macro_idx_t[: min(4096, len(macro_idx_t))]
+        n_sub = min(8192, len(macro_idx_t))
+        sub = macro_idx_t[torch.linspace(0, len(macro_idx_t) - 1, n_sub, device=dev).long()]
         ww_pick, sci_pick, food_pick, prod_pick, unit_pick, nw_pick, n1 = 0, 0, 0, 0, 0, 0, 0
+        tr_reloc_act, tr_act_n, tr_ext, tr_food = 0, 0, 0, 0
+        cit_sci_pick, cit_sci_avail, cit_food_pick, n2 = 0, 0, 0, 0
         for s in range(0, len(sub), 512):
             idx = sub[s : s + 512]
             wrel = _unpack_rel_2bit_gpu(wrel_p[idx])
@@ -289,6 +385,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 food_pick += int(((v == 5) & (f[:, 10] > 0.75) & (f[:, 12] <= 0.25)).sum().item())
                 prod_pick += int(((v == 5) & (f[:, 9] > 0.75) & (f[:, 12] <= 0.25)).sum().item())
                 unit_pick += int((v == 4).sum().item())
+            m8_i = sid[idx] == 8
+            if m8_i.any():
+                ii = torch.where(m8_i)[0]
+                aa = a[ii]
+                v = cv[idx[ii], aa]
+                has_act = ((cv[idx[ii]] != 35) & cm[idx[ii]]).any(dim=1)
+                tr_act_n += int(has_act.sum().item())
+                tr_reloc_act += int((has_act & (v == 35)).sum().item())
+                tr_ext += int((v == 32).sum().item())
+                tr_food += int((v == 33).sum().item())
+            m2_i = sid[idx] == 2
+            if m2_i.any():
+                ii = torch.where(m2_i)[0]
+                aa = a[ii]
+                f = cf[idx[ii], aa].float()
+                n2 += int(len(ii))
+                avail_s = ((cf[idx[ii], :, 13] > 0.5) & cm[idx[ii]]).any(dim=1)
+                cit_sci_avail += int(avail_s.sum().item())
+                cit_sci_pick += int((f[:, 13] > 0.5).sum().item())
+                cit_food_pick += int((f[:, 7] > 0.5).sum().item())
         m.train()
         d = max(1, n1)
         return {
@@ -297,8 +413,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "nw_pct": round(100.0 * nw_pick / d, 2),
             "sci_pct": round(100.0 * sci_pick / d, 2),
             "food_pct": round(100.0 * food_pick / d, 2),
-            "prod_pct": round(100.0 * prod_pick / d, 2),
             "unit_pct": round(100.0 * unit_pick / d, 2),
+            "tr_reloc_pct": round(100.0 * tr_reloc_act / max(1, tr_act_n), 2),
+            "tr_ext_n": tr_ext,
+            "tr_food_n": tr_food,
+            "cit_sci_pct": round(100.0 * cit_sci_pick / max(1, cit_sci_avail), 2),
+            "cit_food_pct": round(100.0 * cit_food_pick / max(1, n2), 2),
         }
 
     pre_audit = audit_macro(model)
