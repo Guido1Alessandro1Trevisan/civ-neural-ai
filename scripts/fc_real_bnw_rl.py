@@ -185,19 +185,21 @@ def compute_turn_returns_from_game(
     # Terminal outcome reward (dominates shaping!)
     if reward_mode == "non_time_v2":
         t200_sci_v = float(s_info["snapshots"]["t200"].get("sci", 0.0))
+        bankr_t = float(s_info.get("bankrupt_turns", 0))
         sci_vel = 0.25 * min(1.0, t200_sci_v / 450.0)
+        solv_term = (0.10 if bankr_t <= 10.0 else -0.25 * min(1.0, bankr_t / 80.0))
         if won and non_time_win:
-            # Massive reward for genuine Non-Time Victory + speed bonus for early Space/Domination launch!
-            term_r = 1.65 + 0.45 * max(0.0, (330.0 - float(end_turn)) / 150.0)
+            # Massive reward for genuine Non-Time Victory + speed bonus + solvency bonus!
+            term_r = 1.65 + 0.45 * max(0.0, (330.0 - float(end_turn)) / 150.0) + max(0.0, solv_term)
         elif won:
             # Time Victory: ONLY positive if real zero-wonder VTS #1; penalize Wonder-padded Time wins!
-            term_r = (0.45 + sci_vel) if vts_rank == 1 else (-0.10 + 0.5 * sci_vel)
+            term_r = ((0.45 + sci_vel) if vts_rank == 1 else (-0.10 + 0.5 * sci_vel)) + solv_term
         elif not alive_end:
             surv_bonus = 0.35 * min(1.0, float(end_turn) / 250.0)
-            term_r = -1.10 + surv_bonus
+            term_r = -1.10 + surv_bonus + 0.5 * min(0.0, solv_term)
         else:
             rank_bonus = {1: 0.20, 2: -0.10, 3: -0.30, 4: -0.50, 5: -0.65, 6: -0.80}.get(vts_rank, -0.65)
-            term_r = rank_bonus + sci_vel
+            term_r = rank_bonus + sci_vel + solv_term
     else:
         if won:
             term_r = 1.35 if non_time_win else 1.00
@@ -703,6 +705,16 @@ def cmd_collect(args: argparse.Namespace) -> int:
     b_meta = pack_rl_batch_npz(all_recs, batch_npz)
     wins = sum(1 for g in game_metas if g["won"])
     nt_wins = sum(1 for g in game_metas if g["non_time_win"])
+    by_diff: Dict[str, Dict[str, Any]] = {}
+    for dname in sorted({g["diff"] for g in game_metas}):
+        dg = [g for g in game_metas if g["diff"] == dname]
+        by_diff[dname] = {
+            "n": len(dg),
+            "wins": sum(1 for g in dg if g["won"]),
+            "nt_wins": sum(1 for g in dg if g["non_time_win"]),
+            "mean_t200_sci": round(float(np.mean([g["t200_sci"] for g in dg])), 1),
+            "mean_bankr_t": round(float(np.mean([g["bankrupt_turns"] for g in dg])), 1),
+        }
     summary = {
         "checkpoint": str(ckpt),
         "mix": args.mix,
@@ -710,7 +722,9 @@ def cmd_collect(args: argparse.Namespace) -> int:
         "n_games": len(game_metas),
         "wins": wins,
         "non_time_wins": nt_wins,
+        "mean_t200_sci": round(float(np.mean([g["t200_sci"] for g in game_metas])), 1) if game_metas else 0.0,
         "mean_bankr_t": round(float(np.mean([g["bankrupt_turns"] for g in game_metas])), 1) if game_metas else 0.0,
+        "by_diff": by_diff,
         "batch": b_meta,
     }
     (out_dir / "collect_manifest.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")

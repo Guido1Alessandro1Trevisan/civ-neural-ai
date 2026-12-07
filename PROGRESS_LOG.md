@@ -159,3 +159,22 @@ Baseline champion: `v20_u50.cvfc` (`Prince 33.3% OffWin / 49.1T BankrT / 154.5 T
 1. **Moving R-NaD KL Magnet (`c6_rnad_bnw_rl`) + Model Soup (`c6_soup_top3`) WON DECISIVELY:** `c6_rnad_bnw_rl` is our strongest all-around checkpoint ever (`+113.6` H2H Elo `10W-4L-4D`, `16/18` King T200 survival vs `9/18`, **all-time record King `T200_Sci = 153.3 (+130%)`**, **record Deity T100 survival `13/18 (72.2%)`**, `100.0%` Live-V2 Space Val, `King T200 GPT = +8.8`, `Deity T200 GPT = +13.6`).
 2. **GPU Sim Macro Ceiling Confirmed:** Scaling `CivRL-GPU` to `300–400` updates regressed H2H Elo (`-36.7`, `-74.3`) because GPU sim macro diverges from BNW's exact Wonder/Tech/Economy tree -> **shift primary climb compute to Real-BNW R-NaD RL + Macro/Science/Defense Exploration**.
 3. **Exact Bottleneck Blocking Turn-0 Non-Time Wins & King/Deity Breakthrough:** Even `c6_rnad_bnw_rl` still builds **`14.1` World Wonders by T200** (`Pop = 52`, `Sci = 187`, `Tech = 39.9`), because (a) `v20` priors strongly prefer Wonders, and (b) `fc_real_bnw_rl.py` gave `+1.00` for Wonder-padded Prince Time wins (nearly equal to `+1.35` Non-Time wins!), trapping RL inside the Wonder-spam Time-win local optimum.
+
+---
+
+## STEP 3 — Phase C-7: Pure-Neural Boltzmann Macro Basin Exploration — FIRST TURN-0 PRINCE & KING OFFICIAL SPACE VICTORIES! (`2026-12-07 09:33–09:52 UTC`)
+- Built `scripts/fc_macro_explore_distill.py` & `scripts/run_phaseC7_macro_basins.sh`: soft Boltzmann logit-reweighting on `SUB_RESEARCH (0)` + `SUB_CITY_PRODUCTION (1)` over `290K` real-BNW V2 states from `c6_rnad_bnw_rl`, keeping `> 98.5%` agreement on all 13 other subsystems (`CITY_COMBAT KL = 0.0005`, `GREAT_PERS KL = 0.0001`) and `100.0%` Live-V2 Space Val (`5m24s` GPU, `~$0.30`).
+- Evaluated all 3 pure-neural `.cvfc v1` arms across `432` Turn-0 360T games (`prince,king,deity` + H2H vs `v20_u50`, `~$0.25`, all VMs auto-stopped):
+
+| Checkpoint | Space Val | Prince OffWin% | **Prince NonTime%** | Prince T100_C/W | **Prince T200_Sci** | **King OffWin% (NonTime%)** | **King T200_Sci** | **Deity T200_Sci** | Prince BankrT | H2H Elo vs v20 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v20_u50` (base) | — | 33.3% | 0.0% | 3.44/3.5 | 154.5 | 0.0% (0.0%) | 66.7 | 49.8 | 49.1T | 0.0 |
+| `c6_rnad_bnw_rl` (parent) | 100.0% | 50.0% | 0.0% | 3.67/3.0 | 187.5 | 0.0% (0.0%) | 153.3 | 59.3 | 55.1T | +113.6 (10-4-4) |
+| **`c7_basin_sci_def`** | **100.0%** | 27.8% | **11.1% (2/18 Space!)** | **4.39/4.1 (rec!)** | **211.8 (rec!)** | 0.0% (0.0%) | 116.9 | 71.6 | 90.9T | **+113.6 (9-3-6, 75%!)** |
+| **`c7_basin_sci_growth`** | **100.0%** | 22.2% | 0.0% | 3.94/4.5 | 184.9 | **5.6% (5.6% Space!)** | 163.3 | 73.2 | 87.0T | -55.3 (5-8-5) |
+| `c7_basin_turbo_space` | 100.0% | 27.8% | 0.0% | 4.17/4.9 | 196.1 | 5.6% (0.0%) | **169.8 (rec!)** | **78.5 (rec!)** | 101.4T | -113.6 (4-10-4) |
+
+### HISTORIC BREAKTHROUGH & NEXT BOTTLENECK
+- **COLD-START BARRIER BROKEN:** First-ever Turn-0 autonomous pure-neural Official **Science Victories** (`HANDICAP_PRINCE`, strict FoW, zero cheats) on BOTH **Fair Prince** (`c7_basin_sci_def`: `s=810004` T310 Space Win with `T200 Sci=407, Pop=107`, `s=810014` T329 Space Win with `T200 Sci=407`) AND **King** (`c7_basin_sci_growth`: `s=810014` T311 King Space Win with `T200 Sci=336, Pop=81, Tech=50`)!
+- **Exact Remaining Bottleneck:** Boosting maintenance-heavy Science/Growth/Unit buildings without Gold/Solvency discipline spiked Prince BankrT to `87–101T` (`GPT = -71..-84`!), burning ~50% of science to bankruptcy penalties.
+- **Next Action (Phase C-8):** Launch 5-iteration Real-BNW Multi-Temp `K=4` CRN GRPO + Moving R-NaD KL (`0.05`) + V-Trace IS + `non_time_v2` zero-wonder anti-bankruptcy reward (`720` games across `prince,king,emperor,deity,selfplay`) from `45/35/20` soup (`c7_basin_sci_def + c7_basin_sci_growth + c6_rnad_bnw_rl`) to crush bankruptcy and scale Turn-0 Space/Non-Time wins across Prince -> King -> Emperor -> Deity!

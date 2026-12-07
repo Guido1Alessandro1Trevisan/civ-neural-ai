@@ -135,7 +135,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     cur_ckpt = Path(args.init_cvfc)
-    prev_ckpt = Path("/home/guido/civ/runs/phaseC2_discovery/c2_space_v2_fromC1.cvfc")
+    prev_ckpt = Path("/home/guido/civ/runs/phaseC6_discovery/c6_rnad_bnw_rl.cvfc")
+    if not prev_ckpt.is_file():
+        prev_ckpt = cur_ckpt
     history: List[Dict[str, Any]] = []
 
     for it in range(args.start_iter, args.start_iter + args.iters):
@@ -206,7 +208,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "n_games": col_manifest["n_games"],
                 "wins": col_manifest["wins"],
                 "non_time_wins": col_manifest["non_time_wins"],
+                "mean_t200_sci": col_manifest.get("mean_t200_sci", 0.0),
                 "mean_bankr_t": col_manifest["mean_bankr_t"],
+                "by_diff": col_manifest.get("by_diff", {}),
                 "mean_ret": col_manifest["batch"]["mean_ret"],
             },
             "train": train_metrics,
