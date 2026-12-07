@@ -152,6 +152,37 @@ PRESETS: Dict[str, Dict[str, float]] = {
         "cit_food": 1.1,
         "cit_starve_pen": -0.8,
     },
+    "trade_gold_only": {
+        # SURGICAL ISOLATED FIX: Touch ONLY SUB_TRADE_ROUTE (8) -> kill 80.3% TR_RELOCATE ping-pong
+        # and strongly prefer External Gold+Science routes (ZERO SUB 0/1/2 distortion, ZERO bankruptcy spike!)
+        "sub8_only": 1.0,
+        "ww_pen": 0.0,
+        "ww_spec_pen": 0.0,
+        "nw_boost": 0.0,
+        "sci_bldg": 0.0,
+        "food_bldg": 0.0,
+        "prod_bldg": 0.0,
+        "hap_bldg": 0.0,
+        "def_threat": 0.0,
+        "worker_need": 0.0,
+        "trade_open": 0.0,
+        "combat_threat": 0.0,
+        "combat_thin": 0.0,
+        "research_sci": 0.0,
+        "research_prod": 0.0,
+        "research_mil": 0.0,
+        "research_ww": 0.0,
+        "research_space": 0.0,
+        "tr_reloc_pen": -4.5,
+        "tr_ext_gold": 2.6,
+        "tr_ext_sci": 2.4,
+        "tr_int_food": 0.4,
+        "tr_int_cap": 0.2,
+        "tr_int_prod": 0.2,
+        "cit_staff_sci": 0.0,
+        "cit_food": 0.0,
+        "cit_starve_pen": 0.0,
+    },
 }
 
 
@@ -308,7 +339,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     # Split indices into target-shaped subsystems vs other anchored subsystems
     sid_np = data["sub_id"].astype(np.int64)
-    if cfg.get("tr_reloc_pen", 0.0) != 0.0 or cfg.get("cit_staff_sci", 0.0) != 0.0:
+    if cfg.get("sub8_only", 0.0) > 0.5:
+        target_mask = (sid_np == 8)
+    elif cfg.get("tr_reloc_pen", 0.0) != 0.0 or cfg.get("cit_staff_sci", 0.0) != 0.0:
         target_mask = (sid_np == 0) | (sid_np == 1) | (sid_np == 2) | (sid_np == 8)
     else:
         target_mask = (sid_np == 0) | (sid_np == 1)

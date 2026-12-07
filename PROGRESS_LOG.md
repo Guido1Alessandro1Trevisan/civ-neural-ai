@@ -198,3 +198,14 @@ Deep per-subsystem audit of real-BNW V2 decisions (`forgetting_probe_820013_8200
 1. **`SUB_TRADE_ROUTE (8)` INFINITE `TR_RELOCATE` PING-PONG (`80.3%`!):** Out of `867` trade-route decisions where an active External Gold/Science or Internal Food/Prod route was legal, the neural policy picked **`TR_RELOCATE` (`verb=35`) `696` times (`80.3%`)** — teleporting Caravans/Cargo Ships endlessly for **ZERO Gold, ZERO Science, ZERO Food**!
 2. **`SUB_CITY_CITIZENS (2)` UNSTAFFED SCIENTIST SLOTS (`7.3%`!):** When University / Public School / Research Lab specialist slots were open (`n=381`), **`FOCUS_STAFF_SCIENTISTS` (`feat[13]==1`) was picked ONLY `28` times (`7.3%`)**, starving Science and Great Scientist generation!
 - **Next Action (Phase C-9):** Fix `SUB_TRADE_ROUTE` (`TR_RELOCATE` ping-pong) + `SUB_CITY_CITIZENS` (Scientist staffing + Food growth) + `SUB_RESEARCH`/`SUB_CITY_PRODUCTION` jointly across 3 clean pure-neural `.cvfc v1` Boltzmann Full-Economy basins (`c9_econ_from_c8`, `c9_econ_from_c6`, `c9_deity_turbo_all`), eval in parallel on `prince,king,deity` + H2H, and then scale R-NaD CRN GRPO from the breakthrough winner!
+
+---
+
+## STEP 3 — Phase C-9: Full-Economy Shaping Autopsy (`2026-12-07 11:25–11:46 UTC`)
+- Tested simultaneous Boltzmann shaping across `SUB 0/1/2/8` (`full_econ_v1` / `deity_turbo_econ`) where `TR_INT_FOOD` surged `9×` (`30 -> 269`) and `unit_pct` surged to `40.6%–47.8%`:
+  - `c9_deity_turbo_econ` (`N=18`): Prince `16.7%` / `BankrT = 135.6T` (!!), King `0.0%` / `BankrT = 64.9T`, H2H `-327.8` Elo (`2-16-0`).
+  - `c9_econ_from_c6` (`Shard 0, N=9`): Prince `4/9 (44.4%)` / `BankrT = 82.6T`, King `T200_Sci = 147.2` / `BankrT = 32.8T`.
+- **Clean Scientific Lesson:** Boosting `0-GPT` Internal Food Trade Routes + `48%` units caused severe bankruptcy (`135.6T`). Also hardened `fc_eval_fleet.py` & `fc_real_bnw_rl.py` so `started_vms = list(target_vms)` unconditionally stops every attempted Spot VM even on mid-boot SSH/SCP drops.
+- **Next Action (Phase C-9b -> Phase C-10):**
+  1. Test a strictly **isolated `SUB_TRADE_ROUTE (8)` ONLY** fix (`trade_gold_only`: kill `80.3%` `TR_RELOCATE` ping-pong toward **External Gold+Science routes**, ZERO `SUB 0/1/2` distortion!) on `c6_rnad_bnw_rl` and `50/50 Soup(c8_iter05 + c6_rnad_bnw_rl)` (~4 min GPU + 6 min eval).
+  2. Immediately scale our proven **Phase C-8 Moving R-NaD Multi-Temp `K=4` CRN GRPO** (`non_time_v2`, rotating PFSP selfplay pool, `168` games/iter across all 7 Spot CPU VMs!) to **12 continuous iterations (`2,016` real-BNW games!)** from the best solvent champion!

@@ -605,7 +605,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
         run_id = f"bnwrl_{int(time.time())}_{os.getpid()}"
         off = max(0, min(int(args.fleet_offset), len(fleet.DEFAULT_FLEET) - 1))
         target_vms = list(fleet.DEFAULT_FLEET[off : off + max(1, min(args.vms, len(fleet.DEFAULT_FLEET) - off))])
-        started_vms: List[Tuple[str, str]] = []
+        started_vms: List[Tuple[str, str]] = list(target_vms)
         try:
             ready_vms: List[Dict[str, Any]] = []
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(target_vms)) as ex:
@@ -622,11 +622,13 @@ def cmd_collect(args: argparse.Namespace) -> int:
                 }
                 for fut in concurrent.futures.as_completed(futs):
                     name, zone = futs[fut]
-                    res = fut.result()
-                    if res is not None:
-                        started_vms.append((name, zone))
-                        if res.get("usable"):
-                            ready_vms.append(res)
+                    try:
+                        res = fut.result()
+                    except Exception as exc:
+                        print(f"[bnw-rl] WARN: {name} ({zone}) prep failed ({exc}); continuing with remaining VMs.", flush=True)
+                        res = None
+                    if res is not None and res.get("usable"):
+                        ready_vms.append(res)
             if not ready_vms:
                 raise RuntimeError("No Spot CPU VMs came online!")
 

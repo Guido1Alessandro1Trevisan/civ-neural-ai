@@ -138,12 +138,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--space-coef", type=float, default=0.12)
     ap.add_argument("--ema-kl-coef", type=float, default=0.05)
     ap.add_argument("--use-behavior-logp", action="store_true", default=True)
+    ap.add_argument("--opp-pool", default="", help="Optional comma-separated PFSP opponent checkpoints for selfplay rotation")
     ap.add_argument("--target-kl", type=float, default=0.020)
     args = ap.parse_args(argv)
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     cur_ckpt = Path(args.init_cvfc)
+    opp_pool: List[Path] = [Path(x.strip()) for x in args.opp_pool.split(",") if x.strip() and Path(x.strip()).is_file()]
     prev_ckpt = Path("/home/guido/civ/runs/phaseC6_discovery/c6_rnad_bnw_rl.cvfc")
     if not prev_ckpt.is_file():
         prev_ckpt = cur_ckpt
@@ -154,7 +156,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         it_dir = out_dir / f"iter_{it:02d}"
         col_dir = it_dir / "collect"
         seed_s = args.seed_base + (it - 1) * 1000
-        print(f"\n================ CRN GRPO ITER {it} (init={cur_ckpt.name}, mix={args.mix} x K={args.group_k}) ================", flush=True)
+        # Rotate selfplay opponent across PFSP pool + previous iteration so H2H Elo climbs monotonically
+        if opp_pool:
+            pool_with_prev = opp_pool + [prev_ckpt]
+            active_opp = pool_with_prev[(it - 1) % len(pool_with_prev)]
+        else:
+            active_opp = prev_ckpt
+        print(f"\n================ CRN GRPO ITER {it} (init={cur_ckpt.name}, opp={active_opp.name}, mix={args.mix} x K={args.group_k}) ================", flush=True)
 
         # 1. Collect K=4 identical-map CRN GRPO real-BNW games across Spot CPU fleet (resume if batch already exists!)
         batch_npz_local = col_dir / "real_bnw_rl_batch.npz"
@@ -165,7 +173,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             col_cmd = [
                 sys.executable, str(REPO_ROOT / "scripts" / "fc_real_bnw_rl.py"), "collect",
                 "--checkpoint", str(cur_ckpt),
-                "--opp-checkpoint", str(prev_ckpt),
+                "--opp-checkpoint", str(active_opp),
                 "--out-dir", str(col_dir),
                 "--mix", args.mix,
                 "--group-k", str(args.group_k),
