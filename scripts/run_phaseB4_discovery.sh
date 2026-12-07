@@ -38,7 +38,7 @@ done
 
 echo ">>> Syncing trainer, forgetting probe, banks, and Phase B-3 checkpoints over VPC..."
 ssh -i "$SSH_KEY" -o StrictHostKeyChecking=no "guido@$GPU_IP" \
-  "mkdir -p /home/guido/civ/data/real_bnw_v20_bank /home/guido/civ/runs/phaseB4_out /home/guido/civ/runs/phaseB3_tactical_and_6civ"
+  "mkdir -p /home/guido/civ/scripts /home/guido/civ/src/civ_ai/civ5/training /home/guido/civ/data/real_bnw_v20_bank /home/guido/civ/runs/phaseB4_out /home/guido/civ/runs/phaseB3_tactical_and_6civ"
 
 scp -q -i "$SSH_KEY" -o StrictHostKeyChecking=no \
   "$REPO_LOCAL/src/civ_ai/civ5/training/fc_gpu_rl_trainer.py" \
