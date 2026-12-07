@@ -76,6 +76,7 @@ def compute_turn_returns_from_game(
     fct1_path: Path,
     *,
     gamma_turn: float = 0.992,
+    reward_mode: str = "default",
 ) -> Tuple[Dict[int, float], Dict[str, Any]]:
     """Compute per-turn discounted return `G(turn)` for Seat 0 from real unmodified BNW outputs."""
     e_info = fc_eval.parse_events_csv(events_csv, seat=0)
@@ -124,15 +125,27 @@ def compute_turn_returns_from_game(
         gpt = fc_eval._fv(r, "gold_per_turn", "gpt", "net_gpt")
         hap = fc_eval._fv(r, "happiness")
 
-        pot = (
-            0.055 * min(cities, 6.0)
-            + 0.0035 * min(pop, 140.0)
-            + 0.0028 * min(sci / (1.0 + 0.05 * max(0.0, cities - 1.0)), 600.0)
-            + 0.0018 * min(prod, 300.0)
-            + 0.010 * min(techs, 80.0)
-            + 0.015 * min(workers, 8.0)
-            + 0.0012 * min(mil, 600.0)
-        )
+        if reward_mode == "non_time_v2":
+            # Strictly zero-wonder high-velocity Science/Pop/Tech/Mil potential for beating King/Emperor/Deity
+            pot = (
+                0.055 * min(cities, 6.0)
+                + 0.0045 * min(pop, 180.0)
+                + 0.0040 * min(sci / (1.0 + 0.05 * max(0.0, cities - 1.0)), 800.0)
+                + 0.0022 * min(prod, 350.0)
+                + 0.015 * min(techs, 80.0)
+                + 0.020 * min(workers, 8.0)
+                + 0.0018 * min(mil, 600.0)
+            )
+        else:
+            pot = (
+                0.055 * min(cities, 6.0)
+                + 0.0035 * min(pop, 140.0)
+                + 0.0028 * min(sci / (1.0 + 0.05 * max(0.0, cities - 1.0)), 600.0)
+                + 0.0018 * min(prod, 300.0)
+                + 0.010 * min(techs, 80.0)
+                + 0.015 * min(workers, 8.0)
+                + 0.0012 * min(mil, 600.0)
+            )
         step_r = (pot - prev_pot) if idx_t > 0 else 0.0
         prev_pot = pot
 
@@ -162,22 +175,40 @@ def compute_turn_returns_from_game(
     ap_t = f_info.get("apollo_done_turn")
     if ap_t is not None and turns:
         nearest = min(turns, key=lambda x: abs(x - int(ap_t)))
-        turn_r[nearest] = turn_r.get(nearest, 0.0) + 0.15
+        ap_bonus = (0.25 + 0.20 * max(0.0, (300.0 - float(ap_t)) / 100.0)) if reward_mode == "non_time_v2" else 0.15
+        turn_r[nearest] = turn_r.get(nearest, 0.0) + ap_bonus
     ss_p = int(f_info.get("ss_parts_picked", 0))
     if ss_p > 0:
-        turn_r[end_turn] = turn_r.get(end_turn, 0.0) + min(0.30, 0.05 * ss_p)
+        ss_bonus = min(0.45, 0.08 * ss_p) if reward_mode == "non_time_v2" else min(0.30, 0.05 * ss_p)
+        turn_r[end_turn] = turn_r.get(end_turn, 0.0) + ss_bonus
 
     # Terminal outcome reward (dominates shaping!)
-    if won:
-        term_r = 1.35 if non_time_win else 1.00
-    elif not alive_end:
-        # Penalize early death strongly while rewarding longer survival on King/Emperor/Deity
-        surv_bonus = 0.25 * min(1.0, float(end_turn) / 250.0)
-        term_r = -1.00 + surv_bonus
+    if reward_mode == "non_time_v2":
+        t200_sci_v = float(s_info["snapshots"]["t200"].get("sci", 0.0))
+        sci_vel = 0.25 * min(1.0, t200_sci_v / 450.0)
+        if won and non_time_win:
+            # Massive reward for genuine Non-Time Victory + speed bonus for early Space/Domination launch!
+            term_r = 1.65 + 0.45 * max(0.0, (330.0 - float(end_turn)) / 150.0)
+        elif won:
+            # Time Victory: ONLY positive if real zero-wonder VTS #1; penalize Wonder-padded Time wins!
+            term_r = (0.45 + sci_vel) if vts_rank == 1 else (-0.10 + 0.5 * sci_vel)
+        elif not alive_end:
+            surv_bonus = 0.35 * min(1.0, float(end_turn) / 250.0)
+            term_r = -1.10 + surv_bonus
+        else:
+            rank_bonus = {1: 0.20, 2: -0.10, 3: -0.30, 4: -0.50, 5: -0.65, 6: -0.80}.get(vts_rank, -0.65)
+            term_r = rank_bonus + sci_vel
     else:
-        # Survived to game end without winning: rank-graded outcome in [-0.75, +0.15]
-        rank_bonus = {1: 0.15, 2: -0.15, 3: -0.35, 4: -0.50, 5: -0.65, 6: -0.75}.get(vts_rank, -0.65)
-        term_r = rank_bonus
+        if won:
+            term_r = 1.35 if non_time_win else 1.00
+        elif not alive_end:
+            # Penalize early death strongly while rewarding longer survival on King/Emperor/Deity
+            surv_bonus = 0.25 * min(1.0, float(end_turn) / 250.0)
+            term_r = -1.00 + surv_bonus
+        else:
+            # Survived to game end without winning: rank-graded outcome in [-0.75, +0.15]
+            rank_bonus = {1: 0.15, 2: -0.15, 3: -0.35, 4: -0.50, 5: -0.65, 6: -0.75}.get(vts_rank, -0.65)
+            term_r = rank_bonus
     turn_r[end_turn] = turn_r.get(end_turn, 0.0) + term_r
 
     # Discounted return-to-go per turn
@@ -430,6 +461,7 @@ def _collect_shard_on_vm(
     jobs: List[Tuple[int, str, str, str, int]],
     turns: int,
     temp: float,
+    temp_schedule: Optional[List[float]],
     macro_eps: float,
     ckpt_name: str,
     opp_name: Optional[str],
@@ -479,7 +511,9 @@ def run_one(job):
 
     env["CIV5_FC_WEIGHTS"] = "{rr}/weights/{ckpt_name}"
     env["CIV5_FC_FEAT_SCHEMA"] = "2"
-    env["CIV5_FC_TEMP"] = "{temp:.3f}"
+    _t_sched = {temp_schedule!r}
+    _eff_t = _t_sched[rep % len(_t_sched)] if (_t_sched and rep >= 0) else {temp:.3f}
+    env["CIV5_FC_TEMP"] = f"{{_eff_t:.3f}}"
     if {macro_eps:.4f} > 0.0:
         env["CIV5_FC_MACRO_EPS"] = "{macro_eps:.4f}"
     env["CIV5_FC_SEED"] = str(((seed * 2654435761) ^ ((rep + 7) * 0x9E3779B97F4A7C15) ^ (len(diff) * 131)) & 0xFFFFFFFFFFFFFFFF)
@@ -598,7 +632,8 @@ def cmd_collect(args: argparse.Namespace) -> int:
             sharded: List[List[Tuple[int, str, str, str, int]]] = [[] for _ in range(n_v)]
             for idx, j in enumerate(all_jobs):
                 sharded[idx % n_v].append(j)
-            print(f"[bnw-rl] Collecting {len(all_jobs)} real-BNW games across {n_v} VMs (temp={args.temp})...", flush=True)
+            temp_sched = [float(x) for x in args.temp_schedule.split(",") if x.strip()] if args.temp_schedule else None
+            print(f"[bnw-rl] Collecting {len(all_jobs)} real-BNW games across {n_v} VMs (temp={args.temp}, sched={temp_sched}, reward={args.reward_mode})...", flush=True)
             with concurrent.futures.ThreadPoolExecutor(max_workers=n_v) as ex:
                 futs = [
                     ex.submit(
@@ -608,6 +643,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
                         jobs=sharded[i],
                         turns=args.turns,
                         temp=args.temp,
+                        temp_schedule=temp_sched,
                         macro_eps=args.macro_eps,
                         ckpt_name=ckpt.name,
                         opp_name=(opp.name if opp else None),
@@ -641,7 +677,9 @@ def cmd_collect(args: argparse.Namespace) -> int:
         stem = f.name[:-len(".fct1.gz")]
         sum_csv = raw_dir / f"{stem}.summary.csv"
         ev_csv = raw_dir / f"{stem}.events.csv"
-        G_by_turn, meta = compute_turn_returns_from_game(sum_csv, ev_csv, f, gamma_turn=args.gamma_turn)
+        G_by_turn, meta = compute_turn_returns_from_game(
+            sum_csv, ev_csv, f, gamma_turn=args.gamma_turn, reward_mode=args.reward_mode,
+        )
         meta["diff"] = diff
         meta["seed"] = s_num
         meta["rep"] = rep_num
@@ -1019,7 +1057,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     c.add_argument("--seed-start", type=int, default=840001)
     c.add_argument("--turns", type=int, default=360)
     c.add_argument("--temp", type=float, default=0.20)
-    c.add_argument("--macro-eps", type=float, default=0.0, help="CIV5_FC_MACRO_EPS exploration on macro subsystems (e.g. 0.12 for CRN GRPO build-order diversity!)")
+    c.add_argument("--temp-schedule", default="", help="Optional comma-separated per-rep CRN temperature schedule (e.g. 0.15,0.25,0.35,0.45)")
+    c.add_argument("--macro-eps", type=float, default=0.0, help="CIV5_FC_MACRO_EPS exploration on macro subsystems (keep 0.0 unless V-Trace IS enabled)")
+    c.add_argument("--reward-mode", choices=("default", "non_time_v2"), default="default", help="default vs non_time_v2 (kills Wonder-padded Time wins, rewards fast Space/Non-Time wins)")
     c.add_argument("--gamma-turn", type=float, default=0.992)
     c.add_argument("--unit-keep-prob", type=float, default=0.12)
     c.add_argument("--micro-keep-prob", type=float, default=0.10, help="Subsample rate for repetitive CITIZENS(2)/SETTLER_WORKER(9)/DIPLO_PRO(12) so macro gets 8x more gradient share")
