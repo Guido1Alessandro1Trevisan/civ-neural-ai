@@ -321,6 +321,10 @@ class NativeCivRLGPUEnv:
         combat_mode: str = "bnw_ratio",
         auto_reset: bool = True,
         max_turns: Optional[int] = None,
+        map_w: Optional[int] = None,
+        map_h: Optional[int] = None,
+        max_units: Optional[int] = None,
+        max_cities: Optional[int] = None,
         verbose_build: bool = False,
     ) -> None:
         if num_envs <= 0:
@@ -345,13 +349,24 @@ class NativeCivRLGPUEnv:
         self.scenario_id = self.spec.scenario_id
         self.num_envs = int(num_envs)
         self.B = self.num_envs
-        self.map_w = self.spec.map_w
-        self.map_h = self.spec.map_h
+        self.map_w = int(map_w) if map_w is not None else self.spec.map_w
+        self.map_h = int(map_h) if map_h is not None else self.spec.map_h
         self.wrap_x = self.spec.wrap_x
         self.num_plots = self.map_w * self.map_h
         self.fow_words = (self.num_plots + 63) // 64
-        self.max_units = self.spec.max_units
-        self.max_cities = self.spec.max_cities
+        self.max_units = int(max_units) if max_units is not None else self.spec.max_units
+        self.max_cities = int(max_cities) if max_cities is not None else self.spec.max_cities
+        # Guard against out-of-bounds scenario reset writes in C++ bnw_reset_scenario_env
+        _min_u = {0: 8, 1: 8, 2: 6, 3: 1}.get(self.scenario_id, 1)
+        _min_c = {0: 0, 1: 2, 2: 2, 3: 1}.get(self.scenario_id, 0)
+        if self.max_units < _min_u:
+            raise ValueError(
+                f"Scenario {self.scenario} requires max_units >= {_min_u}, got {self.max_units}"
+            )
+        if self.max_cities < _min_c:
+            raise ValueError(
+                f"Scenario {self.scenario} requires max_cities >= {_min_c}, got {self.max_cities}"
+            )
         self.num_players = self.spec.num_players
         self.max_cands = int(max_cands)
         self.max_turns = int(max_turns) if max_turns is not None else self.spec.max_turns
@@ -375,9 +390,6 @@ class NativeCivRLGPUEnv:
         # Allocate persistent SoA state + PureCivFormer-exact obs buffers
         self.state: Dict[str, Any] = self._allocate_state()
         self.obs: Dict[str, torch.Tensor] = self._allocate_obs(use_compact=self.compact_obs)
-        self._fallback_world_side: bool = False
-        self._needs_py_6civ_fallback: bool = False
-        self._py_6civ_template: Optional[Dict[str, torch.Tensor]] = None
 
         # Preallocated constants & helpers for zero-sync GPU scheduling
         self._b_idx = torch.arange(self.B, dtype=torch.int64, device=dev)
@@ -521,135 +533,6 @@ class NativeCivRLGPUEnv:
             obs["world_rel"] = torch.full((B, 64, 64), 3, dtype=torch.int64, device=dev)
         return obs
 
-    def _extract_obs_safe(self) -> None:
-        """Run native `extract_observations`, transparently handling pre-compact extensions."""
-        try:
-            self.ext.extract_observations(self.state, self.obs)
-        except RuntimeError as exc:
-            if self.compact_obs and "world_rel" in str(exc) and "world_rel" not in self.obs:
-                # Running against pre-compact extension build: allocate world_rel and derive
-                # exact world_side = world_rel[:, 0, :] (bit-exact since slot 0 is always own [EMP]).
-                self.obs["world_rel"] = torch.full((self.B, 64, 64), 3, dtype=torch.int64, device=self.device)
-                self._fallback_world_side = True
-                self.ext.extract_observations(self.state, self.obs)
-            else:
-                raise
-        if self._fallback_world_side and "world_side" in self.obs and "world_rel" in self.obs:
-            self.obs["world_side"].copy_(self.obs["world_rel"][:, 0, :].to(torch.int8))
-
-    def _populate_6civ_fallback(self) -> None:
-        """Populate 6-civ, 30-city, 120-unit Standard Late state on-device if the loaded
-        `civrl_gpu_ext` predates native C++ `SCENARIO_STANDARD_LATE_6CIV` (`scenario_id=3`).
-        """
-        s = self.state
-        W, H, P = self.map_w, self.map_h, self.num_players
-        s["u_alive"].zero_()
-        s["c_alive"].zero_()
-        s["p_alive"].fill_(1)
-        # All 6 civs mutually at war (late-game domination arena)
-        all_bits = (1 << P) - 1
-        for p in range(P):
-            s["p_war_mask"][:, p] = all_bits ^ (1 << p)
-            s["p_gold"][:, p] = 250
-            s["p_sci"][:, p] = 120
-            s["p_culture"][:, p] = 100
-            s["p_techs"][:, p] = 12
-            s["p_happiness"][:, p] = 6
-
-        # 6 balanced civilization regions across 66x42 wrapped map (5 cities + 20 units each = 30 cities, 120 units)
-        centers = [
-            (7, 10), (29, 10), (51, 10),
-            (18, 31), (40, 31), (60, 31),
-        ]
-        city_offsets = [(0, 0), (-4, -3), (4, -3), (-4, 3), (4, 3)]
-        # Mix of Swordsman(3), CompBow(4), Knight(5), Crossbow(6), Musketman(7)
-        unit_types = [7, 6, 5, 7, 6, 5, 3, 4, 7, 6, 5, 3, 4, 7, 6, 5, 3, 4, 7, 6]
-        unit_stats = {
-            3: (14, 0, 0, 2),
-            4: (7, 11, 2, 2),
-            5: (20, 0, 0, 4),
-            6: (13, 18, 2, 2),
-            7: (24, 0, 0, 2),
-        }
-
-        c_idx = 0
-        u_idx = 0
-        for p in range(P):
-            cx0, cy0 = centers[p]
-            for ci, (dx, dy) in enumerate(city_offsets):
-                if c_idx >= self.max_cities:
-                    break
-                cx = (cx0 + dx) % W
-                cy = max(1, min(H - 2, cy0 + dy))
-                pop = 10 if ci == 0 else 6
-                s["c_x"][:, c_idx] = cx
-                s["c_y"][:, c_idx] = cy
-                s["c_hp"][:, c_idx] = 250
-                s["c_max_hp"][:, c_idx] = 250
-                s["c_pop"][:, c_idx] = pop
-                s["c_strength"][:, c_idx] = 1800 + pop * 60
-                s["c_food"][:, c_idx] = 2 * pop + 4
-                s["c_prod"][:, c_idx] = pop + 5
-                s["c_sci"][:, c_idx] = pop + 4
-                s["c_gold"][:, c_idx] = pop + 2
-                s["c_owner"][:, c_idx] = p
-                s["c_build_id"][:, c_idx] = 6  # Crossbowman
-                s["c_build_prog"][:, c_idx] = 0
-                s["c_buildings"][:, c_idx] = 0x0F  # Monument+Granary+Library+Walls
-                s["c_dmg_last"][:, c_idx] = 0
-                s["c_is_cap"][:, c_idx] = 1 if ci == 0 else 0
-                s["c_alive"][:, c_idx] = 1
-                s["c_acted"][:, c_idx] = 0
-                c_idx += 1
-
-            for ui, ut in enumerate(unit_types):
-                if u_idx >= self.max_units:
-                    break
-                ring_dx = (ui % 5) - 2
-                ring_dy = (ui // 5) - 2
-                ux = (cx0 + ring_dx * 2 + (ui // 10)) % W
-                uy = max(1, min(H - 2, cy0 + ring_dy * 2))
-                mstr, rstr, rng, mmv = unit_stats[ut]
-                s["u_x"][:, u_idx] = ux
-                s["u_y"][:, u_idx] = uy
-                s["u_hp"][:, u_idx] = 100
-                s["u_max_hp"][:, u_idx] = 100
-                s["u_moves"][:, u_idx] = mmv
-                s["u_max_moves"][:, u_idx] = mmv
-                s["u_combat_str"][:, u_idx] = mstr
-                s["u_ranged_str"][:, u_idx] = rstr
-                s["u_range"][:, u_idx] = rng
-                s["u_owner"][:, u_idx] = p
-                s["u_type"][:, u_idx] = ut
-                s["u_domain"][:, u_idx] = 0
-                s["u_fortify_turns"][:, u_idx] = 0
-                s["u_xp"][:, u_idx] = 15
-                s["u_alive"][:, u_idx] = 1
-                s["u_acted"][:, u_idx] = 0
-                u_idx += 1
-            s["p_score"][:, p] = 5 * 8 + 34 * 4 + 12 * 4
-
-        s["turn"].fill_(1)
-        s["active_player"].zero_()
-        s["active_unit"].zero_()
-        s["done"].zero_()
-        s["winner"].fill_(-1)
-        s["reward"].zero_()
-        s["unit_overflow_flag"].zero_()
-        s["city_overflow_flag"].zero_()
-        s["fow_revealed"].zero_()
-        s["fow_visible"].zero_()
-        if "dirty_fow_mask" in s:
-            s["dirty_fow_mask"].fill_(1)
-        if "dirty_obs_mask" in s:
-            s["dirty_obs_mask"].fill_(1)
-        self.ext.update_fow_and_threats(s)
-
-        # Save template for zero-sync branchless auto-reset on done envs
-        self._py_6civ_template = {
-            k: v[0:1].clone() for k, v in s.items() if isinstance(v, torch.Tensor)
-        }
-
     def _select_next_active_unit(self) -> torch.Tensor:
         """Select lowest-index ready unit for `active_player` (zero host sync).
 
@@ -668,34 +551,48 @@ class NativeCivRLGPUEnv:
         s["active_unit"].copy_(torch.where(any_ready, first_idx, self._neg_one_i32))
         return any_ready
 
-    def reset(self, seed: Optional[int] = None) -> Dict[str, torch.Tensor]:
-        """Reset all `B` environments cleanly and extract initial `PureCivFormer` observations."""
+    def reset(
+        self,
+        seed: Optional[int] = None,
+        env_mask: Optional[torch.Tensor] = None,
+    ) -> Dict[str, torch.Tensor]:
+        """Reset all (or masked) environments cleanly and extract `PureCivFormer` observations."""
         if seed is not None:
             self.seed = int(seed)
-        self.ext.reset_or_clone_envs(
-            self.state,
-            None,
-            None,
-            self.scenario_id,
-            self.seed,
-            True,
-        )
-        # Check once on reset if STANDARD_LATE_6CIV needs fallback (only for pre-Agent-A C++ builds)
-        if self.scenario == "STANDARD_LATE_6CIV":
-            alive_p = int(self.state["p_alive"][0].sum().item())
-            if alive_p <= 2:
-                self._needs_py_6civ_fallback = True
-                self._populate_6civ_fallback()
-            else:
-                self._needs_py_6civ_fallback = False
-
-        if "dirty_fow_mask" in self.state:
-            self.state["dirty_fow_mask"].fill_(1)
-        if "dirty_obs_mask" in self.state:
-            self.state["dirty_obs_mask"].fill_(1)
-        self.state["world_epoch"].zero_()
+        if env_mask is not None:
+            mask_b = env_mask.to(dtype=torch.bool, device=self.device)
+            rm = mask_b.to(dtype=torch.uint8).contiguous()
+            self.ext.reset_or_clone_envs(
+                self.state,
+                rm,
+                None,
+                self.scenario_id,
+                self.seed,
+                True,
+            )
+            if "dirty_fow_mask" in self.state:
+                self.state["dirty_fow_mask"].copy_(torch.where(mask_b, self._one_u8, self.state["dirty_fow_mask"]))
+            if "dirty_obs_mask" in self.state:
+                self.state["dirty_obs_mask"].copy_(torch.where(mask_b, self._one_u8, self.state["dirty_obs_mask"]))
+            self.state["world_epoch"].copy_(
+                torch.where(mask_b, torch.zeros_like(self.state["world_epoch"]), self.state["world_epoch"])
+            )
+        else:
+            self.ext.reset_or_clone_envs(
+                self.state,
+                None,
+                None,
+                self.scenario_id,
+                self.seed,
+                True,
+            )
+            if "dirty_fow_mask" in self.state:
+                self.state["dirty_fow_mask"].fill_(1)
+            if "dirty_obs_mask" in self.state:
+                self.state["dirty_obs_mask"].fill_(1)
+            self.state["world_epoch"].zero_()
         self._select_next_active_unit()
-        self._extract_obs_safe()
+        self.ext.extract_observations(self.state, self.obs)
         return self.obs
 
     def get_observation(self) -> Dict[str, torch.Tensor]:
@@ -771,22 +668,13 @@ class NativeCivRLGPUEnv:
         self.ext.update_fow_and_threats(s)
         if self.auto_reset:
             self._reset_salt += 1
-            if self._needs_py_6civ_fallback and self._py_6civ_template is not None:
-                # Branchless zero-sync reset for fallback 6-civ template
-                for k, tmpl in self._py_6civ_template.items():
-                    if k in ("rng_state", "world_epoch"):
-                        continue
-                    t = s[k]
-                    m = done_out.view((self.B,) + (1,) * (t.ndim - 1))
-                    t.copy_(torch.where(m, tmpl.expand_as(t), t))
-            else:
-                self.ext.async_reset_done_envs(s, self.scenario_id, self._reset_salt)
+            self.ext.async_reset_done_envs(s, self.scenario_id, self._reset_salt)
             if self.incremental:
                 s["dirty_fow_mask"].copy_(torch.where(done_out, self._one_u8, s["dirty_fow_mask"]))
                 s["dirty_obs_mask"].copy_(torch.where(done_out, self._one_u8, s["dirty_obs_mask"]))
             self._select_next_active_unit()
 
-        self._extract_obs_safe()
+        self.ext.extract_observations(self.state, self.obs)
         # Keep world_epoch monotonically advancing on dirty envs even on pre-epoch extensions
         cpp_bumped = s["world_epoch"] != prev_epoch
         s["world_epoch"].add_((world_dirty & (~cpp_bumped)).to(torch.int32))

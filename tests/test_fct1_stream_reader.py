@@ -1,22 +1,20 @@
 """End-to-end C++ <-> Python tests for FCT1 binary stream bridge, RL trajectory bridge,
-live log-prob parity, and P0 Teacher BC collector & shard packer.
+and live log-prob parity.
 
 Compiles a tiny standalone C++14 helper against `cpp/policy/CivFullControlNet.h`
 (`FCT1Recorder` + `PureCivFormerInference`) and verifies:
   1. Exact `0.0` data parity for `read_cpp_fct1_stream` (FP32 exact 0.0, FP16 exact IEEE-754 fp16),
      including 2-bit packed `rel_id[64][64]`, active-only world features, `[MEM]`/`[PLAN]`,
      variable-K candidates, signed `cand_ptr`, and outcomes.
-  2. Council 1/2 P0 BC dataset conversion (`cpp_fct1_files_to_bc_dataset`), wonder scrubbing,
+  2. BC dataset conversion (`cpp_fct1_files_to_bc_dataset`), wonder scrubbing,
      100% macro + 100% combat/settler/worker-build + 15% routine micro subsampling, and
      `write_fct1_shard` / `read_fct1_shard` lossless round-trip.
   3. Live C++ <-> Python `verify_live_fct1_logprob_parity` `< 5e-5` across multi-turn GRU
      memory updates and intra-turn cached epochs for BOTH `PureCivFormer` and `DeepSetsPoolNet`.
   4. `cpp_fct1_to_rl_trajectory` -> real `FullControlRLLearner.step_update(...)` integration.
-  5. `scripts/collect_p0_teacher_bc.py` top-40% real-economy filtering & shard packing.
 """
 from __future__ import annotations
 
-import json
 import math
 import subprocess
 import sys
@@ -31,10 +29,8 @@ import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = REPO_ROOT / "src"
-SCRIPTS_ROOT = REPO_ROOT / "scripts"
-for p in (str(SRC_ROOT), str(SCRIPTS_ROOT)):
-    if p not in sys.path:
-        sys.path.insert(0, p)
+if str(SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(SRC_ROOT))
 
 from civ_ai.civ5.models.pure_civformer import (  # noqa: E402
     D_ACT_IN,
@@ -65,7 +61,6 @@ from civ_ai.civ5.training.pure_civformer_bc import (  # noqa: E402
     read_fct1_shard,
     write_fct1_shard,
 )
-import collect_p0_teacher_bc as p0_collector  # noqa: E402
 
 
 # Minimal standalone C++14 helper exercising real CivFCNet::FCT1Recorder & PureCivFormerInference
@@ -737,70 +732,6 @@ class TestFCT1StreamReader(unittest.TestCase):
         m1 = learner.step_update(traj)
         self.assertFalse(m1["actor_frozen"])
         self.assertTrue(math.isfinite(m1["total_loss"]))
-
-    def test_p0_collector_filtering_and_merge_packing(self) -> None:
-        raw_dir = self.tmp_dir / "p0_raw"
-        shards_dir = self.tmp_dir / "p0_shards"
-        raw_dir.mkdir(parents=True, exist_ok=True)
-
-        # Create 5 synthetic teacher games (1 wonder-hoarder + 4 valid with varying real_vts_no_wonders)
-        specs = [
-            ("vm00_m13_pangaea_s1", "m13", "Pangaea.lua", True, 2, 4, 10, 95.0),
-            ("vm00_m13_pangaea_s2", "m13", "Pangaea.lua", True, 1, 4, 8, 70.0),
-            ("vm00_m13_pangaea_s3", "m13", "Pangaea.lua", True, 0, 3, 6, 40.0),
-            ("vm00_m13_pangaea_s4", "m13", "Pangaea.lua", True, 0, 3, 5, 25.0),
-            ("vm00_m13_pangaea_s5", "m13", "Pangaea.lua", False, 5, 4, 10, 110.0),  # wonder hoard -> scrubbed!
-        ]
-        for idx, (gid, tag, mp, wpass, t150w, c100, imp100, vts) in enumerate(specs):
-            fp = raw_dir / f"{gid}.fct1"
-            self._run_cpp("write-synth", str(fp), "", "1", "6", "15", str(3000 + idx))
-            meta = {
-                "game_id": gid,
-                "seat": 0,
-                "teacher_tag": tag,
-                "map_script": mp,
-                "final_turn": 150,
-                "T100_cities": c100,
-                "T100_improved_plots": imp100,
-                "T150_wonders": t150w,
-                "t150_wonder_scrub_pass": wpass,
-                "won": vts >= 70.0,
-                "real_vts_no_wonders": vts,
-            }
-            (raw_dir / f"{gid}_meta.json").write_text(json.dumps(meta), encoding="utf-8")
-
-        pairs = p0_collector.discover_fct1_and_meta([raw_dir])
-        self.assertEqual(len(pairs), 5)
-
-        selected, fstats = p0_collector.filter_top_real_economy_games(
-            pairs,
-            top_frac=0.40,
-            scrub_wonders=True,
-            min_t100_cities=3,
-            min_t100_improved=4,
-        )
-        # 5 games -> 1 wonder-scrubbed -> 4 eligible -> top 40% = ceil(1.6) = 2 games (vts 95.0 & 70.0)
-        self.assertEqual(fstats["eligible_after_floors"], 4)
-        self.assertEqual(len(selected), 2)
-        selected_ids = [m["game_id"] for _, m in selected]
-        self.assertEqual(selected_ids, ["vm00_m13_pangaea_s1", "vm00_m13_pangaea_s2"])
-
-        pack_stats = p0_collector.pack_selected_games_to_bc_shards(
-            selected, shards_dir, target_shard_mb=50.0, micro_keep_rate=0.15, scrub_wonders=True
-        )
-        self.assertEqual(pack_stats["num_shards"], 1)
-        self.assertEqual(pack_stats["total_games_packed"], 2)
-        eps, decs = read_fct1_shard(pack_stats["shards"][0]["path"])
-        self.assertEqual(len(eps), pack_stats["total_epochs"])
-        self.assertEqual(len(decs), pack_stats["total_decisions"])
-        self.assertEqual(len({ep.game_id for ep in eps}), 2)
-
-        # Verify job planner interleaves M13 & Deity CP cleanly across maps
-        jobs = p0_collector.plan_teacher_jobs(num_games=6, vm_id=2, m13_ratio=0.50)
-        self.assertEqual(len(jobs), 6)
-        self.assertEqual(sum(1 for j in jobs if j.teacher_kind == "m13"), 3)
-        self.assertEqual(sum(1 for j in jobs if j.teacher_kind == "deity_cp"), 3)
-        self.assertEqual({j.map_script for j in jobs}, {"Pangaea.lua", "Continents.lua", "Archipelago.lua"})
 
 
 if __name__ == "__main__":

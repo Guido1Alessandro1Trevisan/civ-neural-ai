@@ -10,10 +10,10 @@ across Retail BNW, the Frozen Headless C++ Reference, and CivRL (`civrl_gpu`):
      Exact 64-bit SplitMix64 (bit-identical to `CivFC::detail::SplitMix64`,
      `bnw_rules.py`, and `civrl_gpu_state.h`) plus record/replay tapes that eliminate
      RNG-stream ambiguity and catch draw-order / draw-count drift immediately.
-  3. Clean Engine Adapter Protocols (`LockstepEnvAdapter`, `GPUBatchedCivEnvAdapter`,
+  3. Clean Engine Adapter Protocols (`LockstepEnvAdapter`, `NativeCppCivRLAdapter`,
      `ScalarBNWReferenceAdapter`):
      Works standalone against the independent pure-Python scalar BNW reference AND
-     plugs directly into `GPUBatchedCivEnv` (or future C++/CUDA bindings).
+     plugs directly into `NativeCivRLGPUEnv` / `civrl_gpu_ext` (CPU or CUDA).
   4. Lockstep Action-by-Action First-Divergence Detector (`LockstepVerifier`):
      Drives reference and candidate engines in lockstep, verifying hierarchical state
      hashes, legal action masks, rewards, and terminal outcomes after EVERY action.
@@ -94,8 +94,10 @@ XP_RANGED_ATTACK: int = 2
 XP_RANGED_DEFEND: int = 2
 XP_CITY_ATTACK: int = 5
 
+HEAL_IN_CITY: int = 25
 HEAL_FRIENDLY: int = 20
 HEAL_NEUTRAL: int = 10
+CITY_PASSIVE_HEAL: int = 20
 BASE_HAPPINESS_PRINCE: int = 9
 UNHAPPINESS_PER_CITY: int = 3
 UNHAPPINESS_PER_POP: int = 1
@@ -115,9 +117,16 @@ FEATURE_JUNGLE: int = 2
 FEATURE_MARSH: int = 3
 FEATURE_FLOOD_PLAINS: int = 4
 
+TERRAIN_GRASS: int = 0
+TERRAIN_PLAINS: int = 1
 TERRAIN_COAST: int = 4
 TERRAIN_OCEAN: int = 5
 TERRAIN_MOUNTAIN: int = 6
+
+IMP_NONE: int = 0
+IMP_FARM: int = 1
+IMP_MINE: int = 2
+IMP_TRADING_POST: int = 3
 
 # Compact BNW unit stats matching bnw_rules.py::UNIT_CATALOG & civrl_gpu_state.h
 SCALAR_UNIT_STATS: Tuple[Tuple[int, int, int, int, int], ...] = (
@@ -188,7 +197,7 @@ def splitmix64_step_u64(state_u64: int) -> Tuple[int, int]:
 
 
 def splitmix64_init_u64(seed: int, env_idx: int = 0) -> int:
-    """Bit-exact initial state matching `SplitMix64RNG.__init__(num_envs, seed)`."""
+    """Bit-exact initial state matching `civrl::bnw_reset_scenario_env` SplitMix64 warmup."""
     init_seed = int(seed) & 0x7FFFFFFFFFFFFFFF
     raw = (init_seed + int(env_idx) * 1000003) & _U64_MASK
     next_s, _ = splitmix64_step_u64(raw)
@@ -547,155 +556,6 @@ class LockstepEnvAdapter(Protocol):
 SimulationAdapter = LockstepEnvAdapter
 
 
-class GPUBatchedCivEnvAdapter:
-    """Direct adapter wrapping one environment slot `env_idx` of `GPUBatchedCivEnv`."""
-
-    def __init__(
-        self,
-        env: Any,
-        env_idx: int = 0,
-        *,
-        background_action_fn: Optional[Callable[[Any, Dict[str, Any]], Any]] = None,
-    ) -> None:
-        self.env = env
-        self.env_idx = int(env_idx)
-        self.background_action_fn = background_action_fn
-
-    def get_canonical_state(self) -> CanonicalState:
-        env = self.env
-        i = self.env_idx
-        units: List[Dict[str, Any]] = []
-        for u in range(env.U):
-            units.append({
-                "id": u,
-                "x": int(env.u_x[i, u].item()),
-                "y": int(env.u_y[i, u].item()),
-                "hp": int(env.u_hp[i, u].item()),
-                "moves": int(env.u_moves[i, u].item()),
-                "max_moves": int(env.u_max_moves[i, u].item()),
-                "str": int(env.u_str[i, u].item()),
-                "ranged_str": int(env.u_ranged_str[i, u].item()),
-                "range": int(env.u_range[i, u].item()),
-                "domain": int(env.u_domain[i, u].item()),
-                "owner": int(env.u_owner[i, u].item()),
-                "type": int(env.u_type[i, u].item()),
-                "fortified": int(env.u_fortified[i, u].item()),
-                "xp": int(env.u_xp[i, u].item()),
-                "alive": bool(env.u_alive[i, u].item()),
-                "acted": bool(env.u_acted[i, u].item()),
-            })
-        cities: List[Dict[str, Any]] = []
-        for c in range(env.C):
-            cities.append({
-                "id": c,
-                "x": int(env.c_x[i, c].item()),
-                "y": int(env.c_y[i, c].item()),
-                "hp": int(env.c_hp[i, c].item()),
-                "pop": int(env.c_pop[i, c].item()),
-                "str": int(env.c_str[i, c].item()),
-                "food": int(env.c_food[i, c].item()),
-                "food_stored": int(env.c_food_stored[i, c].item()),
-                "prod": int(env.c_prod[i, c].item()),
-                "sci": int(env.c_sci[i, c].item()),
-                "gold": int(env.c_gold[i, c].item()),
-                "owner": int(env.c_owner[i, c].item()),
-                "is_cap": bool(env.c_is_cap[i, c].item()),
-                "alive": bool(env.c_alive[i, c].item()),
-                "build_item": int(env.c_build_item[i, c].item()),
-                "build_progress": int(env.c_build_progress[i, c].item()),
-                "buildings_mask": int(env.c_buildings_mask[i, c].item()),
-                "dmg_last": int(env.c_dmg_last[i, c].item()),
-            })
-        tiles = {
-            "map_w": int(env.W),
-            "map_h": int(env.H),
-            "wrap_x": bool(env.cfg.wrap_x),
-            "terrain": [int(v) for v in env.terrain[i].detach().cpu().tolist()],
-            "feature": [int(v) for v in env.feature[i].detach().cpu().tolist()],
-            "elevation": [int(v) for v in env.elevation[i].detach().cpu().tolist()],
-            "river_mask": [int(v) for v in env.river_mask[i].detach().cpu().tolist()],
-            "tile_owner": [int(v) for v in env.tile_owner[i].detach().cpu().tolist()],
-            "tile_food": [int(v) for v in env.tile_food[i].detach().cpu().tolist()],
-            "tile_prod": [int(v) for v in env.tile_prod[i].detach().cpu().tolist()],
-            "tile_gold": [int(v) for v in env.tile_gold[i].detach().cpu().tolist()],
-        }
-        vis_bits = [[signed_i64_to_u64(w) for w in row] for row in env.vis_bits[i].detach().cpu().tolist()]
-        rev_bits = [[signed_i64_to_u64(w) for w in row] for row in env.rev_bits[i].detach().cpu().tolist()]
-        fow = {"vis_bits": vis_bits, "rev_bits": rev_bits}
-        econ = {
-            "turn": int(env.turn[i].item()),
-            "active_player": int(env.active_player[i].item()),
-            "active_unit_idx": int(env.active_unit_idx[i].item()),
-            "done": bool(env.done[i].item()),
-            "winner": int(env.winner[i].item()),
-            "p_gold": [int(v) for v in env.p_gold[i].detach().cpu().tolist()],
-            "p_sci": [int(v) for v in env.p_sci[i].detach().cpu().tolist()],
-            "p_culture": [int(v) for v in env.p_culture[i].detach().cpu().tolist()],
-            "p_happiness": [int(v) for v in env.p_happiness[i].detach().cpu().tolist()],
-            "p_techs": [int(v) for v in env.p_techs[i].detach().cpu().tolist()],
-            "p_score": [int(v) for v in env.p_score[i].detach().cpu().tolist()],
-            "p_alive": [bool(v) for v in env.p_alive[i].detach().cpu().tolist()],
-        }
-        P = int(env.P)
-        diplo = {
-            "war_matrix": [[p != q for q in range(P)] for p in range(P)],
-            "peace_turns": [[0 for _ in range(P)] for _ in range(P)],
-        }
-        rng_u64 = signed_i64_to_u64(int(env.rng.state[i].item()))
-        rng = {"rng_state_u64": rng_u64}
-
-        u_ovf = bool(env.unit_overflow_flag[i].item()) if hasattr(env, "unit_overflow_flag") else False
-        c_ovf = bool(env.city_overflow_flag[i].item()) if hasattr(env, "city_overflow_flag") else False
-        d_units = int(env.dropped_units[i].item()) if hasattr(env, "dropped_units") else 0
-        return CanonicalState(
-            units=units,
-            cities=cities,
-            tiles=tiles,
-            fow=fow,
-            econ=econ,
-            diplo=diplo,
-            rng=rng,
-            overflow={
-                "unit_overflow": u_ovf,
-                "city_overflow": c_ovf,
-                "dropped_units": d_units,
-                "dropped_cities": 0,
-            },
-        )
-
-    def get_legal_mask(self) -> List[bool]:
-        obs = self.env.get_observation()
-        return [bool(v) for v in obs["cand_mask"][self.env_idx].detach().cpu().tolist()]
-
-    def get_observation_dict(self) -> Dict[str, Any]:
-        obs = self.env.get_observation()
-        i = self.env_idx
-        return {k: v[i].detach().cpu().clone() for k, v in obs.items()}
-
-    def step_action(self, action_idx: int) -> Tuple[float, bool, int]:
-        import torch
-
-        env = self.env
-        obs = env._last_obs if env._last_obs is not None else env.get_observation()
-        if self.background_action_fn is not None:
-            actions = self.background_action_fn(env, obs)
-        else:
-            actions = torch.full((env.B,), env.K - 1, dtype=torch.long, device=env.device)
-        actions[self.env_idx] = int(action_idx)
-        res = env.step(actions)
-        return (
-            float(res.reward[self.env_idx].item()),
-            bool(res.done[self.env_idx].item()),
-            int(res.winner[self.env_idx].item()),
-        )
-
-    def clone_state(self) -> Any:
-        return self.env.clone()
-
-    def restore_state(self, token: Any) -> None:
-        self.env.restore(token)
-
-
 # ============================================================================
 # 4. Independent Pure-Python Scalar BNW Reference Simulator (Zero PyTorch!)
 # ============================================================================
@@ -792,23 +652,52 @@ class ScalarBNWReferenceAdapter:
         self._precompute_hex_tables()
 
     @classmethod
-    def from_gpu_env(
+    def from_native_env(
         cls,
         env: Any,
         env_idx: int = 0,
         *,
         ruleset: Optional[str] = None,
+        deterministic_combat: bool = False,
         tape_rng: Optional[TapeRNG] = None,
         mutation: Optional[MutationConfig] = None,
     ) -> "ScalarBNWReferenceAdapter":
-        snap = GPUBatchedCivEnvAdapter(env, env_idx=env_idx).get_canonical_state()
-        eff_ruleset = ruleset if ruleset is not None else getattr(env.cfg, "ruleset", RULESET_EQUAL_DB)
+        snap = NativeCppCivRLAdapter.from_native_env(env, env_idx=env_idx).get_canonical_state()
+        eff_ruleset = ruleset if ruleset is not None else getattr(env, "ruleset", RULESET_RETAIL_BNW)
+        cmode_int = getattr(env, "combat_mode", 0)
+        cmode_str = "exp25" if cmode_int == 1 else "bnw_ratio"
         return cls(
             snap,
-            max_turns=int(env.cfg.max_turns),
-            max_cands=int(env.K),
-            combat_mode=str(env.cfg.combat_mode),
-            deterministic_combat=bool(env.cfg.deterministic_combat),
+            max_turns=int(env.max_turns),
+            max_cands=int(env.max_cands),
+            combat_mode=cmode_str,
+            deterministic_combat=bool(deterministic_combat),
+            ruleset=eff_ruleset,
+            tape_rng=tape_rng,
+            mutation=mutation,
+        )
+
+    @classmethod
+    def from_native_adapter(
+        cls,
+        adapter: "NativeCppCivRLAdapter",
+        *,
+        ruleset: Optional[str] = None,
+        deterministic_combat: bool = False,
+        tape_rng: Optional[TapeRNG] = None,
+        mutation: Optional[MutationConfig] = None,
+    ) -> "ScalarBNWReferenceAdapter":
+        snap = adapter.get_canonical_state()
+        sd = adapter.state_dict
+        rs_mode = int(sd.get("ruleset_mode", 0))
+        eff_ruleset = ruleset if ruleset is not None else (RULESET_EQUAL_DB if rs_mode == 1 else RULESET_RETAIL_BNW)
+        cmode_str = "exp25" if int(sd.get("combat_mode", 0)) == 1 else "bnw_ratio"
+        return cls(
+            snap,
+            max_turns=int(adapter.max_turns),
+            max_cands=int(adapter.K),
+            combat_mode=cmode_str,
+            deterministic_combat=bool(deterministic_combat),
             ruleset=eff_ruleset,
             tape_rng=tape_rng,
             mutation=mutation,
@@ -843,11 +732,28 @@ class ScalarBNWReferenceAdapter:
         self.ring1: List[set] = [set(n for n in self.neighbors[i] if n >= 0) for i in range(N)]
         self.between: Dict[Tuple[int, int], int] = {}
         for i in range(N):
+            q1, r1 = _hex_offset_to_axial(self.tile_x[i], self.tile_y[i])
             for j in range(N):
                 if self.dist[i][j] == 2:
-                    shared = self.ring1[i].intersection(self.ring1[j])
-                    if len(shared) == 1:
-                        self.between[(i, j)] = next(iter(shared))
+                    q2, r2 = _hex_offset_to_axial(self.tile_x[j], self.tile_y[j])
+                    dq = q2 - q1
+                    dr = r2 - r1
+                    if self.wrap_x and W > 0:
+                        best_d = max(abs(dq), abs(dr), abs(-dq - dr))
+                        for shift in (W, -W):
+                            cd = max(abs(dq + shift), abs(dr), abs(-(dq + shift) - dr))
+                            if cd < best_d:
+                                best_d = cd
+                                dq = dq + shift
+                    ds = dq + dr
+                    if dq == 0 or dr == 0 or ds == 0:
+                        my = r1 + (dr // 2)
+                        mq = q1 + (dq // 2)
+                        mx = mq + ((my - (my & 1)) >> 1)
+                        if self.wrap_x:
+                            mx %= W
+                        if 0 <= mx < W and 0 <= my < H:
+                            self.between[(i, j)] = my * W + mx
 
     def _tile_move_cost(self, tidx: int) -> int:
         elev = self.state.tiles["elevation"][tidx]
@@ -914,63 +820,54 @@ class ScalarBNWReferenceAdapter:
         self.state.fow["vis_bits"] = new_vis_bits
         self.state.fow["rev_bits"] = new_rev_bits
 
-    def _recompute_city_yields_and_strength(self) -> None:
-        elev = self.state.tiles["elevation"]
-        tfood = self.state.tiles["tile_food"]
-        tprod = self.state.tiles["tile_prod"]
-        tgold = self.state.tiles["tile_gold"]
-        for c in self.state.cities:
-            if not c["alive"]:
-                c["str"] = 0
-                c["food"] = 0
-                c["prod"] = 0
-                c["gold"] = 0
-                c["sci"] = 0
+    def _is_at_war(self, p1: int, p2: int) -> bool:
+        if p1 == p2 or p1 < 0 or p2 < 0 or p1 >= self.P or p2 >= self.P:
+            return False
+        return bool(self.state.diplo["war_matrix"][p1][p2])
+
+    def _has_los(self, t1: int, t2: int, observer_on_hill: bool) -> bool:
+        d = self.dist[t1][t2]
+        if d <= 1 or observer_on_hill:
+            return True
+        if d == 2:
+            mid = self.between.get((t1, t2), -1)
+            if mid >= 0:
+                elev = self.state.tiles["elevation"][mid]
+                feat = self.state.tiles["feature"][mid]
+                if elev >= ELEV_HILL or feat in (FEATURE_FOREST, FEATURE_JUNGLE):
+                    return False
+        return True
+
+    def _triggers_zoc(self, mover_owner: int, from_tile: int, to_tile: int) -> bool:
+        for u in self.state.units:
+            if not u["alive"]:
                 continue
-            ct = c["y"] * self.W + c["x"]
-            on_hill = elev[ct] == ELEV_HILL
-            bmask = c["buildings_mask"]
-            has_walls = (bmask & BLDG_BIT_WALLS) != 0
-            has_granary = (bmask & BLDG_BIT_GRANARY) != 0
-            has_library = (bmask & BLDG_BIT_LIBRARY) != 0
+            if not self._is_at_war(mover_owner, u["owner"]):
+                continue
+            if u["str"] <= 0 and u["ranged_str"] <= 0:
+                continue
+            ut = u["y"] * self.W + u["x"]
+            if ut in self.ring1[from_tile] and ut in self.ring1[to_tile]:
+                return True
+        return False
 
-            garrison_str = 0
-            for u in self.state.units:
-                if u["alive"] and u["owner"] == c["owner"] and (u["y"] * self.W + u["x"] == ct):
-                    if u["str"] > garrison_str:
-                        garrison_str = u["str"]
-
-            s100 = (
-                CITY_STR_DEFAULT
-                + max(1, c["pop"]) * CITY_STR_POP_CHANGE
-                + (CITY_STR_HILL_CHANGE if on_hill else 0)
-                + (CITY_WALLS_STR_BONUS if has_walls else 0)
-                + _scalar_trunc_div(max(0, garrison_str) * 100, 5)
-            )
-            c["str"] = max(100, s100)
-
-            r1 = self.ring1[ct]
-            r1_cnt = max(1, len(r1))
-            avg_f = _scalar_trunc_div(sum(tfood[t] for t in r1), r1_cnt)
-            avg_p = _scalar_trunc_div(sum(tprod[t] for t in r1), r1_cnt)
-            avg_g = _scalar_trunc_div(sum(tgold[t] for t in r1), r1_cnt)
-
-            worked = max(1, min(6, c["pop"]))
-            c["food"] = 2 + worked * avg_f + (2 if has_granary else 0)
-            c["prod"] = 1 + (1 if on_hill else 0) + (3 if c["is_cap"] else 0) + worked * max(1, avg_p)
-            c["gold"] = (3 if c["is_cap"] else 0) + worked * avg_g
-            c["sci"] = c["pop"] + (3 if c["is_cap"] else 0) + ((c["pop"] // 2) if has_library else 0)
-
-    def _recompute_scores(self) -> None:
+    def _check_victory(self) -> None:
         econ = self.state.econ
+        alive_players = 0
+        last_alive = -1
         for p in range(self.P):
-            p_units = [u for u in self.state.units if u["alive"] and u["owner"] == p]
-            p_cities = [c for c in self.state.cities if c["alive"] and c["owner"] == p]
-            num_c = len(p_cities)
-            pop_p = sum(c["pop"] for c in p_cities)
-            econ["p_happiness"][p] = BASE_HAPPINESS_PRINCE - num_c * UNHAPPINESS_PER_CITY - pop_p * UNHAPPINESS_PER_POP
-            econ["p_score"][p] = num_c * 25 + pop_p * 8 + econ["p_techs"][p] * 4
-            econ["p_alive"][p] = (num_c > 0) or (len(p_units) > 0)
+            if not econ["p_alive"][p]:
+                continue
+            units = sum(1 for u in self.state.units if u["alive"] and u["owner"] == p)
+            cities = sum(1 for c in self.state.cities if c["alive"] and c["owner"] == p)
+            if units == 0 and cities == 0:
+                econ["p_alive"][p] = False
+            else:
+                alive_players += 1
+                last_alive = p
+        if alive_players <= 1:
+            econ["done"] = True
+            econ["winner"] = last_alive
 
     def _select_next_active_unit(self) -> None:
         econ = self.state.econ
@@ -1031,9 +928,12 @@ class ScalarBNWReferenceAdapter:
             hi = s2 if inv else s1
             lo = max(_scalar_f32(1.0), s1 if inv else s2)
             r = _scalar_f32(hi / lo)
-            r = _scalar_f32(_scalar_f32(r + _scalar_f32(3.0)) * _scalar_f32(0.25))
-            r4 = _scalar_f32(math.pow(r, 4.0))
-            ratio = _scalar_f32(min(_scalar_f32(1000.0), _scalar_f32(_scalar_f32(r4 + _scalar_f32(1.0)) * _scalar_f32(0.5))))
+            r2 = _scalar_f32(_scalar_f32(r + _scalar_f32(3.0)) * _scalar_f32(0.25))
+            r4 = _scalar_f32(r2 * r2)
+            r4 = _scalar_f32(r4 * r4)
+            ratio = _scalar_f32(_scalar_f32(r4 + _scalar_f32(1.0)) * _scalar_f32(0.5))
+            if ratio > _scalar_f32(1000.0):
+                ratio = _scalar_f32(1000.0)
             if inv:
                 ratio = _scalar_f32(_scalar_f32(1.0) / ratio)
             dmg100 = int(math.trunc(_scalar_f32(base_dmg * ratio)))
@@ -1065,43 +965,59 @@ class ScalarBNWReferenceAdapter:
                 is_ranged = (u_a["ranged_str"] > 0) and (u_a["range"] > 0)
                 is_settler = u_a["type"] == 8
 
-                # Slots 0..5: adjacent hexes
-                for d in range(6):
+                # Slots 0..5: adjacent hexes (exact match to build_unit_candidates_device)
+                for d in range(min(6, K - 1)):
                     nt = self.neighbors[a_tile][d]
                     if nt < 0 or self._tile_move_cost(nt) >= 99:
                         continue
-                    own_on = any(u["alive"] and u["owner"] == ap and (u["y"] * self.W + u["x"] == nt) for u in self.state.units)
-                    en_u = next(
-                        (u["id"] for u in self.state.units if u["alive"] and u["owner"] != ap and my_vis[nt] and (u["y"] * self.W + u["x"] == nt)),
+                    u_at = next(
+                        (u["id"] for u in self.state.units if u["alive"] and (u["y"] * self.W + u["x"] == nt)),
                         -1,
                     )
-                    en_c = next(
-                        (c["id"] for c in self.state.cities if c["alive"] and c["owner"] != ap and my_vis[nt] and (c["y"] * self.W + c["x"] == nt)),
+                    c_at = next(
+                        (c["id"] for c in self.state.cities if c["alive"] and (c["y"] * self.W + c["x"] == nt)),
                         -1,
                     )
-                    if (not own_on) and en_u < 0 and en_c < 0:
-                        mask[d] = True
-                        kind[d] = 1
-                        tgt_tile[d] = nt
-                    elif is_combat and (not is_ranged) and en_c >= 0:
+                    own_u = u_at >= 0 and self.state.units[u_at]["owner"] == ap
+                    vis_en_u = (
+                        u_at >= 0
+                        and self.state.units[u_at]["owner"] != ap
+                        and self._is_at_war(ap, self.state.units[u_at]["owner"])
+                        and my_vis[nt]
+                    )
+                    vis_en_c = (
+                        c_at >= 0
+                        and self.state.cities[c_at]["owner"] != ap
+                        and self._is_at_war(ap, self.state.cities[c_at]["owner"])
+                        and my_vis[nt]
+                    )
+                    can_move = (not own_u) and (u_at < 0) and (c_at < 0 or self.state.cities[c_at]["owner"] == ap)
+                    can_melee_u = is_combat and (not is_ranged) and vis_en_u and (not vis_en_c)
+                    can_melee_c = is_combat and (not is_ranged) and vis_en_c
+                    if can_melee_c:
                         mask[d] = True
                         kind[d] = 3
                         tgt_tile[d] = nt
-                        tgt_city[d] = en_c
-                    elif is_combat and (not is_ranged) and en_u >= 0:
+                        tgt_city[d] = c_at
+                    elif can_melee_u:
                         mask[d] = True
                         kind[d] = 2
                         tgt_tile[d] = nt
-                        tgt_unit[d] = en_u
+                        tgt_unit[d] = u_at
+                    elif can_move:
+                        mask[d] = True
+                        kind[d] = 1
+                        tgt_tile[d] = nt
 
-                # Slots 6..11: ranged targets
+                # Slots 6..11: ranged targets (top 4 units + top 2 cities in range & LOS)
                 if K >= 12 and is_ranged:
+                    on_hill = self.state.tiles["elevation"][a_tile] == ELEV_HILL
                     u_cands: List[Tuple[float, int, int]] = []
                     for u in self.state.units:
-                        if u["alive"] and u["owner"] != ap:
+                        if u["alive"] and self._is_at_war(ap, u["owner"]):
                             ut = u["y"] * self.W + u["x"]
                             d = self.dist[a_tile][ut]
-                            if my_vis[ut] and 1 <= d <= u_a["range"]:
+                            if my_vis[ut] and 1 <= d <= u_a["range"] and self._has_los(a_tile, ut, on_hill):
                                 score = 200.0 - float(u["hp"]) - float(d) * 5.0
                                 u_cands.append((score, -u["id"], u["id"]))
                     u_cands.sort(reverse=True)
@@ -1114,10 +1030,10 @@ class ScalarBNWReferenceAdapter:
 
                     c_cands: List[Tuple[float, int, int]] = []
                     for c in self.state.cities:
-                        if c["alive"] and c["owner"] != ap:
+                        if c["alive"] and self._is_at_war(ap, c["owner"]):
                             ct = c["y"] * self.W + c["x"]
                             d = self.dist[a_tile][ct]
-                            if my_vis[ct] and 1 <= d <= u_a["range"]:
+                            if my_vis[ct] and 1 <= d <= u_a["range"] and self._has_los(a_tile, ct, on_hill):
                                 score = 300.0 - float(c["hp"])
                                 c_cands.append((score, -c["id"], c["id"]))
                     c_cands.sort(reverse=True)
@@ -1218,7 +1134,7 @@ class ScalarBNWReferenceAdapter:
     def _draw_combat_extra(self, tag: str) -> int:
         if self.deterministic_combat:
             return ATTACK_SAME_STR_EXTRA_DMG // 2
-        return self.rng.randint(ATTACK_SAME_STR_EXTRA_DMG, tag=tag)
+        return self.rng.randint(ATTACK_SAME_STR_EXTRA_DMG + 1, tag=tag)
 
     def step_action(self, action_idx: int) -> Tuple[float, bool, int]:
         self.rng.current_step = self.step_count
@@ -1238,334 +1154,471 @@ class ScalarBNWReferenceAdapter:
 
         if au >= 0 and not econ["done"]:
             u_a = self.state.units[au]
-            a_tile = u_a["y"] * self.W + u_a["x"]
-            a_owner = u_a["owner"]
-            elev = self.state.tiles["elevation"]
-            feat = self.state.tiles["feature"]
-            river = self.state.tiles["river_mask"]
-            tile_owner = self.state.tiles["tile_owner"]
-            dir_bit = 1 << max(0, min(5, act))
+            if u_a["alive"] and u_a["moves"] > 0:
+                a_tile = u_a["y"] * self.W + u_a["x"]
+                a_owner = u_a["owner"]
+                elev = self.state.tiles["elevation"]
+                feat = self.state.tiles["feature"]
+                river = self.state.tiles["river_mask"]
+                tile_owner = self.state.tiles["tile_owner"]
+                dir_bit = 1 << max(0, min(5, act))
 
-            if kind == 1 and tgt_tile >= 0:  # MOVE
-                cost = self._tile_move_cost(tgt_tile)
-                adj_from = any(
-                    u["alive"] and u["owner"] != a_owner and (u["str"] > 0 or u["ranged_str"] > 0)
-                    and ((u["y"] * self.W + u["x"]) in self.ring1[a_tile])
-                    for u in self.state.units
-                )
-                adj_to = any(
-                    u["alive"] and u["owner"] != a_owner and (u["str"] > 0 or u["ranged_str"] > 0)
-                    and ((u["y"] * self.W + u["x"]) in self.ring1[tgt_tile])
-                    for u in self.state.units
-                )
-                river_stop = bool(river[a_tile] & dir_bit)
-                rem_mv = 0 if (adj_from and adj_to) or river_stop else max(0, u_a["moves"] - cost)
-                if self.mutation.move_points_delta != 0:
-                    rem_mv = max(0, rem_mv + self.mutation.move_points_delta)
-                u_a["x"] = self.tile_x[tgt_tile]
-                u_a["y"] = self.tile_y[tgt_tile]
-                u_a["moves"] = rem_mv
-                u_a["fortified"] = 0
-                if rem_mv <= 0:
-                    u_a["acted"] = True
+                if kind == 1 and tgt_tile >= 0:  # MOVE
+                    cost = self._tile_move_cost(tgt_tile)
+                    hit_zoc = self._triggers_zoc(a_owner, a_tile, tgt_tile)
+                    river_stop = bool(river[a_tile] & dir_bit)
+                    rem_mv = 0 if (hit_zoc or river_stop) else max(0, u_a["moves"] - cost)
+                    if self.mutation.move_points_delta != 0:
+                        rem_mv = max(0, rem_mv + self.mutation.move_points_delta)
+                    u_a["x"] = self.tile_x[tgt_tile]
+                    u_a["y"] = self.tile_y[tgt_tile]
+                    u_a["moves"] = rem_mv
+                    u_a["fortified"] = 0
+                    if rem_mv <= 0:
+                        u_a["acted"] = True
 
-            elif kind == 2 and tgt_unit >= 0:  # MELEE UNIT
-                u_d = self.state.units[tgt_unit]
-                d_tile = u_d["y"] * self.W + u_d["x"]
-                atk_flank = sum(
-                    1 for u in self.state.units
-                    if u["alive"] and u["id"] != au and u["owner"] == a_owner
-                    and (u["str"] > 0 or u["ranged_str"] > 0)
-                    and ((u["y"] * self.W + u["x"]) in self.ring1[d_tile])
-                )
-                def_flank = sum(
-                    1 for u in self.state.units
-                    if u["alive"] and u["id"] != tgt_unit and u["owner"] == u_d["owner"]
-                    and (u["str"] > 0 or u["ranged_str"] > 0)
-                    and ((u["y"] * self.W + u["x"]) in self.ring1[a_tile])
-                )
-                across_river = bool(river[a_tile] & dir_bit)
-                atk_s100 = self._eff_str100(u_a["str"], u_a["hp"], is_defender=False, across_river=across_river, flank=atk_flank)
-                def_s100 = self._eff_str100(
-                    u_d["str"], u_d["hp"], is_defender=True,
-                    on_hill=(elev[d_tile] == ELEV_HILL), feature=feat[d_tile],
-                    fortify_turns=u_d["fortified"], flank=def_flank,
-                )
-                r_atk = self._draw_combat_extra("melee_unit_atk")
-                r_def = self._draw_combat_extra("melee_unit_def")
-                if self.mutation.extra_rng_draw and not self.deterministic_combat:
-                    self._draw_combat_extra("spurious_extra_draw")
-                d_def = self._do_damage_math(atk_s100, def_s100, r_atk)
-                d_atk = self._do_damage_math(def_s100, atk_s100, r_def)
-                a_hp_l = max(1, u_a["hp"])
-                d_hp_l = max(1, u_d["hp"])
-                if d_def >= d_hp_l and d_atk >= a_hp_l:
-                    if d_def + max(0, MAX_UNIT_HP - d_hp_l) > d_atk + max(0, MAX_UNIT_HP - a_hp_l):
-                        d_atk = max(0, a_hp_l - 1)
-                    else:
-                        d_def = max(0, d_hp_l - 1)
-                elif d_def >= d_hp_l:
-                    d_atk = _scalar_trunc_div(d_atk * d_hp_l, max(1, d_def))
-                elif d_atk >= a_hp_l:
-                    d_def = _scalar_trunc_div(d_def * a_hp_l, max(1, d_atk))
-                d_def = max(0, d_def + self.mutation.combat_damage_delta)
-                d_atk = max(0, d_atk)
+                elif kind == 2 and tgt_unit >= 0:  # MELEE UNIT
+                    u_d = self.state.units[tgt_unit]
+                    d_tile = u_d["y"] * self.W + u_d["x"]
+                    atk_flank = min(5, sum(
+                        1 for u in self.state.units
+                        if u["alive"] and u["id"] != au and u["owner"] == a_owner
+                        and (u["str"] > 0 or u["ranged_str"] > 0)
+                        and ((u["y"] * self.W + u["x"]) in self.ring1[d_tile])
+                    ))
+                    def_flank = min(5, sum(
+                        1 for u in self.state.units
+                        if u["alive"] and u["id"] != tgt_unit and u["owner"] == u_d["owner"]
+                        and (u["str"] > 0 or u["ranged_str"] > 0)
+                        and ((u["y"] * self.W + u["x"]) in self.ring1[a_tile])
+                    ))
+                    across_river = bool(river[a_tile] & dir_bit)
+                    atk_s100 = self._eff_str100(u_a["str"], u_a["hp"], is_defender=False, across_river=across_river, flank=atk_flank)
+                    def_s100 = self._eff_str100(
+                        u_d["str"], u_d["hp"], is_defender=True,
+                        on_hill=(elev[d_tile] == ELEV_HILL), feature=feat[d_tile],
+                        fortify_turns=u_d["fortified"], flank=def_flank,
+                    )
+                    r_atk = self._draw_combat_extra("melee_unit_atk")
+                    r_def = self._draw_combat_extra("melee_unit_def")
+                    if self.mutation.extra_rng_draw and not self.deterministic_combat:
+                        self._draw_combat_extra("spurious_extra_draw")
+                    d_def = self._do_damage_math(atk_s100, def_s100, r_atk)
+                    d_atk = self._do_damage_math(def_s100, atk_s100, r_def)
+                    a_hp_l = max(1, u_a["hp"])
+                    d_hp_l = max(1, u_d["hp"])
+                    if d_def >= d_hp_l and d_atk >= a_hp_l:
+                        if d_def + max(0, MAX_UNIT_HP - d_hp_l) > d_atk + max(0, MAX_UNIT_HP - a_hp_l):
+                            d_atk = max(0, a_hp_l - 1)
+                        else:
+                            d_def = max(0, d_hp_l - 1)
+                    elif d_def >= d_hp_l:
+                        d_atk = _scalar_trunc_div(d_atk * d_hp_l, max(1, d_def))
+                    elif d_atk >= a_hp_l:
+                        d_def = _scalar_trunc_div(d_def * a_hp_l, max(1, d_atk))
+                    d_def = max(0, d_def + self.mutation.combat_damage_delta)
+                    d_atk = max(0, d_atk)
 
-                new_d_hp = max(0, u_d["hp"] - d_def)
-                new_a_hp = max(0, u_a["hp"] - d_atk)
-                def_died = new_d_hp <= 0
-                atk_died = new_a_hp <= 0
-                u_d["hp"] = new_d_hp
-                u_a["hp"] = new_a_hp
-                if def_died:
-                    u_d["alive"] = False
-                if atk_died:
-                    u_a["alive"] = False
-                if not atk_died:
+                    u_d["hp"] = u_d["hp"] - d_def
+                    u_a["hp"] = u_a["hp"] - d_atk
                     u_a["xp"] += XP_MELEE_ATTACK
-                if not def_died:
                     u_d["xp"] += XP_MELEE_DEFEND
-                if def_died and not atk_died:
-                    u_a["x"] = self.tile_x[d_tile]
-                    u_a["y"] = self.tile_y[d_tile]
-                u_a["fortified"] = 0
-                u_a["moves"] = 0
-                u_a["acted"] = True
-                reward += (d_def - d_atk) * 0.002 + (0.15 if def_died else 0.0) - (0.15 if atk_died else 0.0)
+                    u_a["fortified"] = 0
+                    u_a["moves"] = 0
+                    u_a["acted"] = True
+                    reward += _scalar_f32(float(d_def - d_atk) * _scalar_f32(0.005))
 
-            elif kind == 3 and tgt_city >= 0:  # MELEE CITY
-                c_d = self.state.cities[tgt_city]
-                across_river = bool(river[a_tile] & dir_bit)
-                atk_s100 = self._eff_str100(u_a["str"], u_a["hp"], is_defender=False, across_river=across_river)
-                def_s100 = max(100, c_d["str"])
-                r_atk = self._draw_combat_extra("melee_city_atk")
-                r_def = self._draw_combat_extra("melee_city_def")
-                if self.mutation.extra_rng_draw and not self.deterministic_combat:
-                    self._draw_combat_extra("spurious_extra_draw")
-                d_c = min(max(1, c_d["hp"]), self._do_damage_math(atk_s100, def_s100, r_atk))
-                d_a = self._do_damage_math(def_s100, atk_s100, r_def)
-                if d_c >= max(1, c_d["hp"]) and d_a >= max(1, u_a["hp"]):
-                    d_a = max(0, max(1, u_a["hp"]) - 1)
-                d_c = max(0, d_c + self.mutation.combat_damage_delta)
+                    if u_a["hp"] <= 0:
+                        u_a["hp"] = 0
+                        u_a["alive"] = False
+                        reward = _scalar_f32(reward - _scalar_f32(0.25))
+                    if u_d["hp"] <= 0:
+                        u_d["hp"] = 0
+                        u_d["alive"] = False
+                        reward = _scalar_f32(reward + _scalar_f32(0.25))
+                        if u_a["alive"]:
+                            c_at = next(
+                                (c for c in self.state.cities if c["alive"] and (c["y"] * self.W + c["x"] == d_tile)),
+                                None,
+                            )
+                            if c_at is None or c_at["owner"] == a_owner:
+                                u_a["x"] = self.tile_x[d_tile]
+                                u_a["y"] = self.tile_y[d_tile]
+                    self._check_victory()
 
-                new_c_hp = max(0, c_d["hp"] - d_c)
-                new_a_hp = max(0, u_a["hp"] - d_a)
-                captured = new_c_hp <= 0
-                atk_died = (new_a_hp <= 0) and (not captured)
-                c_d["hp"] = 100 if captured else new_c_hp
-                c_d["dmg_last"] = d_c
-                if captured:
-                    c_d["owner"] = a_owner
-                    c_d["pop"] = max(1, c_d["pop"] // 2)
-                    ct = c_d["y"] * self.W + c_d["x"]
-                    for u in self.state.units:
-                        if u["alive"] and u["owner"] != a_owner and (u["y"] * self.W + u["x"] == ct):
-                            u["alive"] = False
-                    u_a["x"] = c_d["x"]
-                    u_a["y"] = c_d["y"]
-                u_a["hp"] = new_a_hp
-                if atk_died:
-                    u_a["alive"] = False
-                if not atk_died:
+                elif kind == 3 and tgt_city >= 0:  # MELEE CITY
+                    c_d = self.state.cities[tgt_city]
+                    eo = c_d["owner"]
+                    across_river = bool(river[a_tile] & dir_bit)
+                    atk_s100 = self._eff_str100(u_a["str"], u_a["hp"], is_defender=False, across_river=across_river)
+                    def_s100 = max(100, c_d["str"])
+                    r_atk = self._draw_combat_extra("melee_city_atk")
+                    r_def = self._draw_combat_extra("melee_city_def")
+                    if self.mutation.extra_rng_draw and not self.deterministic_combat:
+                        self._draw_combat_extra("spurious_extra_draw")
+                    d_c = min(max(1, c_d["hp"]), self._do_damage_math(atk_s100, def_s100, r_atk))
+                    d_a = self._do_damage_math(def_s100, atk_s100, r_def)
+                    if d_c >= max(1, c_d["hp"]) and d_a >= max(1, u_a["hp"]):
+                        d_a = max(0, max(1, u_a["hp"]) - 1)
+                    d_c = max(0, d_c + self.mutation.combat_damage_delta)
+
+                    c_d["hp"] = c_d["hp"] - d_c
+                    c_d["dmg_last"] += d_c
+                    u_a["hp"] = u_a["hp"] - d_a
                     u_a["xp"] += XP_CITY_ATTACK
-                u_a["moves"] = 0
-                u_a["acted"] = True
-                reward += d_c * 0.002 + (0.50 if captured else 0.0)
+                    u_a["fortified"] = 0
+                    u_a["moves"] = 0
+                    u_a["acted"] = True
+                    reward = _scalar_f32(
+                        reward
+                        + _scalar_f32(float(d_c) * _scalar_f32(0.008))
+                        - _scalar_f32(float(d_a) * _scalar_f32(0.005))
+                    )
+                    if u_a["hp"] <= 0:
+                        u_a["hp"] = 0
+                        u_a["alive"] = False
+                        reward = _scalar_f32(reward - _scalar_f32(0.25))
+                    if c_d["hp"] <= 0 and u_a["alive"]:
+                        ct = c_d["y"] * self.W + c_d["x"]
+                        gar = next(
+                            (u for u in self.state.units if u["alive"] and u["owner"] == eo and (u["y"] * self.W + u["x"] == ct)),
+                            None,
+                        )
+                        if gar is not None:
+                            gar["alive"] = False
+                            gar["hp"] = 0
+                        c_d["owner"] = a_owner
+                        c_d["pop"] = max(1, c_d["pop"] // 2)
+                        c_max_hp = int(c_d.get("max_hp", MAX_CITY_HP + (CITY_WALLS_HP_BONUS if (c_d["buildings_mask"] & BLDG_BIT_WALLS) else 0)))
+                        c_d["hp"] = c_max_hp // 2
+                        c_d["build_progress"] = 0
+                        c_d["dmg_last"] = 0
+                        u_a["x"] = c_d["x"]
+                        u_a["y"] = c_d["y"]
+                        tile_owner[ct] = a_owner
+                        reward = _scalar_f32(reward + _scalar_f32(1.0))
+                        if not any(c["alive"] and c["owner"] == eo for c in self.state.cities):
+                            econ["p_alive"][eo] = False
+                        self._check_victory()
+                    elif c_d["hp"] < 1:
+                        c_d["hp"] = 1
 
-            elif kind == 4 and tgt_unit >= 0:  # RANGED UNIT
-                u_d = self.state.units[tgt_unit]
-                d_tile = u_d["y"] * self.W + u_d["x"]
-                atk_s100 = self._eff_str100(u_a["ranged_str"], u_a["hp"], is_defender=False)
-                def_s100 = self._eff_str100(
-                    u_d["str"], u_d["hp"], is_defender=True,
-                    on_hill=(elev[d_tile] == ELEV_HILL), feature=feat[d_tile],
-                    fortify_turns=u_d["fortified"],
-                )
-                r_ex = self._draw_combat_extra("ranged_unit")
-                if self.mutation.extra_rng_draw and not self.deterministic_combat:
-                    self._draw_combat_extra("spurious_extra_draw")
-                d_def = max(0, self._do_damage_math(atk_s100, def_s100, r_ex, base_min100=RANGE_SAME_STR_MIN_DMG) + self.mutation.combat_damage_delta)
-                new_d_hp = max(0, u_d["hp"] - d_def)
-                def_died = new_d_hp <= 0
-                u_d["hp"] = new_d_hp
-                if def_died:
-                    u_d["alive"] = False
-                u_a["xp"] += XP_RANGED_ATTACK
-                if not def_died:
+                elif kind == 4 and tgt_unit >= 0:  # RANGED UNIT
+                    u_d = self.state.units[tgt_unit]
+                    d_tile = u_d["y"] * self.W + u_d["x"]
+                    atk_s100 = self._eff_str100(u_a["ranged_str"], u_a["hp"], is_defender=False)
+                    def_s100 = self._eff_str100(
+                        u_d["str"], u_d["hp"], is_defender=True,
+                        on_hill=(elev[d_tile] == ELEV_HILL), feature=feat[d_tile],
+                        fortify_turns=u_d["fortified"],
+                    )
+                    r_ex = self._draw_combat_extra("ranged_unit")
+                    if self.mutation.extra_rng_draw and not self.deterministic_combat:
+                        self._draw_combat_extra("spurious_extra_draw")
+                    d_def = max(0, self._do_damage_math(atk_s100, def_s100, r_ex, base_min100=RANGE_SAME_STR_MIN_DMG) + self.mutation.combat_damage_delta)
+                    u_d["hp"] = u_d["hp"] - d_def
+                    u_a["xp"] += XP_RANGED_ATTACK
                     u_d["xp"] += XP_RANGED_DEFEND
-                u_a["moves"] = 0
-                u_a["acted"] = True
-                reward += d_def * 0.002 + (0.15 if def_died else 0.0)
-
-            elif kind == 5 and tgt_city >= 0:  # RANGED CITY
-                c_d = self.state.cities[tgt_city]
-                atk_s100 = self._eff_str100(u_a["ranged_str"], u_a["hp"], is_defender=False)
-                def_s100 = max(100, c_d["str"])
-                r_ex = self._draw_combat_extra("ranged_city")
-                if self.mutation.extra_rng_draw and not self.deterministic_combat:
-                    self._draw_combat_extra("spurious_extra_draw")
-                d_c = max(0, self._do_damage_math(atk_s100, def_s100, r_ex, base_min100=RANGE_SAME_STR_MIN_DMG) + self.mutation.combat_damage_delta)
-                c_d["hp"] = max(1, c_d["hp"] - d_c)
-                c_d["dmg_last"] = d_c
-                u_a["xp"] += XP_RANGED_ATTACK
-                u_a["moves"] = 0
-                u_a["acted"] = True
-                reward += d_c * 0.002
-
-            elif kind == 6:  # FORTIFY
-                u_a["fortified"] = min(MAX_FORTIFY_TURNS, u_a["fortified"] + 1)
-                u_a["moves"] = 0
-                u_a["acted"] = True
-
-            elif kind == 7:  # HEAL
-                heal_amt = HEAL_FRIENDLY if tile_owner[a_tile] == a_owner else HEAL_NEUTRAL
-                u_a["hp"] = min(MAX_UNIT_HP, u_a["hp"] + heal_amt)
-                u_a["moves"] = 0
-                u_a["acted"] = True
-
-            elif kind == 8 and tgt_tile >= 0:  # FOUND CITY
-                free_c = next((c for c in self.state.cities if not c["alive"]), None)
-                if free_c is not None:
-                    free_c["x"] = u_a["x"]
-                    free_c["y"] = u_a["y"]
-                    free_c["hp"] = MAX_CITY_HP
-                    free_c["pop"] = 1
-                    free_c["owner"] = a_owner
-                    free_c["is_cap"] = False
-                    free_c["alive"] = True
-                    free_c["build_item"] = 7
-                    free_c["build_progress"] = 0
-                    u_a["alive"] = False
+                    u_a["fortified"] = 0
+                    u_a["moves"] = 0
                     u_a["acted"] = True
-                    reward += 0.25
-                else:
-                    self.state.overflow["city_overflow"] = True
-                    self.state.overflow["dropped_cities"] += 1
+                    reward = _scalar_f32(reward + _scalar_f32(float(d_def) * _scalar_f32(0.005)))
+                    if u_d["hp"] <= 0:
+                        u_d["hp"] = 0
+                        u_d["alive"] = False
+                        reward = _scalar_f32(reward + _scalar_f32(0.25))
+                        self._check_victory()
+
+                elif kind == 5 and tgt_city >= 0:  # RANGED CITY
+                    c_d = self.state.cities[tgt_city]
+                    atk_s100 = self._eff_str100(u_a["ranged_str"], u_a["hp"], is_defender=False)
+                    def_s100 = max(100, c_d["str"])
+                    r_ex = self._draw_combat_extra("ranged_city")
+                    if self.mutation.extra_rng_draw and not self.deterministic_combat:
+                        self._draw_combat_extra("spurious_extra_draw")
+                    d_c = max(0, self._do_damage_math(atk_s100, def_s100, r_ex, base_min100=RANGE_SAME_STR_MIN_DMG) + self.mutation.combat_damage_delta)
+                    new_hp = max(1, c_d["hp"] - d_c)
+                    actual_dmg = c_d["hp"] - new_hp
+                    c_d["hp"] = new_hp
+                    c_d["dmg_last"] += actual_dmg
+                    u_a["xp"] += XP_RANGED_ATTACK
+                    u_a["fortified"] = 0
+                    u_a["moves"] = 0
+                    u_a["acted"] = True
+                    reward = _scalar_f32(reward + _scalar_f32(float(actual_dmg) * _scalar_f32(0.008)))
+
+                elif kind in (6, 7):  # FORTIFY or HEAL (exact match to civrl_gpu_state.h:1534-1555)
+                    is_combat = (u_a["str"] > 0) or (u_a["ranged_str"] > 0)
+                    if is_combat and u_a["fortified"] < MAX_FORTIFY_TURNS:
+                        u_a["fortified"] += 1
+                    if u_a["hp"] < MAX_UNIT_HP and (kind == 7 or u_a["moves"] == u_a["max_moves"]):
+                        c_here = next(
+                            (c for c in self.state.cities if c["alive"] and c["x"] == u_a["x"] and c["y"] == u_a["y"]),
+                            None,
+                        )
+                        if c_here is not None and c_here["owner"] == a_owner:
+                            heal_amt = HEAL_IN_CITY
+                        elif tile_owner[a_tile] == a_owner:
+                            heal_amt = HEAL_FRIENDLY
+                        else:
+                            heal_amt = HEAL_NEUTRAL
+                        u_a["hp"] = min(MAX_UNIT_HP, u_a["hp"] + heal_amt)
+                    u_a["moves"] = 0
                     u_a["acted"] = True
 
-            else:  # SKIP
-                u_a["acted"] = True
+                elif kind == 8 and tgt_tile >= 0:  # FOUND CITY
+                    free_c = next((c for c in self.state.cities if not c["alive"]), None)
+                    has_cap = any(c["alive"] and c["owner"] == a_owner and c["is_cap"] for c in self.state.cities)
+                    if free_c is not None:
+                        on_hill = elev[a_tile] == ELEV_HILL
+                        free_c["x"] = u_a["x"]
+                        free_c["y"] = u_a["y"]
+                        free_c["hp"] = MAX_CITY_HP
+                        free_c["max_hp"] = MAX_CITY_HP
+                        free_c["pop"] = 1
+                        free_c["str"] = max(100, CITY_STR_DEFAULT + CITY_STR_POP_CHANGE + (CITY_STR_HILL_CHANGE if on_hill else 0))
+                        free_c["food"] = 4
+                        free_c["food_stored"] = 0
+                        free_c["prod"] = 4 if on_hill else 3
+                        free_c["sci"] = 1
+                        free_c["gold"] = 2
+                        free_c["owner"] = a_owner
+                        free_c["build_item"] = 0
+                        free_c["build_progress"] = 0
+                        free_c["buildings_mask"] = 0
+                        free_c["dmg_last"] = 0
+                        free_c["is_cap"] = not has_cap
+                        free_c["alive"] = True
+                        tile_owner[a_tile] = a_owner
+                        for nt in self.neighbors[a_tile]:
+                            if nt >= 0 and tile_owner[nt] < 0:
+                                tile_owner[nt] = a_owner
+                        u_a["alive"] = False
+                        u_a["hp"] = 0
+                        u_a["moves"] = 0
+                        u_a["acted"] = True
+                        reward = _scalar_f32(reward + _scalar_f32(0.35))
+                    else:
+                        self.state.overflow["city_overflow"] = True
+                        self.state.overflow["dropped_cities"] += 1
 
+                else:  # SKIP
+                    u_a["moves"] = 0
+                    u_a["acted"] = True
+
+        # Select next ready unit; if none remain for active_player, advance player & run incoming player's city economy
         self._select_next_active_unit()
         if econ["active_unit_idx"] < 0 and not econ["done"]:
-            self._advance_player_turn()
-        else:
-            # Exact BNW immediate post-action FoW & city garrison strength refresh
-            self._recompute_city_yields_and_strength()
-            self._recompute_fow()
+            cur_p = econ["active_player"]
+            if self.P == 2:
+                next_p = (cur_p + 1) & 1
+            else:
+                next_p = cur_p
+                for off in range(1, self.P + 1):
+                    cand_p = (cur_p + off) % self.P
+                    if econ["p_alive"][cand_p]:
+                        next_p = cand_p
+                        break
+            econ["active_player"] = next_p
+            self._step_city_economy(next_p)
+            if next_p == 0 and not econ["done"]:
+                econ["turn"] += 1
             self._select_next_active_unit()
 
-        self._recompute_scores()
-        p0_cities = sum(1 for c in self.state.cities if c["alive"] and c["owner"] == 0)
-        p1_cities = sum(1 for c in self.state.cities if c["alive"] and c["owner"] == 1)
-        p0_units = sum(1 for u in self.state.units if u["alive"] and u["owner"] == 0)
-        p1_units = sum(1 for u in self.state.units if u["alive"] and u["owner"] == 1)
-        p0_dead = (p0_cities == 0) and (p0_units == 0)
-        p1_dead = (p1_cities == 0) and (p1_units == 0)
-        p0_cap_lost = sum(1 for c in self.state.cities if c["alive"] and c["is_cap"] and c["owner"] == 0) == 0
-        p1_cap_lost = sum(1 for c in self.state.cities if c["alive"] and c["is_cap"] and c["owner"] == 1) == 0
-        time_up = econ["turn"] >= self.max_turns
-
-        if (not econ["done"]) and (p0_dead or p1_dead or p0_cap_lost or p1_cap_lost or time_up):
-            if p1_dead or p1_cap_lost:
-                win = 0
-            elif p0_dead or p0_cap_lost:
-                win = 1
-            else:
-                win = 0 if econ["p_score"][0] >= econ["p_score"][1] else 1
-            econ["winner"] = win
+        # Max-turns termination (exact match to NativeCivRLGPUEnv.step)
+        if econ["turn"] >= self.max_turns and not econ["done"]:
+            best_p = 0
+            best_sc = -1_000_000
+            for p in range(self.P):
+                sc = econ["p_score"][p] if econ["p_alive"][p] else -1_000_000
+                if sc > best_sc:
+                    best_sc = sc
+                    best_p = p
+            econ["winner"] = best_p
             econ["done"] = True
-            reward += 1.0 if win == 0 else -1.0
+            reward = _scalar_f32(reward + (_scalar_f32(1.0) if best_p == 0 else _scalar_f32(-1.0)))
 
+        self._recompute_fow()
         self.state.rng["rng_state_u64"] = self.rng.state_u64
         self.step_count += 1
         return float(reward), bool(econ["done"]), int(econ["winner"])
 
-    def _advance_player_turn(self) -> None:
+    def _step_city_economy(self, player: int) -> None:
         econ = self.state.econ
-        cur_p = econ["active_player"]
-        my_cities = [c for c in self.state.cities if c["alive"] and c["owner"] == cur_p]
+        if econ["done"] or player < 0 or player >= self.P or not econ["p_alive"][player]:
+            return
+        elev = self.state.tiles["elevation"]
+        feat = self.state.tiles["feature"]
+        terrain = self.state.tiles["terrain"]
+        improv = self.state.tiles.get("plot_improvement", [0] * self.N)
 
-        completed_unit_cities: List[Dict[str, Any]] = []
-        for c in my_cities:
-            net_food = c["food"] - 2 * c["pop"]
-            new_fs = max(0, c["food_stored"] + net_food)
-            p_m1 = max(0.0, float(c["pop"] - 1))
-            thresh = int(15.0 + 8.0 * p_m1 + math.floor(p_m1 ** 1.5))
-            if new_fs >= thresh:
-                c["pop"] += 1
-                c["food_stored"] = new_fs - thresh
-            else:
-                c["food_stored"] = new_fs
+        num_cities = 0
+        total_pop = 0
+        sum_sci = 3
+        sum_gold = 3
+        sum_cult = 1
 
-            new_prog = c["build_progress"] + c["prod"] + self.mutation.econ_prod_delta
-            item_idx = max(0, min(len(SCALAR_BUILD_CATALOG) - 1, c["build_item"]))
-            is_bldg, target, item_cost = SCALAR_BUILD_CATALOG[item_idx]
-            if new_prog >= item_cost:
-                c["build_progress"] = new_prog - item_cost
-                if is_bldg:
-                    c["buildings_mask"] |= 1 << (target & 7)
-                    c["build_item"] = 0
-                else:
-                    completed_unit_cities.append(c)
-            else:
-                c["build_progress"] = new_prog
-
-        # Spawn completed units with ZERO-SILENT-DROP capacity guard!
-        for c in completed_unit_cities:
-            free_u = next((u for u in self.state.units if not u["alive"]), None)
-            if free_u is None:
-                if not self.mutation.silent_drop_unit:
-                    self.state.overflow["unit_overflow"] = True
-                    self.state.overflow["dropped_units"] += 1
+        for c in self.state.cities:
+            if not c["alive"] or c["owner"] != player:
                 continue
-            item_idx = max(0, min(len(SCALAR_BUILD_CATALOG) - 1, c["build_item"]))
-            _, utype, _ = SCALAR_BUILD_CATALOG[item_idx]
-            mstr, rstr, rng_v, mv, _ = SCALAR_UNIT_STATS[utype]
-            free_u["x"] = c["x"]
-            free_u["y"] = c["y"]
-            free_u["hp"] = MAX_UNIT_HP
-            free_u["moves"] = mv
-            free_u["max_moves"] = mv
-            free_u["str"] = mstr
-            free_u["ranged_str"] = rstr
-            free_u["range"] = rng_v
-            free_u["owner"] = cur_p
-            free_u["type"] = utype
-            free_u["fortified"] = 0
-            free_u["xp"] = 0
-            free_u["alive"] = True
-            free_u["acted"] = True
+            num_cities += 1
+            cx, cy = c["x"], c["y"]
+            ct = cy * self.W + cx
+            on_hill = elev[ct] == ELEV_HILL
+            bldgs = c["buildings_mask"]
+            pop = max(1, int(c["pop"]))
 
-        gold_add = 0
-        sci_add = 0
-        cult_add = 0
-        for c in my_cities:
-            max_chp = MAX_CITY_HP + (CITY_WALLS_HP_BONUS if (c["buildings_mask"] & BLDG_BIT_WALLS) else 0)
-            c["hp"] = min(c["hp"] + 20, max_chp)
+            food = 2 + (2 if (bldgs & BLDG_BIT_GRANARY) else 0) + pop * 2
+            prod = (2 if on_hill else 1) + (3 if c["is_cap"] else 0) + pop
+            gold = (3 if c["is_cap"] else 1) + (pop // 2)
+            sci = pop + ((pop // 2) if (bldgs & BLDG_BIT_LIBRARY) else 0)
+            cult = (1 if c["is_cap"] else 0) + (2 if (bldgs & BLDG_BIT_MONUMENT) else 0)
+
+            worked = 0
+            for nt in self.neighbors[ct]:
+                if worked >= pop:
+                    break
+                if nt < 0:
+                    continue
+                terr = terrain[nt]
+                if terr in (TERRAIN_MOUNTAIN, TERRAIN_OCEAN):
+                    continue
+                worked += 1
+                if terr == TERRAIN_GRASS:
+                    food += 1
+                if elev[nt] == ELEV_HILL or feat[nt] == FEATURE_FOREST:
+                    prod += 1
+                imp = improv[nt]
+                if imp == IMP_FARM:
+                    food += 1
+                if imp == IMP_MINE:
+                    prod += 1
+                if imp == IMP_TRADING_POST:
+                    gold += 1
+
+            c["food"] = food
+            c["prod"] = prod
+            c["gold"] = gold
+            c["sci"] = sci
+
+            # Growth
+            net_food = food - (2 * pop)
+            stored = c["food_stored"] + net_food
+            p_m1 = max(0.0, float(pop - 1))
+            thresh = int(15.0 + 8.0 * p_m1 + math.floor(p_m1 ** 1.5))
+            if stored >= thresh:
+                stored -= thresh
+                pop += 1
+                c["pop"] = pop
+            elif stored < 0:
+                if pop > 1:
+                    pop -= 1
+                    c["pop"] = pop
+                stored = 0
+            c["food_stored"] = stored
+
+            # Production completion
+            bid = c["build_item"]
+            if 0 <= bid <= 9:
+                is_bldg, payload, item_cost = SCALAR_BUILD_CATALOG[bid]
+                prog = c["build_progress"] + prod + self.mutation.econ_prod_delta
+                if prog >= item_cost:
+                    overflow = prog - item_cost
+                    if is_bldg:
+                        bit = 1 << payload
+                        c["buildings_mask"] |= bit
+                        if bit == BLDG_BIT_WALLS:
+                            c["max_hp"] = MAX_CITY_HP + CITY_WALLS_HP_BONUS
+                            c["hp"] = min(c["max_hp"], c["hp"] + CITY_WALLS_HP_BONUS)
+                        c["build_item"] = 0
+                        c["build_progress"] = overflow
+                    else:
+                        free_u = next((u for u in self.state.units if not u["alive"]), None)
+                        sx, sy = -1, -1
+                        if not any(u["alive"] and u["x"] == cx and u["y"] == cy for u in self.state.units):
+                            sx, sy = cx, cy
+                        else:
+                            for nt in self.neighbors[ct]:
+                                if nt < 0 or self._tile_move_cost(nt) >= 99:
+                                    continue
+                                nx, ny = self.tile_x[nt], self.tile_y[nt]
+                                if not any(u["alive"] and u["x"] == nx and u["y"] == ny for u in self.state.units):
+                                    sx, sy = nx, ny
+                                    break
+                        if free_u is not None and sx >= 0:
+                            mstr, rstr, rng_v, mv, _ = SCALAR_UNIT_STATS[payload]
+                            free_u["x"] = sx
+                            free_u["y"] = sy
+                            free_u["hp"] = MAX_UNIT_HP
+                            free_u["moves"] = mv
+                            free_u["max_moves"] = mv
+                            free_u["str"] = mstr
+                            free_u["ranged_str"] = rstr
+                            free_u["range"] = rng_v
+                            free_u["owner"] = player
+                            free_u["type"] = payload
+                            free_u["domain"] = 0
+                            free_u["fortified"] = 0
+                            free_u["xp"] = 0
+                            free_u["alive"] = True
+                            free_u["acted"] = False
+                            c["build_progress"] = overflow
+                        else:
+                            if free_u is None and not self.mutation.silent_drop_unit:
+                                self.state.overflow["unit_overflow"] = True
+                                self.state.overflow["dropped_units"] += 1
+                            c["build_progress"] = item_cost
+                else:
+                    c["build_progress"] = prog
+
+            # City passive heal & defense strength refresh
+            c_max_hp = int(c.get("max_hp", MAX_CITY_HP + (CITY_WALLS_HP_BONUS if (c["buildings_mask"] & BLDG_BIT_WALLS) else 0)))
+            c["max_hp"] = c_max_hp
+            if c["dmg_last"] == 0 and c["hp"] < c_max_hp:
+                c["hp"] = min(c_max_hp, c["hp"] + CITY_PASSIVE_HEAL)
             c["dmg_last"] = 0
-            gold_add += c["gold"]
-            sci_add += c["sci"]
-            cult_add += 1 + (2 if (c["buildings_mask"] & BLDG_BIT_MONUMENT) else 0)
 
-        econ["p_gold"][cur_p] += gold_add
-        econ["p_sci"][cur_p] += sci_add
-        econ["p_culture"][cur_p] += cult_add
-        econ["p_techs"][cur_p] = 1 + (econ["p_sci"][cur_p] // 45)
+            gar_u = next(
+                (u for u in self.state.units if u["alive"] and u["owner"] == player and u["x"] == cx and u["y"] == cy),
+                None,
+            )
+            gar_str = gar_u["str"] if gar_u is not None else 0
+            has_walls = (c["buildings_mask"] & BLDG_BIT_WALLS) != 0
+            c["str"] = max(
+                100,
+                CITY_STR_DEFAULT
+                + max(1, pop) * CITY_STR_POP_CHANGE
+                + (CITY_STR_HILL_CHANGE if on_hill else 0)
+                + (CITY_WALLS_STR_BONUS if has_walls else 0)
+                + _scalar_trunc_div(max(0, gar_str) * 100, 5),
+            )
 
-        next_p = (cur_p + 1) % self.P
-        econ["active_player"] = next_p
-        if next_p == 0:
-            econ["turn"] += 1
+            total_pop += pop
+            sum_sci += sci
+            sum_gold += gold
+            sum_cult += cult
 
+        unit_count = 0
         for u in self.state.units:
-            if u["alive"] and u["owner"] == next_p:
+            if u["alive"] and u["owner"] == player:
                 u["moves"] = u["max_moves"]
                 u["acted"] = False
+                unit_count += 1
 
-        self._recompute_city_yields_and_strength()
-        self._recompute_fow()
-        self._select_next_active_unit()
+        upkeep = unit_count // 2
+        econ["p_gold"][player] = max(0, econ["p_gold"][player] + sum_gold - upkeep)
+        econ["p_sci"][player] += sum_sci
+        econ["p_culture"][player] += sum_cult
+        econ["p_happiness"][player] = (
+            BASE_HAPPINESS_PRINCE
+            - num_cities * UNHAPPINESS_PER_CITY
+            - total_pop * UNHAPPINESS_PER_POP
+        )
+        tech_cost = 35 + econ["p_techs"][player] * 25
+        if econ["p_sci"][player] >= tech_cost:
+            econ["p_sci"][player] -= tech_cost
+            econ["p_techs"][player] += 1
+        econ["p_score"][player] = total_pop * 4 + num_cities * 8 + econ["p_techs"][player] * 4
 
 
 # ============================================================================
@@ -2423,6 +2476,16 @@ def try_load_civrl_gpu_ext(
     if not build_if_missing:
         return None
 
+    # Prefer the canonical cached extension loader from native_env.py
+    try:
+        from civ_ai.civ5.civrl_gpu.native_env import load_civrl_gpu_ext
+
+        mod = load_civrl_gpu_ext(force_cpu=True)
+        _CACHED_EXT_MODULE = mod
+        return mod
+    except Exception:
+        pass
+
     root = repo_root if repo_root is not None else _default_repo_root()
     cpp_dir = root / "cpp" / "civrl_gpu"
     binding_cpp = cpp_dir / "civrl_gpu_binding.cpp"
@@ -2598,7 +2661,8 @@ def allocate_native_state_dict(
         "reward": torch.zeros((B,), dtype=torch.float32, device=dev),
         "unit_overflow_flag": torch.zeros((B,), dtype=torch.uint8, device=dev),
         "city_overflow_flag": torch.zeros((B,), dtype=torch.uint8, device=dev),
-        # Incremental update dirty masks [B] (honored by incremental C++/CUDA kernels)
+        # Incremental update dirty masks & world epoch [B]
+        "world_epoch": torch.zeros((B,), dtype=torch.int32, device=dev),
         "dirty_fow_mask": torch.ones((B,), dtype=torch.uint8, device=dev),
         "dirty_obs_mask": torch.ones((B,), dtype=torch.uint8, device=dev),
     }
@@ -2641,12 +2705,12 @@ def allocate_native_obs_dict(
 
 
 class NativeCppCivRLAdapter:
-    """`LockstepEnvAdapter` (`SimulationAdapter`) wrapping compiled `civrl_gpu_ext` (CPU or CUDA).
+    """`LockstepEnvAdapter` (`SimulationAdapter`) wrapping `NativeCivRLGPUEnv` or compiled `civrl_gpu_ext` (CPU or CUDA).
 
     Enables `LockstepVerifier` and `HierarchicalStateHasher` to differentially compare:
       1. `NativeCppCivRLAdapter` (CPU or CUDA) vs `ScalarBNWReferenceAdapter`
       2. `NativeCppCivRLAdapter(incremental_mode=True)` vs `NativeCppCivRLAdapter(incremental_mode=False)`
-      3. `NativeCppCivRLAdapter` vs `GPUBatchedCivEnvAdapter`
+      3. `NativeCppCivRLAdapter` across batch sizes (`B = 1, 32, 256, 1024`) and shuffled slots
       4. Native `ext.pathfind_batch(...)` vs pure-Python `scalar_bnw_pathfind(...)`
     """
 
@@ -2659,7 +2723,9 @@ class NativeCppCivRLAdapter:
         env_idx: int = 0,
         max_turns: int = 40,
         incremental_mode: bool = True,
-        tile_yields_template: Optional[Dict[str, List[int]]] = None,
+        native_env: Optional[Any] = None,
+        background_action_fn: Optional[Callable[[Any, Dict[str, Any]], Any]] = None,
+        skip_initial_refresh: bool = False,
     ) -> None:
         if ext is None:
             raise ImportError("NativeCppCivRLAdapter requires a loaded `civrl_gpu_ext` module")
@@ -2669,6 +2735,8 @@ class NativeCppCivRLAdapter:
         self.env_idx = int(env_idx)
         self.max_turns = int(max_turns)
         self.incremental_mode = bool(incremental_mode)
+        self._native_env = native_env
+        self.background_action_fn = background_action_fn
 
         self.B = int(state_dict["plot_terrain"].shape[0])
         self.W = int(state_dict["map_w"])
@@ -2680,17 +2748,30 @@ class NativeCppCivRLAdapter:
         self.K = int(obs_dict["cand_mask"].shape[1])
         self.device = state_dict["plot_terrain"].device
 
-        if tile_yields_template is not None:
-            self._tile_yields = {k: list(v) for k, v in tile_yields_template.items()}
-        else:
-            self._tile_yields = {
-                "tile_food": [2] * self.N,
-                "tile_prod": [1] * self.N,
-                "tile_gold": [0] * self.N,
-            }
+        if not skip_initial_refresh:
+            self._refresh_fow()
+            self._refresh_obs()
 
-        self._refresh_fow()
-        self._refresh_obs()
+    @classmethod
+    def from_native_env(
+        cls,
+        env: Any,
+        env_idx: int = 0,
+        *,
+        background_action_fn: Optional[Callable[[Any, Dict[str, Any]], Any]] = None,
+    ) -> "NativeCppCivRLAdapter":
+        """Wrap one environment slot `env_idx` of a live `NativeCivRLGPUEnv`."""
+        return cls(
+            env.ext,
+            env.state,
+            env.obs,
+            env_idx=env_idx,
+            max_turns=int(env.max_turns),
+            incremental_mode=bool(env.incremental),
+            native_env=env,
+            background_action_fn=background_action_fn,
+            skip_initial_refresh=True,
+        )
 
     @classmethod
     def from_scenario(
@@ -2709,7 +2790,7 @@ class NativeCppCivRLAdapter:
         max_turns: int = 40,
         wrap_x: bool = False,
         combat_mode: str = "bnw_ratio",
-        ruleset: str = RULESET_EQUAL_DB,
+        ruleset: str = RULESET_RETAIL_BNW,
         seed: int = 42,
         device: str = "cpu",
         incremental_mode: bool = True,
@@ -2728,7 +2809,6 @@ class NativeCppCivRLAdapter:
         )
         obs_dict = allocate_native_obs_dict(num_envs=num_envs, max_cands=max_cands, device=device)
         ext.reset_or_clone_envs(state_dict, None, None, int(scenario_id), int(seed), True)
-        # Ensure active unit is selected for active player
         adapter = cls(
             ext,
             state_dict,
@@ -2752,7 +2832,7 @@ class NativeCppCivRLAdapter:
         max_cands: int = 16,
         max_turns: int = 40,
         combat_mode: str = "bnw_ratio",
-        ruleset: str = RULESET_EQUAL_DB,
+        ruleset: str = RULESET_RETAIL_BNW,
         device: str = "cpu",
         incremental_mode: bool = True,
     ) -> "NativeCppCivRLAdapter":
@@ -2760,6 +2840,7 @@ class NativeCppCivRLAdapter:
 
         W = int(state.tiles["map_w"])
         H = int(state.tiles["map_h"])
+        N = W * H
         U = len(state.units)
         C = len(state.cities)
         P = len(state.econ["p_gold"])
@@ -2784,6 +2865,9 @@ class NativeCppCivRLAdapter:
         sd["plot_elevation"][i] = torch.tensor(state.tiles["elevation"], dtype=torch.int8, device=dev)
         sd["plot_river_mask"][i] = torch.tensor(state.tiles["river_mask"], dtype=torch.uint8, device=dev)
         sd["plot_owner"][i] = torch.tensor(state.tiles["tile_owner"], dtype=torch.int8, device=dev)
+        sd["plot_improvement"][i] = torch.tensor(
+            state.tiles.get("plot_improvement", [0] * N), dtype=torch.int8, device=dev
+        )
 
         for u in state.units:
             uid = int(u["id"])
@@ -2810,7 +2894,9 @@ class NativeCppCivRLAdapter:
             sd["c_y"][i, cid] = int(c["y"])
             sd["c_hp"][i, cid] = int(c["hp"])
             has_walls = (int(c["buildings_mask"]) & BLDG_BIT_WALLS) != 0
-            sd["c_max_hp"][i, cid] = MAX_CITY_HP + (CITY_WALLS_HP_BONUS if has_walls else 0)
+            sd["c_max_hp"][i, cid] = int(
+                c.get("max_hp", MAX_CITY_HP + (CITY_WALLS_HP_BONUS if has_walls else 0))
+            )
             sd["c_pop"][i, cid] = int(c["pop"])
             sd["c_strength"][i, cid] = int(c["str"])
             sd["c_food"][i, cid] = int(c["food"])
@@ -2854,6 +2940,8 @@ class NativeCppCivRLAdapter:
         sd["rng_state"][i] = u64_to_signed_i64(int(state.rng["rng_state_u64"]))
         sd["unit_overflow_flag"][i] = 1 if state.overflow.get("unit_overflow", False) else 0
         sd["city_overflow_flag"][i] = 1 if state.overflow.get("city_overflow", False) else 0
+        sd["dirty_fow_mask"][i] = 1
+        sd["dirty_obs_mask"][i] = 1
 
         return cls(
             ext,
@@ -2862,11 +2950,6 @@ class NativeCppCivRLAdapter:
             env_idx=i,
             max_turns=max_turns,
             incremental_mode=incremental_mode,
-            tile_yields_template={
-                "tile_food": list(state.tiles["tile_food"]),
-                "tile_prod": list(state.tiles["tile_prod"]),
-                "tile_gold": list(state.tiles["tile_gold"]),
-            },
         )
 
     def _refresh_fow(self) -> None:
@@ -2928,6 +3011,7 @@ class NativeCppCivRLAdapter:
                 "x": int(sd["c_x"][i, c].item()),
                 "y": int(sd["c_y"][i, c].item()),
                 "hp": int(sd["c_hp"][i, c].item()),
+                "max_hp": int(sd["c_max_hp"][i, c].item()),
                 "pop": int(sd["c_pop"][i, c].item()),
                 "str": int(sd["c_strength"][i, c].item()),
                 "food": int(sd["c_food"][i, c].item()),
@@ -2952,9 +3036,7 @@ class NativeCppCivRLAdapter:
             "elevation": [int(v) for v in sd["plot_elevation"][i].detach().cpu().tolist()],
             "river_mask": [int(v) for v in sd["plot_river_mask"][i].detach().cpu().tolist()],
             "tile_owner": [int(v) for v in sd["plot_owner"][i].detach().cpu().tolist()],
-            "tile_food": list(self._tile_yields["tile_food"]),
-            "tile_prod": list(self._tile_yields["tile_prod"]),
-            "tile_gold": list(self._tile_yields["tile_gold"]),
+            "plot_improvement": [int(v) for v in sd["plot_improvement"][i].detach().cpu().tolist()],
         }
         vis_bits = [
             [signed_i64_to_u64(w) for w in row]
@@ -2985,11 +3067,13 @@ class NativeCppCivRLAdapter:
             "peace_turns": [[0 for _ in range(self.P)] for _ in range(self.P)],
         }
         rng = {"rng_state_u64": signed_i64_to_u64(int(sd["rng_state"][i].item()))}
+        u_ovf = bool(int(sd["unit_overflow_flag"][i].item()) != 0)
+        c_ovf = bool(int(sd["city_overflow_flag"][i].item()) != 0)
         overflow = {
-            "unit_overflow": bool(int(sd["unit_overflow_flag"][i].item()) != 0),
-            "city_overflow": bool(int(sd["city_overflow_flag"][i].item()) != 0),
-            "dropped_units": 0,
-            "dropped_cities": 0,
+            "unit_overflow": u_ovf,
+            "city_overflow": c_ovf,
+            "dropped_units": 1 if u_ovf else 0,
+            "dropped_cities": 1 if c_ovf else 0,
         }
         return CanonicalState(
             units=units,
@@ -3003,56 +3087,93 @@ class NativeCppCivRLAdapter:
         )
 
     def get_legal_mask(self) -> List[bool]:
-        self._refresh_obs()
+        if self._native_env is None:
+            self._refresh_obs()
         return [bool(v) for v in self.obs_dict["cand_mask"][self.env_idx].detach().cpu().tolist()]
 
     def get_observation_dict(self) -> Dict[str, Any]:
-        self._refresh_obs()
+        if self._native_env is None:
+            self._refresh_obs()
         i = self.env_idx
         return {k: v[i].detach().cpu().clone() for k, v in self.obs_dict.items()}
 
     def step_action(self, action_idx: int) -> Tuple[float, bool, int]:
         import torch
 
-        sd = self.state_dict
         i = self.env_idx
+        if self._native_env is not None:
+            env = self._native_env
+            if self.background_action_fn is not None:
+                actions = self.background_action_fn(env, env.obs)
+            else:
+                actions = torch.full((self.B,), self.K - 1, dtype=torch.int64, device=self.device)
+            actions[i] = int(action_idx)
+            res = env.step(actions)
+            return (
+                float(res.reward[i].item()),
+                bool(res.done[i].item()),
+                int(res.winner[i].item()),
+            )
+
+        sd = self.state_dict
         self._refresh_obs()
         sd["reward"].zero_()
 
         actions = torch.full((self.B,), self.K - 1, dtype=torch.int64, device=self.device)
-        actions[i] = int(action_idx)
+        act_clamped = max(0, min(self.K - 1, int(action_idx)))
+        if not bool(self.obs_dict["cand_mask"][i, act_clamped].item()):
+            act_clamped = self.K - 1
+        actions[i] = act_clamped
         self.ext.step_unit_actions_from_cands(sd, self.obs_dict, actions)
+        step_reward = sd["reward"].clone()
 
-        # Advance active unit; if no ready unit remains for active_player, run city economy & flip turn
+        # Exact NativeCivRLGPUEnv.step turn-advance semantics
         self._select_next_active_unit_all()
-        if int(sd["active_unit"][i].item()) < 0 and int(sd["done"][i].item()) == 0:
-            cur_p = int(sd["active_player"][i].item())
-            self.ext.step_city_economy(sd, None, False)
-            next_p = (cur_p + 1) % self.P
-            sd["active_player"][i] = next_p
-            if next_p == 0:
-                sd["turn"][i] = int(sd["turn"][i].item()) + 1
-            for u in range(self.U):
-                if int(sd["u_alive"][i, u].item()) != 0 and int(sd["u_owner"][i, u].item()) == next_p:
-                    sd["u_moves"][i, u] = sd["u_max_moves"][i, u]
-                    sd["u_acted"][i, u] = 0
-            self._select_next_active_unit_all()
+        turn_adv = (sd["active_unit"] < 0) & (sd["done"] == 0)
+        cur_p = sd["active_player"]
+        if self.P == 2:
+            next_p = (cur_p + 1) & 1
+        else:
+            offsets = torch.arange(1, self.P + 1, dtype=torch.int64, device=self.device).unsqueeze(0)
+            cand_p = (cur_p.to(torch.int64).unsqueeze(1) + offsets) % self.P
+            cand_alive = torch.gather(sd["p_alive"] != 0, 1, cand_p)
+            first_alive = cand_alive.to(torch.int64).argmax(dim=1)
+            next_p = cand_p[torch.arange(self.B, device=self.device), first_alive].to(torch.int32)
+
+        sd["active_player"].copy_(torch.where(turn_adv, next_p, cur_p))
+        neg_one = torch.full((self.B,), -1, dtype=torch.int32, device=self.device)
+        player_override = torch.where(turn_adv, next_p, neg_one)
+        self.ext.step_city_economy(sd, player_override, True)
+        self._select_next_active_unit_all()
+
+        # Branchless max-turns termination check matching NativeCivRLGPUEnv.step
+        time_up = (sd["turn"] >= self.max_turns) & (sd["done"] == 0)
+        masked_scores = sd["p_score"].masked_fill(sd["p_alive"] == 0, -1_000_000)
+        score_winner = masked_scores.argmax(dim=1).to(torch.int8)
+        sd["winner"].copy_(torch.where(time_up, score_winner, sd["winner"]))
+        sd["done"].copy_(torch.where(time_up, torch.ones_like(sd["done"]), sd["done"]))
+        time_term_r = torch.where(score_winner == 0, torch.ones_like(step_reward), -torch.ones_like(step_reward))
+        step_reward = step_reward + torch.where(time_up, time_term_r, torch.zeros_like(step_reward))
+        if "dirty_obs_mask" in sd:
+            sd["dirty_obs_mask"].copy_(torch.where(turn_adv | time_up, torch.ones_like(sd["dirty_obs_mask"]), sd["dirty_obs_mask"]))
 
         self._refresh_fow()
         self._refresh_obs()
         return (
-            float(sd["reward"][i].item()),
+            float(step_reward[i].item()),
             bool(int(sd["done"][i].item()) != 0),
             int(sd["winner"][i].item()),
         )
 
     def pathfind_batch(self, *args: Any, **kwargs: Any) -> Any:
-        """Forward to Agent A's native `civrl_gpu_ext.pathfind_batch` when compiled."""
+        """Forward to native `civrl_gpu_ext.pathfind_batch`."""
         if not hasattr(self.ext, "pathfind_batch"):
             raise NotImplementedError("Loaded civrl_gpu_ext does not expose `pathfind_batch`")
         return self.ext.pathfind_batch(self.state_dict, *args, **kwargs)
 
     def clone_state(self) -> Any:
+        if self._native_env is not None:
+            return self._native_env.clone_snapshot()
         import torch
 
         sd_copy = {
@@ -3066,6 +3187,9 @@ class NativeCppCivRLAdapter:
         return (sd_copy, od_copy)
 
     def restore_state(self, token: Any) -> None:
+        if self._native_env is not None:
+            self._native_env.restore_snapshot(token)
+            return
         import torch
 
         sd_copy, od_copy = token

@@ -1,2 +1,2 @@
-"""Co-evolution IMPALA/SPO/piKL learner, actor fleet, and pure-NumPy COEV1BIN codec."""
+"""PureCivFormer BC/RL learner, FCT1 stream reader, and rollout ops."""
 from __future__ import annotations

@@ -161,9 +161,21 @@ def parse_summary_csv_stats(summary_path: Path, seat: int = 0) -> Dict[str, Any]
         "summary_valid": False,
         "final_turn": 0,
         "t100_cities": 0,
+        "t100_workers": 0,
+        "t200_sci": 0,
+        "t150_alive": True,
+        "final_alive": False,
         "final_cities": 0,
         "final_pop": 0,
+        "final_sci": 0,
+        "final_techs": 0,
         "final_score": 0,
+        "bankrupt_turns": 0,
+        "first_bankrupt_turn": None,
+        "min_gpt": 0.0,
+        "unhappy_turns": 0,
+        "apollo_done": False,
+        "ss_parts_added": 0,
         "won": False,
         "seat0_rank": 6,
     }
@@ -171,6 +183,8 @@ def parse_summary_csv_stats(summary_path: Path, seat: int = 0) -> Dict[str, Any]
         return out
     try:
         rows_by_turn: Dict[int, List[Dict[str, str]]] = {}
+        min_gpt: Optional[float] = None
+        saw_t150 = False
         with open(summary_path, "r", encoding="utf-8", errors="replace") as fp:
             reader = csv.DictReader(fp)
             for row in reader:
@@ -179,18 +193,62 @@ def parse_summary_csv_stats(summary_path: Path, seat: int = 0) -> Dict[str, Any]
                 p = int(float(row.get("player", row.get("seat", -1)) or -1))
                 if p == seat:
                     c = int(float(row.get("cities", 0) or 0))
+                    w = int(float(row.get("workers", 0) or 0))
+                    sci = int(float(row.get("science", 0) or 0))
+                    techs = int(float(row.get("techs", 0) or 0))
                     pop = int(float(row.get("pop", row.get("population", 0)) or 0))
                     sc = int(float(row.get("score", 0) or 0))
+                    al_raw = row.get("alive", None)
+                    is_alive = (c > 0) and (al_raw in (None, "") or int(float(al_raw)) == 1)
+
+                    if is_alive:
+                        gpt_raw = row.get("gold_per_turn", row.get("gpt", row.get("net_gpt", "")))
+                        if gpt_raw not in (None, ""):
+                            gpt = float(gpt_raw)
+                            min_gpt = gpt if min_gpt is None else min(min_gpt, gpt)
+                            tr_raw = row.get("gold", row.get("treasury", ""))
+                            if tr_raw not in (None, ""):
+                                treas = float(tr_raw)
+                                is_bk = (treas <= 0.0 and gpt < 0.0) or (gpt <= -5.0 and treas < 50.0)
+                            else:
+                                is_bk = (gpt <= -5.0)
+                            if is_bk:
+                                out["bankrupt_turns"] += 1
+                                if out["first_bankrupt_turn"] is None:
+                                    out["first_bankrupt_turn"] = t
+                        hap_raw = row.get("happiness", "")
+                        if hap_raw not in (None, "") and float(hap_raw) < 0.0:
+                            out["unhappy_turns"] += 1
+
+                    if row.get("apollo_done") not in (None, ""):
+                        if str(row.get("apollo_done")).strip().lower() in ("1", "true", "yes"):
+                            out["apollo_done"] = True
+                    if row.get("ss_parts_added") not in (None, ""):
+                        out["ss_parts_added"] = max(out["ss_parts_added"], int(float(row["ss_parts_added"])))
+
                     if t <= 100:
                         out["t100_cities"] = c
+                        out["t100_workers"] = w
+                    if t <= 150:
+                        out["t150_alive"] = is_alive
+                        saw_t150 = True
+                    if t <= 200:
+                        out["t200_sci"] = sci
                     if t >= out["final_turn"]:
                         out["final_turn"] = t
+                        out["final_alive"] = is_alive
                         out["final_cities"] = c
                         out["final_pop"] = pop
+                        out["final_sci"] = sci
+                        out["final_techs"] = techs
                         out["final_score"] = sc
                         vflag = str(row.get("winner", row.get("won", ""))).strip().lower()
                         if vflag in ("1", "true", "yes"):
                             out["won"] = True
+        if min_gpt is not None:
+            out["min_gpt"] = round(min_gpt, 2)
+        if not saw_t150:
+            out["t150_alive"] = bool(out["final_alive"])
         if rows_by_turn:
             last_t = max(rows_by_turn.keys())
             last_rows = rows_by_turn[last_t]
@@ -249,6 +307,115 @@ def parse_summary_csv_stats(summary_path: Path, seat: int = 0) -> Dict[str, Any]
     except Exception:
         pass
     return out
+
+
+def extract_space_funnel_from_compact(compact: Mapping[str, Any], seat: int = 0) -> Dict[str, Any]:
+    """Zero-extra-sim-cost Space-closing funnel extractor from an already-decoded trajectory dict."""
+    out: Dict[str, Any] = {
+        "rocketry_turn": None,
+        "apollo_offered": 0,
+        "apollo_picked": 0,
+        "apollo_done": False,
+        "apollo_done_turn": None,
+        "ss_parts_offered": 0,
+        "ss_parts_picked": 0,
+        "ss_parts_added": 0,
+    }
+    try:
+        import numpy as np
+
+        sub_id = np.asarray(compact.get("sub_id", ()), dtype=np.int64)
+        if sub_id.size == 0:
+            return out
+        seats = np.asarray(compact.get("seats", np.zeros_like(sub_id)), dtype=np.int64)
+        seat_mask = (seats == int(seat))
+        if not bool(np.any(seat_mask)):
+            # 6-seat self-play may have kept 2 non-zero seats; inspect first kept seat if seat 0 wasn't kept
+            seat_mask = (seats == int(seats[0]))
+
+        turns = np.asarray(compact.get("turns", np.zeros_like(sub_id)), dtype=np.int64)
+        cand_verb = np.asarray(compact.get("cand_verb"))
+        cand_feat = np.asarray(compact.get("cand_feat"))
+        cand_mask = np.asarray(compact.get("cand_mask"), dtype=bool)
+        act_idx = np.asarray(compact.get("action_idx"), dtype=np.int64)
+
+        # SUB_CITY_PRODUCTION == 1: Rocketry (Apollo offered), Apollo picked, Apollo done (SS offered), SS picked
+        prod_idx = np.flatnonzero(seat_mask & (sub_id == 1))
+        if prod_idx.size > 0 and cand_feat.ndim == 3 and cand_feat.shape[2] > 12:
+            pv = cand_verb[prod_idx]
+            pf12 = cand_feat[prod_idx, :, 12]
+            pm = cand_mask[prod_idx]
+            pa = act_idx[prod_idx]
+            pt = turns[prod_idx]
+
+            ap_cand = pm & (pv == 6) & (pf12 > 0.75)
+            ap_rows = np.any(ap_cand, axis=1)
+            if bool(np.any(ap_rows)):
+                out["apollo_offered"] = int(np.sum(ap_rows))
+                out["rocketry_turn"] = int(np.min(pt[ap_rows]))
+                valid_pa = np.clip(pa, 0, pv.shape[1] - 1)
+                row_ar = np.arange(prod_idx.size)
+                out["apollo_picked"] = int(np.sum(ap_cand[row_ar, valid_pa]))
+
+            ss_cand = pm & (pv == 4) & (pf12 > 0.75)
+            ss_rows = np.any(ss_cand, axis=1)
+            if bool(np.any(ss_rows)):
+                out["apollo_done"] = True
+                out["apollo_done_turn"] = int(np.min(pt[ss_rows]))
+                out["ss_parts_offered"] = int(np.sum(ss_rows))
+                valid_pa = np.clip(pa, 0, pv.shape[1] - 1)
+                row_ar = np.arange(prod_idx.size)
+                out["ss_parts_picked"] = int(np.sum(ss_cand[row_ar, valid_pa]))
+
+        # SUB_GREAT_PERSON == 14: GP_SPACESHIP consumes an SS part into the spaceship (0..6)
+        gp_idx = np.flatnonzero(seat_mask & (sub_id == 14))
+        if gp_idx.size > 0 and cand_feat.ndim == 3 and cand_feat.shape[2] > 12:
+            pa = np.clip(act_idx[gp_idx], 0, cand_feat.shape[1] - 1)
+            chosen_f = cand_feat[gp_idx, pa, :]
+            added_mask = (chosen_f[:, 12] > 0.75) & (chosen_f[:, 0] >= 3.5) & (chosen_f[:, 2] >= 2.5)
+            n_added = int(np.sum(added_mask))
+            if n_added > 0:
+                out["ss_parts_added"] = min(6, n_added)
+                out["apollo_done"] = True
+    except Exception:
+        pass
+    return out
+
+
+def classify_episode_loss_cause(ep: Mapping[str, Any]) -> str:
+    """Deterministic loss-cause classification matching `scripts/fc_eval.py`."""
+    if bool(ep.get("off_win", False)):
+        return "win"
+    end_turn = int(ep.get("final_turn", 0) or 0)
+    final_cities = int(ep.get("final_cities", 0) or 0)
+    final_alive = bool(ep.get("final_alive", final_cities > 0))
+    t150_alive = bool(ep.get("t150_alive", end_turn > 150 or final_alive))
+    if (not final_alive or final_cities <= 0) and (end_turn <= 150 or not t150_alive):
+        return "early_cap_fall"
+    if (not final_alive) or final_cities <= 0:
+        return "military_collapse"
+    bk_turns = int(ep.get("bankrupt_turns", 0) or 0)
+    min_gpt = float(ep.get("min_gpt", 0.0) or 0.0)
+    if bk_turns >= 25 or (min_gpt <= -20.0 and bk_turns >= 15):
+        return "economy_bankruptcy"
+    if (not bool(ep.get("ss_launched", False))) and (
+        ep.get("rocketry_turn") is not None
+        or bool(ep.get("apollo_done", False))
+        or int(ep.get("ss_parts_offered", 0) or 0) > 0
+        or int(ep.get("final_techs", 0) or 0) >= 65
+    ):
+        return "space_stall"
+    t200_sci = int(ep.get("t200_sci", 0) or 0)
+    final_techs = int(ep.get("final_techs", 0) or 0)
+    rk = int(ep.get("seat0_rank", 6) or 6)
+    if (t200_sci > 0 and t200_sci < 120) or (final_techs > 0 and final_techs < 50) or (
+        t200_sci == 0 and final_techs == 0 and rk >= 4
+    ):
+        return "tech_lag"
+    vtype = str(ep.get("victory_type", "CUTOFF")).upper()
+    if bool(ep.get("official_end", False)) and vtype not in ("TIME", "CUTOFF", "HARNESS_CUTOFF"):
+        return "rival_victory"
+    return "time_loss"
 
 
 # ============================================================================
@@ -1196,6 +1363,20 @@ def run_production_learner(args: argparse.Namespace) -> int:
                     if isinstance(raw_audit, dict)
                     else {}
                 )
+                sf = extract_space_funnel_from_compact(compact, seat=0)
+                ss_launched = bool((_off_win > 0.5) and (vt_label == "SPACE"))
+                apollo_done = bool(
+                    sf["apollo_done"]
+                    or st.get("apollo_done", False)
+                    or compact_audit.get("apollo_done", False)
+                    or ss_launched
+                )
+                ss_parts_added = max(
+                    int(sf["ss_parts_added"]),
+                    int(st.get("ss_parts_added", 0) or 0),
+                    int(compact_audit.get("ss_parts_added", 0) or 0),
+                    6 if ss_launched else 0,
+                )
                 ep_row = {
                     "ts": round(time.time(), 2),
                     "match_id": meta.get("match_id", ""),
@@ -1215,13 +1396,39 @@ def run_production_learner(args: argparse.Namespace) -> int:
                     "non_time_win": bool(_nt_win > 0.5),
                     "seat0_rank": int(st.get("seat0_rank", 6)),
                     "final_turn": int(st.get("final_turn", 0)),
+                    "t150_alive": bool(st.get("t150_alive", True)),
+                    "final_alive": bool(st.get("final_alive", int(st.get("final_cities", 0)) > 0)),
                     "t100_cities": int(st.get("t100_cities", 0)),
+                    "t100_workers": int(st.get("t100_workers", 0)),
+                    "t200_sci": int(st.get("t200_sci", 0)),
                     "final_cities": int(st.get("final_cities", 0)),
                     "final_pop": int(st.get("final_pop", 0)),
+                    "final_sci": int(st.get("final_sci", 0)),
+                    "final_techs": int(st.get("final_techs", 0)),
                     "final_score": int(st.get("final_score", 0)),
+                    "bankrupt_turns": int(st.get("bankrupt_turns", 0)),
+                    "first_bankrupt_turn": st.get("first_bankrupt_turn"),
+                    "min_gpt": float(st.get("min_gpt", 0.0)),
+                    "unhappy_turns": int(st.get("unhappy_turns", 0)),
+                    "rocketry_turn": sf["rocketry_turn"],
+                    "apollo_offered": int(sf["apollo_offered"]),
+                    "apollo_picked": int(sf["apollo_picked"]),
+                    "apollo_done": apollo_done,
+                    "apollo_done_turn": sf["apollo_done_turn"],
+                    "ss_parts_offered": max(
+                        int(sf["ss_parts_offered"]),
+                        int(compact_audit.get("ss_parts_offered", 0) or 0),
+                    ),
+                    "ss_parts_picked": max(
+                        int(sf["ss_parts_picked"]),
+                        int(compact_audit.get("ss_parts_picked", 0) or 0),
+                    ),
+                    "ss_parts_added": ss_parts_added,
+                    "ss_launched": ss_launched,
                     "n_kept_steps": int(compact["domain_id"].shape[0]),
                     "audit": compact_audit,
                 }
+                ep_row["loss_cause"] = classify_episode_loss_cause(ep_row)
                 with telemetry_io_lock:
                     with open(ep_telemetry_path, "a", encoding="utf-8") as ef:
                         ef.write(json.dumps(ep_row, separators=(",", ":")) + "\n")

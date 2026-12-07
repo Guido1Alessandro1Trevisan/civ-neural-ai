@@ -2,12 +2,14 @@
 """Agent-Only W&B-Grade RL Telemetry Inspector (<150ms stdlib CLI).
 
 Reads `<work_dir>/telemetry/{metrics_update.jsonl, metrics_episodes.jsonl, metrics_fleet.jsonl}`
-and prints a concise diagnostic summary + evaluates all 5 automated health alerts:
+and prints a concise diagnostic summary (including Space-closing funnel, Bankruptcy & Economy
+health, and deterministic `loss_cause` breakdown) + evaluates all 6 automated health alerts:
   1. Domain collapse/drift (H/logK < 0.10, KL > 0.025, clip_frac > 0.30, ESS < 0.50 for 2 updates)
   2. Dead/invalid gradient (NaN/Inf immediately; any trainable module grad_none==n_params or 0.0 for 2 updates)
   3. Critic failure (ev_win < -0.05 on any non-degenerate turn x outcome bucket for 3 updates)
-  4. Broken mechanic (cp_leak > 0 or unhandled > 0 in episode audit)
+  4. Broken mechanic (cp_leak > 0 or unhandled > 0 in episode audit, checking both top-level & totals)
   5. Fleet waste (lag_p95 > max_policy_lag, >10% evicted games, or >=5 actor updates without publish)
+  6. Bankruptcy spiral (`BANKRUPT_SPIRAL`: mean bankrupt_turns > 25T across recent episodes)
 """
 from __future__ import annotations
 
@@ -15,9 +17,8 @@ import argparse
 import collections
 import json
 import math
-import sys
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 
 def _read_tail_jsonl(path: Path, max_rows: int = 200) -> List[Dict[str, Any]]:
@@ -36,11 +37,161 @@ def _read_tail_jsonl(path: Path, max_rows: int = 200) -> List[Dict[str, Any]]:
     return out
 
 
+def _extract_audit_leaks(ep: Mapping[str, Any]) -> tuple[int, int]:
+    """Extract `(cp_leak, unhandled)` from either top-level or nested `audit.totals`."""
+    aud = ep.get("audit") or {}
+    if not isinstance(aud, Mapping):
+        return (0, 0)
+    totals = aud.get("totals") if isinstance(aud.get("totals"), Mapping) else {}
+    leaks = int(
+        totals.get(
+            "orders_cp_leak",
+            aud.get("orders_cp_leak", aud.get("cp_leak", aud.get("cp_leaks", 0))),
+        )
+        or 0
+    )
+    unh = int(
+        totals.get(
+            "unhandled_events",
+            aud.get("unhandled_events", aud.get("unhandled", 0)),
+        )
+        or 0
+    )
+    return (leaks, unh)
+
+
+def infer_episode_loss_cause(ep: Mapping[str, Any]) -> str:
+    """Return precomputed `loss_cause` or deterministically classify legacy episode rows."""
+    existing = ep.get("loss_cause")
+    if isinstance(existing, str) and existing.strip():
+        return existing.strip()
+    if bool(ep.get("off_win", False)):
+        return "win"
+    end_turn = int(ep.get("final_turn", 0) or 0)
+    final_cities = int(ep.get("final_cities", 0) or 0)
+    final_alive = bool(ep.get("final_alive", final_cities > 0))
+    t150_alive = bool(ep.get("t150_alive", end_turn > 150 or final_alive))
+    if (not final_alive or final_cities <= 0) and (end_turn <= 150 or not t150_alive):
+        return "early_cap_fall"
+    if (not final_alive) or final_cities <= 0:
+        return "military_collapse"
+    bk = int(ep.get("bankrupt_turns", 0) or 0)
+    min_gpt = float(ep.get("min_gpt", 0.0) or 0.0)
+    if bk >= 25 or (min_gpt <= -20.0 and bk >= 15):
+        return "economy_bankruptcy"
+    if (not bool(ep.get("ss_launched", False))) and (
+        ep.get("rocketry_turn") is not None
+        or bool(ep.get("apollo_done", False))
+        or int(ep.get("ss_parts_offered", 0) or 0) > 0
+        or int(ep.get("final_techs", 0) or 0) >= 65
+    ):
+        return "space_stall"
+    t200_sci = int(ep.get("t200_sci", 0) or 0)
+    final_techs = int(ep.get("final_techs", 0) or 0)
+    rk = int(ep.get("seat0_rank", 6) or 6)
+    if (t200_sci > 0 and t200_sci < 120) or (final_techs > 0 and final_techs < 50) or (
+        t200_sci == 0 and final_techs == 0 and rk >= 4
+    ):
+        return "tech_lag"
+    vtype = str(ep.get("victory_type", "CUTOFF")).upper()
+    if bool(ep.get("official_end", False)) and vtype not in ("TIME", "CUTOFF", "HARNESS_CUTOFF"):
+        return "rival_victory"
+    return "time_loss"
+
+
+def summarize_space_funnel(episodes: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    n = len(episodes)
+    if n == 0:
+        return {
+            "n": 0,
+            "rocketry_n": 0,
+            "apollo_offered": 0,
+            "apollo_picked": 0,
+            "apollo_done_n": 0,
+            "ss_offered": 0,
+            "ss_picked": 0,
+            "ss_pick_rate_pct": 0.0,
+            "ss_added_mean": 0.0,
+            "ss_added_max": 0,
+            "ss_launched_n": 0,
+        }
+    rock_n = sum(1 for e in episodes if e.get("rocketry_turn") is not None)
+    ap_off = sum(int(e.get("apollo_offered", 0) or 0) for e in episodes)
+    ap_pk = sum(int(e.get("apollo_picked", 0) or 0) for e in episodes)
+    ap_done = sum(1 for e in episodes if bool(e.get("apollo_done", False)) or e.get("apollo_done_turn") is not None)
+    ss_off = sum(int(e.get("ss_parts_offered", 0) or 0) for e in episodes)
+    ss_pk = sum(int(e.get("ss_parts_picked", 0) or 0) for e in episodes)
+    ss_adds = [int(e.get("ss_parts_added", 0) or 0) for e in episodes]
+    ss_launch = sum(
+        1 for e in episodes if bool(e.get("ss_launched", False)) or (bool(e.get("off_win", False)) and str(e.get("victory_type", "")).upper() == "SPACE")
+    )
+    return {
+        "n": n,
+        "rocketry_n": rock_n,
+        "apollo_offered": ap_off,
+        "apollo_picked": ap_pk,
+        "apollo_done_n": ap_done,
+        "ss_offered": ss_off,
+        "ss_picked": ss_pk,
+        "ss_pick_rate_pct": round(100.0 * ss_pk / max(1, ss_off), 1) if ss_off > 0 else 0.0,
+        "ss_added_mean": round(sum(ss_adds) / float(n), 2),
+        "ss_added_max": max(ss_adds) if ss_adds else 0,
+        "ss_launched_n": ss_launch,
+    }
+
+
+def summarize_economy_health(
+    episodes: Sequence[Mapping[str, Any]],
+    spiral_threshold_turns: float = 25.0,
+) -> Dict[str, Any]:
+    with_bk = [e for e in episodes if "bankrupt_turns" in e]
+    n_bk = len(with_bk)
+    if n_bk == 0:
+        return {
+            "n_tracked": 0,
+            "bankrupt_rate_pct": 0.0,
+            "spiral_rate_pct": 0.0,
+            "mean_bankrupt_turns": 0.0,
+            "mean_min_gpt": 0.0,
+            "mean_unhappy_turns": 0.0,
+            "mean_t100_workers": 0.0,
+            "mean_t200_sci": 0.0,
+            "spiral_alert": False,
+        }
+    bk_vals = [float(e.get("bankrupt_turns", 0) or 0) for e in with_bk]
+    any_bk = sum(1 for v in bk_vals if v > 0)
+    gt_thresh = sum(1 for v in bk_vals if v > spiral_threshold_turns)
+    mean_bk = sum(bk_vals) / float(n_bk)
+    mean_gpt = sum(float(e.get("min_gpt", 0.0) or 0.0) for e in with_bk) / float(n_bk)
+    mean_unh = sum(float(e.get("unhappy_turns", 0) or 0) for e in with_bk) / float(n_bk)
+    mean_w100 = sum(float(e.get("t100_workers", 0) or 0) for e in with_bk) / float(n_bk)
+    mean_s200 = sum(float(e.get("t200_sci", 0) or 0) for e in with_bk) / float(n_bk)
+    return {
+        "n_tracked": n_bk,
+        "bankrupt_rate_pct": round(100.0 * any_bk / float(n_bk), 1),
+        "spiral_rate_pct": round(100.0 * gt_thresh / float(n_bk), 1),
+        "mean_bankrupt_turns": round(mean_bk, 2),
+        "mean_min_gpt": round(mean_gpt, 2),
+        "mean_unhappy_turns": round(mean_unh, 2),
+        "mean_t100_workers": round(mean_w100, 2),
+        "mean_t200_sci": round(mean_s200, 1),
+        "spiral_alert": bool(mean_bk > spiral_threshold_turns),
+    }
+
+
+def summarize_loss_causes(episodes: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    n = len(episodes)
+    counts = collections.Counter(infer_episode_loss_cause(e) for e in episodes)
+    pct = {k: round(100.0 * v / max(1, n), 1) for k, v in counts.items()}
+    return {"n": n, "counts": dict(counts), "pct": pct}
+
+
 def evaluate_alerts(
     updates: List[Dict[str, Any]],
     episodes: List[Dict[str, Any]],
     fleet: List[Dict[str, Any]],
     max_policy_lag: int = 12,
+    bankrupt_spiral_turns: float = 25.0,
 ) -> List[str]:
     alerts: List[str] = []
 
@@ -89,14 +240,13 @@ def evaluate_alerts(
             if all(v is not None and math.isfinite(v) and v < -0.05 for v in vals):
                 alerts.append(f"CRITIC_BUCKET_NEG_EV:{bk} vals={vals}")
 
-    # 4. Broken mechanic / cp_leak in recent episodes
+    # 4. Broken mechanic / cp_leak in recent episodes (both top-level & nested audit.totals)
     leaks_total = 0
     unh_total = 0
     for ep in episodes[-100:]:
-        aud = ep.get("audit") or {}
-        if isinstance(aud, dict):
-            leaks_total += int(aud.get("cp_leak", aud.get("cp_leaks", 0)) or 0)
-            unh_total += int(aud.get("unhandled", 0) or 0)
+        lk, uh = _extract_audit_leaks(ep)
+        leaks_total += lk
+        unh_total += uh
     if leaks_total > 0:
         alerts.append(f"CP_LEAK_DETECTED:recent100={leaks_total}")
     if unh_total > 0:
@@ -114,23 +264,46 @@ def evaluate_alerts(
         if int(lf.get("updates_since_publish", 0)) >= 5:
             alerts.append(f"FLEET_PUBLISH_STALLED:updates_since_publish={lf['updates_since_publish']}")
 
+    # 6. Bankruptcy spiral (>25T mean bankrupt turns across recent episodes)
+    econ = summarize_economy_health(episodes[-100:], spiral_threshold_turns=bankrupt_spiral_turns)
+    if econ["n_tracked"] >= 5 and econ["spiral_alert"]:
+        alerts.append(
+            f"BANKRUPT_SPIRAL:mean={econ['mean_bankrupt_turns']:.1f}T>{bankrupt_spiral_turns:.0f}T "
+            f"(rate={econ['bankrupt_rate_pct']:.1f}%, >25T={econ['spiral_rate_pct']:.1f}%, "
+            f"min_gpt={econ['mean_min_gpt']:.1f})"
+        )
+
     return alerts
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="Inspect FC RL JSONL telemetry (<150ms)")
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="Inspect FC RL JSONL telemetry (Space-funnel, Bankruptcy spiral, Loss-causes, <150ms)"
+    )
     ap.add_argument("work_dir", help="RL run work_dir (contains telemetry/*.jsonl)")
     ap.add_argument("--alerts-only", action="store_true")
     ap.add_argument("--strict", action="store_true", help="Exit non-zero if any alert fires")
     ap.add_argument("--max-policy-lag", type=int, default=12)
-    args = ap.parse_args()
+    ap.add_argument("--bankrupt-spiral-turns", type=float, default=25.0)
+    return ap
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
 
     tdir = Path(args.work_dir) / "telemetry"
     updates = _read_tail_jsonl(tdir / "metrics_update.jsonl", 50)
     episodes = _read_tail_jsonl(tdir / "metrics_episodes.jsonl", 300)
     fleet = _read_tail_jsonl(tdir / "metrics_fleet.jsonl", 20)
 
-    alerts = evaluate_alerts(updates, episodes, fleet, max_policy_lag=args.max_policy_lag)
+    alerts = evaluate_alerts(
+        updates,
+        episodes,
+        fleet,
+        max_policy_lag=args.max_policy_lag,
+        bankrupt_spiral_turns=args.bankrupt_spiral_turns,
+    )
     if args.alerts_only:
         for a in alerts:
             print(f"ALERT {a}")
@@ -176,16 +349,49 @@ def main() -> int:
                         f"kl={ds['kl']:.4f} clip={ds['clip_frac']:.2f} ess={ds['ess_frac']:.2f} T={ds['temp_scale']:.2f}"
                     )
     if episodes:
-        vts = collections.Counter(e.get("victory_type", "?") for e in episodes[-200:])
+        recent = episodes[-200:]
+        vts = collections.Counter(e.get("victory_type", "?") for e in recent)
         by_rung: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
-        for e in episodes[-200:]:
+        for e in recent:
             by_rung[str(e.get("rung", "?"))].append(e)
-        print(f"EPISODES (last {min(200, len(episodes))}): victory_types={dict(vts)}")
+        print(f"EPISODES (last {len(recent)}): victory_types={dict(vts)}")
         for rn, ers in sorted(by_rung.items()):
             off = [e for e in ers if e.get("official_end")]
             owr = 100.0 * sum(1 for e in off if e.get("off_win")) / max(1, len(off))
             c100 = sum(e.get("t100_cities", 0) for e in ers) / max(1, len(ers))
-            print(f"  {rn:16s} n={len(ers):3d} off_n={len(off):3d} off_wr={owr:5.1f}% t100_c={c100:.2f}")
+            w100 = sum(e.get("t100_workers", 0) for e in ers) / max(1, len(ers))
+            s200 = sum(e.get("t200_sci", 0) for e in ers) / max(1, len(ers))
+            bk_m = sum(e.get("bankrupt_turns", 0) for e in ers) / max(1, len(ers))
+            print(
+                f"  {rn:16s} n={len(ers):3d} off_n={len(off):3d} off_wr={owr:5.1f}% "
+                f"t100_c={c100:.2f} t100_w={w100:.2f} t200_sci={s200:5.1f} bk_T={bk_m:4.1f}"
+            )
+
+        sf = summarize_space_funnel(recent)
+        print(
+            f"SPACE_FUNNEL (n={sf['n']}): rocketry={sf['rocketry_n']} apollo_done={sf['apollo_done_n']} "
+            f"(ap_pick={sf['apollo_picked']}/{sf['apollo_offered']}) "
+            f"ss_pick={sf['ss_picked']}/{sf['ss_offered']} ({sf['ss_pick_rate_pct']:.1f}%) "
+            f"ss_added={sf['ss_added_mean']:.2f}/g (max={sf['ss_added_max']}) launched={sf['ss_launched_n']}"
+        )
+
+        econ = summarize_economy_health(recent, spiral_threshold_turns=args.bankrupt_spiral_turns)
+        if econ["n_tracked"] > 0:
+            spiral_badge = " [!! BANKRUPT_SPIRAL >25T !!]" if econ["spiral_alert"] else ""
+            print(
+                f"ECONOMY/BANKRUPTCY (n={econ['n_tracked']}): bk_rate={econ['bankrupt_rate_pct']:.1f}% "
+                f"mean_bk={econ['mean_bankrupt_turns']:.1f}T (>25T={econ['spiral_rate_pct']:.1f}%) "
+                f"min_gpt={econ['mean_min_gpt']:.1f} unhappy={econ['mean_unhappy_turns']:.1f}T "
+                f"t100_w={econ['mean_t100_workers']:.2f} t200_sci={econ['mean_t200_sci']:.1f}{spiral_badge}"
+            )
+
+        lc = summarize_loss_causes(recent)
+        lc_str = ", ".join(
+            f"{k}={v}({lc['pct'][k]:.0f}%)"
+            for k, v in sorted(lc["counts"].items(), key=lambda kv: (-kv[1], kv[0]))
+        )
+        print(f"LOSS_CAUSES (n={lc['n']}): {lc_str}")
+
     if fleet:
         f = fleet[-1]
         print(

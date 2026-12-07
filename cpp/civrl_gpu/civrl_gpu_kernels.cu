@@ -66,12 +66,213 @@ __global__ void k_async_reset_done_envs(
 }
 
 // ============================================================================
-// Kernel 2: Coherent Per-Env FoW Visibility Bitmasks + Strict-FoW Threat Map
+// Kernel 2: Block-Per-Env Coalesced FoW Visibility + Per-Player Parallel Threats
+//           (128 threads/env: 100% coalesced zeroing + zero-atomic per-player pass!)
 // ============================================================================
 __global__ void k_update_fow_and_threats(CivRLBatchView v) {
-    int32_t b = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    int32_t b = static_cast<int32_t>(blockIdx.x);
+    int32_t tid = static_cast<int32_t>(threadIdx.x);
     if (b >= v.B) return;
-    bnw_update_fow_and_threats_env(v, b);
+    if (v.dirty_fow_mask != nullptr && v.dirty_fow_mask[b] == 0) return;
+
+    const bool wrap = (v.wrap_x != 0);
+
+    // Phase 1: 100% coalesced parallel zeroing of fow_visible & plot_threat across 128 threads
+    const int32_t total_fow = v.num_players * v.fow_words;
+    uint64_t* vis_base = v.fow_visible + static_cast<int64_t>(b) * total_fow;
+    for (int32_t i = tid; i < total_fow; i += DEFAULT_BLOCK_SIZE) {
+        vis_base[i] = 0ULL;
+    }
+    if (v.plot_threat != nullptr) {
+        const int32_t total_tc = v.num_players * v.num_plots;
+        int16_t* threat_base = v.plot_threat + static_cast<int64_t>(b) * total_tc;
+        for (int32_t i = tid; i < total_tc; i += DEFAULT_BLOCK_SIZE) {
+            threat_base[i] = 0;
+        }
+    }
+    __syncthreads();
+
+    // Phase 2: Per-player parallel visibility footprints (thread p exclusively owns player p's FoW!)
+    if (tid < v.num_players) {
+        const int32_t p = tid;
+        for (int32_t u = 0; u < v.max_units; ++u) {
+            int32_t uo = v.unit_off(b, u);
+            if (!v.u_alive[uo] || v.u_owner[uo] != p) continue;
+            int32_t ux = v.u_x[uo];
+            int32_t uy = v.u_y[uo];
+            int32_t ut = uy * v.map_w + ux;
+            if (ut < 0 || ut >= v.num_plots) continue;
+            bool on_hill = (v.plot_elevation[v.plot_off(b, ut)] == ELEV_HILL);
+            int32_t rad = on_hill ? 3 : 2;
+
+            int32_t uq = ux - ((uy - (uy & 1)) >> 1);
+            int32_t y_lo = i_max(0, uy - rad);
+            int32_t y_hi = i_min(v.map_h - 1, uy + rad);
+            for (int32_t ty = y_lo; ty <= y_hi; ++ty) {
+                int32_t dr = ty - uy;
+                int32_t ty_shift = (ty - (ty & 1)) >> 1;
+                int32_t dq_lo = i_max(-rad, -rad - dr);
+                int32_t dq_hi = i_min(rad, rad - dr);
+                for (int32_t dq = dq_lo; dq <= dq_hi; ++dq) {
+                    int32_t tx = uq + dq + ty_shift;
+                    if (wrap) {
+                        if (tx < 0) { tx %= v.map_w; if (tx < 0) tx += v.map_w; }
+                        else if (tx >= v.map_w) { tx %= v.map_w; }
+                    } else if (tx < 0 || tx >= v.map_w) {
+                        continue;
+                    }
+                    if (!on_hill) {
+                        int32_t ds = dq + dr;
+                        int32_t d = i_max(i_max(i_abs(dq), i_abs(dr)), i_abs(ds));
+                        if (d == 2 && (dq == 0 || dr == 0 || ds == 0)) {
+                            int32_t my = uy + (dr / 2);
+                            int32_t mx = (uq + (dq / 2)) + ((my - (my & 1)) >> 1);
+                            if (wrap) {
+                                if (mx < 0) { mx %= v.map_w; if (mx < 0) mx += v.map_w; }
+                                else if (mx >= v.map_w) { mx %= v.map_w; }
+                            }
+                            if (mx >= 0 && mx < v.map_w && my >= 0 && my < v.map_h) {
+                                if (bnw_tile_blocks_los(v, b, my * v.map_w + mx)) continue;
+                            }
+                        }
+                    }
+                    v.set_visible(b, p, ty * v.map_w + tx);
+                }
+            }
+        }
+        for (int32_t c = 0; c < v.max_cities; ++c) {
+            int32_t co = v.city_off(b, c);
+            if (!v.c_alive[co] || v.c_owner[co] != p) continue;
+            int32_t cx = v.c_x[co];
+            int32_t cy = v.c_y[co];
+            int32_t cq = cx - ((cy - (cy & 1)) >> 1);
+            int32_t y_lo = i_max(0, cy - 2);
+            int32_t y_hi = i_min(v.map_h - 1, cy + 2);
+            for (int32_t ty = y_lo; ty <= y_hi; ++ty) {
+                int32_t dr = ty - cy;
+                int32_t ty_shift = (ty - (ty & 1)) >> 1;
+                int32_t dq_lo = i_max(-2, -2 - dr);
+                int32_t dq_hi = i_min(2, 2 - dr);
+                for (int32_t dq = dq_lo; dq <= dq_hi; ++dq) {
+                    int32_t tx = cq + dq + ty_shift;
+                    if (wrap) {
+                        if (tx < 0) { tx %= v.map_w; if (tx < 0) tx += v.map_w; }
+                        else if (tx >= v.map_w) { tx %= v.map_w; }
+                    } else if (tx < 0 || tx >= v.map_w) {
+                        continue;
+                    }
+                    v.set_visible(b, p, ty * v.map_w + tx);
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // Phase 3: Per-player parallel strict-FoW threat map (thread p exclusively owns player p's threats!)
+    if (v.plot_threat != nullptr && tid < v.num_players) {
+        const int32_t p = tid;
+        for (int32_t u = 0; u < v.max_units; ++u) {
+            int32_t uo = v.unit_off(b, u);
+            if (!v.u_alive[uo]) continue;
+            int16_t str = i_max(v.u_combat_str[uo], v.u_ranged_str[uo]);
+            if (str <= 0) continue;
+            int32_t eo = v.u_owner[uo];
+            if (!v.is_at_war(b, p, eo)) continue;
+            int32_t ex = v.u_x[uo];
+            int32_t ey = v.u_y[uo];
+            int32_t et = ey * v.map_w + ex;
+            if (!v.is_visible(b, p, et)) continue;  // STRICT FoW!
+
+            int32_t reach = (v.u_ranged_str[uo] > 0 && v.u_range[uo] > 0)
+                          ? static_cast<int32_t>(v.u_range[uo]) : 1;
+            int32_t eq = ex - ((ey - (ey & 1)) >> 1);
+            int32_t y_lo = i_max(0, ey - reach);
+            int32_t y_hi = i_min(v.map_h - 1, ey + reach);
+            if (!wrap || v.map_w > 2 * reach) {
+                for (int32_t ty = y_lo; ty <= y_hi; ++ty) {
+                    int32_t dr = ty - ey;
+                    int32_t ty_shift = (ty - (ty & 1)) >> 1;
+                    int32_t dq_lo = i_max(-reach, -reach - dr);
+                    int32_t dq_hi = i_min(reach, reach - dr);
+                    for (int32_t dq = dq_lo; dq <= dq_hi; ++dq) {
+                        int32_t tx = eq + dq + ty_shift;
+                        if (wrap) {
+                            if (tx < 0) { tx %= v.map_w; if (tx < 0) tx += v.map_w; }
+                            else if (tx >= v.map_w) { tx %= v.map_w; }
+                        } else if (tx < 0 || tx >= v.map_w) {
+                            continue;
+                        }
+                        int32_t toff = v.threat_off(b, p, ty * v.map_w + tx);
+                        int32_t acc = static_cast<int32_t>(v.plot_threat[toff]) + str;
+                        v.plot_threat[toff] = static_cast<int16_t>(i_min(acc, 30000));
+                    }
+                }
+            } else {
+                for (int32_t ty = y_lo; ty <= y_hi; ++ty) {
+                    for (int32_t tx = 0; tx < v.map_w; ++tx) {
+                        if (bnw_hex_distance(ex, ey, tx, ty, v.map_w, wrap) <= reach) {
+                            int32_t toff = v.threat_off(b, p, ty * v.map_w + tx);
+                            int32_t acc = static_cast<int32_t>(v.plot_threat[toff]) + str;
+                            v.plot_threat[toff] = static_cast<int16_t>(i_min(acc, 30000));
+                        }
+                    }
+                }
+            }
+        }
+        for (int32_t c = 0; c < v.max_cities; ++c) {
+            int32_t co = v.city_off(b, c);
+            if (!v.c_alive[co]) continue;
+            int32_t eo = v.c_owner[co];
+            if (!v.is_at_war(b, p, eo)) continue;
+            int32_t cx = v.c_x[co];
+            int32_t cy = v.c_y[co];
+            int32_t ct = cy * v.map_w + cx;
+            if (!v.is_visible(b, p, ct)) continue;  // STRICT FoW!
+
+            int16_t cstr = static_cast<int16_t>(i_max(1, (v.c_strength[co] * 3) / 400));
+            int32_t cq = cx - ((cy - (cy & 1)) >> 1);
+            int32_t y_lo = i_max(0, cy - 2);
+            int32_t y_hi = i_min(v.map_h - 1, cy + 2);
+            if (!wrap || v.map_w > 4) {
+                for (int32_t ty = y_lo; ty <= y_hi; ++ty) {
+                    int32_t dr = ty - cy;
+                    int32_t ty_shift = (ty - (ty & 1)) >> 1;
+                    int32_t dq_lo = i_max(-2, -2 - dr);
+                    int32_t dq_hi = i_min(2, 2 - dr);
+                    for (int32_t dq = dq_lo; dq <= dq_hi; ++dq) {
+                        int32_t tx = cq + dq + ty_shift;
+                        if (wrap) {
+                            if (tx < 0) { tx %= v.map_w; if (tx < 0) tx += v.map_w; }
+                            else if (tx >= v.map_w) { tx %= v.map_w; }
+                        } else if (tx < 0 || tx >= v.map_w) {
+                            continue;
+                        }
+                        int32_t toff = v.threat_off(b, p, ty * v.map_w + tx);
+                        int32_t acc = static_cast<int32_t>(v.plot_threat[toff]) + cstr;
+                        v.plot_threat[toff] = static_cast<int16_t>(i_min(acc, 30000));
+                    }
+                }
+            } else {
+                for (int32_t ty = y_lo; ty <= y_hi; ++ty) {
+                    for (int32_t tx = 0; tx < v.map_w; ++tx) {
+                        if (bnw_hex_distance(cx, cy, tx, ty, v.map_w, wrap) <= 2) {
+                            int32_t toff = v.threat_off(b, p, ty * v.map_w + tx);
+                            int32_t acc = static_cast<int32_t>(v.plot_threat[toff]) + cstr;
+                            v.plot_threat[toff] = static_cast<int16_t>(i_min(acc, 30000));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        if (v.dirty_fow_mask != nullptr) {
+            v.dirty_fow_mask[b] = 0;
+        }
+        v.mark_dirty_obs(b);
+    }
 }
 
 // ============================================================================
@@ -371,7 +572,7 @@ void civrl_cuda_update_fow_and_threats(
 #ifdef __CUDACC__
     if (v.B <= 0) return;
     cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
-    civrl::k_update_fow_and_threats<<<civrl::grid_for_envs(v.B), civrl::DEFAULT_BLOCK_SIZE, 0, stream>>>(v);
+    civrl::k_update_fow_and_threats<<<v.B, civrl::DEFAULT_BLOCK_SIZE, 0, stream>>>(v);
 #else
     (void)v; (void)cuda_stream;
 #endif
@@ -479,7 +680,7 @@ void civrl_cuda_wavefront_full_step(
     if (run_city_economy) {
         civrl::k_step_city_economy<<<grid, civrl::DEFAULT_BLOCK_SIZE, 0, stream>>>(v, nullptr, 1);
     }
-    civrl::k_update_fow_and_threats<<<grid, civrl::DEFAULT_BLOCK_SIZE, 0, stream>>>(v);
+    civrl::k_update_fow_and_threats<<<v.B, civrl::DEFAULT_BLOCK_SIZE, 0, stream>>>(v);
     if (auto_reset_done) {
         civrl::k_async_reset_done_envs<<<grid, civrl::DEFAULT_BLOCK_SIZE, 0, stream>>>(
             v, scenario_id, reset_salt

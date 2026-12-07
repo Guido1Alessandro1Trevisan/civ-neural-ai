@@ -1,0 +1,1799 @@
+#!/usr/bin/env python3
+"""Unified Canonical Full-Control Evaluator, Failure-Mode Clusterer & Promotion Gate.
+
+Replaces legacy overlapping scripts (`eval_fc_checkpoint.py`, `eval_genuine_endings.py`,
+`fc_eval_360t_rigor.py`, `run_p5_arm_eval.py`, `fc_fishtest_gate.py`) with a single
+zero-drift evaluation engine supporting three modes:
+
+  1. `sealed`:
+     360-turn genuine-ending evaluation across configurable difficulties
+     (`prince`, `king`, `emperor`, `immortal`, `deity`, optional `vs_m13`), maps
+     (Pangaea/Continents/Archipelago), and mirrored seats. Enforces `cp_leak == 0`
+     and pins binary/DB/Lua SHA256 hashes in every game row and manifest.
+
+  2. `fishtest`:
+     Paired Champion-vs-Challenger head-to-head (`CIV5_FC_OPP_WEIGHTS` swapped Seat-0
+     mirrors on identical seeds) plus optional CP grounding anchors, using exact
+     `stats_ci.paired_delta_bootstrap_ci`, `stats_ci.exact_mcnemar_pvalue`, Wilson CI,
+     and Elo delta.
+
+  3. `gpu_transfer`:
+     Accepts a `.pt` or `.cvfc` checkpoint (including checkpoints trained in
+     `NativeCivRLGPUEnv`), exports `.cvfc v1` automatically if needed, evaluates in
+     real `civ5-headless`, and logs the GPU-vs-Real-BNW transfer gap.
+
+Outputs:
+  - `<out_dir>/eval_games.jsonl`: Per-game structured telemetry rows with T50/T100/T150/
+    T200/terminal snapshots, bankruptcy/happiness metrics, Space-closing funnel, and
+    deterministic `loss_cause`.
+  - `<out_dir>/eval_summary.json`: Run manifest (pinned SHA256 hashes), per-difficulty
+    metrics + 95% Wilson & clustered CIs, failure-mode histograms + top failing seeds,
+    and automatic Council Promotion Gate verdict (`PROMOTE` / `NO-PROMOTE` +
+    `DEITY_CERTIFIED` tag).
+  - Optional append to `experiments/results.jsonl` when `--record-result` is passed.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import concurrent.futures
+import csv
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import statistics
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_ROOT = REPO_ROOT / "src"
+if str(SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(SRC_ROOT))
+
+from civ_ai.civ5.eval import stats_ci  # noqa: E402
+from civ_ai.civ5.eval.stats_ci import (  # noqa: E402
+    clustered_bootstrap_ci,
+    exact_mcnemar_pvalue,
+    format_metric_ci,
+    paired_delta_bootstrap_ci,
+    summarize_suite_rows,
+)
+
+MAPS_DEFAULT: Tuple[str, ...] = ("Pangaea.lua", "Continents.lua", "Archipelago.lua")
+
+DIFFICULTY_SPECS: Dict[str, Tuple[str, int, bool]] = {
+    # canonical_name -> (civ5_handicap_enum, opp_handicap_pct, vs_m13)
+    "prince": ("HANDICAP_PRINCE", 100, False),
+    "king": ("HANDICAP_KING", 100, False),
+    "emperor": ("HANDICAP_EMPEROR", 100, False),
+    "immortal": ("HANDICAP_IMMORTAL", 100, False),
+    "deity": ("HANDICAP_DEITY", 100, False),
+    "vs_m13": ("HANDICAP_PRINCE", 100, True),
+}
+
+DIFFICULTY_ALIASES: Dict[str, str] = {
+    "fp": "prince",
+    "fair_prince": "prince",
+    "prince": "prince",
+    "king": "king",
+    "king_100": "king",
+    "emp": "emperor",
+    "emperor": "emperor",
+    "emperor_100": "emperor",
+    "imm": "immortal",
+    "immortal": "immortal",
+    "immortal_100": "immortal",
+    "deity": "deity",
+    "deity_100": "deity",
+    "vs_m13": "vs_m13",
+    "m13": "vs_m13",
+}
+
+VICTORY_ID_TO_NAME: Dict[int, str] = {
+    0: "TIME",
+    1: "SPACE",
+    2: "DOM",
+    3: "CULT",
+    4: "DIPLO",
+}
+
+LOSS_CAUSES: Tuple[str, ...] = (
+    "win",
+    "early_cap_fall",
+    "military_collapse",
+    "economy_bankruptcy",
+    "space_stall",
+    "tech_lag",
+    "rival_victory",
+    "time_loss",
+)
+
+SNAPSHOT_TURNS: Tuple[int, ...] = (50, 100, 150, 200)
+
+_GAME_OVER_RE = re.compile(
+    r"game over on turn\s+(\d+):\s+winning team\s+(-?\d+),\s+victory type\s+(-?\d+)",
+    re.I,
+)
+_OWNERSHIP_RE = re.compile(
+    r"\[FC-OWNERSHIP-SUMMARY\].*seat=(\d+).*neural_ownership_pct=([0-9.]+)%.*cp_leak=(\d+).*unhandled=(\d+)"
+)
+_OWNERSHIP_FALLBACK_RE = re.compile(
+    r"neural_ownership_pct=([0-9.]+)%.*cp_leak=(\d+)(?:.*unhandled=(\d+))?"
+)
+
+# Compact `.fct1` binary record headers (matching cpp/policy/CivFullControlNet.h & fct1_stream_reader.py)
+_FCT1_HDR = struct.Struct("<6I")
+_FCT1_FTYPE = struct.Struct("<I")
+_FCT1_WMETA = struct.Struct("<Iii2h4B")
+_FCT1_DMETA = struct.Struct("<2i4BI4h2f")
+
+_CVFC_MAGIC = 0x43465643
+_CVFC_VERSION = 1
+
+
+# ============================================================================
+# Statistical Wrappers (delegating paired/clustered/McNemar directly to stats_ci)
+# ============================================================================
+def wilson_ci_95(k: int, n: int, z: float = 1.959963984540054) -> Tuple[float, float]:
+    """Exact 95% Wilson score confidence interval for binomial proportion `k / n`."""
+    fn = getattr(stats_ci, "wilson_ci_95", None) or getattr(stats_ci, "wilson_ci", None)
+    if callable(fn):
+        lo, hi = fn(k, n)
+        return (float(lo), float(hi))
+    if n <= 0:
+        return (0.0, 0.0)
+    p = max(0.0, min(1.0, float(k) / float(n)))
+    z2 = z * z
+    denom = 1.0 + z2 / float(n)
+    center = (p + z2 / (2.0 * float(n))) / denom
+    half = (z / denom) * math.sqrt((p * (1.0 - p) + z2 / (4.0 * float(n))) / float(n))
+    return (max(0.0, center - half), min(1.0, center + half))
+
+
+def elo_from_winrate(p: float, eps: float = 1e-6) -> float:
+    """Logistic Elo delta corresponding to win-rate `p` in `(0, 1)`."""
+    fn = getattr(stats_ci, "elo_from_winrate", None)
+    if callable(fn):
+        return float(fn(p))
+    p_c = max(eps, min(1.0 - eps, float(p)))
+    return 400.0 * math.log10(p_c / (1.0 - p_c))
+
+
+# ============================================================================
+# Hashing & Artifact Pinning
+# ============================================================================
+def sha256_file(path: Path) -> str:
+    if not path.is_file():
+        return ""
+    h = hashlib.sha256()
+    with open(path, "rb") as fp:
+        for chunk in iter(lambda: fp.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha256_tree(root: Path) -> str:
+    if root.is_file():
+        return sha256_file(root)
+    if not root.is_dir():
+        return ""
+    h = hashlib.sha256()
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            rel = p.relative_to(root).as_posix()
+            h.update(rel.encode("utf-8"))
+            h.update(b"\x00")
+            h.update(sha256_file(p).encode("ascii"))
+            h.update(b"\n")
+    return h.hexdigest()
+
+
+def normalize_difficulty(name: str) -> str:
+    key = name.strip().lower()
+    if key in DIFFICULTY_ALIASES:
+        return DIFFICULTY_ALIASES[key]
+    raise ValueError(f"Unknown difficulty '{name}'. Supported: {sorted(DIFFICULTY_SPECS.keys())}")
+
+
+def _discover_lua_flags(lua_root: Path) -> List[str]:
+    flags: List[str] = []
+    for sub in ("1-base", "2-expansion1", "3-expansion2", "4-maps", "5-community-patch"):
+        sd = lua_root / sub
+        if sd.is_dir():
+            flags.extend(["--scripts", str(sd)])
+    if not flags and lua_root.exists():
+        flags.extend(["--scripts", str(lua_root)])
+    return flags
+
+
+def _discover_m13_env(m13_dir: Optional[Path]) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    if m13_dir is None or not m13_dir.is_dir():
+        return out
+    specs = (
+        ("CIV5_NN_WEIGHTS", "CIV5_NN_MODE", ("policy_major_ema.cvnn", "policy_v3.cvnn", "policy.cvnn")),
+        ("CIV5_TACTICAL_NN_WEIGHTS", "CIV5_TACTICAL_NN_MODE", ("policy_tactical_ema.cvnn", "policy_tactical.cvnn")),
+        ("CIV5_DIPLO_NN_WEIGHTS", "CIV5_DIPLO_NN_MODE", ("policy_diplo_ema.cvnn", "policy_diplo.cvnn")),
+        ("CIV5_CIVICS_NN_WEIGHTS", "CIV5_CIVICS_NN_MODE", ("policy_civics_ema.cvnn", "policy_civics.cvnn")),
+    )
+    for w_env, m_env, cands in specs:
+        for fn in cands:
+            p = m13_dir / fn
+            if p.is_file():
+                out[w_env] = str(p.resolve())
+                out[m_env] = "greedy"
+                break
+    return out
+
+
+# ============================================================================
+# .pt -> .cvfc v1 Checkpoint Normalization (supports NativeCivRLGPUEnv exports)
+# ============================================================================
+def validate_cvfc_v1(path: Path) -> Dict[str, int]:
+    """Validate `.cvfc v1` magic, version, and header integrity."""
+    raw = path.read_bytes()
+    if len(raw) < 64:
+        raise ValueError(f"Truncated .cvfc file ({len(raw)} bytes): {path}")
+    vals = struct.unpack("<16I", raw[:64])
+    magic, version, arch_type, d_model, n_heads, w_layers, a_layers = vals[:7]
+    total_floats = vals[15]
+    if magic != _CVFC_MAGIC:
+        raise ValueError(f"Invalid .cvfc magic 0x{magic:08X} in {path}")
+    if version != _CVFC_VERSION:
+        raise ValueError(f"Unsupported .cvfc version {version} in {path} (expected v{_CVFC_VERSION})")
+    expected_bytes = 64 + 4 * total_floats
+    if len(raw) != expected_bytes:
+        raise ValueError(f"Size mismatch in {path}: got {len(raw)} bytes, expected {expected_bytes}")
+    return {
+        "version": int(version),
+        "arch_type": int(arch_type),
+        "d_model": int(d_model),
+        "n_heads": int(n_heads),
+        "world_layers": int(w_layers),
+        "action_layers": int(a_layers),
+        "total_floats": int(total_floats),
+    }
+
+
+def ensure_cvfc_v1(ckpt_path: Path, export_dir: Path) -> Tuple[Path, Dict[str, Any]]:
+    """Accept a `.cvfc` or `.pt`/`.pth` checkpoint and guarantee a verified `.cvfc v1` file."""
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
+
+    if ckpt_path.suffix.lower() == ".cvfc":
+        hdr = validate_cvfc_v1(ckpt_path)
+        return ckpt_path, {"exported_from_pt": False, "cvfc_path": str(ckpt_path), "header": hdr}
+
+    import torch
+    from civ_ai.civ5.models.pure_civformer import DeepSetsPoolNet, PureCivFormer, export_cvfc_binary
+
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    arch = "pure_civformer"
+    arch_kwargs: Dict[str, Any] = {
+        "d_model": 128,
+        "n_heads": 4,
+        "world_layers": 6,
+        "action_layers": 2,
+        "d_ffn": 384,
+        "d_mem": 64,
+    }
+    state_dict: Mapping[str, Any]
+    if isinstance(ckpt, dict):
+        if "arch" in ckpt and isinstance(ckpt["arch"], str):
+            arch = ckpt["arch"]
+        if isinstance(ckpt.get("arch_kwargs"), dict):
+            ak = ckpt["arch_kwargs"]
+            arch = str(ak.get("arch", arch))
+            for k in ("d_model", "n_heads", "world_layers", "action_layers", "d_ffn", "d_ffn_world", "d_ffn_action", "d_mem"):
+                if k in ak:
+                    arch_kwargs[k] = ak[k]
+        if "state_dict" in ckpt:
+            state_dict = ckpt["state_dict"]
+        elif "model_state_dict" in ckpt:
+            state_dict = ckpt["model_state_dict"]
+        elif "policy_state_dict" in ckpt:
+            state_dict = ckpt["policy_state_dict"]
+        else:
+            state_dict = ckpt
+    else:
+        raise ValueError(f"Unsupported .pt checkpoint format in {ckpt_path}")
+
+    # Infer d_model / layers directly from weights if arch_kwargs was omitted (e.g. raw GPU RL save)
+    if "world_in.weight" in state_dict:
+        arch_kwargs["d_model"] = int(state_dict["world_in.weight"].shape[0])
+    if "mem_gru.weight_hh" in state_dict:
+        arch_kwargs["d_mem"] = int(state_dict["mem_gru.weight_hh"].shape[1])
+    w_indices = [
+        int(k.split(".")[1])
+        for k in state_dict.keys()
+        if k.startswith("world_blocks.") and len(k.split(".")) > 2 and k.split(".")[1].isdigit()
+    ]
+    a_indices = [
+        int(k.split(".")[1])
+        for k in state_dict.keys()
+        if k.startswith("action_blocks.") and len(k.split(".")) > 2 and k.split(".")[1].isdigit()
+    ]
+    if w_indices:
+        arch_kwargs["world_layers"] = max(w_indices) + 1
+    if a_indices:
+        arch_kwargs["action_layers"] = max(a_indices) + 1
+    if "world_blocks.0.ffn1.weight" in state_dict:
+        arch_kwargs["d_ffn_world"] = int(state_dict["world_blocks.0.ffn1.weight"].shape[0])
+    if "action_blocks.0.ffn1.weight" in state_dict:
+        arch_kwargs["d_ffn_action"] = int(state_dict["action_blocks.0.ffn1.weight"].shape[0])
+
+    d_ffn_w = int(arch_kwargs.get("d_ffn_world", arch_kwargs.get("d_ffn", 384)))
+    d_ffn_a = int(arch_kwargs.get("d_ffn_action", arch_kwargs.get("d_ffn", 384)))
+    if arch == "deepsets":
+        model = DeepSetsPoolNet(
+            d_model=int(arch_kwargs["d_model"]),
+            world_layers=int(arch_kwargs["world_layers"]),
+            action_layers=int(arch_kwargs["action_layers"]),
+            d_ffn_world=d_ffn_w,
+            d_ffn_action=d_ffn_a,
+            d_mem=int(arch_kwargs["d_mem"]),
+        )
+    else:
+        model = PureCivFormer(
+            d_model=int(arch_kwargs["d_model"]),
+            n_heads=int(arch_kwargs["n_heads"]),
+            world_layers=int(arch_kwargs["world_layers"]),
+            action_layers=int(arch_kwargs["action_layers"]),
+            d_ffn_world=d_ffn_w,
+            d_ffn_action=d_ffn_a,
+            d_mem=int(arch_kwargs["d_mem"]),
+        )
+    model.load_state_dict(state_dict, strict=True)
+    export_dir.mkdir(parents=True, exist_ok=True)
+    out_cvfc = export_dir / f"{ckpt_path.stem}.cvfc"
+    export_meta = export_cvfc_binary(model, out_cvfc)
+    hdr = validate_cvfc_v1(out_cvfc)
+    return out_cvfc, {
+        "exported_from_pt": True,
+        "source_pt": str(ckpt_path),
+        "cvfc_path": str(out_cvfc),
+        "export_meta": export_meta,
+        "header": hdr,
+    }
+
+
+# ============================================================================
+# Zero-Wonder VTS & Telemetry Parsers (summary.csv, events.csv, audit.json, .fct1)
+# ============================================================================
+def _fv(row: Mapping[str, Any], *keys: str, default: float = 0.0) -> float:
+    for k in keys:
+        if k in row and row[k] not in (None, ""):
+            try:
+                return float(row[k])
+            except (TypeError, ValueError):
+                continue
+    return default
+
+
+def _has_any_key(row: Mapping[str, Any], *keys: str) -> bool:
+    return any(k in row and row[k] not in (None, "") for k in keys)
+
+
+def is_bankrupt_turn(gpt: float, treasury: Optional[float]) -> bool:
+    """Canonical bankruptcy detector (matches CivFullControlTeacher & v21/v22 telemetry)."""
+    if treasury is None:
+        return gpt <= -5.0
+    return (treasury <= 0.0 and gpt < 0.0) or (gpt <= -5.0 and treasury < 50.0)
+
+
+def compute_zero_wonder_vts(rows: Sequence[Mapping[str, Any]]) -> Tuple[Dict[int, float], Dict[int, int]]:
+    """Unified Zero-Wonder Real-Empire VTS shares and 1-based ranks (identical to Training VTS)."""
+    if not rows:
+        return {}, {}
+    tot_sci = max(1e-6, sum(max(0.0, _fv(r, "science")) for r in rows))
+    tot_cit = max(1e-6, sum(max(0.0, _fv(r, "cities")) for r in rows))
+    tot_mil = max(1e-6, sum(max(0.0, _fv(r, "military_might", "might")) for r in rows))
+    tot_prd = max(1e-6, sum(max(0.0, _fv(r, "production", "prod")) for r in rows))
+    tot_pop = max(1e-6, sum(max(0.0, _fv(r, "population", "pop")) for r in rows))
+    tot_tec = max(1e-6, sum(max(0.0, _fv(r, "techs")) for r in rows))
+
+    scored: List[Tuple[float, int]] = []
+    for r in rows:
+        pid = int(_fv(r, "player", "seat", default=-1))
+        if pid < 0:
+            continue
+        c_i = max(0.0, _fv(r, "cities"))
+        al_raw = r.get("alive", None)
+        is_alive = (c_i > 0.0) and (al_raw in (None, "") or int(float(al_raw)) == 1)
+        if not is_alive:
+            vv = -1.0
+        else:
+            vv = (
+                0.24 * (max(0.0, _fv(r, "science")) / tot_sci)
+                + 0.18 * (c_i / tot_cit)
+                + 0.18 * (max(0.0, _fv(r, "military_might", "might")) / tot_mil)
+                + 0.15 * (max(0.0, _fv(r, "production", "prod")) / tot_prd)
+                + 0.15 * (max(0.0, _fv(r, "population", "pop")) / tot_pop)
+                + 0.10 * (max(0.0, _fv(r, "techs")) / tot_tec)
+            )
+        scored.append((vv, pid))
+    scored.sort(reverse=True)
+    vts_vals: Dict[int, float] = {}
+    vts_ranks: Dict[int, int] = {}
+    n_players = max(6, len(scored))
+    for rk, (vv, pid) in enumerate(scored, start=1):
+        vts_vals[pid] = round(max(0.0, vv), 4)
+        vts_ranks[pid] = n_players if vv < 0.0 else rk
+    return vts_vals, vts_ranks
+
+
+def _row_to_snapshot(row: Optional[Mapping[str, Any]], turn_fallback: int = 0) -> Dict[str, Any]:
+    if not row:
+        return {
+            "turn": turn_fallback,
+            "alive": False,
+            "cities": 0,
+            "pop": 0,
+            "sci": 0,
+            "prod": 0,
+            "gpt": 0.0,
+            "treasury": 0,
+            "happiness": 0,
+            "techs": 0,
+            "military": 0,
+            "military_units": 0,
+            "workers": 0,
+            "wonders": 0,
+            "score": 0,
+        }
+    cities = int(_fv(row, "cities"))
+    al_raw = row.get("alive", None)
+    alive = (cities > 0) and (al_raw in (None, "") or int(float(al_raw)) == 1)
+    return {
+        "turn": int(_fv(row, "turn", default=float(turn_fallback))),
+        "alive": alive,
+        "cities": cities,
+        "pop": int(_fv(row, "population", "pop")),
+        "sci": int(_fv(row, "science")),
+        "prod": int(_fv(row, "production", "prod")),
+        "gpt": round(_fv(row, "gold_per_turn", "gpt", "net_gpt"), 2),
+        "treasury": int(_fv(row, "gold", "treasury")),
+        "happiness": int(_fv(row, "happiness")),
+        "techs": int(_fv(row, "techs")),
+        "military": int(_fv(row, "military_might", "might")),
+        "military_units": int(_fv(row, "military_units", "units")),
+        "workers": int(_fv(row, "workers")),
+        "wonders": int(_fv(row, "wonders")),
+        "score": int(_fv(row, "score")),
+    }
+
+
+def parse_summary_csv(summary_csv: Path, seat: int = 0) -> Dict[str, Any]:
+    """Parse `summary.csv` into T50/T100/T150/T200/terminal snapshots + bankruptcy/VTS telemetry."""
+    out: Dict[str, Any] = {
+        "summary_valid": False,
+        "end_turn": 0,
+        "snapshots": {
+            "t50": _row_to_snapshot(None, 50),
+            "t100": _row_to_snapshot(None, 100),
+            "t150": _row_to_snapshot(None, 150),
+            "t200": _row_to_snapshot(None, 200),
+            "terminal": _row_to_snapshot(None, 0),
+        },
+        "bankrupt_turns": 0,
+        "first_bankrupt_turn": None,
+        "min_gpt": 0.0,
+        "unhappy_turns": 0,
+        "score": 0,
+        "score_rank": 6,
+        "zero_wonder_vts": 0.0,
+        "zero_wonder_vts_rank": 6,
+        "summary_winner": -1,
+    }
+    if not summary_csv.is_file():
+        return out
+
+    rows_by_turn: Dict[int, List[Dict[str, str]]] = {}
+    seat_by_turn: Dict[int, Dict[str, str]] = {}
+    with open(summary_csv, "r", encoding="utf-8", errors="replace") as fp:
+        for row in csv.DictReader(fp):
+            t = int(_fv(row, "turn", default=-1))
+            if t < 0:
+                continue
+            rows_by_turn.setdefault(t, []).append(row)
+            pid = int(_fv(row, "player", "seat", default=-1))
+            if pid == seat:
+                seat_by_turn[t] = row
+
+    if not rows_by_turn or not seat_by_turn:
+        return out
+
+    turns_sorted = sorted(rows_by_turn.keys())
+    end_turn = turns_sorted[-1]
+    out["end_turn"] = end_turn
+    out["summary_valid"] = True
+
+    # Bankruptcy & unhappiness scan across all turns where Seat is alive
+    bankrupt_turns = 0
+    first_bankrupt_turn: Optional[int] = None
+    unhappy_turns = 0
+    min_gpt: Optional[float] = None
+
+    for t in sorted(seat_by_turn.keys()):
+        r = seat_by_turn[t]
+        cities = int(_fv(r, "cities"))
+        al_raw = r.get("alive", None)
+        alive = (cities > 0) and (al_raw in (None, "") or int(float(al_raw)) == 1)
+        if not alive:
+            continue
+        has_gpt = _has_any_key(r, "gold_per_turn", "gpt", "net_gpt")
+        has_tr = _has_any_key(r, "gold", "treasury")
+        if has_gpt:
+            gpt = _fv(r, "gold_per_turn", "gpt", "net_gpt")
+            min_gpt = gpt if min_gpt is None else min(min_gpt, gpt)
+            treas = _fv(r, "gold", "treasury") if has_tr else None
+            if is_bankrupt_turn(gpt, treas):
+                bankrupt_turns += 1
+                if first_bankrupt_turn is None:
+                    first_bankrupt_turn = t
+        if _has_any_key(r, "happiness") and _fv(r, "happiness") < 0.0:
+            unhappy_turns += 1
+
+    out["bankrupt_turns"] = bankrupt_turns
+    out["first_bankrupt_turn"] = first_bankrupt_turn
+    out["min_gpt"] = round(min_gpt, 2) if min_gpt is not None else 0.0
+    out["unhappy_turns"] = unhappy_turns
+
+    # Snapshots at T50 / T100 / T150 / T200 / terminal
+    seat_turns = sorted(seat_by_turn.keys())
+    for snap_t in SNAPSHOT_TURNS:
+        key = f"t{snap_t}"
+        if snap_t in seat_by_turn:
+            out["snapshots"][key] = _row_to_snapshot(seat_by_turn[snap_t], snap_t)
+        else:
+            prev_t = max((tt for tt in seat_turns if tt <= snap_t), default=None)
+            if prev_t is not None:
+                out["snapshots"][key] = _row_to_snapshot(seat_by_turn[prev_t], prev_t)
+    term_row = seat_by_turn.get(end_turn) or seat_by_turn[seat_turns[-1]]
+    out["snapshots"]["terminal"] = _row_to_snapshot(term_row, end_turn)
+    out["score"] = out["snapshots"]["terminal"]["score"]
+
+    # Score rank & Zero-Wonder VTS at end_turn
+    last_rows = rows_by_turn[end_turn]
+    sc_sorted = sorted(
+        [
+            (
+                1 if (_fv(r, "cities") > 0 and (r.get("alive") in (None, "") or int(float(r["alive"])) == 1)) else 0,
+                int(_fv(r, "score")),
+                int(_fv(r, "player", "seat", default=-1)),
+            )
+            for r in last_rows
+        ],
+        reverse=True,
+    )
+    for rk, (al_i, _sc, pid) in enumerate(sc_sorted, start=1):
+        if pid == seat:
+            out["score_rank"] = max(6, len(sc_sorted)) if al_i == 0 else rk
+            break
+
+    for r in last_rows:
+        vflag = str(r.get("winner", r.get("won", ""))).strip().lower()
+        if vflag in ("1", "true", "yes"):
+            out["summary_winner"] = int(_fv(r, "player", "seat", default=-1))
+            break
+
+    vts_vals, vts_ranks = compute_zero_wonder_vts(last_rows)
+    out["zero_wonder_vts"] = vts_vals.get(seat, 0.0)
+    out["zero_wonder_vts_rank"] = vts_ranks.get(seat, 6)
+    return out
+
+
+def parse_events_csv(events_csv: Path, seat: int = 0) -> Dict[str, Any]:
+    """Parse `events.csv` for official victory, DoWs, captures, and capital loss."""
+    out: Dict[str, Any] = {
+        "official_ended": False,
+        "winner": -1,
+        "victory_id": -1,
+        "victory_type": "CUTOFF",
+        "victory_turn": None,
+        "seat_dows": 0,
+        "cities_lost": 0,
+        "cities_captured": 0,
+        "cap_lost": False,
+    }
+    if not events_csv.is_file():
+        return out
+    with open(events_csv, "r", encoding="utf-8", errors="replace") as fp:
+        for row in csv.DictReader(fp):
+            etype = str(row.get("type", "")).strip().lower()
+            det = str(row.get("detail", ""))
+            a_id = int(_fv(row, "a", default=-1))
+            b_id = int(_fv(row, "b", default=-1))
+            t = int(_fv(row, "turn", default=0))
+            if etype == "victory":
+                out["official_ended"] = True
+                out["winner"] = a_id
+                out["victory_turn"] = t
+                m = re.search(r"victory_id=(-?\d+)", det)
+                if m:
+                    vid = int(m.group(1))
+                    out["victory_id"] = vid
+                    out["victory_type"] = VICTORY_ID_TO_NAME.get(vid, f"VT_{vid}")
+                elif det.strip():
+                    out["victory_type"] = det.strip().upper()
+            elif etype == "war":
+                if a_id == seat and 0 <= b_id < 22 and b_id != seat and "declared" in det.lower():
+                    out["seat_dows"] += 1
+            elif etype in ("capture", "city_capture", "city_captured"):
+                if a_id == seat:
+                    out["cities_captured"] += 1
+                if b_id == seat:
+                    out["cities_lost"] += 1
+                    if "capital" in det.lower():
+                        out["cap_lost"] = True
+    return out
+
+
+def parse_audit_json(audit_path: Path, stdout_text: str = "", seat: int = 0) -> Dict[str, Any]:
+    """Extract strict ownership metrics (`cp_leak`, `unhandled`, `neural_ownership_pct`)."""
+    out = {"cp_leak": -1, "unhandled": -1, "neural_ownership_pct": 0.0}
+    if audit_path.is_file():
+        try:
+            data = json.loads(audit_path.read_text(encoding="utf-8", errors="replace"))
+            totals = data.get("totals") if isinstance(data.get("totals"), dict) else {}
+            cp_leak = totals.get("orders_cp_leak", data.get("cp_leak", data.get("cp_leaks")))
+            unhandled = totals.get("unhandled_events", data.get("unhandled"))
+            own_pct = data.get("neural_ownership_pct", totals.get("neural_ownership_pct"))
+            if cp_leak is not None:
+                out["cp_leak"] = int(cp_leak)
+            if unhandled is not None:
+                out["unhandled"] = int(unhandled)
+            if own_pct is not None:
+                out["neural_ownership_pct"] = round(float(own_pct), 4)
+            return out
+        except Exception:
+            pass
+
+    if stdout_text:
+        for m in _OWNERSHIP_RE.finditer(stdout_text):
+            if int(m.group(1)) == seat:
+                out["neural_ownership_pct"] = float(m.group(2))
+                out["cp_leak"] = int(m.group(3))
+                out["unhandled"] = int(m.group(4))
+                return out
+        m2 = _OWNERSHIP_FALLBACK_RE.search(stdout_text)
+        if m2:
+            out["neural_ownership_pct"] = float(m2.group(1))
+            out["cp_leak"] = int(m2.group(2))
+            if m2.group(3) is not None:
+                out["unhandled"] = int(m2.group(3))
+    return out
+
+
+def parse_fct1_space_funnel(fct1_path: Path, seat: int = 0) -> Dict[str, Any]:
+    """Fast streaming binary parser for exact Rocketry/Apollo/SS-part Space funnel from `.fct1`."""
+    res: Dict[str, Any] = {
+        "rocketry_turn": None,
+        "apollo_offered": 0,
+        "apollo_picked": 0,
+        "apollo_done_turn": None,
+        "ss_parts_offered": 0,
+        "ss_parts_picked": 0,
+        "ss_parts_added": 0,
+    }
+    if not fct1_path.is_file() or fct1_path.stat().st_size < 24:
+        return res
+
+    raw = fct1_path.read_bytes()
+    _magic, _ver, dw, dc, fdtype, _ = _FCT1_HDR.unpack_from(raw, 0)
+    ffmt = "e" if fdtype == 1 else "f"
+    fsz = 2 if fdtype == 1 else 4
+    pos = 24
+    n_bytes = len(raw)
+
+    while pos + 4 <= n_bytes:
+        (ft,) = _FCT1_FTYPE.unpack_from(raw, pos)
+        pos += 4
+        if ft == 1:
+            if pos + 20 > n_bytes:
+                break
+            _weid, _turn, _s, _mw, _mh, _wx, n_act, has_mp, _ = _FCT1_WMETA.unpack_from(raw, pos)
+            pos += 20 + 64 + 64 + 256 + 1024 + (n_act * dw * fsz)
+            if has_mp:
+                pos += (64 + 10) * fsz
+        elif ft == 2:
+            if pos + 32 > n_bytes:
+                break
+            turn, s_id, sub_id, _ist, _orig, k_cands, _weid, _q0, _r0, ch, _pad, _lp, _val = _FCT1_DMETA.unpack_from(
+                raw, pos
+            )
+            pos += 32 + 16 * fsz
+            if pos + k_cands * (2 + 4 + dc * fsz) > n_bytes:
+                break
+            c_verb = raw[pos : pos + k_cands]
+            pos += k_cands + k_cands + k_cands * 4
+            c_feat = struct.unpack_from(f"<{k_cands * dc}{ffmt}", raw, pos)
+            pos += k_cands * dc * fsz
+
+            if s_id != seat:
+                continue
+            if sub_id == 1:
+                has_apollo = False
+                has_ss = False
+                for k in range(k_cands):
+                    v = c_verb[k]
+                    f12 = c_feat[k * dc + 12]
+                    if v == 6 and f12 > 0.75:
+                        has_apollo = True
+                    elif v == 4 and f12 > 0.75:
+                        has_ss = True
+                if has_apollo:
+                    res["apollo_offered"] += 1
+                    if res["rocketry_turn"] is None:
+                        res["rocketry_turn"] = int(turn)
+                    if 0 <= ch < k_cands and c_verb[ch] == 6 and c_feat[ch * dc + 12] > 0.75:
+                        res["apollo_picked"] += 1
+                if has_ss:
+                    res["ss_parts_offered"] += 1
+                    if res["apollo_done_turn"] is None:
+                        res["apollo_done_turn"] = int(turn)
+                    if 0 <= ch < k_cands and c_verb[ch] == 4 and c_feat[ch * dc + 12] > 0.75:
+                        res["ss_parts_picked"] += 1
+            elif sub_id == 14 and 0 <= ch < k_cands:
+                base = ch * dc
+                if c_feat[base + 12] > 0.75 and c_feat[base + 0] >= 3.5 and c_feat[base + 2] >= 2.5:
+                    res["ss_parts_added"] = min(6, res["ss_parts_added"] + 1)
+        elif ft == 3:
+            pos += 16
+        else:
+            break
+    return res
+
+
+# ============================================================================
+# Deterministic Loss-Cause Classification & Failure-Mode Clustering
+# ============================================================================
+def classify_loss_cause(row: Mapping[str, Any]) -> str:
+    """Classify one evaluated game into one of 8 deterministic canonical outcomes."""
+    if bool(row.get("official_win", False)):
+        return "win"
+
+    snaps = row.get("snapshots") if isinstance(row.get("snapshots"), Mapping) else {}
+    t150 = snaps.get("t150") if isinstance(snaps.get("t150"), Mapping) else {}
+    t200 = snaps.get("t200") if isinstance(snaps.get("t200"), Mapping) else {}
+    term = snaps.get("terminal") if isinstance(snaps.get("terminal"), Mapping) else {}
+
+    end_turn = int(row.get("end_turn", 0) or 0)
+    term_alive = bool(term.get("alive", row.get("alive_end", True)))
+    term_cities = int(term.get("cities", row.get("final_cities", 1 if term_alive else 0)) or 0)
+    t150_alive = bool(t150.get("alive", True)) if t150 else (end_turn > 150 or term_alive)
+    cap_lost = bool(row.get("cap_lost", False))
+
+    # 1. Early capital fall / elimination <= T150
+    if (not term_alive or term_cities <= 0 or cap_lost) and (end_turn <= 150 or not t150_alive):
+        return "early_cap_fall"
+
+    # 2. Mid/late military collapse (eliminated or lost capital after T150)
+    if (not term_alive) or term_cities <= 0 or cap_lost:
+        return "military_collapse"
+
+    # 3. Severe economic bankruptcy spiral
+    bankrupt_turns = int(row.get("bankrupt_turns", 0) or 0)
+    min_gpt = float(row.get("min_gpt", 0.0) or 0.0)
+    if bankrupt_turns >= 25 or (min_gpt <= -20.0 and bankrupt_turns >= 15):
+        return "economy_bankruptcy"
+
+    # 4. Space-closing stall (reached Rocketry/Apollo/SS window but failed to launch)
+    ss_launched = bool(row.get("ss_launched", False))
+    rocketry_turn = row.get("rocketry_turn")
+    apollo_done_turn = row.get("apollo_done_turn")
+    ss_offered = int(row.get("ss_parts_offered", 0) or 0)
+    term_techs = int(term.get("techs", row.get("final_techs", 0)) or 0)
+    if (not ss_launched) and (
+        rocketry_turn is not None
+        or apollo_done_turn is not None
+        or ss_offered > 0
+        or term_techs >= 65
+    ):
+        return "space_stall"
+
+    # 5. Tech lag (alive past T150, never reached Space window, trailing in science/techs)
+    t200_sci = int(t200.get("sci", row.get("t200_sci", 0)) or 0)
+    vts_rank = int(row.get("zero_wonder_vts_rank", row.get("seat0_rank", 6)) or 6)
+    if (t200_sci > 0 and t200_sci < 120) or (term_techs > 0 and term_techs < 50) or (
+        t200_sci == 0 and term_techs == 0 and vts_rank >= 4
+    ):
+        return "tech_lag"
+
+    # 6. Rival official non-Time victory
+    vtype = str(row.get("victory_type", "CUTOFF")).upper()
+    rival_win = bool(row.get("rival_win", False))
+    if rival_win and vtype not in ("TIME", "CUTOFF", "HARNESS_CUTOFF"):
+        return "rival_victory"
+
+    # 7. Time loss / cutoff fallback
+    return "time_loss"
+
+
+def cluster_failure_modes(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    top_k_seeds: int = 5,
+) -> Dict[str, Dict[str, Any]]:
+    """Build per-difficulty `loss_cause` histograms (% + counts + top failing seeds)."""
+    by_diff: Dict[str, List[Mapping[str, Any]]] = collections.defaultdict(list)
+    for r in rows:
+        if r.get("rc", 0) != 0:
+            continue
+        by_diff[str(r.get("difficulty", "unknown"))].append(r)
+
+    out: Dict[str, Dict[str, Any]] = {}
+    for diff, group in sorted(by_diff.items()):
+        n = len(group)
+        counts: Dict[str, int] = {lc: 0 for lc in LOSS_CAUSES}
+        failing_by_cause: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+        for r in group:
+            lc = str(r.get("loss_cause") or classify_loss_cause(r))
+            counts[lc] = counts.get(lc, 0) + 1
+            if lc != "win":
+                snaps = r.get("snapshots") if isinstance(r.get("snapshots"), Mapping) else {}
+                t200 = snaps.get("t200") if isinstance(snaps.get("t200"), Mapping) else {}
+                failing_by_cause[lc].append(
+                    {
+                        "seed": r.get("seed"),
+                        "seat": r.get("seat", 0),
+                        "map": r.get("map", ""),
+                        "end_turn": r.get("end_turn", 0),
+                        "victory_type": r.get("victory_type", ""),
+                        "bankrupt_turns": r.get("bankrupt_turns", 0),
+                        "t200_sci": t200.get("sci", r.get("t200_sci", 0)),
+                        "ss_parts_added": r.get("ss_parts_added", 0),
+                    }
+                )
+
+        pct = {lc: round(100.0 * cnt / max(1, n), 1) for lc, cnt in counts.items()}
+        top_seeds: Dict[str, List[Dict[str, Any]]] = {}
+        for lc, items in failing_by_cause.items():
+            items.sort(key=lambda x: (-int(x.get("bankrupt_turns", 0)), int(x.get("end_turn", 999)), int(x.get("seed", 0))))
+            top_seeds[lc] = items[:top_k_seeds]
+
+        out[diff] = {
+            "n_games": n,
+            "counts": counts,
+            "pct": pct,
+            "top_failing_seeds": top_seeds,
+        }
+    return out
+
+
+# ============================================================================
+# Automatic Council Promotion Gate
+# ============================================================================
+def _pair_outcomes_by_seed(
+    rows: Sequence[Mapping[str, Any]],
+    metric_key: str,
+) -> Dict[str, List[float]]:
+    grouped: Dict[str, List[float]] = collections.defaultdict(list)
+    for r in rows:
+        if r.get("rc", 0) != 0:
+            continue
+        k = f"{r.get('difficulty', '')}:s{r.get('seed')}:p{r.get('seat', 0)}"
+        val = 1.0 if bool(r.get(metric_key, False)) else 0.0
+        grouped[k].append(val)
+    return dict(grouped)
+
+
+def evaluate_promotion_gate(
+    challenger_rows: Sequence[Mapping[str, Any]],
+    champion_rows: Optional[Sequence[Mapping[str, Any]]] = None,
+    *,
+    gate_metric: str = "non_time_win",
+    target_difficulty: Optional[str] = None,
+    fair_difficulty: str = "prince",
+    max_fair_drop_pp: float = 5.0,
+    max_bankrupt_delta_turns: float = 15.0,
+    n_boot: int = 5000,
+    rng_seed: int = 42,
+) -> Dict[str, Any]:
+    """Evaluate the Council-approved automatic `PROMOTE` / `NO-PROMOTE` gate.
+
+    Rules:
+      1. `cp_leak == 0` mandatory across ALL valid challenger games (fail on any leak or missing audit).
+      2. Paired 95% CI lower bound (`stats_ci.paired_delta_bootstrap_ci`) on `gate_metric`
+         (`non_time_win` by default, or `official_win` on `target_difficulty`) > 0.
+      3. Fair Prince noninferiority guard: Fair Prince win-rate drop vs champion <= `max_fair_drop_pp` (5.0pp).
+      4. Bankruptcy spiral guard: challenger mean `bankrupt_turns` <= champion mean + `max_bankrupt_delta_turns` (15.0T).
+      5. Deity certification tag: sealed Deity 95% Wilson CI lower bound > 50% AND `deity_cp_leak == 0`.
+    """
+    c_valid = [r for r in challenger_rows if r.get("rc", 0) == 0]
+    h_valid = [r for r in (champion_rows or []) if r.get("rc", 0) == 0]
+
+    reasons: List[str] = []
+    checks: Dict[str, Any] = {}
+
+    # Guard 1: Strict zero CP leak
+    cp_leaks = [int(r.get("cp_leak", -1)) for r in c_valid]
+    missing_audit = sum(1 for x in cp_leaks if x < 0)
+    total_cp_leak = sum(max(0, x) for x in cp_leaks)
+    cp_leak_pass = (len(c_valid) > 0) and (total_cp_leak == 0) and (missing_audit == 0)
+    checks["cp_leak_zero"] = cp_leak_pass
+    checks["total_cp_leak"] = total_cp_leak
+    checks["missing_audit_games"] = missing_audit
+    if not cp_leak_pass:
+        reasons.append(f"CP_LEAK_FAIL(total_cp_leak={total_cp_leak}, missing_audit={missing_audit})")
+
+    # Guard 5 (orthogonal tag): Sealed Deity certification (>50% 95% Wilson CI lower bound)
+    deity_rows = [r for r in c_valid if str(r.get("difficulty", "")).lower() == "deity"]
+    deity_n = len(deity_rows)
+    deity_wins = sum(1 for r in deity_rows if bool(r.get("official_win", False)))
+    deity_nt_wins = sum(1 for r in deity_rows if bool(r.get("non_time_win", False)))
+    deity_leaks = sum(max(0, int(r.get("cp_leak", 0))) for r in deity_rows)
+    deity_missing = sum(1 for r in deity_rows if int(r.get("cp_leak", -1)) < 0)
+    deity_lo, deity_hi = wilson_ci_95(deity_wins, deity_n)
+    deity_certified = (deity_n > 0) and (deity_lo > 0.50) and (deity_leaks == 0) and (deity_missing == 0)
+    checks["deity_n"] = deity_n
+    checks["deity_wins"] = deity_wins
+    checks["deity_non_time_wins"] = deity_nt_wins
+    checks["deity_wilson_ci"] = [round(deity_lo, 4), round(deity_hi, 4)]
+    checks["deity_certified"] = deity_certified
+
+    # If no champion baseline was provided, cannot certify paired improvement -> NO-PROMOTE (eval-only report)
+    if not h_valid:
+        checks["paired_ci_positive"] = False
+        checks["fair_noninferior"] = None
+        checks["bankrupt_guard"] = None
+        reasons.append("NO_CHAMPION_BASELINE")
+        return {
+            "verdict": "NO-PROMOTE",
+            "deity_certified": deity_certified,
+            "certification_tags": ["DEITY_CERTIFIED"] if deity_certified else [],
+            "reasons": reasons,
+            "checks": checks,
+            "paired_ci": None,
+            "fair_delta_pp": None,
+            "bankrupt_delta_turns": None,
+        }
+
+    # Guard 2: Paired 95% CI lower bound > 0 on gate_metric (optionally filtered to target_difficulty)
+    if target_difficulty:
+        td = normalize_difficulty(target_difficulty)
+        c_gate = [r for r in c_valid if str(r.get("difficulty", "")).lower() == td]
+        h_gate = [r for r in h_valid if str(r.get("difficulty", "")).lower() == td]
+    else:
+        c_gate = c_valid
+        h_gate = h_valid
+
+    seed_a = _pair_outcomes_by_seed(h_gate, gate_metric)
+    seed_b = _pair_outcomes_by_seed(c_gate, gate_metric)
+    paired_ci = paired_delta_bootstrap_ci(seed_a, seed_b, n_boot=n_boot, alpha=0.05, rng_seed=rng_seed)
+    ci_lo = float(paired_ci.get("ci_lo", float("nan")))
+    paired_pass = (paired_ci.get("n_seeds", 0) > 0) and math.isfinite(ci_lo) and (ci_lo > 0.0)
+    checks["paired_ci_positive"] = paired_pass
+    checks["gate_metric"] = gate_metric
+    checks["target_difficulty"] = target_difficulty or "all"
+    if not paired_pass:
+        reasons.append(
+            f"PAIRED_CI_NOT_POSITIVE(metric={gate_metric}, delta={paired_ci.get('delta')}, "
+            f"ci_lo={paired_ci.get('ci_lo')}, n_pairs={paired_ci.get('n_pairs')})"
+        )
+
+    # Guard 3: Fair Prince noninferiority (drop <= 5.0 percentage points)
+    fd = normalize_difficulty(fair_difficulty)
+    c_fair = [r for r in c_valid if str(r.get("difficulty", "")).lower() == fd]
+    h_fair = [r for r in h_valid if str(r.get("difficulty", "")).lower() == fd]
+    if c_fair and h_fair:
+        c_fair_wr = sum(1 for r in c_fair if bool(r.get("official_win", False))) / float(len(c_fair))
+        h_fair_wr = sum(1 for r in h_fair if bool(r.get("official_win", False))) / float(len(h_fair))
+        fair_delta_pp = round((c_fair_wr - h_fair_wr) * 100.0, 2)
+        fair_pass = fair_delta_pp >= -float(max_fair_drop_pp)
+    else:
+        fair_delta_pp = None
+        fair_pass = True
+    checks["fair_noninferior"] = fair_pass
+    checks["fair_delta_pp"] = fair_delta_pp
+    if not fair_pass:
+        reasons.append(f"FAIR_PRINCE_DROP(delta={fair_delta_pp:+.2f}pp < -{max_fair_drop_pp:.1f}pp)")
+
+    # Guard 4: Mean bankrupt turns guard (not spiraling > +15T worse than champion)
+    c_bankr_mean = statistics.mean(float(r.get("bankrupt_turns", 0)) for r in c_valid) if c_valid else 0.0
+    h_bankr_mean = statistics.mean(float(r.get("bankrupt_turns", 0)) for r in h_valid) if h_valid else 0.0
+    bankrupt_delta = round(c_bankr_mean - h_bankr_mean, 2)
+    bankrupt_pass = bankrupt_delta <= float(max_bankrupt_delta_turns)
+    checks["bankrupt_guard"] = bankrupt_pass
+    checks["challenger_mean_bankrupt_turns"] = round(c_bankr_mean, 2)
+    checks["champion_mean_bankrupt_turns"] = round(h_bankr_mean, 2)
+    checks["bankrupt_delta_turns"] = bankrupt_delta
+    if not bankrupt_pass:
+        reasons.append(
+            f"BANKRUPTCY_SPIRAL_GUARD(delta={bankrupt_delta:+.2f}T > +{max_bankrupt_delta_turns:.1f}T)"
+        )
+
+    promote = cp_leak_pass and paired_pass and fair_pass and bankrupt_pass
+    return {
+        "verdict": "PROMOTE" if promote else "NO-PROMOTE",
+        "deity_certified": deity_certified,
+        "certification_tags": ["DEITY_CERTIFIED"] if deity_certified else [],
+        "reasons": reasons if reasons else ["ALL_COUNCIL_GUARDS_PASSED"],
+        "checks": checks,
+        "paired_ci": paired_ci,
+        "fair_delta_pp": fair_delta_pp,
+        "bankrupt_delta_turns": bankrupt_delta,
+    }
+
+
+def compute_gpu_transfer_gap(
+    real_rows: Sequence[Mapping[str, Any]],
+    *,
+    gpu_win_rate: Optional[float] = None,
+    gpu_non_time_win_rate: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Compute GPU-vs-Real-BNW transfer gap with 95% Wilson CI on real BNW outcomes."""
+    valid = [r for r in real_rows if r.get("rc", 0) == 0]
+    n = len(valid)
+    wins = sum(1 for r in valid if bool(r.get("official_win", False)))
+    nt_wins = sum(1 for r in valid if bool(r.get("non_time_win", False)))
+    real_wr = (wins / float(n)) if n > 0 else 0.0
+    real_nt_wr = (nt_wins / float(n)) if n > 0 else 0.0
+    wr_lo, wr_hi = wilson_ci_95(wins, n)
+    nt_lo, nt_hi = wilson_ci_95(nt_wins, n)
+    out: Dict[str, Any] = {
+        "n_real_games": n,
+        "real_win_rate": round(real_wr, 4),
+        "real_win_ci95": [round(wr_lo, 4), round(wr_hi, 4)],
+        "real_non_time_win_rate": round(real_nt_wr, 4),
+        "real_non_time_ci95": [round(nt_lo, 4), round(nt_hi, 4)],
+        "gpu_win_rate": round(float(gpu_win_rate), 4) if gpu_win_rate is not None else None,
+        "gpu_non_time_win_rate": round(float(gpu_non_time_win_rate), 4) if gpu_non_time_win_rate is not None else None,
+        "win_rate_transfer_gap_pp": (
+            round((real_wr - float(gpu_win_rate)) * 100.0, 2) if gpu_win_rate is not None else None
+        ),
+        "non_time_transfer_gap_pp": (
+            round((real_nt_wr - float(gpu_non_time_win_rate)) * 100.0, 2) if gpu_non_time_win_rate is not None else None
+        ),
+    }
+    return out
+
+
+# ============================================================================
+# Single Game Execution (`civ5-headless`)
+# ============================================================================
+def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
+    seat = int(job.get("seat", 0))
+    fc_mask = int(job.get("fc_mask", 1 << seat))
+    gdir = Path(job["work_dir"]) / f"{job['arm']}_{job['difficulty']}_s{job['seed']}_p{seat}_{os.getpid()}"
+    shutil.rmtree(gdir, ignore_errors=True)
+    gdir.mkdir(parents=True, exist_ok=True)
+    sum_csv = gdir / "summary.csv"
+    ev_csv = gdir / "events.csv"
+    wars_csv = gdir / "wars.csv"
+    audit_path = gdir / "audit.json"
+    fct1_path = gdir / "g.fct1"
+    local_db = gdir / "equal.db"
+
+    t0 = time.monotonic()
+    try:
+        shutil.copyfile(job["db_path"], local_db)
+        cmd = [
+            job["binary"],
+            "--db", str(local_db),
+            "--text-db", "",
+            "--logs", "",
+            *job["lua_flags"],
+            "--map", job["map"],
+            "--size", job.get("size", "WORLDSIZE_SMALL"),
+            "--speed", job.get("speed", "GAMESPEED_QUICK"),
+            "--handicap", "HANDICAP_PRINCE",
+            "--players", str(int(job.get("players", 6))),
+            "--turns", str(int(job["turns"])),
+            "--seed", str(int(job["seed"])),
+            "--summary", str(sum_csv),
+            "--events", str(ev_csv),
+            "--wars", str(wars_csv),
+        ]
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CIV5_")}
+        if os.path.exists("/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"):
+            env["LD_PRELOAD"] = "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"
+            env["MIMALLOC_ALLOW_LARGE_OS_PAGES"] = "1"
+            env["MIMALLOC_PURGE_DELAY"] = "-1"
+
+        env["CIV5_FULL_CONTROL_MASK"] = str(fc_mask)
+        env["CIV5_FC_WEIGHTS"] = job["weights"]
+        env["CIV5_FC_FEAT_SCHEMA"] = str(job.get("feat_schema", 2))
+        env["CIV5_FC_TEMP"] = f"{float(job.get('temp', 0.0)):.3f}"
+        env["CIV5_FC_AUDIT_PATH"] = str(audit_path)
+        if job.get("record_fct1", True):
+            env["CIV5_FC_FCT1_PATH"] = str(fct1_path)
+
+        if job.get("opp_weights"):
+            env["CIV5_FC_OPP_WEIGHTS"] = job["opp_weights"]
+            env["CIV5_FC_RECORD_SEAT0_ONLY"] = "1"
+            env["CIV5_NN_MASK"] = "0"
+        elif job.get("vs_m13") and job.get("m13_env"):
+            opp_mask = 63 ^ fc_mask
+            env["CIV5_NN_MASK"] = str(opp_mask)
+            env.update(job["m13_env"])
+            for mv in ("CIV5_TACTICAL_NN_MASK", "CIV5_DIPLO_NN_MASK", "CIV5_CIVICS_NN_MASK"):
+                env[mv] = str(opp_mask)
+        elif job.get("opp_handicap", "HANDICAP_PRINCE") != "HANDICAP_PRINCE":
+            env["CIV5_VARIANT_MASK"] = str(fc_mask)
+            env["CIV5_NN_OPPONENT_HANDICAP"] = job["opp_handicap"]
+            env["CIV5_NN_OPPONENT_HANDICAP_PCT"] = str(int(job.get("opp_handicap_pct", 100)))
+        else:
+            env["CIV5_NN_MASK"] = "0"
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=int(job.get("timeout", 900)),
+                check=False,
+            )
+            rc = int(proc.returncode)
+            out_txt = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        except subprocess.TimeoutExpired:
+            rc = -9
+            out_txt = "TIMEOUT"
+
+        elapsed_s = round(time.monotonic() - t0, 2)
+        s_info = parse_summary_csv(sum_csv, seat=seat)
+        e_info = parse_events_csv(ev_csv, seat=seat)
+        a_info = parse_audit_json(audit_path, stdout_text=out_txt, seat=seat)
+        f_info = parse_fct1_space_funnel(fct1_path, seat=seat)
+
+        official_ended = bool(e_info["official_ended"])
+        winner = int(e_info["winner"])
+        victory_type = str(e_info["victory_type"])
+        end_turn = int(s_info["end_turn"])
+
+        m_go = _GAME_OVER_RE.search(out_txt)
+        if m_go:
+            official_ended = True
+            end_turn = max(end_turn, int(m_go.group(1)))
+            winner = int(m_go.group(2))
+            vid = int(m_go.group(3))
+            victory_type = VICTORY_ID_TO_NAME.get(vid, f"VT_{vid}")
+        elif not official_ended and s_info["summary_winner"] >= 0:
+            official_ended = True
+            winner = int(s_info["summary_winner"])
+            victory_type = "TIME" if end_turn >= 330 else "OFFICIAL"
+
+        official_win = official_ended and (winner == seat)
+        time_win = official_win and ("TIME" in victory_type.upper())
+        non_time_win = official_win and (not time_win)
+        rival_win = official_ended and (winner >= 0) and (winner != seat)
+        ss_launched = official_win and (victory_type.upper() == "SPACE")
+        ss_parts_added = 6 if ss_launched else int(f_info["ss_parts_added"])
+
+        snaps = s_info["snapshots"]
+        row: Dict[str, Any] = {
+            "checkpoint": job["checkpoint_label"],
+            "arm": job["arm"],
+            "mode": job["mode"],
+            "engine_hash": job["engine_hash"],
+            "db_hash": job["db_hash"],
+            "lua_hash": job["lua_hash"],
+            "seed": int(job["seed"]),
+            "map": job["map"],
+            "difficulty": job["difficulty"],
+            "seat": seat,
+            "rc": rc,
+            "elapsed_s": elapsed_s,
+            "summary_valid": bool(s_info["summary_valid"]),
+            "winner": winner,
+            "victory_type": victory_type,
+            "official_ended": official_ended,
+            "official_win": official_win,
+            "non_time_win": non_time_win,
+            "time_win": time_win,
+            "rival_win": rival_win,
+            "end_turn": end_turn,
+            "cp_leak": int(a_info["cp_leak"]),
+            "unhandled": int(a_info["unhandled"]),
+            "neural_ownership_pct": float(a_info["neural_ownership_pct"]),
+            "score": int(s_info["score"]),
+            "score_rank": int(s_info["score_rank"]),
+            "zero_wonder_vts": float(s_info["zero_wonder_vts"]),
+            "zero_wonder_vts_rank": int(s_info["zero_wonder_vts_rank"]),
+            "snapshots": snaps,
+            "t100_cities": snaps["t100"]["cities"],
+            "t100_workers": snaps["t100"]["workers"],
+            "t200_cities": snaps["t200"]["cities"],
+            "t200_sci": snaps["t200"]["sci"],
+            "t200_wonders": snaps["t200"]["wonders"],
+            "bankrupt_turns": int(s_info["bankrupt_turns"]),
+            "first_bankrupt_turn": s_info["first_bankrupt_turn"],
+            "min_gpt": float(s_info["min_gpt"]),
+            "unhappy_turns": int(s_info["unhappy_turns"]),
+            "rocketry_turn": f_info["rocketry_turn"],
+            "apollo_offered": int(f_info["apollo_offered"]),
+            "apollo_picked": int(f_info["apollo_picked"]),
+            "apollo_done_turn": f_info["apollo_done_turn"],
+            "ss_parts_offered": int(f_info["ss_parts_offered"]),
+            "ss_parts_picked": int(f_info["ss_parts_picked"]),
+            "ss_parts_added": ss_parts_added,
+            "ss_launched": ss_launched,
+            "seat_dows": int(e_info["seat_dows"]),
+            "cities_lost": int(e_info["cities_lost"]),
+            "cities_captured": int(e_info["cities_captured"]),
+            "cap_lost": bool(e_info["cap_lost"] or (not snaps["terminal"]["alive"])),
+        }
+        row["loss_cause"] = classify_loss_cause(row)
+        return row
+    except Exception as exc:
+        return {
+            "checkpoint": job.get("checkpoint_label", ""),
+            "arm": job.get("arm", ""),
+            "mode": job.get("mode", ""),
+            "engine_hash": job.get("engine_hash", ""),
+            "db_hash": job.get("db_hash", ""),
+            "lua_hash": job.get("lua_hash", ""),
+            "seed": int(job.get("seed", 0)),
+            "map": job.get("map", ""),
+            "difficulty": job.get("difficulty", ""),
+            "seat": seat,
+            "rc": -1,
+            "error": str(exc),
+            "cp_leak": -1,
+            "loss_cause": "early_cap_fall",
+        }
+    finally:
+        if not job.get("keep_artifacts", False):
+            shutil.rmtree(gdir, ignore_errors=True)
+        else:
+            local_db.unlink(missing_ok=True)
+
+
+# ============================================================================
+# Suite Aggregation & `experiments/results.jsonl` Recording
+# ============================================================================
+def summarize_arm_rows(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Summarize per-difficulty metrics using `stats_ci` clustered CIs + Wilson CIs."""
+    by_diff: Dict[str, List[Mapping[str, Any]]] = collections.defaultdict(list)
+    for r in rows:
+        if r.get("rc", 0) == 0:
+            by_diff[str(r.get("difficulty", "unknown"))].append(r)
+
+    summary: Dict[str, Dict[str, Any]] = {}
+    for diff, group in sorted(by_diff.items()):
+        n = len(group)
+        off_w = sum(1 for r in group if r.get("official_win"))
+        nt_w = sum(1 for r in group if r.get("non_time_win"))
+        tm_w = sum(1 for r in group if r.get("time_win"))
+        rv_w = sum(1 for r in group if r.get("rival_win"))
+        vts_rk1 = sum(1 for r in group if int(r.get("zero_wonder_vts_rank", 6)) == 1)
+        w_lo, w_hi = wilson_ci_95(off_w, n)
+        nt_lo, nt_hi = wilson_ci_95(nt_w, n)
+
+        # Clustered bootstrap CI by map seed via stats_ci
+        seed_off: Dict[Any, List[float]] = collections.defaultdict(list)
+        seed_nt: Dict[Any, List[float]] = collections.defaultdict(list)
+        for r in group:
+            sid = f"{r.get('seed')}_{r.get('map', '')}"
+            seed_off[sid].append(1.0 if r.get("official_win") else 0.0)
+            seed_nt[sid].append(1.0 if r.get("non_time_win") else 0.0)
+        cb_m, cb_lo, cb_hi, _, _ = clustered_bootstrap_ci(seed_off, n_boot=2000)
+        cb_nt_m, cb_nt_lo, cb_nt_hi, _, _ = clustered_bootstrap_ci(seed_nt, n_boot=2000)
+
+        # Canonical stats_ci suite summary (VTS / Score / True Victory)
+        suite_view = [
+            {
+                "seed": r.get("seed"),
+                "map": r.get("map"),
+                "victory_type": r.get("victory_type"),
+                "vts_nn_won": 1.0 if int(r.get("zero_wonder_vts_rank", 6)) == 1 else 0.0,
+                "score_nn_won": 1.0 if int(r.get("score_rank", 6)) == 1 else 0.0,
+                "true_victory_nn_won": 1.0 if r.get("non_time_win") else 0.0,
+                "is_true_victory": bool(
+                    r.get("official_ended") and str(r.get("victory_type", "")).upper() not in ("TIME", "CUTOFF", "HARNESS_CUTOFF")
+                ),
+            }
+            for r in group
+        ]
+        suite_stats = summarize_suite_rows(suite_view, n_boot=1000)
+
+        summary[diff] = {
+            "n": n,
+            "official_wins": off_w,
+            "official_win_pct": round(100.0 * off_w / max(1, n), 1),
+            "official_win_wilson_ci95": [round(100.0 * w_lo, 1), round(100.0 * w_hi, 1)],
+            "official_win_clustered_ci": format_metric_ci(cb_m, cb_lo, cb_hi, as_pct=True),
+            "non_time_wins": nt_w,
+            "non_time_win_pct": round(100.0 * nt_w / max(1, n), 1),
+            "non_time_wilson_ci95": [round(100.0 * nt_lo, 1), round(100.0 * nt_hi, 1)],
+            "non_time_clustered_ci": format_metric_ci(cb_nt_m, cb_nt_lo, cb_nt_hi, as_pct=True),
+            "time_wins": tm_w,
+            "rival_win_pct": round(100.0 * rv_w / max(1, n), 1),
+            "vts_rank1_pct": round(100.0 * vts_rk1 / max(1, n), 1),
+            "mean_end_turn": round(statistics.mean(float(r.get("end_turn", 0)) for r in group), 1),
+            "mean_t100_cities": round(statistics.mean(float(r.get("t100_cities", 0)) for r in group), 2),
+            "mean_t100_workers": round(statistics.mean(float(r.get("t100_workers", 0)) for r in group), 2),
+            "mean_t200_sci": round(statistics.mean(float(r.get("t200_sci", 0)) for r in group), 1),
+            "mean_bankrupt_turns": round(statistics.mean(float(r.get("bankrupt_turns", 0)) for r in group), 2),
+            "mean_unhappy_turns": round(statistics.mean(float(r.get("unhappy_turns", 0)) for r in group), 2),
+            "apollo_done_count": sum(1 for r in group if r.get("apollo_done_turn") is not None or r.get("ss_launched")),
+            "ss_parts_offered_total": sum(int(r.get("ss_parts_offered", 0)) for r in group),
+            "ss_parts_picked_total": sum(int(r.get("ss_parts_picked", 0)) for r in group),
+            "ss_parts_added_mean": round(statistics.mean(float(r.get("ss_parts_added", 0)) for r in group), 2),
+            "ss_launched_count": sum(1 for r in group if r.get("ss_launched")),
+            "total_cp_leak": sum(max(0, int(r.get("cp_leak", 0))) for r in group),
+            "missing_audit_games": sum(1 for r in group if int(r.get("cp_leak", -1)) < 0),
+            "stats_ci_suite": {
+                "vts": suite_stats["vts"]["formatted"],
+                "score": suite_stats["score"]["formatted"],
+                "true_victory": suite_stats["true_victory"]["formatted"],
+                "completion_rate": round(100.0 * suite_stats["completion_rate"], 1),
+            },
+        }
+    return summary
+
+
+def summarize_fishtest_h2h(
+    cand_s0_rows: Sequence[Mapping[str, Any]],
+    champ_s0_rows: Sequence[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    """Paired Seat-0 H2H summary using `stats_ci.paired_delta_bootstrap_ci` + McNemar + Elo."""
+    c_by_s = {int(r["seed"]): r for r in cand_s0_rows if r.get("rc", 0) == 0 and r.get("summary_valid", True)}
+    h_by_s = {int(r["seed"]): r for r in champ_s0_rows if r.get("rc", 0) == 0 and r.get("summary_valid", True)}
+    common = sorted(set(c_by_s.keys()) & set(h_by_s.keys()))
+
+    pair_w = pair_l = pair_d = 0
+    seed_champ_win: Dict[int, List[float]] = {}
+    seed_cand_win: Dict[int, List[float]] = {}
+    for s in common:
+        cr, hr = c_by_s[s], h_by_s[s]
+        seed_cand_win[s] = [1.0 if cr.get("official_win") else 0.0]
+        seed_champ_win[s] = [1.0 if hr.get("official_win") else 0.0]
+        c_key = (1 if cr.get("official_win") else 0, -int(cr.get("zero_wonder_vts_rank", 6)))
+        h_key = (1 if hr.get("official_win") else 0, -int(hr.get("zero_wonder_vts_rank", 6)))
+        if c_key > h_key:
+            pair_w += 1
+        elif c_key < h_key:
+            pair_l += 1
+        else:
+            pair_d += 1
+
+    p_h2h = (pair_w + 0.5 * pair_d + 0.5) / max(1.0, len(common) + 1.0)
+    elo_delta = round(elo_from_winrate(p_h2h), 1)
+    paired_ci = paired_delta_bootstrap_ci(seed_champ_win, seed_cand_win, n_boot=3000)
+    mcnemar_p = exact_mcnemar_pvalue(pair_w, pair_l)
+    w_lo, w_hi = wilson_ci_95(pair_w, max(1, pair_w + pair_l)) if (pair_w + pair_l) > 0 else (0.0, 0.0)
+    return {
+        "n_pairs": len(common),
+        "paired_wld": [pair_w, pair_l, pair_d],
+        "decisive_win_wilson_ci95": [round(100.0 * w_lo, 1), round(100.0 * w_hi, 1)],
+        "elo_delta": elo_delta,
+        "mcnemar_p": round(mcnemar_p, 6),
+        "paired_win_ci": paired_ci,
+    }
+
+
+def append_experiment_result(
+    results_jsonl: Path,
+    *,
+    run_id: str,
+    run_name: str,
+    arch: str,
+    arm_summary: Mapping[str, Mapping[str, Any]],
+    gate: Mapping[str, Any],
+    manifest: Mapping[str, Any],
+    card: str = "",
+) -> Dict[str, Any]:
+    """Append one canonical experiment summary record to `experiments/results.jsonl`."""
+    def _wr(diff: str) -> Optional[float]:
+        d = arm_summary.get(diff)
+        return float(d["official_win_pct"]) if d else None
+
+    fair_wr = _wr("prince")
+    king_wr = _wr("king")
+    emp_wr = _wr("emperor")
+    imm_wr = _wr("immortal")
+    deity_wr = _wr("deity")
+    fair_elo = round(elo_from_winrate(fair_wr / 100.0), 1) if fair_wr is not None else None
+
+    total_n = sum(int(d.get("n", 0)) for d in arm_summary.values())
+    total_nt = sum(int(d.get("non_time_wins", 0)) for d in arm_summary.values())
+    non_time_wr = round(100.0 * total_nt / max(1, total_n), 1) if total_n > 0 else None
+
+    verdict = str(gate.get("verdict", "NO-PROMOTE"))
+    deity_cert = bool(gate.get("deity_certified", False))
+    status = "PROMOTED" if verdict == "PROMOTE" else "EVALUATED"
+    if deity_cert:
+        status = "DEITY_CERTIFIED"
+
+    parts = [f"mode={manifest.get('mode')} verdict={verdict}"]
+    for dname, lbl in (("prince", "FP"), ("king", "King"), ("emperor", "Emp"), ("immortal", "Imm"), ("deity", "Deity")):
+        if dname in arm_summary:
+            d = arm_summary[dname]
+            parts.append(
+                f"{lbl}={d['official_win_pct']:.1f}%(NT={d['non_time_win_pct']:.1f}%,bankr={d['mean_bankrupt_turns']:.1f}T)"
+            )
+    if gate.get("reasons"):
+        parts.append("gate=" + ",".join(str(x) for x in gate["reasons"]))
+
+    record: Dict[str, Any] = {
+        "id": run_id,
+        "name": run_name,
+        "arch": arch,
+        "brains": 1,
+        "fair_wr": fair_wr,
+        "fair_elo": fair_elo,
+        "king50_wr": None,
+        "king100_wr": king_wr,
+        "emp50_wr": None,
+        "emp100_wr": emp_wr,
+        "imm100_wr": imm_wr,
+        "deity100_wr": deity_wr,
+        "non_time_wr": non_time_wr,
+        "verdict": verdict,
+        "deity_certified": deity_cert,
+        "engine_hash": str(manifest.get("engine_hash", ""))[:16],
+        "db_hash": str(manifest.get("db_hash", ""))[:16],
+        "settler_keep_rate": None,
+        "ms_per_turn_mac": None,
+        "spot_cost_usd": None,
+        "status": status,
+        "summary": " | ".join(parts),
+        "card": card,
+    }
+    results_jsonl.parent.mkdir(parents=True, exist_ok=True)
+    with open(results_jsonl, "a", encoding="utf-8") as fp:
+        fp.write(json.dumps(record, separators=(",", ":")) + "\n")
+    return record
+
+
+# ============================================================================
+# CLI
+# ============================================================================
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="Unified Canonical Full-Control Evaluator, Failure-Mode Clusterer & Promotion Gate"
+    )
+    ap.add_argument(
+        "--mode",
+        choices=("sealed", "fishtest", "gpu_transfer"),
+        default="sealed",
+        help="Evaluation mode: sealed (360T genuine endings), fishtest (paired H2H + gate), or gpu_transfer (.pt/.cvfc -> real BNW)",
+    )
+    ap.add_argument("--binary", default="/home/guido/civ5-work/bin/civ5-headless-fc-pure-avx2")
+    ap.add_argument("--db-path", default="/home/guido/civ5-work/data/equal.db")
+    ap.add_argument("--lua-root", default="/home/guido/civ5-work/data/lua")
+    ap.add_argument("--m13-dir", default="/home/guido/civ5-work/fc_code/weights/milestones/m13_w2_ctrl_emp8")
+    ap.add_argument("--checkpoint", required=True, help="Challenger / target checkpoint (.cvfc or .pt)")
+    ap.add_argument("--champion", default="", help="Optional Champion baseline checkpoint (.cvfc or .pt) for paired Promotion Gate / Fishtest")
+    ap.add_argument("--tag", default="challenger", help="Run identifier / tag")
+    ap.add_argument("--arch", default="PureCivFormer Deep-128", help="Architecture label for experiments/results.jsonl")
+    ap.add_argument(
+        "--difficulties",
+        default="prince,king,emperor,immortal,deity",
+        help="Comma-separated difficulties (prince,king,emperor,immortal,deity,vs_m13; legacy FP/EMP/IMM also accepted)",
+    )
+    ap.add_argument("--maps", default=",".join(MAPS_DEFAULT), help="Comma-separated map scripts")
+    ap.add_argument("--seats", default="0", help="Comma-separated seats for FC agent (e.g. '0' or '0,1')")
+    ap.add_argument("--mirror-seats", action="store_true", help="Evaluate mirrored seats (0 and 1) per seed")
+    ap.add_argument("--seed-start", type=int, default=720001)
+    ap.add_argument("--n-seeds", type=int, default=18)
+    ap.add_argument("--turns", type=int, default=360)
+    ap.add_argument("--temp", type=float, default=0.0)
+    ap.add_argument("--feat-schema", type=int, default=2)
+    ap.add_argument("--workers", type=int, default=72)
+    ap.add_argument("--timeout", type=int, default=900)
+    ap.add_argument("--work-dir", default="/tmp/fc_eval_work")
+    ap.add_argument("--out-dir", required=True, help="Output directory for eval_games.jsonl & eval_summary.json")
+    ap.add_argument("--no-record-fct1", action="store_true", help="Disable .fct1 recording (faster, omits Rocketry/Apollo/SS candidate funnel)")
+    ap.add_argument("--keep-artifacts", action="store_true", help="Retain per-game CSV/audit/fct1 directories")
+    ap.add_argument("--sealed", action="store_true", help="Explicitly confirm touching sealed seeds 900001..900036")
+    # Promotion gate options
+    ap.add_argument("--gate-metric", choices=("non_time_win", "official_win"), default="non_time_win")
+    ap.add_argument("--target-difficulty", default="", help="Optional difficulty to filter the primary paired CI gate")
+    ap.add_argument("--max-fair-drop-pp", type=float, default=5.0)
+    ap.add_argument("--max-bankrupt-delta-turns", type=float, default=15.0)
+    ap.add_argument("--strict-zero-leak", action="store_true", help="Exit non-zero if any game has cp_leak != 0")
+    # GPU transfer options
+    ap.add_argument("--gpu-win-rate", type=float, default=None, help="Reported NativeCivRLGPUEnv win rate in [0, 1] for transfer-gap logging")
+    ap.add_argument("--gpu-non-time-win-rate", type=float, default=None, help="Reported NativeCivRLGPUEnv non-Time win rate in [0, 1]")
+    ap.add_argument("--gpu-metrics-json", default="", help="Optional JSON file with gpu_win_rate / gpu_non_time_win_rate")
+    # Experiment log recording
+    ap.add_argument("--record-result", action="store_true", help="Append run summary to experiments/results.jsonl")
+    ap.add_argument("--results-jsonl", default=str(REPO_ROOT / "experiments" / "results.jsonl"))
+    ap.add_argument("--card", default="", help="Optional markdown card path for results.jsonl")
+    return ap
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    export_dir = out_dir / "exported_cvfc"
+
+    # Guard sealed seeds 900001..900036 unless --sealed is explicitly passed
+    seeds = list(range(int(args.seed_start), int(args.seed_start) + int(args.n_seeds)))
+    if any(900001 <= s <= 900036 for s in seeds) and not args.sealed:
+        raise SystemExit("REFUSING to touch sealed seeds 900001..900036 without --sealed!")
+
+    diffs = [normalize_difficulty(d) for d in args.difficulties.split(",") if d.strip()]
+    maps = [m.strip() for m in args.maps.split(",") if m.strip()] or list(MAPS_DEFAULT)
+    seats = [0, 1] if args.mirror_seats else [int(x.strip()) for x in args.seats.split(",") if x.strip()]
+
+    # Resolve & verify .cvfc v1 checkpoints (auto-exporting .pt if needed)
+    cand_cvfc, cand_export = ensure_cvfc_v1(Path(args.checkpoint), export_dir)
+    champ_cvfc: Optional[Path] = None
+    champ_export: Optional[Dict[str, Any]] = None
+    if args.champion:
+        champ_cvfc, champ_export = ensure_cvfc_v1(Path(args.champion), export_dir)
+    elif args.mode == "fishtest":
+        raise SystemExit("--mode fishtest requires --champion <checkpoint>!")
+
+    # Pin binary, DB, and Lua tree SHA256 hashes
+    bin_path = Path(args.binary)
+    db_path = Path(args.db_path)
+    lua_root = Path(args.lua_root)
+    engine_hash = sha256_file(bin_path)
+    db_hash = sha256_file(db_path)
+    lua_hash = sha256_tree(lua_root)
+    lua_flags = _discover_lua_flags(lua_root)
+    m13_env = _discover_m13_env(Path(args.m13_dir) if args.m13_dir else None)
+
+    manifest = {
+        "mode": args.mode,
+        "tag": args.tag,
+        "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "checkpoint": str(args.checkpoint),
+        "checkpoint_cvfc": str(cand_cvfc),
+        "checkpoint_export": cand_export,
+        "champion": str(args.champion) if args.champion else None,
+        "champion_cvfc": str(champ_cvfc) if champ_cvfc else None,
+        "champion_export": champ_export,
+        "binary": str(bin_path),
+        "engine_hash": engine_hash,
+        "db_path": str(db_path),
+        "db_hash": db_hash,
+        "lua_root": str(lua_root),
+        "lua_hash": lua_hash,
+        "difficulties": diffs,
+        "maps": maps,
+        "seats": seats,
+        "seed_start": int(args.seed_start),
+        "n_seeds": int(args.n_seeds),
+        "turns": int(args.turns),
+        "temp": float(args.temp),
+        "sealed_confirmed": bool(args.sealed),
+    }
+
+    jobs: List[Dict[str, Any]] = []
+    base_job = {
+        "mode": args.mode,
+        "binary": str(bin_path),
+        "db_path": str(db_path),
+        "lua_flags": lua_flags,
+        "m13_env": m13_env,
+        "turns": int(args.turns),
+        "temp": float(args.temp),
+        "feat_schema": int(args.feat_schema),
+        "timeout": int(args.timeout),
+        "work_dir": str(args.work_dir),
+        "record_fct1": (not args.no_record_fct1),
+        "keep_artifacts": bool(args.keep_artifacts),
+        "engine_hash": engine_hash,
+        "db_hash": db_hash,
+        "lua_hash": lua_hash,
+    }
+
+    if args.mode == "fishtest":
+        assert champ_cvfc is not None
+        for i, s in enumerate(seeds):
+            mp = maps[i % len(maps)]
+            # Paired H2H mirrors (6-seat Prince symmetric FFA: Seat 0 vs 5x rival)
+            jobs.append({
+                **base_job,
+                "arm": "h2h_challenger",
+                "checkpoint_label": args.tag,
+                "weights": str(cand_cvfc),
+                "opp_weights": str(champ_cvfc),
+                "fc_mask": 63,
+                "seat": 0,
+                "difficulty": "h2h",
+                "opp_handicap": "HANDICAP_PRINCE",
+                "opp_handicap_pct": 100,
+                "vs_m13": False,
+                "seed": s,
+                "map": mp,
+            })
+            jobs.append({
+                **base_job,
+                "arm": "h2h_champion",
+                "checkpoint_label": "champion",
+                "weights": str(champ_cvfc),
+                "opp_weights": str(cand_cvfc),
+                "fc_mask": 63,
+                "seat": 0,
+                "difficulty": "h2h",
+                "opp_handicap": "HANDICAP_PRINCE",
+                "opp_handicap_pct": 100,
+                "vs_m13": False,
+                "seed": s,
+                "map": mp,
+            })
+            # Paired CP grounding across requested difficulties
+            for diff in diffs:
+                hcap, hpct, vs_m13 = DIFFICULTY_SPECS[diff]
+                for arm_name, lbl, wpath in (
+                    ("challenger", args.tag, str(cand_cvfc)),
+                    ("champion", "champion", str(champ_cvfc)),
+                ):
+                    jobs.append({
+                        **base_job,
+                        "arm": arm_name,
+                        "checkpoint_label": lbl,
+                        "weights": wpath,
+                        "opp_weights": "",
+                        "fc_mask": 1,
+                        "seat": 0,
+                        "difficulty": diff,
+                        "opp_handicap": hcap,
+                        "opp_handicap_pct": hpct,
+                        "vs_m13": vs_m13,
+                        "seed": s,
+                        "map": mp,
+                    })
+    else:
+        # `sealed` or `gpu_transfer`
+        arms: List[Tuple[str, str, str]] = [("challenger", args.tag, str(cand_cvfc))]
+        if champ_cvfc is not None:
+            arms.append(("champion", "champion", str(champ_cvfc)))
+        for arm_name, lbl, wpath in arms:
+            for diff in diffs:
+                hcap, hpct, vs_m13 = DIFFICULTY_SPECS[diff]
+                for i, s in enumerate(seeds):
+                    mp = maps[i % len(maps)]
+                    for seat in seats:
+                        jobs.append({
+                            **base_job,
+                            "arm": arm_name,
+                            "checkpoint_label": lbl,
+                            "weights": wpath,
+                            "opp_weights": "",
+                            "fc_mask": 1 << seat,
+                            "seat": seat,
+                            "difficulty": diff,
+                            "opp_handicap": hcap,
+                            "opp_handicap_pct": hpct,
+                            "vs_m13": vs_m13,
+                            "seed": s,
+                            "map": mp,
+                        })
+
+    t0 = time.monotonic()
+    print(
+        f"[fc_eval:{args.mode}] launching {len(jobs)} games (workers={min(args.workers, len(jobs))}, "
+        f"turns={args.turns}, engine={engine_hash[:12]}, db={db_hash[:12]})",
+        flush=True,
+    )
+    rows: List[Dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(args.workers, len(jobs)))) as ex:
+        for idx, r in enumerate(ex.map(run_single_eval_game, jobs), start=1):
+            rows.append(r)
+            if idx % 18 == 0 or idx == len(jobs):
+                print(f"[fc_eval:{args.mode}] {idx}/{len(jobs)} done in {time.monotonic() - t0:.1f}s", flush=True)
+    wall_s = round(time.monotonic() - t0, 1)
+
+    # Write per-game telemetry JSONL
+    games_jsonl = out_dir / "eval_games.jsonl"
+    with open(games_jsonl, "w", encoding="utf-8") as fp:
+        for r in rows:
+            fp.write(json.dumps(r, separators=(",", ":")) + "\n")
+
+    cand_cp_rows = [r for r in rows if r["arm"] == "challenger"]
+    champ_cp_rows = [r for r in rows if r["arm"] == "champion"]
+    cand_summary = summarize_arm_rows(cand_cp_rows)
+    champ_summary = summarize_arm_rows(champ_cp_rows) if champ_cp_rows else {}
+    failure_modes = cluster_failure_modes(cand_cp_rows)
+
+    gate = evaluate_promotion_gate(
+        cand_cp_rows,
+        champ_cp_rows if champ_cp_rows else None,
+        gate_metric=args.gate_metric,
+        target_difficulty=(args.target_difficulty or None),
+        max_fair_drop_pp=args.max_fair_drop_pp,
+        max_bankrupt_delta_turns=args.max_bankrupt_delta_turns,
+    )
+
+    h2h_summary = None
+    if args.mode == "fishtest":
+        h2h_cand = [r for r in rows if r["arm"] == "h2h_challenger"]
+        h2h_champ = [r for r in rows if r["arm"] == "h2h_champion"]
+        h2h_summary = summarize_fishtest_h2h(h2h_cand, h2h_champ)
+
+    transfer_summary = None
+    if args.mode == "gpu_transfer":
+        gpu_wr = args.gpu_win_rate
+        gpu_nt = args.gpu_non_time_win_rate
+        if args.gpu_metrics_json and Path(args.gpu_metrics_json).is_file():
+            gm = json.loads(Path(args.gpu_metrics_json).read_text(encoding="utf-8"))
+            if gpu_wr is None and gm.get("gpu_win_rate") is not None:
+                gpu_wr = float(gm["gpu_win_rate"])
+            if gpu_nt is None and gm.get("gpu_non_time_win_rate") is not None:
+                gpu_nt = float(gm["gpu_non_time_win_rate"])
+        transfer_summary = compute_gpu_transfer_gap(
+            cand_cp_rows, gpu_win_rate=gpu_wr, gpu_non_time_win_rate=gpu_nt
+        )
+
+    payload: Dict[str, Any] = {
+        "manifest": manifest,
+        "wall_s": wall_s,
+        "challenger_summary": cand_summary,
+        "champion_summary": champ_summary,
+        "failure_modes": failure_modes,
+        "promotion_gate": gate,
+        "fishtest_h2h": h2h_summary,
+        "gpu_transfer": transfer_summary,
+        "games_jsonl": str(games_jsonl),
+    }
+    summary_path = out_dir / "eval_summary.json"
+    summary_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    # Concise Markdown Report to stdout
+    print(f"\n=== FC_EVAL [{args.mode}] {args.tag} ({len(rows)} games in {wall_s}s) ===")
+    print("| diff | N | OffWin% (95% Wilson) | NonTime% | VTS_Rk1% | T100_C/W | T200_Sci | BankrT | Apollo/SS_Add/Launch | cp_leak |")
+    print("|---|---|---|---|---|---|---|---|---|---|")
+    for diff, d in cand_summary.items():
+        wlo, whi = d["official_win_wilson_ci95"]
+        print(
+            f"| {diff:8s} | {d['n']:2d} | {d['official_win_pct']:5.1f}% [{wlo:4.1f},{whi:4.1f}] | "
+            f"{d['non_time_win_pct']:5.1f}% | {d['vts_rank1_pct']:5.1f}% | "
+            f"{d['mean_t100_cities']:.2f}/{d['mean_t100_workers']:.1f} | {d['mean_t200_sci']:5.1f} | "
+            f"{d['mean_bankrupt_turns']:5.1f} | "
+            f"{d['apollo_done_count']}/{d['ss_parts_added_mean']:.1f}/{d['ss_launched_count']} | "
+            f"{d['total_cp_leak']} |"
+        )
+
+    print("\n=== FAILURE-MODE HISTOGRAM ===")
+    for diff, fm in failure_modes.items():
+        nz = {k: f"{v}({fm['pct'][k]:.0f}%)" for k, v in fm["counts"].items() if v > 0}
+        print(f"  {diff:8s}: {nz}")
+
+    if h2h_summary is not None:
+        print(
+            f"\n=== FISHTEST H2H === pairs={h2h_summary['n_pairs']} W/L/D={h2h_summary['paired_wld']} "
+            f"elo={h2h_summary['elo_delta']:+.1f} mcnemar_p={h2h_summary['mcnemar_p']:.4f}"
+        )
+
+    if transfer_summary is not None:
+        print(
+            f"\n=== GPU-VS-REAL-BNW TRANSFER === real_wr={transfer_summary['real_win_rate']*100:.1f}% "
+            f"gpu_wr={transfer_summary['gpu_win_rate']} gap_pp={transfer_summary['win_rate_transfer_gap_pp']} "
+            f"real_nt={transfer_summary['real_non_time_win_rate']*100:.1f}% nt_gap_pp={transfer_summary['non_time_transfer_gap_pp']}"
+        )
+
+    print(
+        f"\n=== PROMOTION GATE === VERDICT={gate['verdict']} "
+        f"tags={gate['certification_tags']} reasons={gate['reasons']}"
+    )
+
+    if args.record_result:
+        rec = append_experiment_result(
+            Path(args.results_jsonl),
+            run_id=args.tag,
+            run_name=f"{args.tag} ({args.mode})",
+            arch=args.arch,
+            arm_summary=cand_summary,
+            gate=gate,
+            manifest=manifest,
+            card=args.card,
+        )
+        print(f"[fc_eval] appended result id={rec['id']} to {args.results_jsonl}")
+
+    if args.strict_zero_leak and not gate["checks"].get("cp_leak_zero", False):
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

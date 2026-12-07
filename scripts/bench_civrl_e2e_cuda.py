@@ -552,8 +552,9 @@ def _run_inference_arm(
     score_fn = model.score_actions
     if use_compile:
         try:
-            encode_fn = torch.compile(model.encode_world, mode="reduce-overhead" if net_device.type == "cuda" else "default")
-            score_fn = torch.compile(model.score_actions, mode="reduce-overhead" if net_device.type == "cuda" else "default")
+            # Use mode="default" (Inductor kernel fusion without cudagraph buffer-overwrite conflicts across cached H_world)
+            encode_fn = torch.compile(model.encode_world, mode="default")
+            score_fn = torch.compile(model.score_actions, mode="default")
             compile_note = "compiled"
         except Exception as exc:
             compile_note = f"compile_fallback({type(exc).__name__})"
@@ -581,6 +582,8 @@ def _run_inference_arm(
             obs_n = env.obs
             dm_n = cur_dirty
 
+        if use_compile and net_device.type == "cuda" and hasattr(torch, "compiler") and hasattr(torch.compiler, "cudagraph_mark_step_begin"):
+            torch.compiler.cudagraph_mark_step_begin()
         with _autocast_ctx(net_device, use_bf16=use_bf16):
             ws = obs_n.get("world_side") if rel_key == "world_side" else None
             wr = obs_n.get("world_rel") if rel_key == "world_rel" else None

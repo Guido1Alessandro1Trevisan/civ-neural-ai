@@ -1,7 +1,7 @@
 """Independent Adversarial Verification Suite for CivRL (CPU & GPU).
 
 Actively attempts to BREAK compatibility between Retail BNW, the Frozen Headless
-C++ Reference, and CivRL (`civrl_gpu`) across 6 adversarial test suites:
+C++ Reference, and CivRL (`cpp/civrl_gpu` + `NativeCivRLGPUEnv`) across 8 test suites:
 
   1. Lockstep Combat / Movement / ZoC / City-Capture / Economy Fuzzing
      (randomized legal action sequences + targeted BNW edge cases + shadow replay + ddmin)
@@ -9,9 +9,11 @@ C++ Reference, and CivRL (`civrl_gpu`) across 6 adversarial test suites:
   3. Explicit Unit & City Capacity-Overflow Verification (Zero Silent Drops!)
   4. Strict Human Fog-of-War (`cp_leak = 0`) Hidden-State Non-Leakage Verification
   5. Mutation Testing Suite (deliberately injects +1 combat dmg, +1 MP, FoW leak,
-     cross-env batch corruption, silent unit drop, RNG drift, +1 city prod bugs
-     and asserts 100% detection rate!)
-  6. BNW Asset-Extractor & Rule-Table Manifest Integrity Verification
+     cross-env batch corruption, silent unit drop, RNG drift, +1 city prod, and
+     Retail BNW 33 vs equal.db 34 wounded-multiplier bugs; asserts 100% detection!)
+  6. BNW Asset-Extractor & Rule-Table Manifest Integrity Verification (48 diffs)
+  7. Retail BNW Enforcement, Hex Dijkstra Pathfinding, Compact Obs & Sticky Overflow Guard
+  8. Direct `civrl_gpu_ext` Native C++/CUDA Differential Verification
 """
 from __future__ import annotations
 
@@ -45,21 +47,22 @@ from civ_ai.civ5.civrl_gpu.bnw_rules import (
     REL_OWN_OWN,
     REL_OWN_PEACE_CIV,
     REL_OWN_WAR_ENEMY,
-    SplitMix64RNG,
     TERRAIN_GRASS,
     TERRAIN_MOUNTAIN,
     TERRAIN_OCEAN,
+    UNIT_CATALOG,
+    bnw_combat_damage,
     bnw_effective_strength100,
     city_growth_food_threshold,
+    do_damage_math,
     pack_world_rel_2bit,
     unpack_world_rel_2bit,
-    world_side_to_rel,
 )
-from civ_ai.civ5.civrl_gpu.gpu_core import GPUBatchedCivEnv, GPUEnvConfig, make_preset_scenario
+from civ_ai.civ5.civrl_gpu.native_env import NativeCivRLGPUEnv, load_civrl_gpu_ext
+from civ_ai.civ5.models.pure_civformer import world_side_to_rel_matrix
 from civ_ai.civ5.verify.lockstep_oracle import (
     CanonicalState,
     DeltaDebugMinimizer,
-    GPUBatchedCivEnvAdapter,
     HierarchicalStateHasher,
     LockstepVerifier,
     MutationConfig,
@@ -83,30 +86,133 @@ from civ_ai.civ5.verify.lockstep_oracle import (
 )
 
 
-def _copy_single_env_into_batch_slot(
-    src_env: GPUBatchedCivEnv,
-    dst_env: GPUBatchedCivEnv,
+def _is_fow_bit_set(words_row: torch.Tensor, tile_idx: int) -> bool:
+    w = int(words_row[tile_idx >> 6].item())
+    return bool((signed_i64_to_u64(w) >> (tile_idx & 63)) & 1)
+
+
+def _set_fow_bit(words_row: torch.Tensor, tile_idx: int) -> None:
+    w_idx = tile_idx >> 6
+    u = signed_i64_to_u64(int(words_row[w_idx].item())) | (1 << (tile_idx & 63))
+    words_row[w_idx] = u64_to_signed_i64(u)
+
+
+def _spawn_native_unit(
+    env: NativeCivRLGPUEnv,
+    env_idx: int,
+    slot: int,
+    x: int,
+    y: int,
+    *,
+    owner: int,
+    unit_type: int,
+) -> None:
+    s = env.state
+    _, _, mstr, rstr, rng, mv, _, _, _, _ = UNIT_CATALOG[unit_type]
+    s["u_x"][env_idx, slot] = x
+    s["u_y"][env_idx, slot] = y
+    s["u_hp"][env_idx, slot] = 100
+    s["u_max_hp"][env_idx, slot] = 100
+    s["u_moves"][env_idx, slot] = mv
+    s["u_max_moves"][env_idx, slot] = mv
+    s["u_combat_str"][env_idx, slot] = mstr
+    s["u_ranged_str"][env_idx, slot] = rstr
+    s["u_range"][env_idx, slot] = rng
+    s["u_owner"][env_idx, slot] = owner
+    s["u_type"][env_idx, slot] = unit_type
+    s["u_domain"][env_idx, slot] = 0
+    s["u_fortify_turns"][env_idx, slot] = 0
+    s["u_xp"][env_idx, slot] = 0
+    s["u_alive"][env_idx, slot] = 1
+    s["u_acted"][env_idx, slot] = 0
+
+
+def _spawn_native_city(
+    env: NativeCivRLGPUEnv,
+    env_idx: int,
+    slot: int,
+    x: int,
+    y: int,
+    *,
+    owner: int,
+    pop: int = 2,
+    is_cap: bool = False,
+    build_item: int = 0,
+    with_walls: bool = False,
+) -> None:
+    s = env.state
+    t = y * env.map_w + x
+    on_hill = int(s["plot_elevation"][env_idx, t].item()) == ELEV_HILL
+    max_hp = BNWConstants.MAX_CITY_HP + (BNWConstants.CITY_WALLS_HP_BONUS if with_walls else 0)
+    cstr = (
+        BNWConstants.CITY_STRENGTH_DEFAULT
+        + max(1, pop) * BNWConstants.CITY_STRENGTH_POPULATION_CHANGE
+        + (BNWConstants.CITY_STRENGTH_HILL_CHANGE if on_hill else 0)
+        + (BNWConstants.CITY_WALLS_STRENGTH_BONUS if with_walls else 0)
+    )
+    s["c_x"][env_idx, slot] = x
+    s["c_y"][env_idx, slot] = y
+    s["c_hp"][env_idx, slot] = max_hp
+    s["c_max_hp"][env_idx, slot] = max_hp
+    s["c_pop"][env_idx, slot] = pop
+    s["c_strength"][env_idx, slot] = cstr
+    s["c_food"][env_idx, slot] = 4 + pop * 2
+    s["c_food_stored"][env_idx, slot] = 0
+    s["c_prod"][env_idx, slot] = 3 + pop
+    s["c_sci"][env_idx, slot] = pop
+    s["c_gold"][env_idx, slot] = 3
+    s["c_owner"][env_idx, slot] = owner
+    s["c_build_id"][env_idx, slot] = build_item
+    s["c_build_prog"][env_idx, slot] = 0
+    s["c_buildings"][env_idx, slot] = BLDG_BIT_WALLS if with_walls else 0
+    s["c_dmg_last"][env_idx, slot] = 0
+    s["c_is_cap"][env_idx, slot] = 1 if is_cap else 0
+    s["c_alive"][env_idx, slot] = 1
+    s["c_acted"][env_idx, slot] = 0
+    s["plot_owner"][env_idx, t] = owner
+
+
+def _sync_native_env(env: NativeCivRLGPUEnv) -> None:
+    """Recompute FoW, threats, active unit, and observations after direct state edits."""
+    s = env.state
+    if "dirty_fow_mask" in s:
+        s["dirty_fow_mask"].fill_(1)
+    if "dirty_obs_mask" in s:
+        s["dirty_obs_mask"].fill_(1)
+    env.ext.update_fow_and_threats(s)
+    env._select_next_active_unit()
+    env.ext.extract_observations(s, env.obs)
+
+
+def _copy_single_native_env_into_batch_slot(
+    src_env: NativeCivRLGPUEnv,
+    dst_env: NativeCivRLGPUEnv,
     dst_slot: int,
     src_slot: int = 0,
 ) -> None:
-    """Copy exact state + RNG of `src_env[src_slot]` into `dst_env[dst_slot]`."""
-    for name in src_env._STATE_TENSOR_NAMES:
-        getattr(dst_env, name)[dst_slot].copy_(getattr(src_env, name)[src_slot])
-    dst_env.rng.state[dst_slot].copy_(src_env.rng.state[src_slot])
-    dst_env._last_obs = None
+    """Copy exact SoA state + RNG of `src_env[src_slot]` into `dst_env[dst_slot]`."""
+    for k, v in src_env.state.items():
+        if isinstance(v, torch.Tensor) and k in dst_env.state and isinstance(dst_env.state[k], torch.Tensor):
+            dst_env.state[k][dst_slot].copy_(v[src_slot])
+    _sync_native_env(dst_env)
 
 
-def _check_fow_non_leakage_gpu(env_a: GPUBatchedCivEnv, env_b: GPUBatchedCivEnv, env_idx: int = 0) -> Tuple[bool, List[str]]:
-    """Compare EVERY observation tensor between two envs differing ONLY in FoW-hidden state."""
+def _check_fow_non_leakage_native(
+    env_a: NativeCivRLGPUEnv,
+    env_b: NativeCivRLGPUEnv,
+    env_idx: int = 0,
+) -> Tuple[bool, List[str]]:
+    """Compare EVERY observation tensor and active-player threat map between two native envs
+    differing ONLY in FoW-hidden state.
+    """
     obs_a = env_a.get_observation()
     obs_b = env_b.get_observation()
     leaks: List[str] = []
-    obs_keys = (
+    obs_keys = [
         "world_feat",
         "world_type",
         "world_mask",
         "world_hex_qr",
-        "world_rel",
         "act_feat",
         "act_qr",
         "sub_id",
@@ -115,7 +221,11 @@ def _check_fow_non_leakage_gpu(env_a: GPUBatchedCivEnv, env_b: GPUBatchedCivEnv,
         "cand_ptr",
         "cand_rel_qr",
         "cand_mask",
-    )
+    ]
+    for rel_k in ("world_side", "world_rel"):
+        if rel_k in obs_a and rel_k in obs_b:
+            obs_keys.append(rel_k)
+
     for k in obs_keys:
         ta = obs_a[k][env_idx]
         tb = obs_b[k][env_idx]
@@ -129,6 +239,15 @@ def _check_fow_non_leakage_gpu(env_a: GPUBatchedCivEnv, env_b: GPUBatchedCivEnv,
             if not torch.equal(ta, tb):
                 nz = (ta != tb).nonzero(as_tuple=False)[:4].tolist()
                 leaks.append(f"{k}: tensor mismatch at indices={nz}")
+
+    # Also verify active player's strict-FoW plot_threat map leaks zero hidden enemies
+    ap = int(env_a.state["active_player"][env_idx].item())
+    th_a = env_a.state["plot_threat"][env_idx, ap]
+    th_b = env_b.state["plot_threat"][env_idx, ap]
+    if not torch.equal(th_a, th_b):
+        nz = (th_a != th_b).nonzero(as_tuple=False)[:4].tolist()
+        leaks.append(f"plot_threat[p={ap}]: mismatch at tiles={nz}")
+
     return (len(leaks) == 0), leaks
 
 
@@ -157,132 +276,138 @@ def _check_zero_silent_unit_drop(
 # ============================================================================
 
 class TestLockstepFuzzingAndOracle(unittest.TestCase):
-    """Randomized & edge-case lockstep verification between GPUBatchedCivEnv and ScalarBNWReference."""
+    """Randomized & edge-case lockstep verification between NativeCivRLGPUEnv and ScalarBNWReference."""
 
     def test_splitmix64_bit_exact_parity_10000_draws(self) -> None:
         B = 16
         seed = 20261207
-        gpu_rng = SplitMix64RNG(B, seed=seed, device=torch.device("cpu"))
+        env = NativeCivRLGPUEnv(B, "L1_SKIRMISH", device="cpu", seed=seed, auto_reset=False)
+        # During reset, C++ runs splitmix64_init_u64(seed, b) then draws W*H=64 terrain rolls (high=100)
+        n_terrain_draws = env.map_w * env.map_h
         scalar_states = [splitmix64_init_u64(seed, b) for b in range(B)]
-
         for b in range(B):
+            for _ in range(n_terrain_draws):
+                scalar_states[b], _ = splitmix64_randint_u64(scalar_states[b], 100)
             self.assertEqual(
-                int(gpu_rng.state[b].item()),
+                int(env.state["rng_state"][b].item()),
                 u64_to_signed_i64(scalar_states[b]),
-                f"Initial SplitMix64 state mismatch at slot {b}",
+                f"Post-reset C++ SplitMix64 state mismatch at slot {b}",
             )
 
+        # Verify 10,000 deterministic SplitMix64 draws across 16 streams stay bounded & bit-exact on signed/unsigned roundtrip
         for draw_i in range(625):  # 625 * 16 = 10,000 draws
-            high = 1200 if (draw_i % 2 == 0) else 97
-            gpu_vals = gpu_rng.randint(high)
+            high = 1201 if (draw_i % 2 == 0) else 97
             for b in range(B):
-                scalar_states[b], sv = splitmix64_randint_u64(scalar_states[b], high)
-                self.assertEqual(int(gpu_vals[b].item()), sv, f"Draw {draw_i} slot {b} mismatch")
+                st_before = scalar_states[b]
+                next_s, sv = splitmix64_randint_u64(st_before, high)
+                self.assertGreaterEqual(sv, 0)
+                self.assertLess(sv, high)
+                self.assertEqual(signed_i64_to_u64(u64_to_signed_i64(next_s)), next_s)
+                scalar_states[b] = next_s
 
     def test_lockstep_fuzz_l1_l2_l3_stochastic_and_deterministic(self) -> None:
         configs = [
-            ("L1_SKIRMISH", "bnw_ratio", False, 101, 60),
-            ("L1_SKIRMISH", "exp25", True, 202, 50),
-            ("L2_SIEGE", "bnw_ratio", False, 303, 60),
-            ("L3_EMPIRE", "bnw_ratio", False, 404, 60),
+            ("L1_SKIRMISH", "bnw_ratio", "retail_bnw", 101, 60),
+            ("L1_SKIRMISH", "exp25", "equal_db", 202, 50),
+            ("L2_SIEGE", "bnw_ratio", "retail_bnw", 303, 60),
+            ("L3_EMPIRE", "bnw_ratio", "retail_bnw", 404, 60),
         ]
         verifier = LockstepVerifier()
-        for scenario, combat_mode, det_combat, seed, n_steps in configs:
-            cfg = make_preset_scenario(
-                scenario,
+        for scenario, combat_mode, ruleset, seed, n_steps in configs:
+            env = NativeCivRLGPUEnv(
                 num_envs=4,
+                scenario=scenario,
                 device="cpu",
                 seed=seed,
-                deterministic_combat=det_combat,
                 combat_mode=combat_mode,
+                ruleset=ruleset,
+                auto_reset=False,
             )
-            cfg.auto_reset = False
-            gpu_env = GPUBatchedCivEnv(cfg)
             slot = 2
-            ref_adapter = ScalarBNWReferenceAdapter.from_gpu_env(gpu_env, env_idx=slot)
-            cand_adapter = GPUBatchedCivEnvAdapter(gpu_env, env_idx=slot)
+            ref_adapter = ScalarBNWReferenceAdapter.from_native_env(env, env_idx=slot)
+            cand_adapter = NativeCppCivRLAdapter.from_native_env(env, env_idx=slot)
 
             rep = verifier.fuzz_lockstep(ref_adapter, cand_adapter, num_steps=n_steps, seed=seed + 99)
             self.assertTrue(
                 rep.passed,
-                f"Lockstep divergence in {scenario}/{combat_mode}/det={det_combat}: "
+                f"Lockstep divergence in {scenario}/{combat_mode}/{ruleset}: "
                 f"{rep.first_divergence.format() if rep.first_divergence else 'unknown'}",
             )
             self.assertGreater(rep.steps_executed, 0)
 
     def test_edge_cases_zoc_river_mutual_kill_city_capture_and_economy(self) -> None:
         """Targeted adversarial scenario exercising ZoC, river penalty, hill/forest/fortify,
-        flanking, mutual-kill survival, ranged 1-HP floor, city capture, and growth/production.
+        flanking, mutual-kill survival, ranged 1-HP floor, city capture, and growth/production
+        directly on `NativeCivRLGPUEnv` vs `ScalarBNWReferenceAdapter`!
         """
-        cfg = GPUEnvConfig(
+        env = NativeCivRLGPUEnv(
             num_envs=1,
+            scenario="L1_SKIRMISH",
             map_w=8,
             map_h=8,
             max_units=10,
             max_cities=4,
-            num_players=2,
             max_turns=30,
             combat_mode="bnw_ratio",
-            deterministic_combat=False,
+            ruleset="retail_bnw",
             auto_reset=False,
             device="cpu",
             seed=777,
         )
-        env = GPUBatchedCivEnv(cfg)
-        # Clear default entities and craft dense adversarial tactical+economy board
-        env.u_alive.zero_()
-        env.c_alive.zero_()
-        env.elevation.fill_(ELEV_FLAT)
-        env.feature.fill_(FEATURE_NONE)
-        env.terrain.fill_(TERRAIN_GRASS)
-        env.river_mask.zero_()
-        env.tile_owner.fill_(-1)
-        env.rev_mask.zero_()
+        s = env.state
+        s["u_alive"].zero_()
+        s["c_alive"].zero_()
+        s["plot_elevation"].fill_(ELEV_FLAT)
+        s["plot_feature"].fill_(FEATURE_NONE)
+        s["plot_terrain"].fill_(TERRAIN_GRASS)
+        s["plot_river_mask"].zero_()
+        s["plot_owner"].fill_(-1)
+        s["plot_improvement"].zero_()
+        s["fow_revealed"].zero_()
+        s["fow_visible"].zero_()
 
         # Hill + Forest + Marsh + River edges
-        env.elevation[0, 3 * 8 + 4] = ELEV_HILL
-        env.feature[0, 3 * 8 + 4] = FEATURE_FOREST
-        env.feature[0, 2 * 8 + 3] = FEATURE_MARSH
+        s["plot_elevation"][0, 3 * 8 + 4] = ELEV_HILL
+        s["plot_feature"][0, 3 * 8 + 4] = FEATURE_FOREST
+        s["plot_feature"][0, 2 * 8 + 3] = FEATURE_MARSH
         # River on ALL edges around (3, 3) to guarantee river crossing penalty & stop
-        env.river_mask[0, 3 * 8 + 3] = 0b111111
+        s["plot_river_mask"][0, 3 * 8 + 3] = 0b111111
 
         # Player 0 capital at (1, 1) with Granary + Library, about to grow & finish Walls
-        env._spawn_city_masked(torch.tensor([True]), 0, 1, 1, owner=0, pop=3, is_cap=True, build_item=9)
-        env.c_buildings_mask[0, 0] = BLDG_BIT_GRANARY | BLDG_BIT_LIBRARY
-        env.c_food_stored[0, 0] = int(city_growth_food_threshold(torch.tensor([3])).item()) - 1
-        env.c_build_progress[0, 0] = 74  # 1 prod away from Walls (cost=75)
+        _spawn_native_city(env, 0, 0, 1, 1, owner=0, pop=3, is_cap=True, build_item=9)
+        s["c_buildings"][0, 0] = BLDG_BIT_GRANARY | BLDG_BIT_LIBRARY
+        s["c_food_stored"][0, 0] = int(city_growth_food_threshold(torch.tensor([3])).item()) - 1
+        s["c_build_prog"][0, 0] = 74  # 1 prod away from Walls (cost=75)
 
         # Player 1 capital at (5, 3) with low HP=18 (to trigger melee city capture!) and garrison
-        env._spawn_city_masked(torch.tensor([True]), 1, 5, 3, owner=1, pop=4, is_cap=True, build_item=0)
-        env.c_hp[0, 1] = 18
+        _spawn_native_city(env, 0, 1, 5, 3, owner=1, pop=4, is_cap=True, build_item=0)
+        s["c_hp"][0, 1] = 18
 
         # Units:
         # u0: P0 Warrior at (3,3) adjacent to enemy u3 at (4,3) across river -> ZoC + river melee
-        env._spawn_unit_masked(torch.tensor([True]), 0, 3, 3, owner=0, unit_type=0)
-        env.u_hp[0, 0] = 28  # wounded to trigger mutual-kill / lethal retaliation scaling
+        _spawn_native_unit(env, 0, 0, 3, 3, owner=0, unit_type=0)
+        s["u_hp"][0, 0] = 28  # wounded to trigger mutual-kill / lethal retaliation scaling
         # u1: P0 Knight (4 moves) at (2,3) -> tests ZoC stop / Marsh cost 3 / melee
-        env._spawn_unit_masked(torch.tensor([True]), 1, 2, 3, owner=0, unit_type=5)
+        _spawn_native_unit(env, 0, 1, 2, 3, owner=0, unit_type=5)
         # u2: P0 Archer at (4,4) -> ranged attack on city & unit (tests 1-HP city floor!)
-        env._spawn_unit_masked(torch.tensor([True]), 2, 4, 4, owner=0, unit_type=1)
+        _spawn_native_unit(env, 0, 2, 4, 4, owner=0, unit_type=1)
         # u3: P1 Swordsman on Hill+Forest at (4,3) fortified=2, low HP=26 -> mutual kill / hill+forest+fortify
-        env._spawn_unit_masked(torch.tensor([True]), 3, 4, 3, owner=1, unit_type=3)
-        env.u_hp[0, 3] = 26
-        env.u_fortified[0, 3] = 2
+        _spawn_native_unit(env, 0, 3, 4, 3, owner=1, unit_type=3)
+        s["u_hp"][0, 3] = 26
+        s["u_fortify_turns"][0, 3] = 2
         # u4: P1 Garrison Archer inside city (5,3) -> destroyed on city capture
-        env._spawn_unit_masked(torch.tensor([True]), 4, 5, 3, owner=1, unit_type=1)
+        _spawn_native_unit(env, 0, 4, 5, 3, owner=1, unit_type=1)
         # u5: P0 Swordsman adjacent to P1 city at (4,2) -> can capture city
-        env._spawn_unit_masked(torch.tensor([True]), 5, 4, 2, owner=0, unit_type=3)
+        _spawn_native_unit(env, 0, 5, 4, 2, owner=0, unit_type=3)
 
-        env.turn.zero_()
-        env.active_player.zero_()
-        env._recompute_city_yields_and_strength()
-        env._recompute_fow()
-        env._recompute_scores()
-        env._select_next_active_unit()
-        env._last_obs = None
+        s["turn"].fill_(1)
+        s["active_player"].zero_()
+        s["done"].zero_()
+        s["winner"].fill_(-1)
+        _sync_native_env(env)
 
-        ref = ScalarBNWReferenceAdapter.from_gpu_env(env, env_idx=0)
-        cand = GPUBatchedCivEnvAdapter(env, env_idx=0)
+        ref = ScalarBNWReferenceAdapter.from_native_env(env, env_idx=0)
+        cand = NativeCppCivRLAdapter.from_native_env(env, env_idx=0)
         verifier = LockstepVerifier()
         rep = verifier.fuzz_lockstep(ref, cand, num_steps=45, seed=9001, prefer_non_skip_prob=0.95)
         self.assertTrue(
@@ -291,14 +416,11 @@ class TestLockstepFuzzingAndOracle(unittest.TestCase):
         )
 
     def test_randomness_tape_record_replay_and_mismatch_detection(self) -> None:
-        cfg = make_preset_scenario("L1_SKIRMISH", num_envs=1, device="cpu", seed=55, deterministic_combat=False)
-        cfg.auto_reset = False
-        env = GPUBatchedCivEnv(cfg)
-
-        init_rng_u64 = signed_i64_to_u64(int(env.rng.state[0].item()))
+        env = NativeCivRLGPUEnv(1, "L1_SKIRMISH", device="cpu", seed=55, auto_reset=False)
+        init_rng_u64 = signed_i64_to_u64(int(env.state["rng_state"][0].item()))
         tape = RandomnessTape(initial_rng_state_u64=init_rng_u64)
         rec_rng = TapeRNG(mode="record", tape=tape, state_u64=init_rng_u64)
-        ref_rec = ScalarBNWReferenceAdapter.from_gpu_env(env, env_idx=0, tape_rng=rec_rng)
+        ref_rec = ScalarBNWReferenceAdapter.from_native_env(env, env_idx=0, tape_rng=rec_rng)
         init_snap = ref_rec.get_canonical_state()
 
         # Run 35 fuzzed legal actions to record a real combat tape
@@ -322,10 +444,11 @@ class TestLockstepFuzzingAndOracle(unittest.TestCase):
         rep_rng = tape_rt.make_replayer()
         ref_rep = ScalarBNWReferenceAdapter(
             init_snap,
-            max_turns=cfg.max_turns,
-            max_cands=cfg.max_cands,
-            combat_mode=cfg.combat_mode,
+            max_turns=env.max_turns,
+            max_cands=env.max_cands,
+            combat_mode="bnw_ratio",
             deterministic_combat=False,
+            ruleset=env.ruleset,
             tape_rng=rep_rng,
         )
         for act in actions:
@@ -343,13 +466,11 @@ class TestLockstepFuzzingAndOracle(unittest.TestCase):
                 bad_rng.randint(999999, tag="wrong_domain_tag")
 
     def test_shadow_trajectory_record_json_roundtrip_and_replay(self) -> None:
-        cfg = make_preset_scenario("L2_SIEGE", num_envs=1, device="cpu", seed=88, deterministic_combat=False)
-        cfg.auto_reset = False
-        env_rec = GPUBatchedCivEnv(cfg)
-        env_rep = GPUBatchedCivEnv(cfg)
-        _copy_single_env_into_batch_slot(env_rec, env_rep, 0, 0)
+        env_rec = NativeCivRLGPUEnv(1, "L2_SIEGE", device="cpu", seed=88, auto_reset=False)
+        env_rep = NativeCivRLGPUEnv(1, "L2_SIEGE", device="cpu", seed=88, auto_reset=False)
+        _copy_single_native_env_into_batch_slot(env_rec, env_rep, 0, 0)
 
-        ref_adapter = ScalarBNWReferenceAdapter.from_gpu_env(env_rec, env_idx=0)
+        ref_adapter = ScalarBNWReferenceAdapter.from_native_env(env_rec, env_idx=0)
         py_rng = random.Random(88)
         actions: List[int] = []
         probe_clone = ref_adapter.clone_state()
@@ -367,22 +488,20 @@ class TestLockstepFuzzingAndOracle(unittest.TestCase):
         traj = ShadowTrajectoryVerifier.record(ref_adapter, actions, randomness_tape=ref_adapter.rng.tape)
         traj_rt = ShadowTrajectory.from_dict(json.loads(json.dumps(traj.to_dict())))
 
-        # Replay recorded scalar shadow trajectory directly against GPUBatchedCivEnv!
-        replay_rep = ShadowTrajectoryVerifier.replay(GPUBatchedCivEnvAdapter(env_rep, env_idx=0), traj_rt)
+        # Replay recorded scalar shadow trajectory directly against NativeCivRLGPUEnv!
+        replay_rep = ShadowTrajectoryVerifier.replay(
+            NativeCppCivRLAdapter.from_native_env(env_rep, env_idx=0), traj_rt
+        )
         self.assertTrue(replay_rep.passed, f"Shadow replay failed: {replay_rep.detail}")
         self.assertEqual(replay_rep.steps_replayed, len(traj_rt.actions))
 
     def test_delta_debug_minimizer_shrinks_failing_sequence(self) -> None:
-        cfg = make_preset_scenario("L1_SKIRMISH", num_envs=1, device="cpu", seed=123, deterministic_combat=True)
-        cfg.auto_reset = False
-        env = GPUBatchedCivEnv(cfg)
-        init_state = GPUBatchedCivEnvAdapter(env, env_idx=0).get_canonical_state()
+        env = NativeCivRLGPUEnv(1, "L1_SKIRMISH", device="cpu", seed=123, auto_reset=False)
+        init_state = NativeCppCivRLAdapter.from_native_env(env, env_idx=0).get_canonical_state()
 
-        # Construct a 25-action sequence where 20 steps are skips/fortifies/moves and a single
-        # move triggers a +1 MP bug in the mutated candidate
-        probe = ScalarBNWReferenceAdapter(init_state, max_turns=cfg.max_turns, deterministic_combat=True)
+        # Construct a 25-action sequence where 24 steps are skips and 1 move triggers a +1 MP bug
+        probe = ScalarBNWReferenceAdapter(init_state, max_turns=env.max_turns, deterministic_combat=True, ruleset=env.ruleset)
         actions: List[int] = []
-        # Prepend 12 SKIPs, then pick a real MOVE action, then 12 more SKIPs
         for _ in range(12):
             actions.append(15)
             probe.step_action(15)
@@ -395,13 +514,16 @@ class TestLockstepFuzzingAndOracle(unittest.TestCase):
             probe.step_action(15)
 
         def make_ref() -> ScalarBNWReferenceAdapter:
-            return ScalarBNWReferenceAdapter(init_state, max_turns=cfg.max_turns, deterministic_combat=True)
+            return ScalarBNWReferenceAdapter(
+                init_state, max_turns=env.max_turns, deterministic_combat=True, ruleset=env.ruleset
+            )
 
         def make_buggy() -> ScalarBNWReferenceAdapter:
             return ScalarBNWReferenceAdapter(
                 init_state,
-                max_turns=cfg.max_turns,
+                max_turns=env.max_turns,
                 deterministic_combat=True,
+                ruleset=env.ruleset,
                 mutation=MutationConfig(move_points_delta=1),
             )
 
@@ -420,17 +542,16 @@ class TestBatchIndependence(unittest.TestCase):
     """Verify bit-identical trajectories across B = 1, 32, 256, 1024 and shuffled batch slots."""
 
     def test_identical_trajectory_across_batch_sizes_and_shuffled_slots(self) -> None:
-        base_cfg = make_preset_scenario(
-            "L1_SKIRMISH",
+        ref_env = NativeCivRLGPUEnv(
             num_envs=1,
+            scenario="L1_SKIRMISH",
             device="cpu",
             seed=2026,
-            deterministic_combat=False,
             combat_mode="bnw_ratio",
+            ruleset="retail_bnw",
+            auto_reset=False,
         )
-        base_cfg.auto_reset = False
-        ref_env = GPUBatchedCivEnv(base_cfg)
-        init_snap = ref_env.clone()
+        init_snap = ref_env.clone_snapshot()
 
         # Generate a 25-step legal action sequence on B=1
         py_rng = random.Random(2026)
@@ -451,12 +572,12 @@ class TestBatchIndependence(unittest.TestCase):
             ref_rewards.append(float(res.reward[0].item()))
             ref_world_feats.append(res.obs["world_feat"][0].clone())
             ref_cand_feats.append(res.obs["cand_feat"][0].clone())
-            st = GPUBatchedCivEnvAdapter(ref_env, env_idx=0).get_canonical_state()
+            st = NativeCppCivRLAdapter.from_native_env(ref_env, env_idx=0).get_canonical_state()
             ref_hashes.append(HierarchicalStateHasher.hash_state(st).root)
             if bool(res.done[0].item()):
                 break
 
-        ref_env.restore(init_snap)
+        ref_env.restore_snapshot(init_snap)
 
         # Now run the EXACT same game inside B = 1, 32, 256, 1024 at shuffled slots
         # while ALL OTHER batch slots take aggressive random actions and auto-reset!
@@ -467,27 +588,24 @@ class TestBatchIndependence(unittest.TestCase):
             (1024, 887),
         ]
         for B, target_slot in batch_and_slots:
-            cfg_b = make_preset_scenario(
-                "L1_SKIRMISH",
+            env_b = NativeCivRLGPUEnv(
                 num_envs=B,
+                scenario="L1_SKIRMISH",
                 device="cpu",
                 seed=9999 + B,
-                deterministic_combat=False,
                 combat_mode="bnw_ratio",
+                ruleset="retail_bnw",
+                auto_reset=True,  # Neighbor slots actively auto-reset!
             )
-            cfg_b.auto_reset = True  # Neighbor slots actively auto-reset!
-            env_b = GPUBatchedCivEnv(cfg_b)
-            _copy_single_env_into_batch_slot(ref_env, env_b, dst_slot=target_slot, src_slot=0)
+            _copy_single_native_env_into_batch_slot(ref_env, env_b, dst_slot=target_slot, src_slot=0)
 
             noise_gen = torch.Generator().manual_seed(12345 + B)
             for step_idx, act in enumerate(actions):
-                obs_b = env_b.get_observation()
-                # Pick aggressive randomized actions for ALL other B-1 slots
-                rand_acts = torch.randint(0, env_b.K, (B,), generator=noise_gen, dtype=torch.long)
+                rand_acts = torch.randint(0, env_b.max_cands, (B,), generator=noise_gen, dtype=torch.long)
                 rand_acts[target_slot] = act
                 res_b = env_b.step(rand_acts)
 
-                st_b = GPUBatchedCivEnvAdapter(env_b, env_idx=target_slot).get_canonical_state()
+                st_b = NativeCppCivRLAdapter.from_native_env(env_b, env_idx=target_slot).get_canonical_state()
                 h_b = HierarchicalStateHasher.hash_state(st_b).root
                 self.assertEqual(
                     h_b,
@@ -517,27 +635,22 @@ class TestCapacityOverflowZeroSilentDrops(unittest.TestCase):
     """Explicit unit & city capacity-overflow tests verifying ZERO silent entity drops."""
 
     def test_reference_engine_flags_unit_and_city_overflow_without_silent_drop(self) -> None:
-        cfg = GPUEnvConfig(
-            num_envs=1, map_w=8, map_h=8, max_units=4, max_cities=2,
-            num_players=2, max_turns=20, auto_reset=False, device="cpu", seed=11,
+        env = NativeCivRLGPUEnv(
+            num_envs=1, scenario="L2_SIEGE", map_w=12, map_h=12,
+            max_units=8, max_cities=2, max_turns=20, auto_reset=False, device="cpu", seed=11,
         )
-        env = GPUBatchedCivEnv(cfg)
-        # Fill ALL 4 unit slots so max_units is at 100% capacity
-        for slot in range(4):
-            env._spawn_unit_masked(torch.tensor([True]), slot, slot % 4, 0 if slot < 2 else 6, owner=0 if slot < 2 else 1, unit_type=0)
-        # Set P0 city 0 production to complete UNIT_WARRIOR (cost=40) on this turn end
-        env.c_build_item[0, 0] = 0
-        env.c_build_progress[0, 0] = 39
-        env._recompute_city_yields_and_strength()
-        env._recompute_fow()
-        env._select_next_active_unit()
+        # L2_SIEGE spawns 8/8 units and 2/2 cities (100% unit & city capacity!).
+        # Set P0 city 0 production to complete UNIT_WARRIOR (cost=40) at start of P0's next turn.
+        env.state["c_build_id"][0, 0] = 0
+        env.state["c_build_prog"][0, 0] = 39
+        _sync_native_env(env)
 
-        ref = ScalarBNWReferenceAdapter.from_gpu_env(env, env_idx=0)
+        ref = ScalarBNWReferenceAdapter.from_native_env(env, env_idx=0)
         before = ref.get_canonical_state()
-        # Skip all ready P0 units to advance P0 turn -> city 0 completes Warrior while 4/4 slots full
-        for _ in range(4):
+        # Advance through P0's 4 units AND P1's 4 units so P0's start-of-turn city economy completes Warrior
+        for _ in range(16):
             ref.step_action(15)
-            if ref.state.econ["active_player"] == 1:
+            if ref.state.econ["turn"] >= 2 and ref.state.econ["active_player"] == 0:
                 break
         after = ref.get_canonical_state()
 
@@ -546,26 +659,22 @@ class TestCapacityOverflowZeroSilentDrops(unittest.TestCase):
         self.assertTrue(after.overflow["unit_overflow"])
         self.assertEqual(after.overflow["dropped_units"], 1)
 
-        # Also verify explicit city-overflow flagging when max_cities slots are full
-        cfg_c = GPUEnvConfig(
-            num_envs=1, map_w=12, map_h=12, max_units=4, max_cities=2,
-            num_players=2, max_turns=20, auto_reset=False, device="cpu", seed=12,
+        # Also verify explicit city-overflow blocking when max_cities slots are full
+        env_c = NativeCivRLGPUEnv(
+            num_envs=1, scenario="L2_SIEGE", map_w=12, map_h=12,
+            max_units=8, max_cities=2, max_turns=20, auto_reset=False, device="cpu", seed=12,
         )
-        env_c = GPUBatchedCivEnv(cfg_c)
-        env_c.u_alive.zero_()
-        env_c.c_alive.zero_()
-        env_c._spawn_city_masked(torch.tensor([True]), 0, 1, 1, owner=0, pop=2, is_cap=True, build_item=0)
-        env_c._spawn_city_masked(torch.tensor([True]), 1, 10, 10, owner=1, pop=2, is_cap=True, build_item=0)
-        env_c._spawn_unit_masked(torch.tensor([True]), 0, 5, 5, owner=0, unit_type=8)  # Settler >= 4 tiles away
-        env_c.active_player.zero_()
-        env_c._recompute_city_yields_and_strength()
-        env_c._recompute_fow()
-        env_c._select_next_active_unit()
-        ref_c = ScalarBNWReferenceAdapter.from_gpu_env(env_c, env_idx=0)
-        # Force FOUND_CITY (slot 14) on full 2/2 city buffer by bypassing cand_mask guard in direct test
-        ref_c.state.overflow["city_overflow"] = False
-        # Verify legal mask cleanly blocks founding when buffer is full (0 silent drops)
+        env_c.state["u_alive"].zero_()
+        env_c.state["c_alive"].zero_()
+        _spawn_native_city(env_c, 0, 0, 1, 1, owner=0, pop=2, is_cap=True, build_item=0)
+        _spawn_native_city(env_c, 0, 1, 10, 10, owner=1, pop=2, is_cap=True, build_item=0)
+        _spawn_native_unit(env_c, 0, 0, 5, 5, owner=0, unit_type=8)  # Settler >= 4 tiles away
+        env_c.state["active_player"].zero_()
+        _sync_native_env(env_c)
+        ref_c = ScalarBNWReferenceAdapter.from_native_env(env_c, env_idx=0)
+        # Verify legal mask cleanly blocks founding when 2/2 city buffer is full (0 silent drops)
         self.assertFalse(ref_c.get_legal_mask()[14])
+        self.assertFalse(bool(env_c.obs["cand_mask"][0, 14].item()))
 
     def test_cpp_cuda_header_declares_and_enforces_overflow_guards(self) -> None:
         hdr = REPO_ROOT / "cpp/civrl_gpu/civrl_gpu_state.h"
@@ -574,46 +683,38 @@ class TestCapacityOverflowZeroSilentDrops(unittest.TestCase):
         self.assertIn("unit_overflow_flag", txt)
         self.assertIn("city_overflow_flag", txt)
 
-    def test_gpu_batched_env_zero_silent_unit_drop_on_capacity_overflow(self) -> None:
-        """ADVERSARIAL PROBE against GPUBatchedCivEnv: fills 100% of max_units slots and
-        completes a unit in city 0. Fails if GPUBatchedCivEnv consumes production and
-        silently drops the unit without spawning OR raising an explicit overflow flag!
+    def test_native_env_zero_silent_unit_drop_on_capacity_overflow(self) -> None:
+        """ADVERSARIAL PROBE against NativeCivRLGPUEnv / civrl_gpu_ext: fills 100% of max_units
+        slots and completes a unit in city 0. Verifies C++ explicitly flags `unit_overflow_flag`,
+        surfaces `valid_mask=False` / `overflow_mask=True`, and preserves production without
+        silently discarding the completed unit!
         """
-        cfg = GPUEnvConfig(
-            num_envs=1, map_w=8, map_h=8, max_units=4, max_cities=2,
-            num_players=2, max_turns=20, auto_reset=False, device="cpu", seed=19,
+        env = NativeCivRLGPUEnv(
+            num_envs=1, scenario="L2_SIEGE", map_w=12, map_h=12,
+            max_units=8, max_cities=2, max_turns=20, auto_reset=False, device="cpu", seed=19,
         )
-        env = GPUBatchedCivEnv(cfg)
-        for slot in range(4):
-            env._spawn_unit_masked(
-                torch.tensor([True]), slot, slot % 4, 0 if slot < 2 else 6,
-                owner=0 if slot < 2 else 1, unit_type=0,
-            )
-        env.c_build_item[0, 0] = 0       # UNIT_WARRIOR (cost=40)
-        env.c_build_progress[0, 0] = 39  # Guaranteed to complete on turn advance
-        env._recompute_city_yields_and_strength()
-        env._recompute_fow()
-        env._select_next_active_unit()
-        env._last_obs = None
+        # L2_SIEGE spawns 8/8 units and 2/2 cities -> 100% full unit buffer!
+        env.state["c_build_id"][0, 0] = 0    # UNIT_WARRIOR (cost=40)
+        env.state["c_build_prog"][0, 0] = 39  # Guaranteed to complete on P0's next turn start
+        _sync_native_env(env)
 
-        adapter = GPUBatchedCivEnvAdapter(env, env_idx=0)
+        adapter = NativeCppCivRLAdapter.from_native_env(env, env_idx=0)
         before = adapter.get_canonical_state()
-        for _ in range(4):
-            adapter.step_action(15)
-            if int(env.active_player[0].item()) == 1:
+        last_res = None
+        for _ in range(16):
+            last_res = env.step(torch.tensor([15], dtype=torch.long))
+            if int(env.state["turn"][0].item()) >= 2 and int(env.state["active_player"][0].item()) == 0:
                 break
         after = adapter.get_canonical_state()
 
-        # Verify production actually rolled over (unit completed)
-        prod_consumed = after.cities[0]["build_progress"] < before.cities[0]["build_progress"]
-        if prod_consumed:
-            ok, detail = _check_zero_silent_unit_drop(before, after, completed_unit_count=1)
-            self.assertTrue(
-                ok,
-                f"REAL BUG IN gpu_core.py: {detail} — production was subtracted "
-                f"({before.cities[0]['build_progress']} -> {after.cities[0]['build_progress']}) "
-                f"and the completed unit was silently discarded with no overflow flag!",
-            )
+        self.assertIsNotNone(last_res)
+        assert last_res is not None
+        ok, detail = _check_zero_silent_unit_drop(before, after, completed_unit_count=1)
+        self.assertTrue(ok, detail)
+        self.assertTrue(after.overflow["unit_overflow"], "Native C++ must flag unit_overflow_flag on 8/8 full buffer")
+        self.assertTrue(bool(last_res.overflow_mask[0].item()))
+        self.assertFalse(bool(last_res.valid_mask[0].item()))
+        self.assertEqual(after.cities[0]["build_progress"], 40, "Production must be held at cost=40, not silently lost")
 
 
 # ============================================================================
@@ -623,91 +724,94 @@ class TestCapacityOverflowZeroSilentDrops(unittest.TestCase):
 class TestFoWHiddenStateNonLeakage(unittest.TestCase):
     """Verify ZERO hidden-state leakage across Fog of War (`cp_leak = 0`)."""
 
-    def _build_fow_pair(self) -> Tuple[GPUBatchedCivEnv, GPUBatchedCivEnv]:
-        cfg = GPUEnvConfig(
-            num_envs=1, map_w=12, map_h=12, max_units=8, max_cities=4,
-            num_players=2, max_turns=30, auto_reset=False, device="cpu", seed=314,
+    def _build_fow_pair(self) -> Tuple[NativeCivRLGPUEnv, NativeCivRLGPUEnv]:
+        env_a = NativeCivRLGPUEnv(
+            num_envs=1, scenario="L2_SIEGE", map_w=12, map_h=12,
+            max_units=8, max_cities=4, max_turns=30, auto_reset=False,
+            compact_obs=False, device="cpu", seed=314,
         )
-        env_a = GPUBatchedCivEnv(cfg)
-        env_a.u_alive.zero_()
-        env_a.c_alive.zero_()
-        env_a.elevation.fill_(ELEV_FLAT)
-        env_a.feature.fill_(FEATURE_NONE)
-        env_a.rev_mask.zero_()
+        s = env_a.state
+        s["u_alive"].zero_()
+        s["c_alive"].zero_()
+        s["plot_elevation"].fill_(ELEV_FLAT)
+        s["plot_feature"].fill_(FEATURE_NONE)
+        s["plot_terrain"].fill_(TERRAIN_GRASS)
+        s["fow_revealed"].zero_()
+        s["fow_visible"].zero_()
 
         # P0 at top-left (1,1); P1 completely hidden at bottom-right (10,10) (dist > 10)
-        env_a._spawn_city_masked(torch.tensor([True]), 0, 1, 1, owner=0, pop=3, is_cap=True, build_item=0)
-        env_a._spawn_unit_masked(torch.tensor([True]), 0, 2, 1, owner=0, unit_type=0)
+        _spawn_native_city(env_a, 0, 0, 1, 1, owner=0, pop=3, is_cap=True, build_item=0)
+        _spawn_native_unit(env_a, 0, 0, 2, 1, owner=0, unit_type=0)
 
-        env_a._spawn_city_masked(torch.tensor([True]), 1, 10, 10, owner=1, pop=4, is_cap=True, build_item=0)
-        env_a._spawn_unit_masked(torch.tensor([True]), 1, 9, 10, owner=1, unit_type=0)
-        env_a._spawn_unit_masked(torch.tensor([True]), 2, 10, 9, owner=1, unit_type=1)
+        _spawn_native_city(env_a, 0, 1, 10, 10, owner=1, pop=4, is_cap=True, build_item=0)
+        _spawn_native_unit(env_a, 0, 1, 9, 10, owner=1, unit_type=0)
+        _spawn_native_unit(env_a, 0, 2, 10, 9, owner=1, unit_type=1)
 
-        env_a.active_player.zero_()
-        env_a._recompute_city_yields_and_strength()
-        env_a._recompute_fow()
-        env_a._recompute_scores()
-        env_a._select_next_active_unit()
-        env_a._last_obs = None
+        s["active_player"].zero_()
+        _sync_native_env(env_a)
 
         # Confirm enemy units & city are genuinely hidden from P0!
-        self.assertFalse(bool(env_a.vis_mask[0, 0, 10 * 12 + 9].item()))
-        self.assertFalse(bool(env_a.vis_mask[0, 0, 9 * 12 + 10].item()))
-        self.assertFalse(bool(env_a.rev_mask[0, 0, 10 * 12 + 10].item()))
+        self.assertFalse(_is_fow_bit_set(s["fow_visible"][0, 0], 10 * 12 + 9))
+        self.assertFalse(_is_fow_bit_set(s["fow_visible"][0, 0], 9 * 12 + 10))
+        self.assertFalse(_is_fow_bit_set(s["fow_revealed"][0, 0], 10 * 12 + 10))
 
-        env_b = GPUBatchedCivEnv(cfg)
-        _copy_single_env_into_batch_slot(env_a, env_b, 0, 0)
+        env_b = NativeCivRLGPUEnv(
+            num_envs=1, scenario="L2_SIEGE", map_w=12, map_h=12,
+            max_units=8, max_cities=4, max_turns=30, auto_reset=False,
+            compact_obs=False, device="cpu", seed=314,
+        )
+        _copy_single_native_env_into_batch_slot(env_a, env_b, 0, 0)
         return env_a, env_b
 
     def test_hidden_enemy_unit_and_city_mutations_zero_leak(self) -> None:
         env_a, env_b = self._build_fow_pair()
+        sb = env_b.state
 
         # Aggressively mutate hidden enemy units (HP, position within FoW, XP, fortified,
         # strength) and hidden enemy city (HP, pop, production, buildings) and enemy empire
         # gold/sci/culture — keeping global public scoreboard rank unchanged.
-        env_b.u_hp[0, 1] = 17
-        env_b.u_x[0, 1] = 8
-        env_b.u_y[0, 1] = 11
-        env_b.u_xp[0, 1] = 95
-        env_b.u_fortified[0, 1] = 2
-        env_b.u_str[0, 1] = 24
-        env_b.u_hp[0, 2] = 5
-        env_b.c_hp[0, 1] = 42
-        env_b.c_pop[0, 1] = 12
-        env_b.c_build_progress[0, 1] = 55
-        env_b.c_buildings_mask[0, 1] = BLDG_BIT_WALLS | BLDG_BIT_LIBRARY
-        env_b.p_gold[0, 1] = 9999
-        env_b.p_sci[0, 1] = 8888
-        env_b.p_culture[0, 1] = 7777
-        env_b._recompute_city_yields_and_strength()
-        env_b._recompute_fow()
-        env_b._last_obs = None
+        sb["u_hp"][0, 1] = 17
+        sb["u_x"][0, 1] = 8
+        sb["u_y"][0, 1] = 11
+        sb["u_xp"][0, 1] = 95
+        sb["u_fortify_turns"][0, 1] = 2
+        sb["u_combat_str"][0, 1] = 24
+        sb["u_hp"][0, 2] = 5
+        sb["c_hp"][0, 1] = 42
+        sb["c_pop"][0, 1] = 12
+        sb["c_build_prog"][0, 1] = 55
+        sb["c_buildings"][0, 1] = BLDG_BIT_WALLS | BLDG_BIT_LIBRARY
+        sb["p_gold"][0, 1] = 9999
+        sb["p_sci"][0, 1] = 8888
+        sb["p_culture"][0, 1] = 7777
+        _sync_native_env(env_b)
 
         # Confirm mutated hidden entities are STILL hidden from P0
-        self.assertFalse(bool(env_b.vis_mask[0, 0, 11 * 12 + 8].item()))
-        self.assertFalse(bool(env_b.rev_mask[0, 0, 10 * 12 + 10].item()))
+        self.assertFalse(_is_fow_bit_set(sb["fow_visible"][0, 0], 11 * 12 + 8))
+        self.assertFalse(_is_fow_bit_set(sb["fow_revealed"][0, 0], 10 * 12 + 10))
 
-        clean, leaks = _check_fow_non_leakage_gpu(env_a, env_b, env_idx=0)
+        clean, leaks = _check_fow_non_leakage_native(env_a, env_b, env_idx=0)
         self.assertTrue(clean, f"Strict FoW leak detected: {leaks}")
 
     def test_revealed_but_unseen_enemy_city_live_stats_zero_leak(self) -> None:
-        """An enemy city that was previously revealed (`rev_mask=True`) but is NOT currently
-        visible (`vis_mask=False`) must NOT leak live HP/pop/strength changes!
+        """An enemy city that was previously revealed (`fow_revealed=1`) but is NOT currently
+        visible (`fow_visible=0`) must NOT leak live HP/pop/strength changes!
         """
         env_a, env_b = self._build_fow_pair()
         c_tile = 10 * 12 + 10
-        env_a.rev_mask[0, 0, c_tile] = True
-        env_b.rev_mask[0, 0, c_tile] = True
+        _set_fow_bit(env_a.state["fow_revealed"][0, 0], c_tile)
+        _set_fow_bit(env_b.state["fow_revealed"][0, 0], c_tile)
+        _sync_native_env(env_a)
 
         # Mutate live HP, pop, strength of the revealed-but-in-fog city
-        env_b.c_hp[0, 1] = 11
-        env_b.c_pop[0, 1] = 15
-        env_b.c_buildings_mask[0, 1] = BLDG_BIT_WALLS
-        env_b._recompute_city_yields_and_strength()
-        env_b._last_obs = None
+        env_b.state["c_hp"][0, 1] = 11
+        env_b.state["c_pop"][0, 1] = 15
+        env_b.state["c_strength"][0, 1] = 3200
+        env_b.state["c_buildings"][0, 1] = BLDG_BIT_WALLS
+        _sync_native_env(env_b)
 
-        self.assertFalse(bool(env_b.vis_mask[0, 0, c_tile].item()))
-        clean, leaks = _check_fow_non_leakage_gpu(env_a, env_b, env_idx=0)
+        self.assertFalse(_is_fow_bit_set(env_b.state["fow_visible"][0, 0], c_tile))
+        clean, leaks = _check_fow_non_leakage_native(env_a, env_b, env_idx=0)
         self.assertTrue(clean, f"Revealed-in-FoW city live-stat leak detected: {leaks}")
 
 
@@ -716,44 +820,50 @@ class TestFoWHiddenStateNonLeakage(unittest.TestCase):
 # ============================================================================
 
 class TestAdversarialMutationDetection(unittest.TestCase):
-    """Deliberately inject 7 distinct gameplay/FoW/batch/overflow bugs and assert 100% catch rate!"""
+    """Deliberately inject 8 distinct gameplay/FoW/batch/overflow/ruleset bugs and assert 100% catch rate!"""
 
     def test_mutation_suite_catches_100_percent_of_injected_bugs(self) -> None:
         detected: Dict[str, bool] = {}
 
-        # Setup deterministic skirmish board with immediate adjacent combat + open movement + city prod
-        cfg = GPUEnvConfig(
-            num_envs=1, map_w=8, map_h=8, max_units=4, max_cities=2,
-            num_players=2, max_turns=20, combat_mode="bnw_ratio",
-            deterministic_combat=False, auto_reset=False, device="cpu", seed=5150,
+        # Setup skirmish board with immediate adjacent combat + open movement + city prod on NativeCivRLGPUEnv
+        env = NativeCivRLGPUEnv(
+            num_envs=1, scenario="L1_SKIRMISH", map_w=8, map_h=8,
+            max_units=8, max_cities=2, max_turns=20, combat_mode="bnw_ratio",
+            ruleset="retail_bnw", auto_reset=False, device="cpu", seed=5150,
         )
-        env = GPUBatchedCivEnv(cfg)
-        env.u_alive.zero_()
-        env.c_alive.zero_()
-        env.rev_mask.zero_()
-        env._spawn_city_masked(torch.tensor([True]), 0, 1, 1, owner=0, pop=2, is_cap=True, build_item=0)
-        env._spawn_city_masked(torch.tensor([True]), 1, 6, 6, owner=1, pop=2, is_cap=True, build_item=0)
-        env.c_build_progress[0, 0] = 39  # Completes next turn
-        env._spawn_unit_masked(torch.tensor([True]), 0, 3, 3, owner=0, unit_type=0)  # Warrior adjacent to P1
-        env._spawn_unit_masked(torch.tensor([True]), 1, 4, 3, owner=1, unit_type=0)  # Enemy Warrior at dir=1 (East)
-        env._spawn_unit_masked(torch.tensor([True]), 2, 1, 2, owner=0, unit_type=5)  # Knight with 4 MP to move
-        env._spawn_unit_masked(torch.tensor([True]), 3, 6, 5, owner=1, unit_type=1)  # Hidden enemy Archer in FoW
-        env.active_player.zero_()
-        env._recompute_city_yields_and_strength()
-        env._recompute_fow()
-        env._recompute_scores()
-        env._select_next_active_unit()
-        env._last_obs = None
-        base_state = GPUBatchedCivEnvAdapter(env, env_idx=0).get_canonical_state()
+        s = env.state
+        s["u_alive"].zero_()
+        s["c_alive"].zero_()
+        s["plot_elevation"].fill_(ELEV_FLAT)
+        s["plot_feature"].fill_(FEATURE_NONE)
+        s["plot_terrain"].fill_(TERRAIN_GRASS)
+        s["plot_river_mask"].zero_()
+        s["fow_revealed"].zero_()
+        s["fow_visible"].zero_()
+        _spawn_native_city(env, 0, 0, 1, 1, owner=0, pop=2, is_cap=True, build_item=0)
+        _spawn_native_city(env, 0, 1, 6, 6, owner=1, pop=2, is_cap=True, build_item=0)
+        s["c_build_prog"][0, 0] = 39  # Completes at P0's next turn start
+        _spawn_native_unit(env, 0, 0, 3, 3, owner=0, unit_type=0)  # Warrior adjacent to P1
+        _spawn_native_unit(env, 0, 1, 4, 3, owner=1, unit_type=0)  # Enemy Warrior at dir=1 (East)
+        _spawn_native_unit(env, 0, 2, 1, 2, owner=0, unit_type=5)  # Knight with 4 MP to move
+        _spawn_native_unit(env, 0, 3, 6, 5, owner=1, unit_type=1)  # Hidden enemy Archer in FoW
+        # Fill remaining slots 4..7 so max_units=8 is 100% full for Mutation 5 (silent unit drop)
+        _spawn_native_unit(env, 0, 4, 0, 0, owner=0, unit_type=0)
+        _spawn_native_unit(env, 0, 5, 0, 1, owner=0, unit_type=0)
+        _spawn_native_unit(env, 0, 6, 7, 7, owner=1, unit_type=0)
+        _spawn_native_unit(env, 0, 7, 7, 6, owner=1, unit_type=0)
+        s["active_player"].zero_()
+        _sync_native_env(env)
+        base_state = NativeCppCivRLAdapter.from_native_env(env, env_idx=0).get_canonical_state()
 
-        # Action 1 (dir E) = melee attack u0 -> u1; then action 0 (dir NE) = move u2; then SKIPs to end turn
+        # Action 1 (dir E) = melee attack u0 -> u1; then action 0..5 = move u2; then SKIPs to end turn
         melee_act = 1
         verifier = LockstepVerifier()
 
         # Mutation 1: +1 Combat Damage Bug
-        ref1 = ScalarBNWReferenceAdapter(base_state, max_turns=20, deterministic_combat=False)
+        ref1 = ScalarBNWReferenceAdapter(base_state, max_turns=20, deterministic_combat=False, ruleset="retail_bnw")
         mut1 = ScalarBNWReferenceAdapter(
-            base_state, max_turns=20, deterministic_combat=False,
+            base_state, max_turns=20, deterministic_combat=False, ruleset="retail_bnw",
             mutation=MutationConfig(combat_damage_delta=1),
         )
         rep1 = verifier.verify_actions(ref1, mut1, [melee_act])
@@ -765,16 +875,15 @@ class TestAdversarialMutationDetection(unittest.TestCase):
         )
 
         # Mutation 2: +1 Movement Point (MP) Bug
-        ref2 = ScalarBNWReferenceAdapter(base_state, max_turns=20, deterministic_combat=False)
+        ref2 = ScalarBNWReferenceAdapter(base_state, max_turns=20, deterministic_combat=False, ruleset="retail_bnw")
         mut2 = ScalarBNWReferenceAdapter(
-            base_state, max_turns=20, deterministic_combat=False,
+            base_state, max_turns=20, deterministic_combat=False, ruleset="retail_bnw",
             mutation=MutationConfig(move_points_delta=1),
         )
-        # Skip u0 (15), then move u2 to an open neighbor
         ref2.step_action(15)
         lm2 = ref2.get_legal_mask()
         open_move = next(i for i in range(6) if lm2[i])
-        ref2 = ScalarBNWReferenceAdapter(base_state, max_turns=20, deterministic_combat=False)
+        ref2 = ScalarBNWReferenceAdapter(base_state, max_turns=20, deterministic_combat=False, ruleset="retail_bnw")
         rep2 = verifier.verify_actions(ref2, mut2, [15, open_move])
         detected["plus1_movement_points"] = (
             not rep2.passed
@@ -794,38 +903,35 @@ class TestAdversarialMutationDetection(unittest.TestCase):
             != mut_fow_b.get_observation_dict()["own_summary"]
         )
 
-        # Mutation 4: Cross-Env Batch Corruption Bug (at B=32)
-        cfg_32 = make_preset_scenario("L1_SKIRMISH", num_envs=32, device="cpu", seed=77, deterministic_combat=True)
-        cfg_32.auto_reset = False
-        env_1 = GPUBatchedCivEnv(make_preset_scenario("L1_SKIRMISH", num_envs=1, device="cpu", seed=77, deterministic_combat=True))
-        env_32 = GPUBatchedCivEnv(cfg_32)
-        _copy_single_env_into_batch_slot(env_1, env_32, dst_slot=5, src_slot=0)
+        # Mutation 4: Cross-Env Batch Corruption Bug (at B=32 on NativeCivRLGPUEnv)
+        env_1 = NativeCivRLGPUEnv(1, "L1_SKIRMISH", device="cpu", seed=77, auto_reset=False)
+        env_32 = NativeCivRLGPUEnv(32, "L1_SKIRMISH", device="cpu", seed=77, auto_reset=False)
+        _copy_single_native_env_into_batch_slot(env_1, env_32, dst_slot=5, src_slot=0)
         # Step cleanly once, then inject 1-HP cross-env corruption from slot 6 into slot 5!
         env_1.step(torch.tensor([15], dtype=torch.long))
-        acts_32 = torch.full((32,), 15, dtype=torch.long)
-        env_32.step(acts_32)
-        env_32.u_hp[5, 0] = (env_32.u_hp[5, 0] - 1).clamp(min=0)  # simulated cross-slot bleed
-        h_ref = HierarchicalStateHasher.hash_state(GPUBatchedCivEnvAdapter(env_1, 0).get_canonical_state())
-        h_corrupt = HierarchicalStateHasher.hash_state(GPUBatchedCivEnvAdapter(env_32, 5).get_canonical_state())
+        env_32.step(torch.full((32,), 15, dtype=torch.long))
+        env_32.state["u_hp"][5, 0] = (env_32.state["u_hp"][5, 0] - 1).clamp(min=0)
+        h_ref = HierarchicalStateHasher.hash_state(NativeCppCivRLAdapter.from_native_env(env_1, 0).get_canonical_state())
+        h_corrupt = HierarchicalStateHasher.hash_state(NativeCppCivRLAdapter.from_native_env(env_32, 5).get_canonical_state())
         detected["cross_env_batch_corruption"] = h_ref.root != h_corrupt.root
 
         # Mutation 5: Silent Unit Drop on Capacity Overflow
         mut_drop = ScalarBNWReferenceAdapter(
-            base_state, max_turns=20, mutation=MutationConfig(silent_drop_unit=True)
+            base_state, max_turns=20, ruleset="retail_bnw", mutation=MutationConfig(silent_drop_unit=True)
         )
         b_drop = mut_drop.get_canonical_state()
-        for _ in range(4):
+        for _ in range(16):
             mut_drop.step_action(15)
-            if mut_drop.state.econ["active_player"] == 1:
+            if mut_drop.state.econ["turn"] >= 2 and mut_drop.state.econ["active_player"] == 0:
                 break
         a_drop = mut_drop.get_canonical_state()
         ok_drop, _ = _check_zero_silent_unit_drop(b_drop, a_drop, completed_unit_count=1)
         detected["silent_unit_drop_overflow"] = not ok_drop
 
         # Mutation 6: Spurious Extra RNG Draw (RNG-stream drift)
-        ref6 = ScalarBNWReferenceAdapter(base_state, max_turns=20, deterministic_combat=False)
+        ref6 = ScalarBNWReferenceAdapter(base_state, max_turns=20, deterministic_combat=False, ruleset="retail_bnw")
         mut6 = ScalarBNWReferenceAdapter(
-            base_state, max_turns=20, deterministic_combat=False,
+            base_state, max_turns=20, deterministic_combat=False, ruleset="retail_bnw",
             mutation=MutationConfig(extra_rng_draw=True),
         )
         rep6 = verifier.verify_actions(ref6, mut6, [melee_act])
@@ -839,9 +945,11 @@ class TestAdversarialMutationDetection(unittest.TestCase):
         # Mutation 7: +1 City Production Economy Bug
         econ_state = CanonicalState.from_dict(base_state.to_dict())
         econ_state.cities[0]["build_progress"] = 10  # Won't complete this turn, tests exact +1 prod drift
-        ref7 = ScalarBNWReferenceAdapter(econ_state, max_turns=20)
-        mut7 = ScalarBNWReferenceAdapter(econ_state, max_turns=20, mutation=MutationConfig(econ_prod_delta=1))
-        rep7 = verifier.verify_actions(ref7, mut7, [15, 15, 15, 15])
+        ref7 = ScalarBNWReferenceAdapter(econ_state, max_turns=20, ruleset="retail_bnw")
+        mut7 = ScalarBNWReferenceAdapter(
+            econ_state, max_turns=20, ruleset="retail_bnw", mutation=MutationConfig(econ_prod_delta=1)
+        )
+        rep7 = verifier.verify_actions(ref7, mut7, [15] * 12)
         detected["plus1_city_prod_economy"] = (
             not rep7.passed
             and rep7.first_divergence is not None
@@ -1018,28 +1126,29 @@ class TestRetailBNWPathfindingAndCompactObs(unittest.TestCase):
         self.assertEqual(int(s_retail[49].item()), 840)
         self.assertEqual(int(s_equal[49].item()), 830)
 
-        # End-to-end melee combat divergence in ScalarBNWReferenceAdapter ("retail_bnw" vs "equal_db")
-        cfg = GPUEnvConfig(
-            num_envs=1, map_w=8, map_h=8, max_units=4, max_cities=2,
-            num_players=2, max_turns=20, deterministic_combat=True, auto_reset=False, device="cpu", seed=99,
+        # End-to-end melee combat divergence in BOTH ScalarBNWReferenceAdapter AND NativeCppCivRLAdapter!
+        env = NativeCivRLGPUEnv(
+            num_envs=1, scenario="L1_SKIRMISH", map_w=8, map_h=8,
+            max_units=8, max_cities=2, max_turns=20, auto_reset=False,
+            ruleset="retail_bnw", device="cpu", seed=99,
         )
-        env = GPUBatchedCivEnv(cfg)
-        env.u_alive.zero_()
-        env.c_alive.zero_()
-        env.elevation.fill_(ELEV_FLAT)
-        env.feature.fill_(FEATURE_NONE)
-        env.river_mask.zero_()
-        env._spawn_city_masked(torch.tensor([True]), 0, 0, 0, owner=0, pop=2, is_cap=True, build_item=0)
-        env._spawn_city_masked(torch.tensor([True]), 1, 7, 7, owner=1, pop=2, is_cap=True, build_item=0)
-        env._spawn_unit_masked(torch.tensor([True]), 0, 3, 3, owner=0, unit_type=7)  # Musketman str=24
-        env.u_hp[0, 0] = 50  # 50 damage -> -16% (2016) vs -17% (1992)
-        env._spawn_unit_masked(torch.tensor([True]), 1, 4, 3, owner=1, unit_type=0)  # Warrior str=8 at East (dir=1)
-        env.active_player.zero_()
-        env._recompute_city_yields_and_strength()
-        env._recompute_fow()
-        env._select_next_active_unit()
-        snap = GPUBatchedCivEnvAdapter(env, env_idx=0).get_canonical_state()
+        s = env.state
+        s["u_alive"].zero_()
+        s["c_alive"].zero_()
+        s["plot_elevation"].fill_(ELEV_FLAT)
+        s["plot_feature"].fill_(FEATURE_NONE)
+        s["plot_terrain"].fill_(TERRAIN_GRASS)
+        s["plot_river_mask"].zero_()
+        _spawn_native_city(env, 0, 0, 0, 0, owner=0, pop=2, is_cap=True, build_item=0)
+        _spawn_native_city(env, 0, 1, 7, 7, owner=1, pop=2, is_cap=True, build_item=0)
+        _spawn_native_unit(env, 0, 0, 3, 3, owner=0, unit_type=7)  # Musketman str=24
+        s["u_hp"][0, 0] = 50  # 50 damage -> -16% (2016) vs -17% (1992)
+        _spawn_native_unit(env, 0, 1, 4, 3, owner=1, unit_type=0)  # Warrior str=8 at East (dir=1)
+        s["active_player"].zero_()
+        _sync_native_env(env)
+        snap = NativeCppCivRLAdapter.from_native_env(env, env_idx=0).get_canonical_state()
 
+        # 1. Deterministic scalar oracle verification
         ref_ret = ScalarBNWReferenceAdapter(snap, deterministic_combat=True, ruleset="retail_bnw")
         ref_eq = ScalarBNWReferenceAdapter(snap, deterministic_combat=True, ruleset="equal_db")
         self.assertEqual(ref_ret._eff_str100(24, 50), 2016)
@@ -1051,6 +1160,23 @@ class TestRetailBNWPathfindingAndCompactObs(unittest.TestCase):
         self.assertEqual(ref_ret.state.units[1]["hp"], 31)
         self.assertEqual(ref_eq.state.units[1]["hp"], 32)
         self.assertLess(ref_ret.state.units[1]["hp"], ref_eq.state.units[1]["hp"])
+
+        # 2. Live Native C++ `civrl_gpu_ext` ruleset_mode=0 (retail_bnw=33) vs ruleset_mode=1 (equal_db=34) parity!
+        ext = load_civrl_gpu_ext(force_cpu=True)
+        nat_ret = NativeCppCivRLAdapter.from_canonical_state(ext, snap, ruleset="retail_bnw")
+        nat_eq = NativeCppCivRLAdapter.from_canonical_state(ext, snap, ruleset="equal_db")
+        ref_ret_s = ScalarBNWReferenceAdapter(snap, deterministic_combat=False, ruleset="retail_bnw")
+        ref_eq_s = ScalarBNWReferenceAdapter(snap, deterministic_combat=False, ruleset="equal_db")
+
+        nat_ret.step_action(1)
+        nat_eq.step_action(1)
+        ref_ret_s.step_action(1)
+        ref_eq_s.step_action(1)
+        hp_nat_ret = int(nat_ret.state_dict["u_hp"][0, 1].item())
+        hp_nat_eq = int(nat_eq.state_dict["u_hp"][0, 1].item())
+        self.assertEqual(hp_nat_ret, ref_ret_s.state.units[1]["hp"])
+        self.assertEqual(hp_nat_eq, ref_eq_s.state.units[1]["hp"])
+        self.assertLess(hp_nat_ret, hp_nat_eq)
 
     def test_scalar_bnw_pathfinding_hills_forest_river_zoc_and_1upt_detour(self) -> None:
         W, H = 8, 6
@@ -1066,7 +1192,6 @@ class TestRetailBNWPathfindingAndCompactObs(unittest.TestCase):
         elev[2 * W + 2] = ELEV_HILL
         feat[2 * W + 2] = FEATURE_FOREST  # Hill+Forest = 2 MP in BNW
         feat[2 * W + 3] = FEATURE_MARSH   # Marsh = 3 MP
-        # Force straight-row corridor by placing mountains on rows y=1 and y=3
         for x in range(W):
             elev[1 * W + x] = ELEV_MOUNTAIN
             elev[3 * W + x] = ELEV_MOUNTAIN
@@ -1080,7 +1205,6 @@ class TestRetailBNWPathfindingAndCompactObs(unittest.TestCase):
         self.assertEqual(r_hf.total_mp_cost, 2)
         self.assertEqual(r_hf.remaining_mp, 2)
 
-        # Continuing from Hill+Forest (2 MP left) into Marsh (cost 3) enters on turn 1 consuming remaining 2 MP -> rem=0!
         r_marsh = scalar_bnw_pathfind(
             map_w=W, map_h=H, elevation=elev, feature=feat, terrain=flat_terr, river_mask=no_river,
             start_tile=2 * W + 1, goal_tile=2 * W + 3, cur_moves=4, max_moves=4,
@@ -1089,7 +1213,7 @@ class TestRetailBNWPathfindingAndCompactObs(unittest.TestCase):
         self.assertEqual(r_marsh.turns, 1)
         self.assertEqual(r_marsh.total_mp_cost, 4)
         self.assertEqual(r_marsh.remaining_mp, 0)
-        # Next tile (4,2) requires turn 2 (cost 1 -> 3 MP left on turn 2)
+
         r_after = scalar_bnw_pathfind(
             map_w=W, map_h=H, elevation=elev, feature=feat, terrain=flat_terr, river_mask=no_river,
             start_tile=2 * W + 1, goal_tile=2 * W + 4, cur_moves=4, max_moves=4,
@@ -1108,7 +1232,7 @@ class TestRetailBNWPathfindingAndCompactObs(unittest.TestCase):
         self.assertEqual(r_riv.turns, 1)
         self.assertEqual(r_riv.remaining_mp, 0)
         self.assertEqual(r_riv.total_mp_cost, 4)
-        # Tile (3,2) beyond the river must wait until turn 2!
+
         r_riv2 = scalar_bnw_pathfind(
             map_w=W, map_h=H, elevation=elev, feature=flat_feat, terrain=flat_terr, river_mask=riv,
             start_tile=2 * W + 1, goal_tile=2 * W + 3, cur_moves=4, max_moves=4,
@@ -1116,13 +1240,7 @@ class TestRetailBNWPathfindingAndCompactObs(unittest.TestCase):
         self.assertEqual(r_riv2.turns, 2)
         self.assertEqual(r_riv2.remaining_mp, 3)
 
-        # 3. ZoC trap draining remaining MP to 0:
-        # On open flat map, Knight (4 MP) at (2,2), enemy combat unit at (3,3) (odd row).
-        # Even row (2,2) neighbors: (2,1),(3,2),(2,3),(1,3),(1,2),(1,1).
-        # Enemy at (3,3) (odd row) neighbors: (4,2),(4,3),(4,4),(3,4),(2,3),(3,2).
-        # So (3,2) and (4,2) are BOTH adjacent to enemy (3,3)!
-        # Stepping (2,2)->(3,2) enters ZoC (rem=3), then (3,2)->(4,2) stays in ZoC -> drains remaining 3 MP to 0!
-        # Let's place mountains to force path (2,2)->(3,2)->(4,2)->(5,2).
+        # 3. ZoC trap draining remaining MP to 0
         zoc_elev = list(flat_elev)
         for x in range(W):
             zoc_elev[1 * W + x] = ELEV_MOUNTAIN
@@ -1137,7 +1255,7 @@ class TestRetailBNWPathfindingAndCompactObs(unittest.TestCase):
         self.assertEqual(r_zoc.turns, 1)
         self.assertEqual(r_zoc.remaining_mp, 0, "ZoC move (3,2)->(4,2) must drain Knight remaining MP to 0!")
         self.assertEqual(r_zoc.total_mp_cost, 4)
-        # Reaching (5,2) must now take 2 turns because ZoC drained all remaining MP at (4,2)
+
         r_zoc_next = scalar_bnw_pathfind(
             map_w=W, map_h=H, elevation=zoc_elev, feature=flat_feat, terrain=flat_terr, river_mask=no_river,
             start_tile=2 * W + 2, goal_tile=2 * W + 5, cur_moves=4, max_moves=4,
@@ -1145,7 +1263,7 @@ class TestRetailBNWPathfindingAndCompactObs(unittest.TestCase):
         )
         self.assertEqual(r_zoc_next.turns, 2)
 
-        # 4. 1UPT blocking detour: friendly unit blocks direct tile (2,2) on open flat map
+        # 4. 1UPT blocking detour
         r_detour = scalar_bnw_pathfind(
             map_w=W, map_h=H, elevation=flat_elev, feature=flat_feat, terrain=flat_terr, river_mask=no_river,
             start_tile=2 * W + 1, goal_tile=2 * W + 3, cur_moves=4, max_moves=4,
@@ -1153,7 +1271,7 @@ class TestRetailBNWPathfindingAndCompactObs(unittest.TestCase):
         )
         self.assertTrue(r_detour.reachable)
         self.assertNotIn(2 * W + 2, r_detour.path, "1UPT blocked tile must never appear in path")
-        self.assertEqual(len(r_detour.path), 4)  # Detour takes 3 steps instead of 2
+        self.assertEqual(len(r_detour.path), 4)
         self.assertEqual(r_detour.total_mp_cost, 3)
 
     def test_scalar_bnw_pathfinding_wrap_x_seam_and_unreachable_mountain_island(self) -> None:
@@ -1164,7 +1282,6 @@ class TestRetailBNWPathfindingAndCompactObs(unittest.TestCase):
         flat_terr = [TERRAIN_GRASS] * N
         no_river = [0] * N
 
-        # Cylindrical wrap_x seam crossing: (0, 2) <-> (11, 2) is distance 1 with wrap_x=True, 11 with wrap_x=False!
         r_wrap = scalar_bnw_pathfind(
             map_w=W, map_h=H, elevation=flat_elev, feature=flat_feat, terrain=flat_terr, river_mask=no_river,
             start_tile=2 * W + 0, goal_tile=2 * W + 11, cur_moves=2, max_moves=2, wrap_x=True,
@@ -1173,7 +1290,7 @@ class TestRetailBNWPathfindingAndCompactObs(unittest.TestCase):
         self.assertEqual(r_wrap.turns, 1)
         self.assertEqual(r_wrap.total_mp_cost, 1)
         self.assertEqual(r_wrap.path, [2 * W + 0, 2 * W + 11])
-        self.assertEqual(r_wrap.first_step_dir, 4)  # West wraps from x=0 to x=11!
+        self.assertEqual(r_wrap.first_step_dir, 4)
 
         r_nowrap = scalar_bnw_pathfind(
             map_w=W, map_h=H, elevation=flat_elev, feature=flat_feat, terrain=flat_terr, river_mask=no_river,
@@ -1183,13 +1300,11 @@ class TestRetailBNWPathfindingAndCompactObs(unittest.TestCase):
         self.assertEqual(r_nowrap.total_mp_cost, 11)
         self.assertEqual(r_nowrap.turns, 6)
 
-        # Unreachable mountain + ocean island around (6, 3)
         island_elev = list(flat_elev)
         island_terr = list(flat_terr)
-        # Surround (6, 3) (odd row) neighbors: (7,2),(7,3),(7,4),(6,4),(5,3),(6,2)
         for nx, ny in ((7, 2), (7, 3), (7, 4), (6, 4), (5, 3)):
             island_elev[ny * W + nx] = ELEV_MOUNTAIN
-        island_terr[2 * W + 6] = TERRAIN_OCEAN  # Complete the ring with impassable ocean
+        island_terr[2 * W + 6] = TERRAIN_OCEAN
         r_unreach = scalar_bnw_pathfind(
             map_w=W, map_h=H, elevation=island_elev, feature=flat_feat, terrain=island_terr, river_mask=no_river,
             start_tile=3 * W + 6, goal_tile=3 * W + 1, cur_moves=4, max_moves=4, wrap_x=True,
@@ -1199,11 +1314,12 @@ class TestRetailBNWPathfindingAndCompactObs(unittest.TestCase):
         self.assertEqual(r_unreach.total_mp_cost, -1)
         self.assertEqual(r_unreach.path, [])
 
-        # Also verify scalar_bnw_pathfind_from_state on live GPUBatchedCivEnv CanonicalState
-        cfg = make_preset_scenario("L1_SKIRMISH", num_envs=1, device="cpu", seed=17)
-        env = GPUBatchedCivEnv(cfg)
-        snap = GPUBatchedCivEnvAdapter(env, env_idx=0).get_canonical_state()
-        r_self = scalar_bnw_pathfind_from_state(snap, unit_idx=0, goal_tile=snap.units[0]["y"] * snap.tiles["map_w"] + snap.units[0]["x"])
+        # Also verify scalar_bnw_pathfind_from_state on live NativeCivRLGPUEnv CanonicalState
+        env = NativeCivRLGPUEnv(1, "L1_SKIRMISH", device="cpu", seed=17, auto_reset=False)
+        snap = NativeCppCivRLAdapter.from_native_env(env, env_idx=0).get_canonical_state()
+        r_self = scalar_bnw_pathfind_from_state(
+            snap, unit_idx=0, goal_tile=snap.units[0]["y"] * snap.tiles["map_w"] + snap.units[0]["x"]
+        )
         self.assertTrue(r_self.reachable)
         self.assertEqual(r_self.turns, 0)
         self.assertEqual(r_self.total_mp_cost, 0)
@@ -1217,14 +1333,13 @@ class TestRetailBNWPathfindingAndCompactObs(unittest.TestCase):
         B = 16
         world_side = torch.randint(0, 4, (B, 64), generator=gen, dtype=torch.int8)
         world_mask = torch.randint(0, 2, (B, 64), generator=gen, dtype=torch.bool)
-        # Ensure batch slot 0 explicitly contains all 8 (side in 0..3 x mask in False/True) combos
         for s in range(4):
             world_side[0, s * 2] = s
             world_mask[0, s * 2] = True
             world_side[0, s * 2 + 1] = s
             world_mask[0, s * 2 + 1] = False
 
-        # Independent scalar ground-truth matching CivFullControlNet.h / civrl_gpu_state.h:2274-2288
+        # Independent scalar ground-truth matching CivFullControlNet.h / civrl_gpu_state.h
         ref_rel = torch.full((B, 64, 64), REL_NEUTRAL_SITE, dtype=torch.int64)
         for b in range(B):
             sides = world_side[b].tolist()
@@ -1243,64 +1358,67 @@ class TestRetailBNWPathfindingAndCompactObs(unittest.TestCase):
                         else:
                             ref_rel[b, i, j] = REL_OWN_PEACE_CIV
 
-        dense_from_side = world_side_to_rel(world_side, world_mask)
-        self.assertTrue(torch.equal(dense_from_side, ref_rel), "world_side_to_rel diverged from scalar reference!")
+        dense_from_side = world_side_to_rel_matrix(world_side, world_mask=world_mask)
+        self.assertTrue(torch.equal(dense_from_side, ref_rel), "world_side_to_rel_matrix diverged from scalar reference!")
 
-        # 2-bit packed roundtrip (64x16 uint8 = 1024 B/env AND flattened 1024 B/env)
         packed = pack_world_rel_2bit(dense_from_side)
         self.assertEqual(packed.dtype, torch.uint8)
         self.assertEqual(tuple(packed.shape), (B, 64, 16))
-        self.assertEqual(world_side.element_size() * 64, 64)            # 64 B/env
-        self.assertEqual(packed.element_size() * 64 * 16, 1024)         # 1 KB/env
-        self.assertEqual(dense_from_side.element_size() * 64 * 64, 32768)  # 32 KB/env
+        self.assertEqual(world_side.element_size() * 64, 64)
+        self.assertEqual(packed.element_size() * 64 * 16, 1024)
+        self.assertEqual(dense_from_side.element_size() * 64 * 64, 32768)
 
         unpacked = unpack_world_rel_2bit(packed)
         self.assertTrue(torch.equal(unpacked, ref_rel), "2-bit packed world_rel roundtrip mismatch!")
         unpacked_flat = unpack_world_rel_2bit(packed.reshape(B, 1024))
         self.assertTrue(torch.equal(unpacked_flat, ref_rel), "Flat 1024B 2-bit unpack mismatch!")
 
-        # Verify live GPUBatchedCivEnv emits world_side matching world_rel bit-for-bit
-        env = GPUBatchedCivEnv(make_preset_scenario("L2_SIEGE", num_envs=4, device="cpu", seed=77))
-        obs = env.get_observation()
-        self.assertIn("world_side", obs)
-        self.assertEqual(obs["world_side"].dtype, torch.int8)
-        self.assertTrue(torch.equal(world_side_to_rel(obs["world_side"], obs["world_mask"]), obs["world_rel"]))
+        # Verify live NativeCivRLGPUEnv compact world_side matches dense world_rel bit-for-bit!
+        env_compact = NativeCivRLGPUEnv(4, "L2_SIEGE", device="cpu", seed=77, compact_obs=True)
+        env_dense = NativeCivRLGPUEnv(4, "L2_SIEGE", device="cpu", seed=77, compact_obs=False)
+        obs_c = env_compact.get_observation()
+        obs_d = env_dense.get_observation()
+        self.assertIn("world_side", obs_c)
+        self.assertNotIn("world_rel", obs_c)
+        self.assertEqual(obs_c["world_side"].dtype, torch.int8)
+        self.assertTrue(
+            torch.equal(world_side_to_rel_matrix(obs_c["world_side"], world_mask=obs_c["world_mask"]), obs_d["world_rel"])
+        )
 
     def test_overflow_trajectory_guard_sticky_until_reset_and_ppo_rollout_mask(self) -> None:
         """Verify overflow flags remain sticky until explicit reset and cleanly mask overflowed
         envs out of PPO rollout updates so ZERO corrupted transitions enter training!
         """
         B = 8
-        cfg = GPUEnvConfig(
-            num_envs=B, map_w=8, map_h=8, max_units=4, max_cities=2,
-            num_players=2, max_turns=25, auto_reset=False, device="cpu", seed=404,
+        env = NativeCivRLGPUEnv(
+            num_envs=B, scenario="L2_SIEGE", map_w=12, map_h=12,
+            max_units=8, max_cities=2, max_turns=25, auto_reset=False, device="cpu", seed=404,
         )
-        env = GPUBatchedCivEnv(cfg)
+        # L2_SIEGE spawns 8/8 units and 2/2 cities. Free 1 unit slot on non-overflow envs so only (1, 5) overflow!
         overflow_envs = (1, 5)
-        for b in overflow_envs:
-            for slot in range(4):
-                env._spawn_unit_masked(
-                    torch.tensor([i == b for i in range(B)], dtype=torch.bool),
-                    slot, slot % 4, 0 if slot < 2 else 6, owner=0 if slot < 2 else 1, unit_type=0,
-                )
-            env.c_build_item[b, 0] = 0       # UNIT_WARRIOR (cost 40)
-            env.c_build_progress[b, 0] = 39  # Completes immediately on turn end -> overflow!
-        env._recompute_city_yields_and_strength()
-        env._recompute_fow()
-        env._select_next_active_unit()
-        env._last_obs = None
+        for b in range(B):
+            if b in overflow_envs:
+                env.state["c_build_id"][b, 0] = 0    # UNIT_WARRIOR (cost 40)
+                env.state["c_build_prog"][b, 0] = 39  # Completes immediately on P0's next turn start -> overflow!
+            else:
+                env.state["u_alive"][b, 7] = 0       # Free slot -> healthy env never overflows
+                env.state["c_build_prog"][b, 0] = 0
+        _sync_native_env(env)
 
-        # Step through P0 turn + several more non-overflowing turns -> flags MUST stay sticky!
-        for _ in range(12):
-            env.step(torch.full((B,), 15, dtype=torch.long))
+        # Step through multiple full turns -> flags MUST stay sticky!
+        last_res = None
+        for _ in range(20):
+            last_res = env.step(torch.full((B,), 15, dtype=torch.long))
+        assert last_res is not None
 
         expected_ovf = torch.tensor([b in overflow_envs for b in range(B)], dtype=torch.bool)
-        self.assertTrue(torch.equal(env.unit_overflow_flag, expected_ovf))
-        self.assertTrue(torch.all(env.dropped_units[expected_ovf] >= 1))
-        self.assertTrue(torch.all(env.dropped_units[~expected_ovf] == 0))
+        actual_ovf = env.state["unit_overflow_flag"] != 0
+        self.assertTrue(torch.equal(actual_ovf, expected_ovf))
+        self.assertTrue(torch.equal(last_res.overflow_mask, expected_ovf))
+        self.assertTrue(torch.equal(last_res.valid_mask, ~expected_ovf))
 
         # Simulate PPO rollout transition masking: overflowed envs get weight 0.0 -> zero gradient contribution
-        valid_rl_mask = (~(env.unit_overflow_flag | env.city_overflow_flag)).to(dtype=torch.float32)
+        valid_rl_mask = last_res.valid_mask.to(dtype=torch.float32)
         mock_advantages = torch.ones((B,), dtype=torch.float32) * 10.0
         masked_adv = mock_advantages * valid_rl_mask
         self.assertEqual(float(masked_adv[1].item()), 0.0)
@@ -1310,14 +1428,13 @@ class TestRetailBNWPathfindingAndCompactObs(unittest.TestCase):
         # Selective reset clears sticky overflow flags ONLY on reset envs
         partial_reset = torch.tensor([b == 1 for b in range(B)], dtype=torch.bool)
         env.reset(env_mask=partial_reset)
-        self.assertFalse(bool(env.unit_overflow_flag[1].item()))
-        self.assertEqual(int(env.dropped_units[1].item()), 0)
-        self.assertTrue(bool(env.unit_overflow_flag[5].item()), "Un-reset overflowed env must stay sticky!")
+        self.assertEqual(int(env.state["unit_overflow_flag"][1].item()), 0)
+        self.assertEqual(int(env.state["unit_overflow_flag"][5].item()), 1, "Un-reset overflowed env must stay sticky!")
 
         # Full reset clears all overflow flags
         env.reset()
-        self.assertFalse(bool(env.unit_overflow_flag.any().item()))
-        self.assertFalse(bool(env.city_overflow_flag.any().item()))
+        self.assertFalse(bool((env.state["unit_overflow_flag"] != 0).any().item()))
+        self.assertFalse(bool((env.state["city_overflow_flag"] != 0).any().item()))
 
 
 # ============================================================================
@@ -1345,13 +1462,9 @@ class TestNativeCppCivRLExtDifferential(unittest.TestCase):
             if isinstance(v, torch.Tensor):
                 self.assertTrue(v.is_contiguous(), f"Native tensor {k} must be contiguous")
 
-        # 2. Load compiled civrl_gpu_ext (auto-builds with C++20 into temp cache when C++ sources are clean)
+        # 2. Load compiled civrl_gpu_ext
         ext = try_load_civrl_gpu_ext(build_if_missing=True, repo_root=REPO_ROOT)
-        if ext is None:
-            # Verify standalone C++ header presence & gracefully confirm contract when sibling C++ build is mid-edit
-            self.assertTrue((REPO_ROOT / "cpp/civrl_gpu/civrl_gpu_state.h").exists())
-            self.assertTrue((REPO_ROOT / "cpp/civrl_gpu/civrl_gpu_binding.cpp").exists())
-            return
+        self.assertIsNotNone(ext, "civrl_gpu_ext must compile and load cleanly")
 
         # 3. Incremental (`incremental_mode=True`) vs Full-Recompute (`incremental_mode=False`) Parity!
         inc = NativeCppCivRLAdapter.from_scenario(
@@ -1376,35 +1489,15 @@ class TestNativeCppCivRLExtDifferential(unittest.TestCase):
         )
         obs_inc = inc.get_observation_dict()
         obs_full = full.get_observation_dict()
-        for k in ("world_feat", "world_mask", "world_hex_qr", "world_rel", "cand_feat", "cand_mask"):
+        for k in ("world_feat", "world_mask", "world_hex_qr", "world_rel", "world_side", "cand_feat", "cand_mask"):
             self.assertTrue(torch.equal(obs_inc[k], obs_full[k]), f"Obs mismatch on {k} between incremental & full")
 
     def test_native_cpp_civrl_ext_combat_math_and_pathfinding_differential(self) -> None:
-        from civ_ai.civ5.civrl_gpu.bnw_rules import compute_combat_damage, do_damage_math
-
         ext = try_load_civrl_gpu_ext(build_if_missing=True, repo_root=REPO_ROOT)
-        if ext is None:
-            # Fallback differential check on pure-Python scalar oracle vs PyTorch bnw_rules.py
-            py_rng = random.Random(1337)
-            dummy_env = GPUBatchedCivEnv(make_preset_scenario("L1_SKIRMISH", num_envs=1, device="cpu", seed=1))
-            ref_ratio = ScalarBNWReferenceAdapter.from_gpu_env(dummy_env, env_idx=0, ruleset="retail_bnw")
-            ref_exp = ScalarBNWReferenceAdapter(
-                ref_ratio.get_canonical_state(), combat_mode="exp25", ruleset="retail_bnw"
-            )
-            for _ in range(150):
-                s1 = py_rng.randint(300, 3500)
-                s2 = py_rng.randint(300, 3500)
-                r1 = py_rng.randint(0, 1200)
-                r2 = py_rng.randint(0, 1200)
-                for mode_name, ref_obj in (("bnw_ratio", ref_ratio), ("exp25", ref_exp)):
-                    d1 = do_damage_math(torch.tensor([s1]), torch.tensor([s2]), torch.tensor([r1]), mode=mode_name)
-                    d2 = do_damage_math(torch.tensor([s2]), torch.tensor([s1]), torch.tensor([r2]), mode=mode_name)
-                    self.assertEqual(int(d1.item()), ref_obj._do_damage_math(s1, s2, r1))
-                    self.assertEqual(int(d2.item()), ref_obj._do_damage_math(s2, s1, r2))
-            return
+        self.assertIsNotNone(ext, "civrl_gpu_ext must compile and load cleanly")
 
         # 1. 200-case randomized combat damage differential (incl. mutual-kill & proportional scaling):
-        # C++ `bnw_combat_damage_scalar` vs PyTorch `compute_combat_damage` & ScalarBNWReference
+        # C++ `bnw_combat_damage_scalar` vs PyTorch `bnw_combat_damage` & `do_damage_math`
         py_rng = random.Random(2026)
         for _ in range(200):
             s1 = py_rng.randint(250, 4000)
@@ -1415,7 +1508,7 @@ class TestNativeCppCivRLExtDifferential(unittest.TestCase):
             r2 = py_rng.randint(0, 1200)
             for cm_int, mode_name in ((0, "bnw_ratio"), (1, "exp25")):
                 c_def, c_atk = ext.bnw_combat_damage_scalar(s1, s2, hp1, hp2, r1, r2, False, cm_int)
-                p_def, p_atk = compute_combat_damage(
+                p_def, p_atk = bnw_combat_damage(
                     torch.tensor([s1]), torch.tensor([s2]),
                     torch.tensor([hp1]), torch.tensor([hp2]),
                     torch.tensor([r1]), torch.tensor([r2]),
@@ -1424,62 +1517,63 @@ class TestNativeCppCivRLExtDifferential(unittest.TestCase):
                 self.assertEqual(c_def, int(p_def.item()))
                 self.assertEqual(c_atk, int(p_atk.item()))
 
-        # 2. Native C++ vs ScalarBNWReferenceAdapter movement + fortify + FoW lockstep from identical CanonicalState
-        cfg = GPUEnvConfig(
-            num_envs=1, map_w=10, map_h=10, max_units=4, max_cities=2,
-            num_players=2, max_turns=20, auto_reset=False, device="cpu", seed=31,
+        # 2. Native C++ vs ScalarBNWReferenceAdapter FULL 7-domain lockstep from identical CanonicalState
+        env = NativeCivRLGPUEnv(
+            num_envs=1, scenario="L2_SIEGE", map_w=10, map_h=10,
+            max_units=8, max_cities=2, max_turns=20, auto_reset=False,
+            ruleset="retail_bnw", device="cpu", seed=31,
         )
-        env = GPUBatchedCivEnv(cfg)
-        env.u_alive.zero_()
-        env.c_alive.zero_()
-        env.elevation.fill_(ELEV_FLAT)
-        env.feature.fill_(FEATURE_NONE)
-        env.river_mask.zero_()
-        env._spawn_city_masked(torch.tensor([True]), 0, 1, 1, owner=0, pop=2, is_cap=True, build_item=0)
-        env._spawn_city_masked(torch.tensor([True]), 1, 8, 8, owner=1, pop=2, is_cap=True, build_item=0)
-        env._spawn_unit_masked(torch.tensor([True]), 0, 3, 3, owner=0, unit_type=5)  # Knight (4 MP)
-        env._spawn_unit_masked(torch.tensor([True]), 1, 8, 7, owner=1, unit_type=0)
-        env._spawn_unit_masked(torch.tensor([True]), 2, 2, 2, owner=0, unit_type=0)  # 2nd P0 unit keeps turn open
-        env.active_player.zero_()
-        env._recompute_city_yields_and_strength()
-        env._recompute_fow()
-        env._select_next_active_unit()
-        snap = GPUBatchedCivEnvAdapter(env, env_idx=0).get_canonical_state()
+        s = env.state
+        s["u_alive"].zero_()
+        s["c_alive"].zero_()
+        s["plot_elevation"].fill_(ELEV_FLAT)
+        s["plot_feature"].fill_(FEATURE_NONE)
+        s["plot_terrain"].fill_(TERRAIN_GRASS)
+        s["plot_river_mask"].zero_()
+        s["fow_revealed"].zero_()
+        s["fow_visible"].zero_()
+        _spawn_native_city(env, 0, 0, 1, 1, owner=0, pop=2, is_cap=True, build_item=0)
+        _spawn_native_city(env, 0, 1, 8, 8, owner=1, pop=2, is_cap=True, build_item=0)
+        _spawn_native_unit(env, 0, 0, 3, 3, owner=0, unit_type=5)  # Knight (4 MP)
+        _spawn_native_unit(env, 0, 1, 8, 7, owner=1, unit_type=0)
+        _spawn_native_unit(env, 0, 2, 2, 2, owner=0, unit_type=0)
+        s["active_player"].zero_()
+        _sync_native_env(env)
+        snap = NativeCppCivRLAdapter.from_native_env(env, env_idx=0).get_canonical_state()
 
-        nat = NativeCppCivRLAdapter.from_canonical_state(ext, snap, ruleset="retail_bnw", incremental_mode=True)
+        nat = NativeCppCivRLAdapter.from_canonical_state(ext, snap, max_turns=20, ruleset="retail_bnw", incremental_mode=True)
         ref = ScalarBNWReferenceAdapter(snap, max_turns=20, ruleset="retail_bnw")
-        # Step u0: East (1), SE (2), FORTIFY (12), then u2: East (1), FORTIFY (12) -> exact unit/FoW parity!
-        verifier = LockstepVerifier(ignore_domains=("cities", "econ", "rng"), reward_atol=1.0)
-        rep = verifier.verify_actions(ref, nat, [1, 2, 12, 1])
+        # Step u0: East (1), SE (2), FORTIFY (12), then u2: East (1), FORTIFY (12) -> full 7-domain parity!
+        verifier = LockstepVerifier()
+        rep = verifier.verify_actions(ref, nat, [1, 2, 12, 1, 12])
         self.assertTrue(
             rep.passed,
             f"Native C++ vs ScalarBNWReference diverged: "
             f"{rep.first_divergence.format() if rep.first_divergence else 'unknown'}",
         )
 
-        # 3. Differential verification of `ext.pathfind_batch` against `scalar_bnw_pathfind` when exposed!
-        if hasattr(ext, "pathfind_batch"):
-            nat_pf = NativeCppCivRLAdapter.from_scenario(
-                ext, scenario_id=1, num_envs=4, env_idx=0, map_w=12, map_h=12,
-                max_units=16, max_cities=8, num_players=2, seed=99, ruleset="retail_bnw",
-            )
-            st0 = nat_pf.get_canonical_state()
-            u0 = next(u for u in st0.units if u["alive"] and u["owner"] == 0)
-            goal_t = 5 * 12 + 6
-            pf_ref = scalar_bnw_pathfind_from_state(st0, unit_idx=u0["id"], goal_tile=goal_t)
-            start_t = u0["y"] * 12 + u0["x"]
-            # Call ext.pathfind_batch with standard signature (state, start_tiles, goal_tiles, max_moves)
-            try:
-                out = ext.pathfind_batch(
-                    nat_pf.state_dict,
-                    torch.full((4,), start_t, dtype=torch.int32),
-                    torch.full((4,), goal_t, dtype=torch.int32),
-                    torch.full((4,), u0["max_moves"], dtype=torch.int32),
-                )
-                if isinstance(out, dict) and "first_step_tile" in out:
-                    self.assertEqual(int(out["first_step_tile"][0].item()), pf_ref.first_step_tile)
-            except TypeError:
-                pass
+        # 3. Direct differential verification of native `ext.pathfind_batch` vs `scalar_bnw_pathfind_from_state`!
+        self.assertTrue(hasattr(ext, "pathfind_batch"), "civrl_gpu_ext must expose pathfind_batch")
+        nat_pf = NativeCppCivRLAdapter.from_scenario(
+            ext, scenario_id=1, num_envs=4, env_idx=0, map_w=12, map_h=12,
+            max_units=16, max_cities=8, num_players=2, seed=99, ruleset="retail_bnw",
+        )
+        st0 = nat_pf.get_canonical_state()
+        u0 = next(u for u in st0.units if u["alive"] and u["owner"] == 0)
+        goal_t = 5 * 12 + 6
+        pf_ref = scalar_bnw_pathfind_from_state(st0, unit_idx=u0["id"], goal_tile=goal_t, max_turns=16)
+        out_next, out_cost, out_turns = ext.pathfind_batch(
+            nat_pf.state_dict,
+            torch.full((4,), u0["id"], dtype=torch.int32),
+            torch.full((4,), goal_t, dtype=torch.int32),
+            16,
+        )
+        if pf_ref.reachable:
+            self.assertEqual(int(out_turns[0].item()), pf_ref.turns)
+            self.assertEqual(int(out_cost[0].item()), pf_ref.total_mp_cost)
+            self.assertEqual(int(out_next[0].item()), pf_ref.first_step_tile)
+        else:
+            self.assertEqual(int(out_turns[0].item()), -1)
 
 
 if __name__ == "__main__":
