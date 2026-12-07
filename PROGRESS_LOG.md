@@ -45,3 +45,23 @@ Baseline champion: `v20_u50.cvfc` (`Prince 33.3% OffWin / 49.1T BankrT / 154.5 T
    - Training-only omniscient `--privileged-critic` in `fc_gpu_rl_trainer.py` (zero deployed actor cost).
    - Zero-sim-gap Real-BNW On-Policy Fleet PPO collector & trainer (`scripts/fc_real_bnw_rl.py`).
 4. **Launching Step 3 Phase C-1:** Collecting 72 fresh on-policy real-BNW games (`prince:18,king:24,emperor:12,deity:6,selfplay:12`), then running 4×A100 Discovery Mode attacking BOTH Space closing (`0% → genuine Science Victories`) AND King/Emperor/Deity climb!
+
+---
+
+## STEP 3 — Phase C-1: Spaceship Closing, Privileged Critic & Real-BNW RL (`2026-12-07 05:45–06:12 UTC`)
+- Collected `72/72` on-policy unmodified-BNW RL trajectories (`prince:18,king:24,emperor:12,deity:6,selfplay:12`, `100,000` decisions, `~$0.10`), ran 4×A100 Discovery Mode (`~$0.40`), and evaluated 3 arms (`108` games each = `324` Turn-0 360T games + 60-game `ERA_FUTURE` live verifier):
+
+| Arm | Prince OffWin% | Prince VTS_Rk1% | Prince T100_C/W | Prince T200_Sci | King OffWin% | King T200_Sci | H2H Elo vs v20 | `cp_leak` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v20_u50` (base) | 33.3% | 16.7% | 3.44/3.5 | 154.5 | 0.0% | 66.7 | 0.0 | 0 |
+| **`c1_space_only`** | 44.4% | 22.2% | 3.72/3.4 | **188.4 (+34)** | **5.6% (1/18)** | **112.8 (+69%)** | **+18.3 (8-7-3)** | 2 |
+| `c1_bnw_rl_space` | **55.6%** | **33.3% (2×)** | 3.83/3.7 | 158.6 | 0.0% | 56.3 | -74.3 | **0** |
+| `c1_priv_gpu_space` | 44.4% | 27.8% | **4.00/3.4** | 175.7 | 0.0% | **115.9 (+74%)** | -74.3 | 3 |
+
+### Crucial Breakthrough Diagnostics from Phase C-1
+1. **First Positive H2H Elo (`+18.3`, `c1_space_only`) & Record Economy (`188.4` Prince Sci, `4.00` Prince T100 Cities, `115.9` King Sci).**
+2. **Cracked the `0/49` SS-Part Schema Mismatch:** `c1_priv_gpu_space` lifted live `ERA_FUTURE` Apollo selection from `0.4% (1/257)` → `60% (9/15)` and unlocked `105+` SS part offers, exposing that `CivFullControlTeacher.h` logged V1 heuristic features (`feat[0]=3.0`) while live neural `FEAT_SCHEMA=2` passes factual V2 features. Built **100% on-distribution live V2 Space-Closing Bank** (`data/space_closing_demos_v2/`: `1,766` Apollo + `4,696` SS parts + `63` `sub_id=14` SS delivery/add, 57s on `exp4`, `$0.01`).
+3. **Failure-Mode Autopsy (`Prince / King / Deity`):**
+   - Prince/King losses are `50%` `economy_bankruptcy` (`41–60T` bankrupt) and `50%` weak T100 military (`41–56` vs CP Prince `84` / King `248`).
+   - Deity rivals win Space at `T220` (`Mil=980`, `T200_Sci=798.8`, `Bankr=0.7T`); `10/18` Deity losses are `early_cap_fall`.
+4. **Launching Phase C-2 (`4×A100` Discovery Mode):** Live V2 Spaceship-Closing Imitation (`c2_space_v2_armB`, `c2_space_v2_fromC1`), Upgraded Anti-Bankruptcy/Military/Science Real-BNW PPO + Live V2 Space CE (`c2_bnw_rl_econ_spv2`), and Longer 160-update Privileged-Critic 6CIV GPU RL + Live V2 Space (`c2_priv160_spv2`).

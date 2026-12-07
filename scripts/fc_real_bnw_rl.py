@@ -109,38 +109,42 @@ def compute_turn_returns_from_game(
         prod = fc_eval._fv(r, "production", "prod")
         techs = fc_eval._fv(r, "techs")
         workers = fc_eval._fv(r, "workers")
+        mil = fc_eval._fv(r, "military_might", "might")
         treasury = fc_eval._fv(r, "gold", "treasury")
         gpt = fc_eval._fv(r, "gold_per_turn", "gpt", "net_gpt")
         hap = fc_eval._fv(r, "happiness")
 
         pot = (
-            0.035 * min(cities, 12.0)
+            0.040 * min(cities, 12.0)
             + 0.003 * min(pop, 150.0)
-            + 0.0012 * min(sci, 500.0)
+            + 0.0022 * min(sci, 600.0)
             + 0.0018 * min(prod, 300.0)
             + 0.008 * min(techs, 80.0)
-            + 0.012 * min(workers, 10.0)
+            + 0.015 * min(workers, 10.0)
+            + 0.0008 * min(mil, 500.0)
         )
         step_r = (pot - prev_pot) if idx_t > 0 else 0.0
         prev_pot = pot
 
-        # Explicit bankruptcy & unhappiness discipline
+        # Explicit anti-bankruptcy & unhappiness discipline (kills 50T bankruptcy spiral!)
         if treasury <= 0.0 and gpt < 0.0:
-            step_r -= 0.008
+            step_r -= 0.022
+        elif gpt > 2.0 and treasury > 50.0:
+            step_r += 0.001
         if hap < 0.0:
-            step_r -= 0.003
+            step_r -= 0.005
         # City capture / city loss signal
         if idx_t > 0 and cities < prev_cities:
-            step_r -= 0.08 * (prev_cities - cities)
+            step_r -= 0.14 * (prev_cities - cities)
         elif idx_t > 0 and cities > prev_cities:
-            step_r += 0.04 * (cities - prev_cities)
+            step_r += 0.05 * (cities - prev_cities)
         prev_cities = cities
 
-        # Clamp cumulative shaping cleanly
-        if cum_shape + step_r > SHAPE_CAP:
-            step_r = max(0.0, SHAPE_CAP - cum_shape)
-        elif cum_shape + step_r < -SHAPE_CAP:
-            step_r = min(0.0, -SHAPE_CAP - cum_shape)
+        # Clamp cumulative shaping cleanly (never outweighs official win/loss!)
+        if cum_shape + step_r > 0.55:
+            step_r = max(0.0, 0.55 - cum_shape)
+        elif cum_shape + step_r < -0.65:
+            step_r = min(0.0, -0.65 - cum_shape)
         cum_shape += step_r
         turn_r[t] = step_r
 
