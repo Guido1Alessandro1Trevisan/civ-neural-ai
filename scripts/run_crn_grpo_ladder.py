@@ -47,17 +47,26 @@ def _train_one_iter_on_gpu(
     target_kl: float,
     seed: int,
 ) -> Dict[str, Any]:
-    """Boot `civ5-rl-learner` (auto-4g/2g), run 1 CRN GRPO iteration (~90s), download `.cvfc`, and UNCONDITIONALLY stop GPU VM."""
+    """Boot `civ5-rl-learner` (auto 1g->2g->4g), run 1 CRN GRPO iteration (~90s), download `.cvfc`, and UNCONDITIONALLY stop GPU VM."""
     try:
-        print(f"\n[ladder iter {iter_idx}] Starting {GPU_VM} (auto 4g->2g)...", flush=True)
-        r = subprocess.run(
-            ["gcloud", "compute", "instances", "start", GPU_VM, f"--zone={GPU_ZONE}", f"--project={GCP_PROJECT}", "--quiet"],
-            capture_output=True, text=True,
-        )
-        if r.returncode != 0:
-            print(f"[ladder iter {iter_idx}] Spot stockout -> switching to a2-highgpu-2g...", flush=True)
-            _run(["gcloud", "compute", "instances", "set-machine-type", GPU_VM, f"--zone={GPU_ZONE}", "--machine-type=a2-highgpu-2g", f"--project={GCP_PROJECT}", "--quiet"])
-            _run(["gcloud", "compute", "instances", "start", GPU_VM, f"--zone={GPU_ZONE}", f"--project={GCP_PROJECT}", "--quiet"])
+        print(f"\n[ladder iter {iter_idx}] Starting {GPU_VM} (auto 1g->2g->4g)...", flush=True)
+        started = False
+        for mtype in ("a2-highgpu-1g", "a2-highgpu-2g", "a2-highgpu-4g"):
+            subprocess.run(
+                ["gcloud", "compute", "instances", "set-machine-type", GPU_VM, f"--zone={GPU_ZONE}", f"--machine-type={mtype}", f"--project={GCP_PROJECT}", "--quiet"],
+                capture_output=True, text=True,
+            )
+            r = subprocess.run(
+                ["gcloud", "compute", "instances", "start", GPU_VM, f"--zone={GPU_ZONE}", f"--project={GCP_PROJECT}", "--quiet"],
+                capture_output=True, text=True,
+            )
+            if r.returncode == 0:
+                print(f"[ladder iter {iter_idx}] Started {GPU_VM} as {mtype}", flush=True)
+                started = True
+                break
+            print(f"[ladder iter {iter_idx}] {mtype} unavailable ({r.stderr.strip().splitlines()[-1] if r.stderr.strip() else 'err'}); trying next...", flush=True)
+        if not started:
+            raise RuntimeError(f"All A100 machine types stocked out in {GPU_ZONE}")
 
         for _ in range(40):
             chk = subprocess.run(
@@ -147,31 +156,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         seed_s = args.seed_base + (it - 1) * 1000
         print(f"\n================ CRN GRPO ITER {it} (init={cur_ckpt.name}, mix={args.mix} x K={args.group_k}) ================", flush=True)
 
-        # 1. Collect K=4 identical-map CRN GRPO real-BNW games across Spot CPU fleet (auto-stops VMs!)
-        col_cmd = [
-            sys.executable, str(REPO_ROOT / "scripts" / "fc_real_bnw_rl.py"), "collect",
-            "--checkpoint", str(cur_ckpt),
-            "--opp-checkpoint", str(prev_ckpt),
-            "--out-dir", str(col_dir),
-            "--mix", args.mix,
-            "--group-k", str(args.group_k),
-            "--seed-start", str(seed_s),
-            "--turns", "360",
-            "--temp", str(args.temp),
-            "--temp-schedule", str(args.temp_schedule),
-            "--macro-eps", str(args.macro_eps),
-            "--reward-mode", str(args.reward_mode),
-            "--gamma-turn", str(args.gamma_turn),
-            "--unit-keep-prob", str(args.unit_keep_prob),
-            "--micro-keep-prob", str(args.micro_keep_prob),
-            "--max-samples", str(args.max_samples),
-            "--vms", str(args.vms),
-            "--fleet-offset", "0",
-        ]
-        env = os.environ.copy()
-        env["PYTHONPATH"] = str(REPO_ROOT / "src")
-        subprocess.run(col_cmd, env=env, check=True)
-        col_manifest = json.loads((col_dir / "collect_manifest.json").read_text(encoding="utf-8"))
+        # 1. Collect K=4 identical-map CRN GRPO real-BNW games across Spot CPU fleet (resume if batch already exists!)
+        batch_npz_local = col_dir / "real_bnw_rl_batch.npz"
+        manifest_local = col_dir / "collect_manifest.json"
+        if batch_npz_local.is_file() and manifest_local.is_file():
+            print(f"[ladder iter {it}] Reusing already-collected batch: {batch_npz_local}", flush=True)
+        else:
+            col_cmd = [
+                sys.executable, str(REPO_ROOT / "scripts" / "fc_real_bnw_rl.py"), "collect",
+                "--checkpoint", str(cur_ckpt),
+                "--opp-checkpoint", str(prev_ckpt),
+                "--out-dir", str(col_dir),
+                "--mix", args.mix,
+                "--group-k", str(args.group_k),
+                "--seed-start", str(seed_s),
+                "--turns", "360",
+                "--temp", str(args.temp),
+                "--temp-schedule", str(args.temp_schedule),
+                "--macro-eps", str(args.macro_eps),
+                "--reward-mode", str(args.reward_mode),
+                "--gamma-turn", str(args.gamma_turn),
+                "--unit-keep-prob", str(args.unit_keep_prob),
+                "--micro-keep-prob", str(args.micro_keep_prob),
+                "--max-samples", str(args.max_samples),
+                "--vms", str(args.vms),
+                "--fleet-offset", "0",
+            ]
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(REPO_ROOT / "src")
+            subprocess.run(col_cmd, env=env, check=True)
+        col_manifest = json.loads(manifest_local.read_text(encoding="utf-8"))
 
         # 2. Train 1 CRN GRPO iteration on GPU VM (auto-stops GPU VM!)
         next_ckpt = it_dir / f"crn_grpo_iter{it:02d}.cvfc"
