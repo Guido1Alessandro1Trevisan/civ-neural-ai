@@ -41,7 +41,7 @@ DEFAULT_FLEET: Tuple[Tuple[str, str], ...] = (
 GCP_ACCOUNT = os.environ.get("CIV5_GCP_ACCOUNT", "")
 GCP_PROJECT = os.environ.get("CIV5_GCP_PROJECT", "reinforcenow")
 SSH_KEY = str(Path.home() / ".ssh" / "civ5_gcp_ed25519")
-DEFAULT_BIN = "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v21-avx2"
+DEFAULT_BIN = "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v20-avx2"
 DEFAULT_DB = "/home/guido/civ5-work/data/equal.db"
 DEFAULT_LUA = "/home/guido/civ5-work/data/lua"
 

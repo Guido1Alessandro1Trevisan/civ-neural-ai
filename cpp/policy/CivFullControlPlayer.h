@@ -513,21 +513,6 @@ inline void RunFullControlTurnPost(CvPlayer& kPlayer) {
     if (wantMisc) {
         RunVictoryAndMisc(kPlayer, brain, audit);
     }
-
-    // Sweep any unit spawned during TurnPost (e.g., Liberty Free Settler/Worker, Policy Free GP,
-    // or Religion Free Great Prophet/Missionary) inside NeuralOrderScope so CvGame::UpdateMoves ->
-    // EndTurnsForReadyUnits() NEVER fires an out-of-scope MISSION_SKIP PushMission cp_leak!
-    {
-        int iPostLoop = 0;
-        for (CvUnit* pUnit = kPlayer.firstUnit(&iPostLoop); pUnit != NULL; pUnit = kPlayer.nextUnit(&iPostLoop)) {
-            if (!pUnit->IsDead() && !pUnit->isDelayedDeath() &&
-                (pUnit->canMove() || pUnit->ReadyToMove()) && !pUnit->TurnProcessed()) {
-                NeuralOrderScope scope(ePlayer, SUB_UNIT_ORDER);
-                pUnit->finishMoves();
-                pUnit->SetTurnProcessed(true);
-            }
-        }
-    }
 }
 
 inline void RunFullControlConquerCity(CvPlayer& kPlayer, CvCity* pCity, bool bGift, bool bAllowSphereRemoval) {
