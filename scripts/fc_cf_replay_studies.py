@@ -124,10 +124,14 @@ def parse_outcome(ev_csv, sum_csv):
                 except Exception:
                     w = -1
                 vt = (row.get("victory_type") or row.get("detail") or row.get("value") or "").upper()
-                for cand_vt in ("SPACE", "DOMINATION", "DOM", "DIPLO", "DIPLOMATIC", "CULTURE", "CULT", "TIME"):
-                    if cand_vt in vt:
-                        vt = "DOM" if cand_vt.startswith("DOM") else ("DIPLO" if cand_vt.startswith("DIPLO") else ("CULT" if cand_vt.startswith("CULT") else cand_vt))
-                        break
+                vt_map = {{"VICTORY_ID=0": "TIME", "VICTORY_ID=1": "SPACE", "VICTORY_ID=2": "DOM", "VICTORY_ID=3": "CULT", "VICTORY_ID=4": "DIPLO"}}
+                if vt in vt_map:
+                    vt = vt_map[vt]
+                else:
+                    for cand_vt in ("SPACE", "DOMINATION", "DOM", "DIPLO", "DIPLOMATIC", "CULTURE", "CULT", "TIME"):
+                        if cand_vt in vt:
+                            vt = "DOM" if cand_vt.startswith("DOM") else ("DIPLO" if cand_vt.startswith("DIPLO") else ("CULT" if cand_vt.startswith("CULT") else cand_vt))
+                            break
                 if w >= 0 or vt not in ("", "NONE"):
                     winner, vtype, official = w, vt, True
                     try:

@@ -225,3 +225,28 @@ Deep per-subsystem audit of real-BNW V2 decisions (`forgetting_probe_820013_8200
 ### Key Conclusions & Phase C-10 Scale-Up
 - **NEW ALL-TIME RECORDS:** `c9b_trade_gold_c6` hit **`+134.3` H2H Elo (`9W-2L-7D`, `81.8%` decisive win rate, `p=0.065`)** + tied record Prince `T200_Sci = 191.6`; `c9b_trade_gold_c6c8` hit **all-time record Deity `T100_C/W = 3.11/2.9` (`+70%` vs `v20`!)**.
 - **Launching Phase C-10 (Scaled 10-Iter Real-BNW PFSP + R-NaD CRN GRPO Climb, `1,680` games):** Starting from `45/30/25` soup (`c9b_trade_gold_c6 + c7_basin_sci_def + c8_iter05`), running `10` continuous iterations × `168` games/iter (`prince:10,king:14,emperor:8,deity:4,selfplay:6` × `K=4`, 7 Spot CPU VMs, rotating PFSP pool `[v20, c6, c7_sci_def, c9b_trade_gold_c6, prev]`, `ema_kl_coef=0.06`, V-Trace IS, `non_time_v2`).
+
+---
+
+## STEP 3 — Phase C-10 Fresh-Map (`880001..880018`) Verification, `preserve_kl` Causal Ablation & `cp_leak=0` Audit (`2026-12-07 12:35–15:02 UTC`)
+- **King Space Win Seed Verification:** Confirmed the two Turn-0 King Space Victories happened on **two distinct maps** and both with **`cp_leak = 0`**:
+  - `c7_basin_sci_growth`: King `810014` (`Continents.lua`), T311 SPACE Win (`cp_leak = 0`).
+  - `c8_rnad_iter04`: King `810004` (`Pangaea.lua`), T318 SPACE Win (`cp_leak = 0`).
+- **Fresh-Map (`880001..880018`, zero overlap with `810k`, demos, collects, or sealed `900k`) Fishtest Evals of C-10 `iter_03/04/06/10` (`576` Turn-0 360T games vs `v20_u50`):**
+
+| Checkpoint | Prince OffWin% | Prince VTS_Rk1% | Prince T200_Sci | King T200_Sci | Deity T200_Sci | H2H Elo vs v20 (`880k`) | `cp_leak` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `v20_u50` (incumbent, `880k`) | **55.6%** | 22.2% | 172.6 | 119.7 | 65.0 | 0.0 | 4 |
+| `c10_iter03` | 50.0% | **27.8%** | 152.8 | **126.0** | 92.1 | -178.9 (3-12-3) | 1 |
+| `c10_iter04` | 44.4% | **27.8%** | **174.5** | 96.7 | **96.3 (+48%!)** | +0.0 (7-7-4) | 4 |
+| `c10_iter06` | 44.4% | **27.8%** | 172.1 | 78.2 | 21.2 (drift!) | -36.7 (7-9-2) | 3 |
+| `c10_iter10` | 38.9% | 22.2% | 152.7 | 39.1 (drift!) | 19.6 (drift!) | +18.3 (9-8-1) | 2 |
+
+- **Causal Proof (`preserve_kl=0.40` vs `preserve_kl=0.0` Controlled Ablation from `c10_iter06` on identical `RL1+RL3` batch):**
+  - `preserve_kl = 0.0` (`ablate_c10_6_pres000`): Overall KL vs `c6_rnad_bnw_rl` drifted to **`0.35666` (`84.44%` agree; `CITY_PROD 58.8%`, `TRADE_ROUTE 59.7%`, `CITY_COMBAT 89.0%`)**.
+  - `preserve_kl = 0.40` anchored to verified `c6_rnad_bnw_rl` (`ablate_c10_6_pres040`): Cut Overall KL nearly in half to **`0.20537` (`89.84%` agree; `TRADE_ROUTE 81.7%`, `CITY_COMBAT 93.1%`, `DIPLO_PRO 96.9%`)**.
+  - **Rule Locked:** Always keep fixed-anchor `preserve_kl > 0` anchored to our **latest verified strong incumbent** (never `0.0`, never stale `v20`) during multi-iter RL!
+- **`cp_leak` Forensic Audit (`CIV5_FC_STRICT_AUDIT=1` across all 6 leaking `phaseC9b` games):**
+  - **7/7 leaks (`100%`)** came from `[FC-LEAK] seat=0 sub=SUB_UNIT_ORDER caller=CvUnit::PushMission accepted=1` (e.g., Turn 46 on Deity `810017`).
+  - **Exact Root Cause:** `CivFC::RunFullControlTurnPost` (`cpp/policy/CivFullControlPlayer.h`) spawns free policy/religion units AFTER `RunFullControlUnits`'s end-of-turn sweep, so `CvGame::UpdateMoves -> EndTurnsForReadyUnits` calls `PushMission(MISSION_SKIP)` outside `NeuralOrderScope`. Patched (`9f99c22`) and building/verifying `civ5-headless-fc-pure-v21-avx2` for strict `cp_leak == 0`!
+- **Active Parallel CPU Counterfactual Discovery Studies:** Study 1 (Diplomacy UN World Leader flip audit on `12` real rival `DIPLO` saves) + Study 2 (2×2 Factorial `Trade × Safe-Scientist` Arms A/B/C/D on fresh unseen `880001..880018`) running now!

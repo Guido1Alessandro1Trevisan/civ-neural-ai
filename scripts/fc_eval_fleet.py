@@ -41,7 +41,7 @@ DEFAULT_FLEET: Tuple[Tuple[str, str], ...] = (
 GCP_ACCOUNT = os.environ.get("CIV5_GCP_ACCOUNT", "")
 GCP_PROJECT = os.environ.get("CIV5_GCP_PROJECT", "reinforcenow")
 SSH_KEY = str(Path.home() / ".ssh" / "civ5_gcp_ed25519")
-DEFAULT_BIN = "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v20-avx2"
+DEFAULT_BIN = "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v21-avx2"
 DEFAULT_DB = "/home/guido/civ5-work/data/equal.db"
 DEFAULT_LUA = "/home/guido/civ5-work/data/lua"
 
@@ -146,13 +146,20 @@ def _start_and_prepare_vm(
         ip = d.stdout.strip()
         if ip:
             chk = subprocess.run(
-                [*_ssh_base(ip), f"test -x {binary} && echo READY"],
+                [*_ssh_base(ip), f"test -x {binary} && echo READY || echo NEED_BIN"],
                 capture_output=True,
                 text=True,
             )
             if chk.returncode == 0 and "READY" in chk.stdout:
                 break
-            elif chk.returncode == 0:
+            elif chk.returncode == 0 and "NEED_BIN" in chk.stdout:
+                local_bin = REPO_ROOT / "runs" / "bin" / Path(binary).name
+                if local_bin.is_file():
+                    print(f"[fleet] {name} uploading verified binary {local_bin.name}...", flush=True)
+                    subprocess.run([*_ssh_base(ip), f"mkdir -p {Path(binary).parent}"], check=True)
+                    _scp_to([local_bin], ip, binary)
+                    subprocess.run([*_ssh_base(ip), f"chmod +x {binary}"], check=True)
+                    break
                 print(f"[fleet] {name} missing binary {binary}; skipping.", flush=True)
                 return {"name": name, "zone": zone, "ip": ip, "usable": False}
         time.sleep(3)
