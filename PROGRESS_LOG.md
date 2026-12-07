@@ -86,3 +86,22 @@ Baseline champion: `v20_u50.cvfc` (`Prince 33.3% OffWin / 49.1T BankrT / 154.5 T
 ### Next: Phase C-3 — Strictly On-Policy Real-BNW RL + Per-Difficulty Advantage Normalization + Turn-Augmented Space Closing + Lite-64 Dollar-Matched Check
 - Upgraded `fc_real_bnw_rl.py` with **per-difficulty advantage normalization** (so strong King/Emperor games get strong positive advantages rather than being drowned out by easier Prince wins), **AWR (Advantage-Weighted Regression)** option, **turn-invariant Space CE augmentation (`--space-turn-aug`)** (so `ERA_FUTURE` generalizes 100% to Turn-0 T240–T325), and stronger `-0.030`/T anti-bankruptcy reward.
 - Collecting `108` strictly on-policy games from `c2_bnw_rl_econ_spv2` (`prince:30,king:42,emperor:18,selfplay:18`, `temp=0.18`).
+
+---
+
+## STEP 3 — Phase C-3: PPO vs Pooled AWR vs Dollar-Matched `Lite-64` (`2026-12-07 06:36–07:05 UTC`)
+- Collected `108/108` strictly on-policy games (`140K` decisions), trained 4 arms (`~$0.40` GPU), and evaluated all 4 arms (`432` Turn-0 360T games across 7 Spot VMs):
+
+| Arm | Arch / Size | Prince OffWin% | Prince T200_Sci | King T200_Sci | King BankrT | H2H Elo vs v20 | `cp_leak` |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `v20_u50` (base) | Deep-128 (8.37MB) | 33.3% | 154.5 | 66.7 | 40.6T | 0.0 | 0 |
+| `c3_onpolicy_ppo` | Deep-128 (8.37MB) | 27.8% | 150.2 | 109.4 (+64%) | 29.1T | +0.0 (7-7-4) | 2 |
+| **`c3_pooled_awr`** | Deep-128 (8.37MB) | **50.0%** | **182.5** | 84.2 | **22.8T (-44%!)** | -36.7 | 4 |
+| `c3_clean_awr` | Deep-128 (8.37MB) | 27.8% | 138.2 | 99.0 | 25.2T | -93.6 | **0** |
+| **`c3_lite64_distill`** | **Lite-64 (1.16MB)** | 22.2% | 129.9 | 105.0 | 42.7T (Prince 95T!) | **-502.1 (0-17-1)** | 1 |
+
+### Decisive Phase C-3 Findings
+1. **Dollar-matched `Deep-128` vs `Lite-64` VERDICT:** `Deep-128` crushes `Lite-64` by **`+502.1` H2H Elo (`17-0-1`, `p < 0.0001`)** — keep `Deep-128` exclusively.
+2. **Why single-iteration real-BNW RL plateaued:** Anchoring real-BNW RL with `preserve_coef=0.40–0.50` to `v20_u50` pulled every update back toward `v20_u50`'s `49T`-bankrupt / 8-Wonder / `0%`-King optimum, and single-rollout maps had high spawn-luck variance.
+3. **Launching Phase C-4 — Iterative Identical-Map `K=4` CRN GRPO Ladder (`scripts/run_crn_grpo_ladder.py`):**
+   - `36` seeds × `K=4` rollouts = `144` identical-map real-BNW games per iteration (`prince:10,king:16,emperor:4,selfplay:6`), **ZERO stale `v20_u50` anchor** (PPO trust-region to `π_old` only + light `0.10` turn-augmented Live-V2 Space CE), true tech-speed `sci/(1+0.05*(C-1))`, city cap `6`, strong `-0.032`/T anti-bankruptcy, zero Wonder reward, fail-fast eval gate at Iter 2!
