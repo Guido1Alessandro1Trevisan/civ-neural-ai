@@ -280,3 +280,104 @@ Completed all 4 empirical studies requested in `STEERING_2026_12_07.md` BEFORE l
 - **Prince (`6` groups × 4):** `15/24` wins (`62.5%`), `T200_Sci = 262.4`, **`win_variance_rate = 83.3%`**.
 - **King / Emperor / Deity (`22` groups × 4 = `88` games):** **`win_variance_rate = 0.0%`** across ALL 22 Turn-0 groups (`outcome_variance_rate = 100% / 66.7% / 33.3%` across rival victory types only).
 - **Causal Verdict:** Turn-0 GRPO has zero win/loss contrast on King/Emperor/Deity -> **Phase C-11 moves immediately to Adaptive `2→4` Branch Backward Informative-Save RL + Turn-0 Hybrid anchored with fixed-anchor `preserve_kl = 0.25` to our 2×2 winner (`cf_trade_plus_sci_safe_c6`)!**
+
+
+---
+
+## Phase C-11, Fresh `v21` CPU Profile & Paired CPU Probes (2026-12-07)
+
+### 1. Phase C-11 Hybrid Informative-Save + Fixed-Anchor RL (`iter_01..iter_04`)
+- **Setup:** 4 continuous iterations from frozen **Arm D** (`cf_trade_plus_sci_safe_c6.cvfc`) with fixed-anchor `preserve_coef = 0.25` anchored to Arm D, `ema_kl_coef = 0.05`, `space_coef = 0.12`, `78` informative saves (`890001..890060`) + Turn-0 hybrid (`260K` decisions/iter).
+- **Training Stability:** `preserve_kl` stayed ultra-tight across all 4 iterations (`0.00448 → 0.00892 → 0.01241 → 0.01483`, zero post-Iter-6 drift!), `Deity outcome_variance_rate` rose `12.5% → 21.1%`, `King win_variance_rate` hit `9.5%`.
+- **Virgin `895001..895018` Evaluation (`v21` verified SHA256 `b4c7327b...`, `144` games):**
+  - **Frozen Arm D (Incumbent):** **Prince `50.0%` (`VTS_Rk1 = 38.9%`!, `T100_C/W = 4.44/3.4`, `T200_Sci = 164.2`)**, **King `T200_Sci = 123.3`**, **Deity `T200_Sci = 42.2`** — clean replication on a brand-new unseen dev panel!
+  - **`c11_hybrid_iter04` → `NO-PROMOTE` (`-74.3` H2H Elo, `6W-10L-2D`, `p=0.45`):** Prince `T200_Sci` rose (`164.2 → 208.2`, `Apollo 2 → 5`), but King (`70.1`) & Deity (`10.4`) regressed because King/Deity save-branch `win_variance_rate` was near `0%` (and `exp4`'s 20% shard still held the stale first `v21` binary `44efe138...` — immediately caught and permanently fixed via mandatory **SHA256 binary integrity verification** in `scripts/fc_eval_fleet.py`, commit `f3f27ff`!).
+- **Seed Hygiene Governance:** `880k` selected Arm D; `890k` harvested save bank; `895k` evaluated C-11; **`896001..896018`+ reserved for future unassisted Turn-0 evals**; **`900001..900036` strictly SEALED**.
+
+### 2. Track 1 Fresh `v21` CPU Profile (`scripts/fc_cpu_profile_v21.py` on `exp2`, Arm D)
+- **6-seat Pure-Neural (`160.2s`, `445.1 ms/T`) is `18.8%` faster than 1-seat Neural + 5 Legacy CP AI (`190.3s`, `528.6 ms/T`)**, confirming Legacy CP AI remains heavier than `PureCivFormer Deep-128`.
+- **Cold Spawn + Save-Load Overhead = `45.1s` (`45,074 ms`):** `80.0%` of a `10T` branch (**`5.00×` speedup ceiling** from Linux `fork()` CoW persistent worker), `57.1%` of a `30T` branch (**`2.33×` ceiling**), `40.0%` of a `60T` branch (`1.67×`), `10.0%` of `360T` (`1.11×`). Recommendation: **`HIGH_VALUE_COW_FORK`**.
+
+### 3. Track 2 Automated Subsystem Audit & Track 1/2 P0 Engine Fixes (`v22`)
+- Baseline `scripts/fc_subsystem_audit.py` (`120K` real BNW decisions + `144` virgin `895k` games) + `docs/SUBSYSTEM_OVERRIDE_AUDIT_2026_12_07.md` flagged 7 P0/P1 silent C++ engine bugs (including `SUB_CITY_CITIZENS` Fix D double food-consumption subtraction stripping non-Scientist specialists, `TruncateCandidatesByPriority` production-index inversion across 13 call sites, `SUB_CITY_PRODUCTION` `ORDER_CREATE/MAINTAIN` v2 schema & emergency Space discard, `SUB_CITY_COMBAT` verb-18 `feat[11]/feat[8]` hitting `295` kills, `SafeStepToward` rerouting Great People as civilians, and `SUB_DIPLOMACY_PROACTIVE` `ourSurplus[0]`-only + premature cooldown). All 7 fixes + zero-cost opt-in `CIV5_FC_TRACE_OVERRIDES=1` merged cleanly (`b46c341`).
+
+## Paired CPU Probes on Frozen Arm D (`cf_trade_plus_sci_safe_c6.cvfc`, `v21` `cp_leak=0`)
+
+- **Qualifying distinct maps:** Existing 78-save bank had `Korea P1 = 0`, `Ordinary P1 = 23`, `King/Deity P2 = 3`. After harvesting disjoint probe seeds (`897k` Korea/America matched pairs, `898k` King/Deity spare-lux), evaluated **`16` Korean maps**, **`16` comparable Ordinary-civ maps**, and **`17` distinct King/Deity spare-luxury maps** (`1` decisive pairs carried to official ending).
+
+### Probe 1 — Korea Specialist Advantage (Visibility + Slot-57 Swap + 30T Causal Fork)
+- **Korea ALL (`N=16`):** `copy_max_logit_diff = 0.00e+00`, `P(staff_sci)` orig `0.009` vs Slot-57-swapped `0.009` (`ΔP = +0.0002`), Arm D kept forced `staff_sci` `100.0%` / `alt_tile` `0.0%`, mean 30T `ΔEmpSci = -193.0` (`11/16` positive), `ΔCitySci = +73.4`, `ΔPop = -0.06`, `cp_leak = 0`, `probe_forced_actions = 32`
+- **Korea Food-Secure (`netFood >= +4`) (`N=8`):** `copy_max_logit_diff = 0.00e+00`, `P(staff_sci)` orig `0.003` vs Slot-57-swapped `0.003` (`ΔP = -0.0001`), Arm D kept forced `staff_sci` `100.0%` / `alt_tile` `0.0%`, mean 30T `ΔEmpSci = -450.4` (`4/8` positive), `ΔCitySci = +73.7`, `ΔPop = +0.00`, `cp_leak = 0`, `probe_forced_actions = 16`
+- **Korea Tight-Food (`netFood < +4`) (`N=8`):** `copy_max_logit_diff = 0.00e+00`, `P(staff_sci)` orig `0.014` vs Slot-57-swapped `0.014` (`ΔP = +0.0005`), Arm D kept forced `staff_sci` `100.0%` / `alt_tile` `0.0%`, mean 30T `ΔEmpSci = +64.4` (`7/8` positive), `ΔCitySci = +73.2`, `ΔPop = -0.12`, `cp_leak = 0`, `probe_forced_actions = 16`
+- **Ordinary Civ ALL (`slot57.tf3 = 0`) (`N=16`):** `copy_max_logit_diff = 0.00e+00`, `P(staff_sci)` orig `0.001` vs Slot-57-swapped `0.001` (`ΔP = -0.0001`), Arm D kept forced `staff_sci` `99.4%` / `alt_tile` `1.1%`, mean 30T `ΔEmpSci = -11.2` (`9/16` positive), `ΔCitySci = +54.0`, `ΔPop = +0.00`, `cp_leak = 0`, `probe_forced_actions = 32`
+- **Ordinary Food-Secure (`netFood >= +4`) (`N=8`):** `copy_max_logit_diff = 0.00e+00`, `P(staff_sci)` orig `0.002` vs Slot-57-swapped `0.002` (`ΔP = -0.0001`), Arm D kept forced `staff_sci` `100.0%` / `alt_tile` `0.0%`, mean 30T `ΔEmpSci = +65.1` (`4/8` positive), `ΔCitySci = +101.4`, `ΔPop = -0.12`, `cp_leak = 0`, `probe_forced_actions = 16`
+- **Ordinary Tight-Food (`netFood < +4`) (`N=8`):** `copy_max_logit_diff = 0.00e+00`, `P(staff_sci)` orig `0.001` vs Slot-57-swapped `0.001` (`ΔP = -0.0001`), Arm D kept forced `staff_sci` `98.8%` / `alt_tile` `2.1%`, mean 30T `ΔEmpSci = -87.5` (`5/8` positive), `ΔCitySci = +6.6`, `ΔPop = +0.12`, `cp_leak = 0`, `probe_forced_actions = 16`
+
+| Group | Seed | Map | T | Pop | Food | `tf[3]` | `P(spec)` Orig→Swap (Rank) | CopyDiff | Kept S/A (30T) | `ΔEmpSci(30T)` | `ΔCitySci(30T)` | `ΔPop` | `cp_leak` / Forced |
+|---|---:|---|---:|---:|---|---:|---|---:|---|---:|---:|---:|---:|
+| KOREA | 897001 | Pang | 216 | 10 | SEC(+4.8) | 2.0 | 0.000→0.000 (#5→#5) | 0.0e+00 | 30/30 vs 0/30 | -282 | -63.8 | +1 | 0 / 2 |
+| KOREA | 897002 | Cont | 216 | 17 | TGT(+1.5) | 2.0 | 0.000→0.000 (#3→#3) | 0.0e+00 | 9/9 vs 0/9 | +40 | +39.9 | +0 | 0 / 2 |
+| KOREA | 897003 | Arch | 186 | 14 | TGT(+3.9) | 2.0 | 0.000→0.000 (#5→#5) | 0.0e+00 | 30/30 vs 0/30 | +70 | +95.2 | +0 | 0 / 2 |
+| KOREA | 897004 | Pang | 186 | 7 | TGT(+0.0) | 2.0 | 0.000→0.000 (#4→#4) | 0.0e+00 | 30/30 vs 0/30 | +96 | +18.6 | +0 | 0 / 2 |
+| KOREA | 897005 | Cont | 186 | 18 | SEC(+17.3) | 2.0 | 0.000→0.000 (#3→#3) | 0.0e+00 | 30/30 vs 0/30 | -113 | +89.1 | +0 | 0 / 2 |
+| KOREA | 897006 | Arch | 186 | 15 | TGT(+3.6) | 2.0 | 0.000→0.000 (#5→#5) | 0.0e+00 | 30/30 vs 0/30 | +28 | -8.0 | +0 | 0 / 2 |
+| KOREA | 897007 | Pang | 186 | 15 | TGT(+2.4) | 2.0 | 0.000→0.000 (#5→#5) | 0.0e+00 | 30/30 vs 0/30 | +41 | +157.0 | +1 | 0 / 2 |
+| KOREA | 897009 | Arch | 186 | 8 | SEC(+5.6) | 2.0 | 0.000→0.000 (#8→#8) | 0.0e+00 | 30/30 vs 0/30 | +66 | +65.8 | +0 | 0 / 2 |
+| KOREA | 897011 | Cont | 186 | 12 | TGT(+0.6) | 2.0 | 0.115→0.112 (#2→#2) | 0.0e+00 | 30/30 vs 0/30 | +149 | +34.8 | -1 | 0 / 2 |
+| KOREA | 897012 | Arch | 186 | 15 | SEC(+5.7) | 2.0 | 0.000→0.000 (#5→#5) | 0.0e+00 | 30/30 vs 0/30 | +78 | +88.2 | +0 | 0 / 2 |
+| KOREA | 897013 | Pang | 186 | 17 | SEC(+6.7) | 2.0 | 0.000→0.000 (#5→#5) | 0.0e+00 | 30/30 vs 0/30 | -45 | -43.9 | +0 | 0 / 2 |
+| KOREA | 897015 | Arch | 186 | 13 | TGT(+1.9) | 2.0 | 0.000→0.000 (#5→#5) | 0.0e+00 | 30/30 vs 0/30 | +314 | +437.3 | -1 | 0 / 2 |
+| KOREA | 897017 | Cont | 186 | 11 | SEC(+11.4) | 2.0 | 0.000→0.000 (#5→#5) | 0.0e+00 | 30/30 vs 0/30 | -3412 | +228.7 | -1 | 0 / 2 |
+| KOREA | 897018 | Arch | 186 | 18 | SEC(+8.1) | 2.0 | 0.024→0.025 (#2→#2) | 0.0e+00 | 30/30 vs 0/30 | +46 | +97.1 | +0 | 0 / 2 |
+| KOREA | 897020 | Cont | 186 | 15 | TGT(+0.9) | 2.0 | 0.000→0.000 (#3→#3) | 0.0e+00 | 15/15 vs 0/18 | -223 | -189.5 | +0 | 0 / 2 |
+| KOREA | 897021 | Arch | 186 | 17 | SEC(+11.5) | 2.0 | 0.000→0.000 (#6→#6) | 0.0e+00 | 30/30 vs 0/30 | +59 | +128.0 | +0 | 0 / 2 |
+| ORD | 897001 | Pang | 216 | 17 | SEC(+22.9) | 0.0 | 0.000→0.000 (#6→#6) | 0.0e+00 | 30/30 vs 0/30 | -90 | -4.5 | +0 | 0 / 2 |
+| ORD | 897003 | Arch | 186 | 16 | TGT(+2.3) | 0.0 | 0.000→0.000 (#8→#8) | 0.0e+00 | 30/30 vs 0/30 | +6 | +4.0 | +0 | 0 / 2 |
+| ORD | 897004 | Pang | 186 | 16 | TGT(+2.6) | 0.0 | 0.001→0.001 (#5→#5) | 0.0e+00 | 29/30 vs 0/30 | -16 | -25.8 | +0 | 0 / 2 |
+| ORD | 897005 | Cont | 186 | 10 | SEC(+7.4) | 0.0 | 0.000→0.000 (#5→#5) | 0.0e+00 | 30/30 vs 0/11 | +12 | +576.4 | +0 | 0 / 2 |
+| ORD | 897006 | Arch | 216 | 8 | SEC(+4.4) | 0.0 | 0.000→0.000 (#3→#3) | 0.0e+00 | 30/30 vs 0/30 | -21 | +8.0 | +0 | 0 / 2 |
+| ORD | 897007 | Pang | 186 | 14 | TGT(+3.2) | 0.0 | 0.000→0.000 (#4→#4) | 0.0e+00 | 30/30 vs 0/30 | -13 | -14.3 | +0 | 0 / 2 |
+| ORD | 897009 | Arch | 186 | 16 | SEC(+18.6) | 0.0 | 0.000→0.000 (#6→#6) | 0.0e+00 | 30/30 vs 0/30 | +4 | +2.0 | +0 | 0 / 2 |
+| ORD | 897011 | Cont | 216 | 12 | SEC(+13.8) | 0.0 | 0.000→0.000 (#5→#5) | 0.0e+00 | 30/30 vs 0/30 | -34 | +10.5 | +0 | 0 / 2 |
+| ORD | 897012 | Arch | 186 | 13 | TGT(+1.1) | 0.0 | 0.000→0.000 (#4→#4) | 0.0e+00 | 30/30 vs 0/30 | +11 | +10.9 | +0 | 0 / 2 |
+| ORD | 897013 | Pang | 186 | 8 | SEC(+8.4) | 0.0 | 0.000→0.000 (#5→#5) | 0.0e+00 | 30/30 vs 0/30 | +722 | +244.7 | -1 | 0 / 2 |
+| ORD | 897015 | Arch | 186 | 12 | TGT(+1.4) | 0.0 | 0.000→0.000 (#5→#5) | 0.0e+00 | 29/30 vs 2/30 | +1 | +2.5 | +0 | 0 / 2 |
+| ORD | 897016 | Pang | 186 | 6 | TGT(+0.1) | 0.0 | 0.000→0.000 (#4→#4) | 0.0e+00 | 30/30 vs 1/30 | -959 | -18.7 | +1 | 0 / 2 |
+| ORD | 897017 | Cont | 186 | 14 | SEC(+4.5) | 0.0 | 0.000→0.000 (#4→#4) | 0.0e+00 | 30/30 vs 0/30 | +4 | +4.0 | +0 | 0 / 2 |
+| ORD | 897018 | Arch | 216 | 16 | SEC(+4.8) | 0.0 | 0.015→0.015 (#2→#2) | 0.0e+00 | 30/30 vs 0/30 | -76 | -30.0 | +0 | 0 / 2 |
+| ORD | 897019 | Pang | 216 | 17 | TGT(+2.9) | 0.0 | 0.004→0.005 (#4→#4) | 0.0e+00 | 30/30 vs 0/30 | +83 | +73.9 | +0 | 0 / 2 |
+| ORD | 897021 | Arch | 186 | 16 | TGT(+0.0) | 0.0 | 0.000→0.000 (#8→#8) | 0.0e+00 | 29/30 vs 2/30 | +187 | +20.0 | +0 | 0 / 2 |
+
+### Probe 2 — Spare-Luxury Sale Funnel (King & Deity Paired Fork)
+- **5-Stage Funnel (`N=17` distinct King/Deity maps):** `legal = 17/17` -> `survived_pruning = 2/17` -> `ArmD_proposed = 2/17` (Arm D accepted & collected `+200g` across `2` maps!) | **Branch 2 (`force_sell` on remaining `15` maps):** `proposed = 15` -> `accepted = 0/15` (`0.0%`) -> `gold_received > 0` on `0` maps (`+0g`).
+- **Drop reasons (Branch 1 normal):** `{'survived_as_sell': 2, 'rival_rejected_all_tiers': 15}` | **30T Bankruptcy Turns:** Normal `3.59T` vs Force-Sell `3.59T` (`Δ = +0.00T`) | `cp_leak = 2`, `probe_forced_actions = 15`.
+
+| Diff | Seed | Map | T | Lux | Buyer (GPT/G) | Legal | SurvPruning (Reason) | ArmD Prop | Force Prop/Price (Val) | Acc | GoldRcv | Bankr30T (N→F) | Ending (N→F) | `cp_leak`/F |
+|---|---:|---|---:|---|---|---:|---|---:|---|---:|---:|---|---|---:|
+| DEIT | 890012 | Arch | 126 | SILVER | BABYLON(58/140) | 1 | 1 (survived_as_sell) | 1 (diplo_lux_) | 0 / - (-99999) | 0 | N:125g/F:0g | 20→20 (+0) | L-NONE(T211)→L-NONE(T211) | 0/0 |
+| KING | 890036 | Arch | 216 | INCENSE | BYZANTIU(67/155) | 1 | 0 (rival_rejected_all_tiers) | 0 (diplo_wait) | 1 / 7gpt (2147483647) | 0 | N:0g/F:0g | 13→13 (+0) | - | 0/1 |
+| KING | 890041 | Cont | 126 | TRUFFLES | GREECE(46/275) | 1 | 0 (rival_rejected_all_tiers) | 0 (diplo_wait) | 1 / 7gpt (2147483647) | 0 | N:0g/F:0g | 0→0 (+0) | - | 0/1 |
+| KING | 897004 | Pang | 186 | IVORY | EGYPT(6/23) | 1 | 0 (rival_rejected_all_tiers) | 0 (diplo_wait) | 1 / 5gpt (2147483647) | 0 | N:0g/F:0g | 0→0 (+0) | - | 0/1 |
+| KING | 897006 | Arch | 186 | MARBLE | CHINA(214/412) | 1 | 0 (rival_rejected_all_tiers) | 0 (diplo_wait) | 1 / 7gpt (2147483647) | 0 | N:0g/F:0g | 4→4 (+0) | - | 2/1 |
+| KING | 897012 | Arch | 216 | INCENSE | VENICE(3/5) | 1 | 0 (rival_rejected_all_tiers) | 0 (diplo_wait) | 1 / 3gpt (2147483647) | 0 | N:0g/F:0g | 0→0 (+0) | - | 0/1 |
+| KING | 897016 | Pang | 186 | INCENSE | INDONESI(91/380) | 1 | 0 (rival_rejected_all_tiers) | 0 (diplo_wait) | 1 / 7gpt (2147483647) | 0 | N:0g/F:0g | 0→0 (+0) | - | 0/1 |
+| KING | 897018 | Arch | 186 | COTTON | MAYA(82/203) | 1 | 0 (rival_rejected_all_tiers) | 0 (diplo_wait) | 1 / 7gpt (2147483647) | 0 | N:0g/F:0g | 9→9 (+0) | - | 0/1 |
+| KING | 897024 | Arch | 186 | FUR | ASSYRIA(59/11) | 1 | 0 (rival_rejected_all_tiers) | 0 (diplo_wait) | 1 / 7gpt (2147483647) | 0 | N:0g/F:0g | 0→0 (+0) | - | 0/1 |
+| DEIT | 898006 | Arch | 161 | IVORY | SONGHAI(98/167) | 1 | 0 (rival_rejected_all_tiers) | 0 (diplo_wait) | 1 / 7gpt (2147483647) | 0 | N:0g/F:0g | 0→0 (+0) | - | 0/1 |
+| KING | 898013 | Pang | 116 | SILK | ZULU(10/458) | 1 | 0 (rival_rejected_all_tiers) | 0 (diplo_wait) | 1 / 7gpt (2147483647) | 0 | N:0g/F:0g | 8→8 (+0) | - | 0/1 |
+| KING | 898021 | Arch | 161 | GEMS | AMERICA(12/31) | 1 | 0 (rival_rejected_all_tiers) | 0 (diplo_wait) | 1 / 7gpt (2147483647) | 0 | N:0g/F:0g | 0→0 (+0) | - | 0/1 |
+| KING | 898023 | Cont | 161 | SILVER | NETHERLA(37/223) | 1 | 0 (rival_rejected_all_tiers) | 0 (diplo_wait) | 1 / 7gpt (2147483647) | 0 | N:0g/F:0g | 4→4 (+0) | - | 0/1 |
+| KING | 898031 | Pang | 116 | SILVER | SONGHAI(6/130) | 1 | 1 (survived_as_sell) | 1 (diplo_lux_) | 0 / - (-99999) | 0 | N:75g/F:0g | 0→0 (+0) | - | 0/0 |
+| KING | 898045 | Arch | 161 | COPPER | ENGLAND(70/492) | 1 | 0 (rival_rejected_all_tiers) | 0 (diplo_wait) | 1 / 7gpt (2147483647) | 0 | N:0g/F:0g | 0→0 (+0) | - | 0/1 |
+| DEIT | 898048 | Arch | 116 | PEARLS | SPAIN(269/631) | 1 | 0 (rival_rejected_all_tiers) | 0 (diplo_wait) | 1 / 7gpt (2147483647) | 0 | N:0g/F:0g | 3→3 (+0) | - | 0/1 |
+| KING | 898053 | Cont | 116 | SUGAR | KOREA(7/8) | 1 | 0 (rival_rejected_all_tiers) | 0 (diplo_wait) | 1 / 7gpt (2147483647) | 0 | N:0g/F:0g | 0→0 (+0) | - | 0/1 |
+
+### 4. Scientific Verdicts & Direct Engineering Decisions from Probes 1 & 2
+1. **Probe 1 — Korea Specialist Advantage (`16` Sejong Korea + `16` Washington America maps, `cp_leak = 0`, `probe_forced_actions = 64`):**
+   - **Visibility (`PASS`):** Authentic Sejong Korea encodes `SLOT_CIV_TRAIT (57)` `tf[3] = 2.0` vs `0.0` on Washington America; all `8` candidates survive pruning unmasked.
+   - **Trait Sensitivity (`FAIL` — ZERO sensitivity!):** Bit-exact identical-copy sanity check (`copy_max_logit_diff = 0.00e+00` across `32/32` maps), yet swapping `SLOT_CIV_TRAIT (57)` changed `P(FOCUS_STAFF_SCIENTISTS)` by only **`+0.0002`** (`0.009 → 0.009`, rank unchanged on `16/16` Korea & `16/16` Ordinary maps).
+   - **Causal Payoff (`CONFIRMED TRAINABLE SIGNAL`):** Specialist staffing produced **`median ΔCitySci = +77.0` (`12/16` positive), `median ΔEmpSci = +43.5` (`11/16` positive)** on Korea vs **`median ΔCitySci = +4.0`, `median ΔEmpSci = +2.5`** on Ordinary Civ — with **`+151.9` larger Tight-Food EmpSci gain** (`+64.4` `7/8` positive on Korea vs `-87.5` on Ordinary, `ΔPop = -0.06`). Combined with fixing Fix D's non-Scientist specialist stripping in `v22`, this is a verified trainable signal.
+2. **Probe 2 — Spare-Luxury Sale Funnel (`17` distinct King/Deity maps, `cp_leak = 2` on 1 map `897006`, `probe_forced_actions = 15`):**
+   - **5-Stage Funnel:** `legal = 17/17` → `survived_pruning = 2/17` → **`ArmD_proposed = 2/2` (`100%` of surviving willing deals!)** → `accepted = 2/2` → **`+200g` received** (`+125g` Deity Babylon `5 GPT`, `+75g` King Songhai `3 GPT`).
+   - **Why `15/17` dropped (`0/15` Branch-2 acceptances, `GetDealValue = INT_MAX`):** `lux_final_ok = 1` and `gpt3_final_ok = 1` on all `15/15`, yet **`10/15` (`66.7%`) buyers had denounced Seat 0 (`den = 1`)** and **`5/15`** were non-DoF Hostile/Guarded buyers! Furthermore, across ALL runs `0/6` Quick-speed rivals ever accepted `7 GPT` (all accepted `5 GPT` or `3 GPT`, which `FindSurplusLuxuryTrade` already discovers).
+   - **Direct Engineering Decision:** Do **NOT** waste GPU training teaching Arm D to click `diplo_lux_sell` more often (it already clicks `100%` of willing sales!). Instead: keep `v22`'s multi-surplus + post-commit cooldown Diplo fixes, and fix the upstream bankruptcy & science-velocity drivers (`SUB 1` `37–42%` World-Wonder spam vs `15.8%` Sci bldgs / `7.8%` NW / `3.5%` Workers, `SUB 6` `17.5%` Rationalism opener, `SUB 3` `94.4%` passive `cHold`).

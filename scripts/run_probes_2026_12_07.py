@@ -141,7 +141,6 @@ def scan_save(item: dict) -> dict:
     audit = d / "audit.json"
     env = base_env(oh, {
         "CIV5_FC_AUDIT_PATH": str(audit),
-        "CIV5_FC_PROBE_TURN": str(save_t),
         "CIV5_FC_PROBE1_SWAP_LOG": str(p1_swap),
         "CIV5_FC_PROBE1_TRACE_LOG": str(p1_tr),
         "CIV5_FC_PROBE2_FUNNEL_LOG": str(p2_fun),
@@ -149,12 +148,22 @@ def scan_save(item: dict) -> dict:
     cmd = [BIN, "--db", str(db), "--text-db", "", "--logs", "", *LUA_FLAGS,
            "--map", mp, "--size", "WORLDSIZE_SMALL", "--speed", "GAMESPEED_QUICK",
            "--handicap", "HANDICAP_PRINCE", "--players", "6",
-           "--load-save", str(sf), "--turns", str(save_t + 1), "--seed", str(seed),
+           "--load-save", str(sf), "--turns", "2", "--seed", str(seed),
            "--summary", str(d / "sum.csv"), "--events", str(d / "ev.csv")]
-    r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
-    swaps = parse_jsonl(p1_swap)
-    traces = [x for x in parse_jsonl(p1_tr) if x.get("turn") == save_t]
-    funnels = [x for x in parse_jsonl(p2_fun) if x.get("type") == "probe2_funnel" and x.get("turn") == save_t]
+    try:
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=90)
+        rc = r.returncode
+    except subprocess.TimeoutExpired:
+        rc = -9
+    all_swaps = parse_jsonl(p1_swap)
+    all_traces = parse_jsonl(p1_tr)
+    all_funnels = [x for x in parse_jsonl(p2_fun) if x.get("type") == "probe2_funnel"]
+    # Exact first resumed turn from the loaded save (handles save_t vs save_t+1 cleanly!)
+    first_t_candidates = [x["turn"] for x in all_traces] + [x["turn"] for x in all_funnels]
+    actual_t = min(first_t_candidates) if first_t_candidates else save_t
+    swaps = [x for x in all_swaps if x.get("turn") == actual_t]
+    traces = [x for x in all_traces if x.get("turn") == actual_t]
+    funnels = [x for x in all_funnels if x.get("turn") == actual_t]
     aud = parse_audit(audit)
     civ = traces[0]["civ"] if traces else "UNKNOWN"
     # Find qualifying cities for Probe 1: sci_slots > 0 and alt_tiles > 0 and matching swap dump
@@ -169,7 +178,8 @@ def scan_save(item: dict) -> dict:
     shutil.rmtree(d, ignore_errors=True)
     return {
         **item,
-        "rc": r.returncode,
+        "save_t": actual_t,
+        "rc": rc,
         "cp_leak": aud["cp_leak"],
         "civ": civ,
         "p1_cities": p1_cities,
@@ -200,6 +210,9 @@ def harvest_one(job: dict) -> list:
         extra = {"CIV5_FC_AUDIT_PATH": str(d / "audit.json")}
         if civ_env:
             extra["CIV5_SEAT0_CIV"] = civ_env
+        ldr_env = job.get("ldr_env", "")
+        if ldr_env:
+            extra["CIV5_SEAT0_LEADER"] = ldr_env
         env = base_env(oh, extra)
         cmd = [BIN, "--db", str(db), "--text-db", "", "--logs", "", *LUA_FLAGS,
                "--map", mp, "--size", "WORLDSIZE_SMALL", "--speed", "GAMESPEED_QUICK",
@@ -207,8 +220,11 @@ def harvest_one(job: dict) -> list:
                "--turns", str(st + 1), "--seed", str(seed),
                "--save-turn", str(st), "--save-out", str(sf),
                "--summary", str(d / "sum.csv")]
-        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=360)
-        ok = (r.returncode == 0 and sf.exists() and sf.stat().st_size > 10000)
+        try:
+            r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=300)
+            ok = (r.returncode == 0 and sf.exists() and sf.stat().st_size > 10000)
+        except subprocess.TimeoutExpired:
+            ok = False
         shutil.rmtree(d, ignore_errors=True)
         if ok:
             out_items.append({
@@ -249,9 +265,13 @@ def run_probe1_pair(case: dict) -> dict:
         cmd = [BIN, "--db", str(db), "--text-db", "", "--logs", "", *LUA_FLAGS,
                "--map", mp, "--size", "WORLDSIZE_SMALL", "--speed", "GAMESPEED_QUICK",
                "--handicap", "HANDICAP_PRINCE", "--players", "6",
-               "--load-save", sf, "--turns", str(save_t + horizon + 1), "--seed", str(seed),
+               "--load-save", sf, "--turns", str(horizon + 2), "--seed", str(seed),
                "--summary", str(d / "sum.csv"), "--events", str(d / "ev.csv")]
-        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=240)
+        try:
+            r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=240)
+            rc1 = r.returncode
+        except subprocess.TimeoutExpired:
+            rc1 = -9
         aud = parse_audit(audit)
         traces = parse_jsonl(p1_tr)
         # Filter traces for target city across [save_t .. save_t + horizon]
@@ -278,7 +298,7 @@ def run_probe1_pair(case: dict) -> dict:
         sum_city_sci = sum(x.get("city_sci_post", 0) for x in ct) / 100.0
         mean_sci_worked = sum(x.get("sci_worked", 0) for x in ct) / max(1, len(ct))
         branches[mode] = {
-            "rc": r.returncode,
+            "rc": rc1,
             "cp_leak": aud["cp_leak"],
             "orders_neural": aud["orders_neural"],
             "probe_forced_actions": forced_cnt,
@@ -324,7 +344,7 @@ def run_probe2_pair(case: dict, full_game: bool = False) -> dict:
     mp = case["map"]
     buyer_id = int(case["buyer_id"])
     horizon = 30
-    target_turns = 360 if full_game else (save_t + horizon + 1)
+    target_turns = 280 if full_game else (horizon + 2)
 
     branches = {}
     for mode in ("normal", "force_sell"):
@@ -347,7 +367,11 @@ def run_probe2_pair(case: dict, full_game: bool = False) -> dict:
                "--handicap", "HANDICAP_PRINCE", "--players", "6",
                "--load-save", sf, "--turns", str(target_turns), "--seed", str(seed),
                "--summary", str(d / "sum.csv"), "--events", str(d / "ev.csv")]
-        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=420)
+        try:
+            r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=420)
+            rc2 = r.returncode
+        except subprocess.TimeoutExpired:
+            rc2 = -9
         aud = parse_audit(audit)
         recs = parse_jsonl(p2_log)
         fun_rows = [x for x in recs if x.get("type") == "probe2_funnel" and x.get("turn") == save_t and x.get("buyer_id") == buyer_id]
@@ -375,7 +399,7 @@ def run_probe2_pair(case: dict, full_game: bool = False) -> dict:
         forced_cnt = sum(1 for x in recs if x.get("type") == "probe2_funnel" and x.get("probe_forced_action", "none") != "none")
         ending = parse_summary_ending(d / "sum.csv", d / "ev.csv") if full_game else {}
         branches[mode] = {
-            "rc": r.returncode,
+            "rc": rc2,
             "cp_leak": aud["cp_leak"],
             "orders_neural": aud["orders_neural"],
             "probe_forced_actions": forced_cnt,
@@ -428,7 +452,9 @@ def main():
     manifest = json.loads((SAVE_BANK_DIR / "save_bank_manifest.json").read_text())
     existing_items = []
     for s in manifest["saves"]:
-        sf = SAVE_BANK_DIR / s["save_file"]
+        sf = SAVE_BANK_DIR / "saves" / s["save_file"]
+        if not sf.exists():
+            sf = SAVE_BANK_DIR / s["save_file"]
         if sf.exists():
             existing_items.append({
                 "tag": s["tag"], "save_path": str(sf), "seed": int(s["seed"]),
@@ -445,34 +471,35 @@ def main():
     ex_kd_p2 = [x for x in scan_existing if x["diff"] in ("king", "deity") and x["p2_legal"]]
     print(f"[probes] Existing 78-bank scan: Korea P1={len(ex_korea_p1)}, Ordinary P1={len(ex_ord_p1)}, King/Deity P2 legal={len(ex_kd_p2)} (unique seeds={len(set(x['seed'] for x in ex_kd_p2))})", flush=True)
 
-    # Stage B: Harvest authentic Korean + Comparable Ordinary-Civ saves (same seeds 897001..897020!)
-    # AND extra King/Deity spare-luxury saves (seeds 898001..898020) if fewer than 18 distinct maps qualify!
+    # Stage B: Harvest authentic Korean + Comparable Ordinary-Civ saves (same seeds 897001..897024 at T=185,215!)
+    # AND extra King/Deity spare-luxury saves (seeds 898001..898042 at T=110,155) to ensure 16-24 distinct maps!
     harvest_jobs = []
-    for i in range(20):
+    for i in range(24):
         seed = 897001 + i
         mp = MAPS[i % 3]
-        # King difficulty so cities reliably reach University + open specialist slots with BOTH food-secure & tight-food cities
+        # Mix Prince (reliable Universities + food-secure/tight cities) and King for Korea vs America matched pairs
+        diff = "prince" if i % 2 == 0 else "king"
+        oh = "HANDICAP_PRINCE" if diff == "prince" else "HANDICAP_KING"
         harvest_jobs.append({
-            "tag_base": f"korea_k_s{seed}", "seed": seed, "map": mp,
-            "diff": "king", "oh": "HANDICAP_KING", "civ_env": "CIVILIZATION_KOREA",
-            "save_turns": [145, 175], "source": "harvest_korea",
+            "tag_base": f"korea_{diff[:1]}_s{seed}", "seed": seed, "map": mp,
+            "diff": diff, "oh": oh, "civ_env": "CIVILIZATION_KOREA", "ldr_env": "LEADER_SEJONG",
+            "save_turns": [185, 215], "source": "harvest_korea",
         })
         harvest_jobs.append({
-            "tag_base": f"ord_k_s{seed}", "seed": seed, "map": mp,
-            "diff": "king", "oh": "HANDICAP_KING", "civ_env": "CIVILIZATION_AMERICA",
-            "save_turns": [145, 175], "source": "harvest_ordinary",
+            "tag_base": f"ord_{diff[:1]}_s{seed}", "seed": seed, "map": mp,
+            "diff": diff, "oh": oh, "civ_env": "CIVILIZATION_AMERICA", "ldr_env": "LEADER_WASHINGTON",
+            "save_turns": [185, 215], "source": "harvest_ordinary",
         })
-    if len(set(x["seed"] for x in ex_kd_p2)) < 20:
-        for i in range(20):
-            seed = 898001 + i
-            mp = MAPS[i % 3]
-            diff = "king" if i % 2 == 0 else "deity"
-            oh = "HANDICAP_KING" if diff == "king" else "HANDICAP_DEITY"
-            harvest_jobs.append({
-                "tag_base": f"lux_{diff}_s{seed}", "seed": seed, "map": mp,
-                "diff": diff, "oh": oh, "civ_env": "",
-                "save_turns": [75, 105], "source": "harvest_lux",
-            })
+    for i in range(60):
+        seed = 898001 + i
+        mp = MAPS[i % 3]
+        diff = "king" if i % 2 == 0 else "deity"
+        oh = "HANDICAP_KING" if diff == "king" else "HANDICAP_DEITY"
+        harvest_jobs.append({
+            "tag_base": f"lux_{diff[:1]}_s{seed}", "seed": seed, "map": mp,
+            "diff": diff, "oh": oh, "civ_env": "", "ldr_env": "",
+            "save_turns": [115, 160], "source": "harvest_lux",
+        })
 
     print(f"[probes] Stage B: Harvesting {len(harvest_jobs)} seed pairs ({sum(len(j['save_turns']) for j in harvest_jobs)} snapshots) in parallel...", flush=True)
     harvested_items = []
@@ -482,6 +509,11 @@ def main():
     print(f"[probes] Harvested {len(harvested_items)} saves; scanning for qualifying slots/luxuries...", flush=True)
     with concurrent.futures.ThreadPoolExecutor(max_workers=96) as ex:
         scan_harv = list(ex.map(scan_save, harvested_items))
+    print("[probes] Harvested Korea civ check:", Counter(x["civ"] for x in scan_harv if x["source"] == "harvest_korea"), flush=True)
+    print("[probes] Harvested Korea with sci_slots>0:", sum(1 for x in scan_harv if x["source"] == "harvest_korea" and x["p1_cities"]), flush=True)
+    k_tf3 = [c["swap"]["slot57_feat"][3] for x in scan_harv if x["source"] == "harvest_korea" for c in x["p1_cities"][:1]]
+    print("[probes] Harvested Korea slot57 tf[3] sample:", k_tf3[:10], flush=True)
+    print("[probes] Harvested Lux King/Deity legal:", sum(1 for x in scan_harv if x["diff"] in ("king", "deity") and x["p2_legal"]), flush=True)
 
     all_scans = scan_existing + scan_harv
 
@@ -503,8 +535,10 @@ def main():
                     continue
                 by_seed.setdefault(x["seed"], []).append((x, cobj))
         chosen = []
+        # Prefer matched 897k seeds first so Korea & Ordinary Civ compare on the exact same maps!
+        ordered_seeds = sorted(by_seed.keys(), key=lambda s: (0 if 897001 <= s <= 897999 else 1, s))[:max_maps]
         # Alternate preferring food-secure (>=400) and tight-food (<400) when a seed has both
-        for idx_s, seed in enumerate(sorted(by_seed.keys())[:max_maps]):
+        for idx_s, seed in enumerate(ordered_seeds):
             cands = by_seed[seed]
             tight = [c for c in cands if c[1]["trace"]["net_food_pre"] < 400]
             secure = [c for c in cands if c[1]["trace"]["net_food_pre"] >= 400]
@@ -566,12 +600,12 @@ def main():
         p1_ord_res   = [f.result() for f in f_p1o]
         p2_res       = [f.result() for f in f_p2]
 
-    # Stage D: Carry decisive Probe-2 pairs (accepted AND had bankruptcy in normal or |delta_bankr|>=2) to OFFICIAL GAME ENDING!
+    # Stage D: Carry decisive Probe-2 pairs (either forced sale OR Arm D normal sale on bankrupt map!) to OFFICIAL GAME ENDING
     decisive_p2 = [
         (c, r) for c, r in zip(p2_cases, p2_res)
-        if r["force_sell"]["funnel"].get("forced_committed") == 1 and
+        if (r["force_sell"]["funnel"].get("forced_committed") == 1 or r["normal"]["funnel"].get("armD_proposed_sell") == 1) and
            (r["normal"]["bankr_30t"] > 0 or r["force_sell"]["bankr_30t"] != r["normal"]["bankr_30t"])
-    ][:12]
+    ][:10]
     print(f"[probes] Stage D: Carrying {len(decisive_p2)} decisive Probe-2 pairs to official game ending...", flush=True)
     p2_endings = {}
     if decisive_p2:
@@ -702,6 +736,8 @@ def format_report_markdown(data: Dict[str, Any]) -> str:
     n_armd_prop = sum(1 for r in p2 if r["normal"]["funnel"].get("armD_proposed_sell") == 1)
     n_f_prop = sum(1 for r in p2 if r["force_sell"]["funnel"].get("probe_forced_action") == "propose_lux_sell")
     n_f_acc = sum(1 for r in p2 if r["force_sell"]["funnel"].get("forced_accepted") == 1)
+    n_armd_gold = sum(1 for r in p2 if r["normal"]["gold_received"] > 0)
+    tot_armd_gold = sum(r["normal"]["gold_received"] for r in p2)
     n_f_gold = sum(1 for r in p2 if r["force_sell"]["gold_received"] > 0)
     tot_gold = sum(r["force_sell"]["gold_received"] for r in p2)
     mean_b_norm = sum(r["normal"]["bankr_30t"] for r in p2) / max(1, n2)
@@ -718,8 +754,9 @@ def format_report_markdown(data: Dict[str, Any]) -> str:
     lines.append(
         f"- **5-Stage Funnel (`N={n2}` distinct King/Deity maps):** "
         f"`legal = {n_legal}/{n2}` -> `survived_pruning = {n_surv}/{n2}` -> `ArmD_proposed = {n_armd_prop}/{n2}` "
-        f"| **Branch 2 (`force_sell`):** `proposed = {n_f_prop}` -> `accepted = {n_f_acc}/{max(1, n_f_prop)}` (`{100*n_f_acc/max(1, n_f_prop):.1f}%`) "
-        f"-> `gold_received > 0` on `{n_f_gold}` maps (total `+{tot_gold}g`, mean `+{tot_gold/max(1, n_f_acc):.0f}g` per accepted sale)."
+        f"(Arm D accepted & collected `+{tot_armd_gold}g` across `{n_armd_gold}` maps!) "
+        f"| **Branch 2 (`force_sell` on remaining `{n_f_prop}` maps):** `proposed = {n_f_prop}` -> `accepted = {n_f_acc}/{max(1, n_f_prop)}` (`{100*n_f_acc/max(1, n_f_prop):.1f}%`) "
+        f"-> `gold_received > 0` on `{n_f_gold}` maps (`+{tot_gold}g`)."
     )
     lines.append(
         f"- **Drop reasons (Branch 1 normal):** `{drops}` | **30T Bankruptcy Turns:** Normal `{mean_b_norm:.2f}T` vs Force-Sell `{mean_b_forc:.2f}T` "
@@ -742,7 +779,7 @@ def format_report_markdown(data: Dict[str, Any]) -> str:
             f"{fn.get('legal',0)} | {fn.get('survived_pruning',0)} ({fn.get('drop_reason','?')}) | "
             f"{fn.get('armD_proposed_sell',0)} ({fn.get('armD_chosen','?')[:10]}) | "
             f"{1 if ff.get('probe_forced_action')=='propose_lux_sell' else 0} / {price} ({ff.get('forced_deal_val',-999)}) | "
-            f"{ff.get('forced_accepted',0)} | {r['force_sell']['gold_received']}g | "
+            f"{ff.get('forced_accepted',0)} | N:{r['normal']['gold_received']}g/F:{r['force_sell']['gold_received']}g | "
             f"{r['normal']['bankr_30t']}→{r['force_sell']['bankr_30t']} ({r['force_sell']['bankr_30t']-r['normal']['bankr_30t']:+d}) | "
             f"{end_s} | {r['normal']['cp_leak']+r['force_sell']['cp_leak']}/{r['normal']['probe_forced_actions']+r['force_sell']['probe_forced_actions']} |"
         )
@@ -784,10 +821,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             time.sleep(2)
         print(f"[probes-fleet] {args.vm} online at {ip}", flush=True)
 
-        # Prep remote workspace + upload probe binary (if not already present), Arm D weights, and 78-save bank
+        # Prep remote workspace + ALWAYS verify probe binary SHA256 + upload Arm D weights and 78-save bank
         _run(["ssh", *_ssh_opts(), f"guido@{ip}", "mkdir -p /dev/shm/probes_2026_12_07/save_bank /home/guido/civ5-work/bin"], check=True)
-        has_bin = _run(["ssh", *_ssh_opts(), f"guido@{ip}", "test -x /home/guido/civ5-work/bin/civ5-headless-fc-probe-v21-avx2"], check=False).returncode == 0
-        if not has_bin:
+        import hashlib
+        exp_sha = hashlib.sha256(probe_bin.read_bytes()).hexdigest()
+        rem_sha = _run(["ssh", *_ssh_opts(), f"guido@{ip}", "sha256sum /home/guido/civ5-work/bin/civ5-headless-fc-probe-v21-avx2 2>/dev/null | awk '{print $1}'"], check=False, capture=True).stdout.strip()
+        if rem_sha != exp_sha:
             _run(["scp", *_ssh_opts(), str(probe_bin), f"guido@{ip}:/home/guido/civ5-work/bin/civ5-headless-fc-probe-v21-avx2"], check=True)
             _run(["ssh", *_ssh_opts(), f"guido@{ip}", "chmod +x /home/guido/civ5-work/bin/civ5-headless-fc-probe-v21-avx2"], check=True)
         _run(["scp", *_ssh_opts(), str(args.armD_cvfc), f"guido@{ip}:/dev/shm/probes_2026_12_07/armD.cvfc"], check=True)
