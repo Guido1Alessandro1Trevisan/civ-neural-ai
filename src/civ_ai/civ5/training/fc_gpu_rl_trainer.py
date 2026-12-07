@@ -52,6 +52,100 @@ COST_A2_HIGHGPU_2G_USD_HR: float = 3.70
 
 # Maximum concurrent player seats tracked in per-seat GAE & memory buffers (supports 2..8 civs)
 MAX_SEATS: int = 8
+D_PRIV_FEAT: int = 64
+
+
+def extract_privileged_state_vec(
+    state: Dict[str, Any],
+    cur_seat: torch.Tensor,
+    device: torch.device,
+) -> torch.Tensor:
+    """Build `[B, 64]` unmasked omniscient global feature vector for training-only Privileged Critic.
+
+    Strictly training-only (NEVER fed to deployed actor or exported to `.cvfc`).
+    Rotates all player slots relative to `cur_seat` (slot 0 = self, slots 1..5 = rivals).
+    Zero host syncs (pure vectorized GPU ops).
+    """
+    turn = state["turn"].to(device=device, dtype=torch.float32)
+    B = int(turn.shape[0])
+    P = int(state["p_alive"].shape[1])
+    P_use = min(P, 6)
+    s0 = cur_seat.to(device=device, dtype=torch.int64).clamp(0, max(0, P - 1))
+    offs = torch.arange(P_use, device=device, dtype=torch.int64).unsqueeze(0)  # [1, P_use]
+    rot = (s0.unsqueeze(1) + offs) % P  # [B, P_use]
+    b_idx = torch.arange(B, device=device, dtype=torch.int64).unsqueeze(1)
+
+    p_alive = state["p_alive"].to(device=device, dtype=torch.float32)[b_idx, rot]
+    p_gold = (state["p_gold"].to(device=device, dtype=torch.float32)[b_idx, rot] / 500.0).clamp(-4.0, 4.0)
+    p_sci = (state["p_sci"].to(device=device, dtype=torch.float32)[b_idx, rot] / 200.0).clamp(0.0, 5.0)
+    p_techs = (state["p_techs"].to(device=device, dtype=torch.float32)[b_idx, rot] / 80.0).clamp(0.0, 1.5)
+    p_score = (state["p_score"].to(device=device, dtype=torch.float32)[b_idx, rot] / 1000.0).clamp(0.0, 5.0)
+    p_apollo = state["p_apollo_done"].to(device=device, dtype=torch.float32)[b_idx, rot]
+    p_ss = (state["p_ss_parts"].to(device=device, dtype=torch.float32)[b_idx, rot] / 6.0).clamp(0.0, 1.5)
+
+    # Aggregate true unmasked per-player city count, total pop, and unit combat power
+    c_alive = state["c_alive"].to(device=device, dtype=torch.bool)
+    c_owner = state["c_owner"].to(device=device, dtype=torch.int64).clamp(0, P - 1)
+    c_pop = state["c_pop"].to(device=device, dtype=torch.float32) * c_alive.float()
+    c_cnt_all = torch.zeros((B, P), dtype=torch.float32, device=device)
+    c_pop_all = torch.zeros((B, P), dtype=torch.float32, device=device)
+    c_cnt_all.scatter_add_(1, c_owner, c_alive.float())
+    c_pop_all.scatter_add_(1, c_owner, c_pop)
+    p_cities = (c_cnt_all[b_idx, rot] / 10.0).clamp(0.0, 4.0)
+    p_pop = (c_pop_all[b_idx, rot] / 60.0).clamp(0.0, 4.0)
+
+    u_alive = state["u_alive"].to(device=device, dtype=torch.bool)
+    u_owner = state["u_owner"].to(device=device, dtype=torch.int64).clamp(0, P - 1)
+    u_str = torch.maximum(
+        state["u_combat_str"].to(device=device, dtype=torch.float32),
+        state["u_ranged_str"].to(device=device, dtype=torch.float32),
+    ) * (state["u_hp"].to(device=device, dtype=torch.float32) / 100.0).clamp(0.0, 1.0) * u_alive.float()
+    u_pow_all = torch.zeros((B, P), dtype=torch.float32, device=device)
+    u_pow_all.scatter_add_(1, u_owner, u_str)
+    p_mil = (u_pow_all[b_idx, rot] / 400.0).clamp(0.0, 5.0)
+
+    # Pack 6 players x 10 features = 60 + 4 global/self scalars = 64 floats
+    per_p = torch.stack(
+        (p_alive, p_cities, p_pop, p_mil, p_sci, p_gold, p_techs, p_score, p_apollo, p_ss), dim=-1
+    )  # [B, P_use, 10]
+    out = torch.zeros((B, D_PRIV_FEAT), dtype=torch.float32, device=device)
+    out[:, : P_use * 10] = per_p.reshape(B, P_use * 10)
+    b_1d = torch.arange(B, device=device, dtype=torch.int64)
+    out[:, 60] = (turn / 330.0).clamp(0.0, 2.0)
+    out[:, 61] = (state["p_bankrupt_turns"].to(device=device, dtype=torch.float32)[b_1d, s0] / 50.0).clamp(0.0, 4.0)
+    out[:, 62] = (state["p_unhappy_turns"].to(device=device, dtype=torch.float32)[b_1d, s0] / 50.0).clamp(0.0, 4.0)
+    out[:, 63] = (state["p_era"].to(device=device, dtype=torch.float32)[b_1d, s0] / 7.0).clamp(0.0, 1.5)
+    return out
+
+
+class PrivilegedCriticHead(nn.Module):
+    """Training-only omniscient HL-Gauss critic head (NEVER exported to `.cvfc`)."""
+
+    def __init__(self, d_model: int, d_mem: int, d_priv: int = D_PRIV_FEAT, hl_bins: int = 51) -> None:
+        super().__init__()
+        d_in = 2 * d_model + d_mem + d_priv
+        self.fc1 = nn.Linear(d_in, 256)
+        self.ln1 = nn.LayerNorm(256)
+        self.fc2 = nn.Linear(256, 256)
+        self.ln2 = nn.LayerNorm(256)
+        self.v_win_head = nn.Linear(256, hl_bins)
+
+    def forward(
+        self,
+        h_world: torch.Tensor,
+        world_summary: torch.Tensor,
+        mem_next: torch.Tensor,
+        priv_feat: torch.Tensor,
+        win_supports: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        # Detach world representations if desired? Keep flowing to critic trunk; actor stays FoW-pure!
+        state = torch.cat([h_world[:, 0, :], mem_next, world_summary, priv_feat.to(dtype=h_world.dtype)], dim=-1)
+        h = F.silu(self.ln1(self.fc1(state)))
+        h = F.silu(self.ln2(self.fc2(h)))
+        logits = self.v_win_head(h)
+        probs = F.softmax(logits.float(), dim=-1)
+        v_win = (probs * win_supports.to(device=logits.device)).sum(dim=-1)
+        return logits, v_win
 
 
 def _usd_per_1m(rate_per_s: float, hourly_usd: float) -> float:
@@ -334,6 +428,7 @@ class CompactGPURolloutBuffer:
         self.cand_ptr = torch.empty((T, B, K), dtype=torch.int16, device=device)
         self.cand_rel_qr = torch.empty((T, B, K, 2), dtype=torch.int16, device=device)
         self.cand_mask = torch.empty((T, B, K), dtype=torch.bool, device=device)
+        self.priv_feat = torch.zeros((T, B, D_PRIV_FEAT), dtype=feat_dtype, device=device)
 
         # Strict FP32 RL transition scalars + per-seat / terminal metadata
         self.actions = torch.empty((T, B), dtype=torch.int64, device=device)
@@ -355,6 +450,7 @@ class CompactGPURolloutBuffer:
         t: int,
         obs: Dict[str, torch.Tensor],
         mem_prev: torch.Tensor,
+        priv_feat: Optional[torch.Tensor] = None,
     ) -> None:
         ws = obs["world_side"] if "world_side" in obs else obs["world_rel"][:, 0, :].to(torch.int8)
         self.world_feat[t].copy_(obs["world_feat"])
@@ -371,6 +467,8 @@ class CompactGPURolloutBuffer:
         self.cand_ptr[t].copy_(obs["cand_ptr"])
         self.cand_rel_qr[t].copy_(obs["cand_rel_qr"])
         self.cand_mask[t].copy_(obs["cand_mask"])
+        if priv_feat is not None:
+            self.priv_feat[t].copy_(priv_feat)
 
     def store_step(
         self,
@@ -480,6 +578,7 @@ class CompactGPURolloutBuffer:
             "cand_ptr": self.cand_ptr.reshape(N, self.K),
             "cand_rel_qr": self.cand_rel_qr.reshape(N, self.K, 2),
             "cand_mask": self.cand_mask.reshape(N, self.K),
+            "priv_feat": self.priv_feat.reshape(N, D_PRIV_FEAT),
             "actions": self.actions.reshape(N),
             "old_logp": self.old_logp.reshape(N),
             "advantages": self.advantages.reshape(N),
@@ -824,11 +923,28 @@ class PolicyValueForward(nn.Module):
     `DistributedDataParallel` hooks and `torch.compile` capture the full RL graph.
     """
 
-    def __init__(self, model: PureCivFormer, map_w: int = 0, freeze_backbone: bool = False) -> None:
+    def __init__(
+        self,
+        model: PureCivFormer,
+        map_w: int = 0,
+        freeze_backbone: bool = False,
+        privileged_critic: bool = False,
+    ) -> None:
         super().__init__()
         self.model = model
         self.map_w = int(map_w)
         self.freeze_backbone = bool(freeze_backbone)
+        self.privileged_critic = bool(privileged_critic)
+        self.priv_critic: Optional[PrivilegedCriticHead] = (
+            PrivilegedCriticHead(
+                d_model=model.d_model,
+                d_mem=model.d_mem,
+                d_priv=D_PRIV_FEAT,
+                hl_bins=model.training_heads.hl_bins,
+            )
+            if self.privileged_critic
+            else None
+        )
 
     def forward(
         self,
@@ -846,6 +962,7 @@ class PolicyValueForward(nn.Module):
         cand_ptr: torch.Tensor,
         cand_rel_qr: torch.Tensor,
         cand_mask: torch.Tensor,
+        priv_feat: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         if not torch.is_autocast_enabled():
             if world_feat.dtype != torch.float32:
@@ -894,6 +1011,14 @@ class PolicyValueForward(nn.Module):
             map_w=self.map_w,
             use_sdpa=True,
         )
+        if self.priv_critic is not None and priv_feat is not None:
+            ws = getattr(self.model, "_last_pma_summary", None)
+            if ws is None:
+                ws = self.model._world_summary(H_w, world_mask)
+            v_win_logits, v_win = self.priv_critic(
+                H_w, ws, mem_next, priv_feat, self.model.training_heads.win_supports
+            )
+            return logits, v_win_logits, v_win, mem_next
         critic = self.model.compute_critic_and_aux(
             H_w,
             world_mask,
@@ -944,6 +1069,7 @@ class GPURLConfig:
     train_subsystems: Optional[str] = None
     # Training-only anti-forgetting controls (ZERO deployed model change)
     freeze_backbone: bool = False
+    privileged_critic: bool = False
     real_bnw_preserve_bank: Optional[str] = None
     real_bnw_preserve_coef: float = 0.0
     real_bnw_preserve_batch: int = 512
@@ -1031,6 +1157,10 @@ class GPUOnDevicePPOTrainer:
         freeze_unused_bc_aux_heads(self.model)
         if cfg.freeze_backbone:
             freeze_world_backbone(self.model)
+        if cfg.privileged_critic:
+            # Freeze standard FoW critic heads so DDP never sees unused params; priv_critic replaces them
+            for p in self.model.training_heads.parameters():
+                p.requires_grad_(False)
 
         # Optional frozen teacher for masked-logit distillation
         self.teacher_model: Optional[PureCivFormer] = None
@@ -1075,7 +1205,10 @@ class GPUOnDevicePPOTrainer:
 
         # Wrap Policy+Value forward for DDP + torch.compile
         self.pv_base = PolicyValueForward(
-            self.model, map_w=self.map_w, freeze_backbone=cfg.freeze_backbone
+            self.model,
+            map_w=self.map_w,
+            freeze_backbone=cfg.freeze_backbone,
+            privileged_critic=cfg.privileged_critic,
         ).to(self.device)
         self.pv_module: nn.Module = self.pv_base
         if self.is_ddp:
@@ -1095,8 +1228,8 @@ class GPUOnDevicePPOTrainer:
                 self.pv_train = self.pv_module
                 self.compiled = False
 
-        # Fused AdamW on CUDA over trainable parameters only
-        self._trainable_params = [p for p in self.model.parameters() if p.requires_grad]
+        # Fused AdamW on CUDA over trainable parameters only (includes priv_critic if enabled)
+        self._trainable_params = [p for p in self.pv_base.parameters() if p.requires_grad]
         opt_kwargs: Dict[str, Any] = {
             "lr": cfg.lr,
             "weight_decay": cfg.weight_decay,
@@ -1190,7 +1323,12 @@ class GPUOnDevicePPOTrainer:
                     else cur_seat_s.to(dtype=torch.int64)
                 ).clamp(0, self.max_seats - 1)
                 mem_in = self.seat_mem[self._b_idx, cur_seat_n]
-                self.buffer.store_obs(t, obs_n, mem_in)
+                priv_in = (
+                    extract_privileged_state_vec(self.env.state, cur_seat_n, self.device)
+                    if self.cfg.privileged_critic
+                    else None
+                )
+                self.buffer.store_obs(t, obs_n, mem_in, priv_feat=priv_in)
 
                 with _autocast_ctx(self.device, self.use_bf16):
                     logits, _, v_win, mem_next = self.pv_base(
@@ -1208,6 +1346,7 @@ class GPUOnDevicePPOTrainer:
                         self.buffer.cand_ptr[t],
                         self.buffer.cand_rel_qr[t],
                         self.buffer.cand_mask[t],
+                        priv_feat=(self.buffer.priv_feat[t] if self.cfg.privileged_critic else None),
                     )
                 actions_n, old_logp_n = _sample_legal_actions_fp32(logits, self.buffer.cand_mask[t])
 
@@ -1355,13 +1494,22 @@ class GPUOnDevicePPOTrainer:
                     map_w=self.map_w,
                     use_sdpa=True,
                 )
-                last_v = self.model.compute_critic_and_aux(
-                    H_last,
-                    obs_last["world_mask"],
-                    mem_last,
-                    rl_critic_only=True,
-                    world_summary=getattr(self.model, "_last_pma_summary", None),
-                )["v_win"]
+                if self.pv_base.priv_critic is not None:
+                    priv_last = extract_privileged_state_vec(self.env.state, last_seat_n, self.device)
+                    ws_pma = getattr(self.model, "_last_pma_summary", None)
+                    if ws_pma is None:
+                        ws_pma = self.model._world_summary(H_last, obs_last["world_mask"])
+                    _, last_v = self.pv_base.priv_critic(
+                        H_last, ws_pma, mem_last, priv_last, self.model.training_heads.win_supports
+                    )
+                else:
+                    last_v = self.model.compute_critic_and_aux(
+                        H_last,
+                        obs_last["world_mask"],
+                        mem_last,
+                        rl_critic_only=True,
+                        world_summary=getattr(self.model, "_last_pma_summary", None),
+                    )["v_win"]
             boot_vals = self._last_seen_val.clone()
             boot_vals[self._b_idx, last_seat_n] = last_v.detach().float()
             self.buffer.compute_per_seat_gae(
@@ -1593,6 +1741,7 @@ class GPUOnDevicePPOTrainer:
                     logits, v_win_logits, v_win, _ = self.pv_train(
                         wf_mb, wt_mb, wm_mb, wqr_mb, ws_mb, mp_mb,
                         af_mb, aqr_mb, sid_mb, cf_mb, cv_mb, cp_mb, cr_mb, cm_mb,
+                        flat["priv_feat"][idx] if self.cfg.privileged_critic else None,
                     )
 
                 teacher_logits: Optional[torch.Tensor] = None
@@ -1930,6 +2079,7 @@ def main() -> int:
     ap.add_argument("--opp-cvfc", type=str, default=None, help="Optional frozen .cvfc opponent policy for seats != 0")
     ap.add_argument("--train-subsystems", type=str, default=None, help="Optional comma-separated sub_ids to restrict PPO policy loss (e.g. '4,11' for tactical-only; KL still anchors all subsystems)")
     ap.add_argument("--freeze-backbone", action="store_true", help="Freeze shared world-encoder backbone (strictly zero AdamW momentum/weight_decay); train only action-scoring + critic heads")
+    ap.add_argument("--privileged-critic", action="store_true", help="Enable training-only omniscient Privileged Critic (zero deployed actor cost; strict human FoW actor)")
     ap.add_argument("--real-bnw-preserve-bank", type=str, default=None, help="Path to disjoint real-BNW .npz/.pt decision bank covering all 15 subsystems for KL preservation")
     ap.add_argument("--real-bnw-preserve-coef", type=float, default=0.0, help="Weight on real-BNW preservation bank KL(v20 || pi) per PPO minibatch")
     ap.add_argument("--real-bnw-preserve-batch", type=int, default=512, help="Minibatch size sampled from --real-bnw-preserve-bank per PPO step")
@@ -1960,6 +2110,7 @@ def main() -> int:
         opp_cvfc_path=args.opp_cvfc,
         train_subsystems=args.train_subsystems,
         freeze_backbone=args.freeze_backbone,
+        privileged_critic=args.privileged_critic,
         real_bnw_preserve_bank=args.real_bnw_preserve_bank,
         real_bnw_preserve_coef=args.real_bnw_preserve_coef,
         real_bnw_preserve_batch=args.real_bnw_preserve_batch,
