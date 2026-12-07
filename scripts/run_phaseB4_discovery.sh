@@ -96,9 +96,11 @@ for a in WORLD_BACKBONE_ATTRS:
     elif isinstance(obj, torch.nn.Module):
         for n, p in obj.named_parameters():
             max_delta = max(max_delta, float((p.detach() - before[f"{a}.{n}"]).abs().max().item()))
-print(f"[SMOKE OK] max_backbone_delta={max_delta:.3e} preserve_kl={rec[\"preserve_kl\"]:.6f} loss={rec[\"loss\"]:.4f}")
+pkl = rec["preserve_kl"]
+ls = rec["loss"]
+print(f"[SMOKE OK] max_backbone_delta={max_delta:.3e} preserve_kl={pkl:.6f} loss={ls:.4f}")
 assert max_delta == 0.0, f"Backbone drifted by {max_delta}!"
-assert rec["preserve_kl"] >= 0.0 and rec["preserve_kl"] == rec["preserve_kl"], "NaN preserve_kl!"
+assert pkl >= 0.0 and pkl == pkl, "NaN preserve_kl!"
 PY
 
 # Measure Phase B-3 forgetting on held-out real-BNW states (820013..820018)
