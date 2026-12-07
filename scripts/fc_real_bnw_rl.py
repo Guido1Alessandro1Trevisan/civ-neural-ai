@@ -35,7 +35,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -603,7 +603,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             cur_seed += 1
 
     if not args.skip_record:
-        run_id = f"bnwrl_{int(time.time())}_{os.getpid()}"
+        run_id = (getattr(args, "run_id", "") or "").strip() or os.environ.get("CIV5_LAB_RUN_ID", "").strip() or f"bnwrl_{int(time.time())}_{os.getpid()}"
         off = max(0, min(int(args.fleet_offset), len(fleet.DEFAULT_FLEET) - 1))
         target_vms = list(fleet.DEFAULT_FLEET[off : off + max(1, min(args.vms, len(fleet.DEFAULT_FLEET) - off))])
         started_vms: List[Tuple[str, str]] = list(target_vms)
@@ -747,7 +747,14 @@ def cmd_collect(args: argparse.Namespace) -> int:
             "mean_t200_sci": round(float(np.mean([g["t200_sci"] for g in dg])), 1),
             "mean_bankr_t": round(float(np.mean([g["bankrupt_turns"] for g in dg])), 1),
         }
+    collect_run_id, collect_trace_id = _resolve_run_trace_context(getattr(args, "run_id", ""))
+    flip_frac = compute_outcome_flip_fraction(
+        [(g["diff"], int(g["seed"])) for g in game_metas],
+        [(bool(g["won"]), str(g.get("vtype", "NONE"))) for g in game_metas],
+    )
     summary = {
+        "run_id": collect_run_id,
+        "trace_id": collect_trace_id,
         "checkpoint": str(ckpt),
         "mix": args.mix,
         "temp": args.temp,
@@ -756,6 +763,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
         "non_time_wins": nt_wins,
         "time_wins": time_wins,
         "unfinished_cutoffs": unfinished,
+        "fraction_groups_with_outcome_flip": round(flip_frac, 4),
         "mean_t200_sci": round(float(np.mean([g["t200_sci"] for g in game_metas])), 1) if game_metas else 0.0,
         "mean_bankr_t": round(float(np.mean([g["bankrupt_turns"] for g in game_metas])), 1) if game_metas else 0.0,
         "by_diff": by_diff,
@@ -1040,6 +1048,244 @@ def _grouped_randperm(group_ids: Any) -> Any:
     return r_perm[order]
 
 
+SUBSYSTEM_NAMES: Dict[int, str] = {
+    0: "SUB_RESEARCH",
+    1: "SUB_CITY_PRODUCTION",
+    2: "SUB_CITY_CITIZENS",
+    3: "SUB_CITY_PURCHASE",
+    4: "SUB_CITY_COMBAT",
+    5: "SUB_CITY_CONQUEST",
+    6: "SUB_POLICY_CIVICS",
+    7: "SUB_RELIGION",
+    8: "SUB_TRADE_ROUTE",
+    9: "SUB_SETTLER_WORKER",
+    10: "SUB_MILITARY_OP",
+    11: "SUB_UNIT_ORDER",
+    12: "SUB_DIPLOMACY_PROACTIVE",
+    13: "SUB_ESPIONAGE_CONGRESS",
+    14: "SUB_GREAT_PEOPLE",
+}
+
+
+def _to_numpy_array(x: Any, *, dtype: Optional[Any] = None) -> np.ndarray:
+    if hasattr(x, "detach"):
+        arr = x.detach().cpu().numpy()
+    else:
+        arr = np.asarray(x)
+    if dtype is not None:
+        arr = arr.astype(dtype, copy=False)
+    return arr
+
+
+def compute_policy_drift_by_subsystem(
+    policy_logits: Any,
+    ref_logits: Any,
+    cand_mask: Any,
+    sub_ids: Any,
+    *,
+    n_subsystems: int = 15,
+) -> Dict[int, Optional[float]]:
+    """Compute per-subsystem KL(p_ref || p_policy) across `sub_id 0..n_subsystems-1` in FP32.
+
+    Returns `{sub_id: mean_kl}` with `None` for subsystems that have zero valid samples.
+    Accepts PyTorch tensors or NumPy arrays.
+    """
+    pol = _to_numpy_array(policy_logits, dtype=np.float64)
+    ref = _to_numpy_array(ref_logits, dtype=np.float64)
+    mask = _to_numpy_array(cand_mask, dtype=np.bool_)
+    sids = _to_numpy_array(sub_ids, dtype=np.int64).reshape(-1)
+
+    if pol.ndim != 2 or ref.shape != pol.shape or mask.shape != pol.shape:
+        raise ValueError(
+            f"Expected 2D matching shapes for policy_logits/ref_logits/cand_mask, got "
+            f"{pol.shape}, {ref.shape}, {mask.shape}"
+        )
+    if sids.shape[0] != pol.shape[0]:
+        raise ValueError(f"sub_ids length {sids.shape[0]} != batch size {pol.shape[0]}")
+
+    out: Dict[int, Optional[float]] = {i: None for i in range(int(n_subsystems))}
+    if pol.shape[0] == 0:
+        return out
+
+    valid_row = mask.any(axis=-1)
+    kl_sums = np.zeros((int(n_subsystems),), dtype=np.float64)
+    kl_cnts = np.zeros((int(n_subsystems),), dtype=np.int64)
+
+    if np.any(valid_row):
+        pol_v = pol[valid_row]
+        ref_v = ref[valid_row]
+        m_v = mask[valid_row]
+        s_v = sids[valid_row]
+
+        # Strict masked log-softmax in float64 for numerical stability
+        pol_m = np.where(m_v, pol_v, -1e9)
+        ref_m = np.where(m_v, ref_v, -1e9)
+        pol_m = pol_m - np.max(pol_m, axis=-1, keepdims=True)
+        ref_m = ref_m - np.max(ref_m, axis=-1, keepdims=True)
+
+        pol_exp = np.where(m_v, np.exp(pol_m), 0.0)
+        ref_exp = np.where(m_v, np.exp(ref_m), 0.0)
+        pol_lse = np.log(np.maximum(pol_exp.sum(axis=-1, keepdims=True), 1e-30))
+        ref_lse = np.log(np.maximum(ref_exp.sum(axis=-1, keepdims=True), 1e-30))
+
+        pol_lp = pol_m - pol_lse
+        ref_lp = ref_m - ref_lse
+        ref_p = ref_exp / np.maximum(ref_exp.sum(axis=-1, keepdims=True), 1e-30)
+
+        kl_per_row = np.where(m_v, ref_p * (ref_lp - pol_lp), 0.0).sum(axis=-1)
+        kl_per_row = np.maximum(0.0, kl_per_row)
+        finite_row = np.isfinite(kl_per_row)
+
+        for sid_i, kl_i, ok in zip(s_v.tolist(), kl_per_row.tolist(), finite_row.tolist()):
+            if ok and 0 <= sid_i < int(n_subsystems):
+                kl_sums[sid_i] += kl_i
+                kl_cnts[sid_i] += 1
+
+    for i in range(int(n_subsystems)):
+        if kl_cnts[i] > 0:
+            out[i] = round(float(kl_sums[i] / kl_cnts[i]), 6)
+    return out
+
+
+def compute_outcome_flip_stats(
+    group_ids: Any,
+    outcomes: Any,
+    *,
+    min_group_size: int = 2,
+) -> Dict[str, Any]:
+    """Compute how many save/seed groups flipped official outcome across alternative actions."""
+    if hasattr(group_ids, "detach"):
+        g_list = group_ids.detach().cpu().tolist()
+    elif isinstance(group_ids, np.ndarray):
+        g_list = group_ids.tolist()
+    else:
+        g_list = list(group_ids)
+
+    if hasattr(outcomes, "detach"):
+        o_list = outcomes.detach().cpu().tolist()
+    elif isinstance(outcomes, np.ndarray):
+        o_list = outcomes.tolist()
+    else:
+        o_list = list(outcomes)
+
+    if len(g_list) != len(o_list):
+        raise ValueError(f"group_ids length {len(g_list)} != outcomes length {len(o_list)}")
+
+    min_sz = max(2, int(min_group_size))
+    grouped: Dict[Any, List[Any]] = {}
+    for gid, out_v in zip(g_list, o_list):
+        key = tuple(gid) if isinstance(gid, list) else gid
+        val = tuple(out_v) if isinstance(out_v, list) else out_v
+        grouped.setdefault(key, []).append(val)
+
+    eligible = [vals for vals in grouped.values() if len(vals) >= min_sz]
+    flipped = sum(1 for vals in eligible if len(set(vals)) > 1)
+    frac = float(flipped) / float(len(eligible)) if eligible else 0.0
+    return {
+        "fraction_groups_with_outcome_flip": frac,
+        "flipped_groups": flipped,
+        "eligible_groups": len(eligible),
+        "total_groups": len(grouped),
+    }
+
+
+def compute_outcome_flip_fraction(
+    group_ids: Any,
+    outcomes: Any,
+    *,
+    min_group_size: int = 2,
+) -> float:
+    """Return fraction of save/seed groups where alternative actions changed the official outcome."""
+    return float(
+        compute_outcome_flip_stats(group_ids, outcomes, min_group_size=min_group_size)[
+            "fraction_groups_with_outcome_flip"
+        ]
+    )
+
+
+def compute_explained_variance(y_pred: Any, y_true: Any) -> float:
+    """Standard CleanRL explained variance: `1 - Var(y_true - y_pred) / Var(y_true)`."""
+    yp = _to_numpy_array(y_pred, dtype=np.float64).reshape(-1)
+    yt = _to_numpy_array(y_true, dtype=np.float64).reshape(-1)
+    if yp.shape != yt.shape:
+        raise ValueError(f"y_pred shape {yp.shape} != y_true shape {yt.shape}")
+    finite = np.isfinite(yp) & np.isfinite(yt)
+    yp = yp[finite]
+    yt = yt[finite]
+    if yt.size < 2:
+        return 0.0
+    var_y = float(np.var(yt))
+    if var_y <= 1e-12:
+        return 0.0
+    var_diff = float(np.var(yt - yp))
+    return float(1.0 - var_diff / var_y)
+
+
+def compute_sample_reuse_stats(unique_decisions: int, optimizer_samples: int) -> Dict[str, Any]:
+    """Track unique decisions vs total optimizer samples and sample reuse ratio."""
+    uniq = max(0, int(unique_decisions))
+    opt_s = max(0, int(optimizer_samples))
+    ratio = float(opt_s) / float(max(1, uniq))
+    return {
+        "unique_decisions": uniq,
+        "optimizer_samples": opt_s,
+        "sample_reuse_ratio": round(ratio, 4),
+    }
+
+
+def count_unique_decisions(data: Mapping[str, Any]) -> int:
+    """Count unique decisions in a loaded RL batch mapping."""
+    for uid_key in ("decision_id", "sample_uid"):
+        if uid_key in data:
+            return int(np.unique(_to_numpy_array(data[uid_key])).size)
+    if "sub_id" in data:
+        return int(len(data["sub_id"]))
+    return 0
+
+
+class _NoOpSummaryWriter:
+    """Graceful no-op fallback when `--tb-dir` is omitted or TensorBoard is not installed."""
+
+    enabled: bool = False
+
+    def add_scalar(self, tag: str, scalar_value: float, global_step: Optional[int] = None) -> None:
+        return None
+
+    def flush(self) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+
+def create_tb_writer(tb_dir: Optional[str]) -> Any:
+    """Create a TensorBoard `SummaryWriter` when `tb_dir` is set and installed, else no-op."""
+    if not tb_dir or not str(tb_dir).strip():
+        return _NoOpSummaryWriter()
+    try:
+        from torch.utils.tensorboard import SummaryWriter  # type: ignore
+    except Exception:
+        return _NoOpSummaryWriter()
+    out_dir = Path(tb_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    writer = SummaryWriter(log_dir=str(out_dir))
+    writer.enabled = True
+    return writer
+
+
+def _resolve_run_trace_context(cli_run_id: str = "") -> Tuple[str, str]:
+    run_id = (cli_run_id or "").strip() or os.environ.get("CIV5_LAB_RUN_ID", "").strip()
+    trace_id = os.environ.get("CIV5_OTEL_TRACE_ID", "").strip()
+    return run_id, trace_id
+
+
+def _append_metrics_jsonl(path: Path, record: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fp:
+        fp.write(json.dumps(record, separators=(",", ":")) + "\n")
+        fp.flush()
+
+
 def cmd_train(args: argparse.Namespace) -> int:
     import torch
     import torch.nn.functional as F
@@ -1108,14 +1354,16 @@ def cmd_train(args: argparse.Namespace) -> int:
     mw_arr = data["map_w"].astype(np.int64) if "map_w" in data else np.full((N,), 66, dtype=np.int64)
     map_w = int(np.bincount(np.maximum(mw_arr, 0)).argmax()) if N > 0 else 66
 
-    # Recompute exact init-policy log_prob, reference logits (for Moving R-NaD KL magnet!), and baseline V(s)
+    # Recompute exact init-policy log_prob, reference logits (for Moving R-NaD KL magnet & subsystem drift!), and baseline V(s)
     old_lp = torch.empty((N,), dtype=torch.float32, device=dev)
     old_val = torch.empty((N,), dtype=torch.float32, device=dev)
+    ref_logits_anchor = torch.empty((N, int(cm.shape[1])), dtype=torch.float16, device=dev)
     old_logits_ref: Optional[torch.Tensor] = (
         torch.empty((N, int(cm.shape[1])), dtype=torch.float16, device=dev)
         if args.ema_kl_coef > 0.0
         else None
     )
+    same_ref_as_init = (not args.ref_cvfc) or (Path(args.ref_cvfc).resolve() == Path(args.init_cvfc).resolve())
     beh_lp = (
         torch.from_numpy(data["old_logp"].astype(np.float32, copy=False)).to(dev)
         if ("old_logp" in data and args.use_behavior_logp)
@@ -1134,8 +1382,21 @@ def cmd_train(args: argparse.Namespace) -> int:
                 H_w, wm[s:e], wqr[s:e], af[s:e].float(), aqr[s:e], sid[s:e],
                 cf[s:e].float(), cv[s:e], cp[s:e], cr[s:e], cm[s:e], map_w=map_w, use_sdpa=True,
             ).float()
+            lg_fp16 = lg.clamp(-1e3, 1e3).to(torch.float16)
             if old_logits_ref is not None:
-                old_logits_ref[s:e] = lg.clamp(-1e3, 1e3).to(torch.float16)
+                old_logits_ref[s:e] = lg_fp16
+            if same_ref_as_init:
+                ref_logits_anchor[s:e] = lg_fp16
+            else:
+                H_ref, _, _ = ref_model.encode_world(
+                    wf[s:e].float(), wt[s:e], wm[s:e], wqr[s:e],
+                    world_rel=wrel, mem_prev=mp[s:e].float(), map_w=map_w, use_sdpa=True,
+                )
+                lg_ref = ref_model.score_actions(
+                    H_ref, wm[s:e], wqr[s:e], af[s:e].float(), aqr[s:e], sid[s:e],
+                    cf[s:e].float(), cv[s:e], cp[s:e], cr[s:e], cm[s:e], map_w=map_w, use_sdpa=True,
+                ).float()
+                ref_logits_anchor[s:e] = lg_ref.clamp(-1e3, 1e3).to(torch.float16)
             lp_all = F.log_softmax(lg.masked_fill(~cm[s:e], -1e9), dim=-1)
             old_lp[s:e] = lp_all.gather(1, act[s:e].unsqueeze(1)).squeeze(1)
             cr_out = model.compute_critic_and_aux(
@@ -1272,165 +1533,283 @@ def cmd_train(args: argparse.Namespace) -> int:
     trainable = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=1e-4, eps=1e-5, fused=(dev.type == "cuda"))
 
+    run_id, trace_id = _resolve_run_trace_context(getattr(args, "run_id", ""))
+    unique_decisions = count_unique_decisions(data)
+    outcome_key = next((k for k in ("official_outcome", "outcome", "won") if k in data), None)
+    outcome_flip_frac: Optional[float] = (
+        round(compute_outcome_flip_fraction(cf_group_id, data[outcome_key]), 6)
+        if outcome_key is not None
+        else None
+    )
+    out_p = Path(args.out_cvfc)
+    metrics_jsonl_arg = getattr(args, "metrics_jsonl", "")
+    metrics_jsonl_path = Path(metrics_jsonl_arg) if metrics_jsonl_arg else (out_p.parent / "train_metrics.jsonl")
+    tb_writer = create_tb_writer(getattr(args, "tb_dir", ""))
+
+    otel_cm: Any = contextlib.nullcontext()
+    if run_id or trace_id:
+        try:
+            import fc_otel_trace  # noqa: E402
+            _tracer = fc_otel_trace.LabTracer(
+                run_id=run_id or None,
+                trace_id=trace_id or None,
+                service_name="fc_real_bnw_rl.train",
+            )
+            run_id = _tracer.run_id
+            trace_id = _tracer.trace_id
+            otel_cm = _tracer.span(
+                "rl.train",
+                attributes={
+                    "n_samples": N,
+                    "unique_decisions": unique_decisions,
+                    "epochs": int(args.epochs),
+                    "loss": str(args.loss),
+                },
+            )
+        except Exception:
+            otel_cm = contextlib.nullcontext()
+
     t0 = time.perf_counter()
     model.train()
-    stats_last: Dict[str, float] = {}
-    for ep in range(1, args.epochs + 1):
-        perm = _grouped_randperm(cf_group_id) if args.cf_rank_coef > 0.0 else torch.randperm(N, device=dev)
-        acc = {"pg": 0.0, "vf": 0.0, "cf": 0.0, "kl": 0.0, "ema_kl": 0.0, "pres": 0.0, "sp": 0.0, "n": 0}
-        cur_preserve_coef = preserve_kl_ctrl.beta if preserve_kl_ctrl is not None else float(args.preserve_coef)
-        cur_ema_kl_coef = ema_kl_ctrl.beta if ema_kl_ctrl is not None else float(args.ema_kl_coef)
-        for s in range(0, N, args.minibatch_size):
-            idx = perm[s : s + args.minibatch_size]
-            opt.zero_grad(set_to_none=True)
-            wrel = _unpack_rel_2bit_gpu(wrel_p[idx])
-            with _autocast_ctx(dev, use_bf16):
-                if args.freeze_backbone:
-                    with torch.no_grad():
+    stats_last: Dict[str, Any] = {}
+    cum_optimizer_samples = 0
+    try:
+      with otel_cm:
+        for ep in range(1, args.epochs + 1):
+            perm = _grouped_randperm(cf_group_id) if args.cf_rank_coef > 0.0 else torch.randperm(N, device=dev)
+            acc = {
+                "pg": 0.0, "vf": 0.0, "cf": 0.0, "kl": 0.0, "clip": 0.0, "ent": 0.0,
+                "ema_kl": 0.0, "pres": 0.0, "sp": 0.0, "n": 0,
+            }
+            sub_kl_sum = np.zeros((bm.N_SUBSYSTEMS,), dtype=np.float64)
+            sub_kl_cnt = np.zeros((bm.N_SUBSYSTEMS,), dtype=np.int64)
+            ep_v_preds: List[np.ndarray] = []
+            ep_v_trues: List[np.ndarray] = []
+            cur_preserve_coef = preserve_kl_ctrl.beta if preserve_kl_ctrl is not None else float(args.preserve_coef)
+            cur_ema_kl_coef = ema_kl_ctrl.beta if ema_kl_ctrl is not None else float(args.ema_kl_coef)
+            for s in range(0, N, args.minibatch_size):
+                idx = perm[s : s + args.minibatch_size]
+                cum_optimizer_samples += int(idx.shape[0])
+                opt.zero_grad(set_to_none=True)
+                wrel = _unpack_rel_2bit_gpu(wrel_p[idx])
+                with _autocast_ctx(dev, use_bf16):
+                    if args.freeze_backbone:
+                        with torch.no_grad():
+                            H_w, mem_n, _ = model.encode_world(
+                                wf[idx], wt[idx], wm[idx], wqr[idx],
+                                world_rel=wrel, mem_prev=mp[idx], map_w=map_w, use_sdpa=True,
+                            )
+                    else:
                         H_w, mem_n, _ = model.encode_world(
                             wf[idx], wt[idx], wm[idx], wqr[idx],
                             world_rel=wrel, mem_prev=mp[idx], map_w=map_w, use_sdpa=True,
                         )
-                else:
-                    H_w, mem_n, _ = model.encode_world(
-                        wf[idx], wt[idx], wm[idx], wqr[idx],
-                        world_rel=wrel, mem_prev=mp[idx], map_w=map_w, use_sdpa=True,
+                    lg = model.score_actions(
+                        H_w, wm[idx], wqr[idx], af[idx], aqr[idx], sid[idx],
+                        cf[idx], cv[idx], cp[idx], cr[idx], cm[idx], map_w=map_w, use_sdpa=True,
                     )
-                lg = model.score_actions(
-                    H_w, wm[idx], wqr[idx], af[idx], aqr[idx], sid[idx],
-                    cf[idx], cv[idx], cp[idx], cr[idx], cm[idx], map_w=map_w, use_sdpa=True,
-                )
-                cr_out = model.compute_critic_and_aux(
-                    H_w, wm[idx], mem_n, rl_critic_only=True,
-                    world_summary=getattr(model, "_last_pma_summary", None),
-                )
-
-            cf_v = 0.0
-            ema_kl_v = 0.0
-            with torch.amp.autocast(device_type=dev.type, enabled=False):
-                lg_f = lg.float()
-                lp_all = F.log_softmax(lg_f.masked_fill(~cm[idx], -1e9), dim=-1)
-                probs = lp_all.exp()
-                new_lp = lp_all.gather(1, act[idx].unsqueeze(1)).squeeze(1)
-                ent = -torch.where(cm[idx], probs * lp_all, torch.zeros_like(probs)).sum(dim=-1).mean()
-                log_ratio = (new_lp - old_lp[idx]).clamp(-10.0, 10.0)
-                ratio = log_ratio.exp()
-                r_clip = ratio.clamp(1.0 - args.clip_eps, 1.0 + args.clip_eps)
-                # Optional V-Trace importance weight against exact C++ behavior log_prob
-                if beh_lp is not None:
-                    rho_is = (old_lp[idx] - beh_lp[idx]).clamp(-6.0, 2.0).exp().clamp(max=1.2)
-                    adv_eff = adv[idx] * rho_is
-                else:
-                    adv_eff = adv[idx]
-                if args.loss == "cispo":
-                    pg_loss = -(r_clip.detach() * adv_eff.detach() * new_lp).mean()
-                elif args.loss == "awr":
-                    # Advantage-Weighted Regression: strictly positive weights exp(beta * adv), zero negative push instability!
-                    w_awr = torch.exp((adv_eff.detach() * float(args.awr_beta)).clamp(-4.0, 3.0))
-                    w_awr = w_awr / w_awr.mean().clamp(min=1e-6)
-                    pg_loss = -(w_awr * new_lp).mean()
-                else:
-                    pg_loss = -torch.minimum(ratio * adv_eff, r_clip * adv_eff).mean()
-                approx_kl = ((ratio - 1.0) - log_ratio).mean()
-                v_loss = hl_gauss_loss(
-                    cr_out["v_win_logits"].float(),
-                    ret[idx].clamp(-1.25, 1.25),
-                    model.training_heads.win_supports,
-                    model.training_heads.win_sigma,
-                )
-                loss = pg_loss + float(args.vf_coef) * v_loss - float(args.ent_coef) * ent
-                if args.cf_rank_coef > 0.0:
-                    cf_valid = (cm[idx].sum(dim=-1) >= 2) & cm[idx].gather(1, act[idx].unsqueeze(1)).squeeze(1)
-                    cf_loss = compute_cf_ranking_loss(
-                        new_lp,
-                        cf_scores[idx],
-                        cf_group_id[idx],
-                        valid_mask=cf_valid,
-                        temp=float(args.cf_rank_temp),
-                        margin=float(args.cf_rank_margin),
+                    cr_out = model.compute_critic_and_aux(
+                        H_w, wm[idx], mem_n, rl_critic_only=True,
+                        world_summary=getattr(model, "_last_pma_summary", None),
                     )
-                    loss = loss + float(args.cf_rank_coef) * cf_loss
-                    cf_v = float(cf_loss.item())
-                # Moving R-NaD KL magnet to init_model on the current real-BNW batch (zero stale v20 anchor, zero unchecked drift!)
-                if old_logits_ref is not None and cur_ema_kl_coef > 0.0:
-                    ref_lg = old_logits_ref[idx].float().masked_fill(~cm[idx], -1e9)
-                    ref_p = F.softmax(ref_lg, dim=-1)
-                    ref_lp = F.log_softmax(ref_lg, dim=-1)
-                    ema_kl = torch.where(cm[idx], ref_p * (ref_lp - lp_all), torch.zeros_like(ref_p)).sum(dim=-1).clamp(min=0.0).mean()
-                    loss = loss + cur_ema_kl_coef * ema_kl
-                    ema_kl_v = float(ema_kl.item())
 
-            pres_v = 0.0
-            if preserve is not None:
-                p_kl = preserve.sample_kl_loss(
-                    model, args.preserve_batch, use_bf16=use_bf16, freeze_backbone=args.freeze_backbone
-                )
-                loss = loss + cur_preserve_coef * p_kl
-                pres_v = float(p_kl.item())
+                cf_v = 0.0
+                ema_kl_v = 0.0
+                with torch.amp.autocast(device_type=dev.type, enabled=False):
+                    lg_f = lg.float()
+                    lp_all = F.log_softmax(lg_f.masked_fill(~cm[idx], -1e9), dim=-1)
+                    probs = lp_all.exp()
+                    new_lp = lp_all.gather(1, act[idx].unsqueeze(1)).squeeze(1)
+                    ent = -torch.where(cm[idx], probs * lp_all, torch.zeros_like(probs)).sum(dim=-1).mean()
+                    log_ratio = (new_lp - old_lp[idx]).clamp(-10.0, 10.0)
+                    ratio = log_ratio.exp()
+                    r_clip = ratio.clamp(1.0 - args.clip_eps, 1.0 + args.clip_eps)
+                    clip_frac = ((ratio - 1.0).abs() > float(args.clip_eps)).float().mean()
+                    # Optional V-Trace importance weight against exact C++ behavior log_prob
+                    if beh_lp is not None:
+                        rho_is = (old_lp[idx] - beh_lp[idx]).clamp(-6.0, 2.0).exp().clamp(max=1.2)
+                        adv_eff = adv[idx] * rho_is
+                    else:
+                        adv_eff = adv[idx]
+                    if args.loss == "cispo":
+                        pg_loss = -(r_clip.detach() * adv_eff.detach() * new_lp).mean()
+                    elif args.loss == "awr":
+                        # Advantage-Weighted Regression: strictly positive weights exp(beta * adv), zero negative push instability!
+                        w_awr = torch.exp((adv_eff.detach() * float(args.awr_beta)).clamp(-4.0, 3.0))
+                        w_awr = w_awr / w_awr.mean().clamp(min=1e-6)
+                        pg_loss = -(w_awr * new_lp).mean()
+                    else:
+                        pg_loss = -torch.minimum(ratio * adv_eff, r_clip * adv_eff).mean()
+                    approx_kl = ((ratio - 1.0) - log_ratio).mean()
+                    v_loss = hl_gauss_loss(
+                        cr_out["v_win_logits"].float(),
+                        ret[idx].clamp(-1.25, 1.25),
+                        model.training_heads.win_supports,
+                        model.training_heads.win_sigma,
+                    )
+                    loss = pg_loss + float(args.vf_coef) * v_loss - float(args.ent_coef) * ent
+                    if args.cf_rank_coef > 0.0:
+                        cf_valid = (cm[idx].sum(dim=-1) >= 2) & cm[idx].gather(1, act[idx].unsqueeze(1)).squeeze(1)
+                        cf_loss = compute_cf_ranking_loss(
+                            new_lp,
+                            cf_scores[idx],
+                            cf_group_id[idx],
+                            valid_mask=cf_valid,
+                            temp=float(args.cf_rank_temp),
+                            margin=float(args.cf_rank_margin),
+                        )
+                        loss = loss + float(args.cf_rank_coef) * cf_loss
+                        cf_v = float(cf_loss.item())
+                    # Moving R-NaD KL magnet to init_model on the current real-BNW batch (zero stale v20 anchor, zero unchecked drift!)
+                    if old_logits_ref is not None and cur_ema_kl_coef > 0.0:
+                        ref_lg = old_logits_ref[idx].float().masked_fill(~cm[idx], -1e9)
+                        ref_p = F.softmax(ref_lg, dim=-1)
+                        ref_lp = F.log_softmax(ref_lg, dim=-1)
+                        ema_kl = torch.where(cm[idx], ref_p * (ref_lp - lp_all), torch.zeros_like(ref_p)).sum(dim=-1).clamp(min=0.0).mean()
+                        loss = loss + cur_ema_kl_coef * ema_kl
+                        ema_kl_v = float(ema_kl.item())
 
-            sp_v = 0.0
-            if space_tr is not None:
-                sp_idx = torch.randint(0, space_tr.N, (min(128, space_tr.N),), device=dev)
-                # Turn-invariant augmentation: randomize world_feat[:, 0, 0] (turn/330) across [0.15, 0.98]
-                # on half of samples so ERA_FUTURE Space closing fires 100% at Turn-0 T240..T325!
-                orig_t0 = space_tr.world_feat[sp_idx, 0, 0].clone()
-                if args.space_turn_aug:
-                    aug_t = torch.empty((sp_idx.shape[0],), device=dev, dtype=orig_t0.dtype).uniform_(0.15, 0.98)
-                    use_aug = torch.rand((sp_idx.shape[0],), device=dev) < 0.70
-                    space_tr.world_feat[sp_idx, 0, 0] = torch.where(use_aug, aug_t, orig_t0)
-                sp_lg = space_tr.forward_idx(model, sp_idx, use_bf16=use_bf16, freeze_backbone=args.freeze_backbone)
-                if args.space_turn_aug:
-                    space_tr.world_feat[sp_idx, 0, 0] = orig_t0
-                sp_lg = sp_lg.masked_fill(~space_tr.cand_mask[sp_idx], -1e9)
-                sp_ce = F.cross_entropy(sp_lg, space_tr.chosen_idx[sp_idx])
-                loss = loss + float(args.space_coef) * sp_ce
-                sp_v = float(sp_ce.item())
+                    # Accumulate per-subsystem policy drift vs reference anchor & critic predictions
+                    with torch.no_grad():
+                        anc_lg = ref_logits_anchor[idx].float().masked_fill(~cm[idx], -1e9)
+                        anc_p = F.softmax(anc_lg, dim=-1)
+                        anc_lp = F.log_softmax(anc_lg, dim=-1)
+                        row_kl = torch.where(cm[idx], anc_p * (anc_lp - lp_all.detach()), torch.zeros_like(anc_p)).sum(dim=-1).clamp(min=0.0)
+                        row_kl_np = row_kl.cpu().numpy()
+                        row_sid_np = sid[idx].cpu().numpy()
+                        for sid_i, kl_i in zip(row_sid_np.tolist(), row_kl_np.tolist()):
+                            if math.isfinite(kl_i) and 0 <= sid_i < bm.N_SUBSYSTEMS:
+                                sub_kl_sum[sid_i] += kl_i
+                                sub_kl_cnt[sid_i] += 1
+                        ep_v_preds.append(cr_out["v_win"].detach().float().cpu().numpy())
+                        ep_v_trues.append(ret[idx].detach().float().cpu().numpy())
 
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(trainable, 1.0)
-            opt.step()
+                pres_v = 0.0
+                if preserve is not None:
+                    p_kl = preserve.sample_kl_loss(
+                        model, args.preserve_batch, use_bf16=use_bf16, freeze_backbone=args.freeze_backbone
+                    )
+                    loss = loss + cur_preserve_coef * p_kl
+                    pres_v = float(p_kl.item())
 
-            acc["pg"] += float(pg_loss.item())
-            acc["vf"] += float(v_loss.item())
-            acc["cf"] += cf_v
-            acc["kl"] += float(approx_kl.item())
-            acc["ema_kl"] += ema_kl_v
-            acc["pres"] += pres_v
-            acc["sp"] += sp_v
-            acc["n"] += 1
+                sp_v = 0.0
+                if space_tr is not None:
+                    sp_idx = torch.randint(0, space_tr.N, (min(128, space_tr.N),), device=dev)
+                    # Turn-invariant augmentation: randomize world_feat[:, 0, 0] (turn/330) across [0.15, 0.98]
+                    # on half of samples so ERA_FUTURE Space closing fires 100% at Turn-0 T240..T325!
+                    orig_t0 = space_tr.world_feat[sp_idx, 0, 0].clone()
+                    if args.space_turn_aug:
+                        aug_t = torch.empty((sp_idx.shape[0],), device=dev, dtype=orig_t0.dtype).uniform_(0.15, 0.98)
+                        use_aug = torch.rand((sp_idx.shape[0],), device=dev) < 0.70
+                        space_tr.world_feat[sp_idx, 0, 0] = torch.where(use_aug, aug_t, orig_t0)
+                    sp_lg = space_tr.forward_idx(model, sp_idx, use_bf16=use_bf16, freeze_backbone=args.freeze_backbone)
+                    if args.space_turn_aug:
+                        space_tr.world_feat[sp_idx, 0, 0] = orig_t0
+                    sp_lg = sp_lg.masked_fill(~space_tr.cand_mask[sp_idx], -1e9)
+                    sp_ce = F.cross_entropy(sp_lg, space_tr.chosen_idx[sp_idx])
+                    loss = loss + float(args.space_coef) * sp_ce
+                    sp_v = float(sp_ce.item())
 
-        d = max(1, acc["n"])
-        mean_approx_kl = acc["kl"] / d
-        mean_ema_kl = acc["ema_kl"] / d
-        stats_last = {
-            "epoch": ep,
-            "pg_loss": round(acc["pg"] / d, 5),
-            "v_loss": round(acc["vf"] / d, 5),
-            "approx_kl": round(mean_approx_kl, 5),
-            "preserve_kl": round(acc["pres"] / d, 6),
-            "space_ce": round(acc["sp"] / d, 5),
-        }
-        if args.cf_rank_coef > 0.0:
-            stats_last["cf_rank_loss"] = round(acc["cf"] / d, 5)
-        if args.adaptive_kl:
-            measured_kl = mean_ema_kl if (ema_kl_ctrl is not None) else mean_approx_kl
-            if preserve_kl_ctrl is not None:
-                stats_last["preserve_beta"] = round(preserve_kl_ctrl.update(measured_kl), 5)
-            if ema_kl_ctrl is not None:
-                stats_last["ema_kl_beta"] = round(ema_kl_ctrl.update(measured_kl), 5)
-        print(f"[bnw-rl-train] ep {ep}/{args.epochs} {stats_last}", flush=True)
-        stop_kl = (4.0 * eff_target_kl) if args.adaptive_kl else eff_target_kl
-        if eff_target_kl > 0 and stats_last["approx_kl"] > stop_kl:
-            print(f"[bnw-rl-train] Early stop at ep {ep}: approx_kl {stats_last['approx_kl']:.5f} > {stop_kl}", flush=True)
-            break
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+                opt.step()
 
-    out_p = Path(args.out_cvfc)
+                acc["pg"] += float(pg_loss.item())
+                acc["vf"] += float(v_loss.item())
+                acc["cf"] += cf_v
+                acc["kl"] += float(approx_kl.item())
+                acc["clip"] += float(clip_frac.item())
+                acc["ent"] += float(ent.item())
+                acc["ema_kl"] += ema_kl_v
+                acc["pres"] += pres_v
+                acc["sp"] += sp_v
+                acc["n"] += 1
+
+            d = max(1, acc["n"])
+            mean_approx_kl = acc["kl"] / d
+            mean_ema_kl = acc["ema_kl"] / d
+            ev_val = (
+                compute_explained_variance(np.concatenate(ep_v_preds), np.concatenate(ep_v_trues))
+                if ep_v_preds
+                else 0.0
+            )
+            reuse_stats = compute_sample_reuse_stats(unique_decisions, cum_optimizer_samples)
+            policy_drift_by_sub: Dict[int, Optional[float]] = {
+                i: (round(float(sub_kl_sum[i] / sub_kl_cnt[i]), 6) if sub_kl_cnt[i] > 0 else None)
+                for i in range(bm.N_SUBSYSTEMS)
+            }
+            stats_last = {
+                "epoch": ep,
+                "pg_loss": round(acc["pg"] / d, 5),
+                "v_loss": round(acc["vf"] / d, 5),
+                "approx_kl": round(mean_approx_kl, 5),
+                "clip_fraction": round(acc["clip"] / d, 5),
+                "entropy": round(acc["ent"] / d, 5),
+                "explained_variance": round(ev_val, 5),
+                "preserve_kl": round(acc["pres"] / d, 6),
+                "space_ce": round(acc["sp"] / d, 5),
+                **reuse_stats,
+                "fraction_groups_with_outcome_flip": outcome_flip_frac,
+                "policy_drift_by_subsystem": policy_drift_by_sub,
+            }
+            if args.cf_rank_coef > 0.0:
+                stats_last["cf_rank_loss"] = round(acc["cf"] / d, 5)
+            if args.adaptive_kl:
+                measured_kl = mean_ema_kl if (ema_kl_ctrl is not None) else mean_approx_kl
+                if preserve_kl_ctrl is not None:
+                    stats_last["preserve_beta"] = round(preserve_kl_ctrl.update(measured_kl), 5)
+                if ema_kl_ctrl is not None:
+                    stats_last["ema_kl_beta"] = round(ema_kl_ctrl.update(measured_kl), 5)
+
+            jsonl_rec: Dict[str, Any] = {
+                "timestamp_unix": round(time.time(), 3),
+                "run_id": run_id,
+                "trace_id": trace_id,
+                **stats_last,
+            }
+            _append_metrics_jsonl(metrics_jsonl_path, jsonl_rec)
+
+            tb_writer.add_scalar("losses/pg_loss", stats_last["pg_loss"], ep)
+            tb_writer.add_scalar("losses/v_loss", stats_last["v_loss"], ep)
+            tb_writer.add_scalar("losses/entropy", stats_last["entropy"], ep)
+            tb_writer.add_scalar("diagnostics/approx_kl", stats_last["approx_kl"], ep)
+            tb_writer.add_scalar("diagnostics/clip_fraction", stats_last["clip_fraction"], ep)
+            tb_writer.add_scalar("diagnostics/explained_variance", stats_last["explained_variance"], ep)
+            tb_writer.add_scalar("diagnostics/unique_decisions", stats_last["unique_decisions"], ep)
+            tb_writer.add_scalar("diagnostics/optimizer_samples", stats_last["optimizer_samples"], ep)
+            tb_writer.add_scalar("diagnostics/sample_reuse_ratio", stats_last["sample_reuse_ratio"], ep)
+            if outcome_flip_frac is not None:
+                tb_writer.add_scalar("diagnostics/fraction_groups_with_outcome_flip", outcome_flip_frac, ep)
+            for sid_i, kl_val in policy_drift_by_sub.items():
+                if kl_val is not None:
+                    tb_writer.add_scalar(
+                        f"policy_drift/{sid_i:02d}_{SUBSYSTEM_NAMES.get(sid_i, sid_i)}",
+                        kl_val,
+                        ep,
+                    )
+
+            print(f"[bnw-rl-train] ep {ep}/{args.epochs} {stats_last}", flush=True)
+            stop_kl = (4.0 * eff_target_kl) if args.adaptive_kl else eff_target_kl
+            if eff_target_kl > 0 and stats_last["approx_kl"] > stop_kl:
+                print(f"[bnw-rl-train] Early stop at ep {ep}: approx_kl {stats_last['approx_kl']:.5f} > {stop_kl}", flush=True)
+                break
+    finally:
+        tb_writer.flush()
+        tb_writer.close()
+
     out_p.parent.mkdir(parents=True, exist_ok=True)
     export_cvfc_binary(model, out_p)
     rep = {
+        "run_id": run_id,
+        "trace_id": trace_id,
         "n_samples": N,
+        "unique_decisions": unique_decisions,
+        "optimizer_samples": cum_optimizer_samples,
+        "sample_reuse_ratio": compute_sample_reuse_stats(unique_decisions, cum_optimizer_samples)["sample_reuse_ratio"],
+        "fraction_groups_with_outcome_flip": outcome_flip_frac,
         "wall_s": round(time.perf_counter() - t0, 2),
         "out_cvfc": str(out_p),
+        "metrics_jsonl": str(metrics_jsonl_path),
         "last_epoch": stats_last,
     }
     if args.metrics_json:
@@ -1464,6 +1843,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     c.add_argument("--vms", type=int, default=5)
     c.add_argument("--fleet-offset", type=int, default=0)
     c.add_argument("--skip-record", action="store_true")
+    c.add_argument("--run-id", default="", help="Optional canonical run_id (defaults to CIV5_LAB_RUN_ID)")
 
     t = sub.add_parser("train")
     t.add_argument("--init-cvfc", required=True)
@@ -1496,6 +1876,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     t.add_argument("--freeze-backbone", action="store_true")
     t.add_argument("--out-cvfc", required=True)
     t.add_argument("--metrics-json", default="")
+    t.add_argument("--metrics-jsonl", default="", help="Per-epoch diagnostics JSONL path (default: <out-cvfc-dir>/train_metrics.jsonl)")
+    t.add_argument("--tb-dir", default="", help="Optional TensorBoard log directory (gracefully no-op if tensorboard unavailable)")
+    t.add_argument("--run-id", default="", help="Optional canonical run_id (defaults to CIV5_LAB_RUN_ID)")
     t.add_argument("--seed", type=int, default=42)
 
     args = ap.parse_args(argv)
