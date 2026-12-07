@@ -716,13 +716,33 @@ def cmd_collect(args: argparse.Namespace) -> int:
     b_meta = pack_rl_batch_npz(all_recs, batch_npz)
     wins = sum(1 for g in game_metas if g["won"])
     nt_wins = sum(1 for g in game_metas if g["non_time_win"])
+    time_wins = sum(1 for g in game_metas if g["won"] and not g["non_time_win"])
+    unfinished = sum(1 for g in game_metas if g.get("vtype", "NONE") in ("NONE", ""))
     by_diff: Dict[str, Dict[str, Any]] = {}
     for dname in sorted({g["diff"] for g in game_metas}):
         dg = [g for g in game_metas if g["diff"] == dname]
+        # Compute K-rollout CRN same-seed outcome_variance_rate (Guido steering #3)
+        by_seed: Dict[int, List[Dict[str, Any]]] = {}
+        for g in dg:
+            by_seed.setdefault(int(g["seed"]), []).append(g)
+        multi = [gs for gs in by_seed.values() if len(gs) >= 2]
+        win_var_g = sum(1 for gs in multi if len({bool(x["won"]) for x in gs}) > 1)
+        out_var_g = sum(1 for gs in multi if len({(bool(x["won"]), str(x.get("vtype", "NONE"))) for x in gs}) > 1)
+        vtype_cnt: Dict[str, int] = {}
+        for g in dg:
+            vt = str(g.get("vtype", "NONE"))
+            if g["won"]:
+                vtype_cnt[f"WIN_{vt}"] = vtype_cnt.get(f"WIN_{vt}", 0) + 1
         by_diff[dname] = {
             "n": len(dg),
             "wins": sum(1 for g in dg if g["won"]),
             "nt_wins": sum(1 for g in dg if g["non_time_win"]),
+            "time_wins": sum(1 for g in dg if g["won"] and not g["non_time_win"]),
+            "unfinished": sum(1 for g in dg if g.get("vtype", "NONE") in ("NONE", "")),
+            "win_vtypes": vtype_cnt,
+            "n_groups": len(multi),
+            "win_variance_rate": round(100.0 * win_var_g / max(1, len(multi)), 1) if multi else 0.0,
+            "outcome_variance_rate": round(100.0 * out_var_g / max(1, len(multi)), 1) if multi else 0.0,
             "mean_t200_sci": round(float(np.mean([g["t200_sci"] for g in dg])), 1),
             "mean_bankr_t": round(float(np.mean([g["bankrupt_turns"] for g in dg])), 1),
         }
@@ -733,6 +753,8 @@ def cmd_collect(args: argparse.Namespace) -> int:
         "n_games": len(game_metas),
         "wins": wins,
         "non_time_wins": nt_wins,
+        "time_wins": time_wins,
+        "unfinished_cutoffs": unfinished,
         "mean_t200_sci": round(float(np.mean([g["t200_sci"] for g in game_metas])), 1) if game_metas else 0.0,
         "mean_bankr_t": round(float(np.mean([g["bankrupt_turns"] for g in game_metas])), 1) if game_metas else 0.0,
         "by_diff": by_diff,

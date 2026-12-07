@@ -183,6 +183,47 @@ PRESETS: Dict[str, Dict[str, float]] = {
         "cit_food": 0.0,
         "cit_starve_pen": 0.0,
     },
+    "cit_sci_safe_only": {
+        # 2x2 Factorial Arm C: Touch ONLY SUB_CITY_CITIZENS (2) — staff Scientists ONLY when pop>=8 & !underThreat!
+        "sub2_only": 1.0,
+        "ww_pen": 0.0, "ww_spec_pen": 0.0, "nw_boost": 0.0, "sci_bldg": 0.0, "food_bldg": 0.0,
+        "prod_bldg": 0.0, "hap_bldg": 0.0, "def_threat": 0.0, "worker_need": 0.0, "trade_open": 0.0,
+        "combat_threat": 0.0, "combat_thin": 0.0, "research_sci": 0.0, "research_prod": 0.0,
+        "research_mil": 0.0, "research_ww": 0.0, "research_space": 0.0,
+        "tr_reloc_pen": 0.0, "tr_ext_gold": 0.0, "tr_ext_sci": 0.0, "tr_int_food": 0.0, "tr_int_cap": 0.0, "tr_int_prod": 0.0,
+        "cit_staff_sci": 3.0,
+        "cit_safe_pop_min": 0.62,  # Log1pNorm(8, 3.5) = 0.628 -> pop >= 8 only!
+        "cit_food": 0.4,
+        "cit_starve_pen": 0.0,
+    },
+    "trade_plus_sci_safe": {
+        # 2x2 Factorial Arm D: Touch ONLY SUB 8 (External Gold/Sci Trade) + SUB 2 (Safe Scientist Staffing pop>=8 & !threat)!
+        "sub2_and_8_only": 1.0,
+        "ww_pen": 0.0, "ww_spec_pen": 0.0, "nw_boost": 0.0, "sci_bldg": 0.0, "food_bldg": 0.0,
+        "prod_bldg": 0.0, "hap_bldg": 0.0, "def_threat": 0.0, "worker_need": 0.0, "trade_open": 0.0,
+        "combat_threat": 0.0, "combat_thin": 0.0, "research_sci": 0.0, "research_prod": 0.0,
+        "research_mil": 0.0, "research_ww": 0.0, "research_space": 0.0,
+        "tr_reloc_pen": -4.5, "tr_ext_gold": 2.6, "tr_ext_sci": 2.4, "tr_int_food": 0.4, "tr_int_cap": 0.2, "tr_int_prod": 0.2,
+        "cit_staff_sci": 3.0,
+        "cit_safe_pop_min": 0.62,
+        "cit_food": 0.4,
+        "cit_starve_pen": 0.0,
+    },
+    "diplo_un_flip": {
+        # Study 1 Counterfactual Policy: Pure-Neural UN World Leader / CS-Ally / Spy-Rig-Coup / Gold-Trade Policy!
+        "diplo_un_mode": 1.0,
+        "ww_pen": 0.0, "ww_spec_pen": 0.0, "nw_boost": 0.0, "sci_bldg": 0.0, "food_bldg": 0.0,
+        "prod_bldg": 0.0, "hap_bldg": 0.0, "def_threat": 0.0, "worker_need": 0.0, "trade_open": 0.0,
+        "combat_threat": 0.0, "combat_thin": 0.0, "research_sci": 0.0, "research_prod": 0.0,
+        "research_mil": 0.0, "research_ww": 0.0, "research_space": 0.0,
+        "tr_reloc_pen": -4.5, "tr_ext_gold": 3.0, "tr_ext_sci": 1.8, "tr_int_food": 0.0, "tr_int_cap": 0.0, "tr_int_prod": 0.0,
+        "cit_staff_sci": 0.0, "cit_food": 0.0, "cit_starve_pen": 0.0,
+        "diplo_cs_gift_wl": 4.5,     # Strong CS gift when bImmediateWLSwing (feat[5] > 0.95)
+        "diplo_cs_gift_ally": 2.8,   # CS gift that flips/keeps Ally (feat[0] > 0.75 & verb != 48)
+        "wc_vote_self": 4.5,         # Vote ALL delegates for Seat 0 in World Leader / Host (feat[0] >= 2.0)
+        "wc_abstain_pen": -3.5,      # Never abstain when self-vote is available
+        "spy_cs_boost": 2.2,         # Prioritize SPY_RIG_CS / SPY_COUP (verb==54 & feat[3] > 0.80)
+    },
 }
 
 
@@ -257,13 +298,38 @@ def compute_macro_delta(
         m2 = (sid == 2).unsqueeze(1) & cm
         if m2.any():
             not_threat = cf[..., 2] < 0.5
+            pop_ok = cf[..., 4] >= float(cfg.get("cit_safe_pop_min", 0.0))
             has_sci_slots = cf[..., 5] > 0.10
             d2 = torch.zeros_like(delta)
-            d2 = d2 + torch.where(m2 & (cf[..., 13] > 0.5) & not_threat, cfg.get("cit_staff_sci", 0.0), 0.0)
-            d2 = d2 + torch.where(m2 & (cf[..., 9] > 0.5) & has_sci_slots & not_threat, 0.45 * cfg.get("cit_staff_sci", 0.0), 0.0)
+            d2 = d2 + torch.where(m2 & (cf[..., 13] > 0.5) & not_threat & pop_ok, cfg.get("cit_staff_sci", 0.0), 0.0)
+            d2 = d2 + torch.where(m2 & (cf[..., 9] > 0.5) & has_sci_slots & not_threat & pop_ok, 0.45 * cfg.get("cit_staff_sci", 0.0), 0.0)
             d2 = d2 + torch.where(m2 & (cf[..., 7] > 0.5) & (~has_sci_slots) & not_threat, cfg.get("cit_food", 0.0), 0.0)
             d2 = d2 + torch.where(m2 & (cf[..., 12] > 0.5) & not_threat, cfg.get("cit_starve_pen", 0.0), 0.0)
             delta = torch.where(m2, d2, delta)
+
+    # --- SUB_DIPLOMACY_PROACTIVE (12) & SUB_ESPIONAGE_CONGRESS (13): UN World Leader / CS Ally Counterfactual ---
+    if cfg.get("diplo_un_mode", 0.0) > 0.5:
+        m12 = (sid == 12).unsqueeze(1) & cm
+        if m12.any():
+            # CS gift options have verb==51 (or non-48) with feat[5] > 0.95 for bImmediateWLSwing, feat[2] >= 0.60 for Ally flip/keep
+            is_non_wait = m12 & (cv != 48)
+            is_wl_swing = is_non_wait & (cf[..., 5] > 0.95)
+            is_ally_flip = is_non_wait & (cf[..., 2] >= 0.60) & (cf[..., 0] >= 0.70)
+            d12 = torch.zeros_like(delta)
+            d12 = d12 + torch.where(is_wl_swing, cfg.get("diplo_cs_gift_wl", 0.0), 0.0)
+            d12 = d12 + torch.where(is_ally_flip & (~is_wl_swing), cfg.get("diplo_cs_gift_ally", 0.0), 0.0)
+            delta = torch.where(m12, d12, delta)
+        m13 = (sid == 13).unsqueeze(1) & cm
+        if m13.any():
+            is_vote_self = m13 & (cv == 55) & (cf[..., 0] >= 2.0)
+            is_abstain = m13 & (cv == 52) & (cf[..., 0] < 0.35)
+            has_self_vote = is_vote_self.any(dim=1, keepdim=True)
+            is_spy_cs = m13 & (cv == 54) & (cf[..., 3] > 0.80)
+            d13 = torch.zeros_like(delta)
+            d13 = d13 + torch.where(is_vote_self, cfg.get("wc_vote_self", 0.0), 0.0)
+            d13 = d13 + torch.where(is_abstain & has_self_vote, cfg.get("wc_abstain_pen", 0.0), 0.0)
+            d13 = d13 + torch.where(is_spy_cs, cfg.get("spy_cs_boost", 0.0), 0.0)
+            delta = torch.where(m13, d13, delta)
 
     # --- SUB_TRADE_ROUTE (8): Eliminate 80.3% TR_RELOCATE infinite ping-pong loop! ---
     if cfg.get("tr_reloc_pen", 0.0) != 0.0:
@@ -341,6 +407,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sid_np = data["sub_id"].astype(np.int64)
     if cfg.get("sub8_only", 0.0) > 0.5:
         target_mask = (sid_np == 8)
+    elif cfg.get("sub2_only", 0.0) > 0.5:
+        target_mask = (sid_np == 2)
+    elif cfg.get("sub2_and_8_only", 0.0) > 0.5:
+        target_mask = (sid_np == 2) | (sid_np == 8)
+    elif cfg.get("diplo_un_mode", 0.0) > 0.5:
+        target_mask = (sid_np == 8) | (sid_np == 12) | (sid_np == 13)
     elif cfg.get("tr_reloc_pen", 0.0) != 0.0 or cfg.get("cit_staff_sci", 0.0) != 0.0:
         target_mask = (sid_np == 0) | (sid_np == 1) | (sid_np == 2) | (sid_np == 8)
     else:
