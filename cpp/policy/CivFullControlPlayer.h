@@ -1,4 +1,5 @@
 #pragma once
+#define CIVFC_PLAYER_HEADER_INCLUDED 1
 // CivFullControlPlayer.h — Umbrella coordinator tying together:
 //   - CivFullControlCore.h    (Config, OwnershipAudit, NeuralOrderScope, Brains, Trace, BC Recorder)
 //   - CivFullControlEmpire.h  (Research, All-Legal City Prod, Citizens, Purchases, City Combat, Policies, Religion, Trade, Espionage, WC, Launch)
@@ -222,8 +223,18 @@ inline void TeacherFrameToFCT1Bridge(const CivFC::FCT1FrameHeader& hdr,
         hdr.teacher_chosen_idx);
 }
 
-inline void EnsureTeacherFCT1BridgeRegistered() {
+inline bool& TeacherFCT1BridgeRegisteredFlag() {
     static bool s_registered = false;
+    return s_registered;
+}
+
+inline void ResetTeacherFCT1BridgeForFork() {
+    TeacherFCT1BridgeRegisteredFlag() = false;
+    CivFC::ClearTeacherFrameCallback();
+}
+
+inline void EnsureTeacherFCT1BridgeRegistered() {
+    bool& s_registered = TeacherFCT1BridgeRegisteredFlag();
     if (s_registered) return;
     const char* fct1Path = std::getenv("CIV5_FC_FCT1_PATH");
     if (fct1Path != NULL && fct1Path[0] != '\0') {

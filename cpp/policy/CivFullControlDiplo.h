@@ -1,4 +1,5 @@
 #pragma once
+#define CIVFC_DIPLO_HEADER_INCLUDED 1
 #if defined(_MSC_VER)
 #pragma float_control(precise, on)
 #else

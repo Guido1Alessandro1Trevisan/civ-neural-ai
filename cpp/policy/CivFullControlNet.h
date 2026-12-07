@@ -1,4 +1,5 @@
 #pragma once
+#define CIVFC_NET_HEADER_INCLUDED 1
 #if defined(_MSC_VER)
 #pragma float_control(precise, on)
 #endif
@@ -3712,10 +3713,14 @@ public:
         return m_caches[idx];
     }
 
+    const std::string& LoadedWeightsPath() const { return m_loadedWeightsPath; }
+    const std::string& LoadedOppWeightsPath() const { return m_loadedOppWeightsPath; }
+
     void ResetAllSeats() {
         for (int i = 0; i < CivFC::MAX_SEATS; ++i) {
             m_caches[i].Reset();
             m_lastActionKeys[i].valid = false;
+            m_lastActionInputs[i].Clear();
         }
     }
 
@@ -3787,12 +3792,9 @@ public:
 
         const bool mainChanged = forceReload || !m_model.IsLoaded() || (weightsPathStr != m_loadedWeightsPath);
         const bool oppChanged  = forceReload || (oppWeightsStr != m_loadedOppWeightsPath);
-        if (!mainChanged && !oppChanged) {
-            return true;
-        }
 
-        if (weightsPathStr.empty()) return false;
         if (mainChanged) {
+            if (weightsPathStr.empty()) return false;
             if (!m_model.LoadFromFile(weightsPathStr)) {
                 if (!usedMacDefault) {
                     std::fprintf(stderr, "[FC-NET-ERROR] failed to load CIV5_FC_WEIGHTS: %s\n", weightsPathStr.c_str());
@@ -3828,16 +3830,119 @@ public:
             CivFC::GetDefaultBrain().SetTemperature(static_cast<float>(std::atof(tempEnv)));
         } else if (usedMacDefault) {
             CivFC::GetDefaultBrain().SetTemperature(0.25f);
+        } else {
+            CivFC::GetDefaultBrain().SetTemperature(0.0f);
         }
         const char* macroEpsEnv = std::getenv("CIV5_FC_MACRO_EPS");
         if (macroEpsEnv != NULL && macroEpsEnv[0] != '\0') {
             const float meps = static_cast<float>(std::atof(macroEpsEnv));
             CivFC::GetDefaultBrain().SetMacroExploreEps(meps, m_recordSeat0Only);
+        } else {
+            CivFC::GetDefaultBrain().SetMacroExploreEps(0.0f, m_recordSeat0Only);
         }
-        CivFC::GetDefaultBrain().SetNeuralScorer(&FullControlNetRuntime::ScoreForFullControl, this);
+        if (m_model.IsLoaded()) {
+            CivFC::GetDefaultBrain().SetNeuralScorer(&FullControlNetRuntime::ScoreForFullControl, this);
+        } else {
+            CivFC::GetDefaultBrain().ClearNeuralScorer();
+        }
         const char* fct1Env = std::getenv("CIV5_FC_FCT1_PATH");
         if (fct1Env != NULL && fct1Env[0] != '\0') {
             CivFC::GetDefaultBrain().SetPostDecisionCallback(&FullControlNetRuntime::OnDecisionSelected, this);
+        } else {
+            CivFC::GetDefaultBrain().SetPostDecisionCallback(NULL, NULL);
+        }
+        return true;
+    }
+
+    // Post-fork CoW-aware env sync: preserves parent's CoW-mapped .cvfc weight buffers
+    // with ZERO reload whenever branch weights match parent, reloading ONLY changed paths.
+    bool SyncFromEnvAfterFork(bool* outReloadedMain = NULL,
+                              bool* outReloadedOpp = NULL,
+                              bool* outReusedCowMain = NULL,
+                              bool* outReusedCowOpp = NULL) {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        if (outReloadedMain)  *outReloadedMain  = false;
+        if (outReloadedOpp)   *outReloadedOpp   = false;
+        if (outReusedCowMain) *outReusedCowMain = false;
+        if (outReusedCowOpp)  *outReusedCowOpp  = false;
+
+        for (int i = 0; i < CivFC::MAX_SEATS; ++i) {
+            m_caches[i].Reset();
+            m_lastActionKeys[i].valid = false;
+            m_lastActionInputs[i].Clear();
+        }
+
+        const char* weightsPathEnv = std::getenv("CIV5_FC_WEIGHTS");
+        const std::string weightsPathStr = (weightsPathEnv != NULL && weightsPathEnv[0] != '\0')
+                                               ? std::string(weightsPathEnv)
+                                               : std::string();
+        const char* oppWeightsEnv = std::getenv("CIV5_FC_OPP_WEIGHTS");
+        const std::string oppWeightsStr = (oppWeightsEnv != NULL && oppWeightsEnv[0] != '\0')
+                                              ? std::string(oppWeightsEnv)
+                                              : std::string();
+
+        if (weightsPathStr.empty()) {
+            if (m_model.IsLoaded()) {
+                m_model.Unload();
+                m_loadedWeightsPath.clear();
+            }
+        } else if (m_model.IsLoaded() && weightsPathStr == m_loadedWeightsPath) {
+            if (outReusedCowMain) *outReusedCowMain = true;
+        } else {
+            if (!m_model.LoadFromFile(weightsPathStr)) {
+                std::fprintf(stderr, "[FC-NET-FORK-ERROR] failed to load CIV5_FC_WEIGHTS: %s\n",
+                             weightsPathStr.c_str());
+                return false;
+            }
+            m_loadedWeightsPath = weightsPathStr;
+            if (outReloadedMain) *outReloadedMain = true;
+        }
+
+        if (oppWeightsStr.empty()) {
+            if (m_oppModel.IsLoaded()) {
+                m_oppModel.Unload();
+                m_loadedOppWeightsPath.clear();
+            }
+        } else if (m_oppModel.IsLoaded() && oppWeightsStr == m_loadedOppWeightsPath) {
+            if (outReusedCowOpp) *outReusedCowOpp = true;
+        } else {
+            if (!m_oppModel.LoadFromFile(oppWeightsStr)) {
+                std::fprintf(stderr, "[FC-NET-FORK-FATAL] failed to load CIV5_FC_OPP_WEIGHTS: %s\n",
+                             oppWeightsStr.c_str());
+                return false;
+            }
+            m_loadedOppWeightsPath = oppWeightsStr;
+            if (outReloadedOpp) *outReloadedOpp = true;
+        }
+
+        m_recordSeat0Only = m_oppModel.IsLoaded();
+        const char* rec0Env = std::getenv("CIV5_FC_RECORD_SEAT0_ONLY");
+        if (rec0Env != NULL && rec0Env[0] == '1') {
+            m_recordSeat0Only = true;
+        }
+        const char* tempEnv = std::getenv("CIV5_FC_TEMP");
+        if (tempEnv != NULL && tempEnv[0] != '\0') {
+            CivFC::GetDefaultBrain().SetTemperature(static_cast<float>(std::atof(tempEnv)));
+        } else {
+            CivFC::GetDefaultBrain().SetTemperature(0.0f);
+        }
+        const char* macroEpsEnv = std::getenv("CIV5_FC_MACRO_EPS");
+        if (macroEpsEnv != NULL && macroEpsEnv[0] != '\0') {
+            CivFC::GetDefaultBrain().SetMacroExploreEps(
+                static_cast<float>(std::atof(macroEpsEnv)), m_recordSeat0Only);
+        } else {
+            CivFC::GetDefaultBrain().SetMacroExploreEps(0.0f, m_recordSeat0Only);
+        }
+        if (m_model.IsLoaded()) {
+            CivFC::GetDefaultBrain().SetNeuralScorer(&FullControlNetRuntime::ScoreForFullControl, this);
+        } else {
+            CivFC::GetDefaultBrain().ClearNeuralScorer();
+        }
+        const char* fct1Env = std::getenv("CIV5_FC_FCT1_PATH");
+        if (fct1Env != NULL && fct1Env[0] != '\0') {
+            CivFC::GetDefaultBrain().SetPostDecisionCallback(&FullControlNetRuntime::OnDecisionSelected, this);
+        } else {
+            CivFC::GetDefaultBrain().SetPostDecisionCallback(NULL, NULL);
         }
         return true;
     }
@@ -4046,14 +4151,10 @@ public:
         std::memcpy(dec.act_feat, act.act_feat, sizeof(dec.act_feat));
         dec.log_prob       = log_prob;
         dec.value_est      = 0.0f;
-        static int s_recV2 = -1;
-        if (s_recV2 < 0) {
-            const char* ev = std::getenv("CIV5_FC_RECORD_V2_FEAT");
-            s_recV2 = (ev != NULL && ev[0] == '1') ? 1 : 0;
-        }
+        const int recV2 = GetRecordV2FeatFlag();
         for (int k = 0; k < act.num_cands; ++k) {
             std::memcpy(dec.cand_feat[k], act.cand_feat[k], sizeof(dec.cand_feat[k]));
-            if (s_recV2 == 1 && k < num_cands && cands[k].has_v2_feat) {
+            if (recV2 == 1 && k < num_cands && cands[k].has_v2_feat) {
                 std::memcpy(dec.cand_feat[k], cands[k].v2_feat, sizeof(cands[k].v2_feat));
             }
             dec.cand_verb[k]      = act.cand_verb[k];
@@ -4062,6 +4163,24 @@ public:
             dec.cand_rel_qr[k][1] = act.cand_rel_qr[k][1];
         }
         FCT1Recorder::Instance().RecordDecision(cache.snapshot, dec, cache.mem_prev_used, cache.plan_probs);
+    }
+
+    static int& RecordV2FeatCacheSlot() {
+        static int s_recV2 = -1;
+        return s_recV2;
+    }
+
+    static int GetRecordV2FeatFlag() {
+        int& flag = RecordV2FeatCacheSlot();
+        if (flag < 0) {
+            const char* ev = std::getenv("CIV5_FC_RECORD_V2_FEAT");
+            flag = (ev != NULL && ev[0] == '1') ? 1 : 0;
+        }
+        return flag;
+    }
+
+    static void ResetRecordV2FeatCacheForFork() {
+        RecordV2FeatCacheSlot() = -1;
     }
 
     static void RecordTeacherDecisionToFCT1(const WorldEncodeCache& cache,
@@ -4097,14 +4216,10 @@ public:
         std::memcpy(dec.act_feat, act.act_feat, sizeof(dec.act_feat));
         dec.log_prob       = 0.0f;
         dec.value_est      = 0.0f;
-        static int s_recV2 = -1;
-        if (s_recV2 < 0) {
-            const char* ev = std::getenv("CIV5_FC_RECORD_V2_FEAT");
-            s_recV2 = (ev != NULL && ev[0] == '1') ? 1 : 0;
-        }
+        const int recV2 = GetRecordV2FeatFlag();
         for (int k = 0; k < act.num_cands; ++k) {
             std::memcpy(dec.cand_feat[k], act.cand_feat[k], sizeof(dec.cand_feat[k]));
-            if (s_recV2 == 1 && k < num_cands && cands[k].has_v2_feat) {
+            if (recV2 == 1 && k < num_cands && cands[k].has_v2_feat) {
                 std::memcpy(dec.cand_feat[k], cands[k].v2_feat, sizeof(cands[k].v2_feat));
             }
             dec.cand_verb[k]      = act.cand_verb[k];

@@ -1,4 +1,5 @@
 #pragma once
+#define CIVFC_EMPIRE_HEADER_INCLUDED 1
 #if defined(_MSC_VER)
 #pragma float_control(precise, on)
 #else
@@ -53,10 +54,30 @@ inline const char* SafeStr(const char* s, const char* fallback) {
     return (s != NULL && s[0] != '\0') ? s : fallback;
 }
 
+struct EmpireEnvCaches {
+    int feat_schema_ver;
+    int use_tech_dag;
+    int use_policy_feats;
+
+    EmpireEnvCaches() : feat_schema_ver(-1), use_tech_dag(-1), use_policy_feats(-1) {}
+};
+
+inline EmpireEnvCaches& GetEmpireEnvCaches() {
+    static EmpireEnvCaches s_caches;
+    return s_caches;
+}
+
+inline void ResetEnvCachesForFork() {
+    EmpireEnvCaches& c = GetEmpireEnvCaches();
+    c.feat_schema_ver  = -1;
+    c.use_tech_dag     = -1;
+    c.use_policy_feats = -1;
+}
+
 // Explicitly versioned pure-factual candidate feature schema (CIV5_FC_FEAT_SCHEMA=2 default in v18;
 // set =1 ONLY for legacy v1-schema A/B comparison on unadapted checkpoints!).
 inline int GetFeatSchemaVersion() {
-    static int s_ver = -1;
+    int& s_ver = GetEmpireEnvCaches().feat_schema_ver;
     if (s_ver < 0) {
         const char* ev = std::getenv("CIV5_FC_FEAT_SCHEMA");
         s_ver = (ev != NULL && ev[0] == '1') ? 1 : 2;
@@ -568,7 +589,7 @@ inline TechUnlockProfile AnalyzeTechUnlocksWithDag(TechTypes eTech, const CvTeam
         return TechUnlockProfile();
     }
     TechUnlockProfile base = tbl.profiles[static_cast<size_t>(iStart)];
-    static int s_useDag = -1;
+    int& s_useDag = GetEmpireEnvCaches().use_tech_dag;
     if (s_useDag < 0) {
         const char* ev = std::getenv("CIV5_FC_TECH_DAG");
         s_useDag = (ev != NULL && ev[0] == '0') ? 0 : 1; // Default ON in v14 (set =0 to disable for A/B)
@@ -740,7 +761,7 @@ inline PolicyEffectSummary SummarizePolicyBranchEffects(PolicyBranchTypes eBranc
 }
 
 inline bool UsePolicyRichFeatures() {
-    static int s_usePol = -1;
+    int& s_usePol = GetEmpireEnvCaches().use_policy_feats;
     if (s_usePol < 0) {
         const char* ev = std::getenv("CIV5_FC_POLICY_FEATS");
         s_usePol = (ev != NULL && ev[0] == '0') ? 0 : 1; // Default ON in v14 (set =0 to disable for A/B)

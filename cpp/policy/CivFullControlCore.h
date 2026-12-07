@@ -1,4 +1,5 @@
 #pragma once
+#define CIVFC_CORE_HEADER_INCLUDED 1
 #if defined(_MSC_VER)
 #pragma float_control(precise, on)
 #endif
@@ -260,6 +261,7 @@ inline std::string DefaultMacFCWeightsPath() {
 inline Config LoadConfigFromEnv() {
     Config cfg;
     const char* maskEnv = std::getenv("CIV5_FULL_CONTROL_MASK");
+    (void)maskEnv;
     cfg.full_control_mask = ParseUint64Env("CIV5_FULL_CONTROL_MASK", 0ULL);
     bool macAutoEnabled = false;
 #ifdef __APPLE__
@@ -275,6 +277,9 @@ inline Config LoadConfigFromEnv() {
 #endif
 
     const char* strictRaw = std::getenv("CIV5_FULL_CONTROL_STRICT");
+    if (strictRaw == NULL || strictRaw[0] == '\0') {
+        strictRaw = std::getenv("CIV5_FC_STRICT_AUDIT");
+    }
     if (strictRaw != NULL && strictRaw[0] != '\0') {
         cfg.strict_audit = (std::strcmp(strictRaw, "0") != 0 &&
                             std::strcmp(strictRaw, "false") != 0 &&
@@ -451,18 +456,60 @@ inline bool ExtractJsonBoolField(const std::string& line, const char* key, bool&
     return false;
 }
 
+struct OverrideTraceState {
+    std::mutex mtx;
+    int        enabled;
+    std::FILE* fp;
+    bool       inited;
+
+    OverrideTraceState() : enabled(-1), fp(NULL), inited(false) {}
+
+    void CloseAndReset() {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (fp != NULL) {
+            std::fflush(fp);
+            if (fp != stderr && fp != stdout) {
+                std::fclose(fp);
+            }
+            fp = NULL;
+        }
+        inited  = false;
+        enabled = -1;
+    }
+
+    void Flush() {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (fp != NULL) {
+            std::fflush(fp);
+        }
+    }
+};
+
+inline OverrideTraceState& GetOverrideTraceState() {
+    static OverrideTraceState s_state;
+    return s_state;
+}
+
 } // namespace detail
 
 // Zero-cost opt-in override & pruning tracer (CIV5_FC_TRACE_OVERRIDES=1,
 // optional output path CIV5_FC_TRACE_OVERRIDES_PATH; defaults to stderr).
 // Single cached branch when disabled: zero syscalls and zero allocations.
 inline bool IsOverrideTraceEnabled() {
-    static int s_enabled = -1;
-    if (s_enabled < 0) {
+    detail::OverrideTraceState& st = detail::GetOverrideTraceState();
+    if (st.enabled < 0) {
         const char* ev = std::getenv("CIV5_FC_TRACE_OVERRIDES");
-        s_enabled = (ev != NULL && ev[0] == '1') ? 1 : 0;
+        st.enabled = (ev != NULL && ev[0] == '1') ? 1 : 0;
     }
-    return s_enabled == 1;
+    return st.enabled == 1;
+}
+
+inline void ResetOverrideTraceForFork() {
+    detail::GetOverrideTraceState().CloseAndReset();
+}
+
+inline void FlushOverrideTrace() {
+    detail::GetOverrideTraceState().Flush();
 }
 
 inline void EmitOverrideTrace(int turn, int seat, Subsystem sub,
@@ -472,16 +519,14 @@ inline void EmitOverrideTrace(int turn, int seat, Subsystem sub,
                               const char* overrideReason,
                               const char* stateDeltaJson = "{}") {
     if (!IsOverrideTraceEnabled()) return; // single cached branch when OFF
-    static std::mutex s_mtx;
-    static std::FILE* s_fp = NULL;
-    static bool s_inited = false;
-    std::lock_guard<std::mutex> lock(s_mtx);
-    if (!s_inited) {
-        s_inited = true;
+    detail::OverrideTraceState& st = detail::GetOverrideTraceState();
+    std::lock_guard<std::mutex> lock(st.mtx);
+    if (!st.inited) {
+        st.inited = true;
         const char* path = std::getenv("CIV5_FC_TRACE_OVERRIDES_PATH");
-        s_fp = (path != NULL && path[0] != '\0') ? std::fopen(path, "ab") : stderr;
+        st.fp = (path != NULL && path[0] != '\0') ? std::fopen(path, "ab") : stderr;
     }
-    if (s_fp == NULL) return;
+    if (st.fp == NULL) return;
     std::string line;
     line.reserve(256);
     char buf[160];
@@ -497,8 +542,8 @@ inline void EmitOverrideTrace(int turn, int seat, Subsystem sub,
     line += ",\"state_delta\":";
     line += (stateDeltaJson && stateDeltaJson[0] != '\0') ? stateDeltaJson : "{}";
     line += "}\n";
-    std::fwrite(line.data(), 1, line.size(), s_fp);
-    std::fflush(s_fp);
+    std::fwrite(line.data(), 1, line.size(), st.fp);
+    std::fflush(st.fp);
 }
 
 inline const Config& GetConfig() {
@@ -587,6 +632,10 @@ inline ThreadScopeStack& GetThreadScopeStack() {
     return s_stack;
 }
 
+inline void ResetThreadScopeStackForFork() {
+    GetThreadScopeStack().depth = 0;
+}
+
 } // namespace detail
 
 // RAII guard marking that engine order execution inside this dynamic extent
@@ -647,6 +696,7 @@ struct SubsystemStats {
     uint64_t queue_entered;
     uint64_t queue_completed;
     uint64_t queue_interrupted;
+    uint64_t probe_forced_actions;
 
     SubsystemStats()
         : decisions_offered(0),
@@ -657,7 +707,8 @@ struct SubsystemStats {
           queue_requested(0),
           queue_entered(0),
           queue_completed(0),
-          queue_interrupted(0) {}
+          queue_interrupted(0),
+          probe_forced_actions(0) {}
 };
 
 // Explicit Milestone-1 Expansion-Chain Tracker: proves end-to-end opening execution
@@ -720,6 +771,7 @@ struct SeatAuditTotals {
     uint64_t            queue_entered;
     uint64_t            queue_completed;
     uint64_t            queue_interrupted;
+    uint64_t            probe_forced_actions;
     double              neural_ownership_pct;
     ExpansionChainStats expansion_chain;
 
@@ -733,6 +785,7 @@ struct SeatAuditTotals {
           queue_entered(0),
           queue_completed(0),
           queue_interrupted(0),
+          probe_forced_actions(0),
           neural_ownership_pct(0.0),
           expansion_chain() {}
 };
@@ -878,6 +931,13 @@ public:
         }
     }
 
+    // Strictly separated counterfactual probe forced-action counter (NEVER counted as cp_leak).
+    void RecordProbeForcedAction(PlayerTypes ePlayer, Subsystem sub) {
+        if (!IsFullControlSeat(ePlayer)) return;
+        std::lock_guard<std::mutex> lock(m_mtx);
+        ++m_seats[static_cast<int>(ePlayer)].subs[ClampSubIdx(sub)].probe_forced_actions;
+    }
+
     // Queue lifecycle instrumentation (production / mission queues)
     void RecordQueueRequested(PlayerTypes ePlayer, Subsystem sub) {
         if (!IsFullControlSeat(ePlayer)) return;
@@ -1013,7 +1073,8 @@ public:
                       "    \"queue_requested\": %llu,\n"
                       "    \"queue_entered\": %llu,\n"
                       "    \"queue_completed\": %llu,\n"
-                      "    \"queue_interrupted\": %llu\n"
+                      "    \"queue_interrupted\": %llu,\n"
+                      "    \"probe_forced_actions\": %llu\n"
                       "  },\n"
                       "  \"expansion_chain\": {\n"
                       "    \"settler_legal_turns\": %llu,\n"
@@ -1037,6 +1098,7 @@ public:
                       static_cast<unsigned long long>(tot.queue_entered),
                       static_cast<unsigned long long>(tot.queue_completed),
                       static_cast<unsigned long long>(tot.queue_interrupted),
+                      static_cast<unsigned long long>(tot.probe_forced_actions),
                       static_cast<unsigned long long>(ex.settler_legal_turns),
                       static_cast<unsigned long long>(ex.settler_requested),
                       static_cast<unsigned long long>(ex.settler_queued),
@@ -1253,8 +1315,9 @@ private:
             tot.unhandled_events  += sd.subs[i].unhandled_events;
             tot.queue_requested   += sd.subs[i].queue_requested;
             tot.queue_entered     += sd.subs[i].queue_entered;
-            tot.queue_completed   += sd.subs[i].queue_completed;
-            tot.queue_interrupted += sd.subs[i].queue_interrupted;
+            tot.queue_completed      += sd.subs[i].queue_completed;
+            tot.queue_interrupted    += sd.subs[i].queue_interrupted;
+            tot.probe_forced_actions += sd.subs[i].probe_forced_actions;
         }
         tot.neural_ownership_pct = ComputeOwnershipPct(tot.orders_neural, tot.orders_cp_leak);
         tot.expansion_chain      = sd.expansion;
@@ -2486,6 +2549,23 @@ inline void SetActiveBrain(IPlayerBrain* brain) {
     ActiveBrainSlot() = brain;
 }
 
+namespace detail {
+inline std::mutex& ReplayScriptLoadMutex() {
+    static std::mutex s_loadMtx;
+    return s_loadMtx;
+}
+inline std::string& ReplayScriptLoadedPath() {
+    static std::string s_loadedPath;
+    return s_loadedPath;
+}
+} // namespace detail
+
+inline void ResetReplayScriptCacheForFork() {
+    std::lock_guard<std::mutex> lock(detail::ReplayScriptLoadMutex());
+    GetReplayBrain().Clear();
+    detail::ReplayScriptLoadedPath().clear();
+}
+
 // Returns explicitly installed brain if set; else auto-activates ScriptedReplayBrain if
 // CIV5_FC_REPLAY_SCRIPT is configured; else returns DefaultBootstrapBrain.
 inline IPlayerBrain& GetActiveBrain() {
@@ -2495,14 +2575,13 @@ inline IPlayerBrain& GetActiveBrain() {
     }
     const std::string& scriptPath = GetConfig().replay_script_path;
     if (!scriptPath.empty()) {
-        static std::mutex s_loadMtx;
-        static std::string s_loadedPath;
-        std::lock_guard<std::mutex> lock(s_loadMtx);
-        if (s_loadedPath != scriptPath) {
+        std::lock_guard<std::mutex> lock(detail::ReplayScriptLoadMutex());
+        std::string& loadedPath = detail::ReplayScriptLoadedPath();
+        if (loadedPath != scriptPath) {
             GetReplayBrain().Clear();
             GetReplayBrain().SetFallbackBrain(&GetDefaultBrain());
             GetReplayBrain().LoadFromFile(scriptPath);
-            s_loadedPath = scriptPath;
+            loadedPath = scriptPath;
         }
         return GetReplayBrain();
     }
