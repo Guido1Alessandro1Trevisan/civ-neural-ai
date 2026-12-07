@@ -697,9 +697,12 @@ def cmd_train(args: argparse.Namespace) -> int:
     arrays: Dict[str, List[np.ndarray]] = {}
     for bp in batch_paths:
         with np.load(bp) as z:
+            n_bp = int(z["sub_id"].shape[0])
             for k in z.files:
                 arrays.setdefault(k, []).append(z[k])
-    data = {k: np.concatenate(v, axis=0) for k, v in arrays.items()}
+            if "diff_id" not in z.files:
+                arrays.setdefault("diff_id", []).append(np.zeros((n_bp,), dtype=np.uint8))
+    data = {k: np.concatenate(v, axis=0) for k, v in arrays.items() if sum(len(x) for x in v) == sum(len(x) for x in arrays["sub_id"])}
     N = int(data["sub_id"].shape[0])
     feat_dt = torch.bfloat16 if use_bf16 else torch.float32
 
