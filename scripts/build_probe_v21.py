@@ -28,7 +28,7 @@ BUILD_VM = "civ5-rl-train-1"
 BUILD_ZONE = "us-central1-a"
 
 REMOTE_PATCH_SCRIPT = r'''
-import os, shutil
+import os, re, shutil
 from pathlib import Path
 
 SRC_ORIG = Path("/home/guido/civ5-work/src-v3-pgo")
@@ -80,17 +80,19 @@ def find_hdr(name: str) -> Path:
 # ------------------------------------------------------------------
 # 2. CivFullControlNet.h: Probe 1 Steps 1 & 2 (Visibility + Identical-State Slot 57 Swap)
 # ------------------------------------------------------------------
-net_hook = r"""            if (!seatModel.ScoreActions(cache, act, out_logits)) {
+net_hook = r"""            if (!seatModel.ScoreActions(cache, act, __LOGITS_EXPR__)) {
                 return false;
             }
             // [PROBE1_SWAP_HOOK] Read-only visibility dump + identical-copy sanity check + identical-state SLOT_CIV_TRAIT (57) swap
-            if (ctx.seat == 0 && ctx.sub == CivFC::SUB_CITY_CITIZENS) {
+            if (ctx.seat == 0 && ctx.sub == CivFC::SUB_CITY_CITIZENS && act.num_cands > 0 && act.num_cands <= MAX_CANDS) {
                 const char* p1Log = std::getenv("CIV5_FC_PROBE1_SWAP_LOG");
                 if (p1Log != NULL && p1Log[0] != '\0') {
                     const char* p1TurnEnv = std::getenv("CIV5_FC_PROBE_TURN");
                     const int p1Turn = (p1TurnEnv != NULL && p1TurnEnv[0] != '\0') ? std::atoi(p1TurnEnv) : -1;
+                    const int nC = act.num_cands;
+                    const float* curLogits = (__LOGITS_EXPR__);
                     bool hasSpecCand = false;
-                    for (int k = 0; k < num_cands; ++k) {
+                    for (int k = 0; k < nC; ++k) {
                         if (cands[k].id == 99) { hasSpecCand = true; break; }
                     }
                     if (hasSpecCand && (p1Turn < 0 || ctx.turn == p1Turn)) {
@@ -104,8 +106,8 @@ net_hook = r"""            if (!seatModel.ScoreActions(cache, act, out_logits)) 
                         seatModel.ScoreActions(*pCopyCache, act, copyLogits);
                         delete pCopyCache;
                         float copyMaxDiff = 0.0f;
-                        for (int k = 0; k < num_cands; ++k) {
-                            const float df = std::fabs(copyLogits[k] - out_logits[k]);
+                        for (int k = 0; k < nC; ++k) {
+                            const float df = std::fabs(copyLogits[k] - curLogits[k]);
                             if (df > copyMaxDiff) copyMaxDiff = df;
                         }
                         // 2) Identical-state SLOT_CIV_TRAIT (57) swap (ONLY static traits [0..21]; keep [22..23], all 63 other tokens, all cands/yields/masks fixed!)
@@ -126,13 +128,13 @@ net_hook = r"""            if (!seatModel.ScoreActions(cache, act, out_logits)) 
                         // Compute softmax probs for orig & swap
                         auto calcProbs = [&](const float* lg, float* pr) {
                             float mx = lg[0];
-                            for (int k = 1; k < num_cands; ++k) if (lg[k] > mx) mx = lg[k];
+                            for (int k = 1; k < nC; ++k) if (lg[k] > mx) mx = lg[k];
                             float sm = 0.0f;
-                            for (int k = 0; k < num_cands; ++k) { pr[k] = std::exp(lg[k] - mx); sm += pr[k]; }
-                            for (int k = 0; k < num_cands; ++k) pr[k] /= (sm > 1e-12f ? sm : 1.0f);
+                            for (int k = 0; k < nC; ++k) { pr[k] = std::exp(lg[k] - mx); sm += pr[k]; }
+                            for (int k = 0; k < nC; ++k) pr[k] /= (sm > 1e-12f ? sm : 1.0f);
                         };
                         float origProbs[MAX_CANDS], swapProbs[MAX_CANDS];
-                        calcProbs(out_logits, origProbs);
+                        calcProbs(curLogits, origProbs);
                         calcProbs(swapLogits, swapProbs);
 
                         FILE* fp = std::fopen(p1Log, "a");
@@ -144,11 +146,11 @@ net_hook = r"""            if (!seatModel.ScoreActions(cache, act, out_logits)) 
                                 std::fprintf(fp, "%s%.4f", (f > 0 ? "," : ""), cache.snapshot.feat[SLOT_CIV_TRAIT][f]);
                             }
                             std::fprintf(fp, "],\"cands\":[");
-                            for (int k = 0; k < num_cands; ++k) {
+                            for (int k = 0; k < nC; ++k) {
                                 std::fprintf(fp, "%s{\"idx\":%d,\"id\":%d,\"tag\":\"%s\",\"mask\":%u,\"orig_logit\":%.6f,\"orig_prob\":%.6f,\"swap_logit\":%.6f,\"swap_prob\":%.6f,\"feat\":[",
                                              (k > 0 ? "," : ""), k, cands[k].id, cands[k].tag,
                                              static_cast<unsigned>(act.legal_mask[k]),
-                                             out_logits[k], origProbs[k], swapLogits[k], swapProbs[k]);
+                                             curLogits[k], origProbs[k], swapLogits[k], swapProbs[k]);
                                 for (int f = 0; f < D_CAND; ++f) {
                                     std::fprintf(fp, "%s%.4f", (f > 0 ? "," : ""), act.cand_feat[k][f]);
                                 }
@@ -162,12 +164,17 @@ net_hook = r"""            if (!seatModel.ScoreActions(cache, act, out_logits)) 
             }"""
 
 for p_net in find_hdr("CivFullControlNet.h"):
-    t = p_net.read_text()
-    anchor = "            if (!seatModel.ScoreActions(cache, act, out_logits)) {\n                return false;\n            }"
-    assert anchor in t, f"Anchor not found in {p_net}"
-    t = t.replace(anchor, net_hook, 1)
+    t = p_net.read_text().replace("\r\n", "\n")
+    m = re.search(r"([ \t]*if\s*\(\s*!([A-Za-z0-9_.\->]+)\.ScoreActions\(\s*cache\s*,\s*act\s*,\s*(out_logits(?:\s*\+\s*offset)?)\s*\)\s*\)\s*\{\s*\n[ \t]*return false;\s*\n[ \t]*\})", t)
+    if m is None:
+        hits = [ln for ln in t.splitlines() if "ScoreActions(" in ln]
+        raise AssertionError(f"Anchor not found in {p_net}; ScoreActions lines={hits[:6]}")
+    model_expr = m.group(2)
+    logits_expr = m.group(3)
+    hook_code = net_hook.replace("seatModel.", f"{model_expr}.").replace("__LOGITS_EXPR__", logits_expr)
+    t = t[:m.start(1)] + hook_code + t[m.end(1):]
     p_net.write_text(t)
-    print(f"[patch] {p_net} patched OK")
+    print(f"[patch] {p_net} patched OK (model_expr={model_expr}, logits_expr={logits_expr})")
 
 # ------------------------------------------------------------------
 # 3. CivFullControlEmpire.h: Probe 1 Step 1 city yields + Step 3 1-turn causal fork + 30T trace
@@ -216,6 +223,7 @@ emp_pre = r"""            int idx = brain.SelectCandidate(ctx, cands);
 
 emp_post = r"""                if (p1ForceAltTile) {
                     // Explicitly unstaff specialists in this city and work best unworked tile(s) (strictly inside NeuralOrderScope, logged separately from cp_leak)
+                    bool p1SwappedAny = false;
                     int safetySw = 0;
                     while (pCitizens->GetTotalSpecialistCount() > 0 && safetySw < 8) {
                         ++safetySw;
@@ -233,11 +241,11 @@ emp_post = r"""                if (p1ForceAltTile) {
                         if (!pCitizens->DoRemoveWorstSpecialist(NO_SPECIALIST, false, NO_BUILDING, CvCity::YIELD_UPDATE_LOCAL)) break;
                         if (pCitizens->GetNumUnassignedCitizens() <= prevUn) break;
                         pCitizens->SetWorkingPlot(pBestPlot, true, CvCity::YIELD_UPDATE_LOCAL);
-                        bNeedsGlobalYieldSync = true;
+                        p1SwappedAny = true;
                     }
-                }
-                if (bNeedsGlobalYieldSync) {
-                    pCity->UpdateAllNonPlotYields(true);
+                    if (p1SwappedAny) {
+                        pCity->UpdateAllNonPlotYields(true);
+                    }
                 }
                 if (p1TraceLog != NULL && p1TraceLog[0] != '\0') {
                     // Count total & scientist specialists currently staffed
@@ -275,17 +283,14 @@ emp_post = r"""                if (p1ForceAltTile) {
                 audit.RecordOrderExecution(ePlayer, SUB_CITY_CITIZENS, "Empire::CityCitizens", true, turn);"""
 
 for p_emp in find_hdr("CivFullControlEmpire.h"):
-    t = p_emp.read_text()
+    t = p_emp.read_text().replace("\r\n", "\n")
     a1 = """            int idx = brain.SelectCandidate(ctx, cands);
             if (idx < 0 || idx >= static_cast<int>(cands.size())) idx = 0;
             const bool bExplicitStaffSci = (cands[static_cast<size_t>(idx)].id == 99);
             const CityAIFocusTypes eChosenFocus = bExplicitStaffSci
                 ? CITY_AI_FOCUS_TYPE_SCIENCE
                 : static_cast<CityAIFocusTypes>(cands[static_cast<size_t>(idx)].id);"""
-    a2 = """                if (bNeedsGlobalYieldSync) {
-                    pCity->UpdateAllNonPlotYields(true);
-                }
-                audit.RecordOrderExecution(ePlayer, SUB_CITY_CITIZENS, "Empire::CityCitizens", true, turn);"""
+    a2 = '                audit.RecordOrderExecution(ePlayer, SUB_CITY_CITIZENS, "Empire::CityCitizens", true, turn);'
     assert a1 in t, f"a1 not found in {p_emp}"
     assert a2 in t, f"a2 not found in {p_emp}"
     t = t.replace(a1, emp_pre, 1).replace(a2, emp_post, 1)
@@ -451,15 +456,14 @@ diplo_funnel_hook = r"""        // [PROBE2_FUNNEL_HOOK] Measure exact 5-stage sp
         }"""
 
 for p_dip in find_hdr("CivFullControlDiplo.h"):
-    t = p_dip.read_text()
-    # Anchor 1: start of RunProactiveDiplomacy after const int iTurn = GC.getGame().getGameTurn();
-    a_turn = "    const int iTurn = GC.getGame().getGameTurn();"
-    # Make sure we match inside RunProactiveDiplomacy (the first occurrence after "inline int RunProactiveDiplomacy")
+    t = p_dip.read_text().replace("\r\n", "\n")
     pos_fn = t.find("RunProactiveDiplomacy(")
     assert pos_fn >= 0, f"RunProactiveDiplomacy not found in {p_dip}"
-    pos_turn = t.find(a_turn, pos_fn)
-    assert pos_turn >= 0, f"iTurn not found in RunProactiveDiplomacy in {p_dip}"
-    t = t[:pos_turn] + diplo_tick_hook + t[pos_turn + len(a_turn):]
+    m_turn = re.search(r"[ \t]*const int\s+iTurn\s*=\s*GC\.getGame\(\)\.getGameTurn\(\);", t[pos_fn:])
+    assert m_turn is not None, f"iTurn not found in RunProactiveDiplomacy in {p_dip}"
+    s_t = pos_fn + m_turn.start()
+    e_t = pos_fn + m_turn.end()
+    t = t[:s_t] + diplo_tick_hook + t[e_t:]
 
     # Anchor 2: right after chosenIdx is selected (even if cands.size() <= 1, we STILL want to run funnel hook!)
     a_sel = """        // Skip brain query if only DIPLO_WAIT is legal for this rival.
@@ -534,32 +538,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ["ssh", *_ssh_opts(), f"guido@{ip}", "python3 -"],
             input=REMOTE_PATCH_SCRIPT, text=True, check=True,
         )
-        # 2. Configure & build separate build-probe-v21
+        # 2. Configure & build separate build-probe-v21 (reading exact CMAKE_HOME_DIRECTORY & flags from build-v3-avx2)
         build_cmd = r'''
 set -euo pipefail
 mkdir -p /home/guido/civ5-work/build-probe-v21
 cd /home/guido/civ5-work/build-probe-v21
-if [ ! -f CMakeCache.txt ]; then
-    # Read exact cmake args/flags from build-v3-avx2 CMakeCache.txt
-    CMAKE_FLAGS=$(python3 - <<'PY'
+if [ ! -f build.ninja ] && [ ! -f Makefile ]; then
+    rm -rf CMakeCache.txt CMakeFiles
+    python3 - <<'PY' > /tmp/probe_cmake_cmd.sh
+import shlex
 from pathlib import Path
 c = Path("/home/guido/civ5-work/build-v3-avx2/CMakeCache.txt").read_text()
-flags = []
+kv = {}
 for line in c.splitlines():
-    if line.startswith("CMAKE_CXX_FLAGS:STRING="):
-        v = line.split("=", 1)[1]
-        if v: flags.append(f"-DCMAKE_CXX_FLAGS={v}")
-    elif line.startswith("CMAKE_CXX_FLAGS_RELEASE:STRING="):
-        v = line.split("=", 1)[1]
-        if v: flags.append(f"-DCMAKE_CXX_FLAGS_RELEASE={v}")
-    elif line.startswith("CMAKE_BUILD_TYPE:STRING="):
-        v = line.split("=", 1)[1]
-        if v: flags.append(f"-DCMAKE_BUILD_TYPE={v}")
-print("\n".join(flags))
+    if "=" in line and not line.startswith("#") and not line.startswith("//"):
+        k, v = line.split("=", 1)
+        if ":INTERNAL=" in line and not k.startswith("CMAKE_HOME_DIRECTORY") and not k.startswith("CMAKE_GENERATOR"):
+            continue
+        kv[k.split(":")[0]] = v
+src_dir = kv.get("CMAKE_HOME_DIRECTORY", "/home/guido/civ5-work/src-v3-pgo/sim").replace("src-v3-pgo", "src-probe-v21")
+args = ["cmake", src_dir]
+gen = kv.get("CMAKE_GENERATOR", "")
+if gen:
+    args += ["-G", gen]
+for key, val in kv.items():
+    if key in ("CMAKE_C_COMPILER", "CMAKE_CXX_COMPILER", "CMAKE_BUILD_TYPE", "CMAKE_CXX_FLAGS", "CMAKE_CXX_FLAGS_RELEASE", "CMAKE_C_FLAGS", "CMAKE_C_FLAGS_RELEASE", "CMAKE_EXE_LINKER_FLAGS"):
+        if val.strip():
+            args.append(f"-D{key}={val.strip()}")
+    elif any(key.startswith(p) for p in ("VP_", "CIV5_", "HEADLESS_", "CPD_", "SIM_", "BUILD_", "ENABLE_", "USE_", "LUA_", "SQLITE_")):
+        if val.strip():
+            args.append(f"-D{key}={val.strip().replace('src-v3-pgo', 'src-probe-v21')}")
+print(" ".join(shlex.quote(a) for a in args))
 PY
-)
-    mapfile -t EXTRA_ARGS <<< "$CMAKE_FLAGS"
-    cmake /home/guido/civ5-work/src-probe-v21 "${EXTRA_ARGS[@]}"
+    cat /tmp/probe_cmake_cmd.sh
+    bash /tmp/probe_cmake_cmd.sh
 fi
 cmake --build . --target civ5-headless -j $(nproc)
 BIN_BUILT=$(find /home/guido/civ5-work/build-probe-v21 -maxdepth 3 -name "civ5-headless" -type f | head -n 1)

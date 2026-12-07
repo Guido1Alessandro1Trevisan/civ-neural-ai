@@ -145,21 +145,29 @@ def _start_and_prepare_vm(
         )
         ip = d.stdout.strip()
         if ip:
+            local_bin = REPO_ROOT / "runs" / "bin" / Path(binary).name
+            expected_sha = ""
+            if local_bin.is_file():
+                import hashlib
+                expected_sha = hashlib.sha256(local_bin.read_bytes()).hexdigest()
+            chk_cmd = (
+                f"if [ -x {binary} ]; then sha256sum {binary} | awk '{{print $1}}'; else echo NEED_BIN; fi"
+            )
             chk = subprocess.run(
-                [*_ssh_base(ip), f"test -x {binary} && echo READY || echo NEED_BIN"],
+                [*_ssh_base(ip), chk_cmd],
                 capture_output=True,
                 text=True,
             )
-            if chk.returncode == 0 and "READY" in chk.stdout:
+            rem_out = chk.stdout.strip()
+            if chk.returncode == 0 and rem_out != "NEED_BIN" and (not expected_sha or rem_out == expected_sha):
                 break
-            elif chk.returncode == 0 and "NEED_BIN" in chk.stdout:
-                local_bin = REPO_ROOT / "runs" / "bin" / Path(binary).name
-                if local_bin.is_file():
-                    print(f"[fleet] {name} uploading verified binary {local_bin.name}...", flush=True)
-                    subprocess.run([*_ssh_base(ip), f"mkdir -p {Path(binary).parent}"], check=True)
-                    _scp_to([local_bin], ip, binary)
-                    subprocess.run([*_ssh_base(ip), f"chmod +x {binary}"], check=True)
-                    break
+            elif chk.returncode == 0 and local_bin.is_file():
+                reason = "missing" if rem_out == "NEED_BIN" else f"stale sha ({rem_out[:12]} != {expected_sha[:12]})"
+                print(f"[fleet] {name} uploading verified binary {local_bin.name} ({reason})...", flush=True)
+                subprocess.run([*_ssh_base(ip), f"mkdir -p {Path(binary).parent}"], check=True)
+                _scp_to([local_bin], ip, binary)
+                subprocess.run([*_ssh_base(ip), f"chmod +x {binary}"], check=True)
+                break
                 print(f"[fleet] {name} missing binary {binary}; skipping.", flush=True)
                 return {"name": name, "zone": zone, "ip": ip, "usable": False}
         time.sleep(3)
