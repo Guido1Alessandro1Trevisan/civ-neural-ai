@@ -1,4 +1,5 @@
 #pragma once
+#define CIVFC_UNITS_HEADER_INCLUDED 1
 #if defined(_MSC_VER)
 #pragma float_control(precise, on)
 #else
@@ -287,8 +288,17 @@ inline void FillUnitEmpireFeatures(CvPlayer& kPlayer, float outFeat[EMPIRE_FEAT_
 // CvCity::getStrengthValue() ALL return strength * 100 (e.g. Warrior=800, 20-str City=2000)!
 // Convert cleanly to 1x strength everywhere so threat/riskPen/movePool/NN features stay in [0..50] scale.
 // Explicitly versioned pure-factual candidate feature schema (CIV5_FC_FEAT_SCHEMA=2 default in v18)
-inline int GetUnitFeatSchemaVersion() {
+inline int& UnitFeatSchemaCacheSlot() {
     static int s_ver = -1;
+    return s_ver;
+}
+
+inline void ResetEnvCachesForFork() {
+    UnitFeatSchemaCacheSlot() = -1;
+}
+
+inline int GetUnitFeatSchemaVersion() {
+    int& s_ver = UnitFeatSchemaCacheSlot();
     if (s_ver < 0) {
         const char* ev = std::getenv("CIV5_FC_FEAT_SCHEMA");
         s_ver = (ev != NULL && ev[0] == '1') ? 1 : 2;

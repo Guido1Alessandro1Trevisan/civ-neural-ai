@@ -88,6 +88,8 @@ DEFAULT_SPOT_VM_HOURLY_USD: float = 0.50
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _CONTROL_CACHE_SCHEMA_VERSION = 1
 _NON_BEHAVIORAL_CIV5_ENV_KEYS = frozenset({"CIV5_FC_AUDIT_PATH"})
+COW_FORK_MANIFEST_SCHEMA_VERSION = 1
+COW_FORK_VALID_DB_MODES = frozenset({"private_copy", "readonly"})
 
 
 class ManifestValidationError(ValueError):
@@ -1260,6 +1262,232 @@ def make_dry_run_mock_runner(
     return _run
 
 
+def group_tasks_by_save(tasks: Sequence[BranchTask]) -> List[Tuple[str, List[BranchTask]]]:
+    """Group BranchTasks by `(save_id, save_path, difficulty, handicap, map_name)` in stable order.
+
+    Co-locating all branches of a save onto a single parent process enables 1x save-load +
+    N-way Linux fork() CoW branching via `--fork-branches`.
+    """
+    ordered_keys: List[Tuple[str, str, str, str, str]] = []
+    buckets: Dict[Tuple[str, str, str, str, str], List[BranchTask]] = {}
+    for t in tasks:
+        key = (
+            str(t.save.save_id),
+            str(t.save.save_path or ""),
+            str(t.save.difficulty),
+            str(t.save.handicap),
+            str(t.save.map_name),
+        )
+        if key not in buckets:
+            ordered_keys.append(key)
+            buckets[key] = []
+        buckets[key].append(t)
+    return [(k[0], buckets[k]) for k in ordered_keys]
+
+
+def shard_save_groups_across_vms(
+    tasks: Sequence[BranchTask],
+    n_vms: int,
+) -> List[List[BranchTask]]:
+    """Bin-pack whole save-groups across VMs (LPT) so branches sharing a save never split across VMs."""
+    n = max(1, int(n_vms))
+    shards: List[List[BranchTask]] = [[] for _ in range(n)]
+    if not tasks:
+        return shards
+    if n == 1:
+        shards[0] = list(tasks)
+        return shards
+    groups = group_tasks_by_save(tasks)
+    # Sort descending by group size (stable on original index) for balanced LPT packing
+    indexed = sorted(enumerate(groups), key=lambda ig: (-len(ig[1][1]), ig[0]))
+    loads = [0] * n
+    for _, (_, grp_tasks) in indexed:
+        best_vm = min(range(n), key=lambda idx: (loads[idx], idx))
+        shards[best_vm].extend(grp_tasks)
+        loads[best_vm] += len(grp_tasks)
+    return shards
+
+
+def validate_cow_fork_manifest(raw: Mapping[str, Any]) -> Dict[str, Any]:
+    """Strictly validate a `cow_fork_manifest_v1` dictionary matching `CivFullControlForkReset.h`."""
+    if not isinstance(raw, Mapping):
+        raise ManifestValidationError("CoW fork manifest must be a JSON object.")
+    sv = raw.get("schema_version")
+    if sv != COW_FORK_MANIFEST_SCHEMA_VERSION:
+        raise ManifestValidationError(
+            f"Unsupported CoW fork manifest schema_version={sv!r} (expected {COW_FORK_MANIFEST_SCHEMA_VERSION})."
+        )
+    parallel = int(raw.get("parallel", 1))
+    if parallel < 1:
+        raise ManifestValidationError(f"CoW fork manifest parallel must be >= 1, got {parallel}.")
+    db_mode = str(raw.get("db_mode", "private_copy"))
+    if db_mode not in COW_FORK_VALID_DB_MODES:
+        raise ManifestValidationError(
+            f"CoW fork manifest db_mode must be one of {sorted(COW_FORK_VALID_DB_MODES)}, got {db_mode!r}."
+        )
+    branches_raw = raw.get("branches")
+    if not isinstance(branches_raw, list) or not branches_raw:
+        raise ManifestValidationError("CoW fork manifest 'branches' must be a non-empty list.")
+
+    seen_ids: set[str] = set()
+    seen_paths: set[str] = set()
+    norm_branches: List[Dict[str, Any]] = []
+    for idx, br in enumerate(branches_raw):
+        if not isinstance(br, Mapping):
+            raise ManifestValidationError(f"branches[{idx}] must be an object.")
+        bid = str(br.get("branch_id", "")).strip()
+        if not bid:
+            raise ManifestValidationError(f"branches[{idx}] missing non-empty branch_id.")
+        if bid in seen_ids:
+            raise ManifestValidationError(f"Duplicate branch_id in CoW fork manifest: {bid!r}.")
+        seen_ids.add(bid)
+
+        env_raw = br.get("env") or {}
+        if not isinstance(env_raw, Mapping):
+            raise ManifestValidationError(f"branches[{idx}].env must be a mapping.")
+        env_norm = {str(k): str(v) for k, v in env_raw.items()}
+
+        def _check_unique_path(path_val: str, label: str) -> None:
+            if not path_val:
+                return
+            if path_val in seen_paths:
+                raise ManifestValidationError(
+                    f"Output path collision across forked children for {label}: {path_val!r}."
+                )
+            seen_paths.add(path_val)
+
+        summary = str(br.get("summary") or "")
+        events = str(br.get("events") or "")
+        wars = str(br.get("wars") or "")
+        cities = str(br.get("cities") or "")
+        plots = str(br.get("plots") or "")
+        log_dir = str(br.get("log_dir") or "")
+        audit_path = str(br.get("audit_path") or env_norm.get("CIV5_FC_AUDIT_PATH") or "")
+        fct1_path = str(br.get("fct1_path") or env_norm.get("CIV5_FC_FCT1_PATH") or "")
+        ov_path = str(br.get("override_trace_path") or env_norm.get("CIV5_FC_TRACE_OVERRIDES_PATH") or "")
+
+        _check_unique_path(summary, "summary")
+        _check_unique_path(events, "events")
+        _check_unique_path(wars, "wars")
+        _check_unique_path(cities, "cities")
+        _check_unique_path(plots, "plots")
+        _check_unique_path(audit_path, "audit_path")
+        _check_unique_path(fct1_path, "fct1_path")
+        _check_unique_path(ov_path, "override_trace_path")
+        _check_unique_path(env_norm.get("CIV5_FC_TRACE_PATH", ""), "CIV5_FC_TRACE_PATH")
+        _check_unique_path(env_norm.get("CIV5_FC_RECORD_BC_PATH", ""), "CIV5_FC_RECORD_BC_PATH")
+
+        turns_val = int(br.get("turns", 0))
+        if turns_val < 0:
+            raise ManifestValidationError(f"branches[{idx}].turns must be >= 0, got {turns_val}.")
+
+        entry: Dict[str, Any] = {
+            "branch_id": bid,
+            "turns": turns_val,
+            "reseed": bool(br.get("reseed", False)),
+            "summary": summary,
+            "events": events,
+            "wars": wars,
+            "cities": cities,
+            "plots": plots,
+            "log_dir": log_dir,
+            "audit_path": audit_path,
+            "fct1_path": fct1_path,
+            "override_trace_path": ov_path,
+            "env": env_norm,
+        }
+        if br.get("game_seed") is not None:
+            gs = int(br["game_seed"])
+            if gs < 0:
+                raise ManifestValidationError(f"branches[{idx}].game_seed must be >= 0, got {gs}.")
+            entry["game_seed"] = gs
+        norm_branches.append(entry)
+
+    return {
+        "schema_version": COW_FORK_MANIFEST_SCHEMA_VERSION,
+        "save_id": str(raw.get("save_id") or ""),
+        "save_path": str(raw.get("save_path") or ""),
+        "parallel": parallel,
+        "db_mode": db_mode,
+        "parent_weights": str(raw.get("parent_weights") or ""),
+        "parent_opp_weights": str(raw.get("parent_opp_weights") or ""),
+        "branches": norm_branches,
+    }
+
+
+def build_cow_fork_manifest(
+    *,
+    save_id: str,
+    save_path: str,
+    branches: Sequence[Mapping[str, Any]],
+    parallel: int = 1,
+    db_mode: str = "private_copy",
+    parent_weights: Optional[str] = None,
+    parent_opp_weights: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Construct & validate a `cow_fork_manifest_v1` JSON payload for `--fork-branches`.
+
+    Automatically chooses the modal `CIV5_FC_WEIGHTS` / `CIV5_FC_OPP_WEIGHTS` across branches
+    as `parent_weights` / `parent_opp_weights` when not explicitly specified, maximizing
+    zero-reload Linux CoW page sharing across forked children.
+    """
+    if parent_weights is None:
+        counts: Dict[str, int] = {}
+        for br in branches:
+            w = str((br.get("env") or {}).get("CIV5_FC_WEIGHTS") or "")
+            if w:
+                counts[w] = counts.get(w, 0) + 1
+        parent_weights = max(counts.items(), key=lambda kv: (kv[1], kv[0]))[0] if counts else ""
+
+    if parent_opp_weights is None:
+        opp_counts: Dict[str, int] = {}
+        for br in branches:
+            w = str((br.get("env") or {}).get("CIV5_FC_OPP_WEIGHTS") or "")
+            if w:
+                opp_counts[w] = opp_counts.get(w, 0) + 1
+        parent_opp_weights = max(opp_counts.items(), key=lambda kv: (kv[1], kv[0]))[0] if opp_counts else ""
+
+    raw = {
+        "schema_version": COW_FORK_MANIFEST_SCHEMA_VERSION,
+        "save_id": str(save_id),
+        "save_path": str(save_path),
+        "parallel": max(1, int(parallel)),
+        "db_mode": str(db_mode),
+        "parent_weights": str(parent_weights),
+        "parent_opp_weights": str(parent_opp_weights),
+        "branches": [dict(br) for br in branches],
+    }
+    return validate_cow_fork_manifest(raw)
+
+
+def estimate_cow_fork_speedup(
+    n_branches_per_save: int,
+    turns_per_branch: int,
+    *,
+    cold_load_s: float = 45.0738,
+    per_turn_s: float = 1.1268,
+    fork_overhead_s: float = 0.002,
+) -> Dict[str, float]:
+    """Analytical wall-time speedup of 1x save-load + N-way CoW fork vs N cold spawns."""
+    n = max(1, int(n_branches_per_save))
+    t = max(1, int(turns_per_branch))
+    sim_s = float(t) * float(per_turn_s)
+    cold_one = float(cold_load_s) + sim_s
+    cold_total = float(n) * cold_one
+    cow_total = float(cold_load_s) + float(n) * (sim_s + float(fork_overhead_s))
+    speedup = cold_total / max(1e-9, cow_total)
+    asymptotic_max = cold_one / max(1e-9, sim_s + float(fork_overhead_s))
+    return {
+        "n_branches": float(n),
+        "turns_per_branch": float(t),
+        "cold_total_s": round(cold_total, 3),
+        "cow_total_s": round(cow_total, 3),
+        "wall_speedup_x": round(speedup, 3),
+        "asymptotic_max_speedup_x": round(asymptotic_max, 3),
+        "cold_overhead_pct": round(100.0 * float(cold_load_s) / max(1e-9, cold_one), 2),
+    }
+
+
 class SpotFleetRunner:
     """Dispatches `BranchTask` batches across our 7-VM Spot CPU fleet with unconditional `finally:` stop."""
 
@@ -1272,15 +1500,25 @@ class SpotFleetRunner:
         workers_per_vm: int = 96,
         db_path: str = DEFAULT_DB,
         lua_root: str = DEFAULT_LUA,
+        cow_fork: bool = False,
+        cow_fork_parallel: int = 0,
+        cow_fork_db_mode: str = "private_copy",
     ) -> None:
         if fleet is None:
             raise RuntimeError("fc_eval_fleet module is required for live Spot fleet execution.")
+        if cow_fork_db_mode not in COW_FORK_VALID_DB_MODES:
+            raise ManifestValidationError(
+                f"Invalid cow_fork_db_mode {cow_fork_db_mode!r}; expected one of {sorted(COW_FORK_VALID_DB_MODES)}"
+            )
         self.manifest = manifest
         self.vms = max(1, min(int(vms), len(fleet.DEFAULT_FLEET)))
         self.fleet_offset = max(0, min(int(fleet_offset), len(fleet.DEFAULT_FLEET) - 1))
         self.workers_per_vm = int(workers_per_vm)
         self.db_path = db_path
         self.lua_root = lua_root
+        self.cow_fork = bool(cow_fork)
+        self.cow_fork_parallel = max(0, int(cow_fork_parallel))
+        self.cow_fork_db_mode = str(cow_fork_db_mode)
         self._target_vms: List[Tuple[str, str]] = list(
             fleet.DEFAULT_FLEET[self.fleet_offset : self.fleet_offset + min(self.vms, len(fleet.DEFAULT_FLEET) - self.fleet_offset)]
         )
@@ -1425,40 +1663,16 @@ LUA = Path({self.lua_root!r})
 SAVE_DIR = Path({remote_save_dir!r})
 JOBS = {job_payloads!r}
 WORKERS = {self.workers_per_vm}
+COW_FORK = {self.cow_fork!r}
+COW_FORK_PARALLEL = {self.cow_fork_parallel!r}
+COW_FORK_DB_MODE = {self.cow_fork_db_mode!r}
 
 lua_flags = []
 for sub in ("1-base", "2-expansion1", "3-expansion2", "4-maps", "5-community-patch"):
     if (LUA / sub).is_dir():
         lua_flags.extend(["--scripts", str(LUA / sub)])
 
-def run_job(j):
-    t0 = time.monotonic()
-    tag = f"{{j['save_id']}}_{{j['intervention']}}_b{{j['branch_idx']}}_j{{j['job_idx']}}"
-    work = Path(f"/dev/shm/cf_eng_{shard_idx}/{{tag}}")
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True, exist_ok=True)
-    db = work / "equal.db"
-    shutil.copyfile(DB, db)
-    sc, ev, aud = work / "sum.csv", work / "ev.csv", work / "audit.json"
-    env = {{k: v for k, v in os.environ.items() if not k.startswith("CIV5_")}}
-    if os.path.exists("/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"):
-        env["LD_PRELOAD"] = "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"
-        env["MIMALLOC_ALLOW_LARGE_OS_PAGES"] = "1"
-        env["MIMALLOC_PURGE_DELAY"] = "-1"
-    env.update(j["env"])
-    env["CIV5_FC_AUDIT_PATH"] = str(aud)
-    cmd = [
-        BIN, "--db", str(db), "--text-db", "", "--logs", "", *lua_flags,
-        "--map", j["map_name"], "--size", "WORLDSIZE_SMALL", "--speed", "GAMESPEED_QUICK",
-        "--handicap", "HANDICAP_PRINCE", "--players", "6",
-        "--turns", str(j["target_turn"]), "--seed", str(j["game_seed"]),
-        "--summary", str(sc), "--events", str(ev),
-    ]
-    if j["save_file"]:
-        sv_path = SAVE_DIR / j["save_file"]
-        if sv_path.is_file():
-            cmd.extend(["--load-save", str(sv_path)])
-    r = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
+def parse_branch_outputs(j, sc, ev, aud, rc, wall_s, strict_audit_enabled):
     cp_leak, orders_neural, forced_actions, fow_viol = 0, 0, 0, 0
     if aud.is_file():
         try:
@@ -1517,24 +1731,159 @@ def run_job(j):
                 "cities": float(sl.get("cities", 0) or 0),
                 "bankrupt_turns": float(sb),
             }}
-    shutil.rmtree(work, ignore_errors=True)
     return {{
         "save_id": j["save_id"], "seed": j["seed"], "map_name": j["map_name"], "difficulty": j["difficulty"],
         "save_t": j["save_t"], "intervention": j["intervention"], "is_baseline": j["is_baseline"],
         "forced_probe_arm": j["forced_probe_arm"], "branch_idx": j["branch_idx"], "rung": j["rung"],
-        "fc_seed": j["fc_seed"], "game_seed": j["game_seed"], "end_turn": end_t, "rc": r.returncode,
+        "fc_seed": j["fc_seed"], "game_seed": j["game_seed"], "end_turn": end_t, "rc": rc,
         "official_win": won, "non_time_win": nt_win, "victory_type": vtype, "alive": cities > 0,
         "cp_leak": cp_leak, "forced_probe_actions": forced_actions, "fow_violations": fow_viol,
-        "orders_neural": orders_neural, "strict_audit_enabled": (env.get("CIV5_FC_STRICT_AUDIT") == "1"),
+        "orders_neural": orders_neural, "strict_audit_enabled": strict_audit_enabled,
         "metrics": {{"emp_sci": emp_sci, "city_sci": emp_sci / max(1.0, cities), "pop": pop, "bankrupt_turns": float(bankr), "gold_received": 0.0, "cities": cities}},
-        "horizon_snapshots": snaps, "wall_s": round(time.monotonic() - t0, 2),
+        "horizon_snapshots": snaps, "wall_s": round(wall_s, 2),
     }}
 
-with concurrent.futures.ThreadPoolExecutor(max_workers=min(WORKERS, max(1, len(JOBS)))) as ex:
-    rows = list(ex.map(run_job, JOBS))
+def run_job(j):
+    t0 = time.monotonic()
+    tag = f"{{j['save_id']}}_{{j['intervention']}}_b{{j['branch_idx']}}_j{{j['job_idx']}}"
+    work = Path(f"/dev/shm/cf_eng_{shard_idx}/{{tag}}")
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    db = work / "equal.db"
+    shutil.copyfile(DB, db)
+    sc, ev, aud = work / "sum.csv", work / "ev.csv", work / "audit.json"
+    env = {{k: v for k, v in os.environ.items() if not k.startswith("CIV5_")}}
+    if os.path.exists("/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"):
+        env["LD_PRELOAD"] = "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"
+        env["MIMALLOC_ALLOW_LARGE_OS_PAGES"] = "1"
+        env["MIMALLOC_PURGE_DELAY"] = "-1"
+    env.update(j["env"])
+    env["CIV5_FC_AUDIT_PATH"] = str(aud)
+    cmd = [
+        BIN, "--db", str(db), "--text-db", "", "--logs", "", *lua_flags,
+        "--map", j["map_name"], "--size", "WORLDSIZE_SMALL", "--speed", "GAMESPEED_QUICK",
+        "--handicap", "HANDICAP_PRINCE", "--players", "6",
+        "--turns", str(j["target_turn"]), "--seed", str(j["game_seed"]),
+        "--summary", str(sc), "--events", str(ev),
+    ]
+    if j["save_file"]:
+        sv_path = SAVE_DIR / j["save_file"]
+        if sv_path.is_file():
+            cmd.extend(["--load-save", str(sv_path)])
+    r = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
+    row = parse_branch_outputs(j, sc, ev, aud, r.returncode, time.monotonic() - t0, env.get("CIV5_FC_STRICT_AUDIT") == "1")
+    shutil.rmtree(work, ignore_errors=True)
+    return row
+
+def run_cow_group(grp, per_group_parallel):
+    t0 = time.monotonic()
+    first = grp[0]
+    sv_path = SAVE_DIR / first["save_file"]
+    if not first["save_file"] or not sv_path.is_file() or len(grp) < 2:
+        return [run_job(j) for j in grp]
+    gdir = Path(f"/dev/shm/cf_eng_{shard_idx}/cow_{{first['save_id']}}_{{first['job_idx']}}")
+    shutil.rmtree(gdir, ignore_errors=True)
+    gdir.mkdir(parents=True, exist_ok=True)
+    db = gdir / "equal.db"
+    shutil.copyfile(DB, db)
+
+    w_counts, opp_counts = {{}}, {{}}
+    branches = []
+    out_paths = []
+    for idx, j in enumerate(grp):
+        bdir = gdir / f"b{{idx}}"
+        bdir.mkdir(parents=True, exist_ok=True)
+        sc, ev, aud = bdir / "sum.csv", bdir / "ev.csv", bdir / "audit.json"
+        benv = dict(j["env"])
+        benv["CIV5_FC_AUDIT_PATH"] = str(aud)
+        w = benv.get("CIV5_FC_WEIGHTS", "")
+        if w:
+            w_counts[w] = w_counts.get(w, 0) + 1
+        ow = benv.get("CIV5_FC_OPP_WEIGHTS", "")
+        if ow:
+            opp_counts[ow] = opp_counts.get(ow, 0) + 1
+        branches.append({{
+            "branch_id": f"{{j['save_id']}}_{{j['intervention']}}_b{{j['branch_idx']}}_j{{j['job_idx']}}",
+            "turns": int(j["target_turn"]),
+            "game_seed": int(j["game_seed"]),
+            "reseed": False,
+            "summary": str(sc),
+            "events": str(ev),
+            "audit_path": str(aud),
+            "env": benv,
+        }})
+        out_paths.append((j, sc, ev, aud, benv.get("CIV5_FC_STRICT_AUDIT") == "1"))
+
+    parent_w = max(w_counts.items(), key=lambda kv: (kv[1], kv[0]))[0] if w_counts else ""
+    parent_ow = max(opp_counts.items(), key=lambda kv: (kv[1], kv[0]))[0] if opp_counts else ""
+    manifest_obj = {{
+        "schema_version": 1,
+        "save_id": first["save_id"],
+        "save_path": str(sv_path),
+        "parallel": max(1, int(per_group_parallel)),
+        "db_mode": COW_FORK_DB_MODE,
+        "parent_weights": parent_w,
+        "parent_opp_weights": parent_ow,
+        "branches": branches,
+    }}
+    mpath = gdir / "cow_manifest.json"
+    mpath.write_text(json.dumps(manifest_obj, indent=2), encoding="utf-8")
+
+    penv = {{k: v for k, v in os.environ.items() if not k.startswith("CIV5_")}}
+    if os.path.exists("/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"):
+        penv["LD_PRELOAD"] = "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"
+        penv["MIMALLOC_ALLOW_LARGE_OS_PAGES"] = "1"
+        penv["MIMALLOC_PURGE_DELAY"] = "-1"
+    # Inherit save-level handicap + modal weights on parent for CoW page sharing
+    for k in ("CIV5_VARIANT_MASK", "CIV5_NN_MASK", "CIV5_NN_OPPONENT_HANDICAP", "CIV5_NN_OPPONENT_HANDICAP_PCT", "CIV5_FULL_CONTROL_MASK", "CIV5_FC_FEAT_SCHEMA"):
+        if k in first["env"]:
+            penv[k] = first["env"][k]
+    if parent_w:
+        penv["CIV5_FC_WEIGHTS"] = parent_w
+    if parent_ow:
+        penv["CIV5_FC_OPP_WEIGHTS"] = parent_ow
+
+    cmd = [
+        BIN, "--db", str(db), "--text-db", "", "--logs", "", *lua_flags,
+        "--map", first["map_name"], "--size", "WORLDSIZE_SMALL", "--speed", "GAMESPEED_QUICK",
+        "--handicap", "HANDICAP_PRINCE", "--players", "6",
+        "--turns", str(first["target_turn"]), "--seed", str(first["game_seed"]),
+        "--load-save", str(sv_path),
+        "--fork-branches", str(mpath),
+        "--fork-parallel", str(max(1, int(per_group_parallel))),
+    ]
+    r = subprocess.run(cmd, env=penv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=max(600, 120 * len(grp)))
+    dt_each = (time.monotonic() - t0) / max(1, len(grp))
+    rows_out = []
+    for j, sc, ev, aud, strict_on in out_paths:
+        br_rc = 0 if (r.returncode == 0 and sc.is_file()) else (r.returncode if r.returncode != 0 else 1)
+        rows_out.append(parse_branch_outputs(j, sc, ev, aud, br_rc, dt_each, strict_on))
+    shutil.rmtree(gdir, ignore_errors=True)
+    return rows_out
+
+if COW_FORK:
+    grp_order, grp_map = [], {{}}
+    for j in JOBS:
+        key = (j["save_id"], j["save_file"], j["difficulty"], j["map_name"])
+        if key not in grp_map:
+            grp_order.append(key)
+            grp_map[key] = []
+        grp_map[key].append(j)
+    groups = [grp_map[k] for k in grp_order]
+    n_groups = max(1, len(groups))
+    outer_workers = min(WORKERS, n_groups)
+    per_grp_par = COW_FORK_PARALLEL if COW_FORK_PARALLEL > 0 else max(1, WORKERS // outer_workers)
+    rows = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=outer_workers) as ex:
+        for chunk in ex.map(lambda g: run_cow_group(g, per_grp_par), groups):
+            rows.extend(chunk)
+else:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(WORKERS, max(1, len(JOBS)))) as ex:
+        rows = list(ex.map(run_job, JOBS))
 print(json.dumps(rows))
 """
-        r = subprocess.run([*fleet._ssh_base(ip), f"python3 - <<'PY'\n{runner_py}\nPY"], capture_output=True, text=True)
+        ssh_stdin_cmd = [a for a in fleet._ssh_base(ip) if a != "-n"]
+        r = subprocess.run([*ssh_stdin_cmd, "python3 -"], input=runner_py, capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeError(f"CF shard {shard_idx} ({vm['name']}) failed:\n{r.stderr[-600:]}")
         lines = [ln for ln in r.stdout.strip().splitlines() if ln.strip()]
@@ -1547,9 +1896,12 @@ print(json.dumps(rows))
         if not self._ready_vms:
             raise RuntimeError("SpotFleetRunner must be entered as a context manager before running tasks.")
         n_vms = len(self._ready_vms)
-        shards: List[List[BranchTask]] = [[] for _ in range(n_vms)]
-        for i, t in enumerate(tasks):
-            shards[i % n_vms].append(t)
+        if self.cow_fork:
+            shards = shard_save_groups_across_vms(tasks, n_vms)
+        else:
+            shards = [[] for _ in range(n_vms)]
+            for i, t in enumerate(tasks):
+                shards[i % n_vms].append(t)
         results: List[BranchResult] = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=n_vms) as ex:
             futs = [
@@ -2648,6 +3000,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--fleet-offset", type=int, default=0, help="Starting index into fc_eval_fleet.DEFAULT_FLEET")
     ap.add_argument("--workers-per-vm", type=int, default=96, help="Worker processes per Spot VM")
     ap.add_argument(
+        "--cow-fork",
+        action="store_true",
+        help="Group branches sharing a .Civ5Save onto one parent process and fork() post-save-load via --fork-branches",
+    )
+    ap.add_argument(
+        "--cow-fork-parallel",
+        type=int,
+        default=0,
+        help="Max concurrent forked children per save-group when --cow-fork is enabled (0 = auto from workers-per-vm)",
+    )
+    ap.add_argument(
+        "--cow-fork-db-mode",
+        choices=sorted(COW_FORK_VALID_DB_MODES),
+        default="private_copy",
+        help="Per-child SQLite DB isolation mode for --cow-fork ('private_copy' tmpfs copy or 'readonly')",
+    )
+    ap.add_argument(
         "--vm-hourly-usd",
         type=float,
         default=None,
@@ -2709,6 +3078,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             vms=args.vms,
             fleet_offset=args.fleet_offset,
             workers_per_vm=args.workers_per_vm,
+            cow_fork=args.cow_fork,
+            cow_fork_parallel=args.cow_fork_parallel,
+            cow_fork_db_mode=args.cow_fork_db_mode,
         ) as fleet_runner:
             engine = CounterfactualEngine(
                 manifest,
