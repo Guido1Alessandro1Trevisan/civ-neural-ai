@@ -38,12 +38,19 @@ DEFAULT_FLEET: Tuple[Tuple[str, str], ...] = (
     ("civ5-rl-big-s1", "us-south1-a"),
 )
 
-GCP_ACCOUNT = "guido@reinforcenow.com"
-GCP_PROJECT = "reinforcenow"
+GCP_ACCOUNT = os.environ.get("CIV5_GCP_ACCOUNT", "")
+GCP_PROJECT = os.environ.get("CIV5_GCP_PROJECT", "reinforcenow")
 SSH_KEY = str(Path.home() / ".ssh" / "civ5_gcp_ed25519")
 DEFAULT_BIN = "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v20-avx2"
 DEFAULT_DB = "/home/guido/civ5-work/data/equal.db"
 DEFAULT_LUA = "/home/guido/civ5-work/data/lua"
+
+
+def _gcloud_auth_args() -> List[str]:
+    args = [f"--project={GCP_PROJECT}"]
+    if GCP_ACCOUNT:
+        args.append(f"--account={GCP_ACCOUNT}")
+    return args
 
 
 def _ssh_base(ip: str) -> List[str]:
@@ -110,7 +117,7 @@ def _start_and_prepare_vm(
     run_id: str,
 ) -> Optional[Dict[str, Any]]:
     t0 = time.monotonic()
-    acct_args = [f"--account={GCP_ACCOUNT}", f"--project={GCP_PROJECT}"]
+    acct_args = _gcloud_auth_args()
     r = subprocess.run(
         ["gcloud", "compute", "instances", "start", name, f"--zone={zone}", *acct_args, "--quiet"],
         capture_output=True,
@@ -182,8 +189,7 @@ def _stop_vm(name: str, zone: str) -> None:
             "stop",
             name,
             f"--zone={zone}",
-            f"--account={GCP_ACCOUNT}",
-            f"--project={GCP_PROJECT}",
+            *_gcloud_auth_args(),
             "--quiet",
         ],
         capture_output=True,
