@@ -154,6 +154,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for it in range(args.start_iter, args.start_iter + args.iters):
         t0 = time.monotonic()
         it_dir = out_dir / f"iter_{it:02d}"
+        next_ckpt = it_dir / f"crn_grpo_iter{it:02d}.cvfc"
+        if next_ckpt.is_file():
+            print(f"[ladder iter {it}] Already completed ({next_ckpt.name}); advancing.", flush=True)
+            prev_ckpt = cur_ckpt
+            cur_ckpt = next_ckpt
+            continue
         col_dir = it_dir / "collect"
         seed_s = args.seed_base + (it - 1) * 1000
         # Rotate selfplay opponent across PFSP pool + previous iteration so H2H Elo climbs monotonically

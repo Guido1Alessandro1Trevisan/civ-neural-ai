@@ -209,3 +209,19 @@ Deep per-subsystem audit of real-BNW V2 decisions (`forgetting_probe_820013_8200
 - **Next Action (Phase C-9b -> Phase C-10):**
   1. Test a strictly **isolated `SUB_TRADE_ROUTE (8)` ONLY** fix (`trade_gold_only`: kill `80.3%` `TR_RELOCATE` ping-pong toward **External Gold+Science routes**, ZERO `SUB 0/1/2` distortion!) on `c6_rnad_bnw_rl` and `50/50 Soup(c8_iter05 + c6_rnad_bnw_rl)` (~4 min GPU + 6 min eval).
   2. Immediately scale our proven **Phase C-8 Moving R-NaD Multi-Temp `K=4` CRN GRPO** (`non_time_v2`, rotating PFSP selfplay pool, `168` games/iter across all 7 Spot CPU VMs!) to **12 continuous iterations (`2,016` real-BNW games!)** from the best solvent champion!
+
+---
+
+## STEP 3 — Phase C-9b: Isolated `SUB_TRADE_ROUTE (8)` External Gold/Sci Fix (`2026-12-07 11:48–12:05 UTC`)
+- Tested strictly isolated `SUB_TRADE_ROUTE (8)` ONLY shaping (`trade_gold_only`: crushed `TR_RELOCATE` ping-pong `66.8% -> 9.1%`, keeping all other 14 subsystems at `99.2%–99.9%` agreement and `100.0%` Live-V2 Space Val; `4m35s` GPU, `~$0.15`).
+- Evaluated both arms in parallel across `288` Turn-0 360T games (`prince,king,deity` + H2H vs `v20_u50`, `~$0.18`, all VMs auto-stopped):
+
+| Checkpoint | Prince OffWin% | Prince VTS_Rk1% | Prince T100_C/W | Prince T200_Sci | King T100_C/W | King T200_Sci | King BankrT | Deity T100_C/W | Deity T200_Sci | **H2H Elo vs v20** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v20_u50` (base) | 33.3% | 16.7% | 3.44/3.5 | 154.5 | 3.00/2.7 | 66.7 | 40.6T | 1.83/1.8 | 49.8 | 0.0 |
+| **`c9b_trade_gold_c6`** | **38.9%** | 16.7% | **4.06/3.4** | **191.6 (rec!)** | 3.39/2.6 | 105.0 | 35.3T | 2.50/2.5 | 62.2 | **+134.3 (9-2-7, 81.8%, NEW RECORD!)** |
+| **`c9b_trade_gold_c6c8`** | 33.3% | **27.8%** | 3.61/3.6 | 174.4 | **3.50/2.9** | **131.3** | **30.1T** | **3.11/2.9 (rec!)** | **62.6** | -55.3 (5-8-5) |
+
+### Key Conclusions & Phase C-10 Scale-Up
+- **NEW ALL-TIME RECORDS:** `c9b_trade_gold_c6` hit **`+134.3` H2H Elo (`9W-2L-7D`, `81.8%` decisive win rate, `p=0.065`)** + tied record Prince `T200_Sci = 191.6`; `c9b_trade_gold_c6c8` hit **all-time record Deity `T100_C/W = 3.11/2.9` (`+70%` vs `v20`!)**.
+- **Launching Phase C-10 (Scaled 10-Iter Real-BNW PFSP + R-NaD CRN GRPO Climb, `1,680` games):** Starting from `45/30/25` soup (`c9b_trade_gold_c6 + c7_basin_sci_def + c8_iter05`), running `10` continuous iterations × `168` games/iter (`prince:10,king:14,emperor:8,deity:4,selfplay:6` × `K=4`, 7 Spot CPU VMs, rotating PFSP pool `[v20, c6, c7_sci_def, c9b_trade_gold_c6, prev]`, `ema_kl_coef=0.06`, V-Trace IS, `non_time_v2`).
