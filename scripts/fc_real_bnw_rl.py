@@ -658,8 +658,17 @@ def cmd_collect(args: argparse.Namespace) -> int:
                     )
                     for i in range(n_v) if sharded[i]
                 ]
+                ok_shards = 0
+                fail_msgs: List[str] = []
                 for fut in concurrent.futures.as_completed(futs):
-                    fut.result()
+                    try:
+                        fut.result()
+                        ok_shards += 1
+                    except Exception as exc:
+                        print(f"[bnw-rl] WARN: Spot shard preempted/failed ({exc}); continuing with remaining shards.", flush=True)
+                        fail_msgs.append(str(exc))
+                if ok_shards == 0 or ok_shards < max(1, int(0.60 * len(futs))):
+                    raise RuntimeError(f"Too many collect shards failed ({len(fail_msgs)}/{len(futs)}): {fail_msgs[:2]}")
         finally:
             if started_vms:
                 print(f"[bnw-rl] Unconditionally stopping {len(started_vms)} Spot CPU VMs...", flush=True)

@@ -149,7 +149,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     prev_ckpt = Path("/home/guido/civ/runs/phaseC6_discovery/c6_rnad_bnw_rl.cvfc")
     if not prev_ckpt.is_file():
         prev_ckpt = cur_ckpt
-    history: List[Dict[str, Any]] = []
+    hist_path = out_dir / "ladder_history.json"
+    history: List[Dict[str, Any]] = json.loads(hist_path.read_text(encoding="utf-8")) if hist_path.is_file() else []
 
     for it in range(args.start_iter, args.start_iter + args.iters):
         t0 = time.monotonic()
