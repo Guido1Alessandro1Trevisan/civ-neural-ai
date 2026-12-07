@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import csv
 import gzip
 import json
@@ -765,6 +766,280 @@ def cmd_collect(args: argparse.Namespace) -> int:
     return 0
 
 
+class AdaptiveKLController:
+    """Adaptive KL penalty controller for `preserve_kl` / `ema_kl` regularization.
+
+    Adjusts coefficient `beta` after each epoch/update:
+      - If `measured_kl > factor * target_kl`: `beta = min(kl_max, beta * factor)`
+      - If `measured_kl < target_kl / factor`: `beta = max(kl_min, beta / factor)`
+      - Otherwise: `beta` stays unchanged.
+    """
+
+    def __init__(
+        self,
+        init_beta: float,
+        target_kl: float = 0.02,
+        kl_min: float = 0.02,
+        kl_max: float = 1.0,
+        factor: float = 1.5,
+    ) -> None:
+        if float(target_kl) <= 0.0:
+            raise ValueError(f"target_kl must be > 0, got {target_kl}")
+        if float(kl_min) < 0.0 or float(kl_max) < float(kl_min):
+            raise ValueError(f"Invalid [kl_min, kl_max] bounds: [{kl_min}, {kl_max}]")
+        if float(factor) <= 1.0:
+            raise ValueError(f"factor must be > 1.0, got {factor}")
+        self.target_kl = float(target_kl)
+        self.kl_min = float(kl_min)
+        self.kl_max = float(kl_max)
+        self.factor = float(factor)
+        self.beta = float(max(self.kl_min, min(self.kl_max, float(init_beta))))
+        self.history: List[Dict[str, float]] = []
+
+    def update(self, measured_kl: float) -> float:
+        """Update `beta` from measured epoch KL and return the updated `beta`."""
+        kl = float(measured_kl)
+        if not math.isfinite(kl):
+            return self.beta
+        prev = self.beta
+        if kl > self.factor * self.target_kl:
+            self.beta = min(self.kl_max, self.beta * self.factor)
+        elif kl < self.target_kl / self.factor:
+            self.beta = max(self.kl_min, self.beta / self.factor)
+        self.history.append({"measured_kl": kl, "prev_beta": prev, "new_beta": self.beta})
+        return self.beta
+
+
+def _cf_pairwise_chunk_loss(
+    lp_safe: Any,
+    sc_safe: Any,
+    vm: Any,
+    gid: Any,
+    *,
+    tau: float,
+    margin_f: float,
+    scale_f: float,
+) -> Tuple[Any, int]:
+    """Compute per-group weighted pairwise Bradley-Terry loss sums on one 1D chunk."""
+    import torch
+    import torch.nn.functional as F
+
+    same_g = gid.unsqueeze(1) == gid.unsqueeze(0)
+    ds = sc_safe.unsqueeze(1) - sc_safe.unsqueeze(0)
+    pair_mask = same_g & vm.unsqueeze(1) & vm.unsqueeze(0) & (ds > margin_f)
+    if not bool(pair_mask.any().item()):
+        return lp_safe.sum() * 0.0, 0
+
+    w = torch.where(pair_mask, torch.sigmoid(ds / tau), torch.zeros_like(ds))
+    dlp = (lp_safe.unsqueeze(1) - lp_safe.unsqueeze(0)) * scale_f
+    pl = torch.where(pair_mask, F.softplus(-dlp), torch.zeros_like(dlp))
+
+    uniq_g, inv = torch.unique(gid, return_inverse=True)
+    n_g = int(uniq_g.shape[0])
+    row_w = w.sum(dim=1)
+    row_wl = (w * pl).sum(dim=1)
+    g_w = torch.zeros((n_g,), dtype=torch.float32, device=lp_safe.device).scatter_add_(0, inv, row_w)
+    g_wl = torch.zeros((n_g,), dtype=torch.float32, device=lp_safe.device).scatter_add_(0, inv, row_wl)
+    active = g_w > 0.0
+    n_active = int(active.sum().item())
+    if n_active == 0:
+        return lp_safe.sum() * 0.0, 0
+    return (g_wl[active] / g_w[active]).sum(), n_active
+
+
+def compute_cf_ranking_loss(
+    log_probs: Any,
+    scores: Any,
+    group_ids: Optional[Any] = None,
+    *,
+    valid_mask: Optional[Any] = None,
+    temp: float = 0.25,
+    margin: float = 0.0,
+    scale: float = 1.0,
+    max_group_size: int = 256,
+) -> Any:
+    """Strict-FP32 pairwise Bradley-Terry counterfactual ranking distillation loss.
+
+    Works even when terminal win variance is 0% (e.g., all K Deity branches lose)
+    by ranking branches within each `(seed, save_turn)` group using continuous
+    outcome scores `s_1..s_K`:
+      - Active pairs `(i, j)` share a group, are valid, and satisfy `s_i > s_j + margin`.
+      - Pair weight: `w_ij = sigmoid((s_i - s_j) / temp)`.
+      - Pairwise loss: `softplus(-scale * (log_pi(a_i|x) - log_pi(a_j|x)))`.
+      - Aggregated as per-group weighted mean averaged across active groups.
+
+    Supports either:
+      - 2D inputs `(G, K)` (G counterfactual groups of K branches, `group_ids=None`), or
+      - 1D inputs `(N,)` with optional integer `group_ids` of shape `(N,)` (all elements
+        treated as a single group when `group_ids is None`).
+
+    Guarantees strict FP32 math, masking to valid legal decisions, and exact `0.0`
+    loss with exact `0.0` gradient (zero NaN) when `K < 2` or all scores tie.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    tau = float(temp)
+    margin_f = float(margin)
+    scale_f = float(scale)
+    if tau <= 0.0:
+        raise ValueError(f"temp must be > 0, got {temp}")
+    if margin_f < 0.0:
+        raise ValueError(f"margin must be >= 0, got {margin}")
+    if scale_f <= 0.0:
+        raise ValueError(f"scale must be > 0, got {scale}")
+
+    dev = log_probs.device
+    ac_ctx = (
+        torch.amp.autocast(device_type=dev.type, enabled=False)
+        if dev.type in ("cuda", "cpu")
+        else contextlib.nullcontext()
+    )
+    with ac_ctx:
+        lp = log_probs.float()
+        sc = scores.to(device=dev, dtype=torch.float32)
+        if lp.shape != sc.shape:
+            raise ValueError(f"log_probs shape {tuple(lp.shape)} != scores shape {tuple(sc.shape)}")
+        if lp.numel() == 0:
+            return lp.sum() * 0.0
+
+        if valid_mask is None:
+            vm = torch.isfinite(lp) & torch.isfinite(sc)
+        else:
+            vm_in = valid_mask.to(device=dev, dtype=torch.bool)
+            if vm_in.shape != lp.shape:
+                raise ValueError(f"valid_mask shape {tuple(vm_in.shape)} != log_probs shape {tuple(lp.shape)}")
+            vm = vm_in & torch.isfinite(lp) & torch.isfinite(sc)
+
+        lp_safe = torch.where(vm, lp, torch.zeros_like(lp))
+        sc_safe = torch.where(vm, sc, torch.zeros_like(sc))
+        zero_loss = lp_safe.sum() * 0.0
+
+        if lp.ndim == 2:
+            if lp.shape[1] < 2:
+                return zero_loss
+            ds = sc_safe.unsqueeze(2) - sc_safe.unsqueeze(1)
+            pair_mask = vm.unsqueeze(2) & vm.unsqueeze(1) & (ds > margin_f)
+            if not bool(pair_mask.any().item()):
+                return zero_loss
+            w = torch.where(pair_mask, torch.sigmoid(ds / tau), torch.zeros_like(ds))
+            dlp = (lp_safe.unsqueeze(2) - lp_safe.unsqueeze(1)) * scale_f
+            pl = torch.where(pair_mask, F.softplus(-dlp), torch.zeros_like(dlp))
+            g_w = w.sum(dim=(1, 2))
+            g_wl = (w * pl).sum(dim=(1, 2))
+            active = g_w > 0.0
+            if not bool(active.any().item()):
+                return zero_loss
+            return (g_wl[active] / g_w[active]).mean()
+
+        if lp.ndim != 1:
+            raise ValueError(f"compute_cf_ranking_loss expects 1D or 2D tensors, got {lp.ndim}D")
+
+        n = int(lp.shape[0])
+        if n < 2 or int(vm.sum().item()) < 2:
+            return zero_loss
+
+        if group_ids is None:
+            gid = torch.zeros((n,), dtype=torch.long, device=dev)
+        else:
+            gid = group_ids.to(device=dev, dtype=torch.long)
+            if gid.shape != lp.shape:
+                raise ValueError(f"group_ids shape {tuple(gid.shape)} != log_probs shape {tuple(lp.shape)}")
+
+        if n <= 1024:
+            loss_sum, n_active = _cf_pairwise_chunk_loss(
+                lp_safe, sc_safe, vm, gid, tau=tau, margin_f=margin_f, scale_f=scale_f,
+            )
+            return (loss_sum / float(n_active)) if n_active > 0 else zero_loss
+
+        # Large-batch path: sort by group_id so identical groups stay contiguous in bounded memory.
+        order = torch.argsort(gid)
+        gid_s = gid[order]
+        lp_s = lp_safe[order]
+        sc_s = sc_safe[order]
+        vm_s = vm[order]
+        uniq_g, counts = torch.unique_consecutive(gid_s, return_counts=True)
+        counts_list = counts.tolist()
+        total_loss = zero_loss
+        total_active = 0
+        pos = 0
+        chunk_start = 0
+        chunk_len = 0
+        cap = max(2, int(max_group_size))
+
+        for c in counts_list:
+            if c > cap:
+                # Flush any accumulated small-group chunk first.
+                if chunk_len > 0:
+                    ls, na = _cf_pairwise_chunk_loss(
+                        lp_s[chunk_start : chunk_start + chunk_len],
+                        sc_s[chunk_start : chunk_start + chunk_len],
+                        vm_s[chunk_start : chunk_start + chunk_len],
+                        gid_s[chunk_start : chunk_start + chunk_len],
+                        tau=tau, margin_f=margin_f, scale_f=scale_f,
+                    )
+                    total_loss = total_loss + ls
+                    total_active += na
+                    chunk_len = 0
+                # Evenly subsample oversized single group to cap memory cleanly.
+                sub = torch.linspace(pos, pos + c - 1, steps=cap, device=dev).long()
+                ls, na = _cf_pairwise_chunk_loss(
+                    lp_s[sub], sc_s[sub], vm_s[sub], gid_s[sub],
+                    tau=tau, margin_f=margin_f, scale_f=scale_f,
+                )
+                total_loss = total_loss + ls
+                total_active += na
+                pos += c
+                chunk_start = pos
+                continue
+
+            if chunk_len > 0 and chunk_len + c > 1024:
+                ls, na = _cf_pairwise_chunk_loss(
+                    lp_s[chunk_start : chunk_start + chunk_len],
+                    sc_s[chunk_start : chunk_start + chunk_len],
+                    vm_s[chunk_start : chunk_start + chunk_len],
+                    gid_s[chunk_start : chunk_start + chunk_len],
+                    tau=tau, margin_f=margin_f, scale_f=scale_f,
+                )
+                total_loss = total_loss + ls
+                total_active += na
+                chunk_start = pos
+                chunk_len = 0
+
+            if chunk_len == 0:
+                chunk_start = pos
+            chunk_len += c
+            pos += c
+
+        if chunk_len > 0:
+            ls, na = _cf_pairwise_chunk_loss(
+                lp_s[chunk_start : chunk_start + chunk_len],
+                sc_s[chunk_start : chunk_start + chunk_len],
+                vm_s[chunk_start : chunk_start + chunk_len],
+                gid_s[chunk_start : chunk_start + chunk_len],
+                tau=tau, margin_f=margin_f, scale_f=scale_f,
+            )
+            total_loss = total_loss + ls
+            total_active += na
+
+        return (total_loss / float(total_active)) if total_active > 0 else zero_loss
+
+
+def _grouped_randperm(group_ids: Any) -> Any:
+    """Randomly permute counterfactual groups while keeping each group contiguous."""
+    import torch
+
+    n = int(group_ids.shape[0])
+    if n <= 1:
+        return torch.arange(n, device=group_ids.device, dtype=torch.long)
+    uniq, inv = torch.unique(group_ids, return_inverse=True)
+    g_perm = torch.randperm(int(uniq.shape[0]), device=group_ids.device)
+    r_perm = torch.randperm(n, device=group_ids.device)
+    shuffled_keys = g_perm[inv[r_perm]]
+    order = torch.argsort(shuffled_keys, stable=True)
+    return r_perm[order]
+
+
 def cmd_train(args: argparse.Namespace) -> int:
     import torch
     import torch.nn.functional as F
@@ -942,12 +1217,57 @@ def cmd_train(args: argparse.Namespace) -> int:
                 adv[m_d] = (raw_adv[m_d] - raw_adv.mean()) / (raw_adv.std() + 1e-6)
     adv = adv.clamp(-4.0, 4.0)
 
+    # Counterfactual outcome scores & group IDs for optional `--cf-rank-coef > 0`
+    cf_score_key = next((k for k in ("cf_score", "outcome_score", "branch_score") if k in data), None)
+    cf_scores = (
+        torch.from_numpy(data[cf_score_key].astype(np.float32, copy=False)).to(dev)
+        if cf_score_key is not None
+        else ret
+    )
+    cf_gid_key = next((k for k in ("cf_group_id", "save_group_id", "group_id") if k in data), None)
+    if cf_gid_key is not None:
+        cf_group_id = torch.from_numpy(data[cf_gid_key].astype(np.int64, copy=False)).to(dev)
+    else:
+        turn_key = "save_turn" if "save_turn" in data else ("turn" if "turn" in data else None)
+        turn_t = (
+            torch.from_numpy(data[turn_key].astype(np.int64, copy=False)).to(dev)
+            if turn_key is not None
+            else torch.zeros((N,), dtype=torch.int64, device=dev)
+        )
+        cf_group_id = ((diff_id * 10_000_000_000 + seed_t) * 2048 + turn_t) * 32 + sid.to(torch.int64)
+
     preserve = (
         RealBNWPreservationBank(args.preserve_bank, ref_model=ref_model, device=dev, use_bf16=use_bf16)
         if (args.preserve_bank and args.preserve_coef > 0.0)
         else None
     )
     space_tr = SpaceDemoTensorBank(Path(args.space_bank), dev, use_bf16=use_bf16) if (args.space_bank and args.space_coef > 0.0) else None
+
+    eff_target_kl = (
+        (0.02 if args.adaptive_kl else 0.03)
+        if args.target_kl is None
+        else float(args.target_kl)
+    )
+    preserve_kl_ctrl: Optional[AdaptiveKLController] = (
+        AdaptiveKLController(
+            args.preserve_coef,
+            target_kl=eff_target_kl,
+            kl_min=args.kl_min,
+            kl_max=args.kl_max,
+        )
+        if (args.adaptive_kl and preserve is not None)
+        else None
+    )
+    ema_kl_ctrl: Optional[AdaptiveKLController] = (
+        AdaptiveKLController(
+            args.ema_kl_coef,
+            target_kl=eff_target_kl,
+            kl_min=args.kl_min,
+            kl_max=args.kl_max,
+        )
+        if (args.adaptive_kl and old_logits_ref is not None and args.ema_kl_coef > 0.0)
+        else None
+    )
 
     trainable = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=1e-4, eps=1e-5, fused=(dev.type == "cuda"))
@@ -956,8 +1276,10 @@ def cmd_train(args: argparse.Namespace) -> int:
     model.train()
     stats_last: Dict[str, float] = {}
     for ep in range(1, args.epochs + 1):
-        perm = torch.randperm(N, device=dev)
-        acc = {"pg": 0.0, "vf": 0.0, "kl": 0.0, "pres": 0.0, "sp": 0.0, "n": 0}
+        perm = _grouped_randperm(cf_group_id) if args.cf_rank_coef > 0.0 else torch.randperm(N, device=dev)
+        acc = {"pg": 0.0, "vf": 0.0, "cf": 0.0, "kl": 0.0, "ema_kl": 0.0, "pres": 0.0, "sp": 0.0, "n": 0}
+        cur_preserve_coef = preserve_kl_ctrl.beta if preserve_kl_ctrl is not None else float(args.preserve_coef)
+        cur_ema_kl_coef = ema_kl_ctrl.beta if ema_kl_ctrl is not None else float(args.ema_kl_coef)
         for s in range(0, N, args.minibatch_size):
             idx = perm[s : s + args.minibatch_size]
             opt.zero_grad(set_to_none=True)
@@ -983,6 +1305,8 @@ def cmd_train(args: argparse.Namespace) -> int:
                     world_summary=getattr(model, "_last_pma_summary", None),
                 )
 
+            cf_v = 0.0
+            ema_kl_v = 0.0
             with torch.amp.autocast(device_type=dev.type, enabled=False):
                 lg_f = lg.float()
                 lp_all = F.log_softmax(lg_f.masked_fill(~cm[idx], -1e9), dim=-1)
@@ -1014,21 +1338,34 @@ def cmd_train(args: argparse.Namespace) -> int:
                     model.training_heads.win_supports,
                     model.training_heads.win_sigma,
                 )
-                loss = pg_loss + 0.5 * v_loss - float(args.ent_coef) * ent
+                loss = pg_loss + float(args.vf_coef) * v_loss - float(args.ent_coef) * ent
+                if args.cf_rank_coef > 0.0:
+                    cf_valid = (cm[idx].sum(dim=-1) >= 2) & cm[idx].gather(1, act[idx].unsqueeze(1)).squeeze(1)
+                    cf_loss = compute_cf_ranking_loss(
+                        new_lp,
+                        cf_scores[idx],
+                        cf_group_id[idx],
+                        valid_mask=cf_valid,
+                        temp=float(args.cf_rank_temp),
+                        margin=float(args.cf_rank_margin),
+                    )
+                    loss = loss + float(args.cf_rank_coef) * cf_loss
+                    cf_v = float(cf_loss.item())
                 # Moving R-NaD KL magnet to init_model on the current real-BNW batch (zero stale v20 anchor, zero unchecked drift!)
-                if old_logits_ref is not None and args.ema_kl_coef > 0.0:
+                if old_logits_ref is not None and cur_ema_kl_coef > 0.0:
                     ref_lg = old_logits_ref[idx].float().masked_fill(~cm[idx], -1e9)
                     ref_p = F.softmax(ref_lg, dim=-1)
                     ref_lp = F.log_softmax(ref_lg, dim=-1)
                     ema_kl = torch.where(cm[idx], ref_p * (ref_lp - lp_all), torch.zeros_like(ref_p)).sum(dim=-1).clamp(min=0.0).mean()
-                    loss = loss + float(args.ema_kl_coef) * ema_kl
+                    loss = loss + cur_ema_kl_coef * ema_kl
+                    ema_kl_v = float(ema_kl.item())
 
             pres_v = 0.0
             if preserve is not None:
                 p_kl = preserve.sample_kl_loss(
                     model, args.preserve_batch, use_bf16=use_bf16, freeze_backbone=args.freeze_backbone
                 )
-                loss = loss + float(args.preserve_coef) * p_kl
+                loss = loss + cur_preserve_coef * p_kl
                 pres_v = float(p_kl.item())
 
             sp_v = 0.0
@@ -1055,23 +1392,36 @@ def cmd_train(args: argparse.Namespace) -> int:
 
             acc["pg"] += float(pg_loss.item())
             acc["vf"] += float(v_loss.item())
+            acc["cf"] += cf_v
             acc["kl"] += float(approx_kl.item())
+            acc["ema_kl"] += ema_kl_v
             acc["pres"] += pres_v
             acc["sp"] += sp_v
             acc["n"] += 1
 
         d = max(1, acc["n"])
+        mean_approx_kl = acc["kl"] / d
+        mean_ema_kl = acc["ema_kl"] / d
         stats_last = {
             "epoch": ep,
             "pg_loss": round(acc["pg"] / d, 5),
             "v_loss": round(acc["vf"] / d, 5),
-            "approx_kl": round(acc["kl"] / d, 5),
+            "approx_kl": round(mean_approx_kl, 5),
             "preserve_kl": round(acc["pres"] / d, 6),
             "space_ce": round(acc["sp"] / d, 5),
         }
+        if args.cf_rank_coef > 0.0:
+            stats_last["cf_rank_loss"] = round(acc["cf"] / d, 5)
+        if args.adaptive_kl:
+            measured_kl = mean_ema_kl if (ema_kl_ctrl is not None) else mean_approx_kl
+            if preserve_kl_ctrl is not None:
+                stats_last["preserve_beta"] = round(preserve_kl_ctrl.update(measured_kl), 5)
+            if ema_kl_ctrl is not None:
+                stats_last["ema_kl_beta"] = round(ema_kl_ctrl.update(measured_kl), 5)
         print(f"[bnw-rl-train] ep {ep}/{args.epochs} {stats_last}", flush=True)
-        if args.target_kl > 0 and stats_last["approx_kl"] > args.target_kl:
-            print(f"[bnw-rl-train] Early stop at ep {ep}: approx_kl {stats_last['approx_kl']:.5f} > {args.target_kl}", flush=True)
+        stop_kl = (4.0 * eff_target_kl) if args.adaptive_kl else eff_target_kl
+        if eff_target_kl > 0 and stats_last["approx_kl"] > stop_kl:
+            print(f"[bnw-rl-train] Early stop at ep {ep}: approx_kl {stats_last['approx_kl']:.5f} > {stop_kl}", flush=True)
             break
 
     out_p = Path(args.out_cvfc)
@@ -1133,9 +1483,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     t.add_argument("--lr", type=float, default=2e-5)
     t.add_argument("--clip-eps", type=float, default=0.15)
     t.add_argument("--ent-coef", type=float, default=0.005)
+    t.add_argument("--vf-coef", type=float, default=0.5, help="Value head loss weight lambda_2")
+    t.add_argument("--cf-rank-coef", type=float, default=0.0, help="Counterfactual ranking distillation weight lambda_1 (0.0 disables)")
+    t.add_argument("--cf-rank-temp", type=float, default=0.25, help="Temperature tau for counterfactual pairwise weights sigmoid((s_i - s_j)/tau)")
+    t.add_argument("--cf-rank-margin", type=float, default=0.0, help="Minimum score margin s_i > s_j + margin for counterfactual ranking pairs")
     t.add_argument("--ema-kl-coef", type=float, default=0.0, help="Moving R-NaD KL magnet to init_model on the current real-BNW batch (prevents drift without stale v20 anchor)")
     t.add_argument("--use-behavior-logp", action="store_true", help="Apply V-Trace IS weight exp(old_lp - behavior_logp) to protect against high-temp/macro-eps off-policy noise")
-    t.add_argument("--target-kl", type=float, default=0.03)
+    t.add_argument("--adaptive-kl", action="store_true", help="Enable AdaptiveKLController to adjust preserve/ema KL beta after each epoch")
+    t.add_argument("--target-kl", type=float, default=None, help="Target KL (default 0.02 with --adaptive-kl, 0.03 otherwise)")
+    t.add_argument("--kl-min", type=float, default=0.02, help="Lower floor on KL beta when --adaptive-kl is enabled")
+    t.add_argument("--kl-max", type=float, default=1.0, help="Upper ceiling on KL beta when --adaptive-kl is enabled")
     t.add_argument("--freeze-backbone", action="store_true")
     t.add_argument("--out-cvfc", required=True)
     t.add_argument("--metrics-json", default="")

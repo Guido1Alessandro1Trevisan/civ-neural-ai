@@ -12,6 +12,13 @@ Provides:
   - `summarize_suite_rows`: cleanly separates T200/T360 VTS%, Score%, and
     Completed-Game True Victory% with clustered 95% CIs and optional horizon
     stratification.
+  - `elo_from_winrate`: logistic Elo delta from win-score in `(0, 1)`.
+  - `paired_wld_summary`: draw-aware paired Win/Loss/Draw summary with
+    win-score `(W + 0.5*D)/N`, decisive win-rate `W/(W+L)`, exact two-sided
+    McNemar p-value, paired bootstrap 95% CI on score delta, and Elo 95% CI.
+  - `holm_bonferroni_adjust`: exact step-down Holm-Bonferroni adjusted p-values.
+  - `benjamini_hochberg_adjust`: exact step-up BH-FDR q-values.
+  - `multiple_testing_verdict`: raw vs Bonferroni/Holm-adjusted gate verdict.
 """
 from __future__ import annotations
 
@@ -26,6 +33,11 @@ __all__ = [
     "paired_delta_bootstrap_ci",
     "format_metric_ci",
     "summarize_suite_rows",
+    "elo_from_winrate",
+    "paired_wld_summary",
+    "holm_bonferroni_adjust",
+    "benjamini_hochberg_adjust",
+    "multiple_testing_verdict",
 ]
 
 # Civ 5 Vox Populi victory IDs matching `eval_chains.VICTORY_ID_MAP`.
@@ -737,3 +749,278 @@ def summarize_suite_rows(
     summary["horizon"] = horizon_name
     summary["by_horizon"] = by_horizon
     return summary
+
+
+# ---------------------------------------------------------------------------
+# Draw-Aware Paired W/L/D Summary & Multiple-Comparison Control
+# ---------------------------------------------------------------------------
+def elo_from_winrate(p: float, eps: float = 1e-6) -> float:
+    """Logistic Elo delta corresponding to win-score `p` in `(0, 1)`."""
+    pf = float(p)
+    if not math.isfinite(pf):
+        return float("nan")
+    eps_f = float(eps)
+    if not (0.0 < eps_f < 0.5):
+        raise ValueError(f"eps must be in (0, 0.5), got {eps}")
+    p_c = max(eps_f, min(1.0 - eps_f, pf))
+    return 400.0 * math.log10(p_c / (1.0 - p_c))
+
+
+def paired_wld_summary(
+    wins: int,
+    losses: int,
+    draws: int,
+    n_boot: int = 4000,
+    seed: int = 42,
+    *,
+    alpha: float = 0.05,
+) -> Dict[str, Any]:
+    """Compute a draw-aware paired Win/Loss/Draw summary with bootstrap & Elo CIs.
+
+    Parameters
+    ----------
+    wins, losses, draws:
+        Non-negative integer counts of paired match outcomes (`W`, `L`, `D`).
+    n_boot:
+        Number of paired multinomial bootstrap replicates (default 4000).
+    seed:
+        RNG seed for `numpy.random.default_rng` (default 42).
+    alpha:
+        Two-sided significance level (default 0.05 -> 95% CI).
+
+    Returns
+    -------
+    dict
+        Keys:
+          - `wins`, `losses`, `draws`, `n_total`, `n_decisive`
+          - `win_score`: `(W + 0.5 * D) / N`
+          - `win_score_ci_lo`, `win_score_ci_hi`
+          - `decisive_win_rate`: `W / (W + L)` (NaN when `W + L == 0`)
+          - `score_delta`: `win_score - 0.5` (`= 0.5 * (W - L) / N`)
+          - `score_delta_ci_lo`, `score_delta_ci_hi`
+          - `net_delta`: `(W - L) / N` (`= 2 * score_delta`, paired `B - A`)
+          - `net_delta_ci_lo`, `net_delta_ci_hi`
+          - `mcnemar_p`: exact two-sided McNemar p-value on decisive pairs `(W, L)`
+          - `elo_delta`, `elo_ci_lo`, `elo_ci_hi`
+          - `significant`: `True` iff bootstrap CI on `score_delta` excludes `0.0`
+          - `alpha`
+    """
+    _validate_bootstrap_params(n_boot, alpha)
+    w = int(wins)
+    l = int(losses)
+    d = int(draws)
+    if w < 0 or l < 0 or d < 0:
+        raise ValueError(f"W/L/D counts must be non-negative, got W={w}, L={l}, D={d}")
+
+    n_total = w + l + d
+    n_decisive = w + l
+    mcnemar_p = exact_mcnemar_pvalue(w, l)
+
+    if n_total == 0:
+        nan = float("nan")
+        return {
+            "wins": 0,
+            "losses": 0,
+            "draws": 0,
+            "n_total": 0,
+            "n_decisive": 0,
+            "win_score": nan,
+            "win_score_ci_lo": nan,
+            "win_score_ci_hi": nan,
+            "decisive_win_rate": nan,
+            "score_delta": nan,
+            "score_delta_ci_lo": nan,
+            "score_delta_ci_hi": nan,
+            "net_delta": nan,
+            "net_delta_ci_lo": nan,
+            "net_delta_ci_hi": nan,
+            "mcnemar_p": 1.0,
+            "elo_delta": nan,
+            "elo_ci_lo": nan,
+            "elo_ci_hi": nan,
+            "significant": False,
+            "alpha": float(alpha),
+        }
+
+    win_score = float((w + 0.5 * d) / n_total)
+    decisive_win_rate = float(w / n_decisive) if n_decisive > 0 else float("nan")
+    score_delta = win_score - 0.5
+    net_delta = float((w - l) / n_total)
+
+    if n_total == 1:
+        ws_lo = ws_hi = win_score
+    else:
+        rng = np.random.default_rng(int(seed))
+        probs = np.array([w / n_total, l / n_total, d / n_total], dtype=np.float64)
+        # Multinomial resampling of (W, L, D) is exact for i.i.d. pair resampling with replacement.
+        draws_m = rng.multinomial(n_total, probs, size=int(n_boot))
+        boot_scores = (draws_m[:, 0] + 0.5 * draws_m[:, 2]) / float(n_total)
+        q_lo = float(alpha) / 2.0
+        q_hi = 1.0 - q_lo
+        ws_lo = float(np.quantile(boot_scores, q_lo))
+        ws_hi = float(np.quantile(boot_scores, q_hi))
+
+    sd_lo = ws_lo - 0.5
+    sd_hi = ws_hi - 0.5
+    nd_lo = 2.0 * sd_lo
+    nd_hi = 2.0 * sd_hi
+
+    elo_delta = elo_from_winrate(win_score)
+    elo_ci_lo = elo_from_winrate(ws_lo)
+    elo_ci_hi = elo_from_winrate(ws_hi)
+
+    significant = bool(math.isfinite(sd_lo) and math.isfinite(sd_hi) and (sd_lo > 0.0 or sd_hi < 0.0))
+    return {
+        "wins": w,
+        "losses": l,
+        "draws": d,
+        "n_total": n_total,
+        "n_decisive": n_decisive,
+        "win_score": win_score,
+        "win_score_ci_lo": ws_lo,
+        "win_score_ci_hi": ws_hi,
+        "decisive_win_rate": decisive_win_rate,
+        "score_delta": score_delta,
+        "score_delta_ci_lo": sd_lo,
+        "score_delta_ci_hi": sd_hi,
+        "net_delta": net_delta,
+        "net_delta_ci_lo": nd_lo,
+        "net_delta_ci_hi": nd_hi,
+        "mcnemar_p": mcnemar_p,
+        "elo_delta": elo_delta,
+        "elo_ci_lo": elo_ci_lo,
+        "elo_ci_hi": elo_ci_hi,
+        "significant": significant,
+        "alpha": float(alpha),
+    }
+
+
+def _validate_p_values(p_values: Sequence[float]) -> List[float]:
+    ps: List[float] = []
+    for i, val in enumerate(p_values):
+        pf = float(val)
+        if not math.isfinite(pf) or pf < 0.0 or pf > 1.0:
+            raise ValueError(f"p_values[{i}] must be finite and in [0, 1], got {val}")
+        ps.append(pf)
+    return ps
+
+
+def holm_bonferroni_adjust(p_values: Sequence[float]) -> List[float]:
+    """Exact step-down Holm-Bonferroni adjusted p-values (FWER control).
+
+    Matches R's `p.adjust(p, method="holm")`:
+      1. Sort raw p-values ascending: `p_(0) <= p_(1) <= ... <= p_(m-1)`.
+      2. Compute `adj_(r) = min(1.0, max_{j <= r} (m - j) * p_(j))`.
+      3. Return adjusted p-values in the original input order.
+    """
+    ps = _validate_p_values(p_values)
+    m = len(ps)
+    if m == 0:
+        return []
+    order = sorted(range(m), key=lambda idx: ps[idx])
+    out = [0.0] * m
+    running_max = 0.0
+    for rank, idx in enumerate(order):
+        scaled = (m - rank) * ps[idx]
+        if scaled > running_max:
+            running_max = scaled
+        out[idx] = min(1.0, running_max)
+    return out
+
+
+def benjamini_hochberg_adjust(p_values: Sequence[float]) -> List[float]:
+    """Exact step-up Benjamini-Hochberg adjusted q-values (FDR control).
+
+    Matches R's `p.adjust(p, method="BH")`:
+      1. Sort raw p-values ascending: `p_(1) <= p_(2) <= ... <= p_(m)`.
+      2. Compute `q_(k) = min(1.0, min_{j >= k} (m / j) * p_(j))`.
+      3. Return q-values in the original input order.
+    """
+    ps = _validate_p_values(p_values)
+    m = len(ps)
+    if m == 0:
+        return []
+    order = sorted(range(m), key=lambda idx: ps[idx])
+    out = [0.0] * m
+    running_min = 1.0
+    for rank in range(m - 1, -1, -1):
+        idx = order[rank]
+        scaled = (m / float(rank + 1)) * ps[idx]
+        if scaled < running_min:
+            running_min = scaled
+        out[idx] = min(1.0, running_min)
+    return out
+
+
+def multiple_testing_verdict(
+    raw_p: float,
+    n_screened: int,
+    alpha: float = 0.05,
+    *,
+    rank: int = 1,
+) -> Dict[str, Any]:
+    """Evaluate raw vs Bonferroni/Holm-adjusted significance across `n_screened` candidates.
+
+    Prevents promoting an exploratory discovery candidate whose unadjusted p-value
+    (e.g. `p = 0.065` or `p = 0.02` out of `M = 20` screened arms) does not
+    survive family-wise error rate control.
+    """
+    p_val = float(raw_p)
+    if not math.isfinite(p_val) or p_val < 0.0 or p_val > 1.0:
+        raise ValueError(f"raw_p must be finite and in [0, 1], got {raw_p}")
+    m = int(n_screened)
+    if m < 1:
+        raise ValueError(f"n_screened must be >= 1, got {n_screened}")
+    a = float(alpha)
+    if not (0.0 < a < 1.0):
+        raise ValueError(f"alpha must be in (0, 1), got {alpha}")
+    r = int(rank)
+    if r < 1 or r > m:
+        raise ValueError(f"rank must be in [1, {m}], got {rank}")
+
+    holm_mult = m - r + 1
+    bonferroni_p = min(1.0, p_val * m)
+    holm_p = min(1.0, p_val * holm_mult)
+    bonferroni_alpha = a / float(m)
+    holm_alpha = a / float(holm_mult)
+
+    raw_sig = bool(p_val < a)
+    bonf_sig = bool(bonferroni_p < a)
+    holm_sig = bool(holm_p < a)
+    confirmed = holm_sig
+
+    if confirmed:
+        verdict = "CONFIRMED"
+        reason = (
+            f"Confirmed after screening {m} candidate(s): "
+            f"raw_p={p_val:.4g}, holm_p={holm_p:.4g} < alpha={a:.4g}"
+        )
+    elif raw_sig:
+        verdict = "RAW_ONLY_UNCONFIRMED"
+        reason = (
+            f"Raw p={p_val:.4g} < {a:.4g} does NOT survive multiple-testing control "
+            f"across {m} screened candidate(s) (bonferroni_p={bonferroni_p:.4g}, holm_p={holm_p:.4g})"
+        )
+    else:
+        verdict = "NOT_SIGNIFICANT"
+        reason = (
+            f"Not significant even before adjustment (raw_p={p_val:.4g} >= {a:.4g}; "
+            f"across {m} screened candidate(s): bonferroni_p={bonferroni_p:.4g}, holm_p={holm_p:.4g})"
+        )
+
+    return {
+        "raw_p": p_val,
+        "n_screened": m,
+        "rank": r,
+        "alpha": a,
+        "bonferroni_p": bonferroni_p,
+        "holm_p": holm_p,
+        "bonferroni_alpha": bonferroni_alpha,
+        "holm_alpha": holm_alpha,
+        "raw_significant": raw_sig,
+        "bonferroni_significant": bonf_sig,
+        "holm_significant": holm_sig,
+        "confirmed": confirmed,
+        "verdict": verdict,
+        "reason": reason,
+    }

@@ -1,0 +1,135 @@
+{
+  "name": "specialist_and_luxury_armD_v21",
+  "description": "Runtime-configurable paired counterfactual probes on frozen leak-free Arm D (v21, cp_leak=0): Korea +2 Science specialist assignment vs alternative tile, plus King/Deity spare-luxury sale funnel and exploration temperature check. Zero C++ recompile required.",
+  "champion": "runs/cf_discovery_prep/cf_trade_plus_sci_safe_c6.cvfc",
+  "binary": "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v21-avx2",
+  "save_bank": "runs/phaseC11_informative_saves/save_bank/save_bank_manifest.json",
+  "difficulties": [
+    "king",
+    "deity"
+  ],
+  "maps": [
+    "Pangaea.lua",
+    "Continents.lua",
+    "Archipelago.lua"
+  ],
+  "seeds": {
+    "start": 897001,
+    "count": 18
+  },
+  "turns": 360,
+  "interventions": [
+    {
+      "name": "baseline",
+      "description": "Frozen Arm D greedy baseline with strict FoW & zero-leak audit",
+      "is_baseline": true,
+      "forced_probe": false,
+      "temperature": 0.0,
+      "opp_weights": null,
+      "subsystem_mask": null,
+      "env": {
+        "CIV5_FC_STRICT_AUDIT": "1",
+        "CIV5_FC_FEAT_SCHEMA": "2"
+      }
+    },
+    {
+      "name": "specialist_staff_sci",
+      "description": "Probe 1 Branch A: force scientist specialist assignment at fork turn, then return full control to Arm D",
+      "is_baseline": false,
+      "forced_probe": true,
+      "temperature": 0.0,
+      "opp_weights": null,
+      "subsystem_mask": null,
+      "env": {
+        "CIV5_FC_STRICT_AUDIT": "1",
+        "CIV5_FC_FEAT_SCHEMA": "2",
+        "CIV5_FC_PROBE1_FORCE_MODE": "staff_sci"
+      }
+    },
+    {
+      "name": "specialist_alt_tile",
+      "description": "Probe 1 Branch B: force alternative tile assignment at fork turn, then return full control to Arm D",
+      "is_baseline": false,
+      "forced_probe": true,
+      "temperature": 0.0,
+      "opp_weights": null,
+      "subsystem_mask": null,
+      "env": {
+        "CIV5_FC_STRICT_AUDIT": "1",
+        "CIV5_FC_FEAT_SCHEMA": "2",
+        "CIV5_FC_PROBE1_FORCE_MODE": "alt_tile"
+      }
+    },
+    {
+      "name": "luxury_force_sell",
+      "description": "Probe 2 Branch B: propose one legal spare-luxury sale at fork turn and let rival respond normally",
+      "is_baseline": false,
+      "forced_probe": true,
+      "temperature": 0.0,
+      "opp_weights": null,
+      "subsystem_mask": null,
+      "env": {
+        "CIV5_FC_STRICT_AUDIT": "1",
+        "CIV5_FC_FEAT_SCHEMA": "2",
+        "CIV5_FC_PROBE2_FORCE_MODE": "force_sell"
+      }
+    },
+    {
+      "name": "temp_explore_025",
+      "description": "Stochastic policy sampling (temp=0.25) with zero forced actions to measure natural policy variance",
+      "is_baseline": false,
+      "forced_probe": false,
+      "temperature": 0.25,
+      "opp_weights": null,
+      "subsystem_mask": null,
+      "env": {
+        "CIV5_FC_STRICT_AUDIT": "1",
+        "CIV5_FC_FEAT_SCHEMA": "2"
+      }
+    }
+  ],
+  "branching": {
+    "initial": 2,
+    "maximum": 16,
+    "adaptive": true,
+    "early_rejection": true,
+    "expansion_factor": 2,
+    "consequential_delta_threshold": 0.12,
+    "early_reject_delta_threshold": 0.02,
+    "early_reject_min_branches": 2,
+    "temps": [
+      0.0,
+      0.16,
+      0.22,
+      0.28,
+      0.34,
+      0.40
+    ]
+  },
+  "horizons": [
+    10,
+    30,
+    60,
+    "terminal"
+  ],
+  "paired_seeds": true,
+  "metrics": [
+    "official_win",
+    "non_time_win",
+    "emp_sci",
+    "city_sci",
+    "pop",
+    "bankrupt_turns",
+    "gold_received",
+    "cities",
+    "cp_leak",
+    "forced_probe_actions"
+  ],
+  "integrity": {
+    "binary_hash": "auto",
+    "save_fork_parity": true,
+    "fog_of_war_check": true,
+    "separate_forced_probe_from_cp_leak": true,
+    "strict_zero_cp_leak": true
+  }
+}
