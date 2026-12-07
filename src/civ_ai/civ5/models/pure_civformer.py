@@ -319,14 +319,15 @@ def compute_hex_rel_indices(rel_qr: torch.Tensor) -> Tuple[torch.Tensor, torch.T
 # Compact world_side -> Pairwise world_rel LUT (Zero 32 KB/env Buffer!)
 # ============================================================================
 
-# Exact CivRL relation rules matching civrl_gpu_state.h & bnw_rules.py:
+# Exact CivRL relation rules matching CivFullControlNet.h:485-505 & civrl_gpu_state.h:
 #   side encoding: 0=own, 1=war_enemy, 2=peace_civ, 3=neutral/masked
-#   (0,0)->0 (OWN_OWN), (0,1)/(1,0)->1 (OWN_WAR), (3,*)/(*,3)->3 (NEUTRAL), else->2 (PEACE)
+#   (0,0)->0 (OWN_OWN), (0,1)/(1,0)->1 (OWN_WAR), (1,1)/(2,2)/(0,2)/(2,0)->2 (PEACE/SAME_SIDE),
+#   (1,2)/(2,1)/(3,*)/(*,3)->3 (NEUTRAL)
 _WORLD_SIDE_REL_LUT: torch.Tensor = torch.tensor(
     [
         [0, 1, 2, 3],
-        [1, 2, 2, 3],
-        [2, 2, 2, 3],
+        [1, 2, 3, 3],
+        [2, 3, 2, 3],
         [3, 3, 3, 3],
     ],
     dtype=torch.long,

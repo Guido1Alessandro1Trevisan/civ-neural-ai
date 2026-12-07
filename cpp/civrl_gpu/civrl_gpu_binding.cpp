@@ -1203,13 +1203,14 @@ void test_strategic_apollo_and_science_victory() {
     CHECK_TRUE(civrl::bnw_can_produce_item(v, 0, 0, 21), "Apollo unlocked with Rocketry");
     CHECK_TRUE(!civrl::bnw_can_produce_item(v, 0, 0, 22), "SS Parts blocked before Apollo done");
 
-    // Complete Apollo Program (cost 750)
+    // Complete Apollo Program (cost 750) -> empties queue (-1) so agent picks next item
     v.c_build_id[0] = 21;
     v.c_build_prog[0] = 749;
     civrl::bnw_step_city_economy_env(v, 0, 0);
     CHECK_EQ(v.p_apollo_done[0], 1, "Apollo Program completed (p_apollo_done == 1)");
     CHECK_EQ(civrl::bnw_max_unlocked_ss_parts(v, 0, 0), 3, "Only 3 SS Boosters unlocked with Rocketry alone");
-    CHECK_EQ(v.c_build_id[0], 22, "City automatically queued Spaceship Part after Apollo");
+    CHECK_EQ(v.c_build_id[0], -1, "Strategic queue empties (-1) after Apollo so agent picks next item");
+    CHECK_TRUE(civrl::bnw_can_produce_item(v, 0, 0, 22), "Spaceship Part now buildable after Apollo");
 
     // Build 3 Boosters -> capped at 3 until Satellites(71), Particle Physics(76), Nanotechnology(78)
     for (int i = 0; i < 3; ++i) {
@@ -1236,6 +1237,8 @@ void test_strategic_apollo_and_science_victory() {
     CHECK_EQ(v.done[0], 1, "6/6 SS parts + Apollo triggers game termination");
     CHECK_EQ(v.winner[0], 0, "Player 0 declared Science Victory winner");
     CHECK_EQ(v.victory_type[0], civrl::VICTORY_SCIENCE, "victory_type == VICTORY_SCIENCE (2)");
+    CHECK_TRUE(v.p_terminal_reward[0] == 1.0f && v.p_terminal_reward[1] == -1.0f,
+               "Science Victory writes +1.0/-1.0 into p_terminal_reward");
 }
 
 void test_strategic_domination_victory_and_roles() {
@@ -1360,18 +1363,20 @@ void test_strategic_multi_subsystem_candidates_and_nullptr_compat() {
     civrl::bnw_extract_observations_env(v, obs, 0);
     CHECK_EQ(obs.sub_id[0], civrl::SUB_TECH_CHOICE, "Obs emits sub_id == SUB_TECH_CHOICE (0)");
     // Starting with Agriculture(0), exactly 4 techs are prereq-legal: Pottery(1), AnimalHusb(2), Archery(3), Mining(4)
+    // NO fake VERB_SKIP (63) in SUB_TECH_CHOICE!
     int32_t legal_tech_cands = 0;
     int32_t pottery_slot = -1;
-    for (int k = 0; k < 15; ++k) {
+    for (int k = 0; k < 16; ++k) {
         if (obs.cand_mask[k]) {
             legal_tech_cands++;
             CHECK_EQ(obs.cand_verb[k], civrl::VERB_RESEARCH_TECH, "Tech candidate uses VERB_RESEARCH_TECH (0)");
+            CHECK_EQ(obs.cand_ptr[k], -1, "Tech candidate cand_ptr == -1");
             CHECK_EQ(obs.cand_kind[k], civrl::ACT_SET_TECH, "Tech candidate uses ACT_SET_TECH");
             if (obs.cand_target_tile[k] == 1) pottery_slot = k;
             for (int f = 0; f < 16; ++f) CHECK_TRUE(std::isfinite(obs.cand_feat[k * 16 + f]), "Tech cand_feat finite");
         }
     }
-    CHECK_EQ(legal_tech_cands, 4, "Exactly 4 Ancient-era techs prereq-legal from Agriculture");
+    CHECK_EQ(legal_tech_cands, 4, "Exactly 4 Ancient-era techs prereq-legal from Agriculture (no fake SKIP)");
     CHECK_TRUE(pottery_slot >= 0, "Pottery emitted in SUB_TECH_CHOICE candidates");
 
     // Step chosen tech candidate (Pottery)
@@ -1380,7 +1385,7 @@ void test_strategic_multi_subsystem_candidates_and_nullptr_compat() {
         static_cast<int32_t>(obs.cand_target_tile[pottery_slot]), -1, -1);
     CHECK_EQ(v.p_cur_tech[0], 1, "ACT_SET_TECH set p_cur_tech to Pottery (1)");
 
-    // 2. Scheduler next selects SUB_CITY_PRODUCTION for P0's city 0 (c_prod_chosen == 0)
+    // 2. Scheduler next selects SUB_CITY_PRODUCTION for P0's city 0 (c_build_id == -1)
     CHECK_TRUE(civrl::bnw_select_next_strategic_decision_env(v, 0), "City production decision pending");
     CHECK_EQ(v.active_sub_id[0], civrl::SUB_CITY_PRODUCTION, "Scheduler picks SUB_CITY_PRODUCTION next");
     CHECK_EQ(v.active_city[0], 0, "Active city == 0");
@@ -1388,10 +1393,12 @@ void test_strategic_multi_subsystem_candidates_and_nullptr_compat() {
     CHECK_EQ(obs.sub_id[0], civrl::SUB_CITY_PRODUCTION, "Obs emits sub_id == SUB_CITY_PRODUCTION (1)");
     int32_t monument_slot = -1;
     int32_t legal_prod_cands = 0;
-    for (int k = 0; k < 15; ++k) {
+    for (int k = 0; k < 16; ++k) {
         if (obs.cand_mask[k]) {
             legal_prod_cands++;
             CHECK_EQ(obs.cand_kind[k], civrl::ACT_SET_PRODUCTION, "Prod candidate uses ACT_SET_PRODUCTION");
+            CHECK_TRUE(obs.cand_verb[k] != civrl::VERB_SKIP, "No fake VERB_SKIP in SUB_CITY_PRODUCTION");
+            CHECK_EQ(obs.cand_ptr[k], -1, "Prod candidate cand_ptr == -1");
             // Library (bid=8) MUST NOT be emitted before Writing(7)!
             CHECK_TRUE(obs.cand_target_tile[k] != 8, "Tech-locked Library not emitted in SUB_CITY_PRODUCTION");
             if (obs.cand_target_tile[k] == 6) monument_slot = k; // Monument (bid=6)
@@ -1501,6 +1508,9 @@ void civrl_cuda_pathfind_batch(
     civrl::CivRLBatchView v, const int32_t* unit_idx, const int32_t* target_tile,
     int32_t max_turns, int32_t* out_next_tile, int32_t* out_total_mp_cost,
     int32_t* out_reachable_turns, void* cuda_stream);
+void civrl_cuda_check_victory(civrl::CivRLBatchView v, void* cuda_stream);
+void civrl_cuda_check_time_victory(civrl::CivRLBatchView v, int32_t max_turns, void* cuda_stream);
+void civrl_cuda_compute_potentials(civrl::CivRLBatchView v, float* out_phi, void* cuda_stream);
 }
 #endif
 
@@ -1674,6 +1684,17 @@ civrl::CivRLBatchView parse_batch_view(const py::dict& s, bool& is_cuda) {
     v.active_city = a_city.has_value() ? a_city->data_ptr<int32_t>() : nullptr;
     auto c_pc = get_opt(s, "c_prod_chosen");
     v.c_prod_chosen = c_pc.has_value() ? get_mask_ptr(*c_pc, "c_prod_chosen") : nullptr;
+    // Per-Player Potential-Based & Terminal Reward Buffers + Strict-FoW Met Mask (ALL optional!)
+    auto p_lp = get_opt(s, "p_last_phi");
+    v.p_last_phi = p_lp.has_value() ? p_lp->data_ptr<float>() : nullptr;
+    auto p_sr = get_opt(s, "p_step_reward");
+    v.p_step_reward = p_sr.has_value() ? p_sr->data_ptr<float>() : nullptr;
+    auto p_tr = get_opt(s, "p_terminal_reward");
+    v.p_terminal_reward = p_tr.has_value() ? p_tr->data_ptr<float>() : nullptr;
+    auto p_mm = get_opt(s, "p_met_mask");
+    v.p_met_mask = p_mm.has_value() ? get_mask_ptr(*p_mm, "p_met_mask") : nullptr;
+    v.potential_reward_mode = s.contains("potential_reward_mode")
+        ? s["potential_reward_mode"].cast<int32_t>() : 0;
     return v;
 }
 
@@ -1861,8 +1882,12 @@ void py_step_unit_actions_from_cands(
         for (int32_t b = 0; b < v.B; ++b) {
             int32_t k = civrl::i_clamp(static_cast<int32_t>(ap[b]), 0, obs.max_cands - 1);
             int64_t off = static_cast<int64_t>(b) * obs.max_cands + k;
+            int32_t kind = static_cast<int32_t>(obs.cand_kind[off]);
+            int32_t actor = (kind == civrl::ACT_CITY_BOMBARD)
+                          ? static_cast<int32_t>(obs.cand_target_city[off])
+                          : v.active_unit[b];
             civrl::bnw_wavefront_step_combat_env(
-                v, b, v.active_unit[b], static_cast<int32_t>(obs.cand_kind[off]),
+                v, b, actor, kind,
                 static_cast<int32_t>(obs.cand_target_tile[off]),
                 static_cast<int32_t>(obs.cand_target_unit[off]),
                 static_cast<int32_t>(obs.cand_target_city[off]));
@@ -1993,8 +2018,11 @@ void py_step_strategic_decision(
             int64_t off = static_cast<int64_t>(b) * obs.max_cands + k;
             int32_t kind = static_cast<int32_t>(obs.cand_kind[off]);
             if (civrl::bnw_is_combat_action_kind(kind)) {
+                int32_t actor = (kind == civrl::ACT_CITY_BOMBARD)
+                              ? static_cast<int32_t>(obs.cand_target_city[off])
+                              : v.active_unit[b];
                 civrl::bnw_step_unit_action_env(
-                    v, b, v.active_unit[b], kind,
+                    v, b, actor, kind,
                     static_cast<int32_t>(obs.cand_target_tile[off]),
                     static_cast<int32_t>(obs.cand_target_unit[off]),
                     static_cast<int32_t>(obs.cand_target_city[off]));
@@ -2070,8 +2098,11 @@ void py_wavefront_full_step(
             int64_t off = static_cast<int64_t>(b) * obs.max_cands + k;
             int32_t kind = static_cast<int32_t>(obs.cand_kind[off]);
             if (civrl::bnw_is_combat_action_kind(kind)) {
+                int32_t actor = (kind == civrl::ACT_CITY_BOMBARD)
+                              ? static_cast<int32_t>(obs.cand_target_city[off])
+                              : v.active_unit[b];
                 civrl::bnw_step_unit_action_env(
-                    v, b, v.active_unit[b], kind,
+                    v, b, actor, kind,
                     static_cast<int32_t>(obs.cand_target_tile[off]),
                     static_cast<int32_t>(obs.cand_target_unit[off]),
                     static_cast<int32_t>(obs.cand_target_city[off]));
@@ -2111,6 +2142,84 @@ std::pair<int32_t, int32_t> py_bnw_combat_damage_scalar(
         atk_str100, def_str100, atk_hp, def_hp,
         rand_atk_extra100, rand_def_extra100, defender_is_city, combat_mode);
     return {cr.dmg_to_defender, cr.dmg_to_attacker};
+}
+
+void py_check_victory(const py::dict& state) {
+    bool is_cuda = false;
+    auto v = parse_batch_view(state, is_cuda);
+    if (is_cuda) {
+#ifdef CIVRL_HAS_CUDA
+        civrl_cuda_check_victory(v, current_cuda_stream_ptr(true));
+#else
+        TORCH_CHECK(false, "civrl_gpu_ext was compiled without CUDA support");
+#endif
+    } else {
+        for (int32_t b = 0; b < v.B; ++b) {
+            civrl::bnw_check_victory_env(v, b);
+        }
+    }
+}
+
+void py_check_time_victory(const py::dict& state, int32_t max_turns) {
+    bool is_cuda = false;
+    auto v = parse_batch_view(state, is_cuda);
+    if (is_cuda) {
+#ifdef CIVRL_HAS_CUDA
+        civrl_cuda_check_time_victory(v, max_turns, current_cuda_stream_ptr(true));
+#else
+        TORCH_CHECK(false, "civrl_gpu_ext was compiled without CUDA support");
+#endif
+    } else {
+        for (int32_t b = 0; b < v.B; ++b) {
+            civrl::bnw_check_time_victory_env(v, b, max_turns);
+        }
+    }
+}
+
+torch::Tensor py_compute_potentials(const py::dict& state) {
+    bool is_cuda = false;
+    auto v = parse_batch_view(state, is_cuda);
+    auto dev = get_req(state, "plot_terrain").device();
+    auto out_phi = torch::empty({v.B, v.num_players}, torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+    if (is_cuda) {
+#ifdef CIVRL_HAS_CUDA
+        civrl_cuda_compute_potentials(v, out_phi.data_ptr<float>(), current_cuda_stream_ptr(true));
+#else
+        TORCH_CHECK(false, "civrl_gpu_ext was compiled without CUDA support");
+#endif
+    } else {
+        auto* op = out_phi.data_ptr<float>();
+        for (int32_t b = 0; b < v.B; ++b) {
+            for (int32_t p = 0; p < v.num_players; ++p) {
+                op[v.player_off(b, p)] = civrl::bnw_compute_player_potential(v, b, p);
+            }
+        }
+    }
+    return out_phi;
+}
+
+torch::Tensor py_winner_tensor(const py::dict& state) {
+    return get_req(state, "winner");
+}
+
+torch::Tensor py_active_player_tensor(const py::dict& state) {
+    return get_req(state, "active_player");
+}
+
+torch::Tensor py_terminal_reward_tensor(const py::dict& state) {
+    auto opt = get_opt(state, "p_terminal_reward");
+    if (opt.has_value()) return *opt;
+    auto p_gold = get_req(state, "p_gold");
+    return torch::zeros({p_gold.size(0), p_gold.size(1)},
+                        torch::TensorOptions().dtype(torch::kFloat32).device(p_gold.device()));
+}
+
+torch::Tensor py_player_reward_delta(const py::dict& state) {
+    auto opt = get_opt(state, "p_step_reward");
+    if (opt.has_value()) return *opt;
+    auto p_gold = get_req(state, "p_gold");
+    return torch::zeros({p_gold.size(0), p_gold.size(1)},
+                        torch::TensorOptions().dtype(torch::kFloat32).device(p_gold.device()));
 }
 
 bool py_has_cuda() {
@@ -2157,6 +2266,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("atk_str100"), py::arg("def_str100"), py::arg("atk_hp"), py::arg("def_hp"),
           py::arg("rand_atk_extra100"), py::arg("rand_def_extra100"),
           py::arg("defender_is_city") = false, py::arg("combat_mode") = 0);
+    m.def("check_victory", &py_check_victory, py::arg("state"));
+    m.def("check_time_victory", &py_check_time_victory,
+          py::arg("state"), py::arg("max_turns") = 300);
+    m.def("compute_potentials", &py_compute_potentials, py::arg("state"));
+    m.def("winner_tensor", &py_winner_tensor, py::arg("state"));
+    m.def("active_player_tensor", &py_active_player_tensor, py::arg("state"));
+    m.def("terminal_reward_tensor", &py_terminal_reward_tensor, py::arg("state"));
+    m.def("player_reward_delta", &py_player_reward_delta, py::arg("state"));
     m.def("has_cuda", &py_has_cuda);
 }
 

@@ -1464,6 +1464,8 @@ class TestRetailBNWPathfindingAndCompactObs(unittest.TestCase):
                             ref_rel[b, i, j] = REL_OWN_OWN
                         elif (si == 0 and sj == 1) or (si == 1 and sj == 0):
                             ref_rel[b, i, j] = REL_OWN_WAR_ENEMY
+                        elif (si == 1 and sj == 2) or (si == 2 and sj == 1):
+                            ref_rel[b, i, j] = REL_NEUTRAL_SITE
                         else:
                             ref_rel[b, i, j] = REL_OWN_PEACE_CIV
 

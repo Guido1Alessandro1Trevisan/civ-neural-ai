@@ -282,16 +282,19 @@ class NativeStepResult:
     """Zero-copy GPU/CPU transition output from `NativeCivRLGPUEnv.step()`."""
 
     obs: Dict[str, torch.Tensor]
-    reward: torch.Tensor              # [B] float32
+    reward: torch.Tensor              # [B] float32 (captured AFTER action, economy, and victory checks)
     done: torch.Tensor                # [B] bool (pre-reset terminal indicator)
-    winner: torch.Tensor              # [B] int8
+    winner: torch.Tensor              # [B] int32 (-1 if not done/draw, else winning seat 0..N-1)
     turn_advanced: torch.Tensor       # [B] bool
     valid_mask: torch.Tensor          # [B] bool (False if unit/city overflow occurred -> exclude from PPO!)
     overflow_mask: torch.Tensor       # [B] bool
     dirty_world_mask: torch.Tensor    # [B] bool (True where H_world must be recomputed)
     world_epoch: torch.Tensor         # [B] int32
     had_decision: torch.Tensor        # [B] bool
-    victory_type: Optional[torch.Tensor] = None  # [B] int8 (0=NONE, 1=DOMINATION, 2=SCIENCE, 3=TIME)
+    victory_type: Optional[torch.Tensor] = None             # [B] int8 (0=NONE, 1=DOMINATION, 2=SCIENCE, 3=TIME)
+    acting_player: Optional[torch.Tensor] = None            # [B] int32 (seat that took the action at this step)
+    p_terminal_reward: Optional[torch.Tensor] = None        # [B, P] float32 (per-seat terminal outcome on done)
+    legacy_science_term_mask: Optional[torch.Tensor] = None # [B] bool (legacy C++ player==0 ±1 in reward on science win)
 
     def __getitem__(self, key: str) -> Any:
         return getattr(self, key)
@@ -398,10 +401,15 @@ class NativeCivRLGPUEnv:
         self._b_idx = torch.arange(self.B, dtype=torch.int64, device=dev)
         self._skip_action = torch.full((self.B,), self.max_cands - 1, dtype=torch.int64, device=dev)
         self._neg_one_i32 = torch.full((self.B,), -1, dtype=torch.int32, device=dev)
+        self._neg_one_i8 = torch.full((self.B,), -1, dtype=torch.int8, device=dev)
         self._zero_u8 = torch.zeros((self.B,), dtype=torch.uint8, device=dev)
         self._one_u8 = torch.ones((self.B,), dtype=torch.uint8, device=dev)
         self._time_vic_i8 = torch.full((self.B,), 3, dtype=torch.int8, device=dev)
         self._p_offsets = torch.arange(1, self.num_players + 1, dtype=torch.int64, device=dev).unsqueeze(0)
+        self._seat_arange = torch.arange(self.num_players, dtype=torch.int32, device=dev).unsqueeze(0)
+        self._zeros_bp_f32 = torch.zeros((self.B, self.num_players), dtype=torch.float32, device=dev)
+        self._ones_bp_f32 = torch.ones((self.B, self.num_players), dtype=torch.float32, device=dev)
+        self._neg_ones_bp_f32 = -self._ones_bp_f32
 
         # 4 strictly separated GPU-resident counters (ZERO host sync during step!)
         self._env_steps_t = torch.zeros((), dtype=torch.int64, device=dev)
@@ -494,6 +502,7 @@ class NativeCivRLGPUEnv:
             "done": torch.zeros((B,), dtype=torch.uint8, device=dev),
             "winner": torch.full((B,), -1, dtype=torch.int8, device=dev),
             "reward": torch.zeros((B,), dtype=torch.float32, device=dev),
+            "p_terminal_reward": torch.zeros((B, P), dtype=torch.float32, device=dev),
             # Zero-silent-drop capacity guards
             "unit_overflow_flag": torch.zeros((B,), dtype=torch.uint8, device=dev),
             "city_overflow_flag": torch.zeros((B,), dtype=torch.uint8, device=dev),
@@ -633,6 +642,13 @@ class NativeCivRLGPUEnv:
         legal = self.obs["cand_mask"][self._b_idx, act]
         act = torch.where(legal, act, self._skip_action)
 
+        # Capture acting seat BEFORE action execution / turn advance mutates active_player!
+        acting_player = s["active_player"].clone()
+        pre_done = s["done"] != 0
+        s["reward"].zero_()
+        if "p_terminal_reward" in s:
+            s["p_terminal_reward"].zero_()
+
         if self.strategic_mode:
             had_decision = (s["done"] == 0) & (
                 (s["active_sub_id"] == 0)
@@ -648,7 +664,7 @@ class NativeCivRLGPUEnv:
             self.ext.step_strategic_decision(s, self.obs, act)
         else:
             self.ext.step_unit_actions_from_cands(s, self.obs, act)
-        step_reward = s["reward"].clone()
+        r_post_action = s["reward"].clone()
 
         # 2. Select next ready decision for active_player; advance turn branchlessly where exhausted
         any_ready = self._select_next_active_unit()
@@ -668,25 +684,62 @@ class NativeCivRLGPUEnv:
 
         # 3. Selective per-env city economy + incoming player move/acted refresh + turn increment
         self.ext.step_city_economy(s, player_override, True)
+        if hasattr(self.ext, "check_victory"):
+            self.ext.check_victory(s)
         self._select_next_active_unit()
 
         # 4. Branchless max-turns termination check (combat/capture/science/domination already set in C++)
+        #    Sets winner cleanly without hardcoding seat-0 ±1 into step_reward; per-seat GAE assigns
+        #    +1.0 to winner and -1.0 to all other seats cleanly.
         time_up = (s["turn"] >= self.max_turns) & (s["done"] == 0)
         ineligible = (s["p_alive"] == 0) | ((s["p_role"] != 0) if self.strategic_mode else False)
         masked_scores = s["p_score"].masked_fill(ineligible, -1_000_000)
         score_winner = masked_scores.argmax(dim=1).to(torch.int8)
+        any_eligible = (~ineligible).any(dim=1)
+        score_winner = torch.where(any_eligible, score_winner, self._neg_one_i8)
         s["winner"].copy_(torch.where(time_up, score_winner, s["winner"]))
         s["victory_type"].copy_(torch.where(time_up, self._time_vic_i8, s["victory_type"]))
         s["done"].copy_(torch.where(time_up, self._one_u8, s["done"]))
-        time_term_r = torch.where(score_winner == 0, torch.ones_like(step_reward), -torch.ones_like(step_reward))
-        step_reward = step_reward + torch.where(time_up, time_term_r, torch.zeros_like(step_reward))
 
-        # 5. Snapshot terminal & capacity-overflow masks BEFORE auto-reset clears them
+        # 5. Snapshot rewards, terminal masks, winner, and capacity-overflow masks AFTER action +
+        #    economy + victory checks have ALL completed (and BEFORE auto-reset clears them!)
+        step_reward = s["reward"].clone()
         done_out = s["done"] != 0
-        winner_out = s["winner"].clone()
+        winner_out = torch.where(done_out, s["winner"].to(torch.int32), self._neg_one_i32)
         victory_type_out = s["victory_type"].clone()
         overflow_mask = (s["unit_overflow_flag"] != 0) | (s["city_overflow_flag"] != 0)
         valid_mask = ~overflow_mask
+
+        # Per-seat terminal outcome [B, P]: prefer C++ p_terminal_reward if populated, else +1/-1 from winner
+        has_winner = done_out & (winner_out >= 0)
+        fallback_term = torch.where(
+            self._seat_arange == winner_out.unsqueeze(1),
+            self._ones_bp_f32,
+            self._neg_ones_bp_f32,
+        )
+        fallback_term = torch.where(has_winner.unsqueeze(1), fallback_term, self._zeros_bp_f32)
+        if "p_terminal_reward" in s:
+            cpp_p_term = s["p_terminal_reward"]
+            cpp_has_term = cpp_p_term.abs().sum(dim=1) > 0.0
+            p_terminal_reward_out = torch.where(cpp_has_term.unsqueeze(1), cpp_p_term, fallback_term).clone()
+        else:
+            cpp_has_term = torch.zeros((self.B,), dtype=torch.bool, device=self.device)
+            p_terminal_reward_out = fallback_term.clone()
+
+        # Detect legacy C++ Science Victory hardcoded `(player == 0) ? +1 : -1` written into s["reward"]
+        # so per-seat GAE avoids double-counting or flipping sign before C++ removes that line.
+        legacy_sci_val = torch.where(
+            winner_out == 0,
+            torch.ones_like(step_reward),
+            -torch.ones_like(step_reward),
+        )
+        legacy_science_term_mask = (
+            done_out
+            & (~pre_done)
+            & (victory_type_out == 2)
+            & (~cpp_has_term)
+            & (((step_reward - r_post_action) - legacy_sci_val).abs() < 1e-4)
+        )
 
         # 6. Update 4 strictly separated GPU-resident counters (ZERO host sync!)
         self._env_steps_t.add_(self.B)
@@ -737,6 +790,9 @@ class NativeCivRLGPUEnv:
             world_epoch=s["world_epoch"],
             had_decision=had_decision,
             victory_type=victory_type_out,
+            acting_player=acting_player,
+            p_terminal_reward=p_terminal_reward_out,
+            legacy_science_term_mask=legacy_science_term_mask,
         )
 
     # ------------------------------------------------------------------------

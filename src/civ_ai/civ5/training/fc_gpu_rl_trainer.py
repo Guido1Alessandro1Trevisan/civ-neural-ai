@@ -49,6 +49,9 @@ from civ_ai.civ5.models.pure_civformer import (
 COST_A2_HIGHGPU_1G_USD_HR: float = 1.85
 COST_A2_HIGHGPU_2G_USD_HR: float = 3.70
 
+# Maximum concurrent player seats tracked in per-seat GAE & memory buffers (supports 2..8 civs)
+MAX_SEATS: int = 8
+
 
 def _usd_per_1m(rate_per_s: float, hourly_usd: float) -> float:
     if rate_per_s <= 0.0:
@@ -90,6 +93,198 @@ def _sample_legal_actions_fp32(
         return actions, act_logp
 
 
+def _masked_distill_kl_fp32(
+    student_logits: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    cand_mask: torch.Tensor,
+    m_valid: torch.Tensor,
+    temperature: float = 1.0,
+) -> torch.Tensor:
+    """Strict FP32, autograd-NaN-free masked KL(teacher || student) * T^2.
+
+    Computed strictly on valid rows (`m_valid`) with >= 2 legal actions (`cand_mask`).
+    When `K == 1` or a row has <= 1 legal action (forced move), contributes exact `0.0`
+    loss and `0.0` gradient without ever producing NaNs.
+    """
+    with torch.amp.autocast(device_type=student_logits.device.type, enabled=False):
+        s_f = student_logits.float()
+        t_f = teacher_logits.detach().float()
+        legal = cand_mask.to(device=s_f.device, dtype=torch.bool)
+        valid_row = m_valid.to(device=s_f.device, dtype=torch.bool)
+
+        if s_f.shape[-1] <= 1:
+            # Keep graph-connected exact zero when K == 1
+            return s_f.sum() * 0.0
+
+        legal_cnt = legal.sum(dim=-1)
+        active_row = valid_row & (legal_cnt >= 2)
+        active_legal = legal & active_row.unsqueeze(-1)
+
+        # Every row gets at least one finite slot in safe_legal so log_softmax never sees all -inf
+        fallback_mask = torch.zeros_like(legal)
+        fallback_mask[..., 0] = True
+        safe_legal = torch.where(active_row.unsqueeze(-1), active_legal, fallback_mask)
+
+        # Sanitize inactive/masked slots BEFORE dividing/softmax so NaN/inf never enters backward!
+        t = max(float(temperature), 1e-4)
+        zeros_s = torch.zeros_like(s_f)
+        s_clean = torch.where(active_legal, s_f, zeros_s)
+        t_clean = torch.where(
+            active_legal,
+            torch.nan_to_num(t_f, nan=0.0, posinf=0.0, neginf=0.0),
+            zeros_s,
+        )
+
+        neg_inf_fill = torch.full_like(s_clean, -1e9)
+        s_scaled = torch.where(safe_legal, (s_clean / t).clamp(-1e4, 1e4), neg_inf_fill)
+        t_scaled = torch.where(safe_legal, (t_clean / t).clamp(-1e4, 1e4), neg_inf_fill)
+
+        t_probs = F.softmax(t_scaled, dim=-1)
+        t_log_probs = F.log_softmax(t_scaled, dim=-1)
+        s_log_probs = F.log_softmax(s_scaled, dim=-1)
+
+        t_p_masked = torch.where(active_legal, t_probs, zeros_s)
+        diff_lp = torch.where(active_legal, t_log_probs - s_log_probs, zeros_s)
+        kl_per_row = (t_p_masked * diff_lp).sum(dim=-1).clamp(min=0.0) * (t * t)
+        kl_per_row = torch.where(active_row, kl_per_row, torch.zeros_like(kl_per_row))
+
+        denom = active_row.float().sum().clamp(min=1.0)
+        return kl_per_row.sum() / denom
+
+
+def compute_per_seat_gae(
+    rewards: torch.Tensor,
+    values: torch.Tensor,
+    dones: torch.Tensor,
+    seat_ids: torch.Tensor,
+    winner: torch.Tensor,
+    valid_mask: Optional[torch.Tensor] = None,
+    last_values: Optional[torch.Tensor] = None,
+    last_seat_ids: Optional[torch.Tensor] = None,
+    overflow_mask: Optional[torch.Tensor] = None,
+    p_terminal_reward: Optional[torch.Tensor] = None,
+    gamma: float = 0.99,
+    gae_lambda: float = 0.95,
+    max_seats: int = MAX_SEATS,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fast vectorized per-seat GAE in strict FP32 (zero Python loop over `B` or `S`).
+
+    Contract:
+      - `rewards [T, B]`: dense / potential step rewards for `seat_ids[t, b]` ONLY.
+      - `dones [T, B]`: True on the terminal step of an episode.
+      - `winner [T, B]`: winning seat in `0..max_seats-1` on terminal steps, else `-1` (draw/non-terminal).
+      - `p_terminal_reward [T, B, P]` (optional): per-seat terminal outcome override from C++;
+        where nonzero on a terminal step, used directly instead of the canonical `+1/-1` from `winner`.
+      - On every terminal step (`dones[t, b] == True`), ALL seats reset their future bootstrap
+        (`next_val[b, :] = 0`, `next_gae[b, :] = 0`) and receive their exact episode terminal
+        outcome (`pending_term[b, p] = +1` if `p == winner` else `-1`, or `0` on draw/overflow),
+        which is applied to each seat's own last valid step in that episode!
+      - Any step with `valid_mask[t, b] == False` produces `adv=0, ret=0` and acts as a hard
+        barrier for its seat so invalid/overflowed steps never leak backward.
+    """
+    dev = rewards.device
+    T, B = int(rewards.shape[0]), int(rewards.shape[1])
+    S = int(max_seats)
+
+    rewards_f = rewards.detach().float()
+    values_f = values.detach().float()
+    dones_b = dones.to(device=dev, dtype=torch.bool)
+    seat_ids_l = seat_ids.to(device=dev, dtype=torch.int64).clamp(0, S - 1)
+    winner_l = winner.to(device=dev, dtype=torch.int64)
+    valid_b = (
+        torch.ones((T, B), dtype=torch.bool, device=dev)
+        if valid_mask is None
+        else valid_mask.to(device=dev, dtype=torch.bool)
+    )
+    ovf_b = (
+        torch.zeros((T, B), dtype=torch.bool, device=dev)
+        if overflow_mask is None
+        else overflow_mask.to(device=dev, dtype=torch.bool)
+    )
+
+    p_term_pad: Optional[torch.Tensor] = None
+    if p_terminal_reward is not None:
+        pt = p_terminal_reward.detach().to(device=dev, dtype=torch.float32)
+        P_in = int(pt.shape[-1])
+        if P_in == S:
+            p_term_pad = pt
+        elif P_in > S:
+            p_term_pad = pt[..., :S]
+        else:
+            p_term_pad = torch.zeros((T, B, S), dtype=torch.float32, device=dev)
+            p_term_pad[..., :P_in].copy_(pt)
+
+    b_idx = torch.arange(B, dtype=torch.int64, device=dev)
+    seat_arange = torch.arange(S, dtype=torch.int64, device=dev).unsqueeze(0)  # [1, S]
+    zeros_b = torch.zeros((B,), dtype=torch.float32, device=dev)
+    zeros_bs = torch.zeros((B, S), dtype=torch.float32, device=dev)
+    ones_bs = torch.ones((B, S), dtype=torch.float32, device=dev)
+    neg_ones_bs = -ones_bs
+
+    next_val = torch.zeros((B, S), dtype=torch.float32, device=dev)
+    next_gae = torch.zeros((B, S), dtype=torch.float32, device=dev)
+    pending_term = torch.zeros((B, S), dtype=torch.float32, device=dev)
+
+    if last_values is not None:
+        lv = last_values.detach().to(device=dev, dtype=torch.float32)
+        if lv.dim() == 2:
+            P_lv = min(S, int(lv.shape[1]))
+            next_val[:, :P_lv].copy_(lv[:, :P_lv])
+        elif lv.dim() == 1:
+            if last_seat_ids is not None:
+                ls = last_seat_ids.to(device=dev, dtype=torch.int64).clamp(0, S - 1)
+                next_val[b_idx, ls] = lv
+            else:
+                next_val.copy_(lv.unsqueeze(1).expand(B, S))
+        else:
+            raise ValueError(f"last_values must be 1D [B] or 2D [B, S], got shape {tuple(lv.shape)}")
+
+    advantages = torch.zeros((T, B), dtype=torch.float32, device=dev)
+    returns = torch.zeros((T, B), dtype=torch.float32, device=dev)
+
+    for t in range(T - 1, -1, -1):
+        d_t = dones_b[t]
+        v_t = valid_b[t]
+        s_t = seat_ids_l[t]
+        w_t = winner_l[t]
+        d_bs = d_t.unsqueeze(1)
+
+        # Episode boundary: isolate ALL seats from future episodes & register terminal outcome
+        next_val = torch.where(d_bs, zeros_bs, next_val)
+        next_gae = torch.where(d_bs, zeros_bs, next_gae)
+
+        has_win = d_t & (w_t >= 0) & (~ovf_b[t])
+        term_from_w = torch.where(seat_arange == w_t.unsqueeze(1), ones_bs, neg_ones_bs)
+        term_row = torch.where(has_win.unsqueeze(1), term_from_w, zeros_bs)
+        if p_term_pad is not None:
+            pt_t = p_term_pad[t]
+            use_pt = d_t & (~ovf_b[t]) & (pt_t.abs().sum(dim=-1) > 0.0)
+            term_row = torch.where(use_pt.unsqueeze(1), pt_t, term_row)
+
+        pending_term = torch.where(d_bs, term_row, pending_term)
+
+        # Gather acting seat's own future state & pending terminal reward
+        nv_s = next_val[b_idx, s_t]
+        ng_s = next_gae[b_idx, s_t]
+        pt_s = pending_term[b_idx, s_t]
+
+        r_eff = torch.where(v_t, rewards_f[t] + pt_s, zeros_b)
+        val_t = torch.where(v_t, values_f[t], zeros_b)
+        delta = r_eff + gamma * nv_s - val_t
+        gae = torch.where(v_t, delta + gamma * gae_lambda * ng_s, zeros_b)
+        ret = torch.where(v_t, gae + val_t, zeros_b)
+
+        advantages[t].copy_(gae)
+        returns[t].copy_(ret)
+
+        # Update ONLY acting seat's chain; invalid steps act as hard barrier for their seat
+        next_val[b_idx, s_t] = torch.where(v_t, val_t, zeros_b)
+        next_gae[b_idx, s_t] = torch.where(v_t, gae, zeros_b)
+        pending_term[b_idx, s_t] = torch.where(v_t, zeros_b, pt_s)
+
+    return advantages, returns
+
+
 # ============================================================================
 # Compact Zero-Copy GPU-Resident Rollout Buffer (Zero world_rel!)
 # ============================================================================
@@ -108,17 +303,19 @@ class CompactGPURolloutBuffer:
         device: torch.device,
         *,
         feat_dtype: Optional[torch.dtype] = None,
+        max_seats: int = MAX_SEATS,
     ) -> None:
         self.T = int(rollout_len)
         self.B = int(batch_size)
         self.K = int(max_cands)
         self.d_mem = int(d_mem)
+        self.max_seats = int(max_seats)
         self.device = device
         if feat_dtype is None:
             feat_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
         self.feat_dtype = feat_dtype
 
-        T, B, K = self.T, self.B, self.K
+        T, B, K, S = self.T, self.B, self.K, self.max_seats
         # Compact observation tensors (NO 32 KB/env world_rel!)
         self.world_feat = torch.empty((T, B, 64, 24), dtype=feat_dtype, device=device)
         self.world_type = torch.empty((T, B, 64), dtype=torch.uint8, device=device)
@@ -137,13 +334,17 @@ class CompactGPURolloutBuffer:
         self.cand_rel_qr = torch.empty((T, B, K, 2), dtype=torch.int16, device=device)
         self.cand_mask = torch.empty((T, B, K), dtype=torch.bool, device=device)
 
-        # Strict FP32 RL transition scalars
+        # Strict FP32 RL transition scalars + per-seat / terminal metadata
         self.actions = torch.empty((T, B), dtype=torch.int64, device=device)
         self.old_logp = torch.empty((T, B), dtype=torch.float32, device=device)
         self.values = torch.empty((T, B), dtype=torch.float32, device=device)
         self.rewards = torch.empty((T, B), dtype=torch.float32, device=device)
-        self.dones = torch.empty((T, B), dtype=torch.bool, device=device)
-        self.valid_mask = torch.empty((T, B), dtype=torch.bool, device=device)
+        self.dones = torch.zeros((T, B), dtype=torch.bool, device=device)
+        self.valid_mask = torch.ones((T, B), dtype=torch.bool, device=device)
+        self.overflow_mask = torch.zeros((T, B), dtype=torch.bool, device=device)
+        self.seat_ids = torch.zeros((T, B), dtype=torch.int64, device=device)
+        self.winner = torch.full((T, B), -1, dtype=torch.int64, device=device)
+        self.p_terminal_reward = torch.zeros((T, B, S), dtype=torch.float32, device=device)
 
         self.advantages = torch.empty((T, B), dtype=torch.float32, device=device)
         self.returns = torch.empty((T, B), dtype=torch.float32, device=device)
@@ -179,6 +380,10 @@ class CompactGPURolloutBuffer:
         rewards: torch.Tensor,
         dones: torch.Tensor,
         valid_mask: torch.Tensor,
+        seat_ids: Optional[torch.Tensor] = None,
+        winner: Optional[torch.Tensor] = None,
+        overflow_mask: Optional[torch.Tensor] = None,
+        p_terminal_reward: Optional[torch.Tensor] = None,
     ) -> None:
         self.actions[t].copy_(actions)
         self.old_logp[t].copy_(old_logp.float())
@@ -186,36 +391,66 @@ class CompactGPURolloutBuffer:
         self.rewards[t].copy_(rewards.float())
         self.dones[t].copy_(dones)
         self.valid_mask[t].copy_(valid_mask)
+        if seat_ids is not None:
+            self.seat_ids[t].copy_(seat_ids.to(torch.int64).clamp(0, self.max_seats - 1))
+        else:
+            self.seat_ids[t].zero_()
+        if winner is not None:
+            self.winner[t].copy_(winner.to(torch.int64))
+        else:
+            self.winner[t].fill_(-1)
+        if overflow_mask is not None:
+            self.overflow_mask[t].copy_(overflow_mask.to(torch.bool))
+        else:
+            self.overflow_mask[t].zero_()
+        self.p_terminal_reward[t].zero_()
+        if p_terminal_reward is not None:
+            p_in = min(self.max_seats, int(p_terminal_reward.shape[-1]))
+            self.p_terminal_reward[t, :, :p_in].copy_(p_terminal_reward[:, :p_in].float())
+
+    def compute_per_seat_gae(
+        self,
+        last_values: torch.Tensor,
+        gamma: float = 0.99,
+        gae_lambda: float = 0.95,
+        *,
+        last_seat_ids: Optional[torch.Tensor] = None,
+        use_p_terminal_reward: bool = True,
+    ) -> None:
+        """Vectorized per-seat GPU GAE in strict FP32 with terminal propagation & overflow barriers."""
+        adv, ret = compute_per_seat_gae(
+            rewards=self.rewards,
+            values=self.values,
+            dones=self.dones,
+            seat_ids=self.seat_ids,
+            winner=self.winner,
+            valid_mask=self.valid_mask,
+            last_values=last_values,
+            last_seat_ids=last_seat_ids,
+            overflow_mask=self.overflow_mask,
+            p_terminal_reward=(self.p_terminal_reward if use_p_terminal_reward else None),
+            gamma=gamma,
+            gae_lambda=gae_lambda,
+            max_seats=self.max_seats,
+        )
+        self.advantages.copy_(adv)
+        self.returns.copy_(ret)
 
     def compute_gae(
         self,
         last_value: torch.Tensor,
         gamma: float = 0.99,
         gae_lambda: float = 0.95,
+        *,
+        last_seat_ids: Optional[torch.Tensor] = None,
     ) -> None:
-        """Vectorized GPU GAE in strict FP32 with overflow barrier isolation.
-
-        Any step with `valid_mask[t, b] == False` is treated as a hard barrier:
-        its advantage is zeroed and its reward/value never leaks backwards into
-        earlier valid timesteps.
-        """
-        gae = torch.zeros((self.B,), dtype=torch.float32, device=self.device)
-        next_val = last_value.detach().float()
-        next_valid = torch.ones((self.B,), dtype=torch.bool, device=self.device)
-        zeros = torch.zeros_like(gae)
-
-        for t in range(self.T - 1, -1, -1):
-            v_t = self.valid_mask[t]
-            r_t = torch.where(v_t, self.rewards[t], zeros)
-            val_t = torch.where(v_t, self.values[t], zeros)
-            non_term = (~self.dones[t]) & next_valid
-            non_term_f = non_term.float()
-            delta = r_t + gamma * next_val * non_term_f - val_t
-            gae = torch.where(v_t, delta + gamma * gae_lambda * non_term_f * gae, zeros)
-            self.advantages[t].copy_(gae)
-            self.returns[t].copy_(torch.where(v_t, gae + val_t, zeros))
-            next_val = val_t
-            next_valid = v_t
+        """Vectorized GPU GAE in strict FP32 (delegates to `compute_per_seat_gae`)."""
+        self.compute_per_seat_gae(
+            last_value,
+            gamma=gamma,
+            gae_lambda=gae_lambda,
+            last_seat_ids=last_seat_ids,
+        )
 
     def nbytes(self) -> int:
         return sum(
@@ -249,6 +484,7 @@ class CompactGPURolloutBuffer:
             "advantages": self.advantages.reshape(N),
             "returns": self.returns.reshape(N),
             "valid_mask": self.valid_mask.reshape(N),
+            "seat_ids": self.seat_ids.reshape(N),
         }
 
 
@@ -480,6 +716,9 @@ class GPURLConfig:
     distill_temp: float = 1.0
     teacher_cvfc_path: Optional[str] = None
     init_cvfc_path: Optional[str] = None
+    # Optional Seat-0-only training against a frozen opponent .cvfc policy (anti-forgetting)
+    train_seat0_only: bool = False
+    opp_cvfc_path: Optional[str] = None
     # Export & telemetry
     output_dir: Optional[str] = None
     export_every: int = 10
@@ -505,6 +744,7 @@ class GPUOnDevicePPOTrainer:
         device: Union[str, torch.device] = "auto",
         model: Optional[PureCivFormer] = None,
         teacher_model: Optional[PureCivFormer] = None,
+        opp_model: Optional[PureCivFormer] = None,
         env: Optional[NativeCivRLGPUEnv] = None,
     ) -> None:
         self.cfg = cfg
@@ -576,6 +816,22 @@ class GPUOnDevicePPOTrainer:
             for p in self.teacher_model.parameters():
                 p.requires_grad_(False)
 
+        # Optional frozen opponent policy for seats != 0 (used with --opp-cvfc / --train-seat0-only)
+        self.opp_model: Optional[PureCivFormer] = None
+        if opp_model is not None:
+            self.opp_model = opp_model.to(self.device).eval()
+        elif cfg.opp_cvfc_path:
+            o_loaded = load_cvfc_binary(cfg.opp_cvfc_path, device=self.device)
+            if not isinstance(o_loaded, PureCivFormer):
+                raise TypeError(f"Expected PureCivFormer opponent, got {type(o_loaded)}")
+            self.opp_model = o_loaded.eval()
+        self.opp_pv: Optional[PolicyValueForward] = None
+        if self.opp_model is not None:
+            self.opp_model.use_sdpa = True
+            for p in self.opp_model.parameters():
+                p.requires_grad_(False)
+            self.opp_pv = PolicyValueForward(self.opp_model, map_w=self.map_w).to(self.device).eval()
+
         # Wrap Policy+Value forward for DDP + torch.compile
         self.pv_base = PolicyValueForward(self.model, map_w=self.map_w).to(self.device)
         self.pv_module: nn.Module = self.pv_base
@@ -614,7 +870,8 @@ class GPUOnDevicePPOTrainer:
             self.optimizer = torch.optim.AdamW(self._trainable_params, **opt_kwargs)
             self.fused_adamw = False
 
-        # Compact GPU-resident rollout buffer
+        # Compact GPU-resident rollout buffer (per-seat memory & bootstrap values)
+        self.max_seats = max(MAX_SEATS, int(self.env.num_players))
         self.buffer = CompactGPURolloutBuffer(
             rollout_len=cfg.rollout_len,
             batch_size=self.env.B,
@@ -622,8 +879,25 @@ class GPUOnDevicePPOTrainer:
             d_mem=self.model.d_mem,
             device=self.device,
             feat_dtype=(torch.bfloat16 if self.use_bf16 else torch.float32),
+            max_seats=self.max_seats,
         )
-        self.mem = torch.zeros((self.env.B, self.model.d_mem), dtype=torch.float32, device=self.device)
+        self._b_idx = torch.arange(self.env.B, dtype=torch.int64, device=self.device)
+        self.seat_mem = torch.zeros(
+            (self.env.B, self.max_seats, self.model.d_mem),
+            dtype=torch.float32,
+            device=self.device,
+        )
+        self.opp_seat_mem: Optional[torch.Tensor] = (
+            torch.zeros(
+                (self.env.B, self.max_seats, self.opp_model.d_mem),
+                dtype=torch.float32,
+                device=self.device,
+            )
+            if self.opp_model is not None
+            else None
+        )
+        self._last_seen_val = torch.zeros((self.env.B, self.max_seats), dtype=torch.float32, device=self.device)
+        self.mem = self.seat_mem[:, 0]  # backwards-compatible view for Seat 0
         self.curriculum = AdaptiveCurriculumTracker()
         self.update_idx = 0
 
@@ -666,7 +940,14 @@ class GPUOnDevicePPOTrainer:
                     t_n0 = time.perf_counter()
 
                 obs_n = self._obs_on_device()
-                self.buffer.store_obs(t, obs_n, self.mem)
+                cur_seat_s = self.env.state["active_player"]
+                cur_seat_n = (
+                    cur_seat_s.to(self.device, dtype=torch.int64, non_blocking=nb)
+                    if self.sim_device != self.device
+                    else cur_seat_s.to(dtype=torch.int64)
+                ).clamp(0, self.max_seats - 1)
+                mem_in = self.seat_mem[self._b_idx, cur_seat_n]
+                self.buffer.store_obs(t, obs_n, mem_in)
 
                 with _autocast_ctx(self.device, self.use_bf16):
                     logits, _, v_win, mem_next = self.pv_base(
@@ -686,6 +967,34 @@ class GPUOnDevicePPOTrainer:
                         self.buffer.cand_mask[t],
                     )
                 actions_n, old_logp_n = _sample_legal_actions_fp32(logits, self.buffer.cand_mask[t])
+
+                opp_mem_next_f: Optional[torch.Tensor] = None
+                if self.opp_pv is not None and self.opp_seat_mem is not None:
+                    opp_mem_in = self.opp_seat_mem[self._b_idx, cur_seat_n].to(self.buffer.feat_dtype)
+                    with _autocast_ctx(self.device, self.use_bf16):
+                        o_logits, _, o_v_win, o_mem_next = self.opp_pv(
+                            self.buffer.world_feat[t],
+                            self.buffer.world_type[t],
+                            self.buffer.world_mask[t],
+                            self.buffer.world_hex_qr[t],
+                            self.buffer.world_side[t],
+                            opp_mem_in,
+                            self.buffer.act_feat[t],
+                            self.buffer.act_qr[t],
+                            self.buffer.sub_id[t],
+                            self.buffer.cand_feat[t],
+                            self.buffer.cand_verb[t],
+                            self.buffer.cand_ptr[t],
+                            self.buffer.cand_rel_qr[t],
+                            self.buffer.cand_mask[t],
+                        )
+                    o_actions, o_logp = _sample_legal_actions_fp32(o_logits, self.buffer.cand_mask[t])
+                    is_seat0 = cur_seat_n == 0
+                    actions_n = torch.where(is_seat0, actions_n, o_actions)
+                    old_logp_n = torch.where(is_seat0, old_logp_n, o_logp)
+                    v_win = torch.where(is_seat0, v_win, o_v_win)
+                    opp_mem_next_f = o_mem_next.float()
+
                 actions_s = actions_n.to(self.sim_device) if self.sim_device != self.device else actions_n
 
                 if use_cuda_events:
@@ -706,14 +1015,74 @@ class GPUOnDevicePPOTrainer:
                 d_n = res.done.to(self.device, non_blocking=nb) if self.sim_device != self.device else res.done
                 ovf_n = res.overflow_mask.to(self.device, non_blocking=nb) if self.sim_device != self.device else res.overflow_mask
                 hd_n = res.had_decision.to(self.device, non_blocking=nb) if self.sim_device != self.device else res.had_decision
+                w_n = (
+                    res.winner.to(self.device, dtype=torch.int64, non_blocking=nb)
+                    if self.sim_device != self.device
+                    else res.winner.to(dtype=torch.int64)
+                )
+                if res.acting_player is not None:
+                    seat_n = (
+                        res.acting_player.to(self.device, dtype=torch.int64, non_blocking=nb)
+                        if self.sim_device != self.device
+                        else res.acting_player.to(dtype=torch.int64)
+                    ).clamp(0, self.max_seats - 1)
+                else:
+                    seat_n = cur_seat_n
+                pt_n: Optional[torch.Tensor] = None
+                if res.p_terminal_reward is not None:
+                    pt_n = (
+                        res.p_terminal_reward.to(self.device, non_blocking=nb)
+                        if self.sim_device != self.device
+                        else res.p_terminal_reward
+                    )
+
+                # Strip legacy C++ hardcoded `(player == 0 ? +1 : -1)` on Science victory so
+                # compute_per_seat_gae applies exact per-seat terminal outcome (+1/-1) cleanly
+                # without double-counting or flipping sign for non-seat-0 acting players.
+                if res.legacy_science_term_mask is not None:
+                    leg_m = (
+                        res.legacy_science_term_mask.to(self.device, non_blocking=nb)
+                        if self.sim_device != self.device
+                        else res.legacy_science_term_mask
+                    )
+                    leg_val = torch.where(w_n == 0, torch.ones_like(r_n), -torch.ones_like(r_n))
+                    r_n = torch.where(leg_m, r_n - leg_val, r_n)
+
                 valid_n = (~ovf_n) & hd_n
                 ovf_acc.add_(ovf_n.to(torch.int64).sum())
 
-                self.buffer.store_step(t, actions_n, old_logp_n, v_win, r_n, d_n, valid_n)
-                mem_next_f = mem_next.float()
-                self.mem = torch.where(d_n.unsqueeze(-1), torch.zeros_like(mem_next_f), mem_next_f)
+                self.buffer.store_step(
+                    t,
+                    actions_n,
+                    old_logp_n,
+                    v_win,
+                    r_n,
+                    d_n,
+                    valid_n,
+                    seat_ids=seat_n,
+                    winner=w_n,
+                    overflow_mask=ovf_n,
+                    p_terminal_reward=pt_n,
+                )
 
-            # Bootstrap value for final state
+                # Update per-seat recurrent memory & last seen critic value; reset ALL seats on done
+                mem_next_f = mem_next.float()
+                if self.opp_pv is not None and opp_mem_next_f is not None and self.opp_seat_mem is not None:
+                    is_s0 = seat_n == 0
+                    cur_sm = self.seat_mem[self._b_idx, seat_n]
+                    self.seat_mem[self._b_idx, seat_n] = torch.where(is_s0.unsqueeze(-1), mem_next_f, cur_sm)
+                    cur_om = self.opp_seat_mem[self._b_idx, seat_n]
+                    self.opp_seat_mem[self._b_idx, seat_n] = torch.where(is_s0.unsqueeze(-1), cur_om, opp_mem_next_f)
+                    self.opp_seat_mem.masked_fill_(d_n[:, None, None], 0.0)
+                else:
+                    self.seat_mem[self._b_idx, seat_n] = mem_next_f
+                self.seat_mem.masked_fill_(d_n[:, None, None], 0.0)
+
+                prev_seen = self._last_seen_val[self._b_idx, seat_n]
+                self._last_seen_val[self._b_idx, seat_n] = torch.where(valid_n, v_win.detach().float(), prev_seen)
+                self._last_seen_val.masked_fill_(d_n.unsqueeze(1), 0.0)
+
+            # Bootstrap value for final state (exact critic for current active seat + cached last-seen for other seats)
             if use_cuda_events:
                 ev_b0 = torch.cuda.Event(enable_timing=True)
                 ev_b1 = torch.cuda.Event(enable_timing=True)
@@ -722,9 +1091,15 @@ class GPUOnDevicePPOTrainer:
                 t_b0 = time.perf_counter()
 
             obs_last = self._obs_on_device()
+            last_seat_s = self.env.state["active_player"]
+            last_seat_n = (
+                last_seat_s.to(self.device, dtype=torch.int64, non_blocking=nb)
+                if self.sim_device != self.device
+                else last_seat_s.to(dtype=torch.int64)
+            ).clamp(0, self.max_seats - 1)
             ws_last = obs_last["world_side"] if "world_side" in obs_last else obs_last["world_rel"][:, 0, :].to(torch.int8)
             wf_last = obs_last["world_feat"].to(self.buffer.feat_dtype)
-            mem_last_in = self.mem.to(self.buffer.feat_dtype)
+            mem_last_in = self.seat_mem[self._b_idx, last_seat_n].to(self.buffer.feat_dtype)
             with _autocast_ctx(self.device, self.use_bf16):
                 H_last, mem_last, _ = self.model.encode_world(
                     wf_last,
@@ -744,7 +1119,13 @@ class GPUOnDevicePPOTrainer:
                     rl_critic_only=True,
                     world_summary=getattr(self.model, "_last_pma_summary", None),
                 )["v_win"]
-            self.buffer.compute_gae(last_v, gamma=self.cfg.gamma, gae_lambda=self.cfg.gae_lambda)
+            boot_vals = self._last_seen_val.clone()
+            boot_vals[self._b_idx, last_seat_n] = last_v.detach().float()
+            self.buffer.compute_per_seat_gae(
+                boot_vals,
+                gamma=self.cfg.gamma,
+                gae_lambda=self.cfg.gae_lambda,
+            )
 
             if use_cuda_events:
                 ev_b1.record()
@@ -828,14 +1209,13 @@ class GPUOnDevicePPOTrainer:
                 )
 
             if teacher_logits is not None and self.cfg.distill_coef > 0.0:
-                kl_rows = distill_kl_loss(
+                distill_loss = _masked_distill_kl_fp32(
                     logits_f,
-                    teacher_logits.float(),
+                    teacher_logits,
                     cand_mask,
+                    m_valid_b,
                     temperature=self.cfg.distill_temp,
-                    reduction="none",
                 )
-                distill_loss = (kl_rows * m_valid_f).sum() / m_denom
             else:
                 distill_loss = torch.zeros((), dtype=torch.float32, device=self.device)
 
@@ -865,6 +1245,8 @@ class GPUOnDevicePPOTrainer:
         flat = self.buffer.flat_views()
         N = self.buffer.T * self.buffer.B
         valid_b = flat["valid_mask"]
+        if self.cfg.train_seat0_only or (self.opp_model is not None):
+            valid_b = valid_b & (flat["seat_ids"] == 0)
         valid_f = valid_b.float()
         valid_idx = torch.nonzero(valid_b, as_tuple=False).squeeze(-1)
         n_valid = int(valid_idx.numel())
@@ -1271,6 +1653,8 @@ def main() -> int:
     ap.add_argument("--distill-coef", type=float, default=0.0)
     ap.add_argument("--distill-temp", type=float, default=1.0)
     ap.add_argument("--init-cvfc", type=str, default=None)
+    ap.add_argument("--train-seat0-only", action="store_true", help="Train PPO only on Seat 0 decisions (useful against frozen --opp-cvfc)")
+    ap.add_argument("--opp-cvfc", type=str, default=None, help="Optional frozen .cvfc opponent policy for seats != 0")
     ap.add_argument("--output-dir", type=str, default=None)
     ap.add_argument("--export-every", type=int, default=10)
     ap.add_argument("--seed", type=int, default=42)
@@ -1294,6 +1678,8 @@ def main() -> int:
         distill_coef=args.distill_coef,
         distill_temp=args.distill_temp,
         init_cvfc_path=args.init_cvfc,
+        train_seat0_only=args.train_seat0_only,
+        opp_cvfc_path=args.opp_cvfc,
         output_dir=args.output_dir,
         export_every=args.export_every,
         seed=args.seed,

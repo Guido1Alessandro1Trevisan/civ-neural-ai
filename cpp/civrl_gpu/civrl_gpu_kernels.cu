@@ -268,6 +268,34 @@ __global__ void k_update_fow_and_threats(CivRLBatchView v) {
     __syncthreads();
 
     if (tid == 0) {
+        if (v.p_met_mask != nullptr) {
+            for (int32_t u = 0; u < v.max_units; ++u) {
+                int32_t uo = v.unit_off(b, u);
+                if (!v.u_alive[uo]) continue;
+                int32_t q = v.u_owner[uo];
+                if (q < 0 || q >= v.num_players) continue;
+                int32_t ut = v.u_y[uo] * v.map_w + v.u_x[uo];
+                for (int32_t p = 0; p < v.num_players; ++p) {
+                    if (p != q && v.is_visible(b, p, ut)) {
+                        v.p_met_mask[v.player_off(b, p)] |= static_cast<uint8_t>(1u << q);
+                        v.p_met_mask[v.player_off(b, q)] |= static_cast<uint8_t>(1u << p);
+                    }
+                }
+            }
+            for (int32_t c = 0; c < v.max_cities; ++c) {
+                int32_t co = v.city_off(b, c);
+                if (!v.c_alive[co]) continue;
+                int32_t q = v.c_owner[co];
+                if (q < 0 || q >= v.num_players) continue;
+                int32_t ct = v.c_y[co] * v.map_w + v.c_x[co];
+                for (int32_t p = 0; p < v.num_players; ++p) {
+                    if (p != q && v.is_revealed(b, p, ct)) {
+                        v.p_met_mask[v.player_off(b, p)] |= static_cast<uint8_t>(1u << q);
+                        v.p_met_mask[v.player_off(b, q)] |= static_cast<uint8_t>(1u << p);
+                    }
+                }
+            }
+        }
         if (v.dirty_fow_mask != nullptr) {
             v.dirty_fow_mask[b] = 0;
         }
@@ -359,8 +387,11 @@ __global__ void k_wavefront_step_combat_from_cands(
     int64_t off = static_cast<int64_t>(b) * obs.max_cands + k;
     int32_t kind = static_cast<int32_t>(obs.cand_kind[off]);
     if (bnw_is_combat_action_kind(kind)) {
+        int32_t actor = (kind == ACT_CITY_BOMBARD)
+                      ? static_cast<int32_t>(obs.cand_target_city[off])
+                      : v.active_unit[b];
         bnw_step_unit_action_env(
-            v, b, v.active_unit[b], kind,
+            v, b, actor, kind,
             static_cast<int32_t>(obs.cand_target_tile[off]),
             static_cast<int32_t>(obs.cand_target_unit[off]),
             static_cast<int32_t>(obs.cand_target_city[off])
@@ -528,6 +559,26 @@ __global__ void k_gpu_pathfind_batch(
     out_next_tile[b] = res.next_tile;
     out_total_mp_cost[b] = res.total_mp_cost;
     out_reachable_turns[b] = res.reachable_turns;
+}
+
+__global__ void k_check_victory(CivRLBatchView v) {
+    int32_t b = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (b >= v.B) return;
+    bnw_check_victory_env(v, b);
+}
+
+__global__ void k_check_time_victory(CivRLBatchView v, int32_t max_turns) {
+    int32_t b = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (b >= v.B) return;
+    bnw_check_time_victory_env(v, b, max_turns);
+}
+
+__global__ void k_compute_potentials(CivRLBatchView v, float* __restrict__ out_phi) {
+    int32_t b = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (b >= v.B) return;
+    for (int32_t p = 0; p < v.num_players; ++p) {
+        out_phi[v.player_off(b, p)] = bnw_compute_player_potential(v, b, p);
+    }
 }
 
 #endif // __CUDACC__
@@ -773,6 +824,40 @@ void civrl_cuda_pathfind_batch(
 #else
     (void)v; (void)unit_idx; (void)target_tile; (void)max_turns;
     (void)out_next_tile; (void)out_total_mp_cost; (void)out_reachable_turns; (void)cuda_stream;
+#endif
+}
+
+void civrl_cuda_check_victory(civrl::CivRLBatchView v, void* cuda_stream) {
+#ifdef __CUDACC__
+    if (v.B <= 0) return;
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+    civrl::k_check_victory<<<civrl::grid_for_envs(v.B), civrl::DEFAULT_BLOCK_SIZE, 0, stream>>>(v);
+#else
+    (void)v; (void)cuda_stream;
+#endif
+}
+
+void civrl_cuda_check_time_victory(civrl::CivRLBatchView v, int32_t max_turns, void* cuda_stream) {
+#ifdef __CUDACC__
+    if (v.B <= 0) return;
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+    civrl::k_check_time_victory<<<civrl::grid_for_envs(v.B), civrl::DEFAULT_BLOCK_SIZE, 0, stream>>>(
+        v, max_turns
+    );
+#else
+    (void)v; (void)max_turns; (void)cuda_stream;
+#endif
+}
+
+void civrl_cuda_compute_potentials(civrl::CivRLBatchView v, float* out_phi, void* cuda_stream) {
+#ifdef __CUDACC__
+    if (v.B <= 0) return;
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+    civrl::k_compute_potentials<<<civrl::grid_for_envs(v.B), civrl::DEFAULT_BLOCK_SIZE, 0, stream>>>(
+        v, out_phi
+    );
+#else
+    (void)v; (void)out_phi; (void)cuda_stream;
 #endif
 }
 
