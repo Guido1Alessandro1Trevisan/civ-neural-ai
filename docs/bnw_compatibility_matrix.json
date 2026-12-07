@@ -1,0 +1,359 @@
+{
+  "schema_version": "civrl.bnw_compatibility_matrix.v1",
+  "generated_by": "Agent 7 (Independent Adversarial Verification & BNW Asset-Extractor)",
+  "asset_manifest_ref": {
+    "retail_bnw_db_sha256": "3ed8679da7bd61a11f529a17a82200413b8931d61d940e03ef5e470f2df3d9e1",
+    "headless_equal_db_sha256": "82ee8a7d0e9688e3a88a87fb18f40d210cf488021750b4d1157e09f6196d1a46",
+    "extracted_tables_sha256": "8dae4f15ffaa8b07da0da22b0607e0308e2cd56b69a1e26d36590591e920a7ef",
+    "tables_json": "src/civ_ai/civ5/civrl_gpu/bnw_tables.json",
+    "tables_cpp_header": "cpp/civrl_gpu/bnw_extracted_tables.h"
+  },
+  "verification_tier_legend": {
+    "retail_bnw_verified": "Directly verified against stock Firaxis Retail BNW 1.0.3.279 Civ5DebugDatabase.db / game rules",
+    "headless_ref_verified": "Directly verified against Frozen Headless C++ Reference (equal.db + CvGameCoreDLL_Expansion2)",
+    "gpu_civrl_verified": "Directly verified via lockstep oracle / adversarial tests against civrl_gpu (Python SoA & C++/CUDA headers)",
+    "divergent": "Known real behavioral or constant divergence discovered by adversarial audit (requires surgical fix)",
+    "unverified": "Exists in target engine but has not yet passed end-to-end differential lockstep verification",
+    "unimplemented": "Subsystem not yet implemented in this execution tier"
+  },
+  "fidelity_dimensions": {
+    "rules": {
+      "description": "Exact Civilization V: Brave New World (1.0.3.279) game mechanics, formulas, tables, and win conditions with zero Vox Populi balance drift.",
+      "retail_bnw_status": "retail_bnw_verified",
+      "headless_reference_status": "divergent",
+      "gpu_civrl_status": "divergent",
+      "blocking_findings": [
+        "WOUNDED_DAMAGE_MULTIPLIER is 33 in Retail BNW Civ5DebugDatabase.db, but 34 in equal.db, bnw_rules.py:62, and civrl_gpu_state.h:191.",
+        "UNIT_CARAVAN.Moves is 1 in Retail BNW vs 2 in equal.db; UNIT_CARGO_SHIP.Moves is 1 in Retail BNW vs 4 in equal.db.",
+        "HandicapInfos diverges in 41 cells between Retail BNW and equal.db (e.g., HANDICAP_PRINCE AIUnitCostPercent=85 vs 100; AIUnhappinessPercent=100 vs 0; BarbarianBonus=40 vs 0).",
+        "Defines diverges in 5 tracked gameplay constants between Retail BNW and equal.db (WOUNDED_DAMAGE_MULTIPLIER, AIR_SWEEP_INTERCEPTION_DAMAGE_MOD, BARBARIAN_CAMP_ODDS_OF_NEW_CAMP_SPAWNING, BARBARIAN_CAMP_MINIMUM_DISTANCE_ANOTHER_CAMP, PLOT_INFLUENCE_RING_COST)."
+      ]
+    },
+    "action_space": {
+      "description": "Legal candidate generation, 1UPT stacking, ZoC, ranged/melee/fortify/heal/found/city-production/diplomacy action coverage and legality masks.",
+      "retail_bnw_status": "retail_bnw_verified",
+      "headless_reference_status": "headless_ref_verified",
+      "gpu_civrl_status": "gpu_civrl_verified",
+      "blocking_findings": [
+        "civrl_gpu implements tactical + expansion subset (16 fixed candidate slots: 6 adjacent move/melee, 6 ranged, fortify, heal, found city, skip); full empire subsystems (tech choice, policy choice, worker improvements, trade routes, diplomacy deals, city production selection) are unimplemented in GPU core."
+      ]
+    },
+    "observations_fow": {
+      "description": "100% strict human Fog-of-War (cp_leak = 0), exact hex LOS/visibility/revealed bitmasks, PureCivFormer Deep-128 64-token world + 16-dim candidate tensor parity, and .cvfc v1 compatibility.",
+      "retail_bnw_status": "retail_bnw_verified",
+      "headless_reference_status": "headless_ref_verified",
+      "gpu_civrl_status": "divergent",
+      "blocking_findings": [
+        "Hidden enemy unit & hidden/unrevealed enemy city direct observations pass strict FoW non-leakage (0.0 diff).",
+        "SUBTLE LEAK AUDIT: gpu_core.py:643 folds enemy military strength (mil_p * 2) into global p_score, which feeds ef[:,23] (score rank) in bnw_rules.py:918-920; in Retail BNW military strength is NOT part of Civ V Score, so mutating hidden enemy military strength can leak via score rank if _recompute_scores() is invoked.",
+        "SUBTLE LEAK AUDIT: bnw_rules.py:1427 gates settler FOUND_CITY on global (c_alive.sum() < C) and min_c_dist >= 4 across ALL cities including unrevealed enemy cities."
+      ]
+    },
+    "opponents": {
+      "description": "Opponent policy fidelity: Retail BNW AI, Frozen Headless C++ AI, self-play / league checkpoints (.cvfc v1), and difficulty handicap bonuses.",
+      "retail_bnw_status": "retail_bnw_verified",
+      "headless_reference_status": "divergent",
+      "gpu_civrl_status": "unimplemented",
+      "blocking_findings": [
+        "equal.db modifies 260+ AI_* / APPROACH_* / SETTLER_* / WARMONGER_* Defines relative to Retail BNW (Community Patch AI tuning), altering default AI opponent strength and diplomacy behavior.",
+        "GPU core currently supports symmetric self-play / PureCivFormer policy stepping; native BNW scripted AI opponent is only available in Frozen Headless C++ Reference."
+      ]
+    },
+    "rl_environment": {
+      "description": "Batch-independence (B=1..1024+, shuffled slots), deterministic per-env SplitMix64 RNG, O(1) clone/restore, zero silent capacity drops, reward/terminal determinism.",
+      "retail_bnw_status": "unimplemented",
+      "headless_reference_status": "headless_ref_verified",
+      "gpu_civrl_status": "divergent",
+      "blocking_findings": [
+        "PASS: Batch-independence verified bit-identical across B=1, 32, 256, 1024 and shuffled slots with aggressively mutating/auto-resetting neighbor envs.",
+        "PASS: SplitMix64 RNG bit-identical across 10,000 draws between PyTorch GPU RNG and scalar uint64 reference.",
+        "REAL BUG (gpu_core.py:1031-1051): When max_units slots are 100% occupied and a city completes unit production, c_build_progress subtracts item_cost at line 1023 while can_spawn=False at line 1034, SILENTLY DROPPING the completed unit with no unit_overflow_flag! Also, if >=2 cities complete units on the same turn, argmax spawns only 1 and silently drops the rest. (Note: cpp/civrl_gpu/civrl_gpu_state.h:400-401 ALREADY declares unit_overflow_flag and city_overflow_flag.)"
+      ]
+    }
+  },
+  "subsystems": [
+    {
+      "id": "hex_geometry_and_movement_zoc",
+      "name": "Hex Grid Geometry, Terrain/River Movement & Zone of Control (ZoC)",
+      "dimensions": ["rules", "action_space"],
+      "verification_tiers": {
+        "retail_bnw": "retail_bnw_verified",
+        "headless_reference": "headless_ref_verified",
+        "gpu_civrl": "gpu_civrl_verified"
+      },
+      "evidence": [
+        "Odd-r offset <-> axial (q,r) & cube distance verified lockstep between bnw_rules.py, civrl_gpu_state.h, and ScalarBNWReferenceAdapter.",
+        "Terrain costs (flat=1, hill/forest/jungle=2, marsh=3, mountain/water=impassable), river movement stop, 1UPT stacking, and ZoC full-MP drain verified in TestLockstepFuzzingAndOracle."
+      ],
+      "known_gaps": [
+        "Roads/railroads fractional movement (MOVE_DENOMINATOR=60) and embarkation/naval movement not yet modeled in GPU core."
+      ]
+    },
+    {
+      "id": "melee_and_ranged_combat",
+      "name": "Melee & Ranged Combat Math (CvUnitCombat::DoDamageMath)",
+      "dimensions": ["rules"],
+      "verification_tiers": {
+        "retail_bnw": "retail_bnw_verified",
+        "headless_reference": "divergent",
+        "gpu_civrl": "divergent"
+      },
+      "evidence": [
+        "Exact Firaxis ratio curve pow((r+3)/4, 4), hill (+25%), forest/jungle (+25%), marsh (-15%), flood plains (-10%), river (-20%), fortify (+20%/turn max +40%), flanking (+10%/adj friend), mutual-kill survival & lethal retaliation scaling verified bit-exact between gpu_core.py and ScalarBNWReferenceAdapter.",
+        "All 10 compact GPU UNIT_CATALOG stats verified exact against Retail BNW Civ5DebugDatabase.db (148 units extracted)."
+      ],
+      "known_gaps": [
+        "DIVERGENCE: WOUNDED_DAMAGE_MULTIPLIER is 33 in Retail BNW Civ5DebugDatabase.db vs 34 in equal.db, bnw_rules.py:62, and civrl_gpu_state.h:191.",
+        "Unit promotions, class bonuses (e.g. Spearman +50% vs mounted), Great General aura, and ranged LOS hills/forest blocking not yet implemented in GPU core."
+      ]
+    },
+    {
+      "id": "city_combat_bombard_and_capture",
+      "name": "City Defense Strength, Ranged 1-HP Floor, Bombard & Capture",
+      "dimensions": ["rules", "action_space"],
+      "verification_tiers": {
+        "retail_bnw": "retail_bnw_verified",
+        "headless_reference": "headless_ref_verified",
+        "gpu_civrl": "gpu_civrl_verified"
+      },
+      "evidence": [
+        "City base strength (800 + 40*pop + 500 hill + 500 walls + garrison/5), ranged 1-HP non-capture floor, melee capture (HP->100, pop//=2, enemy garrison destroyed, attacker advances) verified lockstep in TestLockstepFuzzingAndOracle."
+      ],
+      "known_gaps": [
+        "GPU core Python `gpu_core.py` omits city ranged bombard candidate action (present as ACT_CITY_BOMBARD=9 in cpp/civrl_gpu/civrl_gpu_state.h:121), city puppet/raze/annex choice, and resistance turns."
+      ]
+    },
+    {
+      "id": "fog_of_war_and_los",
+      "name": "Strict Human Fog-of-War (cp_leak = 0) & Hex Line-of-Sight",
+      "dimensions": ["observations_fow", "rules"],
+      "verification_tiers": {
+        "retail_bnw": "retail_bnw_verified",
+        "headless_reference": "headless_ref_verified",
+        "gpu_civrl": "divergent"
+      },
+      "evidence": [
+        "Direct enemy unit & city FoW masking (vis_mask / rev_mask bitmasks + straight-line hill/forest/jungle LOS blocking) verified 0.0 diff in TestFoWHiddenStateNonLeakage."
+      ],
+      "known_gaps": [
+        "DIVERGENCE: gpu_core.py:643 adds mil_p*2 to p_score -> ef[:,23] score rank (BNW score excludes military strength).",
+        "DIVERGENCE: bnw_rules.py:1427 checks global c_alive.sum() < C and unrevealed city distance in settler FOUND_CITY legality."
+      ]
+    },
+    {
+      "id": "city_economy_growth_and_production",
+      "name": "City Yields, BNW Growth Curve & Production Completion",
+      "dimensions": ["rules", "rl_environment"],
+      "verification_tiers": {
+        "retail_bnw": "retail_bnw_verified",
+        "headless_reference": "headless_ref_verified",
+        "gpu_civrl": "divergent"
+      },
+      "evidence": [
+        "BNW growth threshold 15 + 8*(pop-1) + floor((pop-1)^1.5) and Monument/Granary/Library/Walls costs (40/60/75/75) verified exact against Retail BNW Civ5DebugDatabase.db.",
+        "Turn-end food/prod/sci/gold/culture accumulation verified lockstep between gpu_core.py and ScalarBNWReferenceAdapter."
+      ],
+      "known_gaps": [
+        "REAL BUG: gpu_core.py:1031-1051 silently drops completed units when max_units buffer is full or when >=2 cities complete units on the same turn.",
+        "Citizen tile assignment uses ring-1 average approximation rather than exact per-tile citizen locks; only 4 buildings (Monument/Granary/Library/Walls) of 140 are modeled in GPU core."
+      ]
+    },
+    {
+      "id": "capacity_and_overflow_safety",
+      "name": "Fixed-Buffer Unit/City Capacity Guards (Zero Silent Drops)",
+      "dimensions": ["rl_environment"],
+      "verification_tiers": {
+        "retail_bnw": "retail_bnw_verified",
+        "headless_reference": "headless_ref_verified",
+        "gpu_civrl": "divergent"
+      },
+      "evidence": [
+        "cpp/civrl_gpu/civrl_gpu_state.h:400-401 explicitly declares unit_overflow_flag & city_overflow_flag.",
+        "ScalarBNWReferenceAdapter explicitly flags unit_overflow / city_overflow and tracks dropped counts."
+      ],
+      "known_gaps": [
+        "REAL BUG: src/civ_ai/civ5/civrl_gpu/gpu_core.py lacks unit_overflow_flag / city_overflow_flag and silently discards units on capacity overflow (caught by TestCapacityOverflowZeroSilentDrops)."
+      ]
+    },
+    {
+      "id": "rng_and_batch_independence",
+      "name": "Deterministic SplitMix64 RNG & Batch-Size/Slot Independence",
+      "dimensions": ["rl_environment"],
+      "verification_tiers": {
+        "retail_bnw": "unimplemented",
+        "headless_reference": "headless_ref_verified",
+        "gpu_civrl": "gpu_civrl_verified"
+      },
+      "evidence": [
+        "Bit-exact SplitMix64 parity verified across 10,000 draws (TestLockstepFuzzingAndOracle).",
+        "Bit-identical trajectories verified across B = 1, 32, 256, 1024 and shuffled slots with auto-resetting neighbor envs (TestBatchIndependence)."
+      ],
+      "known_gaps": [
+        "GPU CUDA kernel execution on A100 not yet verified locally (CPU/PyTorch verified locally; CUDA verification pending A100 run)."
+      ]
+    },
+    {
+      "id": "pure_civformer_cvfc_contract",
+      "name": "PureCivFormer Deep-128 64-Token World + Cand[16] & .cvfc v1 Contract",
+      "dimensions": ["observations_fow", "action_space"],
+      "verification_tiers": {
+        "retail_bnw": "unimplemented",
+        "headless_reference": "headless_ref_verified",
+        "gpu_civrl": "gpu_civrl_verified"
+      },
+      "evidence": [
+        "64 world token slots, D_WORLD_IN=24, D_ACT_IN=16, D_CAND_IN=16, world_rel pairwise buckets, and verb/subsystem IDs match CivFullControlNet.h and pure_civformer.py."
+      ],
+      "known_gaps": [
+        "End-to-end numerical parity between C++ CivFullControlNet.h encoder output and GPU build_world_tokens_64 on identical headless DLL saves remains to be cross-verified via shadow replay."
+      ]
+    },
+    {
+      "id": "tech_tree_and_science",
+      "name": "81-Tech Prerequisite DAG, Science Overflow & Tech Unlocks",
+      "dimensions": ["rules", "action_space"],
+      "verification_tiers": {
+        "retail_bnw": "retail_bnw_verified",
+        "headless_reference": "headless_ref_verified",
+        "gpu_civrl": "unimplemented"
+      },
+      "evidence": [
+        "All 81 technologies and 135 Technology_PrereqTechs edges extracted from Retail BNW Civ5DebugDatabase.db with 0 diffs vs equal.db and verified acyclic DAG (bnw_tables.json & bnw_extracted_tables.h)."
+      ],
+      "known_gaps": [
+        "GPU core approximates tech count as 1 + (p_sci // 45) rather than traversing the 81-tech DAG."
+      ]
+    },
+    {
+      "id": "buildings_and_wonders",
+      "name": "140 Buildings, World/National Wonders & Yield Modifiers",
+      "dimensions": ["rules"],
+      "verification_tiers": {
+        "retail_bnw": "retail_bnw_verified",
+        "headless_reference": "headless_ref_verified",
+        "gpu_civrl": "unimplemented"
+      },
+      "evidence": [
+        "All 140 buildings, 113 Building_YieldChanges, and 17 Building_YieldModifiers extracted from Retail BNW Civ5DebugDatabase.db with 0 diffs vs equal.db."
+      ],
+      "known_gaps": [
+        "GPU core currently models only 4 core buildings (Monument, Granary, Library, Walls)."
+      ]
+    },
+    {
+      "id": "difficulty_handicaps",
+      "name": "Difficulty / Handicap Bonuses (Settler..Deity)",
+      "dimensions": ["rules", "opponents"],
+      "verification_tiers": {
+        "retail_bnw": "retail_bnw_verified",
+        "headless_reference": "divergent",
+        "gpu_civrl": "unimplemented"
+      },
+      "evidence": [
+        "All 9 HandicapInfos rows extracted from Retail BNW Civ5DebugDatabase.db into bnw_tables.json and bnw_extracted_tables.h."
+      ],
+      "known_gaps": [
+        "DIVERGENCE: equal.db intentionally equalizes Prince AIUnitCostPercent (100 vs Retail 85) and zeroes AIUnhappinessPercent (0 vs Retail 100/90/85/75) and BarbarianBonus across handicaps (41 cell diffs)."
+      ]
+    },
+    {
+      "id": "social_policies_and_ideologies",
+      "name": "Social Policy Trees, Culture Thresholds & BNW Ideologies",
+      "dimensions": ["rules", "action_space"],
+      "verification_tiers": {
+        "retail_bnw": "retail_bnw_verified",
+        "headless_reference": "headless_ref_verified",
+        "gpu_civrl": "unimplemented"
+      },
+      "evidence": [
+        "111 Policies present in both Retail BNW and equal.db."
+      ],
+      "known_gaps": [
+        "Not yet implemented in GPU core (L1-L3 tactical/skirmish/empire phases)."
+      ]
+    },
+    {
+      "id": "trade_routes_caravans_and_cargo_ships",
+      "name": "BNW International & Internal Trade Routes (Caravans & Cargo Ships)",
+      "dimensions": ["rules", "action_space"],
+      "verification_tiers": {
+        "retail_bnw": "retail_bnw_verified",
+        "headless_reference": "divergent",
+        "gpu_civrl": "unimplemented"
+      },
+      "evidence": [
+        "Cross-DB extraction audited UNIT_CARAVAN and UNIT_CARGO_SHIP."
+      ],
+      "known_gaps": [
+        "DIVERGENCE: equal.db sets UNIT_CARAVAN.Moves=2 (Retail=1) and UNIT_CARGO_SHIP.Moves=4 (Retail=1).",
+        "Not yet implemented in GPU core."
+      ]
+    },
+    {
+      "id": "diplomacy_city_states_and_world_congress",
+      "name": "Diplomacy, Peace Treaties, City-States, Espionage & World Congress",
+      "dimensions": ["rules", "action_space", "opponents"],
+      "verification_tiers": {
+        "retail_bnw": "retail_bnw_verified",
+        "headless_reference": "divergent",
+        "gpu_civrl": "unimplemented"
+      },
+      "evidence": [
+        "HierarchicalStateHasher includes dedicated `diplo` domain (`war_matrix`, `peace_turns`) ready for full diplomacy lockstep."
+      ],
+      "known_gaps": [
+        "equal.db modifies warmonger/approach Defines relative to Retail BNW.",
+        "GPU core assumes permanent war in L1-L3 scenarios."
+      ]
+    },
+    {
+      "id": "victory_conditions_and_spaceship",
+      "name": "5 BNW Victory Conditions (Domination, Science/Spaceship, Cultural, Diplomatic, Time)",
+      "dimensions": ["rules", "rl_environment"],
+      "verification_tiers": {
+        "retail_bnw": "retail_bnw_verified",
+        "headless_reference": "headless_ref_verified",
+        "gpu_civrl": "unimplemented"
+      },
+      "evidence": [
+        "5 Victory types and 6 Spaceship parts (Apollo Program cost=750) verified in Retail BNW & equal.db.",
+        "GPU core currently models capital-capture domination + elimination + max_turns score tiebreak."
+      ],
+      "known_gaps": [
+        "Spaceship, Cultural/Tourism, and Diplomatic World Leader victories not yet modeled in GPU core."
+      ]
+    },
+    {
+      "id": "air_naval_and_embarkation",
+      "name": "Naval Combat, Embarkation, Air Sweeps, Interception & Carriers",
+      "dimensions": ["rules", "action_space"],
+      "verification_tiers": {
+        "retail_bnw": "retail_bnw_verified",
+        "headless_reference": "divergent",
+        "gpu_civrl": "unimplemented"
+      },
+      "evidence": [
+        "Cross-DB extraction detected AIR_SWEEP_INTERCEPTION_DAMAGE_MOD divergence (-50 in equal.db vs 0 in Retail BNW)."
+      ],
+      "known_gaps": [
+        "GPU core currently treats Coast/Ocean as impassable land barriers (DOMAIN_LAND only)."
+      ]
+    },
+    {
+      "id": "religion_and_great_people",
+      "name": "Faith, Pantheons, Beliefs, Great People & Great Works/Tourism",
+      "dimensions": ["rules", "action_space"],
+      "verification_tiers": {
+        "retail_bnw": "retail_bnw_verified",
+        "headless_reference": "headless_ref_verified",
+        "gpu_civrl": "unimplemented"
+      },
+      "evidence": [
+        "Verified present in Retail BNW and equal.db."
+      ],
+      "known_gaps": [
+        "Not yet implemented in GPU core."
+      ]
+    }
+  ]
+}
