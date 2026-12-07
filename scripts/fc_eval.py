@@ -57,14 +57,22 @@ SRC_ROOT = REPO_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
-from civ_ai.civ5.eval import stats_ci  # noqa: E402
-from civ_ai.civ5.eval.stats_ci import (  # noqa: E402
-    clustered_bootstrap_ci,
-    exact_mcnemar_pvalue,
-    format_metric_ci,
-    paired_delta_bootstrap_ci,
-    summarize_suite_rows,
-)
+try:
+    from civ_ai.civ5.eval import stats_ci  # noqa: E402
+    from civ_ai.civ5.eval.stats_ci import (  # noqa: E402
+        clustered_bootstrap_ci,
+        exact_mcnemar_pvalue,
+        format_metric_ci,
+        paired_delta_bootstrap_ci,
+        summarize_suite_rows,
+    )
+except ImportError:
+    stats_ci = None  # type: ignore[assignment]
+    clustered_bootstrap_ci = None  # type: ignore[assignment]
+    exact_mcnemar_pvalue = None  # type: ignore[assignment]
+    format_metric_ci = None  # type: ignore[assignment]
+    paired_delta_bootstrap_ci = None  # type: ignore[assignment]
+    summarize_suite_rows = None  # type: ignore[assignment]
 
 MAPS_DEFAULT: Tuple[str, ...] = ("Pangaea.lua", "Continents.lua", "Archipelago.lua")
 
@@ -1779,6 +1787,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--work-dir", default="/tmp/fc_eval_work")
     ap.add_argument("--out-dir", default="", help="Output directory for eval_games.jsonl & eval_summary.json")
     ap.add_argument("--no-record-fct1", action="store_true", help="Disable .fct1 recording (faster, omits Rocketry/Apollo/SS candidate funnel)")
+    ap.add_argument("--shard-only", action="store_true", help="Write eval_games.jsonl only and skip local stats_ci summary (zero-numpy remote shard mode)")
     ap.add_argument("--keep-artifacts", action="store_true", help="Retain per-game CSV/audit/fct1 directories")
     ap.add_argument("--sealed", action="store_true", help="Explicitly confirm touching sealed seeds 900001..900036")
     # Promotion gate options
@@ -2054,6 +2063,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     with open(games_jsonl, "w", encoding="utf-8") as fp:
         for r in rows:
             fp.write(json.dumps(r, separators=(",", ":")) + "\n")
+
+    if args.shard_only:
+        print(f"[fc_eval:{args.mode}] shard-only wrote {len(rows)} rows to {games_jsonl} in {wall_s}s", flush=True)
+        return 0
 
     cand_cp_rows = [r for r in rows if r["arm"] == "challenger"]
     champ_cp_rows = [r for r in rows if r["arm"] == "champion"]

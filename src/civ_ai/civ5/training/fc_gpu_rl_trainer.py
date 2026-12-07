@@ -719,6 +719,7 @@ class GPURLConfig:
     # Optional Seat-0-only training against a frozen opponent .cvfc policy (anti-forgetting)
     train_seat0_only: bool = False
     opp_cvfc_path: Optional[str] = None
+    train_subsystems: Optional[str] = None
     # Export & telemetry
     output_dir: Optional[str] = None
     export_every: int = 10
@@ -1152,24 +1153,32 @@ class GPUOnDevicePPOTrainer:
         cand_mask: torch.Tensor,
         m_valid: torch.Tensor,
         teacher_logits: Optional[torch.Tensor] = None,
+        m_pg_valid: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         """Strict FP32 PPO/CISPO + value + optional distillation loss.
 
         When `m_valid.sum() == 0`, returns an exact zero loss (`grad == 0.0` everywhere).
+        If `m_pg_valid` is provided, PPO policy + entropy loss apply only to `m_pg_valid`
+        (e.g., tactical subsystems 4,11) while value & teacher KL apply across all `m_valid`.
         """
         with torch.amp.autocast(device_type=self.device.type, enabled=False):
             m_valid_b = m_valid.to(dtype=torch.bool)
             m_valid_f = m_valid_b.float()
+            m_pg_b = m_valid_b if m_pg_valid is None else (m_valid_b & m_pg_valid.to(dtype=torch.bool))
+            m_pg_f = m_pg_b.float()
             zeros_1d = torch.zeros_like(m_valid_f)
             logits_f = logits.float()
             v_win_logits_f = v_win_logits.float()
             v_win_f = v_win.float()
-            old_lp_f = torch.where(m_valid_b, old_logp.float(), zeros_1d)
-            adv_f = torch.where(m_valid_b, adv_norm.float(), zeros_1d)
+            old_lp_f = torch.where(m_pg_b, old_logp.float(), zeros_1d)
+            adv_f = torch.where(m_pg_b, adv_norm.float(), zeros_1d)
             ret_f = torch.where(m_valid_b, returns.float(), zeros_1d)
             m_count = m_valid_f.sum()
             m_denom = m_count.clamp(min=1.0)
             has_valid = (m_count > 0.0).float()
+            pg_count = m_pg_f.sum()
+            pg_denom = pg_count.clamp(min=1.0)
+            has_pg = (pg_count > 0.0).float()
 
             legal = cand_mask.to(dtype=torch.bool)
             any_l = legal.any(dim=-1, keepdim=True)
@@ -1191,11 +1200,11 @@ class GPUOnDevicePPOTrainer:
                 surr2 = ratio_clipped * adv_f
                 pg_elem = -torch.minimum(surr1, surr2)
 
-            policy_loss = (pg_elem * m_valid_f).sum() / m_denom
-            entropy_mean = (ent * m_valid_f).sum() / m_denom
+            policy_loss = ((pg_elem * m_pg_f).sum() / pg_denom) * has_pg
+            entropy_mean = ((ent * m_pg_f).sum() / pg_denom) * has_pg
             entropy_loss = -entropy_mean
-            approx_kl = (((ratio - 1.0) - log_ratio) * m_valid_f).sum() / m_denom
-            clip_frac = (((ratio - 1.0).abs() > self.cfg.clip_eps).float() * m_valid_f).sum() / m_denom
+            approx_kl = ((((ratio - 1.0) - log_ratio) * m_pg_f).sum() / pg_denom) * has_pg
+            clip_frac = ((((ratio - 1.0).abs() > self.cfg.clip_eps).float() * m_pg_f).sum() / pg_denom) * has_pg
 
             if self.cfg.value_head_mode == "scalar":
                 v_loss = (0.5 * (v_win_f - ret_f).pow(2) * m_valid_f).sum() / m_denom
@@ -1287,11 +1296,18 @@ class GPUOnDevicePPOTrainer:
             }
 
         # Strict FP32 advantage normalization over valid (non-overflow) samples ONLY
-        adv = torch.where(valid_b, flat["advantages"].float(), torch.zeros_like(valid_f))
-        v_sum = valid_f.sum().clamp(min=1.0)
-        adv_mean = (adv * valid_f).sum() / v_sum
-        adv_var = (((adv - adv_mean) ** 2) * valid_f).sum() / v_sum
-        adv_norm = torch.where(valid_b, (adv - adv_mean) / (adv_var.sqrt() + 1e-6), torch.zeros_like(adv))
+        pg_valid_b = valid_b
+        if self.cfg.train_subsystems:
+            allow_ids = [int(x.strip()) for x in str(self.cfg.train_subsystems).split(",") if x.strip()]
+            if allow_ids:
+                allow_t = torch.tensor(allow_ids, dtype=flat["sub_id"].dtype, device=self.device)
+                pg_valid_b = valid_b & torch.isin(flat["sub_id"], allow_t)
+        pg_valid_f = pg_valid_b.float()
+        adv = torch.where(pg_valid_b, flat["advantages"].float(), torch.zeros_like(valid_f))
+        v_sum = pg_valid_f.sum().clamp(min=1.0)
+        adv_mean = (adv * pg_valid_f).sum() / v_sum
+        adv_var = (((adv - adv_mean) ** 2) * pg_valid_f).sum() / v_sum
+        adv_norm = torch.where(pg_valid_b, (adv - adv_mean) / (adv_var.sqrt() + 1e-6), torch.zeros_like(adv))
 
         pool_size = n_valid if use_filtered else N
         self.model.train()
@@ -1365,6 +1381,7 @@ class GPUOnDevicePPOTrainer:
                     cand_mask=cm_mb,
                     m_valid=valid_b[idx],
                     teacher_logits=teacher_logits,
+                    m_pg_valid=pg_valid_b[idx],
                 )
                 loss.backward()
                 gn = torch.nn.utils.clip_grad_norm_(self._trainable_params, self.cfg.max_grad_norm)
@@ -1655,6 +1672,7 @@ def main() -> int:
     ap.add_argument("--init-cvfc", type=str, default=None)
     ap.add_argument("--train-seat0-only", action="store_true", help="Train PPO only on Seat 0 decisions (useful against frozen --opp-cvfc)")
     ap.add_argument("--opp-cvfc", type=str, default=None, help="Optional frozen .cvfc opponent policy for seats != 0")
+    ap.add_argument("--train-subsystems", type=str, default=None, help="Optional comma-separated sub_ids to restrict PPO policy loss (e.g. '4,11' for tactical-only; KL still anchors all subsystems)")
     ap.add_argument("--output-dir", type=str, default=None)
     ap.add_argument("--export-every", type=int, default=10)
     ap.add_argument("--seed", type=int, default=42)
@@ -1680,6 +1698,7 @@ def main() -> int:
         init_cvfc_path=args.init_cvfc,
         train_seat0_only=args.train_seat0_only,
         opp_cvfc_path=args.opp_cvfc,
+        train_subsystems=args.train_subsystems,
         output_dir=args.output_dir,
         export_every=args.export_every,
         seed=args.seed,

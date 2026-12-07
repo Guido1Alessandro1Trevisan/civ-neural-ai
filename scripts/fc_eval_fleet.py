@@ -251,6 +251,7 @@ def _run_shard(
         f"--workers {args.workers_per_vm}",
         f"--work-dir /tmp/fc_fleet_work_{shard_idx}",
         f"--out-dir {rr}/out",
+        "--shard-only",
     ]
     if champion_name:
         cmd_parts.append(f"--champion {rr}/weights/{champion_name}")
@@ -370,6 +371,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--temp", type=float, default=0.0)
     ap.add_argument("--feat-schema", type=int, default=2)
     ap.add_argument("--vms", type=int, default=3, help="Number of 128-vCPU Spot VMs to run in parallel (default 3 = 384 vCPUs)")
+    ap.add_argument("--fleet-offset", type=int, default=0, help="Starting index into DEFAULT_FLEET (for disjoint parallel evals)")
     ap.add_argument("--workers-per-vm", type=int, default=96)
     ap.add_argument("--binary", default=DEFAULT_BIN)
     ap.add_argument("--db-path", default=DEFAULT_DB)
@@ -388,7 +390,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ckpt = Path(args.checkpoint)
     champ = Path(args.champion) if args.champion else None
     run_id = f"{int(time.time())}_{os.getpid()}"
-    target_vms = list(DEFAULT_FLEET[: max(1, min(args.vms, len(DEFAULT_FLEET)))])
+    off = max(0, min(int(args.fleet_offset), len(DEFAULT_FLEET) - 1))
+    target_vms = list(DEFAULT_FLEET[off : off + max(1, min(args.vms, len(DEFAULT_FLEET) - off))])
     started_vms: List[Tuple[str, str]] = []
 
     t0 = time.monotonic()
