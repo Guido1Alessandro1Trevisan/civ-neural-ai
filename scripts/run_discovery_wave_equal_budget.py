@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import gzip
 import hashlib
 import json
 import math
@@ -128,6 +129,19 @@ class BudgetExceededError(RuntimeError):
 
 class FoWIntegrityError(RuntimeError):
     """Raised when a plan proposal violates strict human FoW or `cp_leak == 0`."""
+
+
+class MapLeakageError(ValueError):
+    """Raised when any `(difficulty, map_name, map_seed)` group leaks across train/eval splits."""
+
+
+def make_map_group_key(difficulty: str, map_name: str, seed: int) -> Tuple[str, str, int]:
+    """Canonical map-level identity key `(difficulty, map_name, map_seed)`."""
+    diff_norm = str(difficulty).strip().lower()
+    map_norm = str(map_name).strip()
+    if not diff_norm or not map_norm:
+        raise ValueError(f"Invalid map_group_key components: difficulty={difficulty!r}, map_name={map_name!r}")
+    return (diff_norm, map_norm, int(seed))
 
 
 def validate_seed_disjointness(
@@ -2281,6 +2295,1493 @@ def run_arm2_variance_gated_plan_search(
         "gate_decisions": [d.to_dict() for d in gate_decisions],
         "step_earlier_recommendations": step_earlier_queue,
         "outcomes_by_save": outcomes_by_save,
+    }
+
+
+# ============================================================================
+# 7B. Backward King Science Harvester, 4-Way Defense Plans, Repeatability Gate
+#     & 6-Seat FoW Harvest + Map-Level Train/Eval Grouping
+# ============================================================================
+VERIFIED_KING_SCIENCE_WINS: Tuple[Dict[str, Any], ...] = (
+    {
+        "seed": 810014,
+        "map_name": "Continents.lua",
+        "difficulty": "king",
+        "win_turn": 311,
+        "victory_type": "SPACE",
+        "source": "verified_king_science_win",
+    },
+    {
+        "seed": 810004,
+        "map_name": "Pangaea.lua",
+        "difficulty": "king",
+        "win_turn": 318,
+        "victory_type": "SPACE",
+        "source": "verified_king_science_win",
+    },
+)
+
+DEFAULT_BACKWARD_WIN_OFFSETS: Tuple[int, ...] = (30, 60, 90, 120)
+COORDINATED_4WAY_ARM_NAMES: Tuple[str, ...] = (
+    "ordinary",
+    "buy_defender",
+    "reposition_units",
+    "buy_and_reposition",
+)
+SIX_SEAT_IDS: Tuple[int, ...] = (0, 1, 2, 3, 4, 5)
+
+
+@dataclasses.dataclass(frozen=True)
+class BackwardHarvestSpec:
+    """Backward save-harvest specification stepped back from a verified Official Non-Time win."""
+
+    save_id: str
+    source_seed: int
+    map_name: str
+    difficulty: str
+    handicap: str
+    win_turn: int
+    victory_type: str
+    offset_before_win: int
+    fork_t: int
+    map_group_key: Tuple[str, str, int]
+    group_id: int
+    source: str = "verified_king_science_win"
+
+    def to_starting_position(self) -> StartingPosition:
+        return StartingPosition(
+            save_id=self.save_id,
+            seed=self.source_seed,
+            map_name=self.map_name,
+            difficulty=self.difficulty,
+            handicap=self.handicap,
+            bucket="winnable_close",
+            fork_t=self.fork_t,
+            inflection_t=self.win_turn,
+            offset_before_inflection=self.offset_before_win,
+            group_id=self.group_id,
+            save_path=None,
+            metadata={
+                "source": self.source,
+                "victory_type": self.victory_type,
+                "win_turn": self.win_turn,
+                "map_group_key": list(self.map_group_key),
+                "regime": "peaceful",
+            },
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "save_id": self.save_id,
+            "source_seed": self.source_seed,
+            "map_name": self.map_name,
+            "difficulty": self.difficulty,
+            "handicap": self.handicap,
+            "win_turn": self.win_turn,
+            "victory_type": self.victory_type,
+            "offset_before_win": self.offset_before_win,
+            "fork_t": self.fork_t,
+            "map_group_key": list(self.map_group_key),
+            "group_id": self.group_id,
+            "source": self.source,
+        }
+
+
+def _slug_map_name(map_name: str) -> str:
+    stem = Path(str(map_name)).stem.lower()
+    return "".join(ch if ch.isalnum() else "_" for ch in stem).strip("_") or "map"
+
+
+def build_king_science_backward_specs(
+    *,
+    eval_games_jsonl: Optional[Any] = None,
+    extra_eval_rows: Optional[Sequence[Mapping[str, Any]]] = None,
+    step_offsets: Sequence[int] = DEFAULT_BACKWARD_WIN_OFFSETS,
+    min_fork_turn: int = 15,
+    include_verified_anchors: bool = True,
+    exclude_reserved_seeds: bool = True,
+    difficulty_filter: Optional[Sequence[str]] = None,
+) -> List[BackwardHarvestSpec]:
+    """Build backward save-harvest specs (`T-30, T-60, T-90, T-120`) from verified King Science
+    wins (`810014` Continents T311, `810004` Pangaea T318) plus any additional clean Official
+    Non-Time wins found in `eval_games.jsonl`.
+    """
+    allowed_diffs: Optional[Set[str]] = (
+        {str(d).strip().lower() for d in difficulty_filter if str(d).strip()}
+        if difficulty_filter is not None
+        else None
+    )
+    reserved_seeds: Set[int] = set(FRESH_EVAL_SEEDS) | set(SEALED_DEITY_SEEDS)
+
+    # Keyed by canonical (difficulty, map_name, seed) so duplicates never double-spawn specs
+    anchors: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
+    if include_verified_anchors:
+        for item in VERIFIED_KING_SCIENCE_WINS:
+            diff = str(item["difficulty"]).strip().lower()
+            if allowed_diffs is not None and diff not in allowed_diffs:
+                continue
+            key = make_map_group_key(diff, str(item["map_name"]), int(item["seed"]))
+            anchors[key] = dict(item)
+
+    jsonl_paths: List[Path] = []
+    if eval_games_jsonl is not None:
+        if isinstance(eval_games_jsonl, (str, Path)):
+            jsonl_paths.append(Path(eval_games_jsonl))
+        else:
+            jsonl_paths.extend(Path(p) for p in eval_games_jsonl)
+
+    discovered_rows: List[Mapping[str, Any]] = []
+    for jp in jsonl_paths:
+        if not jp.is_file():
+            continue
+        for line in jp.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, Mapping):
+                discovered_rows.append(obj)
+    if extra_eval_rows:
+        discovered_rows.extend(extra_eval_rows)
+
+    for row in discovered_rows:
+        if int(row.get("rc", 0)) != 0:
+            continue
+        if int(row.get("cp_leak", 0)) != 0:
+            continue
+        is_nt, _is_tm, _is_uf = _classify_eval_row(row)
+        if not is_nt:
+            continue
+        diff = str(row.get("difficulty", row.get("diff", ""))).strip().lower()
+        if diff not in DIFFICULTY_TO_HANDICAP:
+            continue
+        if allowed_diffs is not None and diff not in allowed_diffs:
+            continue
+        mp = str(row.get("map_name", row.get("map", ""))).strip()
+        seed_i = int(row.get("seed", row.get("map_seed", -1)))
+        win_t = int(row.get("win_turn", row.get("end_turn", 0)) or 0)
+        if not mp or seed_i <= 0 or win_t <= int(min_fork_turn):
+            continue
+        if exclude_reserved_seeds and seed_i in reserved_seeds:
+            continue
+        vtype = str(row.get("victory_type", "SPACE")).strip().upper() or "SPACE"
+        key = make_map_group_key(diff, mp, seed_i)
+        if key not in anchors:
+            anchors[key] = {
+                "seed": seed_i,
+                "map_name": mp,
+                "difficulty": diff,
+                "win_turn": win_t,
+                "victory_type": vtype,
+                "source": "eval_games_jsonl",
+            }
+        elif anchors[key]["source"] != "verified_king_science_win" and win_t < int(anchors[key]["win_turn"]):
+            anchors[key]["win_turn"] = win_t
+
+    offsets_clean = tuple(sorted({int(off) for off in step_offsets if int(off) > 0}))
+    specs: List[BackwardHarvestSpec] = []
+    # Keep verified anchors first (in canonical order), then discovered eval_games_jsonl anchors sorted
+    ordered_keys = sorted(
+        anchors.keys(),
+        key=lambda k: (0 if anchors[k]["source"] == "verified_king_science_win" else 1, k[0], k[1], k[2]),
+    )
+    for key in ordered_keys:
+        anc = anchors[key]
+        diff = str(anc["difficulty"])
+        mp = str(anc["map_name"])
+        seed_i = int(anc["seed"])
+        win_t = int(anc["win_turn"])
+        vtype = str(anc["victory_type"])
+        src = str(anc["source"])
+        mp_slug = _slug_map_name(mp)
+        for off in offsets_clean:
+            fork_t = win_t - off
+            if fork_t < int(min_fork_turn):
+                continue
+            sid = f"bwd_{diff}_{mp_slug}_s{seed_i}_w{win_t}_m{off}_t{fork_t}"
+            gid = _deterministic_group_id(sid, seed_i, fork_t)
+            specs.append(
+                BackwardHarvestSpec(
+                    save_id=sid,
+                    source_seed=seed_i,
+                    map_name=mp,
+                    difficulty=diff,
+                    handicap=DIFFICULTY_TO_HANDICAP[diff],
+                    win_turn=win_t,
+                    victory_type=vtype,
+                    offset_before_win=off,
+                    fork_t=fork_t,
+                    map_group_key=key,
+                    group_id=gid,
+                    source=src,
+                )
+            )
+    return specs
+
+
+# ----------------------------------------------------------------------------
+# Explicit 4-Way Coordinated Defense Comparison
+# ----------------------------------------------------------------------------
+def _infer_position_regime(pos: StartingPosition) -> str:
+    explicit = str(pos.metadata.get("regime", "")).strip().lower()
+    if explicit in ("threatened", "peaceful"):
+        return explicit
+    if pos.bucket == "threatened_defense":
+        return "threatened"
+    return "peaceful"
+
+
+@dataclasses.dataclass(frozen=True)
+class CoordinatedDefenseArm:
+    """One arm inside the explicit 4-way coordinated defense comparison under strict FoW."""
+
+    arm_name: str  # "ordinary" | "buy_defender" | "reposition_units" | "buy_and_reposition"
+    plan_id: int
+    save_id: str
+    seed: int
+    map_name: str
+    difficulty: str
+    handicap: str
+    bucket: str
+    position_regime: str  # "threatened" | "peaceful"
+    fork_t: int
+    rng_seed: int
+    map_group_key: Tuple[str, str, int]
+    base_checkpoint: str
+    shared_start_signature: str
+    enable_defender_acquisition: bool
+    enable_unit_reposition: bool
+    target_subsystems: Tuple[int, ...]
+    proposal: FoWPlanProposal
+
+    def to_runtime_env(
+        self,
+        pos: StartingPosition,
+        *,
+        fct1_path: Optional[str] = None,
+        audit_path: Optional[str] = None,
+    ) -> Dict[str, str]:
+        if pos.save_id != self.save_id or pos.seed != self.seed or pos.fork_t != self.fork_t:
+            raise ValueError(
+                f"Position mismatch for 4-way arm {self.arm_name}: "
+                f"expected ({self.save_id}, s={self.seed}, t={self.fork_t}), "
+                f"got ({pos.save_id}, s={pos.seed}, t={pos.fork_t})"
+            )
+        env = self.proposal.to_runtime_env(
+            pos,
+            base_checkpoint=self.base_checkpoint,
+            fct1_path=fct1_path,
+            audit_path=audit_path,
+            wave_seed=self.rng_seed,
+        )
+        verify_strict_fow_env(env)
+        return env
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "arm_name": self.arm_name,
+            "plan_id": self.plan_id,
+            "save_id": self.save_id,
+            "seed": self.seed,
+            "map_name": self.map_name,
+            "difficulty": self.difficulty,
+            "handicap": self.handicap,
+            "bucket": self.bucket,
+            "position_regime": self.position_regime,
+            "fork_t": self.fork_t,
+            "rng_seed": self.rng_seed,
+            "map_group_key": list(self.map_group_key),
+            "base_checkpoint": self.base_checkpoint,
+            "shared_start_signature": self.shared_start_signature,
+            "enable_defender_acquisition": self.enable_defender_acquisition,
+            "enable_unit_reposition": self.enable_unit_reposition,
+            "target_subsystems": list(self.target_subsystems),
+            "proposal": dataclasses.asdict(self.proposal),
+        }
+
+
+@dataclasses.dataclass(frozen=True)
+class Coordinated4WayComparison:
+    """Matched 4-arm comparison under identical starting conditions for one `(position, rng_seed)`."""
+
+    save_id: str
+    seed: int
+    map_name: str
+    difficulty: str
+    bucket: str
+    position_regime: str  # "threatened" | "peaceful"
+    fork_t: int
+    rng_seed: int
+    map_group_key: Tuple[str, str, int]
+    base_checkpoint: str
+    shared_start_signature: str
+    arms: Tuple[CoordinatedDefenseArm, ...]
+
+    @property
+    def by_arm(self) -> Dict[str, CoordinatedDefenseArm]:
+        return {a.arm_name: a for a in self.arms}
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "save_id": self.save_id,
+            "seed": self.seed,
+            "map_name": self.map_name,
+            "difficulty": self.difficulty,
+            "bucket": self.bucket,
+            "position_regime": self.position_regime,
+            "fork_t": self.fork_t,
+            "rng_seed": self.rng_seed,
+            "map_group_key": list(self.map_group_key),
+            "base_checkpoint": self.base_checkpoint,
+            "shared_start_signature": self.shared_start_signature,
+            "arms": [a.to_dict() for a in self.arms],
+        }
+
+
+def build_coordinated_4way_plans(
+    positions: Any,
+    *,
+    base_checkpoint: str = DEFAULT_ARM_D_CHECKPOINT,
+    rng_seeds: Sequence[int] = (42,),
+    require_both_regimes: bool = False,
+    defender_checkpoint: Optional[str] = None,
+    reposition_checkpoint: Optional[str] = None,
+    coordinated_checkpoint: Optional[str] = None,
+) -> List[Coordinated4WayComparison]:
+    """Construct the exact 4-arm comparison under identical starting conditions on both
+    threatened AND peaceful positions:
+      1. `ordinary`           (frozen Arm D deterministic control)
+      2. `buy_defender`       (produce/buy defender only: CITY_PRODUCTION=1, PURCHASE=3)
+      3. `reposition_units`   (reposition existing units only: MIL_OP=10, UNIT_ORDER=11)
+      4. `buy_and_reposition` (coordinated defender production/purchase + tactical repositioning)
+    """
+    pos_list: List[StartingPosition] = (
+        [positions] if isinstance(positions, StartingPosition) else list(positions)
+    )
+    if not pos_list:
+        raise ValueError("build_coordinated_4way_plans requires at least one StartingPosition")
+    clean_rng_seeds = [int(s) for s in rng_seeds]
+    if not clean_rng_seeds:
+        raise ValueError("rng_seeds must be non-empty")
+
+    regimes_present = {_infer_position_regime(p) for p in pos_list}
+    if require_both_regimes and not {"threatened", "peaceful"}.issubset(regimes_present):
+        raise ValueError(
+            "build_coordinated_4way_plans(require_both_regimes=True) requires BOTH "
+            f"'threatened' and 'peaceful' positions; got regimes={sorted(regimes_present)}"
+        )
+
+    arm_specs: Tuple[Tuple[int, str, bool, bool, Tuple[int, ...], float, float, int, Optional[str], str], ...] = (
+        (
+            0,
+            "ordinary",
+            False,
+            False,
+            (),
+            0.00,
+            0.00,
+            1001,
+            None,
+            "Frozen Arm D deterministic control under strict FoW",
+        ),
+        (
+            1,
+            "buy_defender",
+            True,
+            False,
+            (1, 3),
+            0.22,
+            0.06,
+            2003,
+            defender_checkpoint,
+            "Produce/buy defender only (CITY_PRODUCTION + PURCHASE) under strict FoW",
+        ),
+        (
+            2,
+            "reposition_units",
+            False,
+            True,
+            (10, 11),
+            0.24,
+            0.04,
+            3007,
+            reposition_checkpoint,
+            "Reposition existing units only (MIL_OP + UNIT_ORDER) under strict FoW",
+        ),
+        (
+            3,
+            "buy_and_reposition",
+            True,
+            True,
+            (1, 3, 10, 11),
+            0.28,
+            0.08,
+            4009,
+            coordinated_checkpoint,
+            "Coordinated defender acquisition + tactical repositioning under strict FoW",
+        ),
+    )
+
+    comparisons: List[Coordinated4WayComparison] = []
+    for pos in pos_list:
+        regime = _infer_position_regime(pos)
+        mkey = make_map_group_key(pos.difficulty, pos.map_name, pos.seed)
+        for rseed in clean_rng_seeds:
+            sig_payload = json.dumps(
+                {
+                    "save_id": pos.save_id,
+                    "save_path": pos.save_path or "",
+                    "seed": pos.seed,
+                    "map_name": pos.map_name,
+                    "difficulty": pos.difficulty,
+                    "handicap": pos.handicap,
+                    "fork_t": pos.fork_t,
+                    "base_checkpoint": str(base_checkpoint),
+                    "rng_seed": rseed,
+                },
+                sort_keys=True,
+            )
+            shared_sig = hashlib.sha256(sig_payload.encode("utf-8")).hexdigest()[:16]
+
+            built_arms: List[CoordinatedDefenseArm] = []
+            for (
+                pid,
+                arm_name,
+                en_def,
+                en_repo,
+                subs,
+                temp,
+                macro_eps,
+                salt,
+                w_ovr,
+                desc,
+            ) in arm_specs:
+                prop = FoWPlanProposal(
+                    plan_id=pid,
+                    name=arm_name,
+                    phase=(1 if pid < 2 else 2),
+                    temp=temp,
+                    macro_eps=macro_eps,
+                    seed_salt=salt,
+                    description=desc,
+                    weights_override=w_ovr,
+                )
+                built_arms.append(
+                    CoordinatedDefenseArm(
+                        arm_name=arm_name,
+                        plan_id=pid,
+                        save_id=pos.save_id,
+                        seed=pos.seed,
+                        map_name=pos.map_name,
+                        difficulty=pos.difficulty,
+                        handicap=pos.handicap,
+                        bucket=pos.bucket,
+                        position_regime=regime,
+                        fork_t=pos.fork_t,
+                        rng_seed=rseed,
+                        map_group_key=mkey,
+                        base_checkpoint=str(base_checkpoint),
+                        shared_start_signature=shared_sig,
+                        enable_defender_acquisition=en_def,
+                        enable_unit_reposition=en_repo,
+                        target_subsystems=subs,
+                        proposal=prop,
+                    )
+                )
+            comparisons.append(
+                Coordinated4WayComparison(
+                    save_id=pos.save_id,
+                    seed=pos.seed,
+                    map_name=pos.map_name,
+                    difficulty=pos.difficulty,
+                    bucket=pos.bucket,
+                    position_regime=regime,
+                    fork_t=pos.fork_t,
+                    rng_seed=rseed,
+                    map_group_key=mkey,
+                    base_checkpoint=str(base_checkpoint),
+                    shared_start_signature=shared_sig,
+                    arms=tuple(built_arms),
+                )
+            )
+    return comparisons
+
+
+# ----------------------------------------------------------------------------
+# Mandatory Repeatability Gate + Helped-vs-Wasteful Headline Summary
+# ----------------------------------------------------------------------------
+@dataclasses.dataclass(frozen=True)
+class RepeatabilityTrial:
+    """One matched `(control, candidate)` rerun on one save with one fresh `rng_seed`."""
+
+    decision_label: str
+    save_id: str
+    difficulty: str
+    map_name: str
+    map_seed: int
+    rng_seed: int
+    position_regime: str  # "threatened" | "peaceful" | "winnable_close"
+    control: PlanRolloutOutcome
+    candidate: PlanRolloutOutcome
+
+    @property
+    def map_group_key(self) -> Tuple[str, str, int]:
+        return make_map_group_key(self.difficulty, self.map_name, self.map_seed)
+
+    @property
+    def is_clean_fow(self) -> bool:
+        return self.control.is_clean_fow and self.candidate.is_clean_fow
+
+
+@dataclasses.dataclass(frozen=True)
+class RepeatabilityGateConfig:
+    """Strict repeatability requirements before admitting pairs for distillation."""
+
+    min_fresh_rng_seeds: int = 2
+    min_independent_maps: int = 2
+    min_rng_pass_fraction: float = 0.66
+    min_science_hurt: float = 15.0
+    min_bankrupt_hurt: int = 3
+    allow_survival_evidence_admission: bool = False
+
+
+def _official_win_tier(outcome: PlanRolloutOutcome) -> int:
+    """Strict official-win tier: 2=Non-Time Win, 1=Time Win, 0=Loss (survived OR eliminated)."""
+    if outcome.is_official_non_time_win:
+        return 2
+    if outcome.is_time_win:
+        return 1
+    return 0
+
+
+def classify_matched_trial(
+    trial: RepeatabilityTrial,
+    *,
+    cfg: RepeatabilityGateConfig = RepeatabilityGateConfig(),
+) -> Dict[str, Any]:
+    """Classify one matched trial, strictly separating Official Win Flips from Survival Evidence.
+
+    Critical invariant: when BOTH plans lose, saving the capital is logged strictly as
+    `survival_evidence` (`saved_capital_improved=True`), NEVER as an official win flip;
+    `win_comparison` remains `"tie"`.
+    """
+    ctrl = trial.control
+    cand = trial.candidate
+    ctrl_tier = _official_win_tier(ctrl)
+    cand_tier = _official_win_tier(cand)
+
+    if cand_tier > ctrl_tier:
+        win_comparison = "win_gain"
+        official_win_flip = True
+        official_non_time_flip = bool(cand.is_official_non_time_win and not ctrl.is_official_non_time_win)
+    elif cand_tier < ctrl_tier:
+        win_comparison = "win_loss"
+        official_win_flip = False
+        official_non_time_flip = False
+    else:
+        win_comparison = "tie"
+        official_win_flip = False
+        official_non_time_flip = False
+
+    both_lost = (ctrl_tier == 0) and (cand_tier == 0)
+    ctrl_cap_ok = bool(ctrl.alive and ctrl.capital_saved)
+    cand_cap_ok = bool(cand.alive and cand.capital_saved)
+
+    saved_capital_improved = bool(both_lost and cand_cap_ok and not ctrl_cap_ok)
+    saved_capital_regressed = bool(both_lost and ctrl_cap_ok and not cand_cap_ok)
+    if saved_capital_improved:
+        survival_evidence = "capital_saved_gain"
+    elif saved_capital_regressed:
+        survival_evidence = "capital_saved_loss"
+    else:
+        survival_evidence = "none"
+
+    sci_delta = float(cand.science) - float(ctrl.science)
+    bankrupt_delta = int(cand.bankrupt_turns) - int(ctrl.bankrupt_turns)
+    score_delta = compute_plan_outcome_score(cand) - compute_plan_outcome_score(ctrl)
+
+    hurt_reasons: List[str] = []
+    if win_comparison == "win_loss":
+        hurt_reasons.append("lost_official_win")
+    if sci_delta <= -float(cfg.min_science_hurt):
+        hurt_reasons.append(f"hurt_science({sci_delta:+.1f})")
+    if bankrupt_delta >= int(cfg.min_bankrupt_hurt):
+        hurt_reasons.append(f"hurt_solvency(+{bankrupt_delta}bankrupt_turns)")
+    if saved_capital_regressed:
+        hurt_reasons.append("lost_capital")
+
+    is_peaceful = str(trial.position_regime).strip().lower() == "peaceful"
+    hurt_on_peaceful = bool(is_peaceful and len(hurt_reasons) > 0)
+
+    return {
+        "decision_label": trial.decision_label,
+        "save_id": trial.save_id,
+        "map_group_key": list(trial.map_group_key),
+        "rng_seed": int(trial.rng_seed),
+        "position_regime": str(trial.position_regime).strip().lower(),
+        "win_comparison": win_comparison,
+        "official_win_flip": official_win_flip,
+        "official_non_time_flip": official_non_time_flip,
+        "both_lost": both_lost,
+        "survival_evidence": survival_evidence,
+        "saved_capital_improved": saved_capital_improved,
+        "saved_capital_regressed": saved_capital_regressed,
+        "counted_as_official_win_flip": official_win_flip,
+        "science_delta": round(sci_delta, 2),
+        "bankrupt_turns_delta": bankrupt_delta,
+        "score_delta": round(score_delta, 4),
+        "hurt_on_peaceful": hurt_on_peaceful,
+        "hurt_reasons": hurt_reasons,
+    }
+
+
+def verify_plan_repeatability(
+    trials: Sequence[RepeatabilityTrial],
+    *,
+    cfg: RepeatabilityGateConfig = RepeatabilityGateConfig(),
+) -> Dict[str, Any]:
+    """Enforce mandatory repeatability across BOTH fresh RNG seeds AND independent maps
+    `(difficulty, map_name, map_seed)` before admitting any contrastive pair for distillation.
+
+    Explicitly separates official win flips from capital-saved survival evidence (when both
+    plans lose, a saved capital stays a win `"tie"` and is logged under `survival_evidence`).
+    """
+    disqualified_leaks = 0
+    # Deduplicate (decision_label, save_id, rng_seed) so duplicate RNG seeds never inflate count
+    deduped: Dict[Tuple[str, str, int], RepeatabilityTrial] = {}
+    duplicate_rng_skipped = 0
+    for tr in trials:
+        if not tr.is_clean_fow:
+            disqualified_leaks += 1
+            continue
+        k = (str(tr.decision_label), str(tr.save_id), int(tr.rng_seed))
+        if k in deduped:
+            duplicate_rng_skipped += 1
+            continue
+        deduped[k] = tr
+
+    # Group clean trials by (decision_label, save_id)
+    by_dec_save: Dict[Tuple[str, str], List[Tuple[RepeatabilityTrial, Dict[str, Any]]]] = {}
+    peaceful_by_dec: Dict[str, List[Dict[str, Any]]] = {}
+    for tr in deduped.values():
+        cls = classify_matched_trial(tr, cfg=cfg)
+        by_dec_save.setdefault((tr.decision_label, tr.save_id), []).append((tr, cls))
+        if cls["position_regime"] == "peaceful":
+            peaceful_by_dec.setdefault(tr.decision_label, []).append(cls)
+
+    save_reports: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    dec_win_flip_maps: Dict[str, Set[Tuple[str, str, int]]] = {}
+    dec_survival_maps: Dict[str, Set[Tuple[str, str, int]]] = {}
+    dec_threatened_helped_maps: Dict[str, Set[Tuple[str, str, int]]] = {}
+    dec_save_keys: Dict[str, List[Tuple[str, str]]] = {}
+    survival_evidence_log: List[Dict[str, Any]] = []
+
+    for (dec, sid), items in sorted(by_dec_save.items()):
+        dec_save_keys.setdefault(dec, []).append((dec, sid))
+        mkey = items[0][0].map_group_key
+        regime = items[0][1]["position_regime"]
+        rng_seeds_seen = sorted({int(tr.rng_seed) for tr, _ in items})
+        n_rng = len(rng_seeds_seen)
+
+        n_win_gain = sum(1 for _, c in items if c["win_comparison"] == "win_gain")
+        n_win_loss = sum(1 for _, c in items if c["win_comparison"] == "win_loss")
+        n_win_tie = sum(1 for _, c in items if c["win_comparison"] == "tie")
+        n_non_time_flip = sum(1 for _, c in items if c["official_non_time_flip"])
+        n_surv_gain = sum(1 for _, c in items if c["saved_capital_improved"])
+        n_surv_loss = sum(1 for _, c in items if c["saved_capital_regressed"])
+        mean_score_d = sum(float(c["score_delta"]) for _, c in items) / max(1, n_rng)
+        mean_sci_d = sum(float(c["science_delta"]) for _, c in items) / max(1, n_rng)
+        mean_bankr_d = sum(int(c["bankrupt_turns_delta"]) for _, c in items) / max(1, n_rng)
+
+        win_pass_rate = float(n_win_gain) / float(max(1, n_rng))
+        surv_pass_rate = float(n_surv_gain) / float(max(1, n_rng))
+
+        enough_rng = n_rng >= int(cfg.min_fresh_rng_seeds)
+        reliable_win_flip = bool(
+            enough_rng and (n_win_loss == 0) and (win_pass_rate >= float(cfg.min_rng_pass_fraction))
+        )
+        reliable_survival = bool(
+            (not reliable_win_flip)
+            and enough_rng
+            and (n_win_loss == 0)
+            and (n_surv_loss == 0)
+            and (surv_pass_rate >= float(cfg.min_rng_pass_fraction))
+        )
+
+        # Log capital-saved survival evidence explicitly (with win_comparison=="tie")
+        if n_surv_gain > 0:
+            survival_evidence_log.append(
+                {
+                    "decision_label": dec,
+                    "save_id": sid,
+                    "map_group_key": list(mkey),
+                    "position_regime": regime,
+                    "win_comparison": "tie",
+                    "counted_as_official_win_flip": False,
+                    "n_fresh_rng_seeds": n_rng,
+                    "n_saved_capital_gains": n_surv_gain,
+                    "reliable_across_rng": reliable_survival,
+                    "evidence_type": "survival_evidence",
+                }
+            )
+
+        if reliable_win_flip:
+            dec_win_flip_maps.setdefault(dec, set()).add(mkey)
+            if regime == "threatened":
+                dec_threatened_helped_maps.setdefault(dec, set()).add(mkey)
+        elif reliable_survival:
+            dec_survival_maps.setdefault(dec, set()).add(mkey)
+            if regime == "threatened":
+                dec_threatened_helped_maps.setdefault(dec, set()).add(mkey)
+
+        save_reports[(dec, sid)] = {
+            "decision_label": dec,
+            "save_id": sid,
+            "map_group_key": list(mkey),
+            "position_regime": regime,
+            "fresh_rng_seeds": rng_seeds_seen,
+            "n_fresh_rng_seeds": n_rng,
+            "n_win_gain": n_win_gain,
+            "n_win_loss": n_win_loss,
+            "n_win_tie": n_win_tie,
+            "n_non_time_flip": n_non_time_flip,
+            "n_survival_gain": n_surv_gain,
+            "n_survival_loss": n_surv_loss,
+            "win_pass_rate": round(win_pass_rate, 4),
+            "survival_pass_rate": round(surv_pass_rate, 4),
+            "mean_score_delta": round(mean_score_d, 4),
+            "mean_science_delta": round(mean_sci_d, 2),
+            "mean_bankrupt_turns_delta": round(mean_bankr_d, 2),
+            "reliable_win_flip_on_save": reliable_win_flip,
+            "reliable_survival_evidence_on_save": reliable_survival,
+            # Filled in cross-map pass below
+            "admitted_for_distillation": False,
+            "admission_tier": "rejected",
+            "rejection_reasons": [],
+        }
+
+    # Cross-map independence verification per decision_label
+    decision_reports: Dict[str, Dict[str, Any]] = {}
+    admitted_win_flip_save_keys: List[Dict[str, str]] = []
+    admitted_survival_save_keys: List[Dict[str, str]] = []
+    admitted_save_keys: List[Dict[str, str]] = []
+    rejected_save_keys: List[Dict[str, Any]] = []
+    all_reliable_win_flip_maps: Set[Tuple[str, str, int]] = set()
+    all_reliable_survival_maps: Set[Tuple[str, str, int]] = set()
+
+    for dec in sorted(dec_save_keys.keys()):
+        wf_maps = dec_win_flip_maps.get(dec, set())
+        sv_maps = dec_survival_maps.get(dec, set())
+        all_reliable_win_flip_maps.update(wf_maps)
+        all_reliable_survival_maps.update(sv_maps)
+
+        win_maps_ok = len(wf_maps) >= int(cfg.min_independent_maps)
+        surv_maps_ok = len(sv_maps) >= int(cfg.min_independent_maps)
+        combined_help_maps = wf_maps | sv_maps
+        combined_maps_ok = len(combined_help_maps) >= int(cfg.min_independent_maps)
+
+        for key in dec_save_keys[dec]:
+            sr = save_reports[key]
+            reasons: List[str] = []
+            if sr["n_fresh_rng_seeds"] < int(cfg.min_fresh_rng_seeds):
+                reasons.append(
+                    f"insufficient_fresh_rng_seeds({sr['n_fresh_rng_seeds']}<{cfg.min_fresh_rng_seeds})"
+                )
+            if sr["n_win_loss"] > 0:
+                reasons.append(f"win_regression_detected(n_win_loss={sr['n_win_loss']})")
+
+            if sr["reliable_win_flip_on_save"]:
+                if win_maps_ok:
+                    sr["admitted_for_distillation"] = True
+                    sr["admission_tier"] = "official_win_flip"
+                    rec_key = {"decision_label": dec, "save_id": sr["save_id"], "evidence_type": "official_win_flip"}
+                    admitted_win_flip_save_keys.append(rec_key)
+                    admitted_save_keys.append(rec_key)
+                else:
+                    reasons.append(
+                        f"insufficient_independent_maps_for_win_flip({len(wf_maps)}<{cfg.min_independent_maps})"
+                    )
+            elif sr["reliable_survival_evidence_on_save"]:
+                if surv_maps_ok and cfg.allow_survival_evidence_admission:
+                    sr["admitted_for_distillation"] = True
+                    sr["admission_tier"] = "survival_evidence"
+                    rec_key = {"decision_label": dec, "save_id": sr["save_id"], "evidence_type": "survival_evidence"}
+                    admitted_survival_save_keys.append(rec_key)
+                    admitted_save_keys.append(rec_key)
+                elif not surv_maps_ok:
+                    reasons.append(
+                        f"insufficient_independent_maps_for_survival({len(sv_maps)}<{cfg.min_independent_maps})"
+                    )
+                else:
+                    reasons.append("survival_evidence_only_not_official_win_flip")
+            else:
+                if not reasons:
+                    reasons.append("failed_rng_consistency_no_reliable_gain")
+
+            sr["rejection_reasons"] = reasons
+            if not sr["admitted_for_distillation"]:
+                rejected_save_keys.append(
+                    {
+                        "decision_label": dec,
+                        "save_id": sr["save_id"],
+                        "map_group_key": sr["map_group_key"],
+                        "reasons": reasons,
+                    }
+                )
+
+        # Aggregate peaceful harm stats for this decision
+        p_trials = peaceful_by_dec.get(dec, [])
+        p_hurt = [c for c in p_trials if c["hurt_on_peaceful"]]
+        p_hurt_maps = {tuple(c["map_group_key"]) for c in p_hurt}
+        p_harm_reasons: Set[str] = set()
+        for c in p_hurt:
+            for r in c["hurt_reasons"]:
+                p_harm_reasons.add(r.split("(")[0])
+
+        sr_list = [save_reports[k] for k in dec_save_keys[dec]]
+        decision_reports[dec] = {
+            "decision_label": dec,
+            "n_saves_tested": len(sr_list),
+            "n_independent_maps_win_flip": len(wf_maps),
+            "n_independent_maps_survival_evidence": len(sv_maps),
+            "n_independent_maps_total_helped": len(combined_help_maps),
+            "independent_maps_win_flip": [list(m) for m in sorted(wf_maps)],
+            "independent_maps_survival_evidence": [list(m) for m in sorted(sv_maps)],
+            "passed_official_win_flip_gate": win_maps_ok,
+            "passed_survival_evidence_gate": surv_maps_ok,
+            "reliably_helped": bool(win_maps_ok or surv_maps_ok or combined_maps_ok),
+            "also_helped_on_threatened": len(dec_threatened_helped_maps.get(dec, set())) > 0,
+            "mean_score_delta": round(
+                sum(float(s["mean_score_delta"]) for s in sr_list) / max(1, len(sr_list)), 4
+            ),
+            "fresh_rng_win_pass_rate": round(
+                sum(float(s["win_pass_rate"]) for s in sr_list) / max(1, len(sr_list)), 4
+            ),
+            "fresh_rng_survival_pass_rate": round(
+                sum(float(s["survival_pass_rate"]) for s in sr_list) / max(1, len(sr_list)), 4
+            ),
+            "peaceful_n_trials": len(p_trials),
+            "peaceful_n_hurt_trials": len(p_hurt),
+            "peaceful_n_independent_maps_hurt": len(p_hurt_maps),
+            "peaceful_hurt_maps": [list(m) for m in sorted(p_hurt_maps)],
+            "peaceful_mean_science_delta": round(
+                sum(float(c["science_delta"]) for c in p_trials) / max(1, len(p_trials)), 2
+            ) if p_trials else 0.0,
+            "peaceful_mean_bankrupt_turns_delta": round(
+                sum(int(c["bankrupt_turns_delta"]) for c in p_trials) / max(1, len(p_trials)), 2
+            ) if p_trials else 0.0,
+            "peaceful_win_losses": sum(1 for c in p_trials if c["win_comparison"] == "win_loss"),
+            "peaceful_harm_reasons": sorted(p_harm_reasons),
+            "is_wasteful_on_peaceful": len(p_hurt) > 0,
+        }
+
+    return {
+        "gate_config": dataclasses.asdict(cfg),
+        "n_trials_total": len(trials),
+        "n_trials_clean_unique": len(deduped),
+        "duplicate_rng_trials_skipped": duplicate_rng_skipped,
+        "disqualified_leak_trials": disqualified_leaks,
+        "n_independent_maps_with_reliable_outcome_flip": len(all_reliable_win_flip_maps),
+        "independent_maps_with_reliable_outcome_flip": [list(m) for m in sorted(all_reliable_win_flip_maps)],
+        "n_independent_maps_with_reliable_survival_evidence": len(all_reliable_survival_maps),
+        "independent_maps_with_reliable_survival_evidence": [list(m) for m in sorted(all_reliable_survival_maps)],
+        "admitted_save_keys": admitted_save_keys,
+        "admitted_win_flip_save_keys": admitted_win_flip_save_keys,
+        "admitted_survival_evidence_save_keys": admitted_survival_save_keys,
+        "rejected_save_keys": rejected_save_keys,
+        "survival_evidence_log": survival_evidence_log,
+        "save_reports": [save_reports[k] for k in sorted(save_reports.keys())],
+        "decision_reports": decision_reports,
+    }
+
+
+def filter_pairs_by_repeatability(
+    pairs: Sequence[ContrastivePlanPair],
+    repeatability_report: Mapping[str, Any],
+) -> Tuple[List[ContrastivePlanPair], List[ContrastivePlanPair]]:
+    """Keep ONLY `ContrastivePlanPair`s whose `(winner.plan_name, save_id)` passed the repeatability gate."""
+    admitted: Set[Tuple[str, str]] = {
+        (str(item["decision_label"]), str(item["save_id"]))
+        for item in repeatability_report.get("admitted_save_keys", ())
+    }
+    kept: List[ContrastivePlanPair] = []
+    blocked: List[ContrastivePlanPair] = []
+    for pr in pairs:
+        if (str(pr.winner.plan_name), str(pr.save_id)) in admitted:
+            kept.append(pr)
+        else:
+            blocked.append(pr)
+    return kept, blocked
+
+
+def summarize_helped_vs_wasteful(
+    report_or_trials: Any,
+    *,
+    cfg: RepeatabilityGateConfig = RepeatabilityGateConfig(),
+) -> Dict[str, Any]:
+    """Emit the structured headline summary answering the owner's report question:
+      1. `n_independent_maps_with_reliable_outcome_flip`
+      2. `reliably_helped_decisions` (repeatedly improved outcome/survival across fresh RNG + independent maps)
+      3. `wasteful_decisions` (when the same decision hurt science/solvency/wins on peaceful positions)
+    """
+    if isinstance(report_or_trials, Mapping) and "decision_reports" in report_or_trials:
+        rep = report_or_trials
+    else:
+        rep = verify_plan_repeatability(report_or_trials, cfg=cfg)
+
+    reliably_helped: List[Dict[str, Any]] = []
+    wasteful: List[Dict[str, Any]] = []
+
+    for dec, dr in sorted(rep["decision_reports"].items()):
+        if dr["reliably_helped"]:
+            if dr["passed_official_win_flip_gate"] and dr["passed_survival_evidence_gate"]:
+                ev_type = "official_win_flip_and_survival_evidence"
+            elif dr["passed_official_win_flip_gate"]:
+                ev_type = "official_win_flip"
+            elif dr["passed_survival_evidence_gate"]:
+                ev_type = "survival_evidence"
+            else:
+                ev_type = "mixed_win_flip_and_survival_evidence"
+            reliably_helped.append(
+                {
+                    "decision_label": dec,
+                    "evidence_type": ev_type,
+                    "n_independent_maps_win_flip": int(dr["n_independent_maps_win_flip"]),
+                    "n_independent_maps_survival_evidence": int(dr["n_independent_maps_survival_evidence"]),
+                    "independent_maps_win_flip": list(dr["independent_maps_win_flip"]),
+                    "independent_maps_survival_evidence": list(dr["independent_maps_survival_evidence"]),
+                    "fresh_rng_win_pass_rate": float(dr["fresh_rng_win_pass_rate"]),
+                    "fresh_rng_survival_pass_rate": float(dr["fresh_rng_survival_pass_rate"]),
+                    "mean_score_delta": float(dr["mean_score_delta"]),
+                }
+            )
+
+        if dr["is_wasteful_on_peaceful"]:
+            wasteful.append(
+                {
+                    "decision_label": dec,
+                    "also_helped_on_threatened": bool(dr["also_helped_on_threatened"]),
+                    "also_reliably_helped": bool(dr["reliably_helped"]),
+                    "n_peaceful_trials": int(dr["peaceful_n_trials"]),
+                    "n_peaceful_hurt_trials": int(dr["peaceful_n_hurt_trials"]),
+                    "n_peaceful_independent_maps_hurt": int(dr["peaceful_n_independent_maps_hurt"]),
+                    "peaceful_hurt_maps": list(dr["peaceful_hurt_maps"]),
+                    "mean_peaceful_science_delta": float(dr["peaceful_mean_science_delta"]),
+                    "mean_peaceful_bankrupt_turns_delta": float(dr["peaceful_mean_bankrupt_turns_delta"]),
+                    "peaceful_win_losses": int(dr["peaceful_win_losses"]),
+                    "harm_reasons": list(dr["peaceful_harm_reasons"]),
+                }
+            )
+
+    n_win_flip_maps = int(rep["n_independent_maps_with_reliable_outcome_flip"])
+    n_surv_maps = int(rep["n_independent_maps_with_reliable_survival_evidence"])
+    return {
+        "n_independent_maps_with_reliable_outcome_flip": n_win_flip_maps,
+        "n_independent_maps_with_reliable_survival_evidence": n_surv_maps,
+        "reliably_helped_decisions": reliably_helped,
+        "wasteful_decisions": wasteful,
+        "survival_evidence": list(rep.get("survival_evidence_log", ())),
+        "admitted_for_distillation_count": len(rep.get("admitted_save_keys", ())),
+        "rejected_fluke_count": len(rep.get("rejected_save_keys", ())),
+        "headline_verdict": (
+            f"reliable_outcome_flip_maps={n_win_flip_maps}, "
+            f"reliable_survival_maps={n_surv_maps}, "
+            f"reliably_helped={len(reliably_helped)}, "
+            f"wasteful_on_peaceful={len(wasteful)}"
+        ),
+    }
+
+
+# ----------------------------------------------------------------------------
+# 6-Seat Neural Self-Play FoW Harvest & Strict Map-Level Train/Eval Grouping
+# ----------------------------------------------------------------------------
+def build_six_seat_selfplay_env(
+    *,
+    checkpoint: str,
+    seed: int,
+    difficulty: str = "king",
+    temp: float = 0.15,
+    fct1_path: Optional[str] = None,
+    audit_path: Optional[str] = None,
+) -> Dict[str, str]:
+    """Build strict-FoW 6-seat neural self-play env (`CIV5_FULL_CONTROL_MASK=63`, all seats 0..5)."""
+    diff_norm = str(difficulty).strip().lower()
+    if diff_norm not in DIFFICULTY_TO_HANDICAP:
+        raise ValueError(f"Unknown difficulty for 6-seat self-play: {difficulty!r}")
+    env: Dict[str, str] = {
+        "CIV5_FC_WEIGHTS": str(checkpoint),
+        "CIV5_FC_FEAT_SCHEMA": "2",
+        "CIV5_FC_TEMP": f"{float(temp):.4f}",
+        "CIV5_FC_SEED": str(int(seed)),
+        "CIV5_FC_STRICT_AUDIT": "1",
+        "CIV5_FC_RECORD_SEAT0_ONLY": "0",
+        "CIV5_FULL_CONTROL_MASK": "63",
+    }
+    if fct1_path:
+        env["CIV5_FC_FCT1_PATH"] = str(fct1_path)
+    if audit_path:
+        env["CIV5_FC_AUDIT_PATH"] = str(audit_path)
+    verify_strict_fow_env(env)
+    return env
+
+
+def _parse_six_seat_fct1_examples(
+    fct1_path: Path,
+    *,
+    map_group_key: Tuple[str, str, int],
+    difficulty: str,
+    map_name: str,
+    map_seed: int,
+    save_id: str,
+    fork_t: int,
+    expected_seats: Set[int],
+    seat_returns: Optional[Mapping[int, Mapping[int, float]]] = None,
+    unit_order_keep_prob: float = 1.0,
+    micro_keep_prob: float = 1.0,
+    rng: np.random.Generator,
+) -> List[Dict[str, Any]]:
+    """Parse per-seat FoW examples (`seat_id in 0..5`) from a 6-seat `.fct1(.gz)` recording.
+
+    Strictly keys world frames by `(seat_id, w_epoch)` so no seat can ever read another
+    seat's Fog-of-War world frame.
+    """
+    raw = gzip.open(fct1_path, "rb").read() if str(fct1_path).endswith(".gz") else fct1_path.read_bytes()
+    mv = memoryview(raw)
+    n_bytes = len(mv)
+    if n_bytes < bm._HDR.size:
+        return []
+    magic, ver, dw, dc, fdtype, _ = bm._HDR.unpack_from(mv, 0)
+    if magic != bm.FCT1_MAGIC or ver != bm.FCT1_VERSION or dw != bm.D_WORLD_IN or dc != bm.D_CAND_IN:
+        return []
+    is_fp16 = fdtype == bm.FCT1_DTYPE_FP16
+    f_dt = np.dtype("<f2") if is_fp16 else np.dtype("<f4")
+    f_sz = 2 if is_fp16 else 4
+    mem_plan_bytes = (bm.D_MEM + bm.N_PLANS) * f_sz
+    act_feat_bytes = bm.D_ACT_IN * f_sz
+
+    pos = bm._HDR.size
+    worlds_by_seat_epoch: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    epoch_owners: Dict[int, Set[int]] = {}
+    examples: List[Dict[str, Any]] = []
+
+    while pos + 4 <= n_bytes:
+        (ftype,) = bm._FTYPE.unpack_from(mv, pos)
+        pos += 4
+        if ftype == bm.FCT1_FRAME_WORLD:
+            if pos + bm._WMETA.size + bm._WORLD_FIXED_TAIL > n_bytes:
+                break
+            w_epoch, turn, seat, map_w, _map_h, wrap_x, _na, has_mp, _ = bm._WMETA.unpack_from(mv, pos)
+            pos += bm._WMETA.size
+            mask_u8 = np.frombuffer(mv, dtype=np.uint8, count=bm.L_WORLD, offset=pos + bm.L_WORLD)
+            n_active = int(np.count_nonzero(mask_u8))
+            feat_bytes = n_active * bm.D_WORLD_IN * f_sz
+            extra = mem_plan_bytes if has_mp != 0 else 0
+            if pos + bm._WORLD_FIXED_TAIL + feat_bytes + extra > n_bytes:
+                break
+            seat_i = int(seat)
+            if seat_i not in expected_seats:
+                pos += bm._WORLD_FIXED_TAIL + feat_bytes + extra
+                continue
+
+            type_id = np.frombuffer(mv, dtype=np.uint8, count=bm.L_WORLD, offset=pos).copy()
+            pos += bm.L_WORLD
+            mask = (np.frombuffer(mv, dtype=np.uint8, count=bm.L_WORLD, offset=pos) != 0).copy()
+            pos += bm.L_WORLD
+            hex_qr = np.frombuffer(mv, dtype="<i2", count=bm.L_WORLD * 2, offset=pos).reshape(bm.L_WORLD, 2).copy()
+            pos += bm._HEX_QR_BYTES
+            rel_packed = np.frombuffer(mv, dtype=np.uint8, count=bm._REL_PACKED_BYTES, offset=pos).copy()
+            pos += bm._REL_PACKED_BYTES
+            feat = np.zeros((bm.L_WORLD, bm.D_WORLD_IN), dtype=np.float16)
+            if n_active > 0:
+                av = np.frombuffer(mv, dtype=f_dt, count=n_active * bm.D_WORLD_IN, offset=pos)
+                feat[mask] = av.astype(np.float16, copy=False).reshape(n_active, bm.D_WORLD_IN)
+                pos += feat_bytes
+            mem_prev = np.zeros((bm.D_MEM,), dtype=np.float16)
+            if has_mp != 0:
+                mem_prev = np.frombuffer(mv, dtype=f_dt, count=bm.D_MEM, offset=pos).astype(np.float16).copy()
+                pos += extra
+            eff_map_w = int(map_w) if (wrap_x != 0 and map_w > 0) else 0
+            worlds_by_seat_epoch[(seat_i, int(w_epoch))] = {
+                "world_feat": feat,
+                "world_type": type_id,
+                "world_mask": mask,
+                "world_hex_qr": hex_qr,
+                "world_rel_packed": rel_packed,
+                "mem_prev": mem_prev,
+                "map_w": eff_map_w,
+                "fow_owner_seat": seat_i,
+            }
+            epoch_owners.setdefault(int(w_epoch), set()).add(seat_i)
+        elif ftype == bm.FCT1_FRAME_DECISION:
+            if pos + bm._DMETA.size + act_feat_bytes > n_bytes:
+                break
+            (
+                turn, seat, sub_id, _is_t, _orig, num_cands, w_epoch,
+                act_q, act_r, chosen_idx, _res, log_prob, _ve,
+            ) = bm._DMETA.unpack_from(mv, pos)
+            pos += bm._DMETA.size
+            k = int(num_cands)
+            cands_bytes = k * (1 + 1 + 4 + bm.D_CAND_IN * f_sz)
+            if pos + act_feat_bytes + cands_bytes > n_bytes:
+                break
+            seat_i = int(seat)
+            if seat_i not in expected_seats or k < 2 or k > bm.MAX_CANDS or chosen_idx < 0 or chosen_idx >= k:
+                pos += act_feat_bytes + cands_bytes
+                continue
+            sid_i = int(sub_id)
+            if sid_i == 11 and unit_order_keep_prob < 1.0 and rng.random() > unit_order_keep_prob:
+                pos += act_feat_bytes + cands_bytes
+                continue
+            if sid_i in (2, 9, 12) and micro_keep_prob < 1.0 and rng.random() > micro_keep_prob:
+                pos += act_feat_bytes + cands_bytes
+                continue
+
+            w = worlds_by_seat_epoch.get((seat_i, int(w_epoch)))
+            if w is None:
+                other_owners = epoch_owners.get(int(w_epoch), set())
+                if other_owners and seat_i not in other_owners:
+                    raise FoWIntegrityError(
+                        f"Cross-seat FoW view leak in {fct1_path}: seat {seat_i} referenced "
+                        f"w_epoch={w_epoch} owned by seats {sorted(other_owners)}"
+                    )
+                pos += act_feat_bytes + cands_bytes
+                continue
+            if not math.isfinite(float(log_prob)):
+                pos += act_feat_bytes + cands_bytes
+                continue
+
+            act_feat = np.frombuffer(mv, dtype=f_dt, count=bm.D_ACT_IN, offset=pos).astype(np.float16).copy()
+            pos += act_feat_bytes
+            cv = np.frombuffer(mv, dtype=np.uint8, count=k, offset=pos).copy()
+            pos += k
+            cp = np.frombuffer(mv, dtype=np.int8, count=k, offset=pos).copy()
+            pos += k
+            cr = np.frombuffer(mv, dtype="<i2", count=k * 2, offset=pos).reshape(k, 2).copy()
+            pos += k * 4
+            cf = np.frombuffer(mv, dtype=f_dt, count=k * bm.D_CAND_IN, offset=pos).astype(np.float16).reshape(k, bm.D_CAND_IN).copy()
+            pos += k * bm.D_CAND_IN * f_sz
+
+            ret_val = 0.0
+            if seat_returns and seat_i in seat_returns:
+                ret_val = float(seat_returns[seat_i].get(int(turn), 0.0))
+
+            examples.append(
+                {
+                    "seat_id": seat_i,
+                    "fow_owner_seat": seat_i,
+                    "map_group_key": map_group_key,
+                    "difficulty": difficulty,
+                    "map_name": map_name,
+                    "map_seed": map_seed,
+                    "save_id": save_id,
+                    "fork_t": fork_t,
+                    "turn": int(turn),
+                    "sub_id": sid_i,
+                    "fow_view": w,
+                    "act_feat": act_feat,
+                    "act_qr": np.array([act_q, act_r], dtype=np.int16),
+                    "k": k,
+                    "cand_verb": cv,
+                    "cand_ptr": cp,
+                    "cand_rel_qr": cr,
+                    "cand_feat": cf,
+                    "chosen_idx": int(chosen_idx),
+                    "action": int(chosen_idx),
+                    "old_logp": float(log_prob),
+                    "ret": ret_val,
+                    "cp_leak": 0,
+                }
+            )
+        else:
+            break
+    return examples
+
+
+def extract_six_seat_fow_examples(
+    games: Sequence[Mapping[str, Any]],
+    *,
+    expected_seats: Tuple[int, ...] = SIX_SEAT_IDS,
+    require_all_six_seats: bool = False,
+    unit_order_keep_prob: float = 1.0,
+    micro_keep_prob: float = 1.0,
+    seed: int = 42,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Extract per-seat Fog-of-War examples (`seat_id in 0..5`) from 6-seat neural self-play games.
+
+    Each extracted example preserves that seat's own strict FoW view & action and is cleanly
+    tagged with `map_group_key = (difficulty, map_name, map_seed)` for leak-free map-level
+    train/eval grouping. Raises `FoWIntegrityError` on any cross-seat FoW view contamination.
+    """
+    valid_seats = {int(s) for s in expected_seats}
+    if not valid_seats.issubset(set(SIX_SEAT_IDS)):
+        raise ValueError(f"expected_seats must be a subset of 0..5, got {sorted(valid_seats)}")
+
+    rng = np.random.default_rng(int(seed))
+    all_examples: List[Dict[str, Any]] = []
+    by_seat: Dict[int, int] = {s: 0 for s in sorted(valid_seats)}
+    maps_seen: Set[Tuple[str, str, int]] = set()
+    disqualified_leak_games = 0
+    clean_games = 0
+
+    for g_idx, game in enumerate(games):
+        cp_leak = int(game.get("cp_leak", 0))
+        fow_v = int(game.get("fow_violations", 0))
+        if cp_leak != 0 or fow_v != 0:
+            disqualified_leak_games += 1
+            continue
+
+        diff = str(game.get("difficulty", game.get("diff", "king"))).strip().lower()
+        mp = str(game.get("map_name", game.get("map", ""))).strip()
+        mseed = int(game.get("map_seed", game.get("seed", -1)))
+        if not mp or mseed <= 0:
+            raise ValueError(f"Game #{g_idx} missing valid map_name/seed: {mp!r}, {mseed!r}")
+        mkey = make_map_group_key(diff, mp, mseed)
+        fork_t = int(game.get("fork_t", game.get("save_t", 0)))
+        save_id = str(game.get("save_id", f"sixseat_{diff}_{_slug_map_name(mp)}_s{mseed}_t{fork_t}"))
+
+        game_examples: List[Dict[str, Any]] = []
+        fct1_raw = game.get("fct1_path")
+        if fct1_raw and Path(str(fct1_raw)).is_file():
+            game_examples.extend(
+                _parse_six_seat_fct1_examples(
+                    Path(str(fct1_raw)),
+                    map_group_key=mkey,
+                    difficulty=diff,
+                    map_name=mp,
+                    map_seed=mseed,
+                    save_id=save_id,
+                    fork_t=fork_t,
+                    expected_seats=valid_seats,
+                    seat_returns=game.get("seat_returns"),
+                    unit_order_keep_prob=unit_order_keep_prob,
+                    micro_keep_prob=micro_keep_prob,
+                    rng=rng,
+                )
+            )
+        else:
+            # Structured in-memory 6-seat game: either `seats: {seat_id: [recs...]}` or flat `decisions: [...]`
+            raw_records: List[Tuple[int, Mapping[str, Any]]] = []
+            if isinstance(game.get("seats"), Mapping):
+                for s_key, s_recs in game["seats"].items():
+                    s_id = int(s_key)
+                    for rec in s_recs:
+                        raw_records.append((s_id, rec))
+            elif isinstance(game.get("decisions"), Sequence):
+                for rec in game["decisions"]:
+                    if "seat_id" not in rec and "seat" not in rec:
+                        raise ValueError(f"Decision record in {save_id} missing seat_id")
+                    s_id = int(rec.get("seat_id", rec.get("seat")))
+                    raw_records.append((s_id, rec))
+
+            seat_outcomes = game.get("seat_outcomes") or {}
+            for s_id, rec in raw_records:
+                if s_id not in valid_seats:
+                    raise ValueError(f"Invalid seat_id={s_id} in {save_id}; expected in {sorted(valid_seats)}")
+                rec_leak = int(rec.get("cp_leak", 0))
+                rec_fow_v = int(rec.get("fow_violations", 0))
+                if rec_leak != 0 or rec_fow_v != 0:
+                    raise FoWIntegrityError(
+                        f"FoW/CP leak in seat {s_id} of {save_id}: cp_leak={rec_leak}, fow_violations={rec_fow_v}"
+                    )
+                fow_view = rec.get("fow_view", rec.get("w"))
+                view_owner = rec.get("fow_owner_seat", rec.get("view_owner_seat"))
+                if view_owner is None and isinstance(fow_view, Mapping):
+                    view_owner = fow_view.get("fow_owner_seat", fow_view.get("seat_id"))
+                if view_owner is not None and int(view_owner) != s_id:
+                    raise FoWIntegrityError(
+                        f"Cross-seat FoW view contamination in {save_id}: seat {s_id} received "
+                        f"FoW view belonging to seat {int(view_owner)}"
+                    )
+
+                action_val = rec.get("action", rec.get("chosen_idx"))
+                if action_val is None:
+                    raise ValueError(f"Decision record for seat {s_id} in {save_id} missing action/chosen_idx")
+
+                s_out = seat_outcomes.get(s_id, seat_outcomes.get(str(s_id), {}))
+                ex: Dict[str, Any] = {
+                    "seat_id": s_id,
+                    "fow_owner_seat": s_id,
+                    "map_group_key": mkey,
+                    "difficulty": diff,
+                    "map_name": mp,
+                    "map_seed": mseed,
+                    "save_id": save_id,
+                    "fork_t": fork_t,
+                    "turn": int(rec.get("turn", fork_t)),
+                    "sub_id": int(rec.get("sub_id", 0)),
+                    "fow_view": fow_view,
+                    "action": action_val,
+                    "chosen_idx": int(rec.get("chosen_idx", action_val if isinstance(action_val, int) else 0)),
+                    "old_logp": float(rec.get("old_logp", 0.0)),
+                    "ret": float(rec.get("ret", 0.0)),
+                    "seat_won": bool(s_out.get("won", rec.get("seat_won", False))) if isinstance(s_out, Mapping) else False,
+                    "cp_leak": 0,
+                }
+                game_examples.append(ex)
+
+        seats_found = {int(ex["seat_id"]) for ex in game_examples}
+        if require_all_six_seats and not set(SIX_SEAT_IDS).issubset(seats_found):
+            missing = sorted(set(SIX_SEAT_IDS) - seats_found)
+            raise ValueError(
+                f"6-seat self-play game {save_id} missing FoW examples for seats {missing}"
+            )
+        if game_examples:
+            clean_games += 1
+            maps_seen.add(mkey)
+            for ex in game_examples:
+                by_seat[int(ex["seat_id"])] = by_seat.get(int(ex["seat_id"]), 0) + 1
+            all_examples.extend(game_examples)
+
+    stats = {
+        "n_games_input": len(games),
+        "n_games_clean": clean_games,
+        "disqualified_leak_games": disqualified_leak_games,
+        "n_examples": len(all_examples),
+        "n_distinct_maps": len(maps_seen),
+        "by_seat": by_seat,
+        "all_six_seats_covered": all(by_seat.get(s, 0) > 0 for s in SIX_SEAT_IDS),
+    }
+    return all_examples, stats
+
+
+def _extract_map_group_key(example: Mapping[str, Any]) -> Tuple[str, str, int]:
+    raw = example.get("map_group_key")
+    if raw is not None:
+        if isinstance(raw, (tuple, list)) and len(raw) == 3:
+            return make_map_group_key(str(raw[0]), str(raw[1]), int(raw[2]))
+        raise ValueError(f"Malformed map_group_key: {raw!r}")
+    diff = example.get("difficulty", example.get("diff"))
+    mp = example.get("map_name", example.get("map"))
+    mseed = example.get("map_seed", example.get("seed"))
+    if diff is None or mp is None or mseed is None:
+        raise ValueError(
+            "Example must provide either `map_group_key` or `(difficulty, map_name, map_seed)`"
+        )
+    return make_map_group_key(str(diff), str(mp), int(mseed))
+
+
+def verify_zero_map_leakage(
+    train_examples: Sequence[Mapping[str, Any]],
+    eval_examples: Sequence[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    """Assert strictly zero overlap of `(difficulty, map_name, map_seed)` between train & eval."""
+    train_maps = {_extract_map_group_key(ex) for ex in train_examples}
+    eval_maps = {_extract_map_group_key(ex) for ex in eval_examples}
+    overlap = sorted(train_maps & eval_maps)
+    if overlap:
+        raise MapLeakageError(
+            f"Map leakage detected across train/eval splits ({len(overlap)} overlapping map groups): "
+            f"{overlap[:8]}"
+        )
+    return {
+        "zero_map_leakage_verified": True,
+        "n_train_maps": len(train_maps),
+        "n_eval_maps": len(eval_maps),
+        "overlap_count": 0,
+    }
+
+
+def split_map_groups_train_eval(
+    examples: Sequence[Mapping[str, Any]],
+    *,
+    eval_fraction: float = 0.20,
+    seed: int = 42,
+    eval_map_groups: Optional[Iterable[Tuple[str, str, int]]] = None,
+    train_map_groups: Optional[Iterable[Tuple[str, str, int]]] = None,
+    min_eval_maps: int = 1,
+) -> Dict[str, Any]:
+    """Strictly split examples by `map_group_key = (difficulty, map_name, map_seed)`.
+
+    Guarantees that ALL 6 seats AND ALL save forks from any one map stay together in either
+    `train` OR `eval`. Raises `MapLeakageError` if any map group appears in both splits.
+    """
+    if not (0.0 <= float(eval_fraction) < 1.0):
+        raise ValueError(f"eval_fraction must be in [0.0, 1.0), got {eval_fraction}")
+
+    grouped: Dict[Tuple[str, str, int], List[Mapping[str, Any]]] = {}
+    for ex in examples:
+        mkey = _extract_map_group_key(ex)
+        grouped.setdefault(mkey, []).append(ex)
+
+    all_keys = sorted(grouped.keys())
+    if not all_keys:
+        return {
+            "train": [],
+            "eval": [],
+            "train_map_groups": [],
+            "eval_map_groups": [],
+            "n_train_examples": 0,
+            "n_eval_examples": 0,
+            "n_train_maps": 0,
+            "n_eval_maps": 0,
+            "zero_map_leakage_verified": True,
+        }
+
+    norm_eval_explicit: Optional[Set[Tuple[str, str, int]]] = (
+        {make_map_group_key(str(k[0]), str(k[1]), int(k[2])) for k in eval_map_groups}
+        if eval_map_groups is not None
+        else None
+    )
+    norm_train_explicit: Optional[Set[Tuple[str, str, int]]] = (
+        {make_map_group_key(str(k[0]), str(k[1]), int(k[2])) for k in train_map_groups}
+        if train_map_groups is not None
+        else None
+    )
+
+    if norm_eval_explicit is not None and norm_train_explicit is not None:
+        explicit_overlap = sorted(norm_eval_explicit & norm_train_explicit)
+        if explicit_overlap:
+            raise MapLeakageError(
+                f"Explicit train_map_groups and eval_map_groups overlap on {explicit_overlap[:8]}"
+            )
+        train_keys = [k for k in all_keys if k in norm_train_explicit]
+        eval_keys = [k for k in all_keys if k in norm_eval_explicit]
+    elif norm_eval_explicit is not None:
+        eval_keys = [k for k in all_keys if k in norm_eval_explicit]
+        train_keys = [k for k in all_keys if k not in norm_eval_explicit]
+    elif norm_train_explicit is not None:
+        train_keys = [k for k in all_keys if k in norm_train_explicit]
+        eval_keys = [k for k in all_keys if k not in norm_train_explicit]
+    else:
+        if len(all_keys) < 2 and int(min_eval_maps) > 0:
+            raise ValueError(
+                f"Need at least 2 distinct map groups for train/eval split (min_eval_maps={min_eval_maps}), "
+                f"got {len(all_keys)}"
+            )
+        rng = np.random.default_rng(int(seed))
+        perm_idx = rng.permutation(len(all_keys))
+        perm = [all_keys[int(i)] for i in perm_idx.tolist()]
+        if len(all_keys) == 1:
+            n_eval = 0
+        else:
+            raw_n_eval = int(round(len(all_keys) * float(eval_fraction)))
+            n_eval = max(int(min_eval_maps), raw_n_eval)
+            n_eval = min(len(all_keys) - 1, n_eval)
+        eval_set = set(perm[:n_eval])
+        eval_keys = sorted(eval_set)
+        train_keys = sorted(k for k in all_keys if k not in eval_set)
+
+    train_examples: List[Mapping[str, Any]] = []
+    eval_examples: List[Mapping[str, Any]] = []
+    for k in train_keys:
+        train_examples.extend(grouped[k])
+    for k in eval_keys:
+        eval_examples.extend(grouped[k])
+
+    verify_zero_map_leakage(train_examples, eval_examples)
+    return {
+        "train": train_examples,
+        "eval": eval_examples,
+        "train_map_groups": train_keys,
+        "eval_map_groups": eval_keys,
+        "n_train_examples": len(train_examples),
+        "n_eval_examples": len(eval_examples),
+        "n_train_maps": len(train_keys),
+        "n_eval_maps": len(eval_keys),
+        "zero_map_leakage_verified": True,
     }
 
 

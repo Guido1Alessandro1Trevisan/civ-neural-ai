@@ -22,6 +22,7 @@ Two clean subcommands:
 from __future__ import annotations
 
 import argparse
+import bisect
 import concurrent.futures
 import contextlib
 import csv
@@ -35,7 +36,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -409,6 +410,9 @@ def pack_rl_batch_npz(samples: List[Dict[str, Any]], out_path: Path, max_cands: 
     seeds = np.zeros((N,), dtype=np.int32)
     turns = np.zeros((N,), dtype=np.int16)
     diff_ids = np.zeros((N,), dtype=np.uint8)
+    has_cap_risk = any(("cap_risk_20t_label" in s and "cap_risk_20t_valid" in s) for s in samples)
+    cap_lbl = np.full((N,), -1.0, dtype=np.float32) if has_cap_risk else None
+    cap_val = np.zeros((N,), dtype=np.bool_) if has_cap_risk else None
 
     sub_counts: Dict[int, int] = {i: 0 for i in range(bm.N_SUBSYSTEMS)}
     for i, s in enumerate(samples):
@@ -436,16 +440,23 @@ def pack_rl_batch_npz(samples: List[Dict[str, Any]], out_path: Path, max_cands: 
         seeds[i] = s["seed"]
         turns[i] = s["turn"]
         diff_ids[i] = int(s.get("diff_id", 0))
+        if cap_lbl is not None and cap_val is not None:
+            if "cap_risk_20t_label" in s and "cap_risk_20t_valid" in s:
+                cap_lbl[i] = float(s["cap_risk_20t_label"])
+                cap_val[i] = bool(s["cap_risk_20t_valid"])
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(
-        out_path,
+    save_kwargs: Dict[str, Any] = dict(
         world_feat=wf, world_type=wt, world_mask=wm, world_hex_qr=wqr,
         world_rel_packed=wrel_p, mem_prev=mp, act_feat=af, act_qr=aqr,
         sub_id=sid, cand_feat=cf, cand_verb=cv, cand_ptr=cp, cand_rel_qr=cr,
         cand_mask=cm, chosen_idx=chosen, old_logp=old_lp, returns=ret,
         map_w=map_w, seed=seeds, turn=turns, diff_id=diff_ids,
     )
+    if cap_lbl is not None and cap_val is not None:
+        save_kwargs["cap_risk_20t_label"] = cap_lbl
+        save_kwargs["cap_risk_20t_valid"] = cap_val
+    np.savez(out_path, **save_kwargs)
     return {
         "path": str(out_path),
         "n_samples": N,
@@ -704,9 +715,21 @@ def cmd_collect(args: argparse.Namespace) -> int:
             micro_keep_prob=args.micro_keep_prob,
             rng=rng,
         )
+        cap_ev = extract_capital_events_from_game(sum_csv, ev_csv, seat=0)
+        rec_turns = [int(r["turn"]) for r in recs]
+        cap_lbls, cap_vals = compute_capital_captured_within_20t_labels(
+            rec_turns,
+            max_observed_turn=int(cap_ev["max_observed_turn"]),
+            capital_capture_turns=cap_ev["capital_capture_turns"],
+            capital_recapture_turns=cap_ev["capital_recapture_turns"],
+            capital_held_by_turn=cap_ev["capital_held_by_turn"],
+            horizon=20,
+        )
         did = DIFF_TO_ID.get(diff, 0)
-        for rec in recs:
+        for idx_r, rec in enumerate(recs):
             rec["diff_id"] = did
+            rec["cap_risk_20t_label"] = float(cap_lbls[idx_r])
+            rec["cap_risk_20t_valid"] = bool(cap_vals[idx_r])
         all_recs.extend(recs)
 
     if args.max_samples > 0 and len(all_recs) > args.max_samples:
@@ -1286,6 +1309,487 @@ def _append_metrics_jsonl(path: Path, record: Mapping[str, Any]) -> None:
         fp.flush()
 
 
+def _infer_captures_from_held_map(held_map: Mapping[int, bool]) -> List[int]:
+    """Infer capital capture turns from `True -> False` transitions in a `{turn: held}` timeline."""
+    captures: List[int] = []
+    prev_held: Optional[bool] = None
+    for t_k in sorted(int(k) for k in held_map.keys()):
+        cur_held = bool(held_map[t_k])
+        if prev_held is True and not cur_held:
+            captures.append(t_k)
+        prev_held = cur_held
+    return captures
+
+
+def _compute_single_seat_cap_risk_labels(
+    turns_arr: np.ndarray,
+    *,
+    max_observed_turn: int,
+    capital_capture_turns: Optional[Sequence[int]],
+    capital_held_by_turn: Optional[Union[Sequence[bool], np.ndarray, Mapping[int, bool]]],
+    capital_recapture_turns: Sequence[int],
+    initial_capital_held: bool,
+    horizon: int,
+) -> Tuple[np.ndarray, np.ndarray]:
+    n = int(turns_arr.shape[0])
+    labels = np.full((n,), -1.0, dtype=np.float32)
+    valid = np.zeros((n,), dtype=np.bool_)
+    if n == 0:
+        return labels, valid
+
+    max_obs = int(max_observed_turn)
+    if capital_capture_turns is None:
+        if isinstance(capital_held_by_turn, Mapping):
+            cap_turns = sorted({int(t) for t in _infer_captures_from_held_map(capital_held_by_turn)})
+        else:
+            cap_turns = []
+    else:
+        cap_turns = sorted({int(t) for t in capital_capture_turns})
+    recap_turns = sorted({int(t) for t in capital_recapture_turns})
+
+    # Determine whether seat holds its capital at each transition turn t
+    if capital_held_by_turn is None:
+        # Build chronological state timeline: capture (0) processed before recapture (1) on the same turn
+        events: List[Tuple[int, int]] = [(t_c, 0) for t_c in cap_turns] + [(t_r, 1) for t_r in recap_turns]
+        events.sort(key=lambda x: (x[0], x[1]))
+        ev_turns = [e[0] for e in events]
+        ev_states: List[bool] = [bool(e[1] == 1) for e in events]
+        held_arr = np.empty((n,), dtype=np.bool_)
+        for i in range(n):
+            t_i = int(turns_arr[i])
+            pos = bisect.bisect_right(ev_turns, t_i)
+            held_arr[i] = ev_states[pos - 1] if pos > 0 else bool(initial_capital_held)
+    elif isinstance(capital_held_by_turn, Mapping):
+        hm_int = {int(k): bool(v) for k, v in capital_held_by_turn.items()}
+        hm_keys = sorted(hm_int.keys())
+        held_arr = np.empty((n,), dtype=np.bool_)
+        for i in range(n):
+            t_i = int(turns_arr[i])
+            if t_i in hm_int:
+                held_arr[i] = hm_int[t_i]
+            else:
+                pos = bisect.bisect_right(hm_keys, t_i)
+                held_arr[i] = hm_int[hm_keys[pos - 1]] if pos > 0 else bool(initial_capital_held)
+    else:
+        held_arr = _to_numpy_array(capital_held_by_turn, dtype=np.bool_).reshape(-1)
+        if held_arr.shape[0] != n:
+            raise ValueError(
+                f"capital_held_by_turn length {held_arr.shape[0]} != turns length {n}"
+            )
+
+    # Apply strict right-censored labeling rules
+    for i in range(n):
+        if not bool(held_arr[i]):
+            # Rule 1: seat does NOT currently hold its capital at turn t -> UNKNOWN (-1.0, False)
+            continue
+        t_i = int(turns_arr[i])
+        t_end = t_i + horizon
+        # Rule 2: capital IS captured at any t_cap with t < t_cap <= t + horizon -> (1.0, True)
+        pos = bisect.bisect_right(cap_turns, t_i)
+        if pos < len(cap_turns) and cap_turns[pos] <= t_end:
+            labels[i] = 1.0
+            valid[i] = True
+        elif max_obs >= t_end:
+            # Rule 3: no capture in (t, t + horizon] AND fully observed through t + horizon -> (0.0, True)
+            labels[i] = 0.0
+            valid[i] = True
+        # Rule 4: no capture AND max_observed_turn < t + horizon -> right-censored UNKNOWN (-1.0, False)
+    return labels, valid
+
+
+def compute_capital_captured_within_20t_labels(
+    turns: Union[Sequence[int], np.ndarray],
+    *,
+    max_observed_turn: int,
+    capital_capture_turns: Optional[Union[Sequence[int], Mapping[int, Sequence[int]]]] = None,
+    capital_held_by_turn: Optional[
+        Union[Sequence[bool], np.ndarray, Mapping[int, bool], Mapping[Tuple[int, int], bool], Mapping[int, Mapping[int, bool]]]
+    ] = None,
+    capital_recapture_turns: Union[Sequence[int], Mapping[int, Sequence[int]]] = (),
+    initial_capital_held: Union[bool, Mapping[int, bool]] = True,
+    seats: Optional[Union[Sequence[int], np.ndarray]] = None,
+    horizon: int = 20,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Compute precise right-censored labels for `capital_captured_within_20t`.
+
+    Target definition: "Will my currently held capital be captured at least once in the next
+    `horizon` (default 20) turns?"
+
+    Strict rules for every transition `(seat, turn t)` in an episode with `max_observed_turn`:
+      1. If `seat` does NOT currently hold its capital at turn `t`: `valid=False, label=-1.0`.
+      2. If `seat`'s capital IS captured at any `t_cap` with `t < t_cap <= t + horizon`:
+         `valid=True, label=1.0`.
+      3. If NO capture occurs in `(t, t + horizon]` AND `max_observed_turn >= t + horizon`:
+         `valid=True, label=0.0`.
+      4. If NO capture occurs AND `max_observed_turn < t + horizon` (right-censored cutoff):
+         `valid=False, label=-1.0` (NEVER falsely labeled `0.0`).
+
+    Returns:
+        `(labels, valid_mask)` where `labels` is `float32` in `{-1.0, 0.0, 1.0}` and
+        `valid_mask` is `bool_`, both of shape `(len(turns),)`.
+    """
+    h = int(horizon)
+    if h < 1:
+        raise ValueError(f"horizon must be >= 1, got {horizon}")
+    turns_arr = _to_numpy_array(turns, dtype=np.int64).reshape(-1)
+    n = int(turns_arr.shape[0])
+    if n == 0:
+        return np.empty((0,), dtype=np.float32), np.empty((0,), dtype=np.bool_)
+
+    if seats is None:
+        if isinstance(capital_capture_turns, Mapping):
+            raise ValueError("capital_capture_turns cannot be a per-seat Mapping when seats is None")
+        if isinstance(capital_recapture_turns, Mapping):
+            raise ValueError("capital_recapture_turns cannot be a per-seat Mapping when seats is None")
+        init_h = bool(initial_capital_held) if not isinstance(initial_capital_held, Mapping) else True
+        return _compute_single_seat_cap_risk_labels(
+            turns_arr,
+            max_observed_turn=max_observed_turn,
+            capital_capture_turns=capital_capture_turns,
+            capital_held_by_turn=capital_held_by_turn,  # type: ignore[arg-type]
+            capital_recapture_turns=capital_recapture_turns,
+            initial_capital_held=init_h,
+            horizon=h,
+        )
+
+    seats_arr = _to_numpy_array(seats, dtype=np.int64).reshape(-1)
+    if seats_arr.shape[0] != n:
+        raise ValueError(f"seats length {seats_arr.shape[0]} != turns length {n}")
+
+    labels = np.full((n,), -1.0, dtype=np.float32)
+    valid = np.zeros((n,), dtype=np.bool_)
+
+    held_seq: Optional[np.ndarray] = None
+    if capital_held_by_turn is not None and not isinstance(capital_held_by_turn, Mapping):
+        held_seq = _to_numpy_array(capital_held_by_turn, dtype=np.bool_).reshape(-1)
+        if held_seq.shape[0] != n:
+            raise ValueError(f"capital_held_by_turn length {held_seq.shape[0]} != turns length {n}")
+
+    for s_id in np.unique(seats_arr).tolist():
+        idx = np.flatnonzero(seats_arr == int(s_id))
+        if isinstance(capital_capture_turns, Mapping):
+            s_caps: Optional[Sequence[int]] = capital_capture_turns.get(int(s_id), ())
+        else:
+            s_caps = capital_capture_turns
+        if isinstance(capital_recapture_turns, Mapping):
+            s_recaps: Sequence[int] = capital_recapture_turns.get(int(s_id), ())
+        else:
+            s_recaps = capital_recapture_turns
+        s_init = (
+            bool(initial_capital_held.get(int(s_id), True))
+            if isinstance(initial_capital_held, Mapping)
+            else bool(initial_capital_held)
+        )
+
+        s_held: Optional[Union[Sequence[bool], np.ndarray, Mapping[int, bool]]]
+        if held_seq is not None:
+            s_held = held_seq[idx]
+        elif isinstance(capital_held_by_turn, Mapping):
+            if int(s_id) in capital_held_by_turn and isinstance(capital_held_by_turn[int(s_id)], Mapping):
+                s_held = capital_held_by_turn[int(s_id)]  # type: ignore[assignment]
+            else:
+                # Extract (seat, turn) -> bool entries for this seat if present
+                s_map: Dict[int, bool] = {}
+                for k_m, v_m in capital_held_by_turn.items():
+                    if isinstance(k_m, tuple) and len(k_m) == 2 and int(k_m[0]) == int(s_id):
+                        s_map[int(k_m[1])] = bool(v_m)
+                s_held = s_map if s_map else None
+        else:
+            s_held = None
+
+        s_lbl, s_val = _compute_single_seat_cap_risk_labels(
+            turns_arr[idx],
+            max_observed_turn=max_observed_turn,
+            capital_capture_turns=s_caps,
+            capital_held_by_turn=s_held,
+            capital_recapture_turns=s_recaps,
+            initial_capital_held=s_init,
+            horizon=h,
+        )
+        labels[idx] = s_lbl
+        valid[idx] = s_val
+
+    return labels, valid
+
+
+def compute_binary_calibration_metrics(
+    probs: Any,
+    labels: Any,
+    valid_mask: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Compute pure-NumPy binary calibration metrics (`auroc`, `brier`, `bce`, `pos_rate`, `n_valid`, `n_censored`).
+
+    Strictly ignores invalid/censored/sentinel rows (`valid_mask == False`, non-finite, or label outside `[0, 1]`).
+    Exact tie-aware AUROC via Mann-Whitney U midranks (zero sklearn dependency).
+    """
+    p = _to_numpy_array(probs, dtype=np.float64).reshape(-1)
+    y = _to_numpy_array(labels, dtype=np.float64).reshape(-1)
+    if p.shape != y.shape:
+        raise ValueError(f"probs shape {p.shape} != labels shape {y.shape}")
+
+    n_total = int(p.size)
+    if valid_mask is None:
+        vm = np.ones((n_total,), dtype=np.bool_)
+    else:
+        vm = _to_numpy_array(valid_mask, dtype=np.bool_).reshape(-1)
+        if vm.shape != p.shape:
+            raise ValueError(f"valid_mask shape {vm.shape} != probs shape {p.shape}")
+
+    eff_valid = vm & np.isfinite(p) & np.isfinite(y) & (y >= 0.0) & (y <= 1.0)
+    n_valid = int(np.sum(eff_valid))
+    n_censored = int(n_total - n_valid)
+
+    if n_valid == 0:
+        return {
+            "auroc": float("nan"),
+            "brier": float("nan"),
+            "bce": float("nan"),
+            "pos_rate": float("nan"),
+            "n_valid": 0,
+            "n_censored": n_censored,
+        }
+
+    p_v = np.clip(p[eff_valid], 0.0, 1.0)
+    y_v = y[eff_valid]
+
+    brier = float(np.mean((p_v - y_v) ** 2))
+    p_eps = np.clip(p_v, 1e-7, 1.0 - 1e-7)
+    bce = float(-np.mean(y_v * np.log(p_eps) + (1.0 - y_v) * np.log(1.0 - p_eps)))
+    pos_rate = float(np.mean(y_v))
+
+    y_pos = y_v >= 0.5
+    n_pos = int(np.sum(y_pos))
+    n_neg = int(n_valid - n_pos)
+    if n_pos == 0 or n_neg == 0:
+        auroc = float("nan")
+    else:
+        order = np.argsort(p_v, kind="mergesort")
+        p_sorted = p_v[order]
+        y_sorted = y_pos[order]
+        diff = np.empty(n_valid + 1, dtype=np.bool_)
+        diff[0] = True
+        diff[-1] = True
+        if n_valid > 1:
+            diff[1:-1] = p_sorted[1:] != p_sorted[:-1]
+        run_starts = np.flatnonzero(diff[:-1])
+        run_ends = np.flatnonzero(diff[1:]) + 1
+        avg_ranks = 0.5 * (run_starts + run_ends + 1)
+        ranks = np.repeat(avg_ranks, run_ends - run_starts)
+        rank_sum_pos = float(np.sum(ranks[y_sorted]))
+        u_stat = rank_sum_pos - 0.5 * float(n_pos) * float(n_pos + 1)
+        auroc = float(u_stat / float(n_pos * n_neg))
+
+    return {
+        "auroc": auroc,
+        "brier": brier,
+        "bce": bce,
+        "pos_rate": pos_rate,
+        "n_valid": n_valid,
+        "n_censored": n_censored,
+    }
+
+
+def compute_masked_cap_risk_bce_loss(
+    logits: Any,
+    labels: Any,
+    valid_mask: Any,
+) -> Any:
+    """Strict-FP32 masked BCEWithLogitsLoss for right-censored `capital_captured_within_20t`.
+
+    Strictly ignores rows with `valid_mask == False`, sentinel labels (`< 0`), or non-finite
+    labels (including NaN/Inf in masked-out rows), returning graph-connected exact `0.0` loss
+    and exact `0.0` gradient when zero rows are valid.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    dev = logits.device
+    ac_ctx = (
+        torch.amp.autocast(device_type=dev.type, enabled=False)
+        if dev.type in ("cuda", "cpu")
+        else contextlib.nullcontext()
+    )
+    with ac_ctx:
+        lg = logits.float().reshape(-1)
+        y = labels.to(device=dev, dtype=torch.float32).reshape(-1)
+        vm_in = valid_mask.to(device=dev, dtype=torch.bool).reshape(-1)
+        if lg.shape != y.shape or lg.shape != vm_in.shape:
+            raise ValueError(
+                f"Shape mismatch: logits {tuple(lg.shape)}, labels {tuple(y.shape)}, valid_mask {tuple(vm_in.shape)}"
+            )
+        eff_valid = vm_in & torch.isfinite(y) & (y >= 0.0) & (y <= 1.0)
+        if not bool(eff_valid.any().item()):
+            return lg.sum() * 0.0
+        # Sanitize invalid rows BEFORE BCE so NaN/sentinel values can never enter backward!
+        y_safe = torch.where(eff_valid, y, torch.zeros_like(y))
+        lg_safe = torch.where(eff_valid, lg, torch.zeros_like(lg))
+        per_row = F.binary_cross_entropy_with_logits(lg_safe, y_safe, reduction="none")
+        m = eff_valid.to(dtype=torch.float32)
+        return (per_row * m).sum() / m.sum().clamp(min=1.0)
+
+
+def extract_capital_events_from_game(
+    summary_csv: Path,
+    events_csv: Path,
+    *,
+    seat: int = 0,
+) -> Dict[str, Any]:
+    """Extract `max_observed_turn`, capital capture/recapture turns, and optional held map from BNW CSVs."""
+    max_obs = 0
+    explicit_held: Dict[int, bool] = {}
+    seat_alive_turns: Dict[int, bool] = {}
+    if summary_csv.is_file():
+        with open(summary_csv, "r", encoding="utf-8", errors="replace") as fp:
+            for row in csv.DictReader(fp):
+                t = int(fc_eval._fv(row, "turn", default=-1))
+                if t >= 0:
+                    max_obs = max(max_obs, t)
+                pid = int(fc_eval._fv(row, "player", "seat", default=-1))
+                if pid == seat and t >= 0:
+                    for hkey in ("capital_held", "holds_capital", "has_capital"):
+                        if hkey in row and row[hkey] not in (None, ""):
+                            explicit_held[t] = bool(fc_eval._fv(row, hkey) >= 0.5)
+                            break
+                    cities = int(fc_eval._fv(row, "cities", default=1))
+                    al_raw = row.get("alive", None)
+                    alive = (cities > 0) and (al_raw in (None, "") or int(float(al_raw)) == 1)
+                    seat_alive_turns[t] = alive
+
+    capture_turns: List[int] = []
+    recapture_turns: List[int] = []
+    if events_csv.is_file():
+        with open(events_csv, "r", encoding="utf-8", errors="replace") as fp:
+            for row in csv.DictReader(fp):
+                t = int(fc_eval._fv(row, "turn", default=-1))
+                if t >= 0:
+                    max_obs = max(max_obs, t)
+                etype = str(row.get("type", row.get("event", ""))).strip().lower()
+                det = str(row.get("detail", row.get("extra", "")))
+                det_l = det.lower()
+                a_id = int(fc_eval._fv(row, "a", "player", "winner", default=-1))
+                b_id = int(fc_eval._fv(row, "b", "from_player", "old_owner", "loser", default=-1))
+                is_cap = ("capital" in det_l) or ("cap=1" in det_l) or ("orig_cap=1" in det_l)
+                if etype in ("capture", "city_capture", "city_captured", "city_lost") and is_cap and t >= 0:
+                    is_loss = (
+                        (b_id == seat)
+                        or (f"from={seat}" in det_l)
+                        or (f"old_owner={seat}" in det_l)
+                        or (f"loser={seat}" in det_l)
+                        or (etype == "city_lost" and b_id < 0 and a_id == seat)
+                    )
+                    if is_loss:
+                        capture_turns.append(t)
+                    elif a_id == seat and (
+                        (f"orig_owner={seat}" in det_l)
+                        or ("own_capital" in det_l)
+                        or ("recapture" in det_l)
+                        or ("liberated" in det_l)
+                    ):
+                        recapture_turns.append(t)
+
+    # If no explicit held column but seat died (0 cities) without a logged capture event, treat as non-held from elimination
+    held_map: Optional[Dict[int, bool]] = explicit_held if explicit_held else None
+    if held_map is None and seat_alive_turns and not capture_turns:
+        if any(not al for al in seat_alive_turns.values()):
+            held_map = dict(seat_alive_turns)
+
+    return {
+        "max_observed_turn": int(max_obs),
+        "capital_capture_turns": sorted(set(capture_turns)),
+        "capital_recapture_turns": sorted(set(recapture_turns)),
+        "capital_held_by_turn": held_map,
+    }
+
+
+def resolve_cap_risk_targets_from_batch(
+    data: Mapping[str, Any],
+    *,
+    horizon: int = 20,
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Resolve `(cap_risk_20t_label, cap_risk_20t_valid)` from a loaded RL `.npz` batch.
+
+    Uses precomputed `cap_risk_20t_label` & `cap_risk_20t_valid` when present, or computes
+    exact right-censored labels from episode trajectory metadata (`turn`, `max_observed_turn`,
+    and `capital_capture_turn` / `capital_captured_turn` / `capital_held`).
+    """
+    if "cap_risk_20t_label" in data and "cap_risk_20t_valid" in data:
+        lbl = _to_numpy_array(data["cap_risk_20t_label"], dtype=np.float32).reshape(-1)
+        val = _to_numpy_array(data["cap_risk_20t_valid"], dtype=np.bool_).reshape(-1)
+        if lbl.shape != val.shape:
+            raise ValueError(f"cap_risk_20t_label shape {lbl.shape} != cap_risk_20t_valid shape {val.shape}")
+        val_eff = val & np.isfinite(lbl) & (lbl >= 0.0) & (lbl <= 1.0)
+        lbl_eff = np.where(val_eff, lbl, np.float32(-1.0)).astype(np.float32, copy=False)
+        return lbl_eff, val_eff
+
+    has_meta = (
+        "turn" in data
+        and "max_observed_turn" in data
+        and any(k in data for k in ("capital_capture_turn", "capital_captured_turn", "capital_held"))
+    )
+    if not has_meta:
+        return None
+
+    turns = _to_numpy_array(data["turn"], dtype=np.int64).reshape(-1)
+    n = int(turns.shape[0])
+    max_obs = _to_numpy_array(data["max_observed_turn"], dtype=np.int64).reshape(-1)
+    if max_obs.shape[0] != n:
+        raise ValueError(f"max_observed_turn length {max_obs.shape[0]} != turn length {n}")
+
+    cap_key = "capital_capture_turn" if "capital_capture_turn" in data else (
+        "capital_captured_turn" if "capital_captured_turn" in data else None
+    )
+    cap_turn_arr = _to_numpy_array(data[cap_key], dtype=np.int64).reshape(-1) if cap_key is not None else None
+    cap_held_arr = (
+        _to_numpy_array(data["capital_held"], dtype=np.bool_).reshape(-1)
+        if "capital_held" in data
+        else None
+    )
+    recap_arr = (
+        _to_numpy_array(data["capital_recapture_turn"], dtype=np.int64).reshape(-1)
+        if "capital_recapture_turn" in data
+        else None
+    )
+
+    if "episode_id" in data:
+        ep_ids = _to_numpy_array(data["episode_id"], dtype=np.int64).reshape(-1)
+    elif "seed" in data:
+        seeds = _to_numpy_array(data["seed"], dtype=np.int64).reshape(-1)
+        dids = (
+            _to_numpy_array(data["diff_id"], dtype=np.int64).reshape(-1)
+            if "diff_id" in data
+            else np.zeros((n,), dtype=np.int64)
+        )
+        ep_ids = dids * 100_000_000 + seeds
+    else:
+        ep_ids = np.zeros((n,), dtype=np.int64)
+
+    out_lbl = np.full((n,), -1.0, dtype=np.float32)
+    out_val = np.zeros((n,), dtype=np.bool_)
+    for ep_v in np.unique(ep_ids).tolist():
+        idx = np.flatnonzero(ep_ids == int(ep_v))
+        ep_max = int(np.max(max_obs[idx]))
+        ep_caps: Optional[List[int]] = None
+        if cap_turn_arr is not None:
+            ep_caps = sorted({int(x) for x in cap_turn_arr[idx].tolist() if int(x) >= 0})
+        ep_recaps: List[int] = (
+            sorted({int(x) for x in recap_arr[idx].tolist() if int(x) >= 0})
+            if recap_arr is not None
+            else []
+        )
+        ep_held = cap_held_arr[idx] if cap_held_arr is not None else None
+        lbl_e, val_e = compute_capital_captured_within_20t_labels(
+            turns[idx],
+            max_observed_turn=ep_max,
+            capital_capture_turns=ep_caps,
+            capital_held_by_turn=ep_held,
+            capital_recapture_turns=ep_recaps,
+            horizon=horizon,
+        )
+        out_lbl[idx] = lbl_e
+        out_val[idx] = val_e
+    return out_lbl, out_val
+
+
 def cmd_train(args: argparse.Namespace) -> int:
     import torch
     import torch.nn.functional as F
@@ -1307,6 +1811,10 @@ def cmd_train(args: argparse.Namespace) -> int:
     assert isinstance(model, PureCivFormer)
     model.use_sdpa = True
     freeze_unused_bc_aux_heads(model)
+    # Keep cap_risk_20t_head frozen during critic warm-fit (unfrozen below if --cap-risk-aux-coef > 0)
+    if hasattr(model.training_heads, "cap_risk_20t_head"):
+        for p in model.training_heads.cap_risk_20t_head.parameters():
+            p.requires_grad_(False)
     if args.freeze_backbone:
         freeze_world_backbone(model)
 
@@ -1318,14 +1826,24 @@ def cmd_train(args: argparse.Namespace) -> int:
 
     # Load one or more collected real-BNW RL `.npz` batches
     batch_paths = [Path(p.strip()) for p in args.rl_batch.split(",") if p.strip()]
-    arrays: Dict[str, List[np.ndarray]] = {}
+    raw_shards: List[Dict[str, np.ndarray]] = []
     for bp in batch_paths:
         with np.load(bp) as z:
-            n_bp = int(z["sub_id"].shape[0])
-            for k in z.files:
-                arrays.setdefault(k, []).append(z[k])
-            if "diff_id" not in z.files:
-                arrays.setdefault("diff_id", []).append(np.zeros((n_bp,), dtype=np.uint8))
+            shard = {k: z[k] for k in z.files}
+            n_bp = int(shard["sub_id"].shape[0])
+            if "diff_id" not in shard:
+                shard["diff_id"] = np.zeros((n_bp,), dtype=np.uint8)
+            raw_shards.append(shard)
+    if any(("cap_risk_20t_label" in s and "cap_risk_20t_valid" in s) for s in raw_shards):
+        for s in raw_shards:
+            n_bp = int(s["sub_id"].shape[0])
+            if "cap_risk_20t_label" not in s or "cap_risk_20t_valid" not in s:
+                s["cap_risk_20t_label"] = np.full((n_bp,), -1.0, dtype=np.float32)
+                s["cap_risk_20t_valid"] = np.zeros((n_bp,), dtype=np.bool_)
+    arrays: Dict[str, List[np.ndarray]] = {}
+    for s in raw_shards:
+        for k, v in s.items():
+            arrays.setdefault(k, []).append(v)
     data = {k: np.concatenate(v, axis=0) for k, v in arrays.items() if sum(len(x) for x in v) == sum(len(x) for x in arrays["sub_id"])}
     N = int(data["sub_id"].shape[0])
     feat_dt = torch.bfloat16 if use_bf16 else torch.float32
@@ -1530,6 +2048,25 @@ def cmd_train(args: argparse.Namespace) -> int:
         else None
     )
 
+    cap_risk_coef = float(getattr(args, "cap_risk_aux_coef", 0.0))
+    cap_risk_targets = resolve_cap_risk_targets_from_batch(data, horizon=20)
+    cap_risk_active = (cap_risk_coef > 0.0) and (cap_risk_targets is not None)
+    cap_risk_label_t: Optional[torch.Tensor] = None
+    cap_risk_valid_t: Optional[torch.Tensor] = None
+    if cap_risk_active and cap_risk_targets is not None:
+        cap_risk_label_t = torch.from_numpy(cap_risk_targets[0].astype(np.float32, copy=False)).to(dev)
+        cap_risk_valid_t = torch.from_numpy(cap_risk_targets[1].astype(np.bool_, copy=False)).to(dev)
+        for p in model.training_heads.aux_trunk.parameters():
+            p.requires_grad_(True)
+        for p in model.training_heads.cap_risk_20t_head.parameters():
+            p.requires_grad_(True)
+    elif cap_risk_coef > 0.0 and cap_risk_targets is None:
+        print(
+            f"[bnw-rl-train] WARN: --cap-risk-aux-coef={cap_risk_coef} requested but batch has no "
+            "cap_risk_20t_label/valid or trajectory metadata; skipping cap-risk aux.",
+            flush=True,
+        )
+
     trainable = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=1e-4, eps=1e-5, fused=(dev.type == "cuda"))
 
@@ -1578,13 +2115,16 @@ def cmd_train(args: argparse.Namespace) -> int:
         for ep in range(1, args.epochs + 1):
             perm = _grouped_randperm(cf_group_id) if args.cf_rank_coef > 0.0 else torch.randperm(N, device=dev)
             acc = {
-                "pg": 0.0, "vf": 0.0, "cf": 0.0, "kl": 0.0, "clip": 0.0, "ent": 0.0,
+                "pg": 0.0, "vf": 0.0, "cf": 0.0, "cap_risk": 0.0, "kl": 0.0, "clip": 0.0, "ent": 0.0,
                 "ema_kl": 0.0, "pres": 0.0, "sp": 0.0, "n": 0,
             }
             sub_kl_sum = np.zeros((bm.N_SUBSYSTEMS,), dtype=np.float64)
             sub_kl_cnt = np.zeros((bm.N_SUBSYSTEMS,), dtype=np.int64)
             ep_v_preds: List[np.ndarray] = []
             ep_v_trues: List[np.ndarray] = []
+            ep_cap_probs: List[np.ndarray] = []
+            ep_cap_labels: List[np.ndarray] = []
+            ep_cap_valid: List[np.ndarray] = []
             cur_preserve_coef = preserve_kl_ctrl.beta if preserve_kl_ctrl is not None else float(args.preserve_coef)
             cur_ema_kl_coef = ema_kl_ctrl.beta if ema_kl_ctrl is not None else float(args.ema_kl_coef)
             for s in range(0, N, args.minibatch_size):
@@ -1610,10 +2150,12 @@ def cmd_train(args: argparse.Namespace) -> int:
                     )
                     cr_out = model.compute_critic_and_aux(
                         H_w, wm[idx], mem_n, rl_critic_only=True,
+                        include_cap_risk=cap_risk_active,
                         world_summary=getattr(model, "_last_pma_summary", None),
                     )
 
                 cf_v = 0.0
+                cap_risk_v = 0.0
                 ema_kl_v = 0.0
                 with torch.amp.autocast(device_type=dev.type, enabled=False):
                     lg_f = lg.float()
@@ -1648,6 +2190,17 @@ def cmd_train(args: argparse.Namespace) -> int:
                         model.training_heads.win_sigma,
                     )
                     loss = pg_loss + float(args.vf_coef) * v_loss - float(args.ent_coef) * ent
+                    if cap_risk_active and cap_risk_label_t is not None and cap_risk_valid_t is not None:
+                        cap_lg = cr_out["cap_risk_20t_logit"].float()
+                        cap_loss = compute_masked_cap_risk_bce_loss(
+                            cap_lg, cap_risk_label_t[idx], cap_risk_valid_t[idx]
+                        )
+                        loss = loss + cap_risk_coef * cap_loss
+                        cap_risk_v = float(cap_loss.item())
+                        with torch.no_grad():
+                            ep_cap_probs.append(torch.sigmoid(cap_lg.detach()).cpu().numpy())
+                            ep_cap_labels.append(cap_risk_label_t[idx].detach().cpu().numpy())
+                            ep_cap_valid.append(cap_risk_valid_t[idx].detach().cpu().numpy())
                     if args.cf_rank_coef > 0.0:
                         cf_valid = (cm[idx].sum(dim=-1) >= 2) & cm[idx].gather(1, act[idx].unsqueeze(1)).squeeze(1)
                         cf_loss = compute_cf_ranking_loss(
@@ -1717,6 +2270,7 @@ def cmd_train(args: argparse.Namespace) -> int:
                 acc["pg"] += float(pg_loss.item())
                 acc["vf"] += float(v_loss.item())
                 acc["cf"] += cf_v
+                acc["cap_risk"] += cap_risk_v
                 acc["kl"] += float(approx_kl.item())
                 acc["clip"] += float(clip_frac.item())
                 acc["ent"] += float(ent.item())
@@ -1754,6 +2308,24 @@ def cmd_train(args: argparse.Namespace) -> int:
             }
             if args.cf_rank_coef > 0.0:
                 stats_last["cf_rank_loss"] = round(acc["cf"] / d, 5)
+            if cap_risk_active and ep_cap_probs:
+                cap_m = compute_binary_calibration_metrics(
+                    np.concatenate(ep_cap_probs),
+                    np.concatenate(ep_cap_labels),
+                    np.concatenate(ep_cap_valid),
+                )
+                n_cap_tot = int(cap_m["n_valid"]) + int(cap_m["n_censored"])
+                stats_last["cap_risk_20t_loss"] = round(acc["cap_risk"] / d, 5)
+                stats_last["cap_risk_20t_brier"] = (
+                    round(float(cap_m["brier"]), 5) if math.isfinite(cap_m["brier"]) else None
+                )
+                stats_last["cap_risk_20t_auroc"] = (
+                    round(float(cap_m["auroc"]), 5) if math.isfinite(cap_m["auroc"]) else None
+                )
+                stats_last["cap_risk_20t_valid_frac"] = round(float(cap_m["n_valid"]) / float(max(1, n_cap_tot)), 5)
+                stats_last["cap_risk_20t_censored_frac"] = round(
+                    float(cap_m["n_censored"]) / float(max(1, n_cap_tot)), 5
+                )
             if args.adaptive_kl:
                 measured_kl = mean_ema_kl if (ema_kl_ctrl is not None) else mean_approx_kl
                 if preserve_kl_ctrl is not None:
@@ -1780,6 +2352,16 @@ def cmd_train(args: argparse.Namespace) -> int:
             tb_writer.add_scalar("diagnostics/sample_reuse_ratio", stats_last["sample_reuse_ratio"], ep)
             if outcome_flip_frac is not None:
                 tb_writer.add_scalar("diagnostics/fraction_groups_with_outcome_flip", outcome_flip_frac, ep)
+            if cap_risk_active and "cap_risk_20t_loss" in stats_last:
+                tb_writer.add_scalar("losses/cap_risk_20t_loss", stats_last["cap_risk_20t_loss"], ep)
+                if stats_last.get("cap_risk_20t_brier") is not None:
+                    tb_writer.add_scalar("diagnostics/cap_risk_20t_brier", stats_last["cap_risk_20t_brier"], ep)
+                if stats_last.get("cap_risk_20t_auroc") is not None:
+                    tb_writer.add_scalar("diagnostics/cap_risk_20t_auroc", stats_last["cap_risk_20t_auroc"], ep)
+                tb_writer.add_scalar("diagnostics/cap_risk_20t_valid_frac", stats_last["cap_risk_20t_valid_frac"], ep)
+                tb_writer.add_scalar(
+                    "diagnostics/cap_risk_20t_censored_frac", stats_last["cap_risk_20t_censored_frac"], ep
+                )
             for sid_i, kl_val in policy_drift_by_sub.items():
                 if kl_val is not None:
                     tb_writer.add_scalar(
@@ -1864,6 +2446,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     t.add_argument("--clip-eps", type=float, default=0.15)
     t.add_argument("--ent-coef", type=float, default=0.005)
     t.add_argument("--vf-coef", type=float, default=0.5, help="Value head loss weight lambda_2")
+    t.add_argument("--cap-risk-aux-coef", type=float, default=0.0, help="Weight for training-only right-censored capital_captured_within_20t auxiliary BCE loss (0.0 disables)")
     t.add_argument("--cf-rank-coef", type=float, default=0.0, help="Counterfactual ranking distillation weight lambda_1 (0.0 disables)")
     t.add_argument("--cf-rank-temp", type=float, default=0.25, help="Temperature tau for counterfactual pairwise weights sigmoid((s_i - s_j)/tau)")
     t.add_argument("--cf-rank-margin", type=float, default=0.0, help="Minimum score margin s_i > s_j + margin for counterfactual ranking pairs")

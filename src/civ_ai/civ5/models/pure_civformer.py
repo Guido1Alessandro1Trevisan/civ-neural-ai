@@ -889,7 +889,7 @@ class TrainingCriticAndAuxHeads(nn.Module):
         self.v_shape_head = nn.Linear(256, self.hl_bins)
         self.rank_head = nn.Linear(256, N_FINAL_RANKS)
 
-        # Victory-Clock / 5-way Win-Type / T+25 & T+50 Real-VTS Aux head
+        # Victory-Clock / 5-way Win-Type / T+25 & T+50 Real-VTS / 20T Capital-Risk Aux heads
         self.aux_trunk = nn.Sequential(
             nn.Linear(d_in, 128),
             RMSNorm(128, eps=RMS_EPS),
@@ -898,6 +898,7 @@ class TrainingCriticAndAuxHeads(nn.Module):
         self.clock_head = nn.Linear(128, 1)
         self.win_type_head = nn.Linear(128, N_WIN_TYPES)
         self.vts_future_head = nn.Linear(128, 2)  # [T+25 VTS, T+50 VTS]
+        self.cap_risk_20t_head = nn.Linear(128, 1)  # P(currently held capital captured in <=20T)
 
         # Per-Entity Survival/Threat Aux head (directly on H_world[i]!)
         # 4 binary targets: [unit dies 3T, city lost 10T, opp war 10T, site founded 15T]
@@ -908,6 +909,28 @@ class TrainingCriticAndAuxHeads(nn.Module):
         self.mask_recon_fc1 = nn.Linear(self.d_model, self.d_model)
         self.mask_recon_fc2 = nn.Linear(self.d_model, self.d_world_in)
         self.mask_token_emb = nn.Parameter(torch.randn(self.d_model) * (1.0 / math.sqrt(float(self.d_model))))
+
+    def _load_from_state_dict(
+        self,
+        state_dict: Dict[str, Any],
+        prefix: str,
+        local_metadata: Dict[str, Any],
+        strict: bool,
+        missing_keys: List[str],
+        unexpected_keys: List[str],
+        error_msgs: List[str],
+    ) -> None:
+        # Backward compatibility with pre-cap_risk_20t .pt checkpoints (e.g., Arm D):
+        # keep freshly initialized cap_risk_20t_head parameters when absent from state_dict.
+        for param_name in ("weight", "bias"):
+            key = f"{prefix}cap_risk_20t_head.{param_name}"
+            if key not in state_dict:
+                param = getattr(self.cap_risk_20t_head, param_name)
+                if param is not None:
+                    state_dict[key] = param.detach().clone()
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
 
     def expected_v_win(self, logits: torch.Tensor) -> torch.Tensor:
         probs = F.softmax(logits.float(), dim=-1)
@@ -924,6 +947,7 @@ class TrainingCriticAndAuxHeads(nn.Module):
         mem_next: torch.Tensor,
         grad_scale_factor: float = 1.0,
         rl_critic_only: bool = False,
+        include_cap_risk: bool = False,
     ) -> Dict[str, torch.Tensor]:
         # Scale grads optionally for RL (default 1.0 in BC), NEVER detached!
         hw = grad_scale(h_world, grad_scale_factor)
@@ -938,18 +962,23 @@ class TrainingCriticAndAuxHeads(nn.Module):
         v_win_logits = self.v_win_head(c)
         v_shape_logits = self.v_shape_head(c)
         if rl_critic_only:
-            return {
+            out_rl: Dict[str, torch.Tensor] = {
                 "v_win_logits": v_win_logits,
                 "v_win": self.expected_v_win(v_win_logits),
                 "v_shape_logits": v_shape_logits,
                 "v_shape": self.expected_v_shape(v_shape_logits),
             }
+            if include_cap_risk:
+                a = self.aux_trunk(state)
+                out_rl["cap_risk_20t_logit"] = self.cap_risk_20t_head(a).squeeze(-1)
+            return out_rl
         rank_logits = self.rank_head(c)
 
         a = self.aux_trunk(state)
         clock_pred = self.clock_head(a).squeeze(-1)
         win_type_logits = self.win_type_head(a)
         vts_future_pred = self.vts_future_head(a)
+        cap_risk_20t_logit = self.cap_risk_20t_head(a).squeeze(-1)
 
         ent_aux_logits = self.ent_aux_fc2(F.silu(self.ent_aux_fc1(hw)))
         mask_recon_pred = self.mask_recon_fc2(F.silu(self.mask_recon_fc1(hw)))
@@ -963,6 +992,7 @@ class TrainingCriticAndAuxHeads(nn.Module):
             "clock_pred": clock_pred,
             "win_type_logits": win_type_logits,
             "vts_future_pred": vts_future_pred,
+            "cap_risk_20t_logit": cap_risk_20t_logit,
             "ent_aux_logits": ent_aux_logits,
             "mask_recon_pred": mask_recon_pred,
         }
@@ -1236,9 +1266,10 @@ class _CivFormerBase(nn.Module):
         grad_scale_factor: float = 1.0,
         *,
         rl_critic_only: bool = False,
+        include_cap_risk: bool = False,
         world_summary: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
-        """Compute training-only HL-Gauss critics (+ optional BC aux heads).
+        """Compute training-only HL-Gauss critics (+ optional BC/cap-risk aux heads).
 
         When grad_scale_factor == 0.0 (Stage A critic-only warmup), compute/use world_summary under
         torch.no_grad() so world_pma.grad stays None (preventing AdamW weight_decay from erasing world_pma!).
@@ -1252,11 +1283,13 @@ class _CivFormerBase(nn.Module):
             return self.training_heads(
                 H_world.detach(), ws.detach(), mem_next.detach(),
                 grad_scale_factor=0.0, rl_critic_only=rl_critic_only,
+                include_cap_risk=include_cap_risk,
             )
         ws = world_summary if world_summary is not None else self._world_summary(H_world, world_mask)
         return self.training_heads(
             H_world, ws, mem_next,
             grad_scale_factor=grad_scale_factor, rl_critic_only=rl_critic_only,
+            include_cap_risk=include_cap_risk,
         )
 
     def count_inference_params(self) -> int:
