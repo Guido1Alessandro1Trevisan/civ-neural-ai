@@ -1,0 +1,140 @@
+{
+  "name": "c12_deity_macro_tournament",
+  "description": "Phase C-12 Discovery Factorial Tournament (H02-H05): screens 4 pure-neural Deep-128 .cvfc v1 arms (prod_solvency_sci_only, policy_rationalism_only, purchase_smart_only, deity_sci_solvency_combo) against frozen leak-free Arm D baseline on King/Deity saves with 10/30/60/terminal horizons, adaptive 2->8 branching, strict FoW, and strict cp_leak=0.",
+  "champion": "runs/cf_discovery_prep/cf_trade_plus_sci_safe_c6.cvfc",
+  "binary": "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v21-avx2",
+  "save_bank": "runs/phaseC11_informative_saves/save_bank/save_bank_manifest.json",
+  "difficulties": [
+    "king",
+    "deity"
+  ],
+  "maps": [
+    "Pangaea.lua",
+    "Continents.lua",
+    "Archipelago.lua"
+  ],
+  "seeds": {
+    "start": 897101,
+    "count": 18
+  },
+  "turns": 360,
+  "interventions": [
+    {
+      "name": "baseline",
+      "description": "Frozen leak-free Arm D (cf_trade_plus_sci_safe_c6.cvfc) baseline with strict FoW & zero-leak audit",
+      "is_baseline": true,
+      "forced_probe": false,
+      "temperature": 0.0,
+      "opp_weights": null,
+      "subsystem_mask": null,
+      "weights": "runs/cf_discovery_prep/cf_trade_plus_sci_safe_c6.cvfc",
+      "env": {
+        "CIV5_FC_STRICT_AUDIT": "1",
+        "CIV5_FC_FEAT_SCHEMA": "2",
+        "CIV5_FC_MACRO_EPS": "0.0"
+      }
+    },
+    {
+      "name": "prod_solvency_sci_only",
+      "description": "Phase C-12 Arm P (SUB 1 ONLY): eliminate 37-42% WW spam, boost National Wonders/Sci/Food/Prod/Workers/Trade units, add solvency brake on non-threat unit spam",
+      "is_baseline": false,
+      "forced_probe": false,
+      "temperature": 0.0,
+      "opp_weights": null,
+      "subsystem_mask": null,
+      "weights": "runs/c12_discovery/armP_prod_solvency_sci.cvfc",
+      "env": {
+        "CIV5_FC_STRICT_AUDIT": "1",
+        "CIV5_FC_FEAT_SCHEMA": "2",
+        "CIV5_FC_MACRO_EPS": "0.0"
+      }
+    },
+    {
+      "name": "policy_rationalism_only",
+      "description": "Phase C-12 Arm R (SUB 6 ONLY): Tradition completion -> Rationalism opener (17.5%->90%+) -> Order/Freedom science tenets, suppress Tradition+Liberty sprawl",
+      "is_baseline": false,
+      "forced_probe": false,
+      "temperature": 0.0,
+      "opp_weights": null,
+      "subsystem_mask": null,
+      "weights": "runs/c12_discovery/armR_policy_rationalism.cvfc",
+      "env": {
+        "CIV5_FC_STRICT_AUDIT": "1",
+        "CIV5_FC_FEAT_SCHEMA": "2",
+        "CIV5_FC_MACRO_EPS": "0.0"
+      }
+    },
+    {
+      "name": "purchase_smart_only",
+      "description": "Phase C-12 Arm B (SUB 3 ONLY): break 94.4% passive cHold; Faith-buy Great Scientists (3.9%->85%+), emergency threat defenders/walls, Spaceship parts, Sci buildings",
+      "is_baseline": false,
+      "forced_probe": false,
+      "temperature": 0.0,
+      "opp_weights": null,
+      "subsystem_mask": null,
+      "weights": "runs/c12_discovery/armB_purchase_smart.cvfc",
+      "env": {
+        "CIV5_FC_STRICT_AUDIT": "1",
+        "CIV5_FC_FEAT_SCHEMA": "2",
+        "CIV5_FC_MACRO_EPS": "0.0"
+      }
+    },
+    {
+      "name": "deity_sci_solvency_combo",
+      "description": "Phase C-12 Arm ALL (SUB 1+3+6 combined on Arm D SUB 2+8): test super-additive Deity science, solvency, policy, and purchase synergy",
+      "is_baseline": false,
+      "forced_probe": false,
+      "temperature": 0.0,
+      "opp_weights": null,
+      "subsystem_mask": null,
+      "weights": "runs/c12_discovery/armALL_deity_sci_solvency.cvfc",
+      "env": {
+        "CIV5_FC_STRICT_AUDIT": "1",
+        "CIV5_FC_FEAT_SCHEMA": "2",
+        "CIV5_FC_MACRO_EPS": "0.0"
+      }
+    }
+  ],
+  "branching": {
+    "initial": 2,
+    "maximum": 8,
+    "adaptive": true,
+    "early_rejection": true,
+    "expansion_factor": 2,
+    "consequential_delta_threshold": 0.10,
+    "early_reject_delta_threshold": 0.02,
+    "early_reject_min_branches": 2,
+    "temps": [
+      0.0,
+      0.16,
+      0.22,
+      0.28
+    ]
+  },
+  "horizons": [
+    10,
+    30,
+    60,
+    "terminal"
+  ],
+  "paired_seeds": true,
+  "metrics": [
+    "official_win",
+    "non_time_win",
+    "emp_sci",
+    "city_sci",
+    "pop",
+    "bankrupt_turns",
+    "gold_received",
+    "cities",
+    "cp_leak",
+    "forced_probe_actions"
+  ],
+  "integrity": {
+    "binary_hash": "auto",
+    "save_fork_parity": true,
+    "fog_of_war_check": true,
+    "separate_forced_probe_from_cp_leak": true,
+    "strict_zero_cp_leak": true
+  }
+}

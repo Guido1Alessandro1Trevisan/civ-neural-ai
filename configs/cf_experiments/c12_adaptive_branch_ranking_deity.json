@@ -1,0 +1,147 @@
+{
+  "name": "c12_adaptive_branch_ranking_deity",
+  "description": "Adaptive 2->16 stochastic temperature branching (0.0, 0.14, 0.22, 0.30, 0.38) on King/Emperor/Deity saves (H06) to harvest high-contrast counterfactual trajectory pairs for scripts/fc_real_bnw_rl.py --cf-rank-coef + --adaptive-kl, enabling clean gradient signal even when terminal win_variance_rate = 0%.",
+  "champion": "runs/cf_discovery_prep/cf_trade_plus_sci_safe_c6.cvfc",
+  "binary": "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v21-avx2",
+  "save_bank": "runs/phaseC11_informative_saves/save_bank/save_bank_manifest.json",
+  "difficulties": [
+    "king",
+    "emperor",
+    "deity"
+  ],
+  "maps": [
+    "Pangaea.lua",
+    "Continents.lua",
+    "Archipelago.lua"
+  ],
+  "seeds": {
+    "start": 897201,
+    "count": 18
+  },
+  "turns": 360,
+  "interventions": [
+    {
+      "name": "baseline",
+      "description": "Frozen Arm D greedy reference (temp=0.0, macro_eps=0.0) anchoring paired branch contrast",
+      "is_baseline": true,
+      "forced_probe": false,
+      "temperature": 0.0,
+      "opp_weights": null,
+      "subsystem_mask": null,
+      "weights": null,
+      "env": {
+        "CIV5_FC_STRICT_AUDIT": "1",
+        "CIV5_FC_FEAT_SCHEMA": "2",
+        "CIV5_FC_MACRO_EPS": "0.0",
+        "CIV5_FC_RECORD_SEAT0_ONLY": "1"
+      }
+    },
+    {
+      "name": "temp_014",
+      "description": "Low-temperature stochastic branch sampling (temp=0.14) preserving high-precision macro/tactical play",
+      "is_baseline": false,
+      "forced_probe": false,
+      "temperature": 0.14,
+      "opp_weights": null,
+      "subsystem_mask": null,
+      "weights": null,
+      "env": {
+        "CIV5_FC_STRICT_AUDIT": "1",
+        "CIV5_FC_FEAT_SCHEMA": "2",
+        "CIV5_FC_MACRO_EPS": "0.0",
+        "CIV5_FC_RECORD_SEAT0_ONLY": "1"
+      }
+    },
+    {
+      "name": "temp_022",
+      "description": "Moderate-temperature stochastic branch sampling (temp=0.22) exploring competing science/solvency build lines",
+      "is_baseline": false,
+      "forced_probe": false,
+      "temperature": 0.22,
+      "opp_weights": null,
+      "subsystem_mask": null,
+      "weights": null,
+      "env": {
+        "CIV5_FC_STRICT_AUDIT": "1",
+        "CIV5_FC_FEAT_SCHEMA": "2",
+        "CIV5_FC_MACRO_EPS": "0.0",
+        "CIV5_FC_RECORD_SEAT0_ONLY": "1"
+      }
+    },
+    {
+      "name": "temp_030",
+      "description": "Medium-high stochastic branch sampling (temp=0.30) generating high-contrast ranking pairs on King/Emperor/Deity saves",
+      "is_baseline": false,
+      "forced_probe": false,
+      "temperature": 0.30,
+      "opp_weights": null,
+      "subsystem_mask": null,
+      "weights": null,
+      "env": {
+        "CIV5_FC_STRICT_AUDIT": "1",
+        "CIV5_FC_FEAT_SCHEMA": "2",
+        "CIV5_FC_MACRO_EPS": "0.0",
+        "CIV5_FC_RECORD_SEAT0_ONLY": "1"
+      }
+    },
+    {
+      "name": "temp_038",
+      "description": "High-contrast stochastic branch sampling (temp=0.38) probing diverse policy/production forks for CF ranking distillation",
+      "is_baseline": false,
+      "forced_probe": false,
+      "temperature": 0.38,
+      "opp_weights": null,
+      "subsystem_mask": null,
+      "weights": null,
+      "env": {
+        "CIV5_FC_STRICT_AUDIT": "1",
+        "CIV5_FC_FEAT_SCHEMA": "2",
+        "CIV5_FC_MACRO_EPS": "0.0",
+        "CIV5_FC_RECORD_SEAT0_ONLY": "1"
+      }
+    }
+  ],
+  "branching": {
+    "initial": 2,
+    "maximum": 16,
+    "adaptive": true,
+    "early_rejection": true,
+    "expansion_factor": 2,
+    "consequential_delta_threshold": 0.08,
+    "early_reject_delta_threshold": 0.015,
+    "early_reject_min_branches": 2,
+    "temps": [
+      0.0,
+      0.14,
+      0.22,
+      0.30,
+      0.38
+    ]
+  },
+  "horizons": [
+    10,
+    30,
+    60,
+    "terminal"
+  ],
+  "paired_seeds": true,
+  "metrics": [
+    "official_win",
+    "non_time_win",
+    "emp_sci",
+    "city_sci",
+    "pop",
+    "bankrupt_turns",
+    "gold_received",
+    "cities",
+    "cp_leak",
+    "forced_probe_actions"
+  ],
+  "integrity": {
+    "binary_hash": "auto",
+    "save_fork_parity": true,
+    "fog_of_war_check": true,
+    "separate_forced_probe_from_cp_leak": true,
+    "strict_zero_cp_leak": true
+  }
+}

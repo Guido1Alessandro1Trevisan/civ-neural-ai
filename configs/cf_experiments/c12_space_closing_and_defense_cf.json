@@ -1,0 +1,145 @@
+{
+  "name": "c12_space_closing_and_defense_cf",
+  "description": "Targeted late-game Apollo/Spaceship-part closing (eval_ss=3.1%, H07) and early T65 Deity capital defense (5/18 early cap falls, H08) counterfactuals on King/Deity endgame & T65 deity_defense saves, with CIV5_FC_TRACE_OVERRIDES=1 and strict_zero_cp_leak=true.",
+  "champion": "runs/cf_discovery_prep/cf_trade_plus_sci_safe_c6.cvfc",
+  "binary": "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v21-avx2",
+  "save_bank": "runs/phaseC11_informative_saves/save_bank/save_bank_manifest.json",
+  "difficulties": [
+    "king",
+    "deity"
+  ],
+  "maps": [
+    "Pangaea.lua",
+    "Continents.lua",
+    "Archipelago.lua"
+  ],
+  "seeds": {
+    "start": 898001,
+    "count": 18
+  },
+  "turns": 360,
+  "interventions": [
+    {
+      "name": "baseline",
+      "description": "Frozen leak-free Arm D greedy baseline on King/Deity T65 defense & endgame Space-closing saves",
+      "is_baseline": true,
+      "forced_probe": false,
+      "temperature": 0.0,
+      "opp_weights": null,
+      "subsystem_mask": null,
+      "weights": "runs/cf_discovery_prep/cf_trade_plus_sci_safe_c6.cvfc",
+      "env": {
+        "CIV5_FC_STRICT_AUDIT": "1",
+        "CIV5_FC_FEAT_SCHEMA": "2",
+        "CIV5_FC_TRACE_OVERRIDES": "1",
+        "CIV5_FC_MACRO_EPS": "0.0"
+      }
+    },
+    {
+      "name": "space_closing_prod_armP",
+      "description": "Pure-neural Arm P (SUB 1 ONLY): prioritize Apollo/SS parts over World Wonders in endgame and threat defenders/walls on T65 Deity defense saves",
+      "is_baseline": false,
+      "forced_probe": false,
+      "temperature": 0.0,
+      "opp_weights": null,
+      "subsystem_mask": null,
+      "weights": "runs/c12_discovery/armP_prod_solvency_sci.cvfc",
+      "env": {
+        "CIV5_FC_STRICT_AUDIT": "1",
+        "CIV5_FC_FEAT_SCHEMA": "2",
+        "CIV5_FC_TRACE_OVERRIDES": "1",
+        "CIV5_FC_MACRO_EPS": "0.0"
+      }
+    },
+    {
+      "name": "defense_and_space_purchase_armB",
+      "description": "Pure-neural Arm B (SUB 3 ONLY): emergency threat defender/wall gold-buying at T65 Deity defense plus endgame Faith-GS & Spaceship-part purchasing",
+      "is_baseline": false,
+      "forced_probe": false,
+      "temperature": 0.0,
+      "opp_weights": null,
+      "subsystem_mask": null,
+      "weights": "runs/c12_discovery/armB_purchase_smart.cvfc",
+      "env": {
+        "CIV5_FC_STRICT_AUDIT": "1",
+        "CIV5_FC_FEAT_SCHEMA": "2",
+        "CIV5_FC_TRACE_OVERRIDES": "1",
+        "CIV5_FC_MACRO_EPS": "0.0"
+      }
+    },
+    {
+      "name": "space_and_defense_combo_armALL",
+      "description": "Pure-neural Arm ALL (SUB 1+3+6 combined on Arm D): joint anti-WW Space closing, Rationalism/Ideology velocity, and emergency T65 defense production+purchase",
+      "is_baseline": false,
+      "forced_probe": false,
+      "temperature": 0.0,
+      "opp_weights": null,
+      "subsystem_mask": null,
+      "weights": "runs/c12_discovery/armALL_deity_sci_solvency.cvfc",
+      "env": {
+        "CIV5_FC_STRICT_AUDIT": "1",
+        "CIV5_FC_FEAT_SCHEMA": "2",
+        "CIV5_FC_TRACE_OVERRIDES": "1",
+        "CIV5_FC_MACRO_EPS": "0.0"
+      }
+    },
+    {
+      "name": "armD_stochastic_closing_defense_024",
+      "description": "Frozen Arm D stochastic sampling (temp=0.24, zero forced actions) measuring natural survival and SS-closing variance on T65 defense & endgame saves",
+      "is_baseline": false,
+      "forced_probe": false,
+      "temperature": 0.24,
+      "opp_weights": null,
+      "subsystem_mask": null,
+      "weights": "runs/cf_discovery_prep/cf_trade_plus_sci_safe_c6.cvfc",
+      "env": {
+        "CIV5_FC_STRICT_AUDIT": "1",
+        "CIV5_FC_FEAT_SCHEMA": "2",
+        "CIV5_FC_TRACE_OVERRIDES": "1",
+        "CIV5_FC_MACRO_EPS": "0.0"
+      }
+    }
+  ],
+  "branching": {
+    "initial": 2,
+    "maximum": 8,
+    "adaptive": true,
+    "early_rejection": true,
+    "expansion_factor": 2,
+    "consequential_delta_threshold": 0.10,
+    "early_reject_delta_threshold": 0.02,
+    "early_reject_min_branches": 2,
+    "temps": [
+      0.0,
+      0.14,
+      0.22,
+      0.30
+    ]
+  },
+  "horizons": [
+    10,
+    30,
+    60,
+    "terminal"
+  ],
+  "paired_seeds": true,
+  "metrics": [
+    "official_win",
+    "non_time_win",
+    "emp_sci",
+    "city_sci",
+    "pop",
+    "bankrupt_turns",
+    "gold_received",
+    "cities",
+    "cp_leak",
+    "forced_probe_actions"
+  ],
+  "integrity": {
+    "binary_hash": "auto",
+    "save_fork_parity": true,
+    "fog_of_war_check": true,
+    "separate_forced_probe_from_cp_leak": true,
+    "strict_zero_cp_leak": true
+  }
+}
