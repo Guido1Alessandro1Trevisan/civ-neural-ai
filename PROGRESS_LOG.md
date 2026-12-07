@@ -121,3 +121,23 @@ Baseline champion: `v20_u50.cvfc` (`Prince 33.3% OffWin / 49.1T BankrT / 154.5 T
 1. **Subsystem Gradient Drowning:** `CITIZENS (24%) + DIPLO_PRO (21%) + UNIT_ORDER (19%) + SETTLER_WORKER (15%)` ate `80%` of PPO gradients while `RESEARCH (1.1%) + CITY_PRODUCTION (5.6%)` got `<7%`. **Fixed:** subsample `{2,9,11,12}` down to `10%–12%` while keeping **`100%`** of all macro & combat subsystems (`~8×` more macro gradient share!).
 2. **Low Macro Exploration (`temp=0.22, macro_eps=0`):** All `K=4` CRN GRPO rollouts played nearly identical early build orders (71.5% buildings/wonders, <11% combat units). **Fixed:** enabled **`CIV5_FC_MACRO_EPS=0.12`** + **`CIV5_FC_TEMP=0.45`** so `K=4` identical-map rollouts genuinely explore competing build orders (Army vs Wonder vs Science vs Economy)!
 - **Launching Phase C-5:** 5 continuous Macro-Balanced `K=4` CRN GRPO iterations (`720` real-BNW games) from `crn_grpo_iter02`.
+
+---
+
+## STEP 3 — Phase C-5: Macro-Balanced `K=4` CRN GRPO Autopsy (`2026-12-07 07:45–08:50 UTC`)
+- Executed 5 continuous `K=4` CRN GRPO iterations (`720/720` real-BNW games, `CIV5_FC_TEMP=0.45`, `CIV5_FC_MACRO_EPS=0.12`, `preserve_coef=0.0`, no KL magnet) from `crn_grpo_iter02`, and evaluated `iter01`, `iter03`, and `iter05` on `prince,king,emperor` + H2H (`432` Turn-0 360T games):
+
+| Checkpoint | Prince OffWin% | Prince VTS_Rk1% | Prince T100_C/W | Prince T200_Sci | Prince BankrT | King OffWin% | King T200_Sci | King BankrT | Emp T200_Sci | H2H Elo |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v20_u50` (base) | 33.3% | 16.7% | 3.44/3.5 | 154.5 | 49.1T | 0.0% | 66.7 | 40.6T | 66.9 | 0.0 |
+| `crn_grpo_iter02` (parent) | **55.6%** | **33.3%** | 3.67/3.3 | **191.0** | 54.0T | **5.6%** | 88.2 | 29.5T | **75.8** | -93.6 |
+| `c5_macro_iter01` | 38.9% | 16.7% | 3.28/3.1 | 166.9 | 64.7T | 5.6% | 95.5 | 36.1T | 39.7 | -93.6 (5-10-3) |
+| `c5_macro_iter03` | 27.8% | 5.6% | 3.67/3.3 | 155.5 | 66.8T | 0.0% | 78.1 | 31.3T | 58.9 | -229.6 (2-13-3) |
+| `c5_macro_iter05` | 11.1% | 5.6% | 3.44/3.3 | 120.9 | 63.8T | 0.0% | 76.1 | 24.9T | 43.1 | -371.8 (1-16-1) |
+
+### Root-Cause Autopsy & Permanent Fix (NEVER REPEAT!)
+- **Exact Root Cause:** High-entropy uniform macro noise (`temp=0.45, CIV5_FC_MACRO_EPS=0.12`) was collected off-policy, while `fc_real_bnw_rl.py` recomputed `old_lp` at `temp=1.0, eps=0` with **zero importance-sampling correction** and **`preserve_coef=0.0` (no KL magnet)**. PPO reinforced uniform-random macro trash actions from winning rollouts at `pi/mu = 1.0`, causing monotonic collapse (`-93.6 -> -229.6 -> -371.8` Elo).
+- **Permanent Fix (`scripts/fc_real_bnw_rl.py`):**
+  1. Added **Moving R-NaD KL Magnet (`--ema-kl-coef`)** anchoring directly to `init_model` on the current real-BNW batch (zero stale `v20` anchor, zero unchecked drift!).
+  2. Added **V-Trace IS Weighting (`--use-behavior-logp`)** `exp(old_lp - beh_lp).clamp(max=1.2)` against exact C++ behavior log-probs, and locked `macro_eps=0.0`, `temp <= 0.25` for clean on-policy collection.
+- **Launching Phase C-6 Discovery Mode (`scripts/run_phaseC6_discovery.sh`):** 4 clean arms — `c6_soup_top3` (50/25/25 Model Soup of `c2_bnw_rl_econ_spv2`, `crn_grpo_iter02`, `armB_freeze_bb`), `c6_gpu_scale_400u` (400u Privileged-Critic 6CIV + Preserve + Space polish), `c6_gpu_l2_300u` (300u Freeze-BB Privileged-Critic L2_SIEGE), and `c6_rnad_bnw_rl` (Moving R-NaD KL `0.08` Real-BNW PPO on clean 240K batch).

@@ -748,10 +748,19 @@ def cmd_train(args: argparse.Namespace) -> int:
     mw_arr = data["map_w"].astype(np.int64) if "map_w" in data else np.full((N,), 66, dtype=np.int64)
     map_w = int(np.bincount(np.maximum(mw_arr, 0)).argmax()) if N > 0 else 66
 
-    # Recompute exact on-policy old_logp & baseline V(s) from init model in strict FP32
-    # (guarantees exact temperature=1.0 log_prob calibration even if collected at temp=0.20!)
+    # Recompute exact init-policy log_prob, reference logits (for Moving R-NaD KL magnet!), and baseline V(s)
     old_lp = torch.empty((N,), dtype=torch.float32, device=dev)
     old_val = torch.empty((N,), dtype=torch.float32, device=dev)
+    old_logits_ref: Optional[torch.Tensor] = (
+        torch.empty((N, int(cm.shape[1])), dtype=torch.float16, device=dev)
+        if args.ema_kl_coef > 0.0
+        else None
+    )
+    beh_lp = (
+        torch.from_numpy(data["old_logp"].astype(np.float32, copy=False)).to(dev)
+        if ("old_logp" in data and args.use_behavior_logp)
+        else None
+    )
     model.eval()
     with torch.no_grad():
         for s in range(0, N, 512):
@@ -765,6 +774,8 @@ def cmd_train(args: argparse.Namespace) -> int:
                 H_w, wm[s:e], wqr[s:e], af[s:e].float(), aqr[s:e], sid[s:e],
                 cf[s:e].float(), cv[s:e], cp[s:e], cr[s:e], cm[s:e], map_w=map_w, use_sdpa=True,
             ).float()
+            if old_logits_ref is not None:
+                old_logits_ref[s:e] = lg.clamp(-1e3, 1e3).to(torch.float16)
             lp_all = F.log_softmax(lg.masked_fill(~cm[s:e], -1e9), dim=-1)
             old_lp[s:e] = lp_all.gather(1, act[s:e].unsqueeze(1)).squeeze(1)
             cr_out = model.compute_critic_and_aux(
@@ -896,15 +907,21 @@ def cmd_train(args: argparse.Namespace) -> int:
                 log_ratio = (new_lp - old_lp[idx]).clamp(-10.0, 10.0)
                 ratio = log_ratio.exp()
                 r_clip = ratio.clamp(1.0 - args.clip_eps, 1.0 + args.clip_eps)
+                # Optional V-Trace importance weight against exact C++ behavior log_prob
+                if beh_lp is not None:
+                    rho_is = (old_lp[idx] - beh_lp[idx]).clamp(-6.0, 2.0).exp().clamp(max=1.2)
+                    adv_eff = adv[idx] * rho_is
+                else:
+                    adv_eff = adv[idx]
                 if args.loss == "cispo":
-                    pg_loss = -(r_clip.detach() * adv[idx].detach() * new_lp).mean()
+                    pg_loss = -(r_clip.detach() * adv_eff.detach() * new_lp).mean()
                 elif args.loss == "awr":
                     # Advantage-Weighted Regression: strictly positive weights exp(beta * adv), zero negative push instability!
-                    w_awr = torch.exp((adv[idx].detach() * float(args.awr_beta)).clamp(-4.0, 3.0))
+                    w_awr = torch.exp((adv_eff.detach() * float(args.awr_beta)).clamp(-4.0, 3.0))
                     w_awr = w_awr / w_awr.mean().clamp(min=1e-6)
                     pg_loss = -(w_awr * new_lp).mean()
                 else:
-                    pg_loss = -torch.minimum(ratio * adv[idx], r_clip * adv[idx]).mean()
+                    pg_loss = -torch.minimum(ratio * adv_eff, r_clip * adv_eff).mean()
                 approx_kl = ((ratio - 1.0) - log_ratio).mean()
                 v_loss = hl_gauss_loss(
                     cr_out["v_win_logits"].float(),
@@ -913,6 +930,13 @@ def cmd_train(args: argparse.Namespace) -> int:
                     model.training_heads.win_sigma,
                 )
                 loss = pg_loss + 0.5 * v_loss - float(args.ent_coef) * ent
+                # Moving R-NaD KL magnet to init_model on the current real-BNW batch (zero stale v20 anchor, zero unchecked drift!)
+                if old_logits_ref is not None and args.ema_kl_coef > 0.0:
+                    ref_lg = old_logits_ref[idx].float().masked_fill(~cm[idx], -1e9)
+                    ref_p = F.softmax(ref_lg, dim=-1)
+                    ref_lp = F.log_softmax(ref_lg, dim=-1)
+                    ema_kl = torch.where(cm[idx], ref_p * (ref_lp - lp_all), torch.zeros_like(ref_p)).sum(dim=-1).clamp(min=0.0).mean()
+                    loss = loss + float(args.ema_kl_coef) * ema_kl
 
             pres_v = 0.0
             if preserve is not None:
@@ -1022,6 +1046,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     t.add_argument("--lr", type=float, default=2e-5)
     t.add_argument("--clip-eps", type=float, default=0.15)
     t.add_argument("--ent-coef", type=float, default=0.005)
+    t.add_argument("--ema-kl-coef", type=float, default=0.0, help="Moving R-NaD KL magnet to init_model on the current real-BNW batch (prevents drift without stale v20 anchor)")
+    t.add_argument("--use-behavior-logp", action="store_true", help="Apply V-Trace IS weight exp(old_lp - behavior_logp) to protect against high-temp/macro-eps off-policy noise")
     t.add_argument("--target-kl", type=float, default=0.03)
     t.add_argument("--freeze-backbone", action="store_true")
     t.add_argument("--out-cvfc", required=True)
