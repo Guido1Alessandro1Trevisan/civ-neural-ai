@@ -264,8 +264,9 @@ def test_64_position_pool_balanced_anchors_and_seed_hygiene() -> None:
     assert 810014 in seeds
     assert 810004 in seeds
 
-    # Zero overlap with fresh eval (898001..898018) or sealed Deity (900001..900036)
-    assert seeds.isdisjoint(dw.FRESH_EVAL_SEEDS)
+    # Zero overlap with globally virgin eval (899101..899118), Probe-2 contaminated (898000..898999), or sealed Deity (900001..900036)
+    assert seeds.isdisjoint(pilot.VIRGIN_PILOT_EVAL_SEEDS)
+    assert seeds.isdisjoint(pilot.HISTORICAL_CONTAMINATED_SEEDS)
     assert seeds.isdisjoint(dw.SEALED_DEITY_SEEDS)
 
     # Balanced across all 3 buckets
@@ -499,7 +500,7 @@ def test_fow_recognition_enforces_map_holdout_and_computes_exact_headlines(tmp_p
 
     ecmd = pilot.build_pilot_turn0_eval_cmd(checkpoint=str(tmp_path / "out.cvfc"))
     assert "--strict-zero-leak" in ecmd
-    assert "898001" in ecmd
+    assert "899101" in ecmd
     assert "360" in ecmd
 
     # Headline #3 Turn-0 transfer strictly separates Non-Time, Time, and T360 Cutoffs

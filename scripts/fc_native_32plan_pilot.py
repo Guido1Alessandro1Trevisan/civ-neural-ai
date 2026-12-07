@@ -20,7 +20,7 @@ Delivers the owner's **3 headline numbers** on native `v22` Spot CPUs (`~$0.0000
      beat `Arm D` using **ONLY Seat-0 FoW pre-rollout information** (blind to rollout outcome),
      plus top-1/top-3 recall vs. oracle best confirmed plan and beat-4-way-benchmark rate?
 
-  3. **Headline #3 — Unassisted Turn-0 Transfer (`898001..898018`, `360T`, `cp_leak=0`):**
+  3. **Headline #3 — Unassisted Turn-0 Transfer (`899101..899118`, `360T`, `cp_leak=0`):**
      After wiring confirmed discovery pairs into `scripts/fc_real_bnw_rl.py train`
      (`--cf-rank-coef`, `--adaptive-kl`, `--cap-risk-aux-coef 0.25`), how many fresh Turn-0
      official wins are gained (`n01`) vs. lost (`n10`), strictly separating Official Non-Time
@@ -118,6 +118,14 @@ DEFAULT_CONFIRMATION_SEEDS: Tuple[int, ...] = (201, 202)
 DEFAULT_BENCHMARK_WINDOW = 10
 DEFAULT_DISCOVERY_HORIZON = 30
 DEFAULT_CONFIRMATION_HORIZON = 360
+
+# Globally unused virgin Turn-0 eval panel (898001..898018 was contaminated by Probe 2 lux_d_s898008_t190!)
+VIRGIN_PILOT_EVAL_SEED_START = 899101
+VIRGIN_PILOT_EVAL_SEED_COUNT = 18
+VIRGIN_PILOT_EVAL_SEEDS: frozenset[int] = frozenset(
+    range(VIRGIN_PILOT_EVAL_SEED_START, VIRGIN_PILOT_EVAL_SEED_START + VIRGIN_PILOT_EVAL_SEED_COUNT)
+)
+HISTORICAL_CONTAMINATED_SEEDS: frozenset[int] = frozenset(range(898000, 899000))
 
 # Known winnable King anchor games required in the balanced 64-position pool
 KING_WINNABLE_ANCHORS: Tuple[Dict[str, Any], ...] = (
@@ -894,7 +902,7 @@ def build_64_position_pool(
     seed_start: int = 892001,
     save_bank_manifest: Optional[Path] = None,
     maps: Sequence[str] = DEFAULT_MAPS,
-    eval_seeds: Iterable[int] = dw.FRESH_EVAL_SEEDS,
+    eval_seeds: Iterable[int] = VIRGIN_PILOT_EVAL_SEEDS,
     sealed_seeds: Iterable[int] = dw.SEALED_DEITY_SEEDS,
     allow_small_pool: bool = False,
 ) -> List[dw.StartingPosition]:
@@ -906,8 +914,8 @@ def build_64_position_pool(
       3. `winnable_king`        (~33%): Winnable King/Prince positions anchored by King
          `810014` (Continents) and `810004` (Pangaea) plus additional independent maps.
 
-    Strictly guarantees 100% distinct independent map seeds disjoint from fresh eval
-    `898001..898018` and sealed Deity `900001..900036`.
+    Strictly guarantees 100% distinct independent map seeds disjoint from virgin eval
+    `899101..899118`, historical Probe-2 contaminated `898000..898999`, and sealed Deity `900001..900036`.
     """
     n_req = int(n_positions)
     if not allow_small_pool and n_req < 12:
@@ -915,7 +923,11 @@ def build_64_position_pool(
     if n_req < 3:
         raise ValueError(f"n_positions must be >= 3 to cover all 3 buckets, got {n_req}")
 
-    reserved: Set[int] = {int(s) for s in eval_seeds} | {int(s) for s in sealed_seeds}
+    reserved: Set[int] = (
+        {int(s) for s in eval_seeds}
+        | {int(s) for s in sealed_seeds}
+        | set(HISTORICAL_CONTAMINATED_SEEDS)
+    )
     used_seeds: Set[int] = set()
     by_bucket: Dict[str, List[dw.StartingPosition]] = {
         "early_visible_threat": [],
@@ -1247,7 +1259,7 @@ def project_pilot_budget(
     conf_sims = int(n_positions) * conf_arms_per_pos * int(n_confirmation_seeds)
     tracker.charge_confirmation_sims(conf_sims, note="disjoint confirmation RNG 360T terminal")
     tracker.charge_train(note="PureCivFormer GPU RL+CF+CapRisk training")
-    tracker.charge_turn0_eval(int(n_turn0_eval_games), note="paired fresh Turn-0 898001..898018 360T")
+    tracker.charge_turn0_eval(int(n_turn0_eval_games), note="paired fresh Turn-0 899101..899118 360T")
     return tracker.to_dict()
 
 
@@ -2201,6 +2213,20 @@ def evaluate_fow_plan_recognition(
         active_scorer = fit_zero_torch_fow_ridge_scorer(train_recs)
         scorer_kind = "train_split_fow_ridge"
 
+    # Baseline: single best fixed plan selected STRICTLY on train_recs (zero eval leakage),
+    # then played unconditionally everywhere on held-out eval_recs!
+    train_plan_deltas: Dict[str, List[float]] = {"ordinary": [0.0 for _ in train_recs]}
+    for tr in train_recs:
+        for pkey, pt in tr.plan_trials.items():
+            d_val = float(pt.confirmation_delta_vs_arm_d) if pt.confirmation_delta_vs_arm_d is not None else 0.0
+            train_plan_deltas.setdefault(pkey, []).append(d_val)
+    best_fixed_plan_key = max(
+        sorted(train_plan_deltas.keys()),
+        key=lambda k: (float(np.mean(train_plan_deltas[k])) if train_plan_deltas[k] else 0.0, k == "ordinary"),
+    )
+    best_fixed_eval_beat_arm_d = 0
+    best_fixed_eval_deltas: List[float] = []
+
     per_map_results: List[Dict[str, Any]] = []
     n_eval_chosen_beat_arm_d = 0
     n_eval_oracle_has_winner = 0
@@ -2291,6 +2317,22 @@ def evaluate_fow_plan_recognition(
             if chosen_delta >= -0.02:
                 n_peaceful_avoided_wasteful += 1
 
+        # Evaluate the single best-fixed-plan-everywhere baseline on this held-out map
+        if best_fixed_plan_key == "ordinary":
+            bf_beat = False
+            bf_delta = 0.0
+        else:
+            bf_pt = rec.plan_trials.get(best_fixed_plan_key)
+            bf_beat = bool(bf_pt.confirmed_beats_arm_d) if bf_pt is not None else False
+            bf_delta = (
+                float(bf_pt.confirmation_delta_vs_arm_d)
+                if (bf_pt is not None and bf_pt.confirmation_delta_vs_arm_d is not None)
+                else 0.0
+            )
+        if bf_beat:
+            best_fixed_eval_beat_arm_d += 1
+        best_fixed_eval_deltas.append(bf_delta)
+
         chosen_deltas.append(chosen_delta)
         oracle_deltas.append(oracle_delta)
         per_map_results.append(
@@ -2316,6 +2358,9 @@ def evaluate_fow_plan_recognition(
     lo_rec, hi_rec = fc_eval.wilson_ci_95(n_eval_chosen_beat_arm_d, n_eval)
     mean_chosen_delta = float(np.mean(chosen_deltas)) if chosen_deltas else 0.0
     mean_oracle_delta = float(np.mean(oracle_deltas)) if oracle_deltas else 0.0
+    rec_rate_pct = round(100.0 * n_eval_chosen_beat_arm_d / max(1, n_eval), 2)
+    bf_rate_pct = round(100.0 * best_fixed_eval_beat_arm_d / max(1, n_eval), 2)
+    bf_mean_delta = float(np.mean(best_fixed_eval_deltas)) if best_fixed_eval_deltas else 0.0
 
     headline_2 = {
         "scorer_kind": scorer_kind,
@@ -2323,8 +2368,17 @@ def evaluate_fow_plan_recognition(
         "n_train_maps": int(split["n_train_maps"]),
         "n_eval_maps": n_eval,
         "n_eval_maps_chosen_beat_arm_d": n_eval_chosen_beat_arm_d,
-        "recognition_beat_arm_d_rate_pct": round(100.0 * n_eval_chosen_beat_arm_d / max(1, n_eval), 2),
+        "recognition_beat_arm_d_rate_pct": rec_rate_pct,
         "recognition_wilson_ci95_pct": [round(100.0 * lo_rec, 2), round(100.0 * hi_rec, 2)],
+        "best_fixed_plan_key": best_fixed_plan_key,
+        "best_fixed_plan_eval_beat_arm_d": best_fixed_eval_beat_arm_d,
+        "best_fixed_plan_eval_beat_arm_d_rate_pct": bf_rate_pct,
+        "best_fixed_plan_eval_mean_delta": round(bf_mean_delta, 4),
+        "selector_minus_best_fixed_pp": round(rec_rate_pct - bf_rate_pct, 2),
+        "selector_beats_best_fixed_plan": bool(
+            (n_eval_chosen_beat_arm_d > best_fixed_eval_beat_arm_d)
+            or (n_eval_chosen_beat_arm_d == best_fixed_eval_beat_arm_d and mean_chosen_delta > bf_mean_delta + 1e-6)
+        ),
         "n_eval_maps_with_oracle_winner": n_eval_oracle_has_winner,
         "top1_confirmed_winner_recall_on_winnable_pct": round(
             100.0 * n_eval_chosen_beat_arm_d / max(1, n_eval_oracle_has_winner), 2
@@ -2501,12 +2555,12 @@ def build_pilot_turn0_eval_cmd(
     binary: str = DEFAULT_BINARY,
     difficulties: str = "prince,king,emperor,deity",
     maps: str = "Pangaea.lua,Continents.lua,Archipelago.lua",
-    seed_start: int = dw.FRESH_EVAL_SEED_START,
-    n_seeds: int = dw.FRESH_EVAL_SEED_COUNT,
+    seed_start: int = VIRGIN_PILOT_EVAL_SEED_START,
+    n_seeds: int = VIRGIN_PILOT_EVAL_SEED_COUNT,
     turns: int = 360,
     vms: int = 3,
 ) -> List[str]:
-    """Exact paired fresh Turn-0 evaluation command (`898001..898018`, `360T`, `temp=0.0`, `cp_leak=0`)."""
+    """Exact paired fresh Turn-0 evaluation command (`899101..899118`, `360T`, `temp=0.0`, `cp_leak=0`)."""
     return dw.build_fresh_turn0_eval_cmd(
         checkpoint=checkpoint,
         champion=champion,
@@ -2528,7 +2582,7 @@ def analyze_turn0_transfer(
     *,
     alpha: float = 0.05,
 ) -> Dict[str, Any]:
-    """Compute **Headline Number #3 (Transfer)** from paired fresh Turn-0 (`898001..898018`, `360T`).
+    """Compute **Headline Number #3 (Transfer)** from paired fresh Turn-0 (`899101..899118`, `360T`).
 
     Strictly separates:
       1. Official Non-Time Wins (`non_time_n01`, `non_time_n10`, `non_time_net_gain`),
@@ -2628,11 +2682,15 @@ def format_three_number_report(
         (
             f"| **#2 Recognition** | Held-out unseen maps where Seat-0 FoW pre-rollout choice beat `Arm D` (blind to rollout) | "
             f"**{n_rec_beat}/{n_eval} ({rec_rate:.1f}%)** | "
-            f"Top-1 winner recall: {top1_rec:.1f}%, Top-3 oracle recall: {top3_rec:.1f}%, beat 4-way: {rec_beat_4w}/{n_eval}; "
+            f"Best fixed plan (`{headline_2.get('best_fixed_plan_key', 'n/a')}`): "
+            f"{headline_2.get('best_fixed_plan_eval_beat_arm_d', 0)}/{n_eval} "
+            f"({float(headline_2.get('best_fixed_plan_eval_beat_arm_d_rate_pct', 0.0)):.1f}%, "
+            f"Δ={float(headline_2.get('selector_minus_best_fixed_pp', 0.0)):+.1f}pp); "
+            f"Top-1 winner recall: {top1_rec:.1f}%, Top-3 oracle: {top3_rec:.1f}%, beat 4-way: {rec_beat_4w}/{n_eval}; "
             f"zero map leakage: `{headline_2.get('zero_map_leakage_verified')}` |"
         ),
         (
-            f"| **#3 Turn-0 Transfer** | Fresh Turn-0 (`898001..898018`, `360T`, `cp_leak=0`) official wins gained (`n01`) / lost (`n10`) | "
+            f"| **#3 Turn-0 Transfer** | Fresh Turn-0 (`899101..899118`, `360T`, `cp_leak=0`) official wins gained (`n01`) / lost (`n10`) | "
             f"**Official +{off_n01} / -{off_n10} (net {off_n01 - off_n10:+d})**; "
             f"**Non-Time +{nt_n01} / -{nt_n10} (net {nt_n01 - nt_n10:+d})** | "
             f"Non-Time: {c_nt} vs {h_nt}; Time: {c_tm} vs {h_tm} (+{tm_n01}/-{tm_n10}); "
@@ -2687,7 +2745,7 @@ def format_three_number_report(
             f"| Discovery (`30T` native v22 Spot CPU) | {budget.get('discovery_sims', 0)} (cache hits: {budget.get('control_cache_hits', 0)}) | ${float(budget.get('discovery_usd', 0.0)):.4f} |",
             f"| Confirmation (`360T` terminal, disjoint RNG) | {budget.get('confirmation_sims', 0)} | ${float(budget.get('confirmation_usd', 0.0)):.4f} |",
             f"| Training (`fc_real_bnw_rl.py --cf-rank-coef --adaptive-kl --cap-risk-aux-coef 0.25`) | 1 GPU run | ${float(budget.get('train_usd', 0.0)):.4f} |",
-            f"| Fresh Turn-0 Paired Eval (`898001..898018`, `360T`) | {budget.get('turn0_eval_games', 0)} games | ${float(budget.get('turn0_eval_usd', 0.0)):.4f} |",
+            f"| Fresh Turn-0 Paired Eval (`899101..899118`, `360T`) | {budget.get('turn0_eval_games', 0)} games | ${float(budget.get('turn0_eval_usd', 0.0)):.4f} |",
             f"| **Total Pilot Spend** | **Cap: `${float(budget.get('max_budget_usd', DEFAULT_MAX_BUDGET_USD)):.2f}`** | **`${float(budget.get('total_usd', 0.0)):.4f}`** (within cap: `{budget.get('within_budget_cap', True)}`) |",
             "",
         ]
@@ -3056,7 +3114,7 @@ def make_dry_run_turn0_rows(
     n_seeds: int = dw.FRESH_EVAL_SEED_COUNT,
     difficulties: Sequence[str] = ("prince", "king", "emperor", "deity"),
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Generate deterministic paired fresh Turn-0 (`898001..898018`, `360T`, `cp_leak=0`) dry-run rows."""
+    """Generate deterministic paired fresh Turn-0 (`899101..899118`, `360T`, `cp_leak=0`) dry-run rows."""
     challenger_rows: List[Dict[str, Any]] = []
     champion_rows: List[Dict[str, Any]] = []
     for diff in difficulties:
@@ -3251,7 +3309,7 @@ def run_pilot(
     pairs = harvest_confirmed_contrastive_pairs(pos_records, allowed_map_groups=train_groups)
     npz_stats = package_confirmed_discovery_to_rl_npz(pairs, npz_path)
     tracker.charge_train(note="fc_real_bnw_rl_train")
-    tracker.charge_turn0_eval(n_turn0_games, note="paired_turn0_898001_898018")
+    tracker.charge_turn0_eval(n_turn0_games, note="paired_turn0_899101_899118")
 
     # 5. Unassisted Fresh Turn-0 Paired Eval Analysis (Headline #3)
     chall_rows, champ_rows = make_dry_run_turn0_rows()
