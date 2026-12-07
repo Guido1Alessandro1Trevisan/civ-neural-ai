@@ -83,8 +83,11 @@ MAPS_DEFAULT: Tuple[str, ...] = ("Pangaea.lua", "Continents.lua", "Archipelago.l
 DEFAULT_BIN = fleet.DEFAULT_BIN if fleet is not None else "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v21-avx2"
 DEFAULT_DB = fleet.DEFAULT_DB if fleet is not None else "/home/guido/civ5-work/data/equal.db"
 DEFAULT_LUA = fleet.DEFAULT_LUA if fleet is not None else "/home/guido/civ5-work/data/lua"
+DEFAULT_SPOT_VM_HOURLY_USD: float = 0.50
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_CONTROL_CACHE_SCHEMA_VERSION = 1
+_NON_BEHAVIORAL_CIV5_ENV_KEYS = frozenset({"CIV5_FC_AUDIT_PATH"})
 
 
 class ManifestValidationError(ValueError):
@@ -131,6 +134,19 @@ class IntegrityConfig:
 
 
 @dataclasses.dataclass(frozen=True)
+class ScreeningConfig:
+    enabled: bool = False
+    stage1_saves: int = 8
+    stage2_saves: int = 0
+    promote_top_k: int = 4
+    false_negative_audit_count: int = 1
+    audit_seed: int = 20261207
+    stage1_max_branches: Optional[int] = None
+    significance_alpha: float = 0.05
+    rank_metric: str = "official_win"
+
+
+@dataclasses.dataclass(frozen=True)
 class ExperimentManifest:
     name: str
     champion: str
@@ -148,6 +164,8 @@ class ExperimentManifest:
     maps: Tuple[str, ...] = MAPS_DEFAULT
     seed_start: int = 897001
     seed_count: int = 12
+    reuse_frozen_control: bool = True
+    screening: ScreeningConfig = dataclasses.field(default_factory=ScreeningConfig)
     source_path: Optional[str] = None
 
     @property
@@ -183,6 +201,9 @@ class ExperimentManifest:
             },
             "horizons": list(self.horizons),
             "paired_seeds": self.paired_seeds,
+            "reuse_frozen_control": self.reuse_frozen_control,
+            "false_negative_audit_count": self.screening.false_negative_audit_count,
+            "screening": dataclasses.asdict(self.screening),
             "metrics": list(self.metrics),
             "integrity": dataclasses.asdict(self.integrity),
             "source_path": self.source_path,
@@ -244,6 +265,8 @@ class BranchResult:
     metrics: Dict[str, float] = dataclasses.field(default_factory=dict)
     horizon_snapshots: Dict[str, Dict[str, float]] = dataclasses.field(default_factory=dict)
     wall_s: float = 0.0
+    from_control_cache: bool = False
+    control_cache_key: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return dataclasses.asdict(self)
@@ -423,6 +446,63 @@ def validate_manifest_dict(raw: Mapping[str, Any], *, source_path: Optional[str]
     seed_start = int(seeds_cfg.get("start", 897001)) if isinstance(seeds_cfg, Mapping) else 897001
     seed_count = int(seeds_cfg.get("count", 12)) if isinstance(seeds_cfg, Mapping) else 12
 
+    reuse_frozen_control = bool(raw.get("reuse_frozen_control", True))
+
+    top_fn_audit = raw.get("false_negative_audit_count")
+    if top_fn_audit is not None and int(top_fn_audit) < 0:
+        raise ManifestValidationError(
+            f"false_negative_audit_count must be >= 0, got {top_fn_audit}"
+        )
+
+    scr_raw = raw.get("screening")
+    if scr_raw is not None:
+        if not isinstance(scr_raw, Mapping):
+            raise ManifestValidationError("Manifest 'screening' must be an object.")
+        s1_saves = int(scr_raw.get("stage1_saves", 8))
+        s2_saves = int(scr_raw.get("stage2_saves", 0))
+        promote_k = int(scr_raw.get("promote_top_k", 4))
+        fn_default = int(top_fn_audit) if top_fn_audit is not None else 1
+        fn_audit = int(scr_raw.get("false_negative_audit_count", fn_default))
+        audit_seed = int(scr_raw.get("audit_seed", 20261207))
+        s1_max_b_raw = scr_raw.get("stage1_max_branches")
+        s1_max_b = int(s1_max_b_raw) if s1_max_b_raw is not None else None
+        sig_alpha = float(scr_raw.get("significance_alpha", 0.05))
+        rank_metric = str(scr_raw.get("rank_metric", "official_win")).strip() or "official_win"
+        if s1_saves < 1:
+            raise ManifestValidationError(f"screening.stage1_saves must be >= 1, got {s1_saves}")
+        if s2_saves < 0:
+            raise ManifestValidationError(f"screening.stage2_saves must be >= 0, got {s2_saves}")
+        if promote_k < 1:
+            raise ManifestValidationError(f"screening.promote_top_k must be >= 1, got {promote_k}")
+        if fn_audit < 0:
+            raise ManifestValidationError(
+                f"screening.false_negative_audit_count must be >= 0, got {fn_audit}"
+            )
+        if s1_max_b is not None and s1_max_b < 1:
+            raise ManifestValidationError(
+                f"screening.stage1_max_branches must be >= 1, got {s1_max_b}"
+            )
+        if not (0.0 < sig_alpha < 1.0):
+            raise ManifestValidationError(
+                f"screening.significance_alpha must be in (0, 1), got {sig_alpha}"
+            )
+        screening = ScreeningConfig(
+            enabled=bool(scr_raw.get("enabled", True)),
+            stage1_saves=s1_saves,
+            stage2_saves=s2_saves,
+            promote_top_k=promote_k,
+            false_negative_audit_count=fn_audit,
+            audit_seed=audit_seed,
+            stage1_max_branches=s1_max_b,
+            significance_alpha=sig_alpha,
+            rank_metric=rank_metric,
+        )
+    else:
+        screening = ScreeningConfig(
+            enabled=False,
+            false_negative_audit_count=(int(top_fn_audit) if top_fn_audit is not None else 1),
+        )
+
     return ExperimentManifest(
         name=name,
         description=str(raw.get("description", "")),
@@ -438,6 +518,8 @@ def validate_manifest_dict(raw: Mapping[str, Any], *, source_path: Optional[str]
         branching=branching,
         horizons=tuple(horizons),
         paired_seeds=paired_seeds,
+        reuse_frozen_control=reuse_frozen_control,
+        screening=screening,
         metrics=metrics,
         integrity=integrity,
         source_path=source_path,
@@ -457,6 +539,179 @@ def compute_file_sha256(path: Union[str, Path]) -> str:
         for chunk in iter(lambda: fp.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _resolve_local_file(path_ref: Optional[str]) -> Optional[Path]:
+    if not path_ref:
+        return None
+    p = Path(path_ref)
+    if p.is_file():
+        return p
+    if not p.is_absolute():
+        cand = REPO_ROOT / p
+        if cand.is_file():
+            return cand
+    return None
+
+
+def compute_file_fingerprint(path_ref: Optional[str], *, max_hash_bytes: int = 128 * 1024 * 1024) -> str:
+    """Return a strict content fingerprint (`sha256:<hex>` or `stat:<path>:<mtime_ns>:<size>` or `path:<ref>`)."""
+    if not path_ref:
+        return "none"
+    local_p = _resolve_local_file(path_ref)
+    if local_p is not None:
+        st = local_p.stat()
+        if st.st_size <= max_hash_bytes:
+            return f"sha256:{compute_file_sha256(local_p)}"
+        return f"stat:{local_p.resolve()}:{st.st_mtime_ns}:{st.st_size}"
+    return f"path:{path_ref}"
+
+
+def compute_control_cache_key(
+    task: BranchTask,
+    manifest: ExperimentManifest,
+    *,
+    binary_sha256: str,
+    weights_sha256: Optional[str] = None,
+) -> Tuple[str, Dict[str, Any]]:
+    """Compute a strict deterministic content-addressed key for a frozen control continuation.
+
+    Keyed strictly on:
+      1. `save_sha256_or_path_mtime_size` (+ save_t, difficulty, handicap, map_name, seed)
+      2. `rng_seed` (`fc_seed`, `game_seed`)
+      3. `binary_sha256` (+ manifest.binary when dry-run placeholder)
+      4. `weights_sha256` (+ opp_weights fingerprint when set)
+      5. `horizon_turns` (`save_t`, `target_turn`, `delta_turns`, `horizons`)
+      6. `baseline_env_json` (canonical sorted JSON of all behavioral `CIV5_*` + explicit intervention env vars)
+    """
+    sv = task.save
+    save_file_fp = compute_file_fingerprint(sv.save_path) if sv.save_path else "turn0"
+    save_identity: Dict[str, Any] = {
+        "file": save_file_fp,
+        "save_t": int(sv.save_t),
+        "seed": int(sv.seed),
+        "difficulty": str(sv.difficulty),
+        "handicap": str(sv.handicap),
+        "map_name": str(sv.map_name),
+    }
+    if not sv.save_path:
+        save_identity["save_id"] = str(sv.save_id)
+
+    weights_ref = task.env.get("CIV5_FC_WEIGHTS") or task.intervention.weights or manifest.champion
+    if weights_sha256:
+        resolved_weights_fp = f"sha256:{weights_sha256.strip().lower()}"
+    else:
+        resolved_weights_fp = compute_file_fingerprint(weights_ref)
+
+    opp_ref = task.env.get("CIV5_FC_OPP_WEIGHTS") or task.intervention.opp_weights
+    resolved_opp_fp = compute_file_fingerprint(opp_ref) if opp_ref else "none"
+
+    bin_norm = str(binary_sha256 or "").strip().lower()
+    binary_identity = (
+        f"{bin_norm}|{manifest.binary}"
+        if (not bin_norm or bin_norm == "dry-run-no-local-binary")
+        else bin_norm
+    )
+
+    # Canonicalize behavioral environment variables so ambient shell vars (HOME/PWD/etc.)
+    # do not cause spurious misses while ANY behavioral CIV5_* or explicit env override invalidates.
+    behavioral_env: Dict[str, str] = {}
+    explicit_keys = set(task.intervention.env.keys())
+    for k, v in task.env.items():
+        if k in _NON_BEHAVIORAL_CIV5_ENV_KEYS:
+            continue
+        if k.startswith("CIV5_") or k in explicit_keys:
+            if k == "CIV5_FC_WEIGHTS" and resolved_weights_fp.startswith("sha256:"):
+                behavioral_env[k] = resolved_weights_fp
+            elif k == "CIV5_FC_OPP_WEIGHTS" and resolved_opp_fp.startswith("sha256:"):
+                behavioral_env[k] = resolved_opp_fp
+            else:
+                behavioral_env[k] = str(v)
+    baseline_env_json = json.dumps(behavioral_env, sort_keys=True, separators=(",", ":"))
+
+    key_components: Dict[str, Any] = {
+        "save_sha256_or_path_mtime_size": save_identity,
+        "rng_seed": {
+            "fc_seed": int(task.fc_seed),
+            "game_seed": int(task.game_seed),
+        },
+        "binary_sha256": binary_identity,
+        "weights_sha256": {
+            "weights": resolved_weights_fp,
+            "opp_weights": resolved_opp_fp,
+        },
+        "horizon_turns": {
+            "save_t": int(sv.save_t),
+            "target_turn": int(task.target_turn),
+            "delta_turns": max(0, int(task.target_turn) - int(sv.save_t)),
+            "horizons": [str(h) for h in task.horizons],
+        },
+        "baseline_env_json": baseline_env_json,
+    }
+    canonical = json.dumps(key_components, sort_keys=True, separators=(",", ":"))
+    cache_key = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return cache_key, key_components
+
+
+class PersistentControlCache:
+    """Content-addressed in-memory + optional on-disk cache for frozen baseline continuations."""
+
+    def __init__(self, cache_dir: Optional[Union[str, Path]] = None) -> None:
+        self.cache_dir: Optional[Path] = Path(cache_dir) if cache_dir else None
+        if self.cache_dir is not None:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._mem: Dict[str, BranchResult] = {}
+
+    def _entry_path(self, cache_key: str) -> Path:
+        assert self.cache_dir is not None
+        return self.cache_dir / f"{cache_key}.json"
+
+    def get(self, cache_key: str) -> Tuple[Optional[BranchResult], str]:
+        if cache_key in self._mem:
+            return self._mem[cache_key], "memory"
+        if self.cache_dir is not None:
+            p = self._entry_path(cache_key)
+            if p.is_file():
+                try:
+                    raw = json.loads(p.read_text(encoding="utf-8"))
+                    if (
+                        isinstance(raw, dict)
+                        and raw.get("schema_version") == _CONTROL_CACHE_SCHEMA_VERSION
+                        and raw.get("cache_key") == cache_key
+                        and isinstance(raw.get("result"), dict)
+                        and int(raw["result"].get("rc", 0)) == 0
+                    ):
+                        res_data = dict(raw["result"])
+                        valid_fields = {f.name for f in dataclasses.fields(BranchResult)}
+                        filtered = {k: v for k, v in res_data.items() if k in valid_fields}
+                        res = BranchResult(**filtered)
+                        self._mem[cache_key] = res
+                        return res, "disk"
+                except Exception:
+                    return None, "miss"
+        return None, "miss"
+
+    def put(
+        self,
+        cache_key: str,
+        key_components: Mapping[str, Any],
+        result: BranchResult,
+    ) -> None:
+        if int(result.rc) != 0:
+            return
+        self._mem[cache_key] = result
+        if self.cache_dir is not None:
+            payload = {
+                "schema_version": _CONTROL_CACHE_SCHEMA_VERSION,
+                "cache_key": cache_key,
+                "key_components": dict(key_components),
+                "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "result": result.to_dict(),
+            }
+            dst = self._entry_path(cache_key)
+            tmp = dst.with_suffix(f".tmp.{os.getpid()}.{time.time_ns()}")
+            tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, dst)
 
 
 def verify_binary_hash(expected: str, actual: str) -> Dict[str, Any]:
@@ -620,12 +875,13 @@ def load_save_bank(
                     )
                 )
     if not saves:
-        # Fallback: generate paired Turn-0 (or synthetic save bank in dry-run) entries from manifest seeds
-        for d_idx, diff in enumerate(manifest.difficulties):
-            oh = DIFFICULTY_TO_HANDICAP[diff]
-            for i in range(manifest.seed_count):
-                seed = manifest.seed_start + i
-                mp = manifest.maps[i % len(manifest.maps)]
+        # Fallback: generate paired Turn-0 (or synthetic save bank in dry-run) entries from manifest seeds.
+        # Interleave difficulties across seeds so Stage-1 slices and `--max-saves` stay difficulty-balanced.
+        for i in range(manifest.seed_count):
+            seed = manifest.seed_start + i
+            mp = manifest.maps[i % len(manifest.maps)]
+            for d_idx, diff in enumerate(manifest.difficulties):
+                oh = DIFFICULTY_TO_HANDICAP[diff]
                 saves.append(
                     SavePoint(
                         save_id=f"{diff}_s{seed}_t0",
@@ -1031,11 +1287,16 @@ class SpotFleetRunner:
         self._ready_vms: List[Dict[str, Any]] = []
         self._started: bool = False
         self._uploaded_saves: set[Tuple[str, str]] = set()
+        self._uploaded_weights: set[Tuple[str, str]] = set()
         self._remote_binary_sha: str = ""
 
     @property
     def remote_binary_sha(self) -> str:
         return self._remote_binary_sha
+
+    @property
+    def ready_vm_count(self) -> int:
+        return len(self._ready_vms)
 
     def __enter__(self) -> "SpotFleetRunner":
         ckpt = Path(self.manifest.champion)
@@ -1112,14 +1373,29 @@ class SpotFleetRunner:
         if to_upload:
             fleet._scp_to(to_upload, ip, f"{remote_save_dir}/")
 
-        job_payloads = []
+        # Upload any distinct per-intervention local .cvfc weights once per VM
+        weights_to_upload: List[Path] = []
         for t in tasks:
+            for w_ref in (t.intervention.weights, t.intervention.opp_weights):
+                local_w = _resolve_local_file(w_ref)
+                if local_w is not None:
+                    w_key = (vm["name"], str(local_w.resolve()))
+                    if w_key not in self._uploaded_weights:
+                        weights_to_upload.append(local_w)
+                        self._uploaded_weights.add(w_key)
+        if weights_to_upload:
+            fleet._scp_to(weights_to_upload, ip, f"{rr}/weights/")
+
+        job_payloads = []
+        for job_idx, t in enumerate(tasks):
             rem_env = dict(t.env)
-            rem_env["CIV5_FC_WEIGHTS"] = f"{rr}/weights/{ckpt_name}"
+            w_name = Path(t.intervention.weights).name if t.intervention.weights else ckpt_name
+            rem_env["CIV5_FC_WEIGHTS"] = f"{rr}/weights/{w_name}"
             if t.intervention.opp_weights:
                 rem_env["CIV5_FC_OPP_WEIGHTS"] = f"{rr}/weights/{Path(t.intervention.opp_weights).name}"
             job_payloads.append(
                 {
+                    "job_idx": job_idx,
                     "save_id": t.save.save_id,
                     "save_file": (Path(t.save.save_path).name if t.save.save_path else ""),
                     "seed": t.save.seed,
@@ -1157,7 +1433,7 @@ for sub in ("1-base", "2-expansion1", "3-expansion2", "4-maps", "5-community-pat
 
 def run_job(j):
     t0 = time.monotonic()
-    tag = f"{{j['save_id']}}_{{j['intervention']}}_b{{j['branch_idx']}}"
+    tag = f"{{j['save_id']}}_{{j['intervention']}}_b{{j['branch_idx']}}_j{{j['job_idx']}}"
     work = Path(f"/dev/shm/cf_eng_{shard_idx}/{{tag}}")
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True, exist_ok=True)
@@ -1286,6 +1562,29 @@ print(json.dumps(rows))
         return results
 
 
+def _paired_bootstrap_delta_ci(
+    deltas: Sequence[float],
+    *,
+    alpha: float = 0.05,
+    n_boot: int = 1000,
+    rng_seed: int = 42,
+) -> Optional[Dict[str, Any]]:
+    """Dependency-free paired percentile bootstrap CI on per-save deltas."""
+    if not deltas:
+        return None
+    arr = np.asarray(deltas, dtype=np.float64)
+    n = int(arr.shape[0])
+    mean_d = float(np.mean(arr))
+    if n < 2:
+        return {"delta": round(mean_d, 4), "ci_lo": round(mean_d, 4), "ci_hi": round(mean_d, 4), "n": n}
+    rng = np.random.default_rng(rng_seed)
+    idx = rng.integers(0, n, size=(n_boot, n))
+    boot_means = arr[idx].mean(axis=1)
+    lo = float(np.quantile(boot_means, alpha / 2.0))
+    hi = float(np.quantile(boot_means, 1.0 - alpha / 2.0))
+    return {"delta": round(mean_d, 4), "ci_lo": round(lo, 4), "ci_hi": round(hi, 4), "n": n}
+
+
 class CounterfactualEngine:
     """Executes manifest-driven shared-prefix adaptive counterfactual experiments."""
 
@@ -1295,10 +1594,18 @@ class CounterfactualEngine:
         *,
         runner: Callable[[Sequence[BranchTask]], List[BranchResult]],
         binary_sha256: Optional[str] = None,
+        weights_sha256: Optional[str] = None,
+        control_cache_dir: Optional[Union[str, Path]] = None,
+        vm_hourly_usd: float = 0.0,
+        active_vms: int = 0,
     ) -> None:
         self.manifest = manifest
         self.runner = runner
         self.binary_sha256 = binary_sha256
+        self.weights_sha256 = weights_sha256
+        self.control_cache_dir = Path(control_cache_dir) if control_cache_dir else None
+        self.vm_hourly_usd = float(vm_hourly_usd)
+        self.active_vms = int(active_vms)
 
     def _make_task(
         self,
@@ -1350,6 +1657,116 @@ class CounterfactualEngine:
                 actual = "dry-run-no-local-binary"
         return verify_binary_hash(self.manifest.integrity.binary_hash, actual)
 
+    def _evaluate_arms_on_saves(
+        self,
+        target_saves: Sequence[SavePoint],
+        arm_names: Sequence[str],
+        store: Mapping[Tuple[str, str], Mapping[int, BranchResult]],
+        *,
+        rank_metric: str,
+        significance_alpha: float,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Evaluate arms strictly on `target_saves` (used for Stage-1 ranking & Stage-2 audit)."""
+        base_name = self.manifest.baseline_intervention.name
+        out: Dict[str, Dict[str, Any]] = {}
+        for iv_name in arm_names:
+            per_save_win_deltas: List[float] = []
+            per_save_nt_win_deltas: List[float] = []
+            per_save_conseq: List[float] = []
+            per_save_metrics: Dict[str, List[float]] = {}
+            base_by_seed: Dict[int, List[float]] = {}
+            arm_by_seed: Dict[int, List[float]] = {}
+            n_maps = 0
+            total_pairs = 0
+
+            for sv in target_saves:
+                bmap = store.get((sv.save_id, base_name), {})
+                amap = store.get((sv.save_id, iv_name), {})
+                common = sorted(set(bmap.keys()) & set(amap.keys()))
+                if not common:
+                    continue
+                n_maps += 1
+                total_pairs += len(common)
+                b_list = [bmap[i] for i in common]
+                a_list = [amap[i] for i in common]
+                conseq = compute_pair_consequence(b_list, a_list, self.manifest.metrics)
+                per_save_conseq.append(float(conseq["consequence_score"]))
+                per_save_win_deltas.append(
+                    float(np.mean([float(a.official_win) - float(b.official_win) for a, b in zip(a_list, b_list)]))
+                )
+                per_save_nt_win_deltas.append(
+                    float(np.mean([float(a.non_time_win) - float(b.non_time_win) for a, b in zip(a_list, b_list)]))
+                )
+                for m, val in conseq["metric_deltas"].items():
+                    per_save_metrics.setdefault(m, []).append(float(val))
+                for b_res, a_res in zip(b_list, a_list):
+                    base_by_seed.setdefault(sv.seed, []).append(float(b_res.official_win))
+                    arm_by_seed.setdefault(sv.seed, []).append(float(a_res.official_win))
+
+            mean_d_win = round(float(np.mean(per_save_win_deltas)), 4) if per_save_win_deltas else 0.0
+            mean_d_nt_win = round(float(np.mean(per_save_nt_win_deltas)), 4) if per_save_nt_win_deltas else 0.0
+            mean_conseq = round(float(np.mean(per_save_conseq)), 4) if per_save_conseq else 0.0
+            metric_means = {
+                m: round(float(np.mean(vals)), 4) for m, vals in per_save_metrics.items() if vals
+            }
+
+            win_ci: Optional[Dict[str, Any]] = None
+            if base_by_seed and arm_by_seed:
+                if stats_ci is not None:
+                    res_ci = stats_ci.paired_delta_bootstrap_ci(
+                        base_by_seed,
+                        arm_by_seed,
+                        alpha=significance_alpha,
+                        n_boot=1000,
+                        rng_seed=42,
+                    )
+                    win_ci = {
+                        "delta": round(float(res_ci["delta"]), 4),
+                        "ci_lo": round(float(res_ci["ci_lo"]), 4),
+                        "ci_hi": round(float(res_ci["ci_hi"]), 4),
+                        "mcnemar_p": round(float(res_ci["mcnemar_p"]), 4),
+                        "n_seeds": int(res_ci["n_seeds"]),
+                    }
+                else:
+                    fb = _paired_bootstrap_delta_ci(per_save_win_deltas, alpha=significance_alpha)
+                    if fb is not None:
+                        win_ci = {**fb, "mcnemar_p": 1.0, "n_seeds": len(base_by_seed)}
+
+            if rank_metric == "official_win":
+                primary_score = mean_d_win
+                primary_ci = win_ci
+                cleared_sig = bool(
+                    win_ci is not None
+                    and win_ci["delta"] > 0.0
+                    and (win_ci["ci_lo"] > 0.0 or win_ci["mcnemar_p"] < significance_alpha)
+                )
+            elif rank_metric == "non_time_win":
+                primary_score = mean_d_nt_win
+                primary_ci = _paired_bootstrap_delta_ci(per_save_nt_win_deltas, alpha=significance_alpha)
+                cleared_sig = bool(primary_ci is not None and primary_ci["delta"] > 0.0 and primary_ci["ci_lo"] > 0.0)
+            else:
+                primary_score = float(metric_means.get(rank_metric, 0.0))
+                primary_ci = _paired_bootstrap_delta_ci(
+                    per_save_metrics.get(rank_metric, []), alpha=significance_alpha
+                )
+                cleared_sig = bool(primary_ci is not None and primary_ci["delta"] > 0.0 and primary_ci["ci_lo"] > 0.0)
+
+            out[iv_name] = {
+                "intervention": iv_name,
+                "n_maps": n_maps,
+                "total_paired_branches": total_pairs,
+                "mean_delta_win_rate": mean_d_win,
+                "mean_delta_non_time_win": mean_d_nt_win,
+                "mean_consequence_score": mean_conseq,
+                "metric_deltas": metric_means,
+                "primary_metric": rank_metric,
+                "primary_score": round(float(primary_score), 4),
+                "paired_win_ci": win_ci,
+                "primary_ci": primary_ci,
+                "cleared_significance": cleared_sig,
+            }
+        return out
+
     def run(
         self,
         saves: Sequence[SavePoint],
@@ -1359,80 +1776,217 @@ class CounterfactualEngine:
     ) -> Dict[str, Any]:
         t0 = time.monotonic()
         binary_hash_report = self._resolve_binary_hash()
+        resolved_bin_sha = str(binary_hash_report.get("actual") or "")
         base_iv = self.manifest.baseline_intervention
         cand_ivs = self.manifest.candidate_interventions
         br_cfg = self.manifest.branching
+        scr_cfg = self.manifest.screening
+        control_cache = PersistentControlCache(self.control_cache_dir)
 
         all_results: List[BranchResult] = []
         # Index: (save_id, intervention_name) -> {branch_idx: BranchResult}
         store: Dict[Tuple[str, str], Dict[int, BranchResult]] = {}
         # Lifecycle state per (save_id, cand_name)
-        pair_state: Dict[Tuple[str, str], Dict[str, Any]] = {
-            (sv.save_id, iv.name): {
-                "status": "active",
-                "branches_completed": 0,
-                "max_rung": 0,
-                "reason": "",
-                "consequence": {},
-            }
-            for sv in saves
-            for iv in cand_ivs
-        }
+        pair_state: Dict[Tuple[str, str], Dict[str, Any]] = {}
         save_by_id = {sv.save_id: sv for sv in saves}
         iv_by_name = {iv.name: iv for iv in self.manifest.interventions}
 
         rung_history: List[Dict[str, Any]] = []
-        current_b = br_cfg.initial
-        rung = 0
+        control_runs_executed = 0
+        control_runs_reused = 0
+        control_cache_hits_memory = 0
+        control_cache_hits_disk = 0
+        treatment_runs_executed = 0
 
-        def _dispatch_needed(pairs_to_run: List[Tuple[str, str]], start_b: int, end_b: int, rung_id: int) -> int:
+        def _dispatch_needed(
+            pairs_to_run: List[Tuple[str, str]],
+            start_b: int,
+            end_b: int,
+            rung_id: int,
+        ) -> int:
+            nonlocal control_runs_executed, control_runs_reused
+            nonlocal control_cache_hits_memory, control_cache_hits_disk
+            nonlocal treatment_runs_executed
+
             tasks: List[BranchTask] = []
-            # Ensure paired baseline branches exist for every save touched in this rung
-            needed_base_saves = sorted({sid for sid, _ in pairs_to_run})
-            for sid in needed_base_saves:
-                sv = save_by_id[sid]
-                existing_b = store.setdefault((sid, base_iv.name), {})
-                for bidx in range(start_b, end_b):
-                    if bidx not in existing_b:
-                        tasks.append(self._make_task(sv, base_iv, bidx, rung_id))
+            # In-batch deduplication for exact same frozen control continuation
+            pending_control_by_ckey: Dict[str, Tuple[str, int, Dict[str, Any]]] = {}
+            pending_control_by_sb: Dict[Tuple[str, int], Tuple[str, Dict[str, Any]]] = {}
+            pending_waiters_by_ckey: Dict[str, List[Tuple[str, int, int]]] = {}
+
             for sid, iv_name in pairs_to_run:
                 sv = save_by_id[sid]
                 iv = iv_by_name[iv_name]
                 existing_a = store.setdefault((sid, iv_name), {})
                 for bidx in range(start_b, end_b):
-                    if bidx not in existing_a:
-                        tasks.append(self._make_task(sv, iv, bidx, rung_id))
+                    if bidx in existing_a:
+                        continue
+
+                    base_task = self._make_task(sv, base_iv, bidx, rung_id)
+                    if self.manifest.reuse_frozen_control:
+                        ckey, ccomp = compute_control_cache_key(
+                            base_task,
+                            self.manifest,
+                            binary_sha256=resolved_bin_sha,
+                            weights_sha256=self.weights_sha256,
+                        )
+                        cached_res, hit_src = control_cache.get(ckey)
+                        if cached_res is not None:
+                            control_runs_reused += 1
+                            if hit_src == "disk":
+                                control_cache_hits_disk += 1
+                            else:
+                                control_cache_hits_memory += 1
+                            existing_b = store.setdefault((sid, base_iv.name), {})
+                            if bidx not in existing_b:
+                                cloned = dataclasses.replace(
+                                    cached_res,
+                                    save_id=sv.save_id,
+                                    intervention=base_iv.name,
+                                    is_baseline=True,
+                                    branch_idx=bidx,
+                                    rung=rung_id,
+                                    from_control_cache=True,
+                                    control_cache_key=ckey,
+                                )
+                                existing_b[bidx] = cloned
+                                all_results.append(cloned)
+                        elif ckey in pending_control_by_ckey:
+                            control_runs_reused += 1
+                            control_cache_hits_memory += 1
+                            pending_waiters_by_ckey.setdefault(ckey, []).append((sid, bidx, rung_id))
+                        else:
+                            pending_control_by_ckey[ckey] = (sid, bidx, ccomp)
+                            pending_control_by_sb[(sid, bidx)] = (ckey, ccomp)
+                            tasks.append(base_task)
+                            control_runs_executed += 1
+                    else:
+                        tasks.append(base_task)
+                        control_runs_executed += 1
+
+                    tasks.append(self._make_task(sv, iv, bidx, rung_id))
+                    treatment_runs_executed += 1
+
             if not tasks:
                 return 0
+
             res_batch = self.runner(tasks)
             for r in res_batch:
+                if r.is_baseline and self.manifest.reuse_frozen_control:
+                    meta = pending_control_by_sb.get((r.save_id, r.branch_idx))
+                    if meta is not None:
+                        ckey, ccomp = meta
+                        r.control_cache_key = ckey
+                        r.from_control_cache = False
+                        control_cache.put(ckey, ccomp, r)
+                        for w_sid, w_bidx, w_rung in pending_waiters_by_ckey.get(ckey, []):
+                            existing_wb = store.setdefault((w_sid, base_iv.name), {})
+                            if w_bidx not in existing_wb and (w_sid, w_bidx) != (r.save_id, r.branch_idx):
+                                cloned_w = dataclasses.replace(
+                                    r,
+                                    save_id=w_sid,
+                                    intervention=base_iv.name,
+                                    is_baseline=True,
+                                    branch_idx=w_bidx,
+                                    rung=w_rung,
+                                    from_control_cache=True,
+                                    control_cache_key=ckey,
+                                )
+                                existing_wb[w_bidx] = cloned_w
+                                all_results.append(cloned_w)
                 all_results.append(r)
                 store.setdefault((r.save_id, r.intervention), {})[r.branch_idx] = r
             return len(res_batch)
 
-        # Rung 0: initial branches on every (save, candidate intervention) — or baseline-only if no candidates
-        if not cand_ivs:
-            tasks_base = [
-                self._make_task(sv, base_iv, bidx, 0)
-                for sv in saves
-                for bidx in range(br_cfg.initial)
-            ]
-            for r in self.runner(tasks_base):
-                all_results.append(r)
-                store.setdefault((r.save_id, r.intervention), {})[r.branch_idx] = r
-            rung_history.append(
-                {
-                    "rung": 0,
-                    "target_branches": br_cfg.initial,
-                    "active_pairs": 0,
-                    "expanded_pairs": 0,
-                    "early_rejected_pairs": 0,
-                    "branches_executed": len(tasks_base),
-                }
-            )
-        else:
-            active_pairs = [(sv.save_id, iv.name) for sv in saves for iv in cand_ivs]
+        def _run_stage(
+            stage_saves: Sequence[SavePoint],
+            stage_arm_names: Sequence[str],
+            *,
+            stage_id: int,
+            max_branches_cap: int,
+            audit_rejected_set: set[str],
+        ) -> None:
+            nonlocal control_runs_executed, control_runs_reused
+            nonlocal control_cache_hits_memory, control_cache_hits_disk
+
+            if not stage_arm_names:
+                # Baseline-only execution (also honors persistent control cache)
+                tasks_base: List[BranchTask] = []
+                pending_by_sb: Dict[Tuple[str, int], Tuple[str, Dict[str, Any]]] = {}
+                for sv in stage_saves:
+                    for bidx in range(br_cfg.initial):
+                        bt = self._make_task(sv, base_iv, bidx, 0)
+                        if self.manifest.reuse_frozen_control:
+                            ckey, ccomp = compute_control_cache_key(
+                                bt,
+                                self.manifest,
+                                binary_sha256=resolved_bin_sha,
+                                weights_sha256=self.weights_sha256,
+                            )
+                            cached_res, hit_src = control_cache.get(ckey)
+                            if cached_res is not None:
+                                control_runs_reused += 1
+                                if hit_src == "disk":
+                                    control_cache_hits_disk += 1
+                                else:
+                                    control_cache_hits_memory += 1
+                                cloned = dataclasses.replace(
+                                    cached_res,
+                                    save_id=sv.save_id,
+                                    intervention=base_iv.name,
+                                    is_baseline=True,
+                                    branch_idx=bidx,
+                                    rung=0,
+                                    from_control_cache=True,
+                                    control_cache_key=ckey,
+                                )
+                                all_results.append(cloned)
+                                store.setdefault((sv.save_id, base_iv.name), {})[bidx] = cloned
+                                continue
+                            pending_by_sb[(sv.save_id, bidx)] = (ckey, ccomp)
+                        tasks_base.append(bt)
+                        control_runs_executed += 1
+                if tasks_base:
+                    for r in self.runner(tasks_base):
+                        meta = pending_by_sb.get((r.save_id, r.branch_idx))
+                        if meta is not None:
+                            ckey, ccomp = meta
+                            r.control_cache_key = ckey
+                            r.from_control_cache = False
+                            control_cache.put(ckey, ccomp, r)
+                        all_results.append(r)
+                        store.setdefault((r.save_id, r.intervention), {})[r.branch_idx] = r
+                rung_history.append(
+                    {
+                        "stage": stage_id,
+                        "rung": 0,
+                        "target_branches": br_cfg.initial,
+                        "active_pairs": 0,
+                        "expanded_pairs": 0,
+                        "early_rejected_pairs": 0,
+                        "branches_executed": len(tasks_base),
+                    }
+                )
+                return
+
+            for sv in stage_saves:
+                for iv_name in stage_arm_names:
+                    pair_state[(sv.save_id, iv_name)] = {
+                        "stage": stage_id,
+                        "audit_rejected": (iv_name in audit_rejected_set),
+                        "status": "active",
+                        "branches_completed": 0,
+                        "max_rung": 0,
+                        "reason": "",
+                        "consequence": {},
+                    }
+
+            active_pairs = [(sv.save_id, iv_name) for sv in stage_saves for iv_name in stage_arm_names]
             prev_b = 0
+            current_b = br_cfg.initial
+            rung = 0
+            stage_max_b = max(br_cfg.initial, int(max_branches_cap))
+
             while active_pairs:
                 n_exec = _dispatch_needed(active_pairs, prev_b, current_b, rung)
                 expanded_next: List[Tuple[str, str]] = []
@@ -1453,8 +2007,8 @@ class CounterfactualEngine:
                     )
                     score = float(conseq["consequence_score"])
 
-                    if not br_cfg.adaptive or current_b >= br_cfg.maximum:
-                        st["status"] = "completed_max" if current_b >= br_cfg.maximum else "completed_fixed"
+                    if not br_cfg.adaptive or current_b >= stage_max_b:
+                        st["status"] = "completed_max" if current_b >= stage_max_b else "completed_fixed"
                         continue
 
                     if (
@@ -1480,6 +2034,7 @@ class CounterfactualEngine:
 
                 rung_history.append(
                     {
+                        "stage": stage_id,
                         "rung": rung,
                         "target_branches": current_b,
                         "active_pairs": len(active_pairs),
@@ -1488,15 +2043,223 @@ class CounterfactualEngine:
                         "branches_executed": n_exec,
                     }
                 )
-                if not br_cfg.adaptive or current_b >= br_cfg.maximum or not expanded_next:
+                if not br_cfg.adaptive or current_b >= stage_max_b or not expanded_next:
                     break
                 prev_b = current_b
-                current_b = min(br_cfg.maximum, current_b * br_cfg.expansion_factor)
+                current_b = min(stage_max_b, current_b * br_cfg.expansion_factor)
                 active_pairs = expanded_next
                 rung += 1
 
+        all_cand_names = [iv.name for iv in cand_ivs]
+        screening_report: Dict[str, Any] = {
+            "enabled": bool(scr_cfg.enabled),
+            "active": False,
+            "stage1_saves": 0,
+            "stage2_saves": 0,
+            "promote_top_k": int(scr_cfg.promote_top_k),
+            "false_negative_audit_count": int(scr_cfg.false_negative_audit_count),
+            "audit_seed": int(scr_cfg.audit_seed),
+            "rank_metric": scr_cfg.rank_metric,
+            "significance_alpha": float(scr_cfg.significance_alpha),
+            "stage1_ranking": [],
+            "promoted_arms": [],
+            "rejected_arms": [],
+            "audit_rejected_arms": [],
+            "stage2_arms": [],
+            "audit_evaluations": [],
+            "screen_false_negative_count": 0,
+            "screen_false_negative_rate": 0.0,
+            "arm_saves_executed": 0,
+            "arm_saves_without_screening": len(saves) * len(all_cand_names),
+            "screening_speedup_x": 1.0,
+            "reason": "single_stage",
+        }
+        arm_screening_meta: Dict[str, Dict[str, Any]] = {}
+        active_saves: List[SavePoint] = list(saves)
+
+        if scr_cfg.enabled and cand_ivs and len(saves) > scr_cfg.stage1_saves:
+            stage1_saves = list(saves[: scr_cfg.stage1_saves])
+            s1_ids = {s.save_id for s in stage1_saves}
+            fresh_pool = [s for s in saves[scr_cfg.stage1_saves :] if s.save_id not in s1_ids]
+            stage2_saves = (
+                fresh_pool[: scr_cfg.stage2_saves] if scr_cfg.stage2_saves > 0 else fresh_pool
+            )
+            if stage2_saves:
+                active_saves = stage1_saves + stage2_saves
+                s1_cap = (
+                    min(br_cfg.maximum, max(br_cfg.initial, scr_cfg.stage1_max_branches))
+                    if scr_cfg.stage1_max_branches is not None
+                    else br_cfg.maximum
+                )
+                _run_stage(
+                    stage1_saves,
+                    all_cand_names,
+                    stage_id=1,
+                    max_branches_cap=s1_cap,
+                    audit_rejected_set=set(),
+                )
+
+                s1_eval = self._evaluate_arms_on_saves(
+                    stage1_saves,
+                    all_cand_names,
+                    store,
+                    rank_metric=scr_cfg.rank_metric,
+                    significance_alpha=scr_cfg.significance_alpha,
+                )
+                ranked_s1 = sorted(
+                    s1_eval.values(),
+                    key=lambda row: (
+                        -float(row["primary_score"]),
+                        -float(row["metric_deltas"].get("emp_sci", 0.0)),
+                        -float(row["mean_consequence_score"]),
+                        str(row["intervention"]),
+                    ),
+                )
+                for idx_r, row in enumerate(ranked_s1, start=1):
+                    row["stage1_rank"] = idx_r
+
+                k_promote = min(int(scr_cfg.promote_top_k), len(ranked_s1))
+                promoted_rows = ranked_s1[:k_promote]
+                rejected_rows = ranked_s1[k_promote:]
+                promoted_names = [r["intervention"] for r in promoted_rows]
+                rejected_names = [r["intervention"] for r in rejected_rows]
+
+                # Deterministic seeded selection of rejected Stage-1 arm(s) for false-negative audit
+                audit_rejected_names: List[str] = []
+                n_audit = min(max(0, int(scr_cfg.false_negative_audit_count)), len(rejected_names))
+                if n_audit > 0:
+                    seed_material = f"{self.manifest.name}:{scr_cfg.audit_seed}:{','.join(rejected_names)}"
+                    seed_u64 = int.from_bytes(hashlib.sha256(seed_material.encode("utf-8")).digest()[:8], "little")
+                    audit_rng = np.random.default_rng(seed_u64)
+                    chosen_idx = sorted(
+                        int(i) for i in audit_rng.choice(len(rejected_names), size=n_audit, replace=False)
+                    )
+                    audit_rejected_names = [rejected_names[i] for i in chosen_idx]
+
+                audit_rejected_set = set(audit_rejected_names)
+                stage2_arm_names = promoted_names + audit_rejected_names
+
+                _run_stage(
+                    stage2_saves,
+                    stage2_arm_names,
+                    stage_id=2,
+                    max_branches_cap=br_cfg.maximum,
+                    audit_rejected_set=audit_rejected_set,
+                )
+
+                s2_eval = self._evaluate_arms_on_saves(
+                    stage2_saves,
+                    stage2_arm_names,
+                    store,
+                    rank_metric=scr_cfg.rank_metric,
+                    significance_alpha=scr_cfg.significance_alpha,
+                )
+                promoted_s2_scores = [
+                    float(s2_eval[nm]["primary_score"]) for nm in promoted_names if nm in s2_eval
+                ]
+                min_promoted_s2_score = min(promoted_s2_scores) if promoted_s2_scores else 0.0
+
+                audit_evaluations: List[Dict[str, Any]] = []
+                for nm in audit_rejected_names:
+                    s1_r = s1_eval[nm]
+                    s2_r = s2_eval[nm]
+                    beat_promoted = bool(
+                        promoted_s2_scores and (float(s2_r["primary_score"]) > min_promoted_s2_score + 1e-9)
+                    )
+                    cleared_sig = bool(s2_r["cleared_significance"])
+                    is_fn = beat_promoted or cleared_sig
+                    fn_reasons: List[str] = []
+                    if beat_promoted:
+                        fn_reasons.append(
+                            f"beat_promoted_in_stage2:{s2_r['primary_score']:+.4f}>{min_promoted_s2_score:+.4f}"
+                        )
+                    if cleared_sig:
+                        fn_reasons.append("cleared_stage2_significance")
+                    audit_evaluations.append(
+                        {
+                            "intervention": nm,
+                            "audit_rejected": True,
+                            "stage1_rank": int(s1_r["stage1_rank"]),
+                            "stage1_primary_score": float(s1_r["primary_score"]),
+                            "stage2_primary_score": float(s2_r["primary_score"]),
+                            "min_promoted_stage2_score": round(float(min_promoted_s2_score), 4),
+                            "stage2_mean_delta_win_rate": float(s2_r["mean_delta_win_rate"]),
+                            "stage2_paired_win_ci": s2_r["paired_win_ci"],
+                            "stage2_primary_ci": s2_r["primary_ci"],
+                            "beat_promoted_arm": beat_promoted,
+                            "cleared_significance": cleared_sig,
+                            "is_false_negative": is_fn,
+                            "reasons": fn_reasons,
+                        }
+                    )
+
+                fn_count = sum(1 for ev in audit_evaluations if ev["is_false_negative"])
+                fn_rate = round(float(fn_count) / float(len(audit_evaluations)), 4) if audit_evaluations else 0.0
+                arm_saves_exec = len(all_cand_names) * len(stage1_saves) + len(stage2_arm_names) * len(stage2_saves)
+                arm_saves_full = len(all_cand_names) * len(active_saves)
+                screening_speedup = round(float(arm_saves_full) / float(max(1, arm_saves_exec)), 3)
+
+                for r in ranked_s1:
+                    nm = r["intervention"]
+                    is_prom = nm in promoted_names
+                    is_aud = nm in audit_rejected_set
+                    arm_screening_meta[nm] = {
+                        "stage_reached": 2 if (is_prom or is_aud) else 1,
+                        "stage1_rank": int(r["stage1_rank"]),
+                        "promoted": is_prom,
+                        "audit_rejected": is_aud,
+                        "stage1_summary": r,
+                        "stage2_summary": s2_eval.get(nm),
+                    }
+
+                screening_report = {
+                    "enabled": True,
+                    "active": True,
+                    "stage1_saves": len(stage1_saves),
+                    "stage2_saves": len(stage2_saves),
+                    "stage1_save_ids": [s.save_id for s in stage1_saves],
+                    "stage2_save_ids": [s.save_id for s in stage2_saves],
+                    "promote_top_k": k_promote,
+                    "false_negative_audit_count": int(scr_cfg.false_negative_audit_count),
+                    "audit_seed": int(scr_cfg.audit_seed),
+                    "rank_metric": scr_cfg.rank_metric,
+                    "significance_alpha": float(scr_cfg.significance_alpha),
+                    "stage1_ranking": ranked_s1,
+                    "promoted_arms": promoted_names,
+                    "rejected_arms": rejected_names,
+                    "audit_rejected_arms": audit_rejected_names,
+                    "stage2_arms": stage2_arm_names,
+                    "audit_evaluations": audit_evaluations,
+                    "screen_false_negative_count": fn_count,
+                    "screen_false_negative_rate": fn_rate,
+                    "arm_saves_executed": arm_saves_exec,
+                    "arm_saves_without_screening": arm_saves_full,
+                    "screening_speedup_x": screening_speedup,
+                    "reason": "two_stage_completed",
+                }
+            else:
+                screening_report["reason"] = "no_disjoint_stage2_saves"
+                _run_stage(
+                    active_saves,
+                    all_cand_names,
+                    stage_id=1,
+                    max_branches_cap=br_cfg.maximum,
+                    audit_rejected_set=set(),
+                )
+        else:
+            if scr_cfg.enabled and cand_ivs:
+                screening_report["reason"] = f"insufficient_saves:{len(saves)}_le_stage1_{scr_cfg.stage1_saves}"
+            _run_stage(
+                active_saves,
+                all_cand_names,
+                stage_id=1,
+                max_branches_cap=br_cfg.maximum,
+                audit_rejected_set=set(),
+            )
+
+        executed_results = [r for r in all_results if not r.from_control_cache]
         prefix_savings = compute_shared_prefix_savings(
-            all_results,
+            executed_results if executed_results else all_results,
             prefix_harvest_turns=prefix_harvest_turns,
         )
         integrity = audit_branch_records(
@@ -1504,11 +2267,45 @@ class CounterfactualEngine:
             self.manifest,
             binary_hash_report=binary_hash_report,
         )
-        paired_per_map = self._build_paired_per_map_summary(saves, store, pair_state)
-        arm_summaries = self._build_arm_summaries(paired_per_map, store)
+        paired_per_map = self._build_paired_per_map_summary(active_saves, store, pair_state)
+        arm_summaries = self._build_arm_summaries(paired_per_map, store, arm_screening_meta=arm_screening_meta)
 
-        naive_max_branches = len(saves) * len(self.manifest.interventions) * br_cfg.maximum
-        actual_branches = len(all_results)
+        total_continuations_executed = control_runs_executed + treatment_runs_executed
+        naive_paired_continuations = control_runs_executed + control_runs_reused + treatment_runs_executed
+        if total_continuations_executed > 0:
+            effective_continuation_speedup = round(
+                float(naive_paired_continuations) / float(total_continuations_executed), 4
+            )
+        elif naive_paired_continuations > 0:
+            effective_continuation_speedup = float(naive_paired_continuations)
+        else:
+            effective_continuation_speedup = 1.0
+
+        wall_seconds = round(time.monotonic() - t0, 4)
+        estimated_usd = round(
+            max(0, self.active_vms) * max(0.0, float(self.vm_hourly_usd)) * (wall_seconds / 3600.0),
+            6,
+        )
+
+        control_cache_stats = {
+            "reuse_frozen_control": bool(self.manifest.reuse_frozen_control),
+            "control_cache_dir": (str(self.control_cache_dir) if self.control_cache_dir else None),
+            "control_runs_executed": int(control_runs_executed),
+            "control_runs_reused": int(control_runs_reused),
+            "control_cache_hits_memory": int(control_cache_hits_memory),
+            "control_cache_hits_disk": int(control_cache_hits_disk),
+            "treatment_runs_executed": int(treatment_runs_executed),
+            "total_continuations_executed": int(total_continuations_executed),
+            "naive_paired_continuations": int(naive_paired_continuations),
+            "effective_continuation_speedup": effective_continuation_speedup,
+            "wall_seconds": wall_seconds,
+            "estimated_usd": estimated_usd,
+            "vm_hourly_usd": round(float(self.vm_hourly_usd), 4),
+            "active_vms": int(self.active_vms),
+        }
+
+        naive_max_branches = len(active_saves) * len(self.manifest.interventions) * br_cfg.maximum
+        actual_branches = total_continuations_executed
         adaptive_stats = {
             "initial": br_cfg.initial,
             "maximum": br_cfg.maximum,
@@ -1532,20 +2329,29 @@ class CounterfactualEngine:
             "description": self.manifest.description,
             "champion": self.manifest.champion,
             "binary": self.manifest.binary,
-            "wall_s": round(time.monotonic() - t0, 3),
-            "n_saves": len(saves),
+            "wall_s": round(wall_seconds, 3),
+            "wall_seconds": wall_seconds,
+            "estimated_usd": estimated_usd,
+            "n_saves": len(active_saves),
             "n_branches_executed": actual_branches,
+            "n_branch_records": len(all_results),
             "horizons": list(self.manifest.horizons),
             "paired_seeds": self.manifest.paired_seeds,
+            "reuse_frozen_control": bool(self.manifest.reuse_frozen_control),
+            "control_runs_executed": int(control_runs_executed),
+            "control_runs_reused": int(control_runs_reused),
+            "effective_continuation_speedup": effective_continuation_speedup,
             "integrity": integrity,
             "prefix_savings": prefix_savings,
+            "control_cache": control_cache_stats,
+            "screening": screening_report,
             "adaptive_branching": adaptive_stats,
             "arm_summaries": arm_summaries,
             "paired_per_map": paired_per_map,
         }
 
         if out_dir is not None:
-            self._write_outputs(Path(out_dir), summary, all_results, saves, binary_hash_report)
+            self._write_outputs(Path(out_dir), summary, all_results, active_saves, binary_hash_report)
         return summary
 
     def _build_paired_per_map_summary(
@@ -1574,6 +2380,8 @@ class CounterfactualEngine:
                         "map": sv.map_name,
                         "difficulty": sv.difficulty,
                         "save_t": sv.save_t,
+                        "stage": int(st.get("stage", 1)),
+                        "audit_rejected": bool(st.get("audit_rejected", False)),
                         "baseline": base_name,
                         "intervention": iv.name,
                         "n_paired_branches": len(common),
@@ -1599,8 +2407,11 @@ class CounterfactualEngine:
         self,
         paired_rows: Sequence[Dict[str, Any]],
         store: Mapping[Tuple[str, str], Mapping[int, BranchResult]],
+        *,
+        arm_screening_meta: Optional[Mapping[str, Mapping[str, Any]]] = None,
     ) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
+        scr_meta = arm_screening_meta or {}
         for iv in self.manifest.candidate_interventions:
             sub = [r for r in paired_rows if r["intervention"] == iv.name]
             if not sub:
@@ -1636,7 +2447,8 @@ class CounterfactualEngine:
                     "n_seeds": int(res_ci["n_seeds"]),
                 }
 
-            out[iv.name] = {
+            meta = scr_meta.get(iv.name, {})
+            arm_row: Dict[str, Any] = {
                 "n_maps": len(sub),
                 "total_paired_branches": int(sum(r["n_paired_branches"] for r in sub)),
                 "early_rejected_maps": sum(1 for r in sub if r["status"] == "early_rejected"),
@@ -1646,7 +2458,15 @@ class CounterfactualEngine:
                 "metric_deltas": metric_agg,
                 "cp_leak_total": int(sum(r["cp_leak_sum"] for r in sub)),
                 "forced_probe_actions_total": int(sum(r["forced_probe_actions_sum"] for r in sub)),
+                "stage_reached": int(meta.get("stage_reached", 1)),
+                "audit_rejected": bool(meta.get("audit_rejected", False)),
             }
+            if meta:
+                arm_row["stage1_rank"] = int(meta["stage1_rank"])
+                arm_row["promoted"] = bool(meta["promoted"])
+                arm_row["stage1_summary"] = meta["stage1_summary"]
+                arm_row["stage2_summary"] = meta["stage2_summary"]
+            out[iv.name] = arm_row
         return out
 
     def _write_outputs(
@@ -1677,6 +2497,8 @@ def format_summary_markdown(summary: Mapping[str, Any]) -> str:
     integ = summary["integrity"]
     pref = summary["prefix_savings"]
     adap = summary["adaptive_branching"]
+    cc = summary.get("control_cache") or {}
+    scr = summary.get("screening") or {}
 
     lines: List[str] = []
     lines.append(f"# Counterfactual Experiment Report: `{summary['experiment']}`")
@@ -1701,7 +2523,24 @@ def format_summary_markdown(summary: Mapping[str, Any]) -> str:
         lines.append(f"- **Failure Reasons:** `{integ['reasons']}`")
 
     lines.append("")
-    lines.append("## Shared-Prefix & Adaptive Branching Efficiency")
+    lines.append("## Frozen Control Deduplication, Efficiency & Cost Telemetry")
+    lines.append(
+        f"- **Frozen Control Reuse (`reuse_frozen_control={cc.get('reuse_frozen_control', True)}`):** "
+        f"`control_runs_executed = {cc.get('control_runs_executed', 0)}`, "
+        f"`control_runs_reused = {cc.get('control_runs_reused', 0)}` "
+        f"(mem=`{cc.get('control_cache_hits_memory', 0)}`, disk=`{cc.get('control_cache_hits_disk', 0)}`) | "
+        f"`continuations = {cc.get('total_continuations_executed', 0)}/{cc.get('naive_paired_continuations', 0)}` "
+        f"-> **`effective_continuation_speedup = {cc.get('effective_continuation_speedup', 1.0):.2f}x`**"
+    )
+    lines.append(
+        f"- **Wall Time & Cost:** `wall_seconds = {summary.get('wall_seconds', summary.get('wall_s', 0.0)):.3f}s` | "
+        f"`estimated_usd = ${summary.get('estimated_usd', 0.0):.4f}`"
+        + (
+            f" (`control_cache_dir = {cc['control_cache_dir']}`)"
+            if cc.get("control_cache_dir")
+            else ""
+        )
+    )
     lines.append(
         f"- **Shared-Prefix Savings:** `turns_simulated = {pref['turns_simulated']}` vs "
         f"`turns_without_prefix = {pref['turns_without_prefix']}` "
@@ -1715,26 +2554,63 @@ def format_summary_markdown(summary: Mapping[str, Any]) -> str:
         f"`expanded_to_max = {adap['expanded_to_max_pairs']}/{adap['total_pairs']}` pairs"
     )
 
+    if scr.get("active"):
+        lines.append("")
+        lines.append("## Two-Stage Screening & False-Negative Audit")
+        lines.append(
+            f"- **Split:** Stage 1 = `{scr['stage1_saves']}` saves -> Stage 2 = `{scr['stage2_saves']}` fresh disjoint saves "
+            f"| `promote_top_k = {scr['promote_top_k']}` | `false_negative_audit_count = {scr['false_negative_audit_count']}` "
+            f"| **Screening Speedup:** `{scr['screening_speedup_x']:.2f}x` "
+            f"(`{scr['arm_saves_executed']}` vs `{scr['arm_saves_without_screening']}` arm-saves)"
+        )
+        lines.append(
+            f"- **Promoted Arms:** `{scr['promoted_arms']}` | **Audit-Rejected Arms (`audit_rejected=True`):** `{scr['audit_rejected_arms']}`"
+        )
+        lines.append(
+            f"- **False-Negative Audit Result:** `screen_false_negative_count = {scr['screen_false_negative_count']}` "
+            f"| **`screen_false_negative_rate = {100.0 * scr['screen_false_negative_rate']:.1f}%`**"
+        )
+        if scr.get("audit_evaluations"):
+            lines.append("")
+            lines.append("| Audited Rejected Arm | `audit_rejected` | S1 Rank | S1 Score | S2 Score | Min Promoted S2 | Beat Promoted | Cleared Sig | False Negative |")
+            lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+            for ev in scr["audit_evaluations"]:
+                lines.append(
+                    f"| `{ev['intervention']}` | `True` | {ev['stage1_rank']} | "
+                    f"{ev['stage1_primary_score']:+.4f} | {ev['stage2_primary_score']:+.4f} | "
+                    f"{ev['min_promoted_stage2_score']:+.4f} | {ev['beat_promoted_arm']} | "
+                    f"{ev['cleared_significance']} | **{ev['is_false_negative']}** |"
+                )
+
     lines.append("")
     lines.append("## Arm Summaries")
-    lines.append("| Intervention | Maps | Paired Branches | Early-Rej | Expanded | Mean `ΔWin%` | `cp_leak` | Forced Probe |")
-    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
+    lines.append("| Intervention | Role | Maps | Paired Branches | Early-Rej | Expanded | Mean `ΔWin%` | `cp_leak` | Forced Probe |")
+    lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|")
     for arm_name, a in summary.get("arm_summaries", {}).items():
+        if a.get("audit_rejected"):
+            role = "audit_rejected (S2)"
+        elif scr.get("active") and a.get("promoted"):
+            role = "promoted (S2)"
+        elif scr.get("active"):
+            role = "rejected (S1)"
+        else:
+            role = "standard"
         lines.append(
-            f"| `{arm_name}` | {a['n_maps']} | {a['total_paired_branches']} | "
+            f"| `{arm_name}` | {role} | {a['n_maps']} | {a['total_paired_branches']} | "
             f"{a['early_rejected_maps']} | {a['expanded_maps']} | "
             f"{100.0 * a['mean_delta_win_rate']:+.1f}% | {a['cp_leak_total']} | {a['forced_probe_actions_total']} |"
         )
 
     lines.append("")
     lines.append("## Paired Per-Map Summary Table")
-    lines.append("| Save | Diff | Seed | Map | T | Intervention | Pairs | Status | Conseq | `ΔWin` | `ΔEmpSci` | `ΔBankrT` | `cp_leak` / Forced |")
-    lines.append("|---|---|---:|---|---:|---|---:|---|---:|---:|---:|---:|---:|")
+    lines.append("| Save | Stage | Diff | Seed | Map | T | Intervention | Pairs | Status | Conseq | `ΔWin` | `ΔEmpSci` | `ΔBankrT` | `cp_leak` / Forced |")
+    lines.append("|---|---:|---|---:|---|---:|---|---:|---|---:|---:|---:|---:|---:|")
     for r in summary.get("paired_per_map", []):
         md = r.get("metric_deltas", {})
+        iv_label = f"{r['intervention']} [audit_rejected]" if r.get("audit_rejected") else r["intervention"]
         lines.append(
-            f"| `{r['save_id']}` | {r['difficulty']} | {r['seed']} | {r['map'].replace('.lua','')} | "
-            f"{r['save_t']} | `{r['intervention']}` | {r['n_paired_branches']} | {r['status']} | "
+            f"| `{r['save_id']}` | S{r.get('stage', 1)} | {r['difficulty']} | {r['seed']} | {r['map'].replace('.lua','')} | "
+            f"{r['save_t']} | `{iv_label}` | {r['n_paired_branches']} | {r['status']} | "
             f"{r['consequence_score']:.3f} | {r['delta_win_rate']:+.2f} | "
             f"{md.get('emp_sci', 0.0):+.1f} | {md.get('bankrupt_turns', 0.0):+.1f} | "
             f"{r['cp_leak_sum']} / {r['forced_probe_actions_sum']} |"
@@ -1752,21 +2628,59 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--save-bank", default="", help="Optional override path to save_bank_manifest.json")
     ap.add_argument("--max-saves", type=int, default=0, help="Optional cap on number of saves loaded (0 = all)")
     ap.add_argument("--binary", default="", help="Optional override path to civ5-headless binary")
+    ap.add_argument(
+        "--control-cache-dir",
+        default="",
+        help="Optional persistent content-addressed directory for caching frozen control continuations across runs",
+    )
+    ap.add_argument(
+        "--no-control-reuse",
+        action="store_true",
+        help="Disable frozen control deduplication & cache reuse (run dedicated control per intervention)",
+    )
+    ap.add_argument(
+        "--false-negative-audit-count",
+        type=int,
+        default=None,
+        help="Override number of rejected Stage-1 arms deterministically promoted into Stage 2 for false-negative audit",
+    )
     ap.add_argument("--vms", type=int, default=3, help="Number of Spot CPU VMs (live mode, default 3)")
     ap.add_argument("--fleet-offset", type=int, default=0, help="Starting index into fc_eval_fleet.DEFAULT_FLEET")
     ap.add_argument("--workers-per-vm", type=int, default=96, help="Worker processes per Spot VM")
+    ap.add_argument(
+        "--vm-hourly-usd",
+        type=float,
+        default=None,
+        help="Optional hourly USD cost per active Spot VM (default 0.0 in dry-run, 0.50 in live fleet mode)",
+    )
     ap.add_argument("--strict-integrity", action="store_true", help="Return exit code 2 if integrity audit fails")
     args = ap.parse_args(argv)
 
     manifest = load_manifest(args.manifest)
     if args.binary:
         manifest = dataclasses.replace(manifest, binary=args.binary)
+    if args.no_control_reuse:
+        manifest = dataclasses.replace(manifest, reuse_frozen_control=False)
+    if args.false_negative_audit_count is not None:
+        if args.false_negative_audit_count < 0:
+            raise ManifestValidationError(
+                f"--false-negative-audit-count must be >= 0, got {args.false_negative_audit_count}"
+            )
+        manifest = dataclasses.replace(
+            manifest,
+            screening=dataclasses.replace(
+                manifest.screening,
+                false_negative_audit_count=int(args.false_negative_audit_count),
+            ),
+        )
 
     saves = load_save_bank(
         manifest,
         save_bank_override=(args.save_bank or None),
         max_saves=(args.max_saves if args.max_saves > 0 else None),
     )
+
+    control_cache_dir = args.control_cache_dir or None
 
     if args.dry_run:
         # In dry-run mode, if synthetic Turn-0 saves were generated, optionally simulate midgame save_t=120
@@ -1781,7 +2695,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
                 for s in saves
             ]
-        engine = CounterfactualEngine(manifest, runner=make_dry_run_mock_runner())
+        engine = CounterfactualEngine(
+            manifest,
+            runner=make_dry_run_mock_runner(),
+            control_cache_dir=control_cache_dir,
+            vm_hourly_usd=(float(args.vm_hourly_usd) if args.vm_hourly_usd is not None else 0.0),
+            active_vms=0,
+        )
         summary = engine.run(saves, out_dir=args.out_dir)
     else:
         with SpotFleetRunner(
@@ -1794,6 +2714,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 manifest,
                 runner=fleet_runner,
                 binary_sha256=(fleet_runner.remote_binary_sha or None),
+                control_cache_dir=control_cache_dir,
+                vm_hourly_usd=(
+                    float(args.vm_hourly_usd)
+                    if args.vm_hourly_usd is not None
+                    else DEFAULT_SPOT_VM_HOURLY_USD
+                ),
+                active_vms=fleet_runner.ready_vm_count,
             )
             summary = engine.run(saves, out_dir=args.out_dir)
 

@@ -118,6 +118,16 @@
     "terminal"
   ],
   "paired_seeds": true,
+  "reuse_frozen_control": true,
+  "false_negative_audit_count": 1,
+  "screening": {
+    "enabled": true,
+    "stage1_saves": 8,
+    "stage2_saves": 0,
+    "promote_top_k": 2,
+    "false_negative_audit_count": 1,
+    "audit_seed": 20261207
+  },
   "metrics": [
     "official_win",
     "non_time_win",

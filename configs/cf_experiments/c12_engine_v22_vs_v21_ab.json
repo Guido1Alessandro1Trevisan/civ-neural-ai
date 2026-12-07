@@ -1,8 +1,71 @@
 {
   "name": "c12_engine_v22_vs_v21_ab",
-  "description": "Track 1 P0 C++ Engine Integrity Verification A/B (H01): verifies v22 fixes (SUB 2 Fix D foodDifferenceTimes100, per-subsystem TruncateCandidatesByPriority, SUB 12 RivalAcceptsTradeDeal INT_MAX fix, SUB 1 ORDER_CREATE/MAINTAIN v2 schema & bEmergencyInterrupt honesty, SUB 4 verb-18 feat[8], SUB 14 SafeStepToward !IsGreatPerson()) on frozen Arm D with CIV5_FC_TRACE_OVERRIDES=1 and strict_zero_cp_leak=true. Run once with default v22 binary and once with --binary /home/guido/civ5-work/bin/civ5-headless-fc-pure-v21-avx2 for exact paired-seed v22 vs v21 comparison.",
+  "description": "PRE-TRAINING GATE — Track 1 P0 C++ Engine Integrity Verification A/B (H01): pairs frozen Arm D on v21 vs v22 BEFORE any new training wave, running (1) identical paired save replays with CIV5_FC_TRACE_OVERRIDES=1 and 4-stage action funnel verification (legal -> shown -> selected -> executed, explicitly reproducing/eliminating bEmergencyInterrupt accepted=true silent discards, FixD specialist stripping, K>64 TruncateCandidatesByPriority drops, SUB 12 INT_MAX sentinel kills, SUB 4 verb-18 feat[8], and SUB 14 SafeStepToward !IsGreatPerson()), and (2) fresh paired Turn-0 King & Deity 360T maps with strict SHA256 binary/weights parity and strict_zero_cp_leak=true.",
+  "pre_training_gate": true,
   "champion": "runs/cf_discovery_prep/cf_trade_plus_sci_safe_c6.cvfc",
   "binary": "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v22-avx2",
+  "paired_binary_ab": {
+    "baseline_binary": "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v21-avx2",
+    "candidate_binary": "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v22-avx2",
+    "frozen_weights": "runs/cf_discovery_prep/cf_trade_plus_sci_safe_c6.cvfc",
+    "require_identical_weights_sha256": true,
+    "require_distinct_binary_sha256": true,
+    "validator_script": "scripts/fc_v21_vs_v22_funnel.py"
+  },
+  "funnel_verification": {
+    "stages": [
+      "legal",
+      "shown",
+      "selected",
+      "executed"
+    ],
+    "subsystems": [
+      "SUB_CITY_PRODUCTION",
+      "SUB_TRADE_ROUTE",
+      "SUB_CITY_CITIZENS",
+      "SUB_DIPLOMACY_PROACTIVE",
+      "SUB_CITY_COMBAT",
+      "SUB_GREAT_PEOPLE"
+    ],
+    "slices": [
+      "SPACE_APOLLO",
+      "SPACE_SS_PART",
+      "SPACE_COMBINED",
+      "SCIENTIST_STAFF",
+      "TR_RELOCATE",
+      "DIPLO_LUXURY_COOP",
+      "CITY_COMBAT_LETHAL"
+    ],
+    "require_zero_accepted_true_but_discarded_on_v22": true,
+    "require_zero_cp_leak_both_arms": true,
+    "trace_overrides_env": {
+      "CIV5_FC_TRACE_OVERRIDES": "1",
+      "CIV5_FC_STRICT_AUDIT": "1",
+      "CIV5_FC_FEAT_SCHEMA": "2",
+      "CIV5_FC_MACRO_EPS": "0.0"
+    }
+  },
+  "fresh_turn0_validation": {
+    "difficulties": [
+      "king",
+      "deity"
+    ],
+    "maps": [
+      "Pangaea.lua",
+      "Continents.lua",
+      "Archipelago.lua"
+    ],
+    "seed_start": 897401,
+    "n_seeds": 18,
+    "turns": 360,
+    "temperature": 0.0,
+    "report_cutoffs": [
+      "official_non_time_win",
+      "official_time_win",
+      "t360_cutoff"
+    ],
+    "multiple_testing_correction": "holm_bonferroni"
+  },
   "save_bank": "runs/phaseC11_informative_saves/save_bank/save_bank_manifest.json",
   "difficulties": [
     "prince",
@@ -109,6 +172,8 @@
   "metrics": [
     "official_win",
     "non_time_win",
+    "time_win",
+    "t360_cutoff",
     "emp_sci",
     "city_sci",
     "pop",
@@ -116,7 +181,9 @@
     "gold_received",
     "cities",
     "cp_leak",
-    "forced_probe_actions"
+    "forced_probe_actions",
+    "accepted_true_but_discarded",
+    "truncated_dropped"
   ],
   "integrity": {
     "binary_hash": "auto",

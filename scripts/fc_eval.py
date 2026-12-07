@@ -769,7 +769,13 @@ def parse_fct1_space_funnel(fct1_path: Path, seat: int = 0) -> Dict[str, Any]:
                         res["ss_parts_picked"] += 1
             elif sub_id == 14 and 0 <= ch < k_cands:
                 base = ch * dc
-                if c_feat[base + 12] > 0.75 and c_feat[base + 0] >= 3.5 and c_feat[base + 2] >= 2.5:
+                f0 = float(c_feat[base + 0])
+                f2 = float(c_feat[base + 2])
+                f12 = float(c_feat[base + 12])
+                # Only true GP_SPACESHIP (verb 59: feat[0]=4.0, feat[2]=3.0, feat[12]=1.0);
+                # excludes GP_HURRY on World Wonders (feat[0]=9.8, feat[2]=4.0) and
+                # GP_SPACESHIP_TO_CAPITAL move steps (verb 57: feat[0]=3.8, feat[2]=2.8).
+                if c_verb[ch] == 59 and f12 > 0.75 and 3.9 <= f0 <= 4.15 and 2.9 <= f2 <= 3.15:
                     res["ss_parts_added"] = min(6, res["ss_parts_added"] + 1)
         elif ft == 3:
             pos += 16

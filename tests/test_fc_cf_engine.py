@@ -24,6 +24,7 @@ import fc_cf_engine as cfe  # noqa: E402
 import fc_cpu_profile_v21 as cpu_prof  # noqa: E402
 
 EXAMPLE_MANIFEST = REPO_ROOT / "configs" / "cf_experiments" / "specialist_and_luxury_example.json"
+C12_TOURNAMENT_MANIFEST = REPO_ROOT / "configs" / "cf_experiments" / "c12_deity_macro_tournament.json"
 
 
 def _make_sample_saves(n: int = 6, save_t: int = 120) -> List[cfe.SavePoint]:
@@ -359,6 +360,506 @@ class TestAdaptiveBranchingAndIntegrity(unittest.TestCase):
             summ = json.loads((out_dir / "cf_summary.json").read_text(encoding="utf-8"))
             self.assertTrue(summ["integrity"]["integrity_passed"])
             self.assertGreater(summ["prefix_savings"]["prefix_speedup_x"], 1.0)
+
+
+class TestFrozenControlCacheAndScreening(unittest.TestCase):
+    def _make_four_arm_manifest_dict(
+        self,
+        *,
+        binary_path: str,
+        weights_path: str,
+        reuse_frozen_control: bool = True,
+        horizons: Sequence[object] = (30,),
+        turns: int = 360,
+        baseline_env: Dict[str, str] | None = None,
+        baseline_temp: float = 0.0,
+    ) -> Dict[str, object]:
+        base_env = {"CIV5_FC_STRICT_AUDIT": "1", "CIV5_FC_MACRO_EPS": "0.0"}
+        if baseline_env:
+            base_env.update(baseline_env)
+        return {
+            "name": "four_arm_control_dedup_test",
+            "champion": weights_path,
+            "binary": binary_path,
+            "difficulties": ["deity"],
+            "maps": ["Pangaea.lua"],
+            "seeds": {"start": 897101, "count": 4},
+            "turns": turns,
+            "interventions": [
+                {
+                    "name": "baseline",
+                    "is_baseline": True,
+                    "forced_probe": False,
+                    "temperature": baseline_temp,
+                    "weights": weights_path,
+                    "env": base_env,
+                },
+                {"name": "arm_a", "is_baseline": False, "forced_probe": False, "temperature": 0.0, "env": {"CIV5_FC_STRICT_AUDIT": "1", "CIV5_FC_ARM": "A"}},
+                {"name": "arm_b", "is_baseline": False, "forced_probe": False, "temperature": 0.0, "env": {"CIV5_FC_STRICT_AUDIT": "1", "CIV5_FC_ARM": "B"}},
+                {"name": "arm_c", "is_baseline": False, "forced_probe": False, "temperature": 0.0, "env": {"CIV5_FC_STRICT_AUDIT": "1", "CIV5_FC_ARM": "C"}},
+                {"name": "arm_d", "is_baseline": False, "forced_probe": False, "temperature": 0.0, "env": {"CIV5_FC_STRICT_AUDIT": "1", "CIV5_FC_ARM": "D"}},
+            ],
+            "branching": {
+                "initial": 1,
+                "maximum": 1,
+                "adaptive": False,
+                "early_rejection": False,
+                "expansion_factor": 2,
+                "temps": [0.0],
+            },
+            "horizons": list(horizons),
+            "paired_seeds": True,
+            "reuse_frozen_control": reuse_frozen_control,
+            "metrics": ["official_win", "emp_sci", "city_sci", "pop", "bankrupt_turns"],
+            "integrity": {
+                "binary_hash": "auto",
+                "save_fork_parity": True,
+                "fog_of_war_check": True,
+                "separate_forced_probe_from_cp_leak": True,
+                "strict_zero_cp_leak": True,
+            },
+        }
+
+    def test_frozen_control_dedup_4_interventions_and_persistent_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            fake_bin = td_p / "civ5-bin"
+            fake_bin.write_bytes(b"BINARY-V21-EXACT")
+            fake_w = td_p / "armD.cvfc"
+            fake_w.write_bytes(b"WEIGHTS-ARMD-V1")
+            fake_save = td_p / "deity_s897101_t120.Civ5Save"
+            fake_save.write_bytes(b"SAVE-PAYLOAD-120")
+            cache_dir = td_p / "control_cache"
+
+            sv = cfe.SavePoint(
+                save_id="deity_s897101_t120",
+                save_path=str(fake_save),
+                seed=897101,
+                difficulty="deity",
+                handicap="HANDICAP_DEITY",
+                map_name="Pangaea.lua",
+                save_t=120,
+                horizon_tag="midgame",
+            )
+            raw = self._make_four_arm_manifest_dict(
+                binary_path=str(fake_bin),
+                weights_path=str(fake_w),
+                reuse_frozen_control=True,
+            )
+            manifest = cfe.validate_manifest_dict(raw)
+
+            mock_runner = cfe.make_dry_run_mock_runner(consequential_save_ids={sv.save_id})
+            calls_run1: List[cfe.BranchTask] = []
+
+            def counting_runner1(tasks: Sequence[cfe.BranchTask]) -> List[cfe.BranchResult]:
+                calls_run1.extend(tasks)
+                return mock_runner(tasks)
+
+            # Run 1 (cold cache): 4 interventions + 1 shared control -> 5 continuations instead of 8 (1.60x)
+            eng1 = cfe.CounterfactualEngine(
+                manifest,
+                runner=counting_runner1,
+                control_cache_dir=cache_dir,
+                vm_hourly_usd=0.50,
+                active_vms=3,
+            )
+            s1 = eng1.run([sv])
+            self.assertEqual(len(calls_run1), 5)
+            self.assertEqual(sum(1 for t in calls_run1 if t.intervention.is_baseline), 1)
+            self.assertEqual(sum(1 for t in calls_run1 if not t.intervention.is_baseline), 4)
+            self.assertEqual(s1["control_runs_executed"], 1)
+            self.assertEqual(s1["control_runs_reused"], 3)
+            self.assertAlmostEqual(s1["effective_continuation_speedup"], 1.6, places=4)
+            self.assertEqual(s1["control_cache"]["total_continuations_executed"], 5)
+            self.assertEqual(s1["control_cache"]["naive_paired_continuations"], 8)
+            self.assertEqual(s1["control_cache"]["control_cache_hits_memory"], 3)
+            self.assertEqual(s1["control_cache"]["control_cache_hits_disk"], 0)
+            self.assertGreaterEqual(s1["wall_seconds"], 0.0)
+            self.assertGreaterEqual(s1["estimated_usd"], 0.0)
+            self.assertTrue(s1["integrity"]["integrity_passed"])
+            # Cache file was persisted on disk
+            self.assertEqual(len(list(cache_dir.glob("*.json"))), 1)
+
+            # Markdown report contains required telemetry fields
+            md1 = cfe.format_summary_markdown(s1)
+            self.assertIn("control_runs_executed = 1", md1)
+            self.assertIn("control_runs_reused = 3", md1)
+            self.assertIn("effective_continuation_speedup = 1.60x", md1)
+            self.assertIn("wall_seconds", md1)
+            self.assertIn("estimated_usd", md1)
+
+            # Run 2 (warm persistent cache): 0 controls + 4 treatments = 4 continuations (2.00x)
+            calls_run2: List[cfe.BranchTask] = []
+
+            def counting_runner2(tasks: Sequence[cfe.BranchTask]) -> List[cfe.BranchResult]:
+                calls_run2.extend(tasks)
+                return mock_runner(tasks)
+
+            eng2 = cfe.CounterfactualEngine(
+                manifest,
+                runner=counting_runner2,
+                control_cache_dir=cache_dir,
+            )
+            s2 = eng2.run([sv])
+            self.assertEqual(len(calls_run2), 4)
+            self.assertEqual(sum(1 for t in calls_run2 if t.intervention.is_baseline), 0)
+            self.assertEqual(s2["control_runs_executed"], 0)
+            self.assertEqual(s2["control_runs_reused"], 4)
+            self.assertEqual(s2["control_cache"]["control_cache_hits_disk"], 1)
+            self.assertEqual(s2["control_cache"]["control_cache_hits_memory"], 3)
+            self.assertAlmostEqual(s2["effective_continuation_speedup"], 2.0, places=4)
+            self.assertTrue(s2["integrity"]["integrity_passed"])
+            # Paired deltas must be bit-for-bit identical between cold and cached runs!
+            self.assertEqual(s1["arm_summaries"], s2["arm_summaries"])
+
+            # Control reuse explicitly disabled -> 4 controls + 4 treatments = 8 continuations (1.00x)
+            raw_no_reuse = self._make_four_arm_manifest_dict(
+                binary_path=str(fake_bin),
+                weights_path=str(fake_w),
+                reuse_frozen_control=False,
+            )
+            m_no = cfe.validate_manifest_dict(raw_no_reuse)
+            calls_no: List[cfe.BranchTask] = []
+
+            def counting_runner_no(tasks: Sequence[cfe.BranchTask]) -> List[cfe.BranchResult]:
+                calls_no.extend(tasks)
+                return mock_runner(tasks)
+
+            s_no = cfe.CounterfactualEngine(m_no, runner=counting_runner_no, control_cache_dir=cache_dir).run([sv])
+            self.assertEqual(len(calls_no), 8)
+            self.assertEqual(s_no["control_runs_executed"], 4)
+            self.assertEqual(s_no["control_runs_reused"], 0)
+            self.assertAlmostEqual(s_no["effective_continuation_speedup"], 1.0, places=4)
+
+    def test_control_cache_key_invalidates_on_every_component(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            fake_bin = td_p / "civ5-bin"
+            fake_bin.write_bytes(b"BIN-CONTENT-0001")
+            fake_w = td_p / "weights.cvfc"
+            fake_w.write_bytes(b"WGT-CONTENT-0001")
+            fake_save = td_p / "save.Civ5Save"
+            fake_save.write_bytes(b"SAV-CONTENT-0001")
+            cache_dir = td_p / "cache"
+
+            def _make_sv(seed: int = 897101, save_t: int = 120) -> cfe.SavePoint:
+                return cfe.SavePoint(
+                    save_id=f"deity_s{seed}_t{save_t}",
+                    save_path=str(fake_save),
+                    seed=seed,
+                    difficulty="deity",
+                    handicap="HANDICAP_DEITY",
+                    map_name="Pangaea.lua",
+                    save_t=save_t,
+                    horizon_tag="midgame",
+                )
+
+            def _run_once(
+                *,
+                seed: int = 897101,
+                horizons: Sequence[object] = (30,),
+                turns: int = 360,
+                baseline_env: Dict[str, str] | None = None,
+                baseline_temp: float = 0.0,
+            ) -> Dict[str, object]:
+                raw = self._make_four_arm_manifest_dict(
+                    binary_path=str(fake_bin),
+                    weights_path=str(fake_w),
+                    reuse_frozen_control=True,
+                    horizons=horizons,
+                    turns=turns,
+                    baseline_env=baseline_env,
+                    baseline_temp=baseline_temp,
+                )
+                # Keep 1 candidate arm so control_runs_executed is cleanly 0 (hit) or 1 (miss)
+                raw["interventions"] = raw["interventions"][:2]
+                m = cfe.validate_manifest_dict(raw)
+                eng = cfe.CounterfactualEngine(
+                    m,
+                    runner=cfe.make_dry_run_mock_runner(),
+                    control_cache_dir=cache_dir,
+                )
+                return eng.run([_make_sv(seed=seed)])
+
+            # Initial cold run populates cache
+            s0 = _run_once()
+            self.assertEqual(s0["control_runs_executed"], 1)
+            self.assertEqual(s0["control_runs_reused"], 0)
+
+            # Identical re-run MUST hit cache
+            s_hit = _run_once()
+            self.assertEqual(s_hit["control_runs_executed"], 0)
+            self.assertEqual(s_hit["control_runs_reused"], 1)
+
+            # 1. Binary SHA256 change (same filename, same length) -> MUST invalidate!
+            fake_bin.write_bytes(b"BIN-CONTENT-0002")
+            s_bin = _run_once()
+            self.assertEqual(s_bin["control_runs_executed"], 1, "Binary SHA256 change failed to invalidate cache")
+            fake_bin.write_bytes(b"BIN-CONTENT-0001")
+
+            # 2. Weights SHA256 change (same filename, same length) -> MUST invalidate!
+            fake_w.write_bytes(b"WGT-CONTENT-0002")
+            s_wgt = _run_once()
+            self.assertEqual(s_wgt["control_runs_executed"], 1, "Weights SHA256 change failed to invalidate cache")
+            fake_w.write_bytes(b"WGT-CONTENT-0001")
+
+            # 3. RNG seed change -> MUST invalidate!
+            s_seed = _run_once(seed=897102)
+            self.assertEqual(s_seed["control_runs_executed"], 1, "Seed change failed to invalidate cache")
+
+            # 4. Save content change (same filename, same length) -> MUST invalidate!
+            fake_save.write_bytes(b"SAV-CONTENT-0002")
+            s_sav = _run_once()
+            self.assertEqual(s_sav["control_runs_executed"], 1, "Save SHA256 change failed to invalidate cache")
+            fake_save.write_bytes(b"SAV-CONTENT-0001")
+
+            # 5. Horizon change -> MUST invalidate!
+            s_hor = _run_once(horizons=(60,))
+            self.assertEqual(s_hor["control_runs_executed"], 1, "Horizon change failed to invalidate cache")
+
+            # 5b. Terminal turns change -> MUST invalidate!
+            s_term1 = _run_once(horizons=("terminal",), turns=300)
+            self.assertEqual(s_term1["control_runs_executed"], 1)
+            s_term2 = _run_once(horizons=("terminal",), turns=360)
+            self.assertEqual(s_term2["control_runs_executed"], 1, "Terminal turns change failed to invalidate cache")
+
+            # 6. Baseline env change -> MUST invalidate!
+            s_env = _run_once(baseline_env={"CIV5_FC_MACRO_EPS": "0.05"})
+            self.assertEqual(s_env["control_runs_executed"], 1, "Baseline env change failed to invalidate cache")
+
+            # 6b. Baseline temperature change -> MUST invalidate!
+            s_temp = _run_once(baseline_temp=0.20)
+            self.assertEqual(s_temp["control_runs_executed"], 1, "Baseline temperature change failed to invalidate cache")
+
+    def test_two_stage_screening_and_false_negative_audit(self) -> None:
+        saves = _make_sample_saves(n=16, save_t=120)
+        stage1_ids = {s.save_id for s in saves[:8]}
+        stage2_ids = {s.save_id for s in saves[8:]}
+
+        def _build_manifest(audit_seed: int = 20261207) -> cfe.ExperimentManifest:
+            raw = {
+                "name": "two_stage_fn_audit_test",
+                "champion": "weights/armD.cvfc",
+                "binary": "/fake/civ5-v21",
+                "difficulties": ["king", "deity"],
+                "maps": ["Pangaea.lua", "Continents.lua", "Archipelago.lua"],
+                "seeds": {"start": 897001, "count": 16},
+                "turns": 360,
+                "interventions": [
+                    {"name": "baseline", "is_baseline": True, "forced_probe": False, "temperature": 0.0, "env": {"CIV5_FC_STRICT_AUDIT": "1"}},
+                    {"name": "arm_strong", "is_baseline": False, "forced_probe": False, "temperature": 0.0, "env": {"CIV5_FC_STRICT_AUDIT": "1"}},
+                    {"name": "arm_mid", "is_baseline": False, "forced_probe": False, "temperature": 0.0, "env": {"CIV5_FC_STRICT_AUDIT": "1"}},
+                    {"name": "arm_sleeper", "is_baseline": False, "forced_probe": False, "temperature": 0.0, "env": {"CIV5_FC_STRICT_AUDIT": "1"}},
+                    {"name": "arm_weak", "is_baseline": False, "forced_probe": False, "temperature": 0.0, "env": {"CIV5_FC_STRICT_AUDIT": "1"}},
+                ],
+                "branching": {
+                    "initial": 1,
+                    "maximum": 1,
+                    "adaptive": False,
+                    "early_rejection": False,
+                    "expansion_factor": 2,
+                    "temps": [0.0],
+                },
+                "horizons": [30, "terminal"],
+                "paired_seeds": True,
+                "reuse_frozen_control": True,
+                "false_negative_audit_count": 1,
+                "screening": {
+                    "enabled": True,
+                    "stage1_saves": 8,
+                    "stage2_saves": 8,
+                    "promote_top_k": 2,
+                    "false_negative_audit_count": 1,
+                    "audit_seed": audit_seed,
+                    "significance_alpha": 0.05,
+                    "rank_metric": "official_win",
+                },
+                "metrics": ["official_win", "non_time_win", "emp_sci", "city_sci", "pop", "bankrupt_turns"],
+                "integrity": {
+                    "binary_hash": "auto",
+                    "save_fork_parity": True,
+                    "fog_of_war_check": True,
+                    "separate_forced_probe_from_cp_leak": True,
+                    "strict_zero_cp_leak": True,
+                },
+            }
+            return cfe.validate_manifest_dict(raw)
+
+        def _make_custom_runner(*, sleeper_wins_stage2: bool):
+            def _run(tasks: Sequence[cfe.BranchTask]) -> List[cfe.BranchResult]:
+                out: List[cfe.BranchResult] = []
+                for t in tasks:
+                    in_s1 = t.save.save_id in stage1_ids
+                    iv = t.intervention.name
+                    if iv == "baseline":
+                        win = False
+                        sci = 200.0
+                    elif iv == "arm_strong":
+                        win = True
+                        sci = 260.0
+                    elif iv == "arm_mid":
+                        # Wins half in S1 and half in S2 (+0.50 win delta)
+                        win = (t.save.seed % 2 == 0)
+                        sci = 230.0
+                    elif iv == "arm_sleeper":
+                        # Rejected in S1 (0% win), then in S2 either flips to 100% win (false negative!) or stays 0%
+                        win = (not in_s1) and sleeper_wins_stage2
+                        sci = 280.0 if win else 185.0
+                    else:  # arm_weak
+                        win = False
+                        sci = 180.0
+                    out.append(
+                        cfe.BranchResult(
+                            save_id=t.save.save_id,
+                            seed=t.save.seed,
+                            map_name=t.save.map_name,
+                            difficulty=t.save.difficulty,
+                            save_t=t.save.save_t,
+                            intervention=iv,
+                            is_baseline=t.intervention.is_baseline,
+                            forced_probe_arm=t.intervention.forced_probe,
+                            branch_idx=t.branch_idx,
+                            rung=t.rung,
+                            fc_seed=t.fc_seed,
+                            game_seed=t.game_seed,
+                            end_turn=t.target_turn,
+                            official_win=win,
+                            non_time_win=win,
+                            victory_type=("SPACE" if win else "NONE"),
+                            alive=True,
+                            cp_leak=0,
+                            forced_probe_actions=0,
+                            fow_violations=0,
+                            orders_neural=400,
+                            strict_audit_enabled=True,
+                            metrics={"emp_sci": sci, "city_sci": sci / 4.0, "pop": 15.0, "bankrupt_turns": 0.0},
+                        )
+                    )
+                return out
+
+            return _run
+
+        # Find an audit_seed that deterministically selects `arm_sleeper` from the 2 rejected arms [arm_sleeper, arm_weak]
+        manifest = _build_manifest(audit_seed=20261207)
+        s_probe = cfe.CounterfactualEngine(
+            manifest,
+            runner=_make_custom_runner(sleeper_wins_stage2=False),
+            binary_sha256="c" * 64,
+        ).run(saves)
+        # Ensure deterministic selection picks `arm_sleeper` (try next seed if needed)
+        selected_audit = s_probe["screening"]["audit_rejected_arms"][0]
+        if selected_audit != "arm_sleeper":
+            for cand_seed in range(1, 50):
+                m_try = _build_manifest(audit_seed=cand_seed)
+                s_try = cfe.CounterfactualEngine(
+                    m_try,
+                    runner=_make_custom_runner(sleeper_wins_stage2=False),
+                    binary_sha256="c" * 64,
+                ).run(saves)
+                if s_try["screening"]["audit_rejected_arms"] == ["arm_sleeper"]:
+                    manifest = m_try
+                    s_probe = s_try
+                    break
+
+        # Case 1: Rejected arm stays weak in Stage 2 -> 0% false negative rate
+        scr1 = s_probe["screening"]
+        self.assertTrue(scr1["active"])
+        self.assertEqual(scr1["stage1_saves"], 8)
+        self.assertEqual(scr1["stage2_saves"], 8)
+        self.assertTrue(set(scr1["stage1_save_ids"]).isdisjoint(set(scr1["stage2_save_ids"])))
+        self.assertEqual(scr1["promoted_arms"], ["arm_strong", "arm_mid"])
+        self.assertEqual(scr1["audit_rejected_arms"], ["arm_sleeper"])
+        self.assertEqual(scr1["stage2_arms"], ["arm_strong", "arm_mid", "arm_sleeper"])
+        self.assertEqual(scr1["screen_false_negative_count"], 0)
+        self.assertAlmostEqual(scr1["screen_false_negative_rate"], 0.0, places=4)
+        self.assertTrue(s_probe["arm_summaries"]["arm_sleeper"]["audit_rejected"])
+        self.assertEqual(s_probe["arm_summaries"]["arm_sleeper"]["stage_reached"], 2)
+        self.assertFalse(s_probe["arm_summaries"]["arm_strong"]["audit_rejected"])
+        self.assertEqual(s_probe["arm_summaries"]["arm_weak"]["stage_reached"], 1)
+        self.assertTrue(s_probe["integrity"]["integrity_passed"])
+
+        # Case 2: Sleeper arm wins in Stage 2 -> beats `arm_mid` AND clears significance -> 100% false negative rate!
+        s_fn = cfe.CounterfactualEngine(
+            manifest,
+            runner=_make_custom_runner(sleeper_wins_stage2=True),
+            binary_sha256="c" * 64,
+        ).run(saves)
+        scr2 = s_fn["screening"]
+        self.assertEqual(scr2["audit_rejected_arms"], ["arm_sleeper"])
+        self.assertEqual(scr2["screen_false_negative_count"], 1)
+        self.assertAlmostEqual(scr2["screen_false_negative_rate"], 1.0, places=4)
+        ev = scr2["audit_evaluations"][0]
+        self.assertEqual(ev["intervention"], "arm_sleeper")
+        self.assertTrue(ev["audit_rejected"])
+        self.assertTrue(ev["beat_promoted_arm"])
+        self.assertTrue(ev["cleared_significance"])
+        self.assertTrue(ev["is_false_negative"])
+        # Verify Stage-2 paired rows for arm_sleeper are tagged audit_rejected=True and Stage-1 rows are False
+        sleeper_s2_rows = [
+            r for r in s_fn["paired_per_map"]
+            if r["intervention"] == "arm_sleeper" and r["save_id"] in stage2_ids
+        ]
+        sleeper_s1_rows = [
+            r for r in s_fn["paired_per_map"]
+            if r["intervention"] == "arm_sleeper" and r["save_id"] in stage1_ids
+        ]
+        self.assertEqual(len(sleeper_s2_rows), 8)
+        self.assertEqual(len(sleeper_s1_rows), 8)
+        self.assertTrue(all(r["audit_rejected"] for r in sleeper_s2_rows))
+        self.assertTrue(all(not r["audit_rejected"] for r in sleeper_s1_rows))
+        # Report clearly displays false-negative audit section
+        md_fn = cfe.format_summary_markdown(s_fn)
+        self.assertIn("Two-Stage Screening & False-Negative Audit", md_fn)
+        self.assertIn("screen_false_negative_rate = 100.0%", md_fn)
+        self.assertIn("audit_rejected", md_fn)
+
+    def test_c12_deity_macro_tournament_cli_dry_run_and_cache_reuse(self) -> None:
+        self.assertTrue(C12_TOURNAMENT_MANIFEST.is_file())
+        m = cfe.load_manifest(C12_TOURNAMENT_MANIFEST)
+        self.assertTrue(m.reuse_frozen_control)
+        self.assertTrue(m.screening.enabled)
+        self.assertEqual(m.screening.false_negative_audit_count, 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            cache_dir = td_p / "ctrl_cache"
+            out1 = td_p / "run1"
+            out2 = td_p / "run2"
+
+            rc1 = cfe.main(
+                [
+                    "--manifest", str(C12_TOURNAMENT_MANIFEST),
+                    "--out-dir", str(out1),
+                    "--control-cache-dir", str(cache_dir),
+                    "--dry-run",
+                    "--strict-integrity",
+                ]
+            )
+            self.assertEqual(rc1, 0)
+            s1 = json.loads((out1 / "cf_summary.json").read_text(encoding="utf-8"))
+            self.assertTrue(s1["integrity"]["integrity_passed"])
+            self.assertTrue(s1["reuse_frozen_control"])
+            self.assertGreater(s1["control_runs_reused"], 0)
+            self.assertGreater(s1["effective_continuation_speedup"], 1.3)
+            self.assertTrue(s1["screening"]["active"])
+            self.assertEqual(len(s1["screening"]["audit_rejected_arms"]), 1)
+
+            # Second CLI run sharing `--control-cache-dir` executes ZERO baseline controls!
+            rc2 = cfe.main(
+                [
+                    "--manifest", str(C12_TOURNAMENT_MANIFEST),
+                    "--out-dir", str(out2),
+                    "--control-cache-dir", str(cache_dir),
+                    "--dry-run",
+                    "--strict-integrity",
+                ]
+            )
+            self.assertEqual(rc2, 0)
+            s2 = json.loads((out2 / "cf_summary.json").read_text(encoding="utf-8"))
+            self.assertTrue(s2["integrity"]["integrity_passed"])
+            self.assertEqual(s2["control_runs_executed"], 0)
+            self.assertGreater(s2["control_cache"]["control_cache_hits_disk"], 0)
+            self.assertAlmostEqual(s2["effective_continuation_speedup"], 2.0, places=3)
 
 
 class TestCPUProfilerV21(unittest.TestCase):

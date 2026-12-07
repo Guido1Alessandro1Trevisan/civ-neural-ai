@@ -1450,8 +1450,15 @@ def cpp_fct1_to_rl_trajectory(
             elif sub_clamped == 9 and cv == 36 and float(dec.act_feat[2]) > 0.5:
                 # Settler actually founding a city!
                 dloc_all[idx] = 0.10
-            elif sub_clamped == 14 and float(cf[12]) > 0.75 and float(cf[0]) >= 3.5 and float(cf[2]) >= 2.5:
-                # GP_SPACESHIP permanently consumes an SS part into the spaceship (ZERO churn possible!)
+            elif (
+                sub_clamped == 14
+                and cv == 59
+                and float(cf[12]) > 0.75
+                and 3.9 <= float(cf[0]) <= 4.15
+                and 2.9 <= float(cf[2]) <= 3.15
+            ):
+                # True GP_SPACESHIP only (verb 59: feat[0]=4.0, feat[2]=3.0, feat[12]=1.0);
+                # excludes GP_HURRY on World Wonders (9.8/4.0) and GP_SPACESHIP_TO_CAPITAL (verb 57).
                 ss_parts_added_s = min(6, ss_parts_added_s + 1)
 
             # Astra P0-3 Fix: Exact discounted telescoping PBRS `gamma_shape^dt * Phi(s') - Phi(s)`
