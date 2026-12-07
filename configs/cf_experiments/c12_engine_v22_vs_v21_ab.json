@@ -1,0 +1,128 @@
+{
+  "name": "c12_engine_v22_vs_v21_ab",
+  "description": "Track 1 P0 C++ Engine Integrity Verification A/B (H01): verifies v22 fixes (SUB 2 Fix D foodDifferenceTimes100, per-subsystem TruncateCandidatesByPriority, SUB 12 RivalAcceptsTradeDeal INT_MAX fix, SUB 1 ORDER_CREATE/MAINTAIN v2 schema & bEmergencyInterrupt honesty, SUB 4 verb-18 feat[8], SUB 14 SafeStepToward !IsGreatPerson()) on frozen Arm D with CIV5_FC_TRACE_OVERRIDES=1 and strict_zero_cp_leak=true. Run once with default v22 binary and once with --binary /home/guido/civ5-work/bin/civ5-headless-fc-pure-v21-avx2 for exact paired-seed v22 vs v21 comparison.",
+  "champion": "runs/cf_discovery_prep/cf_trade_plus_sci_safe_c6.cvfc",
+  "binary": "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v22-avx2",
+  "save_bank": "runs/phaseC11_informative_saves/save_bank/save_bank_manifest.json",
+  "difficulties": [
+    "prince",
+    "king",
+    "deity"
+  ],
+  "maps": [
+    "Pangaea.lua",
+    "Continents.lua",
+    "Archipelago.lua"
+  ],
+  "seeds": {
+    "start": 897301,
+    "count": 12
+  },
+  "turns": 360,
+  "interventions": [
+    {
+      "name": "baseline",
+      "description": "Frozen Arm D greedy (temp=0.0) with CIV5_FC_TRACE_OVERRIDES=1 and strict FoW audit (primary v22 vs --binary v21 A/B control)",
+      "is_baseline": true,
+      "forced_probe": false,
+      "temperature": 0.0,
+      "opp_weights": null,
+      "subsystem_mask": null,
+      "weights": null,
+      "env": {
+        "CIV5_FC_STRICT_AUDIT": "1",
+        "CIV5_FC_FEAT_SCHEMA": "2",
+        "CIV5_FC_TRACE_OVERRIDES": "1",
+        "CIV5_FC_MACRO_EPS": "0.0"
+      }
+    },
+    {
+      "name": "v22_trace_stochastic_stress",
+      "description": "Unforced low-temperature Arm D (temp=0.16) with CIV5_FC_TRACE_OVERRIDES=1 to surface TruncateCandidatesByPriority, verb-18, ORDER_CREATE/MAINTAIN, and SafeStepToward GP edge cases",
+      "is_baseline": false,
+      "forced_probe": false,
+      "temperature": 0.16,
+      "opp_weights": null,
+      "subsystem_mask": null,
+      "weights": null,
+      "env": {
+        "CIV5_FC_STRICT_AUDIT": "1",
+        "CIV5_FC_FEAT_SCHEMA": "2",
+        "CIV5_FC_TRACE_OVERRIDES": "1",
+        "CIV5_FC_MACRO_EPS": "0.0"
+      }
+    },
+    {
+      "name": "v22_verify_fixD_specialist",
+      "description": "Forced specialist staffing probe (forced_probe=true, tracked separately from cp_leak) verifying v22 Fix D foodDifferenceTimes100 no longer strips specialists on food-surplus cities",
+      "is_baseline": false,
+      "forced_probe": true,
+      "temperature": 0.0,
+      "opp_weights": null,
+      "subsystem_mask": null,
+      "weights": null,
+      "env": {
+        "CIV5_FC_STRICT_AUDIT": "1",
+        "CIV5_FC_FEAT_SCHEMA": "2",
+        "CIV5_FC_TRACE_OVERRIDES": "1",
+        "CIV5_FC_PROBE1_FORCE_MODE": "staff_sci"
+      }
+    },
+    {
+      "name": "v22_verify_diplo_luxury_fix",
+      "description": "Forced spare-luxury sale probe (forced_probe=true, tracked separately from cp_leak) verifying v22 RivalAcceptsTradeDeal INT_MAX sentinel fix unblocks legal luxury sales",
+      "is_baseline": false,
+      "forced_probe": true,
+      "temperature": 0.0,
+      "opp_weights": null,
+      "subsystem_mask": null,
+      "weights": null,
+      "env": {
+        "CIV5_FC_STRICT_AUDIT": "1",
+        "CIV5_FC_FEAT_SCHEMA": "2",
+        "CIV5_FC_TRACE_OVERRIDES": "1",
+        "CIV5_FC_PROBE2_FORCE_MODE": "force_sell"
+      }
+    }
+  ],
+  "branching": {
+    "initial": 2,
+    "maximum": 4,
+    "adaptive": true,
+    "early_rejection": true,
+    "expansion_factor": 2,
+    "consequential_delta_threshold": 0.08,
+    "early_reject_delta_threshold": 0.02,
+    "early_reject_min_branches": 2,
+    "temps": [
+      0.0,
+      0.16
+    ]
+  },
+  "horizons": [
+    10,
+    30,
+    60,
+    "terminal"
+  ],
+  "paired_seeds": true,
+  "metrics": [
+    "official_win",
+    "non_time_win",
+    "emp_sci",
+    "city_sci",
+    "pop",
+    "bankrupt_turns",
+    "gold_received",
+    "cities",
+    "cp_leak",
+    "forced_probe_actions"
+  ],
+  "integrity": {
+    "binary_hash": "auto",
+    "save_fork_parity": true,
+    "fog_of_war_check": true,
+    "separate_forced_probe_from_cp_leak": true,
+    "strict_zero_cp_leak": true
+  }
+}
