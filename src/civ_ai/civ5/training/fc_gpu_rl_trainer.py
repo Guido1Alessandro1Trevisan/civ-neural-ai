@@ -28,6 +28,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+import numpy as np
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
@@ -612,15 +613,222 @@ def freeze_unused_bc_aux_heads(model: PureCivFormer) -> None:
         th.mask_token_emb.requires_grad_(False)
 
 
+WORLD_BACKBONE_ATTRS: Tuple[str, ...] = (
+    "world_in_fc1",
+    "world_in_fc2",
+    "world_type_emb",
+    "world_in_norm",
+    "mem_to_tok",
+    "plan_fc1",
+    "plan_fc2",
+    "plan_basis",
+    "world_blocks",
+    "world_final_norm",
+    "world_pma",
+    "mem_gru",
+)
+
+
+def freeze_world_backbone(model: PureCivFormer) -> int:
+    """Freeze shared world-encoder backbone (strictly requires_grad=False so AdamW
+    applies exact 0.0 momentum & 0.0 weight decay), training only action-scoring + critic heads.
+    """
+    n_frozen = 0
+    for attr in WORLD_BACKBONE_ATTRS:
+        obj = getattr(model, attr, None)
+        if isinstance(obj, nn.Parameter):
+            obj.requires_grad_(False)
+            n_frozen += obj.numel()
+        elif isinstance(obj, nn.Module):
+            for p in obj.parameters():
+                p.requires_grad_(False)
+                n_frozen += p.numel()
+    return n_frozen
+
+
+def _unpack_rel_2bit_gpu(rel_packed: torch.Tensor) -> torch.Tensor:
+    """Unpack `[B, 1024]` uint8 2-bit relation codes -> `[B, 64, 64]` uint8 on device."""
+    B = int(rel_packed.shape[0])
+    p = rel_packed.to(dtype=torch.uint8)
+    b0 = p & 0x03
+    b1 = (p >> 2) & 0x03
+    b2 = (p >> 4) & 0x03
+    b3 = (p >> 6) & 0x03
+    return torch.stack((b0, b1, b2, b3), dim=-1).reshape(B, 64, 64)
+
+
+class RealBNWPreservationBank:
+    """GPU-resident real-BNW `.fct1` decision bank with precomputed frozen reference logits
+    across all 15 subsystems for zero-forgetting KL preservation during GPU RL.
+    """
+
+    def __init__(
+        self,
+        bank_path: Union[str, os.PathLike[str]],
+        ref_model: PureCivFormer,
+        device: torch.device,
+        use_bf16: bool = True,
+    ) -> None:
+        p = Path(bank_path)
+        if str(p).endswith(".pt"):
+            raw = torch.load(p, map_location="cpu", weights_only=False)
+            data = {k: (v.numpy() if isinstance(v, torch.Tensor) else np.asarray(v)) for k, v in raw.items()}
+        else:
+            with np.load(p) as z:
+                data = {k: z[k] for k in z.files}
+
+        self.device = device
+        self.N = int(data["sub_id"].shape[0])
+        self.K = int(data["cand_mask"].shape[1])
+        feat_dt = torch.bfloat16 if (use_bf16 and device.type == "cuda") else torch.float32
+
+        self.world_feat = torch.from_numpy(data["world_feat"].astype(np.float32, copy=False)).to(device=device, dtype=feat_dt)
+        self.world_type = torch.from_numpy(data["world_type"].astype(np.uint8, copy=False)).to(device=device)
+        self.world_mask = torch.from_numpy(data["world_mask"].astype(np.bool_, copy=False)).to(device=device)
+        self.world_hex_qr = torch.from_numpy(data["world_hex_qr"].astype(np.int16, copy=False)).to(device=device)
+        if "world_rel_packed" in data:
+            self.world_rel_packed: Optional[torch.Tensor] = torch.from_numpy(
+                data["world_rel_packed"].astype(np.uint8, copy=False)
+            ).to(device=device)
+            self.world_rel_full: Optional[torch.Tensor] = None
+        else:
+            self.world_rel_packed = None
+            self.world_rel_full = torch.from_numpy(data["world_rel"].astype(np.uint8, copy=False)).to(device=device)
+        self.mem_prev = torch.from_numpy(data["mem_prev"].astype(np.float32, copy=False)).to(device=device, dtype=feat_dt)
+        self.act_feat = torch.from_numpy(data["act_feat"].astype(np.float32, copy=False)).to(device=device, dtype=feat_dt)
+        self.act_qr = torch.from_numpy(data["act_qr"].astype(np.int16, copy=False)).to(device=device)
+        self.sub_id = torch.from_numpy(data["sub_id"].astype(np.uint8, copy=False)).to(device=device)
+        self.cand_feat = torch.from_numpy(data["cand_feat"].astype(np.float32, copy=False)).to(device=device, dtype=feat_dt)
+        self.cand_verb = torch.from_numpy(data["cand_verb"].astype(np.uint8, copy=False)).to(device=device)
+        self.cand_ptr = torch.from_numpy(data["cand_ptr"].astype(np.int8, copy=False)).to(device=device)
+        self.cand_rel_qr = torch.from_numpy(data["cand_rel_qr"].astype(np.int16, copy=False)).to(device=device)
+        self.cand_mask = torch.from_numpy(data["cand_mask"].astype(np.bool_, copy=False)).to(device=device)
+
+        mw_arr = data["map_w"].astype(np.int64) if "map_w" in data else np.full((self.N,), 66, dtype=np.int64)
+        uniq_mw = np.unique(mw_arr)
+        self.map_w = int(uniq_mw[0]) if len(uniq_mw) == 1 else int(np.bincount(np.maximum(mw_arr, 0)).argmax())
+
+        # Precompute exact FP32 reference logits ONCE at startup (zero per-step teacher overhead!)
+        self.ref_logits = torch.empty((self.N, self.K), dtype=torch.float32, device=device)
+        was_train = ref_model.training
+        ref_model.eval()
+        with torch.no_grad():
+            bs = 512
+            for s in range(0, self.N, bs):
+                e = min(self.N, s + bs)
+                wrel = (
+                    _unpack_rel_2bit_gpu(self.world_rel_packed[s:e])
+                    if self.world_rel_packed is not None
+                    else self.world_rel_full[s:e]
+                )
+                H_w, _, _ = ref_model.encode_world(
+                    self.world_feat[s:e].float(),
+                    self.world_type[s:e],
+                    self.world_mask[s:e],
+                    self.world_hex_qr[s:e],
+                    world_rel=wrel,
+                    mem_prev=self.mem_prev[s:e].float(),
+                    map_w=self.map_w,
+                    use_sdpa=True,
+                )
+                lg = ref_model.score_actions(
+                    H_w,
+                    self.world_mask[s:e],
+                    self.world_hex_qr[s:e],
+                    self.act_feat[s:e].float(),
+                    self.act_qr[s:e],
+                    self.sub_id[s:e],
+                    self.cand_feat[s:e].float(),
+                    self.cand_verb[s:e],
+                    self.cand_ptr[s:e],
+                    self.cand_rel_qr[s:e],
+                    self.cand_mask[s:e],
+                    map_w=self.map_w,
+                    use_sdpa=True,
+                )
+                self.ref_logits[s:e] = lg.float()
+        if was_train:
+            ref_model.train()
+
+    def sample_kl_loss(
+        self,
+        student_model: PureCivFormer,
+        batch_size: int,
+        *,
+        use_bf16: bool = True,
+        freeze_backbone: bool = False,
+        temperature: float = 1.0,
+    ) -> torch.Tensor:
+        b = min(int(batch_size), self.N)
+        idx = torch.randint(0, self.N, (b,), device=self.device)
+        wrel = (
+            _unpack_rel_2bit_gpu(self.world_rel_packed[idx])
+            if self.world_rel_packed is not None
+            else self.world_rel_full[idx]
+        )
+        wf = self.world_feat[idx] if use_bf16 else self.world_feat[idx].float()
+        mp = self.mem_prev[idx] if use_bf16 else self.mem_prev[idx].float()
+        af = self.act_feat[idx] if use_bf16 else self.act_feat[idx].float()
+        cf = self.cand_feat[idx] if use_bf16 else self.cand_feat[idx].float()
+        with _autocast_ctx(self.device, use_bf16):
+            if freeze_backbone:
+                with torch.no_grad():
+                    H_w, _, _ = student_model.encode_world(
+                        wf,
+                        self.world_type[idx],
+                        self.world_mask[idx],
+                        self.world_hex_qr[idx],
+                        world_rel=wrel,
+                        mem_prev=mp,
+                        map_w=self.map_w,
+                        use_sdpa=True,
+                    )
+            else:
+                H_w, _, _ = student_model.encode_world(
+                    wf,
+                    self.world_type[idx],
+                    self.world_mask[idx],
+                    self.world_hex_qr[idx],
+                    world_rel=wrel,
+                    mem_prev=mp,
+                    map_w=self.map_w,
+                    use_sdpa=True,
+                )
+            s_logits = student_model.score_actions(
+                H_w,
+                self.world_mask[idx],
+                self.world_hex_qr[idx],
+                af,
+                self.act_qr[idx],
+                self.sub_id[idx],
+                cf,
+                self.cand_verb[idx],
+                self.cand_ptr[idx],
+                self.cand_rel_qr[idx],
+                self.cand_mask[idx],
+                map_w=self.map_w,
+                use_sdpa=True,
+            )
+        valid_all = torch.ones((b,), dtype=torch.bool, device=self.device)
+        return _masked_distill_kl_fp32(
+            s_logits,
+            self.ref_logits[idx],
+            self.cand_mask[idx],
+            valid_all,
+            temperature=temperature,
+        )
+
+
 class PolicyValueForward(nn.Module):
     """Single-`forward()` Policy+Value module over `PureCivFormer` so BOTH
     `DistributedDataParallel` hooks and `torch.compile` capture the full RL graph.
     """
 
-    def __init__(self, model: PureCivFormer, map_w: int = 0) -> None:
+    def __init__(self, model: PureCivFormer, map_w: int = 0, freeze_backbone: bool = False) -> None:
         super().__init__()
         self.model = model
         self.map_w = int(map_w)
+        self.freeze_backbone = bool(freeze_backbone)
 
     def forward(
         self,
@@ -646,17 +854,31 @@ class PolicyValueForward(nn.Module):
                 act_feat = act_feat.float()
                 cand_feat = cand_feat.float()
 
-        H_w, mem_next, _ = self.model.encode_world(
-            world_feat,
-            world_type,
-            world_mask,
-            world_hex_qr,
-            world_rel=None,
-            mem_prev=mem_prev,
-            world_side=world_side,
-            map_w=self.map_w,
-            use_sdpa=True,
-        )
+        if self.freeze_backbone:
+            with torch.no_grad():
+                H_w, mem_next, _ = self.model.encode_world(
+                    world_feat,
+                    world_type,
+                    world_mask,
+                    world_hex_qr,
+                    world_rel=None,
+                    mem_prev=mem_prev,
+                    world_side=world_side,
+                    map_w=self.map_w,
+                    use_sdpa=True,
+                )
+        else:
+            H_w, mem_next, _ = self.model.encode_world(
+                world_feat,
+                world_type,
+                world_mask,
+                world_hex_qr,
+                world_rel=None,
+                mem_prev=mem_prev,
+                world_side=world_side,
+                map_w=self.map_w,
+                use_sdpa=True,
+            )
         logits = self.model.score_actions(
             H_w,
             world_mask,
@@ -720,6 +942,11 @@ class GPURLConfig:
     train_seat0_only: bool = False
     opp_cvfc_path: Optional[str] = None
     train_subsystems: Optional[str] = None
+    # Training-only anti-forgetting controls (ZERO deployed model change)
+    freeze_backbone: bool = False
+    real_bnw_preserve_bank: Optional[str] = None
+    real_bnw_preserve_coef: float = 0.0
+    real_bnw_preserve_batch: int = 512
     # Export & telemetry
     output_dir: Optional[str] = None
     export_every: int = 10
@@ -802,6 +1029,8 @@ class GPUOnDevicePPOTrainer:
             self.model = PureCivFormer().to(self.device)
         self.model.use_sdpa = True
         freeze_unused_bc_aux_heads(self.model)
+        if cfg.freeze_backbone:
+            freeze_world_backbone(self.model)
 
         # Optional frozen teacher for masked-logit distillation
         self.teacher_model: Optional[PureCivFormer] = None
@@ -833,8 +1062,21 @@ class GPUOnDevicePPOTrainer:
                 p.requires_grad_(False)
             self.opp_pv = PolicyValueForward(self.opp_model, map_w=self.map_w).to(self.device).eval()
 
+        # Optional Real-BNW Policy Preservation Bank (precomputes ref logits ONCE at startup)
+        self.preserve_bank: Optional[RealBNWPreservationBank] = None
+        if cfg.real_bnw_preserve_bank and cfg.real_bnw_preserve_coef > 0.0:
+            ref_for_bank = self.teacher_model if self.teacher_model is not None else self.model
+            self.preserve_bank = RealBNWPreservationBank(
+                cfg.real_bnw_preserve_bank,
+                ref_model=ref_for_bank,
+                device=self.device,
+                use_bf16=self.use_bf16,
+            )
+
         # Wrap Policy+Value forward for DDP + torch.compile
-        self.pv_base = PolicyValueForward(self.model, map_w=self.map_w).to(self.device)
+        self.pv_base = PolicyValueForward(
+            self.model, map_w=self.map_w, freeze_backbone=cfg.freeze_backbone
+        ).to(self.device)
         self.pv_module: nn.Module = self.pv_base
         if self.is_ddp:
             ddp_kwargs: Dict[str, Any] = {"find_unused_parameters": False}
@@ -1289,6 +1531,7 @@ class GPUOnDevicePPOTrainer:
                 "approx_kl": 0.0,
                 "clip_frac": 0.0,
                 "distill_loss": 0.0,
+                "preserve_kl": 0.0,
                 "grad_l2": 0.0,
                 "unique_samples": 0,
                 "opt_samples": 0,
@@ -1320,6 +1563,7 @@ class GPUOnDevicePPOTrainer:
         acc_kl = torch.zeros((), dtype=torch.float32, device=self.device)
         acc_cf = torch.zeros((), dtype=torch.float32, device=self.device)
         acc_dist = torch.zeros((), dtype=torch.float32, device=self.device)
+        acc_pres = torch.zeros((), dtype=torch.float32, device=self.device)
         acc_grad_l2 = torch.zeros((), dtype=torch.float32, device=self.device)
         n_grad_updates = 0
 
@@ -1383,6 +1627,16 @@ class GPUOnDevicePPOTrainer:
                     teacher_logits=teacher_logits,
                     m_pg_valid=pg_valid_b[idx],
                 )
+                if self.preserve_bank is not None and self.cfg.real_bnw_preserve_coef > 0.0:
+                    pres_kl = self.preserve_bank.sample_kl_loss(
+                        self.model,
+                        self.cfg.real_bnw_preserve_batch,
+                        use_bf16=self.use_bf16,
+                        freeze_backbone=self.cfg.freeze_backbone,
+                        temperature=self.cfg.distill_temp,
+                    )
+                    loss = loss + float(self.cfg.real_bnw_preserve_coef) * pres_kl
+                    acc_pres.add_(pres_kl.detach())
                 loss.backward()
                 gn = torch.nn.utils.clip_grad_norm_(self._trainable_params, self.cfg.max_grad_norm)
                 if should_step:
@@ -1407,6 +1661,7 @@ class GPUOnDevicePPOTrainer:
             "approx_kl": float(acc_kl.item()) / denom,
             "clip_frac": float(acc_cf.item()) / denom,
             "distill_loss": float(acc_dist.item()) / denom,
+            "preserve_kl": float(acc_pres.item()) / denom,
             "grad_l2": float(acc_grad_l2.item()) / denom,
             "unique_samples": n_valid,
             "opt_samples": n_valid * self.cfg.ppo_epochs,
@@ -1520,6 +1775,7 @@ class GPUOnDevicePPOTrainer:
             "approx_kl": ppo_stats["approx_kl"],
             "clip_frac": ppo_stats["clip_frac"],
             "distill_loss": ppo_stats["distill_loss"],
+            "preserve_kl": ppo_stats.get("preserve_kl", 0.0),
             "grad_l2": ppo_stats["grad_l2"],
             "sim_pct": 100.0 * sim_s / tot_acc,
             "rollout_pct": 100.0 * rollout_s / tot_acc,
@@ -1673,6 +1929,10 @@ def main() -> int:
     ap.add_argument("--train-seat0-only", action="store_true", help="Train PPO only on Seat 0 decisions (useful against frozen --opp-cvfc)")
     ap.add_argument("--opp-cvfc", type=str, default=None, help="Optional frozen .cvfc opponent policy for seats != 0")
     ap.add_argument("--train-subsystems", type=str, default=None, help="Optional comma-separated sub_ids to restrict PPO policy loss (e.g. '4,11' for tactical-only; KL still anchors all subsystems)")
+    ap.add_argument("--freeze-backbone", action="store_true", help="Freeze shared world-encoder backbone (strictly zero AdamW momentum/weight_decay); train only action-scoring + critic heads")
+    ap.add_argument("--real-bnw-preserve-bank", type=str, default=None, help="Path to disjoint real-BNW .npz/.pt decision bank covering all 15 subsystems for KL preservation")
+    ap.add_argument("--real-bnw-preserve-coef", type=float, default=0.0, help="Weight on real-BNW preservation bank KL(v20 || pi) per PPO minibatch")
+    ap.add_argument("--real-bnw-preserve-batch", type=int, default=512, help="Minibatch size sampled from --real-bnw-preserve-bank per PPO step")
     ap.add_argument("--output-dir", type=str, default=None)
     ap.add_argument("--export-every", type=int, default=10)
     ap.add_argument("--seed", type=int, default=42)
@@ -1699,6 +1959,10 @@ def main() -> int:
         train_seat0_only=args.train_seat0_only,
         opp_cvfc_path=args.opp_cvfc,
         train_subsystems=args.train_subsystems,
+        freeze_backbone=args.freeze_backbone,
+        real_bnw_preserve_bank=args.real_bnw_preserve_bank,
+        real_bnw_preserve_coef=args.real_bnw_preserve_coef,
+        real_bnw_preserve_batch=args.real_bnw_preserve_batch,
         output_dir=args.output_dir,
         export_every=args.export_every,
         seed=args.seed,
