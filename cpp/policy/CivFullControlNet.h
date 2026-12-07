@@ -1,8 +1,6 @@
 #pragma once
 #if defined(_MSC_VER)
 #pragma float_control(precise, on)
-#else
-#pragma STDC FP_CONTRACT OFF
 #endif
 // CivFullControlNet.h — C++14 Allocation-Free PureCivFormer / DeepSetsPoolNet Inference Engine,
 // L=64 Strict-FoW World Tokenizer, Two-Tier Dirty-Epoch World Cache & FCT1 Binary Recorder.
@@ -50,6 +48,13 @@
 #include <immintrin.h>
 #elif defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
+#endif
+
+#if defined(__linux__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace CivFCNet {
@@ -352,6 +357,62 @@ inline void ComputeHexBuckets(int16_t q1,
     out_dir  = (d > 0) ? HexDeltaToDirSector(dq, dr, ds) : 6u;
 }
 
+// Symmetric pair computation for (q1,r1)<->(q2,r2): halves hex geometry work while
+// preserving 100% bit-exact parity (including rare cylindrical-wrap antipode ties).
+inline void ComputeHexBucketsPair(int16_t q1,
+                                  int16_t r1,
+                                  int16_t q2,
+                                  int16_t r2,
+                                  int map_w,
+                                  bool wrap_x,
+                                  uint8_t& dist_ij,
+                                  uint8_t& dir_ij,
+                                  uint8_t& dist_ji,
+                                  uint8_t& dir_ji) {
+    if (!IsValidAxial(q1, r1) || !IsValidAxial(q2, r2)) {
+        dist_ij = 10u; dir_ij = 6u;
+        dist_ji = 10u; dir_ji = 6u;
+        return;
+    }
+    int dq = static_cast<int>(q2) - static_cast<int>(q1);
+    const int dr = static_cast<int>(r2) - static_cast<int>(r1);
+    bool wrapTie = false;
+    if (wrap_x && map_w > 0) {
+        const float xf = (static_cast<float>(dq) + 0.5f * static_cast<float>(dr)) / static_cast<float>(map_w);
+        const int k_base = static_cast<int>(std::nearbyint(xf));
+        const int dq0  = dq - k_base * map_w;
+        const int dq_m = dq0 - map_w;
+        const int dq_p = dq0 + map_w;
+
+        const int d0 = detail::Max3I(detail::AbsI(dq0),  detail::AbsI(dr), detail::AbsI(dq0 + dr));
+        const int dm = detail::Max3I(detail::AbsI(dq_m), detail::AbsI(dr), detail::AbsI(dq_m + dr));
+        const int dp = detail::Max3I(detail::AbsI(dq_p), detail::AbsI(dr), detail::AbsI(dq_p + dr));
+
+        int best_dq = (dm < d0) ? dq_m : dq0;
+        int best_d  = (dm < d0) ? dm : d0;
+        if (dp < best_d) {
+            best_dq = dq_p;
+            best_d  = dp;
+        }
+        const int tieCount = (d0 == best_d ? 1 : 0) + (dm == best_d ? 1 : 0) + (dp == best_d ? 1 : 0);
+        wrapTie = (tieCount > 1);
+        dq = best_dq;
+    }
+    const int ds = -dq - dr;
+    const int d  = detail::Max3I(detail::AbsI(dq), detail::AbsI(dr), detail::AbsI(ds));
+    const uint8_t db   = HexDistToBucket(d);
+    const uint8_t s_ij = (d > 0) ? HexDeltaToDirSector(dq, dr, ds) : 6u;
+    dist_ij = db;
+    dir_ij  = s_ij;
+    dist_ji = db;
+    if (!wrapTie) {
+        dir_ji = (s_ij < 6u) ? static_cast<uint8_t>((s_ij + 3u) % 6u) : 6u;
+    } else {
+        uint8_t dummyDist = 0u;
+        ComputeHexBuckets(q2, r2, q1, r1, map_w, wrap_x, dummyDist, dir_ji);
+    }
+}
+
 // ============================================================================
 // WorldTokenSnapshot64 (L = 64, D_W = 24, Strict Human FoW)
 // ============================================================================
@@ -490,6 +551,53 @@ struct WorldEncodeCache {
     int32_t     epoch_faith;
     int32_t     epoch_happiness;
 
+    // Dirty-tiered extraction caches (reset per episode via WorldEncodeCache::Reset)
+    struct CivTraitSlotCache {
+        bool    valid;
+        int32_t civ_type;
+        int32_t era;
+        float   feat[D_W];
+
+        CivTraitSlotCache() { Reset(); }
+        void Reset() {
+            valid    = false;
+            civ_type = -1;
+            era      = -1;
+            std::memset(feat, 0, sizeof(feat));
+        }
+    };
+
+    struct SettleSitesSlotCache {
+        bool    valid;
+        int32_t turn;
+        int32_t revealed_plot_count;
+        int32_t num_cities;
+        int32_t cap_plot_idx;
+        int32_t num_sites;
+        int32_t entity_id[COUNT_SETTLE];
+        int16_t hex_qr[COUNT_SETTLE][2];
+        float   feat[COUNT_SETTLE][D_W];
+
+        SettleSitesSlotCache() { Reset(); }
+        void Reset() {
+            valid               = false;
+            turn                = -1;
+            revealed_plot_count = -1;
+            num_cities          = -1;
+            cap_plot_idx        = -1;
+            num_sites           = 0;
+            for (int i = 0; i < COUNT_SETTLE; ++i) {
+                entity_id[i] = -1;
+                hex_qr[i][0] = NON_SPATIAL_COORD;
+                hex_qr[i][1] = NON_SPATIAL_COORD;
+            }
+            std::memset(feat, 0, sizeof(feat));
+        }
+    };
+
+    CivTraitSlotCache    trait_cache;
+    SettleSitesSlotCache settle_cache;
+
     // Diagnostics
     uint64_t    total_world_encodes;
     uint64_t    total_action_scores;
@@ -518,6 +626,8 @@ struct WorldEncodeCache {
         epoch_gold          = 0;
         epoch_faith         = 0;
         epoch_happiness     = 0;
+        trait_cache.Reset();
+        settle_cache.Reset();
         total_world_encodes = 0ULL;
         total_action_scores = 0ULL;
     }
@@ -628,7 +738,7 @@ struct WorldEncodeCache {
         return -1;
     }
 
-    int ResolvePointerSlot(int32_t targetEntityId, int16_t targetQ, int16_t targetR) const {
+    int ResolvePointerSlot(int32_t /*targetEntityId*/, int16_t targetQ, int16_t targetR) const {
         return ResolvePointerSlotByCoord(targetQ, targetR);
     }
 };
@@ -813,8 +923,46 @@ inline size_t ExpectedCVFCFloats(const CVFCHeader& h) {
 
 namespace kernels {
 
-inline float Dot(const float* a, const float* b, int n) {
 #if defined(__AVX2__)
+inline float HSum256(__m256 v) {
+    const __m128 lo = _mm256_castps256_ps128(v);
+    const __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 sum = _mm_add_ps(lo, hi);
+    __m128 shuf = _mm_movehdup_ps(sum);
+    sum = _mm_add_ps(sum, shuf);
+    shuf = _mm_movehl_ps(shuf, sum);
+    sum = _mm_add_ss(sum, shuf);
+    return _mm_cvtss_f32(sum);
+}
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+inline float HSum128(float32x4_t v) {
+#if defined(__aarch64__)
+    return vaddvq_f32(v);
+#else
+    const float32x2_t sum = vadd_f32(vget_low_f32(v), vget_high_f32(v));
+    return vget_lane_f32(vpadd_f32(sum, sum), 0);
+#endif
+}
+#endif
+
+inline float Dot(const float* a, const float* b, int n) {
+#if defined(__FMA__) && defined(__AVX2__)
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), acc1);
+    }
+    for (; i + 8 <= n; i += 8) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc0);
+    }
+    float sum = HSum256(_mm256_add_ps(acc0, acc1));
+    for (; i < n; ++i) {
+        sum += a[i] * b[i];
+    }
+    return sum;
+#elif defined(__AVX2__)
     __m256 acc0 = _mm256_setzero_ps();
     __m256 acc1 = _mm256_setzero_ps();
     int i = 0;
@@ -825,10 +973,7 @@ inline float Dot(const float* a, const float* b, int n) {
     for (; i + 8 <= n; i += 8) {
         acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
     }
-    acc0 = _mm256_add_ps(acc0, acc1);
-    alignas(32) float tmp[8];
-    _mm256_store_ps(tmp, acc0);
-    float sum = (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]) + (tmp[4] + tmp[5]) + (tmp[6] + tmp[7]);
+    float sum = HSum256(_mm256_add_ps(acc0, acc1));
     for (; i < n; ++i) {
         sum += a[i] * b[i];
     }
@@ -838,16 +983,13 @@ inline float Dot(const float* a, const float* b, int n) {
     float32x4_t acc1 = vdupq_n_f32(0.0f);
     int i = 0;
     for (; i + 8 <= n; i += 8) {
-        acc0 = vaddq_f32(acc0, vmulq_f32(vld1q_f32(a + i), vld1q_f32(b + i)));
-        acc1 = vaddq_f32(acc1, vmulq_f32(vld1q_f32(a + i + 4), vld1q_f32(b + i + 4)));
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + i), vld1q_f32(b + i));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
     }
     for (; i + 4 <= n; i += 4) {
-        acc0 = vaddq_f32(acc0, vmulq_f32(vld1q_f32(a + i), vld1q_f32(b + i)));
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + i), vld1q_f32(b + i));
     }
-    acc0 = vaddq_f32(acc0, acc1);
-    float tmp[4];
-    vst1q_f32(tmp, acc0);
-    float sum = (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]);
+    float sum = HSum128(vaddq_f32(acc0, acc1));
     for (; i < n; ++i) {
         sum += a[i] * b[i];
     }
@@ -867,6 +1009,453 @@ inline float Dot(const float* a, const float* b, int n) {
     }
     return sum;
 #endif
+}
+
+// Blocked 4-row Row-Major SGEMM (AVX2+FMA3 / NEON FMA / scalar fallback):
+//   C[m, n] = (accumulate ? C[m, n] : 0) + (bias ? bias[n] : 0) + sum_{k=0..K-1} A[m, k] * B_T[n, k]
+// Shares every loaded B_T weight vector across 4 rows of A to slash L1/L2 bandwidth.
+inline void SgemmRowMajor(const float* A,
+                          const float* B_T,
+                          const float* bias,
+                          float* C,
+                          int M,
+                          int N,
+                          int K,
+                          int ldA = -1,
+                          int ldB = -1,
+                          int ldC = -1,
+                          bool accumulate = false) {
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    if (ldA <= 0) ldA = K;
+    if (ldB <= 0) ldB = K;
+    if (ldC <= 0) ldC = N;
+
+    int m = 0;
+#if defined(__FMA__) && defined(__AVX2__)
+    for (; m + 4 <= M; m += 4) {
+        const float* a0 = A + static_cast<size_t>(m + 0) * static_cast<size_t>(ldA);
+        const float* a1 = A + static_cast<size_t>(m + 1) * static_cast<size_t>(ldA);
+        const float* a2 = A + static_cast<size_t>(m + 2) * static_cast<size_t>(ldA);
+        const float* a3 = A + static_cast<size_t>(m + 3) * static_cast<size_t>(ldA);
+        float* c0 = C + static_cast<size_t>(m + 0) * static_cast<size_t>(ldC);
+        float* c1 = C + static_cast<size_t>(m + 1) * static_cast<size_t>(ldC);
+        float* c2 = C + static_cast<size_t>(m + 2) * static_cast<size_t>(ldC);
+        float* c3 = C + static_cast<size_t>(m + 3) * static_cast<size_t>(ldC);
+
+        int n = 0;
+        for (; n + 2 <= N; n += 2) {
+            const float* b0 = B_T + static_cast<size_t>(n + 0) * static_cast<size_t>(ldB);
+            const float* b1 = B_T + static_cast<size_t>(n + 1) * static_cast<size_t>(ldB);
+            __m256 acc00 = _mm256_setzero_ps(), acc01 = _mm256_setzero_ps();
+            __m256 acc10 = _mm256_setzero_ps(), acc11 = _mm256_setzero_ps();
+            __m256 acc20 = _mm256_setzero_ps(), acc21 = _mm256_setzero_ps();
+            __m256 acc30 = _mm256_setzero_ps(), acc31 = _mm256_setzero_ps();
+            int k = 0;
+            for (; k + 8 <= K; k += 8) {
+                const __m256 vb0 = _mm256_loadu_ps(b0 + k);
+                const __m256 vb1 = _mm256_loadu_ps(b1 + k);
+                const __m256 va0 = _mm256_loadu_ps(a0 + k);
+                acc00 = _mm256_fmadd_ps(va0, vb0, acc00);
+                acc01 = _mm256_fmadd_ps(va0, vb1, acc01);
+                const __m256 va1 = _mm256_loadu_ps(a1 + k);
+                acc10 = _mm256_fmadd_ps(va1, vb0, acc10);
+                acc11 = _mm256_fmadd_ps(va1, vb1, acc11);
+                const __m256 va2 = _mm256_loadu_ps(a2 + k);
+                acc20 = _mm256_fmadd_ps(va2, vb0, acc20);
+                acc21 = _mm256_fmadd_ps(va2, vb1, acc21);
+                const __m256 va3 = _mm256_loadu_ps(a3 + k);
+                acc30 = _mm256_fmadd_ps(va3, vb0, acc30);
+                acc31 = _mm256_fmadd_ps(va3, vb1, acc31);
+            }
+            float s00 = HSum256(acc00), s01 = HSum256(acc01);
+            float s10 = HSum256(acc10), s11 = HSum256(acc11);
+            float s20 = HSum256(acc20), s21 = HSum256(acc21);
+            float s30 = HSum256(acc30), s31 = HSum256(acc31);
+            for (; k < K; ++k) {
+                const float bk0 = b0[k], bk1 = b1[k];
+                s00 += a0[k] * bk0; s01 += a0[k] * bk1;
+                s10 += a1[k] * bk0; s11 += a1[k] * bk1;
+                s20 += a2[k] * bk0; s21 += a2[k] * bk1;
+                s30 += a3[k] * bk0; s31 += a3[k] * bk1;
+            }
+            if (bias != NULL) {
+                const float bi0 = bias[n], bi1 = bias[n + 1];
+                s00 += bi0; s01 += bi1;
+                s10 += bi0; s11 += bi1;
+                s20 += bi0; s21 += bi1;
+                s30 += bi0; s31 += bi1;
+            }
+            if (accumulate) {
+                c0[n] += s00; c0[n + 1] += s01;
+                c1[n] += s10; c1[n + 1] += s11;
+                c2[n] += s20; c2[n + 1] += s21;
+                c3[n] += s30; c3[n + 1] += s31;
+            } else {
+                c0[n] = s00; c0[n + 1] = s01;
+                c1[n] = s10; c1[n + 1] = s11;
+                c2[n] = s20; c2[n + 1] = s21;
+                c3[n] = s30; c3[n + 1] = s31;
+            }
+        }
+        for (; n < N; ++n) {
+            const float* b0 = B_T + static_cast<size_t>(n) * static_cast<size_t>(ldB);
+            __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+            __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
+            int k = 0;
+            for (; k + 8 <= K; k += 8) {
+                const __m256 vb = _mm256_loadu_ps(b0 + k);
+                acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a0 + k), vb, acc0);
+                acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a1 + k), vb, acc1);
+                acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(a2 + k), vb, acc2);
+                acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(a3 + k), vb, acc3);
+            }
+            float s0 = HSum256(acc0), s1 = HSum256(acc1), s2 = HSum256(acc2), s3 = HSum256(acc3);
+            for (; k < K; ++k) {
+                const float bk = b0[k];
+                s0 += a0[k] * bk; s1 += a1[k] * bk; s2 += a2[k] * bk; s3 += a3[k] * bk;
+            }
+            if (bias != NULL) {
+                const float bi = bias[n];
+                s0 += bi; s1 += bi; s2 += bi; s3 += bi;
+            }
+            if (accumulate) { c0[n] += s0; c1[n] += s1; c2[n] += s2; c3[n] += s3; }
+            else            { c0[n]  = s0; c1[n]  = s1; c2[n]  = s2; c3[n]  = s3; }
+        }
+    }
+#elif defined(__AVX2__)
+    for (; m + 4 <= M; m += 4) {
+        const float* a0 = A + static_cast<size_t>(m + 0) * static_cast<size_t>(ldA);
+        const float* a1 = A + static_cast<size_t>(m + 1) * static_cast<size_t>(ldA);
+        const float* a2 = A + static_cast<size_t>(m + 2) * static_cast<size_t>(ldA);
+        const float* a3 = A + static_cast<size_t>(m + 3) * static_cast<size_t>(ldA);
+        float* c0 = C + static_cast<size_t>(m + 0) * static_cast<size_t>(ldC);
+        float* c1 = C + static_cast<size_t>(m + 1) * static_cast<size_t>(ldC);
+        float* c2 = C + static_cast<size_t>(m + 2) * static_cast<size_t>(ldC);
+        float* c3 = C + static_cast<size_t>(m + 3) * static_cast<size_t>(ldC);
+
+        int n = 0;
+        for (; n + 2 <= N; n += 2) {
+            const float* b0 = B_T + static_cast<size_t>(n + 0) * static_cast<size_t>(ldB);
+            const float* b1 = B_T + static_cast<size_t>(n + 1) * static_cast<size_t>(ldB);
+            __m256 acc00 = _mm256_setzero_ps(), acc01 = _mm256_setzero_ps();
+            __m256 acc10 = _mm256_setzero_ps(), acc11 = _mm256_setzero_ps();
+            __m256 acc20 = _mm256_setzero_ps(), acc21 = _mm256_setzero_ps();
+            __m256 acc30 = _mm256_setzero_ps(), acc31 = _mm256_setzero_ps();
+            int k = 0;
+            for (; k + 8 <= K; k += 8) {
+                const __m256 vb0 = _mm256_loadu_ps(b0 + k);
+                const __m256 vb1 = _mm256_loadu_ps(b1 + k);
+                const __m256 va0 = _mm256_loadu_ps(a0 + k);
+                acc00 = _mm256_add_ps(acc00, _mm256_mul_ps(va0, vb0));
+                acc01 = _mm256_add_ps(acc01, _mm256_mul_ps(va0, vb1));
+                const __m256 va1 = _mm256_loadu_ps(a1 + k);
+                acc10 = _mm256_add_ps(acc10, _mm256_mul_ps(va1, vb0));
+                acc11 = _mm256_add_ps(acc11, _mm256_mul_ps(va1, vb1));
+                const __m256 va2 = _mm256_loadu_ps(a2 + k);
+                acc20 = _mm256_add_ps(acc20, _mm256_mul_ps(va2, vb0));
+                acc21 = _mm256_add_ps(acc21, _mm256_mul_ps(va2, vb1));
+                const __m256 va3 = _mm256_loadu_ps(a3 + k);
+                acc30 = _mm256_add_ps(acc30, _mm256_mul_ps(va3, vb0));
+                acc31 = _mm256_add_ps(acc31, _mm256_mul_ps(va3, vb1));
+            }
+            float s00 = HSum256(acc00), s01 = HSum256(acc01);
+            float s10 = HSum256(acc10), s11 = HSum256(acc11);
+            float s20 = HSum256(acc20), s21 = HSum256(acc21);
+            float s30 = HSum256(acc30), s31 = HSum256(acc31);
+            for (; k < K; ++k) {
+                const float bk0 = b0[k], bk1 = b1[k];
+                s00 += a0[k] * bk0; s01 += a0[k] * bk1;
+                s10 += a1[k] * bk0; s11 += a1[k] * bk1;
+                s20 += a2[k] * bk0; s21 += a2[k] * bk1;
+                s30 += a3[k] * bk0; s31 += a3[k] * bk1;
+            }
+            if (bias != NULL) {
+                const float bi0 = bias[n], bi1 = bias[n + 1];
+                s00 += bi0; s01 += bi1;
+                s10 += bi0; s11 += bi1;
+                s20 += bi0; s21 += bi1;
+                s30 += bi0; s31 += bi1;
+            }
+            if (accumulate) {
+                c0[n] += s00; c0[n + 1] += s01;
+                c1[n] += s10; c1[n + 1] += s11;
+                c2[n] += s20; c2[n + 1] += s21;
+                c3[n] += s30; c3[n + 1] += s31;
+            } else {
+                c0[n] = s00; c0[n + 1] = s01;
+                c1[n] = s10; c1[n + 1] = s11;
+                c2[n] = s20; c2[n + 1] = s21;
+                c3[n] = s30; c3[n + 1] = s31;
+            }
+        }
+        for (; n < N; ++n) {
+            const float* b0 = B_T + static_cast<size_t>(n) * static_cast<size_t>(ldB);
+            __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+            __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
+            int k = 0;
+            for (; k + 8 <= K; k += 8) {
+                const __m256 vb = _mm256_loadu_ps(b0 + k);
+                acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_loadu_ps(a0 + k), vb));
+                acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(_mm256_loadu_ps(a1 + k), vb));
+                acc2 = _mm256_add_ps(acc2, _mm256_mul_ps(_mm256_loadu_ps(a2 + k), vb));
+                acc3 = _mm256_add_ps(acc3, _mm256_mul_ps(_mm256_loadu_ps(a3 + k), vb));
+            }
+            float s0 = HSum256(acc0), s1 = HSum256(acc1), s2 = HSum256(acc2), s3 = HSum256(acc3);
+            for (; k < K; ++k) {
+                const float bk = b0[k];
+                s0 += a0[k] * bk; s1 += a1[k] * bk; s2 += a2[k] * bk; s3 += a3[k] * bk;
+            }
+            if (bias != NULL) {
+                const float bi = bias[n];
+                s0 += bi; s1 += bi; s2 += bi; s3 += bi;
+            }
+            if (accumulate) { c0[n] += s0; c1[n] += s1; c2[n] += s2; c3[n] += s3; }
+            else            { c0[n]  = s0; c1[n]  = s1; c2[n]  = s2; c3[n]  = s3; }
+        }
+    }
+#elif defined(__aarch64__)
+    for (; m + 4 <= M; m += 4) {
+        const float* a0 = A + static_cast<size_t>(m + 0) * static_cast<size_t>(ldA);
+        const float* a1 = A + static_cast<size_t>(m + 1) * static_cast<size_t>(ldA);
+        const float* a2 = A + static_cast<size_t>(m + 2) * static_cast<size_t>(ldA);
+        const float* a3 = A + static_cast<size_t>(m + 3) * static_cast<size_t>(ldA);
+        float* c0 = C + static_cast<size_t>(m + 0) * static_cast<size_t>(ldC);
+        float* c1 = C + static_cast<size_t>(m + 1) * static_cast<size_t>(ldC);
+        float* c2 = C + static_cast<size_t>(m + 2) * static_cast<size_t>(ldC);
+        float* c3 = C + static_cast<size_t>(m + 3) * static_cast<size_t>(ldC);
+
+        int n = 0;
+        for (; n + 4 <= N; n += 4) {
+            const float* b0 = B_T + static_cast<size_t>(n + 0) * static_cast<size_t>(ldB);
+            const float* b1 = B_T + static_cast<size_t>(n + 1) * static_cast<size_t>(ldB);
+            const float* b2 = B_T + static_cast<size_t>(n + 2) * static_cast<size_t>(ldB);
+            const float* b3 = B_T + static_cast<size_t>(n + 3) * static_cast<size_t>(ldB);
+            float32x4_t acc00 = vdupq_n_f32(0.0f), acc01 = vdupq_n_f32(0.0f),
+                        acc02 = vdupq_n_f32(0.0f), acc03 = vdupq_n_f32(0.0f);
+            float32x4_t acc10 = vdupq_n_f32(0.0f), acc11 = vdupq_n_f32(0.0f),
+                        acc12 = vdupq_n_f32(0.0f), acc13 = vdupq_n_f32(0.0f);
+            float32x4_t acc20 = vdupq_n_f32(0.0f), acc21 = vdupq_n_f32(0.0f),
+                        acc22 = vdupq_n_f32(0.0f), acc23 = vdupq_n_f32(0.0f);
+            float32x4_t acc30 = vdupq_n_f32(0.0f), acc31 = vdupq_n_f32(0.0f),
+                        acc32 = vdupq_n_f32(0.0f), acc33 = vdupq_n_f32(0.0f);
+            int k = 0;
+            for (; k + 4 <= K; k += 4) {
+                const float32x4_t vb0 = vld1q_f32(b0 + k);
+                const float32x4_t vb1 = vld1q_f32(b1 + k);
+                const float32x4_t vb2 = vld1q_f32(b2 + k);
+                const float32x4_t vb3 = vld1q_f32(b3 + k);
+
+                const float32x4_t va0 = vld1q_f32(a0 + k);
+                acc00 = vfmaq_f32(acc00, va0, vb0);
+                acc01 = vfmaq_f32(acc01, va0, vb1);
+                acc02 = vfmaq_f32(acc02, va0, vb2);
+                acc03 = vfmaq_f32(acc03, va0, vb3);
+
+                const float32x4_t va1 = vld1q_f32(a1 + k);
+                acc10 = vfmaq_f32(acc10, va1, vb0);
+                acc11 = vfmaq_f32(acc11, va1, vb1);
+                acc12 = vfmaq_f32(acc12, va1, vb2);
+                acc13 = vfmaq_f32(acc13, va1, vb3);
+
+                const float32x4_t va2 = vld1q_f32(a2 + k);
+                acc20 = vfmaq_f32(acc20, va2, vb0);
+                acc21 = vfmaq_f32(acc21, va2, vb1);
+                acc22 = vfmaq_f32(acc22, va2, vb2);
+                acc23 = vfmaq_f32(acc23, va2, vb3);
+
+                const float32x4_t va3 = vld1q_f32(a3 + k);
+                acc30 = vfmaq_f32(acc30, va3, vb0);
+                acc31 = vfmaq_f32(acc31, va3, vb1);
+                acc32 = vfmaq_f32(acc32, va3, vb2);
+                acc33 = vfmaq_f32(acc33, va3, vb3);
+            }
+            float32x4_t r0 = vpaddq_f32(vpaddq_f32(acc00, acc01), vpaddq_f32(acc02, acc03));
+            float32x4_t r1 = vpaddq_f32(vpaddq_f32(acc10, acc11), vpaddq_f32(acc12, acc13));
+            float32x4_t r2 = vpaddq_f32(vpaddq_f32(acc20, acc21), vpaddq_f32(acc22, acc23));
+            float32x4_t r3 = vpaddq_f32(vpaddq_f32(acc30, acc31), vpaddq_f32(acc32, acc33));
+
+            if (k < K) {
+                float s0[4], s1[4], s2[4], s3[4];
+                vst1q_f32(s0, r0); vst1q_f32(s1, r1); vst1q_f32(s2, r2); vst1q_f32(s3, r3);
+                for (; k < K; ++k) {
+                    const float bk0 = b0[k], bk1 = b1[k], bk2 = b2[k], bk3 = b3[k];
+                    s0[0] += a0[k]*bk0; s0[1] += a0[k]*bk1; s0[2] += a0[k]*bk2; s0[3] += a0[k]*bk3;
+                    s1[0] += a1[k]*bk0; s1[1] += a1[k]*bk1; s1[2] += a1[k]*bk2; s1[3] += a1[k]*bk3;
+                    s2[0] += a2[k]*bk0; s2[1] += a2[k]*bk1; s2[2] += a2[k]*bk2; s2[3] += a2[k]*bk3;
+                    s3[0] += a3[k]*bk0; s3[1] += a3[k]*bk1; s3[2] += a3[k]*bk2; s3[3] += a3[k]*bk3;
+                }
+                r0 = vld1q_f32(s0); r1 = vld1q_f32(s1); r2 = vld1q_f32(s2); r3 = vld1q_f32(s3);
+            }
+            if (bias != NULL) {
+                const float32x4_t vb = vld1q_f32(bias + n);
+                r0 = vaddq_f32(r0, vb);
+                r1 = vaddq_f32(r1, vb);
+                r2 = vaddq_f32(r2, vb);
+                r3 = vaddq_f32(r3, vb);
+            }
+            if (accumulate) {
+                r0 = vaddq_f32(r0, vld1q_f32(c0 + n));
+                r1 = vaddq_f32(r1, vld1q_f32(c1 + n));
+                r2 = vaddq_f32(r2, vld1q_f32(c2 + n));
+                r3 = vaddq_f32(r3, vld1q_f32(c3 + n));
+            }
+            vst1q_f32(c0 + n, r0);
+            vst1q_f32(c1 + n, r1);
+            vst1q_f32(c2 + n, r2);
+            vst1q_f32(c3 + n, r3);
+        }
+        for (; n < N; ++n) {
+            const float* b0 = B_T + static_cast<size_t>(n) * static_cast<size_t>(ldB);
+            float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
+            float32x4_t acc2 = vdupq_n_f32(0.0f), acc3 = vdupq_n_f32(0.0f);
+            int k = 0;
+            for (; k + 4 <= K; k += 4) {
+                const float32x4_t vb = vld1q_f32(b0 + k);
+                acc0 = vfmaq_f32(acc0, vld1q_f32(a0 + k), vb);
+                acc1 = vfmaq_f32(acc1, vld1q_f32(a1 + k), vb);
+                acc2 = vfmaq_f32(acc2, vld1q_f32(a2 + k), vb);
+                acc3 = vfmaq_f32(acc3, vld1q_f32(a3 + k), vb);
+            }
+            float s0 = HSum128(acc0), s1 = HSum128(acc1), s2 = HSum128(acc2), s3 = HSum128(acc3);
+            for (; k < K; ++k) {
+                const float bk = b0[k];
+                s0 += a0[k] * bk; s1 += a1[k] * bk; s2 += a2[k] * bk; s3 += a3[k] * bk;
+            }
+            if (bias != NULL) {
+                const float bi = bias[n];
+                s0 += bi; s1 += bi; s2 += bi; s3 += bi;
+            }
+            if (accumulate) { c0[n] += s0; c1[n] += s1; c2[n] += s2; c3[n] += s3; }
+            else            { c0[n]  = s0; c1[n]  = s1; c2[n]  = s2; c3[n]  = s3; }
+        }
+    }
+#elif defined(__ARM_NEON)
+    for (; m + 4 <= M; m += 4) {
+        const float* a0 = A + static_cast<size_t>(m + 0) * static_cast<size_t>(ldA);
+        const float* a1 = A + static_cast<size_t>(m + 1) * static_cast<size_t>(ldA);
+        const float* a2 = A + static_cast<size_t>(m + 2) * static_cast<size_t>(ldA);
+        const float* a3 = A + static_cast<size_t>(m + 3) * static_cast<size_t>(ldA);
+        float* c0 = C + static_cast<size_t>(m + 0) * static_cast<size_t>(ldC);
+        float* c1 = C + static_cast<size_t>(m + 1) * static_cast<size_t>(ldC);
+        float* c2 = C + static_cast<size_t>(m + 2) * static_cast<size_t>(ldC);
+        float* c3 = C + static_cast<size_t>(m + 3) * static_cast<size_t>(ldC);
+
+        int n = 0;
+        for (; n + 2 <= N; n += 2) {
+            const float* b0 = B_T + static_cast<size_t>(n + 0) * static_cast<size_t>(ldB);
+            const float* b1 = B_T + static_cast<size_t>(n + 1) * static_cast<size_t>(ldB);
+            float32x4_t acc00 = vdupq_n_f32(0.0f), acc01 = vdupq_n_f32(0.0f);
+            float32x4_t acc10 = vdupq_n_f32(0.0f), acc11 = vdupq_n_f32(0.0f);
+            float32x4_t acc20 = vdupq_n_f32(0.0f), acc21 = vdupq_n_f32(0.0f);
+            float32x4_t acc30 = vdupq_n_f32(0.0f), acc31 = vdupq_n_f32(0.0f);
+            int k = 0;
+            for (; k + 4 <= K; k += 4) {
+                const float32x4_t vb0 = vld1q_f32(b0 + k);
+                const float32x4_t vb1 = vld1q_f32(b1 + k);
+                const float32x4_t va0 = vld1q_f32(a0 + k);
+                acc00 = vfmaq_f32(acc00, va0, vb0);
+                acc01 = vfmaq_f32(acc01, va0, vb1);
+                const float32x4_t va1 = vld1q_f32(a1 + k);
+                acc10 = vfmaq_f32(acc10, va1, vb0);
+                acc11 = vfmaq_f32(acc11, va1, vb1);
+                const float32x4_t va2 = vld1q_f32(a2 + k);
+                acc20 = vfmaq_f32(acc20, va2, vb0);
+                acc21 = vfmaq_f32(acc21, va2, vb1);
+                const float32x4_t va3 = vld1q_f32(a3 + k);
+                acc30 = vfmaq_f32(acc30, va3, vb0);
+                acc31 = vfmaq_f32(acc31, va3, vb1);
+            }
+            float s00 = HSum128(acc00), s01 = HSum128(acc01);
+            float s10 = HSum128(acc10), s11 = HSum128(acc11);
+            float s20 = HSum128(acc20), s21 = HSum128(acc21);
+            float s30 = HSum128(acc30), s31 = HSum128(acc31);
+            for (; k < K; ++k) {
+                const float bk0 = b0[k], bk1 = b1[k];
+                s00 += a0[k] * bk0; s01 += a0[k] * bk1;
+                s10 += a1[k] * bk0; s11 += a1[k] * bk1;
+                s20 += a2[k] * bk0; s21 += a2[k] * bk1;
+                s30 += a3[k] * bk0; s31 += a3[k] * bk1;
+            }
+            if (bias != NULL) {
+                const float bi0 = bias[n], bi1 = bias[n + 1];
+                s00 += bi0; s01 += bi1; s10 += bi0; s11 += bi1;
+                s20 += bi0; s21 += bi1; s30 += bi0; s31 += bi1;
+            }
+            if (accumulate) {
+                c0[n] += s00; c0[n + 1] += s01; c1[n] += s10; c1[n + 1] += s11;
+                c2[n] += s20; c2[n + 1] += s21; c3[n] += s30; c3[n + 1] += s31;
+            } else {
+                c0[n] = s00; c0[n + 1] = s01; c1[n] = s10; c1[n + 1] = s11;
+                c2[n] = s20; c2[n + 1] = s21; c3[n] = s30; c3[n + 1] = s31;
+            }
+        }
+        for (; n < N; ++n) {
+            const float* b0 = B_T + static_cast<size_t>(n) * static_cast<size_t>(ldB);
+            float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
+            float32x4_t acc2 = vdupq_n_f32(0.0f), acc3 = vdupq_n_f32(0.0f);
+            int k = 0;
+            for (; k + 4 <= K; k += 4) {
+                const float32x4_t vb = vld1q_f32(b0 + k);
+                acc0 = vfmaq_f32(acc0, vld1q_f32(a0 + k), vb);
+                acc1 = vfmaq_f32(acc1, vld1q_f32(a1 + k), vb);
+                acc2 = vfmaq_f32(acc2, vld1q_f32(a2 + k), vb);
+                acc3 = vfmaq_f32(acc3, vld1q_f32(a3 + k), vb);
+            }
+            float s0 = HSum128(acc0), s1 = HSum128(acc1), s2 = HSum128(acc2), s3 = HSum128(acc3);
+            for (; k < K; ++k) {
+                const float bk = b0[k];
+                s0 += a0[k] * bk; s1 += a1[k] * bk; s2 += a2[k] * bk; s3 += a3[k] * bk;
+            }
+            if (bias != NULL) {
+                const float bi = bias[n];
+                s0 += bi; s1 += bi; s2 += bi; s3 += bi;
+            }
+            if (accumulate) { c0[n] += s0; c1[n] += s1; c2[n] += s2; c3[n] += s3; }
+            else            { c0[n]  = s0; c1[n]  = s1; c2[n]  = s2; c3[n]  = s3; }
+        }
+    }
+#else
+    for (; m + 4 <= M; m += 4) {
+        const float* a0 = A + static_cast<size_t>(m + 0) * static_cast<size_t>(ldA);
+        const float* a1 = A + static_cast<size_t>(m + 1) * static_cast<size_t>(ldA);
+        const float* a2 = A + static_cast<size_t>(m + 2) * static_cast<size_t>(ldA);
+        const float* a3 = A + static_cast<size_t>(m + 3) * static_cast<size_t>(ldA);
+        float* c0 = C + static_cast<size_t>(m + 0) * static_cast<size_t>(ldC);
+        float* c1 = C + static_cast<size_t>(m + 1) * static_cast<size_t>(ldC);
+        float* c2 = C + static_cast<size_t>(m + 2) * static_cast<size_t>(ldC);
+        float* c3 = C + static_cast<size_t>(m + 3) * static_cast<size_t>(ldC);
+        for (int n = 0; n < N; ++n) {
+            const float* b = B_T + static_cast<size_t>(n) * static_cast<size_t>(ldB);
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            for (int k = 0; k < K; ++k) {
+                const float bk = b[k];
+                s0 += a0[k] * bk;
+                s1 += a1[k] * bk;
+                s2 += a2[k] * bk;
+                s3 += a3[k] * bk;
+            }
+            if (bias != NULL) {
+                const float bi = bias[n];
+                s0 += bi; s1 += bi; s2 += bi; s3 += bi;
+            }
+            if (accumulate) { c0[n] += s0; c1[n] += s1; c2[n] += s2; c3[n] += s3; }
+            else            { c0[n]  = s0; c1[n]  = s1; c2[n]  = s2; c3[n]  = s3; }
+        }
+    }
+#endif
+
+    // Remainder rows (M % 4)
+    for (; m < M; ++m) {
+        const float* am = A + static_cast<size_t>(m) * static_cast<size_t>(ldA);
+        float* cm       = C + static_cast<size_t>(m) * static_cast<size_t>(ldC);
+        for (int n = 0; n < N; ++n) {
+            const float* bn = B_T + static_cast<size_t>(n) * static_cast<size_t>(ldB);
+            float s = Dot(am, bn, K);
+            if (bias != NULL) s += bias[n];
+            if (accumulate) cm[n] += s;
+            else            cm[n]  = s;
+        }
+    }
 }
 
 // y[out_dim] = W[out_dim, in_dim] * x[in_dim] + (b ? b[out_dim] : 0)
@@ -1003,7 +1592,16 @@ inline void SwiGLUResidual(const float* x,
 }
 
 inline void Axpy(float alpha, const float* x, float* y, int n) {
-#if defined(__AVX2__)
+#if defined(__FMA__) && defined(__AVX2__)
+    const __m256 va = _mm256_set1_ps(alpha);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(y + i, _mm256_fmadd_ps(va, _mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+    }
+    for (; i < n; ++i) {
+        y[i] += alpha * x[i];
+    }
+#elif defined(__AVX2__)
     const __m256 va = _mm256_set1_ps(alpha);
     int i = 0;
     for (; i + 8 <= n; i += 8) {
@@ -1016,7 +1614,7 @@ inline void Axpy(float alpha, const float* x, float* y, int n) {
     const float32x4_t va = vdupq_n_f32(alpha);
     int i = 0;
     for (; i + 4 <= n; i += 4) {
-        vst1q_f32(y + i, vaddq_f32(vld1q_f32(y + i), vmulq_f32(va, vld1q_f32(x + i))));
+        vst1q_f32(y + i, vfmaq_f32(vld1q_f32(y + i), va, vld1q_f32(x + i)));
     }
     for (; i < n; ++i) {
         y[i] += alpha * x[i];
@@ -1106,6 +1704,8 @@ struct InferenceScratch {
     float   attn_scores[L_WORLD];
     float   ffn_gate[MAX_D_FFN];
     float   ffn_up[MAX_D_FFN];
+    float   ffn_gate_tile[4][MAX_D_FFN];
+    float   ffn_up_tile[4][MAX_D_FFN];
 
     // DeepSets world pool scratch
     float   pool_scores[L_WORLD];
@@ -1153,10 +1753,31 @@ struct InferenceScratch {
 class PureCivFormerInference {
 public:
     PureCivFormerInference()
-        : m_loaded(false), m_hdr(), m_weights(), m_ptrs(), m_scratch() {}
+        : m_loaded(false),
+          m_hdr(),
+          m_weights(),
+          m_mmapBase(NULL),
+          m_mmapLen(0),
+          m_weightsPtr(NULL),
+          m_weightsCount(0),
+          m_ptrs(),
+          m_scratch() {}
+
+    ~PureCivFormerInference() {
+        UnmapWeights();
+    }
 
     bool IsLoaded() const { return m_loaded; }
+    bool IsMemoryMapped() const { return m_mmapBase != NULL; }
     const CVFCHeader& Header() const { return m_hdr; }
+
+    void Unload() {
+        UnmapWeights();
+        m_weights.clear();
+        std::vector<float>().swap(m_weights);
+        std::memset(&m_ptrs, 0, sizeof(m_ptrs));
+        m_loaded = false;
+    }
 
     bool LoadFromMemory(const CVFCHeader& hdr, const float* data, size_t numFloats) {
         if (!hdr.IsShapeValid() || data == NULL) {
@@ -1169,9 +1790,13 @@ public:
         if (hdr.total_floats != 0u && static_cast<size_t>(hdr.total_floats) != expected) {
             return false;
         }
+        std::vector<float> buf(data, data + expected);
+        UnmapWeights();
         m_hdr              = hdr;
         m_hdr.total_floats = static_cast<uint32_t>(expected);
-        m_weights.assign(data, data + expected);
+        m_weights.swap(buf);
+        m_weightsPtr       = &m_weights[0];
+        m_weightsCount     = expected;
         BindWeightPointers();
         m_loaded = true;
         return true;
@@ -1179,6 +1804,47 @@ public:
 
     bool LoadFromFile(const std::string& path) {
         if (path.empty()) return false;
+#if defined(__linux__) || defined(__APPLE__)
+        // Share ONE read-only physical copy of .cvfc weights across all worker processes
+        // via mmap(MAP_SHARED, PROT_READ) to eliminate per-worker L3 cache thrashing.
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd >= 0) {
+            struct stat st;
+            if (::fstat(fd, &st) == 0 && st.st_size >= static_cast<off_t>(sizeof(CVFCHeader))) {
+                const size_t fileSize = static_cast<size_t>(st.st_size);
+                void* base = ::mmap(NULL, fileSize, PROT_READ, MAP_SHARED, fd, 0);
+                ::close(fd);
+                if (base != MAP_FAILED) {
+                    CVFCHeader hdr;
+                    std::memcpy(&hdr, base, sizeof(hdr));
+                    if (!hdr.IsShapeValid()) {
+                        ::munmap(base, fileSize);
+                        return false;
+                    }
+                    const size_t expected = ExpectedCVFCFloats(hdr);
+                    if (static_cast<size_t>(hdr.total_floats) != expected ||
+                        fileSize < sizeof(CVFCHeader) + expected * sizeof(float)) {
+                        ::munmap(base, fileSize);
+                        return false;
+                    }
+                    UnmapWeights();
+                    m_weights.clear();
+                    std::vector<float>().swap(m_weights);
+                    m_hdr          = hdr;
+                    m_mmapBase     = base;
+                    m_mmapLen      = fileSize;
+                    m_weightsPtr   = reinterpret_cast<const float*>(
+                        static_cast<const char*>(base) + sizeof(CVFCHeader));
+                    m_weightsCount = expected;
+                    BindWeightPointers();
+                    m_loaded = true;
+                    return true;
+                }
+            } else {
+                ::close(fd);
+            }
+        }
+#endif
         std::FILE* fp = std::fopen(path.c_str(), "rb");
         if (fp == NULL) return false;
         CVFCHeader hdr;
@@ -1196,19 +1862,22 @@ public:
         std::fclose(fp);
         if (got != expected) return false;
 
-        m_hdr = hdr;
+        UnmapWeights();
+        m_hdr          = hdr;
         m_weights.swap(buf);
+        m_weightsPtr   = &m_weights[0];
+        m_weightsCount = expected;
         BindWeightPointers();
         m_loaded = true;
         return true;
     }
 
     bool SaveToFile(const std::string& path) const {
-        if (!m_loaded || path.empty()) return false;
+        if (!m_loaded || m_weightsPtr == NULL || m_weightsCount == 0 || path.empty()) return false;
         std::FILE* fp = std::fopen(path.c_str(), "wb");
         if (fp == NULL) return false;
         const bool ok = (std::fwrite(&m_hdr, sizeof(m_hdr), 1, fp) == 1) &&
-                        (std::fwrite(&m_weights[0], sizeof(float), m_weights.size(), fp) == m_weights.size());
+                        (std::fwrite(m_weightsPtr, sizeof(float), m_weightsCount, fp) == m_weightsCount);
         std::fclose(fp);
         return ok;
     }
@@ -1245,16 +1914,35 @@ public:
             cache.alive_mask[i] = snap.mask[i];
         }
 
-        // 1. Build initial world input tokens (_build_world_input_tokens)
+        // 1. Build initial world input tokens (_build_world_input_tokens) via batched SgemmRowMajor
         float tmp_h[MAX_D_MODEL];
         float h_emp_raw[MAX_D_MODEL];
+        int activeIdx[L_WORLD];
+        int nActive = 0;
+        int featIdx[L_WORLD];
+        int nFeat = 0;
+        float feat_packed[L_WORLD][D_W];
         for (int i = 0; i < L_WORLD; ++i) {
+            if (snap.mask[i] != 0u) {
+                activeIdx[nActive++] = i;
+            }
             if (i == SLOT_EMP || (i >= SLOT_OWN_CITY_START && snap.mask[i] != 0u)) {
-                kernels::Gemv(m_ptrs.world_in_fc1_w, snap.feat[i], m_ptrs.world_in_fc1_b, tmp_h, d, D_W);
-                for (int j = 0; j < d; ++j) tmp_h[j] = detail::SiLUF(tmp_h[j]);
-                kernels::Gemv(m_ptrs.world_in_fc2_w, tmp_h, m_ptrs.world_in_fc2_b, sc.x_buf[i], d, d);
+                std::memcpy(feat_packed[nFeat], snap.feat[i], static_cast<size_t>(D_W) * sizeof(float));
+                featIdx[nFeat++] = i;
             } else {
                 std::memset(sc.x_buf[i], 0, static_cast<size_t>(d) * sizeof(float));
+            }
+        }
+        if (nFeat > 0) {
+            kernels::SgemmRowMajor(feat_packed[0], m_ptrs.world_in_fc1_w, m_ptrs.world_in_fc1_b,
+                                   sc.xn_buf[0], nFeat, d, D_W, D_W, D_W, MAX_D_MODEL, false);
+            for (int a = 0; a < nFeat; ++a) {
+                for (int j = 0; j < d; ++j) sc.xn_buf[a][j] = detail::SiLUF(sc.xn_buf[a][j]);
+            }
+            kernels::SgemmRowMajor(sc.xn_buf[0], m_ptrs.world_in_fc2_w, m_ptrs.world_in_fc2_b,
+                                   sc.attn_out[0], nFeat, d, d, MAX_D_MODEL, d, MAX_D_MODEL, false);
+            for (int a = 0; a < nFeat; ++a) {
+                std::memcpy(sc.x_buf[featIdx[a]], sc.attn_out[a], static_cast<size_t>(d) * sizeof(float));
             }
         }
         std::memcpy(h_emp_raw, sc.x_buf[SLOT_EMP], static_cast<size_t>(d) * sizeof(float));
@@ -1295,12 +1983,26 @@ public:
 
         // 2. Run World Encoder (nw layers)
         if (m_hdr.arch_type == ARCH_PURE_CIVFORMER) {
-            for (int i = 0; i < L_WORLD; ++i) {
-                for (int j = 0; j < L_WORLD; ++j) {
-                    ComputeHexBuckets(snap.hex_qr[i][0], snap.hex_qr[i][1],
-                                      snap.hex_qr[j][0], snap.hex_qr[j][1],
-                                      mapW, wrapX,
-                                      sc.dist_mat[i][j], sc.dir_mat[i][j]);
+            // Skip masked-out slots and exploit exact distance/direction symmetry!
+            for (int a = 0; a < nActive; ++a) {
+                const int i = activeIdx[a];
+                const int16_t qi = snap.hex_qr[i][0];
+                const int16_t ri = snap.hex_qr[i][1];
+                const bool validI = IsValidAxial(qi, ri);
+                sc.dist_mat[i][i] = validI ? 0u : 10u;
+                sc.dir_mat[i][i]  = 6u;
+                for (int b = a + 1; b < nActive; ++b) {
+                    const int j = activeIdx[b];
+                    if (!validI) {
+                        sc.dist_mat[i][j] = 10u; sc.dir_mat[i][j] = 6u;
+                        sc.dist_mat[j][i] = 10u; sc.dir_mat[j][i] = 6u;
+                        continue;
+                    }
+                    ComputeHexBucketsPair(qi, ri,
+                                          snap.hex_qr[j][0], snap.hex_qr[j][1],
+                                          mapW, wrapX,
+                                          sc.dist_mat[i][j], sc.dir_mat[i][j],
+                                          sc.dist_mat[j][i], sc.dir_mat[j][i]);
                 }
             }
             const float inv_sqrt_dh = 1.0f / std::sqrt(static_cast<float>(dh));
@@ -1311,63 +2013,78 @@ public:
                 const float* W_k = wl.qkv_w + static_cast<size_t>(d) * static_cast<size_t>(d);
                 const float* W_v = wl.qkv_w + static_cast<size_t>(2 * d) * static_cast<size_t>(d);
 
-                for (int i = 0; i < L_WORLD; ++i) {
-                    if (snap.mask[i] == 0u) continue;
-                    kernels::RMSNorm(sc.x_buf[i], wl.norm1, sc.xn_buf[i], d);
-                    kernels::Gemv(W_q, sc.xn_buf[i], NULL, sc.q_buf[i], d, d);
-                    kernels::Gemv(W_k, sc.xn_buf[i], NULL, sc.k_buf[i], d, d);
-                    kernels::Gemv(W_v, sc.xn_buf[i], NULL, sc.v_buf[i], d, d);
+                for (int a = 0; a < nActive; ++a) {
+                    kernels::RMSNorm(sc.x_buf[activeIdx[a]], wl.norm1, sc.xn_buf[a], d);
                 }
+                kernels::SgemmRowMajor(sc.xn_buf[0], W_q, NULL, sc.q_buf[0], nActive, d, d, MAX_D_MODEL, d, MAX_D_MODEL, false);
+                kernels::SgemmRowMajor(sc.xn_buf[0], W_k, NULL, sc.k_buf[0], nActive, d, d, MAX_D_MODEL, d, MAX_D_MODEL, false);
+                kernels::SgemmRowMajor(sc.xn_buf[0], W_v, NULL, sc.v_buf[0], nActive, d, d, MAX_D_MODEL, d, MAX_D_MODEL, false);
 
-                for (int i = 0; i < L_WORLD; ++i) {
-                    if (snap.mask[i] == 0u) continue;
-                    std::memset(sc.attn_out[i], 0, static_cast<size_t>(d) * sizeof(float));
+                for (int a = 0; a < nActive; ++a) {
+                    const int i = activeIdx[a];
+                    std::memset(sc.attn_out[a], 0, static_cast<size_t>(d) * sizeof(float));
 
                     for (int h = 0; h < nh; ++h) {
                         const int hoff = h * dh;
-                        const float* qh = sc.q_buf[i] + hoff;
+                        const float* qh = sc.q_buf[a] + hoff;
                         const float* b_geom_h = wl.hex_bias_geom +
                             static_cast<size_t>(h) * (NUM_DIST_BUCKETS * NUM_DIR_SECTORS);
                         const float* b_rel_h = wl.hex_bias_rel +
                             static_cast<size_t>(h) * NUM_REL_BUCKETS;
 
-                        for (int j = 0; j < L_WORLD; ++j) {
-                            if (snap.mask[j] == 0u) {
-                                sc.attn_scores[j] = MASK_NEG_INF;
-                                continue;
-                            }
-                            const float dot = kernels::Dot(qh, sc.k_buf[j] + hoff, dh) * inv_sqrt_dh;
+                        for (int b = 0; b < nActive; ++b) {
+                            const int j = activeIdx[b];
+                            const float dot = kernels::Dot(qh, sc.k_buf[b] + hoff, dh) * inv_sqrt_dh;
                             const int gidx = static_cast<int>(sc.dist_mat[i][j]) * NUM_DIR_SECTORS +
                                              static_cast<int>(sc.dir_mat[i][j]);
                             const int ridx = (snap.rel_id[i][j] < NUM_REL_BUCKETS)
                                                  ? static_cast<int>(snap.rel_id[i][j])
                                                  : static_cast<int>(REL_NEUTRAL_SITE);
-                            sc.attn_scores[j] = dot + b_geom_h[gidx] + b_rel_h[ridx];
+                            sc.attn_scores[b] = dot + b_geom_h[gidx] + b_rel_h[ridx];
                         }
-                        kernels::MaskedSoftmaxInPlace(sc.attn_scores, snap.mask, L_WORLD);
-                        float* out_h = sc.attn_out[i] + hoff;
-                        for (int j = 0; j < L_WORLD; ++j) {
-                            if (sc.attn_scores[j] > 0.0f) {
-                                kernels::Axpy(sc.attn_scores[j], sc.v_buf[j] + hoff, out_h, dh);
+                        kernels::SoftmaxInPlace(sc.attn_scores, nActive);
+                        float* out_h = sc.attn_out[a] + hoff;
+                        for (int b = 0; b < nActive; ++b) {
+                            if (sc.attn_scores[b] > 0.0f) {
+                                kernels::Axpy(sc.attn_scores[b], sc.v_buf[b] + hoff, out_h, dh);
                             }
                         }
                     }
-                    kernels::GemvAccum(wl.out_proj, sc.attn_out[i], sc.x_buf[i], d, d);
+                }
+                kernels::SgemmRowMajor(sc.attn_out[0], wl.out_proj, NULL, sc.xn_buf[0], nActive, d, d, MAX_D_MODEL, d, MAX_D_MODEL, false);
+                for (int a = 0; a < nActive; ++a) {
+                    float* dst = sc.x_buf[activeIdx[a]];
+                    const float* src = sc.xn_buf[a];
+                    for (int j = 0; j < d; ++j) dst[j] += src[j];
                 }
 
-                for (int i = 0; i < L_WORLD; ++i) {
-                    if (snap.mask[i] == 0u) continue;
-                    kernels::RMSNorm(sc.x_buf[i], wl.norm2, sc.xn_buf[i], d);
-                    kernels::SwiGLUResidual(sc.xn_buf[i], wl.w_gate, wl.w_up, wl.w_down,
-                                            sc.ffn_gate, sc.ffn_up, sc.x_buf[i], d, dfw);
+                // Batched 4-row tiled SwiGLU FFN (keeps gate/up tiles in L1 cache!)
+                for (int a = 0; a < nActive; ++a) {
+                    kernels::RMSNorm(sc.x_buf[activeIdx[a]], wl.norm2, sc.xn_buf[a], d);
+                }
+                for (int a = 0; a < nActive; a += 4) {
+                    const int tm = (nActive - a >= 4) ? 4 : (nActive - a);
+                    kernels::SgemmRowMajor(sc.xn_buf[a], wl.w_gate, NULL, sc.ffn_gate_tile[0], tm, dfw, d, MAX_D_MODEL, d, MAX_D_FFN, false);
+                    kernels::SgemmRowMajor(sc.xn_buf[a], wl.w_up,   NULL, sc.ffn_up_tile[0],   tm, dfw, d, MAX_D_MODEL, d, MAX_D_FFN, false);
+                    for (int r = 0; r < tm; ++r) {
+                        for (int j = 0; j < dfw; ++j) {
+                            sc.ffn_gate_tile[r][j] = detail::SiLUF(sc.ffn_gate_tile[r][j]) * sc.ffn_up_tile[r][j];
+                        }
+                    }
+                    kernels::SgemmRowMajor(sc.ffn_gate_tile[0], wl.w_down, NULL, sc.attn_out[a], tm, d, dfw, MAX_D_FFN, dfw, MAX_D_MODEL, false);
+                    for (int r = 0; r < tm; ++r) {
+                        float* dst = sc.x_buf[activeIdx[a + r]];
+                        const float* src = sc.attn_out[a + r];
+                        for (int j = 0; j < d; ++j) dst[j] += src[j];
+                    }
                 }
             }
         } else {
             // DeepSetsPoolNet: add rel_cap_emb from capital slot (slot 3) to each active token
             const int16_t capQ = snap.hex_qr[SLOT_OWN_CITY_START][0];
             const int16_t capR = snap.hex_qr[SLOT_OWN_CITY_START][1];
-            for (int i = 0; i < L_WORLD; ++i) {
-                if (snap.mask[i] == 0u) continue;
+            for (int a = 0; a < nActive; ++a) {
+                const int i = activeIdx[a];
                 uint8_t bd = 10u, bdir = 6u;
                 ComputeHexBuckets(capQ, capR, snap.hex_qr[i][0], snap.hex_qr[i][1], mapW, wrapX, bd, bdir);
                 const int idx = static_cast<int>(bd) * NUM_DIR_SECTORS + static_cast<int>(bdir);
@@ -1393,19 +2110,34 @@ public:
                 kernels::MaskedMeanMaxPool(sc.xn_buf, snap.mask, L_WORLD, d, mean_p, max_p);
                 kernels::MaskedSoftmaxInPlace(sc.pool_scores, snap.mask, L_WORLD);
                 std::memset(w_p, 0, static_cast<size_t>(d) * sizeof(float));
-                for (int i = 0; i < L_WORLD; ++i) {
-                    if (snap.mask[i] != 0u && sc.pool_scores[i] > 0.0f) {
+                for (int a = 0; a < nActive; ++a) {
+                    const int i = activeIdx[a];
+                    if (sc.pool_scores[i] > 0.0f) {
                         kernels::Axpy(sc.pool_scores[i], sc.xn_buf[i], w_p, d);
                     }
                 }
                 kernels::Gemv(wl.pool_proj, sc.pool_3d, NULL, sc.pool_out, d, 3 * d);
 
-                for (int i = 0; i < L_WORLD; ++i) {
-                    if (snap.mask[i] == 0u) continue;
+                for (int a = 0; a < nActive; ++a) {
+                    const int i = activeIdx[a];
                     for (int j = 0; j < d; ++j) sc.x_buf[i][j] += sc.pool_out[j];
-                    kernels::RMSNorm(sc.x_buf[i], wl.norm2, sc.xn_buf[i], d);
-                    kernels::SwiGLUResidual(sc.xn_buf[i], wl.w_gate, wl.w_up, wl.w_down,
-                                            sc.ffn_gate, sc.ffn_up, sc.x_buf[i], d, dfw);
+                    kernels::RMSNorm(sc.x_buf[i], wl.norm2, sc.xn_buf[a], d);
+                }
+                for (int a = 0; a < nActive; a += 4) {
+                    const int tm = (nActive - a >= 4) ? 4 : (nActive - a);
+                    kernels::SgemmRowMajor(sc.xn_buf[a], wl.w_gate, NULL, sc.ffn_gate_tile[0], tm, dfw, d, MAX_D_MODEL, d, MAX_D_FFN, false);
+                    kernels::SgemmRowMajor(sc.xn_buf[a], wl.w_up,   NULL, sc.ffn_up_tile[0],   tm, dfw, d, MAX_D_MODEL, d, MAX_D_FFN, false);
+                    for (int r = 0; r < tm; ++r) {
+                        for (int j = 0; j < dfw; ++j) {
+                            sc.ffn_gate_tile[r][j] = detail::SiLUF(sc.ffn_gate_tile[r][j]) * sc.ffn_up_tile[r][j];
+                        }
+                    }
+                    kernels::SgemmRowMajor(sc.ffn_gate_tile[0], wl.w_down, NULL, sc.attn_out[a], tm, d, dfw, MAX_D_FFN, dfw, MAX_D_MODEL, false);
+                    for (int r = 0; r < tm; ++r) {
+                        float* dst = sc.x_buf[activeIdx[a + r]];
+                        const float* src = sc.attn_out[a + r];
+                        for (int j = 0; j < d; ++j) dst[j] += src[j];
+                    }
                 }
             }
         }
@@ -1439,20 +2171,26 @@ public:
         }
 
         // 5. Tier-1 Cache Pre-Projection of Cross-Attention K_ca / V_ca for all action layers!
-        // Computes ca_kv(norm_ca_kv(H_world[i])) ONCE per dirty epoch instead of per decision.
+        // Computes ca_kv(norm_ca_kv(H_world[i])) ONCE per dirty epoch via batched SgemmRowMajor.
         if (m_hdr.arch_type == ARCH_PURE_CIVFORMER) {
             for (int l = 0; l < na; ++l) {
                 const ActionAttnLayerPtrs& al = m_ptrs.a_attn[l];
                 const float* W_ca_k = al.ca_kv_w;
                 const float* W_ca_v = al.ca_kv_w + static_cast<size_t>(d) * static_cast<size_t>(d);
+                for (int a = 0; a < nActive; ++a) {
+                    kernels::RMSNorm(cache.H_world[activeIdx[a]], al.norm_ca_kv, sc.xn_buf[a], d);
+                }
+                kernels::SgemmRowMajor(sc.xn_buf[0], W_ca_k, NULL, sc.k_buf[0], nActive, d, d, MAX_D_MODEL, d, MAX_D_MODEL, false);
+                kernels::SgemmRowMajor(sc.xn_buf[0], W_ca_v, NULL, sc.v_buf[0], nActive, d, d, MAX_D_MODEL, d, MAX_D_MODEL, false);
+                int aCursor = 0;
                 for (int i = 0; i < L_WORLD; ++i) {
-                    if (snap.mask[i] == 0u) {
+                    if (aCursor < nActive && activeIdx[aCursor] == i) {
+                        std::memcpy(cache.K_ca[l][i], sc.k_buf[aCursor], static_cast<size_t>(d) * sizeof(float));
+                        std::memcpy(cache.V_ca[l][i], sc.v_buf[aCursor], static_cast<size_t>(d) * sizeof(float));
+                        ++aCursor;
+                    } else {
                         std::memset(cache.K_ca[l][i], 0, static_cast<size_t>(d) * sizeof(float));
                         std::memset(cache.V_ca[l][i], 0, static_cast<size_t>(d) * sizeof(float));
-                    } else {
-                        kernels::RMSNorm(cache.H_world[i], al.norm_ca_kv, tmp_h, d);
-                        kernels::Gemv(W_ca_k, tmp_h, NULL, cache.K_ca[l][i], d, d);
-                        kernels::Gemv(W_ca_v, tmp_h, NULL, cache.V_ca[l][i], d, d);
                     }
                 }
             }
@@ -1485,12 +2223,16 @@ public:
             const float* W_pma_k = m_ptrs.pma_kv_proj;
             const float* W_pma_v = m_ptrs.pma_kv_proj + static_cast<size_t>(d) * static_cast<size_t>(d);
 
-            float kv_norm[MAX_D_MODEL];
+            int nPmaActive = 0;
             for (int i = 0; i < L_WORLD; ++i) {
-                if (cache.alive_mask[i] == 0u) continue;
-                kernels::RMSNorm(cache.H_world[i], m_ptrs.pma_norm_kv, kv_norm, d);
-                kernels::Gemv(W_pma_k, kv_norm, NULL, sc.pma_k[i], d, d);
-                kernels::Gemv(W_pma_v, kv_norm, NULL, sc.pma_v[i], d, d);
+                if (cache.alive_mask[i] != 0u) {
+                    kernels::RMSNorm(cache.H_world[i], m_ptrs.pma_norm_kv, sc.xn_buf[nPmaActive], d);
+                    ++nPmaActive;
+                }
+            }
+            if (nPmaActive > 0) {
+                kernels::SgemmRowMajor(sc.xn_buf[0], W_pma_k, NULL, sc.pma_k[0], nPmaActive, d, d, MAX_D_MODEL, d, MAX_D_MODEL, false);
+                kernels::SgemmRowMajor(sc.xn_buf[0], W_pma_v, NULL, sc.pma_v[0], nPmaActive, d, d, MAX_D_MODEL, d, MAX_D_MODEL, false);
             }
 
             float q_in[MAX_D_MODEL];
@@ -1502,19 +2244,17 @@ public:
                 kernels::Gemv(m_ptrs.pma_q_proj, q_in, NULL, q_proj_out, d, d);
                 std::memset(seed_attn, 0, static_cast<size_t>(d) * sizeof(float));
 
-                for (int h = 0; h < nh; ++h) {
-                    const int hoff = h * dh;
-                    for (int j = 0; j < L_WORLD; ++j) {
-                        if (cache.alive_mask[j] == 0u) {
-                            sc.attn_scores[j] = MASK_NEG_INF;
-                        } else {
-                            sc.attn_scores[j] = kernels::Dot(q_proj_out + hoff, sc.pma_k[j] + hoff, dh) * inv_sqrt_dh;
+                if (nPmaActive > 0) {
+                    for (int h = 0; h < nh; ++h) {
+                        const int hoff = h * dh;
+                        for (int b = 0; b < nPmaActive; ++b) {
+                            sc.attn_scores[b] = kernels::Dot(q_proj_out + hoff, sc.pma_k[b] + hoff, dh) * inv_sqrt_dh;
                         }
-                    }
-                    kernels::MaskedSoftmaxInPlace(sc.attn_scores, cache.alive_mask, L_WORLD);
-                    for (int j = 0; j < L_WORLD; ++j) {
-                        if (sc.attn_scores[j] > 0.0f) {
-                            kernels::Axpy(sc.attn_scores[j], sc.pma_v[j] + hoff, seed_attn + hoff, dh);
+                        kernels::SoftmaxInPlace(sc.attn_scores, nPmaActive);
+                        for (int b = 0; b < nPmaActive; ++b) {
+                            if (sc.attn_scores[b] > 0.0f) {
+                                kernels::Axpy(sc.attn_scores[b], sc.pma_v[b] + hoff, seed_attn + hoff, dh);
+                            }
                         }
                     }
                 }
@@ -1579,66 +2319,94 @@ public:
         kernels::Gemv(m_ptrs.act_fc2_w, tmp1, m_ptrs.act_fc2_b, tmp2, d, d);
         kernels::RMSNorm(tmp2, m_ptrs.act_norm, sc.h_act, d);
 
-        // 2. Construct Candidate tokens + Subsystem FiLM (_encode_act_and_candidates)
+        // 2. Construct Candidate tokens + Subsystem FiLM (_encode_act_and_candidates) via batched SgemmRowMajor
         const float* e_sub     = m_ptrs.sub_emb + static_cast<size_t>(sub) * static_cast<size_t>(d);
         const float* gamma_sub = m_ptrs.sub_film_gamma + static_cast<size_t>(sub) * static_cast<size_t>(d);
         const float* beta_sub  = m_ptrs.sub_film_beta + static_cast<size_t>(sub) * static_cast<size_t>(d);
 
+        int activeC[MAX_CANDS];
+        int nActC = 0;
+        float cand_feat_packed[MAX_CANDS][D_CAND];
         for (int k = 0; k < K; ++k) {
             if (act.legal_mask[k] == 0u) {
                 std::memset(sc.c_buf[k], 0, static_cast<size_t>(d) * sizeof(float));
                 continue;
             }
-            kernels::Gemv(m_ptrs.cand_fc1_w, act.cand_feat[k], m_ptrs.cand_fc1_b, tmp1, d, D_CAND);
-            for (int j = 0; j < d; ++j) tmp1[j] = detail::SiLUF(tmp1[j]);
-            kernels::Gemv(m_ptrs.cand_fc2_w, tmp1, m_ptrs.cand_fc2_b, tmp2, d, d);
-
-            const int verb = (act.cand_verb[k] < NUM_VERBS) ? static_cast<int>(act.cand_verb[k]) : 0;
-            const float* e_verb = m_ptrs.verb_emb + static_cast<size_t>(verb) * static_cast<size_t>(d);
-
-            uint8_t bd = 10u, bdir = 6u;
-            ComputeHexRelBuckets(act.cand_rel_qr[k][0], act.cand_rel_qr[k][1], bd, bdir);
-            const int ridx = static_cast<int>(bd) * NUM_DIR_SECTORS + static_cast<int>(bdir);
-            const float* e_rel = m_ptrs.rel_act_emb + static_cast<size_t>(ridx) * static_cast<size_t>(d);
-
-            for (int j = 0; j < d; ++j) {
-                tmp2[j] += e_sub[j] + e_verb[j] + e_rel[j];
+            std::memcpy(cand_feat_packed[nActC], act.cand_feat[k], static_cast<size_t>(D_CAND) * sizeof(float));
+            activeC[nActC++] = k;
+        }
+        if (nActC > 0) {
+            kernels::SgemmRowMajor(cand_feat_packed[0], m_ptrs.cand_fc1_w, m_ptrs.cand_fc1_b,
+                                   sc.cn_buf[0], nActC, d, D_CAND, D_CAND, D_CAND, MAX_D_MODEL, false);
+            for (int a = 0; a < nActC; ++a) {
+                for (int j = 0; j < d; ++j) sc.cn_buf[a][j] = detail::SiLUF(sc.cn_buf[a][j]);
             }
+            kernels::SgemmRowMajor(sc.cn_buf[0], m_ptrs.cand_fc2_w, m_ptrs.cand_fc2_b,
+                                   sc.c_attn_out[0], nActC, d, d, MAX_D_MODEL, d, MAX_D_MODEL, false);
 
-            const int ptr = static_cast<int>(act.cand_ptr[k]);
-            if (ptr >= 0 && ptr < L_WORLD && cache.alive_mask[ptr] != 0u) {
-                kernels::GemvAccum(m_ptrs.ptr_proj, cache.H_world[ptr], tmp2, d, d);
-            } else {
-                for (int j = 0; j < d; ++j) tmp2[j] += m_ptrs.null_ptr_emb[j];
-            }
+            for (int a = 0; a < nActC; ++a) {
+                const int k = activeC[a];
+                float* h_c = sc.c_attn_out[a];
 
-            kernels::RMSNorm(tmp2, m_ptrs.cand_in_norm, sc.cn_buf[k], d);
-            for (int j = 0; j < d; ++j) {
-                sc.c_buf[k][j] = (1.0f + gamma_sub[j]) * sc.cn_buf[k][j] + beta_sub[j];
+                const int verb = (act.cand_verb[k] < NUM_VERBS) ? static_cast<int>(act.cand_verb[k]) : 0;
+                const float* e_verb = m_ptrs.verb_emb + static_cast<size_t>(verb) * static_cast<size_t>(d);
+
+                uint8_t bd = 10u, bdir = 6u;
+                ComputeHexRelBuckets(act.cand_rel_qr[k][0], act.cand_rel_qr[k][1], bd, bdir);
+                const int ridx = static_cast<int>(bd) * NUM_DIR_SECTORS + static_cast<int>(bdir);
+                const float* e_rel = m_ptrs.rel_act_emb + static_cast<size_t>(ridx) * static_cast<size_t>(d);
+
+                for (int j = 0; j < d; ++j) {
+                    h_c[j] += e_sub[j] + e_verb[j] + e_rel[j];
+                }
+
+                const int ptr = static_cast<int>(act.cand_ptr[k]);
+                if (ptr >= 0 && ptr < L_WORLD && cache.alive_mask[ptr] != 0u) {
+                    kernels::GemvAccum(m_ptrs.ptr_proj, cache.H_world[ptr], h_c, d, d);
+                } else {
+                    for (int j = 0; j < d; ++j) h_c[j] += m_ptrs.null_ptr_emb[j];
+                }
+
+                kernels::RMSNorm(h_c, m_ptrs.cand_in_norm, sc.cn_buf[a], d);
+                for (int j = 0; j < d; ++j) {
+                    sc.c_buf[k][j] = (1.0f + gamma_sub[j]) * sc.cn_buf[a][j] + beta_sub[j];
+                }
             }
         }
 
         // 3. Action Decoder (na = 2 layers)
         if (m_hdr.arch_type == ARCH_PURE_CIVFORMER) {
             const float inv_sqrt_dh = 1.0f / std::sqrt(static_cast<float>(dh));
-            for (int j = 0; j < L_WORLD; ++j) sc.ca_mask[j] = cache.alive_mask[j];
+            int activeW[L_WORLD];
+            int nActW = 0;
+            for (int j = 0; j < L_WORLD; ++j) {
+                sc.ca_mask[j] = cache.alive_mask[j];
+                if (cache.alive_mask[j] != 0u) activeW[nActW++] = j;
+            }
             sc.ca_mask[L_WORLD] = 1u;
 
-            // Derive candidate absolute axial hex from live act_qr + cand_rel_qr
+            // Derive candidate absolute axial hex from live act_qr + cand_rel_qr (skip masked world slots!)
             const bool actValid = (act.act_qr[1] >= 0);
-            for (int k = 0; k < K; ++k) {
-                if (act.legal_mask[k] == 0u) continue;
+            for (int a = 0; a < nActC; ++a) {
+                const int k = activeC[a];
                 const bool relValid =
                     (detail::AbsI(static_cast<int>(act.cand_rel_qr[k][0])) < NON_SPATIAL_SENTINEL) &&
                     (detail::AbsI(static_cast<int>(act.cand_rel_qr[k][1])) < NON_SPATIAL_SENTINEL);
-                const int16_t cq = (actValid && relValid)
-                                       ? static_cast<int16_t>(act.act_qr[0] + act.cand_rel_qr[k][0])
-                                       : NON_SPATIAL_COORD;
-                const int16_t cr = (actValid && relValid)
-                                       ? static_cast<int16_t>(act.act_qr[1] + act.cand_rel_qr[k][1])
-                                       : NON_SPATIAL_COORD;
+                if (!actValid || !relValid) {
+                    for (int w = 0; w < nActW; ++w) {
+                        const int j = activeW[w];
+                        sc.ca_dist[k][j] = 10u;
+                        sc.ca_dir[k][j]  = 6u;
+                    }
+                    sc.ca_dist[k][L_WORLD] = 10u;
+                    sc.ca_dir[k][L_WORLD]  = 6u;
+                    continue;
+                }
+                const int16_t cq = static_cast<int16_t>(act.act_qr[0] + act.cand_rel_qr[k][0]);
+                const int16_t cr = static_cast<int16_t>(act.act_qr[1] + act.cand_rel_qr[k][1]);
 
-                for (int j = 0; j < L_WORLD; ++j) {
+                for (int w = 0; w < nActW; ++w) {
+                    const int j = activeW[w];
                     ComputeHexBuckets(cq, cr,
                                       cache.snapshot.hex_qr[j][0], cache.snapshot.hex_qr[j][1],
                                       mapW, wrapX, sc.ca_dist[k][j], sc.ca_dir[k][j]);
@@ -1655,36 +2423,36 @@ public:
                 const float* W_ca_k = al.ca_kv_w;
                 const float* W_ca_v = al.ca_kv_w + static_cast<size_t>(d) * static_cast<size_t>(d);
 
-                // (a) Masked Candidate-to-Candidate Self-Attention
-                for (int k = 0; k < K; ++k) {
-                    if (act.legal_mask[k] == 0u) continue;
-                    kernels::RMSNorm(sc.c_buf[k], al.norm_sa, sc.cn_buf[k], d);
-                    kernels::Gemv(W_sa_q, sc.cn_buf[k], NULL, sc.cq_buf[k], d, d);
-                    kernels::Gemv(W_sa_k, sc.cn_buf[k], NULL, sc.ck_buf[k], d, d);
-                    kernels::Gemv(W_sa_v, sc.cn_buf[k], NULL, sc.cv_buf[k], d, d);
+                // (a) Masked Candidate-to-Candidate Self-Attention (batched SgemmRowMajor)
+                for (int a = 0; a < nActC; ++a) {
+                    kernels::RMSNorm(sc.c_buf[activeC[a]], al.norm_sa, sc.cn_buf[a], d);
                 }
-                for (int k = 0; k < K; ++k) {
-                    if (act.legal_mask[k] == 0u) continue;
-                    std::memset(sc.c_attn_out[k], 0, static_cast<size_t>(d) * sizeof(float));
+                kernels::SgemmRowMajor(sc.cn_buf[0], W_sa_q, NULL, sc.cq_buf[0], nActC, d, d, MAX_D_MODEL, d, MAX_D_MODEL, false);
+                kernels::SgemmRowMajor(sc.cn_buf[0], W_sa_k, NULL, sc.ck_buf[0], nActC, d, d, MAX_D_MODEL, d, MAX_D_MODEL, false);
+                kernels::SgemmRowMajor(sc.cn_buf[0], W_sa_v, NULL, sc.cv_buf[0], nActC, d, d, MAX_D_MODEL, d, MAX_D_MODEL, false);
+
+                for (int a = 0; a < nActC; ++a) {
+                    std::memset(sc.c_attn_out[a], 0, static_cast<size_t>(d) * sizeof(float));
                     for (int h = 0; h < nh; ++h) {
                         const int hoff = h * dh;
                         float sa_scores[MAX_CANDS];
-                        for (int j = 0; j < K; ++j) {
-                            if (act.legal_mask[j] == 0u) {
-                                sa_scores[j] = MASK_NEG_INF;
-                            } else {
-                                sa_scores[j] = kernels::Dot(sc.cq_buf[k] + hoff, sc.ck_buf[j] + hoff, dh) * inv_sqrt_dh;
-                            }
+                        for (int b = 0; b < nActC; ++b) {
+                            sa_scores[b] = kernels::Dot(sc.cq_buf[a] + hoff, sc.ck_buf[b] + hoff, dh) * inv_sqrt_dh;
                         }
-                        kernels::MaskedSoftmaxInPlace(sa_scores, act.legal_mask, K);
-                        float* out_h = sc.c_attn_out[k] + hoff;
-                        for (int j = 0; j < K; ++j) {
-                            if (sa_scores[j] > 0.0f) {
-                                kernels::Axpy(sa_scores[j], sc.cv_buf[j] + hoff, out_h, dh);
+                        kernels::SoftmaxInPlace(sa_scores, nActC);
+                        float* out_h = sc.c_attn_out[a] + hoff;
+                        for (int b = 0; b < nActC; ++b) {
+                            if (sa_scores[b] > 0.0f) {
+                                kernels::Axpy(sa_scores[b], sc.cv_buf[b] + hoff, out_h, dh);
                             }
                         }
                     }
-                    kernels::GemvAccum(al.sa_out, sc.c_attn_out[k], sc.c_buf[k], d, d);
+                }
+                kernels::SgemmRowMajor(sc.c_attn_out[0], al.sa_out, NULL, sc.cn_buf[0], nActC, d, d, MAX_D_MODEL, d, MAX_D_MODEL, false);
+                for (int a = 0; a < nActC; ++a) {
+                    float* dst = sc.c_buf[activeC[a]];
+                    const float* src = sc.cn_buf[a];
+                    for (int j = 0; j < d; ++j) dst[j] += src[j];
                 }
 
                 // (b) Candidate-to-World (+ live [ACT]) Cross-Attention
@@ -1693,55 +2461,74 @@ public:
                 kernels::Gemv(W_ca_k, tmp1, NULL, sc.ca_k_act, d, d);
                 kernels::Gemv(W_ca_v, tmp1, NULL, sc.ca_v_act, d, d);
 
-                for (int k = 0; k < K; ++k) {
-                    if (act.legal_mask[k] == 0u) continue;
-                    kernels::RMSNorm(sc.c_buf[k], al.norm_ca_q, sc.cn_buf[k], d);
-                    kernels::Gemv(al.ca_q, sc.cn_buf[k], NULL, sc.cq_buf[k], d, d);
-                    std::memset(sc.c_attn_out[k], 0, static_cast<size_t>(d) * sizeof(float));
+                for (int a = 0; a < nActC; ++a) {
+                    kernels::RMSNorm(sc.c_buf[activeC[a]], al.norm_ca_q, sc.cn_buf[a], d);
+                }
+                kernels::SgemmRowMajor(sc.cn_buf[0], al.ca_q, NULL, sc.cq_buf[0], nActC, d, d, MAX_D_MODEL, d, MAX_D_MODEL, false);
+
+                const int nActWPlusAct = nActW + 1;
+                for (int a = 0; a < nActC; ++a) {
+                    const int k = activeC[a];
+                    std::memset(sc.c_attn_out[a], 0, static_cast<size_t>(d) * sizeof(float));
 
                     for (int h = 0; h < nh; ++h) {
                         const int hoff = h * dh;
-                        const float* qh = sc.cq_buf[k] + hoff;
+                        const float* qh = sc.cq_buf[a] + hoff;
                         const float* b_geom_h = al.ca_hex_bias_geom +
                             static_cast<size_t>(h) * (NUM_DIST_BUCKETS * NUM_DIR_SECTORS);
 
-                        for (int j = 0; j < L_WORLD; ++j) {
-                            if (sc.ca_mask[j] == 0u) {
-                                sc.ca_scores[j] = MASK_NEG_INF;
-                                continue;
-                            }
+                        for (int w = 0; w < nActW; ++w) {
+                            const int j = activeW[w];
                             const float dot = kernels::Dot(qh, cache.K_ca[l][j] + hoff, dh) * inv_sqrt_dh;
                             const int gidx = static_cast<int>(sc.ca_dist[k][j]) * NUM_DIR_SECTORS +
                                              static_cast<int>(sc.ca_dir[k][j]);
-                            sc.ca_scores[j] = dot + b_geom_h[gidx];
+                            sc.ca_scores[w] = dot + b_geom_h[gidx];
                         }
                         {
                             const float dot = kernels::Dot(qh, sc.ca_k_act + hoff, dh) * inv_sqrt_dh;
                             const int gidx = static_cast<int>(sc.ca_dist[k][L_WORLD]) * NUM_DIR_SECTORS +
                                              static_cast<int>(sc.ca_dir[k][L_WORLD]);
-                            sc.ca_scores[L_WORLD] = dot + b_geom_h[gidx];
+                            sc.ca_scores[nActW] = dot + b_geom_h[gidx];
                         }
 
-                        kernels::MaskedSoftmaxInPlace(sc.ca_scores, sc.ca_mask, L_WORLD_PLUS_ACT);
-                        float* out_h = sc.c_attn_out[k] + hoff;
-                        for (int j = 0; j < L_WORLD; ++j) {
-                            if (sc.ca_scores[j] > 0.0f) {
-                                kernels::Axpy(sc.ca_scores[j], cache.V_ca[l][j] + hoff, out_h, dh);
+                        kernels::SoftmaxInPlace(sc.ca_scores, nActWPlusAct);
+                        float* out_h = sc.c_attn_out[a] + hoff;
+                        for (int w = 0; w < nActW; ++w) {
+                            if (sc.ca_scores[w] > 0.0f) {
+                                kernels::Axpy(sc.ca_scores[w], cache.V_ca[l][activeW[w]] + hoff, out_h, dh);
                             }
                         }
-                        if (sc.ca_scores[L_WORLD] > 0.0f) {
-                            kernels::Axpy(sc.ca_scores[L_WORLD], sc.ca_v_act + hoff, out_h, dh);
+                        if (sc.ca_scores[nActW] > 0.0f) {
+                            kernels::Axpy(sc.ca_scores[nActW], sc.ca_v_act + hoff, out_h, dh);
                         }
                     }
-                    kernels::GemvAccum(al.ca_out, sc.c_attn_out[k], sc.c_buf[k], d, d);
+                }
+                kernels::SgemmRowMajor(sc.c_attn_out[0], al.ca_out, NULL, sc.cn_buf[0], nActC, d, d, MAX_D_MODEL, d, MAX_D_MODEL, false);
+                for (int a = 0; a < nActC; ++a) {
+                    float* dst = sc.c_buf[activeC[a]];
+                    const float* src = sc.cn_buf[a];
+                    for (int j = 0; j < d; ++j) dst[j] += src[j];
                 }
 
-                // (c) SwiGLU FFN
-                for (int k = 0; k < K; ++k) {
-                    if (act.legal_mask[k] == 0u) continue;
-                    kernels::RMSNorm(sc.c_buf[k], al.norm_ffn, sc.cn_buf[k], d);
-                    kernels::SwiGLUResidual(sc.cn_buf[k], al.w_gate, al.w_up, al.w_down,
-                                            sc.ffn_gate, sc.ffn_up, sc.c_buf[k], d, dfa);
+                // (c) Batched 4-row tiled SwiGLU FFN
+                for (int a = 0; a < nActC; ++a) {
+                    kernels::RMSNorm(sc.c_buf[activeC[a]], al.norm_ffn, sc.cn_buf[a], d);
+                }
+                for (int a = 0; a < nActC; a += 4) {
+                    const int tm = (nActC - a >= 4) ? 4 : (nActC - a);
+                    kernels::SgemmRowMajor(sc.cn_buf[a], al.w_gate, NULL, sc.ffn_gate_tile[0], tm, dfa, d, MAX_D_MODEL, d, MAX_D_FFN, false);
+                    kernels::SgemmRowMajor(sc.cn_buf[a], al.w_up,   NULL, sc.ffn_up_tile[0],   tm, dfa, d, MAX_D_MODEL, d, MAX_D_FFN, false);
+                    for (int r = 0; r < tm; ++r) {
+                        for (int j = 0; j < dfa; ++j) {
+                            sc.ffn_gate_tile[r][j] = detail::SiLUF(sc.ffn_gate_tile[r][j]) * sc.ffn_up_tile[r][j];
+                        }
+                    }
+                    kernels::SgemmRowMajor(sc.ffn_gate_tile[0], al.w_down, NULL, sc.c_attn_out[a], tm, d, dfa, MAX_D_FFN, dfa, MAX_D_MODEL, false);
+                    for (int r = 0; r < tm; ++r) {
+                        float* dst = sc.c_buf[activeC[a + r]];
+                        const float* src = sc.c_attn_out[a + r];
+                        for (int j = 0; j < d; ++j) dst[j] += src[j];
+                    }
                 }
             }
         } else {
@@ -1765,39 +2552,63 @@ public:
                 // Precompute shared 5*D context projection ONCE per layer (exact algebra of fuse_proj[:, d:6d] * ctx)
                 kernels::GemvStrided(al.fuse_proj, 6 * d, d, sc.ds_ctx_5d, sc.ds_ctx_proj, d, 5 * d, false);
 
-                for (int k = 0; k < K; ++k) {
-                    if (act.legal_mask[k] == 0u) continue;
-                    // c += fuse_proj[:, 0:d] * c_norm[k] + ds_ctx_proj
-                    kernels::GemvStrided(al.fuse_proj, 6 * d, 0, sc.cn_buf[k], sc.c_buf[k], d, d, true);
-                    for (int j = 0; j < d; ++j) sc.c_buf[k][j] += sc.ds_ctx_proj[j];
-
-                    kernels::RMSNorm(sc.c_buf[k], al.norm_ffn, sc.cn_buf[k], d);
-                    kernels::SwiGLUResidual(sc.cn_buf[k], al.w_gate, al.w_up, al.w_down,
-                                            sc.ffn_gate, sc.ffn_up, sc.c_buf[k], d, dfa);
+                // Pack active cn_buf rows for batched fuse_proj[:, 0:d]
+                for (int a = 0; a < nActC; ++a) {
+                    std::memcpy(sc.cq_buf[a], sc.cn_buf[activeC[a]], static_cast<size_t>(d) * sizeof(float));
+                }
+                kernels::SgemmRowMajor(sc.cq_buf[0], al.fuse_proj, sc.ds_ctx_proj, sc.c_attn_out[0],
+                                       nActC, d, d, MAX_D_MODEL, 6 * d, MAX_D_MODEL, false);
+                for (int a = 0; a < nActC; ++a) {
+                    const int k = activeC[a];
+                    for (int j = 0; j < d; ++j) sc.c_buf[k][j] += sc.c_attn_out[a][j];
+                    kernels::RMSNorm(sc.c_buf[k], al.norm_ffn, sc.cn_buf[a], d);
+                }
+                for (int a = 0; a < nActC; a += 4) {
+                    const int tm = (nActC - a >= 4) ? 4 : (nActC - a);
+                    kernels::SgemmRowMajor(sc.cn_buf[a], al.w_gate, NULL, sc.ffn_gate_tile[0], tm, dfa, d, MAX_D_MODEL, d, MAX_D_FFN, false);
+                    kernels::SgemmRowMajor(sc.cn_buf[a], al.w_up,   NULL, sc.ffn_up_tile[0],   tm, dfa, d, MAX_D_MODEL, d, MAX_D_FFN, false);
+                    for (int r = 0; r < tm; ++r) {
+                        for (int j = 0; j < dfa; ++j) {
+                            sc.ffn_gate_tile[r][j] = detail::SiLUF(sc.ffn_gate_tile[r][j]) * sc.ffn_up_tile[r][j];
+                        }
+                    }
+                    kernels::SgemmRowMajor(sc.ffn_gate_tile[0], al.w_down, NULL, sc.c_attn_out[a], tm, d, dfa, MAX_D_FFN, dfa, MAX_D_MODEL, false);
+                    for (int r = 0; r < tm; ++r) {
+                        float* dst = sc.c_buf[activeC[a + r]];
+                        const float* src = sc.c_attn_out[a + r];
+                        for (int j = 0; j < d; ++j) dst[j] += src[j];
+                    }
                 }
             }
         }
 
-        // 4. Shared Scalar Logit Head + Bilinear [ACT] + Domain Temperature Scale
+        // 4. Shared Scalar Logit Head + Bilinear [ACT] + Domain Temperature Scale (batched SgemmRowMajor)
         kernels::Gemv(m_ptrs.act_q, sc.h_act, NULL, sc.q_act_bi, BILINEAR_DIM, d);
         const float inv_sqrt_bi = 1.0f / std::sqrt(static_cast<float>(BILINEAR_DIM));
         const float dom_scale   = detail::ClampF(m_ptrs.domain_temp_scale[sub], 0.10f, 4.0f);
 
         for (int k = 0; k < K; ++k) {
-            if (act.legal_mask[k] == 0u) {
-                out_logits[k] = MASK_NEG_INF;
-                continue;
+            out_logits[k] = MASK_NEG_INF;
+        }
+        if (nActC > 0) {
+            for (int a = 0; a < nActC; ++a) {
+                const int k = activeC[a];
+                kernels::RMSNorm(sc.c_buf[k], m_ptrs.logit_norm, sc.cn_buf[a], d);
+                std::memcpy(sc.ck_buf[a], sc.c_buf[k], static_cast<size_t>(d) * sizeof(float));
             }
-            kernels::RMSNorm(sc.c_buf[k], m_ptrs.logit_norm, sc.cn_buf[k], d);
-            kernels::Gemv(m_ptrs.logit_hid_w, sc.cn_buf[k], m_ptrs.logit_hid_b, sc.head_hid, d, d);
-            for (int j = 0; j < d; ++j) sc.head_hid[j] = detail::SiLUF(sc.head_hid[j]);
-            const float mlp_logit = kernels::Dot(m_ptrs.logit_out_w, sc.head_hid, d) + m_ptrs.logit_out_b[0];
-
+            kernels::SgemmRowMajor(sc.cn_buf[0], m_ptrs.logit_hid_w, m_ptrs.logit_hid_b,
+                                   sc.c_attn_out[0], nActC, d, d, MAX_D_MODEL, d, MAX_D_MODEL, false);
             // Note: pure_civformer.py applies cand_k directly to c (post-decoder)
-            kernels::Gemv(m_ptrs.cand_k, sc.c_buf[k], NULL, sc.k_cand_bi, BILINEAR_DIM, d);
-            const float bilin = kernels::Dot(sc.q_act_bi, sc.k_cand_bi, BILINEAR_DIM) * inv_sqrt_bi;
-
-            out_logits[k] = (mlp_logit + bilin) * dom_scale;
+            kernels::SgemmRowMajor(sc.ck_buf[0], m_ptrs.cand_k, NULL,
+                                   sc.cq_buf[0], nActC, BILINEAR_DIM, d, MAX_D_MODEL, d, MAX_D_MODEL, false);
+            for (int a = 0; a < nActC; ++a) {
+                const int k = activeC[a];
+                float* hid = sc.c_attn_out[a];
+                for (int j = 0; j < d; ++j) hid[j] = detail::SiLUF(hid[j]);
+                const float mlp_logit = kernels::Dot(m_ptrs.logit_out_w, hid, d) + m_ptrs.logit_out_b[0];
+                const float bilin     = kernels::Dot(sc.q_act_bi, sc.cq_buf[a], BILINEAR_DIM) * inv_sqrt_bi;
+                out_logits[k] = (mlp_logit + bilin) * dom_scale;
+            }
         }
 
         return true;
@@ -1924,8 +2735,20 @@ private:
         const float* domain_temp_scale;
     };
 
+    void UnmapWeights() {
+#if defined(__linux__) || defined(__APPLE__)
+        if (m_mmapBase != NULL && m_mmapLen > 0) {
+            ::munmap(m_mmapBase, m_mmapLen);
+        }
+#endif
+        m_mmapBase     = NULL;
+        m_mmapLen      = 0;
+        m_weightsPtr   = NULL;
+        m_weightsCount = 0;
+    }
+
     void BindWeightPointers() {
-        const float* p = &m_weights[0];
+        const float* p = m_weightsPtr;
         const size_t d    = m_hdr.d_model;
         const size_t nh   = m_hdr.n_heads;
         const size_t nw   = m_hdr.world_layers;
@@ -2072,9 +2895,16 @@ private:
         m_ptrs.domain_temp_scale = take(nsub);
     }
 
+    PureCivFormerInference(const PureCivFormerInference&);
+    PureCivFormerInference& operator=(const PureCivFormerInference&);
+
     bool                     m_loaded;
     CVFCHeader               m_hdr;
     std::vector<float>       m_weights;
+    void*                    m_mmapBase;
+    size_t                   m_mmapLen;
+    const float*             m_weightsPtr;
+    size_t                   m_weightsCount;
     WeightPtrs               m_ptrs;
     mutable InferenceScratch m_scratch;
 };
@@ -2177,13 +3007,16 @@ public:
         if (m_fp == NULL) return false;
         m_path = path;
         m_attemptedAutoOpen = true;
+        m_stageBuf.clear();
+        if (m_stageBuf.capacity() < FCT1_STAGE_CAPACITY) {
+            m_stageBuf.reserve(FCT1_STAGE_CAPACITY);
+        }
         m_hdr = FCT1Header();
         m_hdr.feat_dtype = (featDtype == FCT1_DTYPE_FP32) ? FCT1_DTYPE_FP32 : FCT1_DTYPE_FP16;
-        if (std::fwrite(&m_hdr, sizeof(m_hdr), 1, m_fp) != 1) {
+        if (!StageAppendLocked(&m_hdr, sizeof(m_hdr))) {
             CloseLocked();
             return false;
         }
-        m_bytesWritten += sizeof(m_hdr);
         ResetEpochTrackingLocked();
         return true;
     }
@@ -2195,6 +3028,7 @@ public:
 
     void Flush() {
         std::lock_guard<std::mutex> lock(m_mtx);
+        FlushStageLocked();
         if (m_fp != NULL) std::fflush(m_fp);
     }
 
@@ -2249,15 +3083,16 @@ public:
         std::lock_guard<std::mutex> lock(m_mtx);
         if (!EnsureOpenLocked()) return false;
         const uint32_t ftype = static_cast<uint32_t>(FCT1_FRAME_OUTCOME);
-        if (std::fwrite(&ftype, sizeof(ftype), 1, m_fp) != 1 ||
-            std::fwrite(&out, sizeof(out), 1, m_fp) != 1) {
+        if (!StageAppendLocked(&ftype, sizeof(ftype)) ||
+            !StageAppendLocked(&out, sizeof(out))) {
             return false;
         }
-        m_bytesWritten += sizeof(ftype) + sizeof(out);
-        return true;
+        return FlushStageLocked();
     }
 
 private:
+    static const size_t FCT1_STAGE_CAPACITY = 65536u; // 64 KB contiguous staging buffer
+
     FCT1Recorder()
         : m_fp(NULL),
           m_path(),
@@ -2265,7 +3100,9 @@ private:
           m_worldsWritten(0ULL),
           m_decisionsWritten(0ULL),
           m_bytesWritten(0ULL),
-          m_attemptedAutoOpen(false) {
+          m_attemptedAutoOpen(false),
+          m_stageBuf() {
+        m_stageBuf.reserve(FCT1_STAGE_CAPACITY);
         ResetEpochTrackingLocked();
     }
 
@@ -2280,12 +3117,42 @@ private:
         }
     }
 
+    bool FlushStageLocked() {
+        if (m_stageBuf.empty()) return true;
+        if (m_fp == NULL) {
+            m_stageBuf.clear();
+            return false;
+        }
+        const size_t n = m_stageBuf.size();
+        const size_t written = std::fwrite(&m_stageBuf[0], 1, n, m_fp);
+        m_stageBuf.clear();
+        return written == n;
+    }
+
+    bool StageAppendLocked(const void* data, size_t len) {
+        if (len == 0u) return true;
+        if (m_stageBuf.size() + len > FCT1_STAGE_CAPACITY && !m_stageBuf.empty()) {
+            if (!FlushStageLocked()) return false;
+        }
+        if (len >= FCT1_STAGE_CAPACITY) {
+            if (std::fwrite(data, 1, len, m_fp) != len) return false;
+            m_bytesWritten += static_cast<uint64_t>(len);
+            return true;
+        }
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        m_stageBuf.insert(m_stageBuf.end(), p, p + len);
+        m_bytesWritten += static_cast<uint64_t>(len);
+        return true;
+    }
+
     void CloseLocked() {
         if (m_fp != NULL) {
+            FlushStageLocked();
             std::fflush(m_fp);
             std::fclose(m_fp);
             m_fp = NULL;
         }
+        m_stageBuf.clear();
         m_path.clear();
     }
 
@@ -2298,12 +3165,15 @@ private:
         m_fp = std::fopen(envPath, "wb");
         if (m_fp == NULL) return false;
         m_path = envPath;
+        m_stageBuf.clear();
+        if (m_stageBuf.capacity() < FCT1_STAGE_CAPACITY) {
+            m_stageBuf.reserve(FCT1_STAGE_CAPACITY);
+        }
         m_hdr = FCT1Header();
-        if (std::fwrite(&m_hdr, sizeof(m_hdr), 1, m_fp) != 1) {
+        if (!StageAppendLocked(&m_hdr, sizeof(m_hdr))) {
             CloseLocked();
             return false;
         }
-        m_bytesWritten += sizeof(m_hdr);
         ResetEpochTrackingLocked();
         return true;
     }
@@ -2315,17 +3185,14 @@ private:
             while (pos < n) {
                 const int chunk = (n - pos > 64) ? 64 : (n - pos);
                 for (int i = 0; i < chunk; ++i) tmp[i] = detail::FloatToHalf(src[pos + i]);
-                if (std::fwrite(tmp, sizeof(uint16_t), static_cast<size_t>(chunk), m_fp) != static_cast<size_t>(chunk)) {
+                if (!StageAppendLocked(tmp, static_cast<size_t>(chunk) * sizeof(uint16_t))) {
                     return false;
                 }
-                m_bytesWritten += static_cast<uint64_t>(chunk) * sizeof(uint16_t);
                 pos += chunk;
             }
             return true;
         }
-        if (std::fwrite(src, sizeof(float), static_cast<size_t>(n), m_fp) != static_cast<size_t>(n)) return false;
-        m_bytesWritten += static_cast<uint64_t>(n) * sizeof(float);
-        return true;
+        return StageAppendLocked(src, static_cast<size_t>(n) * sizeof(float));
     }
 
     bool WriteWorldFrameLocked(const WorldTokenSnapshot64& snap,
@@ -2364,16 +3231,14 @@ private:
             }
         }
 
-        if (std::fwrite(&ftype, sizeof(ftype), 1, m_fp) != 1 ||
-            std::fwrite(&meta, sizeof(meta), 1, m_fp) != 1 ||
-            std::fwrite(snap.type_id, 1, L_WORLD, m_fp) != L_WORLD ||
-            std::fwrite(snap.mask, 1, L_WORLD, m_fp) != L_WORLD ||
-            std::fwrite(snap.hex_qr, sizeof(int16_t), L_WORLD * 2, m_fp) != L_WORLD * 2 ||
-            std::fwrite(rel_packed, 1, sizeof(rel_packed), m_fp) != sizeof(rel_packed)) {
+        if (!StageAppendLocked(&ftype, sizeof(ftype)) ||
+            !StageAppendLocked(&meta, sizeof(meta)) ||
+            !StageAppendLocked(snap.type_id, L_WORLD) ||
+            !StageAppendLocked(snap.mask, L_WORLD) ||
+            !StageAppendLocked(snap.hex_qr, L_WORLD * 2 * sizeof(int16_t)) ||
+            !StageAppendLocked(rel_packed, sizeof(rel_packed))) {
             return false;
         }
-        m_bytesWritten += sizeof(ftype) + sizeof(meta) + L_WORLD + L_WORLD +
-                          L_WORLD * 2 * sizeof(int16_t) + sizeof(rel_packed);
 
         for (int i = 0; i < L_WORLD; ++i) {
             if (snap.mask[i] != 0u) {
@@ -2420,20 +3285,18 @@ private:
         meta.log_prob       = dec.log_prob;
         meta.value_est      = dec.value_est;
 
-        if (std::fwrite(&ftype, sizeof(ftype), 1, m_fp) != 1 ||
-            std::fwrite(&meta, sizeof(meta), 1, m_fp) != 1) {
+        if (!StageAppendLocked(&ftype, sizeof(ftype)) ||
+            !StageAppendLocked(&meta, sizeof(meta))) {
             return false;
         }
-        m_bytesWritten += sizeof(ftype) + sizeof(meta);
 
         if (!WriteFloatVecLocked(dec.act_feat, D_ACT)) return false;
         if (K > 0) {
-            if (std::fwrite(dec.cand_verb, 1, static_cast<size_t>(K), m_fp) != static_cast<size_t>(K) ||
-                std::fwrite(dec.cand_ptr, 1, static_cast<size_t>(K), m_fp) != static_cast<size_t>(K) ||
-                std::fwrite(dec.cand_rel_qr, sizeof(int16_t) * 2, static_cast<size_t>(K), m_fp) != static_cast<size_t>(K)) {
+            if (!StageAppendLocked(dec.cand_verb, static_cast<size_t>(K)) ||
+                !StageAppendLocked(dec.cand_ptr, static_cast<size_t>(K)) ||
+                !StageAppendLocked(dec.cand_rel_qr, static_cast<size_t>(K) * sizeof(int16_t) * 2)) {
                 return false;
             }
-            m_bytesWritten += static_cast<uint64_t>(K) * (1 + 1 + 4);
             for (int k = 0; k < K; ++k) {
                 if (!WriteFloatVecLocked(dec.cand_feat[k], D_CAND)) return false;
             }
@@ -2445,16 +3308,17 @@ private:
     FCT1Recorder(const FCT1Recorder&);
     FCT1Recorder& operator=(const FCT1Recorder&);
 
-    mutable std::mutex m_mtx;
-    std::FILE*         m_fp;
-    std::string        m_path;
-    FCT1Header         m_hdr;
-    uint64_t           m_worldsWritten;
-    uint64_t           m_decisionsWritten;
-    uint64_t           m_bytesWritten;
-    bool               m_attemptedAutoOpen;
-    bool               m_hasWrittenEpoch[CivFC::MAX_SEATS];
-    uint32_t           m_lastWrittenEpoch[CivFC::MAX_SEATS];
+    mutable std::mutex   m_mtx;
+    std::FILE*           m_fp;
+    std::string          m_path;
+    FCT1Header           m_hdr;
+    uint64_t             m_worldsWritten;
+    uint64_t             m_decisionsWritten;
+    uint64_t             m_bytesWritten;
+    bool                 m_attemptedAutoOpen;
+    bool                 m_hasWrittenEpoch[CivFC::MAX_SEATS];
+    uint32_t             m_lastWrittenEpoch[CivFC::MAX_SEATS];
+    std::vector<uint8_t> m_stageBuf;
 };
 
 struct FCT1ParsedFile {
@@ -2803,7 +3667,11 @@ inline int ResolveCandidatePointerTyped(const WorldEncodeCache& cache,
                                         int16_t cr) {
     switch (sub) {
     case CivFC::SUB_DIPLOMACY_PROACTIVE:
+#ifdef MAX_CIV_PLAYERS
         return (c.sub_id >= 0 && c.sub_id < MAX_CIV_PLAYERS)
+#else
+        return (c.sub_id >= 0 && c.sub_id < CivFC::MAX_SEATS)
+#endif
             ? cache.ResolvePointerSlotTyped(WorldEncodeCache::PTR_PLAYER, c.sub_id, NON_SPATIAL_COORD, NON_SPATIAL_COORD)
             : -1;
     case CivFC::SUB_CITY_COMBAT:
@@ -2847,39 +3715,110 @@ public:
     void ResetAllSeats() {
         for (int i = 0; i < CivFC::MAX_SEATS; ++i) {
             m_caches[i].Reset();
+            m_lastActionKeys[i].valid = false;
         }
     }
 
-    bool EnsureLoadedAndRegisteredFromEnv() {
+    int GetCachedSettleSiteCount(int seat, int expectedTurn = -1) const {
+        if (seat < 0 || seat >= CivFC::MAX_SEATS) return -1;
+        const WorldEncodeCache::SettleSitesSlotCache& sc = m_caches[seat].settle_cache;
+        if (!sc.valid) return -1;
+        if (expectedTurn >= 0 && sc.turn != expectedTurn) return -1;
+        return sc.num_sites;
+    }
+
+    // Explicit load/hot-reload API for resident workers and tests.
+    bool LoadModel(const std::string& weightsPath,
+                   const std::string& oppWeightsPath = std::string(),
+                   bool forceReload = false) {
         std::lock_guard<std::mutex> lock(m_mtx);
-        if (m_model.IsLoaded()) return true;
+        if (weightsPath.empty()) return false;
+        const bool needMain = forceReload || !m_model.IsLoaded() || (weightsPath != m_loadedWeightsPath);
+        if (needMain) {
+            if (!m_model.LoadFromFile(weightsPath)) {
+                return false;
+            }
+            m_loadedWeightsPath = weightsPath;
+            for (int i = 0; i < CivFC::MAX_SEATS; ++i) m_lastActionKeys[i].valid = false;
+        }
+        const bool needOpp = forceReload || (oppWeightsPath != m_loadedOppWeightsPath);
+        if (needOpp) {
+            if (!oppWeightsPath.empty()) {
+                if (!m_oppModel.LoadFromFile(oppWeightsPath)) {
+                    return false;
+                }
+                m_loadedOppWeightsPath = oppWeightsPath;
+            } else {
+                m_oppModel.Unload();
+                m_loadedOppWeightsPath.clear();
+            }
+        }
+        m_recordSeat0Only = m_oppModel.IsLoaded();
+        const char* rec0Env = std::getenv("CIV5_FC_RECORD_SEAT0_ONLY");
+        if (rec0Env != NULL && rec0Env[0] == '1') {
+            m_recordSeat0Only = true;
+        }
+        CivFC::GetDefaultBrain().SetNeuralScorer(&FullControlNetRuntime::ScoreForFullControl, this);
+        return true;
+    }
+
+    // Hot-reload aware env loader: detects changed CIV5_FC_WEIGHTS / CIV5_FC_OPP_WEIGHTS
+    // across episodes in persistent resident workers without leaking mmap/heap buffers!
+    bool EnsureLoadedAndRegisteredFromEnv(bool forceReload = false) {
+        std::lock_guard<std::mutex> lock(m_mtx);
         std::string weightsPathStr;
         const char* weightsPathEnv = std::getenv("CIV5_FC_WEIGHTS");
         bool usedMacDefault = false;
         if (weightsPathEnv != NULL && weightsPathEnv[0] != '\0') {
             weightsPathStr = weightsPathEnv;
-        } else {
+        } else if (!m_model.IsLoaded() || forceReload) {
             weightsPathStr = CivFC::detail::DefaultMacFCWeightsPath();
             usedMacDefault = !weightsPathStr.empty();
+        } else {
+            // Already loaded programmatically (e.g. LoadAndRegister) and no CIV5_FC_WEIGHTS override set.
+            return true;
         }
-        if (weightsPathStr.empty()) return false;
-        if (!m_model.LoadFromFile(weightsPathStr.c_str())) {
-            if (!usedMacDefault) {
-                std::fprintf(stderr, "[FC-NET-ERROR] failed to load CIV5_FC_WEIGHTS: %s\n", weightsPathStr.c_str());
-            }
-            return false;
-        }
-        // Per-Seat Historical PFSP League Self-Play: optional 2nd 8.37 MiB opponent weight buffer for Seats 1..5!
-        // Hard-fail if explicitly requested opponent weights fail to load (NEVER silently degrade H2H into self-play!).
+
+        std::string oppWeightsStr;
         const char* oppWeightsEnv = std::getenv("CIV5_FC_OPP_WEIGHTS");
         if (oppWeightsEnv != NULL && oppWeightsEnv[0] != '\0') {
-            if (m_oppModel.LoadFromFile(oppWeightsEnv)) {
-                m_recordSeat0Only = true;
-            } else {
-                std::fprintf(stderr, "[FC-NET-FATAL] failed to load CIV5_FC_OPP_WEIGHTS: %s\n", oppWeightsEnv);
+            oppWeightsStr = oppWeightsEnv;
+        }
+
+        const bool mainChanged = forceReload || !m_model.IsLoaded() || (weightsPathStr != m_loadedWeightsPath);
+        const bool oppChanged  = forceReload || (oppWeightsStr != m_loadedOppWeightsPath);
+        if (!mainChanged && !oppChanged) {
+            return true;
+        }
+
+        if (weightsPathStr.empty()) return false;
+        if (mainChanged) {
+            if (!m_model.LoadFromFile(weightsPathStr)) {
+                if (!usedMacDefault) {
+                    std::fprintf(stderr, "[FC-NET-ERROR] failed to load CIV5_FC_WEIGHTS: %s\n", weightsPathStr.c_str());
+                }
                 return false;
             }
+            m_loadedWeightsPath = weightsPathStr;
+            for (int i = 0; i < CivFC::MAX_SEATS; ++i) m_lastActionKeys[i].valid = false;
         }
+
+        // Per-Seat Historical PFSP League Self-Play: optional 2nd 8.37 MiB opponent weight buffer for Seats 1..5!
+        // Hard-fail if explicitly requested opponent weights fail to load (NEVER silently degrade H2H into self-play!).
+        if (oppChanged) {
+            if (!oppWeightsStr.empty()) {
+                if (!m_oppModel.LoadFromFile(oppWeightsStr)) {
+                    std::fprintf(stderr, "[FC-NET-FATAL] failed to load CIV5_FC_OPP_WEIGHTS: %s\n", oppWeightsStr.c_str());
+                    return false;
+                }
+                m_loadedOppWeightsPath = oppWeightsStr;
+            } else {
+                m_oppModel.Unload();
+                m_loadedOppWeightsPath.clear();
+            }
+        }
+
+        m_recordSeat0Only = m_oppModel.IsLoaded();
         const char* rec0Env = std::getenv("CIV5_FC_RECORD_SEAT0_ONLY");
         if (rec0Env != NULL && rec0Env[0] == '1') {
             m_recordSeat0Only = true;
@@ -2911,10 +3850,7 @@ public:
     }
 
     bool LoadAndRegister(const std::string& weightsPath) {
-        std::lock_guard<std::mutex> lock(m_mtx);
-        if (!m_model.LoadFromFile(weightsPath)) return false;
-        CivFC::GetDefaultBrain().SetNeuralScorer(&FullControlNetRuntime::ScoreForFullControl, this);
-        return true;
+        return LoadModel(weightsPath, std::string(), true);
     }
 
     // Exact CivFC::NeuralScorerFn adapter (strictly ignores Candidate::prior_score).
@@ -2959,21 +3895,38 @@ public:
             }
         }
 
-        const int mapW   = (cache.snapshot.wrap_x != 0u && cache.snapshot.map_w > 0)
-                               ? static_cast<int>(cache.snapshot.map_w)
-                               : 0;
-        const bool wrapX = (mapW > 0);
+        const int seatIdx = (ctx.seat >= 0 && ctx.seat < CivFC::MAX_SEATS) ? ctx.seat : 0;
+        CachedActionKey& key = self->m_lastActionKeys[seatIdx];
+        key.valid = false;
 
-        int offset = 0;
-        while (offset < num_cands) {
-            const int chunk = (num_cands - offset > MAX_CANDS) ? MAX_CANDS : (num_cands - offset);
-            ActionInputs act;
-            BuildActionInputsForCache(cache, ctx, cands + offset, chunk, act);
-
-            if (!seatModel.ScoreActions(cache, act, out_logits + offset)) {
+        if (num_cands <= MAX_CANDS) {
+            // Fast path (always taken by SelectCandidateDetailed): build directly into
+            // m_lastActionInputs[seat] so OnDecisionSelected reuses it with zero duplicate work!
+            ActionInputs& act = self->m_lastActionInputs[seatIdx];
+            act.Clear();
+            BuildActionInputsForCache(cache, ctx, cands, num_cands, act);
+            if (!seatModel.ScoreActions(cache, act, out_logits)) {
                 return false;
             }
-            offset += chunk;
+            key.valid          = true;
+            key.world_epoch_id = cache.snapshot.world_epoch_id;
+            key.turn           = ctx.turn;
+            key.sub_id         = static_cast<int32_t>(ctx.sub);
+            key.actor_id       = ctx.actor_id;
+            key.num_cands      = num_cands;
+            key.cands_ptr      = cands;
+        } else {
+            int offset = 0;
+            while (offset < num_cands) {
+                const int chunk = (num_cands - offset > MAX_CANDS) ? MAX_CANDS : (num_cands - offset);
+                ActionInputs act;
+                BuildActionInputsForCache(cache, ctx, cands + offset, chunk, act);
+
+                if (!seatModel.ScoreActions(cache, act, out_logits + offset)) {
+                    return false;
+                }
+                offset += chunk;
+            }
         }
         ++cache.total_action_scores;
         return true;
@@ -3060,8 +4013,24 @@ public:
         // League PFSP: when Seats 1..5 run historical CIV5_FC_OPP_WEIGHTS, record ONLY Seat 0 on-policy!
         if (self->m_recordSeat0Only && ctx.seat != 0) return;
         const WorldEncodeCache& cache = self->SeatCache(ctx.seat);
-        ActionInputs act;
-        BuildActionInputsForCache(cache, ctx, cands, num_cands, act);
+        const int seatIdx = (ctx.seat >= 0 && ctx.seat < CivFC::MAX_SEATS) ? ctx.seat : 0;
+        CachedActionKey& key = self->m_lastActionKeys[seatIdx];
+        ActionInputs localAct;
+        const ActionInputs* pAct = NULL;
+        if (used_neural && key.valid &&
+            key.world_epoch_id == cache.snapshot.world_epoch_id &&
+            key.turn == ctx.turn &&
+            key.sub_id == static_cast<int32_t>(ctx.sub) &&
+            key.actor_id == ctx.actor_id &&
+            key.num_cands == num_cands &&
+            key.cands_ptr == cands) {
+            pAct = &self->m_lastActionInputs[seatIdx];
+            key.valid = false; // consume once
+        } else {
+            BuildActionInputsForCache(cache, ctx, cands, num_cands, localAct);
+            pAct = &localAct;
+        }
+        const ActionInputs& act = *pAct;
 
         FCT1DecisionRecord dec;
         dec.world_epoch_id = cache.snapshot.world_epoch_id;
@@ -3147,6 +4116,25 @@ public:
     }
 
 private:
+    struct CachedActionKey {
+        bool        valid;
+        uint32_t    world_epoch_id;
+        int32_t     turn;
+        int32_t     sub_id;
+        int32_t     actor_id;
+        int32_t     num_cands;
+        const void* cands_ptr;
+
+        CachedActionKey()
+            : valid(false),
+              world_epoch_id(0u),
+              turn(-1),
+              sub_id(-1),
+              actor_id(-1),
+              num_cands(0),
+              cands_ptr(NULL) {}
+    };
+
     FullControlNetRuntime() : m_recordSeat0Only(false) {}
     FullControlNetRuntime(const FullControlNetRuntime&);
     FullControlNetRuntime& operator=(const FullControlNetRuntime&);
@@ -3154,9 +4142,18 @@ private:
     mutable std::mutex     m_mtx;
     PureCivFormerInference m_model;
     PureCivFormerInference m_oppModel;
+    std::string            m_loadedWeightsPath;
+    std::string            m_loadedOppWeightsPath;
     bool                   m_recordSeat0Only;
     WorldEncodeCache       m_caches[CivFC::MAX_SEATS];
+    ActionInputs           m_lastActionInputs[CivFC::MAX_SEATS];
+    CachedActionKey        m_lastActionKeys[CivFC::MAX_SEATS];
 };
+
+// Reusable accessor for Empire / Units subsystems (returns -1 if not yet cached for seat/turn, else 0..COUNT_SETTLE).
+inline int GetCachedSettleSiteCount(int seat, int expectedTurn = -1) {
+    return FullControlNetRuntime::Instance().GetCachedSettleSiteCount(seat, expectedTurn);
+}
 
 // ============================================================================
 // Civ 5 Engine Strict Human-FoW L=64 World Tokenizer
@@ -3909,194 +4906,252 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
     }
 
     // Slot 57: [CIV_TRAIT] — 24 factual BNW Civilization Abilities from equal.db (V18; Leader Personality kept isolated for v19!)
+    // Dirty-tiered cache keyed by (seat, civ_type, era) to avoid scanning all UnitClass/BuildingClass tables on every encode!
+    WorldEncodeCache& seatCache = FullControlNetRuntime::Instance().SeatCache(static_cast<int>(ePlayer));
     {
+        const int32_t civType = static_cast<int32_t>(kPlayer.getCivilizationType());
+        const int32_t curEra  = static_cast<int32_t>(kPlayer.GetCurrentEra());
         out.mask[SLOT_CIV_TRAIT]      = 1u;
         out.type_id[SLOT_CIV_TRAIT]   = static_cast<uint8_t>(TOK_CIV_TRAIT);
-        out.entity_id[SLOT_CIV_TRAIT] = static_cast<int32_t>(kPlayer.getCivilizationType());
+        out.entity_id[SLOT_CIV_TRAIT] = civType;
         slot_side[SLOT_CIV_TRAIT]     = 0u;
         float* tf = out.feat[SLOT_CIV_TRAIT];
-        const CvPlayerTraits* pTr = kPlayer.GetPlayerTraits();
-        if (pTr != NULL) {
-            tf[0]  = detail::ClampF(static_cast<float>(pTr->GetGreatScientistRateModifier()) / 50.0f, -1.0f, 2.0f);
-            tf[1]  = detail::ClampF(static_cast<float>(pTr->GetGreatPeopleRateModifier()) / 50.0f, -1.0f, 2.0f);
-            tf[2]  = detail::ClampF(static_cast<float>(pTr->GetFreeSocialPoliciesPerEra()), 0.0f, 2.0f);
-            int specSci = 0;
-            const int nSpecs = GC.getNumSpecialistInfos();
-            for (int si = 0; si < nSpecs; ++si) {
-                specSci = std::max(specSci, pTr->GetSpecialistYieldChange(static_cast<SpecialistTypes>(si), YIELD_SCIENCE));
-            }
-            tf[3]  = detail::ClampF(static_cast<float>(specSci) / 2.0f, 0.0f, 2.0f);
-            tf[4]  = detail::ClampF(static_cast<float>(pTr->GetNumTradeRoutesModifier()) / 100.0f, -1.0f, 2.0f);
-            tf[5]  = pTr->IsNoAnnexing() ? 1.0f : 0.0f;
-            tf[6]  = detail::ClampF(static_cast<float>(pTr->GetExtraSpies()) / 2.0f, 0.0f, 2.0f);
-            tf[7]  = detail::ClampF(static_cast<float>(-pTr->GetLandUnitMaintenanceModifier()) / 50.0f, -1.0f, 2.0f);
-            tf[8]  = detail::ClampF(static_cast<float>(-pTr->GetNavalUnitMaintenanceModifier()) / 50.0f, -1.0f, 2.0f);
-            tf[9]  = detail::ClampF(static_cast<float>(pTr->GetWonderProductionModifier()) / 25.0f, -1.0f, 2.0f);
-            tf[10] = detail::ClampF(static_cast<float>(pTr->GetCapitalBuildingModifier()) / 25.0f, -1.0f, 2.0f);
-            tf[11] = detail::ClampF(static_cast<float>(pTr->GetCityUnhappinessModifier()) / 100.0f, -1.0f, 2.0f);
-            tf[12] = detail::ClampF(static_cast<float>(-pTr->GetPopulationUnhappinessModifier()) / 50.0f, -1.0f, 2.0f);
-            tf[13] = detail::ClampF(static_cast<float>(pTr->GetCityStateFriendshipModifier()) / 100.0f, -1.0f, 2.0f);
-            tf[14] = detail::ClampF(static_cast<float>(pTr->GetCityStateBonusModifier()) / 50.0f, -1.0f, 2.0f);
-            tf[15] = detail::ClampF(static_cast<float>(pTr->GetGoldenAgeDurationModifier()) / 50.0f, -1.0f, 2.0f);
-            tf[16] = detail::ClampF(
-                static_cast<float>(pTr->GetGoldenAgeCombatModifier()) / 15.0f +
-                static_cast<float>(pTr->GetGoldenAgeTourismModifier()) / 50.0f, 0.0f, 2.5f);
-            tf[17] = detail::ClampF(
-                static_cast<float>(pTr->GetCultureFromKills() + pTr->GetFaithFromKills()) / 100.0f, 0.0f, 2.0f);
-            tf[18] = detail::ClampF(static_cast<float>(pTr->GetExtraFoundedCityTerritoryClaimRange()) / 3.0f, 0.0f, 2.0f);
-            tf[19] = detail::ClampF(static_cast<float>(pTr->GetNaturalWonderYieldModifier()) / 100.0f, 0.0f, 2.0f);
-            tf[20] = detail::ClampF(static_cast<float>(pTr->GetTradeRouteResourceModifier()) / 100.0f, 0.0f, 2.0f);
-            tf[21] = pTr->IsAbleToAnnexCityStates() ? 1.0f : (pTr->IsBonusReligiousBelief() ? 0.5f : (pTr->IsFasterInHills() ? -0.5f : 0.0f));
-        }
-        const CvCivilizationInfo& kCiv = kPlayer.getCivilizationInfo();
-        const int curEra = static_cast<int>(kPlayer.GetCurrentEra());
-        float uuReady = 0.0f;
-        float ubFlag  = 0.0f;
-        const int nUClasses = GC.getNumUnitClassInfos();
-        for (int uc = 0; uc < nUClasses; ++uc) {
-            const int civU = kCiv.getCivilizationUnits(uc);
-            const CvUnitClassInfo* pUC = GC.getUnitClassInfo(static_cast<UnitClassTypes>(uc));
-            if (pUC != NULL && civU >= 0 && civU != pUC->getDefaultUnitIndex()) {
-                const CvUnitEntry* pUE = GC.getUnitInfo(static_cast<UnitTypes>(civU));
-                if (pUE != NULL && (pUE->GetCombat() > 0 || pUE->GetRangedCombat() > 0)) {
-                    const TechTypes ePrereq = static_cast<TechTypes>(pUE->GetPrereqAndTech());
-                    const int uuEra = (ePrereq != NO_TECH && GC.getTechInfo(ePrereq) != NULL)
-                        ? static_cast<int>(GC.getTechInfo(ePrereq)->GetEra()) : 0;
-                    if (uuEra >= curEra - 1 && uuEra <= curEra + 1) {
-                        uuReady = (uuEra == curEra) ? 1.0f : std::max(uuReady, 0.5f);
-                    }
-                }
-            }
-        }
-        const int nBClasses = GC.getNumBuildingClassInfos();
-        for (int bc = 0; bc < nBClasses; ++bc) {
-            const int civB = kCiv.getCivilizationBuildings(bc);
-            const CvBuildingClassInfo* pBC = GC.getBuildingClassInfo(static_cast<BuildingClassTypes>(bc));
-            if (pBC != NULL && civB >= 0 && civB != pBC->getDefaultBuildingIndex()) {
-                ubFlag = 1.0f;
-                break;
-            }
-        }
-        tf[22] = uuReady;
-        tf[23] = ubFlag;
-    }
 
-    // Slots 58..61: Top 4 Legal Revealed Settle-Site Hexes (STRICT FoW)
-    if (pCapPlot != NULL) {
-        std::vector<engine_detail::ScoredSiteSlot> sites;
-        const int capX = pCapPlot->getX();
-        const int capY = pCapPlot->getY();
-        const int nPlots = kMap.numPlots();
-        for (int idx = 0; idx < nPlots; ++idx) {
-            CvPlot* pPlot = kMap.plotByIndexUnchecked(idx);
-            if (pPlot == NULL || !pPlot->isRevealed(eTeam)) continue; // STRICT FoW!
-            if (pPlot->isWater() || pPlot->isMountain() || pPlot->IsNaturalWonder() ||
-                pPlot->isImpassable(eTeam) || pPlot->isCity() ||
-                (pPlot->isOwned() && pPlot->getOwner() != ePlayer)) continue;
-            const int dCap = plotDistance(capX, capY, pPlot->getX(), pPlot->getY());
-            if (dCap < 4 || dCap > 26) continue;
-            // Agent C #5 Fix: Strict revealed-only 3-tile city check (NEVER call remote canFoundCity() radar through fog!)
-            bool tooCloseRev = false;
-            bool allRing3Rev = true;
-            const int plotArea = pPlot->getArea();
-            for (int sx = -3; sx <= 3 && !tooCloseRev; ++sx) {
-                for (int sy = -3; sy <= 3 && !tooCloseRev; ++sy) {
-                    const CvPlot* pNbr = plotXYWithRangeCheck(pPlot->getX(), pPlot->getY(), sx, sy, 3);
-                    if (pNbr == NULL) continue;
-                    const int nd = plotDistance(pPlot->getX(), pPlot->getY(), pNbr->getX(), pNbr->getY());
-                    if (nd > 3) continue;
-                    if (!pNbr->isRevealed(eTeam)) {
-                        allRing3Rev = false;
-                        continue;
-                    }
-                    if (pNbr->isCity()) {
-                        const int minDist = (pNbr->getArea() == plotArea) ? 3 : 2;
-                        if (nd <= minDist) {
-                            tooCloseRev = true;
+        WorldEncodeCache::CivTraitSlotCache& tc = seatCache.trait_cache;
+        if (tc.valid && tc.civ_type == civType && tc.era == curEra) {
+            std::memcpy(tf, tc.feat, static_cast<size_t>(D_W) * sizeof(float));
+        } else {
+            const CvPlayerTraits* pTr = kPlayer.GetPlayerTraits();
+            if (pTr != NULL) {
+                tf[0]  = detail::ClampF(static_cast<float>(pTr->GetGreatScientistRateModifier()) / 50.0f, -1.0f, 2.0f);
+                tf[1]  = detail::ClampF(static_cast<float>(pTr->GetGreatPeopleRateModifier()) / 50.0f, -1.0f, 2.0f);
+                tf[2]  = detail::ClampF(static_cast<float>(pTr->GetFreeSocialPoliciesPerEra()), 0.0f, 2.0f);
+                int specSci = 0;
+                const int nSpecs = GC.getNumSpecialistInfos();
+                for (int si = 0; si < nSpecs; ++si) {
+                    specSci = std::max(specSci, pTr->GetSpecialistYieldChange(static_cast<SpecialistTypes>(si), YIELD_SCIENCE));
+                }
+                tf[3]  = detail::ClampF(static_cast<float>(specSci) / 2.0f, 0.0f, 2.0f);
+                tf[4]  = detail::ClampF(static_cast<float>(pTr->GetNumTradeRoutesModifier()) / 100.0f, -1.0f, 2.0f);
+                tf[5]  = pTr->IsNoAnnexing() ? 1.0f : 0.0f;
+                tf[6]  = detail::ClampF(static_cast<float>(pTr->GetExtraSpies()) / 2.0f, 0.0f, 2.0f);
+                tf[7]  = detail::ClampF(static_cast<float>(-pTr->GetLandUnitMaintenanceModifier()) / 50.0f, -1.0f, 2.0f);
+                tf[8]  = detail::ClampF(static_cast<float>(-pTr->GetNavalUnitMaintenanceModifier()) / 50.0f, -1.0f, 2.0f);
+                tf[9]  = detail::ClampF(static_cast<float>(pTr->GetWonderProductionModifier()) / 25.0f, -1.0f, 2.0f);
+                tf[10] = detail::ClampF(static_cast<float>(pTr->GetCapitalBuildingModifier()) / 25.0f, -1.0f, 2.0f);
+                tf[11] = detail::ClampF(static_cast<float>(pTr->GetCityUnhappinessModifier()) / 100.0f, -1.0f, 2.0f);
+                tf[12] = detail::ClampF(static_cast<float>(-pTr->GetPopulationUnhappinessModifier()) / 50.0f, -1.0f, 2.0f);
+                tf[13] = detail::ClampF(static_cast<float>(pTr->GetCityStateFriendshipModifier()) / 100.0f, -1.0f, 2.0f);
+                tf[14] = detail::ClampF(static_cast<float>(pTr->GetCityStateBonusModifier()) / 50.0f, -1.0f, 2.0f);
+                tf[15] = detail::ClampF(static_cast<float>(pTr->GetGoldenAgeDurationModifier()) / 50.0f, -1.0f, 2.0f);
+                tf[16] = detail::ClampF(
+                    static_cast<float>(pTr->GetGoldenAgeCombatModifier()) / 15.0f +
+                    static_cast<float>(pTr->GetGoldenAgeTourismModifier()) / 50.0f, 0.0f, 2.5f);
+                tf[17] = detail::ClampF(
+                    static_cast<float>(pTr->GetCultureFromKills() + pTr->GetFaithFromKills()) / 100.0f, 0.0f, 2.0f);
+                tf[18] = detail::ClampF(static_cast<float>(pTr->GetExtraFoundedCityTerritoryClaimRange()) / 3.0f, 0.0f, 2.0f);
+                tf[19] = detail::ClampF(static_cast<float>(pTr->GetNaturalWonderYieldModifier()) / 100.0f, 0.0f, 2.0f);
+                tf[20] = detail::ClampF(static_cast<float>(pTr->GetTradeRouteResourceModifier()) / 100.0f, 0.0f, 2.0f);
+                tf[21] = pTr->IsAbleToAnnexCityStates() ? 1.0f : (pTr->IsBonusReligiousBelief() ? 0.5f : (pTr->IsFasterInHills() ? -0.5f : 0.0f));
+            }
+            const CvCivilizationInfo& kCiv = kPlayer.getCivilizationInfo();
+            float uuReady = 0.0f;
+            float ubFlag  = 0.0f;
+            const int nUClasses = GC.getNumUnitClassInfos();
+            for (int uc = 0; uc < nUClasses; ++uc) {
+                const int civU = kCiv.getCivilizationUnits(uc);
+                const CvUnitClassInfo* pUC = GC.getUnitClassInfo(static_cast<UnitClassTypes>(uc));
+                if (pUC != NULL && civU >= 0 && civU != pUC->getDefaultUnitIndex()) {
+                    const CvUnitEntry* pUE = GC.getUnitInfo(static_cast<UnitTypes>(civU));
+                    if (pUE != NULL && (pUE->GetCombat() > 0 || pUE->GetRangedCombat() > 0)) {
+                        const TechTypes ePrereq = static_cast<TechTypes>(pUE->GetPrereqAndTech());
+                        const int uuEra = (ePrereq != NO_TECH && GC.getTechInfo(ePrereq) != NULL)
+                            ? static_cast<int>(GC.getTechInfo(ePrereq)->GetEra()) : 0;
+                        if (uuEra >= curEra - 1 && uuEra <= curEra + 1) {
+                            uuReady = (uuEra == curEra) ? 1.0f : std::max(uuReady, 0.5f);
                         }
                     }
                 }
             }
-            if (tooCloseRev) continue;
-            if (allRing3Rev && !kPlayer.canFoundCity(pPlot->getX(), pPlot->getY())) continue;
-
-            float food = 0.0f, prod = 0.0f;
-            int lux = 0, strat = 0;
-            for (int dir = 0; dir < NUM_DIRECTION_TYPES; ++dir) {
-                CvPlot* pAdj = plotDirection(pPlot->getX(), pPlot->getY(), static_cast<DirectionTypes>(dir));
-                if (pAdj == NULL || !pAdj->isRevealed(eTeam)) continue;
-                food += static_cast<float>(pAdj->getYield(YIELD_FOOD));
-                prod += static_cast<float>(pAdj->getYield(YIELD_PRODUCTION));
-                const ResourceTypes eRes = pAdj->getResourceType(eTeam);
-                if (eRes != NO_RESOURCE) {
-                    const CvResourceInfo* pRes = GC.getResourceInfo(eRes);
-                    if (pRes != NULL) {
-                        if (pRes->getResourceUsage() == RESOURCEUSAGE_LUXURY) ++lux;
-                        else if (pRes->getResourceUsage() == RESOURCEUSAGE_STRATEGIC) ++strat;
-                    }
-                }
-            }
-            const bool fresh = pPlot->isFreshWater();
-            const bool coast = pPlot->isCoastalLand();
-            const bool hill  = pPlot->isHills();
-            int distEnemy = 30;
-            for (size_t ei = 0; ei < enemyCities.size(); ++ei) {
-                const int de = engine_detail::SafePlotDist(pPlot, enemyCities[ei].city->plot());
-                if (de < distEnemy) distEnemy = de;
-            }
-            const float score = food + 1.1f * prod + 6.0f * static_cast<float>(lux) +
-                                3.0f * static_cast<float>(strat) +
-                                (fresh ? 4.0f : 0.0f) + (coast ? 2.0f : 0.0f) + (hill ? 2.5f : 0.0f) -
-                                0.5f * static_cast<float>(dCap);
-            engine_detail::ScoredSiteSlot ss;
-            ss.plot        = pPlot;
-            ss.score       = score;
-            ss.food        = food;
-            ss.prod        = prod;
-            ss.lux_count   = lux;
-            ss.strat_count = strat;
-            ss.fresh_water = fresh;
-            ss.coastal     = coast;
-            ss.hill        = hill;
-            ss.dist_cap    = dCap;
-            ss.dist_enemy  = distEnemy;
-            sites.push_back(ss);
-        }
-        std::sort(sites.begin(), sites.end(),
-                  [](const engine_detail::ScoredSiteSlot& a, const engine_detail::ScoredSiteSlot& b) {
-                      return a.score > b.score;
-                  });
-        int chosen = 0;
-        const CvPlot* picked[COUNT_SETTLE];
-        for (size_t i = 0; i < sites.size() && chosen < COUNT_SETTLE; ++i) {
-            bool tooClose = false;
-            for (int p = 0; p < chosen; ++p) {
-                if (engine_detail::SafePlotDist(sites[i].plot, picked[p]) < 4) {
-                    tooClose = true;
+            const int nBClasses = GC.getNumBuildingClassInfos();
+            for (int bc = 0; bc < nBClasses; ++bc) {
+                const int civB = kCiv.getCivilizationBuildings(bc);
+                const CvBuildingClassInfo* pBC = GC.getBuildingClassInfo(static_cast<BuildingClassTypes>(bc));
+                if (pBC != NULL && civB >= 0 && civB != pBC->getDefaultBuildingIndex()) {
+                    ubFlag = 1.0f;
                     break;
                 }
             }
-            if (tooClose) continue;
-            picked[chosen] = sites[i].plot;
-            const int slot = SLOT_SETTLE_START + chosen++;
-            out.mask[slot]      = 1u;
-            out.type_id[slot]   = static_cast<uint8_t>(TOK_SETTLE);
-            out.entity_id[slot] = sites[i].plot->GetPlotIndex();
-            slot_side[slot]     = 3u;
-            OffsetToAxial(sites[i].plot->getX(), sites[i].plot->getY(),
-                          out.hex_qr[slot][0], out.hex_qr[slot][1]);
+            tf[22] = uuReady;
+            tf[23] = ubFlag;
 
-            float* f = out.feat[slot];
-            f[0] = detail::ClampF(sites[i].food / 20.0f, 0.0f, 2.0f);
-            f[1] = detail::ClampF(sites[i].prod / 15.0f, 0.0f, 2.0f);
-            f[2] = detail::ClampF(static_cast<float>(sites[i].lux_count) / 3.0f, 0.0f, 2.0f);
-            f[3] = detail::ClampF(static_cast<float>(sites[i].strat_count) / 3.0f, 0.0f, 2.0f);
-            f[4] = sites[i].fresh_water ? 1.0f : 0.0f;
-            f[5] = sites[i].coastal ? 1.0f : 0.0f;
-            f[6] = sites[i].hill ? 1.0f : 0.0f;
-            f[7] = detail::ClampF(static_cast<float>(sites[i].dist_cap) / 20.0f, 0.0f, 2.0f);
-            f[8] = detail::ClampF(static_cast<float>(sites[i].dist_enemy) / 25.0f, 0.0f, 2.0f);
-            f[9] = detail::ClampF(sites[i].score / 40.0f, 0.0f, 2.0f);
+            std::memcpy(tc.feat, tf, static_cast<size_t>(D_W) * sizeof(float));
+            tc.civ_type = civType;
+            tc.era      = curEra;
+            tc.valid    = true;
+        }
+    }
+
+    // Slots 58..61: Top 4 Legal Revealed Settle-Site Hexes (STRICT FoW)
+    // Dirty-tiered cache keyed by (seat, turn, revealed_plot_count, num_cities, cap_plot_idx) so
+    // mid-turn combat kills/moves NEVER re-run the expensive numPlots() x 49 whole-map scan!
+    {
+        int revealedPlotCount = 0;
+        {
+            int aLoop = 0;
+            for (CvArea* pArea = kMap.firstArea(&aLoop); pArea != NULL; pArea = kMap.nextArea(&aLoop)) {
+                revealedPlotCount += pArea->getNumRevealedTiles(eTeam);
+            }
+        }
+        const int32_t capPlotIdx = (pCapPlot != NULL) ? static_cast<int32_t>(pCapPlot->GetPlotIndex()) : -1;
+        WorldEncodeCache::SettleSitesSlotCache& scSites = seatCache.settle_cache;
+
+        if (scSites.valid &&
+            scSites.turn == iTurn &&
+            scSites.revealed_plot_count == revealedPlotCount &&
+            scSites.num_cities == numCities &&
+            scSites.cap_plot_idx == capPlotIdx) {
+            for (int i = 0; i < scSites.num_sites && i < COUNT_SETTLE; ++i) {
+                const int slot = SLOT_SETTLE_START + i;
+                out.mask[slot]      = 1u;
+                out.type_id[slot]   = static_cast<uint8_t>(TOK_SETTLE);
+                out.entity_id[slot] = scSites.entity_id[i];
+                slot_side[slot]     = 3u;
+                out.hex_qr[slot][0] = scSites.hex_qr[i][0];
+                out.hex_qr[slot][1] = scSites.hex_qr[i][1];
+                std::memcpy(out.feat[slot], scSites.feat[i], static_cast<size_t>(D_W) * sizeof(float));
+            }
+        } else {
+            scSites.Reset();
+            int chosen = 0;
+            if (pCapPlot != NULL) {
+                std::vector<engine_detail::ScoredSiteSlot> sites;
+                const int capX = pCapPlot->getX();
+                const int capY = pCapPlot->getY();
+                const int nPlots = kMap.numPlots();
+                for (int idx = 0; idx < nPlots; ++idx) {
+                    CvPlot* pPlot = kMap.plotByIndexUnchecked(idx);
+                    if (pPlot == NULL || !pPlot->isRevealed(eTeam)) continue; // STRICT FoW!
+                    if (pPlot->isWater() || pPlot->isMountain() || pPlot->IsNaturalWonder() ||
+                        pPlot->isImpassable(eTeam) || pPlot->isCity() ||
+                        (pPlot->isOwned() && pPlot->getOwner() != ePlayer)) continue;
+                    const int dCap = plotDistance(capX, capY, pPlot->getX(), pPlot->getY());
+                    if (dCap < 4 || dCap > 26) continue;
+                    // Agent C #5 Fix: Strict revealed-only 3-tile city check (NEVER call remote canFoundCity() radar through fog!)
+                    bool tooCloseRev = false;
+                    bool allRing3Rev = true;
+                    const int plotArea = pPlot->getArea();
+                    for (int sx = -3; sx <= 3 && !tooCloseRev; ++sx) {
+                        for (int sy = -3; sy <= 3 && !tooCloseRev; ++sy) {
+                            const CvPlot* pNbr = plotXYWithRangeCheck(pPlot->getX(), pPlot->getY(), sx, sy, 3);
+                            if (pNbr == NULL) continue;
+                            const int nd = plotDistance(pPlot->getX(), pPlot->getY(), pNbr->getX(), pNbr->getY());
+                            if (nd > 3) continue;
+                            if (!pNbr->isRevealed(eTeam)) {
+                                allRing3Rev = false;
+                                continue;
+                            }
+                            if (pNbr->isCity()) {
+                                const int minDist = (pNbr->getArea() == plotArea) ? 3 : 2;
+                                if (nd <= minDist) {
+                                    tooCloseRev = true;
+                                }
+                            }
+                        }
+                    }
+                    if (tooCloseRev) continue;
+                    if (allRing3Rev && !kPlayer.canFoundCity(pPlot->getX(), pPlot->getY())) continue;
+
+                    float food = 0.0f, prod = 0.0f;
+                    int lux = 0, strat = 0;
+                    for (int dir = 0; dir < NUM_DIRECTION_TYPES; ++dir) {
+                        CvPlot* pAdj = plotDirection(pPlot->getX(), pPlot->getY(), static_cast<DirectionTypes>(dir));
+                        if (pAdj == NULL || !pAdj->isRevealed(eTeam)) continue;
+                        food += static_cast<float>(pAdj->getYield(YIELD_FOOD));
+                        prod += static_cast<float>(pAdj->getYield(YIELD_PRODUCTION));
+                        const ResourceTypes eRes = pAdj->getResourceType(eTeam);
+                        if (eRes != NO_RESOURCE) {
+                            const CvResourceInfo* pRes = GC.getResourceInfo(eRes);
+                            if (pRes != NULL) {
+                                if (pRes->getResourceUsage() == RESOURCEUSAGE_LUXURY) ++lux;
+                                else if (pRes->getResourceUsage() == RESOURCEUSAGE_STRATEGIC) ++strat;
+                            }
+                        }
+                    }
+                    const bool fresh = pPlot->isFreshWater();
+                    const bool coast = pPlot->isCoastalLand();
+                    const bool hill  = pPlot->isHills();
+                    int distEnemy = 30;
+                    for (size_t ei = 0; ei < enemyCities.size(); ++ei) {
+                        const int de = engine_detail::SafePlotDist(pPlot, enemyCities[ei].city->plot());
+                        if (de < distEnemy) distEnemy = de;
+                    }
+                    const float score = food + 1.1f * prod + 6.0f * static_cast<float>(lux) +
+                                        3.0f * static_cast<float>(strat) +
+                                        (fresh ? 4.0f : 0.0f) + (coast ? 2.0f : 0.0f) + (hill ? 2.5f : 0.0f) -
+                                        0.5f * static_cast<float>(dCap);
+                    engine_detail::ScoredSiteSlot ss;
+                    ss.plot        = pPlot;
+                    ss.score       = score;
+                    ss.food        = food;
+                    ss.prod        = prod;
+                    ss.lux_count   = lux;
+                    ss.strat_count = strat;
+                    ss.fresh_water = fresh;
+                    ss.coastal     = coast;
+                    ss.hill        = hill;
+                    ss.dist_cap    = dCap;
+                    ss.dist_enemy  = distEnemy;
+                    sites.push_back(ss);
+                }
+                std::sort(sites.begin(), sites.end(),
+                          [](const engine_detail::ScoredSiteSlot& a, const engine_detail::ScoredSiteSlot& b) {
+                              return a.score > b.score;
+                          });
+                const CvPlot* picked[COUNT_SETTLE];
+                for (size_t i = 0; i < sites.size() && chosen < COUNT_SETTLE; ++i) {
+                    bool tooClose = false;
+                    for (int p = 0; p < chosen; ++p) {
+                        if (engine_detail::SafePlotDist(sites[i].plot, picked[p]) < 4) {
+                            tooClose = true;
+                            break;
+                        }
+                    }
+                    if (tooClose) continue;
+                    picked[chosen] = sites[i].plot;
+                    const int slot = SLOT_SETTLE_START + chosen;
+                    out.mask[slot]      = 1u;
+                    out.type_id[slot]   = static_cast<uint8_t>(TOK_SETTLE);
+                    out.entity_id[slot] = sites[i].plot->GetPlotIndex();
+                    slot_side[slot]     = 3u;
+                    OffsetToAxial(sites[i].plot->getX(), sites[i].plot->getY(),
+                                  out.hex_qr[slot][0], out.hex_qr[slot][1]);
+
+                    float* f = out.feat[slot];
+                    f[0] = detail::ClampF(sites[i].food / 20.0f, 0.0f, 2.0f);
+                    f[1] = detail::ClampF(sites[i].prod / 15.0f, 0.0f, 2.0f);
+                    f[2] = detail::ClampF(static_cast<float>(sites[i].lux_count) / 3.0f, 0.0f, 2.0f);
+                    f[3] = detail::ClampF(static_cast<float>(sites[i].strat_count) / 3.0f, 0.0f, 2.0f);
+                    f[4] = sites[i].fresh_water ? 1.0f : 0.0f;
+                    f[5] = sites[i].coastal ? 1.0f : 0.0f;
+                    f[6] = sites[i].hill ? 1.0f : 0.0f;
+                    f[7] = detail::ClampF(static_cast<float>(sites[i].dist_cap) / 20.0f, 0.0f, 2.0f);
+                    f[8] = detail::ClampF(static_cast<float>(sites[i].dist_enemy) / 25.0f, 0.0f, 2.0f);
+                    f[9] = detail::ClampF(sites[i].score / 40.0f, 0.0f, 2.0f);
+
+                    scSites.entity_id[chosen] = out.entity_id[slot];
+                    scSites.hex_qr[chosen][0] = out.hex_qr[slot][0];
+                    scSites.hex_qr[chosen][1] = out.hex_qr[slot][1];
+                    std::memcpy(scSites.feat[chosen], f, static_cast<size_t>(D_W) * sizeof(float));
+                    ++chosen;
+                }
+            }
+            scSites.turn                = iTurn;
+            scSites.revealed_plot_count = revealedPlotCount;
+            scSites.num_cities          = numCities;
+            scSites.cap_plot_idx        = capPlotIdx;
+            scSites.num_sites           = chosen;
+            scSites.valid               = true;
         }
     }
 

@@ -467,13 +467,14 @@ def hl_gauss_loss(
 
 class _FastSmallTableLookup(torch.autograd.Function):
     """Gather `[H, V]` bias table by `[B, Lq, Lk]` indices -> `[B, H, Lq, Lk]` with
-    zero global-memory `atomicAdd` contention in CUDA backward (40x faster on A100!).
+    vectorized single-kernel `index_add_` backward across all heads (zero Python loop!).
     """
 
     @staticmethod
     def forward(ctx, table: torch.Tensor, flat_idx: torch.Tensor) -> torch.Tensor:
         ctx.save_for_backward(flat_idx)
         ctx.V = int(table.shape[1])
+        ctx.table_dtype = table.dtype
         # table.t(): [V, H], indexed by [B, Lq, Lk] -> [B, Lq, Lk, H] -> [B, H, Lq, Lk]
         return table.t()[flat_idx].permute(0, 3, 1, 2).contiguous()
 
@@ -482,12 +483,11 @@ class _FastSmallTableLookup(torch.autograd.Function):
         (flat_idx,) = ctx.saved_tensors
         V = ctx.V
         H = int(grad_out.shape[1])
-        idx_1d = flat_idx.reshape(-1)
-        g_flat = grad_out.float().permute(1, 0, 2, 3).reshape(H, -1)
-        g_table = torch.empty((H, V), device=grad_out.device, dtype=torch.float32)
-        for h in range(H):
-            g_table[h] = torch.bincount(idx_1d, weights=g_flat[h], minlength=V)
-        return g_table.to(dtype=grad_out.dtype), None
+        idx_1d = flat_idx.reshape(-1).long()
+        g_flat = grad_out.float().permute(0, 2, 3, 1).reshape(-1, H)
+        g_table_vh = torch.zeros((V, H), device=grad_out.device, dtype=torch.float32)
+        g_table_vh.index_add_(0, idx_1d, g_flat)
+        return g_table_vh.t().contiguous().to(dtype=ctx.table_dtype), None
 
 
 def _fast_bias_lookup(table: torch.Tensor, flat_idx: torch.Tensor) -> torch.Tensor:

@@ -394,19 +394,31 @@ def compute_elapsed_turn_vtrace_gae(
     dt_step_np = np.zeros(n_steps, dtype=np.int64)
     valid_step_np = np.zeros(n_steps, dtype=bool)
 
-    turn_step_indices: List[int] = []
-    turn_v_win_targets: List[float] = []
-    turn_v_shp_targets: List[float] = []
-    turn_cs: List[float] = []
-    turn_rhos: List[float] = []
-    turn_valids: List[bool] = []
-    turn_nums: List[int] = []
-    turn_tids: List[int] = []
+    turn_step_parts: List[np.ndarray] = []
+    turn_v_win_parts: List[np.ndarray] = []
+    turn_v_shp_parts: List[np.ndarray] = []
+    turn_c_parts: List[np.ndarray] = []
+    turn_rho_parts: List[np.ndarray] = []
+    turn_num_parts: List[np.ndarray] = []
+    turn_tid_parts: List[np.ndarray] = []
 
-    # Preserve order of trajectory IDs cleanly
-    unique_tids, first_pos = np.unique(tid_np, return_index=True)
+    # Vectorized O(N) / O(N log N) trajectory grouping preserving exact first-appearance
+    # and within-trajectory step ordering (replaces O(N_trajs * N_steps) flatnonzero scan!)
+    if n_steps <= 1 or bool(np.all(tid_np[1:] >= tid_np[:-1])):
+        sort_by_tid = np.arange(n_steps, dtype=np.int64)
+        sorted_tids = tid_np
+    else:
+        sort_by_tid = np.argsort(tid_np, kind="mergesort")
+        sorted_tids = tid_np[sort_by_tid]
+    tid_change = np.flatnonzero(sorted_tids[1:] != sorted_tids[:-1]) + 1
+    tid_starts = np.concatenate(([0], tid_change))
+    tid_ends = np.concatenate((tid_change, [n_steps]))
+    unique_tids = sorted_tids[tid_starts]
+    first_pos = sort_by_tid[tid_starts]
     order = np.argsort(first_pos)
     ordered_tids = unique_tids[order]
+    ordered_starts = tid_starts[order]
+    ordered_ends = tid_ends[order]
 
     total_trajs = int(len(ordered_tids))
     dropped_lag_trajs = 0
@@ -422,7 +434,7 @@ def compute_elapsed_turn_vtrace_gae(
 
     for t_ord, tid in enumerate(ordered_tids):
         tid_int = int(tid)
-        idx = np.flatnonzero(tid_np == tid_int)
+        idx = sort_by_tid[int(ordered_starts[t_ord]) : int(ordered_ends[t_ord])]
         if idx.size == 0:
             continue
         traj_step_slices[tid_int] = idx
@@ -451,35 +463,23 @@ def compute_elapsed_turn_vtrace_gae(
         # Group consecutive steps with identical turn into turn boundaries
         boundaries = np.concatenate(([0], np.flatnonzero(t_seq[1:] != t_seq[:-1]) + 1, [idx.size]))
         n_turns = int(boundaries.size - 1)
+        b0 = boundaries[:-1]
+        turn_counts = boundaries[1:] - b0
 
-        u_turns = np.empty(n_turns, dtype=np.int64)
-        u_first_step = np.empty(n_turns, dtype=np.int64)
-        u_r_win = np.empty(n_turns, dtype=np.float64)
-        u_r_shp = np.empty(n_turns, dtype=np.float64)
-        u_v_win = np.empty(n_turns, dtype=np.float64)
-        u_v_shp = np.empty(n_turns, dtype=np.float64)
-        u_c = np.empty(n_turns, dtype=np.float64)
-        u_rho = np.empty(n_turns, dtype=np.float64)
-        u_done = np.empty(n_turns, dtype=bool)
-        u_trunc = np.empty(n_turns, dtype=bool)
-
-        for j in range(n_turns):
-            sl = idx[boundaries[j] : boundaries[j + 1]]
-            u_turns[j] = int(turns_np[sl[0]])
-            u_first_step[j] = int(sl[0])
-            u_r_win[j] = float(r_win_np[sl].sum())
-            u_r_shp[j] = float(r_shp_np[sl].sum())
-            # Turn-boundary value evaluated at start of turn u_j
-            u_v_win[j] = float(v_win_np[sl[0]])
-            u_v_shp[j] = float(v_shp_np[sl[0]])
-            # Turn-grouped geometric-mean V-trace ratio
-            mean_lr = float(lr_np[sl].mean())
-            clipped_lr = max(-lclip, min(lclip, mean_lr))
-            ratio = math.exp(clipped_lr)
-            u_c[j] = min(bc, ratio)
-            u_rho[j] = min(br, ratio)
-            u_done[j] = bool(dones_np[sl].any())
-            u_trunc[j] = bool(trunc_np[sl].any())
+        u_first_step = idx[b0]
+        u_turns = turns_np[u_first_step]
+        u_r_win = np.add.reduceat(r_win_np[idx], b0)
+        u_r_shp = np.add.reduceat(r_shp_np[idx], b0)
+        # Turn-boundary value evaluated at start of turn u_j
+        u_v_win = v_win_np[u_first_step]
+        u_v_shp = v_shp_np[u_first_step]
+        # Turn-grouped geometric-mean V-trace ratio
+        mean_lr = np.add.reduceat(lr_np[idx], b0) / turn_counts
+        ratio = np.exp(np.clip(mean_lr, -lclip, lclip))
+        u_c = np.minimum(bc, ratio)
+        u_rho = np.minimum(br, ratio)
+        u_done = np.add.reduceat(dones_np[idx].astype(np.int64, copy=False), b0) > 0
+        u_trunc = np.add.reduceat(trunc_np[idx].astype(np.int64, copy=False), b0) > 0
 
         # Resolve trajectory end bootstrap values (used when truncated=True or non-terminal)
         if boot_w_arr is not None:
@@ -563,23 +563,39 @@ def compute_elapsed_turn_vtrace_gae(
             next_v_val_s = u_v_shp[j]
 
         # Broadcast turn-level advantages and targets to every intra-turn step (dt=0 -> zero decay!)
-        for j in range(n_turns):
-            sl = idx[boundaries[j] : boundaries[j + 1]]
-            adv_win_np[sl] = a_turn_w[j]
-            adv_shp_np[sl] = a_turn_s[j]
-            vt_win_np[sl] = v_targ_w[j]
-            vt_shp_np[sl] = v_targ_s[j]
-            c_step_np[sl] = u_c[j]
-            rho_step_np[sl] = u_rho[j]
+        adv_win_np[idx] = np.repeat(a_turn_w, turn_counts)
+        adv_shp_np[idx] = np.repeat(a_turn_s, turn_counts)
+        vt_win_np[idx] = np.repeat(v_targ_w, turn_counts)
+        vt_shp_np[idx] = np.repeat(v_targ_s, turn_counts)
+        c_step_np[idx] = np.repeat(u_c, turn_counts)
+        rho_step_np[idx] = np.repeat(u_rho, turn_counts)
 
-            turn_step_indices.append(int(u_first_step[j]))
-            turn_v_win_targets.append(float(v_targ_w[j]))
-            turn_v_shp_targets.append(float(v_targ_s[j]))
-            turn_cs.append(float(u_c[j]))
-            turn_rhos.append(float(u_rho[j]))
-            turn_valids.append(True)
-            turn_nums.append(int(u_turns[j]))
-            turn_tids.append(tid_int)
+        turn_step_parts.append(u_first_step)
+        turn_v_win_parts.append(v_targ_w)
+        turn_v_shp_parts.append(v_targ_s)
+        turn_c_parts.append(u_c)
+        turn_rho_parts.append(u_rho)
+        turn_num_parts.append(u_turns)
+        turn_tid_parts.append(np.full(n_turns, tid_int, dtype=np.int64))
+
+    if turn_step_parts:
+        turn_step_indices = np.concatenate(turn_step_parts, axis=0)
+        turn_v_win_targets = np.concatenate(turn_v_win_parts, axis=0)
+        turn_v_shp_targets = np.concatenate(turn_v_shp_parts, axis=0)
+        turn_cs = np.concatenate(turn_c_parts, axis=0)
+        turn_rhos = np.concatenate(turn_rho_parts, axis=0)
+        turn_valids = np.ones(turn_step_indices.size, dtype=bool)
+        turn_nums = np.concatenate(turn_num_parts, axis=0)
+        turn_tids = np.concatenate(turn_tid_parts, axis=0)
+    else:
+        turn_step_indices = np.empty(0, dtype=np.int64)
+        turn_v_win_targets = np.empty(0, dtype=np.float64)
+        turn_v_shp_targets = np.empty(0, dtype=np.float64)
+        turn_cs = np.empty(0, dtype=np.float64)
+        turn_rhos = np.empty(0, dtype=np.float64)
+        turn_valids = np.empty(0, dtype=bool)
+        turn_nums = np.empty(0, dtype=np.int64)
+        turn_tids = np.empty(0, dtype=np.int64)
 
     # Convert step tensors back to target device
     adv_win_t = torch.as_tensor(adv_win_np, dtype=torch.float32, device=ref_dev)

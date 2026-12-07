@@ -361,120 +361,156 @@ inline LuxuryTradeProposal FindSurplusLuxuryTrade(const CvPlayer& kPlayer, const
         return best;
     }
 
-    // Collect our surplus luxuries (getNumResourceAvailable > 1) that rival lacks,
-    // and rival's surplus luxuries that we lack.
+    // Single pass over resources: collect our surplus luxuries that rival lacks,
+    // rival's surplus luxuries that we lack, and candidate spare strategics.
+    struct StratCand {
+        ResourceTypes res;
+        int           avail;
+    };
     std::vector<ResourceTypes> ourSurplus;
     std::vector<ResourceTypes> theirSurplus;
+    std::vector<StratCand>     ourStratCand;
     CvDeal kProbe(eMyPlayer, eOther);
     kProbe.SetDuration(best.deal_duration);
 
     for (int iRes = 0; iRes < iNumRes; ++iRes) {
         const ResourceTypes eRes = static_cast<ResourceTypes>(iRes);
         const CvResourceInfo* pkInfo = GC.getResourceInfo(eRes);
-        if (pkInfo == NULL || pkInfo->getResourceUsage() != RESOURCEUSAGE_LUXURY) {
+        if (pkInfo == NULL) {
             continue;
         }
-        const int iMyAvail    = kPlayer.getNumResourceAvailable(eRes, /*bIncludeImport*/ true);
-        const int iTheirAvail = kOther.getNumResourceAvailable(eRes, /*bIncludeImport*/ true);
+        const ResourceUsageTypes eUsage = pkInfo->getResourceUsage();
+        if (eUsage == RESOURCEUSAGE_LUXURY) {
+            const int iMyAvail    = kPlayer.getNumResourceAvailable(eRes, /*bIncludeImport*/ true);
+            const int iTheirAvail = kOther.getNumResourceAvailable(eRes, /*bIncludeImport*/ true);
 
-        if (iMyAvail > 1 && iTheirAvail == 0 &&
-            kProbe.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_RESOURCES, eRes, 1)) {
-            ourSurplus.push_back(eRes);
-        }
-        if (iTheirAvail > 1 && iMyAvail == 0 &&
-            kProbe.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_RESOURCES, eRes, 1)) {
-            theirSurplus.push_back(eRes);
-        }
-    }
-
-    // Priority 1: 1-for-1 surplus luxury swap
-    for (size_t i = 0; i < ourSurplus.size(); ++i) {
-        for (size_t j = 0; j < theirSurplus.size(); ++j) {
-            LuxuryTradeProposal cand;
-            cand.our_lux       = ourSurplus[i];
-            cand.their_lux     = theirSurplus[j];
-            cand.deal_duration = best.deal_duration;
-            CvDeal kDeal(eMyPlayer, eOther);
-            if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
-                RivalAcceptsTradeDeal(eOther, kDeal)) {
-                cand.valid = true;
-                return cand;
+            if (iMyAvail > 1 && iTheirAvail == 0 &&
+                kProbe.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_RESOURCES, eRes, 1)) {
+                ourSurplus.push_back(eRes);
+            }
+            if (iTheirAvail > 1 && iMyAvail == 0 &&
+                kProbe.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_RESOURCES, eRes, 1)) {
+                theirSurplus.push_back(eRes);
+            }
+        } else if (eUsage == RESOURCEUSAGE_STRATEGIC) {
+            const int iMyAvail = kPlayer.getNumResourceAvailable(eRes, /*bIncludeImport*/ false);
+            if (iMyAvail >= 1) {
+                StratCand sc;
+                sc.res   = eRes;
+                sc.avail = iMyAvail;
+                ourStratCand.push_back(sc);
             }
         }
     }
 
-    // Priority 2: Buy rival's surplus luxury with our GPT when happiness is tight (< 6) & GPT is healthy
-    const int iMyHap = kPlayer.GetExcessHappiness();
-    const int iMyGpt = kPlayer.calculateGoldRate();
-    if (!theirSurplus.empty() && iMyHap < 6 && iMyGpt >= 10) {
-        static const int kBuyGptTiers[3] = {7, 9, 11};
-        for (int t = 0; t < 3; ++t) {
-            if (iMyGpt < kBuyGptTiers[t] + 2) continue;
-            LuxuryTradeProposal cand;
-            cand.their_lux     = theirSurplus[0];
-            cand.our_gpt       = kBuyGptTiers[t];
-            cand.deal_duration = best.deal_duration;
-            CvDeal kDeal(eMyPlayer, eOther);
-            if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
-                RivalAcceptsTradeDeal(eOther, kDeal)) {
-                cand.valid = true;
-                return cand;
+    // Early short-circuit when neither side has surplus luxuries (skip Priorities 1-4; return immediately if no spare strategics).
+    if (ourSurplus.empty() && theirSurplus.empty() && ourStratCand.empty()) {
+        return best;
+    }
+
+    int iMyGpt = 0;
+    bool bHasMyGpt = false;
+    auto getMyGpt = [&]() -> int {
+        if (!bHasMyGpt) {
+            iMyGpt = kPlayer.calculateGoldRate();
+            bHasMyGpt = true;
+        }
+        return iMyGpt;
+    };
+
+    if (!(ourSurplus.empty() && theirSurplus.empty())) {
+        // Priority 1: 1-for-1 surplus luxury swap
+        for (size_t i = 0; i < ourSurplus.size(); ++i) {
+            for (size_t j = 0; j < theirSurplus.size(); ++j) {
+                LuxuryTradeProposal cand;
+                cand.our_lux       = ourSurplus[i];
+                cand.their_lux     = theirSurplus[j];
+                cand.deal_duration = best.deal_duration;
+                CvDeal kDeal(eMyPlayer, eOther);
+                if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
+                    RivalAcceptsTradeDeal(eOther, kDeal)) {
+                    cand.valid = true;
+                    return cand;
+                }
+            }
+        }
+
+        // Priority 2: Buy rival's surplus luxury with our GPT when happiness is tight (< 6) & GPT is healthy
+        if (!theirSurplus.empty()) {
+            const int iMyHap = kPlayer.GetExcessHappiness();
+            const int iGptNow = getMyGpt();
+            if (iMyHap < 6 && iGptNow >= 10) {
+                static const int kBuyGptTiers[3] = {7, 9, 11};
+                for (int t = 0; t < 3; ++t) {
+                    if (iGptNow < kBuyGptTiers[t] + 2) continue;
+                    LuxuryTradeProposal cand;
+                    cand.their_lux     = theirSurplus[0];
+                    cand.our_gpt       = kBuyGptTiers[t];
+                    cand.deal_duration = best.deal_duration;
+                    CvDeal kDeal(eMyPlayer, eOther);
+                    if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
+                        RivalAcceptsTradeDeal(eOther, kDeal)) {
+                        cand.valid = true;
+                        return cand;
+                    }
+                }
+            }
+        }
+
+        if (!ourSurplus.empty()) {
+            // Priority 3: Sell surplus luxury for rival GPT (try 7, 5, 3 GPT)
+            static const int kGptTiers[3] = {7, 5, 3};
+            for (int t = 0; t < 3; ++t) {
+                LuxuryTradeProposal cand;
+                cand.our_lux       = ourSurplus[0];
+                cand.our_res_qty   = 1;
+                cand.their_gpt     = kGptTiers[t];
+                cand.deal_duration = best.deal_duration;
+                CvDeal kDeal(eMyPlayer, eOther);
+                if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
+                    RivalAcceptsTradeDeal(eOther, kDeal)) {
+                    cand.valid = true;
+                    return cand;
+                }
+            }
+
+            // Priority 4: Sell surplus luxury for rival lump gold (try 200, 140, 90 gold)
+            static const int kGoldTiers[3] = {200, 140, 90};
+            CvTreasury* pOtherTreas = kOther.GetTreasury();
+            const int iOtherGold = (pOtherTreas != NULL) ? pOtherTreas->GetGold() : 0;
+            for (int t = 0; t < 3; ++t) {
+                if (iOtherGold < kGoldTiers[t]) {
+                    continue;
+                }
+                LuxuryTradeProposal cand;
+                cand.our_lux       = ourSurplus[0];
+                cand.our_res_qty   = 1;
+                cand.their_gold    = kGoldTiers[t];
+                cand.deal_duration = best.deal_duration;
+                CvDeal kDeal(eMyPlayer, eOther);
+                if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
+                    RivalAcceptsTradeDeal(eOther, kDeal)) {
+                    cand.valid = true;
+                    return cand;
+                }
             }
         }
     }
 
-    if (!ourSurplus.empty()) {
-        // Priority 3: Sell surplus luxury for rival GPT (try 7, 5, 3 GPT)
-        static const int kGptTiers[3] = {7, 5, 3};
-        for (int t = 0; t < 3; ++t) {
-            LuxuryTradeProposal cand;
-            cand.our_lux       = ourSurplus[0];
-            cand.our_res_qty   = 1;
-            cand.their_gpt     = kGptTiers[t];
-            cand.deal_duration = best.deal_duration;
-            CvDeal kDeal(eMyPlayer, eOther);
-            if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
-                RivalAcceptsTradeDeal(eOther, kDeal)) {
-                cand.valid = true;
-                return cand;
-            }
-        }
-
-        // Priority 4: Sell surplus luxury for rival lump gold (try 200, 140, 90 gold)
-        static const int kGoldTiers[3] = {200, 140, 90};
-        CvTreasury* pOtherTreas = kOther.GetTreasury();
-        const int iOtherGold = (pOtherTreas != NULL) ? pOtherTreas->GetGold() : 0;
-        for (int t = 0; t < 3; ++t) {
-            if (iOtherGold < kGoldTiers[t]) {
-                continue;
-            }
-            LuxuryTradeProposal cand;
-            cand.our_lux       = ourSurplus[0];
-            cand.our_res_qty   = 1;
-            cand.their_gold    = kGoldTiers[t];
-            cand.deal_duration = best.deal_duration;
-            CvDeal kDeal(eMyPlayer, eOther);
-            if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
-                RivalAcceptsTradeDeal(eOther, kDeal)) {
-                cand.valid = true;
-                return cand;
-            }
-        }
+    if (ourStratCand.empty()) {
+        return best;
     }
 
     // Priority 5: Sell spare strategic resources (Horses/Iron/Coal/Oil/Alum) for rival GPT or lump gold.
     // Standard human-Deity income lever: cures early -GPT bankruptcy and funds military upgrades!
-    for (int iRes = 0; iRes < iNumRes; ++iRes) {
-        const ResourceTypes eRes = static_cast<ResourceTypes>(iRes);
-        const CvResourceInfo* pkInfo = GC.getResourceInfo(eRes);
-        if (pkInfo == NULL || pkInfo->getResourceUsage() != RESOURCEUSAGE_STRATEGIC) {
+    const int iStratGpt = getMyGpt();
+    for (size_t si = 0; si < ourStratCand.size(); ++si) {
+        const ResourceTypes eRes = ourStratCand[si].res;
+        const int iMyAvail = ourStratCand[si].avail;
+        if (iMyAvail < 2 && !(iMyAvail >= 1 && iStratGpt < 2)) {
             continue;
         }
-        const int iMyAvail = kPlayer.getNumResourceAvailable(eRes, /*bIncludeImport*/ false);
-        if (iMyAvail < 2 && !(iMyAvail >= 1 && iMyGpt < 2)) {
-            continue;
-        }
-        const int iQty = (iMyAvail >= 4 && iMyGpt < 4) ? 2 : 1;
+        const int iQty = (iMyAvail >= 4 && iStratGpt < 4) ? 2 : 1;
         if (!kProbe.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_RESOURCES, eRes, iQty)) {
             continue;
         }

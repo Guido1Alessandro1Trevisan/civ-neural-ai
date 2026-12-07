@@ -1,8 +1,6 @@
 #pragma once
 #if defined(_MSC_VER)
 #pragma float_control(precise, on)
-#else
-#pragma STDC FP_CONTRACT OFF
 #endif
 // CivFullControlCore.h — Shared Core Interface, Ownership Auditor, Expansion-Chain Tracker,
 // Scripted Replay Brain & Zero-CP Bootstrap Brain for Civ 5 Full-Control Mode (Milestone 1+).
@@ -190,6 +188,7 @@ inline void NotifyWorldEntityDead(PlayerTypes ePlayer, int entityId, int entityN
 
 struct Config {
     uint64_t    full_control_mask;
+    uint32_t    subsystem_mask;
     bool        strict_audit;
     std::string audit_path;
     std::string record_bc_path;
@@ -200,6 +199,7 @@ struct Config {
 
     Config()
         : full_control_mask(0ULL),
+          subsystem_mask(0xFFFFFFFFu),
           strict_audit(false),
           audit_path(),
           record_bc_path(),
@@ -207,6 +207,13 @@ struct Config {
           trace_path(),
           seed(0x5EEDFC01ULL),
           tactical_substitute(false) {}
+
+    bool IsSubsystemEnabled(Subsystem sub) const {
+        if (!IsValidSubsystem(sub)) {
+            return false;
+        }
+        return ((subsystem_mask >> static_cast<unsigned>(sub)) & 1u) != 0u;
+    }
 };
 
 namespace detail {
@@ -282,6 +289,7 @@ inline Config LoadConfigFromEnv() {
     cfg.replay_script_path = ParseStringEnv("CIV5_FC_REPLAY_SCRIPT");
     cfg.trace_path         = ParseStringEnv("CIV5_FC_TRACE_PATH");
     cfg.seed               = ParseUint64Env("CIV5_FC_SEED", 0x5EEDFC01ULL);
+    cfg.subsystem_mask     = static_cast<uint32_t>(ParseUint64Env("CIV5_FC_SUBSYSTEM_MASK", 0xFFFFFFFFULL));
     const char* tactSubRaw = std::getenv("CIV5_FC_TACTICAL_SUBSTITUTE");
     cfg.tactical_substitute = (tactSubRaw != NULL && tactSubRaw[0] != '\0' &&
                                std::strcmp(tactSubRaw, "0") != 0 &&
@@ -464,6 +472,10 @@ inline void SetConfigForTest(const Config& cfg) {
 
 inline bool IsAnyFullControlActive() {
     return GetConfig().full_control_mask != 0ULL;
+}
+
+inline bool IsSubsystemEnabled(Subsystem sub) {
+    return GetConfig().IsSubsystemEnabled(sub);
 }
 
 // Dedicated Full-Control seat predicate used at every CP AI entry point.
@@ -1743,6 +1755,37 @@ public:
         m_recordAuditAndBC = enabled;
     }
 
+    // Resident-worker episode reset: resets deterministic RNG step counter and reloads
+    // episode-varying env controls (CIV5_FC_SEED, CIV5_FC_TEMP, CIV5_FC_MACRO_EPS).
+    void ResetForNewEpisode() {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        m_rngCounter = 0ULL;
+        const char* seedEnv = std::getenv("CIV5_FC_SEED");
+        if (seedEnv != NULL && seedEnv[0] != '\0') {
+            std::lock_guard<std::mutex> cfgLock(detail::ConfigMutex());
+            detail::ConfigSingleton().seed = detail::ParseUint64Env("CIV5_FC_SEED", 0x5EEDFC01ULL);
+        }
+        const char* tempEnv = std::getenv("CIV5_FC_TEMP");
+        if (tempEnv != NULL && tempEnv[0] != '\0') {
+            const float t = static_cast<float>(std::atof(tempEnv));
+            m_temperature = (std::isfinite(t) && t > 0.0f) ? t : 0.0f;
+        } else {
+            m_temperature = 0.0f;
+        }
+        const char* macroEpsEnv = std::getenv("CIV5_FC_MACRO_EPS");
+        if (macroEpsEnv != NULL && macroEpsEnv[0] != '\0') {
+            const float eps = static_cast<float>(std::atof(macroEpsEnv));
+            m_macroEps = (std::isfinite(eps) && eps > 0.0f) ? std::min(0.25f, eps) : 0.0f;
+        } else {
+            m_macroEps = 0.0f;
+        }
+        const char* rec0Env = std::getenv("CIV5_FC_RECORD_SEAT0_ONLY");
+        const char* oppEnv  = std::getenv("CIV5_FC_OPP_WEIGHTS");
+        m_macroEpsSeat0Only =
+            (rec0Env != NULL && rec0Env[0] == '1') ||
+            (oppEnv != NULL && oppEnv[0] != '\0');
+    }
+
     virtual const char* BrainName() const {
         return HasNeuralScorer() ? "CivFC::NeuralBrain" : "CivFC::DefaultBootstrapBrain";
     }
@@ -1792,15 +1835,17 @@ public:
 
         // Blocker #1 Fix: Strictly cap candidate set to MAX_SCORED_CANDS (64) BEFORE scoring,
         // sampling, and .fct1 recording so sampling support == recorded .fct1 support 100% of the time!
+        // Zero heap allocations on the common K <= 64 path via fixed stack buffers.
         static const int MAX_SCORED_CANDS = 64;
-        std::vector<int> origIdx;
-        std::vector<Candidate> cappedCands;
+        int origIdxBuf[MAX_SCORED_CANDS];
+        bool hasOrigIdx = false;
+        Candidate cappedBuf[MAX_SCORED_CANDS];
         const Candidate* pScoreCands = &cands[0];
         int n = nRaw;
         if (nRaw > MAX_SCORED_CANDS) {
-            origIdx.resize(static_cast<size_t>(nRaw));
-            for (int i = 0; i < nRaw; ++i) origIdx[static_cast<size_t>(i)] = i;
-            std::stable_sort(origIdx.begin(), origIdx.end(), [&](int a, int b) {
+            std::vector<int> sortIdx(static_cast<size_t>(nRaw));
+            for (int i = 0; i < nRaw; ++i) sortIdx[static_cast<size_t>(i)] = i;
+            std::stable_sort(sortIdx.begin(), sortIdx.end(), [&](int a, int b) {
                 const Candidate& ca = cands[static_cast<size_t>(a)];
                 const Candidate& cb = cands[static_cast<size_t>(b)];
                 // P1-8 Fix: Do not leak hand-tuned prior_score into K>64 candidate pruning; rank purely by
@@ -1811,16 +1856,17 @@ public:
                                  ((cb.feat[12] > 0.75f || cb.feat[8] > 0.75f) ? 4.0f : 0.0f);
                 return sa > sb;
             });
-            origIdx.resize(static_cast<size_t>(MAX_SCORED_CANDS));
-            cappedCands.reserve(static_cast<size_t>(MAX_SCORED_CANDS));
             for (int i = 0; i < MAX_SCORED_CANDS; ++i) {
-                cappedCands.push_back(cands[static_cast<size_t>(origIdx[static_cast<size_t>(i)])]);
+                origIdxBuf[i] = sortIdx[static_cast<size_t>(i)];
+                cappedBuf[i]  = cands[static_cast<size_t>(origIdxBuf[i])];
             }
-            pScoreCands = &cappedCands[0];
+            hasOrigIdx  = true;
+            pScoreCands = cappedBuf;
             n = MAX_SCORED_CANDS;
         }
 
-        std::vector<float> scores(static_cast<size_t>(n), 0.0f);
+        float scores[MAX_SCORED_CANDS];
+        for (int i = 0; i < n; ++i) scores[i] = 0.0f;
         bool usedNeural = false;
 
         NeuralScorerFn fn = NULL;
@@ -1833,10 +1879,10 @@ public:
 
         if (fn != NULL) {
             // Neural mode: Candidate::prior_score is strictly ignored!
-            if (fn(ctx, pScoreCands, n, &scores[0], userData)) {
+            if (fn(ctx, pScoreCands, n, scores, userData)) {
                 bool allFinite = true;
                 for (int i = 0; i < n; ++i) {
-                    if (!std::isfinite(scores[static_cast<size_t>(i)])) {
+                    if (!std::isfinite(scores[i])) {
                         allFinite = false;
                         break;
                     }
@@ -1849,8 +1895,7 @@ public:
 
         if (!usedNeural) {
             for (int i = 0; i < n; ++i) {
-                scores[static_cast<size_t>(i)] =
-                    ScoreBootstrapCandidate(ctx, pScoreCands[i]);
+                scores[i] = ScoreBootstrapCandidate(ctx, pScoreCands[i]);
             }
         }
 
@@ -1865,27 +1910,27 @@ public:
 
         float maxScore = scores[0];
         for (int i = 1; i < n; ++i) {
-            if (scores[static_cast<size_t>(i)] > maxScore) {
-                maxScore = scores[static_cast<size_t>(i)];
+            if (scores[i] > maxScore) {
+                maxScore = scores[i];
             }
         }
 
         const float safeTemp = (m_temperature > 0.0f) ? std::max(1e-4f, m_temperature) : 0.0f;
         const float invTemp = (safeTemp > 0.0f) ? (1.0f / safeTemp) : 1.0f;
-        std::vector<double> probs(static_cast<size_t>(n), 0.0);
+        double probs[MAX_SCORED_CANDS];
         double sumExp = 0.0;
         for (int i = 0; i < n; ++i) {
-            const double z = static_cast<double>(scores[static_cast<size_t>(i)] - maxScore) *
+            const double z = static_cast<double>(scores[i] - maxScore) *
                              static_cast<double>(invTemp);
             const double e = std::exp(z < -60.0 ? -60.0 : (z > 0.0 ? 0.0 : z));
-            probs[static_cast<size_t>(i)] = e;
+            probs[i] = e;
             sumExp += e;
         }
         if (sumExp <= 0.0) {
             sumExp = 1.0;
         }
         for (int i = 0; i < n; ++i) {
-            probs[static_cast<size_t>(i)] /= sumExp;
+            probs[i] /= sumExp;
         }
 
         // v20 Pure-RL Logged Uniform Legal-Action Exploration on Macro Subsystems (zero strategy labels):
@@ -1898,7 +1943,7 @@ public:
             const double eps = static_cast<double>(m_macroEps);
             const double unif = eps / static_cast<double>(n);
             for (int i = 0; i < n; ++i) {
-                probs[static_cast<size_t>(i)] = (1.0 - eps) * probs[static_cast<size_t>(i)] + unif;
+                probs[i] = (1.0 - eps) * probs[i] + unif;
             }
         }
 
@@ -1909,7 +1954,7 @@ public:
             double cdf = 0.0;
             bestIdx = n - 1;
             for (int i = 0; i < n; ++i) {
-                cdf += probs[static_cast<size_t>(i)];
+                cdf += probs[i];
                 if (u <= cdf) {
                     bestIdx = i;
                     break;
@@ -1920,7 +1965,7 @@ public:
             uint64_t bestTie = detail::SplitMix64(baseSeed ^ 0xA5A5A5A5ULL);
             bestIdx = 0;
             for (int i = 1; i < n; ++i) {
-                const float v = scores[static_cast<size_t>(i)];
+                const float v = scores[i];
                 const uint64_t tie =
                     detail::SplitMix64(baseSeed ^ (static_cast<uint64_t>(i) * 0x9E3779B97F4A7C15ULL));
                 if (v > bestVal + 1e-7f || (std::fabs(v - bestVal) <= 1e-7f && tie > bestTie)) {
@@ -1931,16 +1976,16 @@ public:
             }
         }
 
-        const int mappedIdx = (!origIdx.empty()) ? origIdx[static_cast<size_t>(bestIdx)] : bestIdx;
+        const int mappedIdx = hasOrigIdx ? origIdxBuf[bestIdx] : bestIdx;
         res.chosen_idx   = mappedIdx;
-        res.chosen_score = scores[static_cast<size_t>(bestIdx)];
-        res.confidence   = static_cast<float>(probs[static_cast<size_t>(bestIdx)]);
+        res.chosen_score = scores[bestIdx];
+        res.confidence   = static_cast<float>(probs[bestIdx]);
         res.used_neural  = usedNeural;
         res.used_replay  = false;
         res.origin       = ORIGIN_NEURAL;
         res.initiated_by = usedNeural ? "neural" : "bootstrap";
 
-        const double chosenP = probs[static_cast<size_t>(bestIdx)];
+        const double chosenP = probs[bestIdx];
         const float chosenLogProb = static_cast<float>(std::log(chosenP > 1e-12 ? chosenP : 1e-12));
 
         PostDecisionCallbackFn postFn = NULL;
@@ -1955,12 +2000,16 @@ public:
         }
 
         if (m_recordAuditAndBC) {
-            BCActionRecorder::Instance().Record(
-                ctx,
-                (!cappedCands.empty()) ? cappedCands : cands,
-                bestIdx,
-                res.initiated_by,
-                res.chosen_score);
+            if (hasOrigIdx) {
+                if (BCActionRecorder::Instance().IsEnabled()) {
+                    std::vector<Candidate> cappedVec(cappedBuf, cappedBuf + n);
+                    BCActionRecorder::Instance().Record(
+                        ctx, cappedVec, bestIdx, res.initiated_by, res.chosen_score);
+                }
+            } else {
+                BCActionRecorder::Instance().Record(
+                    ctx, cands, bestIdx, res.initiated_by, res.chosen_score);
+            }
         }
         return res;
     }

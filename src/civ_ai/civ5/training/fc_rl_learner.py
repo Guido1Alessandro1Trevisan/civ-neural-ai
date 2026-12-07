@@ -220,16 +220,49 @@ def partition_actor_critic_params(
     }
 
 
+def _unpack_world_rel_tensor(w_rel: torch.Tensor) -> torch.Tensor:
+    """Transparently unpack 2-bit packed `[U, 1024] uint8` -> `[U, 64, 64] uint8` (no-op if already 3D)."""
+    if w_rel.ndim != 2:
+        return w_rel
+    u_cnt, p_bytes = int(w_rel.shape[0]), int(w_rel.shape[1])
+    side = int(round(math.sqrt(float(p_bytes * 4))))
+    shifts = torch.tensor((0, 2, 4, 6), device=w_rel.device, dtype=torch.uint8)
+    return ((w_rel.to(dtype=torch.uint8).unsqueeze(-1) >> shifts) & 0x03).reshape(u_cnt, side, side)
+
+
+def _maybe_pin_cpu(t: torch.Tensor, pin: bool) -> torch.Tensor:
+    """Return a contiguous CPU tensor, pinned in page-locked RAM when `pin=True` for async CUDA DMA."""
+    t_cpu = t.detach().cpu().contiguous() if t.device.type != "cpu" else t.contiguous()
+    if pin and not t_cpu.is_pinned():
+        try:
+            return t_cpu.pin_memory()
+        except RuntimeError:
+            return t_cpu
+    return t_cpu
+
+
 class FullControlModelAdapter:
     """Unified forward interface over `PureCivFormer`, `DeepSetsPoolNet`, or any custom
     `nn.Module` implementing `encode_world(...)` + `score_actions(...)`.
     """
 
-    def __init__(self, model: nn.Module) -> None:
+    def __init__(self, model: nn.Module, *, use_torch_compile: bool = False) -> None:
         self.model = model
         raw = _unwrap_model(model)
         self.has_split_api = hasattr(raw, "encode_world") and hasattr(raw, "score_actions")
         self.is_pure_civformer_api = self.has_split_api and hasattr(raw, "compute_critic_and_aux")
+        self._encode_world_fn: Callable[..., Any] = getattr(raw, "encode_world", None)
+        self._score_actions_fn: Callable[..., Any] = getattr(raw, "score_actions", None)
+        self.compiled = False
+        if use_torch_compile and self.is_pure_civformer_api and hasattr(torch, "compile"):
+            try:
+                self._encode_world_fn = torch.compile(raw.encode_world, dynamic=True)
+                self._score_actions_fn = torch.compile(raw.score_actions, dynamic=True)
+                self.compiled = True
+            except Exception as exc:
+                _log("learner", f"torch.compile unavailable on this platform ({exc}); continuing eager.")
+                self._encode_world_fn = raw.encode_world
+                self._score_actions_fn = raw.score_actions
 
     @property
     def _critic_module(self) -> Optional[nn.Module]:
@@ -259,28 +292,128 @@ class FullControlModelAdapter:
         ablate_world: bool = False,
         detach_world: Optional[bool] = None,
     ) -> Dict[str, torch.Tensor]:
-        """Run unified forward returning `logits`, `v_win`, `v_shape`, `v_win_logits`, `v_shape_logits`."""
+        """Run unified forward returning `logits`, `v_win`, `v_shape`, `v_win_logits`, `v_shape_logits`.
+
+        Natively indexes compact epoch-deduplicated `world_table[U]` via `world_row_idx[B]`
+        (running `encode_world` & critic ONCE per unique epoch!) AND transparently accepts
+        legacy dense per-step dicts with zero GPU->CPU `.item()` sync stalls.
+        """
         raw = _unwrap_model(self.model)
 
-        # Native PureCivFormer / DeepSetsPoolNet API (`world_feat`, `world_mask`, `cand_feat`, ...)
-        if self.is_pure_civformer_api and "world_feat" in batch:
-            w_feat = batch["world_feat"]
-            w_type = batch["world_type"]
-            w_mask = batch["world_mask"]
-            w_qr = batch["world_hex_qr"]
-            w_rel = batch["world_rel"]
-            mem_prev = batch.get("mem_prev")
+        # Native PureCivFormer / DeepSetsPoolNet API (compact `world_table` OR legacy dense `world_feat`)
+        has_world_table = ("world_table" in batch) or (
+            "world_feat" in batch and "world_row_idx" in batch
+        )
+        if self.is_pure_civformer_api and (has_world_table or "world_feat" in batch):
             map_w = int(batch.get("map_w", 0))
+            do_detach_world = (not compute_actor) if detach_world is None else bool(detach_world)
+            enc_ctx = torch.no_grad() if do_detach_world else contextlib.nullcontext()
+            dev = next(raw.parameters()).device
+
+            if has_world_table:
+                wt = batch["world_table"] if "world_table" in batch else batch
+                w_row_idx = batch["world_row_idx"].to(device=dev, dtype=torch.long)
+                if bool(batch.get("_world_table_compacted", False)):
+                    inv = w_row_idx
+                    w_feat_u = wt["world_feat"].to(device=dev, dtype=torch.float32, non_blocking=True)
+                    w_type_u = wt["world_type"].to(device=dev, dtype=torch.long, non_blocking=True)
+                    w_mask_u = wt["world_mask"].to(device=dev, dtype=torch.bool, non_blocking=True)
+                    w_qr_u = wt["world_hex_qr"].to(device=dev, dtype=torch.long, non_blocking=True)
+                    w_rel_u = _unpack_world_rel_tensor(
+                        wt["world_rel"].to(device=dev, non_blocking=True)
+                    )
+                    mp_raw = wt.get("mem_prev")
+                    mem_prev_u = (
+                        mp_raw.to(device=dev, dtype=torch.float32, non_blocking=True)
+                        if mp_raw is not None
+                        else None
+                    )
+                else:
+                    uniq_rows, inv = torch.unique(w_row_idx, return_inverse=True)
+                    u_idx_wt = uniq_rows.cpu() if wt["world_feat"].device.type == "cpu" else uniq_rows
+                    w_feat_u = wt["world_feat"][u_idx_wt].to(device=dev, dtype=torch.float32, non_blocking=True)
+                    w_type_u = wt["world_type"][u_idx_wt].to(device=dev, dtype=torch.long, non_blocking=True)
+                    w_mask_u = wt["world_mask"][u_idx_wt].to(device=dev, dtype=torch.bool, non_blocking=True)
+                    w_qr_u = wt["world_hex_qr"][u_idx_wt].to(device=dev, dtype=torch.long, non_blocking=True)
+                    w_rel_u = _unpack_world_rel_tensor(
+                        wt["world_rel"][u_idx_wt].to(device=dev, non_blocking=True)
+                    )
+                    mp_raw = wt.get("mem_prev")
+                    if mp_raw is not None:
+                        u_idx_mp = uniq_rows.cpu() if mp_raw.device.type == "cpu" else uniq_rows
+                        mem_prev_u = mp_raw[u_idx_mp].to(device=dev, dtype=torch.float32, non_blocking=True)
+                    else:
+                        mem_prev_u = None
+
+                if ablate_world:
+                    w_feat_u = torch.zeros_like(w_feat_u)
+                    w_mask_u = torch.zeros_like(w_mask_u)
+                    w_mask_u[:, 0] = True  # keep slot 0 alive to avoid all-masked NaN
+
+                with enc_ctx:
+                    H_u, mem_u, _plan = self._encode_world_fn(
+                        w_feat_u,
+                        w_type_u,
+                        w_mask_u,
+                        w_qr_u,
+                        w_rel_u,
+                        mem_prev=mem_prev_u,
+                        map_w=map_w,
+                    )
+                    pma_raw = getattr(raw, "_last_pma_summary", None)
+                    pma_u = pma_raw if (pma_raw is not None and pma_raw.shape[0] == H_u.shape[0]) else None
+
+                out: Dict[str, torch.Tensor] = {"mem_next": mem_u[inv]}
+                if compute_actor:
+                    H_world = H_u[inv]
+                    out["logits"] = self._score_actions_fn(
+                        H_world=H_world,
+                        world_mask=w_mask_u[inv],
+                        world_hex_qr=w_qr_u[inv],
+                        act_feat=batch["act_feat"].to(device=dev, dtype=torch.float32, non_blocking=True),
+                        act_qr=batch["act_qr"].to(device=dev, non_blocking=True),
+                        sub_id=batch.get("sub_id", batch["domain_id"]).to(device=dev, non_blocking=True),
+                        cand_feat=batch["cand_feat"].to(device=dev, dtype=torch.float32, non_blocking=True),
+                        cand_verb=batch["cand_verb"].to(device=dev, non_blocking=True),
+                        cand_ptr=batch["cand_ptr"].to(device=dev, non_blocking=True),
+                        cand_rel_qr=batch["cand_rel_qr"].to(device=dev, non_blocking=True),
+                        cand_mask=batch["cand_mask"].to(device=dev, non_blocking=True),
+                        map_w=map_w,
+                    )
+                if compute_value:
+                    gsf = 0.0 if do_detach_world else float(batch.get("grad_scale_factor", 0.25))
+                    critic_u = raw.compute_critic_and_aux(
+                        H_u.detach() if do_detach_world else H_u,
+                        w_mask_u,
+                        mem_u.detach() if do_detach_world else mem_u,
+                        grad_scale_factor=gsf,
+                        rl_critic_only=True,
+                        world_summary=(pma_u.detach() if (pma_u is not None and do_detach_world) else pma_u),
+                    )
+                    for ck, cv in critic_u.items():
+                        out[ck] = cv[inv]
+                self._ensure_scalar_values(out, dev)
+                return out
+
+            # Legacy dense per-step batch path
+            w_feat = batch["world_feat"].to(device=dev, dtype=torch.float32, non_blocking=True)
+            w_type = batch["world_type"].to(device=dev, non_blocking=True)
+            w_mask = batch["world_mask"].to(device=dev, dtype=torch.bool, non_blocking=True)
+            w_qr = batch["world_hex_qr"].to(device=dev, non_blocking=True)
+            w_rel = _unpack_world_rel_tensor(batch["world_rel"].to(device=dev, non_blocking=True))
+            mem_prev_raw = batch.get("mem_prev")
+            mem_prev = (
+                mem_prev_raw.to(device=dev, dtype=torch.float32, non_blocking=True)
+                if mem_prev_raw is not None
+                else None
+            )
 
             if ablate_world:
                 w_feat = torch.zeros_like(w_feat)
                 w_mask = torch.zeros_like(w_mask)
                 w_mask[:, 0] = True  # keep slot 0 alive to avoid all-masked NaN
 
-            do_detach_world = (not compute_actor) if detach_world is None else bool(detach_world)
-            enc_ctx = torch.no_grad() if do_detach_world else contextlib.nullcontext()
-
-            # Deduplicate encode_world per unique (traj_id, world_epoch_id) frame (2.5-4x faster, 100% bit-exact!)
+            # Deduplicate encode_world per unique (traj_id, world_epoch_id, mem_prev_hash) with ZERO .item() sync!
             dedup_inv: Optional[torch.Tensor] = None
             if (
                 (not ablate_world)
@@ -292,54 +425,58 @@ class FullControlModelAdapter:
                 and batch["traj_ids"].shape[0] == w_feat.shape[0]
             ):
                 w_keys = (
-                    batch["traj_ids"].to(device=w_feat.device, dtype=torch.long) * 1_048_576
-                    + batch["world_epoch_id"].to(device=w_feat.device, dtype=torch.long)
+                    batch["traj_ids"].to(device=dev, dtype=torch.long) * 1_048_576
+                    + batch["world_epoch_id"].to(device=dev, dtype=torch.long)
                 )
+                if mem_prev is not None:
+                    mp_i32 = mem_prev.contiguous().view(torch.int32).to(torch.int64)
+                    mix = torch.arange(1, mp_i32.shape[-1] + 1, device=dev, dtype=torch.int64) * 2654435761
+                    mem_hash = (mp_i32 * mix).sum(dim=-1)
+                    w_keys = (w_keys * 6364136223846793005) ^ mem_hash
                 uniq_keys, inv = torch.unique(w_keys, return_inverse=True)
                 if uniq_keys.numel() < w_feat.shape[0]:
-                    u_idx = torch.zeros(uniq_keys.numel(), dtype=torch.long, device=w_feat.device)
-                    u_idx.scatter_(0, inv, torch.arange(w_feat.shape[0], dtype=torch.long, device=w_feat.device))
-                    # Safety invariant: confirm all rows sharing (traj_id, world_epoch_id) also share exact mem_prev
-                    mem_ok = (mem_prev is None) or bool((mem_prev == mem_prev[u_idx][inv]).all().item())
-                    if mem_ok:
-                        dedup_inv = inv
-                        with enc_ctx:
-                            H_u, mem_u, _plan = raw.encode_world(
-                                w_feat[u_idx],
-                                w_type[u_idx],
-                                w_mask[u_idx],
-                                w_qr[u_idx],
-                                w_rel[u_idx],
-                                mem_prev=(mem_prev[u_idx] if mem_prev is not None else None),
-                                map_w=map_w,
-                            )
-                            pma_u = getattr(raw, "_last_pma_summary", None)
-                        H_world = H_u[dedup_inv]
-                        mem_next = mem_u[dedup_inv]
-                        pma_summary = pma_u[dedup_inv] if (pma_u is not None and pma_u.shape[0] == uniq_keys.numel()) else None
+                    u_idx = torch.zeros(uniq_keys.numel(), dtype=torch.long, device=dev)
+                    u_idx.scatter_(0, inv, torch.arange(w_feat.shape[0], dtype=torch.long, device=dev))
+                    dedup_inv = inv
+                    with enc_ctx:
+                        H_u, mem_u, _plan = self._encode_world_fn(
+                            w_feat[u_idx],
+                            w_type[u_idx],
+                            w_mask[u_idx],
+                            w_qr[u_idx],
+                            w_rel[u_idx],
+                            mem_prev=(mem_prev[u_idx] if mem_prev is not None else None),
+                            map_w=map_w,
+                        )
+                        pma_u = getattr(raw, "_last_pma_summary", None)
+                    H_world = H_u[dedup_inv]
+                    mem_next = mem_u[dedup_inv]
+                    pma_summary = (
+                        pma_u[dedup_inv] if (pma_u is not None and pma_u.shape[0] == uniq_keys.numel()) else None
+                    )
 
             if dedup_inv is None:
                 with enc_ctx:
-                    H_world, mem_next, _plan = raw.encode_world(
+                    H_world, mem_next, _plan = self._encode_world_fn(
                         w_feat, w_type, w_mask, w_qr, w_rel, mem_prev=mem_prev, map_w=map_w
                     )
                     pma_raw = getattr(raw, "_last_pma_summary", None)
                     pma_summary = pma_raw if (pma_raw is not None and pma_raw.shape[0] == w_feat.shape[0]) else None
 
-            out: Dict[str, torch.Tensor] = {"mem_next": mem_next}
+            out = {"mem_next": mem_next}
             if compute_actor:
-                out["logits"] = raw.score_actions(
+                out["logits"] = self._score_actions_fn(
                     H_world=H_world,
                     world_mask=w_mask,
                     world_hex_qr=w_qr,
-                    act_feat=batch["act_feat"],
-                    act_qr=batch["act_qr"],
-                    sub_id=batch.get("sub_id", batch["domain_id"]),
-                    cand_feat=batch["cand_feat"],
-                    cand_verb=batch["cand_verb"],
-                    cand_ptr=batch["cand_ptr"],
-                    cand_rel_qr=batch["cand_rel_qr"],
-                    cand_mask=batch["cand_mask"],
+                    act_feat=batch["act_feat"].to(device=dev, dtype=torch.float32, non_blocking=True),
+                    act_qr=batch["act_qr"].to(device=dev, non_blocking=True),
+                    sub_id=batch.get("sub_id", batch["domain_id"]).to(device=dev, non_blocking=True),
+                    cand_feat=batch["cand_feat"].to(device=dev, dtype=torch.float32, non_blocking=True),
+                    cand_verb=batch["cand_verb"].to(device=dev, non_blocking=True),
+                    cand_ptr=batch["cand_ptr"].to(device=dev, non_blocking=True),
+                    cand_rel_qr=batch["cand_rel_qr"].to(device=dev, non_blocking=True),
+                    cand_mask=batch["cand_mask"].to(device=dev, non_blocking=True),
                     map_w=map_w,
                 )
             if compute_value:
@@ -353,7 +490,7 @@ class FullControlModelAdapter:
                     world_summary=(pma_summary.detach() if (pma_summary is not None and do_detach_world) else pma_summary),
                 )
                 out.update(critic_out)
-            self._ensure_scalar_values(out, w_feat.device)
+            self._ensure_scalar_values(out, dev)
             return out
 
         s = batch["s"]
@@ -723,8 +860,10 @@ class FullControlLearnerConfig:
     ema_start_upd: int = 75
     ema_refresh_every: int = 25
     kl_ema_coef: float = 0.010
-    # Strictly NO torch.compile (prevents multithreaded HTTP fork deadlock!)
+    # Optional torch.compile (enabled ONLY when CIV5_TORCH_COMPILE=1) & optional DDP
     torch_compile: bool = False
+    ddp: bool = False
+    ddp_backend: str = "nccl"
     # Logging & Checkpoints
     work_dir: Optional[str] = None
     telemetry_every: int = 5
@@ -740,10 +879,35 @@ class FullControlRLLearner:
         config: Optional[FullControlLearnerConfig] = None,
     ) -> None:
         self.cfg = config or FullControlLearnerConfig()
-        if self.cfg.torch_compile:
-            raise ValueError("torch.compile is strictly disabled in FullControlRLLearner (HTTP fork safety).")
+        env_compile = os.environ.get("CIV5_TORCH_COMPILE", "0").strip().lower() in ("1", "true", "yes", "on")
+        if self.cfg.torch_compile and not env_compile:
+            raise ValueError(
+                "torch.compile is strictly disabled in FullControlRLLearner unless CIV5_TORCH_COMPILE=1 (HTTP fork safety)."
+            )
+        self.use_torch_compile: bool = bool(env_compile)
 
-        self.device = self._resolve_device(self.cfg.device)
+        # Optional DistributedDataParallel (multi-GPU sync via --ddp)
+        self.is_ddp: bool = False
+        self.ddp_rank: int = 0
+        self.ddp_world_size: int = 1
+        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+        if self.cfg.ddp:
+            import torch.distributed as dist
+
+            if not dist.is_initialized():
+                backend = self.cfg.ddp_backend if torch.cuda.is_available() else "gloo"
+                dist.init_process_group(backend=backend)
+            self.ddp_rank = int(dist.get_rank())
+            self.ddp_world_size = int(dist.get_world_size())
+            self.is_ddp = self.ddp_world_size > 1
+            if torch.cuda.is_available():
+                torch.cuda.set_device(local_rank)
+                self.device = torch.device(f"cuda:{local_rank}")
+            else:
+                self.device = self._resolve_device(self.cfg.device)
+        else:
+            self.device = self._resolve_device(self.cfg.device)
+
         if self.device.type == "cuda":
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
@@ -751,7 +915,14 @@ class FullControlRLLearner:
         self.amp_dtype = torch.bfloat16
 
         self.model = model.to(self.device)
-        self.adapter = FullControlModelAdapter(self.model)
+        if self.is_ddp:
+            import torch.distributed as dist
+
+            for p in self.model.parameters():
+                dist.broadcast(p.data, src=0)
+            for b in self.model.buffers():
+                dist.broadcast(b.data, src=0)
+        self.adapter = FullControlModelAdapter(self.model, use_torch_compile=self.use_torch_compile)
 
         # Partition parameters cleanly into actor / critic / world
         parts = partition_actor_critic_params(
@@ -831,13 +1002,25 @@ class FullControlRLLearner:
         self.hard_aborts: List[str] = []
         self.trajs_processed: int = 0
 
-        work_dir = Path(self.cfg.work_dir) if self.cfg.work_dir else None
+        work_dir = Path(self.cfg.work_dir) if (self.cfg.work_dir and self.ddp_rank == 0) else None
         self.work_dir = work_dir
         self.metrics_writer = DebugMetricsWriter(work_dir / "debug_metrics.jsonl" if work_dir else None)
         self.telemetry_update_writer = DebugMetricsWriter(
             work_dir / "telemetry" / "metrics_update.jsonl" if work_dir else None
         )
         self._module_groups: Dict[str, List[nn.Parameter]] = self._build_module_groups()
+
+    def _ddp_sync_grads(self, params: Sequence[nn.Parameter]) -> None:
+        """All-reduce gradients across DDP ranks (supports split encode_world/score_actions/critic backward)."""
+        if not self.is_ddp:
+            return
+        import torch.distributed as dist
+
+        inv_ws = 1.0 / float(max(1, self.ddp_world_size))
+        for p in params:
+            if p.grad is not None:
+                dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
+                p.grad.mul_(inv_ws)
 
     def _build_module_groups(self) -> Dict[str, List[nn.Parameter]]:
         raw = _unwrap_model(self.model)
@@ -1004,7 +1187,6 @@ class FullControlRLLearner:
         "mem_prev",
         "act_feat",
         "act_qr",
-        "sub_id",
         "cand_feat",
         "cand_verb",
         "cand_ptr",
@@ -1013,6 +1195,14 @@ class FullControlRLLearner:
         "s",
         "cands",
     })
+    _WORLD_TABLE_KEYS = frozenset({
+        "world_feat",
+        "world_type",
+        "world_mask",
+        "world_hex_qr",
+        "world_rel",
+        "mem_prev",
+    })
 
     def _slice_batch(self, data: Mapping[str, Any], idx: torch.Tensor) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
@@ -1020,7 +1210,10 @@ class FullControlRLLearner:
         n_total = int(ref_t.shape[0]) if ref_t is not None else 0
         idx_gpu = idx.to(self.device, dtype=torch.long) if idx.device != self.device else idx.long()
         idx_cpu: Optional[torch.Tensor] = None
+        has_flat_wt = ("world_row_idx" in data) and ("world_table" not in data)
         for k, v in data.items():
+            if k == "world_table" or (has_flat_wt and k in self._WORLD_TABLE_KEYS):
+                continue
             if isinstance(v, torch.Tensor) and v.ndim >= 1 and v.shape[0] == n_total and k not in (
                 "ent_city",
                 "ent_opp",
@@ -1035,6 +1228,28 @@ class FullControlRLLearner:
                     out[k] = v[idx_gpu]
             else:
                 out[k] = v
+
+        # Compact epoch-indexed world_table[U] slicing: extract ONLY the unique world frames for this minibatch!
+        if "world_row_idx" in out and ("world_table" in data or has_flat_wt):
+            wt_src: Mapping[str, Any] = data["world_table"] if "world_table" in data else data
+            mb_row_idx = out["world_row_idx"].to(device=self.device, dtype=torch.long)
+            uniq_rows, local_inv = torch.unique(mb_row_idx, return_inverse=True)
+            uniq_cpu: Optional[torch.Tensor] = None
+            sub_wt: Dict[str, torch.Tensor] = {}
+            for wk in self._WORLD_TABLE_KEYS:
+                wv = wt_src.get(wk)
+                if not isinstance(wv, torch.Tensor):
+                    continue
+                if wv.device.type == "cpu" and self.device.type != "cpu":
+                    if uniq_cpu is None:
+                        uniq_cpu = uniq_rows.detach().cpu().long()
+                    sub_wt[wk] = wv[uniq_cpu].to(self.device, non_blocking=True)
+                else:
+                    sub_wt[wk] = wv[uniq_rows]
+            out["world_table"] = sub_wt
+            out["world_row_idx"] = local_inv.to(dtype=torch.int32)
+            out["_world_table_compacted"] = True
+
         # Keep entity tensors aligned if per-step (no ent_snap_idx)
         if data.get("ent_snap_idx") is None:
             for ek in ("ent_city", "ent_opp", "ent_unit", "ent_counts"):
@@ -1058,6 +1273,7 @@ class FullControlRLLearner:
         has_world = (
             batch.get("ent_counts") is not None
             or batch.get("world_feat") is not None
+            or batch.get("world_table") is not None
             or self.adapter.has_split_api
         )
         if not has_world:
@@ -1120,19 +1336,43 @@ class FullControlRLLearner:
         t0 = time.perf_counter()
         self.model.train()
 
-        # Keep heavy per-step world/candidate tensors staged on CPU RAM (sliced to GPU per minibatch)
-        # so 600k+ step rollouts use ~12 GiB VRAM instead of 39+ GiB and never OOM!
+        # Stage heavy tensors cleanly:
+        #   - Compact `world_table[U]` (~10x-36x smaller!) lives directly in GPU VRAM when <= 2 GiB
+        #     (zero PCIe world traffic across all PPO epochs!), else pinned CPU RAM.
+        #   - CPU-staged per-step tensors use `pin_memory=True` on CUDA so `.to(device, non_blocking=True)`
+        #     is genuinely async DMA!
         data: Dict[str, Any] = {}
         stage_on_cpu = self.device.type != "cpu"
+        pin_cpu = self.device.type == "cuda"
+        has_flat_wt = ("world_row_idx" in rollout) and ("world_table" not in rollout)
         for k, v in rollout.items():
-            if isinstance(v, torch.Tensor):
-                if stage_on_cpu and k in self._CPU_STAGED_KEYS:
-                    data[k] = v.detach().cpu() if v.device.type != "cpu" else v
+            if k == "world_table" and isinstance(v, Mapping):
+                wt_t: Dict[str, torch.Tensor] = {}
+                wt_bytes = 0
+                for wk, wv in v.items():
+                    if isinstance(wv, torch.Tensor):
+                        t_w = wv.detach()
+                    elif isinstance(wv, np.ndarray):
+                        t_w = torch.from_numpy(np.ascontiguousarray(wv))
+                    else:
+                        continue
+                    wt_bytes += int(t_w.numel()) * int(t_w.element_size())
+                    wt_t[wk] = t_w
+                keep_wt_on_device = (not stage_on_cpu) or (
+                    self.device.type == "cuda" and wt_bytes <= 2 * 1024 * 1024 * 1024
+                )
+                if keep_wt_on_device:
+                    data[k] = {wk: tw.to(self.device, non_blocking=True) for wk, tw in wt_t.items()}
+                else:
+                    data[k] = {wk: _maybe_pin_cpu(tw, pin_cpu) for wk, tw in wt_t.items()}
+            elif isinstance(v, torch.Tensor):
+                if stage_on_cpu and k in self._CPU_STAGED_KEYS and not (has_flat_wt and k in self._WORLD_TABLE_KEYS):
+                    data[k] = _maybe_pin_cpu(v, pin_cpu)
                 else:
                     data[k] = v.to(self.device)
             elif isinstance(v, np.ndarray):
-                if stage_on_cpu and k in self._CPU_STAGED_KEYS:
-                    data[k] = torch.from_numpy(np.ascontiguousarray(v))
+                if stage_on_cpu and k in self._CPU_STAGED_KEYS and not (has_flat_wt and k in self._WORLD_TABLE_KEYS):
+                    data[k] = _maybe_pin_cpu(torch.from_numpy(np.ascontiguousarray(v)), pin_cpu)
                 else:
                     data[k] = torch.as_tensor(v, device=self.device)
             else:
@@ -1329,8 +1569,11 @@ class FullControlRLLearner:
                 # so exploration mixture eps never triggers false KL_SPIKE alarms at zero learner drift!
                 with torch.no_grad():
                     kl_ref_lp_all = data["old_log_probs"].to(device=self.device, dtype=torch.float32).clone()
-                    sub_v = data["sub_id"].to(device=self.device)[valid_idx]
-                    mac_rel = torch.nonzero((sub_v == 0) | (sub_v == 1) | (sub_v == 3), as_tuple=False).squeeze(-1)
+                    if "sub_id" in data:
+                        sub_v = data["sub_id"].to(device=self.device)[valid_idx]
+                        mac_rel = torch.nonzero((sub_v == 0) | (sub_v == 1) | (sub_v == 3), as_tuple=False).squeeze(-1)
+                    else:
+                        mac_rel = torch.empty((0,), dtype=torch.long, device=self.device)
                     if mac_rel.numel() > 0:
                         mac_idx = valid_idx[mac_rel]
                         for _ms in range(0, int(mac_idx.numel()), 1024):
@@ -1348,14 +1591,90 @@ class FullControlRLLearner:
                             _mlp, _, _, _ = masked_categorical_stats(_mlog, _msub.get("cand_mask"))
                             kl_ref_lp_all[_mi] = _mlp.gather(1, _msub["action_idx"].long().unsqueeze(1)).squeeze(1)
                             del _msub, _mout, _mlog, _mlp
-                        if self.device.type == "cuda":
-                            torch.cuda.empty_cache()
             mb_size = min(int(self.cfg.batch_size), int(valid_idx.numel()))
             valid_doms_np = data["domain_id"][valid_idx].detach().cpu().numpy()
             n_mb_per_epoch = min(16, max(1, math.ceil(int(valid_idx.numel()) / max(1, mb_size))))
+            n_epochs = max(1, int(self.cfg.ppo_epochs))
             kl_early_stopped = False
 
-            for _epoch in range(max(1, int(self.cfg.ppo_epochs))):
+            # Pre-sample stratified minibatches & cache frozen BC / EMA anchor log-probs ONCE per update
+            # (eliminating up to 32x redundant ema_adapter/bc_adapter encode_world + score_actions passes!).
+            mb_plan: Optional[List[List[torch.Tensor]]] = None
+            mb_cache_pos_plan: Optional[List[List[torch.Tensor]]] = None
+            bc_lp_cache: Optional[torch.Tensor] = None
+            ema_lp_cache: Optional[torch.Tensor] = None
+            if (not self.actor_frozen) and (bc_adapter is not None or ema_adapter is not None):
+                mb_plan = []
+                flat_mb_idxs: List[torch.Tensor] = []
+                for _ep_i in range(n_epochs):
+                    ep_list: List[torch.Tensor] = []
+                    for _mb_j in range(n_mb_per_epoch):
+                        local_sel = sample_domain_stratified_indices(
+                            valid_doms_np, batch_size=mb_size, rng=self.rng
+                        )
+                        m_idx = valid_idx[torch.as_tensor(local_sel, dtype=torch.long, device=self.device)]
+                        ep_list.append(m_idx)
+                        flat_mb_idxs.append(m_idx)
+                    mb_plan.append(ep_list)
+
+                touched_idx = torch.unique(torch.cat(flat_mb_idxs, dim=0), sorted=True)
+                n_touched = int(touched_idx.numel())
+                mb_cache_pos_plan = [
+                    [torch.searchsorted(touched_idx, m_idx) for m_idx in ep_list]
+                    for ep_list in mb_plan
+                ]
+
+                # Order touched steps by world_row_idx (or traj_ids) so anchor encode_world chunks maximize epoch locality
+                if "world_row_idx" in data:
+                    sort_key = data["world_row_idx"][touched_idx].long()
+                elif "traj_ids" in data and "world_epoch_id" in data:
+                    sort_key = data["traj_ids"][touched_idx].long() * 1_048_576 + data["world_epoch_id"][touched_idx].long()
+                else:
+                    sort_key = None
+                eval_order = torch.argsort(sort_key) if sort_key is not None else torch.arange(n_touched, device=self.device)
+
+                k_cand_dim = (
+                    int(data["cand_mask"].shape[1])
+                    if ("cand_mask" in data and isinstance(data["cand_mask"], torch.Tensor) and data["cand_mask"].ndim >= 2)
+                    else (
+                        int(data["cand_feat"].shape[1])
+                        if ("cand_feat" in data and isinstance(data["cand_feat"], torch.Tensor) and data["cand_feat"].ndim >= 2)
+                        else int(data["cands"].shape[1])
+                    )
+                )
+                cache_bytes = n_touched * k_cand_dim * 4
+                cache_dev = (
+                    self.device
+                    if (self.device.type != "cuda" or cache_bytes <= 512 * 1024 * 1024)
+                    else torch.device("cpu")
+                )
+                if bc_adapter is not None:
+                    bc_lp_cache = torch.empty((n_touched, k_cand_dim), dtype=torch.float32, device=cache_dev)
+                    if cache_dev.type == "cpu" and pin_cpu:
+                        bc_lp_cache = _maybe_pin_cpu(bc_lp_cache, True)
+                if ema_adapter is not None:
+                    ema_lp_cache = torch.empty((n_touched, k_cand_dim), dtype=torch.float32, device=cache_dev)
+                    if cache_dev.type == "cpu" and pin_cpu:
+                        ema_lp_cache = _maybe_pin_cpu(ema_lp_cache, True)
+
+                _anchor_chunk = 8192
+                with torch.no_grad(), amp_ctx:
+                    for _as in range(0, n_touched, _anchor_chunk):
+                        _ae = min(n_touched, _as + _anchor_chunk)
+                        _ord_sl = eval_order[_as:_ae]
+                        _step_sl = touched_idx[_ord_sl]
+                        _asub = self._slice_batch(data, _step_sl)
+                        _dst_sl = _ord_sl.cpu() if cache_dev.type == "cpu" else _ord_sl
+                        if bc_adapter is not None and bc_lp_cache is not None:
+                            _bc_o = bc_adapter.forward_batch(_asub, compute_actor=True, compute_value=False)
+                            _bc_lp, _, _, _ = masked_categorical_stats(_bc_o["logits"], _asub.get("cand_mask"))
+                            bc_lp_cache[_dst_sl] = _bc_lp.float().to(device=cache_dev, non_blocking=True)
+                        if ema_adapter is not None and ema_lp_cache is not None:
+                            _em_o = ema_adapter.forward_batch(_asub, compute_actor=True, compute_value=False)
+                            _em_lp, _, _, _ = masked_categorical_stats(_em_o["logits"], _asub.get("cand_mask"))
+                            ema_lp_cache[_dst_sl] = _em_lp.float().to(device=cache_dev, non_blocking=True)
+
+            for _epoch in range(n_epochs):
                 # Bug #5 Fix: Shuffle turn-boundary indices every epoch so early/mid/late/terminal
                 # turns are evenly covered even if actor kl_early_stopped fires!
                 n_turns_ep = int(turn_idx.numel())
@@ -1404,6 +1723,7 @@ class FullControlRLLearner:
                                 has_nan = True
                                 continue
                             loss.backward()
+                            self._ddp_sync_grads(self._critic_params)
                             last_grad_stats = self._collect_module_grad_stats()
                             if self._critic_params:
                                 torch.nn.utils.clip_grad_norm_(self._critic_params, self.cfg.grad_clip)
@@ -1451,6 +1771,7 @@ class FullControlRLLearner:
                                 has_nan = True
                                 continue
                             loss.backward()
+                            self._ddp_sync_grads(self._critic_params)
                             last_grad_stats = self._collect_module_grad_stats()
                             if self._critic_params:
                                 torch.nn.utils.clip_grad_norm_(self._critic_params, self.cfg.grad_clip)
@@ -1460,10 +1781,13 @@ class FullControlRLLearner:
                             continue
 
                         # Full balanced CISPO + turn-boundary HL-Gauss critic step
-                        local_sel = sample_domain_stratified_indices(
-                            valid_doms_np, batch_size=mb_size, rng=self.rng
-                        )
-                        mb_idx = valid_idx[torch.as_tensor(local_sel, dtype=torch.long, device=self.device)]
+                        if mb_plan is not None:
+                            mb_idx = mb_plan[_epoch][mb_i]
+                        else:
+                            local_sel = sample_domain_stratified_indices(
+                                valid_doms_np, batch_size=mb_size, rng=self.rng
+                            )
+                            mb_idx = valid_idx[torch.as_tensor(local_sel, dtype=torch.long, device=self.device)]
                         mb = self._slice_batch(data, mb_idx)
 
                         if self.actor_optimizer is not None:
@@ -1471,15 +1795,16 @@ class FullControlRLLearner:
                         if self.critic_optimizer is not None:
                             self.critic_optimizer.zero_grad(set_to_none=True)
 
-                        with torch.no_grad(), amp_ctx:
-                            mb_bc_lp: Optional[torch.Tensor] = None
-                            if bc_adapter is not None:
-                                bc_out = bc_adapter.forward_batch(mb, compute_actor=True, compute_value=False)
-                                mb_bc_lp, _, _, _ = masked_categorical_stats(bc_out["logits"], mb.get("cand_mask"))
-                            mb_ema_lp: Optional[torch.Tensor] = None
-                            if ema_adapter is not None:
-                                ema_out = ema_adapter.forward_batch(mb, compute_actor=True, compute_value=False)
-                                mb_ema_lp, _, _, _ = masked_categorical_stats(ema_out["logits"], mb.get("cand_mask"))
+                        mb_bc_lp: Optional[torch.Tensor] = None
+                        mb_ema_lp: Optional[torch.Tensor] = None
+                        if mb_cache_pos_plan is not None:
+                            _cpos = mb_cache_pos_plan[_epoch][mb_i]
+                            if bc_lp_cache is not None:
+                                _cpos_b = _cpos.cpu() if bc_lp_cache.device.type == "cpu" else _cpos
+                                mb_bc_lp = bc_lp_cache[_cpos_b].to(device=self.device, non_blocking=True)
+                            if ema_lp_cache is not None:
+                                _cpos_e = _cpos.cpu() if ema_lp_cache.device.type == "cpu" else _cpos
+                                mb_ema_lp = ema_lp_cache[_cpos_e].to(device=self.device, non_blocking=True)
 
                         with amp_ctx:
                             # Stage 1: Actor forward + backward FIRST so its ~16 GiB autograd graph is freed
@@ -1569,10 +1894,12 @@ class FullControlRLLearner:
                             continue
                         mb_metrics["value_loss"] = c_val_loss_sum
                         mb_metrics["total_loss"] = float(mb_metrics["total_loss"]) + float(self.cfg.value_coef) * c_val_loss_sum
+                        all_active_actor = [p for p in (self._actor_params + self._world_params) if p.grad is not None]
+                        self._ddp_sync_grads(all_active_actor)
+                        self._ddp_sync_grads(self._critic_params)
                         last_grad_stats = self._collect_module_grad_stats()
                         micro_grad_max = max(micro_grad_max, self._compute_micro_grad_share())
 
-                        all_active_actor = [p for p in (self._actor_params + self._world_params) if p.grad is not None]
                         if all_active_actor:
                             torch.nn.utils.clip_grad_norm_(all_active_actor, self.cfg.grad_clip)
                         if self._critic_params:
@@ -1770,7 +2097,9 @@ class FullControlRLLearner:
             "phase": self.cfg.phase,
             "device": str(self.device),
             "bf16_amp": self.use_amp,
-            "torch_compile": False,
+            "torch_compile": self.use_torch_compile,
+            "ddp": self.is_ddp,
+            "ddp_world_size": self.ddp_world_size,
             "update": self.upd,
             "stage": self.last_metrics.get("stage", "A_critic_warmup" if self.actor_frozen else "B_bc_bridge"),
             "actor_frozen": self.actor_frozen,
@@ -2457,6 +2786,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--binary", default="")
     p.add_argument("--db-path", default="")
     p.add_argument("--shm-dir", default="/dev/shm/fc_actor")
+    p.add_argument("--ddp", action="store_true", help="Enable multi-GPU DistributedDataParallel gradient sync")
+    p.add_argument("--torch-compile", action="store_true", help="Enable torch.compile (requires CIV5_TORCH_COMPILE=1)")
     return p
 
 
@@ -2486,7 +2817,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         warmup_updates=args.warmup_updates,
         warmup_ev_shape_gate=args.warmup_ev_shape_gate,
         work_dir=args.work_dir,
-        torch_compile=False,
+        torch_compile=bool(args.torch_compile),
+        ddp=bool(args.ddp),
     )
     learner = FullControlRLLearner(model=model, config=cfg)
     scheduler = FullControlMatchScheduler(phase=args.phase, p4_hard_boss_cap=args.p4_hard_cap)

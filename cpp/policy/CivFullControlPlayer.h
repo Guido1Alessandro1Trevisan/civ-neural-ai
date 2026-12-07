@@ -247,11 +247,23 @@ inline void ResetFullControlGameState() {
         LastUnitsTurnForSeat(static_cast<PlayerTypes>(i)) = -1;
         WorldEpochCounterForSeat(static_cast<PlayerTypes>(i)) = 0u;
     }
+    diplo_detail::DiploCooldownState::Instance().ResetAll();
+    std::memset(&UnitsDetail::GetSettlerFailCache(), 0, sizeof(UnitsDetail::SettlerFailCache));
+    // Close active FCT1 file and clear epoch tracking + auto-open latches for persistent workers.
+    CivFCNet::FCT1Recorder::Instance().ResetForTest();
+    CommandTraceRecorder::Instance().Close();
+    BCActionRecorder::Instance().Close();
+    GetDefaultBrain().ResetForNewEpisode();
 }
 
 inline void RunFullControlTurnPre(CvPlayer& kPlayer) {
     const PlayerTypes ePlayer = kPlayer.GetID();
     if (!IsFullControlSeat(ePlayer) || !kPlayer.isAlive() || !kPlayer.isMajorCiv()) return;
+
+    const Config& cfg = CivFC::GetConfig();
+    const bool wantResearch = cfg.IsSubsystemEnabled(CivFC::SUB_RESEARCH);
+    const bool wantPolRel   = cfg.IsSubsystemEnabled(CivFC::SUB_POLICY_CIVICS) ||
+                              cfg.IsSubsystemEnabled(CivFC::SUB_RELIGION);
 
     const int iTurn = GC.getGame().getGameTurn();
     OwnershipAudit& audit = OwnershipAudit::Instance();
@@ -260,13 +272,19 @@ inline void RunFullControlTurnPre(CvPlayer& kPlayer) {
     RefreshWorldSnapshotAndEncode(kPlayer, true, true);
 
     IPlayerBrain& brain = GetActiveBrain();
-    RunResearch(kPlayer, brain, audit);
-    RunPoliciesAndReligion(kPlayer, brain, audit);
+    if (wantResearch) {
+        RunResearch(kPlayer, brain, audit);
+    }
+    if (wantPolRel) {
+        RunPoliciesAndReligion(kPlayer, brain, audit);
+    }
 }
 
 inline void RunFullControlDiplomacy(CvPlayer& kPlayer) {
     const PlayerTypes ePlayer = kPlayer.GetID();
     if (!IsFullControlSeat(ePlayer) || !kPlayer.isAlive() || !kPlayer.isMajorCiv()) return;
+
+    if (!CivFC::GetConfig().IsSubsystemEnabled(CivFC::SUB_DIPLOMACY_PROACTIVE)) return;
 
     const int iTurn = GC.getGame().getGameTurn();
     OwnershipAudit& audit = OwnershipAudit::Instance();
@@ -282,21 +300,42 @@ inline void RunFullControlCities(CvPlayer& kPlayer) {
     const PlayerTypes ePlayer = kPlayer.GetID();
     if (!IsFullControlSeat(ePlayer) || !kPlayer.isAlive() || !kPlayer.isMajorCiv()) return;
 
+    const Config& cfg = CivFC::GetConfig();
+    const bool wantCityConquest = cfg.IsSubsystemEnabled(CivFC::SUB_CITY_CONQUEST);
+    const bool wantCityCitizens = cfg.IsSubsystemEnabled(CivFC::SUB_CITY_CITIZENS);
+    const bool wantCityCombat   = cfg.IsSubsystemEnabled(CivFC::SUB_CITY_COMBAT);
+    const bool wantCityPurchase = cfg.IsSubsystemEnabled(CivFC::SUB_CITY_PURCHASE);
+    const bool wantCityMgmt     = wantCityConquest || wantCityCitizens || wantCityCombat || wantCityPurchase;
+    const bool cityCombatOnly   = wantCityCombat && !wantCityConquest && !wantCityCitizens && !wantCityPurchase;
+    const bool wantCityProd     = cfg.IsSubsystemEnabled(CivFC::SUB_CITY_PRODUCTION);
+    const bool wantTrade        = cfg.IsSubsystemEnabled(CivFC::SUB_TRADE_ROUTE);
+
     const int iTurn = GC.getGame().getGameTurn();
     OwnershipAudit& audit = OwnershipAudit::Instance();
     audit.SetCurrentTurn(iTurn);
-    RefreshWorldSnapshotAndEncode(kPlayer, false, true);
 
-    IPlayerBrain& brain = GetActiveBrain();
-    RunCityManagementAndCombat(kPlayer, brain, audit);
-    RunCityProduction(kPlayer, brain, audit);
-    RunTradeRoutes(kPlayer, brain, audit);
+    if (wantCityMgmt || wantCityProd || wantTrade) {
+        RefreshWorldSnapshotAndEncode(kPlayer, false, true);
 
-    if (GetConfig().trace_path[0] != '\0') {
+        IPlayerBrain& brain = GetActiveBrain();
+        // Share a single EmpireProdSummary snapshot across all three city-phase controllers.
+        const empire_detail::EmpireProdSummary sharedSummary = empire_detail::CollectEmpireSummary(kPlayer);
+        if (wantCityMgmt) {
+            RunCityManagementAndCombat(kPlayer, brain, audit, cityCombatOnly, &sharedSummary);
+        }
+        if (wantCityProd) {
+            RunCityProduction(kPlayer, brain, audit, &sharedSummary);
+        }
+        if (wantTrade) {
+            RunTradeRoutes(kPlayer, brain, audit, &sharedSummary);
+        }
+    }
+
+    if (cfg.trace_path[0] != '\0') {
         CommandTraceEntry tr;
         tr.turn = iTurn;
         tr.sub = SUB_CITY_PRODUCTION;
-        tr.initiated_by = GetConfig().replay_script_path[0] != '\0' ? "replay_or_fc" : "full_control";
+        tr.initiated_by = cfg.replay_script_path[0] != '\0' ? "replay_or_fc" : "full_control";
         tr.command = "TURN_CITIES_SUMMARY";
         tr.executed = true;
         PopulateStateSnapshotForTrace(kPlayer, tr);
@@ -327,35 +366,76 @@ inline void RunFullControlUnits(CvPlayer& kPlayer) {
     }
     lastTurn = iTurn;
 
+    const Config& cfg = CivFC::GetConfig();
+    const bool wantCityCombat = cfg.IsSubsystemEnabled(CivFC::SUB_CITY_COMBAT);
+    const bool wantMilOp      = cfg.IsSubsystemEnabled(CivFC::SUB_MILITARY_OP);
+    const bool wantSettlerWkr = cfg.IsSubsystemEnabled(CivFC::SUB_SETTLER_WORKER);
+    const bool wantGP         = cfg.IsSubsystemEnabled(CivFC::SUB_GREAT_PEOPLE);
+    const bool wantUnitOrder  = cfg.IsSubsystemEnabled(CivFC::SUB_UNIT_ORDER);
+    const bool wantResearch   = cfg.IsSubsystemEnabled(CivFC::SUB_RESEARCH);
+    const bool wantCityProd   = cfg.IsSubsystemEnabled(CivFC::SUB_CITY_PRODUCTION);
+    const bool wantTrade      = cfg.IsSubsystemEnabled(CivFC::SUB_TRADE_ROUTE);
+
     RefreshWorldSnapshotAndEncode(kPlayer, false, true);
     const int citiesBefore = kPlayer.getNumCities();
     IPlayerBrain& brain = GetActiveBrain();
-    if (GetConfig().tactical_substitute) {
+    if (cfg.tactical_substitute) {
         // Diagnostic Experiment #2: PureCivFormer owns 100% of macro (research,
         // policies, diplomacy, production, trade, promotions, upgrades, settlers,
         // workers, Great People, exploration); frozen M13 TacticalAI substitutes
         // ONLY combat unit tactics + city fire under identical human FoW.
-        RunPromotionsAndUpgrades(kPlayer, brain, audit);
-        MilitaryOpPlan opPlan = SelectMilitaryOperations(kPlayer, brain, audit);
-        RunSettlersAndWorkers(kPlayer, brain, audit);
-        RunGreatPeople(kPlayer, opPlan, brain, audit);
+        if (wantUnitOrder) {
+            RunPromotionsAndUpgrades(kPlayer, brain, audit);
+        }
+        MilitaryOpPlan opPlan;
+        if (wantMilOp) {
+            opPlan = SelectMilitaryOperations(kPlayer, brain, audit);
+        }
+        if (wantSettlerWkr) {
+            RunSettlersAndWorkers(kPlayer, brain, audit);
+        }
+        if (wantGP) {
+            RunGreatPeople(kPlayer, opPlan, brain, audit);
+        }
         if (CivFC::IsTeacherRecordSeat(ePlayer)) {
             EnsureTeacherFCT1BridgeRegistered();
         }
         kPlayer.UpdateDangerPlots();
         kPlayer.GetTacticalAI()->Update();
         kPlayer.GetTacticalAI()->CleanUp();
-        if (kPlayer.isTurnActive()) {
+        if (wantCityCombat && kPlayer.isTurnActive()) {
             RunCityManagementAndCombat(kPlayer, brain, audit, true);
         }
-        RunCombatAndReconUnits(kPlayer, opPlan, brain, audit);
+        if (wantUnitOrder) {
+            RunCombatAndReconUnits(kPlayer, opPlan, brain, audit);
+        }
     } else {
-        if (kPlayer.isTurnActive()) {
+        if (wantCityCombat && kPlayer.isTurnActive()) {
             RunCityManagementAndCombat(kPlayer, brain, audit, true);
         }
-        RunAllUnits(kPlayer, brain, audit);
+        if (wantUnitOrder && wantMilOp && wantSettlerWkr && wantGP) {
+            RunAllUnits(kPlayer, brain, audit);
+        } else {
+            if (wantUnitOrder) {
+                RunPromotionsAndUpgrades(kPlayer, brain, audit);
+            }
+            MilitaryOpPlan opPlan;
+            if (wantMilOp) {
+                opPlan = SelectMilitaryOperations(kPlayer, brain, audit);
+            }
+            if (wantSettlerWkr) {
+                RunSettlersAndWorkers(kPlayer, brain, audit);
+            }
+            if (wantGP) {
+                RunGreatPeople(kPlayer, opPlan, brain, audit);
+            }
+            if (wantUnitOrder) {
+                RunCombatAndReconUnits(kPlayer, opPlan, brain, audit);
+                RunPromotionsAndUpgrades(kPlayer, brain, audit);
+            }
+        }
         // P1-7 Fix: Post-move city bombardment pass (allows cities to finish enemies revealed/weakened by units!)
-        if (kPlayer.isTurnActive()) {
+        if (wantCityCombat && kPlayer.isTurnActive()) {
             RefreshWorldSnapshotAndEncode(kPlayer, false, false);
             RunCityManagementAndCombat(kPlayer, brain, audit, true);
         }
@@ -367,13 +447,17 @@ inline void RunFullControlUnits(CvPlayer& kPlayer) {
             audit.RecordSecondCityFounded(ePlayer, iTurn);
         }
         RefreshWorldSnapshotAndEncode(kPlayer, false, true);
-        RunResearch(kPlayer, brain, audit);
-        RunCityProduction(kPlayer, brain, audit);
-        if (GetConfig().trace_path[0] != '\0') {
+        if (wantResearch) {
+            RunResearch(kPlayer, brain, audit);
+        }
+        if (wantCityProd) {
+            RunCityProduction(kPlayer, brain, audit);
+        }
+        if (cfg.trace_path[0] != '\0') {
             CommandTraceEntry tr;
             tr.turn = iTurn;
             tr.sub = SUB_SETTLER_WORKER;
-            tr.initiated_by = GetConfig().replay_script_path[0] != '\0' ? "replay_or_fc" : "full_control";
+            tr.initiated_by = cfg.replay_script_path[0] != '\0' ? "replay_or_fc" : "full_control";
             tr.command = (citiesAfter == 1) ? "CAPITAL_FOUNDED" : "NEW_CITY_FOUNDED";
             tr.executed = true;
             PopulateStateSnapshotForTrace(kPlayer, tr);
@@ -384,7 +468,9 @@ inline void RunFullControlUnits(CvPlayer& kPlayer) {
     // Give any newly spawned or waiting Trade Unit a second chance before turn end, then cleanly finish
     // any remaining ReadyToMove unit (e.g. idle Caravan/Cargo Ship with no legal routes, or mid-turn GG/GA/captured unit)
     // inside NeuralOrderScope so CvGame::UpdateMoves -> EndTurnsForReadyUnits() NEVER triggers a PushMission cp_leak!
-    RunTradeRoutes(kPlayer, brain, audit);
+    if (wantTrade) {
+        RunTradeRoutes(kPlayer, brain, audit);
+    }
     {
         int iEndLoop = 0;
         for (CvUnit* pUnit = kPlayer.firstUnit(&iEndLoop); pUnit != NULL; pUnit = kPlayer.nextUnit(&iEndLoop)) {
@@ -402,15 +488,31 @@ inline void RunFullControlTurnPost(CvPlayer& kPlayer) {
     const PlayerTypes ePlayer = kPlayer.GetID();
     if (!IsFullControlSeat(ePlayer) || !kPlayer.isAlive() || !kPlayer.isMajorCiv()) return;
 
+    const Config& cfg = CivFC::GetConfig();
+    const bool wantResearch = cfg.IsSubsystemEnabled(CivFC::SUB_RESEARCH);
+    const bool wantPolRel   = cfg.IsSubsystemEnabled(CivFC::SUB_POLICY_CIVICS) ||
+                              cfg.IsSubsystemEnabled(CivFC::SUB_RELIGION);
+    const bool wantTrade    = cfg.IsSubsystemEnabled(CivFC::SUB_TRADE_ROUTE);
+    const bool wantMisc     = cfg.IsSubsystemEnabled(CivFC::SUB_ESPIONAGE_CONGRESS);
+    if (!wantResearch && !wantPolRel && !wantTrade && !wantMisc) return;
+
     const int iTurn = GC.getGame().getGameTurn();
     OwnershipAudit& audit = OwnershipAudit::Instance();
     audit.SetCurrentTurn(iTurn);
 
     IPlayerBrain& brain = GetActiveBrain();
-    RunResearch(kPlayer, brain, audit);
-    RunPoliciesAndReligion(kPlayer, brain, audit);
-    RunTradeRoutes(kPlayer, brain, audit);
-    RunVictoryAndMisc(kPlayer, brain, audit);
+    if (wantResearch) {
+        RunResearch(kPlayer, brain, audit);
+    }
+    if (wantPolRel) {
+        RunPoliciesAndReligion(kPlayer, brain, audit);
+    }
+    if (wantTrade) {
+        RunTradeRoutes(kPlayer, brain, audit);
+    }
+    if (wantMisc) {
+        RunVictoryAndMisc(kPlayer, brain, audit);
+    }
 }
 
 inline void RunFullControlConquerCity(CvPlayer& kPlayer, CvCity* pCity, bool bGift, bool bAllowSphereRemoval) {
@@ -426,6 +528,7 @@ inline void RunFullControlConquerCity(CvPlayer& kPlayer, CvCity* pCity, bool bGi
 inline bool EvaluateIncomingDealFC(CvPlayer& kPlayer, PlayerTypes eFromPlayer, CvDeal* pDeal) {
     const PlayerTypes ePlayer = kPlayer.GetID();
     if (!IsFullControlSeat(ePlayer) || !kPlayer.isAlive() || !pDeal) return false;
+    if (!CivFC::GetConfig().IsSubsystemEnabled(CivFC::SUB_DIPLOMACY_PROACTIVE)) return false;
     OwnershipAudit& audit = OwnershipAudit::Instance();
     audit.SetCurrentTurn(GC.getGame().getGameTurn());
     RefreshWorldSnapshotAndEncode(kPlayer, false, false);

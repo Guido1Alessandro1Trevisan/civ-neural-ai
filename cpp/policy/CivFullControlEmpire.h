@@ -390,15 +390,59 @@ struct TechUnlockProfile {
           prereq_fanout(0.0f) {}
 };
 
-inline TechUnlockProfile AnalyzeTechUnlocks(TechTypes eTech) {
-    TechUnlockProfile p;
-    const int iTech = static_cast<int>(eTech);
+struct TechUnlockTable {
+    bool initialized;
+    int num_techs;
+    int num_bldgs;
+    int num_units;
+    int num_projs;
+    std::vector<TechUnlockProfile> profiles;
+    std::vector<std::vector<int> > out_edges;
 
-    // Buildings unlocked by this tech.
+    TechUnlockTable()
+        : initialized(false),
+          num_techs(0),
+          num_bldgs(0),
+          num_units(0),
+          num_projs(0),
+          profiles(),
+          out_edges() {}
+};
+
+inline const TechUnlockTable& GetTechUnlockTable() {
+    static TechUnlockTable s_table;
+    const int nTechs = GC.getNumTechInfos();
     const int nBldgs = GC.getNumBuildingInfos();
+    const int nUnits = GC.getNumUnitInfos();
+    const int nProjs = GC.getNumProjectInfos();
+
+    if (s_table.initialized &&
+        s_table.num_techs == nTechs &&
+        s_table.num_bldgs == nBldgs &&
+        s_table.num_units == nUnits &&
+        s_table.num_projs == nProjs) {
+        return s_table;
+    }
+
+    s_table.num_techs = nTechs;
+    s_table.num_bldgs = nBldgs;
+    s_table.num_units = nUnits;
+    s_table.num_projs = nProjs;
+    s_table.profiles.assign(static_cast<size_t>(nTechs > 0 ? nTechs : 0), TechUnlockProfile());
+    s_table.out_edges.assign(static_cast<size_t>(nTechs > 0 ? nTechs : 0), std::vector<int>());
+
+    if (nTechs <= 0) {
+        s_table.initialized = true;
+        return s_table;
+    }
+
+    // Single O(B) pass: buildings unlocked by each tech.
     for (int b = 0; b < nBldgs; ++b) {
         const CvBuildingEntry* pkB = GC.getBuildingInfo(static_cast<BuildingTypes>(b));
-        if (pkB == NULL || pkB->GetPrereqAndTech() != iTech) continue;
+        if (pkB == NULL) continue;
+        const int iTech = pkB->GetPrereqAndTech();
+        if (iTech < 0 || iTech >= nTechs) continue;
+        TechUnlockProfile& p = s_table.profiles[static_cast<size_t>(iTech)];
 
         const bool isWorldWonder = (pkB->GetBuildingClassInfo().getMaxGlobalInstances() == 1);
         if (isWorldWonder) {
@@ -419,11 +463,13 @@ inline TechUnlockProfile AnalyzeTechUnlocks(TechTypes eTech) {
         }
     }
 
-    // Units unlocked by this tech.
-    const int nUnits = GC.getNumUnitInfos();
+    // Single O(U) pass: units unlocked by each tech.
     for (int u = 0; u < nUnits; ++u) {
         const CvUnitEntry* pkU = GC.getUnitInfo(static_cast<UnitTypes>(u));
-        if (pkU == NULL || pkU->GetPrereqAndTech() != iTech) continue;
+        if (pkU == NULL) continue;
+        const int iTech = pkU->GetPrereqAndTech();
+        if (iTech < 0 || iTech >= nTechs) continue;
+        TechUnlockProfile& p = s_table.profiles[static_cast<size_t>(iTech)];
 
         if (pkU->GetSpaceshipProject() != NO_PROJECT) {
             p.unlocks_spaceship = 1.0f;
@@ -436,39 +482,70 @@ inline TechUnlockProfile AnalyzeTechUnlocks(TechTypes eTech) {
         }
     }
 
-    // Projects unlocked by this tech (includes PROJECT_APOLLO_PROGRAM whose equal.db Spaceship flag is 0!).
-    const int nProjs = GC.getNumProjectInfos();
+    // Single O(P) pass: projects unlocked by each tech (includes PROJECT_APOLLO_PROGRAM).
     for (int j = 0; j < nProjs; ++j) {
         const CvProjectEntry* pkP = GC.getProjectInfo(static_cast<ProjectTypes>(j));
-        if (pkP == NULL || pkP->GetTechPrereq() != iTech) continue;
+        if (pkP == NULL) continue;
+        const int iTech = pkP->GetTechPrereq();
+        if (iTech < 0 || iTech >= nTechs) continue;
         if (IsSpaceshipOrApolloProject(pkP)) {
-            p.unlocks_spaceship = 1.0f;
+            s_table.profiles[static_cast<size_t>(iTech)].unlocks_spaceship = 1.0f;
         }
     }
 
-    // Outgoing tech tree fan-out (how many techs list this tech as a prereq).
-    int fanout = 0;
-    const int nTechs = GC.getNumTechInfos();
+    // Single O(T * nAndPrereqs) pass: outgoing tech DAG adjacency & prereq fan-out.
+    std::vector<int> fanout(static_cast<size_t>(nTechs), 0);
     const int nAndPrereqs = GD_INT_GET(NUM_AND_TECH_PREREQS);
     for (int t = 0; t < nTechs; ++t) {
         const CvTechEntry* pkT = GC.getTechInfo(static_cast<TechTypes>(t));
         if (pkT == NULL) continue;
         for (int k = 0; k < nAndPrereqs; ++k) {
-            if (pkT->GetPrereqAndTechs(k) == iTech) {
-                ++fanout;
-                break;
+            const int pre = pkT->GetPrereqAndTechs(k);
+            if (pre < 0 || pre >= nTechs) continue;
+            // Deduplicate if a tech lists the same prereq in multiple slots.
+            bool dup = false;
+            for (int prevK = 0; prevK < k; ++prevK) {
+                if (pkT->GetPrereqAndTechs(prevK) == pre) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            ++fanout[static_cast<size_t>(pre)];
+            if (t != pre) {
+                s_table.out_edges[static_cast<size_t>(pre)].push_back(t);
             }
         }
     }
-    p.prereq_fanout = ClampF(static_cast<float>(fanout) / 4.0f, 0.0f, 1.5f);
-    return p;
+    for (int t = 0; t < nTechs; ++t) {
+        s_table.profiles[static_cast<size_t>(t)].prereq_fanout =
+            ClampF(static_cast<float>(fanout[static_cast<size_t>(t)]) / 4.0f, 0.0f, 1.5f);
+    }
+
+    s_table.initialized = true;
+    return s_table;
+}
+
+inline TechUnlockProfile AnalyzeTechUnlocks(TechTypes eTech) {
+    const TechUnlockTable& tbl = GetTechUnlockTable();
+    const int iTech = static_cast<int>(eTech);
+    if (iTech < 0 || iTech >= tbl.num_techs) {
+        return TechUnlockProfile();
+    }
+    return tbl.profiles[static_cast<size_t>(iTech)];
 }
 
 // Factual 2-3-hop downstream tech-tree preview (gated by CIV5_FC_TECH_DAG=1 for isolated A/B):
 // Computes discounted max reachability (hop0=1.0, hop1=0.50, hop2=0.25) toward unresearched
 // science-multiplier buildings, Spaceship/Apollo unlocks, and military spikes over the DB prereq DAG.
+// Uses precomputed process-static TechUnlockTable + outgoing adjacency -> O(out_degree^2), zero allocs.
 inline TechUnlockProfile AnalyzeTechUnlocksWithDag(TechTypes eTech, const CvTeamTechs* pTeamTechs) {
-    TechUnlockProfile base = AnalyzeTechUnlocks(eTech);
+    const TechUnlockTable& tbl = GetTechUnlockTable();
+    const int iStart = static_cast<int>(eTech);
+    if (iStart < 0 || iStart >= tbl.num_techs) {
+        return TechUnlockProfile();
+    }
+    TechUnlockProfile base = tbl.profiles[static_cast<size_t>(iStart)];
     static int s_useDag = -1;
     if (s_useDag < 0) {
         const char* ev = std::getenv("CIV5_FC_TECH_DAG");
@@ -477,47 +554,27 @@ inline TechUnlockProfile AnalyzeTechUnlocksWithDag(TechTypes eTech, const CvTeam
     if (s_useDag == 0) {
         return base;
     }
-    const int nTechs = GC.getNumTechInfos();
-    const int nAndPrereqs = GD_INT_GET(NUM_AND_TECH_PREREQS);
-    const int iStart = static_cast<int>(eTech);
-    if (iStart < 0 || iStart >= nTechs) return base;
 
-    // 2-hop BFS over outgoing prereq edges (strictly factual DB graph, unresearched targets only)
-    std::vector<int> hop1;
-    hop1.reserve(8);
-    for (int t = 0; t < nTechs; ++t) {
-        if (t == iStart) continue;
-        if (pTeamTechs != NULL && pTeamTechs->HasTech(static_cast<TechTypes>(t))) continue;
-        const CvTechEntry* pkT = GC.getTechInfo(static_cast<TechTypes>(t));
-        if (pkT == NULL) continue;
-        for (int k = 0; k < nAndPrereqs; ++k) {
-            if (pkT->GetPrereqAndTechs(k) == iStart) {
-                hop1.push_back(t);
-                const TechUnlockProfile u1 = AnalyzeTechUnlocks(static_cast<TechTypes>(t));
-                if (u1.unlocks_science * 0.50f > base.unlocks_science) base.unlocks_science = u1.unlocks_science * 0.50f;
-                if (u1.unlocks_spaceship * 0.50f > base.unlocks_spaceship) base.unlocks_spaceship = u1.unlocks_spaceship * 0.50f;
-                if (u1.unlocks_military * 0.50f > base.unlocks_military) base.unlocks_military = u1.unlocks_military * 0.50f;
-                if (u1.unlocks_prod * 0.50f > base.unlocks_prod) base.unlocks_prod = u1.unlocks_prod * 0.50f;
-                break;
-            }
-        }
-    }
-    for (size_t hi = 0; hi < hop1.size(); ++hi) {
-        const int h1 = hop1[hi];
-        for (int t = 0; t < nTechs; ++t) {
-            if (t == iStart || t == h1) continue;
-            if (pTeamTechs != NULL && pTeamTechs->HasTech(static_cast<TechTypes>(t))) continue;
-            const CvTechEntry* pkT = GC.getTechInfo(static_cast<TechTypes>(t));
-            if (pkT == NULL) continue;
-            for (int k = 0; k < nAndPrereqs; ++k) {
-                if (pkT->GetPrereqAndTechs(k) == h1) {
-                    const TechUnlockProfile u2 = AnalyzeTechUnlocks(static_cast<TechTypes>(t));
-                    if (u2.unlocks_science * 0.25f > base.unlocks_science) base.unlocks_science = u2.unlocks_science * 0.25f;
-                    if (u2.unlocks_spaceship * 0.25f > base.unlocks_spaceship) base.unlocks_spaceship = u2.unlocks_spaceship * 0.25f;
-                    if (u2.unlocks_military * 0.25f > base.unlocks_military) base.unlocks_military = u2.unlocks_military * 0.25f;
-                    break;
-                }
-            }
+    // 2-hop traversal over static outgoing prereq adjacency (strictly factual DB graph, unresearched targets only)
+    const std::vector<int>& edges1 = tbl.out_edges[static_cast<size_t>(iStart)];
+    for (size_t i1 = 0; i1 < edges1.size(); ++i1) {
+        const int h1 = edges1[i1];
+        if (pTeamTechs != NULL && pTeamTechs->HasTech(static_cast<TechTypes>(h1))) continue;
+        const TechUnlockProfile& u1 = tbl.profiles[static_cast<size_t>(h1)];
+        if (u1.unlocks_science * 0.50f > base.unlocks_science) base.unlocks_science = u1.unlocks_science * 0.50f;
+        if (u1.unlocks_spaceship * 0.50f > base.unlocks_spaceship) base.unlocks_spaceship = u1.unlocks_spaceship * 0.50f;
+        if (u1.unlocks_military * 0.50f > base.unlocks_military) base.unlocks_military = u1.unlocks_military * 0.50f;
+        if (u1.unlocks_prod * 0.50f > base.unlocks_prod) base.unlocks_prod = u1.unlocks_prod * 0.50f;
+
+        const std::vector<int>& edges2 = tbl.out_edges[static_cast<size_t>(h1)];
+        for (size_t i2 = 0; i2 < edges2.size(); ++i2) {
+            const int h2 = edges2[i2];
+            if (h2 == iStart || h2 == h1) continue;
+            if (pTeamTechs != NULL && pTeamTechs->HasTech(static_cast<TechTypes>(h2))) continue;
+            const TechUnlockProfile& u2 = tbl.profiles[static_cast<size_t>(h2)];
+            if (u2.unlocks_science * 0.25f > base.unlocks_science) base.unlocks_science = u2.unlocks_science * 0.25f;
+            if (u2.unlocks_spaceship * 0.25f > base.unlocks_spaceship) base.unlocks_spaceship = u2.unlocks_spaceship * 0.25f;
+            if (u2.unlocks_military * 0.25f > base.unlocks_military) base.unlocks_military = u2.unlocks_military * 0.25f;
         }
     }
     return base;
@@ -988,14 +1045,18 @@ inline void RunResearch(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
 // ============================================================================
 
 template <typename BrainT, typename AuditT>
-inline void RunCityProduction(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
+inline void RunCityProduction(CvPlayer& kPlayer,
+                              BrainT& brain,
+                              AuditT& audit,
+                              const empire_detail::EmpireProdSummary* pSharedSummary = NULL) {
     if (!kPlayer.isAlive() || kPlayer.isBarbarian() || kPlayer.isMinorCiv()) {
         return;
     }
 
     const PlayerTypes ePlayer = kPlayer.GetID();
     const int turn = GC.getGame().getGameTurn();
-    empire_detail::EmpireProdSummary summary = empire_detail::CollectEmpireSummary(kPlayer);
+    empire_detail::EmpireProdSummary summary =
+        (pSharedSummary != NULL) ? *pSharedSummary : empire_detail::CollectEmpireSummary(kPlayer);
 
     const int nUnits  = GC.getNumUnitInfos();
     const int nBldgs  = GC.getNumBuildingInfos();
@@ -1763,7 +1824,11 @@ inline void HandleConqueredCity(CvPlayer& kPlayer,
 // ============================================================================
 
 template <typename BrainT, typename AuditT>
-inline void RunCityManagementAndCombat(CvPlayer& kPlayer, BrainT& brain, AuditT& audit, bool bCombatOnly = false) {
+inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
+                                       BrainT& brain,
+                                       AuditT& audit,
+                                       bool bCombatOnly = false,
+                                       const empire_detail::EmpireProdSummary* pSharedSummary = NULL) {
     if (!kPlayer.isAlive() || kPlayer.isBarbarian() || kPlayer.isMinorCiv()) {
         return;
     }
@@ -1772,7 +1837,9 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer, BrainT& brain, AuditT&
     const TeamTypes eTeam = kPlayer.getTeam();
     const CvTeam& kTeam = GET_TEAM(eTeam);
     const int turn = GC.getGame().getGameTurn();
-    const empire_detail::EmpireProdSummary summary = empire_detail::CollectEmpireSummary(kPlayer);
+    empire_detail::EmpireProdSummary localSummary;
+    const empire_detail::EmpireProdSummary& summary =
+        (pSharedSummary != NULL) ? *pSharedSummary : (localSummary = empire_detail::CollectEmpireSummary(kPlayer));
 
     // ------------------------------------------------------------------------
     // Part 3A: Conquered Cities — Annex vs Puppet vs Raze (SUB_CITY_CONQUEST)
@@ -2025,8 +2092,10 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer, BrainT& brain, AuditT&
                     // Force reallocation so newly improved tiles & University/Workshop specialist slots are worked!
                     pCitizens->DoReallocateCitizens(true, false);
                 }
+                bool bNeedsGlobalYieldSync = false;
                 if (bExplicitStaffSci && pCity->GetCityBuildings() != NULL) {
                     // Explicitly staff open Scientist specialist slots (University / Public School / Research Lab)
+                    // Batch with YIELD_UPDATE_LOCAL inside the loop and emit a single global yield sync per city.
                     const int nB = GC.getNumBuildingInfos();
                     for (int b = 0; b < nB; ++b) {
                         const BuildingTypes eB = static_cast<BuildingTypes>(b);
@@ -2036,7 +2105,8 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer, BrainT& brain, AuditT&
                         if (pkB->GetYieldChange(YIELD_SCIENCE) > 0 || pkB->GetYieldModifier(YIELD_SCIENCE) > 0 ||
                             pkB->GetYieldChangePerPop(YIELD_SCIENCE) > 0) {
                             while (pCitizens->IsCanAddSpecialistToBuilding(eB)) {
-                                pCitizens->DoAddSpecialistToBuilding(eB, true, CvCity::YIELD_UPDATE_GLOBAL);
+                                pCitizens->DoAddSpecialistToBuilding(eB, true, CvCity::YIELD_UPDATE_LOCAL);
+                                bNeedsGlobalYieldSync = true;
                             }
                         }
                     }
@@ -2080,7 +2150,8 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer, BrainT& brain, AuditT&
                         if (!removed || pCitizens->GetNumUnassignedCitizens() <= prevUnass) {
                             break;
                         }
-                        pCitizens->SetWorkingPlot(pBestFoodPlot, true, CvCity::YIELD_UPDATE_GLOBAL);
+                        pCitizens->SetWorkingPlot(pBestFoodPlot, true, CvCity::YIELD_UPDATE_LOCAL);
+                        bNeedsGlobalYieldSync = true;
                         const int newNetFoodX100 = pCity->getYieldRateTimes100(YIELD_FOOD, false, false, false) -
                                                    pCity->getFoodConsumptionTimes100();
                         if (newNetFoodX100 <= netFoodX100) {
@@ -2088,6 +2159,9 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer, BrainT& brain, AuditT&
                         }
                         netFoodX100 = newNetFoodX100;
                     }
+                }
+                if (bNeedsGlobalYieldSync) {
+                    pCity->UpdateAllNonPlotYields(true);
                 }
                 audit.RecordOrderExecution(ePlayer, SUB_CITY_CITIZENS, "Empire::CityCitizens", true, turn);
             }
@@ -3045,7 +3119,10 @@ inline void RunPoliciesAndReligion(CvPlayer& kPlayer, BrainT& brain, AuditT& aud
 // ============================================================================
 
 template <typename BrainT, typename AuditT>
-inline void RunTradeRoutes(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
+inline void RunTradeRoutes(CvPlayer& kPlayer,
+                           BrainT& brain,
+                           AuditT& audit,
+                           const empire_detail::EmpireProdSummary* pSharedSummary = NULL) {
     if (!kPlayer.isAlive() || kPlayer.isBarbarian() || kPlayer.isMinorCiv()) {
         return;
     }
@@ -3054,13 +3131,8 @@ inline void RunTradeRoutes(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
         return;
     }
 
-    const PlayerTypes ePlayer = kPlayer.GetID();
-    const TeamTypes eTeam = kPlayer.getTeam();
-    const CvTeam& kTeam = GET_TEAM(eTeam);
-    const int turn = GC.getGame().getGameTurn();
-    const empire_detail::EmpireProdSummary summary = empire_detail::CollectEmpireSummary(kPlayer);
-
     // Snapshot idle trade unit IDs first (makeTradeRoute destroys the unit on success).
+    // Early-out before CollectEmpireSummary on the ~95% of turns with no idle trade units.
     std::vector<int> idleTradeUnitIds;
     {
         int iUnitLoop = 0;
@@ -3077,6 +3149,14 @@ inline void RunTradeRoutes(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
     if (idleTradeUnitIds.empty()) {
         return;
     }
+
+    const PlayerTypes ePlayer = kPlayer.GetID();
+    const TeamTypes eTeam = kPlayer.getTeam();
+    const CvTeam& kTeam = GET_TEAM(eTeam);
+    const int turn = GC.getGame().getGameTurn();
+    empire_detail::EmpireProdSummary localSummary;
+    const empire_detail::EmpireProdSummary& summary =
+        (pSharedSummary != NULL) ? *pSharedSummary : (localSummary = empire_detail::CollectEmpireSummary(kPlayer));
 
     for (size_t uIdx = 0; uIdx < idleTradeUnitIds.size(); ++uIdx) {
         CvUnit* pUnit = kPlayer.getUnit(idleTradeUnitIds[uIdx]);
