@@ -115,6 +115,24 @@ LOSS_CAUSES: Tuple[str, ...] = (
     "time_loss",
 )
 
+LOSS_CAUSE_CONFIDENCE_HYPOTHESIS: str = "hypothesis"
+LOSS_CAUSE_CONFIDENCE_VERIFIED: str = "counterfactual_verified"
+LOSS_CAUSE_CONFIDENCE_REFUTED: str = "refuted"
+
+DEITY_MILESTONES: Tuple[str, ...] = (
+    "NONE",
+    "INITIAL_BREAKTHROUGH",
+    "EARLY_COMPETENCE",
+    "COMPETITIVE",
+    "STRONG",
+    "EXCEPTIONAL",
+    "DEITY_CERTIFIED",
+)
+
+DEFAULT_MIN_PAIRED_GAMES: int = 18
+DEFAULT_MIN_NET_WINS: int = 2
+DEITY_CERT_MIN_GAMES: int = 36
+
 SNAPSHOT_TURNS: Tuple[int, ...] = (50, 100, 150, 200)
 
 _GAME_OVER_RE = re.compile(
@@ -817,6 +835,227 @@ def classify_loss_cause(row: Mapping[str, Any]) -> str:
     return "time_loss"
 
 
+def classify_loss_cause_with_confidence(row: Mapping[str, Any]) -> Dict[str, str]:
+    """Classify one game's `loss_cause` and explicitly tag it as a `"hypothesis"`.
+
+    Heuristic failure-mode labels are NEVER treated as proven causal root causes
+    until verified via paired counterfactual intervention (`verify_loss_cause_counterfactual`).
+    """
+    return {
+        "loss_cause": classify_loss_cause(row),
+        "loss_cause_confidence": LOSS_CAUSE_CONFIDENCE_HYPOTHESIS,
+    }
+
+
+def annotate_loss_cause(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Populate `loss_cause` and default `loss_cause_confidence = "hypothesis"` on a game row."""
+    row["loss_cause"] = classify_loss_cause(row)
+    row["loss_cause_confidence"] = str(row.get("loss_cause_confidence") or LOSS_CAUSE_CONFIDENCE_HYPOTHESIS)
+    return row
+
+
+def _canonical_pair_key(row: Mapping[str, Any]) -> Tuple[str, int, int]:
+    return (
+        str(row.get("difficulty", "")).strip().lower(),
+        int(row.get("seed", 0)),
+        int(row.get("seat", 0)),
+    )
+
+
+def verify_loss_cause_counterfactual(
+    baseline_games: Sequence[Mapping[str, Any]],
+    counterfactual_games: Sequence[Mapping[str, Any]],
+    target_cause: str,
+    *,
+    metric: str = "official_win",
+    min_flip_rate: float = 0.25,
+    alpha: float = 0.05,
+    n_boot: int = 3000,
+    rng_seed: int = 42,
+) -> Dict[str, Any]:
+    """Verify a `loss_cause` hypothesis via paired counterfactual replay comparison.
+
+    Compares identical `(difficulty, seed, seat)` games before vs after a targeted
+    intervention (e.g., fixing bankruptcy or Space-part selection):
+      - Isolates paired games where the baseline outcome had `loss_cause == target_cause`.
+      - Computes exact paired win-rate delta & 95% bootstrap CI (`stats_ci.paired_delta_bootstrap_ci`),
+        outcome flip rate (`loss -> win`), cause resolution rate, and exact two-sided
+        McNemar p-value (`stats_ci.exact_mcnemar_pvalue`).
+      - Upgrades diagnosis status from `"hypothesis"` to `"counterfactual_verified"` ONLY
+        when the intervention flips targeted losses to wins with `n01 > n10`,
+        `outcome_flip_rate >= min_flip_rate`, `mcnemar_p < alpha`, and `paired_ci_lo > 0`.
+      - Otherwise marks the hypothesis `"refuted"` (fixing the suspected weakness did NOT
+        statistically flip losses).
+    """
+    cause_norm = str(target_cause).strip().lower()
+    if not cause_norm:
+        raise ValueError("target_cause must be a non-empty loss_cause string")
+
+    base_by_key: Dict[Tuple[str, int, int], Mapping[str, Any]] = {}
+    for r in baseline_games:
+        if r.get("rc", 0) != 0:
+            continue
+        base_by_key[_canonical_pair_key(r)] = r
+
+    intv_by_key: Dict[Tuple[str, int, int], Mapping[str, Any]] = {}
+    for r in counterfactual_games:
+        if r.get("rc", 0) != 0:
+            continue
+        intv_by_key[_canonical_pair_key(r)] = r
+
+    shared_keys = sorted(set(base_by_key.keys()) & set(intv_by_key.keys()))
+    seed_base_all: Dict[str, List[float]] = {}
+    seed_intv_all: Dict[str, List[float]] = {}
+    seed_base_target: Dict[str, List[float]] = {}
+    seed_intv_target: Dict[str, List[float]] = {}
+
+    n_target_pairs = 0
+    n01 = 0
+    n10 = 0
+    n_cause_resolved = 0
+    post_causes: Dict[str, int] = collections.Counter()
+    per_seed_diffs: List[Dict[str, Any]] = []
+
+    for k in shared_keys:
+        br = base_by_key[k]
+        ir = intv_by_key[k]
+        diff_k, seed_k, seat_k = k
+        sk = f"{diff_k}:s{seed_k}:p{seat_k}"
+        b_win = 1.0 if bool(br.get(metric, False)) else 0.0
+        i_win = 1.0 if bool(ir.get(metric, False)) else 0.0
+        seed_base_all[sk] = [b_win]
+        seed_intv_all[sk] = [i_win]
+
+        b_cause = str(br.get("loss_cause") or classify_loss_cause(br)).strip().lower()
+        i_cause = str(ir.get("loss_cause") or classify_loss_cause(ir)).strip().lower()
+        if b_cause != cause_norm:
+            continue
+
+        n_target_pairs += 1
+        seed_base_target[sk] = [b_win]
+        seed_intv_target[sk] = [i_win]
+        post_causes[i_cause] += 1
+        if i_cause != cause_norm:
+            n_cause_resolved += 1
+        if b_win == 0.0 and i_win == 1.0:
+            n01 += 1
+        elif b_win == 1.0 and i_win == 0.0:
+            n10 += 1
+
+        per_seed_diffs.append(
+            {
+                "difficulty": diff_k,
+                "seed": seed_k,
+                "seat": seat_k,
+                "baseline_cause": b_cause,
+                "intervention_cause": i_cause,
+                "baseline_win": bool(b_win),
+                "intervention_win": bool(i_win),
+                "flipped_to_win": bool(b_win == 0.0 and i_win == 1.0),
+            }
+        )
+
+    overall_paired_ci = paired_delta_bootstrap_ci(
+        seed_base_all, seed_intv_all, n_boot=n_boot, alpha=alpha, rng_seed=rng_seed
+    )
+    target_paired_ci = paired_delta_bootstrap_ci(
+        seed_base_target, seed_intv_target, n_boot=n_boot, alpha=alpha, rng_seed=rng_seed
+    )
+    mcnemar_p = exact_mcnemar_pvalue(n01, n10)
+    flip_rate = (float(n01) / float(n_target_pairs)) if n_target_pairs > 0 else 0.0
+    cause_resolved_rate = (float(n_cause_resolved) / float(n_target_pairs)) if n_target_pairs > 0 else 0.0
+
+    delta = float(target_paired_ci.get("delta", float("nan")))
+    ci_lo = float(target_paired_ci.get("ci_lo", float("nan")))
+
+    if n_target_pairs == 0:
+        status = LOSS_CAUSE_CONFIDENCE_HYPOTHESIS
+        reason = f"NO_PAIRED_GAMES_WITH_CAUSE({cause_norm})"
+    elif (
+        n01 > n10
+        and mcnemar_p < float(alpha)
+        and flip_rate >= float(min_flip_rate)
+        and math.isfinite(delta)
+        and delta > 0.0
+        and math.isfinite(ci_lo)
+        and ci_lo > 0.0
+    ):
+        status = LOSS_CAUSE_CONFIDENCE_VERIFIED
+        reason = (
+            f"VERIFIED(flipped={n01}/{n_target_pairs}={flip_rate*100:.1f}%, "
+            f"mcnemar_p={mcnemar_p:.4g}, ci_lo={ci_lo:+.4f})"
+        )
+    else:
+        status = LOSS_CAUSE_CONFIDENCE_REFUTED
+        reason = (
+            f"REFUTED(flipped={n01}/{n_target_pairs}={flip_rate*100:.1f}%, "
+            f"cause_resolved={n_cause_resolved}/{n_target_pairs}, "
+            f"mcnemar_p={mcnemar_p:.4g}, ci_lo={ci_lo})"
+        )
+
+    return {
+        "target_cause": cause_norm,
+        "metric": metric,
+        "status": status,
+        "loss_cause_confidence": status,
+        "reason": reason,
+        "n_shared_pairs": len(shared_keys),
+        "n_target_pairs": n_target_pairs,
+        "n_flipped_to_win": n01,
+        "n_regressed_to_loss": n10,
+        "outcome_flip_rate": round(flip_rate, 4),
+        "outcome_flip_rate_pct": round(100.0 * flip_rate, 2),
+        "cause_resolved_count": n_cause_resolved,
+        "cause_resolved_rate": round(cause_resolved_rate, 4),
+        "mcnemar_p": round(float(mcnemar_p), 6),
+        "alpha": float(alpha),
+        "min_flip_rate": float(min_flip_rate),
+        "paired_win_rate_ci": target_paired_ci,
+        "overall_paired_win_rate_ci": overall_paired_ci,
+        "post_intervention_causes": dict(sorted(post_causes.items())),
+        "per_seed_diffs": per_seed_diffs,
+    }
+
+
+def classify_deity_milestone(
+    deity_wins: int,
+    deity_n: int,
+    *,
+    cp_leak: int = 0,
+    missing_audit: int = 0,
+) -> str:
+    """Classify independent sealed Deity strength into one of 7 explicit milestones.
+
+    All milestones require `cp_leak == 0` and `missing_audit == 0`:
+      - `NONE`: `< 2` independent sealed Deity wins
+      - `INITIAL_BREAKTHROUGH`: `>= 2` independent sealed Deity wins (`< 10%` or `N < 18`)
+      - `EARLY_COMPETENCE`: `>= 10%` sealed Deity win rate (`N >= 18`)
+      - `COMPETITIVE`: `>= 25%` sealed Deity win rate (`N >= 18`)
+      - `STRONG`: `>= 50%` sealed Deity win rate (`N >= 18`)
+      - `EXCEPTIONAL`: `>= 75%` sealed Deity win rate (`N >= 18`)
+      - `DEITY_CERTIFIED`: independent sealed Deity 95% Wilson CI lower bound `> 50%`
+        AND `cp_leak == 0` AND `N >= 36`
+    """
+    wins = int(deity_wins)
+    n = int(deity_n)
+    if int(cp_leak) != 0 or int(missing_audit) != 0 or n <= 0 or wins < 2:
+        return "NONE"
+    wr = float(wins) / float(n)
+    w_lo, _w_hi = wilson_ci_95(wins, n)
+    if n >= DEITY_CERT_MIN_GAMES and w_lo > 0.50:
+        return "DEITY_CERTIFIED"
+    if n >= 18:
+        if wr >= 0.75:
+            return "EXCEPTIONAL"
+        if wr >= 0.50:
+            return "STRONG"
+        if wr >= 0.25:
+            return "COMPETITIVE"
+        if wr >= 0.10:
+            return "EARLY_COMPETENCE"
+    return "INITIAL_BREAKTHROUGH"
+
+
 def cluster_failure_modes(
     rows: Sequence[Mapping[str, Any]],
     *,
@@ -850,6 +1089,9 @@ def cluster_failure_modes(
                         "bankrupt_turns": r.get("bankrupt_turns", 0),
                         "t200_sci": t200.get("sci", r.get("t200_sci", 0)),
                         "ss_parts_added": r.get("ss_parts_added", 0),
+                        "loss_cause_confidence": str(
+                            r.get("loss_cause_confidence") or LOSS_CAUSE_CONFIDENCE_HYPOTHESIS
+                        ),
                     }
                 )
 
@@ -861,6 +1103,7 @@ def cluster_failure_modes(
 
         out[diff] = {
             "n_games": n,
+            "diagnosis_confidence": LOSS_CAUSE_CONFIDENCE_HYPOTHESIS,
             "counts": counts,
             "pct": pct,
             "top_failing_seeds": top_seeds,
@@ -894,18 +1137,24 @@ def evaluate_promotion_gate(
     fair_difficulty: str = "prince",
     max_fair_drop_pp: float = 5.0,
     max_bankrupt_delta_turns: float = 15.0,
+    min_paired_games: int = DEFAULT_MIN_PAIRED_GAMES,
+    min_net_wins: int = DEFAULT_MIN_NET_WINS,
     n_boot: int = 5000,
     rng_seed: int = 42,
 ) -> Dict[str, Any]:
-    """Evaluate the Council-approved automatic `PROMOTE` / `NO-PROMOTE` gate.
+    """Evaluate the hardened Council-approved automatic `PROMOTE` / `NO-PROMOTE` gate.
 
     Rules:
       1. `cp_leak == 0` mandatory across ALL valid challenger games (fail on any leak or missing audit).
-      2. Paired 95% CI lower bound (`stats_ci.paired_delta_bootstrap_ci`) on `gate_metric`
-         (`non_time_win` by default, or `official_win` on `target_difficulty`) > 0.
+      2. Predetermined minimum paired sample size (`n_pairs >= min_paired_games`, default 18) AND
+         paired `gate_metric` (`non_time_win` by default) improvement `delta > 0` AND
+         paired 95% CI lower bound (`stats_ci.paired_delta_bootstrap_ci`) `ci_lo > 0` AND
+         `net_additional_wins (n01 - n10) >= min_net_wins` (default 2; never promote on a single-win fluke!).
       3. Fair Prince noninferiority guard: Fair Prince win-rate drop vs champion <= `max_fair_drop_pp` (5.0pp).
       4. Bankruptcy spiral guard: challenger mean `bankrupt_turns` <= champion mean + `max_bankrupt_delta_turns` (15.0T).
-      5. Deity certification tag: sealed Deity 95% Wilson CI lower bound > 50% AND `deity_cp_leak == 0`.
+      5. Explicit 7-tier Deity Milestone classification (`classify_deity_milestone`):
+         `NONE` -> `INITIAL_BREAKTHROUGH` -> `EARLY_COMPETENCE` -> `COMPETITIVE` -> `STRONG`
+         -> `EXCEPTIONAL` -> `DEITY_CERTIFIED` (Wilson 95% CI lower bound > 50% AND `cp_leak == 0` AND `N >= 36`).
     """
     c_valid = [r for r in challenger_rows if r.get("rc", 0) == 0]
     h_valid = [r for r in (champion_rows or []) if r.get("rc", 0) == 0]
@@ -924,7 +1173,7 @@ def evaluate_promotion_gate(
     if not cp_leak_pass:
         reasons.append(f"CP_LEAK_FAIL(total_cp_leak={total_cp_leak}, missing_audit={missing_audit})")
 
-    # Guard 5 (orthogonal tag): Sealed Deity certification (>50% 95% Wilson CI lower bound)
+    # Guard 5 (orthogonal milestone & certification): Sealed Deity 7-tier classification
     deity_rows = [r for r in c_valid if str(r.get("difficulty", "")).lower() == "deity"]
     deity_n = len(deity_rows)
     deity_wins = sum(1 for r in deity_rows if bool(r.get("official_win", False)))
@@ -932,21 +1181,36 @@ def evaluate_promotion_gate(
     deity_leaks = sum(max(0, int(r.get("cp_leak", 0))) for r in deity_rows)
     deity_missing = sum(1 for r in deity_rows if int(r.get("cp_leak", -1)) < 0)
     deity_lo, deity_hi = wilson_ci_95(deity_wins, deity_n)
-    deity_certified = (deity_n > 0) and (deity_lo > 0.50) and (deity_leaks == 0) and (deity_missing == 0)
+    deity_milestone = classify_deity_milestone(
+        deity_wins,
+        deity_n,
+        cp_leak=deity_leaks,
+        missing_audit=deity_missing,
+    )
+    deity_certified = (deity_milestone == "DEITY_CERTIFIED")
     checks["deity_n"] = deity_n
     checks["deity_wins"] = deity_wins
     checks["deity_non_time_wins"] = deity_nt_wins
     checks["deity_wilson_ci"] = [round(deity_lo, 4), round(deity_hi, 4)]
+    checks["deity_milestone"] = deity_milestone
+    checks["deity_min_games_for_cert"] = DEITY_CERT_MIN_GAMES
     checks["deity_certified"] = deity_certified
 
     # If no champion baseline was provided, cannot certify paired improvement -> NO-PROMOTE (eval-only report)
     if not h_valid:
+        checks["min_paired_games"] = int(min_paired_games)
+        checks["n_paired_games"] = 0
+        checks["min_paired_games_met"] = False
+        checks["min_net_wins"] = int(min_net_wins)
+        checks["net_additional_wins"] = 0
+        checks["net_wins_met"] = False
         checks["paired_ci_positive"] = False
         checks["fair_noninferior"] = None
         checks["bankrupt_guard"] = None
         reasons.append("NO_CHAMPION_BASELINE")
         return {
             "verdict": "NO-PROMOTE",
+            "deity_milestone": deity_milestone,
             "deity_certified": deity_certified,
             "certification_tags": ["DEITY_CERTIFIED"] if deity_certified else [],
             "reasons": reasons,
@@ -956,7 +1220,7 @@ def evaluate_promotion_gate(
             "bankrupt_delta_turns": None,
         }
 
-    # Guard 2: Paired 95% CI lower bound > 0 on gate_metric (optionally filtered to target_difficulty)
+    # Guard 2: Hardened paired sample-size + net-wins + positive-CI gate on gate_metric
     if target_difficulty:
         td = normalize_difficulty(target_difficulty)
         c_gate = [r for r in c_valid if str(r.get("difficulty", "")).lower() == td]
@@ -968,15 +1232,40 @@ def evaluate_promotion_gate(
     seed_a = _pair_outcomes_by_seed(h_gate, gate_metric)
     seed_b = _pair_outcomes_by_seed(c_gate, gate_metric)
     paired_ci = paired_delta_bootstrap_ci(seed_a, seed_b, n_boot=n_boot, alpha=0.05, rng_seed=rng_seed)
+    n_pairs = int(paired_ci.get("n_pairs", 0) or 0)
+    n01 = int(paired_ci.get("n01", 0) or 0)
+    n10 = int(paired_ci.get("n10", 0) or 0)
+    net_additional_wins = n01 - n10
+    delta = float(paired_ci.get("delta", float("nan")))
     ci_lo = float(paired_ci.get("ci_lo", float("nan")))
-    paired_pass = (paired_ci.get("n_seeds", 0) > 0) and math.isfinite(ci_lo) and (ci_lo > 0.0)
+
+    min_paired_met = (n_pairs >= int(min_paired_games))
+    net_wins_met = (net_additional_wins >= int(min_net_wins))
+    delta_pos = math.isfinite(delta) and (delta > 0.0)
+    ci_lo_pos = math.isfinite(ci_lo) and (ci_lo > 0.0)
+    paired_pass = (paired_ci.get("n_seeds", 0) > 0) and min_paired_met and net_wins_met and delta_pos and ci_lo_pos
+
+    checks["min_paired_games"] = int(min_paired_games)
+    checks["n_paired_games"] = n_pairs
+    checks["min_paired_games_met"] = min_paired_met
+    checks["min_net_wins"] = int(min_net_wins)
+    checks["net_additional_wins"] = net_additional_wins
+    checks["net_wins_met"] = net_wins_met
+    checks["paired_delta_positive"] = delta_pos
+    checks["paired_ci_lo_positive"] = ci_lo_pos
     checks["paired_ci_positive"] = paired_pass
     checks["gate_metric"] = gate_metric
     checks["target_difficulty"] = target_difficulty or "all"
-    if not paired_pass:
+    if not min_paired_met:
+        reasons.append(f"INSUFFICIENT_PAIRED_GAMES(n_pairs={n_pairs} < min={int(min_paired_games)})")
+    if not net_wins_met:
+        reasons.append(
+            f"INSUFFICIENT_NET_WINS(net_wins={net_additional_wins} < min={int(min_net_wins)}, n01={n01}, n10={n10})"
+        )
+    if not (delta_pos and ci_lo_pos):
         reasons.append(
             f"PAIRED_CI_NOT_POSITIVE(metric={gate_metric}, delta={paired_ci.get('delta')}, "
-            f"ci_lo={paired_ci.get('ci_lo')}, n_pairs={paired_ci.get('n_pairs')})"
+            f"ci_lo={paired_ci.get('ci_lo')}, n_pairs={n_pairs})"
         )
 
     # Guard 3: Fair Prince noninferiority (drop <= 5.0 percentage points)
@@ -1013,6 +1302,7 @@ def evaluate_promotion_gate(
     promote = cp_leak_pass and paired_pass and fair_pass and bankrupt_pass
     return {
         "verdict": "PROMOTE" if promote else "NO-PROMOTE",
+        "deity_milestone": deity_milestone,
         "deity_certified": deity_certified,
         "certification_tags": ["DEITY_CERTIFIED"] if deity_certified else [],
         "reasons": reasons if reasons else ["ALL_COUNCIL_GUARDS_PASSED"],
@@ -1224,6 +1514,7 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "cap_lost": bool(e_info["cap_lost"] or (not snaps["terminal"]["alive"])),
         }
         row["loss_cause"] = classify_loss_cause(row)
+        row["loss_cause_confidence"] = LOSS_CAUSE_CONFIDENCE_HYPOTHESIS
         return row
     except Exception as exc:
         return {
@@ -1241,6 +1532,7 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "error": str(exc),
             "cp_leak": -1,
             "loss_cause": "early_cap_fall",
+            "loss_cause_confidence": LOSS_CAUSE_CONFIDENCE_HYPOTHESIS,
         }
     finally:
         if not job.get("keep_artifacts", False):
@@ -1431,6 +1723,7 @@ def append_experiment_result(
         "deity100_wr": deity_wr,
         "non_time_wr": non_time_wr,
         "verdict": verdict,
+        "deity_milestone": str(gate.get("deity_milestone", "NONE")),
         "deity_certified": deity_cert,
         "engine_hash": str(manifest.get("engine_hash", ""))[:16],
         "db_hash": str(manifest.get("db_hash", ""))[:16],
@@ -1464,7 +1757,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--db-path", default="/home/guido/civ5-work/data/equal.db")
     ap.add_argument("--lua-root", default="/home/guido/civ5-work/data/lua")
     ap.add_argument("--m13-dir", default="/home/guido/civ5-work/fc_code/weights/milestones/m13_w2_ctrl_emp8")
-    ap.add_argument("--checkpoint", required=True, help="Challenger / target checkpoint (.cvfc or .pt)")
+    ap.add_argument("--checkpoint", default="", help="Challenger / target checkpoint (.cvfc or .pt)")
     ap.add_argument("--champion", default="", help="Optional Champion baseline checkpoint (.cvfc or .pt) for paired Promotion Gate / Fishtest")
     ap.add_argument("--tag", default="challenger", help="Run identifier / tag")
     ap.add_argument("--arch", default="PureCivFormer Deep-128", help="Architecture label for experiments/results.jsonl")
@@ -1484,16 +1777,37 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--workers", type=int, default=72)
     ap.add_argument("--timeout", type=int, default=900)
     ap.add_argument("--work-dir", default="/tmp/fc_eval_work")
-    ap.add_argument("--out-dir", required=True, help="Output directory for eval_games.jsonl & eval_summary.json")
+    ap.add_argument("--out-dir", default="", help="Output directory for eval_games.jsonl & eval_summary.json")
     ap.add_argument("--no-record-fct1", action="store_true", help="Disable .fct1 recording (faster, omits Rocketry/Apollo/SS candidate funnel)")
     ap.add_argument("--keep-artifacts", action="store_true", help="Retain per-game CSV/audit/fct1 directories")
     ap.add_argument("--sealed", action="store_true", help="Explicitly confirm touching sealed seeds 900001..900036")
     # Promotion gate options
     ap.add_argument("--gate-metric", choices=("non_time_win", "official_win"), default="non_time_win")
     ap.add_argument("--target-difficulty", default="", help="Optional difficulty to filter the primary paired CI gate")
+    ap.add_argument("--min-paired-games", type=int, default=DEFAULT_MIN_PAIRED_GAMES, help="Minimum paired games required before PROMOTE (default 18)")
+    ap.add_argument("--min-net-wins", type=int, default=DEFAULT_MIN_NET_WINS, help="Minimum net additional wins (n01 - n10) required before PROMOTE (default 2)")
     ap.add_argument("--max-fair-drop-pp", type=float, default=5.0)
     ap.add_argument("--max-bankrupt-delta-turns", type=float, default=15.0)
     ap.add_argument("--strict-zero-leak", action="store_true", help="Exit non-zero if any game has cp_leak != 0")
+    # Counterfactual replay verification mode
+    ap.add_argument(
+        "--counterfactual-compare",
+        nargs=2,
+        metavar=("BASELINE_JSONL", "INTERVENTION_JSONL"),
+        default=None,
+        help="Offline counterfactual verification comparing paired seeds from baseline vs intervention eval_games.jsonl",
+    )
+    ap.add_argument(
+        "--target-cause",
+        default="",
+        help="Target loss_cause to verify with --counterfactual-compare (defaults to most frequent non-win baseline cause)",
+    )
+    ap.add_argument(
+        "--counterfactual-metric",
+        choices=("official_win", "non_time_win"),
+        default="official_win",
+        help="Win metric used by --counterfactual-compare",
+    )
     # GPU transfer options
     ap.add_argument("--gpu-win-rate", type=float, default=None, help="Reported NativeCivRLGPUEnv win rate in [0, 1] for transfer-gap logging")
     ap.add_argument("--gpu-non-time-win-rate", type=float, default=None, help="Reported NativeCivRLGPUEnv non-Time win rate in [0, 1]")
@@ -1505,9 +1819,60 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _load_jsonl_rows(path: Path) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    with open(path, "r", encoding="utf-8", errors="replace") as fp:
+        for line in fp:
+            s = line.strip()
+            if not s:
+                continue
+            rows.append(json.loads(s))
+    return rows
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = build_arg_parser()
     args = ap.parse_args(argv)
+
+    # Offline counterfactual verification mode (no civ5-headless execution needed)
+    if args.counterfactual_compare:
+        base_path = Path(args.counterfactual_compare[0])
+        intv_path = Path(args.counterfactual_compare[1])
+        base_rows = _load_jsonl_rows(base_path)
+        intv_rows = _load_jsonl_rows(intv_path)
+        target_cause = str(args.target_cause or "").strip().lower()
+        if not target_cause:
+            cause_counts = collections.Counter(
+                str(r.get("loss_cause") or classify_loss_cause(r)).strip().lower()
+                for r in base_rows
+                if r.get("rc", 0) == 0
+            )
+            cause_counts.pop("win", None)
+            if not cause_counts:
+                raise SystemExit("No non-win loss causes found in baseline JSONL; pass --target-cause explicitly.")
+            target_cause = cause_counts.most_common(1)[0][0]
+        report = verify_loss_cause_counterfactual(
+            base_rows,
+            intv_rows,
+            target_cause,
+            metric=args.counterfactual_metric,
+        )
+        if args.out_dir:
+            out_dir_cf = Path(args.out_dir)
+            out_dir_cf.mkdir(parents=True, exist_ok=True)
+            (out_dir_cf / "counterfactual_report.json").write_text(
+                json.dumps(report, indent=2), encoding="utf-8"
+            )
+        print(
+            f"=== COUNTERFACTUAL VERIFICATION === target_cause={report['target_cause']} "
+            f"status={report['status']} flipped={report['n_flipped_to_win']}/{report['n_target_pairs']} "
+            f"({report['outcome_flip_rate_pct']:.1f}%) mcnemar_p={report['mcnemar_p']:.6f}"
+        )
+        print(json.dumps(report, indent=2))
+        return 0
+
+    if not args.checkpoint or not args.out_dir:
+        ap.error("--checkpoint and --out-dir are required unless --counterfactual-compare is specified")
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1703,6 +2068,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         target_difficulty=(args.target_difficulty or None),
         max_fair_drop_pp=args.max_fair_drop_pp,
         max_bankrupt_delta_turns=args.max_bankrupt_delta_turns,
+        min_paired_games=args.min_paired_games,
+        min_net_wins=args.min_net_wins,
     )
 
     h2h_summary = None
@@ -1774,6 +2141,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     print(
         f"\n=== PROMOTION GATE === VERDICT={gate['verdict']} "
+        f"deity_milestone={gate.get('deity_milestone', 'NONE')} "
         f"tags={gate['certification_tags']} reasons={gate['reasons']}"
     )
 

@@ -325,12 +325,25 @@ __global__ void k_wavefront_step_move_status_from_cands(
     int64_t off = static_cast<int64_t>(b) * obs.max_cands + k;
     int32_t kind = static_cast<int32_t>(obs.cand_kind[off]);
     if (!bnw_is_combat_action_kind(kind)) {
-        bnw_step_unit_action_env(
+        bnw_step_strategic_choice_env(
             v, b, v.active_unit[b], kind,
             static_cast<int32_t>(obs.cand_target_tile[off]),
             static_cast<int32_t>(obs.cand_target_unit[off]),
             static_cast<int32_t>(obs.cand_target_city[off])
         );
+    }
+}
+
+// Kernel 3c: Strategic Multi-Subsystem Decision Scheduler (SUB_TECH_CHOICE -> SUB_CITY_PRODUCTION -> SUB_UNIT_ORDER)
+__global__ void k_select_next_strategic_decision(
+    CivRLBatchView v,
+    uint8_t* __restrict__ out_has_decision
+) {
+    int32_t b = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (b >= v.B) return;
+    bool has_dec = bnw_select_next_strategic_decision_env(v, b);
+    if (out_has_decision != nullptr) {
+        out_has_decision[b] = has_dec ? 1 : 0;
     }
 }
 
@@ -419,7 +432,7 @@ __global__ void k_extract_observations(CivRLBatchView v, CivRLObsView obs) {
     bool need_world = (v.dirty_obs_mask == nullptr) || (v.dirty_obs_mask[b] != 0);
     if (!need_world) {
         if (tid == 0) {
-            build_unit_candidates_device(v, obs, b, nullptr, nullptr);
+            build_active_candidates_device(v, obs, b, nullptr, nullptr);
         }
         return;
     }
@@ -454,7 +467,7 @@ __global__ void k_extract_observations(CivRLBatchView v, CivRLObsView obs) {
             v, obs, b, own_u_slots, en_u_slots, own_c_slots, en_c_slots,
             /*skip_zero_and_rel=*/true, s_side
         );
-        build_unit_candidates_device(v, obs, b, en_u_slots, en_c_slots);
+        build_active_candidates_device(v, obs, b, en_u_slots, en_c_slots);
         if (v.dirty_obs_mask != nullptr) v.dirty_obs_mask[b] = 0;
         if (v.world_epoch != nullptr) v.world_epoch[b] += 1;
     }
@@ -656,6 +669,43 @@ void civrl_cuda_extract_observations(
 #endif
 }
 
+void civrl_cuda_step_strategic_decision(
+    civrl::CivRLBatchView v,
+    civrl::CivRLObsView obs,
+    const int64_t* action_idx,
+    void* cuda_stream
+) {
+#ifdef __CUDACC__
+    if (v.B <= 0) return;
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+    int32_t grid = civrl::grid_for_envs(v.B);
+    civrl::k_wavefront_step_move_status_from_cands<<<grid, civrl::DEFAULT_BLOCK_SIZE, 0, stream>>>(
+        v, obs, action_idx
+    );
+    civrl::k_wavefront_step_combat_from_cands<<<grid, civrl::DEFAULT_BLOCK_SIZE, 0, stream>>>(
+        v, obs, action_idx
+    );
+#else
+    (void)v; (void)obs; (void)action_idx; (void)cuda_stream;
+#endif
+}
+
+void civrl_cuda_select_next_strategic_decision(
+    civrl::CivRLBatchView v,
+    uint8_t* out_has_decision,
+    void* cuda_stream
+) {
+#ifdef __CUDACC__
+    if (v.B <= 0) return;
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+    civrl::k_select_next_strategic_decision<<<civrl::grid_for_envs(v.B), civrl::DEFAULT_BLOCK_SIZE, 0, stream>>>(
+        v, out_has_decision
+    );
+#else
+    (void)v; (void)out_has_decision; (void)cuda_stream;
+#endif
+}
+
 // End-to-end CUDA-Graph-capturable wavefront step (zero host-device syncs!)
 void civrl_cuda_wavefront_full_step(
     civrl::CivRLBatchView v,
@@ -665,12 +715,16 @@ void civrl_cuda_wavefront_full_step(
     int32_t auto_reset_done,
     int32_t scenario_id,
     uint64_t reset_salt,
+    int32_t enable_strategic_subsystems,
     void* cuda_stream
 ) {
 #ifdef __CUDACC__
     if (v.B <= 0) return;
     cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
     int32_t grid = civrl::grid_for_envs(v.B);
+    if (enable_strategic_subsystems) {
+        v.strategic_mode = 1;
+    }
     civrl::k_wavefront_step_move_status_from_cands<<<grid, civrl::DEFAULT_BLOCK_SIZE, 0, stream>>>(
         v, obs, action_idx
     );
@@ -686,10 +740,16 @@ void civrl_cuda_wavefront_full_step(
             v, scenario_id, reset_salt
         );
     }
+    if (enable_strategic_subsystems) {
+        civrl::k_select_next_strategic_decision<<<grid, civrl::DEFAULT_BLOCK_SIZE, 0, stream>>>(
+            v, nullptr
+        );
+    }
     civrl::k_extract_observations<<<v.B, civrl::WORLD_TOKENS, 0, stream>>>(v, obs);
 #else
     (void)v; (void)obs; (void)action_idx; (void)run_city_economy;
-    (void)auto_reset_done; (void)scenario_id; (void)reset_salt; (void)cuda_stream;
+    (void)auto_reset_done; (void)scenario_id; (void)reset_salt;
+    (void)enable_strategic_subsystems; (void)cuda_stream;
 #endif
 }
 

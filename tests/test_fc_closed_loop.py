@@ -403,19 +403,228 @@ class TestPromotionGateAndStatsCI(unittest.TestCase):
         ]
         g_pass = fc_eval.evaluate_promotion_gate(deity_pass)
         self.assertTrue(g_pass["deity_certified"])
+        self.assertEqual(g_pass["deity_milestone"], "DEITY_CERTIFIED")
         self.assertIn("DEITY_CERTIFIED", g_pass["certification_tags"])
         self.assertGreater(g_pass["checks"]["deity_wilson_ci"][0], 0.50)
 
-        # 18/36 Deity wins -> 95% Wilson CI lower bound = 34.5% <= 50% -> NOT certified
+        # 18/36 Deity wins -> 95% Wilson CI lower bound = 34.5% <= 50% -> STRONG, NOT certified
         deity_low = [dict(r, official_win=(i < 18)) for i, r in enumerate(deity_pass)]
         g_low = fc_eval.evaluate_promotion_gate(deity_low)
         self.assertFalse(g_low["deity_certified"])
+        self.assertEqual(g_low["deity_milestone"], "STRONG")
         self.assertEqual(g_low["certification_tags"], [])
 
-        # 30/36 with cp_leak=1 -> NOT certified!
+        # 30/36 with cp_leak=1 -> NOT certified & milestone=NONE!
         deity_leak = [dict(r, official_win=(i < 30), cp_leak=(1 if i == 0 else 0)) for i, r in enumerate(deity_pass)]
         g_leak = fc_eval.evaluate_promotion_gate(deity_leak)
         self.assertFalse(g_leak["deity_certified"])
+        self.assertEqual(g_leak["deity_milestone"], "NONE")
+
+    def test_single_win_fluke_and_undersampled_panel_cannot_promote(self) -> None:
+        # Case 1: Classic 1-game fluke (1/1 vs 0/1) — previously ci_lo=1.0 > 0 passed! MUST NO-PROMOTE!
+        champ_1 = [{"rc": 0, "difficulty": "emperor", "seed": 720001, "seat": 0, "cp_leak": 0,
+                    "official_win": False, "non_time_win": False, "bankrupt_turns": 5}]
+        cand_1 = [{"rc": 0, "difficulty": "emperor", "seed": 720001, "seat": 0, "cp_leak": 0,
+                   "official_win": True, "non_time_win": True, "bankrupt_turns": 5}]
+        g1 = fc_eval.evaluate_promotion_gate(cand_1, champ_1, n_boot=1000)
+        self.assertEqual(g1["verdict"], "NO-PROMOTE")
+        self.assertFalse(g1["checks"]["min_paired_games_met"])
+        self.assertFalse(g1["checks"]["net_wins_met"])
+        self.assertFalse(g1["checks"]["paired_ci_positive"])
+
+        # Case 2: Under-sampled panel (10 < 18 paired games) even with +6 net wins & ci_lo > 0 -> MUST NO-PROMOTE!
+        champ_10 = [
+            {"rc": 0, "difficulty": "emperor", "seed": 720100 + i, "seat": 0, "cp_leak": 0,
+             "official_win": False, "non_time_win": False, "bankrupt_turns": 5}
+            for i in range(10)
+        ]
+        cand_10 = [
+            {"rc": 0, "difficulty": "emperor", "seed": 720100 + i, "seat": 0, "cp_leak": 0,
+             "official_win": i < 6, "non_time_win": i < 6, "bankrupt_turns": 5}
+            for i in range(10)
+        ]
+        g10 = fc_eval.evaluate_promotion_gate(cand_10, champ_10, n_boot=1000)
+        self.assertEqual(g10["verdict"], "NO-PROMOTE")
+        self.assertFalse(g10["checks"]["min_paired_games_met"])
+        self.assertEqual(g10["checks"]["n_paired_games"], 10)
+
+        # Case 3: Full 18 paired games but only +1 net additional win (single-win fluke!) -> MUST NO-PROMOTE!
+        champ_18 = [
+            {"rc": 0, "difficulty": "emperor", "seed": 720200 + i, "seat": 0, "cp_leak": 0,
+             "official_win": i < 4, "non_time_win": i < 4, "bankrupt_turns": 5}
+            for i in range(18)
+        ]
+        cand_18_fluke = [
+            {"rc": 0, "difficulty": "emperor", "seed": 720200 + i, "seat": 0, "cp_leak": 0,
+             "official_win": i < 5, "non_time_win": i < 5, "bankrupt_turns": 5}
+            for i in range(18)
+        ]
+        g18_fluke = fc_eval.evaluate_promotion_gate(cand_18_fluke, champ_18, n_boot=1000)
+        self.assertEqual(g18_fluke["verdict"], "NO-PROMOTE")
+        self.assertTrue(g18_fluke["checks"]["min_paired_games_met"])
+        self.assertFalse(g18_fluke["checks"]["net_wins_met"])
+        self.assertEqual(g18_fluke["checks"]["net_additional_wins"], 1)
+
+        # Case 4: Full 18 paired games with +6 net additional wins and positive CI -> PROMOTE!
+        cand_18_real = [
+            {"rc": 0, "difficulty": "emperor", "seed": 720200 + i, "seat": 0, "cp_leak": 0,
+             "official_win": i < 10, "non_time_win": i < 10, "bankrupt_turns": 5}
+            for i in range(18)
+        ]
+        g18_real = fc_eval.evaluate_promotion_gate(cand_18_real, champ_18, n_boot=1000)
+        self.assertEqual(g18_real["verdict"], "PROMOTE")
+        self.assertTrue(g18_real["checks"]["min_paired_games_met"])
+        self.assertTrue(g18_real["checks"]["net_wins_met"])
+        self.assertTrue(g18_real["checks"]["paired_ci_positive"])
+
+    def test_all_seven_deity_milestone_tiers(self) -> None:
+        # 1. NONE: < 2 independent sealed Deity wins
+        self.assertEqual(fc_eval.classify_deity_milestone(0, 36), "NONE")
+        self.assertEqual(fc_eval.classify_deity_milestone(1, 36), "NONE")
+        self.assertEqual(fc_eval.classify_deity_milestone(1, 1), "NONE")
+        # Any CP leak or missing audit disqualifies sealed milestone
+        self.assertEqual(fc_eval.classify_deity_milestone(30, 36, cp_leak=1), "NONE")
+        self.assertEqual(fc_eval.classify_deity_milestone(30, 36, missing_audit=1), "NONE")
+
+        # 2. INITIAL_BREAKTHROUGH: >= 2 independent sealed Deity wins (< 10% or N < 18)
+        self.assertEqual(fc_eval.classify_deity_milestone(2, 36), "INITIAL_BREAKTHROUGH")
+        self.assertEqual(fc_eval.classify_deity_milestone(3, 36), "INITIAL_BREAKTHROUGH")
+        self.assertEqual(fc_eval.classify_deity_milestone(5, 10), "INITIAL_BREAKTHROUGH")
+
+        # 3. EARLY_COMPETENCE: >= 10% sealed Deity win rate (N >= 18)
+        self.assertEqual(fc_eval.classify_deity_milestone(2, 18), "EARLY_COMPETENCE")
+        self.assertEqual(fc_eval.classify_deity_milestone(4, 36), "EARLY_COMPETENCE")
+
+        # 4. COMPETITIVE: >= 25% sealed Deity win rate (N >= 18)
+        self.assertEqual(fc_eval.classify_deity_milestone(5, 18), "COMPETITIVE")
+        self.assertEqual(fc_eval.classify_deity_milestone(9, 36), "COMPETITIVE")
+
+        # 5. STRONG: >= 50% sealed Deity win rate (N >= 18)
+        self.assertEqual(fc_eval.classify_deity_milestone(9, 18), "STRONG")
+        self.assertEqual(fc_eval.classify_deity_milestone(18, 36), "STRONG")
+
+        # 6. EXCEPTIONAL: >= 75% sealed Deity win rate (N >= 18, N < 36 so not DEITY_CERTIFIED)
+        self.assertEqual(fc_eval.classify_deity_milestone(14, 18), "EXCEPTIONAL")
+        self.assertEqual(fc_eval.classify_deity_milestone(18, 24), "EXCEPTIONAL")
+
+        # 7. DEITY_CERTIFIED: 95% Wilson CI lower bound > 50% AND cp_leak == 0 AND N >= 36
+        self.assertEqual(fc_eval.classify_deity_milestone(26, 36, cp_leak=0), "DEITY_CERTIFIED")
+        self.assertEqual(fc_eval.classify_deity_milestone(27, 36, cp_leak=0), "DEITY_CERTIFIED")
+
+        # Verify all 7 canonical tiers were exercised in exact progression order
+        tiers = [
+            fc_eval.classify_deity_milestone(1, 36),
+            fc_eval.classify_deity_milestone(2, 36),
+            fc_eval.classify_deity_milestone(2, 18),
+            fc_eval.classify_deity_milestone(5, 18),
+            fc_eval.classify_deity_milestone(9, 18),
+            fc_eval.classify_deity_milestone(14, 18),
+            fc_eval.classify_deity_milestone(26, 36),
+        ]
+        self.assertEqual(tuple(tiers), fc_eval.DEITY_MILESTONES)
+
+    def test_loss_cause_hypothesis_default_and_counterfactual_verification(self) -> None:
+        # Default per-game classification MUST be tagged as "hypothesis", never proven root cause
+        raw_row = {
+            "official_win": False,
+            "end_turn": 330,
+            "bankrupt_turns": 55,
+            "min_gpt": -25.0,
+            "snapshots": {"t150": {"alive": True}, "t200": {"sci": 180}, "terminal": {"alive": True, "cities": 5, "techs": 60}},
+        }
+        tagged = fc_eval.classify_loss_cause_with_confidence(raw_row)
+        self.assertEqual(tagged["loss_cause"], "economy_bankruptcy")
+        self.assertEqual(tagged["loss_cause_confidence"], "hypothesis")
+
+        annotated = fc_eval.annotate_loss_cause(dict(raw_row))
+        self.assertEqual(annotated["loss_cause"], "economy_bankruptcy")
+        self.assertEqual(annotated["loss_cause_confidence"], "hypothesis")
+
+        # Build 12 paired games that lost with economy_bankruptcy + 4 baseline wins
+        baseline_games: List[Dict[str, Any]] = []
+        for i in range(12):
+            baseline_games.append({
+                "rc": 0, "difficulty": "emperor", "seed": 730001 + i, "seat": 0,
+                "official_win": False, "non_time_win": False,
+                "loss_cause": "economy_bankruptcy", "loss_cause_confidence": "hypothesis",
+                "bankrupt_turns": 60,
+            })
+        for i in range(4):
+            baseline_games.append({
+                "rc": 0, "difficulty": "emperor", "seed": 730101 + i, "seat": 0,
+                "official_win": True, "non_time_win": True,
+                "loss_cause": "win", "loss_cause_confidence": "hypothesis",
+                "bankrupt_turns": 0,
+            })
+
+        # Scenario A: Fixing bankruptcy flips 10/12 targeted losses to wins -> "counterfactual_verified"!
+        verified_intv: List[Dict[str, Any]] = []
+        for i in range(12):
+            flipped = i < 10
+            verified_intv.append({
+                "rc": 0, "difficulty": "emperor", "seed": 730001 + i, "seat": 0,
+                "official_win": flipped, "non_time_win": flipped,
+                "loss_cause": "win" if flipped else "rival_victory",
+                "loss_cause_confidence": "hypothesis",
+                "bankrupt_turns": 0,
+            })
+        for i in range(4):
+            verified_intv.append(dict(baseline_games[12 + i]))
+
+        rep_ver = fc_eval.verify_loss_cause_counterfactual(
+            baseline_games, verified_intv, "economy_bankruptcy", n_boot=1000
+        )
+        self.assertEqual(rep_ver["status"], "counterfactual_verified")
+        self.assertEqual(rep_ver["loss_cause_confidence"], "counterfactual_verified")
+        self.assertEqual(rep_ver["n_target_pairs"], 12)
+        self.assertEqual(rep_ver["n_flipped_to_win"], 10)
+        self.assertAlmostEqual(rep_ver["outcome_flip_rate"], 10.0 / 12.0, places=3)
+        self.assertLess(rep_ver["mcnemar_p"], 0.01)
+        self.assertGreater(rep_ver["paired_win_rate_ci"]["ci_lo"], 0.0)
+
+        # Scenario B: Fixing bankruptcy eliminates bankrupt_turns (cause_resolved=100%),
+        # but ONLY 1/12 flips to a win (rest lose via tech_lag/rival_victory) -> "refuted"!
+        refuted_intv: List[Dict[str, Any]] = []
+        for i in range(12):
+            flipped = (i == 0)
+            refuted_intv.append({
+                "rc": 0, "difficulty": "emperor", "seed": 730001 + i, "seat": 0,
+                "official_win": flipped, "non_time_win": flipped,
+                "loss_cause": "win" if flipped else "tech_lag",
+                "loss_cause_confidence": "hypothesis",
+                "bankrupt_turns": 0,
+            })
+        for i in range(4):
+            refuted_intv.append(dict(baseline_games[12 + i]))
+
+        rep_ref = fc_eval.verify_loss_cause_counterfactual(
+            baseline_games, refuted_intv, "economy_bankruptcy", n_boot=1000
+        )
+        self.assertEqual(rep_ref["status"], "refuted")
+        self.assertEqual(rep_ref["loss_cause_confidence"], "refuted")
+        self.assertEqual(rep_ref["n_flipped_to_win"], 1)
+        self.assertEqual(rep_ref["cause_resolved_count"], 12)
+        self.assertGreaterEqual(rep_ref["mcnemar_p"], 0.05)
+
+        # Scenario C: End-to-end CLI `--counterfactual-compare` check
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            base_p = td_p / "base.jsonl"
+            intv_p = td_p / "intv.jsonl"
+            out_p = td_p / "cf_out"
+            base_p.write_text("\n".join(json.dumps(r) for r in baseline_games) + "\n", encoding="utf-8")
+            intv_p.write_text("\n".join(json.dumps(r) for r in verified_intv) + "\n", encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = fc_eval.main([
+                    "--counterfactual-compare", str(base_p), str(intv_p),
+                    "--target-cause", "economy_bankruptcy",
+                    "--out-dir", str(out_p),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertIn("counterfactual_verified", buf.getvalue())
+            cf_json = json.loads((out_p / "counterfactual_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(cf_json["status"], "counterfactual_verified")
 
     def test_gpu_transfer_gap_and_pt_to_cvfc_v1_export_and_record_result(self) -> None:
         import torch

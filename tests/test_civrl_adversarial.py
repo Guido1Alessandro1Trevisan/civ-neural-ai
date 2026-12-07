@@ -83,6 +83,7 @@ from civ_ai.civ5.verify.lockstep_oracle import (
     splitmix64_randint_u64,
     try_load_civrl_gpu_ext,
     u64_to_signed_i64,
+    verify_archive_and_oracle_independence,
 )
 
 
@@ -1093,6 +1094,114 @@ class TestBNWExtractedAssetsAndMatrix(unittest.TestCase):
         self.assertEqual(w["equal_db_value"], 34)
         self.assertTrue(w["vanilla_mode_enforced"])
         self.assertEqual(w["impact_category"], "combat_math")
+
+    def test_compatibility_matrix_four_status_rubric_and_scale_vs_rules_boundary(self) -> None:
+        """Verify docs/bnw_compatibility_matrix.json enforces the strict 4-status rubric across
+        >= 18 BNW subsystems and explicitly separates 66x42 scale benchmarks from full BNW rules.
+        """
+        mat = json.loads((REPO_ROOT / "docs/bnw_compatibility_matrix.json").read_text(encoding="utf-8"))
+
+        # Explicit top-level & nested separation of scale vs full-rules completeness
+        self.assertIn("full_map_scale_tested", mat)
+        self.assertIn("full_bnw_rules_complete", mat)
+        self.assertIs(mat["full_map_scale_tested"], True)
+        self.assertIs(mat["full_bnw_rules_complete"], False)
+
+        boundary = mat["benchmark_scope_boundary"]
+        self.assertIs(boundary["full_map_scale_tested"], True)
+        self.assertIs(boundary["full_bnw_rules_complete"], False)
+        self.assertIn("66x42", boundary["full_map_scale_dimensions"])
+
+        valid_statuses = {
+            "implemented_independently_verified",
+            "implemented_insufficiently_tested",
+            "partially_implemented",
+            "not_implemented",
+        }
+        self.assertEqual(set(mat["implementation_status_legend"].keys()), valid_statuses)
+
+        subsystems = mat["subsystems"]
+        self.assertGreaterEqual(len(subsystems), 18)
+        counts: Dict[str, int] = {st: 0 for st in valid_statuses}
+        ids = set()
+        for sub in subsystems:
+            sid = sub["id"]
+            self.assertNotIn(sid, ids, f"Duplicate subsystem id: {sid}")
+            ids.add(sid)
+            st = sub.get("implementation_status")
+            self.assertIn(
+                st,
+                valid_statuses,
+                f"Subsystem {sid} has invalid implementation_status={st!r} (allowed: {sorted(valid_statuses)})",
+            )
+            counts[st] += 1
+
+        # Verify summary counts match exact subsystem entries
+        summary = boundary["status_summary"]
+        self.assertEqual(summary["total_subsystems"], len(subsystems))
+        for st, cnt in counts.items():
+            self.assertEqual(summary[st], cnt, f"Status summary mismatch for {st}")
+
+        # Verify core major BNW subsystems are explicitly tracked
+        required_subsystems = {
+            "hex_geometry_and_wrap",
+            "movement_terrain_rivers_zoc_1upt",
+            "melee_and_ranged_combat",
+            "city_combat_bombard_and_capture",
+            "fog_of_war_and_los",
+            "batched_multi_tile_pathfinding",
+            "city_economy_growth_and_production",
+            "tech_tree_and_science",
+            "buildings_and_wonders",
+            "workers_and_tile_improvements",
+            "gold_maintenance_and_bankruptcy",
+            "happiness_and_golden_ages",
+            "great_people_and_specialists",
+            "social_policies_and_ideologies",
+            "religion_and_faith",
+            "diplomacy_and_trade",
+            "city_states_and_barbarians",
+            "world_congress_and_victories",
+            "espionage_and_spies",
+            "naval_embarked_and_air_combat",
+        }
+        self.assertTrue(
+            required_subsystems.issubset(ids),
+            f"Missing required BNW subsystems: {sorted(required_subsystems - ids)}",
+        )
+
+    def test_archive_tag_and_scalar_oracle_true_independence(self) -> None:
+        """Verify git archive tag `pre-prune-v3-archive` exists (when inside a git repo) AND
+        `ScalarBNWReferenceAdapter` executes cleanly with ZERO imports from `cpp/civrl_gpu`
+        or `native_env.py` (true oracle independence!).
+        """
+        rep = verify_archive_and_oracle_independence(
+            repo_root=REPO_ROOT,
+            archive_tag="pre-prune-v3-archive",
+            steps=12,
+        )
+        if rep["in_git_repo"]:
+            self.assertTrue(
+                rep["archive_tag_exists"],
+                f"Missing required git archive tag `{rep['archive_tag']}` in {REPO_ROOT}",
+            )
+            self.assertEqual(len(rep["archive_commit"]), 40)
+
+        self.assertTrue(
+            rep["ast_clean"],
+            f"ScalarBNWReferenceAdapter contains forbidden imports: {rep['ast_forbidden_imports']}",
+        )
+        self.assertEqual(
+            rep["leaked_modules"],
+            [],
+            f"ScalarBNWReferenceAdapter leaked forbidden modules at runtime: {rep['leaked_modules']}",
+        )
+        self.assertGreater(rep["steps_executed"], 0)
+        self.assertEqual(len(rep["final_root_hash"]), 64)
+        self.assertTrue(
+            rep["oracle_independent"],
+            f"ScalarBNWReferenceAdapter independence check failed: {rep}",
+        )
 
 
 # ============================================================================

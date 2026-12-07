@@ -1,0 +1,1323 @@
+"""On-Device GPU PPO / CISPO Trainer for CivRL (`NativeCivRLGPUEnv` + `PureCivFormer`).
+
+Production-ready, zero-copy GPU RL trainer featuring:
+  - Compact GPU-resident rollout buffer (`world_side` int8, `uint8`/`int16` indices,
+    BF16 feature storage on CUDA — zero 32 KB/env `world_rel`!).
+  - Strict overflow masking (`valid_mask`) in BOTH GAE and PPO/CISPO/value/distill losses
+    so corrupted overflowed trajectories contribute identically `0.0` gradient.
+  - BF16 matmuls/SDPA with strict FP32 numerical safeguards on `logits`, `log_probs`,
+    `old_logp`, `ratio`, `approx_kl`, `entropy`, `advantages`, `returns`, and all losses.
+  - Fused AdamW on CUDA, optional `torch.compile(mode="default")`, large minibatches,
+    and true multi-GPU DDP (`torch.distributed` + `torch.multiprocessing`) where every
+    GPU runs its own `NativeCivRLGPUEnv` batch + DDP-synchronized PPO updates.
+  - Optional masked-logit policy distillation (`Deep-128` teacher -> `Lite-64` student).
+  - `AdaptiveCurriculumTracker` balancing GPU-vs-Real-BNW share by training decisions
+    AND gradient-norm contribution (not naive episode counts).
+  - Direct `.cvfc v1` export compatible with `scripts/fc_eval.py --mode gpu_transfer`
+    plus clean `telemetry/gpu_rl_updates.jsonl` logging.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import time
+from contextlib import nullcontext
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.nn.parallel import DistributedDataParallel as DDP
+
+from civ_ai.civ5.civrl_gpu.native_env import NativeCivRLGPUEnv
+from civ_ai.civ5.models.pure_civformer import (
+    PureCivFormer,
+    distill_kl_loss,
+    export_cvfc_binary,
+    hl_gauss_loss,
+    load_cvfc_binary,
+    make_pure_civformer_lite,
+)
+
+# Full allocated GCP Spot VM hourly rates (never fractional GPU pricing)
+COST_A2_HIGHGPU_1G_USD_HR: float = 1.85
+COST_A2_HIGHGPU_2G_USD_HR: float = 3.70
+
+
+def _usd_per_1m(rate_per_s: float, hourly_usd: float) -> float:
+    if rate_per_s <= 0.0:
+        return 0.0
+    return (1_000_000.0 / rate_per_s) * (hourly_usd / 3600.0)
+
+
+def _sync_device(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    elif device.type == "mps":
+        torch.mps.synchronize()
+
+
+def _autocast_ctx(device: torch.device, use_bf16: bool):
+    if not use_bf16:
+        return nullcontext()
+    if device.type == "cuda":
+        return torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+    if device.type == "mps":
+        return torch.amp.autocast(device_type="mps", dtype=torch.bfloat16)
+    return nullcontext()
+
+
+def _sample_legal_actions_fp32(
+    logits: torch.Tensor,
+    cand_mask: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Sample legal actions strictly in FP32 with zero NaN on degenerate rows."""
+    with torch.amp.autocast(device_type=logits.device.type, enabled=False):
+        legal = cand_mask.to(dtype=torch.bool)
+        any_legal = legal.any(dim=-1, keepdim=True)
+        safe_legal = torch.where(any_legal, legal, torch.ones_like(legal))
+        masked_logits = logits.float().masked_fill(~safe_legal, -1e9)
+        log_probs = F.log_softmax(masked_logits, dim=-1)
+        probs = log_probs.exp()
+        actions = torch.multinomial(probs, num_samples=1).squeeze(-1)
+        act_logp = log_probs.gather(1, actions.unsqueeze(1)).squeeze(1)
+        return actions, act_logp
+
+
+# ============================================================================
+# Compact Zero-Copy GPU-Resident Rollout Buffer (Zero world_rel!)
+# ============================================================================
+
+class CompactGPURolloutBuffer:
+    """Zero-copy on-device rollout buffer using compact dtypes (`world_side` int8,
+    `uint8`/`int16` indices, BF16 features on CUDA) and strict FP32 RL scalars.
+    """
+
+    def __init__(
+        self,
+        rollout_len: int,
+        batch_size: int,
+        max_cands: int,
+        d_mem: int,
+        device: torch.device,
+        *,
+        feat_dtype: Optional[torch.dtype] = None,
+    ) -> None:
+        self.T = int(rollout_len)
+        self.B = int(batch_size)
+        self.K = int(max_cands)
+        self.d_mem = int(d_mem)
+        self.device = device
+        if feat_dtype is None:
+            feat_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+        self.feat_dtype = feat_dtype
+
+        T, B, K = self.T, self.B, self.K
+        # Compact observation tensors (NO 32 KB/env world_rel!)
+        self.world_feat = torch.empty((T, B, 64, 24), dtype=feat_dtype, device=device)
+        self.world_type = torch.empty((T, B, 64), dtype=torch.uint8, device=device)
+        self.world_mask = torch.empty((T, B, 64), dtype=torch.bool, device=device)
+        self.world_hex_qr = torch.empty((T, B, 64, 2), dtype=torch.int16, device=device)
+        self.world_side = torch.empty((T, B, 64), dtype=torch.int8, device=device)
+        self.mem_prev = torch.empty((T, B, self.d_mem), dtype=feat_dtype, device=device)
+
+        self.act_feat = torch.empty((T, B, 16), dtype=feat_dtype, device=device)
+        self.act_qr = torch.empty((T, B, 2), dtype=torch.int16, device=device)
+        self.sub_id = torch.empty((T, B), dtype=torch.uint8, device=device)
+
+        self.cand_feat = torch.empty((T, B, K, 16), dtype=feat_dtype, device=device)
+        self.cand_verb = torch.empty((T, B, K), dtype=torch.int16, device=device)
+        self.cand_ptr = torch.empty((T, B, K), dtype=torch.int16, device=device)
+        self.cand_rel_qr = torch.empty((T, B, K, 2), dtype=torch.int16, device=device)
+        self.cand_mask = torch.empty((T, B, K), dtype=torch.bool, device=device)
+
+        # Strict FP32 RL transition scalars
+        self.actions = torch.empty((T, B), dtype=torch.int64, device=device)
+        self.old_logp = torch.empty((T, B), dtype=torch.float32, device=device)
+        self.values = torch.empty((T, B), dtype=torch.float32, device=device)
+        self.rewards = torch.empty((T, B), dtype=torch.float32, device=device)
+        self.dones = torch.empty((T, B), dtype=torch.bool, device=device)
+        self.valid_mask = torch.empty((T, B), dtype=torch.bool, device=device)
+
+        self.advantages = torch.empty((T, B), dtype=torch.float32, device=device)
+        self.returns = torch.empty((T, B), dtype=torch.float32, device=device)
+
+    def store_obs(
+        self,
+        t: int,
+        obs: Dict[str, torch.Tensor],
+        mem_prev: torch.Tensor,
+    ) -> None:
+        ws = obs["world_side"] if "world_side" in obs else obs["world_rel"][:, 0, :].to(torch.int8)
+        self.world_feat[t].copy_(obs["world_feat"])
+        self.world_type[t].copy_(obs["world_type"])
+        self.world_mask[t].copy_(obs["world_mask"])
+        self.world_hex_qr[t].copy_(obs["world_hex_qr"])
+        self.world_side[t].copy_(ws)
+        self.mem_prev[t].copy_(mem_prev)
+        self.act_feat[t].copy_(obs["act_feat"])
+        self.act_qr[t].copy_(obs["act_qr"])
+        self.sub_id[t].copy_(obs["sub_id"])
+        self.cand_feat[t].copy_(obs["cand_feat"])
+        self.cand_verb[t].copy_(obs["cand_verb"])
+        self.cand_ptr[t].copy_(obs["cand_ptr"])
+        self.cand_rel_qr[t].copy_(obs["cand_rel_qr"])
+        self.cand_mask[t].copy_(obs["cand_mask"])
+
+    def store_step(
+        self,
+        t: int,
+        actions: torch.Tensor,
+        old_logp: torch.Tensor,
+        values: torch.Tensor,
+        rewards: torch.Tensor,
+        dones: torch.Tensor,
+        valid_mask: torch.Tensor,
+    ) -> None:
+        self.actions[t].copy_(actions)
+        self.old_logp[t].copy_(old_logp.float())
+        self.values[t].copy_(values.float())
+        self.rewards[t].copy_(rewards.float())
+        self.dones[t].copy_(dones)
+        self.valid_mask[t].copy_(valid_mask)
+
+    def compute_gae(
+        self,
+        last_value: torch.Tensor,
+        gamma: float = 0.99,
+        gae_lambda: float = 0.95,
+    ) -> None:
+        """Vectorized GPU GAE in strict FP32 with overflow barrier isolation.
+
+        Any step with `valid_mask[t, b] == False` is treated as a hard barrier:
+        its advantage is zeroed and its reward/value never leaks backwards into
+        earlier valid timesteps.
+        """
+        gae = torch.zeros((self.B,), dtype=torch.float32, device=self.device)
+        next_val = last_value.detach().float()
+        next_valid = torch.ones((self.B,), dtype=torch.bool, device=self.device)
+        zeros = torch.zeros_like(gae)
+
+        for t in range(self.T - 1, -1, -1):
+            v_t = self.valid_mask[t]
+            r_t = torch.where(v_t, self.rewards[t], zeros)
+            val_t = torch.where(v_t, self.values[t], zeros)
+            non_term = (~self.dones[t]) & next_valid
+            non_term_f = non_term.float()
+            delta = r_t + gamma * next_val * non_term_f - val_t
+            gae = torch.where(v_t, delta + gamma * gae_lambda * non_term_f * gae, zeros)
+            self.advantages[t].copy_(gae)
+            self.returns[t].copy_(torch.where(v_t, gae + val_t, zeros))
+            next_val = val_t
+            next_valid = v_t
+
+    def nbytes(self) -> int:
+        return sum(
+            v.numel() * v.element_size()
+            for v in self.__dict__.values()
+            if isinstance(v, torch.Tensor)
+        )
+
+    def bytes_per_step_env(self) -> float:
+        return float(self.nbytes()) / float(max(1, self.T * self.B))
+
+    def flat_views(self) -> Dict[str, torch.Tensor]:
+        N = self.T * self.B
+        return {
+            "world_feat": self.world_feat.reshape(N, 64, 24),
+            "world_type": self.world_type.reshape(N, 64),
+            "world_mask": self.world_mask.reshape(N, 64),
+            "world_hex_qr": self.world_hex_qr.reshape(N, 64, 2),
+            "world_side": self.world_side.reshape(N, 64),
+            "mem_prev": self.mem_prev.reshape(N, self.d_mem),
+            "act_feat": self.act_feat.reshape(N, 16),
+            "act_qr": self.act_qr.reshape(N, 2),
+            "sub_id": self.sub_id.reshape(N),
+            "cand_feat": self.cand_feat.reshape(N, self.K, 16),
+            "cand_verb": self.cand_verb.reshape(N, self.K),
+            "cand_ptr": self.cand_ptr.reshape(N, self.K),
+            "cand_rel_qr": self.cand_rel_qr.reshape(N, self.K, 2),
+            "cand_mask": self.cand_mask.reshape(N, self.K),
+            "actions": self.actions.reshape(N),
+            "old_logp": self.old_logp.reshape(N),
+            "advantages": self.advantages.reshape(N),
+            "returns": self.returns.reshape(N),
+            "valid_mask": self.valid_mask.reshape(N),
+        }
+
+
+# ============================================================================
+# Adaptive GPU-vs-Real-BNW Curriculum Tracker (Decisions + Gradient Norms!)
+# ============================================================================
+
+@dataclass
+class AdaptiveCurriculumTracker:
+    """Dynamically adjusts GPU-vs-Real-BNW sampling share based on BOTH training
+    decisions AND gradient-norm contribution (never naive episode counts!).
+    """
+
+    target_gpu_decision_share: float = 0.80
+    target_gpu_grad_share: float = 0.70
+    gpu_sampling_share: float = 0.80
+    min_gpu_share: float = 0.10
+    max_gpu_share: float = 0.95
+    adapt_rate: float = 0.20
+    grad_weight: float = 0.50
+    ema_alpha: float = 0.25
+
+    gpu_decisions: int = 0
+    real_bnw_decisions: int = 0
+    gpu_grad_l2: float = 0.0
+    real_bnw_grad_l2: float = 0.0
+
+    _ema_gpu_dec: float = 0.0
+    _ema_bnw_dec: float = 0.0
+    _ema_gpu_grad: float = 0.0
+    _ema_bnw_grad: float = 0.0
+    _has_gpu: bool = False
+    _has_bnw: bool = False
+
+    def record_gpu(self, decisions: int, grad_l2: float) -> None:
+        d = max(0, int(decisions))
+        g = max(0.0, float(grad_l2))
+        self.gpu_decisions += d
+        self.gpu_grad_l2 += g
+        if not self._has_gpu:
+            self._ema_gpu_dec = float(d)
+            self._ema_gpu_grad = g
+            self._has_gpu = True
+        else:
+            a = self.ema_alpha
+            self._ema_gpu_dec = (1.0 - a) * self._ema_gpu_dec + a * float(d)
+            self._ema_gpu_grad = (1.0 - a) * self._ema_gpu_grad + a * g
+
+    def record_real_bnw(self, decisions: int, grad_l2: float) -> None:
+        d = max(0, int(decisions))
+        g = max(0.0, float(grad_l2))
+        self.real_bnw_decisions += d
+        self.real_bnw_grad_l2 += g
+        if not self._has_bnw:
+            self._ema_bnw_dec = float(d)
+            self._ema_bnw_grad = g
+            self._has_bnw = True
+        else:
+            a = self.ema_alpha
+            self._ema_bnw_dec = (1.0 - a) * self._ema_bnw_dec + a * float(d)
+            self._ema_bnw_grad = (1.0 - a) * self._ema_bnw_grad + a * g
+
+    def gpu_decision_share(self, *, ema: bool = True) -> float:
+        if ema and (self._ema_gpu_dec + self._ema_bnw_dec) > 0.0:
+            return self._ema_gpu_dec / (self._ema_gpu_dec + self._ema_bnw_dec)
+        tot = self.gpu_decisions + self.real_bnw_decisions
+        return float(self.gpu_decisions) / float(tot) if tot > 0 else self.gpu_sampling_share
+
+    def gpu_grad_share(self, *, ema: bool = True) -> float:
+        if ema and (self._ema_gpu_grad + self._ema_bnw_grad) > 0.0:
+            return self._ema_gpu_grad / (self._ema_gpu_grad + self._ema_bnw_grad)
+        tot = self.gpu_grad_l2 + self.real_bnw_grad_l2
+        return self.gpu_grad_l2 / tot if tot > 0.0 else self.gpu_sampling_share
+
+    def update_sampling_share(self) -> float:
+        """Rebalance `gpu_sampling_share` using BOTH decision share and gradient-norm share."""
+        dec_share = self.gpu_decision_share(ema=True)
+        grad_share = self.gpu_grad_share(ema=True)
+        dec_err = self.target_gpu_decision_share - dec_share
+        grad_err = self.target_gpu_grad_share - grad_share
+        w_g = min(max(self.grad_weight, 0.0), 1.0)
+        combined_err = (1.0 - w_g) * dec_err + w_g * grad_err
+        new_share = self.gpu_sampling_share + self.adapt_rate * combined_err
+        self.gpu_sampling_share = min(max(new_share, self.min_gpu_share), self.max_gpu_share)
+        return self.gpu_sampling_share
+
+    def snapshot(self) -> Dict[str, Any]:
+        return {
+            "gpu_sampling_share": round(self.gpu_sampling_share, 4),
+            "gpu_decisions": int(self.gpu_decisions),
+            "real_bnw_decisions": int(self.real_bnw_decisions),
+            "gpu_grad_l2": round(self.gpu_grad_l2, 4),
+            "real_bnw_grad_l2": round(self.real_bnw_grad_l2, 4),
+            "observed_gpu_decision_share": round(self.gpu_decision_share(ema=True), 4),
+            "observed_gpu_grad_share": round(self.gpu_grad_share(ema=True), 4),
+        }
+
+
+# ============================================================================
+# Policy+Value Wrapper (DDP & torch.compile Safe!)
+# ============================================================================
+
+def freeze_unused_bc_aux_heads(model: PureCivFormer) -> None:
+    """Freeze BC-only auxiliary heads unused in GPU RL so AdamW and DDP
+    (`find_unused_parameters=False`) never track dead BC parameters.
+    """
+    th = model.training_heads
+    for name in (
+        "v_shape_head",
+        "rank_head",
+        "aux_trunk",
+        "clock_head",
+        "win_type_head",
+        "vts_future_head",
+        "ent_aux_fc1",
+        "ent_aux_fc2",
+        "mask_recon_fc1",
+        "mask_recon_fc2",
+    ):
+        mod = getattr(th, name, None)
+        if mod is not None:
+            for p in mod.parameters():
+                p.requires_grad_(False)
+    if hasattr(th, "mask_token_emb"):
+        th.mask_token_emb.requires_grad_(False)
+
+
+class PolicyValueForward(nn.Module):
+    """Single-`forward()` Policy+Value module over `PureCivFormer` so BOTH
+    `DistributedDataParallel` hooks and `torch.compile` capture the full RL graph.
+    """
+
+    def __init__(self, model: PureCivFormer, map_w: int = 0) -> None:
+        super().__init__()
+        self.model = model
+        self.map_w = int(map_w)
+
+    def forward(
+        self,
+        world_feat: torch.Tensor,
+        world_type: torch.Tensor,
+        world_mask: torch.Tensor,
+        world_hex_qr: torch.Tensor,
+        world_side: torch.Tensor,
+        mem_prev: torch.Tensor,
+        act_feat: torch.Tensor,
+        act_qr: torch.Tensor,
+        sub_id: torch.Tensor,
+        cand_feat: torch.Tensor,
+        cand_verb: torch.Tensor,
+        cand_ptr: torch.Tensor,
+        cand_rel_qr: torch.Tensor,
+        cand_mask: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if not torch.is_autocast_enabled():
+            if world_feat.dtype != torch.float32:
+                world_feat = world_feat.float()
+                mem_prev = mem_prev.float()
+                act_feat = act_feat.float()
+                cand_feat = cand_feat.float()
+
+        H_w, mem_next, _ = self.model.encode_world(
+            world_feat,
+            world_type,
+            world_mask,
+            world_hex_qr,
+            world_rel=None,
+            mem_prev=mem_prev,
+            world_side=world_side,
+            map_w=self.map_w,
+            use_sdpa=True,
+        )
+        logits = self.model.score_actions(
+            H_w,
+            world_mask,
+            world_hex_qr,
+            act_feat,
+            act_qr,
+            sub_id,
+            cand_feat,
+            cand_verb,
+            cand_ptr,
+            cand_rel_qr,
+            cand_mask,
+            map_w=self.map_w,
+            use_sdpa=True,
+        )
+        critic = self.model.compute_critic_and_aux(
+            H_w,
+            world_mask,
+            mem_next,
+            rl_critic_only=True,
+            world_summary=getattr(self.model, "_last_pma_summary", None),
+        )
+        return logits, critic["v_win_logits"], critic["v_win"], mem_next
+
+
+# ============================================================================
+# Trainer Config & Update Metrics
+# ============================================================================
+
+@dataclass
+class GPURLConfig:
+    scenario: str = "L2_SIEGE"
+    model_arch: str = "deep128"       # "deep128" or "lite64"
+    batch_size: int = 256             # envs per rank
+    rollout_len: int = 16
+    num_updates: int = 10
+    ppo_epochs: int = 2
+    minibatch_size: Optional[int] = None  # defaults to 2048 on CUDA, 64 on CPU
+    policy_loss_type: str = "ppo"     # "ppo" or "cispo"
+    value_head_mode: str = "hl_gauss" # "hl_gauss" or "scalar"
+    lr: float = 3e-4
+    weight_decay: float = 1e-4
+    gamma: float = 0.99
+    gae_lambda: float = 0.95
+    clip_eps: float = 0.2
+    vf_coef: float = 0.5
+    ent_coef: float = 0.01
+    max_grad_norm: float = 1.0
+    use_bf16: bool = True
+    use_compile: bool = True
+    seed: int = 42
+    max_cands: int = 16
+    ruleset: str = "retail_bnw"
+    # Optional distillation (Deep-128 teacher -> Lite-64 student)
+    distill_coef: float = 0.0
+    distill_temp: float = 1.0
+    teacher_cvfc_path: Optional[str] = None
+    init_cvfc_path: Optional[str] = None
+    # Export & telemetry
+    output_dir: Optional[str] = None
+    export_every: int = 10
+    # DDP metadata (populated by launcher)
+    rank: int = 0
+    world_size: int = 1
+
+
+# ============================================================================
+# On-Device GPU PPO / CISPO Trainer
+# ============================================================================
+
+class GPUOnDevicePPOTrainer:
+    """High-throughput on-device GPU PPO/CISPO trainer wired directly to
+    `NativeCivRLGPUEnv` + `PureCivFormer` (Deep-128 or Lite-64) with DDP,
+    compiled BF16 updates, strict FP32 loss safeguards, distillation, and `.cvfc v1` export.
+    """
+
+    def __init__(
+        self,
+        cfg: GPURLConfig,
+        *,
+        device: Union[str, torch.device] = "auto",
+        model: Optional[PureCivFormer] = None,
+        teacher_model: Optional[PureCivFormer] = None,
+        env: Optional[NativeCivRLGPUEnv] = None,
+    ) -> None:
+        self.cfg = cfg
+        if isinstance(device, str) and device == "auto":
+            self.device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        else:
+            self.device = torch.device(device)
+
+        self.sim_device = self.device if self.device.type == "cuda" else torch.device("cpu")
+        self.use_bf16 = bool(cfg.use_bf16 and self.device.type == "cuda")
+        self.minibatch_size = (
+            int(cfg.minibatch_size)
+            if cfg.minibatch_size is not None
+            else (2048 if self.device.type == "cuda" else 64)
+        )
+        self.rank = int(cfg.rank)
+        self.world_size = int(cfg.world_size)
+        self.is_ddp = self.world_size > 1 and dist.is_available() and dist.is_initialized()
+
+        if self.device.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.set_float32_matmul_precision("high")
+
+        torch.manual_seed(cfg.seed + self.rank * 9973)
+
+        # Build / load environment (each DDP rank owns its own B envs with distinct seed!)
+        if env is not None:
+            self.env = env
+        else:
+            self.env = NativeCivRLGPUEnv(
+                num_envs=cfg.batch_size,
+                scenario=cfg.scenario,
+                device=self.sim_device,
+                compact_obs=True,
+                incremental=True,
+                ruleset=cfg.ruleset,
+                max_cands=cfg.max_cands,
+                seed=cfg.seed + self.rank * 100003,
+            )
+        self.map_w = self.env.map_w if self.env.wrap_x else 0
+
+        # Build / load student model
+        if model is not None:
+            self.model = model.to(self.device)
+        elif cfg.init_cvfc_path:
+            loaded = load_cvfc_binary(cfg.init_cvfc_path, device=self.device)
+            if not isinstance(loaded, PureCivFormer):
+                raise TypeError(f"Expected PureCivFormer from {cfg.init_cvfc_path}, got {type(loaded)}")
+            self.model = loaded
+        elif cfg.model_arch.lower() in ("lite", "lite64", "pure_civformer_lite"):
+            self.model = make_pure_civformer_lite().to(self.device)
+        else:
+            self.model = PureCivFormer().to(self.device)
+        self.model.use_sdpa = True
+        freeze_unused_bc_aux_heads(self.model)
+
+        # Optional frozen teacher for masked-logit distillation
+        self.teacher_model: Optional[PureCivFormer] = None
+        if teacher_model is not None:
+            self.teacher_model = teacher_model.to(self.device).eval()
+        elif cfg.teacher_cvfc_path:
+            t_loaded = load_cvfc_binary(cfg.teacher_cvfc_path, device=self.device)
+            if not isinstance(t_loaded, PureCivFormer):
+                raise TypeError(f"Expected PureCivFormer teacher, got {type(t_loaded)}")
+            self.teacher_model = t_loaded.eval()
+        if self.teacher_model is not None:
+            self.teacher_model.use_sdpa = True
+            for p in self.teacher_model.parameters():
+                p.requires_grad_(False)
+
+        # Wrap Policy+Value forward for DDP + torch.compile
+        self.pv_base = PolicyValueForward(self.model, map_w=self.map_w).to(self.device)
+        self.pv_module: nn.Module = self.pv_base
+        if self.is_ddp:
+            ddp_kwargs: Dict[str, Any] = {"find_unused_parameters": False}
+            if self.device.type == "cuda":
+                ddp_kwargs["device_ids"] = [self.device.index or 0]
+                ddp_kwargs["output_device"] = self.device.index or 0
+            self.pv_module = DDP(self.pv_base, **ddp_kwargs)
+
+        self.compiled = False
+        self.pv_train: Any = self.pv_module
+        if cfg.use_compile:
+            try:
+                self.pv_train = torch.compile(self.pv_module, mode="default")
+                self.compiled = True
+            except Exception:
+                self.pv_train = self.pv_module
+                self.compiled = False
+
+        # Fused AdamW on CUDA over trainable parameters only
+        self._trainable_params = [p for p in self.model.parameters() if p.requires_grad]
+        opt_kwargs: Dict[str, Any] = {
+            "lr": cfg.lr,
+            "weight_decay": cfg.weight_decay,
+            "eps": 1e-5,
+        }
+        if self.device.type == "cuda":
+            try:
+                self.optimizer = torch.optim.AdamW(self._trainable_params, fused=True, **opt_kwargs)
+                self.fused_adamw = True
+            except Exception:
+                self.optimizer = torch.optim.AdamW(self._trainable_params, **opt_kwargs)
+                self.fused_adamw = False
+        else:
+            self.optimizer = torch.optim.AdamW(self._trainable_params, **opt_kwargs)
+            self.fused_adamw = False
+
+        # Compact GPU-resident rollout buffer
+        self.buffer = CompactGPURolloutBuffer(
+            rollout_len=cfg.rollout_len,
+            batch_size=self.env.B,
+            max_cands=self.env.max_cands,
+            d_mem=self.model.d_mem,
+            device=self.device,
+            feat_dtype=(torch.bfloat16 if self.use_bf16 else torch.float32),
+        )
+        self.mem = torch.zeros((self.env.B, self.model.d_mem), dtype=torch.float32, device=self.device)
+        self.curriculum = AdaptiveCurriculumTracker()
+        self.update_idx = 0
+
+        # Output paths (rank 0 writes checkpoints & telemetry)
+        self.output_dir = Path(cfg.output_dir) if cfg.output_dir else None
+        self.telemetry_path: Optional[Path] = None
+        if self.output_dir is not None and self.rank == 0:
+            (self.output_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
+            (self.output_dir / "telemetry").mkdir(parents=True, exist_ok=True)
+            self.telemetry_path = self.output_dir / "telemetry" / "gpu_rl_updates.jsonl"
+
+    def _obs_on_device(self) -> Dict[str, torch.Tensor]:
+        if self.sim_device == self.device:
+            return self.env.obs
+        nb = self.device.type == "cuda"
+        return {k: v.to(self.device, non_blocking=nb) for k, v in self.env.obs.items()}
+
+    def collect_rollout(self) -> Tuple[float, float, int]:
+        """Collect `rollout_len x B` transitions on-device with zero CPU round-trips
+        and zero per-step host-device syncs (uses CUDA events for exact timing on GPU).
+
+        Returns `(sim_time_s, rollout_net_time_s, overflow_filtered_steps)`.
+        """
+        self.model.eval()
+        sim_s = 0.0
+        net_s = 0.0
+        ovf_acc = torch.zeros((), dtype=torch.int64, device=self.device)
+        nb = self.device.type == "cuda"
+        use_cuda_events = self.device.type == "cuda" and self.sim_device.type == "cuda"
+        step_events: List[Tuple[Any, Any, Any]] = []
+
+        with torch.no_grad():
+            for t in range(self.cfg.rollout_len):
+                if use_cuda_events:
+                    ev_n0 = torch.cuda.Event(enable_timing=True)
+                    ev_s0 = torch.cuda.Event(enable_timing=True)
+                    ev_s1 = torch.cuda.Event(enable_timing=True)
+                    ev_n0.record()
+                else:
+                    t_n0 = time.perf_counter()
+
+                obs_n = self._obs_on_device()
+                self.buffer.store_obs(t, obs_n, self.mem)
+
+                with _autocast_ctx(self.device, self.use_bf16):
+                    logits, _, v_win, mem_next = self.pv_base(
+                        self.buffer.world_feat[t],
+                        self.buffer.world_type[t],
+                        self.buffer.world_mask[t],
+                        self.buffer.world_hex_qr[t],
+                        self.buffer.world_side[t],
+                        self.buffer.mem_prev[t],
+                        self.buffer.act_feat[t],
+                        self.buffer.act_qr[t],
+                        self.buffer.sub_id[t],
+                        self.buffer.cand_feat[t],
+                        self.buffer.cand_verb[t],
+                        self.buffer.cand_ptr[t],
+                        self.buffer.cand_rel_qr[t],
+                        self.buffer.cand_mask[t],
+                    )
+                actions_n, old_logp_n = _sample_legal_actions_fp32(logits, self.buffer.cand_mask[t])
+                actions_s = actions_n.to(self.sim_device) if self.sim_device != self.device else actions_n
+
+                if use_cuda_events:
+                    ev_s0.record()
+                else:
+                    net_s += time.perf_counter() - t_n0
+                    t_s0 = time.perf_counter()
+
+                res = self.env.step(actions_s)
+
+                if use_cuda_events:
+                    ev_s1.record()
+                    step_events.append((ev_n0, ev_s0, ev_s1))
+                else:
+                    sim_s += time.perf_counter() - t_s0
+
+                r_n = res.reward.to(self.device, non_blocking=nb) if self.sim_device != self.device else res.reward
+                d_n = res.done.to(self.device, non_blocking=nb) if self.sim_device != self.device else res.done
+                ovf_n = res.overflow_mask.to(self.device, non_blocking=nb) if self.sim_device != self.device else res.overflow_mask
+                hd_n = res.had_decision.to(self.device, non_blocking=nb) if self.sim_device != self.device else res.had_decision
+                valid_n = (~ovf_n) & hd_n
+                ovf_acc.add_(ovf_n.to(torch.int64).sum())
+
+                self.buffer.store_step(t, actions_n, old_logp_n, v_win, r_n, d_n, valid_n)
+                mem_next_f = mem_next.float()
+                self.mem = torch.where(d_n.unsqueeze(-1), torch.zeros_like(mem_next_f), mem_next_f)
+
+            # Bootstrap value for final state
+            if use_cuda_events:
+                ev_b0 = torch.cuda.Event(enable_timing=True)
+                ev_b1 = torch.cuda.Event(enable_timing=True)
+                ev_b0.record()
+            else:
+                t_b0 = time.perf_counter()
+
+            obs_last = self._obs_on_device()
+            ws_last = obs_last["world_side"] if "world_side" in obs_last else obs_last["world_rel"][:, 0, :].to(torch.int8)
+            wf_last = obs_last["world_feat"].to(self.buffer.feat_dtype)
+            mem_last_in = self.mem.to(self.buffer.feat_dtype)
+            with _autocast_ctx(self.device, self.use_bf16):
+                H_last, mem_last, _ = self.model.encode_world(
+                    wf_last,
+                    obs_last["world_type"],
+                    obs_last["world_mask"],
+                    obs_last["world_hex_qr"],
+                    world_rel=None,
+                    mem_prev=mem_last_in,
+                    world_side=ws_last,
+                    map_w=self.map_w,
+                    use_sdpa=True,
+                )
+                last_v = self.model.compute_critic_and_aux(
+                    H_last,
+                    obs_last["world_mask"],
+                    mem_last,
+                    rl_critic_only=True,
+                    world_summary=getattr(self.model, "_last_pma_summary", None),
+                )["v_win"]
+            self.buffer.compute_gae(last_v, gamma=self.cfg.gamma, gae_lambda=self.cfg.gae_lambda)
+
+            if use_cuda_events:
+                ev_b1.record()
+                _sync_device(self.device)
+                for ev_n0, ev_s0, ev_s1 in step_events:
+                    net_s += ev_n0.elapsed_time(ev_s0) * 1e-3
+                    sim_s += ev_s0.elapsed_time(ev_s1) * 1e-3
+                net_s += ev_b0.elapsed_time(ev_b1) * 1e-3
+            else:
+                _sync_device(self.device)
+                net_s += time.perf_counter() - t_b0
+
+        return sim_s, net_s, int(ovf_acc.item())
+
+    def _compute_minibatch_loss_fp32(
+        self,
+        logits: torch.Tensor,
+        v_win_logits: torch.Tensor,
+        v_win: torch.Tensor,
+        actions: torch.Tensor,
+        old_logp: torch.Tensor,
+        adv_norm: torch.Tensor,
+        returns: torch.Tensor,
+        cand_mask: torch.Tensor,
+        m_valid: torch.Tensor,
+        teacher_logits: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        """Strict FP32 PPO/CISPO + value + optional distillation loss.
+
+        When `m_valid.sum() == 0`, returns an exact zero loss (`grad == 0.0` everywhere).
+        """
+        with torch.amp.autocast(device_type=self.device.type, enabled=False):
+            m_valid_b = m_valid.to(dtype=torch.bool)
+            m_valid_f = m_valid_b.float()
+            zeros_1d = torch.zeros_like(m_valid_f)
+            logits_f = logits.float()
+            v_win_logits_f = v_win_logits.float()
+            v_win_f = v_win.float()
+            old_lp_f = torch.where(m_valid_b, old_logp.float(), zeros_1d)
+            adv_f = torch.where(m_valid_b, adv_norm.float(), zeros_1d)
+            ret_f = torch.where(m_valid_b, returns.float(), zeros_1d)
+            m_count = m_valid_f.sum()
+            m_denom = m_count.clamp(min=1.0)
+            has_valid = (m_count > 0.0).float()
+
+            legal = cand_mask.to(dtype=torch.bool)
+            any_l = legal.any(dim=-1, keepdim=True)
+            safe_l = torch.where(any_l, legal, torch.ones_like(legal))
+            lp_all = F.log_softmax(logits_f.masked_fill(~safe_l, -1e9), dim=-1)
+            probs = lp_all.exp()
+            act_safe = actions.clamp(0, logits_f.shape[-1] - 1)
+            new_lp = lp_all.gather(1, act_safe.unsqueeze(1)).squeeze(1)
+            ent = -torch.where(legal, probs * lp_all, torch.zeros_like(probs)).sum(dim=-1)
+
+            log_ratio = (new_lp - old_lp_f).clamp(-10.0, 10.0)
+            ratio = log_ratio.exp()
+            ratio_clipped = ratio.clamp(1.0 - self.cfg.clip_eps, 1.0 + self.cfg.clip_eps)
+
+            if self.cfg.policy_loss_type == "cispo":
+                pg_elem = -(ratio_clipped.detach() * adv_f.detach() * new_lp)
+            else:
+                surr1 = ratio * adv_f
+                surr2 = ratio_clipped * adv_f
+                pg_elem = -torch.minimum(surr1, surr2)
+
+            policy_loss = (pg_elem * m_valid_f).sum() / m_denom
+            entropy_mean = (ent * m_valid_f).sum() / m_denom
+            entropy_loss = -entropy_mean
+            approx_kl = (((ratio - 1.0) - log_ratio) * m_valid_f).sum() / m_denom
+            clip_frac = (((ratio - 1.0).abs() > self.cfg.clip_eps).float() * m_valid_f).sum() / m_denom
+
+            if self.cfg.value_head_mode == "scalar":
+                v_loss = (0.5 * (v_win_f - ret_f).pow(2) * m_valid_f).sum() / m_denom
+            else:
+                v_loss = hl_gauss_loss(
+                    v_win_logits_f,
+                    ret_f.clamp(-1.25, 1.25),
+                    self.model.training_heads.win_supports,
+                    self.model.training_heads.win_sigma,
+                    mask=m_valid_f,
+                )
+
+            if teacher_logits is not None and self.cfg.distill_coef > 0.0:
+                kl_rows = distill_kl_loss(
+                    logits_f,
+                    teacher_logits.float(),
+                    cand_mask,
+                    temperature=self.cfg.distill_temp,
+                    reduction="none",
+                )
+                distill_loss = (kl_rows * m_valid_f).sum() / m_denom
+            else:
+                distill_loss = torch.zeros((), dtype=torch.float32, device=self.device)
+
+            total_loss = (
+                policy_loss
+                + self.cfg.vf_coef * v_loss
+                + self.cfg.ent_coef * entropy_loss
+                + self.cfg.distill_coef * distill_loss
+            ) * has_valid
+
+            return total_loss, {
+                "policy_loss": policy_loss.detach(),
+                "value_loss": v_loss.detach(),
+                "entropy": entropy_mean.detach(),
+                "approx_kl": approx_kl.detach(),
+                "clip_frac": clip_frac.detach(),
+                "distill_loss": distill_loss.detach(),
+            }
+
+    def ppo_update_from_buffer(self) -> Dict[str, float]:
+        """Run compiled BF16 PPO/CISPO minibatch updates strictly over valid samples.
+
+        Pre-filters `valid_mask` BEFORE shuffling minibatches so overflowed / inactive
+        rows never waste forward/backward compute and contribute identically `0.0` gradient.
+        Zero `.item()` calls occur inside the minibatch loop.
+        """
+        flat = self.buffer.flat_views()
+        N = self.buffer.T * self.buffer.B
+        valid_b = flat["valid_mask"]
+        valid_f = valid_b.float()
+        valid_idx = torch.nonzero(valid_b, as_tuple=False).squeeze(-1)
+        n_valid = int(valid_idx.numel())
+
+        mb = max(1, min(self.minibatch_size, max(1, n_valid)))
+        use_filtered = n_valid > 0
+        should_step = n_valid > 0
+
+        if self.is_ddp:
+            # Ensure every DDP rank executes the exact same number of backward() calls
+            n_mb_local = (n_valid + mb - 1) // mb if n_valid > 0 else 0
+            min_t = torch.tensor([n_valid, n_mb_local], dtype=torch.int64, device=self.device)
+            max_t = torch.tensor([n_valid, n_mb_local], dtype=torch.int64, device=self.device)
+            dist.all_reduce(min_t, op=dist.ReduceOp.MIN)
+            dist.all_reduce(max_t, op=dist.ReduceOp.MAX)
+            min_valid, min_mb_cnt = int(min_t[0].item()), int(min_t[1].item())
+            max_valid, max_mb_cnt = int(max_t[0].item()), int(max_t[1].item())
+            should_step = max_valid > 0
+            if min_valid == 0 or min_mb_cnt != max_mb_cnt:
+                # Rare asymmetric overflow case: iterate full N with valid_b mask for lockstep DDP
+                use_filtered = False
+                mb = max(1, min(self.minibatch_size, N))
+
+        if not should_step:
+            self.optimizer.zero_grad(set_to_none=True)
+            return {
+                "loss": 0.0,
+                "policy_loss": 0.0,
+                "value_loss": 0.0,
+                "entropy": 0.0,
+                "approx_kl": 0.0,
+                "clip_frac": 0.0,
+                "distill_loss": 0.0,
+                "grad_l2": 0.0,
+                "unique_samples": 0,
+                "opt_samples": 0,
+                "grad_updates": 0,
+            }
+
+        # Strict FP32 advantage normalization over valid (non-overflow) samples ONLY
+        adv = torch.where(valid_b, flat["advantages"].float(), torch.zeros_like(valid_f))
+        v_sum = valid_f.sum().clamp(min=1.0)
+        adv_mean = (adv * valid_f).sum() / v_sum
+        adv_var = (((adv - adv_mean) ** 2) * valid_f).sum() / v_sum
+        adv_norm = torch.where(valid_b, (adv - adv_mean) / (adv_var.sqrt() + 1e-6), torch.zeros_like(adv))
+
+        pool_size = n_valid if use_filtered else N
+        self.model.train()
+
+        # Accumulators on device (ZERO `.item()` inside the minibatch loop!)
+        acc_loss = torch.zeros((), dtype=torch.float32, device=self.device)
+        acc_pg = torch.zeros((), dtype=torch.float32, device=self.device)
+        acc_vf = torch.zeros((), dtype=torch.float32, device=self.device)
+        acc_ent = torch.zeros((), dtype=torch.float32, device=self.device)
+        acc_kl = torch.zeros((), dtype=torch.float32, device=self.device)
+        acc_cf = torch.zeros((), dtype=torch.float32, device=self.device)
+        acc_dist = torch.zeros((), dtype=torch.float32, device=self.device)
+        acc_grad_l2 = torch.zeros((), dtype=torch.float32, device=self.device)
+        n_grad_updates = 0
+
+        for _ in range(self.cfg.ppo_epochs):
+            perm_local = torch.randperm(pool_size, device=self.device)
+            perm = valid_idx[perm_local] if use_filtered else perm_local
+            for start in range(0, pool_size, mb):
+                idx = perm[start : start + mb]
+                self.optimizer.zero_grad(set_to_none=True)
+
+                wf_mb = flat["world_feat"][idx]
+                wt_mb = flat["world_type"][idx]
+                wm_mb = flat["world_mask"][idx]
+                wqr_mb = flat["world_hex_qr"][idx]
+                ws_mb = flat["world_side"][idx]
+                mp_mb = flat["mem_prev"][idx]
+                af_mb = flat["act_feat"][idx]
+                aqr_mb = flat["act_qr"][idx]
+                sid_mb = flat["sub_id"][idx]
+                cf_mb = flat["cand_feat"][idx]
+                cv_mb = flat["cand_verb"][idx]
+                cp_mb = flat["cand_ptr"][idx]
+                cr_mb = flat["cand_rel_qr"][idx]
+                cm_mb = flat["cand_mask"][idx]
+
+                with _autocast_ctx(self.device, self.use_bf16):
+                    logits, v_win_logits, v_win, _ = self.pv_train(
+                        wf_mb, wt_mb, wm_mb, wqr_mb, ws_mb, mp_mb,
+                        af_mb, aqr_mb, sid_mb, cf_mb, cv_mb, cp_mb, cr_mb, cm_mb,
+                    )
+
+                teacher_logits: Optional[torch.Tensor] = None
+                if self.teacher_model is not None and self.cfg.distill_coef > 0.0:
+                    with torch.no_grad():
+                        with _autocast_ctx(self.device, self.use_bf16):
+                            t_wf = wf_mb if self.use_bf16 else wf_mb.float()
+                            t_mp = mp_mb if self.use_bf16 else mp_mb.float()
+                            t_af = af_mb if self.use_bf16 else af_mb.float()
+                            t_cf = cf_mb if self.use_bf16 else cf_mb.float()
+                            H_t, _, _ = self.teacher_model.encode_world(
+                                t_wf, wt_mb, wm_mb, wqr_mb,
+                                world_rel=None, mem_prev=t_mp, world_side=ws_mb,
+                                map_w=self.map_w, use_sdpa=True,
+                            )
+                            teacher_logits = self.teacher_model.score_actions(
+                                H_t, wm_mb, wqr_mb, t_af, aqr_mb, sid_mb,
+                                t_cf, cv_mb, cp_mb, cr_mb, cm_mb,
+                                map_w=self.map_w, use_sdpa=True,
+                            )
+
+                loss, stats = self._compute_minibatch_loss_fp32(
+                    logits=logits,
+                    v_win_logits=v_win_logits,
+                    v_win=v_win,
+                    actions=flat["actions"][idx],
+                    old_logp=flat["old_logp"][idx],
+                    adv_norm=adv_norm[idx],
+                    returns=flat["returns"][idx],
+                    cand_mask=cm_mb,
+                    m_valid=valid_b[idx],
+                    teacher_logits=teacher_logits,
+                )
+                loss.backward()
+                gn = torch.nn.utils.clip_grad_norm_(self._trainable_params, self.cfg.max_grad_norm)
+                if should_step:
+                    self.optimizer.step()
+                    n_grad_updates += 1
+                    acc_grad_l2.add_(gn.detach().float())
+
+                acc_loss.add_(loss.detach())
+                acc_pg.add_(stats["policy_loss"])
+                acc_vf.add_(stats["value_loss"])
+                acc_ent.add_(stats["entropy"])
+                acc_kl.add_(stats["approx_kl"])
+                acc_cf.add_(stats["clip_frac"])
+                acc_dist.add_(stats["distill_loss"])
+
+        denom = float(max(1, n_grad_updates))
+        return {
+            "loss": float(acc_loss.item()) / denom,
+            "policy_loss": float(acc_pg.item()) / denom,
+            "value_loss": float(acc_vf.item()) / denom,
+            "entropy": float(acc_ent.item()) / denom,
+            "approx_kl": float(acc_kl.item()) / denom,
+            "clip_frac": float(acc_cf.item()) / denom,
+            "distill_loss": float(acc_dist.item()) / denom,
+            "grad_l2": float(acc_grad_l2.item()) / denom,
+            "unique_samples": n_valid,
+            "opt_samples": n_valid * self.cfg.ppo_epochs,
+            "grad_updates": n_grad_updates,
+        }
+
+    def export_cvfc(self, path: Union[str, os.PathLike[str]]) -> Dict[str, Any]:
+        """Export current inference weights directly to verified `.cvfc v1`."""
+        return export_cvfc_binary(self.model, path)
+
+    def run_update(self) -> Dict[str, Any]:
+        """Execute ONE complete on-device Rollout + GAE + PPO/CISPO update + telemetry."""
+        self.update_idx += 1
+        c_before = self.env.counters()
+        _sync_device(self.sim_device)
+        _sync_device(self.device)
+        t0 = time.perf_counter()
+
+        sim_s, rollout_s, ovf_steps = self.collect_rollout()
+
+        t_p0 = time.perf_counter()
+        ppo_stats = self.ppo_update_from_buffer()
+        _sync_device(self.device)
+        ppo_s = time.perf_counter() - t_p0
+
+        elapsed_s = max(1e-6, time.perf_counter() - t0)
+        c_after = self.env.counters()
+
+        d_env_steps = c_after["env_steps"] - c_before["env_steps"]
+        d_pol_dec = c_after["policy_decisions"] - c_before["policy_decisions"]
+        d_eps = c_after["completed_episodes"] - c_before["completed_episodes"]
+        d_ovf_eps = c_after["overflow_episodes"] - c_before["overflow_episodes"]
+        valid_f = self.buffer.valid_mask.float()
+        mean_reward = float((self.buffer.rewards * valid_f).sum().item() / valid_f.sum().clamp(min=1.0).item())
+
+        unique_samples = int(ppo_stats["unique_samples"])
+        opt_samples = int(ppo_stats["opt_samples"])
+        grad_updates = int(ppo_stats["grad_updates"])
+
+        # Aggregate throughput counters globally across DDP ranks when distributed
+        if self.is_ddp:
+            vec = torch.tensor(
+                [d_env_steps, d_pol_dec, d_eps, d_ovf_eps, ovf_steps, unique_samples, opt_samples],
+                dtype=torch.int64,
+                device=self.device,
+            )
+            dist.all_reduce(vec, op=dist.ReduceOp.SUM)
+            d_env_steps, d_pol_dec, d_eps, d_ovf_eps, ovf_steps, unique_samples, opt_samples = [
+                int(x) for x in vec.tolist()
+            ]
+            t_max = torch.tensor([elapsed_s], dtype=torch.float64, device=self.device)
+            dist.all_reduce(t_max, op=dist.ReduceOp.MAX)
+            elapsed_s = max(1e-6, float(t_max.item()))
+
+        # Update adaptive GPU-vs-Real-BNW curriculum tracker
+        self.curriculum.record_gpu(decisions=unique_samples, grad_l2=ppo_stats["grad_l2"])
+        self.curriculum.update_sampling_share()
+
+        tot_acc = max(1e-9, sim_s + rollout_s + ppo_s)
+        uniq_s = unique_samples / elapsed_s
+        opt_s = opt_samples / elapsed_s
+        grad_s = grad_updates / elapsed_s
+
+        exported_path: Optional[str] = None
+        if (
+            self.output_dir is not None
+            and self.rank == 0
+            and self.cfg.export_every > 0
+            and (self.update_idx % self.cfg.export_every == 0 or self.update_idx == self.cfg.num_updates)
+        ):
+            latest_p = self.output_dir / "checkpoints" / "latest.cvfc"
+            step_p = self.output_dir / "checkpoints" / f"upd_{self.update_idx:06d}.cvfc"
+            self.export_cvfc(step_p)
+            self.export_cvfc(latest_p)
+            exported_path = str(latest_p)
+
+        record: Dict[str, Any] = {
+            "update": self.update_idx,
+            "scenario": self.env.scenario,
+            "model_arch": self.cfg.model_arch,
+            "policy_loss_type": self.cfg.policy_loss_type,
+            "world_size": self.world_size,
+            "batch_size_per_rank": self.env.B,
+            "global_batch_size": self.env.B * self.world_size,
+            "rollout_len": self.cfg.rollout_len,
+            "ppo_epochs": self.cfg.ppo_epochs,
+            "minibatch_size": self.minibatch_size,
+            "compiled": self.compiled,
+            "fused_adamw": self.fused_adamw,
+            "elapsed_s": elapsed_s,
+            "env_steps": d_env_steps,
+            "policy_decisions": d_pol_dec,
+            "completed_episodes": d_eps,
+            "unique_env_samples": unique_samples,
+            "opt_samples": opt_samples,
+            "grad_updates": grad_updates,
+            "ppo_smp/s": uniq_s,
+            "unique_env_samples/s": uniq_s,
+            "opt_samples/s": opt_s,
+            "grad_updates/s": grad_s,
+            "env_dec/s": d_env_steps / elapsed_s,
+            "policy_dec/s": d_pol_dec / elapsed_s,
+            "completed_eps/min": (d_eps / elapsed_s) * 60.0,
+            "overflow_filtered": ovf_steps,
+            "overflow_episodes": d_ovf_eps,
+            "mean_reward": mean_reward,
+            "loss": ppo_stats["loss"],
+            "policy_loss": ppo_stats["policy_loss"],
+            "value_loss": ppo_stats["value_loss"],
+            "entropy": ppo_stats["entropy"],
+            "approx_kl": ppo_stats["approx_kl"],
+            "clip_frac": ppo_stats["clip_frac"],
+            "distill_loss": ppo_stats["distill_loss"],
+            "grad_l2": ppo_stats["grad_l2"],
+            "sim_pct": 100.0 * sim_s / tot_acc,
+            "rollout_pct": 100.0 * rollout_s / tot_acc,
+            "ppo_pct": 100.0 * ppo_s / tot_acc,
+            "sim_s": sim_s,
+            "rollout_s": rollout_s,
+            "ppo_s": ppo_s,
+            "usd_per_1m_ppo_1g": _usd_per_1m(uniq_s, COST_A2_HIGHGPU_1G_USD_HR),
+            "usd_per_1m_ppo_2g": _usd_per_1m(uniq_s, COST_A2_HIGHGPU_2G_USD_HR),
+            "curriculum": self.curriculum.snapshot(),
+            "cvfc_exported_path": exported_path,
+        }
+
+        if self.telemetry_path is not None and self.rank == 0:
+            with open(self.telemetry_path, "a", encoding="utf-8") as fp:
+                fp.write(json.dumps(record) + "\n")
+        return record
+
+    def train(self, num_updates: Optional[int] = None) -> List[Dict[str, Any]]:
+        n = int(num_updates) if num_updates is not None else int(self.cfg.num_updates)
+        history: List[Dict[str, Any]] = []
+        for _ in range(n):
+            history.append(self.run_update())
+        return history
+
+
+# ============================================================================
+# Multi-GPU DDP Worker & Launcher (`nccl` on CUDA, `gloo` on CPU)
+# ============================================================================
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def run_ddp_worker(
+    rank: int,
+    world_size: int,
+    cfg_dict: Dict[str, Any],
+    master_port: int,
+    use_cuda: bool,
+    result_queue: Optional[Any] = None,
+) -> None:
+    """Single DDP worker process: owns its own `B` envs + DDP-synced `PureCivFormer`."""
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(master_port)
+    backend = "nccl" if use_cuda else "gloo"
+    if use_cuda:
+        torch.cuda.set_device(rank)
+        device = torch.device(f"cuda:{rank}")
+    else:
+        device = torch.device("cpu")
+
+    dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
+    try:
+        cfg = GPURLConfig(**cfg_dict)
+        cfg.rank = rank
+        cfg.world_size = world_size
+        if use_cuda:
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats(device)
+
+        trainer = GPUOnDevicePPOTrainer(cfg, device=device)
+
+        # Optional 1-update warmup for torch.compile graph capture before timed loop
+        if cfg.use_compile and cfg.num_updates >= 2:
+            trainer.collect_rollout()
+            trainer.ppo_update_from_buffer()
+            trainer.env.reset_counters()
+            _sync_device(device)
+            dist.barrier()
+
+        t_wall0 = time.perf_counter()
+        history = trainer.train(cfg.num_updates)
+        _sync_device(device)
+        dist.barrier()
+        wall_s = max(1e-6, time.perf_counter() - t_wall0)
+
+        local_vram_mb = (
+            float(torch.cuda.max_memory_allocated(device)) / (1024.0 * 1024.0)
+            if use_cuda
+            else float(trainer.env.memory_bytes() + trainer.buffer.nbytes()) / (1024.0 * 1024.0)
+        )
+        vram_t = torch.tensor([local_vram_mb], dtype=torch.float64, device=device)
+        dist.all_reduce(vram_t, op=dist.ReduceOp.SUM)
+        total_vram_mb = float(vram_t.item())
+
+        if rank == 0 and result_queue is not None:
+            result_queue.put(
+                {
+                    "world_size": world_size,
+                    "wall_s": wall_s,
+                    "total_vram_mb": total_vram_mb,
+                    "compiled": trainer.compiled,
+                    "fused_adamw": trainer.fused_adamw,
+                    "history": history,
+                }
+            )
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def launch_ddp_training(
+    cfg: GPURLConfig,
+    *,
+    world_size: Optional[int] = None,
+    use_cuda: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Spawn `world_size` DDP processes (`nccl` on CUDA, `gloo` on CPU) and return rank-0 summary."""
+    cuda_flag = torch.cuda.is_available() if use_cuda is None else bool(use_cuda)
+    ws = int(world_size) if world_size is not None else (max(1, torch.cuda.device_count()) if cuda_flag else 2)
+    port = _find_free_port()
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    mp.spawn(
+        run_ddp_worker,
+        args=(ws, asdict(cfg), port, cuda_flag, q),
+        nprocs=ws,
+        join=True,
+    )
+    return q.get(timeout=30.0)
+
+
+# ============================================================================
+# CLI Entrypoint
+# ============================================================================
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="CivRL On-Device GPU PPO/CISPO Trainer (Single-GPU & DDP)")
+    ap.add_argument("--scenario", type=str, default="L2_SIEGE")
+    ap.add_argument("--model", type=str, default="deep128", choices=("deep128", "lite64"))
+    ap.add_argument("--device", type=str, default="auto")
+    ap.add_argument("--batch-size", type=int, default=256)
+    ap.add_argument("--rollout-len", type=int, default=16)
+    ap.add_argument("--updates", type=int, default=10)
+    ap.add_argument("--ppo-epochs", type=int, default=2)
+    ap.add_argument("--minibatch-size", type=int, default=None)
+    ap.add_argument("--loss", type=str, default="ppo", choices=("ppo", "cispo"))
+    ap.add_argument("--value-head", type=str, default="hl_gauss", choices=("hl_gauss", "scalar"))
+    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--no-bf16", action="store_true")
+    ap.add_argument("--no-compile", action="store_true")
+    ap.add_argument("--ddp", action="store_true")
+    ap.add_argument("--world-size", type=int, default=None)
+    ap.add_argument("--teacher-cvfc", type=str, default=None)
+    ap.add_argument("--distill-coef", type=float, default=0.0)
+    ap.add_argument("--distill-temp", type=float, default=1.0)
+    ap.add_argument("--init-cvfc", type=str, default=None)
+    ap.add_argument("--output-dir", type=str, default=None)
+    ap.add_argument("--export-every", type=int, default=10)
+    ap.add_argument("--seed", type=int, default=42)
+    args = ap.parse_args()
+
+    cfg = GPURLConfig(
+        scenario=args.scenario,
+        model_arch=args.model,
+        batch_size=args.batch_size,
+        rollout_len=args.rollout_len,
+        num_updates=args.updates,
+        ppo_epochs=args.ppo_epochs,
+        minibatch_size=args.minibatch_size,
+        policy_loss_type=args.loss,
+        value_head_mode=args.value_head,
+        lr=args.lr,
+        use_bf16=not args.no_bf16,
+        use_compile=not args.no_compile,
+        teacher_cvfc_path=args.teacher_cvfc,
+        distill_coef=args.distill_coef,
+        distill_temp=args.distill_temp,
+        init_cvfc_path=args.init_cvfc,
+        output_dir=args.output_dir,
+        export_every=args.export_every,
+        seed=args.seed,
+    )
+
+    if args.ddp:
+        use_cuda = (args.device != "cpu") and torch.cuda.is_available()
+        res = launch_ddp_training(cfg, world_size=args.world_size, use_cuda=use_cuda)
+        last = res["history"][-1] if res["history"] else {}
+        print(
+            f"[DDP x{res['world_size']}] {cfg.scenario} | uniq={last.get('unique_env_samples/s', 0):,.0f}/s | "
+            f"opt={last.get('opt_samples/s', 0):,.0f}/s | grad={last.get('grad_updates/s', 0):.1f}/s | "
+            f"VRAM={res['total_vram_mb']:.1f} MB"
+        )
+        return 0
+
+    trainer = GPUOnDevicePPOTrainer(cfg, device=args.device)
+    history = trainer.train(cfg.num_updates)
+    for rec in history:
+        print(
+            f"[upd {rec['update']:>3}] {rec['scenario']} | uniq={rec['unique_env_samples/s']:>8,.0f}/s | "
+            f"opt={rec['opt_samples/s']:>8,.0f}/s | grad={rec['grad_updates/s']:>5.1f}/s | "
+            f"r={rec['mean_reward']:+.3f} | kl={rec['approx_kl']:.4f} | ent={rec['entropy']:.3f} | "
+            f"sim/rol/ppo={rec['sim_pct']:.1f}/{rec['rollout_pct']:.1f}/{rec['ppo_pct']:.1f}%"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

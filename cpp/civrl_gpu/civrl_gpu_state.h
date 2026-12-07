@@ -26,6 +26,8 @@
 #include <cmath>
 #include <cstring>
 
+#include "bnw_extracted_tables.h"
+
 #ifndef __CUDACC__
 #include <vector>
 #endif
@@ -95,28 +97,35 @@ static constexpr int64_t REL_OWN_WAR_ENEMY = 1;
 static constexpr int64_t REL_OWN_PEACE_CIV = 2;
 static constexpr int64_t REL_NEUTRAL_SITE = 3;
 
-// CivFC Subsystem & Verb IDs (matching CivFullControlCore.h & bnw_rules.py)
+// CivFC Subsystem & Verb IDs (matching CivFullControlCore.h, pure_civformer.py & .cvfc v1)
+static constexpr int64_t SUB_TECH_CHOICE = 0;        // Canonical SUB_RESEARCH = 0
 static constexpr int64_t SUB_CITY_PRODUCTION = 1;
 static constexpr int64_t SUB_CITY_COMBAT = 4;
 static constexpr int64_t SUB_SETTLER_WORKER = 9;
 static constexpr int64_t SUB_UNIT_ORDER = 11;
+static constexpr int64_t SUB_DIPLOMACY_PROACTIVE = 12;
 
+static constexpr int64_t VERB_RESEARCH_TECH = 0;
 static constexpr int64_t VERB_PROD_UNIT = 4;
 static constexpr int64_t VERB_PROD_BUILDING = 5;
+static constexpr int64_t VERB_PROD_PROJECT = 6;
 static constexpr int64_t VERB_CITY_HOLD = 16;
 static constexpr int64_t VERB_CITY_BOMBARD = 17;
 static constexpr int64_t VERB_CITY_LETHAL = 18;
 static constexpr int64_t VERB_SETTLER_FOUND = 36;
+static constexpr int64_t VERB_WORKER_IMPROVE = 36;
 static constexpr int64_t VERB_SETTLER_MOVE = 37;
 static constexpr int64_t VERB_SETTLER_WAIT = 39;
 static constexpr int64_t VERB_RANGE_ATTACK = 44;
 static constexpr int64_t VERB_MELEE_ATTACK = 46;
+static constexpr int64_t VERB_DIPLO_PEACE = 49;
+static constexpr int64_t VERB_DIPLO_WAR = 50;
 static constexpr int64_t VERB_MOVE = 60;
 static constexpr int64_t VERB_HEAL = 61;
 static constexpr int64_t VERB_FORTIFY = 62;
 static constexpr int64_t VERB_SKIP = 63;
 
-// Canonical Action Kinds (matching bnw_rules.py cand_kind)
+// Canonical Action Kinds (matching bnw_rules.py cand_kind + Stage 2-3 strategic extensions)
 enum ActionKind : int32_t {
     ACT_SKIP = 0,
     ACT_MOVE = 1,
@@ -128,6 +137,11 @@ enum ActionKind : int32_t {
     ACT_HEAL = 7,
     ACT_FOUND_CITY = 8,
     ACT_CITY_BOMBARD = 9,
+    ACT_IMPROVE_TILE = 10,
+    ACT_DECLARE_WAR = 11,
+    ACT_MAKE_PEACE = 12,
+    ACT_SET_PRODUCTION = 13,
+    ACT_SET_TECH = 14,
 };
 
 // Terrain / Feature / Elevation / Domain / Improvement Enums
@@ -166,8 +180,21 @@ enum ImprovementType : int8_t {
     IMP_FARM = 1,
     IMP_MINE = 2,
     IMP_TRADING_POST = 3,
-    IMP_FORT = 4,
-    IMP_ROAD = 5,
+    IMP_ROAD = 4,
+    IMP_FORT = 5,
+};
+
+enum VictoryType : int8_t {
+    VICTORY_NONE = 0,
+    VICTORY_DOMINATION = 1,
+    VICTORY_SCIENCE = 2,
+    VICTORY_TIME = 3,
+};
+
+enum PlayerRole : int8_t {
+    ROLE_MAJOR = 0,
+    ROLE_CITY_STATE = 1,
+    ROLE_BARBARIAN = 2,
 };
 
 enum CombatMode : int32_t {
@@ -187,11 +214,78 @@ enum ScenarioId : int32_t {
     SCENARIO_STANDARD_LATE_6CIV = 3,
 };
 
-// Building bitmask flags
-static constexpr uint16_t BLDG_BIT_MONUMENT = 1u << 0;
-static constexpr uint16_t BLDG_BIT_GRANARY = 1u << 1;
-static constexpr uint16_t BLDG_BIT_LIBRARY = 1u << 2;
-static constexpr uint16_t BLDG_BIT_WALLS = 1u << 3;
+// Building bitmask flags (16-bit bitmask in c_buildings)
+static constexpr uint16_t BLDG_BIT_MONUMENT     = 1u << 0;
+static constexpr uint16_t BLDG_BIT_GRANARY      = 1u << 1;
+static constexpr uint16_t BLDG_BIT_LIBRARY      = 1u << 2;
+static constexpr uint16_t BLDG_BIT_WALLS        = 1u << 3;
+static constexpr uint16_t BLDG_BIT_BARRACKS     = 1u << 4;
+static constexpr uint16_t BLDG_BIT_MARKET       = 1u << 5;
+static constexpr uint16_t BLDG_BIT_WORKSHOP     = 1u << 6;
+static constexpr uint16_t BLDG_BIT_UNIVERSITY   = 1u << 7;
+static constexpr uint16_t BLDG_BIT_FACTORY      = 1u << 8;
+static constexpr uint16_t BLDG_BIT_RESEARCH_LAB = 1u << 9;
+static constexpr uint16_t BLDG_BIT_COLOSSEUM    = 1u << 10;
+
+static constexpr int32_t BNW_NUM_TECHS = static_cast<int32_t>(bnw_tables::NUM_TECHS);
+static constexpr int32_t NUM_BUILD_ITEMS = 23;
+static constexpr int32_t PEACE_TREATY_TURNS = 10;
+static constexpr int32_t BARRACKS_NEW_UNIT_XP = 15;
+static constexpr int32_t COLOSSEUM_HAPPINESS = 2;
+
+static_assert(bnw_tables::NUM_TECHS == 81, "Expected 81 Retail BNW technologies");
+static_assert(bnw_tables::NUM_TECH_PREREQ_EDGES == 135, "Expected 135 Retail BNW tech prereq DAG edges");
+static_assert(bnw_tables::TECH_DAG_IS_ACYCLIC, "Retail BNW tech DAG must be acyclic");
+
+// Compile-time O(1) GPU+CPU Tech DAG table built directly from Retail BNW bnw_extracted_tables.h
+struct BnwTechDagTable {
+    int32_t cost[81];
+    int8_t era_id[81];
+    int8_t grid_x[81];
+    int8_t grid_y[81];
+    uint64_t prereq_lo[81];
+    uint64_t prereq_hi[81];
+};
+
+constexpr BnwTechDagTable build_bnw_tech_dag() {
+    BnwTechDagTable dag{};
+    for (size_t i = 0; i < bnw_tables::NUM_TECHS; ++i) {
+        const auto& rec = bnw_tables::TECH_TABLE[i];
+        int32_t tid = rec.id;
+        if (tid >= 0 && tid < 81) {
+            dag.cost[tid] = rec.cost;
+            dag.era_id[tid] = rec.era_id;
+            dag.grid_x[tid] = rec.grid_x;
+            dag.grid_y[tid] = rec.grid_y;
+            dag.prereq_lo[tid] = 0ULL;
+            dag.prereq_hi[tid] = 0ULL;
+        }
+    }
+    for (size_t e = 0; e < bnw_tables::NUM_TECH_PREREQ_EDGES; ++e) {
+        const auto& edge = bnw_tables::TECH_PREREQ_EDGES[e];
+        if (edge.tech_id >= 0 && edge.tech_id < 81 && edge.prereq_id >= 0 && edge.prereq_id < 81) {
+            if (edge.prereq_id < 64) {
+                dag.prereq_lo[edge.tech_id] |= (1ULL << edge.prereq_id);
+            } else {
+                dag.prereq_hi[edge.tech_id] |= (1ULL << (edge.prereq_id - 64));
+            }
+        }
+    }
+    return dag;
+}
+
+#ifdef __CUDACC__
+static __device__ __constant__ BnwTechDagTable kBnwTechDagDev = build_bnw_tech_dag();
+#endif
+inline constexpr BnwTechDagTable kBnwTechDagHost = build_bnw_tech_dag();
+
+CIVRL_HD const BnwTechDagTable& bnw_tech_dag() {
+#ifdef __CUDA_ARCH__
+    return kBnwTechDagDev;
+#else
+    return kBnwTechDagHost;
+#endif
+}
 
 // Vanilla BNW GlobalDefines constants
 struct BNWDefines {
@@ -268,25 +362,103 @@ CIVRL_HD UnitTypeStats bnw_unit_stats(int8_t unit_type) {
 }
 
 struct BuildItemStats {
-    int8_t is_building;
-    int8_t payload_id; // unit_type if !is_building, else building bit index (0..3)
+    int8_t is_building;  // 0 = unit, 1 = building, 2 = project (Apollo / SS Part)
+    int8_t payload_id;   // unit_type if 0, building bit index (0..10) if 1, project id (0=Apollo, 1=SS Part) if 2
     int16_t prod_cost;
 };
 
 CIVRL_HD BuildItemStats bnw_build_item(int8_t build_id) {
     switch (build_id) {
-        case 0: return {0, 0,  40}; // UNIT_WARRIOR
-        case 1: return {0, 1,  40}; // UNIT_ARCHER
-        case 2: return {0, 2,  56}; // UNIT_SPEARMAN
-        case 3: return {0, 3,  75}; // UNIT_SWORDSMAN
-        case 4: return {0, 4,  75}; // UNIT_COMPOSITE_BOWMAN
-        case 5: return {0, 8, 106}; // UNIT_SETTLER
-        case 6: return {1, 0,  40}; // BUILDING_MONUMENT
-        case 7: return {1, 1,  60}; // BUILDING_GRANARY
-        case 8: return {1, 2,  75}; // BUILDING_LIBRARY
-        case 9: return {1, 3,  75}; // BUILDING_WALLS
-        default: return {0, 0, 40};
+        case 0:  return {0,  0,   40}; // UNIT_WARRIOR
+        case 1:  return {0,  1,   40}; // UNIT_ARCHER
+        case 2:  return {0,  2,   56}; // UNIT_SPEARMAN
+        case 3:  return {0,  3,   75}; // UNIT_SWORDSMAN
+        case 4:  return {0,  4,   75}; // UNIT_COMPOSITE_BOWMAN
+        case 5:  return {0,  8,  106}; // UNIT_SETTLER
+        case 6:  return {1,  0,   40}; // BUILDING_MONUMENT
+        case 7:  return {1,  1,   60}; // BUILDING_GRANARY
+        case 8:  return {1,  2,   75}; // BUILDING_LIBRARY
+        case 9:  return {1,  3,   75}; // BUILDING_WALLS
+        case 10: return {0,  9,   70}; // UNIT_WORKER
+        case 11: return {0,  5,  120}; // UNIT_KNIGHT
+        case 12: return {0,  6,  120}; // UNIT_CROSSBOWMAN
+        case 13: return {0,  7,  150}; // UNIT_MUSKETMAN
+        case 14: return {1,  4,   75}; // BUILDING_BARRACKS
+        case 15: return {1,  5,  100}; // BUILDING_MARKET
+        case 16: return {1,  6,  120}; // BUILDING_WORKSHOP
+        case 17: return {1,  7,  160}; // BUILDING_UNIVERSITY
+        case 18: return {1,  8,  360}; // BUILDING_FACTORY
+        case 19: return {1,  9,  500}; // BUILDING_LABORATORY (Research Lab)
+        case 20: return {1, 10,  100}; // BUILDING_COLOSSEUM
+        case 21: return {2,  0,  750}; // PROJECT_APOLLO_PROGRAM
+        case 22: return {2,  1, 1500}; // PROJECT_SS_PART (Spaceship Part 1..6)
+        default: return {0,  0,   40};
     }
+}
+
+// Retail BNW prerequisite tech ID (into bnw_tables::TECH_TABLE 0..80, or -1 if unlocked at start)
+CIVRL_HD int16_t bnw_build_item_req_tech(int8_t build_id) {
+    switch (build_id) {
+        case 0:  return -1; // UNIT_WARRIOR
+        case 1:  return  3; // UNIT_ARCHER           <- TECH_ARCHERY
+        case 2:  return 11; // UNIT_SPEARMAN         <- TECH_BRONZE_WORKING
+        case 3:  return 20; // UNIT_SWORDSMAN        <- TECH_IRON_WORKING
+        case 4:  return 15; // UNIT_COMPOSITE_BOWMAN <- TECH_CONSTRUCTION
+        case 5:  return -1; // UNIT_SETTLER
+        case 6:  return -1; // BUILDING_MONUMENT
+        case 7:  return  1; // BUILDING_GRANARY      <- TECH_POTTERY
+        case 8:  return  7; // BUILDING_LIBRARY      <- TECH_WRITING
+        case 9:  return 10; // BUILDING_WALLS        <- TECH_MASONRY
+        case 10: return -1; // UNIT_WORKER
+        case 11: return 27; // UNIT_KNIGHT           <- TECH_CHIVALRY
+        case 12: return 28; // UNIT_CROSSBOWMAN      <- TECH_MACHINERY
+        case 13: return 35; // UNIT_MUSKETMAN        <- TECH_GUNPOWDER
+        case 14: return 11; // BUILDING_BARRACKS     <- TECH_BRONZE_WORKING
+        case 15: return 18; // BUILDING_MARKET       <- TECH_CURRENCY
+        case 16: return 24; // BUILDING_WORKSHOP     <- TECH_METAL_CASTING
+        case 17: return 26; // BUILDING_UNIVERSITY   <- TECH_EDUCATION
+        case 18: return 43; // BUILDING_FACTORY      <- TECH_INDUSTRIALIZATION
+        case 19: return 56; // BUILDING_RESEARCH_LAB <- TECH_PLASTIC
+        case 20: return 15; // BUILDING_COLOSSEUM    <- TECH_CONSTRUCTION
+        case 21: return 66; // PROJECT_APOLLO_PROGRAM <- TECH_ROCKETRY
+        case 22: return 66; // PROJECT_SS_PART        <- TECH_ROCKETRY (+ Satellites/ParticlePhysics/Nanotech)
+        default: return -1;
+    }
+}
+
+// Exact Retail BNW per-city building gold maintenance (matching bnw_extracted_tables.h)
+CIVRL_HD int32_t bnw_city_building_maintenance(uint16_t bldgs) {
+    int32_t m = 0;
+    if (bldgs & BLDG_BIT_MONUMENT)     m += 1;
+    if (bldgs & BLDG_BIT_GRANARY)      m += 1;
+    if (bldgs & BLDG_BIT_LIBRARY)      m += 1;
+    // Walls = 0, Market = 0
+    if (bldgs & BLDG_BIT_BARRACKS)     m += 1;
+    if (bldgs & BLDG_BIT_WORKSHOP)     m += 2;
+    if (bldgs & BLDG_BIT_UNIVERSITY)   m += 2;
+    if (bldgs & BLDG_BIT_FACTORY)      m += 3;
+    if (bldgs & BLDG_BIT_RESEARCH_LAB) m += 3;
+    if (bldgs & BLDG_BIT_COLOSSEUM)    m += 1;
+    return m;
+}
+
+// Retail BNW unit gold maintenance scaling smoothly by unit count & game turn
+CIVRL_HD int32_t bnw_unit_maintenance(int32_t unit_count, int32_t turn) {
+    if (unit_count <= 0) return 0;
+    int32_t t = turn < 0 ? 0 : (turn > 400 ? 400 : turn);
+    return (unit_count * (50 + t)) / 100 + (unit_count * unit_count) / 40;
+}
+
+CIVRL_HD int32_t bnw_popcount64(uint64_t x) {
+#if defined(__CUDA_ARCH__)
+    return __popcll(static_cast<unsigned long long>(x));
+#elif defined(__GNUC__) || defined(__clang__)
+    return __builtin_popcountll(x);
+#else
+    int32_t c = 0;
+    while (x != 0ULL) { x &= (x - 1ULL); c++; }
+    return c;
+#endif
 }
 
 // ============================================================================
@@ -418,9 +590,33 @@ struct CivRLBatchView {
     uint8_t* unit_overflow_flag;
     uint8_t* city_overflow_flag;
     // Incremental dirty-state invalidation masks & world token epoch (ALL optional; nullptr = always recompute)
-    uint8_t* dirty_fow_mask;  // [B] 1 => recompute FoW + threats for env b
-    uint8_t* dirty_obs_mask;  // [B] 1 => rebuild World64 tokens for env b
-    int32_t* world_epoch;     // [B] incremented ONLY when World64 tokens actually rebuild
+    uint8_t* dirty_fow_mask = nullptr;  // [B] 1 => recompute FoW + threats for env b
+    uint8_t* dirty_obs_mask = nullptr;  // [B] 1 => rebuild World64 tokens for env b
+    int32_t* world_epoch = nullptr;     // [B] incremented ONLY when World64 tokens actually rebuild
+
+    // Stage 2-3 Strategic BNW Mode & Optional Strategic State Tensors (ALL optional; nullptr = gracefully ignored!)
+    int32_t strategic_mode = 0;         // 0 = tactical lockstep compat mode, 1 = full strategic BNW mode
+    // 81-Tech Research DAG: [B, num_players]
+    uint64_t* p_tech_lo = nullptr;      // bits 0..63
+    uint64_t* p_tech_hi = nullptr;      // bits 64..80 (bit t-64)
+    int16_t* p_cur_tech = nullptr;      // -1 = none selected, 0..80 = active tech
+    int32_t* p_tech_prog = nullptr;     // accumulated science toward p_cur_tech
+    int8_t* p_era = nullptr;            // 0..7 (Ancient..Information)
+    // Economy, Bankruptcy, Happiness & Space Race: [B, num_players]
+    int16_t* p_bankrupt_turns = nullptr;
+    int16_t* p_unhappy_turns = nullptr;
+    uint8_t* p_apollo_done = nullptr;
+    int8_t* p_ss_parts = nullptr;
+    int16_t* p_luxury_happiness = nullptr;
+    // Multi-Civ Diplomacy, Roles & Original Capitals
+    int8_t* p_role = nullptr;           // [B, num_players]: 0=MAJOR, 1=CITY_STATE, 2=BARBARIAN
+    int16_t* p_peace_turns = nullptr;   // [B, num_players, num_players]: 10-turn peace lock
+    int8_t* c_orig_owner = nullptr;     // [B, max_cities]: original founding major civ for original capitals (-1 otherwise)
+    // Victory Type & Multi-Subsystem Scheduling
+    int8_t* victory_type = nullptr;     // [B]: 0=NONE, 1=DOMINATION, 2=SCIENCE, 3=TIME
+    int8_t* active_sub_id = nullptr;    // [B]: SUB_TECH_CHOICE=0, SUB_CITY_PRODUCTION=1, SUB_UNIT_ORDER=11
+    int32_t* active_city = nullptr;     // [B]: active city index for SUB_CITY_PRODUCTION
+    uint8_t* c_prod_chosen = nullptr;   // [B, max_cities]: 1 once production selected this turn
 
     CIVRL_HD void mark_dirty_fow(int32_t b) const {
         if (dirty_fow_mask != nullptr) dirty_fow_mask[b] = 1;
@@ -441,6 +637,9 @@ struct CivRLBatchView {
     CIVRL_HD int32_t unit_off(int32_t b, int32_t u) const { return b * max_units + u; }
     CIVRL_HD int32_t city_off(int32_t b, int32_t c) const { return b * max_cities + c; }
     CIVRL_HD int32_t player_off(int32_t b, int32_t p) const { return b * num_players + p; }
+    CIVRL_HD int32_t peace_off(int32_t b, int32_t p, int32_t q) const {
+        return (b * num_players + p) * num_players + q;
+    }
     CIVRL_HD int32_t fow_off(int32_t b, int32_t p, int32_t w) const {
         return (b * num_players + p) * fow_words + w;
     }
@@ -1140,12 +1339,235 @@ CIVRL_HD void bnw_update_fow_and_threats_env(const CivRLBatchView& v, int32_t b)
 }
 
 // ============================================================================
-// Elimination / Victory Check & City Capture Helper
+// Stage 2-3 Strategic BNW Helpers: 81-Tech DAG, Diplomacy, Unhappiness, Victory
+// ============================================================================
+
+CIVRL_HD int8_t bnw_player_role(const CivRLBatchView& v, int32_t b, int32_t p) {
+    if (v.p_role == nullptr || p < 0 || p >= v.num_players) return ROLE_MAJOR;
+    return v.p_role[v.player_off(b, p)];
+}
+
+CIVRL_HD bool bnw_has_tech(const CivRLBatchView& v, int32_t b, int32_t p, int32_t tech_id) {
+    if (tech_id < 0) return true;
+    if (tech_id >= BNW_NUM_TECHS || p < 0 || p >= v.num_players) return false;
+    if (v.p_tech_lo == nullptr) return (tech_id == 0);
+    int32_t po = v.player_off(b, p);
+    if (tech_id < 64) {
+        return (v.p_tech_lo[po] & (1ULL << tech_id)) != 0ULL;
+    }
+    if (v.p_tech_hi == nullptr) return false;
+    return (v.p_tech_hi[po] & (1ULL << (tech_id - 64))) != 0ULL;
+}
+
+CIVRL_HD int32_t bnw_count_owned_techs(const CivRLBatchView& v, int32_t b, int32_t p) {
+    if (v.p_tech_lo == nullptr || p < 0 || p >= v.num_players) return 0;
+    int32_t po = v.player_off(b, p);
+    int32_t cnt = bnw_popcount64(v.p_tech_lo[po]);
+    if (v.p_tech_hi != nullptr) {
+        // Mask to valid upper 17 techs (64..80)
+        uint64_t hi_mask = (1ULL << (BNW_NUM_TECHS - 64)) - 1ULL;
+        cnt += bnw_popcount64(v.p_tech_hi[po] & hi_mask);
+    }
+    return cnt;
+}
+
+CIVRL_HD void bnw_grant_tech(const CivRLBatchView& v, int32_t b, int32_t p, int32_t tech_id) {
+    if (tech_id < 0 || tech_id >= BNW_NUM_TECHS || p < 0 || p >= v.num_players) return;
+    if (v.p_tech_lo == nullptr) return;
+    int32_t po = v.player_off(b, p);
+    if (tech_id < 64) {
+        v.p_tech_lo[po] |= (1ULL << tech_id);
+    } else if (v.p_tech_hi != nullptr) {
+        v.p_tech_hi[po] |= (1ULL << (tech_id - 64));
+    }
+    v.p_techs[po] = static_cast<int16_t>(bnw_count_owned_techs(v, b, p));
+    if (v.p_era != nullptr) {
+        int8_t tera = bnw_tech_dag().era_id[tech_id];
+        if (tera > v.p_era[po]) v.p_era[po] = tera;
+    }
+}
+
+CIVRL_HD bool bnw_can_research_tech(const CivRLBatchView& v, int32_t b, int32_t p, int32_t tech_id) {
+    if (tech_id < 0 || tech_id >= BNW_NUM_TECHS || p < 0 || p >= v.num_players) return false;
+    if (v.p_tech_lo == nullptr) return false;
+    if (bnw_has_tech(v, b, p, tech_id)) return false;
+    int32_t po = v.player_off(b, p);
+    uint64_t lo = v.p_tech_lo[po];
+    uint64_t hi = (v.p_tech_hi != nullptr) ? v.p_tech_hi[po] : 0ULL;
+    const BnwTechDagTable& dag = bnw_tech_dag();
+    return ((lo & dag.prereq_lo[tech_id]) == dag.prereq_lo[tech_id]) &&
+           ((hi & dag.prereq_hi[tech_id]) == dag.prereq_hi[tech_id]);
+}
+
+CIVRL_HD int32_t bnw_lowest_valid_tech(const CivRLBatchView& v, int32_t b, int32_t p) {
+    for (int32_t t = 0; t < BNW_NUM_TECHS; ++t) {
+        if (bnw_can_research_tech(v, b, p, t)) return t;
+    }
+    return -1;
+}
+
+CIVRL_HD void bnw_step_research_env(
+    const CivRLBatchView& v, int32_t b, int32_t p, int32_t science_delta
+) {
+    if (p < 0 || p >= v.num_players) return;
+    if (v.p_tech_lo == nullptr || v.p_cur_tech == nullptr || v.p_tech_prog == nullptr) return;
+    int32_t po = v.player_off(b, p);
+    if (!v.p_alive[po]) return;
+
+    int32_t cur = static_cast<int32_t>(v.p_cur_tech[po]);
+    if (cur < 0 || cur >= BNW_NUM_TECHS || !bnw_can_research_tech(v, b, p, cur)) {
+        cur = bnw_lowest_valid_tech(v, b, p);
+        v.p_cur_tech[po] = static_cast<int16_t>(cur);
+    }
+
+    int32_t prog = i_max(0, v.p_tech_prog[po] + science_delta);
+    const BnwTechDagTable& dag = bnw_tech_dag();
+    while (cur >= 0 && cur < BNW_NUM_TECHS) {
+        int32_t cost = i_max(1, dag.cost[cur]);
+        if (prog < cost) break;
+        prog -= cost;
+        bnw_grant_tech(v, b, p, cur);
+        cur = bnw_lowest_valid_tech(v, b, p);
+        v.p_cur_tech[po] = static_cast<int16_t>(cur);
+    }
+    v.p_tech_prog[po] = prog;
+}
+
+CIVRL_HD int32_t bnw_empire_science_rate(const CivRLBatchView& v, int32_t b, int32_t p) {
+    int32_t sum_sci = 3; // Palace base +3 science
+    for (int32_t c = 0; c < v.max_cities; ++c) {
+        int32_t co = v.city_off(b, c);
+        if (!v.c_alive[co] || v.c_owner[co] != p) continue;
+        sum_sci += static_cast<int32_t>(v.c_sci[co]);
+    }
+    return sum_sci;
+}
+
+CIVRL_HD void bnw_step_research_env(const CivRLBatchView& v, int32_t b, int32_t p) {
+    bnw_step_research_env(v, b, p, bnw_empire_science_rate(v, b, p));
+}
+
+// Max Spaceship parts unlocked by Rocketry (3 Boosters), Satellites (Cockpit),
+// Particle Physics (Engine), and Nanotechnology (Stasis Chamber) once Apollo is done.
+CIVRL_HD int32_t bnw_max_unlocked_ss_parts(const CivRLBatchView& v, int32_t b, int32_t p) {
+    if (p < 0 || p >= v.num_players) return 0;
+    int32_t po = v.player_off(b, p);
+    if (v.p_apollo_done == nullptr || v.p_apollo_done[po] == 0) return 0;
+    int32_t cap = 0;
+    if (bnw_has_tech(v, b, p, 66)) cap += 3; // TECH_ROCKETRY -> 3x SS Booster
+    if (bnw_has_tech(v, b, p, 71)) cap += 1; // TECH_SATELLITES -> SS Cockpit
+    if (bnw_has_tech(v, b, p, 76)) cap += 1; // TECH_PARTICLE_PHYSICS -> SS Engine
+    if (bnw_has_tech(v, b, p, 78)) cap += 1; // TECH_NANOTECHNOLOGY -> SS Stasis Chamber
+    return cap;
+}
+
+CIVRL_HD bool bnw_can_produce_item(const CivRLBatchView& v, int32_t b, int32_t c, int8_t build_id) {
+    if (build_id < 0 || build_id >= NUM_BUILD_ITEMS) return false;
+    if (c < 0 || c >= v.max_cities) return false;
+    int32_t co = v.city_off(b, c);
+    if (!v.c_alive[co]) return false;
+    int32_t p = static_cast<int32_t>(v.c_owner[co]);
+    if (p < 0 || p >= v.num_players) return false;
+    int32_t po = v.player_off(b, p);
+
+    BuildItemStats item = bnw_build_item(build_id);
+    int16_t req_tech = bnw_build_item_req_tech(build_id);
+    if (v.p_tech_lo != nullptr && req_tech >= 0 && !bnw_has_tech(v, b, p, req_tech)) {
+        return false;
+    }
+    if (item.is_building == 1) {
+        uint16_t bit = static_cast<uint16_t>(1u << item.payload_id);
+        if ((v.c_buildings[co] & bit) != 0) return false;
+    } else if (item.is_building == 2) {
+        if (item.payload_id == 0) {
+            // Apollo Program
+            if (v.p_apollo_done == nullptr || v.p_apollo_done[po] != 0) return false;
+        } else {
+            // Spaceship Part (0..5 -> 1..6)
+            if (v.p_apollo_done == nullptr || v.p_apollo_done[po] == 0) return false;
+            if (v.p_ss_parts == nullptr) return false;
+            int32_t max_ss = bnw_max_unlocked_ss_parts(v, b, p);
+            if (static_cast<int32_t>(v.p_ss_parts[po]) >= max_ss) return false;
+        }
+    }
+    return true;
+}
+
+// Exact BNW unhappiness combat modifier: -2% per point of unhappiness, capped at -40%
+CIVRL_HD int32_t bnw_unhappiness_combat_mod(const CivRLBatchView& v, int32_t b, int32_t p) {
+    if (v.strategic_mode == 0 || p < 0 || p >= v.num_players) return 0;
+    int32_t hap = static_cast<int32_t>(v.p_happiness[v.player_off(b, p)]);
+    if (hap >= 0) return 0;
+    return i_max(-40, hap * 2);
+}
+
+CIVRL_HD int16_t bnw_peace_treaty_turns(const CivRLBatchView& v, int32_t b, int32_t p, int32_t q) {
+    if (v.p_peace_turns == nullptr || p < 0 || q < 0 || p >= v.num_players || q >= v.num_players) return 0;
+    return v.p_peace_turns[v.peace_off(b, p, q)];
+}
+
+CIVRL_HD bool bnw_step_diplomacy_env(
+    const CivRLBatchView& v, int32_t b, int32_t actor_p, int32_t action_kind, int32_t target_p
+) {
+    if (v.done[b]) return false;
+    if (actor_p < 0 || actor_p >= v.num_players || target_p < 0 || target_p >= v.num_players) return false;
+    if (actor_p == target_p) return false;
+    int32_t apo = v.player_off(b, actor_p);
+    int32_t tpo = v.player_off(b, target_p);
+    if (!v.p_alive[apo] || !v.p_alive[tpo]) return false;
+
+    if (action_kind == ACT_DECLARE_WAR) {
+        if (v.is_at_war(b, actor_p, target_p)) return false;
+        // Exact BNW 10-turn peace treaty lock
+        if (bnw_peace_treaty_turns(v, b, actor_p, target_p) > 0) return false;
+        v.p_war_mask[apo] |= static_cast<uint8_t>(1u << target_p);
+        v.p_war_mask[tpo] |= static_cast<uint8_t>(1u << actor_p);
+        v.mark_dirty_all(b);
+        return true;
+    }
+    if (action_kind == ACT_MAKE_PEACE) {
+        if (!v.is_at_war(b, actor_p, target_p)) return false;
+        // Cannot make peace with Barbarians
+        if (bnw_player_role(v, b, actor_p) == ROLE_BARBARIAN ||
+            bnw_player_role(v, b, target_p) == ROLE_BARBARIAN) {
+            return false;
+        }
+        v.p_war_mask[apo] &= static_cast<uint8_t>(~(1u << target_p));
+        v.p_war_mask[tpo] &= static_cast<uint8_t>(~(1u << actor_p));
+        if (v.p_peace_turns != nullptr) {
+            v.p_peace_turns[v.peace_off(b, actor_p, target_p)] = static_cast<int16_t>(PEACE_TREATY_TURNS);
+            v.p_peace_turns[v.peace_off(b, target_p, actor_p)] = static_cast<int16_t>(PEACE_TREATY_TURNS);
+        }
+        v.mark_dirty_all(b);
+        return true;
+    }
+    return false;
+}
+
+// ============================================================================
+// Elimination / Domination / Science / Time Victory Check
 // ============================================================================
 
 CIVRL_HD void bnw_check_victory_env(const CivRLBatchView& v, int32_t b) {
-    int32_t alive_players = 0;
-    int32_t last_alive = -1;
+    if (v.done[b]) return;
+
+    // 1. Science Victory (Apollo Program + 6 Spaceship Parts)
+    if (v.p_apollo_done != nullptr && v.p_ss_parts != nullptr) {
+        for (int32_t p = 0; p < v.num_players; ++p) {
+            int32_t po = v.player_off(b, p);
+            if (!v.p_alive[po] || bnw_player_role(v, b, p) != ROLE_MAJOR) continue;
+            if (v.p_apollo_done[po] != 0 && v.p_ss_parts[po] >= 6) {
+                v.done[b] = 1;
+                v.winner[b] = static_cast<int8_t>(p);
+                if (v.victory_type != nullptr) v.victory_type[b] = VICTORY_SCIENCE;
+                return;
+            }
+        }
+    }
+
+    // 2. Refresh player alive status (units + cities) & count alive major civs
+    int32_t alive_majors = 0;
+    int32_t last_alive_major = -1;
     for (int32_t p = 0; p < v.num_players; ++p) {
         int32_t po = v.player_off(b, p);
         if (!v.p_alive[po]) continue;
@@ -1161,15 +1583,59 @@ CIVRL_HD void bnw_check_victory_env(const CivRLBatchView& v, int32_t b) {
         }
         if (units == 0 && cities == 0) {
             v.p_alive[po] = 0;
-        } else {
-            alive_players++;
-            last_alive = p;
+        } else if (bnw_player_role(v, b, p) == ROLE_MAJOR) {
+            alive_majors++;
+            last_alive_major = p;
         }
     }
-    if (alive_players <= 1) {
-        v.done[b] = 1;
-        v.winner[b] = static_cast<int8_t>(last_alive);
+
+    // 3. Exact BNW Domination Victory via Original Capitals (active major civs only!)
+    if (v.strategic_mode != 0 && v.c_orig_owner != nullptr) {
+        int32_t total_orig_caps = 0;
+        int32_t sole_holder = -2;
+        for (int32_t c = 0; c < v.max_cities; ++c) {
+            int32_t co = v.city_off(b, c);
+            if (!v.c_alive[co]) continue;
+            int8_t orig = v.c_orig_owner[co];
+            if (orig < 0 || orig >= v.num_players) continue;
+            if (bnw_player_role(v, b, orig) != ROLE_MAJOR) continue;
+            total_orig_caps++;
+            int32_t cur_own = static_cast<int32_t>(v.c_owner[co]);
+            if (sole_holder == -2) sole_holder = cur_own;
+            else if (sole_holder != cur_own) sole_holder = -1;
+        }
+        if (total_orig_caps >= 2 && sole_holder >= 0 &&
+            bnw_player_role(v, b, sole_holder) == ROLE_MAJOR) {
+            v.done[b] = 1;
+            v.winner[b] = static_cast<int8_t>(sole_holder);
+            if (v.victory_type != nullptr) v.victory_type[b] = VICTORY_DOMINATION;
+            return;
+        }
     }
+
+    // 4. Last major civ standing
+    if (alive_majors <= 1) {
+        v.done[b] = 1;
+        v.winner[b] = static_cast<int8_t>(last_alive_major);
+        if (v.victory_type != nullptr) v.victory_type[b] = VICTORY_DOMINATION;
+    }
+}
+
+CIVRL_HD void bnw_check_time_victory_env(const CivRLBatchView& v, int32_t b, int32_t max_turns) {
+    if (v.done[b] || max_turns <= 0 || v.turn[b] < max_turns) return;
+    int32_t best_p = -1;
+    int32_t best_sc = -1000000000;
+    for (int32_t p = 0; p < v.num_players; ++p) {
+        int32_t po = v.player_off(b, p);
+        if (!v.p_alive[po] || bnw_player_role(v, b, p) != ROLE_MAJOR) continue;
+        if (v.p_score[po] > best_sc) {
+            best_sc = v.p_score[po];
+            best_p = p;
+        }
+    }
+    v.done[b] = 1;
+    v.winner[b] = static_cast<int8_t>(best_p);
+    if (v.victory_type != nullptr) v.victory_type[b] = VICTORY_TIME;
 }
 
 // ============================================================================
@@ -1187,6 +1653,49 @@ CIVRL_HD void bnw_step_unit_action_env(
     if (v.done[b]) return;
     bool wrap = (v.wrap_x != 0);
     v.reward[b] = 0.0f;
+
+    // Strategic non-unit actions: Tech Choice, City Production, Diplomacy
+    if (action_kind == ACT_SET_TECH) {
+        int32_t p = i_clamp(v.active_player[b], 0, v.num_players - 1);
+        int32_t po = v.player_off(b, p);
+        if (v.p_cur_tech != nullptr && v.p_tech_lo != nullptr) {
+            if (bnw_can_research_tech(v, b, p, target_tile)) {
+                v.p_cur_tech[po] = static_cast<int16_t>(target_tile);
+            } else if (v.p_cur_tech[po] < 0 || !bnw_can_research_tech(v, b, p, v.p_cur_tech[po])) {
+                v.p_cur_tech[po] = static_cast<int16_t>(bnw_lowest_valid_tech(v, b, p));
+            }
+            v.mark_dirty_obs(b);
+        }
+        return;
+    }
+    if (action_kind == ACT_SET_PRODUCTION) {
+        int32_t p = i_clamp(v.active_player[b], 0, v.num_players - 1);
+        int32_t c = (target_city >= 0 && target_city < v.max_cities)
+                  ? target_city
+                  : ((v.active_city != nullptr) ? v.active_city[b] : actor_idx);
+        if (c >= 0 && c < v.max_cities) {
+            int32_t co = v.city_off(b, c);
+            if (v.c_alive[co] && v.c_owner[co] == p) {
+                int8_t bid = static_cast<int8_t>(target_tile);
+                if (bnw_can_produce_item(v, b, c, bid)) {
+                    if (v.c_build_id[co] != bid) {
+                        v.c_build_id[co] = bid;
+                        v.c_build_prog[co] = 0;
+                    }
+                }
+                if (v.c_prod_chosen != nullptr) v.c_prod_chosen[co] = 1;
+                v.mark_dirty_obs(b);
+            }
+        }
+        return;
+    }
+    if (action_kind == ACT_DECLARE_WAR || action_kind == ACT_MAKE_PEACE) {
+        int32_t actor_p = (actor_idx >= 0 && actor_idx < v.num_players)
+                        ? actor_idx : i_clamp(v.active_player[b], 0, v.num_players - 1);
+        int32_t target_p = target_unit;
+        bnw_step_diplomacy_env(v, b, actor_p, action_kind, target_p);
+        return;
+    }
 
     // Special case: City Bombardment (actor_idx = city index)
     if (action_kind == ACT_CITY_BOMBARD) {
@@ -1214,7 +1723,7 @@ CIVRL_HD void bnw_step_unit_action_env(
             false,
             v.u_fortify_turns[tuo],
             0,
-            0,
+            bnw_unhappiness_combat_mod(v, b, v.u_owner[tuo]),
             v.ruleset_mode
         );
         int32_t roll = splitmix64_randint(v.rng_state[b], BNWDefines::RANGE_SAME_STR_EXTRA_DMG + 1);
@@ -1305,7 +1814,8 @@ CIVRL_HD void bnw_step_unit_action_env(
 
         int32_t atk_s100 = bnw_effective_strength100(
             v.u_combat_str[uo], v.u_hp[uo], v.u_max_hp[uo],
-            false, false, FEATURE_NONE, across_river, 0, atk_flank, 0, v.ruleset_mode);
+            false, false, FEATURE_NONE, across_river, 0, atk_flank,
+            bnw_unhappiness_combat_mod(v, b, p), v.ruleset_mode);
         int32_t def_s100 = bnw_effective_strength100(
             v.u_combat_str[tuo], v.u_hp[tuo], v.u_max_hp[tuo],
             true,
@@ -1314,7 +1824,7 @@ CIVRL_HD void bnw_step_unit_action_env(
             false,
             v.u_fortify_turns[tuo],
             def_flank,
-            0,
+            bnw_unhappiness_combat_mod(v, b, eo),
             v.ruleset_mode);
 
         int32_t r_atk = splitmix64_randint(v.rng_state[b], BNWDefines::ATTACK_SAME_STR_EXTRA_DMG + 1);
@@ -1376,7 +1886,8 @@ CIVRL_HD void bnw_step_unit_action_env(
         bool across_river = (v.plot_river_mask[v.plot_off(b, ut)] & static_cast<uint8_t>(1u << dir)) != 0;
         int32_t atk_s100 = bnw_effective_strength100(
             v.u_combat_str[uo], v.u_hp[uo], v.u_max_hp[uo],
-            false, false, FEATURE_NONE, across_river, 0, 0, 0, v.ruleset_mode);
+            false, false, FEATURE_NONE, across_river, 0, 0,
+            bnw_unhappiness_combat_mod(v, b, p), v.ruleset_mode);
         int32_t def_s100 = i_max(100, v.c_strength[tco]);
 
         int32_t r_atk = splitmix64_randint(v.rng_state[b], BNWDefines::ATTACK_SAME_STR_EXTRA_DMG + 1);
@@ -1460,7 +1971,8 @@ CIVRL_HD void bnw_step_unit_action_env(
         int32_t toff = v.plot_off(b, tt);
         int32_t atk_rs100 = bnw_effective_strength100(
             v.u_ranged_str[uo], v.u_hp[uo], v.u_max_hp[uo],
-            false, false, FEATURE_NONE, false, 0, 0, 0, v.ruleset_mode);
+            false, false, FEATURE_NONE, false, 0, 0,
+            bnw_unhappiness_combat_mod(v, b, p), v.ruleset_mode);
         int32_t def_s100 = bnw_effective_strength100(
             v.u_combat_str[tuo], v.u_hp[tuo], v.u_max_hp[tuo],
             true,
@@ -1469,7 +1981,7 @@ CIVRL_HD void bnw_step_unit_action_env(
             false,
             v.u_fortify_turns[tuo],
             0,
-            0,
+            bnw_unhappiness_combat_mod(v, b, eo),
             v.ruleset_mode);
         int32_t roll = splitmix64_randint(v.rng_state[b], BNWDefines::RANGE_SAME_STR_EXTRA_DMG + 1);
         int32_t dmg = bnw_calc_ranged_damage(atk_rs100, def_s100, roll, v.combat_mode);
@@ -1512,7 +2024,8 @@ CIVRL_HD void bnw_step_unit_action_env(
 
         int32_t atk_rs100 = bnw_effective_strength100(
             v.u_ranged_str[uo], v.u_hp[uo], v.u_max_hp[uo],
-            false, false, FEATURE_NONE, false, 0, 0, 0, v.ruleset_mode);
+            false, false, FEATURE_NONE, false, 0, 0,
+            bnw_unhappiness_combat_mod(v, b, p), v.ruleset_mode);
         int32_t def_s100 = i_max(100, v.c_strength[tco]);
         int32_t roll = splitmix64_randint(v.rng_state[b], BNWDefines::RANGE_SAME_STR_EXTRA_DMG + 1);
         int32_t dmg = bnw_calc_ranged_damage(atk_rs100, def_s100, roll, v.combat_mode);
@@ -1594,6 +2107,11 @@ CIVRL_HD void bnw_step_unit_action_env(
         v.c_buildings[co] = 0;
         v.c_dmg_last[co] = 0;
         v.c_is_cap[co] = has_cap ? 0 : 1;
+        if (v.c_orig_owner != nullptr) {
+            v.c_orig_owner[co] = (!has_cap && bnw_player_role(v, b, p) == ROLE_MAJOR)
+                               ? static_cast<int8_t>(p) : static_cast<int8_t>(-1);
+        }
+        if (v.c_prod_chosen != nullptr) v.c_prod_chosen[co] = 0;
         v.c_alive[co] = 1;
         v.c_acted[co] = 0;
 
@@ -1615,6 +2133,135 @@ CIVRL_HD void bnw_step_unit_action_env(
         v.mark_dirty_all(b);
         return;
     }
+
+    if (action_kind == ACT_IMPROVE_TILE) {
+        if (v.u_type[uo] != 9) return; // Must be UNIT_WORKER
+        int32_t off = v.plot_off(b, ut);
+        if (bnw_tile_move_cost(v.plot_elevation[off], v.plot_feature[off], v.plot_terrain[off]) >= 99) return;
+        if (bnw_find_city_at(v, b, ux, uy) >= 0) return;
+
+        int8_t elev = v.plot_elevation[off];
+        int8_t terr = v.plot_terrain[off];
+        int8_t feat = v.plot_feature[off];
+        bool farm_ok = (elev == ELEV_FLAT) &&
+                       (terr == TERRAIN_GRASS || terr == TERRAIN_PLAINS ||
+                        v.plot_river_mask[off] != 0 || feat == FEATURE_FLOOD_PLAINS);
+        bool mine_ok = (elev == ELEV_HILL);
+
+        int8_t chosen_imp = IMP_NONE;
+        if (target_unit >= IMP_FARM && target_unit <= IMP_ROAD) {
+            int8_t req = static_cast<int8_t>(target_unit);
+            if (req == IMP_MINE && mine_ok) chosen_imp = IMP_MINE;
+            else if (req == IMP_FARM && farm_ok) chosen_imp = IMP_FARM;
+            else if (req == IMP_TRADING_POST) chosen_imp = IMP_TRADING_POST;
+            else if (req == IMP_ROAD) chosen_imp = IMP_ROAD;
+            else return;
+        } else {
+            if (mine_ok) chosen_imp = IMP_MINE;
+            else if (farm_ok) chosen_imp = IMP_FARM;
+            else chosen_imp = IMP_TRADING_POST;
+        }
+
+        v.plot_improvement[off] = chosen_imp;
+        v.u_moves[uo] = 0;
+        v.u_acted[uo] = 1;
+        v.reward[b] += 0.15f;
+        v.mark_dirty_obs(b);
+        return;
+    }
+}
+
+// Strategic multi-subsystem decision stepper (handles SUB_TECH_CHOICE, SUB_CITY_PRODUCTION,
+// Diplomacy, Worker improvements, and Unit/City combat orders cleanly in one call!)
+CIVRL_HD void bnw_step_strategic_choice_env(
+    const CivRLBatchView& v, int32_t b,
+    int32_t actor_idx,
+    int32_t action_kind,
+    int32_t target_tile,
+    int32_t target_unit,
+    int32_t target_city
+) {
+    if (v.done[b]) return;
+    if (action_kind == ACT_SKIP && v.active_sub_id != nullptr) {
+        int8_t cur_sub = v.active_sub_id[b];
+        if (cur_sub == static_cast<int8_t>(SUB_TECH_CHOICE)) {
+            int32_t p = i_clamp(v.active_player[b], 0, v.num_players - 1);
+            int32_t po = v.player_off(b, p);
+            if (v.p_cur_tech != nullptr && v.p_tech_lo != nullptr &&
+                (v.p_cur_tech[po] < 0 || !bnw_can_research_tech(v, b, p, v.p_cur_tech[po]))) {
+                v.p_cur_tech[po] = static_cast<int16_t>(bnw_lowest_valid_tech(v, b, p));
+            }
+            v.reward[b] = 0.0f;
+            v.mark_dirty_obs(b);
+            return;
+        }
+        if (cur_sub == static_cast<int8_t>(SUB_CITY_PRODUCTION)) {
+            int32_t c = (target_city >= 0 && target_city < v.max_cities)
+                      ? target_city
+                      : ((v.active_city != nullptr) ? v.active_city[b] : -1);
+            if (c >= 0 && c < v.max_cities && v.c_prod_chosen != nullptr) {
+                v.c_prod_chosen[v.city_off(b, c)] = 1;
+            }
+            v.reward[b] = 0.0f;
+            v.mark_dirty_obs(b);
+            return;
+        }
+    }
+    bnw_step_unit_action_env(v, b, actor_idx, action_kind, target_tile, target_unit, target_city);
+}
+
+// Deterministic multi-subsystem scheduler for full strategic BNW episodes:
+//   Priority: SUB_TECH_CHOICE (if no legal tech queued) -> SUB_CITY_PRODUCTION (for cities needing pick)
+//             -> SUB_UNIT_ORDER (lowest ready unit for active_player).
+// Returns true if a decision is pending for active_player, false if player's turn is exhausted.
+CIVRL_HD bool bnw_select_next_strategic_decision_env(const CivRLBatchView& v, int32_t b) {
+    if (v.done[b]) {
+        if (v.active_sub_id != nullptr) v.active_sub_id[b] = static_cast<int8_t>(SUB_UNIT_ORDER);
+        if (v.active_city != nullptr) v.active_city[b] = -1;
+        v.active_unit[b] = -1;
+        return false;
+    }
+    int32_t p = i_clamp(v.active_player[b], 0, v.num_players - 1);
+    int32_t po = v.player_off(b, p);
+
+    if (v.strategic_mode != 0 && v.active_sub_id != nullptr) {
+        // 1. Tech choice needed?
+        if (v.p_tech_lo != nullptr && v.p_cur_tech != nullptr) {
+            int32_t cur = static_cast<int32_t>(v.p_cur_tech[po]);
+            if ((cur < 0 || cur >= BNW_NUM_TECHS || !bnw_can_research_tech(v, b, p, cur)) &&
+                bnw_lowest_valid_tech(v, b, p) >= 0) {
+                v.active_sub_id[b] = static_cast<int8_t>(SUB_TECH_CHOICE);
+                if (v.active_city != nullptr) v.active_city[b] = -1;
+                v.active_unit[b] = -1;
+                return true;
+            }
+        }
+        // 2. City production choice needed?
+        if (v.c_prod_chosen != nullptr && v.active_city != nullptr) {
+            for (int32_t c = 0; c < v.max_cities; ++c) {
+                int32_t co = v.city_off(b, c);
+                if (v.c_alive[co] && v.c_owner[co] == p && v.c_prod_chosen[co] == 0) {
+                    v.active_sub_id[b] = static_cast<int8_t>(SUB_CITY_PRODUCTION);
+                    v.active_city[b] = c;
+                    v.active_unit[b] = -1;
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 3. Ready unit order
+    if (v.active_sub_id != nullptr) v.active_sub_id[b] = static_cast<int8_t>(SUB_UNIT_ORDER);
+    if (v.active_city != nullptr) v.active_city[b] = -1;
+    for (int32_t u = 0; u < v.max_units; ++u) {
+        int32_t uo = v.unit_off(b, u);
+        if (v.u_alive[uo] && v.u_owner[uo] == p && v.u_moves[uo] > 0 && v.u_acted[uo] == 0) {
+            v.active_unit[b] = u;
+            return true;
+        }
+    }
+    v.active_unit[b] = -1;
+    return false;
 }
 
 // ============================================================================
@@ -1627,13 +2274,45 @@ CIVRL_HD void bnw_step_city_economy_env(const CivRLBatchView& v, int32_t b, int3
     int32_t po = v.player_off(b, player);
     if (!v.p_alive[po]) return;
     bool wrap = (v.wrap_x != 0);
+    bool strat = (v.strategic_mode != 0);
+
+    // Pre-pass for strategic happiness (applied to city growth this turn) & capital coordinates
+    int32_t pre_cities = 0;
+    int32_t pre_pop = 0;
+    int32_t pre_bldg_hap = 0;
+    int32_t cap_x = -1;
+    int32_t cap_y = -1;
+    if (strat) {
+        for (int32_t c = 0; c < v.max_cities; ++c) {
+            int32_t co = v.city_off(b, c);
+            if (!v.c_alive[co] || v.c_owner[co] != player) continue;
+            pre_cities++;
+            pre_pop += i_max(1, static_cast<int32_t>(v.c_pop[co]));
+            if (v.c_buildings[co] & BLDG_BIT_COLOSSEUM) pre_bldg_hap += COLOSSEUM_HAPPINESS;
+            if (v.c_is_cap[co]) { cap_x = v.c_x[co]; cap_y = v.c_y[co]; }
+        }
+    }
+    int32_t lux_hap = (strat && v.p_luxury_happiness != nullptr)
+                    ? static_cast<int32_t>(v.p_luxury_happiness[po]) : 0;
+    int32_t pre_hap = strat
+        ? (BNWDefines::BASE_HAPPINESS_PRINCE + pre_bldg_hap + lux_hap
+           - pre_cities * BNWDefines::UNHAPPINESS_PER_CITY
+           - pre_pop * BNWDefines::UNHAPPINESS_PER_POP)
+        : 0;
+    if (strat && pre_hap < 0 && v.p_unhappy_turns != nullptr) {
+        v.p_unhappy_turns[po] = static_cast<int16_t>(
+            i_min(30000, static_cast<int32_t>(v.p_unhappy_turns[po]) + 1));
+    }
 
     int32_t num_cities = 0;
     int32_t total_pop = 0;
     int32_t sum_sci = 3;   // Palace base +3 science
     int32_t sum_gold = 3;  // Palace base +3 gold
     int32_t sum_cult = 1;  // Palace base +1 culture
+    int32_t sum_bldg_maint = 0;
+    int32_t post_bldg_hap = 0;
     bool fow_or_threat_changed = false;
+    int32_t p_era_val = (strat && v.p_era != nullptr) ? static_cast<int32_t>(v.p_era[po]) : 0;
 
     for (int32_t c = 0; c < v.max_cities; ++c) {
         int32_t co = v.city_off(b, c);
@@ -1648,14 +2327,19 @@ CIVRL_HD void bnw_step_city_economy_env(const CivRLBatchView& v, int32_t b, int3
         uint16_t bldgs = v.c_buildings[co];
         int32_t pop = i_max(1, static_cast<int32_t>(v.c_pop[co]));
 
-        // City center + pop-worked surrounding tiles (simplified BNW yield curve)
-        int32_t food = 2 + (bldgs & BLDG_BIT_GRANARY ? 2 : 0) + pop * 2;
-        int32_t prod = (on_hill ? 2 : 1) + (v.c_is_cap[co] ? 3 : 0) + pop;
-        int32_t gold = (v.c_is_cap[co] ? 3 : 1) + (pop / 2);
-        int32_t sci = pop + ((bldgs & BLDG_BIT_LIBRARY) ? (pop / 2) : 0);
+        // City center + pop-worked surrounding tiles + Retail BNW building effects
+        int32_t food = 2 + ((bldgs & BLDG_BIT_GRANARY) ? 2 : 0) + pop * 2;
+        int32_t prod = (on_hill ? 2 : 1) + (v.c_is_cap[co] ? 3 : 0) + pop
+                     + ((bldgs & BLDG_BIT_WORKSHOP) ? 2 : 0)
+                     + ((bldgs & BLDG_BIT_FACTORY) ? 4 : 0);
+        int32_t gold = (v.c_is_cap[co] ? 3 : 1) + (pop / 2)
+                     + ((bldgs & BLDG_BIT_MARKET) ? 1 : 0);
+        int32_t sci = pop
+                    + ((bldgs & BLDG_BIT_LIBRARY) ? (pop / 2) : 0)
+                    + ((bldgs & BLDG_BIT_RESEARCH_LAB) ? 4 : 0);
         int32_t cult = (v.c_is_cap[co] ? 1 : 0) + ((bldgs & BLDG_BIT_MONUMENT) ? 2 : 0);
 
-        // Ring-1 terrain yield bonus (up to pop worked tiles)
+        // Ring-1 terrain & tile improvement yield bonuses (up to pop worked tiles)
         int32_t nbrs[6];
         bnw_hex_neighbors(cx, cy, v.map_w, v.map_h, wrap, nbrs);
         int32_t worked = 0;
@@ -1672,13 +2356,34 @@ CIVRL_HD void bnw_step_city_economy_env(const CivRLBatchView& v, int32_t b, int3
             if (v.plot_improvement[noff] == IMP_TRADING_POST) gold += 1;
         }
 
+        // Building percentage yield modifiers (Workshop/Factory prod, Market gold, University/ResearchLab sci)
+        int32_t prod_pct = 100
+                         + ((bldgs & BLDG_BIT_WORKSHOP) ? 10 : 0)
+                         + ((bldgs & BLDG_BIT_FACTORY) ? 10 : 0);
+        if (prod_pct != 100) prod = (prod * prod_pct) / 100;
+
+        int32_t gold_pct = 100 + ((bldgs & BLDG_BIT_MARKET) ? 25 : 0);
+        if (gold_pct != 100) gold = (gold * gold_pct) / 100;
+
+        int32_t sci_pct = 100
+                        + ((bldgs & BLDG_BIT_UNIVERSITY) ? 33 : 0)
+                        + ((bldgs & BLDG_BIT_RESEARCH_LAB) ? 50 : 0);
+        if (sci_pct != 100) sci = (sci * sci_pct) / 100;
+
         v.c_food[co] = static_cast<int16_t>(food);
         v.c_prod[co] = static_cast<int16_t>(prod);
         v.c_gold[co] = static_cast<int16_t>(gold);
         v.c_sci[co] = static_cast<int16_t>(sci);
 
-        // Food & Population growth (exact BNW threshold)
+        // Food & Population growth (exact BNW threshold + unhappiness penalty in strategic mode)
         int32_t net_food = food - (2 * pop);
+        if (strat && net_food > 0) {
+            if (pre_hap <= -10) {
+                net_food = 0;          // Very Unhappy: 0 growth
+            } else if (pre_hap < 0) {
+                net_food = net_food / 4; // Unhappy: -75% growth
+            }
+        }
         int32_t stored = static_cast<int32_t>(v.c_food_stored[co]) + net_food;
         int32_t thresh = bnw_city_growth_threshold(pop);
         if (stored >= thresh) {
@@ -1694,14 +2399,19 @@ CIVRL_HD void bnw_step_city_economy_env(const CivRLBatchView& v, int32_t b, int3
         }
         v.c_food_stored[co] = static_cast<int16_t>(stored);
 
-        // Production completion
+        // Production completion (with tech gating in strategic mode)
         int8_t bid = v.c_build_id[co];
-        if (bid >= 0 && bid <= 9) {
+        if (strat && (bid < 0 || bid >= NUM_BUILD_ITEMS || !bnw_can_produce_item(v, b, c, bid))) {
+            bid = 0; // Fallback to Warrior if tech-locked or already built
+            v.c_build_id[co] = 0;
+            v.c_build_prog[co] = 0;
+        }
+        if (bid >= 0 && bid < NUM_BUILD_ITEMS) {
             BuildItemStats item = bnw_build_item(bid);
             int32_t prog = static_cast<int32_t>(v.c_build_prog[co]) + prod;
             if (prog >= item.prod_cost) {
                 int32_t overflow = prog - item.prod_cost;
-                if (item.is_building) {
+                if (item.is_building == 1) {
                     uint16_t bit = static_cast<uint16_t>(1u << item.payload_id);
                     v.c_buildings[co] |= bit;
                     if (bit == BLDG_BIT_WALLS) {
@@ -1711,6 +2421,27 @@ CIVRL_HD void bnw_step_city_economy_env(const CivRLBatchView& v, int32_t b, int3
                     // Queue next default unit (Warrior) after finishing building
                     v.c_build_id[co] = 0;
                     v.c_build_prog[co] = static_cast<int16_t>(overflow);
+                } else if (item.is_building == 2) {
+                    // Strategic Project: Apollo Program (payload 0) or Spaceship Part (payload 1)
+                    if (item.payload_id == 0) {
+                        if (v.p_apollo_done != nullptr) v.p_apollo_done[po] = 1;
+                        v.c_build_id[co] = bnw_can_produce_item(v, b, c, 22) ? 22 : 0;
+                        v.c_build_prog[co] = static_cast<int16_t>(overflow);
+                    } else {
+                        if (v.p_apollo_done != nullptr && v.p_apollo_done[po] != 0 &&
+                            v.p_ss_parts != nullptr) {
+                            int32_t next_ss = i_min(6, static_cast<int32_t>(v.p_ss_parts[po]) + 1);
+                            v.p_ss_parts[po] = static_cast<int8_t>(next_ss);
+                            if (next_ss >= 6) {
+                                v.done[b] = 1;
+                                v.winner[b] = static_cast<int8_t>(player);
+                                if (v.victory_type != nullptr) v.victory_type[b] = VICTORY_SCIENCE;
+                                v.reward[b] += (player == 0) ? 1.0f : -1.0f;
+                            }
+                        }
+                        v.c_build_id[co] = bnw_can_produce_item(v, b, c, 22) ? 22 : 0;
+                        v.c_build_prog[co] = static_cast<int16_t>(overflow);
+                    }
                 } else {
                     // Find free unit slot & spawn tile (city tile or adjacent passable unoccupied)
                     int32_t free_u = -1;
@@ -1746,7 +2477,9 @@ CIVRL_HD void bnw_step_city_economy_env(const CivRLBatchView& v, int32_t b, int3
                         v.u_type[uo] = item.payload_id;
                         v.u_domain[uo] = DOMAIN_LAND;
                         v.u_fortify_turns[uo] = 0;
-                        v.u_xp[uo] = 0;
+                        // Barracks grants +15 XP to newly trained combat units
+                        v.u_xp[uo] = (!st.is_civilian && ((v.c_buildings[co] & BLDG_BIT_BARRACKS) != 0))
+                                   ? static_cast<int16_t>(BARRACKS_NEW_UNIT_XP) : 0;
                         v.u_alive[uo] = 1;
                         v.u_acted[uo] = 0;
                         v.c_build_prog[co] = static_cast<int16_t>(overflow);
@@ -1769,16 +2502,19 @@ CIVRL_HD void bnw_step_city_economy_env(const CivRLBatchView& v, int32_t b, int3
         }
         v.c_dmg_last[co] = 0;
         v.c_acted[co] = 0;
+        if (v.c_prod_chosen != nullptr) v.c_prod_chosen[co] = 0;
 
         int32_t gar_u = bnw_find_unit_at(v, b, cx, cy, player);
         int32_t gar_str = (gar_u >= 0) ? v.u_combat_str[v.unit_off(b, gar_u)] : 0;
         bool has_walls = (v.c_buildings[co] & BLDG_BIT_WALLS) != 0;
-        int32_t new_cstr = bnw_city_strength100(pop, on_hill, has_walls, gar_str, 0);
+        int32_t new_cstr = bnw_city_strength100(pop, on_hill, has_walls, gar_str, p_era_val);
         if (new_cstr != v.c_strength[co]) {
             v.c_strength[co] = new_cstr;
             fow_or_threat_changed = true;
         }
 
+        sum_bldg_maint += bnw_city_building_maintenance(v.c_buildings[co]);
+        if (v.c_buildings[co] & BLDG_BIT_COLOSSEUM) post_bldg_hap += COLOSSEUM_HAPPINESS;
         total_pop += pop;
         sum_sci += sci;
         sum_gold += gold;
@@ -1795,23 +2531,95 @@ CIVRL_HD void bnw_step_city_economy_env(const CivRLBatchView& v, int32_t b, int3
         unit_count++;
     }
 
-    int32_t upkeep = unit_count / 2;
-    v.p_gold[po] = i_max(0, v.p_gold[po] + sum_gold - upkeep);
-    v.p_sci[po] += sum_sci;
-    v.p_culture[po] += sum_cult;
-    v.p_happiness[po] = static_cast<int16_t>(
-        BNWDefines::BASE_HAPPINESS_PRINCE
-        - num_cities * BNWDefines::UNHAPPINESS_PER_CITY
-        - total_pop * BNWDefines::UNHAPPINESS_PER_POP
-    );
-    // Simple tech progression for L3+ economy scaling
-    int32_t tech_cost = 35 + static_cast<int32_t>(v.p_techs[po]) * 25;
-    if (v.p_sci[po] >= tech_cost) {
-        v.p_sci[po] -= tech_cost;
-        v.p_techs[po] = static_cast<int16_t>(v.p_techs[po] + 1);
+    // Decrement active peace treaties for incoming player
+    if (v.p_peace_turns != nullptr) {
+        for (int32_t q = 0; q < v.num_players; ++q) {
+            int32_t pto = v.peace_off(b, player, q);
+            if (v.p_peace_turns[pto] > 0) {
+                v.p_peace_turns[pto] = static_cast<int16_t>(v.p_peace_turns[pto] - 1);
+            }
+        }
     }
-    // Strict Retail BNW Score: Cities + Population + Techs (NO unit count — prevents FoW leak via score rank!)
-    v.p_score[po] = total_pop * 4 + num_cities * 8 + static_cast<int32_t>(v.p_techs[po]) * 4;
+
+    if (!strat) {
+        // Legacy tactical lockstep economy (100% bit-exact parity with ScalarBNWReferenceAdapter)
+        int32_t upkeep = unit_count / 2;
+        v.p_gold[po] = i_max(0, v.p_gold[po] + sum_gold - upkeep);
+        v.p_sci[po] += sum_sci;
+        v.p_culture[po] += sum_cult;
+        v.p_happiness[po] = static_cast<int16_t>(
+            BNWDefines::BASE_HAPPINESS_PRINCE
+            - num_cities * BNWDefines::UNHAPPINESS_PER_CITY
+            - total_pop * BNWDefines::UNHAPPINESS_PER_POP
+        );
+        int32_t tech_cost = 35 + static_cast<int32_t>(v.p_techs[po]) * 25;
+        if (v.p_sci[po] >= tech_cost) {
+            v.p_sci[po] -= tech_cost;
+            v.p_techs[po] = static_cast<int16_t>(v.p_techs[po] + 1);
+        }
+        v.p_score[po] = total_pop * 4 + num_cities * 8 + static_cast<int32_t>(v.p_techs[po]) * 4;
+    } else {
+        // Exact Retail BNW Strategic Gold Ledger, Bankruptcy, Happiness & 81-Tech DAG
+        int32_t unit_maint = bnw_unit_maintenance(unit_count, v.turn[b]);
+        int32_t net_gpt = sum_gold - unit_maint - sum_bldg_maint;
+        int32_t new_gold = v.p_gold[po] + net_gpt;
+        int32_t eff_sci = sum_sci;
+
+        if (new_gold < 0) {
+            int32_t deficit = -new_gold;
+            v.p_gold[po] = 0;
+            eff_sci = sum_sci - deficit; // Exact BNW: gold deficit drains science / tech progress!
+            int32_t b_turns = 1;
+            if (v.p_bankrupt_turns != nullptr) {
+                b_turns = i_min(30000, static_cast<int32_t>(v.p_bankrupt_turns[po]) + 1);
+                v.p_bankrupt_turns[po] = static_cast<int16_t>(b_turns);
+            }
+            // Disband cheapest non-capital unit if deficit <= -5 GPT for consecutive turns
+            if (net_gpt <= -5 && b_turns >= 2) {
+                int32_t disband_u = -1;
+                int32_t cheapest_cost = 1000000;
+                for (int32_t u = 0; u < v.max_units; ++u) {
+                    int32_t uo = v.unit_off(b, u);
+                    if (!v.u_alive[uo] || v.u_owner[uo] != player) continue;
+                    if (cap_x >= 0 && v.u_x[uo] == cap_x && v.u_y[uo] == cap_y) continue;
+                    int32_t ucost = static_cast<int32_t>(bnw_unit_stats(v.u_type[uo]).prod_cost);
+                    if (ucost < cheapest_cost) {
+                        cheapest_cost = ucost;
+                        disband_u = u;
+                    }
+                }
+                if (disband_u >= 0) {
+                    int32_t duo = v.unit_off(b, disband_u);
+                    v.u_alive[duo] = 0;
+                    v.u_hp[duo] = 0;
+                    v.u_moves[duo] = 0;
+                    v.u_acted[duo] = 1;
+                    fow_or_threat_changed = true;
+                }
+            }
+        } else {
+            v.p_gold[po] = new_gold;
+            if (v.p_bankrupt_turns != nullptr) v.p_bankrupt_turns[po] = 0;
+        }
+
+        // Advance 81-tech DAG with post-bankruptcy science
+        if (v.p_tech_lo != nullptr && v.p_cur_tech != nullptr && v.p_tech_prog != nullptr) {
+            bnw_step_research_env(v, b, player, eff_sci);
+            v.p_sci[po] = v.p_tech_prog[po];
+        } else {
+            v.p_sci[po] = i_max(0, v.p_sci[po] + eff_sci);
+        }
+
+        v.p_culture[po] += sum_cult;
+        v.p_happiness[po] = static_cast<int16_t>(
+            BNWDefines::BASE_HAPPINESS_PRINCE + post_bldg_hap + lux_hap
+            - num_cities * BNWDefines::UNHAPPINESS_PER_CITY
+            - total_pop * BNWDefines::UNHAPPINESS_PER_POP
+        );
+        // Strict Retail BNW Score: Cities + Population + Techs (NO unit count -> zero FoW leak!)
+        v.p_score[po] = total_pop * 4 + num_cities * 8 + static_cast<int32_t>(v.p_techs[po]) * 4;
+        bnw_check_victory_env(v, b);
+    }
 
     v.mark_dirty_obs(b);
     if (fow_or_threat_changed) {
@@ -1874,6 +2682,11 @@ CIVRL_HD void bnw_spawn_city_unchecked(
     v.c_buildings[co] = with_walls ? BLDG_BIT_WALLS : 0;
     v.c_dmg_last[co] = 0;
     v.c_is_cap[co] = is_cap ? 1 : 0;
+    if (v.c_orig_owner != nullptr) {
+        v.c_orig_owner[co] = (is_cap && bnw_player_role(v, b, owner) == ROLE_MAJOR)
+                           ? static_cast<int8_t>(owner) : static_cast<int8_t>(-1);
+    }
+    if (v.c_prod_chosen != nullptr) v.c_prod_chosen[co] = 0;
     v.c_alive[co] = 1;
     v.c_acted[co] = 0;
     v.plot_owner[off] = static_cast<int8_t>(owner);
@@ -1925,6 +2738,8 @@ CIVRL_HD void bnw_reset_scenario_env(
         v.c_alive[co] = 0;
         v.c_hp[co] = 0;
         v.c_acted[co] = 0;
+        if (v.c_orig_owner != nullptr) v.c_orig_owner[co] = -1;
+        if (v.c_prod_chosen != nullptr) v.c_prod_chosen[co] = 1;
     }
     for (int32_t p = 0; p < v.num_players; ++p) {
         int32_t po = v.player_off(b, p);
@@ -1932,11 +2747,28 @@ CIVRL_HD void bnw_reset_scenario_env(
         v.p_sci[po] = 0;
         v.p_culture[po] = 0;
         v.p_happiness[po] = BNWDefines::BASE_HAPPINESS_PRINCE;
-        v.p_techs[po] = 0;
+        v.p_techs[po] = (v.strategic_mode != 0) ? 1 : 0;
         v.p_score[po] = 20;
         v.p_alive[po] = (p < 2) ? 1 : 0;
         v.p_war_mask[po] = (p == 0) ? static_cast<uint8_t>(1u << 1)
                          : ((p == 1) ? static_cast<uint8_t>(1u << 0) : 0);
+        // Optional Stage 2-3 strategic per-player resets (Agriculture = tech 0 owned at start)
+        if (v.p_tech_lo != nullptr) v.p_tech_lo[po] = 1ULL;
+        if (v.p_tech_hi != nullptr) v.p_tech_hi[po] = 0ULL;
+        if (v.p_cur_tech != nullptr) v.p_cur_tech[po] = -1;
+        if (v.p_tech_prog != nullptr) v.p_tech_prog[po] = 0;
+        if (v.p_era != nullptr) v.p_era[po] = 0;
+        if (v.p_bankrupt_turns != nullptr) v.p_bankrupt_turns[po] = 0;
+        if (v.p_unhappy_turns != nullptr) v.p_unhappy_turns[po] = 0;
+        if (v.p_apollo_done != nullptr) v.p_apollo_done[po] = 0;
+        if (v.p_ss_parts != nullptr) v.p_ss_parts[po] = 0;
+        if (v.p_luxury_happiness != nullptr) v.p_luxury_happiness[po] = 0;
+        if (v.p_role != nullptr) v.p_role[po] = ROLE_MAJOR;
+        if (v.p_peace_turns != nullptr) {
+            for (int32_t q = 0; q < v.num_players; ++q) {
+                v.p_peace_turns[v.peace_off(b, p, q)] = 0;
+            }
+        }
         for (int32_t w = 0; w < v.fow_words; ++w) {
             int32_t fo = v.fow_off(b, p, w);
             v.fow_revealed[fo] = 0ULL;
@@ -1986,6 +2818,8 @@ CIVRL_HD void bnw_reset_scenario_env(
                 v.p_sci[po] = 120;
                 v.p_culture[po] = 600;
                 v.p_techs[po] = 32;
+                if (v.p_tech_lo != nullptr) v.p_tech_lo[po] = 0xFFFFFFFFULL; // First 32 techs owned (through Astronomy)
+                if (v.p_era != nullptr) v.p_era[po] = 3; // Renaissance Era
                 v.p_happiness[po] = 12;
                 v.p_score[po] = 280;
                 // Multi-front diplomacy: each civ at war with its two cyclic neighbors (2 wars, 3 peace civs)
@@ -2103,6 +2937,9 @@ CIVRL_HD void bnw_reset_scenario_env(
     v.done[b] = 0;
     v.winner[b] = -1;
     v.reward[b] = 0.0f;
+    if (v.victory_type != nullptr) v.victory_type[b] = VICTORY_NONE;
+    if (v.active_sub_id != nullptr) v.active_sub_id[b] = static_cast<int8_t>(SUB_UNIT_ORDER);
+    if (v.active_city != nullptr) v.active_city[b] = -1;
     if (v.unit_overflow_flag != nullptr) v.unit_overflow_flag[b] = 0;
     if (v.city_overflow_flag != nullptr) v.city_overflow_flag[b] = 0;
     if (v.world_epoch != nullptr) v.world_epoch[b] = 0;
@@ -2214,6 +3051,8 @@ CIVRL_HD void bnw_clone_env(
         v.c_buildings[d] = v.c_buildings[s];
         v.c_dmg_last[d] = v.c_dmg_last[s];
         v.c_is_cap[d] = v.c_is_cap[s];
+        if (v.c_orig_owner != nullptr) v.c_orig_owner[d] = v.c_orig_owner[s];
+        if (v.c_prod_chosen != nullptr) v.c_prod_chosen[d] = v.c_prod_chosen[s];
         v.c_alive[d] = v.c_alive[s];
         v.c_acted[d] = v.c_acted[s];
     }
@@ -2228,6 +3067,22 @@ CIVRL_HD void bnw_clone_env(
         v.p_score[d] = v.p_score[s];
         v.p_war_mask[d] = v.p_war_mask[s];
         v.p_alive[d] = v.p_alive[s];
+        if (v.p_tech_lo != nullptr) v.p_tech_lo[d] = v.p_tech_lo[s];
+        if (v.p_tech_hi != nullptr) v.p_tech_hi[d] = v.p_tech_hi[s];
+        if (v.p_cur_tech != nullptr) v.p_cur_tech[d] = v.p_cur_tech[s];
+        if (v.p_tech_prog != nullptr) v.p_tech_prog[d] = v.p_tech_prog[s];
+        if (v.p_era != nullptr) v.p_era[d] = v.p_era[s];
+        if (v.p_bankrupt_turns != nullptr) v.p_bankrupt_turns[d] = v.p_bankrupt_turns[s];
+        if (v.p_unhappy_turns != nullptr) v.p_unhappy_turns[d] = v.p_unhappy_turns[s];
+        if (v.p_apollo_done != nullptr) v.p_apollo_done[d] = v.p_apollo_done[s];
+        if (v.p_ss_parts != nullptr) v.p_ss_parts[d] = v.p_ss_parts[s];
+        if (v.p_luxury_happiness != nullptr) v.p_luxury_happiness[d] = v.p_luxury_happiness[s];
+        if (v.p_role != nullptr) v.p_role[d] = v.p_role[s];
+        if (v.p_peace_turns != nullptr) {
+            for (int32_t q = 0; q < v.num_players; ++q) {
+                v.p_peace_turns[v.peace_off(dst_b, p, q)] = v.p_peace_turns[v.peace_off(src_b, p, q)];
+            }
+        }
         for (int32_t w = 0; w < v.fow_words; ++w) {
             v.fow_revealed[v.fow_off(dst_b, p, w)] = v.fow_revealed[v.fow_off(src_b, p, w)];
             v.fow_visible[v.fow_off(dst_b, p, w)] = v.fow_visible[v.fow_off(src_b, p, w)];
@@ -2240,6 +3095,9 @@ CIVRL_HD void bnw_clone_env(
     v.done[dst_b] = v.done[src_b];
     v.winner[dst_b] = v.winner[src_b];
     v.reward[dst_b] = v.reward[src_b];
+    if (v.victory_type != nullptr) v.victory_type[dst_b] = v.victory_type[src_b];
+    if (v.active_sub_id != nullptr) v.active_sub_id[dst_b] = v.active_sub_id[src_b];
+    if (v.active_city != nullptr) v.active_city[dst_b] = v.active_city[src_b];
     if (v.unit_overflow_flag != nullptr) v.unit_overflow_flag[dst_b] = v.unit_overflow_flag[src_b];
     if (v.city_overflow_flag != nullptr) v.city_overflow_flag[dst_b] = v.city_overflow_flag[src_b];
     if (v.world_epoch != nullptr) v.world_epoch[dst_b] = v.world_epoch[src_b];
@@ -2718,8 +3576,23 @@ CIVRL_HD void extract_world_tokens64_device(
     float my_techs = static_cast<float>(v.p_techs[po]);
     float my_hap = static_cast<float>(v.p_happiness[po]);
     float total_gpt = static_cast<float>(total_gold) - static_cast<float>(own_u_cnt) * 0.5f;
+    float era_f = floorf(my_techs / 12.0f);
+    if (v.strategic_mode != 0) {
+        int32_t bldg_m = 0;
+        for (int32_t c = 0; c < v.max_cities; ++c) {
+            int32_t co = v.city_off(b, c);
+            if (v.c_alive[co] && v.c_owner[co] == p) {
+                bldg_m += bnw_city_building_maintenance(v.c_buildings[co]);
+            }
+        }
+        total_gpt = static_cast<float>(total_gold + 3 - bnw_unit_maintenance(own_u_cnt, v.turn[b]) - bldg_m);
+        if (v.p_era != nullptr) era_f = static_cast<float>(v.p_era[po]);
+        if (v.p_apollo_done != nullptr) ef[18] = v.p_apollo_done[po] ? 1.0f : 0.0f;
+        if (v.p_ss_parts != nullptr) ef[19] = f_clamp(static_cast<float>(v.p_ss_parts[po]) / 6.0f, 0.0f, 1.0f);
+        if (v.p_bankrupt_turns != nullptr) ef[22] = (v.p_bankrupt_turns[po] > 0) ? 1.0f : 0.0f;
+    }
     ef[0] = f_clamp(static_cast<float>(v.turn[b]) / 300.0f, 0.0f, 3.0f);
-    ef[1] = f_clamp(floorf(my_techs / 12.0f) / 7.0f, 0.0f, 1.5f);
+    ef[1] = f_clamp(era_f / 7.0f, 0.0f, 1.5f);
     ef[2] = f_log1p_norm(static_cast<float>(num_cities), 3.0f);
     ef[3] = f_log1p_norm(static_cast<float>(total_pop), 5.0f);
     ef[4] = f_log1p_norm(static_cast<float>(v.p_gold[po]), 8.0f);
@@ -2996,6 +3869,7 @@ CIVRL_HD void build_unit_candidates_device(
     int32_t uo = valid_actor ? v.unit_off(b, au) : 0;
     bool can_act = valid_actor && v.u_alive[uo] && (v.u_owner[uo] == p) && (v.u_moves[uo] > 0);
     bool is_settler = valid_actor && (v.u_type[uo] == 8);
+    bool is_worker = valid_actor && (v.u_type[uo] == 9);
 
     if (can_act) {
         int32_t ax = v.u_x[uo];
@@ -3009,7 +3883,7 @@ CIVRL_HD void build_unit_candidates_device(
 
         bool is_combat = (v.u_combat_str[uo] > 0 || v.u_ranged_str[uo] > 0);
         bool is_ranged = (v.u_ranged_str[uo] > 0 && v.u_range[uo] > 0);
-        *sid = is_settler ? SUB_SETTLER_WORKER : SUB_UNIT_ORDER;
+        *sid = (is_settler || is_worker) ? SUB_SETTLER_WORKER : SUB_UNIT_ORDER;
 
         af[0] = is_combat ? 1.0f : 0.0f;
         af[1] = is_ranged ? 1.0f : 0.0f;
@@ -3069,7 +3943,8 @@ CIVRL_HD void build_unit_candidates_device(
                 ctc_base[d] = c_at;
                 int32_t atk_s100 = bnw_effective_strength100(
                     v.u_combat_str[uo], v.u_hp[uo], v.u_max_hp[uo],
-                    false, false, FEATURE_NONE, across_river, 0, 0, 0, v.ruleset_mode);
+                    false, false, FEATURE_NONE, across_river, 0, 0,
+                    bnw_unhappiness_combat_mod(v, b, p), v.ruleset_mode);
                 CombatResult est = bnw_calc_combat_damage(
                     atk_s100, i_max(100, v.c_strength[tco]), v.u_hp[uo], v.c_hp[tco],
                     BNWDefines::ATTACK_SAME_STR_EXTRA_DMG / 2,
@@ -3100,11 +3975,13 @@ CIVRL_HD void build_unit_candidates_device(
                 int32_t atk_flank = bnw_count_flanking_friends(v, b, p, nx, ny, au);
                 int32_t atk_s100 = bnw_effective_strength100(
                     v.u_combat_str[uo], v.u_hp[uo], v.u_max_hp[uo],
-                    false, false, FEATURE_NONE, across_river, 0, atk_flank, 0, v.ruleset_mode);
+                    false, false, FEATURE_NONE, across_river, 0, atk_flank,
+                    bnw_unhappiness_combat_mod(v, b, p), v.ruleset_mode);
                 int32_t def_s100 = bnw_effective_strength100(
                     v.u_combat_str[tuo], v.u_hp[tuo], v.u_max_hp[tuo],
                     true, v.plot_elevation[noff] == ELEV_HILL, v.plot_feature[noff],
-                    false, v.u_fortify_turns[tuo], 0, 0, v.ruleset_mode);
+                    false, v.u_fortify_turns[tuo], 0,
+                    bnw_unhappiness_combat_mod(v, b, v.u_owner[tuo]), v.ruleset_mode);
                 CombatResult est = bnw_calc_combat_damage(
                     atk_s100, def_s100, v.u_hp[uo], v.u_hp[tuo],
                     BNWDefines::ATTACK_SAME_STR_EXTRA_DMG / 2,
@@ -3152,7 +4029,8 @@ CIVRL_HD void build_unit_candidates_device(
             }
             int32_t atk_rs100 = bnw_effective_strength100(
                 v.u_ranged_str[uo], v.u_hp[uo], v.u_max_hp[uo],
-                false, false, FEATURE_NONE, false, 0, 0, 0, v.ruleset_mode);
+                false, false, FEATURE_NONE, false, 0, 0,
+                bnw_unhappiness_combat_mod(v, b, p), v.ruleset_mode);
             for (int32_t i = 0; i < 4; ++i) {
                 int32_t u = ru_id[i];
                 if (u < 0) continue;
@@ -3166,7 +4044,8 @@ CIVRL_HD void build_unit_candidates_device(
                 int32_t def_s100 = bnw_effective_strength100(
                     v.u_combat_str[tuo], v.u_hp[tuo], v.u_max_hp[tuo],
                     true, v.plot_elevation[toff] == ELEV_HILL, v.plot_feature[toff],
-                    false, v.u_fortify_turns[tuo], 0, 0, v.ruleset_mode);
+                    false, v.u_fortify_turns[tuo], 0,
+                    bnw_unhappiness_combat_mod(v, b, v.u_owner[tuo]), v.ruleset_mode);
                 int32_t est = bnw_calc_ranged_damage(
                     atk_rs100, def_s100, BNWDefines::RANGE_SAME_STR_EXTRA_DMG / 2, v.combat_mode);
                 cm_base[k] = 1;
@@ -3266,7 +4145,7 @@ CIVRL_HD void build_unit_candidates_device(
             cqr_base[2 * 13 + 1] = 0;
             cf_base[13 * cf_dim + 12] = f_clamp(1.0f - static_cast<float>(v.u_hp[uo]) / 100.0f, 0.0f, 1.0f);
         }
-        // --- Slot 14: FOUND CITY ---
+        // --- Slot 14: FOUND CITY (Settler) or IMPROVE TILE (Worker) ---
         if (K >= 15 && is_settler &&
             bnw_tile_move_cost(v.plot_elevation[aoff], v.plot_feature[aoff], v.plot_terrain[aoff]) < 99) {
             int32_t alive_c = 0;
@@ -3287,15 +4166,257 @@ CIVRL_HD void build_unit_candidates_device(
                 cqr_base[2 * 14 + 1] = 0;
                 cf_base[14 * cf_dim + 13] = 1.0f;
             }
+        } else if (K >= 15 && is_worker &&
+                   v.plot_improvement[aoff] == IMP_NONE &&
+                   bnw_find_city_at(v, b, ax, ay) < 0 &&
+                   bnw_tile_move_cost(v.plot_elevation[aoff], v.plot_feature[aoff], v.plot_terrain[aoff]) < 99) {
+            cm_base[14] = 1;
+            cv_base[14] = VERB_WORKER_IMPROVE;
+            ck_base[14] = ACT_IMPROVE_TILE;
+            ctt_base[14] = at;
+            cqr_base[2 * 14] = 0;
+            cqr_base[2 * 14 + 1] = 0;
+            cf_base[14 * cf_dim + 14] = 1.0f;
         }
     }
 
     // --- Slot K-1 (15): SKIP / END UNIT TURN (always legal!) ---
     int32_t skip_k = K - 1;
     cm_base[skip_k] = 1;
-    cv_base[skip_k] = is_settler ? VERB_SETTLER_WAIT : VERB_SKIP;
+    cv_base[skip_k] = (is_settler || is_worker) ? VERB_SETTLER_WAIT : VERB_SKIP;
     ck_base[skip_k] = ACT_SKIP;
     cf_base[skip_k * cf_dim + 15] = 1.0f;
+}
+
+// ============================================================================
+// Multi-Subsystem Candidate Emitters: SUB_TECH_CHOICE (0) & SUB_CITY_PRODUCTION (1)
+// (Exact PureCivFormer Deep-128 sub_id, cand_verb, cand_feat[16], cand_mask format!)
+// ============================================================================
+
+CIVRL_HD void build_tech_choice_candidates_device(
+    const CivRLBatchView& v,
+    const CivRLObsView& obs,
+    int32_t b
+) {
+    int32_t p = i_clamp(v.active_player[b], 0, v.num_players - 1);
+    int32_t po = v.player_off(b, p);
+    int32_t K = obs.max_cands;
+    int32_t af_dim = obs.eff_act_feat_dim();
+    int32_t cf_dim = obs.eff_cand_feat_dim();
+
+    float* af = obs.act_feat + static_cast<int64_t>(b) * af_dim;
+    int64_t* aqr = obs.act_qr + static_cast<int64_t>(b) * 2;
+    int64_t* sid = obs.sub_id + b;
+
+    float* cf_base = obs.cand_feat + static_cast<int64_t>(b) * K * cf_dim;
+    int64_t* cv_base = obs.cand_verb + static_cast<int64_t>(b) * K;
+    int64_t* cp_base = obs.cand_ptr + static_cast<int64_t>(b) * K;
+    int64_t* cqr_base = obs.cand_rel_qr + static_cast<int64_t>(b) * K * 2;
+    uint8_t* cm_base = obs.cand_mask + static_cast<int64_t>(b) * K;
+    int64_t* ck_base = obs.cand_kind + static_cast<int64_t>(b) * K;
+    int64_t* ctt_base = obs.cand_target_tile + static_cast<int64_t>(b) * K;
+    int64_t* ctu_base = obs.cand_target_unit + static_cast<int64_t>(b) * K;
+    int64_t* ctc_base = obs.cand_target_city + static_cast<int64_t>(b) * K;
+
+    for (int32_t f = 0; f < af_dim; ++f) af[f] = 0.0f;
+    aqr[0] = -1; aqr[1] = -1;
+    *sid = SUB_TECH_CHOICE;
+
+    int32_t sci_rate = i_max(1, bnw_empire_science_rate(v, b, p));
+    int32_t cur_tech = (v.p_cur_tech != nullptr) ? static_cast<int32_t>(v.p_cur_tech[po]) : -1;
+    int32_t cur_prog = (v.p_tech_prog != nullptr) ? v.p_tech_prog[po] : 0;
+    int32_t cur_era = (v.p_era != nullptr) ? static_cast<int32_t>(v.p_era[po]) : 0;
+
+    af[0] = f_log1p_norm(static_cast<float>(sci_rate), 6.0f);
+    af[1] = f_clamp(static_cast<float>(cur_era) / 7.0f, 0.0f, 1.5f);
+    af[2] = f_clamp(static_cast<float>(v.p_techs[po]) / 81.0f, 0.0f, 1.0f);
+    af[3] = f_log1p_norm(static_cast<float>(cur_prog), 8.0f);
+    af[15] = static_cast<float>(SUB_TECH_CHOICE) / 15.0f;
+
+    for (int32_t k = 0; k < K; ++k) {
+        cv_base[k] = VERB_SKIP;
+        cp_base[k] = -1;
+        cqr_base[2 * k] = NON_SPATIAL_REL_SENTINEL + 999;
+        cqr_base[2 * k + 1] = NON_SPATIAL_REL_SENTINEL + 999;
+        cm_base[k] = 0;
+        ck_base[k] = ACT_SKIP;
+        ctt_base[k] = -1;
+        ctu_base[k] = -1;
+        ctc_base[k] = -1;
+        float* row = cf_base + k * cf_dim;
+        for (int32_t f = 0; f < cf_dim; ++f) row[f] = 0.0f;
+    }
+
+    // Collect up to K-1 prereq-legal technologies from the 81-tech Retail BNW DAG
+    const BnwTechDagTable& dag = bnw_tech_dag();
+    int32_t slot = 0;
+    for (int32_t t = 0; t < BNW_NUM_TECHS && slot < K - 1; ++t) {
+        if (!bnw_can_research_tech(v, b, p, t)) continue;
+        cm_base[slot] = 1;
+        cv_base[slot] = VERB_RESEARCH_TECH;
+        cp_base[slot] = SLOT_EMP;
+        ck_base[slot] = ACT_SET_TECH;
+        ctt_base[slot] = t;
+        float* cf = cf_base + slot * cf_dim;
+        float cost_f = static_cast<float>(i_max(1, dag.cost[t]));
+        cf[0] = f_log1p_norm(cost_f, 9.5f);
+        cf[1] = static_cast<float>(dag.era_id[t]) / 7.0f;
+        cf[2] = static_cast<float>(dag.grid_x[t]) / 17.0f;
+        cf[3] = static_cast<float>(dag.grid_y[t]) / 9.0f;
+        cf[4] = f_clamp((cost_f / static_cast<float>(sci_rate)) / 30.0f, 0.0f, 2.0f);
+        cf[5] = (cur_tech == t) ? 1.0f : 0.0f;
+        cf[6] = (t == 66 || t == 71 || t == 76 || t == 78) ? 1.0f : 0.0f;
+        cf[7] = static_cast<float>(t) / 80.0f;
+        slot++;
+    }
+
+    // Always-legal fallback at slot K-1 (auto-pick lowest legal tech / skip)
+    int32_t skip_k = K - 1;
+    cm_base[skip_k] = 1;
+    cv_base[skip_k] = VERB_SKIP;
+    ck_base[skip_k] = ACT_SKIP;
+    cf_base[skip_k * cf_dim + 15] = 1.0f;
+}
+
+CIVRL_HD void build_city_production_candidates_device(
+    const CivRLBatchView& v,
+    const CivRLObsView& obs,
+    int32_t b,
+    int32_t city_idx
+) {
+    int32_t p = i_clamp(v.active_player[b], 0, v.num_players - 1);
+    int32_t K = obs.max_cands;
+    int32_t af_dim = obs.eff_act_feat_dim();
+    int32_t cf_dim = obs.eff_cand_feat_dim();
+
+    const uint8_t* wm_base = obs.world_mask + static_cast<int64_t>(b) * WORLD_TOKENS;
+    const int64_t* wqr_base = obs.world_hex_qr + static_cast<int64_t>(b) * WORLD_TOKENS * 2;
+
+    float* af = obs.act_feat + static_cast<int64_t>(b) * af_dim;
+    int64_t* aqr = obs.act_qr + static_cast<int64_t>(b) * 2;
+    int64_t* sid = obs.sub_id + b;
+
+    float* cf_base = obs.cand_feat + static_cast<int64_t>(b) * K * cf_dim;
+    int64_t* cv_base = obs.cand_verb + static_cast<int64_t>(b) * K;
+    int64_t* cp_base = obs.cand_ptr + static_cast<int64_t>(b) * K;
+    int64_t* cqr_base = obs.cand_rel_qr + static_cast<int64_t>(b) * K * 2;
+    uint8_t* cm_base = obs.cand_mask + static_cast<int64_t>(b) * K;
+    int64_t* ck_base = obs.cand_kind + static_cast<int64_t>(b) * K;
+    int64_t* ctt_base = obs.cand_target_tile + static_cast<int64_t>(b) * K;
+    int64_t* ctu_base = obs.cand_target_unit + static_cast<int64_t>(b) * K;
+    int64_t* ctc_base = obs.cand_target_city + static_cast<int64_t>(b) * K;
+
+    for (int32_t f = 0; f < af_dim; ++f) af[f] = 0.0f;
+    aqr[0] = -1; aqr[1] = -1;
+    *sid = SUB_CITY_PRODUCTION;
+
+    for (int32_t k = 0; k < K; ++k) {
+        cv_base[k] = VERB_SKIP;
+        cp_base[k] = -1;
+        cqr_base[2 * k] = NON_SPATIAL_REL_SENTINEL + 999;
+        cqr_base[2 * k + 1] = NON_SPATIAL_REL_SENTINEL + 999;
+        cm_base[k] = 0;
+        ck_base[k] = ACT_SKIP;
+        ctt_base[k] = -1;
+        ctu_base[k] = -1;
+        ctc_base[k] = -1;
+        float* row = cf_base + k * cf_dim;
+        for (int32_t f = 0; f < cf_dim; ++f) row[f] = 0.0f;
+    }
+
+    bool valid_city = (city_idx >= 0 && city_idx < v.max_cities);
+    int32_t co = valid_city ? v.city_off(b, city_idx) : 0;
+    if (valid_city && v.c_alive[co] && v.c_owner[co] == p) {
+        int32_t cq, cr;
+        bnw_offset_to_axial(v.c_x[co], v.c_y[co], cq, cr);
+        aqr[0] = cq;
+        aqr[1] = cr;
+        int32_t c_prod = i_max(1, static_cast<int32_t>(v.c_prod[co]));
+
+        int32_t city_world_ptr = -1;
+        for (int32_t j = 0; j < COUNT_OWN_CITY; ++j) {
+            int32_t wslot = SLOT_OWN_CITY_START + j;
+            if (wm_base[wslot] != 0 && wqr_base[2 * wslot] == cq && wqr_base[2 * wslot + 1] == cr) {
+                city_world_ptr = wslot;
+                break;
+            }
+        }
+
+        af[0] = f_log1p_norm(static_cast<float>(v.c_pop[co]), 3.5f);
+        af[1] = f_log1p_norm(static_cast<float>(v.c_food[co]), 4.0f);
+        af[2] = f_log1p_norm(static_cast<float>(c_prod), 4.5f);
+        af[3] = f_log1p_norm(static_cast<float>(v.c_gold[co]), 4.5f);
+        af[4] = f_log1p_norm(static_cast<float>(v.c_sci[co]), 4.5f);
+        af[5] = f_clamp(static_cast<float>(v.c_hp[co]) / static_cast<float>(BNWDefines::MAX_CITY_HP), 0.0f, 1.0f);
+        af[6] = v.c_is_cap[co] ? 1.0f : 0.0f;
+        af[7] = f_log1p_norm(static_cast<float>(v.c_build_prog[co]), 7.5f);
+        af[15] = static_cast<float>(SUB_CITY_PRODUCTION) / 15.0f;
+
+        // Prioritize Space Race Projects -> Strategic Buildings -> Civilian/Highest-Era Units
+        static constexpr int8_t PROD_ORDER[NUM_BUILD_ITEMS] = {
+            21, 22,                         // Apollo Program, Spaceship Part
+            19, 18, 17, 16, 15, 20, 14,     // Research Lab, Factory, University, Workshop, Market, Colosseum, Barracks
+            8,  7,  9,  6,                  // Library, Granary, Walls, Monument
+            10, 5,                          // Worker, Settler
+            13, 12, 11, 4, 3, 2, 1, 0       // Musketman -> Warrior
+        };
+        int32_t slot = 0;
+        for (int32_t idx = 0; idx < NUM_BUILD_ITEMS && slot < K - 1; ++idx) {
+            int8_t bid = PROD_ORDER[idx];
+            if (!bnw_can_produce_item(v, b, city_idx, bid)) continue;
+            BuildItemStats item = bnw_build_item(bid);
+            cm_base[slot] = 1;
+            cv_base[slot] = (item.is_building == 2) ? VERB_PROD_PROJECT
+                          : ((item.is_building == 1) ? VERB_PROD_BUILDING : VERB_PROD_UNIT);
+            cp_base[slot] = city_world_ptr;
+            cqr_base[2 * slot] = 0;
+            cqr_base[2 * slot + 1] = 0;
+            ck_base[slot] = ACT_SET_PRODUCTION;
+            ctt_base[slot] = bid;
+            ctc_base[slot] = city_idx;
+            float* cf = cf_base + slot * cf_dim;
+            float cost_f = static_cast<float>(i_max(1, static_cast<int32_t>(item.prod_cost)));
+            cf[0] = (item.is_building == 0) ? 1.0f : 0.0f;
+            cf[1] = (item.is_building == 1) ? 1.0f : 0.0f;
+            cf[2] = (item.is_building == 2) ? 1.0f : 0.0f;
+            cf[3] = f_log1p_norm(cost_f, 7.5f);
+            cf[4] = f_clamp((cost_f / static_cast<float>(c_prod)) / 30.0f, 0.0f, 2.0f);
+            cf[5] = (v.c_build_id[co] == bid) ? 1.0f : 0.0f;
+            cf[6] = static_cast<float>(bid) / static_cast<float>(NUM_BUILD_ITEMS - 1);
+            slot++;
+        }
+    }
+
+    // Always-legal fallback at slot K-1 (keep current production)
+    int32_t skip_k = K - 1;
+    cm_base[skip_k] = 1;
+    cv_base[skip_k] = VERB_SKIP;
+    ck_base[skip_k] = ACT_SKIP;
+    ctc_base[skip_k] = city_idx;
+    cf_base[skip_k * cf_dim + 15] = 1.0f;
+}
+
+// Unified active-subsystem candidate dispatcher (shared by CPU & CUDA for 100% bit parity)
+CIVRL_HD void build_active_candidates_device(
+    const CivRLBatchView& v,
+    const CivRLObsView& obs,
+    int32_t b,
+    const int32_t* en_u_slots,
+    const int32_t* en_c_slots
+) {
+    if (v.strategic_mode != 0 && v.active_sub_id != nullptr) {
+        int8_t sub = v.active_sub_id[b];
+        if (sub == static_cast<int8_t>(SUB_TECH_CHOICE)) {
+            build_tech_choice_candidates_device(v, obs, b);
+            return;
+        }
+        if (sub == static_cast<int8_t>(SUB_CITY_PRODUCTION)) {
+            int32_t c_idx = (v.active_city != nullptr) ? v.active_city[b] : 0;
+            build_city_production_candidates_device(v, obs, b, c_idx);
+            return;
+        }
+    }
+    build_unit_candidates_device(v, obs, b, en_u_slots, en_c_slots);
 }
 
 // Unified incremental-aware observation extractor (100% bit-exact parity with CUDA k_extract_observations!)
@@ -3309,11 +4430,11 @@ CIVRL_HD void bnw_extract_observations_env(
         int32_t ou[COUNT_OWN_UNIT], eu[COUNT_ENEMY_UNIT];
         int32_t oc[COUNT_OWN_CITY], ec[COUNT_ENEMY_CITY];
         extract_world_tokens64_device(v, obs, b, ou, eu, oc, ec, false, nullptr);
-        build_unit_candidates_device(v, obs, b, eu, ec);
+        build_active_candidates_device(v, obs, b, eu, ec);
         if (v.dirty_obs_mask != nullptr) v.dirty_obs_mask[b] = 0;
         if (v.world_epoch != nullptr) v.world_epoch[b] += 1;
     } else {
-        build_unit_candidates_device(v, obs, b, nullptr, nullptr);
+        build_active_candidates_device(v, obs, b, nullptr, nullptr);
     }
 }
 
@@ -3325,6 +4446,7 @@ struct CivRLBatchStorage {
     int32_t B = 0, map_w = 0, map_h = 0, num_plots = 0, fow_words = 0;
     int32_t max_units = MAX_UNITS, max_cities = MAX_CITIES, num_players = MAX_PLAYERS;
     int32_t wrap_x = 0, combat_mode = COMBAT_MODE_BNW_RATIO, ruleset_mode = RULESET_RETAIL_BNW;
+    int32_t strategic_mode = 0;
 
     std::vector<int8_t> plot_terrain, plot_feature, plot_elevation, plot_owner, plot_improvement;
     std::vector<uint8_t> plot_river_mask;
@@ -3336,20 +4458,22 @@ struct CivRLBatchStorage {
 
     std::vector<int16_t> c_x, c_y, c_hp, c_max_hp, c_pop, c_food, c_food_stored, c_prod, c_sci, c_gold, c_build_prog, c_dmg_last;
     std::vector<int32_t> c_strength;
-    std::vector<int8_t> c_owner, c_build_id;
+    std::vector<int8_t> c_owner, c_build_id, c_orig_owner;
     std::vector<uint16_t> c_buildings;
-    std::vector<uint8_t> c_is_cap, c_alive, c_acted;
+    std::vector<uint8_t> c_is_cap, c_alive, c_acted, c_prod_chosen;
 
-    std::vector<int32_t> p_gold, p_sci, p_culture, p_score;
-    std::vector<int16_t> p_happiness, p_techs;
-    std::vector<uint8_t> p_war_mask, p_alive;
+    std::vector<int32_t> p_gold, p_sci, p_culture, p_score, p_tech_prog;
+    std::vector<int16_t> p_happiness, p_techs, p_cur_tech, p_bankrupt_turns, p_unhappy_turns, p_luxury_happiness, p_peace_turns;
+    std::vector<int8_t> p_era, p_ss_parts, p_role;
+    std::vector<uint8_t> p_war_mask, p_alive, p_apollo_done;
+    std::vector<uint64_t> p_tech_lo, p_tech_hi;
 
     std::vector<uint64_t> fow_revealed, fow_visible;
 
-    std::vector<int32_t> turn, active_player, active_unit, world_epoch;
+    std::vector<int32_t> turn, active_player, active_unit, world_epoch, active_city;
     std::vector<uint64_t> rng_state;
     std::vector<uint8_t> done, unit_overflow_flag, city_overflow_flag, dirty_fow_mask, dirty_obs_mask;
-    std::vector<int8_t> winner;
+    std::vector<int8_t> winner, victory_type, active_sub_id;
     std::vector<float> reward;
 
     void allocate(
@@ -3372,6 +4496,7 @@ struct CivRLBatchStorage {
         size_t bu = static_cast<size_t>(B) * max_units;
         size_t bc = static_cast<size_t>(B) * max_cities;
         size_t bpl = static_cast<size_t>(B) * num_players;
+        size_t bpp2 = static_cast<size_t>(B) * num_players * num_players;
         size_t bfow = static_cast<size_t>(B) * num_players * fow_words;
 
         plot_terrain.assign(bp, 0); plot_feature.assign(bp, 0); plot_elevation.assign(bp, 0);
@@ -3390,10 +4515,17 @@ struct CivRLBatchStorage {
         c_gold.assign(bc, 0); c_owner.assign(bc, -1); c_build_id.assign(bc, 0);
         c_build_prog.assign(bc, 0); c_buildings.assign(bc, 0); c_dmg_last.assign(bc, 0);
         c_is_cap.assign(bc, 0); c_alive.assign(bc, 0); c_acted.assign(bc, 0);
+        c_orig_owner.assign(bc, -1); c_prod_chosen.assign(bc, 1);
 
         p_gold.assign(bpl, 0); p_sci.assign(bpl, 0); p_culture.assign(bpl, 0);
         p_happiness.assign(bpl, 9); p_techs.assign(bpl, 0); p_score.assign(bpl, 0);
         p_war_mask.assign(bpl, 0); p_alive.assign(bpl, 0);
+        p_tech_lo.assign(bpl, 1ULL); p_tech_hi.assign(bpl, 0ULL);
+        p_cur_tech.assign(bpl, -1); p_tech_prog.assign(bpl, 0); p_era.assign(bpl, 0);
+        p_bankrupt_turns.assign(bpl, 0); p_unhappy_turns.assign(bpl, 0);
+        p_apollo_done.assign(bpl, 0); p_ss_parts.assign(bpl, 0);
+        p_luxury_happiness.assign(bpl, 0); p_role.assign(bpl, ROLE_MAJOR);
+        p_peace_turns.assign(bpp2, 0);
 
         fow_revealed.assign(bfow, 0ULL); fow_visible.assign(bfow, 0ULL);
 
@@ -3401,9 +4533,12 @@ struct CivRLBatchStorage {
         rng_state.assign(B, 0ULL); done.assign(B, 0); winner.assign(B, -1); reward.assign(B, 0.0f);
         unit_overflow_flag.assign(B, 0); city_overflow_flag.assign(B, 0);
         dirty_fow_mask.assign(B, 1); dirty_obs_mask.assign(B, 1); world_epoch.assign(B, 0);
+        victory_type.assign(B, VICTORY_NONE);
+        active_sub_id.assign(B, static_cast<int8_t>(SUB_UNIT_ORDER));
+        active_city.assign(B, -1);
     }
 
-    CivRLBatchView view(bool enable_dirty_tracking = false) {
+    CivRLBatchView view(bool enable_dirty_tracking = false, bool enable_strategic_buffers = true) {
         return CivRLBatchView{
             B, map_w, map_h, num_plots, fow_words, max_units, max_cities, num_players,
             wrap_x, combat_mode, ruleset_mode,
@@ -3424,7 +4559,25 @@ struct CivRLBatchStorage {
             unit_overflow_flag.data(), city_overflow_flag.data(),
             enable_dirty_tracking ? dirty_fow_mask.data() : nullptr,
             enable_dirty_tracking ? dirty_obs_mask.data() : nullptr,
-            enable_dirty_tracking ? world_epoch.data() : nullptr
+            enable_dirty_tracking ? world_epoch.data() : nullptr,
+            strategic_mode,
+            enable_strategic_buffers ? p_tech_lo.data() : nullptr,
+            enable_strategic_buffers ? p_tech_hi.data() : nullptr,
+            enable_strategic_buffers ? p_cur_tech.data() : nullptr,
+            enable_strategic_buffers ? p_tech_prog.data() : nullptr,
+            enable_strategic_buffers ? p_era.data() : nullptr,
+            enable_strategic_buffers ? p_bankrupt_turns.data() : nullptr,
+            enable_strategic_buffers ? p_unhappy_turns.data() : nullptr,
+            enable_strategic_buffers ? p_apollo_done.data() : nullptr,
+            enable_strategic_buffers ? p_ss_parts.data() : nullptr,
+            enable_strategic_buffers ? p_luxury_happiness.data() : nullptr,
+            enable_strategic_buffers ? p_role.data() : nullptr,
+            enable_strategic_buffers ? p_peace_turns.data() : nullptr,
+            enable_strategic_buffers ? c_orig_owner.data() : nullptr,
+            enable_strategic_buffers ? victory_type.data() : nullptr,
+            enable_strategic_buffers ? active_sub_id.data() : nullptr,
+            enable_strategic_buffers ? active_city.data() : nullptr,
+            enable_strategic_buffers ? c_prod_chosen.data() : nullptr
         };
     }
 };

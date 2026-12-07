@@ -22,12 +22,20 @@ Sections:
                  + `world_side` + `encode_world_cached`
        - Arm 4a: Full GPU-Resident Rollout Buffer + Vectorized GAE + PPO Update (zero CPU round-trip!)
        - Arm 4b: (When >=2 GPUs available) 2-GPU Actor (`cuda:0`) + Learner (`cuda:1`) split!
+       - Arm 4c: Optimized Compiled Large-Minibatch GPU PPO (`fc_gpu_rl_trainer`, BF16,
+                 fused AdamW, compact bf16/int8 rollout buffer, strict FP32 loss safeguards)
+       - Arm 4d: (When >=2 GPUs available) True 2-GPU DDP (`2xA100` both running Native CUDA Sim
+                 + DDP PPO via `torch.multiprocessing`, identical `ppo_epochs`!)
        - Arm 5: `PureCivFormerLite` (d=64, 2L) vs `PureCivFormer Deep-128` (d=128, 4L)
                 throughput + real short PPO learning-efficiency check
+  3b. Single-A100 PPO Minibatch Sweep (`256..8192`) + PyTorch Profiler Top-10 CUDA Ops
+      on the PPO backward pass (auto on CUDA, or via `--profile-ppo`).
   4. Strict Honest Accounting Table:
-       Separately reports `completed_eps/min`, `env_dec/s`, `policy_dec/s`, `ppo_samples/s`,
-       `VRAM MB`, `sim% / net% / ppo%`, and `$/1M ppo_samples` using FULL allocated VM cost
-       for BOTH `a2-highgpu-1g` ($1.85/hr Spot) AND `a2-highgpu-2g` ($3.70/hr Spot).
+       Separately reports `completed_eps/min`, `env_dec/s`, `policy_dec/s`,
+       `unique_env_samples/s`, `opt_samples/s`, `grad_updates/s`,
+       `VRAM MB`, `sim% / net% / ppo%`, 2-GPU DDP scaling & cost efficiency, and
+       `$/1M ppo_samples` using FULL allocated VM cost for BOTH `a2-highgpu-1g` ($1.85/hr Spot)
+       AND `a2-highgpu-2g` ($3.70/hr Spot).
 
 Usage:
     .venv/bin/python3 scripts/bench_civrl_e2e_cuda.py --device cpu --smoke
@@ -63,6 +71,11 @@ from civ_ai.civ5.models.pure_civformer import (
     load_cvfc_binary,
     make_pure_civformer_lite,
     world_side_to_rel_matrix,
+)
+from civ_ai.civ5.training.fc_gpu_rl_trainer import (
+    GPUOnDevicePPOTrainer,
+    GPURLConfig,
+    launch_ddp_training,
 )
 
 # Full allocated GCP Spot VM hourly rates (never fractional GPU pricing!)
@@ -108,6 +121,38 @@ class E2EArmRow:
     usd_per_1m_policy_1g: float
     overflow_eps: int
     note: str = ""
+    ppo_epochs: int = 0
+    unique_env_samples_s: float = 0.0
+    opt_samples_s: float = 0.0
+    grad_updates_s: float = 0.0
+    speedup_vs_1gpu: Optional[float] = None
+    cost_efficiency_ratio: Optional[float] = None
+
+
+@dataclass
+class MinibatchSweepRow:
+    scenario: str
+    device: str
+    minibatch_size: int
+    buffer_n: int
+    ppo_epochs: int
+    elapsed_s: float
+    opt_samples_s: float
+    grad_updates_s: float
+    ms_per_grad_step: float
+    vram_mb: float
+    compiled: bool
+    status: str = "OK"
+
+
+@dataclass
+class ProfilerOpRow:
+    name: str
+    self_cuda_ms: float
+    cuda_total_ms: float
+    self_cpu_ms: float
+    calls: int
+    pct_self: float
 
 
 @dataclass
@@ -487,11 +532,17 @@ def _make_arm_row(
     net_s: float,
     ppo_s: float,
     note: str = "",
+    ppo_epochs: int = 0,
+    grad_updates: int = 0,
+    speedup_vs_1gpu: Optional[float] = None,
+    cost_efficiency_ratio: Optional[float] = None,
 ) -> E2EArmRow:
     total_accounted = max(1e-9, sim_s + net_s + ppo_s)
     env_dec_s = counters["env_steps"] / elapsed_s
     policy_dec_s = counters["policy_decisions"] / elapsed_s
     ppo_samples_s = ppo_samples / elapsed_s if ppo_samples > 0 else 0.0
+    opt_samples_s = (ppo_samples * max(1, ppo_epochs)) / elapsed_s if ppo_samples > 0 else 0.0
+    grad_updates_s = grad_updates / elapsed_s if grad_updates > 0 else 0.0
     eps_min = (counters["completed_episodes"] / elapsed_s) * 60.0
     return E2EArmRow(
         arm=arm,
@@ -513,6 +564,12 @@ def _make_arm_row(
         usd_per_1m_policy_1g=_usd_per_1m(policy_dec_s, COST_A2_HIGHGPU_1G_USD_HR) or 0.0,
         overflow_eps=counters["overflow_episodes"],
         note=note,
+        ppo_epochs=ppo_epochs,
+        unique_env_samples_s=ppo_samples_s,
+        opt_samples_s=opt_samples_s,
+        grad_updates_s=grad_updates_s,
+        speedup_vs_1gpu=speedup_vs_1gpu,
+        cost_efficiency_ratio=cost_efficiency_ratio,
     )
 
 
@@ -740,7 +797,7 @@ def _ppo_update_from_batch(
     clip_eps: float = 0.2,
     vf_coef: float = 0.5,
     ent_coef: float = 0.01,
-) -> Tuple[float, int]:
+) -> Tuple[float, int, int]:
     """Run clipped PPO + HL-Gauss critic update strictly on `valid_mask` (non-overflow) samples."""
     T, B = batch["actions"].shape
     N = T * B
@@ -771,7 +828,8 @@ def _ppo_update_from_batch(
     adv_norm = ((adv - adv_mean) / (adv_var.sqrt() + 1e-6)) * valid
 
     mb = max(1, min(minibatch_size, N))
-    last_loss = 0.0
+    loss_acc = torch.zeros((), dtype=torch.float32, device=device)
+    n_grad_updates = 0
     model.train()
     for _ in range(ppo_epochs):
         perm = torch.randperm(N, device=device)
@@ -798,37 +856,40 @@ def _ppo_update_from_batch(
                     world_summary=getattr(model, "_last_pma_summary", None),
                 )
 
-            # Policy surrogate & entropy in FP32
-            legal = cm[idx].bool()
-            any_l = legal.any(dim=-1, keepdim=True)
-            safe_l = torch.where(any_l, legal, torch.ones_like(legal))
-            lp_all = F.log_softmax(logits.float().masked_fill(~safe_l, -1e9), dim=-1)
-            probs = lp_all.exp()
-            new_lp = lp_all.gather(1, act[idx].unsqueeze(1)).squeeze(1)
-            ent = -torch.where(legal, probs * lp_all, torch.zeros_like(probs)).sum(dim=-1)
+            # Policy surrogate & entropy in strict FP32
+            with torch.amp.autocast(device_type=device.type, enabled=False):
+                legal = cm[idx].bool()
+                any_l = legal.any(dim=-1, keepdim=True)
+                safe_l = torch.where(any_l, legal, torch.ones_like(legal))
+                lp_all = F.log_softmax(logits.float().masked_fill(~safe_l, -1e9), dim=-1)
+                probs = lp_all.exp()
+                new_lp = lp_all.gather(1, act[idx].unsqueeze(1)).squeeze(1)
+                ent = -torch.where(legal, probs * lp_all, torch.zeros_like(probs)).sum(dim=-1)
 
-            ratio = (new_lp - old_lp[idx]).clamp(-10.0, 10.0).exp()
-            a_mb = adv_norm[idx]
-            surr1 = ratio * a_mb
-            surr2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * a_mb
-            policy_loss = -(torch.minimum(surr1, surr2) * m_valid).sum() / m_denom
-            entropy_loss = -(ent * m_valid).sum() / m_denom
+                ratio = (new_lp - old_lp[idx].float()).clamp(-10.0, 10.0).exp()
+                a_mb = adv_norm[idx].float()
+                surr1 = ratio * a_mb
+                surr2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * a_mb
+                policy_loss = -(torch.minimum(surr1, surr2) * m_valid).sum() / m_denom
+                entropy_loss = -(ent * m_valid).sum() / m_denom
 
-            # HL-Gauss distributional critic loss (clamped to V_WIN support [-1.25, 1.25])
-            v_loss = hl_gauss_loss(
-                critic["v_win_logits"],
-                ret[idx].clamp(-1.25, 1.25),
-                model.training_heads.win_supports,
-                model.training_heads.win_sigma,
-                mask=m_valid,
-            )
-            loss = policy_loss + vf_coef * v_loss + ent_coef * entropy_loss
+                # HL-Gauss distributional critic loss (clamped to V_WIN support [-1.25, 1.25])
+                v_loss = hl_gauss_loss(
+                    critic["v_win_logits"].float(),
+                    ret[idx].float().clamp(-1.25, 1.25),
+                    model.training_heads.win_supports,
+                    model.training_heads.win_sigma,
+                    mask=m_valid,
+                )
+                loss = policy_loss + vf_coef * v_loss + ent_coef * entropy_loss
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
-            last_loss = float(loss.detach().item())
+            n_grad_updates += 1
+            loss_acc.add_(loss.detach())
 
-    return last_loss, int(valid.sum().item())
+    last_loss = float(loss_acc.item()) / float(max(1, n_grad_updates))
+    return last_loss, int(valid.sum().item()), n_grad_updates
 
 
 def run_gpu_ppo_arm(
@@ -838,6 +899,7 @@ def run_gpu_ppo_arm(
     batch_size: int,
     rollout_len: int,
     ppo_updates: int,
+    ppo_epochs: int = 2,
     device: torch.device,
     use_bf16: bool,
     model_factory=PureCivFormer,
@@ -865,6 +927,7 @@ def run_gpu_ppo_arm(
     net_time = 0.0
     ppo_time = 0.0
     total_ppo_samples = 0
+    total_grad_updates = 0
     update_mean_rewards: List[float] = []
     update_losses: List[float] = []
 
@@ -962,14 +1025,15 @@ def run_gpu_ppo_arm(
             "old_logp": buf.old_logp, "advantages": buf.advantages,
             "returns": buf.returns, "valid_mask": buf.valid_mask,
         }
-        loss_val, n_valid = _ppo_update_from_batch(
+        loss_val, n_valid, n_grad = _ppo_update_from_batch(
             model, optimizer, batch,
             map_w=map_w, device=net_dev, use_bf16=use_bf16,
-            ppo_epochs=2, minibatch_size=max(64, batch_size),
+            ppo_epochs=ppo_epochs, minibatch_size=max(64, batch_size),
         )
         _sync(net_dev)
         ppo_time += time.perf_counter() - t_p0
         total_ppo_samples += n_valid
+        total_grad_updates += n_grad
         update_losses.append(loss_val)
 
     _sync(sim_dev)
@@ -995,7 +1059,9 @@ def run_gpu_ppo_arm(
         sim_s=sim_time,
         net_s=net_time,
         ppo_s=ppo_time,
-        note=f"{ppo_updates}x(T={rollout_len},2ep)",
+        note=f"{ppo_updates}x(T={rollout_len},{ppo_epochs}ep,mb={max(64, batch_size)})",
+        ppo_epochs=ppo_epochs,
+        grad_updates=total_grad_updates,
     )
     r0 = update_mean_rewards[0] if update_mean_rewards else 0.0
     r1 = update_mean_rewards[-1] if update_mean_rewards else 0.0
@@ -1029,6 +1095,7 @@ def run_2gpu_actor_learner_arm(
     batch_size: int,
     rollout_len: int,
     ppo_updates: int,
+    ppo_epochs: int = 2,
     use_bf16: bool = True,
 ) -> E2EArmRow:
     """Arm 4b: 2-GPU Actor (`cuda:0`) + Learner (`cuda:1`) split on `a2-highgpu-2g`."""
@@ -1057,6 +1124,7 @@ def run_2gpu_actor_learner_arm(
     net_time = 0.0
     ppo_time = 0.0
     total_ppo_samples = 0
+    total_grad_updates = 0
 
     env.reset_counters()
     torch.cuda.synchronize(dev_actor)
@@ -1133,10 +1201,10 @@ def run_2gpu_actor_learner_arm(
                 )["v_win"]
         buf.compute_gae(last_v)
         learner_batch = buf.to_device_async(dev_learner)
-        _, n_valid = _ppo_update_from_batch(
+        _, n_valid, n_grad = _ppo_update_from_batch(
             learner_model, optimizer, learner_batch,
             map_w=map_w, device=dev_learner, use_bf16=use_bf16,
-            ppo_epochs=2, minibatch_size=max(64, batch_size),
+            ppo_epochs=ppo_epochs, minibatch_size=max(64, batch_size),
         )
         # P2P weight sync learner (cuda:1) -> actor (cuda:0)
         with torch.no_grad():
@@ -1146,6 +1214,7 @@ def run_2gpu_actor_learner_arm(
         torch.cuda.synchronize(dev_learner)
         ppo_time += time.perf_counter() - t_p0
         total_ppo_samples += n_valid
+        total_grad_updates += n_grad
 
     elapsed = max(1e-6, time.perf_counter() - t_start)
     vram_total_mb = (
@@ -1165,11 +1234,341 @@ def run_2gpu_actor_learner_arm(
         sim_s=sim_time,
         net_s=net_time,
         ppo_s=ppo_time,
-        note="a2-highgpu-2g P2P",
+        note=f"a2-highgpu-2g P2P ({ppo_epochs}ep)",
+        ppo_epochs=ppo_epochs,
+        grad_updates=total_grad_updates,
     )
     del env, actor_model, learner_model, optimizer, buf
     gc.collect()
     return row
+
+
+def run_optimized_gpu_ppo_arm(
+    *,
+    scenario: str,
+    batch_size: int,
+    rollout_len: int,
+    ppo_updates: int,
+    ppo_epochs: int,
+    minibatch_size: int,
+    device: torch.device,
+    use_bf16: bool,
+    use_compile: bool,
+) -> E2EArmRow:
+    """Arm 4c: Optimized Compiled Large-Minibatch GPU PPO (`fc_gpu_rl_trainer`, BF16,
+    fused AdamW, compact bf16/int8 rollout buffer, strict FP32 loss safeguards, identical `ppo_epochs`).
+    """
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)
+
+    cfg = GPURLConfig(
+        scenario=scenario,
+        model_arch="deep128",
+        batch_size=batch_size,
+        rollout_len=rollout_len,
+        num_updates=ppo_updates,
+        ppo_epochs=ppo_epochs,
+        minibatch_size=minibatch_size,
+        use_bf16=use_bf16,
+        use_compile=use_compile,
+        seed=4041,
+    )
+    trainer = GPUOnDevicePPOTrainer(cfg, device=device)
+
+    # Warmup 1 update when compiling so graph capture is excluded from steady-state rate
+    if trainer.compiled:
+        trainer.collect_rollout()
+        trainer.ppo_update_from_buffer()
+        trainer.env.reset_counters()
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+
+    _sync(trainer.sim_device)
+    _sync(trainer.device)
+    t0 = time.perf_counter()
+    history = trainer.train(ppo_updates)
+    _sync(trainer.sim_device)
+    _sync(trainer.device)
+    elapsed = max(1e-6, time.perf_counter() - t0)
+
+    counters = {
+        "env_steps": sum(int(h["env_steps"]) for h in history),
+        "policy_decisions": sum(int(h["policy_decisions"]) for h in history),
+        "completed_episodes": sum(int(h["completed_episodes"]) for h in history),
+        "overflow_episodes": sum(int(h["overflow_episodes"]) for h in history),
+    }
+    tot_unique = sum(int(h["unique_env_samples"]) for h in history)
+    tot_grad = sum(int(h["grad_updates"]) for h in history)
+    sim_s = sum(float(h["sim_s"]) for h in history)
+    net_s = sum(float(h["rollout_s"]) for h in history)
+    ppo_s = sum(float(h["ppo_s"]) for h in history)
+    vram_mb = _measure_vram_mb(
+        trainer.device,
+        env=trainer.env if trainer.sim_device == trainer.device else None,
+        models=(trainer.model,),
+        extra_bytes=trainer.buffer.nbytes(),
+    )
+    eff_mb = min(minibatch_size, batch_size * rollout_len)
+    note = f"mb={eff_mb},{ppo_epochs}ep,{'comp' if trainer.compiled else 'eager'},{'fused' if trainer.fused_adamw else 'std'}"
+    row = _make_arm_row(
+        arm="4c: Opt Compiled Large-MB GPU PPO",
+        scenario=scenario,
+        device=f"sim:{trainer.sim_device}/ppo:{trainer.device}",
+        batch_size=batch_size,
+        steps=rollout_len * ppo_updates,
+        elapsed_s=elapsed,
+        counters=counters,
+        ppo_samples=tot_unique,
+        vram_mb=vram_mb,
+        sim_s=sim_s,
+        net_s=net_s,
+        ppo_s=ppo_s,
+        note=note,
+        ppo_epochs=ppo_epochs,
+        grad_updates=tot_grad,
+    )
+    del trainer
+    gc.collect()
+    return row
+
+
+def run_2gpu_ddp_arm(
+    *,
+    scenario: str,
+    batch_size_per_gpu: int,
+    rollout_len: int,
+    ppo_updates: int,
+    ppo_epochs: int,
+    minibatch_size: int,
+    use_bf16: bool,
+    use_compile: bool,
+    baseline_1gpu_row: Optional[E2EArmRow] = None,
+) -> E2EArmRow:
+    """Arm 4d: True 2-GPU DDP (`2xA100` BOTH running Native CUDA Sim + DDP PPO via `torch.multiprocessing`)."""
+    cfg = GPURLConfig(
+        scenario=scenario,
+        model_arch="deep128",
+        batch_size=batch_size_per_gpu,
+        rollout_len=rollout_len,
+        num_updates=ppo_updates,
+        ppo_epochs=ppo_epochs,
+        minibatch_size=minibatch_size,
+        use_bf16=use_bf16,
+        use_compile=use_compile,
+        seed=5055,
+    )
+    res = launch_ddp_training(cfg, world_size=2, use_cuda=True)
+    history = res["history"]
+    elapsed = max(1e-6, float(res["wall_s"]))
+    counters = {
+        "env_steps": sum(int(h["env_steps"]) for h in history),
+        "policy_decisions": sum(int(h["policy_decisions"]) for h in history),
+        "completed_episodes": sum(int(h["completed_episodes"]) for h in history),
+        "overflow_episodes": sum(int(h["overflow_episodes"]) for h in history),
+    }
+    tot_unique = sum(int(h["unique_env_samples"]) for h in history)
+    tot_grad = sum(int(h["grad_updates"]) for h in history)
+    sim_s = sum(float(h["sim_s"]) for h in history)
+    net_s = sum(float(h["rollout_s"]) for h in history)
+    ppo_s = sum(float(h["ppo_s"]) for h in history)
+
+    uniq_s = tot_unique / elapsed
+    speedup: Optional[float] = None
+    cost_eff: Optional[float] = None
+    if baseline_1gpu_row is not None and baseline_1gpu_row.unique_env_samples_s > 0.0:
+        speedup = uniq_s / baseline_1gpu_row.unique_env_samples_s
+        cost_eff = speedup / (COST_A2_HIGHGPU_2G_USD_HR / COST_A2_HIGHGPU_1G_USD_HR)
+
+    eff_mb = min(minibatch_size, batch_size_per_gpu * rollout_len)
+    note = (
+        f"2xDDP B={batch_size_per_gpu}/gpu,mb={eff_mb},{ppo_epochs}ep,"
+        f"{'comp' if res['compiled'] else 'eager'}"
+    )
+    return _make_arm_row(
+        arm="4d: 2-GPU DDP (2xSim + NCCL PPO)",
+        scenario=scenario,
+        device="cuda:0+cuda:1(DDP)",
+        batch_size=batch_size_per_gpu * 2,
+        steps=rollout_len * ppo_updates,
+        elapsed_s=elapsed,
+        counters=counters,
+        ppo_samples=tot_unique,
+        vram_mb=float(res["total_vram_mb"]),
+        sim_s=sim_s,
+        net_s=net_s,
+        ppo_s=ppo_s,
+        note=note,
+        ppo_epochs=ppo_epochs,
+        grad_updates=tot_grad,
+        speedup_vs_1gpu=speedup,
+        cost_efficiency_ratio=cost_eff,
+    )
+
+
+# ============================================================================
+# Section 3b: Single-A100 PPO Minibatch Sweep + Top-10 CUDA Profiler Ops
+# ============================================================================
+
+def run_ppo_minibatch_sweep_and_profiler(
+    *,
+    scenario: str,
+    device: torch.device,
+    use_bf16: bool,
+    use_compile: bool,
+    ppo_epochs: int,
+    smoke: bool,
+) -> Tuple[List[MinibatchSweepRow], List[ProfilerOpRow]]:
+    """Sweep PPO minibatch sizes (`256, 512, 1024, 2048, 4096, 8192` on CUDA) and
+    profile Top-10 CUDA/CPU ops on the PPO backward pass.
+    """
+    print("\n" + "=" * 88)
+    print(f"SECTION 3b: PPO MINIBATCH SWEEP & BACKWARD-PASS TOP-10 PROFILER ON {device} ({scenario})")
+    print("=" * 88)
+
+    if device.type == "cuda" and not smoke:
+        batch_size = 512
+        rollout_len = 16  # N = 8192 exact buffer
+        mb_grid = [256, 512, 1024, 2048, 4096, 8192]
+        prof_mb = 2048
+    else:
+        batch_size = 16
+        rollout_len = 8   # N = 128 on CPU/smoke
+        mb_grid = [32, 64, 128]
+        prof_mb = 64
+
+    sweep_rows: List[MinibatchSweepRow] = []
+    base_cfg = GPURLConfig(
+        scenario=scenario,
+        model_arch="deep128",
+        batch_size=batch_size,
+        rollout_len=rollout_len,
+        num_updates=1,
+        ppo_epochs=ppo_epochs,
+        minibatch_size=mb_grid[0],
+        use_bf16=use_bf16,
+        use_compile=use_compile,
+        seed=7070,
+    )
+    trainer = GPUOnDevicePPOTrainer(base_cfg, device=device)
+    trainer.collect_rollout()
+    buffer_n = batch_size * rollout_len
+
+    for mb in mb_grid:
+        if mb > buffer_n:
+            continue
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats(device)
+        trainer.minibatch_size = mb
+        try:
+            trainer.ppo_update_from_buffer()
+            _sync(device)
+
+            t0 = time.perf_counter()
+            stats = trainer.ppo_update_from_buffer()
+            _sync(device)
+            elapsed = max(1e-6, time.perf_counter() - t0)
+            vram_mb = _measure_vram_mb(
+                device,
+                env=trainer.env if trainer.sim_device == device else None,
+                models=(trainer.model,),
+                extra_bytes=trainer.buffer.nbytes(),
+            )
+            opt_s = stats["opt_samples"] / elapsed
+            grad_s = stats["grad_updates"] / elapsed
+            ms_step = (elapsed / max(1, stats["grad_updates"])) * 1000.0
+            row = MinibatchSweepRow(
+                scenario=scenario,
+                device=str(device),
+                minibatch_size=mb,
+                buffer_n=buffer_n,
+                ppo_epochs=ppo_epochs,
+                elapsed_s=elapsed,
+                opt_samples_s=opt_s,
+                grad_updates_s=grad_s,
+                ms_per_grad_step=ms_step,
+                vram_mb=vram_mb,
+                compiled=trainer.compiled,
+            )
+            sweep_rows.append(row)
+            print(
+                f"  mb={mb:>5} (N={buffer_n}, {ppo_epochs}ep) | {opt_s:>10,.0f} opt_smp/s | "
+                f"{grad_s:>6.1f} grad_upd/s | {ms_step:>6.2f} ms/step | VRAM={vram_mb:>7.1f} MB"
+            )
+        except RuntimeError as exc:
+            if "out of memory" in str(exc).lower():
+                sweep_rows.append(
+                    MinibatchSweepRow(
+                        scenario=scenario, device=str(device), minibatch_size=mb,
+                        buffer_n=buffer_n, ppo_epochs=ppo_epochs, elapsed_s=0.0,
+                        opt_samples_s=0.0, grad_updates_s=0.0, ms_per_grad_step=0.0,
+                        vram_mb=0.0, compiled=trainer.compiled, status="OOM",
+                    )
+                )
+                print(f"  mb={mb:>5} | OOM")
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+            else:
+                raise
+
+    # PyTorch Profiler Top-10 Ops on PPO Backward Pass
+    prof_rows: List[ProfilerOpRow] = []
+    trainer.minibatch_size = min(prof_mb, buffer_n)
+    trainer.cfg.ppo_epochs = 1
+    trainer.ppo_update_from_buffer()
+    _sync(device)
+
+    activities = [torch.profiler.ProfilerActivity.CPU]
+    if device.type == "cuda":
+        activities.append(torch.profiler.ProfilerActivity.CUDA)
+
+    with torch.profiler.profile(activities=activities, record_shapes=False) as prof:
+        trainer.ppo_update_from_buffer()
+        _sync(device)
+
+    events = prof.key_averages()
+    sort_cuda = device.type == "cuda"
+
+    def _self_cuda_us(evt: Any) -> float:
+        return float(getattr(evt, "self_device_time_total", getattr(evt, "self_cuda_time_total", 0.0)))
+
+    def _total_cuda_us(evt: Any) -> float:
+        return float(getattr(evt, "device_time_total", getattr(evt, "cuda_time_total", 0.0)))
+
+    total_self_us = max(
+        1.0,
+        sum(_self_cuda_us(e) if sort_cuda else float(e.self_cpu_time_total) for e in events),
+    )
+    ranked = sorted(
+        events,
+        key=lambda e: (_self_cuda_us(e) if sort_cuda else float(e.self_cpu_time_total)),
+        reverse=True,
+    )[:10]
+
+    print(f"\n  Top-10 PyTorch Profiler Ops (PPO Forward+Backward+AdamW, mb={trainer.minibatch_size}):")
+    print(f"  {'Op Name':<44} | {'Self CUDA ms':>12} | {'Tot CUDA ms':>11} | {'Self CPU ms':>11} | {'Calls':>6} | {'Self %':>6}")
+    print("  " + "-" * 105)
+    for e in ranked:
+        sc = _self_cuda_us(e) / 1000.0
+        tc = _total_cuda_us(e) / 1000.0
+        sp = float(e.self_cpu_time_total) / 1000.0
+        pct = 100.0 * ((_self_cuda_us(e) if sort_cuda else float(e.self_cpu_time_total)) / total_self_us)
+        prof_rows.append(
+            ProfilerOpRow(
+                name=str(e.key),
+                self_cuda_ms=sc,
+                cuda_total_ms=tc,
+                self_cpu_ms=sp,
+                calls=int(e.count),
+                pct_self=pct,
+            )
+        )
+        print(f"  {str(e.key)[:44]:<44} | {sc:>12.2f} | {tc:>11.2f} | {sp:>11.2f} | {int(e.count):>6} | {pct:>5.1f}%")
+
+    del trainer
+    gc.collect()
+    return sweep_rows, prof_rows
 
 
 # ============================================================================
@@ -1180,34 +1579,42 @@ def print_honest_accounting_table(
     e2e_rows: List[E2EArmRow],
     learn_rows: List[LearningEfficiencyRow],
 ) -> None:
-    print("\n" + "=" * 148)
+    print("\n" + "=" * 172)
     print("SECTION 4: STRICT HONEST END-TO-END ACCOUNTING TABLE (FULL ALLOCATED VM COST)")
     print(
         f"  Pricing basis: a2-highgpu-1g (1x A100 Spot) = ${COST_A2_HIGHGPU_1G_USD_HR:.2f}/hr | "
         f"a2-highgpu-2g (2x A100 Spot full VM) = ${COST_A2_HIGHGPU_2G_USD_HR:.2f}/hr"
     )
-    print("=" * 148)
+    print("=" * 172)
     hdr = (
-        f"{'Arm':<36} | {'Scenario':<18} | {'B':>5} | {'eps/min':>8} | "
-        f"{'env_dec/s':>10} | {'pol_dec/s':>10} | {'ppo_smp/s':>10} | "
+        f"{'Arm':<36} | {'Scenario':<18} | {'B':>5} | {'eps/min':>7} | "
+        f"{'env_dec/s':>9} | {'uniq_smp/s':>10} | {'opt_smp/s':>10} | {'grad_u/s':>8} | "
         f"{'VRAM MB':>8} | {'sim/net/ppo %':>15} | {'$/1M(1g)':>9} | {'$/1M(2g)':>9}"
     )
     print(hdr)
     print("-" * len(hdr))
     for r in e2e_rows:
-        ppo_s_str = f"{r.ppo_samples_s:>10,.0f}" if r.ppo_samples_s > 0 else f"{'N/A (inf)':>10}"
+        uniq_str = f"{r.unique_env_samples_s:>10,.0f}" if r.unique_env_samples_s > 0 else f"{'N/A (inf)':>10}"
+        opt_str = f"{r.opt_samples_s:>10,.0f}" if r.opt_samples_s > 0 else f"{'N/A':>10}"
+        grad_str = f"{r.grad_updates_s:>8.1f}" if r.grad_updates_s > 0 else f"{'N/A':>8}"
         c1_str = f"${r.usd_per_1m_ppo_1g:>8.4f}" if r.usd_per_1m_ppo_1g is not None else f"{'N/A':>9}"
         c2_str = f"${r.usd_per_1m_ppo_2g:>8.4f}" if r.usd_per_1m_ppo_2g is not None else f"{'N/A':>9}"
         brk = f"{r.sim_pct:4.1f}/{r.net_pct:4.1f}/{r.ppo_pct:4.1f}"
         print(
-            f"{r.arm:<36} | {r.scenario:<18} | {r.batch_size:>5} | {r.completed_eps_min:>8.1f} | "
-            f"{r.env_dec_s:>10,.0f} | {r.policy_dec_s:>10,.0f} | {ppo_s_str} | "
+            f"{r.arm:<36} | {r.scenario:<18} | {r.batch_size:>5} | {r.completed_eps_min:>7.1f} | "
+            f"{r.env_dec_s:>9,.0f} | {uniq_str} | {opt_str} | {grad_str} | "
             f"{r.vram_mb:>8.1f} | {brk:>15} | {c1_str} | {c2_str}"
         )
     print("-" * len(hdr))
     print("  Note: `eps/min` counts ONLY genuinely completed episodes (never extrapolated).")
-    print("        `ppo_smp/s` counts ONLY non-overflow valid samples trained by PPO; inference-only arms show N/A.")
+    print("        `uniq_smp/s` = valid non-overflow unique env samples/s; `opt_smp/s` = uniq * ppo_epochs; `grad_u/s` = optimizer steps/s.")
     print("        Overflow-filtered episodes across all arms: " + str(sum(r.overflow_eps for r in e2e_rows)))
+    ddp_rows = [r for r in e2e_rows if r.speedup_vs_1gpu is not None]
+    for dr in ddp_rows:
+        print(
+            f"  [2-GPU DDP Scaling | {dr.scenario}] speedup_vs_1gpu={dr.speedup_vs_1gpu:.2f}x | "
+            f"cost_efficiency_ratio={dr.cost_efficiency_ratio:.2f}x (1.00x = linear 2.0x scaling on 2x VM price)"
+        )
 
     if learn_rows:
         print("\n" + "=" * 124)
@@ -1243,6 +1650,9 @@ def main() -> int:
     ap.add_argument("--steps", type=int, default=None)
     ap.add_argument("--rollout-len", type=int, default=None)
     ap.add_argument("--ppo-updates", type=int, default=None)
+    ap.add_argument("--ppo-epochs", type=int, default=2, help="Identical PPO epochs across Arms 4a/4b/4c/4d/5")
+    ap.add_argument("--opt-minibatch", type=int, default=None, help="Minibatch size for Arm 4c/4d (default 2048 CUDA / 64 CPU)")
+    ap.add_argument("--profile-ppo", action="store_true", help="Run PPO minibatch sweep + Top-10 profiler ops")
     ap.add_argument("--skip-compile", action="store_true", help="Skip torch.compile sub-arm")
     ap.add_argument("--json-out", type=str, default=None)
     args = ap.parse_args()
@@ -1254,6 +1664,8 @@ def main() -> int:
     steps = args.steps if args.steps is not None else (6 if args.smoke else 32)
     rollout_len = args.rollout_len if args.rollout_len is not None else (4 if args.smoke else 16)
     ppo_updates = args.ppo_updates if args.ppo_updates is not None else (2 if args.smoke else 6)
+    ppo_epochs = max(1, int(args.ppo_epochs))
+    opt_mb = args.opt_minibatch if args.opt_minibatch is not None else (2048 if accel_dev.type == "cuda" and not args.smoke else 64)
     b_l2 = args.batch_size_l2 if args.batch_size_l2 is not None else (16 if args.smoke else 256)
     b_6civ = args.batch_size_6civ if args.batch_size_6civ is not None else (8 if args.smoke else 64)
 
@@ -1334,36 +1746,86 @@ def main() -> int:
         e2e_rows.append(r3c)
         print(f"  [Arm 3c] {r3c.policy_dec_s:,.0f} pol_dec/s | VRAM={r3c.vram_mb:.1f} MB | {r3c.note}")
 
-        # Arm 4a: Full GPU-Resident Rollout Buffer + GAE + PPO (Deep-128)
+        # Arm 4a: Full GPU-Resident Rollout Buffer + GAE + PPO (Deep-128 baseline)
         r4a, lr_deep = run_gpu_ppo_arm(
             arm_name="4a: Resident Deep-128 Full PPO",
             scenario=scen, batch_size=B, rollout_len=rollout_len, ppo_updates=ppo_updates,
+            ppo_epochs=ppo_epochs,
             device=accel_dev, use_bf16=(accel_dev.type == "cuda"),
             model_factory=PureCivFormer, model_label="PureCivFormer Deep-128",
         )
         e2e_rows.append(r4a)
         learn_rows.append(lr_deep)
-        print(f"  [Arm 4a] {r4a.ppo_samples_s:,.0f} ppo_smp/s | sim={r4a.sim_pct:.1f}% net={r4a.net_pct:.1f}% ppo={r4a.ppo_pct:.1f}%")
+        print(
+            f"  [Arm 4a] uniq={r4a.unique_env_samples_s:,.0f}/s | opt={r4a.opt_samples_s:,.0f}/s | "
+            f"grad={r4a.grad_updates_s:.1f}/s | sim={r4a.sim_pct:.1f}% net={r4a.net_pct:.1f}% ppo={r4a.ppo_pct:.1f}%"
+        )
 
         # Arm 4b: Optional 2-GPU Actor + Learner split on a2-highgpu-2g
         if accel_dev.type == "cuda" and torch.cuda.device_count() >= 2:
             r4b = run_2gpu_actor_learner_arm(
                 scenario=scen, batch_size=B, rollout_len=rollout_len, ppo_updates=ppo_updates,
-                use_bf16=True,
+                ppo_epochs=ppo_epochs, use_bf16=True,
             )
             e2e_rows.append(r4b)
-            print(f"  [Arm 4b] 2-GPU {r4b.ppo_samples_s:,.0f} ppo_smp/s | VRAM={r4b.vram_mb:.1f} MB")
+            print(
+                f"  [Arm 4b] 2-GPU A/L uniq={r4b.unique_env_samples_s:,.0f}/s | "
+                f"opt={r4b.opt_samples_s:,.0f}/s | VRAM={r4b.vram_mb:.1f} MB"
+            )
+
+        # Arm 4c: Optimized Compiled Large-Minibatch GPU PPO (`fc_gpu_rl_trainer`, identical ppo_epochs!)
+        r4c = run_optimized_gpu_ppo_arm(
+            scenario=scen, batch_size=B, rollout_len=rollout_len, ppo_updates=ppo_updates,
+            ppo_epochs=ppo_epochs, minibatch_size=opt_mb,
+            device=accel_dev, use_bf16=(accel_dev.type == "cuda"),
+            use_compile=(not args.skip_compile and not args.smoke),
+        )
+        e2e_rows.append(r4c)
+        print(
+            f"  [Arm 4c] OptPPO uniq={r4c.unique_env_samples_s:,.0f}/s ({r4c.unique_env_samples_s/max(1.0, r4a.unique_env_samples_s):.2f}x vs 4a) | "
+            f"opt={r4c.opt_samples_s:,.0f}/s | grad={r4c.grad_updates_s:.1f}/s | "
+            f"sim={r4c.sim_pct:.1f}% net={r4c.net_pct:.1f}% ppo={r4c.ppo_pct:.1f}% | {r4c.note}"
+        )
+
+        # Arm 4d: Optional True 2-GPU DDP (BOTH A100s running Native CUDA Sim + NCCL DDP PPO!)
+        if accel_dev.type == "cuda" and torch.cuda.device_count() >= 2:
+            r4d = run_2gpu_ddp_arm(
+                scenario=scen, batch_size_per_gpu=B, rollout_len=rollout_len, ppo_updates=ppo_updates,
+                ppo_epochs=ppo_epochs, minibatch_size=opt_mb,
+                use_bf16=True, use_compile=(not args.skip_compile and not args.smoke),
+                baseline_1gpu_row=r4c,
+            )
+            e2e_rows.append(r4d)
+            print(
+                f"  [Arm 4d] 2-GPU DDP uniq={r4d.unique_env_samples_s:,.0f}/s "
+                f"({r4d.speedup_vs_1gpu or 0.0:.2f}x vs 4c, cost_eff={r4d.cost_efficiency_ratio or 0.0:.2f}x) | "
+                f"opt={r4d.opt_samples_s:,.0f}/s | grad={r4d.grad_updates_s:.1f}/s | VRAM={r4d.vram_mb:.1f} MB"
+            )
 
         # Arm 5: PureCivFormerLite (d=64, 2L) Full GPU-Resident PPO head-to-head
         r5, lr_lite = run_gpu_ppo_arm(
             arm_name="5: Resident Lite-64 Full PPO",
             scenario=scen, batch_size=B, rollout_len=rollout_len, ppo_updates=ppo_updates,
+            ppo_epochs=ppo_epochs,
             device=accel_dev, use_bf16=(accel_dev.type == "cuda"),
             model_factory=make_pure_civformer_lite, model_label="PureCivFormerLite (d=64)",
         )
         e2e_rows.append(r5)
         learn_rows.append(lr_lite)
         print(f"  [Arm 5 ] Lite-64 {r5.ppo_samples_s:,.0f} ppo_smp/s ({r5.ppo_samples_s/max(1.0, r4a.ppo_samples_s):.2f}x vs Deep-128)")
+
+    # 3b. Single-A100 PPO Minibatch Sweep + Top-10 Profiler Ops (auto on CUDA, or via --profile-ppo)
+    mb_sweep_rows: List[MinibatchSweepRow] = []
+    prof_op_rows: List[ProfilerOpRow] = []
+    if (accel_dev.type == "cuda" and not args.smoke) or args.profile_ppo:
+        mb_sweep_rows, prof_op_rows = run_ppo_minibatch_sweep_and_profiler(
+            scenario=scenarios[0],
+            device=accel_dev,
+            use_bf16=(accel_dev.type == "cuda"),
+            use_compile=(not args.skip_compile and not args.smoke),
+            ppo_epochs=ppo_epochs,
+            smoke=args.smoke,
+        )
 
     # 4. Print Strict Honest Accounting Table
     print_honest_accounting_table(e2e_rows, learn_rows)
@@ -1377,10 +1839,13 @@ def main() -> int:
             "sim_device": str(sim_dev),
             "cuda_device_count": torch.cuda.device_count(),
             "smoke": args.smoke,
+            "ppo_epochs": ppo_epochs,
             "parity_gate": parity_report,
             "kernel_scaling": [asdict(r) for r in kernel_rows],
             "e2e_arms": [asdict(r) for r in e2e_rows],
             "learning_efficiency": [asdict(r) for r in learn_rows],
+            "ppo_minibatch_sweep": [asdict(r) for r in mb_sweep_rows],
+            "ppo_profiler_top10": [asdict(r) for r in prof_op_rows],
         }
         out_path.write_text(json.dumps(payload, indent=2) + "\n")
         print(f"\nWrote JSON benchmark report to {out_path}")

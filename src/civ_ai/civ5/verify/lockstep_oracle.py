@@ -607,6 +607,164 @@ def _scalar_trunc_div(a: int, b: int) -> int:
     return int(a / b) if (a < 0) ^ (b < 0) else (a // b)
 
 
+def make_standalone_skirmish_state(
+    *,
+    map_w: int = 8,
+    map_h: int = 8,
+    seed: int = 42,
+    wrap_x: bool = False,
+) -> CanonicalState:
+    """Create a self-contained 2-player skirmish `CanonicalState` using 100% pure Python.
+
+    Imports ZERO modules from `cpp/civrl_gpu`, `civ_ai.civ5.civrl_gpu`, `native_env`, or `torch`.
+    """
+    W, H = int(map_w), int(map_h)
+    N = W * H
+    n_words = (N + 63) // 64
+    rng_u64 = splitmix64_init_u64(seed, 0)
+
+    terrain = [TERRAIN_GRASS] * N
+    feature = [FEATURE_NONE] * N
+    elevation = [ELEV_FLAT] * N
+    river_mask = [0] * N
+    tile_owner = [-1] * N
+    plot_improvement = [IMP_NONE] * N
+
+    # Deterministic terrain variation (hills & forest) without any external dependency
+    for t in range(N):
+        rng_u64, roll = splitmix64_randint_u64(rng_u64, 100)
+        if roll < 15:
+            elevation[t] = ELEV_HILL
+        elif roll < 30:
+            feature[t] = FEATURE_FOREST
+
+    # Keep spawn tiles flat/clear
+    for sx, sy in ((1, 1), (W - 2, H - 2), (2, 2), (3, 2), (3, 3), (4, 3)):
+        if 0 <= sx < W and 0 <= sy < H:
+            elevation[sy * W + sx] = ELEV_FLAT
+            feature[sy * W + sx] = FEATURE_NONE
+
+    tile_owner[1 * W + 1] = 0
+    tile_owner[(H - 2) * W + (W - 2)] = 1
+
+    def _u(uid: int, x: int, y: int, owner: int, utype: int, alive: bool = True) -> Dict[str, Any]:
+        mstr, rstr, urange, mv, _cost = SCALAR_UNIT_STATS[utype]
+        return {
+            "id": uid,
+            "x": x,
+            "y": y,
+            "hp": MAX_UNIT_HP if alive else 0,
+            "moves": mv if alive else 0,
+            "max_moves": mv,
+            "str": mstr,
+            "ranged_str": rstr,
+            "range": urange,
+            "domain": 0,
+            "owner": owner,
+            "type": utype,
+            "fortified": 0,
+            "xp": 0,
+            "alive": alive,
+            "acted": False,
+        }
+
+    units = [
+        _u(0, 3, 2, 0, 0, True),  # P0 Warrior adjacent to enemy
+        _u(1, 2, 2, 0, 1, True),  # P0 Archer
+        _u(2, 4, 3, 1, 0, True),  # P1 Warrior
+        _u(3, 3, 3, 1, 1, True),  # P1 Archer
+        _u(4, 0, 0, 0, 0, False),
+        _u(5, 0, 0, 1, 0, False),
+    ]
+    cities = [
+        {
+            "id": 0,
+            "x": 1,
+            "y": 1,
+            "hp": MAX_CITY_HP,
+            "max_hp": MAX_CITY_HP,
+            "pop": 2,
+            "str": CITY_STR_DEFAULT + 2 * CITY_STR_POP_CHANGE,
+            "food": 8,
+            "food_stored": 0,
+            "prod": 5,
+            "sci": 2,
+            "gold": 3,
+            "owner": 0,
+            "is_cap": True,
+            "alive": True,
+            "build_item": 0,
+            "build_progress": 0,
+            "buildings_mask": 0,
+            "dmg_last": 0,
+        },
+        {
+            "id": 1,
+            "x": W - 2,
+            "y": H - 2,
+            "hp": MAX_CITY_HP,
+            "max_hp": MAX_CITY_HP,
+            "pop": 2,
+            "str": CITY_STR_DEFAULT + 2 * CITY_STR_POP_CHANGE,
+            "food": 8,
+            "food_stored": 0,
+            "prod": 5,
+            "sci": 2,
+            "gold": 3,
+            "owner": 1,
+            "is_cap": True,
+            "alive": True,
+            "build_item": 0,
+            "build_progress": 0,
+            "buildings_mask": 0,
+            "dmg_last": 0,
+        },
+    ]
+    tiles = {
+        "map_w": W,
+        "map_h": H,
+        "wrap_x": bool(wrap_x),
+        "terrain": terrain,
+        "feature": feature,
+        "elevation": elevation,
+        "river_mask": river_mask,
+        "tile_owner": tile_owner,
+        "plot_improvement": plot_improvement,
+    }
+    fow = {
+        "vis_bits": [[0] * n_words for _ in range(2)],
+        "rev_bits": [[0] * n_words for _ in range(2)],
+    }
+    econ = {
+        "turn": 1,
+        "active_player": 0,
+        "active_unit_idx": 0,
+        "done": False,
+        "winner": -1,
+        "p_gold": [0, 0],
+        "p_sci": [0, 0],
+        "p_culture": [0, 0],
+        "p_happiness": [BASE_HAPPINESS_PRINCE - UNHAPPINESS_PER_CITY - 2 * UNHAPPINESS_PER_POP] * 2,
+        "p_techs": [1, 1],
+        "p_score": [12, 12],
+        "p_alive": [True, True],
+    }
+    diplo = {
+        "war_matrix": [[False, True], [True, False]],
+        "peace_turns": [[0, 0], [0, 0]],
+    }
+    rng = {"rng_state_u64": rng_u64}
+    return CanonicalState(
+        units=units,
+        cities=cities,
+        tiles=tiles,
+        fow=fow,
+        econ=econ,
+        diplo=diplo,
+        rng=rng,
+    )
+
+
 class ScalarBNWReferenceAdapter:
     """Independent pure-Python scalar BNW simulation oracle (zero PyTorch ops).
 
@@ -702,6 +860,37 @@ class ScalarBNWReferenceAdapter:
             tape_rng=tape_rng,
             mutation=mutation,
         )
+
+    @classmethod
+    def from_standalone_skirmish(
+        cls,
+        *,
+        map_w: int = 8,
+        map_h: int = 8,
+        seed: int = 42,
+        max_turns: int = 20,
+        max_cands: int = 16,
+        combat_mode: str = "bnw_ratio",
+        ruleset: str = RULESET_RETAIL_BNW,
+        deterministic_combat: bool = False,
+        wrap_x: bool = False,
+        tape_rng: Optional[TapeRNG] = None,
+        mutation: Optional[MutationConfig] = None,
+    ) -> "ScalarBNWReferenceAdapter":
+        """Build a 100% standalone pure-Python reference oracle with ZERO `civrl_gpu`/`native_env`/`torch` imports."""
+        init_state = make_standalone_skirmish_state(map_w=map_w, map_h=map_h, seed=seed, wrap_x=wrap_x)
+        inst = cls(
+            init_state,
+            max_turns=max_turns,
+            max_cands=max_cands,
+            combat_mode=combat_mode,
+            deterministic_combat=deterministic_combat,
+            ruleset=ruleset,
+            tape_rng=tape_rng,
+            mutation=mutation,
+        )
+        inst._recompute_fow()
+        return inst
 
     def _precompute_hex_tables(self) -> None:
         W, H, N = self.W, self.H, self.N
@@ -3203,3 +3392,145 @@ class NativeCppCivRLAdapter:
                 self.obs_dict[k].copy_(v)
             else:
                 self.obs_dict[k] = copy.deepcopy(v)
+
+
+# ============================================================================
+# 10. Independent Archive Tag & Pure-Python Oracle Self-Check
+# ============================================================================
+
+FORBIDDEN_ORACLE_MODULES: Tuple[str, ...] = (
+    "civ_ai.civ5.civrl_gpu",
+    "civrl_gpu_ext",
+    "native_env",
+    "torch",
+)
+
+
+def verify_archive_and_oracle_independence(
+    *,
+    repo_root: Optional[Path] = None,
+    archive_tag: str = "pre-prune-v3-archive",
+    steps: int = 12,
+) -> Dict[str, Any]:
+    """Verify archive tag integrity and true zero-coupling independence of `ScalarBNWReferenceAdapter`.
+
+    Checks:
+      1. When `repo_root` is inside a git repository, verifies `git rev-parse --verify <archive_tag>`.
+      2. AST-checks `ScalarBNWReferenceAdapter` in `lockstep_oracle.py` for zero imports referencing
+         `civrl_gpu` or `native_env`.
+      3. Launches a clean isolated Python subprocess that imports `ScalarBNWReferenceAdapter`,
+         creates a standalone skirmish via `from_standalone_skirmish`, steps `steps` legal actions,
+         computes hierarchical Merkle state hashes, and asserts ZERO forbidden modules
+         (`civ_ai.civ5.civrl_gpu`, `civrl_gpu_ext`, `native_env`, `torch`) were loaded in `sys.modules`.
+    """
+    import ast
+
+    root = repo_root if repo_root is not None else _default_repo_root()
+    src_dir = root / "src"
+
+    # 1. Git archive tag verification (when inside a git work tree)
+    in_git_repo = False
+    archive_tag_exists = False
+    archive_commit = ""
+    git_bin = shutil.which("git")
+    if git_bin is not None:
+        probe = subprocess.run(
+            [git_bin, "rev-parse", "--is-inside-work-tree"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        in_git_repo = (probe.returncode == 0) and (probe.stdout.strip().lower() == "true")
+        if in_git_repo:
+            tag_proc = subprocess.run(
+                [git_bin, "rev-parse", "--verify", str(archive_tag)],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            archive_tag_exists = (tag_proc.returncode == 0)
+            archive_commit = tag_proc.stdout.strip() if archive_tag_exists else ""
+
+    # 2. Static AST independence check on ScalarBNWReferenceAdapter
+    oracle_src = Path(__file__).read_text(encoding="utf-8")
+    tree = ast.parse(oracle_src)
+    ast_forbidden_imports: List[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "ScalarBNWReferenceAdapter":
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Import):
+                    for alias in sub.names:
+                        if any(tok in alias.name for tok in ("civrl_gpu", "native_env", "torch")):
+                            ast_forbidden_imports.append(alias.name)
+                elif isinstance(sub, ast.ImportFrom):
+                    mod = sub.module or ""
+                    if any(tok in mod for tok in ("civrl_gpu", "native_env", "torch")):
+                        ast_forbidden_imports.append(mod)
+
+    # 3. Clean subprocess runtime independence check
+    probe_code = (
+        "import json, sys\n"
+        "from civ_ai.civ5.verify.lockstep_oracle import (\n"
+        "    HierarchicalStateHasher,\n"
+        "    RULESET_RETAIL_BNW,\n"
+        "    ScalarBNWReferenceAdapter,\n"
+        ")\n"
+        "ref = ScalarBNWReferenceAdapter.from_standalone_skirmish(seed=2026, ruleset=RULESET_RETAIL_BNW)\n"
+        "executed = 0\n"
+        f"for _ in range({int(steps)}):\n"
+        "    lm = ref.get_legal_mask()\n"
+        "    legal = [i for i, ok in enumerate(lm) if ok]\n"
+        "    non_skip = [i for i in legal if i != len(lm) - 1]\n"
+        "    act = non_skip[0] if non_skip else legal[0]\n"
+        "    _r, done, _w = ref.step_action(act)\n"
+        "    _obs = ref.get_observation_dict()\n"
+        "    executed += 1\n"
+        "    if done:\n"
+        "        break\n"
+        "root_hash = HierarchicalStateHasher.hash_state(ref.get_canonical_state()).root\n"
+        "forbidden = ('civ_ai.civ5.civrl_gpu', 'civrl_gpu_ext', 'native_env', 'torch')\n"
+        "leaked = sorted(m for m in sys.modules if any(f in m for f in forbidden))\n"
+        "print(json.dumps({'executed': executed, 'root_hash': root_hash, 'leaked': leaked}))\n"
+    )
+    env = dict(os.environ)
+    prev_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(src_dir) + (os.pathsep + prev_pp if prev_pp else "")
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        cwd=str(root),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    sub_ok = (proc.returncode == 0)
+    sub_data: Dict[str, Any] = {}
+    if sub_ok:
+        sub_data = json.loads(proc.stdout.strip().splitlines()[-1])
+    leaked_modules = list(sub_data.get("leaked", []))
+    steps_executed = int(sub_data.get("executed", 0))
+    final_root_hash = str(sub_data.get("root_hash", ""))
+
+    oracle_independent = (
+        sub_ok
+        and len(leaked_modules) == 0
+        and len(ast_forbidden_imports) == 0
+        and steps_executed > 0
+        and len(final_root_hash) == 64
+    )
+    return {
+        "in_git_repo": in_git_repo,
+        "archive_tag": str(archive_tag),
+        "archive_tag_exists": archive_tag_exists,
+        "archive_commit": archive_commit,
+        "oracle_independent": oracle_independent,
+        "ast_clean": len(ast_forbidden_imports) == 0,
+        "ast_forbidden_imports": ast_forbidden_imports,
+        "leaked_modules": leaked_modules,
+        "steps_executed": steps_executed,
+        "final_root_hash": final_root_hash,
+        "subprocess_returncode": int(proc.returncode),
+        "subprocess_stderr": proc.stderr.strip() if proc.returncode != 0 else "",
+    }

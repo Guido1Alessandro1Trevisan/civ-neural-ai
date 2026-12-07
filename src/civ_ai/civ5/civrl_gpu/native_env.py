@@ -291,6 +291,7 @@ class NativeStepResult:
     dirty_world_mask: torch.Tensor    # [B] bool (True where H_world must be recomputed)
     world_epoch: torch.Tensor         # [B] int32
     had_decision: torch.Tensor        # [B] bool
+    victory_type: Optional[torch.Tensor] = None  # [B] int8 (0=NONE, 1=DOMINATION, 2=SCIENCE, 3=TIME)
 
     def __getitem__(self, key: str) -> Any:
         return getattr(self, key)
@@ -325,6 +326,7 @@ class NativeCivRLGPUEnv:
         map_h: Optional[int] = None,
         max_units: Optional[int] = None,
         max_cities: Optional[int] = None,
+        strategic_mode: bool = False,
         verbose_build: bool = False,
     ) -> None:
         if num_envs <= 0:
@@ -377,6 +379,7 @@ class NativeCivRLGPUEnv:
         self.ruleset = ruleset
         self.ruleset_mode = RULESET_MODES[ruleset]
         self.combat_mode = COMBAT_MODES[combat_mode]
+        self.strategic_mode = bool(strategic_mode)
         self.auto_reset = bool(auto_reset)
         self.seed = int(seed)
         self._reset_salt = 1
@@ -397,6 +400,7 @@ class NativeCivRLGPUEnv:
         self._neg_one_i32 = torch.full((self.B,), -1, dtype=torch.int32, device=dev)
         self._zero_u8 = torch.zeros((self.B,), dtype=torch.uint8, device=dev)
         self._one_u8 = torch.ones((self.B,), dtype=torch.uint8, device=dev)
+        self._time_vic_i8 = torch.full((self.B,), 3, dtype=torch.int8, device=dev)
         self._p_offsets = torch.arange(1, self.num_players + 1, dtype=torch.int64, device=dev).unsqueeze(0)
 
         # 4 strictly separated GPU-resident counters (ZERO host sync during step!)
@@ -424,6 +428,7 @@ class NativeCivRLGPUEnv:
             "wrap_x": self.wrap_x,
             "combat_mode": self.combat_mode,
             "ruleset_mode": self.ruleset_mode,
+            "strategic_mode": 1 if self.strategic_mode else 0,
             # Plot SoA [B, N]
             "plot_terrain": torch.zeros((B, N), dtype=torch.int8, device=dev),
             "plot_feature": torch.zeros((B, N), dtype=torch.int8, device=dev),
@@ -494,6 +499,24 @@ class NativeCivRLGPUEnv:
             "city_overflow_flag": torch.zeros((B,), dtype=torch.uint8, device=dev),
             # World epoch counter (always kept for cache tracking)
             "world_epoch": torch.zeros((B,), dtype=torch.int32, device=dev),
+            # Stage 2-3 Strategic BNW Optional Tensors (allocated automatically; ignored in tactical mode)
+            "p_tech_lo": torch.ones((B, P), dtype=torch.int64, device=dev),
+            "p_tech_hi": torch.zeros((B, P), dtype=torch.int64, device=dev),
+            "p_cur_tech": torch.full((B, P), -1, dtype=torch.int16, device=dev),
+            "p_tech_prog": torch.zeros((B, P), dtype=torch.int32, device=dev),
+            "p_era": torch.zeros((B, P), dtype=torch.int8, device=dev),
+            "p_bankrupt_turns": torch.zeros((B, P), dtype=torch.int16, device=dev),
+            "p_unhappy_turns": torch.zeros((B, P), dtype=torch.int16, device=dev),
+            "p_apollo_done": torch.zeros((B, P), dtype=torch.uint8, device=dev),
+            "p_ss_parts": torch.zeros((B, P), dtype=torch.int8, device=dev),
+            "p_luxury_happiness": torch.zeros((B, P), dtype=torch.int16, device=dev),
+            "p_role": torch.zeros((B, P), dtype=torch.int8, device=dev),
+            "p_peace_turns": torch.zeros((B, P, P), dtype=torch.int16, device=dev),
+            "c_orig_owner": torch.full((B, C), -1, dtype=torch.int8, device=dev),
+            "victory_type": torch.zeros((B,), dtype=torch.int8, device=dev),
+            "active_sub_id": torch.full((B,), 11, dtype=torch.int8, device=dev),
+            "active_city": torch.full((B,), -1, dtype=torch.int32, device=dev),
+            "c_prod_chosen": torch.ones((B, C), dtype=torch.uint8, device=dev),
             **(
                 {
                     # Incremental FoW / obs dirty tracking (omitted when incremental=False -> nullptr => always full recompute)
@@ -534,11 +557,16 @@ class NativeCivRLGPUEnv:
         return obs
 
     def _select_next_active_unit(self) -> torch.Tensor:
-        """Select lowest-index ready unit for `active_player` (zero host sync).
+        """Select next pending decision for `active_player` (zero host sync).
 
+        In tactical mode (`strategic_mode=False`), selects lowest-index ready unit.
+        In strategic mode (`strategic_mode=True`), schedules `SUB_TECH_CHOICE` ->
+        `SUB_CITY_PRODUCTION` -> `SUB_UNIT_ORDER` via native C++/CUDA kernel.
         Returns `any_ready [B] bool`.
         """
         s = self.state
+        if self.strategic_mode and hasattr(self.ext, "select_next_strategic_decision"):
+            return self.ext.select_next_strategic_decision(s)
         u_ready = (
             (s["u_alive"] != 0)
             & (s["u_owner"] == s["active_player"].unsqueeze(1).to(torch.int8))
@@ -605,14 +633,24 @@ class NativeCivRLGPUEnv:
         legal = self.obs["cand_mask"][self._b_idx, act]
         act = torch.where(legal, act, self._skip_action)
 
-        had_decision = (s["done"] == 0) & (s["active_unit"] >= 0)
+        if self.strategic_mode:
+            had_decision = (s["done"] == 0) & (
+                (s["active_sub_id"] == 0)
+                | ((s["active_sub_id"] == 1) & (s["active_city"] >= 0))
+                | (s["active_unit"] >= 0)
+            )
+        else:
+            had_decision = (s["done"] == 0) & (s["active_unit"] >= 0)
         act_kind = self.obs["cand_kind"][self._b_idx, act]
 
-        # 1. Native C++/CUDA wavefront unit/city action step
-        self.ext.step_unit_actions_from_cands(s, self.obs, act)
+        # 1. Native C++/CUDA wavefront unit/city/strategic action step
+        if self.strategic_mode and hasattr(self.ext, "step_strategic_decision"):
+            self.ext.step_strategic_decision(s, self.obs, act)
+        else:
+            self.ext.step_unit_actions_from_cands(s, self.obs, act)
         step_reward = s["reward"].clone()
 
-        # 2. Select next ready unit for active_player; advance turn branchlessly where exhausted
+        # 2. Select next ready decision for active_player; advance turn branchlessly where exhausted
         any_ready = self._select_next_active_unit()
         turn_advanced = (~any_ready) & (s["done"] == 0)
 
@@ -632,11 +670,13 @@ class NativeCivRLGPUEnv:
         self.ext.step_city_economy(s, player_override, True)
         self._select_next_active_unit()
 
-        # 4. Branchless max-turns termination check (combat/capture done already set in C++)
+        # 4. Branchless max-turns termination check (combat/capture/science/domination already set in C++)
         time_up = (s["turn"] >= self.max_turns) & (s["done"] == 0)
-        masked_scores = s["p_score"].masked_fill(s["p_alive"] == 0, -1_000_000)
+        ineligible = (s["p_alive"] == 0) | ((s["p_role"] != 0) if self.strategic_mode else False)
+        masked_scores = s["p_score"].masked_fill(ineligible, -1_000_000)
         score_winner = masked_scores.argmax(dim=1).to(torch.int8)
         s["winner"].copy_(torch.where(time_up, score_winner, s["winner"]))
+        s["victory_type"].copy_(torch.where(time_up, self._time_vic_i8, s["victory_type"]))
         s["done"].copy_(torch.where(time_up, self._one_u8, s["done"]))
         time_term_r = torch.where(score_winner == 0, torch.ones_like(step_reward), -torch.ones_like(step_reward))
         step_reward = step_reward + torch.where(time_up, time_term_r, torch.zeros_like(step_reward))
@@ -644,6 +684,7 @@ class NativeCivRLGPUEnv:
         # 5. Snapshot terminal & capacity-overflow masks BEFORE auto-reset clears them
         done_out = s["done"] != 0
         winner_out = s["winner"].clone()
+        victory_type_out = s["victory_type"].clone()
         overflow_mask = (s["unit_overflow_flag"] != 0) | (s["city_overflow_flag"] != 0)
         valid_mask = ~overflow_mask
 
@@ -658,7 +699,11 @@ class NativeCivRLGPUEnv:
         prev_epoch = s["world_epoch"].clone()
         if self.incremental:
             world_dirty = (act_kind != 0) | turn_advanced | done_out
-            fow_dirty = ((act_kind != 0) & (act_kind != 6)) | turn_advanced | done_out
+            fow_dirty = (
+                ((act_kind != 0) & (act_kind != 6) & (act_kind != 10) & (act_kind != 13) & (act_kind != 14))
+                | turn_advanced
+                | done_out
+            )
             s["dirty_fow_mask"].copy_(torch.maximum(s["dirty_fow_mask"], fow_dirty.to(torch.uint8)))
             s["dirty_obs_mask"].copy_(torch.maximum(s["dirty_obs_mask"], world_dirty.to(torch.uint8)))
         else:
@@ -691,6 +736,7 @@ class NativeCivRLGPUEnv:
             dirty_world_mask=dirty_world_out,
             world_epoch=s["world_epoch"],
             had_decision=had_decision,
+            victory_type=victory_type_out,
         )
 
     # ------------------------------------------------------------------------

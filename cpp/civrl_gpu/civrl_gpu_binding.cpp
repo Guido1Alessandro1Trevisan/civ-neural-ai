@@ -965,6 +965,468 @@ void benchmark_cpu_soa() {
     );
 }
 
+void test_strategic_81tech_dag_and_production_gating() {
+    civrl::CivRLBatchStorage st;
+    st.allocate(1, 12, 12, 16, 4, 2, false);
+    st.strategic_mode = 1;
+    civrl::CivRLBatchView v = st.view();
+    civrl::bnw_reset_scenario_env(v, 0, civrl::SCENARIO_L2_SIEGE, 1001ULL);
+
+    // 1. Verify Retail BNW 81-tech DAG loaded from bnw_extracted_tables.h
+    CHECK_EQ(civrl::BNW_NUM_TECHS, 81, "81 Retail BNW technologies loaded");
+    CHECK_TRUE(civrl::bnw_has_tech(v, 0, 0, 0), "Starts with TECH_AGRICULTURE (0)");
+    CHECK_TRUE(!civrl::bnw_has_tech(v, 0, 0, 1), "Does not start with TECH_POTTERY (1)");
+    CHECK_EQ(v.p_techs[0], 1, "Initial owned tech count == 1");
+    CHECK_EQ(v.p_era[0], 0, "Initial era == 0 (Ancient)");
+
+    // Prereq gating: Pottery(1), Animal Husbandry(2), Archery(3), Mining(4) are immediately legal
+    CHECK_TRUE(civrl::bnw_can_research_tech(v, 0, 0, 1), "Pottery legal after Agriculture");
+    CHECK_TRUE(civrl::bnw_can_research_tech(v, 0, 0, 2), "Animal Husbandry legal after Agriculture");
+    CHECK_TRUE(civrl::bnw_can_research_tech(v, 0, 0, 3), "Archery legal after Agriculture");
+    CHECK_TRUE(civrl::bnw_can_research_tech(v, 0, 0, 4), "Mining legal after Agriculture");
+    // Writing(7) requires Pottery(1); Philosophy(16) requires Calendar+Writing; Rocketry(66) locked
+    CHECK_TRUE(!civrl::bnw_can_research_tech(v, 0, 0, 7), "Writing blocked before Pottery");
+    CHECK_TRUE(!civrl::bnw_can_research_tech(v, 0, 0, 16), "Philosophy blocked before Calendar+Writing");
+    CHECK_TRUE(!civrl::bnw_can_research_tech(v, 0, 0, 66), "Rocketry blocked in Ancient era");
+    CHECK_TRUE(!civrl::bnw_can_research_tech(v, 0, 0, 80), "Future Tech blocked in Ancient era");
+
+    // 2. Research progression + overflow + auto-advance to lowest valid tech
+    // Pottery costs 35; adding 50 science completes Pottery (1) with 15 overflow into Animal Husbandry (2)
+    v.p_cur_tech[0] = -1; // Auto-select lowest valid (Pottery=1)
+    civrl::bnw_step_research_env(v, 0, 0, 50);
+    CHECK_TRUE(civrl::bnw_has_tech(v, 0, 0, 1), "Pottery completed via bnw_step_research_env");
+    CHECK_EQ(v.p_techs[0], 2, "Tech count incremented to 2");
+    CHECK_EQ(v.p_cur_tech[0], 2, "Auto-advanced to lowest valid prereq-ready tech (Animal Husbandry=2)");
+    CHECK_EQ(v.p_tech_prog[0], 15, "15 science overflow preserved into next tech");
+    CHECK_TRUE(civrl::bnw_can_research_tech(v, 0, 0, 7), "Writing unlocked once Pottery owned");
+
+    // Verify 3-arg overload bnw_step_research_env(v, b, p) uses empire science
+    int32_t prog_before = v.p_tech_prog[0];
+    civrl::bnw_step_research_env(v, 0, 0);
+    CHECK_TRUE(v.p_tech_prog[0] > prog_before, "3-arg bnw_step_research_env adds empire science");
+
+    // 3. Production tech gating (Library <- Writing(7), Research Lab <- Plastic(56), Apollo <- Rocketry(66))
+    CHECK_TRUE(civrl::bnw_can_produce_item(v, 0, 0, 0), "Warrior always buildable");
+    CHECK_TRUE(civrl::bnw_can_produce_item(v, 0, 0, 7), "Granary unlocked after Pottery(1)");
+    CHECK_TRUE(!civrl::bnw_can_produce_item(v, 0, 0, 8), "Library blocked before Writing(7)");
+    CHECK_TRUE(!civrl::bnw_can_produce_item(v, 0, 0, 19), "Research Lab blocked before Plastic(56)");
+    CHECK_TRUE(!civrl::bnw_can_produce_item(v, 0, 0, 21), "Apollo Program blocked before Rocketry(66)");
+
+    // Select Writing(7) (cost 55) and complete it -> unlocks Library(8)
+    v.p_cur_tech[0] = 7;
+    v.p_tech_prog[0] = 0;
+    civrl::bnw_step_research_env(v, 0, 0, 55);
+    CHECK_TRUE(civrl::bnw_has_tech(v, 0, 0, 7), "Writing completed");
+    CHECK_TRUE(civrl::bnw_can_produce_item(v, 0, 0, 8), "Library unlocked after Writing(7)");
+    // Grant Classical tech Optics(12) -> era updates to 1
+    civrl::bnw_grant_tech(v, 0, 0, 12);
+    CHECK_EQ(v.p_era[0], 1, "Era updated to Classical (1) upon owning Optics");
+}
+
+void test_strategic_bankruptcy_and_unhappiness_penalties() {
+    civrl::CivRLBatchStorage st;
+    st.allocate(1, 12, 12, 16, 4, 2, false);
+    st.strategic_mode = 1;
+    civrl::CivRLBatchView v = st.view();
+    v.p_alive[0] = 1; v.p_alive[1] = 1;
+    v.p_war_mask[0] = 1u << 1; v.p_war_mask[1] = 1u << 0;
+    v.turn[0] = 80;
+    v.rng_state[0] = 55555ULL;
+
+    // Exact building maintenance check
+    uint16_t all_m = civrl::BLDG_BIT_GRANARY | civrl::BLDG_BIT_LIBRARY | civrl::BLDG_BIT_WALLS |
+                     civrl::BLDG_BIT_MARKET | civrl::BLDG_BIT_BARRACKS | civrl::BLDG_BIT_WORKSHOP |
+                     civrl::BLDG_BIT_UNIVERSITY | civrl::BLDG_BIT_FACTORY | civrl::BLDG_BIT_RESEARCH_LAB;
+    CHECK_EQ(civrl::bnw_city_building_maintenance(all_m), 1 + 1 + 0 + 0 + 1 + 2 + 2 + 3 + 3,
+             "Exact BNW building gold maintenance sum == 13");
+
+    // 1. Bankruptcy science penalty + consecutive <= -5 GPT cheapest non-capital unit disband
+    civrl::bnw_spawn_city_unchecked(v, 0, 0, 0, 2, 2, 2, true, false);
+    civrl::bnw_spawn_city_unchecked(v, 0, 1, 1, 9, 9, 2, true, false);
+    // Factory(3) + Workshop(2) + Granary(1) + Barracks(1) = 7 GPT building maint, low science (5/turn)
+    v.c_buildings[0] = civrl::BLDG_BIT_FACTORY | civrl::BLDG_BIT_WORKSHOP |
+                       civrl::BLDG_BIT_GRANARY | civrl::BLDG_BIT_BARRACKS;
+    // Spawn capital garrison Warrior (on capital tile 2,2 - must NOT be disbanded!)
+    civrl::bnw_spawn_unit_unchecked(v, 0, 0, 0, 0, 2, 2);
+    // Spawn non-capital Knight (cost 120) at (3,2) and non-capital Warrior (cost 40, cheapest!) at (4,2)
+    civrl::bnw_spawn_unit_unchecked(v, 0, 1, 0, 5, 3, 2);
+    civrl::bnw_spawn_unit_unchecked(v, 0, 2, 0, 0, 4, 2);
+    // Add more Knights to push maintenance well above city gold income (deficit <= -5 GPT)
+    civrl::bnw_spawn_unit_unchecked(v, 0, 3, 0, 5, 3, 3);
+    civrl::bnw_spawn_unit_unchecked(v, 0, 4, 0, 5, 4, 3);
+    civrl::bnw_spawn_unit_unchecked(v, 0, 5, 0, 5, 5, 3);
+    civrl::bnw_spawn_unit_unchecked(v, 0, 6, 0, 5, 5, 2);
+    v.p_gold[0] = 0;
+    v.p_tech_lo[0] = 1ULL;
+    v.p_cur_tech[0] = 1; // Pottery (cost 35)
+    v.p_tech_prog[0] = 25;
+
+    // Turn 1 of bankruptcy: gold clamped to 0, science/tech_prog reduced by deficit, bankrupt_turns == 1
+    civrl::bnw_step_city_economy_env(v, 0, 0);
+    CHECK_EQ(v.p_gold[0], 0, "Bankruptcy clamps p_gold to 0");
+    CHECK_EQ(v.p_bankrupt_turns[0], 1, "Bankruptcy increments p_bankrupt_turns to 1");
+    CHECK_TRUE(v.p_tech_prog[0] < 25, "Bankruptcy deficit deducted from p_tech_prog");
+    CHECK_EQ(v.u_alive[2], 1, "First bankruptcy turn does not disband yet");
+
+    // Turn 2 of consecutive <= -5 GPT bankruptcy: cheapest non-capital unit (slot 2 Warrior) disbanded!
+    civrl::bnw_step_city_economy_env(v, 0, 0);
+    CHECK_EQ(v.p_bankrupt_turns[0], 2, "Consecutive bankruptcy increments p_bankrupt_turns to 2");
+    CHECK_EQ(v.u_alive[2], 0, "Cheapest non-capital unit (Warrior slot 2) disbanded on consecutive deficit <= -5 GPT");
+    CHECK_EQ(v.u_alive[0], 1, "Capital garrison Warrior spared from disband");
+    CHECK_EQ(v.u_alive[1], 1, "More expensive Knight spared when cheaper Warrior exists");
+
+    // 2. Unhappiness growth penalty (-75% when <0, 0 when <=-10) & combat penalty (-2%/pt, cap -40%)
+    civrl::CivRLBatchStorage st_u;
+    st_u.allocate(1, 10, 10, 8, 4, 2, false);
+    st_u.strategic_mode = 1;
+    civrl::CivRLBatchView vu = st_u.view();
+    vu.p_alive[0] = 1; vu.p_alive[1] = 1;
+    vu.p_war_mask[0] = 1u << 1; vu.p_war_mask[1] = 1u << 0;
+    // Flat grassland map so city has positive food surplus (+4 or more)
+    for (int i = 0; i < vu.num_plots; ++i) vu.plot_terrain[i] = civrl::TERRAIN_GRASS;
+    // 1 city with pop 10 -> hap = 9 - 3*1 - 10 = -4 (< 0 -> -75% growth!)
+    civrl::bnw_spawn_city_unchecked(vu, 0, 0, 0, 3, 3, 10, true, false);
+    civrl::bnw_spawn_city_unchecked(vu, 0, 1, 1, 8, 8, 2, true, false);
+    vu.c_food_stored[0] = 0;
+    civrl::bnw_step_city_economy_env(vu, 0, 0);
+    // City food = 2 + 20 + 6(grass) = 28; net_food = 28 - 20 = 8; -75% penalty => 8 / 4 = 2!
+    CHECK_EQ(vu.p_happiness[0], -4, "Happiness == 9 - 3 - 10 == -4");
+    CHECK_EQ(vu.c_food_stored[0], 2, "Unhappy (-4) city suffers -75% growth penalty (8 -> 2)");
+    CHECK_EQ(vu.p_unhappy_turns[0], 1, "p_unhappy_turns incremented to 1");
+
+    // Now pop 18 -> hap = 9 - 3 - 18 = -12 (<= -10 -> 0 growth!)
+    vu.c_pop[0] = 18;
+    vu.c_food_stored[0] = 5;
+    civrl::bnw_step_city_economy_env(vu, 0, 0);
+    CHECK_EQ(vu.p_happiness[0], -12, "Very Unhappy happiness == -12");
+    CHECK_EQ(vu.c_food_stored[0], 5, "Very Unhappy (<= -10) city gets 0 growth");
+    CHECK_EQ(vu.p_unhappy_turns[0], 2, "p_unhappy_turns incremented to 2");
+
+    // Combat strength modifier: -2% per point, capped at -40%
+    vu.p_happiness[0] = -10;
+    CHECK_EQ(civrl::bnw_unhappiness_combat_mod(vu, 0, 0), -20, "Happiness -10 -> -20% combat modifier");
+    vu.p_happiness[0] = -25;
+    CHECK_EQ(civrl::bnw_unhappiness_combat_mod(vu, 0, 0), -40, "Happiness -25 -> capped at -40% combat modifier");
+    // Verify combat damage actually drops when attacker is unhappy (-20 -> -40% str!)
+    civrl::bnw_spawn_unit_unchecked(vu, 0, 0, 0, 3, 4, 4); // P0 Swordsman (14 str)
+    civrl::bnw_spawn_unit_unchecked(vu, 0, 1, 1, 3, 5, 4); // P1 Swordsman (14 str)
+    vu.p_happiness[1] = 5;
+    vu.rng_state[0] = 424242ULL;
+    civrl::bnw_update_fow_and_threats_env(vu, 0);
+    civrl::bnw_step_unit_action_env(vu, 0, 0, civrl::ACT_MELEE_UNIT, 4 * 10 + 5, 1, -1);
+    int32_t dmg_unhappy_atk = 100 - vu.u_hp[1];
+    int32_t dmg_unhappy_ret = 100 - vu.u_hp[0];
+    CHECK_TRUE(dmg_unhappy_atk < dmg_unhappy_ret,
+               "Unhappy attacker (-40% str) deals strictly less damage than happy equal-unit defender");
+}
+
+void test_strategic_worker_improvements_and_buildings() {
+    civrl::CivRLBatchStorage st;
+    st.allocate(1, 10, 10, 16, 4, 2, false);
+    st.strategic_mode = 1;
+    civrl::CivRLBatchView v = st.view();
+    v.p_alive[0] = 1; v.p_alive[1] = 1;
+
+    // Clean flat plains map around city (3,3), except (4,3) is Grass, (3,4) is Hill, (2,3) is Desert
+    for (int i = 0; i < v.num_plots; ++i) {
+        v.plot_terrain[i] = civrl::TERRAIN_PLAINS;
+        v.plot_elevation[i] = civrl::ELEV_FLAT;
+        v.plot_feature[i] = civrl::FEATURE_NONE;
+    }
+    v.plot_terrain[3 * 10 + 4] = civrl::TERRAIN_GRASS;
+    v.plot_elevation[4 * 10 + 3] = civrl::ELEV_HILL;
+    v.plot_terrain[3 * 10 + 2] = civrl::TERRAIN_DESERT;
+
+    civrl::bnw_spawn_city_unchecked(v, 0, 0, 0, 3, 3, 6, true, false);
+    civrl::bnw_spawn_city_unchecked(v, 0, 1, 1, 8, 8, 2, true, false);
+    v.p_gold[0] = 500;
+    v.p_luxury_happiness[0] = 20;
+
+    // Baseline city yields BEFORE worker improvements
+    civrl::bnw_step_city_economy_env(v, 0, 0);
+    int16_t f0 = v.c_food[0], p0 = v.c_prod[0], g0 = v.c_gold[0];
+
+    // Spawn 3 Workers (u_type == 9) on adjacent tiles: Grass -> Farm, Hill -> Mine, Desert -> Trading Post
+    civrl::bnw_spawn_unit_unchecked(v, 0, 0, 0, 9, 4, 3);
+    civrl::bnw_spawn_unit_unchecked(v, 0, 1, 0, 9, 3, 4);
+    civrl::bnw_spawn_unit_unchecked(v, 0, 2, 0, 9, 2, 3);
+
+    civrl::bnw_step_unit_action_env(v, 0, 0, civrl::ACT_IMPROVE_TILE, 3 * 10 + 4, -1, -1);
+    civrl::bnw_step_unit_action_env(v, 0, 1, civrl::ACT_IMPROVE_TILE, 4 * 10 + 3, -1, -1);
+    civrl::bnw_step_unit_action_env(v, 0, 2, civrl::ACT_IMPROVE_TILE, 3 * 10 + 2, -1, -1);
+
+    CHECK_EQ(v.plot_improvement[3 * 10 + 4], civrl::IMP_FARM, "Worker built Farm on Grassland");
+    CHECK_EQ(v.plot_improvement[4 * 10 + 3], civrl::IMP_MINE, "Worker built Mine on Hill");
+    CHECK_EQ(v.plot_improvement[3 * 10 + 2], civrl::IMP_TRADING_POST, "Worker built Trading Post on Desert");
+
+    // Recompute economy -> yields must strictly increase by +1F, +1P, +1G!
+    v.c_pop[0] = 6; // Keep pop constant for exact delta check
+    v.c_food_stored[0] = 0;
+    civrl::bnw_step_city_economy_env(v, 0, 0);
+    CHECK_EQ(v.c_food[0], f0 + 1, "Farm boosted city food by +1");
+    CHECK_EQ(v.c_prod[0], p0 + 1, "Mine boosted city prod by +1");
+    CHECK_EQ(v.c_gold[0], g0 + 1, "Trading Post boosted city gold by +1");
+
+    // Verify Barracks (+15 XP), Market (+1G +25%G), Workshop (+2P +10%P), University (+33%S),
+    // Factory (+4P +10%P), Research Lab (+4S +50%S)
+    int16_t base_p = v.c_prod[0], base_g = v.c_gold[0], base_s = v.c_sci[0];
+    v.c_buildings[0] = civrl::BLDG_BIT_BARRACKS | civrl::BLDG_BIT_MARKET | civrl::BLDG_BIT_WORKSHOP |
+                       civrl::BLDG_BIT_UNIVERSITY | civrl::BLDG_BIT_FACTORY | civrl::BLDG_BIT_RESEARCH_LAB;
+    v.c_build_id[0] = 0; // Warrior (cost 40)
+    v.c_build_prog[0] = 39;
+    v.c_pop[0] = 6;
+    v.c_food_stored[0] = 0;
+    civrl::bnw_step_city_economy_env(v, 0, 0);
+
+    CHECK_EQ(v.c_prod[0], ((base_p + 2 + 4) * 120) / 100, "Workshop + Factory prod bonus (+6, +20%)");
+    CHECK_EQ(v.c_gold[0], ((base_g + 1) * 125) / 100, "Market gold bonus (+1, +25%)");
+    CHECK_EQ(v.c_sci[0], ((base_s + 4) * 183) / 100, "University + Research Lab science bonus (+4, +83%)");
+    // Newly spawned Warrior (slot 3) MUST have +15 XP from Barracks!
+    CHECK_EQ(v.u_alive[3], 1, "City spawned Warrior");
+    CHECK_EQ(v.u_xp[3], 15, "Barracks granted +15 XP to newly trained combat unit");
+}
+
+void test_strategic_apollo_and_science_victory() {
+    civrl::CivRLBatchStorage st;
+    st.allocate(1, 10, 10, 8, 4, 2, false);
+    st.strategic_mode = 1;
+    civrl::CivRLBatchView v = st.view();
+    v.p_alive[0] = 1; v.p_alive[1] = 1;
+    civrl::bnw_spawn_city_unchecked(v, 0, 0, 0, 2, 2, 10, true, false);
+    civrl::bnw_spawn_city_unchecked(v, 0, 1, 1, 7, 7, 4, true, false);
+    v.p_gold[0] = 5000;
+    v.p_luxury_happiness[0] = 30;
+
+    // Without Rocketry(66): Apollo Program (build_id=21) blocked
+    CHECK_TRUE(!civrl::bnw_can_produce_item(v, 0, 0, 21), "Apollo blocked without Rocketry");
+    civrl::bnw_grant_tech(v, 0, 0, 66); // TECH_ROCKETRY
+    CHECK_TRUE(civrl::bnw_can_produce_item(v, 0, 0, 21), "Apollo unlocked with Rocketry");
+    CHECK_TRUE(!civrl::bnw_can_produce_item(v, 0, 0, 22), "SS Parts blocked before Apollo done");
+
+    // Complete Apollo Program (cost 750)
+    v.c_build_id[0] = 21;
+    v.c_build_prog[0] = 749;
+    civrl::bnw_step_city_economy_env(v, 0, 0);
+    CHECK_EQ(v.p_apollo_done[0], 1, "Apollo Program completed (p_apollo_done == 1)");
+    CHECK_EQ(civrl::bnw_max_unlocked_ss_parts(v, 0, 0), 3, "Only 3 SS Boosters unlocked with Rocketry alone");
+    CHECK_EQ(v.c_build_id[0], 22, "City automatically queued Spaceship Part after Apollo");
+
+    // Build 3 Boosters -> capped at 3 until Satellites(71), Particle Physics(76), Nanotechnology(78)
+    for (int i = 0; i < 3; ++i) {
+        v.c_build_id[0] = 22;
+        v.c_build_prog[0] = 1499;
+        civrl::bnw_step_city_economy_env(v, 0, 0);
+    }
+    CHECK_EQ(v.p_ss_parts[0], 3, "3 SS parts built");
+    CHECK_EQ(v.done[0], 0, "Not Science Victory yet at 3/6 parts");
+    CHECK_TRUE(!civrl::bnw_can_produce_item(v, 0, 0, 22), "4th SS part gated on Satellites/ParticlePhysics/Nanotech");
+
+    // Unlock Satellites(71), Particle Physics(76), Nanotechnology(78) -> 6 parts unlocked!
+    civrl::bnw_grant_tech(v, 0, 0, 71);
+    civrl::bnw_grant_tech(v, 0, 0, 76);
+    civrl::bnw_grant_tech(v, 0, 0, 78);
+    CHECK_EQ(civrl::bnw_max_unlocked_ss_parts(v, 0, 0), 6, "All 6 SS parts unlocked with full space techs");
+
+    for (int i = 3; i < 6; ++i) {
+        v.c_build_id[0] = 22;
+        v.c_build_prog[0] = 1499;
+        civrl::bnw_step_city_economy_env(v, 0, 0);
+    }
+    CHECK_EQ(v.p_ss_parts[0], 6, "6/6 SS parts built");
+    CHECK_EQ(v.done[0], 1, "6/6 SS parts + Apollo triggers game termination");
+    CHECK_EQ(v.winner[0], 0, "Player 0 declared Science Victory winner");
+    CHECK_EQ(v.victory_type[0], civrl::VICTORY_SCIENCE, "victory_type == VICTORY_SCIENCE (2)");
+}
+
+void test_strategic_domination_victory_and_roles() {
+    civrl::CivRLBatchStorage st;
+    st.allocate(1, 14, 14, 16, 8, 5, false); // 3 Major Civs (0,1,2) + 1 City-State (3) + 1 Barbarian (4)
+    st.strategic_mode = 1;
+    civrl::CivRLBatchView v = st.view();
+    v.rng_state[0] = 777777ULL;
+    for (int p = 0; p < 5; ++p) v.p_alive[p] = 1;
+    v.p_role[0] = civrl::ROLE_MAJOR;
+    v.p_role[1] = civrl::ROLE_MAJOR;
+    v.p_role[2] = civrl::ROLE_MAJOR;
+    v.p_role[3] = civrl::ROLE_CITY_STATE;
+    v.p_role[4] = civrl::ROLE_BARBARIAN;
+    // P0 at war with P1 and P2
+    v.p_war_mask[0] = (1u << 1) | (1u << 2);
+    v.p_war_mask[1] = (1u << 0);
+    v.p_war_mask[2] = (1u << 0);
+
+    // Original capitals for Major Civs 0, 1, 2 + secondary city for P1 + City-State capital (must NOT count!)
+    civrl::bnw_spawn_city_unchecked(v, 0, 0, 0, 1, 1, 5, true, false);  // P0 orig cap
+    civrl::bnw_spawn_city_unchecked(v, 0, 1, 1, 5, 5, 4, true, false);  // P1 orig cap
+    civrl::bnw_spawn_city_unchecked(v, 0, 2, 1, 1, 10, 3, false, false);// P1 secondary city (stays alive!)
+    civrl::bnw_spawn_city_unchecked(v, 0, 3, 2, 9, 5, 4, true, false);  // P2 orig cap
+    civrl::bnw_spawn_city_unchecked(v, 0, 4, 3, 12, 12, 3, true, false);// City-State city (role=1 -> orig_owner=-1!)
+    civrl::bnw_spawn_unit_unchecked(v, 0, 5, 4, 0, 12, 1);              // Barbarian unit (stays alive!)
+
+    CHECK_EQ(v.c_orig_owner[0], 0, "P0 capital orig_owner == 0");
+    CHECK_EQ(v.c_orig_owner[1], 1, "P1 capital orig_owner == 1");
+    CHECK_EQ(v.c_orig_owner[2], -1, "P1 secondary city orig_owner == -1");
+    CHECK_EQ(v.c_orig_owner[3], 2, "P2 capital orig_owner == 2");
+    CHECK_EQ(v.c_orig_owner[4], -1, "City-State city excluded from major original capitals");
+
+    // P0 Musketmen adjacent to 1-HP P1 and P2 original capitals
+    civrl::bnw_spawn_unit_unchecked(v, 0, 0, 0, 7, 4, 5);
+    civrl::bnw_spawn_unit_unchecked(v, 0, 1, 0, 7, 8, 5);
+    v.c_hp[1] = 1;
+    v.c_hp[3] = 1;
+    civrl::bnw_update_fow_and_threats_env(v, 0);
+
+    // Capture P1's original capital -> P1 still has secondary city & P2 still holds its capital -> NOT done yet!
+    civrl::bnw_step_unit_action_env(v, 0, 0, civrl::ACT_MELEE_CITY, 5 * 14 + 5, -1, 1);
+    CHECK_EQ(v.c_owner[1], 0, "P0 captured P1 original capital");
+    CHECK_EQ(v.c_orig_owner[1], 1, "c_orig_owner preserved after capture");
+    CHECK_EQ(v.done[0], 0, "Domination not triggered until ALL major original capitals controlled");
+
+    // Capture P2's original capital -> P0 controls ALL 3 major original capitals (even though P1's 2nd city,
+    // City-State, and Barbarian are alive!) -> DOMINATION VICTORY!
+    civrl::bnw_step_unit_action_env(v, 0, 1, civrl::ACT_MELEE_CITY, 5 * 14 + 9, -1, 3);
+    CHECK_EQ(v.c_owner[3], 0, "P0 captured P2 original capital");
+    CHECK_EQ(v.done[0], 1, "Controlling all major original capitals triggers Domination Victory");
+    CHECK_EQ(v.winner[0], 0, "Player 0 wins Domination Victory");
+    CHECK_EQ(v.victory_type[0], civrl::VICTORY_DOMINATION, "victory_type == VICTORY_DOMINATION (1)");
+
+    // Also verify Time Victory (victory_type == 3) picks highest-score Major civ (ignoring City-State)
+    v.done[0] = 0; v.winner[0] = -1; v.victory_type[0] = civrl::VICTORY_NONE;
+    v.turn[0] = 300;
+    v.p_score[0] = 200; v.p_score[1] = 350; v.p_score[3] = 9999; // City-State score ignored!
+    civrl::bnw_check_time_victory_env(v, 0, 300);
+    CHECK_EQ(v.done[0], 1, "Time Victory triggers at turn >= max_turns");
+    CHECK_EQ(v.winner[0], 1, "Highest-score Major civ wins Time Victory (ignores City-State)");
+    CHECK_EQ(v.victory_type[0], civrl::VICTORY_TIME, "victory_type == VICTORY_TIME (3)");
+}
+
+void test_strategic_diplomacy_and_10turn_peace_lock() {
+    civrl::CivRLBatchStorage st;
+    st.allocate(1, 10, 10, 8, 4, 3, false);
+    st.strategic_mode = 1;
+    civrl::CivRLBatchView v = st.view();
+    for (int p = 0; p < 3; ++p) v.p_alive[p] = 1;
+    v.p_role[2] = civrl::ROLE_BARBARIAN;
+    v.p_war_mask[0] = (1u << 1) | (1u << 2);
+    v.p_war_mask[1] = (1u << 0);
+    v.p_war_mask[2] = (1u << 0);
+    civrl::bnw_spawn_city_unchecked(v, 0, 0, 0, 2, 2, 2, true, false);
+    civrl::bnw_spawn_city_unchecked(v, 0, 1, 1, 7, 7, 2, true, false);
+
+    // Cannot make peace with Barbarian
+    CHECK_TRUE(!civrl::bnw_step_diplomacy_env(v, 0, 0, civrl::ACT_MAKE_PEACE, 2),
+               "Cannot make peace with Barbarians");
+    CHECK_TRUE(v.is_at_war(0, 0, 2), "Still at war with Barbarians");
+
+    // Make Peace between P0 and P1 -> clears symmetric war mask & locks peace for 10 turns!
+    civrl::bnw_step_unit_action_env(v, 0, 0, civrl::ACT_MAKE_PEACE, -1, 1, -1);
+    CHECK_TRUE(!v.is_at_war(0, 0, 1) && !v.is_at_war(0, 1, 0), "ACT_MAKE_PEACE clears symmetric war mask");
+    CHECK_EQ(civrl::bnw_peace_treaty_turns(v, 0, 0, 1), 10, "Peace treaty lock initialized to 10 turns (0->1)");
+    CHECK_EQ(civrl::bnw_peace_treaty_turns(v, 0, 1, 0), 10, "Peace treaty lock initialized to 10 turns (1->0)");
+
+    // Attempt to Declare War during the 10-turn lock -> BLOCKED on turns 1..9!
+    for (int t = 0; t < 9; ++t) {
+        civrl::bnw_step_unit_action_env(v, 0, 0, civrl::ACT_DECLARE_WAR, -1, 1, -1);
+        CHECK_TRUE(!v.is_at_war(0, 0, 1), "ACT_DECLARE_WAR blocked during 10-turn peace treaty");
+        civrl::bnw_step_city_economy_env(v, 0, 0);
+        civrl::bnw_step_city_economy_env(v, 0, 1);
+    }
+    CHECK_EQ(civrl::bnw_peace_treaty_turns(v, 0, 0, 1), 1, "1 turn remaining on peace lock after 9 ticks");
+    civrl::bnw_step_unit_action_env(v, 0, 0, civrl::ACT_DECLARE_WAR, -1, 1, -1);
+    CHECK_TRUE(!v.is_at_war(0, 0, 1), "Still blocked with 1 turn remaining");
+
+    // 10th economy tick expires peace treaty -> ACT_DECLARE_WAR succeeds symmetrically!
+    civrl::bnw_step_city_economy_env(v, 0, 0);
+    civrl::bnw_step_city_economy_env(v, 0, 1);
+    CHECK_EQ(civrl::bnw_peace_treaty_turns(v, 0, 0, 1), 0, "Peace treaty expired after 10 turns");
+    civrl::bnw_step_unit_action_env(v, 0, 0, civrl::ACT_DECLARE_WAR, -1, 1, -1);
+    CHECK_TRUE(v.is_at_war(0, 0, 1) && v.is_at_war(0, 1, 0), "ACT_DECLARE_WAR succeeds symmetrically once lock expires");
+}
+
+void test_strategic_multi_subsystem_candidates_and_nullptr_compat() {
+    civrl::CivRLBatchStorage st;
+    st.allocate(1, 12, 12, 16, 4, 2, false);
+    st.strategic_mode = 1;
+    civrl::CivRLBatchView v = st.view(/*enable_dirty_tracking=*/true, /*enable_strategic_buffers=*/true);
+    civrl::bnw_reset_scenario_env(v, 0, civrl::SCENARIO_L2_SIEGE, 2026ULL);
+
+    civrl::CivRLObsStorage obs_st;
+    obs_st.allocate(1, 16, 24, 16, 16);
+    civrl::CivRLObsView obs = obs_st.view(true, true, true);
+
+    // 1. Scheduler selects SUB_TECH_CHOICE first when p_cur_tech == -1
+    CHECK_TRUE(civrl::bnw_select_next_strategic_decision_env(v, 0), "Strategic decision pending");
+    CHECK_EQ(v.active_sub_id[0], civrl::SUB_TECH_CHOICE, "Scheduler picks SUB_TECH_CHOICE when no tech active");
+    civrl::bnw_extract_observations_env(v, obs, 0);
+    CHECK_EQ(obs.sub_id[0], civrl::SUB_TECH_CHOICE, "Obs emits sub_id == SUB_TECH_CHOICE (0)");
+    // Starting with Agriculture(0), exactly 4 techs are prereq-legal: Pottery(1), AnimalHusb(2), Archery(3), Mining(4)
+    int32_t legal_tech_cands = 0;
+    int32_t pottery_slot = -1;
+    for (int k = 0; k < 15; ++k) {
+        if (obs.cand_mask[k]) {
+            legal_tech_cands++;
+            CHECK_EQ(obs.cand_verb[k], civrl::VERB_RESEARCH_TECH, "Tech candidate uses VERB_RESEARCH_TECH (0)");
+            CHECK_EQ(obs.cand_kind[k], civrl::ACT_SET_TECH, "Tech candidate uses ACT_SET_TECH");
+            if (obs.cand_target_tile[k] == 1) pottery_slot = k;
+            for (int f = 0; f < 16; ++f) CHECK_TRUE(std::isfinite(obs.cand_feat[k * 16 + f]), "Tech cand_feat finite");
+        }
+    }
+    CHECK_EQ(legal_tech_cands, 4, "Exactly 4 Ancient-era techs prereq-legal from Agriculture");
+    CHECK_TRUE(pottery_slot >= 0, "Pottery emitted in SUB_TECH_CHOICE candidates");
+
+    // Step chosen tech candidate (Pottery)
+    civrl::bnw_step_strategic_choice_env(
+        v, 0, -1, static_cast<int32_t>(obs.cand_kind[pottery_slot]),
+        static_cast<int32_t>(obs.cand_target_tile[pottery_slot]), -1, -1);
+    CHECK_EQ(v.p_cur_tech[0], 1, "ACT_SET_TECH set p_cur_tech to Pottery (1)");
+
+    // 2. Scheduler next selects SUB_CITY_PRODUCTION for P0's city 0 (c_prod_chosen == 0)
+    CHECK_TRUE(civrl::bnw_select_next_strategic_decision_env(v, 0), "City production decision pending");
+    CHECK_EQ(v.active_sub_id[0], civrl::SUB_CITY_PRODUCTION, "Scheduler picks SUB_CITY_PRODUCTION next");
+    CHECK_EQ(v.active_city[0], 0, "Active city == 0");
+    civrl::bnw_extract_observations_env(v, obs, 0);
+    CHECK_EQ(obs.sub_id[0], civrl::SUB_CITY_PRODUCTION, "Obs emits sub_id == SUB_CITY_PRODUCTION (1)");
+    int32_t monument_slot = -1;
+    int32_t legal_prod_cands = 0;
+    for (int k = 0; k < 15; ++k) {
+        if (obs.cand_mask[k]) {
+            legal_prod_cands++;
+            CHECK_EQ(obs.cand_kind[k], civrl::ACT_SET_PRODUCTION, "Prod candidate uses ACT_SET_PRODUCTION");
+            // Library (bid=8) MUST NOT be emitted before Writing(7)!
+            CHECK_TRUE(obs.cand_target_tile[k] != 8, "Tech-locked Library not emitted in SUB_CITY_PRODUCTION");
+            if (obs.cand_target_tile[k] == 6) monument_slot = k; // Monument (bid=6)
+        }
+    }
+    CHECK_TRUE(legal_prod_cands >= 4 && monument_slot >= 0, "Legal production candidates incl. Monument emitted");
+    CHECK_EQ(obs.cand_verb[monument_slot], civrl::VERB_PROD_BUILDING, "Monument uses VERB_PROD_BUILDING (5)");
+
+    // Switch city 0 production to Monument (build_id = 6)
+    civrl::bnw_step_strategic_choice_env(
+        v, 0, -1, static_cast<int32_t>(obs.cand_kind[monument_slot]),
+        static_cast<int32_t>(obs.cand_target_tile[monument_slot]), -1,
+        static_cast<int32_t>(obs.cand_target_city[monument_slot]));
+    CHECK_EQ(v.c_build_id[0], 6, "City 0 switched production to Monument (6)");
+    CHECK_EQ(v.c_prod_chosen[0], 1, "City 0 marked production chosen for this turn");
+
+    // 3. Scheduler next selects SUB_UNIT_ORDER for P0's first ready unit
+    CHECK_TRUE(civrl::bnw_select_next_strategic_decision_env(v, 0), "Unit decision pending");
+    CHECK_EQ(v.active_sub_id[0], civrl::SUB_UNIT_ORDER, "Scheduler advances to SUB_UNIT_ORDER");
+    CHECK_EQ(v.active_unit[0], 0, "Active unit == 0");
+
+    // 4. Verify 100% nullptr graceful fallback when ALL new optional strategic pointers are nullptr!
+    civrl::CivRLBatchStorage st_null;
+    st_null.allocate(1, 10, 10, 16, 4, 2, false);
+    st_null.strategic_mode = 0;
+    civrl::CivRLBatchView vn = st_null.view(/*enable_dirty_tracking=*/false, /*enable_strategic_buffers=*/false);
+    CHECK_TRUE(vn.p_tech_lo == nullptr && vn.victory_type == nullptr && vn.p_peace_turns == nullptr,
+               "Optional strategic pointers cleanly nullptr");
+    civrl::bnw_reset_scenario_env(vn, 0, civrl::SCENARIO_L2_SIEGE, 42ULL);
+    civrl::bnw_extract_observations_env(vn, obs, 0);
+    civrl::bnw_step_unit_action_env(vn, 0, 0, civrl::ACT_FORTIFY, -1, -1, -1);
+    civrl::bnw_step_city_economy_env(vn, 0, 0);
+    CHECK_EQ(vn.done[0], 0, "Nullptr optional strategic pointers execute cleanly without crash");
+}
+
 } // namespace
 
 int main() {
@@ -981,6 +1443,13 @@ int main() {
     test_gpu_cpu_pathfinding();
     test_standard_late_6civ_stress();
     test_ruleset_retail_vs_equal_db();
+    test_strategic_81tech_dag_and_production_gating();
+    test_strategic_bankruptcy_and_unhappiness_penalties();
+    test_strategic_worker_improvements_and_buildings();
+    test_strategic_apollo_and_science_victory();
+    test_strategic_domination_victory_and_roles();
+    test_strategic_diplomacy_and_10turn_peace_lock();
+    test_strategic_multi_subsystem_candidates_and_nullptr_compat();
 
     if (g_failures == 0) {
         std::printf("[PASS] All CivRL GPU/CPU SoA unit tests passed (0 failures).\n");
@@ -1015,6 +1484,10 @@ void civrl_cuda_step_unit_actions(
     void* cuda_stream);
 void civrl_cuda_step_unit_actions_from_cands(
     civrl::CivRLBatchView v, civrl::CivRLObsView obs, const int64_t* action_idx, void* cuda_stream);
+void civrl_cuda_step_strategic_decision(
+    civrl::CivRLBatchView v, civrl::CivRLObsView obs, const int64_t* action_idx, void* cuda_stream);
+void civrl_cuda_select_next_strategic_decision(
+    civrl::CivRLBatchView v, uint8_t* out_has_decision, void* cuda_stream);
 void civrl_cuda_step_city_economy(
     civrl::CivRLBatchView v, const int32_t* player_override, int32_t advance_turn_on_player0,
     void* cuda_stream);
@@ -1023,7 +1496,7 @@ void civrl_cuda_extract_observations(
 void civrl_cuda_wavefront_full_step(
     civrl::CivRLBatchView v, civrl::CivRLObsView obs, const int64_t* action_idx,
     int32_t run_city_economy, int32_t auto_reset_done, int32_t scenario_id,
-    uint64_t reset_salt, void* cuda_stream);
+    uint64_t reset_salt, int32_t enable_strategic_subsystems, void* cuda_stream);
 void civrl_cuda_pathfind_batch(
     civrl::CivRLBatchView v, const int32_t* unit_idx, const int32_t* target_tile,
     int32_t max_turns, int32_t* out_next_tile, int32_t* out_total_mp_cost,
@@ -1164,6 +1637,43 @@ civrl::CivRLBatchView parse_batch_view(const py::dict& s, bool& is_cuda) {
     v.dirty_obs_mask = d_obs.has_value() ? get_mask_ptr(*d_obs, "dirty_obs_mask") : nullptr;
     auto w_ep = get_opt(s, "world_epoch");
     v.world_epoch = w_ep.has_value() ? w_ep->data_ptr<int32_t>() : nullptr;
+
+    // Stage 2-3 Optional Strategic BNW State Tensors (all nullptr if omitted -> 100% backward compatible!)
+    v.strategic_mode = s.contains("strategic_mode") ? s["strategic_mode"].cast<int32_t>() : 0;
+    auto t_lo = get_opt(s, "p_tech_lo");
+    v.p_tech_lo = t_lo.has_value() ? reinterpret_cast<uint64_t*>(t_lo->data_ptr<int64_t>()) : nullptr;
+    auto t_hi = get_opt(s, "p_tech_hi");
+    v.p_tech_hi = t_hi.has_value() ? reinterpret_cast<uint64_t*>(t_hi->data_ptr<int64_t>()) : nullptr;
+    auto c_tech = get_opt(s, "p_cur_tech");
+    v.p_cur_tech = c_tech.has_value() ? c_tech->data_ptr<int16_t>() : nullptr;
+    auto t_prog = get_opt(s, "p_tech_prog");
+    v.p_tech_prog = t_prog.has_value() ? t_prog->data_ptr<int32_t>() : nullptr;
+    auto p_era = get_opt(s, "p_era");
+    v.p_era = p_era.has_value() ? p_era->data_ptr<int8_t>() : nullptr;
+    auto p_bt = get_opt(s, "p_bankrupt_turns");
+    v.p_bankrupt_turns = p_bt.has_value() ? p_bt->data_ptr<int16_t>() : nullptr;
+    auto p_ut = get_opt(s, "p_unhappy_turns");
+    v.p_unhappy_turns = p_ut.has_value() ? p_ut->data_ptr<int16_t>() : nullptr;
+    auto p_ap = get_opt(s, "p_apollo_done");
+    v.p_apollo_done = p_ap.has_value() ? get_mask_ptr(*p_ap, "p_apollo_done") : nullptr;
+    auto p_ss = get_opt(s, "p_ss_parts");
+    v.p_ss_parts = p_ss.has_value() ? p_ss->data_ptr<int8_t>() : nullptr;
+    auto p_lux = get_opt(s, "p_luxury_happiness");
+    v.p_luxury_happiness = p_lux.has_value() ? p_lux->data_ptr<int16_t>() : nullptr;
+    auto p_rl = get_opt(s, "p_role");
+    v.p_role = p_rl.has_value() ? p_rl->data_ptr<int8_t>() : nullptr;
+    auto p_pt = get_opt(s, "p_peace_turns");
+    v.p_peace_turns = p_pt.has_value() ? p_pt->data_ptr<int16_t>() : nullptr;
+    auto c_oo = get_opt(s, "c_orig_owner");
+    v.c_orig_owner = c_oo.has_value() ? c_oo->data_ptr<int8_t>() : nullptr;
+    auto v_ty = get_opt(s, "victory_type");
+    v.victory_type = v_ty.has_value() ? v_ty->data_ptr<int8_t>() : nullptr;
+    auto a_sub = get_opt(s, "active_sub_id");
+    v.active_sub_id = a_sub.has_value() ? a_sub->data_ptr<int8_t>() : nullptr;
+    auto a_city = get_opt(s, "active_city");
+    v.active_city = a_city.has_value() ? a_city->data_ptr<int32_t>() : nullptr;
+    auto c_pc = get_opt(s, "c_prod_chosen");
+    v.c_prod_chosen = c_pc.has_value() ? get_mask_ptr(*c_pc, "c_prod_chosen") : nullptr;
     return v;
 }
 
@@ -1451,6 +1961,68 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> py_pathfind_batch(
     return {out_next, out_cost, out_turns};
 }
 
+void py_step_strategic_decision(
+    const py::dict& state, const py::dict& obs_dict, const torch::Tensor& action_idx
+) {
+    bool is_cuda = false;
+    auto v = parse_batch_view(state, is_cuda);
+    auto obs = parse_obs_view(obs_dict);
+    auto aidx = action_idx.contiguous();
+    if (is_cuda) {
+#ifdef CIVRL_HAS_CUDA
+        civrl_cuda_step_strategic_decision(v, obs, aidx.data_ptr<int64_t>(), current_cuda_stream_ptr(true));
+#else
+        TORCH_CHECK(false, "civrl_gpu_ext was compiled without CUDA support");
+#endif
+    } else {
+        const auto* ap = aidx.data_ptr<int64_t>();
+        for (int32_t b = 0; b < v.B; ++b) {
+            int32_t k = civrl::i_clamp(static_cast<int32_t>(ap[b]), 0, obs.max_cands - 1);
+            int64_t off = static_cast<int64_t>(b) * obs.max_cands + k;
+            int32_t kind = static_cast<int32_t>(obs.cand_kind[off]);
+            if (!civrl::bnw_is_combat_action_kind(kind)) {
+                civrl::bnw_step_strategic_choice_env(
+                    v, b, v.active_unit[b], kind,
+                    static_cast<int32_t>(obs.cand_target_tile[off]),
+                    static_cast<int32_t>(obs.cand_target_unit[off]),
+                    static_cast<int32_t>(obs.cand_target_city[off]));
+            }
+        }
+        for (int32_t b = 0; b < v.B; ++b) {
+            int32_t k = civrl::i_clamp(static_cast<int32_t>(ap[b]), 0, obs.max_cands - 1);
+            int64_t off = static_cast<int64_t>(b) * obs.max_cands + k;
+            int32_t kind = static_cast<int32_t>(obs.cand_kind[off]);
+            if (civrl::bnw_is_combat_action_kind(kind)) {
+                civrl::bnw_step_unit_action_env(
+                    v, b, v.active_unit[b], kind,
+                    static_cast<int32_t>(obs.cand_target_tile[off]),
+                    static_cast<int32_t>(obs.cand_target_unit[off]),
+                    static_cast<int32_t>(obs.cand_target_city[off]));
+            }
+        }
+    }
+}
+
+torch::Tensor py_select_next_strategic_decision(const py::dict& state) {
+    bool is_cuda = false;
+    auto v = parse_batch_view(state, is_cuda);
+    auto dev = get_req(state, "plot_terrain").device();
+    auto out_u8 = torch::empty({v.B}, torch::TensorOptions().dtype(torch::kUInt8).device(dev));
+    if (is_cuda) {
+#ifdef CIVRL_HAS_CUDA
+        civrl_cuda_select_next_strategic_decision(v, out_u8.data_ptr<uint8_t>(), current_cuda_stream_ptr(true));
+#else
+        TORCH_CHECK(false, "civrl_gpu_ext was compiled without CUDA support");
+#endif
+    } else {
+        auto* op = out_u8.data_ptr<uint8_t>();
+        for (int32_t b = 0; b < v.B; ++b) {
+            op[b] = civrl::bnw_select_next_strategic_decision_env(v, b) ? 1 : 0;
+        }
+    }
+    return out_u8.to(torch::kBool);
+}
+
 void py_wavefront_full_step(
     const py::dict& state,
     const py::dict& obs_dict,
@@ -1458,7 +2030,8 @@ void py_wavefront_full_step(
     bool run_city_economy,
     bool auto_reset_done,
     int32_t scenario_id,
-    uint64_t reset_salt
+    uint64_t reset_salt,
+    bool enable_strategic_subsystems
 ) {
     bool is_cuda = false;
     auto v = parse_batch_view(state, is_cuda);
@@ -1469,18 +2042,63 @@ void py_wavefront_full_step(
         civrl_cuda_wavefront_full_step(
             v, obs, aidx.data_ptr<int64_t>(),
             run_city_economy ? 1 : 0, auto_reset_done ? 1 : 0,
-            scenario_id, reset_salt, current_cuda_stream_ptr(true));
+            scenario_id, reset_salt, enable_strategic_subsystems ? 1 : 0,
+            current_cuda_stream_ptr(true));
 #else
         (void)v; (void)obs;
         TORCH_CHECK(false, "civrl_gpu_ext was compiled without CUDA support");
 #endif
     } else {
-        (void)v; (void)obs;
-        py_step_unit_actions_from_cands(state, obs_dict, aidx);
-        if (run_city_economy) py_step_city_economy(state, c10::nullopt, true);
-        py_update_fow_and_threats(state);
-        if (auto_reset_done) py_async_reset_done_envs(state, scenario_id, reset_salt);
-        py_extract_observations(state, obs_dict);
+        if (enable_strategic_subsystems) {
+            v.strategic_mode = 1;
+        }
+        const auto* ap = aidx.data_ptr<int64_t>();
+        for (int32_t b = 0; b < v.B; ++b) {
+            int32_t k = civrl::i_clamp(static_cast<int32_t>(ap[b]), 0, obs.max_cands - 1);
+            int64_t off = static_cast<int64_t>(b) * obs.max_cands + k;
+            int32_t kind = static_cast<int32_t>(obs.cand_kind[off]);
+            if (!civrl::bnw_is_combat_action_kind(kind)) {
+                civrl::bnw_step_strategic_choice_env(
+                    v, b, v.active_unit[b], kind,
+                    static_cast<int32_t>(obs.cand_target_tile[off]),
+                    static_cast<int32_t>(obs.cand_target_unit[off]),
+                    static_cast<int32_t>(obs.cand_target_city[off]));
+            }
+        }
+        for (int32_t b = 0; b < v.B; ++b) {
+            int32_t k = civrl::i_clamp(static_cast<int32_t>(ap[b]), 0, obs.max_cands - 1);
+            int64_t off = static_cast<int64_t>(b) * obs.max_cands + k;
+            int32_t kind = static_cast<int32_t>(obs.cand_kind[off]);
+            if (civrl::bnw_is_combat_action_kind(kind)) {
+                civrl::bnw_step_unit_action_env(
+                    v, b, v.active_unit[b], kind,
+                    static_cast<int32_t>(obs.cand_target_tile[off]),
+                    static_cast<int32_t>(obs.cand_target_unit[off]),
+                    static_cast<int32_t>(obs.cand_target_city[off]));
+            }
+        }
+        if (run_city_economy) {
+            for (int32_t b = 0; b < v.B; ++b) {
+                int32_t p = v.active_player[b];
+                civrl::bnw_step_city_economy_env(v, b, p);
+                if (p == 0 && !v.done[b]) {
+                    v.turn[b] += 1;
+                    v.mark_dirty_obs(b);
+                }
+            }
+        }
+        for (int32_t b = 0; b < v.B; ++b) civrl::bnw_update_fow_and_threats_env(v, b);
+        if (auto_reset_done) {
+            for (int32_t b = 0; b < v.B; ++b) {
+                civrl::bnw_async_reset_done_env(v, b, scenario_id, reset_salt);
+            }
+        }
+        if (enable_strategic_subsystems) {
+            for (int32_t b = 0; b < v.B; ++b) {
+                civrl::bnw_select_next_strategic_decision_env(v, b);
+            }
+        }
+        for (int32_t b = 0; b < v.B; ++b) civrl::bnw_extract_observations_env(v, obs, b);
     }
 }
 
@@ -1519,6 +2137,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("target_tile"), py::arg("target_unit"), py::arg("target_city"));
     m.def("step_unit_actions_from_cands", &py_step_unit_actions_from_cands,
           py::arg("state"), py::arg("obs"), py::arg("action_idx"));
+    m.def("step_strategic_decision", &py_step_strategic_decision,
+          py::arg("state"), py::arg("obs"), py::arg("action_idx"));
+    m.def("select_next_strategic_decision", &py_select_next_strategic_decision,
+          py::arg("state"));
     m.def("step_city_economy", &py_step_city_economy,
           py::arg("state"), py::arg("player_override") = c10::nullopt,
           py::arg("advance_turn_on_player0") = true);
@@ -1526,7 +2148,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("wavefront_full_step", &py_wavefront_full_step,
           py::arg("state"), py::arg("obs"), py::arg("action_idx"),
           py::arg("run_city_economy") = false, py::arg("auto_reset_done") = true,
-          py::arg("scenario_id") = 0, py::arg("reset_salt") = 1ULL);
+          py::arg("scenario_id") = 0, py::arg("reset_salt") = 1ULL,
+          py::arg("enable_strategic_subsystems") = false);
     m.def("pathfind_batch", &py_pathfind_batch,
           py::arg("state"), py::arg("unit_idx"), py::arg("target_tile"),
           py::arg("max_turns") = 8);
