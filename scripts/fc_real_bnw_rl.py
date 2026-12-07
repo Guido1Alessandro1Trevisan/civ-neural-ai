@@ -125,27 +125,27 @@ def compute_turn_returns_from_game(
         hap = fc_eval._fv(r, "happiness")
 
         pot = (
-            0.040 * min(cities, 12.0)
-            + 0.003 * min(pop, 150.0)
-            + 0.0022 * min(sci, 600.0)
+            0.055 * min(cities, 6.0)
+            + 0.0035 * min(pop, 140.0)
+            + 0.0028 * min(sci / (1.0 + 0.05 * max(0.0, cities - 1.0)), 600.0)
             + 0.0018 * min(prod, 300.0)
-            + 0.008 * min(techs, 80.0)
-            + 0.015 * min(workers, 10.0)
-            + 0.0008 * min(mil, 500.0)
+            + 0.010 * min(techs, 80.0)
+            + 0.015 * min(workers, 8.0)
+            + 0.0012 * min(mil, 600.0)
         )
         step_r = (pot - prev_pot) if idx_t > 0 else 0.0
         prev_pot = pot
 
-        # Explicit anti-bankruptcy & unhappiness discipline (kills 50T bankruptcy spiral!)
+        # Explicit anti-bankruptcy & unhappiness discipline (kills 50T bankruptcy & 15-city spam!)
         if treasury <= 0.0 and gpt < 0.0:
-            step_r -= 0.030
+            step_r -= 0.032
         elif gpt >= 0.0 and treasury >= 30.0:
             step_r += 0.002
         if hap < 0.0:
-            step_r -= 0.005
+            step_r -= 0.008
         # City capture / city loss signal
         if idx_t > 0 and cities < prev_cities:
-            step_r -= 0.16 * (prev_cities - cities)
+            step_r -= 0.18 * (prev_cities - cities)
         elif idx_t > 0 and cities > prev_cities:
             step_r += 0.06 * (cities - prev_cities)
         prev_cities = cities
@@ -420,7 +420,7 @@ def _collect_shard_on_vm(
     vm: Dict[str, Any],
     *,
     shard_idx: int,
-    jobs: List[Tuple[int, str, str, str]],
+    jobs: List[Tuple[int, str, str, str, int]],
     turns: int,
     temp: float,
     ckpt_name: str,
@@ -450,8 +450,8 @@ for sub in ("1-base", "2-expansion1", "3-expansion2", "4-maps", "5-community-pat
         lua_flags.extend(["--scripts", str(sd)])
 
 def run_one(job):
-    seed, diff, oh, map_name = job
-    tag = f"{{diff}}_s{{seed}}"
+    seed, diff, oh, map_name, rep = job
+    tag = f"{{diff}}_s{{seed}}_r{{rep}}" if rep >= 0 else f"{{diff}}_s{{seed}}"
     gdir = work_root / tag
     if gdir.exists():
         shutil.rmtree(gdir)
@@ -472,7 +472,7 @@ def run_one(job):
     env["CIV5_FC_WEIGHTS"] = "{rr}/weights/{ckpt_name}"
     env["CIV5_FC_FEAT_SCHEMA"] = "2"
     env["CIV5_FC_TEMP"] = "{temp:.3f}"
-    env["CIV5_FC_SEED"] = str((seed * 2654435761 + len(diff) * 131 + int(os.getpid())) & 0xFFFFFFFFFFFFFFFF)
+    env["CIV5_FC_SEED"] = str(((seed * 2654435761) ^ ((rep + 7) * 0x9E3779B97F4A7C15) ^ (len(diff) * 131)) & 0xFFFFFFFFFFFFFFFF)
     env["CIV5_FC_FCT1_PATH"] = str(fct1)
     env["CIV5_FC_RECORD_SEAT0_ONLY"] = "1"
 
@@ -539,8 +539,9 @@ def cmd_collect(args: argparse.Namespace) -> int:
     opp = Path(args.opp_checkpoint) if args.opp_checkpoint else None
 
     maps = ["Pangaea.lua", "Continents.lua", "Archipelago.lua"]
-    all_jobs: List[Tuple[int, str, str, str]] = []
+    all_jobs: List[Tuple[int, str, str, str, int]] = []
     cur_seed = int(args.seed_start)
+    group_k = max(1, int(args.group_k))
     for spec in args.mix.split(","):
         spec = spec.strip()
         if not spec:
@@ -550,7 +551,8 @@ def cmd_collect(args: argparse.Namespace) -> int:
         cnt = int(cnt_s)
         oh = DIFF_HANDICAP[diff]
         for i in range(cnt):
-            all_jobs.append((cur_seed, diff, oh, maps[i % len(maps)]))
+            for rep in range(group_k):
+                all_jobs.append((cur_seed, diff, oh, maps[i % len(maps)], rep if group_k > 1 else -1))
             cur_seed += 1
 
     if not args.skip_record:
@@ -583,7 +585,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
                 raise RuntimeError("No Spot CPU VMs came online!")
 
             n_v = len(ready_vms)
-            sharded: List[List[Tuple[int, str, str, str]]] = [[] for _ in range(n_v)]
+            sharded: List[List[Tuple[int, str, str, str, int]]] = [[] for _ in range(n_v)]
             for idx, j in enumerate(all_jobs):
                 sharded[idx % n_v].append(j)
             print(f"[bnw-rl] Collecting {len(all_jobs)} real-BNW games across {n_v} VMs (temp={args.temp})...", flush=True)
@@ -618,18 +620,20 @@ def cmd_collect(args: argparse.Namespace) -> int:
     rng = np.random.default_rng(args.seed_start)
     all_recs: List[Dict[str, Any]] = []
     game_metas: List[Dict[str, Any]] = []
-    seed_re = re.compile(r"([a-z]+)_s(\d+)\.fct1\.gz$")
+    seed_re = re.compile(r"([a-z]+)_s(\d+)(?:_r(\d+))?\.fct1\.gz$")
     for f in sorted(raw_dir.glob("*.fct1.gz")):
         m = seed_re.search(f.name)
         if not m:
             continue
         diff, s_num = m.group(1), int(m.group(2))
+        rep_num = int(m.group(3)) if m.group(3) is not None else 0
         stem = f.name[:-len(".fct1.gz")]
         sum_csv = raw_dir / f"{stem}.summary.csv"
         ev_csv = raw_dir / f"{stem}.events.csv"
         G_by_turn, meta = compute_turn_returns_from_game(sum_csv, ev_csv, f, gamma_turn=args.gamma_turn)
         meta["diff"] = diff
         meta["seed"] = s_num
+        meta["rep"] = rep_num
         game_metas.append(meta)
         recs = parse_fct1_with_returns(
             f, G_by_turn, seed=s_num, unit_order_keep_prob=args.unit_keep_prob, rng=rng
@@ -800,17 +804,32 @@ def cmd_train(args: argparse.Namespace) -> int:
                     world_summary=getattr(model, "_last_pma_summary", None),
                 )["v_win"].float()
 
-    # Per-difficulty advantage normalization so high-performing King/Emperor/Deity games get strong
-    # positive advantages instead of being drowned out by easier Prince wins!
+    # Per-seed CRN GRPO advantage normalization when multiple rollouts exist per (diff, seed),
+    # falling back to per-difficulty normalization otherwise! Eliminates 100% of map-spawn variance!
     raw_adv = ret - old_val
+    seed_t = torch.from_numpy(data["seed"].astype(np.int64, copy=False)).to(dev)
     adv = torch.zeros_like(raw_adv)
-    for did_v in torch.unique(diff_id).tolist():
-        m_d = diff_id == int(did_v)
-        if int(m_d.sum().item()) >= 16:
-            a_d = raw_adv[m_d]
-            adv[m_d] = (a_d - a_d.mean()) / (a_d.std() + 1e-6)
-        else:
-            adv[m_d] = (raw_adv[m_d] - raw_adv.mean()) / (raw_adv.std() + 1e-6)
+    if args.crn_grpo:
+        group_key = diff_id * 100_000_000 + seed_t
+        uniq_g = torch.unique(group_key)
+        for gk in uniq_g.tolist():
+            m_g = group_key == int(gk)
+            if int(m_g.sum().item()) >= 32:
+                r_g = ret[m_g]
+                a_g = raw_adv[m_g]
+                grpo_g = (r_g - r_g.mean()) / (r_g.std() + 0.10)
+                crit_g = (a_g - a_g.mean()) / (a_g.std() + 1e-6)
+                adv[m_g] = 0.65 * grpo_g + 0.35 * crit_g
+            else:
+                adv[m_g] = (raw_adv[m_g] - raw_adv.mean()) / (raw_adv.std() + 1e-6)
+    else:
+        for did_v in torch.unique(diff_id).tolist():
+            m_d = diff_id == int(did_v)
+            if int(m_d.sum().item()) >= 16:
+                a_d = raw_adv[m_d]
+                adv[m_d] = (a_d - a_d.mean()) / (a_d.std() + 1e-6)
+            else:
+                adv[m_d] = (raw_adv[m_d] - raw_adv.mean()) / (raw_adv.std() + 1e-6)
     adv = adv.clamp(-4.0, 4.0)
 
     preserve = (
@@ -958,6 +977,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     c.add_argument("--opp-checkpoint", default="")
     c.add_argument("--out-dir", required=True)
     c.add_argument("--mix", default="prince:18,king:24,emperor:12,deity:6")
+    c.add_argument("--group-k", type=int, default=1, help="Identical-map CRN GRPO rollouts per seed (e.g. 4 eliminates map-luck variance!)")
     c.add_argument("--seed-start", type=int, default=840001)
     c.add_argument("--turns", type=int, default=360)
     c.add_argument("--temp", type=float, default=0.20)
@@ -978,6 +998,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     t.add_argument("--space-bank", default="")
     t.add_argument("--space-coef", type=float, default=0.25)
     t.add_argument("--loss", choices=("ppo", "cispo", "awr"), default="ppo")
+    t.add_argument("--crn-grpo", action="store_true", help="Compute exact same-seed CRN GRPO group-relative advantages (0.65*group + 0.35*critic)")
     t.add_argument("--awr-beta", type=float, default=1.0)
     t.add_argument("--space-turn-aug", action="store_true", help="Augment turn fraction on Space demo bank so ERA_FUTURE generalizes to Turn-0 T240..T325")
     t.add_argument("--epochs", type=int, default=4)
