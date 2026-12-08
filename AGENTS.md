@@ -4,6 +4,14 @@ Any coding or ML agent working in this repository **MUST follow these rules auto
 
 ---
 
+## 0. Institutional Memory & Controller Harness (Reload After Compaction)
+
+- **Controller Harness & Tracks:** Read `docs/controller_harness.md` (disjoint 14-VM Spot portfolio, plateau-breaker rules, atomic VM claims via `scripts/fc_lab_coord.py`).
+- **Candidate Promotion Queue:** Read `runs/candidates.jsonl` (durable fast-screen → virgin gate → rep2 handoff; Track 6 owns promotion gates & pins `engine_sha256`).
+- **Taste Priors & Dead Ends:** Read `experiments/hypotheses.jsonl` before launching new experiments (never silently repeat a falsified `DEAD_END`).
+
+---
+
 ## 1. Slim Single-Stack Architecture
 
 - **Unified Policy (`PureCivFormer` / `.cvfc v1`):** `src/civ_ai/civ5/models/pure_civformer.py` paired 1-to-1 with header-only C++ inference in `cpp/policy/CivFullControlNet.h` and full-control subsystems `cpp/policy/CivFullControl{Core,Diplo,Empire,Player,Teacher,Units}.h`. Single transformer over `L_WORLD=64` entity tokens + variable-`K` candidate scoring + recurrent `[MEM]`/`[PLAN]`.

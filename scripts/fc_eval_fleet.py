@@ -26,8 +26,9 @@ for p in (str(SCRIPTS_DIR), str(SRC_ROOT)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-import fc_eval  # noqa: E402
+import fc_lab_coord  # noqa: E402
 
+# All 14 provisioned Spot CPU VMs (~1,568 vCPUs total: 7x 128-vCPU + 7x 96-vCPU)
 DEFAULT_FLEET: Tuple[Tuple[str, str], ...] = (
     ("civ5-rl-train-1", "us-central1-a"),
     ("civ5-rl-exp2", "us-east1-b"),
@@ -36,14 +37,22 @@ DEFAULT_FLEET: Tuple[Tuple[str, str], ...] = (
     ("civ5-rl-big-w4", "us-west4-a"),
     ("civ5-rl-big-e5", "us-east5-a"),
     ("civ5-rl-big-s1", "us-south1-a"),
+    ("civ5-rl-exp3", "us-central1-b"),
+    ("civ5-rl-big-c1", "us-central1-c"),
+    ("civ5-rl-big-e1", "us-east1-c"),
+    ("civ5-rl-big-e4", "us-east4-b"),
+    ("civ5-rl-big-w4n", "us-west4-b"),
+    ("civ5-rl-big-e5n", "us-east5-b"),
+    ("civ5-rl-big-s1n", "us-south1-b"),
 )
 
 GCP_ACCOUNT = os.environ.get("CIV5_GCP_ACCOUNT", "")
 GCP_PROJECT = os.environ.get("CIV5_GCP_PROJECT", "reinforcenow")
 SSH_KEY = str(Path.home() / ".ssh" / "civ5_gcp_ed25519")
-DEFAULT_BIN = "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v21-avx2"
+DEFAULT_BIN = "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v22-avx2"
 DEFAULT_DB = "/home/guido/civ5-work/data/equal.db"
 DEFAULT_LUA = "/home/guido/civ5-work/data/lua"
+DEFAULT_CLAIMS_DIR = REPO_ROOT / "runs" / "claims"
 
 
 def _gcloud_auth_args() -> List[str]:
@@ -168,6 +177,7 @@ def _start_and_prepare_vm(
                 _scp_to([local_bin], ip, binary)
                 subprocess.run([*_ssh_base(ip), f"chmod +x {binary}"], check=True)
                 break
+            elif chk.returncode == 0:
                 print(f"[fleet] {name} missing binary {binary}; skipping.", flush=True)
                 return {"name": name, "zone": zone, "ip": ip, "usable": False}
         time.sleep(3)
@@ -210,6 +220,70 @@ def _stop_vm(name: str, zone: str) -> None:
         capture_output=True,
         text=True,
     )
+
+
+def select_and_claim_vms(
+    *,
+    fleet: Sequence[Tuple[str, str]] = DEFAULT_FLEET,
+    vms: int,
+    fleet_offset: int = 0,
+    use_claims: bool = False,
+    claims_dir: Path = DEFAULT_CLAIMS_DIR,
+    claim_owner: str = "",
+    claim_ttl_sec: float = 3600.0,
+    pid: Optional[int] = None,
+    note: str = "",
+    now_ts: Optional[float] = None,
+) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]], str]:
+    """Select target VMs from `fleet`, optionally acquiring atomic `fc_lab_coord` leases.
+
+    When `use_claims=True`, wraps from `fleet_offset` across `fleet`, skipping any VM
+    already leased by another track, and returns ONLY VMs successfully claimed so the
+    caller never starts or stops VMs owned by another track.
+    Returns `(target_vms, claimed_vms, effective_owner)`.
+    """
+    if not fleet:
+        return [], [], claim_owner
+    off = max(0, min(int(fleet_offset), len(fleet) - 1))
+    desired = max(1, min(int(vms), len(fleet)))
+    if not use_claims:
+        target = list(fleet[off : off + max(1, min(int(vms), len(fleet) - off))])
+        return target, [], claim_owner
+
+    effective_owner = claim_owner or f"fc_eval_fleet:{os.getpid()}"
+    ordered = list(fleet[off:]) + list(fleet[:off])
+    claimed: List[Tuple[str, str]] = []
+    for name, zone in ordered:
+        ok = fc_lab_coord.claim_resource(
+            claims_dir,
+            name,
+            owner=effective_owner,
+            ttl_sec=claim_ttl_sec,
+            pid=(os.getpid() if pid is None else pid),
+            note=note,
+            now_ts=now_ts,
+        )
+        if ok:
+            claimed.append((name, zone))
+            if len(claimed) >= desired:
+                break
+        else:
+            print(f"[fleet] Skipping {name} ({zone}) — already claimed by another track.", flush=True)
+    return list(claimed), claimed, effective_owner
+
+
+def release_vm_claims(
+    claimed_vms: Sequence[Tuple[str, str]],
+    *,
+    claims_dir: Path,
+    owner: str,
+) -> List[str]:
+    """Release only the VM leases owned by `owner`."""
+    released: List[str] = []
+    for name, _zone in claimed_vms:
+        if fc_lab_coord.release_claim(claims_dir, name, owner=owner):
+            released.append(name)
+    return released
 
 
 def partition_seeds(seed_start: int, n_seeds: int, n_shards: int, align: int = 3) -> List[Tuple[int, int]]:
@@ -318,6 +392,8 @@ def merge_and_summarize(
         for r in rows:
             fp.write(json.dumps(r, separators=(",", ":")) + "\n")
 
+    import fc_eval
+
     cand_cp_rows = [r for r in rows if r.get("arm") == "challenger"]
     champ_cp_rows = [r for r in rows if r.get("arm") == "champion"]
     cand_summary = fc_eval.summarize_arm_rows(cand_cp_rows)
@@ -403,6 +479,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--gate-metric", choices=("non_time_win", "official_win"), default="non_time_win")
     ap.add_argument("--target-difficulty", default="")
     ap.add_argument("--strict-zero-leak", action="store_true")
+    ap.add_argument("--use-claims", action="store_true", help="Acquire atomic VM leases via fc_lab_coord before booting VMs (auto-enabled when --claims-dir exists)")
+    ap.add_argument("--no-claims", action="store_true", help="Disable atomic VM lease claiming even if --claims-dir exists")
+    ap.add_argument("--claims-dir", type=Path, default=DEFAULT_CLAIMS_DIR, help="Directory for atomic VM claim files")
+    ap.add_argument("--claim-owner", default="", help="Owner identifier for VM lease files (implies --use-claims)")
+    ap.add_argument("--claim-ttl", type=float, default=3600.0, help="Lease TTL in seconds for claimed VMs (default 3600)")
     ap.add_argument("--out-dir", required=True)
     args = ap.parse_args(argv)
 
@@ -411,8 +492,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ckpt = Path(args.checkpoint)
     champ = Path(args.champion) if args.champion else None
     run_id = f"{int(time.time())}_{os.getpid()}"
-    off = max(0, min(int(args.fleet_offset), len(DEFAULT_FLEET) - 1))
-    target_vms = list(DEFAULT_FLEET[off : off + max(1, min(args.vms, len(DEFAULT_FLEET) - off))])
+    use_claims = (not args.no_claims) and bool(args.use_claims or args.claim_owner or args.claims_dir.is_dir())
+    claim_owner = args.claim_owner or f"fc_eval_fleet:{args.tag}:{os.getpid()}"
+    target_vms, claimed_vms, claim_owner = select_and_claim_vms(
+        fleet=DEFAULT_FLEET,
+        vms=args.vms,
+        fleet_offset=args.fleet_offset,
+        use_claims=use_claims,
+        claims_dir=args.claims_dir,
+        claim_owner=claim_owner,
+        claim_ttl_sec=args.claim_ttl,
+        pid=os.getpid(),
+        note=f"fc_eval_fleet:{args.tag}",
+    )
+    if use_claims and not target_vms:
+        raise RuntimeError(f"No unclaimed Spot CPU VMs available in {args.claims_dir}!")
     started_vms: List[Tuple[str, str]] = list(target_vms)
 
     t0 = time.monotonic()
@@ -478,11 +572,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 2
         return 0
     finally:
-        if started_vms:
-            print(f"[fleet] Unconditionally stopping {len(started_vms)} Spot CPU VMs...", flush=True)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(started_vms)) as ex:
-                list(ex.map(lambda nz: _stop_vm(nz[0], nz[1]), started_vms))
-            print("[fleet] All started Spot CPU VMs STOPPED ($0.00/hr).", flush=True)
+        try:
+            if started_vms:
+                print(f"[fleet] Unconditionally stopping {len(started_vms)} Spot CPU VMs...", flush=True)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(started_vms)) as ex:
+                    list(ex.map(lambda nz: _stop_vm(nz[0], nz[1]), started_vms))
+                print("[fleet] All started Spot CPU VMs STOPPED ($0.00/hr).", flush=True)
+        finally:
+            if claimed_vms:
+                released = release_vm_claims(claimed_vms, claims_dir=args.claims_dir, owner=claim_owner)
+                print(f"[fleet] Released {len(released)}/{len(claimed_vms)} VM claim(s) for owner={claim_owner}.", flush=True)
 
 
 if __name__ == "__main__":

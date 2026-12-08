@@ -54,6 +54,24 @@ _DIFFICULTY_LOOKUP.update(
 
 NA_NO_CONFIRMED = "N/A (0 confirmed improvements yet)"
 
+WAVE_RECORD_TYPES: Tuple[str, ...] = ("virgin_gate", "replication_gate")
+NON_WAVE_RECORD_TYPES: Tuple[str, ...] = (
+    "fast_screen",
+    "screen",
+    "gpu_triage",
+    "diagnostic",
+    "harvest",
+    "ablation",
+)
+_REQUIRED_WAVE_FIELDS: Tuple[str, ...] = (
+    "wave_id",
+    "candidate",
+    "parent_champion",
+    "wall_minutes",
+    "compute_usd",
+    "confirmed_improvement",
+)
+
 
 class LedgerValidationError(ValueError):
     """Raised when a wave record violates schema or strict confirmation rules."""
@@ -172,22 +190,37 @@ def check_confirmation_eligibility(
     paired_virgin_gate_passed: bool,
     holm_bonferroni_passed: bool,
     adjusted_p_value: Optional[float] = None,
+    raw_p_value: Optional[float] = None,
+    primary_endpoint_preregistered: bool = False,
     alpha: float = 0.05,
     extra_cp_leak: int = 0,
 ) -> Tuple[bool, List[str]]:
-    """Return `(eligible, reasons)` for marking `confirmed_improvement=True`."""
+    """Return `(eligible, reasons)` for marking `confirmed_improvement=True`.
+
+    Supports both legacy multi-endpoint Holm-Bonferroni (`holm_bonferroni_passed=True`) AND
+    the Council-recommended pre-registered single primary endpoint (`primary_endpoint_preregistered=True`
+    with `raw_p_value <= alpha`), removing the `m=5` Holm impossibility floor at `N=18` while
+    preserving strict `cp_leak == 0` and paired virgin gate requirements.
+    """
     reasons: List[str] = []
     if not isinstance(paired_virgin_gate_passed, bool) or not paired_virgin_gate_passed:
         reasons.append("paired_virgin_gate_passed must be True")
-    if not isinstance(holm_bonferroni_passed, bool) or not holm_bonferroni_passed:
-        reasons.append("holm_bonferroni_passed must be True")
-    if adjusted_p_value is not None:
-        if not math.isfinite(adjusted_p_value) or adjusted_p_value < 0.0 or adjusted_p_value > 1.0:
-            reasons.append(f"adjusted_p_value must be in [0, 1], got {adjusted_p_value!r}")
-        elif adjusted_p_value > alpha:
-            reasons.append(
-                f"adjusted_p_value ({adjusted_p_value:.6g}) exceeds alpha ({alpha:.6g})"
-            )
+
+    if primary_endpoint_preregistered:
+        if raw_p_value is None or not math.isfinite(raw_p_value) or raw_p_value < 0.0 or raw_p_value > 1.0:
+            reasons.append(f"raw_p_value must be in [0, 1] for preregistered primary endpoint, got {raw_p_value!r}")
+        elif raw_p_value > alpha:
+            reasons.append(f"raw_p_value ({raw_p_value:.6g}) exceeds alpha ({alpha:.6g})")
+    else:
+        if not isinstance(holm_bonferroni_passed, bool) or not holm_bonferroni_passed:
+            reasons.append("holm_bonferroni_passed must be True")
+        if adjusted_p_value is not None:
+            if not math.isfinite(adjusted_p_value) or adjusted_p_value < 0.0 or adjusted_p_value > 1.0:
+                reasons.append(f"adjusted_p_value must be in [0, 1], got {adjusted_p_value!r}")
+            elif adjusted_p_value > alpha:
+                reasons.append(
+                    f"adjusted_p_value ({adjusted_p_value:.6g}) exceeds alpha ({alpha:.6g})"
+                )
     total_cp_leak = int(extra_cp_leak) + sum(
         rec.cp_leak for rec in unassisted_official_wins.values()
     )
@@ -229,6 +262,7 @@ class WaveRecord:
     timestamp_utc: str = ""
     replicated: bool = False
     replication_seed: Optional[int] = None
+    record_type: str = "virgin_gate"
 
     @property
     def total_cp_leak(self) -> int:
@@ -241,6 +275,8 @@ class WaveRecord:
     def validate(self) -> None:
         if not self.wave_id or not str(self.wave_id).strip():
             raise LedgerValidationError("wave_id must be a non-empty string")
+        if not self.record_type or not str(self.record_type).strip():
+            raise LedgerValidationError("record_type must be a non-empty string")
         if not self.candidate or not str(self.candidate).strip():
             raise LedgerValidationError("candidate must be a non-empty string")
         if not self.parent_champion or not str(self.parent_champion).strip():
@@ -289,6 +325,7 @@ class WaveRecord:
         return {
             "timestamp_utc": self.timestamp_utc,
             "wave_id": self.wave_id,
+            "record_type": self.record_type,
             "candidate": self.candidate,
             "parent_champion": self.parent_champion,
             "wall_minutes": round(float(self.wall_minutes), 4),
@@ -315,7 +352,13 @@ class WaveRecord:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any], *, strict: bool = True) -> "WaveRecord":
+        if not isinstance(raw, Mapping):
+            raise LedgerValidationError(f"WaveRecord row must be a mapping, got {type(raw).__name__}")
+        missing = [k for k in _REQUIRED_WAVE_FIELDS if k not in raw]
+        if missing:
+            raise LedgerValidationError(f"Missing required WaveRecord fields: {missing}")
         wins = normalize_unassisted_wins(raw.get("unassisted_official_wins"))
+        raw_rt = str(raw.get("record_type") or raw.get("kind") or "virgin_gate").strip()
         rec = cls(
             wave_id=str(raw["wave_id"]),
             candidate=str(raw["candidate"]),
@@ -339,6 +382,7 @@ class WaveRecord:
             timestamp_utc=str(raw.get("timestamp_utc", "")),
             replicated=bool(raw.get("replicated", False)),
             replication_seed=(None if raw.get("replication_seed") is None else int(raw["replication_seed"])),
+            record_type=(raw_rt or "virgin_gate"),
         )
         if strict:
             rec.validate()
@@ -373,6 +417,7 @@ def create_wave_record(
     timestamp_utc: Optional[str] = None,
     replicated: bool = False,
     replication_seed: Optional[int] = None,
+    record_type: str = "virgin_gate",
 ) -> WaveRecord:
     wins = normalize_unassisted_wins(unassisted_official_wins)
     rec = WaveRecord(
@@ -396,6 +441,7 @@ def create_wave_record(
         timestamp_utc=timestamp_utc or _utc_now_iso(),
         replicated=bool(replicated),
         replication_seed=replication_seed,
+        record_type=str(record_type).strip() or "virgin_gate",
     )
     rec.validate()
     return rec
@@ -412,12 +458,28 @@ def append_wave_record(ledger_path: Path, record: WaveRecord) -> Path:
     return ledger_path
 
 
-def load_ledger(ledger_path: Path, *, strict: bool = False) -> List[WaveRecord]:
-    """Read all records from an append-only JSONL ledger."""
+def is_non_wave_record(raw: Mapping[str, Any]) -> bool:
+    """Return True when a JSONL ledger row is explicitly typed as a non-WaveRecord event."""
+    rtype = str(raw.get("record_type") or raw.get("kind") or "").strip().lower()
+    return rtype in NON_WAVE_RECORD_TYPES
+
+
+def load_ledger_partitioned(
+    ledger_path: Path,
+    *,
+    strict: bool = False,
+) -> Tuple[List[WaveRecord], List[Dict[str, Any]]]:
+    """Read an append-only JSONL ledger, separating full WaveRecords from non-WaveRecord rows.
+
+    Non-wave entries (e.g. `record_type` in `fast_screen`, `gpu_triage`, `diagnostic`) and
+    lightweight rows lacking required `WaveRecord` fields (when `strict=False`) are placed
+    into the second list instead of crashing with `KeyError`/`LedgerValidationError`.
+    """
     ledger_path = Path(ledger_path)
     if not ledger_path.is_file():
-        return []
+        return [], []
     records: List[WaveRecord] = []
+    non_wave: List[Dict[str, Any]] = []
     with ledger_path.open("r", encoding="utf-8") as fh:
         for lineno, raw_line in enumerate(fh, start=1):
             line = raw_line.strip()
@@ -429,7 +491,30 @@ def load_ledger(ledger_path: Path, *, strict: bool = False) -> List[WaveRecord]:
                 raise LedgerValidationError(
                     f"{ledger_path}:{lineno}: invalid JSON: {exc}"
                 ) from exc
+            if not isinstance(obj, Mapping):
+                if strict:
+                    raise LedgerValidationError(
+                        f"{ledger_path}:{lineno}: expected JSON object, got {type(obj).__name__}"
+                    )
+                continue
+            if is_non_wave_record(obj):
+                non_wave.append(dict(obj))
+                continue
+            missing = [k for k in _REQUIRED_WAVE_FIELDS if k not in obj]
+            if missing:
+                if strict:
+                    raise LedgerValidationError(
+                        f"{ledger_path}:{lineno}: missing required WaveRecord fields {missing}"
+                    )
+                non_wave.append(dict(obj))
+                continue
             records.append(WaveRecord.from_dict(obj, strict=strict))
+    return records, non_wave
+
+
+def load_ledger(ledger_path: Path, *, strict: bool = False) -> List[WaveRecord]:
+    """Read WaveRecord entries from an append-only JSONL ledger, skipping non-WaveRecord rows."""
+    records, _ = load_ledger_partitioned(ledger_path, strict=strict)
     return records
 
 
@@ -761,6 +846,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--panel-id", default="")
     p_rec.add_argument("--binary-sha256", default="")
     p_rec.add_argument("--notes", default="")
+    p_rec.add_argument("--record-type", default="virgin_gate", help="Ledger record type (default: virgin_gate)")
     p_rec.add_argument("--rolling-window", type=int, default=5)
     p_rec.add_argument("--render-md", default="", help="Optional path (or '-') to render Markdown dashboard")
 
@@ -801,6 +887,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 notes=args.notes,
                 replicated=args.replicated,
                 replication_seed=args.replication_seed,
+                record_type=args.record_type,
             )
         except LedgerValidationError as exc:
             print(f"[fc_lab_ledger] REJECTED: {exc}", file=sys.stderr)

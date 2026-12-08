@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fc_lab_coord import list_active_claims, summarize_candidate_queue
+from fc_lab_coord import format_taste_memory_brief, list_active_claims, summarize_candidate_queue
 
 EXPLICIT_GATE_TYPES = {"virgin_gate", "replication_gate"}
 NON_GATE_TYPES = {"fast_screen", "screen", "gpu_triage", "diagnostic", "harvest", "ablation"}
@@ -41,6 +41,7 @@ class HarnessConfig:
     ledger_path: Path = Path("/home/guido/civ/runs/lab_velocity_ledger.jsonl")
     claims_dir: Path = Path("/home/guido/civ/runs/claims")
     queue_path: Path = Path("/home/guido/civ/runs/candidates.jsonl")
+    hypotheses_path: Path = Path("/home/guido/civ/experiments/hypotheses.jsonl")
     state_path: Path = Path("/home/guido/civ/runs/harness_watchdog_state.json")
     decisions_path: Path = Path("/home/guido/civ/runs/harness_decisions.jsonl")
     tmux_session: str = "civ"
@@ -340,6 +341,8 @@ def run_external_peer_critique(
     critique_dir = cfg.repo_dir / "runs" / "council_critiques"
     critique_dir.mkdir(parents=True, exist_ok=True)
     ts_tag = time.strftime("%Y%m%d_%H%M%S", time.gmtime(snap.now_ts))
+    taste_brief = format_taste_memory_brief(cfg.hypotheses_path)
+    taste_section = f" Institutional memory (DO NOT REPEAT DEAD ENDS): {taste_brief}." if taste_brief else ""
     prompt = (
         "You are an independent adversarial Red-Team Reviewer auditing the Civ5 RL lab. "
         f"Live metrics: virgin_gates={snap.total_virgin_gates}, failed_gates={snap.failed_virgin_gates}, "
@@ -348,10 +351,11 @@ def run_external_peer_critique(
         f"cpu_vms={len(snap.running_cpu_vms)}run/{len(snap.unclaimed_idle_vms)}unclaimed_idle, "
         f"queued_candidates={len(snap.queued_candidates)}, running_gates={len(snap.running_gates)}, "
         f"active={snap.active_subagents}sub/{snap.active_tasks}task, triggers={[t['kind'] for t in triggers]}. "
-        "Inspect runs/lab_velocity_dashboard.md, runs/candidates.jsonl, and docs/controller_harness.md if present (read-only). "
+        "Inspect runs/lab_velocity_dashboard.md, runs/candidates.jsonl, experiments/hypotheses.jsonl, and docs/controller_harness.md if present (read-only)."
+        f"{taste_section} "
         "Give EXACTLY 3 concise, brutal bullet challenges (<=25 words each): "
         "(1) Unmeasured forecast to test cheaply, (2) #1 promotion-funnel or wall-clock bottleneck, "
-        "(3) Structural AI/architecture change to break the Elo plateau."
+        "(3) Clean structural AI/RL/architecture change to break the Elo plateau."
     )
     outputs: Dict[str, str] = {}
 

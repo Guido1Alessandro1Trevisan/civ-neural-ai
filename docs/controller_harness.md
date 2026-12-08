@@ -65,9 +65,10 @@ Three structural primitives enforce clean multi-agent coordination without chat 
 
 ---
 
-## 4. Measure First, Never Forecast
+## 4. Measure First, Never Forecast (Plus Nuance, Naval & Fun-to-Play Guard)
 
-- No claim of *"X will be 5× slower/faster"* is allowed to close or open an engineering direction without a matched, real-`v22` benchmark (e.g., `experiments/v22_gpu_hotspot_gate.json` decides whether tactical tile scoring / batched `Deep-128` inference warrants a bit-exact A100 OpenMP/CUDA offload micro-benchmark).
+- No claim of *"X will be 5× slower/faster"* is allowed to close or open an engineering direction without a matched, real-`v22`/`v23` benchmark (e.g., `experiments/v22_gpu_hotspot_gate.json`).
+- **Nuance, Naval & Fun-to-Play Invariant:** Never overfit into a Pangaea-only Space robot. Keep **Continents + Archipelago (real naval & amphibious combat)**, **all victory paths (Science/Domination/Culture/Diplo)**, civ-specific nuance, and `scripts/fc_fun_eval.py` fun-to-play checks in our training mix and promotion evals!
 - Always log both **`screens/hr`** and **`virgin_evals/hr`** alongside **`Confirmed Elo / hr`** and exact `cp_leak = 0`.
 
 ---

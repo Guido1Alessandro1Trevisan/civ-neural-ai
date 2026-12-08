@@ -1128,16 +1128,32 @@ def cluster_failure_modes(
 # ============================================================================
 # Automatic Council Promotion Gate
 # ============================================================================
-def _pair_outcomes_by_seed(
-    rows: Sequence[Mapping[str, Any]],
-    metric_key: str,
-) -> Dict[str, List[float]]:
+SEALED_DEITY_SEEDS = frozenset(range(900001, 900037))
+
+
+def compute_progress_index(row: Mapping[str, Any]) -> float:
+    """Continuous [0, 1] per-game strength index for stepping-stone dev promotion when non_time_win < 10%."""
+    if bool(row.get("non_time_win", False)):
+        return 1.0
+    if bool(row.get("official_win", False)):
+        return 0.75
+    vts_rank = int(row.get("zero_wonder_vts_rank", row.get("vts_rank", 6)) or 6)
+    rank_score = max(0.0, min(1.0, (6.0 - float(vts_rank)) / 5.0))
+    cap_alive = 0.0 if bool(row.get("capital_lost", False)) else 1.0
+    ss_frac = max(0.0, min(1.0, float(row.get("ss_parts_added", 0.0) or 0.0) / 6.0))
+    return round(0.45 * rank_score + 0.15 * cap_alive + 0.10 * ss_frac, 4)
+
+
+def _pair_outcomes_by_seed(rows: Sequence[Mapping[str, Any]], metric_key: str) -> Dict[str, List[float]]:
     grouped: Dict[str, List[float]] = collections.defaultdict(list)
     for r in rows:
         if r.get("rc", 0) != 0:
             continue
         k = f"{r.get('difficulty', '')}:s{r.get('seed')}:p{r.get('seat', 0)}"
-        val = 1.0 if bool(r.get(metric_key, False)) else 0.0
+        if metric_key == "progress_index":
+            val = compute_progress_index(r)
+        else:
+            val = 1.0 if bool(r.get(metric_key, False)) else 0.0
         grouped[k].append(val)
     return dict(grouped)
 
@@ -1149,12 +1165,14 @@ def evaluate_promotion_gate(
     gate_metric: str = "non_time_win",
     target_difficulty: Optional[str] = None,
     fair_difficulty: str = "prince",
-    max_fair_drop_pp: float = 5.0,
+    max_fair_drop_pp: Optional[float] = None,
     max_bankrupt_delta_turns: float = 15.0,
     min_paired_games: int = DEFAULT_MIN_PAIRED_GAMES,
     min_net_wins: int = DEFAULT_MIN_NET_WINS,
     n_boot: int = 5000,
     rng_seed: int = 42,
+    dev_ladder: bool = False,
+    require_sealed_seeds_for_cert: bool = True,
 ) -> Dict[str, Any]:
     """Evaluate the hardened Council-approved automatic `PROMOTE` / `NO-PROMOTE` gate.
 
@@ -1194,6 +1212,11 @@ def evaluate_promotion_gate(
     deity_nt_wins = sum(1 for r in deity_rows if bool(r.get("non_time_win", False)))
     deity_leaks = sum(max(0, int(r.get("cp_leak", 0))) for r in deity_rows)
     deity_missing = sum(1 for r in deity_rows if int(r.get("cp_leak", -1)) < 0)
+    deity_seeds = [int(r["seed"]) for r in deity_rows if r.get("seed") is not None]
+    sealed_seeds_exact = (
+        len(deity_seeds) == len(SEALED_DEITY_SEEDS)
+        and set(deity_seeds) == SEALED_DEITY_SEEDS
+    )
     deity_lo, deity_hi = wilson_ci_95(deity_wins, deity_n)
     deity_milestone = classify_deity_milestone(
         deity_wins,
@@ -1201,6 +1224,9 @@ def evaluate_promotion_gate(
         cp_leak=deity_leaks,
         missing_audit=deity_missing,
     )
+    if require_sealed_seeds_for_cert and deity_milestone == "DEITY_CERTIFIED" and not sealed_seeds_exact:
+        # Never award DEITY_CERTIFIED on non-sealed dev seeds; cap milestone at EXCEPTIONAL until 900001..900036
+        deity_milestone = "EXCEPTIONAL"
     deity_certified = (deity_milestone == "DEITY_CERTIFIED")
     checks["deity_n"] = deity_n
     checks["deity_wins"] = deity_wins
@@ -1208,6 +1234,7 @@ def evaluate_promotion_gate(
     checks["deity_wilson_ci"] = [round(deity_lo, 4), round(deity_hi, 4)]
     checks["deity_milestone"] = deity_milestone
     checks["deity_min_games_for_cert"] = DEITY_CERT_MIN_GAMES
+    checks["deity_sealed_seeds_exact"] = sealed_seeds_exact
     checks["deity_certified"] = deity_certified
 
     # If no champion baseline was provided, cannot certify paired improvement -> NO-PROMOTE (eval-only report)
@@ -1234,7 +1261,7 @@ def evaluate_promotion_gate(
             "bankrupt_delta_turns": None,
         }
 
-    # Guard 2: Hardened paired sample-size + net-wins + positive-CI gate on gate_metric
+    # Guard 2: Hardened paired sample-size + net-wins + positive-CI gate on effective gate_metric
     if target_difficulty:
         td = normalize_difficulty(target_difficulty)
         c_gate = [r for r in c_valid if str(r.get("difficulty", "")).lower() == td]
@@ -1243,8 +1270,14 @@ def evaluate_promotion_gate(
         c_gate = c_valid
         h_gate = h_valid
 
-    seed_a = _pair_outcomes_by_seed(h_gate, gate_metric)
-    seed_b = _pair_outcomes_by_seed(c_gate, gate_metric)
+    effective_metric = gate_metric
+    if dev_ladder and gate_metric == "non_time_win" and h_gate:
+        champ_nt_rate = sum(1 for r in h_gate if bool(r.get("non_time_win", False))) / float(len(h_gate))
+        if champ_nt_rate < 0.10:
+            effective_metric = "official_win"
+
+    seed_a = _pair_outcomes_by_seed(h_gate, effective_metric)
+    seed_b = _pair_outcomes_by_seed(c_gate, effective_metric)
     paired_ci = paired_delta_bootstrap_ci(seed_a, seed_b, n_boot=n_boot, alpha=0.05, rng_seed=rng_seed)
     n_pairs = int(paired_ci.get("n_pairs", 0) or 0)
     n01 = int(paired_ci.get("n01", 0) or 0)
@@ -1254,7 +1287,7 @@ def evaluate_promotion_gate(
     ci_lo = float(paired_ci.get("ci_lo", float("nan")))
 
     min_paired_met = (n_pairs >= int(min_paired_games))
-    net_wins_met = (net_additional_wins >= int(min_net_wins))
+    net_wins_met = True if effective_metric == "progress_index" else (net_additional_wins >= int(min_net_wins))
     delta_pos = math.isfinite(delta) and (delta > 0.0)
     ci_lo_pos = math.isfinite(ci_lo) and (ci_lo > 0.0)
     paired_pass = (paired_ci.get("n_seeds", 0) > 0) and min_paired_met and net_wins_met and delta_pos and ci_lo_pos
@@ -1268,7 +1301,8 @@ def evaluate_promotion_gate(
     checks["paired_delta_positive"] = delta_pos
     checks["paired_ci_lo_positive"] = ci_lo_pos
     checks["paired_ci_positive"] = paired_pass
-    checks["gate_metric"] = gate_metric
+    checks["gate_metric"] = effective_metric
+    checks["dev_ladder_mode"] = bool(dev_ladder)
     checks["target_difficulty"] = target_difficulty or "all"
     if not min_paired_met:
         reasons.append(f"INSUFFICIENT_PAIRED_GAMES(n_pairs={n_pairs} < min={int(min_paired_games)})")
@@ -1278,26 +1312,31 @@ def evaluate_promotion_gate(
         )
     if not (delta_pos and ci_lo_pos):
         reasons.append(
-            f"PAIRED_CI_NOT_POSITIVE(metric={gate_metric}, delta={paired_ci.get('delta')}, "
+            f"PAIRED_CI_NOT_POSITIVE(metric={effective_metric}, delta={paired_ci.get('delta')}, "
             f"ci_lo={paired_ci.get('ci_lo')}, n_pairs={n_pairs})"
         )
 
-    # Guard 3: Fair Prince noninferiority (drop <= 5.0 percentage points)
+    # Guard 3: Fair Prince noninferiority (avoid 1-game veto trap at N<=18 in dev_ladder mode)
     fd = normalize_difficulty(fair_difficulty)
     c_fair = [r for r in c_valid if str(r.get("difficulty", "")).lower() == fd]
     h_fair = [r for r in h_valid if str(r.get("difficulty", "")).lower() == fd]
+    if max_fair_drop_pp is None:
+        eff_fair_drop_pp = 10.0 if (dev_ladder and len(c_fair) <= 18) else 5.0
+    else:
+        eff_fair_drop_pp = float(max_fair_drop_pp)
     if c_fair and h_fair:
         c_fair_wr = sum(1 for r in c_fair if bool(r.get("official_win", False))) / float(len(c_fair))
         h_fair_wr = sum(1 for r in h_fair if bool(r.get("official_win", False))) / float(len(h_fair))
         fair_delta_pp = round((c_fair_wr - h_fair_wr) * 100.0, 2)
-        fair_pass = fair_delta_pp >= -float(max_fair_drop_pp)
+        fair_pass = fair_delta_pp >= -eff_fair_drop_pp
     else:
         fair_delta_pp = None
         fair_pass = True
     checks["fair_noninferior"] = fair_pass
     checks["fair_delta_pp"] = fair_delta_pp
+    checks["max_fair_drop_pp"] = eff_fair_drop_pp
     if not fair_pass:
-        reasons.append(f"FAIR_PRINCE_DROP(delta={fair_delta_pp:+.2f}pp < -{max_fair_drop_pp:.1f}pp)")
+        reasons.append(f"FAIR_PRINCE_DROP(delta={fair_delta_pp:+.2f}pp < -{eff_fair_drop_pp:.1f}pp)")
 
     # Guard 4: Mean bankrupt turns guard (not spiraling > +15T worse than champion)
     c_bankr_mean = statistics.mean(float(r.get("bankrupt_turns", 0)) for r in c_valid) if c_valid else 0.0

@@ -1024,3 +1024,104 @@ def multiple_testing_verdict(
         "verdict": verdict,
         "reason": reason,
     }
+
+
+def fit_plackett_luce_elo(
+    finish_orders: Sequence[Sequence[str]],
+    *,
+    anchor_name: Optional[str] = None,
+    anchor_elo: float = 1500.0,
+    max_iter: int = 500,
+    tol: float = 1e-8,
+    prior_strength: float = 1e-3,
+) -> Dict[str, float]:
+    """Fit multiplayer Plackett-Luce / Bradley-Terry MLE Elo ratings over finish rankings.
+
+    Each element of `finish_orders` is an ordered list of player/model names from 1st place
+    to last place (e.g., 6-seat multiplayer Civ V finish order = 15 pairwise comparisons/game).
+    Uses Hunter's (2004) MM algorithm with tiny symmetric Dirichlet/L2 regularization so
+    undefeated/winless models remain finite and exact.
+    """
+    players = sorted({str(p) for order in finish_orders for p in order})
+    if not players:
+        return {}
+    if len(players) == 1:
+        return {players[0]: float(anchor_elo)}
+
+    idx = {p: i for i, p in enumerate(players)}
+    n = len(players)
+    indexed_orders = [[idx[str(p)] for p in order] for order in finish_orders if len(order) >= 2]
+    if not indexed_orders:
+        return {p: float(anchor_elo) for p in players}
+
+    # Count non-last appearances (wins of each choice stage)
+    wins = [float(prior_strength)] * n
+    for order in indexed_orders:
+        for pos in range(len(order) - 1):
+            wins[order[pos]] += 1.0
+
+    gamma = [1.0] * n
+    for _ in range(max_iter):
+        denom = [float(prior_strength)] * n
+        for order in indexed_orders:
+            m = len(order)
+            # Suffix sums of remaining strengths
+            suffix = [0.0] * m
+            acc = 0.0
+            for pos in range(m - 1, -1, -1):
+                acc += gamma[order[pos]]
+                suffix[pos] = acc
+            for pos in range(m - 1):
+                inv_s = 1.0 / max(1e-15, suffix[pos])
+                for j in range(pos, m):
+                    denom[order[j]] += inv_s
+
+        new_gamma = [wins[i] / max(1e-15, denom[i]) for i in range(n)]
+        # Normalize geometric mean to 1 for numerical stability
+        log_mean = sum(math.log(max(1e-15, g)) for g in new_gamma) / n
+        scale = math.exp(-log_mean)
+        new_gamma = [g * scale for g in new_gamma]
+        diff = max(abs(new_gamma[i] - gamma[i]) for i in range(n))
+        gamma = new_gamma
+        if diff < tol:
+            break
+
+    raw_elo = {players[i]: (400.0 / math.log(10.0)) * math.log(max(1e-15, gamma[i])) for i in range(n)}
+    if anchor_name is not None and anchor_name in raw_elo:
+        shift = float(anchor_elo) - raw_elo[anchor_name]
+    else:
+        shift = float(anchor_elo) - (sum(raw_elo.values()) / n)
+    return {p: round(v + shift, 2) for p, v in raw_elo.items()}
+
+
+def spearman_rank_correlation(xs: Sequence[float], ys: Sequence[float]) -> float:
+    """Compute exact tie-aware Spearman rank correlation rho (returns NaN if <2 valid pairs)."""
+    pairs = [(float(x), float(y)) for x, y in zip(xs, ys) if math.isfinite(float(x)) and math.isfinite(float(y))]
+    n = len(pairs)
+    if n < 2:
+        return float("nan")
+
+    def _avg_ranks(vals: Sequence[float]) -> List[float]:
+        order = sorted(range(len(vals)), key=lambda i: vals[i])
+        ranks = [0.0] * len(vals)
+        i = 0
+        while i < len(vals):
+            j = i
+            while j + 1 < len(vals) and vals[order[j + 1]] == vals[order[i]]:
+                j += 1
+            avg_r = 0.5 * (i + j) + 1.0
+            for k in range(i, j + 1):
+                ranks[order[k]] = avg_r
+            i = j + 1
+        return ranks
+
+    rx = _avg_ranks([p[0] for p in pairs])
+    ry = _avg_ranks([p[1] for p in pairs])
+    mx = sum(rx) / n
+    my = sum(ry) / n
+    num = sum((rx[i] - mx) * (ry[i] - my) for i in range(n))
+    dx = math.sqrt(sum((rx[i] - mx) ** 2 for i in range(n)))
+    dy = math.sqrt(sum((ry[i] - my) ** 2 for i in range(n)))
+    if dx <= 0.0 or dy <= 0.0:
+        return float("nan")
+    return round(num / (dx * dy), 4)

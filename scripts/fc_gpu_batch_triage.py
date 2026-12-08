@@ -68,6 +68,16 @@ from civ_ai.civ5.training.fc_gpu_rl_trainer import (  # noqa: E402
     freeze_unused_bc_aux_heads,
     freeze_world_backbone,
 )
+from civ_ai.civ5.training.rl_methodology_fixes import (  # noqa: E402
+    DEFAULT_CF_DPO_BETA,
+    DEFAULT_CF_DPO_MARGIN,
+    VALID_ANCHOR_MODES,
+    compute_clipped_is_ratio,
+    compute_ref_normalized_cf_dpo_loss,
+    extract_behavior_old_logp,
+    merge_behavior_and_init_logp,
+    resolve_trust_region_anchor,
+)
 from fc_space_imitation_train import SpaceDemoTensorBank  # noqa: E402
 
 
@@ -86,7 +96,7 @@ class TriageVariant:
     """Single training/weighting/KL/architecture configuration evaluated in warm triage."""
 
     name: str
-    loss_type: str = "ppo"  # "ppo" | "cispo" | "awr"
+    loss_type: str = "ppo"  # "ppo" | "cispo" | "awr" | "vtrace"
     lr: float = 2e-5
     epochs: int = 3
     minibatch_size: int = 1024
@@ -96,12 +106,14 @@ class TriageVariant:
     preserve_coef: float = 0.50
     cf_rank_coef: float = 0.35
     cf_rank_temp: float = 0.25
-    cf_rank_margin: float = 0.0
+    cf_rank_margin: float = DEFAULT_CF_DPO_MARGIN
+    cf_dpo_beta: float = DEFAULT_CF_DPO_BETA
     cap_risk_aux_coef: float = 0.25
     space_ce_coef: float = 0.25
     vf_coef: float = 0.50
     ent_coef: float = 0.005
     clip_eps: float = 0.15
+    vtrace_rho_bar: Optional[float] = None
     awr_beta: float = 1.0
     depth_expand_stack: Optional[str] = None  # None | "world" | "action"
     freeze_backbone: bool = False
@@ -109,6 +121,7 @@ class TriageVariant:
     target_kl: float = 0.02
     kl_min: float = 0.02
     kl_max: float = 1.0
+    moving_anchor_refresh_epochs: int = 0
     seed: int = 42
 
     def to_dict(self) -> Dict[str, Any]:
@@ -125,6 +138,8 @@ class TriageVariant:
         d = dict(raw)
         if d.get("depth_expand_stack") in ("", "none", "null"):
             d["depth_expand_stack"] = None
+        if d.get("vtrace_rho_bar") in ("", "none", "null"):
+            d["vtrace_rho_bar"] = None
         return cls(**d)
 
 
@@ -545,10 +560,18 @@ class WarmTensorSplit:
             self.cap_risk_label = None
             self.cap_risk_valid = None
 
+        # Exact behavior policy old_logp from rollout .npz when present
+        self.behavior_old_lp, self.behavior_old_lp_valid = extract_behavior_old_logp(
+            data, self.N, device=device
+        )
+
         # Precomputed reference tensors (filled once by `precompute_reference`)
         self.ref_logits: Optional[torch.Tensor] = None
+        self.ref_chosen_lp: Optional[torch.Tensor] = None
         self.init_old_lp: Optional[torch.Tensor] = None
         self.init_adv: Optional[torch.Tensor] = None
+        self.old_logp_source: str = "uninitialized"
+        self.behavior_old_lp_frac: float = 0.0
 
     def get_world_rel(self, idx: Union[slice, torch.Tensor]) -> torch.Tensor:
         if self.world_rel_packed is not None:
@@ -565,11 +588,12 @@ class WarmTensorSplit:
         same_ref_as_init: bool = True,
         batch_size: int = 512,
     ) -> None:
-        """Compute frozen init/ref logits, old_logp, and normalized advantages ONCE."""
+        """Compute frozen init/ref logits, ref_chosen_lp, exact behavior old_logp, and advantages ONCE."""
         init_model.eval()
         ref_model.eval()
         self.ref_logits = torch.empty((self.N, self.K), dtype=torch.float32, device=self.device)
-        self.init_old_lp = torch.empty((self.N,), dtype=torch.float32, device=self.device)
+        self.ref_chosen_lp = torch.empty((self.N,), dtype=torch.float32, device=self.device)
+        model_init_lp = torch.empty((self.N,), dtype=torch.float32, device=self.device)
         old_val = torch.empty((self.N,), dtype=torch.float32, device=self.device)
 
         for s in range(0, self.N, batch_size):
@@ -602,7 +626,8 @@ class WarmTensorSplit:
                 use_sdpa=True,
             ).float()
             lp_all = F.log_softmax(lg.masked_fill(~self.cand_mask[sl], -1e9), dim=-1)
-            self.init_old_lp[sl] = lp_all.gather(1, self.chosen_idx[sl].unsqueeze(1)).squeeze(1)
+            chosen_init_lp = lp_all.gather(1, self.chosen_idx[sl].unsqueeze(1)).squeeze(1)
+            model_init_lp[sl] = chosen_init_lp
             cr_out = init_model.compute_critic_and_aux(
                 H_w,
                 self.world_mask[sl],
@@ -614,6 +639,7 @@ class WarmTensorSplit:
 
             if same_ref_as_init:
                 self.ref_logits[sl] = lg
+                self.ref_chosen_lp[sl] = chosen_init_lp
             else:
                 H_ref, _, _ = ref_model.encode_world(
                     self.world_feat[sl].float(),
@@ -641,6 +667,13 @@ class WarmTensorSplit:
                     use_sdpa=True,
                 ).float()
                 self.ref_logits[sl] = lg_ref
+                ref_lp_all = F.log_softmax(lg_ref.masked_fill(~self.cand_mask[sl], -1e9), dim=-1)
+                self.ref_chosen_lp[sl] = ref_lp_all.gather(1, self.chosen_idx[sl].unsqueeze(1)).squeeze(1)
+
+        # Use recorded behavior policy old_logp from .npz whenever present & valid
+        self.init_old_lp, self.old_logp_source, self.behavior_old_lp_frac = merge_behavior_and_init_logp(
+            model_init_lp, self.behavior_old_lp, self.behavior_old_lp_valid
+        )
 
         # Normalized advantages (per-difficulty, clipped to [-4, 4])
         raw_adv = self.returns - old_val
@@ -664,16 +697,24 @@ def compute_pairwise_cf_rank_accuracy(
     scores: np.ndarray,
     group_ids: np.ndarray,
     *,
+    ref_log_probs: Optional[np.ndarray] = None,
     valid_mask: Optional[np.ndarray] = None,
     margin: float = 1e-6,
 ) -> Tuple[float, int, int]:
     """Compute pairwise winning-vs-losing branch accuracy within counterfactual groups.
 
+    When `ref_log_probs` is supplied, ranks by reference-normalized log-ratio
+    `log_probs - ref_log_probs` (eliminating cross-state action-count `K` bias).
     For each group `g` and valid ordered pair `(i, j)` with `scores[i] > scores[j] + margin`,
-    awards `1.0` if `log_probs[i] > log_probs[j]`, `0.5` on exact tie, `0.0` otherwise.
+    awards `1.0` if `metric[i] > metric[j]`, `0.5` on exact tie, `0.0` otherwise.
     Returns `(accuracy, n_pairs, n_active_groups)`.
     """
     lp = np.asarray(log_probs, dtype=np.float64).reshape(-1)
+    if ref_log_probs is not None:
+        ref_lp = np.asarray(ref_log_probs, dtype=np.float64).reshape(-1)
+        if ref_lp.shape != lp.shape:
+            raise ValueError(f"ref_log_probs shape {ref_lp.shape} != log_probs shape {lp.shape}")
+        lp = lp - ref_lp
     sc = np.asarray(scores, dtype=np.float64).reshape(-1)
     gid = np.asarray(group_ids, dtype=np.int64).reshape(-1)
     if lp.size == 0:
@@ -861,14 +902,16 @@ def evaluate_variant_on_val_bank(
                 space_correct_local += int(ok.sum().item())
                 space_total_local += int(sp_m.sum().item())
 
-    # (a) cf_rank_acc
+    # (a) cf_rank_acc (reference-normalized to eliminate cross-state action-count K bias)
     val_cm_np = val_split.cand_mask.cpu().numpy()
     val_act_np = val_split.chosen_idx.cpu().numpy()
     cf_valid = (val_cm_np.sum(axis=-1) >= 2) & val_cm_np[np.arange(n), val_act_np]
+    val_ref_lp_np = val_split.ref_chosen_lp.cpu().numpy() if val_split.ref_chosen_lp is not None else None
     cf_rank_acc, cf_n_pairs, cf_n_groups = compute_pairwise_cf_rank_accuracy(
         chosen_lp_all,
         val_split.cf_scores.cpu().numpy(),
         val_split.cf_group_id.cpu().numpy(),
+        ref_log_probs=val_ref_lp_np,
         valid_mask=cf_valid,
     )
 
@@ -1150,6 +1193,55 @@ def _clone_model_for_variant(
     return model, expand_meta
 
 
+@torch.no_grad()
+def _snapshot_split_ref_logits(
+    model: PureCivFormer,
+    split: WarmTensorSplit,
+    *,
+    batch_size: int = 512,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Snapshot current policy logits & chosen log-probs for moving pi_{k-1} trust-region refresh."""
+    was_train = model.training
+    model.eval()
+    ref_logits = torch.empty((split.N, split.K), dtype=torch.float32, device=split.device)
+    ref_chosen_lp = torch.empty((split.N,), dtype=torch.float32, device=split.device)
+    for s in range(0, split.N, batch_size):
+        e = min(split.N, s + batch_size)
+        sl = slice(s, e)
+        wrel = split.get_world_rel(sl)
+        H_w, _, _ = model.encode_world(
+            split.world_feat[sl].float(),
+            split.world_type[sl],
+            split.world_mask[sl],
+            split.world_hex_qr[sl],
+            world_rel=wrel,
+            mem_prev=split.mem_prev[sl].float(),
+            map_w=split.map_w,
+            use_sdpa=True,
+        )
+        lg = model.score_actions(
+            H_w,
+            split.world_mask[sl],
+            split.world_hex_qr[sl],
+            split.act_feat[sl].float(),
+            split.act_qr[sl],
+            split.sub_id[sl],
+            split.cand_feat[sl].float(),
+            split.cand_verb[sl],
+            split.cand_ptr[sl],
+            split.cand_rel_qr[sl],
+            split.cand_mask[sl],
+            map_w=split.map_w,
+            use_sdpa=True,
+        ).float()
+        ref_logits[sl] = lg
+        lp_all = F.log_softmax(lg.masked_fill(~split.cand_mask[sl], -1e9), dim=-1)
+        ref_chosen_lp[sl] = lp_all.gather(1, split.chosen_idx[sl].unsqueeze(1)).squeeze(1)
+    if was_train:
+        model.train()
+    return ref_logits, ref_chosen_lp
+
+
 def train_single_variant(
     model: PureCivFormer,
     train_split: WarmTensorSplit,
@@ -1157,6 +1249,8 @@ def train_single_variant(
     *,
     preserve_bank: Optional[RealBNWPreservationBank] = None,
     space_bank: Optional[SpaceDemoTensorBank] = None,
+    anchor_mode: str = "frozen_ref",
+    default_vtrace_rho_bar: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Run real PyTorch gradient updates for one variant on the warm pre-loaded train split."""
     torch.manual_seed(int(variant.seed))
@@ -1210,8 +1304,14 @@ def train_single_variant(
     )
 
     assert train_split.ref_logits is not None
+    assert train_split.ref_chosen_lp is not None
     assert train_split.init_old_lp is not None
     assert train_split.init_adv is not None
+
+    active_ref_logits = train_split.ref_logits
+    active_ref_chosen_lp = train_split.ref_chosen_lp
+    eff_rho_bar = variant.vtrace_rho_bar if variant.vtrace_rho_bar is not None else default_vtrace_rho_bar
+    anchor_refreshes = 0
 
     n = train_split.N
     mb = max(1, min(int(variant.minibatch_size), n))
@@ -1219,8 +1319,9 @@ def train_single_variant(
     t0 = time.perf_counter()
     total_steps = 0
     last_epoch_stats: Dict[str, float] = {}
+    n_epochs = max(1, int(variant.epochs))
 
-    for ep in range(1, max(1, int(variant.epochs)) + 1):
+    for ep in range(1, n_epochs + 1):
         perm = (
             bnw_rl._grouped_randperm(train_split.cf_group_id)
             if float(variant.cf_rank_coef) > 0.0
@@ -1229,7 +1330,17 @@ def train_single_variant(
         cur_pres_coef = preserve_ctrl.beta if preserve_ctrl is not None else float(variant.preserve_coef)
         cur_ema_coef = ema_ctrl.beta if ema_ctrl is not None else float(variant.ema_kl_coef)
 
-        acc = {"loss": 0.0, "pg": 0.0, "vf": 0.0, "cf": 0.0, "cap": 0.0, "kl": 0.0, "sp": 0.0, "n": 0}
+        acc = {
+            "loss": 0.0,
+            "pg": 0.0,
+            "vf": 0.0,
+            "cf": 0.0,
+            "cap": 0.0,
+            "kl": 0.0,
+            "sp": 0.0,
+            "is_ratio": 0.0,
+            "n": 0,
+        }
         for s in range(0, n, mb):
             idx = perm[s : s + mb]
             opt.zero_grad(set_to_none=True)
@@ -1286,6 +1397,7 @@ def train_single_variant(
             cf_v = 0.0
             cap_v = 0.0
             kl_v = 0.0
+            is_ratio_v = 1.0
             with torch.amp.autocast(device_type=dev.type, enabled=False):
                 lg_f = lg.float()
                 cm_b = train_split.cand_mask[idx]
@@ -1299,9 +1411,17 @@ def train_single_variant(
                 new_lp = lp_all.gather(1, act_b.unsqueeze(1)).squeeze(1)
                 ent = -torch.where(cm_b, probs * lp_all, torch.zeros_like(probs)).sum(dim=-1).mean()
 
-                log_ratio = (new_lp - old_lp_b).clamp(-10.0, 10.0)
-                ratio = log_ratio.exp()
-                r_clip = ratio.clamp(1.0 - float(variant.clip_eps), 1.0 + float(variant.clip_eps))
+                # Exact off-policy importance ratio against behavior old_logp (+ optional V-trace rho_bar)
+                vt_cap = eff_rho_bar if eff_rho_bar is not None else (1.0 if variant.loss_type == "vtrace" else None)
+                is_out = compute_clipped_is_ratio(
+                    new_lp,
+                    old_lp_b,
+                    clip_eps=float(variant.clip_eps),
+                    rho_bar=vt_cap,
+                )
+                vtrace_rho = is_out["vtrace_rho"]
+                r_clip = is_out["clipped_ratio"]
+                is_ratio_v = float(is_out["ratio"].detach().mean().item())
 
                 # Peaceful solvency downweight: dampens noisy RL policy updates on peaceful states
                 # so defense updates don't break peaceful macro/solvency!
@@ -1314,12 +1434,14 @@ def train_single_variant(
 
                 if variant.loss_type == "cispo":
                     pg_row = -(r_clip.detach() * adv_b.detach() * new_lp)
+                elif variant.loss_type == "vtrace":
+                    pg_row = -(vtrace_rho.detach() * adv_b.detach() * new_lp)
                 elif variant.loss_type == "awr":
                     w_awr = torch.exp((adv_b.detach() * float(variant.awr_beta)).clamp(-4.0, 3.0))
                     w_awr = w_awr / w_awr.mean().clamp(min=1e-6)
                     pg_row = -(w_awr * new_lp)
                 else:
-                    pg_row = -torch.minimum(ratio * adv_b, r_clip * adv_b)
+                    pg_row = -torch.minimum(vtrace_rho * adv_b, r_clip * adv_b)
                 pg_loss = (pg_row * w_norm).mean()
 
                 v_loss = hl_gauss_loss(
@@ -1332,7 +1454,7 @@ def train_single_variant(
 
                 # Peaceful-vs-threatened asymmetric KL anchor
                 if cur_ema_coef > 0.0:
-                    row_kl = _masked_kl_per_row_fp32(train_split.ref_logits[idx], lg_f, cm_b)
+                    row_kl = _masked_kl_per_row_fp32(active_ref_logits[idx], lg_f, cm_b)
                     kl_w = torch.where(
                         peace_b,
                         torch.full_like(row_kl, float(variant.peaceful_kl_ratio)),
@@ -1352,14 +1474,18 @@ def train_single_variant(
                     cap_v = float(cap_l.item())
 
                 if float(variant.cf_rank_coef) > 0.0:
-                    cf_valid = (cm_b.sum(dim=-1) >= 2) & cm_b.gather(1, act_b.unsqueeze(1)).squeeze(1)
-                    cf_l = bnw_rl.compute_cf_ranking_loss(
+                    action_counts_b = cm_b.sum(dim=-1)
+                    cf_valid = (action_counts_b >= 2) & cm_b.gather(1, act_b.unsqueeze(1)).squeeze(1)
+                    cf_l = compute_ref_normalized_cf_dpo_loss(
                         new_lp,
-                        train_split.cf_scores[idx],
+                        active_ref_chosen_lp[idx],
                         train_split.cf_group_id[idx],
-                        valid_mask=cf_valid,
-                        temp=float(variant.cf_rank_temp),
+                        train_split.cf_scores[idx],
+                        beta=float(variant.cf_dpo_beta),
                         margin=float(variant.cf_rank_margin),
+                        action_counts=action_counts_b,
+                        valid_mask=cf_valid,
+                        score_temp=float(variant.cf_rank_temp),
                     )
                     loss = loss + float(variant.cf_rank_coef) * cf_l
                     cf_v = float(cf_l.item())
@@ -1406,6 +1532,7 @@ def train_single_variant(
             acc["cap"] += cap_v
             acc["kl"] += kl_v
             acc["sp"] += sp_v
+            acc["is_ratio"] += is_ratio_v
             acc["n"] += 1
 
         d = max(1, acc["n"])
@@ -1422,12 +1549,27 @@ def train_single_variant(
             "cf_loss": round(acc["cf"] / d, 5),
             "cap_risk_loss": round(acc["cap"] / d, 5),
             "mean_train_kl": round(mean_kl, 6),
+            "mean_is_ratio": round(acc["is_ratio"] / d, 5),
             "space_ce": round(acc["sp"] / d, 5),
         }
+
+        if (
+            anchor_mode == "moving_prev"
+            and int(variant.moving_anchor_refresh_epochs) > 0
+            and (ep % int(variant.moving_anchor_refresh_epochs) == 0)
+            and ep < n_epochs
+        ):
+            active_ref_logits, active_ref_chosen_lp = _snapshot_split_ref_logits(model, train_split)
+            anchor_refreshes += 1
 
     return {
         "total_steps": int(total_steps),
         "train_wall_s": round(time.perf_counter() - t0, 3),
+        "old_logp_source": train_split.old_logp_source,
+        "behavior_old_lp_frac": round(float(train_split.behavior_old_lp_frac), 4),
+        "vtrace_rho_bar": eff_rho_bar,
+        "anchor_mode": anchor_mode,
+        "anchor_refreshes": int(anchor_refreshes),
         "last_epoch": last_epoch_stats,
     }
 
@@ -1439,6 +1581,9 @@ def run_gpu_batch_triage(
     out_dir: Union[str, Path],
     variants: Sequence[TriageVariant],
     ref_cvfc: Optional[Union[str, Path]] = None,
+    prev_cvfc: Optional[Union[str, Path]] = None,
+    anchor_mode: str = "frozen_ref",
+    vtrace_rho_bar: Optional[float] = None,
     val_batch_paths: Optional[Sequence[Union[str, Path]]] = None,
     preserve_bank_path: Optional[Union[str, Path]] = None,
     space_bank_path: Optional[Union[str, Path]] = None,
@@ -1451,6 +1596,16 @@ def run_gpu_batch_triage(
 ) -> Dict[str, Any]:
     """Run warm single-process GPU triage across all variants, exporting ONLY top-K survivors."""
     t_total = time.perf_counter()
+    anchor_info = resolve_trust_region_anchor(
+        anchor_mode,
+        init_cvfc=init_cvfc,
+        ref_cvfc=ref_cvfc,
+        prev_cvfc=prev_cvfc,
+    )
+    resolved_anchor_mode: str = anchor_info["anchor_mode"]
+    effective_anchor_path: Path = anchor_info["effective_anchor_path"]
+    same_ref: bool = bool(anchor_info["same_anchor_as_init"])
+
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     survivors_dir = out_root / "survivors"
@@ -1488,20 +1643,17 @@ def run_gpu_batch_triage(
         train_np = _slice_npz_dict(raw_train, tr_idx)
         val_np = _slice_npz_dict(raw_train, va_idx)
 
-    # 2. Load init & ref models ONCE
+    # 2. Load init & trust-region anchor models ONCE
     init_model = load_cvfc_binary(init_cvfc, device=dev)
     if not isinstance(init_model, PureCivFormer):
         raise TypeError(f"Expected PureCivFormer checkpoint, got {type(init_model).__name__}")
     init_model.use_sdpa = True
     base_state_cpu = {k: v.detach().cpu().clone() for k, v in init_model.state_dict().items()}
 
-    same_ref = (ref_cvfc is None) or (str(ref_cvfc).strip() == "") or (
-        Path(ref_cvfc).resolve() == Path(init_cvfc).resolve()
-    )
     if same_ref:
         ref_model = init_model
     else:
-        ref_model = load_cvfc_binary(ref_cvfc, device=dev).eval()
+        ref_model = load_cvfc_binary(effective_anchor_path, device=dev).eval()
         assert isinstance(ref_model, PureCivFormer)
         ref_model.use_sdpa = True
         for p in ref_model.parameters():
@@ -1549,6 +1701,8 @@ def run_gpu_batch_triage(
             v,
             preserve_bank=preserve_bank,
             space_bank=space_bank,
+            anchor_mode=resolved_anchor_mode,
+            default_vtrace_rho_bar=vtrace_rho_bar,
         )
         val_metrics = evaluate_variant_on_val_bank(
             v_model,
@@ -1614,6 +1768,11 @@ def run_gpu_batch_triage(
         "device": str(dev),
         "init_cvfc": str(init_cvfc),
         "ref_cvfc": str(ref_cvfc or init_cvfc),
+        "anchor_mode": resolved_anchor_mode,
+        "effective_anchor_cvfc": str(effective_anchor_path),
+        "old_logp_source": train_split.old_logp_source,
+        "behavior_old_lp_frac": round(float(train_split.behavior_old_lp_frac), 4),
+        "vtrace_rho_bar": vtrace_rho_bar,
         "rl_batches": [str(p) for p in rl_batch_paths],
         "split_audit": split_audit,
         "gates": gates.to_dict(),
@@ -1642,6 +1801,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     ap.add_argument("--init-cvfc", required=True, help="Starting .cvfc v1 checkpoint (e.g. Arm D)")
     ap.add_argument("--ref-cvfc", default="", help="Reference .cvfc for KL anchor (defaults to --init-cvfc)")
+    ap.add_argument(
+        "--prev-cvfc",
+        default="",
+        help="Optional explicit pi_{k-1} checkpoint when --anchor-mode moving_prev (defaults to --init-cvfc)",
+    )
+    ap.add_argument(
+        "--anchor-mode",
+        default="frozen_ref",
+        choices=VALID_ANCHOR_MODES,
+        help="Trust-region anchor mode: 'frozen_ref' (pin to --ref-cvfc) or 'moving_prev' (move with pi_{k-1})",
+    )
+    ap.add_argument(
+        "--vtrace-rho-bar",
+        type=float,
+        default=None,
+        help="Optional V-trace importance-ratio truncation cap rho_bar (e.g. 1.0 or 1.5)",
+    )
     ap.add_argument("--rl-batch", required=True, help="Comma-separated real-BNW .npz training batch path(s)")
     ap.add_argument("--val-batch", default="", help="Optional separate map-disjoint .npz validation batch path(s)")
     ap.add_argument("--preserve-bank", default="", help="Optional real-BNW preservation bank (.npz/.pt)")
@@ -1675,6 +1851,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     lb = run_gpu_batch_triage(
         init_cvfc=Path(args.init_cvfc),
         ref_cvfc=Path(args.ref_cvfc) if args.ref_cvfc else None,
+        prev_cvfc=Path(args.prev_cvfc) if args.prev_cvfc else None,
+        anchor_mode=str(args.anchor_mode),
+        vtrace_rho_bar=args.vtrace_rho_bar,
         rl_batch_paths=rl_paths,
         val_batch_paths=val_paths,
         preserve_bank_path=Path(args.preserve_bank) if args.preserve_bank else None,
