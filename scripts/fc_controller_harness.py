@@ -1,0 +1,504 @@
+#!/usr/bin/env python3
+"""Code-enforced Self-Driving Breakthrough Harness Watchdog for civ5-controller.
+
+Built from a full audit of all 715+ owner steering prompts across Dec 3-8, 2026:
+instead of relying on prose instructions that fade after context compaction,
+this lightweight stdlib watchdog continuously monitors real lab telemetry
+(`runs/lab_velocity_ledger.jsonl`, active tmux pane, running GCP VMs, budget)
+and mechanically triggers structured interventions when the lab drifts into
+slow single-track tuning, idleness, or an unbroken Elo plateau.
+
+Enforced triggers (rate-limited, never spams active input):
+  1. IDLE_NUDGE           — Controller sits idle at `>` prompt for >= idle_min.
+  2. UNDERUTILIZATION     — Active tracks < 3 while >= 6 Spot VMs sit idle.
+  3. VELOCITY_ALARM       — Completed fast screens/hr < target_screens_per_hr.
+  4. PLATEAU_BREAKER      — 0 confirmed promotions across >= 2 virgin waves
+                            OR >= 90 min since last promotion (forces structural
+                            Slot 2 pivot instead of narrow weight tweaks).
+  5. COUNCIL_CHECKPOINT   — Every 90 min (or on PLATEAU_BREAKER), dispatches a
+                            3-agent Adversarial Council:
+                              (1) Red-Team Skeptic & Forecast Killer
+                              (2) Bug, Signal & Blind-Spot Hunter
+                              (3) SOTA Online Research & 10x Speedup Scout
+  6. WAIT_WINDOW_WORK     — Active VMs are busy but controller has been waiting
+                            passively >= 12 min with no bug/research/triage job.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence
+
+
+@dataclasses.dataclass
+class HarnessConfig:
+    repo_dir: Path = Path("/home/guido/civ")
+    ledger_path: Path = Path("/home/guido/civ/runs/lab_velocity_ledger.jsonl")
+    state_path: Path = Path("/home/guido/civ/runs/harness_watchdog_state.json")
+    decisions_path: Path = Path("/home/guido/civ/runs/harness_decisions.jsonl")
+    tmux_session: str = "civ"
+    gcp_account: str = "guido@reinforcenow.com"
+    gcp_project: str = "reinforcenow"
+    poll_interval_sec: int = 300  # 5 min heartbeat
+    idle_nudge_min: float = 5.0
+    plateau_min: float = 90.0
+    plateau_zero_promo_waves: int = 2
+    council_interval_min: float = 90.0
+    target_screens_per_hr: float = 6.0
+    min_active_tracks: int = 3
+    min_idle_vms_for_alarm: int = 6
+    alarm_cooldown_min: float = 35.0
+    budget_reserve_usd: float = 20.0
+    total_budget_usd: float = 150.0
+
+
+@dataclasses.dataclass
+class LabSnapshot:
+    now_ts: float
+    total_waves: int
+    recent_zero_promo_streak: int
+    minutes_since_last_promotion: Optional[float]
+    screens_per_hr: float
+    virgin_evals_per_hr: float
+    total_spend_usd: float
+    running_cpu_vms: List[str]
+    terminated_cpu_vms: List[str]
+    running_gpu_vms: List[str]
+    active_subagents: int
+    active_tasks: int
+    controller_idle_at_prompt: bool
+    has_queued_messages: bool
+    pane_tail: str = ""
+
+
+def parse_ledger(ledger_path: Path, now_ts: Optional[float] = None) -> Dict[str, Any]:
+    """Read runs/lab_velocity_ledger.jsonl safely and compute real velocity/plateau metrics."""
+    now_ts = time.time() if now_ts is None else now_ts
+    if not ledger_path.exists():
+        return {
+            "total_waves": 0,
+            "recent_zero_promo_streak": 0,
+            "minutes_since_last_promotion": None,
+            "screens_per_hr": 0.0,
+            "virgin_evals_per_hr": 0.0,
+            "total_spend_usd": 0.0,
+        }
+
+    records: List[Dict[str, Any]] = []
+    for raw in ledger_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            records.append(json.loads(raw))
+        except json.JSONDecodeError:
+            continue
+
+    total_spend = 0.0
+    virgin_waves: List[Dict[str, Any]] = []
+    fast_screens: List[Dict[str, Any]] = []
+    last_promo_ts: Optional[float] = None
+    first_ts: Optional[float] = None
+
+    for rec in records:
+        cost = float(rec.get("compute_usd", rec.get("actual_usd", rec.get("cost_usd", 0.0))) or 0.0)
+        total_spend += max(0.0, cost)
+        ts = _extract_timestamp(rec)
+        if ts is not None:
+            first_ts = ts if first_ts is None else min(first_ts, ts)
+
+        kind = str(rec.get("record_type", rec.get("kind", ""))).lower()
+        is_screen = (
+            kind in {"fast_screen", "screen", "gpu_triage"}
+            or bool(rec.get("is_fast_screen"))
+            or str(rec.get("wave_id", "")).startswith(("s0", "fast_", "screen_"))
+        )
+        if is_screen:
+            fast_screens.append(rec)
+        else:
+            virgin_waves.append(rec)
+            if bool(rec.get("confirmed_improvement")) or bool(rec.get("promoted")):
+                if ts is not None:
+                    last_promo_ts = ts if last_promo_ts is None else max(last_promo_ts, ts)
+
+    streak = 0
+    for rec in reversed(virgin_waves):
+        if bool(rec.get("confirmed_improvement")) or bool(rec.get("promoted")):
+            break
+        streak += 1
+
+    # Rolling 2-hour window for screens/hr and virgin_evals/hr
+    window_sec = 7200.0
+    recent_screens = [r for r in fast_screens if (_extract_timestamp(r) or 0.0) >= now_ts - window_sec]
+    recent_virgins = [r for r in virgin_waves if (_extract_timestamp(r) or 0.0) >= now_ts - window_sec]
+
+    # Sum wall-minutes if timestamps missing, else use actual elapsed hours (clamped >= 0.5h)
+    elapsed_hr = max(0.5, min(2.0, (now_ts - first_ts) / 3600.0)) if first_ts is not None else 1.0
+    screens_per_hr = len(recent_screens) / elapsed_hr
+    virgin_evals_per_hr = len(recent_virgins) / elapsed_hr
+
+    if last_promo_ts is not None:
+        mins_since_promo: Optional[float] = max(0.0, (now_ts - last_promo_ts) / 60.0)
+    elif first_ts is not None and virgin_waves:
+        mins_since_promo = max(0.0, (now_ts - first_ts) / 60.0)
+    else:
+        mins_since_promo = None
+
+    return {
+        "total_waves": len(virgin_waves),
+        "recent_zero_promo_streak": streak,
+        "minutes_since_last_promotion": mins_since_promo,
+        "screens_per_hr": round(screens_per_hr, 2),
+        "virgin_evals_per_hr": round(virgin_evals_per_hr, 2),
+        "total_spend_usd": round(total_spend, 4),
+    }
+
+
+def _extract_timestamp(rec: Dict[str, Any]) -> Optional[float]:
+    for key in ("timestamp_unix", "finished_ts", "ts", "created_ts"):
+        val = rec.get(key)
+        if isinstance(val, (int, float)) and val > 1_000_000_000:
+            return float(val)
+    for key in ("timestamp_utc", "timestamp", "created_at", "finished_at"):
+        val = rec.get(key)
+        if isinstance(val, str) and len(val) >= 19:
+            try:
+                from datetime import datetime, timezone
+
+                s = val.replace("Z", "+00:00")
+                dt = datetime.fromisoformat(s)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.timestamp()
+            except ValueError:
+                continue
+    return None
+
+
+def parse_tmux_status(pane_text: str) -> Dict[str, Any]:
+    """Infer subagent/task count, idle state, and queued-message state from tmux pane."""
+    sub_m = re.search(r"(\d+)\s+subagent\(s\)", pane_text)
+    task_m = re.search(r"(\d+)\s+task\(s\)", pane_text)
+    active_subagents = int(sub_m.group(1)) if sub_m else 0
+    active_tasks = int(task_m.group(1)) if task_m else 0
+    has_queued = "Press up to edit queued messages" in pane_text or "alt+m to send immediately" in pane_text
+    is_working = (
+        "esc to cancel" in pane_text
+        or any(ch in pane_text[-600:] for ch in ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"))
+    )
+    idle_at_prompt = (not is_working) and (not has_queued) and (active_subagents == 0) and (active_tasks == 0)
+    return {
+        "active_subagents": active_subagents,
+        "active_tasks": active_tasks,
+        "controller_idle_at_prompt": idle_at_prompt,
+        "has_queued_messages": has_queued,
+        "is_working": is_working,
+    }
+
+
+def evaluate_triggers(
+    snap: LabSnapshot,
+    state: Dict[str, Any],
+    cfg: HarnessConfig,
+) -> List[Dict[str, Any]]:
+    """Pure decision engine: returns ordered list of triggered interventions."""
+    triggers: List[Dict[str, Any]] = []
+    remaining_budget = cfg.total_budget_usd - snap.total_spend_usd
+    if remaining_budget <= cfg.budget_reserve_usd:
+        return []  # Respect hard budget floor — never push new compute spend
+
+    last_fired: Dict[str, float] = state.get("last_fired", {})
+    cooldown_sec = cfg.alarm_cooldown_min * 60.0
+
+    def can_fire(name: str, custom_cooldown_sec: Optional[float] = None) -> bool:
+        cd = cooldown_sec if custom_cooldown_sec is None else custom_cooldown_sec
+        return (snap.now_ts - float(last_fired.get(name, 0.0))) >= cd
+
+    # 1. Idle prompt guard (controller stopped completely)
+    idle_since = state.get("idle_since_ts")
+    if snap.controller_idle_at_prompt:
+        if idle_since is not None and (snap.now_ts - float(idle_since)) >= cfg.idle_nudge_min * 60.0:
+            if can_fire("IDLE_NUDGE", custom_cooldown_sec=10 * 60.0):
+                triggers.append({
+                    "kind": "IDLE_NUDGE",
+                    "priority": 1,
+                    "reason": f"Controller sat idle at prompt for {(snap.now_ts - float(idle_since))/60.0:.1f} min with ${remaining_budget:.1f} remaining.",
+                })
+
+    # 2. Hard Plateau-Breaker
+    plateau_hit = (
+        snap.recent_zero_promo_streak >= cfg.plateau_zero_promo_waves
+        and (
+            snap.minutes_since_last_promotion is None
+            or snap.minutes_since_last_promotion >= cfg.plateau_min
+        )
+    )
+    if plateau_hit and can_fire("PLATEAU_BREAKER", custom_cooldown_sec=cfg.council_interval_min * 60.0):
+        triggers.append({
+            "kind": "PLATEAU_BREAKER",
+            "priority": 2,
+            "reason": (
+                f"0 confirmed promotions across {snap.recent_zero_promo_streak} consecutive virgin waves "
+                f"({snap.minutes_since_last_promotion or 0.0:.0f} min elapsed). STOP narrow weight tweaks and force structural Slot 2 pivot."
+            ),
+        })
+
+    # 3. Scheduled 90-Minute Adversarial 3-Agent Council
+    council_due = can_fire("COUNCIL_CHECKPOINT", custom_cooldown_sec=cfg.council_interval_min * 60.0)
+    if council_due and not any(t["kind"] == "PLATEAU_BREAKER" for t in triggers):
+        triggers.append({
+            "kind": "COUNCIL_CHECKPOINT",
+            "priority": 3,
+            "reason": f"Scheduled {cfg.council_interval_min:.0f}-minute 3-Agent Adversarial Council (Red-Team Skeptic, Bug/Blind-Spot Hunter, SOTA/10x Speedup Scout).",
+        })
+
+    # 4. Underutilization alarm
+    active_work = snap.active_subagents + snap.active_tasks
+    if (
+        active_work < cfg.min_active_tracks
+        and len(snap.terminated_cpu_vms) >= cfg.min_idle_vms_for_alarm
+        and can_fire("UNDERUTILIZATION")
+    ):
+        triggers.append({
+            "kind": "UNDERUTILIZATION",
+            "priority": 4,
+            "reason": (
+                f"Only {active_work} active track(s)/task(s) while {len(snap.terminated_cpu_vms)} Spot CPU VMs sit idle "
+                f"(target: 4-Slot Portfolio)."
+            ),
+        })
+
+    # 5. Velocity alarm (screens/hr below target)
+    if snap.screens_per_hr < cfg.target_screens_per_hr and can_fire("VELOCITY_ALARM", custom_cooldown_sec=60 * 60.0):
+        triggers.append({
+            "kind": "VELOCITY_ALARM",
+            "priority": 5,
+            "reason": (
+                f"Fast screen velocity is {snap.screens_per_hr:.2f} screens/hr (target >= {cfg.target_screens_per_hr:.1f}/hr; "
+                f"virgin evals = {snap.virgin_evals_per_hr:.2f}/hr). Audit wall-clock waste & widen GPU batch triage."
+            ),
+        })
+
+    triggers.sort(key=lambda x: x["priority"])
+    return triggers
+
+
+def format_intervention_message(triggers: Sequence[Dict[str, Any]], snap: LabSnapshot, cfg: HarnessConfig) -> str:
+    """Build ONE compact single-line tmux prompt combining active triggers (never multi-message spam)."""
+    kinds = "+".join(t["kind"] for t in triggers)
+    reasons = " | ".join(f"{t['kind']}: {t['reason']}" for t in triggers)
+    needs_council = any(t["kind"] in {"COUNCIL_CHECKPOINT", "PLATEAU_BREAKER"} for t in triggers)
+    action_tail = (
+        "SPAWN 3 READ-ONLY COUNCIL SUBAGENTS IN PARALLEL NOW: "
+        "(1) Red-Team Skeptic & Forecast Killer (flag unmeasured forecasts, bloat, slow loops), "
+        "(2) Bug/Signal/Blind-Spot Hunter (inspect latest losses, per-subsystem KL drift, cp_leak, cap_risk, bankruptcy), "
+        "(3) SOTA Online Research & 10x Speedup Scout (search latest RL/Civ/GPU/systems ideas + propose a <$0.10 Gate-0 test). "
+        "Log ACCEPT or FALSIFIED(measured) for each in runs/harness_decisions.jsonl and execute immediately!"
+        if needs_council
+        else "Act immediately per docs/controller_harness.md (4-Slot Portfolio: Slot 1 fc_gpu_batch_triage+fc_fast_loop >=6 screens/hr, Slot 2 structural breakthrough — subsystem_adapters / fc_backwards_curriculum / fc_value_guided_search, Slot 3 velocity speedup, Slot 4 background virgin gate). Log action in runs/harness_decisions.jsonl and do not pause."
+    )
+    return (
+        f"[HARNESS WATCHDOG {kinds}] Fleet={len(snap.running_cpu_vms)}run/{len(snap.terminated_cpu_vms)}idle CPU, "
+        f"{len(snap.running_gpu_vms)} GPU | Active={snap.active_subagents}sub/{snap.active_tasks}task | "
+        f"Screens/hr={snap.screens_per_hr:.1f}, ZeroPromoStreak={snap.recent_zero_promo_streak} | "
+        f"{reasons} || {action_tail}"
+    )
+
+
+def _run_cmd(cmd: Sequence[str], timeout: int = 20) -> str:
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    return res.stdout or ""
+
+
+def collect_live_snapshot(cfg: HarnessConfig) -> LabSnapshot:
+    now_ts = time.time()
+    ledger = parse_ledger(cfg.ledger_path, now_ts=now_ts)
+    pane_text = _run_cmd(["tmux", "capture-pane", "-t", cfg.tmux_session, "-p", "-S", "-45"])
+    tmux_info = parse_tmux_status(pane_text)
+
+    vm_json_raw = _run_cmd([
+        "gcloud", "compute", "instances", "list",
+        f"--account={cfg.gcp_account}",
+        f"--project={cfg.gcp_project}",
+        "--format=json(name,machineType,status)",
+    ], timeout=25)
+    running_cpu: List[str] = []
+    terminated_cpu: List[str] = []
+    running_gpu: List[str] = []
+    try:
+        vms = json.loads(vm_json_raw) if vm_json_raw.strip() else []
+    except json.JSONDecodeError:
+        vms = []
+    for vm in vms:
+        name = str(vm.get("name", ""))
+        if name == "civ5-controller":
+            continue
+        mtype = str(vm.get("machineType", "")).rsplit("/", 1)[-1]
+        status = str(vm.get("status", ""))
+        is_gpu = mtype.startswith(("a2-", "g2-")) or "learner" in name or "gpu" in name
+        if is_gpu:
+            if status == "RUNNING":
+                running_gpu.append(name)
+        else:
+            if status == "RUNNING":
+                running_cpu.append(name)
+            elif status == "TERMINATED":
+                terminated_cpu.append(name)
+
+    return LabSnapshot(
+        now_ts=now_ts,
+        total_waves=ledger["total_waves"],
+        recent_zero_promo_streak=ledger["recent_zero_promo_streak"],
+        minutes_since_last_promotion=ledger["minutes_since_last_promotion"],
+        screens_per_hr=ledger["screens_per_hr"],
+        virgin_evals_per_hr=ledger["virgin_evals_per_hr"],
+        total_spend_usd=ledger["total_spend_usd"],
+        running_cpu_vms=running_cpu,
+        terminated_cpu_vms=terminated_cpu,
+        running_gpu_vms=running_gpu,
+        active_subagents=tmux_info["active_subagents"],
+        active_tasks=tmux_info["active_tasks"],
+        controller_idle_at_prompt=tmux_info["controller_idle_at_prompt"],
+        has_queued_messages=tmux_info["has_queued_messages"],
+        pane_tail=pane_text[-400:],
+    )
+
+
+def inject_tmux_message(tmux_session: str, message: str) -> None:
+    tmp = Path("/tmp/fc_harness_watchdog_msg.txt")
+    tmp.write_text(message, encoding="utf-8")
+    subprocess.run(["tmux", "load-buffer", str(tmp)], check=True)
+    subprocess.run(["tmux", "paste-buffer", "-t", tmux_session], check=True)
+    time.sleep(0.8)
+    subprocess.run(["tmux", "send-keys", "-t", tmux_session, "Enter"], check=True)
+
+
+def run_once(
+    cfg: HarnessConfig,
+    dry_run: bool = False,
+    snapshot_fn: Optional[Callable[[HarnessConfig], LabSnapshot]] = None,
+    inject_fn: Optional[Callable[[str, str], None]] = None,
+) -> Dict[str, Any]:
+    snap = (snapshot_fn or collect_live_snapshot)(cfg)
+    state: Dict[str, Any] = {}
+    if cfg.state_path.exists():
+        try:
+            state = json.loads(cfg.state_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            state = {}
+
+    if snap.controller_idle_at_prompt:
+        state.setdefault("idle_since_ts", snap.now_ts)
+    else:
+        state.pop("idle_since_ts", None)
+
+    triggers = evaluate_triggers(snap, state, cfg)
+    injected = False
+    msg = ""
+
+    if triggers and not snap.has_queued_messages:
+        msg = format_intervention_message(triggers, snap, cfg)
+        if not dry_run:
+            (inject_fn or inject_tmux_message)(cfg.tmux_session, msg)
+            injected = True
+            last_fired = state.setdefault("last_fired", {})
+            for t in triggers:
+                last_fired[t["kind"]] = snap.now_ts
+            cfg.decisions_path.parent.mkdir(parents=True, exist_ok=True)
+            with cfg.decisions_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "ts": snap.now_ts,
+                    "event": "WATCHDOG_TRIGGER",
+                    "triggers": [t["kind"] for t in triggers],
+                    "screens_per_hr": snap.screens_per_hr,
+                    "zero_promo_streak": snap.recent_zero_promo_streak,
+                    "running_cpu_vms": len(snap.running_cpu_vms),
+                    "idle_cpu_vms": len(snap.terminated_cpu_vms),
+                    "message": msg,
+                }) + "\n")
+
+    state["last_poll_ts"] = snap.now_ts
+    state["last_snapshot"] = {
+        "screens_per_hr": snap.screens_per_hr,
+        "virgin_evals_per_hr": snap.virgin_evals_per_hr,
+        "zero_promo_streak": snap.recent_zero_promo_streak,
+        "running_cpu_vms": len(snap.running_cpu_vms),
+        "terminated_cpu_vms": len(snap.terminated_cpu_vms),
+        "running_gpu_vms": len(snap.running_gpu_vms),
+        "active_subagents": snap.active_subagents,
+        "active_tasks": snap.active_tasks,
+        "idle_at_prompt": snap.controller_idle_at_prompt,
+    }
+    if not dry_run:
+        cfg.state_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg.state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+    return {
+        "triggers": triggers,
+        "injected": injected,
+        "skipped_queued": bool(triggers and snap.has_queued_messages),
+        "message": msg,
+        "snapshot": state["last_snapshot"],
+    }
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Code-enforced Civ5-Controller Breakthrough Harness Watchdog")
+    ap.add_argument("--once", action="store_true", help="Run one heartbeat check and exit")
+    ap.add_argument("--dry-run", action="store_true", help="Evaluate triggers without injecting into tmux or writing state")
+    ap.add_argument("--poll-sec", type=int, default=300, help="Seconds between watchdog heartbeats (default 300)")
+    ap.add_argument("--tmux-session", default="civ", help="Target tmux session name")
+    ap.add_argument("--ledger", type=Path, default=Path("/home/guido/civ/runs/lab_velocity_ledger.jsonl"))
+    ap.add_argument("--state", type=Path, default=Path("/home/guido/civ/runs/harness_watchdog_state.json"))
+    ap.add_argument("--decisions", type=Path, default=Path("/home/guido/civ/runs/harness_decisions.jsonl"))
+    ap.add_argument("--seed-council-now", action="store_true", help="Initialize council timer to now so first scheduled council fires in 90 min")
+    args = ap.parse_args(argv)
+
+    cfg = HarnessConfig(
+        ledger_path=args.ledger,
+        state_path=args.state,
+        decisions_path=args.decisions,
+        tmux_session=args.tmux_session,
+        poll_interval_sec=args.poll_sec,
+    )
+
+    if args.seed_council_now and not args.dry_run:
+        st: Dict[str, Any] = {}
+        if cfg.state_path.exists():
+            try:
+                st = json.loads(cfg.state_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                st = {}
+        st.setdefault("last_fired", {})["COUNCIL_CHECKPOINT"] = time.time()
+        cfg.state_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg.state_path.write_text(json.dumps(st, indent=2), encoding="utf-8")
+        print("[harness-watchdog] Seeded COUNCIL_CHECKPOINT timer (+90 min).", flush=True)
+
+    while True:
+        try:
+            res = run_once(cfg, dry_run=args.dry_run)
+            print(
+                f"[harness-watchdog] {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} "
+                f"triggers={[t['kind'] for t in res['triggers']]} injected={res['injected']} "
+                f"snap={json.dumps(res['snapshot'])}",
+                flush=True,
+            )
+            if args.dry_run and res["message"]:
+                print(f"[harness-watchdog][dry-run msg] {res['message']}", flush=True)
+        except Exception as exc:
+            print(f"[harness-watchdog] ERROR: {exc}", file=sys.stderr, flush=True)
+        if args.once:
+            return 0
+        time.sleep(max(30, cfg.poll_interval_sec))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
