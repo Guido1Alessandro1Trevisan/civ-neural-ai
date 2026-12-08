@@ -120,6 +120,16 @@ def test_underutilization_velocity_and_idle_nudge_with_cooldown(tmp_path: Path):
     assert r3["injected"] is False
     assert r3["skipped_queued"] is True
 
+    # Background shell tasks must NOT mask low active_subagents while Spot VMs sit idle
+    snap_masked = _make_snap(
+        now_ts=now + 4000.0,
+        active_subagents=2,
+        active_tasks=4,
+        terminated_cpu_vms=["v1", "v2", "v3", "v4", "v5", "v6", "v7"],
+    )
+    trigs_masked = evaluate_triggers(snap_masked, {"last_fired": {"COUNCIL_CHECKPOINT": now + 3900.0}}, cfg)
+    assert any(t["kind"] == "UNDERUTILIZATION" for t in trigs_masked)
+
 
 def test_parse_tmux_status():
     active_pane = "esc to cancel   Gemini 4 Neon · high · 3 subagent(s) · 2 task(s) · /tasks"

@@ -50,13 +50,13 @@ class HarnessConfig:
     gcp_project: str = "reinforcenow"
     poll_interval_sec: int = 300  # 5 min heartbeat
     idle_nudge_min: float = 5.0
-    plateau_min: float = 60.0
+    plateau_min: float = 45.0
     plateau_zero_promo_waves: int = 2
-    council_interval_min: float = 60.0
+    council_interval_min: float = 45.0
     target_screens_per_hr: float = 6.0
-    min_active_tracks: int = 5
+    min_active_subagents: int = 4
     min_idle_vms_for_alarm: int = 6
-    alarm_cooldown_min: float = 30.0
+    alarm_cooldown_min: float = 25.0
     budget_reserve_usd: float = 20.0
     total_budget_usd: float = 150.0
 
@@ -261,10 +261,9 @@ def evaluate_triggers(
             "reason": f"Scheduled {cfg.council_interval_min:.0f}-minute 3-Agent Adversarial Council (Red-Team Skeptic, Bug/Blind-Spot Hunter, SOTA/10x Speedup Scout).",
         })
 
-    # 4. Underutilization alarm
-    active_work = snap.active_subagents + snap.active_tasks
+    # 4. Underutilization alarm (count real research subagents — never let shell tasks hide idle agents/VMs)
     if (
-        active_work < cfg.min_active_tracks
+        snap.active_subagents < cfg.min_active_subagents
         and len(snap.terminated_cpu_vms) >= cfg.min_idle_vms_for_alarm
         and can_fire("UNDERUTILIZATION")
     ):
@@ -272,8 +271,9 @@ def evaluate_triggers(
             "kind": "UNDERUTILIZATION",
             "priority": 4,
             "reason": (
-                f"Only {active_work} active track(s)/task(s) while {len(snap.terminated_cpu_vms)} Spot CPU VMs sit idle "
-                f"(target: 4-Slot Portfolio)."
+                f"Only {snap.active_subagents} active research subagent(s) (target >= {cfg.min_active_subagents}) "
+                f"while {len(snap.terminated_cpu_vms)} Spot CPU VMs sit idle "
+                f"(tasks={snap.active_tasks} do not replace parallel research tracks)."
             ),
         })
 
