@@ -89,10 +89,16 @@ def test_underutilization_velocity_and_idle_nudge_with_cooldown(tmp_path: Path):
         terminated_cpu_vms=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8"],
     )
     # First poll records idle_since_ts and fires council + underutilization + velocity
-    r1 = run_once(cfg, snapshot_fn=lambda _: snap_idle, inject_fn=lambda s, m: injected_msgs.append((s, m)))
+    r1 = run_once(
+        cfg,
+        snapshot_fn=lambda _: snap_idle,
+        inject_fn=lambda s, m: injected_msgs.append((s, m)),
+        peer_critique_fn=lambda snap, trigs, c: {"codex": "/tmp/mock_codex.md"},
+    )
     assert r1["injected"] is True
     assert any(t["kind"] == "UNDERUTILIZATION" for t in r1["triggers"])
     assert any(t["kind"] == "VELOCITY_ALARM" for t in r1["triggers"])
+    assert "codex=/tmp/mock_codex.md" in r1["message"]
 
     # 6 minutes later, still idle -> IDLE_NUDGE fires while underutilization/velocity stay on cooldown
     snap_idle2 = _make_snap(

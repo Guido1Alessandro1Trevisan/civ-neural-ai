@@ -31,6 +31,7 @@ import dataclasses
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -291,13 +292,85 @@ def evaluate_triggers(
     return triggers
 
 
-def format_intervention_message(triggers: Sequence[Dict[str, Any]], snap: LabSnapshot, cfg: HarnessConfig) -> str:
+def run_external_peer_critique(
+    snap: LabSnapshot,
+    triggers: Sequence[Dict[str, Any]],
+    cfg: HarnessConfig,
+    timeout_sec: int = 90,
+) -> Dict[str, str]:
+    """Invoke available cross-model CLI peers (codex, claude) read-only for independent critique."""
+    critique_dir = cfg.repo_dir / "runs" / "council_critiques"
+    critique_dir.mkdir(parents=True, exist_ok=True)
+    ts_tag = time.strftime("%Y%m%d_%H%M%S", time.gmtime(snap.now_ts))
+    prompt = (
+        "You are an independent adversarial Red-Team Reviewer auditing the Civ5 RL lab. "
+        f"Live metrics: total_waves={snap.total_waves}, zero_promo_streak={snap.recent_zero_promo_streak}, "
+        f"screens_per_hr={snap.screens_per_hr:.2f}, virgin_evals_per_hr={snap.virgin_evals_per_hr:.2f}, "
+        f"spend_usd={snap.total_spend_usd:.2f}, cpu_vms={len(snap.running_cpu_vms)}run/{len(snap.terminated_cpu_vms)}idle, "
+        f"gpu_vms={len(snap.running_gpu_vms)}run, active={snap.active_subagents}sub/{snap.active_tasks}task, "
+        f"triggers={[t['kind'] for t in triggers]}. "
+        "Inspect runs/lab_velocity_dashboard.md and docs/controller_harness.md if present (read-only). "
+        "Give EXACTLY 3 concise, brutal bullet challenges (<=25 words each): "
+        "(1) Unmeasured forecast to test cheaply, (2) #1 wall-clock/idle velocity bottleneck, "
+        "(3) Structural AI/architecture change to break the Elo plateau."
+    )
+    outputs: Dict[str, str] = {}
+
+    if shutil.which("codex"):
+        try:
+            res = subprocess.run(
+                ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", prompt],
+                cwd=str(cfg.repo_dir),
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+            )
+            txt = (res.stdout or "").strip()
+            if res.returncode == 0 and txt:
+                out_file = critique_dir / f"{ts_tag}_codex.md"
+                out_file.write_text(txt, encoding="utf-8")
+                outputs["codex"] = str(out_file)
+        except Exception:
+            pass
+
+    if shutil.which("claude"):
+        try:
+            res = subprocess.run(
+                ["claude", "-p", prompt],
+                cwd=str(cfg.repo_dir),
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+            )
+            txt = (res.stdout or "").strip()
+            if res.returncode == 0 and txt:
+                out_file = critique_dir / f"{ts_tag}_claude.md"
+                out_file.write_text(txt, encoding="utf-8")
+                outputs["claude"] = str(out_file)
+        except Exception:
+            pass
+
+    return outputs
+
+
+def format_intervention_message(
+    triggers: Sequence[Dict[str, Any]],
+    snap: LabSnapshot,
+    cfg: HarnessConfig,
+    peer_files: Optional[Dict[str, str]] = None,
+) -> str:
     """Build ONE compact single-line tmux prompt combining active triggers (never multi-message spam)."""
     kinds = "+".join(t["kind"] for t in triggers)
     reasons = " | ".join(f"{t['kind']}: {t['reason']}" for t in triggers)
     needs_council = any(t["kind"] in {"COUNCIL_CHECKPOINT", "PLATEAU_BREAKER"} for t in triggers)
+    peer_note = ""
+    if peer_files:
+        peer_list = ", ".join(f"{k}={v}" for k, v in sorted(peer_files.items()))
+        peer_note = f" READ EXTERNAL PEER CRITIQUE(S) FIRST: {peer_list} — you MUST address every challenge with ACCEPT or FALSIFIED(measured). "
     action_tail = (
-        "SPAWN 3 READ-ONLY COUNCIL SUBAGENTS IN PARALLEL NOW: "
+        f"{peer_note}SPAWN 3 READ-ONLY COUNCIL SUBAGENTS IN PARALLEL NOW: "
         "(1) Red-Team Skeptic & Forecast Killer (flag unmeasured forecasts, bloat, slow loops), "
         "(2) Bug/Signal/Blind-Spot Hunter (inspect latest losses, per-subsystem KL drift, cp_leak, cap_risk, bankruptcy), "
         "(3) SOTA Online Research & 10x Speedup Scout (search latest RL/Civ/GPU/systems ideas + propose a <$0.10 Gate-0 test). "
@@ -388,6 +461,7 @@ def run_once(
     dry_run: bool = False,
     snapshot_fn: Optional[Callable[[HarnessConfig], LabSnapshot]] = None,
     inject_fn: Optional[Callable[[str, str], None]] = None,
+    peer_critique_fn: Optional[Callable[[LabSnapshot, Sequence[Dict[str, Any]], HarnessConfig], Dict[str, str]]] = None,
 ) -> Dict[str, Any]:
     snap = (snapshot_fn or collect_live_snapshot)(cfg)
     state: Dict[str, Any] = {}
@@ -405,9 +479,13 @@ def run_once(
     triggers = evaluate_triggers(snap, state, cfg)
     injected = False
     msg = ""
+    peer_files: Dict[str, str] = {}
 
     if triggers and not snap.has_queued_messages:
-        msg = format_intervention_message(triggers, snap, cfg)
+        needs_council = any(t["kind"] in {"COUNCIL_CHECKPOINT", "PLATEAU_BREAKER"} for t in triggers)
+        if needs_council and not dry_run:
+            peer_files = (peer_critique_fn or run_external_peer_critique)(snap, triggers, cfg)
+        msg = format_intervention_message(triggers, snap, cfg, peer_files=peer_files)
         if not dry_run:
             (inject_fn or inject_tmux_message)(cfg.tmux_session, msg)
             injected = True
@@ -420,6 +498,7 @@ def run_once(
                     "ts": snap.now_ts,
                     "event": "WATCHDOG_TRIGGER",
                     "triggers": [t["kind"] for t in triggers],
+                    "peer_critiques": peer_files,
                     "screens_per_hr": snap.screens_per_hr,
                     "zero_promo_streak": snap.recent_zero_promo_streak,
                     "running_cpu_vms": len(snap.running_cpu_vms),
