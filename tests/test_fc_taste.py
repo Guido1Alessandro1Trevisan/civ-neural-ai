@@ -1,0 +1,205 @@
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+from fc_controller_harness import HarnessConfig, LabSnapshot, format_intervention_message, run_once
+from fc_lab_coord import enqueue_candidate, summarize_candidate_queue, transition_candidate
+from fc_taste import compute_taste_stats, format_taste_digest, load_dedup_outcomes, write_taste_scorecard_md
+
+
+def test_auto_outcome_dedup_infra_ignore_and_auto_dead_end(tmp_path: Path):
+    q = tmp_path / "candidates.jsonl"
+    hyp = tmp_path / "hypotheses.jsonl"
+    hyp.write_text("", encoding="utf-8")
+    outcomes = tmp_path / "taste_outcomes.jsonl"
+
+    # Run 3 virgin failures on the same mechanism_tag -> should auto-mark DEAD_END!
+    for i in range(3):
+        cid = f"soup_fail_{i}"
+        enqueue_candidate(
+            q,
+            candidate_id=cid,
+            checkpoint_path=f"/tmp/{cid}.cvfc",
+            engine_sha256="9ea1fcea",
+            baseline_id="armD",
+            seed_panel=f"910{i}01..910{i}36",
+            mechanism_tag="naive_soup",
+            pred_p_pass=0.70,
+            pred_delta_elo=40.0,
+            predicted_effect="Merge improves Prince",
+            hypotheses_path=hyp,
+        )
+        transition_candidate(q, cid, "running_virgin", outcomes_path=outcomes, hypotheses_path=hyp)
+        transition_candidate(
+            q,
+            cid,
+            "rejected",
+            gate_metrics={"delta_elo": -25.0, "net_wins": -2, "elapsed_sec": 720},
+            outcomes_path=outcomes,
+            hypotheses_path=hyp,
+        )
+        # Duplicate rejection must NOT double-count!
+        transition_candidate(
+            q,
+            cid,
+            "rejected",
+            gate_metrics={"delta_elo": -25.0, "net_wins": -2},
+            outcomes_path=outcomes,
+            hypotheses_path=hyp,
+        )
+
+    # Infra error must NOT count as a mechanism failure
+    enqueue_candidate(
+        q,
+        candidate_id="infra_crash_cand",
+        checkpoint_path="/tmp/infra.cvfc",
+        engine_sha256="9ea1fcea",
+        baseline_id="armD",
+        seed_panel="910901..910936",
+        mechanism_tag="plan_pg_v23",
+        pred_p_pass=0.60,
+        hypotheses_path=hyp,
+    )
+    transition_candidate(
+        q,
+        "infra_crash_cand",
+        "rejected",
+        gate_metrics={"infra_error": True},
+        outcomes_path=outcomes,
+        hypotheses_path=hyp,
+    )
+
+    dedup = load_dedup_outcomes(outcomes)
+    assert len(dedup) == 3
+
+    # 4th silent retry of naive_soup is now mechanically BLOCKED by auto-written DEAD_END!
+    with pytest.raises(ValueError, match="DEAD_END"):
+        enqueue_candidate(
+            q,
+            candidate_id="soup_fail_3",
+            checkpoint_path="/tmp/s3.cvfc",
+            engine_sha256="9ea1fcea",
+            baseline_id="armD",
+            mechanism_tag="naive_soup",
+            hypotheses_path=hyp,
+        )
+
+
+def test_brier_skill_surprises_ucb_queue_ranking_and_scorecard_injection(tmp_path: Path):
+    q = tmp_path / "candidates.jsonl"
+    hyp = tmp_path / "hypotheses.jsonl"
+    hyp.write_text("", encoding="utf-8")
+    outcomes = tmp_path / "taste_outcomes.jsonl"
+
+    # Good mechanism passes twice with sharp high predictions
+    for i in range(2):
+        cid = f"good_{i}"
+        enqueue_candidate(
+            q,
+            candidate_id=cid,
+            checkpoint_path=f"/tmp/{cid}.cvfc",
+            engine_sha256="9ea1fcea",
+            baseline_id="armD",
+            seed_panel=f"920{i}01",
+            mechanism_tag="v23_plan_pg",
+            pred_p_pass=0.85,
+        )
+        transition_candidate(q, cid, "running_virgin", outcomes_path=outcomes, hypotheses_path=hyp)
+        transition_candidate(
+            q,
+            cid,
+            "queued_rep2",
+            gate_metrics={"delta_elo": 65.0, "net_wins": 7, "elapsed_sec": 900},
+            outcomes_path=outcomes,
+            hypotheses_path=hyp,
+        )
+
+    # Weak mechanism fails twice (one big surprise pred=0.90 -> 0)
+    for i, pred in enumerate((0.10, 0.90)):
+        cid = f"weak_{i}"
+        enqueue_candidate(
+            q,
+            candidate_id=cid,
+            checkpoint_path=f"/tmp/{cid}.cvfc",
+            engine_sha256="9ea1fcea",
+            baseline_id="armD",
+            seed_panel=f"930{i}01",
+            mechanism_tag="narrow_def",
+            pred_p_pass=pred,
+        )
+        transition_candidate(q, cid, "running_virgin", outcomes_path=outcomes, hypotheses_path=hyp)
+        transition_candidate(
+            q,
+            cid,
+            "rejected",
+            gate_metrics={"delta_elo": -50.0, "net_wins": -3, "elapsed_sec": 600},
+            outcomes_path=outcomes,
+            hypotheses_path=hyp,
+        )
+
+    stats = compute_taste_stats(outcomes)
+    assert stats["n_outcomes"] == 4
+    assert stats["mechanisms"]["v23_plan_pg"]["passes"] == 2
+    assert stats["mechanisms"]["v23_plan_pg"]["smoothed_rate"] > stats["mechanisms"]["narrow_def"]["smoothed_rate"]
+    # Biggest surprise must be weak_1 (pred=0.90 -> y=0, surprise=0.90)
+    assert stats["top_surprises"][0]["candidate_id"] == "weak_1"
+
+    # Queue ordering: queued_rep2 FIRST, then untried/strong ahead of weak_mech!
+    enqueue_candidate(q, candidate_id="q_weak", checkpoint_path="/tmp/w.cvfc", engine_sha256="9ea1fcea", baseline_id="armD", mechanism_tag="narrow_def", state="queued_virgin")
+    enqueue_candidate(q, candidate_id="q_good", checkpoint_path="/tmp/g.cvfc", engine_sha256="9ea1fcea", baseline_id="armD", mechanism_tag="v23_plan_pg", state="queued_virgin")
+    enqueue_candidate(q, candidate_id="q_new", checkpoint_path="/tmp/n.cvfc", engine_sha256="9ea1fcea", baseline_id="armD", mechanism_tag="recurrent_plan", pred_p_pass=0.6, state="queued_virgin")
+
+    summary = summarize_candidate_queue(q)
+    ids = [r["candidate_id"] for r in summary["queued"]]
+    # Rep2 candidates (good_0, good_1) ALWAYS go ahead of virgin candidates
+    assert set(ids[:2]) == {"good_0", "good_1"}
+    # Weak 0/2 mechanism MUST rank last behind strong & untried exploration!
+    assert ids[-1] == "q_weak"
+
+    # Compact <20-line markdown scorecard + dispatch injection
+    md_path = tmp_path / "taste_scorecard.md"
+    write_taste_scorecard_md(outcomes, hyp, md_path)
+    md_lines = md_path.read_text(encoding="utf-8").splitlines()
+    assert len(md_lines) <= 20
+    assert "v23_plan_pg" in "\n".join(md_lines)
+
+    cfg = HarnessConfig(
+        repo_dir=tmp_path,
+        ledger_path=tmp_path / "l.jsonl",
+        claims_dir=tmp_path / "claims",
+        queue_path=q,
+        outcomes_path=outcomes,
+        scorecard_md_path=md_path,
+        hypotheses_path=hyp,
+        state_path=tmp_path / "s.json",
+        decisions_path=tmp_path / "d.jsonl",
+    )
+    snap = LabSnapshot(
+        now_ts=1_765_000_000.0,
+        total_virgin_gates=4,
+        failed_virgin_gates=2,
+        recent_zero_promo_streak=0,
+        minutes_since_last_promotion=10.0,
+        screens_per_hr=20.0,
+        virgin_evals_per_hr=3.0,
+        total_spend_usd=20.0,
+        running_cpu_vms=["v1"],
+        terminated_cpu_vms=["v2"],
+        unclaimed_idle_vms=["v2"],
+        active_claims={},
+        running_gpu_vms=[],
+        queued_candidates=summary["queued"],
+        running_gates=[],
+        active_subagents=4,
+        active_tasks=2,
+        controller_idle_at_prompt=False,
+        has_queued_messages=False,
+    )
+    msg = format_intervention_message([{"kind": "PROMOTION_QUEUE_IDLE", "reason": "test"}], snap, cfg)
+    assert "TASTE(" in msg and "SURPRISES[" in msg and "v23_plan_pg" in msg
+    res = run_once(cfg, snapshot_fn=lambda _: snap, inject_fn=lambda s, m: None, peer_critique_fn=lambda s, tr, c: {})
+    assert res["snapshot"]["taste_outcomes"] == 4

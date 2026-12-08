@@ -30,6 +30,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fc_lab_coord import format_taste_memory_brief, list_active_claims, summarize_candidate_queue
+from fc_taste import compute_taste_stats, format_taste_digest, write_taste_scorecard_md
 
 EXPLICIT_GATE_TYPES = {"virgin_gate", "replication_gate"}
 NON_GATE_TYPES = {"fast_screen", "screen", "gpu_triage", "diagnostic", "harvest", "ablation"}
@@ -41,6 +42,8 @@ class HarnessConfig:
     ledger_path: Path = Path("/home/guido/civ/runs/lab_velocity_ledger.jsonl")
     claims_dir: Path = Path("/home/guido/civ/runs/claims")
     queue_path: Path = Path("/home/guido/civ/runs/candidates.jsonl")
+    outcomes_path: Optional[Path] = None
+    scorecard_md_path: Optional[Path] = None
     hypotheses_path: Path = Path("/home/guido/civ/experiments/hypotheses.jsonl")
     state_path: Path = Path("/home/guido/civ/runs/harness_watchdog_state.json")
     decisions_path: Path = Path("/home/guido/civ/runs/harness_decisions.jsonl")
@@ -58,6 +61,12 @@ class HarnessConfig:
     alarm_cooldown_min: float = 25.0
     budget_reserve_usd: float = 20.0
     total_budget_usd: float = 150.0
+
+    def __post_init__(self) -> None:
+        if self.outcomes_path is None:
+            self.outcomes_path = self.queue_path.parent / "taste_outcomes.jsonl"
+        if self.scorecard_md_path is None:
+            self.scorecard_md_path = self.queue_path.parent / "taste_scorecard.md"
 
 
 @dataclasses.dataclass
@@ -346,8 +355,13 @@ def run_external_peer_critique(
     critique_dir = cfg.repo_dir / "runs" / "council_critiques"
     critique_dir.mkdir(parents=True, exist_ok=True)
     ts_tag = time.strftime("%Y%m%d_%H%M%S", time.gmtime(snap.now_ts))
+    taste_digest = format_taste_digest(cfg.outcomes_path, cfg.hypotheses_path)
     taste_brief = format_taste_memory_brief(cfg.hypotheses_path)
-    taste_section = f" Institutional memory (DO NOT REPEAT DEAD ENDS): {taste_brief}." if taste_brief else ""
+    taste_section = (
+        f" Empirical Taste Scorecard: {taste_digest}. Priors/Dead-Ends: {taste_brief}."
+        if (taste_digest or taste_brief)
+        else ""
+    )
     prompt = (
         "You are an independent adversarial Red-Team Reviewer auditing the Civ5 RL lab. "
         f"Live metrics: virgin_gates={snap.total_virgin_gates}, failed_gates={snap.failed_virgin_gates}, "
@@ -436,12 +450,14 @@ def format_intervention_message(
             "claim VMs via scripts/fc_lab_coord.py claim; enqueue screen winners in runs/candidates.jsonl; keep Track 6 virgin gates prioritized)."
         )
 
+    taste_digest = format_taste_digest(cfg.outcomes_path, cfg.hypotheses_path)
+    taste_part = f" | {taste_digest}" if taste_digest else ""
     return (
         f"[HARNESS WATCHDOG {kinds}] Fleet={len(snap.running_cpu_vms)}run/{len(snap.unclaimed_idle_vms)}unclaimed_idle CPU, "
         f"{len(snap.running_gpu_vms)} GPU, leases={len(snap.active_claims)} | "
         f"Queue={len(snap.queued_candidates)}wait/{len(snap.running_gates)}running | "
         f"Active={snap.active_subagents}sub/{snap.active_tasks}task | "
-        f"Screens/hr={snap.screens_per_hr:.1f}, ZeroPromoStreak={snap.recent_zero_promo_streak} | "
+        f"Screens/hr={snap.screens_per_hr:.1f}, ZeroPromoStreak={snap.recent_zero_promo_streak}{taste_part} | "
         f"{reasons} || {action_tail}"
     )
 
@@ -581,6 +597,9 @@ def run_once(
                     "message": msg,
                 }) + "\n")
 
+    taste_stats = compute_taste_stats(cfg.outcomes_path)
+    if not dry_run:
+        write_taste_scorecard_md(cfg.outcomes_path, cfg.hypotheses_path, cfg.scorecard_md_path)
     state["last_poll_ts"] = snap.now_ts
     state["last_snapshot"] = {
         "screens_per_hr": snap.screens_per_hr,
@@ -588,6 +607,8 @@ def run_once(
         "total_virgin_gates": snap.total_virgin_gates,
         "failed_virgin_gates": snap.failed_virgin_gates,
         "zero_promo_streak": snap.recent_zero_promo_streak,
+        "taste_outcomes": taste_stats["n_outcomes"],
+        "taste_brier_skill": taste_stats["brier_skill_score"],
         "running_cpu_vms": len(snap.running_cpu_vms),
         "unclaimed_idle_vms": len(snap.unclaimed_idle_vms),
         "active_claims": len(snap.active_claims),

@@ -22,6 +22,14 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fc_taste import (
+    DEFAULT_HYPOTHESES_PATH,
+    DEFAULT_OUTCOMES_PATH,
+    rank_queued_candidates,
+    record_outcome,
+)
+
 VALID_STATES = {
     "screened_pass",
     "queued_virgin",
@@ -210,6 +218,9 @@ def enqueue_candidate(
     hypothesis_id: str = "",
     mechanism_tag: str = "",
     override_reason: str = "",
+    pred_p_pass: Optional[float] = None,
+    pred_delta_elo: Optional[float] = None,
+    predicted_effect: str = "",
     hypotheses_path: Optional[Path] = None,
     note: str = "",
     pid: Optional[int] = None,
@@ -251,6 +262,9 @@ def enqueue_candidate(
         "hypothesis_id": hypothesis_id,
         "mechanism_tag": mechanism_tag,
         "override_reason": override_reason,
+        "pred_p_pass": pred_p_pass,
+        "pred_delta_elo": pred_delta_elo,
+        "predicted_effect": predicted_effect,
         "screen_metrics": screen_metrics or {},
         "note": note,
         "updated_ts": now_ts,
@@ -277,22 +291,25 @@ def transition_candidate(
     seed_panel: str = "",
     note: str = "",
     gate_metrics: Optional[Dict[str, Any]] = None,
+    outcomes_path: Optional[Path] = None,
+    hypotheses_path: Optional[Path] = None,
     pid: Optional[int] = None,
     ttl_sec: float = DEFAULT_GATE_TTL_SEC,
     expires_ts: Optional[float] = None,
     now_ts: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Transition an existing candidate to a new durable state, preserving pinned hashes."""
+    """Transition an existing candidate to a new durable state, preserving pinned hashes & auto-logging taste outcomes."""
     if new_state not in VALID_STATES:
         raise ValueError(f"Invalid candidate state {new_state!r}")
     latest = get_latest_candidates(queue_path)
     prev = latest.get(candidate_id)
     if prev is None:
         raise KeyError(f"Candidate {candidate_id!r} not found in {queue_path}")
+    prev_state = str(prev.get("state", ""))
     merged_metrics = dict(prev.get("screen_metrics", {}))
     if gate_metrics:
         merged_metrics.update(gate_metrics)
-    return enqueue_candidate(
+    rec = enqueue_candidate(
         queue_path,
         candidate_id=candidate_id,
         checkpoint_path=str(prev.get("checkpoint_path", "")),
@@ -305,6 +322,9 @@ def transition_candidate(
         hypothesis_id=str(prev.get("hypothesis_id", "")),
         mechanism_tag=str(prev.get("mechanism_tag", "")),
         override_reason=str(prev.get("override_reason", "")),
+        pred_p_pass=prev.get("pred_p_pass"),
+        pred_delta_elo=prev.get("pred_delta_elo"),
+        predicted_effect=str(prev.get("predicted_effect", "")),
         screen_metrics=merged_metrics,
         note=note,
         pid=pid,
@@ -312,6 +332,17 @@ def transition_candidate(
         expires_ts=expires_ts,
         now_ts=now_ts,
     )
+    eff_outcomes = outcomes_path if outcomes_path is not None else (queue_path.parent / "taste_outcomes.jsonl")
+    record_outcome(
+        eff_outcomes,
+        hypotheses_path,
+        candidate_rec=rec,
+        prev_state=prev_state,
+        new_state=new_state,
+        gate_metrics=gate_metrics,
+        now_ts=now_ts,
+    )
+    return rec
 
 
 def get_latest_candidates(queue_path: Path) -> Dict[str, Dict[str, Any]]:
@@ -391,7 +422,7 @@ def summarize_candidate_queue(
             promoted.append(cid)
         elif st == "rejected":
             rejected.append(cid)
-    queued.sort(key=lambda r: float(r.get("updated_ts", 0.0)))
+    queued = rank_queued_candidates(queued, queue_path.parent / "taste_outcomes.jsonl")
     return {
         "total": len(latest),
         "queued": queued,
@@ -432,7 +463,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_e.add_argument("--hypothesis-id", default="")
     p_e.add_argument("--mechanism-tag", default="")
     p_e.add_argument("--override-reason", default="")
-    p_e.add_argument("--hypotheses-path", type=Path, default=Path("/home/guido/civ/experiments/hypotheses.jsonl"))
+    p_e.add_argument("--pred-p-pass", type=float, default=None)
+    p_e.add_argument("--pred-delta-elo", type=float, default=None)
+    p_e.add_argument("--predicted-effect", default="")
+    p_e.add_argument("--hypotheses-path", type=Path, default=DEFAULT_HYPOTHESES_PATH)
     p_e.add_argument("--metrics-json", default="{}")
     p_e.add_argument("--note", default="")
     p_e.add_argument("--pid", type=int, default=None)
@@ -444,6 +478,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_t.add_argument("--owner", default="")
     p_t.add_argument("--panel", default="")
     p_t.add_argument("--note", default="")
+    p_t.add_argument("--gate-metrics-json", default="{}")
+    p_t.add_argument("--outcomes-path", type=Path, default=None)
+    p_t.add_argument("--hypotheses-path", type=Path, default=DEFAULT_HYPOTHESES_PATH)
     p_t.add_argument("--pid", type=int, default=None)
     p_t.add_argument("--ttl", type=float, default=DEFAULT_GATE_TTL_SEC)
 
@@ -475,6 +512,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             hypothesis_id=args.hypothesis_id,
             mechanism_tag=args.mechanism_tag,
             override_reason=args.override_reason,
+            pred_p_pass=args.pred_p_pass,
+            pred_delta_elo=args.pred_delta_elo,
+            predicted_effect=args.predicted_effect,
             hypotheses_path=args.hypotheses_path if args.hypotheses_path.exists() else None,
             screen_metrics=json.loads(args.metrics_json),
             note=args.note,
@@ -491,6 +531,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             owner=args.owner,
             seed_panel=args.panel,
             note=args.note,
+            gate_metrics=json.loads(args.gate_metrics_json),
+            outcomes_path=args.outcomes_path,
+            hypotheses_path=args.hypotheses_path if args.hypotheses_path.exists() else None,
             pid=args.pid,
             ttl_sec=args.ttl,
         )
