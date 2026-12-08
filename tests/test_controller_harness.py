@@ -1180,3 +1180,37 @@ def test_run_6h_self_profile_and_zero_torch_imports(tmp_path: Path):
     )
     res = subprocess.run([sys.executable, "-c", check_code], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
+
+
+def test_prune_stale_online_rl_shards_preserves_checkpoints_and_fresh_shards(tmp_path: Path):
+    import os
+    from fc_controller_harness import prune_stale_online_rl_shards
+
+    runs_dir = tmp_path / "runs"
+    lin = runs_dir / "online_rl" / "s18_test" / "iter_001"
+    lin.mkdir(parents=True)
+    old_fct1 = lin / "g1.fct1"
+    old_npz = lin / "batch.npz"
+    fresh_npz = lin / "fresh.npz"
+    ckpt = lin / "pi_1.cvfc"
+    manifest = lin / "manifest.json"
+    for fp in (old_fct1, old_npz, fresh_npz, ckpt, manifest):
+        fp.write_bytes(b"x" * 1024)
+
+    now = 1_765_000_000.0
+    os.utime(old_fct1, (now - 10_000, now - 10_000))
+    os.utime(old_npz, (now - 10_000, now - 10_000))
+    os.utime(ckpt, (now - 10_000, now - 10_000))
+    os.utime(manifest, (now - 10_000, now - 10_000))
+    os.utime(fresh_npz, (now - 300, now - 300))
+
+    # Above threshold -> does nothing
+    r_ok = prune_stale_online_rl_shards(runs_dir, min_free_gb=25.0, now_ts=now, free_gb_override=50.0)
+    assert r_ok["pruned_files"] == 0
+    assert old_fct1.exists() and old_npz.exists()
+
+    # Below threshold -> prunes only stale raw .fct1/.npz, keeps .cvfc, manifest.json, and fresh .npz
+    r_low = prune_stale_online_rl_shards(runs_dir, min_free_gb=25.0, now_ts=now, free_gb_override=12.0)
+    assert r_low["pruned_files"] == 2
+    assert not old_fct1.exists() and not old_npz.exists()
+    assert fresh_npz.exists() and ckpt.exists() and manifest.exists()

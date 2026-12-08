@@ -1774,6 +1774,69 @@ def _build_snapshot_summary(
     }
 
 
+def prune_stale_online_rl_shards(
+    runs_dir: Path,
+    *,
+    min_free_gb: float = 25.0,
+    max_age_sec: float = 7200.0,
+    now_ts: Optional[float] = None,
+    free_gb_override: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Auto-prune old raw .fct1/.npz shards under runs/online_rl/ if disk free < min_free_gb.
+
+    Never deletes .cvfc checkpoints, manifest.json, or files newer than max_age_sec.
+    """
+    now = time.time() if now_ts is None else float(now_ts)
+    try:
+        free_gb = (
+            float(free_gb_override)
+            if free_gb_override is not None
+            else shutil.disk_usage(str(runs_dir if runs_dir.exists() else runs_dir.parent)).free / (1024.0 ** 3)
+        )
+    except OSError:
+        return {"free_gb": None, "pruned_files": 0, "freed_mb": 0.0}
+
+    if free_gb >= float(min_free_gb):
+        return {"free_gb": round(free_gb, 2), "pruned_files": 0, "freed_mb": 0.0}
+
+    online_dir = runs_dir / "online_rl"
+    if not online_dir.is_dir():
+        return {"free_gb": round(free_gb, 2), "pruned_files": 0, "freed_mb": 0.0}
+
+    pruned = 0
+    freed_bytes = 0
+    cutoff = now - max(60.0, float(max_age_sec))
+    candidates: List[Tuple[float, Path]] = []
+    for p in online_dir.rglob("*"):
+        if not p.is_file():
+            continue
+        name = p.name.lower()
+        if not (name.endswith(".fct1") or name.endswith(".fct1.zst") or name.endswith(".npz")):
+            continue
+        try:
+            st = p.stat()
+            if st.st_mtime <= cutoff:
+                candidates.append((st.st_mtime, p))
+        except OSError:
+            continue
+
+    candidates.sort(key=lambda item: item[0])
+    for _, fp in candidates:
+        try:
+            sz = fp.stat().st_size
+            fp.unlink()
+            pruned += 1
+            freed_bytes += sz
+        except OSError:
+            continue
+
+    return {
+        "free_gb": round(free_gb, 2),
+        "pruned_files": pruned,
+        "freed_mb": round(freed_bytes / (1024.0 ** 2), 2),
+    }
+
+
 def run_once(
     cfg: HarnessConfig,
     dry_run: bool = False,
@@ -1891,6 +1954,13 @@ def run_once(
             remaining_budget_usd=remaining_budget,
             budget_halted=budget_blocked,
         )
+        disk_prune = prune_stale_online_rl_shards(cfg.repo_dir / "runs", now_ts=snap.now_ts)
+        if disk_prune.get("pruned_files", 0) > 0:
+            _append_decision(cfg.decisions_path, {
+                "ts": snap.now_ts,
+                "event": "WATCHDOG_DISK_PRUNE",
+                **disk_prune,
+            })
 
     budget_warnings = _emit_budget_pacing_warnings(
         snap.now_ts,
