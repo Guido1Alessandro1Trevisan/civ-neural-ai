@@ -1,0 +1,760 @@
+{
+  "experiment": "gate0_native_v22_hotspot_profile_and_gpu_offload_feasibility",
+  "timestamp_utc": "2026-12-08T03:10:22.620404+00:00",
+  "vm": {
+    "name": "civ5-rl-big-e1",
+    "zone": "us-east1-c",
+    "project": "reinforcenow",
+    "machine_type": "n2-highcpu-96",
+    "provisioning": "SPOT",
+    "vcpus": 96,
+    "physical_cores": 48,
+    "sockets": 2,
+    "cpu_model": "Intel(R) Xeon(R) CPU @ 2.60GHz (Family 6 Model 106 Ice Lake, AVX2+AVX512)",
+    "kernel": "7.0.0-1018-gcp",
+    "verified_terminated_after_run": true
+  },
+  "binary_and_weights": {
+    "binary_path": "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v22-avx2",
+    "binary_sha256": "610ea0d8fdfce1d125be16ed1ce5c97bf12359725e6fce3f525f5e8a08629ac2",
+    "binary_size_bytes": 26592880,
+    "binary_file_info": "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v22-avx2: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, for GNU/Linux 3.2.0, BuildID[sha1]=133f5b92d9296552a6cf7c0e14b2c5b44cf7804b, not stripped",
+    "weights_path_on_vm": "/tmp/v22_gate0/v20_u50.cvfc",
+    "weights_sha256": "9862d2fdecea4ab0e5bbf439cc0c543ac43bd7d1e910f8e66e472bdb67fe4eea",
+    "weights_size_bytes": 8777896,
+    "weights_cvfc_header_u32": [
+      1,
+      0,
+      128,
+      4,
+      6,
+      2,
+      384,
+      384,
+      64,
+      24
+    ],
+    "weights_note": "cf_trade_plus_sci_safe_c6.cvfc (Arm D) was not present on civ5-rl-big-e1 or local disk (lives on train-1, which was strictly untouched). Used v20_u50.cvfc (8,777,896 bytes, identical CVFC v1 PureCivFormer Deep-128 architecture: d_model=128, n_heads=4, L_world=6, L_act=2, d_ff=384, identical tensor shapes and FLOPs per decision).",
+    "strict_audit_verified": {
+      "cp_leak_workload_a": 0,
+      "neural_ownership_pct_workload_a": 100.0,
+      "neural_orders_workload_a": 1914,
+      "cp_leak_workload_b": 0,
+      "neural_ownership_pct_workload_b": 100.0,
+      "neural_orders_workload_b": 535
+    },
+    "game_config": {
+      "map": "Pangaea.lua",
+      "size": "WORLDSIZE_SMALL",
+      "speed": "GAMESPEED_QUICK",
+      "players": 6,
+      "mode": "1v5 Deity (CIV5_FULL_CONTROL_MASK=1, CIV5_NN_OPPONENT_HANDICAP=HANDICAP_DEITY)",
+      "seed": 890001,
+      "midgame_save_turn": 55,
+      "midgame_save_size_bytes": 14000095,
+      "ld_preload": "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"
+    }
+  },
+  "workload_a_200t_deity_1v5": {
+    "turns": "T0->T200",
+    "wall_s_perf_fp": 339.641,
+    "ms_per_turn": 1698.2,
+    "p0_alive_at_t200": 1,
+    "p0_alive_turns": 135,
+    "all_civs_units_at_t200": 628,
+    "profile": {
+      "samples": "316K",
+      "event": "task-clock:ppp",
+      "event_count_approx": 316711711395,
+      "symbols_above_0_02_pct": 471,
+      "parsed_self_pct_sum": 91.74,
+      "unlisted_long_tail_below_0_02_pct": 8.26,
+      "inclusive_children_available": false,
+      "inclusive_children_note": "Binary civ5-headless-fc-pure-v22-avx2 was compiled with Clang -O3 default -fomit-frame-pointer and without DWARF unwind tables; both --call-graph fp and --call-graph dwarf,8192 verified that frame pointers inside civ5-headless do not unwind. Self % from 999 Hz task-clock:ppp is exact (316K samples on Workload A, 30K samples on Workload B); inclusive_pct is null rather than estimated.",
+      "buckets_self_pct": {
+        "tactical_tile_scoring_narrow": 9.95,
+        "tactical_tree_search_and_state": 17.21,
+        "tactical_ai_combined": 27.16,
+        "astar_pathfinding": 15.15,
+        "purecivformer_neural_inference": 0.7,
+        "game_rule_state_execution": 41.17,
+        "lua_sqlite_memory_other": 7.56,
+        "unlisted_long_tail_lt_0_02_pct": 8.26
+      },
+      "bucket_symbol_counts": {
+        "tactical_tile_scoring_narrow": 15,
+        "tactical_tree_search_and_state": 55,
+        "game_rule_state_execution": 287,
+        "astar_pathfinding": 48,
+        "lua_sqlite_memory_other": 63,
+        "purecivformer_neural_inference": 3
+      },
+      "amdahl_ceilings_infinite_offload_zero_overhead": {
+        "top1_single_function": {
+          "symbol": "ScorePlotForMove(SUnitStats const&, CvTacticalPlot const*, CvTacticalPosition const&, eUnitMoveEvalMode)",
+          "self_pct": 4.17,
+          "max_speedup_x": 1.0435
+        },
+        "tactical_tile_scoring_narrow": {
+          "self_pct": 9.95,
+          "max_speedup_x": 1.1105
+        },
+        "tactical_ai_combined_narrow_plus_tree_search": {
+          "self_pct": 27.16,
+          "max_speedup_x": 1.3729
+        },
+        "tactical_ai_plus_astar_plus_neural_upper_bound": {
+          "self_pct": 43.01,
+          "max_speedup_x": 1.7547
+        }
+      },
+      "top_25_functions": [
+        {
+          "rank": 1,
+          "self_pct": 4.17,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "tactical_tile_scoring_narrow",
+          "symbol": "ScorePlotForMove(SUnitStats const&, CvTacticalPlot const*, CvTacticalPosition const&, eUnitMoveEvalMode)"
+        },
+        {
+          "rank": 2,
+          "self_pct": 3.57,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "tactical_tile_scoring_narrow",
+          "symbol": "std::__1::__hash_const_iterator<std::__1::__hash_node<std::__1::__hash_value_type<DefendKey, int>, void*>*> std::__1::__hash_table<std::__1::__hash_value_type<DefendKey, int>, std::__1::__unordered_map_hasher<DefendKey, std::__1::__hash_value_type<DefendKey, int>, DefendKeyHash, std::__1::equal_to<DefendKey>, true>, std::__1::__unordered_map_equal<DefendKey, std::__1::__hash_value_type<DefendKey, int>, std::__1::equal_to<DefendKey>, DefendKeyHash, true>, std::__1::allocator<std::__1::__hash_value_type<DefendKey, int> > >::find<DefendKey>(DefendKey const&) const"
+        },
+        {
+          "rank": 3,
+          "self_pct": 3.06,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "tactical_tree_search_and_state",
+          "symbol": "CvTacticalPosition::getPreferredAssignmentsForUnit(SUnitStats const&, int) const"
+        },
+        {
+          "rank": 4,
+          "self_pct": 2.89,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "game_rule_state_execution",
+          "symbol": "CvPlayer::getUnit(int) const"
+        },
+        {
+          "rank": 5,
+          "self_pct": 2.2,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "tactical_tree_search_and_state",
+          "symbol": "positionIsEquivalent(CvBasePosition const*, CvBasePosition const*)"
+        },
+        {
+          "rank": 6,
+          "self_pct": 2.07,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "astar_pathfinding",
+          "symbol": "ReachablePlots::find(int)"
+        },
+        {
+          "rank": 7,
+          "self_pct": 1.77,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "game_rule_state_execution",
+          "symbol": "CvPlayerAI::getPlayer(PlayerTypes)"
+        },
+        {
+          "rank": 8,
+          "self_pct": 1.53,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "game_rule_state_execution",
+          "symbol": "CvUnitEntry::GetResourceQuantityRequirement(int) const"
+        },
+        {
+          "rank": 9,
+          "self_pct": 1.47,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "astar_pathfinding",
+          "symbol": "CvUnitMovement::GetCostsForMove(CvUnit const*, CvPlot const*, CvPlot const*, int, int)"
+        },
+        {
+          "rank": 10,
+          "self_pct": 1.37,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "game_rule_state_execution",
+          "symbol": "plotDistance(CvPlot const&, CvPlot const&)"
+        },
+        {
+          "rank": 11,
+          "self_pct": 1.26,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "astar_pathfinding",
+          "symbol": "std::__1::pair<std::__1::__hash_iterator<std::__1::__hash_node<std::__1::__hash_value_type<DomainTypes, ReachablePlots>, void*>*>, bool> std::__1::__hash_table<std::__1::__hash_value_type<DomainTypes, ReachablePlots>, std::__1::__unordered_map_hasher<DomainTypes, std::__1::__hash_value_type<DomainTypes, ReachablePlots>, std::__1::hash<DomainTypes>, std::__1::equal_to<DomainTypes>, true>, std::__1::__unordered_map_equal<DomainTypes, std::__1::__hash_value_type<DomainTypes, ReachablePlots>, std::__1::equal_to<DomainTypes>, std::__1::hash<DomainTypes>, true>, std::__1::allocator<std::__1::__hash_value_type<DomainTypes, ReachablePlots> > >::__emplace_unique_key_args<DomainTypes, std::__1::piecewise_construct_t const&, std::__1::tuple<DomainTypes const&>, std::__1::tuple<> >(DomainTypes const&, std::__1::piecewise_construct_t const&, std::__1::tuple<DomainTypes const&>&&, std::__1::tuple<>&&)"
+        },
+        {
+          "rank": 12,
+          "self_pct": 1.18,
+          "inclusive_pct": null,
+          "dso": "libmimalloc.so.2.1",
+          "bucket": "lua_sqlite_memory_other",
+          "symbol": "mi_heap_alloc_new"
+        },
+        {
+          "rank": 13,
+          "self_pct": 1.13,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "game_rule_state_execution",
+          "symbol": "void std::__1::vector<TradeConnectionPlot, std::__1::allocator<TradeConnectionPlot> >::__assign_with_size[abi:ne190107]<TradeConnectionPlot*, TradeConnectionPlot*>(TradeConnectionPlot*, TradeConnectionPlot*, long)"
+        },
+        {
+          "rank": 14,
+          "self_pct": 1.1,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "tactical_tree_search_and_state",
+          "symbol": "tacticalPositionIsEquivalentToAnyChild(CvTacticalPosition const*, CvTacticalPosition const*)"
+        },
+        {
+          "rank": 15,
+          "self_pct": 1.06,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "tactical_tree_search_and_state",
+          "symbol": "void std::__1::vector<CvTacticalPlot, std::__1::allocator<CvTacticalPlot> >::__assign_with_size[abi:ne190107]<CvTacticalPlot*, CvTacticalPlot*>(CvTacticalPlot*, CvTacticalPlot*, long)"
+        },
+        {
+          "rank": 16,
+          "self_pct": 0.96,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "game_rule_state_execution",
+          "symbol": "void std::__1::vector<std::__1::pair<UnitClassTypes, int>, std::__1::allocator<std::__1::pair<UnitClassTypes, int> > >::__assign_with_size[abi:ne190107]<std::__1::pair<UnitClassTypes, int>*, std::__1::pair<UnitClassTypes, int>*>(std::__1::pair<UnitClassTypes, int>*, std::__1::pair<UnitClassTypes, int>*, long)"
+        },
+        {
+          "rank": 17,
+          "self_pct": 0.96,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "tactical_tree_search_and_state",
+          "symbol": "CvTacticalPosition::makeNextAssignments(int, int, CvTactPosStorage&, std::__1::vector<CvTacticalPosition*, std::__1::allocator<CvTacticalPosition*> >&, std::__1::vector<CvTacticalPosition*, std::__1::allocator<CvTacticalPosition*> >&, CvBasePosition::PrPositionSortHeapGeneration const&, std::__1::vector<CvUnit const*, std::__1::allocator<CvUnit const*> > const&, int*)"
+        },
+        {
+          "rank": 18,
+          "self_pct": 0.93,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "astar_pathfinding",
+          "symbol": "CvUnit::canEnterTerrain(CvPlot const&, int) const"
+        },
+        {
+          "rank": 19,
+          "self_pct": 0.9,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "game_rule_state_execution",
+          "symbol": "CvTeam::getTeam(TeamTypes)"
+        },
+        {
+          "rank": 20,
+          "self_pct": 0.85,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "lua_sqlite_memory_other",
+          "symbol": "std::__1::pair<std::__1::__hash_iterator<std::__1::__hash_node<std::__1::__hash_value_type<int, unsigned short>, void*>*>, bool> std::__1::__hash_table<std::__1::__hash_value_type<int, unsigned short>, std::__1::__unordered_map_hasher<int, std::__1::__hash_value_type<int, unsigned short>, std::__1::hash<int>, std::__1::equal_to<int>, true>, std::__1::__unordered_map_equal<int, std::__1::__hash_value_type<int, unsigned short>, std::__1::equal_to<int>, std::__1::hash<int>, true>, std::__1::allocator<std::__1::__hash_value_type<int, unsigned short> > >::__emplace_unique_key_args<int, std::__1::piecewise_construct_t const&, std::__1::tuple<int const&>, std::__1::tuple<> >(int const&, std::__1::piecewise_construct_t const&, std::__1::tuple<int const&>&&, std::__1::tuple<>&&)"
+        },
+        {
+          "rank": 21,
+          "self_pct": 0.85,
+          "inclusive_pct": null,
+          "dso": "libc.so.6",
+          "bucket": "lua_sqlite_memory_other",
+          "symbol": "0x00000000001986a5"
+        },
+        {
+          "rank": 22,
+          "self_pct": 0.81,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "astar_pathfinding",
+          "symbol": "UpdateNodeCacheData(CvAStarNode*, CvUnit const*, CvAStar const*)"
+        },
+        {
+          "rank": 23,
+          "self_pct": 0.79,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "astar_pathfinding",
+          "symbol": "CvAStar::SiftDownOpenNode(int)"
+        },
+        {
+          "rank": 24,
+          "self_pct": 0.79,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "astar_pathfinding",
+          "symbol": "PathValid(CvAStarNode const*, CvAStarNode const*, SPathFinderUserData const&, CvAStar const*)"
+        },
+        {
+          "rank": 25,
+          "self_pct": 0.79,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "astar_pathfinding",
+          "symbol": "CvUnitMovement::IsSlowedByZOC(CvUnit const*, CvPlot const*, CvPlot const*)"
+        }
+      ]
+    },
+    "dwarf_crosscheck_top5_self_pct": [
+      {
+        "symbol": "ScorePlotForMove(SUnitStats const&, CvTacticalPlot const*, CvTacticalPosition const&, eUnitMoveEvalMode)",
+        "self_pct": 4.19
+      },
+      {
+        "symbol": "std::__1::__hash_const_iterator<std::__1::__hash_node<std::__1::__hash_value_type<DefendKey, int>, void*>*> std::__1::__hash_table<std::__1::__hash_value_type<DefendKey, int>, std::__1::__unordered_map_hasher<DefendKey, std::__1::__hash_value_type<DefendKey, int>, DefendKeyHash, std::__1::equal_to<DefendKey>, true>, std::__1::__unordered_map_equal<DefendKey, std::__1::__hash_value_type<DefendKey, int>, std::__1::equal_to<DefendKey>, DefendKeyHash, true>, std::__1::allocator<std::__1::__hash_value_type<DefendKey, int> > >::find<DefendKey>(DefendKey const&) const",
+        "self_pct": 3.65
+      },
+      {
+        "symbol": "CvTacticalPosition::getPreferredAssignmentsForUnit(SUnitStats const&, int) const",
+        "self_pct": 3.13
+      },
+      {
+        "symbol": "CvPlayer::getUnit(int) const",
+        "self_pct": 2.92
+      },
+      {
+        "symbol": "positionIsEquivalent(CvBasePosition const*, CvBasePosition const*)",
+        "self_pct": 2.3
+      }
+    ]
+  },
+  "workload_b_30t_branch_t55_to_t85": {
+    "turns": "T55->T85 (30 turns)",
+    "p0_alive_all_31_rows": true,
+    "all_civs_units_at_t85": 387,
+    "single_core_1t_load_plus_step_s": 1.2292,
+    "single_core_clean_reps_s": [
+      33.1042,
+      33.0553,
+      33.1172
+    ],
+    "single_core_clean_mean_s": 33.0922,
+    "single_core_ms_per_turn": 1103.07,
+    "single_core_branches_per_sec": 0.03022,
+    "perf_fp_wall_s": 34.315,
+    "perf_fp_overhead_pct": 3.7,
+    "profile": {
+      "samples": "30K",
+      "event": "task-clock:ppp",
+      "event_count_approx": 30411411381,
+      "symbols_above_0_02_pct": 489,
+      "parsed_self_pct_sum": 90.65,
+      "unlisted_long_tail_below_0_02_pct": 9.35,
+      "inclusive_children_available": false,
+      "inclusive_children_note": "Binary civ5-headless-fc-pure-v22-avx2 was compiled with Clang -O3 default -fomit-frame-pointer and without DWARF unwind tables; both --call-graph fp and --call-graph dwarf,8192 verified that frame pointers inside civ5-headless do not unwind. Self % from 999 Hz task-clock:ppp is exact (316K samples on Workload A, 30K samples on Workload B); inclusive_pct is null rather than estimated.",
+      "buckets_self_pct": {
+        "tactical_tile_scoring_narrow": 8.85,
+        "tactical_tree_search_and_state": 19.86,
+        "tactical_ai_combined": 28.71,
+        "astar_pathfinding": 11.97,
+        "purecivformer_neural_inference": 2.13,
+        "game_rule_state_execution": 38.81,
+        "lua_sqlite_memory_other": 9.03,
+        "unlisted_long_tail_lt_0_02_pct": 9.35
+      },
+      "bucket_symbol_counts": {
+        "tactical_tile_scoring_narrow": 16,
+        "game_rule_state_execution": 289,
+        "tactical_tree_search_and_state": 56,
+        "astar_pathfinding": 41,
+        "purecivformer_neural_inference": 5,
+        "lua_sqlite_memory_other": 82
+      },
+      "amdahl_ceilings_infinite_offload_zero_overhead": {
+        "top1_single_function": {
+          "symbol": "ScorePlotForMove(SUnitStats const&, CvTacticalPlot const*, CvTacticalPosition const&, eUnitMoveEvalMode)",
+          "self_pct": 3.41,
+          "max_speedup_x": 1.0353
+        },
+        "tactical_tile_scoring_narrow": {
+          "self_pct": 8.85,
+          "max_speedup_x": 1.0971
+        },
+        "tactical_ai_combined_narrow_plus_tree_search": {
+          "self_pct": 28.71,
+          "max_speedup_x": 1.4027
+        },
+        "tactical_ai_plus_astar_plus_neural_upper_bound": {
+          "self_pct": 42.81,
+          "max_speedup_x": 1.7486
+        }
+      },
+      "top_25_functions": [
+        {
+          "rank": 1,
+          "self_pct": 3.41,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "tactical_tile_scoring_narrow",
+          "symbol": "ScorePlotForMove(SUnitStats const&, CvTacticalPlot const*, CvTacticalPosition const&, eUnitMoveEvalMode)"
+        },
+        {
+          "rank": 2,
+          "self_pct": 3.11,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "tactical_tile_scoring_narrow",
+          "symbol": "std::__1::__hash_const_iterator<std::__1::__hash_node<std::__1::__hash_value_type<DefendKey, int>, void*>*> std::__1::__hash_table<std::__1::__hash_value_type<DefendKey, int>, std::__1::__unordered_map_hasher<DefendKey, std::__1::__hash_value_type<DefendKey, int>, DefendKeyHash, std::__1::equal_to<DefendKey>, true>, std::__1::__unordered_map_equal<DefendKey, std::__1::__hash_value_type<DefendKey, int>, std::__1::equal_to<DefendKey>, DefendKeyHash, true>, std::__1::allocator<std::__1::__hash_value_type<DefendKey, int> > >::find<DefendKey>(DefendKey const&) const"
+        },
+        {
+          "rank": 3,
+          "self_pct": 3.07,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "game_rule_state_execution",
+          "symbol": "CvPlayer::getUnit(int) const"
+        },
+        {
+          "rank": 4,
+          "self_pct": 2.69,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "tactical_tree_search_and_state",
+          "symbol": "positionIsEquivalent(CvBasePosition const*, CvBasePosition const*)"
+        },
+        {
+          "rank": 5,
+          "self_pct": 2.54,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "tactical_tree_search_and_state",
+          "symbol": "CvTacticalPosition::getPreferredAssignmentsForUnit(SUnitStats const&, int) const"
+        },
+        {
+          "rank": 6,
+          "self_pct": 1.65,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "game_rule_state_execution",
+          "symbol": "CvPlayerAI::getPlayer(PlayerTypes)"
+        },
+        {
+          "rank": 7,
+          "self_pct": 1.6,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "astar_pathfinding",
+          "symbol": "ReachablePlots::find(int)"
+        },
+        {
+          "rank": 8,
+          "self_pct": 1.46,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "tactical_tree_search_and_state",
+          "symbol": "tacticalPositionIsEquivalentToAnyChild(CvTacticalPosition const*, CvTacticalPosition const*)"
+        },
+        {
+          "rank": 9,
+          "self_pct": 1.43,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "purecivformer_neural_inference",
+          "symbol": "CivFCNet::kernels::SgemmRowMajor(float const*, float const*, float const*, float*, int, int, int, int, int, int, bool)"
+        },
+        {
+          "rank": 10,
+          "self_pct": 1.31,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "game_rule_state_execution",
+          "symbol": "plotDistance(CvPlot const&, CvPlot const&)"
+        },
+        {
+          "rank": 11,
+          "self_pct": 1.27,
+          "inclusive_pct": null,
+          "dso": "libmimalloc.so.2.1",
+          "bucket": "lua_sqlite_memory_other",
+          "symbol": "mi_heap_alloc_new"
+        },
+        {
+          "rank": 12,
+          "self_pct": 1.24,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "game_rule_state_execution",
+          "symbol": "void std::__1::vector<TradeConnectionPlot, std::__1::allocator<TradeConnectionPlot> >::__assign_with_size[abi:ne190107]<TradeConnectionPlot*, TradeConnectionPlot*>(TradeConnectionPlot*, TradeConnectionPlot*, long)"
+        },
+        {
+          "rank": 13,
+          "self_pct": 1.22,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "tactical_tree_search_and_state",
+          "symbol": "void std::__1::vector<CvTacticalPlot, std::__1::allocator<CvTacticalPlot> >::__assign_with_size[abi:ne190107]<CvTacticalPlot*, CvTacticalPlot*>(CvTacticalPlot*, CvTacticalPlot*, long)"
+        },
+        {
+          "rank": 14,
+          "self_pct": 1.15,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "tactical_tree_search_and_state",
+          "symbol": "CvTacticalPosition::makeNextAssignments(int, int, CvTactPosStorage&, std::__1::vector<CvTacticalPosition*, std::__1::allocator<CvTacticalPosition*> >&, std::__1::vector<CvTacticalPosition*, std::__1::allocator<CvTacticalPosition*> >&, CvBasePosition::PrPositionSortHeapGeneration const&, std::__1::vector<CvUnit const*, std::__1::allocator<CvUnit const*> > const&, int*)"
+        },
+        {
+          "rank": 15,
+          "self_pct": 1.14,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "astar_pathfinding",
+          "symbol": "std::__1::pair<std::__1::__hash_iterator<std::__1::__hash_node<std::__1::__hash_value_type<DomainTypes, ReachablePlots>, void*>*>, bool> std::__1::__hash_table<std::__1::__hash_value_type<DomainTypes, ReachablePlots>, std::__1::__unordered_map_hasher<DomainTypes, std::__1::__hash_value_type<DomainTypes, ReachablePlots>, std::__1::hash<DomainTypes>, std::__1::equal_to<DomainTypes>, true>, std::__1::__unordered_map_equal<DomainTypes, std::__1::__hash_value_type<DomainTypes, ReachablePlots>, std::__1::equal_to<DomainTypes>, std::__1::hash<DomainTypes>, true>, std::__1::allocator<std::__1::__hash_value_type<DomainTypes, ReachablePlots> > >::__emplace_unique_key_args<DomainTypes, std::__1::piecewise_construct_t const&, std::__1::tuple<DomainTypes const&>, std::__1::tuple<> >(DomainTypes const&, std::__1::piecewise_construct_t const&, std::__1::tuple<DomainTypes const&>&&, std::__1::tuple<>&&)"
+        },
+        {
+          "rank": 16,
+          "self_pct": 1.14,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "astar_pathfinding",
+          "symbol": "CvUnitMovement::GetCostsForMove(CvUnit const*, CvPlot const*, CvPlot const*, int, int)"
+        },
+        {
+          "rank": 17,
+          "self_pct": 1.03,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "game_rule_state_execution",
+          "symbol": "CvUnitEntry::GetResourceQuantityRequirement(int) const"
+        },
+        {
+          "rank": 18,
+          "self_pct": 0.97,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "game_rule_state_execution",
+          "symbol": "CvTargeting::CanSeeDisplacementPlot(int, int, int, int, int)"
+        },
+        {
+          "rank": 19,
+          "self_pct": 0.94,
+          "inclusive_pct": null,
+          "dso": "libc.so.6",
+          "bucket": "lua_sqlite_memory_other",
+          "symbol": "0x00000000001986a5"
+        },
+        {
+          "rank": 20,
+          "self_pct": 0.88,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "astar_pathfinding",
+          "symbol": "CvUnit::canEnterTerrain(CvPlot const&, int) const"
+        },
+        {
+          "rank": 21,
+          "self_pct": 0.87,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "game_rule_state_execution",
+          "symbol": "void std::__1::vector<std::__1::pair<UnitClassTypes, int>, std::__1::allocator<std::__1::pair<UnitClassTypes, int> > >::__assign_with_size[abi:ne190107]<std::__1::pair<UnitClassTypes, int>*, std::__1::pair<UnitClassTypes, int>*>(std::__1::pair<UnitClassTypes, int>*, std::__1::pair<UnitClassTypes, int>*, long)"
+        },
+        {
+          "rank": 22,
+          "self_pct": 0.82,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "tactical_tree_search_and_state",
+          "symbol": "STacticalAssignment::STacticalAssignment(STacticalAssignment const&)"
+        },
+        {
+          "rank": 23,
+          "self_pct": 0.77,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "game_rule_state_execution",
+          "symbol": "CvTeam::getTeam(TeamTypes)"
+        },
+        {
+          "rank": 24,
+          "self_pct": 0.72,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "tactical_tree_search_and_state",
+          "symbol": "void std::__1::vector<STacticalAssignment, std::__1::allocator<STacticalAssignment> >::__assign_with_size[abi:ne190107]<STacticalAssignment*, STacticalAssignment*>(STacticalAssignment*, STacticalAssignment*, long)"
+        },
+        {
+          "rank": 25,
+          "self_pct": 0.71,
+          "inclusive_pct": null,
+          "dso": "civ5-headless-fc-pure-v22-avx2",
+          "bucket": "game_rule_state_execution",
+          "symbol": "CvGlobals::getNumPromotionInfos()"
+        }
+      ]
+    },
+    "dwarf_crosscheck_top5_self_pct": [
+      {
+        "symbol": "ScorePlotForMove(SUnitStats const&, CvTacticalPlot const*, CvTacticalPosition const&, eUnitMoveEvalMode)",
+        "self_pct": 3.47
+      },
+      {
+        "symbol": "std::__1::__hash_const_iterator<std::__1::__hash_node<std::__1::__hash_value_type<DefendKey, int>, void*>*> std::__1::__hash_table<std::__1::__hash_value_type<DefendKey, int>, std::__1::__unordered_map_hasher<DefendKey, std::__1::__hash_value_type<DefendKey, int>, DefendKeyHash, std::__1::equal_to<DefendKey>, true>, std::__1::__unordered_map_equal<DefendKey, std::__1::__hash_value_type<DefendKey, int>, std::__1::equal_to<DefendKey>, DefendKeyHash, true>, std::__1::allocator<std::__1::__hash_value_type<DefendKey, int> > >::find<DefendKey>(DefendKey const&) const",
+        "self_pct": 3.17
+      },
+      {
+        "symbol": "CvTacticalPosition::getPreferredAssignmentsForUnit(SUnitStats const&, int) const",
+        "self_pct": 2.93
+      },
+      {
+        "symbol": "CvPlayer::getUnit(int) const",
+        "self_pct": 2.91
+      },
+      {
+        "symbol": "positionIsEquivalent(CvBasePosition const*, CvBasePosition const*)",
+        "self_pct": 2.91
+      }
+    ]
+  },
+  "multicore_throughput_and_economics": {
+    "measured_48_concurrent_30t_branches": {
+      "concurrency": 48,
+      "n_branches": 48,
+      "horizon_turns": 30,
+      "expected_end_turn": 85,
+      "succeeded": 48,
+      "p0_alive_end_count": 48,
+      "total_wall_s": 41.4974,
+      "branches_per_sec": 1.1567,
+      "turns_per_sec": 34.7,
+      "per_branch_mean_s": 37.21,
+      "per_branch_p50_s": 36.7993,
+      "per_branch_p95_s": 39.1894,
+      "per_branch_min_s": 35.6097,
+      "per_branch_max_s": 41.4574
+    },
+    "measured_96_concurrent_30t_branches": {
+      "concurrency": 96,
+      "n_branches": 96,
+      "horizon_turns": 30,
+      "expected_end_turn": 85,
+      "succeeded": 96,
+      "p0_alive_end_count": 96,
+      "total_wall_s": 68.1685,
+      "branches_per_sec": 1.4083,
+      "turns_per_sec": 42.25,
+      "per_branch_mean_s": 64.6619,
+      "per_branch_p50_s": 64.3191,
+      "per_branch_p95_s": 66.9702,
+      "per_branch_min_s": 63.026,
+      "per_branch_max_s": 68.045
+    },
+    "smt_gain_96c_vs_48c_pct": 21.75,
+    "a100_reference_usd_per_hr": 3.67,
+    "pricing_scenarios": [
+      {
+        "rate_label": "repo_spot_fleet_baseline_0.50_hr",
+        "cpu_spot_vm_usd_per_hr": 0.5,
+        "at_48_concurrent_physical_cores": {
+          "branches_per_sec": 1.1567,
+          "branches_per_hr": 4164.1,
+          "usd_per_branch": 0.0001201,
+          "branches_per_usd": 8328.2,
+          "a100_3_67_hr_breakeven_whole_vm_speedup_x": 7.34,
+          "a100_required_branches_per_sec_to_breakeven": 8.49
+        },
+        "at_96_concurrent_all_vcpus": {
+          "branches_per_sec": 1.4083,
+          "branches_per_hr": 5069.9,
+          "usd_per_branch": 9.86e-05,
+          "branches_per_usd": 10139.8,
+          "a100_3_67_hr_breakeven_whole_vm_speedup_x": 7.34,
+          "a100_required_branches_per_sec_to_breakeven": 10.337,
+          "a100_12vcpu_host_per_vcpu_speedup_needed_x": 58.72
+        }
+      },
+      {
+        "rate_label": "n2_highcpu_96_spot_70pct_off_ondemand_1.03_hr",
+        "cpu_spot_vm_usd_per_hr": 1.03,
+        "at_48_concurrent_physical_cores": {
+          "branches_per_sec": 1.1567,
+          "branches_per_hr": 4164.1,
+          "usd_per_branch": 0.0002474,
+          "branches_per_usd": 4042.8,
+          "a100_3_67_hr_breakeven_whole_vm_speedup_x": 3.563,
+          "a100_required_branches_per_sec_to_breakeven": 4.121
+        },
+        "at_96_concurrent_all_vcpus": {
+          "branches_per_sec": 1.4083,
+          "branches_per_hr": 5069.9,
+          "usd_per_branch": 0.0002032,
+          "branches_per_usd": 4922.2,
+          "a100_3_67_hr_breakeven_whole_vm_speedup_x": 3.563,
+          "a100_required_branches_per_sec_to_breakeven": 5.018,
+          "a100_12vcpu_host_per_vcpu_speedup_needed_x": 28.5
+        }
+      },
+      {
+        "rate_label": "n2_highcpu_96_spot_mean_us_east1_1.36_hr",
+        "cpu_spot_vm_usd_per_hr": 1.36,
+        "at_48_concurrent_physical_cores": {
+          "branches_per_sec": 1.1567,
+          "branches_per_hr": 4164.1,
+          "usd_per_branch": 0.0003266,
+          "branches_per_usd": 3061.9,
+          "a100_3_67_hr_breakeven_whole_vm_speedup_x": 2.699,
+          "a100_required_branches_per_sec_to_breakeven": 3.121
+        },
+        "at_96_concurrent_all_vcpus": {
+          "branches_per_sec": 1.4083,
+          "branches_per_hr": 5069.9,
+          "usd_per_branch": 0.0002683,
+          "branches_per_usd": 3727.9,
+          "a100_3_67_hr_breakeven_whole_vm_speedup_x": 2.699,
+          "a100_required_branches_per_sec_to_breakeven": 3.8,
+          "a100_12vcpu_host_per_vcpu_speedup_needed_x": 21.59
+        }
+      }
+    ]
+  },
+  "cpp_static_offload_feasibility_audit": {
+    "files_inspected": [
+      "build/work/local-headless-src/src-v3-pgo/cpd/CvGameCoreDLL_Expansion2/CvTacticalAI.cpp",
+      "build/work/local-headless-src/src-v3-pgo/cpd/CvGameCoreDLL_Expansion2/CvTacticalAI.h",
+      "build/work/local-headless-src/src-v3-pgo/cpd/CvGameCoreDLL_Expansion2/CvTacticalAnalysisMap.cpp",
+      "build/work/local-headless-src/src-v3-pgo/cpd/CvGameCoreDLL_Expansion2/CvTacticalAnalysisMap.h",
+      "build/work/local-headless-src/src-v3-pgo/cpd/CvGameCoreDLL_Expansion2/CvDangerPlots.cpp",
+      "cpp/policy/CivFullControlNet.h"
+    ],
+    "actual_number_1_hotspot": "ScorePlotForMove -> ScorePlotForCombatUnitMove (CvTacticalAI.cpp:8664-9660) called inside CvTacticalPosition::getPreferredAssignmentsForUnit (CvTacticalAI.cpp:9662-9920)",
+    "offload_blockers_openmp_target_adaptivecpp_cuda": [
+      "Pervasive global singletons and deep pointer-chasing inside inner loop: GC.getMap(), GET_PLAYER(getPlayer()).getUnit(id), pTestPlot->GetAdjacentCity(), pUnit->ActualHealRate(pTestPlot, false), pUnit->getUnitInfo().",
+      "Mutable global heap containers & chained hash tables in inner loop: gAssignmentStorage.peekNext(), gPossibleMoves.push_back(), gTactPosStorage.getDangerCache().findDanger() (std::unordered_map<DefendKey, int, DefendKeyHash> is #2 hotspot at 3.57%/3.11%), gRangeAttackPlotsLookup.",
+      "Stateful sequential beam/tree search: GetNextPosition() deep-copies std::vector<CvTacticalPlot> and std::vector<STacticalAssignment> (1.8-2.3% self), recursively invokes ScorePlotForMove on mutated tempPosition, and runs permutation equivalence checks (positionIsEquivalent + tacticalPositionIsEquivalentToAnyChild = 3.3-4.2% self).",
+      "CvTacticalAnalysisMap and CvDangerPlots (actually <0.2% self in v22!) rely on std::set<CvPlot*>, std::map<int,int>, FFreeListTrashArray unit iteration, and A* pathfinder callbacks (TacticalAIHelpers::GetAllPlotsInReachThisTurn).",
+      "Tiny per-invocation parallelism: reachablePlots per unit is ~5-30 tiles (microseconds), orders of magnitude below PCIe + kernel-launch latency (~5-20 us) unless hundreds of games are rewritten into a lockstep SoA GPU engine."
+    ],
+    "clang_openmp_or_adaptivecpp_direct_offload_possible": false
+  },
+  "gate0_verdict": {
+    "decision": "NO-GO",
+    "step2_a100_microbenchmark_justified": false,
+    "summary_reasons": [
+      "AMDAHL HARD BLOCK: #1 single function (ScorePlotForMove) is only 4.17% (200T) / 3.41% (30T) -> Amdahl ceiling 1.044x / 1.035x. All narrow tactical tile scoring is 9.95% / 8.85% -> Amdahl ceiling 1.110x / 1.097x. Even offloading the ENTIRE Tactical AI (27.16% / 28.71%) yields an Amdahl ceiling of 1.373x / 1.403x, and offloading Tactical AI + A* Pathfinding + PureCivFormer Neural Inference combined (43.01% / 42.81%) caps at 1.755x / 1.749x.",
+      "ECONOMICS HARD BLOCK: One 96-vCPU Spot CPU VM (civ5-rl-big-e1) already delivers 1.4083 real v22 Deep-128 30T branches/sec (5,070 branches/hr) at 96c ($0.000099/branch or 10,140 branches/$ at $0.50/hr; $0.000268/branch or 3,728 branches/$ even at $1.36/hr). An A100 at $3.67/hr requires 2.70x-7.34x whole-VM speedup just to break even (and 21.6x-58.7x per-vCPU speedup on a 12-vCPU a2-highgpu-1g host) \u2014 mathematically impossible under Amdahl's Law.",
+      "NEURAL INFERENCE IS TINY IN 1v5 DEITY: PureCivFormer Deep-128 is only 0.70% (200T) / 2.13% (30T) of v22 CPU cycles; 97.9%-99.3% is native C++ simulation and legacy Deity AI opponents (387-628 units on map).",
+      "STATIC C++ INCOMPATIBILITY: ScorePlotForMove, DefendKey unordered_map, and CvTacticalPosition tree search chase global singletons, STL hash maps/vectors, and recursive mutated state with 5-30 tiles/call \u2014 impossible to offload with Clang OpenMP target or AdaptiveCpp without rewriting the C++ game engine."
+    ],
+    "actionable_cpu_alternatives_revealed_by_profile": [
+      "Replace std::unordered_map<DefendKey, int> (#2 at 3.57%/3.11%) with a flat open-addressed fixed-capacity hash table inside CvTactPosStorage (zero node allocations, L1-resident).",
+      "Optimize ReachablePlots::find(int) (#6/#7 at 2.07%/1.60%) from linear scan / hash lookup to direct plot-index stamp array (O(1) array lookup).",
+      "Eliminate redundant CvTacticalPlot / STacticalAssignment vector deep-copies (2.25%-2.80%) and positionIsEquivalent scans (3.30%-4.15%) in CvTacticalPosition beam search.",
+      "When transitioning from 1v5 legacy Deity opponents to 6-seat neural self-play (or lightweight neural opponents), the 27-29% legacy CP tactical tree search drops dramatically on CPU alone."
+    ]
+  }
+}
