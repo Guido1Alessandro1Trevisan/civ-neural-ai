@@ -148,12 +148,22 @@ def test_promotion_queue_priority_and_mid_gate_interrupt_suppression(tmp_path: P
     trigs_suppressed = evaluate_triggers(snap_running, {"last_fired": {}, "last_audited_failed_gates": 2}, cfg)
     assert trigs_suppressed == []
 
-    # 3. Once gate finishes and fails (failed_virgin_gates incremented) -> event-driven PLATEAU_BREAKER + codex!
-    snap_failed = _make_snap(
+    # 3. Single failed gate does NOT spam the 3-model council (most candidates should lose!)
+    snap_one_fail = _make_snap(
         now_ts=now + 600.0,
         failed_virgin_gates=3,
         recent_zero_promo_streak=3,
-        minutes_since_last_promotion=120.0,
+        minutes_since_last_promotion=130.0,
+        running_gates=[],
+    )
+    assert evaluate_triggers(snap_one_fail, {"last_fired": {"COUNCIL_BACKSTOP": now}, "last_audited_failed_gates": 2}, cfg) == []
+
+    # 4. Once >=3 screen winners fail virgin gates (screen->virgin disconnect) -> diagnostic PLATEAU_BREAKER + codex!
+    snap_failed = _make_snap(
+        now_ts=now + 600.0,
+        failed_virgin_gates=5,
+        recent_zero_promo_streak=5,
+        minutes_since_last_promotion=130.0,
         running_gates=[],
     )
     injected = []

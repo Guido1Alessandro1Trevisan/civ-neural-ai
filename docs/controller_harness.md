@@ -58,10 +58,13 @@ Three structural primitives enforce clean multi-agent coordination without chat 
    - Every fast-screen winner writes a compaction-proof handoff (`candidate_id`, `checkpoint_path`, `checkpoint_sha256`, pinned `engine_sha256`, `baseline_id`, `seed_panel`, `state`: `queued_virgin → running_virgin → queued_rep2 → running_rep2 → promoted | rejected`).
    - Track 6 owns Virgin Gates & 2nd-seed replications and has **first claim on freed VMs** (`PROMOTION_QUEUE_IDLE` alarm fires if winners are queued with `0` running gates).
    - Both sides of every comparison MUST pin the exact same `engine_sha256` (`v22` or `v23`).
-3. **Strict Gate Accounting & Event-Driven Cross-Model Council (No Mid-Gate Interrupts):**
-   - Ledger rows MUST set explicit `record_type` (`virgin_gate`, `replication_gate`, `fast_screen`, `gpu_triage`, `diagnostic`); `parse_ledger` deduplicates by `(candidate, wave_id)` so diagnostics/screens never inflate `zero_promo_streak`.
-   - **Never interrupts in-flight virgin gates:** `PLATEAU_BREAKER` and council checks are suppressed while `running_gates > 0`.
-   - **Event-driven trigger:** When a virgin gate finishes without promotion, the watchdog immediately runs **`codex exec --sandbox read-only`** (and **`claude -p`** when installed) + spawns 2 lean read-only subagents (Bug/Forensics + SOTA/Velocity), backed by a **90-minute backstop** if no gate finishes. Log `ACCEPT` or `FALSIFIED(measured)` in `runs/harness_decisions.jsonl`.
+3. **Strict Gate Accounting & Diagnostic-Only 3-Model Council (HARNESS FROZEN — Stop Expanding Infrastructure!):**
+   - Ledger rows MUST set explicit `record_type` (`virgin_gate`, `replication_gate`, `fast_screen`, `gpu_triage`, `diagnostic`); `parse_ledger` deduplicates by `(candidate, wave_id)`.
+   - **Never interrupts in-flight virgin gates:** `PLATEAU_BREAKER` and councils are suppressed while `running_gates > 0`.
+   - **Diagnostic-only council trigger:** Most experimental candidates should lose — do NOT run a 3-model council after every single failed gate. Trigger **Codex + Claude + Forensics** only when **`>= 3` consecutive screen winners fail virgin gates** (screen→virgin disconnect), on identical-input disagreement / recurring failure across distinct fixes, or on the **120-minute diagnostic backstop**.
+   - **Test the fast screen itself:** Backtest the 18-game fast screen blindly on older checkpoints with known virgin outcomes, and send ~10% of randomly selected rejected candidates through a full fresh-map eval to catch false negatives.
+   - **Exact `v23` baseline & official outcomes:** The moment `v23` lands, re-run & re-cache frozen `Arm D` on that exact `v23` build before scoring any `v23` challenger. **Never use `CIV5_STOP_ON_SEAT0_DEAD=1` in promotion/virgin games** — play every promotion game through to the exact official BNW outcome (including any liberation).
+   - **Judge the harness strictly by 3 metrics:** (1) completed live screens/hr, (2) time from candidate ready → fresh-map verdict, and (3) official King/Deity wins gained & lost vs. `Arm D`.
 
 ---
 

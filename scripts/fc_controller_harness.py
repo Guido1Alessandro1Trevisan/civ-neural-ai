@@ -49,9 +49,10 @@ class HarnessConfig:
     gcp_project: str = "reinforcenow"
     poll_interval_sec: int = 300  # 5 min heartbeat
     idle_nudge_min: float = 5.0
-    plateau_min: float = 60.0
-    plateau_zero_promo_waves: int = 2
-    council_backstop_min: float = 90.0
+    plateau_min: float = 120.0
+    plateau_zero_promo_waves: int = 3
+    council_failed_gates_threshold: int = 3
+    council_backstop_min: float = 120.0
     min_active_subagents: int = 4
     min_unclaimed_idle_vms: int = 6
     alarm_cooldown_min: float = 25.0
@@ -274,10 +275,13 @@ def evaluate_triggers(
             ),
         })
 
-    # 3. Event-Driven Council & Plateau-Breaker (SUPPRESSED while a virgin/replication gate is in flight!)
+    # 3. Diagnostic-Only Council & Plateau-Breaker (SUPPRESSED while a virgin/replication gate is in flight!)
+    # Most candidates should lose; only fire the 3-model council when >=3 new gates fail (screen->virgin disconnect)
+    # or on the 120-minute diagnostic backstop.
     if not gate_running:
         last_audited_failed = int(state.get("last_audited_failed_gates", 0) or 0)
-        new_gate_failed = snap.failed_virgin_gates > last_audited_failed
+        new_failed_gates = snap.failed_virgin_gates - last_audited_failed
+        screen_disconnect = new_failed_gates >= cfg.council_failed_gates_threshold
 
         plateau_hit = (
             snap.recent_zero_promo_streak >= cfg.plateau_zero_promo_waves
@@ -286,29 +290,30 @@ def evaluate_triggers(
                 or snap.minutes_since_last_promotion >= cfg.plateau_min
             )
         )
-        if new_gate_failed and plateau_hit and can_fire("PLATEAU_BREAKER", custom_cooldown_sec=30 * 60.0):
+        if screen_disconnect and plateau_hit and can_fire("PLATEAU_BREAKER", custom_cooldown_sec=60 * 60.0):
             triggers.append({
                 "kind": "PLATEAU_BREAKER",
                 "priority": 3,
                 "reason": (
-                    f"New virgin gate failed (streak={snap.recent_zero_promo_streak}, total_failed={snap.failed_virgin_gates}, "
-                    f"{snap.minutes_since_last_promotion or 0.0:.0f} min without promotion). Run Codex + Forensics autopsy & pivot structurally."
+                    f"{new_failed_gates} consecutive screen winners failed virgin gates since last audit "
+                    f"(streak={snap.recent_zero_promo_streak}, {snap.minutes_since_last_promotion or 0.0:.0f} min without promotion). "
+                    "Diagnose screen->virgin disconnect & recurring gameplay failure."
                 ),
             })
-        elif new_gate_failed and can_fire("COUNCIL_ON_GATE_FAIL", custom_cooldown_sec=20 * 60.0):
+        elif screen_disconnect and can_fire("COUNCIL_ON_GATE_FAIL", custom_cooldown_sec=45 * 60.0):
             triggers.append({
                 "kind": "COUNCIL_ON_GATE_FAIL",
                 "priority": 3,
                 "reason": (
-                    f"Virgin gate finished without promotion (failed_gates {last_audited_failed}->{snap.failed_virgin_gates}). "
-                    "Triggering event-driven Codex + Forensics audit."
+                    f"{new_failed_gates} virgin gates failed since last audit ({last_audited_failed}->{snap.failed_virgin_gates}). "
+                    "Triggering diagnostic 3-model council."
                 ),
             })
         elif can_fire("COUNCIL_BACKSTOP", custom_cooldown_sec=cfg.council_backstop_min * 60.0):
             triggers.append({
                 "kind": "COUNCIL_BACKSTOP",
                 "priority": 4,
-                "reason": f"{cfg.council_backstop_min:.0f}-minute council backstop (no gate-fail council fired recently).",
+                "reason": f"{cfg.council_backstop_min:.0f}-minute diagnostic council backstop.",
             })
 
     # 4. Claim-aware Underutilization alarm (counts real subagents + truly unclaimed idle VMs only)
