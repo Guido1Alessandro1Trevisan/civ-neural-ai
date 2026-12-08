@@ -23,7 +23,7 @@ install:
 
 zero-torch-check:
 	$(PYTHON) -c "import sys; sys.modules['torch'] = None; sys.path.insert(0, 'src'); sys.path.insert(0, 'scripts'); \
-import fc_common, fc_eval, fc_lab_coord, fc_taste, fc_controller_harness; \
+import fc_common, fc_eval, fc_eval_fleet, fc_online_rl, fc_lab_coord, fc_taste, fc_controller_harness; \
 import civ_ai.civ5.eval.stats_ci, civ_ai.civ5.eval.run_manifest; \
 print('Zero-torch control plane & eval contract OK')"
 
@@ -40,9 +40,12 @@ verify: zero-torch-check hypotheses-check
 		tests/test_pure_civformer.py \
 		tests/test_recurrent_plan.py \
 		tests/test_rl_methodology_fixes.py \
+		tests/test_fast_gpu_trainer.py \
 		tests/test_stats_ci.py \
 		tests/test_measurement_and_elo_fixes.py \
 		tests/test_run_manifest.py \
+		tests/test_eval_speedups.py \
+		tests/test_fc_online_rl.py \
 		tests/test_fc_subsystem_invariants.py \
 		tests/test_fc_v21_vs_v22_funnel.py \
 		tests/test_controller_harness.py \

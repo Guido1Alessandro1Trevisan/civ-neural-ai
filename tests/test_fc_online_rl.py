@@ -1,0 +1,1212 @@
+from __future__ import annotations
+
+import json
+import os
+import random
+import signal
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import fc_lab_coord  # noqa: E402
+import fc_online_rl as online_rl  # noqa: E402
+
+
+# ============================================================================
+# 1. Strictly Zero-PyTorch Import Check
+# ============================================================================
+
+def test_zero_torch_import_isolated_subprocess() -> None:
+    """`import fc_online_rl` MUST succeed with `sys.modules['torch'] = None`."""
+    code = (
+        "import sys; "
+        "sys.modules['torch'] = None; "
+        f"sys.path.insert(0, {str(SCRIPTS_DIR)!r}); "
+        "import fc_online_rl as m; "
+        "assert 'torch' in sys.modules and sys.modules['torch'] is None; "
+        "sched = m.CurriculumScheduler(); "
+        "ks = m.evaluate_inner_kill_switch({'cp_leak': 0, 'dow_rate': 0.02, 't100_cities': 4.1}); "
+        "assert not ks.tripped; "
+        "assert m.should_trigger_frontier_vgs(10, vgs_every=10); "
+        "assert m.should_trigger_outer_gate(15, outer_gate_every=15).should_trigger; "
+        "print('ZERO_TORCH_OK')"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    assert "ZERO_TORCH_OK" in proc.stdout
+
+
+def test_zero_torch_no_top_level_import() -> None:
+    import ast
+
+    tree = ast.parse((SCRIPTS_DIR / "fc_online_rl.py").read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            assert all(alias.name.split(".")[0] != "torch" for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert node.module.split(".")[0] != "torch"
+
+
+# ============================================================================
+# 2. Moving-Anchor pi_0 -> pi_1 -> pi_2 -> pi_3 + Atomic Manifest + Hot-Reload
+# ============================================================================
+
+def test_multi_iteration_moving_anchor_and_atomic_manifest(tmp_path: Path) -> None:
+    work_dir = tmp_path / "lineage_a"
+    claims_dir = tmp_path / "claims"
+    queue_path = tmp_path / "candidates.jsonl"
+    ledger_path = tmp_path / "ledger.jsonl"
+    ledger_path.write_text("", encoding="utf-8")
+
+    pi0 = tmp_path / "pi_0000.cvfc"
+    pi0.write_bytes(b"CVFC_PI_0_BASE")
+
+    train_calls: List[Tuple[int, str, str, str]] = []
+    tracker = online_rl.HotReloadTracker(work_dir / "hot_reload" / "latest.json")
+    seen_reloads: List[Tuple[int, str]] = []
+
+    def collect_fn(it: int, cur_cvfc: Path, mix: online_rl.CurriculumMix) -> online_rl.OnlineTelemetry:
+        # Simulate persistent actor worker checking hot-reload before new games (zero cold-boot!)
+        if tracker.check_and_reload():
+            seen_reloads.append((tracker.current_version, tracker.current_sha256))
+        return online_rl.OnlineTelemetry(
+            decisions=260_000,
+            games_completed=64,
+            cp_leak=0,
+            dow_rate=0.02,
+            bankrupt_turns_delta=0.5,
+            t100_cities=4.3,
+            val_max_sub_kl=0.03,
+            rolling_t200_sci=90.0 + it * 5.0,
+            rolling_wr=0.50 + it * 0.02,
+            prince_wr=0.58,
+            king_wr=0.12,
+        )
+
+    def train_fn(
+        it: int,
+        init_cvfc: Path,
+        anchor_cvfc: Path,
+        out_cvfc: Path,
+        tel: online_rl.OnlineTelemetry,
+        cfg: online_rl.OnlineRLConfig,
+    ) -> Tuple[Path, online_rl.OnlineTelemetry]:
+        train_calls.append((it, init_cvfc.name, anchor_cvfc.name, out_cvfc.name))
+        out_cvfc.parent.mkdir(parents=True, exist_ok=True)
+        out_cvfc.write_bytes(f"CVFC_PI_{it}_ANCHOR_{anchor_cvfc.name}".encode("utf-8"))
+        return out_cvfc, tel
+
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="lineage_anchor",
+        mode="curriculum_ladder",
+        cpu_vms="2",
+        gpu_vm="civ5-rl-learner",
+        init_cvfc=str(pi0),
+        claims_dir=claims_dir,
+        queue_path=queue_path,
+        ledger_path=ledger_path,
+        work_dir=work_dir,
+        max_iterations=3,
+        dry_run=True,
+    )
+    lineage = online_rl.OnlineRLLineage(cfg, collect_batch_fn=collect_fn, train_step_fn=train_fn)
+    res = lineage.run()
+
+    assert res["status"] == "completed"
+    assert res["iterations"] == 3
+    assert res["accepted_steps"] == 3
+    assert res["rollbacks"] == 0
+
+    # Exact moving anchor progression: pi_0 -> pi_1 -> pi_2 -> pi_3
+    assert train_calls == [
+        (1, "pi_0000.cvfc", "pi_0000.cvfc", "pi_0001.cvfc"),
+        (2, "pi_0001.cvfc", "pi_0001.cvfc", "pi_0002.cvfc"),
+        (3, "pi_0002.cvfc", "pi_0002.cvfc", "pi_0003.cvfc"),
+    ]
+
+    # Verify atomic manifest persisted on disk with zero stray .tmp files
+    manifest = json.loads((work_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["iteration"] == 3
+    assert manifest["accepted_steps"] == 3
+    assert Path(manifest["current_cvfc"]).name == "pi_0003.cvfc"
+    assert Path(manifest["anchor_cvfc"]).name == "pi_0003.cvfc"
+    assert Path(manifest["prev_cvfc"]).name == "pi_0002.cvfc"
+    assert manifest["hyperparams"]["target_kl"] == pytest.approx(0.025)
+    assert manifest["hyperparams"]["sub12_kl_mult"] == pytest.approx(4.0)
+    assert manifest["hyperparams"]["gamma"] == pytest.approx(0.9985)
+    assert not list(work_dir.rglob("*.tmp"))
+
+    # Final hot-reload picks up pi_3 atomically
+    assert tracker.check_and_reload() is True
+    assert tracker.current_version == 3
+    assert tracker.reload_count == 4  # initial pi_0 + pi_1 + pi_2 + pi_3
+    assert len(seen_reloads) == 3
+
+    # Verify GPU learner CLI builder wires moving-anchor & hyperparams explicitly
+    cmd = online_rl.build_gpu_learner_command(
+        init_cvfc=work_dir / "checkpoints" / "pi_0002.cvfc",
+        anchor_cvfc=work_dir / "checkpoints" / "pi_0002.cvfc",
+        rl_batch="/tmp/batch.npz",
+        out_cvfc=work_dir / "checkpoints" / "pi_0003.cvfc",
+        metrics_json=work_dir / "metrics.json",
+    )
+    assert "--ref-cvfc" in cmd
+    assert "--target-kl" in cmd and "0.025" in cmd
+    assert "--sub12-kl-mult" in cmd and "4" in cmd
+    assert "--gamma-turn" in cmd and "0.9985" in cmd
+
+
+# ============================================================================
+# 3. Kill-Switches & Exact 1-Step Rollback to pi_{k-1} Without Advancing Anchor
+# ============================================================================
+
+@pytest.mark.parametrize(
+    "metrics,expected_substr",
+    [
+        ({"cp_leak": 1, "dow_rate": 0.01, "bankrupt_turns_delta": 0.0, "t100_cities": 4.2, "val_max_sub_kl": 0.03}, "cp_leak"),
+        ({"cp_leak": 0, "dow_rate": 0.11, "bankrupt_turns_delta": 0.0, "t100_cities": 4.2, "val_max_sub_kl": 0.03}, "dow_rate"),
+        ({"cp_leak": 0, "dow_rate": 0.02, "bankrupt_turns_delta": 15.5, "t100_cities": 4.2, "val_max_sub_kl": 0.03}, "bankrupt_turns_delta"),
+        ({"cp_leak": 0, "dow_rate": 0.02, "bankrupt_turns_delta": 0.0, "t100_cities": 3.4, "val_max_sub_kl": 0.03}, "t100_cities"),
+        ({"cp_leak": 0, "dow_rate": 0.02, "bankrupt_turns_delta": 0.0, "t100_cities": 4.2, "val_max_sub_kl": 0.16}, "val_max_sub_kl"),
+        ({"cp_leak": 0, "dow_rate": float("nan"), "bankrupt_turns_delta": 0.0, "t100_cities": 4.2, "val_max_sub_kl": 0.03}, "non_finite"),
+    ],
+)
+def test_evaluate_inner_kill_switch_trips_on_every_hard_limit(
+    metrics: Dict[str, Any],
+    expected_substr: str,
+) -> None:
+    res = online_rl.evaluate_inner_kill_switch(metrics)
+    assert res.tripped is True
+    assert res.action == "rollback"
+    assert any(expected_substr in r for r in res.reasons)
+
+
+def test_evaluate_inner_kill_switch_boundary_values_pass() -> None:
+    res = online_rl.evaluate_inner_kill_switch(
+        {
+            "cp_leak": 0,
+            "dow_rate": 0.10,
+            "bankrupt_turns_delta": 15.0,
+            "t100_cities": 3.5,
+            "val_max_sub_kl": 0.15,
+        }
+    )
+    assert res.tripped is False
+    assert res.action == "advance"
+    assert res.reasons == ()
+
+
+@pytest.mark.parametrize(
+    "bad_telemetry_kwargs,reason_key",
+    [
+        ({"cp_leak": 2}, "cp_leak"),
+        ({"dow_rate": 0.18}, "dow_rate"),
+        ({"bankrupt_turns_delta": 22.0}, "bankrupt_turns_delta"),
+        ({"t100_cities": 2.9}, "t100_cities"),
+        ({"val_max_sub_kl": 0.24}, "val_max_sub_kl"),
+    ],
+)
+def test_kill_switch_rollback_keeps_pi_k_minus_1_and_does_not_advance_anchor(
+    tmp_path: Path,
+    bad_telemetry_kwargs: Dict[str, Any],
+    reason_key: str,
+) -> None:
+    work_dir = tmp_path / f"lineage_ks_{reason_key}"
+    pi0 = tmp_path / "pi_0000.cvfc"
+    pi0.write_bytes(b"PI0")
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text("", encoding="utf-8")
+
+    anchors_seen: List[Tuple[int, str, str]] = []
+
+    def collect_fn(it: int, cur_cvfc: Path, _mix: online_rl.CurriculumMix) -> online_rl.OnlineTelemetry:
+        base = dict(
+            decisions=300_000,
+            games_completed=60,
+            cp_leak=0,
+            dow_rate=0.02,
+            bankrupt_turns_delta=1.0,
+            t100_cities=4.5,
+            val_max_sub_kl=0.04,
+            rolling_t200_sci=95.0,
+            rolling_wr=0.52,
+        )
+        if it == 3:
+            base.update(bad_telemetry_kwargs)
+        return online_rl.OnlineTelemetry(**base)
+
+    def train_fn(
+        it: int,
+        init_cvfc: Path,
+        anchor_cvfc: Path,
+        out_cvfc: Path,
+        tel: online_rl.OnlineTelemetry,
+        _cfg: online_rl.OnlineRLConfig,
+    ) -> Tuple[Path, online_rl.OnlineTelemetry]:
+        anchors_seen.append((it, init_cvfc.name, anchor_cvfc.name))
+        out_cvfc.parent.mkdir(parents=True, exist_ok=True)
+        out_cvfc.write_bytes(f"PI_{it}".encode("utf-8"))
+        return out_cvfc, tel
+
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id=f"ks_{reason_key}",
+        init_cvfc=str(pi0),
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "candidates.jsonl",
+        ledger_path=ledger,
+        work_dir=work_dir,
+        max_iterations=4,
+        dry_run=True,
+    )
+    lineage = online_rl.OnlineRLLineage(cfg, collect_batch_fn=collect_fn, train_step_fn=train_fn)
+    res = lineage.run()
+
+    assert res["iterations"] == 4
+    assert res["accepted_steps"] == 3  # steps 1, 2, 4 accepted; step 3 rolled back
+    assert res["rollbacks"] == 1
+
+    # Iteration 3 tripped kill-switch -> rolled back to pi_0002 -> Iteration 4 MUST start from pi_0002 with anchor pi_0002!
+    assert anchors_seen == [
+        (1, "pi_0000.cvfc", "pi_0000.cvfc"),
+        (2, "pi_0001.cvfc", "pi_0001.cvfc"),
+        (3, "pi_0002.cvfc", "pi_0002.cvfc"),
+        (4, "pi_0002.cvfc", "pi_0002.cvfc"),
+    ]
+    step3 = lineage.history[2]
+    assert step3["decision"] == "rollback"
+    assert step3["rolled_back"] is True
+    assert Path(step3["resulting_cvfc"]).name == "pi_0002.cvfc"
+    assert Path(step3["next_anchor_cvfc"]).name == "pi_0002.cvfc"
+    assert any(reason_key in r for r in step3["kill_switch"]["reasons"])
+
+
+# ============================================================================
+# 4. Curriculum Auto-Ramp (P/K -> K/E -> E/D) + >=20% Peaceful Archipelago Floor
+# ============================================================================
+
+def test_curriculum_auto_ramp_and_peaceful_archipelago_floor() -> None:
+    sched = online_rl.CurriculumScheduler()
+
+    # Initial state: prince/king 60/40 with >= 20% peaceful Archipelago preservation
+    mix0 = sched.current_mix()
+    assert mix0.stage == "prince_king"
+    assert mix0.difficulty_weights["prince"] == pytest.approx(0.60)
+    assert mix0.difficulty_weights["king"] == pytest.approx(0.40)
+    assert mix0.difficulty_weights["emperor"] == pytest.approx(0.0)
+    assert mix0.difficulty_weights["deity"] == pytest.approx(0.0)
+    assert mix0.peaceful_archipelago_share >= 0.20
+    assert mix0.map_weights["Archipelago"] >= 0.20
+
+    # Partial threshold (Prince >= 65% but King < 15%) must NOT promote yet
+    mix_hold = sched.update(prince_wr=0.70, king_wr=0.12, iteration=1)
+    assert mix_hold.stage == "prince_king"
+
+    # Meet P/K -> K/E thresholds (Prince >= 65% AND King >= 15%)
+    mix_ke = sched.update(prince_wr=0.66, king_wr=0.16, iteration=2)
+    assert mix_ke.stage == "king_emperor"
+    assert sum(mix_ke.difficulty_weights.values()) == pytest.approx(1.0)
+    assert mix_ke.difficulty_weights["king"] > 0.0
+    assert mix_ke.difficulty_weights["emperor"] > 0.0
+    assert mix_ke.difficulty_weights["prince"] >= 0.20
+    assert mix_ke.peaceful_archipelago_share >= 0.20
+    assert mix_ke.map_weights["Archipelago"] >= 0.20
+
+    # Partial threshold (King >= 45% but Emperor < 25%) stays on king_emperor
+    mix_hold2 = sched.update(king_wr=0.50, emperor_wr=0.20, iteration=3)
+    assert mix_hold2.stage == "king_emperor"
+
+    # Meet K/E -> E/D thresholds (King >= 45% AND Emperor >= 25%)
+    mix_ed = sched.update(king_wr=0.45, emperor_wr=0.25, iteration=4)
+    assert mix_ed.stage == "emperor_deity"
+    assert sum(mix_ed.difficulty_weights.values()) == pytest.approx(1.0)
+    assert mix_ed.difficulty_weights["emperor"] > 0.0
+    assert mix_ed.difficulty_weights["deity"] > 0.0
+    assert mix_ed.difficulty_weights["prince"] >= 0.20
+    assert mix_ed.peaceful_archipelago_share >= 0.20
+    assert mix_ed.map_weights["Archipelago"] >= 0.20
+
+    # Verify mix string preserves >= 20% Prince on 60 games (>= 12 Prince games)
+    mix_str = mix_ed.to_mix_string(total_games=60)
+    parts = dict(item.split(":") for item in mix_str.split(","))
+    assert int(parts["prince"]) >= 12
+    assert sum(int(v) for v in parts.values()) == 60
+
+    # Empirical sampling on emperor_deity preserves >= 20% peaceful Prince/Archipelago games
+    rng = random.Random(12345)
+    samples = [sched.sample_game_spec(rng) for _ in range(2000)]
+    peaceful_arch = sum(
+        1 for s in samples if s["difficulty"] == "prince" and s["map_script"] == "Archipelago" and s["peaceful_anchor"]
+    )
+    assert peaceful_arch / len(samples) >= 0.18  # true p=0.20 (+/- sampling tolerance)
+    assert any(s["difficulty"] == "deity" for s in samples)
+
+
+def test_curriculum_smooth_interpolation_preserves_floor_every_step() -> None:
+    sched = online_rl.CurriculumScheduler(smooth_alpha=0.5)
+    for step in range(5):
+        mix = sched.update(prince_wr=0.75, king_wr=0.25, iteration=step + 1)
+        assert mix.stage == "king_emperor"
+        assert sum(mix.difficulty_weights.values()) == pytest.approx(1.0)
+        assert mix.difficulty_weights["prince"] >= 0.20 - 1e-9
+        assert mix.peaceful_archipelago_share >= 0.20
+
+
+# ============================================================================
+# 5. Rolling Frontier VGS Hook (Current pi_k, NEVER Frozen Arm D)
+# ============================================================================
+
+def test_frontier_vgs_trigger_and_never_frozen_arm_d(tmp_path: Path) -> None:
+    assert not online_rl.should_trigger_frontier_vgs(1, vgs_every=10)
+    assert not online_rl.should_trigger_frontier_vgs(9, vgs_every=10)
+    assert online_rl.should_trigger_frontier_vgs(10, vgs_every=10)
+    assert not online_rl.should_trigger_frontier_vgs(10, vgs_every=10, rolled_back=True)
+    assert not online_rl.should_trigger_frontier_vgs(15, vgs_every=10, last_vgs_iteration=10)
+    assert online_rl.should_trigger_frontier_vgs(20, vgs_every=10, last_vgs_iteration=10)
+
+    # Attempting to run frontier VGS on frozen Arm D raises ValueError
+    with pytest.raises(ValueError, match="NOT frozen Arm D"):
+        online_rl.build_frontier_vgs_command(
+            tmp_path / "cf_trade_plus_sci_safe_c6.cvfc",
+            trajectory_input=tmp_path / "g.fct1.gz",
+            out_json=tmp_path / "vgs.json",
+        )
+
+    # Current frontier pi_0010 succeeds and points directly at pi_0010.cvfc
+    cmd = online_rl.build_frontier_vgs_command(
+        tmp_path / "pi_0010.cvfc",
+        trajectory_input=tmp_path / "g.fct1.gz",
+        out_json=tmp_path / "vgs.json",
+    )
+    assert "fc_value_guided_search.py" in cmd[1]
+    assert str(tmp_path / "pi_0010.cvfc") in cmd
+
+
+# ============================================================================
+# 6. Decoupled Outer Certification Cadence & Telemetry Jump Triggers
+# ============================================================================
+
+def test_outer_gate_trigger_cadence_and_jump_conditions(tmp_path: Path) -> None:
+    # Micro-steps 1..14 with small deltas MUST NOT fire
+    for it in range(1, 15):
+        dec = online_rl.should_trigger_outer_gate(
+            it,
+            outer_gate_every=15,
+            last_gate_iteration=0,
+            rolling_t200_sci=100.0 + it * 1.0,
+            baseline_t200_sci=100.0,
+            rolling_wr=0.50 + it * 0.005,
+            baseline_wr=0.50,
+        )
+        assert dec.should_trigger is False
+
+    # Iteration 15 fires on cadence
+    dec15 = online_rl.should_trigger_outer_gate(
+        15,
+        outer_gate_every=15,
+        last_gate_iteration=0,
+        rolling_t200_sci=105.0,
+        baseline_t200_sci=100.0,
+        rolling_wr=0.52,
+        baseline_wr=0.50,
+    )
+    assert dec15.should_trigger is True
+    assert any("cadence_every_15" in r for r in dec15.reasons)
+
+    # Rolled-back iteration 15 must NOT fire
+    dec15_rb = online_rl.should_trigger_outer_gate(15, outer_gate_every=15, rolled_back=True)
+    assert dec15_rb.should_trigger is False
+
+    # >= +35 T200_Sci jump fires immediately at micro-step 4
+    dec_sci = online_rl.should_trigger_outer_gate(
+        4,
+        outer_gate_every=15,
+        last_gate_iteration=0,
+        rolling_t200_sci=125.0,
+        baseline_t200_sci=90.0,
+        rolling_wr=0.52,
+        baseline_wr=0.50,
+    )
+    assert dec_sci.should_trigger is True
+    assert any("t200_sci_jump" in r for r in dec_sci.reasons)
+
+    # >= +10pp WR jump fires immediately at micro-step 6
+    dec_wr = online_rl.should_trigger_outer_gate(
+        6,
+        outer_gate_every=15,
+        last_gate_iteration=0,
+        rolling_t200_sci=98.0,
+        baseline_t200_sci=90.0,
+        rolling_wr=0.61,
+        baseline_wr=0.50,
+    )
+    assert dec_wr.should_trigger is True
+    assert any("wr_jump" in r for r in dec_wr.reasons)
+
+    # End-to-end lineage check: enqueues to runs/candidates.jsonl via fc_lab_coord ONLY on jumps / iter 15
+    queue_path = tmp_path / "candidates.jsonl"
+    ledger_path = tmp_path / "ledger.jsonl"
+    ledger_path.write_text("", encoding="utf-8")
+    pi0 = tmp_path / "pi_0000.cvfc"
+    pi0.write_bytes(b"PI0")
+
+    vgs_frontiers: List[str] = []
+
+    def collect_fn(it: int, _cur: Path, _mix: online_rl.CurriculumMix) -> online_rl.OnlineTelemetry:
+        # Baseline at it=1: sci=80, wr=0.50
+        # Big +36 Sci jump at it=5 (80 -> 116 -> triggers outer gate, updates baseline to 116)
+        # Steady small gains after until it=20 (cadence 15 after iter 5 -> triggers again!)
+        sci = 80.0 if it < 5 else (116.0 + (it - 5) * 1.0)
+        return online_rl.OnlineTelemetry(
+            decisions=250_000,
+            games_completed=48,
+            cp_leak=0,
+            dow_rate=0.01,
+            bankrupt_turns_delta=0.0,
+            t100_cities=4.4,
+            val_max_sub_kl=0.02,
+            rolling_t200_sci=sci,
+            rolling_wr=0.52,
+        )
+
+    def vgs_fn(it: int, frontier_cvfc: Path, _cfg: online_rl.OnlineRLConfig) -> Dict[str, Any]:
+        vgs_frontiers.append(frontier_cvfc.name)
+        return {"iteration": it, "frontier_cvfc": str(frontier_cvfc)}
+
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="gate_test",
+        init_cvfc=str(pi0),
+        claims_dir=tmp_path / "claims",
+        queue_path=queue_path,
+        ledger_path=ledger_path,
+        work_dir=tmp_path / "work",
+        outer_gate_every=15,
+        vgs_every=10,
+        max_iterations=20,
+        dry_run=True,
+    )
+    lineage = online_rl.OnlineRLLineage(cfg, collect_batch_fn=collect_fn, vgs_fn=vgs_fn)
+    res = lineage.run()
+
+    assert res["iterations"] == 20
+    # VGS ran strictly on frontier pi_0010 and pi_0020 (never Arm D)
+    assert vgs_frontiers == ["pi_0010.cvfc", "pi_0020.cvfc"]
+
+    # Outer gate enqueued at iter 5 (Sci jump +36) and iter 20 (cadence 5 + 15 = 20)
+    latest = fc_lab_coord.get_latest_candidates(queue_path)
+    assert sorted(latest.keys()) == ["gate_test_pi0005", "gate_test_pi0020"]
+    assert latest["gate_test_pi0005"]["state"] == "queued_virgin"
+    assert latest["gate_test_pi0005"]["seed_panel"] == "virgin_n36"
+    assert latest["gate_test_pi0020"]["screen_metrics"]["n_games_target"] == 36
+
+
+# ============================================================================
+# 7. Spot CPU Fleet: Physical-Core Cap, Claim Respect, and Stockout Backfill
+# ============================================================================
+
+def test_physical_core_cap_and_spot_stockout_backfill(tmp_path: Path) -> None:
+    assert online_rl.compute_physical_worker_cap(128, threads_per_core=2) == 64
+    assert online_rl.compute_physical_worker_cap(96, threads_per_core=2) == 48
+    lscpu_sample = "CPU(s): 128\nThread(s) per core: 2\nCore(s) per socket: 64\nSocket(s): 1\n"
+    assert online_rl.parse_lscpu_physical_cores(lscpu_sample) == 64
+
+    claims_dir = tmp_path / "claims"
+    # Pre-claim first VM by another track so SpotFleetManager MUST skip it
+    assert fc_lab_coord.claim_resource(claims_dir, "civ5-rl-train-1", owner="other_track", ttl_sec=1800)
+
+    start_attempts: List[str] = []
+    stopped: List[str] = []
+
+    def mock_start(vm: online_rl.VMNode) -> Tuple[bool, str, str]:
+        start_attempts.append(vm.name)
+        # Simulate Spot stockout on civ5-rl-exp2
+        if vm.name == "civ5-rl-exp2":
+            return False, "", "ZONE_RESOURCE_POOL_EXHAUSTED"
+        return True, f"10.0.0.{len(start_attempts)}", ""
+
+    def mock_stop(vm: online_rl.VMNode) -> bool:
+        stopped.append(vm.name)
+        return True
+
+    fleet = online_rl.SpotFleetManager(
+        owner="online_rl:backfill_test",
+        claims_dir=claims_dir,
+        vm_start_fn=mock_start,
+        vm_stop_fn=mock_stop,
+    )
+    active = fleet.acquire_and_start_cpu_fleet(2, online_rl.DEFAULT_CPU_FLEET)
+    active_names = [v["name"] for v in active]
+
+    # Skipped pre-claimed train-1, tried & backfilled stocked-out exp2, acquired exp4 + big-w2!
+    assert active_names == ["civ5-rl-exp4", "civ5-rl-big-w2"]
+    assert all(v["worker_cap"] == 64 for v in active)
+    assert any("civ5-rl-exp2" in s for s in fleet.stocked_out)
+
+    # Stocked-out VM lease was immediately released; other_track's claim untouched
+    claims_live = fc_lab_coord.list_active_claims(claims_dir)
+    assert "civ5-rl-exp2" not in claims_live
+    assert claims_live["civ5-rl-train-1"]["owner"] == "other_track"
+    assert claims_live["civ5-rl-exp4"]["owner"] == "online_rl:backfill_test"
+
+    # Renew leases + clean teardown
+    renewed = fleet.renew_all_leases()
+    assert set(renewed) == {"civ5-rl-exp4", "civ5-rl-big-w2"}
+    teardown = fleet.stop_and_release_all()
+    assert set(teardown["stopped_vms"]) == {"civ5-rl-exp4", "civ5-rl-big-w2"}
+    assert set(teardown["released_claims"]) == {"civ5-rl-exp4", "civ5-rl-big-w2"}
+
+    # Only other_track's claim remains
+    claims_after = fc_lab_coord.list_active_claims(claims_dir)
+    assert list(claims_after.keys()) == ["civ5-rl-train-1"]
+
+
+# ============================================================================
+# 8. Budget Floor (<= $20 Remaining) + Signal / Exception `finally:` Teardown
+# ============================================================================
+
+def test_budget_floor_halts_cleanly_and_runs_finally_vm_teardown_and_lease_release(tmp_path: Path) -> None:
+    claims_dir = tmp_path / "claims"
+    ledger_path = tmp_path / "ledger.jsonl"
+    # Start with $225 spent ($25 remaining > $20 reserve floor)
+    ledger_path.write_text(json.dumps({"wave_id": "prev", "compute_usd": 225.0}) + "\n", encoding="utf-8")
+    pi0 = tmp_path / "pi_0000.cvfc"
+    pi0.write_bytes(b"PI0")
+
+    started_vms: List[str] = []
+    stopped_vms: List[str] = []
+
+    def mock_start(vm: online_rl.VMNode) -> Tuple[bool, str, str]:
+        started_vms.append(vm.name)
+        return True, "10.0.0.10", ""
+
+    def mock_stop(vm: online_rl.VMNode) -> bool:
+        stopped_vms.append(vm.name)
+        return True
+
+    def collect_fn(it: int, _cur: Path, _mix: online_rl.CurriculumMix) -> online_rl.OnlineTelemetry:
+        # After iteration 1 completes, append $5.50 to ledger -> $230.50 spent -> $19.50 remaining <= $20 floor!
+        if it == 1:
+            with ledger_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"wave_id": "mid_burn", "compute_usd": 5.50}) + "\n")
+        return online_rl.OnlineTelemetry(decisions=260_000, games_completed=40, t100_cities=4.1)
+
+    def train_fn(
+        it: int,
+        _init: Path,
+        _anchor: Path,
+        out_cvfc: Path,
+        tel: online_rl.OnlineTelemetry,
+        _cfg: online_rl.OnlineRLConfig,
+    ) -> Tuple[Path, online_rl.OnlineTelemetry]:
+        out_cvfc.parent.mkdir(parents=True, exist_ok=True)
+        out_cvfc.write_bytes(f"PI_{it}".encode("utf-8"))
+        return out_cvfc, tel
+
+    fleet = online_rl.SpotFleetManager(
+        owner="online_rl:budget_test",
+        claims_dir=claims_dir,
+        vm_start_fn=mock_start,
+        vm_stop_fn=mock_stop,
+    )
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="budget_test",
+        cpu_vms="2",
+        gpu_vm="civ5-rl-learner",
+        init_cvfc=str(pi0),
+        total_budget_usd=250.0,
+        budget_reserve_usd=20.0,
+        claims_dir=claims_dir,
+        queue_path=tmp_path / "candidates.jsonl",
+        ledger_path=ledger_path,
+        work_dir=tmp_path / "work",
+        max_iterations=10,
+        dry_run=False,
+    )
+    lineage = online_rl.OnlineRLLineage(cfg, fleet=fleet, collect_batch_fn=collect_fn, train_step_fn=train_fn)
+    res = lineage.run()
+
+    # Ran iteration 1, then halted BEFORE iteration 2 because remaining $19.50 <= $20.00 reserve floor!
+    assert res["status"] == "budget_halted"
+    assert "budget_reserve_floor_reached" in res["halt_reason"]
+    assert res["iterations"] == 1
+    assert res["budget"]["remaining_usd"] <= 20.0
+
+    # `finally:` unconditionally stopped ALL started CPU + GPU VMs and released ALL leases!
+    assert len(started_vms) == 3  # 2 CPU + 1 GPU
+    assert set(stopped_vms) == set(started_vms)
+    assert fc_lab_coord.list_active_claims(claims_dir) == {}
+
+
+def test_preflight_budget_below_floor_never_starts_any_vm(tmp_path: Path) -> None:
+    ledger_path = tmp_path / "ledger.jsonl"
+    ledger_path.write_text(json.dumps({"compute_usd": 230.0}) + "\n", encoding="utf-8")  # exactly $20 left -> halt!
+    started: List[str] = []
+
+    fleet = online_rl.SpotFleetManager(
+        owner="online_rl:preflight_halt",
+        claims_dir=tmp_path / "claims",
+        vm_start_fn=lambda vm: (started.append(vm.name) or True, "10.0.0.1", ""),
+        vm_stop_fn=lambda _vm: True,
+    )
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="preflight_halt",
+        cpu_vms="3",
+        gpu_vm="civ5-rl-gpu-v2",
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "candidates.jsonl",
+        ledger_path=ledger_path,
+        work_dir=tmp_path / "work",
+        max_iterations=5,
+    )
+    lineage = online_rl.OnlineRLLineage(cfg, fleet=fleet)
+    res = lineage.run()
+    assert res["status"] == "budget_halted"
+    assert res["iterations"] == 0
+    assert started == []
+    assert fc_lab_coord.list_active_claims(tmp_path / "claims") == {}
+
+
+def test_sigterm_triggers_unconditional_finally_vm_teardown_and_lease_release(tmp_path: Path) -> None:
+    claims_dir = tmp_path / "claims"
+    ledger_path = tmp_path / "ledger.jsonl"
+    ledger_path.write_text("", encoding="utf-8")
+    started: List[str] = []
+    stopped: List[str] = []
+
+    def mock_start(vm: online_rl.VMNode) -> Tuple[bool, str, str]:
+        started.append(vm.name)
+        return True, "10.0.0.22", ""
+
+    def mock_stop(vm: online_rl.VMNode) -> bool:
+        stopped.append(vm.name)
+        return True
+
+    def collect_then_sigterm(_it: int, _cur: Path, _mix: online_rl.CurriculumMix) -> online_rl.OnlineTelemetry:
+        # Send SIGTERM to self inside the running loop to prove signal guard + finally teardown
+        os.kill(os.getpid(), signal.SIGTERM)
+        return online_rl.OnlineTelemetry(decisions=250_000)
+
+    fleet = online_rl.SpotFleetManager(
+        owner="online_rl:sigterm_test",
+        claims_dir=claims_dir,
+        vm_start_fn=mock_start,
+        vm_stop_fn=mock_stop,
+    )
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="sigterm_test",
+        cpu_vms="2",
+        gpu_vm="civ5-rl-gpu-v2",
+        claims_dir=claims_dir,
+        queue_path=tmp_path / "candidates.jsonl",
+        ledger_path=ledger_path,
+        work_dir=tmp_path / "work",
+        max_iterations=5,
+    )
+    lineage = online_rl.OnlineRLLineage(cfg, fleet=fleet, collect_batch_fn=collect_then_sigterm)
+    res = lineage.run()
+
+    assert res["status"] == "terminated"
+    assert "signal_exit" in res["halt_reason"]
+    assert len(started) == 3
+    assert set(stopped) == set(started)
+    assert fc_lab_coord.list_active_claims(claims_dir) == {}
+
+
+# ============================================================================
+# 9. CLI Subcommands (`plan` / `run --dry-run` / `status`)
+# ============================================================================
+
+def test_cli_plan_run_status_end_to_end(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    work_dir = tmp_path / "cli_lineage"
+    claims_dir = tmp_path / "claims"
+    queue_path = tmp_path / "candidates.jsonl"
+    ledger_path = tmp_path / "ledger.jsonl"
+    ledger_path.write_text("", encoding="utf-8")
+    pi0 = tmp_path / "init.cvfc"
+    pi0.write_bytes(b"INIT_CVFC")
+
+    common = [
+        "--lineage-id", "cli_l1",
+        "--mode", "selfplay_league",
+        "--cpu-vms", "3",
+        "--gpu-vm", "civ5-rl-gpu-v2",
+        "--init-cvfc", str(pi0),
+        "--claims-dir", str(claims_dir),
+        "--queue-path", str(queue_path),
+        "--ledger-path", str(ledger_path),
+        "--work-dir", str(work_dir),
+    ]
+
+    rc_plan = online_rl.main(["plan", *common])
+    assert rc_plan == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["lineage_id"] == "cli_l1"
+    assert plan["mode"] == "selfplay_league"
+    assert plan["binary"] == online_rl.DEFAULT_BINARY
+    assert len(plan["cpu_selected"]) == 3
+    assert plan["total_physical_workers"] == 192  # 3 x 64 physical cores
+    assert plan["gpu_vm"]["name"] == "civ5-rl-gpu-v2"
+
+    rc_run = online_rl.main(["run", *common, "--max-iterations", "2", "--dry-run"])
+    assert rc_run == 0
+    run_out = json.loads(capsys.readouterr().out)
+    assert run_out["status"] == "completed"
+    assert run_out["accepted_steps"] == 2
+    assert fc_lab_coord.list_active_claims(claims_dir) == {}
+
+    rc_status = online_rl.main(["status", *common])
+    assert rc_status == 0
+    status_out = json.loads(capsys.readouterr().out)
+    assert status_out["manifest_exists"] is True
+    assert status_out["manifest"]["accepted_steps"] == 2
+    assert status_out["owned_claims"] == {}
+
+
+# ============================================================================
+# 10. Hardening: GPU VM Inventory (`civ5-rl-gpu-v2`), New Kill-Switches,
+#     Rollback Circuit Breaker, Bi-Directional Curriculum, Plateau Escalation,
+#     Shared Budget / BUDGET_HALT.lock, & Mocked Live SSH Wiring
+# ============================================================================
+
+def test_gpu_vm_v2_inventory_zone_machine_vcpus_and_rate(tmp_path: Path) -> None:
+    gpu_v2 = online_rl.DEFAULT_GPU_VMS["civ5-rl-gpu-v2"]
+    assert gpu_v2.name == "civ5-rl-gpu-v2"
+    assert gpu_v2.zone == "us-central1-b"
+    assert gpu_v2.machine_type == "g2-standard-16"
+    assert gpu_v2.vcpus == 16
+    assert gpu_v2.hourly_usd == pytest.approx(0.35)
+    assert gpu_v2.kind == "gpu"
+
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text("", encoding="utf-8")
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="l4_lane",
+        gpu_vm="civ5-rl-gpu-v2",
+        cpu_vms="2",
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "candidates.jsonl",
+        ledger_path=ledger,
+        work_dir=tmp_path / "work",
+    )
+    plan = online_rl.build_lineage_plan(cfg)
+    assert plan["gpu_vm"]["zone"] == "us-central1-b"
+    assert plan["gpu_vm"]["machine_type"] == "g2-standard-16"
+    assert plan["gpu_vm"]["vcpus"] == 16
+    assert plan["gpu_vm"]["hourly_usd"] == pytest.approx(0.35)
+
+
+@pytest.mark.parametrize(
+    "metrics,expected_substr",
+    [
+        ({"cum_kl_from_pi0": 0.36}, "cum_kl_from_pi0"),
+        ({"policy_entropy": 0.24}, "policy_entropy"),
+        ({"prince_wr_drop_pp": 8.1}, "prince_wr_drop_pp"),
+        ({"archipelago_wr_ratio": 0.69}, "archipelago_wr_ratio"),
+        ({"prince_wr": 0.50, "baseline_prince_wr": 0.60}, "prince_wr_drop_pp"),
+        ({"archipelago_wr": 0.30, "baseline_archipelago_wr": 0.50}, "archipelago_wr_ratio"),
+        ({"cum_kl_from_pi0": float("inf")}, "non_finite_cum_kl_from_pi0"),
+        ({"policy_entropy": float("nan")}, "non_finite_policy_entropy"),
+        ({"prince_wr_drop_pp": float("nan")}, "non_finite_prince_wr_drop_pp"),
+        ({"archipelago_wr_ratio": float("nan")}, "non_finite_archipelago_wr_ratio"),
+    ],
+)
+def test_new_hard_safety_kill_switches_trip(
+    metrics: Dict[str, Any],
+    expected_substr: str,
+) -> None:
+    base = {
+        "cp_leak": 0,
+        "dow_rate": 0.01,
+        "bankrupt_turns_delta": 0.0,
+        "t100_cities": 4.2,
+        "val_max_sub_kl": 0.03,
+        "cum_kl_from_pi0": 0.12,
+        "policy_entropy": 0.70,
+        "archipelago_wr_ratio": 0.95,
+    }
+    base.update(metrics)
+    if "prince_wr" in metrics and "baseline_prince_wr" in metrics:
+        base.pop("prince_wr_drop_pp", None)
+    if "archipelago_wr" in metrics and "baseline_archipelago_wr" in metrics:
+        base.pop("archipelago_wr_ratio", None)
+    res = online_rl.evaluate_inner_kill_switch(base)
+    assert res.tripped is True
+    assert res.action == "rollback"
+    assert any(expected_substr in r for r in res.reasons)
+
+
+def test_new_hard_safety_kill_switches_boundary_values_pass() -> None:
+    res = online_rl.evaluate_inner_kill_switch(
+        online_rl.OnlineTelemetry(
+            cp_leak=0,
+            dow_rate=0.10,
+            bankrupt_turns_delta=15.0,
+            t100_cities=3.5,
+            val_max_sub_kl=0.15,
+            cum_kl_from_pi0=0.35,
+            policy_entropy=0.25,
+            prince_wr_drop_pp=8.0,
+            archipelago_wr_ratio=0.70,
+        )
+    )
+    assert res.tripped is False
+    assert res.action == "advance"
+    assert res.reasons == ()
+
+
+def test_consecutive_rollback_circuit_breaker_halts_cleanly_and_tears_down(tmp_path: Path) -> None:
+    work_dir = tmp_path / "cb_lineage"
+    claims_dir = tmp_path / "claims"
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text("", encoding="utf-8")
+    pi0 = tmp_path / "pi_0000.cvfc"
+    pi0.write_bytes(b"PI0")
+
+    started: List[str] = []
+    stopped: List[str] = []
+
+    fleet = online_rl.SpotFleetManager(
+        owner="online_rl:cb_test",
+        claims_dir=claims_dir,
+        vm_start_fn=lambda vm: (started.append(vm.name) or True, "10.0.0.5", ""),
+        vm_stop_fn=lambda vm: (stopped.append(vm.name) or True),
+    )
+
+    def collect_fn(it: int, _cur: Path, _mix: online_rl.CurriculumMix) -> online_rl.OnlineTelemetry:
+        # Iter 1 succeeds; iters 2, 3, 4 fail -> 3 consecutive rollbacks -> HALTED_ROLLBACK_CIRCUIT_BREAKER!
+        if it == 1:
+            return online_rl.OnlineTelemetry(
+                decisions=260_000, games_completed=50, cum_kl_from_pi0=0.05, policy_entropy=0.80
+            )
+        return online_rl.OnlineTelemetry(
+            decisions=260_000, games_completed=50, cum_kl_from_pi0=0.42, policy_entropy=0.18
+        )
+
+    def train_fn(
+        it: int,
+        _init: Path,
+        _anchor: Path,
+        out_cvfc: Path,
+        tel: online_rl.OnlineTelemetry,
+        _cfg: online_rl.OnlineRLConfig,
+    ) -> Tuple[Path, online_rl.OnlineTelemetry]:
+        out_cvfc.parent.mkdir(parents=True, exist_ok=True)
+        out_cvfc.write_bytes(f"PI_{it}".encode("utf-8"))
+        return out_cvfc, tel
+
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="cb_test",
+        cpu_vms="2",
+        gpu_vm="civ5-rl-gpu-v2",
+        init_cvfc=str(pi0),
+        claims_dir=claims_dir,
+        queue_path=tmp_path / "candidates.jsonl",
+        ledger_path=ledger,
+        work_dir=work_dir,
+        max_iterations=10,
+        dry_run=False,
+    )
+    lineage = online_rl.OnlineRLLineage(cfg, fleet=fleet, collect_batch_fn=collect_fn, train_step_fn=train_fn)
+    res = lineage.run()
+
+    assert res["status"] == "HALTED_ROLLBACK_CIRCUIT_BREAKER"
+    assert res["iterations"] == 4
+    assert res["accepted_steps"] == 1
+    assert res["rollbacks"] == 3
+    assert res["consecutive_rollbacks"] == 3
+    assert len(res["escalation_alerts"]) == 1
+    assert res["escalation_alerts"][0]["kind"] == "HALTED_ROLLBACK_CIRCUIT_BREAKER"
+
+    alerts_file = work_dir / "alerts.jsonl"
+    assert alerts_file.is_file()
+    alert_rec = json.loads(alerts_file.read_text(encoding="utf-8").strip().splitlines()[-1])
+    assert alert_rec["kind"] == "HALTED_ROLLBACK_CIRCUIT_BREAKER"
+
+    # Unconditional VM teardown + lease release ran cleanly
+    assert len(started) == 3
+    assert set(stopped) == set(started)
+    assert fc_lab_coord.list_active_claims(claims_dir) == {}
+
+
+def test_consecutive_rollback_counter_resets_on_accepted_step(tmp_path: Path) -> None:
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text("", encoding="utf-8")
+    pi0 = tmp_path / "pi_0000.cvfc"
+    pi0.write_bytes(b"PI0")
+
+    def collect_fn(it: int, _cur: Path, _mix: online_rl.CurriculumMix) -> online_rl.OnlineTelemetry:
+        # Rollback at 1, 2 -> advance at 3 -> rollback at 4, 5 -> never reaches 3 consecutive!
+        bad = it in (1, 2, 4, 5)
+        return online_rl.OnlineTelemetry(
+            decisions=260_000,
+            games_completed=40,
+            policy_entropy=0.10 if bad else 0.70,
+        )
+
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="cb_reset",
+        init_cvfc=str(pi0),
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "candidates.jsonl",
+        ledger_path=ledger,
+        work_dir=tmp_path / "work",
+        max_iterations=5,
+        dry_run=True,
+    )
+    lineage = online_rl.OnlineRLLineage(cfg, collect_batch_fn=collect_fn)
+    res = lineage.run()
+    assert res["status"] == "completed"
+    assert res["accepted_steps"] == 1
+    assert res["rollbacks"] == 4
+    assert res["consecutive_rollbacks"] == 2
+
+
+def test_bidirectional_curriculum_demotion_and_to_mix_spec_json() -> None:
+    sched = online_rl.CurriculumScheduler(initial_stage="emperor_deity")
+
+    # 1. Demote emperor_deity -> king_emperor when king_wr < 0.10
+    mix1 = sched.update(prince_wr=0.70, king_wr=0.08, emperor_wr=0.30, iteration=1)
+    assert mix1.stage == "king_emperor"
+    assert sched._transitions[-1]["direction"] == "demote"
+
+    # Re-promote back to emperor_deity
+    mix_up = sched.update(prince_wr=0.70, king_wr=0.50, emperor_wr=0.30, iteration=2)
+    assert mix_up.stage == "emperor_deity"
+    assert sched._transitions[-1]["direction"] == "promote"
+
+    # 2. Demote emperor_deity -> king_emperor when prince_wr < 0.50
+    mix2 = sched.update(prince_wr=0.45, king_wr=0.50, emperor_wr=0.35, iteration=3)
+    assert mix2.stage == "king_emperor"
+    assert sched._transitions[-1]["direction"] == "demote"
+
+    # 3. Demote king_emperor -> prince_king when prince_wr < 0.50 (even if king/emperor are high!)
+    mix3 = sched.update(prince_wr=0.48, king_wr=0.55, emperor_wr=0.35, iteration=4)
+    assert mix3.stage == "prince_king"
+    assert sched._transitions[-1]["direction"] == "demote"
+    assert mix3.difficulty_weights["prince"] == pytest.approx(0.60)
+
+    # 4. Full JSON mix spec preserves (difficulty_weights, map_weights, peaceful_anchor)
+    raw_json_sched = sched.to_mix_spec_json()
+    raw_json_mix = mix3.to_mix_spec_json()
+    assert raw_json_sched == raw_json_mix
+    spec = json.loads(raw_json_sched)
+    assert spec["stage"] == "prince_king"
+    assert set(spec["difficulty_weights"].keys()) == {"prince", "king", "emperor", "deity"}
+    assert set(spec["map_weights"].keys()) == {"Pangaea", "Continents", "Archipelago"}
+    assert spec["map_weights"]["Archipelago"] >= 0.34
+    assert spec["peaceful_anchor"]["share"] >= 0.20
+    assert spec["peaceful_anchor"]["difficulty"] == "prince"
+    assert spec["peaceful_anchor"]["map_script"] == "Archipelago"
+    assert spec["peaceful_anchor"]["prior_tag"] == "prior_004"
+
+
+def test_evaluate_outer_plateau_reward_hacking_and_d256_capacity_escalation(tmp_path: Path) -> None:
+    queue_path = tmp_path / "candidates.jsonl"
+
+    # 1. Proxy reward hacking: rolling_t200_sci_delta >= +20 while outer_gate_net_wins <= 0 across >= 2 gates
+    hack_manifest = {
+        "lineage_id": "l_hack",
+        "accepted_updates": 12,
+        "outer_gate_results": [
+            {"rolling_t200_sci_delta": 24.0, "outer_gate_net_wins": 0},
+            {"rolling_t200_sci_delta": 28.5, "outer_gate_net_wins": -1},
+        ],
+    }
+    assert online_rl.evaluate_outer_plateau(hack_manifest, queue_path=queue_path) == "FREEZE_SHAPING_AND_COUNCIL"
+    assert fc_lab_coord.get_latest_candidates(queue_path) == {}
+
+    # Also detects flat manifest summary fields
+    hack_flat = {
+        "lineage_id": "l_hack_flat",
+        "rolling_t200_sci_delta": 20.0,
+        "outer_gate_net_wins": 0,
+        "outer_gate_fail_streak": 2,
+    }
+    assert online_rl.evaluate_outer_plateau(hack_flat, queue_path=queue_path) == "FREEZE_SHAPING_AND_COUNCIL"
+
+    # 2. Capacity saturation: accepted_updates >= 20, flat val_loss_slope > -1e-4, outer_gate_fail_streak >= 2
+    sat_manifest = {
+        "lineage_id": "l_sat",
+        "accepted_updates": 22,
+        "val_loss_slope": -2e-5,
+        "outer_gate_fail_streak": 2,
+        "current_cvfc": str(tmp_path / "pi_0022.cvfc"),
+        "engine_sha256": "v24abc123",
+    }
+    res_sat = online_rl.evaluate_outer_plateau(sat_manifest, queue_path=queue_path)
+    assert res_sat == "ESCALATE_CAPACITY_D256"
+
+    latest = fc_lab_coord.get_latest_candidates(queue_path)
+    assert "l_sat_d256_gate0_probe" in latest
+    probe = latest["l_sat_d256_gate0_probe"]
+    assert probe["state"] == "queued_virgin"
+    assert probe["seed_panel"] == "gate0_d256_probe"
+    assert probe["mechanism_tag"] == "capacity_escalation_d256_gate0"
+    assert probe["screen_metrics"]["d_model"] == 256
+
+    # Calling again is idempotent (no duplicate queue records)
+    before_lines = len(queue_path.read_text(encoding="utf-8").splitlines())
+    assert online_rl.evaluate_outer_plateau(sat_manifest, queue_path=queue_path) == "ESCALATE_CAPACITY_D256"
+    after_lines = len(queue_path.read_text(encoding="utf-8").splitlines())
+    assert after_lines == before_lines
+
+    # 3. Healthy improving loss / winning gates -> OK
+    healthy_manifest = {
+        "lineage_id": "l_ok",
+        "accepted_updates": 25,
+        "val_loss_slope": -0.003,
+        "outer_gate_fail_streak": 0,
+        "outer_gate_results": [
+            {"rolling_t200_sci_delta": 25.0, "outer_gate_net_wins": 4},
+            {"rolling_t200_sci_delta": 30.0, "outer_gate_net_wins": 6},
+        ],
+    }
+    assert online_rl.evaluate_outer_plateau(healthy_manifest, queue_path=queue_path) == "OK"
+
+
+def test_shared_budget_state_and_budget_halt_lock(tmp_path: Path) -> None:
+    ledger = tmp_path / "lab_velocity_ledger.jsonl"
+    ledger.write_text(json.dumps({"compute_usd": 50.0}) + "\n", encoding="utf-8")
+    budget_state = tmp_path / "budget_state.json"
+    halt_lock = tmp_path / "BUDGET_HALT.lock"
+
+    # Shared budget_state.json spend ($232) > ledger spend ($50) -> takes max ($232) -> $18 remaining <= $20 -> halt!
+    budget_state.write_text(json.dumps({"total_spend_usd": 232.0}), encoding="utf-8")
+    st = online_rl.check_budget_guard(ledger, total_budget_usd=250.0, reserve_floor_usd=20.0)
+    assert st.can_continue is False
+    assert st.shared_budget_spend_usd == pytest.approx(232.0)
+    assert st.total_spend_usd == pytest.approx(232.0)
+    assert st.remaining_usd == pytest.approx(18.0)
+
+    # Lower shared spend back to $100 -> allowed, then create BUDGET_HALT.lock -> immediate halt!
+    budget_state.write_text(json.dumps({"total_spend_usd": 100.0}), encoding="utf-8")
+    st_ok = online_rl.check_budget_guard(ledger, total_budget_usd=250.0, reserve_floor_usd=20.0)
+    assert st_ok.can_continue is True
+
+    halt_lock.write_text("emergency_stop_by_controller\n", encoding="utf-8")
+    st_lock = online_rl.check_budget_guard(ledger, total_budget_usd=250.0, reserve_floor_usd=20.0)
+    assert st_lock.can_continue is False
+    assert st_lock.halt_lock_present is True
+    assert "budget_halt_lock_present" in st_lock.reason
+    assert "emergency_stop_by_controller" in st_lock.reason
+
+    # OnlineRLLineage preflight MUST respect BUDGET_HALT.lock and never start any VMs
+    started: List[str] = []
+    fleet = online_rl.SpotFleetManager(
+        owner="online_rl:lock_test",
+        claims_dir=tmp_path / "claims",
+        vm_start_fn=lambda vm: (started.append(vm.name) or True, "10.0.0.1", ""),
+        vm_stop_fn=lambda _vm: True,
+    )
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="lock_test",
+        cpu_vms="2",
+        gpu_vm="civ5-rl-gpu-v2",
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "candidates.jsonl",
+        ledger_path=ledger,
+        work_dir=tmp_path / "work",
+        max_iterations=3,
+    )
+    res = online_rl.OnlineRLLineage(cfg, fleet=fleet).run()
+    assert res["status"] == "budget_halted"
+    assert "budget_halt_lock_present" in res["halt_reason"]
+    assert started == []
+
+
+@pytest.mark.parametrize("backend,expected_script", [
+    ("fast_single_process", "fc_gpu_batch_triage.py"),
+    ("real_bnw_rl", "fc_real_bnw_rl.py"),
+])
+def test_live_ssh_runner_wiring_collect_train_and_vgs_mocked(
+    tmp_path: Path,
+    backend: str,
+    expected_script: str,
+) -> None:
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text("", encoding="utf-8")
+    pi0 = tmp_path / "pi_0000.cvfc"
+    pi0.write_bytes(b"PI0")
+    pi1 = tmp_path / "work" / "checkpoints" / "pi_0001.cvfc"
+
+    seen_cmds: List[List[str]] = []
+
+    def mock_run_cmd(cmd: List[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        joined = " ".join(cmd)
+        if "collect-batch" in joined:
+            payload = {
+                "decisions": 300_000,
+                "games_completed": 48,
+                "cp_leak": 0,
+                "dow_rate": 0.02,
+                "bankrupt_turns_delta": 1.0,
+                "t100_cities": 4.4,
+                "rolling_t200_sci": 95.0,
+                "rolling_wr": 0.54,
+                "prince_wr": 0.60,
+                "king_wr": 0.14,
+                "archipelago_wr_ratio": 0.92,
+                "rl_batch": "/home/guido/civ5-work/batch_0001.npz",
+            }
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload) + "\n", stderr="")
+        if expected_script in joined:
+            pi1.parent.mkdir(parents=True, exist_ok=True)
+            pi1.write_bytes(b"PI1_TRAINED")
+            payload = {
+                "out_cvfc": str(pi1),
+                "val_max_sub_kl": 0.04,
+                "cum_kl_from_pi0": 0.06,
+                "policy_entropy": 0.78,
+                "val_loss": 1.42,
+            }
+            return subprocess.CompletedProcess(cmd, 0, stdout="train_log\n" + json.dumps(payload) + "\n", stderr="")
+        if "fc_value_guided_search.py" in joined:
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"turning_points": []}\n', stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=f"unexpected cmd: {joined}")
+
+    fleet = online_rl.SpotFleetManager(
+        owner=f"online_rl:ssh_{backend}",
+        claims_dir=tmp_path / "claims",
+        vm_start_fn=lambda _vm: (True, "10.0.0.99", ""),
+        vm_stop_fn=lambda _vm: True,
+    )
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id=f"ssh_{backend}",
+        cpu_vms="1",
+        gpu_vm="civ5-rl-gpu-v2",
+        init_cvfc=str(pi0),
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "candidates.jsonl",
+        ledger_path=ledger,
+        work_dir=tmp_path / "work",
+        max_iterations=1,
+        vgs_every=1,
+        trainer_backend=backend,
+        dry_run=False,
+    )
+    lineage = online_rl.OnlineRLLineage(cfg, fleet=fleet, run_cmd_fn=mock_run_cmd)
+    res = lineage.run()
+
+    assert res["status"] == "completed"
+    assert res["accepted_steps"] == 1
+    assert res["vgs_runs"] == 1
+    assert any("collect-batch" in " ".join(c) and "CIV5_MIX_SPEC_JSON" in " ".join(c) for c in seen_cmds)
+    assert any(expected_script in " ".join(c) for c in seen_cmds)
+    if backend == "fast_single_process":
+        assert any("--fast-single-process" in " ".join(c) for c in seen_cmds)
+    assert any("fc_value_guided_search.py" in " ".join(c) for c in seen_cmds)
+    assert lineage.vgs_runs[0]["ok"] is True
+    assert lineage.vgs_runs[0]["returncode"] == 0

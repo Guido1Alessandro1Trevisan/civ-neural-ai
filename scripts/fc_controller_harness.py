@@ -24,6 +24,7 @@ import json
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -32,14 +33,37 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fc_lab_coord import format_taste_memory_brief, list_active_claims, summarize_candidate_queue
+from fc_lab_coord import (
+    format_taste_memory_brief,
+    get_overdue_p0_actions,
+    list_active_claims,
+    list_redteam_actions,
+    open_redteam_action,
+    summarize_candidate_queue,
+)
 from fc_taste import compute_taste_stats, format_taste_digest, write_taste_scorecard_md
 
 EXPLICIT_GATE_TYPES = {"virgin_gate", "replication_gate"}
 NON_GATE_TYPES = {"fast_screen", "screen", "gpu_triage", "diagnostic", "harvest", "ablation"}
-COUNCIL_TRIGGER_KINDS = {"COUNCIL_ON_GATE_FAIL", "COUNCIL_BACKSTOP", "PLATEAU_BREAKER"}
+STRUCTURAL_PIVOT_TRIGGER_KINDS = {
+    "CHAINED_ANCHOR_STALL",
+    "MICRO_STEP_DEADLOCK",
+    "EVAL_OVERHEAD_HIGH",
+    "GPU_DUTY_LOW",
+}
+COUNCIL_TRIGGER_KINDS = {
+    "COUNCIL_ON_GATE_FAIL",
+    "COUNCIL_BACKSTOP",
+    "PLATEAU_BREAKER",
+    "CHAINED_ANCHOR_STALL",
+    "MICRO_STEP_DEADLOCK",
+    "EVAL_OVERHEAD_HIGH",
+    "GPU_DUTY_LOW",
+}
 MANAGED_WORKER_PREFIX = "civ5-rl-"
 CONTROLLER_VM_NAME = "civ5-controller"
+BUDGET_PACING_THRESHOLDS_USD = (50.0, 30.0)
+TELEMETRY_RING_WINDOW_SEC = 24 * 3600.0
 
 
 @dataclasses.dataclass
@@ -50,6 +74,10 @@ class HarnessConfig:
     queue_path: Path = Path("/home/guido/civ/runs/candidates.jsonl")
     outcomes_path: Optional[Path] = None
     scorecard_md_path: Optional[Path] = None
+    actions_path: Optional[Path] = None
+    budget_state_path: Optional[Path] = None
+    budget_halt_lock_path: Optional[Path] = None
+    self_profile_path: Optional[Path] = None
     hypotheses_path: Path = Path("/home/guido/civ/experiments/hypotheses.jsonl")
     state_path: Path = Path("/home/guido/civ/runs/harness_watchdog_state.json")
     decisions_path: Path = Path("/home/guido/civ/runs/harness_decisions.jsonl")
@@ -74,13 +102,24 @@ class HarnessConfig:
     orphan_vm_min_polls: int = 2
     orphan_vm_grace_min: float = 9.0
     council_attempt_cooldown_min: float = 45.0
+    structural_pivot_cooldown_min: float = 90.0
+    gate_defer_max_min: float = 45.0
     auto_revive_cooldown_min: float = 15.0
+    self_profile_interval_sec: float = 6 * 3600.0
 
     def __post_init__(self) -> None:
         if self.outcomes_path is None:
             self.outcomes_path = self.queue_path.parent / "taste_outcomes.jsonl"
         if self.scorecard_md_path is None:
             self.scorecard_md_path = self.queue_path.parent / "taste_scorecard.md"
+        if self.actions_path is None:
+            self.actions_path = self.queue_path.parent / "redteam_actions.jsonl"
+        if self.budget_state_path is None:
+            self.budget_state_path = self.state_path.parent / "budget_state.json"
+        if self.budget_halt_lock_path is None:
+            self.budget_halt_lock_path = self.claims_dir.parent / "BUDGET_HALT.lock"
+        if self.self_profile_path is None:
+            self.self_profile_path = self.state_path.parent / "self_profile_latest.md"
 
 
 @dataclasses.dataclass
@@ -105,6 +144,21 @@ class LabSnapshot:
     controller_idle_at_prompt: bool
     has_queued_messages: bool
     pane_tail: str = ""
+    terminated_gpu_vms: List[str] = dataclasses.field(default_factory=list)
+    unclaimed_idle_gpu_vms: List[str] = dataclasses.field(default_factory=list)
+    cpu_duty_pct: Optional[float] = None
+    gpu_duty_pct: Optional[float] = None
+    l4_duty_pct: Optional[float] = None
+    active_compute_sec_since_promo: float = 0.0
+    chained_anchor_advances_24h: int = 0
+    median_val_kl: Optional[float] = None
+    mean_eval_waste_frac: Optional[float] = None
+    open_overdue_p0_actions: List[Dict[str, Any]] = dataclasses.field(default_factory=list)
+    git_behind_count: int = 0
+    consecutive_frozen_ref_fails: int = 0
+    consecutive_micro_step_fails: int = 0
+    active_duty_polls: int = 0
+    recent_eval_waste_samples: int = 0
 
 
 def _classify_ledger_row(rec: Dict[str, Any]) -> str:
@@ -126,19 +180,76 @@ def _classify_ledger_row(rec: Dict[str, Any]) -> str:
     return "diagnostic"
 
 
+def _extract_ledger_cost_usd(rec: Dict[str, Any]) -> float:
+    for key in ("compute_usd", "actual_usd", "cost_usd", "est_usd"):
+        val = rec.get(key)
+        if val is not None:
+            try:
+                f = max(0.0, float(val))
+                if f > 0.0:
+                    return f
+            except (TypeError, ValueError):
+                continue
+    return 0.0
+
+
+def _extract_ledger_wall_minutes(rec: Dict[str, Any]) -> float:
+    if rec.get("wall_minutes") is not None:
+        try:
+            f = max(0.0, float(rec["wall_minutes"]))
+            if f > 0.0:
+                return f
+        except (TypeError, ValueError):
+            pass
+    if rec.get("wall_s") is not None:
+        try:
+            f = max(0.0, float(rec["wall_s"]) / 60.0)
+            if f > 0.0:
+                return f
+        except (TypeError, ValueError):
+            pass
+    return 0.0
+
+
+def _extract_optional_float(rec: Dict[str, Any], *keys: str) -> Optional[float]:
+    for k in keys:
+        val = rec.get(k)
+        if val is not None:
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _is_frozen_ref_record(rec: Dict[str, Any]) -> bool:
+    anchor = str(rec.get("anchor_mode", "") or "").strip().lower()
+    pfam = str(rec.get("paradigm_family", "") or "").strip().lower()
+    return ("frozen_ref" in anchor) or (pfam == "offline_1step_frozen_ref") or ("frozen_ref" in pfam)
+
+
 def parse_ledger(ledger_path: Path, now_ts: Optional[float] = None) -> Dict[str, Any]:
-    """Read runs/lab_velocity_ledger.jsonl with strict gate typing & deduplication."""
+    """Read runs/lab_velocity_ledger.jsonl with strict gate typing, est_usd/wall_s support & deduplication."""
     now_ts = time.time() if now_ts is None else now_ts
+    empty: Dict[str, Any] = {
+        "total_virgin_gates": 0,
+        "failed_virgin_gates": 0,
+        "recent_zero_promo_streak": 0,
+        "minutes_since_last_promotion": None,
+        "screens_per_hr": 0.0,
+        "virgin_evals_per_hr": 0.0,
+        "total_spend_usd": 0.0,
+        "total_wall_minutes": 0.0,
+        "chained_anchor_advances_24h": 0,
+        "consecutive_frozen_ref_fails": 0,
+        "consecutive_micro_step_fails": 0,
+        "median_val_kl": None,
+        "mean_eval_waste_frac": None,
+        "recent_eval_waste_samples": 0,
+        "recent_virgin_gates": [],
+    }
     if not ledger_path.exists():
-        return {
-            "total_virgin_gates": 0,
-            "failed_virgin_gates": 0,
-            "recent_zero_promo_streak": 0,
-            "minutes_since_last_promotion": None,
-            "screens_per_hr": 0.0,
-            "virgin_evals_per_hr": 0.0,
-            "total_spend_usd": 0.0,
-        }
+        return empty
 
     records: List[Dict[str, Any]] = []
     for raw in ledger_path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -146,23 +257,43 @@ def parse_ledger(ledger_path: Path, now_ts: Optional[float] = None) -> Dict[str,
         if not raw:
             continue
         try:
-            records.append(json.loads(raw))
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                records.append(obj)
         except json.JSONDecodeError:
             continue
 
     total_spend = 0.0
+    total_wall_minutes = 0.0
     dedup_gates: Dict[Tuple[str, str], Dict[str, Any]] = {}
     gate_order: List[Tuple[str, str]] = []
     fast_screens: List[Dict[str, Any]] = []
+    val_kls: List[float] = []
+    waste_fracs: List[float] = []
+    chained_advances_24h = 0
     last_promo_ts: Optional[float] = None
     first_ts: Optional[float] = None
 
     for rec in records:
-        cost = float(rec.get("compute_usd", rec.get("actual_usd", rec.get("cost_usd", 0.0))) or 0.0)
-        total_spend += max(0.0, cost)
+        cost = _extract_ledger_cost_usd(rec)
+        total_spend += cost
+        total_wall_minutes += _extract_ledger_wall_minutes(rec)
         ts = _extract_timestamp(rec)
         if ts is not None:
             first_ts = ts if first_ts is None else min(first_ts, ts)
+
+        vkl = _extract_optional_float(rec, "val_mean_sub_kl", "mean_sub_kl")
+        if vkl is not None:
+            val_kls.append(vkl)
+
+        wfrac = _extract_optional_float(rec, "eval_waste_frac", "overhead_frac")
+        if wfrac is None:
+            oh = _extract_optional_float(rec, "overhead_sec", "eval_overhead_sec")
+            tot = _extract_optional_float(rec, "wall_s", "total_sec")
+            if oh is not None and tot is not None and tot > 0:
+                wfrac = max(0.0, min(1.0, oh / tot))
+        if wfrac is not None:
+            waste_fracs.append(wfrac)
 
         cls = _classify_ledger_row(rec)
         if cls == "fast_screen":
@@ -175,6 +306,11 @@ def parse_ledger(ledger_path: Path, now_ts: Optional[float] = None) -> Dict[str,
             if bool(rec.get("confirmed_improvement")) or bool(rec.get("promoted")):
                 if ts is not None:
                     last_promo_ts = ts if last_promo_ts is None else max(last_promo_ts, ts)
+                    if ts >= now_ts - TELEMETRY_RING_WINDOW_SEC:
+                        chained_advances_24h += 1
+        elif bool(rec.get("anchor_advanced")) or bool(rec.get("chained_anchor_advance")):
+            if ts is not None and ts >= now_ts - TELEMETRY_RING_WINDOW_SEC:
+                chained_advances_24h += 1
 
     virgin_gates = [dedup_gates[k] for k in gate_order]
     failed_gates = sum(
@@ -187,6 +323,26 @@ def parse_ledger(ledger_path: Path, now_ts: Optional[float] = None) -> Dict[str,
         if bool(rec.get("confirmed_improvement")) or bool(rec.get("promoted")):
             break
         streak += 1
+
+    consecutive_frozen_ref_fails = 0
+    for rec in reversed(virgin_gates):
+        if bool(rec.get("confirmed_improvement")) or bool(rec.get("promoted")):
+            break
+        if _is_frozen_ref_record(rec):
+            consecutive_frozen_ref_fails += 1
+        else:
+            break
+
+    consecutive_micro_step_fails = 0
+    for rec in reversed(virgin_gates):
+        if bool(rec.get("confirmed_improvement")) or bool(rec.get("promoted")):
+            break
+        nw = _extract_optional_float(rec, "net_wins", "net_additional_wins")
+        vkl = _extract_optional_float(rec, "val_mean_sub_kl", "mean_sub_kl")
+        if nw is not None and abs(nw) <= 2.0 and vkl is not None and vkl < 0.03:
+            consecutive_micro_step_fails += 1
+        else:
+            break
 
     window_sec = 7200.0
     recent_screens = [r for r in fast_screens if (_extract_timestamp(r) or 0.0) >= now_ts - window_sec]
@@ -203,6 +359,25 @@ def parse_ledger(ledger_path: Path, now_ts: Optional[float] = None) -> Dict[str,
     else:
         mins_since_promo = None
 
+    recent_waste = waste_fracs[-6:]
+    mean_waste = round(sum(recent_waste) / len(recent_waste), 4) if recent_waste else None
+    median_kl = round(statistics.median(val_kls[-12:]), 5) if val_kls else None
+
+    recent_gate_summaries = [
+        {
+            "wave_id": r.get("wave_id", ""),
+            "candidate": r.get("candidate", ""),
+            "promoted": bool(r.get("confirmed_improvement") or r.get("promoted")),
+            "paradigm_family": r.get("paradigm_family", ""),
+            "anchor_mode": r.get("anchor_mode", ""),
+            "val_mean_sub_kl": _extract_optional_float(r, "val_mean_sub_kl", "mean_sub_kl"),
+            "net_wins": _extract_optional_float(r, "net_wins", "net_additional_wins"),
+            "cost_usd": round(_extract_ledger_cost_usd(r), 4),
+            "wall_minutes": round(_extract_ledger_wall_minutes(r), 2),
+        }
+        for r in virgin_gates[-8:]
+    ]
+
     return {
         "total_virgin_gates": len(virgin_gates),
         "failed_virgin_gates": failed_gates,
@@ -211,6 +386,14 @@ def parse_ledger(ledger_path: Path, now_ts: Optional[float] = None) -> Dict[str,
         "screens_per_hr": round(screens_per_hr, 2),
         "virgin_evals_per_hr": round(virgin_evals_per_hr, 2),
         "total_spend_usd": round(total_spend, 4),
+        "total_wall_minutes": round(total_wall_minutes, 2),
+        "chained_anchor_advances_24h": chained_advances_24h,
+        "consecutive_frozen_ref_fails": consecutive_frozen_ref_fails,
+        "consecutive_micro_step_fails": consecutive_micro_step_fails,
+        "median_val_kl": median_kl,
+        "mean_eval_waste_frac": mean_waste,
+        "recent_eval_waste_samples": len(recent_waste),
+        "recent_virgin_gates": recent_gate_summaries,
     }
 
 
@@ -305,15 +488,20 @@ def _append_decision(decisions_path: Path, record: Dict[str, Any]) -> None:
 
 
 def compute_effective_spend(ledger_spend_usd: float, state: Dict[str, Any]) -> float:
-    """Effective spend is max(ledger_spend, accumulated estimated_live_burn_usd)."""
-    est_burn = float(state.get("estimated_live_burn_usd", 0.0) or 0.0)
-    return max(float(ledger_spend_usd or 0.0), est_burn)
+    """Additive spend: ledger_spend + unlogged_burn_since_ledger_update (floored by legacy estimated_live_burn_usd)."""
+    ledger_val = max(0.0, float(ledger_spend_usd or 0.0))
+    unlogged = max(0.0, float(state.get("unlogged_burn_since_ledger_update", 0.0) or 0.0))
+    est_burn = max(0.0, float(state.get("estimated_live_burn_usd", 0.0) or 0.0))
+    return max(ledger_val + unlogged, est_burn)
 
 
 def accumulate_live_burn(snap: LabSnapshot, state: Dict[str, Any], cfg: HarnessConfig) -> float:
-    """Estimate incremental live VM/GPU burn since last poll and accumulate into state."""
+    """Estimate incremental live VM/GPU burn since last poll into both legacy live burn & additive unlogged burn."""
     prev_burn = float(state.get("estimated_live_burn_usd", 0.0) or 0.0)
+    prev_ledger = state.get("last_ledger_spend_usd")
+    curr_ledger = max(0.0, float(snap.total_spend_usd or 0.0))
     last_poll_ts = state.get("last_poll_ts")
+
     if last_poll_ts is not None:
         dt_sec = max(0.0, float(snap.now_ts) - float(last_poll_ts))
         dt_hr = dt_sec / 3600.0
@@ -321,11 +509,186 @@ def accumulate_live_burn(snap: LabSnapshot, state: Dict[str, Any], cfg: HarnessC
             len(snap.running_cpu_vms) * cfg.cpu_vm_hourly_usd
             + len(snap.running_gpu_vms) * cfg.gpu_vm_hourly_usd
         )
-        new_burn = round(prev_burn + hourly_rate * dt_hr, 6)
+        delta_burn = hourly_rate * dt_hr
+        new_burn = round(prev_burn + delta_burn, 6)
     else:
+        delta_burn = 0.0
         new_burn = round(prev_burn, 6)
+
+    if prev_ledger is None:
+        state["last_ledger_spend_usd"] = curr_ledger
+        unlogged = max(0.0, float(state.get("unlogged_burn_since_ledger_update", 0.0) or 0.0)) + delta_burn
+    elif curr_ledger > float(prev_ledger) + 1e-9:
+        # Ledger caught up with new wave(s) -> reset unlogged burn accumulator
+        state["last_ledger_spend_usd"] = curr_ledger
+        unlogged = 0.0
+    else:
+        unlogged = max(0.0, float(state.get("unlogged_burn_since_ledger_update", 0.0) or 0.0)) + delta_burn
+
+    state["unlogged_burn_since_ledger_update"] = round(unlogged, 6)
     state["estimated_live_burn_usd"] = new_burn
     return new_burn
+
+
+def _persist_budget_state(
+    cfg: HarnessConfig,
+    *,
+    now_ts: float,
+    ledger_spend_usd: float,
+    state: Dict[str, Any],
+    effective_spend_usd: float,
+    remaining_budget_usd: float,
+    budget_halted: bool,
+) -> None:
+    payload = {
+        "ts": now_ts,
+        "total_budget_usd": cfg.total_budget_usd,
+        "reserve_floor_usd": cfg.budget_reserve_usd,
+        "ledger_spend_usd": round(max(0.0, float(ledger_spend_usd or 0.0)), 4),
+        "unlogged_burn_since_ledger_update": round(
+            max(0.0, float(state.get("unlogged_burn_since_ledger_update", 0.0) or 0.0)), 4
+        ),
+        "estimated_live_burn_usd": round(
+            max(0.0, float(state.get("estimated_live_burn_usd", 0.0) or 0.0)), 4
+        ),
+        "effective_spend_usd": round(effective_spend_usd, 4),
+        "remaining_budget_usd": round(remaining_budget_usd, 4),
+        "budget_halted": bool(budget_halted),
+    }
+    _save_state_atomic(cfg.budget_state_path, payload)
+
+
+def write_budget_halt_lock(
+    lock_path: Path,
+    *,
+    now_ts: float,
+    effective_spend_usd: float,
+    remaining_budget_usd: float,
+    reserve_floor_usd: float,
+    force_stopped_vms: Sequence[str],
+) -> Path:
+    payload = {
+        "ts": now_ts,
+        "reason": "BUDGET_RESERVE_FLOOR_REACHED",
+        "effective_spend_usd": round(effective_spend_usd, 4),
+        "remaining_budget_usd": round(remaining_budget_usd, 4),
+        "reserve_floor_usd": round(reserve_floor_usd, 4),
+        "force_stopped_vms": list(force_stopped_vms),
+    }
+    _save_state_atomic(lock_path, payload)
+    return lock_path
+
+
+def force_stop_all_running_workers(
+    snap: LabSnapshot,
+    cfg: HarnessConfig,
+    *,
+    dry_run: bool = False,
+    stop_vm_fn: Optional[Callable[[HarnessConfig, str], bool]] = None,
+) -> List[str]:
+    """Force-stop ALL running managed `civ5-rl-*` VMs (INCLUDING claimed VMs!) at hard budget floor."""
+    seen: set = set()
+    targets: List[str] = []
+    for name in list(snap.running_cpu_vms) + list(snap.running_gpu_vms):
+        if _is_managed_worker_vm(name) and name not in seen:
+            seen.add(name)
+            targets.append(name)
+    if dry_run or not targets:
+        return []
+    stopper = stop_vm_fn or (lambda c, n: stop_gcp_worker_vm(c, n))
+    stopped: List[str] = []
+    for vm in targets:
+        if stopper(cfg, vm):
+            stopped.append(vm)
+    return stopped
+
+
+def _emit_budget_pacing_warnings(
+    now_ts: float,
+    effective_spend: float,
+    remaining_budget: float,
+    state: Dict[str, Any],
+    cfg: HarnessConfig,
+    *,
+    dry_run: bool = False,
+) -> List[float]:
+    emitted_now: List[float] = []
+    if remaining_budget <= cfg.budget_reserve_usd:
+        return emitted_now
+    seen = set(float(x) for x in state.get("budget_warnings_emitted", []))
+    for threshold in BUDGET_PACING_THRESHOLDS_USD:
+        if remaining_budget <= threshold and threshold not in seen:
+            seen.add(threshold)
+            emitted_now.append(threshold)
+            if not dry_run:
+                _append_decision(cfg.decisions_path, {
+                    "ts": now_ts,
+                    "event": "BUDGET_PACING_WARN",
+                    "threshold_remaining_usd": threshold,
+                    "effective_spend_usd": round(effective_spend, 4),
+                    "remaining_budget_usd": round(remaining_budget, 4),
+                })
+    state["budget_warnings_emitted"] = sorted(seen, reverse=True)
+    return emitted_now
+
+
+def _compute_duty_from_ring(ring: Sequence[Dict[str, Any]]) -> Tuple[Optional[float], Optional[float], Optional[float], int]:
+    active = [s for s in ring if s.get("active_poll")]
+    n = len(active)
+    if n == 0:
+        return (None, None, None, 0)
+    cpu_duty = sum(1 for s in active if int(s.get("running_cpu", 0) or 0) > 0) / n
+    gpu_duty = sum(1 for s in active if int(s.get("running_gpu", 0) or 0) > 0) / n
+    l4_duty = sum(1 for s in active if int(s.get("running_l4", 0) or 0) > 0) / n
+    return (round(cpu_duty, 4), round(gpu_duty, 4), round(l4_duty, 4), n)
+
+
+def update_telemetry_ring(snap: LabSnapshot, state: Dict[str, Any], cfg: HarnessConfig) -> Dict[str, Any]:
+    """Maintain rolling 24h telemetry ring in state['telemetry_ring'] and active compute time since promo."""
+    ring: List[Dict[str, Any]] = list(state.get("telemetry_ring", []))
+    last_poll_ts = state.get("last_poll_ts")
+    dt_sec = max(0.0, float(snap.now_ts) - float(last_poll_ts)) if last_poll_ts is not None else 0.0
+    dt_sec = min(dt_sec, 3600.0)  # Cap single-poll gap to avoid clock-jump spikes
+
+    promo_count = max(0, int(snap.total_virgin_gates) - int(snap.failed_virgin_gates))
+    prev_promo_count = state.get("last_promo_count")
+    if prev_promo_count is not None and promo_count > int(prev_promo_count):
+        state["active_compute_sec_since_promo"] = 0.0
+    state["last_promo_count"] = promo_count
+
+    if len(snap.running_cpu_vms) > 0 or len(snap.running_gpu_vms) > 0:
+        prev_active = float(state.get("active_compute_sec_since_promo", 0.0) or 0.0)
+        state["active_compute_sec_since_promo"] = round(prev_active + dt_sec, 2)
+
+    running_l4 = sum(1 for v in snap.running_gpu_vms if "gpu-v2" in v.lower() or "l4" in v.lower())
+    active_poll = (
+        len(snap.running_cpu_vms) > 0
+        or len(snap.running_gpu_vms) > 0
+        or snap.active_subagents > 0
+        or len(snap.running_gates) > 0
+    )
+    ring.append({
+        "ts": float(snap.now_ts),
+        "running_cpu": len(snap.running_cpu_vms),
+        "running_gpu": len(snap.running_gpu_vms),
+        "running_l4": running_l4,
+        "active_subagents": int(snap.active_subagents),
+        "running_gates": len(snap.running_gates),
+        "active_poll": bool(active_poll),
+        "dt_sec": round(dt_sec, 2),
+    })
+    cutoff = float(snap.now_ts) - TELEMETRY_RING_WINDOW_SEC
+    ring = [s for s in ring if float(s.get("ts", 0.0) or 0.0) >= cutoff][-500:]
+    state["telemetry_ring"] = ring
+
+    cpu_d, gpu_d, l4_d, active_polls = _compute_duty_from_ring(ring)
+    return {
+        "cpu_duty_pct": cpu_d,
+        "gpu_duty_pct": gpu_d,
+        "l4_duty_pct": l4_d,
+        "active_duty_polls": active_polls,
+        "active_compute_sec_since_promo": float(state.get("active_compute_sec_since_promo", 0.0) or 0.0),
+    }
 
 
 def _safe_mtime(path: Path) -> float:
@@ -346,12 +709,34 @@ def compute_progress_signature(snap: LabSnapshot, cfg: HarnessConfig) -> str:
     return f"{pane_hash}:{max_mtime:.3f}"
 
 
+def _gate_blocking_seconds(snap: LabSnapshot, state: Dict[str, Any]) -> float:
+    if not snap.running_gates:
+        return 0.0
+    starts: List[float] = []
+    defer_ts = state.get("gate_defer_since_ts")
+    if defer_ts is not None:
+        try:
+            starts.append(float(defer_ts))
+        except (TypeError, ValueError):
+            pass
+    for g in snap.running_gates:
+        uts = g.get("updated_ts")
+        if uts is not None:
+            try:
+                starts.append(float(uts))
+            except (TypeError, ValueError):
+                pass
+    if not starts:
+        return 0.0
+    return max(0.0, float(snap.now_ts) - min(starts))
+
+
 def evaluate_triggers(
     snap: LabSnapshot,
     state: Dict[str, Any],
     cfg: HarnessConfig,
 ) -> List[Dict[str, Any]]:
-    """Pure decision engine implementing queue-first dispatch and event-driven council."""
+    """Pure decision engine implementing queue-first dispatch, structural-pivot triggers, and 3-lens council."""
     triggers: List[Dict[str, Any]] = []
     effective_spend = compute_effective_spend(snap.total_spend_usd, state)
     remaining_budget = cfg.total_budget_usd - effective_spend
@@ -361,12 +746,29 @@ def evaluate_triggers(
     last_fired: Dict[str, float] = state.get("last_fired", {})
     cooldown_sec = cfg.alarm_cooldown_min * 60.0
     gate_running = len(snap.running_gates) > 0
+    gate_blocking_sec = _gate_blocking_seconds(snap, state)
+    gate_defer_expired = gate_running and (gate_blocking_sec >= cfg.gate_defer_max_min * 60.0)
+    defer_tmux_for_gate = gate_running and (not gate_defer_expired)
 
     def can_fire(name: str, custom_cooldown_sec: Optional[float] = None) -> bool:
         cd = cooldown_sec if custom_cooldown_sec is None else custom_cooldown_sec
         return (snap.now_ts - float(last_fired.get(name, 0.0))) >= cd
 
-    # 1. Idle prompt guard (controller stopped completely)
+    has_overdue_p0 = len(snap.open_overdue_p0_actions) > 0
+
+    # 1a. Overdue P0 Red-Team Action (priority 1; suppresses UNDERUTILIZATION while overdue P0 exists)
+    if has_overdue_p0 and can_fire("REDTEAM_ACTION_OVERDUE", custom_cooldown_sec=30 * 60.0):
+        ids = [str(a.get("action_id", "?")) for a in snap.open_overdue_p0_actions[:3]]
+        triggers.append({
+            "kind": "REDTEAM_ACTION_OVERDUE",
+            "priority": 1,
+            "reason": (
+                f"{len(snap.open_overdue_p0_actions)} P0 red-team action(s) overdue in runs/redteam_actions.jsonl "
+                f"({ids}). Claim and verify/falsify before launching more frozen-ref waves!"
+            ),
+        })
+
+    # 1b. Idle prompt guard (controller stopped completely)
     idle_since = state.get("idle_since_ts")
     if snap.controller_idle_at_prompt:
         if idle_since is not None and (snap.now_ts - float(idle_since)) >= cfg.idle_nudge_min * 60.0:
@@ -389,14 +791,100 @@ def evaluate_triggers(
             ),
         })
 
-    # 3. Diagnostic-Only Council & Plateau-Breaker (SUPPRESSED while a virgin/replication gate is in flight!)
-    # Most candidates should lose; only fire the 3-model council when >=3 new gates fail (screen->virgin disconnect)
-    # or on the 120-minute diagnostic backstop. Guarded by COUNCIL_ATTEMPT cooldown so failed injects never spam peers.
+    # 2b. Structural-Pivot Triggers (shared 90m STRUCTURAL_PIVOT_ATTEMPT meta-cooldown;
+    #     NEVER permanently silenced by running_gates > 0 — opens action immediately and defers tmux until clear or >45m!)
+    pivot_ready = can_fire(
+        "STRUCTURAL_PIVOT_ATTEMPT",
+        custom_cooldown_sec=cfg.structural_pivot_cooldown_min * 60.0,
+    )
+    if pivot_ready:
+        active_compute_sec = max(
+            float(snap.active_compute_sec_since_promo or 0.0),
+            float(state.get("active_compute_sec_since_promo", 0.0) or 0.0),
+        )
+        gates_since_promo = int(snap.recent_zero_promo_streak)
+
+        # CHAINED_ANCHOR_STALL (priority 2)
+        if (active_compute_sec >= 6 * 3600.0 and gates_since_promo >= 6) or (snap.consecutive_frozen_ref_fails >= 3):
+            triggers.append({
+                "kind": "CHAINED_ANCHOR_STALL",
+                "priority": 2,
+                "defer_tmux": defer_tmux_for_gate,
+                "action_priority": "P0",
+                "action_category": "PARADIGM",
+                "reason": (
+                    f"Chained anchor stall: active_compute_since_promo={active_compute_sec/3600.0:.1f}h, "
+                    f"gates_since_promo={gates_since_promo}, consecutive_frozen_ref_fails={snap.consecutive_frozen_ref_fails}. "
+                    "Break out of offline_1step_frozen_ref basin immediately!"
+                ),
+            })
+
+        # MICRO_STEP_DEADLOCK (priority 2)
+        if snap.consecutive_micro_step_fails >= 4:
+            triggers.append({
+                "kind": "MICRO_STEP_DEADLOCK",
+                "priority": 2,
+                "defer_tmux": defer_tmux_for_gate,
+                "action_priority": "P0",
+                "action_category": "PARADIGM",
+                "reason": (
+                    f"Micro-step deadlock: {snap.consecutive_micro_step_fails} consecutive failed virgin gates "
+                    f"with |net_wins|<=2 and val_mean_sub_kl<0.03 (median_val_kl={snap.median_val_kl}). "
+                    "Trust-region KL is too tight to move policy off the baseline!"
+                ),
+            })
+
+        # EVAL_OVERHEAD_HIGH (priority 3)
+        if (
+            snap.mean_eval_waste_frac is not None
+            and snap.mean_eval_waste_frac > 0.30
+            and snap.recent_eval_waste_samples >= 3
+        ):
+            triggers.append({
+                "kind": "EVAL_OVERHEAD_HIGH",
+                "priority": 3,
+                "defer_tmux": defer_tmux_for_gate,
+                "action_priority": "P1",
+                "action_category": "SYSTEMS",
+                "reason": (
+                    f"Eval overhead high: mean_eval_waste_frac={snap.mean_eval_waste_frac*100:.1f}% "
+                    f"(>30%) across last {snap.recent_eval_waste_samples} fleet runs. Optimize warm-pool / sync overhead."
+                ),
+            })
+
+        # GPU_DUTY_LOW (priority 4)
+        ring_cpu, ring_gpu, ring_l4, ring_polls = _compute_duty_from_ring(state.get("telemetry_ring", []))
+        eff_gpu_duty = snap.gpu_duty_pct if snap.gpu_duty_pct is not None else ring_gpu
+        eff_l4_duty = snap.l4_duty_pct if snap.l4_duty_pct is not None else ring_l4
+        eff_active_polls = snap.active_duty_polls if snap.active_duty_polls > 0 else ring_polls
+        gpu_low = eff_gpu_duty is not None and eff_gpu_duty < 0.35 and eff_active_polls >= 12
+        l4_idle = (
+            eff_l4_duty is not None
+            and eff_l4_duty == 0.0
+            and eff_active_polls >= 18
+            and len(snap.running_cpu_vms) >= 4
+        )
+        if gpu_low or l4_idle:
+            triggers.append({
+                "kind": "GPU_DUTY_LOW",
+                "priority": 4,
+                "defer_tmux": defer_tmux_for_gate,
+                "action_priority": "P1",
+                "action_category": "SYSTEMS",
+                "reason": (
+                    f"GPU duty low over {eff_active_polls} active polls: gpu_duty={eff_gpu_duty}, "
+                    f"l4_duty={eff_l4_duty}, running_cpu={len(snap.running_cpu_vms)}, "
+                    f"unclaimed_idle_gpu={snap.unclaimed_idle_gpu_vms}."
+                ),
+            })
+
+    # 3. Diagnostic-Only Council & Plateau-Breaker
+    #    PLATEAU_BREAKER is NO LONGER permanently blacked out by running_gates > 0 — after 45m gate defer it breaks through!
     council_attempt_ready = can_fire(
         "COUNCIL_ATTEMPT",
         custom_cooldown_sec=cfg.council_attempt_cooldown_min * 60.0,
     )
-    if not gate_running and council_attempt_ready:
+    if council_attempt_ready:
         last_audited_failed = int(state.get("last_audited_failed_gates", 0) or 0)
         new_failed_gates = snap.failed_virgin_gates - last_audited_failed
         screen_disconnect = new_failed_gates >= cfg.council_failed_gates_threshold
@@ -408,7 +896,8 @@ def evaluate_triggers(
                 or snap.minutes_since_last_promotion >= cfg.plateau_min
             )
         )
-        if screen_disconnect and plateau_hit and can_fire("PLATEAU_BREAKER", custom_cooldown_sec=60 * 60.0):
+        allow_plateau = (not gate_running) or gate_defer_expired
+        if allow_plateau and screen_disconnect and plateau_hit and can_fire("PLATEAU_BREAKER", custom_cooldown_sec=60 * 60.0):
             triggers.append({
                 "kind": "PLATEAU_BREAKER",
                 "priority": 3,
@@ -418,7 +907,7 @@ def evaluate_triggers(
                     "Diagnose screen->virgin disconnect & recurring gameplay failure."
                 ),
             })
-        elif screen_disconnect and can_fire("COUNCIL_ON_GATE_FAIL", custom_cooldown_sec=45 * 60.0):
+        elif (not gate_running) and screen_disconnect and can_fire("COUNCIL_ON_GATE_FAIL", custom_cooldown_sec=45 * 60.0):
             triggers.append({
                 "kind": "COUNCIL_ON_GATE_FAIL",
                 "priority": 3,
@@ -427,16 +916,17 @@ def evaluate_triggers(
                     "Triggering diagnostic 3-model council."
                 ),
             })
-        elif can_fire("COUNCIL_BACKSTOP", custom_cooldown_sec=cfg.council_backstop_min * 60.0):
+        elif (not gate_running) and can_fire("COUNCIL_BACKSTOP", custom_cooldown_sec=cfg.council_backstop_min * 60.0):
             triggers.append({
                 "kind": "COUNCIL_BACKSTOP",
                 "priority": 4,
                 "reason": f"{cfg.council_backstop_min:.0f}-minute diagnostic council backstop.",
             })
 
-    # 4. Claim-aware Underutilization alarm (counts real subagents + truly unclaimed idle VMs only)
+    # 4. Claim-aware Underutilization alarm (SUPPRESSED while any overdue P0 red-team action exists!)
     if (
-        snap.active_subagents < cfg.min_active_subagents
+        (not has_overdue_p0)
+        and snap.active_subagents < cfg.min_active_subagents
         and len(snap.unclaimed_idle_vms) >= cfg.min_unclaimed_idle_vms
         and can_fire("UNDERUTILIZATION")
     ):
@@ -454,44 +944,134 @@ def evaluate_triggers(
     return triggers
 
 
+def build_council_evidence_bundle(
+    snap: LabSnapshot,
+    triggers: Sequence[Dict[str, Any]],
+    cfg: HarnessConfig,
+    taste_stats: Optional[Dict[str, Any]] = None,
+) -> Tuple[Path, str]:
+    """Build deterministic inline runs/council_context/<ts>_bundle.md for 3-lens Red-Team Council."""
+    ctx_dir = cfg.repo_dir / "runs" / "council_context"
+    ctx_dir.mkdir(parents=True, exist_ok=True)
+    ts_tag = time.strftime("%Y%m%d_%H%M%S", time.gmtime(snap.now_ts))
+    bundle_path = ctx_dir / f"{ts_tag}_bundle.md"
+
+    taste_digest = format_taste_digest(cfg.outcomes_path, cfg.hypotheses_path, stats=taste_stats)
+    taste_brief = format_taste_memory_brief(cfg.hypotheses_path)
+    ledger_info = parse_ledger(cfg.ledger_path, now_ts=snap.now_ts)
+    open_actions = list_redteam_actions(cfg.actions_path, states=("OPEN", "IN_PROGRESS"))
+
+    lines = [
+        f"# 3-Lens Red-Team Council Evidence Bundle ({ts_tag} UTC)",
+        "",
+        "## Active Triggers",
+    ]
+    for t in triggers:
+        lines.append(f"- `{t.get('kind')}` (P{t.get('priority')}): {t.get('reason')}")
+
+    lines.extend([
+        "",
+        "## Live Lab Metrics",
+        f"- Virgin gates: `{snap.total_virgin_gates}` total / `{snap.failed_virgin_gates}` failed / streak=`{snap.recent_zero_promo_streak}` / mins_since_promo=`{snap.minutes_since_last_promotion}`",
+        f"- Velocity: screens/hr=`{snap.screens_per_hr:.2f}`, virgin_evals/hr=`{snap.virgin_evals_per_hr:.2f}`, active_compute_since_promo=`{snap.active_compute_sec_since_promo/3600.0:.2f}h`, chained_anchor_advances_24h=`{snap.chained_anchor_advances_24h}`",
+        f"- Spend: ledger_usd=`${snap.total_spend_usd:.2f}` / budget=`${cfg.total_budget_usd:.2f}` (reserve `${cfg.budget_reserve_usd:.2f}`)",
+        f"- Fleet: CPU=`{len(snap.running_cpu_vms)}run/{len(snap.unclaimed_idle_vms)}unclaimed_idle`, GPU=`{len(snap.running_gpu_vms)}run/{len(snap.unclaimed_idle_gpu_vms)}unclaimed_idle`, duty(cpu/gpu/l4)=`{snap.cpu_duty_pct}/{snap.gpu_duty_pct}/{snap.l4_duty_pct}`",
+        f"- Queue & Agents: queued=`{len(snap.queued_candidates)}`, running_gates=`{len(snap.running_gates)}`, active=`{snap.active_subagents}sub/{snap.active_tasks}task`, git_behind=`{snap.git_behind_count}`",
+        "",
+        "## Train KL / Anchor / Overhead Digest",
+        f"- `median_val_kl`: `{snap.median_val_kl}` | `consecutive_frozen_ref_fails`: `{snap.consecutive_frozen_ref_fails}` | `consecutive_micro_step_fails`: `{snap.consecutive_micro_step_fails}`",
+        f"- `mean_eval_waste_frac`: `{snap.mean_eval_waste_frac}` (samples=`{snap.recent_eval_waste_samples}`)",
+    ])
+    for g in ledger_info.get("recent_virgin_gates", [])[-6:]:
+        lines.append(
+            f"  - gate `{g['wave_id']}` cand=`{g['candidate']}` promo=`{g['promoted']}` "
+            f"family=`{g['paradigm_family']}` anchor=`{g['anchor_mode']}` kl=`{g['val_mean_sub_kl']}` "
+            f"net_wins=`{g['net_wins']}` cost=`${g['cost_usd']}` wall=`{g['wall_minutes']}m`"
+        )
+
+    lines.extend([
+        "",
+        "## Empirical Taste Scorecard & Priors/Dead-Ends",
+        f"- Scorecard: {taste_digest or 'none'}",
+        f"- Priors/Dead-Ends: {taste_brief or 'none'}",
+        "",
+        f"## Open Red-Team Actions ({len(open_actions)})",
+    ])
+    if open_actions:
+        for a in open_actions[-10:]:
+            overdue = float(a.get("due_ts", float("inf"))) <= snap.now_ts
+            lines.append(
+                f"- `{a.get('action_id')}` [{a.get('priority')}/{a.get('category')}/{a.get('state')}{'/OVERDUE' if overdue else ''}]: {a.get('finding')}"
+            )
+    else:
+        lines.append("- None")
+
+    bundle_text = "\n".join(lines) + "\n"
+    bundle_path.write_text(bundle_text, encoding="utf-8")
+    return bundle_path, bundle_text
+
+
+def parse_three_lens_findings(critique_text: str) -> List[Dict[str, str]]:
+    """Extract [SYSTEMS], [PARADIGM], [GAMEPLAY] findings from peer critique text."""
+    findings: List[Dict[str, str]] = []
+    if not critique_text:
+        return findings
+    pat = re.compile(
+        r"^\s*(?:[-*•]+|\d+[.)])?\s*\*?\*?\[(SYSTEMS|PARADIGM|GAMEPLAY)\]\*?\*?\s*(?:\((P[012])\))?\s*[:\-–]?\s*(.+)$",
+        re.IGNORECASE,
+    )
+    for raw in critique_text.splitlines():
+        m = pat.match(raw.strip())
+        if not m:
+            continue
+        cat = m.group(1).upper()
+        explicit_prio = m.group(2).upper() if m.group(2) else ""
+        body = m.group(3).strip()
+        if not body:
+            continue
+        if explicit_prio:
+            prio = explicit_prio
+        elif "P0" in body.upper() or cat == "PARADIGM":
+            prio = "P0"
+        else:
+            prio = "P1"
+        findings.append({"category": cat, "priority": prio, "finding": body[:500]})
+    return findings
+
+
 def run_external_peer_critique(
     snap: LabSnapshot,
     triggers: Sequence[Dict[str, Any]],
     cfg: HarnessConfig,
-    timeout_sec: int = 90,
+    timeout_sec: int = 180,
     taste_stats: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, str]:
-    """Invoke available cross-model CLI peers (codex, claude) read-only for independent critique."""
+    """Invoke cross-model CLI peers (codex via stdin bundle, claude --print) with 3-lens evidence packet."""
     critique_dir = cfg.repo_dir / "runs" / "council_critiques"
     critique_dir.mkdir(parents=True, exist_ok=True)
     ts_tag = time.strftime("%Y%m%d_%H%M%S", time.gmtime(snap.now_ts))
-    taste_digest = format_taste_digest(cfg.outcomes_path, cfg.hypotheses_path, stats=taste_stats)
-    taste_brief = format_taste_memory_brief(cfg.hypotheses_path)
-    taste_section = (
-        f" Empirical Taste Scorecard: {taste_digest}. Priors/Dead-Ends: {taste_brief}."
-        if (taste_digest or taste_brief)
-        else ""
-    )
+    bundle_path, bundle_text = build_council_evidence_bundle(snap, triggers, cfg, taste_stats=taste_stats)
+
     prompt = (
-        "You are an independent adversarial Red-Team Reviewer auditing the Civ5 RL lab. "
-        f"Live metrics: virgin_gates={snap.total_virgin_gates}, failed_gates={snap.failed_virgin_gates}, "
-        f"zero_promo_streak={snap.recent_zero_promo_streak}, screens_per_hr={snap.screens_per_hr:.2f}, "
-        f"virgin_evals_per_hr={snap.virgin_evals_per_hr:.2f}, spend_usd={snap.total_spend_usd:.2f}, "
-        f"cpu_vms={len(snap.running_cpu_vms)}run/{len(snap.unclaimed_idle_vms)}unclaimed_idle, "
-        f"queued_candidates={len(snap.queued_candidates)}, running_gates={len(snap.running_gates)}, "
-        f"active={snap.active_subagents}sub/{snap.active_tasks}task, triggers={[t['kind'] for t in triggers]}. "
-        "Inspect runs/lab_velocity_dashboard.md, runs/candidates.jsonl, experiments/hypotheses.jsonl, and docs/controller_harness.md if present (read-only)."
-        f"{taste_section} "
-        "Give EXACTLY 3 concise, brutal bullet challenges (<=25 words each): "
-        "(1) Unmeasured forecast to test cheaply, (2) #1 promotion-funnel or wall-clock bottleneck, "
-        "(3) Clean structural AI/RL/architecture change to break the Elo plateau."
+        "You are an independent adversarial Red-Team Reviewer auditing the Civ5 RL lab.\n"
+        "Use the inline Evidence Bundle below (and read-only repo inspection if needed).\n"
+        "Respond with EXACTLY 3 concrete, evidence-cited findings — one per mandatory lens:\n"
+        "- [SYSTEMS] (P0 or P1): Cite exact file:line or metric + concrete diff/command to fix the #1 systems/GPU/eval-overhead bottleneck.\n"
+        "- [PARADIGM] (P0 or P1): Cite exact file:line or KL/anchor metric + concrete structural RL/training pivot to break the plateau.\n"
+        "- [GAMEPLAY] (P0 or P1): Cite exact file:line or loss metric + concrete gameplay/curriculum/search fix.\n"
+        "Every line MUST start with `[SYSTEMS]`, `[PARADIGM]`, or `[GAMEPLAY]`, cite `file:line` or a metric from the bundle, "
+        "and end with a concrete diff or command."
     )
+    codex_stdin = f"{prompt}\n\nEvidence bundle path: {bundle_path}\n\n---\n\n{bundle_text}"
+    claude_prompt = f"{prompt}\n\nEvidence bundle path: {bundle_path}\n\n---\n\n{bundle_text}"
+
     outputs: Dict[str, str] = {}
 
     if shutil.which("codex"):
         try:
             res = subprocess.run(
-                ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", prompt],
+                ["codex", "exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "-"],
+                input=codex_stdin,
                 cwd=str(cfg.repo_dir),
                 capture_output=True,
                 text=True,
@@ -503,13 +1083,24 @@ def run_external_peer_critique(
                 out_file = critique_dir / f"{ts_tag}_codex.md"
                 out_file.write_text(txt, encoding="utf-8")
                 outputs["codex"] = str(out_file)
+                for item in parse_three_lens_findings(txt):
+                    open_redteam_action(
+                        cfg.actions_path,
+                        source="codex",
+                        priority=item["priority"],
+                        category=item["category"],
+                        finding=item["finding"],
+                        source_ref=str(out_file),
+                        waves_at_open=snap.total_virgin_gates,
+                        now_ts=snap.now_ts,
+                    )
         except Exception:
             pass
 
     if shutil.which("claude"):
         try:
             res = subprocess.run(
-                ["claude", "-p", "--permission-mode", "plan", "--allowedTools", "Read,Glob,Grep", "--", prompt],
+                ["claude", "--print", "--allowedTools", "Read,Glob,Grep", "--", claude_prompt],
                 cwd=str(cfg.repo_dir),
                 capture_output=True,
                 text=True,
@@ -521,6 +1112,17 @@ def run_external_peer_critique(
                 out_file = critique_dir / f"{ts_tag}_claude.md"
                 out_file.write_text(txt, encoding="utf-8")
                 outputs["claude"] = str(out_file)
+                for item in parse_three_lens_findings(txt):
+                    open_redteam_action(
+                        cfg.actions_path,
+                        source="claude",
+                        priority=item["priority"],
+                        category=item["category"],
+                        finding=item["finding"],
+                        source_ref=str(out_file),
+                        waves_at_open=snap.total_virgin_gates,
+                        now_ts=snap.now_ts,
+                    )
         except Exception:
             pass
 
@@ -538,16 +1140,22 @@ def format_intervention_message(
     kinds = "+".join(t["kind"] for t in triggers)
     reasons = " | ".join(f"{t['kind']}: {t['reason']}" for t in triggers)
     needs_council = any(t["kind"] in COUNCIL_TRIGGER_KINDS for t in triggers)
+    has_overdue_p0 = any(t["kind"] == "REDTEAM_ACTION_OVERDUE" for t in triggers)
     peer_note = ""
     if peer_files:
         peer_list = ", ".join(f"{k}={v}" for k, v in sorted(peer_files.items()))
-        peer_note = f" READ EXTERNAL PEER CRITIQUE(S) FIRST: {peer_list} — answer every point with ACCEPT or FALSIFIED(measured). "
+        peer_note = f" READ 3-LENS PEER CRITIQUE(S) FIRST: {peer_list} — claim/verify or falsify each action in runs/redteam_actions.jsonl. "
 
-    if needs_council:
+    if has_overdue_p0 and not needs_council:
         action_tail = (
-            f"{peer_note}Run focused Event-Driven Audit (all Model='inherit' -> Gemini 4 Neon high): "
+            "Claim overdue P0 actions in runs/redteam_actions.jsonl (scripts/fc_lab_coord.py action-claim -> action-verify|action-falsify) "
+            "before launching further offline_1step_frozen_ref candidates!"
+        )
+    elif needs_council:
+        action_tail = (
+            f"{peer_note}Run focused 3-Lens Event-Driven Audit (all Model='inherit' -> Gemini 4 Neon high): "
             "spawn 2 lean read-only subagents — (1) Bug/Signal & Per-Loss Forensics Analyst on the latest failed gate, "
-            "(2) SOTA/Velocity Scout — plus act on the external Codex critique. "
+            "(2) SOTA/Velocity Scout — plus execute/verify opened actions in runs/redteam_actions.jsonl. "
             "Claim VMs via scripts/fc_lab_coord.py claim, enqueue winners in runs/candidates.jsonl, log decisions in runs/harness_decisions.jsonl!"
         )
     elif any(t["kind"] == "PROMOTION_QUEUE_IDLE" for t in triggers):
@@ -593,6 +1201,47 @@ def _run_cmd(cmd: Sequence[str], timeout: int = 20) -> str:
         return ""
 
 
+def _collect_git_behind_count(repo_dir: Path) -> int:
+    if not (repo_dir / ".git").exists():
+        return 0
+    for revspec in ("HEAD..origin/main", "HEAD..@{u}"):
+        out = _run_cmd(["git", "-C", str(repo_dir), "rev-list", "--count", revspec], timeout=10).strip()
+        if out.isdigit():
+            return int(out)
+    return 0
+
+
+def _collect_eval_waste_metrics(repo_dir: Path, ledger: Dict[str, Any]) -> Tuple[Optional[float], int]:
+    samples: List[float] = []
+    if ledger.get("mean_eval_waste_frac") is not None and int(ledger.get("recent_eval_waste_samples", 0) or 0) > 0:
+        # Ledger already aggregated recent waste fractions
+        return (float(ledger["mean_eval_waste_frac"]), int(ledger["recent_eval_waste_samples"]))
+    runs_dir = repo_dir / "runs"
+    if runs_dir.exists():
+        fleet_files = sorted(
+            [p for p in runs_dir.glob("*fleet*.json") if p.is_file()],
+            key=lambda p: _safe_mtime(p),
+        )[-6:]
+        for fp in fleet_files:
+            try:
+                data = json.loads(fp.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            wf = _extract_optional_float(data, "eval_waste_frac", "overhead_frac")
+            if wf is None:
+                oh = _extract_optional_float(data, "overhead_sec", "eval_overhead_sec")
+                tot = _extract_optional_float(data, "wall_s", "total_sec", "elapsed_sec")
+                if oh is not None and tot is not None and tot > 0:
+                    wf = max(0.0, min(1.0, oh / tot))
+            if wf is not None:
+                samples.append(wf)
+    if not samples:
+        return (None, 0)
+    return (round(sum(samples) / len(samples), 4), len(samples))
+
+
 def collect_live_snapshot(cfg: HarnessConfig) -> LabSnapshot:
     now_ts = time.time()
     ledger = parse_ledger(cfg.ledger_path, now_ts=now_ts)
@@ -612,6 +1261,7 @@ def collect_live_snapshot(cfg: HarnessConfig) -> LabSnapshot:
     running_cpu: List[str] = []
     terminated_cpu: List[str] = []
     running_gpu: List[str] = []
+    terminated_gpu: List[str] = []
     try:
         vms = json.loads(vm_json_raw) if vm_json_raw.strip() else []
     except json.JSONDecodeError:
@@ -626,6 +1276,8 @@ def collect_live_snapshot(cfg: HarnessConfig) -> LabSnapshot:
         if is_gpu:
             if status == "RUNNING":
                 running_gpu.append(name)
+            elif status == "TERMINATED":
+                terminated_gpu.append(name)
         else:
             if status == "RUNNING":
                 running_cpu.append(name)
@@ -633,6 +1285,12 @@ def collect_live_snapshot(cfg: HarnessConfig) -> LabSnapshot:
                 terminated_cpu.append(name)
 
     unclaimed_idle = [v for v in terminated_cpu if v not in claims]
+    unclaimed_idle_gpu = [v for v in terminated_gpu if v not in claims]
+    prev_state = _load_state(cfg.state_path)
+    cpu_d, gpu_d, l4_d, active_polls = _compute_duty_from_ring(prev_state.get("telemetry_ring", []))
+    mean_waste, waste_samples = _collect_eval_waste_metrics(cfg.repo_dir, ledger)
+    overdue_p0 = get_overdue_p0_actions(cfg.actions_path, now_ts=now_ts)
+    git_behind = _collect_git_behind_count(cfg.repo_dir)
 
     return LabSnapshot(
         now_ts=now_ts,
@@ -655,6 +1313,21 @@ def collect_live_snapshot(cfg: HarnessConfig) -> LabSnapshot:
         controller_idle_at_prompt=tmux_info["controller_idle_at_prompt"],
         has_queued_messages=tmux_info["has_queued_messages"],
         pane_tail=pane_text[-400:],
+        terminated_gpu_vms=terminated_gpu,
+        unclaimed_idle_gpu_vms=unclaimed_idle_gpu,
+        cpu_duty_pct=cpu_d,
+        gpu_duty_pct=gpu_d,
+        l4_duty_pct=l4_d,
+        active_compute_sec_since_promo=float(prev_state.get("active_compute_sec_since_promo", 0.0) or 0.0),
+        chained_anchor_advances_24h=int(ledger["chained_anchor_advances_24h"]),
+        median_val_kl=ledger["median_val_kl"],
+        mean_eval_waste_frac=mean_waste,
+        open_overdue_p0_actions=overdue_p0,
+        git_behind_count=git_behind,
+        consecutive_frozen_ref_fails=int(ledger["consecutive_frozen_ref_fails"]),
+        consecutive_micro_step_fails=int(ledger["consecutive_micro_step_fails"]),
+        active_duty_polls=active_polls,
+        recent_eval_waste_samples=waste_samples,
     )
 
 
@@ -955,6 +1628,102 @@ def revive_tmux_civ_session(
     return True
 
 
+def run_6h_self_profile(
+    snap: LabSnapshot,
+    state: Dict[str, Any],
+    cfg: HarnessConfig,
+    *,
+    taste_stats: Optional[Dict[str, Any]] = None,
+    force: bool = False,
+) -> Optional[Path]:
+    """Zero-LLM 6-hour lab self-profile writing runs/self_profile_latest.md."""
+    last_ts = float(state.get("last_self_profile_ts", 0.0) or 0.0)
+    if (not force) and (snap.now_ts - last_ts) < cfg.self_profile_interval_sec:
+        return None
+
+    stats = compute_taste_stats(cfg.outcomes_path) if taste_stats is None else taste_stats
+    ring_cpu, ring_gpu, ring_l4, ring_polls = _compute_duty_from_ring(state.get("telemetry_ring", []))
+    cpu_d = snap.cpu_duty_pct if snap.cpu_duty_pct is not None else ring_cpu
+    gpu_d = snap.gpu_duty_pct if snap.gpu_duty_pct is not None else ring_gpu
+    l4_d = snap.l4_duty_pct if snap.l4_duty_pct is not None else ring_l4
+    active_polls = snap.active_duty_polls if snap.active_duty_polls > 0 else ring_polls
+    active_compute_hr = max(
+        float(snap.active_compute_sec_since_promo or 0.0),
+        float(state.get("active_compute_sec_since_promo", 0.0) or 0.0),
+    ) / 3600.0
+    effective_spend = compute_effective_spend(snap.total_spend_usd, state)
+    remaining_budget = cfg.total_budget_usd - effective_spend
+
+    taste_n = int(stats.get("n_outcomes", 0) or 0)
+    reconciliation_gap = int(snap.total_virgin_gates) - taste_n
+    open_actions = list_redteam_actions(cfg.actions_path, states=("OPEN", "IN_PROGRESS"))
+    overdue_actions = [
+        a for a in open_actions if float(a.get("due_ts", float("inf"))) <= snap.now_ts
+    ]
+    overdue_p0 = [a for a in overdue_actions if str(a.get("priority", "")).upper() == "P0"]
+
+    def _fmt_pct(val: Optional[float]) -> str:
+        return f"{val * 100.0:.1f}%" if val is not None else "n/a"
+
+    ts_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(snap.now_ts))
+    lines = [
+        f"# Lab 6-Hour Self-Profile ({ts_utc})",
+        "",
+        "## Velocity & Budget",
+        f"- Screens/hr: `{snap.screens_per_hr:.2f}` | Virgin evals/hr: `{snap.virgin_evals_per_hr:.2f}`",
+        f"- Virgin gates: `{snap.total_virgin_gates}` total / `{snap.failed_virgin_gates}` failed | Zero-promo streak: `{snap.recent_zero_promo_streak}`",
+        f"- Active compute since promo: `{active_compute_hr:.2f}h` | Chained anchor advances (24h): `{snap.chained_anchor_advances_24h}`",
+        f"- Median val KL: `{snap.median_val_kl}` | Mean eval waste: `{_fmt_pct(snap.mean_eval_waste_frac)}`",
+        f"- Spend: `${effective_spend:.2f}` / `${cfg.total_budget_usd:.2f}` (remaining `${remaining_budget:.2f}`, reserve `${cfg.budget_reserve_usd:.2f}`)",
+        "",
+        "## Fleet & GPU/CPU Duty (Rolling 24h)",
+        f"- CPU duty: `{_fmt_pct(cpu_d)}` | GPU duty: `{_fmt_pct(gpu_d)}` | L4 duty: `{_fmt_pct(l4_d)}` (active polls=`{active_polls}`)",
+        f"- Running: CPU=`{len(snap.running_cpu_vms)}`, GPU=`{len(snap.running_gpu_vms)}` | Unclaimed idle: CPU=`{len(snap.unclaimed_idle_vms)}`, GPU=`{len(snap.unclaimed_idle_gpu_vms)}`",
+        "",
+        "## Git Sync & Taste Reconciliation",
+        f"- Git behind count (`HEAD..origin/main`): `{snap.git_behind_count}`",
+        f"- Taste outcomes logged: `{taste_n}` vs ledger virgin gates: `{snap.total_virgin_gates}` | **Reconciliation gap: `{reconciliation_gap:+d}`**",
+        f"- Taste Brier Skill Score: `{stats.get('brier_skill_score')}` | Paradigm families tracked: `{len(stats.get('paradigm_families', {}))}`",
+        "",
+        f"## Overdue Red-Team Actions ({len(overdue_actions)} overdue / {len(open_actions)} open; P0 overdue={len(overdue_p0)})",
+    ]
+    if overdue_actions:
+        for a in overdue_actions[:10]:
+            lines.append(
+                f"- `{a.get('action_id')}` [{a.get('priority')}/{a.get('category')}/{a.get('state')}]: {a.get('finding')}"
+            )
+    else:
+        lines.append("- None")
+
+    out_path = cfg.self_profile_path
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(out_path.parent),
+            prefix=f".{out_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_name = fh.name
+            fh.write("\n".join(lines) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, str(out_path))
+    except Exception:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        raise
+
+    state["last_self_profile_ts"] = snap.now_ts
+    return out_path
+
+
 def _build_snapshot_summary(
     snap: LabSnapshot,
     taste_stats: Dict[str, Any],
@@ -962,6 +1731,7 @@ def _build_snapshot_summary(
     effective_spend: float,
     stopped_orphans: Sequence[str],
 ) -> Dict[str, Any]:
+    ring_cpu, ring_gpu, ring_l4, ring_polls = _compute_duty_from_ring(state.get("telemetry_ring", []))
     return {
         "screens_per_hr": snap.screens_per_hr,
         "virgin_evals_per_hr": snap.virgin_evals_per_hr,
@@ -971,11 +1741,30 @@ def _build_snapshot_summary(
         "taste_outcomes": taste_stats["n_outcomes"],
         "taste_brier_skill": taste_stats["brier_skill_score"],
         "estimated_live_burn_usd": round(float(state.get("estimated_live_burn_usd", 0.0) or 0.0), 4),
+        "unlogged_burn_usd": round(float(state.get("unlogged_burn_since_ledger_update", 0.0) or 0.0), 4),
         "effective_spend_usd": round(effective_spend, 4),
         "running_cpu_vms": len(snap.running_cpu_vms),
         "unclaimed_idle_vms": len(snap.unclaimed_idle_vms),
         "active_claims": len(snap.active_claims),
         "running_gpu_vms": len(snap.running_gpu_vms),
+        "terminated_gpu_vms": len(snap.terminated_gpu_vms),
+        "unclaimed_idle_gpu_vms": len(snap.unclaimed_idle_gpu_vms),
+        "cpu_duty_pct": snap.cpu_duty_pct if snap.cpu_duty_pct is not None else ring_cpu,
+        "gpu_duty_pct": snap.gpu_duty_pct if snap.gpu_duty_pct is not None else ring_gpu,
+        "l4_duty_pct": snap.l4_duty_pct if snap.l4_duty_pct is not None else ring_l4,
+        "active_duty_polls": snap.active_duty_polls if snap.active_duty_polls > 0 else ring_polls,
+        "active_compute_sec_since_promo": round(
+            max(
+                float(snap.active_compute_sec_since_promo or 0.0),
+                float(state.get("active_compute_sec_since_promo", 0.0) or 0.0),
+            ),
+            1,
+        ),
+        "chained_anchor_advances_24h": snap.chained_anchor_advances_24h,
+        "median_val_kl": snap.median_val_kl,
+        "mean_eval_waste_frac": snap.mean_eval_waste_frac,
+        "open_overdue_p0_actions": len(snap.open_overdue_p0_actions),
+        "git_behind_count": snap.git_behind_count,
         "queued_candidates": len(snap.queued_candidates),
         "running_gates": len(snap.running_gates),
         "active_subagents": snap.active_subagents,
@@ -1011,6 +1800,15 @@ def run_once(
             effective_spend = compute_effective_spend(ledger_now["total_spend_usd"], st)
             remaining_budget = cfg.total_budget_usd - effective_spend
             budget_blocked = remaining_budget <= cfg.budget_reserve_usd
+            _persist_budget_state(
+                cfg,
+                now_ts=now_ts,
+                ledger_spend_usd=ledger_now["total_spend_usd"],
+                state=st,
+                effective_spend_usd=effective_spend,
+                remaining_budget_usd=remaining_budget,
+                budget_halted=budget_blocked,
+            )
             revived = False
             if (not budget_blocked) and (now_ts - last_revive) >= cfg.auto_revive_cooldown_min * 60.0:
                 revived = (revive_fn or revive_tmux_civ_session)(cfg)
@@ -1029,6 +1827,14 @@ def run_once(
                         "effective_spend_usd": round(effective_spend, 4),
                     })
             elif budget_blocked:
+                write_budget_halt_lock(
+                    cfg.budget_halt_lock_path,
+                    now_ts=now_ts,
+                    effective_spend_usd=effective_spend,
+                    remaining_budget_usd=remaining_budget,
+                    reserve_floor_usd=cfg.budget_reserve_usd,
+                    force_stopped_vms=stopped_orphans,
+                )
                 _append_decision(cfg.decisions_path, {
                     "ts": now_ts,
                     "event": "WATCHDOG_AUTO_REVIVE_BLOCKED_BUDGET",
@@ -1070,15 +1876,69 @@ def run_once(
     progress_sig = compute_progress_signature(snap, cfg)
     state = _load_state(cfg.state_path)
     accumulate_live_burn(snap, state, cfg)
+    update_telemetry_ring(snap, state, cfg)
     effective_spend = compute_effective_spend(snap.total_spend_usd, state)
     remaining_budget = cfg.total_budget_usd - effective_spend
     budget_blocked = remaining_budget <= cfg.budget_reserve_usd
 
-    # Always reap unclaimed running civ5-rl-* orphan VMs even while civ is alive or budget is exhausted
-    stopped_orphans = reap_live_orphan_vms(snap, state, cfg, dry_run=dry_run, stop_vm_fn=stop_vm_fn)
-    wrote_decision = bool(stopped_orphans)
+    if not dry_run:
+        _persist_budget_state(
+            cfg,
+            now_ts=snap.now_ts,
+            ledger_spend_usd=snap.total_spend_usd,
+            state=state,
+            effective_spend_usd=effective_spend,
+            remaining_budget_usd=remaining_budget,
+            budget_halted=budget_blocked,
+        )
 
-    # Compute empirical taste stats ONCE per heartbeat and reuse cleanly across digest/scorecard/snapshot
+    budget_warnings = _emit_budget_pacing_warnings(
+        snap.now_ts,
+        effective_spend,
+        remaining_budget,
+        state,
+        cfg,
+        dry_run=dry_run,
+    )
+    wrote_decision = bool(budget_warnings)
+
+    # Track gate defer timer so running_gates > 0 never permanently silences structural pivots or PLATEAU_BREAKER
+    if snap.running_gates:
+        state.setdefault("gate_defer_since_ts", snap.now_ts)
+    else:
+        state.pop("gate_defer_since_ts", None)
+
+    # Hard $20 reserve floor: force-stop ALL running civ5-rl-* VMs (INCLUDING claimed!) and write BUDGET_HALT.lock
+    force_stopped_vms: List[str] = []
+    if budget_blocked:
+        force_stopped_vms = force_stop_all_running_workers(
+            snap, cfg, dry_run=dry_run, stop_vm_fn=stop_vm_fn
+        )
+        if not dry_run:
+            write_budget_halt_lock(
+                cfg.budget_halt_lock_path,
+                now_ts=snap.now_ts,
+                effective_spend_usd=effective_spend,
+                remaining_budget_usd=remaining_budget,
+                reserve_floor_usd=cfg.budget_reserve_usd,
+                force_stopped_vms=force_stopped_vms,
+            )
+            _append_decision(cfg.decisions_path, {
+                "ts": snap.now_ts,
+                "event": "WATCHDOG_BUDGET_HALT",
+                "effective_spend_usd": round(effective_spend, 4),
+                "remaining_budget_usd": round(remaining_budget, 4),
+                "force_stopped_vms": force_stopped_vms,
+            })
+            wrote_decision = True
+        stopped_orphans = list(force_stopped_vms)
+    else:
+        # Always reap unclaimed running civ5-rl-* orphan VMs while civ is alive
+        stopped_orphans = reap_live_orphan_vms(snap, state, cfg, dry_run=dry_run, stop_vm_fn=stop_vm_fn)
+        if stopped_orphans:
+            wrote_decision = True
+
+    # Compute empirical taste stats ONCE per heartbeat and reuse cleanly across digest/scorecard/snapshot/profile
     taste_stats = compute_taste_stats(cfg.outcomes_path)
 
     # Alive-but-frozen civ session detector (30 min default, 60 min while running_gates > 0)
@@ -1125,7 +1985,9 @@ def run_once(
                     "skipped_queued": False,
                     "frozen_action": "esc_sent",
                     "stopped_orphans": stopped_orphans,
+                    "force_stopped_vms": force_stopped_vms,
                     "budget_blocked": budget_blocked,
+                    "budget_warnings": budget_warnings,
                     "message": "",
                     "snapshot": state["last_snapshot"],
                 }
@@ -1183,7 +2045,9 @@ def run_once(
                 "skipped_queued": False,
                 "frozen_action": "revived" if revived else ("killed_budget_blocked" if budget_blocked else "killed_no_revive"),
                 "stopped_orphans": stopped_orphans,
+                "force_stopped_vms": force_stopped_vms,
                 "budget_blocked": budget_blocked,
+                "budget_warnings": budget_warnings,
                 "message": "",
                 "snapshot": state["last_snapshot"],
             }
@@ -1194,26 +2058,50 @@ def run_once(
         state.pop("idle_since_ts", None)
 
     triggers = evaluate_triggers(snap, state, cfg)
+    opened_actions: List[Dict[str, Any]] = []
+
+    # Structural-pivot triggers ALWAYS write an OPEN action immediately, even when tmux inject is deferred by running_gates > 0
+    if not dry_run:
+        for t in triggers:
+            if t["kind"] in STRUCTURAL_PIVOT_TRIGGER_KINDS:
+                act = open_redteam_action(
+                    cfg.actions_path,
+                    source="harness_trigger",
+                    priority=str(t.get("action_priority", "P1")),
+                    category=str(t.get("action_category", "SYSTEMS")),
+                    finding=f"[{t['kind']}] {t['reason']}",
+                    source_ref=t["kind"],
+                    waves_at_open=snap.total_virgin_gates,
+                    now_ts=snap.now_ts,
+                )
+                opened_actions.append(act)
+
+    injectable_triggers = [t for t in triggers if not bool(t.get("defer_tmux", False))]
+    deferred_tmux = bool(triggers) and not bool(injectable_triggers)
+
     injected = False
     inject_error: Optional[str] = None
     msg = ""
     peer_files: Dict[str, str] = {}
 
-    if triggers and not snap.has_queued_messages:
-        needs_council = any(t["kind"] in COUNCIL_TRIGGER_KINDS for t in triggers)
+    if injectable_triggers and not snap.has_queued_messages:
+        needs_council = any(t["kind"] in COUNCIL_TRIGGER_KINDS for t in injectable_triggers)
+        has_structural_pivot = any(t["kind"] in STRUCTURAL_PIVOT_TRIGGER_KINDS for t in injectable_triggers)
         if needs_council and not dry_run:
-            # Persist COUNCIL_ATTEMPT BEFORE calling Claude/Codex or tmux inject so any failure can NEVER spam peers!
+            # Persist COUNCIL_ATTEMPT (and STRUCTURAL_PIVOT_ATTEMPT) BEFORE calling peers so failures never spam!
             state.setdefault("last_fired", {})["COUNCIL_ATTEMPT"] = snap.now_ts
+            if has_structural_pivot:
+                state["last_fired"]["STRUCTURAL_PIVOT_ATTEMPT"] = snap.now_ts
             _save_state_atomic(cfg.state_path, state)
             try:
                 if peer_critique_fn is None:
-                    peer_files = run_external_peer_critique(snap, triggers, cfg, taste_stats=taste_stats)
+                    peer_files = run_external_peer_critique(snap, injectable_triggers, cfg, taste_stats=taste_stats)
                 else:
-                    peer_files = peer_critique_fn(snap, triggers, cfg)
+                    peer_files = peer_critique_fn(snap, injectable_triggers, cfg)
             except Exception as exc:
                 print(f"[harness-watchdog] WARN: peer critique failed: {exc}", file=sys.stderr, flush=True)
                 peer_files = {}
-        msg = format_intervention_message(triggers, snap, cfg, peer_files=peer_files, taste_stats=taste_stats)
+        msg = format_intervention_message(injectable_triggers, snap, cfg, peer_files=peer_files, taste_stats=taste_stats)
         if not dry_run:
             try:
                 (inject_fn or inject_tmux_message)(cfg.tmux_session, msg)
@@ -1224,22 +2112,24 @@ def run_once(
                 _append_decision(cfg.decisions_path, {
                     "ts": snap.now_ts,
                     "event": "WATCHDOG_INJECT_ERROR",
-                    "triggers": [t["kind"] for t in triggers],
+                    "triggers": [t["kind"] for t in injectable_triggers],
                     "peer_critiques": peer_files,
                     "error": inject_error,
                 })
                 wrote_decision = True
             if injected:
                 last_fired = state.setdefault("last_fired", {})
-                for t in triggers:
+                for t in injectable_triggers:
                     last_fired[t["kind"]] = snap.now_ts
+                if has_structural_pivot:
+                    last_fired["STRUCTURAL_PIVOT_ATTEMPT"] = snap.now_ts
                 if needs_council:
                     state["last_audited_failed_gates"] = snap.failed_virgin_gates
                     last_fired["COUNCIL_BACKSTOP"] = snap.now_ts
                 _append_decision(cfg.decisions_path, {
                     "ts": snap.now_ts,
                     "event": "WATCHDOG_TRIGGER",
-                    "triggers": [t["kind"] for t in triggers],
+                    "triggers": [t["kind"] for t in injectable_triggers],
                     "peer_critiques": peer_files,
                     "screens_per_hr": snap.screens_per_hr,
                     "zero_promo_streak": snap.recent_zero_promo_streak,
@@ -1252,8 +2142,12 @@ def run_once(
                 })
                 wrote_decision = True
 
+    self_profile_written: Optional[str] = None
     if not dry_run:
         write_taste_scorecard_md(cfg.outcomes_path, cfg.hypotheses_path, cfg.scorecard_md_path, stats=taste_stats)
+        sp_path = run_6h_self_profile(snap, state, cfg, taste_stats=taste_stats, force=False)
+        if sp_path is not None:
+            self_profile_written = str(sp_path)
         if wrote_decision:
             # Do not let watchdog-owned decision appends mask an unchanged/frozen civ session
             state["last_progress_sig"] = compute_progress_signature(snap, cfg)
@@ -1266,9 +2160,14 @@ def run_once(
     result: Dict[str, Any] = {
         "triggers": triggers,
         "injected": injected,
-        "skipped_queued": bool(triggers and snap.has_queued_messages),
+        "deferred_tmux": deferred_tmux,
+        "opened_actions": opened_actions,
+        "skipped_queued": bool(injectable_triggers and snap.has_queued_messages),
         "stopped_orphans": stopped_orphans,
+        "force_stopped_vms": force_stopped_vms,
         "budget_blocked": budget_blocked,
+        "budget_warnings": budget_warnings,
+        "self_profile_path": self_profile_written,
         "message": msg,
         "snapshot": state["last_snapshot"],
     }

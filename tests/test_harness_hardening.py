@@ -24,6 +24,11 @@ import fc_lab_coord as coord  # noqa: E402
 import fc_lab_ledger as ledger  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _isolate_spot_health(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fleet, "DEFAULT_SPOT_HEALTH_PATH", tmp_path / "spot_health.json")
+
+
 # ---------------------------------------------------------------------------
 # 1. Crashed-gate deadlock reaper (scripts/fc_lab_coord.py)
 # ---------------------------------------------------------------------------
@@ -391,9 +396,10 @@ def test_fleet_atomic_lease_guard_only_starts_stops_and_releases_claimed_vms(
             ]
         )
 
-    # MUST skip trackB/trackC's VMs and claim/start/stop ONLY the next 2 unclaimed VMs!
-    assert sorted(started) == ["civ5-rl-big-w2", "civ5-rl-exp4"]
-    assert sorted(stopped) == ["civ5-rl-big-w2", "civ5-rl-exp4"]
+    # MUST skip trackB/trackC's VMs and claim/start/stop ONLY the next 2 unclaimed healthy VMs!
+    # (civ5-rl-big-w2 is demoted by default, so big-w4 is selected ahead of big-w2)
+    assert sorted(started) == ["civ5-rl-big-w4", "civ5-rl-exp4"]
+    assert sorted(stopped) == ["civ5-rl-big-w4", "civ5-rl-exp4"]
     assert "civ5-rl-train-1" not in started and "civ5-rl-train-1" not in stopped
     assert "civ5-rl-exp2" not in started and "civ5-rl-exp2" not in stopped
 

@@ -104,6 +104,69 @@ DIFFICULTY_ALIASES: Dict[str, str] = {
     "m13": "vs_m13",
 }
 
+# Longest-Processing-Time (LPT) scheduling priorities matching measured BNW wall times
+# (Deity Pangaea up to 724s max vs Prince Archipelago ~130s).
+LPT_DIFFICULTY_ORDER: Dict[str, int] = {
+    "deity": 0,
+    "immortal": 1,
+    "emperor": 2,
+    "king": 3,
+    "h2h": 4,
+    "vs_m13": 5,
+    "prince": 6,
+}
+
+LPT_MAP_ORDER: Dict[str, int] = {
+    "pangaea.lua": 0,
+    "pangaea": 0,
+    "continents.lua": 1,
+    "continents": 1,
+    "archipelago.lua": 2,
+    "archipelago": 2,
+}
+
+
+def _lpt_difficulty_rank(diff: Any) -> int:
+    raw = str(diff or "").strip().lower()
+    canon = DIFFICULTY_ALIASES.get(raw, raw)
+    return LPT_DIFFICULTY_ORDER.get(canon, 99)
+
+
+def _lpt_map_rank(map_name: Any) -> int:
+    raw = Path(str(map_name or "")).name.strip().lower()
+    if raw in LPT_MAP_ORDER:
+        return LPT_MAP_ORDER[raw]
+    stem = raw[:-4] if raw.endswith(".lua") else raw
+    return LPT_MAP_ORDER.get(stem, 99)
+
+
+def sort_difficulties_lpt(difficulties: Sequence[str]) -> List[str]:
+    """Sort canonical difficulty names in LPT order: deity -> immortal -> emperor -> king -> prince."""
+    return sorted(
+        list(difficulties),
+        key=lambda d: (_lpt_difficulty_rank(d), str(d).strip().lower()),
+    )
+
+
+def sort_jobs_lpt(jobs: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Sort evaluation jobs in true Longest-Processing-Time (LPT) order.
+
+    Slowest / hardest games always launch first to eliminate tail stragglers:
+      difficulty: deity -> immortal -> emperor -> king -> (h2h/vs_m13) -> prince
+      map:        Pangaea.lua -> Continents.lua -> Archipelago.lua
+    Deterministic tie-break by (seed, seat, arm) without mutating the input list.
+    """
+    return sorted(
+        jobs,
+        key=lambda j: (
+            _lpt_difficulty_rank(j.get("difficulty")),
+            _lpt_map_rank(j.get("map")),
+            int(j.get("seed", 0) or 0),
+            int(j.get("seat", 0) or 0),
+            str(j.get("arm", "")),
+        ),
+    )
+
 VICTORY_ID_TO_NAME: Dict[int, str] = {
     0: "TIME",
     1: "SPACE",
@@ -121,6 +184,7 @@ LOSS_CAUSES: Tuple[str, ...] = (
     "tech_lag",
     "rival_victory",
     "time_loss",
+    "infra_error",
 )
 
 LOSS_CAUSE_CONFIDENCE_HYPOTHESIS: str = "hypothesis"
@@ -788,7 +852,31 @@ def parse_fct1_space_funnel(fct1_path: Path, seat: int = 0) -> Dict[str, Any]:
 # Deterministic Loss-Cause Classification & Failure-Mode Clustering
 # ============================================================================
 def classify_loss_cause(row: Mapping[str, Any]) -> str:
-    """Classify one evaluated game into one of 8 deterministic canonical outcomes."""
+    """Classify one evaluated game into one of 9 deterministic canonical outcomes.
+
+    Binary/process crashes (`rc != 0`) or missing ownership audits (`missing_audit` / `cp_leak < 0`)
+    are strictly labeled `"infra_error"` — never mislabeled as `"early_cap_fall"`.
+    """
+    rc_raw = row.get("rc", 0)
+    try:
+        rc = int(rc_raw) if rc_raw is not None else 0
+    except (TypeError, ValueError):
+        rc = -1
+    if rc != 0:
+        return "infra_error"
+
+    cp_leak_raw = row.get("cp_leak")
+    cp_leak_missing = False
+    if cp_leak_raw is not None:
+        try:
+            cp_leak_missing = int(cp_leak_raw) < 0
+        except (TypeError, ValueError):
+            cp_leak_missing = True
+    if bool(row.get("missing_audit", False)) or cp_leak_missing:
+        return "infra_error"
+    if row.get("summary_valid") is False and not bool(row.get("official_win", False)):
+        return "infra_error"
+
     if bool(row.get("official_win", False)):
         return "win"
 
@@ -1366,6 +1454,179 @@ def evaluate_promotion_gate(
     }
 
 
+def _pair_rows_by_key(
+    challenger_rows: Sequence[Mapping[str, Any]],
+    champion_rows: Sequence[Mapping[str, Any]],
+) -> List[Tuple[Mapping[str, Any], Mapping[str, Any]]]:
+    if not challenger_rows or not champion_rows:
+        return []
+    c_has_seed = all(r.get("seed") is not None for r in challenger_rows)
+    h_has_seed = all(r.get("seed") is not None for r in champion_rows)
+    if c_has_seed and h_has_seed:
+        c_map = {
+            (str(r.get("difficulty", "")).strip().lower(), int(r["seed"]), int(r.get("seat", 0) or 0)): r
+            for r in challenger_rows
+        }
+        h_map = {
+            (str(r.get("difficulty", "")).strip().lower(), int(r["seed"]), int(r.get("seat", 0) or 0)): r
+            for r in champion_rows
+        }
+        shared = sorted(set(c_map.keys()) & set(h_map.keys()))
+        return [(c_map[k], h_map[k]) for k in shared]
+    if len(challenger_rows) == len(champion_rows):
+        return list(zip(challenger_rows, champion_rows))
+    return []
+
+
+def _compute_dow_rate(rows: Sequence[Mapping[str, Any]]) -> float:
+    """Proportion of games in which the evaluated seat proactively declared war."""
+    if not rows:
+        return 0.0
+    vals: List[float] = []
+    for r in rows:
+        if r.get("seat_dows") is not None:
+            vals.append(1.0 if int(r["seat_dows"]) > 0 else 0.0)
+        elif r.get("dow_rate") is not None:
+            vals.append(float(r["dow_rate"]))
+        else:
+            vals.append(0.0)
+    return sum(vals) / float(len(vals))
+
+
+def evaluate_stage1_futility(
+    stage1_games: Sequence[Mapping[str, Any]],
+    champion_games: Optional[Sequence[Mapping[str, Any]]] = None,
+    *,
+    fair_difficulty: str = "prince",
+    max_fair_drop_pp: float = 5.0,
+    max_dow_rate: float = 0.12,
+    champion_dow_rate_cap: float = 0.06,
+    max_bankrupt_delta_turns: float = 15.0,
+    min_fair_pairs: int = 1,
+) -> Dict[str, Any]:
+    """Evaluate Stage-1 (Prince + King) strict futility early-stop conditions.
+
+    Halts with `early_stop=True` (`NO-PROMOTE`) — skipping Emperor + Deity — ONLY on
+    strict futility conditions that cannot inflate Type-I promotion error:
+      (a) any `cp_leak > 0` on challenger,
+      (b) `FAIR_PRINCE_DROP`: `fair_delta_pp < -max_fair_drop_pp` on complete Prince paired set,
+      (c) `DOW_EXPLOSION`: `challenger_dow_rate > 0.12` when `champion_dow_rate <= 0.06`,
+      (d) `BANKRUPTCY_EXPLOSION`: `bankrupt_delta_turns > +15.0` on Prince + King.
+
+    Accepts either a single combined list of Stage-1 game rows (partitioned by `arm`)
+    or separate `(challenger_games, champion_games)` sequences.
+    """
+    if champion_games is None:
+        has_arm_labels = any(r.get("arm") in ("challenger", "champion", "h2h_challenger", "h2h_champion") for r in stage1_games)
+        if has_arm_labels:
+            c_all_valid = [
+                r for r in stage1_games
+                if r.get("rc", 0) == 0 and r.get("arm") in ("challenger", "h2h_challenger")
+            ]
+            c_valid = [r for r in stage1_games if r.get("rc", 0) == 0 and r.get("arm") == "challenger"]
+            h_valid = [r for r in stage1_games if r.get("rc", 0) == 0 and r.get("arm") == "champion"]
+        else:
+            c_all_valid = [r for r in stage1_games if r.get("rc", 0) == 0]
+            c_valid = c_all_valid
+            h_valid = []
+    else:
+        c_all_valid = [r for r in stage1_games if r.get("rc", 0) == 0]
+        c_valid = [r for r in stage1_games if r.get("rc", 0) == 0 and r.get("arm", "challenger") != "h2h_challenger"]
+        h_valid = [r for r in champion_games if r.get("rc", 0) == 0 and r.get("arm", "champion") != "h2h_champion"]
+
+    reasons: List[str] = []
+
+    # (a) Any cp_leak > 0 on challenger
+    total_cp_leak = sum(max(0, int(r.get("cp_leak", 0) or 0)) for r in c_all_valid)
+    cp_leak_triggered = total_cp_leak > 0
+    if cp_leak_triggered:
+        reasons.append(f"CP_LEAK_FAIL(total_cp_leak={total_cp_leak})")
+
+    # (b) FAIR_PRINCE_DROP on complete Prince paired set
+    fd = normalize_difficulty(fair_difficulty)
+    c_fair = [r for r in c_valid if str(r.get("difficulty", "")).strip().lower() == fd]
+    h_fair = [r for r in h_valid if str(r.get("difficulty", "")).strip().lower() == fd]
+    fair_pairs = _pair_rows_by_key(c_fair, h_fair)
+    fair_complete_paired = (
+        len(fair_pairs) >= int(min_fair_pairs)
+        and len(fair_pairs) == len(c_fair)
+        and len(fair_pairs) == len(h_fair)
+    )
+    fair_delta_pp: Optional[float] = None
+    fair_drop_triggered = False
+    if fair_complete_paired:
+        c_fair_wr = sum(1 for cr, _ in fair_pairs if bool(cr.get("official_win", False))) / float(len(fair_pairs))
+        h_fair_wr = sum(1 for _, hr in fair_pairs if bool(hr.get("official_win", False))) / float(len(fair_pairs))
+        fair_delta_pp = round((c_fair_wr - h_fair_wr) * 100.0, 2)
+        fair_drop_triggered = fair_delta_pp < -float(max_fair_drop_pp)
+        if fair_drop_triggered:
+            reasons.append(
+                f"FAIR_PRINCE_DROP(delta={fair_delta_pp:+.2f}pp < -{float(max_fair_drop_pp):.1f}pp, n_pairs={len(fair_pairs)})"
+            )
+
+    # Stage-1 Prince+King slice for DoW and Bankruptcy checks
+    pk_diffs = {"prince", "king"}
+    c_pk = [r for r in c_valid if str(r.get("difficulty", "")).strip().lower() in pk_diffs] or c_valid
+    h_pk = [r for r in h_valid if str(r.get("difficulty", "")).strip().lower() in pk_diffs] or h_valid
+
+    # (c) DOW_EXPLOSION: challenger_dow_rate > 0.12 when champion <= 0.06
+    challenger_dow_rate: Optional[float] = _compute_dow_rate(c_pk) if c_pk else None
+    champion_dow_rate: Optional[float] = _compute_dow_rate(h_pk) if h_pk else None
+    dow_triggered = bool(
+        challenger_dow_rate is not None
+        and champion_dow_rate is not None
+        and challenger_dow_rate > float(max_dow_rate)
+        and champion_dow_rate <= float(champion_dow_rate_cap)
+    )
+    if dow_triggered:
+        reasons.append(
+            f"DOW_EXPLOSION(challenger={challenger_dow_rate:.3f} > {float(max_dow_rate):.2f}, "
+            f"champion={champion_dow_rate:.3f} <= {float(champion_dow_rate_cap):.2f})"
+        )
+
+    # (d) BANKRUPTCY_EXPLOSION: bankrupt_delta_turns > +15.0 on Prince+King
+    if c_pk and h_pk:
+        c_bankr_mean = statistics.mean(float(r.get("bankrupt_turns", 0) or 0) for r in c_pk)
+        h_bankr_mean = statistics.mean(float(r.get("bankrupt_turns", 0) or 0) for r in h_pk)
+        bankrupt_delta_turns: Optional[float] = round(c_bankr_mean - h_bankr_mean, 2)
+        bankrupt_triggered = bankrupt_delta_turns > float(max_bankrupt_delta_turns)
+    else:
+        c_bankr_mean = 0.0
+        h_bankr_mean = 0.0
+        bankrupt_delta_turns = None
+        bankrupt_triggered = False
+    if bankrupt_triggered:
+        reasons.append(
+            f"BANKRUPTCY_EXPLOSION(delta={bankrupt_delta_turns:+.2f}T > +{float(max_bankrupt_delta_turns):.1f}T)"
+        )
+
+    early_stop = bool(reasons)
+    return {
+        "early_stop": early_stop,
+        "verdict": "NO-PROMOTE" if early_stop else "CONTINUE",
+        "reasons": reasons,
+        "checks": {
+            "cp_leak_triggered": cp_leak_triggered,
+            "total_cp_leak": total_cp_leak,
+            "fair_prince_drop_triggered": fair_drop_triggered,
+            "fair_delta_pp": fair_delta_pp,
+            "fair_n_pairs": len(fair_pairs),
+            "fair_complete_paired": fair_complete_paired,
+            "max_fair_drop_pp": float(max_fair_drop_pp),
+            "dow_explosion_triggered": dow_triggered,
+            "challenger_dow_rate": round(challenger_dow_rate, 4) if challenger_dow_rate is not None else None,
+            "champion_dow_rate": round(champion_dow_rate, 4) if champion_dow_rate is not None else None,
+            "max_dow_rate": float(max_dow_rate),
+            "champion_dow_rate_cap": float(champion_dow_rate_cap),
+            "bankruptcy_explosion_triggered": bankrupt_triggered,
+            "challenger_mean_bankrupt_turns": round(c_bankr_mean, 2),
+            "champion_mean_bankrupt_turns": round(h_bankr_mean, 2),
+            "bankrupt_delta_turns": bankrupt_delta_turns,
+            "max_bankrupt_delta_turns": float(max_bankrupt_delta_turns),
+        },
+    }
+
+
 def compute_gpu_transfer_gap(
     real_rows: Sequence[Mapping[str, Any]],
     *,
@@ -1436,6 +1697,7 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "--wars", str(wars_csv),
         ]
 
+        # Strip all inherited CIV5_* env vars; NEVER set CIV5_STOP_ON_SEAT0_DEAD on official/virgin gates.
         env = {k: v for k, v in os.environ.items() if not k.startswith("CIV5_")}
         if os.path.exists("/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"):
             env["LD_PRELOAD"] = "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"
@@ -1537,6 +1799,7 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "rival_win": rival_win,
             "end_turn": end_turn,
             "cp_leak": int(a_info["cp_leak"]),
+            "missing_audit": bool(int(a_info["cp_leak"]) < 0),
             "unhandled": int(a_info["unhandled"]),
             "neural_ownership_pct": float(a_info["neural_ownership_pct"]),
             "score": int(s_info["score"]),
@@ -1564,7 +1827,7 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "seat_dows": int(e_info["seat_dows"]),
             "cities_lost": int(e_info["cities_lost"]),
             "cities_captured": int(e_info["cities_captured"]),
-            "cap_lost": bool(e_info["cap_lost"] or (not snaps["terminal"]["alive"])),
+            "cap_lost": bool(e_info["cap_lost"] or (bool(s_info["summary_valid"]) and not snaps["terminal"]["alive"])),
         }
         row["loss_cause"] = classify_loss_cause(row)
         row["loss_cause_confidence"] = LOSS_CAUSE_CONFIDENCE_HYPOTHESIS
@@ -1583,8 +1846,10 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "seat": seat,
             "rc": -1,
             "error": str(exc),
+            "summary_valid": False,
             "cp_leak": -1,
-            "loss_cause": "early_cap_fall",
+            "missing_audit": True,
+            "loss_cause": "infra_error",
             "loss_cause_confidence": LOSS_CAUSE_CONFIDENCE_HYPOTHESIS,
         }
     finally:
@@ -1833,6 +2098,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--out-dir", default="", help="Output directory for eval_games.jsonl & eval_summary.json")
     ap.add_argument("--no-record-fct1", action="store_true", help="Disable .fct1 recording (faster, omits Rocketry/Apollo/SS candidate funnel)")
     ap.add_argument("--shard-only", action="store_true", help="Write eval_games.jsonl only and skip local stats_ci summary (zero-numpy remote shard mode)")
+    ap.add_argument("--skip-h2h", action="store_true", help="Skip 6-seat H2H mirror games in fishtest mode (used by Stage 2 of 2-stage futility eval)")
     ap.add_argument("--keep-artifacts", action="store_true", help="Retain per-game CSV/audit/fct1 directories")
     ap.add_argument("--sealed", action="store_true", help="Explicitly confirm touching sealed seeds 900001..900036")
     # Promotion gate options
@@ -1840,8 +2106,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--target-difficulty", default="", help="Optional difficulty to filter the primary paired CI gate")
     ap.add_argument("--min-paired-games", type=int, default=DEFAULT_MIN_PAIRED_GAMES, help="Minimum paired games required before PROMOTE (default 18)")
     ap.add_argument("--min-net-wins", type=int, default=DEFAULT_MIN_NET_WINS, help="Minimum net additional wins (n01 - n10) required before PROMOTE (default 2)")
-    ap.add_argument("--max-fair-drop-pp", type=float, default=5.0)
+    ap.add_argument(
+        "--max-fair-drop-pp",
+        type=float,
+        default=None,
+        help="Max allowed Fair Prince win-rate drop in pp (default: 5.0pp, or 10.0pp at N<=18 under --dev-ladder)",
+    )
     ap.add_argument("--max-bankrupt-delta-turns", type=float, default=15.0)
+    ap.add_argument(
+        "--dev-ladder",
+        action="store_true",
+        default=False,
+        help="Enable dev-ladder promotion mode (uses official_win when champion non_time_win < 10%% and 10pp Prince guard at N<=18)",
+    )
     ap.add_argument("--strict-zero-leak", action="store_true", help="Exit non-zero if any game has cp_leak != 0")
     # Counterfactual replay verification mode
     ap.add_argument(
@@ -1984,6 +2261,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "turns": int(args.turns),
         "temp": float(args.temp),
         "sealed_confirmed": bool(args.sealed),
+        "dev_ladder": bool(args.dev_ladder),
     }
 
     jobs: List[Dict[str, Any]] = []
@@ -2009,37 +2287,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         assert champ_cvfc is not None
         for i, s in enumerate(seeds):
             mp = maps[i % len(maps)]
-            # Paired H2H mirrors (6-seat Prince symmetric FFA: Seat 0 vs 5x rival)
-            jobs.append({
-                **base_job,
-                "arm": "h2h_challenger",
-                "checkpoint_label": args.tag,
-                "weights": str(cand_cvfc),
-                "opp_weights": str(champ_cvfc),
-                "fc_mask": 63,
-                "seat": 0,
-                "difficulty": "h2h",
-                "opp_handicap": "HANDICAP_PRINCE",
-                "opp_handicap_pct": 100,
-                "vs_m13": False,
-                "seed": s,
-                "map": mp,
-            })
-            jobs.append({
-                **base_job,
-                "arm": "h2h_champion",
-                "checkpoint_label": "champion",
-                "weights": str(champ_cvfc),
-                "opp_weights": str(cand_cvfc),
-                "fc_mask": 63,
-                "seat": 0,
-                "difficulty": "h2h",
-                "opp_handicap": "HANDICAP_PRINCE",
-                "opp_handicap_pct": 100,
-                "vs_m13": False,
-                "seed": s,
-                "map": mp,
-            })
+            if not getattr(args, "skip_h2h", False):
+                # Paired H2H mirrors (6-seat Prince symmetric FFA: Seat 0 vs 5x rival)
+                jobs.append({
+                    **base_job,
+                    "arm": "h2h_challenger",
+                    "checkpoint_label": args.tag,
+                    "weights": str(cand_cvfc),
+                    "opp_weights": str(champ_cvfc),
+                    "fc_mask": 63,
+                    "seat": 0,
+                    "difficulty": "h2h",
+                    "opp_handicap": "HANDICAP_PRINCE",
+                    "opp_handicap_pct": 100,
+                    "vs_m13": False,
+                    "seed": s,
+                    "map": mp,
+                })
+                jobs.append({
+                    **base_job,
+                    "arm": "h2h_champion",
+                    "checkpoint_label": "champion",
+                    "weights": str(champ_cvfc),
+                    "opp_weights": str(cand_cvfc),
+                    "fc_mask": 63,
+                    "seat": 0,
+                    "difficulty": "h2h",
+                    "opp_handicap": "HANDICAP_PRINCE",
+                    "opp_handicap_pct": 100,
+                    "vs_m13": False,
+                    "seed": s,
+                    "map": mp,
+                })
             # Paired CP grounding across requested difficulties
             for diff in diffs:
                 hcap, hpct, vs_m13 = DIFFICULTY_SPECS[diff]
@@ -2089,16 +2368,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             "map": mp,
                         })
 
+    # True LPT ordering: hardest/slowest games launch first (deity->immortal->emperor->king->prince, Pangaea->Continents->Archipelago)
+    jobs = sort_jobs_lpt(jobs)
+
     t0 = time.monotonic()
     print(
-        f"[fc_eval:{args.mode}] launching {len(jobs)} games (workers={min(args.workers, len(jobs))}, "
+        f"[fc_eval:{args.mode}] launching {len(jobs)} games in LPT order (workers={min(args.workers, len(jobs))}, "
         f"turns={args.turns}, engine={engine_hash[:12]}, db={db_hash[:12]})",
         flush=True,
     )
     rows: List[Dict[str, Any]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(args.workers, len(jobs)))) as ex:
-        for idx, r in enumerate(ex.map(run_single_eval_game, jobs), start=1):
-            rows.append(r)
+        futs = [ex.submit(run_single_eval_game, job) for job in jobs]
+        for idx, fut in enumerate(concurrent.futures.as_completed(futs), start=1):
+            rows.append(fut.result())
             if idx % 18 == 0 or idx == len(jobs):
                 print(f"[fc_eval:{args.mode}] {idx}/{len(jobs)} done in {time.monotonic() - t0:.1f}s", flush=True)
     wall_s = round(time.monotonic() - t0, 1)
@@ -2128,6 +2411,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_bankrupt_delta_turns=args.max_bankrupt_delta_turns,
         min_paired_games=args.min_paired_games,
         min_net_wins=args.min_net_wins,
+        dev_ladder=bool(args.dev_ladder),
     )
 
     h2h_summary = None

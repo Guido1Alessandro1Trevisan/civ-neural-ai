@@ -61,6 +61,17 @@ from civ_ai.civ5.models.pure_civformer import (  # noqa: E402
     hl_gauss_loss,
     load_cvfc_binary,
 )
+from civ_ai.civ5.training.fast_gpu_trainer import (  # noqa: E402
+    DEFAULT_REF_PREPASS_BATCH_SIZE,
+    DEFAULT_SUB12_KL_MULT,
+    FastSingleProcessSweepRunner,
+    SharedTensorBank,
+    SharedTrainingContext,
+    compute_per_subsystem_kl_vectorized,
+    encode_world_fast,
+    score_actions_fast,
+    sub_kl_tensors_to_dict,
+)
 from civ_ai.civ5.training.fc_gpu_rl_trainer import (  # noqa: E402
     RealBNWPreservationBank,
     _autocast_ctx,
@@ -102,6 +113,7 @@ class TriageVariant:
     minibatch_size: int = 1024
     peaceful_solvency_weight: float = 0.50
     peaceful_kl_ratio: float = 2.0
+    sub12_kl_mult: float = DEFAULT_SUB12_KL_MULT
     ema_kl_coef: float = 0.15
     preserve_coef: float = 0.50
     cf_rank_coef: float = 0.35
@@ -1053,6 +1065,326 @@ def evaluate_variant_on_val_bank(
     }
 
 
+@torch.no_grad()
+def evaluate_variant_on_shared_val_bank(
+    model: PureCivFormer,
+    val_bank: SharedTensorBank,
+    *,
+    preserve_bank: Optional[SharedTensorBank] = None,
+    space_bank: Optional[SharedTensorBank] = None,
+    gates: TriageGates = TriageGates(),
+    batch_size: int = DEFAULT_REF_PREPASS_BATCH_SIZE,
+) -> Dict[str, Any]:
+    """Fast vectorized 5-gate evaluation on `SharedTensorBank` reusing precomputed static hex biases."""
+    was_train = model.training
+    model.eval()
+    dev = val_bank.device
+    n = val_bank.N
+    bs = max(1, int(batch_size))
+
+    assert val_bank.ref_logits is not None, "val_bank.ref_logits must be precomputed before evaluation"
+    assert val_bank.chosen_idx is not None
+
+    chosen_lp_all = torch.empty((n,), dtype=torch.float32, device=dev)
+    acc_dt = torch.float32 if dev.type == "mps" else torch.float64
+    peaceful_kl_sum = torch.zeros((), dtype=acc_dt, device=dev)
+    peaceful_kl_cnt = torch.zeros((), dtype=torch.int64, device=dev)
+    sub_kl_sum = torch.zeros((N_SUBSYSTEMS,), dtype=acc_dt, device=dev)
+    sub_kl_cnt = torch.zeros((N_SUBSYSTEMS,), dtype=torch.int64, device=dev)
+    space_ok_t = torch.zeros((), dtype=torch.int64, device=dev)
+    space_tot_t = torch.zeros((), dtype=torch.int64, device=dev)
+
+    cap_probs: List[np.ndarray] = []
+    cap_labels: List[np.ndarray] = []
+    cap_valid: List[np.ndarray] = []
+
+    for s in range(0, n, bs):
+        e = min(n, s + bs)
+        sl = slice(s, e)
+        wrel = val_bank.get_world_rel(sl)
+        wbd = val_bank.world_b_dist[sl] if val_bank.world_b_dist is not None else None
+        wbdr = val_bank.world_b_dir[sl] if val_bank.world_b_dir is not None else None
+        cabd = val_bank.ca_b_dist[sl] if val_bank.ca_b_dist is not None else None
+        cabdr = val_bank.ca_b_dir[sl] if val_bank.ca_b_dir is not None else None
+        wf_b = val_bank.world_feat[sl] if val_bank.use_bf16 else val_bank.world_feat[sl].float()
+        mp_b = val_bank.mem_prev[sl] if val_bank.use_bf16 else val_bank.mem_prev[sl].float()
+        af_b = val_bank.act_feat[sl] if val_bank.use_bf16 else val_bank.act_feat[sl].float()
+        cf_b = val_bank.cand_feat[sl] if val_bank.use_bf16 else val_bank.cand_feat[sl].float()
+
+        with _autocast_ctx(dev, val_bank.use_bf16):
+            H_w, mem_n, _, pma_s = encode_world_fast(
+                model,
+                wf_b,
+                val_bank.world_type[sl],
+                val_bank.world_mask[sl],
+                val_bank.world_hex_qr[sl],
+                world_rel=wrel,
+                mem_prev=mp_b,
+                map_w=val_bank.map_w,
+                precomputed_b_dist=wbd,
+                precomputed_b_dir=wbdr,
+                use_sdpa=True,
+            )
+            lg = score_actions_fast(
+                model,
+                H_w,
+                val_bank.world_mask[sl],
+                val_bank.world_hex_qr[sl],
+                af_b,
+                val_bank.act_qr[sl],
+                val_bank.sub_id[sl],
+                cf_b,
+                val_bank.cand_verb[sl],
+                val_bank.cand_ptr[sl],
+                val_bank.cand_rel_qr[sl],
+                val_bank.cand_mask[sl],
+                map_w=val_bank.map_w,
+                precomputed_ca_b_dist=cabd,
+                precomputed_ca_b_dir=cabdr,
+                use_sdpa=True,
+            )
+            cr_out = (
+                model.compute_critic_and_aux(
+                    H_w,
+                    val_bank.world_mask[sl],
+                    mem_n,
+                    rl_critic_only=True,
+                    include_cap_risk=True,
+                    world_summary=pma_s,
+                )
+                if (val_bank.cap_risk_label is not None and val_bank.cap_risk_valid is not None)
+                else None
+            )
+
+        lg_f = lg.float()
+        cm_b = val_bank.cand_mask[sl]
+        act_b = val_bank.chosen_idx[sl]
+        lp_all = F.log_softmax(lg_f.masked_fill(~cm_b, -1e9), dim=-1)
+        chosen_lp_all[sl] = lp_all.gather(1, act_b.unsqueeze(1)).squeeze(1)
+
+        row_kl = _masked_kl_per_row_fp32(val_bank.ref_logits[sl], lg_f, cm_b)
+        any_legal = cm_b.any(dim=-1)
+        compute_per_subsystem_kl_vectorized(
+            row_kl,
+            val_bank.sub_id[sl],
+            n_subsystems=N_SUBSYSTEMS,
+            valid_mask=any_legal,
+            sum_buf=sub_kl_sum,
+            count_buf=sub_kl_cnt,
+        )
+
+        if val_bank.is_peaceful is not None:
+            p_m = val_bank.is_peaceful[sl] & any_legal
+            peaceful_kl_sum.add_(torch.where(p_m, row_kl.to(dtype=acc_dt), torch.zeros_like(row_kl, dtype=acc_dt)).sum())
+            peaceful_kl_cnt.add_(p_m.to(dtype=torch.int64).sum())
+
+        if cr_out is not None and val_bank.cap_risk_label is not None and val_bank.cap_risk_valid is not None:
+            cap_probs.append(torch.sigmoid(cr_out["cap_risk_20t_logit"].float()).cpu().numpy())
+            cap_labels.append(val_bank.cap_risk_label[sl].cpu().numpy())
+            cap_valid.append(val_bank.cap_risk_valid[sl].cpu().numpy())
+
+        if val_bank.is_space is not None:
+            sp_m = val_bank.is_space[sl]
+            pred = lg_f.masked_fill(~cm_b, -1e9).argmax(dim=-1)
+            space_ok_t.add_(((pred == act_b) & sp_m).to(dtype=torch.int64).sum())
+            space_tot_t.add_(sp_m.to(dtype=torch.int64).sum())
+
+    # (a) cf_rank_acc
+    val_cm_np = val_bank.cand_mask.cpu().numpy()
+    val_act_np = val_bank.chosen_idx.cpu().numpy()
+    cf_valid = (val_cm_np.sum(axis=-1) >= 2) & val_cm_np[np.arange(n), val_act_np]
+    val_ref_lp_np = val_bank.ref_chosen_lp.cpu().numpy() if val_bank.ref_chosen_lp is not None else None
+    assert val_bank.cf_scores is not None and val_bank.cf_group_id is not None
+    cf_rank_acc, cf_n_pairs, cf_n_groups = compute_pairwise_cf_rank_accuracy(
+        chosen_lp_all.cpu().numpy(),
+        val_bank.cf_scores.cpu().numpy(),
+        val_bank.cf_group_id.cpu().numpy(),
+        ref_log_probs=val_ref_lp_np,
+        valid_mask=cf_valid,
+    )
+
+    # (b) cap_risk_20t_auroc
+    if cap_probs:
+        cap_m = bnw_rl.compute_binary_calibration_metrics(
+            np.concatenate(cap_probs),
+            np.concatenate(cap_labels),
+            np.concatenate(cap_valid),
+        )
+        cap_auroc = float(cap_m["auroc"])
+        cap_brier = float(cap_m["brier"])
+        cap_n_valid = int(cap_m["n_valid"])
+    else:
+        cap_auroc = float("nan")
+        cap_brier = float("nan")
+        cap_n_valid = 0
+
+    # (c) peaceful_preserve_kl (combine val peaceful states + optional preserve_bank full pass)
+    if preserve_bank is not None and preserve_bank.N > 0 and preserve_bank.ref_logits is not None:
+        for s in range(0, preserve_bank.N, bs):
+            e = min(preserve_bank.N, s + bs)
+            sl = slice(s, e)
+            wrel = preserve_bank.get_world_rel(sl)
+            wbd = preserve_bank.world_b_dist[sl] if preserve_bank.world_b_dist is not None else None
+            wbdr = preserve_bank.world_b_dir[sl] if preserve_bank.world_b_dir is not None else None
+            cabd = preserve_bank.ca_b_dist[sl] if preserve_bank.ca_b_dist is not None else None
+            cabdr = preserve_bank.ca_b_dir[sl] if preserve_bank.ca_b_dir is not None else None
+            wf_b = preserve_bank.world_feat[sl] if preserve_bank.use_bf16 else preserve_bank.world_feat[sl].float()
+            mp_b = preserve_bank.mem_prev[sl] if preserve_bank.use_bf16 else preserve_bank.mem_prev[sl].float()
+            af_b = preserve_bank.act_feat[sl] if preserve_bank.use_bf16 else preserve_bank.act_feat[sl].float()
+            cf_b = preserve_bank.cand_feat[sl] if preserve_bank.use_bf16 else preserve_bank.cand_feat[sl].float()
+            with _autocast_ctx(dev, preserve_bank.use_bf16):
+                H_w, _, _, _ = encode_world_fast(
+                    model,
+                    wf_b,
+                    preserve_bank.world_type[sl],
+                    preserve_bank.world_mask[sl],
+                    preserve_bank.world_hex_qr[sl],
+                    world_rel=wrel,
+                    mem_prev=mp_b,
+                    map_w=preserve_bank.map_w,
+                    precomputed_b_dist=wbd,
+                    precomputed_b_dir=wbdr,
+                    use_sdpa=True,
+                )
+                lg_pb = score_actions_fast(
+                    model,
+                    H_w,
+                    preserve_bank.world_mask[sl],
+                    preserve_bank.world_hex_qr[sl],
+                    af_b,
+                    preserve_bank.act_qr[sl],
+                    preserve_bank.sub_id[sl],
+                    cf_b,
+                    preserve_bank.cand_verb[sl],
+                    preserve_bank.cand_ptr[sl],
+                    preserve_bank.cand_rel_qr[sl],
+                    preserve_bank.cand_mask[sl],
+                    map_w=preserve_bank.map_w,
+                    precomputed_ca_b_dist=cabd,
+                    precomputed_ca_b_dir=cabdr,
+                    use_sdpa=True,
+                )
+            pb_kl = _masked_kl_per_row_fp32(preserve_bank.ref_logits[sl], lg_pb.float(), preserve_bank.cand_mask[sl])
+            peaceful_kl_sum.add_(pb_kl.to(dtype=acc_dt).sum())
+            peaceful_kl_cnt.add_(torch.tensor(int(pb_kl.numel()), dtype=torch.int64, device=dev))
+
+    drift_by_sub = sub_kl_tensors_to_dict(sub_kl_sum, sub_kl_cnt, decimals=6)
+    drift_stats = compute_subsystem_drift_balance(drift_by_sub)
+    sub_drift_ratio = float(drift_stats["sub_drift_ratio"])
+
+    peaceful_n = int(peaceful_kl_cnt.item())
+    if peaceful_n > 0:
+        peaceful_preserve_kl = float(peaceful_kl_sum.item()) / float(peaceful_n)
+    else:
+        vals_tmp = [v for v in drift_by_sub.values() if v is not None]
+        peaceful_preserve_kl = float(np.mean(vals_tmp)) if vals_tmp else 0.0
+
+    # (d) space_top1_acc
+    if space_bank is not None and space_bank.N > 0 and space_bank.chosen_idx is not None:
+        sp_ok = torch.zeros((), dtype=torch.int64, device=dev)
+        for s in range(0, space_bank.N, bs):
+            e = min(space_bank.N, s + bs)
+            sl = slice(s, e)
+            wrel = space_bank.get_world_rel(sl)
+            wbd = space_bank.world_b_dist[sl] if space_bank.world_b_dist is not None else None
+            wbdr = space_bank.world_b_dir[sl] if space_bank.world_b_dir is not None else None
+            cabd = space_bank.ca_b_dist[sl] if space_bank.ca_b_dist is not None else None
+            cabdr = space_bank.ca_b_dir[sl] if space_bank.ca_b_dir is not None else None
+            wf_b = space_bank.world_feat[sl] if space_bank.use_bf16 else space_bank.world_feat[sl].float()
+            mp_b = space_bank.mem_prev[sl] if space_bank.use_bf16 else space_bank.mem_prev[sl].float()
+            af_b = space_bank.act_feat[sl] if space_bank.use_bf16 else space_bank.act_feat[sl].float()
+            cf_b = space_bank.cand_feat[sl] if space_bank.use_bf16 else space_bank.cand_feat[sl].float()
+            with _autocast_ctx(dev, space_bank.use_bf16):
+                H_w, _, _, _ = encode_world_fast(
+                    model,
+                    wf_b,
+                    space_bank.world_type[sl],
+                    space_bank.world_mask[sl],
+                    space_bank.world_hex_qr[sl],
+                    world_rel=wrel,
+                    mem_prev=mp_b,
+                    map_w=space_bank.map_w,
+                    precomputed_b_dist=wbd,
+                    precomputed_b_dir=wbdr,
+                    use_sdpa=True,
+                )
+                lg_sp = score_actions_fast(
+                    model,
+                    H_w,
+                    space_bank.world_mask[sl],
+                    space_bank.world_hex_qr[sl],
+                    af_b,
+                    space_bank.act_qr[sl],
+                    space_bank.sub_id[sl],
+                    cf_b,
+                    space_bank.cand_verb[sl],
+                    space_bank.cand_ptr[sl],
+                    space_bank.cand_rel_qr[sl],
+                    space_bank.cand_mask[sl],
+                    map_w=space_bank.map_w,
+                    precomputed_ca_b_dist=cabd,
+                    precomputed_ca_b_dir=cabdr,
+                    use_sdpa=True,
+                )
+            pred_sp = lg_sp.float().masked_fill(~space_bank.cand_mask[sl], -1e9).argmax(dim=-1)
+            sp_ok.add_((pred_sp == space_bank.chosen_idx[sl]).to(dtype=torch.int64).sum())
+        space_n = int(space_bank.N)
+        space_top1_acc = float(sp_ok.item()) / float(max(1, space_n))
+    else:
+        space_total_local = int(space_tot_t.item())
+        if space_total_local > 0:
+            space_top1_acc = float(space_ok_t.item()) / float(space_total_local)
+            space_n = space_total_local
+        else:
+            space_top1_acc = float("nan")
+            space_n = 0
+
+    if was_train:
+        model.train()
+
+    gate_failures: List[str] = []
+    if not math.isfinite(peaceful_preserve_kl) or peaceful_preserve_kl > float(gates.max_peaceful_kl):
+        gate_failures.append(
+            f"peaceful_preserve_kl={peaceful_preserve_kl:.6f} > max_peaceful_kl={gates.max_peaceful_kl:.6f}"
+        )
+    if not math.isfinite(sub_drift_ratio) or sub_drift_ratio > float(gates.max_sub_drift_ratio):
+        gate_failures.append(
+            f"sub_drift_ratio={sub_drift_ratio:.3f} > max_sub_drift_ratio={gates.max_sub_drift_ratio:.3f}"
+        )
+    if gates.min_space_top1_acc > 0.0 and space_n > 0:
+        if (not math.isfinite(space_top1_acc)) or space_top1_acc < float(gates.min_space_top1_acc):
+            gate_failures.append(
+                f"space_top1_acc={space_top1_acc:.4f} < min_space_top1_acc={gates.min_space_top1_acc:.4f}"
+            )
+    if gates.min_cf_rank_acc > 0.0 and cf_n_pairs > 0:
+        if (not math.isfinite(cf_rank_acc)) or cf_rank_acc < float(gates.min_cf_rank_acc):
+            gate_failures.append(
+                f"cf_rank_acc={cf_rank_acc:.4f} < min_cf_rank_acc={gates.min_cf_rank_acc:.4f}"
+            )
+    if gates.min_cap_risk_auroc > 0.0 and cap_n_valid > 0 and math.isfinite(cap_auroc):
+        if cap_auroc < float(gates.min_cap_risk_auroc):
+            gate_failures.append(
+                f"cap_risk_20t_auroc={cap_auroc:.4f} < min_cap_risk_auroc={gates.min_cap_risk_auroc:.4f}"
+            )
+
+    return {
+        "cf_rank_acc": round(cf_rank_acc, 5) if math.isfinite(cf_rank_acc) else None,
+        "cf_n_pairs": int(cf_n_pairs),
+        "cf_n_groups": int(cf_n_groups),
+        "cap_risk_20t_auroc": round(cap_auroc, 5) if math.isfinite(cap_auroc) else None,
+        "cap_risk_20t_brier": round(cap_brier, 5) if math.isfinite(cap_brier) else None,
+        "cap_risk_n_valid": int(cap_n_valid),
+        "peaceful_preserve_kl": round(peaceful_preserve_kl, 6),
+        "peaceful_n": int(peaceful_n),
+        "space_top1_acc": round(space_top1_acc, 5) if math.isfinite(space_top1_acc) else None,
+        "space_n": int(space_n),
+        **drift_stats,
+        "policy_drift_by_subsystem": {str(k): v for k, v in drift_by_sub.items()},
+        "gate_passed": len(gate_failures) == 0,
+        "gate_failures": gate_failures,
+    }
+
+
 def _objective_vector(entry: Mapping[str, Any]) -> Tuple[float, float, float, float, float]:
     """Return 5 maximization-oriented objectives for exact Pareto dominance:
     `(cf_rank_acc, cap_risk_20t_auroc, -peaceful_preserve_kl, space_top1_acc, -sub_drift_ratio)`.
@@ -1593,8 +1925,35 @@ def run_gpu_batch_triage(
     gates: TriageGates = TriageGates(),
     device: Optional[Union[str, torch.device]] = None,
     eval_batch_size: int = 512,
+    fast_single_process: bool = False,
+    use_compile: Optional[bool] = None,
+    sub12_kl_mult: Optional[float] = None,
+    ref_batch_size: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Run warm single-process GPU triage across all variants, exporting ONLY top-K survivors."""
+    if fast_single_process:
+        return _run_gpu_batch_triage_fast(
+            init_cvfc=init_cvfc,
+            rl_batch_paths=rl_batch_paths,
+            out_dir=out_dir,
+            variants=variants,
+            ref_cvfc=ref_cvfc,
+            prev_cvfc=prev_cvfc,
+            anchor_mode=anchor_mode,
+            vtrace_rho_bar=vtrace_rho_bar,
+            val_batch_paths=val_batch_paths,
+            preserve_bank_path=preserve_bank_path,
+            space_bank_path=space_bank_path,
+            val_frac=val_frac,
+            split_seed=split_seed,
+            top_k=top_k,
+            gates=gates,
+            device=device,
+            eval_batch_size=eval_batch_size,
+            use_compile=use_compile,
+            sub12_kl_mult=sub12_kl_mult,
+            ref_batch_size=ref_batch_size,
+        )
     t_total = time.perf_counter()
     anchor_info = resolve_trust_region_anchor(
         anchor_mode,
@@ -1791,6 +2150,199 @@ def run_gpu_batch_triage(
     return leaderboard
 
 
+def _run_gpu_batch_triage_fast(
+    *,
+    init_cvfc: Union[str, Path],
+    rl_batch_paths: Sequence[Union[str, Path]],
+    out_dir: Union[str, Path],
+    variants: Sequence[TriageVariant],
+    ref_cvfc: Optional[Union[str, Path]] = None,
+    prev_cvfc: Optional[Union[str, Path]] = None,
+    anchor_mode: str = "frozen_ref",
+    vtrace_rho_bar: Optional[float] = None,
+    val_batch_paths: Optional[Sequence[Union[str, Path]]] = None,
+    preserve_bank_path: Optional[Union[str, Path]] = None,
+    space_bank_path: Optional[Union[str, Path]] = None,
+    val_frac: float = 0.20,
+    split_seed: int = 42,
+    top_k: int = 3,
+    gates: TriageGates = TriageGates(),
+    device: Optional[Union[str, torch.device]] = None,
+    eval_batch_size: int = DEFAULT_REF_PREPASS_BATCH_SIZE,
+    use_compile: Optional[bool] = None,
+    sub12_kl_mult: Optional[float] = None,
+    ref_batch_size: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Compiled single-process triage path backed by `fast_gpu_trainer.SharedTrainingContext`."""
+    t_total = time.perf_counter()
+    out_root = Path(out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    survivors_dir = out_root / "survivors"
+    survivors_dir.mkdir(parents=True, exist_ok=True)
+
+    def _map_disjoint_split(
+        raw_train: Mapping[str, np.ndarray],
+    ) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray], Dict[str, Any]]:
+        if val_batch_paths:
+            raw_val = load_concat_npz_batches(val_batch_paths)
+            tr_maps, tr_col = extract_map_keys(raw_train)
+            va_maps, va_col = extract_map_keys(raw_val)
+            audit = verify_map_disjointness(tr_maps, va_maps, context=f"external val ({tr_col}/{va_col})")
+            audit.update(
+                {
+                    "map_key_column": tr_col,
+                    "n_train_samples": int(raw_train["sub_id"].shape[0]),
+                    "n_val_samples": int(raw_val["sub_id"].shape[0]),
+                    "external_val_batch": True,
+                }
+            )
+            return dict(raw_train), raw_val, audit
+        tr_idx, va_idx, audit = split_train_val_by_map(
+            raw_train, val_frac=val_frac, split_seed=split_seed
+        )
+        return _slice_npz_dict(raw_train, tr_idx), _slice_npz_dict(raw_train, va_idx), audit
+
+    ctx = SharedTrainingContext.from_paths(
+        init_cvfc=init_cvfc,
+        rl_batch_paths=rl_batch_paths,
+        ref_cvfc=ref_cvfc,
+        prev_cvfc=prev_cvfc,
+        anchor_mode=anchor_mode,
+        preserve_bank_path=preserve_bank_path,
+        space_bank_path=space_bank_path,
+        device=device,
+        enable_compile=use_compile,
+        ref_batch_size=ref_batch_size,
+        precompute_hex_bias=True,
+        split_fn=_map_disjoint_split,
+    )
+    assert ctx.val_bank is not None
+    assert ctx.split_audit is not None
+
+    eff_sub12 = DEFAULT_SUB12_KL_MULT if sub12_kl_mult is None else float(sub12_kl_mult)
+    runner = FastSingleProcessSweepRunner(
+        ctx,
+        use_compile=use_compile,
+        default_vtrace_rho_bar=vtrace_rho_bar,
+        default_sub12_kl_mult=eff_sub12,
+    )
+    eff_eval_bs = max(int(eval_batch_size), 1)
+
+    baseline_val = evaluate_variant_on_shared_val_bank(
+        ctx.init_model,
+        ctx.val_bank,
+        preserve_bank=ctx.preserve_bank,
+        space_bank=ctx.space_bank,
+        gates=gates,
+        batch_size=eff_eval_bs,
+    )
+
+    raw_results: List[Dict[str, Any]] = []
+    trained_models_cpu: Dict[str, Tuple[PureCivFormer, Dict[str, torch.Tensor]]] = {}
+
+    for v in variants:
+        t_v = time.perf_counter()
+        v_eff = dataclasses.replace(v, sub12_kl_mult=eff_sub12) if sub12_kl_mult is not None else v
+        v_model, expand_meta = ctx.clone_model_for_variant(
+            depth_expand_stack=v_eff.depth_expand_stack,
+            seed=int(v_eff.seed),
+        )
+        tr_stats = runner.train_variant(v_model, v_eff)
+        val_metrics = evaluate_variant_on_shared_val_bank(
+            v_model,
+            ctx.val_bank,
+            preserve_bank=ctx.preserve_bank,
+            space_bank=ctx.space_bank,
+            gates=gates,
+            batch_size=eff_eval_bs,
+        )
+        if val_metrics["gate_passed"]:
+            trained_models_cpu[v_eff.name] = (
+                v_model.to("cpu"),
+                {k: t.detach().cpu().clone() for k, t in v_model.state_dict().items()},
+            )
+        else:
+            del v_model
+        if ctx.device.type == "cuda":
+            torch.cuda.empty_cache()
+
+        raw_results.append(
+            {
+                "variant": v_eff.to_dict(),
+                "depth_expansion": expand_meta,
+                "train_stats": tr_stats,
+                "val_metrics": val_metrics,
+                "variant_wall_s": round(time.perf_counter() - t_v, 3),
+                "exported_cvfc": None,
+            }
+        )
+
+    ranked = rank_pareto_variants(raw_results, top_k=top_k)
+    exported_survivors: List[Dict[str, Any]] = []
+    for entry in ranked:
+        if entry["selected_for_export"]:
+            v_name = entry["variant"]["name"]
+            v_model, v_state = trained_models_cpu[v_name]
+            v_model.load_state_dict(v_state, strict=True)
+            out_cvfc = survivors_dir / f"rank{entry['rank']:02d}_{v_name}.cvfc"
+            exp_meta = export_cvfc_binary(v_model, out_cvfc)
+            entry["exported_cvfc"] = str(out_cvfc)
+            entry["export_meta"] = exp_meta
+            exported_survivors.append(
+                {
+                    "rank": entry["rank"],
+                    "name": v_name,
+                    "path": str(out_cvfc),
+                    "is_pareto_optimal": entry["is_pareto_optimal"],
+                    "composite_score": entry["composite_score"],
+                    "val_metrics": {
+                        "cf_rank_acc": entry["val_metrics"]["cf_rank_acc"],
+                        "cap_risk_20t_auroc": entry["val_metrics"]["cap_risk_20t_auroc"],
+                        "peaceful_preserve_kl": entry["val_metrics"]["peaceful_preserve_kl"],
+                        "space_top1_acc": entry["val_metrics"]["space_top1_acc"],
+                        "sub_drift_ratio": entry["val_metrics"]["sub_drift_ratio"],
+                    },
+                }
+            )
+
+    leaderboard = {
+        "schema_version": 1,
+        "device": str(ctx.device),
+        "init_cvfc": str(init_cvfc),
+        "ref_cvfc": str(ref_cvfc or init_cvfc),
+        "anchor_mode": ctx.anchor_mode,
+        "effective_anchor_cvfc": str(ctx.effective_anchor_path),
+        "old_logp_source": ctx.train_bank.old_logp_source,
+        "behavior_old_lp_frac": round(float(ctx.train_bank.behavior_old_lp_frac), 4),
+        "vtrace_rho_bar": vtrace_rho_bar,
+        "fast_single_process": True,
+        "fast_engine": {
+            "preset": ctx.preset.to_dict(),
+            "dataset_load_calls": int(ctx.dataset_load_calls),
+            "hex_bias_precompute_calls": int(ctx.hex_bias_precompute_calls),
+            "ref_prepass_calls": int(ctx.ref_prepass_calls),
+            "sub12_kl_mult": float(eff_sub12),
+            "use_compile": bool(runner.use_compile),
+            "ref_batch_size": int(ctx.ref_batch_size),
+        },
+        "rl_batches": [str(p) for p in rl_batch_paths],
+        "split_audit": ctx.split_audit,
+        "gates": gates.to_dict(),
+        "top_k": int(top_k),
+        "n_variants_evaluated": len(ranked),
+        "n_gate_passed": sum(1 for r in ranked if r["val_metrics"]["gate_passed"]),
+        "n_exported": len(exported_survivors),
+        "preload_wall_s": ctx.preload_wall_s,
+        "total_wall_s": round(time.perf_counter() - t_total, 3),
+        "baseline_val_metrics": baseline_val,
+        "exported_survivors": exported_survivors,
+        "leaderboard": ranked,
+    }
+    lb_path = out_root / "triage_leaderboard.json"
+    lb_path.write_text(json.dumps(leaderboard, indent=2), encoding="utf-8")
+    return leaderboard
+
+
 # ============================================================================
 # 6. CLI Entrypoint
 # ============================================================================
@@ -1835,7 +2387,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--min-cap-risk-auroc", type=float, default=0.0, help="Optional hard floor on cap_risk_20t_auroc")
     ap.add_argument("--device", default="", help="Optional torch device override (e.g. cuda:0, cpu)")
     ap.add_argument("--eval-batch-size", type=int, default=512)
+    ap.add_argument(
+        "--fast-single-process",
+        action="store_true",
+        help="Use fast_gpu_trainer (SharedTrainingContext + precomputed hex bias + fused RL/preserve/space forward + zero-sync KL)",
+    )
+    ap.add_argument(
+        "--torch-compile",
+        action="store_true",
+        help="Explicitly enable torch.compile(mode='reduce-overhead') in --fast-single-process mode (graceful fallback on CPU/macOS)",
+    )
+    ap.add_argument(
+        "--no-torch-compile",
+        action="store_true",
+        help="Disable torch.compile in --fast-single-process mode",
+    )
+    ap.add_argument(
+        "--sub12-kl-mult",
+        type=float,
+        default=None,
+        help="Override SUB 12 (SUB_DIPLOMACY_PROACTIVE) KL weight multiplier in --fast-single-process mode (default 4.0)",
+    )
+    ap.add_argument(
+        "--ref-batch-size",
+        type=int,
+        default=None,
+        help="Override shared BF16 ref_model prepass batch size in --fast-single-process mode (default 2048 on GPU)",
+    )
     args = ap.parse_args(argv)
+
+    use_compile_opt: Optional[bool] = None
+    if args.no_torch_compile:
+        use_compile_opt = False
+    elif args.torch_compile:
+        use_compile_opt = True
 
     rl_paths = [Path(p.strip()) for p in args.rl_batch.split(",") if p.strip()]
     val_paths = [Path(p.strip()) for p in args.val_batch.split(",") if p.strip()] if args.val_batch else None
@@ -1866,6 +2451,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         gates=gates,
         device=args.device or None,
         eval_batch_size=int(args.eval_batch_size),
+        fast_single_process=bool(args.fast_single_process),
+        use_compile=use_compile_opt,
+        sub12_kl_mult=args.sub12_kl_mult,
+        ref_batch_size=args.ref_batch_size,
     )
     print(
         json.dumps(

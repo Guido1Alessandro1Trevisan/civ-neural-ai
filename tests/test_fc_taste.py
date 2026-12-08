@@ -288,3 +288,77 @@ def test_taste_stats_computed_once_per_heartbeat_and_reused(tmp_path: Path, monk
     assert call_count["n"] == 1
     assert "TASTE(n=1" in injected[0]
     assert md_path.exists() and "plan_pg_v23" in md_path.read_text(encoding="utf-8")
+
+
+def test_paradigm_family_auto_retire_at_zero_of_five_blocks_tag_renaming(tmp_path: Path):
+    from fc_taste import record_taste_outcome
+
+    q = tmp_path / "candidates.jsonl"
+    hyp = tmp_path / "hypotheses.jsonl"
+    hyp.write_text("", encoding="utf-8")
+    outcomes = tmp_path / "taste_outcomes.jsonl"
+
+    # 5 distinct mechanism_tags all under the same paradigm_family -> 0/5 must auto-retire paradigm_family!
+    for i in range(5):
+        cid = f"frozen_wave_{i}"
+        enqueue_candidate(
+            q,
+            candidate_id=cid,
+            checkpoint_path=f"/tmp/{cid}.cvfc",
+            engine_sha256="9ea1fcea",
+            baseline_id="armD",
+            seed_panel=f"960{i}01..960{i}36",
+            mechanism_tag=f"renamed_mech_{i}",
+            paradigm_family="offline_1step_frozen_ref",
+            val_mean_sub_kl=0.015,
+            anchor_mode="frozen_ref",
+            pred_p_pass=0.55,
+            hypotheses_path=hyp,
+        )
+        transition_candidate(q, cid, "running_virgin", outcomes_path=outcomes, hypotheses_path=hyp)
+        transition_candidate(
+            q,
+            cid,
+            "rejected",
+            gate_metrics={"delta_elo": -12.0, "net_wins": -1, "elapsed_sec": 600},
+            outcomes_path=outcomes,
+            hypotheses_path=hyp,
+        )
+
+    # Verify stats track paradigm_families separately from renamed mechanism_tags
+    stats = compute_taste_stats(outcomes)
+    assert stats["n_outcomes"] == 5
+    assert "offline_1step_frozen_ref" in stats["paradigm_families"]
+    pf = stats["paradigm_families"]["offline_1step_frozen_ref"]
+    assert pf["n"] == 5 and pf["passes"] == 0
+
+    # Verify hypotheses.jsonl got a DEAD_END entry for paradigm_family even though each mechanism_tag was only 0/1
+    hyps = [json.loads(line) for line in hyp.read_text(encoding="utf-8").splitlines() if line.strip()]
+    dead_pfams = [h for h in hyps if h.get("verdict") == "DEAD_END" and h.get("paradigm_family") == "offline_1step_frozen_ref"]
+    assert len(dead_pfams) == 1
+
+    # 6th attempt with yet another renamed mechanism_tag under the retired paradigm_family is mechanically BLOCKED!
+    with pytest.raises(ValueError, match="paradigm_family='offline_1step_frozen_ref' matches DEAD_END"):
+        enqueue_candidate(
+            q,
+            candidate_id="frozen_wave_5",
+            checkpoint_path="/tmp/fw5.cvfc",
+            engine_sha256="9ea1fcea",
+            baseline_id="armD",
+            mechanism_tag="brand_new_tag_v6",
+            paradigm_family="offline_1step_frozen_ref",
+            hypotheses_path=hyp,
+        )
+
+    # Also verify direct record_taste_outcome supports explicit paradigm_family kwarg
+    rec = record_taste_outcome(
+        outcomes,
+        hyp,
+        candidate_rec={"candidate_id": "direct_c1", "mechanism_tag": "m_direct", "seed_panel": "p1"},
+        prev_state="running_virgin",
+        new_state="promoted",
+        paradigm_family="online_moving_anchor",
+    )
+    assert rec is not None and rec["paradigm_family"] == "online_moving_anchor"
+    stats2 = compute_taste_stats(outcomes)
+    assert stats2["paradigm_families"]["online_moving_anchor"]["passes"] == 1

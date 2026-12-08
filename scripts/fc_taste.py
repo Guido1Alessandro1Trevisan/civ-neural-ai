@@ -34,6 +34,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 DEFAULT_OUTCOMES_PATH = Path("/home/guido/civ/runs/taste_outcomes.jsonl")
 DEFAULT_HYPOTHESES_PATH = Path("/home/guido/civ/experiments/hypotheses.jsonl")
 AUTO_DEAD_END_MIN_N = 3
+AUTO_DEAD_END_PARADIGM_MIN_N = 5
 
 
 def _read_jsonl(path: Path) -> List[Dict[str, Any]]:
@@ -102,10 +103,12 @@ def record_outcome(
     prev_state: str,
     new_state: str,
     gate_metrics: Optional[Dict[str, Any]] = None,
+    paradigm_family: str = "",
     auto_dead_end_min_n: int = AUTO_DEAD_END_MIN_N,
+    auto_dead_end_paradigm_min_n: int = AUTO_DEAD_END_PARADIGM_MIN_N,
     now_ts: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Automatically log a deduplicated gate verdict and promote 0/3 mechanisms to DEAD_END."""
+    """Automatically log a deduplicated gate verdict and promote 0/3 mechanisms or 0/5 paradigm families to DEAD_END."""
     verdict = _infer_stage_and_passed(prev_state, new_state, gate_metrics)
     if verdict is None:
         return None
@@ -125,6 +128,7 @@ def record_outcome(
 
     gm = gate_metrics or {}
     mech = str(candidate_rec.get("mechanism_tag", "") or "untagged").strip()
+    pfam = str(paradigm_family or candidate_rec.get("paradigm_family", "") or "").strip()
     pred_p = candidate_rec.get("pred_p_pass")
     try:
         pred_p_f = max(0.0, min(1.0, float(pred_p))) if pred_p is not None else 0.25
@@ -156,6 +160,7 @@ def record_outcome(
         "ts": now_ts,
         "candidate_id": cid,
         "mechanism_tag": mech,
+        "paradigm_family": pfam,
         "engine_sha256": str(candidate_rec.get("engine_sha256", "")),
         "baseline_id": str(candidate_rec.get("baseline_id", "")),
         "seed_panel": panel,
@@ -173,37 +178,98 @@ def record_outcome(
     }
     _append_jsonl(outcomes_path, rec)
 
-    # Auto-DEAD_END rule: if a named mechanism has 0 passes in >= auto_dead_end_min_n virgin gates,
-    # automatically append a DEAD_END entry into experiments/hypotheses.jsonl (code-enforced taste!).
-    if hypotheses_path is not None and mech != "untagged" and stage == "virgin" and passed == 0:
+    # Auto-DEAD_END rules:
+    #   (1) mechanism_tag with 0 passes across >= auto_dead_end_min_n (3) virgin gates.
+    #   (2) paradigm_family with 0 passes across >= auto_dead_end_paradigm_min_n (5) virgin gates
+    #       so per-wave mechanism_tag renaming cannot evade auto-retirement.
+    if hypotheses_path is not None and stage == "virgin" and passed == 0:
         all_rows = existing + [rec]
-        mech_virgin = [r for r in all_rows if r.get("mechanism_tag") == mech and r.get("stage") == "virgin"]
-        if len(mech_virgin) >= auto_dead_end_min_n and sum(int(r.get("passed", 0)) for r in mech_virgin) == 0:
-            existing_hyps = _read_jsonl(hypotheses_path)
-            already_dead = any(
-                h.get("verdict") == "DEAD_END" and h.get("mechanism_tag") == mech
-                for h in existing_hyps
-            )
-            if not already_dead:
-                cands = [str(r.get("candidate_id")) for r in mech_virgin[-5:]]
-                dead_row = {
-                    "id": f"auto_dead_{mech}_{int(now_ts)}",
-                    "kind": "DEAD_END",
-                    "mechanism_tag": mech,
-                    "verdict": "DEAD_END",
-                    "summary": (
-                        f"Auto-retired after 0/{len(mech_virgin)} virgin gate passes "
-                        f"(candidates={cands}). Requires a genuine structural change to retry."
-                    ),
-                    "evidence": f"{outcomes_path.name} ({len(mech_virgin)} virgin failures)",
-                    "retry_requires": "Cite concrete structural/data/engine change via --override-reason",
-                }
-                _append_jsonl(hypotheses_path, dead_row)
+        existing_hyps: Optional[List[Dict[str, Any]]] = None
+
+        if mech != "untagged":
+            mech_virgin = [r for r in all_rows if r.get("mechanism_tag") == mech and r.get("stage") == "virgin"]
+            if len(mech_virgin) >= auto_dead_end_min_n and sum(int(r.get("passed", 0)) for r in mech_virgin) == 0:
+                existing_hyps = _read_jsonl(hypotheses_path)
+                already_dead = any(
+                    h.get("verdict") == "DEAD_END" and h.get("mechanism_tag") == mech
+                    for h in existing_hyps
+                )
+                if not already_dead:
+                    cands = [str(r.get("candidate_id")) for r in mech_virgin[-5:]]
+                    dead_row = {
+                        "id": f"auto_dead_{mech}_{int(now_ts)}",
+                        "kind": "DEAD_END",
+                        "mechanism_tag": mech,
+                        "verdict": "DEAD_END",
+                        "summary": (
+                            f"Auto-retired after 0/{len(mech_virgin)} virgin gate passes "
+                            f"(candidates={cands}). Requires a genuine structural change to retry."
+                        ),
+                        "evidence": f"{outcomes_path.name} ({len(mech_virgin)} virgin failures)",
+                        "retry_requires": "Cite concrete structural/data/engine change via --override-reason",
+                    }
+                    _append_jsonl(hypotheses_path, dead_row)
+                    existing_hyps.append(dead_row)
+
+        if pfam:
+            pfam_virgin = [
+                r for r in all_rows
+                if str(r.get("paradigm_family", "")).strip() == pfam and r.get("stage") == "virgin"
+            ]
+            if len(pfam_virgin) >= auto_dead_end_paradigm_min_n and sum(int(r.get("passed", 0)) for r in pfam_virgin) == 0:
+                if existing_hyps is None:
+                    existing_hyps = _read_jsonl(hypotheses_path)
+                already_dead_pfam = any(
+                    h.get("verdict") == "DEAD_END" and str(h.get("paradigm_family", "")).strip() == pfam
+                    for h in existing_hyps
+                )
+                if not already_dead_pfam:
+                    cands = [str(r.get("candidate_id")) for r in pfam_virgin[-5:]]
+                    mechs = sorted({str(r.get("mechanism_tag", "")) for r in pfam_virgin if r.get("mechanism_tag")})
+                    dead_pfam_row = {
+                        "id": f"auto_dead_family_{pfam}_{int(now_ts)}",
+                        "kind": "DEAD_END",
+                        "mechanism_tag": f"paradigm_family:{pfam}",
+                        "paradigm_family": pfam,
+                        "verdict": "DEAD_END",
+                        "summary": (
+                            f"Auto-retired paradigm_family={pfam!r} after 0/{len(pfam_virgin)} virgin gate passes "
+                            f"(mechanisms={mechs}, candidates={cands}). Per-wave tag renaming cannot evade auto-retirement."
+                        ),
+                        "evidence": f"{outcomes_path.name} ({len(pfam_virgin)} virgin failures in paradigm_family={pfam})",
+                        "retry_requires": "Switch paradigm family or cite concrete structural shift via --override-reason",
+                    }
+                    _append_jsonl(hypotheses_path, dead_pfam_row)
     return rec
 
 
+record_taste_outcome = record_outcome
+
+
+def _aggregate_group_stats(grouped: Dict[str, List[Dict[str, Any]]], n_total: int) -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    for key, mrows in sorted(grouped.items()):
+        m_n = len(mrows)
+        m_pass = sum(int(r.get("passed", 0)) for r in mrows)
+        smoothed = (m_pass + 1.0) / (m_n + 2.0)
+        ucb = smoothed + 0.35 * math.sqrt(math.log(n_total + 2.0) / (m_n + 1.0))
+        elos = [float(r["actual_delta_elo"]) for r in mrows if r.get("actual_delta_elo") is not None]
+        wins = [float(r["actual_net_wins"]) for r in mrows if r.get("actual_net_wins") is not None]
+        gate_hrs = sum(float(r.get("elapsed_sec", 0.0) or 0.0) for r in mrows) / 3600.0
+        out[key] = {
+            "n": m_n,
+            "passes": m_pass,
+            "smoothed_rate": round(smoothed, 4),
+            "ucb_score": round(ucb, 4),
+            "mean_delta_elo": round(sum(elos) / len(elos), 1) if elos else None,
+            "mean_net_wins": round(sum(wins) / len(wins), 2) if wins else None,
+            "gate_hours": round(gate_hrs, 3),
+        }
+    return out
+
+
 def compute_taste_stats(outcomes_path: Path) -> Dict[str, Any]:
-    """Compute empirical per-mechanism scorecard, Brier Skill Score, and top prediction surprises."""
+    """Compute empirical per-mechanism and per-paradigm-family scorecard, Brier Skill Score, and top surprises."""
     rows = load_dedup_outcomes(outcomes_path)
     if not rows:
         return {
@@ -213,6 +279,7 @@ def compute_taste_stats(outcomes_path: Path) -> Dict[str, Any]:
             "brier_skill_score": None,
             "mean_calibration_err": None,
             "mechanisms": {},
+            "paradigm_families": {},
             "top_surprises": [],
         }
 
@@ -226,33 +293,22 @@ def compute_taste_stats(outcomes_path: Path) -> Dict[str, Any]:
     mean_cal_err = round(sum(p - y for p, y in zip(ps, ys)) / n_total, 4)
 
     by_mech: Dict[str, List[Dict[str, Any]]] = {}
+    by_pfam: Dict[str, List[Dict[str, Any]]] = {}
     for r in rows:
         by_mech.setdefault(str(r.get("mechanism_tag") or "untagged"), []).append(r)
+        pfam = str(r.get("paradigm_family", "") or "").strip()
+        if pfam:
+            by_pfam.setdefault(pfam, []).append(r)
 
-    mechanisms: Dict[str, Dict[str, Any]] = {}
-    for mech, mrows in sorted(by_mech.items()):
-        m_n = len(mrows)
-        m_pass = sum(int(r.get("passed", 0)) for r in mrows)
-        smoothed = (m_pass + 1.0) / (m_n + 2.0)
-        ucb = smoothed + 0.35 * math.sqrt(math.log(n_total + 2.0) / (m_n + 1.0))
-        elos = [float(r["actual_delta_elo"]) for r in mrows if r.get("actual_delta_elo") is not None]
-        wins = [float(r["actual_net_wins"]) for r in mrows if r.get("actual_net_wins") is not None]
-        gate_hrs = sum(float(r.get("elapsed_sec", 0.0) or 0.0) for r in mrows) / 3600.0
-        mechanisms[mech] = {
-            "n": m_n,
-            "passes": m_pass,
-            "smoothed_rate": round(smoothed, 4),
-            "ucb_score": round(ucb, 4),
-            "mean_delta_elo": round(sum(elos) / len(elos), 1) if elos else None,
-            "mean_net_wins": round(sum(wins) / len(wins), 2) if wins else None,
-            "gate_hours": round(gate_hrs, 3),
-        }
+    mechanisms = _aggregate_group_stats(by_mech, n_total)
+    paradigm_families = _aggregate_group_stats(by_pfam, n_total)
 
     surprises = sorted(rows, key=lambda r: float(r.get("surprise", 0.0)), reverse=True)[:3]
     top_surprises = [
         {
             "candidate_id": r.get("candidate_id"),
             "mechanism_tag": r.get("mechanism_tag"),
+            "paradigm_family": r.get("paradigm_family", ""),
             "stage": r.get("stage"),
             "pred_p_pass": r.get("pred_p_pass"),
             "passed": r.get("passed"),
@@ -269,6 +325,7 @@ def compute_taste_stats(outcomes_path: Path) -> Dict[str, Any]:
         "brier_skill_score": bss,
         "mean_calibration_err": mean_cal_err,
         "mechanisms": mechanisms,
+        "paradigm_families": paradigm_families,
         "top_surprises": top_surprises,
     }
 

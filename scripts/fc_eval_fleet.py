@@ -14,13 +14,14 @@ import concurrent.futures
 import contextlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Any, Dict, FrozenSet, Iterator, List, Optional, Sequence, Set, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -29,7 +30,12 @@ for p in (str(SCRIPTS_DIR), str(SRC_ROOT)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+import fc_eval  # noqa: E402
 import fc_lab_coord  # noqa: E402
+
+# Re-export canonical LPT job ordering & Stage-1 futility helper from fc_eval (zero-torch)
+sort_jobs_lpt = fc_eval.sort_jobs_lpt
+evaluate_stage1_futility = fc_eval.evaluate_stage1_futility
 
 # All 14 provisioned Spot CPU VMs (~1,568 vCPUs total: 7x 128-vCPU + 7x 96-vCPU)
 DEFAULT_FLEET: Tuple[Tuple[str, str], ...] = (
@@ -49,20 +55,371 @@ DEFAULT_FLEET: Tuple[Tuple[str, str], ...] = (
     ("civ5-rl-big-s1n", "us-south1-b"),
 )
 
+VM_MACHINE_TYPES: Dict[str, str] = {
+    "civ5-rl-train-1": "n2d-highcpu-128",
+    "civ5-rl-exp2": "n2d-highcpu-128",
+    "civ5-rl-exp4": "n2d-highcpu-128",
+    "civ5-rl-big-w2": "n2d-highcpu-128",
+    "civ5-rl-big-w4": "n2d-highcpu-128",
+    "civ5-rl-big-e5": "n2d-highcpu-128",
+    "civ5-rl-big-s1": "n2d-highcpu-128",
+    "civ5-rl-exp3": "n2-highcpu-96",
+    "civ5-rl-big-c1": "n2-highcpu-96",
+    "civ5-rl-big-e1": "n2-highcpu-96",
+    "civ5-rl-big-e4": "n2-highcpu-96",
+    "civ5-rl-big-w4n": "n2-highcpu-96",
+    "civ5-rl-big-e5n": "n2-highcpu-96",
+    "civ5-rl-big-s1n": "n2-highcpu-96",
+}
+
+MACHINE_TYPE_PHYSICAL_CORES: Dict[str, int] = {
+    "n2d-highcpu-128": 64,
+    "n2-highcpu-96": 48,
+    "n2d-highcpu-96": 48,
+    "n2-highcpu-80": 40,
+    "c2-standard-60": 30,
+}
+
+# VMs with chronic Spot stockout / preemption history (demoted to the end of candidate ordering)
+CHRONIC_STOCKOUT_VMS: FrozenSet[str] = frozenset({"civ5-rl-big-w2"})
+
 GCP_ACCOUNT = os.environ.get("CIV5_GCP_ACCOUNT", "")
 GCP_PROJECT = os.environ.get("CIV5_GCP_PROJECT", "reinforcenow")
 SSH_KEY = str(Path.home() / ".ssh" / "civ5_gcp_ed25519")
-DEFAULT_BIN = "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v22-avx2"
+PERSISTENT_BIN_DIR = "/home/guido/civ5-work/bin"
+BINARY_FALLBACK_DIRS: Tuple[str, ...] = (PERSISTENT_BIN_DIR,)
+DEFAULT_BIN = f"{PERSISTENT_BIN_DIR}/civ5-headless-fc-pure-v22-avx2"
 DEFAULT_DB = "/home/guido/civ5-work/data/equal.db"
 DEFAULT_LUA = "/home/guido/civ5-work/data/lua"
 DEFAULT_CLAIMS_DIR = REPO_ROOT / "runs" / "claims"
+DEFAULT_SPOT_HEALTH_PATH = REPO_ROOT / "runs" / "spot_health.json"
+SPOT_HEALTH_WINDOW: int = 20
+SPOT_HEALTH_DEMOTE_FAIL_RATE: float = 0.30
+_SPOT_HEALTH_LOCK = threading.Lock()
 
 GCLOUD_START_TIMEOUT_SEC: float = 180.0
 GCLOUD_DESCRIBE_TIMEOUT_SEC: float = 60.0
 GCLOUD_STOP_TIMEOUT_SEC: float = 180.0
+SSH_BOOT_TIMEOUT_SEC: float = 60.0
 SSH_PREP_TIMEOUT_SEC: float = 120.0
 SCP_TIMEOUT_SEC: float = 120.0
 SHARD_EVAL_TIMEOUT_SEC: float = 1800.0
+
+
+class ShardExecutionError(RuntimeError):
+    """Raised when a remote shard fails, preserving its exact exit/SSH returncode."""
+
+    def __init__(self, message: str, *, returncode: int, shard_idx: int, vm_name: str) -> None:
+        super().__init__(message)
+        self.returncode = int(returncode)
+        self.shard_idx = int(shard_idx)
+        self.vm_name = str(vm_name)
+
+    @property
+    def is_spot_preemption(self) -> bool:
+        return self.returncode == 255
+
+
+def _is_preempt_rc255(exc: BaseException) -> bool:
+    rc = getattr(exc, "returncode", None)
+    if rc is not None:
+        try:
+            return int(rc) == 255
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
+def load_spot_health(path: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
+    """Load rolling per-VM Spot health telemetry from JSON (returns `{}` if missing/corrupt)."""
+    target = Path(path) if path is not None else DEFAULT_SPOT_HEALTH_PATH
+    if not target.is_file():
+        return {}
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for vm_name, entry in raw.items():
+        if isinstance(vm_name, str) and isinstance(entry, dict):
+            out[vm_name] = dict(entry)
+    return out
+
+
+def _vm_spot_fail_rate(entry: Any) -> Optional[float]:
+    if not isinstance(entry, dict):
+        return None
+    events = entry.get("events")
+    if isinstance(events, list) and events:
+        n_fail = sum(1 for e in events if not e)
+        return float(n_fail) / float(len(events))
+    ok_raw = entry.get("ok")
+    fail_raw = entry.get("fail")
+    if ok_raw is not None or fail_raw is not None:
+        try:
+            n_ok = max(0, int(ok_raw or 0))
+            n_fail = max(0, int(fail_raw or 0))
+            tot = n_ok + n_fail
+            if tot > 0:
+                return float(n_fail) / float(tot)
+        except (TypeError, ValueError):
+            pass
+    fr_raw = entry.get("fail_rate")
+    if fr_raw is not None:
+        try:
+            return float(fr_raw)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def record_spot_event(
+    path: Optional[Path],
+    vm_name: str,
+    ok: bool,
+    *,
+    window: int = SPOT_HEALTH_WINDOW,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Atomically record a Spot VM boot/preemption event (`ok=True/False`) into rolling `spot_health.json`."""
+    target = Path(path) if path is not None else DEFAULT_SPOT_HEALTH_PATH
+    win = max(1, int(window))
+    eff_now = time.time() if now_ts is None else float(now_ts)
+    with _SPOT_HEALTH_LOCK:
+        data = load_spot_health(target)
+        prev = data.get(vm_name, {})
+        events_raw = prev.get("events")
+        if isinstance(events_raw, list):
+            events = [1 if bool(e) else 0 for e in events_raw]
+        else:
+            prev_ok = max(0, int(prev.get("ok", 0) or 0))
+            prev_fail = max(0, int(prev.get("fail", 0) or 0))
+            events = ([1] * prev_ok + [0] * prev_fail)[-win:]
+        events.append(1 if bool(ok) else 0)
+        events = events[-win:]
+        n_ok = sum(events)
+        n_fail = len(events) - n_ok
+        fail_rate = round(float(n_fail) / float(len(events)), 4) if events else 0.0
+        entry: Dict[str, Any] = {
+            "ok": n_ok,
+            "fail": n_fail,
+            "total": len(events),
+            "fail_rate": fail_rate,
+            "events": events,
+            "updated_ts": round(eff_now, 3),
+        }
+        data[vm_name] = entry
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            tmp_path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            os.replace(str(tmp_path), str(target))
+        except Exception as exc:
+            print(f"[fleet] WARN: failed to write spot health {target}: {exc}", flush=True)
+        return entry
+
+
+def order_candidate_vms(
+    fleet: Sequence[Tuple[str, str]] = DEFAULT_FLEET,
+    *,
+    demote_stockout: bool = True,
+    chronic_stockout: AbstractSet[str] = CHRONIC_STOCKOUT_VMS,
+    spot_health: Optional[Dict[str, Dict[str, Any]]] = None,
+    spot_health_path: Optional[Path] = None,
+    fail_rate_threshold: float = SPOT_HEALTH_DEMOTE_FAIL_RATE,
+) -> List[Tuple[str, str]]:
+    """Order candidate VMs, demoting chronic-stockout VMs (`civ5-rl-big-w2`) and
+    any VM with rolling failure rate >= `fail_rate_threshold` (default 30%) to the end."""
+    if not demote_stockout:
+        return list(fleet)
+    health = spot_health if spot_health is not None else load_spot_health(spot_health_path)
+    thresh = float(fail_rate_threshold)
+
+    healthy: List[Tuple[str, str]] = []
+    unhealthy_scored: List[Tuple[float, int, Tuple[str, str]]] = []
+    chronic: List[Tuple[str, str]] = []
+
+    for idx, (n, z) in enumerate(fleet):
+        if n in chronic_stockout:
+            chronic.append((n, z))
+            continue
+        fr = _vm_spot_fail_rate(health.get(n))
+        if fr is not None and fr >= thresh:
+            unhealthy_scored.append((fr, idx, (n, z)))
+        else:
+            healthy.append((n, z))
+
+    unhealthy_scored.sort(key=lambda item: (item[0], item[1]))
+    return healthy + [pair for _fr, _idx, pair in unhealthy_scored] + chronic
+
+
+DEFAULT_CANDIDATE_FLEET: Tuple[Tuple[str, str], ...] = tuple(
+    order_candidate_vms(DEFAULT_FLEET, demote_stockout=True, spot_health={})
+)
+
+
+def physical_cores_for_machine(
+    machine_type: Optional[str] = None,
+    *,
+    vm_name: Optional[str] = None,
+    vcpus: Optional[int] = None,
+) -> Optional[int]:
+    """Return physical core count (vCPUs // 2 on 2-way SMT GCP instances)."""
+    mt = (machine_type or "").strip().lower()
+    if "/" in mt:
+        mt = mt.rsplit("/", 1)[-1]
+    if not mt and vm_name:
+        mt = VM_MACHINE_TYPES.get(vm_name, "").lower()
+    if mt in MACHINE_TYPE_PHYSICAL_CORES:
+        return MACHINE_TYPE_PHYSICAL_CORES[mt]
+    if mt:
+        m = re.search(r"-(\d+)$", mt)
+        if m:
+            return max(1, int(m.group(1)) // 2)
+    if vcpus is not None and int(vcpus) > 0:
+        return max(1, int(vcpus) // 2)
+    return None
+
+
+def compute_vm_workers(
+    requested_workers: int,
+    *,
+    physical_cores: bool = False,
+    machine_type: Optional[str] = None,
+    vm_name: Optional[str] = None,
+    vcpus: Optional[int] = None,
+) -> int:
+    """Compute effective worker concurrency for one VM.
+
+    When `physical_cores=False` (default), preserves `requested_workers` unchanged.
+    When `physical_cores=True`, caps workers to physical cores (`64` on `n2d-highcpu-128`,
+    `48` on `n2-highcpu-96`) to eliminate SMT contention (~1.74x faster single-game wall-clock).
+    """
+    req = max(1, int(requested_workers))
+    if not physical_cores:
+        return req
+    phys = physical_cores_for_machine(machine_type, vm_name=vm_name, vcpus=vcpus)
+    if phys is None:
+        return req
+    return max(1, min(req, phys))
+
+
+def validate_binary_path(binary: str) -> str:
+    """Validate remote binary path and reject any volatile `/dev/shm/` path with `ValueError`."""
+    raw = str(binary or DEFAULT_BIN).strip()
+    if not raw:
+        return DEFAULT_BIN
+    norm = os.path.normpath(raw)
+    if raw == "/dev/shm" or raw.startswith("/dev/shm/") or norm == "/dev/shm" or norm.startswith("/dev/shm/"):
+        raise ValueError(
+            f"Refusing volatile /dev/shm binary path '{raw}'. "
+            f"Stage binaries in persistent '{PERSISTENT_BIN_DIR}/' instead "
+            "(systemd RemoveIPC can wipe /dev/shm on SSH logout)."
+        )
+    return raw
+
+
+def resolve_remote_binary_path(
+    binary: str,
+    *,
+    persistent_bin_dir: str = PERSISTENT_BIN_DIR,
+    persistent_dir_exists: bool = True,
+) -> str:
+    """Resolve and validate the remote staging path for the C++ binary.
+
+    Strictly rejects any volatile `/dev/shm/` path with a clear `ValueError`.
+    """
+    _ = (persistent_bin_dir, persistent_dir_exists)
+    return validate_binary_path(binary)
+
+
+def ensure_remove_ipc_disabled_cmd() -> str:
+    """Return an idempotent shell snippet ensuring `/etc/systemd/logind.conf.d/99-civrl.conf`
+    sets `RemoveIPC=no` (best-effort non-fatal if passwordless sudo is unavailable)."""
+    return (
+        "if ! grep -Eq '^[[:space:]]*RemoveIPC=no([[:space:]]|$)' "
+        "/etc/systemd/logind.conf.d/99-civrl.conf 2>/dev/null; then "
+        "(sudo -n mkdir -p /etc/systemd/logind.conf.d && "
+        "printf '[Login]\\nRemoveIPC=no\\n' | sudo -n tee /etc/systemd/logind.conf.d/99-civrl.conf >/dev/null && "
+        "(sudo -n systemctl reload-or-restart systemd-logind 2>/dev/null || "
+        "sudo -n systemctl kill -s HUP systemd-logind 2>/dev/null || true)) || true; "
+        "fi"
+    )
+
+
+def parse_fallback_vms(
+    spec: str,
+    *,
+    fleet: Sequence[Tuple[str, str]] = DEFAULT_FLEET,
+    exclude: AbstractSet[str] = frozenset(),
+    spot_health: Optional[Dict[str, Dict[str, Any]]] = None,
+    spot_health_path: Optional[Path] = None,
+) -> List[Tuple[str, str]]:
+    """Parse `--fallback-vms` (`auto` or comma-separated `name` / `name:zone`) with unhealthy/stockout VMs last."""
+    raw = (spec or "").strip()
+    if not raw:
+        return []
+    if raw.lower() == "auto":
+        return [
+            (n, z)
+            for n, z in order_candidate_vms(
+                fleet,
+                demote_stockout=True,
+                spot_health=spot_health,
+                spot_health_path=spot_health_path,
+            )
+            if n not in exclude
+        ]
+    zone_by_name = dict(fleet)
+    seen: Set[str] = set(exclude)
+    parsed: List[Tuple[str, str]] = []
+    for tok in raw.split(","):
+        item = tok.strip()
+        if not item:
+            continue
+        if ":" in item:
+            name, zone = item.split(":", 1)
+            name, zone = name.strip(), zone.strip()
+        else:
+            name = item
+            zone = zone_by_name.get(name, "")
+            if not zone:
+                raise ValueError(f"Unknown fallback VM '{name}' (specify as 'name:zone' or use a DEFAULT_FLEET VM)")
+        if name in seen:
+            continue
+        seen.add(name)
+        parsed.append((name, zone))
+    return order_candidate_vms(
+        parsed,
+        demote_stockout=True,
+        spot_health=spot_health,
+        spot_health_path=spot_health_path,
+    )
+
+
+def plan_futility_stages(
+    difficulties: Sequence[str],
+    *,
+    enabled: bool = False,
+) -> Tuple[List[str], List[str]]:
+    """Split a multi-difficulty gate into Stage 1 (`prince,king`) and Stage 2 (`emperor,deity,...`).
+
+    Both stages are returned in LPT order (`king,prince` and `deity,immortal,emperor`).
+    If `enabled=False` or the gate does not span both Stage-1 and Stage-2 difficulties,
+    returns `(all_diffs_lpt, [])` for standard single-stage execution.
+    """
+    norm = [fc_eval.normalize_difficulty(d) for d in difficulties if str(d).strip()]
+    # Deduplicate while preserving canonical names
+    unique_diffs = list(dict.fromkeys(norm))
+    stage1_set = {"prince", "king"}
+    stage2_set = {"emperor", "immortal", "deity"}
+    if enabled and stage1_set.issubset(set(unique_diffs)) and any(d in stage2_set for d in unique_diffs):
+        s1 = fc_eval.sort_difficulties_lpt([d for d in unique_diffs if d in stage1_set])
+        s2 = fc_eval.sort_difficulties_lpt([d for d in unique_diffs if d not in stage1_set])
+        return s1, s2
+    return fc_eval.sort_difficulties_lpt(unique_diffs), []
 
 
 @contextlib.contextmanager
@@ -112,7 +469,8 @@ def _gcloud_auth_args() -> List[str]:
     return args
 
 
-def _ssh_base(ip: str) -> List[str]:
+def _ssh_base(ip: str, *, connect_timeout: int = 15) -> List[str]:
+    ct = max(1, int(connect_timeout))
     return [
         "ssh",
         "-n",
@@ -125,7 +483,7 @@ def _ssh_base(ip: str) -> List[str]:
         "-o",
         "StrictHostKeyChecking=no",
         "-o",
-        "ConnectTimeout=15",
+        f"ConnectTimeout={ct}",
         "-o",
         "ServerAliveInterval=30",
         "-o",
@@ -202,7 +560,9 @@ def _start_and_prepare_vm(
     checkpoint: Path,
     champion: Optional[Path],
     run_id: str,
+    ssh_boot_timeout_sec: float = SSH_BOOT_TIMEOUT_SEC,
 ) -> Optional[Dict[str, Any]]:
+    binary = validate_binary_path(binary)
     t0 = time.monotonic()
     acct_args = _gcloud_auth_args()
     try:
@@ -222,8 +582,22 @@ def _start_and_prepare_vm(
         print(f"[fleet] {name} ({zone}) failed to start (Spot stockout?): {r.stderr.strip()[:160]}", flush=True)
         return None
 
+    boot_timeout = max(1.0, float(ssh_boot_timeout_sec))
+    boot_deadline = time.monotonic() + boot_timeout
     ip = ""
-    for _ in range(35):
+    machine_type = VM_MACHINE_TYPES.get(name, "")
+    effective_binary = binary
+    local_bin = REPO_ROOT / "runs" / "bin" / Path(binary).name
+    expected_sha = ""
+    if local_bin.is_file():
+        import hashlib
+        expected_sha = hashlib.sha256(local_bin.read_bytes()).hexdigest()
+
+    ssh_ready = False
+    while True:
+        remaining = boot_deadline - time.monotonic()
+        if remaining <= 0.0:
+            break
         try:
             d = subprocess.run(
                 [
@@ -234,59 +608,81 @@ def _start_and_prepare_vm(
                     name,
                     f"--zone={zone}",
                     *acct_args,
-                    "--format=value(networkInterfaces[0].accessConfigs[0].natIP)",
+                    "--format=value(networkInterfaces[0].accessConfigs[0].natIP,machineType.basename())",
                 ],
                 capture_output=True,
                 text=True,
-                timeout=GCLOUD_DESCRIBE_TIMEOUT_SEC,
+                timeout=min(GCLOUD_DESCRIBE_TIMEOUT_SEC, max(1.0, remaining)),
             )
         except subprocess.TimeoutExpired:
-            time.sleep(3)
+            sleep_s = min(3.0, max(0.0, boot_deadline - time.monotonic()))
+            if sleep_s <= 0.0:
+                break
+            time.sleep(sleep_s)
             continue
-        ip = d.stdout.strip()
+
+        fields = d.stdout.strip().split()
+        ip = fields[0] if fields else ""
+        if len(fields) >= 2 and fields[1]:
+            machine_type = fields[1]
+
         if ip:
-            local_bin = REPO_ROOT / "runs" / "bin" / Path(binary).name
-            expected_sha = ""
-            if local_bin.is_file():
-                import hashlib
-                expected_sha = hashlib.sha256(local_bin.read_bytes()).hexdigest()
+            remaining = boot_deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
             chk_cmd = (
                 f"if [ -x {binary} ]; then sha256sum {binary} | awk '{{print $1}}'; else echo NEED_BIN; fi"
             )
             try:
                 chk = subprocess.run(
-                    [*_ssh_base(ip), chk_cmd],
+                    [*_ssh_base(ip, connect_timeout=min(15, max(1, int(remaining)))), chk_cmd],
                     capture_output=True,
                     text=True,
-                    timeout=SSH_PREP_TIMEOUT_SEC,
+                    timeout=min(SSH_PREP_TIMEOUT_SEC, max(1.0, remaining)),
                 )
             except subprocess.TimeoutExpired:
-                time.sleep(3)
+                sleep_s = min(3.0, max(0.0, boot_deadline - time.monotonic()))
+                if sleep_s <= 0.0:
+                    break
+                time.sleep(sleep_s)
                 continue
-            rem_out = chk.stdout.strip()
-            if chk.returncode == 0 and rem_out != "NEED_BIN" and (not expected_sha or rem_out == expected_sha):
+
+            rem_sha = chk.stdout.strip()
+            effective_binary = binary
+
+            if chk.returncode == 0 and rem_sha != "NEED_BIN" and (not expected_sha or rem_sha == expected_sha):
+                ssh_ready = True
                 break
             elif chk.returncode == 0 and local_bin.is_file():
-                reason = "missing" if rem_out == "NEED_BIN" else f"stale sha ({rem_out[:12]} != {expected_sha[:12]})"
-                print(f"[fleet] {name} uploading verified binary {local_bin.name} ({reason})...", flush=True)
+                reason = "missing" if rem_sha == "NEED_BIN" else f"stale sha ({rem_sha[:12]} != {expected_sha[:12]})"
+                print(
+                    f"[fleet] {name} uploading verified binary {local_bin.name} -> {effective_binary} ({reason})...",
+                    flush=True,
+                )
                 subprocess.run(
-                    [*_ssh_base(ip), f"mkdir -p {Path(binary).parent}"],
+                    [*_ssh_base(ip), f"mkdir -p {Path(effective_binary).parent}"],
                     check=True,
                     timeout=SSH_PREP_TIMEOUT_SEC,
                 )
-                _scp_to([local_bin], ip, binary, timeout=SCP_TIMEOUT_SEC)
+                _scp_to([local_bin], ip, effective_binary, timeout=SCP_TIMEOUT_SEC)
                 subprocess.run(
-                    [*_ssh_base(ip), f"chmod +x {binary}"],
+                    [*_ssh_base(ip), f"chmod +x {effective_binary}"],
                     check=True,
                     timeout=SSH_PREP_TIMEOUT_SEC,
                 )
+                ssh_ready = True
                 break
             elif chk.returncode == 0:
-                print(f"[fleet] {name} missing binary {binary}; skipping.", flush=True)
+                print(f"[fleet] {name} missing binary {effective_binary}; skipping.", flush=True)
                 return {"name": name, "zone": zone, "ip": ip, "usable": False}
-        time.sleep(3)
-    else:
-        print(f"[fleet] {name} SSH timeout after boot.", flush=True)
+
+        sleep_s = min(3.0, max(0.0, boot_deadline - time.monotonic()))
+        if sleep_s <= 0.0:
+            break
+        time.sleep(sleep_s)
+
+    if not ssh_ready:
+        print(f"[fleet] {name} SSH timeout after {boot_timeout:.0f}s boot wait.", flush=True)
         return {"name": name, "zone": zone, "ip": ip, "usable": False}
 
     remote_root = f"/tmp/fc_fleet_{run_id}"
@@ -294,7 +690,8 @@ def _start_and_prepare_vm(
         [
             *_ssh_base(ip),
             f"mkdir -p {remote_root}/scripts {remote_root}/src/civ_ai/civ5/eval {remote_root}/weights {remote_root}/out && "
-            f"touch {remote_root}/src/civ_ai/__init__.py {remote_root}/src/civ_ai/civ5/__init__.py {remote_root}/src/civ_ai/civ5/eval/__init__.py",
+            f"touch {remote_root}/src/civ_ai/__init__.py {remote_root}/src/civ_ai/civ5/__init__.py {remote_root}/src/civ_ai/civ5/eval/__init__.py && "
+            f"({ensure_remove_ipc_disabled_cmd()})",
         ],
         check=True,
         timeout=SSH_PREP_TIMEOUT_SEC,
@@ -311,8 +708,16 @@ def _start_and_prepare_vm(
     if champion is not None:
         weights.append(champion)
     _scp_to(weights, ip, f"{remote_root}/weights/", timeout=SCP_TIMEOUT_SEC)
-    print(f"[fleet] {name} ({zone}, {ip}) ready in {time.monotonic() - t0:.1f}s", flush=True)
-    return {"name": name, "zone": zone, "ip": ip, "remote_root": remote_root, "usable": True}
+    print(f"[fleet] {name} ({zone}, {ip}, {machine_type or 'unknown'}) ready in {time.monotonic() - t0:.1f}s", flush=True)
+    return {
+        "name": name,
+        "zone": zone,
+        "ip": ip,
+        "remote_root": remote_root,
+        "machine_type": machine_type,
+        "binary": effective_binary,
+        "usable": True,
+    }
 
 
 def _stop_vm(
@@ -381,24 +786,35 @@ def select_and_claim_vms(
     pid: Optional[int] = None,
     note: str = "",
     now_ts: Optional[float] = None,
+    demote_stockout: bool = True,
+    spot_health: Optional[Dict[str, Dict[str, Any]]] = None,
+    spot_health_path: Optional[Path] = None,
 ) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]], str]:
     """Select target VMs from `fleet`, optionally acquiring atomic `fc_lab_coord` leases.
 
+    By default (`demote_stockout=True`), chronic-stockout VMs (`civ5-rl-big-w2`) and any VM
+    with >=30% failure rate in `spot_health.json` are demoted to the end of candidate ordering.
     When `use_claims=True`, wraps from `fleet_offset` across `fleet`, skipping any VM
     already leased by another track, and returns ONLY VMs successfully claimed so the
     caller never starts or stops VMs owned by another track.
     Returns `(target_vms, claimed_vms, effective_owner)`.
     """
-    if not fleet:
+    candidates = order_candidate_vms(
+        fleet,
+        demote_stockout=demote_stockout,
+        spot_health=spot_health,
+        spot_health_path=spot_health_path,
+    )
+    if not candidates:
         return [], [], claim_owner
-    off = max(0, min(int(fleet_offset), len(fleet) - 1))
-    desired = max(1, min(int(vms), len(fleet)))
+    off = max(0, min(int(fleet_offset), len(candidates) - 1))
+    desired = max(1, min(int(vms), len(candidates)))
     if not use_claims:
-        target = list(fleet[off : off + max(1, min(int(vms), len(fleet) - off))])
+        target = list(candidates[off : off + max(1, min(int(vms), len(candidates) - off))])
         return target, [], claim_owner
 
     effective_owner = claim_owner or f"fc_eval_fleet:{os.getpid()}"
-    ordered = list(fleet[off:]) + list(fleet[:off])
+    ordered = list(candidates[off:]) + list(candidates[:off])
     claimed: List[Tuple[str, str]] = []
     for name, zone in ordered:
         ok = fc_lab_coord.claim_resource(
@@ -450,11 +866,12 @@ def renew_vm_claims(
     if missing/expired).
     """
     renewed: List[str] = []
-    if not claimed_vms:
+    snapshot = list(claimed_vms)
+    if not snapshot:
         return renewed
     eff_pid = os.getpid() if pid is None else pid
     has_renew = hasattr(fc_lab_coord, "renew_claim")
-    for name, _zone in claimed_vms:
+    for name, _zone in snapshot:
         ok = False
         if has_renew:
             try:
@@ -611,6 +1028,121 @@ def partition_seeds(seed_start: int, n_seeds: int, n_shards: int, align: int = 3
     return chunks
 
 
+def _boot_fleet_with_backfill(
+    primary_vms: Sequence[Tuple[str, str]],
+    *,
+    desired_vms: int,
+    fallback_vms: Sequence[Tuple[str, str]],
+    binary: str,
+    checkpoint: Path,
+    champion: Optional[Path],
+    run_id: str,
+    ssh_boot_timeout_sec: float = SSH_BOOT_TIMEOUT_SEC,
+    use_claims: bool = False,
+    claims_dir: Path = DEFAULT_CLAIMS_DIR,
+    claim_owner: str = "",
+    claim_ttl_sec: float = 3600.0,
+    note: str = "",
+    started_vms: List[Tuple[str, str]],
+    claimed_vms: List[Tuple[str, str]],
+    spot_health_path: Optional[Path] = None,
+    attempted_vms: Optional[Set[str]] = None,
+    failed_vms: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Boot primary VMs in parallel and auto-backfill stocked-out/unreachable VMs from `fallback_vms`.
+
+    Every VM attempted is appended to `started_vms` (and claimed replacements to `claimed_vms`)
+    so the caller's `finally:` block unconditionally stops and releases all started VMs.
+    Records boot success/failure into `spot_health_path` when provided.
+    """
+    ready_vms: List[Dict[str, Any]] = []
+    attempted: Set[str] = attempted_vms if attempted_vms is not None else set()
+    for n, _z in primary_vms:
+        attempted.add(n)
+    fallback_queue: List[Tuple[str, str]] = [
+        (n, z) for n, z in fallback_vms if n not in attempted
+    ]
+
+    def _boot_batch(batch: Sequence[Tuple[str, str]]) -> List[Dict[str, Any]]:
+        if not batch:
+            return []
+        ok_batch: List[Dict[str, Any]] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(batch)) as ex:
+            futs = {
+                ex.submit(
+                    _start_and_prepare_vm,
+                    name,
+                    zone,
+                    binary=binary,
+                    checkpoint=checkpoint,
+                    champion=champion,
+                    run_id=run_id,
+                    ssh_boot_timeout_sec=ssh_boot_timeout_sec,
+                ): (name, zone)
+                for name, zone in batch
+            }
+            for fut in concurrent.futures.as_completed(futs):
+                name, zone = futs[fut]
+                try:
+                    res = fut.result()
+                except Exception as exc:
+                    print(
+                        f"[fleet] WARN: {name} ({zone}) prep failed ({exc}); continuing with remaining VMs.",
+                        flush=True,
+                    )
+                    res = None
+                if res is not None and res.get("usable"):
+                    if spot_health_path is not None:
+                        record_spot_event(spot_health_path, name, True)
+                    ok_batch.append(res)
+                else:
+                    if spot_health_path is not None:
+                        record_spot_event(spot_health_path, name, False)
+                    if failed_vms is not None and name not in failed_vms:
+                        failed_vms.append(name)
+        return ok_batch
+
+    ready_vms.extend(_boot_batch(primary_vms))
+
+    while len(ready_vms) < int(desired_vms) and fallback_queue:
+        needed = int(desired_vms) - len(ready_vms)
+        backfill_batch: List[Tuple[str, str]] = []
+        while fallback_queue and len(backfill_batch) < needed:
+            cand_name, cand_zone = fallback_queue.pop(0)
+            if cand_name in attempted:
+                continue
+            attempted.add(cand_name)
+            if use_claims:
+                ok = fc_lab_coord.claim_resource(
+                    claims_dir,
+                    cand_name,
+                    owner=claim_owner,
+                    ttl_sec=claim_ttl_sec,
+                    pid=os.getpid(),
+                    note=note,
+                )
+                if not ok:
+                    print(
+                        f"[fleet] Backfill skipping {cand_name} ({cand_zone}) — already claimed by another track.",
+                        flush=True,
+                    )
+                    continue
+                claimed_vms.append((cand_name, cand_zone))
+            started_vms.append((cand_name, cand_zone))
+            backfill_batch.append((cand_name, cand_zone))
+
+        if not backfill_batch:
+            break
+        print(
+            f"[fleet] Auto-backfilling {len(backfill_batch)} stocked-out/unreachable VM slot(s): "
+            f"{[n for n, _ in backfill_batch]}",
+            flush=True,
+        )
+        ready_vms.extend(_boot_batch(backfill_batch))
+
+    return ready_vms
+
+
 def _run_shard(
     vm: Dict[str, Any],
     *,
@@ -621,27 +1153,47 @@ def _run_shard(
     checkpoint_name: str,
     champion_name: Optional[str],
     out_dir: Path,
+    difficulties_override: Optional[str] = None,
+    stage_label: str = "",
+    skip_h2h: bool = False,
 ) -> Path:
     ip = vm["ip"]
     rr = vm["remote_root"]
+    eff_binary = vm.get("binary") or args.binary
+    eff_workers = compute_vm_workers(
+        args.workers_per_vm,
+        physical_cores=bool(getattr(args, "physical_cores", False)),
+        machine_type=vm.get("machine_type"),
+        vm_name=vm.get("name"),
+        vcpus=vm.get("vcpus"),
+    )
+    raw_diffs = difficulties_override if difficulties_override is not None else args.difficulties
+    lpt_diffs = ",".join(
+        fc_eval.sort_difficulties_lpt(
+            [fc_eval.normalize_difficulty(d) for d in str(raw_diffs).split(",") if d.strip()]
+        )
+    )
+    suffix = f"_{stage_label}" if stage_label else ""
+    remote_out = f"{rr}/out{suffix}"
+    remote_work = f"/tmp/fc_fleet_work_{shard_idx}{suffix}"
     cmd_parts = [
         f"PYTHONPATH={rr}/src python3 {rr}/scripts/fc_eval.py",
         f"--mode {args.mode}",
-        f"--binary {args.binary}",
+        f"--binary {eff_binary}",
         f"--db-path {args.db_path}",
         f"--lua-root {args.lua_root}",
         f"--checkpoint {rr}/weights/{checkpoint_name}",
-        f"--tag {args.tag}_s{shard_idx}",
-        f"--difficulties {args.difficulties}",
+        f"--tag {args.tag}{suffix}_s{shard_idx}",
+        f"--difficulties {lpt_diffs}",
         f"--maps {args.maps}",
         f"--seed-start {seed_start}",
         f"--n-seeds {n_seeds}",
         f"--turns {args.turns}",
         f"--temp {args.temp}",
         f"--feat-schema {args.feat_schema}",
-        f"--workers {args.workers_per_vm}",
-        f"--work-dir /tmp/fc_fleet_work_{shard_idx}",
-        f"--out-dir {rr}/out",
+        f"--workers {eff_workers}",
+        f"--work-dir {remote_work}",
+        f"--out-dir {remote_out}",
         "--shard-only",
     ]
     if champion_name:
@@ -652,7 +1204,11 @@ def _run_shard(
         cmd_parts.append("--no-record-fct1")
     if args.sealed:
         cmd_parts.append("--sealed")
-    remote_cmd = "set -euo pipefail && " + " ".join(cmd_parts)
+    if getattr(args, "dev_ladder", False):
+        cmd_parts.append("--dev-ladder")
+    if skip_h2h:
+        cmd_parts.append("--skip-h2h")
+    remote_cmd = f"set -euo pipefail && mkdir -p {remote_out} && " + " ".join(cmd_parts)
     t0 = time.monotonic()
     r = subprocess.run(
         [*_ssh_base(ip), remote_cmd],
@@ -662,14 +1218,91 @@ def _run_shard(
     )
     if r.returncode != 0:
         print(f"[fleet] shard {shard_idx} ({vm['name']}) FAILED rc={r.returncode}:\n{r.stderr[-800:]}\n{r.stdout[-800:]}", flush=True)
-        raise RuntimeError(f"Shard {shard_idx} failed on {vm['name']}")
-    local_jsonl = out_dir / f"shard_{shard_idx}_games.jsonl"
-    _scp_from(ip, f"{rr}/out/eval_games.jsonl", local_jsonl, timeout=SCP_TIMEOUT_SEC)
+        raise ShardExecutionError(
+            f"Shard {shard_idx} failed on {vm['name']} (rc={r.returncode})",
+            returncode=r.returncode,
+            shard_idx=shard_idx,
+            vm_name=str(vm["name"]),
+        )
+    local_name = f"{stage_label}_shard_{shard_idx}_games.jsonl" if stage_label else f"shard_{shard_idx}_games.jsonl"
+    local_jsonl = out_dir / local_name
+    try:
+        _scp_from(ip, f"{remote_out}/eval_games.jsonl", local_jsonl, timeout=SCP_TIMEOUT_SEC)
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode == 255:
+            raise ShardExecutionError(
+                f"Shard {shard_idx} SCP failed on {vm['name']} (rc=255)",
+                returncode=255,
+                shard_idx=shard_idx,
+                vm_name=str(vm["name"]),
+            ) from exc
+        raise
     print(
-        f"[fleet] shard {shard_idx} ({vm['name']}, seeds {seed_start}..{seed_start + n_seeds - 1}) done in {time.monotonic() - t0:.1f}s",
+        f"[fleet] shard {shard_idx}{suffix} ({vm['name']}, workers={eff_workers}, seeds {seed_start}..{seed_start + n_seeds - 1}) "
+        f"done in {time.monotonic() - t0:.1f}s",
         flush=True,
     )
     return local_jsonl
+
+
+def _load_jsonl_files(paths: Sequence[Path]) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    for p in paths:
+        with open(p, "r", encoding="utf-8") as fp:
+            for line in fp:
+                s = line.strip()
+                if s:
+                    rows.append(json.loads(s))
+    return rows
+
+
+def compute_fleet_overhead(
+    *,
+    requested_vms: int,
+    ready_vms: int,
+    boot_s: float,
+    shard_durations: Sequence[float],
+    wall_s: float,
+    failed_vms: Sequence[str] = (),
+    preempt_retries: int = 0,
+    active_shards: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Compute canonical `fleet_overhead` telemetry dict for `eval_summary.json`."""
+    durs = [max(0.0, float(d)) for d in shard_durations]
+    if durs:
+        s_min = round(min(durs), 2)
+        s_mean = round(sum(durs) / float(len(durs)), 2)
+        s_max = round(max(durs), 2)
+    else:
+        s_min = 0.0
+        s_mean = 0.0
+        s_max = 0.0
+
+    eff_wall = max(0.0, float(wall_s))
+    eff_boot = max(0.0, float(boot_s))
+    n_slots = max(1, int(active_shards if active_shards is not None else max(1, ready_vms)))
+    if eff_wall <= 0.0:
+        waste_frac = 0.0
+    elif not durs:
+        waste_frac = 1.0
+    else:
+        useful_vm_s = sum(durs)
+        total_vm_s = float(n_slots) * eff_wall
+        waste_frac = round(max(0.0, min(1.0, 1.0 - (useful_vm_s / max(1e-9, total_vm_s)))), 4)
+
+    dedup_failed = list(dict.fromkeys(str(v) for v in failed_vms if str(v)))
+    return {
+        "requested_vms": int(requested_vms),
+        "ready_vms": int(ready_vms),
+        "boot_s": round(eff_boot, 2),
+        "shard_s_min": s_min,
+        "shard_s_mean": s_mean,
+        "shard_s_max": s_max,
+        "wall_s": round(eff_wall, 2),
+        "waste_frac": waste_frac,
+        "failed_vms": dedup_failed,
+        "preempt_retries": int(preempt_retries),
+    }
 
 
 def merge_and_summarize(
@@ -679,33 +1312,39 @@ def merge_and_summarize(
     args: argparse.Namespace,
     wall_s: float,
     fleet_used: Sequence[str],
+    futility_report: Optional[Dict[str, Any]] = None,
+    fleet_overhead: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    rows: List[Dict[str, Any]] = []
-    for p in shard_jsonls:
-        with open(p, "r", encoding="utf-8") as fp:
-            for line in fp:
-                s = line.strip()
-                if s:
-                    rows.append(json.loads(s))
+    rows = _load_jsonl_files(shard_jsonls)
 
     games_jsonl = out_dir / "eval_games.jsonl"
     with open(games_jsonl, "w", encoding="utf-8") as fp:
         for r in rows:
             fp.write(json.dumps(r, separators=(",", ":")) + "\n")
 
-    import fc_eval
-
     cand_cp_rows = [r for r in rows if r.get("arm") == "challenger"]
     champ_cp_rows = [r for r in rows if r.get("arm") == "champion"]
     cand_summary = fc_eval.summarize_arm_rows(cand_cp_rows)
     champ_summary = fc_eval.summarize_arm_rows(champ_cp_rows) if champ_cp_rows else {}
     failure_modes = fc_eval.cluster_failure_modes(cand_cp_rows)
+    dev_ladder = bool(getattr(args, "dev_ladder", False))
     gate = fc_eval.evaluate_promotion_gate(
         cand_cp_rows,
         champ_cp_rows if champ_cp_rows else None,
         gate_metric=args.gate_metric,
         target_difficulty=(args.target_difficulty or None),
+        max_fair_drop_pp=getattr(args, "max_fair_drop_pp", None),
+        max_bankrupt_delta_turns=getattr(args, "max_bankrupt_delta_turns", 15.0),
+        dev_ladder=dev_ladder,
     )
+    if futility_report is not None and futility_report.get("early_stop"):
+        gate["verdict"] = "NO-PROMOTE"
+        gate["stage1_futility_early_stop"] = True
+        gate_reasons = [r for r in gate.get("reasons", []) if r != "ALL_COUNCIL_GUARDS_PASSED"]
+        for fr in futility_report.get("reasons", []):
+            if fr not in gate_reasons:
+                gate_reasons.append(fr)
+        gate["reasons"] = gate_reasons
 
     h2h_summary = None
     if args.mode == "fishtest":
@@ -716,6 +1355,7 @@ def merge_and_summarize(
     payload: Dict[str, Any] = {
         "mode": args.mode,
         "tag": args.tag,
+        "dev_ladder": dev_ladder,
         "wall_s": round(wall_s, 1),
         "fleet_vms": list(fleet_used),
         "total_games": len(rows),
@@ -726,6 +1366,10 @@ def merge_and_summarize(
         "fishtest_h2h": h2h_summary,
         "games_jsonl": str(games_jsonl),
     }
+    if futility_report is not None:
+        payload["futility_early_stop"] = futility_report
+    if fleet_overhead is not None:
+        payload["fleet_overhead"] = fleet_overhead
     (out_dir / "eval_summary.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
     print(f"\n=== FC_EVAL_FLEET [{args.mode}] {args.tag} ({len(rows)} games across {len(fleet_used)} VMs in {wall_s:.1f}s) ===")
@@ -768,9 +1412,41 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--turns", type=int, default=360)
     ap.add_argument("--temp", type=float, default=0.0)
     ap.add_argument("--feat-schema", type=int, default=2)
-    ap.add_argument("--vms", type=int, default=3, help="Number of 128-vCPU Spot VMs to run in parallel (default 3 = 384 vCPUs)")
+    ap.add_argument("--vms", type=int, default=3, help="Number of Spot VMs to run in parallel (default 3)")
     ap.add_argument("--fleet-offset", type=int, default=0, help="Starting index into DEFAULT_FLEET (for disjoint parallel evals)")
     ap.add_argument("--workers-per-vm", type=int, default=96)
+    ap.add_argument(
+        "--physical-cores",
+        action="store_true",
+        help="Cap per-VM workers to physical cores (64 on n2d-highcpu-128, 48 on n2-highcpu-96; enabled by --express)",
+    )
+    ap.add_argument(
+        "--express",
+        action="store_true",
+        help="Zero-bias express mode: enables --physical-cores, --futility-early-stop, stockout VM demotion, and auto fallback backfill",
+    )
+    ap.add_argument(
+        "--futility-early-stop",
+        action="store_true",
+        help="2-stage virgin gate: run prince,king first and halt NO-PROMOTE on strict futility before emperor,deity on warm VMs",
+    )
+    ap.add_argument(
+        "--ssh-boot-timeout-sec",
+        type=float,
+        default=SSH_BOOT_TIMEOUT_SEC,
+        help="Max wall-clock seconds to wait for VM SSH readiness after start (default 60)",
+    )
+    ap.add_argument(
+        "--fallback-vms",
+        default="",
+        help="Optional fallback VM pool ('auto' or comma-separated VM names / name:zone) to auto-backfill stocked-out/unreachable VMs",
+    )
+    ap.add_argument(
+        "--demote-stockout-vms",
+        action="store_true",
+        default=True,
+        help="Demote chronic-stockout VMs (civ5-rl-big-w2) and >=30%% fail-rate VMs to the end (enabled by default)",
+    )
     ap.add_argument("--binary", default=DEFAULT_BIN)
     ap.add_argument("--db-path", default=DEFAULT_DB)
     ap.add_argument("--lua-root", default=DEFAULT_LUA)
@@ -779,14 +1455,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--sealed", action="store_true")
     ap.add_argument("--gate-metric", choices=("non_time_win", "official_win"), default="non_time_win")
     ap.add_argument("--target-difficulty", default="")
+    ap.add_argument(
+        "--max-fair-drop-pp",
+        type=float,
+        default=None,
+        help="Max allowed Fair Prince win-rate drop in pp (default: 5.0pp, or 10.0pp at N<=18 under --dev-ladder)",
+    )
+    ap.add_argument("--max-bankrupt-delta-turns", type=float, default=15.0)
+    ap.add_argument(
+        "--dev-ladder",
+        action="store_true",
+        default=False,
+        help="Enable dev-ladder promotion mode (forwarded to fc_eval.py and promotion gate evaluation)",
+    )
     ap.add_argument("--strict-zero-leak", action="store_true")
     ap.add_argument("--use-claims", action="store_true", help="Acquire atomic VM leases via fc_lab_coord before booting VMs (auto-enabled when --claims-dir exists)")
     ap.add_argument("--no-claims", action="store_true", help="Disable atomic VM lease claiming even if --claims-dir exists")
     ap.add_argument("--claims-dir", type=Path, default=DEFAULT_CLAIMS_DIR, help="Directory for atomic VM claim files")
     ap.add_argument("--claim-owner", default="", help="Owner identifier for VM lease files (implies --use-claims)")
     ap.add_argument("--claim-ttl", type=float, default=3600.0, help="Lease TTL in seconds for claimed VMs (default 3600)")
+    ap.add_argument("--spot-health-path", type=Path, default=None, help="Path to rolling spot_health.json (defaults to runs/spot_health.json)")
     ap.add_argument("--out-dir", required=True)
     args = ap.parse_args(argv)
+
+    args.binary = validate_binary_path(args.binary)
+
+    if args.express:
+        args.physical_cores = True
+        args.futility_early_stop = True
+        args.demote_stockout_vms = True
+        if not args.fallback_vms:
+            args.fallback_vms = "auto"
+
+    demote_stockout = bool(args.demote_stockout_vms or args.fallback_vms)
+    spot_health_path = args.spot_health_path if args.spot_health_path is not None else DEFAULT_SPOT_HEALTH_PATH
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -805,10 +1507,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         claim_ttl_sec=args.claim_ttl,
         pid=os.getpid(),
         note=f"fc_eval_fleet:{args.tag}",
+        demote_stockout=demote_stockout,
+        spot_health_path=spot_health_path,
     )
     if use_claims and not target_vms:
         raise RuntimeError(f"No unclaimed Spot CPU VMs available in {args.claims_dir}!")
     started_vms: List[Tuple[str, str]] = list(target_vms)
+    attempted_vms: Set[str] = {n for n, _z in target_vms}
+    failed_vms: List[str] = []
+    fallback_pool = parse_fallback_vms(
+        args.fallback_vms,
+        fleet=DEFAULT_FLEET,
+        exclude=attempted_vms,
+        spot_health_path=spot_health_path,
+    )
+
+    req_diffs = [fc_eval.normalize_difficulty(d) for d in args.difficulties.split(",") if d.strip()]
+    stage1_diffs, stage2_diffs = plan_futility_stages(req_diffs, enabled=bool(args.futility_early_stop))
 
     t0 = time.monotonic()
     with _termination_signal_guard("fleet"):
@@ -820,30 +1535,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 ttl_sec=args.claim_ttl,
                 note=f"fc_eval_fleet:{args.tag}",
             ):
-                print(f"[fleet] Booting {len(target_vms)} x 128-vCPU Spot VMs in parallel...", flush=True)
-                ready_vms: List[Dict[str, Any]] = []
-                with concurrent.futures.ThreadPoolExecutor(max_workers=len(target_vms)) as ex:
-                    futs = {
-                        ex.submit(
-                            _start_and_prepare_vm,
-                            name,
-                            zone,
-                            binary=args.binary,
-                            checkpoint=ckpt,
-                            champion=champ,
-                            run_id=run_id,
-                        ): (name, zone)
-                        for name, zone in target_vms
-                    }
-                    for fut in concurrent.futures.as_completed(futs):
-                        name, zone = futs[fut]
-                        try:
-                            res = fut.result()
-                        except Exception as exc:
-                            print(f"[fleet] WARN: {name} ({zone}) prep failed ({exc}); continuing with remaining VMs.", flush=True)
-                            res = None
-                        if res is not None and res.get("usable"):
-                            ready_vms.append(res)
+                print(
+                    f"[fleet] Booting {len(target_vms)} Spot VMs in parallel "
+                    f"(ssh_boot_timeout={args.ssh_boot_timeout_sec:.0f}s, physical_cores={args.physical_cores})...",
+                    flush=True,
+                )
+                ready_vms = _boot_fleet_with_backfill(
+                    target_vms,
+                    desired_vms=len(target_vms),
+                    fallback_vms=fallback_pool,
+                    binary=args.binary,
+                    checkpoint=ckpt,
+                    champion=champ,
+                    run_id=run_id,
+                    ssh_boot_timeout_sec=args.ssh_boot_timeout_sec,
+                    use_claims=use_claims,
+                    claims_dir=args.claims_dir,
+                    claim_owner=claim_owner,
+                    claim_ttl_sec=args.claim_ttl,
+                    note=f"fc_eval_fleet:{args.tag}",
+                    started_vms=started_vms,
+                    claimed_vms=claimed_vms,
+                    spot_health_path=spot_health_path,
+                    attempted_vms=attempted_vms,
+                    failed_vms=failed_vms,
+                )
+                boot_s = max(0.0, time.monotonic() - t0)
 
                 if not ready_vms:
                     raise RuntimeError("No Spot CPU VMs came online with the target binary!")
@@ -859,40 +1576,278 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
                 chunks = partition_seeds(args.seed_start, args.n_seeds, len(ready_vms), align=3)
                 print(f"[fleet] Sharding {args.n_seeds} seeds across {len(chunks)} VMs: {chunks}", flush=True)
-                shard_jsonls: List[Path] = []
-                with concurrent.futures.ThreadPoolExecutor(max_workers=len(chunks)) as ex:
-                    futs = [
-                        ex.submit(
-                            _run_shard,
-                            ready_vms[i],
-                            shard_idx=i,
+
+                # Build mid-run preemption backfill queue (uses explicit --fallback-vms if provided, else remaining ordered fleet)
+                if args.fallback_vms:
+                    preempt_backfill_queue: List[Tuple[str, str]] = [
+                        (n, z) for n, z in fallback_pool if n not in attempted_vms
+                    ]
+                else:
+                    preempt_backfill_queue = [
+                        (n, z)
+                        for n, z in order_candidate_vms(
+                            DEFAULT_FLEET,
+                            demote_stockout=demote_stockout,
+                            spot_health_path=spot_health_path,
+                        )
+                        if n not in attempted_vms
+                    ]
+
+                preempt_lock = threading.Lock()
+                shard_durations: List[float] = []
+                preempt_retries = 0
+
+                def _record_failed_vm(vm_name: str) -> None:
+                    with preempt_lock:
+                        if vm_name and vm_name not in failed_vms:
+                            failed_vms.append(vm_name)
+
+                def _retire_preempted_vm(vm: Dict[str, Any]) -> None:
+                    vm_name = str(vm["name"])
+                    vm_zone = str(vm["zone"])
+                    record_spot_event(spot_health_path, vm_name, False)
+                    _record_failed_vm(vm_name)
+                    try:
+                        stopped_ok = _stop_vm(vm_name, vm_zone) is not False
+                    except Exception as exc:
+                        print(
+                            f"[fleet] WARN: stop preempted {vm_name} ({vm_zone}) raised {type(exc).__name__}: {exc}",
+                            flush=True,
+                        )
+                        stopped_ok = False
+                    if stopped_ok:
+                        with preempt_lock:
+                            started_vms[:] = [(n, z) for n, z in started_vms if n != vm_name]
+                            if use_claims:
+                                to_release = [(n, z) for n, z in claimed_vms if n == vm_name]
+                                if to_release:
+                                    release_vm_claims(to_release, claims_dir=args.claims_dir, owner=claim_owner)
+                                    claimed_vms[:] = [(n, z) for n, z in claimed_vms if n != vm_name]
+
+                def _acquire_preempt_backfill_vm() -> Optional[Dict[str, Any]]:
+                    while True:
+                        cand_pair: Optional[Tuple[str, str]] = None
+                        with preempt_lock:
+                            while preempt_backfill_queue:
+                                cand_name, cand_zone = preempt_backfill_queue.pop(0)
+                                if cand_name in attempted_vms:
+                                    continue
+                                attempted_vms.add(cand_name)
+                                if use_claims:
+                                    ok = fc_lab_coord.claim_resource(
+                                        args.claims_dir,
+                                        cand_name,
+                                        owner=claim_owner,
+                                        ttl_sec=args.claim_ttl,
+                                        pid=os.getpid(),
+                                        note=f"fc_eval_fleet:{args.tag}",
+                                    )
+                                    if not ok:
+                                        print(
+                                            f"[fleet] Preempt backfill skipping {cand_name} ({cand_zone}) — already claimed.",
+                                            flush=True,
+                                        )
+                                        continue
+                                    claimed_vms.append((cand_name, cand_zone))
+                                started_vms.append((cand_name, cand_zone))
+                                cand_pair = (cand_name, cand_zone)
+                                break
+                        if cand_pair is None:
+                            return None
+                        cand_name, cand_zone = cand_pair
+                        print(
+                            f"[fleet] Booting mid-run preemption backfill VM {cand_name} ({cand_zone})...",
+                            flush=True,
+                        )
+                        try:
+                            res = _start_and_prepare_vm(
+                                cand_name,
+                                cand_zone,
+                                binary=args.binary,
+                                checkpoint=ckpt,
+                                champion=champ,
+                                run_id=run_id,
+                                ssh_boot_timeout_sec=args.ssh_boot_timeout_sec,
+                            )
+                        except Exception as exc:
+                            print(
+                                f"[fleet] WARN: backfill VM {cand_name} ({cand_zone}) prep failed ({exc}).",
+                                flush=True,
+                            )
+                            res = None
+                        if res is not None and res.get("usable"):
+                            record_spot_event(spot_health_path, cand_name, True)
+                            return res
+                        record_spot_event(spot_health_path, cand_name, False)
+                        _record_failed_vm(cand_name)
+
+                def _run_shard_with_preempt_retry(
+                    shard_idx: int,
+                    s0: int,
+                    cnt: int,
+                    *,
+                    diffs_csv: str,
+                    stage_label: str,
+                    skip_h2h: bool,
+                ) -> Tuple[Path, float]:
+                    nonlocal preempt_retries
+                    vm = ready_vms[shard_idx]
+                    st0 = time.monotonic()
+                    try:
+                        p = _run_shard(
+                            vm,
+                            shard_idx=shard_idx,
                             seed_start=s0,
                             n_seeds=cnt,
                             args=args,
                             checkpoint_name=ckpt.name,
                             champion_name=(champ.name if champ else None),
                             out_dir=out_dir,
+                            difficulties_override=diffs_csv,
+                            stage_label=stage_label,
+                            skip_h2h=skip_h2h,
                         )
-                        for i, (s0, cnt) in enumerate(chunks)
-                    ]
-                    for fut in concurrent.futures.as_completed(futs):
-                        shard_jsonls.append(fut.result())
-                        if claimed_vms:
-                            renew_vm_claims(
-                                claimed_vms,
-                                claims_dir=args.claims_dir,
-                                owner=claim_owner,
-                                ttl_sec=args.claim_ttl,
-                                note=f"fc_eval_fleet:{args.tag}",
+                        return p, max(0.0, time.monotonic() - st0)
+                    except Exception as exc:
+                        if not _is_preempt_rc255(exc):
+                            raise
+                        print(
+                            f"[fleet] Mid-run Spot preemption (rc=255) on {vm['name']} for shard {shard_idx}; "
+                            "retiring preempted VM and acquiring ONE healthy backfill VM...",
+                            flush=True,
+                        )
+                        _retire_preempted_vm(vm)
+                        replacement = _acquire_preempt_backfill_vm()
+                        if replacement is None:
+                            print(
+                                f"[fleet] ERROR: No healthy backfill VM available to retry preempted shard {shard_idx}.",
+                                flush=True,
                             )
+                            raise
+                        with preempt_lock:
+                            preempt_retries += 1
+                            ready_vms[shard_idx] = replacement
+                        print(
+                            f"[fleet] Re-dispatching shard {shard_idx} ONCE onto backfill VM "
+                            f"{replacement['name']} ({replacement['zone']})...",
+                            flush=True,
+                        )
+                        rt0 = time.monotonic()
+                        try:
+                            p = _run_shard(
+                                replacement,
+                                shard_idx=shard_idx,
+                                seed_start=s0,
+                                n_seeds=cnt,
+                                args=args,
+                                checkpoint_name=ckpt.name,
+                                champion_name=(champ.name if champ else None),
+                                out_dir=out_dir,
+                                difficulties_override=diffs_csv,
+                                stage_label=stage_label,
+                                skip_h2h=skip_h2h,
+                            )
+                            return p, max(0.0, time.monotonic() - rt0)
+                        except Exception as exc2:
+                            if _is_preempt_rc255(exc2):
+                                _retire_preempted_vm(replacement)
+                            raise
+
+                def _dispatch_stage(
+                    *,
+                    diffs_list: Sequence[str],
+                    stage_label: str = "",
+                    skip_h2h: bool = False,
+                ) -> List[Path]:
+                    diffs_csv = ",".join(diffs_list)
+                    out_paths: List[Path] = []
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=len(chunks)) as ex:
+                        futs = [
+                            ex.submit(
+                                _run_shard_with_preempt_retry,
+                                i,
+                                s0,
+                                cnt,
+                                diffs_csv=diffs_csv,
+                                stage_label=stage_label,
+                                skip_h2h=skip_h2h,
+                            )
+                            for i, (s0, cnt) in enumerate(chunks)
+                        ]
+                        for fut in concurrent.futures.as_completed(futs):
+                            p, dur_s = fut.result()
+                            out_paths.append(p)
+                            shard_durations.append(dur_s)
+                            if claimed_vms:
+                                renew_vm_claims(
+                                    claimed_vms,
+                                    claims_dir=args.claims_dir,
+                                    owner=claim_owner,
+                                    ttl_sec=args.claim_ttl,
+                                    note=f"fc_eval_fleet:{args.tag}",
+                                )
+                    return sorted(out_paths)
+
+                futility_report: Optional[Dict[str, Any]] = None
+                if stage2_diffs:
+                    print(
+                        f"[fleet] 2-Stage Futility Gate: Stage 1 ({','.join(stage1_diffs)}) -> "
+                        f"Stage 2 ({','.join(stage2_diffs)}) on warm VMs.",
+                        flush=True,
+                    )
+                    stage1_jsonls = _dispatch_stage(diffs_list=stage1_diffs, stage_label="stage1", skip_h2h=False)
+                    stage1_rows = _load_jsonl_files(stage1_jsonls)
+                    eff_futility_fair_drop = (
+                        args.max_fair_drop_pp
+                        if args.max_fair_drop_pp is not None
+                        else (10.0 if (args.dev_ladder and args.n_seeds <= 18 and not args.mirror_seats) else 5.0)
+                    )
+                    futility_report = evaluate_stage1_futility(
+                        stage1_rows,
+                        max_fair_drop_pp=eff_futility_fair_drop,
+                        max_bankrupt_delta_turns=args.max_bankrupt_delta_turns,
+                    )
+                    if futility_report["early_stop"]:
+                        print(
+                            f"[fleet] STAGE-1 FUTILITY EARLY-STOP -> NO-PROMOTE "
+                            f"(skipping {','.join(stage2_diffs)}): {futility_report['reasons']}",
+                            flush=True,
+                        )
+                        shard_jsonls = stage1_jsonls
+                    else:
+                        print(
+                            f"[fleet] Stage 1 cleared futility checks; launching Stage 2 "
+                            f"({','.join(stage2_diffs)}) on already-warm VMs (zero second boot)...",
+                            flush=True,
+                        )
+                        stage2_jsonls = _dispatch_stage(
+                            diffs_list=stage2_diffs,
+                            stage_label="stage2",
+                            skip_h2h=(args.mode == "fishtest"),
+                        )
+                        shard_jsonls = stage1_jsonls + stage2_jsonls
+                else:
+                    shard_jsonls = _dispatch_stage(diffs_list=stage1_diffs, stage_label="", skip_h2h=False)
 
                 wall_s = time.monotonic() - t0
+                fleet_overhead = compute_fleet_overhead(
+                    requested_vms=int(args.vms),
+                    ready_vms=len(ready_vms),
+                    boot_s=boot_s,
+                    shard_durations=shard_durations,
+                    wall_s=wall_s,
+                    failed_vms=failed_vms,
+                    preempt_retries=preempt_retries,
+                    active_shards=len(chunks),
+                )
                 payload = merge_and_summarize(
-                    sorted(shard_jsonls),
+                    shard_jsonls,
                     out_dir=out_dir,
                     args=args,
                     wall_s=wall_s,
                     fleet_used=[v["name"] for v in ready_vms[: len(chunks)]],
+                    futility_report=futility_report,
+                    fleet_overhead=fleet_overhead,
                 )
                 if args.strict_zero_leak and not payload["promotion_gate"]["checks"].get("cp_leak_zero", False):
                     return 2

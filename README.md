@@ -9,21 +9,21 @@ A unified, zero-cheat neural AI and autonomous RL research stack for **Civilizat
 - **Header-Only C++14 Inference:** `cpp/policy/CivFullControlNet.h` paired 1-to-1 with PyTorch (`< 5e-5` FP32 parity; zero runtime dependencies; deterministic SSE4.1 on macOS/Windows, gated `CIV5_TRAIN_AVX2` on Linux) inside unmodified BNW `1.0.3.279` (`v22`/`v23`/`v24` hooks in `cpp/policy/CivFullControl*.h`).
 - **Strict Fairness Contract (`cp_leak = 0`):** Neural seats always play `HANDICAP_PRINCE` with zero AI yield bonuses, zero hidden-map peeking, and zero legacy Community Patch overrides.
 
-### 2. RL Training & Curriculum
-- **Off-Policy & Long-Horizon RL:** `src/civ_ai/civ5/training/` (`fc_rl_learner.py`, `fc_gpu_rl_trainer.py`, `rl_methodology_fixes.py`, `fct1_stream_reader.py`, `pure_civformer_bc.py`) featuring turn-level GAE (`gamma = 0.9985`), exact behavior `old_logp` + V-trace, K-invariant reference CF-DPO, moving-anchor KL + targeted subsystem protection (`SUB 12` diplomacy lock), and SMDP `[PLAN]` policy gradients.
-- **Triage, Curriculum & Search:** Warm-GPU offline batch triage (`scripts/fc_gpu_batch_triage.py`), backwards curriculum (`scripts/fc_backwards_curriculum.py`: Stage `E` Space closing → `M` mid-game science → `O` Deity opening), and value-guided turning-point search (`scripts/fc_value_guided_search.py`).
+### 2. Continuous Async Online RL, Training & Curriculum
+- **Continuous Online RL & Compiled GPU Trainer:** `scripts/fc_online_rl.py` (persistent Spot CPU actor fleets streaming live games into warm A100/L4 learners with moving `pi_{k-1}` anchors, rolling frontier VGS, bi-directional curriculum ramp, and instant kill-switch rollback) paired with `src/civ_ai/civ5/training/fast_gpu_trainer.py` (single-process once-per-session BF16 reference prepass, zero-sync vectorized per-subsystem KL, fused forward pass, `SUB 12` diplomacy lock, and A100/L4 auto-presets).
+- **RL Methodology, Curriculum & Search:** `src/civ_ai/civ5/training/` (`fc_rl_learner.py`, `rl_methodology_fixes.py`, `fct1_stream_reader.py`, `pure_civformer_bc.py`), warm-GPU batch triage (`scripts/fc_gpu_batch_triage.py --fast-single-process`), backwards curriculum (`scripts/fc_backwards_curriculum.py`), and value-guided turning-point search (`scripts/fc_value_guided_search.py`).
 
 ### 3. Evaluation, Statistics & Reproducibility
-- **Paired Multi-Map Evaluation:** `scripts/fc_eval.py`, `scripts/fc_eval_fleet.py`, `scripts/fc_fun_eval.py`, and `src/civ_ai/civ5/eval/stats_ci.py` (Wilson CIs, paired bootstrap CIs, McNemar, Plackett-Luce multiplayer Elo, Holm-Bonferroni / BH-FDR) across balanced **Pangaea / Continents / Archipelago** maps and all victory types.
+- **Fast Paired Multi-Map Evaluation:** `scripts/fc_eval.py`, `scripts/fc_eval_fleet.py` (true Deity-first LPT scheduling, 2-stage Prince+King futility early-stop, zero-SMT physical-core sizing, mid-run Spot preemption retry, `--dev-ladder`), `scripts/fc_fun_eval.py`, and `src/civ_ai/civ5/eval/stats_ci.py` (Wilson/bootstrap CIs, McNemar, Plackett-Luce Elo, Holm-Bonferroni / BH-FDR) across balanced **Pangaea / Continents / Archipelago** maps.
 - **Reproducible Manifests & Audits:** Lightweight zero-PyTorch run manifests & deterministic seeding (`src/civ_ai/civ5/eval/run_manifest.py`), canonical eval preset (`configs/baseline_arm_d_eval.json`), and 4-stage engine action-funnel audits (`scripts/fc_subsystem_audit.py`, `scripts/fc_v21_vs_v22_funnel.py`, `scripts/fc_common.py`).
 
-### 4. Autonomous Research Harness
-- **Self-Driving Cloud Fleet:** `14` Spot CPU VMs (`1,568` vCPUs) + `A100` (`civ5-rl-learner`) and `L4` (`civ5-rl-gpu-v2`) GPU learners with unconditional `finally:` VM teardown and live-burn budget guard.
-- **Control Plane & Compounding Taste:**
+### 4. Autonomous Research Harness & 3-Lens Red-Team
+- **Self-Driving Cloud Fleet:** `14` Spot CPU VMs (`1,568` vCPUs) + `A100` (`civ5-rl-learner`) and `L4` (`civ5-rl-gpu-v2`, `us-central1-b`) GPU learners with unconditional `finally:` teardown and hard `$20`-floor `BUDGET_HALT.lock`.
+- **Control Plane, Structural Pivots & Compounding Taste:**
   - `./scripts/lab status` (`scripts/fc_lab_status.py`) — live lab dashboard, fleet utilization, and gate telemetry.
-  - `scripts/fc_controller_harness.py` — 5-minute watchdog enforcing budget caps, orphan-VM cleanup, frozen-session recovery, and diagnostic 3-model-family council reviews.
-  - `scripts/fc_lab_coord.py` — `flock`-serialized atomic VM/GPU leases (`runs/claims/<vm>.json`) and durable candidate promotion queue (`runs/candidates.jsonl`).
-  - `scripts/fc_taste.py` & `experiments/hypotheses.jsonl` — Brier-scored forecast calibration, empirical priors, and falsified `DEAD_END` guardrails.
+  - `scripts/fc_controller_harness.py` — 5-minute watchdog enforcing hard budget caps, orphan-VM cleanup, frozen-session recovery, 6-hour self-profiling, 4 structural-pivot alarms (`CHAINED_ANCHOR_STALL`, `MICRO_STEP_DEADLOCK`, `GPU_DUTY_LOW`, `EVAL_OVERHEAD_HIGH`), and an inline-packet **3-lens Red-Team Council** (`[SYSTEMS]`, `[PARADIGM]`, `[GAMEPLAY]`).
+  - `scripts/fc_lab_coord.py` — `flock`-serialized atomic VM/GPU leases (`runs/claims/<vm>.json`), durable promotion queue (`runs/candidates.jsonl`), and closed-loop red-team action ledger (`runs/redteam_actions.jsonl`).
+  - `scripts/fc_taste.py` & `experiments/hypotheses.jsonl` — Brier-scored forecast calibration, empirical priors, and `0/3` tag + `0/5` paradigm-family auto-`DEAD_END` guardrails.
 
 ## Key Documents
 
@@ -42,7 +42,7 @@ A unified, zero-cheat neural AI and autonomous RL research stack for **Civilizat
 .
 ├── src/civ_ai/civ5/
 │   ├── models/           # PureCivFormer Deep-128 & recurrent_plan
-│   ├── training/         # fc_rl_learner, fc_gpu_rl_trainer, rl_methodology_fixes, fct1_stream_reader, BC
+│   ├── training/         # fast_gpu_trainer, fc_rl_learner, rl_methodology_fixes, fct1_stream_reader, BC
 │   └── eval/             # stats_ci (Wilson/bootstrap/Plackett-Luce Elo) & run_manifest (seeding + SHA256)
 ├── cpp/
 │   ├── policy/           # Header-only C++14 PureCivFormer & 8 Full-Control subsystem hooks (v22/v23/v24)

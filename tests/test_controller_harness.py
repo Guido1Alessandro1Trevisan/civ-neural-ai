@@ -16,25 +16,34 @@ from fc_controller_harness import (
     HarnessConfig,
     LabSnapshot,
     _run_cmd,
+    build_council_evidence_bundle,
     evaluate_triggers,
     format_intervention_message,
     inject_tmux_message,
     parse_ledger,
+    parse_three_lens_findings,
     parse_tmux_status,
     revive_tmux_civ_session,
+    run_6h_self_profile,
+    run_external_peer_critique,
     run_once,
     stop_gcp_worker_vm,
     stop_unclaimed_running_workers,
 )
 from fc_lab_coord import (
+    claim_redteam_action,
     claim_resource,
     enqueue_candidate,
+    falsify_redteam_action,
     list_active_claims,
+    list_redteam_actions,
     main as coord_main,
+    open_redteam_action,
     release_claim,
     renew_claim,
     summarize_candidate_queue,
     transition_candidate,
+    verify_redteam_action,
 )
 
 
@@ -707,3 +716,467 @@ def test_run_cmd_timeout_safety_and_hardened_tmux_helpers(tmp_path: Path, monkey
     assert revive_tmux_civ_session(cfg, ready_timeout_sec=5.0, poll_interval_sec=0.01) is True
     assert esc_sent == ["civ"]
     assert len(injected_msgs) == 1 and injected_msgs[0][0] == "civ"
+
+
+def test_parse_ledger_est_usd_wall_s_and_structural_metrics(tmp_path: Path):
+    now = 1_765_000_000.0
+    ledger = tmp_path / "ledger.jsonl"
+    rows = [
+        {
+            "wave_id": "virgin_gate_w10",
+            "record_type": "virgin_gate",
+            "candidate": "c10",
+            "timestamp_unix": now - 5000,
+            "est_usd": 3.25,
+            "wall_s": 900.0,
+            "confirmed_improvement": False,
+            "anchor_mode": "frozen_ref",
+            "paradigm_family": "offline_1step_frozen_ref",
+            "val_mean_sub_kl": 0.012,
+            "net_wins": 1,
+            "eval_waste_frac": 0.35,
+        },
+        {
+            "wave_id": "virgin_gate_w11",
+            "record_type": "virgin_gate",
+            "candidate": "c11",
+            "timestamp_unix": now - 4000,
+            "compute_usd": 0.0,
+            "est_usd": 4.75,
+            "wall_s": 1200.0,
+            "confirmed_improvement": False,
+            "anchor_mode": "frozen_ref",
+            "val_mean_sub_kl": 0.018,
+            "net_wins": -2,
+            "eval_waste_frac": 0.41,
+        },
+        {
+            "wave_id": "virgin_gate_w12",
+            "record_type": "virgin_gate",
+            "candidate": "c12",
+            "timestamp_unix": now - 3000,
+            "cost_usd": 2.00,
+            "wall_minutes": 10.0,
+            "confirmed_improvement": False,
+            "paradigm_family": "offline_1step_frozen_ref",
+            "val_mean_sub_kl": 0.022,
+            "net_wins": 0,
+            "eval_waste_frac": 0.38,
+        },
+        {
+            "wave_id": "virgin_gate_w13",
+            "record_type": "virgin_gate",
+            "candidate": "c13",
+            "timestamp_unix": now - 2000,
+            "actual_usd": 5.00,
+            "wall_s": 600.0,
+            "confirmed_improvement": False,
+            "anchor_mode": "frozen_ref",
+            "val_mean_sub_kl": 0.025,
+            "net_wins": -1,
+            "eval_waste_frac": 0.34,
+        },
+    ]
+    ledger.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    out = parse_ledger(ledger, now_ts=now)
+    assert out["total_spend_usd"] == pytest.approx(15.0)
+    assert out["total_wall_minutes"] == pytest.approx(15.0 + 20.0 + 10.0 + 10.0)
+    assert out["consecutive_frozen_ref_fails"] == 4
+    assert out["consecutive_micro_step_fails"] == 4
+    assert out["median_val_kl"] == pytest.approx(0.02, abs=1e-4)
+    assert out["mean_eval_waste_frac"] == pytest.approx((0.35 + 0.41 + 0.38 + 0.34) / 4.0, abs=1e-4)
+    assert out["recent_eval_waste_samples"] == 4
+
+
+def test_redteam_actions_lifecycle_dedupe_verify_falsify_and_enqueue_gate(tmp_path: Path):
+    actions = tmp_path / "redteam_actions.jsonl"
+    ledger = tmp_path / "lab_velocity_ledger.jsonl"
+    hyp = tmp_path / "hypotheses.jsonl"
+    q = tmp_path / "candidates.jsonl"
+    t0 = 1_765_000_000.0
+
+    # Open P0 (due +5400s) and verify 6h dedupe by normalized finding hash
+    a1 = open_redteam_action(
+        actions,
+        source="codex",
+        priority="P0",
+        category="PARADIGM",
+        finding="Switch off frozen_ref KL anchor in scripts/fc_real_bnw_rl.py:218",
+        source_ref="runs/council_critiques/c1.md",
+        waves_at_open=12,
+        now_ts=t0,
+    )
+    assert a1["state"] == "OPEN"
+    assert a1["due_ts"] == pytest.approx(t0 + 5400.0)
+
+    # Whitespace/case variant within 6h dedupes cleanly to same action_id
+    a1_dup = open_redteam_action(
+        actions,
+        source="claude",
+        priority="P0",
+        category="PARADIGM",
+        finding="  switch OFF   frozen_ref kl anchor in scripts/fc_real_bnw_rl.py:218 ",
+        now_ts=t0 + 1000.0,
+    )
+    assert a1_dup["action_id"] == a1["action_id"]
+
+    # P1 gets +10800s due_ts
+    a2 = open_redteam_action(
+        actions,
+        source="harness_trigger",
+        priority="P1",
+        category="SYSTEMS",
+        finding="Cut eval sync overhead below 20%",
+        now_ts=t0,
+    )
+    assert a2["due_ts"] == pytest.approx(t0 + 10800.0)
+
+    # Overdue P0 blocks offline_1step_frozen_ref enqueue without override_reason
+    with pytest.raises(ValueError, match="overdue P0"):
+        enqueue_candidate(
+            q,
+            candidate_id="frozen_cand_blocked",
+            checkpoint_path="/tmp/c.cvfc",
+            engine_sha256="abc123",
+            baseline_id="armD",
+            paradigm_family="offline_1step_frozen_ref",
+            actions_path=actions,
+            now_ts=t0 + 6000.0,
+        )
+
+    # Explicit override_reason permits enqueue but logs BYPASS_ATTEMPT note
+    rec_bypass = enqueue_candidate(
+        q,
+        candidate_id="frozen_cand_override",
+        checkpoint_path="/tmp/c.cvfc",
+        engine_sha256="abc123",
+        baseline_id="armD",
+        paradigm_family="offline_1step_frozen_ref",
+        actions_path=actions,
+        override_reason="emergency diagnostic control",
+        now_ts=t0 + 6000.0,
+    )
+    assert rec_bypass["bypass_attempt"] is True
+    assert "BYPASS_ATTEMPT" in rec_bypass["note"]
+
+    # Claim -> Verify fails without real commit/artifact/ledger_wave
+    claimed = claim_redteam_action(actions, a1["action_id"], owner="track2", plan="Moving anchor PR", now_ts=t0 + 100.0)
+    assert claimed["state"] == "IN_PROGRESS" and claimed["owner"] == "track2"
+    with pytest.raises(ValueError, match="Cannot verify action"):
+        verify_redteam_action(actions, a1["action_id"], commit="deadbeefdeadbeef", artifact=str(tmp_path / "missing.txt"))
+
+    # Verify with non-empty artifact & real ledger_wave succeeds
+    art = tmp_path / "proof.json"
+    art.write_text('{"ok": true}\n', encoding="utf-8")
+    ledger.write_text(json.dumps({"wave_id": "wave99_moving_anchor"}) + "\n", encoding="utf-8")
+    verified = verify_redteam_action(
+        actions,
+        a1["action_id"],
+        commit="HEAD",
+        artifact=str(art),
+        ledger_wave="wave99_moving_anchor",
+        ledger_path=ledger,
+        delta={"elo": +42},
+        note="Verified end-to-end",
+        now_ts=t0 + 200.0,
+    )
+    assert verified["state"] == "VERIFIED"
+    assert any(v.startswith("artifact:") for v in verified["verified_via"])
+    assert any(v.startswith("ledger_wave:") for v in verified["verified_via"])
+    assert any(v.startswith("commit:") for v in verified["verified_via"])
+
+    # Falsify a2 appends FALSIFIED to hypotheses.jsonl and marks action FALSIFIED
+    falsified = falsify_redteam_action(
+        actions,
+        a2["action_id"],
+        mechanism_tag="sync_overhead_claim",
+        summary="Measured sync overhead was only 4%",
+        evidence="runs/eval_profile.json",
+        hypotheses_path=hyp,
+        now_ts=t0 + 300.0,
+    )
+    assert falsified["state"] == "FALSIFIED"
+    hyp_rows = [json.loads(line) for line in hyp.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(hyp_rows) == 1 and hyp_rows[0]["verdict"] == "FALSIFIED"
+    assert hyp_rows[0]["mechanism_tag"] == "sync_overhead_claim"
+
+    # Collapsed list_redteam_actions shows final states
+    assert len(list_redteam_actions(actions, states=("VERIFIED",))) == 1
+    assert len(list_redteam_actions(actions, states=("FALSIFIED",))) == 1
+    assert list_redteam_actions(actions, states=("OPEN", "IN_PROGRESS")) == []
+
+
+def test_structural_pivot_triggers_gate_defer_and_overdue_suppresses_underutil(tmp_path: Path):
+    cfg = HarnessConfig(
+        repo_dir=tmp_path,
+        ledger_path=tmp_path / "l.jsonl",
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "candidates.jsonl",
+        state_path=tmp_path / "s.json",
+        decisions_path=tmp_path / "d.jsonl",
+    )
+    t0 = 1_765_000_000.0
+    quiet_state = {"last_fired": {"COUNCIL_BACKSTOP": t0, "COUNCIL_ATTEMPT": t0}, "last_audited_failed_gates": 5}
+
+    # 1. REDTEAM_ACTION_OVERDUE suppresses UNDERUTILIZATION even with 7 unclaimed idle VMs & 1 subagent
+    snap_overdue = _make_snap(
+        now_ts=t0,
+        active_subagents=1,
+        terminated_cpu_vms=[f"v{i}" for i in range(7)],
+        unclaimed_idle_vms=[f"v{i}" for i in range(7)],
+        open_overdue_p0_actions=[{"action_id": "rt_p0_1", "priority": "P0", "state": "OPEN", "due_ts": t0 - 60}],
+    )
+    trigs_ov = evaluate_triggers(snap_overdue, quiet_state, cfg)
+    assert [t["kind"] for t in trigs_ov] == ["REDTEAM_ACTION_OVERDUE"]
+
+    # 2. CHAINED_ANCHOR_STALL, MICRO_STEP_DEADLOCK, EVAL_OVERHEAD_HIGH, GPU_DUTY_LOW all fire cleanly
+    snap_pivots = _make_snap(
+        now_ts=t0,
+        active_compute_sec_since_promo=7 * 3600.0,
+        recent_zero_promo_streak=6,
+        consecutive_frozen_ref_fails=3,
+        consecutive_micro_step_fails=4,
+        median_val_kl=0.015,
+        mean_eval_waste_frac=0.38,
+        recent_eval_waste_samples=4,
+        gpu_duty_pct=0.20,
+        active_duty_polls=15,
+        running_gates=[{"candidate_id": "g1", "state": "running_virgin", "updated_ts": t0 - 600.0}],
+    )
+    trigs_piv = evaluate_triggers(snap_pivots, quiet_state, cfg)
+    kinds = [t["kind"] for t in trigs_piv]
+    assert kinds == ["CHAINED_ANCHOR_STALL", "MICRO_STEP_DEADLOCK", "EVAL_OVERHEAD_HIGH", "GPU_DUTY_LOW"]
+    # Running gate < 45m -> defers tmux inject, BUT run_once opens actions immediately!
+    assert all(t["defer_tmux"] is True for t in trigs_piv)
+
+    injected = []
+    cfg.state_path.write_text(json.dumps(quiet_state), encoding="utf-8")
+    r_def = run_once(
+        cfg,
+        snapshot_fn=lambda _: snap_pivots,
+        inject_fn=lambda s, m: injected.append(m),
+        peer_critique_fn=lambda s, tr, c: {},
+    )
+    assert r_def["deferred_tmux"] is True
+    assert r_def["injected"] is False
+    assert injected == []
+    assert len(list_redteam_actions(cfg.actions_path, states=("OPEN",))) == 4
+
+    # After >45m with running_gates STILL > 0, both structural pivots AND PLATEAU_BREAKER break through!
+    snap_after_45m = _make_snap(
+        now_ts=t0 + 46 * 60.0,
+        pane_tail="different pane after 46m",
+        failed_virgin_gates=8,
+        recent_zero_promo_streak=6,
+        minutes_since_last_promotion=180.0,
+        consecutive_frozen_ref_fails=3,
+        running_gates=[{"candidate_id": "g1", "state": "running_virgin", "updated_ts": t0}],
+    )
+    trigs_break = evaluate_triggers(
+        snap_after_45m,
+        {"last_fired": {"COUNCIL_BACKSTOP": t0}, "last_audited_failed_gates": 2, "gate_defer_since_ts": t0},
+        cfg,
+    )
+    break_kinds = [t["kind"] for t in trigs_break]
+    assert "CHAINED_ANCHOR_STALL" in break_kinds
+    assert "PLATEAU_BREAKER" in break_kinds
+    assert not any(t.get("defer_tmux") for t in trigs_break)
+
+    # Also verify GPU_DUTY_LOW L4==0 condition (>=18 active polls & >=4 running CPU VMs)
+    snap_l4 = _make_snap(
+        now_ts=t0,
+        running_cpu_vms=["c1", "c2", "c3", "c4"],
+        gpu_duty_pct=0.80,
+        l4_duty_pct=0.0,
+        active_duty_polls=18,
+    )
+    trigs_l4 = evaluate_triggers(snap_l4, quiet_state, cfg)
+    assert [t["kind"] for t in trigs_l4] == ["GPU_DUTY_LOW"]
+
+
+def test_codex_stdin_bundle_claude_no_plan_mode_and_3lens_auto_open(tmp_path: Path, monkeypatch):
+    cfg = HarnessConfig(
+        repo_dir=tmp_path,
+        ledger_path=tmp_path / "runs" / "lab_velocity_ledger.jsonl",
+        claims_dir=tmp_path / "runs" / "claims",
+        queue_path=tmp_path / "runs" / "candidates.jsonl",
+        state_path=tmp_path / "runs" / "s.json",
+        decisions_path=tmp_path / "runs" / "d.jsonl",
+    )
+    snap = _make_snap(
+        now_ts=1_765_000_000.0,
+        median_val_kl=0.011,
+        mean_eval_waste_frac=0.42,
+        recent_eval_waste_samples=5,
+        consecutive_frozen_ref_fails=3,
+    )
+    triggers = [{"kind": "CHAINED_ANCHOR_STALL", "priority": 2, "reason": "3 frozen_ref fails"}]
+
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append((list(cmd), kw))
+        if cmd[0] == "codex":
+            return SimpleNamespace(
+                returncode=0,
+                stdout=(
+                    "- [SYSTEMS] (P1): eval_waste_frac=0.42 in scripts/fc_eval_fleet.py:120 -> keep warm pool running\n"
+                    "- [PARADIGM] (P0): median_val_kl=0.011 in scripts/fc_real_bnw_rl.py:218 -> switch anchor_mode=moving\n"
+                    "- [GAMEPLAY] (P1): 0 Space wins -> run Stage E backwards curriculum\n"
+                ),
+                stderr="",
+            )
+        return SimpleNamespace(
+            returncode=0,
+            stdout=(
+                "- [SYSTEMS] (P1): L4 GPU idle -> run eval inference on civ5-rl-gpu-v2\n"
+                "- [PARADIGM] (P0): frozen_ref stalled 3x -> enable online PPO with moving anchor\n"
+                "- [GAMEPLAY] (P1): Deity T80 losses -> focus Stage O opening search\n"
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(harness.shutil, "which", lambda name: f"/usr/bin/{name}" if name in ("codex", "claude") else None)
+    monkeypatch.setattr(harness.subprocess, "run", fake_run)
+
+    out = run_external_peer_critique(snap, triggers, cfg)
+    assert set(out.keys()) == {"codex", "claude"}
+    assert len(calls) == 2
+
+    codex_cmd, codex_kw = calls[0]
+    assert codex_cmd == ["codex", "exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "-"]
+    assert codex_kw["timeout"] == 180
+    assert "3-Lens Red-Team Council Evidence Bundle" in codex_kw["input"]
+    assert "[SYSTEMS]" in codex_kw["input"] and "[PARADIGM]" in codex_kw["input"] and "[GAMEPLAY]" in codex_kw["input"]
+
+    claude_cmd, claude_kw = calls[1]
+    assert claude_cmd[:5] == ["claude", "--print", "--allowedTools", "Read,Glob,Grep", "--"]
+    assert "--permission-mode" not in claude_cmd
+    assert "plan" not in claude_cmd[:5]
+    assert claude_kw["timeout"] == 180
+    assert "3-Lens Red-Team Council Evidence Bundle" in claude_cmd[5]
+    assert "council_context" in claude_cmd[5]
+
+    # Verify bundle file persisted on disk & 6 unique 3-lens findings auto-opened into redteam_actions.jsonl
+    bundles = list((tmp_path / "runs" / "council_context").glob("*_bundle.md"))
+    assert len(bundles) == 1
+    opened = list_redteam_actions(cfg.actions_path, states=("OPEN",))
+    assert len(opened) == 6
+    assert {a["category"] for a in opened} == {"SYSTEMS", "PARADIGM", "GAMEPLAY"}
+
+
+def test_hard_20_floor_force_stops_claimed_vms_writes_halt_lock_and_blocks_claims(tmp_path: Path):
+    cfg = HarnessConfig(
+        repo_dir=tmp_path,
+        ledger_path=tmp_path / "l.jsonl",
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "candidates.jsonl",
+        state_path=tmp_path / "s.json",
+        decisions_path=tmp_path / "d.jsonl",
+        total_budget_usd=250.0,
+        budget_reserve_usd=20.0,
+    )
+    t0 = 1_765_000_000.0
+
+    # Claim a VM first while budget is healthy
+    assert claim_resource(cfg.claims_dir, "civ5-rl-big-e1", "track2", now_ts=t0) is True
+
+    # Pacing warning at $50 remaining ($205 spend -> $45 remaining)
+    snap_warn = _make_snap(
+        now_ts=t0,
+        total_spend_usd=205.0,
+        running_cpu_vms=["civ5-rl-big-e1"],
+        running_gpu_vms=[],
+        active_claims={"civ5-rl-big-e1": {"owner": "track2"}},
+        pane_tail="p1",
+    )
+    r_warn = run_once(cfg, snapshot_fn=lambda _: snap_warn, inject_fn=lambda s, m: None, peer_critique_fn=lambda s, tr, c: {})
+    assert r_warn["budget_warnings"] == [50.0]
+    assert cfg.budget_state_path.exists()
+    bstate = json.loads(cfg.budget_state_path.read_text(encoding="utf-8"))
+    assert bstate["effective_spend_usd"] == pytest.approx(205.0)
+    assert not cfg.budget_halt_lock_path.exists()
+
+    # Additive unlogged burn pushes effective spend past $230 (remaining <= $20):
+    # ledger=225 + 10 CPU ($6.50) + 1 GPU ($3.67) over 1h = $235.17 -> remaining $14.83 <= $20!
+    cfg.state_path.write_text(
+        json.dumps({"last_poll_ts": t0, "last_ledger_spend_usd": 225.0, "unlogged_burn_since_ledger_update": 0.0}),
+        encoding="utf-8",
+    )
+    snap_halt = _make_snap(
+        now_ts=t0 + 3600.0,
+        total_spend_usd=225.0,
+        running_cpu_vms=["civ5-rl-big-e1", "civ5-rl-big-e2", "civ5-controller"],
+        running_gpu_vms=["civ5-rl-learner"],
+        active_claims={"civ5-rl-big-e1": {"owner": "track2"}, "civ5-rl-learner": {"owner": "track1"}},
+        pane_tail="p2",
+    )
+    force_stopped = []
+    r_halt = run_once(
+        cfg,
+        snapshot_fn=lambda _: snap_halt,
+        stop_vm_fn=lambda c, vm: (force_stopped.append(vm) or True),
+    )
+    assert r_halt["budget_blocked"] is True
+    # ALL running civ5-rl-* VMs (INCLUDING claimed civ5-rl-big-e1 and civ5-rl-learner!) are force-stopped; controller untouched
+    assert sorted(force_stopped) == ["civ5-rl-big-e1", "civ5-rl-big-e2", "civ5-rl-learner"]
+    assert cfg.budget_halt_lock_path.exists()
+
+    # BUDGET_HALT.lock now causes claim_resource to immediately return None (unless ignore_budget_halt=True)
+    assert claim_resource(cfg.claims_dir, "civ5-rl-big-e9", "track3", now_ts=t0 + 3610.0) is None
+    assert claim_resource(cfg.claims_dir, "civ5-rl-big-e9", "track3", now_ts=t0 + 3610.0, ignore_budget_halt=True) is True
+
+
+def test_run_6h_self_profile_and_zero_torch_imports(tmp_path: Path):
+    cfg = HarnessConfig(
+        repo_dir=tmp_path,
+        ledger_path=tmp_path / "l.jsonl",
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "candidates.jsonl",
+        state_path=tmp_path / "s.json",
+        decisions_path=tmp_path / "d.jsonl",
+    )
+    t0 = 1_765_000_000.0
+    open_redteam_action(
+        cfg.actions_path,
+        source="codex",
+        priority="P0",
+        category="PARADIGM",
+        finding="Move off frozen_ref anchor",
+        now_ts=t0 - 7200.0,
+    )
+    snap = _make_snap(
+        now_ts=t0,
+        total_virgin_gates=10,
+        failed_virgin_gates=8,
+        cpu_duty_pct=0.72,
+        gpu_duty_pct=0.25,
+        l4_duty_pct=0.0,
+        active_duty_polls=20,
+        git_behind_count=3,
+        chained_anchor_advances_24h=1,
+    )
+    state = {"last_self_profile_ts": 0.0}
+    out_path = run_6h_self_profile(snap, state, cfg, force=False)
+    assert out_path == cfg.self_profile_path
+    assert out_path is not None and out_path.exists()
+    md = out_path.read_text(encoding="utf-8")
+    assert "Lab 6-Hour Self-Profile" in md
+    assert "CPU duty: `72.0%`" in md
+    assert "GPU duty: `25.0%`" in md
+    assert "Git behind count (`HEAD..origin/main`): `3`" in md
+    assert "Reconciliation gap: `+10`" in md
+    assert "P0 overdue=1" in md
+    assert "Move off frozen_ref anchor" in md
+    # Within 6h interval, non-forced call returns None
+    assert run_6h_self_profile(snap, state, cfg, force=False) is None
+
+    # Zero-PyTorch guarantee: all 3 scripts import cleanly when torch is blocked
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    check_code = (
+        f"import sys; sys.modules['torch'] = None; sys.path.insert(0, {scripts_dir!r}); "
+        "import fc_taste, fc_lab_coord, fc_controller_harness; "
+        "assert 'torch' not in sys.modules or sys.modules['torch'] is None"
+    )
+    res = subprocess.run([sys.executable, "-c", check_code], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr

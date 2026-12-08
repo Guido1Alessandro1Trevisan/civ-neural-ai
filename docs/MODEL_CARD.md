@@ -30,7 +30,7 @@
 
 ## 3. Training & RL Methodology
 
-- **Offline Bootstrapping & Policy Iteration:** Behavioral cloning (`pure_civformer_bc.py`) followed by off-policy actor-critic RL (`fc_rl_learner.py`, `fc_gpu_rl_trainer.py`, `rl_methodology_fixes.py`, `scripts/fc_gpu_batch_triage.py`).
+- **Continuous Online RL & Compiled Trainer:** Behavioral cloning (`pure_civformer_bc.py`) followed by continuous async online RL (`scripts/fc_online_rl.py`) and single-process compiled A100/L4 actor-critic training (`src/civ_ai/civ5/training/fast_gpu_trainer.py`, `rl_methodology_fixes.py`, `scripts/fc_gpu_batch_triage.py`).
 - **Long-Horizon Credit Assignment:** Turn-level GAE (`gamma = 0.9985`, giving Turn-1 `~62%` terminal credit over 360-turn games), exact behavior `old_logp` + V-trace, K-invariant reference CF-DPO, and SMDP turn-level `[PLAN]` policy gradients.
 - **Anti-Forgetting Regularization:** Moving-anchor KL (`--anchor-mode moving_prev`) plus targeted subsystem protection (e.g., `SUB 12` proactive diplomacy lock to prevent suicidal war declarations during aggressive policy updates).
 - **Curriculum & Search:** Backwards curriculum (`scripts/fc_backwards_curriculum.py`: Stage `E` Space closing → Stage `M` mid-game science → Stage `O` Deity opening) and critical turning-point value-guided search (`scripts/fc_value_guided_search.py`).

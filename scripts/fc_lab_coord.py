@@ -20,11 +20,12 @@ import fcntl
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Union
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fc_taste import (
@@ -32,6 +33,19 @@ from fc_taste import (
     rank_queued_candidates,
     record_outcome,
 )
+
+RUNS_DIR = Path("/home/guido/civ/runs")
+DEFAULT_ACTIONS_PATH = RUNS_DIR / "redteam_actions.jsonl"
+BUDGET_HALT_LOCK_PATH = RUNS_DIR / "BUDGET_HALT.lock"
+
+VALID_ACTION_STATES = {"OPEN", "IN_PROGRESS", "VERIFIED", "FALSIFIED"}
+ACTION_DEDUPE_STATES = {"OPEN", "IN_PROGRESS", "VERIFIED"}
+ACTION_DEDUPE_WINDOW_SEC = 6 * 3600.0
+DEFAULT_ACTION_TTL_BY_PRIORITY = {
+    "P0": 5400.0,
+    "P1": 10800.0,
+    "P2": 21600.0,
+}
 
 VALID_STATES = {
     "screened_pass",
@@ -150,8 +164,22 @@ def claim_resource(
     pid: Optional[int] = None,
     note: str = "",
     now_ts: Optional[float] = None,
-) -> bool:
-    """Atomically claim a VM or GPU under flock + temp/os.replace. Returns True if acquired."""
+    ignore_budget_halt: bool = False,
+    budget_halt_path: Optional[Path] = None,
+) -> Optional[bool]:
+    """Atomically claim a VM or GPU under flock + temp/os.replace.
+
+    Returns None immediately (refusing claim) when `BUDGET_HALT.lock` exists
+    unless `ignore_budget_halt=True`. Otherwise returns True if acquired, False if contended.
+    """
+    if not ignore_budget_halt:
+        if budget_halt_path is not None:
+            if budget_halt_path.exists():
+                return None
+        else:
+            if BUDGET_HALT_LOCK_PATH.exists() or (claims_dir.parent / "BUDGET_HALT.lock").exists():
+                return None
+
     now_ts = time.time() if now_ts is None else now_ts
     safe = _safe_resource_name(resource)
     claim_path = claims_dir / f"{safe}.json"
@@ -269,6 +297,336 @@ def format_taste_memory_brief(hypotheses_path: Path, max_rows: int = 12) -> str:
     return " | ".join(parts)
 
 
+@contextmanager
+def _actions_lock(actions_path: Path) -> Iterator[None]:
+    """Serialize all redteam_actions.jsonl reads/writes under an exclusive flock."""
+    actions_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = actions_path.parent / f".{actions_path.name}.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def _normalize_finding_hash(finding: str) -> str:
+    norm = " ".join(str(finding or "").lower().split())
+    return hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def _read_actions_collapsed_unlocked(actions_path: Path) -> Dict[str, Dict[str, Any]]:
+    latest: Dict[str, Dict[str, Any]] = {}
+    if not actions_path.exists():
+        return latest
+    for raw in actions_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            rec = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        aid = str(rec.get("action_id", "")).strip()
+        if aid:
+            latest[aid] = rec
+    return latest
+
+
+def _append_jsonl_unlocked(path: Path, rec: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec) + "\n")
+        fh.flush()
+
+
+def open_redteam_action(
+    actions_path: Path,
+    *,
+    source: str,
+    priority: str,
+    category: str,
+    finding: str,
+    source_ref: str = "",
+    waves_at_open: int = 0,
+    ttl_sec: Optional[float] = None,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Flock-safe open of a red-team action with 6h normalized-finding deduplication."""
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    prio = str(priority or "P1").strip().upper()
+    cat = str(category or "SYSTEMS").strip().upper()
+    finding_clean = str(finding or "").strip()
+    if not finding_clean:
+        raise ValueError("finding must be non-empty")
+    fhash = _normalize_finding_hash(finding_clean)
+    eff_ttl = (
+        float(ttl_sec)
+        if ttl_sec is not None
+        else DEFAULT_ACTION_TTL_BY_PRIORITY.get(prio, 10800.0)
+    )
+
+    with _actions_lock(actions_path):
+        latest = _read_actions_collapsed_unlocked(actions_path)
+        for existing in latest.values():
+            st = str(existing.get("state", "")).upper()
+            if st not in ACTION_DEDUPE_STATES:
+                continue
+            existing_hash = str(existing.get("finding_hash") or _normalize_finding_hash(str(existing.get("finding", ""))))
+            if existing_hash != fhash:
+                continue
+            ref_ts = float(existing.get("opened_ts", existing.get("updated_ts", 0.0)) or 0.0)
+            if (now_ts - ref_ts) <= ACTION_DEDUPE_WINDOW_SEC:
+                return existing
+
+        base_id = f"rt_{int(now_ts)}_{fhash[:8]}"
+        action_id = base_id
+        suffix = 1
+        while action_id in latest:
+            action_id = f"{base_id}_{suffix}"
+            suffix += 1
+
+        rec: Dict[str, Any] = {
+            "action_id": action_id,
+            "state": "OPEN",
+            "source": str(source),
+            "priority": prio,
+            "category": cat,
+            "finding": finding_clean,
+            "finding_hash": fhash,
+            "source_ref": str(source_ref),
+            "waves_at_open": int(waves_at_open),
+            "opened_ts": now_ts,
+            "updated_ts": now_ts,
+            "due_ts": now_ts + max(0.0, eff_ttl),
+            "owner": "",
+            "plan": "",
+            "note": "",
+        }
+        _append_jsonl_unlocked(actions_path, rec)
+        return rec
+
+
+def list_redteam_actions(
+    actions_path: Path,
+    *,
+    states: Optional[Union[str, Iterable[str]]] = None,
+) -> List[Dict[str, Any]]:
+    """Collapse latest row per action_id, optionally filtering by state(s)."""
+    if not actions_path.exists():
+        return []
+    state_filter: Optional[set[str]] = None
+    if states is not None:
+        if isinstance(states, str):
+            state_filter = {s.strip().upper() for s in states.split(",") if s.strip()}
+        else:
+            state_filter = {str(s).strip().upper() for s in states if str(s).strip()}
+    with _actions_lock(actions_path):
+        latest = _read_actions_collapsed_unlocked(actions_path)
+    out = list(latest.values())
+    if state_filter is not None:
+        out = [r for r in out if str(r.get("state", "")).upper() in state_filter]
+    return out
+
+
+def get_overdue_p0_actions(actions_path: Path, now_ts: Optional[float] = None) -> List[Dict[str, Any]]:
+    """Return all OPEN or IN_PROGRESS P0 actions whose due_ts <= now_ts."""
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    if not actions_path.exists():
+        return []
+    active = list_redteam_actions(actions_path, states=("OPEN", "IN_PROGRESS"))
+    return [
+        a for a in active
+        if str(a.get("priority", "")).upper() == "P0"
+        and float(a.get("due_ts", float("inf"))) <= now_ts
+    ]
+
+
+def claim_redteam_action(
+    actions_path: Path,
+    action_id: str,
+    owner: str,
+    plan: str = "",
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Transition an action to IN_PROGRESS under flock."""
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    with _actions_lock(actions_path):
+        latest = _read_actions_collapsed_unlocked(actions_path)
+        prev = latest.get(action_id)
+        if prev is None:
+            raise KeyError(f"Red-team action {action_id!r} not found in {actions_path}")
+        rec = dict(prev)
+        rec["state"] = "IN_PROGRESS"
+        rec["owner"] = str(owner)
+        rec["plan"] = str(plan)
+        rec["claimed_ts"] = now_ts
+        rec["updated_ts"] = now_ts
+        _append_jsonl_unlocked(actions_path, rec)
+        return rec
+
+
+def _verify_git_commit(commit: str, repo_dir: Optional[Path] = None) -> bool:
+    c = str(commit or "").strip()
+    if not c:
+        return False
+    candidates: List[Optional[str]] = []
+    if repo_dir is not None:
+        candidates.append(str(repo_dir))
+    candidates.append(str(Path(__file__).resolve().parents[1]))
+    candidates.append(None)
+    seen: set = set()
+    for cwd in candidates:
+        if cwd in seen:
+            continue
+        seen.add(cwd)
+        try:
+            res = subprocess.run(
+                ["git", "cat-file", "-e", c],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if res.returncode == 0:
+                return True
+        except (subprocess.TimeoutExpired, OSError):
+            continue
+    return False
+
+
+def _verify_artifact_nonempty(artifact: str, repo_dir: Optional[Path] = None) -> bool:
+    a = str(artifact or "").strip()
+    if not a:
+        return False
+    p = Path(a)
+    if not p.is_absolute() and repo_dir is not None:
+        cand = repo_dir / p
+        if cand.exists():
+            p = cand
+    try:
+        return p.is_file() and p.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _verify_ledger_wave(ledger_wave: str, ledger_path: Path) -> bool:
+    lw = str(ledger_wave or "").strip()
+    if not lw or not ledger_path.exists():
+        return False
+    for raw in ledger_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and str(obj.get("wave_id", "")).strip() == lw:
+            return True
+    return False
+
+
+def verify_redteam_action(
+    actions_path: Path,
+    action_id: str,
+    *,
+    commit: str = "",
+    artifact: str = "",
+    ledger_wave: str = "",
+    ledger_path: Optional[Path] = None,
+    delta: Any = None,
+    note: str = "",
+    repo_dir: Optional[Path] = None,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Verify action via real git commit, non-empty artifact file, or existing ledger_wave."""
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    eff_ledger = ledger_path if ledger_path is not None else (actions_path.parent / "lab_velocity_ledger.jsonl")
+    eff_repo = repo_dir if repo_dir is not None else actions_path.parent
+
+    verified_via: List[str] = []
+    if commit and _verify_git_commit(commit, repo_dir=eff_repo):
+        verified_via.append(f"commit:{commit}")
+    if artifact and _verify_artifact_nonempty(artifact, repo_dir=eff_repo):
+        verified_via.append(f"artifact:{artifact}")
+    if ledger_wave and _verify_ledger_wave(ledger_wave, eff_ledger):
+        verified_via.append(f"ledger_wave:{ledger_wave}")
+
+    if not verified_via:
+        raise ValueError(
+            f"Cannot verify action {action_id!r}: provide a valid git commit (`git cat-file -e`), "
+            "an existing non-empty artifact file, or an existing ledger_wave in the ledger."
+        )
+
+    with _actions_lock(actions_path):
+        latest = _read_actions_collapsed_unlocked(actions_path)
+        prev = latest.get(action_id)
+        if prev is None:
+            raise KeyError(f"Red-team action {action_id!r} not found in {actions_path}")
+        rec = dict(prev)
+        rec["state"] = "VERIFIED"
+        rec["commit"] = str(commit)
+        rec["artifact"] = str(artifact)
+        rec["ledger_wave"] = str(ledger_wave)
+        rec["verified_via"] = verified_via
+        rec["delta"] = delta
+        rec["note"] = str(note)
+        rec["verified_ts"] = now_ts
+        rec["updated_ts"] = now_ts
+        _append_jsonl_unlocked(actions_path, rec)
+        return rec
+
+
+def falsify_redteam_action(
+    actions_path: Path,
+    action_id: str,
+    *,
+    mechanism_tag: str,
+    summary: str,
+    evidence: str,
+    retry_requires: str = "New evidence",
+    hypotheses_path: Optional[Path] = None,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Append FALSIFIED row to experiments/hypotheses.jsonl and mark action FALSIFIED."""
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    eff_hyp = hypotheses_path if hypotheses_path is not None else DEFAULT_HYPOTHESES_PATH
+
+    with _actions_lock(actions_path):
+        latest = _read_actions_collapsed_unlocked(actions_path)
+        prev = latest.get(action_id)
+        if prev is None:
+            raise KeyError(f"Red-team action {action_id!r} not found in {actions_path}")
+
+        hyp_row: Dict[str, Any] = {
+            "id": f"falsified_{action_id}_{int(now_ts)}",
+            "kind": "FALSIFIED",
+            "mechanism_tag": str(mechanism_tag),
+            "verdict": "FALSIFIED",
+            "action_id": action_id,
+            "summary": str(summary),
+            "evidence": str(evidence),
+            "retry_requires": str(retry_requires),
+            "ts": now_ts,
+        }
+        _append_jsonl_unlocked(eff_hyp, hyp_row)
+
+        rec = dict(prev)
+        rec["state"] = "FALSIFIED"
+        rec["mechanism_tag"] = str(mechanism_tag)
+        rec["summary"] = str(summary)
+        rec["evidence"] = str(evidence)
+        rec["retry_requires"] = str(retry_requires)
+        rec["falsified_ts"] = now_ts
+        rec["updated_ts"] = now_ts
+        _append_jsonl_unlocked(actions_path, rec)
+        return rec
+
+
 def enqueue_candidate(
     queue_path: Path,
     *,
@@ -283,6 +641,10 @@ def enqueue_candidate(
     checkpoint_sha256: str = "",
     hypothesis_id: str = "",
     mechanism_tag: str = "",
+    paradigm_family: str = "",
+    val_mean_sub_kl: Optional[float] = None,
+    anchor_mode: str = "",
+    actions_path: Optional[Path] = None,
     override_reason: str = "",
     pred_p_pass: Optional[float] = None,
     pred_delta_elo: Optional[float] = None,
@@ -296,26 +658,55 @@ def enqueue_candidate(
 ) -> Dict[str, Any]:
     """Append a durable promotion-queue record (compaction-proof handoff).
 
-    If `hypotheses_path` is provided and `mechanism_tag` matches a recorded `DEAD_END`,
-    `override_reason` is required (prevents silently repeating falsified ideas).
-    When `state` is in `ACTIVE_GATE_STATES` (`running_virgin` / `running_rep2`),
-    stores `pid` and `expires_ts` (`now_ts + ttl_sec`, default 3600s) so crashed
-    gates can be automatically reaped and requeued.
+    If `hypotheses_path` is provided and `mechanism_tag` or `paradigm_family` matches a recorded
+    `DEAD_END`, `override_reason` is required (prevents silently repeating falsified ideas).
+    If `paradigm_family == "offline_1step_frozen_ref"` and `actions_path` has any overdue P0 action,
+    raises `ValueError` unless `override_reason` is provided (recording a `BYPASS_ATTEMPT` note).
     """
     if state not in VALID_STATES:
         raise ValueError(f"Invalid candidate state {state!r}; expected one of {sorted(VALID_STATES)}")
-    if hypotheses_path is not None and mechanism_tag:
-        dead_matches = [
-            r for r in load_hypotheses(hypotheses_path)
-            if r.get("verdict") == "DEAD_END" and r.get("mechanism_tag") == mechanism_tag
-        ]
-        if dead_matches and not override_reason.strip():
-            ids = [str(r.get("id")) for r in dead_matches]
-            raise ValueError(
-                f"mechanism_tag={mechanism_tag!r} matches DEAD_END {ids} in {hypotheses_path}; "
-                "provide explicit --override-reason citing what structurally changed."
-            )
     now_ts = time.time() if now_ts is None else float(now_ts)
+
+    if hypotheses_path is not None and (mechanism_tag or paradigm_family):
+        hyps = load_hypotheses(hypotheses_path)
+        if mechanism_tag:
+            dead_matches = [
+                r for r in hyps
+                if r.get("verdict") == "DEAD_END" and r.get("mechanism_tag") == mechanism_tag
+            ]
+            if dead_matches and not override_reason.strip():
+                ids = [str(r.get("id")) for r in dead_matches]
+                raise ValueError(
+                    f"mechanism_tag={mechanism_tag!r} matches DEAD_END {ids} in {hypotheses_path}; "
+                    "provide explicit --override-reason citing what structurally changed."
+                )
+        if paradigm_family:
+            dead_pfam = [
+                r for r in hyps
+                if r.get("verdict") == "DEAD_END" and str(r.get("paradigm_family", "")).strip() == paradigm_family
+            ]
+            if dead_pfam and not override_reason.strip():
+                ids = [str(r.get("id")) for r in dead_pfam]
+                raise ValueError(
+                    f"paradigm_family={paradigm_family!r} matches DEAD_END {ids} in {hypotheses_path}; "
+                    "provide explicit --override-reason citing what structurally changed."
+                )
+
+    eff_note = str(note or "")
+    bypass_attempt = False
+    if paradigm_family == "offline_1step_frozen_ref" and actions_path is not None:
+        overdue_p0 = get_overdue_p0_actions(actions_path, now_ts=now_ts)
+        if overdue_p0:
+            ids = [str(a.get("action_id")) for a in overdue_p0]
+            if not override_reason.strip():
+                raise ValueError(
+                    f"Blocked enqueue of paradigm_family='offline_1step_frozen_ref': overdue P0 redteam_actions {ids}. "
+                    "Verify/falsify overdue P0 actions first or provide explicit --override-reason."
+                )
+            bypass_attempt = True
+            bypass_tag = f"BYPASS_ATTEMPT overdue_p0={ids} reason={override_reason.strip()}"
+            eff_note = f"{eff_note} | {bypass_tag}".strip(" |")
+
     rec: Dict[str, Any] = {
         "candidate_id": candidate_id,
         "checkpoint_path": checkpoint_path,
@@ -327,14 +718,19 @@ def enqueue_candidate(
         "owner": owner,
         "hypothesis_id": hypothesis_id,
         "mechanism_tag": mechanism_tag,
+        "paradigm_family": paradigm_family,
+        "val_mean_sub_kl": val_mean_sub_kl,
+        "anchor_mode": anchor_mode,
         "override_reason": override_reason,
         "pred_p_pass": pred_p_pass,
         "pred_delta_elo": pred_delta_elo,
         "predicted_effect": predicted_effect,
         "screen_metrics": screen_metrics or {},
-        "note": note,
+        "note": eff_note,
         "updated_ts": now_ts,
     }
+    if bypass_attempt:
+        rec["bypass_attempt"] = True
     if state in ACTIVE_GATE_STATES:
         rec["pid"] = pid
         rec["expires_ts"] = (
@@ -387,6 +783,9 @@ def transition_candidate(
         owner=owner or str(prev.get("owner", "")),
         hypothesis_id=str(prev.get("hypothesis_id", "")),
         mechanism_tag=str(prev.get("mechanism_tag", "")),
+        paradigm_family=str(prev.get("paradigm_family", "")),
+        val_mean_sub_kl=prev.get("val_mean_sub_kl"),
+        anchor_mode=str(prev.get("anchor_mode", "")),
         override_reason=str(prev.get("override_reason", "")),
         pred_p_pass=prev.get("pred_p_pass"),
         pred_delta_elo=prev.get("pred_delta_elo"),
@@ -500,9 +899,10 @@ def summarize_candidate_queue(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Atomic VM/GPU claims & durable candidate promotion queue")
-    ap.add_argument("--claims-dir", type=Path, default=Path("/home/guido/civ/runs/claims"))
-    ap.add_argument("--queue-path", type=Path, default=Path("/home/guido/civ/runs/candidates.jsonl"))
+    ap = argparse.ArgumentParser(description="Atomic VM/GPU claims, candidate promotion queue & red-team action log")
+    ap.add_argument("--claims-dir", type=Path, default=RUNS_DIR / "claims")
+    ap.add_argument("--queue-path", type=Path, default=RUNS_DIR / "candidates.jsonl")
+    ap.add_argument("--actions-path", type=Path, default=DEFAULT_ACTIONS_PATH)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_c = sub.add_parser("claim", help="Atomically claim a VM or GPU")
@@ -511,6 +911,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_c.add_argument("--ttl", type=float, default=1800.0)
     p_c.add_argument("--pid", type=int, default=None)
     p_c.add_argument("--note", default="")
+    p_c.add_argument("--ignore-budget-halt", action="store_true")
 
     p_r = sub.add_parser("release", help="Release a VM or GPU claim")
     p_r.add_argument("resource")
@@ -533,6 +934,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_e.add_argument("--owner", default="orchestrator")
     p_e.add_argument("--hypothesis-id", default="")
     p_e.add_argument("--mechanism-tag", default="")
+    p_e.add_argument("--paradigm-family", default="")
+    p_e.add_argument("--val-mean-sub-kl", type=float, default=None)
+    p_e.add_argument("--anchor-mode", default="")
     p_e.add_argument("--override-reason", default="")
     p_e.add_argument("--pred-p-pass", type=float, default=None)
     p_e.add_argument("--pred-delta-elo", type=float, default=None)
@@ -558,10 +962,52 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_q = sub.add_parser("queue", help="Print promotion queue summary JSON")
     p_q.add_argument("--no-requeue-stale", action="store_true", help="Inspect without appending stale-requeue transitions")
 
+    p_ao = sub.add_parser("action-open", help="Open a closed-loop red-team action")
+    p_ao.add_argument("--source", required=True)
+    p_ao.add_argument("--priority", default="P1")
+    p_ao.add_argument("--category", default="SYSTEMS")
+    p_ao.add_argument("--finding", required=True)
+    p_ao.add_argument("--source-ref", default="")
+    p_ao.add_argument("--waves-at-open", type=int, default=0)
+    p_ao.add_argument("--ttl", type=float, default=None)
+
+    p_al = sub.add_parser("action-list", help="List collapsed red-team actions")
+    p_al.add_argument("--states", default=None, help="Comma-separated states filter (OPEN,IN_PROGRESS,VERIFIED,FALSIFIED)")
+
+    p_ac = sub.add_parser("action-claim", help="Claim a red-team action (IN_PROGRESS)")
+    p_ac.add_argument("action_id")
+    p_ac.add_argument("--owner", required=True)
+    p_ac.add_argument("--plan", default="")
+
+    p_av = sub.add_parser("action-verify", help="Verify a red-team action with commit/artifact/ledger_wave")
+    p_av.add_argument("action_id")
+    p_av.add_argument("--commit", default="")
+    p_av.add_argument("--artifact", default="")
+    p_av.add_argument("--ledger-wave", default="")
+    p_av.add_argument("--ledger-path", type=Path, default=None)
+    p_av.add_argument("--delta", default=None)
+    p_av.add_argument("--note", default="")
+
+    p_af = sub.add_parser("action-falsify", help="Falsify a red-team action and log to hypotheses.jsonl")
+    p_af.add_argument("action_id")
+    p_af.add_argument("--mechanism-tag", required=True)
+    p_af.add_argument("--summary", required=True)
+    p_af.add_argument("--evidence", required=True)
+    p_af.add_argument("--retry-requires", default="New evidence")
+    p_af.add_argument("--hypotheses-path", type=Path, default=DEFAULT_HYPOTHESES_PATH)
+
     args = ap.parse_args(argv)
     if args.cmd == "claim":
-        ok = claim_resource(args.claims_dir, args.resource, args.owner, ttl_sec=args.ttl, pid=args.pid, note=args.note)
-        print(json.dumps({"claimed": ok, "resource": args.resource, "owner": args.owner}))
+        ok = claim_resource(
+            args.claims_dir,
+            args.resource,
+            args.owner,
+            ttl_sec=args.ttl,
+            pid=args.pid,
+            note=args.note,
+            ignore_budget_halt=args.ignore_budget_halt,
+        )
+        print(json.dumps({"claimed": bool(ok), "budget_halted": ok is None, "resource": args.resource, "owner": args.owner}))
         return 0 if ok else 1
     if args.cmd == "release":
         ok = release_claim(args.claims_dir, args.resource, owner=args.owner)
@@ -586,6 +1032,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             owner=args.owner,
             hypothesis_id=args.hypothesis_id,
             mechanism_tag=args.mechanism_tag,
+            paradigm_family=args.paradigm_family,
+            val_mean_sub_kl=args.val_mean_sub_kl,
+            anchor_mode=args.anchor_mode,
+            actions_path=args.actions_path if args.actions_path.exists() else None,
             override_reason=args.override_reason,
             pred_p_pass=args.pred_p_pass,
             pred_delta_elo=args.pred_delta_elo,
@@ -616,6 +1066,51 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
     if args.cmd == "queue":
         print(json.dumps(summarize_candidate_queue(args.queue_path, auto_requeue_stale=not args.no_requeue_stale), indent=2))
+        return 0
+    if args.cmd == "action-open":
+        rec = open_redteam_action(
+            args.actions_path,
+            source=args.source,
+            priority=args.priority,
+            category=args.category,
+            finding=args.finding,
+            source_ref=args.source_ref,
+            waves_at_open=args.waves_at_open,
+            ttl_sec=args.ttl,
+        )
+        print(json.dumps(rec, indent=2))
+        return 0
+    if args.cmd == "action-list":
+        print(json.dumps(list_redteam_actions(args.actions_path, states=args.states), indent=2))
+        return 0
+    if args.cmd == "action-claim":
+        rec = claim_redteam_action(args.actions_path, args.action_id, args.owner, plan=args.plan)
+        print(json.dumps(rec, indent=2))
+        return 0
+    if args.cmd == "action-verify":
+        rec = verify_redteam_action(
+            args.actions_path,
+            args.action_id,
+            commit=args.commit,
+            artifact=args.artifact,
+            ledger_wave=args.ledger_wave,
+            ledger_path=args.ledger_path,
+            delta=args.delta,
+            note=args.note,
+        )
+        print(json.dumps(rec, indent=2))
+        return 0
+    if args.cmd == "action-falsify":
+        rec = falsify_redteam_action(
+            args.actions_path,
+            args.action_id,
+            mechanism_tag=args.mechanism_tag,
+            summary=args.summary,
+            evidence=args.evidence,
+            retry_requires=args.retry_requires,
+            hypotheses_path=args.hypotheses_path,
+        )
+        print(json.dumps(rec, indent=2))
         return 0
     return 1
 
