@@ -50,13 +50,13 @@ class HarnessConfig:
     gcp_project: str = "reinforcenow"
     poll_interval_sec: int = 300  # 5 min heartbeat
     idle_nudge_min: float = 5.0
-    plateau_min: float = 90.0
+    plateau_min: float = 60.0
     plateau_zero_promo_waves: int = 2
-    council_interval_min: float = 90.0
+    council_interval_min: float = 60.0
     target_screens_per_hr: float = 6.0
-    min_active_tracks: int = 3
+    min_active_tracks: int = 5
     min_idle_vms_for_alarm: int = 6
-    alarm_cooldown_min: float = 35.0
+    alarm_cooldown_min: float = 30.0
     budget_reserve_usd: float = 20.0
     total_budget_usd: float = 150.0
 
@@ -370,13 +370,14 @@ def format_intervention_message(
         peer_list = ", ".join(f"{k}={v}" for k, v in sorted(peer_files.items()))
         peer_note = f" READ EXTERNAL PEER CRITIQUE(S) FIRST: {peer_list} — you MUST address every challenge with ACCEPT or FALSIFIED(measured). "
     action_tail = (
-        f"{peer_note}SPAWN 3 READ-ONLY COUNCIL SUBAGENTS IN PARALLEL NOW: "
+        f"{peer_note}SPAWN 4 READ-ONLY ADVERSARIAL & SCOUT SUBAGENTS IN PARALLEL NOW (target 8-10 total agents: 5-6 disjoint experiment tracks + 3-4 critics/scouts): "
         "(1) Red-Team Skeptic & Forecast Killer (flag unmeasured forecasts, bloat, slow loops), "
-        "(2) Bug/Signal/Blind-Spot Hunter (inspect latest losses, per-subsystem KL drift, cp_leak, cap_risk, bankruptcy), "
-        "(3) SOTA Online Research & 10x Speedup Scout (search latest RL/Civ/GPU/systems ideas + propose a <$0.10 Gate-0 test). "
-        "Log ACCEPT or FALSIFIED(measured) for each in runs/harness_decisions.jsonl and execute immediately!"
+        "(2) Bug & Training-Signal Hunter (audit loss logs, per-subsystem KL drift, cp_leak, cap_risk, bankruptcy), "
+        "(3) Per-Loss Gameplay Forensics Agent (read actual Deity/King losses to uncover new blind spots), "
+        "(4) SOTA Online Research & 10x Speedup Scout (search latest RL/Civ/GPU/systems ideas + propose a <$0.10 Gate-0 test). "
+        "Log ACCEPT or FALSIFIED(measured) for every challenge in runs/harness_decisions.jsonl and execute immediately!"
         if needs_council
-        else "Act immediately per docs/controller_harness.md (4-Slot Portfolio: Slot 1 fc_gpu_batch_triage+fc_fast_loop >=6 screens/hr, Slot 2 structural breakthrough — subsystem_adapters / fc_backwards_curriculum / fc_value_guided_search, Slot 3 velocity speedup, Slot 4 background virgin gate). Log action in runs/harness_decisions.jsonl and do not pause."
+        else "Scale up immediately per docs/controller_harness.md (8-10 Agent Sweet Spot: 5-6 disjoint experiment tracks across our 14 Spot CPU VMs + A100/L4 — [1] Fast Screen Factory fc_gpu_batch_triage+fc_fast_loop >=6 screens/hr, [2] Interference/Adapters subsystem_adapters, [3] Backwards Curriculum fc_backwards_curriculum E->M->O, [4] Value-Guided Search fc_value_guided_search, [5] 6-Seat Self-Play PFSP, [6] Velocity/Engine Speedup — plus 3-4 read-only adversarial/bug/forensics/SOTA critics). Log action in runs/harness_decisions.jsonl and do not pause."
     )
     return (
         f"[HARNESS WATCHDOG {kinds}] Fleet={len(snap.running_cpu_vms)}run/{len(snap.terminated_cpu_vms)}idle CPU, "

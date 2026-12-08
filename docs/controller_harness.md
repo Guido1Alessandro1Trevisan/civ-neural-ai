@@ -17,16 +17,23 @@
 
 ---
 
-## 1. Permanent 4-Slot Portfolio (Never 100% Incremental Tuning)
+## 1. Permanent 8–10 Agent Portfolio (5–6 Disjoint Tracks + 3–4 Adversarial Critics)
 
-`civ5-controller` MUST keep **4 disjoint portfolio slots** active whenever budget > `$20`, rather than slipping back into 1 sequential tuning wave:
+`civ5-controller` (`e2-standard-4`, 14 GiB free RAM, 0.4 load) MUST maintain **8–10 concurrent agents** whenever budget > `$20` rather than slipping back into 1–2 slow sequential waves:
 
-| Slot | Mission | Hard Rules |
-| :--- | :--- | :--- |
-| **Slot 1 — Fast Screen Factory** | Run `fc_gpu_batch_triage.py` + `fc_fast_loop.py` continuously on harvested data (Tracks A/B/C/D + Backwards Curriculum). | Target **`>= 6` completed real-Civ-V screens/hr** (~10 min per batched cycle). Reuse warm GPU sessions (6–12 variants/boot) & warm CPU pools + cached `Arm D` baselines. Report 3 counts every screen: **(1) bankruptcy delta, (2) capitals saved/lost, (3) official wins delta**. |
-| **Slot 2 — Permanent Breakthrough Track** | **Forbidden from doing minor hyperparam tweaks.** Must always push a structural AI leap. | Execution order from current state: **(a)** Wire `SubsystemBalancedLoss` + `StateConditionalSolvencyAnchor` into live GPU sweeps → **(b)** Run `fc_backwards_curriculum.py` Stage E → M → O → **(c)** Run `fc_value_guided_search.py` on Deity losses → **(d)** Wire `.cvfc v2` `SubsystemAdapterWrapper` into C++14 `CivFullControlNet.h` (verified `0.000e+00` parity) & test `+1` Transformer depth (`fc_depth_expansion.py`). |
-| **Slot 3 — Permanent Velocity Track** | Always attack the #1 wall-clock bottleneck from the last 2 hours. | Triggered whenever `screens/hr < 6`, idle VMs > 4, or any stage consumes `>20%` of cycle wall time. Must benchmark every speedup on matched workloads (`v22` `perf` GPU-hotspot gate, larger GPU batches, warm worker pools, shorter screens, cached baselines). |
-| **Slot 4 — Background Virgin Promotion Gate** | Strict integrity gate (`cp_leak = 0`, globally unused virgin panels `899401+`, 2nd-seed replication). | Runs **only in the background** for variants that beat `Arm D` on Slot 1 fast screens — **never blocks Slots 1–3** and never wastes 180 full games on unscreened ideas. |
+### 5–6 Disjoint Experiment / Engineering Tracks (zero file/VM overlap across our 14 Spot CPU VMs + A100/L4)
+1. **Track 1 — Fast Screen Factory (`fc_gpu_batch_triage.py` + `fc_fast_loop.py`):** Target **`>= 6` real-Civ-V screens/hr** (6–12 variants per warm A100 boot → 3–6 min warm-CPU screens vs cached `Arm D` baselines; 3 counts: bankruptcy / capitals / wins).
+2. **Track 2 — Interference & Adapter Architecture (`subsystem_adapters.py`):** Wire `SubsystemBalancedLoss` + `StateConditionalSolvencyAnchor` (`.cvfc v1` immediate) and build C++14 `.cvfc v2` zero-init per-subsystem + FoW `threat_probe` adapters (`52×–963×` less interference) + `+1` depth tests (`fc_depth_expansion.py`).
+3. **Track 3 — Backwards Curriculum (`fc_backwards_curriculum.py`):** Short-horizon `Stage E (T210→320 Space)` → `Stage M (T110→220 Rationalism/Scientists)` → `Stage O (T15→120 Deity Survival & Opening)`.
+4. **Track 4 — Value-Guided Search & Deity Openings (`fc_value_guided_search.py`):** Pinpoint exact `ΔV` / `cap_risk` turning points + 2-stage beam pruning (`6.86×` search speedup).
+5. **Track 5 — 6-Seat All-Neural Self-Play PFSP League:** Full 360T 6-seat games (`100%` win variance, strict map-grouped splits, mixing `Arm D` vs latest challengers).
+6. **Track 6 — Velocity & Background Virgin Promotion Gate:** Hunts the #1 wall-clock bottleneck (`v22` `perf` GPU offload gate, warm pools, caching) AND runs full 180-game virgin Turn-0 promotion + 2nd-seed replication **strictly in the background** for fast-screen winners only.
+
+### 3–4 Dedicated Adversarial & Scout Agents (read-only, `$0` extra VM cost, 60-min cadence)
+1. **External Peer Skeptic (`codex exec` + auto-detected `claude -p`):** Independent non-Gemini model family auditing raw ledger metrics & killing unmeasured forecasts.
+2. **Bug & Training-Signal Hunter:** Audits latest loss logs, `policy_drift_by_subsystem`, `cp_leak`, `cap_risk`, `ss_parts_added`, and bankruptcy regressions before the next wave wastes compute.
+3. **Per-Loss Gameplay Forensics Agent:** Reads actual Deity/King losses to turn real gameplay failures into concrete training/architecture hypotheses.
+4. **Online SOTA Research & 10× Speedup Scout:** Searches latest RL, game-AI, and GPU/systems techniques and proposes `<$0.10` Gate-0 measurements.
 
 ---
 
@@ -40,14 +47,11 @@
 
 ---
 
-## 3. Built-In Adversarial "Red-Team Critic" (Every 90 Minutes)
+## 3. Built-In Cross-Model Adversarial Council (Every 60 Minutes, Enforced by `fc_controller_harness.py`)
 
-To replace manual external second opinions, `civ5-controller` runs a **read-only adversarial Red-Team Critic subagent every 90 minutes** (via `schedule` or completion hook). The Critic reads **only raw ground-truth metrics** (`lab_velocity_ledger.jsonl`, running GCP VMs, `screens/hr`, `virgin_evals/hr`, Elo delta, per-subsystem drift, wall-clock breakdown) and MUST file **exactly 3 brutal challenges**:
-1. **Unmeasured Forecast Check:** *What claim or assumption are we taking on faith without a `<$0.10` matched measurement on the current `v22` binary?*
-2. **Velocity & Utilization Check:** *Where did the last 90 minutes of wall-clock time go, why are any provisioned VMs/GPUs idle or churning cold boots, and what single change cuts time-per-idea by `2×–5×` next?*
-3. **Plateau & Architecture Check:** *Did Elo actually rise? If not, what specific architectural or algorithmic failure caused the plateau, and why will the next Slot 2 experiment fix it rather than repeat a narrow tweak?*
-
-**Hard Rule:** The orchestrator MUST either **execute** each valid challenge immediately or **falsify it with a real measurement** — never dismiss a challenge with prose.
+To replace manual external second opinions, `scripts/fc_controller_harness.py` runs continuously in `tmux` session `harness-watchdog` on `civ5-controller` (polling every 5 minutes) and automatically triggers a **60-minute Cross-Model Adversarial Council** (or immediately on `PLATEAU_BREAKER` after 60 min / 2 zero-promotion waves):
+- Automatically runs **`codex exec --sandbox read-only`** (and **`claude -p`** once installed/authenticated) against live metrics and saves critiques to `runs/council_critiques/`.
+- Forces `civ5-controller` to spawn the **4 read-only Adversarial & Scout subagents** and log `ACCEPT` or `FALSIFIED(measured)` for every challenge in `runs/harness_decisions.jsonl` — never dismissing a challenge with prose.
 
 ---
 

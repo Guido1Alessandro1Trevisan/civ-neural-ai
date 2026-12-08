@@ -63,7 +63,7 @@ def test_plateau_breaker_triggers_council_and_respects_budget_floor():
     assert "PLATEAU_BREAKER" in kinds
     assert "COUNCIL_CHECKPOINT" not in kinds  # Plateau breaker subsumes scheduled council
     msg = format_intervention_message(trigs, snap, cfg)
-    assert "3 READ-ONLY COUNCIL SUBAGENTS" in msg
+    assert "4 READ-ONLY ADVERSARIAL & SCOUT SUBAGENTS" in msg
 
     # Hard budget reserve floor ($20 remaining) disables all spend triggers
     broke_snap = _make_snap(recent_zero_promo_streak=4, minutes_since_last_promotion=200.0, total_spend_usd=131.0)
