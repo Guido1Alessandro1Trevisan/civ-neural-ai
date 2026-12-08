@@ -220,3 +220,35 @@ def test_parse_tmux_status():
     idle_pane = ">\n──────────────────────────────────────────\nGemini 4 Neon · high"
     p2 = parse_tmux_status(idle_pane)
     assert p2["controller_idle_at_prompt"] is True
+
+
+def test_dead_session_stops_orphans_and_auto_revives_with_cooldown(tmp_path: Path):
+    cfg = HarnessConfig(
+        repo_dir=tmp_path,
+        ledger_path=tmp_path / "l.jsonl",
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "candidates.jsonl",
+        state_path=tmp_path / "s.json",
+        decisions_path=tmp_path / "d.jsonl",
+    )
+    revive_calls = []
+    r1 = run_once(
+        cfg,
+        session_alive_fn=lambda _: False,
+        cleanup_orphans_fn=lambda _: ["civ5-rl-big-e4"],
+        revive_fn=lambda _: (revive_calls.append(1) or True),
+    )
+    assert r1["session_missing"] is True
+    assert r1["stopped_orphans"] == ["civ5-rl-big-e4"]
+    assert r1["injected"] is True
+    assert len(revive_calls) == 1
+
+    # Immediate second dead-session check respects 15-min revive cooldown (no boot-loop!)
+    r2 = run_once(
+        cfg,
+        session_alive_fn=lambda _: False,
+        cleanup_orphans_fn=lambda _: [],
+        revive_fn=lambda _: (revive_calls.append(1) or True),
+    )
+    assert r2["injected"] is False
+    assert len(revive_calls) == 1

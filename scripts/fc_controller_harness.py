@@ -546,6 +546,61 @@ def tmux_session_alive(tmux_session: str) -> bool:
     return res.returncode == 0
 
 
+def stop_unclaimed_running_workers(cfg: HarnessConfig) -> List[str]:
+    """Stop any running worker VMs that have no live claim when the civ session has died."""
+    claims = list_active_claims(cfg.claims_dir, purge_expired=True)
+    gcloud_cmd = [
+        "gcloud", "compute", "instances", "list",
+        f"--project={cfg.gcp_project}",
+        "--filter=status=RUNNING",
+        "--format=json(name,zone)",
+    ]
+    if cfg.gcp_account:
+        gcloud_cmd.insert(4, f"--account={cfg.gcp_account}")
+    raw = _run_cmd(gcloud_cmd, timeout=25)
+    stopped: List[str] = []
+    try:
+        vms = json.loads(raw) if raw.strip() else []
+    except json.JSONDecodeError:
+        vms = []
+    for vm in vms:
+        name = str(vm.get("name", ""))
+        zone = str(vm.get("zone", "")).rsplit("/", 1)[-1]
+        if not name or name == "civ5-controller" or name in claims:
+            continue
+        stop_cmd = ["gcloud", "compute", "instances", "stop", name, f"--zone={zone}", f"--project={cfg.gcp_project}", "--quiet"]
+        if cfg.gcp_account:
+            stop_cmd.insert(5, f"--account={cfg.gcp_account}")
+        subprocess.run(stop_cmd, capture_output=True, timeout=120, check=False)
+        stopped.append(name)
+    return stopped
+
+
+def revive_tmux_civ_session(cfg: HarnessConfig) -> bool:
+    """Automatically restart the autonomous agy civ session after an unexpected crash."""
+    agy_bin = shutil.which("agy") or "/home/guido/.local/bin/agy"
+    if not Path(agy_bin).exists():
+        return False
+    res = subprocess.run(
+        ["tmux", "new-session", "-d", "-s", cfg.tmux_session, "-c", str(cfg.repo_dir), f"{agy_bin} --dangerously-skip-permissions"],
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return False
+    time.sleep(5.0)
+    resume_prompt = (
+        "/goal Auto-revived by harness-watchdog after previous session exited unexpectedly. "
+        "Read ~/REMOTE_HANDOFF.md, docs/controller_harness.md, runs/taste_scorecard.md, "
+        "runs/candidates.jsonl, and experiments/hypotheses.jsonl immediately. "
+        "Resume the highest-priority in-flight work (screen/virgin-gate any ready checkpoints, "
+        "drain queued promotions first, keep 4-6 parallel tracks on Model='inherit' -> Gemini 4 Neon high, "
+        "atomic fc_lab_coord.py VM claims, unconditional finally: VM auto-stop, and $20 budget reserve floor)."
+    )
+    inject_tmux_message(cfg.tmux_session, resume_prompt)
+    return True
+
+
 def run_once(
     cfg: HarnessConfig,
     dry_run: bool = False,
@@ -553,18 +608,45 @@ def run_once(
     inject_fn: Optional[Callable[[str, str], None]] = None,
     peer_critique_fn: Optional[Callable[[LabSnapshot, Sequence[Dict[str, Any]], HarnessConfig], Dict[str, str]]] = None,
     session_alive_fn: Optional[Callable[[str], bool]] = None,
+    revive_fn: Optional[Callable[[HarnessConfig], bool]] = None,
+    cleanup_orphans_fn: Optional[Callable[[HarnessConfig], List[str]]] = None,
 ) -> Dict[str, Any]:
     if not dry_run and snapshot_fn is None:
         alive = (session_alive_fn or tmux_session_alive)(cfg.tmux_session)
         if not alive:
-            # Never call Claude/Codex or loop errors when the target tmux session is gone!
+            # Never spam Claude/Codex on a dead session; clean orphan VMs & auto-revive (max 1x / 15 min)
+            now_ts = time.time()
+            st: Dict[str, Any] = {}
+            if cfg.state_path.exists():
+                try:
+                    st = json.loads(cfg.state_path.read_text(encoding="utf-8"))
+                except json.JSONDecodeError:
+                    st = {}
+            last_revive = float(st.get("last_fired", {}).get("AUTO_REVIVE", 0.0) or 0.0)
+            stopped_orphans = (cleanup_orphans_fn or stop_unclaimed_running_workers)(cfg)
+            revived = False
+            if (now_ts - last_revive) >= 15 * 60.0:
+                revived = (revive_fn or revive_tmux_civ_session)(cfg)
+                if revived:
+                    st.setdefault("last_fired", {})["AUTO_REVIVE"] = now_ts
+                    cfg.state_path.parent.mkdir(parents=True, exist_ok=True)
+                    cfg.state_path.write_text(json.dumps(st, indent=2), encoding="utf-8")
+                    cfg.decisions_path.parent.mkdir(parents=True, exist_ok=True)
+                    with cfg.decisions_path.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({
+                            "ts": now_ts,
+                            "event": "WATCHDOG_AUTO_REVIVE",
+                            "stopped_orphans": stopped_orphans,
+                            "revived": revived,
+                        }) + "\n")
             return {
-                "triggers": [],
-                "injected": False,
+                "triggers": ["AUTO_REVIVE"] if revived else [],
+                "injected": revived,
                 "skipped_queued": False,
                 "session_missing": True,
+                "stopped_orphans": stopped_orphans,
                 "message": "",
-                "snapshot": {"tmux_session_alive": False},
+                "snapshot": {"tmux_session_alive": False, "revived": revived, "stopped_orphans": stopped_orphans},
             }
     snap = (snapshot_fn or collect_live_snapshot)(cfg)
     state: Dict[str, Any] = {}
