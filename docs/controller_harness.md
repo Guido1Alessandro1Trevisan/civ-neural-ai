@@ -62,7 +62,8 @@ To replace manual external second opinions, `scripts/fc_controller_harness.py` r
 
 ---
 
-## 5. Continuous Autonomy Invariant
+## 5. Continuous Autonomy & Model Quality Invariant
 
+- **Always `Gemini 4 Neon · high` (`Model="inherit"`):** Never downgrade subagents to `flash` or `flash_lite`. Every experiment track, engineering agent, and adversarial council subagent MUST inherit the controller's `Gemini 4 Neon · high` model (paired with `codex exec` for cross-model critique).
 - Never stop at an interactive prompt while remaining GCP budget `> $20` and `DEITY_CERTIFIED` (`N = 36` sealed `900001..900036`, Wilson CI low `> 50%`, `cp_leak = 0`) is unmet.
 - Every task/subagent completion immediately dispatches the next queued slot or triggers the Red-Team Critic, with unconditional `finally:` VM auto-stop on every worker and GPU.
