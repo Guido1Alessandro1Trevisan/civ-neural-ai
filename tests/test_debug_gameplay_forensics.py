@@ -402,40 +402,6 @@ class TestDebugGameplayForensics(unittest.TestCase):
             self.assertEqual(len(rep["comparison"]["cohorts"]), 1)
             self.assertAlmostEqual(rep["comparison"]["cohorts"][0]["true_vic_delta"], 100.0, places=5)
 
-    def test_real_wave2_840_games_jsonl_cli(self) -> None:
-        w2 = CIV_ROOT / "experiments" / "wave2_fiveway_t600_records.jsonl"
-        if not w2.is_file():
-            self.skipTest("wave2_fiveway_t600_records.jsonl not present locally")
-
-        with tempfile.TemporaryDirectory() as td:
-            out_md = Path(td) / "wave2_forensics.md"
-            out_json = Path(td) / "wave2_forensics.json"
-            rc = dgf.main([
-                "--input", str(w2),
-                "--compare", "M12_base", "W2_Arm1_Ctrl",
-                "--out-md", str(out_md),
-                "--out-json", str(out_json),
-                "--quiet",
-            ])
-            self.assertEqual(rc, 0)
-            self.assertTrue(out_md.is_file())
-            self.assertTrue(out_json.is_file())
-
-            data = json.loads(out_json.read_text(encoding="utf-8"))
-            self.assertEqual(data["meta"]["total_games"], 840)
-            self.assertLess(data["meta"]["elapsed_sec"], 2.0)
-            self.assertEqual(len(data["meta"]["cohorts"]), 5)
-            self.assertEqual(len(data["meta"]["arms"]), 5)
-            self.assertEqual(len(data["cohort_arm_table"]), 25)
-            self.assertEqual(len(data["overall"]["section_d_failures"]["top5"]), 5)
-            self.assertEqual(len(data["comparison"]["cohorts"]), 5)
-
-            cf = data["overall"]["section_c_war_survival"]["cap_fall_cause_all"]
-            self.assertEqual(sum(cf.values()), 840)
-
-            vb = data["overall"]["section_b_closing_wonder"]["victory_breakdown_all"]
-            self.assertEqual(sum(vb.values()), 840)
-
 
 if __name__ == "__main__":
     unittest.main()

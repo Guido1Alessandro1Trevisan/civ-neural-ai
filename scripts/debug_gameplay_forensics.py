@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Post-Game Gameplay Forensics & Strategic Failure Classifier for Civ 5 Neural AI.
 
-Pure Python stdlib + numpy. Runs in <2s over any eval JSONL (`wave2_fiveway_t600_records.jsonl` /
-`wave3_fiveway_t600_records.jsonl`), any directory of Civ 5 game CSVs (`*_summary.csv` +
+Pure Python stdlib + numpy. Runs in <2s over any Full-Control eval JSONL (`eval_games.jsonl`),
+any directory of Civ 5 game CSVs (`*_summary.csv` +
 `*_events.csv` + optional `*_wars.csv` / `*_cities.csv`), or both combined (enriching JSONL
 cohort summaries with deep turn-by-turn CSV forensics).
 
@@ -83,7 +83,7 @@ _RE_STDOUT_GAME_OVER = re.compile(
 _RE_VICTORY_ID = re.compile(r"victory_id\s*=\s*(-?\d+)", re.IGNORECASE)
 _RE_SEAT_SWAP = re.compile(r"seat(\d+)", re.IGNORECASE)
 
-# Fallback Civ ShortDescription -> original capital city key (mirrors eval_wave3_fiveway.py)
+# Fallback Civ ShortDescription -> original capital city key
 _FALLBACK_CIV_CAPITAL: Dict[str, str] = {
     "TXT_KEY_CIV_AMERICA_SHORT_DESC": "TXT_KEY_CITY_NAME_WASHINGTON",
     "TXT_KEY_CIV_ARABIA_SHORT_DESC": "TXT_KEY_CITY_NAME_MECCA",

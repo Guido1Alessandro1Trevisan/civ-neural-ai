@@ -1,6 +1,6 @@
 """PureCivFormer Unified Transformer, Matched DeepSetsPoolNet Baseline & .cvfc Export.
 
-Implements the exact Multi-Model Training Council Blueprint (`docs/council_training_arch_bc.md`):
+Implements the unified Full-Control Transformer contract (`docs/MODEL_CARD.md`, `docs/full_control_mode_spec.md`):
   1. `PureCivFormer`: ONE single unified pure Transformer with attention (`d_model=128`, ~1.76M
      inference params, zero Community Patch `base_score`, zero specialist networks):
        - World Self-Attention Encoder: 4 layers, 4 heads (`d_head=32`), SwiGLU (`d_ffn=384`),

@@ -40,7 +40,7 @@ __all__ = [
     "multiple_testing_verdict",
 ]
 
-# Civ 5 Vox Populi victory IDs matching `eval_chains.VICTORY_ID_MAP`.
+# Civ 5 BNW victory type IDs (matches CvGameCoreDLL VictoryTypes enum).
 _VICTORY_ID_MAP: Dict[int, str] = {
     0: "Time",
     1: "Space Race",

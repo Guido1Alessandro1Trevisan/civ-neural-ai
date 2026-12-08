@@ -42,4 +42,4 @@ Run a continuous **population of competing hypotheses** through `scripts/fc_cf_e
 - **Exact vanilla BNW rules:** Never sacrifice BNW fidelity for throughput; never conflate simplified GPU scenario speed with faithful BNW throughput.
 - **Zero manual bug discovery:** Run `scripts/fc_subsystem_audit.py` on every new bank/eval; fix engine overrides at the C++ source instead of asking the neural net to learn around broken engine mechanics.
 - **Budget & VM Hygiene:** Stay strictly inside the `$150` GCP budget; unconditionally auto-stop every GPU and Spot CPU worker VM in `finally:` / `trap cleanup EXIT`.
-- **Knowledge Registry:** Log every hypothesis, manifest, code hash, measured speedup, flip rate, CI, rejected idea, and methodological lesson into `experiments/results.jsonl`, `runs/lab_velocity_ledger.jsonl`, and `PROGRESS_LOG.md`.
+- **Knowledge Registry:** Log every hypothesis, manifest, code hash, measured speedup, flip rate, CI, rejected idea, and methodological lesson into `experiments/results.jsonl`, `experiments/hypotheses.jsonl`, and `runs/lab_velocity_ledger.jsonl`.

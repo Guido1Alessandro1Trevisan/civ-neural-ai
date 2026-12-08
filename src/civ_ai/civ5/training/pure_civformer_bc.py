@@ -1,6 +1,6 @@
 """PureCivFormer & DeepSetsPoolNet BC Warm-Start Trainer + Epoch-1 Attention-Wakeup Gate.
 
-Implements Section 3 & Section 4 of `docs/council_training_arch_bc.md`:
+Implements behavioral cloning warm-start for `PureCivFormer` (`docs/full_control_mode_spec.md`):
   - Dual data ingestion:
       1. `FCT1` deduplicated binary trajectory shards (`read_fct1_shard` / `write_fct1_shard`,
          supporting raw `.fct1` and `.fct1.zst` when `zstandard` is installed).
