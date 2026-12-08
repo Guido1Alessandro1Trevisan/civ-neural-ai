@@ -17,8 +17,7 @@ Spawn focused subagents in **disjoint git worktrees** (`../.worktrees/<track>`) 
 | **4. Science & Specialists** | `SUB 0/2/14` counterfactuals | Tech speed, Korea & general specialist allocation, Great Scientist Academies/bulbing |
 | **5. Expansion & Production** | `SUB 1/9` counterfactuals | Settler timing, city placement, worker efficiency, build orders, victory closing |
 | **6. Combat & Diplomacy** | `SUB 4/10/11/12/13` | Early Deity survival, siege tactics, war-bribing, DoFs/RAs, rival victory denial |
-| **7. RL & Ranking Methodology** | `scripts/fc_real_bnw_rl.py`, `fc_gpu_rl_trainer.py` | Hybrid objective `L = L_RL + λ1 L_rank + λ2 L_value + β L_KL` (counterfactual ranking distillation when terminal win variance = 0% + `AdaptiveKLController`) |
-| **8. Progressive `CivRL-GPU`** | `cpp/civrl_gpu/*` | Parallel engineering track using real C++ BNW transitions as a differential oracle (prioritizing Specialists, Trade, Economy, Diplomacy) |
+| **7. RL & Ranking Methodology** | `scripts/fc_real_bnw_rl.py`, `rl_methodology_fixes.py` | Hybrid objective `L = L_RL + λ1 L_rank + λ2 L_value + β L_KL` (turn-level GAE `gamma=0.9985`, K-invariant CF-DPO, moving-anchor KL, SMDP `[PLAN]` PG) |
 | **9. Independent Verification** | `scripts/fc_eval_fleet.py`, `stats_ci.py` | SHA256 binary integrity, `cp_leak = 0`, forced-probe separation, draw-aware paired CIs, Holm-Bonferroni / BH-FDR multiple-testing adjustment, sealed `900k` isolation |
 
 ---

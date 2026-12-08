@@ -319,7 +319,7 @@ def compute_hex_rel_indices(rel_qr: torch.Tensor) -> Tuple[torch.Tensor, torch.T
 # Compact world_side -> Pairwise world_rel LUT (Zero 32 KB/env Buffer!)
 # ============================================================================
 
-# Exact CivRL relation rules matching CivFullControlNet.h:485-505 & civrl_gpu_state.h:
+# Exact CivRL relation rules matching CivFullControlNet.h:485-505:
 #   side encoding: 0=own, 1=war_enemy, 2=peace_civ, 3=neutral/masked
 #   (0,0)->0 (OWN_OWN), (0,1)/(1,0)->1 (OWN_WAR), (1,1)/(2,2)/(0,2)/(2,0)->2 (PEACE/SAME_SIDE),
 #   (1,2)/(2,1)/(3,*)/(*,3)->3 (NEUTRAL)
@@ -344,7 +344,7 @@ def world_side_to_rel_matrix(
     `world_rel [..., L, L]` (int64 in 0..3) using a 4x4 lookup table.
 
     Produces BIT-EXACT identical indices to the materialized `[B, 64, 64]` `world_rel`
-    emitted by `civrl_gpu_state.h` and `bnw_rules.py`, saving 32 KB/env in HBM/rollouts.
+    packed 2-bit relation encoding, saving 32 KB/env in HBM/rollouts.
     """
     side = world_side.to(dtype=torch.long).clamp(0, N_REL_BUCKETS - 1)
     if world_mask is not None:

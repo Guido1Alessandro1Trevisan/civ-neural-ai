@@ -14,16 +14,15 @@ Any coding or ML agent working in this repository **MUST follow these rules auto
 
 ## 1. Slim Single-Stack Architecture
 
-- **Unified Policy (`PureCivFormer` / `.cvfc v1`):** `src/civ_ai/civ5/models/pure_civformer.py` paired 1-to-1 with header-only C++ inference in `cpp/policy/CivFullControlNet.h` and full-control subsystems `cpp/policy/CivFullControl{Core,Diplo,Empire,Player,Teacher,Units}.h`. Single transformer over `L_WORLD=64` entity tokens + variable-`K` candidate scoring + recurrent `[MEM]`/`[PLAN]`.
-- **Native GPU Simulation Core (`cpp/civrl_gpu/`):** Dual Host/Device SoA wavefront kernels (`civrl_gpu_state.h`, `civrl_gpu_kernels.cu`, `civrl_gpu_binding.cpp`, `bnw_extracted_tables.h`) plus Python bridge `src/civ_ai/civ5/civrl_gpu/` and differential oracle `src/civ_ai/civ5/verify/`. Zero CPU–GPU round-trips, CUDA-Graph-ready step loop, explicit overflow guards (`unit_overflow_flag`, `city_overflow_flag`).
-- **Training & Evaluation:** `src/civ_ai/civ5/training/{fc_rl_learner.py,fc_rl_ops.py,fct1_stream_reader.py,pure_civformer_bc.py}`, `scripts/run_fc_rl_production.py`, `scripts/inspect_rl_telemetry.py`, unified evaluation `scripts/fc_eval.py`, gameplay forensics `scripts/debug_gameplay_forensics.py`, and paired CI math `src/civ_ai/civ5/eval/stats_ci.py`.
+- **Unified Policy (`PureCivFormer` / `.cvfc v1`):** `src/civ_ai/civ5/models/pure_civformer.py` + `recurrent_plan.py` paired 1-to-1 with header-only C++ inference in `cpp/policy/CivFullControlNet.h` and full-control subsystems `cpp/policy/CivFullControl{Core,Diplo,Empire,Player,Teacher,Units}.h`. Single transformer over `L_WORLD=64` entity tokens + variable-`K` candidate scoring + recurrent `[MEM]`/`[PLAN]`.
+- **Training & Evaluation:** `src/civ_ai/civ5/training/{fc_rl_learner.py,fc_gpu_rl_trainer.py,rl_methodology_fixes.py,fc_rl_ops.py,fct1_stream_reader.py,pure_civformer_bc.py}`, `scripts/fc_real_bnw_rl.py`, `scripts/fc_eval.py`, `scripts/fc_eval_fleet.py`, `scripts/debug_gameplay_forensics.py`, and `src/civ_ai/civ5/eval/{stats_ci.py,run_manifest.py}`.
 
 ---
 
 ## 2. Non-Negotiable Correctness & Fairness Invariants
 
 1. **100% Strict Human Fog-of-War (`cp_leak = 0`):** Never expose unrevealed tiles, hidden enemy units, or unvisible enemy city live stats to `world_feat`, `cand_mask`, or threat maps.
-2. **Zero Silent BNW Rule Drift:** Frozen Civilization V: Brave New World 1.0.3.279 (`CvGameCoreDLL`) is the executable specification. Compile CUDA kernels **without `--use_fast_math`** and verify every mechanics change against `scripts/verify_bnw_rules.py` and `tests/test_civrl_adversarial.py`.
+2. **Zero Silent BNW Rule Drift:** Frozen Civilization V: Brave New World 1.0.3.279 (`CvGameCoreDLL`) is the executable specification — verify engine changes via paired parity & 4-stage action funnel tests (`scripts/fc_v21_vs_v22_funnel.py`, `tests/test_fc_subsystem_invariants.py`).
 3. **Strict `.cvfc v1` Binary Parity:** C++ (`CivFullControlNet.h`) ↔ Python (`pure_civformer.py`) logits and live `.fct1` log-probs must stay within `< 5e-5` (FP32). Verify via `scripts/verify_cvfc_parity.py` and `tests/test_fct1_stream_reader.py`.
 4. **Zero-Cheat Parity & Real-Empire Discipline:** Neural seats always play strict `HANDICAP_PRINCE` (zero AI buffs). Judge checkpoints by genuine endings and real-empire yields (cities, population, production, science, workers, improved plots) via `scripts/fc_eval.py` and `scripts/debug_gameplay_forensics.py` — never celebrate wonder-padded score.
 
@@ -34,11 +33,8 @@ Any coding or ML agent working in this repository **MUST follow these rules auto
 Before launching cloud training or eval waves, run the fast local verification suite and red-team every modified file:
 
 ```bash
-pytest tests/test_civrl_adversarial.py tests/test_pure_civformer.py \
-       tests/test_fc_rl_learner.py tests/test_fct1_stream_reader.py \
-       tests/test_stats_ci.py tests/test_debug_gameplay_forensics.py
+make verify
 python3 tests/test_v18_contract.py
-python3 scripts/verify_bnw_rules.py
 ```
 
 Check every diff for:

@@ -158,7 +158,7 @@ VERB_GP_MOVE = 57
 VERB_GP_BUILD_IMP = 58
 VERB_GP_ACTIVE = 59
 
-# Sealed certification panel (docs/HYPOTHESIS_BACKLOG_2026_12_07.md)
+# Sealed certification panel (900001..900036)
 SEALED_SEED_LO = 900001
 SEALED_SEED_HI = 900036
 

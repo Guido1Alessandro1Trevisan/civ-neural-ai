@@ -41,20 +41,19 @@ A unified, zero-cheat neural AI and autonomous RL research stack for **Civilizat
 ```text
 .
 ├── src/civ_ai/civ5/
-│   ├── models/           # PureCivFormer Deep-128, recurrent_plan, subsystem_adapters
+│   ├── models/           # PureCivFormer Deep-128 & recurrent_plan
 │   ├── training/         # fc_rl_learner, fc_gpu_rl_trainer, rl_methodology_fixes, fct1_stream_reader, BC
-│   ├── eval/             # stats_ci (Wilson/bootstrap/Plackett-Luce Elo) & run_manifest (seeding + SHA256)
-│   ├── civrl_gpu/        # Native GPU simulator bridge & BNW rules tables
-│   └── verify/           # Lockstep differential oracle against CvGameCoreDLL
+│   └── eval/             # stats_ci (Wilson/bootstrap/Plackett-Luce Elo) & run_manifest (seeding + SHA256)
 ├── cpp/
-│   ├── policy/           # Header-only C++14 PureCivFormer & Full-Control hooks (v22/v23/v24)
-│   ├── civrl_gpu/        # Dual Host/Device SoA CUDA wavefront simulation core
-│   └── patches/          # Headless DLL patches & build configs
+│   ├── policy/           # Header-only C++14 PureCivFormer & 8 Full-Control subsystem hooks (v22/v23/v24)
+│   ├── patches/          # Active headless DLL & Full-Control patches
+│   ├── scenarios/        # Differential test scenario (ArenaMicro.lua)
+│   └── tests/            # Native C++14 parity & Full-Control core tests
 ├── configs/              # Canonical eval presets (baseline_arm_d_eval.json) & paired A/B manifests
 ├── scripts/              # Lab CLI (`lab`), harness, coord, taste, eval, triage, curriculum & audits
 ├── tests/                # Model parity, RL methodology, eval stats, manifest, funnel & harness tests
 ├── experiments/          # `hypotheses.jsonl`, `results.jsonl`, and certified benchmark reports
-└── docs/                 # MODEL_CARD, controller harness, Full-Control spec & subsystem audits
+└── docs/                 # MODEL_CARD.md, controller_harness.md, full_control_mode_spec.md
 ```
 
 ## Quickstart

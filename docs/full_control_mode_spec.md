@@ -201,7 +201,7 @@ All 15 subsystems emit `std::vector<CivFC::Candidate>` containing **only game-le
 - `Candidate::feat[16]`: Clean semantic features (`feat[0]` immediate yield/value proxy, `feat[1]` cost/turns penalty, `feat[2]` strategic/threat urgency, `feat[3]` survival/HP/legality margin, `feat[4]` growth/science/synergy weight, `feat[5]` distance/exposure penalty, `feat[6..15]` subsystem-specific semantic features).
 - `Candidate::prior_score`: Optional lightweight legal-feasibility hint used **ONLY** by `DefaultBootstrapBrain` during Milestone 1 before BC/NN weights are loaded. **Strictly ignored whenever a `NeuralScorerFn` is active.**
 - `DecisionContext::empire_feat[24]`: Standardized 24D strict-FoW empire summary (`EF_TURN_NORM` .. `EF_SCORE_RANK_NORM`).
-- `DecisionContext::world_entities_ptr`: Optional non-owning pointer to `const CivNN::WorldEntitySnapshot*` from `CivNN::ExtractWorldEntitiesCached(pPlayer)` (`CivNeuralPolicyV3.h:5088`), keeping `CivFullControlCore.h` decoupled from `CivNeuralPolicyV3.h` while enabling zero-copy `CVN4` entity encoding.
+- `DecisionContext::world_entities_ptr`: Optional non-owning pointer to a cached world-entity snapshot, keeping `CivFullControlCore.h` decoupled from downstream encoders while enabling zero-copy entity encoding.
 
 ### 4.2 Plugging in `CivFormer` (`CVN4` World-Entity Encoder + Shared `z_strat`)
 

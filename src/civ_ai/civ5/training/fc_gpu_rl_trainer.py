@@ -36,7 +36,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
 
-from civ_ai.civ5.civrl_gpu.native_env import NativeCivRLGPUEnv
 from civ_ai.civ5.models.pure_civformer import (
     PureCivFormer,
     distill_kl_loss,
@@ -1099,7 +1098,7 @@ class GPUOnDevicePPOTrainer:
         model: Optional[PureCivFormer] = None,
         teacher_model: Optional[PureCivFormer] = None,
         opp_model: Optional[PureCivFormer] = None,
-        env: Optional[NativeCivRLGPUEnv] = None,
+        env: Optional[Any] = None,
     ) -> None:
         self.cfg = cfg
         if isinstance(device, str) and device == "auto":
@@ -1128,16 +1127,9 @@ class GPUOnDevicePPOTrainer:
         if env is not None:
             self.env = env
         else:
-            self.env = NativeCivRLGPUEnv(
-                num_envs=cfg.batch_size,
-                scenario=cfg.scenario,
-                device=self.sim_device,
-                compact_obs=True,
-                incremental=True,
-                ruleset=cfg.ruleset,
-                strategic_mode=cfg.strategic_mode,
-                max_cands=cfg.max_cands,
-                seed=cfg.seed + self.rank * 100003,
+            raise RuntimeError(
+                "CivRL-GPU toy simulator was retired (dead_001). "
+                "Pass an explicit env for unit tests or train on real BNW via scripts/fc_real_bnw_rl.py."
             )
         self.map_w = self.env.map_w if self.env.wrap_x else 0
 

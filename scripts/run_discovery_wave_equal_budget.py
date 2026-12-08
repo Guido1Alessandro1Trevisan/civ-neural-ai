@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Equal-Budget 2-Arm Discovery Wave Orchestrator (`scripts/run_discovery_wave_equal_budget.py`).
 
-Implements the exact experiment specified in `docs/DISCOVERY_WAVE_BRIEF_2026_12_07.md`:
+Implements the equal-budget 2-arm counterfactual discovery wave:
   - Arm 1 (`baseline_recipe`): Standard RL/shaping rollouts + GPU PPO/AdaptiveKL update from
     frozen `Arm D` (`cf_trade_plus_sci_safe_c6.cvfc`) on the same save + Turn-0 mix.
   - Arm 2 (`fow_plan_search`): Coordinated multi-subsystem pure-FoW plan proposals (strictly
