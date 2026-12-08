@@ -44,9 +44,11 @@ import json
 import math
 import os
 import shlex
+import signal
 import struct
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import (
@@ -2426,6 +2428,14 @@ class BackwardsCurriculumSpotRunner:
         fleet_offset: int = 0,
         workers_per_vm: int = 96,
         local_fct1_dir: Optional[Path] = None,
+        use_claims: bool = False,
+        claims_dir: Path = fleet.DEFAULT_CLAIMS_DIR,
+        claim_owner: str = "",
+        claim_ttl_sec: float = 3600.0,
+        ssh_prep_timeout_sec: float = fleet.SSH_PREP_TIMEOUT_SEC,
+        scp_timeout_sec: float = fleet.SCP_TIMEOUT_SEC,
+        shard_timeout_sec: float = fleet.SHARD_EVAL_TIMEOUT_SEC,
+        job_timeout_sec: float = 900.0,
     ) -> None:
         self.checkpoint = str(checkpoint)
         self.binary = str(binary)
@@ -2435,14 +2445,65 @@ class BackwardsCurriculumSpotRunner:
         self.fleet_offset = max(0, min(int(fleet_offset), len(fleet.DEFAULT_FLEET) - 1))
         self.workers_per_vm = int(workers_per_vm)
         self.local_fct1_dir = Path(local_fct1_dir) if local_fct1_dir else None
+        self.use_claims = bool(use_claims or claim_owner)
+        self.claims_dir = Path(claims_dir)
+        self.claim_owner = str(claim_owner)
+        self.claim_ttl_sec = float(claim_ttl_sec)
+        self.ssh_prep_timeout_sec = float(ssh_prep_timeout_sec)
+        self.scp_timeout_sec = float(scp_timeout_sec)
+        self.shard_timeout_sec = float(shard_timeout_sec)
+        self.job_timeout_sec = float(job_timeout_sec)
         self._target_vms: List[Tuple[str, str]] = list(
             fleet.DEFAULT_FLEET[
                 self.fleet_offset : self.fleet_offset + min(self.vms, len(fleet.DEFAULT_FLEET) - self.fleet_offset)
             ]
         )
+        self._claimed_vms: List[Tuple[str, str]] = []
         self._ready_vms: List[Dict[str, Any]] = []
+        self._failed_stops: List[Tuple[str, str]] = []
         self._started: bool = False
+        self._closing: bool = False
+        self._prev_sig_handlers: Dict[int, Any] = {}
         self._uploaded_saves: Set[Tuple[str, str]] = set()
+
+    def _install_signal_handlers(self) -> None:
+        """Install SIGTERM + SIGHUP handlers on main thread so teardown runs even if tmux dies."""
+        if threading.current_thread() is not threading.main_thread() or self._prev_sig_handlers:
+            return
+        sigs = [s for s in (getattr(signal, "SIGTERM", None), getattr(signal, "SIGHUP", None)) if s is not None]
+
+        def _handle_signal(signum: int, _frame: Any) -> None:
+            try:
+                sig_name = signal.Signals(signum).name
+            except Exception:
+                sig_name = str(signum)
+            if self._closing:
+                print(
+                    f"[backwards-curriculum] Ignoring duplicate {sig_name} while VM teardown is in progress.",
+                    flush=True,
+                )
+                return
+            self._closing = True
+            print(
+                f"[backwards-curriculum] Caught {sig_name} (signum={signum}); raising SystemExit for clean VM teardown.",
+                flush=True,
+            )
+            raise SystemExit(128 + int(signum))
+
+        for sig in sigs:
+            self._prev_sig_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _handle_signal)
+
+    def _restore_signal_handlers(self) -> None:
+        if not self._prev_sig_handlers:
+            return
+        if threading.current_thread() is threading.main_thread():
+            for sig, prev in self._prev_sig_handlers.items():
+                try:
+                    signal.signal(sig, prev)
+                except Exception:
+                    pass
+        self._prev_sig_handlers.clear()
 
     def __enter__(self) -> "BackwardsCurriculumSpotRunner":
         ckpt = Path(self.checkpoint)
@@ -2451,9 +2512,31 @@ class BackwardsCurriculumSpotRunner:
         if not ckpt.is_file():
             raise FileNotFoundError(f"Checkpoint not found: {ckpt}")
         run_id = f"bcurr_{int(time.time())}_{os.getpid()}"
-        self._started = True
-        print(f"[backwards-curriculum] Booting {len(self._target_vms)} Spot CPU VMs...", flush=True)
+        self._closing = False
+        self._failed_stops = []
+        self._install_signal_handlers()
         try:
+            if self.use_claims:
+                owner = self.claim_owner or f"fc_backwards_curriculum:{os.getpid()}"
+                target_vms, claimed_vms, eff_owner = fleet.select_and_claim_vms(
+                    fleet=fleet.DEFAULT_FLEET,
+                    vms=self.vms,
+                    fleet_offset=self.fleet_offset,
+                    use_claims=True,
+                    claims_dir=self.claims_dir,
+                    claim_owner=owner,
+                    claim_ttl_sec=self.claim_ttl_sec,
+                    pid=os.getpid(),
+                    note="fc_backwards_curriculum",
+                )
+                if not target_vms:
+                    raise RuntimeError(f"No unclaimed Spot CPU VMs available in {self.claims_dir}!")
+                self._target_vms = target_vms
+                self._claimed_vms = claimed_vms
+                self.claim_owner = eff_owner
+
+            self._started = True
+            print(f"[backwards-curriculum] Booting {len(self._target_vms)} Spot CPU VMs...", flush=True)
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(self._target_vms)) as ex:
                 futs = {
                     ex.submit(
@@ -2477,79 +2560,79 @@ class BackwardsCurriculumSpotRunner:
                         self._ready_vms.append(res)
             if not self._ready_vms:
                 raise RuntimeError("No Spot CPU VMs came online with the target v22 binary!")
+            if self._claimed_vms:
+                fleet.renew_vm_claims(
+                    self._claimed_vms,
+                    claims_dir=self.claims_dir,
+                    owner=self.claim_owner,
+                    ttl_sec=self.claim_ttl_sec,
+                    note="fc_backwards_curriculum",
+                )
         except BaseException:
             self.close()
             raise
         return self
 
     def close(self) -> None:
-        """Unconditionally stop ALL targeted Spot VMs (`$0.00/hr`). Safe to call multiple times."""
-        if self._started and self._target_vms:
-            print(
-                f"[backwards-curriculum] Unconditionally stopping {len(self._target_vms)} Spot CPU VMs...",
-                flush=True,
-            )
+        """Unconditionally stop ALL targeted Spot VMs and release claims ONLY for VMs that stopped cleanly."""
+        self._closing = True
+        failed_stop_names: Set[str] = set()
+        try:
+            if self._started and self._target_vms:
+                print(
+                    f"[backwards-curriculum] Unconditionally stopping {len(self._target_vms)} Spot CPU VMs...",
+                    flush=True,
+                )
+                try:
+                    _stopped_ok, failed_stops = fleet._stop_vms_checked(self._target_vms)
+                    self._failed_stops = failed_stops
+                    failed_stop_names = {n for n, _z in failed_stops}
+                finally:
+                    self._started = False
+                    self._ready_vms = []
+                if not failed_stop_names:
+                    print("[backwards-curriculum] All Spot CPU VMs STOPPED ($0.00/hr).", flush=True)
+                else:
+                    print(
+                        f"[backwards-curriculum] WARNING: {len(failed_stop_names)}/{len(self._target_vms)} "
+                        f"Spot CPU VM(s) FAILED to stop ({sorted(failed_stop_names)}); "
+                        "NOT reporting $0.00/hr and retaining their claims!",
+                        flush=True,
+                    )
+        finally:
             try:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=len(self._target_vms)) as ex:
-                    list(ex.map(lambda nz: fleet._stop_vm(nz[0], nz[1]), self._target_vms))
+                if self._claimed_vms:
+                    releasable = [(n, z) for n, z in self._claimed_vms if n not in failed_stop_names]
+                    retained = [(n, z) for n, z in self._claimed_vms if n in failed_stop_names]
+                    released = fleet.release_vm_claims(
+                        releasable,
+                        claims_dir=self.claims_dir,
+                        owner=self.claim_owner,
+                    )
+                    self._claimed_vms = retained
+                    print(
+                        f"[backwards-curriculum] Released {len(released)}/{len(released) + len(retained)} "
+                        f"VM claim(s) for owner={self.claim_owner}"
+                        + (f" (retained failed-stop claims: {[n for n, _ in retained]})" if retained else "")
+                        + ".",
+                        flush=True,
+                    )
             finally:
-                self._started = False
-                self._ready_vms = []
-            print("[backwards-curriculum] All Spot CPU VMs STOPPED ($0.00/hr).", flush=True)
+                self._restore_signal_handlers()
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
-    def _run_vm_shard(
+    def _build_remote_runner_script(
         self,
-        vm: Dict[str, Any],
+        *,
         shard_idx: int,
-        tasks: Sequence[CurriculumRolloutTask],
-    ) -> List[CurriculumRolloutOutcome]:
-        ip = vm["ip"]
-        rr = vm["remote_root"]
-        ckpt_name = Path(self.checkpoint).name
-        remote_save_dir = f"{rr}/bcurr_saves"
-        remote_fct1_dir = f"{rr}/bcurr_fct1_s{shard_idx}"
-        subprocess.run([*fleet._ssh_base(ip), f"mkdir -p {remote_save_dir} {remote_fct1_dir}"], check=True)
-
-        to_upload: List[Path] = []
-        for t in tasks:
-            if t.position.save_path:
-                lp = Path(t.position.save_path)
-                key = (vm["name"], str(lp))
-                if lp.is_file() and key not in self._uploaded_saves:
-                    to_upload.append(lp)
-                    self._uploaded_saves.add(key)
-        if to_upload:
-            fleet._scp_to(to_upload, ip, f"{remote_save_dir}/")
-
-        job_payloads: List[Dict[str, Any]] = []
-        for job_idx, t in enumerate(tasks):
-            rem_env = dict(t.env)
-            rem_env["CIV5_FC_WEIGHTS"] = f"{rr}/weights/{ckpt_name}"
-            job_payloads.append(
-                {
-                    "job_idx": job_idx,
-                    "stage_code": t.stage_code,
-                    "save_id": t.position.save_id,
-                    "save_file": (Path(t.position.save_path).name if t.position.save_path else ""),
-                    "seed": t.position.seed,
-                    "map_name": t.position.map_name,
-                    "difficulty": t.position.difficulty,
-                    "save_t": t.position.save_t,
-                    "target_turn": t.position.target_turn,
-                    "sim_turns": t.sim_turns,
-                    "plan_id": t.plan.plan_id,
-                    "plan_name": t.plan.name,
-                    "is_baseline": t.plan.is_baseline,
-                    "rng_seed": t.rng_seed,
-                    "game_seed": t.game_seed,
-                    "env": rem_env,
-                }
-            )
-
-        runner_py = f"""
+        remote_save_dir: str,
+        remote_fct1_dir: str,
+        job_payloads: Sequence[Dict[str, Any]],
+    ) -> str:
+        """Build the self-contained remote Python shard runner with guaranteed `/dev/shm` cleanup."""
+        return f"""
 import concurrent.futures, csv, gzip, json, os, re, shutil, struct, subprocess, time
 from pathlib import Path
 
@@ -2558,7 +2641,9 @@ DB = {self.db_path!r}
 LUA = Path({self.lua_root!r})
 SAVE_DIR = Path({remote_save_dir!r})
 FCT1_OUT = Path({remote_fct1_dir!r})
-JOBS = {job_payloads!r}
+SHM_ROOT = Path(os.environ.get("BCURR_SHM_ROOT", "/dev/shm"))
+JOB_TIMEOUT_SEC = {float(self.job_timeout_sec)!r}
+JOBS = {list(job_payloads)!r}
 WORKERS = {self.workers_per_vm}
 
 lua_flags = []
@@ -2630,127 +2715,197 @@ def parse_fct1_space_strict(p):
 def run_job(j):
     t0 = time.monotonic()
     tag = f"{{j['stage_code']}}_{{j['save_id']}}_p{{j['plan_id']}}_r{{j['rng_seed']}}_j{{j['job_idx']}}"
-    work = Path(f"/dev/shm/bcurr_{shard_idx}/{{tag}}")
+    work = SHM_ROOT / f"bcurr_{shard_idx}" / tag
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True, exist_ok=True)
-    db = work / "equal.db"
-    shutil.copyfile(DB, db)
-    sc, ev, aud, fct1 = work / "sum.csv", work / "ev.csv", work / "audit.json", work / "trace.fct1"
-    env = {{k: v for k, v in os.environ.items() if not k.startswith("CIV5_")}}
-    if os.path.exists("/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"):
-        env["LD_PRELOAD"] = "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"
-    env.update(j["env"])
-    env["CIV5_FC_AUDIT_PATH"] = str(aud)
-    env["CIV5_FC_FCT1_PATH"] = str(fct1)
+    try:
+        db = work / "equal.db"
+        shutil.copyfile(DB, db)
+        sc, ev, aud, fct1 = work / "sum.csv", work / "ev.csv", work / "audit.json", work / "trace.fct1"
+        env = {{k: v for k, v in os.environ.items() if not k.startswith("CIV5_")}}
+        if os.path.exists("/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"):
+            env["LD_PRELOAD"] = "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"
+        env.update(j["env"])
+        env["CIV5_FC_AUDIT_PATH"] = str(aud)
+        env["CIV5_FC_FCT1_PATH"] = str(fct1)
 
-    sv_path = (SAVE_DIR / j["save_file"]) if j["save_file"] else None
-    has_save = bool(sv_path is not None and sv_path.is_file())
-    # Exact horizon math: delta turns from save_t when loading a save!
-    sim_turns = max(1, int(j["target_turn"]) - int(j["save_t"])) if has_save else int(j["target_turn"])
-    cmd = [
-        BIN, "--db", str(db), "--text-db", "", "--logs", "", *lua_flags,
-        "--map", j["map_name"], "--size", "WORLDSIZE_SMALL", "--speed", "GAMESPEED_QUICK",
-        "--handicap", "HANDICAP_PRINCE", "--players", "6",
-        "--turns", str(sim_turns), "--seed", str(j["game_seed"]),
-        "--summary", str(sc), "--events", str(ev),
-    ]
-    if has_save:
-        cmd.extend(["--load-save", str(sv_path)])
-    r = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=900)
+        sv_path = (SAVE_DIR / j["save_file"]) if j["save_file"] else None
+        has_save = bool(sv_path is not None and sv_path.is_file())
+        # Exact horizon math: delta turns from save_t when loading a save!
+        sim_turns = max(1, int(j["target_turn"]) - int(j["save_t"])) if has_save else int(j["target_turn"])
+        cmd = [
+            BIN, "--db", str(db), "--text-db", "", "--logs", "", *lua_flags,
+            "--map", j["map_name"], "--size", "WORLDSIZE_SMALL", "--speed", "GAMESPEED_QUICK",
+            "--handicap", "HANDICAP_PRINCE", "--players", "6",
+            "--turns", str(sim_turns), "--seed", str(j["game_seed"]),
+            "--summary", str(sc), "--events", str(ev),
+        ]
+        if has_save:
+            cmd.extend(["--load-save", str(sv_path)])
+        r = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=JOB_TIMEOUT_SEC)
 
-    cp_leak, fow_viol = -1, 0
-    if aud.is_file():
-        try:
-            aj = json.loads(aud.read_text(errors="replace"))
-            tot = aj.get("totals", {{}})
-            cp_leak = int(tot.get("orders_cp_leak", aj.get("cp_leak", -1)))
-            fow_viol = int(tot.get("fow_violations", 0))
-        except Exception:
-            cp_leak = -1
+        cp_leak, fow_viol = -1, 0
+        if aud.is_file():
+            try:
+                aj = json.loads(aud.read_text(errors="replace"))
+                tot = aj.get("totals", {{}})
+                cp_leak = int(tot.get("orders_cp_leak", aj.get("cp_leak", -1)))
+                fow_viol = int(tot.get("fow_violations", 0))
+            except Exception:
+                cp_leak = -1
 
-    won, nt_win, vtype, official_ended, cap_lost = False, False, "NONE", False, False
-    end_t = int(j["save_t"])
-    if ev.is_file():
-        for row in csv.DictReader(open(ev, errors="replace")):
-            et = str(row.get("type", row.get("event", ""))).strip().lower()
-            det = str(row.get("detail", row.get("victory_type", "")))
-            a_id = int(float(row.get("a", row.get("winner", -1)) or -1))
-            b_id = int(float(row.get("b", -1) or -1))
-            if et == "victory":
-                official_ended = True
-                if a_id == 0:
-                    won = True
-                    m = re.search(r"victory_id=(-?\\d+)", det)
-                    vid = int(m.group(1)) if m else -1
-                    vmap = {{0: "TIME", 1: "SPACE", 2: "DOM", 3: "CULT", 4: "DIPLO"}}
-                    vtype = vmap.get(vid, det.strip().upper() or "UNKNOWN")
-                    nt_win = (vtype != "TIME")
-                end_t = max(end_t, int(float(row.get("turn", 0) or 0)))
-            elif et in ("capture", "city_capture", "city_captured"):
-                if b_id == 0 and "capital" in det.lower():
-                    cap_lost = True
+        won, nt_win, vtype, official_ended, cap_lost = False, False, "NONE", False, False
+        end_t = int(j["save_t"])
+        if ev.is_file():
+            with open(ev, errors="replace") as ev_fh:
+                for row in csv.DictReader(ev_fh):
+                    et = str(row.get("type", row.get("event", ""))).strip().lower()
+                    det = str(row.get("detail", row.get("victory_type", "")))
+                    a_id = int(float(row.get("a", row.get("winner", -1)) or -1))
+                    b_id = int(float(row.get("b", -1) or -1))
+                    if et == "victory":
+                        official_ended = True
+                        if a_id == 0:
+                            won = True
+                            m = re.search(r"victory_id=(-?\\d+)", det)
+                            vid = int(m.group(1)) if m else -1
+                            vmap = {{0: "TIME", 1: "SPACE", 2: "DOM", 3: "CULT", 4: "DIPLO"}}
+                            vtype = vmap.get(vid, det.strip().upper() or "UNKNOWN")
+                            nt_win = (vtype != "TIME")
+                        end_t = max(end_t, int(float(row.get("turn", 0) or 0)))
+                    elif et in ("capture", "city_capture", "city_captured"):
+                        if b_id == 0 and "capital" in det.lower():
+                            cap_lost = True
 
-    s0_rows = []
-    if sc.is_file():
-        for row in csv.DictReader(open(sc, errors="replace")):
-            if str(row.get("player", row.get("seat", ""))) == "0":
-                s0_rows.append(row)
-                end_t = max(end_t, int(float(row.get("turn", 0) or 0)))
-    last = s0_rows[-1] if s0_rows else {{}}
-    bankr = 0
-    for row in s0_rows:
-        g = float(row.get("gold", row.get("treasury", 0)) or 0)
-        gpt_r = float(row.get("gold_per_turn", row.get("gpt", 0)) or 0)
-        if (g <= 0.0 and gpt_r < 0.0) or (gpt_r <= -5.0 and g < 50.0):
-            bankr += 1
-    cities = int(float(last.get("cities", 0) or 0))
-    alive = cities > 0 and str(last.get("alive", "1")) not in ("0", "false", "False")
-    cap_alive = 1 if (alive and not cap_lost) else 0
-    sp_info = parse_fct1_space_strict(fct1)
+        s0_rows = []
+        if sc.is_file():
+            with open(sc, errors="replace") as sc_fh:
+                for row in csv.DictReader(sc_fh):
+                    if str(row.get("player", row.get("seat", ""))) == "0":
+                        s0_rows.append(row)
+                        end_t = max(end_t, int(float(row.get("turn", 0) or 0)))
+        last = s0_rows[-1] if s0_rows else {{}}
+        bankr = 0
+        for row in s0_rows:
+            g = float(row.get("gold", row.get("treasury", 0)) or 0)
+            gpt_r = float(row.get("gold_per_turn", row.get("gpt", 0)) or 0)
+            if (g <= 0.0 and gpt_r < 0.0) or (gpt_r <= -5.0 and g < 50.0):
+                bankr += 1
+        cities = int(float(last.get("cities", 0) or 0))
+        alive = cities > 0 and str(last.get("alive", "1")) not in ("0", "false", "False")
+        cap_alive = 1 if (alive and not cap_lost) else 0
+        sp_info = parse_fct1_space_strict(fct1)
 
-    saved_fct1 = ""
-    if fct1.is_file() and r.returncode == 0 and cp_leak == 0:
-        gz_dst = FCT1_OUT / f"{{tag}}.fct1.gz"
-        with open(fct1, "rb") as fin, gzip.open(gz_dst, "wb", compresslevel=1) as fout:
-            shutil.copyfileobj(fin, fout)
-        saved_fct1 = str(gz_dst)
+        saved_fct1 = ""
+        if fct1.is_file() and r.returncode == 0 and cp_leak == 0:
+            gz_dst = FCT1_OUT / f"{{tag}}.fct1.gz"
+            with open(fct1, "rb") as fin, gzip.open(gz_dst, "wb", compresslevel=1) as fout:
+                shutil.copyfileobj(fin, fout)
+            saved_fct1 = str(gz_dst)
 
-    row_out = {{
-        "stage_code": j["stage_code"], "save_id": j["save_id"], "seed": j["seed"],
-        "map_name": j["map_name"], "difficulty": j["difficulty"],
-        "save_t": j["save_t"], "target_turn": j["target_turn"], "sim_turns": sim_turns,
-        "end_turn": end_t, "plan_id": j["plan_id"], "plan_name": j["plan_name"],
-        "is_baseline": j["is_baseline"], "rng_seed": j["rng_seed"],
-        "rc": r.returncode, "cp_leak": cp_leak, "fow_violations": fow_viol,
-        "strict_audit_enabled": (env.get("CIV5_FC_STRICT_AUDIT") == "1"),
-        "official_ended": official_ended, "won": won, "non_time_win": nt_win,
-        "victory_type": vtype, "alive": alive, "capital_alive": cap_alive,
-        "cities": cities, "pop": int(float(last.get("population", last.get("pop", 0)) or 0)),
-        "science": float(last.get("science", 0) or 0),
-        "production": float(last.get("production", last.get("prod", 0)) or 0),
-        "techs": int(float(last.get("techs", 0) or 0)),
-        "workers": int(float(last.get("workers", 0) or 0)),
-        "military": float(last.get("military_might", last.get("might", 0)) or 0),
-        "gpt": float(last.get("gold_per_turn", last.get("gpt", 0)) or 0),
-        "treasury": float(last.get("gold", last.get("treasury", 0)) or 0),
-        "happiness": float(last.get("happiness", 0) or 0),
-        "bankrupt_turns": bankr, "vts_rank": 3,
-        "apollo_done_turn": sp_info["apollo_done_turn"],
-        "ss_parts_picked": sp_info["ss_parts_picked"],
-        "ss_parts_added": sp_info["ss_parts_added"],
-        "rejected_non_ss_gp_actions": sp_info["rejected_non_ss_gp_actions"],
-        "fct1_path": saved_fct1,
-        "wall_s": round(time.monotonic() - t0, 3),
-    }}
-    shutil.rmtree(work, ignore_errors=True)
-    return row_out
+        row_out = {{
+            "stage_code": j["stage_code"], "save_id": j["save_id"], "seed": j["seed"],
+            "map_name": j["map_name"], "difficulty": j["difficulty"],
+            "save_t": j["save_t"], "target_turn": j["target_turn"], "sim_turns": sim_turns,
+            "end_turn": end_t, "plan_id": j["plan_id"], "plan_name": j["plan_name"],
+            "is_baseline": j["is_baseline"], "rng_seed": j["rng_seed"],
+            "rc": r.returncode, "cp_leak": cp_leak, "fow_violations": fow_viol,
+            "strict_audit_enabled": (env.get("CIV5_FC_STRICT_AUDIT") == "1"),
+            "official_ended": official_ended, "won": won, "non_time_win": nt_win,
+            "victory_type": vtype, "alive": alive, "capital_alive": cap_alive,
+            "cities": cities, "pop": int(float(last.get("population", last.get("pop", 0)) or 0)),
+            "science": float(last.get("science", 0) or 0),
+            "production": float(last.get("production", last.get("prod", 0)) or 0),
+            "techs": int(float(last.get("techs", 0) or 0)),
+            "workers": int(float(last.get("workers", 0) or 0)),
+            "military": float(last.get("military_might", last.get("might", 0)) or 0),
+            "gpt": float(last.get("gold_per_turn", last.get("gpt", 0)) or 0),
+            "treasury": float(last.get("gold", last.get("treasury", 0)) or 0),
+            "happiness": float(last.get("happiness", 0) or 0),
+            "bankrupt_turns": bankr, "vts_rank": 3,
+            "apollo_done_turn": sp_info["apollo_done_turn"],
+            "ss_parts_picked": sp_info["ss_parts_picked"],
+            "ss_parts_added": sp_info["ss_parts_added"],
+            "rejected_non_ss_gp_actions": sp_info["rejected_non_ss_gp_actions"],
+            "fct1_path": saved_fct1,
+            "wall_s": round(time.monotonic() - t0, 3),
+        }}
+        return row_out
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 with concurrent.futures.ThreadPoolExecutor(max_workers=min(WORKERS, max(1, len(JOBS)))) as ex:
     rows = list(ex.map(run_job, JOBS))
 print(json.dumps(rows))
 """
+
+    def _run_vm_shard(
+        self,
+        vm: Dict[str, Any],
+        shard_idx: int,
+        tasks: Sequence[CurriculumRolloutTask],
+    ) -> List[CurriculumRolloutOutcome]:
+        ip = vm["ip"]
+        rr = vm["remote_root"]
+        ckpt_name = Path(self.checkpoint).name
+        remote_save_dir = f"{rr}/bcurr_saves"
+        remote_fct1_dir = f"{rr}/bcurr_fct1_s{shard_idx}"
+        subprocess.run(
+            [*fleet._ssh_base(ip), f"mkdir -p {remote_save_dir} {remote_fct1_dir}"],
+            check=True,
+            timeout=self.ssh_prep_timeout_sec,
+        )
+
+        to_upload: List[Path] = []
+        for t in tasks:
+            if t.position.save_path:
+                lp = Path(t.position.save_path)
+                key = (vm["name"], str(lp))
+                if lp.is_file() and key not in self._uploaded_saves:
+                    to_upload.append(lp)
+                    self._uploaded_saves.add(key)
+        if to_upload:
+            fleet._scp_to(to_upload, ip, f"{remote_save_dir}/", timeout=self.scp_timeout_sec)
+
+        job_payloads: List[Dict[str, Any]] = []
+        for job_idx, t in enumerate(tasks):
+            rem_env = dict(t.env)
+            rem_env["CIV5_FC_WEIGHTS"] = f"{rr}/weights/{ckpt_name}"
+            job_payloads.append(
+                {
+                    "job_idx": job_idx,
+                    "stage_code": t.stage_code,
+                    "save_id": t.position.save_id,
+                    "save_file": (Path(t.position.save_path).name if t.position.save_path else ""),
+                    "seed": t.position.seed,
+                    "map_name": t.position.map_name,
+                    "difficulty": t.position.difficulty,
+                    "save_t": t.position.save_t,
+                    "target_turn": t.position.target_turn,
+                    "sim_turns": t.sim_turns,
+                    "plan_id": t.plan.plan_id,
+                    "plan_name": t.plan.name,
+                    "is_baseline": t.plan.is_baseline,
+                    "rng_seed": t.rng_seed,
+                    "game_seed": t.game_seed,
+                    "env": rem_env,
+                }
+            )
+
+        runner_py = self._build_remote_runner_script(
+            shard_idx=shard_idx,
+            remote_save_dir=remote_save_dir,
+            remote_fct1_dir=remote_fct1_dir,
+            job_payloads=job_payloads,
+        )
         ssh_stdin_cmd = [a for a in fleet._ssh_base(ip) if a != "-n"]
-        r = subprocess.run([*ssh_stdin_cmd, "python3 -"], input=runner_py, capture_output=True, text=True)
+        r = subprocess.run(
+            [*ssh_stdin_cmd, "python3 -"],
+            input=runner_py,
+            capture_output=True,
+            text=True,
+            timeout=self.shard_timeout_sec,
+        )
         if r.returncode != 0:
             raise RuntimeError(f"Curriculum shard {shard_idx} ({vm['name']}) failed:\n{r.stderr[-600:]}")
         lines = [ln for ln in r.stdout.strip().splitlines() if ln.strip()]
@@ -2764,7 +2919,7 @@ print(json.dumps(rows))
             if rem_f and self.local_fct1_dir is not None:
                 local_f = self.local_fct1_dir / Path(rem_f).name
                 try:
-                    fleet._scp_from(ip, rem_f, local_f)
+                    fleet._scp_from(ip, rem_f, local_f, timeout=self.scp_timeout_sec)
                     row["fct1_path"] = str(local_f)
                 except Exception:
                     row["fct1_path"] = None
@@ -2780,14 +2935,29 @@ print(json.dumps(rows))
             raise RuntimeError("BackwardsCurriculumSpotRunner must be entered via `with` before dispatching tasks.")
         shards = shard_curriculum_tasks(tasks, len(self._ready_vms))
         results: List[CurriculumRolloutOutcome] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(self._ready_vms)) as ex:
-            futs = [
-                ex.submit(self._run_vm_shard, self._ready_vms[i], i, shards[i])
-                for i in range(len(self._ready_vms))
-                if shards[i]
-            ]
-            for fut in concurrent.futures.as_completed(futs):
-                results.extend(fut.result())
+        with fleet._claim_heartbeat(
+            self._claimed_vms,
+            claims_dir=self.claims_dir,
+            owner=self.claim_owner,
+            ttl_sec=self.claim_ttl_sec,
+            note="fc_backwards_curriculum",
+        ):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(self._ready_vms)) as ex:
+                futs = [
+                    ex.submit(self._run_vm_shard, self._ready_vms[i], i, shards[i])
+                    for i in range(len(self._ready_vms))
+                    if shards[i]
+                ]
+                for fut in concurrent.futures.as_completed(futs):
+                    results.extend(fut.result())
+                    if self._claimed_vms:
+                        fleet.renew_vm_claims(
+                            self._claimed_vms,
+                            claims_dir=self.claims_dir,
+                            owner=self.claim_owner,
+                            ttl_sec=self.claim_ttl_sec,
+                            note="fc_backwards_curriculum",
+                        )
         return results
 
 
@@ -2812,6 +2982,10 @@ def run_backwards_curriculum(
     vms: int = 4,
     fleet_offset: int = 0,
     workers_per_vm: int = 96,
+    use_claims: bool = False,
+    claims_dir: Path = fleet.DEFAULT_CLAIMS_DIR,
+    claim_owner: str = "",
+    claim_ttl_sec: float = 3600.0,
     executor: Optional[RolloutExecutor] = None,
 ) -> Dict[str, Any]:
     """Run the Backwards Curriculum (`E -> M -> O`), verify every stage gate, and stitch replay `.npz`.
@@ -2852,6 +3026,10 @@ def run_backwards_curriculum(
                 fleet_offset=fleet_offset,
                 workers_per_vm=workers_per_vm,
                 local_fct1_dir=out_dir / "fct1_traces",
+                use_claims=use_claims,
+                claims_dir=claims_dir,
+                claim_owner=claim_owner,
+                claim_ttl_sec=claim_ttl_sec,
             )
             spot_runner.__enter__()
             active_executor = spot_runner
@@ -3080,6 +3258,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--vms", type=int, default=4)
     p.add_argument("--fleet-offset", type=int, default=0)
     p.add_argument("--workers-per-vm", type=int, default=96)
+    p.add_argument(
+        "--use-claims",
+        action="store_true",
+        help="Acquire atomic VM leases via fc_lab_coord before booting VMs (auto-enabled when --claims-dir exists)",
+    )
+    p.add_argument("--no-claims", action="store_true", help="Disable atomic VM lease claiming even if --claims-dir exists")
+    p.add_argument("--claims-dir", type=Path, default=fleet.DEFAULT_CLAIMS_DIR)
+    p.add_argument("--claim-owner", default="", help="Owner identifier for VM lease files (implies --use-claims)")
+    p.add_argument("--claim-ttl", type=float, default=3600.0)
     return p
 
 
@@ -3110,6 +3297,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     stages = [s.strip().upper() for s in args.stages.split(",") if s.strip()]
     rng_seeds = _parse_int_csv(args.rng_seeds) or (101, 102)
+    use_claims = (not args.no_claims) and bool(args.use_claims or args.claim_owner or args.claims_dir.is_dir())
     summary = run_backwards_curriculum(
         stages=stages,
         out_dir=args.out_dir,
@@ -3126,6 +3314,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         vms=int(args.vms),
         fleet_offset=int(args.fleet_offset),
         workers_per_vm=int(args.workers_per_vm),
+        use_claims=use_claims,
+        claims_dir=args.claims_dir,
+        claim_owner=args.claim_owner,
+        claim_ttl_sec=float(args.claim_ttl),
     )
     stitched = summary.get("stitched_replay") or {}
     print(

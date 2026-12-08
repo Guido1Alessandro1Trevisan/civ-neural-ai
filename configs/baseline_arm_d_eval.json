@@ -1,0 +1,48 @@
+{
+  "name": "baseline_arm_d_eval",
+  "description": "Canonical paired Turn-0 evaluation preset for unified PureCivFormer Deep-128 (Arm D baseline) across all 3 map archetypes (Pangaea, Continents, Archipelago) under strict zero-cheat Prince parity (cp_leak=0). Sealed DEITY_CERTIFIED seeds (900001..900036) are declared separately and remain untouched until dev Deity > 55%.",
+  "model": {
+    "architecture": "PureCivFormer",
+    "d_model": 128,
+    "format": "cvfc_v1",
+    "baseline_weights": "runs/cf_discovery_prep/cf_trade_plus_sci_safe_c6.cvfc"
+  },
+  "fairness_invariants": {
+    "neural_seat_handicap": "HANDICAP_PRINCE",
+    "strict_human_fow": true,
+    "require_zero_cp_leak": true,
+    "temperature": 0.0
+  },
+  "evaluation": {
+    "turns": 360,
+    "players": 6,
+    "world_size": "WORLDSIZE_SMALL",
+    "game_speed": "GAMESPEED_STANDARD",
+    "maps": [
+      "Pangaea.lua",
+      "Continents.lua",
+      "Archipelago.lua"
+    ],
+    "difficulties": [
+      "prince",
+      "king",
+      "emperor",
+      "deity"
+    ],
+    "dev_ladder": {
+      "seed_start": 899401,
+      "n_seeds_per_difficulty": 18,
+      "primary_endpoint": "paired_non_time_plus_ladder_wr",
+      "confidence_interval": "wilson_and_paired_bootstrap_95"
+    },
+    "sealed_deity_certification": {
+      "sealed": true,
+      "unlock_requires_dev_deity_wr_gt": 0.55,
+      "seed_start": 900001,
+      "seed_end": 900036,
+      "n_seeds": 36,
+      "pass_wilson_ci_lo_gt": 0.50,
+      "require_zero_cp_leak": true
+    }
+  }
+}

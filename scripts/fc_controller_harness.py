@@ -19,11 +19,14 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -34,6 +37,9 @@ from fc_taste import compute_taste_stats, format_taste_digest, write_taste_score
 
 EXPLICIT_GATE_TYPES = {"virgin_gate", "replication_gate"}
 NON_GATE_TYPES = {"fast_screen", "screen", "gpu_triage", "diagnostic", "harvest", "ablation"}
+COUNCIL_TRIGGER_KINDS = {"COUNCIL_ON_GATE_FAIL", "COUNCIL_BACKSTOP", "PLATEAU_BREAKER"}
+MANAGED_WORKER_PREFIX = "civ5-rl-"
+CONTROLLER_VM_NAME = "civ5-controller"
 
 
 @dataclasses.dataclass
@@ -61,6 +67,14 @@ class HarnessConfig:
     alarm_cooldown_min: float = 25.0
     budget_reserve_usd: float = 20.0
     total_budget_usd: float = 250.0
+    cpu_vm_hourly_usd: float = 0.65
+    gpu_vm_hourly_usd: float = 3.67
+    frozen_pane_min: float = 30.0
+    frozen_pane_with_gate_min: float = 60.0
+    orphan_vm_min_polls: int = 2
+    orphan_vm_grace_min: float = 9.0
+    council_attempt_cooldown_min: float = 45.0
+    auto_revive_cooldown_min: float = 15.0
 
     def __post_init__(self) -> None:
         if self.outcomes_path is None:
@@ -242,6 +256,96 @@ def parse_tmux_status(pane_text: str) -> Dict[str, Any]:
     }
 
 
+def _is_managed_worker_vm(name: str) -> bool:
+    """Strictly restrict VM management to CivRL workers (`civ5-rl-*`), never controller or non-civ VMs."""
+    return bool(name) and name.startswith(MANAGED_WORKER_PREFIX) and name != CONTROLLER_VM_NAME
+
+
+def _load_state(state_path: Path) -> Dict[str, Any]:
+    if not state_path.exists():
+        return {}
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_state_atomic(state_path: Path, state: Dict[str, Any]) -> None:
+    """Persist watchdog state atomically via same-directory temp file + os.replace."""
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(state_path.parent),
+            prefix=f".{state_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_name = fh.name
+            json.dump(state, fh, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, str(state_path))
+    except Exception:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        raise
+
+
+def _append_decision(decisions_path: Path, record: Dict[str, Any]) -> None:
+    decisions_path.parent.mkdir(parents=True, exist_ok=True)
+    with decisions_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record) + "\n")
+
+
+def compute_effective_spend(ledger_spend_usd: float, state: Dict[str, Any]) -> float:
+    """Effective spend is max(ledger_spend, accumulated estimated_live_burn_usd)."""
+    est_burn = float(state.get("estimated_live_burn_usd", 0.0) or 0.0)
+    return max(float(ledger_spend_usd or 0.0), est_burn)
+
+
+def accumulate_live_burn(snap: LabSnapshot, state: Dict[str, Any], cfg: HarnessConfig) -> float:
+    """Estimate incremental live VM/GPU burn since last poll and accumulate into state."""
+    prev_burn = float(state.get("estimated_live_burn_usd", 0.0) or 0.0)
+    last_poll_ts = state.get("last_poll_ts")
+    if last_poll_ts is not None:
+        dt_sec = max(0.0, float(snap.now_ts) - float(last_poll_ts))
+        dt_hr = dt_sec / 3600.0
+        hourly_rate = (
+            len(snap.running_cpu_vms) * cfg.cpu_vm_hourly_usd
+            + len(snap.running_gpu_vms) * cfg.gpu_vm_hourly_usd
+        )
+        new_burn = round(prev_burn + hourly_rate * dt_hr, 6)
+    else:
+        new_burn = round(prev_burn, 6)
+    state["estimated_live_burn_usd"] = new_burn
+    return new_burn
+
+
+def _safe_mtime(path: Path) -> float:
+    try:
+        return float(path.stat().st_mtime) if path.exists() else 0.0
+    except OSError:
+        return 0.0
+
+
+def compute_progress_signature(snap: LabSnapshot, cfg: HarnessConfig) -> str:
+    """Progress signature = sha256(pane_tail) + max_mtime(ledger, queue, decisions)."""
+    pane_hash = hashlib.sha256((snap.pane_tail or "").encode("utf-8", errors="replace")).hexdigest()[:16]
+    max_mtime = max(
+        _safe_mtime(cfg.ledger_path),
+        _safe_mtime(cfg.queue_path),
+        _safe_mtime(cfg.decisions_path),
+    )
+    return f"{pane_hash}:{max_mtime:.3f}"
+
+
 def evaluate_triggers(
     snap: LabSnapshot,
     state: Dict[str, Any],
@@ -249,7 +353,8 @@ def evaluate_triggers(
 ) -> List[Dict[str, Any]]:
     """Pure decision engine implementing queue-first dispatch and event-driven council."""
     triggers: List[Dict[str, Any]] = []
-    remaining_budget = cfg.total_budget_usd - snap.total_spend_usd
+    effective_spend = compute_effective_spend(snap.total_spend_usd, state)
+    remaining_budget = cfg.total_budget_usd - effective_spend
     if remaining_budget <= cfg.budget_reserve_usd:
         return []  # Respect hard budget floor — never push new compute spend
 
@@ -286,8 +391,12 @@ def evaluate_triggers(
 
     # 3. Diagnostic-Only Council & Plateau-Breaker (SUPPRESSED while a virgin/replication gate is in flight!)
     # Most candidates should lose; only fire the 3-model council when >=3 new gates fail (screen->virgin disconnect)
-    # or on the 120-minute diagnostic backstop.
-    if not gate_running:
+    # or on the 120-minute diagnostic backstop. Guarded by COUNCIL_ATTEMPT cooldown so failed injects never spam peers.
+    council_attempt_ready = can_fire(
+        "COUNCIL_ATTEMPT",
+        custom_cooldown_sec=cfg.council_attempt_cooldown_min * 60.0,
+    )
+    if not gate_running and council_attempt_ready:
         last_audited_failed = int(state.get("last_audited_failed_gates", 0) or 0)
         new_failed_gates = snap.failed_virgin_gates - last_audited_failed
         screen_disconnect = new_failed_gates >= cfg.council_failed_gates_threshold
@@ -350,12 +459,13 @@ def run_external_peer_critique(
     triggers: Sequence[Dict[str, Any]],
     cfg: HarnessConfig,
     timeout_sec: int = 90,
+    taste_stats: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, str]:
     """Invoke available cross-model CLI peers (codex, claude) read-only for independent critique."""
     critique_dir = cfg.repo_dir / "runs" / "council_critiques"
     critique_dir.mkdir(parents=True, exist_ok=True)
     ts_tag = time.strftime("%Y%m%d_%H%M%S", time.gmtime(snap.now_ts))
-    taste_digest = format_taste_digest(cfg.outcomes_path, cfg.hypotheses_path)
+    taste_digest = format_taste_digest(cfg.outcomes_path, cfg.hypotheses_path, stats=taste_stats)
     taste_brief = format_taste_memory_brief(cfg.hypotheses_path)
     taste_section = (
         f" Empirical Taste Scorecard: {taste_digest}. Priors/Dead-Ends: {taste_brief}."
@@ -422,11 +532,12 @@ def format_intervention_message(
     snap: LabSnapshot,
     cfg: HarnessConfig,
     peer_files: Optional[Dict[str, str]] = None,
+    taste_stats: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Build ONE compact single-line tmux prompt combining active triggers."""
     kinds = "+".join(t["kind"] for t in triggers)
     reasons = " | ".join(f"{t['kind']}: {t['reason']}" for t in triggers)
-    needs_council = any(t["kind"] in {"COUNCIL_ON_GATE_FAIL", "COUNCIL_BACKSTOP", "PLATEAU_BREAKER"} for t in triggers)
+    needs_council = any(t["kind"] in COUNCIL_TRIGGER_KINDS for t in triggers)
     peer_note = ""
     if peer_files:
         peer_list = ", ".join(f"{k}={v}" for k, v in sorted(peer_files.items()))
@@ -450,7 +561,7 @@ def format_intervention_message(
             "claim VMs via scripts/fc_lab_coord.py claim; enqueue screen winners in runs/candidates.jsonl; keep Track 6 virgin gates prioritized)."
         )
 
-    taste_digest = format_taste_digest(cfg.outcomes_path, cfg.hypotheses_path)
+    taste_digest = format_taste_digest(cfg.outcomes_path, cfg.hypotheses_path, stats=taste_stats)
     taste_part = f" | {taste_digest}" if taste_digest else ""
     return (
         f"[HARNESS WATCHDOG {kinds}] Fleet={len(snap.running_cpu_vms)}run/{len(snap.unclaimed_idle_vms)}unclaimed_idle CPU, "
@@ -463,8 +574,23 @@ def format_intervention_message(
 
 
 def _run_cmd(cmd: Sequence[str], timeout: int = 20) -> str:
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
-    return res.stdout or ""
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return res.stdout or ""
+    except subprocess.TimeoutExpired:
+        print(
+            f"[harness-watchdog] WARN: command timed out after {timeout}s: {' '.join(str(c) for c in cmd)}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return ""
+    except OSError as exc:
+        print(
+            f"[harness-watchdog] WARN: command failed ({exc}): {' '.join(str(c) for c in cmd)}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return ""
 
 
 def collect_live_snapshot(cfg: HarnessConfig) -> LabSnapshot:
@@ -492,7 +618,7 @@ def collect_live_snapshot(cfg: HarnessConfig) -> LabSnapshot:
         vms = []
     for vm in vms:
         name = str(vm.get("name", ""))
-        if name == "civ5-controller":
+        if not _is_managed_worker_vm(name):
             continue
         mtype = str(vm.get("machineType", "")).rsplit("/", 1)[-1]
         status = str(vm.get("status", ""))
@@ -532,22 +658,131 @@ def collect_live_snapshot(cfg: HarnessConfig) -> LabSnapshot:
     )
 
 
-def inject_tmux_message(tmux_session: str, message: str) -> None:
-    tmp = Path("/tmp/fc_harness_watchdog_msg.txt")
-    tmp.write_text(message, encoding="utf-8")
-    subprocess.run(["tmux", "load-buffer", str(tmp)], check=True)
-    subprocess.run(["tmux", "paste-buffer", "-t", tmux_session], check=True)
-    time.sleep(0.8)
-    subprocess.run(["tmux", "send-keys", "-t", tmux_session, "Enter"], check=True)
+def inject_tmux_message(tmux_session: str, message: str, timeout: int = 10) -> None:
+    """Safely inject a message into tmux using a temp file and dedicated `-b watchdog` buffer."""
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix="fc_harness_watchdog_msg_",
+            suffix=".txt",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(message)
+            fh.flush()
+        subprocess.run(["tmux", "load-buffer", "-b", "watchdog", tmp_path], timeout=timeout, check=True)
+        subprocess.run(["tmux", "paste-buffer", "-b", "watchdog", "-t", tmux_session], timeout=timeout, check=True)
+        time.sleep(0.8)
+        subprocess.run(["tmux", "send-keys", "-t", tmux_session, "Enter"], timeout=timeout, check=True)
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def tmux_session_alive(tmux_session: str) -> bool:
-    res = subprocess.run(["tmux", "has-session", "-t", tmux_session], capture_output=True, check=False)
-    return res.returncode == 0
+    try:
+        res = subprocess.run(["tmux", "has-session", "-t", tmux_session], capture_output=True, timeout=10, check=False)
+        return res.returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        return False
 
 
-def stop_unclaimed_running_workers(cfg: HarnessConfig) -> List[str]:
-    """Stop any running worker VMs that have no live claim when the civ session has died."""
+def send_tmux_escape(tmux_session: str) -> bool:
+    try:
+        res = subprocess.run(["tmux", "send-keys", "-t", tmux_session, "Escape"], capture_output=True, timeout=10, check=False)
+        return res.returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+
+
+def kill_tmux_session(tmux_session: str) -> bool:
+    try:
+        res = subprocess.run(["tmux", "kill-session", "-t", tmux_session], capture_output=True, timeout=10, check=False)
+        return res.returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+
+
+def _lookup_vm_zone(cfg: HarnessConfig, name: str) -> Optional[str]:
+    gcloud_cmd = [
+        "gcloud", "compute", "instances", "list",
+        f"--project={cfg.gcp_project}",
+        f"--filter=name={name}",
+        "--format=json(name,zone)",
+    ]
+    if cfg.gcp_account:
+        gcloud_cmd.insert(4, f"--account={cfg.gcp_account}")
+    raw = _run_cmd(gcloud_cmd, timeout=25)
+    try:
+        vms = json.loads(raw) if raw.strip() else []
+    except json.JSONDecodeError:
+        return None
+    for vm in vms:
+        if str(vm.get("name", "")) == name:
+            zone = str(vm.get("zone", "")).rsplit("/", 1)[-1]
+            if zone:
+                return zone
+    return None
+
+
+def stop_gcp_worker_vm(cfg: HarnessConfig, name: str, zone: Optional[str] = None) -> bool:
+    """Stop a single managed `civ5-rl-*` VM, check gcloud exit code, and verify it stopped."""
+    if not _is_managed_worker_vm(name):
+        return False
+    resolved_zone = zone or _lookup_vm_zone(cfg, name)
+    if not resolved_zone:
+        print(f"[harness-watchdog] WARN: could not resolve zone for VM {name}", file=sys.stderr, flush=True)
+        return False
+    stop_cmd = [
+        "gcloud", "compute", "instances", "stop", name,
+        f"--zone={resolved_zone}",
+        f"--project={cfg.gcp_project}",
+        "--quiet",
+    ]
+    if cfg.gcp_account:
+        stop_cmd.insert(5, f"--account={cfg.gcp_account}")
+    try:
+        res = subprocess.run(stop_cmd, capture_output=True, text=True, timeout=120, check=False)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        print(f"[harness-watchdog] WARN: failed stopping {name}: {exc}", file=sys.stderr, flush=True)
+        return False
+    if res.returncode != 0:
+        err = (res.stderr or "").strip()
+        print(
+            f"[harness-watchdog] WARN: gcloud stop {name} failed (rc={res.returncode}): {err}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+    verify_cmd = [
+        "gcloud", "compute", "instances", "describe", name,
+        f"--zone={resolved_zone}",
+        f"--project={cfg.gcp_project}",
+        "--format=value(status)",
+    ]
+    if cfg.gcp_account:
+        verify_cmd.insert(5, f"--account={cfg.gcp_account}")
+    status = _run_cmd(verify_cmd, timeout=25).strip().upper()
+    if status in {"TERMINATED", "STOPPING", "STOPPED"}:
+        return True
+    print(
+        f"[harness-watchdog] WARN: stop verification for {name} returned status={status!r}",
+        file=sys.stderr,
+        flush=True,
+    )
+    return False
+
+
+def stop_unclaimed_running_workers(
+    cfg: HarnessConfig,
+    stop_vm_fn: Optional[Callable[[HarnessConfig, str, Optional[str]], bool]] = None,
+) -> List[str]:
+    """Stop any running managed `civ5-rl-*` worker VMs that have no live claim."""
     claims = list_active_claims(cfg.claims_dir, purge_expired=True)
     gcloud_cmd = [
         "gcloud", "compute", "instances", "list",
@@ -563,32 +798,147 @@ def stop_unclaimed_running_workers(cfg: HarnessConfig) -> List[str]:
         vms = json.loads(raw) if raw.strip() else []
     except json.JSONDecodeError:
         vms = []
+    stopper = stop_vm_fn or stop_gcp_worker_vm
     for vm in vms:
         name = str(vm.get("name", ""))
         zone = str(vm.get("zone", "")).rsplit("/", 1)[-1]
-        if not name or name == "civ5-controller" or name in claims:
+        if not _is_managed_worker_vm(name) or name in claims:
             continue
-        stop_cmd = ["gcloud", "compute", "instances", "stop", name, f"--zone={zone}", f"--project={cfg.gcp_project}", "--quiet"]
-        if cfg.gcp_account:
-            stop_cmd.insert(5, f"--account={cfg.gcp_account}")
-        subprocess.run(stop_cmd, capture_output=True, timeout=120, check=False)
-        stopped.append(name)
+        if stopper(cfg, name, zone or None):
+            stopped.append(name)
     return stopped
 
 
-def revive_tmux_civ_session(cfg: HarnessConfig) -> bool:
-    """Automatically restart the autonomous agy civ session after an unexpected crash."""
+def reap_live_orphan_vms(
+    snap: LabSnapshot,
+    state: Dict[str, Any],
+    cfg: HarnessConfig,
+    *,
+    dry_run: bool = False,
+    stop_vm_fn: Optional[Callable[[HarnessConfig, str], bool]] = None,
+) -> List[str]:
+    """Reap managed `civ5-rl-*` VMs running unclaimed for >=2 polls (>=9 min) even while `civ` is alive."""
+    seen: set = set()
+    running_managed: List[str] = []
+    for name in list(snap.running_cpu_vms) + list(snap.running_gpu_vms):
+        if _is_managed_worker_vm(name) and name not in seen:
+            seen.add(name)
+            running_managed.append(name)
+
+    unclaimed_running = [name for name in running_managed if name not in snap.active_claims]
+    unclaimed_set = set(unclaimed_running)
+
+    since_map: Dict[str, float] = state.setdefault("unclaimed_running_since", {})
+    polls_map: Dict[str, int] = state.setdefault("unclaimed_running_polls", {})
+
+    for tracked in list(since_map.keys()):
+        if tracked not in unclaimed_set or not _is_managed_worker_vm(tracked):
+            since_map.pop(tracked, None)
+            polls_map.pop(tracked, None)
+    for tracked in list(polls_map.keys()):
+        if tracked not in unclaimed_set or not _is_managed_worker_vm(tracked):
+            polls_map.pop(tracked, None)
+
+    stopped: List[str] = []
+    grace_sec = cfg.orphan_vm_grace_min * 60.0
+    stopper = stop_vm_fn or (lambda c, n: stop_gcp_worker_vm(c, n))
+
+    for vm in unclaimed_running:
+        if vm not in since_map:
+            since_map[vm] = float(snap.now_ts)
+            polls_map[vm] = 1
+        else:
+            polls_map[vm] = int(polls_map.get(vm, 1)) + 1
+
+        elapsed_sec = float(snap.now_ts) - float(since_map[vm])
+        if polls_map[vm] >= cfg.orphan_vm_min_polls and elapsed_sec >= grace_sec:
+            if not dry_run:
+                if stopper(cfg, vm):
+                    stopped.append(vm)
+                    since_map.pop(vm, None)
+                    polls_map.pop(vm, None)
+                    _append_decision(cfg.decisions_path, {
+                        "ts": snap.now_ts,
+                        "event": "WATCHDOG_REAP_LIVE_ORPHAN",
+                        "vm": vm,
+                        "unclaimed_sec": round(elapsed_sec, 1),
+                    })
+    return stopped
+
+
+def _pane_has_agy_prompt(pane_text: str) -> bool:
+    for line in pane_text.splitlines():
+        stripped = line.lstrip()
+        if stripped == ">" or stripped.startswith("> "):
+            return True
+    return False
+
+
+def _pane_has_modal_or_splash(pane_text: str) -> bool:
+    low = pane_text.lower()
+    if not low.strip():
+        return False
+    markers = (
+        "press esc",
+        "esc to dismiss",
+        "esc to close",
+        "welcome",
+        "what's new",
+        "release notes",
+        "trust this",
+        "continue",
+        "modal",
+    )
+    return any(m in low for m in markers)
+
+
+def revive_tmux_civ_session(
+    cfg: HarnessConfig,
+    ready_timeout_sec: float = 30.0,
+    poll_interval_sec: float = 1.0,
+) -> bool:
+    """Automatically restart the autonomous agy civ session and wait up to 30s for `>` prompt."""
     agy_bin = shutil.which("agy") or "/home/guido/.local/bin/agy"
     if not Path(agy_bin).exists():
         return False
-    res = subprocess.run(
-        ["tmux", "new-session", "-d", "-s", cfg.tmux_session, "-c", str(cfg.repo_dir), f"{agy_bin} --dangerously-skip-permissions"],
-        capture_output=True,
-        check=False,
-    )
+    try:
+        res = subprocess.run(
+            ["tmux", "new-session", "-d", "-s", cfg.tmux_session, "-c", str(cfg.repo_dir), f"{agy_bin} --dangerously-skip-permissions"],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        print(f"[harness-watchdog] WARN: tmux new-session failed: {exc}", file=sys.stderr, flush=True)
+        return False
     if res.returncode != 0:
         return False
-    time.sleep(5.0)
+
+    start_mono = time.monotonic()
+    deadline = start_mono + max(0.0, float(ready_timeout_sec))
+    esc_sent = 0
+    prompt_ready = False
+    while True:
+        pane = _run_cmd(["tmux", "capture-pane", "-t", cfg.tmux_session, "-p", "-S", "-45"], timeout=10)
+        if _pane_has_agy_prompt(pane):
+            prompt_ready = True
+            break
+        if esc_sent < 2 and pane.strip():
+            if _pane_has_modal_or_splash(pane) or (time.monotonic() - start_mono) >= 8.0:
+                send_tmux_escape(cfg.tmux_session)
+                esc_sent += 1
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(min(poll_interval_sec, max(0.0, deadline - time.monotonic())))
+
+    if not prompt_ready:
+        print(
+            f"[harness-watchdog] WARN: agy prompt '>' did not appear within {ready_timeout_sec:.0f}s in session {cfg.tmux_session!r}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+
     resume_prompt = (
         "/goal Auto-revived by harness-watchdog after previous session exited unexpectedly. "
         "Read ~/REMOTE_HANDOFF.md, docs/controller_harness.md, runs/taste_scorecard.md, "
@@ -597,8 +947,42 @@ def revive_tmux_civ_session(cfg: HarnessConfig) -> bool:
         "drain queued promotions first, keep 4-6 parallel tracks on Model='inherit' -> Gemini 4 Neon high, "
         "atomic fc_lab_coord.py VM claims, unconditional finally: VM auto-stop, and $20 budget reserve floor)."
     )
-    inject_tmux_message(cfg.tmux_session, resume_prompt)
+    try:
+        inject_tmux_message(cfg.tmux_session, resume_prompt)
+    except Exception as exc:
+        print(f"[harness-watchdog] WARN: failed to inject resume prompt after revive: {exc}", file=sys.stderr, flush=True)
+        return False
     return True
+
+
+def _build_snapshot_summary(
+    snap: LabSnapshot,
+    taste_stats: Dict[str, Any],
+    state: Dict[str, Any],
+    effective_spend: float,
+    stopped_orphans: Sequence[str],
+) -> Dict[str, Any]:
+    return {
+        "screens_per_hr": snap.screens_per_hr,
+        "virgin_evals_per_hr": snap.virgin_evals_per_hr,
+        "total_virgin_gates": snap.total_virgin_gates,
+        "failed_virgin_gates": snap.failed_virgin_gates,
+        "zero_promo_streak": snap.recent_zero_promo_streak,
+        "taste_outcomes": taste_stats["n_outcomes"],
+        "taste_brier_skill": taste_stats["brier_skill_score"],
+        "estimated_live_burn_usd": round(float(state.get("estimated_live_burn_usd", 0.0) or 0.0), 4),
+        "effective_spend_usd": round(effective_spend, 4),
+        "running_cpu_vms": len(snap.running_cpu_vms),
+        "unclaimed_idle_vms": len(snap.unclaimed_idle_vms),
+        "active_claims": len(snap.active_claims),
+        "running_gpu_vms": len(snap.running_gpu_vms),
+        "queued_candidates": len(snap.queued_candidates),
+        "running_gates": len(snap.running_gates),
+        "active_subagents": snap.active_subagents,
+        "active_tasks": snap.active_tasks,
+        "idle_at_prompt": snap.controller_idle_at_prompt,
+        "stopped_orphans": list(stopped_orphans),
+    }
 
 
 def run_once(
@@ -610,51 +994,199 @@ def run_once(
     session_alive_fn: Optional[Callable[[str], bool]] = None,
     revive_fn: Optional[Callable[[HarnessConfig], bool]] = None,
     cleanup_orphans_fn: Optional[Callable[[HarnessConfig], List[str]]] = None,
+    stop_vm_fn: Optional[Callable[[HarnessConfig, str], bool]] = None,
+    send_esc_fn: Optional[Callable[[str], bool]] = None,
+    kill_session_fn: Optional[Callable[[str], bool]] = None,
 ) -> Dict[str, Any]:
     if not dry_run and snapshot_fn is None:
         alive = (session_alive_fn or tmux_session_alive)(cfg.tmux_session)
         if not alive:
-            # Never spam Claude/Codex on a dead session; clean orphan VMs & auto-revive (max 1x / 15 min)
+            # Never spam Claude/Codex on a dead session; ALWAYS clean orphan VMs even at budget floor,
+            # and auto-revive only if budget > reserve floor and outside 15-min cooldown.
             now_ts = time.time()
-            st: Dict[str, Any] = {}
-            if cfg.state_path.exists():
-                try:
-                    st = json.loads(cfg.state_path.read_text(encoding="utf-8"))
-                except json.JSONDecodeError:
-                    st = {}
+            st = _load_state(cfg.state_path)
             last_revive = float(st.get("last_fired", {}).get("AUTO_REVIVE", 0.0) or 0.0)
             stopped_orphans = (cleanup_orphans_fn or stop_unclaimed_running_workers)(cfg)
+            ledger_now = parse_ledger(cfg.ledger_path, now_ts=now_ts)
+            effective_spend = compute_effective_spend(ledger_now["total_spend_usd"], st)
+            remaining_budget = cfg.total_budget_usd - effective_spend
+            budget_blocked = remaining_budget <= cfg.budget_reserve_usd
             revived = False
-            if (now_ts - last_revive) >= 15 * 60.0:
+            if (not budget_blocked) and (now_ts - last_revive) >= cfg.auto_revive_cooldown_min * 60.0:
                 revived = (revive_fn or revive_tmux_civ_session)(cfg)
                 if revived:
                     st.setdefault("last_fired", {})["AUTO_REVIVE"] = now_ts
-                    cfg.state_path.parent.mkdir(parents=True, exist_ok=True)
-                    cfg.state_path.write_text(json.dumps(st, indent=2), encoding="utf-8")
-                    cfg.decisions_path.parent.mkdir(parents=True, exist_ok=True)
-                    with cfg.decisions_path.open("a", encoding="utf-8") as fh:
-                        fh.write(json.dumps({
-                            "ts": now_ts,
-                            "event": "WATCHDOG_AUTO_REVIVE",
-                            "stopped_orphans": stopped_orphans,
-                            "revived": revived,
-                        }) + "\n")
+                    st["frozen_esc_sent"] = False
+                    st["last_progress_ts"] = now_ts
+                    st.pop("last_progress_sig", None)
+                    st.pop("idle_since_ts", None)
+                    _save_state_atomic(cfg.state_path, st)
+                    _append_decision(cfg.decisions_path, {
+                        "ts": now_ts,
+                        "event": "WATCHDOG_AUTO_REVIVE",
+                        "stopped_orphans": stopped_orphans,
+                        "revived": revived,
+                        "effective_spend_usd": round(effective_spend, 4),
+                    })
+            elif budget_blocked:
+                _append_decision(cfg.decisions_path, {
+                    "ts": now_ts,
+                    "event": "WATCHDOG_AUTO_REVIVE_BLOCKED_BUDGET",
+                    "stopped_orphans": stopped_orphans,
+                    "effective_spend_usd": round(effective_spend, 4),
+                    "remaining_budget_usd": round(remaining_budget, 4),
+                })
+            triggers_out: List[Dict[str, Any]] = (
+                [{
+                    "kind": "AUTO_REVIVE",
+                    "priority": 0,
+                    "reason": (
+                        f"Tmux session {cfg.tmux_session!r} missing; stopped {len(stopped_orphans)} "
+                        "orphan worker(s) and auto-revived session."
+                    ),
+                }]
+                if revived
+                else []
+            )
             return {
-                "triggers": ["AUTO_REVIVE"] if revived else [],
+                "triggers": triggers_out,
                 "injected": revived,
                 "skipped_queued": False,
                 "session_missing": True,
+                "budget_blocked": budget_blocked,
                 "stopped_orphans": stopped_orphans,
                 "message": "",
-                "snapshot": {"tmux_session_alive": False, "revived": revived, "stopped_orphans": stopped_orphans},
+                "snapshot": {
+                    "tmux_session_alive": False,
+                    "revived": revived,
+                    "budget_blocked": budget_blocked,
+                    "effective_spend_usd": round(effective_spend, 4),
+                    "stopped_orphans": stopped_orphans,
+                },
             }
+
     snap = (snapshot_fn or collect_live_snapshot)(cfg)
-    state: Dict[str, Any] = {}
-    if cfg.state_path.exists():
-        try:
-            state = json.loads(cfg.state_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            state = {}
+    # Capture progress signature BEFORE any watchdog-owned writes to decisions_path
+    progress_sig = compute_progress_signature(snap, cfg)
+    state = _load_state(cfg.state_path)
+    accumulate_live_burn(snap, state, cfg)
+    effective_spend = compute_effective_spend(snap.total_spend_usd, state)
+    remaining_budget = cfg.total_budget_usd - effective_spend
+    budget_blocked = remaining_budget <= cfg.budget_reserve_usd
+
+    # Always reap unclaimed running civ5-rl-* orphan VMs even while civ is alive or budget is exhausted
+    stopped_orphans = reap_live_orphan_vms(snap, state, cfg, dry_run=dry_run, stop_vm_fn=stop_vm_fn)
+    wrote_decision = bool(stopped_orphans)
+
+    # Compute empirical taste stats ONCE per heartbeat and reuse cleanly across digest/scorecard/snapshot
+    taste_stats = compute_taste_stats(cfg.outcomes_path)
+
+    # Alive-but-frozen civ session detector (30 min default, 60 min while running_gates > 0)
+    if "last_progress_sig" not in state or state.get("last_progress_sig") != progress_sig:
+        state["last_progress_sig"] = progress_sig
+        state["last_progress_ts"] = snap.now_ts
+        state["frozen_esc_sent"] = False
+    else:
+        freeze_limit_sec = (
+            cfg.frozen_pane_with_gate_min * 60.0
+            if len(snap.running_gates) > 0
+            else cfg.frozen_pane_min * 60.0
+        )
+        frozen_elapsed_sec = snap.now_ts - float(state.get("last_progress_ts", snap.now_ts))
+        if frozen_elapsed_sec > freeze_limit_sec:
+            if not bool(state.get("frozen_esc_sent", False)):
+                esc_trigger = [{
+                    "kind": "FROZEN_ESC",
+                    "priority": 0,
+                    "reason": (
+                        f"Session {cfg.tmux_session!r} pane & lab files unchanged for "
+                        f"{frozen_elapsed_sec / 60.0:.1f} min; sending Escape to dismiss stuck modal."
+                    ),
+                }]
+                if not dry_run:
+                    (send_esc_fn or send_tmux_escape)(cfg.tmux_session)
+                    state["frozen_esc_sent"] = True
+                    _append_decision(cfg.decisions_path, {
+                        "ts": snap.now_ts,
+                        "event": "WATCHDOG_FROZEN_ESC",
+                        "frozen_min": round(frozen_elapsed_sec / 60.0, 1),
+                        "running_gates": len(snap.running_gates),
+                    })
+                    # Refresh signature for our own decisions write WITHOUT resetting last_progress_ts
+                    state["last_progress_sig"] = compute_progress_signature(snap, cfg)
+                    write_taste_scorecard_md(cfg.outcomes_path, cfg.hypotheses_path, cfg.scorecard_md_path, stats=taste_stats)
+                state["last_poll_ts"] = snap.now_ts
+                state["last_snapshot"] = _build_snapshot_summary(snap, taste_stats, state, effective_spend, stopped_orphans)
+                if not dry_run:
+                    _save_state_atomic(cfg.state_path, state)
+                return {
+                    "triggers": esc_trigger,
+                    "injected": not dry_run,
+                    "skipped_queued": False,
+                    "frozen_action": "esc_sent",
+                    "stopped_orphans": stopped_orphans,
+                    "budget_blocked": budget_blocked,
+                    "message": "",
+                    "snapshot": state["last_snapshot"],
+                }
+
+            # Still frozen on next poll after Escape -> cleanly kill civ, stop unclaimed workers, and revive (if budget allows)
+            revived = False
+            last_revive = float(state.get("last_fired", {}).get("AUTO_REVIVE", 0.0) or 0.0)
+            if not dry_run:
+                (kill_session_fn or kill_tmux_session)(cfg.tmux_session)
+                extra_stopped = (cleanup_orphans_fn or stop_unclaimed_running_workers)(cfg)
+                for vm in extra_stopped:
+                    if vm not in stopped_orphans:
+                        stopped_orphans.append(vm)
+                if (not budget_blocked) and (snap.now_ts - last_revive) >= cfg.auto_revive_cooldown_min * 60.0:
+                    revived = (revive_fn or revive_tmux_civ_session)(cfg)
+                    if revived:
+                        state.setdefault("last_fired", {})["AUTO_REVIVE"] = snap.now_ts
+                        state["frozen_esc_sent"] = False
+                        state["last_progress_ts"] = snap.now_ts
+                        state.pop("last_progress_sig", None)
+                        state.pop("idle_since_ts", None)
+                    else:
+                        state["frozen_esc_sent"] = False
+                else:
+                    state["frozen_esc_sent"] = False
+                _append_decision(cfg.decisions_path, {
+                    "ts": snap.now_ts,
+                    "event": "WATCHDOG_FROZEN_REVIVE",
+                    "frozen_min": round(frozen_elapsed_sec / 60.0, 1),
+                    "stopped_orphans": stopped_orphans,
+                    "revived": revived,
+                    "budget_blocked": budget_blocked,
+                    "effective_spend_usd": round(effective_spend, 4),
+                })
+                write_taste_scorecard_md(cfg.outcomes_path, cfg.hypotheses_path, cfg.scorecard_md_path, stats=taste_stats)
+            state["last_poll_ts"] = snap.now_ts
+            state["last_snapshot"] = _build_snapshot_summary(snap, taste_stats, state, effective_spend, stopped_orphans)
+            if not dry_run:
+                _save_state_atomic(cfg.state_path, state)
+            frozen_triggers: List[Dict[str, Any]] = (
+                [{
+                    "kind": "AUTO_REVIVE",
+                    "priority": 0,
+                    "reason": (
+                        f"Frozen session {cfg.tmux_session!r} unchanged for {frozen_elapsed_sec / 60.0:.1f} min "
+                        "after Escape; killed, stopped unclaimed workers, and revived."
+                    ),
+                }]
+                if revived
+                else []
+            )
+            return {
+                "triggers": frozen_triggers,
+                "injected": revived,
+                "skipped_queued": False,
+                "frozen_action": "revived" if revived else ("killed_budget_blocked" if budget_blocked else "killed_no_revive"),
+                "stopped_orphans": stopped_orphans,
+                "budget_blocked": budget_blocked,
+                "message": "",
+                "snapshot": state["last_snapshot"],
+            }
 
     if snap.controller_idle_at_prompt:
         state.setdefault("idle_since_ts", snap.now_ts)
@@ -663,26 +1195,48 @@ def run_once(
 
     triggers = evaluate_triggers(snap, state, cfg)
     injected = False
+    inject_error: Optional[str] = None
     msg = ""
     peer_files: Dict[str, str] = {}
 
     if triggers and not snap.has_queued_messages:
-        needs_council = any(t["kind"] in {"COUNCIL_ON_GATE_FAIL", "COUNCIL_BACKSTOP", "PLATEAU_BREAKER"} for t in triggers)
+        needs_council = any(t["kind"] in COUNCIL_TRIGGER_KINDS for t in triggers)
         if needs_council and not dry_run:
-            peer_files = (peer_critique_fn or run_external_peer_critique)(snap, triggers, cfg)
-        msg = format_intervention_message(triggers, snap, cfg, peer_files=peer_files)
+            # Persist COUNCIL_ATTEMPT BEFORE calling Claude/Codex or tmux inject so any failure can NEVER spam peers!
+            state.setdefault("last_fired", {})["COUNCIL_ATTEMPT"] = snap.now_ts
+            _save_state_atomic(cfg.state_path, state)
+            try:
+                if peer_critique_fn is None:
+                    peer_files = run_external_peer_critique(snap, triggers, cfg, taste_stats=taste_stats)
+                else:
+                    peer_files = peer_critique_fn(snap, triggers, cfg)
+            except Exception as exc:
+                print(f"[harness-watchdog] WARN: peer critique failed: {exc}", file=sys.stderr, flush=True)
+                peer_files = {}
+        msg = format_intervention_message(triggers, snap, cfg, peer_files=peer_files, taste_stats=taste_stats)
         if not dry_run:
-            (inject_fn or inject_tmux_message)(cfg.tmux_session, msg)
-            injected = True
-            last_fired = state.setdefault("last_fired", {})
-            for t in triggers:
-                last_fired[t["kind"]] = snap.now_ts
-            if needs_council:
-                state["last_audited_failed_gates"] = snap.failed_virgin_gates
-                last_fired["COUNCIL_BACKSTOP"] = snap.now_ts
-            cfg.decisions_path.parent.mkdir(parents=True, exist_ok=True)
-            with cfg.decisions_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps({
+            try:
+                (inject_fn or inject_tmux_message)(cfg.tmux_session, msg)
+                injected = True
+            except Exception as exc:
+                inject_error = str(exc)
+                print(f"[harness-watchdog] WARN: tmux inject failed: {exc}", file=sys.stderr, flush=True)
+                _append_decision(cfg.decisions_path, {
+                    "ts": snap.now_ts,
+                    "event": "WATCHDOG_INJECT_ERROR",
+                    "triggers": [t["kind"] for t in triggers],
+                    "peer_critiques": peer_files,
+                    "error": inject_error,
+                })
+                wrote_decision = True
+            if injected:
+                last_fired = state.setdefault("last_fired", {})
+                for t in triggers:
+                    last_fired[t["kind"]] = snap.now_ts
+                if needs_council:
+                    state["last_audited_failed_gates"] = snap.failed_virgin_gates
+                    last_fired["COUNCIL_BACKSTOP"] = snap.now_ts
+                _append_decision(cfg.decisions_path, {
                     "ts": snap.now_ts,
                     "event": "WATCHDOG_TRIGGER",
                     "triggers": [t["kind"] for t in triggers],
@@ -695,41 +1249,32 @@ def run_once(
                     "unclaimed_idle_vms": len(snap.unclaimed_idle_vms),
                     "active_claims": len(snap.active_claims),
                     "message": msg,
-                }) + "\n")
+                })
+                wrote_decision = True
 
-    taste_stats = compute_taste_stats(cfg.outcomes_path)
     if not dry_run:
-        write_taste_scorecard_md(cfg.outcomes_path, cfg.hypotheses_path, cfg.scorecard_md_path)
+        write_taste_scorecard_md(cfg.outcomes_path, cfg.hypotheses_path, cfg.scorecard_md_path, stats=taste_stats)
+        if wrote_decision:
+            # Do not let watchdog-owned decision appends mask an unchanged/frozen civ session
+            state["last_progress_sig"] = compute_progress_signature(snap, cfg)
+
     state["last_poll_ts"] = snap.now_ts
-    state["last_snapshot"] = {
-        "screens_per_hr": snap.screens_per_hr,
-        "virgin_evals_per_hr": snap.virgin_evals_per_hr,
-        "total_virgin_gates": snap.total_virgin_gates,
-        "failed_virgin_gates": snap.failed_virgin_gates,
-        "zero_promo_streak": snap.recent_zero_promo_streak,
-        "taste_outcomes": taste_stats["n_outcomes"],
-        "taste_brier_skill": taste_stats["brier_skill_score"],
-        "running_cpu_vms": len(snap.running_cpu_vms),
-        "unclaimed_idle_vms": len(snap.unclaimed_idle_vms),
-        "active_claims": len(snap.active_claims),
-        "running_gpu_vms": len(snap.running_gpu_vms),
-        "queued_candidates": len(snap.queued_candidates),
-        "running_gates": len(snap.running_gates),
-        "active_subagents": snap.active_subagents,
-        "active_tasks": snap.active_tasks,
-        "idle_at_prompt": snap.controller_idle_at_prompt,
-    }
+    state["last_snapshot"] = _build_snapshot_summary(snap, taste_stats, state, effective_spend, stopped_orphans)
     if not dry_run:
-        cfg.state_path.parent.mkdir(parents=True, exist_ok=True)
-        cfg.state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        _save_state_atomic(cfg.state_path, state)
 
-    return {
+    result: Dict[str, Any] = {
         "triggers": triggers,
         "injected": injected,
         "skipped_queued": bool(triggers and snap.has_queued_messages),
+        "stopped_orphans": stopped_orphans,
+        "budget_blocked": budget_blocked,
         "message": msg,
         "snapshot": state["last_snapshot"],
     }
+    if inject_error is not None:
+        result["inject_error"] = inject_error
+    return result
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -757,17 +1302,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     if args.seed_backstop_now and not args.dry_run:
-        st: Dict[str, Any] = {}
-        if cfg.state_path.exists():
-            try:
-                st = json.loads(cfg.state_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                st = {}
+        st = _load_state(cfg.state_path)
         ledger_now = parse_ledger(cfg.ledger_path)
         st.setdefault("last_fired", {})["COUNCIL_BACKSTOP"] = time.time()
         st["last_audited_failed_gates"] = ledger_now["failed_virgin_gates"]
-        cfg.state_path.parent.mkdir(parents=True, exist_ok=True)
-        cfg.state_path.write_text(json.dumps(st, indent=2), encoding="utf-8")
+        _save_state_atomic(cfg.state_path, st)
         print(
             f"[harness-watchdog] Seeded backstop (+90m) & last_audited_failed_gates={ledger_now['failed_virgin_gates']}.",
             flush=True,

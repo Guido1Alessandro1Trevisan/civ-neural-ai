@@ -1,0 +1,65 @@
+PYTHON ?= $(shell for p in .venv/bin/python python3.12 python3; do \
+	if command -v "$$p" >/dev/null 2>&1 && "$$p" -c "import pytest" >/dev/null 2>&1; then echo "$$p"; break; fi; \
+done; true)
+ifeq ($(strip $(PYTHON)),)
+PYTHON := python3
+endif
+PYTEST ?= $(PYTHON) -m pytest
+
+.PHONY: help install verify test lint zero-torch-check hypotheses-check lab-status queue taste
+
+help:
+	@echo "CivRL ML & Autonomous Lab Targets:"
+	@echo "  make install          Install editable package with train/eval/dev extras"
+	@echo "  make verify           Fast pre-launch gate (model, RL, eval, harness, zero-torch, hypotheses)"
+	@echo "  make test             Run full pytest suite"
+	@echo "  make lint             Run ruff lint check on core modules"
+	@echo "  make lab-status       Show live lab status dashboard (./scripts/lab status)"
+	@echo "  make queue            Show durable candidate promotion queue"
+	@echo "  make taste            Show research taste scorecard & dead-end summary"
+
+install:
+	$(PYTHON) -m pip install -e ".[train,eval,dev]"
+
+zero-torch-check:
+	$(PYTHON) -c "import sys; sys.modules['torch'] = None; sys.path.insert(0, 'src'); sys.path.insert(0, 'scripts'); \
+import fc_common, fc_eval, fc_lab_coord, fc_taste, fc_controller_harness; \
+import civ_ai.civ5.eval.stats_ci, civ_ai.civ5.eval.run_manifest; \
+print('Zero-torch control plane & eval contract OK')"
+
+hypotheses-check:
+	$(PYTHON) -c "import json, pathlib; \
+rows = [json.loads(line) for line in pathlib.Path('experiments/hypotheses.jsonl').read_text().splitlines() if line.strip()]; \
+assert rows and all(k in r for r in rows for k in ('id', 'kind', 'verdict', 'summary')), 'Invalid hypotheses.jsonl row'; \
+cfg = json.loads(pathlib.Path('configs/baseline_arm_d_eval.json').read_text()); \
+assert cfg['fairness_invariants']['require_zero_cp_leak'] is True; \
+print(f'hypotheses.jsonl OK ({len(rows)} rows) + baseline config OK')"
+
+verify: zero-torch-check hypotheses-check
+	$(PYTEST) \
+		tests/test_pure_civformer.py \
+		tests/test_recurrent_plan.py \
+		tests/test_rl_methodology_fixes.py \
+		tests/test_stats_ci.py \
+		tests/test_measurement_and_elo_fixes.py \
+		tests/test_run_manifest.py \
+		tests/test_fc_subsystem_invariants.py \
+		tests/test_fc_v21_vs_v22_funnel.py \
+		tests/test_controller_harness.py \
+		tests/test_fc_taste.py \
+		tests/test_harness_hardening.py
+
+test:
+	$(PYTEST) tests/
+
+lint:
+	$(PYTHON) -m ruff check src/civ_ai/civ5/eval/run_manifest.py scripts/fc_common.py
+
+lab-status:
+	./scripts/lab status
+
+queue:
+	$(PYTHON) scripts/fc_lab_coord.py queue
+
+taste:
+	$(PYTHON) scripts/fc_taste.py summary

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "civ-neural-ai"
-version = "3.0.0"
-description = "Zero-cheat 6-Brain Neural AI (v3-SimBa) for Civilization V (Vox Populi) and Civilization VI AI roadmap"
+version = "4.0.0"
+description = "Zero-cheat unified Full-Control PureCivFormer RL and autonomous research lab for Civilization V: Brave New World (1.0.3.279)"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

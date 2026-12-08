@@ -203,3 +203,88 @@ def test_brier_skill_surprises_ucb_queue_ranking_and_scorecard_injection(tmp_pat
     assert "TASTE(" in msg and "SURPRISES[" in msg and "v23_plan_pg" in msg
     res = run_once(cfg, snapshot_fn=lambda _: snap, inject_fn=lambda s, m: None, peer_critique_fn=lambda s, tr, c: {})
     assert res["snapshot"]["taste_outcomes"] == 4
+
+
+def test_taste_stats_computed_once_per_heartbeat_and_reused(tmp_path: Path, monkeypatch):
+    import fc_controller_harness as harness
+    import fc_taste as taste
+
+    q = tmp_path / "candidates.jsonl"
+    hyp = tmp_path / "hypotheses.jsonl"
+    hyp.write_text("", encoding="utf-8")
+    outcomes = tmp_path / "taste_outcomes.jsonl"
+    md_path = tmp_path / "taste_scorecard.md"
+
+    enqueue_candidate(
+        q,
+        candidate_id="cand_reuse_1",
+        checkpoint_path="/tmp/c1.cvfc",
+        engine_sha256="9ea1fcea",
+        baseline_id="armD",
+        seed_panel="950101",
+        mechanism_tag="plan_pg_v23",
+        pred_p_pass=0.80,
+    )
+    transition_candidate(q, "cand_reuse_1", "running_virgin", outcomes_path=outcomes, hypotheses_path=hyp)
+    transition_candidate(
+        q,
+        "cand_reuse_1",
+        "queued_rep2",
+        gate_metrics={"delta_elo": 55.0, "net_wins": 5, "elapsed_sec": 600},
+        outcomes_path=outcomes,
+        hypotheses_path=hyp,
+    )
+
+    real_compute = taste.compute_taste_stats
+    call_count = {"n": 0}
+
+    def counted_compute(path: Path):
+        call_count["n"] += 1
+        return real_compute(path)
+
+    monkeypatch.setattr(taste, "compute_taste_stats", counted_compute)
+    monkeypatch.setattr(harness, "compute_taste_stats", counted_compute)
+
+    cfg = HarnessConfig(
+        repo_dir=tmp_path,
+        ledger_path=tmp_path / "l.jsonl",
+        claims_dir=tmp_path / "claims",
+        queue_path=q,
+        outcomes_path=outcomes,
+        scorecard_md_path=md_path,
+        hypotheses_path=hyp,
+        state_path=tmp_path / "s.json",
+        decisions_path=tmp_path / "d.jsonl",
+    )
+    snap = LabSnapshot(
+        now_ts=1_765_000_000.0,
+        total_virgin_gates=4,
+        failed_virgin_gates=5,
+        recent_zero_promo_streak=5,
+        minutes_since_last_promotion=150.0,
+        screens_per_hr=12.0,
+        virgin_evals_per_hr=2.0,
+        total_spend_usd=10.0,
+        running_cpu_vms=[],
+        terminated_cpu_vms=[],
+        unclaimed_idle_vms=[],
+        active_claims={},
+        running_gpu_vms=[],
+        queued_candidates=[{"candidate_id": "cand_reuse_1", "state": "queued_rep2"}],
+        running_gates=[],
+        active_subagents=4,
+        active_tasks=1,
+        controller_idle_at_prompt=False,
+        has_queued_messages=False,
+    )
+    injected = []
+    res = run_once(
+        cfg,
+        snapshot_fn=lambda _: snap,
+        inject_fn=lambda s, m: injected.append(m),
+        peer_critique_fn=lambda s, tr, c: {},
+    )
+    assert res["injected"] is True
+    assert call_count["n"] == 1
+    assert "TASTE(n=1" in injected[0]
+    assert md_path.exists() and "plan_pg_v23" in md_path.read_text(encoding="utf-8")

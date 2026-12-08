@@ -207,7 +207,13 @@ def check_confirmation_eligibility(
         reasons.append("paired_virgin_gate_passed must be True")
 
     if primary_endpoint_preregistered:
-        if raw_p_value is None or not math.isfinite(raw_p_value) or raw_p_value < 0.0 or raw_p_value > 1.0:
+        if (
+            raw_p_value is None
+            or isinstance(raw_p_value, bool)
+            or not math.isfinite(raw_p_value)
+            or raw_p_value < 0.0
+            or raw_p_value > 1.0
+        ):
             reasons.append(f"raw_p_value must be in [0, 1] for preregistered primary endpoint, got {raw_p_value!r}")
         elif raw_p_value > alpha:
             reasons.append(f"raw_p_value ({raw_p_value:.6g}) exceeds alpha ({alpha:.6g})")
@@ -215,7 +221,12 @@ def check_confirmation_eligibility(
         if not isinstance(holm_bonferroni_passed, bool) or not holm_bonferroni_passed:
             reasons.append("holm_bonferroni_passed must be True")
         if adjusted_p_value is not None:
-            if not math.isfinite(adjusted_p_value) or adjusted_p_value < 0.0 or adjusted_p_value > 1.0:
+            if (
+                isinstance(adjusted_p_value, bool)
+                or not math.isfinite(adjusted_p_value)
+                or adjusted_p_value < 0.0
+                or adjusted_p_value > 1.0
+            ):
                 reasons.append(f"adjusted_p_value must be in [0, 1], got {adjusted_p_value!r}")
             elif adjusted_p_value > alpha:
                 reasons.append(
@@ -253,6 +264,7 @@ class WaveRecord:
     )
     paired_virgin_gate_passed: bool = False
     holm_bonferroni_passed: bool = False
+    primary_endpoint_preregistered: bool = False
     raw_p_value: Optional[float] = None
     adjusted_p_value: Optional[float] = None
     alpha: float = 0.05
@@ -289,6 +301,10 @@ class WaveRecord:
             raise LedgerValidationError(
                 f"confirmed_improvement must be a bool, got {self.confirmed_improvement!r}"
             )
+        if not isinstance(self.primary_endpoint_preregistered, bool):
+            raise LedgerValidationError(
+                f"primary_endpoint_preregistered must be a bool, got {self.primary_endpoint_preregistered!r}"
+            )
         for int_field in ("control_runs_reused", "false_negative_audits"):
             val = getattr(self, int_field)
             if isinstance(val, bool) or not isinstance(val, int) or val < 0:
@@ -314,6 +330,8 @@ class WaveRecord:
                 paired_virgin_gate_passed=self.paired_virgin_gate_passed,
                 holm_bonferroni_passed=self.holm_bonferroni_passed,
                 adjusted_p_value=self.adjusted_p_value,
+                raw_p_value=self.raw_p_value,
+                primary_endpoint_preregistered=self.primary_endpoint_preregistered,
                 alpha=self.alpha,
             )
             if not eligible:
@@ -335,6 +353,7 @@ class WaveRecord:
             "replication_seed": self.replication_seed,
             "paired_virgin_gate_passed": self.paired_virgin_gate_passed,
             "holm_bonferroni_passed": self.holm_bonferroni_passed,
+            "primary_endpoint_preregistered": self.primary_endpoint_preregistered,
             "raw_p_value": self.raw_p_value,
             "adjusted_p_value": self.adjusted_p_value,
             "alpha": self.alpha,
@@ -371,6 +390,7 @@ class WaveRecord:
             unassisted_official_wins=wins,
             paired_virgin_gate_passed=bool(raw.get("paired_virgin_gate_passed", False)),
             holm_bonferroni_passed=bool(raw.get("holm_bonferroni_passed", False)),
+            primary_endpoint_preregistered=bool(raw.get("primary_endpoint_preregistered", False)),
             raw_p_value=(None if raw.get("raw_p_value") is None else float(raw["raw_p_value"])),
             adjusted_p_value=(
                 None if raw.get("adjusted_p_value") is None else float(raw["adjusted_p_value"])
@@ -408,6 +428,7 @@ def create_wave_record(
     unassisted_official_wins: Optional[Mapping[str, Any]] = None,
     paired_virgin_gate_passed: bool = False,
     holm_bonferroni_passed: bool = False,
+    primary_endpoint_preregistered: bool = False,
     raw_p_value: Optional[float] = None,
     adjusted_p_value: Optional[float] = None,
     alpha: float = 0.05,
@@ -432,6 +453,7 @@ def create_wave_record(
         unassisted_official_wins=wins,
         paired_virgin_gate_passed=paired_virgin_gate_passed,
         holm_bonferroni_passed=holm_bonferroni_passed,
+        primary_endpoint_preregistered=primary_endpoint_preregistered,
         raw_p_value=raw_p_value,
         adjusted_p_value=adjusted_p_value,
         alpha=alpha,
@@ -526,6 +548,8 @@ def _is_verified_confirmed(rec: WaveRecord) -> Tuple[bool, List[str]]:
         paired_virgin_gate_passed=rec.paired_virgin_gate_passed,
         holm_bonferroni_passed=rec.holm_bonferroni_passed,
         adjusted_p_value=rec.adjusted_p_value,
+        raw_p_value=rec.raw_p_value,
+        primary_endpoint_preregistered=rec.primary_endpoint_preregistered,
         alpha=rec.alpha,
     )
 
@@ -774,10 +798,16 @@ def render_markdown_dashboard(
         for rec in records:
             ok, _ = _is_verified_confirmed(rec)
             conf_str = "YES" if ok else ("BLOCKED" if rec.confirmed_improvement else "no")
-            gate_str = (
-                f"{'V' if rec.paired_virgin_gate_passed else '-'}/"
-                f"{'HB' if rec.holm_bonferroni_passed else '-'}"
+            stat_gate = (
+                "HB+PR"
+                if (rec.holm_bonferroni_passed and rec.primary_endpoint_preregistered)
+                else (
+                    "HB"
+                    if rec.holm_bonferroni_passed
+                    else ("PR" if rec.primary_endpoint_preregistered else "-")
+                )
             )
+            gate_str = f"{'V' if rec.paired_virgin_gate_passed else '-'}/{stat_gate}"
             k = rec.unassisted_official_wins["King"]
             d = rec.unassisted_official_wins["Deity"]
             k_str = f"{k.official_non_time_wins}/{k.official_time_wins}/{k.unfinished_t360} (N={k.n_games})"
@@ -833,6 +863,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--replication-seed", type=int, default=None)
     p_rec.add_argument("--paired-virgin-gate-passed", action="store_true")
     p_rec.add_argument("--holm-bonferroni-passed", action="store_true")
+    p_rec.add_argument(
+        "--primary-endpoint-preregistered",
+        action="store_true",
+        help="Confirm via pre-registered single primary endpoint (raw_p_value <= alpha)",
+    )
     p_rec.add_argument("--raw-p-value", type=float, default=None)
     p_rec.add_argument("--adjusted-p-value", type=float, default=None)
     p_rec.add_argument("--alpha", type=float, default=0.05)
@@ -879,6 +914,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 unassisted_official_wins=wins_dict,
                 paired_virgin_gate_passed=args.paired_virgin_gate_passed,
                 holm_bonferroni_passed=args.holm_bonferroni_passed,
+                primary_endpoint_preregistered=args.primary_endpoint_preregistered,
                 raw_p_value=args.raw_p_value,
                 adjusted_p_value=args.adjusted_p_value,
                 alpha=args.alpha,

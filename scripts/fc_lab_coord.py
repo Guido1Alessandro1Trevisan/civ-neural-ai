@@ -2,9 +2,10 @@
 """Minimal, atomic file-based coordination for Civ5-Controller multi-agent tracks.
 
 Implements the two unanimous Claude+Codex coordination upgrades:
-  1. Atomic VM/GPU lease files (`runs/claims/<resource>.json` via O_CREAT|O_EXCL
-     with expiry + dead-PID auto-reclaim) so disjoint VM/GPU ownership is enforced
-     in code instead of LLM memory.
+  1. Atomic VM/GPU lease files (`runs/claims/<resource>.json` serialized via
+     `fcntl.flock` on `claims/.claims.lock` + atomic `temp + os.replace`, with
+     expiry, lease renewal, and dead-PID auto-reclaim) so disjoint VM/GPU
+     ownership is enforced in code instead of LLM memory.
   2. Durable Candidate Promotion Queue (`runs/candidates.jsonl`) with explicit
      state transitions (`queued_virgin -> running_virgin -> queued_rep2 ->
      running_rep2 -> promoted | rejected`), checkpoint/engine SHA256 pinning, and
@@ -14,18 +15,20 @@ Implements the two unanimous Claude+Codex coordination upgrades:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Iterator, List, Optional, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fc_taste import (
     DEFAULT_HYPOTHESES_PATH,
-    DEFAULT_OUTCOMES_PATH,
     rank_queued_candidates,
     record_outcome,
 )
@@ -75,27 +78,67 @@ def _safe_resource_name(resource: str) -> str:
     return clean
 
 
+@contextmanager
+def _claims_lock(claims_dir: Path) -> Iterator[None]:
+    """Serialize all claim directory reads/writes under an exclusive flock."""
+    claims_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = claims_dir / ".claims.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def _write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
+    """Atomically write a JSON file in the same directory using temp file + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_name = fh.name
+            json.dump(payload, fh, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, str(path))
+    except Exception:
+        if tmp_name:
+            _unlink_quiet(Path(tmp_name))
+        raise
+
+
 def list_active_claims(claims_dir: Path, now_ts: Optional[float] = None, purge_expired: bool = True) -> Dict[str, Dict[str, Any]]:
     """Return all currently live resource leases, optionally purging expired or dead-PID leases."""
     now_ts = time.time() if now_ts is None else now_ts
     active: Dict[str, Dict[str, Any]] = {}
     if not claims_dir.exists():
         return active
-    for path in sorted(claims_dir.glob("*.json")):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            if purge_expired:
-                _unlink_quiet(path)
-            continue
-        expires_ts = float(data.get("expires_ts", 0.0) or 0.0)
-        pid = data.get("pid")
-        expired = expires_ts <= now_ts or not _pid_alive(pid if isinstance(pid, int) else None)
-        if expired:
-            if purge_expired:
-                _unlink_quiet(path)
-            continue
-        active[str(data.get("resource", path.stem))] = data
+    with _claims_lock(claims_dir):
+        for path in sorted(claims_dir.glob("*.json")):
+            if path.name.startswith("."):
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                if purge_expired:
+                    _unlink_quiet(path)
+                continue
+            expires_ts = float(data.get("expires_ts", 0.0) or 0.0)
+            pid = data.get("pid")
+            expired = expires_ts <= now_ts or not _pid_alive(pid if isinstance(pid, int) else None)
+            if expired:
+                if purge_expired:
+                    _unlink_quiet(path)
+                continue
+            active[str(data.get("resource", path.stem))] = data
     return active
 
 
@@ -108,9 +151,8 @@ def claim_resource(
     note: str = "",
     now_ts: Optional[float] = None,
 ) -> bool:
-    """Atomically claim a VM or GPU using O_CREAT|O_EXCL. Returns True if acquired."""
+    """Atomically claim a VM or GPU under flock + temp/os.replace. Returns True if acquired."""
     now_ts = time.time() if now_ts is None else now_ts
-    claims_dir.mkdir(parents=True, exist_ok=True)
     safe = _safe_resource_name(resource)
     claim_path = claims_dir / f"{safe}.json"
     payload = {
@@ -122,46 +164,70 @@ def claim_resource(
         "expires_ts": now_ts + max(60.0, float(ttl_sec)),
     }
 
-    for attempt in range(2):
-        try:
-            fd = os.open(str(claim_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    with _claims_lock(claims_dir):
+        if claim_path.exists():
             try:
-                os.write(fd, json.dumps(payload, indent=2).encode("utf-8"))
-            finally:
-                os.close(fd)
-            return True
-        except FileExistsError:
-            if attempt == 0:
-                # Reclaim if expired or owned by a dead local PID
-                try:
-                    existing = json.loads(claim_path.read_text(encoding="utf-8"))
-                    exp = float(existing.get("expires_ts", 0.0) or 0.0)
-                    ep = existing.get("pid")
-                    if exp <= now_ts or not _pid_alive(ep if isinstance(ep, int) else None):
-                        _unlink_quiet(claim_path)
-                        continue
-                except Exception:
-                    _unlink_quiet(claim_path)
-                    continue
+                existing = json.loads(claim_path.read_text(encoding="utf-8"))
+                exp = float(existing.get("expires_ts", 0.0) or 0.0)
+                ep = existing.get("pid")
+                if exp > now_ts and _pid_alive(ep if isinstance(ep, int) else None):
+                    return False
+            except Exception:
+                pass
+        _write_json_atomic(claim_path, payload)
+        return True
+
+
+def renew_claim(
+    claims_dir: Path,
+    resource: str,
+    owner: str,
+    ttl_sec: float = 1800.0,
+    now_ts: Optional[float] = None,
+) -> bool:
+    """Extend TTL on an active lease owned by `owner`. Returns True if renewed."""
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    if not claims_dir.exists():
+        return False
+    safe = _safe_resource_name(resource)
+    claim_path = claims_dir / f"{safe}.json"
+    with _claims_lock(claims_dir):
+        if not claim_path.exists():
             return False
-    return False
+        try:
+            data = json.loads(claim_path.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        if data.get("owner") != owner:
+            return False
+        exp = float(data.get("expires_ts", 0.0) or 0.0)
+        ep = data.get("pid")
+        if exp <= now_ts or not _pid_alive(ep if isinstance(ep, int) else None):
+            return False
+        data["expires_ts"] = now_ts + max(60.0, float(ttl_sec))
+        data["renewed_ts"] = now_ts
+        _write_json_atomic(claim_path, data)
+        return True
 
 
 def release_claim(claims_dir: Path, resource: str, owner: Optional[str] = None) -> bool:
     """Release a claim (if owner is given, only release if owner matches)."""
+    if not claims_dir.exists():
+        return False
     safe = _safe_resource_name(resource)
     claim_path = claims_dir / f"{safe}.json"
-    if not claim_path.exists():
-        return False
-    if owner is not None:
-        try:
-            data = json.loads(claim_path.read_text(encoding="utf-8"))
-            if data.get("owner") != owner:
-                return False
-        except Exception:
-            pass
-    _unlink_quiet(claim_path)
-    return True
+    with _claims_lock(claims_dir):
+        if not claim_path.exists():
+            return False
+        if owner is not None:
+            try:
+                data = json.loads(claim_path.read_text(encoding="utf-8"))
+                if data.get("owner") != owner:
+                    return False
+            except Exception:
+                pass
+        _unlink_quiet(claim_path)
+        return True
 
 
 def _sha256_file_short(path_str: str) -> str:
@@ -450,6 +516,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_r.add_argument("resource")
     p_r.add_argument("--owner", default=None)
 
+    p_rn = sub.add_parser("renew", help="Renew an active VM or GPU claim")
+    p_rn.add_argument("resource")
+    p_rn.add_argument("--owner", required=True)
+    p_rn.add_argument("--ttl", type=float, default=1800.0)
+
     sub.add_parser("list", help="List active VM/GPU claims")
 
     p_e = sub.add_parser("enqueue", help="Enqueue a fast-screen winner for virgin gate")
@@ -496,6 +567,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ok = release_claim(args.claims_dir, args.resource, owner=args.owner)
         print(json.dumps({"released": ok, "resource": args.resource}))
         return 0
+    if args.cmd == "renew":
+        ok = renew_claim(args.claims_dir, args.resource, args.owner, ttl_sec=args.ttl)
+        print(json.dumps({"renewed": ok, "resource": args.resource, "owner": args.owner}))
+        return 0 if ok else 1
     if args.cmd == "list":
         print(json.dumps(list_active_claims(args.claims_dir), indent=2))
         return 0

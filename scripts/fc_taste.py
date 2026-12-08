@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -308,9 +310,10 @@ def format_taste_digest(
     outcomes_path: Path,
     hypotheses_path: Optional[Path] = None,
     max_mechs: int = 5,
+    stats: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Compact one-line empirical taste scorecard + surprises + dead ends for dispatches & councils."""
-    stats = compute_taste_stats(outcomes_path)
+    stats = compute_taste_stats(outcomes_path) if stats is None else stats
     parts: List[str] = []
     if stats["n_outcomes"] > 0:
         bss = stats["brier_skill_score"]
@@ -347,9 +350,10 @@ def write_taste_scorecard_md(
     outcomes_path: Path,
     hypotheses_path: Optional[Path],
     out_md_path: Path,
+    stats: Optional[Dict[str, Any]] = None,
 ) -> Path:
     """Render a compact (<20-line) stateless Taste Scorecard markdown file for agents & councils."""
-    stats = compute_taste_stats(outcomes_path)
+    stats = compute_taste_stats(outcomes_path) if stats is None else stats
     bss = stats["brier_skill_score"]
     bss_s = f"{bss:+.3f}" if bss is not None else "n/a"
     brier_s = f"{stats['mean_brier']:.3f}" if stats["mean_brier"] is not None else "n/a"
@@ -377,5 +381,26 @@ def write_taste_scorecard_md(
         if dead:
             lines.append(f"**Blocked Dead Ends ({len(dead)}):** " + ", ".join(f"`{t}`" for t in dead[-8:]))
     out_md_path.parent.mkdir(parents=True, exist_ok=True)
-    out_md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    tmp_name: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(out_md_path.parent),
+            prefix=f".{out_md_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_name = fh.name
+            fh.write("\n".join(lines) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, str(out_md_path))
+    except Exception:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        raise
     return out_md_path

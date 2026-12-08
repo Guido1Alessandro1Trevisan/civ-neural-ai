@@ -11,13 +11,16 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import json
 import os
+import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -54,6 +57,53 @@ DEFAULT_DB = "/home/guido/civ5-work/data/equal.db"
 DEFAULT_LUA = "/home/guido/civ5-work/data/lua"
 DEFAULT_CLAIMS_DIR = REPO_ROOT / "runs" / "claims"
 
+GCLOUD_START_TIMEOUT_SEC: float = 180.0
+GCLOUD_DESCRIBE_TIMEOUT_SEC: float = 60.0
+GCLOUD_STOP_TIMEOUT_SEC: float = 180.0
+SSH_PREP_TIMEOUT_SEC: float = 120.0
+SCP_TIMEOUT_SEC: float = 120.0
+SHARD_EVAL_TIMEOUT_SEC: float = 1800.0
+
+
+@contextlib.contextmanager
+def _termination_signal_guard(label: str = "fleet") -> Iterator[None]:
+    """Install SIGTERM + SIGHUP handlers that raise SystemExit so `finally:` VM teardown always runs.
+
+    Restores previous handlers cleanly on exit. Safe to call from non-main threads (no-op).
+    Ignores duplicate termination signals once teardown has already been triggered.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    sigs = [s for s in (getattr(signal, "SIGTERM", None), getattr(signal, "SIGHUP", None)) if s is not None]
+    prev_handlers: Dict[int, Any] = {}
+    triggered = {"done": False}
+
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        try:
+            sig_name = signal.Signals(signum).name
+        except Exception:
+            sig_name = str(signum)
+        if triggered["done"]:
+            print(f"[{label}] Ignoring duplicate {sig_name} while VM teardown is in progress.", flush=True)
+            return
+        triggered["done"] = True
+        print(f"[{label}] Caught {sig_name} (signum={signum}); raising SystemExit for clean VM teardown.", flush=True)
+        raise SystemExit(128 + int(signum))
+
+    for sig in sigs:
+        prev_handlers[sig] = signal.getsignal(sig)
+        signal.signal(sig, _handle_signal)
+    try:
+        yield
+    finally:
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except Exception:
+                pass
+
 
 def _gcloud_auth_args() -> List[str]:
     args = [f"--project={GCP_PROJECT}"]
@@ -69,6 +119,8 @@ def _ssh_base(ip: str) -> List[str]:
         "-i",
         SSH_KEY,
         "-o",
+        "BatchMode=yes",
+        "-o",
         "UserKnownHostsFile=/dev/null",
         "-o",
         "StrictHostKeyChecking=no",
@@ -76,44 +128,70 @@ def _ssh_base(ip: str) -> List[str]:
         "ConnectTimeout=15",
         "-o",
         "ServerAliveInterval=30",
+        "-o",
+        "ServerAliveCountMax=3",
         f"guido@{ip}",
     ]
 
 
-def _scp_to(local_paths: Sequence[Path], ip: str, remote_dir: str) -> None:
+def _scp_to(
+    local_paths: Sequence[Path],
+    ip: str,
+    remote_dir: str,
+    *,
+    timeout: float = SCP_TIMEOUT_SEC,
+) -> None:
     cmd = [
         "scp",
         "-q",
         "-i",
         SSH_KEY,
         "-o",
+        "BatchMode=yes",
+        "-o",
         "UserKnownHostsFile=/dev/null",
         "-o",
         "StrictHostKeyChecking=no",
         "-o",
         "ConnectTimeout=15",
+        "-o",
+        "ServerAliveInterval=30",
+        "-o",
+        "ServerAliveCountMax=3",
         *[str(p) for p in local_paths],
         f"guido@{ip}:{remote_dir}",
     ]
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, timeout=timeout)
 
 
-def _scp_from(ip: str, remote_path: str, local_path: Path) -> None:
+def _scp_from(
+    ip: str,
+    remote_path: str,
+    local_path: Path,
+    *,
+    timeout: float = SCP_TIMEOUT_SEC,
+) -> None:
     cmd = [
         "scp",
         "-q",
         "-i",
         SSH_KEY,
         "-o",
+        "BatchMode=yes",
+        "-o",
         "UserKnownHostsFile=/dev/null",
         "-o",
         "StrictHostKeyChecking=no",
         "-o",
         "ConnectTimeout=15",
+        "-o",
+        "ServerAliveInterval=30",
+        "-o",
+        "ServerAliveCountMax=3",
         f"guido@{ip}:{remote_path}",
         str(local_path),
     ]
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, timeout=timeout)
 
 
 def _start_and_prepare_vm(
@@ -127,31 +205,44 @@ def _start_and_prepare_vm(
 ) -> Optional[Dict[str, Any]]:
     t0 = time.monotonic()
     acct_args = _gcloud_auth_args()
-    r = subprocess.run(
-        ["gcloud", "compute", "instances", "start", name, f"--zone={zone}", *acct_args, "--quiet"],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        r = subprocess.run(
+            ["gcloud", "compute", "instances", "start", name, f"--zone={zone}", *acct_args, "--quiet"],
+            capture_output=True,
+            text=True,
+            timeout=GCLOUD_START_TIMEOUT_SEC,
+        )
+    except subprocess.TimeoutExpired:
+        print(
+            f"[fleet] {name} ({zone}) timed out starting after {GCLOUD_START_TIMEOUT_SEC:.0f}s.",
+            flush=True,
+        )
+        return None
     if r.returncode != 0:
         print(f"[fleet] {name} ({zone}) failed to start (Spot stockout?): {r.stderr.strip()[:160]}", flush=True)
         return None
 
     ip = ""
     for _ in range(35):
-        d = subprocess.run(
-            [
-                "gcloud",
-                "compute",
-                "instances",
-                "describe",
-                name,
-                f"--zone={zone}",
-                *acct_args,
-                "--format=value(networkInterfaces[0].accessConfigs[0].natIP)",
-            ],
-            capture_output=True,
-            text=True,
-        )
+        try:
+            d = subprocess.run(
+                [
+                    "gcloud",
+                    "compute",
+                    "instances",
+                    "describe",
+                    name,
+                    f"--zone={zone}",
+                    *acct_args,
+                    "--format=value(networkInterfaces[0].accessConfigs[0].natIP)",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=GCLOUD_DESCRIBE_TIMEOUT_SEC,
+            )
+        except subprocess.TimeoutExpired:
+            time.sleep(3)
+            continue
         ip = d.stdout.strip()
         if ip:
             local_bin = REPO_ROOT / "runs" / "bin" / Path(binary).name
@@ -162,20 +253,33 @@ def _start_and_prepare_vm(
             chk_cmd = (
                 f"if [ -x {binary} ]; then sha256sum {binary} | awk '{{print $1}}'; else echo NEED_BIN; fi"
             )
-            chk = subprocess.run(
-                [*_ssh_base(ip), chk_cmd],
-                capture_output=True,
-                text=True,
-            )
+            try:
+                chk = subprocess.run(
+                    [*_ssh_base(ip), chk_cmd],
+                    capture_output=True,
+                    text=True,
+                    timeout=SSH_PREP_TIMEOUT_SEC,
+                )
+            except subprocess.TimeoutExpired:
+                time.sleep(3)
+                continue
             rem_out = chk.stdout.strip()
             if chk.returncode == 0 and rem_out != "NEED_BIN" and (not expected_sha or rem_out == expected_sha):
                 break
             elif chk.returncode == 0 and local_bin.is_file():
                 reason = "missing" if rem_out == "NEED_BIN" else f"stale sha ({rem_out[:12]} != {expected_sha[:12]})"
                 print(f"[fleet] {name} uploading verified binary {local_bin.name} ({reason})...", flush=True)
-                subprocess.run([*_ssh_base(ip), f"mkdir -p {Path(binary).parent}"], check=True)
-                _scp_to([local_bin], ip, binary)
-                subprocess.run([*_ssh_base(ip), f"chmod +x {binary}"], check=True)
+                subprocess.run(
+                    [*_ssh_base(ip), f"mkdir -p {Path(binary).parent}"],
+                    check=True,
+                    timeout=SSH_PREP_TIMEOUT_SEC,
+                )
+                _scp_to([local_bin], ip, binary, timeout=SCP_TIMEOUT_SEC)
+                subprocess.run(
+                    [*_ssh_base(ip), f"chmod +x {binary}"],
+                    check=True,
+                    timeout=SSH_PREP_TIMEOUT_SEC,
+                )
                 break
             elif chk.returncode == 0:
                 print(f"[fleet] {name} missing binary {binary}; skipping.", flush=True)
@@ -193,33 +297,76 @@ def _start_and_prepare_vm(
             f"touch {remote_root}/src/civ_ai/__init__.py {remote_root}/src/civ_ai/civ5/__init__.py {remote_root}/src/civ_ai/civ5/eval/__init__.py",
         ],
         check=True,
+        timeout=SSH_PREP_TIMEOUT_SEC,
     )
-    _scp_to([REPO_ROOT / "scripts" / "fc_eval.py"], ip, f"{remote_root}/scripts/fc_eval.py")
-    _scp_to([REPO_ROOT / "src" / "civ_ai" / "civ5" / "eval" / "stats_ci.py"], ip, f"{remote_root}/src/civ_ai/civ5/eval/stats_ci.py")
+    _scp_to([REPO_ROOT / "scripts" / "fc_eval.py"], ip, f"{remote_root}/scripts/fc_eval.py", timeout=SCP_TIMEOUT_SEC)
+    _scp_to(
+        [REPO_ROOT / "src" / "civ_ai" / "civ5" / "eval" / "stats_ci.py"],
+        ip,
+        f"{remote_root}/src/civ_ai/civ5/eval/stats_ci.py",
+        timeout=SCP_TIMEOUT_SEC,
+    )
 
     weights = [checkpoint]
     if champion is not None:
         weights.append(champion)
-    _scp_to(weights, ip, f"{remote_root}/weights/")
+    _scp_to(weights, ip, f"{remote_root}/weights/", timeout=SCP_TIMEOUT_SEC)
     print(f"[fleet] {name} ({zone}, {ip}) ready in {time.monotonic() - t0:.1f}s", flush=True)
     return {"name": name, "zone": zone, "ip": ip, "remote_root": remote_root, "usable": True}
 
 
-def _stop_vm(name: str, zone: str) -> None:
-    subprocess.run(
-        [
-            "gcloud",
-            "compute",
-            "instances",
-            "stop",
-            name,
-            f"--zone={zone}",
-            *_gcloud_auth_args(),
-            "--quiet",
-        ],
-        capture_output=True,
-        text=True,
+def _stop_vm(
+    name: str,
+    zone: str,
+    *,
+    timeout: float = GCLOUD_STOP_TIMEOUT_SEC,
+    retries: int = 1,
+    retry_delay_sec: float = 2.0,
+) -> bool:
+    """Stop a Spot VM with explicit timeout and one retry on transient failure.
+
+    Returns True ONLY if `gcloud compute instances stop` exited with returncode 0.
+    """
+    cmd = [
+        "gcloud",
+        "compute",
+        "instances",
+        "stop",
+        name,
+        f"--zone={zone}",
+        *_gcloud_auth_args(),
+        "--quiet",
+    ]
+    attempts = max(1, int(retries) + 1)
+    last_err = ""
+    for attempt in range(1, attempts + 1):
+        try:
+            r = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            if r.returncode == 0:
+                return True
+            last_err = f"rc={r.returncode}: {(r.stderr or r.stdout or '').strip()[:240]}"
+        except subprocess.TimeoutExpired:
+            last_err = f"timeout after {timeout:.0f}s"
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+        if attempt < attempts:
+            print(
+                f"[fleet] WARN: stop {name} ({zone}) attempt {attempt}/{attempts} failed ({last_err}); retrying...",
+                flush=True,
+            )
+            if retry_delay_sec > 0:
+                time.sleep(retry_delay_sec)
+    print(
+        f"[fleet] WARNING: FAILED to stop {name} ({zone}) after {attempts} attempt(s) ({last_err}). "
+        "VM MAY STILL BE RUNNING — NOT marking $0.00/hr!",
+        flush=True,
     )
+    return False
 
 
 def select_and_claim_vms(
@@ -284,6 +431,155 @@ def release_vm_claims(
         if fc_lab_coord.release_claim(claims_dir, name, owner=owner):
             released.append(name)
     return released
+
+
+def renew_vm_claims(
+    claimed_vms: Sequence[Tuple[str, str]],
+    *,
+    claims_dir: Path,
+    owner: str,
+    ttl_sec: float = 3600.0,
+    pid: Optional[int] = None,
+    note: str = "",
+    now_ts: Optional[float] = None,
+) -> List[str]:
+    """Renew active VM leases owned by `owner` during long multi-shard runs.
+
+    Uses `fc_lab_coord.renew_claim` when available; otherwise refreshes the claim
+    file atomically if still owned by `owner` (or re-acquires via `claim_resource`
+    if missing/expired).
+    """
+    renewed: List[str] = []
+    if not claimed_vms:
+        return renewed
+    eff_pid = os.getpid() if pid is None else pid
+    has_renew = hasattr(fc_lab_coord, "renew_claim")
+    for name, _zone in claimed_vms:
+        ok = False
+        if has_renew:
+            try:
+                ok = bool(
+                    fc_lab_coord.renew_claim(
+                        claims_dir,
+                        name,
+                        owner=owner,
+                        ttl_sec=ttl_sec,
+                        now_ts=now_ts,
+                    )
+                )
+            except TypeError:
+                try:
+                    ok = bool(
+                        fc_lab_coord.renew_claim(
+                            claims_dir,
+                            name,
+                            owner=owner,
+                            ttl_sec=ttl_sec,
+                        )
+                    )
+                except Exception:
+                    ok = False
+            except Exception:
+                ok = False
+        else:
+            safe = fc_lab_coord._safe_resource_name(name)
+            claim_path = Path(claims_dir) / f"{safe}.json"
+            eff_now = time.time() if now_ts is None else float(now_ts)
+            if claim_path.exists():
+                try:
+                    data = json.loads(claim_path.read_text(encoding="utf-8"))
+                    if data.get("owner") == owner:
+                        data["pid"] = eff_pid
+                        data["expires_ts"] = eff_now + max(60.0, float(ttl_sec))
+                        if note:
+                            data["note"] = note
+                        tmp_path = Path(claims_dir) / f".{safe}.{os.getpid()}.{threading.get_ident()}.tmp"
+                        tmp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                        os.replace(str(tmp_path), str(claim_path))
+                        ok = True
+                except Exception:
+                    ok = False
+            if not ok:
+                try:
+                    ok = bool(
+                        fc_lab_coord.claim_resource(
+                            claims_dir,
+                            name,
+                            owner=owner,
+                            ttl_sec=ttl_sec,
+                            pid=eff_pid,
+                            note=note,
+                            now_ts=now_ts,
+                        )
+                    )
+                except Exception:
+                    ok = False
+        if ok:
+            renewed.append(name)
+    return renewed
+
+
+@contextlib.contextmanager
+def _claim_heartbeat(
+    claimed_vms: Sequence[Tuple[str, str]],
+    *,
+    claims_dir: Path,
+    owner: str,
+    ttl_sec: float = 3600.0,
+    note: str = "",
+) -> Iterator[None]:
+    """Background lease renewal loop for long multi-shard runs; stops cleanly before teardown."""
+    if not claimed_vms:
+        yield
+        return
+    interval = min(300.0, max(30.0, float(ttl_sec) / 3.0))
+    stop_ev = threading.Event()
+
+    def _loop() -> None:
+        while not stop_ev.wait(interval):
+            try:
+                renew_vm_claims(
+                    claimed_vms,
+                    claims_dir=claims_dir,
+                    owner=owner,
+                    ttl_sec=ttl_sec,
+                    note=note,
+                )
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_loop, name="fc-claim-heartbeat", daemon=True)
+    t.start()
+    try:
+        yield
+    finally:
+        stop_ev.set()
+        t.join(timeout=5.0)
+
+
+def _stop_vms_checked(vms: Sequence[Tuple[str, str]]) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]:
+    """Stop VMs in parallel and return `(stopped_ok, failed_stops)`."""
+    if not vms:
+        return [], []
+
+    def _call_stop(nz: Tuple[str, str]) -> Tuple[Tuple[str, str], bool]:
+        name, zone = nz
+        try:
+            res = _stop_vm(name, zone)
+            return nz, (res is not False)
+        except Exception as exc:
+            print(f"[fleet] WARNING: stop {name} ({zone}) raised {type(exc).__name__}: {exc}", flush=True)
+            return nz, False
+
+    stopped_ok: List[Tuple[str, str]] = []
+    failed_stops: List[Tuple[str, str]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(vms)) as ex:
+        for nz, ok in ex.map(_call_stop, vms):
+            if ok:
+                stopped_ok.append(nz)
+            else:
+                failed_stops.append(nz)
+    return stopped_ok, failed_stops
 
 
 def partition_seeds(seed_start: int, n_seeds: int, n_shards: int, align: int = 3) -> List[Tuple[int, int]]:
@@ -358,12 +654,17 @@ def _run_shard(
         cmd_parts.append("--sealed")
     remote_cmd = "set -euo pipefail && " + " ".join(cmd_parts)
     t0 = time.monotonic()
-    r = subprocess.run([*_ssh_base(ip), remote_cmd], capture_output=True, text=True)
+    r = subprocess.run(
+        [*_ssh_base(ip), remote_cmd],
+        capture_output=True,
+        text=True,
+        timeout=SHARD_EVAL_TIMEOUT_SEC,
+    )
     if r.returncode != 0:
         print(f"[fleet] shard {shard_idx} ({vm['name']}) FAILED rc={r.returncode}:\n{r.stderr[-800:]}\n{r.stdout[-800:]}", flush=True)
         raise RuntimeError(f"Shard {shard_idx} failed on {vm['name']}")
     local_jsonl = out_dir / f"shard_{shard_idx}_games.jsonl"
-    _scp_from(ip, f"{rr}/out/eval_games.jsonl", local_jsonl)
+    _scp_from(ip, f"{rr}/out/eval_games.jsonl", local_jsonl, timeout=SCP_TIMEOUT_SEC)
     print(
         f"[fleet] shard {shard_idx} ({vm['name']}, seeds {seed_start}..{seed_start + n_seeds - 1}) done in {time.monotonic() - t0:.1f}s",
         flush=True,
@@ -510,78 +811,118 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     started_vms: List[Tuple[str, str]] = list(target_vms)
 
     t0 = time.monotonic()
-    try:
-        print(f"[fleet] Booting {len(target_vms)} x 128-vCPU Spot VMs in parallel...", flush=True)
-        ready_vms: List[Dict[str, Any]] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(target_vms)) as ex:
-            futs = {
-                ex.submit(
-                    _start_and_prepare_vm,
-                    name,
-                    zone,
-                    binary=args.binary,
-                    checkpoint=ckpt,
-                    champion=champ,
-                    run_id=run_id,
-                ): (name, zone)
-                for name, zone in target_vms
-            }
-            for fut in concurrent.futures.as_completed(futs):
-                name, zone = futs[fut]
-                try:
-                    res = fut.result()
-                except Exception as exc:
-                    print(f"[fleet] WARN: {name} ({zone}) prep failed ({exc}); continuing with remaining VMs.", flush=True)
-                    res = None
-                if res is not None and res.get("usable"):
-                    ready_vms.append(res)
-
-        if not ready_vms:
-            raise RuntimeError("No Spot CPU VMs came online with the target binary!")
-
-        chunks = partition_seeds(args.seed_start, args.n_seeds, len(ready_vms), align=3)
-        print(f"[fleet] Sharding {args.n_seeds} seeds across {len(chunks)} VMs: {chunks}", flush=True)
-        shard_jsonls: List[Path] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(chunks)) as ex:
-            futs = [
-                ex.submit(
-                    _run_shard,
-                    ready_vms[i],
-                    shard_idx=i,
-                    seed_start=s0,
-                    n_seeds=cnt,
-                    args=args,
-                    checkpoint_name=ckpt.name,
-                    champion_name=(champ.name if champ else None),
-                    out_dir=out_dir,
-                )
-                for i, (s0, cnt) in enumerate(chunks)
-            ]
-            for fut in concurrent.futures.as_completed(futs):
-                shard_jsonls.append(fut.result())
-
-        wall_s = time.monotonic() - t0
-        payload = merge_and_summarize(
-            sorted(shard_jsonls),
-            out_dir=out_dir,
-            args=args,
-            wall_s=wall_s,
-            fleet_used=[v["name"] for v in ready_vms[: len(chunks)]],
-        )
-        if args.strict_zero_leak and not payload["promotion_gate"]["checks"].get("cp_leak_zero", False):
-            return 2
-        return 0
-    finally:
+    with _termination_signal_guard("fleet"):
         try:
-            if started_vms:
-                print(f"[fleet] Unconditionally stopping {len(started_vms)} Spot CPU VMs...", flush=True)
-                with concurrent.futures.ThreadPoolExecutor(max_workers=len(started_vms)) as ex:
-                    list(ex.map(lambda nz: _stop_vm(nz[0], nz[1]), started_vms))
-                print("[fleet] All started Spot CPU VMs STOPPED ($0.00/hr).", flush=True)
+            with _claim_heartbeat(
+                claimed_vms,
+                claims_dir=args.claims_dir,
+                owner=claim_owner,
+                ttl_sec=args.claim_ttl,
+                note=f"fc_eval_fleet:{args.tag}",
+            ):
+                print(f"[fleet] Booting {len(target_vms)} x 128-vCPU Spot VMs in parallel...", flush=True)
+                ready_vms: List[Dict[str, Any]] = []
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(target_vms)) as ex:
+                    futs = {
+                        ex.submit(
+                            _start_and_prepare_vm,
+                            name,
+                            zone,
+                            binary=args.binary,
+                            checkpoint=ckpt,
+                            champion=champ,
+                            run_id=run_id,
+                        ): (name, zone)
+                        for name, zone in target_vms
+                    }
+                    for fut in concurrent.futures.as_completed(futs):
+                        name, zone = futs[fut]
+                        try:
+                            res = fut.result()
+                        except Exception as exc:
+                            print(f"[fleet] WARN: {name} ({zone}) prep failed ({exc}); continuing with remaining VMs.", flush=True)
+                            res = None
+                        if res is not None and res.get("usable"):
+                            ready_vms.append(res)
+
+                if not ready_vms:
+                    raise RuntimeError("No Spot CPU VMs came online with the target binary!")
+
+                if claimed_vms:
+                    renew_vm_claims(
+                        claimed_vms,
+                        claims_dir=args.claims_dir,
+                        owner=claim_owner,
+                        ttl_sec=args.claim_ttl,
+                        note=f"fc_eval_fleet:{args.tag}",
+                    )
+
+                chunks = partition_seeds(args.seed_start, args.n_seeds, len(ready_vms), align=3)
+                print(f"[fleet] Sharding {args.n_seeds} seeds across {len(chunks)} VMs: {chunks}", flush=True)
+                shard_jsonls: List[Path] = []
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(chunks)) as ex:
+                    futs = [
+                        ex.submit(
+                            _run_shard,
+                            ready_vms[i],
+                            shard_idx=i,
+                            seed_start=s0,
+                            n_seeds=cnt,
+                            args=args,
+                            checkpoint_name=ckpt.name,
+                            champion_name=(champ.name if champ else None),
+                            out_dir=out_dir,
+                        )
+                        for i, (s0, cnt) in enumerate(chunks)
+                    ]
+                    for fut in concurrent.futures.as_completed(futs):
+                        shard_jsonls.append(fut.result())
+                        if claimed_vms:
+                            renew_vm_claims(
+                                claimed_vms,
+                                claims_dir=args.claims_dir,
+                                owner=claim_owner,
+                                ttl_sec=args.claim_ttl,
+                                note=f"fc_eval_fleet:{args.tag}",
+                            )
+
+                wall_s = time.monotonic() - t0
+                payload = merge_and_summarize(
+                    sorted(shard_jsonls),
+                    out_dir=out_dir,
+                    args=args,
+                    wall_s=wall_s,
+                    fleet_used=[v["name"] for v in ready_vms[: len(chunks)]],
+                )
+                if args.strict_zero_leak and not payload["promotion_gate"]["checks"].get("cp_leak_zero", False):
+                    return 2
+                return 0
         finally:
-            if claimed_vms:
-                released = release_vm_claims(claimed_vms, claims_dir=args.claims_dir, owner=claim_owner)
-                print(f"[fleet] Released {len(released)}/{len(claimed_vms)} VM claim(s) for owner={claim_owner}.", flush=True)
+            failed_stop_names: Set[str] = set()
+            try:
+                if started_vms:
+                    print(f"[fleet] Unconditionally stopping {len(started_vms)} Spot CPU VMs...", flush=True)
+                    stopped_ok, failed_stops = _stop_vms_checked(started_vms)
+                    failed_stop_names = {n for n, _z in failed_stops}
+                    if not failed_stops:
+                        print("[fleet] All started Spot CPU VMs STOPPED ($0.00/hr).", flush=True)
+                    else:
+                        print(
+                            f"[fleet] WARNING: {len(failed_stops)}/{len(started_vms)} Spot CPU VM(s) FAILED to stop "
+                            f"({sorted(failed_stop_names)}); NOT reporting $0.00/hr and retaining their claims!",
+                            flush=True,
+                        )
+            finally:
+                if claimed_vms:
+                    releasable = [(n, z) for n, z in claimed_vms if n not in failed_stop_names]
+                    retained = [n for n, _z in claimed_vms if n in failed_stop_names]
+                    released = release_vm_claims(releasable, claims_dir=args.claims_dir, owner=claim_owner)
+                    print(
+                        f"[fleet] Released {len(released)}/{len(claimed_vms)} VM claim(s) for owner={claim_owner}"
+                        + (f" (retained failed-stop claims: {retained})" if retained else "")
+                        + ".",
+                        flush=True,
+                    )
 
 
 if __name__ == "__main__":

@@ -25,59 +25,49 @@ import argparse
 import collections
 import json
 import sys
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = REPO_ROOT / "scripts"
 SRC_ROOT = REPO_ROOT / "src"
-if str(SRC_ROOT) not in sys.path:
-    sys.path.insert(0, str(SRC_ROOT))
+for _p in (str(SCRIPTS_DIR), str(SRC_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-# ============================================================================
-# Canonical C++ Subsystem & Verb Constants (CivFullControlCore.h / Net.h)
-# ============================================================================
+from fc_common import (  # noqa: E402
+    CIV_TRAIT_SPEC_SCI_IDX,
+    INT_MAX_SENTINEL,
+    SUBSYSTEM_NAMES,
+    SUB_CITY_CITIZENS,
+    SUB_CITY_COMBAT,
+    SUB_CITY_CONQUEST,
+    SUB_CITY_PRODUCTION,
+    SUB_CITY_PURCHASE,
+    SUB_DIPLOMACY_PROACTIVE,
+    SUB_ESPIONAGE_CONGRESS,
+    SUB_GREAT_PEOPLE,
+    SUB_MILITARY_OP,
+    SUB_POLICY_CIVICS,
+    SUB_RELIGION,
+    SUB_RESEARCH,
+    SUB_SETTLER_WORKER,
+    SUB_TRADE_ROUTE,
+    SUB_UNIT_ORDER,
+    WORLD_SLOT_CIV_TRAIT,
+    WORLD_SLOT_EMP,
+    DecisionBank,
+    concat_decision_banks,
+    load_fct1_decision_bank,
+    load_jsonl_records,
+    load_npz_decision_bank,
+    pad_last_k,
+    partition_jsonl_rows as _partition_jsonl_rows_5,
+)
 
-SUB_RESEARCH = 0
-SUB_CITY_PRODUCTION = 1
-SUB_CITY_CITIZENS = 2
-SUB_CITY_PURCHASE = 3
-SUB_CITY_COMBAT = 4
-SUB_CITY_CONQUEST = 5
-SUB_POLICY_CIVICS = 6
-SUB_RELIGION = 7
-SUB_TRADE_ROUTE = 8
-SUB_SETTLER_WORKER = 9
-SUB_MILITARY_OP = 10
-SUB_UNIT_ORDER = 11
-SUB_DIPLOMACY_PROACTIVE = 12
-SUB_ESPIONAGE_CONGRESS = 13
-SUB_GREAT_PEOPLE = 14
-
-SUBSYSTEM_NAMES: Dict[int, str] = {
-    0: "SUB_RESEARCH",
-    1: "SUB_CITY_PRODUCTION",
-    2: "SUB_CITY_CITIZENS",
-    3: "SUB_CITY_PURCHASE",
-    4: "SUB_CITY_COMBAT",
-    5: "SUB_CITY_CONQUEST",
-    6: "SUB_POLICY_CIVICS",
-    7: "SUB_RELIGION",
-    8: "SUB_TRADE_ROUTE",
-    9: "SUB_SETTLER_WORKER",
-    10: "SUB_MILITARY_OP",
-    11: "SUB_UNIT_ORDER",
-    12: "SUB_DIPLOMACY_PROACTIVE",
-    13: "SUB_ESPIONAGE_CONGRESS",
-    14: "SUB_GREAT_PEOPLE",
-}
-
-WORLD_SLOT_EMP = 0
-WORLD_SLOT_CIV_TRAIT = 57
-CIV_TRAIT_SPEC_SCI_IDX = 3  # CivFullControlNet.h:4934 tf[3] = specSci / 2.0f (Korea = 1.0)
-INT_MAX_SENTINEL = 2147483647
+_pad_last_k = pad_last_k
 
 # Canonical verb IDs (CivFullControlNet.h:3503-3623)
 VERB_PROD_TRAIN = 4
@@ -134,199 +124,11 @@ def _fmt_pct(val: Optional[float]) -> str:
     return f"{val * 100.0:.1f}%"
 
 
-# ============================================================================
-# Unified In-Memory Decision & Telemetry Container
-# ============================================================================
-
-@dataclass
-class DecisionBank:
-    """Normalized array view across `.npz` banks and `.fct1` streams."""
-
-    sub_id: np.ndarray        # [N] int64
-    cand_feat: np.ndarray     # [N, K, 16] float32
-    cand_verb: np.ndarray     # [N, K] int64
-    cand_mask: np.ndarray     # [N, K] bool
-    chosen_idx: np.ndarray    # [N] int64
-    world_feat: Optional[np.ndarray] = None  # [N, 64, 24] float32
-    turn: Optional[np.ndarray] = None        # [N] int64
-
-    @property
-    def size(self) -> int:
-        return int(self.sub_id.shape[0])
-
-    @classmethod
-    def empty(cls) -> "DecisionBank":
-        return cls(
-            sub_id=np.zeros((0,), dtype=np.int64),
-            cand_feat=np.zeros((0, 64, 16), dtype=np.float32),
-            cand_verb=np.zeros((0, 64), dtype=np.int64),
-            cand_mask=np.zeros((0, 64), dtype=np.bool_),
-            chosen_idx=np.zeros((0,), dtype=np.int64),
-            world_feat=np.zeros((0, 64, 24), dtype=np.float32),
-            turn=np.zeros((0,), dtype=np.int64),
-        )
-
-
-def _pad_last_k(arr: np.ndarray, target_k: int, fill_value: Any = 0) -> np.ndarray:
-    cur_k = int(arr.shape[1])
-    if cur_k == target_k:
-        return arr
-    if cur_k > target_k:
-        return arr[:, :target_k]
-    pad_shape = list(arr.shape)
-    pad_shape[1] = target_k - cur_k
-    pad = np.full(pad_shape, fill_value, dtype=arr.dtype)
-    return np.concatenate([arr, pad], axis=1)
-
-
-def concat_decision_banks(banks: Sequence[DecisionBank]) -> DecisionBank:
-    non_empty = [b for b in banks if b.size > 0]
-    if not non_empty:
-        return DecisionBank.empty()
-    max_k = max(int(b.cand_mask.shape[1]) for b in non_empty)
-    has_wf = all(b.world_feat is not None for b in non_empty)
-    has_turn = all(b.turn is not None for b in non_empty)
-    return DecisionBank(
-        sub_id=np.concatenate([b.sub_id for b in non_empty], axis=0),
-        cand_feat=np.concatenate([_pad_last_k(b.cand_feat, max_k, 0.0) for b in non_empty], axis=0),
-        cand_verb=np.concatenate([_pad_last_k(b.cand_verb, max_k, 0) for b in non_empty], axis=0),
-        cand_mask=np.concatenate([_pad_last_k(b.cand_mask, max_k, False) for b in non_empty], axis=0),
-        chosen_idx=np.concatenate([b.chosen_idx for b in non_empty], axis=0),
-        world_feat=np.concatenate([b.world_feat for b in non_empty], axis=0) if has_wf else None,  # type: ignore[arg-type]
-        turn=np.concatenate([b.turn for b in non_empty], axis=0) if has_turn else None,  # type: ignore[arg-type]
-    )
-
-
-def load_npz_decision_bank(path: Path) -> DecisionBank:
-    with np.load(path, allow_pickle=False) as z:
-        files = set(z.files)
-        sub_id = np.asarray(z["sub_id"], dtype=np.int64)
-        cand_feat = np.asarray(z["cand_feat"], dtype=np.float32)
-        cand_verb = np.asarray(z["cand_verb"], dtype=np.int64)
-        cand_mask = np.asarray(z["cand_mask"], dtype=np.bool_)
-        if "chosen_idx" in files:
-            chosen_idx = np.asarray(z["chosen_idx"], dtype=np.int64)
-        elif "action" in files:
-            chosen_idx = np.asarray(z["action"], dtype=np.int64)
-        elif "target" in files:
-            chosen_idx = np.asarray(z["target"], dtype=np.int64)
-        else:
-            chosen_idx = np.zeros((sub_id.shape[0],), dtype=np.int64)
-
-        world_feat = np.asarray(z["world_feat"], dtype=np.float32) if "world_feat" in files else None
-        if "turn" in files:
-            turn = np.asarray(z["turn"], dtype=np.int64)
-        elif world_feat is not None and world_feat.ndim == 3 and world_feat.shape[2] > 0:
-            turn = np.rint(world_feat[:, WORLD_SLOT_EMP, 0] * 300.0).astype(np.int64)
-        else:
-            turn = np.zeros((sub_id.shape[0],), dtype=np.int64)
-
-    return DecisionBank(
-        sub_id=sub_id,
-        cand_feat=cand_feat,
-        cand_verb=cand_verb,
-        cand_mask=cand_mask,
-        chosen_idx=chosen_idx,
-        world_feat=world_feat,
-        turn=turn,
-    )
-
-
-def load_fct1_decision_bank(path: Path) -> DecisionBank:
-    from civ_ai.civ5.training.fct1_stream_reader import read_cpp_fct1_stream  # lazy import
-
-    stream = read_cpp_fct1_stream(path, unpack_rel=False, allow_truncated=True)
-    n = len(stream.decisions)
-    if n == 0:
-        return DecisionBank.empty()
-
-    k_max = max(max((int(d.num_cands) for d in stream.decisions), default=1), 1)
-    k_max = min(max(k_max, 1), 64)
-    sub_id = np.zeros((n,), dtype=np.int64)
-    cand_feat = np.zeros((n, k_max, 16), dtype=np.float32)
-    cand_verb = np.zeros((n, k_max), dtype=np.int64)
-    cand_mask = np.zeros((n, k_max), dtype=np.bool_)
-    chosen_idx = np.zeros((n,), dtype=np.int64)
-    world_feat = np.zeros((n, 64, 24), dtype=np.float32)
-    turn = np.zeros((n,), dtype=np.int64)
-
-    for i, dec in enumerate(stream.decisions):
-        sub_id[i] = int(dec.sub_id)
-        turn[i] = int(dec.turn)
-        k = min(int(dec.num_cands), k_max)
-        if k > 0:
-            cand_feat[i, :k, :] = dec.cand_feat[:k, :16]
-            cand_verb[i, :k] = dec.cand_verb[:k]
-            cand_mask[i, :k] = True
-        chosen_idx[i] = int(dec.chosen_idx)
-        wf = stream.get_world(dec.seat, dec.world_epoch_id)
-        if wf is not None:
-            world_feat[i] = wf.feat
-
-    return DecisionBank(
-        sub_id=sub_id,
-        cand_feat=cand_feat,
-        cand_verb=cand_verb,
-        cand_mask=cand_mask,
-        chosen_idx=chosen_idx,
-        world_feat=world_feat,
-        turn=turn,
-    )
-
-
-def load_jsonl_records(path: Path) -> List[Dict[str, Any]]:
-    rows: List[Dict[str, Any]] = []
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
-        for ln in fh:
-            s = ln.strip()
-            if not s:
-                continue
-            try:
-                obj = json.loads(s)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(obj, dict):
-                rows.append(obj)
-    return rows
-
-
 def partition_jsonl_rows(
     rows: Sequence[Mapping[str, Any]],
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Classify JSONL rows into (eval_games, override_traces, probe1_traces, probe2_funnels)."""
-    eval_games: List[Dict[str, Any]] = []
-    override_traces: List[Dict[str, Any]] = []
-    probe1_traces: List[Dict[str, Any]] = []
-    probe2_funnels: List[Dict[str, Any]] = []
-
-    for r in rows:
-        d = dict(r)
-        rtype = str(d.get("type", ""))
-        if rtype == "probe1_trace":
-            probe1_traces.append(d)
-        elif rtype == "probe2_funnel":
-            probe2_funnels.append(d)
-        elif "overridden_by" in d or "override_reason" in d or "requested_verb" in d:
-            override_traces.append(d)
-        elif "deferred_or_interrupted" in d and "command" in d:
-            # Convert CommandTraceEntry into normalized override trace entry
-            deferred = str(d.get("deferred_or_interrupted", "") or "")
-            executed = bool(d.get("executed", True))
-            override_traces.append(
-                {
-                    "turn": int(d.get("turn", 0)),
-                    "seat": int(d.get("seat", 0)),
-                    "sub_id": d.get("sub_id", d.get("subsystem", -1)),
-                    "requested_verb": -1,
-                    "requested_id": d.get("command", ""),
-                    "executed": executed,
-                    "overridden_by": "CommandTraceInterrupt" if (deferred or not executed) else "",
-                    "override_reason": deferred or ("not_executed" if not executed else ""),
-                    "state_delta": {},
-                }
-            )
-        elif "cp_leak" in d or "official_win" in d or "apollo_offered" in d or "t100_cities" in d:
-            eval_games.append(d)
+    eval_games, override_traces, _funnel_events, probe1_traces, probe2_funnels = _partition_jsonl_rows_5(rows)
     return eval_games, override_traces, probe1_traces, probe2_funnels
 
 

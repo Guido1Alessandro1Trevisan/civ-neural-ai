@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -15,6 +17,7 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import fc_backwards_curriculum as bc  # noqa: E402
 import fc_controller_harness as harness  # noqa: E402
 import fc_eval_fleet as fleet  # noqa: E402
 import fc_lab_coord as coord  # noqa: E402
@@ -446,3 +449,489 @@ def test_agents_md_points_to_institutional_memory() -> None:
     assert "docs/controller_harness.md" in agents_md
     assert "runs/candidates.jsonl" in agents_md
     assert "experiments/hypotheses.jsonl" in agents_md
+
+
+# ---------------------------------------------------------------------------
+# 5. Signal teardown (SIGTERM / SIGHUP), timeouts, & stop-failure claim guard
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
+def test_fleet_signal_triggers_teardown_and_restores_handlers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sig: signal.Signals
+) -> None:
+    claims_dir = tmp_path / "claims"
+    claims_dir.mkdir()
+    stopped: List[str] = []
+    prev_term = signal.getsignal(signal.SIGTERM)
+    prev_hup = signal.getsignal(signal.SIGHUP)
+
+    def fake_start(name: str, zone: str, **kwargs: Any) -> Dict[str, Any]:
+        return {"name": name, "zone": zone, "ip": "10.0.0.1", "remote_root": "/tmp/rr", "usable": True}
+
+    def fake_shard(vm: Dict[str, Any], *, shard_idx: int, out_dir: Path, **kwargs: Any) -> Path:
+        os.kill(os.getpid(), sig)
+        raise AssertionError("unreachable after signal")
+
+    def fake_stop(name: str, zone: str) -> bool:
+        stopped.append(name)
+        return True
+
+    monkeypatch.setattr(fleet, "_start_and_prepare_vm", fake_start)
+    monkeypatch.setattr(fleet, "_run_shard", fake_shard)
+    monkeypatch.setattr(fleet, "_stop_vm", fake_stop)
+
+    ckpt = tmp_path / "cand.cvfc"
+    ckpt.write_bytes(b"dummy")
+
+    with pytest.raises(SystemExit) as exc_info:
+        fleet.main(
+            [
+                "--checkpoint",
+                str(ckpt),
+                "--out-dir",
+                str(tmp_path / "out"),
+                "--vms",
+                "1",
+                "--claims-dir",
+                str(claims_dir),
+                "--claim-owner",
+                "sig_owner",
+            ]
+        )
+
+    assert exc_info.value.code == 128 + int(sig)
+    assert stopped == [fleet.DEFAULT_FLEET[0][0]]
+    assert coord.list_active_claims(claims_dir) == {}
+    assert signal.getsignal(signal.SIGTERM) is prev_term
+    assert signal.getsignal(signal.SIGHUP) is prev_hup
+
+
+def test_stop_vm_retries_once_and_passes_explicit_timeout(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls: List[Dict[str, Any]] = []
+
+    def fake_run_retry(cmd: List[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        calls.append({"cmd": cmd, "kwargs": kwargs})
+        if len(calls) == 1:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="transient 503")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(fleet.subprocess, "run", fake_run_retry)
+    ok = fleet._stop_vm("civ5-rl-train-1", "us-central1-a", retry_delay_sec=0.0)
+    assert ok is True
+    assert len(calls) == 2
+    assert all(c["kwargs"].get("timeout") == fleet.GCLOUD_STOP_TIMEOUT_SEC for c in calls)
+
+    # Both attempts fail -> returns False and logs explicit warning (never $0.00/hr success)
+    calls.clear()
+
+    def fake_run_fail(cmd: List[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        calls.append({"cmd": cmd, "kwargs": kwargs})
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="permission denied")
+
+    monkeypatch.setattr(fleet.subprocess, "run", fake_run_fail)
+    ok_fail = fleet._stop_vm("civ5-rl-train-1", "us-central1-a", retry_delay_sec=0.0)
+    out = capsys.readouterr().out
+    assert ok_fail is False
+    assert len(calls) == 2
+    assert "FAILED to stop" in out
+    assert "STOPPED ($0.00/hr)" not in out
+
+
+def test_fleet_failed_stop_does_not_claim_zero_cost_or_release_failed_vm_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    claims_dir = tmp_path / "claims"
+    claims_dir.mkdir()
+
+    def fake_start(name: str, zone: str, **kwargs: Any) -> Dict[str, Any]:
+        return {"name": name, "zone": zone, "ip": "10.0.0.1", "remote_root": "/tmp/rr", "usable": True}
+
+    def fake_shard(vm: Dict[str, Any], *, shard_idx: int, out_dir: Path, **kwargs: Any) -> Path:
+        raise RuntimeError("boom during eval")
+
+    fail_vm = fleet.DEFAULT_FLEET[0][0]
+    ok_vm = fleet.DEFAULT_FLEET[1][0]
+
+    def fake_stop(name: str, zone: str) -> bool:
+        return name != fail_vm
+
+    monkeypatch.setattr(fleet, "_start_and_prepare_vm", fake_start)
+    monkeypatch.setattr(fleet, "_run_shard", fake_shard)
+    monkeypatch.setattr(fleet, "_stop_vm", fake_stop)
+
+    ckpt = tmp_path / "cand.cvfc"
+    ckpt.write_bytes(b"dummy")
+
+    with pytest.raises(RuntimeError, match="boom during eval"):
+        fleet.main(
+            [
+                "--checkpoint",
+                str(ckpt),
+                "--out-dir",
+                str(tmp_path / "out"),
+                "--vms",
+                "2",
+                "--claims-dir",
+                str(claims_dir),
+                "--claim-owner",
+                "track_failstop",
+            ]
+        )
+
+    out = capsys.readouterr().out
+    assert "STOPPED ($0.00/hr)" not in out
+    assert "FAILED to stop" in out
+    # ok_vm's claim MUST be released; fail_vm's claim MUST remain active!
+    active = coord.list_active_claims(claims_dir)
+    assert set(active.keys()) == {fail_vm}
+    assert active[fail_vm]["owner"] == "track_failstop"
+    assert ok_vm not in active
+
+
+def test_fleet_ssh_scp_options_timeouts_and_claim_renewal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ssh_cmd = fleet._ssh_base("10.0.0.5")
+    assert "BatchMode=yes" in ssh_cmd
+    assert "ServerAliveInterval=30" in ssh_cmd
+    assert "ServerAliveCountMax=3" in ssh_cmd
+
+    recorded: List[Dict[str, Any]] = []
+
+    def fake_run(cmd: List[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        recorded.append({"cmd": cmd, "kwargs": kwargs})
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(fleet.subprocess, "run", fake_run)
+    p = tmp_path / "f.txt"
+    p.write_text("x", encoding="utf-8")
+    fleet._scp_to([p], "10.0.0.5", "/tmp/")
+    fleet._scp_from("10.0.0.5", "/tmp/f.txt", tmp_path / "f2.txt")
+    assert len(recorded) == 2
+    for rec in recorded:
+        assert "BatchMode=yes" in rec["cmd"]
+        assert "ServerAliveInterval=30" in rec["cmd"]
+        assert "ServerAliveCountMax=3" in rec["cmd"]
+        assert rec["kwargs"].get("timeout") == fleet.SCP_TIMEOUT_SEC
+
+    # Claim renewal works with real fc_lab_coord.renew_claim
+    claims_dir = tmp_path / "claims_renew"
+    now = 1_765_200_000.0
+    vm_pair = [("civ5-rl-train-1", "us-central1-a")]
+    assert coord.claim_resource(claims_dir, "civ5-rl-train-1", owner="ownerA", ttl_sec=600.0, pid=os.getpid(), now_ts=now)
+    renewed = fleet.renew_vm_claims(
+        vm_pair, claims_dir=claims_dir, owner="ownerA", ttl_sec=3600.0, now_ts=now + 500.0
+    )
+    assert renewed == ["civ5-rl-train-1"]
+    active = coord.list_active_claims(claims_dir, now_ts=now + 1000.0)
+    assert active["civ5-rl-train-1"]["expires_ts"] == pytest.approx(now + 500.0 + 3600.0)
+
+    # Also verify graceful fallback when fc_lab_coord.renew_claim is absent
+    monkeypatch.delattr(coord, "renew_claim", raising=False)
+    renewed_fallback = fleet.renew_vm_claims(
+        vm_pair, claims_dir=claims_dir, owner="ownerA", ttl_sec=2400.0, now_ts=now + 700.0
+    )
+    assert renewed_fallback == ["civ5-rl-train-1"]
+    active2 = coord.list_active_claims(claims_dir, now_ts=now + 1000.0)
+    assert active2["civ5-rl-train-1"]["expires_ts"] == pytest.approx(now + 700.0 + 2400.0)
+
+
+# ---------------------------------------------------------------------------
+# 6. WaveRecord(primary_endpoint_preregistered=True) validation & roundtrip
+# ---------------------------------------------------------------------------
+
+
+def test_wave_record_primary_endpoint_preregistered_validation_roundtrip_and_cli(tmp_path: Path) -> None:
+    # 1. Valid pre-registered single primary endpoint confirmation WITHOUT Holm-Bonferroni
+    rec = ledger.create_wave_record(
+        wave_id="w_prereg_1",
+        candidate="cand_prereg",
+        parent_champion="armD",
+        wall_minutes=18.0,
+        compute_usd=0.45,
+        confirmed_improvement=True,
+        paired_virgin_gate_passed=True,
+        holm_bonferroni_passed=False,
+        primary_endpoint_preregistered=True,
+        raw_p_value=0.018,
+        alpha=0.05,
+        unassisted_official_wins={
+            "King": {
+                "n_games": 18,
+                "official_non_time_wins": 14,
+                "official_time_wins": 1,
+                "unfinished_t360": 0,
+                "cp_leak": 0,
+            }
+        },
+    )
+    assert rec.primary_endpoint_preregistered is True
+    assert rec.holm_bonferroni_passed is False
+
+    # Roundtrip to_dict -> from_dict(strict=True)
+    d = rec.to_dict()
+    assert d["primary_endpoint_preregistered"] is True
+    rec_back = ledger.WaveRecord.from_dict(d, strict=True)
+    assert rec_back == rec
+
+    # Summary & markdown dashboard MUST count it as confirmed (not BLOCKED!)
+    summary = ledger.compute_ledger_summary([rec_back])
+    assert summary["cumulative"]["confirmed_improvements"] == 1
+    assert summary["integrity_warnings"] == []
+    md = ledger.render_markdown_dashboard([rec_back])
+    assert "| YES | V/PR |" in md
+
+    # Legacy dict without primary_endpoint_preregistered defaults cleanly to False
+    legacy = dict(d)
+    legacy.pop("primary_endpoint_preregistered")
+    legacy["confirmed_improvement"] = False
+    legacy_back = ledger.WaveRecord.from_dict(legacy, strict=True)
+    assert legacy_back.primary_endpoint_preregistered is False
+
+    # 2. Invalid pre-registered cases MUST be blocked by WaveRecord.validate()
+    # Missing raw_p_value
+    with pytest.raises(ledger.LedgerValidationError, match="raw_p_value"):
+        ledger.create_wave_record(
+            wave_id="w_prereg_nop",
+            candidate="c",
+            parent_champion="p",
+            wall_minutes=10.0,
+            compute_usd=0.1,
+            confirmed_improvement=True,
+            paired_virgin_gate_passed=True,
+            primary_endpoint_preregistered=True,
+            raw_p_value=None,
+        )
+
+    # raw_p_value > alpha
+    with pytest.raises(ledger.LedgerValidationError, match="exceeds alpha"):
+        ledger.create_wave_record(
+            wave_id="w_prereg_highp",
+            candidate="c",
+            parent_champion="p",
+            wall_minutes=10.0,
+            compute_usd=0.1,
+            confirmed_improvement=True,
+            paired_virgin_gate_passed=True,
+            primary_endpoint_preregistered=True,
+            raw_p_value=0.07,
+            alpha=0.05,
+        )
+
+    # cp_leak > 0 still blocks confirmation even with primary_endpoint_preregistered=True
+    with pytest.raises(ledger.LedgerValidationError, match="cp_leak == 0"):
+        ledger.create_wave_record(
+            wave_id="w_prereg_leak",
+            candidate="c",
+            parent_champion="p",
+            wall_minutes=10.0,
+            compute_usd=0.1,
+            confirmed_improvement=True,
+            paired_virgin_gate_passed=True,
+            primary_endpoint_preregistered=True,
+            raw_p_value=0.01,
+            unassisted_official_wins={"King": {"n_games": 18, "official_non_time_wins": 10, "cp_leak": 1}},
+        )
+
+    # 3. CLI --primary-endpoint-preregistered end-to-end
+    lp = tmp_path / "prereg_ledger.jsonl"
+    rc = ledger.main(
+        [
+            "record",
+            "--ledger",
+            str(lp),
+            "--wave-id",
+            "w_cli_prereg",
+            "--candidate",
+            "cand_cli",
+            "--parent-champion",
+            "armD",
+            "--wall-minutes",
+            "15.0",
+            "--compute-usd",
+            "0.30",
+            "--confirmed-improvement",
+            "--paired-virgin-gate-passed",
+            "--primary-endpoint-preregistered",
+            "--raw-p-value",
+            "0.012",
+        ]
+    )
+    assert rc == 0
+    loaded = ledger.load_ledger(lp, strict=True)
+    assert len(loaded) == 1
+    assert loaded[0].primary_endpoint_preregistered is True
+    assert loaded[0].confirmed_improvement is True
+    assert ledger.compute_ledger_summary(loaded)["cumulative"]["confirmed_improvements"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 7. BackwardsCurriculumSpotRunner: signals, claims, timeouts, & /dev/shm cleanup
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
+def test_backwards_curriculum_spot_runner_signal_and_claims(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sig: signal.Signals, capsys: pytest.CaptureFixture[str]
+) -> None:
+    claims_dir = tmp_path / "bcurr_claims"
+    claims_dir.mkdir()
+    # Pre-claim first VM by another track so SpotRunner MUST skip it!
+    first_vm = fleet.DEFAULT_FLEET[0][0]
+    second_vm = fleet.DEFAULT_FLEET[1][0]
+    assert coord.claim_resource(claims_dir, first_vm, owner="other_track", ttl_sec=3600.0, pid=os.getpid())
+
+    started: List[str] = []
+    stopped: List[str] = []
+    prev_term = signal.getsignal(signal.SIGTERM)
+    prev_hup = signal.getsignal(signal.SIGHUP)
+
+    def fake_start(name: str, zone: str, **kwargs: Any) -> Dict[str, Any]:
+        started.append(name)
+        return {"name": name, "zone": zone, "ip": "10.0.0.9", "remote_root": "/tmp/rr", "usable": True}
+
+    def fake_stop(name: str, zone: str) -> bool:
+        stopped.append(name)
+        return True
+
+    monkeypatch.setattr(fleet, "_start_and_prepare_vm", fake_start)
+    monkeypatch.setattr(fleet, "_stop_vm", fake_stop)
+
+    ckpt = tmp_path / "ckpt.cvfc"
+    ckpt.write_bytes(b"CVFC")
+
+    runner = bc.BackwardsCurriculumSpotRunner(
+        checkpoint=str(ckpt),
+        vms=1,
+        use_claims=True,
+        claims_dir=claims_dir,
+        claim_owner="bcurr_sig_owner",
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        with runner:
+            assert started == [second_vm]
+            os.kill(os.getpid(), sig)
+
+    assert exc_info.value.code == 128 + int(sig)
+    assert stopped == [second_vm]
+    assert first_vm not in started and first_vm not in stopped
+    active = coord.list_active_claims(claims_dir)
+    assert set(active.keys()) == {first_vm}
+    assert signal.getsignal(signal.SIGTERM) is prev_term
+    assert signal.getsignal(signal.SIGHUP) is prev_hup
+    assert "STOPPED ($0.00/hr)" in capsys.readouterr().out
+
+
+def test_backwards_curriculum_spot_runner_failed_stop_keeps_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    claims_dir = tmp_path / "bcurr_fail_claims"
+    claims_dir.mkdir()
+    vm0 = fleet.DEFAULT_FLEET[0][0]
+
+    monkeypatch.setattr(
+        fleet,
+        "_start_and_prepare_vm",
+        lambda name, zone, **kw: {"name": name, "zone": zone, "ip": "10.0.0.9", "remote_root": "/tmp/rr", "usable": True},
+    )
+    monkeypatch.setattr(fleet, "_stop_vm", lambda name, zone: False)
+
+    ckpt = tmp_path / "ckpt.cvfc"
+    ckpt.write_bytes(b"CVFC")
+
+    with bc.BackwardsCurriculumSpotRunner(
+        checkpoint=str(ckpt),
+        vms=1,
+        use_claims=True,
+        claims_dir=claims_dir,
+        claim_owner="bcurr_fail_owner",
+    ):
+        pass
+
+    out = capsys.readouterr().out
+    assert "STOPPED ($0.00/hr)" not in out
+    assert "FAILED to stop" in out
+    active = coord.list_active_claims(claims_dir)
+    assert set(active.keys()) == {vm0}
+    assert active[vm0]["owner"] == "bcurr_fail_owner"
+
+
+def test_backwards_curriculum_remote_run_job_cleans_dev_shm_on_timeout(tmp_path: Path) -> None:
+    # Create a fake binary that sleeps longer than job_timeout_sec and writes a temp marker
+    fake_db = tmp_path / "equal.db"
+    fake_db.write_bytes(b"SQLITE_DUMMY_BYTES")
+    fake_lua = tmp_path / "lua"
+    fake_lua.mkdir()
+    fake_bin = tmp_path / "slow_civ5_bin.py"
+    fake_bin.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys, time\n"
+        "time.sleep(5.0)\n",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(0o755)
+
+    shm_root = tmp_path / "fake_dev_shm"
+    shm_root.mkdir()
+    save_dir = tmp_path / "saves"
+    save_dir.mkdir()
+    fct1_dir = tmp_path / "fct1"
+    fct1_dir.mkdir()
+
+    runner = bc.BackwardsCurriculumSpotRunner(
+        binary=str(fake_bin),
+        db_path=str(fake_db),
+        lua_root=str(fake_lua),
+        workers_per_vm=1,
+        job_timeout_sec=0.25,
+    )
+    job_payload = [
+        {
+            "job_idx": 0,
+            "stage_code": "E",
+            "save_id": "s_timeout",
+            "save_file": "",
+            "seed": 892001,
+            "map_name": "Pangaea.lua",
+            "difficulty": "king",
+            "save_t": 240,
+            "target_turn": 320,
+            "sim_turns": 80,
+            "plan_id": 0,
+            "plan_name": "baseline",
+            "is_baseline": True,
+            "rng_seed": 101,
+            "game_seed": 892001,
+            "env": {"CIV5_FC_STRICT_AUDIT": "1", "CIV5_FULL_CONTROL_MASK": "1"},
+        }
+    ]
+    script_src = runner._build_remote_runner_script(
+        shard_idx=0,
+        remote_save_dir=str(save_dir),
+        remote_fct1_dir=str(fct1_dir),
+        job_payloads=job_payload,
+    )
+    # Verify the script actually wraps run_job in try/finally rmtree
+    assert "finally:" in script_src
+    assert "shutil.rmtree(work, ignore_errors=True)" in script_src
+
+    env = dict(os.environ)
+    env["BCURR_SHM_ROOT"] = str(shm_root)
+    proc = subprocess.run(
+        [sys.executable, "-"],
+        input=script_src,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+    )
+    # Subprocess MUST fail due to TimeoutExpired inside run_job
+    assert proc.returncode != 0
+    assert "TimeoutExpired" in proc.stderr
+    # Crucially, the /dev/shm job workdir MUST be completely cleaned up (zero leaked files!)
+    shard_shm = shm_root / "bcurr_0"
+    leaked = list(shard_shm.iterdir()) if shard_shm.exists() else []
+    assert leaked == [], f"Leaked /dev/shm workdirs after TimeoutExpired: {leaked}"

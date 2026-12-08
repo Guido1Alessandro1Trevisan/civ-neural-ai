@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  lint-and-test:
+  verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -15,21 +15,17 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install dependencies (CPU-only PyTorch + dev)
+      - name: Install dependencies (CPU-only PyTorch + eval + dev)
         run: |
           python -m pip install --upgrade pip
           pip install --index-url https://download.pytorch.org/whl/cpu torch
           pip install -e ".[eval,dev]"
 
-      - name: Verify Experiment Book is in sync with results.jsonl
-        run: python3 experiments/render_book.py --check
+      - name: Verify zero-PyTorch control plane & eval contract
+        run: make zero-torch-check PYTHON=python3
 
-      - name: Verify Civ 6 placeholder contract imports cleanly
-        run: python3 -c "import civ_ai.civ6.env_contract as c; print('Civ6 contract OK:', len(c.Civ6HookId), 'hooks, D_Z=', c.D_Z_V3)"
+      - name: Verify institutional hypotheses ledger schema
+        run: make hypotheses-check PYTHON=python3
 
-      - name: Verify zero-PyTorch actor & COEV1BIN parser import
-        run: |
-          python3 -c "import sys; sys.modules['torch'] = None; from civ_ai.civ5.training.coev_episode_parser import pack_episode_coev1; print('Zero-torch COEV1BIN OK')"
-
-      - name: Run unit test suites
-        run: pytest tests/test_eval_and_interpret.py tests/test_coev.py tests/test_v3.py
+      - name: Run core ML, parity, eval, and harness verification suite
+        run: make verify PYTHON=python3
