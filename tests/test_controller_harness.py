@@ -177,8 +177,8 @@ def test_promotion_queue_priority_and_mid_gate_interrupt_suppression(tmp_path: P
     assert [t["kind"] for t in res["triggers"]] == ["PLATEAU_BREAKER"]
     assert "codex=/tmp/mock_codex.md" in res["message"]
 
-    # Hard budget floor ($20 remaining) disables all triggers
-    broke_snap = _make_snap(total_spend_usd=131.0, queued_candidates=[{"candidate_id": "x"}])
+    # Hard budget floor ($20 remaining out of $250) disables all triggers
+    broke_snap = _make_snap(total_spend_usd=231.0, queued_candidates=[{"candidate_id": "x"}])
     assert evaluate_triggers(broke_snap, {"last_fired": {}}, cfg) == []
 
 

@@ -60,7 +60,7 @@ class HarnessConfig:
     min_unclaimed_idle_vms: int = 6
     alarm_cooldown_min: float = 25.0
     budget_reserve_usd: float = 20.0
-    total_budget_usd: float = 150.0
+    total_budget_usd: float = 250.0
 
     def __post_init__(self) -> None:
         if self.outcomes_path is None:
