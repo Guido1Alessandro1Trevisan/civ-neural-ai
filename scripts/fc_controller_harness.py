@@ -45,7 +45,7 @@ class HarnessConfig:
     state_path: Path = Path("/home/guido/civ/runs/harness_watchdog_state.json")
     decisions_path: Path = Path("/home/guido/civ/runs/harness_decisions.jsonl")
     tmux_session: str = "civ"
-    gcp_account: str = "guido@reinforcenow.com"
+    gcp_account: str = ""
     gcp_project: str = "reinforcenow"
     poll_interval_sec: int = 300  # 5 min heartbeat
     idle_nudge_min: float = 5.0
@@ -324,12 +324,14 @@ def collect_live_snapshot(cfg: HarnessConfig) -> LabSnapshot:
     pane_text = _run_cmd(["tmux", "capture-pane", "-t", cfg.tmux_session, "-p", "-S", "-45"])
     tmux_info = parse_tmux_status(pane_text)
 
-    vm_json_raw = _run_cmd([
+    gcloud_cmd = [
         "gcloud", "compute", "instances", "list",
-        f"--account={cfg.gcp_account}",
         f"--project={cfg.gcp_project}",
         "--format=json(name,machineType,status)",
-    ], timeout=25)
+    ]
+    if cfg.gcp_account:
+        gcloud_cmd.insert(4, f"--account={cfg.gcp_account}")
+    vm_json_raw = _run_cmd(gcloud_cmd, timeout=25)
     running_cpu: List[str] = []
     terminated_cpu: List[str] = []
     running_gpu: List[str] = []
