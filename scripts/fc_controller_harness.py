@@ -376,7 +376,7 @@ def run_external_peer_critique(
     if shutil.which("claude"):
         try:
             res = subprocess.run(
-                ["claude", "-p", prompt],
+                ["claude", "-p", "--permission-mode", "plan", "--allowedTools", "Read,Glob,Grep", prompt],
                 cwd=str(cfg.repo_dir),
                 capture_output=True,
                 text=True,
