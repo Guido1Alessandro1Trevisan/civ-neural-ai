@@ -541,13 +541,31 @@ def inject_tmux_message(tmux_session: str, message: str) -> None:
     subprocess.run(["tmux", "send-keys", "-t", tmux_session, "Enter"], check=True)
 
 
+def tmux_session_alive(tmux_session: str) -> bool:
+    res = subprocess.run(["tmux", "has-session", "-t", tmux_session], capture_output=True, check=False)
+    return res.returncode == 0
+
+
 def run_once(
     cfg: HarnessConfig,
     dry_run: bool = False,
     snapshot_fn: Optional[Callable[[HarnessConfig], LabSnapshot]] = None,
     inject_fn: Optional[Callable[[str, str], None]] = None,
     peer_critique_fn: Optional[Callable[[LabSnapshot, Sequence[Dict[str, Any]], HarnessConfig], Dict[str, str]]] = None,
+    session_alive_fn: Optional[Callable[[str], bool]] = None,
 ) -> Dict[str, Any]:
+    if not dry_run and snapshot_fn is None:
+        alive = (session_alive_fn or tmux_session_alive)(cfg.tmux_session)
+        if not alive:
+            # Never call Claude/Codex or loop errors when the target tmux session is gone!
+            return {
+                "triggers": [],
+                "injected": False,
+                "skipped_queued": False,
+                "session_missing": True,
+                "message": "",
+                "snapshot": {"tmux_session_alive": False},
+            }
     snap = (snapshot_fn or collect_live_snapshot)(cfg)
     state: Dict[str, Any] = {}
     if cfg.state_path.exists():
