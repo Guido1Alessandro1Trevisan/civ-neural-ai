@@ -15,6 +15,7 @@ import contextlib
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -100,8 +101,10 @@ _SPOT_HEALTH_LOCK = threading.Lock()
 GCLOUD_START_TIMEOUT_SEC: float = 180.0
 GCLOUD_DESCRIBE_TIMEOUT_SEC: float = 60.0
 GCLOUD_STOP_TIMEOUT_SEC: float = 180.0
+GCLOUD_STOP_MAX_WORKERS: int = 2
 SSH_BOOT_TIMEOUT_SEC: float = 60.0
 SSH_PREP_TIMEOUT_SEC: float = 120.0
+SSH_CLEANUP_TIMEOUT_SEC: float = 15.0
 SCP_TIMEOUT_SEC: float = 120.0
 SHARD_EVAL_TIMEOUT_SEC: float = 1800.0
 
@@ -974,8 +977,74 @@ def _claim_heartbeat(
         t.join(timeout=5.0)
 
 
+def _cleanup_remote_run_dir(
+    vm: Dict[str, Any],
+    *,
+    run_id: str = "",
+    timeout: float = SSH_CLEANUP_TIMEOUT_SEC,
+) -> bool:
+    """Best-effort removal of `/tmp/fc_fleet_<run_id>` on one remote worker (short timeout, never raises)."""
+    ip = str(vm.get("ip", "")).strip()
+    remote_root = str(vm.get("remote_root") or "").strip()
+    if not remote_root and run_id:
+        remote_root = f"/tmp/fc_fleet_{run_id}"
+    if not ip or not remote_root:
+        return False
+    norm = os.path.normpath(remote_root)
+    if not norm.startswith("/tmp/fc_fleet_") or norm == "/tmp/fc_fleet_":
+        return False
+    try:
+        r = subprocess.run(
+            [*_ssh_base(ip, connect_timeout=min(10, max(1, int(timeout)))), f"rm -rf -- {shlex.quote(norm)}"],
+            capture_output=True,
+            text=True,
+            timeout=float(timeout),
+        )
+        return int(r.returncode) == 0
+    except Exception:
+        return False
+
+
+def _cleanup_remote_run_dirs(
+    vms: Sequence[Dict[str, Any]],
+    *,
+    run_id: str = "",
+    timeout: float = SSH_CLEANUP_TIMEOUT_SEC,
+) -> List[str]:
+    """Best-effort cleanup of `/tmp/fc_fleet_<run_id>` across remote workers so `--keep-warm` workers stay clean."""
+    cleaned: List[str] = []
+    seen_targets: Set[Tuple[str, str]] = set()
+    targets: List[Dict[str, Any]] = []
+    for vm in vms:
+        if not isinstance(vm, dict):
+            continue
+        ip = str(vm.get("ip", "")).strip()
+        rr = str(vm.get("remote_root") or (f"/tmp/fc_fleet_{run_id}" if run_id else "")).strip()
+        if not ip or not rr:
+            continue
+        key = (ip, os.path.normpath(rr))
+        if key in seen_targets:
+            continue
+        seen_targets.add(key)
+        targets.append(vm)
+    if not targets:
+        return cleaned
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(targets))) as ex:
+        fut_map = {
+            ex.submit(_cleanup_remote_run_dir, vm, run_id=run_id, timeout=timeout): vm
+            for vm in targets
+        }
+        for fut, vm in fut_map.items():
+            try:
+                if fut.result():
+                    cleaned.append(str(vm.get("name", vm.get("ip", ""))))
+            except Exception:
+                pass
+    return cleaned
+
+
 def _stop_vms_checked(vms: Sequence[Tuple[str, str]]) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]:
-    """Stop VMs in parallel and return `(stopped_ok, failed_stops)`."""
+    """Stop VMs in parallel (capped to `GCLOUD_STOP_MAX_WORKERS`) and return `(stopped_ok, failed_stops)`."""
     if not vms:
         return [], []
 
@@ -990,7 +1059,7 @@ def _stop_vms_checked(vms: Sequence[Tuple[str, str]]) -> Tuple[List[Tuple[str, s
 
     stopped_ok: List[Tuple[str, str]] = []
     failed_stops: List[Tuple[str, str]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(vms)) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(GCLOUD_STOP_MAX_WORKERS, len(vms))) as ex:
         for nz, ok in ex.map(_call_stop, vms):
             if ok:
                 stopped_ok.append(nz)
@@ -1526,6 +1595,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     stage1_diffs, stage2_diffs = plan_futility_stages(req_diffs, enabled=bool(args.futility_early_stop))
 
     t0 = time.monotonic()
+    ready_vms: List[Dict[str, Any]] = []
+    prepared_vms: List[Dict[str, Any]] = []
     with _termination_signal_guard("fleet"):
         try:
             with _claim_heartbeat(
@@ -1560,6 +1631,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     attempted_vms=attempted_vms,
                     failed_vms=failed_vms,
                 )
+                prepared_vms.extend(ready_vms)
                 boot_s = max(0.0, time.monotonic() - t0)
 
                 if not ready_vms:
@@ -1727,6 +1799,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         with preempt_lock:
                             preempt_retries += 1
                             ready_vms[shard_idx] = replacement
+                            prepared_vms.append(replacement)
                         print(
                             f"[fleet] Re-dispatching shard {shard_idx} ONCE onto backfill VM "
                             f"{replacement['name']} ({replacement['zone']})...",
@@ -1853,6 +1926,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     return 2
                 return 0
         finally:
+            if prepared_vms:
+                try:
+                    _cleanup_remote_run_dirs(prepared_vms, run_id=run_id)
+                except Exception as exc:
+                    print(
+                        f"[fleet] WARN: remote /tmp/fc_fleet_{run_id} cleanup failed ({exc}).",
+                        flush=True,
+                    )
             failed_stop_names: Set[str] = set()
             try:
                 if started_vms:

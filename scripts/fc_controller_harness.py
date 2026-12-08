@@ -61,6 +61,7 @@ COUNCIL_TRIGGER_KINDS = {
     "GPU_DUTY_LOW",
 }
 MANAGED_WORKER_PREFIX = "civ5-rl-"
+MANAGED_WORKER_PREFIXES = ("civ5-rl-", "fc-rl-spot-")
 CONTROLLER_VM_NAME = "civ5-controller"
 BUDGET_PACING_THRESHOLDS_USD = (50.0, 30.0)
 TELEMETRY_RING_WINDOW_SEC = 24 * 3600.0
@@ -95,8 +96,9 @@ class HarnessConfig:
     alarm_cooldown_min: float = 25.0
     budget_reserve_usd: float = 20.0
     total_budget_usd: float = 250.0
-    cpu_vm_hourly_usd: float = 0.65
-    gpu_vm_hourly_usd: float = 3.67
+    cpu_vm_hourly_usd: float = 0.52
+    gpu_vm_hourly_usd: float = 0.85
+    controller_and_disks_hourly_usd: float = 0.29
     frozen_pane_min: float = 30.0
     frozen_pane_with_gate_min: float = 60.0
     orphan_vm_min_polls: int = 2
@@ -159,6 +161,7 @@ class LabSnapshot:
     consecutive_micro_step_fails: int = 0
     active_duty_polls: int = 0
     recent_eval_waste_samples: int = 0
+    vm_machine_types: Dict[str, str] = dataclasses.field(default_factory=dict)
 
 
 def _classify_ledger_row(rec: Dict[str, Any]) -> str:
@@ -440,8 +443,49 @@ def parse_tmux_status(pane_text: str) -> Dict[str, Any]:
 
 
 def _is_managed_worker_vm(name: str) -> bool:
-    """Strictly restrict VM management to CivRL workers (`civ5-rl-*`), never controller or non-civ VMs."""
-    return bool(name) and name.startswith(MANAGED_WORKER_PREFIX) and name != CONTROLLER_VM_NAME
+    """Strictly restrict VM management to CivRL workers (`civ5-rl-*` and `fc-rl-spot-*`), never controller or non-civ VMs."""
+    return bool(name) and name != CONTROLLER_VM_NAME and name.startswith(MANAGED_WORKER_PREFIXES)
+
+
+def _is_disposable_burst_vm(name: str) -> bool:
+    """Return True for ephemeral burst workers (`*-burst-*` or `fc-rl-spot-*`) that should be deleted rather than stopped."""
+    if not _is_managed_worker_vm(name):
+        return False
+    low = name.lower()
+    return ("-burst-" in low) or low.startswith("fc-rl-spot-")
+
+
+def vm_hourly_rate_usd(
+    name: str,
+    machine_type: str = "",
+    *,
+    is_gpu: Optional[bool] = None,
+    cpu_fallback_usd: float = 0.52,
+    gpu_fallback_usd: float = 0.85,
+) -> float:
+    """Return Spot SKU hourly rate (USD/hr) for a managed worker VM from machine_type and/or name."""
+    nm = str(name or "").strip().lower()
+    mt = str(machine_type or "").strip().lower().rsplit("/", 1)[-1]
+
+    if "a2-highgpu-1g" in mt or "a100" in mt or "a100" in nm:
+        return 1.10
+    if (
+        mt in {"g2-standard-16", "g2-standard-12", "g2-standard-8"}
+        or mt.startswith("g2-standard-")
+        or "l4" in mt
+        or "l4" in nm
+        or "gpu-v2" in nm
+    ):
+        return 0.45
+    if "n2d-highcpu-128" in mt or "n2-highcpu-128" in mt:
+        return 0.58
+    if "n2-highcpu-96" in mt or "n2d-highcpu-96" in mt:
+        return 0.44
+
+    inferred_gpu = is_gpu
+    if inferred_gpu is None:
+        inferred_gpu = mt.startswith(("a2-", "g2-")) or ("learner" in nm) or ("gpu" in nm)
+    return float(gpu_fallback_usd) if inferred_gpu else float(cpu_fallback_usd)
 
 
 def _load_state(state_path: Path) -> Dict[str, Any]:
@@ -496,8 +540,8 @@ def compute_effective_spend(ledger_spend_usd: float, state: Dict[str, Any]) -> f
 
 
 def accumulate_live_burn(snap: LabSnapshot, state: Dict[str, Any], cfg: HarnessConfig) -> float:
-    """Estimate incremental live VM/GPU burn since last poll into both legacy live burn & additive unlogged burn."""
-    prev_burn = float(state.get("estimated_live_burn_usd", 0.0) or 0.0)
+    """Estimate incremental live SKU VM/GPU + fixed infra burn with monotonic ledger reconciliation."""
+    prev_burn = max(0.0, float(state.get("estimated_live_burn_usd", 0.0) or 0.0))
     prev_ledger = state.get("last_ledger_spend_usd")
     curr_ledger = max(0.0, float(snap.total_spend_usd or 0.0))
     last_poll_ts = state.get("last_poll_ts")
@@ -505,25 +549,45 @@ def accumulate_live_burn(snap: LabSnapshot, state: Dict[str, Any], cfg: HarnessC
     if last_poll_ts is not None:
         dt_sec = max(0.0, float(snap.now_ts) - float(last_poll_ts))
         dt_hr = dt_sec / 3600.0
-        hourly_rate = (
-            len(snap.running_cpu_vms) * cfg.cpu_vm_hourly_usd
-            + len(snap.running_gpu_vms) * cfg.gpu_vm_hourly_usd
-        )
+        vm_mtypes = getattr(snap, "vm_machine_types", None) or {}
+        hourly_rate = max(0.0, float(cfg.controller_and_disks_hourly_usd))
+        for vm in snap.running_cpu_vms:
+            if vm == CONTROLLER_VM_NAME:
+                continue
+            hourly_rate += vm_hourly_rate_usd(
+                vm,
+                vm_mtypes.get(vm, ""),
+                is_gpu=False,
+                cpu_fallback_usd=cfg.cpu_vm_hourly_usd,
+                gpu_fallback_usd=cfg.gpu_vm_hourly_usd,
+            )
+        for vm in snap.running_gpu_vms:
+            if vm == CONTROLLER_VM_NAME:
+                continue
+            hourly_rate += vm_hourly_rate_usd(
+                vm,
+                vm_mtypes.get(vm, ""),
+                is_gpu=True,
+                cpu_fallback_usd=cfg.cpu_vm_hourly_usd,
+                gpu_fallback_usd=cfg.gpu_vm_hourly_usd,
+            )
         delta_burn = hourly_rate * dt_hr
         new_burn = round(prev_burn + delta_burn, 6)
     else:
         delta_burn = 0.0
         new_burn = round(prev_burn, 6)
 
+    prev_unlogged = max(0.0, float(state.get("unlogged_burn_since_ledger_update", 0.0) or 0.0))
     if prev_ledger is None:
         state["last_ledger_spend_usd"] = curr_ledger
-        unlogged = max(0.0, float(state.get("unlogged_burn_since_ledger_update", 0.0) or 0.0)) + delta_burn
+        unlogged = prev_unlogged + delta_burn
     elif curr_ledger > float(prev_ledger) + 1e-9:
-        # Ledger caught up with new wave(s) -> reset unlogged burn accumulator
+        # Offset only by the actual ledger delta so effective_spend_usd NEVER steps backwards
+        delta_ledger = curr_ledger - float(prev_ledger)
         state["last_ledger_spend_usd"] = curr_ledger
-        unlogged = 0.0
+        unlogged = max(0.0, prev_unlogged + delta_burn - delta_ledger)
     else:
-        unlogged = max(0.0, float(state.get("unlogged_burn_since_ledger_update", 0.0) or 0.0)) + delta_burn
+        unlogged = prev_unlogged + delta_burn
 
     state["unlogged_burn_since_ledger_update"] = round(unlogged, 6)
     state["estimated_live_burn_usd"] = new_burn
@@ -585,20 +649,27 @@ def force_stop_all_running_workers(
     *,
     dry_run: bool = False,
     stop_vm_fn: Optional[Callable[[HarnessConfig, str], bool]] = None,
+    delete_vm_fn: Optional[Callable[[HarnessConfig, str], bool]] = None,
 ) -> List[str]:
-    """Force-stop ALL running managed `civ5-rl-*` VMs (INCLUDING claimed VMs!) at hard budget floor."""
+    """Force-stop persistent running workers and delete disposable burst VMs (running or unclaimed TERMINATED) at hard budget floor."""
     seen: set = set()
     targets: List[str] = []
     for name in list(snap.running_cpu_vms) + list(snap.running_gpu_vms):
         if _is_managed_worker_vm(name) and name not in seen:
             seen.add(name)
             targets.append(name)
+    for name in list(snap.terminated_cpu_vms) + list(snap.terminated_gpu_vms):
+        if _is_disposable_burst_vm(name) and name not in snap.active_claims and name not in seen:
+            seen.add(name)
+            targets.append(name)
     if dry_run or not targets:
         return []
     stopper = stop_vm_fn or (lambda c, n: stop_gcp_worker_vm(c, n))
+    deleter = delete_vm_fn or (lambda c, n: delete_gcp_worker_vm(c, n))
     stopped: List[str] = []
     for vm in targets:
-        if stopper(cfg, vm):
+        ok = deleter(cfg, vm) if _is_disposable_burst_vm(vm) else stopper(cfg, vm)
+        if ok:
             stopped.append(vm)
     return stopped
 
@@ -1262,6 +1333,7 @@ def collect_live_snapshot(cfg: HarnessConfig) -> LabSnapshot:
     terminated_cpu: List[str] = []
     running_gpu: List[str] = []
     terminated_gpu: List[str] = []
+    vm_machine_types: Dict[str, str] = {}
     try:
         vms = json.loads(vm_json_raw) if vm_json_raw.strip() else []
     except json.JSONDecodeError:
@@ -1271,8 +1343,16 @@ def collect_live_snapshot(cfg: HarnessConfig) -> LabSnapshot:
         if not _is_managed_worker_vm(name):
             continue
         mtype = str(vm.get("machineType", "")).rsplit("/", 1)[-1]
+        vm_machine_types[name] = mtype
         status = str(vm.get("status", ""))
-        is_gpu = mtype.startswith(("a2-", "g2-")) or "learner" in name or "gpu" in name
+        low_name = name.lower()
+        is_gpu = (
+            mtype.startswith(("a2-", "g2-"))
+            or "learner" in low_name
+            or "gpu" in low_name
+            or "a100" in low_name
+            or "l4" in low_name
+        )
         if is_gpu:
             if status == "RUNNING":
                 running_gpu.append(name)
@@ -1328,6 +1408,7 @@ def collect_live_snapshot(cfg: HarnessConfig) -> LabSnapshot:
         consecutive_micro_step_fails=int(ledger["consecutive_micro_step_fails"]),
         active_duty_polls=active_polls,
         recent_eval_waste_samples=waste_samples,
+        vm_machine_types=vm_machine_types,
     )
 
 
@@ -1451,17 +1532,52 @@ def stop_gcp_worker_vm(cfg: HarnessConfig, name: str, zone: Optional[str] = None
     return False
 
 
+def delete_gcp_worker_vm(cfg: HarnessConfig, name: str, zone: Optional[str] = None) -> bool:
+    """Delete a single managed disposable burst VM via `gcloud compute instances delete --quiet`."""
+    if not _is_disposable_burst_vm(name):
+        return False
+    resolved_zone = zone or _lookup_vm_zone(cfg, name)
+    if not resolved_zone:
+        print(f"[harness-watchdog] WARN: could not resolve zone for VM {name}", file=sys.stderr, flush=True)
+        return False
+    del_cmd = [
+        "gcloud", "compute", "instances", "delete", name,
+        f"--zone={resolved_zone}",
+        f"--project={cfg.gcp_project}",
+        "--quiet",
+    ]
+    if cfg.gcp_account:
+        del_cmd.insert(5, f"--account={cfg.gcp_account}")
+    try:
+        res = subprocess.run(del_cmd, capture_output=True, text=True, timeout=180, check=False)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        print(f"[harness-watchdog] WARN: failed deleting {name}: {exc}", file=sys.stderr, flush=True)
+        return False
+    if res.returncode != 0:
+        err = (res.stderr or "").strip()
+        if "was not found" in err.lower() or "not found" in err.lower():
+            return True
+        print(
+            f"[harness-watchdog] WARN: gcloud delete {name} failed (rc={res.returncode}): {err}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+    return True
+
+
 def stop_unclaimed_running_workers(
     cfg: HarnessConfig,
     stop_vm_fn: Optional[Callable[[HarnessConfig, str, Optional[str]], bool]] = None,
+    delete_vm_fn: Optional[Callable[[HarnessConfig, str, Optional[str]], bool]] = None,
 ) -> List[str]:
-    """Stop any running managed `civ5-rl-*` worker VMs that have no live claim."""
+    """Stop unclaimed running persistent workers and delete unclaimed disposable burst VMs (RUNNING or TERMINATED)."""
     claims = list_active_claims(cfg.claims_dir, purge_expired=True)
     gcloud_cmd = [
         "gcloud", "compute", "instances", "list",
         f"--project={cfg.gcp_project}",
-        "--filter=status=RUNNING",
-        "--format=json(name,zone)",
+        "--filter=status=(RUNNING,TERMINATED)",
+        "--format=json(name,zone,status)",
     ]
     if cfg.gcp_account:
         gcloud_cmd.insert(4, f"--account={cfg.gcp_account}")
@@ -1472,13 +1588,19 @@ def stop_unclaimed_running_workers(
     except json.JSONDecodeError:
         vms = []
     stopper = stop_vm_fn or stop_gcp_worker_vm
+    deleter = delete_vm_fn or delete_gcp_worker_vm
     for vm in vms:
         name = str(vm.get("name", ""))
         zone = str(vm.get("zone", "")).rsplit("/", 1)[-1]
+        status = str(vm.get("status", "RUNNING")).upper()
         if not _is_managed_worker_vm(name) or name in claims:
             continue
-        if stopper(cfg, name, zone or None):
-            stopped.append(name)
+        if _is_disposable_burst_vm(name):
+            if status in {"RUNNING", "TERMINATED"} and deleter(cfg, name, zone or None):
+                stopped.append(name)
+        elif status == "RUNNING":
+            if stopper(cfg, name, zone or None):
+                stopped.append(name)
     return stopped
 
 
@@ -1489,8 +1611,9 @@ def reap_live_orphan_vms(
     *,
     dry_run: bool = False,
     stop_vm_fn: Optional[Callable[[HarnessConfig, str], bool]] = None,
+    delete_vm_fn: Optional[Callable[[HarnessConfig, str], bool]] = None,
 ) -> List[str]:
-    """Reap managed `civ5-rl-*` VMs running unclaimed for >=2 polls (>=9 min) even while `civ` is alive."""
+    """Reap unclaimed running workers (>=2 polls & >=9 min) and sweep unclaimed TERMINATED disposable burst VMs."""
     seen: set = set()
     running_managed: List[str] = []
     for name in list(snap.running_cpu_vms) + list(snap.running_gpu_vms):
@@ -1515,6 +1638,7 @@ def reap_live_orphan_vms(
     stopped: List[str] = []
     grace_sec = cfg.orphan_vm_grace_min * 60.0
     stopper = stop_vm_fn or (lambda c, n: stop_gcp_worker_vm(c, n))
+    deleter = delete_vm_fn or (lambda c, n: delete_gcp_worker_vm(c, n))
 
     for vm in unclaimed_running:
         if vm not in since_map:
@@ -1526,7 +1650,9 @@ def reap_live_orphan_vms(
         elapsed_sec = float(snap.now_ts) - float(since_map[vm])
         if polls_map[vm] >= cfg.orphan_vm_min_polls and elapsed_sec >= grace_sec:
             if not dry_run:
-                if stopper(cfg, vm):
+                is_burst = _is_disposable_burst_vm(vm)
+                ok = deleter(cfg, vm) if is_burst else stopper(cfg, vm)
+                if ok:
                     stopped.append(vm)
                     since_map.pop(vm, None)
                     polls_map.pop(vm, None)
@@ -1534,8 +1660,30 @@ def reap_live_orphan_vms(
                         "ts": snap.now_ts,
                         "event": "WATCHDOG_REAP_LIVE_ORPHAN",
                         "vm": vm,
+                        "action": "delete" if is_burst else "stop",
                         "unclaimed_sec": round(elapsed_sec, 1),
                     })
+
+    # Sweep unclaimed TERMINATED disposable burst VMs immediately so terminated burst VMs never leak disks
+    terminated_seen: set = set()
+    for vm in list(snap.terminated_cpu_vms) + list(snap.terminated_gpu_vms):
+        if (
+            not _is_disposable_burst_vm(vm)
+            or vm in snap.active_claims
+            or vm in terminated_seen
+            or vm in stopped
+        ):
+            continue
+        terminated_seen.add(vm)
+        if not dry_run:
+            if deleter(cfg, vm):
+                stopped.append(vm)
+                _append_decision(cfg.decisions_path, {
+                    "ts": snap.now_ts,
+                    "event": "WATCHDOG_DELETE_TERMINATED_BURST",
+                    "vm": vm,
+                    "action": "delete",
+                })
     return stopped
 
 
@@ -1777,14 +1925,17 @@ def _build_snapshot_summary(
 def prune_stale_online_rl_shards(
     runs_dir: Path,
     *,
-    min_free_gb: float = 25.0,
-    max_age_sec: float = 7200.0,
+    min_free_gb: float = 60.0,
+    max_age_sec: float = 900.0,
+    fast_screens_max_age_sec: float = 172800.0,
     now_ts: Optional[float] = None,
     free_gb_override: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Auto-prune old raw .fct1/.npz shards under runs/online_rl/ if disk free < min_free_gb.
+    """Auto-prune stale raw shards if disk free < min_free_gb:
+    - .fct1/.fct1.zst/.npz older than max_age_sec (default 15m) under runs/online_rl/
+    - .npz older than fast_screens_max_age_sec (default 48h) under runs/fast_screens/
 
-    Never deletes .cvfc checkpoints, manifest.json, or files newer than max_age_sec.
+    Never deletes .cvfc checkpoints, manifest.json, *.json, *.md, or files newer than their cutoff.
     """
     now = time.time() if now_ts is None else float(now_ts)
     try:
@@ -1799,26 +1950,41 @@ def prune_stale_online_rl_shards(
     if free_gb >= float(min_free_gb):
         return {"free_gb": round(free_gb, 2), "pruned_files": 0, "freed_mb": 0.0}
 
-    online_dir = runs_dir / "online_rl"
-    if not online_dir.is_dir():
-        return {"free_gb": round(free_gb, 2), "pruned_files": 0, "freed_mb": 0.0}
-
     pruned = 0
     freed_bytes = 0
-    cutoff = now - max(60.0, float(max_age_sec))
     candidates: List[Tuple[float, Path]] = []
-    for p in online_dir.rglob("*"):
-        if not p.is_file():
-            continue
-        name = p.name.lower()
-        if not (name.endswith(".fct1") or name.endswith(".fct1.zst") or name.endswith(".npz")):
-            continue
-        try:
-            st = p.stat()
-            if st.st_mtime <= cutoff:
-                candidates.append((st.st_mtime, p))
-        except OSError:
-            continue
+
+    online_dir = runs_dir / "online_rl"
+    if online_dir.is_dir():
+        cutoff = now - max(60.0, float(max_age_sec))
+        for p in online_dir.rglob("*"):
+            if not p.is_file():
+                continue
+            name = p.name.lower()
+            if not (name.endswith(".fct1") or name.endswith(".fct1.zst") or name.endswith(".npz")):
+                continue
+            try:
+                st = p.stat()
+                if st.st_mtime <= cutoff:
+                    candidates.append((st.st_mtime, p))
+            except OSError:
+                continue
+
+    fast_screens_dir = runs_dir / "fast_screens"
+    if fast_screens_dir.is_dir():
+        fast_cutoff = now - max(60.0, float(fast_screens_max_age_sec))
+        for p in fast_screens_dir.rglob("*"):
+            if not p.is_file():
+                continue
+            name = p.name.lower()
+            if not name.endswith(".npz"):
+                continue
+            try:
+                st = p.stat()
+                if st.st_mtime <= fast_cutoff:
+                    candidates.append((st.st_mtime, p))
+            except OSError:
+                continue
 
     candidates.sort(key=lambda item: item[0])
     for _, fp in candidates:
@@ -1847,6 +2013,7 @@ def run_once(
     revive_fn: Optional[Callable[[HarnessConfig], bool]] = None,
     cleanup_orphans_fn: Optional[Callable[[HarnessConfig], List[str]]] = None,
     stop_vm_fn: Optional[Callable[[HarnessConfig, str], bool]] = None,
+    delete_vm_fn: Optional[Callable[[HarnessConfig, str], bool]] = None,
     send_esc_fn: Optional[Callable[[str], bool]] = None,
     kill_session_fn: Optional[Callable[[str], bool]] = None,
 ) -> Dict[str, Any]:
@@ -1854,12 +2021,41 @@ def run_once(
         alive = (session_alive_fn or tmux_session_alive)(cfg.tmux_session)
         if not alive:
             # Never spam Claude/Codex on a dead session; ALWAYS clean orphan VMs even at budget floor,
+            # accrue live/fixed burn before early return so spend during dead polls is never invisible,
             # and auto-revive only if budget > reserve floor and outside 15-min cooldown.
             now_ts = time.time()
             st = _load_state(cfg.state_path)
             last_revive = float(st.get("last_fired", {}).get("AUTO_REVIVE", 0.0) or 0.0)
             stopped_orphans = (cleanup_orphans_fn or stop_unclaimed_running_workers)(cfg)
             ledger_now = parse_ledger(cfg.ledger_path, now_ts=now_ts)
+            dead_running_gpu = [
+                v for v in stopped_orphans
+                if any(tok in v.lower() for tok in ("learner", "gpu", "a100", "l4"))
+            ]
+            dead_running_cpu = [v for v in stopped_orphans if v not in dead_running_gpu]
+            dead_snap = LabSnapshot(
+                now_ts=now_ts,
+                total_virgin_gates=ledger_now["total_virgin_gates"],
+                failed_virgin_gates=ledger_now["failed_virgin_gates"],
+                recent_zero_promo_streak=ledger_now["recent_zero_promo_streak"],
+                minutes_since_last_promotion=ledger_now["minutes_since_last_promotion"],
+                screens_per_hr=ledger_now["screens_per_hr"],
+                virgin_evals_per_hr=ledger_now["virgin_evals_per_hr"],
+                total_spend_usd=ledger_now["total_spend_usd"],
+                running_cpu_vms=dead_running_cpu,
+                terminated_cpu_vms=[],
+                unclaimed_idle_vms=[],
+                active_claims={},
+                running_gpu_vms=dead_running_gpu,
+                queued_candidates=[],
+                running_gates=[],
+                active_subagents=0,
+                active_tasks=0,
+                controller_idle_at_prompt=False,
+                has_queued_messages=False,
+            )
+            accumulate_live_burn(dead_snap, st, cfg)
+            st["last_poll_ts"] = now_ts
             effective_spend = compute_effective_spend(ledger_now["total_spend_usd"], st)
             remaining_budget = cfg.total_budget_usd - effective_spend
             budget_blocked = remaining_budget <= cfg.budget_reserve_usd
@@ -1881,7 +2077,6 @@ def run_once(
                     st["last_progress_ts"] = now_ts
                     st.pop("last_progress_sig", None)
                     st.pop("idle_since_ts", None)
-                    _save_state_atomic(cfg.state_path, st)
                     _append_decision(cfg.decisions_path, {
                         "ts": now_ts,
                         "event": "WATCHDOG_AUTO_REVIVE",
@@ -1905,6 +2100,7 @@ def run_once(
                     "effective_spend_usd": round(effective_spend, 4),
                     "remaining_budget_usd": round(remaining_budget, 4),
                 })
+            _save_state_atomic(cfg.state_path, st)
             triggers_out: List[Dict[str, Any]] = (
                 [{
                     "kind": "AUTO_REVIVE",
@@ -1982,7 +2178,7 @@ def run_once(
     force_stopped_vms: List[str] = []
     if budget_blocked:
         force_stopped_vms = force_stop_all_running_workers(
-            snap, cfg, dry_run=dry_run, stop_vm_fn=stop_vm_fn
+            snap, cfg, dry_run=dry_run, stop_vm_fn=stop_vm_fn, delete_vm_fn=delete_vm_fn
         )
         if not dry_run:
             write_budget_halt_lock(
@@ -2003,8 +2199,10 @@ def run_once(
             wrote_decision = True
         stopped_orphans = list(force_stopped_vms)
     else:
-        # Always reap unclaimed running civ5-rl-* orphan VMs while civ is alive
-        stopped_orphans = reap_live_orphan_vms(snap, state, cfg, dry_run=dry_run, stop_vm_fn=stop_vm_fn)
+        # Always reap unclaimed running orphan VMs and terminated disposable burst VMs while civ is alive
+        stopped_orphans = reap_live_orphan_vms(
+            snap, state, cfg, dry_run=dry_run, stop_vm_fn=stop_vm_fn, delete_vm_fn=delete_vm_fn
+        )
         if stopped_orphans:
             wrote_decision = True
 

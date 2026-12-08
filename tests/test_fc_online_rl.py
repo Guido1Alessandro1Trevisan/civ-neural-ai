@@ -6,6 +6,9 @@ import random
 import signal
 import subprocess
 import sys
+import threading
+import time
+import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -1210,3 +1213,294 @@ def test_live_ssh_runner_wiring_collect_train_and_vgs_mocked(
     assert any("fc_value_guided_search.py" in " ".join(c) for c in seen_cmds)
     assert lineage.vgs_runs[0]["ok"] is True
     assert lineage.vgs_runs[0]["returncode"] == 0
+
+
+# ============================================================================
+# 11. P0 Slow-Creep Fixes: 3-Tier .npz Cleanup, OOM Shield, Burst VMs,
+#     & gcloud Teardown Concurrency Cap
+# ============================================================================
+
+def _write_valid_npz(path: Path, payload: bytes = b"NPY_DATA") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("obs.npy", payload)
+    return path
+
+
+def test_tier1_cleanup_remote_actor_batch_valid_and_failed_verify(tmp_path: Path) -> None:
+    ssh_calls: List[List[str]] = []
+
+    def mock_run(cmd: List[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        ssh_calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    # 1. Failed pull / corrupt / empty local file MUST NOT delete remote source!
+    missing_local = tmp_path / "missing.npz"
+    assert online_rl.cleanup_remote_actor_batch("10.0.0.1", "/remote/batch.npz", missing_local, run_cmd_fn=mock_run) is False
+    empty_local = tmp_path / "empty.npz"
+    empty_local.write_bytes(b"")
+    assert online_rl.cleanup_remote_actor_batch("10.0.0.1", "/remote/batch.npz", empty_local, run_cmd_fn=mock_run) is False
+    corrupt_local = tmp_path / "corrupt.npz"
+    corrupt_local.write_bytes(b"TRUNCATED_NOT_A_ZIP")
+    assert online_rl.cleanup_remote_actor_batch("10.0.0.1", "/remote/batch.npz", corrupt_local, run_cmd_fn=mock_run) is False
+    assert ssh_calls == []
+
+    # 2. Protected non-.npz files MUST NEVER be deleted even with valid local npz
+    valid_local = _write_valid_npz(tmp_path / "shard_0.npz")
+    for protected in ("/remote/pi_0001.cvfc", "/remote/manifest.json", "/remote/telemetry.json", "/remote/metrics.json"):
+        assert online_rl.cleanup_remote_actor_batch("10.0.0.1", protected, valid_local, run_cmd_fn=mock_run) is False
+    assert ssh_calls == []
+
+    # 3. Valid pulled & validated local .npz deletes remote actor batch.npz via SSH `rm -f -- ...`
+    ok = online_rl.cleanup_remote_actor_batch(
+        "10.0.0.1",
+        "/home/guido/civ5-work/online_rl/l1/iter_0001/batch.npz",
+        valid_local,
+        run_cmd_fn=mock_run,
+    )
+    assert ok is True
+    assert len(ssh_calls) == 1
+    assert ssh_calls[0][0] == "ssh"
+    assert "guido@10.0.0.1" in ssh_calls[0]
+    assert "rm -f -- /home/guido/civ5-work/online_rl/l1/iter_0001/batch.npz" in ssh_calls[0][-1]
+
+
+def test_tier2_cleanup_merged_controller_shards_preserves_metadata_and_guards_corrupt(tmp_path: Path) -> None:
+    iter_dir = tmp_path / "iter_0001"
+    shard_a = _write_valid_npz(iter_dir / "shard_0.npz", b"A")
+    shard_b = _write_valid_npz(iter_dir / "shard_1.npz", b"B")
+    cvfc = iter_dir / "pi_0001.cvfc"
+    manifest = iter_dir / "manifest.json"
+    telemetry = iter_dir / "telemetry.json"
+    metrics = iter_dir / "metrics.json"
+    cvfc.write_bytes(b"CVFC_WEIGHTS")
+    manifest.write_text('{"iter": 1}\n', encoding="utf-8")
+    telemetry.write_text('{"decisions": 10}\n', encoding="utf-8")
+    metrics.write_text('{"loss": 0.5}\n', encoding="utf-8")
+
+    # 1. Missing or corrupt merged batch.npz MUST NOT delete shards!
+    merged = iter_dir / "batch.npz"
+    assert online_rl.cleanup_merged_controller_shards(merged, [shard_a, shard_b]) == []
+    assert shard_a.is_file() and shard_b.is_file()
+
+    merged.write_bytes(b"CORRUPT_PARTIAL_WRITE")
+    assert online_rl.cleanup_merged_controller_shards(merged, [shard_a, shard_b]) == []
+    assert shard_a.is_file() and shard_b.is_file()
+
+    # 2. Valid merged batch.npz unlinks constituent shard_*.npz while preserving merged + protected artifacts
+    _write_valid_npz(merged, b"MERGED_AB")
+    removed = online_rl.cleanup_merged_controller_shards(
+        merged,
+        [shard_a, shard_b, merged, cvfc, manifest, telemetry, metrics],
+    )
+    assert set(removed) == {shard_a, shard_b}
+    assert not shard_a.exists()
+    assert not shard_b.exists()
+    assert merged.is_file()
+    assert cvfc.is_file()
+    assert manifest.is_file()
+    assert telemetry.is_file()
+    assert metrics.is_file()
+
+
+def test_tier3_cleanup_post_train_batches_default_zero_keep_one_and_unverified_guard(tmp_path: Path) -> None:
+    work_dir = tmp_path / "lineage_cleanup"
+    iter1_batch = _write_valid_npz(work_dir / "iter_0001" / "batch.npz", b"IT1")
+    iter2_batch = _write_valid_npz(work_dir / "iter_0002" / "batch.npz", b"IT2")
+    manifest = work_dir / "manifest.json"
+    metrics = work_dir / "iter_0002" / "metrics.json"
+    telemetry = work_dir / "iter_0002" / "telemetry.json"
+    manifest.write_text('{"ok": true}\n', encoding="utf-8")
+    metrics.write_text('{"val_loss": 1.0}\n', encoding="utf-8")
+    telemetry.write_text('{"decisions": 250000}\n', encoding="utf-8")
+
+    ssh_calls: List[List[str]] = []
+
+    def mock_run(cmd: List[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        ssh_calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    # 1. Missing or empty pi_0002.cvfc MUST NOT delete remote GPU batch or controller batches!
+    missing_cvfc = work_dir / "checkpoints" / "pi_0002.cvfc"
+    res_missing = online_rl.cleanup_post_train_batches(
+        missing_cvfc,
+        gpu_ip="10.0.0.9",
+        remote_gpu_batch_paths="/remote/train_iter_0002/batch.npz",
+        controller_batch_path=iter2_batch,
+        controller_work_dir=work_dir,
+        keep_last_batches=0,
+        run_cmd_fn=mock_run,
+    )
+    assert res_missing["verified"] is False
+    assert ssh_calls == []
+    assert iter1_batch.is_file() and iter2_batch.is_file()
+
+    missing_cvfc.parent.mkdir(parents=True, exist_ok=True)
+    missing_cvfc.write_bytes(b"")  # 0-byte failed pull
+    res_empty = online_rl.cleanup_post_train_batches(
+        missing_cvfc,
+        gpu_ip="10.0.0.9",
+        remote_gpu_batch_paths="/remote/train_iter_0002/batch.npz",
+        controller_batch_path=iter2_batch,
+        controller_work_dir=work_dir,
+        keep_last_batches=0,
+        run_cmd_fn=mock_run,
+    )
+    assert res_empty["verified"] is False
+    assert ssh_calls == []
+    assert iter1_batch.is_file() and iter2_batch.is_file()
+
+    # 2. Valid non-empty pi_0002.cvfc with keep_last_batches=1:
+    #    deletes remote GPU batch + older iter_0001/batch.npz, keeps latest iter_0002/batch.npz, preserves metadata
+    missing_cvfc.write_bytes(b"VALID_CVFC_PI_0002")
+    res_keep1 = online_rl.cleanup_post_train_batches(
+        missing_cvfc,
+        gpu_ip="10.0.0.9",
+        remote_gpu_batch_paths=[
+            "/remote/train_iter_0002/batch.npz",
+            "/remote/train_iter_0002/pi_0002.cvfc",
+            "/remote/train_iter_0002/metrics.json",
+        ],
+        controller_batch_path=iter2_batch,
+        controller_work_dir=work_dir,
+        keep_last_batches=1,
+        run_cmd_fn=mock_run,
+    )
+    assert res_keep1["verified"] is True
+    assert res_keep1["remote_deleted"] == ["/remote/train_iter_0002/batch.npz"]
+    assert len(ssh_calls) == 1
+    assert "rm -f -- /remote/train_iter_0002/batch.npz" in ssh_calls[0][-1]
+    assert "pi_0002.cvfc" not in ssh_calls[0][-1]
+    assert "metrics.json" not in ssh_calls[0][-1]
+    assert not iter1_batch.exists()
+    assert iter2_batch.is_file()
+    assert res_keep1["local_kept"] == [str(iter2_batch)]
+
+    # 3. Default keep_last_batches=0 unlinks remaining controller batch while preserving .cvfc + json metadata
+    res_keep0 = online_rl.cleanup_post_train_batches(
+        missing_cvfc,
+        gpu_ip="10.0.0.9",
+        remote_gpu_batch_paths="/remote/train_iter_0002/batch.npz",
+        controller_batch_path=iter2_batch,
+        controller_work_dir=work_dir,
+        keep_last_batches=0,
+        run_cmd_fn=mock_run,
+    )
+    assert res_keep0["verified"] is True
+    assert not iter2_batch.exists()
+    assert res_keep0["local_kept"] == []
+    assert missing_cvfc.is_file()
+    assert manifest.is_file()
+    assert metrics.is_file()
+    assert telemetry.is_file()
+
+    # 4. CLI flag --keep-last-batches defaults to 0 and accepts integer override
+    ap = online_rl.build_arg_parser()
+    assert ap.parse_args(["run"]).keep_last_batches == 0
+    assert ap.parse_args(["run", "--keep-last-batches", "1"]).keep_last_batches == 1
+
+
+def test_apply_worker_oom_score_adj_writes_1000_and_nonfatal_on_oserror(tmp_path: Path) -> None:
+    fake_proc = tmp_path / "oom_score_adj"
+    assert online_rl.apply_worker_oom_score_adj(proc_path=fake_proc) is True
+    assert fake_proc.read_text(encoding="utf-8") == "1000\n"
+
+    # Non-existent parent directory triggers OSError -> gracefully returns False without raising
+    unwritable = tmp_path / "no_such_dir" / "oom_score_adj"
+    assert online_rl.apply_worker_oom_score_adj(proc_path=unwritable) is False
+
+
+def test_build_burst_gpu_create_cmd_and_claim_before_create(tmp_path: Path) -> None:
+    cmd = online_rl.build_burst_gpu_create_cmd(
+        "civ5-burst-gpu-1",
+        "us-central1-b",
+        machine_type="g2-standard-16",
+    )
+    assert cmd[:5] == ["gcloud", "compute", "instances", "create", "civ5-burst-gpu-1"]
+    assert "--zone=us-central1-b" in cmd
+    assert "--instance-termination-action=DELETE" in cmd
+    assert "--boot-disk-auto-delete" in cmd
+    assert "--labels=civ5-managed=burst" in cmd
+
+    # Even if caller passes custom labels or tries to override civ5-managed, civ5-managed=burst is enforced
+    cmd_lbl = online_rl.build_burst_gpu_create_cmd(
+        "civ5-burst-gpu-2",
+        "us-west1-b",
+        labels={"civ5-managed": "override_attempt", "lineage": "l1"},
+    )
+    assert "--instance-termination-action=DELETE" in cmd_lbl
+    assert "--boot-disk-auto-delete" in cmd_lbl
+    assert "--labels=civ5-managed=burst,lineage=l1" in cmd_lbl
+
+    # Claim-before-create: skips gcloud when already claimed by another track
+    claims_dir = tmp_path / "claims"
+    assert fc_lab_coord.claim_resource(claims_dir, "civ5-burst-gpu-1", owner="other_owner", ttl_sec=1800)
+    calls: List[List[str]] = []
+
+    def mock_create(c: List[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(c))
+        return subprocess.CompletedProcess(c, 0, stdout="", stderr="")
+
+    ok_denied, err_denied = online_rl.create_burst_gpu_vm_claimed(
+        "civ5-burst-gpu-1",
+        "us-central1-b",
+        owner="online_rl:burst",
+        claims_dir=claims_dir,
+        run_cmd_fn=mock_create,
+    )
+    assert ok_denied is False
+    assert "claim_denied" in err_denied
+    assert calls == []
+
+    # Claim-before-create succeeds when unclaimed and holds active claim
+    ok_created, err_created = online_rl.create_burst_gpu_vm_claimed(
+        "civ5-burst-gpu-2",
+        "us-central1-b",
+        owner="online_rl:burst",
+        claims_dir=claims_dir,
+        run_cmd_fn=mock_create,
+    )
+    assert ok_created is True
+    assert err_created == ""
+    assert len(calls) == 1
+    assert "--instance-termination-action=DELETE" in calls[0]
+    assert "--boot-disk-auto-delete" in calls[0]
+    assert "civ5-burst-gpu-2" in fc_lab_coord.list_active_claims(claims_dir)
+
+    # If gcloud create fails, claim is released immediately (no leaked claim)
+    ok_fail, _ = online_rl.create_burst_gpu_vm_claimed(
+        "civ5-burst-gpu-3",
+        "us-central1-b",
+        owner="online_rl:burst",
+        claims_dir=claims_dir,
+        run_cmd_fn=lambda c, **_kw: subprocess.CompletedProcess(c, 1, stdout="", stderr="STOCKOUT"),
+    )
+    assert ok_fail is False
+    assert "civ5-burst-gpu-3" not in fc_lab_coord.list_active_claims(claims_dir)
+
+
+def test_gcloud_teardown_concurrency_capped_at_2(tmp_path: Path) -> None:
+    assert online_rl.GCLOUD_TEARDOWN_MAX_WORKERS == 2
+
+    lock = threading.Lock()
+    in_flight = {"cur": 0, "max": 0}
+
+    def slow_stop(_vm: online_rl.VMNode) -> bool:
+        with lock:
+            in_flight["cur"] += 1
+            in_flight["max"] = max(in_flight["max"], in_flight["cur"])
+        time.sleep(0.03)
+        with lock:
+            in_flight["cur"] -= 1
+        return True
+
+    fleet = online_rl.SpotFleetManager(
+        owner="online_rl:cap_test",
+        claims_dir=tmp_path / "claims",
+        vm_start_fn=lambda vm: (True, "10.0.0.1", ""),
+        vm_stop_fn=slow_stop,
+    )
+    fleet.acquire_and_start_cpu_fleet(6, online_rl.DEFAULT_CPU_FLEET)
+    res = fleet.stop_and_release_all()
+    assert len(res["stopped_vms"]) == 6
+    assert in_flight["max"] <= 2

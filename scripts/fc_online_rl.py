@@ -61,6 +61,7 @@ import sys
 import tempfile
 import threading
 import time
+import zipfile
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -97,11 +98,21 @@ SSH_KEY = str(Path.home() / ".ssh" / "civ5_gcp_ed25519")
 GCLOUD_START_TIMEOUT_SEC = 180.0
 GCLOUD_DESCRIBE_TIMEOUT_SEC = 60.0
 GCLOUD_STOP_TIMEOUT_SEC = 180.0
+GCLOUD_TEARDOWN_MAX_WORKERS = 2
 SSH_TIMEOUT_SEC = 120.0
+SSH_CLEANUP_TIMEOUT_SEC = 15.0
 SCP_TIMEOUT_SEC = 120.0
 SSH_COLLECT_TIMEOUT_SEC = 600.0
 SSH_TRAIN_TIMEOUT_SEC = 900.0
 VGS_TIMEOUT_SEC = 600.0
+
+DEFAULT_OOM_SCORE_ADJ_PATH = Path("/proc/self/oom_score_adj")
+DEFAULT_WORKER_OOM_SCORE_ADJ = 1000
+PROTECTED_ARTIFACT_NAMES: Tuple[str, ...] = (
+    "manifest.json",
+    "telemetry.json",
+    "metrics.json",
+)
 
 DEFAULT_TOTAL_BUDGET_USD = 250.0
 DEFAULT_BUDGET_RESERVE_USD = 20.0
@@ -259,6 +270,244 @@ def append_jsonl(path: Path, record: Mapping[str, Any]) -> None:
     with path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(dict(record), separators=(",", ":")) + "\n")
         fh.flush()
+
+
+def apply_worker_oom_score_adj(
+    score: int = DEFAULT_WORKER_OOM_SCORE_ADJ,
+    *,
+    proc_path: Union[str, Path] = DEFAULT_OOM_SCORE_ADJ_PATH,
+) -> bool:
+    """Best-effort zero-sudo OOM shield: set Linux `/proc/self/oom_score_adj` (default 1000).
+
+    Raising `oom_score_adj` (0 -> +1000) requires no sudo on Linux and ensures heavy local
+    batch-merge workers always die before `agy` or `harness-watchdog`. Non-fatal on macOS
+    or any `OSError`. Returns True if written, False otherwise.
+    """
+    clamped = max(-1000, min(1000, int(score)))
+    try:
+        Path(proc_path).write_text(f"{clamped}\n", encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def _is_deletable_npz_path(path: Union[str, Path]) -> bool:
+    """Strict safety guard: only allow `.npz` files to be unlinked; NEVER `.cvfc` or JSON metadata."""
+    raw = str(path or "").strip()
+    if not raw:
+        return False
+    name = Path(raw).name.lower()
+    if not name or name == ".npz":
+        return False
+    if name in PROTECTED_ARTIFACT_NAMES or name.endswith(".cvfc"):
+        return False
+    return name.endswith(".npz")
+
+
+def is_valid_npz_file(path: Union[str, Path]) -> bool:
+    """Return True iff `path` exists, is non-empty, and is a readable ZIP/`.npz` archive with >= 1 entry."""
+    p = Path(path)
+    try:
+        if not p.is_file() or p.stat().st_size <= 0:
+            return False
+        with zipfile.ZipFile(p, "r") as zf:
+            return len(zf.namelist()) > 0
+    except (OSError, zipfile.BadZipFile):
+        return False
+
+
+def is_valid_cvfc_file(path: Union[str, Path]) -> bool:
+    """Return True iff `path` exists as a regular non-empty file."""
+    p = Path(path)
+    try:
+        return p.is_file() and p.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def cleanup_remote_actor_batch(
+    vm_ip: str,
+    remote_batch_path: str,
+    local_validated_path: Union[str, Path],
+    *,
+    run_cmd_fn: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+    timeout: float = SSH_CLEANUP_TIMEOUT_SEC,
+) -> bool:
+    """Tier-1 cleanup: delete a remote CPU actor VM's `batch.npz` via SSH ONLY after local pull & validation.
+
+    Never deletes non-`.npz` files (`.cvfc`, `manifest.json`, `telemetry.json`, `metrics.json`) and
+    never deletes remote source if `local_validated_path` fails `.npz` validation.
+    """
+    ip = str(vm_ip or "").strip()
+    remote_str = str(remote_batch_path or "").strip()
+    if not ip or not _is_deletable_npz_path(remote_str):
+        return False
+    if not is_valid_npz_file(local_validated_path):
+        return False
+
+    runner = run_cmd_fn or subprocess.run
+    ssh_cmd = [*_ssh_base(ip), f"rm -f -- {shlex.quote(remote_str)}"]
+    try:
+        proc = runner(
+            ssh_cmd,
+            capture_output=True,
+            text=True,
+            timeout=float(timeout),
+        )
+        return int(getattr(proc, "returncode", 1)) == 0
+    except Exception:
+        return False
+
+
+def cleanup_merged_controller_shards(
+    merged_batch_path: Union[str, Path],
+    shard_paths: Sequence[Union[str, Path]],
+) -> List[Path]:
+    """Tier-2 cleanup: unlink constituent controller `shard_*.npz` files ONLY after merged `batch.npz` validates.
+
+    Never deletes `merged_batch_path` itself or any non-`.npz` file (`.cvfc`, `manifest.json`,
+    `telemetry.json`, `metrics.json`). Returns the list of unlinked shard paths.
+    """
+    merged = Path(merged_batch_path)
+    if not _is_deletable_npz_path(merged) or not is_valid_npz_file(merged):
+        return []
+    try:
+        merged_resolved = merged.resolve()
+    except OSError:
+        merged_resolved = merged
+
+    removed: List[Path] = []
+    for raw in shard_paths:
+        p = Path(raw)
+        if not _is_deletable_npz_path(p):
+            continue
+        try:
+            if p.resolve() == merged_resolved:
+                continue
+        except OSError:
+            if p == merged:
+                continue
+        try:
+            if p.is_file():
+                p.unlink()
+                removed.append(p)
+        except OSError:
+            continue
+    return removed
+
+
+def cleanup_post_train_batches(
+    verified_cvfc_path: Union[str, Path],
+    *,
+    gpu_ip: Optional[str] = None,
+    remote_gpu_batch_paths: Optional[Union[str, Sequence[str]]] = None,
+    controller_batch_path: Optional[Union[str, Path]] = None,
+    controller_work_dir: Optional[Union[str, Path]] = None,
+    keep_last_batches: int = 0,
+    run_cmd_fn: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+    timeout: float = SSH_CLEANUP_TIMEOUT_SEC,
+) -> Dict[str, Any]:
+    """Tier-3 cleanup: after `pi_XXXX.cvfc` is pulled & verified non-empty, delete GPU + controller `.npz` batches.
+
+    Deletes remote GPU `train_iter_XXXX/batch.npz` via SSH (`rm -f -- ...`) AND unlinks controller
+    `iter_XXXX/batch.npz` (keeping at most `keep_last_batches` newest controller batches, default `0`).
+    Never deletes `.cvfc`, `manifest.json`, `telemetry.json`, or `metrics.json`, and does NOTHING if
+    `verified_cvfc_path` is missing or empty.
+    """
+    if not is_valid_cvfc_file(verified_cvfc_path):
+        return {
+            "verified": False,
+            "remote_deleted": [],
+            "local_deleted": [],
+            "local_kept": [],
+        }
+
+    # 1. Remote GPU batch cleanup via SSH
+    remote_candidates: List[str] = []
+    if isinstance(remote_gpu_batch_paths, str):
+        raw_items: Sequence[str] = [tok.strip() for tok in remote_gpu_batch_paths.split(",")]
+    elif remote_gpu_batch_paths is not None:
+        raw_items = [str(x).strip() for x in remote_gpu_batch_paths]
+    else:
+        raw_items = ()
+    for item in raw_items:
+        if item and _is_deletable_npz_path(item) and item not in remote_candidates:
+            remote_candidates.append(item)
+
+    remote_deleted: List[str] = []
+    eff_gpu_ip = str(gpu_ip or "").strip()
+    if eff_gpu_ip and remote_candidates:
+        runner = run_cmd_fn or subprocess.run
+        quoted = " ".join(shlex.quote(p) for p in remote_candidates)
+        ssh_cmd = [*_ssh_base(eff_gpu_ip), f"rm -f -- {quoted}"]
+        try:
+            proc = runner(
+                ssh_cmd,
+                capture_output=True,
+                text=True,
+                timeout=float(timeout),
+            )
+            if int(getattr(proc, "returncode", 1)) == 0:
+                remote_deleted.extend(remote_candidates)
+        except Exception:
+            pass
+
+    # 2. Controller `.npz` batch cleanup (respecting `--keep-last-batches`, default 0)
+    keep_n = max(0, int(keep_last_batches))
+    scan_root: Optional[Path] = None
+    if controller_work_dir is not None:
+        scan_root = Path(controller_work_dir)
+    elif controller_batch_path is not None:
+        cb = Path(controller_batch_path)
+        if cb.parent.name.startswith("iter_"):
+            scan_root = cb.parent.parent
+
+    seen_resolved: Dict[Path, Path] = {}
+    if scan_root is not None and scan_root.is_dir():
+        for cand in sorted(scan_root.glob("iter_*/batch.npz")):
+            if _is_deletable_npz_path(cand) and cand.is_file():
+                try:
+                    key = cand.resolve()
+                except OSError:
+                    key = cand
+                seen_resolved[key] = cand
+    if controller_batch_path is not None:
+        cb = Path(controller_batch_path)
+        if _is_deletable_npz_path(cb) and cb.is_file():
+            try:
+                key = cb.resolve()
+            except OSError:
+                key = cb
+            seen_resolved[key] = cb
+
+    ordered_local = sorted(
+        seen_resolved.values(),
+        key=lambda p: (p.parent.name, p.name, str(p)),
+    )
+    if keep_n <= 0:
+        to_keep: List[Path] = []
+        to_delete: List[Path] = ordered_local
+    else:
+        to_keep = ordered_local[-keep_n:]
+        to_delete = ordered_local[:-keep_n]
+
+    local_deleted: List[str] = []
+    for p in to_delete:
+        if not _is_deletable_npz_path(p):
+            continue
+        try:
+            if p.is_file():
+                p.unlink()
+                local_deleted.append(str(p))
+        except OSError:
+            continue
+
+    return {
+        "verified": True,
+        "remote_deleted": remote_deleted,
+        "local_deleted": local_deleted,
+        "local_kept": [str(p) for p in to_keep],
+    }
 
 
 @contextlib.contextmanager
@@ -1548,6 +1797,113 @@ def _default_vm_stop(vm: VMNode) -> bool:
     return False
 
 
+def build_burst_gpu_create_cmd(
+    name: str,
+    zone: str,
+    *,
+    machine_type: str = "g2-standard-16",
+    accelerator: str = "type=nvidia-l4,count=1",
+    image_family: str = "pytorch-latest-gpu",
+    image_project: str = "deeplearning-platform-release",
+    boot_disk_size_gb: int = 100,
+    boot_disk_type: str = "pd-balanced",
+    provisioning_model: str = "SPOT",
+    labels: Optional[Mapping[str, str]] = None,
+    extra_args: Sequence[str] = (),
+) -> List[str]:
+    """Build a safe disposable burst GPU `gcloud compute instances create` command.
+
+    Always enforces:
+      - `--instance-termination-action=DELETE` (preempted burst VMs self-delete; zero leaked disks)
+      - `--boot-disk-auto-delete` (boot disk auto-deletes with the instance)
+      - `--labels=civ5-managed=burst` (tag for burst lifecycle auditing/cleanup)
+    """
+    vm_name = str(name or "").strip()
+    vm_zone = str(zone or "").strip()
+    if not vm_name or not vm_zone:
+        raise ValueError("Burst GPU VM name and zone must both be non-empty.")
+
+    merged_labels: Dict[str, str] = {"civ5-managed": "burst"}
+    if labels:
+        for k, v in labels.items():
+            ks = str(k).strip()
+            vs = str(v).strip()
+            if ks:
+                merged_labels[ks] = vs
+    merged_labels["civ5-managed"] = "burst"
+    labels_arg = ",".join(f"{k}={merged_labels[k]}" for k in sorted(merged_labels.keys()))
+
+    cmd: List[str] = [
+        "gcloud",
+        "compute",
+        "instances",
+        "create",
+        vm_name,
+        f"--zone={vm_zone}",
+        *_gcloud_auth_args(),
+        f"--machine-type={machine_type}",
+        f"--provisioning-model={provisioning_model}",
+        "--instance-termination-action=DELETE",
+        "--boot-disk-auto-delete",
+        f"--boot-disk-size={max(20, int(boot_disk_size_gb))}GB",
+        f"--boot-disk-type={boot_disk_type}",
+        f"--labels={labels_arg}",
+    ]
+    if accelerator:
+        cmd.append(f"--accelerator={accelerator}")
+        cmd.append("--maintenance-policy=TERMINATE")
+    if image_family:
+        cmd.append(f"--image-family={image_family}")
+    if image_project:
+        cmd.append(f"--image-project={image_project}")
+    cmd.extend(str(a) for a in extra_args if str(a).strip())
+    cmd.append("--quiet")
+    return cmd
+
+
+def create_burst_gpu_vm_claimed(
+    name: str,
+    zone: str,
+    *,
+    owner: str,
+    claims_dir: Path = DEFAULT_CLAIMS_DIR,
+    lease_ttl_sec: float = 1800.0,
+    pid: Optional[int] = None,
+    note: str = "",
+    run_cmd_fn: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+    timeout: float = GCLOUD_START_TIMEOUT_SEC,
+    **create_kwargs: Any,
+) -> Tuple[bool, str]:
+    """Claim-before-create burst GPU launcher enforcing atomic lease + auto-delete flags.
+
+    Acquires an `fc_lab_coord` lease BEFORE invoking `gcloud compute instances create`
+    and releases the claim immediately if creation fails.
+    """
+    ok_claim = fc_lab_coord.claim_resource(
+        claims_dir,
+        name,
+        owner=owner,
+        ttl_sec=max(120.0, float(lease_ttl_sec)),
+        pid=os.getpid() if pid is None else int(pid),
+        note=note or f"burst_gpu:{owner}",
+    )
+    if not ok_claim:
+        return False, f"claim_denied({name})"
+
+    cmd = build_burst_gpu_create_cmd(name, zone, **create_kwargs)
+    runner = run_cmd_fn or subprocess.run
+    try:
+        proc = runner(cmd, capture_output=True, text=True, timeout=float(timeout))
+        if int(getattr(proc, "returncode", 1)) == 0:
+            return True, ""
+        err = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()[:240]
+        fc_lab_coord.release_claim(claims_dir, name, owner=owner)
+        return False, err or f"rc={getattr(proc, 'returncode', 1)}"
+    except Exception as exc:
+        fc_lab_coord.release_claim(claims_dir, name, owner=owner)
+        return False, f"{type(exc).__name__}: {exc}"
+
+
 def parse_cpu_vm_spec(
     spec: Union[int, str, Sequence[str]],
     fleet: Sequence[VMNode] = DEFAULT_CPU_FLEET,
@@ -1761,7 +2117,9 @@ class SpotFleetManager:
         stop_errors: List[str] = []
         nodes_to_stop = list(self.started_nodes.values())
         if nodes_to_stop and not self.dry_run:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(nodes_to_stop))) as ex:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(GCLOUD_TEARDOWN_MAX_WORKERS, len(nodes_to_stop))
+            ) as ex:
                 fut_map = {ex.submit(self.vm_stop_fn, vm): vm for vm in nodes_to_stop}
                 for fut, vm in fut_map.items():
                     try:
@@ -2001,6 +2359,7 @@ class OnlineRLConfig:
     trainer_backend: str = "fast_single_process"  # "fast_single_process" | "real_bnw_rl"
     remote_work_root: str = "/home/guido/civ5-work/online_rl"
     remote_repo_dir: str = "/home/guido/civ"
+    keep_last_batches: int = 0
 
     def __post_init__(self) -> None:
         if self.mode not in VALID_MODES:
@@ -2021,6 +2380,7 @@ class OnlineRLConfig:
         else:
             self.work_dir = Path(self.work_dir)
         self.max_consecutive_rollbacks = max(1, int(self.max_consecutive_rollbacks))
+        self.keep_last_batches = max(0, int(self.keep_last_batches))
 
 
 # Injectable hooks for clean production wiring AND deterministic unit testing
@@ -2182,6 +2542,7 @@ class OnlineRLLineage:
                 "outer_gate_every": self.config.outer_gate_every,
                 "vgs_every": self.config.vgs_every,
                 "trainer_backend": self.config.trainer_backend,
+                "keep_last_batches": self.config.keep_last_batches,
             },
             "curriculum": self.curriculum.current_mix().to_dict(),
             "curriculum_mix_spec_json": self.curriculum.to_mix_spec_json(),
@@ -2302,6 +2663,13 @@ class OnlineRLLineage:
             parsed = _parse_last_json_object(proc.stdout)
             if parsed:
                 parsed.setdefault("vm_name", vm_name)
+                if parsed.get("rl_batch") and parsed.get("local_shard_path"):
+                    cleanup_remote_actor_batch(
+                        ip,
+                        str(parsed["rl_batch"]),
+                        Path(str(parsed["local_shard_path"])),
+                        run_cmd_fn=self.run_cmd_fn,
+                    )
                 vm_records.append(parsed)
             else:
                 errors.append(f"{vm_name}:empty_or_non_json_telemetry")
@@ -2310,6 +2678,15 @@ class OnlineRLLineage:
             raise RuntimeError(
                 f"Live batch collection failed across all CPU VMs ({len(errors)} errors): {'; '.join(errors[:4])}"
             )
+
+        local_shards = [
+            Path(str(r["local_shard_path"]))
+            for r in vm_records
+            if r.get("local_shard_path")
+        ]
+        controller_iter_batch = self.work_dir / f"iter_{iteration:04d}" / "batch.npz"
+        if local_shards and controller_iter_batch.is_file():
+            cleanup_merged_controller_shards(controller_iter_batch, local_shards)
 
         def _weighted_mean(key: str, default: Optional[float] = None) -> Optional[float]:
             num = 0.0
@@ -2458,6 +2835,20 @@ class OnlineRLLineage:
 
         parsed = _parse_last_json_object(proc.stdout)
         produced = Path(str(parsed.get("out_cvfc") or parsed.get("top_cvfc") or out_cvfc))
+        remote_gpu_batches: List[str] = [str(remote_iter_dir / "batch.npz")]
+        for tok in rl_batch.split(","):
+            t = tok.strip()
+            if t and t not in remote_gpu_batches:
+                remote_gpu_batches.append(t)
+        post_train_cleanup = cleanup_post_train_batches(
+            produced,
+            gpu_ip=gpu_ip,
+            remote_gpu_batch_paths=remote_gpu_batches,
+            controller_batch_path=self.work_dir / f"iter_{iteration:04d}" / "batch.npz",
+            controller_work_dir=self.work_dir,
+            keep_last_batches=config.keep_last_batches,
+            run_cmd_fn=self.run_cmd_fn,
+        )
         updated_fields: Dict[str, Any] = {}
         for k in (
             "val_max_sub_kl",
@@ -2473,6 +2864,7 @@ class OnlineRLLineage:
         merged_extra["train_backend"] = config.trainer_backend
         merged_extra["gpu_vm"] = gpu_name
         merged_extra["train_metrics"] = parsed
+        merged_extra["post_train_cleanup"] = post_train_cleanup
         updated_fields["extra"] = merged_extra
         post_tel = dataclasses.replace(telemetry, **updated_fields)
         return produced, post_tel
@@ -2736,6 +3128,7 @@ class OnlineRLLineage:
 
     def run(self) -> Dict[str, Any]:
         """Run the continuous async online RL loop with hard signal, budget, and `finally:` VM safety."""
+        apply_worker_oom_score_adj()
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.checkpoints_dir.mkdir(parents=True, exist_ok=True)
         self.status = "starting"
@@ -2997,6 +3390,12 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         default=DEFAULT_MAX_CONSECUTIVE_ROLLBACKS,
         help="Halt lineage with HALTED_ROLLBACK_CIRCUIT_BREAKER after N consecutive rollbacks",
     )
+    parser.add_argument(
+        "--keep-last-batches",
+        type=int,
+        default=0,
+        help="Number of verified controller iter_XXXX/batch.npz files to retain after GPU train (default 0)",
+    )
 
 
 def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
@@ -3027,6 +3426,7 @@ def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
         dry_run=bool(getattr(args, "dry_run", False)),
         max_consecutive_rollbacks=int(args.max_consecutive_rollbacks),
         trainer_backend=str(args.trainer_backend),
+        keep_last_batches=max(0, int(getattr(args, "keep_last_batches", 0) or 0)),
     )
 
 
@@ -3051,6 +3451,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    apply_worker_oom_score_adj()
     ap = build_arg_parser()
     args = ap.parse_args(argv)
     cfg = _config_from_args(args)

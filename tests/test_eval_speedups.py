@@ -6,6 +6,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -1223,3 +1225,146 @@ def test_zero_torch_imports_for_fc_eval_and_fc_eval_fleet() -> None:
         timeout=30,
     )
     assert proc.returncode == 0, f"Zero-torch check failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+
+
+# ---------------------------------------------------------------------------
+# 7. P0 Slow-Creep Fix: Remote `/tmp/fc_fleet_<run_id>` Cleanup in `finally:`
+#    + `gcloud` Stop Concurrency Cap
+# ---------------------------------------------------------------------------
+def test_cleanup_remote_run_dir_guards_paths_and_runs_in_finally(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Direct helper tests: refuses unsafe paths and cleans valid `/tmp/fc_fleet_<run_id>`
+    ssh_cmds: List[Tuple[List[str], float]] = []
+
+    def fake_subproc(cmd: List[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        ssh_cmds.append((list(cmd), float(kwargs.get("timeout", 0.0))))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(fleet.subprocess, "run", fake_subproc)
+
+    for unsafe in ("/", "/tmp", "/tmp/rr", "/home/guido/civ5-work", "/tmp/fc_fleet_"):
+        assert fleet._cleanup_remote_run_dir({"name": "vm1", "ip": "10.0.0.1", "remote_root": unsafe}) is False
+    assert ssh_cmds == []
+
+    ok = fleet._cleanup_remote_run_dir(
+        {"name": "vm1", "ip": "10.0.0.1", "remote_root": "/tmp/fc_fleet_12345_99"},
+        timeout=12.0,
+    )
+    assert ok is True
+    assert len(ssh_cmds) == 1
+    assert ssh_cmds[0][0][0] == "ssh"
+    assert "rm -rf -- /tmp/fc_fleet_12345_99" in ssh_cmds[0][0][-1]
+    assert ssh_cmds[0][1] == pytest.approx(12.0)
+
+    # Non-fatal on SSH timeout
+    def raise_timeout(cmd: List[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=5.0)
+
+    monkeypatch.setattr(fleet.subprocess, "run", raise_timeout)
+    assert (
+        fleet._cleanup_remote_run_dir(
+            {"name": "vm1", "ip": "10.0.0.1", "remote_root": "/tmp/fc_fleet_timeout_test"},
+            timeout=5.0,
+        )
+        is False
+    )
+
+    # 2. End-to-end fleet.main cleans `/tmp/fc_fleet_<run_id>` in `finally:` BEFORE stopping VMs
+    #    (verified on BOTH clean completion AND shard failure!)
+    ckpt = tmp_path / "cand.cvfc"
+    ckpt.write_bytes(b"CVFC")
+
+    events: List[Tuple[str, str]] = []
+    seen_cleanup_cmds: List[str] = []
+
+    def fake_subproc_e2e(cmd: List[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "ssh" and "rm -rf -- /tmp/fc_fleet_" in cmd[-1]:
+            seen_cleanup_cmds.append(cmd[-1])
+            events.append(("cleanup", cmd[-1]))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    def fake_start(name: str, zone: str, *, run_id: str, **kwargs: Any) -> Dict[str, Any]:
+        return {
+            "name": name,
+            "zone": zone,
+            "ip": f"10.0.1.{1 if 'train' in name else 2}",
+            "remote_root": f"/tmp/fc_fleet_{run_id}",
+            "machine_type": "n2d-highcpu-128",
+            "usable": True,
+        }
+
+    def fake_shard_ok(vm: Dict[str, Any], *, shard_idx: int, seed_start: int, n_seeds: int, out_dir: Path, **kw: Any) -> Path:
+        rows = [_make_game_row(arm="challenger", difficulty="prince", seed=seed_start + i, official_win=True) for i in range(n_seeds)]
+        p = out_dir / f"shard_{shard_idx}_games.jsonl"
+        p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        return p
+
+    monkeypatch.setattr(fleet.subprocess, "run", fake_subproc_e2e)
+    monkeypatch.setattr(fleet, "_start_and_prepare_vm", fake_start)
+    monkeypatch.setattr(fleet, "_run_shard", fake_shard_ok)
+    monkeypatch.setattr(fleet, "_stop_vm", lambda n, z: (events.append(("stop", n)) or True))
+
+    rc = fleet.main(
+        [
+            "--mode", "sealed",
+            "--checkpoint", str(ckpt),
+            "--difficulties", "prince",
+            "--n-seeds", "6",
+            "--vms", "2",
+            "--no-claims",
+            "--out-dir", str(tmp_path / "out_cleanup_ok"),
+        ]
+    )
+    assert rc == 0
+    assert len(seen_cleanup_cmds) == 2
+    assert all("rm -rf -- /tmp/fc_fleet_" in c for c in seen_cleanup_cmds)
+    # Every remote cleanup ran BEFORE VM stop!
+    cleanup_indices = [i for i, (kind, _) in enumerate(events) if kind == "cleanup"]
+    stop_indices = [i for i, (kind, _) in enumerate(events) if kind == "stop"]
+    assert cleanup_indices and stop_indices
+    assert max(cleanup_indices) < min(stop_indices)
+
+    # Also cleans remote `/tmp/fc_fleet_<run_id>` in `finally:` when a shard raises an exception!
+    seen_cleanup_cmds.clear()
+    events.clear()
+    monkeypatch.setattr(
+        fleet,
+        "_run_shard",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom_shard")),
+    )
+    with pytest.raises(RuntimeError, match="boom_shard"):
+        fleet.main(
+            [
+                "--mode", "sealed",
+                "--checkpoint", str(ckpt),
+                "--difficulties", "prince",
+                "--n-seeds", "6",
+                "--vms", "2",
+                "--no-claims",
+                "--out-dir", str(tmp_path / "out_cleanup_err"),
+            ]
+        )
+    assert len(seen_cleanup_cmds) == 2
+
+
+def test_eval_fleet_gcloud_stop_concurrency_capped_at_2(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert fleet.GCLOUD_STOP_MAX_WORKERS == 2
+    lock = threading.Lock()
+    in_flight = {"cur": 0, "max": 0}
+
+    def slow_stop(name: str, zone: str) -> bool:
+        with lock:
+            in_flight["cur"] += 1
+            in_flight["max"] = max(in_flight["max"], in_flight["cur"])
+        time.sleep(0.03)
+        with lock:
+            in_flight["cur"] -= 1
+        return True
+
+    monkeypatch.setattr(fleet, "_stop_vm", slow_stop)
+    vms = [(f"vm-{i}", "us-central1-a") for i in range(6)]
+    stopped, failed = fleet._stop_vms_checked(vms)
+    assert len(stopped) == 6
+    assert failed == []
+    assert in_flight["max"] <= 2

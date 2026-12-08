@@ -565,14 +565,14 @@ def test_budget_floor_live_burn_and_blocks_revive_while_reaping_orphans(tmp_path
         budget_reserve_usd=20.0,
     )
     t0 = 1_765_000_000.0
-    # Start near floor ($225 live burn) with 10 CPU ($6.50/hr) + 1 GPU ($3.67/hr) = $10.17/hr
+    # Start near floor ($225 live burn) with 10 fallback CPU ($0.52/hr) + 1 fallback GPU ($0.85/hr) + $0.29/hr fixed = $6.34/hr
     cfg.state_path.write_text(
         json.dumps({"estimated_live_burn_usd": 225.0, "last_poll_ts": t0, "last_fired": {"COUNCIL_BACKSTOP": t0}}),
         encoding="utf-8",
     )
     injected = []
     reaped = []
-    # 1 hour later -> live burn becomes $235.17 -> remaining $14.83 <= $20 floor!
+    # 1 hour later -> live burn becomes $231.34 -> remaining $18.66 <= $20 floor!
     snap_over = _make_snap(
         now_ts=t0 + 3600.0,
         total_spend_usd=5.0,  # Ledger lags far behind live burn!
@@ -596,7 +596,7 @@ def test_budget_floor_live_burn_and_blocks_revive_while_reaping_orphans(tmp_path
     assert r_live["triggers"] == []  # Budget guard blocks PROMOTION_QUEUE_IDLE spend trigger!
     assert injected == []
     assert "civ5-rl-big-e0" in r_live["stopped_orphans"]  # Orphan cleanup STILL runs!
-    assert r_live["snapshot"]["estimated_live_burn_usd"] == pytest.approx(225.0 + 10 * 0.65 + 3.67, abs=1e-3)
+    assert r_live["snapshot"]["estimated_live_burn_usd"] == pytest.approx(225.0 + 10 * 0.52 + 0.85 + 0.29, abs=1e-3)
 
     # Dead session when budget remaining <= $20: orphan cleanup STILL runs, revive is BLOCKED!
     revive_calls = []
@@ -1098,14 +1098,14 @@ def test_hard_20_floor_force_stops_claimed_vms_writes_halt_lock_and_blocks_claim
     assert not cfg.budget_halt_lock_path.exists()
 
     # Additive unlogged burn pushes effective spend past $230 (remaining <= $20):
-    # ledger=225 + 10 CPU ($6.50) + 1 GPU ($3.67) over 1h = $235.17 -> remaining $14.83 <= $20!
+    # ledger=228.5 + 2 CPU ($1.04) + 1 GPU ($0.85) + fixed infra ($0.29) over 1h = $230.68 -> remaining $19.32 <= $20!
     cfg.state_path.write_text(
-        json.dumps({"last_poll_ts": t0, "last_ledger_spend_usd": 225.0, "unlogged_burn_since_ledger_update": 0.0}),
+        json.dumps({"last_poll_ts": t0, "last_ledger_spend_usd": 228.5, "unlogged_burn_since_ledger_update": 0.0}),
         encoding="utf-8",
     )
     snap_halt = _make_snap(
         now_ts=t0 + 3600.0,
-        total_spend_usd=225.0,
+        total_spend_usd=228.5,
         running_cpu_vms=["civ5-rl-big-e1", "civ5-rl-big-e2", "civ5-controller"],
         running_gpu_vms=["civ5-rl-learner"],
         active_claims={"civ5-rl-big-e1": {"owner": "track2"}, "civ5-rl-learner": {"owner": "track1"}},
@@ -1116,6 +1116,7 @@ def test_hard_20_floor_force_stops_claimed_vms_writes_halt_lock_and_blocks_claim
         cfg,
         snapshot_fn=lambda _: snap_halt,
         stop_vm_fn=lambda c, vm: (force_stopped.append(vm) or True),
+        peer_critique_fn=lambda s, tr, c: {},
     )
     assert r_halt["budget_blocked"] is True
     # ALL running civ5-rl-* VMs (INCLUDING claimed civ5-rl-big-e1 and civ5-rl-learner!) are force-stopped; controller untouched
@@ -1183,7 +1184,6 @@ def test_run_6h_self_profile_and_zero_torch_imports(tmp_path: Path):
 
 
 def test_prune_stale_online_rl_shards_preserves_checkpoints_and_fresh_shards(tmp_path: Path):
-    import os
     from fc_controller_harness import prune_stale_online_rl_shards
 
     runs_dir = tmp_path / "runs"
@@ -1194,23 +1194,276 @@ def test_prune_stale_online_rl_shards_preserves_checkpoints_and_fresh_shards(tmp
     fresh_npz = lin / "fresh.npz"
     ckpt = lin / "pi_1.cvfc"
     manifest = lin / "manifest.json"
-    for fp in (old_fct1, old_npz, fresh_npz, ckpt, manifest):
+
+    fdir = runs_dir / "fast_screens" / "fs01"
+    fdir.mkdir(parents=True)
+    fs_old_npz = fdir / "old_rollout.npz"
+    fs_recent_npz = fdir / "recent_rollout.npz"
+    fs_json = fdir / "summary.json"
+    fs_md = fdir / "notes.md"
+    fs_manifest = fdir / "manifest.json"
+    fs_ckpt = fdir / "best.cvfc"
+
+    for fp in (
+        old_fct1,
+        old_npz,
+        fresh_npz,
+        ckpt,
+        manifest,
+        fs_old_npz,
+        fs_recent_npz,
+        fs_json,
+        fs_md,
+        fs_manifest,
+        fs_ckpt,
+    ):
         fp.write_bytes(b"x" * 1024)
 
     now = 1_765_000_000.0
-    os.utime(old_fct1, (now - 10_000, now - 10_000))
-    os.utime(old_npz, (now - 10_000, now - 10_000))
-    os.utime(ckpt, (now - 10_000, now - 10_000))
-    os.utime(manifest, (now - 10_000, now - 10_000))
+    # 1000s > 900s (15 min default) for online_rl
+    os.utime(old_fct1, (now - 1000, now - 1000))
+    os.utime(old_npz, (now - 1000, now - 1000))
+    os.utime(ckpt, (now - 200_000, now - 200_000))
+    os.utime(manifest, (now - 200_000, now - 200_000))
     os.utime(fresh_npz, (now - 300, now - 300))
 
-    # Above threshold -> does nothing
-    r_ok = prune_stale_online_rl_shards(runs_dir, min_free_gb=25.0, now_ts=now, free_gb_override=50.0)
-    assert r_ok["pruned_files"] == 0
-    assert old_fct1.exists() and old_npz.exists()
+    # fast_screens: >48h (172800s) vs <48h
+    os.utime(fs_old_npz, (now - 180_000, now - 180_000))
+    os.utime(fs_recent_npz, (now - 3600, now - 3600))
+    os.utime(fs_json, (now - 200_000, now - 200_000))
+    os.utime(fs_md, (now - 200_000, now - 200_000))
+    os.utime(fs_manifest, (now - 200_000, now - 200_000))
+    os.utime(fs_ckpt, (now - 200_000, now - 200_000))
 
-    # Below threshold -> prunes only stale raw .fct1/.npz, keeps .cvfc, manifest.json, and fresh .npz
-    r_low = prune_stale_online_rl_shards(runs_dir, min_free_gb=25.0, now_ts=now, free_gb_override=12.0)
-    assert r_low["pruned_files"] == 2
-    assert not old_fct1.exists() and not old_npz.exists()
+    # Above default 60GB threshold -> does nothing
+    r_ok = prune_stale_online_rl_shards(runs_dir, now_ts=now, free_gb_override=65.0)
+    assert r_ok["pruned_files"] == 0
+    assert old_fct1.exists() and old_npz.exists() and fs_old_npz.exists()
+
+    # Below default 60GB threshold (e.g. 55GB) -> prunes online_rl >15m shards + fast_screens >48h .npz only!
+    r_low = prune_stale_online_rl_shards(runs_dir, now_ts=now, free_gb_override=55.0)
+    assert r_low["pruned_files"] == 3
+    assert not old_fct1.exists() and not old_npz.exists() and not fs_old_npz.exists()
     assert fresh_npz.exists() and ckpt.exists() and manifest.exists()
+    assert fs_recent_npz.exists() and fs_json.exists() and fs_md.exists() and fs_manifest.exists() and fs_ckpt.exists()
+
+
+def test_monotonic_sku_budget_tracking_and_dead_tmux_burn(tmp_path: Path, monkeypatch):
+    cfg = HarnessConfig(
+        repo_dir=tmp_path,
+        ledger_path=tmp_path / "l.jsonl",
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "candidates.jsonl",
+        state_path=tmp_path / "s.json",
+        decisions_path=tmp_path / "d.jsonl",
+    )
+
+    # 1. SKU hourly rate helper checks
+    assert harness.vm_hourly_rate_usd("civ5-rl-learner", "a2-highgpu-1g") == pytest.approx(1.10)
+    assert harness.vm_hourly_rate_usd("civ5-rl-a100-burst-1", "") == pytest.approx(1.10)
+    assert harness.vm_hourly_rate_usd("civ5-rl-gpu-v2", "g2-standard-16") == pytest.approx(0.45)
+    assert harness.vm_hourly_rate_usd("civ5-rl-l4-burst-1", "g2-standard-12") == pytest.approx(0.45)
+    assert harness.vm_hourly_rate_usd("civ5-rl-l4-burst-2", "g2-standard-8") == pytest.approx(0.45)
+    assert harness.vm_hourly_rate_usd("civ5-rl-l4-burst-3", "") == pytest.approx(0.45)
+    assert harness.vm_hourly_rate_usd("civ5-rl-train-1", "n2d-highcpu-128") == pytest.approx(0.58)
+    assert harness.vm_hourly_rate_usd("fc-rl-spot-e5b", "n2-highcpu-96") == pytest.approx(0.44)
+    assert harness.vm_hourly_rate_usd("civ5-rl-generic-cpu", "") == pytest.approx(0.52)
+    assert harness.vm_hourly_rate_usd("civ5-rl-generic-gpu", "") == pytest.approx(0.85)
+
+    # 2. L4 Spot ($0.45/hr) vs A100 Spot ($1.10/hr) + fixed infra ($0.29/hr)
+    t0 = 1_765_000_000.0
+    state = {"last_poll_ts": t0, "last_ledger_spend_usd": 50.0, "unlogged_burn_since_ledger_update": 0.0}
+
+    snap_l4 = _make_snap(
+        now_ts=t0 + 3600.0,
+        total_spend_usd=50.0,
+        running_cpu_vms=[],
+        running_gpu_vms=["civ5-rl-l4-burst-1"],
+        vm_machine_types={"civ5-rl-l4-burst-1": "g2-standard-16"},
+    )
+    harness.accumulate_live_burn(snap_l4, state, cfg)
+    state["last_poll_ts"] = snap_l4.now_ts
+    eff1 = harness.compute_effective_spend(snap_l4.total_spend_usd, state)
+    assert eff1 == pytest.approx(50.0 + 0.45 + 0.29, abs=1e-5)
+
+    snap_a100 = _make_snap(
+        now_ts=t0 + 7200.0,
+        total_spend_usd=50.0,
+        running_cpu_vms=[],
+        running_gpu_vms=["civ5-rl-learner"],
+        vm_machine_types={"civ5-rl-learner": "a2-highgpu-1g"},
+    )
+    harness.accumulate_live_burn(snap_a100, state, cfg)
+    state["last_poll_ts"] = snap_a100.now_ts
+    eff2 = harness.compute_effective_spend(snap_a100.total_spend_usd, state)
+    assert eff2 == pytest.approx(eff1 + 1.10 + 0.29, abs=1e-5)  # 52.13
+
+    # 3. Adding a tiny $0.10 ledger row MUST NEVER drop effective_spend_usd backwards!
+    snap_tiny_ledger = _make_snap(
+        now_ts=t0 + 7200.0,
+        total_spend_usd=50.10,
+        running_cpu_vms=[],
+        running_gpu_vms=[],
+    )
+    harness.accumulate_live_burn(snap_tiny_ledger, state, cfg)
+    eff3 = harness.compute_effective_spend(snap_tiny_ledger.total_spend_usd, state)
+    assert eff3 >= eff2
+    assert eff3 == pytest.approx(eff2, abs=1e-5)
+    assert state["unlogged_burn_since_ledger_update"] == pytest.approx(2.13 - 0.10, abs=1e-5)
+
+    # Another $0.10 ledger row + 1h of fixed infra ($0.29/hr) strictly advances effective spend by $0.29
+    snap_fixed_plus_ledger = _make_snap(
+        now_ts=t0 + 10_800.0,
+        total_spend_usd=50.20,
+        running_cpu_vms=[],
+        running_gpu_vms=[],
+    )
+    harness.accumulate_live_burn(snap_fixed_plus_ledger, state, cfg)
+    eff4 = harness.compute_effective_spend(snap_fixed_plus_ledger.total_spend_usd, state)
+    assert eff4 == pytest.approx(eff3 + 0.29, abs=1e-5)
+
+    # 4. Dead-tmux path accrues live/fixed burn before early return
+    cfg.ledger_path.write_text(
+        json.dumps({"wave_id": "virgin_gate_w1", "record_type": "virgin_gate", "compute_usd": 10.0, "timestamp_unix": t0}) + "\n",
+        encoding="utf-8",
+    )
+    cfg.state_path.write_text(
+        json.dumps({
+            "last_poll_ts": t0,
+            "last_ledger_spend_usd": 10.0,
+            "unlogged_burn_since_ledger_update": 0.0,
+            "estimated_live_burn_usd": 0.0,
+            "last_fired": {"AUTO_REVIVE": t0 + 3500.0},
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(harness.time, "time", lambda: t0 + 3600.0)
+    r_dead = run_once(
+        cfg,
+        session_alive_fn=lambda _: False,
+        cleanup_orphans_fn=lambda _: ["civ5-rl-l4-burst-1"],
+        revive_fn=lambda _: False,
+    )
+    assert r_dead["session_missing"] is True
+    assert r_dead["snapshot"]["effective_spend_usd"] == pytest.approx(10.0 + 0.45 + 0.29, abs=1e-4)
+    saved_st = json.loads(cfg.state_path.read_text(encoding="utf-8"))
+    assert saved_st["last_poll_ts"] == pytest.approx(t0 + 3600.0)
+    saved_budget = json.loads(cfg.budget_state_path.read_text(encoding="utf-8"))
+    assert saved_budget["effective_spend_usd"] == pytest.approx(10.0 + 0.45 + 0.29, abs=1e-4)
+
+
+def test_disposable_burst_vm_auto_delete_and_fc_rl_spot_coverage(tmp_path: Path, monkeypatch):
+    cfg = HarnessConfig(
+        repo_dir=tmp_path,
+        ledger_path=tmp_path / "l.jsonl",
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "candidates.jsonl",
+        state_path=tmp_path / "s.json",
+        decisions_path=tmp_path / "d.jsonl",
+    )
+
+    # Prefix & disposable classification checks
+    assert harness._is_managed_worker_vm("civ5-rl-exp2") is True
+    assert harness._is_managed_worker_vm("civ5-rl-l4-burst-1") is True
+    assert harness._is_managed_worker_vm("fc-rl-spot-e5a") is True
+    assert harness._is_managed_worker_vm("civ5-controller") is False
+    assert harness._is_managed_worker_vm("prod-web-1") is False
+
+    assert harness._is_disposable_burst_vm("civ5-rl-l4-burst-1") is True
+    assert harness._is_disposable_burst_vm("civ5-rl-a100-burst-2") is True
+    assert harness._is_disposable_burst_vm("fc-rl-spot-e5a") is True
+    assert harness._is_disposable_burst_vm("civ5-rl-exp2") is False
+    assert harness._is_disposable_burst_vm("civ5-rl-big-c1") is False
+    assert harness._is_disposable_burst_vm("civ5-controller") is False
+    assert harness._is_disposable_burst_vm("prod-burst-db") is False
+
+    # Verify gcloud commands issued by reap_live_orphan_vms (delete for burst + terminated burst sweep; stop for persistent)
+    gcloud_calls = []
+
+    def fake_subproc_run(cmd, **kw):
+        gcloud_calls.append(list(cmd))
+        if cmd[:4] == ["gcloud", "compute", "instances", "describe"]:
+            return SimpleNamespace(returncode=0, stdout="TERMINATED\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(harness.subprocess, "run", fake_subproc_run)
+    monkeypatch.setattr(harness, "_lookup_vm_zone", lambda c, n: "us-central1-a")
+
+    t0 = 1_765_000_000.0
+    state = {
+        "unclaimed_running_since": {
+            "civ5-rl-exp2": t0,
+            "civ5-rl-l4-burst-1": t0,
+            "fc-rl-spot-e5a": t0,
+        },
+        "unclaimed_running_polls": {
+            "civ5-rl-exp2": 1,
+            "civ5-rl-l4-burst-1": 1,
+            "fc-rl-spot-e5a": 1,
+        },
+    }
+    snap = _make_snap(
+        now_ts=t0 + 600.0,
+        running_cpu_vms=["civ5-rl-exp2", "fc-rl-spot-e5a"],
+        running_gpu_vms=["civ5-rl-l4-burst-1"],
+        terminated_cpu_vms=["civ5-rl-big-c1", "fc-rl-spot-w2a"],
+        terminated_gpu_vms=["civ5-rl-a100-burst-2", "civ5-rl-l4-burst-claimed"],
+        active_claims={"civ5-rl-l4-burst-claimed": {"owner": "track1"}},
+    )
+    reaped = harness.reap_live_orphan_vms(snap, state, cfg)
+    assert sorted(reaped) == [
+        "civ5-rl-a100-burst-2",
+        "civ5-rl-exp2",
+        "civ5-rl-l4-burst-1",
+        "fc-rl-spot-e5a",
+        "fc-rl-spot-w2a",
+    ]
+
+    deleted_vms = [cmd[4] for cmd in gcloud_calls if cmd[:4] == ["gcloud", "compute", "instances", "delete"]]
+    stopped_vms = [cmd[4] for cmd in gcloud_calls if cmd[:4] == ["gcloud", "compute", "instances", "stop"]]
+    assert sorted(deleted_vms) == [
+        "civ5-rl-a100-burst-2",
+        "civ5-rl-l4-burst-1",
+        "fc-rl-spot-e5a",
+        "fc-rl-spot-w2a",
+    ]
+    assert stopped_vms == ["civ5-rl-exp2"]
+    assert "civ5-rl-big-c1" not in deleted_vms and "civ5-rl-big-c1" not in stopped_vms
+    assert "civ5-rl-l4-burst-claimed" not in deleted_vms
+
+    # Verify stop_unclaimed_running_workers deletes RUNNING + TERMINATED burst/fc-rl-spot VMs and stops RUNNING persistent VMs
+    gcloud_calls.clear()
+    list_payload = json.dumps([
+        {"name": "civ5-controller", "zone": "projects/p/zones/us-central1-a", "status": "RUNNING"},
+        {"name": "civ5-rl-exp2", "zone": "projects/p/zones/us-east1-b", "status": "RUNNING"},
+        {"name": "civ5-rl-big-c1", "zone": "projects/p/zones/us-central1-c", "status": "TERMINATED"},
+        {"name": "civ5-rl-l4-burst-9", "zone": "projects/p/zones/us-central1-a", "status": "RUNNING"},
+        {"name": "civ5-rl-a100-burst-9", "zone": "projects/p/zones/us-central1-a", "status": "TERMINATED"},
+        {"name": "fc-rl-spot-e5a", "zone": "projects/p/zones/us-east5-a", "status": "TERMINATED"},
+    ])
+    monkeypatch.setattr(harness, "_run_cmd", lambda cmd, timeout=25: (
+        "TERMINATED\n" if cmd[:4] == ["gcloud", "compute", "instances", "describe"] else list_payload
+    ))
+    cleaned = stop_unclaimed_running_workers(cfg)
+    assert sorted(cleaned) == ["civ5-rl-a100-burst-9", "civ5-rl-exp2", "civ5-rl-l4-burst-9", "fc-rl-spot-e5a"]
+    del2 = [cmd[4] for cmd in gcloud_calls if cmd[:4] == ["gcloud", "compute", "instances", "delete"]]
+    stop2 = [cmd[4] for cmd in gcloud_calls if cmd[:4] == ["gcloud", "compute", "instances", "stop"]]
+    assert sorted(del2) == ["civ5-rl-a100-burst-9", "civ5-rl-l4-burst-9", "fc-rl-spot-e5a"]
+    assert stop2 == ["civ5-rl-exp2"]
+
+    # Verify force_stop_all_running_workers also deletes burst VMs (running or unclaimed TERMINATED) and stops persistent VMs
+    gcloud_calls.clear()
+    force_snap = _make_snap(
+        now_ts=t0 + 900.0,
+        running_cpu_vms=["civ5-rl-exp2"],
+        running_gpu_vms=["civ5-rl-l4-burst-3"],
+        terminated_cpu_vms=["fc-rl-spot-w2b", "civ5-rl-big-c1"],
+        terminated_gpu_vms=["civ5-rl-a100-burst-3"],
+        active_claims={"civ5-rl-l4-burst-3": {"owner": "track1"}},
+    )
+    forced = harness.force_stop_all_running_workers(force_snap, cfg)
+    assert sorted(forced) == ["civ5-rl-a100-burst-3", "civ5-rl-exp2", "civ5-rl-l4-burst-3", "fc-rl-spot-w2b"]
+    del3 = [cmd[4] for cmd in gcloud_calls if cmd[:4] == ["gcloud", "compute", "instances", "delete"]]
+    stop3 = [cmd[4] for cmd in gcloud_calls if cmd[:4] == ["gcloud", "compute", "instances", "stop"]]
+    assert sorted(del3) == ["civ5-rl-a100-burst-3", "civ5-rl-l4-burst-3", "fc-rl-spot-w2b"]
+    assert stop3 == ["civ5-rl-exp2"]
