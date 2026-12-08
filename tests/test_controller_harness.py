@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -13,21 +14,34 @@ from fc_controller_harness import (
     parse_tmux_status,
     run_once,
 )
+from fc_lab_coord import (
+    claim_resource,
+    enqueue_candidate,
+    list_active_claims,
+    release_claim,
+    summarize_candidate_queue,
+    transition_candidate,
+)
 
 
 def _make_snap(**overrides) -> LabSnapshot:
     base = dict(
         now_ts=1_765_000_000.0,
-        total_waves=4,
+        total_virgin_gates=4,
+        failed_virgin_gates=2,
         recent_zero_promo_streak=0,
         minutes_since_last_promotion=15.0,
-        screens_per_hr=8.0,
-        virgin_evals_per_hr=1.5,
+        screens_per_hr=8.5,
+        virgin_evals_per_hr=3.0,
         total_spend_usd=10.0,
         running_cpu_vms=["v1", "v2", "v3", "v4", "v5", "v6"],
         terminated_cpu_vms=["v7", "v8"],
+        unclaimed_idle_vms=["v7", "v8"],
+        active_claims={},
         running_gpu_vms=["civ5-rl-learner"],
-        active_subagents=3,
+        queued_candidates=[],
+        running_gates=[],
+        active_subagents=5,
         active_tasks=2,
         controller_idle_at_prompt=False,
         has_queued_messages=False,
@@ -36,99 +50,154 @@ def _make_snap(**overrides) -> LabSnapshot:
     return LabSnapshot(**base)
 
 
-def test_parse_ledger_tracks_screens_per_hr_and_zero_promo_streak(tmp_path: Path):
+def test_atomic_claims_contention_expiry_and_release(tmp_path: Path):
+    claims = tmp_path / "claims"
+    now = 1_765_000_000.0
+    assert claim_resource(claims, "civ5-rl-big-e5", "trackB", ttl_sec=600, now_ts=now) is True
+    # Second owner blocked while live
+    assert claim_resource(claims, "civ5-rl-big-e5", "trackC", ttl_sec=600, now_ts=now + 10) is False
+    assert "civ5-rl-big-e5" in list_active_claims(claims, now_ts=now + 10)
+    # Wrong owner cannot release
+    assert release_claim(claims, "civ5-rl-big-e5", owner="trackC") is False
+    # Expired lease automatically reclaimed
+    assert claim_resource(claims, "civ5-rl-big-e5", "trackC", ttl_sec=600, now_ts=now + 700) is True
+    assert list_active_claims(claims, now_ts=now + 710)["civ5-rl-big-e5"]["owner"] == "trackC"
+    # Dead PID lease automatically reclaimed even before TTL
+    assert claim_resource(claims, "civ5-rl-exp2", "dead_track", ttl_sec=3600, pid=999_999, now_ts=now) is True
+    assert claim_resource(claims, "civ5-rl-exp2", "live_track", ttl_sec=600, pid=os.getpid(), now_ts=now + 5) is True
+    assert release_claim(claims, "civ5-rl-exp2", owner="live_track") is True
+
+
+def test_candidate_promotion_queue_handoff_preserves_hashes(tmp_path: Path):
+    q = tmp_path / "candidates.jsonl"
+    ckpt = tmp_path / "soup6.cvfc"
+    ckpt.write_bytes(b"cvfc_v1_payload_bytes")
+    rec = enqueue_candidate(
+        q,
+        candidate_id="soup6_conservative_all5",
+        checkpoint_path=str(ckpt),
+        engine_sha256="610ea0d8fdfc",
+        baseline_id="cf_trade_plus_sci_safe_c6",
+        seed_panel="899501..899518",
+        screen_metrics={"peace_dBkr": -7.3, "caps": "+4/-1", "wins": "+3/-0"},
+    )
+    assert len(rec["checkpoint_sha256"]) == 16
+    s1 = summarize_candidate_queue(q)
+    assert len(s1["queued"]) == 1 and len(s1["running"]) == 0
+
+    t1 = transition_candidate(q, "soup6_conservative_all5", "running_virgin", owner="track6")
+    assert t1["checkpoint_sha256"] == rec["checkpoint_sha256"]
+    assert t1["engine_sha256"] == "610ea0d8fdfc"
+    s2 = summarize_candidate_queue(q)
+    assert len(s2["queued"]) == 0 and len(s2["running"]) == 1
+
+    transition_candidate(q, "soup6_conservative_all5", "promoted", owner="track6")
+    s3 = summarize_candidate_queue(q)
+    assert s3["promoted"] == ["soup6_conservative_all5"]
+
+
+def test_parse_ledger_strict_gate_typing_and_deduplication(tmp_path: Path):
     now = 1_765_000_000.0
     ledger = tmp_path / "ledger.jsonl"
     rows = [
-        {"wave_id": "w1", "timestamp_unix": now - 7000, "compute_usd": 1.0, "confirmed_improvement": True},
-        {"wave_id": "w2", "timestamp_unix": now - 5400, "compute_usd": 1.5, "confirmed_improvement": False},
-        {"wave_id": "w3", "timestamp_unix": now - 1800, "compute_usd": 2.0, "confirmed_improvement": False},
-        {"wave_id": "s01_a", "record_type": "fast_screen", "timestamp_unix": now - 1200, "compute_usd": 0.1},
-        {"wave_id": "s01_b", "record_type": "fast_screen", "timestamp_unix": now - 600, "compute_usd": 0.1},
+        {"wave_id": "virgin_gate_w1", "record_type": "virgin_gate", "candidate": "c1", "timestamp_unix": now - 7000, "compute_usd": 1.0, "confirmed_improvement": True},
+        {"wave_id": "virgin_gate_w2", "record_type": "virgin_gate", "candidate": "c2", "timestamp_unix": now - 5400, "compute_usd": 1.5, "confirmed_improvement": False},
+        # Duplicate row for same (candidate, wave_id) must NOT double-count!
+        {"wave_id": "virgin_gate_w2", "record_type": "virgin_gate", "candidate": "c2", "timestamp_unix": now - 5390, "compute_usd": 0.0, "confirmed_improvement": False},
+        # Diagnostics, GPU triage, and fast screens must NOT inflate virgin gate count or streak!
+        {"wave_id": "gate0_v21_vs_v22_engine", "candidate": "v22_armD", "timestamp_unix": now - 4000, "compute_usd": 0.28, "confirmed_improvement": False},
+        {"wave_id": "s03_gpu_triage12", "record_type": "gpu_triage", "candidate": "sweep", "timestamp_unix": now - 3000, "compute_usd": 0.14},
+        {"wave_id": "fs05_soup6", "record_type": "fast_screen", "candidate": "soup6", "timestamp_unix": now - 600, "compute_usd": 0.07},
     ]
     ledger.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
     out = parse_ledger(ledger, now_ts=now)
-    assert out["total_waves"] == 3
-    assert out["recent_zero_promo_streak"] == 2
-    assert out["minutes_since_last_promotion"] > 110.0
-    assert out["screens_per_hr"] >= 1.0
-    assert abs(out["total_spend_usd"] - 4.7) < 1e-6
+    assert out["total_virgin_gates"] == 2
+    assert out["failed_virgin_gates"] == 1
+    assert out["recent_zero_promo_streak"] == 1
+    assert out["screens_per_hr"] >= 0.5
 
 
-def test_plateau_breaker_triggers_council_and_respects_budget_floor():
-    cfg = HarnessConfig()
-    snap = _make_snap(recent_zero_promo_streak=3, minutes_since_last_promotion=120.0)
-    trigs = evaluate_triggers(snap, {"last_fired": {}}, cfg)
-    kinds = [t["kind"] for t in trigs]
-    assert "PLATEAU_BREAKER" in kinds
-    assert "COUNCIL_CHECKPOINT" not in kinds  # Plateau breaker subsumes scheduled council
-    msg = format_intervention_message(trigs, snap, cfg)
-    assert "4 READ-ONLY ADVERSARIAL & SCOUT SUBAGENTS" in msg
-
-    # Hard budget reserve floor ($20 remaining) disables all spend triggers
-    broke_snap = _make_snap(recent_zero_promo_streak=4, minutes_since_last_promotion=200.0, total_spend_usd=131.0)
-    assert evaluate_triggers(broke_snap, {"last_fired": {}}, cfg) == []
-
-
-def test_underutilization_velocity_and_idle_nudge_with_cooldown(tmp_path: Path):
+def test_promotion_queue_priority_and_mid_gate_interrupt_suppression(tmp_path: Path):
     cfg = HarnessConfig(
         ledger_path=tmp_path / "l.jsonl",
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "candidates.jsonl",
         state_path=tmp_path / "s.json",
         decisions_path=tmp_path / "d.jsonl",
     )
     now = 1_765_000_000.0
-    injected_msgs = []
 
-    snap_idle = _make_snap(
+    # 1. Queued winner + 0 running gates -> fires PROMOTION_QUEUE_IDLE
+    snap_q = _make_snap(
         now_ts=now,
-        screens_per_hr=1.0,
-        active_subagents=0,
-        active_tasks=0,
-        controller_idle_at_prompt=True,
-        running_cpu_vms=[],
-        terminated_cpu_vms=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8"],
+        queued_candidates=[{"candidate_id": "soup6", "state": "queued_virgin"}],
+        running_gates=[],
     )
-    # First poll records idle_since_ts and fires council + underutilization + velocity
-    r1 = run_once(
+    trigs_q = evaluate_triggers(snap_q, {"last_fired": {"COUNCIL_BACKSTOP": now}, "last_audited_failed_gates": 2}, cfg)
+    assert [t["kind"] for t in trigs_q] == ["PROMOTION_QUEUE_IDLE"]
+
+    # 2. Virgin gate actively running -> SUPPRESSES PLATEAU_BREAKER and COUNCIL interrupts!
+    snap_running = _make_snap(
+        now_ts=now,
+        failed_virgin_gates=5,
+        recent_zero_promo_streak=5,
+        minutes_since_last_promotion=200.0,
+        queued_candidates=[{"candidate_id": "s06", "state": "queued_virgin"}],
+        running_gates=[{"candidate_id": "soup6", "state": "running_virgin"}],
+    )
+    trigs_suppressed = evaluate_triggers(snap_running, {"last_fired": {}, "last_audited_failed_gates": 2}, cfg)
+    assert trigs_suppressed == []
+
+    # 3. Once gate finishes and fails (failed_virgin_gates incremented) -> event-driven PLATEAU_BREAKER + codex!
+    snap_failed = _make_snap(
+        now_ts=now + 600.0,
+        failed_virgin_gates=3,
+        recent_zero_promo_streak=3,
+        minutes_since_last_promotion=120.0,
+        running_gates=[],
+    )
+    injected = []
+    res = run_once(
         cfg,
-        snapshot_fn=lambda _: snap_idle,
-        inject_fn=lambda s, m: injected_msgs.append((s, m)),
-        peer_critique_fn=lambda snap, trigs, c: {"codex": "/tmp/mock_codex.md"},
+        snapshot_fn=lambda _: snap_failed,
+        inject_fn=lambda s, m: injected.append((s, m)),
+        peer_critique_fn=lambda s, tr, c: {"codex": "/tmp/mock_codex.md"},
     )
-    assert r1["injected"] is True
-    assert any(t["kind"] == "UNDERUTILIZATION" for t in r1["triggers"])
-    assert any(t["kind"] == "VELOCITY_ALARM" for t in r1["triggers"])
-    assert "codex=/tmp/mock_codex.md" in r1["message"]
+    assert res["injected"] is True
+    assert [t["kind"] for t in res["triggers"]] == ["PLATEAU_BREAKER"]
+    assert "codex=/tmp/mock_codex.md" in res["message"]
 
-    # 6 minutes later, still idle -> IDLE_NUDGE fires while underutilization/velocity stay on cooldown
-    snap_idle2 = _make_snap(
-        now_ts=now + 360.0,
-        screens_per_hr=1.0,
-        active_subagents=0,
-        active_tasks=0,
-        controller_idle_at_prompt=True,
-        running_cpu_vms=[],
-        terminated_cpu_vms=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8"],
-    )
-    r2 = run_once(cfg, snapshot_fn=lambda _: snap_idle2, inject_fn=lambda s, m: injected_msgs.append((s, m)))
-    assert [t["kind"] for t in r2["triggers"]] == ["IDLE_NUDGE"]
-    assert len(injected_msgs) == 2
+    # Hard budget floor ($20 remaining) disables all triggers
+    broke_snap = _make_snap(total_spend_usd=131.0, queued_candidates=[{"candidate_id": "x"}])
+    assert evaluate_triggers(broke_snap, {"last_fired": {}}, cfg) == []
 
-    # Queued message suppresses injection (never double-queues)
-    snap_queued = _make_snap(now_ts=now + 6000.0, has_queued_messages=True, screens_per_hr=0.5)
-    r3 = run_once(cfg, snapshot_fn=lambda _: snap_queued, inject_fn=lambda s, m: injected_msgs.append((s, m)))
-    assert r3["injected"] is False
-    assert r3["skipped_queued"] is True
 
-    # Background shell tasks must NOT mask low active_subagents while Spot VMs sit idle
-    snap_masked = _make_snap(
-        now_ts=now + 4000.0,
+def test_claim_aware_underutilization_and_shell_task_masking():
+    cfg = HarnessConfig()
+    now = 1_765_000_000.0
+    state = {"last_fired": {"COUNCIL_BACKSTOP": now}, "last_audited_failed_gates": 2}
+
+    # 7 terminated VMs, but 5 are claimed -> only 2 unclaimed -> NO false alarm!
+    snap_claimed = _make_snap(
+        now_ts=now,
         active_subagents=2,
         active_tasks=4,
         terminated_cpu_vms=["v1", "v2", "v3", "v4", "v5", "v6", "v7"],
+        unclaimed_idle_vms=["v6", "v7"],
+        active_claims={f"v{i}": {"owner": "trackB"} for i in range(1, 6)},
     )
-    trigs_masked = evaluate_triggers(snap_masked, {"last_fired": {"COUNCIL_CHECKPOINT": now + 3900.0}}, cfg)
-    assert any(t["kind"] == "UNDERUTILIZATION" for t in trigs_masked)
+    assert evaluate_triggers(snap_claimed, state, cfg) == []
+
+    # 7 UNCLAIMED idle VMs + only 2 subagents (even with 4 shell tasks) -> FIRES UNDERUTILIZATION!
+    snap_unclaimed = _make_snap(
+        now_ts=now,
+        active_subagents=2,
+        active_tasks=4,
+        terminated_cpu_vms=["v1", "v2", "v3", "v4", "v5", "v6", "v7"],
+        unclaimed_idle_vms=["v1", "v2", "v3", "v4", "v5", "v6", "v7"],
+    )
+    trigs = evaluate_triggers(snap_unclaimed, state, cfg)
+    assert [t["kind"] for t in trigs] == ["UNDERUTILIZATION"]
 
 
 def test_parse_tmux_status():

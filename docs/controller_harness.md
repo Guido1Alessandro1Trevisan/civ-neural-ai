@@ -47,11 +47,21 @@
 
 ---
 
-## 3. Built-In Cross-Model Adversarial Council (Every 60 Minutes, Enforced by `fc_controller_harness.py`)
+## 3. Code-Enforced Coordination & Event-Driven Cross-Model Council (`fc_lab_coord.py` + `fc_controller_harness.py`)
 
-To replace manual external second opinions, `scripts/fc_controller_harness.py` runs continuously in `tmux` session `harness-watchdog` on `civ5-controller` (polling every 5 minutes) and automatically triggers a **60-minute Cross-Model Adversarial Council** (or immediately on `PLATEAU_BREAKER` after 60 min / 2 zero-promotion waves):
-- Automatically runs **`codex exec --sandbox read-only`** (and **`claude -p`** once installed/authenticated) against live metrics and saves critiques to `runs/council_critiques/`.
-- Forces `civ5-controller` to spawn the **4 read-only Adversarial & Scout subagents** and log `ACCEPT` or `FALSIFIED(measured)` for every challenge in `runs/harness_decisions.jsonl` — never dismissing a challenge with prose.
+Three structural primitives enforce clean multi-agent coordination without chat theater (all verified in `tests/test_controller_harness.py`):
+
+1. **Atomic VM/GPU Lease Files (`runs/claims/<vm>.json` via `scripts/fc_lab_coord.py claim|release|list`):**
+   - Created with atomic `O_CREAT | O_EXCL`, carrying `owner`, `pid`, and `expires_ts`.
+   - `fc_controller_harness.py` auto-purges expired or dead-PID claims and counts **only unclaimed `TERMINATED` VMs** as idle (`UNDERUTILIZATION` requires `active_subagents < 4` AND `unclaimed_idle_vms >= 6`).
+2. **Durable Candidate Promotion Queue (`runs/candidates.jsonl` via `scripts/fc_lab_coord.py enqueue|transition|queue`):**
+   - Every fast-screen winner writes a compaction-proof handoff (`candidate_id`, `checkpoint_path`, `checkpoint_sha256`, pinned `engine_sha256`, `baseline_id`, `seed_panel`, `state`: `queued_virgin → running_virgin → queued_rep2 → running_rep2 → promoted | rejected`).
+   - Track 6 owns Virgin Gates & 2nd-seed replications and has **first claim on freed VMs** (`PROMOTION_QUEUE_IDLE` alarm fires if winners are queued with `0` running gates).
+   - Both sides of every comparison MUST pin the exact same `engine_sha256` (`v22` or `v23`).
+3. **Strict Gate Accounting & Event-Driven Cross-Model Council (No Mid-Gate Interrupts):**
+   - Ledger rows MUST set explicit `record_type` (`virgin_gate`, `replication_gate`, `fast_screen`, `gpu_triage`, `diagnostic`); `parse_ledger` deduplicates by `(candidate, wave_id)` so diagnostics/screens never inflate `zero_promo_streak`.
+   - **Never interrupts in-flight virgin gates:** `PLATEAU_BREAKER` and council checks are suppressed while `running_gates > 0`.
+   - **Event-driven trigger:** When a virgin gate finishes without promotion, the watchdog immediately runs **`codex exec --sandbox read-only`** (and **`claude -p`** when installed) + spawns 2 lean read-only subagents (Bug/Forensics + SOTA/Velocity), backed by a **90-minute backstop** if no gate finishes. Log `ACCEPT` or `FALSIFIED(measured)` in `runs/harness_decisions.jsonl`.
 
 ---
 

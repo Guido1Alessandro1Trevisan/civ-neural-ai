@@ -1,27 +1,18 @@
 #!/usr/bin/env python3
 """Code-enforced Self-Driving Breakthrough Harness Watchdog for civ5-controller.
 
-Built from a full audit of all 715+ owner steering prompts across Dec 3-8, 2026:
-instead of relying on prose instructions that fade after context compaction,
-this lightweight stdlib watchdog continuously monitors real lab telemetry
-(`runs/lab_velocity_ledger.jsonl`, active tmux pane, running GCP VMs, budget)
-and mechanically triggers structured interventions when the lab drifts into
-slow single-track tuning, idleness, or an unbroken Elo plateau.
-
-Enforced triggers (rate-limited, never spams active input):
-  1. IDLE_NUDGE           — Controller sits idle at `>` prompt for >= idle_min.
-  2. UNDERUTILIZATION     — Active tracks < 3 while >= 6 Spot VMs sit idle.
-  3. VELOCITY_ALARM       — Completed fast screens/hr < target_screens_per_hr.
-  4. PLATEAU_BREAKER      — 0 confirmed promotions across >= 2 virgin waves
-                            OR >= 90 min since last promotion (forces structural
-                            Slot 2 pivot instead of narrow weight tweaks).
-  5. COUNCIL_CHECKPOINT   — Every 90 min (or on PLATEAU_BREAKER), dispatches a
-                            3-agent Adversarial Council:
-                              (1) Red-Team Skeptic & Forecast Killer
-                              (2) Bug, Signal & Blind-Spot Hunter
-                              (3) SOTA Online Research & 10x Speedup Scout
-  6. WAIT_WINDOW_WORK     — Active VMs are busy but controller has been waiting
-                            passively >= 12 min with no bug/research/triage job.
+Integrates the 3 unanimous Claude + Codex multi-agent coordination upgrades:
+  1. Atomic VM/GPU leases (`runs/claims/<vm>.json` via `fc_lab_coord.py`) —
+     purges expired/dead-PID leases and counts ONLY truly unclaimed VMs as idle.
+  2. Durable Candidate Promotion Queue (`runs/candidates.jsonl`) — compaction-
+     proof handoff (`queued_virgin -> running_virgin -> queued_rep2 -> promoted`)
+     with `PROMOTION_QUEUE_IDLE` priority dispatch and interrupt suppression
+     while any virgin/replication gate is actively running.
+  3. Strict Gate Accounting & Event-Driven Cross-Model Council — requires
+     explicit gate types (`virgin_gate`/`replication_gate`) deduplicated by
+     `(candidate, wave_id)`, triggers Codex (+ Claude if installed) + Forensics
+     immediately when a virgin gate fails (with a 90-min backstop), and never
+     lets shell tasks or uncategorized rows trigger false alarms.
 """
 
 from __future__ import annotations
@@ -29,20 +20,27 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
-import os
 import re
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fc_lab_coord import list_active_claims, summarize_candidate_queue
+
+EXPLICIT_GATE_TYPES = {"virgin_gate", "replication_gate"}
+NON_GATE_TYPES = {"fast_screen", "screen", "gpu_triage", "diagnostic", "harvest", "ablation"}
 
 
 @dataclasses.dataclass
 class HarnessConfig:
     repo_dir: Path = Path("/home/guido/civ")
     ledger_path: Path = Path("/home/guido/civ/runs/lab_velocity_ledger.jsonl")
+    claims_dir: Path = Path("/home/guido/civ/runs/claims")
+    queue_path: Path = Path("/home/guido/civ/runs/candidates.jsonl")
     state_path: Path = Path("/home/guido/civ/runs/harness_watchdog_state.json")
     decisions_path: Path = Path("/home/guido/civ/runs/harness_decisions.jsonl")
     tmux_session: str = "civ"
@@ -50,12 +48,11 @@ class HarnessConfig:
     gcp_project: str = "reinforcenow"
     poll_interval_sec: int = 300  # 5 min heartbeat
     idle_nudge_min: float = 5.0
-    plateau_min: float = 45.0
+    plateau_min: float = 60.0
     plateau_zero_promo_waves: int = 2
-    council_interval_min: float = 45.0
-    target_screens_per_hr: float = 6.0
+    council_backstop_min: float = 90.0
     min_active_subagents: int = 4
-    min_idle_vms_for_alarm: int = 6
+    min_unclaimed_idle_vms: int = 6
     alarm_cooldown_min: float = 25.0
     budget_reserve_usd: float = 20.0
     total_budget_usd: float = 150.0
@@ -64,7 +61,8 @@ class HarnessConfig:
 @dataclasses.dataclass
 class LabSnapshot:
     now_ts: float
-    total_waves: int
+    total_virgin_gates: int
+    failed_virgin_gates: int
     recent_zero_promo_streak: int
     minutes_since_last_promotion: Optional[float]
     screens_per_hr: float
@@ -72,7 +70,11 @@ class LabSnapshot:
     total_spend_usd: float
     running_cpu_vms: List[str]
     terminated_cpu_vms: List[str]
+    unclaimed_idle_vms: List[str]
+    active_claims: Dict[str, Dict[str, Any]]
     running_gpu_vms: List[str]
+    queued_candidates: List[Dict[str, Any]]
+    running_gates: List[Dict[str, Any]]
     active_subagents: int
     active_tasks: int
     controller_idle_at_prompt: bool
@@ -80,12 +82,32 @@ class LabSnapshot:
     pane_tail: str = ""
 
 
+def _classify_ledger_row(rec: Dict[str, Any]) -> str:
+    """Strictly classify ledger rows so diagnostics/triage never inflate virgin gate streaks."""
+    kind = str(rec.get("record_type", rec.get("kind", ""))).strip().lower()
+    if kind in EXPLICIT_GATE_TYPES:
+        return kind
+    if kind in NON_GATE_TYPES:
+        return kind
+    wid = str(rec.get("wave_id", "")).strip().lower()
+    panel = str(rec.get("panel_id", "")).strip().lower()
+    if bool(rec.get("is_fast_screen")) or wid.startswith(("fs", "s0", "fast_", "screen_")):
+        return "fast_screen"
+    if "triage" in wid or "ablation" in wid:
+        return "gpu_triage"
+    # Legacy completed virgin gate records carry panel_id starting with virgin_ or explicit wave prefix
+    if panel.startswith("virgin_") or wid.startswith(("virgin_gate_", "phasec12_", "wave3_", "wave4_", "wave5_")):
+        return "virgin_gate"
+    return "diagnostic"
+
+
 def parse_ledger(ledger_path: Path, now_ts: Optional[float] = None) -> Dict[str, Any]:
-    """Read runs/lab_velocity_ledger.jsonl safely and compute real velocity/plateau metrics."""
+    """Read runs/lab_velocity_ledger.jsonl with strict gate typing & deduplication."""
     now_ts = time.time() if now_ts is None else now_ts
     if not ledger_path.exists():
         return {
-            "total_waves": 0,
+            "total_virgin_gates": 0,
+            "failed_virgin_gates": 0,
             "recent_zero_promo_streak": 0,
             "minutes_since_last_promotion": None,
             "screens_per_hr": 0.0,
@@ -104,7 +126,8 @@ def parse_ledger(ledger_path: Path, now_ts: Optional[float] = None) -> Dict[str,
             continue
 
     total_spend = 0.0
-    virgin_waves: List[Dict[str, Any]] = []
+    dedup_gates: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    gate_order: List[Tuple[str, str]] = []
     fast_screens: List[Dict[str, Any]] = []
     last_promo_ts: Optional[float] = None
     first_ts: Optional[float] = None
@@ -116,45 +139,48 @@ def parse_ledger(ledger_path: Path, now_ts: Optional[float] = None) -> Dict[str,
         if ts is not None:
             first_ts = ts if first_ts is None else min(first_ts, ts)
 
-        kind = str(rec.get("record_type", rec.get("kind", ""))).lower()
-        is_screen = (
-            kind in {"fast_screen", "screen", "gpu_triage"}
-            or bool(rec.get("is_fast_screen"))
-            or str(rec.get("wave_id", "")).startswith(("s0", "fast_", "screen_"))
-        )
-        if is_screen:
+        cls = _classify_ledger_row(rec)
+        if cls == "fast_screen":
             fast_screens.append(rec)
-        else:
-            virgin_waves.append(rec)
+        elif cls in EXPLICIT_GATE_TYPES:
+            key = (str(rec.get("candidate", "")), str(rec.get("wave_id", "")))
+            if key not in dedup_gates:
+                gate_order.append(key)
+            dedup_gates[key] = rec
             if bool(rec.get("confirmed_improvement")) or bool(rec.get("promoted")):
                 if ts is not None:
                     last_promo_ts = ts if last_promo_ts is None else max(last_promo_ts, ts)
 
+    virgin_gates = [dedup_gates[k] for k in gate_order]
+    failed_gates = sum(
+        1 for r in virgin_gates
+        if not (bool(r.get("confirmed_improvement")) or bool(r.get("promoted")))
+    )
+
     streak = 0
-    for rec in reversed(virgin_waves):
+    for rec in reversed(virgin_gates):
         if bool(rec.get("confirmed_improvement")) or bool(rec.get("promoted")):
             break
         streak += 1
 
-    # Rolling 2-hour window for screens/hr and virgin_evals/hr
     window_sec = 7200.0
     recent_screens = [r for r in fast_screens if (_extract_timestamp(r) or 0.0) >= now_ts - window_sec]
-    recent_virgins = [r for r in virgin_waves if (_extract_timestamp(r) or 0.0) >= now_ts - window_sec]
+    recent_virgins = [r for r in virgin_gates if (_extract_timestamp(r) or 0.0) >= now_ts - window_sec]
 
-    # Sum wall-minutes if timestamps missing, else use actual elapsed hours (clamped >= 0.5h)
     elapsed_hr = max(0.5, min(2.0, (now_ts - first_ts) / 3600.0)) if first_ts is not None else 1.0
     screens_per_hr = len(recent_screens) / elapsed_hr
     virgin_evals_per_hr = len(recent_virgins) / elapsed_hr
 
     if last_promo_ts is not None:
         mins_since_promo: Optional[float] = max(0.0, (now_ts - last_promo_ts) / 60.0)
-    elif first_ts is not None and virgin_waves:
+    elif first_ts is not None and virgin_gates:
         mins_since_promo = max(0.0, (now_ts - first_ts) / 60.0)
     else:
         mins_since_promo = None
 
     return {
-        "total_waves": len(virgin_waves),
+        "total_virgin_gates": len(virgin_gates),
+        "failed_virgin_gates": failed_gates,
         "recent_zero_promo_streak": streak,
         "minutes_since_last_promotion": mins_since_promo,
         "screens_per_hr": round(screens_per_hr, 2),
@@ -210,7 +236,7 @@ def evaluate_triggers(
     state: Dict[str, Any],
     cfg: HarnessConfig,
 ) -> List[Dict[str, Any]]:
-    """Pure decision engine: returns ordered list of triggered interventions."""
+    """Pure decision engine implementing queue-first dispatch and event-driven council."""
     triggers: List[Dict[str, Any]] = []
     remaining_budget = cfg.total_budget_usd - snap.total_spend_usd
     if remaining_budget <= cfg.budget_reserve_usd:
@@ -218,6 +244,7 @@ def evaluate_triggers(
 
     last_fired: Dict[str, float] = state.get("last_fired", {})
     cooldown_sec = cfg.alarm_cooldown_min * 60.0
+    gate_running = len(snap.running_gates) > 0
 
     def can_fire(name: str, custom_cooldown_sec: Optional[float] = None) -> bool:
         cd = cooldown_sec if custom_cooldown_sec is None else custom_cooldown_sec
@@ -234,57 +261,68 @@ def evaluate_triggers(
                     "reason": f"Controller sat idle at prompt for {(snap.now_ts - float(idle_since))/60.0:.1f} min with ${remaining_budget:.1f} remaining.",
                 })
 
-    # 2. Hard Plateau-Breaker
-    plateau_hit = (
-        snap.recent_zero_promo_streak >= cfg.plateau_zero_promo_waves
-        and (
-            snap.minutes_since_last_promotion is None
-            or snap.minutes_since_last_promotion >= cfg.plateau_min
-        )
-    )
-    if plateau_hit and can_fire("PLATEAU_BREAKER", custom_cooldown_sec=cfg.council_interval_min * 60.0):
+    # 2. Promotion-Queue Priority Alarm (replaces blind VELOCITY_ALARM — get winners promoted!)
+    if snap.queued_candidates and not gate_running and can_fire("PROMOTION_QUEUE_IDLE", custom_cooldown_sec=15 * 60.0):
+        top_cands = [str(c.get("candidate_id")) for c in snap.queued_candidates[:3]]
         triggers.append({
-            "kind": "PLATEAU_BREAKER",
+            "kind": "PROMOTION_QUEUE_IDLE",
             "priority": 2,
             "reason": (
-                f"0 confirmed promotions across {snap.recent_zero_promo_streak} consecutive virgin waves "
-                f"({snap.minutes_since_last_promotion or 0.0:.0f} min elapsed). STOP narrow weight tweaks and force structural Slot 2 pivot."
+                f"{len(snap.queued_candidates)} fast-screen winner(s) waiting in runs/candidates.jsonl "
+                f"({top_cands}) while 0 virgin/replication gates are running. Give Track 6 first claim on freed VMs!"
             ),
         })
 
-    # 3. Scheduled 90-Minute Adversarial 3-Agent Council
-    council_due = can_fire("COUNCIL_CHECKPOINT", custom_cooldown_sec=cfg.council_interval_min * 60.0)
-    if council_due and not any(t["kind"] == "PLATEAU_BREAKER" for t in triggers):
-        triggers.append({
-            "kind": "COUNCIL_CHECKPOINT",
-            "priority": 3,
-            "reason": f"Scheduled {cfg.council_interval_min:.0f}-minute 3-Agent Adversarial Council (Red-Team Skeptic, Bug/Blind-Spot Hunter, SOTA/10x Speedup Scout).",
-        })
+    # 3. Event-Driven Council & Plateau-Breaker (SUPPRESSED while a virgin/replication gate is in flight!)
+    if not gate_running:
+        last_audited_failed = int(state.get("last_audited_failed_gates", 0) or 0)
+        new_gate_failed = snap.failed_virgin_gates > last_audited_failed
 
-    # 4. Underutilization alarm (count real research subagents — never let shell tasks hide idle agents/VMs)
+        plateau_hit = (
+            snap.recent_zero_promo_streak >= cfg.plateau_zero_promo_waves
+            and (
+                snap.minutes_since_last_promotion is None
+                or snap.minutes_since_last_promotion >= cfg.plateau_min
+            )
+        )
+        if new_gate_failed and plateau_hit and can_fire("PLATEAU_BREAKER", custom_cooldown_sec=30 * 60.0):
+            triggers.append({
+                "kind": "PLATEAU_BREAKER",
+                "priority": 3,
+                "reason": (
+                    f"New virgin gate failed (streak={snap.recent_zero_promo_streak}, total_failed={snap.failed_virgin_gates}, "
+                    f"{snap.minutes_since_last_promotion or 0.0:.0f} min without promotion). Run Codex + Forensics autopsy & pivot structurally."
+                ),
+            })
+        elif new_gate_failed and can_fire("COUNCIL_ON_GATE_FAIL", custom_cooldown_sec=20 * 60.0):
+            triggers.append({
+                "kind": "COUNCIL_ON_GATE_FAIL",
+                "priority": 3,
+                "reason": (
+                    f"Virgin gate finished without promotion (failed_gates {last_audited_failed}->{snap.failed_virgin_gates}). "
+                    "Triggering event-driven Codex + Forensics audit."
+                ),
+            })
+        elif can_fire("COUNCIL_BACKSTOP", custom_cooldown_sec=cfg.council_backstop_min * 60.0):
+            triggers.append({
+                "kind": "COUNCIL_BACKSTOP",
+                "priority": 4,
+                "reason": f"{cfg.council_backstop_min:.0f}-minute council backstop (no gate-fail council fired recently).",
+            })
+
+    # 4. Claim-aware Underutilization alarm (counts real subagents + truly unclaimed idle VMs only)
     if (
         snap.active_subagents < cfg.min_active_subagents
-        and len(snap.terminated_cpu_vms) >= cfg.min_idle_vms_for_alarm
+        and len(snap.unclaimed_idle_vms) >= cfg.min_unclaimed_idle_vms
         and can_fire("UNDERUTILIZATION")
     ):
         triggers.append({
             "kind": "UNDERUTILIZATION",
-            "priority": 4,
-            "reason": (
-                f"Only {snap.active_subagents} active research subagent(s) (target >= {cfg.min_active_subagents}) "
-                f"while {len(snap.terminated_cpu_vms)} Spot CPU VMs sit idle "
-                f"(tasks={snap.active_tasks} do not replace parallel research tracks)."
-            ),
-        })
-
-    # 5. Velocity alarm (screens/hr below target)
-    if snap.screens_per_hr < cfg.target_screens_per_hr and can_fire("VELOCITY_ALARM", custom_cooldown_sec=60 * 60.0):
-        triggers.append({
-            "kind": "VELOCITY_ALARM",
             "priority": 5,
             "reason": (
-                f"Fast screen velocity is {snap.screens_per_hr:.2f} screens/hr (target >= {cfg.target_screens_per_hr:.1f}/hr; "
-                f"virgin evals = {snap.virgin_evals_per_hr:.2f}/hr). Audit wall-clock waste & widen GPU batch triage."
+                f"Only {snap.active_subagents} active research subagent(s) (target >= {cfg.min_active_subagents}) "
+                f"while {len(snap.unclaimed_idle_vms)} UNCLAIMED Spot CPU VMs sit idle "
+                f"(active leases={len(snap.active_claims)}, tasks={snap.active_tasks})."
             ),
         })
 
@@ -304,14 +342,15 @@ def run_external_peer_critique(
     ts_tag = time.strftime("%Y%m%d_%H%M%S", time.gmtime(snap.now_ts))
     prompt = (
         "You are an independent adversarial Red-Team Reviewer auditing the Civ5 RL lab. "
-        f"Live metrics: total_waves={snap.total_waves}, zero_promo_streak={snap.recent_zero_promo_streak}, "
-        f"screens_per_hr={snap.screens_per_hr:.2f}, virgin_evals_per_hr={snap.virgin_evals_per_hr:.2f}, "
-        f"spend_usd={snap.total_spend_usd:.2f}, cpu_vms={len(snap.running_cpu_vms)}run/{len(snap.terminated_cpu_vms)}idle, "
-        f"gpu_vms={len(snap.running_gpu_vms)}run, active={snap.active_subagents}sub/{snap.active_tasks}task, "
-        f"triggers={[t['kind'] for t in triggers]}. "
-        "Inspect runs/lab_velocity_dashboard.md and docs/controller_harness.md if present (read-only). "
+        f"Live metrics: virgin_gates={snap.total_virgin_gates}, failed_gates={snap.failed_virgin_gates}, "
+        f"zero_promo_streak={snap.recent_zero_promo_streak}, screens_per_hr={snap.screens_per_hr:.2f}, "
+        f"virgin_evals_per_hr={snap.virgin_evals_per_hr:.2f}, spend_usd={snap.total_spend_usd:.2f}, "
+        f"cpu_vms={len(snap.running_cpu_vms)}run/{len(snap.unclaimed_idle_vms)}unclaimed_idle, "
+        f"queued_candidates={len(snap.queued_candidates)}, running_gates={len(snap.running_gates)}, "
+        f"active={snap.active_subagents}sub/{snap.active_tasks}task, triggers={[t['kind'] for t in triggers]}. "
+        "Inspect runs/lab_velocity_dashboard.md, runs/candidates.jsonl, and docs/controller_harness.md if present (read-only). "
         "Give EXACTLY 3 concise, brutal bullet challenges (<=25 words each): "
-        "(1) Unmeasured forecast to test cheaply, (2) #1 wall-clock/idle velocity bottleneck, "
+        "(1) Unmeasured forecast to test cheaply, (2) #1 promotion-funnel or wall-clock bottleneck, "
         "(3) Structural AI/architecture change to break the Elo plateau."
     )
     outputs: Dict[str, str] = {}
@@ -361,27 +400,38 @@ def format_intervention_message(
     cfg: HarnessConfig,
     peer_files: Optional[Dict[str, str]] = None,
 ) -> str:
-    """Build ONE compact single-line tmux prompt combining active triggers (never multi-message spam)."""
+    """Build ONE compact single-line tmux prompt combining active triggers."""
     kinds = "+".join(t["kind"] for t in triggers)
     reasons = " | ".join(f"{t['kind']}: {t['reason']}" for t in triggers)
-    needs_council = any(t["kind"] in {"COUNCIL_CHECKPOINT", "PLATEAU_BREAKER"} for t in triggers)
+    needs_council = any(t["kind"] in {"COUNCIL_ON_GATE_FAIL", "COUNCIL_BACKSTOP", "PLATEAU_BREAKER"} for t in triggers)
     peer_note = ""
     if peer_files:
         peer_list = ", ".join(f"{k}={v}" for k, v in sorted(peer_files.items()))
-        peer_note = f" READ EXTERNAL PEER CRITIQUE(S) FIRST: {peer_list} — you MUST address every challenge with ACCEPT or FALSIFIED(measured). "
-    action_tail = (
-        f"{peer_note}SPAWN 4 READ-ONLY ADVERSARIAL & SCOUT SUBAGENTS IN PARALLEL NOW (all Model='inherit' -> Gemini 4 Neon high; target 8-10 total agents: 5-6 disjoint experiment tracks + 3-4 critics/scouts): "
-        "(1) Red-Team Skeptic & Forecast Killer (flag unmeasured forecasts, bloat, slow loops), "
-        "(2) Bug & Training-Signal Hunter (audit loss logs, per-subsystem KL drift, cp_leak, cap_risk, bankruptcy), "
-        "(3) Per-Loss Gameplay Forensics Agent (read actual Deity/King losses to uncover new blind spots), "
-        "(4) SOTA Online Research & 10x Speedup Scout (search latest RL/Civ/GPU/systems ideas + propose a <$0.10 Gate-0 test). "
-        "Log ACCEPT or FALSIFIED(measured) for every challenge in runs/harness_decisions.jsonl and execute immediately!"
-        if needs_council
-        else "Scale up immediately per docs/controller_harness.md (all subagents Model='inherit' -> Gemini 4 Neon high; 8-10 Agent Sweet Spot: 5-6 disjoint experiment tracks across our 14 Spot CPU VMs + A100/L4 — [1] Fast Screen Factory fc_gpu_batch_triage+fc_fast_loop >=6 screens/hr, [2] Interference/Adapters subsystem_adapters, [3] Backwards Curriculum fc_backwards_curriculum E->M->O, [4] Value-Guided Search fc_value_guided_search, [5] 6-Seat Self-Play PFSP, [6] Velocity/Engine Speedup — plus 3-4 read-only adversarial/bug/forensics/SOTA critics). Log action in runs/harness_decisions.jsonl and do not pause."
-    )
+        peer_note = f" READ EXTERNAL PEER CRITIQUE(S) FIRST: {peer_list} — answer every point with ACCEPT or FALSIFIED(measured). "
+
+    if needs_council:
+        action_tail = (
+            f"{peer_note}Run focused Event-Driven Audit (all Model='inherit' -> Gemini 4 Neon high): "
+            "spawn 2 lean read-only subagents — (1) Bug/Signal & Per-Loss Forensics Analyst on the latest failed gate, "
+            "(2) SOTA/Velocity Scout — plus act on the external Codex critique. "
+            "Claim VMs via scripts/fc_lab_coord.py claim, enqueue winners in runs/candidates.jsonl, log decisions in runs/harness_decisions.jsonl!"
+        )
+    elif any(t["kind"] == "PROMOTION_QUEUE_IDLE" for t in triggers):
+        action_tail = (
+            "Track 6 MUST claim freed VMs (scripts/fc_lab_coord.py claim) and immediately launch the top queued candidate "
+            "from runs/candidates.jsonl (transition -> running_virgin or running_rep2, pinning exact engine_sha256 for both sides)!"
+        )
+    else:
+        action_tail = (
+            "Replenish per docs/controller_harness.md (all subagents Model='inherit' -> Gemini 4 Neon high; "
+            "claim VMs via scripts/fc_lab_coord.py claim; enqueue screen winners in runs/candidates.jsonl; keep Track 6 virgin gates prioritized)."
+        )
+
     return (
-        f"[HARNESS WATCHDOG {kinds}] Fleet={len(snap.running_cpu_vms)}run/{len(snap.terminated_cpu_vms)}idle CPU, "
-        f"{len(snap.running_gpu_vms)} GPU | Active={snap.active_subagents}sub/{snap.active_tasks}task | "
+        f"[HARNESS WATCHDOG {kinds}] Fleet={len(snap.running_cpu_vms)}run/{len(snap.unclaimed_idle_vms)}unclaimed_idle CPU, "
+        f"{len(snap.running_gpu_vms)} GPU, leases={len(snap.active_claims)} | "
+        f"Queue={len(snap.queued_candidates)}wait/{len(snap.running_gates)}running | "
+        f"Active={snap.active_subagents}sub/{snap.active_tasks}task | "
         f"Screens/hr={snap.screens_per_hr:.1f}, ZeroPromoStreak={snap.recent_zero_promo_streak} | "
         f"{reasons} || {action_tail}"
     )
@@ -395,6 +445,8 @@ def _run_cmd(cmd: Sequence[str], timeout: int = 20) -> str:
 def collect_live_snapshot(cfg: HarnessConfig) -> LabSnapshot:
     now_ts = time.time()
     ledger = parse_ledger(cfg.ledger_path, now_ts=now_ts)
+    claims = list_active_claims(cfg.claims_dir, now_ts=now_ts, purge_expired=True)
+    queue_summary = summarize_candidate_queue(cfg.queue_path)
     pane_text = _run_cmd(["tmux", "capture-pane", "-t", cfg.tmux_session, "-p", "-S", "-45"])
     tmux_info = parse_tmux_status(pane_text)
 
@@ -429,9 +481,12 @@ def collect_live_snapshot(cfg: HarnessConfig) -> LabSnapshot:
             elif status == "TERMINATED":
                 terminated_cpu.append(name)
 
+    unclaimed_idle = [v for v in terminated_cpu if v not in claims]
+
     return LabSnapshot(
         now_ts=now_ts,
-        total_waves=ledger["total_waves"],
+        total_virgin_gates=ledger["total_virgin_gates"],
+        failed_virgin_gates=ledger["failed_virgin_gates"],
         recent_zero_promo_streak=ledger["recent_zero_promo_streak"],
         minutes_since_last_promotion=ledger["minutes_since_last_promotion"],
         screens_per_hr=ledger["screens_per_hr"],
@@ -439,7 +494,11 @@ def collect_live_snapshot(cfg: HarnessConfig) -> LabSnapshot:
         total_spend_usd=ledger["total_spend_usd"],
         running_cpu_vms=running_cpu,
         terminated_cpu_vms=terminated_cpu,
+        unclaimed_idle_vms=unclaimed_idle,
+        active_claims=claims,
         running_gpu_vms=running_gpu,
+        queued_candidates=queue_summary["queued"],
+        running_gates=queue_summary["running"],
         active_subagents=tmux_info["active_subagents"],
         active_tasks=tmux_info["active_tasks"],
         controller_idle_at_prompt=tmux_info["controller_idle_at_prompt"],
@@ -483,7 +542,7 @@ def run_once(
     peer_files: Dict[str, str] = {}
 
     if triggers and not snap.has_queued_messages:
-        needs_council = any(t["kind"] in {"COUNCIL_CHECKPOINT", "PLATEAU_BREAKER"} for t in triggers)
+        needs_council = any(t["kind"] in {"COUNCIL_ON_GATE_FAIL", "COUNCIL_BACKSTOP", "PLATEAU_BREAKER"} for t in triggers)
         if needs_council and not dry_run:
             peer_files = (peer_critique_fn or run_external_peer_critique)(snap, triggers, cfg)
         msg = format_intervention_message(triggers, snap, cfg, peer_files=peer_files)
@@ -493,6 +552,9 @@ def run_once(
             last_fired = state.setdefault("last_fired", {})
             for t in triggers:
                 last_fired[t["kind"]] = snap.now_ts
+            if needs_council:
+                state["last_audited_failed_gates"] = snap.failed_virgin_gates
+                last_fired["COUNCIL_BACKSTOP"] = snap.now_ts
             cfg.decisions_path.parent.mkdir(parents=True, exist_ok=True)
             with cfg.decisions_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps({
@@ -502,8 +564,11 @@ def run_once(
                     "peer_critiques": peer_files,
                     "screens_per_hr": snap.screens_per_hr,
                     "zero_promo_streak": snap.recent_zero_promo_streak,
+                    "queued_candidates": len(snap.queued_candidates),
+                    "running_gates": len(snap.running_gates),
                     "running_cpu_vms": len(snap.running_cpu_vms),
-                    "idle_cpu_vms": len(snap.terminated_cpu_vms),
+                    "unclaimed_idle_vms": len(snap.unclaimed_idle_vms),
+                    "active_claims": len(snap.active_claims),
                     "message": msg,
                 }) + "\n")
 
@@ -511,10 +576,15 @@ def run_once(
     state["last_snapshot"] = {
         "screens_per_hr": snap.screens_per_hr,
         "virgin_evals_per_hr": snap.virgin_evals_per_hr,
+        "total_virgin_gates": snap.total_virgin_gates,
+        "failed_virgin_gates": snap.failed_virgin_gates,
         "zero_promo_streak": snap.recent_zero_promo_streak,
         "running_cpu_vms": len(snap.running_cpu_vms),
-        "terminated_cpu_vms": len(snap.terminated_cpu_vms),
+        "unclaimed_idle_vms": len(snap.unclaimed_idle_vms),
+        "active_claims": len(snap.active_claims),
         "running_gpu_vms": len(snap.running_gpu_vms),
+        "queued_candidates": len(snap.queued_candidates),
+        "running_gates": len(snap.running_gates),
         "active_subagents": snap.active_subagents,
         "active_tasks": snap.active_tasks,
         "idle_at_prompt": snap.controller_idle_at_prompt,
@@ -539,30 +609,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--poll-sec", type=int, default=300, help="Seconds between watchdog heartbeats (default 300)")
     ap.add_argument("--tmux-session", default="civ", help="Target tmux session name")
     ap.add_argument("--ledger", type=Path, default=Path("/home/guido/civ/runs/lab_velocity_ledger.jsonl"))
+    ap.add_argument("--claims-dir", type=Path, default=Path("/home/guido/civ/runs/claims"))
+    ap.add_argument("--queue-path", type=Path, default=Path("/home/guido/civ/runs/candidates.jsonl"))
     ap.add_argument("--state", type=Path, default=Path("/home/guido/civ/runs/harness_watchdog_state.json"))
     ap.add_argument("--decisions", type=Path, default=Path("/home/guido/civ/runs/harness_decisions.jsonl"))
-    ap.add_argument("--seed-council-now", action="store_true", help="Initialize council timer to now so first scheduled council fires in 90 min")
+    ap.add_argument("--seed-backstop-now", action="store_true", help="Initialize council backstop timer to now (+90 min)")
     args = ap.parse_args(argv)
 
     cfg = HarnessConfig(
         ledger_path=args.ledger,
+        claims_dir=args.claims_dir,
+        queue_path=args.queue_path,
         state_path=args.state,
         decisions_path=args.decisions,
         tmux_session=args.tmux_session,
         poll_interval_sec=args.poll_sec,
     )
 
-    if args.seed_council_now and not args.dry_run:
+    if args.seed_backstop_now and not args.dry_run:
         st: Dict[str, Any] = {}
         if cfg.state_path.exists():
             try:
                 st = json.loads(cfg.state_path.read_text(encoding="utf-8"))
             except json.JSONDecodeError:
                 st = {}
-        st.setdefault("last_fired", {})["COUNCIL_CHECKPOINT"] = time.time()
+        ledger_now = parse_ledger(cfg.ledger_path)
+        st.setdefault("last_fired", {})["COUNCIL_BACKSTOP"] = time.time()
+        st["last_audited_failed_gates"] = ledger_now["failed_virgin_gates"]
         cfg.state_path.parent.mkdir(parents=True, exist_ok=True)
         cfg.state_path.write_text(json.dumps(st, indent=2), encoding="utf-8")
-        print("[harness-watchdog] Seeded COUNCIL_CHECKPOINT timer (+90 min).", flush=True)
+        print(
+            f"[harness-watchdog] Seeded backstop (+90m) & last_audited_failed_gates={ledger_now['failed_virgin_gates']}.",
+            flush=True,
+        )
 
     while True:
         try:
