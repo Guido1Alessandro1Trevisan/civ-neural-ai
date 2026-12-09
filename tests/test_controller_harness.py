@@ -376,10 +376,10 @@ def test_budget_halt_writes_halt_lock_before_stopping_vms(tmp_path: Path) -> Non
         free_gb_override=100.0,
     )
     assert res["budget_halted"] is True
-    assert lock_existed_at_teardown == [
+    assert set(lock_existed_at_teardown) == {
         ("civ5-rl-train-1", True),
         ("fc-rl-spot-burst-1", True),
-    ]
+    }
     lock_data = json.loads(cfg.budget_halt_lock_path.read_text(encoding="utf-8"))
     assert set(lock_data["force_stopped_vms"]) == {"civ5-rl-train-1", "fc-rl-spot-burst-1"}
 
@@ -409,4 +409,102 @@ def test_reap_orphan_vms_rechecks_live_claim_right_before_stopping(tmp_path: Pat
     assert stopped == []
     assert "civ5-rl-fresh" not in state["unclaimed_running_since"]
     assert "civ5-rl-fresh" not in state["unclaimed_running_polls"]
+
+
+def test_p0_6_sku_pricing_warm_shared_gpu_protection_and_stream_staging_preservation(tmp_path: Path) -> None:
+    """Exact 44-VM SKU Spot pricing, warm GPU protection under active RL CPU claims, and stream_staging preservation."""
+    # 1. Exact Spot hourly rates for all 9 SKU classes
+    expected_rates = {
+        "a2-highgpu-1g": 1.10,
+        "g2-standard-16": 0.45,
+        "n2d-highcpu-128": 0.58,
+        "n2d-highcpu-96": 0.44,
+        "n2-highcpu-96": 0.44,
+        "n2d-highcpu-64": 0.29,
+        "t2d-standard-60": 0.36,
+        "c2-standard-60": 0.36,
+        "c2d-highcpu-56": 0.34,
+    }
+    for sku, rate in expected_rates.items():
+        assert harness.vm_hourly_rate_usd("civ5-rl-worker", sku) == pytest.approx(rate)
+
+    # 2. Warm shared A100 / L4 MUST NOT be reaped while an online_rl or arch_factorial CPU claim is active
+    cfg = _make_cfg(tmp_path, orphan_vm_min_polls=2, orphan_vm_grace_min=9.0)
+    t0 = 1_765_900_000.0
+    assert coord.claim_resource(
+        cfg.claims_dir,
+        "civ5-rl-exp4",
+        owner="online_rl:armA_L64_bptt1:1234",
+        ttl_sec=3600.0,
+        pid=os.getpid(),
+        note="online_rl_collect",
+        now_ts=t0,
+    ) is True
+    vms = [
+        {"name": "civ5-rl-exp4", "zone": "us-east4-a", "machineType": "n2d-highcpu-128", "status": "RUNNING"},
+        {"name": "civ5-rl-learner", "zone": "us-central1-a", "machineType": "a2-highgpu-1g", "status": "RUNNING"},
+        {"name": "civ5-rl-gpu-v2", "zone": "us-central1-a", "machineType": "g2-standard-16", "status": "RUNNING"},
+    ]
+    stopped: list[str] = []
+    # Poll 1 + Poll 2 after 15 minutes (> 9 min grace): warm GPU VMs MUST stay untouched!
+    harness.run_once(
+        cfg, now_ts=t0, list_vms_fn=lambda _c: vms,
+        stop_vm_fn=lambda _c, n, _z: (stopped.append(n) or True),
+        alive_fn=lambda _s: True, free_gb_override=100.0,
+    )
+    r2 = harness.run_once(
+        cfg, now_ts=t0 + 900.0, list_vms_fn=lambda _c: vms,
+        stop_vm_fn=lambda _c, n, _z: (stopped.append(n) or True),
+        alive_fn=lambda _s: True, free_gb_override=100.0,
+    )
+    assert stopped == []
+    assert r2["reaped_vms"] == []
+
+    # Once the RL CPU claim is released, normal orphan reaping resumes after grace window
+    coord.release_claim(cfg.claims_dir, "civ5-rl-exp4", owner="online_rl:armA_L64_bptt1:1234")
+    vms_only_gpu = [v for v in vms if v["name"] != "civ5-rl-exp4"]
+    harness.run_once(
+        cfg, now_ts=t0 + 1000.0, list_vms_fn=lambda _c: vms_only_gpu,
+        stop_vm_fn=lambda _c, n, _z: (stopped.append(n) or True),
+        alive_fn=lambda _s: True, free_gb_override=100.0,
+    )
+    assert stopped == []
+    r_reap = harness.run_once(
+        cfg, now_ts=t0 + 1600.0, list_vms_fn=lambda _c: vms_only_gpu,
+        stop_vm_fn=lambda _c, n, _z: (stopped.append(n) or True),
+        alive_fn=lambda _s: True, free_gb_override=100.0,
+    )
+    assert set(stopped) == {"civ5-rl-learner", "civ5-rl-gpu-v2"}
+    assert set(r_reap["reaped_vms"]) == {"civ5-rl-learner", "civ5-rl-gpu-v2"}
+
+    # 3. prune_stale_online_rl_shards scans runs/arch_factorial*/train/, strictly excludes stream_staging/,
+    #    and never deletes files younger than max(max_age_sec, 1800)
+    runs = tmp_path / "prune_runs"
+    fac_iter = runs / "arch_factorial_2x2_v1" / "train" / "armB_varlen_bptt1" / "iter_0001"
+    fac_staging = runs / "arch_factorial_2x2_v1" / "train" / "armB_varlen_bptt1" / "stream_staging" / "chunks"
+    orl_staging = runs / "online_rl" / "lin2" / "stream_staging" / "chunks"
+    for d in (fac_iter, fac_staging, orl_staging):
+        d.mkdir(parents=True)
+
+    now = 1_765_950_000.0
+    old_fac_npz = fac_iter / "old_batch.npz"
+    young_fac_npz = fac_iter / "young_batch.npz"  # 1200s old (< 1800s floor!)
+    live_fac_chunk = fac_staging / "chunk_0001.npz"  # 7200s old, MUST NEVER be deleted!
+    live_orl_chunk = orl_staging / "chunk_0002.npz"  # 7200s old, MUST NEVER be deleted!
+    for p in (old_fac_npz, young_fac_npz, live_fac_chunk, live_orl_chunk):
+        p.write_bytes(b"z" * 4096)
+    os.utime(old_fac_npz, (now - 3600, now - 3600))
+    os.utime(young_fac_npz, (now - 1200, now - 1200))
+    os.utime(live_fac_chunk, (now - 7200, now - 7200))
+    os.utime(live_orl_chunk, (now - 7200, now - 7200))
+
+    res = harness.prune_stale_online_rl_shards(
+        runs, min_free_gb=60.0, max_age_sec=900.0, now_ts=now, free_gb_override=15.0
+    )
+    assert res["pruned_files"] == 1
+    assert not old_fac_npz.exists()
+    assert young_fac_npz.exists()
+    assert live_fac_chunk.exists()
+    assert live_orl_chunk.exists()
+
 

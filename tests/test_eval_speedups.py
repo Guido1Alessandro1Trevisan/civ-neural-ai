@@ -1354,8 +1354,8 @@ def test_cleanup_remote_run_dir_guards_paths_and_runs_in_finally(
     assert len(seen_cleanup_cmds) == 2
 
 
-def test_eval_fleet_gcloud_stop_concurrency_capped_at_2(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert fleet.GCLOUD_STOP_MAX_WORKERS == 2
+def test_eval_fleet_gcloud_stop_concurrency_capped_at_6(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert fleet.GCLOUD_STOP_MAX_WORKERS == 6
     lock = threading.Lock()
     in_flight = {"cur": 0, "max": 0}
 
@@ -1369,11 +1369,11 @@ def test_eval_fleet_gcloud_stop_concurrency_capped_at_2(monkeypatch: pytest.Monk
         return True
 
     monkeypatch.setattr(fleet, "_stop_vm", slow_stop)
-    vms = [(f"vm-{i}", "us-central1-a") for i in range(6)]
+    vms = [(f"vm-{i}", "us-central1-a") for i in range(12)]
     stopped, failed = fleet._stop_vms_checked(vms)
-    assert len(stopped) == 6
+    assert len(stopped) == 12
     assert failed == []
-    assert in_flight["max"] <= 2
+    assert in_flight["max"] <= 6
 
 
 def test_eval_fleet_v25_engine_env_forwarding_and_dry_run(
@@ -1737,3 +1737,200 @@ def test_named_comma_separated_vms_computes_fleet_overhead_without_value_error(
     assert summary["fleet_overhead"]["requested_vms"] == 2
     assert summary["fleet_overhead"]["ready_vms"] == 2
     assert sorted(summary["fleet_vms"]) == ["civ5-rl-exp2", "civ5-rl-train-1"]
+
+
+def test_p0_3_global_seed_start_preserves_exact_map_rotation_across_1_3_9_shards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Any shard split (1, 3, or 9 shards) with `--global-seed-start` produces the exact same `(seed, map)` panel."""
+    fake_bin = tmp_path / "civ5-headless"
+    fake_bin.write_bytes(b"ELF")
+    fake_db = tmp_path / "equal.db"
+    fake_db.write_bytes(b"SQLITE")
+    fake_lua = tmp_path / "lua"
+    fake_lua.mkdir()
+    (fake_lua / "init.lua").write_text("-- ok\n", encoding="utf-8")
+    ckpt = tmp_path / "cand.cvfc"
+    ckpt.write_bytes(b"CVFC_SHARD_MAP_TEST")
+    monkeypatch.setattr(fc_eval, "ensure_cvfc_v1", lambda p, d: (p, {"source": "cvfc"}))
+
+    def _run_sharded(n_shards: int) -> Dict[Tuple[int, str], str]:
+        chunks = fleet.partition_seeds(940001, 9, n_shards, align=3)
+        panel: Dict[Tuple[int, str], str] = {}
+
+        def fake_game(job: Dict[str, Any]) -> Dict[str, Any]:
+            panel[(int(job["seed"]), str(job["difficulty"]))] = str(job["map"])
+            return _make_game_row(
+                arm=job["arm"],
+                difficulty=job["difficulty"],
+                seed=int(job["seed"]),
+                map_name=str(job["map"]),
+                official_win=True,
+            )
+
+        monkeypatch.setattr(fc_eval, "run_single_eval_game", fake_game)
+        for idx, (s0, cnt) in enumerate(chunks):
+            rc = fc_eval.main(
+                [
+                    "--mode", "sealed",
+                    "--binary", str(fake_bin),
+                    "--db-path", str(fake_db),
+                    "--lua-root", str(fake_lua),
+                    "--checkpoint", str(ckpt),
+                    "--difficulties", "prince,king",
+                    "--maps", "Pangaea.lua,Continents.lua,Archipelago.lua",
+                    "--seed-start", str(s0),
+                    "--global-seed-start", "940001",
+                    "--n-seeds", str(cnt),
+                    "--workers", "2",
+                    "--shard-only",
+                    "--out-dir", str(tmp_path / f"sh_{n_shards}_{idx}"),
+                ]
+            )
+            assert rc == 0
+        return panel
+
+    p1 = _run_sharded(1)
+    p3 = _run_sharded(3)
+    p9 = _run_sharded(9)
+    assert p1 == p3 == p9
+    # Verify balanced 3/3/3 map distribution on prince (zero 100%-Pangaea collapse!)
+    prince_maps = [mp for (_s, d), mp in p9.items() if d == "prince"]
+    assert prince_maps.count("Pangaea.lua") == 3
+    assert prince_maps.count("Continents.lua") == 3
+    assert prince_maps.count("Archipelago.lua") == 3
+
+    # Verify _run_shard forwards --global-seed-start <args.seed_start> to remote fc_eval.py
+    seen_cmds: List[str] = []
+
+    def fake_subproc(cmd: List[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        seen_cmds.append(cmd[-1])
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(fleet.subprocess, "run", fake_subproc)
+    monkeypatch.setattr(
+        fleet,
+        "_scp_from",
+        lambda ip, rp, lp, **kw: lp.write_text(
+            json.dumps(_make_game_row(arm="challenger", difficulty="prince", seed=940005, map_name="Continents.lua")) + "\n",
+            encoding="utf-8",
+        ),
+    )
+    ns = fleet.argparse.Namespace(
+        mode="sealed",
+        binary="/home/guido/civ5-work/bin/civ5-headless-fc-pure-v25_3-avx2",
+        db_path=fleet.DEFAULT_DB,
+        lua_root=fleet.DEFAULT_LUA,
+        tag="gseed_test",
+        difficulties="prince",
+        maps="Pangaea.lua,Continents.lua,Archipelago.lua",
+        seed_start=940001,
+        turns=360,
+        temp=0.0,
+        feat_schema=2,
+        workers_per_vm=64,
+        physical_cores=True,
+        mirror_seats=False,
+        fast=False,
+        no_record_fct1=False,
+        sealed=False,
+        dev_ladder=False,
+    )
+    out_s = tmp_path / "out_gseed"
+    out_s.mkdir()
+    fleet._run_shard(
+        {"name": "civ5-rl-exp4", "ip": "10.0.0.2", "remote_root": "/tmp/fc_fleet_g", "machine_type": "n2d-highcpu-128"},
+        shard_idx=4,
+        seed_start=940005,
+        n_seeds=1,
+        args=ns,
+        checkpoint_name="cand.cvfc",
+        champion_name=None,
+        out_dir=out_s,
+    )
+    assert "--global-seed-start 940001" in seen_cmds[0]
+
+
+def test_p0_3_named_vms_capped_to_max_useful_ssh_mux_and_eval_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Named `--vms` caps to `max_useful` shards, enables SSH ControlMaster + 6 stop workers, and writes `eval_receipt.json`."""
+    assert fleet.GCLOUD_STOP_MAX_WORKERS == 6
+    ssh_cmd = fleet._ssh_base("10.0.0.7")
+    assert "ControlMaster=auto" in ssh_cmd
+    assert "ControlPersist=600" in ssh_cmd
+    assert "ControlPath=/tmp/civ5_eval_ssh_%C" in ssh_cmd
+
+    ckpt = tmp_path / "cand.cvfc"
+    ckpt.write_bytes(b"CVFC_RECEIPT_TEST")
+    expected_ckpt_sha = fc_eval.sha256_file(ckpt)
+    booted: List[str] = []
+    stopped: List[str] = []
+
+    def fake_start(name: str, zone: str, **kwargs: Any) -> Dict[str, Any]:
+        booted.append(name)
+        return {
+            "name": name,
+            "zone": zone,
+            "ip": "10.0.0.77",
+            "remote_root": "/tmp/rr",
+            "machine_type": fleet.VM_MACHINE_TYPES.get(name, "n2d-highcpu-128"),
+            "usable": True,
+        }
+
+    def fake_shard(
+        vm: Dict[str, Any], *, shard_idx: int, seed_start: int, n_seeds: int, out_dir: Path, **kwargs: Any
+    ) -> Path:
+        maps = ("Pangaea.lua", "Continents.lua", "Archipelago.lua")
+        rows = []
+        for i in range(n_seeds):
+            s = seed_start + i
+            r = _make_game_row(
+                arm="challenger",
+                difficulty="prince",
+                seed=s,
+                map_name=fc_eval.assign_map_for_seed(s, maps, 940001),
+                official_win=True,
+            )
+            r["engine_hash"] = "deadbeef1234"
+            rows.append(r)
+        p = out_dir / f"shard_{shard_idx}_games.jsonl"
+        p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        return p
+
+    monkeypatch.setattr(fleet, "_start_and_prepare_vm", fake_start)
+    monkeypatch.setattr(fleet, "_run_shard", fake_shard)
+    monkeypatch.setattr(fleet, "_stop_vm", lambda n, z: (stopped.append(n) or True))
+
+    # Pass 20 named VMs for a 9-seed eval -> MUST cap to 9 VMs (0 idle VMs booted!)
+    twenty_vms = ",".join(n for n, _z in fleet.DEFAULT_FLEET[:20])
+    out_dir = tmp_path / "out_capped_named"
+    rc = fleet.main(
+        [
+            "--mode", "sealed",
+            "--checkpoint", str(ckpt),
+            "--difficulties", "prince",
+            "--seed-start", "940001",
+            "--n-seeds", "9",
+            "--vms", twenty_vms,
+            "--no-claims",
+            "--strict-zero-leak",
+            "--out-dir", str(out_dir),
+        ]
+    )
+    assert rc == 0
+    assert len(booted) == 9
+    assert len(stopped) == 9
+
+    receipt_p = out_dir / "eval_receipt.json"
+    assert receipt_p.is_file()
+    receipt = json.loads(receipt_p.read_text(encoding="utf-8"))
+    assert receipt["ok"] is True
+    assert receipt["checkpoint_sha256"] == expected_ckpt_sha
+    assert receipt["engine_sha256"] == "deadbeef1234"
+    assert receipt["total_games"] == 9
+    assert receipt["seed_start"] == 940001
+    assert receipt["n_seeds"] == 9
+    assert receipt["cp_leak"] == 0
+    assert receipt["map_counts"] == {"Archipelago.lua": 3, "Continents.lua": 3, "Pangaea.lua": 3}
+

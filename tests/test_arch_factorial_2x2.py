@@ -441,10 +441,10 @@ def test_live_execute_requires_explicit_confirm_live_spend_guard(tmp_path: Path)
 def test_default_binaries_cli_flags_and_verified_train_eval_commands(tmp_path: Path) -> None:
     import fc_online_rl as online_rl
 
-    # 1. Verify s22e proven hyperparams & default binary paths under /home/guido/civ/runs/bin/
+    # 1. Verify s22e proven hyperparams & default binary paths under /home/guido/civ5-work/bin/
     cfg_def = fac.SharedFactorialConfig()
-    assert cfg_def.binary_v25_3 == "/home/guido/civ/runs/bin/civ5-headless-fc-pure-v25_3-avx2"
-    assert cfg_def.binary_v26_varlen == "/home/guido/civ/runs/bin/civ5-headless-fc-pure-v26_varlen-avx2"
+    assert cfg_def.binary_v25_3 == "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v25_3-avx2"
+    assert cfg_def.binary_v26_varlen == "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v26_varlen-avx2"
     assert cfg_def.lr == pytest.approx(1e-5)
     assert cfg_def.anchor_mode == "dual_anchor"
     assert cfg_def.curriculum_stage == "all4_balanced"
@@ -1463,3 +1463,241 @@ def test_halted_or_incomplete_zero_update_arm_skips_eval_cleanly(tmp_path: Path)
     assert "HALTED (status=budget_halted)" in md
     assert "HALTED (status=HALTED_ROLLBACK_CIRCUIT_BREAKER)" in md
     assert "incomplete_zero_updates" in md
+
+
+def test_p0_4_eval_receipt_verification_and_post_training_stale_eval_rejection(tmp_path: Path) -> None:
+    """Verified eval_receipt.json enforcement + post-training eval_done recomputation on --resume."""
+    good_sha = "a" * 64
+    wrong_sha = "b" * 64
+
+    # 1. eval_receipt.json passes when ok=True, cp_leak=0, matching sha, and total_games >= expected
+    d_good = tmp_path / "good_receipt"
+    d_good.mkdir()
+    (d_good / "eval_receipt.json").write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "checkpoint_sha256": good_sha,
+                "engine_sha256": "e" * 64,
+                "total_games": 36,
+                "seed_start": 940001,
+                "n_seeds": 9,
+                "map_counts": {"Pangaea.lua": 12, "Continents.lua": 12, "Archipelago.lua": 12},
+                "cp_leak": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert fac.is_eval_complete(d_good, expected_eval_games=36, expected_checkpoint_sha256=good_sha) is True
+    # Mismatched checkpoint_sha256 MUST be rejected even with legacy eval_summary.json present!
+    (d_good / "eval_summary.json").write_text(json.dumps({"total_games": 36}), encoding="utf-8")
+    assert fac.is_eval_complete(d_good, expected_eval_games=36, expected_checkpoint_sha256=wrong_sha) is False
+
+    # 2. Receipt with ok=False or cp_leak > 0 MUST be rejected
+    d_bad_ok = tmp_path / "bad_ok"
+    d_bad_ok.mkdir()
+    (d_bad_ok / "eval_receipt.json").write_text(
+        json.dumps({"ok": False, "checkpoint_sha256": good_sha, "total_games": 36, "cp_leak": 0}),
+        encoding="utf-8",
+    )
+    assert fac.is_eval_complete(d_bad_ok, expected_eval_games=36, expected_checkpoint_sha256=good_sha) is False
+
+    d_leak = tmp_path / "bad_leak"
+    d_leak.mkdir()
+    (d_leak / "eval_receipt.json").write_text(
+        json.dumps({"ok": True, "checkpoint_sha256": good_sha, "total_games": 36, "cp_leak": 1}),
+        encoding="utf-8",
+    )
+    assert fac.is_eval_complete(d_leak, expected_eval_games=36, expected_checkpoint_sha256=good_sha) is False
+
+    # Legacy eval_summary.json with cp_leak > 0 MUST also be rejected
+    d_legacy_leak = tmp_path / "legacy_leak"
+    d_legacy_leak.mkdir()
+    (d_legacy_leak / "eval_summary.json").write_text(
+        json.dumps({"n_games": 36, "promotion_gate": {"checks": {"cp_leak_zero": False}}}),
+        encoding="utf-8",
+    )
+    assert fac.is_eval_complete(d_legacy_leak, expected_eval_games=36) is False
+
+    # 3. Live --resume integration: Arm A has stale pre-existing eval_summary.json BEFORE retraining;
+    #    retraining produces a new checkpoint so eval_done MUST be recomputed AFTER training and re-run eval!
+    anchor = tmp_path / "anchor.cvfc"
+    anchor.write_bytes(b"ANCHOR_POST_TRAIN_EVAL")
+    out_dir = tmp_path / "resume_stale"
+    eval_root = out_dir / "eval"
+    train_root = out_dir / "train"
+
+    def _rows(n: int) -> List[Dict[str, Any]]:
+        return [
+            {
+                "arm": "challenger",
+                "rc": 0,
+                "difficulty": "prince",
+                "map": "Pangaea.lua",
+                "seed": 940001 + i,
+                "official_win": True,
+                "non_time_win": True,
+                "time_win": False,
+                "cap_lost": False,
+                "t200_sci": 140.0,
+                "bankrupt_turns": 1.0,
+                "cp_leak": 0,
+            }
+            for i in range(n)
+        ]
+
+    # Pre-seed complete anchor eval + stale Arm A eval_summary.json while Arm A training is NOT done
+    (eval_root / "frozen_dev_anchor").mkdir(parents=True, exist_ok=True)
+    (eval_root / "frozen_dev_anchor" / "eval_games.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in _rows(2)) + "\n", encoding="utf-8"
+    )
+    (eval_root / "frozen_dev_anchor" / "eval_summary.json").write_text(
+        json.dumps({"n_games": 2, "wall_s": 5.0}), encoding="utf-8"
+    )
+    (eval_root / "armA_L64_bptt1").mkdir(parents=True, exist_ok=True)
+    (eval_root / "armA_L64_bptt1" / "eval_games.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in _rows(2)) + "\n", encoding="utf-8"
+    )
+    (eval_root / "armA_L64_bptt1" / "eval_summary.json").write_text(
+        json.dumps({"n_games": 2, "wall_s": 5.0}), encoding="utf-8"
+    )
+
+    eval_tags_ran: List[str] = []
+
+    def runner(cmd: List[str]) -> int:
+        if any(str(tok).endswith("fc_online_rl.py") for tok in cmd):
+            arm_name = cmd[cmd.index("--lineage-id") + 1]
+            wd = Path(cmd[cmd.index("--work-dir") + 1])
+            (wd / "checkpoints").mkdir(parents=True, exist_ok=True)
+            ckpt = wd / "checkpoints" / "pi_0001.cvfc"
+            ckpt.write_bytes(f"NEW_CKPT_{arm_name}".encode("utf-8"))
+            (wd / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "status": "completed",
+                        "iteration": 1,
+                        "accepted_updates": 1,
+                        "rollbacks": 0,
+                        "current_cvfc": str(ckpt),
+                        "history": [{"iteration": 1, "telemetry": {"decisions": 10_000, "games_completed": 8}}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return 0
+        if any(str(tok).endswith("fc_eval_fleet.py") for tok in cmd):
+            tag = cmd[cmd.index("--tag") + 1]
+            eval_tags_ran.append(tag)
+            od = Path(cmd[cmd.index("--out-dir") + 1])
+            od.mkdir(parents=True, exist_ok=True)
+            (od / "eval_games.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in _rows(2)) + "\n", encoding="utf-8"
+            )
+            (od / "eval_summary.json").write_text(
+                json.dumps({"tag": tag, "n_games": 2, "wall_s": 8.0}), encoding="utf-8"
+            )
+            return 0
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    cfg = fac.SharedFactorialConfig(
+        frozen_anchor_cvfc=str(anchor),
+        difficulties=("prince",),
+        maps=("Pangaea.lua",),
+        eval_seeds_per_cell=2,
+        n_rl_iters=1,
+        sample_budget_decisions=10_000,
+        sample_budget_episodes=8,
+        cpu_vms="civ5-rl-w1,civ5-rl-w2",
+    )
+    fac.run_factorial_2x2(
+        cfg,
+        out_dir=out_dir,
+        dry_run=False,
+        confirm_live_spend=True,
+        command_runner=runner,
+        parallel_arms=False,
+    )
+    # Arm A MUST have re-run eval after retraining (stale pre-train eval_summary.json rejected!)
+    assert "armA_L64_bptt1" in eval_tags_ran
+    assert "frozen_dev_anchor" not in eval_tags_ran
+
+
+def test_p1_varlen_length_bucketed_minibatches_homogeneous_and_complete() -> None:
+    """VarLen length-bucketed minibatching keeps homogeneous L buckets and visits every sample/chunk once."""
+    torch = pytest.importorskip("torch")
+    import fc_real_bnw_rl as bnw
+
+    torch.manual_seed(42)
+    # 1. BPTT=1 sample-level bucketing across all 4 buckets {64, 96, 128, 192}
+    raw_lens = [50] * 17 + [64] * 13 + [80] * 11 + [120] * 9 + [175] * 7
+    world_len_t = torch.tensor(raw_lens, dtype=torch.int64)
+    train_idx_t = torch.arange(len(raw_lens), dtype=torch.long)
+    batches = bnw.build_length_bucketed_minibatches(
+        train_idx_t, world_len_t, l_world_stored=192, minibatch_size=8
+    )
+    seen: List[int] = []
+    buckets_seen = set()
+    for mb in batches:
+        snapped = {bnw._snap_world_bucket(int(world_len_t[i].item()), 192) for i in mb.tolist()}
+        assert len(snapped) == 1, f"Mixed world-length buckets inside minibatch: {snapped}"
+        buckets_seen.update(snapped)
+        seen.extend(mb.tolist())
+    assert sorted(seen) == list(range(len(raw_lens)))
+    assert buckets_seen == {64, 96, 128, 192}
+
+    # 2. BPTT=8 chunk-level bucketing across episodes with different world lengths
+    ep_ids: List[int] = []
+    turns: List[int] = []
+    wl_list: List[int] = []
+    for ep_i, ep_len in enumerate([64, 64, 96, 96, 128, 128, 192, 192]):
+        for t in range(16):
+            for _d in range(2):
+                ep_ids.append(ep_i)
+                turns.append(t)
+                wl_list.append(ep_len)
+    n_tot = len(ep_ids)
+    chunks = bnw.build_recurrent_turn_chunks(
+        np.asarray(ep_ids, dtype=np.int64),
+        np.asarray(turns, dtype=np.int64),
+        np.arange(n_tot, dtype=np.int64),
+        bptt_len=8,
+        burn_in=4,
+    )
+    wl_np = np.asarray(wl_list, dtype=np.int64)
+    cb = bnw.compute_bptt_chunk_world_buckets(chunks, wl_np, l_world_stored=192)
+    assert cb is not None and cb.shape[0] == chunks["n_chunks"]
+    bptt_batches = bnw.build_length_bucketed_bptt_minibatches(
+        chunks["chunk_active_dec_counts"], cb, minibatch_size=32
+    )
+    seen_chunks: List[int] = []
+    for mb_cids in bptt_batches:
+        mb_buckets = {int(cb[cid]) for cid in mb_cids.tolist()}
+        assert len(mb_buckets) == 1, f"Mixed BPTT chunk buckets inside minibatch: {mb_buckets}"
+        seen_chunks.extend(mb_cids.tolist())
+    assert sorted(seen_chunks) == list(range(chunks["n_chunks"]))
+
+
+def test_referee_audit_discovers_arch_factorial_metrics_and_eval_jsonl(tmp_path: Path) -> None:
+    """fc_referee_audit auto-discovery picks up runs/arch_factorial_*/train/*/iter_*/metrics.json and eval/*/eval_games.jsonl."""
+    import fc_referee_audit as ref
+
+    t_dir = tmp_path / "runs" / "arch_factorial_2x2_v1" / "train" / "armD_varlen_bptt8" / "iter_0001"
+    t_dir.mkdir(parents=True)
+    m_path = t_dir / "metrics.json"
+    m_path.write_text(json.dumps({"bptt_len": 8, "cp_leak": 0}), encoding="utf-8")
+    npz_path = t_dir / "batch.npz"
+    np.savez(npz_path, returns=np.zeros((4,), dtype=np.float32))
+
+    found_m, found_npz = ref._discover_latest_metrics_and_npz(tmp_path)
+    assert found_m == m_path
+    assert found_npz == npz_path
+
+    e_dir = tmp_path / "runs" / "arch_factorial_2x2_v1" / "eval" / "armD_varlen_bptt8"
+    e_dir.mkdir(parents=True)
+    (e_dir / "eval_games.jsonl").write_text(
+        json.dumps({"arm": "challenger", "seed": 940001, "cp_leak": 2, "engine_sha256": "abc123"}) + "\n",
+        encoding="utf-8",
+    )
+    _findings, info = ref.audit_sealed_seeds_and_eval(tmp_path)
+    assert info["eval_cp_leak_rows"] == 1
+

@@ -80,8 +80,8 @@ except Exception:
 DEFAULT_DEV_ANCHOR_CVFC = (
     "/home/guido/civ/runs/online_rl/s22_v25_2_fixed_ppo_clean/checkpoints/pi_0001.cvfc"
 )
-DEFAULT_BINARY_V25_3 = "/home/guido/civ/runs/bin/civ5-headless-fc-pure-v25_3-avx2"
-DEFAULT_BINARY_V26_VARLEN = "/home/guido/civ/runs/bin/civ5-headless-fc-pure-v26_varlen-avx2"
+DEFAULT_BINARY_V25_3 = "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v25_3-avx2"
+DEFAULT_BINARY_V26_VARLEN = "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v26_varlen-avx2"
 DEFAULT_GPU_VM = "civ5-rl-learner"
 DEFAULT_GAMES_PER_VM = 48
 DEFAULT_N_RL_ITERS = 6
@@ -1768,12 +1768,57 @@ def arm_file_lock(out_dir: Union[str, Path], arm_id: str) -> Iterator[Path]:
         fp.close()
 
 
-def is_eval_complete(eval_dir: Union[str, Path], expected_eval_games: int) -> bool:
-    """Strictly verify eval completion via `eval_summary.json` with `n_games >= expected_eval_games`.
+def is_eval_complete(
+    eval_dir: Union[str, Path],
+    expected_eval_games: int,
+    *,
+    expected_checkpoint_sha256: str = "",
+    require_receipt: bool = False,
+) -> bool:
+    """Strictly verify eval completion via `eval_receipt.json` (preferred) or legacy `eval_summary.json`.
 
-    Never accepts bare or partial `eval_games.jsonl` without a complete `eval_summary.json`.
+    - When `eval_receipt.json` exists, requires `ok is True`, `cp_leak == 0`,
+      matching `checkpoint_sha256` (if provided), and `total_games >= expected_eval_games`.
+    - Otherwise (when `require_receipt=False`), accepts legacy `eval_summary.json` with
+      `n_games/total_games >= expected_eval_games` and `cp_leak == 0`.
+    - Never accepts bare or partial `eval_games.jsonl` without a complete summary/receipt.
     """
-    summary_p = Path(eval_dir) / "eval_summary.json"
+    ev_dir = Path(eval_dir)
+    min_games = max(1, int(expected_eval_games))
+    exp_sha = str(expected_checkpoint_sha256 or "").strip().lower()
+
+    receipt_p = ev_dir / "eval_receipt.json"
+    if receipt_p.is_file():
+        try:
+            receipt = json.loads(receipt_p.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        if not isinstance(receipt, Mapping):
+            return False
+        if receipt.get("ok") is not True:
+            return False
+        try:
+            if int(receipt.get("cp_leak", 0) or 0) != 0:
+                return False
+        except (TypeError, ValueError):
+            return False
+        if exp_sha:
+            rec_sha = str(receipt.get("checkpoint_sha256", "") or "").strip().lower()
+            if rec_sha != exp_sha:
+                return False
+        raw_n = receipt.get("total_games")
+        if raw_n is None:
+            raw_n = receipt.get("n_games", 0)
+        try:
+            n_games = int(raw_n or 0)
+        except (TypeError, ValueError):
+            return False
+        return n_games >= min_games
+
+    if require_receipt:
+        return False
+
+    summary_p = ev_dir / "eval_summary.json"
     if not summary_p.is_file():
         return False
     try:
@@ -1782,6 +1827,25 @@ def is_eval_complete(eval_dir: Union[str, Path], expected_eval_games: int) -> bo
         return False
     if not isinstance(summary, Mapping):
         return False
+    try:
+        if summary.get("cp_leak") is not None and int(summary.get("cp_leak") or 0) != 0:
+            return False
+    except (TypeError, ValueError):
+        return False
+    pg = summary.get("promotion_gate")
+    if isinstance(pg, Mapping):
+        checks = pg.get("checks")
+        if isinstance(checks, Mapping) and checks.get("cp_leak_zero") is False:
+            return False
+    cs = summary.get("challenger_summary")
+    if isinstance(cs, Mapping):
+        for cell in cs.values():
+            if isinstance(cell, Mapping):
+                try:
+                    if int(cell.get("total_cp_leak", 0) or 0) > 0:
+                        return False
+                except (TypeError, ValueError):
+                    return False
     raw_n = summary.get("n_games")
     if raw_n is None:
         raw_n = summary.get("total_games", 0)
@@ -1789,7 +1853,10 @@ def is_eval_complete(eval_dir: Union[str, Path], expected_eval_games: int) -> bo
         n_games = int(raw_n or 0)
     except (TypeError, ValueError):
         return False
-    return n_games >= max(1, int(expected_eval_games))
+    return n_games >= min_games
+
+
+_eval_dir_is_complete = is_eval_complete
 
 
 def shard_cpu_vms_balanced(
@@ -1898,16 +1965,50 @@ def run_factorial_2x2(
         # (and evaluates the frozen anchor on the exact same virgin seeds), then parses all live artifacts.
         runner = command_runner
         if runner is None:
-            def _default_runner(cmd: Sequence[str], extra_env: Optional[Mapping[str, str]] = None) -> int:
+            def _default_runner(
+                cmd: Sequence[str],
+                extra_env: Optional[Mapping[str, str]] = None,
+                log_path: Optional[Path] = None,
+            ) -> int:
                 env = dict(os.environ)
                 if extra_env:
                     env.update(extra_env)
-                proc = subprocess.run(list(cmd), env=env, check=False)
-                return int(proc.returncode)
-            run_with_env: Callable[[Sequence[str], Optional[Mapping[str, str]]], int] = _default_runner
+                if log_path is None:
+                    proc = subprocess.run(list(cmd), env=env, check=False)
+                    return int(proc.returncode)
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                with log_path.open("a", encoding="utf-8") as log_fp:
+                    log_fp.write(
+                        f"\n=== [{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}] "
+                        f"CMD: {' '.join(str(c) for c in cmd)} ===\n"
+                    )
+                    log_fp.flush()
+                    proc = subprocess.Popen(
+                        list(cmd),
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        bufsize=1,
+                    )
+                    assert proc.stdout is not None
+                    for line in proc.stdout:
+                        sys.stdout.write(line)
+                        sys.stdout.flush()
+                        log_fp.write(line)
+                        log_fp.flush()
+                    rc = int(proc.wait())
+                    log_fp.write(f"=== EXIT rc={rc} ===\n")
+                    log_fp.flush()
+                    return rc
+            run_with_env: Callable[[Sequence[str], Optional[Mapping[str, str]], Optional[Path]], int] = _default_runner
         else:
-            def _injected_runner(cmd: Sequence[str], extra_env: Optional[Mapping[str, str]] = None) -> int:
-                del extra_env
+            def _injected_runner(
+                cmd: Sequence[str],
+                extra_env: Optional[Mapping[str, str]] = None,
+                log_path: Optional[Path] = None,
+            ) -> int:
+                del extra_env, log_path
                 return int(runner(cmd))
             run_with_env = _injected_runner
 
@@ -1955,9 +2056,13 @@ def run_factorial_2x2(
             encoding="utf-8",
         )
 
-        # 1. Evaluate frozen anchor baseline unless eval_summary.json verifies >= expected_eval_games
-        if not is_eval_complete(anchor_eval_dir, expected_eval_games):
-            rc_a = run_with_env(anchor_eval_cmd, build_arm_eval_env(arms[0]))
+        # 1. Evaluate frozen anchor baseline unless eval_receipt.json / eval_summary.json verifies >= expected_eval_games
+        if not is_eval_complete(
+            anchor_eval_dir,
+            expected_eval_games,
+            expected_checkpoint_sha256=str(anchor_info["sha256"]),
+        ):
+            rc_a = run_with_env(anchor_eval_cmd, build_arm_eval_env(arms[0]), anchor_eval_dir / "runner.log")
             if rc_a != 0:
                 raise RuntimeError(f"Frozen anchor evaluation failed with rc={rc_a}")
         anchor_cells, anchor_eval_wall_s = parse_eval_dir_to_cells(
@@ -1988,7 +2093,7 @@ def run_factorial_2x2(
             dry_run=False,
         )
 
-        # 2. Train & evaluate each arm (with atomic per-arm flock and strict eval_summary.json resume check)
+        # 2. Train & evaluate each arm (with atomic per-arm flock and post-training eval_receipt/summary verification)
         def _run_single_arm(eff_arm: FactorialArmSpec) -> FactorialArmOutcome:
             with arm_file_lock(out_p, eff_arm.arm_id):
                 train_arm_dir = train_root / eff_arm.arm_name
@@ -1998,7 +2103,6 @@ def run_factorial_2x2(
                     * len(eff_arm.maps)
                     * int(eff_arm.eval_seeds_per_cell)
                 )
-                eval_done = is_eval_complete(eval_arm_dir, arm_expected_games)
                 manifest_p = train_arm_dir / "manifest.json"
                 train_done = False
                 if manifest_p.is_file():
@@ -2015,7 +2119,7 @@ def run_factorial_2x2(
                 if not train_done:
                     arm_train_cmd = build_arm_train_command(eff_arm, run_dir=train_root)
                     t_tr0 = time.monotonic()
-                    rc_t = run_with_env(arm_train_cmd, None)
+                    rc_t = run_with_env(arm_train_cmd, None, train_arm_dir / "runner.log")
                     train_wall_s = time.monotonic() - t_tr0
                     if rc_t != 0:
                         raise RuntimeError(
@@ -2051,6 +2155,13 @@ def run_factorial_2x2(
                         halt_reason=halt_reason,
                     )
 
+                final_ckpt_sha = compute_file_sha256(final_ckpt) if Path(final_ckpt).is_file() else ""
+                eval_done = is_eval_complete(
+                    eval_arm_dir,
+                    arm_expected_games,
+                    expected_checkpoint_sha256=final_ckpt_sha,
+                    require_receipt=(not train_done),
+                )
                 eval_wall_s = 0.0
                 if not eval_done:
                     eval_cmd = build_arm_eval_command(
@@ -2059,7 +2170,7 @@ def run_factorial_2x2(
                         eval_out_dir=eval_root,
                     )
                     t_ev0 = time.monotonic()
-                    rc_e = run_with_env(eval_cmd, build_arm_eval_env(eff_arm))
+                    rc_e = run_with_env(eval_cmd, build_arm_eval_env(eff_arm), eval_arm_dir / "runner.log")
                     eval_wall_s = time.monotonic() - t_ev0
                     if rc_e != 0:
                         raise RuntimeError(
@@ -2078,11 +2189,25 @@ def run_factorial_2x2(
 
         arm_outcomes = []
         if parallel_arms and len(arms) > 1:
-            from concurrent.futures import ThreadPoolExecutor
+            from concurrent.futures import ThreadPoolExecutor, as_completed
 
             with ThreadPoolExecutor(max_workers=len(arms)) as pool:
-                futs = [pool.submit(_run_single_arm, eff_arms_by_id[a.arm_id]) for a in arms]
-                arm_outcomes = [f.result() for f in futs]
+                fut_to_arm = {
+                    pool.submit(_run_single_arm, eff_arms_by_id[a.arm_id]): a
+                    for a in arms
+                }
+                outcomes_by_id: Dict[str, FactorialArmOutcome] = {}
+                for fut in as_completed(fut_to_arm):
+                    a_spec = fut_to_arm[fut]
+                    try:
+                        outcomes_by_id[a_spec.arm_id] = fut.result()
+                    except Exception as exc:
+                        print(
+                            f"[factorial] ERROR: Arm {a_spec.arm_id} ({a_spec.arm_name}) failed immediately: {exc}",
+                            flush=True,
+                        )
+                        raise
+                arm_outcomes = [outcomes_by_id[a.arm_id] for a in arms]
         else:
             for arm in arms:
                 arm_outcomes.append(_run_single_arm(eff_arms_by_id[arm.arm_id]))

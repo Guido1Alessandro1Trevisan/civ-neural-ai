@@ -6,7 +6,7 @@ PYTHON := python3
 endif
 PYTEST ?= $(PYTHON) -m pytest
 
-.PHONY: help install verify test lint zero-torch-check hypotheses-check lab-status queue taste
+.PHONY: help install verify test lint zero-torch-check hypotheses-check lab-status queue
 
 help:
 	@echo "CivRL ML & Autonomous Lab Targets:"
@@ -14,16 +14,15 @@ help:
 	@echo "  make verify           Fast pre-launch gate (model, RL, eval, harness, zero-torch, hypotheses)"
 	@echo "  make test             Run full pytest suite"
 	@echo "  make lint             Run ruff lint check on core modules"
-	@echo "  make lab-status       Show live lab status dashboard (./scripts/lab status)"
+	@echo "  make lab-status       Render live lab scoreboard (fc_lab_coord.py render-board)"
 	@echo "  make queue            Show durable candidate promotion queue"
-	@echo "  make taste            Show research taste scorecard & dead-end summary"
 
 install:
 	$(PYTHON) -m pip install -e ".[train,eval,dev]"
 
 zero-torch-check:
 	$(PYTHON) -c "import sys; sys.modules['torch'] = None; sys.path.insert(0, 'src'); sys.path.insert(0, 'scripts'); \
-import fc_common, fc_eval, fc_eval_fleet, fc_online_rl, fc_lab_coord, fc_taste, fc_controller_harness; \
+import fc_common, fc_fleet_catalog, fc_eval, fc_eval_fleet, fc_online_rl, fc_lab_coord, fc_controller_harness; \
 import civ_ai.civ5.eval.stats_ci, civ_ai.civ5.eval.run_manifest; \
 print('Zero-torch control plane & eval contract OK')"
 
@@ -47,9 +46,7 @@ verify: zero-torch-check hypotheses-check
 		tests/test_eval_speedups.py \
 		tests/test_fc_online_rl.py \
 		tests/test_fc_subsystem_invariants.py \
-		tests/test_fc_v21_vs_v22_funnel.py \
 		tests/test_controller_harness.py \
-		tests/test_fc_taste.py \
 		tests/test_harness_hardening.py
 
 test:
@@ -59,10 +56,7 @@ lint:
 	$(PYTHON) -m ruff check src/civ_ai/civ5/eval/run_manifest.py scripts/fc_common.py
 
 lab-status:
-	./scripts/lab status
+	$(PYTHON) scripts/fc_lab_coord.py render-board
 
 queue:
 	$(PYTHON) scripts/fc_lab_coord.py queue
-
-taste:
-	$(PYTHON) scripts/fc_taste.py summary

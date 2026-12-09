@@ -13,6 +13,7 @@ Keeps ONLY the five rock-solid infra guard rails:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import dataclasses
 import json
 import shutil
@@ -20,7 +21,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fc_lab_coord import list_active_claims, purge_stale_claims, read_jsonl, summarize_candidate_queue, write_json_atomic
@@ -70,8 +71,50 @@ def _is_disposable_burst_vm(name: str) -> bool:
     low = name.lower()
     return _is_managed_worker_vm(name) and (("-burst-" in low) or low.startswith("fc-rl-spot-"))
 
+VM_SKU_SPOT_USD_PER_HR: Dict[str, float] = {
+    "a2-highgpu-1g": 1.10,
+    "g2-standard-16": 0.45,
+    "n2d-highcpu-128": 0.58,
+    "n2-highcpu-128": 0.58,
+    "n2d-highcpu-96": 0.44,
+    "n2-highcpu-96": 0.44,
+    "n2d-highcpu-64": 0.29,
+    "t2d-standard-60": 0.36,
+    "c2-standard-60": 0.36,
+    "c2d-highcpu-56": 0.34,
+}
+
+
+def _is_gpu_worker_vm(name: str, machine_type: str = "") -> bool:
+    nm, mt = str(name or "").lower(), str(machine_type or "").lower().rsplit("/", 1)[-1]
+    return (
+        "a2-highgpu-1g" in mt
+        or mt.startswith(("a2-", "g2-standard-", "g2-"))
+        or "a100" in mt
+        or "l4" in mt
+        or "learner" in nm
+        or "gpu" in nm
+    )
+
+
+def _has_active_rl_cpu_claim(claims: Mapping[str, Any]) -> bool:
+    """Return True if any active non-GPU claim belongs to an `online_rl` or `arch_factorial` run."""
+    for res_name, info in claims.items():
+        if not isinstance(info, Mapping):
+            continue
+        if _is_gpu_worker_vm(str(res_name)):
+            continue
+        owner = str(info.get("owner", "") or "").lower()
+        note = str(info.get("note", "") or "").lower()
+        if ("online_rl" in owner) or ("online_rl" in note) or ("arch_factorial" in owner) or ("arch_factorial" in note):
+            return True
+    return False
+
+
 def vm_hourly_rate_usd(name: str, machine_type: str = "", *, cpu_fallback: float = 0.52, gpu_fallback: float = 0.85) -> float:
     nm, mt = str(name or "").lower(), str(machine_type or "").lower().rsplit("/", 1)[-1]
+    if mt in VM_SKU_SPOT_USD_PER_HR:
+        return VM_SKU_SPOT_USD_PER_HR[mt]
     if "a2-highgpu-1g" in mt or "a100" in mt or "a100" in nm:
         return 1.10
     if mt.startswith("g2-standard-") or "l4" in mt or "l4" in nm or "gpu-v2" in nm:
@@ -80,7 +123,13 @@ def vm_hourly_rate_usd(name: str, machine_type: str = "", *, cpu_fallback: float
         return 0.58
     if "n2-highcpu-96" in mt or "n2d-highcpu-96" in mt:
         return 0.44
-    return float(gpu_fallback) if (mt.startswith(("a2-", "g2-")) or "learner" in nm or "gpu" in nm) else float(cpu_fallback)
+    if "n2d-highcpu-64" in mt:
+        return 0.29
+    if "t2d-standard-60" in mt or "c2-standard-60" in mt:
+        return 0.36
+    if "c2d-highcpu-56" in mt:
+        return 0.34
+    return float(gpu_fallback) if _is_gpu_worker_vm(nm, mt) else float(cpu_fallback)
 
 def _run_cmd(cmd: Sequence[str], timeout: int = 25) -> Tuple[int, str, str]:
     try:
@@ -186,21 +235,53 @@ def reap_orphan_vms(
     stopper, deleter = stop_vm_fn or stop_gcp_worker_vm, delete_vm_fn or delete_gcp_worker_vm
     since_map: Dict[str, float] = state.setdefault("unclaimed_running_since", {})
     polls_map: Dict[str, int] = state.setdefault("unclaimed_running_polls", {})
-    running_unclaimed = {v["name"] for v in vms if _is_managed_worker_vm(v["name"]) and v["status"] == "RUNNING" and v["name"] not in active_claims}
+    rl_cpu_claim_active = _has_active_rl_cpu_claim(active_claims)
+    running_unclaimed = {
+        v["name"]
+        for v in vms
+        if _is_managed_worker_vm(v["name"])
+        and v["status"] == "RUNNING"
+        and v["name"] not in active_claims
+        and not (rl_cpu_claim_active and _is_gpu_worker_vm(v["name"], v.get("machineType", "")))
+    }
     for tracked in list(since_map):
         if tracked not in running_unclaimed:
             since_map.pop(tracked, None)
             polls_map.pop(tracked, None)
-    reaped, grace_sec = [], cfg.orphan_vm_grace_min * 60.0
+    reaped: List[str] = []
+    grace_sec = cfg.orphan_vm_grace_min * 60.0
+    if force_all:
+        force_targets: List[Tuple[str, Optional[str], bool]] = []
+        for vm in vms:
+            name, zone, status = vm["name"], vm.get("zone") or None, vm["status"]
+            if not _is_managed_worker_vm(name):
+                continue
+            is_burst = _is_disposable_burst_vm(name)
+            if (status == "RUNNING" or (is_burst and status == "TERMINATED" and name not in active_claims and not _has_live_claim_for_vm(cfg.claims_dir, name, now_ts))) and not dry_run:
+                force_targets.append((name, zone, is_burst))
+        if force_targets:
+            def _act_force(item: Tuple[str, Optional[str], bool]) -> Optional[str]:
+                nm, zn, burst = item
+                ok = deleter(cfg, nm, zn) if burst else stopper(cfg, nm, zn)
+                return nm if ok else None
+
+            if len(force_targets) == 1:
+                res_nm = _act_force(force_targets[0])
+                if res_nm:
+                    reaped.append(res_nm)
+            else:
+                with ThreadPoolExecutor(max_workers=min(6, len(force_targets))) as ex:
+                    for res_nm in ex.map(_act_force, force_targets):
+                        if res_nm:
+                            reaped.append(res_nm)
+        return reaped
+
     for vm in vms:
         name, zone, status = vm["name"], vm.get("zone") or None, vm["status"]
         if not _is_managed_worker_vm(name):
             continue
         is_burst = _is_disposable_burst_vm(name)
-        if force_all:
-            if (status == "RUNNING" or (is_burst and status == "TERMINATED" and name not in active_claims and not _has_live_claim_for_vm(cfg.claims_dir, name, now_ts))) and not dry_run and (deleter(cfg, name, zone) if is_burst else stopper(cfg, name, zone)):
-                reaped.append(name)
-            continue
+        is_gpu = _is_gpu_worker_vm(name, vm.get("machineType", ""))
         if name in active_claims:
             continue
         if status == "TERMINATED" and is_burst and not dry_run:
@@ -211,15 +292,25 @@ def reap_orphan_vms(
                 reaped.append(name)
                 _log_event(cfg.decisions_path, "DELETE_TERMINATED_BURST", ts=now_ts, vm=name)
         elif status == "RUNNING":
+            if is_gpu and rl_cpu_claim_active:
+                since_map.pop(name, None)
+                polls_map.pop(name, None)
+                continue
             since_map.setdefault(name, now_ts)
             polls_map[name] = int(polls_map.get(name, 0)) + 1
             elapsed = now_ts - float(since_map[name])
             if polls_map[name] >= cfg.orphan_vm_min_polls and elapsed >= grace_sec and not dry_run:
-                # Bug 5c: re-read runs/claims/<vm>.json right before invoking stopper/deleter
-                if _has_live_claim_for_vm(cfg.claims_dir, name, now_ts):
+                # Re-read live claims from disk immediately before stopping/deleting a VM
+                fresh_claims = list_active_claims(cfg.claims_dir, now_ts=now_ts, purge_expired=False)
+                if name in fresh_claims:
                     since_map.pop(name, None)
                     polls_map.pop(name, None)
                     _log_event(cfg.decisions_path, "SKIP_REAP_FRESH_CLAIM", ts=now_ts, vm=name)
+                    continue
+                if is_gpu and _has_active_rl_cpu_claim(fresh_claims):
+                    since_map.pop(name, None)
+                    polls_map.pop(name, None)
+                    _log_event(cfg.decisions_path, "SKIP_REAP_WARM_GPU", ts=now_ts, vm=name)
                     continue
                 if deleter(cfg, name, zone) if is_burst else stopper(cfg, name, zone):
                     reaped.append(name)
@@ -237,15 +328,28 @@ def prune_stale_online_rl_shards(runs_dir: Path, *, min_free_gb: float = 60.0, m
         return {"free_gb": None, "pruned_files": 0, "freed_mb": 0.0}
     if free_gb >= float(min_free_gb):
         return {"free_gb": round(free_gb, 2), "pruned_files": 0, "freed_mb": 0.0}
+    eff_rl_age = max(float(max_age_sec), 1800.0)
+    scan_specs: List[Tuple[Path, Tuple[str, ...], float]] = [
+        (runs_dir / "online_rl", (".fct1", ".fct1.zst", ".npz"), eff_rl_age),
+        (runs_dir / "fast_screens", (".npz",), float(fast_screens_max_age_sec)),
+    ]
+    if runs_dir.is_dir():
+        for fac_dir in sorted(runs_dir.glob("arch_factorial*")):
+            train_sub = fac_dir / "train"
+            if train_sub.is_dir():
+                scan_specs.append((train_sub, (".fct1", ".fct1.zst", ".npz"), eff_rl_age))
     targets: List[Tuple[float, Path]] = []
-    for subdir, exts, age in ((runs_dir / "online_rl", (".fct1", ".fct1.zst", ".npz"), max_age_sec), (runs_dir / "fast_screens", (".npz",), fast_screens_max_age_sec)):
+    for subdir, exts, age in scan_specs:
         if subdir.is_dir():
             cutoff = now - max(60.0, float(age))
             for p in subdir.rglob("*"):
+                if "stream_staging" in p.parts:
+                    continue
                 if p.is_file() and p.name.lower().endswith(exts):
                     try:
-                        if p.stat().st_mtime <= cutoff:
-                            targets.append((p.stat().st_mtime, p))
+                        st = p.stat()
+                        if st.st_mtime <= cutoff:
+                            targets.append((st.st_mtime, p))
                     except OSError:
                         pass
     pruned, freed = 0, 0

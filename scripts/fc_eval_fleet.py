@@ -10,6 +10,7 @@ every started VM.
 from __future__ import annotations
 
 import argparse
+import collections
 import concurrent.futures
 import contextlib
 import json
@@ -164,7 +165,7 @@ _SPOT_HEALTH_LOCK = threading.Lock()
 GCLOUD_START_TIMEOUT_SEC: float = 180.0
 GCLOUD_DESCRIBE_TIMEOUT_SEC: float = 60.0
 GCLOUD_STOP_TIMEOUT_SEC: float = 180.0
-GCLOUD_STOP_MAX_WORKERS: int = 2
+GCLOUD_STOP_MAX_WORKERS: int = 6
 SSH_BOOT_TIMEOUT_SEC: float = 60.0
 SSH_PREP_TIMEOUT_SEC: float = 120.0
 SSH_CLEANUP_TIMEOUT_SEC: float = 15.0
@@ -570,6 +571,16 @@ def _gcloud_auth_args() -> List[str]:
     return args
 
 
+_SSH_MUX_OPTS: Tuple[str, ...] = (
+    "-o",
+    "ControlMaster=auto",
+    "-o",
+    "ControlPersist=600",
+    "-o",
+    "ControlPath=/tmp/civ5_eval_ssh_%C",
+)
+
+
 def _ssh_base(ip: str, *, connect_timeout: int = 15) -> List[str]:
     ct = max(1, int(connect_timeout))
     return [
@@ -589,6 +600,7 @@ def _ssh_base(ip: str, *, connect_timeout: int = 15) -> List[str]:
         "ServerAliveInterval=30",
         "-o",
         "ServerAliveCountMax=3",
+        *_SSH_MUX_OPTS,
         f"guido@{ip}",
     ]
 
@@ -617,6 +629,7 @@ def _scp_to(
         "ServerAliveInterval=30",
         "-o",
         "ServerAliveCountMax=3",
+        *_SSH_MUX_OPTS,
         *[str(p) for p in local_paths],
         f"guido@{ip}:{remote_dir}",
     ]
@@ -647,6 +660,7 @@ def _scp_from(
         "ServerAliveInterval=30",
         "-o",
         "ServerAliveCountMax=3",
+        *_SSH_MUX_OPTS,
         f"guido@{ip}:{remote_path}",
         str(local_path),
     ]
@@ -1348,6 +1362,7 @@ def _run_shard(
     py_entry = f"PYTHONPATH={rr}/src python3 {rr}/scripts/fc_eval.py"
     if env_prefix:
         py_entry = f"{env_prefix} {py_entry}"
+    global_seed_start = int(getattr(args, "seed_start", seed_start))
     cmd_parts = [
         py_entry,
         f"--mode {args.mode}",
@@ -1359,6 +1374,7 @@ def _run_shard(
         f"--difficulties {lpt_diffs}",
         f"--maps {args.maps}",
         f"--seed-start {seed_start}",
+        f"--global-seed-start {global_seed_start}",
         f"--n-seeds {n_seeds}",
         f"--turns {args.turns}",
         f"--temp {args.temp}",
@@ -1758,7 +1774,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         wanted = [x.strip() for x in raw_vms_str.split(",") if x.strip()]
         fleet_by_name = {n: z for n, z in DEFAULT_FLEET}
         eff_fleet = tuple((n, fleet_by_name.get(n, "us-central1-a")) for n in wanted)
-        eff_vms_cnt = len(eff_fleet)
+        max_useful = max(1, len(partition_seeds(args.seed_start, args.n_seeds, len(eff_fleet), align=3)))
+        eff_vms_cnt = min(len(eff_fleet), max_useful)
     target_vms, claimed_vms, claim_owner = select_and_claim_vms(
         fleet=eff_fleet,
         vms=eff_vms_cnt,
@@ -2121,6 +2138,44 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     return 3
                 if args.strict_zero_leak and not payload["promotion_gate"]["checks"].get("cp_leak_zero", False):
                     return 2
+                merged_rows = _load_jsonl_files([out_dir / "eval_games.jsonl"]) if (out_dir / "eval_games.jsonl").is_file() else []
+                total_games = int(payload.get("total_games", len(merged_rows)) or 0)
+                total_cp_leak = sum(max(0, int(r.get("cp_leak", 0) or 0)) for r in merged_rows)
+                map_counts = dict(
+                    sorted(
+                        collections.Counter(
+                            str(r.get("map", r.get("map_name", "")) or "").strip()
+                            for r in merged_rows
+                            if str(r.get("map", r.get("map_name", "")) or "").strip()
+                        ).items()
+                    )
+                )
+                ckpt_sha256 = fc_eval.sha256_file(ckpt) if ckpt.is_file() else ""
+                engine_sha256 = next(
+                    (
+                        str(r.get("engine_sha256") or r.get("engine_hash") or "").strip()
+                        for r in merged_rows
+                        if str(r.get("engine_sha256") or r.get("engine_hash") or "").strip()
+                    ),
+                    "",
+                )
+                if not engine_sha256 and Path(args.binary).is_file():
+                    engine_sha256 = fc_eval.sha256_file(Path(args.binary))
+                receipt = {
+                    "ok": bool(
+                        total_games > 0
+                        and total_cp_leak == 0
+                        and (not engine_env or bool(payload.get("engine_env_verified", False)))
+                    ),
+                    "checkpoint_sha256": ckpt_sha256,
+                    "engine_sha256": engine_sha256,
+                    "total_games": total_games,
+                    "seed_start": int(args.seed_start),
+                    "n_seeds": int(args.n_seeds),
+                    "map_counts": map_counts,
+                    "cp_leak": total_cp_leak,
+                }
+                fc_lab_coord.write_json_atomic(out_dir / "eval_receipt.json", receipt)
                 return 0
         finally:
             if prepared_vms:

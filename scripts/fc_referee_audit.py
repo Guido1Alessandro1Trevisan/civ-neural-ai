@@ -157,7 +157,16 @@ def audit_sealed_seeds_and_eval(
                 sealed_hits.append({"source": f"{label}:{lineno}", "seed": hit})
 
     eval_files = [eval_jsonl_path] if (eval_jsonl_path and eval_jsonl_path.is_file()) else (
-        sorted([p for p in runs.glob("virgin_*/eval_games.jsonl") if p.is_file()], key=lambda p: p.stat().st_mtime, reverse=True)[:2]
+        sorted(
+            [
+                p
+                for pattern in ("virgin_*/eval_games.jsonl", "arch_factorial_*/eval/*/eval_games.jsonl")
+                for p in runs.glob(pattern)
+                if p.is_file()
+            ],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )[:4]
         if runs.is_dir() else []
     )
     cp_leak_rows, sha_mismatches = 0, []
@@ -187,10 +196,15 @@ def audit_sealed_seeds_and_eval(
 
 # --- 3. Training/Batch Invariants + 4 Architectural Ceiling Detectors ---
 def _discover_latest_metrics_and_npz(repo_dir: Path) -> Tuple[Optional[Path], Optional[Path]]:
-    online_dir = repo_dir / "runs" / "online_rl"
-    if not online_dir.is_dir():
+    runs_dir = repo_dir / "runs"
+    if not runs_dir.is_dir():
         return None, None
-    m_files = sorted([p for p in online_dir.glob("*/iter_*/metrics.json") if p.is_file()], key=lambda p: p.stat().st_mtime, reverse=True)
+    candidates: List[Path] = []
+    online_dir = runs_dir / "online_rl"
+    if online_dir.is_dir():
+        candidates.extend(p for p in online_dir.glob("*/iter_*/metrics.json") if p.is_file())
+    candidates.extend(p for p in runs_dir.glob("arch_factorial_*/train/*/iter_*/metrics.json") if p.is_file())
+    m_files = sorted(candidates, key=lambda p: p.stat().st_mtime, reverse=True)
     for mp in m_files:
         sib = mp.parent / "batch.npz"
         if sib.is_file():

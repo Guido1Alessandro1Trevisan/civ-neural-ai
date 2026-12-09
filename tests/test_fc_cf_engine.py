@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for Universal Counterfactual Engine (`scripts/fc_cf_engine.py`)
-and Fresh CPU Profiler (`scripts/fc_cpu_profile_v21.py`).
-"""
+"""Unit tests for Universal Counterfactual Engine (`scripts/fc_cf_engine.py`)."""
 from __future__ import annotations
 
 import dataclasses
@@ -21,7 +19,6 @@ for _p in (str(SCRIPTS_DIR), str(SRC_ROOT)):
         sys.path.insert(0, _p)
 
 import fc_cf_engine as cfe  # noqa: E402
-import fc_cpu_profile_v21 as cpu_prof  # noqa: E402
 
 EXAMPLE_MANIFEST = REPO_ROOT / "configs" / "cf_experiments" / "specialist_and_luxury_example.json"
 C12_TOURNAMENT_MANIFEST = REPO_ROOT / "configs" / "cf_experiments" / "c12_deity_macro_tournament.json"
@@ -860,91 +857,6 @@ class TestFrozenControlCacheAndScreening(unittest.TestCase):
             self.assertEqual(s2["control_runs_executed"], 0)
             self.assertGreater(s2["control_cache"]["control_cache_hits_disk"], 0)
             self.assertAlmostEqual(s2["effective_continuation_speedup"], 2.0, places=3)
-
-
-class TestCPUProfilerV21(unittest.TestCase):
-    def test_symbol_categorization_disambiguation(self) -> None:
-        cases: Dict[str, str] = {
-            "CvAStar::GeneratePath(int, int, int, int, int)": cpu_prof.CAT_PATHFINDING,
-            "CvAStar::StepValid(CvAStarNode*, CvAStarNode*)": cpu_prof.CAT_PATHFINDING,
-            "CvTacticalAI::ProcessDominanceZones()": cpu_prof.CAT_LEGACY_AI,
-            "CvHomelandAI::ExecuteMovesToSafestPlot()": cpu_prof.CAT_LEGACY_AI,
-            "CvDangerPlots::UpdateDangerSingleUnit(CvUnit const*)": cpu_prof.CAT_LEGACY_AI,
-            "CivFCNet::PureCivFormer::Forward(float const*, float*)": cpu_prof.CAT_NEURAL,
-            "FullControlNetRuntime::ScoreForFullControl(...)": cpu_prof.CAT_NEURAL,
-            "avx2_gemv_128(float const*, float const*, float*)": cpu_prof.CAT_NEURAL,
-            "CivFCNet::ExtractWorldTokens64(CvPlayer&, WorldSnapshot&)": cpu_prof.CAT_FEATURES,
-            "CivFullControlUnits::BuildCandidates(CvUnit*)": cpu_prof.CAT_FEATURES,
-            "sqlite3VdbeExec": cpu_prof.CAT_STARTUP_SQLITE,
-            "CvGame::read(FDataStream&)": cpu_prof.CAT_STARTUP_SQLITE,
-            "luaV_execute": cpu_prof.CAT_STARTUP_SQLITE,
-            "CvCity::doTurn()": cpu_prof.CAT_OTHER,
-        }
-        for sym, expected_cat in cases.items():
-            self.assertEqual(cpu_prof.categorize_symbol(sym), expected_cat, f"Failed for {sym}")
-
-    def test_perf_two_column_and_csv_fallback_parsers(self) -> None:
-        perf_two_col = """
-# Children      Self  Command        Shared Object  Symbol
-    52.00%    30.00%  civ5-headless  civ5-headless  [.] CvAStar::GeneratePath(int, int)
-    40.00%    25.00%  civ5-headless  civ5-headless  [.] CvTacticalAI::Update()
-    20.00%    15.00%  civ5-headless  civ5-headless  [.] CivFCNet::PureCivFormer::Forward()
-    12.00%    10.00%  civ5-headless  civ5-headless  [.] CivFCNet::ExtractWorldTokens64()
-    10.00%    10.00%  civ5-headless  civ5-headless  [.] sqlite3VdbeExec
-    10.00%    10.00%  civ5-headless  civ5-headless  [.] CvPlot::updateYield()
-"""
-        parsed = cpu_prof.parse_perf_report(perf_two_col, wall_ms=10000.0)
-        self.assertEqual(parsed["backend"], "perf")
-        self.assertAlmostEqual(parsed["category_pct"][cpu_prof.CAT_PATHFINDING], 30.0, places=1)
-        self.assertAlmostEqual(parsed["category_pct"][cpu_prof.CAT_LEGACY_AI], 25.0, places=1)
-        self.assertAlmostEqual(parsed["category_pct"][cpu_prof.CAT_NEURAL], 15.0, places=1)
-        self.assertAlmostEqual(parsed["category_pct"][cpu_prof.CAT_FEATURES], 10.0, places=1)
-        self.assertAlmostEqual(parsed["category_pct"][cpu_prof.CAT_STARTUP_SQLITE], 10.0, places=1)
-        self.assertAlmostEqual(parsed["category_pct"][cpu_prof.CAT_OTHER], 10.0, places=1)
-
-        # `--profile` stdout fallback
-        prof_stdout = "\n".join(
-            [
-                "[PROFILE] phase=pathfinding ms=400.0",
-                "[PROFILE] phase=legacy_tactical_ai ms=300.0",
-                "[PROFILE] phase=purecivformer_neural ms=100.0",
-                "[PROFILE] phase=feature_extract ms=100.0",
-                "[PROFILE] phase=save_load_sqlite ms=100.0",
-            ]
-        )
-        fb = cpu_prof.parse_turn_csv_profile("", profile_stdout=prof_stdout, wall_ms=1000.0)
-        self.assertEqual(fb["backend"], "binary_profile_flag")
-        self.assertAlmostEqual(fb["category_pct"][cpu_prof.CAT_PATHFINDING], 40.0, places=1)
-        self.assertAlmostEqual(fb["category_pct"][cpu_prof.CAT_NEURAL], 10.0, places=1)
-
-    def test_spawn_overhead_and_cow_headroom_math(self) -> None:
-        # 600ms cold spawn+load, 40ms/turn -> 30T sim is 1200ms, total cold is 1800ms -> 33.33% overhead
-        # With 2ms CoW fork -> 1202ms -> 1.498x speedup on 30T vs ~1.04x on 360T
-        cow = cpu_prof.compute_spawn_overhead_and_cow_headroom(
-            cold_spawn_and_load_ms=600.0,
-            ms_per_turn=40.0,
-            horizons=(10, 30, 60, 360),
-            cow_fork_est_ms=2.0,
-        )
-        h30 = cow["by_horizon"]["30T"]
-        h360 = cow["by_horizon"]["360T"]
-        self.assertAlmostEqual(h30["overhead_pct"], 33.33, places=1)
-        self.assertAlmostEqual(h30["max_cow_fork_speedup_x"], 1800.0 / 1202.0, places=2)
-        self.assertGreater(h30["max_cow_fork_speedup_x"], h360["max_cow_fork_speedup_x"])
-        self.assertIn("HIGH_VALUE_COW_FORK", cow["recommendation"])
-
-    def test_cli_self_test(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            out_dir = Path(td) / "prof_out"
-            rc = cpu_prof.main(["--self-test", "--out-dir", str(out_dir)])
-            self.assertEqual(rc, 0)
-            summ_p = out_dir / "cpu_profile_summary.json"
-            rep_p = out_dir / "cpu_profile_report.md"
-            self.assertTrue(summ_p.is_file())
-            self.assertTrue(rep_p.is_file())
-            data = json.loads(summ_p.read_text(encoding="utf-8"))
-            self.assertTrue(data["self_test_passed"])
-            self.assertEqual(len(data["scenarios"]), 3)
 
 
 if __name__ == "__main__":

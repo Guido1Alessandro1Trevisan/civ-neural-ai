@@ -3011,6 +3011,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--seats", default="0", help="Comma-separated seats for FC agent (e.g. '0' or '0,1')")
     ap.add_argument("--mirror-seats", action="store_true", help="Evaluate mirrored seats (0 and 1) per seed")
     ap.add_argument("--seed-start", type=int, default=720001)
+    ap.add_argument(
+        "--global-seed-start",
+        type=int,
+        default=None,
+        help="Global seed_start of the full eval panel so sharded runs preserve exact (seed, map) rotation (default: --seed-start)",
+    )
     ap.add_argument("--n-seeds", type=int, default=18)
     ap.add_argument("--turns", type=int, default=360)
     ap.add_argument("--temp", type=float, default=0.0)
@@ -3080,6 +3086,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def assign_map_for_seed(seed: int, maps: Sequence[str], global_seed_start: int) -> str:
+    """Deterministically assign map script from global seed offset `(seed - global_seed_start) % len(maps)`."""
+    if not maps:
+        raise ValueError("maps must be non-empty")
+    return str(maps[(int(seed) - int(global_seed_start)) % len(maps)])
+
+
 def _load_jsonl_rows(path: Path) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
     with open(path, "r", encoding="utf-8", errors="replace") as fp:
@@ -3141,6 +3154,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     # Guard sealed seeds 900001..900036 unless --sealed is explicitly passed
     seeds = list(range(int(args.seed_start), int(args.seed_start) + int(args.n_seeds)))
+    global_seed_start = (
+        int(args.seed_start) if getattr(args, "global_seed_start", None) is None else int(args.global_seed_start)
+    )
     if any(900001 <= s <= 900036 for s in seeds) and not args.sealed:
         raise SystemExit("REFUSING to touch sealed seeds 900001..900036 without --sealed!")
 
@@ -3187,6 +3203,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "maps": maps,
         "seats": seats,
         "seed_start": int(args.seed_start),
+        "global_seed_start": int(global_seed_start),
         "n_seeds": int(args.n_seeds),
         "turns": int(args.turns),
         "temp": float(args.temp),
@@ -3216,8 +3233,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.mode == "fishtest":
         assert champ_cvfc is not None
-        for i, s in enumerate(seeds):
-            mp = maps[i % len(maps)]
+        for s in seeds:
+            mp = assign_map_for_seed(s, maps, global_seed_start)
             if not getattr(args, "skip_h2h", False):
                 # Paired H2H mirrors (6-seat Prince symmetric FFA: Seat 0 vs 5x rival)
                 jobs.append({
@@ -3280,8 +3297,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for arm_name, lbl, wpath in arms:
             for diff in diffs:
                 hcap, hpct, vs_m13 = DIFFICULTY_SPECS[diff]
-                for i, s in enumerate(seeds):
-                    mp = maps[i % len(maps)]
+                for s in seeds:
+                    mp = assign_map_for_seed(s, maps, global_seed_start)
                     for seat in seats:
                         jobs.append({
                             **base_job,

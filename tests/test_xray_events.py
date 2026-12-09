@@ -16,10 +16,6 @@ for _p in (str(REPO_ROOT / "scripts"), str(REPO_ROOT / "src")):
 
 import fc_civ_investigator as inv  # noqa: E402
 import fc_eval  # noqa: E402
-try:
-    import fc_fast_loop as fl  # noqa: E402
-except ModuleNotFoundError:
-    fl = None  # controller-only legacy helper module absent in clean local checkout
 import fc_online_actor_worker as worker  # noqa: E402
 import fc_online_rl as online_rl  # noqa: E402
 
@@ -327,7 +323,7 @@ def test_investigator_renders_xray_milestones_kd_and_resolves_blind_spots(tmp_pa
 
 
 def test_v25_3_engine_profile_wiring_and_artifacts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify v25_3 profile in fc_online_rl, fc_online_actor_worker, fc_fast_loop, and patch/binary presence."""
+    """Verify v25_3 profile in fc_online_rl, fc_online_actor_worker, and patch/binary presence."""
     assert "v25_3" in online_rl.VALID_ENGINE_PROFILES
     assert "v25_3" in worker.VALID_ENGINE_PROFILES
     assert "v25_3" in online_rl.ENGINE_PROFILES
@@ -364,16 +360,6 @@ def test_v25_3_engine_profile_wiring_and_artifacts(tmp_path: Path, monkeypatch: 
     monkeypatch.setattr(online_rl, "ENGINE_PROFILES", patched)
     with pytest.raises(FileNotFoundError, match="v25_3"):
         online_rl.resolve_local_binary_path(str(missing_bin), engine_profile="v25_3")
-
-    # fc_fast_loop v25_3 constants & default balanced36 cache selection
-    if fl is not None:
-        assert fl.BINARY_V25_3.endswith("civ5-headless-fc-pure-v25_3-avx2")
-        assert fl.LOCAL_BINARY_V25_3.name == "civ5-headless-fc-pure-v25_3-avx2"
-        assert fl._select_cached_armd_path(use_v25_3=True).name == "v25_armD_balanced36_cache.jsonl"
-    else:
-        fl_src = (REPO_ROOT / "scripts" / "fc_fast_loop.py").read_text(encoding="utf-8")
-        assert "civ5-headless-fc-pure-v25_3-avx2" in fl_src
-        assert "--v25-3" in fl_src
 
     # Saved patch diff exists everywhere; compiled Linux binary checked when runs/bin is present
     assert (REPO_ROOT / "cpp/patches/v25_3_xray_events.diff").is_file()

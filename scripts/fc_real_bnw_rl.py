@@ -912,6 +912,147 @@ def _resolve_mb_world_len(world_len_t: Optional[Any], idx: Any, l_stored: int) -
     return _snap_world_bucket(int(sub.max().item()), int(l_stored))
 
 
+def build_length_bucketed_minibatches(
+    train_idx_t: Any,
+    world_len_t: Optional[Any],
+    l_world_stored: int,
+    minibatch_size: int,
+    *,
+    cf_group_id: Optional[Any] = None,
+    cf_rank_coef: float = 0.0,
+) -> List[Any]:
+    """Partition `train_idx_t` into homogeneous `{64, 96, 128, 192}` world-length buckets,
+    slice into minibatches within each bucket, and shuffle minibatch order every epoch.
+
+    Guarantees every sample in `train_idx_t` is visited exactly once per epoch while
+    eliminating 9x quadratic attention waste from mixing `L=64` early-game samples with `L=192`.
+    """
+    import torch
+
+    n_tr = int(train_idx_t.shape[0])
+    mb_sz = max(1, int(minibatch_size))
+    if n_tr == 0:
+        return []
+    dev = train_idx_t.device
+    use_cf = (float(cf_rank_coef) > 0.0) and (cf_group_id is not None)
+    if world_len_t is None or int(l_world_stored) <= bm.L_WORLD:
+        if use_cf:
+            perm_local = _grouped_randperm(cf_group_id[train_idx_t])
+        else:
+            perm_local = torch.randperm(n_tr, device=dev)
+        perm = train_idx_t[perm_local]
+        return [perm[s : s + mb_sz] for s in range(0, n_tr, mb_sz)]
+
+    wl_sub = world_len_t[train_idx_t].long()
+    batches: List[Any] = []
+    prev_b = 0
+    last_i = len(VALID_WORLD_BUCKETS) - 1
+    for i, b in enumerate(VALID_WORLD_BUCKETS):
+        if i == 0:
+            mask = wl_sub <= b
+        elif i == last_i:
+            mask = wl_sub > prev_b
+        else:
+            mask = (wl_sub > prev_b) & (wl_sub <= b)
+        prev_b = b
+        b_idx = train_idx_t[mask]
+        n_b = int(b_idx.shape[0])
+        if n_b == 0:
+            continue
+        if use_cf:
+            perm_b = b_idx[_grouped_randperm(cf_group_id[b_idx])]
+        else:
+            perm_b = b_idx[torch.randperm(n_b, device=dev)]
+        for s in range(0, n_b, mb_sz):
+            batches.append(perm_b[s : s + mb_sz])
+
+    if len(batches) > 1:
+        order = torch.randperm(len(batches)).tolist()
+        batches = [batches[j] for j in order]
+    return batches
+
+
+def compute_bptt_chunk_world_buckets(
+    bptt_chunks: Mapping[str, Any],
+    world_len: Optional[Any],
+    l_world_stored: int,
+) -> Optional[np.ndarray]:
+    """Compute per-chunk snapped world-length bucket in `{64, 96, 128, 192}` from chunk max `world_len`."""
+    n_chunks = int(bptt_chunks.get("n_chunks", 0) or 0)
+    if world_len is None or int(l_world_stored) <= bm.L_WORLD or n_chunks <= 0:
+        return None
+    if hasattr(world_len, "detach"):
+        wl_np = world_len.detach().cpu().numpy().astype(np.int64, copy=False)
+    else:
+        wl_np = np.asarray(world_len, dtype=np.int64)
+    burn_in = int(bptt_chunks["burn_in"])
+    window_len = int(bptt_chunks["window_len"])
+    valid_mask = bptt_chunks["valid_mask"]
+    anchor_decision_idx = bptt_chunks["anchor_decision_idx"]
+    turn_dec_offsets = bptt_chunks["turn_dec_offsets"]
+    turn_dec_indices = bptt_chunks["turn_dec_indices"]
+
+    buckets = np.empty((n_chunks,), dtype=np.int64)
+    l_cap = int(l_world_stored)
+    for c in range(n_chunks):
+        max_l = bm.L_WORLD
+        for t in range(window_len):
+            if not valid_mask[c, t]:
+                continue
+            if t < burn_in:
+                anc = int(anchor_decision_idx[c, t])
+                if anc >= 0:
+                    lv = int(wl_np[anc])
+                    if lv > max_l:
+                        max_l = lv
+            else:
+                os_i = int(turn_dec_offsets[c, t, 0])
+                oe_i = int(turn_dec_offsets[c, t, 1])
+                if oe_i > os_i:
+                    lv = int(wl_np[turn_dec_indices[os_i:oe_i]].max())
+                    if lv > max_l:
+                        max_l = lv
+        buckets[c] = _snap_world_bucket(max_l, l_cap)
+    return buckets
+
+
+def build_length_bucketed_bptt_minibatches(
+    chunk_active_dec_counts: Any,
+    chunk_buckets: Optional[np.ndarray],
+    minibatch_size: int,
+) -> List[np.ndarray]:
+    """Pack BPTT chunks into minibatches strictly within each world-length bucket and shuffle minibatch order."""
+    import torch
+
+    counts = np.asarray(chunk_active_dec_counts, dtype=np.int64).reshape(-1)
+    n_chunks = int(counts.shape[0])
+    if n_chunks == 0:
+        return []
+    if chunk_buckets is None:
+        chunk_order = torch.randperm(n_chunks).cpu().numpy()
+        return pack_recurrent_chunk_minibatches(counts, minibatch_size, order=chunk_order)
+
+    cb = np.asarray(chunk_buckets, dtype=np.int64).reshape(-1)
+    if int(cb.shape[0]) != n_chunks:
+        raise ValueError(f"chunk_buckets length {cb.shape[0]} != n_chunks {n_chunks}")
+
+    batches: List[np.ndarray] = []
+    for b in sorted({int(x) for x in cb.tolist()}):
+        cids = np.flatnonzero(cb == b)
+        if cids.size == 0:
+            continue
+        perm = torch.randperm(int(cids.size)).cpu().numpy()
+        cids_shuf = cids[perm]
+        local_batches = pack_recurrent_chunk_minibatches(counts[cids_shuf], minibatch_size)
+        for lb in local_batches:
+            batches.append(cids_shuf[lb])
+
+    if len(batches) > 1:
+        order = torch.randperm(len(batches)).tolist()
+        batches = [batches[j] for j in order]
+    return batches
+
+
 def parse_fct1_with_returns(
     fct1_path: Path,
     G_by_turn: Dict[int, float],
@@ -3887,10 +4028,10 @@ def cmd_train(args: argparse.Namespace) -> int:
         warm_lr = 2e-4 if critic_sidecar_info.get("loaded") else 5e-4
         opt_c = torch.optim.AdamW(critic_params, lr=warm_lr, weight_decay=1e-4, fused=(dev.type == "cuda"))
         model.train()
-        n_tr_warm = int(train_idx_t.shape[0])
-        perm = train_idx_t[torch.randperm(n_tr_warm, device=dev)]
-        for s in range(0, n_tr_warm, args.minibatch_size):
-            idx = perm[s : s + args.minibatch_size]
+        warm_batches = build_length_bucketed_minibatches(
+            train_idx_t, world_len_t, l_world_stored, args.minibatch_size
+        )
+        for idx in warm_batches:
             opt_c.zero_grad(set_to_none=True)
             l_mb = _resolve_mb_world_len(world_len_t, idx, l_world_stored)
             wrel = _unpack_rel_2bit_varlen_gpu(wrel_p[idx], l_src=l_world_stored, l_trim=l_mb)
@@ -4178,29 +4319,6 @@ def cmd_train(args: argparse.Namespace) -> int:
     metrics_jsonl_path = Path(metrics_jsonl_arg) if metrics_jsonl_arg else (out_p.parent / "train_metrics.jsonl")
     tb_writer = create_tb_writer(getattr(args, "tb_dir", ""))
 
-    otel_cm: Any = contextlib.nullcontext()
-    if run_id or trace_id:
-        try:
-            import fc_otel_trace  # noqa: E402
-            _tracer = fc_otel_trace.LabTracer(
-                run_id=run_id or None,
-                trace_id=trace_id or None,
-                service_name="fc_real_bnw_rl.train",
-            )
-            run_id = _tracer.run_id
-            trace_id = _tracer.trace_id
-            otel_cm = _tracer.span(
-                "rl.train",
-                attributes={
-                    "n_samples": N,
-                    "unique_decisions": unique_decisions,
-                    "epochs": int(args.epochs),
-                    "loss": str(args.loss),
-                },
-            )
-        except Exception:
-            otel_cm = contextlib.nullcontext()
-
     if sub12_kl_mult != 1.0 and float(args.ema_kl_coef) <= 0.0:
         print(
             f"[bnw-rl-train] WARN: --sub12-kl-mult={sub12_kl_mult} requested with --ema-kl-coef={args.ema_kl_coef}; "
@@ -4233,6 +4351,7 @@ def cmd_train(args: argparse.Namespace) -> int:
         raise ValueError(f"--bptt-burn-in must be >= 0, got {bptt_burn_in}")
 
     bptt_chunks: Optional[Dict[str, Any]] = None
+    bptt_chunk_buckets: Optional[np.ndarray] = None
     n_bptt_chunks = 0
     if bptt_len > 1 and int(train_idx_t.shape[0]) > 0:
         train_idx_np = train_idx_t.detach().cpu().numpy()
@@ -4262,10 +4381,12 @@ def cmd_train(args: argparse.Namespace) -> int:
             decision_order=bptt_dec_order,
         )
         n_bptt_chunks = int(bptt_chunks["n_chunks"])
+        bptt_chunk_buckets = compute_bptt_chunk_world_buckets(bptt_chunks, world_len_t, l_world_stored)
         print(
             f"[bnw-rl-train] Recurrent BPTT enabled: bptt_len={bptt_len}, burn_in={bptt_burn_in}, "
             f"n_chunks={n_bptt_chunks}, n_turns={bptt_chunks['n_unique_turns']}, "
-            f"n_active_decisions={bptt_chunks['n_active_decisions']}",
+            f"n_active_decisions={bptt_chunks['n_active_decisions']}"
+            + (f", length_bucketed=True" if bptt_chunk_buckets is not None else ""),
             flush=True,
         )
 
@@ -4276,26 +4397,25 @@ def cmd_train(args: argparse.Namespace) -> int:
     best_safe_state: Dict[str, torch.Tensor] = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     best_safe_ep = 0
     try:
-      with otel_cm:
         for ep in range(1, args.epochs + 1):
             pre_ep_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             use_bptt_loop = bptt_len > 1 and bptt_chunks is not None and n_bptt_chunks > 0
             if use_bptt_loop:
                 assert bptt_chunks is not None
-                chunk_order = torch.randperm(n_bptt_chunks).cpu().numpy()
-                step_batches: List[Any] = pack_recurrent_chunk_minibatches(
+                step_batches: List[Any] = build_length_bucketed_bptt_minibatches(
                     bptt_chunks["chunk_active_dec_counts"],
+                    bptt_chunk_buckets,
                     args.minibatch_size,
-                    order=chunk_order,
                 )
             else:
-                if args.cf_rank_coef > 0.0:
-                    perm_local = _grouped_randperm(cf_group_id[train_idx_t])
-                else:
-                    perm_local = torch.randperm(int(train_idx_t.shape[0]), device=dev)
-                perm = train_idx_t[perm_local]
-                N_tr = int(perm.shape[0])
-                step_batches = [perm[s : s + args.minibatch_size] for s in range(0, N_tr, args.minibatch_size)]
+                step_batches = build_length_bucketed_minibatches(
+                    train_idx_t,
+                    world_len_t,
+                    l_world_stored,
+                    args.minibatch_size,
+                    cf_group_id=cf_group_id,
+                    cf_rank_coef=float(args.cf_rank_coef),
+                )
             acc = {
                 "pg": 0.0, "vf": 0.0, "cf": 0.0, "cap_risk": 0.0, "plan_aux": 0.0, "plan_pg": 0.0,
                 "kl": 0.0, "clip": 0.0, "ent": 0.0, "ema_kl": 0.0, "pres": 0.0, "sp": 0.0, "n": 0,

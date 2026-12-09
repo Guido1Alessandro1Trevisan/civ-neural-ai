@@ -508,6 +508,7 @@ def test_lineage_streaming_harvester_lag_filter_hot_reload_and_teardown(tmp_path
 
     init_cvfc = tmp_path / "pi_0000.cvfc"
     init_cvfc.write_bytes(b"INIT_CVFC_ITER0")
+    init_sha = online_rl.sha256_file_full(init_cvfc)
     local_bin = tmp_path / "civ5-headless-fc-pure-v26_varlen-avx2"
     local_bin.write_bytes(b"FAKE_V26_BINARY")
     bin_sha = online_rl.sha256_file_full(local_bin)
@@ -548,6 +549,8 @@ def test_lineage_streaming_harvester_lag_filter_hot_reload_and_teardown(tmp_path
         vm_stop_fn=lambda vm: True,
     )
 
+    ns_dir = remote_root / f"{cfg.lineage_id}_{init_sha[:8]}"
+    iter1_sha = hashlib.sha256(b"CVFC_TRAINED_ITER_1_BYTES" * 100).hexdigest()
     stream_starts: List[str] = []
     stop_commands: List[str] = []
     hot_reload_swaps: List[Tuple[str, int]] = []
@@ -582,23 +585,23 @@ def test_lineage_streaming_harvester_lag_filter_hot_reload_and_teardown(tmp_path
         vm_name = _vm_from_cmd(cmd_list)
         shell_str = cmd_list[-1]
 
-        if "sha256sum" in shell_str and str(local_bin) in shell_str:
+        if "sha256sum" in shell_str and local_bin.name in shell_str:
             return subprocess.CompletedProcess(cmd_list, 0, stdout=bin_sha + "\n", stderr="")
         if "--mode stream" in shell_str:
             stream_starts.append(vm_name)
             # Ensure remote chunks dir exists
-            (remote_root / cfg.lineage_id / "stream" / vm_name / "chunks").mkdir(parents=True, exist_ok=True)
+            (ns_dir / "stream" / vm_name / "chunks").mkdir(parents=True, exist_ok=True)
             return subprocess.CompletedProcess(cmd_list, 0, stdout="42424\n", stderr="")
         if "kill -0 " in shell_str and "echo ALIVE" in shell_str:
             return subprocess.CompletedProcess(cmd_list, 0, stdout="ALIVE\n", stderr="")
         if "touch " in shell_str and "/STOP" in shell_str:
             stop_commands.append(vm_name)
-            stop_p = remote_root / cfg.lineage_id / "stream" / vm_name / "STOP"
+            stop_p = ns_dir / "stream" / vm_name / "STOP"
             stop_p.parent.mkdir(parents=True, exist_ok=True)
             stop_p.write_text("", encoding="utf-8")
             return subprocess.CompletedProcess(cmd_list, 0, stdout="", stderr="")
         if "mv -f " in shell_str and "latest.cvfc" in shell_str and "latest.json" in shell_str:
-            hot_dir = remote_root / cfg.lineage_id / "hot_reload"
+            hot_dir = ns_dir / "hot_reload"
             for tmp_c in list(hot_dir.glob("ckpt_*.cvfc.tmp.*")):
                 dst_name = tmp_c.name.split(".tmp.", 1)[0]
                 dst_p = hot_dir / dst_name
@@ -616,7 +619,7 @@ def test_lineage_streaming_harvester_lag_filter_hot_reload_and_teardown(tmp_path
             hot_reload_swaps.append((vm_name, int(meta["policy_iter"])))
             return subprocess.CompletedProcess(cmd_list, 0, stdout="", stderr="")
         if "mv -f " in shell_str and "latest.cvfc" in shell_str:
-            hot_dir = remote_root / cfg.lineage_id / "hot_reload"
+            hot_dir = ns_dir / "hot_reload"
             for tmp_c in list(hot_dir.glob("latest.cvfc.tmp.*")):
                 try:
                     os.replace(str(tmp_c), str(hot_dir / "latest.cvfc"))
@@ -631,7 +634,7 @@ def test_lineage_streaming_harvester_lag_filter_hot_reload_and_teardown(tmp_path
                     p.unlink()
             return subprocess.CompletedProcess(cmd_list, 0, stdout="", stderr="")
         if "ls -1 " in shell_str and "chunk_*.json" in shell_str:
-            cdir = remote_root / cfg.lineage_id / "stream" / vm_name / "chunks"
+            cdir = ns_dir / "stream" / vm_name / "chunks"
             # Lazily emit chunks across polls to prove multi-poll accumulation & lag filtering!
             if vm_name == "civ5-rl-train-1":
                 poll_round["n"] += 1
@@ -640,19 +643,19 @@ def test_lineage_streaming_harvester_lag_filter_hot_reload_and_teardown(tmp_path
                     # Iter 1, Poll 1: deliver 12 decisions (< 20 target -> must accumulate, NOT discard!)
                     _write_test_chunk(
                         cdir, vm_index=0, seq=1, episode_id=101, seed=1_800_001,
-                        n_decisions=12, policy_iter=0, world_len=64, engine_sha256=bin_sha,
+                        n_decisions=12, policy_iter=0, world_len=64, ckpt_sha256=init_sha, engine_sha256=bin_sha,
                     )
                 elif pr == 2:
                     # Iter 1, Poll 2: deliver 14 varlen L=192 decisions -> 12+14=26 >= 20!
                     _write_test_chunk(
                         cdir, vm_index=0, seq=2, episode_id=102, seed=1_800_002,
-                        n_decisions=14, policy_iter=0, world_len=192, engine_sha256=bin_sha,
+                        n_decisions=14, policy_iter=0, world_len=192, ckpt_sha256=init_sha, engine_sha256=bin_sha,
                     )
                 elif pr == 3:
                     # Iter 2: deliver 1 fresh chunk (policy_iter=1) on VM 1
                     _write_test_chunk(
                         cdir, vm_index=0, seq=3, episode_id=103, seed=1_800_003,
-                        n_decisions=22, policy_iter=1, world_len=128, engine_sha256=bin_sha,
+                        n_decisions=22, policy_iter=1, world_len=128, ckpt_sha256=iter1_sha, engine_sha256=bin_sha,
                     )
             found = sorted(str(p) for p in cdir.glob("chunk_*.json"))
             return subprocess.CompletedProcess(cmd_list, 0, stdout="\n".join(found) + ("\n" if found else ""), stderr="")
@@ -702,8 +705,8 @@ def test_lineage_streaming_harvester_lag_filter_hot_reload_and_teardown(tmp_path
     assert {0, 1, 2}.issubset(pushed_iters)
     # Teardown cleanly touched remote STOP file on both VMs before stopping VMs!
     assert sorted(stop_commands) == ["civ5-rl-exp2", "civ5-rl-train-1"]
-    assert (remote_root / cfg.lineage_id / "stream" / "civ5-rl-train-1" / "STOP").is_file()
-    assert (remote_root / cfg.lineage_id / "stream" / "civ5-rl-exp2" / "STOP").is_file()
+    assert (ns_dir / "stream" / "civ5-rl-train-1" / "STOP").is_file()
+    assert (ns_dir / "stream" / "civ5-rl-exp2" / "STOP").is_file()
 
     # Now explicitly test IMPALA/PPO `max_policy_lag=2` staleness filtering on a fresh harvest call!
     lineage.fleet.active_cpu_vms = {
@@ -717,24 +720,24 @@ def test_lineage_streaming_harvester_lag_filter_hot_reload_and_teardown(tmp_path
             **lineage._stream_vm_paths("civ5-rl-train-1"),
         }
     }
-    cdir1 = remote_root / cfg.lineage_id / "stream" / "civ5-rl-train-1" / "chunks"
+    cdir1 = ns_dir / "stream" / "civ5-rl-train-1" / "chunks"
     # Accepted policy is now 5 -> min_allowed = 5 - 2 = 3.
     # Chunk policy_iter=1 (lag=4) and policy_iter=2 (lag=3) MUST be dropped; policy_iter=3 (lag=2) and 5 (lag=0) kept!
     stale1_npz, stale1_json = _write_test_chunk(
         cdir1, vm_index=0, seq=10, episode_id=501, seed=1_850_001,
-        n_decisions=10, policy_iter=1, world_len=64, engine_sha256=bin_sha,
+        n_decisions=10, policy_iter=1, world_len=64, ckpt_sha256=init_sha, engine_sha256=bin_sha,
     )
     stale2_npz, stale2_json = _write_test_chunk(
         cdir1, vm_index=0, seq=11, episode_id=502, seed=1_850_002,
-        n_decisions=10, policy_iter=2, world_len=64, engine_sha256=bin_sha,
+        n_decisions=10, policy_iter=2, world_len=64, ckpt_sha256=init_sha, engine_sha256=bin_sha,
     )
     fresh1_npz, fresh1_json = _write_test_chunk(
         cdir1, vm_index=0, seq=12, episode_id=503, seed=1_850_003,
-        n_decisions=12, policy_iter=3, world_len=64, engine_sha256=bin_sha,
+        n_decisions=12, policy_iter=3, world_len=64, ckpt_sha256=init_sha, engine_sha256=bin_sha,
     )
     fresh2_npz, fresh2_json = _write_test_chunk(
         cdir1, vm_index=0, seq=13, episode_id=504, seed=1_850_004,
-        n_decisions=12, policy_iter=5, world_len=192, engine_sha256=bin_sha,
+        n_decisions=12, policy_iter=5, world_len=192, ckpt_sha256=init_sha, engine_sha256=bin_sha,
     )
     tel_lag = lineage._collect_streaming_iteration_batch(
         iteration=6,
@@ -810,7 +813,7 @@ def test_collect_batch_accumulates_partial_waves_without_discard(tmp_path: Path)
                 shutil.copyfile(src_p, rem_p)
             return subprocess.CompletedProcess(cmd_list, 0, stdout="", stderr="")
         shell_str = cmd_list[-1]
-        if "sha256sum" in shell_str and str(local_bin) in shell_str:
+        if "sha256sum" in shell_str and local_bin.name in shell_str:
             return subprocess.CompletedProcess(cmd_list, 0, stdout=bin_sha + "\n", stderr="")
         if "--mode collect-batch" in shell_str:
             toks = shlex.split(shell_str)
@@ -1275,12 +1278,13 @@ def test_p0_3_bounded_ram_merge_retained_max_l_and_excess_chunk_carryover(tmp_pa
     fleet.active_cpu_vms = {
         "civ5-rl-train-1": {"name": "civ5-rl-train-1", "zone": "us-central1-a", "ip": "10.0.0.1", "worker_cap": 48}
     }
-    rem_cdir = remote_root / cfg.lineage_id / "stream" / "civ5-rl-train-1" / "chunks"
+    init_sha_carry = online_rl.sha256_file_full(init_cvfc)
+    rem_cdir = remote_root / f"{cfg.lineage_id}_{init_sha_carry[:8]}" / "stream" / "civ5-rl-train-1" / "chunks"
     # Deliver 4 chunks of 12 decisions each (= 48 total; first 2 are L=64, last 2 are L=192)
-    _write_test_chunk(rem_cdir, vm_index=0, seq=1, episode_id=6001, seed=1_820_001, n_decisions=12, policy_iter=0, world_len=64, engine_sha256=bin_sha)
-    _write_test_chunk(rem_cdir, vm_index=0, seq=2, episode_id=6002, seed=1_820_002, n_decisions=12, policy_iter=0, world_len=64, engine_sha256=bin_sha)
-    _write_test_chunk(rem_cdir, vm_index=0, seq=3, episode_id=6003, seed=1_820_003, n_decisions=12, policy_iter=0, world_len=192, engine_sha256=bin_sha)
-    _write_test_chunk(rem_cdir, vm_index=0, seq=4, episode_id=6004, seed=1_820_004, n_decisions=12, policy_iter=0, world_len=192, engine_sha256=bin_sha)
+    _write_test_chunk(rem_cdir, vm_index=0, seq=1, episode_id=6001, seed=1_820_001, n_decisions=12, policy_iter=0, world_len=64, ckpt_sha256=init_sha_carry, engine_sha256=bin_sha)
+    _write_test_chunk(rem_cdir, vm_index=0, seq=2, episode_id=6002, seed=1_820_002, n_decisions=12, policy_iter=0, world_len=64, ckpt_sha256=init_sha_carry, engine_sha256=bin_sha)
+    _write_test_chunk(rem_cdir, vm_index=0, seq=3, episode_id=6003, seed=1_820_003, n_decisions=12, policy_iter=0, world_len=192, ckpt_sha256=init_sha_carry, engine_sha256=bin_sha)
+    _write_test_chunk(rem_cdir, vm_index=0, seq=4, episode_id=6004, seed=1_820_004, n_decisions=12, policy_iter=0, world_len=192, ckpt_sha256=init_sha_carry, engine_sha256=bin_sha)
 
     def fake_cmd(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess:
         del kwargs
@@ -1373,7 +1377,8 @@ def test_p0_4_cp_leak_fatal_before_lag_filter_and_waiting_for_decisions(tmp_path
     fleet.active_cpu_vms = {
         "civ5-rl-train-1": {"name": "civ5-rl-train-1", "zone": "us-central1-a", "ip": "10.0.0.1", "worker_cap": 48}
     }
-    rem_cdir = remote_root / cfg.lineage_id / "stream" / "civ5-rl-train-1" / "chunks"
+    init_sha_leak = online_rl.sha256_file_full(init_cvfc)
+    rem_cdir = remote_root / f"{cfg.lineage_id}_{init_sha_leak[:8]}" / "stream" / "civ5-rl-train-1" / "chunks"
     # Case A: Remote STALE chunk (policy_iter=0 while current=5, max_lag=2) with cp_leak=3!
     # Must raise FATAL_CP_LEAK_DETECTED BEFORE lag filtering or remote deletion!
     rem_npz, rem_json = _write_test_chunk(
@@ -1517,8 +1522,9 @@ def test_p1_immutable_hot_reload_and_per_vm_push_retry(tmp_path: Path) -> None:
     }
     fail_vm2_once = {"remaining": 1}
     vm_pushes: List[Tuple[str, int]] = []
-    cdir1 = remote_root / cfg.lineage_id / "stream" / "civ5-rl-train-1" / "chunks"
-    cdir2 = remote_root / cfg.lineage_id / "stream" / "civ5-rl-exp2" / "chunks"
+    hr_ns = f"{cfg.lineage_id}_{online_rl.sha256_file_full(v0)[:8]}"
+    cdir1 = remote_root / hr_ns / "stream" / "civ5-rl-train-1" / "chunks"
+    cdir2 = remote_root / hr_ns / "stream" / "civ5-rl-exp2" / "chunks"
     cdir1.mkdir(parents=True, exist_ok=True)
     cdir2.mkdir(parents=True, exist_ok=True)
 
@@ -1551,7 +1557,7 @@ def test_p1_immutable_hot_reload_and_per_vm_push_retry(tmp_path: Path) -> None:
         if "kill -0 " in sh_s and "echo ALIVE" in sh_s:
             return subprocess.CompletedProcess(cl, 0, stdout="ALIVE\n", stderr="")
         if "mv -f " in sh_s and "latest.json" in sh_s:
-            r_hr = remote_root / cfg.lineage_id / "hot_reload"
+            r_hr = remote_root / hr_ns / "hot_reload"
             for tmp_c in list(r_hr.glob("ckpt_*.cvfc.tmp.*")):
                 try:
                     os.replace(str(tmp_c), str(r_hr / tmp_c.name.split(".tmp.", 1)[0]))
@@ -1597,7 +1603,7 @@ def test_p1_immutable_hot_reload_and_per_vm_push_retry(tmp_path: Path) -> None:
     assert "civ5-rl-exp2" not in lineage._vm_pushed_policy
 
     # Now collect iter 2 -> polling automatically retries pushing policy_iter=1 to civ5-rl-exp2!
-    _write_test_chunk(cdir2, vm_index=1, seq=1, episode_id=8001, seed=2_020_001, n_decisions=12, policy_iter=1, engine_sha256=bin_sha)
+    _write_test_chunk(cdir2, vm_index=1, seq=1, episode_id=8001, seed=2_020_001, n_decisions=12, policy_iter=1, ckpt_sha256=sha1, engine_sha256=bin_sha)
     tel = lineage._collect_streaming_iteration_batch(2, lineage.curriculum.current_mix(), v1, current_policy_iter=1)
     assert tel.decisions == 12
     assert lineage._vm_pushed_policy["civ5-rl-exp2"] == (1, sha1)
@@ -1675,8 +1681,9 @@ def test_p1_persistent_cursor_and_consumed_chunks_prevent_replay(tmp_path: Path)
     fleet.active_cpu_vms = {
         "civ5-rl-train-1": {"name": "civ5-rl-train-1", "zone": "us-central1-a", "ip": "10.0.0.1", "worker_cap": 48}
     }
-    rem_cdir = remote_root / cfg.lineage_id / "stream" / "civ5-rl-train-1" / "chunks"
-    c1_npz, c1_json = _write_test_chunk(rem_cdir, vm_index=0, seq=1, episode_id=9101, seed=1_890_001, n_decisions=12, policy_iter=0, engine_sha256=bin_sha)
+    replay_sha = online_rl.sha256_file_full(ckpt_p)
+    rem_cdir = remote_root / f"{cfg.lineage_id}_{replay_sha[:8]}" / "stream" / "civ5-rl-train-1" / "chunks"
+    c1_npz, c1_json = _write_test_chunk(rem_cdir, vm_index=0, seq=1, episode_id=9101, seed=1_890_001, n_decisions=12, policy_iter=0, ckpt_sha256=replay_sha, engine_sha256=bin_sha)
 
     rm_fail_first = {"n": 1}
     rm_retries = {"n": 0}
@@ -1733,7 +1740,7 @@ def test_p1_persistent_cursor_and_consumed_chunks_prevent_replay(tmp_path: Path)
 
     # Add fresh chunk 2 on remote disk while chunk 1 is still there -> Iter 2 MUST retry rm on chunk 1,
     # skip re-ingesting chunk 1, and merge ONLY chunk 2!
-    _write_test_chunk(rem_cdir, vm_index=0, seq=2, episode_id=9102, seed=1_890_002, n_decisions=14, policy_iter=0, engine_sha256=bin_sha)
+    _write_test_chunk(rem_cdir, vm_index=0, seq=2, episode_id=9102, seed=1_890_002, n_decisions=14, policy_iter=0, ckpt_sha256=replay_sha, engine_sha256=bin_sha)
     tel2 = lineage._collect_streaming_iteration_batch(2, lineage.curriculum.current_mix(), ckpt_p, current_policy_iter=0)
     assert tel2.decisions == 14
     assert tel2.extra["duplicate_chunks_skipped"] == 1
@@ -1908,4 +1915,62 @@ def test_p1_vm_start_failure_stops_vm_before_releasing_claim(tmp_path: Path) -> 
         fleet.acquire_and_start_gpu(gpu)
     assert events == ["stopped:civ5-rl-train-1", "stopped:civ5-rl-learner-2"]
     assert gpu.name not in online_rl.fc_lab_coord.list_active_claims(claims_dir)
+
+
+def test_council_p0_1_p0_2_p0_5_and_timeout_cp_leak_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify remote binary normalization, dead-VM eviction, cross-run policy_sha filter, and timeout missing_audit safety."""
+    # 1. P0-1: Controller-local /home/guido/civ/runs/bin/... normalizes cleanly to writable /home/guido/civ5-work/bin/...
+    norm_bin = online_rl.validate_remote_binary_path("/home/guido/civ/runs/bin/civ5-headless-fc-pure-v26_varlen-avx2")
+    assert norm_bin == "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v26_varlen-avx2"
+
+    # 2. Live Arm D fix: rc=124 timeout with missing_audit does NOT falsely trip cp_leak, while rc=0 missing_audit DOES!
+    fake_db = tmp_path / "equal.db"
+    fake_db.write_bytes(b"db")
+    fake_lua = tmp_path / "lua"
+    fake_lua.mkdir()
+    fake_bin = tmp_path / "civ5-headless-fc-pure-v26_varlen-avx2"
+    fake_bin.write_bytes(b"bin")
+    fake_ckpt = tmp_path / "pi.cvfc"
+    fake_ckpt.write_bytes(b"ckpt")
+    job = worker.build_jobs_from_mix_spec(
+        {"difficulty_weights": {"king": 1.0}, "map_weights": {"Pangaea": 1.0}},
+        total_games=1, group_k=1, seed_start=1_850_001,
+    )[0]
+
+    def _timeout_run(*_a: Any, **_kw: Any) -> Any:
+        raise subprocess.TimeoutExpired(cmd=["civ5"], timeout=1.0)
+
+    monkeypatch.setattr(worker.subprocess, "run", _timeout_run)
+    res_to = worker.run_one_game_job(
+        job, binary=str(fake_bin), checkpoint=str(fake_ckpt), db_path=str(fake_db), lua_path=str(fake_lua),
+        lua_flags=[], gamma_turn=0.9985, unit_keep_prob=1.0, micro_keep_prob=1.0,
+        engine_profile="v26_varlen",
+    )
+    assert res_to["rc"] == 124
+    assert res_to["ok"] is False
+    assert res_to["cp_leak"] == 0, "Timed-out discarded game must not falsely trigger FATAL_CP_LEAK_DETECTED"
+
+    monkeypatch.setattr(worker.subprocess, "run", lambda *_a, **_kw: subprocess.CompletedProcess(["civ5"], 0, stdout="", stderr=""))
+    res_clean_no_audit = worker.run_one_game_job(
+        job, binary=str(fake_bin), checkpoint=str(fake_ckpt), db_path=str(fake_db), lua_path=str(fake_lua),
+        lua_flags=[], gamma_turn=0.9985, unit_keep_prob=1.0, micro_keep_prob=1.0,
+        engine_profile="v26_varlen",
+    )
+    assert res_clean_no_audit["rc"] == 0
+    assert res_clean_no_audit["cp_leak"] == 1, "Clean rc=0 exit without audit.json must still count as cp_leak=1"
+
+    # 3. P0-5: Experiment-namespaced remote stream dir resolves arch_factorial* grandparent cleanly!
+    fac_work = tmp_path / "arch_factorial_2x2_v9" / "train" / "armD_varlen_bptt8"
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="armD_varlen_bptt8",
+        actor_mode="stream",
+        binary=str(fake_bin),
+        init_cvfc=str(fake_ckpt),
+        work_dir=fac_work,
+        claims_dir=tmp_path / "claims",
+        dry_run=True,
+    )
+    lin = online_rl.OnlineRLLineage(cfg, enable_remote_staging=False)
+    assert lin._stream_run_namespace() == "arch_factorial_2x2_v9/armD_varlen_bptt8"
+
 

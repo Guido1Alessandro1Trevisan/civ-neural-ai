@@ -22,7 +22,7 @@ Any coding or ML agent working in this repository **MUST follow these rules auto
 ## 1. Slim Single-Stack Architecture
 
 - **Unified Policy (`PureCivFormer` / `.cvfc v1`):** `src/civ_ai/civ5/models/pure_civformer.py` + `recurrent_plan.py` paired 1-to-1 with header-only C++ inference in `cpp/policy/CivFullControlNet.h` and full-control subsystems `cpp/policy/CivFullControl{Core,Diplo,Empire,Player,Teacher,Units}.h`. Supports fixed `L=64` and `v26_varlen` dynamic entity scaling (`64/96/128/192`) + recurrent `[MEM]`/`[PLAN]` BPTT.
-- **Training & Evaluation:** `src/civ_ai/civ5/training/{fc_rl_learner.py,fc_gpu_rl_trainer.py,rl_methodology_fixes.py,fc_rl_ops.py,fct1_stream_reader.py,pure_civformer_bc.py}`, `scripts/fc_real_bnw_rl.py`, `scripts/fc_online_rl.py`, `scripts/fc_eval.py`, `scripts/fc_eval_fleet.py`, `scripts/debug_gameplay_forensics.py`, and `src/civ_ai/civ5/eval/{stats_ci.py,run_manifest.py}`.
+- **Training & Evaluation:** `src/civ_ai/civ5/training/{fc_gpu_rl_trainer.py,fast_gpu_trainer.py,rl_methodology_fixes.py,fc_rl_ops.py,fct1_stream_reader.py,pure_civformer_bc.py}`, `scripts/fc_fleet_catalog.py`, `scripts/fc_real_bnw_rl.py`, `scripts/fc_online_rl.py`, `scripts/fc_eval.py`, `scripts/fc_eval_fleet.py`, `scripts/debug_gameplay_forensics.py`, and `src/civ_ai/civ5/eval/{stats_ci.py,run_manifest.py}`.
 
 ---
 
@@ -49,7 +49,7 @@ python3 scripts/fc_referee_audit.py --check-ceilings
 ## 4. Hardware Saturation, Cloud & Repo Hygiene
 
 - **Throughput:** Keep GPU rollout loops CUDA-Graph-compatible (preallocated SoA tensors, in-place async reset). Run CPU headless DLL games in `/dev/shm` with `libmimalloc` (`LD_PRELOAD`). Keep Mac/Windows C++ builds strictly deterministic SSE4.1 non-FMA (`-mno-popcnt`); gate AVX2+FMA3 strictly behind `CIV5_TRAIN_AVX2` on Linux.
-- **Never Scale Down Compute or Shrink Approved Budget:** Never lower the owner-approved budget (`$750`), raise the reserve floor above `$20`, or serialize multi-arm runs when Spot CPU/GPU VMs are free. Saturate the full Spot fleet (`44` CPU VMs / `4,224 vCPUs` / `2,142` physical cores running barrier-free async streaming `--actor-mode stream` + matched US Spot A100 learners, expanding across additional CPU families/regions when needed) and verify `accepted_updates >= 1` on iter 1 (no pre-update rollout kill-switch trap, exact decision cap, atomic per-arm locks, and `CIV5_FC_VARLEN_WORLD` forwarded through eval).
+- **Never Scale Down Compute or Shrink Approved Budget:** Never lower the owner-approved budget (`$750`), raise the reserve floor above `$20`, or serialize multi-arm runs when Spot CPU/GPU VMs are free. Saturate the full Spot fleet (`44` CPU VMs / `4,212 vCPUs` / `2,136` physical cores running barrier-free async streaming `--actor-mode stream` + matched US Spot A100 learners, expanding across additional CPU families/regions when needed) and verify `accepted_updates >= 1` on iter 1 (no pre-update rollout kill-switch trap, exact decision cap, atomic per-arm locks, and `CIV5_FC_VARLEN_WORLD` forwarded through eval).
 - **Immutable Milestones & Local Install Safety:** Never overwrite `weights/milestones/*`. Never modify `~/Library/Application Support/Sid Meier's Civilization 5/` unless explicitly asked.
 - **Hard `$0/hr` Cloud Teardown:** Immediately after downloading artifacts, delete temporary burst VMs, stop all remaining VMs across all zones, and verify `0 RUNNING` + `0 STOPPING`.
 - **Clean Git Hygiene:** Never commit binaries (`.cvfc`, `.pt`, `.fct1`, `.dylib`, `build*/`, `weights/**`) or personal paths, IPs, or credentials.

@@ -2470,7 +2470,8 @@ def test_build_burst_gpu_create_cmd_and_claim_before_create(tmp_path: Path) -> N
 
 
 def test_gcloud_teardown_concurrency_capped_at_2(tmp_path: Path) -> None:
-    assert online_rl.GCLOUD_TEARDOWN_MAX_WORKERS == 2
+    assert online_rl.GCLOUD_TEARDOWN_MAX_WORKERS == 6
+    assert online_rl.GCLOUD_STOP_MAX_WORKERS == 6
 
     lock = threading.Lock()
     in_flight = {"cur": 0, "max": 0}
@@ -2490,10 +2491,10 @@ def test_gcloud_teardown_concurrency_capped_at_2(tmp_path: Path) -> None:
         vm_start_fn=lambda vm: (True, "10.0.0.1", ""),
         vm_stop_fn=slow_stop,
     )
-    fleet.acquire_and_start_cpu_fleet(6, online_rl.DEFAULT_CPU_FLEET)
+    fleet.acquire_and_start_cpu_fleet(10, online_rl.DEFAULT_CPU_FLEET)
     res = fleet.stop_and_release_all()
-    assert len(res["stopped_vms"]) == 6
-    assert in_flight["max"] <= 2
+    assert len(res["stopped_vms"]) == 10
+    assert in_flight["max"] <= 6
 
 
 # ============================================================================

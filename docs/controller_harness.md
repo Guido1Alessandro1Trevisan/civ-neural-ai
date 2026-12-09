@@ -46,7 +46,7 @@ Additional durable runtime files:
 
 ## 3. Compute Fleet & Operating Discipline
 
-- **Live Fleet:** 14 Spot CPU VMs (`7× n2d-highcpu-128` + `7× n2d-highcpu-96`, physical cores zero-SMT), A100 learner (`civ5-rl-learner`), L4 parallel lane (`civ5-rl-gpu-v2`).
+- **Live Fleet:** 44 Spot CPU VMs (`4,212` vCPUs / `2,136` physical cores across 11 US+Canada regions, defined in `scripts/fc_fleet_catalog.py`; physical cores zero-SMT), A100 learners (`civ5-rl-learner`), L4 parallel lane (`civ5-rl-gpu-v2`).
 - **Disjoint Ownership:** Always claim VMs via `scripts/fc_lab_coord.py claim` before booting and release/stop unconditionally in `finally:` + `SIGTERM`/`SIGHUP` handlers.
 - **Model Quality:** Use `Model="inherit"` (`Gemini 4 Neon · high`) for all research/engineering subagents; pair with `claude -p` and `codex exec` via `--council` when escalating architectural ceilings.
 

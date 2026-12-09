@@ -851,10 +851,109 @@ def build_engine_env(
     return env
 
 
-def compute_local_physical_cap(requested_workers: int) -> int:
+def _parse_cpu_list_canonical(text: str) -> Tuple[int, ...]:
+    """Parse Linux `thread_siblings_list` strings (e.g. `'0'`, `'0,64'`, `'0-1'`) into sorted ints."""
+    out: List[int] = []
+    for part in str(text or "").strip().split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            bounds = tok.split("-", 1)
+            if bounds[0].strip().isdigit() and bounds[1].strip().isdigit():
+                lo, hi = int(bounds[0].strip()), int(bounds[1].strip())
+                if lo <= hi:
+                    out.extend(range(lo, hi + 1))
+        elif tok.isdigit():
+            out.append(int(tok))
+    return tuple(sorted(set(out)))
+
+
+def _parse_lscpu_physical_cores_local(lscpu_output: str) -> int:
+    """Extract real physical core count from `lscpu` output (returns 0 if unavailable)."""
+    cores_per_socket = 0
+    sockets = 0
+    cpus = 0
+    threads_per_core = 0
+    for line in str(lscpu_output or "").splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        kl = k.strip().lower()
+        val_tok = v.strip().split()[0] if v.strip() else ""
+        if not val_tok.isdigit():
+            continue
+        ival = int(val_tok)
+        if kl == "core(s) per socket":
+            cores_per_socket = ival
+        elif kl == "socket(s)":
+            sockets = ival
+        elif kl == "cpu(s)":
+            cpus = ival
+        elif kl == "thread(s) per core":
+            threads_per_core = ival
+    if cores_per_socket > 0 and sockets > 0:
+        return cores_per_socket * sockets
+    if cpus > 0 and threads_per_core > 0:
+        return max(1, cpus // threads_per_core)
+    return 0
+
+
+def detect_local_physical_cores(
+    *,
+    sys_cpu_root: Optional[Path] = None,
+    lscpu_output: Optional[str] = None,
+    fallback_logical: Optional[int] = None,
+) -> int:
+    """Detect real physical core count via Linux sysfs topology or `lscpu` (fixes non-SMT `t2d-standard-60`)."""
+    if lscpu_output is not None:
+        parsed = _parse_lscpu_physical_cores_local(lscpu_output)
+        if parsed > 0:
+            return parsed
+
+    cpu_root = Path(sys_cpu_root) if sys_cpu_root is not None else Path("/sys/devices/system/cpu")
+    if cpu_root.is_dir():
+        sibling_groups: set[Tuple[int, ...]] = set()
+        try:
+            for sib_path in cpu_root.glob("cpu[0-9]*/topology/thread_siblings_list"):
+                try:
+                    raw = sib_path.read_text(encoding="utf-8").strip()
+                except OSError:
+                    continue
+                grp = _parse_cpu_list_canonical(raw)
+                if grp:
+                    sibling_groups.add(grp)
+        except OSError:
+            sibling_groups.clear()
+        if sibling_groups:
+            return len(sibling_groups)
+
+    if lscpu_output is None and sys_cpu_root is None:
+        try:
+            proc = subprocess.run(["lscpu"], capture_output=True, text=True, timeout=3.0)
+            if proc.returncode == 0 and proc.stdout:
+                parsed = _parse_lscpu_physical_cores_local(proc.stdout)
+                if parsed > 0:
+                    return parsed
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    logical = int(fallback_logical) if fallback_logical is not None else (os.cpu_count() or 1)
+    return max(1, logical // 2) if logical >= 4 else max(1, logical)
+
+
+def compute_local_physical_cap(
+    requested_workers: int,
+    *,
+    sys_cpu_root: Optional[Path] = None,
+    lscpu_output: Optional[str] = None,
+) -> int:
     req = max(1, int(requested_workers))
-    logical = os.cpu_count() or req
-    phys = max(1, logical // 2) if logical >= 4 else logical
+    phys = detect_local_physical_cores(
+        sys_cpu_root=sys_cpu_root,
+        lscpu_output=lscpu_output,
+        fallback_logical=os.cpu_count() or req,
+    )
     return max(1, min(req, phys))
 
 
@@ -1451,7 +1550,7 @@ def run_one_game_job(
         return {
             "ok": bool(rc == 0 and not missing_audit and len(recs) > 0),
             "rc": rc,
-            "cp_leak": max(0, cp_leak) + (1 if missing_audit else 0),
+            "cp_leak": max(0, cp_leak) + (1 if (missing_audit and rc == 0) else 0),
             "missing_audit": missing_audit,
             "difficulty": str(job["difficulty"]),
             "map": str(job["map"]),
@@ -1577,10 +1676,51 @@ def aggregate_telemetry(
     }
 
 
-DEFAULT_STREAM_FLUSH_GAMES: int = 8
-DEFAULT_STREAM_FLUSH_DECISIONS: int = 12_000
-DEFAULT_STREAM_FLUSH_SEC: float = 25.0
+DEFAULT_STREAM_FLUSH_GAMES: int = 16
+DEFAULT_STREAM_FLUSH_DECISIONS: int = 24_000
+DEFAULT_STREAM_FLUSH_SEC: float = 45.0
+DEFAULT_MAX_PENDING_CHUNKS: int = 8
 _CHUNK_JSON_RE = re.compile(r"^chunk_(\d+)_(\d+)\.json$")
+
+
+def _prune_old_hot_reload_ckpts(
+    hr_dir: Path,
+    *,
+    keep_latest: int = 3,
+    protected_names: Optional[Sequence[str]] = None,
+) -> int:
+    """Keep at most `keep_latest` immutable `ckpt_*.cvfc` files in `hr_dir`, protecting any active checkpoints."""
+    if not hr_dir.is_dir():
+        return 0
+    keep_n = max(1, int(keep_latest))
+    protected: set[str] = {str(n) for n in (protected_names or []) if str(n)}
+    latest_link = hr_dir / "latest.cvfc"
+    try:
+        if latest_link.is_symlink():
+            protected.add(Path(os.readlink(str(latest_link))).name)
+    except OSError:
+        pass
+    ckpts: List[Tuple[int, str, Path]] = []
+    try:
+        for p in hr_dir.glob("ckpt_*.cvfc"):
+            try:
+                st = p.stat()
+                ckpts.append((int(st.st_mtime_ns), p.name, p))
+            except OSError:
+                continue
+    except OSError:
+        return 0
+    ckpts.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    removed = 0
+    for idx, (_mt, name, path) in enumerate(ckpts):
+        if idx < keep_n or name in protected:
+            continue
+        try:
+            path.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
 
 
 def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
@@ -1726,6 +1866,8 @@ def run_streaming_actor(
     flush_games: int = DEFAULT_STREAM_FLUSH_GAMES,
     flush_decisions: int = DEFAULT_STREAM_FLUSH_DECISIONS,
     flush_sec: float = DEFAULT_STREAM_FLUSH_SEC,
+    max_pending_chunks: int = DEFAULT_MAX_PENDING_CHUNKS,
+    backpressure_sleep_sec: float = 0.5,
     max_games: int = 0,
     enforce_physical_cap: bool = True,
     game_runner_fn: Optional[Callable[..., Dict[str, Any]]] = None,
@@ -1772,6 +1914,8 @@ def run_streaming_actor(
     eff_flush_games = max(1, int(flush_games))
     eff_flush_decisions = max(1, int(flush_decisions))
     eff_flush_sec = max(0.05, float(flush_sec))
+    eff_max_pending_chunks = max(0, int(max_pending_chunks))
+    eff_bp_sleep = max(0.01, float(backpressure_sleep_sec))
     eff_max_games = max(0, int(max_games))
     eff_group_k = max(1, int(group_k))
     if eff_max_games > 0:
@@ -1838,9 +1982,20 @@ def run_streaming_actor(
     flushed_chunks: List[Dict[str, Any]] = []
     launched_games = 0
     completed_games = 0
+    failed_games = 0
+    backpressure_waits = 0
     total_decisions = 0
     total_cp_leak = 0
     sample_reported = False
+    last_hr_sig: Optional[Tuple[int, str]] = None
+
+    def _pending_chunk_count() -> int:
+        if eff_max_pending_chunks <= 0 or not chunks_dir.is_dir():
+            return 0
+        try:
+            return sum(1 for p in chunks_dir.iterdir() if p.name.endswith(".json") and not p.name.startswith("."))
+        except OSError:
+            return 0
 
     def _refill_jobs(cur_mix: Mapping[str, Any]) -> None:
         nonlocal next_seed, next_seed_idx
@@ -1971,18 +2126,32 @@ def run_streaming_actor(
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=worker_cap) as ex:
             def _submit_up_to_cap() -> None:
-                nonlocal launched_games
+                nonlocal launched_games, last_hr_sig
                 while (
                     len(in_flight) < worker_cap
                     and not _stop_requested()
                     and (eff_max_games <= 0 or launched_games < eff_max_games)
                 ):
+                    if eff_max_pending_chunks > 0 and _pending_chunk_count() >= eff_max_pending_chunks:
+                        break
                     hr = resolve_hot_reload_checkpoint(
                         default_ckpt_p,
                         hot_reload_dir=hr_dir,
                         default_mix_spec=mix_spec,
                         sha_cache=sha_cache,
                     )
+                    hr_sig = (
+                        int(hr["policy_iter"]),
+                        json.dumps(hr["mix_spec"], sort_keys=True, separators=(",", ":")),
+                    )
+                    if last_hr_sig is not None and hr_sig != last_hr_sig:
+                        # Clear queued jobs from prior policy_iter or curriculum mix immediately
+                        pending_jobs.clear()
+                        if hr_dir is not None:
+                            active_ckpts = [Path(str(m["checkpoint"])).name for m in in_flight.values()]
+                            active_ckpts.append(Path(str(hr["checkpoint"])).name)
+                            _prune_old_hot_reload_ckpts(hr_dir, keep_latest=3, protected_names=active_ckpts)
+                    last_hr_sig = hr_sig
                     if not pending_jobs:
                         _refill_jobs(hr["mix_spec"])
                     job = pending_jobs.pop(0)
@@ -2009,9 +2178,31 @@ def run_streaming_actor(
                     }
                     launched_games += 1
 
+            if hr_dir is not None:
+                _prune_old_hot_reload_ckpts(hr_dir, keep_latest=3, protected_names=[default_ckpt_p.name])
+
             _submit_up_to_cap()
 
-            while in_flight:
+            while True:
+                if not in_flight:
+                    if _stop_requested() or (eff_max_games > 0 and launched_games >= eff_max_games):
+                        break
+                    # Paused under pending-chunk backpressure: flush aged buckets and wait briefly for pulls
+                    now_bp = time.monotonic()
+                    to_flush_bp = [
+                        p_iter
+                        for p_iter, b in list(buckets.items())
+                        if len(b["games"]) >= eff_flush_games
+                        or b["decisions"] >= eff_flush_decisions
+                        or (now_bp - float(b["first_ts"])) >= eff_flush_sec
+                    ]
+                    for p_iter in sorted(to_flush_bp):
+                        _flush_bucket(p_iter)
+                    backpressure_waits += 1
+                    time.sleep(eff_bp_sleep)
+                    _submit_up_to_cap()
+                    continue
+
                 now = time.monotonic()
                 wait_timeout = 0.5
                 for b in buckets.values():
@@ -2028,7 +2219,17 @@ def run_streaming_actor(
                     meta = in_flight.pop(fut)
                     # Refill the vacated core BEFORE packing/flushing to keep 100% core saturation
                     _submit_up_to_cap()
-                    res = fut.result()
+                    try:
+                        res = fut.result()
+                    except Exception as exc:
+                        failed_games += 1
+                        print(
+                            f"[fc_online_actor_worker] WARN: streaming game future failed "
+                            f"(failed_games={failed_games}, policy_iter={meta.get('policy_iter')}): "
+                            f"{type(exc).__name__}: {exc}",
+                            flush=True,
+                        )
+                        continue
                     recs = res.pop("recs", [])
                     p_iter = int(meta["policy_iter"])
                     b = buckets.get(p_iter)
@@ -2089,6 +2290,8 @@ def run_streaming_actor(
         "worker_cap": int(worker_cap),
         "launched_games": int(launched_games),
         "games_completed": int(completed_games),
+        "failed_games": int(failed_games),
+        "backpressure_waits": int(backpressure_waits),
         "decisions": int(total_decisions),
         "cp_leak": int(total_cp_leak),
         "chunks_flushed": len(flushed_chunks),
@@ -2117,6 +2320,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--flush-games", type=int, default=DEFAULT_STREAM_FLUSH_GAMES)
     ap.add_argument("--flush-decisions", type=int, default=DEFAULT_STREAM_FLUSH_DECISIONS)
     ap.add_argument("--flush-sec", type=float, default=DEFAULT_STREAM_FLUSH_SEC)
+    ap.add_argument(
+        "--max-pending-chunks",
+        type=int,
+        default=DEFAULT_MAX_PENDING_CHUNKS,
+        help="Backpressure limit on unpulled .json chunks in chunks/ before pausing new game launches (0 = unlimited)",
+    )
     ap.add_argument("--group-k", type=int, default=4)
     ap.add_argument("--seed-base", type=int, default=DEFAULT_ONLINE_SEED_BASE)
     ap.add_argument("--iteration", type=int, default=int(os.environ.get("CIV5_ONLINE_ITER", "1")))
@@ -2181,6 +2390,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             flush_games=int(args.flush_games),
             flush_decisions=int(args.flush_decisions),
             flush_sec=float(args.flush_sec),
+            max_pending_chunks=int(args.max_pending_chunks),
             max_games=int(args.max_games),
         )
         print(json.dumps(summary, separators=(",", ":")), flush=True)

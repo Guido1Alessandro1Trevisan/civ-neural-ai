@@ -43,6 +43,7 @@ our 14 Spot CPU VMs (`n2d-highcpu-128` / `n2d-highcpu-96`), and warm GPU learner
 from __future__ import annotations
 
 import argparse
+import atexit
 from collections import deque
 import concurrent.futures
 import contextlib
@@ -51,15 +52,18 @@ import datetime
 import fcntl
 import gc
 import hashlib
+import io
 import json
 import math
 import os
 import random
+import re
 import shlex
 import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -194,9 +198,9 @@ VALID_MODES: Tuple[str, ...] = ("curriculum_ladder", "selfplay_league", "bold_es
 VALID_ACTOR_MODES: Tuple[str, ...] = ("stream", "batch")
 DEFAULT_ACTOR_MODE_CLI: str = "stream"
 DEFAULT_MAX_POLICY_LAG: int = 2
-DEFAULT_STREAM_FLUSH_GAMES: int = 8
-DEFAULT_STREAM_FLUSH_DECISIONS: int = 12_000
-DEFAULT_STREAM_FLUSH_SEC: float = 25.0
+DEFAULT_STREAM_FLUSH_GAMES: int = 16
+DEFAULT_STREAM_FLUSH_DECISIONS: int = 24_000
+DEFAULT_STREAM_FLUSH_SEC: float = 45.0
 DEFAULT_STREAM_POLL_SEC: float = 8.0
 DEFAULT_STREAM_COLLECT_TIMEOUT_SEC: float = 1800.0
 VALID_TRAINER_BACKENDS: Tuple[str, ...] = ("fast_single_process", "real_bnw_rl")
@@ -249,7 +253,8 @@ L4_BURST_CANDIDATES: Tuple[Tuple[str, str, float, bool], ...] = (
 GCLOUD_START_TIMEOUT_SEC = 180.0
 GCLOUD_DESCRIBE_TIMEOUT_SEC = 60.0
 GCLOUD_STOP_TIMEOUT_SEC = 180.0
-GCLOUD_TEARDOWN_MAX_WORKERS = 2
+GCLOUD_TEARDOWN_MAX_WORKERS = 6
+GCLOUD_STOP_MAX_WORKERS = GCLOUD_TEARDOWN_MAX_WORKERS
 SSH_READY_TIMEOUT_SEC = 90.0
 GPU_SSH_READY_TIMEOUT_SEC = 240.0
 SSH_TIMEOUT_SEC = 120.0
@@ -270,7 +275,7 @@ PROTECTED_ARTIFACT_NAMES: Tuple[str, ...] = (
 DEFAULT_TOTAL_BUDGET_USD = 750.0
 DEFAULT_BUDGET_RESERVE_USD = 20.0
 DEFAULT_CPU_VM_HOURLY_USD = 0.58
-DEFAULT_GPU_VM_HOURLY_USD = 3.67
+DEFAULT_GPU_VM_HOURLY_USD = 1.10
 DEFAULT_MAX_CONSECUTIVE_ROLLBACKS = 3
 
 # Frozen Arm D patterns that frontier VGS must NEVER silently target once pi_k advances.
@@ -353,7 +358,7 @@ DEFAULT_GPU_VMS: Dict[str, VMNode] = {
         "us-central1-a",
         vcpus=12,
         threads_per_core=2,
-        hourly_usd=3.67,
+        hourly_usd=1.10,
         kind="gpu",
         machine_type="a2-highgpu-1g",
     ),
@@ -362,7 +367,7 @@ DEFAULT_GPU_VMS: Dict[str, VMNode] = {
         "us-central1-b",
         vcpus=12,
         threads_per_core=2,
-        hourly_usd=3.67,
+        hourly_usd=1.10,
         kind="gpu",
         machine_type="a2-highgpu-1g",
     ),
@@ -371,7 +376,7 @@ DEFAULT_GPU_VMS: Dict[str, VMNode] = {
         "us-central1-c",
         vcpus=12,
         threads_per_core=2,
-        hourly_usd=3.67,
+        hourly_usd=1.10,
         kind="gpu",
         machine_type="a2-highgpu-1g",
     ),
@@ -380,7 +385,7 @@ DEFAULT_GPU_VMS: Dict[str, VMNode] = {
         "us-central1-b",
         vcpus=12,
         threads_per_core=2,
-        hourly_usd=3.67,
+        hourly_usd=1.10,
         kind="gpu",
         machine_type="a2-highgpu-1g",
     ),
@@ -450,7 +455,11 @@ def resolve_engine_profile(engine_profile: Optional[str] = None, binary: str = "
 
 
 def validate_remote_binary_path(binary: str) -> str:
-    """Reject volatile `/dev/shm` binary paths (must reside in persistent `/home/guido/civ5-work/bin`)."""
+    """Reject volatile `/dev/shm` binary paths and normalize remote target paths into persistent `PERSISTENT_BIN_DIR`.
+
+    Prevents `Permission denied` on Spot VMs where `/home/guido/civ` is owned by `root:root 755`,
+    while keeping `resolve_local_binary_path()` reading the controller's local binary from `REPO_ROOT/runs/bin/<name>`.
+    """
     raw = str(binary or DEFAULT_BINARY).strip()
     if not raw:
         return DEFAULT_BINARY
@@ -459,7 +468,30 @@ def validate_remote_binary_path(binary: str) -> str:
         raise ValueError(
             f"Refusing volatile /dev/shm binary path {raw!r}; stage binaries under persistent {PERSISTENT_BIN_DIR}/"
         )
-    return raw
+    persistent_prefix = PERSISTENT_BIN_DIR.rstrip("/") + "/"
+    if norm.startswith(persistent_prefix):
+        return norm
+    # Preserve existing local temp-dir binaries used by local test harnesses
+    tmp_roots = (
+        "/tmp/",
+        "/private/tmp/",
+        "/var/folders/",
+        "/private/var/folders/",
+        os.path.normpath(tempfile.gettempdir()).rstrip("/") + "/",
+    )
+    repo_runs_bin = os.path.normpath(str(REPO_ROOT / "runs" / "bin")).rstrip("/") + "/"
+    is_repo_or_home_civ = (
+        norm.startswith("/home/guido/civ/")
+        or norm.startswith("runs/bin/")
+        or raw.startswith("runs/bin/")
+        or norm.startswith(repo_runs_bin)
+    )
+    if not is_repo_or_home_civ and any(norm.startswith(tr) for tr in tmp_roots) and Path(norm).is_file():
+        return raw
+    bname = Path(norm).name
+    if not bname:
+        return DEFAULT_BINARY
+    return f"{PERSISTENT_BIN_DIR.rstrip('/')}/{bname}"
 
 
 def _detect_binary_profile_tag(binary: str) -> Optional[str]:
@@ -2395,6 +2427,12 @@ def _ssh_base(ip: str) -> List[str]:
         "ServerAliveInterval=30",
         "-o",
         "ServerAliveCountMax=3",
+        "-o",
+        "ControlMaster=auto",
+        "-o",
+        "ControlPersist=600",
+        "-o",
+        "ControlPath=/tmp/civ5_rl_ssh_%C",
         f"guido@{ip}",
     ]
 
@@ -2413,6 +2451,12 @@ def _scp_base() -> List[str]:
         "StrictHostKeyChecking=no",
         "-o",
         "ConnectTimeout=15",
+        "-o",
+        "ControlMaster=auto",
+        "-o",
+        "ControlPersist=600",
+        "-o",
+        "ControlPath=/tmp/civ5_rl_ssh_%C",
     ]
 
 
@@ -2980,9 +3024,8 @@ def parse_cpu_vm_spec(
         if node.name not in seen:
             preferred.append(node)
             seen.add(node.name)
-    # Append remaining fleet nodes as automatic backfill pool
-    backfill = [vm for vm in fleet if vm.name not in seen]
-    return len(preferred), preferred + backfill
+    # Explicit VM shard list: do NOT append other fleet nodes so sibling arms NEVER steal each other's VMs!
+    return len(preferred), preferred
 
 
 def parse_gpu_vm_spec(spec: str) -> Optional[VMNode]:
@@ -3043,7 +3086,7 @@ def _probe_running_vm_ip(
     sleep_fn: Callable[[float], None] = time.sleep,
     clock_fn: Callable[[], float] = time.monotonic,
 ) -> Tuple[bool, str]:
-    """Return `(True, ip)` iff `vm` is already RUNNING with a live external IP and responsive sshd."""
+    """Return `(True, ip)` iff `vm` is already RUNNING with a live internal VPC IP (or natIP fallback) and sshd."""
     acct_args = _gcloud_auth_args()
     try:
         d = run_cmd_fn(
@@ -3055,7 +3098,7 @@ def _probe_running_vm_ip(
                 vm.name,
                 f"--zone={vm.zone}",
                 *acct_args,
-                "--format=value(status,networkInterfaces[0].accessConfigs[0].natIP)",
+                "--format=value(status,networkInterfaces[0].networkIP,networkInterfaces[0].accessConfigs[0].natIP)",
             ],
             capture_output=True,
             text=True,
@@ -3065,10 +3108,10 @@ def _probe_running_vm_ip(
         return False, ""
     if d.returncode != 0:
         return False, ""
-    parts = (d.stdout or "").strip().split()
+    parts = [tok.strip() for tok in (d.stdout or "").strip().split() if tok.strip()]
     if len(parts) < 2 or parts[0].upper() != "RUNNING":
         return False, ""
-    ip = parts[1].strip()
+    ip = parts[1]
     if not ip:
         return False, ""
     ssh_ok, _ = wait_for_ssh_ready(
@@ -3528,6 +3571,53 @@ class SpotFleetManager:
             if self.active_gpu_vm is not None:
                 rate += self.active_gpu_vm["node"].hourly_usd
             return rate
+
+    def stop_and_release_vm(self, vm_name: str, *, reason: str = "") -> bool:
+        """Stop and release a single dead/unhealthy CPU VM immediately so it never sits idle burning Spot spend."""
+        del reason
+        with self._lock:
+            info = self.active_cpu_vms.pop(vm_name, None)
+            node = self.started_nodes.pop(vm_name, None)
+            was_burst = vm_name in self.burst_nodes
+            if was_burst:
+                self.burst_nodes.pop(vm_name, None)
+            if node is None and isinstance(info, Mapping):
+                cand_node = info.get("node")
+                if isinstance(cand_node, VMNode):
+                    node = cand_node
+            if node is None:
+                node = self.claimed_nodes.get(vm_name)
+
+        stopped_ok = False
+        if node is not None:
+            if self.dry_run:
+                stopped_ok = True
+            else:
+                try:
+                    if node.is_burst or was_burst:
+                        stopped_ok = bool(_default_vm_delete(node))
+                    else:
+                        stopped_ok = bool(self.vm_stop_fn(node))
+                except Exception:
+                    stopped_ok = False
+            if stopped_ok:
+                with self._lock:
+                    if node.name not in self.stopped_vms:
+                        self.stopped_vms.append(node.name)
+                    if (node.is_burst or was_burst) and node.name not in self.deleted_burst_vms:
+                        self.deleted_burst_vms.append(node.name)
+
+        released_ok = False
+        try:
+            released_ok = bool(fc_lab_coord.release_claim(self.claims_dir, vm_name, owner=self.owner))
+        except Exception:
+            released_ok = False
+        finally:
+            with self._lock:
+                self.claimed_nodes.pop(vm_name, None)
+                if released_ok and vm_name not in self.released_claims:
+                    self.released_claims.append(vm_name)
+        return bool(info is not None or node is not None or released_ok)
 
     def stop_and_release_all(self) -> Dict[str, Any]:
         """Stop lease heartbeat, unconditionally stop started VMs, DELETE burst VMs, and release all leases.
@@ -4166,7 +4256,6 @@ def build_remote_stream_actor_command(
     return (
         f"mkdir -p {shlex.quote(hot_reload_dir)} {shlex.quote(out_dir)}/chunks && "
         f"rm -f {shlex.quote(stop_file)} || exit 1; "
-        f"{mimalloc_shell_prefix()}; "
         f"nohup env {eng_prefix} "
         f"CIV5_FC_BINARY={shlex.quote(eff_binary)} "
         f"CIV5_ACTOR_WORKERS={int(worker_cap)} "
@@ -4407,6 +4496,62 @@ def _parse_last_json_object(text: str) -> Dict[str, Any]:
     return {}
 
 
+_WORKER_BUNDLE_TARBALL_LOCK = threading.Lock()
+_WORKER_BUNDLE_TARBALL_PATH: Optional[Path] = None
+
+
+def _cleanup_worker_bundle_tarball() -> None:
+    global _WORKER_BUNDLE_TARBALL_PATH
+    p = _WORKER_BUNDLE_TARBALL_PATH
+    _WORKER_BUNDLE_TARBALL_PATH = None
+    if p is not None:
+        try:
+            if p.exists():
+                p.unlink()
+        except OSError:
+            pass
+
+
+atexit.register(_cleanup_worker_bundle_tarball)
+
+
+def _get_cached_worker_bundle_tarball() -> Path:
+    """Build and cache a single `.tar.gz` containing `WORKER_BUNDLE_FILES` + package `__init__.py` once per process."""
+    global _WORKER_BUNDLE_TARBALL_PATH
+    with _WORKER_BUNDLE_TARBALL_LOCK:
+        if _WORKER_BUNDLE_TARBALL_PATH is not None and _WORKER_BUNDLE_TARBALL_PATH.is_file():
+            return _WORKER_BUNDLE_TARBALL_PATH
+        tmp_dir = Path(tempfile.gettempdir())
+        dst = tmp_dir / f"civ5_worker_bundle_{os.getpid()}.tar.gz"
+        tmp_dst = tmp_dir / f".civ5_worker_bundle_{os.getpid()}.{threading.get_ident()}.tmp.tar.gz"
+        try:
+            with tarfile.open(str(tmp_dst), "w:gz") as tf:
+                for local_rel, remote_rel in WORKER_BUNDLE_FILES:
+                    src = REPO_ROOT / local_rel
+                    if src.is_file():
+                        tf.add(str(src), arcname=remote_rel)
+                for init_rel in (
+                    "src/civ_ai/__init__.py",
+                    "src/civ_ai/civ5/__init__.py",
+                    "src/civ_ai/civ5/eval/__init__.py",
+                    "src/civ_ai/civ5/training/__init__.py",
+                ):
+                    info = tarfile.TarInfo(name=init_rel)
+                    info.size = 0
+                    info.mode = 0o644
+                    tf.addfile(info, io.BytesIO(b""))
+            os.replace(str(tmp_dst), str(dst))
+        except Exception:
+            try:
+                if tmp_dst.exists():
+                    tmp_dst.unlink()
+            except OSError:
+                pass
+            raise
+        _WORKER_BUNDLE_TARBALL_PATH = dst
+        return dst
+
+
 class OnlineRLLineage:
     """Orchestrates one continuous async online RL lineage with moving anchor & hard safety."""
 
@@ -4463,7 +4608,7 @@ class OnlineRLLineage:
         self._shared_gpu_node: Optional[VMNode] = (
             parse_gpu_vm_spec(config.gpu_vm) if config.shared_gpu_queue else None
         )
-        self._stage_lock = threading.Lock()
+        self._stage_lock = threading.RLock()
         self._staged_cpu_vms: set[str] = set()
         self._cpu_vm_cvfc_sha: Dict[str, str] = {}
         self._vm_pushed_policy: Dict[str, Tuple[int, str]] = {}
@@ -4474,6 +4619,10 @@ class OnlineRLLineage:
         self._streaming_vm_index_map: Dict[str, int] = {}
         self._next_streaming_vm_index: int = 0
         self._stale_chunks_dropped_total: int = 0
+        self._foreign_chunks_dropped_total: int = 0
+        self._vm_health: Dict[str, Dict[str, Any]] = {}
+        self._last_push_errors: Dict[str, str] = {}
+        self._known_policy_shas: set[str] = set()
         self._batch_accum: Dict[int, Dict[str, Any]] = {}
         self.consumed_chunks_path: Path = self.work_dir / "consumed_chunks.json"
         self._consumed_chunks: Dict[str, Dict[str, Any]] = self._load_consumed_chunks()
@@ -4522,8 +4671,94 @@ class OnlineRLLineage:
         self.val_losses: List[float] = []
         self.escalation_alerts: List[Dict[str, Any]] = []
         self.league_pool: List[str] = [str(init_path)]
+        self._register_known_policy_sha(self.init_cvfc)
         if config.resume and self.manifest_path.is_file():
             self._load_resume_state()
+        for ckpt_p in (self.init_cvfc, self.current_cvfc, self.anchor_cvfc, self.prev_cvfc):
+            self._register_known_policy_sha(ckpt_p)
+
+    def _register_known_policy_sha(self, path_or_sha: Optional[Union[str, Path]]) -> str:
+        """Record a valid policy checkpoint SHA-256 belonging to this lineage."""
+        if path_or_sha is None:
+            return ""
+        raw = str(path_or_sha).strip()
+        if not raw:
+            return ""
+        sha = ""
+        if len(raw) == 64 and all(c in "0123456789abcdefABCDEF" for c in raw):
+            sha = raw.lower()
+        else:
+            p = Path(raw)
+            if p.is_file():
+                sha = sha256_file_full(p)
+        if sha:
+            with self._stage_lock:
+                self._known_policy_shas.add(sha)
+        return sha
+
+    def _ensure_vm_health(self, vm_name: str) -> Dict[str, Any]:
+        with self._stage_lock:
+            rec = self._vm_health.get(vm_name)
+            if rec is None:
+                rec = {
+                    "stage_status": "pending",
+                    "last_error": "",
+                    "actor_pid": 0,
+                    "chunks_pulled": 0,
+                    "consecutive_failures": 0,
+                    "consecutive_ssh_failures": 0,
+                    "stocked_out": False,
+                }
+                self._vm_health[vm_name] = rec
+            return rec
+
+    def _snapshot_vm_health(self) -> Dict[str, Dict[str, Any]]:
+        """Build a manifest-safe snapshot of per-VM staging, actor, pull, and stockout health."""
+        snap: Dict[str, Dict[str, Any]] = {}
+        with self._stage_lock:
+            for vn, rec in self._vm_health.items():
+                snap[vn] = {
+                    "stage_status": str(rec.get("stage_status", "pending")),
+                    "last_error": str(rec.get("last_error", "")),
+                    "actor_pid": int(rec.get("actor_pid", 0) or 0),
+                    "chunks_pulled": int(rec.get("chunks_pulled", 0) or 0),
+                    "consecutive_failures": int(rec.get("consecutive_failures", 0) or 0),
+                    "stocked_out": bool(rec.get("stocked_out", False)),
+                }
+        for vn in self.fleet.active_cpu_vms:
+            if vn not in snap:
+                actor_rec = self._streaming_actors.get(vn)
+                snap[vn] = {
+                    "stage_status": "ready" if actor_rec else "pending",
+                    "last_error": "",
+                    "actor_pid": int(actor_rec.get("pid", 0) or 0) if actor_rec else 0,
+                    "chunks_pulled": 0,
+                    "consecutive_failures": 0,
+                    "stocked_out": False,
+                }
+        for entry in list(getattr(self.fleet, "stocked_out", []) or []):
+            tok = str(entry or "")
+            if ":" in tok:
+                vn, err = tok.split(":", 1)
+            else:
+                vn, err = tok, "stockout"
+            vn = vn.strip()
+            if not vn:
+                continue
+            if vn not in snap:
+                snap[vn] = {
+                    "stage_status": "stocked_out",
+                    "last_error": err.strip(),
+                    "actor_pid": 0,
+                    "chunks_pulled": 0,
+                    "consecutive_failures": 0,
+                    "stocked_out": True,
+                }
+            else:
+                snap[vn]["stocked_out"] = True
+                if not snap[vn]["last_error"]:
+                    snap[vn]["last_error"] = err.strip()
+        return snap
 
     def _load_resume_state(self) -> None:
         """Restore lineage state from existing `manifest.json` when `--resume` is set."""
@@ -4581,6 +4816,18 @@ class OnlineRLLineage:
                             break
         if isinstance(data.get("league_pool"), list) and data["league_pool"]:
             self.league_pool = list(data["league_pool"])
+            for lp in self.league_pool:
+                self._register_known_policy_sha(lp)
+        if isinstance(data.get("known_policy_shas"), list):
+            for s in data["known_policy_shas"]:
+                self._register_known_policy_sha(str(s))
+        if isinstance(data.get("streaming_vm_index_map"), Mapping):
+            self._streaming_vm_index_map = {
+                str(k): int(v) for k, v in data["streaming_vm_index_map"].items()
+            }
+            max_idx = max(self._streaming_vm_index_map.values(), default=-1)
+            saved_next = int(data.get("next_streaming_vm_index", max_idx + 1) or (max_idx + 1))
+            self._next_streaming_vm_index = max(saved_next, max_idx + 1)
         if data.get("session_spend_usd") is not None:
             self.session_spend_usd = float(data["session_spend_usd"])
         print(
@@ -4673,6 +4920,11 @@ class OnlineRLLineage:
             },
             "actor_mode": self.config.actor_mode,
             "stale_chunks_dropped_total": int(self._stale_chunks_dropped_total),
+            "foreign_chunks_dropped_total": int(self._foreign_chunks_dropped_total),
+            "streaming_vm_index_map": {str(k): int(v) for k, v in self._streaming_vm_index_map.items()},
+            "next_streaming_vm_index": int(self._next_streaming_vm_index),
+            "known_policy_shas": sorted(self._known_policy_shas),
+            "vm_health": self._snapshot_vm_health(),
             "curriculum": self.curriculum.current_mix().to_dict(),
             "curriculum_mix_spec_json": self.curriculum.to_mix_spec_json(),
             "curriculum_state": self.curriculum.to_state_dict(),
@@ -4781,40 +5033,43 @@ class OnlineRLLineage:
         return verified_sha
 
     def _sync_worker_bundle_to_vm(self, ip: str, vm_name: str) -> str:
-        """Sync `fc_online_actor_worker.py` and its zero-torch helpers to `<remote_work_root>/_worker/`."""
+        """Sync `fc_online_actor_worker.py` and its zero-torch helpers via one cached `.tar.gz` archive."""
         worker_root = f"{self.config.remote_work_root}/_worker"
-        prep_cmd = (
-            f"mkdir -p {shlex.quote(worker_root)}/scripts "
-            f"{shlex.quote(worker_root)}/src/civ_ai/civ5/eval "
-            f"{shlex.quote(worker_root)}/src/civ_ai/civ5/training && "
-            f"touch {shlex.quote(worker_root)}/src/civ_ai/__init__.py "
-            f"{shlex.quote(worker_root)}/src/civ_ai/civ5/__init__.py "
-            f"{shlex.quote(worker_root)}/src/civ_ai/civ5/eval/__init__.py "
-            f"{shlex.quote(worker_root)}/src/civ_ai/civ5/training/__init__.py"
+        bundle_tgz = _get_cached_worker_bundle_tarball()
+        remote_tgz = f"{worker_root}/._worker_bundle_{os.getpid()}_{threading.get_ident()}.tar.gz"
+        mk = self.transfer_cmd_fn(
+            [*_ssh_base(ip), f"mkdir -p {shlex.quote(worker_root)}"],
+            capture_output=True,
+            text=True,
+            timeout=SSH_TIMEOUT_SEC,
+        )
+        if mk.returncode != 0:
+            raise RuntimeError(f"Failed preparing worker dir on {vm_name}: {(mk.stderr or mk.stdout)[:200]}")
+        _scp_to_vm(
+            bundle_tgz,
+            ip,
+            remote_tgz,
+            run_cmd_fn=self.transfer_cmd_fn,
+            timeout=SCP_TIMEOUT_SEC,
+        )
+        unp_cmd = (
+            f"tar -xzf {shlex.quote(remote_tgz)} -C {shlex.quote(worker_root)} && "
+            f"rm -f {shlex.quote(remote_tgz)} && "
+            f"test -f {shlex.quote(worker_root)}/scripts/fc_online_actor_worker.py"
         )
         r = self.transfer_cmd_fn(
-            [*_ssh_base(ip), prep_cmd],
+            [*_ssh_base(ip), unp_cmd],
             capture_output=True,
             text=True,
             timeout=SSH_TIMEOUT_SEC,
         )
         if r.returncode != 0:
-            raise RuntimeError(f"Failed preparing worker dir on {vm_name}: {(r.stderr or r.stdout)[:200]}")
-        for local_rel, remote_rel in WORKER_BUNDLE_FILES:
-            src = REPO_ROOT / local_rel
-            if src.is_file():
-                _scp_to_vm(
-                    src,
-                    ip,
-                    f"{worker_root}/{remote_rel}",
-                    run_cmd_fn=self.transfer_cmd_fn,
-                    timeout=SCP_TIMEOUT_SEC,
-                )
+            raise RuntimeError(f"Failed extracting worker bundle on {vm_name}: {(r.stderr or r.stdout)[:200]}")
         return f"{worker_root}/scripts/fc_online_actor_worker.py"
 
     def _stage_checkpoint_on_cpu_vm(self, ip: str, vm_name: str, current_cvfc: Path) -> str:
-        """Atomically stage `current_cvfc` to `<remote_work_root>/<lineage_id>/hot_reload/latest.cvfc`."""
-        remote_hot_dir = f"{self.config.remote_work_root}/{self.config.lineage_id}/hot_reload"
+        """Atomically stage `current_cvfc` to `<remote_work_root>/<run_ns>/hot_reload/latest.cvfc`."""
+        remote_hot_dir = f"{self.config.remote_work_root}/{self._stream_run_namespace()}/hot_reload"
         remote_cvfc = f"{remote_hot_dir}/latest.cvfc"
         local_sha = sha256_file_short(current_cvfc) or str(current_cvfc)
         with self._stage_lock:
@@ -4843,8 +5098,15 @@ class OnlineRLLineage:
             self._cpu_vm_cvfc_sha[vm_name] = local_sha
         return remote_cvfc
 
-    def _ensure_cpu_vm_staged(self, ip: str, vm_name: str, current_cvfc: Path) -> Tuple[str, str]:
-        """Ensure binary, worker bundle, and `current_cvfc` are staged on a CPU VM."""
+    def _ensure_cpu_vm_staged(
+        self,
+        ip: str,
+        vm_name: str,
+        current_cvfc: Path,
+        *,
+        skip_checkpoint: bool = False,
+    ) -> Tuple[str, str]:
+        """Ensure binary, worker bundle, and (in batch mode) `current_cvfc` are staged on a CPU VM."""
         worker_script = f"{self.config.remote_work_root}/_worker/scripts/fc_online_actor_worker.py"
         with self._stage_lock:
             already_bootstrapped = vm_name in self._staged_cpu_vms
@@ -4853,6 +5115,8 @@ class OnlineRLLineage:
             worker_script = self._sync_worker_bundle_to_vm(ip, vm_name)
             with self._stage_lock:
                 self._staged_cpu_vms.add(vm_name)
+        if skip_checkpoint or self.config.actor_mode == "stream":
+            return worker_script, self._stream_vm_paths(vm_name)["latest_cvfc"]
         remote_cvfc = self._stage_checkpoint_on_cpu_vm(ip, vm_name, current_cvfc)
         return worker_script, remote_cvfc
 
@@ -5117,9 +5381,20 @@ class OnlineRLLineage:
             f"vm={eff_vm or 'local'} iter={int(iteration)} evidence={evidence_path}"
         )
 
+    def _stream_run_namespace(self) -> str:
+        """Derive a run-specific remote directory namespace isolating experiments & init checkpoints."""
+        for anc in (self.work_dir.parent, self.work_dir.parent.parent):
+            anc_clean = re.sub(r"[^A-Za-z0-9._-]+", "_", str(anc.name or "").strip()).strip("_")
+            if anc_clean.startswith("arch_factorial"):
+                return f"{anc_clean}/{self.config.lineage_id}"
+        init_sha8 = sha256_file_full(self.init_cvfc)[:8] if self.init_cvfc.is_file() else ""
+        if init_sha8:
+            return f"{self.config.lineage_id}_{init_sha8}"
+        return self.config.lineage_id
+
     def _stream_vm_paths(self, vm_name: str) -> Dict[str, str]:
         """Canonical remote paths for a persistent streaming actor on `vm_name`."""
-        base = f"{self.config.remote_work_root}/{self.config.lineage_id}"
+        base = f"{self.config.remote_work_root}/{self._stream_run_namespace()}"
         hot_dir = f"{base}/hot_reload"
         stream_dir = f"{base}/stream/{vm_name}"
         return {
@@ -5135,6 +5410,37 @@ class OnlineRLLineage:
             "log_file": f"{stream_dir}/actor.log",
         }
 
+    def _evict_dead_cpu_vm(self, vm_name: str, *, reason: str) -> None:
+        """Stop & release a persistently failing/unreachable CPU VM and clear its cached staging state."""
+        print(
+            f"[fc_online_rl:{self.config.lineage_id}] WARN: evicting dead CPU VM {vm_name} ({reason}); "
+            f"stopping VM and releasing Spot lease.",
+            flush=True,
+        )
+        self.fleet.stop_and_release_vm(vm_name, reason=reason)
+        with self._stage_lock:
+            self._streaming_actors.pop(vm_name, None)
+            self._staged_cpu_vms.discard(vm_name)
+            self._cpu_vm_cvfc_sha.pop(vm_name, None)
+            self._vm_pushed_policy.pop(vm_name, None)
+            self._vm_engine_sha256.pop(vm_name, None)
+            h = self._vm_health.get(vm_name)
+            if h is None:
+                h = {
+                    "stage_status": "evicted",
+                    "last_error": str(reason),
+                    "actor_pid": 0,
+                    "chunks_pulled": 0,
+                    "consecutive_failures": 0,
+                    "consecutive_ssh_failures": 0,
+                    "stocked_out": False,
+                }
+                self._vm_health[vm_name] = h
+            else:
+                h["stage_status"] = "evicted"
+                h["actor_pid"] = 0
+                h["last_error"] = str(reason)
+
     def _allocate_streaming_vm_index(self, vm_name: str) -> int:
         with self._stage_lock:
             if vm_name not in self._streaming_vm_index_map:
@@ -5149,12 +5455,15 @@ class OnlineRLLineage:
         mix: Optional[CurriculumMix] = None,
         *,
         vm_names: Optional[Sequence[str]] = None,
+        errors_out: Optional[Dict[str, str]] = None,
     ) -> Dict[str, bool]:
         """Atomically publish immutable `ckpt_<sha12>.cvfc` + `latest.cvfc` symlink + `latest.json` across CPU VMs."""
         if self.config.dry_run or not self.fleet.active_cpu_vms:
             return {}
         src_cvfc = Path(cvfc_path)
         full_sha = sha256_file_full(src_cvfc) if src_cvfc.is_file() else ""
+        if full_sha:
+            self._register_known_policy_sha(full_sha)
         short_sha = full_sha[:16] if full_sha else str(src_cvfc)
         sha12 = full_sha[:12] if full_sha else f"iter{int(policy_iter):04d}"
         ckpt_name = f"ckpt_{sha12}.cvfc"
@@ -5173,7 +5482,7 @@ class OnlineRLLineage:
         tmp_meta_dir = self.work_dir / "hot_reload"
         tmp_meta_dir.mkdir(parents=True, exist_ok=True)
 
-        def _push_one(vm_name: str, info: Mapping[str, Any]) -> Tuple[str, bool]:
+        def _push_one(vm_name: str, info: Mapping[str, Any]) -> Tuple[str, bool, str]:
             ip = str(info.get("ip", "")).strip()
             paths = self._stream_vm_paths(vm_name)
             hot_dir = paths["hot_reload_dir"]
@@ -5206,7 +5515,8 @@ class OnlineRLLineage:
                     timeout=SSH_TIMEOUT_SEC,
                 )
                 if mk.returncode != 0:
-                    return vm_name, False
+                    err = (mk.stderr or mk.stdout or f"rc={mk.returncode}").strip()[:240]
+                    return vm_name, False, f"mkdir_hot_reload_failed(rc={mk.returncode}):{err}"
                 _scp_to_vm(src_cvfc, ip, rem_immutable_tmp, run_cmd_fn=self.transfer_cmd_fn, timeout=SCP_TIMEOUT_SEC)
                 _scp_to_vm(local_meta, ip, rem_json_tmp, run_cmd_fn=self.transfer_cmd_fn, timeout=SCP_TIMEOUT_SEC)
                 # Publish immutable ckpt_<sha12>.cvfc + legacy latest.cvfc symlink BEFORE atomically swapping latest.json
@@ -5223,13 +5533,15 @@ class OnlineRLLineage:
                     timeout=SSH_TIMEOUT_SEC,
                 )
                 if mv.returncode != 0:
-                    return vm_name, False
+                    err = (mv.stderr or mv.stdout or f"rc={mv.returncode}").strip()[:240]
+                    return vm_name, False, f"atomic_swap_failed(rc={mv.returncode}):{err}"
                 with self._stage_lock:
                     self._cpu_vm_cvfc_sha[vm_name] = short_sha
                     self._vm_pushed_policy[vm_name] = (int(policy_iter), str(full_sha))
-                return vm_name, True
-            except Exception:
-                return vm_name, False
+                    self._last_push_errors.pop(vm_name, None)
+                return vm_name, True, ""
+            except Exception as exc:
+                return vm_name, False, f"{type(exc).__name__}:{exc}"
             finally:
                 try:
                     if local_meta.exists():
@@ -5238,8 +5550,20 @@ class OnlineRLLineage:
                     pass
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(targets))) as ex:
-            for vn, ok in ex.map(lambda item: _push_one(item[0], item[1]), targets):
+            for vn, ok, err_str in ex.map(lambda item: _push_one(item[0], item[1]), targets):
                 results[vn] = ok
+                if not ok:
+                    eff_err = err_str or "hot_reload_push_failed"
+                    with self._stage_lock:
+                        self._last_push_errors[vn] = eff_err
+                        h = self._ensure_vm_health(vn)
+                        h["last_error"] = eff_err
+                    if errors_out is not None:
+                        errors_out[vn] = eff_err
+                    print(
+                        f"[fc_online_rl:{self.config.lineage_id}] WARN: hot-reload push failed on {vn}: {eff_err}",
+                        flush=True,
+                    )
         return results
 
     def _start_streaming_actors(
@@ -5253,10 +5577,13 @@ class OnlineRLLineage:
         """Launch persistent background `fc_online_actor_worker.py --mode stream` on every active CPU VM.
 
         Idempotent: only starts VMs that aren't already running (or auto-restarts dead/backfilled VMs).
+        Retries transient SSH/SCP staging up to 2 times with short backoff, logs every failure loudly,
+        records per-VM health in `manifest.json`, and evicts VMs failing across 2 consecutive checks.
         """
         if self.config.dry_run or not self.fleet.active_cpu_vms:
             return {}
         eff_cvfc = Path(current_cvfc or self.current_cvfc)
+        self._register_known_policy_sha(eff_cvfc)
         eff_mix = mix or self.curriculum.current_mix()
         eff_iter = int(self.accepted_steps if policy_iter is None else policy_iter)
         mix_spec_json = eff_mix.to_mix_spec_json()
@@ -5264,6 +5591,7 @@ class OnlineRLLineage:
 
         vm_items = list(self.fleet.active_cpu_vms.items())
         errors: List[str] = []
+        failed_vms: List[Tuple[str, str]] = []
 
         def _ensure_one(vm_name: str, info: Mapping[str, Any]) -> Tuple[str, Optional[Dict[str, Any]], Optional[str]]:
             ip = str(info.get("ip", "")).strip()
@@ -5291,76 +5619,96 @@ class OnlineRLLineage:
 
             vm_idx = self._allocate_streaming_vm_index(vm_name)
             paths = self._stream_vm_paths(vm_name)
-            try:
-                if self._enable_remote_staging:
-                    worker_script, _ = self._ensure_cpu_vm_staged(ip, vm_name, eff_cvfc)
-                    pushed = self._push_hot_reload_to_actors(
-                        eff_cvfc,
-                        eff_iter,
-                        mix=eff_mix,
-                        vm_names=[vm_name],
-                    )
-                    if not pushed.get(vm_name, False):
-                        return vm_name, None, f"{vm_name}:hot_reload_push_failed"
-                    remote_ckpt = paths["latest_cvfc"]
-                else:
-                    worker_script = f"{self.config.remote_repo_dir}/scripts/fc_online_actor_worker.py"
-                    remote_ckpt = str(eff_cvfc)
-            except Exception as exc:
-                return vm_name, None, f"{vm_name}:stage_error:{type(exc).__name__}:{exc}"
+            max_attempts = 3  # initial + up to 2 transient retries
+            last_err = ""
+            for attempt in range(max_attempts):
+                if attempt > 0:
+                    self.sleep_fn(min(3.0, 1.0 * attempt))
+                try:
+                    if self._enable_remote_staging:
+                        worker_script, _ = self._ensure_cpu_vm_staged(
+                            ip, vm_name, eff_cvfc, skip_checkpoint=True
+                        )
+                        push_errs: Dict[str, str] = {}
+                        pushed = self._push_hot_reload_to_actors(
+                            eff_cvfc,
+                            eff_iter,
+                            mix=eff_mix,
+                            vm_names=[vm_name],
+                            errors_out=push_errs,
+                        )
+                        if not pushed.get(vm_name, False):
+                            detail = push_errs.get(vm_name) or self._last_push_errors.get(vm_name) or "unknown"
+                            last_err = f"{vm_name}:hot_reload_push_failed:{detail}"
+                            continue
+                        remote_ckpt = paths["latest_cvfc"]
+                    else:
+                        worker_script = f"{self.config.remote_repo_dir}/scripts/fc_online_actor_worker.py"
+                        remote_ckpt = str(eff_cvfc)
+                except (FileNotFoundError, ValueError) as exc:
+                    # Non-transient local misconfiguration (e.g. missing local binary or mismatched profile)
+                    return vm_name, None, f"{vm_name}:stage_error:{type(exc).__name__}:{exc}"
+                except Exception as exc:
+                    last_err = f"{vm_name}:stage_error:{type(exc).__name__}:{exc}"
+                    continue
 
-            remote_cmd = build_remote_stream_actor_command(
-                worker_script=worker_script,
-                binary=self.config.binary,
-                checkpoint=remote_ckpt,
-                hot_reload_dir=paths["hot_reload_dir"],
-                out_dir=paths["stream_dir"],
-                stop_file=paths["stop_file"],
-                worker_cap=worker_cap,
-                mix_spec_json=mix_spec_json,
-                lineage_id=self.config.lineage_id,
-                iteration=max(1, self.iteration + 1),
-                vm_index=vm_idx,
-                group_k=self.config.group_k,
-                seed_base=self.config.seed_base,
-                gamma_turn=self.config.gamma,
-                engine_profile=self.config.engine_profile,
-                flush_games=self.config.stream_flush_games,
-                flush_decisions=self.config.stream_flush_decisions,
-                flush_sec=self.config.stream_flush_sec,
-                save_sample_fct1=bool(want_vgs_sample and vm_idx == 0),
-            )
-            try:
-                proc = self.run_cmd_fn(
-                    [*_ssh_base(ip), remote_cmd],
-                    capture_output=True,
-                    text=True,
-                    timeout=SSH_TIMEOUT_SEC,
+                remote_cmd = build_remote_stream_actor_command(
+                    worker_script=worker_script,
+                    binary=self.config.binary,
+                    checkpoint=remote_ckpt,
+                    hot_reload_dir=paths["hot_reload_dir"],
+                    out_dir=paths["stream_dir"],
+                    stop_file=paths["stop_file"],
+                    worker_cap=worker_cap,
+                    mix_spec_json=mix_spec_json,
+                    lineage_id=self.config.lineage_id,
+                    iteration=max(1, self.iteration + 1),
+                    vm_index=vm_idx,
+                    group_k=self.config.group_k,
+                    seed_base=self.config.seed_base,
+                    gamma_turn=self.config.gamma,
+                    engine_profile=self.config.engine_profile,
+                    flush_games=self.config.stream_flush_games,
+                    flush_decisions=self.config.stream_flush_decisions,
+                    flush_sec=self.config.stream_flush_sec,
+                    save_sample_fct1=bool(want_vgs_sample and vm_idx == 0),
                 )
-            except Exception as exc:
-                return vm_name, None, f"{vm_name}:start_stream_error:{type(exc).__name__}:{exc}"
-            if proc.returncode != 0:
-                tail = (proc.stderr or proc.stdout or "").strip()[:200]
-                return vm_name, None, f"{vm_name}:start_stream_rc={proc.returncode}:{tail}"
+                try:
+                    proc = self.run_cmd_fn(
+                        [*_ssh_base(ip), remote_cmd],
+                        capture_output=True,
+                        text=True,
+                        timeout=SSH_TIMEOUT_SEC,
+                    )
+                except Exception as exc:
+                    last_err = f"{vm_name}:start_stream_error:{type(exc).__name__}:{exc}"
+                    continue
+                if proc.returncode != 0:
+                    tail = (proc.stderr or proc.stdout or "").strip()[:200]
+                    last_err = f"{vm_name}:start_stream_rc={proc.returncode}:{tail}"
+                    continue
 
-            pid_val = 0
-            for line in reversed((proc.stdout or "").strip().splitlines()):
-                tok = line.strip()
-                if tok.isdigit():
-                    pid_val = int(tok)
-                    break
-            if pid_val <= 0:
-                tail = (proc.stderr or proc.stdout or "").strip()[:200]
-                return vm_name, None, f"{vm_name}:start_stream_missing_pid:{tail}"
-            rec = {
-                "vm_name": vm_name,
-                "ip": ip,
-                "vm_index": vm_idx,
-                "worker_cap": worker_cap,
-                "pid": pid_val,
-                **paths,
-            }
-            return vm_name, rec, None
+                pid_val = 0
+                for line in reversed((proc.stdout or "").strip().splitlines()):
+                    tok = line.strip()
+                    if tok.isdigit():
+                        pid_val = int(tok)
+                        break
+                if pid_val <= 0:
+                    tail = (proc.stderr or proc.stdout or "").strip()[:200]
+                    last_err = f"{vm_name}:start_stream_missing_pid:{tail}"
+                    continue
+                rec = {
+                    "vm_name": vm_name,
+                    "ip": ip,
+                    "vm_index": vm_idx,
+                    "worker_cap": worker_cap,
+                    "pid": pid_val,
+                    **paths,
+                }
+                return vm_name, rec, None
+
+            return vm_name, None, (last_err or f"{vm_name}:start_stream_failed")
 
         started: Dict[str, Dict[str, Any]] = {}
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(vm_items))) as ex:
@@ -5369,9 +5717,41 @@ class OnlineRLLineage:
                 vn, rec, err = fut.result()
                 if err:
                     errors.append(err)
+                    failed_vms.append((vn, err))
+                    with self._stage_lock:
+                        h = self._ensure_vm_health(vn)
+                        h["stage_status"] = "failed"
+                        h["last_error"] = str(err)
+                        h["actor_pid"] = 0
+                        h["consecutive_failures"] = int(h.get("consecutive_failures", 0) or 0) + 1
+                        cf = h["consecutive_failures"]
+                    print(
+                        f"[fc_online_rl:{self.config.lineage_id}] WARN: actor stage/start failed on {vn} "
+                        f"(consecutive_failures={cf}): {err}",
+                        flush=True,
+                    )
                 if rec is not None:
                     self._streaming_actors[vn] = rec
                     started[vn] = rec
+                    with self._stage_lock:
+                        h = self._ensure_vm_health(vn)
+                        h["stage_status"] = "ready"
+                        h["last_error"] = ""
+                        h["actor_pid"] = int(rec.get("pid", 0) or 0)
+                        h["consecutive_failures"] = 0
+                        h["consecutive_ssh_failures"] = 0
+
+        for vn, err in failed_vms:
+            with self._stage_lock:
+                cf = int(self._ensure_vm_health(vn).get("consecutive_failures", 0) or 0)
+            if cf >= 2:
+                self._evict_dead_cpu_vm(vn, reason=f"consecutive_stage_failures={cf}:{err}")
+
+        if failed_vms or started:
+            try:
+                self.save_manifest_atomic()
+            except Exception:
+                pass
 
         if not started and errors:
             raise RuntimeError(
@@ -5466,6 +5846,8 @@ class OnlineRLLineage:
         max_decisions_cap = max(0, int(self.config.max_decisions_per_update or 0))
         select_target_decisions = max_decisions_cap if max_decisions_cap > 0 else poll_target_decisions
         expected_cvfc_sha = sha256_file_full(Path(current_cvfc)) if Path(current_cvfc).is_file() else ""
+        if expected_cvfc_sha:
+            self._register_known_policy_sha(expected_cvfc_sha)
 
         # Ensure persistent streaming actors are running on every active VM (idempotent)
         self._start_streaming_actors(
@@ -5492,6 +5874,7 @@ class OnlineRLLineage:
         seen_local_json: set[str] = set()
         accumulated_decisions = 0
         stale_chunks_dropped = 0
+        foreign_chunks_dropped = 0
         duplicate_chunks_skipped = 0
         policy_push_retries = 0
         errors: List[str] = []
@@ -5543,6 +5926,7 @@ class OnlineRLLineage:
         if legacy_iter_chunks_dir.is_dir():
             scan_dirs.append(legacy_iter_chunks_dir)
         dropped_stale_ids: List[str] = []
+        dropped_foreign_ids: List[str] = []
         for sdir in scan_dirs:
             for lp_json in sorted(sdir.glob("*.json")):
                 if lp_json.name in seen_local_json:
@@ -5553,7 +5937,7 @@ class OnlineRLLineage:
                         continue
                 except Exception:
                     continue
-                # P0 #4: Fatal cp_leak invariant checked IMMEDIATELY BEFORE lag filter, dedup, or deletion
+                # P0 #4: Fatal cp_leak invariant checked IMMEDIATELY BEFORE lag filter, policy_sha, dedup, or deletion
                 c_leak = int(cmeta.get("cp_leak", 0) or 0)
                 if c_leak > 0:
                     self._raise_fatal_cp_leak(
@@ -5567,6 +5951,25 @@ class OnlineRLLineage:
                 lp_npz = lp_json.with_suffix(".npz")
                 if lp_json.name in self._consumed_chunks:
                     duplicate_chunks_skipped += 1
+                    for dead_p in (lp_json, lp_npz):
+                        try:
+                            if dead_p.exists():
+                                dead_p.unlink()
+                        except OSError:
+                            pass
+                    continue
+                c_sha = str(cmeta.get("ckpt_sha256") or "").strip().lower()
+                with self._stage_lock:
+                    known_shas_snapshot = set(self._known_policy_shas)
+                if c_sha and known_shas_snapshot and c_sha not in known_shas_snapshot:
+                    foreign_chunks_dropped += 1
+                    self._foreign_chunks_dropped_total += 1
+                    dropped_foreign_ids.append(lp_json.name)
+                    print(
+                        f"[fc_online_rl:{self.config.lineage_id}] WARN: dropping foreign local chunk {lp_json.name} "
+                        f"(ckpt_sha256={c_sha[:12]} not in known lineage policy SHAs)",
+                        flush=True,
+                    )
                     for dead_p in (lp_json, lp_npz):
                         try:
                             if dead_p.exists():
@@ -5603,6 +6006,8 @@ class OnlineRLLineage:
 
         if dropped_stale_ids:
             self._mark_chunks_consumed(dropped_stale_ids, iteration=iteration, reason="stale_local")
+        if dropped_foreign_ids:
+            self._mark_chunks_consumed(dropped_foreign_ids, iteration=iteration, reason="foreign_policy_sha_local")
 
         def _poll_one_vm(vm_name: str, info: Mapping[str, Any]) -> Dict[str, Any]:
             ip = str(info.get("ip", "")).strip()
@@ -5612,10 +6017,14 @@ class OnlineRLLineage:
                 "decisions": 0,
                 "stale_dropped": 0,
                 "stale_chunk_ids": [],
+                "foreign_dropped": 0,
+                "foreign_chunk_ids": [],
                 "duplicate_skipped": 0,
+                "ssh_unreachable": False,
                 "error": "",
             }
             if not ip:
+                out["ssh_unreachable"] = True
                 out["error"] = f"{vm_name}:missing_ip"
                 return out
             paths = self._stream_vm_paths(vm_name)
@@ -5627,10 +6036,19 @@ class OnlineRLLineage:
                     text=True,
                     timeout=SSH_TIMEOUT_SEC,
                 )
+            except subprocess.TimeoutExpired as exc:
+                out["ssh_unreachable"] = True
+                out["error"] = f"{vm_name}:list_chunks_timeout:{exc}"
+                return out
             except Exception as exc:
+                out["ssh_unreachable"] = True
                 out["error"] = f"{vm_name}:list_chunks_error:{type(exc).__name__}:{exc}"
                 return out
             if ls_proc.returncode != 0:
+                if int(ls_proc.returncode) == 255:
+                    tail = (ls_proc.stderr or ls_proc.stdout or "").strip()[:160]
+                    out["ssh_unreachable"] = True
+                    out["error"] = f"{vm_name}:ssh_unreachable_rc255:{tail}"
                 return out
 
             rem_jsons = [ln.strip() for ln in (ls_proc.stdout or "").splitlines() if ln.strip().endswith(".json")]
@@ -5671,7 +6089,7 @@ class OnlineRLLineage:
                 if staged_vm_sha and not cmeta.get("engine_sha256"):
                     cmeta["engine_sha256"] = staged_vm_sha
 
-                # P0 #4: Fatal cp_leak invariant checked IMMEDIATELY BEFORE lag filter, deletion, or decision count!
+                # P0 #4: Fatal cp_leak invariant checked IMMEDIATELY BEFORE policy_sha, lag filter, deletion, or decision count!
                 c_leak = int(cmeta.get("cp_leak", 0) or 0)
                 if c_leak > 0:
                     self._raise_fatal_cp_leak(
@@ -5687,6 +6105,28 @@ class OnlineRLLineage:
                 rem_npz = str(cmeta.get("npz_path") or cmeta.get("rl_batch") or "").strip()
                 if not rem_npz and default_rem_npz:
                     rem_npz = default_rem_npz
+
+                # P0 #5: Cross-run foreign policy SHA guard — reject & purge any chunk not from this lineage's known policies
+                c_sha = str(cmeta.get("ckpt_sha256") or "").strip().lower()
+                with self._stage_lock:
+                    known_shas_snapshot = set(self._known_policy_shas)
+                if c_sha and known_shas_snapshot and c_sha not in known_shas_snapshot:
+                    out["foreign_dropped"] += 1
+                    out["foreign_chunk_ids"].append(local_j_name)
+                    print(
+                        f"[fc_online_rl:{self.config.lineage_id}] WARN: purging foreign-policy remote chunk "
+                        f"{vm_name}:{j_base} (ckpt_sha256={c_sha[:12]} not in known lineage policy SHAs)",
+                        flush=True,
+                    )
+                    try:
+                        if local_j_path.exists():
+                            local_j_path.unlink()
+                    except OSError:
+                        pass
+                    rm_ok, rm_err = _remote_rm_files(ip, [rem_json, rem_npz])
+                    if not rm_ok and rm_err:
+                        out["error"] = f"{vm_name}:rm_foreign_failed:{j_base}:{rm_err}"
+                    continue
 
                 # IMPALA/PPO policy-lag staleness filter: drop & purge remote stale chunk cleanly
                 if p_iter < min_allowed_policy_iter:
@@ -5785,13 +6225,41 @@ class OnlineRLLineage:
                 futs = [ex.submit(_poll_one_vm, vn, info) for vn, info in vm_items]
                 for fut in concurrent.futures.as_completed(futs):
                     res = fut.result()
+                    res_vn = str(res["vm_name"])
                     if res["error"]:
                         errors.append(res["error"])
+                    if res.get("ssh_unreachable"):
+                        with self._stage_lock:
+                            h = self._ensure_vm_health(res_vn)
+                            h["consecutive_ssh_failures"] = int(h.get("consecutive_ssh_failures", 0) or 0) + 1
+                            h["consecutive_failures"] = int(h.get("consecutive_failures", 0) or 0) + 1
+                            h["last_error"] = str(res["error"])
+                            ssh_cf = h["consecutive_ssh_failures"]
+                        print(
+                            f"[fc_online_rl:{self.config.lineage_id}] WARN: SSH poll unreachable on {res_vn} "
+                            f"({ssh_cf}/3): {res['error']}",
+                            flush=True,
+                        )
+                        if ssh_cf >= 3:
+                            self._evict_dead_cpu_vm(res_vn, reason=f"ssh_unreachable_3x:{res['error']}")
+                    else:
+                        with self._stage_lock:
+                            h = self._ensure_vm_health(res_vn)
+                            h["consecutive_ssh_failures"] = 0
+                            if res["entries"]:
+                                h["chunks_pulled"] = int(h.get("chunks_pulled", 0) or 0) + len(res["entries"])
                     if res["stale_dropped"] > 0:
                         stale_chunks_dropped += int(res["stale_dropped"])
                         self._stale_chunks_dropped_total += int(res["stale_dropped"])
                     if res["stale_chunk_ids"]:
                         self._mark_chunks_consumed(res["stale_chunk_ids"], iteration=iteration, reason="stale_remote")
+                    if res.get("foreign_dropped", 0) > 0:
+                        foreign_chunks_dropped += int(res["foreign_dropped"])
+                        self._foreign_chunks_dropped_total += int(res["foreign_dropped"])
+                    if res.get("foreign_chunk_ids"):
+                        self._mark_chunks_consumed(
+                            res["foreign_chunk_ids"], iteration=iteration, reason="foreign_policy_sha_remote"
+                        )
                     duplicate_chunks_skipped += int(res["duplicate_skipped"])
                     for entry in res["entries"]:
                         cid = str(entry["chunk_id"])
@@ -5831,6 +6299,7 @@ class OnlineRLLineage:
                     "actor_mode": "stream",
                     "chunks_buffered": len(staged_entries),
                     "stale_chunks_dropped": stale_chunks_dropped,
+                    "foreign_chunks_dropped": foreign_chunks_dropped,
                     "duplicate_chunks_skipped": duplicate_chunks_skipped,
                     "policy_push_retries": policy_push_retries,
                     "errors": errors,
@@ -6007,6 +6476,8 @@ class OnlineRLLineage:
                 "decisions_carried_over": sum(int(e["decisions"]) for e in excess_entries),
                 "stale_chunks_dropped": stale_chunks_dropped,
                 "stale_chunks_dropped_total": int(self._stale_chunks_dropped_total),
+                "foreign_chunks_dropped": foreign_chunks_dropped,
+                "foreign_chunks_dropped_total": int(self._foreign_chunks_dropped_total),
                 "duplicate_chunks_skipped": duplicate_chunks_skipped,
                 "policy_push_retries": policy_push_retries,
                 "policy_iters_seen": policy_iters_seen,
@@ -6576,8 +7047,9 @@ class OnlineRLLineage:
                             float(parsed.get("val_max_sub_kl", 0.0) or 0.0),
                             float(self.thresholds.max_val_sub_kl) + 0.01,
                         )
-                    cleanup_remote_path(gpu_ip, str(remote_iter_dir), run_cmd_fn=self.transfer_cmd_fn)
-                    remote_iter_cleaned = True
+                    remote_iter_cleaned = bool(
+                        cleanup_remote_path(gpu_ip, str(remote_iter_dir), run_cmd_fn=self.transfer_cmd_fn)
+                    )
                 else:
                     produced = Path(remote_survivor) if remote_survivor else out_cvfc
             else:
@@ -6635,8 +7107,9 @@ class OnlineRLLineage:
                             sidecar_pulled_ok = False
                     sidecar_receipt_ok = (not explicit_remote_sidecar) or sidecar_pulled_ok
                     if out_cvfc.is_file() and out_cvfc.stat().st_size > 0 and sidecar_receipt_ok:
-                        cleanup_remote_path(gpu_ip, str(remote_iter_dir), run_cmd_fn=self.transfer_cmd_fn)
-                        remote_iter_cleaned = True
+                        remote_iter_cleaned = bool(
+                            cleanup_remote_path(gpu_ip, str(remote_iter_dir), run_cmd_fn=self.transfer_cmd_fn)
+                        )
                     elif explicit_remote_sidecar and not sidecar_pulled_ok:
                         print(
                             f"[fc_online_rl] WARN: preserving remote {remote_iter_dir} because critic sidecar "
@@ -6924,6 +7397,7 @@ class OnlineRLLineage:
             self.prev_cvfc = step_init_cvfc
             self.current_cvfc = Path(produced_cvfc)
             self.anchor_cvfc = Path(produced_cvfc)
+            self._register_known_policy_sha(self.current_cvfc)
             self.accepted_steps += 1
             if post_tel.val_loss is not None and math.isfinite(float(post_tel.val_loss)):
                 self.val_losses.append(float(post_tel.val_loss))

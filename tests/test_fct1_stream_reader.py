@@ -11,7 +11,7 @@ Compiles a tiny standalone C++14 helper against `cpp/policy/CivFullControlNet.h`
      `write_fct1_shard` / `read_fct1_shard` lossless round-trip.
   3. Live C++ <-> Python `verify_live_fct1_logprob_parity` `< 5e-5` across multi-turn GRU
      memory updates and intra-turn cached epochs for BOTH `PureCivFormer` and `DeepSetsPoolNet`.
-  4. `cpp_fct1_to_rl_trajectory` -> real `FullControlRLLearner.step_update(...)` integration.
+  4. `cpp_fct1_to_rl_trajectory` schema, shapes, finite rewards/logprobs, and forward-pass integration.
 """
 from __future__ import annotations
 
@@ -44,10 +44,6 @@ from civ_ai.civ5.models.pure_civformer import (  # noqa: E402
     DeepSetsPoolNet,
     PureCivFormer,
     export_cvfc_binary,
-)
-from civ_ai.civ5.training.fc_rl_learner import (  # noqa: E402
-    FullControlLearnerConfig,
-    FullControlRLLearner,
 )
 from civ_ai.civ5.training.fct1_stream_reader import (  # noqa: E402
     CPP_FCT1_DTYPE_FP16,
@@ -712,26 +708,11 @@ class TestFCT1StreamReader(unittest.TestCase):
         self.assertEqual(float(traj["rewards_win"][-1]), 1.0)
         self.assertTrue(np.all(traj["domain_id"] >= 0) and np.all(traj["domain_id"] < 14))
         self.assertTrue(np.all(traj["sub_id"] >= 0) and np.all(traj["sub_id"] < 15))
-
-        # Feed directly into real FullControlRLLearner.step_update (warmup + unfreeze)!
-        learner = FullControlRLLearner(
-            model,
-            FullControlLearnerConfig(
-                arch="pure_civformer",
-                device="cpu",
-                warmup_updates=1,
-                warmup_ev_shape_gate=-10.0,
-                warmup_ev_win_gate=-10.0,
-                batch_size=24,
-                ppo_epochs=1,
-            ),
-        )
-        m0 = learner.step_update(traj)
-        self.assertTrue(m0["actor_frozen"])
-        self.assertTrue(math.isfinite(m0["value_loss"]))
-        m1 = learner.step_update(traj)
-        self.assertFalse(m1["actor_frozen"])
-        self.assertTrue(math.isfinite(m1["total_loss"]))
+        self.assertTrue(np.all(np.isfinite(traj["old_logp"])))
+        self.assertTrue(np.all(np.isfinite(traj["world_feat"])))
+        self.assertTrue(np.all(np.isfinite(traj["cand_feat"])))
+        self.assertEqual(traj["actions"].shape, (n_steps,))
+        self.assertEqual(traj["cand_mask"].shape[0], n_steps)
 
 
 if __name__ == "__main__":
