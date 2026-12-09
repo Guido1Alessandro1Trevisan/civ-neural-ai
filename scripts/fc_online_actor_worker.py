@@ -52,7 +52,7 @@ import fc_eval  # noqa: E402
 
 DEFAULT_GAMMA_TURN: float = 0.9985
 PERSISTENT_BIN_DIR: str = "/home/guido/civ5-work/bin"
-VALID_ENGINE_PROFILES: Tuple[str, ...] = ("v24", "v25", "v25_2", "v25_3", "v26_varlen", "v26_space_conv")
+VALID_ENGINE_PROFILES: Tuple[str, ...] = ("v24", "v25", "v25_2", "v25_3", "v26_varlen", "v26_space_conv", "v26_space_conv_r5")
 DEFAULT_ENGINE_PROFILE: str = "v25"
 FCT1_FLAG_VARLEN_WORLD: int = 1
 VALID_WORLD_BUCKETS: Tuple[int, ...] = (64, 96, 128, 192)
@@ -133,6 +133,22 @@ ENGINE_PROFILES: Dict[str, Dict[str, Any]] = {
             "CIV5_FC_V25_SAFE_EMERG_SS": "0",
             "CIV5_FC_VARLEN_WORLD": "1",
             "CIV5_FC_V26_SPACE_CONV": "1",
+        },
+    },
+    "v26_space_conv_r5": {
+        "binary_name": "civ5-headless-fc-pure-v26_varlen-avx2",
+        "remote_binary": f"{PERSISTENT_BIN_DIR}/civ5-headless-fc-pure-v26_varlen-avx2",
+        "local_binary": str(_BASE_ROOT / "runs" / "bin" / "civ5-headless-fc-pure-v26_varlen-avx2"),
+        "env": {
+            "CIV5_FC_V23_INTERFACE": "1",
+            "CIV5_FC_V24_PLAN_PERSIST": "1",
+            "CIV5_FC_V24_PLAN_EMA": "0.15",
+            "CIV5_FC_V24_RIVAL_OBS": "1",
+            "CIV5_FC_V25_NAVAL_ECON": "1",
+            "CIV5_FC_V25_SAFE_EMERG_SS": "0",
+            "CIV5_FC_VARLEN_WORLD": "1",
+            "CIV5_FC_V26_SPACE_CONV": "1",
+            "CIV5_FC_REWARD_V5_SURV": "1",
         },
     },
 }
@@ -320,24 +336,38 @@ def validate_behavior_old_logp(
     }
 
 
+def _is_reward_v5_surv_enabled(g: Optional[Mapping[str, Any]] = None) -> bool:
+    if g is not None and g.get("reward_v5_surv") is not None:
+        return bool(g.get("reward_v5_surv"))
+    ev = str(os.environ.get("CIV5_FC_REWARD_V5_SURV", "") or "").strip().lower()
+    return ev in ("1", "true", "yes", "on")
+
+
 def compute_deity_v4_monotone_episode_reward(g: Mapping[str, Any]) -> float:
     """Pure-Python strictly monotone survival-first + solvent-empire + victory reward (scaled ~[-0.4, +3.25])."""
+    r5_surv = _is_reward_v5_surv_enabled(g)
     end_t = float(g.get("end_turn", 0) or 0)
     cap_lost = bool(g.get("cap_lost", False))
+    official_win = bool(g.get("official_win", g.get("won", False)))
+    non_time_win = bool(g.get("non_time_win", False))
+    cap_loss_t_raw = g.get("cap_loss_turn")
+    cap_loss_t: Optional[float] = float(cap_loss_t_raw) if cap_loss_t_raw is not None else None
+    # R5 fix: measure survival using Seat-0 alive/capital clock, not global game end_turn!
+    surv_t = min(end_t, cap_loss_t) if (r5_surv and cap_lost and cap_loss_t is not None and cap_loss_t > 0.0) else end_t
     surv_end = (not cap_lost) and bool(g.get("term_alive", g.get("alive_end", not cap_lost)))
-    alive_50 = bool(g.get("alive_t50", end_t >= 50 and (not cap_lost or end_t > 50)))
-    alive_100 = bool(g.get("alive_t100", end_t >= 100 and (not cap_lost or end_t > 100)))
-    alive_200 = bool(g.get("alive_t200", end_t >= 200 and (not cap_lost or end_t > 200)))
+    alive_50 = bool(g.get("alive_t50", surv_t >= 50 and (not cap_lost or surv_t > 50)))
+    alive_100 = bool(g.get("alive_t100", surv_t >= 100 and (not cap_lost or surv_t > 100)))
+    alive_200 = bool(g.get("alive_t200", surv_t >= 200 and (not cap_lost or surv_t > 200)))
     snaps = g.get("snapshots") or {}
     s150 = snaps.get("t150") or {}
     if "alive_t150" in g and g.get("alive_t150") is not None:
         alive_150 = bool(g.get("alive_t150"))
     elif s150 and "alive" in s150:
-        alive_150 = bool(end_t >= 150 and int(s150.get("turn", end_t) or 0) >= 145 and bool(s150.get("alive", False)))
+        alive_150 = bool(surv_t >= 150 and int(s150.get("turn", surv_t) or 0) >= 145 and bool(s150.get("alive", False)))
     else:
-        alive_150 = bool(alive_200 or (alive_100 and end_t >= 150 and (not cap_lost or end_t > 150)))
+        alive_150 = bool(alive_200 or (alive_100 and surv_t >= 150 and (not cap_lost or surv_t > 150)))
 
-    r_surv = 0.006 * min(end_t, 250.0)
+    r_surv = 0.006 * min(surv_t, 250.0)
     if alive_100:
         r_surv += 0.45
     if alive_200:
@@ -345,7 +375,10 @@ def compute_deity_v4_monotone_episode_reward(g: Mapping[str, Any]) -> float:
     if surv_end:
         r_surv += 0.35
     if cap_lost:
-        if end_t <= 120:
+        if r5_surv:
+            # Flat -1.20 capital-loss penalty at any turn (prevents late-turn suicide macro!)
+            r_surv -= 1.20
+        elif end_t <= 120:
             r_surv -= 1.20
         elif end_t <= 200:
             r_surv -= 0.70
@@ -362,7 +395,7 @@ def compute_deity_v4_monotone_episode_reward(g: Mapping[str, Any]) -> float:
     t200_sci = float(g.get("t200_sci", (snaps.get("t200") or {}).get("sci", 0)) or 0)
 
     r_emp = 0.0
-    if end_t >= 50 and alive_50:
+    if surv_t >= 50 and alive_50:
         if t50_mil >= 3:
             r_emp += 0.10
         if 5 <= t50_mil <= 7:
@@ -385,7 +418,11 @@ def compute_deity_v4_monotone_episode_reward(g: Mapping[str, Any]) -> float:
     r_emp += min(0.45, 0.15 * caps_taken)
 
     apollo_done = g.get("apollo_done_turn") is not None
-    ss_parts = float(g.get("ss_parts_picked", g.get("ss_parts_added", 0)) or 0)
+    if r5_surv:
+        # R5 fix: pay SS-part shaping strictly on confirmed deliveries (ss_parts_added), not queue picks!
+        ss_parts = float(g.get("ss_parts_added", 0) or 0)
+    else:
+        ss_parts = float(g.get("ss_parts_picked", g.get("ss_parts_added", 0)) or 0)
     if apollo_done:
         r_emp += 0.30
     r_emp += min(0.90, 0.15 * ss_parts)
@@ -402,14 +439,23 @@ def compute_deity_v4_monotone_episode_reward(g: Mapping[str, Any]) -> float:
     surv_gate = 1.0 if alive_200 else (0.5 if alive_150 else 0.0)
     r_solv = 0.0
     if surv_gate > 0.0:
-        surv_frac = min(1.0, max(0.0, end_t / 200.0)) * surv_gate
+        surv_frac = min(1.0, max(0.0, surv_t / 200.0)) * surv_gate
         r_solv = 0.80 * surv_frac * max(0.0, 1.0 - bkr / 60.0)
-        r_pen -= min(0.70, 0.005 * max(0.0, bkr - 25.0)) * surv_gate
+        if r5_surv:
+            # Smooth continuous bankruptcy slope through 25..125T (retains gradient across 97-108T!)
+            r_pen -= 0.70 * min(1.0, max(0.0, (bkr - 25.0) / 100.0)) * surv_gate
+        else:
+            r_pen -= min(0.70, 0.005 * max(0.0, bkr - 25.0)) * surv_gate
+
+    if r5_surv and cap_lost and not official_win:
+        # Gate empire/science/Space/solvency bonuses to 25% when capital is lost so survival dominates!
+        r_emp *= 0.25
+        r_solv *= 0.25
 
     r_win = 0.0
-    if bool(g.get("non_time_win", False)):
+    if non_time_win:
         r_win = 3.00 + 0.50 * max(0.0, (320.0 - end_t) / 100.0)
-    elif bool(g.get("official_win", g.get("won", False))):
+    elif official_win:
         r_win = 1.50
 
     return float(0.30 * (r_surv + r_emp + r_solv + r_pen + r_win))
@@ -477,7 +523,7 @@ def compute_causal_deity_v4_turn_rewards(
             treasury = fc_eval._fv(row, "gold", "treasury", default=1.0)
             gpt = fc_eval._fv(row, "gold_per_turn", "gpt", "net_gpt", default=0.0)
             hap = fc_eval._fv(row, "happiness", default=0.0)
-            if treasury <= 0.0 and gpt < 0.0:
+            if (treasury <= 0.0 and gpt < 0.0) or (_is_reward_v5_surv_enabled() and gpt <= -5.0 and treasury < 50.0):
                 r_t -= 0.0015
             if hap < 0.0:
                 r_t -= 0.0009
@@ -853,14 +899,16 @@ def build_engine_env(
         "MKL_NUM_THREADS": "1",
     }
     env.update(ENGINE_PROFILES[prof]["env"])
-    if prof in ("v25", "v25_2", "v25_3", "v26_varlen", "v26_space_conv"):
+    if prof in ("v25", "v25_2", "v25_3", "v26_varlen", "v26_space_conv", "v26_space_conv_r5"):
         env["CIV5_FC_V25_NAVAL_ECON"] = "1"
-    if prof in ("v25_2", "v25_3", "v26_varlen", "v26_space_conv"):
+    if prof in ("v25_2", "v25_3", "v26_varlen", "v26_space_conv", "v26_space_conv_r5"):
         env["CIV5_FC_V25_SAFE_EMERG_SS"] = "0"
-    if prof in ("v26_varlen", "v26_space_conv"):
+    if prof in ("v26_varlen", "v26_space_conv", "v26_space_conv_r5"):
         env["CIV5_FC_VARLEN_WORLD"] = "1"
-    if prof == "v26_space_conv":
+    if prof in ("v26_space_conv", "v26_space_conv_r5"):
         env["CIV5_FC_V26_SPACE_CONV"] = "1"
+    if prof == "v26_space_conv_r5":
+        env["CIV5_FC_REWARD_V5_SURV"] = "1"
     if include_mimalloc and os.path.exists(MIMALLOC_SO_PATH):
         env["LD_PRELOAD"] = MIMALLOC_SO_PATH
         env["MIMALLOC_ALLOW_LARGE_OS_PAGES"] = "1"
@@ -1068,12 +1116,34 @@ def build_jobs_from_mix_spec(
             if not added:
                 break
 
+        # Interleave difficulties round-robin (including anchors!) so hot-reload queue resets NEVER starve King/Emperor!
+        rem_buckets: Dict[str, List[Tuple[str, str, bool]]] = {d: [] for d in diffs_order}
         rem_diffs: List[str] = []
-        for d in diffs_order:
-            rem_diffs.extend([d] * cnts[d])
+        # Build round-robin difficulty order first so maps distribute evenly across every difficulty
+        cnts_left = dict(cnts)
+        while len(rem_diffs) < rem_seeds:
+            progressed = False
+            for d in diffs_order:
+                if cnts_left.get(d, 0) > 0 and len(rem_diffs) < rem_seeds:
+                    rem_diffs.append(d)
+                    cnts_left[d] -= 1
+                    progressed = True
+            if not progressed:
+                break
         for idx_r, d in enumerate(rem_diffs):
             mp = map_cycle[idx_r % len(map_cycle)] if map_cycle else "Continents.lua"
-            seed_plan.append((d, mp, False))
+            rem_buckets[d].append((d, mp, False))
+
+        # Merge anchor seeds + interleaved non-anchor buckets evenly in round-robin order
+        anchor_queue = list(seed_plan)
+        seed_plan = []
+        queues: List[List[Tuple[str, str, bool]]] = [rem_buckets[d] for d in ("king", "emperor", "deity", "prince") if rem_buckets.get(d)]
+        if anchor_queue:
+            queues.insert(1 if len(queues) >= 1 else 0, anchor_queue)
+        while any(queues):
+            for q in queues:
+                if q:
+                    seed_plan.append(q.pop(0))
 
     eff_temps = [float(x) for x in (temp_schedule or []) if float(x) >= 0.0]
     if not eff_temps:
@@ -1452,9 +1522,13 @@ def run_one_game_job(
         time_win = bool(official_win and vtype == "TIME")
         seat_dows = int(e_info.get("seat_dows", 0) or 0)
 
-        ss_parts = int(sp_info.get("ss_parts_picked", sp_info.get("ss_parts_added", 0)) or 0)
+        ss_parts_picked = int(sp_info.get("ss_parts_picked", 0) or 0)
+        ss_parts_added = int(sp_info.get("ss_parts_added", 0) or 0)
         if official_win and vtype == "SPACE":
-            ss_parts = max(ss_parts, 6)
+            ss_parts_picked = max(ss_parts_picked, 6)
+            ss_parts_added = max(ss_parts_added, 6)
+        ss_parts = ss_parts_picked if ss_parts_picked > 0 else ss_parts_added
+        first_cap_loss_turn = min(cap_capture_turns) if cap_capture_turns else (None if term_alive else end_t)
 
         if nt_win:
             o_cls = 2
@@ -1468,6 +1542,7 @@ def run_one_game_job(
         game_dict = {
             "end_turn": end_t,
             "cap_lost": cap_lost,
+            "cap_loss_turn": first_cap_loss_turn,
             "term_alive": term_alive,
             "alive_t50": alive_50,
             "alive_t100": alive_100,
@@ -1478,6 +1553,7 @@ def run_one_game_job(
             "cities_captured": int(e_info.get("cities_captured", 0) or 0),
             "apollo_done_turn": sp_info.get("apollo_done_turn"),
             "ss_parts_picked": ss_parts,
+            "ss_parts_added": ss_parts_added,
             "bankrupt_turns": bkr,
             "unhappy_turns": unhap,
             "non_time_win": nt_win,

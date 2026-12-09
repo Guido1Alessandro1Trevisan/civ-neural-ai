@@ -84,7 +84,7 @@ import fc_lab_coord  # noqa: E402
 # ============================================================================
 
 PERSISTENT_BIN_DIR = "/home/guido/civ5-work/bin"
-VALID_ENGINE_PROFILES: Tuple[str, ...] = ("v24", "v25", "v25_2", "v25_3", "v26_varlen", "v26_space_conv")
+VALID_ENGINE_PROFILES: Tuple[str, ...] = ("v24", "v25", "v25_2", "v25_3", "v26_varlen", "v26_space_conv", "v26_space_conv_r5")
 DEFAULT_ENGINE_PROFILE = "v25"
 MIMALLOC_SO_PATH = "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"
 DEFAULT_ONLINE_SEED_BASE = 1_600_001
@@ -166,6 +166,22 @@ ENGINE_PROFILES: Dict[str, Dict[str, Any]] = {
             "CIV5_FC_V25_SAFE_EMERG_SS": "0",
             "CIV5_FC_VARLEN_WORLD": "1",
             "CIV5_FC_V26_SPACE_CONV": "1",
+        },
+    },
+    "v26_space_conv_r5": {
+        "binary_name": "civ5-headless-fc-pure-v26_varlen-avx2",
+        "remote_binary": f"{PERSISTENT_BIN_DIR}/civ5-headless-fc-pure-v26_varlen-avx2",
+        "local_binary": str(REPO_ROOT / "runs" / "bin" / "civ5-headless-fc-pure-v26_varlen-avx2"),
+        "env": {
+            "CIV5_FC_V23_INTERFACE": "1",
+            "CIV5_FC_V24_PLAN_PERSIST": "1",
+            "CIV5_FC_V24_PLAN_EMA": "0.15",
+            "CIV5_FC_V24_RIVAL_OBS": "1",
+            "CIV5_FC_V25_NAVAL_ECON": "1",
+            "CIV5_FC_V25_SAFE_EMERG_SS": "0",
+            "CIV5_FC_VARLEN_WORLD": "1",
+            "CIV5_FC_V26_SPACE_CONV": "1",
+            "CIV5_FC_REWARD_V5_SURV": "1",
         },
     },
 }
@@ -541,7 +557,11 @@ def resolve_local_binary_path(
     """
     prof = resolve_engine_profile(engine_profile, binary=binary)
     bin_tag = _detect_binary_profile_tag(binary)
-    if bin_tag is not None and bin_tag != prof and not (bin_tag == "v26_varlen" and prof == "v26_space_conv"):
+    if (
+        bin_tag is not None
+        and bin_tag != prof
+        and not (bin_tag == "v26_varlen" and prof in ("v26_space_conv", "v26_space_conv_r5"))
+    ):
         raise ValueError(
             f"Refusing mismatched binary {binary!r} (detected profile={bin_tag!r}) "
             f"for requested engine_profile={prof!r}"
@@ -1506,11 +1526,12 @@ class CurriculumScheduler:
     """
 
     STAGE_ORDER: Tuple[str, ...] = ("prince_king", "king_emperor", "emperor_deity")
-    VALID_STAGES: Tuple[str, ...] = ("prince_king", "king_breakthrough", "king_emperor", "emperor_deity", "all4_balanced")
+    VALID_STAGES: Tuple[str, ...] = ("prince_king", "king_breakthrough", "king_push", "king_emperor", "emperor_deity", "all4_balanced")
 
     STAGE_TARGET_WEIGHTS: Dict[str, Dict[str, float]] = {
         "prince_king": {"prince": 0.60, "king": 0.40, "emperor": 0.00, "deity": 0.00},
         "king_breakthrough": {"prince": 0.35, "king": 0.55, "emperor": 0.10, "deity": 0.00},
+        "king_push": {"prince": 0.25, "king": 0.55, "emperor": 0.20, "deity": 0.00},
         "king_emperor": {"prince": 0.20, "king": 0.48, "emperor": 0.32, "deity": 0.00},
         "emperor_deity": {"prince": 0.20, "king": 0.00, "emperor": 0.40, "deity": 0.40},
         "all4_balanced": {"prince": 0.35, "king": 0.25, "emperor": 0.20, "deity": 0.20},
@@ -1666,6 +1687,16 @@ class CurriculumScheduler:
                 and (p_wr is None or p_wr >= self.king_breakthrough_prince_floor_wr - 1e-9)
             ):
                 self.stage = "king_emperor"
+                direction = "promote"
+        elif self.stage == "king_push":
+            # Pinned King+Emperor breakthrough stage (never demotes to prince_king; promotes to emperor_deity once mastered)
+            if (
+                k_wr is not None
+                and e_wr is not None
+                and k_wr >= self.king_to_ed_wr - 1e-9
+                and e_wr >= self.emperor_to_ed_wr - 1e-9
+            ):
+                self.stage = "emperor_deity"
                 direction = "promote"
         elif self.stage == "king_emperor":
             if p_wr is not None and p_wr < self.demote_prince_wr - 1e-9:
@@ -3951,6 +3982,7 @@ def build_gpu_learner_command(
     gamma: float = 0.9985,
     gae_lambda: float = 0.99,
     lr: float = 1.2e-5,
+    ent_coef: Optional[float] = None,
     epochs: int = 3,
     loss: str = "ppo",
     vtrace_rho_bar: float = 1.2,
@@ -3994,7 +4026,7 @@ def build_gpu_learner_command(
     if eff_loss not in ("ppo", "cispo", "awr"):
         raise ValueError(f"Invalid loss {loss!r}; expected one of ('ppo', 'cispo', 'awr')")
     ref_arg = frozen_ref_cvfc if (eff_anchor_mode == "dual_anchor" and frozen_ref_cvfc is not None) else anchor_cvfc
-    ent_coef = 0.008 if mode == "bold_escape" else 0.005
+    eff_ent_coef = float(ent_coef) if ent_coef is not None else (0.008 if mode == "bold_escape" else 0.005)
     eff_kl_min = min(float(kl_min), float(ema_kl_coef)) if float(ema_kl_coef) > 0.0 else float(kl_min)
     cmd = [
         python_exe,
@@ -4056,7 +4088,7 @@ def build_gpu_learner_command(
         "--lr",
         f"{float(lr):.6g}",
         "--ent-coef",
-        f"{ent_coef:.6g}",
+        f"{eff_ent_coef:.6g}",
         "--v-win-min",
         f"{float(v_win_min):.6g}",
         "--v-win-max",
@@ -4521,6 +4553,7 @@ class OnlineRLConfig:
     space_coef: float = 0.04
     loss: str = "ppo"
     lr: float = 1.2e-5
+    ent_coef: Optional[float] = None
     epochs: int = 3
     max_sub_kl_stop: float = 0.10
     curriculum_stage: str = "prince_king"
@@ -7308,6 +7341,7 @@ class OnlineRLLineage:
                 gamma=config.gamma,
                 gae_lambda=config.gae_lambda,
                 lr=config.lr,
+                ent_coef=config.ent_coef,
                 epochs=config.epochs,
                 loss=config.loss,
                 max_sub_kl_stop=config.max_sub_kl_stop,
@@ -8256,6 +8290,7 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--space-coef", type=float, default=0.04, help="Space-closing demo bank CE weight (default 0.04)")
     parser.add_argument("--loss", choices=("ppo", "cispo", "awr"), default="ppo", help="Policy loss for real_bnw_rl trainer (default ppo)")
     parser.add_argument("--lr", type=float, default=1.2e-5, help="Learner LR for online RL update (default 1.2e-5)")
+    parser.add_argument("--ent-coef", type=float, default=None, help="Override PPO entropy bonus coef (default mode-based 0.005/0.008)")
     parser.add_argument("--epochs", type=int, default=3, help="Epochs per online RL update (default 3)")
     parser.add_argument("--max-sub-kl-stop", type=float, default=0.10, help="Per-subsystem KL early-stop/rollback ceiling inside trainer (default 0.10)")
     parser.add_argument(
@@ -8424,6 +8459,7 @@ def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
         space_coef=float(getattr(args, "space_coef", 0.04)),
         loss=str(getattr(args, "loss", "ppo") or "ppo"),
         lr=float(getattr(args, "lr", 1.2e-5)),
+        ent_coef=(float(args.ent_coef) if getattr(args, "ent_coef", None) is not None else None),
         epochs=int(getattr(args, "epochs", 3)),
         max_sub_kl_stop=float(getattr(args, "max_sub_kl_stop", 0.10)),
         curriculum_stage=str(getattr(args, "curriculum_stage", "prince_king") or "prince_king"),

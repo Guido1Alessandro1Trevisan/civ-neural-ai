@@ -568,3 +568,84 @@ def test_gpu_train_step_recovers_automatically_from_spot_preemption(tmp_path: Pa
     assert produced == out_cvfc
     assert attempts["n"] == 2
     assert recovered_calls == ["t_gpu_preempt:iter4"]
+
+
+def test_reward_v5_surv_dominates_suicide_macro_and_uses_ss_adds() -> None:
+    import fc_online_actor_worker as worker
+
+    greedy_suicide = {
+        "end_turn": 330,
+        "cap_lost": True,
+        "cap_loss_turn": 240,
+        "term_alive": False,
+        "alive_t50": True,
+        "alive_t100": True,
+        "alive_t150": True,
+        "alive_t200": True,
+        "t200_sci": 300.0,
+        "apollo_done_turn": 235,
+        "ss_parts_picked": 4,
+        "ss_parts_added": 0,
+        "bankrupt_turns": 10,
+        "official_win": False,
+        "non_time_win": False,
+    }
+    cautious_survivor = {
+        "end_turn": 330,
+        "cap_lost": False,
+        "term_alive": True,
+        "alive_t50": True,
+        "alive_t100": True,
+        "alive_t150": True,
+        "alive_t200": True,
+        "t200_sci": 220.0,
+        "apollo_done_turn": 280,
+        "ss_parts_picked": 2,
+        "ss_parts_added": 2,
+        "bankrupt_turns": 20,
+        "official_win": False,
+        "non_time_win": False,
+    }
+    # Under R5, survivor cleanly dominates greedy capital-loss suicide by a wide margin
+    r_suic = worker.compute_deity_v4_monotone_episode_reward({**greedy_suicide, "reward_v5_surv": True})
+    r_surv = worker.compute_deity_v4_monotone_episode_reward({**cautious_survivor, "reward_v5_surv": True})
+    assert r_surv > r_suic + 0.40, f"Expected survivor ({r_surv:.3f}) >> suicide ({r_suic:.3f})"
+
+    # Under R5, ss_parts_picked alone gives 0 bonus; ss_parts_added gives real bonus
+    base_s = {**cautious_survivor, "ss_parts_picked": 5, "ss_parts_added": 0, "reward_v5_surv": True}
+    add_s = {**cautious_survivor, "ss_parts_picked": 5, "ss_parts_added": 3, "reward_v5_surv": True}
+    assert worker.compute_deity_v4_monotone_episode_reward(add_s) > worker.compute_deity_v4_monotone_episode_reward(base_s) + 0.10
+
+    # Under R5, 97 vs 108 bankrupt turns retains continuous slope
+    b97 = {**cautious_survivor, "bankrupt_turns": 97, "reward_v5_surv": True}
+    b108 = {**cautious_survivor, "bankrupt_turns": 108, "reward_v5_surv": True}
+    assert worker.compute_deity_v4_monotone_episode_reward(b97) > worker.compute_deity_v4_monotone_episode_reward(b108) + 0.02
+
+
+def test_king_push_pinned_ent_coef_override_and_interleaved_seed_jobs(tmp_path: Path) -> None:
+    import fc_online_actor_worker as worker
+
+    sched = online_rl.CurriculumScheduler(initial_stage="king_push")
+    mix = sched.update(prince_wr=0.42, king_wr=0.05, emperor_wr=0.0, iteration=2)
+    assert mix.stage == "king_push"
+    assert mix.difficulty_weights["king"] == pytest.approx(0.55)
+    assert mix.difficulty_weights["emperor"] == pytest.approx(0.20)
+
+    cmd = online_rl.build_gpu_learner_command(
+        init_cvfc=tmp_path / "init.cvfc",
+        anchor_cvfc=tmp_path / "anc.cvfc",
+        rl_batch=str(tmp_path / "b.npz"),
+        out_cvfc=tmp_path / "out.cvfc",
+        metrics_json=tmp_path / "m.json",
+        ent_coef=0.0008,
+    )
+    assert cmd[cmd.index("--ent-coef") + 1] == "0.0008"
+
+    jobs = worker.build_jobs_from_mix_spec(
+        json.loads(mix.to_mix_spec_json()),
+        total_games=48,
+        group_k=4,
+        seed_start=2100001,
+    )
+    first_3_diffs = {jobs[0]["difficulty"], jobs[4]["difficulty"], jobs[8]["difficulty"]}
+    assert "king" in first_3_diffs and "emperor" in first_3_diffs and "prince" in first_3_diffs
