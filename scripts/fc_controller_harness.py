@@ -228,11 +228,23 @@ def prune_stale_online_rl_shards(runs_dir: Path, *, min_free_gb: float = 60.0, m
     return {"free_gb": round(free_gb, 2), "pruned_files": pruned, "freed_mb": round(freed / (1024.0 ** 2), 2)}
 
 def is_controller_process_alive(tmux_session: str) -> bool:
-    """Return True iff tmux session exists with a live non-shell process (NEVER scrapes spinners)."""
+    """Return True iff tmux session exists with a live non-shell process or live child under shell (NEVER scrapes spinners)."""
     if _run_cmd(["tmux", "has-session", "-t", tmux_session], timeout=10)[0] != 0:
         return False
-    rc, out, _ = _run_cmd(["tmux", "list-panes", "-t", tmux_session, "-F", "#{pane_dead} #{pane_current_command}"], timeout=10)
-    return rc == 0 and any(len(p) > 1 and p[0] == "0" and p[1].lower() not in SHELL_COMMANDS for p in (l.strip().split(None, 1) for l in out.splitlines()))
+    rc, out, _ = _run_cmd(["tmux", "list-panes", "-t", tmux_session, "-F", "#{pane_dead} #{pane_current_command} #{pane_pid}"], timeout=10)
+    if rc != 0:
+        return False
+    for line in out.splitlines():
+        parts = line.strip().split()
+        if len(parts) < 2 or parts[0] != "0":
+            continue
+        if parts[1].lower() not in SHELL_COMMANDS:
+            return True
+        if len(parts) >= 3 and parts[2].isdigit():
+            c_rc, c_out, _ = _run_cmd(["pgrep", "-P", parts[2]], timeout=10)
+            if c_rc == 0 and c_out.strip():
+                return True
+    return False
 
 def restart_dead_controller(cfg: HarnessConfig) -> bool:
     """Crash-only restart of `agy` pointing to canonical `runs/HANDOFF.md`."""
