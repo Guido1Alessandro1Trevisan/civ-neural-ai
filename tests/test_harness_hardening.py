@@ -323,13 +323,19 @@ def test_fleet_exposes_all_14_spot_vms_and_v22_default() -> None:
         "civ5-rl-big-e2",
         "civ5-rl-big-e4c",
         "civ5-rl-big-w4c",
+        "civ5-rl-n2-c1a",
+        "civ5-rl-n2-e1d",
+        "civ5-rl-n2-e4a",
+        "civ5-rl-n2-w1b",
+        "civ5-rl-n2-w2b",
+        "civ5-rl-n2-w3a",
     }
-    assert len(fleet.DEFAULT_FLEET) == 18
+    assert len(fleet.DEFAULT_FLEET) == 24
     names = [name for name, _zone in fleet.DEFAULT_FLEET]
     zones = [zone for _name, zone in fleet.DEFAULT_FLEET]
     assert set(names) == expected_vms
-    assert len(set(names)) == 18
-    assert len(set(zones)) == 18
+    assert len(set(names)) == 24
+    assert len(set(zones)) >= 18
     assert fleet.DEFAULT_BIN.endswith("civ5-headless-fc-pure-v22-avx2")
     assert "v21" not in fleet.DEFAULT_BIN
 
@@ -430,7 +436,7 @@ def test_fleet_claims_exhausted_starts_and_stops_zero_vms(
         )
     assert started == []
     assert stopped == []
-    assert len(coord.list_active_claims(claims_dir)) == 18
+    assert len(coord.list_active_claims(claims_dir)) == 24
 
 
 # ---------------------------------------------------------------------------

@@ -58,6 +58,12 @@ DEFAULT_FLEET: Tuple[Tuple[str, str], ...] = (
     ("civ5-rl-big-e2", "us-east1-d"),
     ("civ5-rl-big-e4c", "us-east4-c"),
     ("civ5-rl-big-w4c", "us-west4-c"),
+    ("civ5-rl-n2-c1a", "us-central1-a"),
+    ("civ5-rl-n2-e1d", "us-east1-d"),
+    ("civ5-rl-n2-e4a", "us-east4-a"),
+    ("civ5-rl-n2-w1b", "us-west1-b"),
+    ("civ5-rl-n2-w2b", "us-west2-b"),
+    ("civ5-rl-n2-w3a", "us-west3-a"),
 )
 
 VM_MACHINE_TYPES: Dict[str, str] = {
@@ -79,6 +85,12 @@ VM_MACHINE_TYPES: Dict[str, str] = {
     "civ5-rl-big-w4n": "n2-highcpu-96",
     "civ5-rl-big-e5n": "n2-highcpu-96",
     "civ5-rl-big-s1n": "n2-highcpu-96",
+    "civ5-rl-n2-c1a": "n2-highcpu-96",
+    "civ5-rl-n2-e1d": "n2-highcpu-96",
+    "civ5-rl-n2-e4a": "n2-highcpu-96",
+    "civ5-rl-n2-w1b": "n2-highcpu-96",
+    "civ5-rl-n2-w2b": "n2-highcpu-96",
+    "civ5-rl-n2-w3a": "n2-highcpu-96",
 }
 
 MACHINE_TYPE_PHYSICAL_CORES: Dict[str, int] = {

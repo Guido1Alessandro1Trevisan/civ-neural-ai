@@ -288,7 +288,7 @@ class VMNode:
         return compute_physical_worker_cap(self.vcpus, threads_per_core=self.threads_per_core)
 
 
-# All 18 provisioned Spot CPU VMs (~2,080 vCPUs total: 11x n2d-highcpu-128 + 7x n2d-highcpu-96)
+# All 24 provisioned Spot CPU VMs (~2,656 vCPUs total: 11x n2d-highcpu-128 + 13x n2/n2d-highcpu-96)
 DEFAULT_CPU_FLEET: Tuple[VMNode, ...] = (
     VMNode("civ5-rl-train-1", "us-central1-a", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
     VMNode("civ5-rl-exp2", "us-east1-b", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
@@ -308,6 +308,12 @@ DEFAULT_CPU_FLEET: Tuple[VMNode, ...] = (
     VMNode("civ5-rl-big-w4n", "us-west4-b", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2d-highcpu-96"),
     VMNode("civ5-rl-big-e5n", "us-east5-b", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2d-highcpu-96"),
     VMNode("civ5-rl-big-s1n", "us-south1-b", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2d-highcpu-96"),
+    VMNode("civ5-rl-n2-c1a", "us-central1-a", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
+    VMNode("civ5-rl-n2-e1d", "us-east1-d", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
+    VMNode("civ5-rl-n2-e4a", "us-east4-a", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
+    VMNode("civ5-rl-n2-w1b", "us-west1-b", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
+    VMNode("civ5-rl-n2-w2b", "us-west2-b", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
+    VMNode("civ5-rl-n2-w3a", "us-west3-a", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
 )
 
 DEFAULT_GPU_VMS: Dict[str, VMNode] = {
