@@ -1,0 +1,834 @@
+#!/usr/bin/env python3
+"""Build, Benchmark & Gate-0 Verify `v26_varlen` Variable-Length Entity Binary (`64/96/128/192`).
+
+Verifies:
+  1. Checks `civ5-rl-train-1` (preferred) or fallback Debian-12 VM (`civ5-rl-exp3`) is unclaimed
+     and claims it atomically via `scripts/fc_lab_coord.py`.
+  2. Updates `CivFullControlNet.h` on `/home/guido/civ5-work/src-v23-deb12` (verifying `v25_3`
+     X-Ray `CivXrayHooks.h` and cleaned `CivFullControlEmpire.h` are intact) and runs incremental
+     Ninja build -> `runs/bin/civ5-headless-fc-pure-v26_varlen-avx2` (`max_glibc <= (2, 36)` + SHA256).
+  3. Runs paired 3-seed Gate-0 (`s22_pi0001.cvfc`, 220 turns across Pangaea, Continents, Archipelago):
+     - `v25_3` vs `v26_varlen (CIV5_FC_VARLEN_WORLD=0)`: `all_rc0 == True`, `cp_leak == 0`,
+       100% byte-for-byte identical `summary.csv` on every seed!
+     - `v26_varlen (CIV5_FC_VARLEN_WORLD=1)`: `all_rc0 == True`, `cp_leak == 0`, warm-starts
+       existing `s22_pi0001.cvfc` (`2,194,458` floats), activates dynamic `{64,96,128,192}` buckets
+       on real T100-T220 turns, drops enemy-unit overflow to `< 5%`, exports `parity_samples.npz`
+       for C++<->Python `PureCivFormer` `< 1e-3` parity verification across all activated buckets,
+       and measures exact wall-time overhead + C++ AVX2 `EncodeWorld`/`ScoreActions` latency
+       across `L = 64/96/128/192`.
+  4. Unconditionally STOPS the claimed build VM and releases its VM claim in `finally`.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+_CANDIDATE_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = _CANDIDATE_ROOT if (_CANDIDATE_ROOT / "scripts/fc_lab_coord.py").is_file() else Path.cwd()
+for _p in (str(REPO_ROOT / "scripts"), str(REPO_ROOT / "src")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import fc_eval_fleet as fleet  # noqa: E402
+
+OWNER = "track1_v26_varlen_build"
+CLAIM_TTL = 2400
+CANDIDATE_BUILD_VMS: List[Tuple[str, str]] = [
+    ("civ5-rl-train-1", "us-central1-a"),
+    ("civ5-rl-exp3", "us-central1-b"),
+    ("civ5-rl-exp2", "us-east1-b"),
+]
+SEED_SOURCE_VM: Tuple[str, str] = ("civ5-rl-train-1", "us-central1-a")
+
+LOCAL_BIN_DIR = REPO_ROOT / "runs/bin"
+LOCAL_V25_3_BIN = LOCAL_BIN_DIR / "civ5-headless-fc-pure-v25_3-avx2"
+LOCAL_V26_BIN = LOCAL_BIN_DIR / "civ5-headless-fc-pure-v26_varlen-avx2"
+S22_PI0001_CVFC = REPO_ROOT / "runs/online_rl/s22_v25_2_fixed_ppo_clean/checkpoints/pi_0001.cvfc"
+OUT_DIR = REPO_ROOT / "runs/v26_varlen_gate0"
+
+PAIRED_SEEDS: List[Tuple[int, str, str, int]] = [
+    (926101, "Pangaea.lua", "HANDICAP_EMPEROR", 220),
+    (926102, "Continents.lua", "HANDICAP_KING", 220),
+    (926103, "Archipelago.lua", "HANDICAP_EMPEROR", 220),
+]
+
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as fp:
+        for chunk in iter(lambda: fp.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def list_claims() -> Dict[str, Any]:
+    r = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts/fc_lab_coord.py"), "list"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(r.stdout or "{}")
+
+
+def pick_unclaimed_vm(req_vm: Optional[str], req_zone: Optional[str]) -> Tuple[str, str]:
+    claims = list_claims()
+    if req_vm:
+        if req_vm in claims:
+            raise RuntimeError(f"Requested VM {req_vm} is already claimed: {claims[req_vm]}")
+        zone = req_zone or next((z for v, z in CANDIDATE_BUILD_VMS if v == req_vm), "us-central1-a")
+        return req_vm, zone
+    for vm, zone in CANDIDATE_BUILD_VMS:
+        if vm not in claims:
+            return vm, zone
+    raise RuntimeError(f"All candidate Debian-12 build VMs are currently claimed: {list(claims.keys())}")
+
+
+def claim_vm(vm: str, note: str) -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts/fc_lab_coord.py"),
+            "claim",
+            vm,
+            "--owner",
+            OWNER,
+            "--ttl",
+            str(CLAIM_TTL),
+            "--pid",
+            str(os.getpid()),
+            "--note",
+            note,
+        ],
+        check=True,
+    )
+
+
+def release_vm(vm: str) -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts/fc_lab_coord.py"),
+            "release",
+            vm,
+            "--owner",
+            OWNER,
+        ],
+        check=False,
+    )
+
+
+def describe_vm_ip(vm: str, zone: str) -> str:
+    r = subprocess.run(
+        [
+            "gcloud",
+            "compute",
+            "instances",
+            "describe",
+            vm,
+            f"--zone={zone}",
+            *fleet._gcloud_auth_args(),
+            "--format=value(networkInterfaces[0].networkIP)",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    return (r.stdout or "").strip()
+
+
+def start_vm_wait_ssh(vm: str, zone: str) -> str:
+    print(f"[v26_varlen] Starting {vm} ({zone})...", flush=True)
+    subprocess.run(
+        ["gcloud", "compute", "instances", "start", vm, f"--zone={zone}", *fleet._gcloud_auth_args(), "--quiet"],
+        check=True,
+    )
+    ip = ""
+    for _ in range(30):
+        ip = describe_vm_ip(vm, zone)
+        if ip:
+            break
+        time.sleep(2)
+    if not ip:
+        raise RuntimeError(f"Could not resolve internal IP for {vm}")
+    for _ in range(45):
+        r = subprocess.run([*fleet._ssh_base(ip), "echo OK"], capture_output=True, text=True)
+        if r.returncode == 0 and "OK" in (r.stdout or ""):
+            print(f"[v26_varlen] {vm} online at {ip}", flush=True)
+            return ip
+        time.sleep(2)
+    raise RuntimeError(f"SSH timeout on {vm} ({ip})")
+
+
+def stop_vm_verify(vm: str, zone: str) -> str:
+    print(f"[v26_varlen] Stopping {vm} ({zone})...", flush=True)
+    subprocess.run(
+        ["gcloud", "compute", "instances", "stop", vm, f"--zone={zone}", *fleet._gcloud_auth_args(), "--quiet"],
+        check=False,
+    )
+    status = "UNKNOWN"
+    for _ in range(45):
+        r = subprocess.run(
+            [
+                "gcloud",
+                "compute",
+                "instances",
+                "describe",
+                vm,
+                f"--zone={zone}",
+                *fleet._gcloud_auth_args(),
+                "--format=value(status)",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        status = (r.stdout or "").strip()
+        if status == "TERMINATED":
+            break
+        time.sleep(2)
+    print(f"[v26_varlen] {vm} status={status}", flush=True)
+    return status
+
+
+def run_ssh_py(ip: str, code: str) -> str:
+    ssh_stdin = [a for a in fleet._ssh_base(ip) if a != "-n"]
+    r = subprocess.run([*ssh_stdin, "python3 -"], input=code, text=True, capture_output=True)
+    if r.stdout:
+        print(r.stdout, end="", flush=True)
+    if r.stderr:
+        print(r.stderr, end="", file=sys.stderr, flush=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"Remote python failed on {ip} (rc={r.returncode})")
+    return r.stdout
+
+
+def ensure_build_tree_on_vm(ip: str, vm: str) -> None:
+    """If `src-v23-deb12`/`build-v23-deb12` are absent on fallback Debian-12 VM, seed read-only from `civ5-rl-train-1`."""
+    chk = subprocess.run(
+        [*fleet._ssh_base(ip), "test -d /home/guido/civ5-work/src-v23-deb12 && test -f /home/guido/civ5-work/build-v23-deb12/build.ninja && echo OK || echo MISS"],
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    if chk != "OK":
+        src_vm, src_zone = SEED_SOURCE_VM
+        if vm == src_vm:
+            raise RuntimeError(f"Missing /home/guido/civ5-work/src-v23-deb12 on {vm}")
+        src_ip = describe_vm_ip(src_vm, src_zone)
+        if not src_ip:
+            raise RuntimeError(f"Cannot resolve seed source VM {src_vm} IP")
+        print(f"[v26_varlen] Seeding /home/guido/civ5-work/{{src-v23-deb12,build-v23-deb12,data}} read-only from {src_vm} ({src_ip}) -> {vm} ({ip})...", flush=True)
+        subprocess.run([*fleet._ssh_base(ip), "mkdir -p /home/guido/civ5-work/bin"], check=True)
+        # Stream tar over controller pipe (read-only on src_vm, zero mutation on src_vm!)
+        ssh_src = [a for a in fleet._ssh_base(src_ip) if a != "-n"]
+        ssh_dst = [a for a in fleet._ssh_base(ip) if a != "-n"]
+        p1 = subprocess.Popen(
+            [*ssh_src, "tar -C /home/guido/civ5-work -cf - src-v23-deb12 build-v23-deb12 data"],
+            stdout=subprocess.PIPE,
+        )
+        p2 = subprocess.Popen(
+            [*ssh_dst, "tar -C /home/guido/civ5-work -xf -"],
+            stdin=p1.stdout,
+        )
+        assert p1.stdout is not None
+        p1.stdout.close()
+        rc2 = p2.wait()
+        rc1 = p1.wait()
+        if rc1 != 0 or rc2 != 0:
+            raise RuntimeError(f"Failed seeding build tree (rc1={rc1}, rc2={rc2})")
+        print("[v26_varlen] Build tree seeded cleanly.", flush=True)
+
+    # Ensure cmake / ninja / clang++-19 / libc++-19-dev / lld-19 / g++ / numpy / mimalloc are installed
+    tool_chk = subprocess.run(
+        [
+            *fleet._ssh_base(ip),
+            "which cmake ninja g++ clang++-19 lld-19 >/dev/null 2>&1 "
+            "&& dpkg -s libc++-19-dev libc++abi-19-dev libmimalloc2.0 >/dev/null 2>&1 "
+            "&& python3 -c 'import numpy' 2>/dev/null && echo OK || echo MISS",
+        ],
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    if tool_chk != "OK":
+        print(f"[v26_varlen] Installing build prerequisites (clang-19, libc++-19-dev, lld-19, cmake, ninja-build, g++, mimalloc, numpy) on {vm}...", flush=True)
+        subprocess.run(
+            [
+                *fleet._ssh_base(ip),
+                "sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "
+                "cmake ninja-build g++ clang-19 libc++-19-dev libc++abi-19-dev lld-19 "
+                "python3-numpy libsqlite3-dev zlib1g-dev libmimalloc2.0 >/dev/null",
+            ],
+            check=True,
+        )
+
+
+def build_and_verify(ip: str, vm: str, staged_dir: Optional[Path] = None) -> Dict[str, Any]:
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    net_h = (staged_dir / "CivFullControlNet.h") if staged_dir else (REPO_ROOT / "cpp/policy/CivFullControlNet.h")
+    core_h = (staged_dir / "CivFullControlCore.h") if (staged_dir and (staged_dir / "CivFullControlCore.h").is_file()) else (REPO_ROOT / "cpp/policy/CivFullControlCore.h")
+    emp_h = (staged_dir / "CivFullControlEmpire.h") if (staged_dir and (staged_dir / "CivFullControlEmpire.h").is_file()) else (REPO_ROOT / "cpp/policy/CivFullControlEmpire.h")
+    for req in (net_h, core_h, emp_h, LOCAL_V25_3_BIN, S22_PI0001_CVFC):
+        assert req.is_file(), f"Missing required file: {req}"
+
+    ensure_build_tree_on_vm(ip, vm)
+
+    subprocess.run(
+        [*fleet._ssh_base(ip), "mkdir -p /tmp/v26_varlen_stg/weights /tmp/v26_varlen_stg/runs /home/guido/civ5-work/bin"],
+        check=True,
+    )
+    fleet._scp_to([net_h, core_h, emp_h], ip, "/tmp/v26_varlen_stg/")
+    fleet._scp_to([S22_PI0001_CVFC], ip, "/tmp/v26_varlen_stg/weights/")
+
+    # Ensure v25_3 baseline binary exists on build VM
+    ref_v25_3_sha = sha256_file(LOCAL_V25_3_BIN)
+    remote_v25_3 = f"/home/guido/civ5-work/bin/{LOCAL_V25_3_BIN.name}"
+    chk = subprocess.run(
+        [*fleet._ssh_base(ip), f"if [ -x {remote_v25_3} ]; then sha256sum {remote_v25_3} | awk '{{print $1}}'; else echo MISS; fi"],
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    if chk != ref_v25_3_sha:
+        fleet._scp_to([LOCAL_V25_3_BIN], ip, "/home/guido/civ5-work/bin/")
+        subprocess.run([*fleet._ssh_base(ip), f"chmod +x {remote_v25_3}"], check=True)
+
+    remote_v26 = f"/home/guido/civ5-work/bin/{LOCAL_V26_BIN.name}"
+    emp_sha = sha256_file(emp_h)
+    net_sha = sha256_file(net_h)
+
+    build_py = f"""
+import hashlib, json, os, shutil, subprocess, time
+from pathlib import Path
+
+work = Path("/home/guido/civ5-work")
+src = work / "src-v23-deb12"
+bld = work / "build-v23-deb12"
+stg = Path("/tmp/v26_varlen_stg")
+
+assert src.is_dir() and (bld / "build.ninja").is_file(), "Missing src-v23-deb12 / build-v23-deb12"
+
+# Verify v25_3 X-Ray telemetry hooks are present in src-v23-deb12
+hooks_h = src / "cpd/CvGameCoreDLL_Expansion2/CivXrayHooks.h"
+assert hooks_h.is_file(), f"Missing v25_3 X-Ray telemetry header: {{hooks_h}}"
+
+# Verify cleaned CivFullControlEmpire.h is carried into src-v23-deb12
+emp_targets = list(src.rglob("CivFullControlEmpire.h"))
+assert emp_targets, "CivFullControlEmpire.h not found in src-v23-deb12"
+emp_synced = []
+for p in emp_targets:
+    cur_sha = hashlib.sha256(p.read_bytes()).hexdigest()
+    if cur_sha != {emp_sha!r}:
+        shutil.copyfile(stg / "CivFullControlEmpire.h", p)
+        emp_synced.append(str(p))
+
+# Update CivFullControlNet.h in src-v23-deb12
+net_targets = list(src.rglob("CivFullControlNet.h"))
+assert net_targets, "CivFullControlNet.h not found in src-v23-deb12"
+for p in net_targets:
+    shutil.copyfile(stg / "CivFullControlNet.h", p)
+    assert hashlib.sha256(p.read_bytes()).hexdigest() == {net_sha!r}
+
+t0 = time.monotonic()
+nproc = str(os.cpu_count() or 64)
+rb = subprocess.run(["cmake", "--build", str(bld), "--target", "civ5-headless", "-j", nproc], capture_output=True, text=True)
+if rb.returncode != 0:
+    print("STDOUT:", rb.stdout[-4000:])
+    print("STDERR:", rb.stderr[-4000:])
+    raise RuntimeError("Incremental Ninja build failed")
+build_s = round(time.monotonic() - t0, 2)
+
+built = next(bld.rglob("civ5-headless"))
+dst = Path({remote_v26!r})
+shutil.copyfile(built, dst)
+dst.chmod(0o755)
+sha = hashlib.sha256(dst.read_bytes()).hexdigest()
+glibc_syms = subprocess.run(
+    ["bash", "-lc", f"readelf -V {{dst}} 2>/dev/null | grep -oE 'GLIBC_[0-9]+\\.[0-9]+(\\.[0-9]+)?' | sort -u"],
+    capture_output=True, text=True,
+).stdout.splitlines()
+max_glibc = sorted([tuple(int(x) for x in s.split("_")[1].split(".")) for s in glibc_syms])[-1] if glibc_syms else (0, 0)
+assert max_glibc <= (2, 36), f"GLIBC too new: {{max_glibc}}"
+print("JSON_BUILD_META:" + json.dumps({{
+    "build_vm": {vm!r},
+    "build_s": build_s,
+    "v26_sha": sha,
+    "bytes": dst.stat().st_size,
+    "max_glibc": list(max_glibc),
+    "net_targets": [str(p) for p in net_targets],
+    "emp_synced": emp_synced,
+    "xray_present": True,
+}}))
+"""
+    out_bld = run_ssh_py(ip, build_py)
+    bld_meta = json.loads(next(ln[len("JSON_BUILD_META:"):] for ln in reversed(out_bld.splitlines()) if ln.startswith("JSON_BUILD_META:")))
+
+    LOCAL_BIN_DIR.mkdir(parents=True, exist_ok=True)
+    fleet._scp_from(ip, remote_v26, LOCAL_V26_BIN)
+    LOCAL_V26_BIN.chmod(0o755)
+    local_sha = sha256_file(LOCAL_V26_BIN)
+    assert local_sha == bld_meta["v26_sha"], f"SHA mismatch: {local_sha} != {bld_meta['v26_sha']}"
+
+    weights_remote = f"/tmp/v26_varlen_stg/weights/{S22_PI0001_CVFC.name}"
+    remote_parity_npz = "/tmp/v26_varlen_stg/parity_samples.npz"
+
+    gate0_py = f"""
+import concurrent.futures, csv, hashlib, json, os, shutil, struct, subprocess, time
+from collections import Counter
+from pathlib import Path
+import numpy as np
+
+work = Path("/home/guido/civ5-work")
+lua = work / "data" / "lua"
+lf = []
+for s in ("1-base", "2-expansion1", "3-expansion2", "4-maps", "5-community-patch"):
+    if (lua / s).is_dir():
+        lf += ["--scripts", str(lua / s)]
+
+OUT = Path("/tmp/v26_varlen_stg/runs")
+shutil.rmtree(OUT, ignore_errors=True)
+OUT.mkdir(parents=True)
+
+def run_one(arm: str, binary: str, varlen: int, record_fct1: bool, seed: int, map_name: str, opp_hcap: str, turns: int) -> dict:
+    tag = f"{{arm}}_{{map_name.replace('.lua','').lower()}}_{{seed}}"
+    gdir = OUT / tag
+    gdir.mkdir(parents=True, exist_ok=True)
+    db_dst = gdir / "equal.db"
+    shutil.copyfile(work / "data" / "equal.db", db_dst)
+    sum_p, ev_p, wars_p, aud_p, fct_p = (
+        gdir / "summary.csv", gdir / "events.csv", gdir / "wars.csv", gdir / "audit.json", gdir / "traj.fct1"
+    )
+    cmd = [
+        binary, "--db", str(db_dst), "--text-db", "", "--logs", "", *lf,
+        "--map", map_name, "--size", "WORLDSIZE_SMALL", "--speed", "GAMESPEED_QUICK",
+        "--handicap", "HANDICAP_PRINCE", "--players", "6", "--turns", str(turns), "--seed", str(seed),
+        "--summary", str(sum_p), "--events", str(ev_p), "--wars", str(wars_p),
+    ]
+    env = {{k: v for k, v in os.environ.items() if not k.startswith("CIV5_")}}
+    if os.path.exists("/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"):
+        env["LD_PRELOAD"] = "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"
+        env["MIMALLOC_ALLOW_LARGE_OS_PAGES"] = "1"
+        env["MIMALLOC_PURGE_DELAY"] = "-1"
+    env.update({{
+        "CIV5_FULL_CONTROL_MASK": "1",
+        "CIV5_FC_WEIGHTS": {weights_remote!r},
+        "CIV5_FC_FEAT_SCHEMA": "2",
+        "CIV5_FC_TEMP": "0.000",
+        "CIV5_FC_AUDIT_PATH": str(aud_p),
+        "CIV5_FC_V23_INTERFACE": "1",
+        "CIV5_FC_V24_PLAN_PERSIST": "1",
+        "CIV5_FC_V24_PLAN_EMA": "0.15",
+        "CIV5_FC_V24_RIVAL_OBS": "1",
+        "CIV5_FC_V25_NAVAL_ECON": "1",
+        "CIV5_FC_V25_SAFE_EMERG_SS": "0",
+        "CIV5_FC_VARLEN_WORLD": str(varlen),
+        "CIV5_VARIANT_MASK": "1",
+        "CIV5_NN_OPPONENT_HANDICAP": opp_hcap,
+        "CIV5_NN_OPPONENT_HANDICAP_PCT": "100",
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+    }})
+    if record_fct1:
+        env["CIV5_FC_FCT1_PATH"] = str(fct_p)
+    t0 = time.monotonic()
+    r = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
+    wall_s = time.monotonic() - t0
+    db_dst.unlink(missing_ok=True)
+    cp_leak = -1
+    if aud_p.is_file():
+        ad = json.loads(aud_p.read_text(encoding="utf-8"))
+        cp_leak = int((ad.get("totals") or {{}}).get("orders_cp_leak", ad.get("cp_leak", -1)))
+    sb = sum_p.read_bytes() if sum_p.is_file() else b""
+    max_turn = turns
+    if sum_p.is_file():
+        with open(sum_p, "r", encoding="utf-8") as fp:
+            rows = list(csv.DictReader(fp))
+            if rows:
+                max_turn = max(int(row.get("turn", 0)) for row in rows)
+    return {{
+        "arm": arm, "seed": seed, "map": map_name, "rc": r.returncode, "cp_leak": cp_leak,
+        "wall_s": round(wall_s, 3), "max_turn": max_turn, "ms_per_turn": round(1000.0 * wall_s / max(1, max_turn), 2),
+        "summary_sha256": hashlib.sha256(sb).hexdigest(), "summary_bytes": len(sb),
+        "fct1_path": str(fct_p) if fct_p.is_file() else "",
+        "fct1_bytes": fct_p.stat().st_size if fct_p.is_file() else 0,
+    }}
+
+# Run timed arms cleanly (3 seeds in parallel per arm for apples-to-apples wall-time!)
+res = []
+for arm, binary, varlen, rec in [
+    ("v25_3", {remote_v25_3!r}, 0, False),
+    ("v26_off", {remote_v26!r}, 0, True),
+    ("v26_on", {remote_v26!r}, 1, True),
+]:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+        futs = [ex.submit(run_one, arm, binary, varlen, rec, s, m, h, t) for (s, m, h, t) in {PAIRED_SEEDS!r}]
+        res.extend([f.result() for f in futs])
+
+by = {{(r["arm"], r["seed"]): r for r in res}}
+assert all(r["rc"] == 0 and r["cp_leak"] == 0 for r in res), f"RC/leak failure: {{res}}"
+
+# 1. Verify v25_3 vs v26_off (CIV5_FC_VARLEN_WORLD=0) 100% bit-exact summary parity!
+parity_v25 = []
+for s, m, h, t in {PAIRED_SEEDS!r}:
+    r25, r26 = by[("v25_3", s)], by[("v26_off", s)]
+    exact = (r25["summary_sha256"] == r26["summary_sha256"]) and (r25["summary_bytes"] > 0)
+    assert exact, f"Bit-exact parity failed on seed {{s}}: {{r25['summary_sha256']}} != {{r26['summary_sha256']}}"
+    parity_v25.append({{"seed": s, "map": m, "bit_exact": exact, "sha": r26["summary_sha256"]}})
+
+# 2. Parse recorded FCT1 streams (both legacy L=64 and varlen 64/96/128/192)
+HDR_S = struct.Struct("<6I")
+FT_S = struct.Struct("<I")
+WM_S = struct.Struct("<Iii2h4B")
+DM_S = struct.Struct("<2i4BI4h2f")
+OUT_S = struct.Struct("<2i4Bf")
+
+def parse_fct1(path: str):
+    raw = Path(path).read_bytes()
+    mv = memoryview(raw)
+    magic, ver, dw, dc, dtype, flags = HDR_S.unpack_from(mv, 0)
+    assert magic == 0x31544346 and ver == 1 and dw == 24 and dc == 16
+    is_varlen = (flags & 1) != 0
+    f_dt = np.dtype("<f2") if dtype == 1 else np.dtype("<f4")
+    f_sz = 2 if dtype == 1 else 4
+    pos = HDR_S.size
+    worlds = []
+    decs = []
+    while pos + 4 <= len(mv):
+        (ft,) = FT_S.unpack_from(mv, pos); pos += 4
+        if ft == 1:
+            eid, turn, seat, map_w, map_h, wrap_x, n_act, has_mp, lw_byte = WM_S.unpack_from(mv, pos)
+            pos += WM_S.size
+            L = int(lw_byte) if (is_varlen and lw_byte in (64, 96, 128, 192)) else 64
+            tid = np.frombuffer(mv, dtype=np.uint8, count=L, offset=pos).copy(); pos += L
+            msk = np.frombuffer(mv, dtype=np.uint8, count=L, offset=pos).astype(bool).copy(); pos += L
+            qr = np.frombuffer(mv, dtype="<i2", count=L * 2, offset=pos).reshape(L, 2).copy(); pos += L * 4
+            rp_bytes = (L * L) // 4
+            rp = np.frombuffer(mv, dtype=np.uint8, count=rp_bytes, offset=pos).copy(); pos += rp_bytes
+            rel = np.empty(L * L, dtype=np.uint8)
+            rel[0::4] = rp & 3
+            rel[1::4] = (rp >> 2) & 3
+            rel[2::4] = (rp >> 4) & 3
+            rel[3::4] = (rp >> 6) & 3
+            rel = rel.reshape(L, L)
+            feat = np.zeros((L, 24), dtype=np.float32)
+            active_idx = np.flatnonzero(msk)
+            n_f = len(active_idx)
+            if n_f > 0:
+                feat[active_idx] = np.frombuffer(mv, dtype=f_dt, count=n_f * 24, offset=pos).astype(np.float32).reshape(n_f, 24)
+                pos += n_f * 24 * f_sz
+            mem = plan = None
+            if has_mp:
+                mem = np.frombuffer(mv, dtype=f_dt, count=64, offset=pos).astype(np.float32).copy(); pos += 64 * f_sz
+                plan = np.frombuffer(mv, dtype=f_dt, count=10, offset=pos).astype(np.float32).copy(); pos += 10 * f_sz
+            worlds.append({{
+                "eid": eid, "turn": turn, "seat": seat, "map_w": map_w if wrap_x else 0,
+                "L": L, "tid": tid, "msk": msk, "qr": qr, "rel": rel, "feat": feat, "mem": mem, "plan": plan,
+            }})
+        elif ft == 2:
+            turn, seat, sub_id, is_t, orig, K, eid, aq, ar, ch, _r, lp, ve = DM_S.unpack_from(mv, pos)
+            pos += DM_S.size
+            af = np.frombuffer(mv, dtype=f_dt, count=16, offset=pos).astype(np.float32).copy(); pos += 16 * f_sz
+            cv = np.frombuffer(mv, dtype=np.uint8, count=K, offset=pos).copy(); pos += K
+            if is_varlen:
+                cp = np.frombuffer(mv, dtype="<i2", count=K, offset=pos).copy(); pos += K * 2
+            else:
+                cp = np.frombuffer(mv, dtype=np.int8, count=K, offset=pos).astype(np.int16).copy(); pos += K
+            cr = np.frombuffer(mv, dtype="<i2", count=K * 2, offset=pos).reshape(K, 2).copy(); pos += K * 4
+            cf = np.frombuffer(mv, dtype=f_dt, count=K * 16, offset=pos).astype(np.float32).reshape(K, 16).copy()
+            pos += K * 16 * f_sz
+            decs.append({{
+                "eid": eid, "turn": turn, "seat": seat, "sub_id": sub_id, "K": K,
+                "act_qr": np.array([aq, ar], dtype=np.int16), "chosen": ch, "log_prob": lp,
+                "act_feat": af, "cand_verb": cv, "cand_ptr": cp, "cand_rel_qr": cr, "cand_feat": cf,
+            }})
+        elif ft == 3:
+            pos += OUT_S.size
+        else:
+            raise ValueError(f"Unknown frame type {{ft}}")
+    return is_varlen, worlds, decs
+
+def analyze_arm_fct1(arm_name: str):
+    bucket_all = Counter()
+    bucket_t100 = Counter()
+    tot_all = tot_t100 = 0
+    en_ovf_all = en_ovf_t100 = 0
+    own_ovf_all = own_ovf_t100 = 0
+    max_active = 0
+    max_en_units = 0
+    max_own_units = 0
+    streams = []
+    for s, m, h, t in {PAIRED_SEEDS!r}:
+        fp = by[(arm_name, s)]["fct1_path"]
+        is_v, ws, ds = parse_fct1(fp)
+        streams.append((s, is_v, ws, ds))
+        for w in ws:
+            L = w["L"]
+            msk = w["msk"]
+            tid = w["tid"]
+            rel = w["rel"]
+            n_act = int(msk.sum())
+            if n_act > max_active: max_active = n_act
+            n_eu = int(((tid == 8) & msk).sum())
+            n_ou = int(((tid == 7) & msk).sum())
+            if n_eu > max_en_units: max_en_units = n_eu
+            if n_ou > max_own_units: max_own_units = n_ou
+            ovf_slots = np.flatnonzero((tid == 10) & msk)
+            has_own_ovf = any(int(rel[0, idx]) == 0 for idx in ovf_slots)
+            has_en_ovf = any(int(rel[0, idx]) == 1 for idx in ovf_slots)
+            tot_all += 1
+            bucket_all[L] += 1
+            if has_own_ovf: own_ovf_all += 1
+            if has_en_ovf: en_ovf_all += 1
+            if w["turn"] >= 100:
+                tot_t100 += 1
+                bucket_t100[L] += 1
+                if has_own_ovf: own_ovf_t100 += 1
+                if has_en_ovf: en_ovf_t100 += 1
+    return {{
+        "total_worlds": tot_all,
+        "t100_worlds": tot_t100,
+        "buckets_all": dict(sorted(bucket_all.items())),
+        "buckets_t100": dict(sorted(bucket_t100.items())),
+        "en_ovf_all_pct": round(100.0 * en_ovf_all / max(1, tot_all), 2),
+        "en_ovf_t100_pct": round(100.0 * en_ovf_t100 / max(1, tot_t100), 2),
+        "own_ovf_all_pct": round(100.0 * own_ovf_all / max(1, tot_all), 2),
+        "own_ovf_t100_pct": round(100.0 * own_ovf_t100 / max(1, tot_t100), 2),
+        "max_active_tokens": max_active,
+        "max_own_units_tok": max_own_units,
+        "max_enemy_units_tok": max_en_units,
+    }}, streams
+
+stats_off, _ = analyze_arm_fct1("v26_off")
+stats_on, streams_on = analyze_arm_fct1("v26_on")
+
+assert stats_on["en_ovf_t100_pct"] < 5.0, f"Enemy unit overflow T100-T220 too high: {{stats_on}}"
+assert any(b > 64 for b in stats_on["buckets_t100"]), f"Expected dynamic buckets >64 on T100-T220: {{stats_on}}"
+
+# 3. Export compact live C++ FCT1 parity samples across ALL activated buckets (up to 25 per bucket)
+samples = {{}}
+seen_per_b = Counter()
+idx_counter = 0
+for s, is_v, ws, ds in streams_on:
+    w_by_eid = {{w["eid"]: w for w in ws}}
+    for d in ds:
+        w = w_by_eid.get(d["eid"])
+        if w is None or d["K"] <= 1 or d["chosen"] < 0 or d["chosen"] >= d["K"]:
+            continue
+        L = w["L"]
+        if seen_per_b[L] >= 25:
+            continue
+        seen_per_b[L] += 1
+        p = f"s{{idx_counter}}_"
+        samples[p + "meta"] = np.array([L, d["K"], d["sub_id"], w["map_w"], d["chosen"], d["turn"]], dtype=np.int32)
+        samples[p + "log_prob"] = np.array([d["log_prob"]], dtype=np.float32)
+        samples[p + "wf"] = w["feat"].astype(np.float32)
+        samples[p + "wt"] = w["tid"].astype(np.uint8)
+        samples[p + "wm"] = w["msk"].astype(np.uint8)
+        samples[p + "wqr"] = w["qr"].astype(np.int16)
+        samples[p + "wrel"] = w["rel"].astype(np.uint8)
+        samples[p + "mem"] = w["mem"].astype(np.float32) if w["mem"] is not None else np.zeros(64, dtype=np.float32)
+        samples[p + "plan"] = w["plan"].astype(np.float32) if w["plan"] is not None else np.zeros(10, dtype=np.float32)
+        samples[p + "af"] = d["act_feat"].astype(np.float32)
+        samples[p + "aqr"] = d["act_qr"].astype(np.int16)
+        samples[p + "cf"] = d["cand_feat"].astype(np.float32)
+        samples[p + "cv"] = d["cand_verb"].astype(np.uint8)
+        samples[p + "cp"] = d["cand_ptr"].astype(np.int16)
+        samples[p + "cr"] = d["cand_rel_qr"].astype(np.int16)
+        idx_counter += 1
+samples["num_samples"] = np.array([idx_counter], dtype=np.int32)
+np.savez_compressed({remote_parity_npz!r}, **samples)
+
+# 4. C++ AVX2 microbenchmark (EncodeWorld + ScoreActions ms/call for L=64, 96, 128, 192)
+bench_cpp = r'''
+#include "CivFullControlNet.h"
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+int main(int argc, char** argv) {{
+    CivFCNet::PureCivFormerInference inf;
+    if (!inf.LoadFromFile(argv[1])) return 2;
+    const int buckets[4] = {{64, 96, 128, 192}};
+    const int actives[4] = {{52, 82, 114, 172}};
+    for (int bi = 0; bi < 4; ++bi) {{
+        const int L = buckets[bi];
+        const int nAct = actives[bi];
+        CivFCNet::WorldTokenSnapshot64 snap;
+        snap.Clear(L);
+        snap.map_w = 66; snap.map_h = 42; snap.wrap_x = 1;
+        uint8_t side[CivFCNet::L_WORLD_MAX];
+        std::memset(side, 3u, sizeof(side));
+        for (int i = 0; i < nAct; ++i) {{
+            snap.mask[i] = 1u;
+            snap.type_id[i] = (i < 3) ? static_cast<uint8_t>(i) : static_cast<uint8_t>(3 + (i % 6));
+            side[i] = (i < 3) ? 0u : static_cast<uint8_t>(i % 3);
+            if (i >= 3) {{ snap.hex_qr[i][0] = static_cast<int16_t>((i * 7) % 60); snap.hex_qr[i][1] = static_cast<int16_t>((i * 5) % 40); }}
+            for (int f = 0; f < CivFCNet::D_W; ++f) snap.feat[i][f] = 0.01f * static_cast<float>((i + f) % 13);
+        }}
+        snap.PopulatePairwiseRelations(side);
+        CivFCNet::WorldEncodeCache cache;
+        cache.Reset();
+        CivFCNet::ActionInputs act;
+        act.Clear();
+        act.sub_id = 11; act.num_cands = 16; act.act_qr[0] = 10; act.act_qr[1] = 10;
+        for (int k = 0; k < 16; ++k) {{
+            act.legal_mask[k] = 1u; act.cand_verb[k] = static_cast<uint8_t>(44 + (k % 4));
+            act.cand_ptr[k] = static_cast<int16_t>((k * 7) % nAct);
+            act.cand_rel_qr[k][0] = static_cast<int16_t>((k % 5) - 2);
+            act.cand_rel_qr[k][1] = static_cast<int16_t>((k / 5) - 1);
+            for (int f = 0; f < CivFCNet::D_CAND; ++f) act.cand_feat[k][f] = 0.02f * static_cast<float>((k + f) % 11);
+        }}
+        float logits[CivFCNet::MAX_CANDS];
+        for (int w = 0; w < 5; ++w) {{ inf.EncodeWorld(snap, cache, true); inf.ScoreActions(cache, act, logits); }}
+        const int N_ENC = 60;
+        auto t0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < N_ENC; ++it) inf.EncodeWorld(snap, cache, true);
+        auto t1 = std::chrono::steady_clock::now();
+        const int N_ACT = 300;
+        auto t2 = std::chrono::steady_clock::now();
+        for (int it = 0; it < N_ACT; ++it) inf.ScoreActions(cache, act, logits);
+        auto t3 = std::chrono::steady_clock::now();
+        double enc_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / N_ENC;
+        double act_ms = std::chrono::duration<double, std::milli>(t3 - t2).count() / N_ACT;
+        std::printf("BENCH %d %d %.4f %.4f %.4f\\n", L, nAct, enc_ms, act_ms, logits[0]);
+    }}
+    return 0;
+}}
+'''
+bp_src = Path("/tmp/v26_varlen_stg/bench_avx2.cpp")
+bp_bin = Path("/tmp/v26_varlen_stg/bench_avx2")
+bp_src.write_text(bench_cpp, encoding="utf-8")
+subprocess.run(["g++", "-std=c++14", "-O3", "-mavx2", "-mfma", "-I/tmp/v26_varlen_stg", str(bp_src), "-o", str(bp_bin)], check=True)
+br = subprocess.run([str(bp_bin), {weights_remote!r}], capture_output=True, text=True, check=True)
+cpp_bench = {{}}
+for ln in br.stdout.splitlines():
+    if ln.startswith("BENCH "):
+        _, ls, nas, ems, ams, _ = ln.split()
+        cpp_bench[ls] = {{"n_active": int(nas), "encode_world_ms": float(ems), "score_actions_k16_ms": float(ams)}}
+
+wall_summary = {{}}
+for arm in ("v25_3", "v26_off", "v26_on"):
+    ar = [r for r in res if r["arm"] == arm]
+    wall_summary[arm] = {{
+        "mean_wall_s": round(float(np.mean([r["wall_s"] for r in ar])), 3),
+        "mean_ms_per_turn": round(float(np.mean([r["ms_per_turn"] for r in ar])), 2),
+        "per_seed": [{{k: r[k] for k in ("seed", "map", "rc", "cp_leak", "wall_s", "max_turn", "ms_per_turn", "fct1_bytes")}} for r in ar],
+    }}
+
+print("JSON_GATE0:" + json.dumps({{
+    "all_rc0": True,
+    "cp_leak_total": 0,
+    "v25_3_vs_v26_off_parity": parity_v25,
+    "fct1_stats_v26_off": stats_off,
+    "fct1_stats_v26_on": stats_on,
+    "parity_samples_exported": dict(sorted(seen_per_b.items())),
+    "wall_time": wall_summary,
+    "cpp_avx2_microbench": cpp_bench,
+}}))
+"""
+    out_g0 = run_ssh_py(ip, gate0_py)
+    g0_meta = json.loads(next(ln[len("JSON_GATE0:"):] for ln in reversed(out_g0.splitlines()) if ln.startswith("JSON_GATE0:")))
+
+    local_parity_npz = OUT_DIR / "parity_samples.npz"
+    fleet._scp_from(ip, remote_parity_npz, local_parity_npz)
+
+    # Run Python PureCivFormer live parity check if torch is installed locally
+    py_parity: Dict[str, Any] = {"status": "deferred_no_torch"}
+    try:
+        import numpy as np
+        import torch
+        from civ_ai.civ5.models.pure_civformer import load_cvfc_binary
+
+        model = load_cvfc_binary(S22_PI0001_CVFC, device="cpu")
+        model.eval()
+        d_npz = np.load(local_parity_npz, allow_pickle=False)
+        n_samp = int(d_npz["num_samples"][0])
+        by_b: Dict[int, List[float]] = {}
+        for idx in range(n_samp):
+            p = f"s{idx}_"
+            L, K, sub_id, map_w, chosen, _turn = [int(x) for x in d_npz[p + "meta"]]
+            cpp_lp = float(d_npz[p + "log_prob"][0])
+            with torch.no_grad():
+                H_w, _, _ = model.encode_world(
+                    torch.from_numpy(d_npz[p + "wf"]).unsqueeze(0),
+                    torch.from_numpy(d_npz[p + "wt"].astype(np.int64)).unsqueeze(0),
+                    torch.from_numpy(d_npz[p + "wm"].astype(bool)).unsqueeze(0),
+                    torch.from_numpy(d_npz[p + "wqr"].astype(np.int64)).unsqueeze(0),
+                    torch.from_numpy(d_npz[p + "wrel"].astype(np.int64)).unsqueeze(0),
+                    mem_prev=torch.from_numpy(d_npz[p + "mem"]).unsqueeze(0),
+                    plan_probs_override=torch.from_numpy(d_npz[p + "plan"]).unsqueeze(0),
+                    map_w=map_w,
+                    use_sdpa=False,
+                )
+                logits = model.score_actions(
+                    H_w,
+                    torch.from_numpy(d_npz[p + "wm"].astype(bool)).unsqueeze(0),
+                    torch.from_numpy(d_npz[p + "wqr"].astype(np.int64)).unsqueeze(0),
+                    torch.from_numpy(d_npz[p + "af"]).unsqueeze(0),
+                    torch.from_numpy(d_npz[p + "aqr"].astype(np.int64)).unsqueeze(0),
+                    torch.tensor([sub_id], dtype=torch.long),
+                    torch.from_numpy(d_npz[p + "cf"]).unsqueeze(0),
+                    torch.from_numpy(d_npz[p + "cv"].astype(np.int64)).unsqueeze(0),
+                    torch.from_numpy(d_npz[p + "cp"].astype(np.int64)).unsqueeze(0),
+                    torch.from_numpy(d_npz[p + "cr"].astype(np.int64)).unsqueeze(0),
+                    torch.ones((1, K), dtype=torch.bool),
+                    map_w=map_w,
+                    use_sdpa=False,
+                )
+                py_lp = float(torch.log_softmax(logits[0].float(), dim=-1)[chosen].item())
+            by_b.setdefault(L, []).append(abs(py_lp - cpp_lp))
+        py_parity = {}
+        for L, diffs in sorted(by_b.items()):
+            mx = max(diffs)
+            py_parity[str(L)] = {
+                "n_checked": len(diffs),
+                "mean_abs_diff": round(float(np.mean(diffs)), 6),
+                "max_abs_diff": round(float(mx), 6),
+            }
+            assert mx < 1e-3, f"Live C++<->Py parity failed on L={L}: max_abs_diff={mx}"
+    except ImportError:
+        pass
+
+    summary = {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "binary_path": str(LOCAL_V26_BIN),
+        "binary_sha256": local_sha,
+        "weights_used": str(S22_PI0001_CVFC),
+        "build_meta": bld_meta,
+        "gate0": g0_meta,
+        "live_cpp_py_parity": py_parity,
+        "parity_samples_npz": str(local_parity_npz),
+    }
+    (OUT_DIR / "gate0_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(f"[v26_varlen] Summary written to {OUT_DIR / 'gate0_summary.json'}", flush=True)
+    return summary
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Build & Gate-0 verify v26_varlen binary")
+    ap.add_argument("--vm", default=None, help="Explicit build VM name (default: auto-pick unclaimed Debian-12 VM)")
+    ap.add_argument("--zone", default=None, help="Explicit GCP zone for --vm")
+    ap.add_argument("--staged-dir", default=None, help="Optional directory containing staged CivFullControlNet.h")
+    args = ap.parse_args()
+
+    vm, zone = pick_unclaimed_vm(args.vm, args.zone)
+    print(f"[v26_varlen] Selected unclaimed build VM: {vm} ({zone})", flush=True)
+    claim_vm(vm, "Track 1: Build and Gate-0 verify v26_varlen dynamic entity binary")
+    try:
+        ip = start_vm_wait_ssh(vm, zone)
+        build_and_verify(ip, vm, staged_dir=Path(args.staged_dir) if args.staged_dir else None)
+        return 0
+    finally:
+        try:
+            stop_vm_verify(vm, zone)
+        finally:
+            release_vm(vm)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import contextlib
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -47,6 +47,8 @@ DEFAULT_GAMMA_TURN: float = 0.9985
 DEFAULT_GAE_LAMBDA: float = 0.95
 DEFAULT_CF_DPO_BETA: float = 0.25
 DEFAULT_CF_DPO_MARGIN: float = 0.15
+DEFAULT_BPTT_LEN: int = 1
+DEFAULT_BPTT_BURN_IN: int = 0
 VALID_ANCHOR_MODES: Tuple[str, ...] = ("frozen_ref", "moving_prev", "dual_anchor")
 _ANCHOR_MODE_ALIASES: Dict[str, str] = {
     "frozen_ref": "frozen_ref",
@@ -856,13 +858,325 @@ def resolve_trust_region_anchor(
     }
 
 
+# ============================================================================
+# 4. R2D2-Style Contiguous Turn-Sequence Chunker (BPTT + Burn-In + Ep Masking)
+# ============================================================================
+
+def _to_1d_int64_np(arr: Any, name: str) -> np.ndarray:
+    out = (
+        arr.detach().cpu().numpy().astype(np.int64, copy=False)
+        if _is_torch_tensor(arr)
+        else np.asarray(arr, dtype=np.int64)
+    )
+    if out.ndim != 1:
+        raise ValueError(f"{name} must be 1D, got shape {tuple(out.shape)}")
+    return out
+
+
+def build_recurrent_turn_chunks(
+    episode_id: ArrayLike,
+    turn: ArrayLike,
+    decision_idx: Optional[ArrayLike] = None,
+    bptt_len: int = 8,
+    burn_in: int = 0,
+    *,
+    mem_prev: Optional[ArrayLike] = None,
+    decision_order: Optional[ArrayLike] = None,
+) -> Dict[str, Any]:
+    """Build R2D2-style contiguous turn-sequence chunks strictly within single episodes.
+
+    Matches C++ `CivFullControlNet.h` (`EncodeWorldWithScratch`, `isNewTurn`) once-per-turn
+    `mem_gru` update semantics:
+      - Decisions are grouped chronologically by `(episode_id, turn)` (preserving first-seen
+        episode order, ascending `turn`, and ascending `decision_order` / `decision_idx`).
+      - Each `(episode_id, turn)` bucket has an anchor decision (first decision of that turn,
+        which advances `mem_prev -> mem_next` once per turn) plus CSR slices of ALL decisions
+        taken during that turn so every decision trains on the live turn-entry `mem_state`.
+      - Within each episode, active turns are partitioned cleanly with stride `bptt_len` so
+        every turn and every decision is trained on EXACTLY ONCE per epoch, NEVER crossing
+        episode boundaries.
+      - Up to `burn_in` preceding turns from the SAME episode are right-aligned into slots
+        `0 .. burn_in - 1` (`is_burn_in=True`), while active BPTT turns occupy slots
+        `burn_in .. burn_in + bptt_len - 1` (`active_mask=True, is_burn_in=False`).
+      - Chunks starting at `turn == 0` mark `chunk_reset_mem=True` so `mem_state` resets to
+        exact zeros (matching C++ `WorldEncodeCache::Reset()`); mid-episode chunks start
+        from `stored_mem_prev` at the chunk's first valid turn (R2D2 stored state + burn-in).
+    """
+    bptt_i = int(bptt_len)
+    burn_i = int(burn_in)
+    if bptt_i < 1:
+        raise ValueError(f"bptt_len must be >= 1, got {bptt_len}")
+    if burn_i < 0:
+        raise ValueError(f"burn_in must be >= 0, got {burn_in}")
+    window_len = burn_i + bptt_i
+
+    ep_np = _to_1d_int64_np(episode_id, "episode_id")
+    t_np = _to_1d_int64_np(turn, "turn")
+    m = int(ep_np.shape[0])
+    if int(t_np.shape[0]) != m:
+        raise ValueError(f"Length mismatch: episode_id={m}, turn={t_np.shape[0]}")
+
+    if decision_idx is None:
+        dec_np = np.arange(m, dtype=np.int64)
+    else:
+        dec_np = _to_1d_int64_np(decision_idx, "decision_idx")
+        if int(dec_np.shape[0]) != m:
+            raise ValueError(f"Length mismatch: episode_id={m}, decision_idx={dec_np.shape[0]}")
+
+    if decision_order is not None:
+        ord_np = _to_1d_int64_np(decision_order, "decision_order")
+        if int(ord_np.shape[0]) != m:
+            raise ValueError(f"Length mismatch: episode_id={m}, decision_order={ord_np.shape[0]}")
+    else:
+        ord_np = dec_np
+
+    mem_is_torch = _is_torch_tensor(mem_prev)
+    mem_t_dev = mem_prev.device if mem_is_torch else None
+    mem_t_dtype = (
+        mem_prev.dtype
+        if (mem_is_torch and mem_prev.is_floating_point())
+        else (torch.float32 if _HAS_TORCH else None)
+    )
+    mem_np: Optional[np.ndarray] = None
+    if mem_prev is not None:
+        mem_np = (
+            mem_prev.detach().cpu().numpy().astype(np.float32, copy=False)
+            if mem_is_torch
+            else np.asarray(mem_prev, dtype=np.float32)
+        )
+        if mem_np.ndim != 2:
+            raise ValueError(f"mem_prev must be 2D [N, D_mem], got shape {tuple(mem_np.shape)}")
+
+    if m == 0:
+        empty_stored: Optional[Any] = None
+        if mem_np is not None:
+            empty_np = np.zeros((0, int(mem_np.shape[1])), dtype=np.float32)
+            empty_stored = (
+                torch.from_numpy(empty_np).to(device=mem_t_dev, dtype=mem_t_dtype)
+                if mem_is_torch
+                else empty_np
+            )
+        return {
+            "n_chunks": 0,
+            "bptt_len": bptt_i,
+            "burn_in": burn_i,
+            "window_len": window_len,
+            "chunk_episode_id": np.empty((0,), dtype=np.int64),
+            "turn_numbers": np.empty((0, window_len), dtype=np.int64),
+            "anchor_decision_idx": np.empty((0, window_len), dtype=np.int64),
+            "valid_mask": np.empty((0, window_len), dtype=np.bool_),
+            "is_burn_in": np.empty((0, window_len), dtype=np.bool_),
+            "active_mask": np.empty((0, window_len), dtype=np.bool_),
+            "chunk_init_decision_idx": np.empty((0,), dtype=np.int64),
+            "chunk_init_local_idx": np.empty((0,), dtype=np.int64),
+            "chunk_reset_mem": np.empty((0,), dtype=np.bool_),
+            "stored_mem_prev": empty_stored,
+            "turn_dec_offsets": np.empty((0, window_len, 2), dtype=np.int64),
+            "turn_dec_indices": np.empty((0,), dtype=np.int64),
+            "chunk_active_dec_counts": np.empty((0,), dtype=np.int64),
+            "n_unique_turns": 0,
+            "n_active_decisions": 0,
+        }
+
+    # Preserve deterministic first-seen episode ordering, then sort chronologically by (turn, decision_order, orig_pos)
+    ep_order: Dict[int, int] = {}
+    ep_rank = np.empty((m,), dtype=np.int64)
+    for i, eid in enumerate(ep_np.tolist()):
+        r = ep_order.get(eid)
+        if r is None:
+            r = len(ep_order)
+            ep_order[eid] = r
+        ep_rank[i] = r
+
+    orig_pos = np.arange(m, dtype=np.int64)
+    sort_idx = np.lexsort((orig_pos, dec_np, ord_np, t_np, ep_rank))
+    ep_sorted = ep_np[sort_idx]
+    t_sorted = t_np[sort_idx]
+    dec_sorted = dec_np[sort_idx]
+
+    # Identify unique (episode_id, turn) buckets
+    is_new_bucket = np.empty((m,), dtype=np.bool_)
+    is_new_bucket[0] = True
+    if m > 1:
+        is_new_bucket[1:] = (ep_sorted[1:] != ep_sorted[:-1]) | (t_sorted[1:] != t_sorted[:-1])
+    b_starts = np.flatnonzero(is_new_bucket)
+    n_turns = int(b_starts.size)
+    b_ends = np.empty((n_turns,), dtype=np.int64)
+    if n_turns > 1:
+        b_ends[:-1] = b_starts[1:]
+    b_ends[-1] = m
+
+    bucket_ep = ep_sorted[b_starts]
+    bucket_turn = t_sorted[b_starts]
+    bucket_anchor_dec = dec_sorted[b_starts]
+    bucket_anchor_local = sort_idx[b_starts]
+
+    # Identify contiguous episode spans in turn-bucket coordinates
+    is_new_ep = np.empty((n_turns,), dtype=np.bool_)
+    is_new_ep[0] = True
+    if n_turns > 1:
+        is_new_ep[1:] = bucket_ep[1:] != bucket_ep[:-1]
+    ep_b_starts = np.flatnonzero(is_new_ep)
+    n_eps = int(ep_b_starts.size)
+    ep_b_ends = np.empty((n_eps,), dtype=np.int64)
+    if n_eps > 1:
+        ep_b_ends[:-1] = ep_b_starts[1:]
+    ep_b_ends[-1] = n_turns
+
+    # First pass: compute exact chunk count and total flat turn-decision entries
+    ep_chunk_counts = (ep_b_ends - ep_b_starts + bptt_i - 1) // bptt_i
+    n_chunks = int(np.sum(ep_chunk_counts))
+
+    chunk_episode_id = np.empty((n_chunks,), dtype=np.int64)
+    turn_numbers = np.full((n_chunks, window_len), -1, dtype=np.int64)
+    anchor_decision_idx = np.full((n_chunks, window_len), -1, dtype=np.int64)
+    valid_mask = np.zeros((n_chunks, window_len), dtype=np.bool_)
+    is_burn_in = np.zeros((n_chunks, window_len), dtype=np.bool_)
+    active_mask = np.zeros((n_chunks, window_len), dtype=np.bool_)
+    chunk_init_decision_idx = np.empty((n_chunks,), dtype=np.int64)
+    chunk_init_local_idx = np.empty((n_chunks,), dtype=np.int64)
+    chunk_reset_mem = np.zeros((n_chunks,), dtype=np.bool_)
+    turn_dec_offsets = np.zeros((n_chunks, window_len, 2), dtype=np.int64)
+    chunk_active_dec_counts = np.zeros((n_chunks,), dtype=np.int64)
+
+    flat_dec_chunks: List[np.ndarray] = []
+    flat_cursor = 0
+    c_idx = 0
+
+    for ep_i in range(n_eps):
+        es = int(ep_b_starts[ep_i])
+        ee = int(ep_b_ends[ep_i])
+        eid_val = int(bucket_ep[es])
+        for s_a in range(es, ee, bptt_i):
+            e_a = min(ee, s_a + bptt_i)
+            s_b = max(es, s_a - burn_i)
+            actual_burn = s_a - s_b
+            slot_offset = burn_i - actual_burn
+
+            chunk_episode_id[c_idx] = eid_val
+            chunk_init_decision_idx[c_idx] = int(bucket_anchor_dec[s_b])
+            chunk_init_local_idx[c_idx] = int(bucket_anchor_local[s_b])
+            chunk_reset_mem[c_idx] = bool(int(bucket_turn[s_b]) == 0)
+
+            active_decs_c = 0
+            for b in range(s_b, e_a):
+                w = slot_offset + (b - s_b)
+                bs = int(b_starts[b])
+                be = int(b_ends[b])
+                b_len = be - bs
+                turn_numbers[c_idx, w] = int(bucket_turn[b])
+                anchor_decision_idx[c_idx, w] = int(bucket_anchor_dec[b])
+                valid_mask[c_idx, w] = True
+                if w < burn_i:
+                    is_burn_in[c_idx, w] = True
+                else:
+                    active_mask[c_idx, w] = True
+                    active_decs_c += b_len
+                turn_dec_offsets[c_idx, w, 0] = flat_cursor
+                turn_dec_offsets[c_idx, w, 1] = flat_cursor + b_len
+                flat_dec_chunks.append(dec_sorted[bs:be])
+                flat_cursor += b_len
+
+            chunk_active_dec_counts[c_idx] = active_decs_c
+            c_idx += 1
+
+    turn_dec_indices = (
+        np.concatenate(flat_dec_chunks, axis=0).astype(np.int64, copy=False)
+        if flat_dec_chunks
+        else np.empty((0,), dtype=np.int64)
+    )
+
+    stored_mem_prev: Optional[Any] = None
+    if mem_np is not None:
+        use_local = (int(mem_np.shape[0]) == m) and (
+            int(dec_np.min()) < 0 or int(dec_np.max()) >= m
+        )
+        init_rows = chunk_init_local_idx if use_local else chunk_init_decision_idx
+        if int(init_rows.min()) < 0 or int(init_rows.max()) >= int(mem_np.shape[0]):
+            raise ValueError(
+                f"mem_prev rows ({mem_np.shape[0]}) out of bounds for chunk init indices "
+                f"[{int(init_rows.min())}, {int(init_rows.max())}]"
+            )
+        smp = mem_np[init_rows].astype(np.float32, copy=True)
+        if bool(chunk_reset_mem.any()):
+            smp[chunk_reset_mem] = 0.0
+        stored_mem_prev = (
+            torch.from_numpy(smp).to(device=mem_t_dev, dtype=mem_t_dtype)
+            if mem_is_torch
+            else smp
+        )
+
+    return {
+        "n_chunks": n_chunks,
+        "bptt_len": bptt_i,
+        "burn_in": burn_i,
+        "window_len": window_len,
+        "chunk_episode_id": chunk_episode_id,
+        "turn_numbers": turn_numbers,
+        "anchor_decision_idx": anchor_decision_idx,
+        "valid_mask": valid_mask,
+        "is_burn_in": is_burn_in,
+        "active_mask": active_mask,
+        "chunk_init_decision_idx": chunk_init_decision_idx,
+        "chunk_init_local_idx": chunk_init_local_idx,
+        "chunk_reset_mem": chunk_reset_mem,
+        "stored_mem_prev": stored_mem_prev,
+        "turn_dec_offsets": turn_dec_offsets,
+        "turn_dec_indices": turn_dec_indices,
+        "chunk_active_dec_counts": chunk_active_dec_counts,
+        "n_unique_turns": n_turns,
+        "n_active_decisions": int(np.sum(chunk_active_dec_counts)),
+    }
+
+
+def pack_recurrent_chunk_minibatches(
+    chunk_active_dec_counts: ArrayLike,
+    target_decisions: int,
+    order: Optional[ArrayLike] = None,
+) -> List[np.ndarray]:
+    """Pack chunk indices into minibatches targeting `target_decisions` active decisions each.
+
+    Always places at least 1 chunk in each minibatch so oversized single chunks still run cleanly.
+    """
+    counts = _to_1d_int64_np(chunk_active_dec_counts, "chunk_active_dec_counts")
+    n_chunks = int(counts.shape[0])
+    if n_chunks == 0:
+        return []
+    tgt = max(1, int(target_decisions))
+    if order is None:
+        ord_np = np.arange(n_chunks, dtype=np.int64)
+    else:
+        ord_np = _to_1d_int64_np(order, "order")
+        if int(ord_np.shape[0]) != n_chunks:
+            raise ValueError(f"order length {ord_np.shape[0]} != n_chunks {n_chunks}")
+
+    batches: List[np.ndarray] = []
+    cur: List[int] = []
+    cur_decs = 0
+    for cid in ord_np.tolist():
+        c_decs = int(counts[cid])
+        if cur and (cur_decs + c_decs > tgt):
+            batches.append(np.asarray(cur, dtype=np.int64))
+            cur = [cid]
+            cur_decs = c_decs
+        else:
+            cur.append(cid)
+            cur_decs += c_decs
+    if cur:
+        batches.append(np.asarray(cur, dtype=np.int64))
+    return batches
+
+
 __all__ = [
+    "DEFAULT_BPTT_BURN_IN",
+    "DEFAULT_BPTT_LEN",
     "DEFAULT_CF_DPO_BETA",
     "DEFAULT_CF_DPO_MARGIN",
     "DEFAULT_GAE_LAMBDA",
     "DEFAULT_GAMMA_TURN",
     "VALID_ANCHOR_MODES",
     "broadcast_turn_to_decisions",
+    "build_recurrent_turn_chunks",
     "compute_clipped_is_ratio",
     "compute_decision_level_turn_gae",
     "compute_ppo_clipped_surrogate",
@@ -870,5 +1184,6 @@ __all__ = [
     "compute_turn_gae",
     "extract_behavior_old_logp",
     "merge_behavior_and_init_logp",
+    "pack_recurrent_chunk_minibatches",
     "resolve_trust_region_anchor",
 ]

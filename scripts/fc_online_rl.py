@@ -3013,10 +3013,18 @@ def build_gpu_learner_command(
     save_critic_sidecar: Optional[Union[str, Path]] = None,
     v_win_min: float = DEFAULT_RL_V_WIN_MIN,
     v_win_max: float = DEFAULT_RL_V_WIN_MAX,
+    bptt_len: int = 1,
+    bptt_burn_in: int = 0,
     python_exe: str = sys.executable,
     script_path: Optional[str] = None,
 ) -> List[str]:
     """Build moving-anchor or dual-anchor online RL update command."""
+    eff_bptt_len = int(bptt_len)
+    eff_bptt_burn_in = int(bptt_burn_in)
+    if eff_bptt_len < 1:
+        raise ValueError(f"Invalid bptt_len {bptt_len!r}; expected >= 1")
+    if eff_bptt_burn_in < 0:
+        raise ValueError(f"Invalid bptt_burn_in {bptt_burn_in!r}; expected >= 0")
     eff_anchor_mode = str(anchor_mode or DEFAULT_ONLINE_ANCHOR_MODE).strip().lower()
     if eff_anchor_mode not in VALID_ONLINE_ANCHOR_MODES:
         raise ValueError(
@@ -3090,6 +3098,10 @@ def build_gpu_learner_command(
         f"{float(v_win_min):.6g}",
         "--v-win-max",
         f"{float(v_win_max):.6g}",
+        "--bptt-len",
+        str(eff_bptt_len),
+        "--bptt-burn-in",
+        str(eff_bptt_burn_in),
         "--out-cvfc",
         str(out_cvfc),
         "--metrics-json",
@@ -3514,6 +3526,8 @@ class OnlineRLConfig:
     keep_last_batches: int = 0
     v_win_min: float = DEFAULT_RL_V_WIN_MIN
     v_win_max: float = DEFAULT_RL_V_WIN_MAX
+    bptt_len: int = 1
+    bptt_burn_in: int = 0
 
     def __post_init__(self) -> None:
         if self.mode not in VALID_MODES:
@@ -3570,6 +3584,12 @@ class OnlineRLConfig:
         self.v_win_max = float(self.v_win_max)
         if not (math.isfinite(self.v_win_min) and math.isfinite(self.v_win_max) and self.v_win_max > self.v_win_min):
             raise ValueError(f"Invalid v_win range: [{self.v_win_min}, {self.v_win_max}]")
+        self.bptt_len = int(self.bptt_len)
+        self.bptt_burn_in = int(self.bptt_burn_in)
+        if self.bptt_len < 1:
+            raise ValueError(f"Invalid bptt_len: {self.bptt_len}; expected >= 1")
+        if self.bptt_burn_in < 0:
+            raise ValueError(f"Invalid bptt_burn_in: {self.bptt_burn_in}; expected >= 0")
 
 
 # Injectable hooks for clean production wiring AND deterministic unit testing
@@ -3846,6 +3866,8 @@ class OnlineRLLineage:
                 "keep_last_batches": self.config.keep_last_batches,
                 "v_win_min": self.config.v_win_min,
                 "v_win_max": self.config.v_win_max,
+                "bptt_len": self.config.bptt_len,
+                "bptt_burn_in": self.config.bptt_burn_in,
             },
             "curriculum": self.curriculum.current_mix().to_dict(),
             "curriculum_mix_spec_json": self.curriculum.to_mix_spec_json(),
@@ -4638,6 +4660,8 @@ class OnlineRLLineage:
                 save_critic_sidecar=eff_save_critic_sidecar,
                 v_win_min=config.v_win_min,
                 v_win_max=config.v_win_max,
+                bptt_len=config.bptt_len,
+                bptt_burn_in=config.bptt_burn_in,
                 python_exe=gpu_py,
                 script_path=f"{config.remote_repo_dir}/scripts/fc_real_bnw_rl.py",
             )
@@ -5363,6 +5387,8 @@ def build_lineage_plan(config: OnlineRLConfig) -> Dict[str, Any]:
             "dual_anchor_sub1_peace_coef": config.dual_anchor_sub1_peace_coef,
             "cap_risk_aux_coef": config.cap_risk_aux_coef,
             "gamma": config.gamma,
+            "bptt_len": config.bptt_len,
+            "bptt_burn_in": config.bptt_burn_in,
             "vgs_every": config.vgs_every,
             "outer_gate_every": config.outer_gate_every,
         },
@@ -5534,6 +5560,18 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         default=DEFAULT_RL_V_WIN_MAX,
         help="Upper bound of V_win HL-Gauss critic supports forwarded to GPU learner (default 3.3)",
     )
+    parser.add_argument(
+        "--bptt-len",
+        type=int,
+        default=1,
+        help="Recurrent BPTT unroll horizon in turns forwarded to GPU learner (default 1; supports 1, 8, 16, 32)",
+    )
+    parser.add_argument(
+        "--bptt-burn-in",
+        type=int,
+        default=0,
+        help="R2D2 no-grad burn-in turns before active BPTT window forwarded to GPU learner (default 0; e.g. 4)",
+    )
 
 
 def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
@@ -5587,6 +5625,8 @@ def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
         keep_last_batches=max(0, int(getattr(args, "keep_last_batches", 0) or 0)),
         v_win_min=float(getattr(args, "v_win_min", DEFAULT_RL_V_WIN_MIN)),
         v_win_max=float(getattr(args, "v_win_max", DEFAULT_RL_V_WIN_MAX)),
+        bptt_len=int(getattr(args, "bptt_len", 1) or 1),
+        bptt_burn_in=int(getattr(args, "bptt_burn_in", 0) or 0),
     )
 
 

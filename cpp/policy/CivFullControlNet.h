@@ -66,7 +66,28 @@ namespace CivFCNet {
 
 static const int L_WORLD                  = 64;
 static const int L_WORLD_PLUS_ACT         = 65;  // 64 cached world tokens + 1 live [ACT] token
+static const int L_WORLD_MAX              = 192; // v26_varlen max dynamic entity bucket
+static const int L_WORLD_MAX_PLUS_ACT     = 193; // 192 max world tokens + 1 live [ACT] token
+static const int WORLD_BUCKET_COUNT       = 4;   // {64, 96, 128, 192}
 static const int D_W                      = 24;  // raw world token feature dim
+
+inline int SelectWorldBucket(int nTokens) {
+    if (nTokens <= 64)  return 64;
+    if (nTokens <= 96)  return 96;
+    if (nTokens <= 128) return 128;
+    return 192;
+}
+
+inline int WorldBucketIndex(int bucketLen) {
+    if (bucketLen <= 64)  return 0;
+    if (bucketLen <= 96)  return 1;
+    if (bucketLen <= 128) return 2;
+    return 3;
+}
+
+inline bool IsValidWorldBucket(int L) {
+    return (L == 64 || L == 96 || L == 128 || L == 192);
+}
 static const int D_ACT                    = 16;  // raw live [ACT] feature dim
 static const int D_CAND                   = 16;  // CivFC::CAND_FEAT_DIM
 static const int MAX_CANDS                = 64;  // max legal candidates per decision
@@ -137,10 +158,11 @@ static const uint32_t CVFC_VERSION        = 1u;
 static const uint32_t ARCH_PURE_CIVFORMER = 0u;
 static const uint32_t ARCH_DEEPSETS_POOL  = 1u;
 
-static const uint32_t FCT1_MAGIC          = 0x31544346u; // "FCT1"
-static const uint32_t FCT1_VERSION        = 1u;
-static const uint32_t FCT1_DTYPE_FP32     = 0u;
-static const uint32_t FCT1_DTYPE_FP16     = 1u;
+static const uint32_t FCT1_MAGIC             = 0x31544346u; // "FCT1"
+static const uint32_t FCT1_VERSION           = 1u;
+static const uint32_t FCT1_DTYPE_FP32        = 0u;
+static const uint32_t FCT1_DTYPE_FP16        = 1u;
+static const uint32_t FCT1_FLAG_VARLEN_WORLD = 1u; // Header.reserved bit 0: dynamic l_world in WorldMeta + int16 cand_ptr
 
 enum FCT1FrameType {
     FCT1_FRAME_WORLD    = 1,
@@ -415,34 +437,45 @@ inline void ComputeHexBucketsPair(int16_t q1,
 }
 
 // ============================================================================
-// WorldTokenSnapshot64 (L = 64, D_W = 24, Strict Human FoW)
+// WorldTokenSnapshot64 (Dynamic L in {64, 96, 128, 192}, D_W = 24, Strict FoW)
+// Legacy L=64 default (CIV5_FC_VARLEN_WORLD=0) stays 100% bit-exact with v25_3.
 // ============================================================================
 
 struct WorldTokenSnapshot64 {
-    float    feat[L_WORLD][D_W];
-    uint8_t  type_id[L_WORLD];
-    uint8_t  mask[L_WORLD];
-    int16_t  hex_qr[L_WORLD][2];
-    uint8_t  rel_id[L_WORLD][L_WORLD]; // 0..3 pairwise relation bucket
-    int32_t  entity_id[L_WORLD];       // engine entity ID (city/unit/player/plotIdx), -1 if none
+    float    feat[L_WORLD_MAX][D_W];
+    uint8_t  type_id[L_WORLD_MAX];
+    uint8_t  mask[L_WORLD_MAX];
+    int16_t  hex_qr[L_WORLD_MAX][2];
+    uint8_t  rel_id[L_WORLD_MAX][L_WORLD_MAX]; // 0..3 pairwise relation bucket
+    int32_t  entity_id[L_WORLD_MAX];           // engine entity ID (city/unit/player/plotIdx), -1 if none
     int16_t  map_w;
     int16_t  map_h;
     uint8_t  wrap_x;
     uint8_t  reserved[3];
+    uint16_t l_world;                          // active bucket length: 64 (default) | 96 | 128 | 192
+    uint16_t raw_entity_count;                 // uncapped live entity count before >192 fallback
     uint32_t world_epoch_id;
     int32_t  turn;
     int32_t  seat;
 
     WorldTokenSnapshot64() {
-        Clear();
+        Clear(L_WORLD);
     }
 
-    void Clear() {
-        std::memset(feat, 0, sizeof(feat));
-        std::memset(mask, 0, sizeof(mask));
-        std::memset(rel_id, REL_NEUTRAL_SITE, sizeof(rel_id));
-        for (int i = 0; i < L_WORLD; ++i) {
-            type_id[i]   = DefaultSlotType(i);
+    int EffectiveLength() const {
+        const int L = static_cast<int>(l_world);
+        return IsValidWorldBucket(L) ? L : L_WORLD;
+    }
+
+    void Clear(int bucketLen = L_WORLD) {
+        const int L = IsValidWorldBucket(bucketLen) ? bucketLen : L_WORLD;
+        l_world          = static_cast<uint16_t>(L);
+        raw_entity_count = 0u;
+        std::memset(feat, 0, static_cast<size_t>(L) * sizeof(feat[0]));
+        std::memset(mask, 0, static_cast<size_t>(L));
+        for (int i = 0; i < L; ++i) {
+            std::memset(rel_id[i], REL_NEUTRAL_SITE, static_cast<size_t>(L));
+            type_id[i]   = (L == L_WORLD) ? DefaultSlotType(i) : static_cast<uint8_t>(TOK_OVERFLOW);
             hex_qr[i][0] = NON_SPATIAL_COORD;
             hex_qr[i][1] = NON_SPATIAL_COORD;
             entity_id[i] = -1;
@@ -456,6 +489,50 @@ struct WorldTokenSnapshot64 {
         world_epoch_id = 0u;
         turn           = 0;
         seat           = -1;
+    }
+
+    void EnsureBucketCleared(int newBucketLen) {
+        const int newL = IsValidWorldBucket(newBucketLen) ? newBucketLen : L_WORLD;
+        const int oldL = EffectiveLength();
+        if (newL > oldL) {
+            std::memset(feat[oldL], 0, static_cast<size_t>(newL - oldL) * sizeof(feat[0]));
+            std::memset(mask + oldL, 0, static_cast<size_t>(newL - oldL));
+            for (int i = 0; i < oldL; ++i) {
+                std::memset(rel_id[i] + oldL, REL_NEUTRAL_SITE, static_cast<size_t>(newL - oldL));
+            }
+            for (int i = oldL; i < newL; ++i) {
+                std::memset(rel_id[i], REL_NEUTRAL_SITE, static_cast<size_t>(newL));
+                type_id[i]   = static_cast<uint8_t>(TOK_OVERFLOW);
+                hex_qr[i][0] = NON_SPATIAL_COORD;
+                hex_qr[i][1] = NON_SPATIAL_COORD;
+                entity_id[i] = -1;
+            }
+        }
+        l_world = static_cast<uint16_t>(newL);
+    }
+
+    void CopyFrom(const WorldTokenSnapshot64& src) {
+        if (this == &src) return;
+        const int L = src.EffectiveLength();
+        l_world          = static_cast<uint16_t>(L);
+        raw_entity_count = src.raw_entity_count;
+        map_w            = src.map_w;
+        map_h            = src.map_h;
+        wrap_x           = src.wrap_x;
+        reserved[0]      = src.reserved[0];
+        reserved[1]      = src.reserved[1];
+        reserved[2]      = src.reserved[2];
+        world_epoch_id   = src.world_epoch_id;
+        turn             = src.turn;
+        seat             = src.seat;
+        std::memcpy(feat, src.feat, static_cast<size_t>(L) * sizeof(feat[0]));
+        std::memcpy(type_id, src.type_id, static_cast<size_t>(L));
+        std::memcpy(mask, src.mask, static_cast<size_t>(L));
+        std::memcpy(hex_qr, src.hex_qr, static_cast<size_t>(L) * sizeof(hex_qr[0]));
+        std::memcpy(entity_id, src.entity_id, static_cast<size_t>(L) * sizeof(entity_id[0]));
+        for (int i = 0; i < L; ++i) {
+            std::memcpy(rel_id[i], src.rel_id[i], static_cast<size_t>(L));
+        }
     }
 
     static uint8_t DefaultSlotType(int slot) {
@@ -474,21 +551,27 @@ struct WorldTokenSnapshot64 {
     }
 
     int CountActive() const {
+        const int L = EffectiveLength();
         int c = 0;
-        for (int i = 0; i < L_WORLD; ++i) {
+        for (int i = 0; i < L; ++i) {
             if (mask[i] != 0u) ++c;
         }
         return c;
     }
 
-    // Populates pairwise rel_id[64][64] from per-slot allegiance codes:
+    // Populates pairwise rel_id[L][L] from per-slot allegiance codes:
     //   slot_side[i]: 0 = own, 1 = war_enemy/barb, 2 = peace_civ/cs, 3 = neutral/settle
-    void PopulatePairwiseRelations(const uint8_t slot_side[L_WORLD]) {
-        for (int i = 0; i < L_WORLD; ++i) {
+    void PopulatePairwiseRelations(const uint8_t* slot_side) {
+        const int L = EffectiveLength();
+        for (int i = 0; i < L; ++i) {
             const uint8_t si = slot_side[i];
-            for (int j = 0; j < L_WORLD; ++j) {
+            if (mask[i] == 0u || si == 3u) {
+                std::memset(rel_id[i], REL_NEUTRAL_SITE, static_cast<size_t>(L));
+                continue;
+            }
+            for (int j = 0; j < L; ++j) {
                 const uint8_t sj = slot_side[j];
-                if (mask[i] == 0u || mask[j] == 0u || si == 3u || sj == 3u) {
+                if (mask[j] == 0u || sj == 3u) {
                     rel_id[i][j] = static_cast<uint8_t>(REL_NEUTRAL_SITE);
                 } else if (si == 0u && sj == 0u) {
                     rel_id[i][j] = static_cast<uint8_t>(REL_OWN_OWN);
@@ -539,12 +622,14 @@ struct CachedFlags {
     int   plan_interval;  // >= 1 (default 10)
     float plan_ema;       // <= 0.0f = interval mode (default), (0, 1] = continuous EMA/gate mode
     int   rival_obs;      // -1 = uninitialized, 0 = OFF (default), 1 = ON
+    int   varlen_world;   // -1 = uninitialized, 0 = OFF (legacy L=64), 1 = ON (dynamic 64/96/128/192)
 
     CachedFlags()
         : plan_persist(-1),
           plan_interval(10),
           plan_ema(0.0f),
-          rival_obs(-1) {}
+          rival_obs(-1),
+          varlen_world(-1) {}
 };
 
 inline CachedFlags& FlagsSingleton() {
@@ -572,6 +657,9 @@ inline void EnsureLoaded() {
     if (f.rival_obs < 0) {
         f.rival_obs = ParseBoolEnvDefaultFalse("CIV5_FC_V24_RIVAL_OBS") ? 1 : 0;
     }
+    if (f.varlen_world < 0) {
+        f.varlen_world = ParseBoolEnvDefaultFalse("CIV5_FC_VARLEN_WORLD") ? 1 : 0;
+    }
 }
 
 inline bool IsPlanPersistEnabled() {
@@ -594,12 +682,22 @@ inline bool IsRivalObsEnabled() {
     return FlagsSingleton().rival_obs != 0;
 }
 
+inline bool IsVarlenWorldEnabled() {
+    EnsureLoaded();
+    return FlagsSingleton().varlen_world != 0;
+}
+
+inline void SetVarlenWorldForTest(int mode) {
+    FlagsSingleton().varlen_world = (mode < 0) ? -1 : ((mode != 0) ? 1 : 0);
+}
+
 inline void ResetForFork() {
     CachedFlags& f = FlagsSingleton();
     f.plan_persist  = -1;
     f.plan_interval = 10;
     f.plan_ema      = 0.0f;
     f.rival_obs     = -1;
+    f.varlen_world  = -1;
 }
 
 // Pure deterministic encoder for the 4 zero-padded Capital dims SLOT_OWN_CITY_START[20..23]
@@ -631,13 +729,13 @@ struct WorldEncodeCache {
     DirtyReason last_dirty_reason;
 
     WorldTokenSnapshot64 snapshot;
-    uint8_t     alive_mask[L_WORLD]; // dead-entity guard mask
+    uint8_t     alive_mask[L_WORLD_MAX]; // dead-entity guard mask
 
     // Tier-1 cached representations
-    float       H_world[L_WORLD][MAX_D_MODEL];
+    float       H_world[L_WORLD_MAX][MAX_D_MODEL];
     // Pre-projected Cross-Attention K, V per action layer: ca_kv(norm_ca_kv(H_world))
-    float       K_ca[MAX_ACTION_LAYERS][L_WORLD][MAX_D_MODEL];
-    float       V_ca[MAX_ACTION_LAYERS][L_WORLD][MAX_D_MODEL];
+    float       K_ca[MAX_ACTION_LAYERS][L_WORLD_MAX][MAX_D_MODEL];
+    float       V_ca[MAX_ACTION_LAYERS][L_WORLD_MAX][MAX_D_MODEL];
 
     // Turn-level recurrent memory and differentiable [PLAN] posture
     // Bug #3 Fix: mem_prev_used snapshots exact pre-GRU cache.mem used during EncodeWorld
@@ -706,23 +804,32 @@ struct WorldEncodeCache {
     // Diagnostics
     uint64_t    total_world_encodes;
     uint64_t    total_action_scores;
+    uint64_t    bucket_counts[WORLD_BUCKET_COUNT]; // {64, 96, 128, 192}
+    uint64_t    overflow_gt192_count;
 
-    WorldEncodeCache() {
+    WorldEncodeCache()
+        : has_encoded(false),
+          total_world_encodes(0ULL) {
         Reset();
     }
 
     void Reset() {
+        const bool wasUsed  = has_encoded || (total_world_encodes > 0ULL);
         last_epoch_id       = 0u;
         last_turn           = -1;
         moves_since_encode  = 0;
         dirty_flag          = true;
         has_encoded         = false;
         last_dirty_reason   = DIRTY_TURN_START;
-        snapshot.Clear();
+        snapshot.Clear(L_WORLD);
         std::memset(alive_mask, 0, sizeof(alive_mask));
-        std::memset(H_world, 0, sizeof(H_world));
-        std::memset(K_ca, 0, sizeof(K_ca));
-        std::memset(V_ca, 0, sizeof(V_ca));
+        if (wasUsed) {
+            // Only touch the 1.8 MB cache buffers for seats that actually ran inference,
+            // keeping physical RSS for unused seats 6..63 at zero!
+            std::memset(H_world, 0, sizeof(H_world));
+            std::memset(K_ca, 0, sizeof(K_ca));
+            std::memset(V_ca, 0, sizeof(V_ca));
+        }
         std::memset(mem, 0, sizeof(mem));
         std::memset(mem_prev_used, 0, sizeof(mem_prev_used));
         for (int i = 0; i < NUM_PLAN_CATS; ++i) {
@@ -737,8 +844,10 @@ struct WorldEncodeCache {
         epoch_happiness     = 0;
         trait_cache.Reset();
         settle_cache.Reset();
-        total_world_encodes = 0ULL;
-        total_action_scores = 0ULL;
+        total_world_encodes  = 0ULL;
+        total_action_scores  = 0ULL;
+        for (int b = 0; b < WORLD_BUCKET_COUNT; ++b) bucket_counts[b] = 0ULL;
+        overflow_gt192_count = 0ULL;
     }
 
     void MarkDirty(DirtyReason reason) {
@@ -771,23 +880,16 @@ struct WorldEncodeCache {
 
     void MarkEntityDead(int32_t engineEntityId, int entityNs = 0) {
         if (engineEntityId >= 0) {
-            int sBegin = SLOT_OWN_CITY_START;
-            int sEnd   = SLOT_OVF_OWN;
-            if (entityNs == 1) {
-                sBegin = SLOT_OWN_CITY_START;
-                sEnd   = SLOT_OWN_CITY_START + COUNT_OWN_CITY;
-            } else if (entityNs == 2) {
-                sBegin = SLOT_OWN_UNIT_START;
-                sEnd   = SLOT_OWN_UNIT_START + COUNT_OWN_UNIT;
-            } else if (entityNs == 3) {
-                sBegin = SLOT_ENEMY_UNIT_START;
-                sEnd   = SLOT_ENEMY_UNIT_START + COUNT_ENEMY_UNIT;
-            } else if (entityNs == 4) {
-                sBegin = SLOT_ENEMY_CITY_START;
-                sEnd   = SLOT_ENEMY_CITY_START + COUNT_ENEMY_CITY;
-            }
-            for (int i = sBegin; i < sEnd; ++i) {
-                if (snapshot.entity_id[i] == engineEntityId) {
+            const int L = snapshot.EffectiveLength();
+            for (int i = SLOT_OWN_CITY_START; i < L; ++i) {
+                const uint8_t tid = snapshot.type_id[i];
+                bool matchNs = false;
+                if (entityNs == 1)      matchNs = (tid == static_cast<uint8_t>(TOK_OWN_CITY));
+                else if (entityNs == 2) matchNs = (tid == static_cast<uint8_t>(TOK_OWN_UNIT));
+                else if (entityNs == 3) matchNs = (tid == static_cast<uint8_t>(TOK_ENEMY_UNIT));
+                else if (entityNs == 4) matchNs = (tid == static_cast<uint8_t>(TOK_ENEMY_CITY));
+                else                    matchNs = (tid != static_cast<uint8_t>(TOK_OVERFLOW));
+                if (matchNs && snapshot.entity_id[i] == engineEntityId) {
                     alive_mask[i] = 0u;
                 }
             }
@@ -803,10 +905,16 @@ struct WorldEncodeCache {
         PTR_SPATIAL_COORD = 4
     };
 
+    inline bool IsSlotAliveForPtr(int i) const {
+        return has_encoded ? (alive_mask[i] != 0u) : (snapshot.mask[i] != 0u);
+    }
+
     int ResolvePointerSlotByCoord(int16_t targetQ, int16_t targetR) const {
         if (!IsValidAxial(targetQ, targetR)) return -1;
-        for (int i = SLOT_OWN_CITY_START; i < SLOT_OVF_OWN; ++i) {
-            if (alive_mask[i] != 0u &&
+        const int L = snapshot.EffectiveLength();
+        for (int i = SLOT_OWN_CITY_START; i < L; ++i) {
+            if (snapshot.type_id[i] == static_cast<uint8_t>(TOK_OVERFLOW)) continue;
+            if (IsSlotAliveForPtr(i) &&
                 snapshot.hex_qr[i][0] == targetQ &&
                 snapshot.hex_qr[i][1] == targetR) {
                 return i;
@@ -820,24 +928,37 @@ struct WorldEncodeCache {
                                 int16_t targetQ,
                                 int16_t targetR) const {
         if (ns == PTR_NONE) return -1;
+        const int L = snapshot.EffectiveLength();
         if (ns == PTR_OWN_CITY && targetEntityId >= 0) {
-            for (int i = SLOT_OWN_CITY_START; i < SLOT_OWN_CITY_START + COUNT_OWN_CITY; ++i) {
-                if (alive_mask[i] != 0u && snapshot.entity_id[i] == targetEntityId) return i;
+            for (int i = SLOT_OWN_CITY_START; i < L; ++i) {
+                if (snapshot.type_id[i] == static_cast<uint8_t>(TOK_OWN_CITY) &&
+                    IsSlotAliveForPtr(i) && snapshot.entity_id[i] == targetEntityId) {
+                    return i;
+                }
             }
             return ResolvePointerSlotByCoord(targetQ, targetR);
         }
         if (ns == PTR_OWN_UNIT && targetEntityId >= 0) {
-            for (int i = SLOT_OWN_UNIT_START; i < SLOT_OWN_UNIT_START + COUNT_OWN_UNIT; ++i) {
-                if (alive_mask[i] != 0u && snapshot.entity_id[i] == targetEntityId) return i;
+            for (int i = SLOT_OWN_CITY_START; i < L; ++i) {
+                if (snapshot.type_id[i] == static_cast<uint8_t>(TOK_OWN_UNIT) &&
+                    IsSlotAliveForPtr(i) && snapshot.entity_id[i] == targetEntityId) {
+                    return i;
+                }
             }
             return ResolvePointerSlotByCoord(targetQ, targetR);
         }
         if (ns == PTR_PLAYER && targetEntityId >= 0) {
-            for (int i = SLOT_OPP_START; i < SLOT_OPP_START + COUNT_OPP; ++i) {
-                if (alive_mask[i] != 0u && snapshot.entity_id[i] == targetEntityId) return i;
+            for (int i = SLOT_OWN_CITY_START; i < L; ++i) {
+                if (snapshot.type_id[i] == static_cast<uint8_t>(TOK_OPP_CIV) &&
+                    IsSlotAliveForPtr(i) && snapshot.entity_id[i] == targetEntityId) {
+                    return i;
+                }
             }
-            for (int i = SLOT_CS_START; i < SLOT_CS_START + COUNT_CS; ++i) {
-                if (alive_mask[i] != 0u && snapshot.entity_id[i] == targetEntityId) return i;
+            for (int i = SLOT_OWN_CITY_START; i < L; ++i) {
+                if (snapshot.type_id[i] == static_cast<uint8_t>(TOK_CITY_STATE) &&
+                    IsSlotAliveForPtr(i) && snapshot.entity_id[i] == targetEntityId) {
+                    return i;
+                }
             }
             return -1;
         }
@@ -902,7 +1023,7 @@ struct CVFCHeader {
         if (action_layers == 0u || action_layers > static_cast<uint32_t>(MAX_ACTION_LAYERS)) return false;
         if (d_ffn_world == 0u || d_ffn_world > static_cast<uint32_t>(MAX_D_FFN)) return false;
         if (d_ffn_action == 0u || d_ffn_action > static_cast<uint32_t>(MAX_D_FFN)) return false;
-        if (l_world != static_cast<uint32_t>(L_WORLD)) return false;
+        if (!IsValidWorldBucket(static_cast<int>(l_world))) return false;
         if (d_world_in != static_cast<uint32_t>(D_W)) return false;
         if (d_mem == 0u || d_mem > static_cast<uint32_t>(MAX_D_MEM)) return false;
         if (n_plans != static_cast<uint32_t>(NUM_PLAN_CATS)) return false;
@@ -1777,7 +1898,7 @@ struct ActionInputs {
     int      num_cands;
     float    cand_feat[MAX_CANDS][D_CAND];
     uint8_t  cand_verb[MAX_CANDS];
-    int8_t   cand_ptr[MAX_CANDS];        // -1 = null ptr, else 0..63
+    int16_t  cand_ptr[MAX_CANDS];        // -1 = null ptr, else 0..L_WORLD_MAX-1
     int16_t  cand_rel_qr[MAX_CANDS][2];  // relative axial (dq, dr) from act_qr (NON_SPATIAL_REL_VAL if none)
     uint8_t  legal_mask[MAX_CANDS];      // 1 = legal, 0 = illegal
 
@@ -1793,8 +1914,8 @@ struct ActionInputs {
         num_cands = 0;
         std::memset(cand_feat, 0, sizeof(cand_feat));
         std::memset(cand_verb, 0, sizeof(cand_verb));
-        std::memset(cand_ptr, -1, sizeof(cand_ptr));
         for (int k = 0; k < MAX_CANDS; ++k) {
+            cand_ptr[k]       = static_cast<int16_t>(-1);
             cand_rel_qr[k][0] = NON_SPATIAL_REL_VAL;
             cand_rel_qr[k][1] = NON_SPATIAL_REL_VAL;
             legal_mask[k]     = 0u;
@@ -1804,30 +1925,30 @@ struct ActionInputs {
 
 // Fixed-size scratch workspace: ZERO heap allocations during EncodeWorld / ScoreActions!
 struct InferenceScratch {
-    float   x_buf[L_WORLD][MAX_D_MODEL];
-    float   xn_buf[L_WORLD][MAX_D_MODEL];
-    float   q_buf[L_WORLD][MAX_D_MODEL];
-    float   k_buf[L_WORLD][MAX_D_MODEL];
-    float   v_buf[L_WORLD][MAX_D_MODEL];
-    float   attn_out[L_WORLD][MAX_D_MODEL];
-    float   attn_scores[L_WORLD];
+    float   x_buf[L_WORLD_MAX][MAX_D_MODEL];
+    float   xn_buf[L_WORLD_MAX][MAX_D_MODEL];
+    float   q_buf[L_WORLD_MAX][MAX_D_MODEL];
+    float   k_buf[L_WORLD_MAX][MAX_D_MODEL];
+    float   v_buf[L_WORLD_MAX][MAX_D_MODEL];
+    float   attn_out[L_WORLD_MAX][MAX_D_MODEL];
+    float   attn_scores[L_WORLD_MAX];
     float   ffn_gate[MAX_D_FFN];
     float   ffn_up[MAX_D_FFN];
     float   ffn_gate_tile[4][MAX_D_FFN];
     float   ffn_up_tile[4][MAX_D_FFN];
 
     // DeepSets world pool scratch
-    float   pool_scores[L_WORLD];
+    float   pool_scores[L_WORLD_MAX];
     float   pool_3d[3 * MAX_D_MODEL];
     float   pool_out[MAX_D_MODEL];
 
-    // Pairwise hex buckets for L_WORLD x L_WORLD
-    uint8_t dist_mat[L_WORLD][L_WORLD];
-    uint8_t dir_mat[L_WORLD][L_WORLD];
+    // Pairwise hex buckets for L_WORLD_MAX x L_WORLD_MAX
+    uint8_t dist_mat[L_WORLD_MAX][L_WORLD_MAX];
+    uint8_t dir_mat[L_WORLD_MAX][L_WORLD_MAX];
 
     // PMA + GRU scratch
-    float   pma_k[L_WORLD][MAX_D_MODEL];
-    float   pma_v[L_WORLD][MAX_D_MODEL];
+    float   pma_k[L_WORLD_MAX][MAX_D_MODEL];
+    float   pma_v[L_WORLD_MAX][MAX_D_MODEL];
     float   pma_concat[NUM_PMA_SEEDS * MAX_D_MODEL];
     float   pma_out[MAX_D_MODEL];
     float   gru_in[2 * MAX_D_MODEL];
@@ -1844,10 +1965,10 @@ struct InferenceScratch {
     float   ck_buf[MAX_CANDS][MAX_D_MODEL];
     float   cv_buf[MAX_CANDS][MAX_D_MODEL];
     float   c_attn_out[MAX_CANDS][MAX_D_MODEL];
-    float   ca_scores[L_WORLD_PLUS_ACT];
-    uint8_t ca_mask[L_WORLD_PLUS_ACT];
-    uint8_t ca_dist[MAX_CANDS][L_WORLD_PLUS_ACT];
-    uint8_t ca_dir[MAX_CANDS][L_WORLD_PLUS_ACT];
+    float   ca_scores[L_WORLD_MAX_PLUS_ACT];
+    uint8_t ca_mask[L_WORLD_MAX_PLUS_ACT];
+    uint8_t ca_dist[MAX_CANDS][L_WORLD_MAX_PLUS_ACT];
+    uint8_t ca_dir[MAX_CANDS][L_WORLD_MAX_PLUS_ACT];
     float   world_mean[MAX_D_MODEL];
     float   world_max[MAX_D_MODEL];
     float   cand_mean[MAX_D_MODEL];
@@ -2015,23 +2136,27 @@ public:
         const int dfw  = static_cast<int>(m_hdr.d_ffn_world);
         const int dm   = static_cast<int>(m_hdr.d_mem);
         const int np   = static_cast<int>(m_hdr.n_plans);
+        const int L    = snap.EffectiveLength();
         const int mapW = (snap.wrap_x != 0u && snap.map_w > 0) ? static_cast<int>(snap.map_w) : 0;
         const bool wrapX = (mapW > 0);
 
-        cache.snapshot = snap;
-        for (int i = 0; i < L_WORLD; ++i) {
+        cache.snapshot.CopyFrom(snap);
+        for (int i = 0; i < L; ++i) {
             cache.alive_mask[i] = snap.mask[i];
+        }
+        if (L < L_WORLD_MAX) {
+            std::memset(cache.alive_mask + L, 0, static_cast<size_t>(L_WORLD_MAX - L));
         }
 
         // 1. Build initial world input tokens (_build_world_input_tokens) via batched SgemmRowMajor
         float tmp_h[MAX_D_MODEL];
         float h_emp_raw[MAX_D_MODEL];
-        int activeIdx[L_WORLD];
+        int activeIdx[L_WORLD_MAX];
         int nActive = 0;
-        int featIdx[L_WORLD];
+        int featIdx[L_WORLD_MAX];
         int nFeat = 0;
-        float feat_packed[L_WORLD][D_W];
-        for (int i = 0; i < L_WORLD; ++i) {
+        float feat_packed[L_WORLD_MAX][D_W];
+        for (int i = 0; i < L; ++i) {
             if (snap.mask[i] != 0u) {
                 activeIdx[nActive++] = i;
             }
@@ -2149,7 +2274,7 @@ public:
         }
 
         // Add world_type_emb + world_in_norm + world_mask
-        for (int i = 0; i < L_WORLD; ++i) {
+        for (int i = 0; i < L; ++i) {
             if (snap.mask[i] == 0u) {
                 std::memset(sc.x_buf[i], 0, static_cast<size_t>(d) * sizeof(float));
                 continue;
@@ -2274,7 +2399,7 @@ public:
             for (int l = 0; l < nw; ++l) {
                 const WorldDeepSetsLayerPtrs& wl = m_ptrs.w_ds[l];
 
-                for (int i = 0; i < L_WORLD; ++i) {
+                for (int i = 0; i < L; ++i) {
                     if (snap.mask[i] == 0u) {
                         sc.pool_scores[i] = MASK_NEG_INF;
                         continue;
@@ -2286,8 +2411,8 @@ public:
                 float* mean_p = sc.pool_3d;
                 float* max_p  = sc.pool_3d + d;
                 float* w_p    = sc.pool_3d + 2 * d;
-                kernels::MaskedMeanMaxPool(sc.xn_buf, snap.mask, L_WORLD, d, mean_p, max_p);
-                kernels::MaskedSoftmaxInPlace(sc.pool_scores, snap.mask, L_WORLD);
+                kernels::MaskedMeanMaxPool(sc.xn_buf, snap.mask, L, d, mean_p, max_p);
+                kernels::MaskedSoftmaxInPlace(sc.pool_scores, snap.mask, L);
                 std::memset(w_p, 0, static_cast<size_t>(d) * sizeof(float));
                 for (int a = 0; a < nActive; ++a) {
                     const int i = activeIdx[a];
@@ -2322,7 +2447,7 @@ public:
         }
 
         // 3. Final World RMSNorm -> cache.H_world
-        for (int i = 0; i < L_WORLD; ++i) {
+        for (int i = 0; i < L; ++i) {
             if (snap.mask[i] == 0u) {
                 std::memset(cache.H_world[i], 0, static_cast<size_t>(d) * sizeof(float));
             } else {
@@ -2362,7 +2487,7 @@ public:
                 kernels::SgemmRowMajor(sc.xn_buf[0], W_ca_k, NULL, sc.k_buf[0], nActive, d, d, MAX_D_MODEL, d, MAX_D_MODEL, false);
                 kernels::SgemmRowMajor(sc.xn_buf[0], W_ca_v, NULL, sc.v_buf[0], nActive, d, d, MAX_D_MODEL, d, MAX_D_MODEL, false);
                 int aCursor = 0;
-                for (int i = 0; i < L_WORLD; ++i) {
+                for (int i = 0; i < L; ++i) {
                     if (aCursor < nActive && activeIdx[aCursor] == i) {
                         std::memcpy(cache.K_ca[l][i], sc.k_buf[aCursor], static_cast<size_t>(d) * sizeof(float));
                         std::memcpy(cache.V_ca[l][i], sc.v_buf[aCursor], static_cast<size_t>(d) * sizeof(float));
@@ -2384,6 +2509,10 @@ public:
         }
         cache.has_encoded        = true;
         ++cache.total_world_encodes;
+        ++cache.bucket_counts[WorldBucketIndex(L)];
+        if (static_cast<int>(snap.raw_entity_count) > L_WORLD_MAX) {
+            ++cache.overflow_gt192_count;
+        }
         return true;
     }
 
@@ -2399,6 +2528,7 @@ public:
         const int nh = static_cast<int>(m_hdr.n_heads);
         const int dh = d / nh;
         const int dm = static_cast<int>(m_hdr.d_mem);
+        const int L  = cache.snapshot.EffectiveLength();
 
         if (m_hdr.arch_type == ARCH_PURE_CIVFORMER) {
             const float inv_sqrt_dh = 1.0f / std::sqrt(static_cast<float>(dh));
@@ -2406,7 +2536,7 @@ public:
             const float* W_pma_v = m_ptrs.pma_kv_proj + static_cast<size_t>(d) * static_cast<size_t>(d);
 
             int nPmaActive = 0;
-            for (int i = 0; i < L_WORLD; ++i) {
+            for (int i = 0; i < L; ++i) {
                 if (cache.alive_mask[i] != 0u) {
                     kernels::RMSNorm(cache.H_world[i], m_ptrs.pma_norm_kv, sc.xn_buf[nPmaActive], d);
                     ++nPmaActive;
@@ -2446,7 +2576,7 @@ public:
             }
             kernels::Gemv(m_ptrs.pma_summary_w, sc.pma_concat, m_ptrs.pma_summary_b, sc.pma_out, d, NUM_PMA_SEEDS * d);
         } else {
-            kernels::MaskedMeanMaxPool(cache.H_world, cache.alive_mask, L_WORLD, d, sc.world_mean, sc.world_max);
+            kernels::MaskedMeanMaxPool(cache.H_world, cache.alive_mask, L, d, sc.world_mean, sc.world_max);
             float wm2[2 * MAX_D_MODEL];
             std::memcpy(wm2, sc.world_mean, static_cast<size_t>(d) * sizeof(float));
             std::memcpy(wm2 + d, sc.world_max, static_cast<size_t>(d) * sizeof(float));
@@ -2487,6 +2617,7 @@ public:
         const int dh   = d / nh;
         const int na   = static_cast<int>(m_hdr.action_layers);
         const int dfa  = static_cast<int>(m_hdr.d_ffn_action);
+        const int L    = cache.snapshot.EffectiveLength();
         const int sub  = (act.sub_id >= 0 && act.sub_id < NUM_SUBSYSTEMS) ? act.sub_id : 0;
         const int mapW = (cache.snapshot.wrap_x != 0u && cache.snapshot.map_w > 0)
                              ? static_cast<int>(cache.snapshot.map_w)
@@ -2543,7 +2674,7 @@ public:
                 }
 
                 const int ptr = static_cast<int>(act.cand_ptr[k]);
-                if (ptr >= 0 && ptr < L_WORLD && cache.alive_mask[ptr] != 0u) {
+                if (ptr >= 0 && ptr < L && cache.alive_mask[ptr] != 0u) {
                     kernels::GemvAccum(m_ptrs.ptr_proj, cache.H_world[ptr], h_c, d, d);
                 } else {
                     for (int j = 0; j < d; ++j) h_c[j] += m_ptrs.null_ptr_emb[j];
@@ -2559,13 +2690,13 @@ public:
         // 3. Action Decoder (na = 2 layers)
         if (m_hdr.arch_type == ARCH_PURE_CIVFORMER) {
             const float inv_sqrt_dh = 1.0f / std::sqrt(static_cast<float>(dh));
-            int activeW[L_WORLD];
+            int activeW[L_WORLD_MAX];
             int nActW = 0;
-            for (int j = 0; j < L_WORLD; ++j) {
+            for (int j = 0; j < L; ++j) {
                 sc.ca_mask[j] = cache.alive_mask[j];
                 if (cache.alive_mask[j] != 0u) activeW[nActW++] = j;
             }
-            sc.ca_mask[L_WORLD] = 1u;
+            sc.ca_mask[L] = 1u;
 
             // Derive candidate absolute axial hex from live act_qr + cand_rel_qr (skip masked world slots!)
             const bool actValid = (act.act_qr[1] >= 0);
@@ -2580,8 +2711,8 @@ public:
                         sc.ca_dist[k][j] = 10u;
                         sc.ca_dir[k][j]  = 6u;
                     }
-                    sc.ca_dist[k][L_WORLD] = 10u;
-                    sc.ca_dir[k][L_WORLD]  = 6u;
+                    sc.ca_dist[k][L] = 10u;
+                    sc.ca_dir[k][L]  = 6u;
                     continue;
                 }
                 const int16_t cq = static_cast<int16_t>(act.act_qr[0] + act.cand_rel_qr[k][0]);
@@ -2594,7 +2725,7 @@ public:
                                       mapW, wrapX, sc.ca_dist[k][j], sc.ca_dir[k][j]);
                 }
                 ComputeHexBuckets(cq, cr, act.act_qr[0], act.act_qr[1],
-                                  mapW, wrapX, sc.ca_dist[k][L_WORLD], sc.ca_dir[k][L_WORLD]);
+                                  mapW, wrapX, sc.ca_dist[k][L], sc.ca_dir[k][L]);
             }
 
             for (int l = 0; l < na; ++l) {
@@ -2668,8 +2799,8 @@ public:
                         }
                         {
                             const float dot = kernels::Dot(qh, sc.ca_k_act + hoff, dh) * inv_sqrt_dh;
-                            const int gidx = static_cast<int>(sc.ca_dist[k][L_WORLD]) * NUM_DIR_SECTORS +
-                                             static_cast<int>(sc.ca_dir[k][L_WORLD]);
+                            const int gidx = static_cast<int>(sc.ca_dist[k][L]) * NUM_DIR_SECTORS +
+                                             static_cast<int>(sc.ca_dir[k][L]);
                             sc.ca_scores[nActW] = dot + b_geom_h[gidx];
                         }
 
@@ -2715,7 +2846,7 @@ public:
             }
         } else {
             // DeepSetsPoolNet Action Decoder (exact match with DeepSetsActionBlock)
-            kernels::MaskedMeanMaxPool(cache.H_world, cache.alive_mask, L_WORLD, d, sc.world_mean, sc.world_max);
+            kernels::MaskedMeanMaxPool(cache.H_world, cache.alive_mask, L, d, sc.world_mean, sc.world_max);
             std::memcpy(sc.ds_ctx_5d,         sc.world_mean, static_cast<size_t>(d) * sizeof(float));
             std::memcpy(sc.ds_ctx_5d + d,     sc.world_max,  static_cast<size_t>(d) * sizeof(float));
             std::memcpy(sc.ds_ctx_5d + 4 * d, sc.h_act,      static_cast<size_t>(d) * sizeof(float));
@@ -3128,7 +3259,7 @@ struct FCT1DecisionRecord {
     float    act_feat[D_ACT];
     float    cand_feat[MAX_CANDS][D_CAND];
     uint8_t  cand_verb[MAX_CANDS];
-    int8_t   cand_ptr[MAX_CANDS];
+    int16_t  cand_ptr[MAX_CANDS];
     int16_t  cand_rel_qr[MAX_CANDS][2];
 
     FCT1DecisionRecord() {
@@ -3152,8 +3283,8 @@ struct FCT1DecisionRecord {
         std::memset(act_feat, 0, sizeof(act_feat));
         std::memset(cand_feat, 0, sizeof(cand_feat));
         std::memset(cand_verb, 0, sizeof(cand_verb));
-        std::memset(cand_ptr, -1, sizeof(cand_ptr));
         for (int k = 0; k < MAX_CANDS; ++k) {
+            cand_ptr[k]       = static_cast<int16_t>(-1);
             cand_rel_qr[k][0] = NON_SPATIAL_REL_VAL;
             cand_rel_qr[k][1] = NON_SPATIAL_REL_VAL;
         }
@@ -3181,7 +3312,7 @@ public:
         return s_inst;
     }
 
-    bool Open(const std::string& path, uint32_t featDtype = FCT1_DTYPE_FP16) {
+    bool Open(const std::string& path, uint32_t featDtype = FCT1_DTYPE_FP16, int varlenOverride = -1) {
         std::lock_guard<std::mutex> lock(m_mtx);
         CloseLocked();
         if (path.empty()) return false;
@@ -3195,6 +3326,8 @@ public:
         }
         m_hdr = FCT1Header();
         m_hdr.feat_dtype = (featDtype == FCT1_DTYPE_FP32) ? FCT1_DTYPE_FP32 : FCT1_DTYPE_FP16;
+        const bool useVarlen = (varlenOverride >= 0) ? (varlenOverride != 0) : v24_config::IsVarlenWorldEnabled();
+        m_hdr.reserved = useVarlen ? FCT1_FLAG_VARLEN_WORLD : 0u;
         if (!StageAppendLocked(&m_hdr, sizeof(m_hdr))) {
             CloseLocked();
             return false;
@@ -3352,6 +3485,7 @@ private:
             m_stageBuf.reserve(FCT1_STAGE_CAPACITY);
         }
         m_hdr = FCT1Header();
+        m_hdr.reserved = v24_config::IsVarlenWorldEnabled() ? FCT1_FLAG_VARLEN_WORLD : 0u;
         if (!StageAppendLocked(&m_hdr, sizeof(m_hdr))) {
             CloseLocked();
             return false;
@@ -3381,6 +3515,9 @@ private:
                                const float* mem64,
                                const float* plan10) {
         const uint32_t ftype = static_cast<uint32_t>(FCT1_FRAME_WORLD);
+        const bool isVarlen  = ((m_hdr.reserved & FCT1_FLAG_VARLEN_WORLD) != 0u);
+        const int L          = isVarlen ? snap.EffectiveLength() : L_WORLD;
+
         struct WorldMeta {
             uint32_t world_epoch_id;
             int32_t  turn;
@@ -3390,7 +3527,7 @@ private:
             uint8_t  wrap_x;
             uint8_t  n_active;
             uint8_t  has_mem_plan;
-            uint8_t  reserved;
+            uint8_t  l_world; // 0u in legacy L=64 mode; 64/96/128/192 in varlen mode
         } meta;
 
         meta.world_epoch_id = snap.world_epoch_id;
@@ -3401,13 +3538,14 @@ private:
         meta.wrap_x         = snap.wrap_x;
         meta.n_active       = static_cast<uint8_t>(snap.CountActive());
         meta.has_mem_plan   = (mem64 != NULL && plan10 != NULL) ? 1u : 0u;
-        meta.reserved       = 0u;
+        meta.l_world        = isVarlen ? static_cast<uint8_t>(L) : 0u;
 
-        uint8_t rel_packed[L_WORLD * L_WORLD / 4];
-        std::memset(rel_packed, 0, sizeof(rel_packed));
-        for (int i = 0; i < L_WORLD; ++i) {
-            for (int j = 0; j < L_WORLD; ++j) {
-                const int flat = i * L_WORLD + j;
+        uint8_t rel_packed[L_WORLD_MAX * L_WORLD_MAX / 4];
+        const size_t relPackedBytes = static_cast<size_t>((L * L) / 4);
+        std::memset(rel_packed, 0, relPackedBytes);
+        for (int i = 0; i < L; ++i) {
+            for (int j = 0; j < L; ++j) {
+                const int flat = i * L + j;
                 const uint8_t v = snap.rel_id[i][j] & 0x3u;
                 rel_packed[flat >> 2] |= static_cast<uint8_t>(v << ((flat & 3) * 2));
             }
@@ -3415,14 +3553,14 @@ private:
 
         if (!StageAppendLocked(&ftype, sizeof(ftype)) ||
             !StageAppendLocked(&meta, sizeof(meta)) ||
-            !StageAppendLocked(snap.type_id, L_WORLD) ||
-            !StageAppendLocked(snap.mask, L_WORLD) ||
-            !StageAppendLocked(snap.hex_qr, L_WORLD * 2 * sizeof(int16_t)) ||
-            !StageAppendLocked(rel_packed, sizeof(rel_packed))) {
+            !StageAppendLocked(snap.type_id, static_cast<size_t>(L)) ||
+            !StageAppendLocked(snap.mask, static_cast<size_t>(L)) ||
+            !StageAppendLocked(snap.hex_qr, static_cast<size_t>(L) * 2u * sizeof(int16_t)) ||
+            !StageAppendLocked(rel_packed, relPackedBytes)) {
             return false;
         }
 
-        for (int i = 0; i < L_WORLD; ++i) {
+        for (int i = 0; i < L; ++i) {
             if (snap.mask[i] != 0u) {
                 if (!WriteFloatVecLocked(snap.feat[i], D_W)) return false;
             }
@@ -3474,9 +3612,25 @@ private:
 
         if (!WriteFloatVecLocked(dec.act_feat, D_ACT)) return false;
         if (K > 0) {
-            if (!StageAppendLocked(dec.cand_verb, static_cast<size_t>(K)) ||
-                !StageAppendLocked(dec.cand_ptr, static_cast<size_t>(K)) ||
-                !StageAppendLocked(dec.cand_rel_qr, static_cast<size_t>(K) * sizeof(int16_t) * 2)) {
+            const bool isVarlen = ((m_hdr.reserved & FCT1_FLAG_VARLEN_WORLD) != 0u);
+            if (!StageAppendLocked(dec.cand_verb, static_cast<size_t>(K))) {
+                return false;
+            }
+            if (isVarlen) {
+                if (!StageAppendLocked(dec.cand_ptr, static_cast<size_t>(K) * sizeof(int16_t))) {
+                    return false;
+                }
+            } else {
+                int8_t ptr8[MAX_CANDS];
+                for (int k = 0; k < K; ++k) {
+                    const int p = static_cast<int>(dec.cand_ptr[k]);
+                    ptr8[k] = (p >= -1 && p < L_WORLD) ? static_cast<int8_t>(p) : static_cast<int8_t>(-1);
+                }
+                if (!StageAppendLocked(ptr8, static_cast<size_t>(K))) {
+                    return false;
+                }
+            }
+            if (!StageAppendLocked(dec.cand_rel_qr, static_cast<size_t>(K) * sizeof(int16_t) * 2)) {
                 return false;
             }
             for (int k = 0; k < K; ++k) {
@@ -3529,6 +3683,7 @@ public:
             return false;
         }
 
+        const bool isVarlen = ((out.header.reserved & FCT1_FLAG_VARLEN_WORLD) != 0u);
         uint32_t ftype = 0u;
         while (std::fread(&ftype, sizeof(ftype), 1, fp) == 1) {
             if (ftype == static_cast<uint32_t>(FCT1_FRAME_WORLD)) {
@@ -3541,13 +3696,17 @@ public:
                     uint8_t  wrap_x;
                     uint8_t  n_active;
                     uint8_t  has_mem_plan;
-                    uint8_t  reserved;
+                    uint8_t  l_world;
                 } meta;
                 if (std::fread(&meta, sizeof(meta), 1, fp) != 1) {
                     std::fclose(fp);
                     return false;
                 }
+                const int L = (isVarlen && IsValidWorldBucket(static_cast<int>(meta.l_world)))
+                                  ? static_cast<int>(meta.l_world)
+                                  : L_WORLD;
                 WorldTokenSnapshot64 snap;
+                snap.Clear(L);
                 snap.world_epoch_id = meta.world_epoch_id;
                 snap.turn           = meta.turn;
                 snap.seat           = meta.seat;
@@ -3555,21 +3714,22 @@ public:
                 snap.map_h          = meta.map_h;
                 snap.wrap_x         = meta.wrap_x;
 
-                uint8_t rel_packed[L_WORLD * L_WORLD / 4];
-                if (std::fread(snap.type_id, 1, L_WORLD, fp) != L_WORLD ||
-                    std::fread(snap.mask, 1, L_WORLD, fp) != L_WORLD ||
-                    std::fread(snap.hex_qr, sizeof(int16_t), L_WORLD * 2, fp) != L_WORLD * 2 ||
-                    std::fread(rel_packed, 1, sizeof(rel_packed), fp) != sizeof(rel_packed)) {
+                uint8_t rel_packed[L_WORLD_MAX * L_WORLD_MAX / 4];
+                const size_t relPackedBytes = static_cast<size_t>((L * L) / 4);
+                if (std::fread(snap.type_id, 1, static_cast<size_t>(L), fp) != static_cast<size_t>(L) ||
+                    std::fread(snap.mask, 1, static_cast<size_t>(L), fp) != static_cast<size_t>(L) ||
+                    std::fread(snap.hex_qr, sizeof(int16_t), static_cast<size_t>(L) * 2u, fp) != static_cast<size_t>(L) * 2u ||
+                    std::fread(rel_packed, 1, relPackedBytes, fp) != relPackedBytes) {
                     std::fclose(fp);
                     return false;
                 }
-                for (int i = 0; i < L_WORLD; ++i) {
-                    for (int j = 0; j < L_WORLD; ++j) {
-                        const int flat = i * L_WORLD + j;
+                for (int i = 0; i < L; ++i) {
+                    for (int j = 0; j < L; ++j) {
+                        const int flat = i * L + j;
                         snap.rel_id[i][j] = static_cast<uint8_t>((rel_packed[flat >> 2] >> ((flat & 3) * 2)) & 0x3u);
                     }
                 }
-                for (int i = 0; i < L_WORLD; ++i) {
+                for (int i = 0; i < L; ++i) {
                     if (snap.mask[i] != 0u) {
                         if (!ReadFloatVec(fp, out.header.feat_dtype, snap.feat[i], D_W)) {
                             std::fclose(fp);
@@ -3626,9 +3786,24 @@ public:
                 }
                 const int K = static_cast<int>(dec.num_cands);
                 if (K > 0) {
-                    if (std::fread(dec.cand_verb, 1, static_cast<size_t>(K), fp) != static_cast<size_t>(K) ||
-                        std::fread(dec.cand_ptr, 1, static_cast<size_t>(K), fp) != static_cast<size_t>(K) ||
-                        std::fread(dec.cand_rel_qr, sizeof(int16_t) * 2, static_cast<size_t>(K), fp) != static_cast<size_t>(K)) {
+                    if (std::fread(dec.cand_verb, 1, static_cast<size_t>(K), fp) != static_cast<size_t>(K)) {
+                        std::fclose(fp);
+                        return false;
+                    }
+                    if (isVarlen) {
+                        if (std::fread(dec.cand_ptr, sizeof(int16_t), static_cast<size_t>(K), fp) != static_cast<size_t>(K)) {
+                            std::fclose(fp);
+                            return false;
+                        }
+                    } else {
+                        int8_t ptr8[MAX_CANDS];
+                        if (std::fread(ptr8, 1, static_cast<size_t>(K), fp) != static_cast<size_t>(K)) {
+                            std::fclose(fp);
+                            return false;
+                        }
+                        for (int k = 0; k < K; ++k) dec.cand_ptr[k] = static_cast<int16_t>(ptr8[k]);
+                    }
+                    if (std::fread(dec.cand_rel_qr, sizeof(int16_t) * 2, static_cast<size_t>(K), fp) != static_cast<size_t>(K)) {
                         std::fclose(fp);
                         return false;
                     }
@@ -4271,8 +4446,10 @@ public:
             // v25_2 Fix: Anchor SUB_CITY_PURCHASE act_qr to primary alive own-city token
             // so spatial candidates get exact cand_rel_qr and full cross-attention geometry!
             if (ctx.sub == CivFC::SUB_CITY_PURCHASE) {
-                for (int s = SLOT_OWN_CITY_START; s < SLOT_OWN_CITY_START + COUNT_OWN_CITY; ++s) {
-                    if (cache.alive_mask[s] != 0u &&
+                const int Lsnap = cache.snapshot.EffectiveLength();
+                for (int s = SLOT_OWN_CITY_START; s < Lsnap; ++s) {
+                    if (cache.snapshot.type_id[s] == static_cast<uint8_t>(TOK_OWN_CITY) &&
+                        cache.IsSlotAliveForPtr(s) &&
                         IsValidAxial(cache.snapshot.hex_qr[s][0], cache.snapshot.hex_qr[s][1])) {
                         act.act_qr[0] = cache.snapshot.hex_qr[s][0];
                         act.act_qr[1] = cache.snapshot.hex_qr[s][1];
@@ -4313,7 +4490,7 @@ public:
                 act.cand_rel_qr[k][0] = NON_SPATIAL_REL_VAL;
                 act.cand_rel_qr[k][1] = NON_SPATIAL_REL_VAL;
             }
-            act.cand_ptr[k]   = static_cast<int8_t>(ResolveCandidatePointerTyped(cache, ctx.sub, c, cq, cr, ctx.actor_id));
+            act.cand_ptr[k]   = static_cast<int16_t>(ResolveCandidatePointerTyped(cache, ctx.sub, c, cq, cr, ctx.actor_id));
             act.legal_mask[k] = 1u;
         }
     }
@@ -4485,6 +4662,120 @@ inline int GetCachedSettleSiteCount(int seat, int expectedTurn = -1) {
     return FullControlNetRuntime::Instance().GetCachedSettleSiteCount(seat, expectedTurn);
 }
 
+// Pure deterministic dynamic slot layout planner (testable standalone outside Civ 5 DLL!).
+//   - varlenEnabled == false: exact legacy L=64 fixed slot ranges (100% bit-exact v25_3 parity).
+//   - varlenEnabled == true : packs all live entities contiguously into smallest bucket {64,96,128,192};
+//                             uses [OVF_OWN]/[OVF_ENEMY] fallback ONLY when raw entities exceed 192.
+struct DynamicSlotLayout {
+    int l_world;          // 64, 96, 128, or 192
+    int raw_entity_count; // uncapped total entity count
+    int slot_own_city;    int n_own_city;
+    int slot_civ_trait;   // always 1 token
+    int slot_opp;         int n_opp;
+    int slot_cs;          int n_cs;
+    int slot_settle;      int n_settle;
+    int slot_enemy_city;  int n_enemy_city;
+    int slot_own_unit;    int n_own_unit;
+    int slot_enemy_unit;  int n_enemy_unit;
+    int slot_ovf_own;     // -1 when no own-unit overflow
+    int slot_ovf_enemy;   // -1 when no enemy-unit overflow
+};
+
+inline DynamicSlotLayout ComputeWorldSlotLayout(bool varlenEnabled,
+                                                int totOwnCities,
+                                                int totEnemyCities,
+                                                int totOpps,
+                                                int totCS,
+                                                int totOwnUnits,
+                                                int totEnemyUnits,
+                                                int totSettleSites) {
+    DynamicSlotLayout L;
+    const int nSet = std::min(COUNT_SETTLE, std::max(0, totSettleSites));
+    const int cOwnC = std::max(0, totOwnCities);
+    const int cEnC  = std::max(0, totEnemyCities);
+    const int cOpp  = std::max(0, totOpps);
+    const int cCS   = std::max(0, totCS);
+    const int cOwnU = std::max(0, totOwnUnits);
+    const int cEnU  = std::max(0, totEnemyUnits);
+
+    L.raw_entity_count = 4 + cOwnC + cEnC + cOpp + cCS + cOwnU + cEnU + nSet;
+
+    if (!varlenEnabled) {
+        L.l_world         = L_WORLD;
+        L.slot_own_city   = SLOT_OWN_CITY_START;   L.n_own_city   = std::min(COUNT_OWN_CITY, cOwnC);
+        L.slot_enemy_city = SLOT_ENEMY_CITY_START; L.n_enemy_city = std::min(COUNT_ENEMY_CITY, cEnC);
+        L.slot_opp        = SLOT_OPP_START;        L.n_opp        = std::min(COUNT_OPP, cOpp);
+        L.slot_cs         = SLOT_CS_START;         L.n_cs         = std::min(COUNT_CS, cCS);
+        L.slot_own_unit   = SLOT_OWN_UNIT_START;   L.n_own_unit   = std::min(COUNT_OWN_UNIT, cOwnU);
+        L.slot_enemy_unit = SLOT_ENEMY_UNIT_START; L.n_enemy_unit = std::min(COUNT_ENEMY_UNIT, cEnU);
+        L.slot_civ_trait  = SLOT_CIV_TRAIT;
+        L.slot_settle     = SLOT_SETTLE_START;     L.n_settle     = nSet;
+        L.slot_ovf_own    = (cOwnU > COUNT_OWN_UNIT)   ? SLOT_OVF_OWN   : -1;
+        L.slot_ovf_enemy  = (cEnU  > COUNT_ENEMY_UNIT) ? SLOT_OVF_ENEMY : -1;
+        return L;
+    }
+
+    bool needOvfOwn   = false;
+    bool needOvfEnemy = false;
+
+    if (L.raw_entity_count <= L_WORLD_MAX) {
+        L.l_world      = SelectWorldBucket(L.raw_entity_count);
+        L.n_own_city   = cOwnC;
+        L.n_opp        = cOpp;
+        L.n_cs         = cCS;
+        L.n_settle     = nSet;
+        L.n_enemy_city = cEnC;
+        L.n_own_unit   = cOwnU;
+        L.n_enemy_unit = cEnU;
+    } else {
+        L.l_world      = L_WORLD_MAX;
+        L.n_own_city   = std::min(cOwnC, 24);
+        L.n_opp        = std::min(cOpp,  16);
+        L.n_cs         = std::min(cCS,   16);
+        L.n_settle     = nSet;
+        L.n_enemy_city = std::min(cEnC,  32);
+
+        const int nonUnit = 4 + L.n_own_city + L.n_opp + L.n_cs + L.n_settle + L.n_enemy_city;
+        const int rem     = std::max(0, L_WORLD_MAX - nonUnit);
+        if (cOwnU + cEnU <= rem) {
+            L.n_own_unit   = cOwnU;
+            L.n_enemy_unit = cEnU;
+        } else {
+            const int avail1 = std::max(0, rem - 1);
+            if (cOwnU <= avail1 / 2) {
+                L.n_own_unit   = cOwnU;
+                L.n_enemy_unit = std::min(cEnU, avail1 - L.n_own_unit);
+                needOvfOwn     = false;
+                needOvfEnemy   = (L.n_enemy_unit < cEnU);
+            } else if (cEnU <= avail1 - (avail1 / 2)) {
+                L.n_enemy_unit = cEnU;
+                L.n_own_unit   = std::min(cOwnU, avail1 - L.n_enemy_unit);
+                needOvfOwn     = (L.n_own_unit < cOwnU);
+                needOvfEnemy   = false;
+            } else {
+                const int avail2 = std::max(0, rem - 2);
+                L.n_own_unit     = avail2 / 2;
+                L.n_enemy_unit   = avail2 - L.n_own_unit;
+                needOvfOwn       = (L.n_own_unit < cOwnU);
+                needOvfEnemy     = (L.n_enemy_unit < cEnU);
+            }
+        }
+    }
+
+    int cursor = SLOT_OWN_CITY_START; // 3 (preserves Capital at slot 3 for V24_RIVAL_OBS & DeepSetsPoolNet!)
+    L.slot_own_city   = cursor; cursor += L.n_own_city;
+    L.slot_civ_trait  = cursor; cursor += 1;
+    L.slot_opp        = cursor; cursor += L.n_opp;
+    L.slot_cs         = cursor; cursor += L.n_cs;
+    L.slot_settle     = cursor; cursor += L.n_settle;
+    L.slot_enemy_city = cursor; cursor += L.n_enemy_city;
+    L.slot_own_unit   = cursor; cursor += L.n_own_unit;
+    L.slot_enemy_unit = cursor; cursor += L.n_enemy_unit;
+    L.slot_ovf_own    = needOvfOwn   ? cursor++ : -1;
+    L.slot_ovf_enemy  = needOvfEnemy ? cursor++ : -1;
+    return L;
+}
+
 // ============================================================================
 // Civ 5 Engine Strict Human-FoW L=64 World Tokenizer
 // (Compiled ONLY when Civ 5 core headers are included!)
@@ -4538,7 +4829,7 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
     out.map_h          = static_cast<int16_t>(kMap.getGridHeight());
     out.wrap_x         = kMap.isWrapX() ? 1u : 0u;
 
-    uint8_t slot_side[L_WORLD];
+    uint8_t slot_side[L_WORLD_MAX];
     std::memset(slot_side, 3u, sizeof(slot_side));
 
     const CvCity* pCap     = kPlayer.getCapitalCity();
@@ -4654,7 +4945,7 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         ownCities.push_back(pCity);
     }
 
-    // Slots 3..14: Own Cities (up to 12) — prioritize Capital, then threatened/damaged cities, then population
+    // Own Cities — prioritize Capital, then threatened/damaged cities, then population
     std::sort(ownCities.begin(), ownCities.end(),
               [](const CvCity* a, const CvCity* b) {
                   if (a->isCapital() != b->isCapital()) return a->isCapital();
@@ -4663,44 +4954,8 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
                   if (aThreat != bThreat) return aThreat;
                   return a->getPopulation() > b->getPopulation();
               });
-    const int nOwnC = std::min(COUNT_OWN_CITY, static_cast<int>(ownCities.size()));
-    for (int i = 0; i < nOwnC; ++i) {
-        const CvCity* pCity = ownCities[static_cast<size_t>(i)];
-        const int slot = SLOT_OWN_CITY_START + i;
-        out.mask[slot]      = 1u;
-        out.type_id[slot]   = static_cast<uint8_t>(TOK_OWN_CITY);
-        out.entity_id[slot] = pCity->GetID();
-        slot_side[slot]     = 0u;
-        OffsetToAxial(pCity->getX(), pCity->getY(), out.hex_qr[slot][0], out.hex_qr[slot][1]);
 
-        const int maxHp = std::max(1, pCity->GetMaxHitPoints());
-        const float hpRatio = detail::ClampF(static_cast<float>(maxHp - pCity->getDamage()) / static_cast<float>(maxHp), 0.0f, 1.0f);
-        const int distCap = engine_detail::SafePlotDist(pCity->plot(), pCapPlot);
-
-        float* f = out.feat[slot];
-        f[0]  = detail::Log1pNorm(static_cast<float>(pCity->getPopulation()), 3.5f);
-        f[1]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getYieldRateTimes100(YIELD_FOOD) / 100)), 4.0f);
-        f[2]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getYieldRateTimes100(YIELD_PRODUCTION) / 100)), 4.5f);
-        f[3]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getYieldRateTimes100(YIELD_GOLD) / 100)), 4.5f);
-        f[4]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getYieldRateTimes100(YIELD_SCIENCE) / 100)), 4.5f);
-        f[5]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getYieldRateTimes100(YIELD_CULTURE) / 100)), 4.0f);
-        f[6]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getYieldRateTimes100(YIELD_FAITH) / 100)), 3.5f);
-        f[7]  = hpRatio;
-        f[8]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getStrengthValue() / 100)), 5.0f);
-        f[9]  = detail::ClampF(static_cast<float>(distCap) / 30.0f, 0.0f, 2.0f);
-        f[10] = pCity->isCoastal() ? 1.0f : 0.0f;
-        f[11] = pCity->isCapital() ? 1.0f : 0.0f;
-        f[12] = pCity->IsPuppet() ? 1.0f : 0.0f;
-        f[13] = (pCity->getProductionUnit() != NO_UNIT) ? 1.0f : 0.0f;
-        f[14] = (pCity->getProductionBuilding() != NO_BUILDING) ? 1.0f : 0.0f;
-        f[15] = (pCity->getProductionProject() != NO_PROJECT) ? 1.0f : 0.0f;
-        f[16] = detail::ClampF(static_cast<float>(pCity->getProductionTurnsLeft()) / 30.0f, 0.0f, 2.0f);
-        f[17] = detail::ClampF(static_cast<float>(pCity->getDamageTakenLastTurn()) / static_cast<float>(maxHp), 0.0f, 1.0f);
-        f[18] = (pCity->GetGarrisonedUnit() != NULL) ? 1.0f : 0.0f;
-        f[19] = (pCity->getOrderQueueLength() == 0) ? 1.0f : 0.0f;
-    }
-
-    // Slots 15..22: Revealed/Visible Enemy Cities (up to 8, STRICT FoW)
+    // Revealed/Visible Enemy Cities (STRICT FoW)
     // Prioritize wartime Major cities & capitals over City-States so CS allies never crowd out enemy Major capitals!
     struct VisEnemyCity {
         const CvCity* city;
@@ -4750,38 +5005,6 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
                   if (a.is_capital != b.is_capital) return a.is_capital;
                   return a.dist_own < b.dist_own;
               });
-    const int nEnC = std::min(COUNT_ENEMY_CITY, static_cast<int>(enemyCities.size()));
-    for (int i = 0; i < nEnC; ++i) {
-        const VisEnemyCity& ec = enemyCities[static_cast<size_t>(i)];
-        const CvCity* pC       = ec.city;
-        const CvPlot* pPlot    = pC->plot();
-        const bool isVisNow    = (pPlot != NULL && pPlot->isVisible(eTeam));
-        const int slot         = SLOT_ENEMY_CITY_START + i;
-
-        out.mask[slot]      = 1u;
-        out.type_id[slot]   = static_cast<uint8_t>(TOK_ENEMY_CITY);
-        out.entity_id[slot] = pC->GetID();
-        slot_side[slot]     = ec.at_war ? 1u : 2u;
-        OffsetToAxial(pC->getX(), pC->getY(), out.hex_qr[slot][0], out.hex_qr[slot][1]);
-
-        const int maxHp = std::max(1, pC->GetMaxHitPoints());
-        const float hpRatio = isVisNow
-                                  ? detail::ClampF(static_cast<float>(maxHp - pC->getDamage()) / static_cast<float>(maxHp), 0.0f, 1.0f)
-                                  : 1.0f;
-        float* f = out.feat[slot];
-        f[0]  = static_cast<float>(pC->getOwner()) / 24.0f;
-        // P1-8 Fix: Strict human FoW — gate live enemy city population & strength on isVisNow!
-        f[1]  = isVisNow ? detail::Log1pNorm(static_cast<float>(pC->getPopulation()), 3.5f) : 0.0f;
-        f[2]  = hpRatio;
-        f[3]  = isVisNow ? detail::Log1pNorm(static_cast<float>(std::max(0, pC->getStrengthValue() / 100)), 5.0f) : 0.0f;
-        f[4]  = pC->isCapital() ? 1.0f : 0.0f;
-        f[5]  = ec.at_war ? 1.0f : 0.0f;
-        f[6]  = detail::ClampF(static_cast<float>(ec.dist_own) / 30.0f, 0.0f, 2.0f);
-        f[7]  = pC->isCoastal() ? 1.0f : 0.0f;
-        f[8]  = isVisNow ? 1.0f : 0.0f;
-        f[9]  = GET_PLAYER(pC->getOwner()).isMinorCiv() ? 1.0f : 0.0f;
-        f[10] = (isVisNow && pC->GetGarrisonedUnit() != NULL) ? 1.0f : 0.0f;
-    }
 
     // Public Victory-Progress & World Congress context (100% human-visible, strictly met civs)
     CvLeague* pActiveLeague = (GC.getGame().GetGameLeagues() != NULL &&
@@ -4830,173 +5053,19 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         }
     }
 
-    // Slots 23..27: Met Major Opponent Civs (up to 5, STRICT FoW)
-    int oppIdx = 0;
-    for (int pid = 0; pid < MAX_MAJOR_CIVS && oppIdx < COUNT_OPP; ++pid) {
+    // Met Major Opponent Civs (STRICT FoW)
+    std::vector<int> metOppPids;
+    for (int pid = 0; pid < MAX_MAJOR_CIVS; ++pid) {
         const PlayerTypes eOther = static_cast<PlayerTypes>(pid);
         if (eOther == ePlayer) continue;
         const CvPlayer& kOther = GET_PLAYER(eOther);
         if (!kOther.isAlive()) continue;
         const TeamTypes eOtherTeam = kOther.getTeam();
         if (eOtherTeam == eTeam || !kTeam.isHasMet(eOtherTeam)) continue;
-
-        const bool atWar = kTeam.isAtWar(eOtherTeam);
-        const int slot   = SLOT_OPP_START + oppIdx++;
-        out.mask[slot]      = 1u;
-        out.type_id[slot]   = static_cast<uint8_t>(TOK_OPP_CIV);
-        out.entity_id[slot] = pid;
-        slot_side[slot]     = atWar ? 1u : 2u;
-
-        const float myScoreF = static_cast<float>(std::max(1, myScore));
-        const float myMilF   = static_cast<float>(std::max(1, kPlayer.GetMilitaryMight()));
-        const CvTeam& kOtherTeam = GET_TEAM(eOtherTeam);
-        // P1-8 Fix: Strict human FoW — met-civ coarse tech-era comparison (never leaks exact secret tech integer!)
-        const float rawEraRatio = static_cast<float>(kOther.GetCurrentEra() + 1) /
-                                  static_cast<float>(std::max(1, static_cast<int>(kPlayer.GetCurrentEra()) + 1));
-        const float coarseTechRatio = detail::ClampF(rawEraRatio, 0.25f, 2.0f);
-
-        int minCityDist = 99;
-        int cLoop = 0;
-        for (const CvCity* pC = kOther.firstCity(&cLoop); pC != NULL; pC = kOther.nextCity(&cLoop)) {
-            if (pC->plot() != NULL && pC->plot()->isRevealed(eTeam)) {
-                const int d = engine_detail::SafePlotDist(pC->plot(), pCapPlot);
-                if (d < minCityDist) minCityDist = d;
-            }
-        }
-
-        // Public Spaceship parts & Apollo Program progress
-        int ssParts = 0;
-        bool hasApollo = false;
-        const int nProjs = GC.getNumProjectInfos();
-        for (int j = 0; j < nProjs; ++j) {
-            const ProjectTypes eProj = static_cast<ProjectTypes>(j);
-            const CvProjectEntry* pkP = GC.getProjectInfo(eProj);
-            if (pkP == NULL) continue;
-            const int cnt = std::max(0, kOtherTeam.getProjectCount(eProj));
-            if (cnt <= 0) continue;
-            if (pkP->IsSpaceship()) {
-                ssParts += cnt;
-            } else if (pkP->GetType() != NULL && std::strstr(pkP->GetType(), "APOLLO") != NULL) {
-                hasApollo = true;
-            }
-        }
-        const float infFrac = (kOther.GetCulture() != NULL)
-                                  ? detail::ClampF(static_cast<float>(kOther.GetCulture()->GetNumCivsInfluentialOn()) /
-                                                       static_cast<float>(std::max(1, aliveMajors - 1)),
-                                                   0.0f, 1.0f)
-                                  : 0.0f;
-        const float wcRatio = (diploVicEnabled && pActiveLeague != NULL) ? oppWCRatio[pid] : 0.0f;
-        const bool isVicThreat = (ssParts >= 2 || (isUN && wcRatio >= 0.70f) || infFrac >= 0.60f);
-
-        // Strict human FoW (#41): coarse 7-tier human Military Advisor ratio (theirMil / myMil) — never leaks exact rival integer!
-        const float rawTheirOverMy = static_cast<float>(std::max(1, kOther.GetMilitaryMight())) / myMilF;
-        const float coarseMilTier =
-            (rawTheirOverMy < 0.40f) ? 0.30f :
-            (rawTheirOverMy < 0.67f) ? 0.55f :
-            (rawTheirOverMy < 0.85f) ? 0.78f :
-            (rawTheirOverMy < 1.18f) ? 1.00f :
-            (rawTheirOverMy < 1.50f) ? 1.35f :
-            (rawTheirOverMy < 2.50f) ? 1.90f : 3.00f;
-        const CvDiplomacyAI* pOtherDiplo = kOther.GetDiplomacyAI();
-        const float diploRelSign = (pOtherDiplo != NULL)
-                                       ? (pOtherDiplo->IsDoFAccepted(ePlayer) ? 1.0f
-                                          : (pOtherDiplo->IsDenouncedPlayer(ePlayer) ? -1.0f : 0.0f))
-                                       : 0.0f;
-
-        float* f = out.feat[slot];
-        f[0]  = 1.0f;
-        f[1]  = atWar ? 1.0f : 0.0f;
-        f[2]  = kTeam.IsAllowsOpenBordersToTeam(eOtherTeam) ? 1.0f : 0.0f;
-        f[3]  = kOtherTeam.IsAllowsOpenBordersToTeam(eTeam) ? 1.0f : 0.0f;
-        f[4]  = detail::ClampF(static_cast<float>(kOther.GetScore()) / myScoreF, 0.0f, 3.0f);
-        f[5]  = coarseMilTier;
-        f[6]  = coarseTechRatio;
-        f[7]  = detail::ClampF(static_cast<float>(kOther.getNumCities()) / static_cast<float>(std::max(1, numCities)), 0.0f, 3.0f);
-        f[8]  = detail::ClampF(static_cast<float>(kOther.GetCurrentEra()) / 7.0f, 0.0f, 1.5f);
-        f[9]  = detail::ClampF(static_cast<float>(minCityDist) / 40.0f, 0.0f, 2.0f);
-        f[10] = detail::Log1pNorm(static_cast<float>(std::max(0, kOther.GetScore())), 7.0f);
-        f[11] = static_cast<float>(pid) / 16.0f;
-        // Zero-perturbation late-game victory-threat signals (strictly 0.0 during normal early/mid game):
-        f[12] = detail::ClampF(static_cast<float>(ssParts) / 6.0f, 0.0f, 1.5f);
-        f[13] = hasApollo ? 1.0f : 0.0f;
-        f[14] = (infFrac >= 0.40f) ? infFrac : 0.0f;
-        f[15] = (isUN && wcRatio >= 0.50f) ? wcRatio : 0.0f;
-        f[16] = diploRelSign; // +1 DoF, -1 Denounced, 0 Neutral (100% public diplo state)
-        f[17] = wlUrgency;
-        f[18] = isVicThreat ? 1.0f : 0.0f;
-        f[19] = (oppOrigCaps[pid] > 1)
-                    ? detail::ClampF(static_cast<float>(oppOrigCaps[pid] - 1) / static_cast<float>(std::max(1, totalOrigMajors)), 0.0f, 1.0f)
-                    : 0.0f;
+        metOppPids.push_back(pid);
     }
 
-    // V24 Strict-FoW Own-Aluminum & Global Rival-Victory Urgency (gated by CIV5_FC_V24_RIVAL_OBS=1).
-    // Slot 0 ([EMP]) uses all 24 dims (0..23); Slots 1..2 ([MEM]/[PLAN]) bypass world_in_fc projection.
-    // Slot 3 (SLOT_OWN_CITY_START, Capital/primary own city, always active once founded) has 4 unused
-    // zero-padded dims f[20..23] — strictly 0.0 during early/mid game (zero distribution shift!).
-    if (v24_config::IsRivalObsEnabled() && nOwnC > 0) {
-        int freeAluminum = 0;
-        const int nResInfos = GC.getNumResourceInfos();
-        for (int ri = 0; ri < nResInfos; ++ri) {
-            const ResourceTypes eRes = static_cast<ResourceTypes>(ri);
-            const CvResourceInfo* pkRes = GC.getResourceInfo(eRes);
-            if (pkRes != NULL && pkRes->GetType() != NULL &&
-                std::strcmp(pkRes->GetType(), "RESOURCE_ALUMINUM") == 0) {
-                freeAluminum = std::max(0, kPlayer.getNumResourceAvailable(eRes, true));
-                break;
-            }
-        }
-
-        int maxRivalSSParts = 0;
-        bool maxRivalApollo = false;
-        float maxRivalInfFrac = 0.0f;
-        const int nProjsAll = GC.getNumProjectInfos();
-        for (int pid = 0; pid < MAX_MAJOR_CIVS; ++pid) {
-            const PlayerTypes eOther = static_cast<PlayerTypes>(pid);
-            if (eOther == ePlayer) continue;
-            const CvPlayer& kOther = GET_PLAYER(eOther);
-            if (!kOther.isAlive()) continue;
-            const TeamTypes eOtherTeam = kOther.getTeam();
-            if (eOtherTeam == eTeam || !kTeam.isHasMet(eOtherTeam)) continue; // STRICT FoW!
-            const CvTeam& kOtherTeam = GET_TEAM(eOtherTeam);
-
-            int rSS = 0;
-            bool rApollo = false;
-            for (int j = 0; j < nProjsAll; ++j) {
-                const ProjectTypes eProj = static_cast<ProjectTypes>(j);
-                const CvProjectEntry* pkP = GC.getProjectInfo(eProj);
-                if (pkP == NULL) continue;
-                const int cnt = std::max(0, kOtherTeam.getProjectCount(eProj));
-                if (cnt <= 0) continue;
-                if (pkP->IsSpaceship()) {
-                    rSS += cnt;
-                } else if (pkP->GetType() != NULL && std::strstr(pkP->GetType(), "APOLLO") != NULL) {
-                    rApollo = true;
-                }
-            }
-            if (rSS > maxRivalSSParts) maxRivalSSParts = rSS;
-            if (rApollo) maxRivalApollo = true;
-
-            if (kOther.GetCulture() != NULL) {
-                const float rInf = detail::ClampF(
-                    static_cast<float>(kOther.GetCulture()->GetNumCivsInfluentialOn()) /
-                        static_cast<float>(std::max(1, aliveMajors - 1)),
-                    0.0f, 1.0f);
-                if (rInf > maxRivalInfFrac) maxRivalInfFrac = rInf;
-            }
-        }
-
-        float rivalObs4[4];
-        v24_config::ComputeV24RivalObsFeatures(
-            freeAluminum, maxRivalSSParts, maxRivalApollo, wlUrgency, maxRivalInfFrac, rivalObs4);
-        float* capF = out.feat[SLOT_OWN_CITY_START];
-        capF[20] = rivalObs4[0];
-        capF[21] = rivalObs4[1];
-        capF[22] = rivalObs4[2];
-        capF[23] = rivalObs4[3];
-    }
-
-    // Slots 28..31: Met City-States (up to 4, STRICT FoW)
-    // Prioritize pivotal City-States allied to a World-Leader threat so they survive the 4-slot cap!
+    // Met City-States (STRICT FoW)
     struct MetCS {
         PlayerTypes pid;
         int         dist_cap;
@@ -5048,64 +5117,8 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
                   if (a.influence != b.influence) return a.influence > b.influence;
                   return a.dist_cap < b.dist_cap;
               });
-    const int nCS = std::min(COUNT_CS, static_cast<int>(metCS.size()));
-    for (int i = 0; i < nCS; ++i) {
-        const MetCS& mc        = metCS[static_cast<size_t>(i)];
-        const CvPlayer& kMinor = GET_PLAYER(mc.pid);
-        CvMinorCivAI* pMinorAI = kMinor.GetMinorCivAI();
-        const CvCity* pMCap    = kMinor.getCapitalCity();
-        const bool atWar       = kTeam.isAtWar(kMinor.getTeam());
-        const int slot         = SLOT_CS_START + i;
 
-        out.mask[slot]      = 1u;
-        out.type_id[slot]   = static_cast<uint8_t>(TOK_CITY_STATE);
-        out.entity_id[slot] = static_cast<int32_t>(mc.pid);
-        slot_side[slot]     = atWar ? 1u : (mc.is_ally ? 0u : 2u);
-        if (pMCap != NULL && pMCap->plot() != NULL && pMCap->plot()->isRevealed(eTeam)) {
-            OffsetToAxial(pMCap->getX(), pMCap->getY(), out.hex_qr[slot][0], out.hex_qr[slot][1]);
-        }
-
-        float* f = out.feat[slot];
-        f[0]  = static_cast<float>(pMinorAI->GetTrait()) / 5.0f;
-        f[1]  = mc.is_ally ? 1.0f : 0.0f;
-        f[2]  = pMinorAI->IsFriends(ePlayer) ? 1.0f : 0.0f;
-        f[3]  = detail::ClampF(static_cast<float>(mc.influence) / 100.0f, -1.0f, 3.0f);
-        f[4]  = atWar ? 1.0f : 0.0f;
-        f[5]  = detail::ClampF(static_cast<float>(mc.dist_cap) / 30.0f, 0.0f, 2.0f);
-        f[6]  = pMinorAI->IsPlayerHasOpenBorders(ePlayer) ? 1.0f : 0.0f;
-        // Zero-perturbation UN World-Leader swing signals (strictly 0.0 until UN pivotal threat):
-        if (mc.pivotal_wl_swing) {
-            f[7]  = 1.0f;
-            f[8]  = mc.rival_wc_ratio;
-            f[9]  = detail::ClampF(static_cast<float>(mc.gap_to_ally) / 100.0f, 0.0f, 3.0f);
-            f[10] = wlUrgency;
-            f[11] = 1.0f;
-        }
-        // Active City-State Quest visibility (#14):
-        {
-            static const MinorCivQuestTypes kTokenQuests[9] = {
-                MINOR_CIV_QUEST_KILL_CAMP, MINOR_CIV_QUEST_CONNECT_RESOURCE, MINOR_CIV_QUEST_ROUTE,
-                MINOR_CIV_QUEST_CONSTRUCT_WONDER, MINOR_CIV_QUEST_GREAT_PERSON, MINOR_CIV_QUEST_TRADE_ROUTE,
-                MINOR_CIV_QUEST_SPREAD_RELIGION, MINOR_CIV_QUEST_GIVE_GOLD, MINOR_CIV_QUEST_INVEST
-            };
-            int qCnt = 0;
-            bool hasActionableQ = false;
-            for (int q = 0; q < 9; ++q) {
-                if (pMinorAI->IsActiveQuestForPlayer(ePlayer, kTokenQuests[q])) {
-                    ++qCnt;
-                    if (kTokenQuests[q] == MINOR_CIV_QUEST_KILL_CAMP ||
-                        kTokenQuests[q] == MINOR_CIV_QUEST_GIVE_GOLD ||
-                        kTokenQuests[q] == MINOR_CIV_QUEST_INVEST) {
-                        hasActionableQ = true;
-                    }
-                }
-            }
-            f[12] = detail::ClampF(static_cast<float>(qCnt) / 4.0f, 0.0f, 2.0f);
-            f[13] = hasActionableQ ? 1.0f : 0.0f;
-        }
-    }
-
-    // Slots 32..45: Own Units (top 14) + Slot 62 [OVF_OWN]
+    // Own Units
     std::vector<engine_detail::ScoredUnitSlot> ownUnits;
     iLoop = 0;
     for (const CvUnit* pU = kPlayer.firstUnit(&iLoop); pU != NULL; pU = kPlayer.nextUnit(&iLoop)) {
@@ -5133,69 +5146,7 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
                   return a.priority > b.priority;
               });
 
-    const int nOwnU = std::min(COUNT_OWN_UNIT, static_cast<int>(ownUnits.size()));
-    for (int i = 0; i < nOwnU; ++i) {
-        const CvUnit* pU = ownUnits[static_cast<size_t>(i)].unit;
-        const int slot = SLOT_OWN_UNIT_START + i;
-        out.mask[slot]      = 1u;
-        out.type_id[slot]   = static_cast<uint8_t>(TOK_OWN_UNIT);
-        out.entity_id[slot] = pU->GetID();
-        slot_side[slot]     = 0u;
-        OffsetToAxial(pU->getX(), pU->getY(), out.hex_qr[slot][0], out.hex_qr[slot][1]);
-
-        const int maxHp = std::max(1, pU->GetMaxHitPoints());
-        const int maxMv = std::max(1, pU->maxMoves());
-        const int str   = pU->GetBaseCombatStrength();
-        const int rStr  = pU->GetBaseRangedCombatStrength();
-
-        float* f = out.feat[slot];
-        f[0]  = pU->IsCombatUnit() ? 1.0f : 0.0f;
-        f[1]  = (rStr > 0 && pU->GetRange() > 0) ? 1.0f : 0.0f;
-        f[2]  = pU->isFound() ? 1.0f : 0.0f;
-        f[3]  = pU->IsWork() ? 1.0f : 0.0f;
-        f[4]  = pU->IsGreatPerson() ? 1.0f : 0.0f;
-        f[5]  = detail::ClampF(static_cast<float>(maxHp - pU->getDamage()) / static_cast<float>(maxHp), 0.0f, 1.0f);
-        f[6]  = detail::Log1pNorm(static_cast<float>(std::max(0, str)), 5.0f);
-        f[7]  = detail::Log1pNorm(static_cast<float>(std::max(0, rStr)), 5.0f);
-        f[8]  = detail::ClampF(static_cast<float>(pU->getMoves()) / static_cast<float>(maxMv), 0.0f, 2.0f);
-        f[9]  = detail::ClampF(static_cast<float>(pU->getLevel()) / 10.0f, 0.0f, 2.0f);
-        f[10] = pU->isEmbarked() ? 1.0f : 0.0f;
-        f[11] = (pU->getDomainType() == DOMAIN_SEA) ? 1.0f : 0.0f;
-        f[12] = (pU->getDomainType() == DOMAIN_AIR) ? 1.0f : 0.0f;
-        f[13] = (pU->cityAttackModifier() > 0) ? 1.0f : 0.0f;
-        f[14] = detail::ClampF(static_cast<float>(ownUnits[static_cast<size_t>(i)].dist_to_cap) / 30.0f, 0.0f, 2.0f);
-        f[15] = pU->canMove() ? 1.0f : 0.0f;
-        // Key unit capabilities (#29): Range, March/AirRepair, Move-After-Attack (hit-and-run!), Carrier cargo!
-        f[16] = detail::ClampF(static_cast<float>(pU->GetRange()) / 4.0f, 0.0f, 5.0f);
-        f[17] = pU->isAlwaysHeal() ? 1.0f : 0.0f;
-        f[18] = pU->canMoveAfterAttacking() ? 1.0f : 0.0f;
-        f[19] = (pU->cargoSpace() > 0) ? 1.0f : 0.0f;
-    }
-
-    if (static_cast<int>(ownUnits.size()) > COUNT_OWN_UNIT) {
-        out.mask[SLOT_OVF_OWN]    = 1u;
-        out.type_id[SLOT_OVF_OWN] = static_cast<uint8_t>(TOK_OVERFLOW);
-        slot_side[SLOT_OVF_OWN]   = 0u;
-        float ovfCnt = 0.0f, ovfStr = 0.0f, ovfMelee = 0.0f, ovfRanged = 0.0f, ovfNaval = 0.0f, ovfDist = 0.0f;
-        for (size_t i = static_cast<size_t>(COUNT_OWN_UNIT); i < ownUnits.size(); ++i) {
-            const CvUnit* pU = ownUnits[i].unit;
-            ovfCnt += 1.0f;
-            ovfStr += static_cast<float>(std::max(pU->GetBaseCombatStrength(), pU->GetBaseRangedCombatStrength()));
-            if (pU->GetBaseRangedCombatStrength() > 0 && pU->GetRange() > 0) ovfRanged += 1.0f;
-            else if (pU->IsCombatUnit()) ovfMelee += 1.0f;
-            if (pU->getDomainType() == DOMAIN_SEA) ovfNaval += 1.0f;
-            ovfDist += static_cast<float>(ownUnits[i].dist_to_cap);
-        }
-        float* f = out.feat[SLOT_OVF_OWN];
-        f[0] = detail::Log1pNorm(ovfCnt, 4.0f);
-        f[1] = detail::Log1pNorm(ovfStr, 7.0f);
-        f[2] = ovfMelee / std::max(1.0f, ovfCnt);
-        f[3] = ovfRanged / std::max(1.0f, ovfCnt);
-        f[4] = ovfNaval / std::max(1.0f, ovfCnt);
-        f[5] = detail::ClampF((ovfDist / std::max(1.0f, ovfCnt)) / 30.0f, 0.0f, 2.0f);
-    }
-
-    // Slots 46..57: Visible Enemy & Barbarian Units (top 12, STRICT FoW) + Slot 63 [OVF_ENEMY]
+    // Visible Enemy & Barbarian Units (STRICT FoW)
     struct VisEnemyUnit {
         const CvUnit* unit;
         int           dist_own;
@@ -5227,7 +5178,6 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
                 if (d < minDist) minDist = d;
             }
             const int str = std::max(pU->GetBaseCombatStrength(), pU->GetBaseRangedCombatStrength());
-            // Prioritize wartime Major units & border-massing Major stacks near our cities over distant Barbarians!
             const bool isMajorBorderStack = (!isBarb && kOther.isMajorCiv() && pU->IsCombatUnit() && minDist <= 6);
             float basePrio = 10.0f;
             if (atWar && !isBarb) basePrio = 120.0f;
@@ -5250,65 +5200,8 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
                   return a.priority > b.priority;
               });
 
-    const int nEnU = std::min(COUNT_ENEMY_UNIT, static_cast<int>(enemyUnits.size()));
-    for (int i = 0; i < nEnU; ++i) {
-        const VisEnemyUnit& eu = enemyUnits[static_cast<size_t>(i)];
-        const CvUnit* pU       = eu.unit;
-        const int slot         = SLOT_ENEMY_UNIT_START + i;
-
-        out.mask[slot]      = 1u;
-        out.type_id[slot]   = static_cast<uint8_t>(TOK_ENEMY_UNIT);
-        out.entity_id[slot] = pU->GetID();
-        slot_side[slot]     = eu.at_war ? 1u : 2u;
-        OffsetToAxial(pU->getX(), pU->getY(), out.hex_qr[slot][0], out.hex_qr[slot][1]);
-
-        const int maxHp = std::max(1, pU->GetMaxHitPoints());
-        const int str   = pU->GetBaseCombatStrength();
-        const int rStr  = pU->GetBaseRangedCombatStrength();
-
-        float* f = out.feat[slot];
-        f[0]  = eu.is_barb ? 1.0f : 0.0f;
-        f[1]  = eu.at_war ? 1.0f : 0.0f;
-        f[2]  = pU->IsCombatUnit() ? 1.0f : 0.0f;
-        f[3]  = (rStr > 0 && pU->GetRange() > 0) ? 1.0f : 0.0f;
-        f[4]  = detail::ClampF(static_cast<float>(maxHp - pU->getDamage()) / static_cast<float>(maxHp), 0.0f, 1.0f);
-        f[5]  = detail::Log1pNorm(static_cast<float>(std::max(0, str)), 5.0f);
-        f[6]  = detail::Log1pNorm(static_cast<float>(std::max(0, rStr)), 5.0f);
-        f[7]  = detail::ClampF(static_cast<float>(eu.dist_own) / 25.0f, 0.0f, 2.0f);
-        f[8]  = pU->isEmbarked() ? 1.0f : 0.0f;
-        f[9]  = (pU->getDomainType() == DOMAIN_SEA) ? 1.0f : 0.0f;
-        f[10] = (pU->cityAttackModifier() > 0) ? 1.0f : 0.0f;
-        f[11] = pU->isFound() ? 1.0f : 0.0f;
-        f[12] = static_cast<float>(pU->getOwner()) / 24.0f;
-        f[13] = detail::ClampF(static_cast<float>(std::max(0, pU->GetRange())) / 4.0f, 0.0f, 2.0f);
-        f[14] = detail::ClampF(static_cast<float>(std::max(0, pU->baseMoves(false))) / 6.0f, 0.0f, 2.0f);
-    }
-
-    if (static_cast<int>(enemyUnits.size()) > COUNT_ENEMY_UNIT) {
-        out.mask[SLOT_OVF_ENEMY]    = 1u;
-        out.type_id[SLOT_OVF_ENEMY] = static_cast<uint8_t>(TOK_OVERFLOW);
-        slot_side[SLOT_OVF_ENEMY]   = 1u;
-        float ovfCnt = 0.0f, ovfStr = 0.0f, ovfRanged = 0.0f, ovfDist = 0.0f;
-        for (size_t i = static_cast<size_t>(COUNT_ENEMY_UNIT); i < enemyUnits.size(); ++i) {
-            const CvUnit* pU = enemyUnits[i].unit;
-            ovfCnt += 1.0f;
-            ovfStr += static_cast<float>(std::max(pU->GetBaseCombatStrength(), pU->GetBaseRangedCombatStrength()));
-            if (pU->GetBaseRangedCombatStrength() > 0 && pU->GetRange() > 0) ovfRanged += 1.0f;
-            ovfDist += static_cast<float>(enemyUnits[i].dist_own);
-        }
-        float* f = out.feat[SLOT_OVF_ENEMY];
-        f[0] = detail::Log1pNorm(ovfCnt, 4.0f);
-        f[1] = detail::Log1pNorm(ovfStr, 7.0f);
-        f[2] = ovfRanged / std::max(1.0f, ovfCnt);
-        f[3] = detail::ClampF((ovfDist / std::max(1.0f, ovfCnt)) / 25.0f, 0.0f, 2.0f);
-    }
-
-    // Slot 57: [CIV_TRAIT] — 24 factual BNW Civilization Abilities from equal.db (V18; Leader Personality kept isolated for v19!)
-    // Dirty-tiered cache keyed by (seat, civ_type, era) to avoid scanning all UnitClass/BuildingClass tables on every encode!
     WorldEncodeCache& seatCache = FullControlNetRuntime::Instance().SeatCache(static_cast<int>(ePlayer));
     if (v24_config::IsPlanPersistEnabled()) {
-        // Strict-FoW own-empire & met-war change detector so inter-turn war declarations or city
-        // captures immediately trigger FoW-emergency [PLAN] revision on our next EncodeWorld().
         if (seatCache.last_major_wars >= 0 && numMajorWars != seatCache.last_major_wars) {
             seatCache.MarkDirty(DIRTY_DIPLO_WAR_PEACE);
         } else if (seatCache.last_num_cities >= 0 && numCities != seatCache.last_num_cities) {
@@ -5317,93 +5210,9 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         seatCache.last_major_wars = numMajorWars;
         seatCache.last_num_cities = numCities;
     }
-    {
-        const int32_t civType = static_cast<int32_t>(kPlayer.getCivilizationType());
-        const int32_t curEra  = static_cast<int32_t>(kPlayer.GetCurrentEra());
-        out.mask[SLOT_CIV_TRAIT]      = 1u;
-        out.type_id[SLOT_CIV_TRAIT]   = static_cast<uint8_t>(TOK_CIV_TRAIT);
-        out.entity_id[SLOT_CIV_TRAIT] = civType;
-        slot_side[SLOT_CIV_TRAIT]     = 0u;
-        float* tf = out.feat[SLOT_CIV_TRAIT];
 
-        WorldEncodeCache::CivTraitSlotCache& tc = seatCache.trait_cache;
-        if (tc.valid && tc.civ_type == civType && tc.era == curEra) {
-            std::memcpy(tf, tc.feat, static_cast<size_t>(D_W) * sizeof(float));
-        } else {
-            const CvPlayerTraits* pTr = kPlayer.GetPlayerTraits();
-            if (pTr != NULL) {
-                tf[0]  = detail::ClampF(static_cast<float>(pTr->GetGreatScientistRateModifier()) / 50.0f, -1.0f, 2.0f);
-                tf[1]  = detail::ClampF(static_cast<float>(pTr->GetGreatPeopleRateModifier()) / 50.0f, -1.0f, 2.0f);
-                tf[2]  = detail::ClampF(static_cast<float>(pTr->GetFreeSocialPoliciesPerEra()), 0.0f, 2.0f);
-                int specSci = 0;
-                const int nSpecs = GC.getNumSpecialistInfos();
-                for (int si = 0; si < nSpecs; ++si) {
-                    specSci = std::max(specSci, pTr->GetSpecialistYieldChange(static_cast<SpecialistTypes>(si), YIELD_SCIENCE));
-                }
-                tf[3]  = detail::ClampF(static_cast<float>(specSci) / 2.0f, 0.0f, 2.0f);
-                tf[4]  = detail::ClampF(static_cast<float>(pTr->GetNumTradeRoutesModifier()) / 100.0f, -1.0f, 2.0f);
-                tf[5]  = pTr->IsNoAnnexing() ? 1.0f : 0.0f;
-                tf[6]  = detail::ClampF(static_cast<float>(pTr->GetExtraSpies()) / 2.0f, 0.0f, 2.0f);
-                tf[7]  = detail::ClampF(static_cast<float>(-pTr->GetLandUnitMaintenanceModifier()) / 50.0f, -1.0f, 2.0f);
-                tf[8]  = detail::ClampF(static_cast<float>(-pTr->GetNavalUnitMaintenanceModifier()) / 50.0f, -1.0f, 2.0f);
-                tf[9]  = detail::ClampF(static_cast<float>(pTr->GetWonderProductionModifier()) / 25.0f, -1.0f, 2.0f);
-                tf[10] = detail::ClampF(static_cast<float>(pTr->GetCapitalBuildingModifier()) / 25.0f, -1.0f, 2.0f);
-                tf[11] = detail::ClampF(static_cast<float>(pTr->GetCityUnhappinessModifier()) / 100.0f, -1.0f, 2.0f);
-                tf[12] = detail::ClampF(static_cast<float>(-pTr->GetPopulationUnhappinessModifier()) / 50.0f, -1.0f, 2.0f);
-                tf[13] = detail::ClampF(static_cast<float>(pTr->GetCityStateFriendshipModifier()) / 100.0f, -1.0f, 2.0f);
-                tf[14] = detail::ClampF(static_cast<float>(pTr->GetCityStateBonusModifier()) / 50.0f, -1.0f, 2.0f);
-                tf[15] = detail::ClampF(static_cast<float>(pTr->GetGoldenAgeDurationModifier()) / 50.0f, -1.0f, 2.0f);
-                tf[16] = detail::ClampF(
-                    static_cast<float>(pTr->GetGoldenAgeCombatModifier()) / 15.0f +
-                    static_cast<float>(pTr->GetGoldenAgeTourismModifier()) / 50.0f, 0.0f, 2.5f);
-                tf[17] = detail::ClampF(
-                    static_cast<float>(pTr->GetCultureFromKills() + pTr->GetFaithFromKills()) / 100.0f, 0.0f, 2.0f);
-                tf[18] = detail::ClampF(static_cast<float>(pTr->GetExtraFoundedCityTerritoryClaimRange()) / 3.0f, 0.0f, 2.0f);
-                tf[19] = detail::ClampF(static_cast<float>(pTr->GetNaturalWonderYieldModifier()) / 100.0f, 0.0f, 2.0f);
-                tf[20] = detail::ClampF(static_cast<float>(pTr->GetTradeRouteResourceModifier()) / 100.0f, 0.0f, 2.0f);
-                tf[21] = pTr->IsAbleToAnnexCityStates() ? 1.0f : (pTr->IsBonusReligiousBelief() ? 0.5f : (pTr->IsFasterInHills() ? -0.5f : 0.0f));
-            }
-            const CvCivilizationInfo& kCiv = kPlayer.getCivilizationInfo();
-            float uuReady = 0.0f;
-            float ubFlag  = 0.0f;
-            const int nUClasses = GC.getNumUnitClassInfos();
-            for (int uc = 0; uc < nUClasses; ++uc) {
-                const int civU = kCiv.getCivilizationUnits(uc);
-                const CvUnitClassInfo* pUC = GC.getUnitClassInfo(static_cast<UnitClassTypes>(uc));
-                if (pUC != NULL && civU >= 0 && civU != pUC->getDefaultUnitIndex()) {
-                    const CvUnitEntry* pUE = GC.getUnitInfo(static_cast<UnitTypes>(civU));
-                    if (pUE != NULL && (pUE->GetCombat() > 0 || pUE->GetRangedCombat() > 0)) {
-                        const TechTypes ePrereq = static_cast<TechTypes>(pUE->GetPrereqAndTech());
-                        const int uuEra = (ePrereq != NO_TECH && GC.getTechInfo(ePrereq) != NULL)
-                            ? static_cast<int>(GC.getTechInfo(ePrereq)->GetEra()) : 0;
-                        if (uuEra >= curEra - 1 && uuEra <= curEra + 1) {
-                            uuReady = (uuEra == curEra) ? 1.0f : std::max(uuReady, 0.5f);
-                        }
-                    }
-                }
-            }
-            const int nBClasses = GC.getNumBuildingClassInfos();
-            for (int bc = 0; bc < nBClasses; ++bc) {
-                const int civB = kCiv.getCivilizationBuildings(bc);
-                const CvBuildingClassInfo* pBC = GC.getBuildingClassInfo(static_cast<BuildingClassTypes>(bc));
-                if (pBC != NULL && civB >= 0 && civB != pBC->getDefaultBuildingIndex()) {
-                    ubFlag = 1.0f;
-                    break;
-                }
-            }
-            tf[22] = uuReady;
-            tf[23] = ubFlag;
-
-            std::memcpy(tc.feat, tf, static_cast<size_t>(D_W) * sizeof(float));
-            tc.civ_type = civType;
-            tc.era      = curEra;
-            tc.valid    = true;
-        }
-    }
-
-    // Slots 58..61: Top 4 Legal Revealed Settle-Site Hexes (STRICT FoW)
-    // Dirty-tiered cache keyed by (seat, turn, revealed_plot_count, num_cities, cap_plot_idx) so
-    // mid-turn combat kills/moves NEVER re-run the expensive numPlots() x 49 whole-map scan!
+    // Refresh Settle Sites cache (STRICT FoW, keyed by turn/revealed_plots/num_cities/cap_plot_idx)
+    WorldEncodeCache::SettleSitesSlotCache& scSites = seatCache.settle_cache;
     {
         int revealedPlotCount = 0;
         {
@@ -5413,24 +5222,11 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
             }
         }
         const int32_t capPlotIdx = (pCapPlot != NULL) ? static_cast<int32_t>(pCapPlot->GetPlotIndex()) : -1;
-        WorldEncodeCache::SettleSitesSlotCache& scSites = seatCache.settle_cache;
-
-        if (scSites.valid &&
-            scSites.turn == iTurn &&
-            scSites.revealed_plot_count == revealedPlotCount &&
-            scSites.num_cities == numCities &&
-            scSites.cap_plot_idx == capPlotIdx) {
-            for (int i = 0; i < scSites.num_sites && i < COUNT_SETTLE; ++i) {
-                const int slot = SLOT_SETTLE_START + i;
-                out.mask[slot]      = 1u;
-                out.type_id[slot]   = static_cast<uint8_t>(TOK_SETTLE);
-                out.entity_id[slot] = scSites.entity_id[i];
-                slot_side[slot]     = 3u;
-                out.hex_qr[slot][0] = scSites.hex_qr[i][0];
-                out.hex_qr[slot][1] = scSites.hex_qr[i][1];
-                std::memcpy(out.feat[slot], scSites.feat[i], static_cast<size_t>(D_W) * sizeof(float));
-            }
-        } else {
+        if (!(scSites.valid &&
+              scSites.turn == iTurn &&
+              scSites.revealed_plot_count == revealedPlotCount &&
+              scSites.num_cities == numCities &&
+              scSites.cap_plot_idx == capPlotIdx)) {
             scSites.Reset();
             int chosen = 0;
             if (pCapPlot != NULL) {
@@ -5528,15 +5324,11 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
                     }
                     if (tooClose) continue;
                     picked[chosen] = sites[i].plot;
-                    const int slot = SLOT_SETTLE_START + chosen;
-                    out.mask[slot]      = 1u;
-                    out.type_id[slot]   = static_cast<uint8_t>(TOK_SETTLE);
-                    out.entity_id[slot] = sites[i].plot->GetPlotIndex();
-                    slot_side[slot]     = 3u;
+                    scSites.entity_id[chosen] = sites[i].plot->GetPlotIndex();
                     OffsetToAxial(sites[i].plot->getX(), sites[i].plot->getY(),
-                                  out.hex_qr[slot][0], out.hex_qr[slot][1]);
-
-                    float* f = out.feat[slot];
+                                  scSites.hex_qr[chosen][0], scSites.hex_qr[chosen][1]);
+                    float* f = scSites.feat[chosen];
+                    std::memset(f, 0, static_cast<size_t>(D_W) * sizeof(float));
                     f[0] = detail::ClampF(sites[i].food / 20.0f, 0.0f, 2.0f);
                     f[1] = detail::ClampF(sites[i].prod / 15.0f, 0.0f, 2.0f);
                     f[2] = detail::ClampF(static_cast<float>(sites[i].lux_count) / 3.0f, 0.0f, 2.0f);
@@ -5547,11 +5339,6 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
                     f[7] = detail::ClampF(static_cast<float>(sites[i].dist_cap) / 20.0f, 0.0f, 2.0f);
                     f[8] = detail::ClampF(static_cast<float>(sites[i].dist_enemy) / 25.0f, 0.0f, 2.0f);
                     f[9] = detail::ClampF(sites[i].score / 40.0f, 0.0f, 2.0f);
-
-                    scSites.entity_id[chosen] = out.entity_id[slot];
-                    scSites.hex_qr[chosen][0] = out.hex_qr[slot][0];
-                    scSites.hex_qr[chosen][1] = out.hex_qr[slot][1];
-                    std::memcpy(scSites.feat[chosen], f, static_cast<size_t>(D_W) * sizeof(float));
                     ++chosen;
                 }
             }
@@ -5562,6 +5349,511 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
             scSites.num_sites           = chosen;
             scSites.valid               = true;
         }
+    }
+
+    // Compute exact slot layout (legacy L=64 when CIV5_FC_VARLEN_WORLD=0; dynamic 64/96/128/192 when =1)
+    const DynamicSlotLayout layout = ComputeWorldSlotLayout(
+        v24_config::IsVarlenWorldEnabled(),
+        static_cast<int>(ownCities.size()),
+        static_cast<int>(enemyCities.size()),
+        static_cast<int>(metOppPids.size()),
+        static_cast<int>(metCS.size()),
+        static_cast<int>(ownUnits.size()),
+        static_cast<int>(enemyUnits.size()),
+        scSites.num_sites);
+    out.EnsureBucketCleared(layout.l_world);
+    out.raw_entity_count = static_cast<uint16_t>(std::min<int>(layout.raw_entity_count, 65535));
+
+    // Write Own Cities (Capital at slot 3 = SLOT_OWN_CITY_START)
+    for (int i = 0; i < layout.n_own_city; ++i) {
+        const CvCity* pCity = ownCities[static_cast<size_t>(i)];
+        const int slot = layout.slot_own_city + i;
+        out.mask[slot]      = 1u;
+        out.type_id[slot]   = static_cast<uint8_t>(TOK_OWN_CITY);
+        out.entity_id[slot] = pCity->GetID();
+        slot_side[slot]     = 0u;
+        OffsetToAxial(pCity->getX(), pCity->getY(), out.hex_qr[slot][0], out.hex_qr[slot][1]);
+
+        const int maxHp = std::max(1, pCity->GetMaxHitPoints());
+        const float hpRatio = detail::ClampF(static_cast<float>(maxHp - pCity->getDamage()) / static_cast<float>(maxHp), 0.0f, 1.0f);
+        const int distCap = engine_detail::SafePlotDist(pCity->plot(), pCapPlot);
+
+        float* f = out.feat[slot];
+        f[0]  = detail::Log1pNorm(static_cast<float>(pCity->getPopulation()), 3.5f);
+        f[1]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getYieldRateTimes100(YIELD_FOOD) / 100)), 4.0f);
+        f[2]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getYieldRateTimes100(YIELD_PRODUCTION) / 100)), 4.5f);
+        f[3]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getYieldRateTimes100(YIELD_GOLD) / 100)), 4.5f);
+        f[4]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getYieldRateTimes100(YIELD_SCIENCE) / 100)), 4.5f);
+        f[5]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getYieldRateTimes100(YIELD_CULTURE) / 100)), 4.0f);
+        f[6]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getYieldRateTimes100(YIELD_FAITH) / 100)), 3.5f);
+        f[7]  = hpRatio;
+        f[8]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getStrengthValue() / 100)), 5.0f);
+        f[9]  = detail::ClampF(static_cast<float>(distCap) / 30.0f, 0.0f, 2.0f);
+        f[10] = pCity->isCoastal() ? 1.0f : 0.0f;
+        f[11] = pCity->isCapital() ? 1.0f : 0.0f;
+        f[12] = pCity->IsPuppet() ? 1.0f : 0.0f;
+        f[13] = (pCity->getProductionUnit() != NO_UNIT) ? 1.0f : 0.0f;
+        f[14] = (pCity->getProductionBuilding() != NO_BUILDING) ? 1.0f : 0.0f;
+        f[15] = (pCity->getProductionProject() != NO_PROJECT) ? 1.0f : 0.0f;
+        f[16] = detail::ClampF(static_cast<float>(pCity->getProductionTurnsLeft()) / 30.0f, 0.0f, 2.0f);
+        f[17] = detail::ClampF(static_cast<float>(pCity->getDamageTakenLastTurn()) / static_cast<float>(maxHp), 0.0f, 1.0f);
+        f[18] = (pCity->GetGarrisonedUnit() != NULL) ? 1.0f : 0.0f;
+        f[19] = (pCity->getOrderQueueLength() == 0) ? 1.0f : 0.0f;
+    }
+
+    // V24 Strict-FoW Own-Aluminum & Global Rival-Victory Urgency (gated by CIV5_FC_V24_RIVAL_OBS=1).
+    if (v24_config::IsRivalObsEnabled() && layout.n_own_city > 0) {
+        int freeAluminum = 0;
+        const int nResInfos = GC.getNumResourceInfos();
+        for (int ri = 0; ri < nResInfos; ++ri) {
+            const ResourceTypes eRes = static_cast<ResourceTypes>(ri);
+            const CvResourceInfo* pkRes = GC.getResourceInfo(eRes);
+            if (pkRes != NULL && pkRes->GetType() != NULL &&
+                std::strcmp(pkRes->GetType(), "RESOURCE_ALUMINUM") == 0) {
+                freeAluminum = std::max(0, kPlayer.getNumResourceAvailable(eRes, true));
+                break;
+            }
+        }
+
+        int maxRivalSSParts = 0;
+        bool maxRivalApollo = false;
+        float maxRivalInfFrac = 0.0f;
+        const int nProjsAll = GC.getNumProjectInfos();
+        for (int pid = 0; pid < MAX_MAJOR_CIVS; ++pid) {
+            const PlayerTypes eOther = static_cast<PlayerTypes>(pid);
+            if (eOther == ePlayer) continue;
+            const CvPlayer& kOther = GET_PLAYER(eOther);
+            if (!kOther.isAlive()) continue;
+            const TeamTypes eOtherTeam = kOther.getTeam();
+            if (eOtherTeam == eTeam || !kTeam.isHasMet(eOtherTeam)) continue; // STRICT FoW!
+            const CvTeam& kOtherTeam = GET_TEAM(eOtherTeam);
+
+            int rSS = 0;
+            bool rApollo = false;
+            for (int j = 0; j < nProjsAll; ++j) {
+                const ProjectTypes eProj = static_cast<ProjectTypes>(j);
+                const CvProjectEntry* pkP = GC.getProjectInfo(eProj);
+                if (pkP == NULL) continue;
+                const int cnt = std::max(0, kOtherTeam.getProjectCount(eProj));
+                if (cnt <= 0) continue;
+                if (pkP->IsSpaceship()) {
+                    rSS += cnt;
+                } else if (pkP->GetType() != NULL && std::strstr(pkP->GetType(), "APOLLO") != NULL) {
+                    rApollo = true;
+                }
+            }
+            if (rSS > maxRivalSSParts) maxRivalSSParts = rSS;
+            if (rApollo) maxRivalApollo = true;
+
+            if (kOther.GetCulture() != NULL) {
+                const float rInf = detail::ClampF(
+                    static_cast<float>(kOther.GetCulture()->GetNumCivsInfluentialOn()) /
+                        static_cast<float>(std::max(1, aliveMajors - 1)),
+                    0.0f, 1.0f);
+                if (rInf > maxRivalInfFrac) maxRivalInfFrac = rInf;
+            }
+        }
+
+        float rivalObs4[4];
+        v24_config::ComputeV24RivalObsFeatures(
+            freeAluminum, maxRivalSSParts, maxRivalApollo, wlUrgency, maxRivalInfFrac, rivalObs4);
+        float* capF = out.feat[layout.slot_own_city];
+        capF[20] = rivalObs4[0];
+        capF[21] = rivalObs4[1];
+        capF[22] = rivalObs4[2];
+        capF[23] = rivalObs4[3];
+    }
+
+    // Write Revealed/Visible Enemy Cities (STRICT FoW)
+    for (int i = 0; i < layout.n_enemy_city; ++i) {
+        const VisEnemyCity& ec = enemyCities[static_cast<size_t>(i)];
+        const CvCity* pC       = ec.city;
+        const CvPlot* pPlot    = pC->plot();
+        const bool isVisNow    = (pPlot != NULL && pPlot->isVisible(eTeam));
+        const int slot         = layout.slot_enemy_city + i;
+
+        out.mask[slot]      = 1u;
+        out.type_id[slot]   = static_cast<uint8_t>(TOK_ENEMY_CITY);
+        out.entity_id[slot] = pC->GetID();
+        slot_side[slot]     = ec.at_war ? 1u : 2u;
+        OffsetToAxial(pC->getX(), pC->getY(), out.hex_qr[slot][0], out.hex_qr[slot][1]);
+
+        const int maxHp = std::max(1, pC->GetMaxHitPoints());
+        const float hpRatio = isVisNow
+                                  ? detail::ClampF(static_cast<float>(maxHp - pC->getDamage()) / static_cast<float>(maxHp), 0.0f, 1.0f)
+                                  : 1.0f;
+        float* f = out.feat[slot];
+        f[0]  = static_cast<float>(pC->getOwner()) / 24.0f;
+        f[1]  = isVisNow ? detail::Log1pNorm(static_cast<float>(pC->getPopulation()), 3.5f) : 0.0f;
+        f[2]  = hpRatio;
+        f[3]  = isVisNow ? detail::Log1pNorm(static_cast<float>(std::max(0, pC->getStrengthValue() / 100)), 5.0f) : 0.0f;
+        f[4]  = pC->isCapital() ? 1.0f : 0.0f;
+        f[5]  = ec.at_war ? 1.0f : 0.0f;
+        f[6]  = detail::ClampF(static_cast<float>(ec.dist_own) / 30.0f, 0.0f, 2.0f);
+        f[7]  = pC->isCoastal() ? 1.0f : 0.0f;
+        f[8]  = isVisNow ? 1.0f : 0.0f;
+        f[9]  = GET_PLAYER(pC->getOwner()).isMinorCiv() ? 1.0f : 0.0f;
+        f[10] = (isVisNow && pC->GetGarrisonedUnit() != NULL) ? 1.0f : 0.0f;
+    }
+
+    // Write Met Major Opponent Civs (STRICT FoW)
+    for (int i = 0; i < layout.n_opp; ++i) {
+        const int pid = metOppPids[static_cast<size_t>(i)];
+        const PlayerTypes eOther = static_cast<PlayerTypes>(pid);
+        const CvPlayer& kOther = GET_PLAYER(eOther);
+        const TeamTypes eOtherTeam = kOther.getTeam();
+        const bool atWar = kTeam.isAtWar(eOtherTeam);
+        const int slot   = layout.slot_opp + i;
+        out.mask[slot]      = 1u;
+        out.type_id[slot]   = static_cast<uint8_t>(TOK_OPP_CIV);
+        out.entity_id[slot] = pid;
+        slot_side[slot]     = atWar ? 1u : 2u;
+
+        const float myScoreF = static_cast<float>(std::max(1, myScore));
+        const float myMilF   = static_cast<float>(std::max(1, kPlayer.GetMilitaryMight()));
+        const CvTeam& kOtherTeam = GET_TEAM(eOtherTeam);
+        const float rawEraRatio = static_cast<float>(kOther.GetCurrentEra() + 1) /
+                                  static_cast<float>(std::max(1, static_cast<int>(kPlayer.GetCurrentEra()) + 1));
+        const float coarseTechRatio = detail::ClampF(rawEraRatio, 0.25f, 2.0f);
+
+        int minCityDist = 99;
+        int cLoop = 0;
+        for (const CvCity* pC = kOther.firstCity(&cLoop); pC != NULL; pC = kOther.nextCity(&cLoop)) {
+            if (pC->plot() != NULL && pC->plot()->isRevealed(eTeam)) {
+                const int d = engine_detail::SafePlotDist(pC->plot(), pCapPlot);
+                if (d < minCityDist) minCityDist = d;
+            }
+        }
+
+        int ssParts = 0;
+        bool hasApollo = false;
+        const int nProjs = GC.getNumProjectInfos();
+        for (int j = 0; j < nProjs; ++j) {
+            const ProjectTypes eProj = static_cast<ProjectTypes>(j);
+            const CvProjectEntry* pkP = GC.getProjectInfo(eProj);
+            if (pkP == NULL) continue;
+            const int cnt = std::max(0, kOtherTeam.getProjectCount(eProj));
+            if (cnt <= 0) continue;
+            if (pkP->IsSpaceship()) {
+                ssParts += cnt;
+            } else if (pkP->GetType() != NULL && std::strstr(pkP->GetType(), "APOLLO") != NULL) {
+                hasApollo = true;
+            }
+        }
+        const float infFrac = (kOther.GetCulture() != NULL)
+                                  ? detail::ClampF(static_cast<float>(kOther.GetCulture()->GetNumCivsInfluentialOn()) /
+                                                       static_cast<float>(std::max(1, aliveMajors - 1)),
+                                                   0.0f, 1.0f)
+                                  : 0.0f;
+        const float wcRatio = (diploVicEnabled && pActiveLeague != NULL) ? oppWCRatio[pid] : 0.0f;
+        const bool isVicThreat = (ssParts >= 2 || (isUN && wcRatio >= 0.70f) || infFrac >= 0.60f);
+
+        const float rawTheirOverMy = static_cast<float>(std::max(1, kOther.GetMilitaryMight())) / myMilF;
+        const float coarseMilTier =
+            (rawTheirOverMy < 0.40f) ? 0.30f :
+            (rawTheirOverMy < 0.67f) ? 0.55f :
+            (rawTheirOverMy < 0.85f) ? 0.78f :
+            (rawTheirOverMy < 1.18f) ? 1.00f :
+            (rawTheirOverMy < 1.50f) ? 1.35f :
+            (rawTheirOverMy < 2.50f) ? 1.90f : 3.00f;
+        const CvDiplomacyAI* pOtherDiplo = kOther.GetDiplomacyAI();
+        const float diploRelSign = (pOtherDiplo != NULL)
+                                       ? (pOtherDiplo->IsDoFAccepted(ePlayer) ? 1.0f
+                                          : (pOtherDiplo->IsDenouncedPlayer(ePlayer) ? -1.0f : 0.0f))
+                                       : 0.0f;
+
+        float* f = out.feat[slot];
+        f[0]  = 1.0f;
+        f[1]  = atWar ? 1.0f : 0.0f;
+        f[2]  = kTeam.IsAllowsOpenBordersToTeam(eOtherTeam) ? 1.0f : 0.0f;
+        f[3]  = kOtherTeam.IsAllowsOpenBordersToTeam(eTeam) ? 1.0f : 0.0f;
+        f[4]  = detail::ClampF(static_cast<float>(kOther.GetScore()) / myScoreF, 0.0f, 3.0f);
+        f[5]  = coarseMilTier;
+        f[6]  = coarseTechRatio;
+        f[7]  = detail::ClampF(static_cast<float>(kOther.getNumCities()) / static_cast<float>(std::max(1, numCities)), 0.0f, 3.0f);
+        f[8]  = detail::ClampF(static_cast<float>(kOther.GetCurrentEra()) / 7.0f, 0.0f, 1.5f);
+        f[9]  = detail::ClampF(static_cast<float>(minCityDist) / 40.0f, 0.0f, 2.0f);
+        f[10] = detail::Log1pNorm(static_cast<float>(std::max(0, kOther.GetScore())), 7.0f);
+        f[11] = static_cast<float>(pid) / 16.0f;
+        f[12] = detail::ClampF(static_cast<float>(ssParts) / 6.0f, 0.0f, 1.5f);
+        f[13] = hasApollo ? 1.0f : 0.0f;
+        f[14] = (infFrac >= 0.40f) ? infFrac : 0.0f;
+        f[15] = (isUN && wcRatio >= 0.50f) ? wcRatio : 0.0f;
+        f[16] = diploRelSign;
+        f[17] = wlUrgency;
+        f[18] = isVicThreat ? 1.0f : 0.0f;
+        f[19] = (oppOrigCaps[pid] > 1)
+                    ? detail::ClampF(static_cast<float>(oppOrigCaps[pid] - 1) / static_cast<float>(std::max(1, totalOrigMajors)), 0.0f, 1.0f)
+                    : 0.0f;
+    }
+
+    // Write Met City-States (STRICT FoW)
+    for (int i = 0; i < layout.n_cs; ++i) {
+        const MetCS& mc        = metCS[static_cast<size_t>(i)];
+        const CvPlayer& kMinor = GET_PLAYER(mc.pid);
+        CvMinorCivAI* pMinorAI = kMinor.GetMinorCivAI();
+        const CvCity* pMCap    = kMinor.getCapitalCity();
+        const bool atWar       = kTeam.isAtWar(kMinor.getTeam());
+        const int slot         = layout.slot_cs + i;
+
+        out.mask[slot]      = 1u;
+        out.type_id[slot]   = static_cast<uint8_t>(TOK_CITY_STATE);
+        out.entity_id[slot] = static_cast<int32_t>(mc.pid);
+        slot_side[slot]     = atWar ? 1u : (mc.is_ally ? 0u : 2u);
+        if (pMCap != NULL && pMCap->plot() != NULL && pMCap->plot()->isRevealed(eTeam)) {
+            OffsetToAxial(pMCap->getX(), pMCap->getY(), out.hex_qr[slot][0], out.hex_qr[slot][1]);
+        }
+
+        float* f = out.feat[slot];
+        f[0]  = static_cast<float>(pMinorAI->GetTrait()) / 5.0f;
+        f[1]  = mc.is_ally ? 1.0f : 0.0f;
+        f[2]  = pMinorAI->IsFriends(ePlayer) ? 1.0f : 0.0f;
+        f[3]  = detail::ClampF(static_cast<float>(mc.influence) / 100.0f, -1.0f, 3.0f);
+        f[4]  = atWar ? 1.0f : 0.0f;
+        f[5]  = detail::ClampF(static_cast<float>(mc.dist_cap) / 30.0f, 0.0f, 2.0f);
+        f[6]  = pMinorAI->IsPlayerHasOpenBorders(ePlayer) ? 1.0f : 0.0f;
+        if (mc.pivotal_wl_swing) {
+            f[7]  = 1.0f;
+            f[8]  = mc.rival_wc_ratio;
+            f[9]  = detail::ClampF(static_cast<float>(mc.gap_to_ally) / 100.0f, 0.0f, 3.0f);
+            f[10] = wlUrgency;
+            f[11] = 1.0f;
+        }
+        {
+            static const MinorCivQuestTypes kTokenQuests[9] = {
+                MINOR_CIV_QUEST_KILL_CAMP, MINOR_CIV_QUEST_CONNECT_RESOURCE, MINOR_CIV_QUEST_ROUTE,
+                MINOR_CIV_QUEST_CONSTRUCT_WONDER, MINOR_CIV_QUEST_GREAT_PERSON, MINOR_CIV_QUEST_TRADE_ROUTE,
+                MINOR_CIV_QUEST_SPREAD_RELIGION, MINOR_CIV_QUEST_GIVE_GOLD, MINOR_CIV_QUEST_INVEST
+            };
+            int qCnt = 0;
+            bool hasActionableQ = false;
+            for (int q = 0; q < 9; ++q) {
+                if (pMinorAI->IsActiveQuestForPlayer(ePlayer, kTokenQuests[q])) {
+                    ++qCnt;
+                    if (kTokenQuests[q] == MINOR_CIV_QUEST_KILL_CAMP ||
+                        kTokenQuests[q] == MINOR_CIV_QUEST_GIVE_GOLD ||
+                        kTokenQuests[q] == MINOR_CIV_QUEST_INVEST) {
+                        hasActionableQ = true;
+                    }
+                }
+            }
+            f[12] = detail::ClampF(static_cast<float>(qCnt) / 4.0f, 0.0f, 2.0f);
+            f[13] = hasActionableQ ? 1.0f : 0.0f;
+        }
+    }
+
+    // Write Own Units + optional [OVF_OWN]
+    for (int i = 0; i < layout.n_own_unit; ++i) {
+        const CvUnit* pU = ownUnits[static_cast<size_t>(i)].unit;
+        const int slot = layout.slot_own_unit + i;
+        out.mask[slot]      = 1u;
+        out.type_id[slot]   = static_cast<uint8_t>(TOK_OWN_UNIT);
+        out.entity_id[slot] = pU->GetID();
+        slot_side[slot]     = 0u;
+        OffsetToAxial(pU->getX(), pU->getY(), out.hex_qr[slot][0], out.hex_qr[slot][1]);
+
+        const int maxHp = std::max(1, pU->GetMaxHitPoints());
+        const int maxMv = std::max(1, pU->maxMoves());
+        const int str   = pU->GetBaseCombatStrength();
+        const int rStr  = pU->GetBaseRangedCombatStrength();
+
+        float* f = out.feat[slot];
+        f[0]  = pU->IsCombatUnit() ? 1.0f : 0.0f;
+        f[1]  = (rStr > 0 && pU->GetRange() > 0) ? 1.0f : 0.0f;
+        f[2]  = pU->isFound() ? 1.0f : 0.0f;
+        f[3]  = pU->IsWork() ? 1.0f : 0.0f;
+        f[4]  = pU->IsGreatPerson() ? 1.0f : 0.0f;
+        f[5]  = detail::ClampF(static_cast<float>(maxHp - pU->getDamage()) / static_cast<float>(maxHp), 0.0f, 1.0f);
+        f[6]  = detail::Log1pNorm(static_cast<float>(std::max(0, str)), 5.0f);
+        f[7]  = detail::Log1pNorm(static_cast<float>(std::max(0, rStr)), 5.0f);
+        f[8]  = detail::ClampF(static_cast<float>(pU->getMoves()) / static_cast<float>(maxMv), 0.0f, 2.0f);
+        f[9]  = detail::ClampF(static_cast<float>(pU->getLevel()) / 10.0f, 0.0f, 2.0f);
+        f[10] = pU->isEmbarked() ? 1.0f : 0.0f;
+        f[11] = (pU->getDomainType() == DOMAIN_SEA) ? 1.0f : 0.0f;
+        f[12] = (pU->getDomainType() == DOMAIN_AIR) ? 1.0f : 0.0f;
+        f[13] = (pU->cityAttackModifier() > 0) ? 1.0f : 0.0f;
+        f[14] = detail::ClampF(static_cast<float>(ownUnits[static_cast<size_t>(i)].dist_to_cap) / 30.0f, 0.0f, 2.0f);
+        f[15] = pU->canMove() ? 1.0f : 0.0f;
+        f[16] = detail::ClampF(static_cast<float>(pU->GetRange()) / 4.0f, 0.0f, 5.0f);
+        f[17] = pU->isAlwaysHeal() ? 1.0f : 0.0f;
+        f[18] = pU->canMoveAfterAttacking() ? 1.0f : 0.0f;
+        f[19] = (pU->cargoSpace() > 0) ? 1.0f : 0.0f;
+    }
+
+    if (layout.slot_ovf_own >= 0 && static_cast<int>(ownUnits.size()) > layout.n_own_unit) {
+        const int slot = layout.slot_ovf_own;
+        out.mask[slot]    = 1u;
+        out.type_id[slot] = static_cast<uint8_t>(TOK_OVERFLOW);
+        slot_side[slot]   = 0u;
+        float ovfCnt = 0.0f, ovfStr = 0.0f, ovfMelee = 0.0f, ovfRanged = 0.0f, ovfNaval = 0.0f, ovfDist = 0.0f;
+        for (size_t i = static_cast<size_t>(layout.n_own_unit); i < ownUnits.size(); ++i) {
+            const CvUnit* pU = ownUnits[i].unit;
+            ovfCnt += 1.0f;
+            ovfStr += static_cast<float>(std::max(pU->GetBaseCombatStrength(), pU->GetBaseRangedCombatStrength()));
+            if (pU->GetBaseRangedCombatStrength() > 0 && pU->GetRange() > 0) ovfRanged += 1.0f;
+            else if (pU->IsCombatUnit()) ovfMelee += 1.0f;
+            if (pU->getDomainType() == DOMAIN_SEA) ovfNaval += 1.0f;
+            ovfDist += static_cast<float>(ownUnits[i].dist_to_cap);
+        }
+        float* f = out.feat[slot];
+        f[0] = detail::Log1pNorm(ovfCnt, 4.0f);
+        f[1] = detail::Log1pNorm(ovfStr, 7.0f);
+        f[2] = ovfMelee / std::max(1.0f, ovfCnt);
+        f[3] = ovfRanged / std::max(1.0f, ovfCnt);
+        f[4] = ovfNaval / std::max(1.0f, ovfCnt);
+        f[5] = detail::ClampF((ovfDist / std::max(1.0f, ovfCnt)) / 30.0f, 0.0f, 2.0f);
+    }
+
+    // Write Visible Enemy & Barbarian Units (STRICT FoW) + optional [OVF_ENEMY]
+    for (int i = 0; i < layout.n_enemy_unit; ++i) {
+        const VisEnemyUnit& eu = enemyUnits[static_cast<size_t>(i)];
+        const CvUnit* pU       = eu.unit;
+        const int slot         = layout.slot_enemy_unit + i;
+
+        out.mask[slot]      = 1u;
+        out.type_id[slot]   = static_cast<uint8_t>(TOK_ENEMY_UNIT);
+        out.entity_id[slot] = pU->GetID();
+        slot_side[slot]     = eu.at_war ? 1u : 2u;
+        OffsetToAxial(pU->getX(), pU->getY(), out.hex_qr[slot][0], out.hex_qr[slot][1]);
+
+        const int maxHp = std::max(1, pU->GetMaxHitPoints());
+        const int str   = pU->GetBaseCombatStrength();
+        const int rStr  = pU->GetBaseRangedCombatStrength();
+
+        float* f = out.feat[slot];
+        f[0]  = eu.is_barb ? 1.0f : 0.0f;
+        f[1]  = eu.at_war ? 1.0f : 0.0f;
+        f[2]  = pU->IsCombatUnit() ? 1.0f : 0.0f;
+        f[3]  = (rStr > 0 && pU->GetRange() > 0) ? 1.0f : 0.0f;
+        f[4]  = detail::ClampF(static_cast<float>(maxHp - pU->getDamage()) / static_cast<float>(maxHp), 0.0f, 1.0f);
+        f[5]  = detail::Log1pNorm(static_cast<float>(std::max(0, str)), 5.0f);
+        f[6]  = detail::Log1pNorm(static_cast<float>(std::max(0, rStr)), 5.0f);
+        f[7]  = detail::ClampF(static_cast<float>(eu.dist_own) / 25.0f, 0.0f, 2.0f);
+        f[8]  = pU->isEmbarked() ? 1.0f : 0.0f;
+        f[9]  = (pU->getDomainType() == DOMAIN_SEA) ? 1.0f : 0.0f;
+        f[10] = (pU->cityAttackModifier() > 0) ? 1.0f : 0.0f;
+        f[11] = pU->isFound() ? 1.0f : 0.0f;
+        f[12] = static_cast<float>(pU->getOwner()) / 24.0f;
+        f[13] = detail::ClampF(static_cast<float>(std::max(0, pU->GetRange())) / 4.0f, 0.0f, 2.0f);
+        f[14] = detail::ClampF(static_cast<float>(std::max(0, pU->baseMoves(false))) / 6.0f, 0.0f, 2.0f);
+    }
+
+    if (layout.slot_ovf_enemy >= 0 && static_cast<int>(enemyUnits.size()) > layout.n_enemy_unit) {
+        const int slot = layout.slot_ovf_enemy;
+        out.mask[slot]    = 1u;
+        out.type_id[slot] = static_cast<uint8_t>(TOK_OVERFLOW);
+        slot_side[slot]   = 1u;
+        float ovfCnt = 0.0f, ovfStr = 0.0f, ovfRanged = 0.0f, ovfDist = 0.0f;
+        for (size_t i = static_cast<size_t>(layout.n_enemy_unit); i < enemyUnits.size(); ++i) {
+            const CvUnit* pU = enemyUnits[i].unit;
+            ovfCnt += 1.0f;
+            ovfStr += static_cast<float>(std::max(pU->GetBaseCombatStrength(), pU->GetBaseRangedCombatStrength()));
+            if (pU->GetBaseRangedCombatStrength() > 0 && pU->GetRange() > 0) ovfRanged += 1.0f;
+            ovfDist += static_cast<float>(enemyUnits[i].dist_own);
+        }
+        float* f = out.feat[slot];
+        f[0] = detail::Log1pNorm(ovfCnt, 4.0f);
+        f[1] = detail::Log1pNorm(ovfStr, 7.0f);
+        f[2] = ovfRanged / std::max(1.0f, ovfCnt);
+        f[3] = detail::ClampF((ovfDist / std::max(1.0f, ovfCnt)) / 25.0f, 0.0f, 2.0f);
+    }
+
+    // Write [CIV_TRAIT] (cached by seat, civ_type, era)
+    {
+        const int32_t civType = static_cast<int32_t>(kPlayer.getCivilizationType());
+        const int32_t curEra  = static_cast<int32_t>(kPlayer.GetCurrentEra());
+        const int slot        = layout.slot_civ_trait;
+        out.mask[slot]        = 1u;
+        out.type_id[slot]     = static_cast<uint8_t>(TOK_CIV_TRAIT);
+        out.entity_id[slot]   = civType;
+        slot_side[slot]       = 0u;
+        float* tf = out.feat[slot];
+
+        WorldEncodeCache::CivTraitSlotCache& tc = seatCache.trait_cache;
+        if (tc.valid && tc.civ_type == civType && tc.era == curEra) {
+            std::memcpy(tf, tc.feat, static_cast<size_t>(D_W) * sizeof(float));
+        } else {
+            const CvPlayerTraits* pTr = kPlayer.GetPlayerTraits();
+            if (pTr != NULL) {
+                tf[0]  = detail::ClampF(static_cast<float>(pTr->GetGreatScientistRateModifier()) / 50.0f, -1.0f, 2.0f);
+                tf[1]  = detail::ClampF(static_cast<float>(pTr->GetGreatPeopleRateModifier()) / 50.0f, -1.0f, 2.0f);
+                tf[2]  = detail::ClampF(static_cast<float>(pTr->GetFreeSocialPoliciesPerEra()), 0.0f, 2.0f);
+                int specSci = 0;
+                const int nSpecs = GC.getNumSpecialistInfos();
+                for (int si = 0; si < nSpecs; ++si) {
+                    specSci = std::max(specSci, pTr->GetSpecialistYieldChange(static_cast<SpecialistTypes>(si), YIELD_SCIENCE));
+                }
+                tf[3]  = detail::ClampF(static_cast<float>(specSci) / 2.0f, 0.0f, 2.0f);
+                tf[4]  = detail::ClampF(static_cast<float>(pTr->GetNumTradeRoutesModifier()) / 100.0f, -1.0f, 2.0f);
+                tf[5]  = pTr->IsNoAnnexing() ? 1.0f : 0.0f;
+                tf[6]  = detail::ClampF(static_cast<float>(pTr->GetExtraSpies()) / 2.0f, 0.0f, 2.0f);
+                tf[7]  = detail::ClampF(static_cast<float>(-pTr->GetLandUnitMaintenanceModifier()) / 50.0f, -1.0f, 2.0f);
+                tf[8]  = detail::ClampF(static_cast<float>(-pTr->GetNavalUnitMaintenanceModifier()) / 50.0f, -1.0f, 2.0f);
+                tf[9]  = detail::ClampF(static_cast<float>(pTr->GetWonderProductionModifier()) / 25.0f, -1.0f, 2.0f);
+                tf[10] = detail::ClampF(static_cast<float>(pTr->GetCapitalBuildingModifier()) / 25.0f, -1.0f, 2.0f);
+                tf[11] = detail::ClampF(static_cast<float>(pTr->GetCityUnhappinessModifier()) / 100.0f, -1.0f, 2.0f);
+                tf[12] = detail::ClampF(static_cast<float>(-pTr->GetPopulationUnhappinessModifier()) / 50.0f, -1.0f, 2.0f);
+                tf[13] = detail::ClampF(static_cast<float>(pTr->GetCityStateFriendshipModifier()) / 100.0f, -1.0f, 2.0f);
+                tf[14] = detail::ClampF(static_cast<float>(pTr->GetCityStateBonusModifier()) / 50.0f, -1.0f, 2.0f);
+                tf[15] = detail::ClampF(static_cast<float>(pTr->GetGoldenAgeDurationModifier()) / 50.0f, -1.0f, 2.0f);
+                tf[16] = detail::ClampF(
+                    static_cast<float>(pTr->GetGoldenAgeCombatModifier()) / 15.0f +
+                    static_cast<float>(pTr->GetGoldenAgeTourismModifier()) / 50.0f, 0.0f, 2.5f);
+                tf[17] = detail::ClampF(
+                    static_cast<float>(pTr->GetCultureFromKills() + pTr->GetFaithFromKills()) / 100.0f, 0.0f, 2.0f);
+                tf[18] = detail::ClampF(static_cast<float>(pTr->GetExtraFoundedCityTerritoryClaimRange()) / 3.0f, 0.0f, 2.0f);
+                tf[19] = detail::ClampF(static_cast<float>(pTr->GetNaturalWonderYieldModifier()) / 100.0f, 0.0f, 2.0f);
+                tf[20] = detail::ClampF(static_cast<float>(pTr->GetTradeRouteResourceModifier()) / 100.0f, 0.0f, 2.0f);
+                tf[21] = pTr->IsAbleToAnnexCityStates() ? 1.0f : (pTr->IsBonusReligiousBelief() ? 0.5f : (pTr->IsFasterInHills() ? -0.5f : 0.0f));
+            }
+            const CvCivilizationInfo& kCiv = kPlayer.getCivilizationInfo();
+            float uuReady = 0.0f;
+            float ubFlag  = 0.0f;
+            const int nUClasses = GC.getNumUnitClassInfos();
+            for (int uc = 0; uc < nUClasses; ++uc) {
+                const int civU = kCiv.getCivilizationUnits(uc);
+                const CvUnitClassInfo* pUC = GC.getUnitClassInfo(static_cast<UnitClassTypes>(uc));
+                if (pUC != NULL && civU >= 0 && civU != pUC->getDefaultUnitIndex()) {
+                    const CvUnitEntry* pUE = GC.getUnitInfo(static_cast<UnitTypes>(civU));
+                    if (pUE != NULL && (pUE->GetCombat() > 0 || pUE->GetRangedCombat() > 0)) {
+                        const TechTypes ePrereq = static_cast<TechTypes>(pUE->GetPrereqAndTech());
+                        const int uuEra = (ePrereq != NO_TECH && GC.getTechInfo(ePrereq) != NULL)
+                            ? static_cast<int>(GC.getTechInfo(ePrereq)->GetEra()) : 0;
+                        if (uuEra >= curEra - 1 && uuEra <= curEra + 1) {
+                            uuReady = (uuEra == curEra) ? 1.0f : std::max(uuReady, 0.5f);
+                        }
+                    }
+                }
+            }
+            const int nBClasses = GC.getNumBuildingClassInfos();
+            for (int bc = 0; bc < nBClasses; ++bc) {
+                const int civB = kCiv.getCivilizationBuildings(bc);
+                const CvBuildingClassInfo* pBC = GC.getBuildingClassInfo(static_cast<BuildingClassTypes>(bc));
+                if (pBC != NULL && civB >= 0 && civB != pBC->getDefaultBuildingIndex()) {
+                    ubFlag = 1.0f;
+                    break;
+                }
+            }
+            tf[22] = uuReady;
+            tf[23] = ubFlag;
+
+            std::memcpy(tc.feat, tf, static_cast<size_t>(D_W) * sizeof(float));
+            tc.civ_type = civType;
+            tc.era      = curEra;
+            tc.valid    = true;
+        }
+    }
+
+    // Write Top Legal Revealed Settle Sites (STRICT FoW)
+    for (int i = 0; i < layout.n_settle && i < COUNT_SETTLE; ++i) {
+        const int slot = layout.slot_settle + i;
+        out.mask[slot]      = 1u;
+        out.type_id[slot]   = static_cast<uint8_t>(TOK_SETTLE);
+        out.entity_id[slot] = scSites.entity_id[i];
+        slot_side[slot]     = 3u;
+        out.hex_qr[slot][0] = scSites.hex_qr[i][0];
+        out.hex_qr[slot][1] = scSites.hex_qr[i][1];
+        std::memcpy(out.feat[slot], scSites.feat[i], static_cast<size_t>(D_W) * sizeof(float));
     }
 
     out.PopulatePairwiseRelations(slot_side);

@@ -51,17 +51,21 @@ import fc_build_preserve_bank as bm  # noqa: E402
 import fc_eval  # noqa: E402
 import fc_eval_fleet as fleet  # noqa: E402
 from civ_ai.civ5.training.rl_methodology_fixes import (  # noqa: E402
+    DEFAULT_BPTT_BURN_IN,
+    DEFAULT_BPTT_LEN,
     DEFAULT_CF_DPO_BETA,
     DEFAULT_CF_DPO_MARGIN,
     DEFAULT_GAE_LAMBDA,
     DEFAULT_GAMMA_TURN,
     VALID_ANCHOR_MODES,
+    build_recurrent_turn_chunks,
     compute_clipped_is_ratio,
     compute_decision_level_turn_gae,
     compute_ref_normalized_cf_dpo_loss,
     compute_turn_gae,
     extract_behavior_old_logp,
     merge_behavior_and_init_logp,
+    pack_recurrent_chunk_minibatches,
     resolve_trust_region_anchor,
 )
 
@@ -3064,6 +3068,234 @@ def compute_grouped_plan_aux_loss(
         return loss, group_logp.detach(), plan_entropy, dead_slot_mass
 
 
+def _compute_mem_gru_grad_norm(model: Any) -> float:
+    """Compute raw L2 gradient norm across `model.mem_gru` parameters."""
+    import torch
+
+    mem_gru = getattr(model, "mem_gru", None)
+    if mem_gru is None:
+        return 0.0
+    sq_sum = 0.0
+    has_grad = False
+    for p in mem_gru.parameters():
+        if p.grad is not None:
+            g = p.grad.detach().float()
+            sq_sum += float((g * g).sum().item())
+            has_grad = True
+    return math.sqrt(sq_sum) if has_grad else 0.0
+
+
+def unroll_bptt_chunk_minibatch(
+    model: Any,
+    bptt_chunks: Mapping[str, Any],
+    mb_chunk_ids: np.ndarray,
+    *,
+    wf: Any,
+    wt: Any,
+    wm: Any,
+    wqr: Any,
+    wrel_p: Any,
+    mp: Any,
+    plan_probs_override_t: Optional[Any],
+    map_w: int,
+    dev: Any,
+    use_bf16: bool,
+    freeze_backbone: bool,
+    unpack_rel_fn: Any,
+    autocast_ctx_fn: Any,
+) -> Dict[str, Any]:
+    """Unroll an R2D2-style contiguous chunk minibatch across `burn_in + bptt_len` turns.
+
+    - `t < burn_in`: runs `encode_world` under `torch.no_grad()` on turn-anchor decisions only
+      to refresh stale `mem_state` with current weights (resetting `mem_state = 0` on `turn == 0`).
+    - `t >= burn_in`: keeps `mem_state` ATTACHED in the autograd graph so `mem_next` from each
+      turn's anchor decision feeds directly as `mem_prev` into turn `t + 1` (matching C++
+      `CivFullControlNet.h` once-per-turn `mem_gru` update semantics!).
+    - Returns concatenated active-step `(idx, H_w, mem_n, ws_pma, plan_logits)` plus recurrent
+      state drift diagnostics (`mem_drift_sum`, `mem_drift_cnt`, `mem_state_post_burn_in`,
+      `mem_state_final`).
+    """
+    import torch
+
+    cids_np = np.asarray(mb_chunk_ids, dtype=np.int64).reshape(-1)
+    b_c = int(cids_np.shape[0])
+    burn_in = int(bptt_chunks["burn_in"])
+    window_len = int(bptt_chunks["window_len"])
+    valid_mask = bptt_chunks["valid_mask"]
+    turn_numbers = bptt_chunks["turn_numbers"]
+    anchor_decision_idx = bptt_chunks["anchor_decision_idx"]
+    turn_dec_offsets = bptt_chunks["turn_dec_offsets"]
+    turn_dec_indices = bptt_chunks["turn_dec_indices"]
+    chunk_init_dec = bptt_chunks["chunk_init_decision_idx"][cids_np]
+    chunk_reset_mem = bptt_chunks["chunk_reset_mem"][cids_np]
+    d_mem = int(mp.shape[1])
+
+    init_dec_t = torch.from_numpy(chunk_init_dec.astype(np.int64, copy=False)).to(dev)
+    reset_t = torch.from_numpy(chunk_reset_mem.astype(np.bool_, copy=False)).to(dev)
+    zero_init = torch.zeros((b_c, d_mem), device=dev, dtype=mp.dtype)
+    mem_state = torch.where(reset_t.unsqueeze(-1), zero_init, mp.index_select(0, init_dec_t))
+
+    dec_idx_list: List[Any] = []
+    h_w_list: List[Any] = []
+    mem_n_list: List[Any] = []
+    pma_list: List[Any] = []
+    plan_lg_list: List[Any] = []
+    mem_drift_sum = 0.0
+    mem_drift_cnt = 0
+    mem_state_post_burn_in: Optional[Any] = None
+
+    for t in range(window_len):
+        if t == burn_in:
+            # Strict detachment boundary between no-grad burn-in and active BPTT window
+            mem_state = mem_state.detach()
+            mem_state_post_burn_in = mem_state.detach().float().clone()
+
+        valid_t_np = valid_mask[cids_np, t]
+        valid_pos_np = np.flatnonzero(valid_t_np)
+        if valid_pos_np.size == 0:
+            continue
+        valid_cids_np = cids_np[valid_pos_np]
+        turns_t_np = turn_numbers[valid_cids_np, t]
+
+        # Strict episode-start / turn == 0 zero-memory reset (out-of-place for autograd safety)
+        t0_local = np.flatnonzero(turns_t_np == 0)
+        if t0_local.size > 0:
+            reset_pos_t = torch.from_numpy(valid_pos_np[t0_local].astype(np.int64, copy=False)).to(dev)
+            mem_state = mem_state.index_copy(
+                0,
+                reset_pos_t,
+                torch.zeros((int(t0_local.size), d_mem), device=dev, dtype=mem_state.dtype),
+            )
+
+        valid_pos_t = torch.from_numpy(valid_pos_np.astype(np.int64, copy=False)).to(dev)
+
+        if t < burn_in:
+            anc_dec_np = anchor_decision_idx[valid_cids_np, t]
+            anc_dec_t = torch.from_numpy(anc_dec_np.astype(np.int64, copy=False)).to(dev)
+            wrel_b = unpack_rel_fn(wrel_p.index_select(0, anc_dec_t))
+            ppo_b = (
+                plan_probs_override_t.index_select(0, anc_dec_t)
+                if plan_probs_override_t is not None
+                else None
+            )
+            with torch.no_grad():
+                with autocast_ctx_fn(dev, use_bf16):
+                    _, mem_next_b, _ = model.encode_world(
+                        wf.index_select(0, anc_dec_t),
+                        wt.index_select(0, anc_dec_t),
+                        wm.index_select(0, anc_dec_t),
+                        wqr.index_select(0, anc_dec_t),
+                        world_rel=wrel_b,
+                        mem_prev=mem_state.index_select(0, valid_pos_t),
+                        map_w=map_w,
+                        plan_probs_override=ppo_b,
+                        use_sdpa=True,
+                    )
+            mem_next_det = mem_next_b.detach().to(dtype=mem_state.dtype)
+            if int(valid_pos_t.shape[0]) == b_c:
+                mem_state = mem_next_det
+            else:
+                mem_state = mem_state.index_copy(0, valid_pos_t, mem_next_det)
+            continue
+
+        # Active BPTT turn (t >= burn_in): gather all decisions in this turn across valid chunks
+        off_s_t = turn_dec_offsets[valid_cids_np, t, 0]
+        off_e_t = turn_dec_offsets[valid_cids_np, t, 1]
+        cnt_t = off_e_t - off_s_t
+        if bool(np.all(cnt_t == 1)):
+            dec_idx_np = anchor_decision_idx[valid_cids_np, t]
+            dec_chunk_pos_t = valid_pos_t
+            anchor_flat_t = torch.arange(int(valid_pos_np.size), dtype=torch.long, device=dev)
+        else:
+            dec_slices: List[np.ndarray] = []
+            cpos_slices: List[np.ndarray] = []
+            anc_flat_list: List[int] = []
+            flat_off = 0
+            for pos_i, os_i, oe_i in zip(valid_pos_np.tolist(), off_s_t.tolist(), off_e_t.tolist()):
+                c_i = oe_i - os_i
+                dec_slices.append(turn_dec_indices[os_i:oe_i])
+                cpos_slices.append(np.full((c_i,), pos_i, dtype=np.int64))
+                anc_flat_list.append(flat_off)
+                flat_off += c_i
+            dec_idx_np = np.concatenate(dec_slices, axis=0)
+            dec_chunk_pos_t = torch.from_numpy(np.concatenate(cpos_slices, axis=0)).to(dev)
+            anchor_flat_t = torch.tensor(anc_flat_list, dtype=torch.long, device=dev)
+
+        dec_idx_t = torch.from_numpy(dec_idx_np.astype(np.int64, copy=False)).to(dev)
+        mem_in_t = mem_state.index_select(0, dec_chunk_pos_t)
+
+        with torch.no_grad():
+            drift_t = (mem_in_t.detach().float() - mp.index_select(0, dec_idx_t).float()).norm(dim=-1)
+            mem_drift_sum += float(drift_t.sum().item())
+            mem_drift_cnt += int(drift_t.numel())
+
+        wrel_t = unpack_rel_fn(wrel_p.index_select(0, dec_idx_t))
+        ppo_t = (
+            plan_probs_override_t.index_select(0, dec_idx_t)
+            if plan_probs_override_t is not None
+            else None
+        )
+        with autocast_ctx_fn(dev, use_bf16):
+            if freeze_backbone:
+                with torch.no_grad():
+                    H_w_t, mem_n_t, _ = model.encode_world(
+                        wf.index_select(0, dec_idx_t),
+                        wt.index_select(0, dec_idx_t),
+                        wm.index_select(0, dec_idx_t),
+                        wqr.index_select(0, dec_idx_t),
+                        world_rel=wrel_t,
+                        mem_prev=mem_in_t,
+                        map_w=map_w,
+                        plan_probs_override=ppo_t,
+                        use_sdpa=True,
+                    )
+            else:
+                H_w_t, mem_n_t, _ = model.encode_world(
+                    wf.index_select(0, dec_idx_t),
+                    wt.index_select(0, dec_idx_t),
+                    wm.index_select(0, dec_idx_t),
+                    wqr.index_select(0, dec_idx_t),
+                    world_rel=wrel_t,
+                    mem_prev=mem_in_t,
+                    map_w=map_w,
+                    plan_probs_override=ppo_t,
+                    use_sdpa=True,
+                )
+
+        dec_idx_list.append(dec_idx_t)
+        h_w_list.append(H_w_t)
+        mem_n_list.append(mem_n_t)
+        pma_list.append(getattr(model, "_last_pma_summary", None))
+        plan_lg_list.append(getattr(model, "_last_plan_logits", None))
+
+        # Advance turn-level mem_state ONCE per turn from turn-anchor decisions (autograd ATTACHED!)
+        mem_next_anchors = mem_n_t.index_select(0, anchor_flat_t).to(dtype=mem_state.dtype)
+        if int(valid_pos_t.shape[0]) == b_c:
+            mem_state = mem_next_anchors
+        else:
+            mem_state = mem_state.index_copy(0, valid_pos_t, mem_next_anchors)
+
+    if mem_state_post_burn_in is None:
+        mem_state_post_burn_in = mem_state.detach().float().clone()
+
+    idx_out = torch.cat(dec_idx_list, dim=0)
+    h_w_out = torch.cat(h_w_list, dim=0)
+    mem_n_out = torch.cat(mem_n_list, dim=0)
+    ws_pma_out = torch.cat(pma_list, dim=0) if all(x is not None for x in pma_list) else None
+    plan_lg_out = torch.cat(plan_lg_list, dim=0) if all(x is not None for x in plan_lg_list) else None
+    return {
+        "idx": idx_out,
+        "H_w": h_w_out,
+        "mem_n": mem_n_out,
+        "ws_pma": ws_pma_out,
+        "plan_logits": plan_lg_out,
+        "mem_drift_sum": mem_drift_sum,
+        "mem_drift_cnt": mem_drift_cnt,
+        "mem_state_post_burn_in": mem_state_post_burn_in,
+        "mem_state_final": mem_state,
+    }
+
+
 def cmd_train(args: argparse.Namespace) -> int:
     import torch
     import torch.nn.functional as F
@@ -3794,6 +4026,50 @@ def cmd_train(args: argparse.Namespace) -> int:
     # Peaceful KL anchor subsystems (SUB 1=PROD, 3=CITY_PURCHASE, 8=TRADE_ROUTE, 11=UNIT_ORDER, 12=DIPLOMACY_PROACTIVE)
     econ_anchor_mask = torch.from_numpy(build_peace_kl_anchor_mask(bm.N_SUBSYSTEMS)).to(device=dev)
 
+    bptt_len = int(getattr(args, "bptt_len", DEFAULT_BPTT_LEN))
+    bptt_burn_in = int(getattr(args, "bptt_burn_in", DEFAULT_BPTT_BURN_IN))
+    if bptt_len < 1:
+        raise ValueError(f"--bptt-len must be >= 1, got {bptt_len}")
+    if bptt_burn_in < 0:
+        raise ValueError(f"--bptt-burn-in must be >= 0, got {bptt_burn_in}")
+
+    bptt_chunks: Optional[Dict[str, Any]] = None
+    n_bptt_chunks = 0
+    if bptt_len > 1 and int(train_idx_t.shape[0]) > 0:
+        train_idx_np = train_idx_t.detach().cpu().numpy()
+        if "episode_id" in data:
+            bptt_ep_all = data["episode_id"].astype(np.int64, copy=False)
+        else:
+            bptt_ep_all = (
+                data["diff_id"].astype(np.int64, copy=False) * 100_000_000
+                + data["seed"].astype(np.int64, copy=False)
+            )
+        bptt_turn_all = (
+            data["turn"].astype(np.int64, copy=False)
+            if "turn" in data
+            else np.arange(N, dtype=np.int64)
+        )
+        bptt_dec_order = (
+            data["decision_id"].astype(np.int64, copy=False)[train_idx_np]
+            if "decision_id" in data
+            else None
+        )
+        bptt_chunks = build_recurrent_turn_chunks(
+            bptt_ep_all[train_idx_np],
+            bptt_turn_all[train_idx_np],
+            train_idx_np,
+            bptt_len=bptt_len,
+            burn_in=bptt_burn_in,
+            decision_order=bptt_dec_order,
+        )
+        n_bptt_chunks = int(bptt_chunks["n_chunks"])
+        print(
+            f"[bnw-rl-train] Recurrent BPTT enabled: bptt_len={bptt_len}, burn_in={bptt_burn_in}, "
+            f"n_chunks={n_bptt_chunks}, n_turns={bptt_chunks['n_unique_turns']}, "
+            f"n_active_decisions={bptt_chunks['n_active_decisions']}",
+            flush=True,
+        )
+
     t0 = time.perf_counter()
     model.train()
     stats_last: Dict[str, Any] = {}
@@ -3804,15 +4080,27 @@ def cmd_train(args: argparse.Namespace) -> int:
       with otel_cm:
         for ep in range(1, args.epochs + 1):
             pre_ep_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-            if args.cf_rank_coef > 0.0:
-                perm_local = _grouped_randperm(cf_group_id[train_idx_t])
+            use_bptt_loop = bptt_len > 1 and bptt_chunks is not None and n_bptt_chunks > 0
+            if use_bptt_loop:
+                assert bptt_chunks is not None
+                chunk_order = torch.randperm(n_bptt_chunks).cpu().numpy()
+                step_batches: List[Any] = pack_recurrent_chunk_minibatches(
+                    bptt_chunks["chunk_active_dec_counts"],
+                    args.minibatch_size,
+                    order=chunk_order,
+                )
             else:
-                perm_local = torch.randperm(int(train_idx_t.shape[0]), device=dev)
-            perm = train_idx_t[perm_local]
-            N_tr = int(perm.shape[0])
+                if args.cf_rank_coef > 0.0:
+                    perm_local = _grouped_randperm(cf_group_id[train_idx_t])
+                else:
+                    perm_local = torch.randperm(int(train_idx_t.shape[0]), device=dev)
+                perm = train_idx_t[perm_local]
+                N_tr = int(perm.shape[0])
+                step_batches = [perm[s : s + args.minibatch_size] for s in range(0, N_tr, args.minibatch_size)]
             acc = {
                 "pg": 0.0, "vf": 0.0, "cf": 0.0, "cap_risk": 0.0, "plan_aux": 0.0, "plan_pg": 0.0,
                 "kl": 0.0, "clip": 0.0, "ent": 0.0, "ema_kl": 0.0, "pres": 0.0, "sp": 0.0, "n": 0,
+                "mem_gru_grad_norm": 0.0, "bptt_step_ms": 0.0, "mem_drift_sum": 0.0, "mem_drift_cnt": 0,
             }
             ep_plan_ok_t = torch.zeros((), dtype=torch.long, device=dev)
             ep_plan_n_t = torch.zeros((), dtype=torch.long, device=dev)
@@ -3831,36 +4119,76 @@ def cmd_train(args: argparse.Namespace) -> int:
             ep_cap_valid: List[np.ndarray] = []
             cur_preserve_coef = preserve_kl_ctrl.beta if preserve_kl_ctrl is not None else float(args.preserve_coef)
             cur_ema_kl_coef = ema_kl_ctrl.beta if ema_kl_ctrl is not None else float(args.ema_kl_coef)
-            for s in range(0, N_tr, args.minibatch_size):
-                idx = perm[s : s + args.minibatch_size]
-                cum_optimizer_samples += int(idx.shape[0])
+            for step_batch in step_batches:
+                step_t0 = time.perf_counter()
                 opt.zero_grad(set_to_none=True)
-                wrel = _unpack_rel_2bit_gpu(wrel_p[idx])
-                ppo_idx = plan_probs_override_t[idx] if plan_probs_override_t is not None else None
-                with _autocast_ctx(dev, use_bf16):
-                    if args.freeze_backbone:
-                        with torch.no_grad():
+                if use_bptt_loop:
+                    assert bptt_chunks is not None
+                    bptt_out = unroll_bptt_chunk_minibatch(
+                        model,
+                        bptt_chunks,
+                        step_batch,
+                        wf=wf,
+                        wt=wt,
+                        wm=wm,
+                        wqr=wqr,
+                        wrel_p=wrel_p,
+                        mp=mp,
+                        plan_probs_override_t=plan_probs_override_t,
+                        map_w=map_w,
+                        dev=dev,
+                        use_bf16=use_bf16,
+                        freeze_backbone=args.freeze_backbone,
+                        unpack_rel_fn=_unpack_rel_2bit_gpu,
+                        autocast_ctx_fn=_autocast_ctx,
+                    )
+                    idx = bptt_out["idx"]
+                    H_w = bptt_out["H_w"]
+                    mem_n = bptt_out["mem_n"]
+                    ws_pma_mb = bptt_out["ws_pma"]
+                    plan_logits_mb = bptt_out["plan_logits"]
+                    acc["mem_drift_sum"] += float(bptt_out["mem_drift_sum"])
+                    acc["mem_drift_cnt"] += int(bptt_out["mem_drift_cnt"])
+                    cum_optimizer_samples += int(idx.shape[0])
+                    with _autocast_ctx(dev, use_bf16):
+                        lg = model.score_actions(
+                            H_w, wm[idx], wqr[idx], af[idx], aqr[idx], sid[idx],
+                            cf[idx], cv[idx], cp[idx], cr[idx], cm[idx], map_w=map_w, use_sdpa=True,
+                        )
+                        cr_out = model.compute_critic_and_aux(
+                            H_w, wm[idx], mem_n, rl_critic_only=True,
+                            include_cap_risk=(cap_risk_active or threat_kl_active or dual_anchor_needs_threat),
+                            world_summary=ws_pma_mb,
+                        )
+                else:
+                    idx = step_batch
+                    cum_optimizer_samples += int(idx.shape[0])
+                    wrel = _unpack_rel_2bit_gpu(wrel_p[idx])
+                    ppo_idx = plan_probs_override_t[idx] if plan_probs_override_t is not None else None
+                    with _autocast_ctx(dev, use_bf16):
+                        if args.freeze_backbone:
+                            with torch.no_grad():
+                                H_w, mem_n, _ = model.encode_world(
+                                    wf[idx], wt[idx], wm[idx], wqr[idx],
+                                    world_rel=wrel, mem_prev=mp[idx], map_w=map_w,
+                                    plan_probs_override=ppo_idx, use_sdpa=True,
+                                )
+                        else:
                             H_w, mem_n, _ = model.encode_world(
                                 wf[idx], wt[idx], wm[idx], wqr[idx],
                                 world_rel=wrel, mem_prev=mp[idx], map_w=map_w,
                                 plan_probs_override=ppo_idx, use_sdpa=True,
                             )
-                    else:
-                        H_w, mem_n, _ = model.encode_world(
-                            wf[idx], wt[idx], wm[idx], wqr[idx],
-                            world_rel=wrel, mem_prev=mp[idx], map_w=map_w,
-                            plan_probs_override=ppo_idx, use_sdpa=True,
+                        plan_logits_mb = getattr(model, "_last_plan_logits", None)
+                        lg = model.score_actions(
+                            H_w, wm[idx], wqr[idx], af[idx], aqr[idx], sid[idx],
+                            cf[idx], cv[idx], cp[idx], cr[idx], cm[idx], map_w=map_w, use_sdpa=True,
                         )
-                    plan_logits_mb = getattr(model, "_last_plan_logits", None)
-                    lg = model.score_actions(
-                        H_w, wm[idx], wqr[idx], af[idx], aqr[idx], sid[idx],
-                        cf[idx], cv[idx], cp[idx], cr[idx], cm[idx], map_w=map_w, use_sdpa=True,
-                    )
-                    cr_out = model.compute_critic_and_aux(
-                        H_w, wm[idx], mem_n, rl_critic_only=True,
-                        include_cap_risk=(cap_risk_active or threat_kl_active or dual_anchor_needs_threat),
-                        world_summary=getattr(model, "_last_pma_summary", None),
-                    )
+                        cr_out = model.compute_critic_and_aux(
+                            H_w, wm[idx], mem_n, rl_critic_only=True,
+                            include_cap_risk=(cap_risk_active or threat_kl_active or dual_anchor_needs_threat),
+                            world_summary=getattr(model, "_last_pma_summary", None),
+                        )
 
                 cf_v = 0.0
                 cap_risk_v = 0.0
@@ -4131,8 +4459,10 @@ def cmd_train(args: argparse.Namespace) -> int:
                             ep_plan_n_t = ep_plan_n_t + sp_plan_logits.shape[0]
 
                 loss.backward()
+                step_gru_gn = _compute_mem_gru_grad_norm(model)
                 torch.nn.utils.clip_grad_norm_(trainable, 1.0)
                 opt.step()
+                step_ms = (time.perf_counter() - step_t0) * 1000.0
 
                 acc["pg"] += float(pg_loss.item())
                 acc["vf"] += float(v_loss.item())
@@ -4146,6 +4476,8 @@ def cmd_train(args: argparse.Namespace) -> int:
                 acc["ema_kl"] += ema_kl_v
                 acc["pres"] += pres_v
                 acc["sp"] += sp_v
+                acc["mem_gru_grad_norm"] += step_gru_gn
+                acc["bptt_step_ms"] += step_ms
                 acc["n"] += 1
 
             d = max(1, acc["n"])
@@ -4174,6 +4506,14 @@ def cmd_train(args: argparse.Namespace) -> int:
                 "explained_variance": round(ev_val, 5),
                 "preserve_kl": round(acc["pres"] / d, 6),
                 "space_ce": round(acc["sp"] / d, 5),
+                "bptt_len": bptt_len,
+                "bptt_burn_in": bptt_burn_in,
+                "n_chunks": n_bptt_chunks,
+                "mem_gru_grad_norm": round(acc["mem_gru_grad_norm"] / d, 6),
+                "bptt_step_ms": round(acc["bptt_step_ms"] / d, 3),
+                "mem_drift_from_stored": round(
+                    acc["mem_drift_sum"] / float(max(1, acc["mem_drift_cnt"])), 6
+                ),
                 **reuse_stats,
                 "fraction_groups_with_outcome_flip": outcome_flip_frac,
                 "policy_drift_by_subsystem": policy_drift_by_sub,
@@ -4267,6 +4607,9 @@ def cmd_train(args: argparse.Namespace) -> int:
             tb_writer.add_scalar("diagnostics/approx_kl", stats_last["approx_kl"], ep)
             tb_writer.add_scalar("diagnostics/clip_fraction", stats_last["clip_fraction"], ep)
             tb_writer.add_scalar("diagnostics/explained_variance", stats_last["explained_variance"], ep)
+            tb_writer.add_scalar("diagnostics/mem_gru_grad_norm", stats_last["mem_gru_grad_norm"], ep)
+            tb_writer.add_scalar("diagnostics/bptt_step_ms", stats_last["bptt_step_ms"], ep)
+            tb_writer.add_scalar("diagnostics/mem_drift_from_stored", stats_last["mem_drift_from_stored"], ep)
             tb_writer.add_scalar("diagnostics/unique_decisions", stats_last["unique_decisions"], ep)
             tb_writer.add_scalar("diagnostics/optimizer_samples", stats_last["optimizer_samples"], ep)
             tb_writer.add_scalar("diagnostics/sample_reuse_ratio", stats_last["sample_reuse_ratio"], ep)
@@ -4608,6 +4951,12 @@ def cmd_train(args: argparse.Namespace) -> int:
         "advantage_mode": adv_mode,
         "gamma_turn": gamma_turn_eff,
         "gae_lambda": gae_lambda_eff,
+        "bptt_len": bptt_len,
+        "bptt_burn_in": bptt_burn_in,
+        "n_chunks": n_bptt_chunks,
+        "mem_gru_grad_norm": stats_last.get("mem_gru_grad_norm", 0.0),
+        "bptt_step_ms": stats_last.get("bptt_step_ms", 0.0),
+        "mem_drift_from_stored": stats_last.get("mem_drift_from_stored", 0.0),
         "cf_dpo_beta": float(getattr(args, "cf_dpo_beta", DEFAULT_CF_DPO_BETA)),
         "sub12_kl_mult": sub12_kl_mult,
         "threat_kl_peace_mult": threat_kl_peace_mult,
@@ -4712,6 +5061,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     t.add_argument("--vf-coef", type=float, default=0.5, help="Value head loss weight lambda_2")
     t.add_argument("--gamma-turn", type=float, default=DEFAULT_GAMMA_TURN, help="Per-turn GAE discount factor when turn_reward & done are present (default 0.9985)")
     t.add_argument("--gae-lambda", type=float, default=DEFAULT_GAE_LAMBDA, help="Per-turn GAE(lambda) trace decay when turn_reward & done are present (default 0.95)")
+    t.add_argument("--bptt-len", type=int, default=DEFAULT_BPTT_LEN, help="Recurrent BPTT unroll horizon in turns (1=fast single-step default; supports 1, 8, 16, 32)")
+    t.add_argument("--bptt-burn-in", type=int, default=DEFAULT_BPTT_BURN_IN, help="R2D2 no-grad burn-in turns before active BPTT window to refresh stale mem_state (default 0; e.g. 4)")
     t.add_argument("--cap-risk-aux-coef", type=float, default=0.0, help="Weight for training-only right-censored capital_captured_within_20t auxiliary BCE loss (0.0 disables)")
     t.add_argument("--plan-aux-coef", type=float, default=0.0, help="Weight for dead-slot-aligned 7-group [PLAN] soft multi-regime routing aux loss + load-balance regularizer (0.0 disables; recommended 0.08)")
     t.add_argument("--plan-pg-coef", type=float, default=0.0, help="Weight for direct turn-level [PLAN] policy-gradient loss via recurrent_plan.compute_plan_pg_loss (0.0 disables)")

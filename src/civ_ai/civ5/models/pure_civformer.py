@@ -169,6 +169,8 @@ ARCH_PURE_CIVFORMER: int = 0
 ARCH_DEEPSETS_POOL: int = 1
 
 L_WORLD: int = 64
+L_WORLD_MAX: int = 192
+WORLD_BUCKETS: Tuple[int, ...] = (64, 96, 128, 192)
 D_WORLD_IN: int = 24
 NUM_WORLD_TYPES: int = 16  # 0..10 canonical slots + 5 reserved aligned slots
 
@@ -245,6 +247,260 @@ WORLD_TYPE_RANGES: Tuple[Tuple[int, int, int], ...] = (
     (9, 58, 62),  # Top Legal Settle Sites (4)
     (10, 62, 64), # Overflow Pools [OVF_OWN], [OVF_ENEMY] (2)
 )
+
+_LEGACY_WORLD_TYPE_64: torch.Tensor = torch.zeros(L_WORLD, dtype=torch.long)
+for _tid, _s, _e in WORLD_TYPE_RANGES:
+    _LEGACY_WORLD_TYPE_64[_s:_e] = _tid
+_LEGACY_WORLD_TYPE_CACHE: Dict[torch.device, torch.Tensor] = {}
+
+
+def select_world_bucket(
+    n_tokens: int,
+    buckets: Sequence[int] = WORLD_BUCKETS,
+) -> int:
+    """Select the smallest supported dynamic world token bucket that fits `n_tokens`."""
+    sorted_buckets = sorted(int(b) for b in buckets)
+    if not sorted_buckets:
+        raise ValueError("buckets must be non-empty")
+    n = int(n_tokens)
+    for b in sorted_buckets:
+        if n <= b:
+            return b
+    return sorted_buckets[-1]
+
+
+def default_legacy_world_type(
+    l_world: int = L_WORLD,
+    device: Optional[torch.device] = None,
+) -> torch.Tensor:
+    """Return canonical `[L]` `world_type` IDs for legacy fixed `L=64` layouts."""
+    if int(l_world) != L_WORLD:
+        raise ValueError(
+            f"world_type must be provided explicitly for variable-length L={l_world} != {L_WORLD}"
+        )
+    if device is None:
+        return _LEGACY_WORLD_TYPE_64
+    dev = torch.device(device)
+    cached = _LEGACY_WORLD_TYPE_CACHE.get(dev)
+    if cached is None:
+        cached = _LEGACY_WORLD_TYPE_64.to(device=dev)
+        _LEGACY_WORLD_TYPE_CACHE[dev] = cached
+    return cached
+
+
+def _resolve_world_type(
+    world_type: Optional[torch.Tensor],
+    batch_size: int,
+    l_world: int,
+    device: torch.device,
+) -> torch.Tensor:
+    if world_type is not None:
+        if world_type.shape[-1] != l_world:
+            raise ValueError(
+                f"world_type last dim ({world_type.shape[-1]}) != world_feat L ({l_world})"
+            )
+        return world_type.to(device=device, dtype=torch.long)
+    base = default_legacy_world_type(l_world=l_world, device=device)
+    return base.unsqueeze(0).expand(batch_size, l_world)
+
+
+def _get_rec_field(rec: Any, name: str, *aliases: str) -> Any:
+    if isinstance(rec, dict):
+        if name in rec:
+            return rec[name]
+        for al in aliases:
+            if al in rec:
+                return rec[al]
+        return None
+    if hasattr(rec, name):
+        return getattr(rec, name)
+    for al in aliases:
+        if hasattr(rec, al):
+            return getattr(rec, al)
+    return None
+
+
+def collate_dynamic_world_bucket(
+    records: Sequence[Any],
+    buckets: Sequence[int] = WORLD_BUCKETS,
+) -> Dict[str, Any]:
+    """Collate variable-length world/decision records into the smallest fitting bucket in `buckets`.
+
+    Each element of `records` may be a `dict` or attribute object containing world tensors/arrays:
+      - `world_feat`: `[L_i, 24]`
+      - `world_mask`: `[L_i]` (bool/uint8)
+      - `world_type`: optional `[L_i]` (inferred from legacy `WORLD_TYPE_RANGES` when `L_i == 64`)
+      - `world_hex_qr` (or alias `world_qr`): `[L_i, 2]`
+      - optional `world_side`: `[L_i]`, `world_rel`: `[L_i, L_i]`, `target_ent_aux`: `[L_i, 4]`
+      - optional decision fields (`mem_prev`, `act_feat`, `act_qr`, `sub_id`, `cand_feat`,
+        `cand_verb`, `cand_ptr`, `cand_rel_qr`, `cand_mask`, `chosen_idx`, `map_w`).
+
+    Returns a dict of padded PyTorch tensors aligned to `L_bucket = select_world_bucket(max_needed, buckets)`
+    (and `K_max` for candidates when present), plus `"bucket_len": L_bucket`.
+    """
+    if not records:
+        raise ValueError("collate_dynamic_world_bucket requires at least one record")
+
+    B = len(records)
+    sorted_buckets = tuple(sorted(int(b) for b in buckets))
+    max_bucket = sorted_buckets[-1]
+
+    # Determine effective active span per record (preserving valid slots & cand_ptr indices)
+    req_lens: List[int] = []
+    parsed_wf: List[torch.Tensor] = []
+    parsed_wm: List[torch.Tensor] = []
+    parsed_wt: List[torch.Tensor] = []
+    parsed_qr: List[torch.Tensor] = []
+
+    has_side = all(_get_rec_field(r, "world_side") is not None for r in records)
+    has_rel = all(_get_rec_field(r, "world_rel") is not None for r in records)
+    has_ent_aux = all(_get_rec_field(r, "target_ent_aux") is not None for r in records)
+
+    for r in records:
+        wf_raw = _get_rec_field(r, "world_feat")
+        if wf_raw is None:
+            raise ValueError("Record missing required 'world_feat'")
+        wf = torch.as_tensor(wf_raw, dtype=torch.float32)
+        if wf.ndim != 2 or wf.shape[1] != D_WORLD_IN:
+            raise ValueError(f"Expected world_feat [L, {D_WORLD_IN}], got {tuple(wf.shape)}")
+        Li = int(wf.shape[0])
+
+        wm_raw = _get_rec_field(r, "world_mask")
+        wm = torch.ones(Li, dtype=torch.bool) if wm_raw is None else torch.as_tensor(wm_raw, dtype=torch.bool).reshape(Li)
+
+        wt_raw = _get_rec_field(r, "world_type")
+        if wt_raw is None:
+            wt = default_legacy_world_type(Li)
+        else:
+            wt = torch.as_tensor(wt_raw, dtype=torch.long).reshape(Li)
+
+        qr_raw = _get_rec_field(r, "world_hex_qr", "world_qr")
+        if qr_raw is None:
+            qr = torch.full((Li, 2), -1, dtype=torch.long)
+        else:
+            qr = torch.as_tensor(qr_raw, dtype=torch.long).reshape(Li, 2)
+
+        nz = torch.nonzero(wm, as_tuple=False)
+        need = int(nz[-1].item()) + 1 if nz.numel() > 0 else min(Li, 3)
+
+        cptr_raw = _get_rec_field(r, "cand_ptr")
+        if cptr_raw is not None:
+            cptr_t = torch.as_tensor(cptr_raw, dtype=torch.long)
+            if cptr_t.numel() > 0:
+                cm_raw = _get_rec_field(r, "cand_mask")
+                if cm_raw is not None:
+                    cm_t = torch.as_tensor(cm_raw, dtype=torch.bool).reshape_as(cptr_t)
+                    valid_ptrs = cptr_t[cm_t & (cptr_t >= 0)]
+                else:
+                    valid_ptrs = cptr_t[cptr_t >= 0]
+                if valid_ptrs.numel() > 0:
+                    need = max(need, int(valid_ptrs.max().item()) + 1)
+
+        req_lens.append(min(need, Li))
+        parsed_wf.append(wf)
+        parsed_wm.append(wm)
+        parsed_wt.append(wt)
+        parsed_qr.append(qr)
+
+    L_bucket = select_world_bucket(max(req_lens), sorted_buckets)
+    if max(req_lens) > max_bucket:
+        L_bucket = max_bucket
+
+    world_feat = torch.zeros((B, L_bucket, D_WORLD_IN), dtype=torch.float32)
+    world_mask = torch.zeros((B, L_bucket), dtype=torch.bool)
+    world_type = torch.zeros((B, L_bucket), dtype=torch.long)
+    world_hex_qr = torch.full((B, L_bucket, 2), -1, dtype=torch.long)
+    world_side = torch.full((B, L_bucket), 3, dtype=torch.long) if has_side else None
+    world_rel = torch.full((B, L_bucket, L_bucket), 3, dtype=torch.long) if has_rel else None
+    target_ent_aux = (
+        torch.full((B, L_bucket, N_ENTITY_AUX_TARGETS), -1, dtype=torch.long) if has_ent_aux else None
+    )
+
+    for i, r in enumerate(records):
+        copy_n = min(int(parsed_wf[i].shape[0]), L_bucket)
+        world_feat[i, :copy_n] = parsed_wf[i][:copy_n]
+        world_mask[i, :copy_n] = parsed_wm[i][:copy_n]
+        world_type[i, :copy_n] = parsed_wt[i][:copy_n]
+        world_hex_qr[i, :copy_n] = parsed_qr[i][:copy_n]
+        if world_side is not None:
+            ws = torch.as_tensor(_get_rec_field(r, "world_side"), dtype=torch.long).reshape(-1)
+            world_side[i, :copy_n] = ws[:copy_n]
+        if world_rel is not None:
+            wr = torch.as_tensor(_get_rec_field(r, "world_rel"), dtype=torch.long)
+            world_rel[i, :copy_n, :copy_n] = wr[:copy_n, :copy_n]
+        if target_ent_aux is not None:
+            ea = torch.as_tensor(_get_rec_field(r, "target_ent_aux"), dtype=torch.long)
+            target_ent_aux[i, :copy_n] = ea[:copy_n]
+
+    batch: Dict[str, Any] = {
+        "world_feat": world_feat,
+        "world_mask": world_mask,
+        "world_type": world_type,
+        "world_hex_qr": world_hex_qr,
+        "bucket_len": int(L_bucket),
+    }
+    if world_side is not None:
+        batch["world_side"] = world_side
+    if world_rel is not None:
+        batch["world_rel"] = world_rel
+    if target_ent_aux is not None:
+        batch["target_ent_aux"] = target_ent_aux
+
+    # Optional scalar / fixed-dim decision fields
+    if all(_get_rec_field(r, "mem_prev") is not None for r in records):
+        batch["mem_prev"] = torch.stack(
+            [torch.as_tensor(_get_rec_field(r, "mem_prev"), dtype=torch.float32) for r in records], dim=0
+        )
+    if all(_get_rec_field(r, "act_feat") is not None for r in records):
+        batch["act_feat"] = torch.stack(
+            [torch.as_tensor(_get_rec_field(r, "act_feat"), dtype=torch.float32) for r in records], dim=0
+        )
+    if all(_get_rec_field(r, "act_qr") is not None for r in records):
+        batch["act_qr"] = torch.stack(
+            [torch.as_tensor(_get_rec_field(r, "act_qr"), dtype=torch.long) for r in records], dim=0
+        )
+    if all(_get_rec_field(r, "sub_id") is not None for r in records):
+        batch["sub_id"] = torch.tensor([int(_get_rec_field(r, "sub_id")) for r in records], dtype=torch.long)
+    if all(_get_rec_field(r, "chosen_idx") is not None for r in records):
+        batch["chosen_idx"] = torch.tensor([int(_get_rec_field(r, "chosen_idx")) for r in records], dtype=torch.long)
+    if all(_get_rec_field(r, "map_w") is not None for r in records):
+        batch["map_w"] = torch.tensor([int(_get_rec_field(r, "map_w")) for r in records], dtype=torch.long)
+
+    # Optional variable-K candidate fields
+    if all(_get_rec_field(r, "cand_feat") is not None for r in records):
+        c_feats = [torch.as_tensor(_get_rec_field(r, "cand_feat"), dtype=torch.float32) for r in records]
+        K_max = max(int(cf.shape[0]) for cf in c_feats)
+        cand_feat = torch.zeros((B, K_max, D_CAND_IN), dtype=torch.float32)
+        cand_verb = torch.zeros((B, K_max), dtype=torch.long)
+        cand_ptr = torch.full((B, K_max), -1, dtype=torch.long)
+        cand_rel_qr = torch.full((B, K_max, 2), NON_SPATIAL_REL_SENTINEL, dtype=torch.long)
+        cand_mask = torch.zeros((B, K_max), dtype=torch.bool)
+        for i, r in enumerate(records):
+            Ki = int(c_feats[i].shape[0])
+            cand_feat[i, :Ki] = c_feats[i]
+            cv = _get_rec_field(r, "cand_verb")
+            if cv is not None:
+                cand_verb[i, :Ki] = torch.as_tensor(cv, dtype=torch.long).reshape(Ki)
+            cp = _get_rec_field(r, "cand_ptr")
+            if cp is not None:
+                cp_t = torch.as_tensor(cp, dtype=torch.long).reshape(Ki)
+                # Guard out-of-bucket pointers cleanly to -1
+                cand_ptr[i, :Ki] = torch.where((cp_t >= 0) & (cp_t < L_bucket), cp_t, torch.full_like(cp_t, -1))
+            cr = _get_rec_field(r, "cand_rel_qr")
+            if cr is not None:
+                cand_rel_qr[i, :Ki] = torch.as_tensor(cr, dtype=torch.long).reshape(Ki, 2)
+            cm = _get_rec_field(r, "cand_mask")
+            if cm is not None:
+                cand_mask[i, :Ki] = torch.as_tensor(cm, dtype=torch.bool).reshape(Ki)
+            else:
+                cand_mask[i, :Ki] = True
+        batch["cand_feat"] = cand_feat
+        batch["cand_verb"] = cand_verb
+        batch["cand_ptr"] = cand_ptr
+        batch["cand_rel_qr"] = cand_rel_qr
+        batch["cand_mask"] = cand_mask
+
+    return batch
 
 
 # ============================================================================
@@ -1147,7 +1403,7 @@ class _CivFormerBase(nn.Module):
     def _build_world_input_tokens(
         self,
         world_feat: torch.Tensor,
-        world_type: torch.Tensor,
+        world_type: Optional[torch.Tensor],
         world_mask: torch.Tensor,
         mem_prev: Optional[torch.Tensor],
         masked_token_bool: Optional[torch.Tensor] = None,
@@ -1157,6 +1413,7 @@ class _CivFormerBase(nn.Module):
         B, L, _ = world_feat.shape
         device = world_feat.device
         dtype = world_feat.dtype
+        resolved_type = _resolve_world_type(world_type, B, L, device)
 
         if mem_prev is None:
             mem = torch.zeros(B, self.d_mem, device=device, dtype=dtype)
@@ -1199,7 +1456,7 @@ class _CivFormerBase(nn.Module):
         elif L > WORLD_SLOT_MEM:
             tok = torch.cat([tok[:, :WORLD_SLOT_MEM, :], h_mem_tok.unsqueeze(1)], dim=1)
 
-        type_idx = world_type.to(dtype=torch.long).clamp(0, NUM_WORLD_TYPES - 1)
+        type_idx = resolved_type.clamp(0, NUM_WORLD_TYPES - 1)
         tok = self.world_in_norm(tok + self.world_type_emb(type_idx))
         tok = tok * world_mask.to(dtype=dtype).unsqueeze(-1)
         return tok, mem, plan_probs, plan_logits
@@ -1334,31 +1591,37 @@ class _CivFormerBase(nn.Module):
     def forward(
         self,
         world_feat: torch.Tensor,
-        world_type: torch.Tensor,
-        world_mask: torch.Tensor,
-        world_hex_qr: torch.Tensor,
-        world_rel: Optional[torch.Tensor],
-        mem_prev: Optional[torch.Tensor],
-        act_feat: torch.Tensor,
-        act_qr: torch.Tensor,
-        sub_id: torch.Tensor,
-        cand_feat: torch.Tensor,
-        cand_verb: torch.Tensor,
-        cand_ptr: torch.Tensor,
-        cand_rel_qr: torch.Tensor,
-        cand_mask: torch.Tensor,
+        world_type: Optional[torch.Tensor] = None,
+        world_mask: Optional[torch.Tensor] = None,
+        world_hex_qr: Optional[torch.Tensor] = None,
+        world_rel: Optional[torch.Tensor] = None,
+        mem_prev: Optional[torch.Tensor] = None,
+        act_feat: Optional[torch.Tensor] = None,
+        act_qr: Optional[torch.Tensor] = None,
+        sub_id: Optional[torch.Tensor] = None,
+        cand_feat: Optional[torch.Tensor] = None,
+        cand_verb: Optional[torch.Tensor] = None,
+        cand_ptr: Optional[torch.Tensor] = None,
+        cand_rel_qr: Optional[torch.Tensor] = None,
+        cand_mask: Optional[torch.Tensor] = None,
         map_w: int = 0,
         with_training_heads: bool = False,
         grad_scale_factor: float = 1.0,
         *,
         world_side: Optional[torch.Tensor] = None,
+        world_qr: Optional[torch.Tensor] = None,
         use_sdpa: Optional[bool] = None,
     ) -> Dict[str, torch.Tensor]:
+        if world_mask is None:
+            raise ValueError("forward requires world_mask")
+        eff_world_qr = world_hex_qr if world_hex_qr is not None else world_qr
+        if eff_world_qr is None:
+            raise ValueError("forward requires world_hex_qr (or alias world_qr)")
         H_world, mem_next, plan_probs = self.encode_world(
             world_feat,
             world_type,
             world_mask,
-            world_hex_qr,
+            eff_world_qr,
             world_rel,
             mem_prev,
             world_side=world_side,
@@ -1368,7 +1631,7 @@ class _CivFormerBase(nn.Module):
         logits = self.score_actions(
             H_world,
             world_mask,
-            world_hex_qr,
+            eff_world_qr,
             act_feat,
             act_qr,
             sub_id,
@@ -1478,27 +1741,34 @@ class PureCivFormer(_CivFormerBase):
     def encode_world(
         self,
         world_feat: torch.Tensor,
-        world_type: torch.Tensor,
-        world_mask: torch.Tensor,
-        world_hex_qr: torch.Tensor,
+        world_type: Optional[torch.Tensor] = None,
+        world_mask: Optional[torch.Tensor] = None,
+        world_hex_qr: Optional[torch.Tensor] = None,
         world_rel: Optional[torch.Tensor] = None,
         mem_prev: Optional[torch.Tensor] = None,
         *,
         world_side: Optional[torch.Tensor] = None,
+        world_qr: Optional[torch.Tensor] = None,
         map_w: int = 0,
         masked_token_bool: Optional[torch.Tensor] = None,
         plan_probs_override: Optional[torch.Tensor] = None,
         capture_attn: bool = False,
         use_sdpa: Optional[bool] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run World Self-Attention Encoder once per dirty epoch.
+        """Run World Self-Attention Encoder once per dirty epoch for ANY bucket `L in {64, 96, 128, 192}`.
 
-        Accepts either full `world_rel [B, 64, 64]` OR compact `world_side [B, 64] int8`
-        (expanding via exact 4x4 LUT with bit-exact parity and saving 32 KB/env).
+        Accepts either full `world_rel [B, L, L]` OR compact `world_side [B, L] int8`
+        (expanding via exact 4x4 LUT with bit-exact parity). When `world_type` is `None`
+        and `L == 64`, automatically infers legacy 64-slot token types from `WORLD_TYPE_RANGES`.
 
         Returns:
-            `(H_world [B, 64, D], mem_next [B, d_mem], plan_probs [B, 10])`
+            `(H_world [B, L, D], mem_next [B, d_mem], plan_probs [B, 10])`
         """
+        if world_mask is None:
+            raise ValueError("encode_world requires world_mask")
+        eff_world_qr = world_hex_qr if world_hex_qr is not None else world_qr
+        if eff_world_qr is None:
+            raise ValueError("encode_world requires world_hex_qr (or alias world_qr)")
         if world_rel is None:
             if world_side is None:
                 raise ValueError("encode_world requires either world_rel or world_side")
@@ -1517,7 +1787,7 @@ class PureCivFormer(_CivFormerBase):
         )
         self._last_plan_logits = plan_logits
 
-        b_dist, b_dir = compute_hex_bias_indices(world_hex_qr, world_hex_qr, map_w=map_w)
+        b_dist, b_dir = compute_hex_bias_indices(eff_world_qr, eff_world_qr, map_w=map_w)
         attns: List[torch.Tensor] = []
         for blk in self.world_blocks:
             x, attn = blk(
@@ -1548,13 +1818,14 @@ class PureCivFormer(_CivFormerBase):
     def encode_world_cached(
         self,
         world_feat: torch.Tensor,
-        world_type: torch.Tensor,
-        world_mask: torch.Tensor,
-        world_hex_qr: torch.Tensor,
+        world_type: Optional[torch.Tensor] = None,
+        world_mask: Optional[torch.Tensor] = None,
+        world_hex_qr: Optional[torch.Tensor] = None,
         world_rel: Optional[torch.Tensor] = None,
         mem_prev: Optional[torch.Tensor] = None,
         *,
         world_side: Optional[torch.Tensor] = None,
+        world_qr: Optional[torch.Tensor] = None,
         prev_H_world: Optional[torch.Tensor] = None,
         prev_mem_next: Optional[torch.Tensor] = None,
         prev_plan_probs: Optional[torch.Tensor] = None,
@@ -1564,22 +1835,18 @@ class PureCivFormer(_CivFormerBase):
         zero_sync: bool = False,
         in_place: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Incremental world-embedding reuse across rollout steps.
-
-        - If `prev_H_world is None` or `dirty_mask is None`: runs full `encode_world`.
-        - If `zero_sync=True`: runs full `encode_world` and merges cleanly on-device via
-          `torch.where` with ZERO CPU-GPU synchronization (CUDA-Graph safe).
-        - If `zero_sync=False` (default): skips clean envs completely — returns cached
-          `prev_H_world` directly when 0 envs are dirty, or runs `encode_world` ONLY on
-          the dirty slice and scatters back into `H_world` (in-place when `in_place=True`
-          and autograd is disabled, otherwise autograd-safe out-of-place `index_copy`).
-        """
-        if prev_H_world is None or dirty_mask is None:
+        """Incremental world-embedding reuse across rollout steps (supports variable-length buckets)."""
+        if world_mask is None:
+            raise ValueError("encode_world_cached requires world_mask")
+        eff_world_qr = world_hex_qr if world_hex_qr is not None else world_qr
+        if eff_world_qr is None:
+            raise ValueError("encode_world_cached requires world_hex_qr (or alias world_qr)")
+        if prev_H_world is None or dirty_mask is None or prev_H_world.shape[1] != world_feat.shape[1]:
             return self.encode_world(
                 world_feat,
                 world_type,
                 world_mask,
-                world_hex_qr,
+                eff_world_qr,
                 world_rel,
                 mem_prev,
                 world_side=world_side,
@@ -1606,7 +1873,7 @@ class PureCivFormer(_CivFormerBase):
                 world_feat,
                 world_type,
                 world_mask,
-                world_hex_qr,
+                eff_world_qr,
                 world_rel,
                 mem_prev,
                 world_side=world_side,
@@ -1643,7 +1910,7 @@ class PureCivFormer(_CivFormerBase):
                 world_feat,
                 world_type,
                 world_mask,
-                world_hex_qr,
+                eff_world_qr,
                 world_rel,
                 mem_prev,
                 world_side=world_side,
@@ -1663,9 +1930,9 @@ class PureCivFormer(_CivFormerBase):
 
         H_d, mem_d, plan_d = self.encode_world(
             world_feat.index_select(0, dirty_idx),
-            world_type.index_select(0, dirty_idx),
+            world_type.index_select(0, dirty_idx) if world_type is not None else None,
             world_mask.index_select(0, dirty_idx),
-            world_hex_qr.index_select(0, dirty_idx),
+            eff_world_qr.index_select(0, dirty_idx),
             world_rel.index_select(0, dirty_idx) if world_rel is not None else None,
             mem_prev.index_select(0, dirty_idx) if mem_prev is not None else None,
             world_side=world_side.index_select(0, dirty_idx) if world_side is not None else None,
@@ -1695,26 +1962,30 @@ class PureCivFormer(_CivFormerBase):
         self,
         H_world: torch.Tensor,
         world_mask: torch.Tensor,
-        world_hex_qr: torch.Tensor,
-        act_feat: torch.Tensor,
-        act_qr: torch.Tensor,
-        sub_id: torch.Tensor,
-        cand_feat: torch.Tensor,
-        cand_verb: torch.Tensor,
-        cand_ptr: torch.Tensor,
-        cand_rel_qr: torch.Tensor,
-        cand_mask: torch.Tensor,
+        world_hex_qr: Optional[torch.Tensor] = None,
+        act_feat: Optional[torch.Tensor] = None,
+        act_qr: Optional[torch.Tensor] = None,
+        sub_id: Optional[torch.Tensor] = None,
+        cand_feat: Optional[torch.Tensor] = None,
+        cand_verb: Optional[torch.Tensor] = None,
+        cand_ptr: Optional[torch.Tensor] = None,
+        cand_rel_qr: Optional[torch.Tensor] = None,
+        cand_mask: Optional[torch.Tensor] = None,
         *,
+        world_qr: Optional[torch.Tensor] = None,
         map_w: int = 0,
         cand_feat_dropout: float = 0.0,
         capture_attn: bool = False,
         use_sdpa: Optional[bool] = None,
     ) -> torch.Tensor:
-        """Score variable `K` legal candidates using cached `H_world` + live `[ACT]`.
+        """Score variable `K` legal candidates using cached `H_world [B, L, D]` + live `[ACT]`.
 
         Returns:
             `logits [B, K]` (illegal positions masked to `-1e9` in fp32 / `-1e4` in fp16/bf16).
         """
+        eff_world_qr = world_hex_qr if world_hex_qr is not None else world_qr
+        if eff_world_qr is None:
+            raise ValueError("score_actions requires world_hex_qr (or alias world_qr)")
         eff_sdpa = self.use_sdpa if use_sdpa is None else use_sdpa
         B = H_world.shape[0]
         h_act, c = self._encode_act_and_candidates(
@@ -1730,11 +2001,11 @@ class PureCivFormer(_CivFormerBase):
             cand_feat_dropout=cand_feat_dropout,
         )
 
-        # Append always-live [ACT] as token 64 (L_kv = L + 1 = 65)
+        # Append always-live [ACT] as token L (L_kv = L + 1)
         kv_tokens = torch.cat([H_world, h_act.unsqueeze(1)], dim=1)
         ones_act = torch.ones(B, 1, device=world_mask.device, dtype=torch.bool)
         kv_mask = torch.cat([world_mask.to(dtype=torch.bool), ones_act], dim=1)
-        kv_qr = torch.cat([world_hex_qr.to(dtype=torch.long), act_qr.to(dtype=torch.long).unsqueeze(1)], dim=1)
+        kv_qr = torch.cat([eff_world_qr.to(dtype=torch.long), act_qr.to(dtype=torch.long).unsqueeze(1)], dim=1)
 
         # Derive candidate target hex from live act_qr + cand_rel_qr (non-spatial if either is non-spatial)
         act_valid = (act_qr[:, 1] >= 0).unsqueeze(1)  # [B, 1]
@@ -2032,29 +2303,35 @@ class DeepSetsPoolNet(_CivFormerBase):
     def encode_world(
         self,
         world_feat: torch.Tensor,
-        world_type: torch.Tensor,
-        world_mask: torch.Tensor,
-        world_hex_qr: torch.Tensor,
+        world_type: Optional[torch.Tensor] = None,
+        world_mask: Optional[torch.Tensor] = None,
+        world_hex_qr: Optional[torch.Tensor] = None,
         world_rel: Optional[torch.Tensor] = None,
         mem_prev: Optional[torch.Tensor] = None,
         *,
         world_side: Optional[torch.Tensor] = None,
+        world_qr: Optional[torch.Tensor] = None,
         map_w: int = 0,
         masked_token_bool: Optional[torch.Tensor] = None,
         capture_attn: bool = False,
         use_sdpa: Optional[bool] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         del world_rel, world_side, capture_attn, use_sdpa  # Pooled MLP baseline does not use pairwise attention
+        if world_mask is None:
+            raise ValueError("encode_world requires world_mask")
+        eff_world_qr = world_hex_qr if world_hex_qr is not None else world_qr
+        if eff_world_qr is None:
+            raise ValueError("encode_world requires world_hex_qr (or alias world_qr)")
         x, mem, plan_probs, plan_logits = self._build_world_input_tokens(
             world_feat, world_type, world_mask, mem_prev, masked_token_bool=masked_token_bool
         )
         self._last_plan_logits = plan_logits
 
         # Add relative hex embedding to capital slot (slot 3 if present, else slot 0)
-        L = world_hex_qr.shape[1]
+        L = eff_world_qr.shape[1]
         cap_idx = 3 if L > 3 else 0
-        cap_qr = world_hex_qr[:, cap_idx : cap_idx + 1, :]  # [B, 1, 2]
-        b_dist, b_dir = compute_hex_bias_indices(cap_qr, world_hex_qr, map_w=map_w)  # [B, 1, L]
+        cap_qr = eff_world_qr[:, cap_idx : cap_idx + 1, :]  # [B, 1, 2]
+        b_dist, b_dir = compute_hex_bias_indices(cap_qr, eff_world_qr, map_w=map_w)  # [B, 1, L]
         cap_rel_idx = (b_dist.squeeze(1) * N_DIR_BUCKETS + b_dir.squeeze(1)).clamp(
             0, N_DIST_BUCKETS * N_DIR_BUCKETS - 1
         )
@@ -2073,22 +2350,23 @@ class DeepSetsPoolNet(_CivFormerBase):
         self,
         H_world: torch.Tensor,
         world_mask: torch.Tensor,
-        world_hex_qr: torch.Tensor,
-        act_feat: torch.Tensor,
-        act_qr: torch.Tensor,
-        sub_id: torch.Tensor,
-        cand_feat: torch.Tensor,
-        cand_verb: torch.Tensor,
-        cand_ptr: torch.Tensor,
-        cand_rel_qr: torch.Tensor,
-        cand_mask: torch.Tensor,
+        world_hex_qr: Optional[torch.Tensor] = None,
+        act_feat: Optional[torch.Tensor] = None,
+        act_qr: Optional[torch.Tensor] = None,
+        sub_id: Optional[torch.Tensor] = None,
+        cand_feat: Optional[torch.Tensor] = None,
+        cand_verb: Optional[torch.Tensor] = None,
+        cand_ptr: Optional[torch.Tensor] = None,
+        cand_rel_qr: Optional[torch.Tensor] = None,
+        cand_mask: Optional[torch.Tensor] = None,
         *,
+        world_qr: Optional[torch.Tensor] = None,
         map_w: int = 0,
         cand_feat_dropout: float = 0.0,
         capture_attn: bool = False,
         use_sdpa: Optional[bool] = None,
     ) -> torch.Tensor:
-        del world_hex_qr, act_qr, map_w, capture_attn, use_sdpa  # Pooled MLP reads relative hex via cand_rel_qr
+        del world_hex_qr, world_qr, act_qr, map_w, capture_attn, use_sdpa  # Pooled MLP reads relative hex via cand_rel_qr
         h_act, c = self._encode_act_and_candidates(
             H_world=H_world,
             world_mask=world_mask,
