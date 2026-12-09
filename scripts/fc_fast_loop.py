@@ -43,6 +43,8 @@ BINARY_V25 = "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v25-avx2"
 LOCAL_BINARY_V25 = REPO_ROOT / "runs/bin/civ5-headless-fc-pure-v25-avx2"
 BINARY_V25_2 = "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v25_2-avx2"
 LOCAL_BINARY_V25_2 = REPO_ROOT / "runs/bin/civ5-headless-fc-pure-v25_2-avx2"
+BINARY_V25_3 = "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v25_3-avx2"
+LOCAL_BINARY_V25_3 = REPO_ROOT / "runs/bin/civ5-headless-fc-pure-v25_3-avx2"
 EXPECTED_V25_SHA256 = "5437b5b5c281b5709c7dd69618c3e14a6b3442316e1883f29e10c7ddb20b530f"
 ARM_D = REPO_ROOT / "runs/cf_discovery_prep/cf_trade_plus_sci_safe_c6.cvfc"
 CACHED_ARMD_JSONL = REPO_ROOT / "runs/fast_screens/v23_armD_exact_cache_899401_899418.jsonl"
@@ -205,6 +207,7 @@ def _ensure_vm_ready(
     use_v24: bool = False,
     use_v25: bool = False,
     use_v25_2: bool = False,
+    use_v25_3: bool = False,
     binary_override: str = "",
 ) -> Dict[str, Any]:
     """Start VM if needed, ensure matching binary + scripts exist, return connection info."""
@@ -241,6 +244,21 @@ def _ensure_vm_ready(
         )
         if not remote_bin:
             raise RuntimeError(f"VM {name} failed to stage verified binary {local_custom.name}")
+        glibc_str = "universal"
+    elif use_v25_3:
+        if not LOCAL_BINARY_V25_3.is_file():
+            raise FileNotFoundError(f"Missing {LOCAL_BINARY_V25_3}")
+        v25_3_sha = hashlib.sha256(LOCAL_BINARY_V25_3.read_bytes()).hexdigest()
+        remote_bin = _ensure_remote_binary(
+            name,
+            ip,
+            BINARY_V25_3,
+            LOCAL_BINARY_V25_3,
+            v25_3_sha,
+            fallback_dirs=("/home/guido/civ5-work/bin", "$HOME/civ5_bin"),
+        )
+        if not remote_bin:
+            raise RuntimeError(f"VM {name} failed to stage verified v25_3 binary {LOCAL_BINARY_V25_3.name}")
         glibc_str = "universal"
     elif use_v25_2:
         if not LOCAL_BINARY_V25_2.is_file():
@@ -620,12 +638,13 @@ def _select_cached_armd_path(
     use_v24: bool = False,
     use_v25: bool = False,
     use_v25_2: bool = False,
+    use_v25_3: bool = False,
     balanced36: bool = False,
     cache_override: str = "",
 ) -> Path:
     if cache_override:
         return Path(cache_override).expanduser().resolve()
-    if balanced36 or use_v25_2:
+    if balanced36 or use_v25_2 or use_v25_3:
         return CACHED_ARMD_V25_BALANCED36_JSONL
     if use_v25:
         return CACHED_ARMD_V25_NAVAL_ECON_JSONL
@@ -644,6 +663,7 @@ def _load_cached_armd(
     use_v24: bool = False,
     use_v25: bool = False,
     use_v25_2: bool = False,
+    use_v25_3: bool = False,
     balanced36: bool = False,
     cache_override: str = "",
 ) -> Dict[Tuple[str, int], Dict[str, Any]]:
@@ -654,6 +674,7 @@ def _load_cached_armd(
         use_v24=use_v24,
         use_v25=use_v25,
         use_v25_2=use_v25_2,
+        use_v25_3=use_v25_3,
         balanced36=balanced36,
         cache_override=cache_override,
     )
@@ -712,10 +733,11 @@ def cmd_cached_screen(args: argparse.Namespace) -> int:
     cands = [Path(p).resolve() for p in args.candidates]
     diffs = [d.strip() for d in args.difficulties.split(",") if d.strip()]
     use_v25_2 = bool(getattr(args, "v25_2", False))
+    use_v25_3 = bool(getattr(args, "v25_3", False))
     balanced36 = bool(getattr(args, "balanced36", False))
     binary_override = str(getattr(args, "binary", "") or "").strip()
     cache_override = str(getattr(args, "cache", "") or "").strip()
-    v25_naval_econ = bool(getattr(args, "v25_naval_econ", False)) or use_v25_2
+    v25_naval_econ = bool(getattr(args, "v25_naval_econ", False)) or use_v25_2 or use_v25_3
     v24_ema = float(getattr(args, "v24_ema", 0.0) or 0.0)
     if v25_naval_econ and v24_ema <= 0.0:
         v24_ema = 0.15
@@ -723,7 +745,7 @@ def cmd_cached_screen(args: argparse.Namespace) -> int:
     use_v24 = (v24_ema > 0.0) or v24_rival_obs or v25_naval_econ
     eff_seed_start = int(args.seed_start)
     eff_n_seeds = int(args.n_seeds)
-    if (balanced36 or use_v25_2) and not cache_override and eff_seed_start == 899401 and eff_n_seeds == 18:
+    if (balanced36 or use_v25_2 or use_v25_3) and not cache_override and eff_seed_start == 899401 and eff_n_seeds == 18:
         eff_seed_start = 930101
         eff_n_seeds = 36
     cached = _load_cached_armd(
@@ -734,6 +756,7 @@ def cmd_cached_screen(args: argparse.Namespace) -> int:
         use_v24=use_v24,
         use_v25=v25_naval_econ,
         use_v25_2=use_v25_2,
+        use_v25_3=use_v25_3,
         balanced36=balanced36,
         cache_override=cache_override,
     )
@@ -743,6 +766,7 @@ def cmd_cached_screen(args: argparse.Namespace) -> int:
             use_v24=use_v24,
             use_v25=v25_naval_econ,
             use_v25_2=use_v25_2,
+            use_v25_3=use_v25_3,
             balanced36=balanced36,
             cache_override=cache_override,
         )
@@ -764,6 +788,7 @@ def cmd_cached_screen(args: argparse.Namespace) -> int:
                     use_v24=use_v24,
                     use_v25=v25_naval_econ,
                     use_v25_2=use_v25_2,
+                    use_v25_3=use_v25_3,
                     binary_override=binary_override,
                 )
             except Exception as exc:
@@ -825,6 +850,8 @@ def one(idx):
         env["CIV5_FC_V24_RIVAL_OBS"] = "1"
     if {v25_naval_econ!r}:
         env["CIV5_FC_V25_NAVAL_ECON"] = "1"
+    if {use_v25_2 or use_v25_3!r}:
+        env["CIV5_FC_V25_SAFE_EMERG_SS"] = "0"
     if j["handicap"] != "HANDICAP_PRINCE":
         env.update({{"CIV5_VARIANT_MASK":"1","CIV5_NN_OPPONENT_HANDICAP":j["handicap"],"CIV5_NN_OPPONENT_HANDICAP_PCT":"100"}})
     else:
@@ -905,7 +932,7 @@ print(json.dumps(rows))
     active_local_bin = (
         Path(binary_override).expanduser().resolve()
         if binary_override
-        else (LOCAL_BINARY_V25_2 if use_v25_2 else (LOCAL_BINARY_V25 if v25_naval_econ else (LOCAL_BINARY_V24 if use_v24 else LOCAL_BINARY)))
+        else (LOCAL_BINARY_V25_3 if use_v25_3 else (LOCAL_BINARY_V25_2 if use_v25_2 else (LOCAL_BINARY_V25 if v25_naval_econ else (LOCAL_BINARY_V24 if use_v24 else LOCAL_BINARY))))
     )
     bin_sha = hashlib.sha256(active_local_bin.read_bytes()).hexdigest() if active_local_bin.is_file() else "unknown"
     wall_s = round(time.monotonic() - t0, 1)
@@ -1024,6 +1051,7 @@ def main() -> int:
     cs.add_argument("--v24-rival-obs", action="store_true", help="Enable v24 binary + CIV5_FC_V24_RIVAL_OBS=1")
     cs.add_argument("--v25-naval-econ", action="store_true", help="Enable v25 binary + CIV5_FC_V25_NAVAL_ECON=1 (alongside V23_INTERFACE=1, V24_PLAN_PERSIST=1, V24_PLAN_EMA=0.15, V24_RIVAL_OBS=1) + v25 exact Arm D cache")
     cs.add_argument("--v25-2", dest="v25_2", action="store_true", help="Enable v25_2 binary + v25 env flags + default balanced36 cache (v25_armD_balanced36_cache.jsonl)")
+    cs.add_argument("--v25-3", dest="v25_3", action="store_true", help="Enable v25_3 X-Ray binary + v25_2 env flags (SAFE_EMERG_SS=0) + default balanced36 cache")
     cs.add_argument("--balanced36", action="store_true", help="Default to v25_armD_balanced36_cache.jsonl (seeds 930101..930136)")
     cs.add_argument("--binary", default="", help="Optional explicit local engine binary path to stage and verify via SHA256")
     cs.add_argument("--cache", default="", help="Optional explicit cached Arm D JSONL path")

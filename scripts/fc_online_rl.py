@@ -78,7 +78,7 @@ import fc_lab_coord  # noqa: E402
 # ============================================================================
 
 PERSISTENT_BIN_DIR = "/home/guido/civ5-work/bin"
-VALID_ENGINE_PROFILES: Tuple[str, ...] = ("v24", "v25", "v25_2")
+VALID_ENGINE_PROFILES: Tuple[str, ...] = ("v24", "v25", "v25_2", "v25_3")
 DEFAULT_ENGINE_PROFILE = "v25"
 MIMALLOC_SO_PATH = "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"
 DEFAULT_ONLINE_SEED_BASE = 1_600_001
@@ -111,6 +111,19 @@ ENGINE_PROFILES: Dict[str, Dict[str, Any]] = {
         "binary_name": "civ5-headless-fc-pure-v25_2-avx2",
         "remote_binary": f"{PERSISTENT_BIN_DIR}/civ5-headless-fc-pure-v25_2-avx2",
         "local_binary": str(REPO_ROOT / "runs" / "bin" / "civ5-headless-fc-pure-v25_2-avx2"),
+        "env": {
+            "CIV5_FC_V23_INTERFACE": "1",
+            "CIV5_FC_V24_PLAN_PERSIST": "1",
+            "CIV5_FC_V24_PLAN_EMA": "0.15",
+            "CIV5_FC_V24_RIVAL_OBS": "1",
+            "CIV5_FC_V25_NAVAL_ECON": "1",
+            "CIV5_FC_V25_SAFE_EMERG_SS": "0",
+        },
+    },
+    "v25_3": {
+        "binary_name": "civ5-headless-fc-pure-v25_3-avx2",
+        "remote_binary": f"{PERSISTENT_BIN_DIR}/civ5-headless-fc-pure-v25_3-avx2",
+        "local_binary": str(REPO_ROOT / "runs" / "bin" / "civ5-headless-fc-pure-v25_3-avx2"),
         "env": {
             "CIV5_FC_V23_INTERFACE": "1",
             "CIV5_FC_V24_PLAN_PERSIST": "1",
@@ -343,6 +356,8 @@ def resolve_engine_profile(engine_profile: Optional[str] = None, binary: str = "
             f"Invalid engine_profile {engine_profile!r}; expected one of {VALID_ENGINE_PROFILES}"
         )
     bname = Path(str(binary or "")).name.lower()
+    if "v25_3" in bname or "v25.3" in bname:
+        return "v25_3"
     if "v25_2" in bname or "v25.2" in bname:
         return "v25_2"
     if "v24" in bname:
@@ -368,6 +383,8 @@ def _detect_binary_profile_tag(binary: str) -> Optional[str]:
     bname = Path(str(binary or "")).name.lower()
     if not bname:
         return None
+    if "v25_3" in bname or "v25.3" in bname:
+        return "v25_3"
     if "v25_2" in bname or "v25.2" in bname:
         return "v25_2"
     if "v25" in bname:
@@ -5410,7 +5427,7 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         "--engine-profile",
         choices=VALID_ENGINE_PROFILES,
         default="",
-        help="Runtime C++ engine profile (v24, v25, or v25_2; default v25 or auto-detected from --binary)",
+        help="Runtime C++ engine profile (v24, v25, v25_2, or v25_3; default v25 or auto-detected from --binary)",
     )
     parser.add_argument("--binary", default=DEFAULT_BINARY)
     parser.add_argument("--init-cvfc", default="")

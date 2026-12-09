@@ -752,24 +752,203 @@ def parse_summary_csv(summary_csv: Path, seat: int = 0) -> Dict[str, Any]:
     return out
 
 
+XRAY_EVENT_TYPES = frozenset({
+    "dow",
+    "tech",
+    "building",
+    "project",
+    "ss_part_added",
+    "city_found",
+    "gp_born",
+    "unit_killed",
+})
+
+
+def parse_xray_events_csv(events_path: Union[Path, str], seat: int = 0) -> Dict[str, Any]:
+    """Parse authoritative sparse `v25_3` X-Ray telemetry from `events.csv`.
+
+    Extracts:
+      - True DoW initiator vs receiver (`seat_dows_initiated`, `seat_dows_received`), using
+        authoritative `dow` events whenever present and falling back cleanly to legacy `war`
+        rows ONLY on pre-`v25_3` logs.
+      - Exact milestone turns (`nc_turn`, `edu_turn`, `sci_theory_turn`, `plastics_turn`,
+        `rocketry_turn`, `apollo_done_turn`, `ss_parts_added_events`, `first_expand_turn`,
+        `gs_born_count`) — all `None` when not achieved (NEVER fabricated).
+      - Combat K/D (`units_killed_land`, `units_killed_naval`, `units_killed_embarked`,
+        `units_lost_land`, `units_lost_naval`, `units_lost_embarked`, `combat_kd_ratio`).
+    """
+    p = Path(events_path)
+    out: Dict[str, Any] = {
+        "xray_events_present": False,
+        "has_dow_events": False,
+        "seat_dows_source": "none",
+        "seat_dows_initiated": 0,
+        "seat_dows_received": None,
+        "nc_turn": None,
+        "edu_turn": None,
+        "sci_theory_turn": None,
+        "plastics_turn": None,
+        "rocketry_turn": None,
+        "apollo_done_turn": None,
+        "ss_parts_added_events": None,
+        "first_expand_turn": None,
+        "gs_born_count": None,
+        "units_killed_land": None,
+        "units_killed_naval": None,
+        "units_killed_embarked": None,
+        "units_lost_land": None,
+        "units_lost_naval": None,
+        "units_lost_embarked": None,
+        "combat_kd_ratio": None,
+    }
+    if not p.is_file():
+        return out
+
+    xray_present = False
+    has_dow = False
+    dow_init = 0
+    dow_recv = 0
+    legacy_war_init = 0
+    seat_cities_founded = 0
+    gs_born = 0
+    k_land = k_naval = k_emb = k_total = 0
+    l_land = l_naval = l_emb = l_total = 0
+
+    def _min_turn(key: str, t_val: int) -> None:
+        cur = out[key]
+        if cur is None or t_val < cur:
+            out[key] = t_val
+
+    with open(p, "r", encoding="utf-8", errors="replace") as fp:
+        for row in csv.DictReader(fp):
+            etype = str(row.get("type", "")).strip().lower()
+            det = str(row.get("detail", ""))
+            det_lo = det.lower()
+            a_id = int(_fv(row, "a", default=-1))
+            b_id = int(_fv(row, "b", default=-1))
+            t = int(_fv(row, "turn", default=0))
+
+            if etype in XRAY_EVENT_TYPES:
+                xray_present = True
+
+            if etype == "dow":
+                has_dow = True
+                if a_id == seat and 0 <= b_id < 22 and b_id != seat:
+                    dow_init += 1
+                elif b_id == seat and 0 <= a_id < 22 and a_id != seat:
+                    dow_recv += 1
+            elif etype == "war":
+                if a_id == seat and 0 <= b_id < 22 and b_id != seat and "declared" in det_lo:
+                    legacy_war_init += 1
+            elif etype == "unit_killed":
+                parts = [tok.strip().lower() for tok in det.split("|")]
+                dom = parts[0] if parts else ""
+                emb = any(tok in ("embarked=1", "embarked=true", "embarked", "1", "true") for tok in parts[2:])
+                if a_id == seat:
+                    k_total += 1
+                    if emb:
+                        k_emb += 1
+                    elif dom in ("naval", "sea"):
+                        k_naval += 1
+                    elif dom == "land":
+                        k_land += 1
+                if b_id == seat:
+                    l_total += 1
+                    if emb:
+                        l_emb += 1
+                    elif dom in ("naval", "sea"):
+                        l_naval += 1
+                    elif dom == "land":
+                        l_land += 1
+            elif a_id == seat:
+                if etype == "tech" or etype in ("rocketry", "tech_rocketry"):
+                    if "tech_education" in det_lo or det_lo == "education":
+                        _min_turn("edu_turn", t)
+                    if "tech_scientific_theory" in det_lo or det_lo == "scientific_theory":
+                        _min_turn("sci_theory_turn", t)
+                    if "tech_plastic" in det_lo or det_lo in ("plastic", "plastics"):
+                        _min_turn("plastics_turn", t)
+                    if etype in ("rocketry", "tech_rocketry") or "rocketry" in det_lo:
+                        _min_turn("rocketry_turn", t)
+                elif etype == "building":
+                    if "national_college" in det_lo:
+                        _min_turn("nc_turn", t)
+                elif etype in ("apollo", "apollo_done", "project_apollo") or (
+                    etype in ("project", "project_complete", "wonder") and "apollo" in det_lo
+                ):
+                    _min_turn("apollo_done_turn", t)
+                elif etype in ("ss_part", "ss_part_added", "spaceship_part", "spaceship_part_added"):
+                    m_parts = re.search(r"(?:ss_parts_added|ss_parts|parts|total)\s*=\s*(\d+)", det_lo)
+                    if m_parts:
+                        pv = min(6, int(m_parts.group(1)))
+                        cur_ss = out["ss_parts_added_events"]
+                        out["ss_parts_added_events"] = pv if cur_ss is None else max(cur_ss, pv)
+                    else:
+                        out["ss_parts_added_events"] = min(6, int(out["ss_parts_added_events"] or 0) + 1)
+                elif etype == "city_found":
+                    seat_cities_founded += 1
+                    is_cap = "capital=1" in det_lo
+                    m_nc = re.search(r"num_cities\s*=\s*(\d+)", det_lo)
+                    nc_val = int(m_nc.group(1)) if m_nc else seat_cities_founded
+                    if (not is_cap and "capital=0" in det_lo) or nc_val >= 2 or seat_cities_founded >= 2:
+                        _min_turn("first_expand_turn", t)
+                elif etype == "gp_born":
+                    if "scientist" in det_lo:
+                        gs_born += 1
+
+    out["xray_events_present"] = xray_present
+    out["has_dow_events"] = has_dow
+    if has_dow:
+        out["seat_dows_source"] = "dow"
+        out["seat_dows_initiated"] = dow_init
+        out["seat_dows_received"] = dow_recv
+    elif xray_present:
+        out["seat_dows_source"] = "dow"
+        out["seat_dows_initiated"] = 0
+        out["seat_dows_received"] = 0
+    else:
+        out["seat_dows_source"] = "legacy_war"
+        out["seat_dows_initiated"] = legacy_war_init
+        out["seat_dows_received"] = None
+
+    if xray_present:
+        out["gs_born_count"] = gs_born
+        out["units_killed_land"] = k_land
+        out["units_killed_naval"] = k_naval
+        out["units_killed_embarked"] = k_emb
+        out["units_lost_land"] = l_land
+        out["units_lost_naval"] = l_naval
+        out["units_lost_embarked"] = l_emb
+        if k_total > 0 or l_total > 0:
+            out["combat_kd_ratio"] = round(float(k_total) / float(l_total), 3) if l_total > 0 else round(float(k_total), 3)
+
+    return out
+
+
 def parse_events_csv(events_csv: Path, seat: int = 0) -> Dict[str, Any]:
-    """Parse `events.csv` for official victory, DoWs, captures, and capital loss."""
+    """Parse `events.csv` for official victory, DoWs, captures, capital loss, and `v25_3` X-Ray telemetry."""
+    xray = parse_xray_events_csv(events_csv, seat=seat)
     out: Dict[str, Any] = {
         "official_ended": False,
         "winner": -1,
         "victory_id": -1,
         "victory_type": "CUTOFF",
         "victory_turn": None,
-        "seat_dows": 0,
+        "seat_dows": int(xray["seat_dows_initiated"]),
         "cities_lost": 0,
         "cities_captured": 0,
         "cap_lost": False,
         "space": {
-            "rocketry_turn": None,
-            "apollo_done_turn": None,
-            "ss_parts_added": None,
-            "present": False,
+            "rocketry_turn": xray["rocketry_turn"],
+            "apollo_done_turn": xray["apollo_done_turn"],
+            "ss_parts_added": xray["ss_parts_added_events"],
+            "present": bool(
+                xray["rocketry_turn"] is not None
+                or xray["apollo_done_turn"] is not None
+                or xray["ss_parts_added_events"] is not None
+            ),
         },
+        "xray": xray,
     }
     if not events_csv.is_file():
         return out
@@ -791,9 +970,6 @@ def parse_events_csv(events_csv: Path, seat: int = 0) -> Dict[str, Any]:
                     out["victory_type"] = VICTORY_ID_TO_NAME.get(vid, f"VT_{vid}")
                 elif det.strip():
                     out["victory_type"] = det.strip().upper()
-            elif etype == "war":
-                if a_id == seat and 0 <= b_id < 22 and b_id != seat and "declared" in det.lower():
-                    out["seat_dows"] += 1
             elif etype in ("capture", "city_capture", "city_captured"):
                 if a_id == seat:
                     out["cities_captured"] += 1
@@ -801,27 +977,6 @@ def parse_events_csv(events_csv: Path, seat: int = 0) -> Dict[str, Any]:
                     out["cities_lost"] += 1
                     if "capital" in det.lower():
                         out["cap_lost"] = True
-            elif a_id == seat:
-                det_lo = det.lower()
-                sp = out["space"]
-                if etype in ("rocketry", "tech_rocketry") or (etype == "tech" and "rocketry" in det_lo):
-                    sp["present"] = True
-                    if sp["rocketry_turn"] is None or t < sp["rocketry_turn"]:
-                        sp["rocketry_turn"] = t
-                elif etype in ("apollo", "apollo_done", "project_apollo") or (
-                    etype in ("project", "project_complete", "wonder") and "apollo" in det_lo
-                ):
-                    sp["present"] = True
-                    if sp["apollo_done_turn"] is None or t < sp["apollo_done_turn"]:
-                        sp["apollo_done_turn"] = t
-                elif etype in ("ss_part", "ss_part_added", "spaceship_part", "spaceship_part_added"):
-                    sp["present"] = True
-                    m_parts = re.search(r"(?:ss_parts_added|ss_parts|parts|total)\s*=\s*(\d+)", det_lo)
-                    if m_parts:
-                        pv = min(6, int(m_parts.group(1)))
-                        sp["ss_parts_added"] = pv if sp["ss_parts_added"] is None else max(sp["ss_parts_added"], pv)
-                    else:
-                        sp["ss_parts_added"] = min(6, int(sp["ss_parts_added"] or 0) + 1)
     return out
 
 
@@ -2527,6 +2682,24 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "ss_parts_added": sp_info["ss_parts_added"],
             "ss_launched": ss_launched,
             "seat_dows": int(e_info["seat_dows"]),
+            "seat_dows_initiated": int(e_info["xray"]["seat_dows_initiated"]),
+            "seat_dows_received": e_info["xray"]["seat_dows_received"],
+            "seat_dows_source": str(e_info["xray"]["seat_dows_source"]),
+            "xray_events_present": bool(e_info["xray"]["xray_events_present"]),
+            "nc_turn": e_info["xray"]["nc_turn"],
+            "edu_turn": e_info["xray"]["edu_turn"],
+            "sci_theory_turn": e_info["xray"]["sci_theory_turn"],
+            "plastics_turn": e_info["xray"]["plastics_turn"],
+            "ss_parts_added_events": e_info["xray"]["ss_parts_added_events"],
+            "first_expand_turn": e_info["xray"]["first_expand_turn"],
+            "gs_born_count": e_info["xray"]["gs_born_count"],
+            "units_killed_land": e_info["xray"]["units_killed_land"],
+            "units_killed_naval": e_info["xray"]["units_killed_naval"],
+            "units_killed_embarked": e_info["xray"]["units_killed_embarked"],
+            "units_lost_land": e_info["xray"]["units_lost_land"],
+            "units_lost_naval": e_info["xray"]["units_lost_naval"],
+            "units_lost_embarked": e_info["xray"]["units_lost_embarked"],
+            "combat_kd_ratio": e_info["xray"]["combat_kd_ratio"],
             "cities_lost": int(e_info["cities_lost"]),
             "cities_captured": int(e_info["cities_captured"]),
             "cap_lost": bool(e_info["cap_lost"] or (bool(s_info["summary_valid"]) and not snaps["terminal"]["alive"])),

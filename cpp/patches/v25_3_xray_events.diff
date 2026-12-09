@@ -1,0 +1,372 @@
+--- a/cpd/CvGameCoreDLL_Expansion2/CivXrayHooks.h
++++ b/cpd/CvGameCoreDLL_Expansion2/CivXrayHooks.h
+@@ -0,0 +1,12 @@
++#pragma once
++// Purely read-only sparse X-Ray telemetry hooks for civ5-headless events.csv.
++// Zero gameplay, RNG, AI, or state mutation.
++namespace CivXray {
++using DowFn = void (*)(int turn, int declarer, int target, const char* cause);
++using UnitKilledFn = void (*)(int turn, int killer, int victim, const char* domain, const char* unit_class, bool embarked);
++using GpBornFn = void (*)(int turn, int owner, const char* unit_class, const char* unit_type);
++
++extern DowFn g_on_dow;
++extern UnitKilledFn g_on_unit_killed;
++extern GpBornFn g_on_gp_born;
++}  // namespace CivXray
+--- a/cpd/CvGameCoreDLL_Expansion2/CvTeam.cpp
++++ b/cpd/CvGameCoreDLL_Expansion2/CvTeam.cpp
+@@ -8,6 +8,11 @@
+ 
+ #include "CvGameCoreDLLPCH.h"
+ #include "CivFullControlTeacher.h"
++#include "CivXrayHooks.h"
++
++namespace CivXray {
++DowFn g_on_dow = nullptr;
++}
+ #include "CvPlayerAI.h"
+ #include "CvDefines.h"
+ #include "CvGameCoreUtils.h"
+@@ -1226,6 +1231,21 @@
+ 	if (isAtWar(eTeam) && GET_TEAM(eTeam).isAtWar(GetID()))
+ 		return;
+ 
++	if (CivXray::g_on_dow && !isBarbarian() && !GET_TEAM(eTeam).isBarbarian())
++	{
++		const int iDeclarer = (eOriginatingPlayer != NO_PLAYER && GET_PLAYER(eOriginatingPlayer).getTeam() == m_eID)
++			? static_cast<int>(eOriginatingPlayer)
++			: static_cast<int>(getLeaderID());
++		const int iTarget = static_cast<int>(GET_TEAM(eTeam).getLeaderID());
++		if (iDeclarer >= 0 && iTarget >= 0 && iDeclarer != iTarget &&
++			(iDeclarer < MAX_MAJOR_CIVS || iTarget < MAX_MAJOR_CIVS))
++		{
++			const char* szCause = bMinorAllyPact ? "minor_ally"
++				: (bDefensivePact ? "defensive_pact" : (bAggressor ? "declared" : "forced"));
++			CivXray::g_on_dow(GC.getGame().getElapsedGameTurns(), iDeclarer, iTarget, szCause);
++		}
++	}
++
+ 	SetWonLatestWar(eTeam, false);
+ 	GET_TEAM(eTeam).SetWonLatestWar(GetID(), false);
+ 
+--- a/cpd/CvGameCoreDLL_Expansion2/CvUnit.cpp
++++ b/cpd/CvGameCoreDLL_Expansion2/CvUnit.cpp
+@@ -9,6 +9,12 @@
+ #include "CvGameCoreDLLPCH.h"
+ #include "CivFullControlCore.h"
+ #include "CivFullControlTeacher.h"
++#include "CivXrayHooks.h"
++
++namespace CivXray {
++UnitKilledFn g_on_unit_killed = nullptr;
++GpBornFn g_on_gp_born = nullptr;
++}
+ #include "CvUnit.h"
+ 
+ #include "CvAStar.h"
+@@ -1127,6 +1133,14 @@
+ 		}
+ 		kPlayer.doInstantGWAM(eGreatPerson, getGreatName());
+ 	}
++	if (CivXray::g_on_gp_born && bHistoric && (eGreatPerson != NO_GREATPERSON || IsGreatPerson()) &&
++		eOwner >= 0 && eOwner < MAX_MAJOR_CIVS)
++	{
++		const CvUnitClassInfo* pkUClass = GC.getUnitClassInfo(getUnitClassType());
++		const char* szUClass = (pkUClass && pkUClass->GetType()) ? pkUClass->GetType() : "UNITCLASS_UNKNOWN";
++		const char* szUType = getUnitInfo().GetType() ? getUnitInfo().GetType() : "UNIT_UNKNOWN";
++		CivXray::g_on_gp_born(GC.getGame().getElapsedGameTurns(), static_cast<int>(eOwner), szUClass, szUType);
++	}
+ 	// Update UI
+ 	if(getOwner() == GC.getGame().getActivePlayer())
+ 	{
+@@ -2223,6 +2237,21 @@
+ 	// If a player killed this Unit...
+ 	if (ePlayer != NO_PLAYER)
+ 	{
++		if (CivXray::g_on_unit_killed && ePlayer != eUnitOwner && !isDelayedDeath())
++		{
++			const int iKiller = static_cast<int>(ePlayer);
++			const int iVictim = static_cast<int>(eUnitOwner);
++			if (iKiller >= 0 && iVictim >= 0 && (iKiller < MAX_MAJOR_CIVS || iVictim < MAX_MAJOR_CIVS))
++			{
++				const DomainTypes eDom = getDomainType();
++				const char* szDom = (eDom == DOMAIN_LAND) ? "land"
++					: ((eDom == DOMAIN_SEA) ? "naval"
++					: ((eDom == DOMAIN_AIR) ? "air" : "other"));
++				const CvUnitClassInfo* pkUClass = GC.getUnitClassInfo(getUnitClassType());
++				const char* szUClass = (pkUClass && pkUClass->GetType()) ? pkUClass->GetType() : "UNITCLASS_UNKNOWN";
++				CivXray::g_on_unit_killed(GC.getGame().getElapsedGameTurns(), iKiller, iVictim, szDom, szUClass, isEmbarked());
++			}
++		}
+ 		if (IsCombatUnit())
+ 		{
+ 			CvPlayer &kPlayer = GET_PLAYER(m_eOwner);
+--- a/sim/host/main.cpp
++++ b/sim/host/main.cpp
+@@ -5,6 +5,7 @@
+ #include "CvGameCoreDLLPCH.h"
+ #include "CivFullControlPlayer.h"
+ #include "CivFullControlForkReset.h"
++#include "CivXrayHooks.h"
+ #include "CvDllContext.h"
+ #include "CvPreGame.h"
+ #include "CvGame.h"
+@@ -308,6 +309,199 @@
+     }
+     return n;
+ }
++
++// ---------------------------------------------------------------- X-Ray sparse events (v25_3)
++FILE* g_xray_events_fp = nullptr;
++
++std::string sanitize_csv_token(const char* raw) {
++    if (!raw || !raw[0]) return "-";
++    std::string out(raw);
++    for (char& ch : out) {
++        if (ch == ',' || ch == '\r' || ch == '\n') ch = ' ';
++    }
++    return out;
++}
++
++const char* civ_name_safe(int p) {
++    if (p == BARBARIAN_PLAYER) return "Barbarian";
++    if (p < 0 || p >= MAX_PLAYERS) return "-";
++    const char* s = GET_PLAYER(static_cast<PlayerTypes>(p)).getCivilizationShortDescription();
++    return (s && s[0]) ? s : "-";
++}
++
++void xray_on_dow(int turn, int declarer, int target, const char* cause) {
++    if (!g_xray_events_fp) return;
++    const std::string dc = sanitize_csv_token(civ_name_safe(declarer));
++    const std::string tc = sanitize_csv_token(civ_name_safe(target));
++    const std::string cs = sanitize_csv_token(cause ? cause : "declared");
++    std::fprintf(g_xray_events_fp, "%d,dow,%d,%s,%d,%s,%s\n",
++                 turn, declarer, dc.c_str(), target, tc.c_str(), cs.c_str());
++}
++
++void xray_on_unit_killed(int turn, int killer, int victim, const char* domain, const char* unit_class, bool embarked) {
++    if (!g_xray_events_fp) return;
++    const std::string kc = sanitize_csv_token(civ_name_safe(killer));
++    const std::string vc = sanitize_csv_token(civ_name_safe(victim));
++    const std::string dm = sanitize_csv_token(domain ? domain : "other");
++    const std::string uc = sanitize_csv_token(unit_class ? unit_class : "UNITCLASS_UNKNOWN");
++    std::fprintf(g_xray_events_fp, "%d,unit_killed,%d,%s,%d,%s,%s|%s|embarked=%d\n",
++                 turn, killer, kc.c_str(), victim, vc.c_str(), dm.c_str(), uc.c_str(), embarked ? 1 : 0);
++}
++
++void xray_on_gp_born(int turn, int owner, const char* unit_class, const char* unit_type) {
++    if (!g_xray_events_fp) return;
++    const std::string oc = sanitize_csv_token(civ_name_safe(owner));
++    const std::string uc = sanitize_csv_token(unit_class ? unit_class : "UNITCLASS_UNKNOWN");
++    const std::string ut = sanitize_csv_token(unit_type ? unit_type : "UNIT_UNKNOWN");
++    std::fprintf(g_xray_events_fp, "%d,gp_born,%d,%s,-1,-,%s|%s\n",
++                 turn, owner, oc.c_str(), uc.c_str(), ut.c_str());
++}
++
++struct XrayTechSpec { TechTypes id; std::string tag; };
++struct XrayBldgClassSpec { BuildingClassTypes cls_id; BuildingTypes default_bldg; std::string canonical_tag; std::string cls_tag; };
++struct XrayProjSpec { ProjectTypes id; std::string tag; bool is_spaceship; };
++
++std::vector<XrayTechSpec> g_xray_techs;
++std::vector<XrayBldgClassSpec> g_xray_bldg_classes;
++std::vector<XrayProjSpec> g_xray_projects;
++std::vector<char> g_xray_has_tech;        // [p * n_tech + ti]
++std::vector<int> g_xray_bldg_count;       // [p * n_bcl + bi]
++std::vector<int> g_xray_proj_count;       // [p * n_proj + pi]
++
++void xray_init_milestones() {
++    g_xray_techs.clear();
++    static const char* kTechTypes[] = {
++        "TECH_WRITING", "TECH_PHILOSOPHY", "TECH_CONSTRUCTION", "TECH_CIVIL_SERVICE",
++        "TECH_EDUCATION", "TECH_CHIVALRY", "TECH_MACHINERY", "TECH_ASTRONOMY",
++        "TECH_INDUSTRIALIZATION", "TECH_SCIENTIFIC_THEORY", "TECH_DYNAMITE",
++        "TECH_ELECTRICITY", "TECH_RADIO", "TECH_PLASTIC", "TECH_ROCKETRY",
++        "TECH_SATELLITES", "TECH_PARTICLE_PHYSICS", "TECH_NANOTECHNOLOGY",
++        "TECH_ADVANCED_BALLISTICS", "TECH_NUCLEAR_FISSION", "TECH_FLIGHT",
++    };
++    for (const char* tname : kTechTypes) {
++        const int tid = GC.getInfoTypeForString(tname, true);
++        if (tid >= 0) g_xray_techs.push_back(XrayTechSpec{static_cast<TechTypes>(tid), tname});
++    }
++
++    g_xray_bldg_classes.clear();
++    struct BldgPair { const char* cls; const char* canonical; };
++    static const BldgPair kBldgClasses[] = {
++        {"BUILDINGCLASS_LIBRARY", "BUILDING_LIBRARY"},
++        {"BUILDINGCLASS_NATIONAL_COLLEGE", "BUILDING_NATIONAL_COLLEGE"},
++        {"BUILDINGCLASS_UNIVERSITY", "BUILDING_UNIVERSITY"},
++        {"BUILDINGCLASS_PUBLIC_SCHOOL", "BUILDING_PUBLIC_SCHOOL"},
++        {"BUILDINGCLASS_LABORATORY", "BUILDING_RESEARCH_LAB"},
++        {"BUILDINGCLASS_FACTORY", "BUILDING_FACTORY"},
++        {"BUILDINGCLASS_OBSERVATORY", "BUILDING_OBSERVATORY"},
++        {"BUILDINGCLASS_OXFORD_UNIVERSITY", "BUILDING_OXFORD_UNIVERSITY"},
++        {"BUILDINGCLASS_WORKSHOP", "BUILDING_WORKSHOP"},
++    };
++    for (const auto& bp : kBldgClasses) {
++        const int cid = GC.getInfoTypeForString(bp.cls, true);
++        if (cid >= 0) {
++            CvBuildingClassInfo* pkCls = GC.getBuildingClassInfo(static_cast<BuildingClassTypes>(cid));
++            const BuildingTypes def_b = pkCls ? static_cast<BuildingTypes>(pkCls->getDefaultBuildingIndex()) : NO_BUILDING;
++            g_xray_bldg_classes.push_back(XrayBldgClassSpec{
++                static_cast<BuildingClassTypes>(cid), def_b, bp.canonical, bp.cls
++            });
++        }
++    }
++
++    g_xray_projects.clear();
++    const int nProj = GC.getNumProjectInfos();
++    for (int i = 0; i < nProj; ++i) {
++        CvProjectEntry* pkProj = GC.getProjectInfo(static_cast<ProjectTypes>(i));
++        if (!pkProj || !pkProj->GetType()) continue;
++        g_xray_projects.push_back(XrayProjSpec{
++            static_cast<ProjectTypes>(i), pkProj->GetType(), pkProj->IsSpaceship()
++        });
++    }
++
++    g_xray_has_tech.assign(MAX_MAJOR_CIVS * g_xray_techs.size(), 0);
++    g_xray_bldg_count.assign(MAX_MAJOR_CIVS * g_xray_bldg_classes.size(), 0);
++    g_xray_proj_count.assign(MAX_MAJOR_CIVS * g_xray_projects.size(), 0);
++}
++
++void scan_milestones(FILE* ev, int turn, bool first) {
++    if (!ev) return;
++    if (first) xray_init_milestones();
++    const size_t nT = g_xray_techs.size();
++    const size_t nB = g_xray_bldg_classes.size();
++    const size_t nP = g_xray_projects.size();
++    for (int p = 0; p < MAX_MAJOR_CIVS; ++p) {
++        CvPlayer& player = GET_PLAYER(static_cast<PlayerTypes>(p));
++        if (!player.isAlive()) continue;
++        CvTeam& team = GET_TEAM(player.getTeam());
++        const std::string cname = sanitize_csv_token(civ_name_safe(p));
++
++        // 1. Key techs
++        for (size_t ti = 0; ti < nT; ++ti) {
++            const bool has = team.GetTeamTechs()->HasTech(g_xray_techs[ti].id);
++            char& prev = g_xray_has_tech[p * nT + ti];
++            if (!first && has && !prev) {
++                std::fprintf(ev, "%d,tech,%d,%s,-1,-,%s\n",
++                             turn, p, cname.c_str(), g_xray_techs[ti].tag.c_str());
++            }
++            prev = has ? 1 : 0;
++        }
++
++        // 2. Key buildings / national wonders (matched by BuildingClass so UBs count too)
++        for (size_t bi = 0; bi < nB; ++bi) {
++            const auto& spec = g_xray_bldg_classes[bi];
++            const BuildingTypes civ_b = static_cast<BuildingTypes>(player.getCivilizationInfo().getCivilizationBuildings(spec.cls_id));
++            int cnt = 0;
++            int cloop = 0;
++            for (CvCity* c = player.firstCity(&cloop); c; c = player.nextCity(&cloop)) {
++                CvCityBuildings* cb = c->GetCityBuildings();
++                if (!cb) continue;
++                bool has_b = false;
++                if (civ_b != NO_BUILDING && cb->GetNumBuilding(civ_b) > 0) has_b = true;
++                else if (spec.default_bldg != NO_BUILDING && spec.default_bldg != civ_b && cb->GetNumBuilding(spec.default_bldg) > 0) has_b = true;
++                if (has_b) ++cnt;
++            }
++            int& prev = g_xray_bldg_count[p * nB + bi];
++            if (!first && cnt > prev) {
++                std::fprintf(ev, "%d,building,%d,%s,-1,-,%s|%s|count=%d\n",
++                             turn, p, cname.c_str(), spec.canonical_tag.c_str(), spec.cls_tag.c_str(), cnt);
++            }
++            prev = cnt;
++        }
++
++        // 3. Projects (Apollo, Manhattan) & Spaceship parts added
++        int total_ss_now = 0;
++        for (size_t pi = 0; pi < nP; ++pi) {
++            if (g_xray_projects[pi].is_spaceship) {
++                total_ss_now += team.getProjectCount(g_xray_projects[pi].id);
++            }
++        }
++        int total_ss_prev = 0;
++        for (size_t pi = 0; pi < nP; ++pi) {
++            if (g_xray_projects[pi].is_spaceship) {
++                total_ss_prev += g_xray_proj_count[p * nP + pi];
++            }
++        }
++        int running_ss = total_ss_prev;
++        for (size_t pi = 0; pi < nP; ++pi) {
++            const int cnt = team.getProjectCount(g_xray_projects[pi].id);
++            int& prev = g_xray_proj_count[p * nP + pi];
++            if (!first && cnt > prev) {
++                if (g_xray_projects[pi].is_spaceship) {
++                    const int delta = cnt - prev;
++                    for (int k = 0; k < delta; ++k) {
++                        ++running_ss;
++                        std::fprintf(ev, "%d,ss_part_added,%d,%s,-1,-,%s|ss_parts_added=%d\n",
++                                     turn, p, cname.c_str(), g_xray_projects[pi].tag.c_str(), running_ss);
++                    }
++                } else {
++                    std::fprintf(ev, "%d,project,%d,%s,-1,-,%s|count=%d\n",
++                                 turn, p, cname.c_str(), g_xray_projects[pi].tag.c_str(), cnt);
++                }
++            }
++            prev = cnt;
++        }
++    }
++}
++
+ void scan_events(FILE* ev, FILE* wars, int turn, double turn_seconds) {
+     const int N = MAX_CIV_PLAYERS;
+     const bool first = g_at_war.empty();
+@@ -362,6 +556,17 @@
+         }
+     }
+     if (!first) {
++        for (const auto& it : now_marks) {
++            if (g_city_marks.find(it.first) == g_city_marks.end() && it.second.owner < MAX_MAJOR_CIVS) {
++                const int own = static_cast<int>(it.second.owner);
++                CvPlayer& own_p = GET_PLAYER(it.second.owner);
++                const std::string cname = sanitize_csv_token(civ_name_safe(own));
++                const std::string city_s = sanitize_csv_token(it.second.name.c_str());
++                std::fprintf(ev, "%d,city_found,%d,%s,-1,-,%s|capital=%d|num_cities=%d\n",
++                             turn, own, cname.c_str(), city_s.c_str(),
++                             it.second.is_orig_cap ? 1 : 0, own_p.getNumCities());
++            }
++        }
+         for (const auto& it : g_city_marks) {
+             auto found = now_marks.find(it.first);
+             const int old_owner = it.second.owner;
+@@ -390,6 +595,7 @@
+         if (!first && g_alive[p] && !alive) std::fprintf(ev, "%d,eliminated,-1,-,%d,%s,\n", turn, p, civ_name(p));
+         g_alive[p] = alive ? 1 : 0;
+     }
++    scan_milestones(ev, turn, first);
+     if (!first) std::fprintf(ev, "%d,turn_time,-1,-,-1,-,%.3f\n", turn, turn_seconds);
+     std::fflush(ev);
+     if (wars) std::fflush(wars);
+@@ -904,7 +1110,13 @@
+     FILE* wars = o.wars.empty() ? nullptr : std::fopen(o.wars.c_str(), "w");
+     if (events) std::fputs("turn,type,a,a_civ,b,b_civ,detail\n", events);
+     if (wars) std::fputs("turn,a,a_civ,b,b_civ,a_aggressor,b_aggressor,a_units_in_b,b_units_in_a,a_warvalue_lost,b_warvalue_lost,a_warscore,b_warscore,a_military,b_military\n", wars);
+-    if (events) scan_events(events, wars, first_turn, 0.0);
++    if (events) {
++        g_xray_events_fp = events;
++        CivXray::g_on_dow = &xray_on_dow;
++        CivXray::g_on_unit_killed = &xray_on_unit_killed;
++        CivXray::g_on_gp_born = &xray_on_gp_born;
++        scan_events(events, wars, first_turn, 0.0);
++    }
+     // Turn times are process CPU time: the watchdog may stop a run with SIGSTOP.
+     auto cpu_now = [] { timespec ts; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts); return ts.tv_sec + ts.tv_nsec * 1e-9; };
+     double t_turn = cpu_now();
+@@ -969,7 +1181,16 @@
+     }
+     const double t_end = FTimer::Read();
+     if (summary) std::fclose(summary);
+-    if (events) std::fclose(events);
++    if (events) {
++        if (game.getGameState() == GAMESTATE_OVER || game.getWinner() != NO_TEAM) {
++            scan_milestones(events, game.getElapsedGameTurns(), false);
++        }
++        CivXray::g_on_dow = nullptr;
++        CivXray::g_on_unit_killed = nullptr;
++        CivXray::g_on_gp_born = nullptr;
++        g_xray_events_fp = nullptr;
++        std::fclose(events);
++    }
+     if (wars) std::fclose(wars);
+     if (cities) std::fclose(cities);
+     if (plots) std::fclose(plots);

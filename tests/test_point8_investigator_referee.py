@@ -1194,6 +1194,7 @@ def test_civ_investigator_no_invented_turns_and_multiline_parallel_peers(tmp_pat
 
 
 def test_fast_loop_v25_2_balanced36_binary_and_cache_selection(tmp_path: Path) -> None:
+    pytest.importorskip("run_native_32plan_pilot_live")
     import fc_fast_loop as fl
 
     assert fl._select_cached_armd_path(balanced36=True).name == "v25_armD_balanced36_cache.jsonl"

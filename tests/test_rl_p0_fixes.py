@@ -312,7 +312,14 @@ def test_cleanup_remote_path_safety_and_execution() -> None:
     ) is False
 
 
-def test_online_rl_remote_cleanup_critic_sidecar_chaining_and_baseline_bankrupt_turns(tmp_path: Path) -> None:
+def test_online_rl_remote_cleanup_critic_sidecar_chaining_and_baseline_bankrupt_turns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_v25_bin = tmp_path / "civ5-headless-fc-pure-v25-avx2"
+    fake_v25_bin.write_bytes(b"FAKE_V25_ELF_BINARY")
+    monkeypatch.setitem(online_rl.ENGINE_PROFILES["v25"], "local_binary", str(fake_v25_bin))
+
     ledger = tmp_path / "ledger.jsonl"
     ledger.write_text("", encoding="utf-8")
     pi0 = tmp_path / "pi_0000.cvfc"

@@ -48,7 +48,7 @@ import fc_eval  # noqa: E402
 
 DEFAULT_GAMMA_TURN: float = 0.9985
 PERSISTENT_BIN_DIR: str = "/home/guido/civ5-work/bin"
-VALID_ENGINE_PROFILES: Tuple[str, ...] = ("v24", "v25", "v25_2")
+VALID_ENGINE_PROFILES: Tuple[str, ...] = ("v24", "v25", "v25_2", "v25_3")
 DEFAULT_ENGINE_PROFILE: str = "v25"
 ENGINE_PROFILES: Dict[str, Dict[str, Any]] = {
     "v24": {
@@ -78,6 +78,19 @@ ENGINE_PROFILES: Dict[str, Dict[str, Any]] = {
         "binary_name": "civ5-headless-fc-pure-v25_2-avx2",
         "remote_binary": f"{PERSISTENT_BIN_DIR}/civ5-headless-fc-pure-v25_2-avx2",
         "local_binary": str(_BASE_ROOT / "runs" / "bin" / "civ5-headless-fc-pure-v25_2-avx2"),
+        "env": {
+            "CIV5_FC_V23_INTERFACE": "1",
+            "CIV5_FC_V24_PLAN_PERSIST": "1",
+            "CIV5_FC_V24_PLAN_EMA": "0.15",
+            "CIV5_FC_V24_RIVAL_OBS": "1",
+            "CIV5_FC_V25_NAVAL_ECON": "1",
+            "CIV5_FC_V25_SAFE_EMERG_SS": "0",
+        },
+    },
+    "v25_3": {
+        "binary_name": "civ5-headless-fc-pure-v25_3-avx2",
+        "remote_binary": f"{PERSISTENT_BIN_DIR}/civ5-headless-fc-pure-v25_3-avx2",
+        "local_binary": str(_BASE_ROOT / "runs" / "bin" / "civ5-headless-fc-pure-v25_3-avx2"),
         "env": {
             "CIV5_FC_V23_INTERFACE": "1",
             "CIV5_FC_V24_PLAN_PERSIST": "1",
@@ -164,6 +177,8 @@ def resolve_engine_profile(profile: Optional[str], binary: str = "") -> str:
     if raw and raw != "auto":
         raise ValueError(f"Unsupported engine_profile {profile!r}; expected one of {VALID_ENGINE_PROFILES}")
     name = Path(str(binary or "")).name.lower()
+    if "v25_3" in name or "v25.3" in name:
+        return "v25_3"
     if "v25_2" in name or "v25.2" in name:
         return "v25_2"
     if "v24" in name:
@@ -757,9 +772,9 @@ def build_engine_env(
         "MKL_NUM_THREADS": "1",
     }
     env.update(ENGINE_PROFILES[prof]["env"])
-    if prof in ("v25", "v25_2"):
+    if prof in ("v25", "v25_2", "v25_3"):
         env["CIV5_FC_V25_NAVAL_ECON"] = "1"
-    if prof == "v25_2":
+    if prof in ("v25_2", "v25_3"):
         env["CIV5_FC_V25_SAFE_EMERG_SS"] = "0"
     if include_mimalloc and os.path.exists(MIMALLOC_SO_PATH):
         env["LD_PRELOAD"] = MIMALLOC_SO_PATH

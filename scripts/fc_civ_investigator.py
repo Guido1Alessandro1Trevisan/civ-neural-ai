@@ -108,6 +108,23 @@ HUMAN_DEITY_QUICK_BENCHMARKS: Dict[str, Dict[str, float]] = {
     "t200": {"cities": 4.0, "pop": 75.0, "sci": 500.0, "techs": 56.0},
 }
 
+HUMAN_DEITY_QUICK_MILESTONE_BENCHMARKS: Dict[str, Dict[str, Any]] = {
+    "first_expand_turn": {"target": 32.0, "direction": "le", "label": "1st Expand Turn"},
+    "nc_turn": {"target": 70.0, "direction": "le", "label": "National College Turn"},
+    "edu_turn": {"target": 85.0, "direction": "le", "label": "Education Turn"},
+    "sci_theory_turn": {"target": 135.0, "direction": "le", "label": "Scientific Theory Turn"},
+    "plastics_turn": {"target": 165.0, "direction": "le", "label": "Plastics Turn"},
+    "rocketry_turn": {"target": 185.0, "direction": "le", "label": "Rocketry Turn"},
+    "apollo_done_turn": {"target": 195.0, "direction": "le", "label": "Apollo Done Turn"},
+    "combat_kd_ratio": {"target": 1.5, "direction": "ge", "label": "Combat K/D Ratio"},
+}
+
+XRAY_BLIND_SPOT_RESOLUTIONS: Dict[str, str] = {
+    "tactical_combat_exchange_ratio": "RESOLVED by v25_3 X-Ray `unit_killed` telemetry (land/naval/embarked kills, losses, and K/D ratio).",
+    "dow_initiator_attribution": "RESOLVED by v25_3 X-Ray `dow` hook (true declarer vs target).",
+    "science_milestone_turns": "RESOLVED by v25_3 X-Ray `tech`/`building`/`project` telemetry (NC/Edu/SciTheory/Plastics/Rocketry/Apollo turns).",
+}
+
 DEFAULT_BLIND_SPOTS: Tuple[Dict[str, str], ...] = (
     {
         "lens_id": "turn_by_turn_city_queue",
@@ -392,6 +409,47 @@ def diagnose_earliest_mistake(row: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _row_has_xray(row: Mapping[str, Any]) -> bool:
+    if bool(row.get("xray_events_present", False)):
+        return True
+    for k in (
+        "nc_turn", "edu_turn", "sci_theory_turn", "plastics_turn",
+        "first_expand_turn", "gs_born_count", "seat_dows_received",
+        "units_killed_land", "units_killed_naval", "units_killed_embarked",
+        "units_lost_land", "units_lost_naval", "units_lost_embarked",
+        "combat_kd_ratio",
+    ):
+        if row.get(k) is not None:
+            return True
+    return False
+
+
+def resolve_xray_blind_spots(
+    blind_spots: Sequence[Mapping[str, str]],
+    loss_report: Mapping[str, Any],
+) -> List[Dict[str, str]]:
+    """Mark X-Ray-covered telemetry blind spots as RESOLVED when authoritative v25_3 X-Ray data is present."""
+    xs = loss_report.get("xray_summary") if isinstance(loss_report.get("xray_summary"), Mapping) else {}
+    xray_games = int(xs.get("xray_games", 0) or 0)
+    combat_n = int((xs.get("combat_kd") or {}).get("n_games", 0) or 0)
+    dow_n = int((xs.get("dow") or {}).get("n_games", 0) or 0)
+    out: List[Dict[str, str]] = []
+    for raw in blind_spots:
+        b = dict(raw)
+        lid = str(b.get("lens_id", "")).strip()
+        if xray_games > 0 and lid in XRAY_BLIND_SPOT_RESOLUTIONS:
+            if lid == "tactical_combat_exchange_ratio" and combat_n <= 0:
+                out.append(b)
+                continue
+            if lid == "dow_initiator_attribution" and dow_n <= 0:
+                out.append(b)
+                continue
+            b["status"] = "RESOLVED"
+            b["resolution"] = XRAY_BLIND_SPOT_RESOLUTIONS[lid]
+        out.append(b)
+    return out
+
+
 def reconstruct_recent_losses(
     repo_dir: Path,
     *,
@@ -454,6 +512,23 @@ def reconstruct_recent_losses(
                 "bankrupt_turns": r.get("bankrupt_turns", 0),
                 "apollo_done_turn": r.get("apollo_done_turn"),
                 "ss_parts_added": r.get("ss_parts_added", 0),
+                "xray_events_present": _row_has_xray(r),
+                "nc_turn": r.get("nc_turn"),
+                "edu_turn": r.get("edu_turn"),
+                "sci_theory_turn": r.get("sci_theory_turn"),
+                "plastics_turn": r.get("plastics_turn"),
+                "rocketry_turn": r.get("rocketry_turn"),
+                "first_expand_turn": r.get("first_expand_turn"),
+                "gs_born_count": r.get("gs_born_count"),
+                "seat_dows_initiated": r.get("seat_dows_initiated"),
+                "seat_dows_received": r.get("seat_dows_received"),
+                "units_killed_land": r.get("units_killed_land"),
+                "units_killed_naval": r.get("units_killed_naval"),
+                "units_killed_embarked": r.get("units_killed_embarked"),
+                "units_lost_land": r.get("units_lost_land"),
+                "units_lost_naval": r.get("units_lost_naval"),
+                "units_lost_embarked": r.get("units_lost_embarked"),
+                "combat_kd_ratio": r.get("combat_kd_ratio"),
                 "t50": snaps.get("t50", {}),
                 "t100": snaps.get("t100", {}),
                 "t150": snaps.get("t150", {}),
@@ -473,6 +548,59 @@ def reconstruct_recent_losses(
                 "gap": round(mean_v - target, 2) if mean_v is not None else None,
             }
 
+    # Authoritative v25_3 X-Ray telemetry summary (milestones, DoW attribution, combat K/D)
+    xray_rows = [r for r in all_rows if _row_has_xray(r)]
+    milestone_deltas: Dict[str, Dict[str, Any]] = {}
+    for mk, spec in HUMAN_DEITY_QUICK_MILESTONE_BENCHMARKS.items():
+        vals_m: List[float] = []
+        for r in xray_rows:
+            v = r.get(mk)
+            if v is not None:
+                try:
+                    vals_m.append(float(v))
+                except (TypeError, ValueError):
+                    pass
+        mean_m = round(statistics.mean(vals_m), 2) if vals_m else None
+        target_m = float(spec["target"])
+        milestone_deltas[mk] = {
+            "label": spec["label"],
+            "measured": mean_m,
+            "achieved_n": len(vals_m),
+            "total_xray_n": len(xray_rows),
+            "human_deity_quick": target_m,
+            "direction": spec["direction"],
+            "gap": round(mean_m - target_m, 2) if mean_m is not None else None,
+        }
+
+    dow_init_vals = [int(r["seat_dows_initiated"]) for r in xray_rows if r.get("seat_dows_initiated") is not None]
+    dow_recv_vals = [int(r["seat_dows_received"]) for r in xray_rows if r.get("seat_dows_received") is not None]
+    gs_vals = [int(r["gs_born_count"]) for r in xray_rows if r.get("gs_born_count") is not None]
+    kd_rows = [r for r in xray_rows if r.get("units_killed_land") is not None or r.get("combat_kd_ratio") is not None]
+    kd_ratios = [float(r["combat_kd_ratio"]) for r in kd_rows if r.get("combat_kd_ratio") is not None]
+
+    xray_summary: Dict[str, Any] = {
+        "xray_games": len(xray_rows),
+        "milestone_deltas": milestone_deltas,
+        "dow": {
+            "n_games": len(dow_recv_vals),
+            "total_initiated": sum(dow_init_vals),
+            "total_received": sum(dow_recv_vals),
+            "mean_initiated": round(statistics.mean(dow_init_vals), 2) if dow_init_vals else None,
+            "mean_received": round(statistics.mean(dow_recv_vals), 2) if dow_recv_vals else None,
+        },
+        "gs_born_mean": round(statistics.mean(gs_vals), 2) if gs_vals else None,
+        "combat_kd": {
+            "n_games": len(kd_rows),
+            "mean_kd_ratio": round(statistics.mean(kd_ratios), 3) if kd_ratios else None,
+            "units_killed_land": sum(int(r.get("units_killed_land") or 0) for r in kd_rows),
+            "units_killed_naval": sum(int(r.get("units_killed_naval") or 0) for r in kd_rows),
+            "units_killed_embarked": sum(int(r.get("units_killed_embarked") or 0) for r in kd_rows),
+            "units_lost_land": sum(int(r.get("units_lost_land") or 0) for r in kd_rows),
+            "units_lost_naval": sum(int(r.get("units_lost_naval") or 0) for r in kd_rows),
+            "units_lost_embarked": sum(int(r.get("units_lost_embarked") or 0) for r in kd_rows),
+        },
+    }
+
     return {
         "sources": used_sources,
         "total_games": len(all_rows),
@@ -480,6 +608,7 @@ def reconstruct_recent_losses(
         "loss_cause_counts": dict(cause_counts.most_common()),
         "earliest_mistake_counts": dict(mistake_counts.most_common()),
         "benchmark_deltas": benchmark_deltas,
+        "xray_summary": xray_summary,
         "sample_losses": reconstructed,
     }
 
@@ -512,6 +641,38 @@ def build_evidence_packet(
             gap_s = f"{gap:+.2f}" if gap is not None else "n/a"
             lines.append(f"| {tk.upper()} | `{mk}` | {meas_s} | {stats_d.get('human_deity_quick')} | {gap_s} |")
 
+    xray_summary = loss_report.get("xray_summary") if isinstance(loss_report.get("xray_summary"), Mapping) else {}
+    xray_games = int(xray_summary.get("xray_games", 0) or 0)
+    if xray_games > 0:
+        lines.extend([
+            "",
+            f"## Authoritative X-Ray Telemetry vs Strong Human Deity Quick Benchmarks ({xray_games} games)",
+            "| Milestone / Metric | Measured Mean | Achieved | Human Deity Quick | Gap |",
+            "|---|---:|---:|---:|---:|",
+        ])
+        for mk, md in (xray_summary.get("milestone_deltas") or {}).items():
+            meas = md.get("measured")
+            gap = md.get("gap")
+            meas_s = f"{meas:.2f}" if meas is not None else "n/a"
+            gap_s = f"{gap:+.2f}" if gap is not None else "n/a"
+            target_s = f"{'<=' if md.get('direction') == 'le' else '>='}{md.get('human_deity_quick')}"
+            lines.append(
+                f"| `{mk}` | {meas_s} | {md.get('achieved_n', 0)}/{md.get('total_xray_n', xray_games)} | {target_s} | {gap_s} |"
+            )
+        dow_d = xray_summary.get("dow") or {}
+        kd_d = xray_summary.get("combat_kd") or {}
+        lines.append(
+            f"- **True DoW Attribution (`dow`):** initiated={dow_d.get('total_initiated', 0)} "
+            f"(mean={dow_d.get('mean_initiated')}) | received={dow_d.get('total_received', 0)} "
+            f"(mean={dow_d.get('mean_received')}) | Great Scientists born mean={xray_summary.get('gs_born_mean')}"
+        )
+        lines.append(
+            f"- **Combat K/D (`unit_killed`):** mean_kd={kd_d.get('mean_kd_ratio')} | "
+            f"Land K/L={kd_d.get('units_killed_land', 0)}/{kd_d.get('units_lost_land', 0)} | "
+            f"Naval K/L={kd_d.get('units_killed_naval', 0)}/{kd_d.get('units_lost_naval', 0)} | "
+            f"Embarked K/L={kd_d.get('units_killed_embarked', 0)}/{kd_d.get('units_lost_embarked', 0)}"
+        )
+
     lines.extend(["", "## Reconstructed Recent Losses (Earliest Consequential Mistake)"])
     sample_losses = loss_report.get("sample_losses", [])
     if sample_losses:
@@ -522,24 +683,43 @@ def build_evidence_packet(
             t200 = sl.get("t200") or {}
             end_lbl = f"T{sl.get('end_turn')}" if sl.get("end_turn") is not None else "n/a"
             em_turn_lbl = f"T{em.get('turn')}" if em.get("turn") is not None else "n/a"
+            xray_seg = ""
+            if sl.get("xray_events_present"):
+                def _tl(v: Any) -> str:
+                    return f"T{v}" if v is not None else "n/a"
+                xray_seg = (
+                    f" | XRay(NC={_tl(sl.get('nc_turn'))},Edu={_tl(sl.get('edu_turn'))},"
+                    f"SciTh={_tl(sl.get('sci_theory_turn'))},Plast={_tl(sl.get('plastics_turn'))},"
+                    f"DoW={sl.get('seat_dows_initiated')}i/{sl.get('seat_dows_received')}r,"
+                    f"KD={sl.get('combat_kd_ratio')}"
+                    f"[L:{sl.get('units_killed_land')}/{sl.get('units_lost_land')},"
+                    f"N:{sl.get('units_killed_naval')}/{sl.get('units_lost_naval')},"
+                    f"E:{sl.get('units_killed_embarked')}/{sl.get('units_lost_embarked')}])"
+                )
             lines.append(
                 f"- `{sl.get('difficulty')}/{sl.get('map')}/s{sl.get('seed')}` ({sl.get('source')}): "
                 f"cause=`{sl.get('loss_cause')}` end={end_lbl} bkr={sl.get('bankrupt_turns')}T "
                 f"apollo={sl.get('apollo_done_turn')} ss={sl.get('ss_parts_added')} | "
                 f"T50(c={t50.get('cities')},hap={t50.get('happiness')},w={t50.get('workers')}) "
                 f"T100(c={t100.get('cities')},sci={t100.get('sci')},gpt={t100.get('gpt')}) "
-                f"T200(sci={t200.get('sci')}) | "
+                f"T200(sci={t200.get('sci')}){xray_seg} | "
                 f"**Earliest Mistake @ {em_turn_lbl}:** `{em.get('code')}` — {em.get('detail')}"
             )
     else:
         lines.append("- _(No loss rows found in recent eval_games.jsonl / fast_screens)_")
 
+    eff_blind_spots = resolve_xray_blind_spots(blind_spots, loss_report)
     lines.extend(["", "## Living Telemetry Blind-Spot Ledger (Open Gaps)"])
-    open_bs = [b for b in blind_spots if str(b.get("status", "OPEN")).upper() == "OPEN"]
+    open_bs = [b for b in eff_blind_spots if str(b.get("status", "OPEN")).upper() == "OPEN"]
+    resolved_bs = [b for b in eff_blind_spots if str(b.get("status", "OPEN")).upper() == "RESOLVED"]
     for b in open_bs[:8]:
         lines.append(f"- `{b.get('lens_id')}` [{b.get('domain')}]: {b.get('gap')}")
     if not open_bs:
         lines.append("- None")
+    if resolved_bs:
+        lines.extend(["", "### Resolved Telemetry Blind Spots (X-Ray Active)"])
+        for b in resolved_bs[:8]:
+            lines.append(f"- `{b.get('lens_id')}` [RESOLVED]: {b.get('resolution', b.get('gap'))}")
     return "\n".join(lines) + "\n"
 
 
@@ -678,6 +858,7 @@ def run_investigation(
     domain, domain_idx = select_domain(state, domain_override=domain_override)
 
     loss_report = reconstruct_recent_losses(repo_dir, source_files=source_files)
+    blind_spots = resolve_xray_blind_spots(blind_spots, loss_report)
     evidence_md = build_evidence_packet(domain, loss_report, blind_spots, ts_utc=ts_utc)
 
     council_prompt = (
