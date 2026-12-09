@@ -2683,6 +2683,8 @@ def parse_gpu_vm_spec(spec: str) -> Optional[VMNode]:
     s = str(spec or "").strip()
     if not s or s.lower() in ("none", "local"):
         return None
+    if s.lower() in ("burst_l4", "burst-l4", "l4_burst", "l4-burst"):
+        return VMNode(name="burst_l4", zone="auto", vcpus=12, threads_per_core=2, hourly_usd=0.38, kind="gpu", is_burst=True)
     if ":" in s:
         name, zone = s.split(":", 1)
         base = DEFAULT_GPU_VMS.get(name)
@@ -2794,6 +2796,33 @@ class SpotFleetManager:
         """Claim and boot the lineage's warm GPU learner VM."""
         if gpu_vm is None:
             return None
+        if gpu_vm.name in ("burst_l4", "burst-l4") and not self.dry_run and self.vm_start_fn is _default_vm_start:
+            short_tag = hashlib.sha256(f"{self.owner}:{self.pid}:{time.time_ns()}".encode("utf-8")).hexdigest()[:6]
+            burst_name = f"civ5-rl-l4-burst-{short_tag}"
+            print(f"[fc_online_rl] Provisioning dedicated Spot L4 burst VM {burst_name}...", flush=True)
+            b_ok, b_node, b_ip, b_err = _create_l4_burst_vm(burst_name)
+            if not b_ok or b_node is None:
+                raise RuntimeError(f"Failed to provision Spot L4 burst VM {burst_name}: {b_err}")
+            fc_lab_coord.claim_resource(
+                self.claims_dir,
+                b_node.name,
+                owner=self.owner,
+                ttl_sec=self.lease_ttl_sec,
+                pid=self.pid,
+                note=f"burst_l4:{note or self.owner}",
+            )
+            self.claimed_nodes[b_node.name] = b_node
+            self.burst_nodes[b_node.name] = b_node
+            self.started_nodes[b_node.name] = b_node
+            self.active_gpu_vm = {
+                "node": b_node,
+                "name": b_node.name,
+                "zone": b_node.zone,
+                "ip": b_ip,
+                "is_burst": True,
+                "started_ts": time.time(),
+            }
+            return self.active_gpu_vm
         ok_claim = fc_lab_coord.claim_resource(
             self.claims_dir,
             gpu_vm.name,
@@ -2831,6 +2860,9 @@ class SpotFleetManager:
                 )
                 b_ok, b_node, b_ip, b_err = _create_l4_burst_vm(burst_name)
                 if b_ok and b_node is not None:
+                    # Release unused primary GPU claim so sibling tracks are not blocked.
+                    fc_lab_coord.release_claim(self.claims_dir, gpu_vm.name, owner=self.owner)
+                    self.claimed_nodes.pop(gpu_vm.name, None)
                     fc_lab_coord.claim_resource(
                         self.claims_dir,
                         b_node.name,

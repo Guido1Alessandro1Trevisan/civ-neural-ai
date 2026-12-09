@@ -1407,6 +1407,8 @@ def run_factorial_2x2(
     confirm_live_spend: bool = False,
     expected_anchor_sha256: str = "",
     command_runner: Optional[Callable[[Sequence[str]], int]] = None,
+    parallel_arms: bool = False,
+    arm_gpu_overrides: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
     """Execute the full 2x2 architecture factorial (dry-run or explicitly authorized live run)."""
     out_p = Path(out_dir)
@@ -1513,42 +1515,92 @@ def run_factorial_2x2(
             dry_run=False,
         )
 
-        # 2. Train & evaluate each arm sequentially, resolving actual produced checkpoint from manifest
-        arm_outcomes = []
-        for arm in arms:
-            t_tr0 = time.monotonic()
-            rc_t = run_with_env(train_cmds[arm.arm_id], None)
-            train_wall_s = time.monotonic() - t_tr0
-            if rc_t != 0:
-                raise RuntimeError(f"Training failed for arm {arm.arm_id} ({arm.arm_name}) with rc={rc_t}")
-
+        # 2. Train & evaluate each arm (in parallel when parallel_arms=True, with automatic resume of completed arms)
+        def _run_single_arm(arm: FactorialArmSpec, arm_cpu_vms: str = "", arm_gpu_vm: str = "") -> FactorialArmOutcome:
             train_arm_dir = train_root / arm.arm_name
+            eval_arm_dir = eval_root / arm.arm_name
+            eval_done = (eval_arm_dir / "eval_summary.json").is_file() or (eval_arm_dir / "eval_games.jsonl").is_file()
+            manifest_p = train_arm_dir / "manifest.json"
+            train_done = False
+            if manifest_p.is_file():
+                try:
+                    m_obj = json.loads(manifest_p.read_text(encoding="utf-8"))
+                    train_done = str(m_obj.get("status", "")).lower() in ("completed", "done") and int(m_obj.get("iteration", 0)) >= int(arm.n_rl_iters)
+                except Exception:
+                    train_done = False
+
+            eff_arm = arm
+            if arm_cpu_vms or arm_gpu_vm:
+                eff_vms_str = arm_cpu_vms or arm.cpu_vms
+                eff_cnt = len([v for v in eff_vms_str.split(",") if v.strip()]) if eff_vms_str else arm.cpu_vm_count
+                eff_arm = dataclasses.replace(
+                    arm,
+                    cpu_vms=eff_vms_str,
+                    cpu_vm_count=max(1, eff_cnt),
+                    gpu_vm=arm_gpu_vm or arm.gpu_vm,
+                )
+
+            train_wall_s = 0.0
+            if not train_done:
+                arm_train_cmd = build_arm_train_command(eff_arm, run_dir=train_root)
+                t_tr0 = time.monotonic()
+                rc_t = run_with_env(arm_train_cmd, None)
+                train_wall_s = time.monotonic() - t_tr0
+                if rc_t != 0:
+                    raise RuntimeError(f"Training failed for arm {arm.arm_id} ({arm.arm_name}) with rc={rc_t}")
+
             final_ckpt = resolve_live_final_checkpoint(
                 train_arm_dir,
                 fallback_cvfc=str(train_arm_dir / "checkpoints" / f"pi_{arm.n_rl_iters:04d}.cvfc"),
             )
-            eval_cmd = build_arm_eval_command(
-                arm,
-                checkpoint_path=final_ckpt,
-                eval_out_dir=eval_root,
-            )
-            t_ev0 = time.monotonic()
-            rc_e = run_with_env(eval_cmd, build_arm_eval_env(arm))
-            eval_wall_s = time.monotonic() - t_ev0
-            if rc_e != 0:
-                raise RuntimeError(f"Evaluation failed for arm {arm.arm_id} ({arm.arm_name}) with rc={rc_e}")
-
-            arm_outcomes.append(
-                parse_live_arm_outcome(
-                    resolved_cfg,
-                    arm,
-                    train_arm_dir=train_arm_dir,
-                    eval_arm_dir=eval_root / arm.arm_name,
-                    final_checkpoint=final_ckpt,
-                    measured_train_wall_s=train_wall_s,
-                    measured_eval_wall_s=eval_wall_s,
+            eval_wall_s = 0.0
+            if not eval_done:
+                eval_cmd = build_arm_eval_command(
+                    eff_arm,
+                    checkpoint_path=final_ckpt,
+                    eval_out_dir=eval_root,
                 )
+                t_ev0 = time.monotonic()
+                rc_e = run_with_env(eval_cmd, build_arm_eval_env(eff_arm))
+                eval_wall_s = time.monotonic() - t_ev0
+                if rc_e != 0:
+                    raise RuntimeError(f"Evaluation failed for arm {arm.arm_id} ({arm.arm_name}) with rc={rc_e}")
+
+            return parse_live_arm_outcome(
+                resolved_cfg,
+                arm,
+                train_arm_dir=train_arm_dir,
+                eval_arm_dir=eval_arm_dir,
+                final_checkpoint=final_ckpt,
+                measured_train_wall_s=train_wall_s,
+                measured_eval_wall_s=eval_wall_s,
             )
+
+        arm_outcomes = []
+        if parallel_arms and len(arms) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            all_vms = [v.strip() for v in resolved_cfg.cpu_vms.split(",") if v.strip()]
+            n_arms = len(arms)
+            arm_vm_shards: Dict[str, str] = {}
+            if len(all_vms) >= n_arms:
+                for idx, a in enumerate(arms):
+                    shard = all_vms[idx::n_arms]
+                    arm_vm_shards[a.arm_id] = ",".join(shard)
+            gpu_map = dict(arm_gpu_overrides or {})
+            with ThreadPoolExecutor(max_workers=n_arms) as pool:
+                futs = [
+                    pool.submit(
+                        _run_single_arm,
+                        a,
+                        arm_vm_shards.get(a.arm_id, ""),
+                        gpu_map.get(a.arm_id, "burst_l4" if idx > 0 else resolved_cfg.gpu_vm),
+                    )
+                    for idx, a in enumerate(arms)
+                ]
+                arm_outcomes = [f.result() for f in futs]
+        else:
+            for arm in arms:
+                arm_outcomes.append(_run_single_arm(arm))
 
     report = compute_factorial_2x2_report(
         resolved_cfg,
@@ -1641,6 +1693,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     mode.add_argument("--dry-run", action="store_true", help="Run zero-VM deterministic validation (default)")
     mode.add_argument("--execute", action="store_true", help="Execute live Spot CPU+GPU 2x2 experiment")
     ap.add_argument(
+        "--parallel-arms",
+        action="store_true",
+        help="Run all 4 factorial arms concurrently across disjoint CPU VM shards and dedicated GPU lanes (A100 + Spot L4 bursts)",
+    )
+    ap.add_argument(
+        "--arm-gpus",
+        default="",
+        help="Optional per-arm GPU map when --parallel-arms is set, e.g. A=burst_l4,B=burst_l4,C=burst_l4,D=civ5-rl-learner",
+    )
+    ap.add_argument(
         "--confirm-live-spend",
         action="store_true",
         help="Required safety flag alongside --execute to authorize live cloud spend",
@@ -1673,12 +1735,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         gpu_spot_usd_per_hr=float(args.gpu_spot_usd_hr),
     )
 
+    arm_gpu_map: Dict[str, str] = {}
+    for entry in str(args.arm_gpus or "").split(","):
+        if "=" in entry:
+            k_arm, v_gpu = entry.split("=", 1)
+            if k_arm.strip() and v_gpu.strip():
+                arm_gpu_map[k_arm.strip().upper()] = v_gpu.strip()
+
     rep = run_factorial_2x2(
         cfg,
         out_dir=Path(args.out_dir),
         dry_run=is_dry,
         confirm_live_spend=bool(args.confirm_live_spend),
         expected_anchor_sha256=str(args.anchor_sha256),
+        parallel_arms=bool(args.parallel_arms),
+        arm_gpu_overrides=arm_gpu_map or None,
     )
     print(render_factorial_markdown(rep), flush=True)
     return 0
