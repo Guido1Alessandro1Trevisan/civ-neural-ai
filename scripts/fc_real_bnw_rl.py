@@ -836,6 +836,82 @@ def validate_behavior_old_logp(
     }
 
 
+FCT1_FLAG_VARLEN_WORLD: int = 1
+VALID_WORLD_BUCKETS: Tuple[int, ...] = (64, 96, 128, 192)
+
+
+def _snap_world_bucket(length: int, max_len: int) -> int:
+    """Snap a requested world length up to the smallest valid bucket `<= max_len`."""
+    req = max(1, int(length))
+    cap = max(bm.L_WORLD, int(max_len))
+    for b in VALID_WORLD_BUCKETS:
+        if b >= req:
+            return min(b, cap)
+    return min(req, cap)
+
+
+def _pad_rel_packed_2bit(rel_packed: np.ndarray, l_src: int, l_dst: int) -> np.ndarray:
+    """Repack a 2-bit `(l_src, l_src)` relation matrix into a padded `(l_dst, l_dst)` buffer (pad code=3)."""
+    p = np.asarray(rel_packed, dtype=np.uint8).reshape(-1)
+    if l_src == l_dst:
+        return p
+    n_src_flat = l_src * l_src
+    unpacked = np.empty(p.size * 4, dtype=np.uint8)
+    unpacked[0::4] = p & 0x03
+    unpacked[1::4] = (p >> 2) & 0x03
+    unpacked[2::4] = (p >> 4) & 0x03
+    unpacked[3::4] = (p >> 6) & 0x03
+    mat_src = unpacked[:n_src_flat].reshape(l_src, l_src)
+    mat_dst = np.full((l_dst, l_dst), 3, dtype=np.uint8)
+    mat_dst[:l_src, :l_src] = mat_src
+    flat_dst = mat_dst.reshape(-1)
+    n_dst_bytes = (flat_dst.size + 3) // 4
+    pad_rem = n_dst_bytes * 4 - flat_dst.size
+    if pad_rem > 0:
+        flat_dst = np.concatenate([flat_dst, np.full((pad_rem,), 3, dtype=np.uint8)])
+    flat_dst = flat_dst.reshape(n_dst_bytes, 4)
+    return (
+        (flat_dst[:, 0] & 0x03)
+        | ((flat_dst[:, 1] & 0x03) << 2)
+        | ((flat_dst[:, 2] & 0x03) << 4)
+        | ((flat_dst[:, 3] & 0x03) << 6)
+    ).astype(np.uint8)
+
+
+def _unpack_rel_2bit_varlen_gpu(
+    rel_packed: Any,
+    l_src: Optional[int] = None,
+    l_trim: Optional[int] = None,
+) -> Any:
+    """Unpack `[B, (L*L+3)//4]` uint8 2-bit relation codes -> `[B, L_out, L_out]` uint8 on device."""
+    import torch
+
+    B = int(rel_packed.shape[0])
+    n_bytes = int(rel_packed.shape[1])
+    if l_src is None:
+        l_src = int(round(math.sqrt(n_bytes * 4)))
+    p = rel_packed.to(dtype=torch.uint8)
+    b0 = p & 0x03
+    b1 = (p >> 2) & 0x03
+    b2 = (p >> 4) & 0x03
+    b3 = (p >> 6) & 0x03
+    flat = torch.stack((b0, b1, b2, b3), dim=-1).reshape(B, n_bytes * 4)
+    mat = flat[:, : (l_src * l_src)].reshape(B, l_src, l_src)
+    if l_trim is not None and l_trim < l_src:
+        return mat[:, :l_trim, :l_trim].contiguous()
+    return mat
+
+
+def _resolve_mb_world_len(world_len_t: Optional[Any], idx: Any, l_stored: int) -> int:
+    """Compute snapped minibatch world length `L_mb` in `{64, 96, 128, 192}` clamped to `l_stored`."""
+    if world_len_t is None or l_stored <= bm.L_WORLD:
+        return int(l_stored)
+    sub = world_len_t[idx]
+    if int(sub.numel()) == 0:
+        return min(bm.L_WORLD, int(l_stored))
+    return _snap_world_bucket(int(sub.max().item()), int(l_stored))
+
+
 def parse_fct1_with_returns(
     fct1_path: Path,
     G_by_turn: Dict[int, float],
@@ -847,7 +923,7 @@ def parse_fct1_with_returns(
     turn_rewards: Optional[Mapping[int, float]] = None,
     episode_id: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
-    """Parse Seat-0 decisions from `.fct1(.gz)` with exact `old_logp` and per-turn return `G_t`."""
+    """Parse Seat-0 decisions from legacy & varlen `.fct1(.gz)` with exact `old_logp` and per-turn return `G_t`."""
     if not G_by_turn:
         return []
     raw = gzip.open(fct1_path, "rb").read() if str(fct1_path).endswith(".gz") else fct1_path.read_bytes()
@@ -855,9 +931,11 @@ def parse_fct1_with_returns(
     n_bytes = len(mv)
     if n_bytes < bm._HDR.size:
         return []
-    magic, ver, dw, dc, fdtype, _ = bm._HDR.unpack_from(mv, 0)
+    magic, ver, dw, dc, fdtype, flags = bm._HDR.unpack_from(mv, 0)
     if magic != bm.FCT1_MAGIC or ver != bm.FCT1_VERSION or dw != bm.D_WORLD_IN or dc != bm.D_CAND_IN:
         return []
+    is_varlen = (int(flags) & FCT1_FLAG_VARLEN_WORLD) != 0
+    ptr_sz = 2 if is_varlen else 1
     is_fp16 = fdtype == bm.FCT1_DTYPE_FP16
     f_dt = np.dtype("<f2") if is_fp16 else np.dtype("<f4")
     f_sz = 2 if is_fp16 else 4
@@ -873,29 +951,35 @@ def parse_fct1_with_returns(
         (ftype,) = bm._FTYPE.unpack_from(mv, pos)
         pos += 4
         if ftype == bm.FCT1_FRAME_WORLD:
-            if pos + bm._WMETA.size + bm._WORLD_FIXED_TAIL > n_bytes:
+            if pos + bm._WMETA.size > n_bytes:
                 break
-            w_epoch, turn, seat, map_w, map_h, wrap_x, _na, has_mp, _ = bm._WMETA.unpack_from(mv, pos)
+            w_epoch, turn, seat, map_w, map_h, wrap_x, _na, has_mp, l_world_byte = bm._WMETA.unpack_from(mv, pos)
             pos += bm._WMETA.size
-            mask_u8 = np.frombuffer(mv, dtype=np.uint8, count=bm.L_WORLD, offset=pos + bm.L_WORLD)
+            l_w = int(l_world_byte) if (is_varlen and int(l_world_byte) in VALID_WORLD_BUCKETS) else bm.L_WORLD
+            hex_qr_bytes = l_w * 4
+            rel_packed_bytes = (l_w * l_w + 3) // 4
+            world_fixed_tail = l_w + l_w + hex_qr_bytes + rel_packed_bytes
+            if pos + world_fixed_tail > n_bytes:
+                break
+            mask_u8 = np.frombuffer(mv, dtype=np.uint8, count=l_w, offset=pos + l_w)
             n_active = int(np.count_nonzero(mask_u8))
             feat_bytes = n_active * bm.D_WORLD_IN * f_sz
             extra = mem_plan_bytes if has_mp != 0 else 0
-            if pos + bm._WORLD_FIXED_TAIL + feat_bytes + extra > n_bytes:
+            if pos + world_fixed_tail + feat_bytes + extra > n_bytes:
                 break
             if int(seat) != 0:
-                pos += bm._WORLD_FIXED_TAIL + feat_bytes + extra
+                pos += world_fixed_tail + feat_bytes + extra
                 continue
 
-            type_id = np.frombuffer(mv, dtype=np.uint8, count=bm.L_WORLD, offset=pos).copy()
-            pos += bm.L_WORLD
-            mask = (np.frombuffer(mv, dtype=np.uint8, count=bm.L_WORLD, offset=pos) != 0).copy()
-            pos += bm.L_WORLD
-            hex_qr = np.frombuffer(mv, dtype="<i2", count=bm.L_WORLD * 2, offset=pos).reshape(bm.L_WORLD, 2).copy()
-            pos += bm._HEX_QR_BYTES
-            rel_packed = np.frombuffer(mv, dtype=np.uint8, count=bm._REL_PACKED_BYTES, offset=pos).copy()
-            pos += bm._REL_PACKED_BYTES
-            feat = np.zeros((bm.L_WORLD, bm.D_WORLD_IN), dtype=np.float16)
+            type_id = np.frombuffer(mv, dtype=np.uint8, count=l_w, offset=pos).copy()
+            pos += l_w
+            mask = (np.frombuffer(mv, dtype=np.uint8, count=l_w, offset=pos) != 0).copy()
+            pos += l_w
+            hex_qr = np.frombuffer(mv, dtype="<i2", count=l_w * 2, offset=pos).reshape(l_w, 2).copy()
+            pos += hex_qr_bytes
+            rel_packed = np.frombuffer(mv, dtype=np.uint8, count=rel_packed_bytes, offset=pos).copy()
+            pos += rel_packed_bytes
+            feat = np.zeros((l_w, bm.D_WORLD_IN), dtype=np.float16)
             if n_active > 0:
                 av = np.frombuffer(mv, dtype=f_dt, count=n_active * bm.D_WORLD_IN, offset=pos)
                 feat[mask] = av.astype(np.float16, copy=False).reshape(n_active, bm.D_WORLD_IN)
@@ -911,6 +995,7 @@ def parse_fct1_with_returns(
                 pos += extra
             eff_map_w = int(map_w) if (wrap_x != 0 and map_w > 0) else 0
             w_entry: Dict[str, Any] = {
+                "world_len": l_w,
                 "world_feat": feat,
                 "world_type": type_id,
                 "world_mask": mask,
@@ -931,7 +1016,7 @@ def parse_fct1_with_returns(
             ) = bm._DMETA.unpack_from(mv, pos)
             pos += bm._DMETA.size
             k = int(num_cands)
-            cands_bytes = k * (1 + 1 + 4 + bm.D_CAND_IN * f_sz)
+            cands_bytes = k * (1 + ptr_sz + 4 + bm.D_CAND_IN * f_sz)
             if pos + act_feat_bytes + cands_bytes > n_bytes:
                 break
             if int(seat) != 0 or k < 2 or k > bm.MAX_CANDS or chosen_idx < 0 or chosen_idx >= k:
@@ -956,8 +1041,12 @@ def parse_fct1_with_returns(
             pos += act_feat_bytes
             cv = np.frombuffer(mv, dtype=np.uint8, count=k, offset=pos).copy()
             pos += k
-            cp = np.frombuffer(mv, dtype=np.int8, count=k, offset=pos).copy()
-            pos += k
+            if is_varlen:
+                cp = np.frombuffer(mv, dtype="<i2", count=k, offset=pos).astype(np.int16, copy=True)
+                pos += k * 2
+            else:
+                cp = np.frombuffer(mv, dtype=np.int8, count=k, offset=pos).astype(np.int16, copy=True)
+                pos += k
             cr = np.frombuffer(mv, dtype="<i2", count=k * 2, offset=pos).reshape(k, 2).copy()
             pos += k * 4
             cf = np.frombuffer(mv, dtype=f_dt, count=k * bm.D_CAND_IN, offset=pos).astype(np.float16).reshape(k, bm.D_CAND_IN).copy()
@@ -1003,18 +1092,27 @@ def parse_fct1_with_returns(
 def pack_rl_batch_npz(samples: List[Dict[str, Any]], out_path: Path, max_cands: int = 64) -> Dict[str, Any]:
     N = len(samples)
     K = max(2, min(max_cands, max((s["k"] for s in samples), default=2)))
-    wf = np.zeros((N, bm.L_WORLD, bm.D_WORLD_IN), dtype=np.float16)
-    wt = np.zeros((N, bm.L_WORLD), dtype=np.uint8)
-    wm = np.zeros((N, bm.L_WORLD), dtype=np.bool_)
-    wqr = np.zeros((N, bm.L_WORLD, 2), dtype=np.int16)
-    wrel_p = np.zeros((N, bm._REL_PACKED_BYTES), dtype=np.uint8)
+    l_max = bm.L_WORLD
+    for s in samples:
+        w_s = s["w"]
+        l_s = int(w_s.get("world_len", int(np.asarray(w_s["world_feat"]).shape[0])))
+        if l_s > l_max:
+            l_max = l_s
+    rel_packed_max_bytes = (l_max * l_max + 3) // 4
+
+    wf = np.zeros((N, l_max, bm.D_WORLD_IN), dtype=np.float16)
+    wt = np.zeros((N, l_max), dtype=np.uint8)
+    wm = np.zeros((N, l_max), dtype=np.bool_)
+    wqr = np.full((N, l_max, 2), -1, dtype=np.int16)
+    wrel_p = np.zeros((N, rel_packed_max_bytes), dtype=np.uint8)
+    world_len = np.empty((N,), dtype=np.int16)
     mp = np.zeros((N, bm.D_MEM), dtype=np.float16)
     af = np.zeros((N, bm.D_ACT_IN), dtype=np.float16)
     aqr = np.zeros((N, 2), dtype=np.int16)
     sid = np.zeros((N,), dtype=np.uint8)
     cf = np.zeros((N, K, bm.D_CAND_IN), dtype=np.float16)
     cv = np.zeros((N, K), dtype=np.uint8)
-    cp = np.full((N, K), -1, dtype=np.int8)
+    cp = np.full((N, K), -1, dtype=np.int16)
     cr = np.zeros((N, K, 2), dtype=np.int16)
     cm = np.zeros((N, K), dtype=np.bool_)
     chosen = np.zeros((N,), dtype=np.int16)
@@ -1037,23 +1135,34 @@ def pack_rl_batch_npz(samples: List[Dict[str, Any]], out_path: Path, max_cands: 
     beh_temp_arr = np.ones((N,), dtype=np.float32) if has_beh_temp else None
 
     sub_counts: Dict[int, int] = {i: 0 for i in range(bm.N_SUBSYSTEMS)}
+    rel_pad_cache: Dict[int, np.ndarray] = {}
     for i, s in enumerate(samples):
         w = s["w"]
-        wf[i] = w["world_feat"]
-        wt[i] = w["world_type"]
-        wm[i] = w["world_mask"]
-        wqr[i] = w["world_hex_qr"]
-        wrel_p[i] = w["world_rel_packed"]
+        l_i = int(w.get("world_len", int(np.asarray(w["world_feat"]).shape[0])))
+        world_len[i] = l_i
+        wf[i, :l_i] = w["world_feat"]
+        wt[i, :l_i] = w["world_type"]
+        wm[i, :l_i] = w["world_mask"]
+        wqr[i, :l_i] = w["world_hex_qr"]
+        if l_i == l_max:
+            wrel_p[i] = w["world_rel_packed"]
+        else:
+            wid = id(w)
+            padded_rel = rel_pad_cache.get(wid)
+            if padded_rel is None:
+                padded_rel = _pad_rel_packed_2bit(w["world_rel_packed"], l_i, l_max)
+                rel_pad_cache[wid] = padded_rel
+            wrel_p[i] = padded_rel
         mp[i] = w["mem_prev"]
         af[i] = s["act_feat"]
         aqr[i] = s["act_qr"]
         sid[i] = s["sub_id"]
         sub_counts[int(s["sub_id"])] += 1
-        k = s["k"]
-        cf[i, :k] = s["cand_feat"]
-        cv[i, :k] = s["cand_verb"]
-        cp[i, :k] = s["cand_ptr"]
-        cr[i, :k] = s["cand_rel_qr"]
+        k = min(K, int(s["k"]))
+        cf[i, :k] = s["cand_feat"][:k]
+        cv[i, :k] = s["cand_verb"][:k]
+        cp[i, :k] = np.asarray(s["cand_ptr"][:k], dtype=np.int16)
+        cr[i, :k] = s["cand_rel_qr"][:k]
         cm[i, :k] = True
         chosen[i] = s["chosen_idx"]
         old_lp[i] = s["old_logp"]
@@ -1081,7 +1190,7 @@ def pack_rl_batch_npz(samples: List[Dict[str, Any]], out_path: Path, max_cands: 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     save_kwargs: Dict[str, Any] = dict(
         world_feat=wf, world_type=wt, world_mask=wm, world_hex_qr=wqr,
-        world_rel_packed=wrel_p, mem_prev=mp, act_feat=af, act_qr=aqr,
+        world_rel_packed=wrel_p, world_len=world_len, mem_prev=mp, act_feat=af, act_qr=aqr,
         sub_id=sid, cand_feat=cf, cand_verb=cv, cand_ptr=cp, cand_rel_qr=cr,
         cand_mask=cm, chosen_idx=chosen, old_logp=old_lp, returns=ret,
         map_w=map_w, seed=seeds, turn=turns, diff_id=diff_ids,
@@ -1102,6 +1211,7 @@ def pack_rl_batch_npz(samples: List[Dict[str, Any]], out_path: Path, max_cands: 
         "path": str(out_path),
         "n_samples": N,
         "max_k": K,
+        "max_world_len": l_max,
         "size_mb": round(out_path.stat().st_size / (1024 * 1024), 2),
         "mean_ret": round(float(ret.mean()) if N > 0 else 0.0, 4),
         "std_ret": round(float(ret.std()) if N > 0 else 0.0, 4),
@@ -3103,6 +3213,8 @@ def unroll_bptt_chunk_minibatch(
     freeze_backbone: bool,
     unpack_rel_fn: Any,
     autocast_ctx_fn: Any,
+    world_len: Optional[Any] = None,
+    l_stored: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Unroll an R2D2-style contiguous chunk minibatch across `burn_in + bptt_len` turns.
 
@@ -3111,7 +3223,7 @@ def unroll_bptt_chunk_minibatch(
     - `t >= burn_in`: keeps `mem_state` ATTACHED in the autograd graph so `mem_next` from each
       turn's anchor decision feeds directly as `mem_prev` into turn `t + 1` (matching C++
       `CivFullControlNet.h` once-per-turn `mem_gru` update semantics!).
-    - Returns concatenated active-step `(idx, H_w, mem_n, ws_pma, plan_logits)` plus recurrent
+    - Returns concatenated active-step `(idx, H_w, mem_n, ws_pma, plan_logits, l_world)` plus recurrent
       state drift diagnostics (`mem_drift_sum`, `mem_drift_cnt`, `mem_state_post_burn_in`,
       `mem_state_final`).
     """
@@ -3129,6 +3241,33 @@ def unroll_bptt_chunk_minibatch(
     chunk_init_dec = bptt_chunks["chunk_init_decision_idx"][cids_np]
     chunk_reset_mem = bptt_chunks["chunk_reset_mem"][cids_np]
     d_mem = int(mp.shape[1])
+    l_stored_eff = int(l_stored) if l_stored is not None else int(wf.shape[1])
+
+    # Determine unified active-window world length L_mb so all active H_w_t concatenate cleanly
+    if world_len is not None and l_stored_eff > bm.L_WORLD:
+        active_dec_parts: List[np.ndarray] = []
+        for t_a in range(burn_in, window_len):
+            vp_a = np.flatnonzero(valid_mask[cids_np, t_a])
+            if vp_a.size == 0:
+                continue
+            vc_a = cids_np[vp_a]
+            os_a = turn_dec_offsets[vc_a, t_a, 0]
+            oe_a = turn_dec_offsets[vc_a, t_a, 1]
+            for s_i, e_i in zip(os_a.tolist(), oe_a.tolist()):
+                if e_i > s_i:
+                    active_dec_parts.append(turn_dec_indices[s_i:e_i])
+        if active_dec_parts:
+            all_act_t = torch.from_numpy(np.concatenate(active_dec_parts, axis=0).astype(np.int64, copy=False)).to(dev)
+            l_active_mb = _resolve_mb_world_len(world_len, all_act_t, l_stored_eff)
+        else:
+            l_active_mb = min(bm.L_WORLD, l_stored_eff)
+    else:
+        l_active_mb = l_stored_eff
+
+    def _unpack_rel_slice(packed_sub: Any, l_trim: int) -> Any:
+        if l_stored_eff == bm.L_WORLD and l_trim == bm.L_WORLD:
+            return unpack_rel_fn(packed_sub)
+        return _unpack_rel_2bit_varlen_gpu(packed_sub, l_src=l_stored_eff, l_trim=l_trim)
 
     init_dec_t = torch.from_numpy(chunk_init_dec.astype(np.int64, copy=False)).to(dev)
     reset_t = torch.from_numpy(chunk_reset_mem.astype(np.bool_, copy=False)).to(dev)
@@ -3172,7 +3311,8 @@ def unroll_bptt_chunk_minibatch(
         if t < burn_in:
             anc_dec_np = anchor_decision_idx[valid_cids_np, t]
             anc_dec_t = torch.from_numpy(anc_dec_np.astype(np.int64, copy=False)).to(dev)
-            wrel_b = unpack_rel_fn(wrel_p.index_select(0, anc_dec_t))
+            l_burn = _resolve_mb_world_len(world_len, anc_dec_t, l_stored_eff)
+            wrel_b = _unpack_rel_slice(wrel_p.index_select(0, anc_dec_t), l_burn)
             ppo_b = (
                 plan_probs_override_t.index_select(0, anc_dec_t)
                 if plan_probs_override_t is not None
@@ -3181,10 +3321,10 @@ def unroll_bptt_chunk_minibatch(
             with torch.no_grad():
                 with autocast_ctx_fn(dev, use_bf16):
                     _, mem_next_b, _ = model.encode_world(
-                        wf.index_select(0, anc_dec_t),
-                        wt.index_select(0, anc_dec_t),
-                        wm.index_select(0, anc_dec_t),
-                        wqr.index_select(0, anc_dec_t),
+                        wf.index_select(0, anc_dec_t)[:, :l_burn],
+                        wt.index_select(0, anc_dec_t)[:, :l_burn],
+                        wm.index_select(0, anc_dec_t)[:, :l_burn],
+                        wqr.index_select(0, anc_dec_t)[:, :l_burn],
                         world_rel=wrel_b,
                         mem_prev=mem_state.index_select(0, valid_pos_t),
                         map_w=map_w,
@@ -3229,7 +3369,7 @@ def unroll_bptt_chunk_minibatch(
             mem_drift_sum += float(drift_t.sum().item())
             mem_drift_cnt += int(drift_t.numel())
 
-        wrel_t = unpack_rel_fn(wrel_p.index_select(0, dec_idx_t))
+        wrel_t = _unpack_rel_slice(wrel_p.index_select(0, dec_idx_t), l_active_mb)
         ppo_t = (
             plan_probs_override_t.index_select(0, dec_idx_t)
             if plan_probs_override_t is not None
@@ -3239,10 +3379,10 @@ def unroll_bptt_chunk_minibatch(
             if freeze_backbone:
                 with torch.no_grad():
                     H_w_t, mem_n_t, _ = model.encode_world(
-                        wf.index_select(0, dec_idx_t),
-                        wt.index_select(0, dec_idx_t),
-                        wm.index_select(0, dec_idx_t),
-                        wqr.index_select(0, dec_idx_t),
+                        wf.index_select(0, dec_idx_t)[:, :l_active_mb],
+                        wt.index_select(0, dec_idx_t)[:, :l_active_mb],
+                        wm.index_select(0, dec_idx_t)[:, :l_active_mb],
+                        wqr.index_select(0, dec_idx_t)[:, :l_active_mb],
                         world_rel=wrel_t,
                         mem_prev=mem_in_t,
                         map_w=map_w,
@@ -3251,10 +3391,10 @@ def unroll_bptt_chunk_minibatch(
                     )
             else:
                 H_w_t, mem_n_t, _ = model.encode_world(
-                    wf.index_select(0, dec_idx_t),
-                    wt.index_select(0, dec_idx_t),
-                    wm.index_select(0, dec_idx_t),
-                    wqr.index_select(0, dec_idx_t),
+                    wf.index_select(0, dec_idx_t)[:, :l_active_mb],
+                    wt.index_select(0, dec_idx_t)[:, :l_active_mb],
+                    wm.index_select(0, dec_idx_t)[:, :l_active_mb],
+                    wqr.index_select(0, dec_idx_t)[:, :l_active_mb],
                     world_rel=wrel_t,
                     mem_prev=mem_in_t,
                     map_w=map_w,
@@ -3289,6 +3429,7 @@ def unroll_bptt_chunk_minibatch(
         "mem_n": mem_n_out,
         "ws_pma": ws_pma_out,
         "plan_logits": plan_lg_out,
+        "l_world": l_active_mb,
         "mem_drift_sum": mem_drift_sum,
         "mem_drift_cnt": mem_drift_cnt,
         "mem_state_post_burn_in": mem_state_post_burn_in,
@@ -3414,6 +3555,8 @@ def cmd_train(args: argparse.Namespace) -> int:
             n_bp = int(shard["sub_id"].shape[0])
             if "diff_id" not in shard:
                 shard["diff_id"] = np.zeros((n_bp,), dtype=np.uint8)
+            if "world_len" not in shard:
+                shard["world_len"] = np.full((n_bp,), int(shard["world_feat"].shape[1]), dtype=np.int16)
             raw_shards.append(shard)
     if any(("cap_risk_20t_label" in s and "cap_risk_20t_valid" in s) for s in raw_shards):
         for s in raw_shards:
@@ -3426,6 +3569,51 @@ def cmd_train(args: argparse.Namespace) -> int:
             n_bp = int(s["sub_id"].shape[0])
             if "behavior_temp" not in s:
                 s["behavior_temp"] = np.ones((n_bp,), dtype=np.float32)
+    # Harmonize variable world_len / K across multi-VM shards before concatenation
+    if raw_shards:
+        global_l_max = max(int(s["world_feat"].shape[1]) for s in raw_shards)
+        global_k_max = max(int(s["cand_feat"].shape[1]) for s in raw_shards)
+        for s in raw_shards:
+            n_bp = int(s["sub_id"].shape[0])
+            l_s = int(s["world_feat"].shape[1])
+            if l_s < global_l_max:
+                wf_p = np.zeros((n_bp, global_l_max, int(s["world_feat"].shape[2])), dtype=s["world_feat"].dtype)
+                wf_p[:, :l_s] = s["world_feat"]
+                s["world_feat"] = wf_p
+                wt_p = np.zeros((n_bp, global_l_max), dtype=s["world_type"].dtype)
+                wt_p[:, :l_s] = s["world_type"]
+                s["world_type"] = wt_p
+                wm_p = np.zeros((n_bp, global_l_max), dtype=np.bool_)
+                wm_p[:, :l_s] = s["world_mask"]
+                s["world_mask"] = wm_p
+                wqr_p = np.full((n_bp, global_l_max, 2), -1, dtype=np.int16)
+                wqr_p[:, :l_s] = s["world_hex_qr"]
+                s["world_hex_qr"] = wqr_p
+                dst_rel_bytes = (global_l_max * global_l_max + 3) // 4
+                wrel_new = np.empty((n_bp, dst_rel_bytes), dtype=np.uint8)
+                src_rel = s["world_rel_packed"]
+                for ri in range(n_bp):
+                    wrel_new[ri] = _pad_rel_packed_2bit(src_rel[ri], l_s, global_l_max)
+                s["world_rel_packed"] = wrel_new
+            k_s = int(s["cand_feat"].shape[1])
+            if k_s < global_k_max:
+                cf_p = np.zeros((n_bp, global_k_max, int(s["cand_feat"].shape[2])), dtype=s["cand_feat"].dtype)
+                cf_p[:, :k_s] = s["cand_feat"]
+                s["cand_feat"] = cf_p
+                cv_p = np.zeros((n_bp, global_k_max), dtype=s["cand_verb"].dtype)
+                cv_p[:, :k_s] = s["cand_verb"]
+                s["cand_verb"] = cv_p
+                cp_p = np.full((n_bp, global_k_max), -1, dtype=np.int16)
+                cp_p[:, :k_s] = s["cand_ptr"].astype(np.int16, copy=False)
+                s["cand_ptr"] = cp_p
+                cr_p = np.zeros((n_bp, global_k_max, 2), dtype=s["cand_rel_qr"].dtype)
+                cr_p[:, :k_s] = s["cand_rel_qr"]
+                s["cand_rel_qr"] = cr_p
+                cm_p = np.zeros((n_bp, global_k_max), dtype=np.bool_)
+                cm_p[:, :k_s] = s["cand_mask"]
+                s["cand_mask"] = cm_p
+            else:
+                s["cand_ptr"] = s["cand_ptr"].astype(np.int16, copy=False)
     arrays: Dict[str, List[np.ndarray]] = {}
     for s in raw_shards:
         for k, v in s.items():
@@ -3439,13 +3627,19 @@ def cmd_train(args: argparse.Namespace) -> int:
     wm = torch.from_numpy(data["world_mask"].astype(np.bool_, copy=False)).to(dev)
     wqr = torch.from_numpy(data["world_hex_qr"].astype(np.int16, copy=False)).to(dev)
     wrel_p = torch.from_numpy(data["world_rel_packed"].astype(np.uint8, copy=False)).to(dev)
+    l_world_stored = int(wf.shape[1])
+    world_len_t: Optional[torch.Tensor] = (
+        torch.from_numpy(data["world_len"].astype(np.int16, copy=False)).to(dev)
+        if "world_len" in data
+        else None
+    )
     mp = torch.from_numpy(data["mem_prev"].astype(np.float32, copy=False)).to(dev, dtype=feat_dt)
     af = torch.from_numpy(data["act_feat"].astype(np.float32, copy=False)).to(dev, dtype=feat_dt)
     aqr = torch.from_numpy(data["act_qr"].astype(np.int16, copy=False)).to(dev)
     sid = torch.from_numpy(data["sub_id"].astype(np.uint8, copy=False)).to(dev)
     cf = torch.from_numpy(data["cand_feat"].astype(np.float32, copy=False)).to(dev, dtype=feat_dt)
     cv = torch.from_numpy(data["cand_verb"].astype(np.uint8, copy=False)).to(dev)
-    cp = torch.from_numpy(data["cand_ptr"].astype(np.int8, copy=False)).to(dev)
+    cp = torch.from_numpy(data["cand_ptr"].astype(np.int16, copy=False)).to(dev)
     cr = torch.from_numpy(data["cand_rel_qr"].astype(np.int16, copy=False)).to(dev)
     cm = torch.from_numpy(data["cand_mask"].astype(np.bool_, copy=False)).to(dev)
     act = torch.from_numpy(data["chosen_idx"].astype(np.int64, copy=False)).to(dev)
@@ -3563,11 +3757,13 @@ def cmd_train(args: argparse.Namespace) -> int:
     with torch.no_grad():
         for s in range(0, N, 512):
             e = min(N, s + 512)
-            wrel = _unpack_rel_2bit_gpu(wrel_p[s:e])
-            ppo_se = plan_probs_override_t[s:e] if plan_probs_override_t is not None else None
+            sl = slice(s, e)
+            l_mb = _resolve_mb_world_len(world_len_t, sl, l_world_stored)
+            wrel = _unpack_rel_2bit_varlen_gpu(wrel_p[sl], l_src=l_world_stored, l_trim=l_mb)
+            ppo_se = plan_probs_override_t[sl] if plan_probs_override_t is not None else None
             H_w, mem_n, _ = model.encode_world(
-                wf[s:e].float(), wt[s:e], wm[s:e], wqr[s:e],
-                world_rel=wrel, mem_prev=mp[s:e].float(), map_w=map_w,
+                wf[sl, :l_mb].float(), wt[sl, :l_mb], wm[sl, :l_mb], wqr[sl, :l_mb],
+                world_rel=wrel, mem_prev=mp[sl].float(), map_w=map_w,
                 plan_probs_override=ppo_se, use_sdpa=True,
             )
             if old_plan_idx is not None and old_plan_lp is not None:
@@ -3575,86 +3771,86 @@ def cmd_train(args: argparse.Namespace) -> int:
                 if init_pl_lg is not None:
                     pl_lp_all = F.log_softmax(init_pl_lg.float(), dim=-1)
                     if plan_pg_smdp and batch_plan_probs_t is not None:
-                        pp_s = batch_plan_probs_t[s:e]
+                        pp_s = batch_plan_probs_t[sl]
                         pp_valid = torch.isfinite(pp_s).all(dim=-1) & ((pp_s.sum(dim=-1) - 1.0).abs() < 0.1)
                         pl_idx_s = torch.where(pp_valid, pp_s.argmax(dim=-1), pl_lp_all.argmax(dim=-1))
                         beh_pl_lp_s = torch.log(
                             pp_s.gather(1, pl_idx_s.unsqueeze(1)).squeeze(1).clamp_min(1e-4)
                         )
                         init_pl_lp_s = pl_lp_all.gather(1, pl_idx_s.unsqueeze(1)).squeeze(1)
-                        old_plan_lp[s:e] = torch.where(pp_valid, beh_pl_lp_s, init_pl_lp_s)
+                        old_plan_lp[sl] = torch.where(pp_valid, beh_pl_lp_s, init_pl_lp_s)
                     else:
                         pl_idx_s = pl_lp_all.argmax(dim=-1)
-                        old_plan_lp[s:e] = pl_lp_all.gather(1, pl_idx_s.unsqueeze(1)).squeeze(1)
-                    old_plan_idx[s:e] = pl_idx_s
+                        old_plan_lp[sl] = pl_lp_all.gather(1, pl_idx_s.unsqueeze(1)).squeeze(1)
+                    old_plan_idx[sl] = pl_idx_s
             lg = model.score_actions(
-                H_w, wm[s:e], wqr[s:e], af[s:e].float(), aqr[s:e], sid[s:e],
-                cf[s:e].float(), cv[s:e], cp[s:e], cr[s:e], cm[s:e], map_w=map_w, use_sdpa=True,
+                H_w, wm[sl, :l_mb], wqr[sl, :l_mb], af[sl].float(), aqr[sl], sid[sl],
+                cf[sl].float(), cv[sl], cp[sl], cr[sl], cm[sl], map_w=map_w, use_sdpa=True,
             ).float()
             lg_fp16 = lg.clamp(-1e3, 1e3).to(torch.float16)
-            lp_all = F.log_softmax(lg.masked_fill(~cm[s:e], -1e9), dim=-1)
-            init_lp_s = lp_all.gather(1, act[s:e].unsqueeze(1)).squeeze(1)
-            bt_se = behavior_temp_t[s:e] if behavior_temp_t is not None else None
-            init_old_lp[s:e] = compute_behavior_log_probs(lg, cm[s:e], act[s:e], bt_se)
+            lp_all = F.log_softmax(lg.masked_fill(~cm[sl], -1e9), dim=-1)
+            init_lp_s = lp_all.gather(1, act[sl].unsqueeze(1)).squeeze(1)
+            bt_se = behavior_temp_t[sl] if behavior_temp_t is not None else None
+            init_old_lp[sl] = compute_behavior_log_probs(lg, cm[sl], act[sl], bt_se)
             if is_dual_anchor:
                 # Dual-anchor reuses the two existing FP16 logit buffers with ZERO extra VRAM:
                 #   old_logits_ref    <- moving pi_{k-1} anchor (prev_cvfc or init_cvfc)
                 #   ref_logits_anchor <- frozen Arm D pi_0 anchor (ref_cvfc or init_cvfc)
                 if same_ref_as_init or moving_ref_model is None:
                     assert old_logits_ref is not None
-                    old_logits_ref[s:e] = lg_fp16
-                    ref_chosen_lp[s:e] = init_lp_s
+                    old_logits_ref[sl] = lg_fp16
+                    ref_chosen_lp[sl] = init_lp_s
                 else:
                     H_mov, _, _ = moving_ref_model.encode_world(
-                        wf[s:e].float(), wt[s:e], wm[s:e], wqr[s:e],
-                        world_rel=wrel, mem_prev=mp[s:e].float(), map_w=map_w,
+                        wf[sl, :l_mb].float(), wt[sl, :l_mb], wm[sl, :l_mb], wqr[sl, :l_mb],
+                        world_rel=wrel, mem_prev=mp[sl].float(), map_w=map_w,
                         plan_probs_override=ppo_se, use_sdpa=True,
                     )
                     lg_mov = moving_ref_model.score_actions(
-                        H_mov, wm[s:e], wqr[s:e], af[s:e].float(), aqr[s:e], sid[s:e],
-                        cf[s:e].float(), cv[s:e], cp[s:e], cr[s:e], cm[s:e], map_w=map_w, use_sdpa=True,
+                        H_mov, wm[sl, :l_mb], wqr[sl, :l_mb], af[sl].float(), aqr[sl], sid[sl],
+                        cf[sl].float(), cv[sl], cp[sl], cr[sl], cm[sl], map_w=map_w, use_sdpa=True,
                     ).float()
                     assert old_logits_ref is not None
-                    old_logits_ref[s:e] = lg_mov.clamp(-1e3, 1e3).to(torch.float16)
-                    mov_lp_all = F.log_softmax(lg_mov.masked_fill(~cm[s:e], -1e9), dim=-1)
-                    ref_chosen_lp[s:e] = mov_lp_all.gather(1, act[s:e].unsqueeze(1)).squeeze(1)
+                    old_logits_ref[sl] = lg_mov.clamp(-1e3, 1e3).to(torch.float16)
+                    mov_lp_all = F.log_softmax(lg_mov.masked_fill(~cm[sl], -1e9), dim=-1)
+                    ref_chosen_lp[sl] = mov_lp_all.gather(1, act[sl].unsqueeze(1)).squeeze(1)
                 if same_frozen_as_init:
-                    ref_logits_anchor[s:e] = lg_fp16
+                    ref_logits_anchor[sl] = lg_fp16
                 else:
                     H_ref, _, _ = ref_model.encode_world(
-                        wf[s:e].float(), wt[s:e], wm[s:e], wqr[s:e],
-                        world_rel=wrel, mem_prev=mp[s:e].float(), map_w=map_w,
+                        wf[sl, :l_mb].float(), wt[sl, :l_mb], wm[sl, :l_mb], wqr[sl, :l_mb],
+                        world_rel=wrel, mem_prev=mp[sl].float(), map_w=map_w,
                         plan_probs_override=ppo_se, use_sdpa=True,
                     )
                     lg_ref = ref_model.score_actions(
-                        H_ref, wm[s:e], wqr[s:e], af[s:e].float(), aqr[s:e], sid[s:e],
-                        cf[s:e].float(), cv[s:e], cp[s:e], cr[s:e], cm[s:e], map_w=map_w, use_sdpa=True,
+                        H_ref, wm[sl, :l_mb], wqr[sl, :l_mb], af[sl].float(), aqr[sl], sid[sl],
+                        cf[sl].float(), cv[sl], cp[sl], cr[sl], cm[sl], map_w=map_w, use_sdpa=True,
                     ).float()
-                    ref_logits_anchor[s:e] = lg_ref.clamp(-1e3, 1e3).to(torch.float16)
+                    ref_logits_anchor[sl] = lg_ref.clamp(-1e3, 1e3).to(torch.float16)
             else:
                 if old_logits_ref is not None:
-                    old_logits_ref[s:e] = lg_fp16
+                    old_logits_ref[sl] = lg_fp16
                 if same_ref_as_init:
-                    ref_logits_anchor[s:e] = lg_fp16
-                    ref_chosen_lp[s:e] = init_lp_s
+                    ref_logits_anchor[sl] = lg_fp16
+                    ref_chosen_lp[sl] = init_lp_s
                 else:
                     H_ref, _, _ = ref_model.encode_world(
-                        wf[s:e].float(), wt[s:e], wm[s:e], wqr[s:e],
-                        world_rel=wrel, mem_prev=mp[s:e].float(), map_w=map_w,
+                        wf[sl, :l_mb].float(), wt[sl, :l_mb], wm[sl, :l_mb], wqr[sl, :l_mb],
+                        world_rel=wrel, mem_prev=mp[sl].float(), map_w=map_w,
                         plan_probs_override=ppo_se, use_sdpa=True,
                     )
                     lg_ref = ref_model.score_actions(
-                        H_ref, wm[s:e], wqr[s:e], af[s:e].float(), aqr[s:e], sid[s:e],
-                        cf[s:e].float(), cv[s:e], cp[s:e], cr[s:e], cm[s:e], map_w=map_w, use_sdpa=True,
+                        H_ref, wm[sl, :l_mb], wqr[sl, :l_mb], af[sl].float(), aqr[sl], sid[sl],
+                        cf[sl].float(), cv[sl], cp[sl], cr[sl], cm[sl], map_w=map_w, use_sdpa=True,
                     ).float()
-                    ref_logits_anchor[s:e] = lg_ref.clamp(-1e3, 1e3).to(torch.float16)
-                    ref_lp_all = F.log_softmax(lg_ref.masked_fill(~cm[s:e], -1e9), dim=-1)
-                    ref_chosen_lp[s:e] = ref_lp_all.gather(1, act[s:e].unsqueeze(1)).squeeze(1)
+                    ref_logits_anchor[sl] = lg_ref.clamp(-1e3, 1e3).to(torch.float16)
+                    ref_lp_all = F.log_softmax(lg_ref.masked_fill(~cm[sl], -1e9), dim=-1)
+                    ref_chosen_lp[sl] = ref_lp_all.gather(1, act[sl].unsqueeze(1)).squeeze(1)
             cr_out = model.compute_critic_and_aux(
-                H_w, wm[s:e], mem_n, rl_critic_only=True,
+                H_w, wm[sl, :l_mb], mem_n, rl_critic_only=True,
                 world_summary=getattr(model, "_last_pma_summary", None),
             )
-            old_val[s:e] = cr_out["v_win"].float()
+            old_val[sl] = cr_out["v_win"].float()
     if moving_ref_model is not None:
         del moving_ref_model
 
@@ -3696,18 +3892,19 @@ def cmd_train(args: argparse.Namespace) -> int:
         for s in range(0, n_tr_warm, args.minibatch_size):
             idx = perm[s : s + args.minibatch_size]
             opt_c.zero_grad(set_to_none=True)
-            wrel = _unpack_rel_2bit_gpu(wrel_p[idx])
+            l_mb = _resolve_mb_world_len(world_len_t, idx, l_world_stored)
+            wrel = _unpack_rel_2bit_varlen_gpu(wrel_p[idx], l_src=l_world_stored, l_trim=l_mb)
             ppo_idx = plan_probs_override_t[idx] if plan_probs_override_t is not None else None
             with torch.no_grad():
                 with _autocast_ctx(dev, use_bf16):
                     H_w, mem_n, _ = model.encode_world(
-                        wf[idx], wt[idx], wm[idx], wqr[idx],
+                        wf[idx, :l_mb], wt[idx, :l_mb], wm[idx, :l_mb], wqr[idx, :l_mb],
                         world_rel=wrel, mem_prev=mp[idx], map_w=map_w,
                         plan_probs_override=ppo_idx, use_sdpa=True,
                     )
                     ws_pma = getattr(model, "_last_pma_summary", None)
             cr_out = model.compute_critic_and_aux(
-                H_w.detach().float(), wm[idx], mem_n.detach().float(),
+                H_w.detach().float(), wm[idx, :l_mb], mem_n.detach().float(),
                 grad_scale_factor=0.0, rl_critic_only=True,
                 world_summary=(ws_pma.detach().float() if ws_pma is not None else None),
             )
@@ -3724,15 +3921,17 @@ def cmd_train(args: argparse.Namespace) -> int:
         with torch.no_grad():
             for s in range(0, N, 512):
                 e = min(N, s + 512)
-                wrel = _unpack_rel_2bit_gpu(wrel_p[s:e])
-                ppo_se = plan_probs_override_t[s:e] if plan_probs_override_t is not None else None
+                sl = slice(s, e)
+                l_mb = _resolve_mb_world_len(world_len_t, sl, l_world_stored)
+                wrel = _unpack_rel_2bit_varlen_gpu(wrel_p[sl], l_src=l_world_stored, l_trim=l_mb)
+                ppo_se = plan_probs_override_t[sl] if plan_probs_override_t is not None else None
                 H_w, mem_n, _ = model.encode_world(
-                    wf[s:e].float(), wt[s:e], wm[s:e], wqr[s:e],
-                    world_rel=wrel, mem_prev=mp[s:e].float(), map_w=map_w,
+                    wf[sl, :l_mb].float(), wt[sl, :l_mb], wm[sl, :l_mb], wqr[sl, :l_mb],
+                    world_rel=wrel, mem_prev=mp[sl].float(), map_w=map_w,
                     plan_probs_override=ppo_se, use_sdpa=True,
                 )
-                old_val[s:e] = model.compute_critic_and_aux(
-                    H_w, wm[s:e], mem_n, rl_critic_only=True,
+                old_val[sl] = model.compute_critic_and_aux(
+                    H_w, wm[sl, :l_mb], mem_n, rl_critic_only=True,
                     world_summary=getattr(model, "_last_pma_summary", None),
                 )["v_win"].float()
 
@@ -4141,51 +4340,55 @@ def cmd_train(args: argparse.Namespace) -> int:
                         freeze_backbone=args.freeze_backbone,
                         unpack_rel_fn=_unpack_rel_2bit_gpu,
                         autocast_ctx_fn=_autocast_ctx,
+                        world_len=world_len_t,
+                        l_stored=l_world_stored,
                     )
                     idx = bptt_out["idx"]
                     H_w = bptt_out["H_w"]
                     mem_n = bptt_out["mem_n"]
                     ws_pma_mb = bptt_out["ws_pma"]
                     plan_logits_mb = bptt_out["plan_logits"]
+                    l_mb = int(bptt_out["l_world"])
                     acc["mem_drift_sum"] += float(bptt_out["mem_drift_sum"])
                     acc["mem_drift_cnt"] += int(bptt_out["mem_drift_cnt"])
                     cum_optimizer_samples += int(idx.shape[0])
                     with _autocast_ctx(dev, use_bf16):
                         lg = model.score_actions(
-                            H_w, wm[idx], wqr[idx], af[idx], aqr[idx], sid[idx],
+                            H_w, wm[idx, :l_mb], wqr[idx, :l_mb], af[idx], aqr[idx], sid[idx],
                             cf[idx], cv[idx], cp[idx], cr[idx], cm[idx], map_w=map_w, use_sdpa=True,
                         )
                         cr_out = model.compute_critic_and_aux(
-                            H_w, wm[idx], mem_n, rl_critic_only=True,
+                            H_w, wm[idx, :l_mb], mem_n, rl_critic_only=True,
                             include_cap_risk=(cap_risk_active or threat_kl_active or dual_anchor_needs_threat),
                             world_summary=ws_pma_mb,
                         )
                 else:
                     idx = step_batch
                     cum_optimizer_samples += int(idx.shape[0])
-                    wrel = _unpack_rel_2bit_gpu(wrel_p[idx])
+                    l_mb = _resolve_mb_world_len(world_len_t, idx, l_world_stored)
+                    wrel = _unpack_rel_2bit_varlen_gpu(wrel_p[idx], l_src=l_world_stored, l_trim=l_mb)
                     ppo_idx = plan_probs_override_t[idx] if plan_probs_override_t is not None else None
                     with _autocast_ctx(dev, use_bf16):
                         if args.freeze_backbone:
                             with torch.no_grad():
                                 H_w, mem_n, _ = model.encode_world(
-                                    wf[idx], wt[idx], wm[idx], wqr[idx],
+                                    wf[idx, :l_mb], wt[idx, :l_mb], wm[idx, :l_mb], wqr[idx, :l_mb],
                                     world_rel=wrel, mem_prev=mp[idx], map_w=map_w,
                                     plan_probs_override=ppo_idx, use_sdpa=True,
                                 )
                         else:
                             H_w, mem_n, _ = model.encode_world(
-                                wf[idx], wt[idx], wm[idx], wqr[idx],
+                                wf[idx, :l_mb], wt[idx, :l_mb], wm[idx, :l_mb], wqr[idx, :l_mb],
                                 world_rel=wrel, mem_prev=mp[idx], map_w=map_w,
                                 plan_probs_override=ppo_idx, use_sdpa=True,
                             )
                         plan_logits_mb = getattr(model, "_last_plan_logits", None)
                         lg = model.score_actions(
-                            H_w, wm[idx], wqr[idx], af[idx], aqr[idx], sid[idx],
+                            H_w, wm[idx, :l_mb], wqr[idx, :l_mb], af[idx], aqr[idx], sid[idx],
                             cf[idx], cv[idx], cp[idx], cr[idx], cm[idx], map_w=map_w, use_sdpa=True,
                         )
                         cr_out = model.compute_critic_and_aux(
-                            H_w, wm[idx], mem_n, rl_critic_only=True,
+                            H_w, wm[idx, :l_mb], mem_n, rl_critic_only=True,
                             include_cap_risk=(cap_risk_active or threat_kl_active or dual_anchor_needs_threat),
                             world_summary=getattr(model, "_last_pma_summary", None),
                         )
@@ -4700,21 +4903,22 @@ def cmd_train(args: argparse.Namespace) -> int:
         with torch.no_grad():
             for s in range(0, int(val_idx_eval.shape[0]), args.minibatch_size):
                 vidx = val_idx_eval[s : s + args.minibatch_size]
-                wrel = _unpack_rel_2bit_gpu(wrel_p[vidx])
+                l_mb = _resolve_mb_world_len(world_len_t, vidx, l_world_stored)
+                wrel = _unpack_rel_2bit_varlen_gpu(wrel_p[vidx], l_src=l_world_stored, l_trim=l_mb)
                 ppo_vidx = plan_probs_override_t[vidx] if plan_probs_override_t is not None else None
                 with _autocast_ctx(dev, use_bf16):
                     H_w, mem_n, _ = model.encode_world(
-                        wf[vidx], wt[vidx], wm[vidx], wqr[vidx],
+                        wf[vidx, :l_mb], wt[vidx, :l_mb], wm[vidx, :l_mb], wqr[vidx, :l_mb],
                         world_rel=wrel, mem_prev=mp[vidx], map_w=map_w,
                         plan_probs_override=ppo_vidx, use_sdpa=True,
                     )
                     v_plan_logits = getattr(model, "_last_plan_logits", None)
                     lg = model.score_actions(
-                        H_w, wm[vidx], wqr[vidx], af[vidx], aqr[vidx], sid[vidx],
+                        H_w, wm[vidx, :l_mb], wqr[vidx, :l_mb], af[vidx], aqr[vidx], sid[vidx],
                         cf[vidx], cv[vidx], cp[vidx], cr[vidx], cm[vidx], map_w=map_w, use_sdpa=True,
                     )
                     cr_out = model.compute_critic_and_aux(
-                        H_w, wm[vidx], mem_n, rl_critic_only=True,
+                        H_w, wm[vidx, :l_mb], mem_n, rl_critic_only=True,
                         include_cap_risk=(cap_risk_label_t is not None and cap_risk_valid_t is not None),
                         world_summary=getattr(model, "_last_pma_summary", None),
                     )

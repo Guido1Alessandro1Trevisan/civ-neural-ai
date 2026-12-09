@@ -9,7 +9,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from civ_ai.civ5.eval.stats_ci import fit_plackett_luce_elo, spearman_rank_correlation
 from fc_eval import evaluate_promotion_gate
-from fc_lab_coord import enqueue_candidate, format_taste_memory_brief
+from fc_lab_coord import enqueue_candidate
 from fc_lab_ledger import DifficultyWinRecord, check_confirmation_eligibility
 
 
@@ -90,7 +90,6 @@ def test_preregistered_single_endpoint_ledger_eligibility_and_dead_end_memory(tm
 
     # Institutional memory blocks silently retrying a DEAD_END tag
     hyp = ROOT / "experiments" / "hypotheses.jsonl"
-    assert "nuance_fun_naval_mastery" in format_taste_memory_brief(hyp)
     q = tmp_path / "candidates.jsonl"
     with pytest.raises(ValueError, match="DEAD_END"):
         enqueue_candidate(

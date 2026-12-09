@@ -48,8 +48,10 @@ import fc_eval  # noqa: E402
 
 DEFAULT_GAMMA_TURN: float = 0.9985
 PERSISTENT_BIN_DIR: str = "/home/guido/civ5-work/bin"
-VALID_ENGINE_PROFILES: Tuple[str, ...] = ("v24", "v25", "v25_2", "v25_3")
+VALID_ENGINE_PROFILES: Tuple[str, ...] = ("v24", "v25", "v25_2", "v25_3", "v26_varlen")
 DEFAULT_ENGINE_PROFILE: str = "v25"
+FCT1_FLAG_VARLEN_WORLD: int = 1
+VALID_WORLD_BUCKETS: Tuple[int, ...] = (64, 96, 128, 192)
 ENGINE_PROFILES: Dict[str, Dict[str, Any]] = {
     "v24": {
         "binary_name": "civ5-headless-fc-pure-v24-avx2",
@@ -100,6 +102,23 @@ ENGINE_PROFILES: Dict[str, Dict[str, Any]] = {
             "CIV5_FC_V25_SAFE_EMERG_SS": "0",
         },
     },
+    "v26_varlen": {
+        "binary_name": "civ5-headless-fc-pure-v26_varlen-avx2",
+        "remote_binary": f"{PERSISTENT_BIN_DIR}/civ5-headless-fc-pure-v26_varlen-avx2",
+        "local_binary": str(_BASE_ROOT / "runs" / "bin" / "civ5-headless-fc-pure-v26_varlen-avx2"),
+        "env": {
+            "CIV5_FC_V23_INTERFACE": "1",
+            "CIV5_FC_V24_PLAN_PERSIST": "1",
+            "CIV5_FC_V24_PLAN_EMA": "0.15",
+            "CIV5_FC_V24_RIVAL_OBS": "1",
+            "CIV5_FC_V25_NAVAL_ECON": "1",
+            "CIV5_FC_V25_SAFE_EMERG_SS": "0",
+            "CIV5_FC_VARLEN_WORLD": "1",
+        },
+    },
+}
+ENGINE_PROFILE_ENVS: Dict[str, Dict[str, str]] = {
+    k: dict(v["env"]) for k, v in ENGINE_PROFILES.items()
 }
 DEFAULT_DB: str = "/home/guido/civ5-work/data/equal.db"
 DEFAULT_LUA: str = "/home/guido/civ5-work/data/lua"
@@ -163,7 +182,7 @@ EXPECTED_31_KEYS: Tuple[str, ...] = (
     "world_rel_packed",
     "world_type",
 )
-OPTIONAL_EXTRA_KEYS: Tuple[str, ...] = ("behavior_temp",)
+OPTIONAL_EXTRA_KEYS: Tuple[str, ...] = ("behavior_temp", "world_len")
 
 
 # ============================================================================
@@ -177,6 +196,8 @@ def resolve_engine_profile(profile: Optional[str], binary: str = "") -> str:
     if raw and raw != "auto":
         raise ValueError(f"Unsupported engine_profile {profile!r}; expected one of {VALID_ENGINE_PROFILES}")
     name = Path(str(binary or "")).name.lower()
+    if "v26_varlen" in name or "varlen" in name:
+        return "v26_varlen"
     if "v25_3" in name or "v25.3" in name:
         return "v25_3"
     if "v25_2" in name or "v25.2" in name:
@@ -599,6 +620,34 @@ def compute_capital_captured_within_20t_labels(
     return labels, valid
 
 
+def _pad_rel_packed_2bit(rel_packed: np.ndarray, l_src: int, l_dst: int) -> np.ndarray:
+    """Repack a 2-bit `(l_src, l_src)` relation matrix into a padded `(l_dst, l_dst)` buffer (pad code=3)."""
+    p = np.asarray(rel_packed, dtype=np.uint8).reshape(-1)
+    if l_src == l_dst:
+        return p
+    n_src_flat = l_src * l_src
+    unpacked = np.empty(p.size * 4, dtype=np.uint8)
+    unpacked[0::4] = p & 0x03
+    unpacked[1::4] = (p >> 2) & 0x03
+    unpacked[2::4] = (p >> 4) & 0x03
+    unpacked[3::4] = (p >> 6) & 0x03
+    mat_src = unpacked[:n_src_flat].reshape(l_src, l_src)
+    mat_dst = np.full((l_dst, l_dst), 3, dtype=np.uint8)
+    mat_dst[:l_src, :l_src] = mat_src
+    flat_dst = mat_dst.reshape(-1)
+    n_dst_bytes = (flat_dst.size + 3) // 4
+    pad_rem = n_dst_bytes * 4 - flat_dst.size
+    if pad_rem > 0:
+        flat_dst = np.concatenate([flat_dst, np.full((pad_rem,), 3, dtype=np.uint8)])
+    flat_dst = flat_dst.reshape(n_dst_bytes, 4)
+    return (
+        (flat_dst[:, 0] & 0x03)
+        | ((flat_dst[:, 1] & 0x03) << 2)
+        | ((flat_dst[:, 2] & 0x03) << 4)
+        | ((flat_dst[:, 3] & 0x03) << 6)
+    ).astype(np.uint8)
+
+
 def parse_fct1_with_returns(
     fct1_path: Path,
     G_by_turn: Dict[int, float],
@@ -608,7 +657,7 @@ def parse_fct1_with_returns(
     micro_keep_prob: float = 0.10,
     rng: np.random.Generator,
 ) -> List[Dict[str, Any]]:
-    """Pure-NumPy parser for Seat-0 decisions from `.fct1(.gz)` with exact `old_logp` and `plan_probs`."""
+    """Pure-NumPy parser for Seat-0 decisions from legacy & varlen `.fct1(.gz)` with exact `old_logp` and `plan_probs`."""
     if not G_by_turn:
         return []
     raw = gzip.open(fct1_path, "rb").read() if str(fct1_path).endswith(".gz") else fct1_path.read_bytes()
@@ -616,9 +665,11 @@ def parse_fct1_with_returns(
     n_bytes = len(mv)
     if n_bytes < bm._HDR.size:
         return []
-    magic, ver, dw, dc, fdtype, _ = bm._HDR.unpack_from(mv, 0)
+    magic, ver, dw, dc, fdtype, flags = bm._HDR.unpack_from(mv, 0)
     if magic != bm.FCT1_MAGIC or ver != bm.FCT1_VERSION or dw != bm.D_WORLD_IN or dc != bm.D_CAND_IN:
         return []
+    is_varlen = (int(flags) & FCT1_FLAG_VARLEN_WORLD) != 0
+    ptr_sz = 2 if is_varlen else 1
     is_fp16 = fdtype == bm.FCT1_DTYPE_FP16
     f_dt = np.dtype("<f2") if is_fp16 else np.dtype("<f4")
     f_sz = 2 if is_fp16 else 4
@@ -634,29 +685,35 @@ def parse_fct1_with_returns(
         (ftype,) = bm._FTYPE.unpack_from(mv, pos)
         pos += 4
         if ftype == bm.FCT1_FRAME_WORLD:
-            if pos + bm._WMETA.size + bm._WORLD_FIXED_TAIL > n_bytes:
+            if pos + bm._WMETA.size > n_bytes:
                 break
-            w_epoch, turn, seat, map_w, map_h, wrap_x, _na, has_mp, _ = bm._WMETA.unpack_from(mv, pos)
+            w_epoch, turn, seat, map_w, map_h, wrap_x, _na, has_mp, l_world_byte = bm._WMETA.unpack_from(mv, pos)
             pos += bm._WMETA.size
-            mask_u8 = np.frombuffer(mv, dtype=np.uint8, count=bm.L_WORLD, offset=pos + bm.L_WORLD)
+            l_w = int(l_world_byte) if (is_varlen and int(l_world_byte) in VALID_WORLD_BUCKETS) else bm.L_WORLD
+            hex_qr_bytes = l_w * 4
+            rel_packed_bytes = (l_w * l_w + 3) // 4
+            world_fixed_tail = l_w + l_w + hex_qr_bytes + rel_packed_bytes
+            if pos + world_fixed_tail > n_bytes:
+                break
+            mask_u8 = np.frombuffer(mv, dtype=np.uint8, count=l_w, offset=pos + l_w)
             n_active = int(np.count_nonzero(mask_u8))
             feat_bytes = n_active * bm.D_WORLD_IN * f_sz
             extra = mem_plan_bytes if has_mp != 0 else 0
-            if pos + bm._WORLD_FIXED_TAIL + feat_bytes + extra > n_bytes:
+            if pos + world_fixed_tail + feat_bytes + extra > n_bytes:
                 break
             if int(seat) != 0:
-                pos += bm._WORLD_FIXED_TAIL + feat_bytes + extra
+                pos += world_fixed_tail + feat_bytes + extra
                 continue
 
-            type_id = np.frombuffer(mv, dtype=np.uint8, count=bm.L_WORLD, offset=pos).copy()
-            pos += bm.L_WORLD
-            mask = (np.frombuffer(mv, dtype=np.uint8, count=bm.L_WORLD, offset=pos) != 0).copy()
-            pos += bm.L_WORLD
-            hex_qr = np.frombuffer(mv, dtype="<i2", count=bm.L_WORLD * 2, offset=pos).reshape(bm.L_WORLD, 2).copy()
-            pos += bm._HEX_QR_BYTES
-            rel_packed = np.frombuffer(mv, dtype=np.uint8, count=bm._REL_PACKED_BYTES, offset=pos).copy()
-            pos += bm._REL_PACKED_BYTES
-            feat = np.zeros((bm.L_WORLD, bm.D_WORLD_IN), dtype=np.float16)
+            type_id = np.frombuffer(mv, dtype=np.uint8, count=l_w, offset=pos).copy()
+            pos += l_w
+            mask = (np.frombuffer(mv, dtype=np.uint8, count=l_w, offset=pos) != 0).copy()
+            pos += l_w
+            hex_qr = np.frombuffer(mv, dtype="<i2", count=l_w * 2, offset=pos).reshape(l_w, 2).copy()
+            pos += hex_qr_bytes
+            rel_packed = np.frombuffer(mv, dtype=np.uint8, count=rel_packed_bytes, offset=pos).copy()
+            pos += rel_packed_bytes
+            feat = np.zeros((l_w, bm.D_WORLD_IN), dtype=np.float16)
             if n_active > 0:
                 av = np.frombuffer(mv, dtype=f_dt, count=n_active * bm.D_WORLD_IN, offset=pos)
                 feat[mask] = av.astype(np.float16, copy=False).reshape(n_active, bm.D_WORLD_IN)
@@ -671,6 +728,7 @@ def parse_fct1_with_returns(
                 pos += extra
             eff_map_w = int(map_w) if (wrap_x != 0 and map_w > 0) else 0
             w_entry: Dict[str, Any] = {
+                "world_len": l_w,
                 "world_feat": feat,
                 "world_type": type_id,
                 "world_mask": mask,
@@ -691,7 +749,7 @@ def parse_fct1_with_returns(
             ) = bm._DMETA.unpack_from(mv, pos)
             pos += bm._DMETA.size
             k = int(num_cands)
-            cands_bytes = k * (1 + 1 + 4 + bm.D_CAND_IN * f_sz)
+            cands_bytes = k * (1 + ptr_sz + 4 + bm.D_CAND_IN * f_sz)
             if pos + act_feat_bytes + cands_bytes > n_bytes:
                 break
             if int(seat) != 0 or k < 2 or k > bm.MAX_CANDS or chosen_idx < 0 or chosen_idx >= k:
@@ -713,8 +771,12 @@ def parse_fct1_with_returns(
             pos += act_feat_bytes
             cv = np.frombuffer(mv, dtype=np.uint8, count=k, offset=pos).copy()
             pos += k
-            cp = np.frombuffer(mv, dtype=np.int8, count=k, offset=pos).copy()
-            pos += k
+            if is_varlen:
+                cp = np.frombuffer(mv, dtype="<i2", count=k, offset=pos).astype(np.int16, copy=True)
+                pos += k * 2
+            else:
+                cp = np.frombuffer(mv, dtype=np.int8, count=k, offset=pos).astype(np.int16, copy=True)
+                pos += k
             cr = np.frombuffer(mv, dtype="<i2", count=k * 2, offset=pos).reshape(k, 2).copy()
             pos += k * 4
             cf = np.frombuffer(mv, dtype=f_dt, count=k * bm.D_CAND_IN, offset=pos).astype(np.float16).reshape(k, bm.D_CAND_IN).copy()
@@ -772,10 +834,12 @@ def build_engine_env(
         "MKL_NUM_THREADS": "1",
     }
     env.update(ENGINE_PROFILES[prof]["env"])
-    if prof in ("v25", "v25_2", "v25_3"):
+    if prof in ("v25", "v25_2", "v25_3", "v26_varlen"):
         env["CIV5_FC_V25_NAVAL_ECON"] = "1"
-    if prof in ("v25_2", "v25_3"):
+    if prof in ("v25_2", "v25_3", "v26_varlen"):
         env["CIV5_FC_V25_SAFE_EMERG_SS"] = "0"
+    if prof == "v26_varlen":
+        env["CIV5_FC_VARLEN_WORLD"] = "1"
     if include_mimalloc and os.path.exists(MIMALLOC_SO_PATH):
         env["LD_PRELOAD"] = MIMALLOC_SO_PATH
         env["MIMALLOC_ALLOW_LARGE_OS_PAGES"] = "1"
@@ -935,17 +999,26 @@ def pack_31key_batch_npz(
     *,
     max_cands: int = 64,
 ) -> Dict[str, Any]:
-    """Pack decision samples into exact 31-key `K=64` `.npz` schema atomically + validate behavior logp."""
+    """Pack decision samples into exact 31-key (+ varlen `world_len`) `K=64` `.npz` schema atomically + validate behavior logp."""
     n = len(samples)
     if n <= 0:
         raise ValueError("Cannot pack empty sample list into 31-key batch.npz")
     k_width = int(max_cands)
 
-    wf = np.zeros((n, bm.L_WORLD, bm.D_WORLD_IN), dtype=np.float16)
-    wt = np.zeros((n, bm.L_WORLD), dtype=np.uint8)
-    wm = np.zeros((n, bm.L_WORLD), dtype=np.bool_)
-    wqr = np.zeros((n, bm.L_WORLD, 2), dtype=np.int16)
-    wrel_p = np.zeros((n, bm._REL_PACKED_BYTES), dtype=np.uint8)
+    l_max = bm.L_WORLD
+    for s in samples:
+        w_s = s["w"]
+        l_s = int(w_s.get("world_len", int(np.asarray(w_s["world_feat"]).shape[0])))
+        if l_s > l_max:
+            l_max = l_s
+    rel_packed_max_bytes = (l_max * l_max + 3) // 4
+
+    wf = np.zeros((n, l_max, bm.D_WORLD_IN), dtype=np.float16)
+    wt = np.zeros((n, l_max), dtype=np.uint8)
+    wm = np.zeros((n, l_max), dtype=np.bool_)
+    wqr = np.full((n, l_max, 2), -1, dtype=np.int16)
+    wrel_p = np.zeros((n, rel_packed_max_bytes), dtype=np.uint8)
+    world_len = np.empty((n,), dtype=np.int16)
     mp = np.zeros((n, bm.D_MEM), dtype=np.float16)
     plan_p = np.zeros((n, bm.N_PLANS), dtype=np.float32)
 
@@ -955,7 +1028,7 @@ def pack_31key_batch_npz(
 
     cf = np.zeros((n, k_width, bm.D_CAND_IN), dtype=np.float16)
     cv = np.zeros((n, k_width), dtype=np.uint8)
-    cp = np.full((n, k_width), -1, dtype=np.int8)
+    cp = np.full((n, k_width), -1, dtype=np.int16)
     cr = np.zeros((n, k_width, 2), dtype=np.int16)
     cm = np.zeros((n, k_width), dtype=np.bool_)
 
@@ -977,13 +1050,24 @@ def pack_31key_batch_npz(
     off_out = np.zeros((n,), dtype=np.int8)
     dec_id = np.zeros((n,), dtype=np.int64)
 
+    rel_pad_cache: Dict[int, np.ndarray] = {}
     for i, s in enumerate(samples):
         w = s["w"]
-        wf[i] = w["world_feat"]
-        wt[i] = w["world_type"]
-        wm[i] = w["world_mask"]
-        wqr[i] = w["world_hex_qr"]
-        wrel_p[i] = w["world_rel_packed"]
+        l_i = int(w.get("world_len", int(np.asarray(w["world_feat"]).shape[0])))
+        world_len[i] = l_i
+        wf[i, :l_i] = w["world_feat"]
+        wt[i, :l_i] = w["world_type"]
+        wm[i, :l_i] = w["world_mask"]
+        wqr[i, :l_i] = w["world_hex_qr"]
+        if l_i == l_max:
+            wrel_p[i] = w["world_rel_packed"]
+        else:
+            wid = id(w)
+            padded_rel = rel_pad_cache.get(wid)
+            if padded_rel is None:
+                padded_rel = _pad_rel_packed_2bit(w["world_rel_packed"], l_i, l_max)
+                rel_pad_cache[wid] = padded_rel
+            wrel_p[i] = padded_rel
         mp[i] = w["mem_prev"]
         pp_i = s.get("plan_probs", w.get("plan_probs"))
         if pp_i is not None:
@@ -996,7 +1080,7 @@ def pack_31key_batch_npz(
         k = min(k_width, int(s["k"]))
         cf[i, :k] = s["cand_feat"][:k]
         cv[i, :k] = s["cand_verb"][:k]
-        cp[i, :k] = s["cand_ptr"][:k]
+        cp[i, :k] = np.asarray(s["cand_ptr"][:k], dtype=np.int16)
         cr[i, :k] = s["cand_rel_qr"][:k]
         cm[i, :k] = True
 
@@ -1049,6 +1133,7 @@ def pack_31key_batch_npz(
         "turn_reward": turn_rew,
         "world_feat": wf,
         "world_hex_qr": wqr,
+        "world_len": world_len,
         "world_mask": wm,
         "world_rel_packed": wrel_p,
         "world_type": wt,
@@ -1082,10 +1167,14 @@ def pack_31key_batch_npz(
         "path": str(out_path),
         "n_samples": n,
         "max_k": k_width,
+        "max_world_len": l_max,
         "keys_31_verified": True,
         "size_mb": round(out_path.stat().st_size / (1024 * 1024), 2),
         "behavior_old_logp": beh_proof,
     }
+
+
+pack_rl_batch_npz = pack_31key_batch_npz
 
 
 def _discover_lua_flags(lua_root: Path) -> List[str]:

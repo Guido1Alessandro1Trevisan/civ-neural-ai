@@ -49,7 +49,7 @@
 
 ## 5. Known Limitations & Empirical Lessons
 
-Documented in [`experiments/hypotheses.jsonl`](../experiments/hypotheses.jsonl) and enforced by `scripts/fc_taste.py`:
+Documented in [`experiments/hypotheses.jsonl`](../experiments/hypotheses.jsonl) and [`docs/research_program.md`](research_program.md):
 
 - **Early Deity Survival (`CapL`):** Against Deity starting advantages, early military defense and settle safety remain the primary bottleneck on Pangaea and Continents.
 - **Long-Horizon Space Closing:** Low discount factors (`gamma <= 0.992`) wash out Turn-250+ Apollo/Spaceship rewards; `gamma = 0.9985` + SMDP `[PLAN]` PG and clean macro banks are required to preserve Turn-0 Space launches.

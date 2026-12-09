@@ -143,41 +143,25 @@ def test_expired_ttl_reaps_gate_and_unblocks_watchdog(tmp_path: Path) -> None:
     assert reaped["running"] == []
     assert len(reaped["queued"]) == 1
 
-    # Verify watchdog fires PROMOTION_QUEUE_IDLE instead of staying deadlocked
+    # Verify pure infra guard reaps stale gate on run_once without interrupting live controller
     cfg = harness.HarnessConfig(
+        repo_dir=tmp_path,
         ledger_path=tmp_path / "l.jsonl",
         claims_dir=tmp_path / "claims",
         queue_path=q,
         state_path=tmp_path / "s.json",
         decisions_path=tmp_path / "d.jsonl",
     )
-    snap = harness.LabSnapshot(
-        now_ts=now + 1805.0,
-        total_virgin_gates=2,
-        failed_virgin_gates=1,
-        recent_zero_promo_streak=1,
-        minutes_since_last_promotion=30.0,
-        screens_per_hr=6.0,
-        virgin_evals_per_hr=1.0,
-        total_spend_usd=10.0,
-        running_cpu_vms=["v1"],
-        terminated_cpu_vms=[],
-        unclaimed_idle_vms=[],
-        active_claims={},
-        running_gpu_vms=[],
-        queued_candidates=reaped["queued"],
-        running_gates=reaped["running"],
-        active_subagents=4,
-        active_tasks=1,
-        controller_idle_at_prompt=False,
-        has_queued_messages=False,
-    )
-    trigs = harness.evaluate_triggers(
-        snap,
-        {"last_fired": {"COUNCIL_BACKSTOP": now + 1800.0}, "last_audited_failed_gates": 1},
+    coord.transition_candidate(q, "cand_ttl", "running_virgin", owner="track6", pid=os.getpid(), ttl_sec=1800.0, now_ts=now)
+    res = harness.run_once(
         cfg,
+        now_ts=now + 1805.0,
+        list_vms_fn=lambda _c: [],
+        alive_fn=lambda _s: True,
+        free_gb_override=100.0,
     )
-    assert [t["kind"] for t in trigs] == ["PROMOTION_QUEUE_IDLE"]
+    assert res["requeued_gates"] == ["cand_ttl"]
+    assert res["restarted"] is False
 
 
 def test_legacy_running_gate_without_expires_ts_reaped_by_default_ttl(tmp_path: Path) -> None:
@@ -452,6 +436,10 @@ def test_fleet_claims_exhausted_starts_and_stops_zero_vms(
 
 def test_agents_md_points_to_institutional_memory() -> None:
     agents_md = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    assert "docs/research_program.md" in agents_md
+    assert "runs/experiments.jsonl" in agents_md
+    assert "runs/BOARD.md" in agents_md
+    assert "runs/HANDOFF.md" in agents_md
     assert "docs/controller_harness.md" in agents_md
     assert "runs/candidates.jsonl" in agents_md
     assert "experiments/hypotheses.jsonl" in agents_md

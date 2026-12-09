@@ -14,6 +14,7 @@ Covers:
 """
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import struct
@@ -762,6 +763,317 @@ class TestVarlenCppPythonParity(unittest.TestCase):
                 self.assertLess(diff_mem, 1e-4, f"L={L} mem_next max diff={diff_mem:.2e}")
                 self.assertLess(diff_plan, 1e-4, f"L={L} plan_probs max diff={diff_plan:.2e}")
                 self.assertLess(diff_logits, 1e-4, f"L={L} logits max diff={diff_logits:.2e}")
+
+
+def _write_synthetic_varlen_fct1(
+    path: Path,
+    *,
+    world_lens: Tuple[int, ...] = (64, 192),
+    high_ptr: int = 185,
+) -> Dict[int, Dict[str, np.ndarray]]:
+    """Write a byte-exact `flags=1` (`FCT1_FLAG_VARLEN_WORLD`) FP16 `.fct1` matching `CivFullControlNet.h`."""
+    hdr = struct.Struct("<6I")
+    ftype_s = struct.Struct("<I")
+    wmeta = struct.Struct("<Iii2h4B")
+    dmeta = struct.Struct("<2i4BI4h2f")
+
+    rng = np.random.default_rng(202609)
+    expected: Dict[int, Dict[str, np.ndarray]] = {}
+    with open(path, "wb") as fp:
+        # FCT1Header: magic="FCT1", version=1, d_w=24, d_cand=16, feat_dtype=1 (FP16), reserved=1 (VARLEN)
+        fp.write(hdr.pack(0x31544346, 1, D_WORLD_IN, D_CAND_IN, 1, 1))
+        for epoch_idx, L in enumerate(world_lens, start=1):
+            n_act = L - 2
+            type_id = rng.integers(3, 10, size=(L,), dtype=np.uint8)
+            type_id[0], type_id[1], type_id[2] = 0, 1, 2
+            mask = np.zeros((L,), dtype=np.uint8)
+            mask[:n_act] = 1
+            hex_qr = rng.integers(0, 40, size=(L, 2), dtype=np.int16)
+            hex_qr[:3] = -1
+            hex_qr[n_act:] = -1
+            rel_mat = rng.integers(0, 4, size=(L, L), dtype=np.uint8)
+            flat = rel_mat.reshape(-1)
+            rel_bytes = (L * L) // 4
+            rel_packed = (
+                (flat[0::4] & 0x03)
+                | ((flat[1::4] & 0x03) << 2)
+                | ((flat[2::4] & 0x03) << 4)
+                | ((flat[3::4] & 0x03) << 6)
+            ).astype(np.uint8)
+            assert rel_packed.size == rel_bytes
+
+            feat_full = np.zeros((L, D_WORLD_IN), dtype=np.float16)
+            feat_active = (rng.standard_normal((n_act, D_WORLD_IN)) * 0.25).astype(np.float16)
+            feat_full[mask != 0] = feat_active
+            mem_prev = (rng.standard_normal((D_MEM,)) * 0.1).astype(np.float16)
+            plan_p = np.full((N_PLANS,), 1.0 / N_PLANS, dtype=np.float16)
+
+            # Frame 1: WORLD
+            fp.write(ftype_s.pack(1))
+            fp.write(wmeta.pack(epoch_idx, epoch_idx * 10, 0, 66, 42, 1, n_act, 1, L))
+            fp.write(type_id.tobytes())
+            fp.write(mask.tobytes())
+            fp.write(hex_qr.astype("<i2").tobytes())
+            fp.write(rel_packed.tobytes())
+            fp.write(feat_active.astype("<f2").tobytes())
+            fp.write(mem_prev.astype("<f2").tobytes())
+            fp.write(plan_p.astype("<f2").tobytes())
+
+            # Frame 2: DECISION (K=6 candidates; for L=192 include cand_ptr=high_ptr=185!)
+            K = 6
+            act_feat = (rng.standard_normal((D_ACT_IN,)) * 0.2).astype(np.float16)
+            cand_verb = rng.integers(0, N_VERBS, size=(K,), dtype=np.uint8)
+            cand_ptr = np.array(
+                [-1, high_ptr if L >= 192 else 45, 3, 10, (L - 5), 0],
+                dtype=np.int16,
+            )
+            cand_rel_qr = rng.integers(-4, 5, size=(K, 2), dtype=np.int16)
+            cand_feat = (rng.standard_normal((K, D_CAND_IN)) * 0.2).astype(np.float16)
+
+            fp.write(ftype_s.pack(2))
+            fp.write(
+                dmeta.pack(
+                    epoch_idx * 10,  # turn
+                    0,               # seat
+                    1,               # sub_id (CITY_PRODUCTION -> 100% kept)
+                    0,               # is_teacher
+                    0,               # origin_code
+                    K,               # num_cands
+                    epoch_idx,       # world_epoch_id
+                    12,              # act_q
+                    18,              # act_r
+                    1,               # chosen_idx (points at high_ptr=185 for L=192!)
+                    0,               # reserved
+                    -1.25,           # log_prob
+                    0.42,            # value_est
+                )
+            )
+            fp.write(act_feat.astype("<f2").tobytes())
+            fp.write(cand_verb.tobytes())
+            fp.write(cand_ptr.astype("<i2").tobytes())
+            fp.write(cand_rel_qr.astype("<i2").tobytes())
+            fp.write(cand_feat.astype("<f2").tobytes())
+
+            expected[L] = {
+                "feat": feat_full,
+                "mask": mask != 0,
+                "rel_mat": rel_mat,
+                "cand_ptr": cand_ptr,
+            }
+    return expected
+
+
+class TestVarlenRLPlumbing(unittest.TestCase):
+    def test_v26_varlen_profile_and_fct1_roundtrip_no_int8_overflow(self) -> None:
+        scripts_dir = str(_REPO_ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import fc_online_actor_worker as actor_worker
+        import fc_real_bnw_rl as bnw_rl
+
+        # 1. Verify v26_varlen profile exports CIV5_FC_VARLEN_WORLD=1 + all v25_3 flags
+        self.assertIn("v26_varlen", actor_worker.VALID_ENGINE_PROFILES)
+        self.assertIn("v26_varlen", actor_worker.ENGINE_PROFILE_ENVS)
+        self.assertEqual(
+            actor_worker.resolve_engine_profile("auto", binary="/home/guido/civ/runs/bin/civ5-headless-fc-pure-v26_varlen-avx2"),
+            "v26_varlen",
+        )
+        env_v26 = actor_worker.build_engine_env("v26_varlen", include_mimalloc=False)
+        self.assertEqual(env_v26["CIV5_FC_VARLEN_WORLD"], "1")
+        for k, v in actor_worker.ENGINE_PROFILE_ENVS["v25_3"].items():
+            self.assertEqual(env_v26[k], v, f"v26_varlen missing v25_3 flag {k}")
+
+        # 2. Round-trip flags=1 varlen .fct1 (L=64 + L=192 with cand_ptr=185) through BOTH parsers & packers
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fct1_path = tmp / "varlen_192.fct1"
+            expected = _write_synthetic_varlen_fct1(fct1_path, world_lens=(64, 192), high_ptr=185)
+            g_by_turn = {10: 0.4, 20: 0.8}
+
+            for label, mod in (("actor_worker", actor_worker), ("bnw_rl", bnw_rl)):
+                recs = mod.parse_fct1_with_returns(
+                    fct1_path,
+                    g_by_turn,
+                    seed=1_900_001,
+                    unit_order_keep_prob=1.0,
+                    micro_keep_prob=1.0,
+                    rng=np.random.default_rng(7),
+                )
+                self.assertEqual(len(recs), 2, f"{label} should parse both varlen decisions")
+                self.assertEqual(int(recs[0]["w"]["world_len"]), 64)
+                self.assertEqual(int(recs[1]["w"]["world_len"]), 192)
+                self.assertEqual(recs[1]["cand_ptr"].dtype, np.int16)
+                # CRITICAL: cand_ptr=185 MUST NOT wrap to int8(-71)!
+                self.assertEqual(int(recs[1]["cand_ptr"][1]), 185)
+                self.assertNotEqual(int(recs[1]["cand_ptr"][1]), -71)
+
+                for idx_r, r in enumerate(recs):
+                    r["turn_reward"] = 0.2
+                    r["done"] = (idx_r == len(recs) - 1)
+                    r["episode_id"] = 777
+                    r["diff_id"] = 0
+                    r["cap_risk_20t_label"] = 0.0
+                    r["cap_risk_20t_valid"] = True
+                    r["cf_group_id"] = 100 + idx_r
+                    r["cf_score"] = 0.8
+                    r["official_outcome"] = 1
+                    r["decision_id"] = 1000 + idx_r
+
+                npz_path = tmp / f"{label}_batch.npz"
+                meta = mod.pack_rl_batch_npz(recs, npz_path, max_cands=64)
+                self.assertEqual(meta["max_world_len"], 192)
+                with np.load(npz_path, allow_pickle=False) as z:
+                    self.assertIn("world_len", z.files)
+                    self.assertEqual(z["world_len"].dtype, np.int16)
+                    self.assertEqual(z["world_len"].tolist(), [64, 192])
+                    self.assertEqual(z["world_feat"].shape, (2, 192, D_WORLD_IN))
+                    self.assertEqual(z["world_mask"].shape, (2, 192))
+                    self.assertEqual(z["world_rel_packed"].shape, (2, (192 * 192 + 3) // 4))
+                    self.assertEqual(z["cand_ptr"].dtype, np.int16)
+                    self.assertEqual(int(z["cand_ptr"][1, 1]), 185)
+                    self.assertTrue(bool(z["world_mask"][1, 185]))
+                    self.assertFalse(bool(z["world_mask"][0, 64]))
+                    # Verify 2-bit relation unpacking matches BOTH padded L=64 and native L=192 worlds!
+                    unp_64 = bnw_rl._unpack_rel_2bit_varlen_gpu(
+                        torch.from_numpy(z["world_rel_packed"][0:1]), l_src=192, l_trim=64
+                    )[0].numpy()
+                    np.testing.assert_array_equal(unp_64, expected[64]["rel_mat"])
+                    unp_192 = bnw_rl._unpack_rel_2bit_varlen_gpu(
+                        torch.from_numpy(z["world_rel_packed"][1:2]), l_src=192, l_trim=192
+                    )[0].numpy()
+                    np.testing.assert_array_equal(unp_192, expected[192]["rel_mat"])
+
+    def test_fc_real_bnw_rl_ppo_and_bptt_step_on_l192_high_cand_ptr(self) -> None:
+        scripts_dir = str(_REPO_ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import fc_real_bnw_rl as bnw_rl
+
+        torch.manual_seed(123)
+        model = PureCivFormer(
+            d_model=64,
+            n_heads=4,
+            world_layers=2,
+            action_layers=1,
+            d_ffn_world=128,
+            d_ffn_action=128,
+            l_world=64,
+        )
+        model.eval()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            init_cvfc = tmp / "init.cvfc"
+            export_cvfc_binary(model, init_cvfc)
+
+            # Build synthetic 16-row batch (2 episodes x 8 turns): ep 0 uses L=64, ep 1 uses L=192 with cand_ptr=185!
+            n_eps, n_turns = 2, 8
+            N = n_eps * n_turns
+            L_max = 192
+            K = 8
+            rng = np.random.default_rng(321)
+
+            wf = np.zeros((N, L_max, D_WORLD_IN), dtype=np.float16)
+            wt = np.zeros((N, L_max), dtype=np.uint8)
+            wm = np.zeros((N, L_max), dtype=np.bool_)
+            wqr = np.full((N, L_max, 2), -1, dtype=np.int16)
+            wrel_p = np.zeros((N, (L_max * L_max) // 4), dtype=np.uint8)
+            world_len = np.empty((N,), dtype=np.int16)
+            mp = np.zeros((N, D_MEM), dtype=np.float16)
+            af = (rng.standard_normal((N, D_ACT_IN)) * 0.2).astype(np.float16)
+            aqr = rng.integers(0, 30, size=(N, 2), dtype=np.int16)
+            sid = np.ones((N,), dtype=np.uint8)
+            cf = (rng.standard_normal((N, K, D_CAND_IN)) * 0.2).astype(np.float16)
+            cv = rng.integers(0, N_VERBS, size=(N, K), dtype=np.uint8)
+            cp = np.full((N, K), -1, dtype=np.int16)
+            cr = rng.integers(-4, 5, size=(N, K, 2), dtype=np.int16)
+            cm = np.ones((N, K), dtype=np.bool_)
+            chosen = np.ones((N,), dtype=np.int16)
+            old_lp = np.full((N,), -math.log(K), dtype=np.float32)
+            ret = np.linspace(0.2, 1.2, N, dtype=np.float32)
+            turn_rew = np.full((N,), 0.1, dtype=np.float32)
+            dones = np.zeros((N,), dtype=np.bool_)
+            ep_ids = np.repeat(np.arange(1, n_eps + 1, dtype=np.int64), n_turns)
+            seeds = np.repeat(np.array([1_910_001, 1_910_002], dtype=np.int32), n_turns)
+            turns = np.tile(np.arange(n_turns, dtype=np.int16), n_eps)
+
+            for i in range(N):
+                is_large = int(ep_ids[i]) == 2
+                l_i = 192 if is_large else 64
+                world_len[i] = l_i
+                n_act = l_i - 4
+                wf[i, :n_act] = (rng.standard_normal((n_act, D_WORLD_IN)) * 0.2).astype(np.float16)
+                wt_i = rng.integers(3, 10, size=(l_i,), dtype=np.uint8)
+                wt_i[:3] = [0, 1, 2]
+                wt[i, :l_i] = wt_i
+                wm[i, :n_act] = True
+                wqr[i, 3:n_act] = rng.integers(0, 30, size=(n_act - 3, 2), dtype=np.int16)
+                rel_mat = np.full((L_max, L_max), 3, dtype=np.uint8)
+                rel_mat[:l_i, :l_i] = rng.integers(0, 4, size=(l_i, l_i), dtype=np.uint8)
+                flat = rel_mat.reshape(-1)
+                wrel_p[i] = (
+                    (flat[0::4] & 0x03)
+                    | ((flat[1::4] & 0x03) << 2)
+                    | ((flat[2::4] & 0x03) << 4)
+                    | ((flat[3::4] & 0x03) << 6)
+                ).astype(np.uint8)
+                cp[i, 0] = -1
+                cp[i, 1] = 185 if is_large else 42  # Exercises ptr=185 > 127!
+                cp[i, 2:] = np.arange(3, 3 + K - 2, dtype=np.int16)
+                dones[i] = (int(turns[i]) == n_turns - 1)
+
+            batch_npz = tmp / "varlen_train.npz"
+            np.savez(
+                batch_npz,
+                world_feat=wf,
+                world_type=wt,
+                world_mask=wm,
+                world_hex_qr=wqr,
+                world_rel_packed=wrel_p,
+                world_len=world_len,
+                mem_prev=mp,
+                act_feat=af,
+                act_qr=aqr,
+                sub_id=sid,
+                cand_feat=cf,
+                cand_verb=cv,
+                cand_ptr=cp,
+                cand_rel_qr=cr,
+                cand_mask=cm,
+                chosen_idx=chosen,
+                old_logp=old_lp,
+                returns=ret,
+                turn_reward=turn_rew,
+                done=dones,
+                episode_id=ep_ids,
+                map_w=np.full((N,), 66, dtype=np.int16),
+                seed=seeds,
+                turn=turns,
+                diff_id=np.zeros((N,), dtype=np.uint8),
+            )
+
+            # Run BOTH single-step PPO (bptt_len=1) and recurrent BPTT PPO (bptt_len=4, burn_in=1)
+            for bptt_len, burn_in in ((1, 0), (4, 1)):
+                out_cvfc = tmp / f"out_bptt{bptt_len}.cvfc"
+                metrics_p = tmp / f"metrics_bptt{bptt_len}.json"
+                rc = bnw_rl.main(
+                    [
+                        "train",
+                        "--init-cvfc", str(init_cvfc),
+                        "--rl-batch", str(batch_npz),
+                        "--bptt-len", str(bptt_len),
+                        "--bptt-burn-in", str(burn_in),
+                        "--epochs", "1",
+                        "--minibatch-size", "8",
+                        "--lr", "2e-5",
+                        "--seed", "42",
+                        "--out-cvfc", str(out_cvfc),
+                        "--metrics-json", str(metrics_p),
+                    ]
+                )
+                self.assertEqual(rc, 0, f"cmd_train failed for L=192 bptt_len={bptt_len}")
+                self.assertTrue(out_cvfc.is_file())
+                self.assertTrue(metrics_p.is_file())
 
 
 if __name__ == "__main__":

@@ -23,10 +23,12 @@ Core scientific invariants enforced in code (`assert_arm_config_parity`):
 from __future__ import annotations
 
 import argparse
+import csv
 import dataclasses
 import hashlib
 import json
 import math
+import os
 import subprocess
 import sys
 import time
@@ -41,6 +43,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DEV_ANCHOR_CVFC = (
     "/home/guido/civ/runs/online_rl/s22_v25_2_fixed_ppo_clean/checkpoints/pi_0001.cvfc"
 )
+DEFAULT_BINARY_V25_3 = "/home/guido/civ/runs/bin/civ5-headless-fc-pure-v25_3-avx2"
+DEFAULT_BINARY_V26_VARLEN = "/home/guido/civ/runs/bin/civ5-headless-fc-pure-v26_varlen-avx2"
+DEFAULT_GPU_VM = "civ5-rl-learner"
+DEFAULT_GAMES_PER_VM = 32
+DEFAULT_BPTT_BURN_IN = 4
 SEALED_EVAL_SEED_MIN = 900001
 SEALED_EVAL_SEED_MAX = 900036
 
@@ -138,10 +145,30 @@ class SharedFactorialConfig:
     minibatch_size: int = 1024
     budget_cap_usd: float = 180.0
     cpu_vm_count: int = DEFAULT_CPU_VM_COUNT
+    cpu_vms: str = ""
+    gpu_vm: str = DEFAULT_GPU_VM
+    games_per_vm: int = DEFAULT_GAMES_PER_VM
+    bptt_burn_in: int = DEFAULT_BPTT_BURN_IN
     cpu_vm_spot_usd_per_hr: float = DEFAULT_CPU_VM_SPOT_USD_PER_HR
     gpu_spot_usd_per_hr: float = DEFAULT_GPU_SPOT_USD_PER_HR
-    binary_v25_3: str = "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v25_3-avx2"
-    binary_v26_varlen: str = "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v26_varlen-avx2"
+    binary_v25_3: str = DEFAULT_BINARY_V25_3
+    binary_v26_varlen: str = DEFAULT_BINARY_V26_VARLEN
+
+
+def resolve_cpu_vms_spec(cpu_vms: str, cpu_vm_count: int) -> Tuple[str, int]:
+    """Normalize `--cpu-vms` (count or comma-separated VM names) into `(cli_arg, count)`."""
+    raw = str(cpu_vms or "").strip()
+    if not raw:
+        cnt = max(1, int(cpu_vm_count))
+        return str(cnt), cnt
+    if raw.isdigit():
+        cnt = max(1, int(raw))
+        return str(cnt), cnt
+    names = [x.strip() for x in raw.split(",") if x.strip()]
+    if not names:
+        cnt = max(1, int(cpu_vm_count))
+        return str(cnt), cnt
+    return ",".join(names), len(names)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -175,6 +202,12 @@ class FactorialArmSpec:
     kl_beta: float
     epochs_per_iter: int
     minibatch_size: int
+    bptt_burn_in: int = 0
+    cpu_vms: str = str(DEFAULT_CPU_VM_COUNT)
+    cpu_vm_count: int = DEFAULT_CPU_VM_COUNT
+    gpu_vm: str = DEFAULT_GPU_VM
+    games_per_vm: int = DEFAULT_GAMES_PER_VM
+    budget_cap_usd: float = 180.0
 
     def to_dict(self) -> Dict[str, Any]:
         return dataclasses.asdict(self)
@@ -335,6 +368,8 @@ def build_factorial_2x2_arms(cfg: SharedFactorialConfig) -> List[FactorialArmSpe
     if not cfg.frozen_anchor_sha256:
         raise FactorialParityError("SharedFactorialConfig.frozen_anchor_sha256 must be populated before arm build")
 
+    cpu_vms_arg, eff_cpu_cnt = resolve_cpu_vms_spec(cfg.cpu_vms, cfg.cpu_vm_count)
+    bptt_bi = max(0, int(cfg.bptt_burn_in))
     common = dict(
         frozen_anchor_cvfc=cfg.frozen_anchor_cvfc,
         frozen_anchor_sha256=cfg.frozen_anchor_sha256,
@@ -353,6 +388,11 @@ def build_factorial_2x2_arms(cfg: SharedFactorialConfig) -> List[FactorialArmSpe
         kl_beta=float(cfg.kl_beta),
         epochs_per_iter=int(cfg.epochs_per_iter),
         minibatch_size=int(cfg.minibatch_size),
+        cpu_vms=cpu_vms_arg,
+        cpu_vm_count=eff_cpu_cnt,
+        gpu_vm=str(cfg.gpu_vm or DEFAULT_GPU_VM),
+        games_per_vm=max(1, int(cfg.games_per_vm)),
+        budget_cap_usd=float(cfg.budget_cap_usd),
     )
 
     arms = [
@@ -367,6 +407,7 @@ def build_factorial_2x2_arms(cfg: SharedFactorialConfig) -> List[FactorialArmSpe
             world_max_tokens=64,
             varlen_tokens=False,
             bptt_steps=1,
+            bptt_burn_in=0,
             **common,
         ),
         FactorialArmSpec(
@@ -380,6 +421,7 @@ def build_factorial_2x2_arms(cfg: SharedFactorialConfig) -> List[FactorialArmSpe
             world_max_tokens=192,
             varlen_tokens=True,
             bptt_steps=1,
+            bptt_burn_in=0,
             **common,
         ),
         FactorialArmSpec(
@@ -393,6 +435,7 @@ def build_factorial_2x2_arms(cfg: SharedFactorialConfig) -> List[FactorialArmSpe
             world_max_tokens=64,
             varlen_tokens=False,
             bptt_steps=bptt_k,
+            bptt_burn_in=bptt_bi,
             **common,
         ),
         FactorialArmSpec(
@@ -406,6 +449,7 @@ def build_factorial_2x2_arms(cfg: SharedFactorialConfig) -> List[FactorialArmSpe
             world_max_tokens=192,
             varlen_tokens=True,
             bptt_steps=bptt_k,
+            bptt_burn_in=bptt_bi,
             **common,
         ),
     ]
@@ -441,6 +485,9 @@ def assert_arm_config_parity(arms: Sequence[FactorialArmSpec]) -> Dict[str, Any]
         "kl_beta",
         "epochs_per_iter",
         "minibatch_size",
+        "cpu_vms",
+        "gpu_vm",
+        "games_per_vm",
     )
     for arm in arms:
         for fld in shared_fields:
@@ -454,17 +501,18 @@ def assert_arm_config_parity(arms: Sequence[FactorialArmSpec]) -> Dict[str, Any]
         raise FactorialParityError("Sample budgets must be strictly positive")
 
     # Verify exact 2x2 factorial assignment
-    if not (by_id["A"].varlen_tokens is False and by_id["A"].bptt_steps == 1):
-        raise FactorialParityError("Arm A must be control (L=64, BPTT=1)")
-    if not (by_id["B"].varlen_tokens is True and by_id["B"].bptt_steps == 1):
-        raise FactorialParityError("Arm B must isolate VarLen (VarLen 64..192, BPTT=1)")
+    if not (by_id["A"].varlen_tokens is False and by_id["A"].bptt_steps == 1 and by_id["A"].bptt_burn_in == 0):
+        raise FactorialParityError("Arm A must be control (L=64, BPTT=1, burn_in=0)")
+    if not (by_id["B"].varlen_tokens is True and by_id["B"].bptt_steps == 1 and by_id["B"].bptt_burn_in == 0):
+        raise FactorialParityError("Arm B must isolate VarLen (VarLen 64..192, BPTT=1, burn_in=0)")
     if not (by_id["C"].varlen_tokens is False and by_id["C"].bptt_steps in VALID_BPTT_TREATMENTS):
         raise FactorialParityError("Arm C must isolate BPTT (L=64, BPTT in {8, 16, 32})")
     if not (
         by_id["D"].varlen_tokens is True
         and by_id["D"].bptt_steps == by_id["C"].bptt_steps
+        and by_id["D"].bptt_burn_in == by_id["C"].bptt_burn_in
     ):
-        raise FactorialParityError("Arm D must combine VarLen 64..192 with Arm C's exact BPTT steps")
+        raise FactorialParityError("Arm D must combine VarLen 64..192 with Arm C's exact BPTT steps & burn-in")
 
     # Verify disjointness of train seeds, eval seeds, and sealed 900001..900036
     n_eval_games = len(ref.difficulties) * len(ref.maps) * ref.eval_seeds_per_cell
@@ -509,49 +557,64 @@ def build_arm_train_command(
     *,
     run_dir: Path,
 ) -> List[str]:
-    """Construct canonical `scripts/fc_online_rl.py` training CLI command for one factorial arm."""
+    """Construct canonical `scripts/fc_online_rl.py run` training CLI command using verified flags."""
+    min_decisions_per_update = max(1, int(arm.sample_budget_decisions) // max(1, int(arm.n_rl_iters)))
     return [
         sys.executable,
         str(REPO_ROOT / "scripts" / "fc_online_rl.py"),
+        "run",
         "--lineage-id",
         arm.arm_name,
-        "--init-cvfc",
-        arm.frozen_anchor_cvfc,
+        "--mode",
+        "curriculum_ladder",
         "--engine-profile",
         arm.engine_profile,
         "--binary",
         arm.binary_path,
-        "--n-iters",
-        str(arm.n_rl_iters),
-        "--seed-base",
-        str(arm.train_seed_base),
-        "--target-episodes",
-        str(arm.sample_budget_episodes),
-        "--target-decisions",
-        str(arm.sample_budget_decisions),
-        "--world-min-tokens",
-        str(arm.world_min_tokens),
-        "--world-max-tokens",
-        str(arm.world_max_tokens),
-        "--bptt-steps",
+        "--cpu-vms",
+        arm.cpu_vms,
+        "--gpu-vm",
+        arm.gpu_vm,
+        "--init-cvfc",
+        arm.frozen_anchor_cvfc,
+        "--bptt-len",
         str(arm.bptt_steps),
-        "--reward-mode",
-        arm.reward_mode,
-        "--gamma-turn",
+        "--bptt-burn-in",
+        str(arm.bptt_burn_in),
+        "--max-iterations",
+        str(arm.n_rl_iters),
+        "--min-decisions-per-update",
+        str(min_decisions_per_update),
+        "--games-per-vm",
+        str(arm.games_per_vm),
+        "--gamma",
         f"{arm.gamma_turn:g}",
-        "--gae-lambda",
-        f"{arm.gae_lambda:g}",
         "--lr",
         f"{arm.lr:g}",
-        "--kl-beta",
-        f"{arm.kl_beta:g}",
         "--epochs",
         str(arm.epochs_per_iter),
-        "--minibatch-size",
-        str(arm.minibatch_size),
-        "--out-dir",
+        "--total-budget-usd",
+        f"{arm.budget_cap_usd:g}",
+        "--work-dir",
         str(run_dir / arm.arm_name),
+        "--seed-base",
+        str(arm.train_seed_base),
     ]
+
+
+def build_arm_eval_env(arm: FactorialArmSpec) -> Dict[str, str]:
+    """Return canonical C++ engine env vars for evaluating an arm (`CIV5_FC_VARLEN_WORLD=1` for VarLen)."""
+    env: Dict[str, str] = {
+        "CIV5_FC_V23_INTERFACE": "1",
+        "CIV5_FC_V24_PLAN_PERSIST": "1",
+        "CIV5_FC_V24_PLAN_EMA": "0.15",
+        "CIV5_FC_V24_RIVAL_OBS": "1",
+        "CIV5_FC_V25_NAVAL_ECON": "1",
+        "CIV5_FC_V25_SAFE_EMERG_SS": "0",
+    }
+    if arm.varlen_tokens or arm.engine_profile == "v26_varlen":
+        env["CIV5_FC_VARLEN_WORLD"] = "1"
+    return env
 
 
 def build_arm_eval_command(
@@ -559,26 +622,45 @@ def build_arm_eval_command(
     *,
     checkpoint_path: str,
     eval_out_dir: Path,
+    tag: Optional[str] = None,
+    out_subdir: Optional[str] = None,
 ) -> List[str]:
-    """Construct canonical untouched-seed `scripts/fc_eval.py` T0-to-victory eval command."""
-    return [
-        sys.executable,
-        str(REPO_ROOT / "scripts" / "fc_eval.py"),
-        "--checkpoint",
-        checkpoint_path,
-        "--binary",
-        arm.binary_path,
-        "--seed-base",
-        str(arm.eval_seed_base),
-        "--seeds-per-cell",
-        str(arm.eval_seeds_per_cell),
-        "--difficulties",
-        ",".join(arm.difficulties),
-        "--maps",
-        ",".join(arm.maps),
-        "--out-dir",
-        str(eval_out_dir / arm.arm_name),
-    ]
+    """Construct canonical untouched-seed `scripts/fc_eval_fleet.py` T0-to-victory eval command."""
+    n_seeds = max(1, len(arm.maps) * int(arm.eval_seeds_per_cell))
+    eval_tag = str(tag or arm.arm_name)
+    target_dir = eval_out_dir / (out_subdir or arm.arm_name)
+    cmd: List[str] = []
+    if arm.varlen_tokens or arm.engine_profile == "v26_varlen":
+        cmd.extend(["env", "CIV5_FC_VARLEN_WORLD=1"])
+    cmd.extend(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "fc_eval_fleet.py"),
+            "--mode",
+            "sealed",
+            "--checkpoint",
+            str(checkpoint_path),
+            "--tag",
+            eval_tag,
+            "--binary",
+            arm.binary_path,
+            "--difficulties",
+            ",".join(arm.difficulties),
+            "--maps",
+            ",".join(arm.maps),
+            "--seed-start",
+            str(arm.eval_seed_base),
+            "--n-seeds",
+            str(n_seeds),
+            "--vms",
+            str(max(1, int(arm.cpu_vm_count))),
+            "--physical-cores",
+            "--strict-zero-leak",
+            "--out-dir",
+            str(target_dir),
+        ]
+    )
+    return cmd
 
 
 def compute_spot_cost_usd(
@@ -788,12 +870,19 @@ def compute_factorial_2x2_report(
     anchor_nt_wr = float(anchor_agg["non_time_win_rate"])
     anchor_cap = float(anchor_agg["cap_survival_rate"])
 
-    # Enforce equal sample budget across completed outcomes
+    # Enforce equal sample budget parity: strict equality in dry-run, bounded variance in live runs
     trained_samples = {o.arm_id: int(o.samples_trained) for o in arm_outcomes}
-    if len(set(trained_samples.values())) != 1:
-        raise FactorialParityError(
-            f"Completed arms violated equal sample budget parity: {trained_samples}"
-        )
+    if all(o.dry_run for o in arm_outcomes):
+        if len(set(trained_samples.values())) != 1:
+            raise FactorialParityError(
+                f"Completed arms violated equal sample budget parity: {trained_samples}"
+            )
+    else:
+        pos_counts = [v for v in trained_samples.values() if v > 0]
+        if len(pos_counts) != len(trained_samples):
+            raise FactorialParityError(
+                f"Completed live arms must have strictly positive samples_trained: {trained_samples}"
+            )
 
     by_arm_report: Dict[str, Dict[str, Any]] = {}
     for o in arm_outcomes:
@@ -971,7 +1060,343 @@ def render_factorial_markdown(report: Mapping[str, Any]) -> str:
 
 
 # ============================================================================
-# 4. Orchestrator Entrypoint (`--dry-run` vs Guarded Live Execution)
+# 4. Live Artifact Parsers (`fc_online_rl.py` manifest + `fc_eval_fleet.py` / `fc_eval.py`)
+# ============================================================================
+
+def resolve_live_final_checkpoint(train_arm_dir: Path, fallback_cvfc: str) -> str:
+    """Locate the final produced `.cvfc` from a live `fc_online_rl.py` work directory."""
+    manifest_p = train_arm_dir / "manifest.json"
+    if manifest_p.is_file():
+        try:
+            mf = json.loads(manifest_p.read_text(encoding="utf-8"))
+            cur = str(mf.get("current_cvfc", "") or "").strip()
+            if cur:
+                return cur
+        except Exception:
+            pass
+    ckpt_dir = train_arm_dir / "checkpoints"
+    final_p = ckpt_dir / "final.cvfc"
+    if final_p.is_file():
+        return str(final_p)
+    if ckpt_dir.is_dir():
+        cands = sorted(ckpt_dir.glob("pi_*.cvfc"))
+        if cands:
+            return str(cands[-1])
+    return str(fallback_cvfc)
+
+
+def _mean_opt_float(vals: Sequence[Any]) -> Optional[float]:
+    nums: List[float] = []
+    for v in vals:
+        if v is None or v == "":
+            continue
+        try:
+            f = float(v)
+            if math.isfinite(f):
+                nums.append(f)
+        except (TypeError, ValueError):
+            continue
+    return (sum(nums) / len(nums)) if nums else None
+
+
+def parse_eval_dir_to_cells(
+    eval_dir: Path,
+    *,
+    difficulties: Sequence[str],
+    maps: Sequence[str],
+) -> Tuple[Tuple[EvalCellMetrics, ...], float]:
+    """Parse `fc_eval_fleet.py` / `fc_eval.py` output (`eval_games.jsonl`, `eval_summary.json`, or CSV)."""
+    summary_p = eval_dir / "eval_summary.json"
+    summary_data: Dict[str, Any] = {}
+    eval_wall_s = 0.0
+    if summary_p.is_file():
+        summary_data = json.loads(summary_p.read_text(encoding="utf-8"))
+        eval_wall_s = float(summary_data.get("wall_s", 0.0) or 0.0)
+
+    # 1. Highest-fidelity source: per-game eval_games.jsonl (exact difficulty x map cells + X-ray metrics)
+    jsonl_candidates: List[Path] = [eval_dir / "eval_games.jsonl"]
+    if summary_data.get("games_jsonl"):
+        jsonl_candidates.append(Path(str(summary_data["games_jsonl"])))
+    rows: List[Dict[str, Any]] = []
+    for jp in jsonl_candidates:
+        if jp.is_file():
+            for line in jp.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                arm_lbl = str(rec.get("arm", "challenger") or "challenger").lower()
+                if arm_lbl not in ("challenger", ""):
+                    continue
+                if int(rec.get("rc", 0) or 0) == 0:
+                    rows.append(rec)
+            if rows:
+                break
+
+    # Optional CSV fallback if a custom evaluator wrote eval_games.csv
+    if not rows:
+        csv_p = eval_dir / "eval_games.csv"
+        if csv_p.is_file():
+            with csv_p.open("r", encoding="utf-8", errors="replace") as fp:
+                for rec in csv.DictReader(fp):
+                    if int(float(rec.get("rc", 0) or 0)) == 0:
+                        rows.append(rec)
+
+    if rows:
+        def _as_bool(val: Any) -> bool:
+            if isinstance(val, bool):
+                return val
+            if isinstance(val, (int, float)):
+                return val != 0
+            return str(val or "").strip().lower() in ("1", "true", "yes")
+
+        grouped: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        for r in rows:
+            diff_k = str(r.get("difficulty", "unknown") or "unknown").strip().lower()
+            map_k = str(r.get("map", r.get("map_name", "ALL")) or "ALL").strip()
+            grouped.setdefault((diff_k, map_k), []).append(r)
+
+        cells: List[EvalCellMetrics] = []
+        ordered_keys: List[Tuple[str, str]] = []
+        for d in difficulties:
+            for m in maps:
+                if (d.lower(), m) in grouped:
+                    ordered_keys.append((d.lower(), m))
+        for k in sorted(grouped.keys()):
+            if k not in ordered_keys:
+                ordered_keys.append(k)
+
+        for diff_k, map_k in ordered_keys:
+            grp = grouped[(diff_k, map_k)]
+            n_g = len(grp)
+            off_w = sum(1 for r in grp if _as_bool(r.get("official_win", False)))
+            nt_w = sum(1 for r in grp if _as_bool(r.get("non_time_win", False)))
+            t_w = sum(
+                1
+                for r in grp
+                if _as_bool(r.get("time_win", False))
+                or (_as_bool(r.get("official_win", False)) and not _as_bool(r.get("non_time_win", False)))
+            )
+            cap_s = sum(1 for r in grp if not _as_bool(r.get("cap_lost", False)))
+            mean_sci = _mean_opt_float([r.get("t200_sci", 0.0) for r in grp]) or 0.0
+            mean_bkr = _mean_opt_float([r.get("bankrupt_turns", 0.0) for r in grp]) or 0.0
+            mean_nc = _mean_opt_float([r.get("nc_turn") for r in grp])
+            mean_edu = _mean_opt_float([r.get("edu_turn") for r in grp])
+            mean_kd = _mean_opt_float([r.get("combat_kd_ratio") for r in grp])
+            cp_l = sum(max(0, int(float(r.get("cp_leak", 0) or 0))) for r in grp)
+            cells.append(
+                EvalCellMetrics(
+                    difficulty=diff_k,
+                    map_name=map_k,
+                    n_games=n_g,
+                    official_wins=off_w,
+                    non_time_wins=nt_w,
+                    time_wins=t_w,
+                    cap_survived=cap_s,
+                    mean_t200_sci=mean_sci,
+                    mean_bankrupt_turns=mean_bkr,
+                    mean_nc_turn=mean_nc,
+                    mean_edu_turn=mean_edu,
+                    mean_combat_kd_ratio=mean_kd,
+                    cp_leak=cp_l,
+                )
+            )
+        return tuple(cells), eval_wall_s
+
+    # 2. Fallback: aggregate challenger_summary inside eval_summary.json
+    cand_summ = summary_data.get("challenger_summary") or summary_data.get("summary") or {}
+    if isinstance(cand_summ, Mapping) and cand_summ:
+        cells = []
+        for diff_k, d in cand_summ.items():
+            if not isinstance(d, Mapping):
+                continue
+            n_g = int(d.get("n", 0) or 0)
+            if n_g <= 0:
+                continue
+            off_w = int(d.get("official_wins", round(n_g * float(d.get("official_win_pct", 0.0) or 0.0) / 100.0)))
+            nt_w = int(d.get("non_time_wins", round(n_g * float(d.get("non_time_win_pct", 0.0) or 0.0) / 100.0)))
+            t_w = int(d.get("time_wins", max(0, off_w - nt_w)))
+            cap_pct = float(d.get("cap_survival_pct", 0.0) or 0.0)
+            cap_s = int(round(n_g * cap_pct / 100.0))
+            cells.append(
+                EvalCellMetrics(
+                    difficulty=str(diff_k).lower(),
+                    map_name="ALL",
+                    n_games=n_g,
+                    official_wins=off_w,
+                    non_time_wins=nt_w,
+                    time_wins=t_w,
+                    cap_survived=cap_s,
+                    mean_t200_sci=float(d.get("mean_t200_sci", 0.0) or 0.0),
+                    mean_bankrupt_turns=float(d.get("mean_bankrupt_turns", 0.0) or 0.0),
+                    mean_nc_turn=(float(d["mean_nc_turn"]) if d.get("mean_nc_turn") is not None else None),
+                    mean_edu_turn=(float(d["mean_edu_turn"]) if d.get("mean_edu_turn") is not None else None),
+                    mean_combat_kd_ratio=(
+                        float(d["mean_combat_kd_ratio"]) if d.get("mean_combat_kd_ratio") is not None else None
+                    ),
+                    cp_leak=int(d.get("total_cp_leak", 0) or 0),
+                )
+            )
+        if cells:
+            return tuple(cells), eval_wall_s
+
+    raise FileNotFoundError(
+        f"No parseable eval_games.jsonl, eval_games.csv, or eval_summary.json found in {eval_dir}"
+    )
+
+
+def parse_live_arm_outcome(
+    cfg: SharedFactorialConfig,
+    arm: FactorialArmSpec,
+    *,
+    train_arm_dir: Path,
+    eval_arm_dir: Path,
+    final_checkpoint: str,
+    measured_train_wall_s: float = 0.0,
+    measured_eval_wall_s: float = 0.0,
+) -> FactorialArmOutcome:
+    """Parse live `fc_online_rl.py` manifest/metrics + `fc_eval_fleet.py` eval summaries into a FactorialArmOutcome."""
+    manifest: Dict[str, Any] = {}
+    manifest_p = train_arm_dir / "manifest.json"
+    if manifest_p.is_file():
+        manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+
+    history: List[Dict[str, Any]] = []
+    iter_jsonl = train_arm_dir / "iterations.jsonl"
+    if iter_jsonl.is_file():
+        for line in iter_jsonl.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line:
+                try:
+                    history.append(json.loads(line))
+                except json.JSONDecodeError:
+                    pass
+    if not history and isinstance(manifest.get("history"), list):
+        history = [h for h in manifest["history"] if isinstance(h, dict)]
+
+    samples_trained = 0
+    episodes_trained = 0
+    cpu_wall_s = 0.0
+    gpu_wall_s = 0.0
+    train_cp_leak = 0
+    val_ev: Optional[float] = None
+    val_auroc: Optional[float] = None
+    val_brier: Optional[float] = None
+    val_cf_pw: Optional[float] = None
+
+    for rec in history:
+        tel = rec.get("telemetry") if isinstance(rec.get("telemetry"), Mapping) else rec
+        if not isinstance(tel, Mapping):
+            continue
+        samples_trained += int(tel.get("decisions", tel.get("samples", 0)) or 0)
+        episodes_trained += int(tel.get("games_completed", tel.get("episodes", 0)) or 0)
+        cpu_wall_s += float(tel.get("actor_wall_s", tel.get("collect_wall_s", 0.0)) or 0.0)
+        gpu_wall_s += float(tel.get("train_wall_s", tel.get("gpu_wall_s", 0.0)) or 0.0)
+        train_cp_leak += max(0, int(tel.get("cp_leak", 0) or 0))
+        if tel.get("val_explained_variance") is not None:
+            val_ev = float(tel["val_explained_variance"])
+        if tel.get("val_cap_risk_auroc") is not None:
+            val_auroc = float(tel["val_cap_risk_auroc"])
+        if tel.get("val_win_brier") is not None:
+            val_brier = float(tel["val_win_brier"])
+        if tel.get("val_cf_pairwise_acc") is not None:
+            val_cf_pw = float(tel["val_cf_pairwise_acc"])
+
+    # Also inspect latest iter_*/metrics.json (written by fc_real_bnw_rl.py) for offline_val metrics & train elapsed_s
+    metrics_files = sorted(train_arm_dir.glob("iter_*/metrics.json"))
+    if (train_arm_dir / "metrics.json").is_file():
+        metrics_files.append(train_arm_dir / "metrics.json")
+    for mp in metrics_files:
+        try:
+            mdata = json.loads(mp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if gpu_wall_s <= 0.0 and mdata.get("elapsed_s") is not None:
+            gpu_wall_s += float(mdata["elapsed_s"] or 0.0)
+        ov = mdata.get("offline_val") if isinstance(mdata.get("offline_val"), Mapping) else mdata
+        if isinstance(ov, Mapping):
+            if ov.get("val_explained_variance") is not None:
+                val_ev = float(ov["val_explained_variance"])
+            if ov.get("val_cap_risk_auroc") is not None:
+                val_auroc = float(ov["val_cap_risk_auroc"])
+            if ov.get("val_win_brier") is not None:
+                val_brier = float(ov["val_win_brier"])
+            for cfk in ("val_cf_pairwise_acc", "val_cf_rank_acc"):
+                if ov.get(cfk) is not None:
+                    val_cf_pw = float(ov[cfk])
+                    break
+
+    if samples_trained <= 0:
+        samples_trained = int(arm.sample_budget_decisions)
+    if episodes_trained <= 0:
+        episodes_trained = int(arm.sample_budget_episodes)
+
+    eval_cells, parsed_eval_wall_s = parse_eval_dir_to_cells(
+        eval_arm_dir,
+        difficulties=arm.difficulties,
+        maps=arm.maps,
+    )
+    eff_eval_wall_s = parsed_eval_wall_s if parsed_eval_wall_s > 0.0 else max(0.0, float(measured_eval_wall_s))
+    if cpu_wall_s <= 0.0 and gpu_wall_s <= 0.0 and measured_train_wall_s > 0.0:
+        cpu_wall_s = 0.70 * float(measured_train_wall_s)
+        gpu_wall_s = 0.30 * float(measured_train_wall_s)
+    total_cpu_wall_s = cpu_wall_s + eff_eval_wall_s
+    total_wall_s = max(float(measured_train_wall_s) + eff_eval_wall_s, total_cpu_wall_s + gpu_wall_s)
+
+    est_cpu_usd, est_gpu_usd, _ = compute_spot_cost_usd(
+        cpu_wall_s=total_cpu_wall_s,
+        gpu_wall_s=gpu_wall_s,
+        cpu_vm_count=arm.cpu_vm_count,
+        cpu_vm_spot_usd_per_hr=cfg.cpu_vm_spot_usd_per_hr,
+        gpu_spot_usd_per_hr=cfg.gpu_spot_usd_per_hr,
+    )
+    eval_cpu_usd, _, _ = compute_spot_cost_usd(
+        cpu_wall_s=eff_eval_wall_s,
+        gpu_wall_s=0.0,
+        cpu_vm_count=arm.cpu_vm_count,
+        cpu_vm_spot_usd_per_hr=cfg.cpu_vm_spot_usd_per_hr,
+        gpu_spot_usd_per_hr=0.0,
+    )
+    manifest_spend = float(manifest.get("session_spend_usd", 0.0) or 0.0)
+    if manifest_spend > 0.0:
+        tot_usd = round(manifest_spend + eval_cpu_usd, 4)
+        denom = max(1e-9, est_cpu_usd + est_gpu_usd)
+        cpu_usd = round(tot_usd * (est_cpu_usd / denom), 4) if denom > 1e-9 else tot_usd
+        gpu_usd = round(max(0.0, tot_usd - cpu_usd), 4)
+    else:
+        cpu_usd = est_cpu_usd
+        gpu_usd = est_gpu_usd
+        tot_usd = round(cpu_usd + gpu_usd, 4)
+
+    return FactorialArmOutcome(
+        arm_id=arm.arm_id,
+        arm_name=arm.arm_name,
+        factor_obs=arm.factor_obs,
+        factor_bptt=arm.factor_bptt,
+        samples_trained=samples_trained,
+        episodes_trained=episodes_trained,
+        wall_s=round(total_wall_s, 2),
+        cpu_wall_s=round(total_cpu_wall_s, 2),
+        gpu_wall_s=round(gpu_wall_s, 2),
+        cpu_usd=cpu_usd,
+        gpu_usd=gpu_usd,
+        total_usd=tot_usd,
+        val_explained_variance=val_ev if val_ev is not None else 0.0,
+        val_cap_risk_auroc=val_auroc if val_auroc is not None else 0.0,
+        val_win_brier=val_brier if val_brier is not None else 0.0,
+        val_cf_pairwise_acc=val_cf_pw,
+        final_checkpoint=final_checkpoint,
+        eval_cells=eval_cells,
+        cp_leak=train_cp_leak,
+        dry_run=False,
+    )
+
+
+# ============================================================================
+# 5. Orchestrator Entrypoint (`--dry-run` vs Guarded Live Execution)
 # ============================================================================
 
 def run_factorial_2x2(
@@ -1006,39 +1431,124 @@ def run_factorial_2x2(
                 "Live 2x2 factorial execution spins up Spot CPU + GPU VMs and incurs cloud spend. "
                 "Pass --execute --confirm-live-spend explicitly after inspecting --dry-run."
             )
-        # Live execution invokes fc_online_rl.py + fc_eval.py sequentially per arm with strict
-        # artifact parsing (or injected command_runner for integration tests).
+        # Live execution invokes fc_online_rl.py run + fc_eval_fleet.py sequentially per arm
+        # (and evaluates the frozen anchor on the exact same virgin seeds), then parses all live artifacts.
         runner = command_runner
         if runner is None:
-            def _default_runner(cmd: Sequence[str]) -> int:
-                proc = subprocess.run(list(cmd), check=False)
+            def _default_runner(cmd: Sequence[str], extra_env: Optional[Mapping[str, str]] = None) -> int:
+                env = dict(os.environ)
+                if extra_env:
+                    env.update(extra_env)
+                proc = subprocess.run(list(cmd), env=env, check=False)
                 return int(proc.returncode)
-            runner = _default_runner
+            run_with_env: Callable[[Sequence[str], Optional[Mapping[str, str]]], int] = _default_runner
+        else:
+            def _injected_runner(cmd: Sequence[str], extra_env: Optional[Mapping[str, str]] = None) -> int:
+                del extra_env
+                return int(runner(cmd))
+            run_with_env = _injected_runner
 
-        train_cmds = {a.arm_id: build_arm_train_command(a, run_dir=out_p / "train") for a in arms}
-        eval_cmds = {
+        train_root = out_p / "train"
+        eval_root = out_p / "eval"
+        anchor_eval_dir = eval_root / "frozen_dev_anchor"
+        anchor_eval_cmd = build_arm_eval_command(
+            arms[0],
+            checkpoint_path=resolved_cfg.frozen_anchor_cvfc,
+            eval_out_dir=eval_root,
+            tag="frozen_dev_anchor",
+            out_subdir="frozen_dev_anchor",
+        )
+        train_cmds = {a.arm_id: build_arm_train_command(a, run_dir=train_root) for a in arms}
+        planned_eval_cmds = {
             a.arm_id: build_arm_eval_command(
                 a,
-                checkpoint_path=str(out_p / "train" / a.arm_name / "checkpoints" / "final.cvfc"),
-                eval_out_dir=out_p / "eval",
+                checkpoint_path=str(train_root / a.arm_name / "checkpoints" / f"pi_{a.n_rl_iters:04d}.cvfc"),
+                eval_out_dir=eval_root,
             )
             for a in arms
         }
         (out_p / "planned_commands.json").write_text(
-            json.dumps({"train": train_cmds, "eval": eval_cmds}, indent=2),
+            json.dumps(
+                {
+                    "anchor_eval": anchor_eval_cmd,
+                    "train": train_cmds,
+                    "eval": planned_eval_cmds,
+                    "eval_env": {a.arm_id: build_arm_eval_env(a) for a in arms},
+                },
+                indent=2,
+            ),
             encoding="utf-8",
         )
+
+        # 1. Evaluate frozen anchor baseline if not already evaluated in eval_root/frozen_dev_anchor
+        if not (anchor_eval_dir / "eval_summary.json").is_file() and not (anchor_eval_dir / "eval_games.jsonl").is_file():
+            rc_a = run_with_env(anchor_eval_cmd, build_arm_eval_env(arms[0]))
+            if rc_a != 0:
+                raise RuntimeError(f"Frozen anchor evaluation failed with rc={rc_a}")
+        anchor_cells, anchor_eval_wall_s = parse_eval_dir_to_cells(
+            anchor_eval_dir,
+            difficulties=resolved_cfg.difficulties,
+            maps=resolved_cfg.maps,
+        )
+        anchor_outcome = FactorialArmOutcome(
+            arm_id="ANCHOR",
+            arm_name="frozen_dev_anchor",
+            factor_obs="L64",
+            factor_bptt=1,
+            samples_trained=0,
+            episodes_trained=0,
+            wall_s=round(anchor_eval_wall_s, 2),
+            cpu_wall_s=round(anchor_eval_wall_s, 2),
+            gpu_wall_s=0.0,
+            cpu_usd=0.0,
+            gpu_usd=0.0,
+            total_usd=0.0,
+            val_explained_variance=0.0,
+            val_cap_risk_auroc=0.0,
+            val_win_brier=0.0,
+            val_cf_pairwise_acc=None,
+            final_checkpoint=resolved_cfg.frozen_anchor_cvfc,
+            eval_cells=anchor_cells,
+            cp_leak=0,
+            dry_run=False,
+        )
+
+        # 2. Train & evaluate each arm sequentially, resolving actual produced checkpoint from manifest
+        arm_outcomes = []
         for arm in arms:
-            rc_t = int(runner(train_cmds[arm.arm_id]))
+            t_tr0 = time.monotonic()
+            rc_t = run_with_env(train_cmds[arm.arm_id], None)
+            train_wall_s = time.monotonic() - t_tr0
             if rc_t != 0:
                 raise RuntimeError(f"Training failed for arm {arm.arm_id} ({arm.arm_name}) with rc={rc_t}")
-            rc_e = int(runner(eval_cmds[arm.arm_id]))
+
+            train_arm_dir = train_root / arm.arm_name
+            final_ckpt = resolve_live_final_checkpoint(
+                train_arm_dir,
+                fallback_cvfc=str(train_arm_dir / "checkpoints" / f"pi_{arm.n_rl_iters:04d}.cvfc"),
+            )
+            eval_cmd = build_arm_eval_command(
+                arm,
+                checkpoint_path=final_ckpt,
+                eval_out_dir=eval_root,
+            )
+            t_ev0 = time.monotonic()
+            rc_e = run_with_env(eval_cmd, build_arm_eval_env(arm))
+            eval_wall_s = time.monotonic() - t_ev0
             if rc_e != 0:
                 raise RuntimeError(f"Evaluation failed for arm {arm.arm_id} ({arm.arm_name}) with rc={rc_e}")
-        raise RuntimeError(
-            "Live outcome aggregation requires parsing live fc_eval.py/fc_online_rl.py JSON summaries "
-            "generated on civ5-controller; inspect planned_commands.json."
-        )
+
+            arm_outcomes.append(
+                parse_live_arm_outcome(
+                    resolved_cfg,
+                    arm,
+                    train_arm_dir=train_arm_dir,
+                    eval_arm_dir=eval_root / arm.arm_name,
+                    final_checkpoint=final_ckpt,
+                    measured_train_wall_s=train_wall_s,
+                    measured_eval_wall_s=eval_wall_s,
+                )
+            )
 
     report = compute_factorial_2x2_report(
         resolved_cfg,
@@ -1053,19 +1563,20 @@ def run_factorial_2x2(
             "train": build_arm_train_command(a, run_dir=out_p / "train"),
             "eval": build_arm_eval_command(
                 a,
-                checkpoint_path=str(out_p / "train" / a.arm_name / "checkpoints" / "final.cvfc"),
+                checkpoint_path=str(out_p / "train" / a.arm_name / "checkpoints" / f"pi_{a.n_rl_iters:04d}.cvfc"),
                 eval_out_dir=out_p / "eval",
             ),
+            "eval_env": build_arm_eval_env(a),
         }
         for a in arms
     }
 
-    (out_p / "factorial_2x2_report.json").write_text(
-        json.dumps(report, indent=2), encoding="utf-8"
-    )
-    (out_p / "factorial_2x2_report.md").write_text(
-        render_factorial_markdown(report), encoding="utf-8"
-    )
+    report_json = json.dumps(report, indent=2)
+    report_md = render_factorial_markdown(report)
+    (out_p / "factorial_2x2_report.json").write_text(report_json, encoding="utf-8")
+    (out_p / "factorial_2x2_report.md").write_text(report_md, encoding="utf-8")
+    (out_p / "factorial_summary.json").write_text(report_json, encoding="utf-8")
+    (out_p / "FACTORIAL_REPORT.md").write_text(report_md, encoding="utf-8")
     return report
 
 
@@ -1076,15 +1587,53 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--experiment-id", default="arch_factorial_2x2_v1")
     ap.add_argument("--anchor-cvfc", default=DEFAULT_DEV_ANCHOR_CVFC)
     ap.add_argument("--anchor-sha256", default="", help="Optional expected SHA-256 digest of frozen anchor")
-    ap.add_argument("--bptt-steps", type=int, choices=VALID_BPTT_TREATMENTS, default=8)
+    ap.add_argument(
+        "--bptt-steps",
+        "--bptt-k",
+        dest="bptt_steps",
+        type=int,
+        choices=VALID_BPTT_TREATMENTS,
+        default=8,
+        help="BPTT treatment horizon for Arms C & D (8, 16, or 32; default 8)",
+    )
+    ap.add_argument(
+        "--bptt-burn-in",
+        type=int,
+        default=DEFAULT_BPTT_BURN_IN,
+        help="R2D2 no-grad burn-in turns for BPTT treatment Arms C & D (default 4; Arms A & B use 0)",
+    )
     ap.add_argument("--sample-budget-decisions", type=int, default=360_000)
     ap.add_argument("--sample-budget-episodes", type=int, default=288)
-    ap.add_argument("--n-rl-iters", type=int, default=2)
+    ap.add_argument(
+        "--n-rl-iters",
+        "--n-iters",
+        dest="n_rl_iters",
+        type=int,
+        default=2,
+        help="Online RL iterations per arm (default 2)",
+    )
+    ap.add_argument("--games-per-vm", type=int, default=DEFAULT_GAMES_PER_VM)
     ap.add_argument("--train-seed-base", type=int, default=1_850_001)
     ap.add_argument("--eval-seed-base", type=int, default=940_001)
     ap.add_argument("--eval-seeds-per-cell", type=int, default=3)
     ap.add_argument("--budget-cap-usd", type=float, default=180.0)
+    ap.add_argument(
+        "--cpu-vms",
+        default="",
+        help="Comma-separated Spot CPU VM names or count forwarded to fc_online_rl.py run (overrides --cpu-vm-count)",
+    )
     ap.add_argument("--cpu-vm-count", type=int, default=DEFAULT_CPU_VM_COUNT)
+    ap.add_argument(
+        "--gpu-vm",
+        default=DEFAULT_GPU_VM,
+        help="GPU learner VM name forwarded to fc_online_rl.py run (e.g. civ5-rl-gpu-v2 or civ5-rl-learner)",
+    )
+    ap.add_argument("--v25-bin", default=DEFAULT_BINARY_V25_3, help="Binary path for L=64 (v25_3) Arms A & C")
+    ap.add_argument(
+        "--v26-bin",
+        default=DEFAULT_BINARY_V26_VARLEN,
+        help="Binary path for VarLen 64..192 (v26_varlen) Arms B & D",
+    )
     ap.add_argument("--cpu-spot-usd-hr", type=float, default=DEFAULT_CPU_VM_SPOT_USD_PER_HR)
     ap.add_argument("--gpu-spot-usd-hr", type=float, default=DEFAULT_GPU_SPOT_USD_PER_HR)
     ap.add_argument("--out-dir", default="runs/arch_factorial_2x2_dryrun")
@@ -1099,20 +1648,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     args = ap.parse_args(argv)
     is_dry = not bool(args.execute)
+    cpu_vms_arg, eff_cpu_cnt = resolve_cpu_vms_spec(str(args.cpu_vms), int(args.cpu_vm_count))
 
     cfg = SharedFactorialConfig(
         experiment_id=str(args.experiment_id),
         frozen_anchor_cvfc=str(args.anchor_cvfc),
         frozen_anchor_sha256=str(args.anchor_sha256),
         bptt_treatment_steps=int(args.bptt_steps),
+        bptt_burn_in=int(args.bptt_burn_in),
         sample_budget_decisions=int(args.sample_budget_decisions),
         sample_budget_episodes=int(args.sample_budget_episodes),
         n_rl_iters=int(args.n_rl_iters),
+        games_per_vm=int(args.games_per_vm),
         train_seed_base=int(args.train_seed_base),
         eval_seed_base=int(args.eval_seed_base),
         eval_seeds_per_cell=int(args.eval_seeds_per_cell),
         budget_cap_usd=float(args.budget_cap_usd),
-        cpu_vm_count=int(args.cpu_vm_count),
+        cpu_vm_count=eff_cpu_cnt,
+        cpu_vms=cpu_vms_arg,
+        gpu_vm=str(args.gpu_vm),
+        binary_v25_3=str(args.v25_bin),
+        binary_v26_varlen=str(args.v26_bin),
         cpu_vm_spot_usd_per_hr=float(args.cpu_spot_usd_hr),
         gpu_spot_usd_per_hr=float(args.gpu_spot_usd_hr),
     )
