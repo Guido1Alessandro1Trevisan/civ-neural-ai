@@ -1,0 +1,99 @@
+# CivRL Learning Integrity & Methodology Playbook
+
+**Single source of truth for preventing wasted compute and driving real win-rate progress.** Every coding or ML agent MUST follow this playbook before changing rewards, sampling, serialization, GAE, PPO, or launching any multi-VM training wave.
+
+> **Core Principle:** Measure **learning effectiveness per dollar**, not computational activity. High GPU utilization, thousands of games/hour, and high critic `val_ev` on shaped targets prove nothing if the learning signal is broken, delayed, subsampled, or misaligned with winning.
+
+---
+
+## 1. The 5 Critical Failure Modes We Already Hit (Never Repeat)
+
+On 2026-12-09, 8 hours (~$45, 35 PPO updates) produced `0/36` King wins despite healthy GPU usage and `val_ev = +0.735`. Every failure below is now permanently guarded by `scripts/fc_learning_integrity_gate.py` and mutation-tested in `tests/test_learning_integrity_mutations.py`:
+
+| Failure Mode | What Went Wrong | Permanent Structural Fix | Mutation Test Guard |
+| --- | --- | --- | --- |
+| **Silent `.fct1` Space drop** | Fixed `L=64`/`int8` parser silently returned `ss_parts_added=0` on `v26_varlen` (`64/96/128/192`, `int16`). | Dynamic varlen decoding in `fc_eval.py`, `fc_online_actor_worker.py`, `fc_backwards_curriculum.py`. | `L64/96/128/192` + `L192 cand_ptr>=160` mutation -> REJECTED. |
+| **88% tactical discard** | `unit_keep_prob=0.12` dropped 88% of unit orders with no war/siege override (`cap_lost=28/36`). | `v26_space_conv_r6` retains `unit_keep_prob=1.0` unconditionally + causal war/threat `micro=1.0`. | `unit_keep_prob=0.12` mutation -> REJECTED. |
+| **Delayed capture penalty** | Capital-loss penalty landed on `end_turn` (up to 180 turns late; `~12%` left after GAE decay). | R6 applies `-0.36` on exact `cap_loss_turn` and `-0.04` on exact city-drop turns (`sum_err=0`). | Moving penalty `T90 -> T260` mutation -> REJECTED. |
+| **Shaping outscoring wins** | Non-winning science/survival shaping + post-cap-loss zombie milestones outscored discounted wins. | R6 gates milestones on capital intact + guarantees **discounted `G_0(T320 win) > G_0(any loss)`** at `gamma=0.9985`. | Shaping inflation & zombie milestone mutations -> REJECTED. |
+| **Corrupted truncation** | Decision-cap merger split episodes mid-game and forced `done[-1]=True`, zeroing future value. | `merge_and_validate_npz_shards` cuts strictly on complete episode boundaries (`false_terminals=0`). | Forced mid-game `done=True` mutation -> REJECTED. |
+
+---
+
+## 2. Mandatory 5-Gate Pipeline (Gate 0 -> Gate 4)
+
+Never scale across the full Spot fleet until earlier gates pass on the exact build/config hash:
+
+1. **Gate 0 — Engine, Fairness & Serialization (`1–3 min`):**
+   - `python3 scripts/fc_referee_audit.py --check-ceilings` (strict FoW `cp_leak=0`, zero BNW rule drift, exit code `2` on violation).
+   - Bit-exact OFF parity + varlen `L=64/96/128/192` build verification (`scripts/build_and_verify_v26_varlen.py`).
+   - Verify C++ policy changes never weaken opponents or alter BNW rules — only legal FoW policy features/candidate scoring.
+2. **Gate 1 — Learning Integrity & Mutation Gate (`< 5 sec`, runs automatically inside `fc_online_rl.py run`):**
+   ```bash
+   python3 scripts/fc_learning_integrity_gate.py --json
+   pytest tests/test_learning_integrity_mutations.py tests/test_rl_learning_fixes.py -q
+   ```
+   - Verifies end-to-end varlen Space reachability, independent FP64 textbook GAE parity (`max_diff < 1e-5`, zero cross-episode leakage), discounted `G_0` win dominance, capture-turn penalty timing, and strictly causal tactical retention.
+   - **Mutation rule:** Whenever a new RL/data/parser bug is discovered, add a deliberate monkeypatch mutation to `tests/test_learning_integrity_mutations.py` proving Gate 1 rejects that exact failure before launching the next wave.
+3. **Gate 2 — Live Production Canary (`Iter 1`, `5–10 min`):**
+   - Validate Iter 1's actual live production batch with `fc_learning_integrity_gate.py --batch-summary` (and the automatic live Signal-Health Guard inside `fc_online_rl.py`).
+   - Hard pass bar: `false_terminal_flags == 0`, `unit_order_row_share >= 0.15`, `cap_loss_on_capture_turn_frac >= 0.95` (R6), `missing_expected_reward_events == 0`, and no `> 2x` long-game (`t_ge_250` vs `t_lt_150`) stale-drop bias. Quarantine immediately if any fail.
+4. **Gate 3 — Behavioral Improvement Screen (`36 seeds`, `12/12/12` balanced maps):**
+   - Compare candidate vs frozen parent on matched untouched development seeds (`Pangaea / Continents / Archipelago`).
+   - Primary readouts: **official wins gained/lost**, **capital-loss rate & median `cap_loss_turn`**, **`loss_cause` breakdown**, and verified Space funnel (`rocketry -> apollo -> ss_parts_added -> launch`).
+5. **Gate 4 — Full-Fleet Scaling & Continuous Monitoring:**
+   - Run full Spot CPU streaming fleet + warm GPU learner with continuous per-batch signal guards, `--keep-last-batches 1`, and hard `$0/hr` teardown on exit.
+
+---
+
+## 3. Mathematical Non-Negotiables (Rewards, Sampling, GAE)
+
+1. **Discounted Return Dominance & Potential-Based Shaping:**
+   - Never judge reward alignment by raw totals alone — at `gamma = 0.9985`, a Turn-330 win is discounted by `gamma^330 ≈ 0.61`. Always prove `G_0(win) = sum(gamma^t * r_t)` strictly dominates the richest possible losing trajectory.
+   - Use potential-based intermediate shaping `r'_t = r_t + gamma * Phi(s_{t+1}) - Phi(s_t)` with `Phi(s_terminal) = 0` (Ng, Harada & Russell, 1999) so shaping telescopes and cannot distort the optimal winning policy.
+2. **Strictly Causal Sampling (Zero Outcome-Dependent Bias):**
+   - Never condition decision retention on future outcomes (e.g., never "keep rows within 25 turns before `cap_loss_turn`"). Retention may depend **only** on unconditional probabilities or causally observable state at decision time `t` (e.g., visible war/threat flags in the current FoW world frame).
+3. **Exact Termination vs. Truncation Handling:**
+   - Never mark a mid-game cap-truncated trajectory as `done=True`. Either cut strictly on complete episode boundaries, or separate `terminated` (zero bootstrap) from `truncated` (bootstrap with `V(s_{t+1})`, reset GAE trace so advantages never cross into the next episode).
+4. **Episode-Level Victory Calibration (Not Shaped-Return `val_ev` Alone):**
+   - Shaped-return `val_ev` can exceed `+0.70` on a `0%` win-rate policy. Always track **episode-weighted pure-victory Brier** on unseen completed games alongside per-subsystem top-1 action flip rates and gradient norms.
+
+---
+
+## 4. Primary Learning-Health Dashboard & Statistical Evaluation Ladder
+
+**Primary metrics (check FIRST on every wave):**
+- `unit_order_row_share` (target `>= 15%`; wartime retention `100%`)
+- `cap_loss_on_capture_turn_frac` (target `100%` under R6)
+- `false_terminal_flags` (must be `0`)
+- `reward_component_means` (`win_bonus` vs `shaping_total` vs `cap_loss_event` vs `space_shaping`)
+- `stale_dropped_by_turn` (`t_lt_150`, `t_150_249`, `t_ge_250` — watch for slow-game drop bias)
+- Per-subsystem effective samples, policy entropy, KL, top-1 flip rate, and gradient norms
+- Episode-weighted pure-victory Brier & 36-seed `cap_lost` / `loss_cause` breakdown
+
+**Secondary metrics (never sufficient alone):** GPU %, games/min, shaped `val_ev`, accepted-update count.
+
+**Statistical Evaluation Hierarchy (paired seeds, 95% Wilson CI):**
+| Tier | Games (`12/12/12` balanced) | Purpose |
+| --- | --- | --- |
+| **Smoke test** | `9` | Catch catastrophic regressions only (at 8% true WR, `P(0/9) = 47.2%`!) |
+| **Development screen** | `36` | Primary wave-to-wave decision metric (`P(0/36) = 5.0%` at 8% WR) |
+| **Candidate comparison** | `100–200` | Confirm real win-rate jumps before champion promotion |
+| **Official promotion** | Second untouched panel / `36` sealed Deity (`900001..900036`) | Sealed Deity stays strictly untouched until dev Deity `> 55%` |
+
+---
+
+## 5. Autonomous Methodology Loop & Permanent Agent Council Audit Lenses
+
+Between waves, the autonomous lab must **diagnose and upgrade methodology**, never blindly loop identical PPO runs:
+
+1. **Diagnose the #1 Bottleneck from the 36-Seed Loss Table:**
+   - If `military_collapse + early_cap_fall` dominates (e.g. `25/36`) -> prioritize causal combat data, Stage O Early Defense reverse curriculum (`fc_backwards_curriculum.py`), and FoW-legal military-strength/threat observations.
+   - If `space_stall` dominates among capital survivors -> prioritize Stage E Endgame Space reverse curriculum (`T210..250 -> T320`) and verified Rocketry -> Apollo -> SS delivery telemetry.
+   - Keep a **mixed training distribution** (e.g., Turn-0 integration + Stage O Defense + Stage E Endgame + macro) and shift allocation toward the measured bottleneck.
+2. **Convene the Agent Council (`claude` + `codex` in parallel) Across 5 Fixed Audit Lenses:**
+   - **Engine:** FoW `cp_leak=0`, vanilla BNW rule parity, candidate pruning vs policy ranking.
+   - **Data & Serialization:** `.fct1` varlen decoding, subsystem retention, policy lag by game length, actor-to-learner reconciliation.
+   - **RL Math:** Discounted return dominance, event-timed credit assignment, GAE/truncation parity, per-subsystem gradients & flip rates, BPTT horizon.
+   - **Behavioral Loss Anatomy:** Exact failure turn/cause on the 36-seed panel (defense vs economy vs Space conversion).
+   - **Statistical Validity:** Paired wins gained/lost, Wilson CIs, untouched confirmation panels, zero cherry-picking.

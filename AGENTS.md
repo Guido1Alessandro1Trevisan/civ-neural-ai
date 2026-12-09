@@ -6,12 +6,13 @@ Any coding or ML agent working in this repository **MUST follow these rules auto
 
 ## 0. Canonical 3-File Memory & 4-Primitive Harness (Reload After Compaction)
 
-- **3 Canonical Files:**
+- **3 Canonical Files (+ Learning Integrity Playbook):**
   1. **`docs/research_program.md`** — North Star goals, P0 invariants, 4 Architectural Ceiling Detectors, and Pull-Based Stack-Escalation Council rules.
-  2. **`runs/experiments.jsonl` → `runs/BOARD.md`** — Append-only experiment log & 1-page scoreboard (`scripts/fc_lab_coord.py record-exp|render-board`).
-  3. **`runs/HANDOFF.md`** — Live state handoff for crash-only restart.
+  2. **`docs/LEARNING_INTEGRITY_PLAYBOOK.md`** — Mandatory 5-Gate pipeline (`Gate 0 -> Gate 4`), mutation testing, mathematical non-negotiables (discounted return dominance, strictly causal sampling, exact truncation), primary learning-health metrics, 36-seed eval ladder, and autonomous methodology loop.
+  3. **`runs/experiments.jsonl` → `runs/BOARD.md`** — Append-only experiment log & 1-page scoreboard (`scripts/fc_lab_coord.py record-exp|render-board`).
+  4. **`runs/HANDOFF.md`** — Live state handoff for crash-only restart.
 - **4 Slim Harness Primitives (`docs/controller_harness.md`):**
-  - `scripts/fc_controller_harness.py` — Pure Infra Guard (budget cap `$750` / `$50` floor, orphan VM reaper, stale lease cleanup, shard pruner, crash-only restart; zero LLM calls, zero tmux injections).
+  - `scripts/fc_controller_harness.py` — Pure Infra Guard (budget cap `$750` / `$20` reserve floor, orphan VM reaper, stale lease cleanup, shard pruner, crash-only restart; zero LLM calls, zero tmux injections).
   - `scripts/fc_referee_audit.py` — Synchronous inline P0 verifier (exit code `2`, zero comment bypasses) + 4 Architectural Ceiling Detectors (`ENTITY_OVERFLOW`, `MEMORY_HORIZON`, `CRITIC_RANKING`, `FOW_SEARCH`).
   - `scripts/fc_civ_investigator.py` — On-demand v25_3 X-Ray loss summarizer + Pull-Based Stack-Escalation Council (`--council` on `>= 3` consecutive clean gate fails or any ceiling breach).
   - `scripts/fc_lab_coord.py` — Atomic `flock` VM leases (`runs/claims/`), promotion queue (`runs/candidates.jsonl`), and experiment board (`runs/experiments.jsonl` → `runs/BOARD.md`).
@@ -37,11 +38,13 @@ Any coding or ML agent working in this repository **MUST follow these rules auto
 
 ## 3. Mandatory Pre-Launch Verification Gate
 
-Before launching cloud training or eval waves, run inline verification and fast local checks:
+Before launching cloud training or eval waves, run inline verification, Gate 1 Learning Integrity + mutation tests, and fast local checks (see `docs/LEARNING_INTEGRITY_PLAYBOOK.md` for Gate 0 -> Gate 4 rules):
 
 ```bash
 make verify
 python3 scripts/fc_referee_audit.py --check-ceilings
+python3 scripts/fc_learning_integrity_gate.py --json
+pytest tests/test_learning_integrity_mutations.py tests/test_rl_learning_fixes.py -q
 ```
 
 ---
