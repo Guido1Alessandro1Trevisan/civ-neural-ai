@@ -2,6 +2,7 @@
 
 ## 1. North Star & Certification Target
 - **Primary Metric:** Paired official Turn-0 wins gained over champion on balanced **Pangaea / Continents / Archipelago** across **King / Emperor / Deity** + non-time victories (`cp_leak = 0`, exact pinned `engine_sha256`, strict `HANDICAP_PRINCE` neural seat).
+- **Maximum Parallelism by Default:** Never run multi-arm factorials or independent tracks sequentially when Spot CPU/GPU capacity is available — always fan out concurrently across disjoint CPU shards and dedicated GPU lanes (`--parallel-arms`, A100 + multi-zone `burst_l4` Spot GPUs, unconditional `finally:` teardown).
 - **Multi-Arm Selection Hygiene:** A multi-arm factorial shortlists a candidate — never auto-scale the raw winner. Freeze the shortlisted arm and confirm it on a **second untouched matched virgin panel** against **both its frozen parent and the current champion**, reporting official wins gained/lost on **King, Emperor, and Deity**.
 - **Horizon Reporting:** Always report `bptt_len` alongside empirical **decisions per turn** (e.g. `BPTT=8` decisions ≈ sub-turn/1–2 turn tactical window in mid/late Civ V, not 8 full game turns).
 - **Ultimate Target (`DEITY_CERTIFIED`):** Exact 36 sealed Turn-0 Deity seeds (`900001..900036`), 95% Wilson CI lower bound `> 50%`, `cp_leak = 0`. Sealed seeds remain **strictly untouched** until dev Deity `> 55%`.
