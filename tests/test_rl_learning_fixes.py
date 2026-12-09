@@ -649,3 +649,460 @@ def test_king_push_pinned_ent_coef_override_and_interleaved_seed_jobs(tmp_path: 
     )
     first_3_diffs = {jobs[0]["difficulty"], jobs[4]["difficulty"], jobs[8]["difficulty"]}
     assert "king" in first_3_diffs and "emperor" in first_3_diffs and "prince" in first_3_diffs
+
+
+# ============================================================================
+# 5. R6 Event-Timed Defense, Win-Dominant Discounted Returns, Causal Siege
+#    Retention, Episode-Boundary Merge & Signal-Health Telemetry
+# ============================================================================
+
+
+def test_r6_event_timed_capital_and_city_loss_conserves_total_reward() -> None:
+    import fc_online_actor_worker as worker
+
+    g = {
+        "end_turn": 280,
+        "cap_lost": True,
+        "cap_loss_turn": 110,
+        "term_alive": True,
+        "alive_t50": True,
+        "alive_t100": True,
+        "alive_t150": True,
+        "alive_t200": True,
+        "t200_sci": 180.0,
+        "cities_lost": 2,  # 1 capital + 1 non-capital city
+        "bankrupt_turns": 5,
+        "official_win": False,
+        "non_time_win": False,
+        "reward_v6_event": True,
+    }
+    comps = worker.compute_deity_v4_monotone_episode_reward_components(g)
+    r_tot = comps["total"]
+    assert comps["cap_loss_event"] == pytest.approx(-0.36, abs=1e-9)
+
+    turns = [0, 50, 90, 110, 140, 200, 280]
+    seat_rows = {
+        0: {"cities": 1, "population": 1, "science": 4, "production": 4, "techs": 1, "workers": 0, "military_might": 10, "alive": 1, "gold": 20, "gpt": 2, "happiness": 9},
+        50: {"cities": 3, "population": 12, "science": 20, "production": 25, "techs": 8, "workers": 2, "military_might": 40, "alive": 1, "gold": 100, "gpt": 5, "happiness": 6},
+        90: {"cities": 4, "population": 25, "science": 45, "production": 45, "techs": 16, "workers": 3, "military_might": 60, "alive": 1, "gold": 120, "gpt": 6, "happiness": 4},
+        110: {"cities": 3, "population": 18, "science": 30, "production": 30, "techs": 18, "workers": 2, "military_might": 30, "alive": 1, "gold": 80, "gpt": 2, "happiness": 3},
+        140: {"cities": 2, "population": 12, "science": 25, "production": 22, "techs": 21, "workers": 1, "military_might": 20, "alive": 1, "gold": 60, "gpt": 1, "happiness": 2},
+        200: {"cities": 2, "population": 15, "science": 40, "production": 25, "techs": 28, "workers": 1, "military_might": 25, "alive": 1, "gold": 60, "gpt": 1, "happiness": 2},
+        280: {"cities": 2, "population": 16, "science": 45, "production": 28, "techs": 34, "workers": 1, "military_might": 25, "alive": 1, "gold": 60, "gpt": 1, "happiness": 2},
+    }
+    diag: Dict[str, Any] = {}
+    turn_r = worker.compute_causal_deity_v4_turn_rewards(
+        turns,
+        r_tot,
+        seat_rows=seat_rows,
+        cap_loss_turn=110,
+        reward_v6_event=True,
+        diag_out=diag,
+    )
+    # 1. Exact total episode reward conservation (zero double-counting!)
+    assert sum(turn_r.values()) == pytest.approx(r_tot, abs=1e-9)
+    # 2. Capital-loss -0.36 penalty lands ON T110 (exact capture turn), NOT dumped onto T280!
+    assert turn_r[110] <= -0.35, f"Expected -0.36 cap-loss penalty on T110, got {turn_r[110]}"
+    assert turn_r[280] > -0.15, f"Capital-loss penalty leaked onto end_turn T280: {turn_r[280]}"
+    # 3. Non-capital city loss on T140 receives immediate -0.04 penalty
+    assert turn_r[140] <= -0.039, f"Expected -0.04 city-drop penalty on T140, got {turn_r[140]}"
+    assert diag["cap_loss_pen_turn"] == 110
+    assert diag["cap_loss_on_capture_turn"] is True
+
+    # 4. Nearest-turn fallback when cap_loss_turn is between recorded turns
+    diag_fb: Dict[str, Any] = {}
+    turn_r_fb = worker.compute_causal_deity_v4_turn_rewards(
+        turns,
+        r_tot,
+        seat_rows=seat_rows,
+        cap_loss_turn=112,
+        reward_v6_event=True,
+        diag_out=diag_fb,
+    )
+    assert sum(turn_r_fb.values()) == pytest.approx(r_tot, abs=1e-9)
+    assert diag_fb["cap_loss_pen_turn"] == 110
+    assert turn_r_fb[110] <= -0.35
+
+
+def test_r6_no_zombie_survival_milestones_gates_on_capital_intact() -> None:
+    import fc_online_actor_worker as worker
+
+    # Lost capital at T85, stayed alive in a 2nd city through T260 with high T200 sci
+    zombie_alive = {
+        "end_turn": 260,
+        "cap_lost": True,
+        "cap_loss_turn": 85,
+        "term_alive": True,
+        "alive_t50": True,
+        "alive_t100": True,
+        "alive_t150": True,
+        "alive_t200": True,
+        "t200_sci": 280.0,
+        "t100_cities": 4,
+        "t100_mil": 11,
+        "t100_workers": 3,
+        "bankrupt_turns": 0,
+        "official_win": False,
+        "non_time_win": False,
+        "reward_v6_event": True,
+    }
+    zombie_no_milestones = {
+        **zombie_alive,
+        "alive_t100": False,
+        "alive_t150": False,
+        "alive_t200": False,
+        "t200_sci": 0.0,
+    }
+    r_z1 = worker.compute_deity_v4_monotone_episode_reward(zombie_alive)
+    r_z2 = worker.compute_deity_v4_monotone_episode_reward(zombie_no_milestones)
+    assert r_z1 == pytest.approx(r_z2, abs=1e-9), "Zombie T100/T200 survival milestones must be strictly gated on capital intact"
+
+    # Capital held past T100 (lost at T130) earns T100 milestone, but NOT T200 milestone
+    cap_t130_a = {**zombie_alive, "cap_loss_turn": 130}
+    cap_t130_no_t200 = {**zombie_alive, "cap_loss_turn": 130, "alive_t150": False, "alive_t200": False, "t200_sci": 0.0}
+    r_130_a = worker.compute_deity_v4_monotone_episode_reward(cap_t130_a)
+    r_130_b = worker.compute_deity_v4_monotone_episode_reward(cap_t130_no_t200)
+    assert r_130_a == pytest.approx(r_130_b, abs=1e-9)
+    assert r_130_a > r_z1 + 0.05
+
+
+def test_r6_win_dominates_shaping_raw_and_discounted_g0() -> None:
+    import fc_online_actor_worker as worker
+
+    # Worst-case 300-science, 6-SS-part, 3-captured-city, 0-bankrupt T330 surviving loser
+    max_loser = {
+        "end_turn": 330,
+        "cap_lost": False,
+        "term_alive": True,
+        "alive_t50": True,
+        "alive_t100": True,
+        "alive_t150": True,
+        "alive_t200": True,
+        "t50_mil": 6,
+        "t50_cities": 4,
+        "t100_mil": 12,
+        "t100_workers": 4,
+        "t100_cities": 6,
+        "t200_sci": 350.0,
+        "cities_captured": 3,
+        "apollo_done_turn": 220,
+        "ss_parts_added": 6,
+        "bankrupt_turns": 0,
+        "unhappy_turns": 0,
+        "official_win": False,
+        "non_time_win": False,
+        "reward_v6_event": True,
+    }
+    slow_nt_winner = {
+        "end_turn": 330,
+        "cap_lost": False,
+        "term_alive": True,
+        "alive_t50": True,
+        "alive_t100": True,
+        "alive_t150": True,
+        "alive_t200": True,
+        "t200_sci": 80.0,
+        "bankrupt_turns": 40,
+        "official_win": True,
+        "non_time_win": True,
+        "reward_v6_event": True,
+    }
+    time_winner = {
+        **slow_nt_winner,
+        "non_time_win": False,
+        "official_win": True,
+    }
+    fast_max_winner = {
+        **max_loser,
+        "end_turn": 160,
+        "official_win": True,
+        "non_time_win": True,
+    }
+
+    c_lose = worker.compute_deity_v4_monotone_episode_reward_components(max_loser)
+    c_nt = worker.compute_deity_v4_monotone_episode_reward_components(slow_nt_winner)
+    c_time = worker.compute_deity_v4_monotone_episode_reward_components(time_winner)
+    c_fast = worker.compute_deity_v4_monotone_episode_reward_components(fast_max_winner)
+
+    assert c_lose["shaping_total"] <= 1.0, f"Max non-winning shaping exceeded 1.0: {c_lose['shaping_total']}"
+    assert c_nt["win_bonus"] >= 2.2, f"Non-time win bonus < 2.2: {c_nt['win_bonus']}"
+    assert c_nt["win_bonus"] >= 2.0 * c_lose["shaping_total"], "Non-time win bonus must be >= 2x max shaping"
+    assert c_time["win_bonus"] >= 1.6, f"TIME win bonus < 1.6: {c_time['win_bonus']}"
+    assert c_time["total"] > c_lose["total"] + 0.8
+    assert c_fast["total"] < online_rl.DEFAULT_RL_V_WIN_MAX, "Max R6 reward must stay below HL-Gauss v_win_max=3.3"
+
+    # Verify ACTUAL DISCOUNTED RETURN G_0 = sum(gamma^t * r_t) at gamma=0.9985 across 330 turns!
+    turns_330 = list(range(331))
+    dense_loser_rows = {
+        t: {
+            "cities": min(8, 1 + t // 25),
+            "population": min(180, 1 + t // 2),
+            "science": min(600, 4 + 2 * t),
+            "production": min(300, 4 + t),
+            "techs": min(80, 1 + t // 4),
+            "workers": min(6, t // 20),
+            "military_might": min(400, 10 + t),
+            "alive": 1,
+            "gold": 500,
+            "gpt": 40,
+            "happiness": 15,
+        }
+        for t in turns_330
+    }
+    modest_winner_rows = {
+        t: {
+            "cities": min(4, 1 + t // 60),
+            "population": min(60, 1 + t // 5),
+            "science": min(150, 4 + t // 2),
+            "production": min(90, 4 + t // 4),
+            "techs": min(55, 1 + t // 6),
+            "workers": min(3, t // 40),
+            "military_might": min(120, 10 + t // 3),
+            "alive": 1,
+            "gold": 50,
+            "gpt": 2,
+            "happiness": 2,
+        }
+        for t in turns_330
+    }
+    gamma = worker.DEFAULT_GAMMA_TURN
+    tr_lose = worker.compute_causal_deity_v4_turn_rewards(
+        turns_330, c_lose["total"], seat_rows=dense_loser_rows, reward_v6_event=True, gamma_turn=gamma
+    )
+    tr_nt = worker.compute_causal_deity_v4_turn_rewards(
+        turns_330, c_nt["total"], seat_rows=modest_winner_rows, reward_v6_event=True, gamma_turn=gamma
+    )
+    tr_time = worker.compute_causal_deity_v4_turn_rewards(
+        turns_330, c_time["total"], seat_rows=modest_winner_rows, reward_v6_event=True, gamma_turn=gamma
+    )
+    g0_lose = float(worker.compute_discounted_turn_returns(np.array([tr_lose[t] for t in turns_330]), gamma=gamma)[0])
+    g0_nt = float(worker.compute_discounted_turn_returns(np.array([tr_nt[t] for t in turns_330]), gamma=gamma)[0])
+    g0_time = float(worker.compute_discounted_turn_returns(np.array([tr_time[t] for t in turns_330]), gamma=gamma)[0])
+
+    assert g0_nt >= 1.5 * g0_lose, f"Discounted G_0 non-time win ({g0_nt:.4f}) must be >= 1.5x max loser ({g0_lose:.4f})"
+    assert g0_time > g0_lose, f"Discounted G_0 TIME win ({g0_time:.4f}) must strictly dominate max loser ({g0_lose:.4f})"
+
+
+def _write_synthetic_fct1(
+    path: Path,
+    epochs: list[Dict[str, Any]],
+) -> None:
+    """Write a minimal valid legacy-L64 fp16 `.fct1` file for causal sampling unit tests."""
+    import fc_build_preserve_bank as pb
+
+    buf = bytearray()
+    buf.extend(pb._HDR.pack(pb.FCT1_MAGIC, pb.FCT1_VERSION, pb.D_WORLD_IN, pb.D_CAND_IN, pb.FCT1_DTYPE_FP16, 0))
+    l_w = pb.L_WORLD
+    rel_bytes = (l_w * l_w + 3) // 4
+    for ep in epochs:
+        w_epoch = int(ep["w_epoch"])
+        turn = int(ep["turn"])
+        feat = np.zeros((l_w, pb.D_WORLD_IN), dtype=np.float16)
+        type_id = np.zeros((l_w,), dtype=np.uint8)
+        mask = np.zeros((l_w,), dtype=np.uint8)
+        mask[0] = 1
+        type_id[0] = 0
+        if ep.get("at_war"):
+            feat[0, 15] = np.float16(0.25)  # EF_AT_WAR_COUNT = 1 war
+        if ep.get("near_enemy"):
+            mask[46] = 1
+            type_id[46] = 8  # TOK_ENEMY_UNIT
+            feat[46, 2] = np.float16(1.0)       # is_combat
+            feat[46, 7] = np.float16(4.0 / 25.0)  # 4 hexes from own city (<= 8)
+        n_active = int(np.count_nonzero(mask))
+        buf.extend(pb._FTYPE.pack(pb.FCT1_FRAME_WORLD))
+        buf.extend(pb._WMETA.pack(w_epoch, turn, 0, 66, 42, 1, n_active, 0, l_w))
+        buf.extend(type_id.tobytes())
+        buf.extend(mask.tobytes())
+        buf.extend(np.zeros((l_w, 2), dtype="<i2").tobytes())
+        buf.extend(np.zeros((rel_bytes,), dtype=np.uint8).tobytes())
+        buf.extend(feat[mask != 0].astype("<f2").tobytes())
+        for sub_id in ep["decisions"]:
+            k = 2
+            buf.extend(pb._FTYPE.pack(pb.FCT1_FRAME_DECISION))
+            buf.extend(pb._DMETA.pack(turn, 0, int(sub_id), 0, 0, k, w_epoch, 5, 5, 0, 0, -0.6931, 0.0))
+            buf.extend(np.zeros((pb.D_ACT_IN,), dtype="<f2").tobytes())
+            buf.extend(np.zeros((k,), dtype=np.uint8).tobytes())
+            buf.extend(np.full((k,), -1, dtype=np.int8).tobytes())
+            buf.extend(np.zeros((k, 2), dtype="<i2").tobytes())
+            buf.extend(np.zeros((k, pb.D_CAND_IN), dtype="<f2").tobytes())
+    path.write_bytes(bytes(buf))
+
+
+def test_r6_causal_war_retention_and_keep_prob_passthrough(tmp_path: Path) -> None:
+    import inspect
+    import fc_online_actor_worker as worker
+
+    # Confirm zero outcome-dependent sampling parameter (no future cap_loss_turn in parser!)
+    sig = inspect.signature(worker.parse_fct1_with_returns)
+    assert "cap_loss_turn" not in sig.parameters
+
+    fct1_p = tmp_path / "causal_war.fct1"
+    _write_synthetic_fct1(
+        fct1_p,
+        [
+            {"w_epoch": 1, "turn": 10, "at_war": False, "near_enemy": False, "decisions": [11] * 40 + [2] * 40},
+            {"w_epoch": 2, "turn": 80, "at_war": True, "near_enemy": False, "decisions": [11] * 40 + [2] * 40 + [1] * 5 + [4] * 5},
+            {"w_epoch": 3, "turn": 90, "at_war": False, "near_enemy": True, "decisions": [11] * 30 + [9] * 30},
+        ],
+    )
+    g_map = {10: 0.1, 80: 0.2, 90: 0.3}
+
+    # 1. Under v26_space_conv_r6 defaults (unit_keep=1.0, micro_keep=0.25, siege_keep_all=True):
+    u_r6, m_r6 = worker.resolve_keep_probs("v26_space_conv_r6")
+    assert u_r6 == pytest.approx(1.0)
+    assert m_r6 == pytest.approx(0.25)
+    recs_r6 = worker.parse_fct1_with_returns(
+        fct1_p, g_map, seed=1, unit_order_keep_prob=u_r6, micro_keep_prob=m_r6,
+        rng=np.random.default_rng(7), siege_keep_all=True,
+    )
+    sub11_all = [r for r in recs_r6 if r["sub_id"] == 11]
+    assert len(sub11_all) == 110, "R6 must retain 100% of unit orders unconditionally"
+    war_micro = [r for r in recs_r6 if r["turn"] in (80, 90) and r["sub_id"] in (2, 9)]
+    peace_micro = [r for r in recs_r6 if r["turn"] == 10 and r["sub_id"] == 2]
+    assert len(war_micro) == 70, "Causal war/threat turns must retain 100% of micro decisions"
+    assert len(peace_micro) < 30, "Peaceful turns still subsample micro decisions at 0.25"
+
+    # 2. Even if unit_keep_prob is lowered explicitly, causal war/threat turns retain 100% of sub-11
+    recs_low = worker.parse_fct1_with_returns(
+        fct1_p, g_map, seed=1, unit_order_keep_prob=0.10, micro_keep_prob=0.10,
+        rng=np.random.default_rng(7), siege_keep_all=True,
+    )
+    war_sub11 = [r for r in recs_low if r["turn"] in (80, 90) and r["sub_id"] == 11]
+    peace_sub11 = [r for r in recs_low if r["turn"] == 10 and r["sub_id"] == 11]
+    assert len(war_sub11) == 70
+    assert len(peace_sub11) < 20
+
+    # 3. CLI & remote command pass-through in fc_online_rl
+    ap = online_rl.build_arg_parser()
+    args_r6 = ap.parse_args(["plan", "--lineage-id", "r6_test", "--engine-profile", "v26_space_conv_r6"])
+    cfg_r6 = online_rl._config_from_args(args_r6)
+    assert cfg_r6.unit_keep_prob == pytest.approx(1.0)
+    assert cfg_r6.micro_keep_prob == pytest.approx(0.25)
+
+    args_custom = ap.parse_args([
+        "plan", "--lineage-id", "r6_custom", "--engine-profile", "v26_space_conv_r6",
+        "--unit-keep-prob", "0.75", "--micro-keep-prob", "0.35",
+    ])
+    cfg_custom = online_rl._config_from_args(args_custom)
+    assert cfg_custom.unit_keep_prob == pytest.approx(0.75)
+    assert cfg_custom.micro_keep_prob == pytest.approx(0.35)
+
+    cmd_stream = online_rl.build_remote_stream_actor_command(
+        worker_script="/tmp/w.py", binary=online_rl.ENGINE_PROFILES["v26_space_conv_r6"]["remote_binary"],
+        checkpoint="/tmp/c.cvfc", hot_reload_dir="/tmp/hr", out_dir="/tmp/out", stop_file="/tmp/stop",
+        worker_cap=8, mix_spec_json="{}", lineage_id="r6_custom", iteration=1,
+        engine_profile="v26_space_conv_r6", unit_keep_prob=0.75, micro_keep_prob=0.35,
+    )
+    assert "--unit-keep-prob 0.75" in cmd_stream
+    assert "--micro-keep-prob 0.35" in cmd_stream
+    assert "CIV5_FC_REWARD_V6_EVENT=1" in cmd_stream
+    assert "CIV5_FC_SIEGE_KEEP_ALL=1" in cmd_stream
+
+
+def test_merge_shards_cuts_on_complete_episode_boundaries_no_fake_done(tmp_path: Path) -> None:
+    def _write_ep_shard(path: Path, eps: list[tuple[int, int]], dec_start: int) -> None:
+        ep_ids, turns, dones, sids = [], [], [], []
+        for ep_id, length in eps:
+            for t in range(length):
+                ep_ids.append(ep_id)
+                turns.append(t)
+                dones.append(t == length - 1)
+                sids.append(11 if t % 2 == 0 else 1)
+        n = len(ep_ids)
+        np.savez(
+            path,
+            episode_id=np.array(ep_ids, dtype=np.int64),
+            turn=np.array(turns, dtype=np.int16),
+            done=np.array(dones, dtype=np.bool_),
+            sub_id=np.array(sids, dtype=np.uint8),
+            decision_id=np.arange(dec_start, dec_start + n, dtype=np.int64),
+        )
+
+    s1 = tmp_path / "s1.npz"
+    s2 = tmp_path / "s2.npz"
+    _write_ep_shard(s1, [(101, 4), (102, 4)], dec_start=100)
+    _write_ep_shard(s2, [(201, 4), (202, 4)], dec_start=200)
+
+    # Cap=10 lands mid-episode in ep 201 -> MUST cut cleanly at episode boundary (8 rows, 2 complete episodes)
+    out_cut = tmp_path / "merged_cut.npz"
+    meta = online_rl.merge_and_validate_npz_shards([s1, s2], out_cut, max_decisions=10)
+    assert meta["n_samples"] == 8
+    assert meta["n_episodes"] == 2
+    assert meta["decisions_capped_from"] == 16
+    assert meta["episode_boundary_cut"] is True
+    assert meta["truncated_last_episode"] is False
+    assert meta["subsystem_row_share"]["SUB_UNIT_ORDER"] == pytest.approx(0.5)
+    assert meta["subsystem_row_share"]["SUB_CITY_PRODUCTION"] == pytest.approx(0.5)
+    with np.load(out_cut, allow_pickle=False) as z:
+        assert z["episode_id"].tolist() == [101, 101, 101, 101, 102, 102, 102, 102]
+        assert z["done"].tolist() == [False, False, False, True, False, False, False, True]
+
+    # Single episode alone exceeds cap=3 -> MUST keep complete 6-row episode without forging done[2]=True!
+    s_big = tmp_path / "s_big.npz"
+    _write_ep_shard(s_big, [(901, 6), (902, 6)], dec_start=900)
+    out_big = tmp_path / "merged_big.npz"
+    meta_big = online_rl.merge_and_validate_npz_shards([s_big], out_big, max_decisions=3)
+    assert meta_big["n_samples"] == 6
+    assert meta_big["n_episodes"] == 1
+    assert meta_big["single_episode_exceeded_cap"] is True
+    assert meta_big["truncated_last_episode"] is False
+    with np.load(out_big, allow_pickle=False) as z:
+        assert z["done"].tolist() == [False, False, False, False, False, True]
+
+
+def test_v26_space_conv_r6_profile_registration_and_signal_health_telemetry(tmp_path: Path) -> None:
+    import fc_online_actor_worker as worker
+
+    assert "v26_space_conv_r6" in worker.VALID_ENGINE_PROFILES
+    assert "v26_space_conv_r6" in online_rl.VALID_ENGINE_PROFILES
+    base_8 = worker.ENGINE_PROFILES["v26_space_conv"]["env"]
+    r6_w_env = worker.ENGINE_PROFILES["v26_space_conv_r6"]["env"]
+    r6_c_env = online_rl.ENGINE_PROFILES["v26_space_conv_r6"]["env"]
+    for k, v in base_8.items():
+        assert r6_w_env[k] == v
+        assert r6_c_env[k] == v
+    for req_flag in ("CIV5_FC_REWARD_V5_SURV", "CIV5_FC_REWARD_V6_EVENT", "CIV5_FC_SIEGE_KEEP_ALL"):
+        assert r6_w_env[req_flag] == "1"
+        assert r6_c_env[req_flag] == "1"
+
+    built_env = worker.build_engine_env("v26_space_conv_r6", include_mimalloc=False)
+    for k, v in r6_w_env.items():
+        assert built_env[k] == v
+
+    fake_bin = tmp_path / "civ5-headless-fc-pure-v26_varlen-avx2"
+    fake_bin.write_bytes(b"ELF_FAKE")
+    resolved = online_rl.resolve_local_binary_path(str(fake_bin), "v26_space_conv_r6", required=True)
+    assert resolved == fake_bin
+
+    # Signal-health telemetry & stale_dropped_by_turn pooling
+    games = [
+        {
+            "rc": 0, "difficulty": "king", "map": "Pangaea.lua", "official_win": True, "end_turn": 270,
+            "cap_lost": False, "cap_loss_on_capture_turn": None,
+            "reward_components": {"win_bonus": 2.28, "shaping_total": 0.60, "cap_loss_event": 0.0, "space_shaping": 0.20},
+            "sub_counts": {"SUB_UNIT_ORDER": 60, "SUB_CITY_PRODUCTION": 30, "SUB_RESEARCH": 10},
+        },
+        {
+            "rc": 0, "difficulty": "king", "map": "Continents.lua", "official_win": False, "end_turn": 190,
+            "cap_lost": True, "cap_loss_on_capture_turn": True,
+            "reward_components": {"win_bonus": 0.0, "shaping_total": 0.30, "cap_loss_event": -0.36, "space_shaping": 0.0},
+            "sub_counts": {"SUB_UNIT_ORDER": 40, "SUB_CITY_PRODUCTION": 10},
+        },
+    ]
+    tel = worker.aggregate_telemetry(games, rl_batch_path="b.npz", decisions=150, engine_profile="v26_space_conv_r6")
+    assert tel["games_by_turn"] == {"t_lt_150": 0, "t_150_249": 1, "t_ge_250": 1}
+    assert tel["subsystem_row_share"]["SUB_UNIT_ORDER"] == pytest.approx(100 / 150, abs=1e-5)
+    assert tel["reward_component_means"]["win_bonus"] == pytest.approx(1.14, abs=1e-5)
+    assert tel["reward_component_means"]["cap_loss_event"] == pytest.approx(-0.18, abs=1e-5)
+    assert tel["cap_loss_on_capture_turn_frac"] == pytest.approx(1.0)
+
+    stale_b = {"t_lt_150": 0, "t_150_249": 0, "t_ge_250": 0}
+    online_rl._accumulate_stale_by_turn(stale_b, tel)
+    online_rl._accumulate_stale_by_turn(stale_b, {"mean_end_turn": 120.0, "games_completed": 3})
+    assert stale_b == {"t_lt_150": 3, "t_150_249": 1, "t_ge_250": 1}
+
+    pooled = online_rl._pool_signal_health_telemetry([tel])
+    assert pooled["subsystem_row_share"]["SUB_UNIT_ORDER"] == pytest.approx(100 / 150, abs=1e-5)
+    assert pooled["reward_component_means"]["win_bonus"] == pytest.approx(1.14, abs=1e-5)
+    assert pooled["cap_loss_on_capture_turn_frac"] == pytest.approx(1.0)

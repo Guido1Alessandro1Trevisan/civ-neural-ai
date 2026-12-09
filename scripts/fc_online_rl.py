@@ -84,7 +84,37 @@ import fc_lab_coord  # noqa: E402
 # ============================================================================
 
 PERSISTENT_BIN_DIR = "/home/guido/civ5-work/bin"
-VALID_ENGINE_PROFILES: Tuple[str, ...] = ("v24", "v25", "v25_2", "v25_3", "v26_varlen", "v26_space_conv", "v26_space_conv_r5")
+VALID_ENGINE_PROFILES: Tuple[str, ...] = (
+    "v24",
+    "v25",
+    "v25_2",
+    "v25_3",
+    "v26_varlen",
+    "v26_space_conv",
+    "v26_space_conv_r5",
+    "v26_space_conv_r6",
+)
+SUBSYSTEM_NAMES: Dict[int, str] = {
+    0: "SUB_RESEARCH",
+    1: "SUB_CITY_PRODUCTION",
+    2: "SUB_CITY_CITIZENS",
+    3: "SUB_CITY_PURCHASE",
+    4: "SUB_CITY_COMBAT",
+    5: "SUB_CITY_CONQUEST",
+    6: "SUB_POLICY_CIVICS",
+    7: "SUB_RELIGION",
+    8: "SUB_TRADE_ROUTE",
+    9: "SUB_SETTLER_WORKER",
+    10: "SUB_MILITARY_OP",
+    11: "SUB_UNIT_ORDER",
+    12: "SUB_DIPLOMACY_PROACTIVE",
+    13: "SUB_ESPIONAGE_CONGRESS",
+    14: "SUB_GREAT_PEOPLE",
+}
+R6_DEFAULT_UNIT_KEEP_PROB: float = 1.00
+R6_DEFAULT_MICRO_KEEP_PROB: float = 0.25
+DEFAULT_LEGACY_UNIT_KEEP_PROB: float = 0.12
+DEFAULT_LEGACY_MICRO_KEEP_PROB: float = 0.10
 DEFAULT_ENGINE_PROFILE = "v25"
 MIMALLOC_SO_PATH = "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"
 DEFAULT_ONLINE_SEED_BASE = 1_600_001
@@ -182,6 +212,24 @@ ENGINE_PROFILES: Dict[str, Dict[str, Any]] = {
             "CIV5_FC_VARLEN_WORLD": "1",
             "CIV5_FC_V26_SPACE_CONV": "1",
             "CIV5_FC_REWARD_V5_SURV": "1",
+        },
+    },
+    "v26_space_conv_r6": {
+        "binary_name": "civ5-headless-fc-pure-v26_varlen-avx2",
+        "remote_binary": f"{PERSISTENT_BIN_DIR}/civ5-headless-fc-pure-v26_varlen-avx2",
+        "local_binary": str(REPO_ROOT / "runs" / "bin" / "civ5-headless-fc-pure-v26_varlen-avx2"),
+        "env": {
+            "CIV5_FC_V23_INTERFACE": "1",
+            "CIV5_FC_V24_PLAN_PERSIST": "1",
+            "CIV5_FC_V24_PLAN_EMA": "0.15",
+            "CIV5_FC_V24_RIVAL_OBS": "1",
+            "CIV5_FC_V25_NAVAL_ECON": "1",
+            "CIV5_FC_V25_SAFE_EMERG_SS": "0",
+            "CIV5_FC_VARLEN_WORLD": "1",
+            "CIV5_FC_V26_SPACE_CONV": "1",
+            "CIV5_FC_REWARD_V5_SURV": "1",
+            "CIV5_FC_REWARD_V6_EVENT": "1",
+            "CIV5_FC_SIEGE_KEEP_ALL": "1",
         },
     },
 }
@@ -543,6 +591,112 @@ def _detect_binary_profile_tag(binary: str) -> Optional[str]:
     return None
 
 
+def resolve_keep_probs(
+    engine_profile: str,
+    unit_keep_prob: Optional[float] = None,
+    micro_keep_prob: Optional[float] = None,
+) -> Tuple[float, float]:
+    """Resolve effective `(unit_keep_prob, micro_keep_prob)` for `engine_profile`."""
+    prof = str(engine_profile or "").strip().lower()
+    default_u = R6_DEFAULT_UNIT_KEEP_PROB if prof == "v26_space_conv_r6" else DEFAULT_LEGACY_UNIT_KEEP_PROB
+    default_m = R6_DEFAULT_MICRO_KEEP_PROB if prof == "v26_space_conv_r6" else DEFAULT_LEGACY_MICRO_KEEP_PROB
+    eff_u = default_u if unit_keep_prob is None else float(unit_keep_prob)
+    eff_m = default_m if micro_keep_prob is None else float(micro_keep_prob)
+    return max(0.0, min(1.0, eff_u)), max(0.0, min(1.0, eff_m))
+
+
+def _accumulate_stale_by_turn(bucket: Dict[str, int], cmeta: Mapping[str, Any]) -> None:
+    """Attribute stale-dropped chunk games into `t_lt_150`, `t_150_249`, `t_ge_250` turn buckets."""
+    gbt = cmeta.get("games_by_turn")
+    if isinstance(gbt, Mapping) and any(k in gbt for k in ("t_lt_150", "t_150_249", "t_ge_250")):
+        for bk in ("t_lt_150", "t_150_249", "t_ge_250"):
+            bucket[bk] = int(bucket.get(bk, 0)) + max(0, int(gbt.get(bk, 0) or 0))
+        return
+    mt = cmeta.get("mean_end_turn", cmeta.get("end_turn"))
+    n_g = max(1, int(cmeta.get("games_completed", cmeta.get("games", 1)) or 1))
+    if mt is None:
+        return
+    try:
+        t_val = float(mt)
+    except (TypeError, ValueError):
+        return
+    if not math.isfinite(t_val):
+        return
+    if t_val < 150.0:
+        bucket["t_lt_150"] = int(bucket.get("t_lt_150", 0)) + n_g
+    elif t_val < 250.0:
+        bucket["t_150_249"] = int(bucket.get("t_150_249", 0)) + n_g
+    else:
+        bucket["t_ge_250"] = int(bucket.get("t_ge_250", 0)) + n_g
+
+
+def _pool_signal_health_telemetry(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    merge_meta: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Pool exact `subsystem_row_share`, `reward_component_means`, and `cap_loss_on_capture_turn_frac`."""
+    sub_share: Dict[str, float] = {}
+    if isinstance(merge_meta, Mapping) and isinstance(merge_meta.get("subsystem_row_share"), Mapping) and merge_meta["subsystem_row_share"]:
+        sub_share = {str(k): float(v) for k, v in merge_meta["subsystem_row_share"].items()}
+    else:
+        sub_counts: Dict[str, int] = {}
+        for rec in records:
+            sc = rec.get("subsystem_counts")
+            if isinstance(sc, Mapping):
+                for sk, sv in sc.items():
+                    iv = int(sv or 0)
+                    if iv > 0:
+                        sub_counts[str(sk)] = sub_counts.get(str(sk), 0) + iv
+        tot_s = sum(sub_counts.values())
+        if tot_s > 0:
+            sub_share = {k: round(float(v) / float(tot_s), 6) for k, v in sorted(sub_counts.items())}
+
+    rc_keys = ("win_bonus", "shaping_total", "cap_loss_event", "space_shaping")
+    rc_sums: Dict[str, float] = {k: 0.0 for k in rc_keys}
+    rc_n = 0
+    for rec in records:
+        r_n = int(rec.get("reward_component_n", 0) or 0)
+        r_s = rec.get("reward_component_sums")
+        if r_n > 0 and isinstance(r_s, Mapping):
+            rc_n += r_n
+            for k in rc_keys:
+                rc_sums[k] += float(r_s.get(k, 0.0) or 0.0)
+        elif isinstance(rec.get("reward_component_means"), Mapping) and rec["reward_component_means"]:
+            w_n = max(1, int(rec.get("games_completed", rec.get("games", 1)) or 1))
+            rc_n += w_n
+            for k in rc_keys:
+                rc_sums[k] += float(rec["reward_component_means"].get(k, 0.0) or 0.0) * float(w_n)
+    rc_means: Dict[str, float] = (
+        {k: round(rc_sums[k] / float(rc_n), 6) for k in rc_keys}
+        if rc_n > 0
+        else {}
+    )
+
+    cap_hits = 0
+    cap_n = 0
+    for rec in records:
+        if rec.get("cap_loss_games") is not None and rec.get("cap_loss_on_capture_turn_hits") is not None:
+            cap_n += max(0, int(rec.get("cap_loss_games", 0) or 0))
+            cap_hits += max(0, int(rec.get("cap_loss_on_capture_turn_hits", 0) or 0))
+    cap_frac: Optional[float] = round(float(cap_hits) / float(cap_n), 6) if cap_n > 0 else None
+    if cap_frac is None:
+        # Fallback if chunks only carried per-chunk fraction
+        fracs = [
+            float(rec["cap_loss_on_capture_turn_frac"])
+            for rec in records
+            if rec.get("cap_loss_on_capture_turn_frac") is not None
+        ]
+        if fracs:
+            cap_frac = round(sum(fracs) / float(len(fracs)), 6)
+
+    return {
+        "subsystem_row_share": sub_share,
+        "reward_component_means": rc_means,
+        "cap_loss_on_capture_turn_frac": cap_frac,
+    }
+
+
 def resolve_local_binary_path(
     binary: str,
     engine_profile: str = DEFAULT_ENGINE_PROFILE,
@@ -560,7 +714,7 @@ def resolve_local_binary_path(
     if (
         bin_tag is not None
         and bin_tag != prof
-        and not (bin_tag == "v26_varlen" and prof in ("v26_space_conv", "v26_space_conv_r5"))
+        and not (bin_tag == "v26_varlen" and prof in ("v26_space_conv", "v26_space_conv_r5", "v26_space_conv_r6"))
     ):
         raise ValueError(
             f"Refusing mismatched binary {binary!r} (detected profile={bin_tag!r}) "
@@ -758,18 +912,55 @@ def merge_and_validate_npz_shards(
         cap = max(0, int(max_decisions or 0))
         decisions_capped_from: Optional[int] = total_input_rows if (cap > 0 and total_input_rows > cap) else None
 
-        # Plan exact retained row slice per shard up to `cap`, computing `target_l` ONLY across retained shards
+        # Plan exact retained row slice per shard up to `cap`, cutting strictly on COMPLETE EPISODE
+        # BOUNDARIES (never splitting an episode mid-trajectory or forging `done[-1] = True` on an alive turn!)
         retained_plan: List[Tuple[Path, int, int, int, Dict[str, Tuple[Tuple[int, ...], Any]]]] = []
         remaining = cap if cap > 0 else total_input_rows
+        accum_rows = 0
+        episode_boundary_cut = False
+        single_episode_exceeded_cap = False
         for p, shard_n, l_s, hdrs in scanned:
             if remaining <= 0:
                 break
-            keep_n = min(shard_n, remaining)
-            retained_plan.append((p, keep_n, shard_n, l_s, hdrs))
-            remaining -= keep_n
+            if shard_n <= remaining:
+                retained_plan.append((p, shard_n, shard_n, l_s, hdrs))
+                remaining -= shard_n
+                accum_rows += shard_n
+                continue
+            keep_n = remaining
+            if "episode_id" in hdrs:
+                with np.load(p, allow_pickle=False) as z:
+                    ep_col = np.asarray(z["episode_id"])
+                if keep_n > 0 and keep_n < shard_n and int(ep_col[keep_n - 1]) == int(ep_col[keep_n]):
+                    split_ep = int(ep_col[keep_n - 1])
+                    ep_start = keep_n - 1
+                    while ep_start > 0 and int(ep_col[ep_start - 1]) == split_ep:
+                        ep_start -= 1
+                    if ep_start > 0:
+                        keep_n = ep_start
+                        episode_boundary_cut = True
+                    elif accum_rows > 0:
+                        keep_n = 0
+                        episode_boundary_cut = True
+                    else:
+                        # Single episode alone exceeds cap: retain complete episode cleanly (never fake done=True)
+                        ep_end = keep_n
+                        while ep_end < shard_n and int(ep_col[ep_end]) == split_ep:
+                            ep_end += 1
+                        keep_n = ep_end
+                        episode_boundary_cut = True
+                        single_episode_exceeded_cap = True
+                del ep_col
+            if keep_n > 0:
+                retained_plan.append((p, keep_n, shard_n, l_s, hdrs))
+                accum_rows += keep_n
+            remaining = 0
+            break
 
         n_total = sum(item[1] for item in retained_plan)
         target_l = max((item[3] for item in retained_plan), default=0)
+        if cap > 0 and n_total < total_input_rows:
+            decisions_capped_from = total_input_rows
 
         # Pre-validate strictly disjoint episode_id & decision_id across retained shards (tiny 1D int64 arrays)
         seen_ids: Dict[str, set[int]] = {
@@ -797,6 +988,7 @@ def merge_and_validate_npz_shards(
                         del ep_col
 
         n_episodes = len(seen_ids["episode_id"]) if "episode_id" in seen_ids else 0
+        subsystem_row_share: Dict[str, float] = {}
 
         # Pass 2: Stream key-by-key into output ZIP (.npz) with only ONE bounded key array in RAM at a time
         out_p = Path(out_path)
@@ -843,8 +1035,11 @@ def merge_and_validate_npz_shards(
                             del arr
                         row_off = row_end
 
-                    if k == "done" and truncated_last_episode and n_total > 0:
-                        out_arr[n_total - 1] = True
+                    if k == "sub_id" and n_total > 0:
+                        uniq_s, cnts_s = np.unique(out_arr, return_counts=True)
+                        for s_val, c_val in zip(uniq_s.tolist(), cnts_s.tolist()):
+                            sname = SUBSYSTEM_NAMES.get(int(s_val), f"SUB_{int(s_val)}")
+                            subsystem_row_share[sname] = round(float(c_val) / float(n_total), 6)
 
                     with zf.open(f"{k}.npy", "w", force_zip64=True) as entry:
                         npfmt.write_array(entry, out_arr, allow_pickle=False)
@@ -870,13 +1065,18 @@ def merge_and_validate_npz_shards(
         "n_episodes": n_episodes,
         "cp_leak": int(observed_cp_leak),
         "size_mb": round(out_p.stat().st_size / (1024 * 1024), 2),
+        "truncated_last_episode": bool(truncated_last_episode),
     }
     if target_l > 0:
         meta["max_world_len"] = int(target_l)
     if decisions_capped_from is not None:
         meta["decisions_capped_from"] = decisions_capped_from
-    if truncated_last_episode:
-        meta["truncated_last_episode"] = True
+    if episode_boundary_cut:
+        meta["episode_boundary_cut"] = True
+    if single_episode_exceeded_cap:
+        meta["single_episode_exceeded_cap"] = True
+    if subsystem_row_share:
+        meta["subsystem_row_share"] = subsystem_row_share
     return meta
 
 
@@ -4395,6 +4595,8 @@ def build_remote_collect_batch_command(
     group_k: int = 4,
     seed_base: int = DEFAULT_ONLINE_SEED_BASE,
     gamma_turn: float = 0.9985,
+    unit_keep_prob: Optional[float] = None,
+    micro_keep_prob: Optional[float] = None,
     engine_profile: str = DEFAULT_ENGINE_PROFILE,
     db_path: str = DEFAULT_DB,
     lua_path: str = DEFAULT_LUA,
@@ -4403,6 +4605,7 @@ def build_remote_collect_batch_command(
     """Build remote SSH shell command invoking `fc_online_actor_worker.py --mode collect-batch`."""
     eff_binary = validate_remote_binary_path(binary)
     prof = resolve_engine_profile(engine_profile, binary=eff_binary)
+    eff_u_keep, eff_m_keep = resolve_keep_probs(prof, unit_keep_prob, micro_keep_prob)
     eng_env = build_engine_actor_env(prof, db_path=db_path, lua_path=lua_path)
     eng_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in eng_env.items())
     sample_flag = " --save-sample-fct1" if save_sample_fct1 else ""
@@ -4430,6 +4633,8 @@ def build_remote_collect_batch_command(
         f"--group-k {int(group_k)} "
         f"--seed-base {int(seed_base)} "
         f"--gamma-turn {float(gamma_turn):.6g} "
+        f"--unit-keep-prob {float(eff_u_keep):.6g} "
+        f"--micro-keep-prob {float(eff_m_keep):.6g} "
         f"--iteration {int(iteration)} "
         f"--vm-index {int(vm_index)}"
         f"{sample_flag}"
@@ -4452,6 +4657,8 @@ def build_remote_stream_actor_command(
     group_k: int = 4,
     seed_base: int = DEFAULT_ONLINE_SEED_BASE,
     gamma_turn: float = 0.9985,
+    unit_keep_prob: Optional[float] = None,
+    micro_keep_prob: Optional[float] = None,
     engine_profile: str = DEFAULT_ENGINE_PROFILE,
     db_path: str = DEFAULT_DB,
     lua_path: str = DEFAULT_LUA,
@@ -4463,6 +4670,7 @@ def build_remote_stream_actor_command(
     """Build detached `nohup` SSH command launching persistent `fc_online_actor_worker.py --mode stream`."""
     eff_binary = validate_remote_binary_path(binary)
     prof = resolve_engine_profile(engine_profile, binary=eff_binary)
+    eff_u_keep, eff_m_keep = resolve_keep_probs(prof, unit_keep_prob, micro_keep_prob)
     eng_env = build_engine_actor_env(prof, db_path=db_path, lua_path=lua_path)
     eng_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in eng_env.items())
     sample_flag = " --save-sample-fct1" if save_sample_fct1 else ""
@@ -4494,6 +4702,8 @@ def build_remote_stream_actor_command(
         f"--group-k {int(group_k)} "
         f"--seed-base {int(seed_base)} "
         f"--gamma-turn {float(gamma_turn):.6g} "
+        f"--unit-keep-prob {float(eff_u_keep):.6g} "
+        f"--micro-keep-prob {float(eff_m_keep):.6g} "
         f"--iteration {int(iteration)} "
         f"--vm-index {int(vm_index)} "
         f"--flush-games {int(flush_games)} "
@@ -4607,6 +4817,8 @@ class OnlineRLConfig:
     stream_flush_sec: float = DEFAULT_STREAM_FLUSH_SEC
     stream_poll_sec: float = DEFAULT_STREAM_POLL_SEC
     stream_collect_timeout_sec: float = DEFAULT_STREAM_COLLECT_TIMEOUT_SEC
+    unit_keep_prob: Optional[float] = None
+    micro_keep_prob: Optional[float] = None
 
     def __post_init__(self) -> None:
         if self.mode not in VALID_MODES:
@@ -4647,6 +4859,9 @@ class OnlineRLConfig:
         if explicit_profile in VALID_ENGINE_PROFILES and self.binary == DEFAULT_BINARY:
             self.binary = ENGINE_PROFILES[self.engine_profile]["remote_binary"]
         self.binary = validate_remote_binary_path(self.binary)
+        self.unit_keep_prob, self.micro_keep_prob = resolve_keep_probs(
+            self.engine_profile, self.unit_keep_prob, self.micro_keep_prob
+        )
         self.games_per_vm = max(1, int(self.games_per_vm))
         self.group_k = max(1, int(self.group_k))
         self.seed_base = int(self.seed_base)
@@ -5918,6 +6133,8 @@ class OnlineRLLineage:
                     group_k=self.config.group_k,
                     seed_base=self.config.seed_base,
                     gamma_turn=self.config.gamma,
+                    unit_keep_prob=self.config.unit_keep_prob,
+                    micro_keep_prob=self.config.micro_keep_prob,
                     engine_profile=self.config.engine_profile,
                     flush_games=self.config.stream_flush_games,
                     flush_decisions=self.config.stream_flush_decisions,
@@ -6125,6 +6342,7 @@ class OnlineRLLineage:
         seen_local_json: set[str] = set()
         accumulated_decisions = 0
         stale_chunks_dropped = 0
+        stale_dropped_by_turn: Dict[str, int] = {"t_lt_150": 0, "t_150_249": 0, "t_ge_250": 0}
         foreign_chunks_dropped = 0
         duplicate_chunks_skipped = 0
         policy_push_retries = 0
@@ -6232,6 +6450,7 @@ class OnlineRLLineage:
                 if p_iter < min_allowed_policy_iter:
                     stale_chunks_dropped += 1
                     self._stale_chunks_dropped_total += 1
+                    _accumulate_stale_by_turn(stale_dropped_by_turn, cmeta)
                     dropped_stale_ids.append(lp_json.name)
                     for dead_p in (lp_json, lp_npz):
                         try:
@@ -6267,6 +6486,7 @@ class OnlineRLLineage:
                 "entries": [],
                 "decisions": 0,
                 "stale_dropped": 0,
+                "stale_dropped_by_turn": {"t_lt_150": 0, "t_150_249": 0, "t_ge_250": 0},
                 "stale_chunk_ids": [],
                 "foreign_dropped": 0,
                 "foreign_chunk_ids": [],
@@ -6382,6 +6602,7 @@ class OnlineRLLineage:
                 # IMPALA/PPO policy-lag staleness filter: drop & purge remote stale chunk cleanly
                 if p_iter < min_allowed_policy_iter:
                     out["stale_dropped"] += 1
+                    _accumulate_stale_by_turn(out["stale_dropped_by_turn"], cmeta)
                     out["stale_chunk_ids"].append(local_j_name)
                     try:
                         if local_j_path.exists():
@@ -6502,6 +6723,8 @@ class OnlineRLLineage:
                     if res["stale_dropped"] > 0:
                         stale_chunks_dropped += int(res["stale_dropped"])
                         self._stale_chunks_dropped_total += int(res["stale_dropped"])
+                        for bk in ("t_lt_150", "t_150_249", "t_ge_250"):
+                            stale_dropped_by_turn[bk] += int(res.get("stale_dropped_by_turn", {}).get(bk, 0) or 0)
                     if res["stale_chunk_ids"]:
                         self._mark_chunks_consumed(res["stale_chunk_ids"], iteration=iteration, reason="stale_remote")
                     if res.get("foreign_dropped", 0) > 0:
@@ -6550,6 +6773,7 @@ class OnlineRLLineage:
                     "actor_mode": "stream",
                     "chunks_buffered": len(staged_entries),
                     "stale_chunks_dropped": stale_chunks_dropped,
+                    "stale_dropped_by_turn": dict(stale_dropped_by_turn),
                     "foreign_chunks_dropped": foreign_chunks_dropped,
                     "duplicate_chunks_skipped": duplicate_chunks_skipped,
                     "policy_push_retries": policy_push_retries,
@@ -6699,7 +6923,9 @@ class OnlineRLLineage:
             "mean_policy_lag": round(mean_policy_lag, 6),
             "max_policy_lag_seen": int(max_lag_obs),
             "stale_chunks_dropped": int(stale_chunks_dropped),
+            "stale_dropped_by_turn": dict(stale_dropped_by_turn),
         }
+        signal_health = _pool_signal_health_telemetry(selected_chunks, merge_meta=merge_meta)
 
         # Exact subgroup pooling for T100 cities: apply Prince -> alive -> all fallback ONCE across selected population
         if selected_chunks and all(
@@ -6774,6 +7000,10 @@ class OnlineRLLineage:
                 "decisions_carried_over": sum(int(e["decisions"]) for e in excess_entries),
                 "stale_chunks_dropped": stale_chunks_dropped,
                 "stale_chunks_dropped_total": int(self._stale_chunks_dropped_total),
+                "stale_dropped_by_turn": dict(stale_dropped_by_turn),
+                "subsystem_row_share": signal_health["subsystem_row_share"],
+                "reward_component_means": signal_health["reward_component_means"],
+                "cap_loss_on_capture_turn_frac": signal_health["cap_loss_on_capture_turn_frac"],
                 "foreign_chunks_dropped": foreign_chunks_dropped,
                 "foreign_chunks_dropped_total": int(self._foreign_chunks_dropped_total),
                 "duplicate_chunks_skipped": duplicate_chunks_skipped,
@@ -6878,6 +7108,8 @@ class OnlineRLLineage:
                 group_k=self.config.group_k,
                 seed_base=wave_seed_base,
                 gamma_turn=self.config.gamma,
+                unit_keep_prob=self.config.unit_keep_prob,
+                micro_keep_prob=self.config.micro_keep_prob,
                 engine_profile=self.config.engine_profile,
                 save_sample_fct1=bool(want_vgs_sample and vm_idx == 0),
             )
@@ -7093,6 +7325,7 @@ class OnlineRLLineage:
         else:
             batch_arch_wr = _weighted_mean("archipelago_wr")
             batch_arch_n = _pool_batch_count(("archipelago_n", "archipelago_games"))
+        batch_signal_health = _pool_signal_health_telemetry(all_vm_records, merge_meta=merge_meta)
         return OnlineTelemetry(
             decisions=total_decisions,
             games_completed=total_games,
@@ -7120,6 +7353,9 @@ class OnlineRLLineage:
                 "rl_batch": local_merged_batch or ",".join(rl_batches),
                 "local_rl_batch": local_merged_batch,
                 "merge_meta": merge_meta,
+                "subsystem_row_share": batch_signal_health["subsystem_row_share"],
+                "reward_component_means": batch_signal_health["reward_component_means"],
+                "cap_loss_on_capture_turn_frac": batch_signal_health["cap_loss_on_capture_turn_frac"],
                 "vgs_sample_fct1": vgs_pulled["path"],
                 "vm_count": len(vm_records),
                 "errors": errors,
@@ -8438,6 +8674,18 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         default=DEFAULT_STREAM_POLL_SEC,
         help="Harvester poll interval in seconds in --actor-mode stream (default 8.0)",
     )
+    parser.add_argument(
+        "--unit-keep-prob",
+        type=float,
+        default=None,
+        help="Pass-through Sub-11 unit order keep probability forwarded to remote actors (default: 1.00 on v26_space_conv_r6, 0.12 legacy)",
+    )
+    parser.add_argument(
+        "--micro-keep-prob",
+        type=float,
+        default=None,
+        help="Pass-through Sub-2/9/12 micro keep probability forwarded to remote actors (default: 0.25 on v26_space_conv_r6, 0.10 legacy)",
+    )
 
 
 def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
@@ -8505,6 +8753,8 @@ def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
         stream_flush_decisions=int(getattr(args, "stream_flush_decisions", DEFAULT_STREAM_FLUSH_DECISIONS) or DEFAULT_STREAM_FLUSH_DECISIONS),
         stream_flush_sec=float(getattr(args, "stream_flush_sec", DEFAULT_STREAM_FLUSH_SEC) or DEFAULT_STREAM_FLUSH_SEC),
         stream_poll_sec=float(getattr(args, "stream_poll_sec", DEFAULT_STREAM_POLL_SEC) or DEFAULT_STREAM_POLL_SEC),
+        unit_keep_prob=(float(args.unit_keep_prob) if getattr(args, "unit_keep_prob", None) is not None else None),
+        micro_keep_prob=(float(args.micro_keep_prob) if getattr(args, "micro_keep_prob", None) is not None else None),
     )
 
 
@@ -8519,6 +8769,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--max-iterations", type=int, default=0, help="Stop after N updates (0 = continuous)")
     p_run.add_argument("--resume", action="store_true", help="Resume lineage state from existing manifest.json in --work-dir")
     p_run.add_argument("--dry-run", action="store_true", help="Simulate fleet & updates locally without GCP")
+    p_run.add_argument(
+        "--skip-integrity-gate",
+        action="store_true",
+        help="Bypass automatic Gate 1 learning integrity pre-flight check (not recommended)",
+    )
 
     p_status = sub.add_parser("status", help="Inspect lineage manifest, claims, queue, and budget")
     _add_common_args(p_status)
@@ -8542,6 +8797,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(read_lineage_status(cfg), indent=2))
         return 0
     if args.cmd == "run":
+        if not cfg.dry_run and not bool(getattr(args, "skip_integrity_gate", False)):
+            try:
+                import fc_learning_integrity_gate as _lig  # type: ignore
+            except ImportError:
+                sys.path.insert(0, str(Path(__file__).resolve().parent))
+                import fc_learning_integrity_gate as _lig  # type: ignore
+            gate_res = _lig.run_all_gates()
+            if not gate_res.get("all_ok", False):
+                print(
+                    "[online_rl] BLOCKED by Gate 1 Learning Integrity pre-flight: "
+                    + json.dumps(
+                        {
+                            "failed_checks": gate_res.get("failed_checks", []),
+                            "failure_reasons": gate_res.get("failure_reasons", []),
+                        },
+                        indent=2,
+                    ),
+                    file=sys.stderr,
+                )
+                return 2
+            print(
+                f"[online_rl] Gate 1 Learning Integrity pre-flight PASSED "
+                f"({gate_res.get('elapsed_s', 0.0):.3f}s, all_ok=True)",
+                flush=True,
+            )
         lineage = OnlineRLLineage(cfg)
         result = lineage.run()
         print(json.dumps(result, indent=2))

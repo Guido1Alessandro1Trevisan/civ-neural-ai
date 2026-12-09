@@ -902,6 +902,7 @@ def test_backwards_curriculum_remote_run_job_cleans_dev_shm_on_timeout(tmp_path:
     shm_root.mkdir()
     save_dir = tmp_path / "saves"
     save_dir.mkdir()
+    (save_dir / "s_timeout.Civ5Save").write_bytes(b"CIV5SAVE_DUMMY")
     fct1_dir = tmp_path / "fct1"
     fct1_dir.mkdir()
 
@@ -917,7 +918,7 @@ def test_backwards_curriculum_remote_run_job_cleans_dev_shm_on_timeout(tmp_path:
             "job_idx": 0,
             "stage_code": "E",
             "save_id": "s_timeout",
-            "save_file": "",
+            "save_file": "s_timeout.Civ5Save",
             "seed": 892001,
             "map_name": "Pangaea.lua",
             "difficulty": "king",

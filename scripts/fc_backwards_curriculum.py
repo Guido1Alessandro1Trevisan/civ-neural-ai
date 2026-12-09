@@ -179,6 +179,83 @@ _FCT1_HDR = struct.Struct("<6I")
 _FCT1_FTYPE = struct.Struct("<I")
 _FCT1_WMETA = struct.Struct("<Iii2h4B")
 _FCT1_DMETA = struct.Struct("<2i4BI4h2f")
+FCT1_FLAG_VARLEN_WORLD: int = 1
+VALID_WORLD_BUCKETS: Tuple[int, ...] = (64, 96, 128, 192)
+
+# Canonical v23..v26 engine profiles & 8 `v26_space_conv` env flags forwarded to remote workers
+VALID_ENGINE_PROFILES: Tuple[str, ...] = (
+    "auto",
+    "v22",
+    "v24",
+    "v25",
+    "v25_2",
+    "v25_3",
+    "v26_varlen",
+    "v26_space_conv",
+    "v26_space_conv_r5",
+)
+V26_SPACE_CONV_ENV_KEYS: Tuple[str, ...] = (
+    "CIV5_FC_V23_INTERFACE",
+    "CIV5_FC_V24_PLAN_PERSIST",
+    "CIV5_FC_V24_PLAN_EMA",
+    "CIV5_FC_V24_RIVAL_OBS",
+    "CIV5_FC_V25_NAVAL_ECON",
+    "CIV5_FC_V25_SAFE_EMERG_SS",
+    "CIV5_FC_VARLEN_WORLD",
+    "CIV5_FC_V26_SPACE_CONV",
+)
+V26_SPACE_CONV_ENV_DEFAULTS: Dict[str, str] = {
+    "CIV5_FC_V23_INTERFACE": "1",
+    "CIV5_FC_V24_PLAN_PERSIST": "1",
+    "CIV5_FC_V24_PLAN_EMA": "0.15",
+    "CIV5_FC_V24_RIVAL_OBS": "1",
+    "CIV5_FC_V25_NAVAL_ECON": "1",
+    "CIV5_FC_V25_SAFE_EMERG_SS": "0",
+    "CIV5_FC_VARLEN_WORLD": "1",
+    "CIV5_FC_V26_SPACE_CONV": "1",
+}
+V26_VARLEN_ENV_DEFAULTS: Dict[str, str] = {
+    **V26_SPACE_CONV_ENV_DEFAULTS,
+    "CIV5_FC_V26_SPACE_CONV": "0",
+}
+ENGINE_PROFILE_ENV_DEFAULTS: Dict[str, Dict[str, str]] = {
+    "v22": {},
+    "v24": {
+        "CIV5_FC_V23_INTERFACE": "1",
+        "CIV5_FC_V24_PLAN_PERSIST": "1",
+        "CIV5_FC_V24_PLAN_EMA": "0.15",
+        "CIV5_FC_V24_RIVAL_OBS": "1",
+    },
+    "v25": {
+        "CIV5_FC_V23_INTERFACE": "1",
+        "CIV5_FC_V24_PLAN_PERSIST": "1",
+        "CIV5_FC_V24_PLAN_EMA": "0.15",
+        "CIV5_FC_V24_RIVAL_OBS": "1",
+        "CIV5_FC_V25_NAVAL_ECON": "1",
+    },
+    "v25_2": {
+        "CIV5_FC_V23_INTERFACE": "1",
+        "CIV5_FC_V24_PLAN_PERSIST": "1",
+        "CIV5_FC_V24_PLAN_EMA": "0.15",
+        "CIV5_FC_V24_RIVAL_OBS": "1",
+        "CIV5_FC_V25_NAVAL_ECON": "1",
+        "CIV5_FC_V25_SAFE_EMERG_SS": "0",
+    },
+    "v25_3": {
+        "CIV5_FC_V23_INTERFACE": "1",
+        "CIV5_FC_V24_PLAN_PERSIST": "1",
+        "CIV5_FC_V24_PLAN_EMA": "0.15",
+        "CIV5_FC_V24_RIVAL_OBS": "1",
+        "CIV5_FC_V25_NAVAL_ECON": "1",
+        "CIV5_FC_V25_SAFE_EMERG_SS": "0",
+    },
+    "v26_varlen": dict(V26_VARLEN_ENV_DEFAULTS),
+    "v26_space_conv": dict(V26_SPACE_CONV_ENV_DEFAULTS),
+    "v26_space_conv_r5": {
+        **V26_SPACE_CONV_ENV_DEFAULTS,
+        "CIV5_FC_REWARD_V5_SURV": "1",
+    },
+}
 
 # Canonical backwards execution order
 BACKWARDS_STAGE_ORDER: Tuple[str, ...] = ("E", "M", "O")
@@ -404,7 +481,7 @@ def count_ss_parts_added_from_decisions(
 
 
 def parse_fct1_space_funnel_strict(fct1_path: Path, *, seat: int = 0) -> Dict[str, Any]:
-    """Exact streaming binary `.fct1` / `.fct1.gz` Space funnel parser (`verb==59` SS-part filter)."""
+    """Exact streaming binary `.fct1` / `.fct1.gz` Space funnel parser (legacy L=64 & varlen L in {64,96,128,192})."""
     res: Dict[str, Any] = {
         "rocketry_turn": None,
         "apollo_offered": 0,
@@ -425,10 +502,12 @@ def parse_fct1_space_funnel_strict(fct1_path: Path, *, seat: int = 0) -> Dict[st
     if n_bytes < 24:
         return res
 
-    magic, ver, dw, dc, fdtype, _ = _FCT1_HDR.unpack_from(raw, 0)
+    magic, ver, dw, dc, fdtype, flags = _FCT1_HDR.unpack_from(raw, 0)
     if magic != loss_rep.CPP_FCT1_MAGIC or ver != loss_rep.CPP_FCT1_VERSION or dc < 13:
         return res
 
+    is_varlen = (int(flags) & FCT1_FLAG_VARLEN_WORLD) != 0
+    ptr_sz = 2 if is_varlen else 1
     ffmt = "e" if fdtype == 1 else "f"
     fsz = 2 if fdtype == 1 else 4
     pos = 24
@@ -439,10 +518,19 @@ def parse_fct1_space_funnel_strict(fct1_path: Path, *, seat: int = 0) -> Dict[st
         if ft == 1:
             if pos + 20 > n_bytes:
                 break
-            _weid, _turn, _s, _mw, _mh, _wx, n_act, has_mp, _ = _FCT1_WMETA.unpack_from(raw, pos)
-            pos += 20 + 64 + 64 + 256 + 1024 + (n_act * dw * fsz)
-            if has_mp:
-                pos += (64 + 10) * fsz
+            _weid, _turn, _s, _mw, _mh, _wx, _n_act, has_mp, l_world_byte = _FCT1_WMETA.unpack_from(raw, pos)
+            l_w = int(l_world_byte) if (is_varlen and int(l_world_byte) in VALID_WORLD_BUCKETS) else 64
+            rel_packed_bytes = (l_w * l_w + 3) // 4
+            world_fixed_tail = l_w + l_w + (l_w * 4) + rel_packed_bytes
+            if pos + 20 + world_fixed_tail > n_bytes:
+                break
+            mask_start = pos + 20 + l_w
+            mask_bytes = raw[mask_start : mask_start + l_w]
+            n_act = l_w - mask_bytes.count(0)
+            world_total = 20 + world_fixed_tail + (n_act * dw * fsz) + ((64 + 10) * fsz if has_mp else 0)
+            if pos + world_total > n_bytes:
+                break
+            pos += world_total
         elif ft == 2:
             if pos + 32 > n_bytes:
                 break
@@ -450,10 +538,10 @@ def parse_fct1_space_funnel_strict(fct1_path: Path, *, seat: int = 0) -> Dict[st
                 _FCT1_DMETA.unpack_from(raw, pos)
             )
             pos += 32 + 16 * fsz
-            if pos + k_cands * (2 + 4 + dc * fsz) > n_bytes:
+            if pos + k_cands * (1 + ptr_sz + 4 + dc * fsz) > n_bytes:
                 break
             c_verb = raw[pos : pos + k_cands]
-            pos += k_cands + k_cands + k_cands * 4
+            pos += k_cands * (1 + ptr_sz + 4)
             c_feat = struct.unpack_from(f"<{k_cands * dc}{ffmt}", raw, pos)
             pos += k_cands * dc * fsz
 
@@ -498,6 +586,64 @@ def parse_fct1_space_funnel_strict(fct1_path: Path, *, seat: int = 0) -> Dict[st
         else:
             break
     return res
+
+
+def resolve_curriculum_engine_profile(
+    engine_profile: Optional[str] = "auto",
+    *,
+    binary: str = "",
+    environ: Optional[Mapping[str, str]] = None,
+) -> str:
+    """Resolve active curriculum engine profile from explicit profile, binary name, or host env."""
+    raw = str(engine_profile or "auto").strip().lower()
+    if raw in ENGINE_PROFILE_ENV_DEFAULTS:
+        return raw
+    if raw and raw != "auto":
+        raise ValueError(f"Unsupported engine_profile {engine_profile!r}; expected one of {VALID_ENGINE_PROFILES}")
+    src = os.environ if environ is None else environ
+    name = Path(str(binary or "")).name.lower()
+    env_space_conv = str(src.get("CIV5_FC_V26_SPACE_CONV", "") or "").strip().lower() in ("1", "true", "yes", "on")
+    env_varlen = str(src.get("CIV5_FC_VARLEN_WORLD", "") or "").strip().lower() in ("1", "true", "yes", "on")
+    env_r5 = str(src.get("CIV5_FC_REWARD_V5_SURV", "") or "").strip().lower() in ("1", "true", "yes", "on")
+    if "v26_space_conv_r5" in name or (env_space_conv and env_r5):
+        return "v26_space_conv_r5"
+    if "v26_space_conv" in name or env_space_conv:
+        return "v26_space_conv"
+    if "v26_varlen" in name or "varlen" in name or env_varlen:
+        return "v26_varlen"
+    if "v25_3" in name or "v25.3" in name:
+        return "v25_3"
+    if "v25_2" in name or "v25.2" in name:
+        return "v25_2"
+    if "v25" in name:
+        return "v25"
+    if "v24" in name:
+        return "v24"
+    return "v22"
+
+
+def resolve_curriculum_engine_env(
+    engine_profile: Optional[str] = "auto",
+    *,
+    binary: str = "",
+    environ: Optional[Mapping[str, str]] = None,
+) -> Dict[str, str]:
+    """Return engine feature env flags to forward to local/remote workers.
+
+    Whenever `v26_varlen`, `v26_space_conv`, or `v26_space_conv_r5` is active (explicitly,
+    via binary filename, or via `os.environ`), all 8 `V26_SPACE_CONV_ENV_KEYS` are populated
+    and forwarded, while respecting explicit overrides from `environ`.
+    """
+    prof = resolve_curriculum_engine_profile(engine_profile, binary=binary, environ=environ)
+    env_out: Dict[str, str] = dict(ENGINE_PROFILE_ENV_DEFAULTS.get(prof, {}))
+    forwarded = fleet.collect_forwarded_engine_env(environ)
+    env_out.update(forwarded)
+    if prof in ("v26_varlen", "v26_space_conv", "v26_space_conv_r5"):
+        defaults = ENGINE_PROFILE_ENV_DEFAULTS[prof]
+        for k in V26_SPACE_CONV_ENV_KEYS:
+            if k not in env_out:
+                env_out[k] = defaults[k]
+    return env_out
 
 
 def verify_curriculum_fow_env(env: Mapping[str, str], *, require_bias_none: bool = False) -> None:
@@ -966,6 +1112,21 @@ class CurriculumRolloutOutcome:
     fct1_path: Optional[str] = None
     mock_decisions: List[Dict[str, Any]] = dataclasses.field(default_factory=list)
     wall_s: float = 0.0
+    loaded_from_save: bool = True
+    actual_start_turn: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if self.actual_start_turn is None:
+            self.actual_start_turn = int(self.save_t) if bool(self.loaded_from_save) else 0
+        else:
+            self.actual_start_turn = int(self.actual_start_turn)
+
+    @property
+    def is_t0_fallback(self) -> bool:
+        """True when a mid-game continuation (`save_t > 0`) fell back to Turn 0 instead of loading a save."""
+        req_t = int(self.save_t)
+        act_t = int(self.actual_start_turn) if self.actual_start_turn is not None else (req_t if self.loaded_from_save else 0)
+        return bool(req_t > 0 and ((not bool(self.loaded_from_save)) or act_t < req_t))
 
     @property
     def is_clean(self) -> bool:
@@ -974,6 +1135,7 @@ class CurriculumRolloutOutcome:
             and int(self.cp_leak) == 0
             and int(self.fow_violations) == 0
             and bool(self.strict_audit_enabled)
+            and not self.is_t0_fallback
         )
 
     @property
@@ -995,8 +1157,11 @@ def build_stage_runtime_env(
     rng_seed: int,
     fct1_path: Optional[str] = None,
     audit_path: Optional[str] = None,
+    engine_profile: str = "auto",
+    binary: str = "",
+    environ: Optional[Mapping[str, str]] = None,
 ) -> Tuple[Dict[str, str], int, int, int]:
-    """Build exact verified C++ `v22` runtime env for one curriculum rollout.
+    """Build exact verified C++ `v22`..`v26_space_conv` runtime env for one curriculum rollout.
 
     Returns `(env, fc_seed, plan_start_turn, plan_end_turn)`.
     """
@@ -1022,6 +1187,8 @@ def build_stage_runtime_env(
         ENV_PLAN_SUB_MASK: str(int(plan.sub_mask)),
         ENV_PLAN_BIAS: str(plan.plan_bias),
     }
+    engine_env = resolve_curriculum_engine_env(engine_profile, binary=binary, environ=environ)
+    env.update(engine_env)
     if plan.macro_eps > 0.0:
         env["CIV5_FC_MACRO_EPS"] = f"{plan.macro_eps:.4f}"
     if pos.handicap != "HANDICAP_PRINCE":
@@ -1075,7 +1242,14 @@ def build_stage_positions(
             spath: Optional[str] = None
             if sf:
                 sf_p = Path(sf)
-                spath = str(sf_p if sf_p.is_absolute() else (save_dir / sf_p))
+                if sf_p.is_absolute():
+                    spath = str(sf_p)
+                elif (save_dir / sf_p).is_file():
+                    spath = str(save_dir / sf_p)
+                elif (Path(save_bank_manifest).parent / sf_p).is_file():
+                    spath = str(Path(save_bank_manifest).parent / sf_p)
+                else:
+                    spath = str(save_dir / sf_p)
             sim_t = stage.sim_turns_for(save_t)
             sid = str(item.get("tag", f"stage{stage.code}_{diff}_s{seed_i}_t{save_t}"))
             gid = 100_000 + int(_deterministic_u64_seed(stage.code, sid, seed_i, save_t) % 899_999)
@@ -1148,6 +1322,9 @@ def build_stage_tasks(
     *,
     checkpoint: str = DEFAULT_CHECKPOINT,
     rng_seeds: Sequence[int] = (101, 102),
+    engine_profile: str = "auto",
+    binary: str = "",
+    environ: Optional[Mapping[str, str]] = None,
 ) -> List[CurriculumRolloutTask]:
     """Expand `(positions x plans x rng_seeds)` into verified `CurriculumRolloutTask`s."""
     tasks: List[CurriculumRolloutTask] = []
@@ -1160,6 +1337,9 @@ def build_stage_tasks(
                     plan,
                     checkpoint=checkpoint,
                     rng_seed=int(rng_s),
+                    engine_profile=engine_profile,
+                    binary=binary,
+                    environ=environ,
                 )
                 game_seed = int(pos.seed) + 101 * (int(rng_s) % 997 + 1)
                 tasks.append(
@@ -1428,6 +1608,11 @@ def evaluate_candidate_vs_baseline(
         reasons.append("strict_audit_disabled")
     if int(cand.rc) != 0 or int(base.rc) != 0:
         reasons.append(f"nonzero_rc:cand={cand.rc},base={base.rc}")
+    if cand.is_t0_fallback or base.is_t0_fallback:
+        reasons.append(
+            f"t0_save_fallback:cand=(loaded={cand.loaded_from_save},start={cand.actual_start_turn},req={cand.save_t}),"
+            f"base=(loaded={base.loaded_from_save},start={base.actual_start_turn},req={base.save_t})"
+        )
 
     delta_bankr = float(cand.bankrupt_turns - base.bankrupt_turns)
     if delta_bankr > float(stage.solvency_max_delta_bankr) + 1e-9:
@@ -1478,15 +1663,19 @@ def evaluate_stage_gate(
     by_key: Dict[Tuple[str, int], List[CurriculumRolloutOutcome]] = {}
     cp_leak_total = 0
     fow_viol_total = 0
+    t0_fallback_outcomes = 0
     for o in outcomes:
         cp_leak_total += abs(int(o.cp_leak))
         fow_viol_total += abs(int(o.fow_violations))
+        if o.is_t0_fallback:
+            t0_fallback_outcomes += 1
         by_key.setdefault((o.save_id, int(o.rng_seed)), []).append(o)
 
     accepted_pairs: List[CandidatePairEvaluation] = []
     rejected_solvency = 0
     rejected_cp = 0
     rejected_survival = 0
+    rejected_t0_fallback = 0
     all_evals: List[CandidatePairEvaluation] = []
 
     for (_sid, _rng), grp in sorted(by_key.items()):
@@ -1514,6 +1703,8 @@ def evaluate_stage_gate(
                 rejected_cp += 1
             if any("capital_not_alive" in r for r in ev.rejection_reasons):
                 rejected_survival += 1
+            if any("t0_save_fallback" in r for r in ev.rejection_reasons):
+                rejected_t0_fallback += 1
         passing = [ev for ev in evals_here if ev.accepted]
         if passing:
             best_ev = max(passing, key=lambda x: x.score_margin)
@@ -1545,6 +1736,8 @@ def evaluate_stage_gate(
         "verdict": "PASS" if len(gate_reasons) == 0 else "FAIL",
         "reasons": gate_reasons,
         "total_outcomes": len(outcomes),
+        "continuation_outcomes": len(outcomes) - t0_fallback_outcomes,
+        "t0_fallback_outcomes": t0_fallback_outcomes,
         "total_pairs_evaluated": len(all_evals),
         "accepted_pairs": len(accepted_pairs),
         "unique_accepted_map_seeds": len(unique_maps),
@@ -1553,6 +1746,7 @@ def evaluate_stage_gate(
         "rejected_solvency": rejected_solvency,
         "rejected_cp_leak": rejected_cp,
         "rejected_survival": rejected_survival,
+        "rejected_t0_fallback": rejected_t0_fallback,
         "mean_score_margin": round(mean_margin, 4),
         "mean_delta_bankr": round(mean_delta_bankr, 4),
         "winner_space_non_time_wins": space_wins,
@@ -1565,6 +1759,43 @@ def evaluate_stage_gate(
 # ============================================================================
 # Stage `.npz` Packaging & Stage Gate + Replay Stitcher (`stitch_curriculum_batches`)
 # ============================================================================
+def _pad_rel_packed_2bit(rel_packed: np.ndarray, l_src: int, l_dst: int) -> np.ndarray:
+    """Repack a 2-bit `(l_src, l_src)` relation matrix into a padded `(l_dst, l_dst)` buffer (pad code=3)."""
+    p = np.asarray(rel_packed, dtype=np.uint8).reshape(-1)
+    if l_src == l_dst:
+        return p
+    n_src_flat = l_src * l_src
+    unpacked = np.empty(p.size * 4, dtype=np.uint8)
+    unpacked[0::4] = p & 0x03
+    unpacked[1::4] = (p >> 2) & 0x03
+    unpacked[2::4] = (p >> 4) & 0x03
+    unpacked[3::4] = (p >> 6) & 0x03
+    mat_src = unpacked[:n_src_flat].reshape(l_src, l_src)
+    mat_dst = np.full((l_dst, l_dst), 3, dtype=np.uint8)
+    mat_dst[:l_src, :l_src] = mat_src
+    flat_dst = mat_dst.reshape(-1)
+    n_dst_bytes = (flat_dst.size + 3) // 4
+    pad_rem = n_dst_bytes * 4 - flat_dst.size
+    if pad_rem > 0:
+        flat_dst = np.concatenate([flat_dst, np.full((pad_rem,), 3, dtype=np.uint8)])
+    flat_dst = flat_dst.reshape(n_dst_bytes, 4)
+    return (
+        (flat_dst[:, 0] & 0x03)
+        | ((flat_dst[:, 1] & 0x03) << 2)
+        | ((flat_dst[:, 2] & 0x03) << 4)
+        | ((flat_dst[:, 3] & 0x03) << 6)
+    ).astype(np.uint8)
+
+
+def _pad_world_axis(arr: np.ndarray, target_l: int, fill_value: Any) -> np.ndarray:
+    cur_l = int(arr.shape[1])
+    if cur_l == target_l:
+        return arr
+    pad_shape = (arr.shape[0], target_l - cur_l) + arr.shape[2:]
+    pad = np.full(pad_shape, fill_value, dtype=arr.dtype)
+    return np.concatenate([arr, pad], axis=1)
+
+
 def make_synthetic_decision_record(
     *,
     rng: np.random.Generator,
@@ -1575,26 +1806,31 @@ def make_synthetic_decision_record(
     diff_id: int,
     chosen_idx: int = 0,
     num_cands: int = 4,
+    world_len: int = bm.L_WORLD,
 ) -> Dict[str, Any]:
-    """Create one compact, schema-exact decision record matching `fc_real_bnw_rl.py`."""
+    """Create one compact, schema-exact decision record matching `fc_real_bnw_rl.py` (legacy L=64 & varlen)."""
     k = max(2, min(bm.MAX_CANDS, int(num_cands)))
     ch = max(0, min(k - 1, int(chosen_idx)))
-    w_mask = np.zeros((bm.L_WORLD,), dtype=np.bool_)
+    l_w = int(world_len) if int(world_len) in VALID_WORLD_BUCKETS else bm.L_WORLD
+    rel_bytes = (l_w * l_w + 3) // 4
+    w_mask = np.zeros((l_w,), dtype=np.bool_)
     w_mask[:6] = True
-    w_feat = np.zeros((bm.L_WORLD, bm.D_WORLD_IN), dtype=np.float16)
+    w_feat = np.zeros((l_w, bm.D_WORLD_IN), dtype=np.float16)
     w_feat[:6] = rng.normal(0.0, 0.25, size=(6, bm.D_WORLD_IN)).astype(np.float16)
-    w_type = np.zeros((bm.L_WORLD,), dtype=np.uint8)
+    w_type = np.zeros((l_w,), dtype=np.uint8)
     w_type[:6] = np.array([0, 1, 2, 3, 4, 5], dtype=np.uint8)
-    w_qr = np.zeros((bm.L_WORLD, 2), dtype=np.int16)
-    w_rel = np.zeros((bm._REL_PACKED_BYTES,), dtype=np.uint8)
+    w_qr = np.full((l_w, 2), -1, dtype=np.int16)
+    w_qr[:6] = 0
+    w_rel = np.zeros((rel_bytes,), dtype=np.uint8)
     mem_prev = np.zeros((bm.D_MEM,), dtype=np.float16)
 
     cand_feat = rng.normal(0.0, 0.2, size=(k, bm.D_CAND_IN)).astype(np.float16)
     cand_verb = np.full((k,), 4 if sub_id == SUB_CITY_PRODUCTION else 2, dtype=np.uint8)
-    cand_ptr = np.arange(k, dtype=np.int8)
+    cand_ptr = np.arange(k, dtype=np.int16)
     cand_rel = np.zeros((k, 2), dtype=np.int16)
     return {
         "w": {
+            "world_len": l_w,
             "world_feat": w_feat,
             "world_type": w_type,
             "world_mask": w_mask,
@@ -1647,8 +1883,10 @@ def _extract_outcome_decisions(
         mv = memoryview(raw)
         n_bytes = len(mv)
         if n_bytes >= bm._HDR.size:
-            magic, ver, dw, dc, fdtype, _ = bm._HDR.unpack_from(mv, 0)
+            magic, ver, dw, dc, fdtype, flags = bm._HDR.unpack_from(mv, 0)
             if magic == bm.FCT1_MAGIC and ver == bm.FCT1_VERSION and dw == bm.D_WORLD_IN and dc == bm.D_CAND_IN:
+                is_varlen = (int(flags) & FCT1_FLAG_VARLEN_WORLD) != 0
+                ptr_sz = 2 if is_varlen else 1
                 is_fp16 = fdtype == bm.FCT1_DTYPE_FP16
                 f_dt = np.dtype("<f2") if is_fp16 else np.dtype("<f4")
                 f_sz = 2 if is_fp16 else 4
@@ -1663,38 +1901,49 @@ def _extract_outcome_decisions(
                     (ftype,) = bm._FTYPE.unpack_from(mv, pos)
                     pos += 4
                     if ftype == bm.FCT1_FRAME_WORLD:
-                        if pos + bm._WMETA.size + bm._WORLD_FIXED_TAIL > n_bytes:
+                        if pos + bm._WMETA.size > n_bytes:
                             break
-                        w_epoch, _turn, seat, map_w, _mh, wrap_x, _na, has_mp, _ = bm._WMETA.unpack_from(mv, pos)
+                        w_epoch, _turn, seat, map_w, _mh, wrap_x, _na, has_mp, l_world_byte = bm._WMETA.unpack_from(mv, pos)
                         pos += bm._WMETA.size
-                        mask_u8 = np.frombuffer(mv, dtype=np.uint8, count=bm.L_WORLD, offset=pos + bm.L_WORLD)
+                        l_w = int(l_world_byte) if (is_varlen and int(l_world_byte) in VALID_WORLD_BUCKETS) else bm.L_WORLD
+                        hex_qr_bytes = l_w * 4
+                        rel_packed_bytes = (l_w * l_w + 3) // 4
+                        world_fixed_tail = l_w + l_w + hex_qr_bytes + rel_packed_bytes
+                        if pos + world_fixed_tail > n_bytes:
+                            break
+                        mask_u8 = np.frombuffer(mv, dtype=np.uint8, count=l_w, offset=pos + l_w)
                         n_active = int(np.count_nonzero(mask_u8))
                         feat_bytes = n_active * bm.D_WORLD_IN * f_sz
                         extra = mem_plan_bytes if has_mp != 0 else 0
-                        if pos + bm._WORLD_FIXED_TAIL + feat_bytes + extra > n_bytes:
+                        if pos + world_fixed_tail + feat_bytes + extra > n_bytes:
                             break
                         if int(seat) != 0:
-                            pos += bm._WORLD_FIXED_TAIL + feat_bytes + extra
+                            pos += world_fixed_tail + feat_bytes + extra
                             continue
-                        type_id = np.frombuffer(mv, dtype=np.uint8, count=bm.L_WORLD, offset=pos).copy()
-                        pos += bm.L_WORLD
-                        mask = (np.frombuffer(mv, dtype=np.uint8, count=bm.L_WORLD, offset=pos) != 0).copy()
-                        pos += bm.L_WORLD
-                        hex_qr = np.frombuffer(mv, dtype="<i2", count=bm.L_WORLD * 2, offset=pos).reshape(bm.L_WORLD, 2).copy()
-                        pos += bm._HEX_QR_BYTES
-                        rel_packed = np.frombuffer(mv, dtype=np.uint8, count=bm._REL_PACKED_BYTES, offset=pos).copy()
-                        pos += bm._REL_PACKED_BYTES
-                        feat = np.zeros((bm.L_WORLD, bm.D_WORLD_IN), dtype=np.float16)
+                        type_id = np.frombuffer(mv, dtype=np.uint8, count=l_w, offset=pos).copy()
+                        pos += l_w
+                        mask = (np.frombuffer(mv, dtype=np.uint8, count=l_w, offset=pos) != 0).copy()
+                        pos += l_w
+                        hex_qr = np.frombuffer(mv, dtype="<i2", count=l_w * 2, offset=pos).reshape(l_w, 2).copy()
+                        pos += hex_qr_bytes
+                        rel_packed = np.frombuffer(mv, dtype=np.uint8, count=rel_packed_bytes, offset=pos).copy()
+                        pos += rel_packed_bytes
+                        feat = np.zeros((l_w, bm.D_WORLD_IN), dtype=np.float16)
                         if n_active > 0:
                             av = np.frombuffer(mv, dtype=f_dt, count=n_active * bm.D_WORLD_IN, offset=pos)
                             feat[mask] = av.astype(np.float16, copy=False).reshape(n_active, bm.D_WORLD_IN)
                             pos += feat_bytes
                         mem_prev = np.zeros((bm.D_MEM,), dtype=np.float16)
+                        plan_probs: Optional[np.ndarray] = None
                         if has_mp != 0:
                             mem_prev = np.frombuffer(mv, dtype=f_dt, count=bm.D_MEM, offset=pos).astype(np.float16).copy()
+                            plan_probs = np.frombuffer(
+                                mv, dtype=f_dt, count=bm.N_PLANS, offset=pos + bm.D_MEM * f_sz
+                            ).astype(np.float16).copy()
                             pos += extra
                         eff_map_w = int(map_w) if (wrap_x != 0 and map_w > 0) else 0
-                        worlds[int(w_epoch)] = {
+                        w_entry: Dict[str, Any] = {
+                            "world_len": l_w,
                             "world_feat": feat,
                             "world_type": type_id,
                             "world_mask": mask,
@@ -1703,6 +1952,9 @@ def _extract_outcome_decisions(
                             "mem_prev": mem_prev,
                             "map_w": eff_map_w,
                         }
+                        if plan_probs is not None:
+                            w_entry["plan_probs"] = plan_probs
+                        worlds[int(w_epoch)] = w_entry
                     elif ftype == bm.FCT1_FRAME_DECISION:
                         if pos + bm._DMETA.size + act_feat_bytes > n_bytes:
                             break
@@ -1712,7 +1964,7 @@ def _extract_outcome_decisions(
                         ) = bm._DMETA.unpack_from(mv, pos)
                         pos += bm._DMETA.size
                         k = int(num_cands)
-                        cands_bytes = k * (1 + 1 + 4 + bm.D_CAND_IN * f_sz)
+                        cands_bytes = k * (1 + ptr_sz + 4 + bm.D_CAND_IN * f_sz)
                         if pos + act_feat_bytes + cands_bytes > n_bytes:
                             break
                         if int(seat) != 0 or k < 2 or k > bm.MAX_CANDS or chosen_idx < 0 or chosen_idx >= k:
@@ -1735,8 +1987,12 @@ def _extract_outcome_decisions(
                         pos += act_feat_bytes
                         cv = np.frombuffer(mv, dtype=np.uint8, count=k, offset=pos).copy()
                         pos += k
-                        cp = np.frombuffer(mv, dtype=np.int8, count=k, offset=pos).copy()
-                        pos += k
+                        if is_varlen:
+                            cp = np.frombuffer(mv, dtype="<i2", count=k, offset=pos).astype(np.int16, copy=True)
+                            pos += k * 2
+                        else:
+                            cp = np.frombuffer(mv, dtype=np.int8, count=k, offset=pos).astype(np.int16, copy=True)
+                            pos += k
                         cr = np.frombuffer(mv, dtype="<i2", count=k * 2, offset=pos).reshape(k, 2).copy()
                         pos += k * 4
                         cf = np.frombuffer(mv, dtype=f_dt, count=k * bm.D_CAND_IN, offset=pos).astype(np.float16).reshape(k, bm.D_CAND_IN).copy()
@@ -1787,6 +2043,8 @@ def package_stage_pairs_to_npz(
     for pr in accepted_pairs:
         if not pr.accepted:
             raise CurriculumIntegrityError(f"Refusing to pack unaccepted pair for {pr.save_id}: {pr.rejection_reasons}")
+        if pr.winner.is_t0_fallback or pr.loser.is_t0_fallback:
+            raise CurriculumIntegrityError(f"Refusing to pack T0 save-fallback pair for {pr.save_id}")
         if pr.cp_leak_sum != 0 or not (pr.winner.is_clean and pr.loser.is_clean):
             raise CurriculumIntegrityError(f"cp_leak != 0 or FoW violation in pair for {pr.save_id}")
         if pr.delta_bankr > float(stage.solvency_max_delta_bankr) + 1e-9:
@@ -1850,19 +2108,27 @@ def package_stage_pairs_to_npz(
 
     N = len(samples)
     K = max(2, min(int(max_cands), max((int(s["k"]) for s in samples), default=2)))
+    l_max = bm.L_WORLD
+    for s in samples:
+        w_s = s["w"]
+        l_s = int(w_s.get("world_len", int(np.asarray(w_s["world_feat"]).shape[0])))
+        if l_s > l_max:
+            l_max = l_s
+    rel_packed_max_bytes = (l_max * l_max + 3) // 4
 
-    wf = np.zeros((N, bm.L_WORLD, bm.D_WORLD_IN), dtype=np.float16)
-    wt = np.zeros((N, bm.L_WORLD), dtype=np.uint8)
-    wm = np.zeros((N, bm.L_WORLD), dtype=np.bool_)
-    wqr = np.zeros((N, bm.L_WORLD, 2), dtype=np.int16)
-    wrel_p = np.zeros((N, bm._REL_PACKED_BYTES), dtype=np.uint8)
+    wf = np.zeros((N, l_max, bm.D_WORLD_IN), dtype=np.float16)
+    wt = np.zeros((N, l_max), dtype=np.uint8)
+    wm = np.zeros((N, l_max), dtype=np.bool_)
+    wqr = np.full((N, l_max, 2), -1, dtype=np.int16)
+    wrel_p = np.zeros((N, rel_packed_max_bytes), dtype=np.uint8)
+    world_len_arr = np.empty((N,), dtype=np.int16)
     mp = np.zeros((N, bm.D_MEM), dtype=np.float16)
     af = np.zeros((N, bm.D_ACT_IN), dtype=np.float16)
     aqr = np.zeros((N, 2), dtype=np.int16)
     sid = np.zeros((N,), dtype=np.uint8)
     cf = np.zeros((N, K, bm.D_CAND_IN), dtype=np.float16)
     cv = np.zeros((N, K), dtype=np.uint8)
-    cp = np.full((N, K), -1, dtype=np.int8)
+    cp = np.full((N, K), -1, dtype=np.int16)
     cr = np.zeros((N, K, 2), dtype=np.int16)
     cm = np.zeros((N, K), dtype=np.bool_)
     chosen = np.zeros((N,), dtype=np.int16)
@@ -1887,13 +2153,24 @@ def package_stage_pairs_to_npz(
     cap_lbl = np.full((N,), -1.0, dtype=np.float32)
     cap_val = np.zeros((N,), dtype=np.bool_)
 
+    rel_pad_cache: Dict[int, np.ndarray] = {}
     for i, s in enumerate(samples):
         w = s["w"]
-        wf[i] = w["world_feat"]
-        wt[i] = w["world_type"]
-        wm[i] = w["world_mask"]
-        wqr[i] = w["world_hex_qr"]
-        wrel_p[i] = w["world_rel_packed"]
+        l_i = int(w.get("world_len", int(np.asarray(w["world_feat"]).shape[0])))
+        world_len_arr[i] = l_i
+        wf[i, :l_i] = w["world_feat"]
+        wt[i, :l_i] = w["world_type"]
+        wm[i, :l_i] = w["world_mask"]
+        wqr[i, :l_i] = w["world_hex_qr"]
+        if l_i == l_max:
+            wrel_p[i] = w["world_rel_packed"]
+        else:
+            wid = id(w)
+            padded_rel = rel_pad_cache.get(wid)
+            if padded_rel is None:
+                padded_rel = _pad_rel_packed_2bit(w["world_rel_packed"], l_i, l_max)
+                rel_pad_cache[wid] = padded_rel
+            wrel_p[i] = padded_rel
         mp[i] = w["mem_prev"]
         af[i] = s["act_feat"]
         aqr[i] = s["act_qr"]
@@ -1901,7 +2178,7 @@ def package_stage_pairs_to_npz(
         k = min(K, int(s["k"]))
         cf[i, :k] = s["cand_feat"][:k]
         cv[i, :k] = s["cand_verb"][:k]
-        cp[i, :k] = s["cand_ptr"][:k]
+        cp[i, :k] = np.asarray(s["cand_ptr"][:k], dtype=np.int16)
         cr[i, :k] = s["cand_rel_qr"][:k]
         cm[i, :k] = True
         chosen[i] = min(k - 1, int(s["chosen_idx"]))
@@ -1931,6 +2208,7 @@ def package_stage_pairs_to_npz(
         world_mask=wm,
         world_hex_qr=wqr,
         world_rel_packed=wrel_p,
+        world_len=world_len_arr,
         mem_prev=mp,
         act_feat=af,
         act_qr=aqr,
@@ -1968,6 +2246,7 @@ def package_stage_pairs_to_npz(
         "n_pairs": len(accepted_pairs),
         "unique_seeds": sorted({int(s) for s in seeds.tolist()}),
         "max_k": K,
+        "max_world_len": int(l_max),
         "cp_leak_verified_zero": True,
         "solvency_verified": True,
         "size_mb": round(out_path.stat().st_size / (1024.0 * 1024.0), 4),
@@ -2020,6 +2299,7 @@ def stitch_curriculum_batches(
     loaded: List[Tuple[str, int, Dict[str, np.ndarray]]] = []
     all_train_seeds: List[int] = []
     k_max = 2
+    l_max = bm.L_WORLD
 
     for code in ordered_codes:
         norm_code = str(code).strip().upper()
@@ -2066,6 +2346,7 @@ def stitch_curriculum_batches(
 
         all_train_seeds.extend(int(s) for s in arrays["seed"].tolist())
         k_max = max(k_max, int(arrays["cand_feat"].shape[1]))
+        l_max = max(l_max, int(arrays["world_feat"].shape[1]))
         loaded.append((norm_code, STAGE_CODE_TO_ID[norm_code], arrays))
 
     if not loaded:
@@ -2118,19 +2399,35 @@ def stitch_curriculum_batches(
         did_arr = np.arange(dec_offset + 1, dec_offset + n_i + 1, dtype=np.int64)
         dec_offset += n_i
 
+        l_i = int(arrs["world_feat"].shape[1])
+        wl_arr = (
+            arrs["world_len"].astype(np.int16, copy=False)
+            if "world_len" in arrs
+            else np.full((n_i,), l_i, dtype=np.int16)
+        )
+        wrel_raw = arrs["world_rel_packed"].astype(np.uint8, copy=False)
+        if l_i < l_max:
+            dst_rel_bytes = (l_max * l_max + 3) // 4
+            wrel_padded = np.empty((n_i, dst_rel_bytes), dtype=np.uint8)
+            for ri in range(n_i):
+                wrel_padded[ri] = _pad_rel_packed_2bit(wrel_raw[ri], l_i, l_max)
+        else:
+            wrel_padded = wrel_raw
+
         stage_block: Dict[str, np.ndarray] = {
-            "world_feat": arrs["world_feat"].astype(np.float16, copy=False),
-            "world_type": arrs["world_type"].astype(np.uint8, copy=False),
-            "world_mask": arrs["world_mask"].astype(np.bool_, copy=False),
-            "world_hex_qr": arrs["world_hex_qr"].astype(np.int16, copy=False),
-            "world_rel_packed": arrs["world_rel_packed"].astype(np.uint8, copy=False),
+            "world_feat": _pad_world_axis(arrs["world_feat"].astype(np.float16, copy=False), l_max, 0.0),
+            "world_type": _pad_world_axis(arrs["world_type"].astype(np.uint8, copy=False), l_max, 0),
+            "world_mask": _pad_world_axis(arrs["world_mask"].astype(np.bool_, copy=False), l_max, False),
+            "world_hex_qr": _pad_world_axis(arrs["world_hex_qr"].astype(np.int16, copy=False), l_max, -1),
+            "world_rel_packed": wrel_padded,
+            "world_len": wl_arr,
             "mem_prev": arrs["mem_prev"].astype(np.float16, copy=False),
             "act_feat": arrs["act_feat"].astype(np.float16, copy=False),
             "act_qr": arrs["act_qr"].astype(np.int16, copy=False),
             "sub_id": arrs["sub_id"].astype(np.uint8, copy=False),
             "cand_feat": _pad_cand_axis(arrs["cand_feat"].astype(np.float16, copy=False), k_max, 0.0),
             "cand_verb": _pad_cand_axis(arrs["cand_verb"].astype(np.uint8, copy=False), k_max, 0),
-            "cand_ptr": _pad_cand_axis(arrs["cand_ptr"].astype(np.int8, copy=False), k_max, -1),
+            "cand_ptr": _pad_cand_axis(arrs["cand_ptr"].astype(np.int16, copy=False), k_max, -1),
             "cand_rel_qr": _pad_cand_axis(arrs["cand_rel_qr"].astype(np.int16, copy=False), k_max, 0),
             "cand_mask": _pad_cand_axis(arrs["cand_mask"].astype(np.bool_, copy=False), k_max, False),
             "chosen_idx": arrs["chosen_idx"].astype(np.int16, copy=False),
@@ -2196,6 +2493,7 @@ def stitch_curriculum_batches(
         "stitched_npz": str(out_p),
         "total_samples": int(total_n),
         "max_k": int(k_max),
+        "max_world_len": int(l_max),
         "stages_included": [c for c, _, _ in loaded],
         "stage_counts": stage_counts,
         "stage_target_shares": {c: round(norm_shares[c], 6) for c in norm_shares},
@@ -2407,6 +2705,8 @@ def make_dry_run_executor(
                     rejected_non_ss_gp_actions=0,
                     mock_decisions=mock_decs,
                     wall_s=0.01,
+                    loaded_from_save=True,
+                    actual_start_turn=t.position.save_t,
                 )
             )
         return out
@@ -2436,6 +2736,8 @@ class BackwardsCurriculumSpotRunner:
         scp_timeout_sec: float = fleet.SCP_TIMEOUT_SEC,
         shard_timeout_sec: float = fleet.SHARD_EVAL_TIMEOUT_SEC,
         job_timeout_sec: float = 900.0,
+        engine_profile: str = "auto",
+        allow_t0_fallback: bool = False,
     ) -> None:
         self.checkpoint = str(checkpoint)
         self.binary = str(binary)
@@ -2453,6 +2755,8 @@ class BackwardsCurriculumSpotRunner:
         self.scp_timeout_sec = float(scp_timeout_sec)
         self.shard_timeout_sec = float(shard_timeout_sec)
         self.job_timeout_sec = float(job_timeout_sec)
+        self.engine_profile = str(engine_profile)
+        self.allow_t0_fallback = bool(allow_t0_fallback)
         self._target_vms: List[Tuple[str, str]] = list(
             fleet.DEFAULT_FLEET[
                 self.fleet_offset : self.fleet_offset + min(self.vms, len(fleet.DEFAULT_FLEET) - self.fleet_offset)
@@ -2655,13 +2959,21 @@ _FCT1_HDR = struct.Struct("<6I")
 _FCT1_FTYPE = struct.Struct("<I")
 _FCT1_WMETA = struct.Struct("<Iii2h4B")
 _FCT1_DMETA = struct.Struct("<2i4BI4h2f")
+_FCT1_FLAG_VARLEN_WORLD = 1
+_FCT1_VALID_WORLD_BUCKETS = (64, 96, 128, 192)
 
 def parse_fct1_space_strict(p):
     res = {{"apollo_done_turn": None, "ss_parts_picked": 0, "ss_parts_added": 0, "rejected_non_ss_gp_actions": 0}}
     if not p.is_file() or p.stat().st_size < 24:
         return res
-    raw = p.read_bytes()
-    _m, _v, dw, dc, fdtype, _ = _FCT1_HDR.unpack_from(raw, 0)
+    raw = gzip.open(p, "rb").read() if str(p).endswith(".gz") else p.read_bytes()
+    if len(raw) < 24:
+        return res
+    _m, _v, dw, dc, fdtype, flags = _FCT1_HDR.unpack_from(raw, 0)
+    if dc < 13:
+        return res
+    is_varlen = (int(flags) & _FCT1_FLAG_VARLEN_WORLD) != 0
+    ptr_sz = 2 if is_varlen else 1
     ffmt = "e" if fdtype == 1 else "f"
     fsz = 2 if fdtype == 1 else 4
     pos, n_bytes = 24, len(raw)
@@ -2672,19 +2984,27 @@ def parse_fct1_space_strict(p):
         if ft == 1:
             if pos + 20 > n_bytes:
                 break
-            _we, _t, _s, _mw, _mh, _wx, na, hmp, _ = _FCT1_WMETA.unpack_from(raw, pos)
-            pos += 20 + 64 + 64 + 256 + 1024 + (na * dw * fsz)
-            if hmp:
-                pos += (64 + 10) * fsz
+            _we, _t, _s, _mw, _mh, _wx, _na, hmp, l_world_byte = _FCT1_WMETA.unpack_from(raw, pos)
+            l_w = int(l_world_byte) if (is_varlen and int(l_world_byte) in _FCT1_VALID_WORLD_BUCKETS) else 64
+            rel_packed_bytes = (l_w * l_w + 3) // 4
+            world_fixed_tail = l_w + l_w + (l_w * 4) + rel_packed_bytes
+            if pos + 20 + world_fixed_tail > n_bytes:
+                break
+            mask_start = pos + 20 + l_w
+            n_act = l_w - raw[mask_start : mask_start + l_w].count(0)
+            world_total = 20 + world_fixed_tail + (n_act * dw * fsz) + ((64 + 10) * fsz if hmp else 0)
+            if pos + world_total > n_bytes:
+                break
+            pos += world_total
         elif ft == 2:
             if pos + 32 > n_bytes:
                 break
             turn, sid_p, sub_id, _ist, _orig, kc, _we, _q0, _r0, ch, _pd, _lp, _ve = _FCT1_DMETA.unpack_from(raw, pos)
             pos += 32 + 16 * fsz
-            if pos + kc * (2 + 4 + dc * fsz) > n_bytes:
+            if pos + kc * (1 + ptr_sz + 4 + dc * fsz) > n_bytes:
                 break
             c_verb = raw[pos : pos + kc]
-            pos += kc + kc + kc * 4
+            pos += kc * (1 + ptr_sz + 4)
             c_feat = struct.unpack_from(f"<{{kc * dc}}{{ffmt}}", raw, pos)
             pos += kc * dc * fsz
             if sid_p != 0:
@@ -2725,14 +3045,40 @@ def run_job(j):
         env = {{k: v for k, v in os.environ.items() if not k.startswith("CIV5_")}}
         if os.path.exists("/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"):
             env["LD_PRELOAD"] = "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"
+            env["MIMALLOC_ALLOW_LARGE_OS_PAGES"] = "1"
+            env["MIMALLOC_PURGE_DELAY"] = "-1"
         env.update(j["env"])
         env["CIV5_FC_AUDIT_PATH"] = str(aud)
         env["CIV5_FC_FCT1_PATH"] = str(fct1)
 
+        req_save_t = int(j["save_t"])
         sv_path = (SAVE_DIR / j["save_file"]) if j["save_file"] else None
         has_save = bool(sv_path is not None and sv_path.is_file())
+        allow_t0_fallback = bool(j.get("allow_t0_fallback", False))
+
+        # Fail-closed when a mid-game save (save_t > 0) is missing: NEVER silently run Turn 0!
+        if req_save_t > 0 and not has_save and not allow_t0_fallback:
+            return {{
+                "stage_code": j["stage_code"], "save_id": j["save_id"], "seed": j["seed"],
+                "map_name": j["map_name"], "difficulty": j["difficulty"],
+                "save_t": req_save_t, "target_turn": j["target_turn"], "sim_turns": 0,
+                "end_turn": 0, "plan_id": j["plan_id"], "plan_name": j["plan_name"],
+                "is_baseline": j["is_baseline"], "rng_seed": j["rng_seed"],
+                "rc": -2, "cp_leak": 0, "fow_violations": 0,
+                "strict_audit_enabled": (env.get("CIV5_FC_STRICT_AUDIT") == "1"),
+                "loaded_from_save": False, "actual_start_turn": 0,
+                "official_ended": False, "won": False, "non_time_win": False,
+                "victory_type": "MISSING_SAVE", "alive": False, "capital_alive": 0,
+                "cities": 0, "pop": 0, "science": 0.0, "production": 0.0,
+                "techs": 0, "workers": 0, "military": 0.0, "gpt": 0.0,
+                "treasury": 0.0, "happiness": 0.0, "bankrupt_turns": 0, "vts_rank": 6,
+                "apollo_done_turn": None, "ss_parts_picked": 0, "ss_parts_added": 0,
+                "rejected_non_ss_gp_actions": 0, "fct1_path": "",
+                "wall_s": round(time.monotonic() - t0, 3),
+            }}
+
         # Exact horizon math: delta turns from save_t when loading a save!
-        sim_turns = max(1, int(j["target_turn"]) - int(j["save_t"])) if has_save else int(j["target_turn"])
+        sim_turns = max(1, int(j["target_turn"]) - req_save_t) if has_save else int(j["target_turn"])
         cmd = [
             BIN, "--db", str(db), "--text-db", "", "--logs", "", *lua_flags,
             "--map", j["map_name"], "--size", "WORLDSIZE_SMALL", "--speed", "GAMESPEED_QUICK",
@@ -2755,7 +3101,7 @@ def run_job(j):
                 cp_leak = -1
 
         won, nt_win, vtype, official_ended, cap_lost = False, False, "NONE", False, False
-        end_t = int(j["save_t"])
+        end_t = req_save_t if has_save else 0
         if ev.is_file():
             with open(ev, errors="replace") as ev_fh:
                 for row in csv.DictReader(ev_fh):
@@ -2784,6 +3130,24 @@ def run_job(j):
                     if str(row.get("player", row.get("seat", ""))) == "0":
                         s0_rows.append(row)
                         end_t = max(end_t, int(float(row.get("turn", 0) or 0)))
+
+        first_obs_turn = min((int(float(row.get("turn", 0) or 0)) for row in s0_rows), default=None)
+        loaded_from_save = bool(has_save)
+        if req_save_t > 0:
+            if not loaded_from_save:
+                actual_start_turn = int(first_obs_turn) if first_obs_turn is not None else 0
+            elif first_obs_turn is not None and int(first_obs_turn) < req_save_t:
+                # Engine emitted Seat-0 turns before req_save_t -> binary silently fell back to Turn 0!
+                loaded_from_save = False
+                actual_start_turn = int(first_obs_turn)
+            else:
+                actual_start_turn = req_save_t
+        else:
+            actual_start_turn = int(first_obs_turn) if first_obs_turn is not None else 0
+        if not loaded_from_save:
+            max_s0_t = max((int(float(row.get("turn", 0) or 0)) for row in s0_rows), default=0)
+            end_t = max(actual_start_turn, max_s0_t)
+
         last = s0_rows[-1] if s0_rows else {{}}
         bankr = 0
         for row in s0_rows:
@@ -2797,7 +3161,7 @@ def run_job(j):
         sp_info = parse_fct1_space_strict(fct1)
 
         saved_fct1 = ""
-        if fct1.is_file() and r.returncode == 0 and cp_leak == 0:
+        if fct1.is_file() and r.returncode == 0 and cp_leak == 0 and (req_save_t == 0 or loaded_from_save):
             gz_dst = FCT1_OUT / f"{{tag}}.fct1.gz"
             with open(fct1, "rb") as fin, gzip.open(gz_dst, "wb", compresslevel=1) as fout:
                 shutil.copyfileobj(fin, fout)
@@ -2806,11 +3170,12 @@ def run_job(j):
         row_out = {{
             "stage_code": j["stage_code"], "save_id": j["save_id"], "seed": j["seed"],
             "map_name": j["map_name"], "difficulty": j["difficulty"],
-            "save_t": j["save_t"], "target_turn": j["target_turn"], "sim_turns": sim_turns,
+            "save_t": req_save_t, "target_turn": j["target_turn"], "sim_turns": sim_turns,
             "end_turn": end_t, "plan_id": j["plan_id"], "plan_name": j["plan_name"],
             "is_baseline": j["is_baseline"], "rng_seed": j["rng_seed"],
             "rc": r.returncode, "cp_leak": cp_leak, "fow_violations": fow_viol,
             "strict_audit_enabled": (env.get("CIV5_FC_STRICT_AUDIT") == "1"),
+            "loaded_from_save": loaded_from_save, "actual_start_turn": int(actual_start_turn),
             "official_ended": official_ended, "won": won, "non_time_win": nt_win,
             "victory_type": vtype, "alive": alive, "capital_alive": cap_alive,
             "cities": cities, "pop": int(float(last.get("population", last.get("pop", 0)) or 0)),
@@ -2867,10 +3232,16 @@ print(json.dumps(rows))
         if to_upload:
             fleet._scp_to(to_upload, ip, f"{remote_save_dir}/", timeout=self.scp_timeout_sec)
 
+        forwarded_engine_env = resolve_curriculum_engine_env(
+            self.engine_profile,
+            binary=self.binary,
+        )
         job_payloads: List[Dict[str, Any]] = []
         for job_idx, t in enumerate(tasks):
-            rem_env = dict(t.env)
+            rem_env = dict(forwarded_engine_env)
+            rem_env.update(t.env)
             rem_env["CIV5_FC_WEIGHTS"] = f"{rr}/weights/{ckpt_name}"
+            verify_curriculum_fow_env(rem_env, require_bias_none=(t.plan.plan_bias == "none"))
             job_payloads.append(
                 {
                     "job_idx": job_idx,
@@ -2888,6 +3259,7 @@ print(json.dumps(rows))
                     "is_baseline": t.plan.is_baseline,
                     "rng_seed": t.rng_seed,
                     "game_seed": t.game_seed,
+                    "allow_t0_fallback": self.allow_t0_fallback,
                     "env": rem_env,
                 }
             )
@@ -2986,6 +3358,8 @@ def run_backwards_curriculum(
     claims_dir: Path = fleet.DEFAULT_CLAIMS_DIR,
     claim_owner: str = "",
     claim_ttl_sec: float = 3600.0,
+    engine_profile: str = "auto",
+    allow_t0_fallback: bool = False,
     executor: Optional[RolloutExecutor] = None,
 ) -> Dict[str, Any]:
     """Run the Backwards Curriculum (`E -> M -> O`), verify every stage gate, and stitch replay `.npz`.
@@ -2994,6 +3368,8 @@ def run_backwards_curriculum(
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    resolved_profile = resolve_curriculum_engine_profile(engine_profile, binary=binary)
+    resolved_engine_env = resolve_curriculum_engine_env(engine_profile, binary=binary)
 
     norm_stages: List[str] = []
     for s in stages:
@@ -3030,6 +3406,8 @@ def run_backwards_curriculum(
                 claims_dir=claims_dir,
                 claim_owner=claim_owner,
                 claim_ttl_sec=claim_ttl_sec,
+                engine_profile=engine_profile,
+                allow_t0_fallback=allow_t0_fallback,
             )
             spot_runner.__enter__()
             active_executor = spot_runner
@@ -3052,6 +3430,8 @@ def run_backwards_curriculum(
                 positions,
                 checkpoint=checkpoint,
                 rng_seeds=rng_seeds,
+                engine_profile=engine_profile,
+                binary=binary,
             )
             shard_preview = shard_curriculum_tasks(tasks, max(1, int(vms)))
             outcomes = active_executor(tasks)
@@ -3129,6 +3509,9 @@ def run_backwards_curriculum(
         "stages_requested": norm_stages,
         "checkpoint": checkpoint,
         "binary": binary,
+        "engine_profile": resolved_profile,
+        "engine_env": resolved_engine_env,
+        "allow_t0_fallback": bool(allow_t0_fallback),
         "all_gates_passed": all(stage_reports[c]["gate"]["passed"] for c in norm_stages),
         "stage_e_critic_handoff": stage_e_critic_fit,
         "stages": stage_reports,
@@ -3248,6 +3631,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--stitched-out", type=Path, default=None)
     p.add_argument("--checkpoint", type=str, default=DEFAULT_CHECKPOINT)
     p.add_argument("--binary", type=str, default=DEFAULT_BINARY)
+    p.add_argument(
+        "--engine-profile",
+        type=str,
+        default="auto",
+        choices=VALID_ENGINE_PROFILES,
+        help="Engine feature flag profile (auto detects v26_varlen/v26_space_conv from binary/env)",
+    )
+    p.add_argument(
+        "--allow-t0-fallback",
+        action="store_true",
+        help="Allow running from Turn 0 if a mid-game save file is missing (still flagged & excluded from continuation gates)",
+    )
     p.add_argument("--save-bank-manifest", type=Path, default=None)
     p.add_argument("--positions-per-stage", type=int, default=18)
     p.add_argument("--seed-start", type=int, default=DEFAULT_CURRICULUM_SEED_START)
@@ -3318,6 +3713,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         claims_dir=args.claims_dir,
         claim_owner=args.claim_owner,
         claim_ttl_sec=float(args.claim_ttl),
+        engine_profile=str(args.engine_profile),
+        allow_t0_fallback=bool(args.allow_t0_fallback),
     )
     stitched = summary.get("stitched_replay") or {}
     print(

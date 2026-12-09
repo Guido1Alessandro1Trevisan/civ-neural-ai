@@ -1,0 +1,1455 @@
+#!/usr/bin/env python3
+"""Permanent Learning Integrity & Mutation Gate (Gate 1) for Civ V Online RL.
+
+Verifies the REAL production parsing, GAE, reward, and causal-retention codepaths
+with zero mocked reimplementations and zero GPU requirement (target < 10s):
+
+  1. VarLen `.fct1` End-to-End Space Signal Reachability (`L in {64,96,128,192}`,
+     raw `.fct1` & `.fct1.gz`, `int16` `cand_ptr >= 128` overflow guard).
+  2. Independent Reference GAE & Truncation Parity against
+     `src/civ_ai/civ5/training/rl_methodology_fixes.py` (and `fc_real_bnw_rl.py`).
+  3. Reward Dominance & Temporal Credit Assignment Audit (discounted return `G_0`
+     at `gamma=0.9985`, capture-turn capital-loss timing, no double-counting,
+     no post-capital-loss zombie T100/T200 survival milestones).
+  4. Causal Tactical Retention Audit (`>= 99%` wartime unit-order retention,
+     strictly causal filtering with zero future-outcome leakage).
+  5. Optional Live Batch / Pre-Flight Health Validator (`--batch-summary <path>`).
+
+Usage:
+    python3 scripts/fc_learning_integrity_gate.py --json
+    python3 scripts/fc_learning_integrity_gate.py --batch-summary path/to/summary.json --json
+"""
+from __future__ import annotations
+
+import argparse
+import gzip
+import inspect
+import json
+import math
+import struct
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+
+_THIS_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _THIS_DIR.parent
+for _p in (str(_THIS_DIR), str(_REPO_ROOT / "src")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import fc_build_preserve_bank as bm  # noqa: E402
+import fc_eval  # noqa: E402
+import fc_online_actor_worker as worker  # noqa: E402
+import fc_online_rl as online_rl  # noqa: E402
+from civ_ai.civ5.training import rl_methodology_fixes as rl_fix  # noqa: E402
+
+try:
+    import fc_real_bnw_rl as bnw_rl  # noqa: E402
+except Exception:  # pragma: no cover - optional if torch absent
+    bnw_rl = None  # type: ignore[assignment]
+
+
+GATE_VERSION = "learning_integrity_gate_v1"
+DEFAULT_GAMMA_TURN = 0.9985
+DEFAULT_GAE_LAMBDA = 0.95
+ACTIVE_WORLD_BUCKETS: Tuple[int, ...] = (64, 96, 128, 192)
+FCT1_FLAG_VARLEN_WORLD = 1
+
+
+# ============================================================================
+# Synthetic Golden `.fct1` Binary Builder (1:1 C++ FCT1 Format)
+# ============================================================================
+
+def _pack_world_frame(
+    *,
+    w_epoch: int,
+    turn: int,
+    seat: int = 0,
+    l_world: int = 64,
+    is_varlen: bool = True,
+    has_mp: bool = True,
+    at_war: bool = False,
+    enemy_unit_near: bool = False,
+    city_damaged: bool = False,
+    active_slots: Optional[Sequence[int]] = None,
+) -> bytes:
+    """Pack one canonical `FCT1_FRAME_WORLD` binary record for any active bucket `l_world`."""
+    l_w = int(l_world)
+    dw = bm.D_WORLD_IN
+    type_id = np.zeros((l_w,), dtype=np.uint8)
+    mask = np.zeros((l_w,), dtype=np.uint8)
+    hex_qr = np.zeros((l_w, 2), dtype="<i2")
+    rel_packed = np.zeros(((l_w * l_w + 3) // 4,), dtype=np.uint8)
+
+    # Slot 0: TOK_EMP (type_id=0); Slot 1: TOK_OWN_CITY (type_id=3); Slot 2: TOK_ENEMY_UNIT (type_id=8)
+    slots = sorted(set(active_slots if active_slots is not None else [0, 1, 2, min(l_w - 1, 5)]))
+    for s in slots:
+        if 0 <= s < l_w:
+            mask[s] = 1
+    type_id[0] = 0
+    if l_w > 1:
+        type_id[1] = 3  # TOK_OWN_CITY
+    if l_w > 2 and enemy_unit_near:
+        type_id[2] = 8  # TOK_ENEMY_UNIT
+
+    active_idx = np.flatnonzero(mask)
+    n_active = int(active_idx.size)
+    feat_full = np.zeros((l_w, dw), dtype=np.float16)
+    if at_war:
+        feat_full[0, 15] = np.float16(0.25)  # EF_AT_WAR_COUNT / 4.0 > 0.05
+    if l_w > 1:
+        feat_full[1, 7] = np.float16(0.75 if city_damaged else 1.0)
+        feat_full[1, 17] = np.float16(0.05 if city_damaged else 0.0)
+    if l_w > 2 and enemy_unit_near:
+        feat_full[2, 1] = np.float16(1.0)  # at_war
+        feat_full[2, 2] = np.float16(1.0)  # is_combat
+        feat_full[2, 7] = np.float16(0.12)  # 3 hexes away (0.12 * 25 = 3 <= 8)
+
+    active_feat = feat_full[active_idx].astype("<f2", copy=False)
+    parts: List[bytes] = [
+        bm._FTYPE.pack(bm.FCT1_FRAME_WORLD),
+        bm._WMETA.pack(
+            int(w_epoch),
+            int(turn),
+            int(seat),
+            66,  # map_w
+            42,  # map_h
+            1,   # wrap_x
+            min(255, n_active),
+            1 if has_mp else 0,
+            l_w if is_varlen else 0,
+        ),
+        type_id.tobytes(),
+        mask.tobytes(),
+        hex_qr.tobytes(),
+        rel_packed.tobytes(),
+        active_feat.tobytes(),
+    ]
+    if has_mp:
+        mem = np.zeros((bm.D_MEM,), dtype="<f2")
+        plans = np.full((bm.N_PLANS,), 1.0 / float(bm.N_PLANS), dtype="<f2")
+        parts.append(mem.tobytes())
+        parts.append(plans.tobytes())
+    return b"".join(parts)
+
+
+def _pack_decision_frame(
+    *,
+    turn: int,
+    w_epoch: int,
+    sub_id: int,
+    cand_verbs: Sequence[int],
+    cand_ptrs: Sequence[int],
+    cand_feats: np.ndarray,
+    chosen_idx: int,
+    seat: int = 0,
+    is_varlen: bool = True,
+    log_prob: float = -0.75,
+    val_est: float = 0.25,
+) -> bytes:
+    """Pack one canonical `FCT1_FRAME_DECISION` binary record (`int16` `cand_ptr` if `is_varlen`)."""
+    k = len(cand_verbs)
+    assert len(cand_ptrs) == k
+    assert cand_feats.shape == (k, bm.D_CAND_IN)
+    act_feat = np.zeros((bm.D_ACT_IN,), dtype="<f2")
+    cv = np.asarray(cand_verbs, dtype=np.uint8)
+    cp = np.asarray(cand_ptrs, dtype="<i2" if is_varlen else np.int8)
+    cr = np.zeros((k, 2), dtype="<i2")
+    cf = np.asarray(cand_feats, dtype="<f2")
+    return b"".join(
+        [
+            bm._FTYPE.pack(bm.FCT1_FRAME_DECISION),
+            bm._DMETA.pack(
+                int(turn),
+                int(seat),
+                int(sub_id),
+                0,   # is_t
+                0,   # orig
+                int(k),
+                int(w_epoch),
+                10,  # act_q
+                10,  # act_r
+                int(chosen_idx),
+                0,   # pad
+                float(log_prob),
+                float(val_est),
+            ),
+            act_feat.tobytes(),
+            cv.tobytes(),
+            cp.tobytes(),
+            cr.tobytes(),
+            cf.tobytes(),
+        ]
+    )
+
+
+def _pack_outcome_frame(turn: int = 320, winner: int = 0) -> bytes:
+    return bm._FTYPE.pack(bm.FCT1_FRAME_OUTCOME) + bm._OUTCOME.pack(int(turn), int(winner), 1, 0, 0, 0, 1.0)
+
+
+def build_golden_space_funnel_fct1_bytes(l_world: int, *, is_varlen: bool = True) -> Tuple[bytes, List[int]]:
+    """Build a synthetic golden `.fct1` binary with Rocketry -> Apollo -> SS-part build -> SS-part add."""
+    flags = FCT1_FLAG_VARLEN_WORLD if is_varlen else 0
+    hdr = bm._HDR.pack(
+        bm.FCT1_MAGIC,
+        bm.FCT1_VERSION,
+        bm.D_WORLD_IN,
+        bm.D_CAND_IN,
+        bm.FCT1_DTYPE_FP16,
+        flags,
+    )
+    # Use high cand_ptr >= 128 on L=192 to catch any int8 wraparound bug
+    high_ptrs = [
+        min(l_world - 1, 160) if l_world >= 192 else min(l_world - 1, 40),
+        min(l_world - 1, 165) if l_world >= 192 else min(l_world - 1, 45),
+        min(l_world - 1, 170) if l_world >= 192 else min(l_world - 1, 50),
+    ]
+    active_slots = [0, 1, 2, high_ptrs[0], high_ptrs[1], high_ptrs[2]]
+
+    chunks: List[bytes] = [hdr]
+
+    # T240: Rocketry unlocked -> Apollo Program offered & picked (sub_id=1, verb=6, feat[12]=1.0)
+    chunks.append(_pack_world_frame(w_epoch=1, turn=240, l_world=l_world, is_varlen=is_varlen, active_slots=active_slots))
+    cf_apollo = np.zeros((3, bm.D_CAND_IN), dtype=np.float16)
+    cf_apollo[1, 12] = np.float16(1.0)
+    chunks.append(
+        _pack_decision_frame(
+            turn=240,
+            w_epoch=1,
+            sub_id=1,
+            cand_verbs=[1, 6, 2],
+            cand_ptrs=[0, high_ptrs[0], 1],
+            cand_feats=cf_apollo,
+            chosen_idx=1,
+            is_varlen=is_varlen,
+        )
+    )
+
+    # T260: Apollo done -> SS part build offered & picked (sub_id=1, verb=4, feat[12]=1.0)
+    chunks.append(_pack_world_frame(w_epoch=2, turn=260, l_world=l_world, is_varlen=is_varlen, active_slots=active_slots))
+    cf_ss = np.zeros((3, bm.D_CAND_IN), dtype=np.float16)
+    cf_ss[2, 12] = np.float16(1.0)
+    chunks.append(
+        _pack_decision_frame(
+            turn=260,
+            w_epoch=2,
+            sub_id=1,
+            cand_verbs=[1, 2, 4],
+            cand_ptrs=[0, 1, high_ptrs[1]],
+            cand_feats=cf_ss,
+            chosen_idx=2,
+            is_varlen=is_varlen,
+        )
+    )
+
+    # T275: SS part add offered & picked (sub_id=14, verb=59, feat[0]=4.0, feat[2]=3.0, feat[12]=1.0)
+    # Include distractor GP move (verb=57) and GP hurry wonder (verb=59, feat[0]=9.8) to verify exact filtering
+    chunks.append(_pack_world_frame(w_epoch=3, turn=275, l_world=l_world, is_varlen=is_varlen, active_slots=active_slots))
+    cf_add = np.zeros((3, bm.D_CAND_IN), dtype=np.float16)
+    cf_add[0, 0], cf_add[0, 2], cf_add[0, 12] = np.float16(3.8), np.float16(2.8), np.float16(1.0)
+    cf_add[1, 0], cf_add[1, 2], cf_add[1, 12] = np.float16(4.0), np.float16(3.0), np.float16(1.0)
+    cf_add[2, 0], cf_add[2, 2], cf_add[2, 12] = np.float16(9.8), np.float16(4.0), np.float16(1.0)
+    chunks.append(
+        _pack_decision_frame(
+            turn=275,
+            w_epoch=3,
+            sub_id=14,
+            cand_verbs=[57, 59, 59],
+            cand_ptrs=[1, high_ptrs[2], 2],
+            cand_feats=cf_add,
+            chosen_idx=1,
+            is_varlen=is_varlen,
+        )
+    )
+
+    chunks.append(_pack_outcome_frame(turn=290, winner=0))
+    return b"".join(chunks), high_ptrs
+
+
+# ============================================================================
+# Check 1: VarLen `.fct1` End-to-End Space Signal Reachability
+# ============================================================================
+
+def check_varlen_fct1_space_signal() -> Dict[str, Any]:
+    """Verify real `fc_eval.parse_fct1_space_funnel` and worker varlen parser across all buckets."""
+    reasons: List[str] = []
+    bucket_metrics: Dict[str, Any] = {}
+
+    with tempfile.TemporaryDirectory(prefix="fc_gate1_varlen_") as tmpdir:
+        tmp = Path(tmpdir)
+        for l_world in ACTIVE_WORLD_BUCKETS:
+            payload, expected_high_ptrs = build_golden_space_funnel_fct1_bytes(l_world, is_varlen=True)
+            raw_path = tmp / f"golden_L{l_world}.fct1"
+            gz_path = tmp / f"golden_L{l_world}.fct1.gz"
+            raw_path.write_bytes(payload)
+            with gzip.open(gz_path, "wb", compresslevel=1) as fh:
+                fh.write(payload)
+
+            for fmt_label, fpath in (("raw", raw_path), ("gz", gz_path)):
+                key = f"L{l_world}_{fmt_label}"
+                funnel = fc_eval.parse_fct1_space_funnel(fpath, seat=0)
+                bucket_metrics[key] = dict(funnel)
+                if funnel.get("rocketry_turn") != 240:
+                    reasons.append(f"{key}: rocketry_turn={funnel.get('rocketry_turn')} != 240")
+                if int(funnel.get("apollo_offered", 0) or 0) <= 0:
+                    reasons.append(f"{key}: apollo_offered={funnel.get('apollo_offered')} <= 0")
+                if int(funnel.get("apollo_picked", 0) or 0) <= 0:
+                    reasons.append(f"{key}: apollo_picked={funnel.get('apollo_picked')} <= 0")
+                if funnel.get("apollo_done_turn") != 260:
+                    reasons.append(f"{key}: apollo_done_turn={funnel.get('apollo_done_turn')} != 260")
+                if int(funnel.get("ss_parts_offered", 0) or 0) <= 0:
+                    reasons.append(f"{key}: ss_parts_offered={funnel.get('ss_parts_offered')} <= 0")
+                if int(funnel.get("ss_parts_picked", 0) or 0) <= 0:
+                    reasons.append(f"{key}: ss_parts_picked={funnel.get('ss_parts_picked')} <= 0")
+                if int(funnel.get("ss_add_offered", 0) or 0) <= 0:
+                    reasons.append(f"{key}: ss_add_offered={funnel.get('ss_add_offered')} <= 0")
+                if int(funnel.get("ss_parts_added", 0) or 0) <= 0:
+                    reasons.append(f"{key}: ss_parts_added={funnel.get('ss_parts_added')} <= 0")
+
+                # Verify worker varlen parser preserves world_len and int16 cand_ptr >= 128 on L=192
+                recs = worker.parse_fct1_with_returns(
+                    fpath,
+                    {240: 1.0, 260: 1.5, 275: 2.0},
+                    seed=777,
+                    unit_order_keep_prob=1.0,
+                    micro_keep_prob=1.0,
+                    rng=np.random.default_rng(0),
+                )
+                if len(recs) != 3:
+                    reasons.append(f"{key}: worker.parse_fct1_with_returns returned {len(recs)} records (expected 3)")
+                    continue
+                chosen_ptrs = [int(r["cand_ptr"][int(r["chosen_idx"])]) for r in recs]
+                world_lens = [int(r["w"].get("world_len", -1)) for r in recs]
+                bucket_metrics[key]["worker_world_lens"] = world_lens
+                bucket_metrics[key]["worker_chosen_ptrs"] = chosen_ptrs
+                if world_lens != [l_world, l_world, l_world]:
+                    reasons.append(f"{key}: worker world_lens={world_lens} != {[l_world]*3}")
+                if chosen_ptrs != expected_high_ptrs:
+                    reasons.append(
+                        f"{key}: cand_ptr mismatch got={chosen_ptrs} expected={expected_high_ptrs} (int8 overflow?)"
+                    )
+                if l_world >= 192 and any(p < 128 for p in chosen_ptrs):
+                    reasons.append(f"{key}: int8 overflow detected on L=192 cand_ptr={chosen_ptrs}")
+
+    return {
+        "ok": len(reasons) == 0,
+        "reasons": reasons,
+        "metrics": bucket_metrics,
+    }
+
+
+# ============================================================================
+# Check 2: Independent Reference GAE & Truncation Parity
+# ============================================================================
+
+def reference_turn_gae(
+    rewards: Sequence[float],
+    values: Sequence[float],
+    terminated: Sequence[bool],
+    episode_end: Sequence[bool],
+    next_values: Sequence[float],
+    *,
+    gamma: float = DEFAULT_GAMMA_TURN,
+    lam: float = DEFAULT_GAE_LAMBDA,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Clean, independent textbook GAE(lambda) reference implementation in FP64.
+
+    Mathematical definition:
+      delta_t = r_t + gamma * V(s_{t+1}) * (1 - terminated_t) - V(s_t)
+      A_t     = delta_t + gamma * lam * (1 - terminated_t) * (1 - episode_end_t) * A_{t+1}
+      R_t     = A_t + V(s_t)
+
+    Crucially, at a TRUNCATED boundary (`episode_end_t=True, terminated_t=False`):
+      - `V(s_{t+1})` IS bootstrapped (`1 - terminated_t == 1`), NEVER zeroed!
+      - The eligibility trace `A_{t+1}` IS reset (`1 - episode_end_t == 0`), so zero
+        credit leaks across episodes.
+    """
+    n = len(rewards)
+    r = np.asarray(rewards, dtype=np.float64)
+    v = np.asarray(values, dtype=np.float64)
+    term = np.asarray(terminated, dtype=np.bool_)
+    ep_end = np.asarray(episode_end, dtype=np.bool_)
+    v_next = np.asarray(next_values, dtype=np.float64)
+
+    adv = np.zeros((n,), dtype=np.float64)
+    running = 0.0
+    for t in range(n - 1, -1, -1):
+        not_term = 0.0 if bool(term[t]) else 1.0
+        not_end = 0.0 if bool(ep_end[t]) else 1.0
+        delta = r[t] + float(gamma) * v_next[t] * not_term - v[t]
+        running = delta + float(gamma) * float(lam) * not_term * not_end * running
+        adv[t] = running
+    ret = adv + v
+    return adv, ret
+
+
+def check_reference_gae_truncation_parity() -> Dict[str, Any]:
+    """Compare production GAE against independent textbook reference on terminals & truncations."""
+    reasons: List[str] = []
+    gamma = DEFAULT_GAMMA_TURN
+    lam = DEFAULT_GAE_LAMBDA
+
+    # Multi-episode trajectory:
+    # Ep 10 (idx 0..3): TRUE terminal at idx 3 (dummy next_value=0.90 MUST be zeroed)
+    # Ep 20 (idx 4..7): TRUNCATED boundary at idx 7 (next_value=1.35 MUST be bootstrapped, NO Ep 30 leakage!)
+    # Ep 30 (idx 8..11): High-reward terminal episode to catch any cross-episode leakage
+    rewards = np.array(
+        [0.02, -0.05, 0.04, 2.22,   0.01, 0.03, -0.02, 0.05,   10.0, 20.0, 30.0, 40.0],
+        dtype=np.float64,
+    )
+    values = np.array(
+        [0.40, 0.45, 0.55, 1.10,    0.60, 0.70, 0.75, 0.85,    5.0, 12.0, 22.0, 35.0],
+        dtype=np.float64,
+    )
+    terminated = np.array(
+        [False, False, False, True,  False, False, False, False, False, False, False, True],
+        dtype=np.bool_,
+    )
+    episode_ids = np.array(
+        [10, 10, 10, 10,             20, 20, 20, 20,            30, 30, 30, 30],
+        dtype=np.int64,
+    )
+    episode_end = np.array(
+        [False, False, False, True,  False, False, False, True, False, False, False, True],
+        dtype=np.bool_,
+    )
+    next_values = np.array(
+        [0.45, 0.55, 1.10, 0.90,     0.70, 0.75, 0.85, 1.35,    12.0, 22.0, 35.0, 99.0],
+        dtype=np.float64,
+    )
+
+    ref_adv, ref_ret = reference_turn_gae(
+        rewards, values, terminated, episode_end, next_values, gamma=gamma, lam=lam
+    )
+    prod_adv, prod_ret = rl_fix.compute_turn_gae(
+        rewards,
+        values,
+        terminated,
+        gamma=gamma,
+        lam=lam,
+        normalize=False,
+        next_values=next_values,
+        episode_ids=episode_ids,
+    )
+    prod_adv_np = np.asarray(prod_adv, dtype=np.float64)
+    prod_ret_np = np.asarray(prod_ret, dtype=np.float64)
+
+    max_adv_diff = float(np.max(np.abs(prod_adv_np - ref_adv)))
+    max_ret_diff = float(np.max(np.abs(prod_ret_np - ref_ret)))
+    if max_adv_diff >= 1e-5:
+        reasons.append(f"compute_turn_gae advantage mismatch vs textbook reference: max_abs_diff={max_adv_diff:.3e} >= 1e-5")
+    if max_ret_diff >= 1e-5:
+        reasons.append(f"compute_turn_gae return mismatch vs textbook reference: max_abs_diff={max_ret_diff:.3e} >= 1e-5")
+
+    # Explicit check on truncated alive boundary row idx 7: MUST bootstrap gamma * 1.35 (not zero it!)
+    expected_trunc_adv = float(rewards[7] + gamma * next_values[7] - values[7])
+    trunc_err = abs(float(prod_adv_np[7]) - expected_trunc_adv)
+    if trunc_err >= 1e-5:
+        reasons.append(
+            f"truncated alive row idx=7 failed bootstrap check: got={prod_adv_np[7]:.6f} "
+            f"expected={expected_trunc_adv:.6f} (forced done=True zeroing V_next?)"
+        )
+
+    # Zero cross-episode leakage check: perturb Ep 30 rewards by +1000.0; Ep 10 & Ep 20 must be untouched!
+    rewards_pert = rewards.copy()
+    rewards_pert[8:] += 1000.0
+    pert_adv, pert_ret = rl_fix.compute_turn_gae(
+        rewards_pert,
+        values,
+        terminated,
+        gamma=gamma,
+        lam=lam,
+        normalize=False,
+        next_values=next_values,
+        episode_ids=episode_ids,
+    )
+    leak_adv = float(np.max(np.abs(np.asarray(pert_adv, dtype=np.float64)[:8] - prod_adv_np[:8])))
+    leak_ret = float(np.max(np.abs(np.asarray(pert_ret, dtype=np.float64)[:8] - prod_ret_np[:8])))
+    if leak_adv > 1e-12 or leak_ret > 1e-12:
+        reasons.append(f"cross-episode GAE leakage detected: adv_leak={leak_adv:.3e}, ret_leak={leak_ret:.3e}")
+
+    # Decision-level multi-decision-per-turn aggregation parity (2 episodes, multiple decisions per turn)
+    dec_ep = np.array([1, 1, 1, 1, 1,   2, 2, 2, 2], dtype=np.int64)
+    dec_turn = np.array([10, 10, 11, 11, 12,   5, 5, 6, 6], dtype=np.int64)
+    dec_rew = np.array([0.05, 0.05, -0.02, 0.00, 1.50,   0.01, 0.02, 0.00, -0.40], dtype=np.float64)
+    dec_val = np.array([0.30, 0.31, 0.40, 0.42, 0.80,   0.20, 0.25, 0.15, 0.10], dtype=np.float64)
+    dec_done = np.array([False, False, False, False, True,   False, False, False, True], dtype=np.bool_)
+
+    dec_adv, dec_ret = rl_fix.compute_decision_level_turn_gae(
+        dec_rew, dec_val, dec_turn, dec_done,
+        episode_ids=dec_ep, gamma=gamma, lam=lam, normalize=False, value_agg="first",
+    )
+    # Expected turn buckets: Ep1 T10(r=0.10,v=0.30), T11(r=-0.02,v=0.40), T12(r=1.50,v=0.80,done=T)
+    #                        Ep2 T5(r=0.03,v=0.20), T6(r=-0.40,v=0.15,done=T)
+    b_r = [0.10, -0.02, 1.50, 0.03, -0.40]
+    b_v = [0.30, 0.40, 0.80, 0.20, 0.15]
+    b_term = [False, False, True, False, True]
+    b_end = [False, False, True, False, True]
+    b_vnext = [0.40, 0.80, 0.0, 0.15, 0.0]
+    b_ref_adv, b_ref_ret = reference_turn_gae(b_r, b_v, b_term, b_end, b_vnext, gamma=gamma, lam=lam)
+    b_idx = np.array([0, 0, 1, 1, 2, 3, 3, 4, 4], dtype=np.int64)
+    dec_adv_diff = float(np.max(np.abs(np.asarray(dec_adv, dtype=np.float64) - b_ref_adv[b_idx])))
+    dec_ret_diff = float(np.max(np.abs(np.asarray(dec_ret, dtype=np.float64) - b_ref_ret[b_idx])))
+    if dec_adv_diff >= 1e-5 or dec_ret_diff >= 1e-5:
+        reasons.append(
+            f"compute_decision_level_turn_gae mismatch: adv_diff={dec_adv_diff:.3e}, ret_diff={dec_ret_diff:.3e}"
+        )
+
+    # Also verify fc_real_bnw_rl.compute_turn_gae parity when exposed
+    bnw_parity_diff: Optional[float] = None
+    if bnw_rl is not None and hasattr(bnw_rl, "compute_turn_gae"):
+        bnw_adv, _ = bnw_rl.compute_turn_gae(
+            rewards,
+            values,
+            terminated,
+            gamma=gamma,
+            lam=lam,
+            normalize=False,
+            next_values=next_values,
+            episode_ids=episode_ids,
+        )
+        bnw_parity_diff = float(np.max(np.abs(np.asarray(bnw_adv, dtype=np.float64) - ref_adv)))
+        if bnw_parity_diff >= 1e-5:
+            reasons.append(f"fc_real_bnw_rl.compute_turn_gae mismatch: max_abs_diff={bnw_parity_diff:.3e} >= 1e-5")
+
+    # Verify fc_online_rl.merge_and_validate_npz_shards never splits an episode or forges mid-game done=True
+    shard_cut_ok: Optional[bool] = None
+    shard_false_terminals = 0
+    if hasattr(online_rl, "merge_and_validate_npz_shards"):
+        with tempfile.TemporaryDirectory(prefix="fc_gate1_merge_") as tmpdir:
+            tmp = Path(tmpdir)
+            shard_p = tmp / "shard0.npz"
+            out_p = tmp / "merged.npz"
+            # Ep 101: 10 turns (0..9, done at 9); Ep 102: 10 turns (0..9, done at 9); cap at 15 (mid-Ep 102)
+            ep_arr = np.array([101] * 10 + [102] * 10, dtype=np.int64)
+            turn_arr = np.array(list(range(10)) + list(range(10)), dtype=np.int16)
+            done_arr = np.array([False] * 9 + [True] + [False] * 9 + [True], dtype=np.bool_)
+            dec_arr = np.arange(20, dtype=np.int64)
+            sub_arr = np.full((20,), 11, dtype=np.uint8)
+            np.savez(
+                shard_p,
+                episode_id=ep_arr,
+                turn=turn_arr,
+                done=done_arr,
+                decision_id=dec_arr,
+                sub_id=sub_arr,
+                turn_reward=np.zeros((20,), dtype=np.float32),
+                returns=np.zeros((20,), dtype=np.float32),
+            )
+            m_meta = online_rl.merge_and_validate_npz_shards(
+                [shard_p], out_p, observed_cp_leak=0, max_decisions=15
+            )
+            with np.load(out_p, allow_pickle=False) as zm:
+                m_ep = np.asarray(zm["episode_id"])
+                m_done = np.asarray(zm["done"], dtype=np.bool_)
+                m_turn = np.asarray(zm["turn"])
+            # Any row with turn < 9 having done=True is a forged mid-game terminal!
+            shard_false_terminals = int(np.sum(m_done & (m_turn < 9)))
+            trunc_flag = bool(m_meta.get("truncated_last_episode", False))
+            shard_cut_ok = (len(m_ep) == 10) and (not trunc_flag) and (shard_false_terminals == 0)
+            if not shard_cut_ok:
+                reasons.append(
+                    f"merge_and_validate_npz_shards mid-episode truncation regression: "
+                    f"retained={len(m_ep)} (expected 10), truncated_last_episode={trunc_flag}, "
+                    f"false_terminals={shard_false_terminals}"
+                )
+
+    return {
+        "ok": len(reasons) == 0,
+        "reasons": reasons,
+        "metrics": {
+            "max_adv_diff": max_adv_diff,
+            "max_ret_diff": max_ret_diff,
+            "trunc_row_err": trunc_err,
+            "cross_ep_leak_adv": leak_adv,
+            "cross_ep_leak_ret": leak_ret,
+            "decision_level_adv_diff": dec_adv_diff,
+            "decision_level_ret_diff": dec_ret_diff,
+            "bnw_rl_parity_diff": bnw_parity_diff,
+            "shard_episode_boundary_cut_ok": shard_cut_ok,
+            "shard_false_terminals": shard_false_terminals,
+        },
+    }
+
+
+# ============================================================================
+# Check 3: Reward Dominance & Temporal Credit Assignment Audit
+# ============================================================================
+
+def _call_turn_rewards_compat(
+    turns: Sequence[int],
+    r_tot: float,
+    *,
+    seat_rows: Optional[Mapping[int, Mapping[str, Any]]] = None,
+    cap_loss_turn: Optional[int] = None,
+    reward_v6_event: Optional[bool] = None,
+    gamma_turn: float = DEFAULT_GAMMA_TURN,
+    diag_out: Optional[Dict[str, Any]] = None,
+) -> Dict[int, float]:
+    """Call production `worker.compute_causal_deity_v4_turn_rewards` adapting cleanly to supported kwargs."""
+    fn = worker.compute_causal_deity_v4_turn_rewards
+    sig = inspect.signature(fn)
+    params = sig.parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: Dict[str, Any] = {}
+    if seat_rows is not None and ("seat_rows" in params or has_var_kw):
+        kwargs["seat_rows"] = seat_rows
+    if cap_loss_turn is not None and ("cap_loss_turn" in params or has_var_kw):
+        kwargs["cap_loss_turn"] = cap_loss_turn
+    if reward_v6_event is not None and ("reward_v6_event" in params or has_var_kw):
+        kwargs["reward_v6_event"] = reward_v6_event
+    if "gamma_turn" in params or has_var_kw:
+        kwargs["gamma_turn"] = gamma_turn
+    if diag_out is not None and ("diag_out" in params or has_var_kw):
+        kwargs["diag_out"] = diag_out
+    return fn(turns, r_tot, **kwargs)
+
+
+def _has_r6_support() -> bool:
+    return hasattr(worker, "_is_reward_v6_event_enabled") or ("v26_space_conv_r6" in getattr(worker, "VALID_ENGINE_PROFILES", ()))
+
+
+def _make_synthetic_seat_rows(
+    end_turn: int,
+    *,
+    peak_sci: float = 300.0,
+    cap_loss_turn: Optional[int] = None,
+    cities_start: int = 1,
+    cities_peak: int = 5,
+) -> Dict[int, Dict[str, Any]]:
+    rows: Dict[int, Dict[str, Any]] = {}
+    for t in range(0, end_turn + 1):
+        frac = min(1.0, float(t) / max(1.0, float(end_turn)))
+        if cap_loss_turn is not None and t >= cap_loss_turn:
+            cities = max(1, cities_peak - 2) if t == cap_loss_turn else max(1, cities_peak - 2)
+            alive = 1
+            sci = peak_sci * 0.25
+        else:
+            cities = min(cities_peak, cities_start + (t // 25))
+            alive = 1
+            sci = peak_sci * (frac ** 1.2)
+        rows[t] = {
+            "turn": t,
+            "player": 0,
+            "alive": alive,
+            "cities": cities,
+            "population": int(4 + 80 * frac),
+            "science": round(sci, 2),
+            "production": round(10.0 + 180.0 * frac, 2),
+            "techs": int(1 + 65 * frac),
+            "workers": min(5, 1 + t // 30),
+            "military_might": round(30.0 + 200.0 * frac, 1),
+            "gold": 250.0,
+            "gold_per_turn": 20.0,
+            "happiness": 8.0,
+        }
+    return rows
+
+
+def _discounted_return_g0(turn_r: Mapping[int, float], turns: Sequence[int], gamma: float = DEFAULT_GAMMA_TURN) -> float:
+    arr = np.array([float(turn_r[t]) for t in turns], dtype=np.float64)
+    g_arr = worker.compute_discounted_turn_returns(arr, gamma=float(gamma))
+    return float(g_arr[0]) if g_arr.size > 0 else 0.0
+
+
+def check_reward_dominance_and_credit_assignment() -> Dict[str, Any]:
+    """Audit discounted win dominance, capture-turn capital-loss placement, and zombie milestone gating."""
+    reasons: List[str] = []
+    r6_active = _has_r6_support()
+    gamma = DEFAULT_GAMMA_TURN
+
+    # --- 3a: Winning T320 trajectory vs rich 300-sci, 330-turn losing trajectory ---
+    win_game: Dict[str, Any] = {
+        "end_turn": 320,
+        "cap_lost": False,
+        "cap_loss_turn": None,
+        "term_alive": True,
+        "alive_t50": True,
+        "alive_t100": True,
+        "alive_t150": True,
+        "alive_t200": True,
+        "snapshots": {
+            "t50": {"military_units": 5, "cities": 3},
+            "t100": {"military_units": 7, "workers": 3, "cities": 4},
+            "t150": {"turn": 150, "alive": True, "wonders": 1},
+            "t200": {"sci": 220.0, "wonders": 1},
+        },
+        "t200_sci": 220.0,
+        "cities_captured": 0,
+        "cities_lost": 0,
+        "apollo_done_turn": 265,
+        "ss_parts_picked": 6,
+        "ss_parts_added": 6,
+        "bankrupt_turns": 0,
+        "unhappy_turns": 0,
+        "official_win": True,
+        "non_time_win": True,
+        "reward_v5_surv": True,
+        "reward_v6_event": r6_active,
+    }
+    rich_loss_game: Dict[str, Any] = {
+        "end_turn": 330,
+        "cap_lost": False,
+        "cap_loss_turn": None,
+        "term_alive": True,
+        "alive_t50": True,
+        "alive_t100": True,
+        "alive_t150": True,
+        "alive_t200": True,
+        "snapshots": {
+            "t50": {"military_units": 6, "cities": 4},
+            "t100": {"military_units": 12, "workers": 4, "cities": 5},
+            "t150": {"turn": 150, "alive": True, "wonders": 2},
+            "t200": {"sci": 300.0, "wonders": 2},
+        },
+        "t200_sci": 300.0,
+        "cities_captured": 3,
+        "cities_lost": 0,
+        "apollo_done_turn": 245,
+        "ss_parts_picked": 5,
+        "ss_parts_added": 5,
+        "bankrupt_turns": 0,
+        "unhappy_turns": 0,
+        "official_win": False,
+        "non_time_win": False,
+        "reward_v5_surv": True,
+        "reward_v6_event": r6_active,
+    }
+
+    r_tot_win = float(worker.compute_deity_v4_monotone_episode_reward(win_game))
+    r_tot_loss = float(worker.compute_deity_v4_monotone_episode_reward(rich_loss_game))
+    win_turns = list(range(0, 321))
+    loss_turns = list(range(0, 331))
+    win_rows = _make_synthetic_seat_rows(320, peak_sci=220.0, cities_peak=4)
+    loss_rows = _make_synthetic_seat_rows(330, peak_sci=300.0, cities_peak=6)
+
+    tr_win = _call_turn_rewards_compat(
+        win_turns, r_tot_win, seat_rows=win_rows, reward_v6_event=r6_active, gamma_turn=gamma
+    )
+    tr_loss = _call_turn_rewards_compat(
+        loss_turns, r_tot_loss, seat_rows=loss_rows, reward_v6_event=r6_active, gamma_turn=gamma
+    )
+    g0_win = _discounted_return_g0(tr_win, win_turns, gamma=gamma)
+    g0_loss = _discounted_return_g0(tr_loss, loss_turns, gamma=gamma)
+
+    if not (g0_win > g0_loss):
+        reasons.append(
+            f"discounted win dominance violated (gamma={gamma}): "
+            f"G0(T320 win)={g0_win:.4f} <= G0(300-sci T330 loss)={g0_loss:.4f} "
+            f"(r_tot_win={r_tot_win:.4f}, r_tot_loss={r_tot_loss:.4f})"
+        )
+    if abs(sum(tr_win.values()) - r_tot_win) > 1e-6:
+        reasons.append(f"win turn reward sum mismatch: sum={sum(tr_win.values()):.6f} != r_tot={r_tot_win:.6f}")
+    if abs(sum(tr_loss.values()) - r_tot_loss) > 1e-6:
+        reasons.append(f"loss turn reward sum mismatch: sum={sum(tr_loss.values()):.6f} != r_tot={r_tot_loss:.6f}")
+
+    # --- 3b: Capital-loss penalty lands on capture turn (<= 1 turn of T90), zero double-counting ---
+    cap_turn = 90
+    cap_end = 260
+    cap_turns = list(range(0, cap_end + 1))
+    cap_rows = _make_synthetic_seat_rows(cap_end, peak_sci=180.0, cap_loss_turn=cap_turn, cities_peak=4)
+    # Ensure exact single-city drop at T90 (capital itself) and steady cities after
+    for t in cap_turns:
+        cap_rows[t]["cities"] = 3 if t < cap_turn else 2
+        cap_rows[t]["science"] = 40.0
+        cap_rows[t]["production"] = 30.0
+        cap_rows[t]["population"] = 20
+        cap_rows[t]["techs"] = 15
+        cap_rows[t]["workers"] = 2
+        cap_rows[t]["military_might"] = 60.0
+
+    cap_game: Dict[str, Any] = {
+        "end_turn": cap_end,
+        "cap_lost": True,
+        "cap_loss_turn": cap_turn,
+        "term_alive": False,
+        "alive_t50": True,
+        "alive_t100": True,   # intentionally set True as if secondary city survived
+        "alive_t150": True,
+        "alive_t200": True,
+        "t200_sci": 120.0,
+        "cities_lost": 1,
+        "bankrupt_turns": 0,
+        "unhappy_turns": 0,
+        "official_win": False,
+        "non_time_win": False,
+        "reward_v5_surv": True,
+        "reward_v6_event": r6_active,
+    }
+    r_tot_cap = float(worker.compute_deity_v4_monotone_episode_reward(cap_game))
+    cap_diag: Dict[str, Any] = {}
+    tr_cap = _call_turn_rewards_compat(
+        cap_turns,
+        r_tot_cap,
+        seat_rows=cap_rows,
+        cap_loss_turn=cap_turn,
+        reward_v6_event=r6_active,
+        gamma_turn=gamma,
+        diag_out=cap_diag,
+    )
+    cap_sum = float(sum(tr_cap.values()))
+    cap_sum_err = abs(cap_sum - r_tot_cap)
+    if cap_sum_err > 1e-6:
+        reasons.append(f"capital-loss reward double-counting/conservation error: sum={cap_sum:.6f} vs r_tot={r_tot_cap:.6f}")
+
+    min_cap_r_turn = min(tr_cap.keys(), key=lambda t: tr_cap[t])
+    min_cap_r_val = float(tr_cap[min_cap_r_turn])
+    cap_t_reward = float(tr_cap[cap_turn])
+    end_t_reward = float(tr_cap[cap_end])
+    if r6_active:
+        expected_cap_pen = -0.30 * float(getattr(worker, "R6_CAP_LOSS_PEN_RAW", 1.20))
+        if abs(min_cap_r_turn - cap_turn) > 1:
+            reasons.append(
+                f"R6 capital-loss penalty landed on turn {min_cap_r_turn} (r={min_cap_r_val:.4f}), "
+                f"expected within <=1 turn of capture turn {cap_turn} (r[{cap_turn}]={cap_t_reward:.4f}, "
+                f"r[{cap_end}]={end_t_reward:.4f})"
+            )
+        if cap_t_reward > expected_cap_pen * 0.75:
+            reasons.append(
+                f"R6 capital-loss impulse missing at capture turn {cap_turn}: "
+                f"r[{cap_turn}]={cap_t_reward:.4f} (expected <= {expected_cap_pen * 0.75:.4f})"
+            )
+        if end_t_reward <= expected_cap_pen * 0.75:
+            reasons.append(
+                f"R6 capital-loss penalty dumped onto end_turn {cap_end}: r[{cap_end}]={end_t_reward:.4f}"
+            )
+
+    # --- 3c: Post-capital-loss turns must NOT receive zombie T100/T200 survival milestones under R6 ---
+    zombie_diff = 0.0
+    post_cap_surv_leak = 0.0
+    if r6_active:
+        base_dead_t80: Dict[str, Any] = {
+            "end_turn": 260,
+            "cap_lost": True,
+            "cap_loss_turn": 80,
+            "term_alive": False,
+            "alive_t50": True,
+            "alive_t100": False,
+            "alive_t150": False,
+            "alive_t200": False,
+            "snapshots": {
+                "t50": {"military_units": 4, "cities": 2},
+                "t100": {"military_units": 0, "workers": 0, "cities": 0},
+                "t150": {"turn": 150, "alive": False, "wonders": 0},
+                "t200": {"sci": 0.0, "wonders": 0},
+            },
+            "t200_sci": 0.0,
+            "cities_lost": 1,
+            "bankrupt_turns": 0,
+            "unhappy_turns": 0,
+            "official_win": False,
+            "non_time_win": False,
+            "reward_v5_surv": True,
+            "reward_v6_event": True,
+        }
+        zombie_t80 = dict(base_dead_t80)
+        zombie_t80.update(
+            {
+                "alive_t100": True,
+                "alive_t150": True,
+                "alive_t200": True,
+                "snapshots": {
+                    "t50": {"military_units": 4, "cities": 2},
+                    "t100": {"military_units": 12, "workers": 4, "cities": 4},
+                    "t150": {"turn": 150, "alive": True, "wonders": 0},
+                    "t200": {"sci": 300.0, "wonders": 0},
+                },
+                "t200_sci": 300.0,
+            }
+        )
+        r_clean_dead = float(worker.compute_deity_v4_monotone_episode_reward(base_dead_t80))
+        r_zombie = float(worker.compute_deity_v4_monotone_episode_reward(zombie_t80))
+        zombie_diff = abs(r_zombie - r_clean_dead)
+        if zombie_diff > 1e-6:
+            reasons.append(
+                f"R6 zombie T100/T200 survival milestone leak after cap_loss_turn=80: "
+                f"r_zombie={r_zombie:.6f} vs r_clean={r_clean_dead:.6f} (diff={zombie_diff:.6f})"
+            )
+
+        # Also verify post-cap-loss intermediate turns (91..259) receive zero positive survival increments
+        # on constant post-cap state
+        post_cap_rewards = [float(tr_cap[t]) for t in range(cap_turn + 2, cap_end)]
+        post_cap_surv_leak = max(post_cap_rewards) if post_cap_rewards else 0.0
+        if post_cap_surv_leak > 1e-6:
+            reasons.append(
+                f"R6 post-cap-loss intermediate turns received positive survival shaping: max={post_cap_surv_leak:.6f}"
+            )
+
+    return {
+        "ok": len(reasons) == 0,
+        "reasons": reasons,
+        "metrics": {
+            "reward_contract": "r6_event" if r6_active else "r5_surv",
+            "gamma_turn": gamma,
+            "r_tot_win": round(r_tot_win, 6),
+            "r_tot_rich_loss": round(r_tot_loss, 6),
+            "g0_win": round(g0_win, 6),
+            "g0_rich_loss": round(g0_loss, 6),
+            "g0_win_minus_loss": round(g0_win - g0_loss, 6),
+            "cap_loss_turn_expected": cap_turn,
+            "cap_loss_min_reward_turn": int(min_cap_r_turn),
+            "cap_loss_turn_reward": round(cap_t_reward, 6),
+            "cap_loss_end_turn_reward": round(end_t_reward, 6),
+            "cap_loss_sum_err": cap_sum_err,
+            "zombie_milestone_diff": zombie_diff,
+            "post_cap_max_step_reward": post_cap_surv_leak,
+        },
+    }
+
+
+# ============================================================================
+# Check 4: Causal Tactical Retention Audit
+# ============================================================================
+
+def _build_war_peace_fct1_bytes(
+    *,
+    l_world: int = 128,
+    n_war_decisions: int = 100,
+    n_peace_decisions: int = 100,
+    future_war_after_t80: bool = False,
+) -> bytes:
+    """Build synthetic varlen `.fct1` with wartime (T40..T59) and peaceful (T60..T79) SUB_UNIT_ORDER decisions."""
+    hdr = bm._HDR.pack(
+        bm.FCT1_MAGIC,
+        bm.FCT1_VERSION,
+        bm.D_WORLD_IN,
+        bm.D_CAND_IN,
+        bm.FCT1_DTYPE_FP16,
+        FCT1_FLAG_VARLEN_WORLD,
+    )
+    chunks: List[bytes] = [hdr]
+    cf = np.zeros((3, bm.D_CAND_IN), dtype=np.float16)
+    epoch = 1
+
+    # Wartime window: turns 40..59 (5 SUB_UNIT_ORDER decisions per turn = 100 total)
+    per_war_t = max(1, n_war_decisions // 20)
+    rem_war = n_war_decisions
+    for t in range(40, 60):
+        chunks.append(
+            _pack_world_frame(
+                w_epoch=epoch,
+                turn=t,
+                l_world=l_world,
+                is_varlen=True,
+                at_war=True,
+                enemy_unit_near=True,
+                city_damaged=(t % 2 == 0),
+            )
+        )
+        cnt = per_war_t if t < 59 else rem_war
+        rem_war -= cnt
+        for j in range(cnt):
+            chunks.append(
+                _pack_decision_frame(
+                    turn=t,
+                    w_epoch=epoch,
+                    sub_id=11,  # SUB_UNIT_ORDER
+                    cand_verbs=[10, 11, 12],
+                    cand_ptrs=[0, 1, 2],
+                    cand_feats=cf,
+                    chosen_idx=j % 3,
+                    is_varlen=True,
+                )
+            )
+        epoch += 1
+
+    # Peaceful window: turns 60..79 (5 SUB_UNIT_ORDER decisions per turn = 100 total)
+    per_peace_t = max(1, n_peace_decisions // 20)
+    rem_peace = n_peace_decisions
+    for t in range(60, 80):
+        chunks.append(
+            _pack_world_frame(
+                w_epoch=epoch,
+                turn=t,
+                l_world=l_world,
+                is_varlen=True,
+                at_war=False,
+                enemy_unit_near=False,
+                city_damaged=False,
+            )
+        )
+        cnt = per_peace_t if t < 79 else rem_peace
+        rem_peace -= cnt
+        for j in range(cnt):
+            chunks.append(
+                _pack_decision_frame(
+                    turn=t,
+                    w_epoch=epoch,
+                    sub_id=11,  # SUB_UNIT_ORDER
+                    cand_verbs=[10, 11, 12],
+                    cand_ptrs=[0, 1, 2],
+                    cand_feats=cf,
+                    chosen_idx=j % 3,
+                    is_varlen=True,
+                )
+            )
+        epoch += 1
+
+    # Post-T80 future suffix (T90..T95) differs between Trajectory A (peaceful win) and B (capital loss)
+    for t in range(90, 96):
+        chunks.append(
+            _pack_world_frame(
+                w_epoch=epoch,
+                turn=t,
+                l_world=l_world,
+                is_varlen=True,
+                at_war=future_war_after_t80,
+                enemy_unit_near=future_war_after_t80,
+                city_damaged=future_war_after_t80,
+            )
+        )
+        chunks.append(
+            _pack_decision_frame(
+                turn=t,
+                w_epoch=epoch,
+                sub_id=11,
+                cand_verbs=[10, 11, 12],
+                cand_ptrs=[0, 1, 2],
+                cand_feats=cf,
+                chosen_idx=0,
+                is_varlen=True,
+            )
+        )
+        epoch += 1
+
+    chunks.append(_pack_outcome_frame(turn=100, winner=1 if future_war_after_t80 else 0))
+    return b"".join(chunks)
+
+
+def _call_parse_fct1_compat(
+    fct1_path: Path,
+    G_by_turn: Dict[int, float],
+    *,
+    seed: int,
+    unit_order_keep_prob: float,
+    micro_keep_prob: float,
+    rng: np.random.Generator,
+    siege_keep_all: bool,
+    cap_loss_turn: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    fn = worker.parse_fct1_with_returns
+    sig = inspect.signature(fn)
+    params = sig.parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: Dict[str, Any] = {
+        "seed": seed,
+        "unit_order_keep_prob": unit_order_keep_prob,
+        "micro_keep_prob": micro_keep_prob,
+        "rng": rng,
+    }
+    if "siege_keep_all" in params or has_var_kw:
+        kwargs["siege_keep_all"] = siege_keep_all
+    if "cap_loss_turn" in params:
+        kwargs["cap_loss_turn"] = cap_loss_turn
+    return fn(fct1_path, G_by_turn, **kwargs)
+
+
+def check_causal_tactical_retention(engine_profile: str = "v26_space_conv_r6") -> Dict[str, Any]:
+    """Audit wartime unit-order retention >= 99% and strict causality (zero future-outcome leak)."""
+    reasons: List[str] = []
+    n_war = 100
+    n_peace = 100
+
+    # Resolve active production keep probabilities & siege flag for the active RL profile
+    if hasattr(worker, "resolve_keep_probs"):
+        unit_keep_prob, micro_keep_prob = worker.resolve_keep_probs(engine_profile)
+    else:
+        unit_keep_prob, micro_keep_prob = 0.50, 0.25
+    if hasattr(worker, "_is_siege_keep_all_enabled"):
+        siege_keep_all = bool(worker._is_siege_keep_all_enabled(engine_profile=engine_profile))
+    else:
+        siege_keep_all = False
+
+    with tempfile.TemporaryDirectory(prefix="fc_gate1_tactical_") as tmpdir:
+        tmp = Path(tmpdir)
+        traj_a_path = tmp / "traj_a_peaceful_win.fct1"
+        traj_b_path = tmp / "traj_b_future_cap_loss.fct1"
+        traj_a_path.write_bytes(
+            _build_war_peace_fct1_bytes(n_war_decisions=n_war, n_peace_decisions=n_peace, future_war_after_t80=False)
+        )
+        traj_b_path.write_bytes(
+            _build_war_peace_fct1_bytes(n_war_decisions=n_war, n_peace_decisions=n_peace, future_war_after_t80=True)
+        )
+
+        # Future returns differ sharply: Trajectory A wins (+2.5), Trajectory B loses capital at T90 (-0.5)
+        g_a = {t: 2.5 for t in range(40, 101)}
+        g_b = {t: (-0.5 if t >= 85 else -0.3) for t in range(40, 101)}
+
+        recs_a = _call_parse_fct1_compat(
+            traj_a_path,
+            g_a,
+            seed=1001,
+            unit_order_keep_prob=float(unit_keep_prob),
+            micro_keep_prob=float(micro_keep_prob),
+            rng=np.random.default_rng(4242),
+            siege_keep_all=siege_keep_all,
+            cap_loss_turn=None,
+        )
+        recs_b = _call_parse_fct1_compat(
+            traj_b_path,
+            g_b,
+            seed=1001,
+            unit_order_keep_prob=float(unit_keep_prob),
+            micro_keep_prob=float(micro_keep_prob),
+            rng=np.random.default_rng(4242),
+            siege_keep_all=siege_keep_all,
+            cap_loss_turn=90,
+        )
+
+        war_a = [r for r in recs_a if int(r["sub_id"]) == 11 and 40 <= int(r["turn"]) <= 59]
+        peace_a = [r for r in recs_a if int(r["sub_id"]) == 11 and 60 <= int(r["turn"]) <= 79]
+        war_b = [r for r in recs_b if int(r["sub_id"]) == 11 and 40 <= int(r["turn"]) <= 59]
+        peace_b = [r for r in recs_b if int(r["sub_id"]) == 11 and 60 <= int(r["turn"]) <= 79]
+
+        war_ret_a = float(len(war_a)) / float(n_war)
+        war_ret_b = float(len(war_b)) / float(n_war)
+        peace_ret_a = float(len(peace_a)) / float(n_peace)
+        peace_ret_b = float(len(peace_b)) / float(n_peace)
+
+        if war_ret_a < 0.99 or war_ret_b < 0.99:
+            reasons.append(
+                f"wartime unit-order retention below 0.99 floor: war_ret_a={war_ret_a:.4f}, "
+                f"war_ret_b={war_ret_b:.4f} (unit_keep_prob={unit_keep_prob}, siege_keep_all={siege_keep_all})"
+            )
+
+        # Strict causality: identical observable state up to T=79 + identical RNG seed -> IDENTICAL retained prefix!
+        sig_a = [(int(r["turn"]), int(r["sub_id"]), int(r["chosen_idx"])) for r in recs_a if int(r["turn"]) <= 79]
+        sig_b = [(int(r["turn"]), int(r["sub_id"]), int(r["chosen_idx"])) for r in recs_b if int(r["turn"]) <= 79]
+        prefix_identical = sig_a == sig_b
+        if not prefix_identical:
+            reasons.append(
+                f"non-causal outcome-dependent sampling leak detected on identical prefix t<=79: "
+                f"len(traj_a)={len(sig_a)} (peace_ret={peace_ret_a:.3f}) vs "
+                f"len(traj_b)={len(sig_b)} (peace_ret={peace_ret_b:.3f})"
+            )
+
+        # Sub-unit stress test (unit_keep_prob <= 0.50): verifies BOTH causal war/siege 100% override
+        # AND strict causality even when production default unit_keep_prob == 1.00!
+        stress_u = min(float(unit_keep_prob), 0.50)
+        stress_m = min(float(micro_keep_prob), 0.25)
+        s_recs_a = _call_parse_fct1_compat(
+            traj_a_path,
+            g_a,
+            seed=1001,
+            unit_order_keep_prob=stress_u,
+            micro_keep_prob=stress_m,
+            rng=np.random.default_rng(4242),
+            siege_keep_all=siege_keep_all,
+            cap_loss_turn=None,
+        )
+        s_recs_b = _call_parse_fct1_compat(
+            traj_b_path,
+            g_b,
+            seed=1001,
+            unit_order_keep_prob=stress_u,
+            micro_keep_prob=stress_m,
+            rng=np.random.default_rng(4242),
+            siege_keep_all=siege_keep_all,
+            cap_loss_turn=90,
+        )
+        s_war_a = float(sum(1 for r in s_recs_a if int(r["sub_id"]) == 11 and 40 <= int(r["turn"]) <= 59)) / float(n_war)
+        s_war_b = float(sum(1 for r in s_recs_b if int(r["sub_id"]) == 11 and 40 <= int(r["turn"]) <= 59)) / float(n_war)
+        s_sig_a = [(int(r["turn"]), int(r["sub_id"]), int(r["chosen_idx"])) for r in s_recs_a if int(r["turn"]) <= 79]
+        s_sig_b = [(int(r["turn"]), int(r["sub_id"]), int(r["chosen_idx"])) for r in s_recs_b if int(r["turn"]) <= 79]
+        stress_prefix_identical = s_sig_a == s_sig_b
+        if s_war_a < 0.99 or s_war_b < 0.99:
+            reasons.append(
+                f"causal war/siege override failed at stress unit_keep_prob={stress_u}: "
+                f"war_ret_a={s_war_a:.4f}, war_ret_b={s_war_b:.4f} (siege_keep_all={siege_keep_all})"
+            )
+        if not stress_prefix_identical:
+            reasons.append(
+                f"non-causal outcome-dependent sampling leak detected at stress unit_keep_prob={stress_u}: "
+                f"len(traj_a)={len(s_sig_a)} vs len(traj_b)={len(s_sig_b)}"
+            )
+
+    return {
+        "ok": len(reasons) == 0,
+        "reasons": reasons,
+        "metrics": {
+            "engine_profile": engine_profile,
+            "unit_keep_prob": float(unit_keep_prob),
+            "micro_keep_prob": float(micro_keep_prob),
+            "siege_keep_all": bool(siege_keep_all),
+            "war_retention_a": round(war_ret_a, 4),
+            "war_retention_b": round(war_ret_b, 4),
+            "peace_retention_a": round(peace_ret_a, 4),
+            "peace_retention_b": round(peace_ret_b, 4),
+            "causal_prefix_identical": bool(prefix_identical and stress_prefix_identical),
+            "stress_unit_keep_prob": stress_u,
+            "stress_war_retention_a": round(s_war_a, 4),
+            "stress_war_retention_b": round(s_war_b, 4),
+            "stress_causal_prefix_identical": bool(stress_prefix_identical),
+        },
+    }
+
+
+# ============================================================================
+# Check 5: Live Batch / Pre-Flight Health Validator (`--batch-summary <path>`)
+# ============================================================================
+
+def _lookup_nested(summary: Mapping[str, Any], key: str) -> Any:
+    if key in summary and summary[key] is not None:
+        return summary[key]
+    extra = summary.get("extra")
+    if isinstance(extra, Mapping) and key in extra and extra[key] is not None:
+        return extra[key]
+    return None
+
+
+def _extract_unit_order_row_share(summary: Mapping[str, Any]) -> Optional[float]:
+    direct = _lookup_nested(summary, "unit_order_row_share")
+    if direct is not None:
+        return float(direct)
+    sub_share = _lookup_nested(summary, "subsystem_row_share")
+    if isinstance(sub_share, Mapping):
+        if "SUB_UNIT_ORDER" in sub_share:
+            return float(sub_share["SUB_UNIT_ORDER"])
+        if "11" in sub_share:
+            return float(sub_share["11"])
+    sub_counts = _lookup_nested(summary, "subsystem_counts")
+    if isinstance(sub_counts, Mapping) and sub_counts:
+        tot = sum(float(v or 0.0) for v in sub_counts.values())
+        if tot > 0.0:
+            u_cnt = float(sub_counts.get("SUB_UNIT_ORDER", sub_counts.get("11", 0.0)) or 0.0)
+            return u_cnt / tot
+    return None
+
+
+def _extract_missing_reward_events(summary: Mapping[str, Any]) -> Optional[int]:
+    direct = _lookup_nested(summary, "missing_expected_reward_events")
+    if direct is not None:
+        return int(direct)
+    cap_games = _lookup_nested(summary, "cap_loss_games")
+    cap_hits = _lookup_nested(summary, "cap_loss_on_capture_turn_hits")
+    if cap_games is not None and cap_hits is not None:
+        return max(0, int(cap_games) - int(cap_hits))
+    cap_frac = _lookup_nested(summary, "cap_loss_on_capture_turn_frac")
+    if cap_frac is not None:
+        return 0 if float(cap_frac) >= 0.999999 else 1
+    return None
+
+
+def _extract_stale_drop_rates_by_turn(summary: Mapping[str, Any]) -> Tuple[Optional[float], Optional[float]]:
+    for key in ("stale_drop_rate_by_turn", "policy_lag_drop_rates", "stale_drop_rates"):
+        m = _lookup_nested(summary, key)
+        if isinstance(m, Mapping):
+            r_short = m.get("t_lt_150")
+            r_long = m.get("t_ge_250")
+            if r_short is not None and r_long is not None:
+                return float(r_short), float(r_long)
+
+    r_s_direct = _lookup_nested(summary, "stale_drop_rate_t_lt_150")
+    r_l_direct = _lookup_nested(summary, "stale_drop_rate_t_ge_250")
+    if r_s_direct is not None and r_l_direct is not None:
+        return float(r_s_direct), float(r_l_direct)
+
+    drops_m = _lookup_nested(summary, "stale_dropped_by_turn") or _lookup_nested(summary, "stale_drops_by_turn")
+    if isinstance(drops_m, Mapping):
+        totals_m = _lookup_nested(summary, "games_total_by_turn") or _lookup_nested(summary, "attempted_by_turn")
+        kept_m = _lookup_nested(summary, "games_by_turn")
+        if isinstance(totals_m, Mapping) and "t_lt_150" in drops_m and "t_ge_250" in drops_m:
+            d_s, d_l = float(drops_m["t_lt_150"] or 0.0), float(drops_m["t_ge_250"] or 0.0)
+            t_s, t_l = float(totals_m.get("t_lt_150", 0.0) or 0.0), float(totals_m.get("t_ge_250", 0.0) or 0.0)
+            if t_s > 0.0 and t_l > 0.0:
+                return d_s / t_s, d_l / t_l
+        if isinstance(kept_m, Mapping) and "t_lt_150" in drops_m and "t_ge_250" in drops_m:
+            d_s, d_l = float(drops_m["t_lt_150"] or 0.0), float(drops_m["t_ge_250"] or 0.0)
+            k_s, k_l = float(kept_m.get("t_lt_150", 0.0) or 0.0), float(kept_m.get("t_ge_250", 0.0) or 0.0)
+            if (d_s + k_s) > 0.0 and (d_l + k_l) > 0.0:
+                return d_s / (d_s + k_s), d_l / (d_l + k_l)
+
+    return None, None
+
+
+def check_batch_preflight_health(
+    summary: Mapping[str, Any],
+    *,
+    min_unit_order_share: float = 0.15,
+    max_long_game_drop_ratio: float = 2.0,
+) -> Dict[str, Any]:
+    """Validate live batch / canary summary JSON against all 4 pre-flight health invariants."""
+    reasons: List[str] = []
+    warnings: List[str] = []
+
+    false_term_raw = _lookup_nested(summary, "false_terminal_flags")
+    if false_term_raw is None:
+        mm = _lookup_nested(summary, "merge_meta")
+        if isinstance(mm, Mapping) and "truncated_last_episode" in mm:
+            false_term_raw = 1 if bool(mm["truncated_last_episode"]) else 0
+    false_term: Optional[int] = int(false_term_raw) if false_term_raw is not None else None
+    if false_term is None:
+        reasons.append("batch_summary missing required field: false_terminal_flags")
+    elif false_term != 0:
+        reasons.append(f"false_terminal_flags={false_term} != 0 (forced mid-game terminal truncation bug)")
+
+    unit_share = _extract_unit_order_row_share(summary)
+    if unit_share is None:
+        reasons.append("batch_summary missing unit_order_row_share (or subsystem_row_share.SUB_UNIT_ORDER)")
+    elif unit_share < float(min_unit_order_share):
+        reasons.append(
+            f"unit_order_row_share={unit_share:.4f} < {min_unit_order_share:.2f} floor (tactical subsampling collapse)"
+        )
+
+    missing_ev = _extract_missing_reward_events(summary)
+    if missing_ev is None:
+        reasons.append("batch_summary missing missing_expected_reward_events (or cap_loss_games/hits)")
+    elif missing_ev != 0:
+        reasons.append(
+            f"missing_expected_reward_events={missing_ev} != 0 (capital/city loss reward events missing or delayed)"
+        )
+
+    r_short, r_long = _extract_stale_drop_rates_by_turn(summary)
+    drop_bias_ratio: Optional[float] = None
+    drop_bias_triggered = False
+    if r_short is not None and r_long is not None:
+        if r_short > 0.0:
+            drop_bias_ratio = r_long / r_short
+            if drop_bias_ratio > float(max_long_game_drop_ratio):
+                drop_bias_triggered = True
+                reasons.append(
+                    f"policy_lag_long_game_drop_bias: t_ge_250 stale-drop rate ({r_long:.4f}) > "
+                    f"{max_long_game_drop_ratio:.1f}x t_lt_150 rate ({r_short:.4f}, ratio={drop_bias_ratio:.2f}x)"
+                )
+        elif r_long > 0.05:
+            drop_bias_ratio = float("inf")
+            drop_bias_triggered = True
+            reasons.append(
+                f"policy_lag_long_game_drop_bias: t_ge_250 stale-drop rate ({r_long:.4f}) > 0 while t_lt_150 rate is 0.0"
+            )
+        else:
+            drop_bias_ratio = 0.0 if r_long == 0.0 else float("inf")
+    elif summary.get("policy_lag_long_game_drop_bias") is True:
+        drop_bias_triggered = True
+        reasons.append("policy_lag_long_game_drop_bias flagged True in batch summary")
+    else:
+        warnings.append("stale_drop_rate_by_turn not present in batch summary; policy_lag_long_game_drop_bias skipped")
+
+    return {
+        "ok": len(reasons) == 0,
+        "skipped": False,
+        "reasons": reasons,
+        "warnings": warnings,
+        "metrics": {
+            "false_terminal_flags": false_term,
+            "unit_order_row_share": round(unit_share, 6) if unit_share is not None else None,
+            "missing_expected_reward_events": missing_ev,
+            "stale_drop_rate_t_lt_150": round(r_short, 6) if r_short is not None else None,
+            "stale_drop_rate_t_ge_250": round(r_long, 6) if r_long is not None else None,
+            "policy_lag_long_game_drop_ratio": (
+                None if drop_bias_ratio is None else ("inf" if math.isinf(drop_bias_ratio) else round(drop_bias_ratio, 4))
+            ),
+            "policy_lag_long_game_drop_bias": bool(drop_bias_triggered),
+        },
+    }
+
+
+# ============================================================================
+# Top-Level Gate Runner & CLI
+# ============================================================================
+
+def run_gate(
+    *,
+    engine_profile: str = "v26_space_conv_r6",
+    batch_summary: Optional[Mapping[str, Any]] = None,
+    batch_summary_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Execute all Learning Integrity & Mutation Gate checks and return structured report."""
+    t0 = time.monotonic()
+    checks: Dict[str, Dict[str, Any]] = {
+        "varlen_fct1_space_signal": check_varlen_fct1_space_signal(),
+        "reference_gae_truncation_parity": check_reference_gae_truncation_parity(),
+        "reward_dominance_and_credit_assignment": check_reward_dominance_and_credit_assignment(),
+        "causal_tactical_retention": check_causal_tactical_retention(engine_profile=engine_profile),
+    }
+
+    if batch_summary is not None:
+        checks["batch_preflight_health"] = check_batch_preflight_health(batch_summary)
+    elif batch_summary_path is not None:
+        p = Path(batch_summary_path)
+        if not p.is_file():
+            checks["batch_preflight_health"] = {
+                "ok": False,
+                "skipped": False,
+                "reasons": [f"batch summary file not found: {p}"],
+                "warnings": [],
+                "metrics": {},
+            }
+        else:
+            try:
+                loaded = json.loads(p.read_text(encoding="utf-8"))
+                if not isinstance(loaded, Mapping):
+                    raise ValueError(f"Expected JSON object in {p}, got {type(loaded).__name__}")
+                checks["batch_preflight_health"] = check_batch_preflight_health(loaded)
+            except Exception as exc:
+                checks["batch_preflight_health"] = {
+                    "ok": False,
+                    "skipped": False,
+                    "reasons": [f"failed to parse batch summary {p}: {type(exc).__name__}: {exc}"],
+                    "warnings": [],
+                    "metrics": {},
+                }
+    else:
+        checks["batch_preflight_health"] = {
+            "ok": True,
+            "skipped": True,
+            "reasons": [],
+            "warnings": [],
+            "metrics": {},
+        }
+
+    failed_checks = [name for name, res in checks.items() if not bool(res.get("ok"))]
+    failure_reasons: List[str] = []
+    for name in failed_checks:
+        for r in checks[name].get("reasons", []):
+            failure_reasons.append(f"[{name}] {r}")
+
+    return {
+        "gate": GATE_VERSION,
+        "all_ok": len(failed_checks) == 0,
+        "elapsed_s": round(time.monotonic() - t0, 4),
+        "checks": checks,
+        "failed_checks": failed_checks,
+        "failure_reasons": failure_reasons,
+    }
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Civ V RL Learning Integrity & Mutation Gate (Gate 1)")
+    ap.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON report on stdout")
+    ap.add_argument(
+        "--batch-summary",
+        default="",
+        help="Optional path to live batch/canary summary JSON for Check 5 pre-flight health validation",
+    )
+    ap.add_argument(
+        "--engine-profile",
+        default="v26_space_conv_r6",
+        help="Engine profile to audit in Check 4 (default: v26_space_conv_r6)",
+    )
+    return ap
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    bs_path = Path(args.batch_summary) if str(args.batch_summary or "").strip() else None
+    report = run_gate(engine_profile=str(args.engine_profile), batch_summary_path=bs_path)
+    if args.as_json:
+        print(json.dumps(report, indent=2, sort_keys=False), flush=True)
+    else:
+        status = "PASS" if report["all_ok"] else "FAIL"
+        print(f"[Gate 1: {GATE_VERSION}] {status} in {report['elapsed_s']:.3f}s", flush=True)
+        for name, res in report["checks"].items():
+            tag = "SKIP" if res.get("skipped") else ("PASS" if res.get("ok") else "FAIL")
+            print(f"  - {name}: {tag}", flush=True)
+            for reason in res.get("reasons", []):
+                print(f"      * {reason}", flush=True)
+    return 0 if report["all_ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

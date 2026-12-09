@@ -52,7 +52,44 @@ import fc_eval  # noqa: E402
 
 DEFAULT_GAMMA_TURN: float = 0.9985
 PERSISTENT_BIN_DIR: str = "/home/guido/civ5-work/bin"
-VALID_ENGINE_PROFILES: Tuple[str, ...] = ("v24", "v25", "v25_2", "v25_3", "v26_varlen", "v26_space_conv", "v26_space_conv_r5")
+VALID_ENGINE_PROFILES: Tuple[str, ...] = (
+    "v24",
+    "v25",
+    "v25_2",
+    "v25_3",
+    "v26_varlen",
+    "v26_space_conv",
+    "v26_space_conv_r5",
+    "v26_space_conv_r6",
+)
+SUBSYSTEM_NAMES: Dict[int, str] = {
+    0: "SUB_RESEARCH",
+    1: "SUB_CITY_PRODUCTION",
+    2: "SUB_CITY_CITIZENS",
+    3: "SUB_CITY_PURCHASE",
+    4: "SUB_CITY_COMBAT",
+    5: "SUB_CITY_CONQUEST",
+    6: "SUB_POLICY_CIVICS",
+    7: "SUB_RELIGION",
+    8: "SUB_TRADE_ROUTE",
+    9: "SUB_SETTLER_WORKER",
+    10: "SUB_MILITARY_OP",
+    11: "SUB_UNIT_ORDER",
+    12: "SUB_DIPLOMACY_PROACTIVE",
+    13: "SUB_ESPIONAGE_CONGRESS",
+    14: "SUB_GREAT_PEOPLE",
+}
+R6_SHAPING_SCALE: float = 0.38
+R6_MAX_SHAPING_RAW: float = 2.80          # 0.30 * 2.80 = 0.84 <= 1.0 scaled max non-winning shaping
+R6_CAP_LOSS_PEN_RAW: float = 1.20         # 0.30 * 1.20 = 0.36 scaled capital-loss event penalty
+R6_CITY_LOSS_PEN_SCALED: float = 0.04     # -0.04 scaled per non-capital city drop turn
+R6_CITY_LOSS_PEN_CAP_SCALED: float = 0.16 # max -0.16 scaled total city-drop event penalty
+R6_NON_TIME_WIN_RAW: float = 7.60         # 0.30 * 7.60 = +2.28 scaled (>= +2.2, >= 2.71x max shaping; G_0@T330 >= 1.5x max loser G_0)
+R6_TIME_WIN_RAW: float = 5.60             # 0.30 * 5.60 = +1.68 scaled (>= +1.6, strictly > max shaping even after gamma^330)
+R6_DEFAULT_UNIT_KEEP_PROB: float = 1.00   # Unconditional 100% unit-order retention (zero outcome-dependent sampling bias)
+R6_DEFAULT_MICRO_KEEP_PROB: float = 0.25  # 0.25 peaceful; 1.00 when causally at war / threatened at decision turn t
+DEFAULT_LEGACY_UNIT_KEEP_PROB: float = 0.12
+DEFAULT_LEGACY_MICRO_KEEP_PROB: float = 0.10
 DEFAULT_ENGINE_PROFILE: str = "v25"
 FCT1_FLAG_VARLEN_WORLD: int = 1
 VALID_WORLD_BUCKETS: Tuple[int, ...] = (64, 96, 128, 192)
@@ -149,6 +186,24 @@ ENGINE_PROFILES: Dict[str, Dict[str, Any]] = {
             "CIV5_FC_VARLEN_WORLD": "1",
             "CIV5_FC_V26_SPACE_CONV": "1",
             "CIV5_FC_REWARD_V5_SURV": "1",
+        },
+    },
+    "v26_space_conv_r6": {
+        "binary_name": "civ5-headless-fc-pure-v26_varlen-avx2",
+        "remote_binary": f"{PERSISTENT_BIN_DIR}/civ5-headless-fc-pure-v26_varlen-avx2",
+        "local_binary": str(_BASE_ROOT / "runs" / "bin" / "civ5-headless-fc-pure-v26_varlen-avx2"),
+        "env": {
+            "CIV5_FC_V23_INTERFACE": "1",
+            "CIV5_FC_V24_PLAN_PERSIST": "1",
+            "CIV5_FC_V24_PLAN_EMA": "0.15",
+            "CIV5_FC_V24_RIVAL_OBS": "1",
+            "CIV5_FC_V25_NAVAL_ECON": "1",
+            "CIV5_FC_V25_SAFE_EMERG_SS": "0",
+            "CIV5_FC_VARLEN_WORLD": "1",
+            "CIV5_FC_V26_SPACE_CONV": "1",
+            "CIV5_FC_REWARD_V5_SURV": "1",
+            "CIV5_FC_REWARD_V6_EVENT": "1",
+            "CIV5_FC_SIEGE_KEEP_ALL": "1",
         },
     },
 }
@@ -336,23 +391,79 @@ def validate_behavior_old_logp(
     }
 
 
-def _is_reward_v5_surv_enabled(g: Optional[Mapping[str, Any]] = None) -> bool:
+def resolve_keep_probs(
+    engine_profile: str,
+    unit_keep_prob: Optional[float] = None,
+    micro_keep_prob: Optional[float] = None,
+) -> Tuple[float, float]:
+    """Resolve effective `(unit_keep_prob, micro_keep_prob)` for `engine_profile`."""
+    prof = str(engine_profile or "").strip().lower()
+    default_u = R6_DEFAULT_UNIT_KEEP_PROB if prof == "v26_space_conv_r6" else DEFAULT_LEGACY_UNIT_KEEP_PROB
+    default_m = R6_DEFAULT_MICRO_KEEP_PROB if prof == "v26_space_conv_r6" else DEFAULT_LEGACY_MICRO_KEEP_PROB
+    eff_u = default_u if unit_keep_prob is None else float(unit_keep_prob)
+    eff_m = default_m if micro_keep_prob is None else float(micro_keep_prob)
+    return max(0.0, min(1.0, eff_u)), max(0.0, min(1.0, eff_m))
+
+
+def _is_reward_v5_surv_enabled(
+    g: Optional[Mapping[str, Any]] = None,
+    *,
+    engine_profile: Optional[str] = None,
+) -> bool:
     if g is not None and g.get("reward_v5_surv") is not None:
         return bool(g.get("reward_v5_surv"))
     ev = str(os.environ.get("CIV5_FC_REWARD_V5_SURV", "") or "").strip().lower()
-    return ev in ("1", "true", "yes", "on")
+    if ev in ("1", "true", "yes", "on"):
+        return True
+    if ev in ("0", "false", "no", "off"):
+        return False
+    prof = str(engine_profile or "").strip().lower()
+    return prof in ("v26_space_conv_r5", "v26_space_conv_r6")
 
 
-def compute_deity_v4_monotone_episode_reward(g: Mapping[str, Any]) -> float:
-    """Pure-Python strictly monotone survival-first + solvent-empire + victory reward (scaled ~[-0.4, +3.25])."""
-    r5_surv = _is_reward_v5_surv_enabled(g)
+def _is_reward_v6_event_enabled(
+    g: Optional[Mapping[str, Any]] = None,
+    *,
+    engine_profile: Optional[str] = None,
+) -> bool:
+    if g is not None and g.get("reward_v6_event") is not None:
+        return bool(g.get("reward_v6_event"))
+    ev = str(os.environ.get("CIV5_FC_REWARD_V6_EVENT", "") or "").strip().lower()
+    if ev in ("1", "true", "yes", "on"):
+        return True
+    if ev in ("0", "false", "no", "off"):
+        return False
+    prof = str(engine_profile or "").strip().lower()
+    return prof == "v26_space_conv_r6"
+
+
+def _is_siege_keep_all_enabled(
+    override: Optional[bool] = None,
+    *,
+    engine_profile: Optional[str] = None,
+) -> bool:
+    if override is not None:
+        return bool(override)
+    ev = str(os.environ.get("CIV5_FC_SIEGE_KEEP_ALL", "") or "").strip().lower()
+    if ev in ("1", "true", "yes", "on"):
+        return True
+    if ev in ("0", "false", "no", "off"):
+        return False
+    prof = str(engine_profile or "").strip().lower()
+    return prof == "v26_space_conv_r6"
+
+
+def compute_deity_v4_monotone_episode_reward_components(g: Mapping[str, Any]) -> Dict[str, float]:
+    """Pure-Python strictly monotone survival-first + solvent-empire + victory reward & exact scaled components."""
+    r6_event = _is_reward_v6_event_enabled(g)
+    r5_surv = _is_reward_v5_surv_enabled(g) or r6_event
     end_t = float(g.get("end_turn", 0) or 0)
-    cap_lost = bool(g.get("cap_lost", False))
-    official_win = bool(g.get("official_win", g.get("won", False)))
-    non_time_win = bool(g.get("non_time_win", False))
     cap_loss_t_raw = g.get("cap_loss_turn")
     cap_loss_t: Optional[float] = float(cap_loss_t_raw) if cap_loss_t_raw is not None else None
-    # R5 fix: measure survival using Seat-0 alive/capital clock, not global game end_turn!
+    cap_lost = bool(g.get("cap_lost", False)) or (r6_event and cap_loss_t is not None and cap_loss_t > 0.0)
+    official_win = bool(g.get("official_win", g.get("won", False)))
+    non_time_win = bool(g.get("non_time_win", False))
+    # R5/R6 fix: measure survival using Seat-0 alive/capital clock, not global game end_turn!
     surv_t = min(end_t, cap_loss_t) if (r5_surv and cap_lost and cap_loss_t is not None and cap_loss_t > 0.0) else end_t
     surv_end = (not cap_lost) and bool(g.get("term_alive", g.get("alive_end", not cap_lost)))
     alive_50 = bool(g.get("alive_t50", surv_t >= 50 and (not cap_lost or surv_t > 50)))
@@ -367,23 +478,39 @@ def compute_deity_v4_monotone_episode_reward(g: Mapping[str, Any]) -> float:
     else:
         alive_150 = bool(alive_200 or (alive_100 and surv_t >= 150 and (not cap_lost or surv_t > 150)))
 
-    r_surv = 0.006 * min(surv_t, 250.0)
+    # R6 fix: gate survival milestones strictly on capital intact (no zombie survival milestones!)
+    if r6_event:
+        def _cap_intact_at(turn_m: float) -> bool:
+            if not cap_lost:
+                return True
+            if cap_loss_t is not None and cap_loss_t > 0.0:
+                return cap_loss_t > turn_m
+            return False
+
+        alive_50 = alive_50 and _cap_intact_at(50.0)
+        alive_100 = alive_100 and _cap_intact_at(100.0)
+        alive_150 = alive_150 and _cap_intact_at(150.0)
+        alive_200 = alive_200 and _cap_intact_at(200.0)
+
+    r_surv_pos = 0.006 * min(surv_t, 250.0)
     if alive_100:
-        r_surv += 0.45
+        r_surv_pos += 0.45
     if alive_200:
-        r_surv += 0.55
+        r_surv_pos += 0.55
     if surv_end:
-        r_surv += 0.35
+        r_surv_pos += 0.35
+
+    r_cap_pen = 0.0
     if cap_lost:
         if r5_surv:
-            # Flat -1.20 capital-loss penalty at any turn (prevents late-turn suicide macro!)
-            r_surv -= 1.20
+            # Flat -1.20 raw (-0.36 scaled) capital-loss penalty at any turn (prevents late-turn suicide macro!)
+            r_cap_pen = -R6_CAP_LOSS_PEN_RAW
         elif end_t <= 120:
-            r_surv -= 1.20
+            r_cap_pen = -1.20
         elif end_t <= 200:
-            r_surv -= 0.70
+            r_cap_pen = -0.70
         else:
-            r_surv -= 0.35
+            r_cap_pen = -0.35
 
     s50 = snaps.get("t50") or {}
     s100 = snaps.get("t100") or {}
@@ -419,13 +546,12 @@ def compute_deity_v4_monotone_episode_reward(g: Mapping[str, Any]) -> float:
 
     apollo_done = g.get("apollo_done_turn") is not None
     if r5_surv:
-        # R5 fix: pay SS-part shaping strictly on confirmed deliveries (ss_parts_added), not queue picks!
+        # R5/R6 fix: pay SS-part shaping strictly on confirmed deliveries (ss_parts_added), not queue picks!
         ss_parts = float(g.get("ss_parts_added", 0) or 0)
     else:
         ss_parts = float(g.get("ss_parts_picked", g.get("ss_parts_added", 0)) or 0)
-    if apollo_done:
-        r_emp += 0.30
-    r_emp += min(0.90, 0.15 * ss_parts)
+    r_space = (0.30 if apollo_done else 0.0) + min(0.90, 0.15 * ss_parts)
+    r_emp += r_space
 
     bkr = float(g.get("bankrupt_turns", 0) or 0)
     unh = float(g.get("unhappy_turns", 0) or 0)
@@ -450,7 +576,36 @@ def compute_deity_v4_monotone_episode_reward(g: Mapping[str, Any]) -> float:
     if r5_surv and cap_lost and not official_win:
         # Gate empire/science/Space/solvency bonuses to 25% when capital is lost so survival dominates!
         r_emp *= 0.25
+        r_space *= 0.25
         r_solv *= 0.25
+
+    if r6_event:
+        # R6 win-dominant shaping: cap total non-winning shaping <= 0.945 (<= 1.0) scaled,
+        # while non-time win adds >= +2.22 scaled (>= 2.35x max shaping) and TIME win adds +1.62 scaled!
+        shaping_raw = min(R6_MAX_SHAPING_RAW, R6_SHAPING_SCALE * (r_surv_pos + r_emp + r_solv))
+        shaping_scaled = 0.30 * shaping_raw
+        space_scaled = 0.30 * min(R6_MAX_SHAPING_RAW, R6_SHAPING_SCALE * r_space)
+        cap_loss_scaled = 0.30 * r_cap_pen
+        cities_lost = int(g.get("cities_lost", 0) or 0)
+        noncap_lost = max(0, cities_lost - (1 if cap_lost else 0))
+        city_loss_scaled = -min(R6_CITY_LOSS_PEN_CAP_SCALED, R6_CITY_LOSS_PEN_SCALED * float(noncap_lost))
+        penalties_scaled = 0.30 * (0.50 * r_pen) + city_loss_scaled
+        r_win = 0.0
+        if non_time_win:
+            speed_bonus = 0.15 * max(0.0, min(1.5, (320.0 - end_t) / 100.0))
+            r_win = R6_NON_TIME_WIN_RAW + speed_bonus
+        elif official_win:
+            r_win = R6_TIME_WIN_RAW
+        win_scaled = 0.30 * r_win
+        total_scaled = shaping_scaled + penalties_scaled + cap_loss_scaled + win_scaled
+        return {
+            "total": float(total_scaled),
+            "win_bonus": float(win_scaled),
+            "shaping_total": float(shaping_scaled),
+            "cap_loss_event": float(cap_loss_scaled),
+            "space_shaping": float(space_scaled),
+            "penalties": float(penalties_scaled),
+        }
 
     r_win = 0.0
     if non_time_win:
@@ -458,7 +613,25 @@ def compute_deity_v4_monotone_episode_reward(g: Mapping[str, Any]) -> float:
     elif official_win:
         r_win = 1.50
 
-    return float(0.30 * (r_surv + r_emp + r_solv + r_pen + r_win))
+    shaping_scaled = 0.30 * (r_surv_pos + r_emp + r_solv)
+    penalties_scaled = 0.30 * r_pen
+    cap_loss_scaled = 0.30 * r_cap_pen
+    win_scaled = 0.30 * r_win
+    space_scaled = 0.30 * r_space
+    total_scaled = 0.30 * (r_surv_pos + r_cap_pen + r_emp + r_solv + r_pen + r_win)
+    return {
+        "total": float(total_scaled),
+        "win_bonus": float(win_scaled),
+        "shaping_total": float(shaping_scaled),
+        "cap_loss_event": float(cap_loss_scaled),
+        "space_shaping": float(space_scaled),
+        "penalties": float(penalties_scaled),
+    }
+
+
+def compute_deity_v4_monotone_episode_reward(g: Mapping[str, Any]) -> float:
+    """Pure-Python strictly monotone survival-first + solvent-empire + victory reward (scaled ~[-0.85, +3.25])."""
+    return float(compute_deity_v4_monotone_episode_reward_components(g)["total"])
 
 
 def compute_causal_deity_v4_turn_rewards(
@@ -468,12 +641,37 @@ def compute_causal_deity_v4_turn_rewards(
     seat_rows: Optional[Mapping[int, Mapping[str, Any]]] = None,
     summary_csv: Optional[Path] = None,
     seat: int = 0,
+    cap_loss_turn: Optional[int] = None,
+    reward_v6_event: Optional[bool] = None,
+    gamma_turn: float = DEFAULT_GAMMA_TURN,
+    diag_out: Optional[Dict[str, Any]] = None,
 ) -> Dict[int, float]:
-    """Pure-Python strictly causal per-turn rewards summing to `r_tot` with ZERO future outcome leakage."""
+    """Pure-Python strictly causal per-turn rewards summing to `r_tot` with ZERO future outcome leakage.
+
+    Under R6 (`CIV5_FC_REWARD_V6_EVENT=1` / `reward_v6_event=True`):
+    - Applies the `-0.36` scaled capital-loss penalty on the exact capture turn (`cap_loss_turn`,
+      or nearest recorded turn `<= cap_loss_turn` / first recorded turn `>= cap_loss_turn`), NOT
+      dumped onto `end_turn` 150-180 turns later.
+    - Applies `-0.04` scaled on turns where own city count drops (`cities[t] < cities[t-1]`, capped at `-0.16`).
+    - Terminal remainder `r_tot - sum_inter` automatically subtracts all already-paid event penalties
+      so `sum(turn_r.values()) == r_tot` with zero double-counting.
+    """
+    r6_event = bool(reward_v6_event) if reward_v6_event is not None else _is_reward_v6_event_enabled()
+    r5_surv = _is_reward_v5_surv_enabled() or r6_event
     uniq_t = sorted({int(t) for t in turns})
     if not uniq_t:
+        if diag_out is not None:
+            diag_out.update({"cap_loss_pen_turn": None, "cap_loss_on_capture_turn": None})
         return {}
     if len(uniq_t) == 1:
+        if diag_out is not None:
+            cap_t_i = int(cap_loss_turn) if cap_loss_turn is not None else None
+            diag_out.update(
+                {
+                    "cap_loss_pen_turn": uniq_t[0] if cap_t_i is not None else None,
+                    "cap_loss_on_capture_turn": (True if cap_t_i is not None else None),
+                }
+            )
         return {uniq_t[0]: float(r_tot)}
 
     rows_by_t: Dict[int, Mapping[str, Any]] = {}
@@ -505,33 +703,93 @@ def compute_causal_deity_v4_turn_rewards(
             + 0.0008 * min(max(mil, 0.0), 400.0)
         )
 
+    cap_pen_turn: Optional[int] = None
+    cap_t_int: Optional[int] = int(cap_loss_turn) if (cap_loss_turn is not None and int(cap_loss_turn) >= 0) else None
+    if r6_event and cap_t_int is not None:
+        idx_cap = bisect.bisect_right(uniq_t, cap_t_int) - 1
+        cap_pen_turn = uniq_t[idx_cap] if idx_cap >= 0 else uniq_t[0]
+
     turn_r: Dict[int, float] = {uniq_t[0]: 0.0}
+    if r6_event and cap_pen_turn is not None and cap_pen_turn == uniq_t[0]:
+        turn_r[uniq_t[0]] -= 0.30 * R6_CAP_LOSS_PEN_RAW
+
     prev_pot: Optional[float] = _causal_empire_pot(rows_by_t[uniq_t[0]]) if uniq_t[0] in rows_by_t else None
+    prev_cities: Optional[int] = (
+        int(round(fc_eval._fv(rows_by_t[uniq_t[0]], "cities", default=-1.0)))
+        if uniq_t[0] in rows_by_t
+        else None
+    )
+    if prev_cities is not None and prev_cities < 0:
+        prev_cities = None
+    city_loss_pen_paid = 0.0
     prev_t = uniq_t[0]
+    g_turn = float(gamma_turn) if (math.isfinite(float(gamma_turn)) and 0.0 < float(gamma_turn) <= 1.0) else DEFAULT_GAMMA_TURN
+    pot_coef = (0.15 * R6_SHAPING_SCALE) if r6_event else 0.15
+    surv_per_t = (0.30 * R6_SHAPING_SCALE * 0.006) if r6_event else (0.30 * 0.006)
+    bkr_step_pen = (0.50 * 0.0015) if r6_event else 0.0015
+    hap_step_pen = (0.50 * 0.0009) if r6_event else 0.0009
+
     for t_val in uniq_t[1:-1]:
         r_t = 0.0
         row = rows_by_t.get(t_val)
+        cap_intact_t = (cap_pen_turn is None) or (t_val < cap_pen_turn)
         if row is not None:
             pot_t = _causal_empire_pot(row)
             if prev_pot is not None:
-                r_t += 0.15 * (pot_t - prev_pot)
+                if r6_event:
+                    # Potential-based shaping gamma*Phi(s_{t}) - Phi(s_{t-1}) with Phi(s_terminal)=0
+                    phi_scale = pot_coef if cap_intact_t else (0.25 * pot_coef)
+                    r_t += phi_scale * (g_turn * pot_t - prev_pot)
+                else:
+                    r_t += 0.15 * (pot_t - prev_pot)
             prev_pot = pot_t
             alive_t = bool(fc_eval._fv(row, "alive", default=1.0) > 0.5)
-            if alive_t and prev_t < 250:
+            if alive_t and prev_t < 250 and (not r6_event or cap_intact_t):
                 dt_surv = max(0, min(t_val, 250) - prev_t)
-                r_t += (0.30 * 0.006) * float(dt_surv)
+                r_t += surv_per_t * float(dt_surv)
             treasury = fc_eval._fv(row, "gold", "treasury", default=1.0)
             gpt = fc_eval._fv(row, "gold_per_turn", "gpt", "net_gpt", default=0.0)
             hap = fc_eval._fv(row, "happiness", default=0.0)
-            if (treasury <= 0.0 and gpt < 0.0) or (_is_reward_v5_surv_enabled() and gpt <= -5.0 and treasury < 50.0):
-                r_t -= 0.0015
+            if (treasury <= 0.0 and gpt < 0.0) or (r5_surv and gpt <= -5.0 and treasury < 50.0):
+                r_t -= bkr_step_pen
             if hap < 0.0:
-                r_t -= 0.0009
+                r_t -= hap_step_pen
+            if r6_event:
+                c_raw = fc_eval._fv(row, "cities", default=-1.0)
+                if c_raw >= 0.0:
+                    cities_t = int(round(c_raw))
+                    if prev_cities is not None and cities_t < prev_cities:
+                        # Avoid double-penalizing the capital itself on cap_pen_turn when only 1 city fell
+                        drop_n = prev_cities - cities_t
+                        if (t_val != cap_pen_turn or drop_n >= 2) and city_loss_pen_paid < R6_CITY_LOSS_PEN_CAP_SCALED:
+                            step_pen = min(R6_CITY_LOSS_PEN_SCALED, R6_CITY_LOSS_PEN_CAP_SCALED - city_loss_pen_paid)
+                            r_t -= step_pen
+                            city_loss_pen_paid += step_pen
+                    prev_cities = cities_t
+        if r6_event and cap_pen_turn is not None and t_val == cap_pen_turn:
+            r_t -= 0.30 * R6_CAP_LOSS_PEN_RAW
         turn_r[t_val] = float(r_t)
         prev_t = t_val
 
     sum_inter = sum(turn_r[t_val] for t_val in uniq_t[:-1])
     turn_r[uniq_t[-1]] = float(r_tot - sum_inter)
+    if diag_out is not None:
+        if cap_t_int is None:
+            diag_out.update({"cap_loss_pen_turn": None, "cap_loss_on_capture_turn": None})
+        elif r6_event:
+            diag_out.update(
+                {
+                    "cap_loss_pen_turn": int(cap_pen_turn) if cap_pen_turn is not None else int(uniq_t[-1]),
+                    "cap_loss_on_capture_turn": True,
+                }
+            )
+        else:
+            diag_out.update(
+                {
+                    "cap_loss_pen_turn": int(uniq_t[-1]),
+                    "cap_loss_on_capture_turn": bool(cap_t_int >= uniq_t[-1]),
+                }
+            )
     return turn_r
 
 
@@ -713,6 +971,42 @@ def _pad_rel_packed_2bit(rel_packed: np.ndarray, l_src: int, l_dst: int) -> np.n
     ).astype(np.uint8)
 
 
+def _world_frame_has_war_or_threat(
+    feat: np.ndarray,
+    type_id: np.ndarray,
+    mask: np.ndarray,
+) -> bool:
+    """Detect from parsed Seat-0 FoW world frame whether seat is at war or faces visible enemy threat.
+
+    Reads exact canonical C++ world frame fields (`CivFullControlNet.h`):
+    - Slot 0 (`TOK_EMP`): `feat[0, 15]` = `EF_AT_WAR_COUNT` (`/4.0`; `> 0.05` => at war)
+    - Active `TOK_ENEMY_UNIT` (`type_id == 8`): `feat[:, 1] > 0.5` (`at_war`) or
+      (`feat[:, 2] > 0.5` (`is_combat`) and `feat[:, 7] * 25.0 <= 8.0` near own territory)
+    - Active `TOK_OWN_CITY` (`type_id == 3`): `0 < feat[:, 7] < 0.995` (`hp`) or `feat[:, 17] > 0.005` (`dmg_last_turn`)
+    """
+    if feat.ndim != 2 or feat.shape[0] == 0:
+        return False
+    if feat.shape[1] > 15 and float(feat[0, 15]) > 0.05:
+        return True
+    enemy_u = mask & (type_id == 8)
+    if bool(np.any(enemy_u)):
+        ef_u = feat[enemy_u]
+        if ef_u.shape[1] > 7:
+            at_war_u = ef_u[:, 1] > 0.5
+            near_combat_u = (ef_u[:, 2] > 0.5) & ((ef_u[:, 7].astype(np.float32) * 25.0) <= 8.0)
+            if bool(np.any(at_war_u | near_combat_u)):
+                return True
+    own_c = mask & (type_id == 3)
+    if bool(np.any(own_c)):
+        ef_c = feat[own_c]
+        if ef_c.shape[1] > 17:
+            hp = ef_c[:, 7].astype(np.float32)
+            dmg = ef_c[:, 17].astype(np.float32)
+            if bool(np.any(((hp > 0.0) & (hp < 0.995)) | (dmg > 0.005))):
+                return True
+    return False
+
+
 def parse_fct1_with_returns(
     fct1_path: Path,
     G_by_turn: Dict[int, float],
@@ -721,10 +1015,18 @@ def parse_fct1_with_returns(
     unit_order_keep_prob: float = 0.25,
     micro_keep_prob: float = 0.10,
     rng: np.random.Generator,
+    siege_keep_all: Optional[bool] = None,
 ) -> List[Dict[str, Any]]:
-    """Pure-NumPy parser for Seat-0 decisions from legacy & varlen `.fct1(.gz)` with exact `old_logp` and `plan_probs`."""
+    """Pure-NumPy parser for Seat-0 decisions from legacy & varlen `.fct1(.gz)` with exact `old_logp` and `plan_probs`.
+
+    Strictly causal sampling: when `siege_keep_all` (`CIV5_FC_SIEGE_KEEP_ALL=1`) is enabled, retains
+    100% of unit orders (sub 11) and micro/diplomacy decisions (sub 2/9/12) on turns where the
+    contemporaneous FoW world frame at decision time `t` shows active war or visible enemy threat
+    (NEVER conditioned on future outcome fields like `cap_loss_turn`).
+    """
     if not G_by_turn:
         return []
+    eff_siege_keep_all = _is_siege_keep_all_enabled(siege_keep_all)
     raw = gzip.open(fct1_path, "rb").read() if str(fct1_path).endswith(".gz") else fct1_path.read_bytes()
     mv = memoryview(raw)
     n_bytes = len(mv)
@@ -801,6 +1103,7 @@ def parse_fct1_with_returns(
                 "world_rel_packed": rel_packed,
                 "mem_prev": mem_prev,
                 "map_w": eff_map_w,
+                "_war_or_threat": _world_frame_has_war_or_threat(feat, type_id, mask),
             }
             if plan_probs is not None:
                 w_entry["plan_probs"] = plan_probs
@@ -820,15 +1123,16 @@ def parse_fct1_with_returns(
             if int(seat) != 0 or k < 2 or k > bm.MAX_CANDS or chosen_idx < 0 or chosen_idx >= k:
                 pos += act_feat_bytes + cands_bytes
                 continue
-            sid_i = int(sub_id)
-            if sid_i == 11 and unit_order_keep_prob < 1.0 and rng.random() > unit_order_keep_prob:
-                pos += act_feat_bytes + cands_bytes
-                continue
-            if sid_i in (2, 9, 12) and micro_keep_prob < 1.0 and rng.random() > micro_keep_prob:
-                pos += act_feat_bytes + cands_bytes
-                continue
             w = worlds.get(int(w_epoch))
             if w is None or not math.isfinite(float(log_prob)):
+                pos += act_feat_bytes + cands_bytes
+                continue
+            sid_i = int(sub_id)
+            keep_all_causal_war = bool(eff_siege_keep_all and bool(w.get("_war_or_threat", False)))
+            if sid_i == 11 and (not keep_all_causal_war) and unit_order_keep_prob < 1.0 and rng.random() > unit_order_keep_prob:
+                pos += act_feat_bytes + cands_bytes
+                continue
+            if sid_i in (2, 9, 12) and (not keep_all_causal_war) and micro_keep_prob < 1.0 and rng.random() > micro_keep_prob:
                 pos += act_feat_bytes + cands_bytes
                 continue
 
@@ -899,16 +1203,19 @@ def build_engine_env(
         "MKL_NUM_THREADS": "1",
     }
     env.update(ENGINE_PROFILES[prof]["env"])
-    if prof in ("v25", "v25_2", "v25_3", "v26_varlen", "v26_space_conv", "v26_space_conv_r5"):
+    if prof in ("v25", "v25_2", "v25_3", "v26_varlen", "v26_space_conv", "v26_space_conv_r5", "v26_space_conv_r6"):
         env["CIV5_FC_V25_NAVAL_ECON"] = "1"
-    if prof in ("v25_2", "v25_3", "v26_varlen", "v26_space_conv", "v26_space_conv_r5"):
+    if prof in ("v25_2", "v25_3", "v26_varlen", "v26_space_conv", "v26_space_conv_r5", "v26_space_conv_r6"):
         env["CIV5_FC_V25_SAFE_EMERG_SS"] = "0"
-    if prof in ("v26_varlen", "v26_space_conv", "v26_space_conv_r5"):
+    if prof in ("v26_varlen", "v26_space_conv", "v26_space_conv_r5", "v26_space_conv_r6"):
         env["CIV5_FC_VARLEN_WORLD"] = "1"
-    if prof in ("v26_space_conv", "v26_space_conv_r5"):
+    if prof in ("v26_space_conv", "v26_space_conv_r5", "v26_space_conv_r6"):
         env["CIV5_FC_V26_SPACE_CONV"] = "1"
-    if prof == "v26_space_conv_r5":
+    if prof in ("v26_space_conv_r5", "v26_space_conv_r6"):
         env["CIV5_FC_REWARD_V5_SURV"] = "1"
+    if prof == "v26_space_conv_r6":
+        env["CIV5_FC_REWARD_V6_EVENT"] = "1"
+        env["CIV5_FC_SIEGE_KEEP_ALL"] = "1"
     if include_mimalloc and os.path.exists(MIMALLOC_SO_PATH):
         env["LD_PRELOAD"] = MIMALLOC_SO_PATH
         env["MIMALLOC_ALLOW_LARGE_OS_PAGES"] = "1"
@@ -1539,6 +1846,10 @@ def run_one_game_job(
         else:
             o_cls = -1
 
+        eff_r6 = _is_reward_v6_event_enabled(engine_profile=engine_profile)
+        eff_r5 = _is_reward_v5_surv_enabled(engine_profile=engine_profile) or eff_r6
+        eff_siege_keep = _is_siege_keep_all_enabled(engine_profile=engine_profile)
+
         game_dict = {
             "end_turn": end_t,
             "cap_lost": cap_lost,
@@ -1551,6 +1862,7 @@ def run_one_game_job(
             "snapshots": snaps,
             "t200_sci": t200_sci,
             "cities_captured": int(e_info.get("cities_captured", 0) or 0),
+            "cities_lost": int(e_info.get("cities_lost", 0) or 0),
             "apollo_done_turn": sp_info.get("apollo_done_turn"),
             "ss_parts_picked": ss_parts,
             "ss_parts_added": ss_parts_added,
@@ -1558,10 +1870,15 @@ def run_one_game_job(
             "unhappy_turns": unhap,
             "non_time_win": nt_win,
             "official_win": official_win,
+            "reward_v5_surv": eff_r5,
+            "reward_v6_event": eff_r6,
         }
-        r_tot = float(compute_deity_v4_monotone_episode_reward(game_dict))
+        reward_comps = compute_deity_v4_monotone_episode_reward_components(game_dict)
+        r_tot = float(reward_comps["total"])
 
         recs: List[Dict[str, Any]] = []
+        turn_r_diag: Dict[str, Any] = {}
+        sub_counts: Dict[str, int] = {}
         ep_id = int(job["episode_id"])
         did_i = int(job["diff_id"])
         seed_i = int(job["seed"])
@@ -1596,6 +1913,7 @@ def run_one_game_job(
                 unit_order_keep_prob=float(unit_keep_prob),
                 micro_keep_prob=float(micro_keep_prob),
                 rng=rng,
+                siege_keep_all=eff_siege_keep,
             )
             if recs:
                 rec_turns = [int(r["turn"]) for r in recs]
@@ -1609,6 +1927,10 @@ def run_one_game_job(
                     uniq_t,
                     r_tot,
                     summary_csv=sc,
+                    cap_loss_turn=first_cap_loss_turn if cap_lost else None,
+                    reward_v6_event=eff_r6,
+                    gamma_turn=float(gamma_turn),
+                    diag_out=turn_r_diag,
                 )
 
                 tr_uniq = np.array([turn_r_by_t[t_val] for t_val in uniq_t], dtype=np.float64)
@@ -1627,6 +1949,8 @@ def run_one_game_job(
                 for idx_r, rec in enumerate(recs):
                     t_i = int(rec["turn"])
                     sid_i = int(rec["sub_id"])
+                    sub_key = SUBSYSTEM_NAMES.get(sid_i, f"SUB_{sid_i}")
+                    sub_counts[sub_key] = sub_counts.get(sub_key, 0) + 1
                     rec["turn_reward"] = float(turn_r_by_t[t_i]) if idx_r == last_idx_for_t[t_i] else 0.0
                     rec["done"] = bool(t_i == last_t)
                     rec["episode_id"] = ep_id
@@ -1649,6 +1973,17 @@ def run_one_game_job(
             "map": str(job["map"]),
             "seed": seed_i,
             "rep": int(job["rep"]),
+            "end_turn": int(end_t),
+            "cap_lost": bool(cap_lost),
+            "cap_loss_turn": first_cap_loss_turn,
+            "cap_loss_on_capture_turn": turn_r_diag.get("cap_loss_on_capture_turn") if cap_lost else None,
+            "reward_components": {
+                "win_bonus": float(reward_comps["win_bonus"]),
+                "shaping_total": float(reward_comps["shaping_total"]),
+                "cap_loss_event": float(reward_comps["cap_loss_event"]),
+                "space_shaping": float(reward_comps["space_shaping"]),
+            },
+            "sub_counts": sub_counts,
             "official_win": official_win,
             "non_time_win": nt_win,
             "seat_dows": seat_dows,
@@ -1724,6 +2059,56 @@ def aggregate_telemetry(
     eff_t100 = _mean(prince_alive_t100) or _mean(alive_t100) or _mean(all_t100) or 0.0
     bkr_vals = [float(g.get("bankrupt_turns", 0.0)) for g in completed]
     t200_sci_vals = [float(g.get("t200_sci", 0.0)) for g in completed]
+    end_turn_vals = [float(g.get("end_turn", 0) or 0) for g in completed if g.get("end_turn") is not None]
+    games_by_turn = {
+        "t_lt_150": sum(1 for g in completed if g.get("end_turn") is not None and int(g.get("end_turn", 0) or 0) < 150),
+        "t_150_249": sum(
+            1 for g in completed if g.get("end_turn") is not None and 150 <= int(g.get("end_turn", 0) or 0) < 250
+        ),
+        "t_ge_250": sum(1 for g in completed if g.get("end_turn") is not None and int(g.get("end_turn", 0) or 0) >= 250),
+    }
+
+    subsystem_counts: Dict[str, int] = {}
+    for g in completed:
+        sc_map = g.get("sub_counts")
+        if isinstance(sc_map, Mapping):
+            for sk, sv in sc_map.items():
+                iv = int(sv or 0)
+                if iv > 0:
+                    subsystem_counts[str(sk)] = subsystem_counts.get(str(sk), 0) + iv
+    sub_tot = sum(subsystem_counts.values())
+    subsystem_row_share: Dict[str, float] = (
+        {k: round(float(v) / float(sub_tot), 6) for k, v in sorted(subsystem_counts.items())}
+        if sub_tot > 0
+        else {}
+    )
+
+    rc_keys = ("win_bonus", "shaping_total", "cap_loss_event", "space_shaping")
+    rc_sums: Dict[str, float] = {k: 0.0 for k in rc_keys}
+    rc_n = 0
+    for g in completed:
+        rc_map = g.get("reward_components")
+        if isinstance(rc_map, Mapping):
+            rc_n += 1
+            for k in rc_keys:
+                rc_sums[k] += float(rc_map.get(k, 0.0) or 0.0)
+    reward_component_means: Dict[str, float] = (
+        {k: round(rc_sums[k] / float(rc_n), 6) for k in rc_keys}
+        if rc_n > 0
+        else {}
+    )
+
+    cap_loss_hits = 0
+    cap_loss_n = 0
+    for g in completed:
+        cl_flag = g.get("cap_loss_on_capture_turn")
+        if cl_flag is not None:
+            cap_loss_n += 1
+            if bool(cl_flag):
+                cap_loss_hits += 1
+    cap_loss_on_capture_turn_frac: Optional[float] = (
+        round(float(cap_loss_hits) / float(cap_loss_n), 6) if cap_loss_n > 0 else None
+    )
 
     return {
         "decisions": int(decisions),
@@ -1768,6 +2153,16 @@ def aggregate_telemetry(
         "rolling_wr": rolling_wr,
         "rolling_wins": int(rolling_wins),
         "rolling_n": int(n_comp),
+        "games_by_turn": games_by_turn,
+        "mean_end_turn": _mean(end_turn_vals),
+        "subsystem_counts": subsystem_counts,
+        "subsystem_row_share": subsystem_row_share,
+        "reward_component_means": reward_component_means,
+        "reward_component_sums": rc_sums,
+        "reward_component_n": int(rc_n),
+        "cap_loss_on_capture_turn_frac": cap_loss_on_capture_turn_frac,
+        "cap_loss_on_capture_turn_hits": int(cap_loss_hits),
+        "cap_loss_games": int(cap_loss_n),
         "rl_batch": str(rl_batch_path),
         "sample_fct1_gz": str(sample_fct1_gz),
         "engine_profile": str(engine_profile),
@@ -1957,8 +2352,8 @@ def run_streaming_actor(
     temp: float = 0.25,
     temp_schedule: Optional[Sequence[float]] = None,
     gamma_turn: float = DEFAULT_GAMMA_TURN,
-    unit_keep_prob: float = 0.12,
-    micro_keep_prob: float = 0.10,
+    unit_keep_prob: Optional[float] = None,
+    micro_keep_prob: Optional[float] = None,
     engine_profile: str = "auto",
     save_sample_fct1: bool = False,
     hot_reload_dir: Optional[Path] = None,
@@ -1982,6 +2377,9 @@ def run_streaming_actor(
     t_start = time.monotonic()
     eff_binary = validate_binary_not_shm(binary)
     eff_profile = resolve_engine_profile(engine_profile, binary=eff_binary)
+    eff_unit_keep_prob, eff_micro_keep_prob = resolve_keep_probs(
+        eff_profile, unit_keep_prob, micro_keep_prob
+    )
     engine_sha = sha256_file_full(Path(eff_binary)) if Path(eff_binary).is_file() else ""
 
     out_dir_p = Path(out_dir)
@@ -2205,6 +2603,16 @@ def run_streaming_actor(
             "rolling_wr": tel["rolling_wr"],
             "rolling_wins": tel["rolling_wins"],
             "rolling_n": tel["rolling_n"],
+            "games_by_turn": tel["games_by_turn"],
+            "mean_end_turn": tel["mean_end_turn"],
+            "subsystem_counts": tel["subsystem_counts"],
+            "subsystem_row_share": tel["subsystem_row_share"],
+            "reward_component_means": tel["reward_component_means"],
+            "reward_component_sums": tel["reward_component_sums"],
+            "reward_component_n": tel["reward_component_n"],
+            "cap_loss_on_capture_turn_frac": tel["cap_loss_on_capture_turn_frac"],
+            "cap_loss_on_capture_turn_hits": tel["cap_loss_on_capture_turn_hits"],
+            "cap_loss_games": tel["cap_loss_games"],
             "npz_path": npz_path_str,
             "rl_batch": npz_path_str,
             "sample_fct1_gz": chunk_sample,
@@ -2265,8 +2673,8 @@ def run_streaming_actor(
                         lua_flags=lua_flags,
                         engine_profile=eff_profile,
                         gamma_turn=float(gamma_turn),
-                        unit_keep_prob=float(unit_keep_prob),
-                        micro_keep_prob=float(micro_keep_prob),
+                        unit_keep_prob=float(eff_unit_keep_prob),
+                        micro_keep_prob=float(eff_micro_keep_prob),
                         sample_fct1_out=sample_out,
                         sample_lock=sample_lock,
                     )
@@ -2434,8 +2842,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--temp", type=float, default=0.25)
     ap.add_argument("--temp-schedule", default="0.15,0.22,0.28,0.35")
     ap.add_argument("--gamma-turn", type=float, default=DEFAULT_GAMMA_TURN)
-    ap.add_argument("--unit-keep-prob", type=float, default=0.12)
-    ap.add_argument("--micro-keep-prob", type=float, default=0.10)
+    ap.add_argument(
+        "--unit-keep-prob",
+        type=float,
+        default=None,
+        help="Sub-11 unit order keep probability (default: 1.00 unconditional on v26_space_conv_r6, 0.12 legacy)",
+    )
+    ap.add_argument(
+        "--micro-keep-prob",
+        type=float,
+        default=None,
+        help="Sub-2/9/12 micro keep probability when peaceful (default: 0.25 on v26_space_conv_r6 with 1.00 during causal war/threat, 0.10 legacy)",
+    )
     ap.add_argument("--engine-profile", choices=("auto", *VALID_ENGINE_PROFILES), default="auto")
     ap.add_argument("--save-sample-fct1", action="store_true")
     return ap
@@ -2447,6 +2865,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     binary = validate_binary_not_shm(args.binary)
     engine_profile = resolve_engine_profile(args.engine_profile, binary=binary)
+    eff_unit_keep, eff_micro_keep = resolve_keep_probs(
+        engine_profile,
+        args.unit_keep_prob,
+        args.micro_keep_prob,
+    )
     checkpoint = str(args.checkpoint or "").strip()
     hr_dir_str = str(getattr(args, "hot_reload_dir", "") or "").strip()
     if not checkpoint and hr_dir_str:
@@ -2481,8 +2904,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             temp=float(args.temp),
             temp_schedule=temp_sched,
             gamma_turn=float(args.gamma_turn),
-            unit_keep_prob=float(args.unit_keep_prob),
-            micro_keep_prob=float(args.micro_keep_prob),
+            unit_keep_prob=float(eff_unit_keep),
+            micro_keep_prob=float(eff_micro_keep),
             engine_profile=engine_profile,
             save_sample_fct1=bool(args.save_sample_fct1),
             hot_reload_dir=Path(hr_dir_str) if hr_dir_str else None,
@@ -2529,8 +2952,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 lua_flags=lua_flags,
                 engine_profile=engine_profile,
                 gamma_turn=float(args.gamma_turn),
-                unit_keep_prob=float(args.unit_keep_prob),
-                micro_keep_prob=float(args.micro_keep_prob),
+                unit_keep_prob=float(eff_unit_keep),
+                micro_keep_prob=float(eff_micro_keep),
                 sample_fct1_out=sample_out,
                 sample_lock=sample_lock,
             )

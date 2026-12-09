@@ -37,3 +37,8 @@ When optimization saturates, structural upgrades beat narrow hyperparameter tuni
   2. `scripts/fc_referee_audit.py` — synchronous inline P0 verifier + 4 Architectural Ceiling Detectors.
   3. `scripts/fc_civ_investigator.py` — on-demand X-Ray loss summarizer + pull-based Stack-Escalation Council.
   4. `scripts/fc_lab_coord.py` — atomic `flock` VM leases (`runs/claims/`), promotion queue (`runs/candidates.jsonl`), and `experiments.jsonl` → `BOARD.md`.
+
+## 6. Mandatory Signal & Credit-Assignment Gate
+- **Golden-Fixture Reachability Before Ship:** Never ship a new engine binary, `.fct1` format, or reward profile without a deterministic golden-fixture parser & reward-reachability unit test proving exact reward timing, zero double-counting, and discounted-return (`gamma=0.9985`) win dominance (`tests/test_rl_learning_fixes.py`).
+- **Required Per-Wave Signal-Health Telemetry:** Every RL wave and batch summary must log `subsystem_row_share`, `reward_component_means` (`win_bonus`, `shaping_total`, `cap_loss_event`, `space_shaping`), `cap_loss_on_capture_turn_frac`, and `stale_dropped_by_turn` (`t_lt_150`, `t_150_249`, `t_ge_250`).
+- **36-Seed Matched Dev Promotion Bar (King+):** Promote King+ checkpoints only on 36-seed (`12/12/12` Pangaea / Continents / Archipelago) matched dev panels tracking official wins, capital-loss rate, and median cap-loss turn — never judge progress or promote on 9-seed panels alone.
