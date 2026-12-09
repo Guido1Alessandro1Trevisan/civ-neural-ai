@@ -2,7 +2,7 @@
 """Pure Infrastructure Guard for civ5-controller (Zero LLM calls, Zero mid-flight interrupts).
 
 Keeps ONLY the five rock-solid infra guard rails:
-  1. Single-source budget enforcement (`total_budget_usd=750.0`, `reserve_floor_usd=50.0`,
+  1. Single-source budget enforcement (`total_budget_usd=750.0`, `reserve_floor_usd=20.0`,
      `runs/budget_state.json`, `runs/BUDGET_HALT.lock`, auto-teardown VMs on halt).
   2. Orphan VM reaper (stops unclaimed RUNNING workers / deletes unclaimed burst VMs after
      grace window; NEVER touches `civ5-controller`).
@@ -47,7 +47,7 @@ class HarnessConfig:
     gcp_account: str = ""
     poll_interval_sec: int = 300
     total_budget_usd: float = 750.0
-    reserve_floor_usd: float = 50.0
+    reserve_floor_usd: float = 20.0
     cpu_vm_hourly_usd: float = 0.52
     gpu_vm_hourly_usd: float = 0.85
     controller_and_disks_hourly_usd: float = 0.29
@@ -139,13 +139,28 @@ def accumulate_live_burn(vms: Sequence[Dict[str, str]], logged_spend_usd: float,
 def _gcloud_cmd(cfg: HarnessConfig, *args: str) -> List[str]:
     return ["gcloud", "compute", "instances", *args, f"--project={cfg.gcp_project}"] + ([f"--account={cfg.gcp_account}"] if cfg.gcp_account else [])
 
-def list_gcp_vms(cfg: HarnessConfig) -> List[Dict[str, str]]:
+def list_gcp_vms(cfg: HarnessConfig) -> Optional[List[Dict[str, str]]]:
     rc, out, _ = _run_cmd(_gcloud_cmd(cfg, "list", "--format=json(name,zone,machineType,status)"), timeout=25)
+    if rc != 0:
+        return None
+    if not out.strip():
+        return []
     try:
-        rows = json.loads(out) if (rc == 0 and out.strip()) else []
+        rows = json.loads(out)
     except json.JSONDecodeError:
-        rows = []
-    return [{"name": str(v.get("name", "")), "zone": str(v.get("zone", "")).rsplit("/", 1)[-1], "machineType": str(v.get("machineType", "")).rsplit("/", 1)[-1], "status": str(v.get("status", "")).upper()} for v in (rows if isinstance(rows, list) else []) if _is_managed_worker_vm(str(v.get("name", "")))]
+        return None
+    if not isinstance(rows, list):
+        return None
+    return [
+        {
+            "name": str(v.get("name", "")),
+            "zone": str(v.get("zone", "")).rsplit("/", 1)[-1],
+            "machineType": str(v.get("machineType", "")).rsplit("/", 1)[-1],
+            "status": str(v.get("status", "")).upper(),
+        }
+        for v in rows
+        if isinstance(v, dict) and _is_managed_worker_vm(str(v.get("name", "")))
+    ]
 
 def stop_gcp_worker_vm(cfg: HarnessConfig, name: str, zone: Optional[str] = None) -> bool:
     return bool(_is_managed_worker_vm(name) and zone and _run_cmd(_gcloud_cmd(cfg, "stop", name, f"--zone={zone}", "--quiet"), timeout=120)[0] == 0)
@@ -155,6 +170,11 @@ def delete_gcp_worker_vm(cfg: HarnessConfig, name: str, zone: Optional[str] = No
         return False
     rc, _, err = _run_cmd(_gcloud_cmd(cfg, "delete", name, f"--zone={zone}", "--quiet"), timeout=180)
     return rc == 0 or "not found" in err.lower()
+
+
+def _has_live_claim_for_vm(claims_dir: Path, vm_name: str, now_ts: float) -> bool:
+    """Re-read `runs/claims/<vm>.json` live from disk immediately before stopping/deleting a VM."""
+    return vm_name in list_active_claims(claims_dir, now_ts=now_ts, purge_expired=False)
 
 
 def reap_orphan_vms(
@@ -178,23 +198,34 @@ def reap_orphan_vms(
             continue
         is_burst = _is_disposable_burst_vm(name)
         if force_all:
-            if (status == "RUNNING" or (is_burst and status == "TERMINATED" and name not in active_claims)) and not dry_run and (deleter(cfg, name, zone) if is_burst else stopper(cfg, name, zone)):
+            if (status == "RUNNING" or (is_burst and status == "TERMINATED" and name not in active_claims and not _has_live_claim_for_vm(cfg.claims_dir, name, now_ts))) and not dry_run and (deleter(cfg, name, zone) if is_burst else stopper(cfg, name, zone)):
                 reaped.append(name)
             continue
         if name in active_claims:
             continue
-        if status == "TERMINATED" and is_burst and not dry_run and deleter(cfg, name, zone):
-            reaped.append(name)
-            _log_event(cfg.decisions_path, "DELETE_TERMINATED_BURST", ts=now_ts, vm=name)
+        if status == "TERMINATED" and is_burst and not dry_run:
+            if _has_live_claim_for_vm(cfg.claims_dir, name, now_ts):
+                _log_event(cfg.decisions_path, "SKIP_REAP_FRESH_CLAIM", ts=now_ts, vm=name)
+                continue
+            if deleter(cfg, name, zone):
+                reaped.append(name)
+                _log_event(cfg.decisions_path, "DELETE_TERMINATED_BURST", ts=now_ts, vm=name)
         elif status == "RUNNING":
             since_map.setdefault(name, now_ts)
             polls_map[name] = int(polls_map.get(name, 0)) + 1
             elapsed = now_ts - float(since_map[name])
-            if polls_map[name] >= cfg.orphan_vm_min_polls and elapsed >= grace_sec and not dry_run and (deleter(cfg, name, zone) if is_burst else stopper(cfg, name, zone)):
-                reaped.append(name)
-                since_map.pop(name, None)
-                polls_map.pop(name, None)
-                _log_event(cfg.decisions_path, "REAP_ORPHAN_VM", ts=now_ts, vm=name, elapsed_sec=round(elapsed, 1))
+            if polls_map[name] >= cfg.orphan_vm_min_polls and elapsed >= grace_sec and not dry_run:
+                # Bug 5c: re-read runs/claims/<vm>.json right before invoking stopper/deleter
+                if _has_live_claim_for_vm(cfg.claims_dir, name, now_ts):
+                    since_map.pop(name, None)
+                    polls_map.pop(name, None)
+                    _log_event(cfg.decisions_path, "SKIP_REAP_FRESH_CLAIM", ts=now_ts, vm=name)
+                    continue
+                if deleter(cfg, name, zone) if is_burst else stopper(cfg, name, zone):
+                    reaped.append(name)
+                    since_map.pop(name, None)
+                    polls_map.pop(name, None)
+                    _log_event(cfg.decisions_path, "REAP_ORPHAN_VM", ts=now_ts, vm=name, elapsed_sec=round(elapsed, 1))
     return reaped
 
 
@@ -258,7 +289,7 @@ def restart_dead_controller(cfg: HarnessConfig) -> bool:
 
 def run_once(
     cfg: HarnessConfig, *, dry_run: bool = False, now_ts: Optional[float] = None,
-    list_vms_fn: Optional[Callable[[HarnessConfig], List[Dict[str, str]]]] = None,
+    list_vms_fn: Optional[Callable[[HarnessConfig], Optional[List[Dict[str, str]]]]] = None,
     stop_vm_fn: Optional[Callable[[HarnessConfig, str, Optional[str]], bool]] = None,
     delete_vm_fn: Optional[Callable[[HarnessConfig, str, Optional[str]], bool]] = None,
     alive_fn: Optional[Callable[[str], bool]] = None, restart_fn: Optional[Callable[[HarnessConfig], bool]] = None,
@@ -272,7 +303,10 @@ def run_once(
 
     vms = (list_vms_fn or list_gcp_vms)(cfg)
     logged_spend = _read_logged_spend_usd(cfg.ledger_path, cfg.experiments_path)
-    accumulate_live_burn(vms, logged_spend, now_ts, state, cfg)
+    if vms is not None:
+        accumulate_live_burn(vms, logged_spend, now_ts, state, cfg)
+    elif not dry_run:
+        _log_event(cfg.decisions_path, "LIST_VMS_FAILED", ts=now_ts)
     effective_spend = compute_effective_spend(logged_spend, state)
     remaining_budget = round(cfg.total_budget_usd - effective_spend, 4)
     budget_halted = remaining_budget <= cfg.reserve_floor_usd
@@ -284,7 +318,16 @@ def run_once(
     if not dry_run and cfg.budget_state_path is not None:
         write_json_atomic(cfg.budget_state_path, budget_payload)
 
-    reaped_vms = reap_orphan_vms(vms, active_claims, now_ts, state, cfg, force_all=budget_halted, dry_run=dry_run, stop_vm_fn=stop_vm_fn, delete_vm_fn=delete_vm_fn)
+    # Bug 5b: write BUDGET_HALT.lock FIRST, before force-reaping VMs, so no new claims can sneak in mid-teardown
+    if budget_halted and not dry_run and cfg.budget_halt_lock_path is not None:
+        write_json_atomic(cfg.budget_halt_lock_path, {**budget_payload, "reason": "BUDGET_RESERVE_FLOOR_REACHED", "force_stopped_vms": []})
+
+    # Bug 5a: when list_gcp_vms fails (vms is None), skip orphan reaping to preserve orphan tracking & last-known spend
+    reaped_vms = (
+        reap_orphan_vms(vms, active_claims, now_ts, state, cfg, force_all=budget_halted, dry_run=dry_run, stop_vm_fn=stop_vm_fn, delete_vm_fn=delete_vm_fn)
+        if vms is not None
+        else []
+    )
     if budget_halted and not dry_run and cfg.budget_halt_lock_path is not None:
         write_json_atomic(cfg.budget_halt_lock_path, {**budget_payload, "reason": "BUDGET_RESERVE_FLOOR_REACHED", "force_stopped_vms": reaped_vms})
         _log_event(cfg.decisions_path, "BUDGET_HALT", ts=now_ts, remaining_usd=remaining_budget, force_stopped_vms=reaped_vms)
@@ -303,19 +346,20 @@ def run_once(
             state["last_restart_ts"] = now_ts
         _log_event(cfg.decisions_path, "CRASH_RESTART", ts=now_ts, restarted=restarted)
 
-    state["last_poll_ts"] = now_ts
+    if vms is not None:
+        state["last_poll_ts"] = now_ts
     if not dry_run:
         write_json_atomic(cfg.state_path, state)
     return {
         "ts": now_ts, "budget": budget_payload, "budget_halted": budget_halted, "purged_claims": purged_claims,
         "active_claims": len(active_claims), "requeued_gates": queue_summary["requeued"], "reaped_vms": reaped_vms,
-        "disk_prune": disk_prune, "controller_alive": controller_alive, "restarted": restarted,
+        "vms_list_ok": vms is not None, "disk_prune": disk_prune, "controller_alive": controller_alive, "restarted": restarted,
     }
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Pure Infrastructure Guard for civ5-controller")
-    for flag, kw in (("--once", {"action": "store_true"}), ("--dry-run", {"action": "store_true"}), ("--poll-sec", {"type": int, "default": 300}), ("--tmux-session", {"default": "civ"}), ("--budget-usd", {"type": float, "default": 750.0}), ("--reserve-floor-usd", {"type": float, "default": 50.0}), ("--repo-dir", {"type": Path, "default": Path("/home/guido/civ")}), ("--ledger", {"type": Path, "default": Path("/home/guido/civ/runs/lab_velocity_ledger.jsonl")}), ("--claims-dir", {"type": Path, "default": Path("/home/guido/civ/runs/claims")}), ("--queue-path", {"type": Path, "default": Path("/home/guido/civ/runs/candidates.jsonl")}), ("--state", {"type": Path, "default": Path("/home/guido/civ/runs/harness_watchdog_state.json")}), ("--decisions", {"type": Path, "default": Path("/home/guido/civ/runs/harness_decisions.jsonl")})):
+    for flag, kw in (("--once", {"action": "store_true"}), ("--dry-run", {"action": "store_true"}), ("--poll-sec", {"type": int, "default": 300}), ("--tmux-session", {"default": "civ"}), ("--budget-usd", {"type": float, "default": 750.0}), ("--reserve-floor-usd", {"type": float, "default": 20.0}), ("--repo-dir", {"type": Path, "default": Path("/home/guido/civ")}), ("--ledger", {"type": Path, "default": Path("/home/guido/civ/runs/lab_velocity_ledger.jsonl")}), ("--claims-dir", {"type": Path, "default": Path("/home/guido/civ/runs/claims")}), ("--queue-path", {"type": Path, "default": Path("/home/guido/civ/runs/candidates.jsonl")}), ("--state", {"type": Path, "default": Path("/home/guido/civ/runs/harness_watchdog_state.json")}), ("--decisions", {"type": Path, "default": Path("/home/guido/civ/runs/harness_decisions.jsonl")})):
         ap.add_argument(flag, **kw)
     a = ap.parse_args(argv)
     cfg = HarnessConfig(repo_dir=a.repo_dir, ledger_path=a.ledger, claims_dir=a.claims_dir, queue_path=a.queue_path, state_path=a.state, decisions_path=a.decisions, tmux_session=a.tmux_session, poll_interval_sec=a.poll_sec, total_budget_usd=a.budget_usd, reserve_floor_usd=a.reserve_floor_usd)

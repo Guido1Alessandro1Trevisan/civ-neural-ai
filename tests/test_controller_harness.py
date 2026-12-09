@@ -117,13 +117,13 @@ def test_experiments_jsonl_and_one_page_board_renderer(tmp_path: Path, capsys) -
     assert "`0` consecutive fails" in md2
 
 
-def test_budget_enforcement_default_750_50_halt_lock_and_vm_teardown(tmp_path: Path) -> None:
+def test_budget_enforcement_default_750_20_halt_lock_and_vm_teardown(tmp_path: Path) -> None:
     cfg = _make_cfg(tmp_path)
     assert cfg.total_budget_usd == 750.0
-    assert cfg.reserve_floor_usd == 50.0
+    assert cfg.reserve_floor_usd == 20.0
 
-    # Seed logged spend at $705 -> remaining $45 <= $50 reserve floor -> BUDGET HALT
-    cfg.ledger_path.write_text(json.dumps({"compute_usd": 705.0}) + "\n", encoding="utf-8")
+    # Seed logged spend at $735 -> remaining $15 <= $20 reserve floor -> BUDGET HALT
+    cfg.ledger_path.write_text(json.dumps({"compute_usd": 735.0}) + "\n", encoding="utf-8")
     t0 = 1_765_100_000.0
     coord.claim_resource(cfg.claims_dir, "civ5-rl-train-1", owner="track1", ttl_sec=1800.0, pid=os.getpid(), now_ts=t0)
 
@@ -156,7 +156,7 @@ def test_budget_enforcement_default_750_50_halt_lock_and_vm_teardown(tmp_path: P
     assert cfg.budget_state_path.is_file()
     bstate = json.loads(cfg.budget_state_path.read_text(encoding="utf-8"))
     assert bstate["budget_halted"] is True
-    assert bstate["reserve_floor_usd"] == 50.0
+    assert bstate["reserve_floor_usd"] == 20.0
 
 
 def test_orphan_vm_reaper_grace_window_and_never_touches_controller_or_claimed(tmp_path: Path) -> None:
@@ -291,3 +291,122 @@ def test_infra_guard_cli_and_zero_llm_zero_torch(tmp_path: Path) -> None:
         "--decisions", str(tmp_path / "d.jsonl"),
     ])
     assert rc == 0
+
+
+def test_list_gcp_vms_returns_none_on_error_and_preserves_orphan_tracking_and_spend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _make_cfg(tmp_path, orphan_vm_min_polls=2, orphan_vm_grace_min=9.0)
+
+    # 1. list_gcp_vms returns None on non-zero exit code and on malformed JSON (never [])
+    monkeypatch.setattr(harness, "_run_cmd", lambda cmd, timeout=25: (1, "", "gcloud error"))
+    assert harness.list_gcp_vms(cfg) is None
+    monkeypatch.setattr(harness, "_run_cmd", lambda cmd, timeout=25: (0, "{not valid json", ""))
+    assert harness.list_gcp_vms(cfg) is None
+    monkeypatch.setattr(harness, "_run_cmd", lambda cmd, timeout=25: (0, "[]", ""))
+    assert harness.list_gcp_vms(cfg) == []
+
+    # 2. Poll 1 establishes orphan tracking + live spend; Poll 2 gets vms=None -> MUST preserve both!
+    t0 = 1_765_500_000.0
+    vms = [
+        {"name": "civ5-rl-orphan", "zone": "us-central1-a", "machineType": "n2d-highcpu-128", "status": "RUNNING"},
+    ]
+    stopped = []
+    r1 = harness.run_once(
+        cfg, now_ts=t0, list_vms_fn=lambda _c: vms,
+        stop_vm_fn=lambda _c, n, _z: (stopped.append(n) or True),
+        alive_fn=lambda _s: True, free_gb_override=100.0,
+    )
+    assert r1["vms_list_ok"] is True
+    assert stopped == []
+
+    # Advance 5 min to accrue some live burn (still under 9 min grace)
+    r1b = harness.run_once(
+        cfg, now_ts=t0 + 300.0, list_vms_fn=lambda _c: vms,
+        stop_vm_fn=lambda _c, n, _z: (stopped.append(n) or True),
+        alive_fn=lambda _s: True, free_gb_override=100.0,
+    )
+    assert stopped == []
+    state_before = json.loads(cfg.state_path.read_text(encoding="utf-8"))
+    assert "civ5-rl-orphan" in state_before["unclaimed_running_since"]
+    assert state_before["unclaimed_running_polls"]["civ5-rl-orphan"] == 2
+    spend_before = r1b["budget"]["effective_spend_usd"]
+    assert spend_before > 0.0
+
+    # Poll 3: gcloud list fails (returns None) -> skip reaping, preserve orphan tracking & last-known spend!
+    r_err = harness.run_once(
+        cfg, now_ts=t0 + 600.0, list_vms_fn=lambda _c: None,
+        stop_vm_fn=lambda _c, n, _z: (stopped.append(n) or True),
+        alive_fn=lambda _s: True, free_gb_override=100.0,
+    )
+    assert r_err["vms_list_ok"] is False
+    assert r_err["reaped_vms"] == []
+    assert stopped == []
+    assert r_err["budget"]["effective_spend_usd"] == pytest.approx(spend_before)
+    state_after = json.loads(cfg.state_path.read_text(encoding="utf-8"))
+    assert state_after["unclaimed_running_since"] == state_before["unclaimed_running_since"]
+    assert state_after["unclaimed_running_polls"] == state_before["unclaimed_running_polls"]
+
+
+def test_budget_halt_writes_halt_lock_before_stopping_vms(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path)
+    cfg.ledger_path.write_text(json.dumps({"compute_usd": 735.0}) + "\n", encoding="utf-8")
+    t0 = 1_765_600_000.0
+    vms = [
+        {"name": "civ5-rl-train-1", "zone": "us-central1-a", "machineType": "n2d-highcpu-128", "status": "RUNNING"},
+        {"name": "fc-rl-spot-burst-1", "zone": "us-central1-b", "machineType": "n2d-highcpu-96", "status": "RUNNING"},
+    ]
+    lock_existed_at_teardown: list[tuple[str, bool]] = []
+
+    def _stop(_c, name, _z):
+        lock_existed_at_teardown.append((name, cfg.budget_halt_lock_path.is_file()))
+        return True
+
+    def _delete(_c, name, _z):
+        lock_existed_at_teardown.append((name, cfg.budget_halt_lock_path.is_file()))
+        return True
+
+    res = harness.run_once(
+        cfg,
+        now_ts=t0,
+        list_vms_fn=lambda _c: vms,
+        stop_vm_fn=_stop,
+        delete_vm_fn=_delete,
+        alive_fn=lambda _s: True,
+        free_gb_override=100.0,
+    )
+    assert res["budget_halted"] is True
+    assert lock_existed_at_teardown == [
+        ("civ5-rl-train-1", True),
+        ("fc-rl-spot-burst-1", True),
+    ]
+    lock_data = json.loads(cfg.budget_halt_lock_path.read_text(encoding="utf-8"))
+    assert set(lock_data["force_stopped_vms"]) == {"civ5-rl-train-1", "fc-rl-spot-burst-1"}
+
+
+def test_reap_orphan_vms_rechecks_live_claim_right_before_stopping(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path, orphan_vm_min_polls=2, orphan_vm_grace_min=9.0)
+    t0 = 1_765_700_000.0
+    vms = [
+        {"name": "civ5-rl-fresh", "zone": "us-central1-a", "machineType": "n2d-highcpu-128", "status": "RUNNING"},
+    ]
+    state = {
+        "unclaimed_running_since": {"civ5-rl-fresh": t0 - 700.0},
+        "unclaimed_running_polls": {"civ5-rl-fresh": 1},
+    }
+    # Simulate stale active_claims={} snapshot while a fresh live claim was written on disk right before stop!
+    assert coord.claim_resource(cfg.claims_dir, "civ5-rl-fresh", owner="online_rl:new_arm", ttl_sec=1800.0, pid=os.getpid(), now_ts=t0) is True
+    stopped = []
+    reaped = harness.reap_orphan_vms(
+        vms,
+        active_claims={},
+        now_ts=t0,
+        state=state,
+        cfg=cfg,
+        stop_vm_fn=lambda _c, n, _z: (stopped.append(n) or True),
+    )
+    assert reaped == []
+    assert stopped == []
+    assert "civ5-rl-fresh" not in state["unclaimed_running_since"]
+    assert "civ5-rl-fresh" not in state["unclaimed_running_polls"]
+

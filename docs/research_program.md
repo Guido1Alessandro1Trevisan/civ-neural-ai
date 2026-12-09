@@ -32,7 +32,7 @@ When optimization saturates, structural upgrades beat narrow hyperparameter tuni
   2. `runs/experiments.jsonl` → `runs/BOARD.md` — append-only experiment ledger rendered to a 1-page scoreboard (`scripts/fc_lab_coord.py record-exp|render-board`).
   3. `runs/HANDOFF.md` — concise live-state handoff read on crash restart.
 - **4 Slim Primitives (`~1,390 LOC` total):**
-  1. `scripts/fc_controller_harness.py` — pure Infra Guard (budget cap `$750` / `$50` reserve floor, orphan VM reaper, stale lease cleanup, shard pruner, crash-only restart; zero LLM calls).
+  1. `scripts/fc_controller_harness.py` — pure Infra Guard (budget cap `$750` / `$20` reserve floor, orphan VM reaper, stale lease cleanup, shard pruner, crash-only restart; zero LLM calls).
   2. `scripts/fc_referee_audit.py` — synchronous inline P0 verifier + 4 Architectural Ceiling Detectors.
   3. `scripts/fc_civ_investigator.py` — on-demand X-Ray loss summarizer + pull-based Stack-Escalation Council.
   4. `scripts/fc_lab_coord.py` — atomic `flock` VM leases (`runs/claims/`), promotion queue (`runs/candidates.jsonl`), and `experiments.jsonl` → `BOARD.md`.

@@ -288,7 +288,7 @@ class VMNode:
         return compute_physical_worker_cap(self.vcpus, threads_per_core=self.threads_per_core)
 
 
-# All 14 provisioned Spot CPU VMs (~1,568 vCPUs total: 7x n2d-highcpu-128 + 7x n2d-highcpu-96)
+# All 18 provisioned Spot CPU VMs (~2,080 vCPUs total: 11x n2d-highcpu-128 + 7x n2d-highcpu-96)
 DEFAULT_CPU_FLEET: Tuple[VMNode, ...] = (
     VMNode("civ5-rl-train-1", "us-central1-a", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
     VMNode("civ5-rl-exp2", "us-east1-b", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
@@ -297,6 +297,10 @@ DEFAULT_CPU_FLEET: Tuple[VMNode, ...] = (
     VMNode("civ5-rl-big-w4", "us-west4-a", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
     VMNode("civ5-rl-big-e5", "us-east5-a", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
     VMNode("civ5-rl-big-s1", "us-south1-a", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
+    VMNode("civ5-rl-big-c3", "us-central1-f", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
+    VMNode("civ5-rl-big-e2", "us-east1-d", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
+    VMNode("civ5-rl-big-e4c", "us-east4-c", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
+    VMNode("civ5-rl-big-w4c", "us-west4-c", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
     VMNode("civ5-rl-exp3", "us-central1-b", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2d-highcpu-96"),
     VMNode("civ5-rl-big-c1", "us-central1-c", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2d-highcpu-96"),
     VMNode("civ5-rl-big-e1", "us-east1-c", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2d-highcpu-96"),
@@ -487,8 +491,13 @@ def merge_and_validate_npz_shards(
     *,
     observed_cp_leak: int = 0,
     target_k: int = 64,
+    max_decisions: int = 0,
 ) -> Dict[str, Any]:
-    """Merge per-VM `.npz` shards locally, validating zero NaN/Inf, disjoint IDs, and `cp_leak == 0`."""
+    """Merge per-VM `.npz` shards locally, validating zero NaN/Inf, disjoint IDs, and `cp_leak == 0`.
+
+    When `max_decisions > 0` and the merged batch has `N > max_decisions`, deterministically slices
+    from the front (`[:max_decisions]`) so episode/turn contiguity and BPTT chunks remain intact.
+    """
     import numpy as np  # lazy import preserves pure-stdlib top-level module
 
     if int(observed_cp_leak) != 0:
@@ -550,6 +559,14 @@ def merge_and_validate_npz_shards(
         merged[k] = cat
 
     n_total = int(next(iter(merged.values())).shape[0])
+    cap = max(0, int(max_decisions or 0))
+    decisions_capped_from: Optional[int] = None
+    if cap > 0 and n_total > cap:
+        decisions_capped_from = n_total
+        for k in keys:
+            merged[k] = merged[k][:cap]
+        n_total = cap
+
     n_episodes = int(np.unique(merged["episode_id"]).shape[0]) if "episode_id" in merged else 0
     out_p = Path(out_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -568,7 +585,7 @@ def merge_and_validate_npz_shards(
         loaded.clear()
         merged.clear()
 
-    return {
+    meta: Dict[str, Any] = {
         "path": str(out_p),
         "n_shards": len(shard_paths),
         "n_samples": n_total,
@@ -577,6 +594,9 @@ def merge_and_validate_npz_shards(
         "cp_leak": int(observed_cp_leak),
         "size_mb": round(out_p.stat().st_size / (1024 * 1024), 2),
     }
+    if decisions_capped_from is not None:
+        meta["decisions_capped_from"] = decisions_capped_from
+    return meta
 
 
 def write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
@@ -1502,7 +1522,7 @@ class OnlineTelemetry:
     cp_leak: int = 0
     dow_rate: float = 0.0
     bankrupt_turns_delta: Optional[float] = None
-    t100_cities: float = 4.0
+    t100_cities: Optional[float] = None
     t100_cities_delta: Optional[float] = None
     baseline_t100_cities: Optional[float] = None
     val_max_sub_kl: float = 0.0
@@ -1562,23 +1582,31 @@ def evaluate_inner_kill_switch(
     baseline_t100_cities: Optional[float] = None,
     baseline_prince_wr: Optional[float] = None,
     baseline_archipelago_wr: Optional[float] = None,
+    iteration: Optional[int] = None,
 ) -> KillSwitchResult:
     """Evaluate hard online kill-switches for moving-anchor advancement vs 1-step rollback.
 
-    Trips immediately on ANY of:
-      - `cp_leak > 0`
-      - `dow_rate > 0.10`
-      - `bankrupt_turns_delta > +15.0`
-      - `t100_cities < 3.5`
-      - `val_max_sub_kl > 0.15`
-      - `cum_kl_from_pi0 > 0.35` (cumulative drift ceiling from certified `pi_0`)
-      - `policy_entropy < 0.25` (entropy collapse floor)
-      - `prince_wr_drop_pp > 8.0` (peaceful Prince forgetting guard)
-      - `archipelago_wr_ratio < 0.70` (`prior_004` naval/Archipelago diversity guard)
-      - any non-finite (NaN / Inf) telemetry metric
+    Attribution semantics:
+      - On `iteration == 1`, rollout telemetry (`dow_rate`, `t100_cities`, `bankrupt_turns_delta`,
+        `prince_wr_drop_pp`, `archipelago_wr_ratio`) was collected by the frozen starting anchor
+        `pi_0`, NOT by the newly trained candidate `pi_1`. Therefore iter 1 ONLY enforces rollout
+        `cp_leak == 0` plus post-update learner metrics (`val_max_sub_kl`, `cum_kl_from_pi0`,
+        `policy_entropy`) and finite (non-NaN/Inf) telemetry checks.
+      - On `iteration >= 2` (or direct calls with `iteration is None`), enforces all rollout and
+        learner limits, using `effective_min_t100_cities = min(thresholds.min_t100_cities, baseline_t100_cities - 0.35)`
+        when `baseline_t100_cities` is finite so a low-baseline anchor holding steady does not
+        auto-rollback while real regressions (>0.35 cities) still trip. Missing `t100_cities`
+        when `games_completed > 0` on `iteration >= 2` is recorded as a telemetry warning/failure
+        rather than silently defaulting to `4.0`.
     """
     reasons: List[str] = []
     snapshot: Dict[str, Any] = {}
+    warnings: List[str] = []
+
+    is_iter1 = iteration is not None and int(iteration) == 1
+    is_iter2_plus = iteration is not None and int(iteration) >= 2
+    if is_iter1:
+        snapshot["iter1_rollout_attribution_skipped"] = True
 
     cp_leak_raw = _extract_metric(telemetry, "cp_leak", 0)
     if cp_leak_raw is not None:
@@ -1593,7 +1621,7 @@ def evaluate_inner_kill_switch(
         snapshot["dow_rate"] = dow_rate
         if not math.isfinite(dow_rate):
             reasons.append("non_finite_dow_rate")
-        elif dow_rate > thresholds.max_dow_rate:
+        elif (not is_iter1) and dow_rate > thresholds.max_dow_rate:
             reasons.append(f"dow_rate({dow_rate:.4f}>{thresholds.max_dow_rate:.2f})")
 
     bkr_delta_raw = _extract_metric(telemetry, "bankrupt_turns_delta", None)
@@ -1611,35 +1639,49 @@ def evaluate_inner_kill_switch(
         snapshot["bankrupt_turns_delta"] = bkr_delta
         if not math.isfinite(bkr_delta):
             reasons.append("non_finite_bankrupt_turns_delta")
-        elif bkr_delta > thresholds.max_bankrupt_turns_delta:
+        elif (not is_iter1) and bkr_delta > thresholds.max_bankrupt_turns_delta:
             reasons.append(
                 f"bankrupt_turns_delta(+{bkr_delta:.2f}>+{thresholds.max_bankrupt_turns_delta:.1f})"
             )
 
+    t100_base_raw = (
+        baseline_t100_cities
+        if baseline_t100_cities is not None
+        else _extract_metric(telemetry, "baseline_t100_cities", None)
+    )
+    t100_base_val = _coerce_finite_float(t100_base_raw)
+    effective_min_t100_cities = (
+        min(float(thresholds.min_t100_cities), t100_base_val - 0.35)
+        if t100_base_val is not None
+        else float(thresholds.min_t100_cities)
+    )
+    snapshot["effective_min_t100_cities"] = round(effective_min_t100_cities, 6)
+
+    games_completed = int(_extract_metric(telemetry, "games_completed", 0) or 0)
     t100_raw = _extract_metric(telemetry, "t100_cities", None)
     if t100_raw is not None:
         t100_cities = float(t100_raw)
         snapshot["t100_cities"] = t100_cities
         if not math.isfinite(t100_cities):
             reasons.append("non_finite_t100_cities")
-        elif t100_cities < thresholds.min_t100_cities:
-            reasons.append(f"t100_cities({t100_cities:.2f}<{thresholds.min_t100_cities:.2f})")
+        elif (not is_iter1) and t100_cities < effective_min_t100_cities:
+            reasons.append(f"t100_cities({t100_cities:.2f}<{effective_min_t100_cities:.2f})")
+    else:
+        snapshot["t100_cities"] = None
+        if games_completed > 0:
+            warnings.append("missing_t100_cities")
+            if is_iter2_plus:
+                reasons.append("missing_t100_cities")
 
     t100_delta_raw = _extract_metric(telemetry, "t100_cities_delta", None)
-    if t100_delta_raw is None and t100_raw is not None:
-        t100_base = (
-            baseline_t100_cities
-            if baseline_t100_cities is not None
-            else _extract_metric(telemetry, "baseline_t100_cities", None)
-        )
-        if t100_base is not None:
-            t100_delta_raw = float(t100_raw) - float(t100_base)
+    if t100_delta_raw is None and t100_raw is not None and t100_base_val is not None:
+        t100_delta_raw = float(t100_raw) - t100_base_val
     if t100_delta_raw is not None:
         t100_delta = float(t100_delta_raw)
         snapshot["t100_cities_delta"] = t100_delta
         if not math.isfinite(t100_delta):
             reasons.append("non_finite_t100_cities_delta")
-        elif t100_delta < thresholds.min_t100_cities_delta:
+        elif (not is_iter1) and t100_delta < thresholds.min_t100_cities_delta:
             reasons.append(
                 f"t100_cities_delta({t100_delta:+.2f}<{thresholds.min_t100_cities_delta:+.2f})"
             )
@@ -1692,7 +1734,7 @@ def evaluate_inner_kill_switch(
         snapshot["prince_wr_drop_pp"] = prince_drop
         if not math.isfinite(prince_drop):
             reasons.append("non_finite_prince_wr_drop_pp")
-        elif prince_drop > thresholds.max_prince_wr_drop_pp:
+        elif (not is_iter1) and prince_drop > thresholds.max_prince_wr_drop_pp:
             reasons.append(
                 f"prince_wr_drop_pp({prince_drop:.2f}pp>{thresholds.max_prince_wr_drop_pp:.1f}pp)"
             )
@@ -1712,10 +1754,13 @@ def evaluate_inner_kill_switch(
         snapshot["archipelago_wr_ratio"] = arch_ratio
         if not math.isfinite(arch_ratio):
             reasons.append("non_finite_archipelago_wr_ratio")
-        elif arch_ratio < thresholds.min_archipelago_wr_ratio:
+        elif (not is_iter1) and arch_ratio < thresholds.min_archipelago_wr_ratio:
             reasons.append(
                 f"archipelago_wr_ratio({arch_ratio:.4f}<{thresholds.min_archipelago_wr_ratio:.2f})"
             )
+
+    if warnings:
+        snapshot["telemetry_warnings"] = list(warnings)
 
     tripped = bool(reasons)
     return KillSwitchResult(
@@ -2700,6 +2745,81 @@ VMStartFn = Callable[[VMNode], Tuple[bool, str, str]]
 VMStopFn = Callable[[VMNode], bool]
 
 
+def _has_other_sibling_claims(
+    claims_dir: Path,
+    *,
+    exclude_owner: str,
+    active_claims: Optional[Mapping[str, Mapping[str, Any]]] = None,
+) -> bool:
+    """Return True if any other active sibling `online_rl` / `arch_factorial` claim exists."""
+    claims = (
+        active_claims
+        if active_claims is not None
+        else fc_lab_coord.list_active_claims(claims_dir, purge_expired=True)
+    )
+    for rec in claims.values():
+        other_owner = str(rec.get("owner", "") or "")
+        other_note = str(rec.get("note", "") or "")
+        if not other_owner or other_owner == exclude_owner:
+            continue
+        low_owner = other_owner.lower()
+        low_note = other_note.lower()
+        if (
+            low_owner.startswith("online_rl:")
+            or "arch_factorial" in low_owner
+            or "online_rl" in low_owner
+            or "arch_factorial" in low_note
+            or "online_rl" in low_note
+        ):
+            return True
+    return False
+
+
+def _probe_running_vm_ip(
+    vm: VMNode,
+    *,
+    run_cmd_fn: Any = subprocess.run,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> Tuple[bool, str]:
+    """Return `(True, ip)` iff `vm` is already RUNNING with a live external IP and responsive sshd."""
+    acct_args = _gcloud_auth_args()
+    try:
+        d = run_cmd_fn(
+            [
+                "gcloud",
+                "compute",
+                "instances",
+                "describe",
+                vm.name,
+                f"--zone={vm.zone}",
+                *acct_args,
+                "--format=value(status,networkInterfaces[0].accessConfigs[0].natIP)",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=GCLOUD_DESCRIBE_TIMEOUT_SEC,
+        )
+    except Exception:
+        return False, ""
+    if d.returncode != 0:
+        return False, ""
+    parts = (d.stdout or "").strip().split()
+    if len(parts) < 2 or parts[0].upper() != "RUNNING":
+        return False, ""
+    ip = parts[1].strip()
+    if not ip:
+        return False, ""
+    ssh_ok, _ = wait_for_ssh_ready(
+        ip,
+        timeout_sec=15.0,
+        run_cmd_fn=run_cmd_fn,
+        sleep_fn=sleep_fn,
+        clock_fn=clock_fn,
+    )
+    return (True, ip) if ssh_ok else (False, "")
+
+
 class SpotFleetManager:
     """Manages atomic `fc_lab_coord` leases, Spot stockout backfill, and unconditional VM teardown."""
 
@@ -2722,8 +2842,14 @@ class SpotFleetManager:
         self.vm_stop_fn: VMStopFn = vm_stop_fn or _default_vm_stop
         self.dry_run = bool(dry_run)
 
+        self._lock = threading.RLock()
+        self._heartbeat_stop_event = threading.Event()
+        self._heartbeat_thread: Optional[threading.Thread] = None
+        self.lease_heartbeat_count: int = 0
+
         self.active_cpu_vms: Dict[str, Dict[str, Any]] = {}
         self.active_gpu_vm: Optional[Dict[str, Any]] = None
+        self.shared_gpu_node: Optional[VMNode] = None
         self.claimed_nodes: Dict[str, VMNode] = {}
         self.started_nodes: Dict[str, VMNode] = {}
         self.burst_nodes: Dict[str, VMNode] = {}
@@ -2899,10 +3025,152 @@ class SpotFleetManager:
         }
         return self.active_gpu_vm
 
+    def acquire_shared_gpu(
+        self,
+        gpu_vm: VMNode,
+        *,
+        poll_sec: float = 5.0,
+        timeout_sec: float = 1800.0,
+        stop_event: Optional[threading.Event] = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+        note: str = "",
+    ) -> Dict[str, Any]:
+        """Atomically acquire a shared GPU VM (polling until free), booting only if stopped."""
+        eff_poll = max(0.01, float(poll_sec))
+        deadline = clock_fn() + max(0.1, float(timeout_sec))
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                raise RuntimeError(f"Stop requested while waiting for shared GPU VM {gpu_vm.name!r}")
+            ok_claim = fc_lab_coord.claim_resource(
+                self.claims_dir,
+                gpu_vm.name,
+                owner=self.owner,
+                ttl_sec=self.lease_ttl_sec,
+                pid=self.pid,
+                note=note or f"shared_gpu_queue:{self.owner}",
+            )
+            if ok_claim is None:
+                raise RuntimeError(f"Budget halt lock active while waiting for shared GPU VM {gpu_vm.name!r}")
+            if ok_claim:
+                break
+            if clock_fn() >= deadline:
+                raise RuntimeError(
+                    f"Timed out after {timeout_sec:.0f}s waiting to acquire shared GPU VM {gpu_vm.name!r}"
+                )
+            sleep_fn(eff_poll)
+
+        with self._lock:
+            self.claimed_nodes[gpu_vm.name] = gpu_vm
+            self.shared_gpu_node = gpu_vm
+
+        if self.dry_run:
+            info = {
+                "node": gpu_vm,
+                "name": gpu_vm.name,
+                "zone": gpu_vm.zone,
+                "ip": "127.0.0.1",
+                "is_burst": False,
+                "shared_queue": True,
+                "started_ts": time.time(),
+            }
+            with self._lock:
+                self.active_gpu_vm = info
+            return info
+
+        # Keep VM warm if already RUNNING; boot via vm_start_fn only if stopped/unreachable.
+        ok_start = False
+        ip = ""
+        err = ""
+        if self.vm_start_fn is _default_vm_start:
+            warm_ok, warm_ip = _probe_running_vm_ip(gpu_vm)
+            if warm_ok and warm_ip:
+                ok_start, ip = True, warm_ip
+        if not ok_start:
+            ok_start, ip, err = self.vm_start_fn(gpu_vm)
+        if not ok_start:
+            fc_lab_coord.release_claim(self.claims_dir, gpu_vm.name, owner=self.owner)
+            with self._lock:
+                self.claimed_nodes.pop(gpu_vm.name, None)
+            raise RuntimeError(f"Failed to start shared GPU VM {gpu_vm.name} ({gpu_vm.zone}): {err}")
+
+        info = {
+            "node": gpu_vm,
+            "name": gpu_vm.name,
+            "zone": gpu_vm.zone,
+            "ip": ip,
+            "is_burst": bool(gpu_vm.is_burst),
+            "shared_queue": True,
+            "started_ts": time.time(),
+        }
+        with self._lock:
+            self.active_gpu_vm = info
+        return info
+
+    def release_shared_gpu(self, gpu_vm: Optional[VMNode] = None) -> bool:
+        """Immediately release the shared GPU claim after a training step WITHOUT stopping the VM."""
+        with self._lock:
+            node = gpu_vm or (self.active_gpu_vm["node"] if self.active_gpu_vm else self.shared_gpu_node)
+            if node is None:
+                return False
+            self.active_gpu_vm = None
+            self.claimed_nodes.pop(node.name, None)
+            self.shared_gpu_node = node
+        released = bool(fc_lab_coord.release_claim(self.claims_dir, node.name, owner=self.owner))
+        if released:
+            with self._lock:
+                if node.name not in self.released_claims:
+                    self.released_claims.append(node.name)
+        return released
+
+    def start_lease_heartbeat(self, interval_sec: Optional[float] = None) -> threading.Thread:
+        """Start daemon background thread renewing all active leases every `max(60.0, lease_ttl_sec / 3.0)`s."""
+        with self._lock:
+            if self._heartbeat_thread is not None and self._heartbeat_thread.is_alive():
+                return self._heartbeat_thread
+            eff_interval = (
+                max(60.0, float(self.lease_ttl_sec) / 3.0)
+                if interval_sec is None
+                else max(0.01, float(interval_sec))
+            )
+            self._heartbeat_stop_event.clear()
+
+            def _heartbeat_loop() -> None:
+                while not self._heartbeat_stop_event.wait(eff_interval):
+                    try:
+                        renewed = self.renew_all_leases()
+                        if renewed:
+                            with self._lock:
+                                self.lease_heartbeat_count += 1
+                    except Exception:
+                        pass
+
+            t = threading.Thread(
+                target=_heartbeat_loop,
+                name=f"lease-heartbeat-{self.owner}",
+                daemon=True,
+            )
+            self._heartbeat_thread = t
+            t.start()
+            return t
+
+    def stop_lease_heartbeat(self, timeout_sec: float = 5.0) -> None:
+        """Cleanly stop and join the background lease heartbeat thread."""
+        with self._lock:
+            self._heartbeat_stop_event.set()
+            t = self._heartbeat_thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=max(0.1, float(timeout_sec)))
+        with self._lock:
+            if self._heartbeat_thread is t:
+                self._heartbeat_thread = None
+
     def renew_all_leases(self) -> List[str]:
         """Renew every active CPU & GPU lease owned by this lineage."""
+        with self._lock:
+            names = list(self.claimed_nodes.keys())
         renewed: List[str] = []
-        for name in list(self.claimed_nodes.keys()):
+        for name in names:
             ok = fc_lab_coord.renew_claim(
                 self.claims_dir,
                 name,
@@ -2914,18 +3182,33 @@ class SpotFleetManager:
         return renewed
 
     def hourly_burn_rate_usd(self) -> float:
-        rate = sum(info["node"].hourly_usd for info in self.active_cpu_vms.values())
-        if self.active_gpu_vm is not None:
-            rate += self.active_gpu_vm["node"].hourly_usd
-        return rate
+        with self._lock:
+            rate = sum(info["node"].hourly_usd for info in self.active_cpu_vms.values())
+            if self.active_gpu_vm is not None:
+                rate += self.active_gpu_vm["node"].hourly_usd
+            return rate
 
     def stop_and_release_all(self) -> Dict[str, Any]:
-        """Unconditionally stop all started VMs, DELETE any temporary burst VMs, and release all leases."""
+        """Stop lease heartbeat, unconditionally stop started VMs, DELETE burst VMs, and release all leases.
+
+        For a shared-queue GPU VM (`self.shared_gpu_node`), stops it on final teardown ONLY if no other
+        sibling `online_rl` / `arch_factorial` claims remain active and the GPU VM is unclaimed.
+        """
+        self.stop_lease_heartbeat()
         stop_errors: List[str] = []
-        nodes_to_stop = list(self.started_nodes.values())
+        with self._lock:
+            nodes_to_stop = list(self.started_nodes.values())
+            burst_names = set(self.burst_nodes.keys())
+            shared_gpu = self.shared_gpu_node
+            self.started_nodes.clear()
+            self.burst_nodes.clear()
+            self.active_cpu_vms.clear()
+            self.active_gpu_vm = None
+            self.shared_gpu_node = None
+
         if nodes_to_stop and not self.dry_run:
             def _teardown_one(vm: VMNode) -> Tuple[bool, bool]:
-                if vm.is_burst or vm.name in self.burst_nodes:
+                if vm.is_burst or vm.name in burst_names:
                     print(
                         f"[fc_online_rl] Unconditionally DELETING temporary burst VM {vm.name} ({vm.zone})...",
                         flush=True,
@@ -2954,19 +3237,37 @@ class SpotFleetManager:
             for vm in nodes_to_stop:
                 self.stopped_vms.append(vm.name)
 
-        self.started_nodes.clear()
-        self.burst_nodes.clear()
-        self.active_cpu_vms.clear()
-        self.active_gpu_vm = None
-
-        for name in list(self.claimed_nodes.keys()):
+        with self._lock:
+            claimed_names = list(self.claimed_nodes.keys())
+        for name in claimed_names:
             try:
                 if fc_lab_coord.release_claim(self.claims_dir, name, owner=self.owner):
                     self.released_claims.append(name)
             except Exception as exc:
                 stop_errors.append(f"release:{name}:{exc}")
             finally:
-                self.claimed_nodes.pop(name, None)
+                with self._lock:
+                    self.claimed_nodes.pop(name, None)
+
+        # Shared-GPU final teardown: stop shared GPU ONLY when no sibling lineages remain active.
+        if shared_gpu is not None and shared_gpu.name not in self.stopped_vms:
+            active_after = fc_lab_coord.list_active_claims(self.claims_dir, purge_expired=True)
+            siblings_active = _has_other_sibling_claims(
+                self.claims_dir,
+                exclude_owner=self.owner,
+                active_claims=active_after,
+            )
+            if not siblings_active and shared_gpu.name not in active_after:
+                if self.dry_run:
+                    self.stopped_vms.append(shared_gpu.name)
+                else:
+                    try:
+                        if bool(self.vm_stop_fn(shared_gpu)):
+                            self.stopped_vms.append(shared_gpu.name)
+                        else:
+                            stop_errors.append(f"{shared_gpu.name}:stop_returned_false")
+                    except Exception as exc:
+                        stop_errors.append(f"{shared_gpu.name}:{type(exc).__name__}:{exc}")
 
         return {
             "stopped_vms": list(self.stopped_vms),
@@ -3543,6 +3844,10 @@ class OnlineRLConfig:
     baseline_id: str = DEFAULT_BASELINE_ID
     update_interval_sec: float = 360.0
     min_decisions_per_update: int = 250_000
+    max_decisions_per_update: int = 0
+    shared_gpu_queue: bool = False
+    shared_gpu_poll_sec: float = 5.0
+    shared_gpu_wait_timeout_sec: float = 1800.0
     games_per_vm: int = 32
     group_k: int = 4
     seed_base: int = DEFAULT_ONLINE_SEED_BASE
@@ -3627,6 +3932,10 @@ class OnlineRLConfig:
             if self.queue_path == DEFAULT_QUEUE_PATH:
                 self.queue_path = self.work_dir / "dry_run_candidates.jsonl"
         self.max_consecutive_rollbacks = max(1, int(self.max_consecutive_rollbacks))
+        self.max_decisions_per_update = max(0, int(self.max_decisions_per_update or 0))
+        self.shared_gpu_queue = bool(self.shared_gpu_queue)
+        self.shared_gpu_poll_sec = max(0.01, float(self.shared_gpu_poll_sec))
+        self.shared_gpu_wait_timeout_sec = max(1.0, float(self.shared_gpu_wait_timeout_sec))
         self.keep_last_batches = max(0, int(self.keep_last_batches))
         self.v_win_min = float(self.v_win_min)
         self.v_win_max = float(self.v_win_max)
@@ -3724,6 +4033,9 @@ class OnlineRLLineage:
         self.clock_fn = clock_fn
 
         self.stop_event = threading.Event()
+        self._shared_gpu_node: Optional[VMNode] = (
+            parse_gpu_vm_spec(config.gpu_vm) if config.shared_gpu_queue else None
+        )
         self._stage_lock = threading.Lock()
         self._staged_cpu_vms: set[str] = set()
         self._cpu_vm_cvfc_sha: Dict[str, str] = {}
@@ -3908,6 +4220,8 @@ class OnlineRLLineage:
                 "gamma": self.config.gamma,
                 "update_interval_sec": self.config.update_interval_sec,
                 "min_decisions_per_update": self.config.min_decisions_per_update,
+                "max_decisions_per_update": self.config.max_decisions_per_update,
+                "shared_gpu_queue": self.config.shared_gpu_queue,
                 "outer_gate_every": self.config.outer_gate_every,
                 "vgs_every": self.config.vgs_every,
                 "trainer_backend": self.config.trainer_backend,
@@ -4494,15 +4808,17 @@ class OnlineRLLineage:
         merge_meta: Optional[Dict[str, Any]] = None
         if self._enable_remote_staging and pulled_shards:
             merged_path = local_iter_dir / "batch.npz"
+            pulled_shards_sorted = sorted(pulled_shards, key=lambda p: str(p))
             merge_meta = merge_and_validate_npz_shards(
-                pulled_shards,
+                pulled_shards_sorted,
                 merged_path,
                 observed_cp_leak=max_cp_leak,
+                max_decisions=self.config.max_decisions_per_update,
             )
             # Tier-2 cleanup: unlink constituent controller shard_*.npz after merged batch.npz validates
-            cleanup_merged_controller_shards(merged_path, pulled_shards)
+            cleanup_merged_controller_shards(merged_path, pulled_shards_sorted)
             local_merged_batch = str(merged_path)
-            if total_decisions <= 0:
+            if merge_meta.get("decisions_capped_from") is not None or total_decisions <= 0:
                 total_decisions = int(merge_meta["n_samples"])
         else:
             local_shards_extra = [
@@ -4514,14 +4830,16 @@ class OnlineRLLineage:
             if local_shards_extra and controller_iter_batch.is_file():
                 cleanup_merged_controller_shards(controller_iter_batch, local_shards_extra)
 
+        dow_mean = _weighted_mean("dow_rate", 0.0)
+        val_kl_mean = _weighted_mean("val_max_sub_kl", 0.0)
         return OnlineTelemetry(
             decisions=total_decisions,
             games_completed=total_games,
             cp_leak=max_cp_leak,
-            dow_rate=float(_weighted_mean("dow_rate", 0.0) or 0.0),
+            dow_rate=float(dow_mean) if dow_mean is not None else 0.0,
             bankrupt_turns_delta=_weighted_mean("bankrupt_turns_delta", None),
-            t100_cities=float(_weighted_mean("t100_cities", 4.0) or 4.0),
-            val_max_sub_kl=float(_weighted_mean("val_max_sub_kl", 0.0) or 0.0),
+            t100_cities=_weighted_mean("t100_cities", None),
+            val_max_sub_kl=float(val_kl_mean) if val_kl_mean is not None else 0.0,
             cum_kl_from_pi0=_weighted_mean("cum_kl_from_pi0"),
             policy_entropy=_weighted_mean("policy_entropy"),
             prince_wr_drop_pp=_weighted_mean("prince_wr_drop_pp"),
@@ -4992,20 +5310,44 @@ class OnlineRLLineage:
 
         # 2. Run moving-anchor learner step on GPU (anchor = pi_{k-1})
         trainer = self.train_step_fn or self._default_train_step
-        produced_cvfc, post_tel = trainer(
-            next_iter,
-            step_init_cvfc,
-            step_anchor_cvfc,
-            cand_cvfc,
-            collected_tel,
-            self.config,
-        )
+        shared_gpu_node = self._shared_gpu_node if self.config.shared_gpu_queue else None
+        if shared_gpu_node is not None:
+            self._accrue_session_spend()
+            self.fleet.acquire_shared_gpu(
+                shared_gpu_node,
+                poll_sec=self.config.shared_gpu_poll_sec,
+                timeout_sec=self.config.shared_gpu_wait_timeout_sec,
+                stop_event=self.stop_event,
+                sleep_fn=self.sleep_fn,
+                note=f"{self.config.lineage_id}:{self.config.mode}:iter{next_iter}",
+            )
+            try:
+                produced_cvfc, post_tel = trainer(
+                    next_iter,
+                    step_init_cvfc,
+                    step_anchor_cvfc,
+                    cand_cvfc,
+                    collected_tel,
+                    self.config,
+                )
+            finally:
+                self._accrue_session_spend()
+                self.fleet.release_shared_gpu(shared_gpu_node)
+        else:
+            produced_cvfc, post_tel = trainer(
+                next_iter,
+                step_init_cvfc,
+                step_anchor_cvfc,
+                cand_cvfc,
+                collected_tel,
+                self.config,
+            )
 
         # Capture initial pi_0 baselines on iter 1 (collected under step_init_cvfc=pi_0) if still unset
         if self.baseline_bankrupt_turns is None and _coerce_finite_float(post_tel.bankrupt_turns) is not None:
             self.baseline_bankrupt_turns = float(post_tel.bankrupt_turns)  # type: ignore[arg-type]
         if self.baseline_t100_cities is None and _coerce_finite_float(post_tel.t100_cities) is not None:
-            self.baseline_t100_cities = float(post_tel.t100_cities)
+            self.baseline_t100_cities = float(post_tel.t100_cities)  # type: ignore[arg-type]
         if self.baseline_prince_wr is None and _coerce_finite_float(post_tel.prince_wr) is not None:
             self.baseline_prince_wr = float(post_tel.prince_wr)  # type: ignore[arg-type]
         if self.baseline_archipelago_wr is None and _coerce_finite_float(post_tel.archipelago_wr) is not None:
@@ -5019,6 +5361,7 @@ class OnlineRLLineage:
             baseline_t100_cities=self.baseline_t100_cities,
             baseline_prince_wr=self.baseline_prince_wr,
             baseline_archipelago_wr=self.baseline_archipelago_wr,
+            iteration=next_iter,
         )
         # Stamp resolved baselines and computed deltas onto post_tel so manifest history never logs null baselines
         tel_updates: Dict[str, Any] = {}
@@ -5261,9 +5604,11 @@ class OnlineRLLineage:
                         "consecutive_rollbacks": self.consecutive_rollbacks,
                     }
 
-                # 2. Claim & start warm GPU VM first (avoids burning CPU Spot minutes if GPU needs burst boot)
+                # 2. Claim & start warm GPU VM first (unless --shared-gpu-queue defers GPU claim to train step)
                 gpu_node = parse_gpu_vm_spec(self.config.gpu_vm)
-                if gpu_node is not None:
+                if self.config.shared_gpu_queue:
+                    self._shared_gpu_node = gpu_node
+                elif gpu_node is not None:
                     self.fleet.acquire_and_start_gpu(
                         gpu_node,
                         note=f"{self.config.lineage_id}:{self.config.mode}",
@@ -5275,6 +5620,8 @@ class OnlineRLLineage:
                         cpu_pool,
                         note=f"{self.config.lineage_id}:{self.config.mode}",
                     )
+                # Start daemon lease heartbeat immediately after claiming VMs so 30+ min iterations never expire
+                self.fleet.start_lease_heartbeat()
 
                 self._last_spend_clock = self.clock_fn()
                 self._publish_hot_reload()
@@ -5338,7 +5685,8 @@ class OnlineRLLineage:
             self.halt_reason = f"{type(exc).__name__}: {exc}"
             raise
         finally:
-            # UNCONDITIONAL VM teardown + lease release
+            # UNCONDITIONAL heartbeat stop + VM teardown + lease release
+            self.fleet.stop_lease_heartbeat()
             self._accrue_session_spend()
             teardown_summary = self.fleet.stop_and_release_all()
             self.save_manifest_atomic()
@@ -5427,6 +5775,8 @@ def build_lineage_plan(config: OnlineRLConfig) -> Dict[str, Any]:
         "estimated_hourly_usd": round(est_hourly, 4),
         "update_interval_sec": config.update_interval_sec,
         "min_decisions_per_update": config.min_decisions_per_update,
+        "max_decisions_per_update": config.max_decisions_per_update,
+        "shared_gpu_queue": config.shared_gpu_queue,
         "hyperparams": {
             "anchor_mode": config.anchor_mode,
             "target_kl": config.target_kl,
@@ -5550,6 +5900,18 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--baseline-id", default=DEFAULT_BASELINE_ID)
     parser.add_argument("--update-interval-sec", type=float, default=360.0)
     parser.add_argument("--min-decisions-per-update", type=int, default=250_000)
+    parser.add_argument(
+        "--max-decisions-per-update",
+        type=int,
+        default=0,
+        help="Optional exact decision cap per update batch (0 = uncapped); slices merged batch.npz deterministically from the front to preserve BPTT contiguity",
+    )
+    parser.add_argument(
+        "--shared-gpu-queue",
+        action="store_true",
+        default=False,
+        help="Acquire the shared GPU VM claim only around each train step (polling every 5s up to 1800s) and leave it warm while sibling lineages are active",
+    )
     parser.add_argument("--games-per-vm", type=int, default=32, help="Games collected per CPU VM per iteration")
     parser.add_argument("--group-k", type=int, default=4, help="CRN rollouts per seed on CPU actors (default 4)")
     parser.add_argument("--seed-base", type=int, default=DEFAULT_ONLINE_SEED_BASE, help="Disjoint base seed (>=1600001)")
@@ -5647,6 +6009,8 @@ def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
         baseline_id=args.baseline_id,
         update_interval_sec=args.update_interval_sec,
         min_decisions_per_update=args.min_decisions_per_update,
+        max_decisions_per_update=max(0, int(getattr(args, "max_decisions_per_update", 0) or 0)),
+        shared_gpu_queue=bool(getattr(args, "shared_gpu_queue", False)),
         games_per_vm=int(getattr(args, "games_per_vm", 32) or 32),
         group_k=int(getattr(args, "group_k", 4) or 4),
         seed_base=int(getattr(args, "seed_base", DEFAULT_ONLINE_SEED_BASE) or DEFAULT_ONLINE_SEED_BASE),

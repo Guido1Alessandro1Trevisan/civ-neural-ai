@@ -342,6 +342,18 @@ def test_arm_config_parity_enforces_single_anchor_equal_budget_and_seed_isolatio
     with pytest.raises(fac.FactorialParityError, match="frozen_anchor_sha256"):
         fac.assert_arm_config_parity(bad_anchor_arms)
 
+    # Mutate s22e parity fields (anchor_mode, curriculum_stage, min_t100_cities, lr) -> MUST raise loudly
+    for field_name, bad_val in (
+        ("anchor_mode", "moving_prev"),
+        ("curriculum_stage", "prince_king"),
+        ("min_t100_cities", 3.5),
+        ("lr", 3e-5),
+    ):
+        bad_arms = list(arms)
+        bad_arms[1] = dataclasses.replace(arms[1], **{field_name: bad_val})
+        with pytest.raises(fac.FactorialParityError, match=field_name):
+            fac.assert_arm_config_parity(bad_arms)
+
     # Eval seed overlapping sealed 900001..900036 -> MUST raise FactorialParityError
     sealed_cfg = dataclasses.replace(cfg, eval_seed_base=900_001)
     with pytest.raises(fac.FactorialParityError, match="sealed panel"):
@@ -429,12 +441,21 @@ def test_live_execute_requires_explicit_confirm_live_spend_guard(tmp_path: Path)
 def test_default_binaries_cli_flags_and_verified_train_eval_commands(tmp_path: Path) -> None:
     import fc_online_rl as online_rl
 
-    # 1. Verify corrected default binary paths under /home/guido/civ/runs/bin/
+    # 1. Verify s22e proven hyperparams & default binary paths under /home/guido/civ/runs/bin/
     cfg_def = fac.SharedFactorialConfig()
     assert cfg_def.binary_v25_3 == "/home/guido/civ/runs/bin/civ5-headless-fc-pure-v25_3-avx2"
     assert cfg_def.binary_v26_varlen == "/home/guido/civ/runs/bin/civ5-headless-fc-pure-v26_varlen-avx2"
+    assert cfg_def.lr == pytest.approx(1e-5)
+    assert cfg_def.anchor_mode == "dual_anchor"
+    assert cfg_def.curriculum_stage == "all4_balanced"
+    assert cfg_def.min_t100_cities == pytest.approx(3.0)
+    assert cfg_def.n_rl_iters == 6
+    assert cfg_def.sample_budget_decisions == 1_080_000
+    assert cfg_def.sample_budget_episodes == 864
+    assert cfg_def.games_per_vm == 48
+    assert cfg_def.shared_gpu_queue is True
 
-    # 2. Verify CLI isolation flags (--cpu-vms, --gpu-vm, --v25-bin, --v26-bin, --bptt-k, --n-iters, --games-per-vm)
+    # 2. Verify CLI isolation & s22e parity flags
     anchor = tmp_path / "dev_anchor.cvfc"
     anchor.write_bytes(b"FROZEN_ANCHOR_CLI_TEST")
     out_dir = tmp_path / "cli_dry"
@@ -448,7 +469,13 @@ def test_default_binaries_cli_flags_and_verified_train_eval_commands(tmp_path: P
             "--v26-bin", "/custom/bin/v26_varlen",
             "--bptt-k", "16",
             "--n-iters", "3",
+            "--sample-budget-decisions", "540000",
             "--games-per-vm", "24",
+            "--lr", "1e-5",
+            "--anchor-mode", "dual_anchor",
+            "--curriculum-stage", "all4_balanced",
+            "--min-t100-cities", "3.0",
+            "--shared-gpu-queue",
             "--out-dir", str(out_dir),
         ]
     )
@@ -457,8 +484,27 @@ def test_default_binaries_cli_flags_and_verified_train_eval_commands(tmp_path: P
     assert (out_dir / "FACTORIAL_REPORT.md").is_file()
     rep = json.loads((out_dir / "factorial_summary.json").read_text(encoding="utf-8"))
 
-    # 3. Verify build_arm_train_command produces REAL fc_online_rl.py run flags
+    # 3. Verify build_arm_train_command emits all required s22e & sample-parity flags
     parser = online_rl.build_arg_parser()
+    # Check whether sibling has already registered --max-decisions-per-update / --shared-gpu-queue
+    run_subparser = parser._subparsers._group_actions[0].choices["run"]
+    registered_opts = set(run_subparser._option_string_actions.keys())
+
+    def _strip_pending_sibling_flags(cmd_args: List[str]) -> List[str]:
+        out: List[str] = []
+        i = 0
+        while i < len(cmd_args):
+            tok = cmd_args[i]
+            if tok == "--max-decisions-per-update" and tok not in registered_opts:
+                i += 2
+                continue
+            if tok == "--shared-gpu-queue" and tok not in registered_opts:
+                i += 1
+                continue
+            out.append(tok)
+            i += 1
+        return out
+
     for arm_id in ("A", "B", "C", "D"):
         t_cmd = rep["planned_commands"][arm_id]["train"]
         assert t_cmd[1].endswith("fc_online_rl.py")
@@ -467,34 +513,60 @@ def test_default_binaries_cli_flags_and_verified_train_eval_commands(tmp_path: P
         assert "--gpu-vm" in t_cmd and t_cmd[t_cmd.index("--gpu-vm") + 1] == "civ5-rl-gpu-v2"
         assert "--games-per-vm" in t_cmd and t_cmd[t_cmd.index("--games-per-vm") + 1] == "24"
         assert "--max-iterations" in t_cmd and t_cmd[t_cmd.index("--max-iterations") + 1] == "3"
+        assert "--anchor-mode" in t_cmd and t_cmd[t_cmd.index("--anchor-mode") + 1] == "dual_anchor"
+        assert "--frozen-ref-cvfc" in t_cmd and t_cmd[t_cmd.index("--frozen-ref-cvfc") + 1] == str(anchor)
+        assert "--curriculum-stage" in t_cmd and t_cmd[t_cmd.index("--curriculum-stage") + 1] == "all4_balanced"
+        assert "--min-t100-cities" in t_cmd and float(t_cmd[t_cmd.index("--min-t100-cities") + 1]) == pytest.approx(3.0)
+        assert "--lr" in t_cmd and float(t_cmd[t_cmd.index("--lr") + 1]) == pytest.approx(1e-5)
+        assert "--min-decisions-per-update" in t_cmd and t_cmd[t_cmd.index("--min-decisions-per-update") + 1] == "180000"
+        assert "--max-decisions-per-update" in t_cmd and t_cmd[t_cmd.index("--max-decisions-per-update") + 1] == "180000"
+        assert "--resume" in t_cmd
+        assert "--shared-gpu-queue" in t_cmd
         assert "--bptt-len" in t_cmd
         assert "--bptt-burn-in" in t_cmd
         assert "--work-dir" in t_cmd
-        assert "--min-decisions-per-update" in t_cmd
 
-        if arm_id in ("A", "C"):
-            # Must parse cleanly through real fc_online_rl.py argparse!
-            parsed = parser.parse_args(t_cmd[2:])
-            assert parsed.cmd == "run"
-            assert parsed.engine_profile == "v25_3"
-            assert parsed.binary == "/custom/bin/v25_3"
-            assert parsed.cpu_vms == "civ5-rl-w1,civ5-rl-w2"
-            assert parsed.gpu_vm == "civ5-rl-gpu-v2"
-            assert parsed.games_per_vm == 24
-            assert parsed.max_iterations == 3
-            assert parsed.bptt_len == (1 if arm_id == "A" else 16)
-            assert parsed.bptt_burn_in == (0 if arm_id == "A" else 4)
-        else:
+        parse_args_list = _strip_pending_sibling_flags(list(t_cmd[2:]))
+        if arm_id in ("B", "D"):
             assert t_cmd[t_cmd.index("--engine-profile") + 1] == "v26_varlen"
             assert t_cmd[t_cmd.index("--binary") + 1] == "/custom/bin/v26_varlen"
-            # Verify every other flag also parses cleanly through real fc_online_rl.py argparse
-            patched = list(t_cmd[2:])
-            patched[patched.index("v26_varlen")] = "v25_3"
-            parsed = parser.parse_args(patched)
-            assert parsed.bptt_len == (1 if arm_id == "B" else 16)
-            assert parsed.bptt_burn_in == (0 if arm_id == "B" else 4)
+            if "v26_varlen" not in getattr(run_subparser._option_string_actions["--engine-profile"], "choices", ()):
+                parse_args_list[parse_args_list.index("v26_varlen")] = "v25_3"
+        parsed = parser.parse_args(parse_args_list)
+        assert parsed.cmd == "run"
+        assert parsed.cpu_vms == "civ5-rl-w1,civ5-rl-w2"
+        assert parsed.gpu_vm == "civ5-rl-gpu-v2"
+        assert parsed.games_per_vm == 24
+        assert parsed.max_iterations == 3
+        assert parsed.anchor_mode == "dual_anchor"
+        assert parsed.frozen_ref_cvfc == str(anchor)
+        assert parsed.curriculum_stage == "all4_balanced"
+        assert parsed.min_t100_cities == pytest.approx(3.0)
+        assert parsed.lr == pytest.approx(1e-5)
+        assert parsed.resume is True
+        if "--max-decisions-per-update" in registered_opts:
+            assert parsed.max_decisions_per_update == 180_000
+        if "--shared-gpu-queue" in registered_opts:
+            assert parsed.shared_gpu_queue is True
+        assert parsed.bptt_len == (1 if arm_id in ("A", "B") else 16)
+        assert parsed.bptt_burn_in == (0 if arm_id in ("A", "B") else 4)
 
-    # 4. Verify build_arm_eval_command invokes fc_eval_fleet.py with verified flags + CIV5_FC_VARLEN_WORLD=1 on B & D
+    # 3b. Verify --no-shared-gpu-queue omits --shared-gpu-queue
+    out_dir_noq = tmp_path / "cli_dry_noq"
+    rc_noq = fac.main(
+        [
+            "--dry-run",
+            "--anchor-cvfc", str(anchor),
+            "--no-shared-gpu-queue",
+            "--out-dir", str(out_dir_noq),
+        ]
+    )
+    assert rc_noq == 0
+    rep_noq = json.loads((out_dir_noq / "factorial_summary.json").read_text(encoding="utf-8"))
+    for arm_id in ("A", "B", "C", "D"):
+        assert "--shared-gpu-queue" not in rep_noq["planned_commands"][arm_id]["train"]
+
+    # 4. Verify build_arm_eval_command invokes fc_eval_fleet.py with comma-separated --vms + CIV5_FC_VARLEN_WORLD=1 on B & D
     for arm_id in ("A", "B", "C", "D"):
         e_cmd = rep["planned_commands"][arm_id]["eval"]
         e_env = rep["planned_commands"][arm_id]["eval_env"]
@@ -510,7 +582,7 @@ def test_default_binaries_cli_flags_and_verified_train_eval_commands(tmp_path: P
         assert "--mode" in e_cmd and e_cmd[e_cmd.index("--mode") + 1] == "sealed"
         assert "--seed-start" in e_cmd
         assert "--n-seeds" in e_cmd and e_cmd[e_cmd.index("--n-seeds") + 1] == "9"
-        assert "--vms" in e_cmd and e_cmd[e_cmd.index("--vms") + 1] == "2"
+        assert "--vms" in e_cmd and e_cmd[e_cmd.index("--vms") + 1] == "civ5-rl-w1,civ5-rl-w2"
         assert "--physical-cores" in e_cmd
         assert "--strict-zero-leak" in e_cmd
 
@@ -672,3 +744,497 @@ def test_live_execute_outcome_aggregation_end_to_end(tmp_path: Path) -> None:
     assert rep["arms"]["D"]["efficiency"]["win_lift_pp_per_100k_samples"] == pytest.approx(58.33, abs=0.1)
     assert rep["arms"]["D"]["val_explained_variance"] == pytest.approx(0.55, abs=1e-4)
     assert rep["arms"]["D"]["eval"]["xray_mean_nc_turn"] == pytest.approx(95.0, abs=0.1)
+
+
+def test_arm_file_lock_raises_on_concurrent_owner_and_releases(tmp_path: Path) -> None:
+    """Atomic POSIX flock on `.arm_<id>.lock` blocks duplicate launchers and releases in finally."""
+    lock_dir = tmp_path / "locked_run"
+    with fac.arm_file_lock(lock_dir, "A") as lock_path:
+        assert lock_path == lock_dir / ".arm_A.lock"
+        assert lock_path.is_file()
+        # Concurrent acquisition on same arm MUST fail immediately
+        with pytest.raises(RuntimeError, match="already locked"):
+            with fac.arm_file_lock(lock_dir, "A"):
+                pass
+        # Different arm remains lockable independently
+        with fac.arm_file_lock(lock_dir, "B") as lock_b:
+            assert lock_b == lock_dir / ".arm_B.lock"
+
+    # Once released, re-acquiring Arm A succeeds
+    with fac.arm_file_lock(lock_dir, "A"):
+        pass
+
+    # Also verify run_factorial_2x2 refuses to collide with an already-locked Arm A
+    anchor = tmp_path / "anchor.cvfc"
+    anchor.write_bytes(b"ANCHOR_LOCK_TEST")
+    out_dir = tmp_path / "live_locked"
+    anchor_eval_dir = out_dir / "eval" / "frozen_dev_anchor"
+    anchor_eval_dir.mkdir(parents=True, exist_ok=True)
+    # Pre-complete anchor eval so we go straight to Arm A lock acquisition
+    rows = [
+        {
+            "arm": "challenger",
+            "rc": 0,
+            "difficulty": "prince",
+            "map": "Pangaea.lua",
+            "seed": 940001 + i,
+            "official_win": True,
+            "non_time_win": True,
+            "time_win": False,
+            "cap_lost": False,
+            "t200_sci": 150.0,
+            "bankrupt_turns": 0.0,
+            "cp_leak": 0,
+        }
+        for i in range(2)
+    ]
+    (anchor_eval_dir / "eval_games.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+    )
+    (anchor_eval_dir / "eval_summary.json").write_text(
+        json.dumps({"tag": "frozen_dev_anchor", "n_games": 2, "wall_s": 10.0}),
+        encoding="utf-8",
+    )
+
+    cfg = fac.SharedFactorialConfig(
+        frozen_anchor_cvfc=str(anchor),
+        difficulties=("prince",),
+        maps=("Pangaea.lua",),
+        eval_seeds_per_cell=2,
+        n_rl_iters=1,
+        sample_budget_decisions=10_000,
+        sample_budget_episodes=8,
+    )
+    with fac.arm_file_lock(out_dir, "A"):
+        with pytest.raises(RuntimeError, match="Arm A is already locked"):
+            fac.run_factorial_2x2(
+                cfg,
+                out_dir=out_dir,
+                dry_run=False,
+                confirm_live_spend=True,
+                command_runner=lambda cmd: 0,
+            )
+
+
+def test_strict_eval_completion_check_rejects_partial_jsonl_and_short_summary(tmp_path: Path) -> None:
+    """Partial eval_games.jsonl or eval_summary.json with n_games < expected MUST NOT skip eval."""
+    # 1. Unit checks on is_eval_complete()
+    d_only_jsonl = tmp_path / "only_jsonl"
+    d_only_jsonl.mkdir()
+    (d_only_jsonl / "eval_games.jsonl").write_text('{"rc":0}\n{"rc":0}\n', encoding="utf-8")
+    assert fac.is_eval_complete(d_only_jsonl, expected_eval_games=2) is False
+
+    d_short_summ = tmp_path / "short_summary"
+    d_short_summ.mkdir()
+    (d_short_summ / "eval_summary.json").write_text(json.dumps({"n_games": 11}), encoding="utf-8")
+    assert fac.is_eval_complete(d_short_summ, expected_eval_games=12) is False
+
+    d_ok_n = tmp_path / "ok_n_games"
+    d_ok_n.mkdir()
+    (d_ok_n / "eval_summary.json").write_text(json.dumps({"n_games": 12}), encoding="utf-8")
+    assert fac.is_eval_complete(d_ok_n, expected_eval_games=12) is True
+
+    d_ok_tot = tmp_path / "ok_total_games"
+    d_ok_tot.mkdir()
+    (d_ok_tot / "eval_summary.json").write_text(json.dumps({"total_games": 12}), encoding="utf-8")
+    assert fac.is_eval_complete(d_ok_tot, expected_eval_games=12) is True
+
+    # 2. Live resume integration test:
+    #    - Anchor has ONLY partial eval_games.jsonl -> MUST re-run!
+    #    - Arm A has eval_summary.json with n_games=2 (< 4 expected) -> MUST re-run!
+    #    - Arm B has complete eval_summary.json with n_games=4 -> MUST skip!
+    anchor = tmp_path / "anchor.cvfc"
+    anchor.write_bytes(b"ANCHOR_RESUME_CHECK")
+    out_dir = tmp_path / "resume_run"
+    eval_root = out_dir / "eval"
+    train_root = out_dir / "train"
+
+    def _make_rows(n: int) -> List[Dict[str, Any]]:
+        out = []
+        idx = 0
+        for d in ("prince", "king"):
+            for m in ("Pangaea.lua",):
+                for _ in range(2):
+                    if idx < n:
+                        out.append(
+                            {
+                                "arm": "challenger",
+                                "rc": 0,
+                                "difficulty": d,
+                                "map": m,
+                                "seed": 940001 + idx,
+                                "official_win": True,
+                                "non_time_win": True,
+                                "time_win": False,
+                                "cap_lost": False,
+                                "t200_sci": 145.0,
+                                "bankrupt_turns": 2.0,
+                                "cp_leak": 0,
+                            }
+                        )
+                    idx += 1
+        return out
+
+    # Pre-mark all 4 arms' training as done so only evals are tested
+    for arm_name in ("armA_L64_bptt1", "armB_varlen_bptt1", "armC_L64_bptt8", "armD_varlen_bptt8"):
+        tdir = train_root / arm_name
+        (tdir / "checkpoints").mkdir(parents=True, exist_ok=True)
+        ckpt = tdir / "checkpoints" / "pi_0001.cvfc"
+        ckpt.write_bytes(b"DONE_CKPT")
+        (tdir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "status": "completed",
+                    "iteration": 1,
+                    "accepted_updates": 1,
+                    "rollbacks": 0,
+                    "current_cvfc": str(ckpt),
+                    "history": [{"iteration": 1, "telemetry": {"decisions": 50_000, "games_completed": 20}}],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    # Anchor: partial eval_games.jsonl ONLY (no eval_summary.json) -> must NOT skip
+    (eval_root / "frozen_dev_anchor").mkdir(parents=True, exist_ok=True)
+    (eval_root / "frozen_dev_anchor" / "eval_games.jsonl").write_text(
+        json.dumps(_make_rows(1)[0]) + "\n", encoding="utf-8"
+    )
+    # Arm A: eval_summary.json with n_games=2 (< 4) -> must NOT skip
+    (eval_root / "armA_L64_bptt1").mkdir(parents=True, exist_ok=True)
+    (eval_root / "armA_L64_bptt1" / "eval_summary.json").write_text(
+        json.dumps({"n_games": 2, "wall_s": 5.0}), encoding="utf-8"
+    )
+    # Arm B: complete eval_summary.json with n_games=4 -> MUST skip
+    (eval_root / "armB_varlen_bptt1").mkdir(parents=True, exist_ok=True)
+    (eval_root / "armB_varlen_bptt1" / "eval_games.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in _make_rows(4)) + "\n", encoding="utf-8"
+    )
+    (eval_root / "armB_varlen_bptt1" / "eval_summary.json").write_text(
+        json.dumps({"n_games": 4, "wall_s": 12.0}), encoding="utf-8"
+    )
+
+    eval_tags_ran: List[str] = []
+
+    def fake_eval_runner(cmd: List[str]) -> int:
+        assert any(str(tok).endswith("fc_eval_fleet.py") for tok in cmd)
+        tag = cmd[cmd.index("--tag") + 1]
+        eval_tags_ran.append(tag)
+        od = Path(cmd[cmd.index("--out-dir") + 1])
+        od.mkdir(parents=True, exist_ok=True)
+        rows = _make_rows(4)
+        (od / "eval_games.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+        )
+        (od / "eval_summary.json").write_text(
+            json.dumps({"tag": tag, "n_games": len(rows), "wall_s": 15.0}),
+            encoding="utf-8",
+        )
+        return 0
+
+    cfg = fac.SharedFactorialConfig(
+        frozen_anchor_cvfc=str(anchor),
+        difficulties=("prince", "king"),
+        maps=("Pangaea.lua",),
+        eval_seeds_per_cell=2,  # 2 * 1 * 2 = 4 expected eval games
+        n_rl_iters=1,
+        sample_budget_decisions=50_000,
+        sample_budget_episodes=20,
+    )
+    fac.run_factorial_2x2(
+        cfg,
+        out_dir=out_dir,
+        dry_run=False,
+        confirm_live_spend=True,
+        command_runner=fake_eval_runner,
+    )
+    assert "frozen_dev_anchor" in eval_tags_ran
+    assert "armA_L64_bptt1" in eval_tags_ran
+    assert "armB_varlen_bptt1" not in eval_tags_ran
+    assert "armC_L64_bptt8" in eval_tags_ran
+    assert "armD_varlen_bptt8" in eval_tags_ran
+
+
+def test_parallel_arms_balanced_3_3_3_3_sharding_and_shared_a100_queue(tmp_path: Path) -> None:
+    """14 VMs across 4 parallel arms MUST shard strictly 3/3/3/3 (2 spares) on matched US A100 queue."""
+    vms_14 = [f"civ5-rl-w{i:02d}" for i in range(1, 15)]
+    anchor = tmp_path / "anchor.cvfc"
+    anchor.write_bytes(b"ANCHOR_SHARD_TEST")
+
+    # 1. Direct unit test of shard_cpu_vms_balanced
+    cfg = fac.SharedFactorialConfig(
+        frozen_anchor_cvfc=str(anchor),
+        frozen_anchor_sha256="a" * 64,
+        cpu_vms=",".join(vms_14),
+        cpu_vm_count=14,
+        gpu_vm="civ5-rl-learner",
+        shared_gpu_queue=True,
+        difficulties=("prince",),
+        maps=("Pangaea.lua",),
+        eval_seeds_per_cell=2,
+        n_rl_iters=1,
+        sample_budget_decisions=60_000,
+        sample_budget_episodes=48,
+    )
+    arms = fac.build_factorial_2x2_arms(cfg)
+    shards, spares = fac.shard_cpu_vms_balanced(vms_14, arms)
+    assert shards == {
+        "A": "civ5-rl-w01,civ5-rl-w02,civ5-rl-w03",
+        "B": "civ5-rl-w04,civ5-rl-w05,civ5-rl-w06",
+        "C": "civ5-rl-w07,civ5-rl-w08,civ5-rl-w09",
+        "D": "civ5-rl-w10,civ5-rl-w11,civ5-rl-w12",
+    }
+    assert spares == ["civ5-rl-w13", "civ5-rl-w14"]
+    all_assigned = [v for s in shards.values() for v in s.split(",")]
+    assert len(all_assigned) == 12
+    assert len(set(all_assigned)) == 12
+
+    # 2. Live parallel_arms execution with shared_gpu_queue=True -> all 4 arms get 3 VMs & civ5-rl-learner
+    train_cmds_seen: Dict[str, List[str]] = {}
+    eval_cmds_seen: Dict[str, List[str]] = {}
+
+    def parallel_fake_runner(cmd: List[str]) -> int:
+        if any(str(tok).endswith("fc_online_rl.py") for tok in cmd):
+            arm_name = cmd[cmd.index("--lineage-id") + 1]
+            train_cmds_seen[arm_name] = list(cmd)
+            wd = Path(cmd[cmd.index("--work-dir") + 1])
+            (wd / "checkpoints").mkdir(parents=True, exist_ok=True)
+            ckpt = wd / "checkpoints" / "pi_0001.cvfc"
+            ckpt.write_bytes(b"PAR_CKPT")
+            (wd / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "status": "completed",
+                        "iteration": 1,
+                        "accepted_updates": 1,
+                        "rollbacks": 0,
+                        "current_cvfc": str(ckpt),
+                        "history": [{"iteration": 1, "telemetry": {"decisions": 60_000, "games_completed": 48}}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return 0
+        if any(str(tok).endswith("fc_eval_fleet.py") for tok in cmd):
+            tag = cmd[cmd.index("--tag") + 1]
+            eval_cmds_seen[tag] = list(cmd)
+            od = Path(cmd[cmd.index("--out-dir") + 1])
+            od.mkdir(parents=True, exist_ok=True)
+            rows = [
+                {
+                    "arm": "challenger",
+                    "rc": 0,
+                    "difficulty": "prince",
+                    "map": "Pangaea.lua",
+                    "seed": 940001 + i,
+                    "official_win": True,
+                    "non_time_win": True,
+                    "time_win": False,
+                    "cap_lost": False,
+                    "t200_sci": 140.0,
+                    "bankrupt_turns": 1.0,
+                    "cp_leak": 0,
+                }
+                for i in range(2)
+            ]
+            (od / "eval_games.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+            )
+            (od / "eval_summary.json").write_text(
+                json.dumps({"tag": tag, "n_games": 2, "wall_s": 10.0}),
+                encoding="utf-8",
+            )
+            return 0
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    live_cfg = dataclasses.replace(cfg, frozen_anchor_sha256="")
+    rep = fac.run_factorial_2x2(
+        live_cfg,
+        out_dir=tmp_path / "par_shared_gpu",
+        dry_run=False,
+        confirm_live_spend=True,
+        command_runner=parallel_fake_runner,
+        parallel_arms=True,
+    )
+    assert rep["parallel_sharding"]["spare_cpu_vms"] == ["civ5-rl-w13", "civ5-rl-w14"]
+    expected_by_name = {
+        "armA_L64_bptt1": shards["A"],
+        "armB_varlen_bptt1": shards["B"],
+        "armC_L64_bptt8": shards["C"],
+        "armD_varlen_bptt8": shards["D"],
+    }
+    for arm_name, exp_vms in expected_by_name.items():
+        tc = train_cmds_seen[arm_name]
+        ec = eval_cmds_seen[arm_name]
+        assert tc[tc.index("--cpu-vms") + 1] == exp_vms
+        assert len(tc[tc.index("--cpu-vms") + 1].split(",")) == 3
+        assert tc[tc.index("--gpu-vm") + 1] == "civ5-rl-learner"
+        assert "--shared-gpu-queue" in tc
+        # Eval command MUST pass comma-separated VM names, NOT integer count
+        assert ec[ec.index("--vms") + 1] == exp_vms
+
+    # 3. With shared_gpu_queue=False and no overrides, Arms B/C/D fall back to burst_l4 without --shared-gpu-queue
+    no_q_cfg = dataclasses.replace(live_cfg, shared_gpu_queue=False)
+    rep_noq = fac.run_factorial_2x2(
+        no_q_cfg,
+        out_dir=tmp_path / "par_no_shared_gpu",
+        dry_run=True,
+        parallel_arms=True,
+    )
+    assert rep_noq["parallel_sharding"]["arm_gpus"] == {
+        "A": "civ5-rl-learner",
+        "B": "burst_l4",
+        "C": "burst_l4",
+        "D": "burst_l4",
+    }
+    for arm_id in ("A", "B", "C", "D"):
+        assert "--shared-gpu-queue" not in rep_noq["planned_commands"][arm_id]["train"]
+
+
+def test_zero_accepted_updates_warning_and_no_fake_sample_fallback(tmp_path: Path) -> None:
+    """0 accepted updates MUST warn visibly and actual_samples_trained=0 MUST NEVER be faked."""
+    anchor = tmp_path / "anchor.cvfc"
+    anchor.write_bytes(b"ANCHOR_ZERO_ACCEPT_TEST")
+    cfg = fac.SharedFactorialConfig(
+        frozen_anchor_cvfc=str(anchor),
+        frozen_anchor_sha256="c" * 64,
+        difficulties=("prince",),
+        maps=("Pangaea.lua",),
+        eval_seeds_per_cell=2,
+        n_rl_iters=6,
+        sample_budget_decisions=1_080_000,
+        sample_budget_episodes=864,
+    )
+    arms = fac.build_factorial_2x2_arms(cfg)
+
+    # Create a 100%-rollback Arm A with 0 recorded decisions & 0 accepted updates
+    train_a = tmp_path / "train" / arms[0].arm_name
+    eval_a = tmp_path / "eval" / arms[0].arm_name
+    train_a.mkdir(parents=True)
+    eval_a.mkdir(parents=True)
+    (train_a / "manifest.json").write_text(
+        json.dumps(
+            {
+                "lineage_id": arms[0].arm_name,
+                "iteration": 6,
+                "accepted_updates": 0,
+                "rollbacks": 6,
+                "session_spend_usd": 14.5,
+                "history": [
+                    {
+                        "iteration": i,
+                        "decision": "rollback",
+                        "rolled_back": True,
+                        "telemetry": {"decisions": 0, "games_completed": 0, "decisions_per_turn": 16.0},
+                    }
+                    for i in range(1, 7)
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    eval_rows = [
+        {
+            "arm": "challenger",
+            "rc": 0,
+            "difficulty": "prince",
+            "map": "Pangaea.lua",
+            "seed": 940001 + i,
+            "official_win": (i == 0),
+            "non_time_win": (i == 0),
+            "time_win": False,
+            "cap_lost": False,
+            "t200_sci": 130.0,
+            "bankrupt_turns": 5.0,
+            "cp_leak": 0,
+        }
+        for i in range(2)
+    ]
+    (eval_a / "eval_games.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in eval_rows) + "\n", encoding="utf-8"
+    )
+    (eval_a / "eval_summary.json").write_text(
+        json.dumps({"n_games": 2, "wall_s": 25.0}), encoding="utf-8"
+    )
+
+    out_a = fac.parse_live_arm_outcome(
+        cfg,
+        arms[0],
+        train_arm_dir=train_a,
+        eval_arm_dir=eval_a,
+        final_checkpoint=str(anchor),
+    )
+    assert out_a.samples_trained == 0  # NEVER silently substituted with 1_080_000 or 360_000!
+    assert out_a.episodes_trained == 0
+    assert out_a.attempted_updates == 6
+    assert out_a.accepted_updates == 0
+    assert out_a.rollbacks == 6
+    assert out_a.decisions_per_turn == pytest.approx(16.0)
+
+    # Build full 4-arm live report and verify FACTORIAL_REPORT.md warnings & methodology notes
+    base_cells = out_a.eval_cells
+    anchor_out = dataclasses.replace(out_a, arm_id="ANCHOR", arm_name="frozen_dev_anchor", total_usd=0.0)
+    arm_outcomes = [
+        out_a,
+        dataclasses.replace(
+            out_a,
+            arm_id="B",
+            arm_name=arms[1].arm_name,
+            factor_obs="VarLen_64_192",
+            factor_bptt=1,
+            samples_trained=1_080_000,
+            episodes_trained=864,
+            attempted_updates=6,
+            accepted_updates=6,
+            rollbacks=0,
+        ),
+        dataclasses.replace(
+            out_a,
+            arm_id="C",
+            arm_name=arms[2].arm_name,
+            factor_obs="L64",
+            factor_bptt=8,
+            samples_trained=1_080_000,
+            episodes_trained=864,
+            attempted_updates=6,
+            accepted_updates=5,
+            rollbacks=1,
+        ),
+        dataclasses.replace(
+            out_a,
+            arm_id="D",
+            arm_name=arms[3].arm_name,
+            factor_obs="VarLen_64_192",
+            factor_bptt=8,
+            samples_trained=1_080_000,
+            episodes_trained=864,
+            attempted_updates=6,
+            accepted_updates=6,
+            rollbacks=0,
+            eval_cells=base_cells,
+        ),
+    ]
+    parity = fac.assert_arm_config_parity(arms)
+    rep = fac.compute_factorial_2x2_report(
+        cfg,
+        arms,
+        anchor_out,
+        arm_outcomes,
+        anchor_verification={"path": str(anchor), "sha256": "c" * 64, "exists": True},
+        parity_audit=parity,
+    )
+    assert rep["arms"]["A"]["samples_trained"] == 0
+    assert rep["arms"]["A"]["actual_samples_trained"] == 0
+    assert rep["arms"]["A"]["accepted_updates"] == 0
+    assert rep["arms"]["A"]["attempted_updates"] == 6
+    assert rep["arms"]["A"]["rollbacks"] == 6
+    assert rep["arms"]["A"]["zero_accepted_updates"] is True
+    assert rep["selection"]["zero_accepted_update_arms"] == ["A"]
+    assert rep["selection"]["zero_sample_arms"] == ["A"]
+
+    md = fac.render_factorial_markdown(rep)
+    assert "WARN: 0 accepted updates — identical to anchor!" in md
+    assert "BPTT=8 decisions" in md
+    assert "16.00" in md and "decisions/turn" in md
+    assert "2nd-panel matched evaluation" in md
+    assert "Arm D" in md

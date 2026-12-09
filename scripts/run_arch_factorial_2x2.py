@@ -23,8 +23,10 @@ Core scientific invariants enforced in code (`assert_arm_config_parity`):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import dataclasses
+import fcntl
 import hashlib
 import json
 import math
@@ -33,7 +35,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -46,7 +48,15 @@ DEFAULT_DEV_ANCHOR_CVFC = (
 DEFAULT_BINARY_V25_3 = "/home/guido/civ/runs/bin/civ5-headless-fc-pure-v25_3-avx2"
 DEFAULT_BINARY_V26_VARLEN = "/home/guido/civ/runs/bin/civ5-headless-fc-pure-v26_varlen-avx2"
 DEFAULT_GPU_VM = "civ5-rl-learner"
-DEFAULT_GAMES_PER_VM = 32
+DEFAULT_GAMES_PER_VM = 48
+DEFAULT_N_RL_ITERS = 6
+DEFAULT_SAMPLE_BUDGET_DECISIONS = 1_080_000
+DEFAULT_SAMPLE_BUDGET_EPISODES = 864
+DEFAULT_LR = 1e-5
+DEFAULT_ANCHOR_MODE = "dual_anchor"
+DEFAULT_CURRICULUM_STAGE = "all4_balanced"
+DEFAULT_MIN_T100_CITIES = 3.0
+DEFAULT_SHARED_GPU_QUEUE = True
 DEFAULT_BPTT_BURN_IN = 4
 SEALED_EVAL_SEED_MIN = 900001
 SEALED_EVAL_SEED_MAX = 900036
@@ -127,10 +137,14 @@ class SharedFactorialConfig:
     experiment_id: str = "arch_factorial_2x2_v1"
     frozen_anchor_cvfc: str = DEFAULT_DEV_ANCHOR_CVFC
     frozen_anchor_sha256: str = ""
+    anchor_mode: str = DEFAULT_ANCHOR_MODE
+    frozen_ref_cvfc: str = ""  # defaults to frozen_anchor_cvfc when empty
+    curriculum_stage: str = DEFAULT_CURRICULUM_STAGE
+    min_t100_cities: float = DEFAULT_MIN_T100_CITIES
     bptt_treatment_steps: int = 8
-    sample_budget_decisions: int = 360_000
-    sample_budget_episodes: int = 288
-    n_rl_iters: int = 2
+    sample_budget_decisions: int = DEFAULT_SAMPLE_BUDGET_DECISIONS
+    sample_budget_episodes: int = DEFAULT_SAMPLE_BUDGET_EPISODES
+    n_rl_iters: int = DEFAULT_N_RL_ITERS
     train_seed_base: int = 1_850_001
     eval_seed_base: int = 940_001
     eval_seeds_per_cell: int = 3  # 4 diffs x 3 maps x 3 = 36 virgin T0 games
@@ -139,7 +153,7 @@ class SharedFactorialConfig:
     reward_mode: str = "deity_v4_monotone"
     gamma_turn: float = 0.9985
     gae_lambda: float = 0.95
-    lr: float = 3e-5
+    lr: float = DEFAULT_LR
     kl_beta: float = 0.18
     epochs_per_iter: int = 3
     minibatch_size: int = 1024
@@ -147,6 +161,7 @@ class SharedFactorialConfig:
     cpu_vm_count: int = DEFAULT_CPU_VM_COUNT
     cpu_vms: str = ""
     gpu_vm: str = DEFAULT_GPU_VM
+    shared_gpu_queue: bool = DEFAULT_SHARED_GPU_QUEUE
     games_per_vm: int = DEFAULT_GAMES_PER_VM
     bptt_burn_in: int = DEFAULT_BPTT_BURN_IN
     cpu_vm_spot_usd_per_hr: float = DEFAULT_CPU_VM_SPOT_USD_PER_HR
@@ -203,9 +218,14 @@ class FactorialArmSpec:
     epochs_per_iter: int
     minibatch_size: int
     bptt_burn_in: int = 0
+    anchor_mode: str = DEFAULT_ANCHOR_MODE
+    frozen_ref_cvfc: str = ""
+    curriculum_stage: str = DEFAULT_CURRICULUM_STAGE
+    min_t100_cities: float = DEFAULT_MIN_T100_CITIES
     cpu_vms: str = str(DEFAULT_CPU_VM_COUNT)
     cpu_vm_count: int = DEFAULT_CPU_VM_COUNT
     gpu_vm: str = DEFAULT_GPU_VM
+    shared_gpu_queue: bool = DEFAULT_SHARED_GPU_QUEUE
     games_per_vm: int = DEFAULT_GAMES_PER_VM
     budget_cap_usd: float = 180.0
 
@@ -237,6 +257,10 @@ class FactorialArmOutcome:
     eval_cells: Tuple[EvalCellMetrics, ...]
     cp_leak: int = 0
     dry_run: bool = False
+    attempted_updates: int = 0
+    accepted_updates: int = 0
+    rollbacks: int = 0
+    decisions_per_turn: Optional[float] = None
 
     def aggregate_eval(self) -> Dict[str, Any]:
         tot_g = sum(c.n_games for c in self.eval_cells)
@@ -370,9 +394,14 @@ def build_factorial_2x2_arms(cfg: SharedFactorialConfig) -> List[FactorialArmSpe
 
     cpu_vms_arg, eff_cpu_cnt = resolve_cpu_vms_spec(cfg.cpu_vms, cfg.cpu_vm_count)
     bptt_bi = max(0, int(cfg.bptt_burn_in))
+    resolved_frozen_ref = str(cfg.frozen_ref_cvfc or cfg.frozen_anchor_cvfc)
     common = dict(
         frozen_anchor_cvfc=cfg.frozen_anchor_cvfc,
         frozen_anchor_sha256=cfg.frozen_anchor_sha256,
+        anchor_mode=str(cfg.anchor_mode),
+        frozen_ref_cvfc=resolved_frozen_ref,
+        curriculum_stage=str(cfg.curriculum_stage),
+        min_t100_cities=float(cfg.min_t100_cities),
         sample_budget_decisions=int(cfg.sample_budget_decisions),
         sample_budget_episodes=int(cfg.sample_budget_episodes),
         n_rl_iters=int(cfg.n_rl_iters),
@@ -391,6 +420,7 @@ def build_factorial_2x2_arms(cfg: SharedFactorialConfig) -> List[FactorialArmSpe
         cpu_vms=cpu_vms_arg,
         cpu_vm_count=eff_cpu_cnt,
         gpu_vm=str(cfg.gpu_vm or DEFAULT_GPU_VM),
+        shared_gpu_queue=bool(cfg.shared_gpu_queue),
         games_per_vm=max(1, int(cfg.games_per_vm)),
         budget_cap_usd=float(cfg.budget_cap_usd),
     )
@@ -470,6 +500,10 @@ def assert_arm_config_parity(arms: Sequence[FactorialArmSpec]) -> Dict[str, Any]
     shared_fields = (
         "frozen_anchor_cvfc",
         "frozen_anchor_sha256",
+        "anchor_mode",
+        "frozen_ref_cvfc",
+        "curriculum_stage",
+        "min_t100_cities",
         "sample_budget_decisions",
         "sample_budget_episodes",
         "n_rl_iters",
@@ -487,6 +521,7 @@ def assert_arm_config_parity(arms: Sequence[FactorialArmSpec]) -> Dict[str, Any]
         "minibatch_size",
         "cpu_vms",
         "gpu_vm",
+        "shared_gpu_queue",
         "games_per_vm",
     )
     for arm in arms:
@@ -538,6 +573,12 @@ def assert_arm_config_parity(arms: Sequence[FactorialArmSpec]) -> Dict[str, Any]
         "status": "PASS",
         "frozen_anchor_cvfc": ref.frozen_anchor_cvfc,
         "frozen_anchor_sha256": ref.frozen_anchor_sha256,
+        "anchor_mode": ref.anchor_mode,
+        "frozen_ref_cvfc": ref.frozen_ref_cvfc,
+        "curriculum_stage": ref.curriculum_stage,
+        "min_t100_cities": ref.min_t100_cities,
+        "lr": ref.lr,
+        "shared_gpu_queue": ref.shared_gpu_queue,
         "sample_budget_decisions": ref.sample_budget_decisions,
         "sample_budget_episodes": ref.sample_budget_episodes,
         "bptt_treatment_steps": by_id["C"].bptt_steps,
@@ -557,9 +598,10 @@ def build_arm_train_command(
     *,
     run_dir: Path,
 ) -> List[str]:
-    """Construct canonical `scripts/fc_online_rl.py run` training CLI command using verified flags."""
-    min_decisions_per_update = max(1, int(arm.sample_budget_decisions) // max(1, int(arm.n_rl_iters)))
-    return [
+    """Construct canonical `scripts/fc_online_rl.py run` training CLI command using verified s22e parity flags."""
+    per_iter_decisions = max(1, int(arm.sample_budget_decisions) // max(1, int(arm.n_rl_iters)))
+    frozen_ref = str(arm.frozen_ref_cvfc or arm.frozen_anchor_cvfc)
+    cmd: List[str] = [
         sys.executable,
         str(REPO_ROOT / "scripts" / "fc_online_rl.py"),
         "run",
@@ -577,29 +619,47 @@ def build_arm_train_command(
         arm.gpu_vm,
         "--init-cvfc",
         arm.frozen_anchor_cvfc,
-        "--bptt-len",
-        str(arm.bptt_steps),
-        "--bptt-burn-in",
-        str(arm.bptt_burn_in),
-        "--max-iterations",
-        str(arm.n_rl_iters),
-        "--min-decisions-per-update",
-        str(min_decisions_per_update),
-        "--games-per-vm",
-        str(arm.games_per_vm),
-        "--gamma",
-        f"{arm.gamma_turn:g}",
-        "--lr",
-        f"{arm.lr:g}",
-        "--epochs",
-        str(arm.epochs_per_iter),
-        "--total-budget-usd",
-        f"{arm.budget_cap_usd:g}",
-        "--work-dir",
-        str(run_dir / arm.arm_name),
-        "--seed-base",
-        str(arm.train_seed_base),
+        "--anchor-mode",
+        str(arm.anchor_mode),
     ]
+    if str(arm.anchor_mode) == "dual_anchor":
+        cmd.extend(["--frozen-ref-cvfc", frozen_ref])
+    cmd.extend(
+        [
+            "--curriculum-stage",
+            str(arm.curriculum_stage),
+            "--min-t100-cities",
+            f"{float(arm.min_t100_cities):.1f}",
+            "--bptt-len",
+            str(arm.bptt_steps),
+            "--bptt-burn-in",
+            str(arm.bptt_burn_in),
+            "--max-iterations",
+            str(arm.n_rl_iters),
+            "--min-decisions-per-update",
+            str(per_iter_decisions),
+            "--max-decisions-per-update",
+            str(per_iter_decisions),
+            "--games-per-vm",
+            str(arm.games_per_vm),
+            "--gamma",
+            f"{arm.gamma_turn:g}",
+            "--lr",
+            f"{arm.lr:g}",
+            "--epochs",
+            str(arm.epochs_per_iter),
+            "--total-budget-usd",
+            f"{arm.budget_cap_usd:g}",
+            "--work-dir",
+            str(run_dir / arm.arm_name),
+            "--seed-base",
+            str(arm.train_seed_base),
+            "--resume",
+        ]
+    )
+    if bool(arm.shared_gpu_queue):
+        cmd.append("--shared-gpu-queue")
+    return cmd
 
 
 def build_arm_eval_env(arm: FactorialArmSpec) -> Dict[str, str]:
@@ -653,7 +713,7 @@ def build_arm_eval_command(
             "--n-seeds",
             str(n_seeds),
             "--vms",
-            str(max(1, int(arm.cpu_vm_count))),
+            str(arm.cpu_vms).strip() if str(arm.cpu_vms or "").strip() else str(max(1, int(arm.cpu_vm_count))),
             "--physical-cores",
             "--strict-zero-leak",
             "--out-dir",
@@ -845,6 +905,10 @@ def simulate_dry_run_anchor_and_arms(
                 ),
                 cp_leak=0,
                 dry_run=True,
+                attempted_updates=int(arm.n_rl_iters),
+                accepted_updates=int(arm.n_rl_iters),
+                rollbacks=0,
+                decisions_per_turn=None,
             )
         )
 
@@ -870,21 +934,17 @@ def compute_factorial_2x2_report(
     anchor_nt_wr = float(anchor_agg["non_time_win_rate"])
     anchor_cap = float(anchor_agg["cap_survival_rate"])
 
-    # Enforce equal sample budget parity: strict equality in dry-run, bounded variance in live runs
+    # Enforce equal sample budget parity in dry-run; in live runs NEVER mask 0-sample or 0-accepted arms.
     trained_samples = {o.arm_id: int(o.samples_trained) for o in arm_outcomes}
     if all(o.dry_run for o in arm_outcomes):
         if len(set(trained_samples.values())) != 1:
             raise FactorialParityError(
                 f"Completed arms violated equal sample budget parity: {trained_samples}"
             )
-    else:
-        pos_counts = [v for v in trained_samples.values() if v > 0]
-        if len(pos_counts) != len(trained_samples):
-            raise FactorialParityError(
-                f"Completed live arms must have strictly positive samples_trained: {trained_samples}"
-            )
 
     by_arm_report: Dict[str, Dict[str, Any]] = {}
+    zero_accepted_arms: List[str] = []
+    zero_sample_arms: List[str] = []
     for o in arm_outcomes:
         agg = o.aggregate_eval()
         wr = float(agg["official_win_rate"])
@@ -893,22 +953,45 @@ def compute_factorial_2x2_report(
         win_delta_pp = 100.0 * (wr - anchor_wr)
         nt_win_delta_pp = 100.0 * (nt_wr - anchor_nt_wr)
         cap_delta_pp = 100.0 * (cap - anchor_cap)
-        samples_100k = max(1e-9, o.samples_trained / 100_000.0)
-        tot_usd = max(1e-9, float(o.total_usd))
+        actual_samples = int(o.samples_trained)
+        win_lift_per_100k = (
+            round(win_delta_pp / (actual_samples / 100_000.0), 3) if actual_samples > 0 else 0.0
+        )
+        tot_usd_val = float(o.total_usd)
+        win_lift_per_usd = round(win_delta_pp / tot_usd_val, 3) if tot_usd_val > 0.0 else 0.0
+        nt_win_lift_per_usd = round(nt_win_delta_pp / tot_usd_val, 3) if tot_usd_val > 0.0 else 0.0
+
+        arm_warnings: List[str] = []
+        zero_accepted = int(o.accepted_updates) == 0
+        if zero_accepted:
+            zero_accepted_arms.append(o.arm_id)
+            arm_warnings.append("WARN: 0 accepted updates — identical to anchor!")
+        if actual_samples <= 0:
+            zero_sample_arms.append(o.arm_id)
+            arm_warnings.append("WARN: actual_samples_trained=0 (no planned-budget fallback applied)")
 
         by_arm_report[o.arm_id] = {
             "arm_id": o.arm_id,
             "arm_name": o.arm_name,
             "factor_obs": o.factor_obs,
             "factor_bptt": int(o.factor_bptt),
-            "samples_trained": int(o.samples_trained),
+            "samples_trained": actual_samples,
+            "actual_samples_trained": actual_samples,
             "episodes_trained": int(o.episodes_trained),
+            "attempted_updates": int(o.attempted_updates),
+            "accepted_updates": int(o.accepted_updates),
+            "rollbacks": int(o.rollbacks),
+            "decisions_per_turn": (
+                round(float(o.decisions_per_turn), 3) if o.decisions_per_turn is not None else None
+            ),
+            "zero_accepted_updates": zero_accepted,
+            "warnings": arm_warnings,
             "wall_s": round(float(o.wall_s), 2),
             "cpu_wall_s": round(float(o.cpu_wall_s), 2),
             "gpu_wall_s": round(float(o.gpu_wall_s), 2),
             "cpu_usd": round(float(o.cpu_usd), 4),
             "gpu_usd": round(float(o.gpu_usd), 4),
-            "total_usd": round(float(o.total_usd), 4),
+            "total_usd": round(tot_usd_val, 4),
             "final_checkpoint": o.final_checkpoint,
             "val_explained_variance": round(float(o.val_explained_variance), 4),
             "val_cap_risk_auroc": round(float(o.val_cap_risk_auroc), 4),
@@ -921,9 +1004,9 @@ def compute_factorial_2x2_report(
                 "win_delta_vs_anchor_pp": round(win_delta_pp, 2),
                 "non_time_win_delta_vs_anchor_pp": round(nt_win_delta_pp, 2),
                 "cap_survival_delta_vs_anchor_pp": round(cap_delta_pp, 2),
-                "win_lift_pp_per_100k_samples": round(win_delta_pp / samples_100k, 3),
-                "win_lift_pp_per_usd": round(win_delta_pp / tot_usd, 3),
-                "non_time_win_lift_pp_per_usd": round(nt_win_delta_pp / tot_usd, 3),
+                "win_lift_pp_per_100k_samples": win_lift_per_100k,
+                "win_lift_pp_per_usd": win_lift_per_usd,
+                "non_time_win_lift_pp_per_usd": nt_win_lift_per_usd,
             },
             "cp_leak": int(agg["cp_leak"]),
             "dry_run": bool(o.dry_run),
@@ -1011,6 +1094,8 @@ def compute_factorial_2x2_report(
                 winner_by_dollar["efficiency"]["win_lift_pp_per_usd"] if winner_by_dollar else None
             ),
             "all_arms_zero_cp_leak": all(int(r["cp_leak"]) == 0 for r in by_arm_report.values()),
+            "zero_accepted_update_arms": zero_accepted_arms,
+            "zero_sample_arms": zero_sample_arms,
         },
     }
 
@@ -1027,18 +1112,58 @@ def render_factorial_markdown(report: Mapping[str, Any]) -> str:
         f"- **Winner (Equal-Dollar Efficiency):** Arm **`{report['selection']['winner_by_dollar_efficiency']}`** "
         f"(`{report['selection']['winner_by_dollar_win_lift_pp_per_usd']}` pp/$) | "
         f"**Winner (Equal-Sample):** Arm **`{report['selection']['winner_by_sample_efficiency']}`**",
-        "",
-        "## Per-Arm Performance, X-Ray Milestones & Equal-Dollar Efficiency",
-        "",
-        "| Arm | Obs | BPTT | Samples | Total $ (CPU/GPU) | OffWin% | NonTime% | CapSurv% | ΔWin (pp) | pp/100k | **pp/$** | NC T | Edu T | K/D | val_EV | CF PW% | cp_leak |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
+
+    # Surface zero-accepted-update (100% rollback) and zero-sample arms prominently so they never masquerade as trained
+    warn_lines: List[str] = []
+    for arm_id in ("A", "B", "C", "D"):
+        r = report["arms"][arm_id]
+        acc = int(r.get("accepted_updates", 0) or 0)
+        att = int(r.get("attempted_updates", 0) or 0)
+        rb = int(r.get("rollbacks", 0) or 0)
+        samp = int(r.get("actual_samples_trained", r.get("samples_trained", 0)) or 0)
+        if acc == 0:
+            warn_lines.append(
+                f"> **WARN: 0 accepted updates — identical to anchor!** "
+                f"Arm **{arm_id}** (`{r['arm_name']}`): accepted `{acc}/{att}` updates "
+                f"(rollbacks=`{rb}`, actual_samples_trained=`{samp:,}`)."
+            )
+        elif samp <= 0:
+            warn_lines.append(
+                f"> **WARN: actual_samples_trained=0** on Arm **{arm_id}** (`{r['arm_name']}`): "
+                "zero decisions recorded (planned sample budget was NOT substituted)."
+            )
+    if warn_lines:
+        lines.append("")
+        lines.extend(warn_lines)
+
+    lines.extend(
+        [
+            "",
+            "## Per-Arm Performance, X-Ray Milestones & Equal-Dollar Efficiency",
+            "",
+            "| Arm | Obs | BPTT | Updates (Acc/Att, RB) | Samples | Total $ (CPU/GPU) | OffWin% | NonTime% | CapSurv% | ΔWin (pp) | pp/100k | **pp/$** | NC T | Edu T | K/D | val_EV | CF PW% | cp_leak |",
+            "|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    dpt_values: List[float] = []
     for arm_id in ("A", "B", "C", "D"):
         r = report["arms"][arm_id]
         ev = r["eval"]
         ef = r["efficiency"]
+        acc = int(r.get("accepted_updates", 0) or 0)
+        att = int(r.get("attempted_updates", 0) or 0)
+        rb = int(r.get("rollbacks", 0) or 0)
+        upd_str = f"{acc}/{att} ({rb})" + (" WARN" if acc == 0 else "")
+        if r.get("decisions_per_turn") is not None:
+            try:
+                dpt_val = float(r["decisions_per_turn"])
+                if math.isfinite(dpt_val) and dpt_val > 0.0:
+                    dpt_values.append(dpt_val)
+            except (TypeError, ValueError):
+                pass
         lines.append(
-            f"| **{arm_id}** | {r['factor_obs']} | {r['factor_bptt']} | {r['samples_trained']:,} | "
+            f"| **{arm_id}** | {r['factor_obs']} | {r['factor_bptt']} | {upd_str} | {r['samples_trained']:,} | "
             f"${r['total_usd']:.2f} (${r['cpu_usd']:.2f}/${r['gpu_usd']:.2f}) | "
             f"{100*ev['official_win_rate']:.1f}% | {100*ev['non_time_win_rate']:.1f}% | "
             f"{100*ev['cap_survival_rate']:.1f}% | {ef['win_delta_vs_anchor_pp']:+.1f} | "
@@ -1055,7 +1180,33 @@ def render_factorial_markdown(report: Mapping[str, Any]) -> str:
             f"| `{metric_name}` | {vals['A']:.3f} | {vals['B']:.3f} | {vals['C']:.3f} | {vals['D']:.3f} | "
             f"{vals['obs_main_effect']:+.3f} | {vals['bptt_main_effect']:+.3f} | {vals['interaction_effect']:+.3f} |"
         )
-    lines.append("")
+
+    bptt_k = int(report.get("parity_audit", {}).get("bptt_treatment_steps", 8) or 8)
+    if dpt_values:
+        mean_dpt = sum(dpt_values) / len(dpt_values)
+        est_turns = bptt_k / mean_dpt
+        bptt_turn_note = (
+            f"`BPTT={bptt_k} decisions` spans approximately **`{est_turns:.2f}` Civ V turns** "
+            f"at empirical `{mean_dpt:.2f}` decisions/turn (measured in policy decisions, not whole turns)."
+        )
+    else:
+        bptt_turn_note = (
+            f"`BPTT={bptt_k} decisions` is measured in policy decisions rather than whole Civ V turns "
+            f"(empirical `decisions/turn` not present in telemetry; at typical ~10–25 decisions/turn in BNW, "
+            f"`BPTT={bptt_k} decisions` spans ~`{bptt_k / 25.0:.2f}–{bptt_k / 10.0:.2f}` game turns)."
+        )
+    lines.extend(
+        [
+            "",
+            "## Methodology Notes (BPTT Turn Span & 2nd-Panel Confirmation)",
+            "",
+            f"- **BPTT Horizon in Civ V Turns:** {bptt_turn_note}",
+            "- **Shortlist & 2nd-Panel Confirmation Gate:** This 2×2 factorial shortlists a winning candidate only. "
+            "Before promotion, confirm the shortlisted candidate on an independent **2nd-panel matched evaluation** "
+            "against **both** the frozen parent anchor and the current champion (`Arm D`).",
+            "",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -1286,16 +1437,38 @@ def parse_live_arm_outcome(
     val_auroc: Optional[float] = None
     val_brier: Optional[float] = None
     val_cf_pw: Optional[float] = None
+    dpt_samples: List[float] = []
+    hist_rollbacks = 0
 
     for rec in history:
+        if bool(rec.get("rolled_back", False)) or str(rec.get("decision", "")).lower() == "rollback":
+            hist_rollbacks += 1
         tel = rec.get("telemetry") if isinstance(rec.get("telemetry"), Mapping) else rec
         if not isinstance(tel, Mapping):
             continue
-        samples_trained += int(tel.get("decisions", tel.get("samples", 0)) or 0)
+        rec_dec = int(tel.get("decisions", tel.get("samples", 0)) or 0)
+        samples_trained += rec_dec
         episodes_trained += int(tel.get("games_completed", tel.get("episodes", 0)) or 0)
         cpu_wall_s += float(tel.get("actor_wall_s", tel.get("collect_wall_s", 0.0)) or 0.0)
         gpu_wall_s += float(tel.get("train_wall_s", tel.get("gpu_wall_s", 0.0)) or 0.0)
         train_cp_leak += max(0, int(tel.get("cp_leak", 0) or 0))
+        dpt_raw = tel.get("decisions_per_turn", rec.get("decisions_per_turn"))
+        if dpt_raw is not None:
+            try:
+                dpt_f = float(dpt_raw)
+                if math.isfinite(dpt_f) and dpt_f > 0.0:
+                    dpt_samples.append(dpt_f)
+            except (TypeError, ValueError):
+                pass
+        else:
+            turns_raw = tel.get("total_turns", tel.get("turns"))
+            if turns_raw is not None and rec_dec > 0:
+                try:
+                    turns_f = float(turns_raw)
+                    if math.isfinite(turns_f) and turns_f > 0.0:
+                        dpt_samples.append(float(rec_dec) / turns_f)
+                except (TypeError, ValueError):
+                    pass
         if tel.get("val_explained_variance") is not None:
             val_ev = float(tel["val_explained_variance"])
         if tel.get("val_cap_risk_auroc") is not None:
@@ -1304,6 +1477,33 @@ def parse_live_arm_outcome(
             val_brier = float(tel["val_win_brier"])
         if tel.get("val_cf_pairwise_acc") is not None:
             val_cf_pw = float(tel["val_cf_pairwise_acc"])
+
+    if not dpt_samples and manifest.get("decisions_per_turn") is not None:
+        try:
+            mf_dpt = float(manifest["decisions_per_turn"])
+            if math.isfinite(mf_dpt) and mf_dpt > 0.0:
+                dpt_samples.append(mf_dpt)
+        except (TypeError, ValueError):
+            pass
+
+    hist_attempted = len(history)
+    hist_accepted = max(0, hist_attempted - hist_rollbacks)
+    if "accepted_updates" in manifest or "accepted_steps" in manifest:
+        accepted_updates = int(
+            manifest.get("accepted_updates", manifest.get("accepted_steps", 0)) or 0
+        )
+    else:
+        accepted_updates = hist_accepted
+    if "rollbacks" in manifest:
+        rollbacks = int(manifest.get("rollbacks", 0) or 0)
+    else:
+        rollbacks = hist_rollbacks
+    attempted_updates = max(
+        int(manifest.get("iteration", 0) or 0),
+        accepted_updates + rollbacks,
+        hist_attempted,
+    )
+    decisions_per_turn = (sum(dpt_samples) / len(dpt_samples)) if dpt_samples else None
 
     # Also inspect latest iter_*/metrics.json (written by fc_real_bnw_rl.py) for offline_val metrics & train elapsed_s
     metrics_files = sorted(train_arm_dir.glob("iter_*/metrics.json"))
@@ -1329,10 +1529,9 @@ def parse_live_arm_outcome(
                     val_cf_pw = float(ov[cfk])
                     break
 
-    if samples_trained <= 0:
-        samples_trained = int(arm.sample_budget_decisions)
-    if episodes_trained <= 0:
-        episodes_trained = int(arm.sample_budget_episodes)
+    # NEVER silently substitute planned sample/episode budgets when actual recorded counts are 0!
+    samples_trained = max(0, int(samples_trained))
+    episodes_trained = max(0, int(episodes_trained))
 
     eval_cells, parsed_eval_wall_s = parse_eval_dir_to_cells(
         eval_arm_dir,
@@ -1392,12 +1591,95 @@ def parse_live_arm_outcome(
         eval_cells=eval_cells,
         cp_leak=train_cp_leak,
         dry_run=False,
+        attempted_updates=attempted_updates,
+        accepted_updates=accepted_updates,
+        rollbacks=rollbacks,
+        decisions_per_turn=decisions_per_turn,
     )
 
 
 # ============================================================================
-# 5. Orchestrator Entrypoint (`--dry-run` vs Guarded Live Execution)
+# 5. Locking, Strict Resume, Balanced Sharding & Orchestrator Entrypoint
 # ============================================================================
+
+@contextlib.contextmanager
+def arm_file_lock(out_dir: Union[str, Path], arm_id: str) -> Iterator[Path]:
+    """Acquire an exclusive non-blocking POSIX flock on `out_dir/.arm_<arm_id>.lock`."""
+    lock_path = Path(out_dir) / f".arm_{arm_id}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fp = open(lock_path, "a+", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError(
+                f"Arm {arm_id} is already locked by another running process ({lock_path})"
+            ) from exc
+        try:
+            fp.seek(0)
+            fp.truncate(0)
+            fp.write(f"pid={os.getpid()} arm={arm_id} ts={time.time():.3f}\n")
+            fp.flush()
+        except OSError:
+            pass
+        yield lock_path
+    finally:
+        try:
+            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        fp.close()
+
+
+def is_eval_complete(eval_dir: Union[str, Path], expected_eval_games: int) -> bool:
+    """Strictly verify eval completion via `eval_summary.json` with `n_games >= expected_eval_games`.
+
+    Never accepts bare or partial `eval_games.jsonl` without a complete `eval_summary.json`.
+    """
+    summary_p = Path(eval_dir) / "eval_summary.json"
+    if not summary_p.is_file():
+        return False
+    try:
+        summary = json.loads(summary_p.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(summary, Mapping):
+        return False
+    raw_n = summary.get("n_games")
+    if raw_n is None:
+        raw_n = summary.get("total_games", 0)
+    try:
+        n_games = int(raw_n or 0)
+    except (TypeError, ValueError):
+        return False
+    return n_games >= max(1, int(expected_eval_games))
+
+
+def shard_cpu_vms_balanced(
+    all_vms: Sequence[str],
+    arms: Sequence[FactorialArmSpec],
+) -> Tuple[Dict[str, str], List[str]]:
+    """Assign exact equal-size contiguous CPU VM shards to every arm (e.g., 14 VMs -> 3/3/3/3 + 2 spares)."""
+    clean_vms = [v.strip() for v in all_vms if str(v).strip() and not str(v).strip().isdigit()]
+    n_arms = len(arms)
+    if n_arms <= 0 or not clean_vms:
+        return {}, []
+    if len(clean_vms) < n_arms:
+        raise FactorialParityError(
+            f"Cannot shard {len(clean_vms)} named CPU VMs across {n_arms} parallel arms without collision"
+        )
+    per_arm = len(clean_vms) // n_arms
+    arm_vm_shards: Dict[str, str] = {}
+    for idx, a in enumerate(arms):
+        shard = clean_vms[idx * per_arm : (idx + 1) * per_arm]
+        arm_vm_shards[a.arm_id] = ",".join(shard)
+    spare_vms = list(clean_vms[n_arms * per_arm :])
+    shard_counts = {
+        aid: len([v for v in vms_csv.split(",") if v]) for aid, vms_csv in arm_vm_shards.items()
+    }
+    if len(set(shard_counts.values())) != 1 or next(iter(shard_counts.values())) != per_arm:
+        raise FactorialParityError(f"Unbalanced parallel CPU VM sharding across arms: {shard_counts}")
+    return arm_vm_shards, spare_vms
 
 def run_factorial_2x2(
     cfg: SharedFactorialConfig,
@@ -1422,6 +1704,34 @@ def run_factorial_2x2(
     resolved_cfg = dataclasses.replace(cfg, frozen_anchor_sha256=str(anchor_info["sha256"]))
     arms = build_factorial_2x2_arms(resolved_cfg)
     parity_audit = assert_arm_config_parity(arms)
+
+    # Pre-compute balanced parallel CPU VM sharding & matched GPU assignments when parallel_arms=True
+    arm_vm_shards: Dict[str, str] = {}
+    spare_cpu_vms: List[str] = []
+    eff_arms_by_id: Dict[str, FactorialArmSpec] = {a.arm_id: a for a in arms}
+    if parallel_arms and len(arms) > 1:
+        all_vms = [v.strip() for v in resolved_cfg.cpu_vms.split(",") if v.strip()]
+        arm_vm_shards, spare_cpu_vms = shard_cpu_vms_balanced(all_vms, arms)
+        gpu_map = dict(arm_gpu_overrides or {})
+        for idx, a in enumerate(arms):
+            eff_vms_str = arm_vm_shards.get(a.arm_id, "") or a.cpu_vms
+            _, eff_cnt = resolve_cpu_vms_spec(eff_vms_str, a.cpu_vm_count)
+            if gpu_map:
+                eff_gpu = gpu_map.get(a.arm_id, resolved_cfg.gpu_vm)
+                eff_shared_q = bool(resolved_cfg.shared_gpu_queue)
+            elif resolved_cfg.shared_gpu_queue:
+                eff_gpu = resolved_cfg.gpu_vm
+                eff_shared_q = True
+            else:
+                eff_gpu = "burst_l4" if idx > 0 else resolved_cfg.gpu_vm
+                eff_shared_q = False
+            eff_arms_by_id[a.arm_id] = dataclasses.replace(
+                a,
+                cpu_vms=eff_vms_str,
+                cpu_vm_count=max(1, eff_cnt),
+                gpu_vm=eff_gpu,
+                shared_gpu_queue=eff_shared_q,
+            )
 
     if dry_run:
         anchor_outcome, arm_outcomes = simulate_dry_run_anchor_and_arms(
@@ -1453,6 +1763,11 @@ def run_factorial_2x2(
         train_root = out_p / "train"
         eval_root = out_p / "eval"
         anchor_eval_dir = eval_root / "frozen_dev_anchor"
+        expected_eval_games = (
+            len(resolved_cfg.difficulties)
+            * len(resolved_cfg.maps)
+            * int(resolved_cfg.eval_seeds_per_cell)
+        )
         anchor_eval_cmd = build_arm_eval_command(
             arms[0],
             checkpoint_path=resolved_cfg.frozen_anchor_cvfc,
@@ -1460,10 +1775,14 @@ def run_factorial_2x2(
             tag="frozen_dev_anchor",
             out_subdir="frozen_dev_anchor",
         )
-        train_cmds = {a.arm_id: build_arm_train_command(a, run_dir=train_root) for a in arms}
+
+        train_cmds = {
+            a.arm_id: build_arm_train_command(eff_arms_by_id[a.arm_id], run_dir=train_root)
+            for a in arms
+        }
         planned_eval_cmds = {
             a.arm_id: build_arm_eval_command(
-                a,
+                eff_arms_by_id[a.arm_id],
                 checkpoint_path=str(train_root / a.arm_name / "checkpoints" / f"pi_{a.n_rl_iters:04d}.cvfc"),
                 eval_out_dir=eval_root,
             )
@@ -1475,15 +1794,18 @@ def run_factorial_2x2(
                     "anchor_eval": anchor_eval_cmd,
                     "train": train_cmds,
                     "eval": planned_eval_cmds,
-                    "eval_env": {a.arm_id: build_arm_eval_env(a) for a in arms},
+                    "eval_env": {a.arm_id: build_arm_eval_env(eff_arms_by_id[a.arm_id]) for a in arms},
+                    "parallel_arms": bool(parallel_arms),
+                    "arm_vm_shards": arm_vm_shards,
+                    "spare_cpu_vms": spare_cpu_vms,
                 },
                 indent=2,
             ),
             encoding="utf-8",
         )
 
-        # 1. Evaluate frozen anchor baseline if not already evaluated in eval_root/frozen_dev_anchor
-        if not (anchor_eval_dir / "eval_summary.json").is_file() and not (anchor_eval_dir / "eval_games.jsonl").is_file():
+        # 1. Evaluate frozen anchor baseline unless eval_summary.json verifies >= expected_eval_games
+        if not is_eval_complete(anchor_eval_dir, expected_eval_games):
             rc_a = run_with_env(anchor_eval_cmd, build_arm_eval_env(arms[0]))
             if rc_a != 0:
                 raise RuntimeError(f"Frozen anchor evaluation failed with rc={rc_a}")
@@ -1515,92 +1837,81 @@ def run_factorial_2x2(
             dry_run=False,
         )
 
-        # 2. Train & evaluate each arm (in parallel when parallel_arms=True, with automatic resume of completed arms)
-        def _run_single_arm(arm: FactorialArmSpec, arm_cpu_vms: str = "", arm_gpu_vm: str = "") -> FactorialArmOutcome:
-            train_arm_dir = train_root / arm.arm_name
-            eval_arm_dir = eval_root / arm.arm_name
-            eval_done = (eval_arm_dir / "eval_summary.json").is_file() or (eval_arm_dir / "eval_games.jsonl").is_file()
-            manifest_p = train_arm_dir / "manifest.json"
-            train_done = False
-            if manifest_p.is_file():
-                try:
-                    m_obj = json.loads(manifest_p.read_text(encoding="utf-8"))
-                    train_done = str(m_obj.get("status", "")).lower() in ("completed", "done") and int(m_obj.get("iteration", 0)) >= int(arm.n_rl_iters)
-                except Exception:
-                    train_done = False
-
-            eff_arm = arm
-            if arm_cpu_vms or arm_gpu_vm:
-                eff_vms_str = arm_cpu_vms or arm.cpu_vms
-                eff_cnt = len([v for v in eff_vms_str.split(",") if v.strip()]) if eff_vms_str else arm.cpu_vm_count
-                eff_arm = dataclasses.replace(
-                    arm,
-                    cpu_vms=eff_vms_str,
-                    cpu_vm_count=max(1, eff_cnt),
-                    gpu_vm=arm_gpu_vm or arm.gpu_vm,
+        # 2. Train & evaluate each arm (with atomic per-arm flock and strict eval_summary.json resume check)
+        def _run_single_arm(eff_arm: FactorialArmSpec) -> FactorialArmOutcome:
+            with arm_file_lock(out_p, eff_arm.arm_id):
+                train_arm_dir = train_root / eff_arm.arm_name
+                eval_arm_dir = eval_root / eff_arm.arm_name
+                arm_expected_games = (
+                    len(eff_arm.difficulties)
+                    * len(eff_arm.maps)
+                    * int(eff_arm.eval_seeds_per_cell)
                 )
+                eval_done = is_eval_complete(eval_arm_dir, arm_expected_games)
+                manifest_p = train_arm_dir / "manifest.json"
+                train_done = False
+                if manifest_p.is_file():
+                    try:
+                        m_obj = json.loads(manifest_p.read_text(encoding="utf-8"))
+                        train_done = (
+                            str(m_obj.get("status", "")).lower() in ("completed", "done")
+                            and int(m_obj.get("iteration", 0)) >= int(eff_arm.n_rl_iters)
+                        )
+                    except Exception:
+                        train_done = False
 
-            train_wall_s = 0.0
-            if not train_done:
-                arm_train_cmd = build_arm_train_command(eff_arm, run_dir=train_root)
-                t_tr0 = time.monotonic()
-                rc_t = run_with_env(arm_train_cmd, None)
-                train_wall_s = time.monotonic() - t_tr0
-                if rc_t != 0:
-                    raise RuntimeError(f"Training failed for arm {arm.arm_id} ({arm.arm_name}) with rc={rc_t}")
+                train_wall_s = 0.0
+                if not train_done:
+                    arm_train_cmd = build_arm_train_command(eff_arm, run_dir=train_root)
+                    t_tr0 = time.monotonic()
+                    rc_t = run_with_env(arm_train_cmd, None)
+                    train_wall_s = time.monotonic() - t_tr0
+                    if rc_t != 0:
+                        raise RuntimeError(
+                            f"Training failed for arm {eff_arm.arm_id} ({eff_arm.arm_name}) with rc={rc_t}"
+                        )
 
-            final_ckpt = resolve_live_final_checkpoint(
-                train_arm_dir,
-                fallback_cvfc=str(train_arm_dir / "checkpoints" / f"pi_{arm.n_rl_iters:04d}.cvfc"),
-            )
-            eval_wall_s = 0.0
-            if not eval_done:
-                eval_cmd = build_arm_eval_command(
+                final_ckpt = resolve_live_final_checkpoint(
+                    train_arm_dir,
+                    fallback_cvfc=str(
+                        train_arm_dir / "checkpoints" / f"pi_{eff_arm.n_rl_iters:04d}.cvfc"
+                    ),
+                )
+                eval_wall_s = 0.0
+                if not eval_done:
+                    eval_cmd = build_arm_eval_command(
+                        eff_arm,
+                        checkpoint_path=final_ckpt,
+                        eval_out_dir=eval_root,
+                    )
+                    t_ev0 = time.monotonic()
+                    rc_e = run_with_env(eval_cmd, build_arm_eval_env(eff_arm))
+                    eval_wall_s = time.monotonic() - t_ev0
+                    if rc_e != 0:
+                        raise RuntimeError(
+                            f"Evaluation failed for arm {eff_arm.arm_id} ({eff_arm.arm_name}) with rc={rc_e}"
+                        )
+
+                return parse_live_arm_outcome(
+                    resolved_cfg,
                     eff_arm,
-                    checkpoint_path=final_ckpt,
-                    eval_out_dir=eval_root,
+                    train_arm_dir=train_arm_dir,
+                    eval_arm_dir=eval_arm_dir,
+                    final_checkpoint=final_ckpt,
+                    measured_train_wall_s=train_wall_s,
+                    measured_eval_wall_s=eval_wall_s,
                 )
-                t_ev0 = time.monotonic()
-                rc_e = run_with_env(eval_cmd, build_arm_eval_env(eff_arm))
-                eval_wall_s = time.monotonic() - t_ev0
-                if rc_e != 0:
-                    raise RuntimeError(f"Evaluation failed for arm {arm.arm_id} ({arm.arm_name}) with rc={rc_e}")
-
-            return parse_live_arm_outcome(
-                resolved_cfg,
-                arm,
-                train_arm_dir=train_arm_dir,
-                eval_arm_dir=eval_arm_dir,
-                final_checkpoint=final_ckpt,
-                measured_train_wall_s=train_wall_s,
-                measured_eval_wall_s=eval_wall_s,
-            )
 
         arm_outcomes = []
         if parallel_arms and len(arms) > 1:
             from concurrent.futures import ThreadPoolExecutor
-            all_vms = [v.strip() for v in resolved_cfg.cpu_vms.split(",") if v.strip()]
-            n_arms = len(arms)
-            arm_vm_shards: Dict[str, str] = {}
-            if len(all_vms) >= n_arms:
-                for idx, a in enumerate(arms):
-                    shard = all_vms[idx::n_arms]
-                    arm_vm_shards[a.arm_id] = ",".join(shard)
-            gpu_map = dict(arm_gpu_overrides or {})
-            with ThreadPoolExecutor(max_workers=n_arms) as pool:
-                futs = [
-                    pool.submit(
-                        _run_single_arm,
-                        a,
-                        arm_vm_shards.get(a.arm_id, ""),
-                        gpu_map.get(a.arm_id, "burst_l4" if idx > 0 else resolved_cfg.gpu_vm),
-                    )
-                    for idx, a in enumerate(arms)
-                ]
+
+            with ThreadPoolExecutor(max_workers=len(arms)) as pool:
+                futs = [pool.submit(_run_single_arm, eff_arms_by_id[a.arm_id]) for a in arms]
                 arm_outcomes = [f.result() for f in futs]
         else:
             for arm in arms:
-                arm_outcomes.append(_run_single_arm(arm))
+                arm_outcomes.append(_run_single_arm(eff_arms_by_id[arm.arm_id]))
 
     report = compute_factorial_2x2_report(
         resolved_cfg,
@@ -1612,16 +1923,23 @@ def run_factorial_2x2(
     )
     report["planned_commands"] = {
         a.arm_id: {
-            "train": build_arm_train_command(a, run_dir=out_p / "train"),
+            "train": build_arm_train_command(eff_arms_by_id[a.arm_id], run_dir=out_p / "train"),
             "eval": build_arm_eval_command(
-                a,
+                eff_arms_by_id[a.arm_id],
                 checkpoint_path=str(out_p / "train" / a.arm_name / "checkpoints" / f"pi_{a.n_rl_iters:04d}.cvfc"),
                 eval_out_dir=out_p / "eval",
             ),
-            "eval_env": build_arm_eval_env(a),
+            "eval_env": build_arm_eval_env(eff_arms_by_id[a.arm_id]),
         }
         for a in arms
     }
+    if parallel_arms:
+        report["parallel_sharding"] = {
+            "arm_vm_shards": arm_vm_shards,
+            "spare_cpu_vms": spare_cpu_vms,
+            "arm_gpus": {a.arm_id: eff_arms_by_id[a.arm_id].gpu_vm for a in arms},
+            "shared_gpu_queue": {a.arm_id: eff_arms_by_id[a.arm_id].shared_gpu_queue for a in arms},
+        }
 
     report_json = json.dumps(report, indent=2)
     report_md = render_factorial_markdown(report)
@@ -1654,17 +1972,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=DEFAULT_BPTT_BURN_IN,
         help="R2D2 no-grad burn-in turns for BPTT treatment Arms C & D (default 4; Arms A & B use 0)",
     )
-    ap.add_argument("--sample-budget-decisions", type=int, default=360_000)
-    ap.add_argument("--sample-budget-episodes", type=int, default=288)
+    ap.add_argument("--sample-budget-decisions", type=int, default=DEFAULT_SAMPLE_BUDGET_DECISIONS)
+    ap.add_argument("--sample-budget-episodes", type=int, default=DEFAULT_SAMPLE_BUDGET_EPISODES)
     ap.add_argument(
         "--n-rl-iters",
         "--n-iters",
         dest="n_rl_iters",
         type=int,
-        default=2,
-        help="Online RL iterations per arm (default 2)",
+        default=DEFAULT_N_RL_ITERS,
+        help=f"Online RL iterations per arm (default {DEFAULT_N_RL_ITERS})",
     )
     ap.add_argument("--games-per-vm", type=int, default=DEFAULT_GAMES_PER_VM)
+    ap.add_argument("--lr", type=float, default=DEFAULT_LR, help=f"Learner learning rate (default {DEFAULT_LR:g})")
+    ap.add_argument(
+        "--anchor-mode",
+        choices=("moving_prev", "dual_anchor"),
+        default=DEFAULT_ANCHOR_MODE,
+        help=f"Online RL KL anchor mode (default {DEFAULT_ANCHOR_MODE})",
+    )
+    ap.add_argument(
+        "--frozen-ref-cvfc",
+        default="",
+        help="Optional frozen ref .cvfc for dual_anchor (defaults to --anchor-cvfc)",
+    )
+    ap.add_argument(
+        "--curriculum-stage",
+        default=DEFAULT_CURRICULUM_STAGE,
+        help=f"Initial curriculum stage forwarded to fc_online_rl.py (default {DEFAULT_CURRICULUM_STAGE})",
+    )
+    ap.add_argument(
+        "--min-t100-cities",
+        type=float,
+        default=DEFAULT_MIN_T100_CITIES,
+        help=f"Inner kill-switch floor on T100 cities (default {DEFAULT_MIN_T100_CITIES})",
+    )
     ap.add_argument("--train-seed-base", type=int, default=1_850_001)
     ap.add_argument("--eval-seed-base", type=int, default=940_001)
     ap.add_argument("--eval-seeds-per-cell", type=int, default=3)
@@ -1680,6 +2021,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=DEFAULT_GPU_VM,
         help="GPU learner VM name forwarded to fc_online_rl.py run (e.g. civ5-rl-gpu-v2 or civ5-rl-learner)",
     )
+    gpu_q = ap.add_mutually_exclusive_group()
+    gpu_q.add_argument(
+        "--shared-gpu-queue",
+        dest="shared_gpu_queue",
+        action="store_true",
+        help="Serialize parallel arm GPU steps on the single matched --gpu-vm (default: enabled)",
+    )
+    gpu_q.add_argument(
+        "--no-shared-gpu-queue",
+        dest="shared_gpu_queue",
+        action="store_false",
+        help="Disable shared GPU queue and use per-arm GPU lanes when --parallel-arms is set",
+    )
+    ap.set_defaults(shared_gpu_queue=DEFAULT_SHARED_GPU_QUEUE)
     ap.add_argument("--v25-bin", default=DEFAULT_BINARY_V25_3, help="Binary path for L=64 (v25_3) Arms A & C")
     ap.add_argument(
         "--v26-bin",
@@ -1716,12 +2071,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         experiment_id=str(args.experiment_id),
         frozen_anchor_cvfc=str(args.anchor_cvfc),
         frozen_anchor_sha256=str(args.anchor_sha256),
+        anchor_mode=str(args.anchor_mode),
+        frozen_ref_cvfc=str(args.frozen_ref_cvfc),
+        curriculum_stage=str(args.curriculum_stage),
+        min_t100_cities=float(args.min_t100_cities),
         bptt_treatment_steps=int(args.bptt_steps),
         bptt_burn_in=int(args.bptt_burn_in),
         sample_budget_decisions=int(args.sample_budget_decisions),
         sample_budget_episodes=int(args.sample_budget_episodes),
         n_rl_iters=int(args.n_rl_iters),
         games_per_vm=int(args.games_per_vm),
+        lr=float(args.lr),
         train_seed_base=int(args.train_seed_base),
         eval_seed_base=int(args.eval_seed_base),
         eval_seeds_per_cell=int(args.eval_seeds_per_cell),
@@ -1729,6 +2089,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cpu_vm_count=eff_cpu_cnt,
         cpu_vms=cpu_vms_arg,
         gpu_vm=str(args.gpu_vm),
+        shared_gpu_queue=bool(args.shared_gpu_queue),
         binary_v25_3=str(args.v25_bin),
         binary_v26_varlen=str(args.v26_bin),
         cpu_vm_spot_usd_per_hr=float(args.cpu_spot_usd_hr),

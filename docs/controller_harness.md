@@ -13,7 +13,7 @@
 Additional durable runtime files:
 - `runs/claims/<vm>.json` — atomic `flock` VM/GPU leases (`claim|release|renew|list|purge`).
 - `runs/candidates.jsonl` — compaction-proof promotion queue (`enqueue|transition|queue`, with stale running-gate reaping).
-- `runs/budget_state.json` & `runs/BUDGET_HALT.lock` — single-source budget state (`total_budget_usd=750.0`, `reserve_floor_usd=50.0`).
+- `runs/budget_state.json` & `runs/BUDGET_HALT.lock` — single-source budget state (`total_budget_usd=750.0`, `reserve_floor_usd=20.0`).
 - `experiments/hypotheses.jsonl` — institutional memory of `DEAD_END` tags (checked optionally on enqueue).
 
 ---
@@ -22,7 +22,7 @@ Additional durable runtime files:
 
 1. **Pure Infra Guard (`scripts/fc_controller_harness.py`):**
    - **Zero LLM calls, zero mid-flight tmux injections, zero spinner-scraping kills.**
-   - Single-source budget enforcement (`$750` cap, `$50` reserve floor, writes `runs/budget_state.json` and `runs/BUDGET_HALT.lock`, auto-tears down managed worker VMs on halt; never touches `civ5-controller`).
+   - Single-source budget enforcement (`$750` cap, `$20` reserve floor, writes `runs/budget_state.json` and `runs/BUDGET_HALT.lock`, auto-tears down managed worker VMs on halt; never touches `civ5-controller`).
    - Orphan VM reaper (stops unclaimed `RUNNING` persistent workers and deletes unclaimed disposable burst/spot VMs after grace window).
    - Stale/dead-PID `flock` lease cleanup in `runs/claims/` and stale gate requeue in `runs/candidates.jsonl`.
    - Disk / shard pruner (`prune_stale_online_rl_shards` — preserves `.cvfc` checkpoints and JSON metadata, prunes old `.fct1`/`.npz` shards).

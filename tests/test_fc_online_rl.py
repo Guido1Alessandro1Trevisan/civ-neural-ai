@@ -955,6 +955,7 @@ def test_consecutive_rollback_counter_resets_on_accepted_step(tmp_path: Path) ->
         return online_rl.OnlineTelemetry(
             decisions=260_000,
             games_completed=40,
+            t100_cities=4.0,
             policy_entropy=0.10 if bad else 0.70,
         )
 
@@ -2610,6 +2611,381 @@ def test_l4_burst_candidates_prioritize_us_spot_zones_first() -> None:
         i for i, (z, _m, _r, sp) in enumerate(cands) if z == "asia-east1-a" and not sp
     )
     assert asia_od_idx >= len(us_spot_prefix)
+
+
+# ============================================================================
+# Agent Council P0 Fixes: Attribution, Decision Cap, Lease Heartbeat, Shared GPU
+# ============================================================================
+
+
+def test_p0_bug1a_iter1_anchor_attribution_and_iter2_effective_t100_floor(tmp_path: Path) -> None:
+    """Iter 1 skips pre-update anchor rollout attribution; iter >= 2 uses min(abs_floor, baseline - 0.35)."""
+    # 1. Direct evaluate_inner_kill_switch checks
+    # Iter 1: anchor has t100_cities=3.26 (< 3.50) and dow_rate=0.14 (> 0.10) -> MUST advance!
+    ks_iter1_ok = online_rl.evaluate_inner_kill_switch(
+        online_rl.OnlineTelemetry(
+            decisions=120_000,
+            games_completed=64,
+            cp_leak=0,
+            dow_rate=0.14,
+            t100_cities=3.26,
+            bankrupt_turns_delta=20.0,
+            prince_wr_drop_pp=12.0,
+            archipelago_wr_ratio=0.50,
+            val_max_sub_kl=0.04,
+            cum_kl_from_pi0=0.04,
+            policy_entropy=0.80,
+        ),
+        iteration=1,
+    )
+    assert ks_iter1_ok.tripped is False
+    assert ks_iter1_ok.action == "advance"
+    assert ks_iter1_ok.metrics.get("iter1_rollout_attribution_skipped") is True
+
+    # Iter 1 STILL trips on cp_leak > 0, post-update learner metrics, and NaN/Inf
+    assert online_rl.evaluate_inner_kill_switch({"cp_leak": 1, "t100_cities": 3.26}, iteration=1).tripped is True
+    assert online_rl.evaluate_inner_kill_switch({"cp_leak": 0, "val_max_sub_kl": 0.20, "t100_cities": 3.26}, iteration=1).tripped is True
+    assert online_rl.evaluate_inner_kill_switch({"cp_leak": 0, "cum_kl_from_pi0": 0.40, "t100_cities": 3.26}, iteration=1).tripped is True
+    assert online_rl.evaluate_inner_kill_switch({"cp_leak": 0, "policy_entropy": 0.10, "t100_cities": 3.26}, iteration=1).tripped is True
+    assert online_rl.evaluate_inner_kill_switch({"cp_leak": 0, "t100_cities": float("nan")}, iteration=1).tripped is True
+
+    # 2. End-to-end 3-iter lineage:
+    # Iter 1: anchor starts at t100_cities=3.26 (< 3.50) -> advances & records baseline 3.26
+    # Iter 2: candidate holds 3.26 -> effective floor = min(3.50, 3.26 - 0.35) = 2.91 -> advances!
+    # Iter 3: candidate regresses to 2.90 (< 2.91, > 0.35 drop) -> trips rollback!
+    pi0 = tmp_path / "pi_0000.cvfc"
+    pi0.write_bytes(b"A" * 2048)
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text("", encoding="utf-8")
+
+    t100_seq = {1: 3.26, 2: 3.26, 3: 2.90}
+
+    def collect_fn(it: int, _cur: Path, _mix: online_rl.CurriculumMix) -> online_rl.OnlineTelemetry:
+        return online_rl.OnlineTelemetry(
+            decisions=260_000,
+            games_completed=64,
+            cp_leak=0,
+            dow_rate=0.14 if it == 1 else 0.02,
+            t100_cities=t100_seq[it],
+            val_max_sub_kl=0.03,
+            policy_entropy=0.80,
+        )
+
+    def train_fn(
+        it: int, _init: Path, _anchor: Path, out_p: Path, tel: online_rl.OnlineTelemetry, _cfg: online_rl.OnlineRLConfig
+    ) -> Tuple[Path, online_rl.OnlineTelemetry]:
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(f"ITER_{it}_".encode("utf-8") + b"X" * 2048)
+        return out_p, tel
+
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="p0_bug1a",
+        init_cvfc=str(pi0),
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "candidates.jsonl",
+        ledger_path=ledger,
+        work_dir=tmp_path / "work",
+        max_iterations=3,
+        min_t100_cities=3.50,
+        dry_run=True,
+    )
+    lineage = online_rl.OnlineRLLineage(cfg, collect_batch_fn=collect_fn, train_step_fn=train_fn)
+    res = lineage.run()
+
+    assert res["iterations"] == 3
+    assert res["accepted_steps"] == 2  # iter 1 & iter 2 advance; iter 3 rolls back
+    assert res["rollbacks"] == 1
+    assert lineage.baseline_t100_cities == pytest.approx(3.26)
+    assert lineage.history[0]["decision"] == "advance"
+    assert lineage.history[1]["decision"] == "advance"
+    assert lineage.history[1]["kill_switch"]["metrics"]["effective_min_t100_cities"] == pytest.approx(2.91)
+    assert lineage.history[2]["decision"] == "rollback"
+    assert any("t100_cities(" in r for r in lineage.history[2]["kill_switch"]["reasons"])
+
+
+def test_p0_bug1b_t100_cities_never_defaults_to_4_preserves_zero_and_flags_missing(tmp_path: Path) -> None:
+    """Missing t100_cities returns None (never 4.0); 0.0 is preserved as real 0.0; iter>=2 flags missing."""
+    # 1. Default OnlineTelemetry leaves t100_cities as None (not 4.0)
+    assert online_rl.OnlineTelemetry().t100_cities is None
+
+    # 2. _default_collect_batch preserves None when omitted and 0.0 when explicitly zero
+    pi0 = tmp_path / "pi_0000.cvfc"
+    pi0.write_bytes(b"PI0")
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text("", encoding="utf-8")
+
+    for reported_val, expected_val in ((None, None), (0.0, 0.0)):
+        fleet = online_rl.SpotFleetManager(
+            owner=f"online_rl:t100_{reported_val}",
+            claims_dir=tmp_path / f"claims_{reported_val}",
+            vm_start_fn=lambda vm: (True, "10.0.0.1", ""),
+            vm_stop_fn=lambda _vm: True,
+        )
+        fleet.acquire_and_start_cpu_fleet(1, online_rl.DEFAULT_CPU_FLEET[:1])
+
+        def _make_run_cmd(val: Optional[float]):
+            def _run(cmd: List[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+                payload: Dict[str, Any] = {
+                    "decisions": 5000,
+                    "games_completed": 16,
+                    "cp_leak": 0,
+                    "dow_rate": 0.0,
+                    "rl_batch": "/remote/b.npz",
+                }
+                if val is not None:
+                    payload["t100_cities"] = val
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload) + "\n", stderr="")
+            return _run
+
+        cfg = online_rl.OnlineRLConfig(
+            lineage_id=f"t100_{reported_val}",
+            init_cvfc=str(pi0),
+            claims_dir=tmp_path / f"claims_{reported_val}",
+            queue_path=tmp_path / "q.jsonl",
+            ledger_path=ledger,
+            work_dir=tmp_path / f"w_{reported_val}",
+            dry_run=False,
+        )
+        lin = online_rl.OnlineRLLineage(
+            cfg,
+            fleet=fleet,
+            run_cmd_fn=_make_run_cmd(reported_val),
+            enable_remote_staging=False,
+        )
+        tel = lin._default_collect_batch(2, pi0, lin.curriculum.current_mix())
+        fleet.stop_and_release_all()
+        if expected_val is None:
+            assert tel.t100_cities is None
+        else:
+            assert tel.t100_cities == pytest.approx(0.0)
+
+        # Evaluate iter 2 kill-switch: BOTH missing (None) and real 0.0 MUST NOT silently pass as 4.0!
+        ks = online_rl.evaluate_inner_kill_switch(tel, iteration=2)
+        assert ks.tripped is True
+        if expected_val is None:
+            assert ks.metrics["t100_cities"] is None
+            assert "missing_t100_cities" in ks.metrics.get("telemetry_warnings", [])
+            assert "missing_t100_cities" in ks.reasons
+        else:
+            assert ks.metrics["t100_cities"] == pytest.approx(0.0)
+            assert any("t100_cities(0.00<" in r for r in ks.reasons)
+
+
+def test_p0_bug2_max_decisions_per_update_deterministic_front_cap(tmp_path: Path) -> None:
+    """--max-decisions-per-update deterministically caps merged batch.npz from front preserving BPTT order."""
+    import numpy as np
+
+    # CLI & config parsing
+    ap = online_rl.build_arg_parser()
+    args_def = ap.parse_args(["run", "--dry-run"])
+    assert online_rl._config_from_args(args_def).max_decisions_per_update == 0
+    args_cap = ap.parse_args(["run", "--max-decisions-per-update", "250000", "--dry-run"])
+    assert online_rl._config_from_args(args_cap).max_decisions_per_update == 250_000
+
+    # Build 2 contiguous shards (6 rows each = 12 rows total) across 4 episodes of 3 turns each
+    def _write_contig_shard(path: Path, ep_ids: List[int], turns: List[int], dec_start: int) -> None:
+        n = len(ep_ids)
+        np.savez(
+            path,
+            episode_id=np.array(ep_ids, dtype=np.int64),
+            turn=np.array(turns, dtype=np.int32),
+            decision_id=np.arange(dec_start, dec_start + n, dtype=np.int64),
+            value=np.linspace(0.1, 0.9, n, dtype=np.float32),
+        )
+
+    s1 = tmp_path / "shard_0.npz"
+    s2 = tmp_path / "shard_1.npz"
+    _write_contig_shard(s1, [10, 10, 10, 11, 11, 11], [1, 2, 3, 1, 2, 3], dec_start=100)
+    _write_contig_shard(s2, [20, 20, 20, 21, 21, 21], [1, 2, 3, 1, 2, 3], dec_start=200)
+
+    # Uncapped merge leaves all 12 rows and omits decisions_capped_from
+    out_uncapped = tmp_path / "uncapped.npz"
+    meta_u = online_rl.merge_and_validate_npz_shards([s1, s2], out_uncapped, max_decisions=0)
+    assert meta_u["n_samples"] == 12
+    assert "decisions_capped_from" not in meta_u
+
+    # Capped merge at 7 slices deterministically from the front (preserving contiguous episode/turn prefix!)
+    out_cap_a = tmp_path / "capped_a.npz"
+    out_cap_b = tmp_path / "capped_b.npz"
+    meta_a = online_rl.merge_and_validate_npz_shards([s1, s2], out_cap_a, max_decisions=7)
+    meta_b = online_rl.merge_and_validate_npz_shards([s1, s2], out_cap_b, max_decisions=7)
+    assert meta_a["n_samples"] == 7
+    assert meta_a["decisions_capped_from"] == 12
+    assert meta_a["n_episodes"] == 3  # episodes 10, 11, and prefix of 20
+    assert meta_b["n_samples"] == 7
+    assert meta_b["decisions_capped_from"] == 12
+
+    with np.load(out_cap_a, allow_pickle=False) as za, np.load(out_cap_b, allow_pickle=False) as zb:
+        assert za["episode_id"].tolist() == [10, 10, 10, 11, 11, 11, 20]
+        assert za["turn"].tolist() == [1, 2, 3, 1, 2, 3, 1]
+        assert za["decision_id"].tolist() == [100, 101, 102, 103, 104, 105, 200]
+        assert np.array_equal(za["decision_id"], zb["decision_id"])
+
+
+def test_p0_bug3_background_lease_heartbeat_renews_and_stops_cleanly(tmp_path: Path) -> None:
+    """SpotFleetManager background daemon heartbeat renews active leases and stops cleanly on teardown."""
+    claims_dir = tmp_path / "claims"
+    fleet = online_rl.SpotFleetManager(
+        owner="online_rl:hb_test",
+        claims_dir=claims_dir,
+        lease_ttl_sec=600.0,
+        vm_start_fn=lambda vm: (True, "10.0.0.1", ""),
+        vm_stop_fn=lambda _vm: True,
+    )
+    fleet.acquire_and_start_cpu_fleet(1, online_rl.DEFAULT_CPU_FLEET[:1])
+    vm_name = next(iter(fleet.active_cpu_vms.keys()))
+    claim_file = claims_dir / f"{vm_name}.json"
+    initial_exp = float(json.loads(claim_file.read_text(encoding="utf-8"))["expires_ts"])
+
+    hb_thread = fleet.start_lease_heartbeat(interval_sec=0.05)
+    assert hb_thread.daemon is True
+    assert hb_thread.is_alive() is True
+
+    # Wait briefly for at least one renewal tick
+    deadline = time.monotonic() + 2.0
+    while fleet.lease_heartbeat_count < 1 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert fleet.lease_heartbeat_count >= 1
+    renewed_data = json.loads(claim_file.read_text(encoding="utf-8"))
+    assert float(renewed_data["expires_ts"]) >= initial_exp
+    assert "renewed_ts" in renewed_data
+
+    # Teardown MUST cleanly stop the heartbeat thread and release all leases
+    fleet.stop_and_release_all()
+    assert hb_thread.is_alive() is False
+    assert fc_lab_coord.list_active_claims(claims_dir) == {}
+
+
+def test_p0_bug4_shared_gpu_queue_acquires_only_around_train_and_respects_siblings(tmp_path: Path) -> None:
+    """--shared-gpu-queue holds GPU claim ONLY around train step, polls when busy, and respects sibling claims."""
+    ap = online_rl.build_arg_parser()
+    assert online_rl._config_from_args(ap.parse_args(["run", "--dry-run"])).shared_gpu_queue is False
+    assert online_rl._config_from_args(ap.parse_args(["run", "--shared-gpu-queue", "--dry-run"])).shared_gpu_queue is True
+
+    claims_dir = tmp_path / "claims"
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text("", encoding="utf-8")
+    pi0 = tmp_path / "pi_0000.cvfc"
+    pi0.write_bytes(b"P" * 2048)
+
+    started: List[str] = []
+    stopped: List[str] = []
+    events: List[Tuple[str, bool, Optional[str]]] = []
+
+    fleet = online_rl.SpotFleetManager(
+        owner="online_rl:arm_a",
+        claims_dir=claims_dir,
+        vm_start_fn=lambda vm: (started.append(vm.name) or True, "10.0.0.9", ""),
+        vm_stop_fn=lambda vm: (stopped.append(vm.name) or True),
+    )
+
+    def collect_fn(it: int, _cur: Path, _mix: online_rl.CurriculumMix) -> online_rl.OnlineTelemetry:
+        # During CPU rollout, shared GPU MUST NOT be claimed by arm_a!
+        active = fc_lab_coord.list_active_claims(claims_dir, purge_expired=False)
+        events.append((f"collect_{it}", "civ5-rl-learner" in active, fleet.active_gpu_vm["name"] if fleet.active_gpu_vm else None))
+        if it == 2:
+            # Simulate sibling holding civ5-rl-learner briefly, then releasing it while arm_a polls
+            assert fc_lab_coord.claim_resource(claims_dir, "civ5-rl-learner", owner="online_rl:arm_b", ttl_sec=600.0, pid=os.getpid()) is True
+
+            def _release_soon() -> None:
+                time.sleep(0.06)
+                fc_lab_coord.release_claim(claims_dir, "civ5-rl-learner", owner="online_rl:arm_b")
+
+            threading.Thread(target=_release_soon, daemon=True).start()
+        return online_rl.OnlineTelemetry(
+            decisions=260_000,
+            games_completed=32,
+            cp_leak=0,
+            dow_rate=0.01,
+            t100_cities=4.2,
+            val_max_sub_kl=0.03,
+            policy_entropy=0.80,
+        )
+
+    def train_fn(
+        it: int, _init: Path, _anchor: Path, out_p: Path, tel: online_rl.OnlineTelemetry, _cfg: online_rl.OnlineRLConfig
+    ) -> Tuple[Path, online_rl.OnlineTelemetry]:
+        active = fc_lab_coord.list_active_claims(claims_dir, purge_expired=False)
+        events.append((f"train_{it}", "civ5-rl-learner" in active, fleet.active_gpu_vm["name"] if fleet.active_gpu_vm else None))
+        assert active["civ5-rl-learner"]["owner"] == "online_rl:arm_a"
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(f"TRAIN_{it}_".encode("utf-8") + b"Q" * 2048)
+        return out_p, tel
+
+    # Hold a sibling CPU claim throughout arm_a's run -> arm_a final teardown MUST NOT stop civ5-rl-learner!
+    assert fc_lab_coord.claim_resource(claims_dir, "civ5-rl-exp3", owner="online_rl:arm_b", ttl_sec=600.0, pid=os.getpid()) is True
+
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="arm_a",
+        cpu_vms="civ5-rl-train-1",
+        gpu_vm="civ5-rl-learner",
+        shared_gpu_queue=True,
+        shared_gpu_poll_sec=0.02,
+        shared_gpu_wait_timeout_sec=5.0,
+        init_cvfc=str(pi0),
+        claims_dir=claims_dir,
+        queue_path=tmp_path / "candidates.jsonl",
+        ledger_path=ledger,
+        work_dir=tmp_path / "work_a",
+        max_iterations=2,
+        dry_run=False,
+    )
+    lin = online_rl.OnlineRLLineage(cfg, fleet=fleet, collect_batch_fn=collect_fn, train_step_fn=train_fn)
+    res = lin.run()
+    assert res["status"] == "completed"
+    assert res["accepted_steps"] == 2
+    assert events == [
+        ("collect_1", False, None),
+        ("train_1", True, "civ5-rl-learner"),
+        ("collect_2", False, None),
+        ("train_2", True, "civ5-rl-learner"),
+    ]
+    # GPU claim released, CPU VM stopped, but shared GPU NOT stopped because sibling arm_b is active!
+    assert "civ5-rl-train-1" in stopped
+    assert "civ5-rl-learner" not in stopped
+    assert "civ5-rl-learner" not in fc_lab_coord.list_active_claims(claims_dir)
+
+    # Now release sibling arm_b's claim and run a single-arm teardown -> civ5-rl-learner MUST be stopped!
+    fc_lab_coord.release_claim(claims_dir, "civ5-rl-exp3", owner="online_rl:arm_b")
+    stopped2: List[str] = []
+    fleet2 = online_rl.SpotFleetManager(
+        owner="online_rl:arm_last",
+        claims_dir=claims_dir,
+        vm_start_fn=lambda vm: (True, "10.0.0.9", ""),
+        vm_stop_fn=lambda vm: (stopped2.append(vm.name) or True),
+    )
+    cfg2 = online_rl.OnlineRLConfig(
+        lineage_id="arm_last",
+        cpu_vms="civ5-rl-train-1",
+        gpu_vm="civ5-rl-learner",
+        shared_gpu_queue=True,
+        shared_gpu_poll_sec=0.02,
+        init_cvfc=str(pi0),
+        claims_dir=claims_dir,
+        queue_path=tmp_path / "candidates.jsonl",
+        ledger_path=ledger,
+        work_dir=tmp_path / "work_last",
+        max_iterations=1,
+        dry_run=False,
+    )
+    def train_fn2(
+        _it: int, _i: Path, _a: Path, out_p: Path, tel: online_rl.OnlineTelemetry, _cf: online_rl.OnlineRLConfig
+    ) -> Tuple[Path, online_rl.OnlineTelemetry]:
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(b"Z" * 2048)
+        return out_p, tel
+
+    lin2 = online_rl.OnlineRLLineage(
+        cfg2,
+        fleet=fleet2,
+        collect_batch_fn=lambda _i, _c, _m: online_rl.OnlineTelemetry(decisions=260_000, games_completed=16, t100_cities=4.2),
+        train_step_fn=train_fn2,
+    )
+    res2 = lin2.run()
+    assert res2["status"] == "completed"
+    assert set(stopped2) == {"civ5-rl-train-1", "civ5-rl-learner"}
+    assert fc_lab_coord.list_active_claims(claims_dir) == {}
+
 
 
 

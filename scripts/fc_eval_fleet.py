@@ -54,6 +54,10 @@ DEFAULT_FLEET: Tuple[Tuple[str, str], ...] = (
     ("civ5-rl-big-w4n", "us-west4-b"),
     ("civ5-rl-big-e5n", "us-east5-b"),
     ("civ5-rl-big-s1n", "us-south1-b"),
+    ("civ5-rl-big-c3", "us-central1-f"),
+    ("civ5-rl-big-e2", "us-east1-d"),
+    ("civ5-rl-big-e4c", "us-east4-c"),
+    ("civ5-rl-big-w4c", "us-west4-c"),
 )
 
 VM_MACHINE_TYPES: Dict[str, str] = {
@@ -64,6 +68,10 @@ VM_MACHINE_TYPES: Dict[str, str] = {
     "civ5-rl-big-w4": "n2d-highcpu-128",
     "civ5-rl-big-e5": "n2d-highcpu-128",
     "civ5-rl-big-s1": "n2d-highcpu-128",
+    "civ5-rl-big-c3": "n2d-highcpu-128",
+    "civ5-rl-big-e2": "n2d-highcpu-128",
+    "civ5-rl-big-e4c": "n2d-highcpu-128",
+    "civ5-rl-big-w4c": "n2d-highcpu-128",
     "civ5-rl-exp3": "n2-highcpu-96",
     "civ5-rl-big-c1": "n2-highcpu-96",
     "civ5-rl-big-e1": "n2-highcpu-96",
@@ -118,6 +126,7 @@ FORWARDED_ENGINE_ENV_KEYS: Tuple[str, ...] = (
     "CIV5_FC_V24_RIVAL_OBS",
     "CIV5_FC_V25_NAVAL_ECON",
     "CIV5_FC_V25_SAFE_EMERG_SS",
+    "CIV5_FC_VARLEN_WORLD",
 )
 
 
@@ -1550,7 +1559,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--turns", type=int, default=360)
     ap.add_argument("--temp", type=float, default=0.0)
     ap.add_argument("--feat-schema", type=int, default=2)
-    ap.add_argument("--vms", type=int, default=3, help="Number of Spot VMs to run in parallel (default 3)")
+    ap.add_argument("--vms", default="3", help="Number of Spot VMs or comma-separated VM names to run in parallel (default 3)")
     ap.add_argument("--fleet-offset", type=int, default=0, help="Starting index into DEFAULT_FLEET (for disjoint parallel evals)")
     ap.add_argument("--workers-per-vm", type=int, default=96)
     ap.add_argument(
@@ -1654,8 +1663,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "seed_start": int(args.seed_start),
             "n_seeds": int(args.n_seeds),
             "seed_end": int(args.seed_start) + int(args.n_seeds) - 1,
-            "vms": int(args.vms),
-            "chunks": partition_seeds(args.seed_start, args.n_seeds, max(1, int(args.vms)), align=3),
+            "vms": len([x for x in str(args.vms).split(",") if x.strip()]) if not str(args.vms).strip().isdigit() else int(args.vms),
+            "chunks": partition_seeds(args.seed_start, args.n_seeds, max(1, len([x for x in str(args.vms).split(",") if x.strip()]) if not str(args.vms).strip().isdigit() else int(args.vms)), align=3),
             "stage1_diffs": stage1_diffs,
             "stage2_diffs": stage2_diffs,
             "maps": args.maps,
@@ -1681,9 +1690,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run_id = f"{int(time.time())}_{os.getpid()}"
     use_claims = (not args.no_claims) and bool(args.use_claims or args.claim_owner or args.claims_dir.is_dir())
     claim_owner = args.claim_owner or f"fc_eval_fleet:{args.tag}:{os.getpid()}"
+    raw_vms_str = str(args.vms).strip()
+    if raw_vms_str.isdigit():
+        eff_fleet = DEFAULT_FLEET
+        eff_vms_cnt = int(raw_vms_str)
+    else:
+        wanted = [x.strip() for x in raw_vms_str.split(",") if x.strip()]
+        fleet_by_name = {n: z for n, z in DEFAULT_FLEET}
+        eff_fleet = tuple((n, fleet_by_name.get(n, "us-central1-a")) for n in wanted)
+        eff_vms_cnt = len(eff_fleet)
     target_vms, claimed_vms, claim_owner = select_and_claim_vms(
-        fleet=DEFAULT_FLEET,
-        vms=args.vms,
+        fleet=eff_fleet,
+        vms=eff_vms_cnt,
         fleet_offset=args.fleet_offset,
         use_claims=use_claims,
         claims_dir=args.claims_dir,

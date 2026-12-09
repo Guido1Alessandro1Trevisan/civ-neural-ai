@@ -319,13 +319,17 @@ def test_fleet_exposes_all_14_spot_vms_and_v22_default() -> None:
         "civ5-rl-big-e5n",
         "civ5-rl-big-s1",
         "civ5-rl-big-s1n",
+        "civ5-rl-big-c3",
+        "civ5-rl-big-e2",
+        "civ5-rl-big-e4c",
+        "civ5-rl-big-w4c",
     }
-    assert len(fleet.DEFAULT_FLEET) == 14
+    assert len(fleet.DEFAULT_FLEET) == 18
     names = [name for name, _zone in fleet.DEFAULT_FLEET]
     zones = [zone for _name, zone in fleet.DEFAULT_FLEET]
     assert set(names) == expected_vms
-    assert len(set(names)) == 14
-    assert len(set(zones)) == 14
+    assert len(set(names)) == 18
+    assert len(set(zones)) == 18
     assert fleet.DEFAULT_BIN.endswith("civ5-headless-fc-pure-v22-avx2")
     assert "v21" not in fleet.DEFAULT_BIN
 
@@ -426,7 +430,7 @@ def test_fleet_claims_exhausted_starts_and_stops_zero_vms(
         )
     assert started == []
     assert stopped == []
-    assert len(coord.list_active_claims(claims_dir)) == 14
+    assert len(coord.list_active_claims(claims_dir)) == 18
 
 
 # ---------------------------------------------------------------------------
@@ -929,3 +933,67 @@ def test_backwards_curriculum_remote_run_job_cleans_dev_shm_on_timeout(tmp_path:
     shard_shm = shm_root / "bcurr_0"
     leaked = list(shard_shm.iterdir()) if shard_shm.exists() else []
     assert leaked == [], f"Leaked /dev/shm workdirs after TimeoutExpired: {leaked}"
+
+
+def test_infra_guard_p0_mid_reap_fresh_claim_and_gcloud_outage_resilience(tmp_path: Path) -> None:
+    """Verify live claim re-check mid-reap AND gcloud outage preserving orphan tracking across polls."""
+    runs = tmp_path / "runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    cfg = harness.HarnessConfig(
+        repo_dir=tmp_path,
+        ledger_path=runs / "lab_velocity_ledger.jsonl",
+        experiments_path=runs / "experiments.jsonl",
+        claims_dir=runs / "claims",
+        queue_path=runs / "candidates.jsonl",
+        state_path=runs / "harness_watchdog_state.json",
+        decisions_path=runs / "harness_decisions.jsonl",
+        orphan_vm_min_polls=2,
+        orphan_vm_grace_min=9.0,
+    )
+    t0 = 1_765_800_000.0
+    vms = [
+        {"name": "civ5-rl-exp2", "zone": "us-central1-a", "machineType": "n2d-highcpu-128", "status": "RUNNING"},
+        {"name": "civ5-rl-exp3", "zone": "us-central1-b", "machineType": "n2d-highcpu-128", "status": "RUNNING"},
+    ]
+    stopped: List[str] = []
+
+    # Poll 1: both VMs start orphan grace timer
+    harness.run_once(
+        cfg, now_ts=t0, list_vms_fn=lambda _c: vms,
+        stop_vm_fn=lambda _c, n, _z: (stopped.append(n) or True),
+        alive_fn=lambda _s: True, free_gb_override=100.0,
+    )
+    assert stopped == []
+
+    # Poll 2: transient gcloud failure (returns None) -> MUST NOT reset orphan timer!
+    r_outage = harness.run_once(
+        cfg, now_ts=t0 + 300.0, list_vms_fn=lambda _c: None,
+        stop_vm_fn=lambda _c, n, _z: (stopped.append(n) or True),
+        alive_fn=lambda _s: True, free_gb_override=100.0,
+    )
+    assert r_outage["vms_list_ok"] is False
+    assert stopped == []
+
+    # Poll 3 (after 10 min): exp2 gets stopped; DURING stop of exp2, a worker freshly claims exp3!
+    # Live claim re-check MUST prevent exp3 from being stopped!
+    def _stop_with_race(_c: harness.HarnessConfig, name: str, _z: Any) -> bool:
+        stopped.append(name)
+        if name == "civ5-rl-exp2":
+            coord.claim_resource(
+                cfg.claims_dir,
+                "civ5-rl-exp3",
+                owner="online_rl:racer",
+                ttl_sec=1800.0,
+                pid=os.getpid(),
+                now_ts=t0 + 600.0,
+            )
+        return True
+
+    r3 = harness.run_once(
+        cfg, now_ts=t0 + 600.0, list_vms_fn=lambda _c: vms,
+        stop_vm_fn=_stop_with_race,
+        alive_fn=lambda _s: True, free_gb_override=100.0,
+    )
+    assert r3["reaped_vms"] == ["civ5-rl-exp2"]
+    assert stopped == ["civ5-rl-exp2"]
+
