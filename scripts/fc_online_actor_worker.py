@@ -120,6 +120,21 @@ ENGINE_PROFILES: Dict[str, Dict[str, Any]] = {
             "CIV5_FC_VARLEN_WORLD": "1",
         },
     },
+    "v26_space_conv": {
+        "binary_name": "civ5-headless-fc-pure-v26_varlen-avx2",
+        "remote_binary": f"{PERSISTENT_BIN_DIR}/civ5-headless-fc-pure-v26_varlen-avx2",
+        "local_binary": str(_BASE_ROOT / "runs" / "bin" / "civ5-headless-fc-pure-v26_varlen-avx2"),
+        "env": {
+            "CIV5_FC_V23_INTERFACE": "1",
+            "CIV5_FC_V24_PLAN_PERSIST": "1",
+            "CIV5_FC_V24_PLAN_EMA": "0.15",
+            "CIV5_FC_V24_RIVAL_OBS": "1",
+            "CIV5_FC_V25_NAVAL_ECON": "1",
+            "CIV5_FC_V25_SAFE_EMERG_SS": "0",
+            "CIV5_FC_VARLEN_WORLD": "1",
+            "CIV5_FC_V26_SPACE_CONV": "1",
+        },
+    },
 }
 ENGINE_PROFILE_ENVS: Dict[str, Dict[str, str]] = {
     k: dict(v["env"]) for k, v in ENGINE_PROFILES.items()
@@ -838,12 +853,14 @@ def build_engine_env(
         "MKL_NUM_THREADS": "1",
     }
     env.update(ENGINE_PROFILES[prof]["env"])
-    if prof in ("v25", "v25_2", "v25_3", "v26_varlen"):
+    if prof in ("v25", "v25_2", "v25_3", "v26_varlen", "v26_space_conv"):
         env["CIV5_FC_V25_NAVAL_ECON"] = "1"
-    if prof in ("v25_2", "v25_3", "v26_varlen"):
+    if prof in ("v25_2", "v25_3", "v26_varlen", "v26_space_conv"):
         env["CIV5_FC_V25_SAFE_EMERG_SS"] = "0"
-    if prof == "v26_varlen":
+    if prof in ("v26_varlen", "v26_space_conv"):
         env["CIV5_FC_VARLEN_WORLD"] = "1"
+    if prof == "v26_space_conv":
+        env["CIV5_FC_V26_SPACE_CONV"] = "1"
     if include_mimalloc and os.path.exists(MIMALLOC_SO_PATH):
         env["LD_PRELOAD"] = MIMALLOC_SO_PATH
         env["MIMALLOC_ALLOW_LARGE_OS_PAGES"] = "1"

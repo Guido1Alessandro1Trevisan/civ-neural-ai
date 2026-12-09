@@ -273,7 +273,8 @@ def build_and_verify(ip: str, vm: str, staged_dir: Optional[Path] = None) -> Dic
     net_h = (staged_dir / "CivFullControlNet.h") if staged_dir else (REPO_ROOT / "cpp/policy/CivFullControlNet.h")
     core_h = (staged_dir / "CivFullControlCore.h") if (staged_dir and (staged_dir / "CivFullControlCore.h").is_file()) else (REPO_ROOT / "cpp/policy/CivFullControlCore.h")
     emp_h = (staged_dir / "CivFullControlEmpire.h") if (staged_dir and (staged_dir / "CivFullControlEmpire.h").is_file()) else (REPO_ROOT / "cpp/policy/CivFullControlEmpire.h")
-    for req in (net_h, core_h, emp_h, LOCAL_V25_3_BIN, S22_PI0001_CVFC):
+    units_h = (staged_dir / "CivFullControlUnits.h") if (staged_dir and (staged_dir / "CivFullControlUnits.h").is_file()) else (REPO_ROOT / "cpp/policy/CivFullControlUnits.h")
+    for req in (net_h, core_h, emp_h, units_h, LOCAL_V25_3_BIN, S22_PI0001_CVFC):
         assert req.is_file(), f"Missing required file: {req}"
 
     ensure_build_tree_on_vm(ip, vm)
@@ -282,7 +283,7 @@ def build_and_verify(ip: str, vm: str, staged_dir: Optional[Path] = None) -> Dic
         [*fleet._ssh_base(ip), "mkdir -p /tmp/v26_varlen_stg/weights /tmp/v26_varlen_stg/runs /home/guido/civ5-work/bin"],
         check=True,
     )
-    fleet._scp_to([net_h, core_h, emp_h], ip, "/tmp/v26_varlen_stg/")
+    fleet._scp_to([net_h, core_h, emp_h, units_h], ip, "/tmp/v26_varlen_stg/")
     fleet._scp_to([S22_PI0001_CVFC], ip, "/tmp/v26_varlen_stg/weights/")
 
     # Ensure v25_3 baseline binary exists on build VM
@@ -300,6 +301,7 @@ def build_and_verify(ip: str, vm: str, staged_dir: Optional[Path] = None) -> Dic
     remote_v26 = f"/home/guido/civ5-work/bin/{LOCAL_V26_BIN.name}"
     emp_sha = sha256_file(emp_h)
     net_sha = sha256_file(net_h)
+    units_sha = sha256_file(units_h)
 
     build_py = f"""
 import hashlib, json, os, shutil, subprocess, time
@@ -332,6 +334,15 @@ assert net_targets, "CivFullControlNet.h not found in src-v23-deb12"
 for p in net_targets:
     shutil.copyfile(stg / "CivFullControlNet.h", p)
     assert hashlib.sha256(p.read_bytes()).hexdigest() == {net_sha!r}
+
+# Update CivFullControlUnits.h in src-v23-deb12
+units_targets = list(src.rglob("CivFullControlUnits.h"))
+assert units_targets, "CivFullControlUnits.h not found in src-v23-deb12"
+for p in units_targets:
+    cur_sha = hashlib.sha256(p.read_bytes()).hexdigest()
+    if cur_sha != {units_sha!r}:
+        shutil.copyfile(stg / "CivFullControlUnits.h", p)
+    assert hashlib.sha256(p.read_bytes()).hexdigest() == {units_sha!r}
 
 t0 = time.monotonic()
 nproc = str(os.cpu_count() or 64)

@@ -1039,8 +1039,16 @@ inline bool SafeStepToward(CvUnit* pUnit,
         return true;
     }
 
-    // Honor caller's iMaxTurns up to 20 (previously hard-capped at 5, which stranded Spaceship Parts >10 hexes from Capital!).
-    const int cappedTurns = (iMaxTurns > 20) ? 20 : ((iMaxTurns < 1) ? 1 : iMaxTurns);
+    // Honor caller's iMaxTurns up to 20 (or 30 when CIV5_FC_V26_SPACE_CONV=1 for long-range SS-part transit).
+    static int s_v26SpaceCap = -1;
+    if (s_v26SpaceCap < 0) {
+        const char* ev = std::getenv("CIV5_FC_V26_SPACE_CONV");
+        s_v26SpaceCap = (ev != NULL && ev[0] != '\0' &&
+                         std::strcmp(ev, "0") != 0 &&
+                         std::strcmp(ev, "false") != 0 &&
+                         std::strcmp(ev, "FALSE") != 0) ? 30 : 20;
+    }
+    const int cappedTurns = (iMaxTurns > s_v26SpaceCap) ? s_v26SpaceCap : ((iMaxTurns < 1) ? 1 : iMaxTurns);
     if (!pUnit->GeneratePath(pTarget, safeFlags, cappedTurns, NULL)) {
         return false;
     }
@@ -3706,7 +3714,15 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                 case GP_BUILD_IMP:        pUnit->PushMission(CvTypes::getMISSION_BUILD(), chosen.sub_id, -1); break;
                 case GP_MOVE_GOAL: {
                     CvPlot* pDest = GC.getMap().plot(chosen.x, chosen.y);
-                    const int maxTurns = (kInfo.GetSpaceshipProject() != NO_PROJECT) ? 20 : 12;
+                    static int s_v26SpaceTurns = -1;
+                    if (s_v26SpaceTurns < 0) {
+                        const char* ev = std::getenv("CIV5_FC_V26_SPACE_CONV");
+                        s_v26SpaceTurns = (ev != NULL && ev[0] != '\0' &&
+                                           std::strcmp(ev, "0") != 0 &&
+                                           std::strcmp(ev, "false") != 0 &&
+                                           std::strcmp(ev, "FALSE") != 0) ? 30 : 20;
+                    }
+                    const int maxTurns = (kInfo.GetSpaceshipProject() != NO_PROJECT) ? s_v26SpaceTurns : 12;
                     // Allow Great Generals/Admirals, Great Musicians, AND threatened GP retreats to move through enemy borders!
                     const bool isRetreat = (std::strcmp(chosen.tag, "GP_RETREAT_SAFE") == 0);
                     const int gpMoveFlags = (bGeneralOrAdmiral || isRetreat || kInfo.GetDefaultUnitAIType() == UNITAI_MUSICIAN)

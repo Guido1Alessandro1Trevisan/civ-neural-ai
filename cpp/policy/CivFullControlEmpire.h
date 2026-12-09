@@ -59,12 +59,14 @@ struct EmpireEnvCaches {
     int use_tech_dag;
     int use_policy_feats;
     int v25_naval_econ;
+    int v26_space_conv;
 
     EmpireEnvCaches()
         : feat_schema_ver(-1),
           use_tech_dag(-1),
           use_policy_feats(-1),
-          v25_naval_econ(-1) {}
+          v25_naval_econ(-1),
+          v26_space_conv(-1) {}
 };
 
 inline EmpireEnvCaches& GetEmpireEnvCaches() {
@@ -78,6 +80,7 @@ inline void ResetEnvCachesForFork() {
     c.use_tech_dag      = -1;
     c.use_policy_feats  = -1;
     c.v25_naval_econ    = -1;
+    c.v26_space_conv    = -1;
 }
 
 inline bool IsV25NavalEconEnabled() {
@@ -90,6 +93,18 @@ inline bool IsV25NavalEconEnabled() {
                  std::strcmp(ev, "FALSE") != 0) ? 1 : 0;
     }
     return s_v25 != 0;
+}
+
+inline bool IsV26SpaceConvEnabled() {
+    int& s_v26 = GetEmpireEnvCaches().v26_space_conv;
+    if (s_v26 < 0) {
+        const char* ev = std::getenv("CIV5_FC_V26_SPACE_CONV");
+        s_v26 = (ev != NULL && ev[0] != '\0' &&
+                 std::strcmp(ev, "0") != 0 &&
+                 std::strcmp(ev, "false") != 0 &&
+                 std::strcmp(ev, "FALSE") != 0) ? 1 : 0;
+    }
+    return s_v26 != 0;
 }
 
 // Explicitly versioned pure-factual candidate feature schema (CIV5_FC_FEAT_SCHEMA=2 default in v18;
@@ -677,6 +692,42 @@ inline TechUnlockProfile AnalyzeTechUnlocksWithDag(TechTypes eTech, const CvTeam
             if (u2.unlocks_sea_trade * 0.25f > base.unlocks_sea_trade) base.unlocks_sea_trade = u2.unlocks_sea_trade * 0.25f;
         }
     }
+
+    // V26 Space-Conversion Diff 1 (CIV5_FC_V26_SPACE_CONV=1): full-DAG BFS (depth <= 5) for unresearched
+    // Space/Apollo unlock targets (exposes 3-5 hop Particle Physics & Nanotechnology prereqs; zero allocs, strict FoW).
+    if (IsV26SpaceConvEnabled() && base.unlocks_spaceship < 1.0f && tbl.num_techs <= 128) {
+        int q[128];
+        unsigned char dist[128];
+        std::memset(dist, 0xFF, static_cast<size_t>(tbl.num_techs));
+        int head = 0;
+        int tail = 0;
+        dist[iStart] = 0;
+        q[tail++] = iStart;
+        while (head < tail) {
+            const int cur = q[head++];
+            const unsigned char dCur = dist[cur];
+            if (dCur >= 5) continue;
+            const std::vector<int>& outE = tbl.out_edges[static_cast<size_t>(cur)];
+            for (size_t ei = 0; ei < outE.size(); ++ei) {
+                const int nxt = outE[ei];
+                if (nxt < 0 || nxt >= tbl.num_techs || dist[nxt] != 0xFF) continue;
+                if (pTeamTechs != NULL && pTeamTechs->HasTech(static_cast<TechTypes>(nxt))) continue;
+                const unsigned char dNxt = static_cast<unsigned char>(dCur + 1);
+                dist[nxt] = dNxt;
+                if (tbl.profiles[static_cast<size_t>(nxt)].unlocks_spaceship >= 0.99f) {
+                    const float disc = std::ldexp(1.0f, -static_cast<int>(dNxt));
+                    if (disc > base.unlocks_spaceship) {
+                        base.unlocks_spaceship = disc;
+                    }
+                    head = tail; // BFS guarantees shortest distance first
+                    break;
+                }
+                if (dNxt < 5 && tail < 128) {
+                    q[tail++] = nxt;
+                }
+            }
+        }
+    }
     return base;
 }
 
@@ -1236,6 +1287,31 @@ inline void RunCityProduction(CvPlayer& kPlayer,
     const int supplyCap  = std::max(1, kPlayer.GetNumUnitsSupplied());
     const bool nearSupplyCap = (supplyUsed >= supplyCap);
 
+    // V26 Space-Conversion (CIV5_FC_V26_SPACE_CONV=1): precompute strict own-empire max non-puppet prod
+    // and free Aluminum count once per RunCityProduction (100% no-op when OFF).
+    const bool v26SpaceConv = empire_detail::IsV26SpaceConvEnabled();
+    float maxOwnNonPuppetProd = 1.0f;
+    ResourceTypes eAluminumRes = NO_RESOURCE;
+    int freeAluminum = 99;
+    if (v26SpaceConv) {
+        static int s_alumResIdx = -2;
+        if (s_alumResIdx == -2) {
+            s_alumResIdx = GC.getInfoTypeForString("RESOURCE_ALUMINUM");
+        }
+        eAluminumRes = (s_alumResIdx >= 0) ? static_cast<ResourceTypes>(s_alumResIdx) : NO_RESOURCE;
+        if (eAluminumRes != NO_RESOURCE) {
+            freeAluminum = kPlayer.getNumResourceAvailable(eAluminumRes, true);
+        }
+        int pLoop = 0;
+        for (const CvCity* pC = kPlayer.firstCity(&pLoop); pC != NULL; pC = kPlayer.nextCity(&pLoop)) {
+            if (pC->IsPuppet() || pC->IsRazing() || pC->IsResistance()) continue;
+            const float cp = static_cast<float>(std::max(1, pC->getYieldRateTimes100(YIELD_PRODUCTION))) / 100.0f;
+            if (cp > maxOwnNonPuppetProd) {
+                maxOwnNonPuppetProd = cp;
+            }
+        }
+    }
+
     // Note: summary.num_settlers already counts BOTH queued Settlers (CollectEmpireSummary L139)
     // AND live Settlers (L151), and is incremented on queue entry (L1502) — no duplicate queuedSettlers counter!
 
@@ -1451,6 +1527,19 @@ inline void RunCityProduction(CvPlayer& kPlayer,
             const bool isWorkBoat  = (pkU->GetWorkRate() > 0 && !isCombat && pkU->GetDomainType() == DOMAIN_SEA);
             const bool isTrade     = pkU->IsTrade();
             const bool isSpaceship = (pkU->GetSpaceshipProject() != NO_PROJECT);
+            // V26 Space-Conversion Diff 3: anti-lockout guard for MaxTeamInstances==1 SS parts on slow satellites
+            // + relative city production feature in v2_feat[4] (strict own-empire state, 100% no-op when OFF).
+            float ssRelProd = 0.0f;
+            if (v26SpaceConv && isSpaceship) {
+                ssRelProd = empire_detail::ClampF(cityProd / std::max(1.0f, maxOwnNonPuppetProd), 0.0f, 1.5f);
+                const ProjectTypes eSSProj = pkU->GetSpaceshipProject();
+                const CvProjectEntry* pkSSP = (eSSProj != NO_PROJECT) ? GC.getProjectInfo(eSSProj) : NULL;
+                const bool isUniqueSS = (pkSSP != NULL && pkSSP->GetMaxTeamInstances() == 1);
+                if (isUniqueSS && !isCapital && estTurns >= 22 &&
+                    cityProd < 0.45f * maxOwnNonPuppetProd && maxOwnNonPuppetProd >= 2.0f * cityProd) {
+                    continue;
+                }
+            }
             const bool isNaval     = (pkU->GetDomainType() == DOMAIN_SEA && !isTrade && !isWorkBoat);
             const bool isAir       = (pkU->GetDomainType() == DOMAIN_AIR);
             const bool isSiege     = (pkU->GetDefaultUnitAIType() == UNITAI_CITY_BOMBARD);
@@ -1563,6 +1652,7 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                               0.0f;
             const float existFact =
                 isSettler  ? empire_detail::Log1pNorm(static_cast<float>(summary.num_settlers), 3.5f) :
+                (v26SpaceConv && isSpaceship) ? ssRelProd :
                 isCombat   ? empire_detail::ClampF(static_cast<float>(summary.num_combat_units) / static_cast<float>(std::max(1, summary.num_cities * 2)), 0.0f, 2.5f) :
                 isTrade    ? empire_detail::ClampF(static_cast<float>(summary.num_trade_units_total) / static_cast<float>(std::max(1, summary.max_trade_routes)), 0.0f, 2.0f) :
                 isWorkBoat ? workBoatExistFact :
@@ -1781,8 +1871,16 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                     rawYieldSum += 0.04f * static_cast<float>(seaTRDistMod);
                 }
             }
+            // V26 Space-Conversion Diff 2: expose BUILDING_RECYCLING_CENTER (+2 Aluminum) when freeAluminum <= 3
+            const int alumGrant = (v26SpaceConv && eAluminumRes != NO_RESOURCE)
+                                      ? std::max(0, pkB->GetResourceQuantity(static_cast<int>(eAluminumRes)))
+                                      : 0;
+            const bool isAlumRelief = (alumGrant > 0 && freeAluminum <= 3);
+            if (isAlumRelief) {
+                rawYieldSum += 4.0f * static_cast<float>(alumGrant);
+            }
             const bool hasSpecial = (freeTechs > 0 || freePols > 0 || freeGPs > 0 || spaceMod > 0 ||
-                                     extraTR > 0 || ideoTrigger || isCourthouse);
+                                     extraTR > 0 || ideoTrigger || isCourthouse || isAlumRelief);
             c.v2_feat[0] = turnsNorm;
             c.v2_feat[1] = costLog;
             c.v2_feat[2] = maintNorm;
@@ -1803,7 +1901,7 @@ inline void RunCityProduction(CvPlayer& kPlayer,
             c.feat[6]  = costLog;
             c.feat[7]  = turnsNorm;
             c.feat[8]  = isSciBldg ? 1.0f : (freeGPs > 0 || gpRateMod > 0 ? 0.5f : 0.0f);
-            c.feat[9]  = (isProdBldg || (v25NavalEcon && isSeaProd)) ? 1.0f : (ideoTrigger ? 0.75f : 0.0f);
+            c.feat[9]  = (isProdBldg || isAlumRelief || (v25NavalEcon && isSeaProd)) ? 1.0f : (ideoTrigger ? 0.75f : 0.0f);
             c.feat[10] = v25NavalEcon
                 ? ((isFoodBldg || isSeaFood) ? 1.0f : ((extraTR > 0 || isHarborConn) ? 0.6f : ((isGoldBldg || isSeaGold) ? 0.4f : 0.0f)))
                 : (isFoodBldg ? 1.0f : (extraTR > 0 ? 0.6f : 0.0f));
@@ -2742,6 +2840,19 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
                 const bool isSettler   = pkU->IsFound();
                 const bool isTrade     = pkU->IsTrade();
                 const bool isSpaceship = (pkU->GetSpaceshipProject() != NO_PROJECT);
+            // V26 Space-Conversion Diff 3: anti-lockout guard for MaxTeamInstances==1 SS parts on slow satellites
+            // + relative city production feature in v2_feat[4] (strict own-empire state, 100% no-op when OFF).
+            float ssRelProd = 0.0f;
+            if (v26SpaceConv && isSpaceship) {
+                ssRelProd = empire_detail::ClampF(cityProd / std::max(1.0f, maxOwnNonPuppetProd), 0.0f, 1.5f);
+                const ProjectTypes eSSProj = pkU->GetSpaceshipProject();
+                const CvProjectEntry* pkSSP = (eSSProj != NO_PROJECT) ? GC.getProjectInfo(eSSProj) : NULL;
+                const bool isUniqueSS = (pkSSP != NULL && pkSSP->GetMaxTeamInstances() == 1);
+                if (isUniqueSS && !isCapital && estTurns >= 22 &&
+                    cityProd < 0.45f * maxOwnNonPuppetProd && maxOwnNonPuppetProd >= 2.0f * cityProd) {
+                    continue;
+                }
+            }
                 const bool isGP        = (pkU->GetSpecialUnitType() != NO_SPECIALUNIT);
                 const bool isRelUnit   = (ePurchaseYield == YIELD_FAITH && (pkU->IsSpreadReligion() || pkU->IsRemoveHeresy()));
                 if (!isCombat && !isWorker && !isWorkBoat && !isSettler && !isTrade && !isSpaceship && !isGP && !isRelUnit) continue;
