@@ -1271,6 +1271,8 @@ def check_batch_preflight_health(
     *,
     min_unit_order_share: float = 0.15,
     max_long_game_drop_ratio: float = 2.0,
+    min_cap_loss_on_capture_turn_frac: Optional[float] = None,
+    require_present: bool = True,
 ) -> Dict[str, Any]:
     """Validate live batch / canary summary JSON against all 4 pre-flight health invariants."""
     reasons: List[str] = []
@@ -1279,29 +1281,75 @@ def check_batch_preflight_health(
     false_term_raw = _lookup_nested(summary, "false_terminal_flags")
     if false_term_raw is None:
         mm = _lookup_nested(summary, "merge_meta")
-        if isinstance(mm, Mapping) and "truncated_last_episode" in mm:
-            false_term_raw = 1 if bool(mm["truncated_last_episode"]) else 0
+        if isinstance(mm, Mapping):
+            if mm.get("false_terminal_flags") is not None:
+                false_term_raw = mm["false_terminal_flags"]
+            elif "truncated_last_episode" in mm:
+                false_term_raw = 1 if bool(mm["truncated_last_episode"]) else 0
     false_term: Optional[int] = int(false_term_raw) if false_term_raw is not None else None
     if false_term is None:
-        reasons.append("batch_summary missing required field: false_terminal_flags")
+        if require_present:
+            reasons.append("batch_summary missing required field: false_terminal_flags")
+        else:
+            warnings.append("false_terminal_flags not present in batch summary; skipped")
     elif false_term != 0:
         reasons.append(f"false_terminal_flags={false_term} != 0 (forced mid-game terminal truncation bug)")
 
     unit_share = _extract_unit_order_row_share(summary)
-    if unit_share is None:
-        reasons.append("batch_summary missing unit_order_row_share (or subsystem_row_share.SUB_UNIT_ORDER)")
-    elif unit_share < float(min_unit_order_share):
-        reasons.append(
-            f"unit_order_row_share={unit_share:.4f} < {min_unit_order_share:.2f} floor (tactical subsampling collapse)"
-        )
+    if float(min_unit_order_share) > 0.0:
+        if unit_share is None:
+            if require_present:
+                reasons.append("batch_summary missing unit_order_row_share (or subsystem_row_share.SUB_UNIT_ORDER)")
+            else:
+                warnings.append("unit_order_row_share not present in batch summary; skipped")
+        elif unit_share < float(min_unit_order_share):
+            reasons.append(
+                f"unit_order_row_share={unit_share:.4f} < {min_unit_order_share:.2f} floor (tactical subsampling collapse)"
+            )
 
+    cap_frac_raw = _lookup_nested(summary, "cap_loss_on_capture_turn_frac")
+    cap_games_raw = _lookup_nested(summary, "cap_loss_games")
+    cap_hits_raw = _lookup_nested(summary, "cap_loss_on_capture_turn_hits")
+    cap_frac: Optional[float] = float(cap_frac_raw) if cap_frac_raw is not None else None
+    if cap_frac is None and cap_games_raw is not None and cap_hits_raw is not None:
+        cg = int(cap_games_raw)
+        if cg > 0:
+            cap_frac = float(int(cap_hits_raw)) / float(cg)
+
+    explicit_missing_ev = _lookup_nested(summary, "missing_expected_reward_events")
     missing_ev = _extract_missing_reward_events(summary)
-    if missing_ev is None:
-        reasons.append("batch_summary missing missing_expected_reward_events (or cap_loss_games/hits)")
-    elif missing_ev != 0:
-        reasons.append(
-            f"missing_expected_reward_events={missing_ev} != 0 (capital/city loss reward events missing or delayed)"
-        )
+    if min_cap_loss_on_capture_turn_frac is not None:
+        if explicit_missing_ev is not None and int(explicit_missing_ev) != 0:
+            reasons.append(
+                f"missing_expected_reward_events={int(explicit_missing_ev)} != 0 "
+                f"(capital/city loss reward events missing or delayed)"
+            )
+        elif cap_frac is not None:
+            if cap_frac < float(min_cap_loss_on_capture_turn_frac):
+                reasons.append(
+                    f"cap_loss_on_capture_turn_frac={cap_frac:.4f} < "
+                    f"{float(min_cap_loss_on_capture_turn_frac):.2f} floor "
+                    f"(capital-loss reward events missing or delayed)"
+                )
+        elif require_present:
+            reasons.append("batch_summary missing cap_loss_on_capture_turn_frac (or cap_loss_games/hits)")
+        else:
+            warnings.append("cap_loss_on_capture_turn_frac not present (or 0 cap_loss_games); skipped")
+    else:
+        if missing_ev is None:
+            if require_present:
+                reasons.append("batch_summary missing missing_expected_reward_events (or cap_loss_games/hits)")
+            else:
+                warnings.append("missing_expected_reward_events not present in batch summary; skipped")
+        elif require_present and missing_ev != 0:
+            reasons.append(
+                f"missing_expected_reward_events={missing_ev} != 0 (capital/city loss reward events missing or delayed)"
+            )
+        elif (not require_present) and explicit_missing_ev is not None and int(explicit_missing_ev) != 0:
+            reasons.append(
+                f"missing_expected_reward_events={int(explicit_missing_ev)} != 0 "
+                f"(capital/city loss reward events missing or delayed)"
+            )
 
     r_short, r_long = _extract_stale_drop_rates_by_turn(summary)
     drop_bias_ratio: Optional[float] = None
@@ -1337,6 +1385,7 @@ def check_batch_preflight_health(
         "metrics": {
             "false_terminal_flags": false_term,
             "unit_order_row_share": round(unit_share, 6) if unit_share is not None else None,
+            "cap_loss_on_capture_turn_frac": round(cap_frac, 6) if cap_frac is not None else None,
             "missing_expected_reward_events": missing_ev,
             "stale_drop_rate_t_lt_150": round(r_short, 6) if r_short is not None else None,
             "stale_drop_rate_t_ge_250": round(r_long, 6) if r_long is not None else None,

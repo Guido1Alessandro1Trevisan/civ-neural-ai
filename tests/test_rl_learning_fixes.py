@@ -1106,3 +1106,342 @@ def test_v26_space_conv_r6_profile_registration_and_signal_health_telemetry(tmp_
     assert pooled["subsystem_row_share"]["SUB_UNIT_ORDER"] == pytest.approx(100 / 150, abs=1e-5)
     assert pooled["reward_component_means"]["win_bonus"] == pytest.approx(1.14, abs=1e-5)
     assert pooled["cap_loss_on_capture_turn_frac"] == pytest.approx(1.0)
+
+
+# ============================================================================
+# Autonomous-Lab Improvements:
+# 1. A100 Startup Stockout Fallback (civ5-rl-learner -> civ5-rl-gpu-v2 -> burst_l4)
+# 2. Live Per-Batch Signal-Health Guard Quarantine (manifest.json + telemetry.jsonl)
+# 3. Per-Subsystem Learning Health + Pure-Victory Episode-Level Brier Telemetry
+# ============================================================================
+
+def test_a100_startup_stockout_falls_back_to_l4_v2_then_burst_l4(tmp_path: Path) -> None:
+    """Spot A100 stockout must try warm L4 `civ5-rl-gpu-v2` first, then multi-zone `burst_l4`."""
+    claims_dir = tmp_path / "claims"
+    claims_dir.mkdir(parents=True, exist_ok=True)
+    a100 = online_rl.DEFAULT_GPU_VMS["civ5-rl-learner"]
+
+    # Case 1: A100 stocked out, warm L4 `civ5-rl-gpu-v2` starts cleanly
+    attempts_1: list[str] = []
+    burst_calls_1: list[str] = []
+
+    def _start_v2_ok(vm: online_rl.VMNode):
+        attempts_1.append(vm.name)
+        if vm.name == "civ5-rl-learner":
+            return False, "", "ZONE_RESOURCE_POOL_EXHAUSTED"
+        if vm.name == "civ5-rl-gpu-v2":
+            return True, "10.128.0.22", ""
+        return False, "", "unexpected"
+
+    def _burst_unused(name: str):
+        burst_calls_1.append(name)
+        return False, None, "", "should_not_be_called"
+
+    fleet1 = online_rl.SpotFleetManager(
+        owner="online_rl:a100_fb_case1",
+        claims_dir=claims_dir,
+        vm_start_fn=_start_v2_ok,
+        vm_stop_fn=lambda _vm: True,
+        burst_l4_create_fn=_burst_unused,
+    )
+    gpu1 = fleet1.acquire_and_start_gpu(a100, note="case1")
+    assert gpu1 is not None
+    assert gpu1["name"] == "civ5-rl-gpu-v2"
+    assert gpu1["ip"] == "10.128.0.22"
+    assert gpu1["is_burst"] is False
+    assert gpu1["fallback_from"] == "civ5-rl-learner"
+    assert attempts_1 == ["civ5-rl-learner", "civ5-rl-gpu-v2"]
+    assert burst_calls_1 == []
+    active_claims_1 = online_rl.fc_lab_coord.list_active_claims(claims_dir)
+    assert "civ5-rl-learner" not in active_claims_1
+    assert "civ5-rl-gpu-v2" in active_claims_1
+    fleet1.stop_and_release_all()
+
+    # Case 2: BOTH A100 and `civ5-rl-gpu-v2` stocked out -> falls back to multi-zone `burst_l4`
+    attempts_2: list[str] = []
+    burst_calls_2: list[str] = []
+
+    def _start_all_stockout(vm: online_rl.VMNode):
+        attempts_2.append(vm.name)
+        return False, "", "ZONE_RESOURCE_POOL_EXHAUSTED"
+
+    def _burst_ok(name: str):
+        burst_calls_2.append(name)
+        b_node = online_rl.VMNode(
+            name=name,
+            zone="us-east4-a",
+            vcpus=12,
+            threads_per_core=2,
+            hourly_usd=0.38,
+            kind="gpu",
+            machine_type="g2-standard-12",
+            is_burst=True,
+        )
+        return True, b_node, "10.150.0.44", ""
+
+    fleet2 = online_rl.SpotFleetManager(
+        owner="online_rl:a100_fb_case2",
+        claims_dir=claims_dir,
+        vm_start_fn=_start_all_stockout,
+        vm_stop_fn=lambda _vm: True,
+        burst_l4_create_fn=_burst_ok,
+    )
+    gpu2 = fleet2.acquire_and_start_gpu(a100, note="case2")
+    assert gpu2 is not None
+    assert gpu2["is_burst"] is True
+    assert gpu2["zone"] == "us-east4-a"
+    assert gpu2["ip"] == "10.150.0.44"
+    assert gpu2["fallback_from"] == "civ5-rl-learner"
+    assert attempts_2 == ["civ5-rl-learner", "civ5-rl-gpu-v2"]
+    assert len(burst_calls_2) == 1 and gpu2["name"] == burst_calls_2[0]
+    assert gpu2["name"] in fleet2.burst_nodes
+    active_claims_2 = online_rl.fc_lab_coord.list_active_claims(claims_dir)
+    assert "civ5-rl-learner" not in active_claims_2
+    assert "civ5-rl-gpu-v2" not in active_claims_2
+    assert gpu2["name"] in active_claims_2
+
+
+@pytest.mark.parametrize(
+    "case_name,bad_extra,expected_reason",
+    [
+        (
+            "false_terminal_flags",
+            {
+                "false_terminal_flags": 2,
+                "subsystem_row_share": {"SUB_UNIT_ORDER": 0.45, "SUB_CITY_PRODUCTION": 0.20},
+                "cap_loss_on_capture_turn_frac": 1.0,
+            },
+            "false_terminal_flags",
+        ),
+        (
+            "unit_order_collapse",
+            {
+                "false_terminal_flags": 0,
+                "subsystem_row_share": {"SUB_UNIT_ORDER": 0.09, "SUB_CITY_PRODUCTION": 0.50},
+                "cap_loss_on_capture_turn_frac": 1.0,
+            },
+            "unit_order_row_share",
+        ),
+        (
+            "r6_cap_loss_delayed",
+            {
+                "false_terminal_flags": 0,
+                "subsystem_row_share": {"SUB_UNIT_ORDER": 0.42, "SUB_CITY_PRODUCTION": 0.18},
+                "cap_loss_on_capture_turn_frac": 0.60,
+            },
+            "cap_loss_on_capture_turn_frac",
+        ),
+    ],
+)
+def test_live_signal_health_guard_quarantines_corrupted_batch_before_train(
+    tmp_path: Path,
+    case_name: str,
+    bad_extra: Dict[str, Any],
+    expected_reason: str,
+) -> None:
+    """Live Signal-Health Guard must quarantine bad batches before `_default_train_step` and log to manifest + telemetry.jsonl."""
+    work_dir = tmp_path / f"run_{case_name}"
+    init_cvfc = tmp_path / f"pi_0000_{case_name}.cvfc"
+    init_cvfc.write_bytes(b"CVFC" + b"\x00" * 2048)
+
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id=f"guard_{case_name}",
+        work_dir=work_dir,
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "queue.json",
+        ledger_path=tmp_path / "ledger.jsonl",
+        init_cvfc=str(init_cvfc),
+        engine_profile="v26_space_conv_r6",
+        cpu_vms="0",
+        gpu_vm="none",
+        min_decisions_per_update=100,
+        max_iterations=3,
+        dry_run=False,
+    )
+
+    train_calls = {"n": 0}
+
+    def _collect_bad(_iter: int, _cvfc: Path, _mix: Any) -> online_rl.OnlineTelemetry:
+        return online_rl.OnlineTelemetry(
+            decisions=500,
+            games_completed=12,
+            cp_leak=0,
+            extra=dict(bad_extra),
+        )
+
+    def _train_must_not_run(iteration, ic, ac, oc, tel, c):
+        train_calls["n"] += 1
+        return oc, tel
+
+    lineage = online_rl.OnlineRLLineage(
+        cfg,
+        collect_batch_fn=_collect_bad,
+        train_step_fn=_train_must_not_run,
+        enable_remote_staging=False,
+    )
+    res = lineage.run()
+
+    assert train_calls["n"] == 0, "Quarantined batch must NEVER reach the GPU trainer!"
+    assert res["status"] == "QUARANTINED_SIGNAL_HEALTH"
+    assert expected_reason in res["halt_reason"]
+
+    manifest = json.loads((work_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "QUARANTINED_SIGNAL_HEALTH"
+    assert manifest["signal_health_quarantine"] is not None
+    assert "[online_rl] QUARANTINED by live Signal-Health Guard" in manifest["signal_health_quarantine"]["message"]
+    assert any(expected_reason in r for r in manifest["signal_health_quarantine"]["reasons"])
+
+    tel_lines = [
+        json.loads(line)
+        for line in (work_dir / "telemetry.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(tel_lines) == 1
+    assert "[online_rl] QUARANTINED by live Signal-Health Guard" in tel_lines[0]["message"]
+    assert tel_lines[0]["quarantined"] is True
+
+    # Also verify a healthy live batch passes straight through to training!
+    work_ok = tmp_path / f"run_ok_{case_name}"
+    cfg_ok = online_rl.OnlineRLConfig(
+        lineage_id=f"guard_ok_{case_name}",
+        work_dir=work_ok,
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "queue.json",
+        ledger_path=tmp_path / "ledger.jsonl",
+        init_cvfc=str(init_cvfc),
+        engine_profile="v26_space_conv_r6",
+        cpu_vms="0",
+        gpu_vm="none",
+        min_decisions_per_update=100,
+        max_iterations=1,
+        dry_run=False,
+    )
+    ok_train_calls = {"n": 0}
+
+    def _collect_ok(_iter: int, _cvfc: Path, _mix: Any) -> online_rl.OnlineTelemetry:
+        return online_rl.OnlineTelemetry(
+            decisions=500,
+            games_completed=12,
+            cp_leak=0,
+            extra={
+                "false_terminal_flags": 0,
+                "subsystem_row_share": {"SUB_UNIT_ORDER": 0.44, "SUB_CITY_PRODUCTION": 0.22},
+                "cap_loss_on_capture_turn_frac": 1.0,
+            },
+        )
+
+    def _train_ok(iteration, ic, ac, oc, tel, c):
+        ok_train_calls["n"] += 1
+        oc.parent.mkdir(parents=True, exist_ok=True)
+        oc.write_bytes(b"CVFC_UPDATED" + b"\x01" * 2048)
+        return oc, tel
+
+    lineage_ok = online_rl.OnlineRLLineage(
+        cfg_ok,
+        collect_batch_fn=_collect_ok,
+        train_step_fn=_train_ok,
+        enable_remote_staging=False,
+    )
+    res_ok = lineage_ok.run()
+    assert ok_train_calls["n"] == 1
+    assert res_ok["status"] == "completed"
+
+
+def test_episode_win_calibration_and_per_subsystem_policy_health_helpers(tmp_path: Path) -> None:
+    """Verify episode-equal win Brier/AUROC/sep, per-subsystem flip-rate/entropy, and per-head grad norms."""
+    # 1. Episode-level win calibration MUST weight every episode equally (long 330-row loser != 330 short games!)
+    # Ep 1 (330 rows, loss=0.0, pred=0.10) vs Ep 2 (10 rows, win=1.0, pred=0.80) vs Ep 3 (10 rows, win=1.0, pred=0.90)
+    win_probs = np.concatenate([np.full(330, 0.10), np.full(10, 0.80), np.full(10, 0.90)])
+    win_labels = np.concatenate([np.zeros(330), np.ones(10), np.ones(10)])
+    ep_ids = np.concatenate([np.full(330, 101), np.full(10, 102), np.full(10, 103)])
+
+    row_brier = float(np.mean((win_probs - win_labels) ** 2))
+    ep_cal = bnw_rl.compute_episode_win_calibration(win_probs, win_labels, ep_ids)
+
+    expected_ep_brier = ((0.10 - 0.0) ** 2 + (0.80 - 1.0) ** 2 + (0.90 - 1.0) ** 2) / 3.0
+    assert ep_cal["val_win_ep_n"] == 3
+    assert ep_cal["val_win_ep_pos"] == 2
+    assert ep_cal["val_win_ep_neg"] == 1
+    assert ep_cal["val_win_brier_episode"] == pytest.approx(expected_ep_brier, abs=1e-5)
+    assert abs(ep_cal["val_win_brier_episode"] - row_brier) > 0.005  # strictly distinct from row-weighted Brier!
+    assert ep_cal["val_win_auroc_episode"] == pytest.approx(1.0, abs=1e-5)
+    assert ep_cal["val_win_auc_or_sep"] == pytest.approx(1.0, abs=1e-5)
+    assert ep_cal["val_win_sep_episode"] == pytest.approx(0.75, abs=1e-5)
+
+    # 2. Per-subsystem effective sample count, mean policy entropy, and parent_vs_child_flip_rate_by_sub
+    # Sub 11 (unit_orders): 4 rows -> 3 have >=2 legal cands, 1 has single legal cand; 2 of 4 flip argmax (0.50)
+    # Sub 1  (city_prod):   2 rows -> both have 2 legal cands; 0 flip (0.00); uniform logits -> ln(2) entropy
+    logits_old = np.array(
+        [
+            [2.0, 0.0, 0.0],  # sub 11, argmax=0 -> new argmax=1 (FLIP)
+            [2.0, 0.0, 0.0],  # sub 11, argmax=0 -> new argmax=0 (NO FLIP)
+            [0.0, 2.0, 9.9],  # sub 11, cand 2 masked! old argmax=1 -> new argmax=0 (FLIP)
+            [1.0, 9.9, 9.9],  # sub 11, ONLY 1 legal cand (cand 0) -> effective=0, cannot flip
+            [1.0, 0.0, 0.0],  # sub 1, argmax=0 -> new argmax=0 (NO FLIP)
+            [0.0, 1.0, 0.0],  # sub 1, argmax=1 -> new argmax=1 (NO FLIP)
+        ],
+        dtype=np.float32,
+    )
+    logits_new = np.array(
+        [
+            [0.0, 2.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 0.0, 9.9],
+            [1.0, 9.9, 9.9],
+            [0.0, 0.0, 9.9],  # uniform over 2 legal cands (tie -> argmax=0, H=ln(2))
+            [0.0, 1e-6, 9.9], # near-uniform over 2 legal cands (argmax=1, H~=ln(2))
+        ],
+        dtype=np.float32,
+    )
+    cand_mask = np.array(
+        [
+            [True, True, True],
+            [True, True, True],
+            [True, True, False],
+            [True, False, False],
+            [True, True, False],
+            [True, True, False],
+        ],
+        dtype=np.bool_,
+    )
+    sub_id = np.array([11, 11, 11, 11, 1, 1], dtype=np.int64)
+    health = bnw_rl.compute_per_subsystem_policy_health(logits_new, logits_old, cand_mask, sub_id)
+    assert health["sample_count_by_sub"] == {1: 2, 11: 4}
+    assert health["effective_sample_count_by_sub"] == {1: 2, 11: 3}
+    assert health["parent_vs_child_flip_rate_by_sub"][11] == pytest.approx(0.5, abs=1e-5)
+    assert health["parent_vs_child_flip_rate_by_sub"][1] == pytest.approx(0.0, abs=1e-5)
+    assert health["mean_entropy_by_sub"][1] == pytest.approx(math.log(2.0), abs=1e-4)
+    assert health["mean_entropy_by_sub"][11] > 0.0
+
+    # 3. End-to-end presence in `bnw_rl.main(["train", ...])` JSON summary + per-head grad norms
+    torch.manual_seed(7)
+    model = bm.PureCivFormer(world_layers=1, action_layers=1, n_plans=bm.N_PLANS)
+    init_cvfc = tmp_path / "pi_diag_0.cvfc"
+    bm.export_cvfc_binary(model, init_cvfc)
+    batch_path = _make_tiny_varlen_batch(tmp_path, model, n_seeds=20, turns_per_ep=10, turn_gap=False)
+    out_cvfc = tmp_path / "pi_diag_1.cvfc"
+    metrics_p = tmp_path / "diag_metrics.json"
+    rc = bnw_rl.main(
+        [
+            "train",
+            "--init-cvfc", str(init_cvfc),
+            "--rl-batch", str(batch_path),
+            "--crn-grpo",
+            "--epochs", "1",
+            "--minibatch-size", "16",
+            "--val-frac", "0.25",
+            "--out-cvfc", str(out_cvfc),
+            "--metrics-json", str(metrics_p),
+        ]
+    )
+    assert rc == 0
+    rep = json.loads(metrics_p.read_text(encoding="utf-8"))
+    assert rep["val_win_brier_episode"] is not None
+    assert rep["val_win_auc_or_sep"] is not None
+    assert isinstance(rep["parent_vs_child_flip_rate_by_sub"], dict) and len(rep["parent_vs_child_flip_rate_by_sub"]) > 0
+    assert isinstance(rep["val_sub_effective_sample_count"], dict) and len(rep["val_sub_effective_sample_count"]) > 0
+    assert isinstance(rep["val_sub_mean_entropy"], dict) and len(rep["val_sub_mean_entropy"]) > 0
+    assert rep["head_grad_norms"]["action_head"] > 0.0
+    assert rep["head_grad_norms"]["critic_head"] > 0.0
+    assert isinstance(rep["sub_grad_norm_by_sub"], dict) and len(rep["sub_grad_norm_by_sub"]) > 0
+

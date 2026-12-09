@@ -690,10 +690,22 @@ def _pool_signal_health_telemetry(
         if fracs:
             cap_frac = round(sum(fracs) / float(len(fracs)), 6)
 
+    games_by_turn: Dict[str, int] = {"t_lt_150": 0, "t_150_249": 0, "t_ge_250": 0}
+    has_gbt = False
+    for rec in records:
+        gbt = rec.get("games_by_turn")
+        if isinstance(gbt, Mapping) and any(k in gbt for k in ("t_lt_150", "t_150_249", "t_ge_250")):
+            has_gbt = True
+            for bk in ("t_lt_150", "t_150_249", "t_ge_250"):
+                games_by_turn[bk] += max(0, int(gbt.get(bk, 0) or 0))
+
     return {
         "subsystem_row_share": sub_share,
         "reward_component_means": rc_means,
         "cap_loss_on_capture_turn_frac": cap_frac,
+        "cap_loss_games": cap_n if cap_n > 0 else None,
+        "cap_loss_on_capture_turn_hits": cap_hits if cap_n > 0 else None,
+        "games_by_turn": games_by_turn if has_gbt else None,
     }
 
 
@@ -1066,6 +1078,7 @@ def merge_and_validate_npz_shards(
         "cp_leak": int(observed_cp_leak),
         "size_mb": round(out_p.stat().st_size / (1024 * 1024), 2),
         "truncated_last_episode": bool(truncated_last_episode),
+        "false_terminal_flags": (1 if truncated_last_episode else 0),
     }
     if target_l > 0:
         meta["max_world_len"] = int(target_l)
@@ -3483,6 +3496,8 @@ class SpotFleetManager:
         pid: Optional[int] = None,
         vm_start_fn: Optional[VMStartFn] = None,
         vm_stop_fn: Optional[VMStopFn] = None,
+        burst_l4_create_fn: Optional[Callable[[str], Tuple[bool, Optional[VMNode], str, str]]] = None,
+        enable_gpu_fallback: Optional[bool] = None,
         dry_run: bool = False,
     ) -> None:
         self.owner = owner
@@ -3491,6 +3506,8 @@ class SpotFleetManager:
         self.pid = os.getpid() if pid is None else int(pid)
         self.vm_start_fn: VMStartFn = vm_start_fn or _default_vm_start
         self.vm_stop_fn: VMStopFn = vm_stop_fn or _default_vm_stop
+        self.burst_l4_create_fn = burst_l4_create_fn
+        self.enable_gpu_fallback: Optional[bool] = enable_gpu_fallback
         self.dry_run = bool(dry_run)
 
         self._lock = threading.RLock()
@@ -3647,15 +3664,21 @@ class SpotFleetManager:
 
         return list(self.active_cpu_vms.values())
 
+    def _gpu_fallback_enabled(self) -> bool:
+        if self.enable_gpu_fallback is not None:
+            return bool(self.enable_gpu_fallback)
+        return (self.vm_start_fn is _default_vm_start) or (self.burst_l4_create_fn is not None)
+
     def acquire_and_start_gpu(self, gpu_vm: Optional[VMNode], *, note: str = "") -> Optional[Dict[str, Any]]:
         """Claim and boot the lineage's warm GPU learner VM."""
         if gpu_vm is None:
             return None
-        if gpu_vm.name in ("burst_l4", "burst-l4") and not self.dry_run and self.vm_start_fn is _default_vm_start:
+        burst_create = self.burst_l4_create_fn or _create_l4_burst_vm
+        if gpu_vm.name in ("burst_l4", "burst-l4") and not self.dry_run and self._gpu_fallback_enabled():
             short_tag = hashlib.sha256(f"{self.owner}:{self.pid}:{time.time_ns()}".encode("utf-8")).hexdigest()[:6]
             burst_name = f"civ5-rl-l4-burst-{short_tag}"
             print(f"[fc_online_rl] Provisioning dedicated Spot L4 burst VM {burst_name}...", flush=True)
-            b_ok, b_node, b_ip, b_err = _create_l4_burst_vm(burst_name)
+            b_ok, b_node, b_ip, b_err = burst_create(burst_name)
             if not b_ok or b_node is None:
                 raise RuntimeError(f"Failed to provision Spot L4 burst VM {burst_name}: {b_err}")
             fc_lab_coord.claim_resource(
@@ -3704,17 +3727,61 @@ class SpotFleetManager:
         ok_start, ip, err = self.vm_start_fn(gpu_vm)
         if not ok_start:
             self._stop_failed_boot_vm_if_needed(gpu_vm, err)
-            # Automatic multi-zone L4 burst VM fallback when civ5-rl-gpu-v2 hits Spot stockout
-            if self.vm_start_fn is _default_vm_start and gpu_vm.name == "civ5-rl-gpu-v2":
+            # Automatic GPU Spot stockout fallback covering BOTH A100 learners (`civ5-rl-learner*`)
+            # and L4 (`civ5-rl-gpu-v2`): A100 learners first try `civ5-rl-gpu-v2`, then multi-zone `burst_l4`.
+            is_a100_learner = gpu_vm.name == "civ5-rl-learner" or gpu_vm.name.startswith("civ5-rl-learner-")
+            is_l4_v2 = gpu_vm.name == "civ5-rl-gpu-v2"
+            if self._gpu_fallback_enabled() and (is_a100_learner or is_l4_v2):
                 self.stocked_out.append(f"{gpu_vm.name}:{err or 'stockout'}")
-                short_tag = hashlib.sha256(f"{self.owner}:{self.pid}".encode("utf-8")).hexdigest()[:6]
+                if is_a100_learner:
+                    v2_node = DEFAULT_GPU_VMS.get("civ5-rl-gpu-v2")
+                    if v2_node is not None:
+                        print(
+                            f"[fc_online_rl] Primary {gpu_vm.name} ({gpu_vm.zone}) unavailable ({err}); "
+                            f"trying fallback L4 VM {v2_node.name} ({v2_node.zone})...",
+                            flush=True,
+                        )
+                        ok_v2_claim = fc_lab_coord.claim_resource(
+                            self.claims_dir,
+                            v2_node.name,
+                            owner=self.owner,
+                            ttl_sec=self.lease_ttl_sec,
+                            pid=self.pid,
+                            note=f"l4_fallback_from_{gpu_vm.name}:{note or self.owner}",
+                        )
+                        if ok_v2_claim:
+                            self.claimed_nodes[v2_node.name] = v2_node
+                            v2_ok, v2_ip, v2_err = self.vm_start_fn(v2_node)
+                            if v2_ok:
+                                fc_lab_coord.release_claim(self.claims_dir, gpu_vm.name, owner=self.owner)
+                                self.claimed_nodes.pop(gpu_vm.name, None)
+                                self.started_nodes[v2_node.name] = v2_node
+                                self.active_gpu_vm = {
+                                    "node": v2_node,
+                                    "name": v2_node.name,
+                                    "zone": v2_node.zone,
+                                    "ip": v2_ip,
+                                    "is_burst": bool(v2_node.is_burst),
+                                    "fallback_from": gpu_vm.name,
+                                    "started_ts": time.time(),
+                                }
+                                return self.active_gpu_vm
+                            self._stop_failed_boot_vm_if_needed(v2_node, v2_err)
+                            self.stocked_out.append(f"{v2_node.name}:{v2_err or 'stockout'}")
+                            fc_lab_coord.release_claim(self.claims_dir, v2_node.name, owner=self.owner)
+                            self.claimed_nodes.pop(v2_node.name, None)
+                            err = f"{err} | l4_v2_fallback_failed: {v2_err}"
+                        else:
+                            err = f"{err} | l4_v2_fallback_skipped: already_claimed"
+
+                short_tag = hashlib.sha256(f"{self.owner}:{self.pid}:{time.time_ns()}".encode("utf-8")).hexdigest()[:6]
                 burst_name = f"civ5-rl-l4-burst-{short_tag}"
                 print(
                     f"[fc_online_rl] Primary {gpu_vm.name} ({gpu_vm.zone}) unavailable; "
-                    f"falling back to temporary L4 burst VM {burst_name}...",
+                    f"falling back to temporary multi-zone L4 burst VM {burst_name}...",
                     flush=True,
                 )
-                b_ok, b_node, b_ip, b_err = _create_l4_burst_vm(burst_name)
+                b_ok, b_node, b_ip, b_err = burst_create(burst_name)
                 if b_ok and b_node is not None:
                     # Release unused primary GPU claim so sibling tracks are not blocked.
                     fc_lab_coord.release_claim(self.claims_dir, gpu_vm.name, owner=self.owner)
@@ -3736,6 +3803,7 @@ class SpotFleetManager:
                         "zone": b_node.zone,
                         "ip": b_ip,
                         "is_burst": True,
+                        "fallback_from": gpu_vm.name,
                         "started_ts": time.time(),
                     }
                     return self.active_gpu_vm
@@ -3781,7 +3849,8 @@ class SpotFleetManager:
             return self.active_gpu_vm
 
         self._stop_failed_boot_vm_if_needed(node, err)
-        if self.vm_start_fn is _default_vm_start:
+        if self._gpu_fallback_enabled():
+            burst_create = self.burst_l4_create_fn or _create_l4_burst_vm
             short_tag = hashlib.sha256(f"{self.owner}:{self.pid}:{time.time_ns()}".encode("utf-8")).hexdigest()[:6]
             burst_name = f"civ5-rl-l4-burst-{short_tag}"
             print(
@@ -3789,7 +3858,7 @@ class SpotFleetManager:
                 f"falling back to Spot L4 burst VM {burst_name}...",
                 flush=True,
             )
-            b_ok, b_node, b_ip, b_err = _create_l4_burst_vm(burst_name)
+            b_ok, b_node, b_ip, b_err = burst_create(burst_name)
             if b_ok and b_node is not None and b_ip:
                 fc_lab_coord.release_claim(self.claims_dir, node.name, owner=self.owner)
                 self.claimed_nodes.pop(node.name, None)
@@ -5014,6 +5083,7 @@ class OnlineRLLineage:
         self.checkpoints_dir = self.work_dir / "checkpoints"
         self.manifest_path = self.work_dir / "manifest.json"
         self.iterations_log_path = self.work_dir / "iterations.jsonl"
+        self.telemetry_log_path = self.work_dir / "telemetry.jsonl"
         self.alerts_log_path = self.work_dir / "alerts.jsonl"
         self.thresholds = thresholds or KillSwitchThresholds(
             min_t100_cities=float(config.min_t100_cities),
@@ -5096,6 +5166,7 @@ class OnlineRLLineage:
         self._last_spend_clock: Optional[float] = None
         self.status: str = "initialized"
         self.halt_reason: str = ""
+        self.signal_health_quarantine: Optional[Dict[str, Any]] = None
         local_bin = resolve_local_binary_path(
             config.binary,
             config.engine_profile,
@@ -5414,6 +5485,7 @@ class OnlineRLLineage:
             "outer_gate_results": list(self.outer_gate_results[-20:]),
             "vgs_runs": len(self.vgs_runs),
             "escalation_alerts": list(self.escalation_alerts[-20:]),
+            "signal_health_quarantine": self.signal_health_quarantine,
             "league_pool": list(self.league_pool[-16:]),
             "history": self.history[-50:],
             "updated_at": utc_now_iso(),
@@ -7004,6 +7076,9 @@ class OnlineRLLineage:
                 "subsystem_row_share": signal_health["subsystem_row_share"],
                 "reward_component_means": signal_health["reward_component_means"],
                 "cap_loss_on_capture_turn_frac": signal_health["cap_loss_on_capture_turn_frac"],
+                "cap_loss_games": signal_health["cap_loss_games"],
+                "cap_loss_on_capture_turn_hits": signal_health["cap_loss_on_capture_turn_hits"],
+                "games_by_turn": signal_health["games_by_turn"],
                 "foreign_chunks_dropped": foreign_chunks_dropped,
                 "foreign_chunks_dropped_total": int(self._foreign_chunks_dropped_total),
                 "duplicate_chunks_skipped": duplicate_chunks_skipped,
@@ -7356,6 +7431,9 @@ class OnlineRLLineage:
                 "subsystem_row_share": batch_signal_health["subsystem_row_share"],
                 "reward_component_means": batch_signal_health["reward_component_means"],
                 "cap_loss_on_capture_turn_frac": batch_signal_health["cap_loss_on_capture_turn_frac"],
+                "cap_loss_games": batch_signal_health["cap_loss_games"],
+                "cap_loss_on_capture_turn_hits": batch_signal_health["cap_loss_on_capture_turn_hits"],
+                "games_by_turn": batch_signal_health["games_by_turn"],
                 "vgs_sample_fct1": vgs_pulled["path"],
                 "vm_count": len(vm_records),
                 "errors": errors,
@@ -7490,12 +7568,16 @@ class OnlineRLLineage:
             local_batch_str = str(telemetry.extra.get("local_rl_batch") or rl_batch)
             if local_batch_str and Path(local_batch_str).is_file():
                 remote_batch = str(remote_iter_dir / "batch.npz")
+                _batch_bytes = Path(local_batch_str).stat().st_size
+                # Scale upload timeout with batch size (~8 MB/s conservative floor + 180s margin)
+                # so large 5-10 GB varlen batches never hit a fixed 300s SCP timeout over cross-region links.
+                _batch_scp_timeout = max(SCP_TIMEOUT_SEC, int(_batch_bytes / (8 * 1024 * 1024)) + 180)
                 _scp_to_vm(
                     Path(local_batch_str),
                     gpu_ip,
                     remote_batch,
                     run_cmd_fn=self.transfer_cmd_fn,
-                    timeout=SCP_TIMEOUT_SEC,
+                    timeout=_batch_scp_timeout,
                 )
                 rl_batch = remote_batch
                 uploaded_remote_batch = remote_batch
@@ -7854,6 +7936,48 @@ class OnlineRLLineage:
             rec["error"] = f"vgs_error({type(exc).__name__}: {exc})"
         return rec
 
+    def _check_live_batch_signal_health(
+        self,
+        iteration: int,
+        collected_tel: OnlineTelemetry,
+    ) -> Dict[str, Any]:
+        """Run automatic live per-batch Signal-Health Guard via `fc_learning_integrity_gate`."""
+        try:
+            import fc_learning_integrity_gate as _lig  # type: ignore
+        except ImportError:
+            scripts_dir = str(Path(__file__).resolve().parent)
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            import fc_learning_integrity_gate as _lig  # type: ignore
+
+        eff_u_keep, _ = resolve_keep_probs(
+            self.config.engine_profile,
+            self.config.unit_keep_prob,
+            self.config.micro_keep_prob,
+        )
+        prof_l = str(self.config.engine_profile or "").strip().lower()
+        is_r6 = (
+            prof_l == "v26_space_conv_r6"
+            or build_engine_actor_env(self.config.engine_profile).get("CIV5_FC_REWARD_V6_EVENT") == "1"
+        )
+        extra = dict(collected_tel.extra) if isinstance(collected_tel.extra, Mapping) else {}
+        batch_summary: Dict[str, Any] = {
+            **collected_tel.to_dict(),
+            **extra,
+            "engine_profile": self.config.engine_profile,
+            "iteration": int(iteration),
+        }
+        health = _lig.check_batch_preflight_health(
+            batch_summary,
+            min_unit_order_share=(0.15 if eff_u_keep >= 0.5 else 0.0),
+            min_cap_loss_on_capture_turn_frac=(0.95 if is_r6 else None),
+            require_present=False,
+        )
+        health["engine_profile"] = self.config.engine_profile
+        health["unit_keep_prob"] = float(eff_u_keep)
+        health["is_r6"] = bool(is_r6)
+        return health
+
     def run_single_iteration(self) -> Dict[str, Any]:
         """Execute one complete moving-anchor online RL iteration (collect -> train -> kill-switch -> VGS/outer-gate)."""
         next_iter = self.iteration + 1
@@ -7882,6 +8006,58 @@ class OnlineRLLineage:
                 "decisions": collected_tel.decisions,
                 "min_decisions_per_update": self.config.min_decisions_per_update,
             }
+
+        # 1b. Automatic Live Per-Batch Signal-Health Guard BEFORE burning GPU train compute
+        if not self.config.dry_run:
+            sig_health = self._check_live_batch_signal_health(next_iter, collected_tel)
+            if not sig_health.get("ok", True):
+                reasons_list = [str(r) for r in (sig_health.get("reasons") or [])]
+                reasons_str = "; ".join(reasons_list) or "unknown_signal_health_violation"
+                q_msg = (
+                    f"[online_rl] QUARANTINED by live Signal-Health Guard "
+                    f"(lineage={self.config.lineage_id}, iter={next_iter}, "
+                    f"profile={self.config.engine_profile}): {reasons_str}"
+                )
+                print(q_msg, file=sys.stderr, flush=True)
+                self.status = "QUARANTINED_SIGNAL_HEALTH"
+                self.halt_reason = f"signal_health_quarantine({reasons_str})"
+                quarantine_event: Dict[str, Any] = {
+                    "event": "[online_rl] QUARANTINED by live Signal-Health Guard",
+                    "message": q_msg,
+                    "lineage_id": self.config.lineage_id,
+                    "iteration": next_iter,
+                    "status": self.status,
+                    "decision": "quarantined",
+                    "quarantined": True,
+                    "halt_reason": self.halt_reason,
+                    "engine_profile": self.config.engine_profile,
+                    "signal_health_guard": sig_health,
+                    "telemetry": collected_tel.to_dict(),
+                    "ts": utc_now_iso(),
+                }
+                self.signal_health_quarantine = {
+                    "event": quarantine_event["event"],
+                    "message": q_msg,
+                    "iteration": next_iter,
+                    "reasons": reasons_list,
+                    "metrics": dict(sig_health.get("metrics") or {}),
+                    "ts": quarantine_event["ts"],
+                }
+                self._log_escalation_alert(
+                    "QUARANTINED_SIGNAL_HEALTH",
+                    q_msg,
+                    details={
+                        "iteration": next_iter,
+                        "engine_profile": self.config.engine_profile,
+                        "reasons": reasons_list,
+                        "metrics": dict(sig_health.get("metrics") or {}),
+                    },
+                )
+                self.history.append(quarantine_event)
+                append_jsonl(self.iterations_log_path, quarantine_event)
+                append_jsonl(self.telemetry_log_path, quarantine_event)
+                self.save_manifest_atomic()
+                return quarantine_event
 
         # 2. Run moving-anchor learner step on GPU (anchor = pi_{k-1})
         trainer = self.train_step_fn or self._default_train_step
@@ -8292,7 +8468,11 @@ class OnlineRLLineage:
                             f"armd_kl12={tm.get('val_armd_sub_kl_12')} armd_kl1={tm.get('val_armd_sub_kl_1')}",
                             flush=True,
                         )
-                    if step_res.get("circuit_breaker_tripped") or self.status == "HALTED_ROLLBACK_CIRCUIT_BREAKER":
+                    if (
+                        step_res.get("circuit_breaker_tripped")
+                        or step_res.get("quarantined")
+                        or self.status in ("HALTED_ROLLBACK_CIRCUIT_BREAKER", "QUARANTINED_SIGNAL_HEALTH")
+                    ):
                         break
                     if step_res.get("status") == "waiting_for_decisions":
                         wait_s = min(30.0, max(0.0, float(self.config.update_interval_sec) / 12.0))

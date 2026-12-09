@@ -3750,6 +3750,206 @@ def _compute_mem_gru_grad_norm(model: Any) -> float:
     return math.sqrt(sq_sum) if has_grad else 0.0
 
 
+def compute_per_head_grad_norms(
+    model: Any,
+    *,
+    n_subsystems: int = 15,
+) -> Dict[str, Any]:
+    """Compute lightweight raw L2 gradient norms by head/trunk and per-subsystem embedding rows.
+
+    Zero extra backward passes and zero extra parameters; reads existing `.grad` tensors
+    immediately after `loss.backward()` before optimizer step.
+    """
+    import torch
+
+    actor_trunk_sq = 0.0
+    action_head_sq = 0.0
+    critic_head_sq = 0.0
+    mem_gru_sq = 0.0
+    sub_sq = np.zeros((int(n_subsystems),), dtype=np.float64)
+
+    for name, p in model.named_parameters():
+        if p.grad is None:
+            continue
+        g = p.grad.detach().float()
+        g_sq = float((g * g).sum().item())
+        if not math.isfinite(g_sq):
+            continue
+        if name.startswith("training_heads."):
+            critic_head_sq += g_sq
+        elif name.startswith("mem_gru."):
+            mem_gru_sq += g_sq
+        elif name.startswith(("world_", "plan_", "mem_to_tok")):
+            actor_trunk_sq += g_sq
+        else:
+            action_head_sq += g_sq
+
+        if name in (
+            "sub_emb.weight",
+            "sub_film_gamma.weight",
+            "sub_film_beta.weight",
+            "domain_temp_scale",
+        ):
+            if g.ndim == 2 and int(g.shape[0]) == int(n_subsystems):
+                row_sq = (g * g).sum(dim=-1).cpu().numpy().astype(np.float64, copy=False)
+                sub_sq += np.where(np.isfinite(row_sq), row_sq, 0.0)
+            elif g.ndim == 1 and int(g.shape[0]) == int(n_subsystems):
+                row_sq = (g * g).cpu().numpy().astype(np.float64, copy=False)
+                sub_sq += np.where(np.isfinite(row_sq), row_sq, 0.0)
+
+    return {
+        "actor_trunk": math.sqrt(max(0.0, actor_trunk_sq)),
+        "action_head": math.sqrt(max(0.0, action_head_sq)),
+        "critic_head": math.sqrt(max(0.0, critic_head_sq)),
+        "mem_gru": math.sqrt(max(0.0, mem_gru_sq)),
+        "sub_grad_norm_by_sub": {
+            i: round(float(math.sqrt(max(0.0, float(sub_sq[i])))), 6)
+            for i in range(int(n_subsystems))
+        },
+    }
+
+
+def compute_per_subsystem_policy_health(
+    logits_new: Any,
+    logits_old: Any,
+    cand_mask: Any,
+    sub_id: Any,
+    *,
+    n_subsystems: int = 15,
+) -> Dict[str, Any]:
+    """Compute per-subsystem sample counts, effective counts (>=2 legal cands), mean entropy, and top-1 flip rate.
+
+    `parent_vs_child_flip_rate_by_sub[s]` is the fraction of validation decisions in subsystem `s`
+    where `argmax(logits_new) != argmax(logits_old)` over legal candidates (`cand_mask == True`).
+    Pure NumPy/PyTorch-agnostic helper for both live offline validation and unit tests.
+    """
+    lg_new = _to_numpy_array(logits_new, dtype=np.float64)
+    lg_old = _to_numpy_array(logits_old, dtype=np.float64)
+    cm = _to_numpy_array(cand_mask, dtype=np.bool_)
+    sid = _to_numpy_array(sub_id, dtype=np.int64).reshape(-1)
+    if lg_new.ndim != 2 or lg_old.shape != lg_new.shape or cm.shape != lg_new.shape:
+        raise ValueError(
+            f"Shape mismatch: logits_new={lg_new.shape}, logits_old={lg_old.shape}, cand_mask={cm.shape}"
+        )
+    if sid.shape[0] != lg_new.shape[0]:
+        raise ValueError(f"sub_id length {sid.shape[0]} != batch size {lg_new.shape[0]}")
+
+    n_sub = int(n_subsystems)
+    n_rows = np.zeros((n_sub,), dtype=np.int64)
+    n_eff = np.zeros((n_sub,), dtype=np.int64)
+    ent_sum = np.zeros((n_sub,), dtype=np.float64)
+    flip_sum = np.zeros((n_sub,), dtype=np.int64)
+
+    cand_cnt = cm.sum(axis=-1)
+    valid_row = (cand_cnt >= 1) & (sid >= 0) & (sid < n_sub)
+    if np.any(valid_row):
+        lg_n_v = np.where(cm[valid_row], lg_new[valid_row], -1e9)
+        lg_o_v = np.where(cm[valid_row], lg_old[valid_row], -1e9)
+        cm_v = cm[valid_row]
+        sid_v = sid[valid_row]
+        cc_v = cand_cnt[valid_row]
+
+        # Numerically stable masked softmax & entropy
+        max_n = np.max(lg_n_v, axis=-1, keepdims=True)
+        shifted = np.where(cm_v, lg_n_v - max_n, -1e9)
+        exp_n = np.where(cm_v, np.exp(np.clip(shifted, -80.0, 0.0)), 0.0)
+        z = np.maximum(exp_n.sum(axis=-1, keepdims=True), 1e-12)
+        probs = exp_n / z
+        log_p = np.where(cm_v & (probs > 0.0), np.log(np.maximum(probs, 1e-30)), 0.0)
+        row_ent = -np.sum(np.where(cm_v, probs * log_p, 0.0), axis=-1)
+        row_flip = (np.argmax(lg_n_v, axis=-1) != np.argmax(lg_o_v, axis=-1)).astype(np.int64)
+        row_eff = (cc_v >= 2).astype(np.int64)
+
+        np.add.at(n_rows, sid_v, 1)
+        np.add.at(n_eff, sid_v, row_eff)
+        np.add.at(ent_sum, sid_v, np.where(np.isfinite(row_ent), row_ent, 0.0))
+        np.add.at(flip_sum, sid_v, row_flip)
+
+    sample_count_by_sub = {i: int(n_rows[i]) for i in range(n_sub) if n_rows[i] > 0}
+    effective_sample_count_by_sub = {i: int(n_eff[i]) for i in range(n_sub) if n_rows[i] > 0}
+    mean_entropy_by_sub = {
+        i: round(float(ent_sum[i] / float(n_rows[i])), 6)
+        for i in range(n_sub)
+        if n_rows[i] > 0
+    }
+    parent_vs_child_flip_rate_by_sub = {
+        i: round(float(flip_sum[i] / float(n_rows[i])), 6)
+        for i in range(n_sub)
+        if n_rows[i] > 0
+    }
+    return {
+        "sample_count_by_sub": sample_count_by_sub,
+        "effective_sample_count_by_sub": effective_sample_count_by_sub,
+        "mean_entropy_by_sub": mean_entropy_by_sub,
+        "parent_vs_child_flip_rate_by_sub": parent_vs_child_flip_rate_by_sub,
+    }
+
+
+def compute_episode_win_calibration(
+    win_probs: Any,
+    win_labels: Any,
+    episode_ids: Any,
+) -> Dict[str, Any]:
+    """Compute episode-weighted pure-victory calibration (`val_win_brier_episode`, `val_win_auc_or_sep`).
+
+    Aggregates per-row win probabilities to one equally-weighted scalar per unique episode_id so
+    long 330-turn games never dominate short games, then computes episode-level Brier, AUROC, and
+    mean win-vs-loss probability separation.
+    """
+    p = _to_numpy_array(win_probs, dtype=np.float64).reshape(-1)
+    y = _to_numpy_array(win_labels, dtype=np.float64).reshape(-1)
+    ep = _to_numpy_array(episode_ids, dtype=np.int64).reshape(-1)
+    if p.shape != y.shape or p.shape != ep.shape:
+        raise ValueError(
+            f"Shape mismatch: win_probs={p.shape}, win_labels={y.shape}, episode_ids={ep.shape}"
+        )
+
+    valid = np.isfinite(p) & np.isfinite(y) & (y >= 0.0) & (y <= 1.0)
+    if not np.any(valid):
+        return {
+            "val_win_brier_episode": None,
+            "val_win_auroc_episode": None,
+            "val_win_sep_episode": None,
+            "val_win_auc_or_sep": None,
+            "val_win_ep_n": 0,
+            "val_win_ep_pos": 0,
+            "val_win_ep_neg": 0,
+        }
+
+    p_v = np.clip(p[valid], 0.0, 1.0)
+    y_v = y[valid]
+    ep_v = ep[valid]
+
+    uniq_eps, inv = np.unique(ep_v, return_inverse=True)
+    n_eps = int(uniq_eps.size)
+    ep_cnt = np.bincount(inv, minlength=n_eps).astype(np.float64)
+    ep_p = np.bincount(inv, weights=p_v, minlength=n_eps) / np.maximum(ep_cnt, 1.0)
+    ep_y = (np.bincount(inv, weights=y_v, minlength=n_eps) / np.maximum(ep_cnt, 1.0) >= 0.5).astype(np.float64)
+
+    cal = compute_binary_calibration_metrics(ep_p, ep_y)
+    brier_ep = round(float(cal["brier"]), 5) if math.isfinite(cal["brier"]) else None
+    auroc_ep = round(float(cal["auroc"]), 5) if math.isfinite(cal["auroc"]) else None
+
+    pos_mask = ep_y >= 0.5
+    n_pos = int(np.sum(pos_mask))
+    n_neg = int(n_eps - n_pos)
+    sep_ep: Optional[float] = (
+        round(float(np.mean(ep_p[pos_mask]) - np.mean(ep_p[~pos_mask])), 5)
+        if (n_pos > 0 and n_neg > 0)
+        else None
+    )
+    auc_or_sep = auroc_ep if auroc_ep is not None else sep_ep
+    return {
+        "val_win_brier_episode": brier_ep,
+        "val_win_auroc_episode": auroc_ep,
+        "val_win_sep_episode": sep_ep,
+        "val_win_auc_or_sep": auc_or_sep,
+        "val_win_ep_n": n_eps,
+        "val_win_ep_pos": n_pos,
+        "val_win_ep_neg": n_neg,
+    }
+
+
 def unroll_bptt_chunk_minibatch(
     model: Any,
     bptt_chunks: Mapping[str, Any],
@@ -4934,8 +5134,10 @@ def cmd_train(args: argparse.Namespace) -> int:
             acc = {
                 "pg": 0.0, "vf": 0.0, "cf": 0.0, "cap_risk": 0.0, "plan_aux": 0.0, "plan_pg": 0.0,
                 "kl": 0.0, "clip": 0.0, "ent": 0.0, "ema_kl": 0.0, "pres": 0.0, "sp": 0.0, "n": 0,
-                "mem_gru_grad_norm": 0.0, "bptt_step_ms": 0.0, "mem_drift_sum": 0.0, "mem_drift_cnt": 0,
+                "mem_gru_grad_norm": 0.0, "actor_trunk_grad_norm": 0.0, "action_head_grad_norm": 0.0,
+                "critic_head_grad_norm": 0.0, "bptt_step_ms": 0.0, "mem_drift_sum": 0.0, "mem_drift_cnt": 0,
             }
+            sub_grad_norm_sum = np.zeros((bm.N_SUBSYSTEMS,), dtype=np.float64)
             ep_plan_ok_t = torch.zeros((), dtype=torch.long, device=dev)
             ep_plan_n_t = torch.zeros((), dtype=torch.long, device=dev)
             ep_plan_ent_t = torch.zeros((), dtype=torch.float32, device=dev)
@@ -5299,7 +5501,8 @@ def cmd_train(args: argparse.Namespace) -> int:
                             ep_plan_n_t = ep_plan_n_t + sp_plan_logits.shape[0]
 
                 loss.backward()
-                step_gru_gn = _compute_mem_gru_grad_norm(model)
+                head_gn = compute_per_head_grad_norms(model, n_subsystems=bm.N_SUBSYSTEMS)
+                step_gru_gn = float(head_gn["mem_gru"])
                 torch.nn.utils.clip_grad_norm_(trainable, 1.0)
                 opt.step()
                 step_ms = (time.perf_counter() - step_t0) * 1000.0
@@ -5317,6 +5520,11 @@ def cmd_train(args: argparse.Namespace) -> int:
                 acc["pres"] += pres_v
                 acc["sp"] += sp_v
                 acc["mem_gru_grad_norm"] += step_gru_gn
+                acc["actor_trunk_grad_norm"] += float(head_gn["actor_trunk"])
+                acc["action_head_grad_norm"] += float(head_gn["action_head"])
+                acc["critic_head_grad_norm"] += float(head_gn["critic_head"])
+                for sid_g, gn_g in head_gn["sub_grad_norm_by_sub"].items():
+                    sub_grad_norm_sum[int(sid_g)] += float(gn_g)
                 acc["bptt_step_ms"] += step_ms
                 acc["n"] += 1
 
@@ -5332,6 +5540,17 @@ def cmd_train(args: argparse.Namespace) -> int:
             policy_drift_by_sub: Dict[int, Optional[float]] = {
                 i: (round(float(sub_kl_sum[i] / sub_kl_cnt[i]), 6) if sub_kl_cnt[i] > 0 else None)
                 for i in range(bm.N_SUBSYSTEMS)
+            }
+            head_grad_norms_ep = {
+                "actor_trunk": round(acc["actor_trunk_grad_norm"] / d, 6),
+                "action_head": round(acc["action_head_grad_norm"] / d, 6),
+                "critic_head": round(acc["critic_head_grad_norm"] / d, 6),
+                "mem_gru": round(acc["mem_gru_grad_norm"] / d, 6),
+            }
+            sub_grad_norm_by_sub_ep = {
+                i: round(float(sub_grad_norm_sum[i] / d), 6)
+                for i in range(bm.N_SUBSYSTEMS)
+                if sub_kl_cnt[i] > 0 or sub_grad_norm_sum[i] > 0.0
             }
             stats_last = {
                 "epoch": ep,
@@ -5350,6 +5569,8 @@ def cmd_train(args: argparse.Namespace) -> int:
                 "bptt_burn_in": bptt_burn_in,
                 "n_chunks": n_bptt_chunks,
                 "mem_gru_grad_norm": round(acc["mem_gru_grad_norm"] / d, 6),
+                "head_grad_norms": head_grad_norms_ep,
+                "sub_grad_norm_by_sub": sub_grad_norm_by_sub_ep,
                 "bptt_step_ms": round(acc["bptt_step_ms"] / d, 3),
                 "mem_drift_from_stored": round(
                     acc["mem_drift_sum"] / float(max(1, acc["mem_drift_cnt"])), 6
@@ -5485,9 +5706,20 @@ def cmd_train(args: argparse.Namespace) -> int:
 
             print(f"[bnw-rl-train] ep {ep}/{args.epochs} {stats_last}", flush=True)
             stop_kl = (4.0 * eff_target_kl) if args.adaptive_kl else eff_target_kl
-            # Early-stop & rollback on exact distribution KL OR any single subsystem blowing > 0.05 OR approx_kl > 0.50
+            # Early-stop & rollback on exact distribution KL OR any well-sampled subsystem blowing > max_sub_kl_stop OR approx_kl > 0.50
+            # Guard tiny subsystem slices (e.g. SUB_RESEARCH at ~0.8% rows) with min-sample shrinkage so noise cannot roll back macro updates.
             early_stop_metric = mean_ema_kl if (old_logits_ref is not None and cur_ema_kl_coef > 0.0) else stats_last["approx_kl"]
-            max_sub_drift = max((v for v in policy_drift_by_sub.values() if v is not None), default=0.0)
+            _eff_sub_drifts = {
+                int(sid_i): float(v) * min(1.0, float(sub_kl_cnt[int(sid_i)]) / 512.0)
+                for sid_i, v in policy_drift_by_sub.items()
+                if v is not None and int(sub_kl_cnt[int(sid_i)]) >= 128
+            }
+            if _eff_sub_drifts:
+                max_sub_drift_sid = max(_eff_sub_drifts, key=_eff_sub_drifts.get)
+                max_sub_drift = float(_eff_sub_drifts[max_sub_drift_sid])
+            else:
+                max_sub_drift_sid = -1
+                max_sub_drift = 0.0
             max_sub_stop = float(getattr(args, "max_sub_kl_stop", 0.05))
             kl_blown = (
                 (eff_target_kl > 0 and early_stop_metric > stop_kl)
@@ -5495,14 +5727,16 @@ def cmd_train(args: argparse.Namespace) -> int:
                 or (stats_last["approx_kl"] > 0.50)
             )
             if kl_blown:
+                _sid_lbl = f"{max_sub_drift_sid}:{SUBSYSTEM_NAMES.get(max_sub_drift_sid, 'none')}" if max_sub_drift_sid >= 0 else "none"
                 print(
                     f"[bnw-rl-train] Early stop & ROLLBACK at ep {ep}: dist_kl={early_stop_metric:.5f}, "
-                    f"max_sub_kl={max_sub_drift:.5f}, approx_kl={stats_last['approx_kl']:.5f}; "
+                    f"max_sub_kl={max_sub_drift:.5f} ({_sid_lbl}), approx_kl={stats_last['approx_kl']:.5f}; "
                     f"reverting to safe pre-ep {ep - 1} weights!",
                     flush=True,
                 )
                 model.load_state_dict({k: v.to(dev) for k, v in pre_ep_state.items()})
                 stats_last["rolled_back_to_epoch"] = ep - 1
+                stats_last["rolled_back_sub_sid"] = max_sub_drift_sid
                 break
             best_safe_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             best_safe_ep = ep
@@ -5515,13 +5749,17 @@ def cmd_train(args: argparse.Namespace) -> int:
         model.eval()
         v_sub_sum = np.zeros((bm.N_SUBSYSTEMS,), dtype=np.float64)
         v_sub_cnt = np.zeros((bm.N_SUBSYSTEMS,), dtype=np.int64)
+        v_sub_eff_cnt = np.zeros((bm.N_SUBSYSTEMS,), dtype=np.int64)
+        v_sub_ent_sum = np.zeros((bm.N_SUBSYSTEMS,), dtype=np.float64)
+        v_sub_flip_sum = np.zeros((bm.N_SUBSYSTEMS,), dtype=np.int64)
+        v_sub_health_cnt = np.zeros((bm.N_SUBSYSTEMS,), dtype=np.int64)
         v_armd_sum = np.zeros((bm.N_SUBSYSTEMS,), dtype=np.float64)
         v_armd_cnt = np.zeros((bm.N_SUBSYSTEMS,), dtype=np.int64)
         v_cf_sum, v_cf_active_mb, v_cf_total_mb = 0.0, 0, 0
         v_cap_p, v_cap_l, v_cap_v = [], [], []
         v_preds_val, v_trues_val = [], []
         v_loss_val_sum, v_loss_val_cnt = 0.0, 0
-        v_win_probs_val, v_win_labels_val = [], []
+        v_win_probs_val, v_win_labels_val, v_win_ep_ids_val = [], [], []
         # Calibrate win-return threshold strictly from train split realized MC returns vs binary
         # `official_outcome > 0` (zero val leak, avoiding false >=1.0 threshold on deity_v4_monotone).
         win_prob_thresh = 1.5 if v_win_max_eff >= 2.5 else 0.5
@@ -5656,19 +5894,50 @@ def cmd_train(args: argparse.Namespace) -> int:
                     ).sum(dim=-1).clamp(0.0, 1.0)
                     v_win_probs_val.append(p_win_mb.cpu().numpy())
                     v_win_labels_val.append(outcome_win_t[vidx].cpu().numpy())
+                    v_win_ep_ids_val.append(ep_ids_all_np[vidx.detach().cpu().numpy()])
                 lg_f = lg.float()
-                lp_all = F.log_softmax(lg_f.masked_fill(~cm[vidx], -1e9), dim=-1)
+                lg_new_masked = lg_f.masked_fill(~cm[vidx], -1e9)
+                lp_all = F.log_softmax(lg_new_masked, dim=-1)
+                p_new_all = lp_all.exp()
                 new_lp = lp_all.gather(1, act[vidx].unsqueeze(1)).squeeze(1)
                 step_v_logits = old_logits_ref[vidx] if (is_dual_anchor and old_logits_ref is not None) else ref_logits_anchor[vidx]
                 anc_lg = step_v_logits.float().masked_fill(~cm[vidx], -1e9)
                 anc_p = F.softmax(anc_lg, dim=-1)
                 anc_lp = F.log_softmax(anc_lg, dim=-1)
                 rkl = torch.where(cm[vidx], anc_p * (anc_lp - lp_all), torch.zeros_like(anc_p)).sum(dim=-1).clamp(min=0.0)
-                v_sid_list = sid[vidx].cpu().numpy().tolist()
+                v_sid_np = sid[vidx].cpu().numpy().astype(np.int64, copy=False)
+                v_sid_list = v_sid_np.tolist()
                 for sid_i, kl_i in zip(v_sid_list, rkl.cpu().numpy().tolist()):
                     if math.isfinite(kl_i) and 0 <= sid_i < bm.N_SUBSYSTEMS:
                         v_sub_sum[sid_i] += kl_i
                         v_sub_cnt[sid_i] += 1
+                parent_v_logits = old_logits_ref[vidx] if old_logits_ref is not None else ref_logits_anchor[vidx]
+                parent_lg = parent_v_logits.float().masked_fill(~cm[vidx], -1e9)
+                v_cand_cnt_np = cm[vidx].sum(dim=-1).cpu().numpy().astype(np.int64, copy=False)
+                v_row_ent_np = (
+                    -torch.where(cm[vidx], p_new_all * lp_all, torch.zeros_like(p_new_all))
+                    .sum(dim=-1)
+                    .cpu()
+                    .numpy()
+                    .astype(np.float64, copy=False)
+                )
+                v_row_flip_np = (
+                    (lg_new_masked.argmax(dim=-1) != parent_lg.argmax(dim=-1))
+                    .cpu()
+                    .numpy()
+                    .astype(np.int64, copy=False)
+                )
+                v_valid_sub = (v_cand_cnt_np >= 1) & (v_sid_np >= 0) & (v_sid_np < bm.N_SUBSYSTEMS)
+                if np.any(v_valid_sub):
+                    s_ok = v_sid_np[v_valid_sub]
+                    np.add.at(v_sub_health_cnt, s_ok, 1)
+                    np.add.at(v_sub_eff_cnt, s_ok, (v_cand_cnt_np[v_valid_sub] >= 2).astype(np.int64))
+                    np.add.at(
+                        v_sub_ent_sum,
+                        s_ok,
+                        np.where(np.isfinite(v_row_ent_np[v_valid_sub]), v_row_ent_np[v_valid_sub], 0.0),
+                    )
+                    np.add.at(v_sub_flip_sum, s_ok, v_row_flip_np[v_valid_sub])
                 if is_dual_anchor:
                     armd_lg = ref_logits_anchor[vidx].float().masked_fill(~cm[vidx], -1e9)
                     armd_p = F.softmax(armd_lg, dim=-1)
@@ -5777,6 +6046,31 @@ def cmd_train(args: argparse.Namespace) -> int:
             if v_win_probs_val
             else None
         )
+        val_win_ep_cal = (
+            compute_episode_win_calibration(
+                np.concatenate(v_win_probs_val),
+                np.concatenate(v_win_labels_val),
+                np.concatenate(v_win_ep_ids_val),
+            )
+            if v_win_probs_val and v_win_ep_ids_val
+            else None
+        )
+        val_sub_sample_count = {
+            i: int(v_sub_health_cnt[i]) for i in range(bm.N_SUBSYSTEMS) if v_sub_health_cnt[i] > 0
+        }
+        val_sub_effective_sample_count = {
+            i: int(v_sub_eff_cnt[i]) for i in range(bm.N_SUBSYSTEMS) if v_sub_health_cnt[i] > 0
+        }
+        val_sub_mean_entropy = {
+            i: round(float(v_sub_ent_sum[i] / float(v_sub_health_cnt[i])), 6)
+            for i in range(bm.N_SUBSYSTEMS)
+            if v_sub_health_cnt[i] > 0
+        }
+        parent_vs_child_flip_rate_by_sub = {
+            i: round(float(v_sub_flip_sum[i] / float(v_sub_health_cnt[i])), 6)
+            for i in range(bm.N_SUBSYSTEMS)
+            if v_sub_health_cnt[i] > 0
+        }
         offline_val = {
             "n_val": int(val_idx_t.shape[0]),
             "val_n_seeds": int(val_split_info.get("val_n_seeds", 0)),
@@ -5790,6 +6084,21 @@ def cmd_train(args: argparse.Namespace) -> int:
             "val_explained_variance": val_ev_val,
             "val_v_loss": val_v_loss_val,
             "val_win_brier": val_win_brier_val,
+            "val_win_brier_episode": (
+                val_win_ep_cal["val_win_brier_episode"] if val_win_ep_cal is not None else None
+            ),
+            "val_win_auroc_episode": (
+                val_win_ep_cal["val_win_auroc_episode"] if val_win_ep_cal is not None else None
+            ),
+            "val_win_sep_episode": (
+                val_win_ep_cal["val_win_sep_episode"] if val_win_ep_cal is not None else None
+            ),
+            "val_win_auc_or_sep": (
+                val_win_ep_cal["val_win_auc_or_sep"] if val_win_ep_cal is not None else None
+            ),
+            "val_win_ep_n": (val_win_ep_cal["val_win_ep_n"] if val_win_ep_cal is not None else 0),
+            "val_win_ep_pos": (val_win_ep_cal["val_win_ep_pos"] if val_win_ep_cal is not None else 0),
+            "val_win_ep_neg": (val_win_ep_cal["val_win_ep_neg"] if val_win_ep_cal is not None else 0),
             "val_win_prob_thresh": round(float(win_prob_thresh), 4) if v_win_probs_val else None,
             "val_cap_risk_auroc": v_cap_auroc,
             "val_cf_rank_loss": (
@@ -5809,6 +6118,10 @@ def cmd_train(args: argparse.Namespace) -> int:
             "val_sub_kl_12": v_drift.get(SUB_DIPLOMACY_PROACTIVE_ID),
             "sub_kl_12": v_drift.get(SUB_DIPLOMACY_PROACTIVE_ID),
             "val_policy_drift_by_subsystem": v_drift,
+            "val_sub_sample_count": val_sub_sample_count,
+            "val_sub_effective_sample_count": val_sub_effective_sample_count,
+            "val_sub_mean_entropy": val_sub_mean_entropy,
+            "parent_vs_child_flip_rate_by_sub": parent_vs_child_flip_rate_by_sub,
         }
         if is_dual_anchor:
             offline_val["val_armd_sub_kl_1"] = v_armd_drift.get(SUB_CITY_PRODUCTION_ID)
@@ -5891,6 +6204,20 @@ def cmd_train(args: argparse.Namespace) -> int:
         "val_explained_variance": (offline_val["val_explained_variance"] if offline_val is not None else None),
         "val_v_loss": (offline_val["val_v_loss"] if offline_val is not None else None),
         "val_win_brier": (offline_val["val_win_brier"] if offline_val is not None else None),
+        "val_win_brier_episode": (offline_val["val_win_brier_episode"] if offline_val is not None else None),
+        "val_win_auroc_episode": (offline_val["val_win_auroc_episode"] if offline_val is not None else None),
+        "val_win_sep_episode": (offline_val["val_win_sep_episode"] if offline_val is not None else None),
+        "val_win_auc_or_sep": (offline_val["val_win_auc_or_sep"] if offline_val is not None else None),
+        "val_sub_sample_count": (offline_val["val_sub_sample_count"] if offline_val is not None else {}),
+        "val_sub_effective_sample_count": (
+            offline_val["val_sub_effective_sample_count"] if offline_val is not None else {}
+        ),
+        "val_sub_mean_entropy": (offline_val["val_sub_mean_entropy"] if offline_val is not None else {}),
+        "parent_vs_child_flip_rate_by_sub": (
+            offline_val["parent_vs_child_flip_rate_by_sub"] if offline_val is not None else {}
+        ),
+        "head_grad_norms": stats_last.get("head_grad_norms", {}),
+        "sub_grad_norm_by_sub": stats_last.get("sub_grad_norm_by_sub", {}),
         "val_cap_risk_auroc": (offline_val["val_cap_risk_auroc"] if offline_val is not None else None),
         "vtrace_rho_bar": eff_rho_bar_rep,
         "advantage_mode": adv_mode,
