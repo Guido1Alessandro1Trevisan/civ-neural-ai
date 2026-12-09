@@ -8803,7 +8803,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             except ImportError:
                 sys.path.insert(0, str(Path(__file__).resolve().parent))
                 import fc_learning_integrity_gate as _lig  # type: ignore
-            gate_res = _lig.run_all_gates()
+            gate_res = _lig.run_gate()
             if not gate_res.get("all_ok", False):
                 print(
                     "[online_rl] BLOCKED by Gate 1 Learning Integrity pre-flight: "
