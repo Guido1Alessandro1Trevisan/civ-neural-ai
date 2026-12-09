@@ -251,6 +251,7 @@ GCLOUD_DESCRIBE_TIMEOUT_SEC = 60.0
 GCLOUD_STOP_TIMEOUT_SEC = 180.0
 GCLOUD_TEARDOWN_MAX_WORKERS = 2
 SSH_READY_TIMEOUT_SEC = 90.0
+GPU_SSH_READY_TIMEOUT_SEC = 240.0
 SSH_TIMEOUT_SEC = 120.0
 SSH_CLEANUP_TIMEOUT_SEC = 15.0
 SCP_TIMEOUT_SEC = 300.0
@@ -2554,9 +2555,14 @@ def _default_vm_start(
     run_cmd_fn: Any = subprocess.run,
     sleep_fn: Callable[[float], None] = time.sleep,
     clock_fn: Callable[[], float] = time.monotonic,
-    ssh_ready_timeout_sec: float = SSH_READY_TIMEOUT_SEC,
+    ssh_ready_timeout_sec: Optional[float] = None,
 ) -> Tuple[bool, str, str]:
-    """Start a GCP VM via gcloud, resolve its external IP, and wait for sshd readiness (<=90s)."""
+    """Start a GCP VM via gcloud, resolve its internal VPC IP (or external fallback), and wait for sshd readiness."""
+    eff_ssh_timeout = (
+        float(ssh_ready_timeout_sec)
+        if ssh_ready_timeout_sec is not None
+        else (GPU_SSH_READY_TIMEOUT_SEC if vm.kind == "gpu" else SSH_READY_TIMEOUT_SEC)
+    )
     acct_args = _gcloud_auth_args()
     try:
         r = run_cmd_fn(
@@ -2585,13 +2591,14 @@ def _default_vm_start(
                         vm.name,
                         f"--zone={vm.zone}",
                         *acct_args,
-                        "--format=value(networkInterfaces[0].accessConfigs[0].natIP)",
+                        "--format=value(networkInterfaces[0].networkIP,networkInterfaces[0].accessConfigs[0].natIP)",
                     ],
                     capture_output=True,
                     text=True,
                     timeout=GCLOUD_DESCRIBE_TIMEOUT_SEC,
                 )
-                cand_ip = (d.stdout or "").strip()
+                parts = [tok.strip() for tok in (d.stdout or "").strip().split() if tok.strip()]
+                cand_ip = parts[0] if parts else ""
                 if cand_ip:
                     ip = cand_ip
                     break
@@ -2608,7 +2615,7 @@ def _default_vm_start(
 
         ssh_ok, ssh_err = wait_for_ssh_ready(
             ip,
-            timeout_sec=ssh_ready_timeout_sec,
+            timeout_sec=eff_ssh_timeout,
             run_cmd_fn=run_cmd_fn,
             sleep_fn=sleep_fn,
             clock_fn=clock_fn,
@@ -2783,13 +2790,14 @@ def _create_l4_burst_vm(
                         burst_name,
                         f"--zone={zone}",
                         *acct_args,
-                        "--format=value(networkInterfaces[0].accessConfigs[0].natIP)",
+                        "--format=value(networkInterfaces[0].networkIP,networkInterfaces[0].accessConfigs[0].natIP)",
                     ],
                     capture_output=True,
                     text=True,
                     timeout=GCLOUD_DESCRIBE_TIMEOUT_SEC,
                 )
-                cand_ip = (d.stdout or "").strip()
+                parts = [tok.strip() for tok in (d.stdout or "").strip().split() if tok.strip()]
+                cand_ip = parts[0] if parts else ""
                 if cand_ip:
                     ip = cand_ip
                     break
