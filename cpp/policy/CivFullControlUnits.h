@@ -1754,14 +1754,13 @@ inline MilitaryOpPlan SelectMilitaryOperations(CvPlayer& kPlayer,
     // ------------------------------------------------------------------
     // A) Scan owned cities for visible enemy threats & pre-war border massing (strict human FoW!)
     // ------------------------------------------------------------------
-    const bool v26SpaceConv = UnitsDetail::IsV26SpaceConvEnabled();
     int cIter = 0;
     for (const CvCity* pCity = kPlayer.firstCity(&cIter);
          pCity != NULL;
          pCity = kPlayer.nextCity(&cIter)) {
         const int cx = pCity->getX();
         const int cy = pCity->getY();
-        const int scanRad = v26SpaceConv ? 7 : (pCity->isCapital() ? 6 : 5);
+        const int scanRad = pCity->isCapital() ? 6 : 5;
 
         int threatCount = 0;
         int threatStr = 0;
@@ -1783,7 +1782,7 @@ inline MilitaryOpPlan SelectMilitaryOperations(CvPlayer& kPlayer,
                         else ++majorThreatCount;
                         threatStr += UnitsDetail::UnitBestAttackStr1x(pEnemy);
                     }
-                } else if (v26SpaceConv || pCity->isCapital()) {
+                } else if (pCity->isCapital()) {
                     const int nu = pLoop->getNumUnits();
                     for (int u = 0; u < nu; ++u) {
                         const CvUnit* pU = pLoop->getUnitByIndex(u);
@@ -1793,8 +1792,8 @@ inline MilitaryOpPlan SelectMilitaryOperations(CvPlayer& kPlayer,
                         if (pU->getUnitInfo().GetDefaultUnitAIType() == UNITAI_EXPLORE) continue;
                         const PlayerTypes eOwner = pU->getOwner();
                         if (eOwner == ePlayer || eOwner < 0 || static_cast<int>(eOwner) >= MAX_MAJOR_CIVS) continue;
-                        // Restraint when OFF; under V26_SPACE_CONV=1 count visible border massing even inside their borders.
-                        if (!v26SpaceConv && pLoop->getOwner() == eOwner) continue;
+                        // Restraint: units peacefully inside their own borders do not trigger pre-war mobilization.
+                        if (pLoop->getOwner() == eOwner) continue;
                         CvPlayer& kOwner = GET_PLAYER(eOwner);
                         if (!kOwner.isMajorCiv() || !kOwner.isAlive()) continue;
                         const bool bDoF = (kOwner.GetDiplomacyAI() != NULL &&
@@ -1809,7 +1808,7 @@ inline MilitaryOpPlan SelectMilitaryOperations(CvPlayer& kPlayer,
             }
         }
 
-        // P1-7 Fix: Wire perCivMassCount (>=3 non-DoF major units massing near cities)
+        // P1-7 Fix: Wire perCivMassCount (>=3 non-DoF major units outside their borders near Capital!)
         // AND prevent 1 lone rear Barbarian Scout from hijacking the entire army off an active major war front!
         int maxMassCnt = 0;
         int maxMassStr = 0;
@@ -1820,7 +1819,7 @@ inline MilitaryOpPlan SelectMilitaryOperations(CvPlayer& kPlayer,
             }
         }
         const bool hasMajorWar = (empireFeat[EF_AT_WAR_COUNT] > 0.0f);
-        const bool credibleBorderMass = ((v26SpaceConv || pCity->isCapital()) && maxMassCnt >= 3);
+        const bool credibleBorderMass = (pCity->isCapital() && maxMassCnt >= 3);
         const bool loneRearBarb = (majorThreatCount == 0 && barbThreatCount <= 1 && hasMajorWar && !pCity->isCapital());
         if ((threatCount <= 0 && !credibleBorderMass) || loneRearBarb) continue;
 
@@ -4670,22 +4669,9 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                            eDom == DOMAIN_LAND &&
                            plotDistance(curX, curY, opPlan.escort_x, opPlan.escort_y) <= 10) {
                     pGoal = GC.getMap().plot(opPlan.escort_x, opPlan.escort_y);
-                } else if (!UnitsDetail::IsV26SpaceConvEnabled() ||
-                           bRecon ||
-                           eDom == DOMAIN_SEA) {
+                } else {
                     pGoal = UnitsDetail::FindNearestFrontierPlotFoW(pUnit, eTeam, bRecon ? 14 : 10);
                     bGoalIsExplore = (pGoal != NULL);
-                } else {
-                    // V26 Space-Conversion (CIV5_FC_V26_SPACE_CONV=1): keep peacetime land combat
-                    // defenders (Archers/Melee/Siege) near our Capital / nearest own city instead
-                    // of wandering 10+ hexes off toward the fog frontier!
-                    const CvCity* pAnchorCity = UnitsDetail::FindNearestOwnedCity(kPlayer, curX, curY);
-                    if (pAnchorCity == NULL) {
-                        pAnchorCity = kPlayer.getCapitalCity();
-                    }
-                    if (pAnchorCity != NULL && plotDistance(curX, curY, pAnchorCity->getX(), pAnchorCity->getY()) > 3) {
-                        pGoal = pAnchorCity->plot();
-                    }
                 }
 
                 // Collect candidate reachable hexes (ring 1-2 + path step toward goal)
