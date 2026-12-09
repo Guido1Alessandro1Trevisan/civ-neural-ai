@@ -1532,7 +1532,7 @@ inline void RunCityProduction(CvPlayer& kPlayer,
             float ssRelProd = 0.0f;
             if (v26SpaceConv && isSpaceship) {
                 ssRelProd = empire_detail::ClampF(cityProd / std::max(1.0f, maxOwnNonPuppetProd), 0.0f, 1.5f);
-                const ProjectTypes eSSProj = pkU->GetSpaceshipProject();
+                const ProjectTypes eSSProj = static_cast<ProjectTypes>(pkU->GetSpaceshipProject());
                 const CvProjectEntry* pkSSP = (eSSProj != NO_PROJECT) ? GC.getProjectInfo(eSSProj) : NULL;
                 const bool isUniqueSS = (pkSSP != NULL && pkSSP->GetMaxTeamInstances() == 1);
                 if (isUniqueSS && !isCapital && estTurns >= 22 &&
@@ -2840,19 +2840,6 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
                 const bool isSettler   = pkU->IsFound();
                 const bool isTrade     = pkU->IsTrade();
                 const bool isSpaceship = (pkU->GetSpaceshipProject() != NO_PROJECT);
-            // V26 Space-Conversion Diff 3: anti-lockout guard for MaxTeamInstances==1 SS parts on slow satellites
-            // + relative city production feature in v2_feat[4] (strict own-empire state, 100% no-op when OFF).
-            float ssRelProd = 0.0f;
-            if (v26SpaceConv && isSpaceship) {
-                ssRelProd = empire_detail::ClampF(cityProd / std::max(1.0f, maxOwnNonPuppetProd), 0.0f, 1.5f);
-                const ProjectTypes eSSProj = pkU->GetSpaceshipProject();
-                const CvProjectEntry* pkSSP = (eSSProj != NO_PROJECT) ? GC.getProjectInfo(eSSProj) : NULL;
-                const bool isUniqueSS = (pkSSP != NULL && pkSSP->GetMaxTeamInstances() == 1);
-                if (isUniqueSS && !isCapital && estTurns >= 22 &&
-                    cityProd < 0.45f * maxOwnNonPuppetProd && maxOwnNonPuppetProd >= 2.0f * cityProd) {
-                    continue;
-                }
-            }
                 const bool isGP        = (pkU->GetSpecialUnitType() != NO_SPECIALUNIT);
                 const bool isRelUnit   = (ePurchaseYield == YIELD_FAITH && (pkU->IsSpreadReligion() || pkU->IsRemoveHeresy()));
                 if (!isCombat && !isWorker && !isWorkBoat && !isSettler && !isTrade && !isSpaceship && !isGP && !isRelUnit) continue;
