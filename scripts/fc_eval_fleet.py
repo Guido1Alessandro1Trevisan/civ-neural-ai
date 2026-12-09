@@ -158,6 +158,7 @@ DEFAULT_DB = "/home/guido/civ5-work/data/equal.db"
 DEFAULT_LUA = "/home/guido/civ5-work/data/lua"
 DEFAULT_CLAIMS_DIR = REPO_ROOT / "runs" / "claims"
 DEFAULT_SPOT_HEALTH_PATH = REPO_ROOT / "runs" / "spot_health.json"
+DEFAULT_EXPERIMENT_LEDGER_PATH = REPO_ROOT / "runs" / "EXPERIMENT_LEDGER.jsonl"
 SPOT_HEALTH_WINDOW: int = 20
 SPOT_HEALTH_DEMOTE_FAIL_RATE: float = 0.30
 _SPOT_HEALTH_LOCK = threading.Lock()
@@ -1507,6 +1508,7 @@ def merge_and_summarize(
     futility_report: Optional[Dict[str, Any]] = None,
     fleet_overhead: Optional[Dict[str, Any]] = None,
     engine_env: Optional[Mapping[str, str]] = None,
+    experiment_ledger_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     rows = _load_jsonl_files(shard_jsonls)
     eff_engine_env = dict(collect_forwarded_engine_env() if engine_env is None else engine_env)
@@ -1558,6 +1560,30 @@ def merge_and_summarize(
         h2h_champ = [r for r in rows if r.get("arm") == "h2h_champion"]
         h2h_summary = fc_eval.summarize_fishtest_h2h(h2h_cand, h2h_champ)
 
+    eff_ledger_raw = (
+        experiment_ledger_path
+        if experiment_ledger_path is not None
+        else getattr(args, "experiment_ledger_path", None)
+    )
+    eff_ledger_path = Path(eff_ledger_raw) if eff_ledger_raw is not None else None
+    cur_mode = str(getattr(args, "mode", ""))
+    cur_sealed = bool(getattr(args, "sealed", False))
+    cur_diffs = sorted({str(r.get("difficulty", "")).lower() for r in cand_cp_rows if r.get("difficulty")})
+    raw_history = fc_eval.load_experiment_ledger(eff_ledger_path) if eff_ledger_path is not None else None
+    ledger_history = (
+        [
+            e
+            for e in raw_history
+            if ("mode" not in e or str(e.get("mode", "")) == cur_mode)
+            and ("sealed" not in e or bool(e.get("sealed", False)) == cur_sealed)
+            and ("dev_ladder" not in e or bool(e.get("dev_ladder", False)) == dev_ladder)
+            and (not cur_diffs or not e.get("difficulties") or sorted(e.get("difficulties", [])) == cur_diffs)
+        ]
+        if raw_history is not None
+        else None
+    )
+    routing_audit = fc_eval.compute_reward_quality_and_routing(cand_cp_rows, ledger_history=ledger_history)
+
     payload: Dict[str, Any] = {
         "mode": args.mode,
         "tag": args.tag,
@@ -1572,6 +1598,7 @@ def merge_and_summarize(
         "champion_summary": champ_summary,
         "failure_modes": failure_modes,
         "promotion_gate": gate,
+        "reward_quality_and_routing": routing_audit,
         "fishtest_h2h": h2h_summary,
         "games_jsonl": str(games_jsonl),
     }
@@ -1614,6 +1641,52 @@ def merge_and_summarize(
         f"=== PROMOTION GATE === VERDICT={gate['verdict']} deity_milestone={gate.get('deity_milestone', 'NONE')} "
         f"reasons={gate['reasons']}"
     )
+    print(
+        f"[eval_routing] track={routing_audit['recommended_track']} "
+        f"wr={routing_audit['primary_win_rate_pct']:.1f}% "
+        f"kd={routing_audit['combat_kd_mean']} kd_pan={routing_audit['combat_kd_pangaea']} "
+        f"cap_lost={routing_audit['cap_lost_frac']:.2f} "
+        f"apollo={routing_audit['apollo_count']} ss_add={routing_audit['ss_parts_added']} "
+        f"sat={routing_audit['shaping_cap_saturation_frac']:.2f} "
+        f"auc_win={routing_audit['shaping_vs_outcome_auc']} auc_surv={routing_audit['shaping_vs_survival_auc']} "
+        f"audits={routing_audit['triggered_audits']}",
+        flush=True,
+    )
+    is_sealed_or_dev = (
+        str(getattr(args, "mode", "")) == "sealed"
+        or bool(getattr(args, "sealed", False))
+        or dev_ladder
+    )
+    if eff_ledger_path is not None and is_sealed_or_dev and int(routing_audit["n_games"]) > 0:
+        ledger_entry: Dict[str, Any] = {
+            "ts_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "tag": str(getattr(args, "tag", "")),
+            "mode": cur_mode,
+            "dev_ladder": dev_ladder,
+            "sealed": cur_sealed,
+            "difficulties": cur_diffs,
+            "checkpoint": str(getattr(args, "checkpoint", "") or ""),
+            "total_games": int(routing_audit["n_games"]),
+            "official_wins": int(routing_audit["official_wins"]),
+            "primary_win_rate_pct": float(routing_audit["primary_win_rate_pct"]),
+            "win_rate_delta_pp": routing_audit["win_rate_delta_pp"],
+            "mean_bankrupt_turns": float(routing_audit["mean_bankrupt_turns"]),
+            "combat_kd_mean": routing_audit["combat_kd_mean"],
+            "combat_kd_pangaea": routing_audit["combat_kd_pangaea"],
+            "cap_lost_frac": routing_audit["cap_lost_frac"],
+            "cap_lost_by_map": routing_audit["cap_lost_by_map"],
+            "apollo_count": routing_audit["apollo_count"],
+            "ss_parts_added": routing_audit["ss_parts_added"],
+            "ss_add_per_apollo": routing_audit["ss_add_per_apollo"],
+            "shaping_cap_saturation_frac": routing_audit["shaping_cap_saturation_frac"],
+            "shaping_vs_outcome_auc": routing_audit["shaping_vs_outcome_auc"],
+            "shaping_vs_survival_auc": routing_audit["shaping_vs_survival_auc"],
+            "triggered_audits": list(routing_audit["triggered_audits"]),
+            "recommended_track": str(routing_audit["recommended_track"]),
+            "verdict": str(gate.get("verdict", "NO-PROMOTE")),
+            "out_dir": str(out_dir),
+        }
+        fc_eval.append_experiment_ledger(eff_ledger_path, ledger_entry)
     return payload
 
 
@@ -1698,6 +1771,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--claim-owner", default="", help="Owner identifier for VM lease files (implies --use-claims)")
     ap.add_argument("--claim-ttl", type=float, default=3600.0, help="Lease TTL in seconds for claimed VMs (default 3600)")
     ap.add_argument("--spot-health-path", type=Path, default=None, help="Path to rolling spot_health.json (defaults to runs/spot_health.json)")
+    ap.add_argument("--experiment-ledger-path", type=Path, default=None, help="Path to structured EXPERIMENT_LEDGER.jsonl (defaults to runs/EXPERIMENT_LEDGER.jsonl)")
     ap.add_argument("--dry-run", action="store_true", help="Validate args, binary/checkpoint paths, env flags, and shard plan without claiming or booting any VMs")
     ap.add_argument("--out-dir", required=True)
     args = ap.parse_args(argv)
@@ -2121,6 +2195,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     preempt_retries=preempt_retries,
                     active_shards=len(chunks),
                 )
+                experiment_ledger_path = (
+                    args.experiment_ledger_path
+                    if args.experiment_ledger_path is not None
+                    else DEFAULT_EXPERIMENT_LEDGER_PATH
+                )
                 payload = merge_and_summarize(
                     shard_jsonls,
                     out_dir=out_dir,
@@ -2130,6 +2209,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     futility_report=futility_report,
                     fleet_overhead=fleet_overhead,
                     engine_env=engine_env,
+                    experiment_ledger_path=experiment_ledger_path,
                 )
                 if engine_env and not payload.get("engine_env_verified", False):
                     print(

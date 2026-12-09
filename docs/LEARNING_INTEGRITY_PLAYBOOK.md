@@ -110,3 +110,31 @@ Whenever ANY of the 5 concrete behavioral or systems anomalies below fires on a 
 | **4. Zero-win streak** | `>= 4` consecutive online RL iterations/waves with `0` official wins on target difficulty | Advantage/GRPO inversion, reward-dominance violation, stale-policy or plan-PG clipping bug, or C++ endgame stall | Run 2-prong C++ + RL Math Council audit -> fix root cause -> add permanent mutation/regression test |
 | **5. Infra friction** | Any worker/controller disk leak (`ENOSPC`), unpruned stale chunks under backpressure, streaming non-rollback loop, or repeated Spot/SSH pull stalls | Missing worker-side stale-chunk/byte-cap pruning, controller backpressure loop `break`, or hot-reload revert desync | Run 2-prong C++ + RL Math Council audit -> fix root cause -> add permanent mutation/regression test |
 
+### 5.4 Permanent Council Seat 3 — `Methodology & RL Research Auditor`
+
+Alongside Engine/C++ (Seat 1) and RL Math/Systems (Seat 2), **Permanent Council Seat 3 — `Methodology & RL Research Auditor`** convenes automatically whenever ANY of the following 4 triggers fires:
+
+1. **Two consecutive flat waves:** 2 consecutive waves lift primary win rate by `< +5pp`.
+2. **Rollback circuit breaker:** A training wave halts on the rollback circuit breaker.
+3. **Shaping cap saturation:** `shaping_cap_saturation_frac > 0.25` (`> 25%` of evaluated games hit the K/D cap `abs(kd_net) >= 12`, bankruptcy saturation `bankrupt_turns >= 125`, or science cap `t200_sci >= 280`).
+4. **Low shaping rank AUC:** `shaping_vs_outcome_auc < 0.65` (or `shaping_vs_survival_auc < 0.65` when survival separates).
+
+**Mandatory Protocol (all 3 steps required before launching the next wave):**
+1. **Online RL Literature Search:** Search current RL literature online (`PBRS` potential-based shaping, `RUDDER` return decomposition, `OpenAI Five` reward annealing, `AlphaStar` relative metrics & league self-play, `GRPO/CISPO` clipped importance ratios) for proven fixes to the observed failure mode.
+2. **36-Seed Reward-Quality Audit:** Audit exact Mann-Whitney rank AUC of episode shaping/proxy score vs. `official_win` (`shaping_vs_outcome_auc`) and vs. capital survival (`shaping_vs_survival_auc`), plus cap-saturation rates, on the latest 36-seed games.
+3. **Single Falsifiable Hypothesis:** Output **1 concrete falsifiable hypothesis** structured as paired `control` vs. `treatment`, strictly budget-capped, and judged on **36 matched seeds** (recorded in `runs/EXPERIMENT_LEDGER.jsonl` and `experiments/hypotheses.jsonl`).
+
+### 5.5 Structured Experiment Ledger (`runs/EXPERIMENT_LEDGER.jsonl`) & Automatic Post-Wave Bottleneck Routing
+
+Every completed sealed or dev-panel evaluation in `scripts/fc_eval_fleet.py` runs `fc_eval.compute_reward_quality_and_routing`, embeds `reward_quality_and_routing` inside `eval_summary.json`, prints a 1-line `[eval_routing]` summary, and appends 1 compact JSONL record to **`runs/EXPERIMENT_LEDGER.jsonl`** (via atomic/locked `fc_eval.append_experiment_ledger`).
+
+**Automatic Post-Wave Bottleneck Routing (evaluated in priority order):**
+
+| Condition | Routed Track (`recommended_track`) | Action |
+| --- | --- | --- |
+| `shaping_cap_saturation_frac > 0.25` OR `shaping_vs_outcome_auc < 0.65` OR `2 consecutive flat waves` (or rollback circuit breaker) | `methodology_research_audit` | Stop scaling; convene **Permanent Council Seat 3** (§5.4) and run 1 falsifiable 36-seed `control` vs `treatment` test. |
+| `combat_kd_mean < 0.60` OR `pangaea_cap_lost_frac >= 0.75` | `tactical_combat` | Prioritize Stage O Early Defense / combat K/D retention & FoW-legal tactical defense fixes before endgame tuning. |
+| `apollo_count > 0` AND `ss_parts_added / max(1, apollo_count) < 0.50` | `endgame_conversion` | Prioritize Stage E Endgame Space reverse curriculum (`T210..250 -> T320`) and verified Apollo -> SS delivery conversion. |
+| None of the above triggered | `scale_up` | Learning signal, combat survival, and Space conversion are healthy; proceed with full-fleet scaling. |
+
+

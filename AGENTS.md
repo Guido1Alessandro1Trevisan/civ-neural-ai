@@ -48,6 +48,10 @@ pytest tests/test_learning_integrity_mutations.py tests/test_rl_learning_fixes.p
 ```
 
 - **Production-Verified Done:** A fix is NOT verified when code compiles, unit tests pass, or VMs boot — it is verified only when the complete production pipeline succeeds end-to-end under realistic load (e.g., `>= 2` consecutive accepted PPO updates) and demonstrates the intended learning behavior.
+- **Autonomous Methodology Discovery Loop (`docs/LEARNING_INTEGRITY_PLAYBOOK.md` §5.4–5.5):**
+  - Completed sealed/dev evals (`scripts/fc_eval_fleet.py`) embed `reward_quality_and_routing` in `eval_summary.json`, log `[eval_routing]`, and append 1 record to `runs/EXPERIMENT_LEDGER.jsonl`.
+  - Auto-route each post-wave track: `methodology_research_audit` (`shaping_cap_saturation_frac > 0.25`, `shaping_vs_outcome_auc < 0.65`, rollback halt, or 2 consecutive `< +5pp` waves) → `tactical_combat` (`combat_kd_mean < 0.60` or `pangaea_cap_lost_frac >= 0.75`) → `endgame_conversion` (`apollo_count > 0` and `ss_parts_added / max(1, apollo_count) < 0.50`) → `scale_up`.
+  - On `methodology_research_audit`, automatically convene **Permanent Council Seat 3 (`Methodology & RL Research Auditor`)**: online RL literature check, 36-seed reward-vs-win/survival AUC audit, and 1 falsifiable budget-capped `control` vs `treatment` hypothesis on 36 matched seeds.
 
 ---
 

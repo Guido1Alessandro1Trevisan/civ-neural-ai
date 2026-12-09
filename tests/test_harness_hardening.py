@@ -27,6 +27,7 @@ import fc_lab_ledger as ledger  # noqa: E402
 @pytest.fixture(autouse=True)
 def _isolate_spot_health(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(fleet, "DEFAULT_SPOT_HEALTH_PATH", tmp_path / "spot_health.json")
+    monkeypatch.setattr(fleet, "DEFAULT_EXPERIMENT_LEDGER_PATH", tmp_path / "EXPERIMENT_LEDGER.jsonl")
 
 
 # ---------------------------------------------------------------------------

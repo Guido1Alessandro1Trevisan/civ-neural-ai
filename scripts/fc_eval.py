@@ -2927,6 +2927,8 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "units_lost_naval": e_info["xray"]["units_lost_naval"],
             "units_lost_embarked": e_info["xray"]["units_lost_embarked"],
             "combat_kd_ratio": e_info["xray"]["combat_kd_ratio"],
+            "major_combat_kills": int(e_info["xray"].get("major_combat_kills", 0) or 0),
+            "major_combat_losses": int(e_info["xray"].get("major_combat_losses", 0) or 0),
             "cities_lost": int(e_info["cities_lost"]),
             "cities_captured": int(e_info["cities_captured"]),
             "cap_lost": bool(e_info["cap_lost"] or (bool(s_info["summary_valid"]) and not snaps["terminal"]["alive"])),
@@ -3205,6 +3207,439 @@ def append_experiment_result(
     with open(results_jsonl, "a", encoding="utf-8") as fp:
         fp.write(json.dumps(record, separators=(",", ":")) + "\n")
     return record
+
+
+# ============================================================================
+# Autonomous Methodology Discovery Loop: Reward-Quality Audit & Ledger Routing
+# ============================================================================
+def _canon_map_key(row: Mapping[str, Any]) -> str:
+    raw = Path(str(row.get("map") or row.get("map_name") or "")).name.strip().lower()
+    if raw.endswith(".lua"):
+        raw = raw[:-4]
+    return raw or "unknown"
+
+
+def _row_t200_sci(row: Mapping[str, Any]) -> float:
+    val = row.get("t200_sci")
+    if val is not None and val != "":
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            pass
+    snaps = row.get("snapshots") if isinstance(row.get("snapshots"), Mapping) else {}
+    t200 = snaps.get("t200") if isinstance(snaps.get("t200"), Mapping) else {}
+    raw = t200.get("sci", 0.0)
+    try:
+        return float(raw or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _row_combat_kd_ratio(row: Mapping[str, Any]) -> Optional[float]:
+    raw = row.get("combat_kd_ratio")
+    if raw is not None and raw != "":
+        try:
+            fv = float(raw)
+            if math.isfinite(fv):
+                return fv
+        except (TypeError, ValueError):
+            pass
+    kill_keys = ("units_killed_land", "units_killed_naval", "units_killed_embarked")
+    loss_keys = ("units_lost_land", "units_lost_naval", "units_lost_embarked")
+    if any(row.get(k) is not None for k in (*kill_keys, *loss_keys)):
+        k_tot = sum(float(row.get(k) or 0) for k in kill_keys)
+        l_tot = sum(float(row.get(k) or 0) for k in loss_keys)
+        if k_tot > 0.0 or l_tot > 0.0:
+            return (k_tot / l_tot) if l_tot > 0.0 else k_tot
+    if row.get("major_combat_kills") is not None or row.get("major_combat_losses") is not None:
+        k_tot = float(row.get("major_combat_kills") or 0)
+        l_tot = float(row.get("major_combat_losses") or 0)
+        if k_tot > 0.0 or l_tot > 0.0:
+            return (k_tot / l_tot) if l_tot > 0.0 else k_tot
+    return None
+
+
+def _row_kd_net(row: Mapping[str, Any]) -> float:
+    for key in ("kd_net", "major_combat_kd_net"):
+        raw = row.get(key)
+        if raw is not None and raw != "":
+            try:
+                return float(raw)
+            except (TypeError, ValueError):
+                pass
+    if row.get("major_combat_kills") is not None or row.get("major_combat_losses") is not None:
+        return float(row.get("major_combat_kills") or 0) - float(row.get("major_combat_losses") or 0)
+    for key in ("major_combat_kd_by_turn", "combat_kd_by_turn"):
+        kd_map = row.get(key)
+        if isinstance(kd_map, Mapping):
+            return float(sum(float(v or 0) for v in kd_map.values()))
+    kill_keys = ("units_killed_land", "units_killed_naval", "units_killed_embarked")
+    loss_keys = ("units_lost_land", "units_lost_naval", "units_lost_embarked")
+    if any(row.get(k) is not None for k in (*kill_keys, *loss_keys)):
+        k_tot = sum(float(row.get(k) or 0) for k in kill_keys)
+        l_tot = sum(float(row.get(k) or 0) for k in loss_keys)
+        return k_tot - l_tot
+    return 0.0
+
+
+def _row_episode_proxy_score(row: Mapping[str, Any]) -> float:
+    """Non-terminal episode shaping proxy score (strictly excludes `official_win` / `non_time_win`)."""
+    for key in ("shaping_score", "episode_proxy_score", "proxy_score", "shaping_total"):
+        raw = row.get(key)
+        if raw is not None and raw != "":
+            try:
+                fv = float(raw)
+                if math.isfinite(fv):
+                    return fv
+            except (TypeError, ValueError):
+                pass
+    end_t = float(row.get("end_turn", 0) or 0)
+    cap_lost = not _row_cap_survived(row)
+    t200_sci = _row_t200_sci(row)
+    bkr = float(row.get("bankrupt_turns", 0) or 0)
+    unh = float(row.get("unhappy_turns", 0) or 0)
+    apollo_done = (row.get("apollo_done_turn") is not None) or bool(row.get("apollo_done", False))
+    ss_added = float(row.get("ss_parts_added", 0) or 0)
+    cities_cap = float(row.get("cities_captured", 0) or 0)
+    cities_lost = float(row.get("cities_lost", 0) or 0)
+    kd_net = _row_kd_net(row)
+    vts = float(row.get("zero_wonder_vts", 0.0) or 0.0)
+
+    surv_pos = 0.006 * min(max(0.0, end_t), 250.0) + (0.0 if cap_lost else 0.55)
+    sci_pos = min(1.20, max(0.0, t200_sci) / 280.0)
+    emp_pos = min(0.45, 0.15 * max(0.0, cities_cap)) + 0.50 * max(0.0, min(1.0, vts))
+    space_pos = (0.30 if apollo_done else 0.0) + min(0.90, 0.15 * max(0.0, ss_added))
+    kd_pos = max(-0.10, min(0.10, 0.008 * kd_net))
+    bkr_pen = (
+        -min(0.35, 0.005 * max(0.0, bkr))
+        - 0.70 * min(1.0, max(0.0, (bkr - 25.0) / 100.0))
+        - 0.45 * min(1.0, max(0.0, (bkr - 125.0) / 75.0))
+    )
+    unh_pen = -min(0.25, 0.003 * max(0.0, unh))
+    cap_pen = -1.20 if cap_lost else 0.0
+    city_pen = -min(0.16, 0.04 * max(0.0, cities_lost - (1.0 if cap_lost else 0.0)))
+    return round(0.30 * (surv_pos + sci_pos + emp_pos + space_pos + bkr_pen + unh_pen + cap_pen) + kd_pos + city_pen, 6)
+
+
+def _mann_whitney_auc(scores: Sequence[float], labels: Sequence[bool]) -> Optional[float]:
+    """Exact Mann-Whitney U rank AUC with mid-rank tie handling; returns None if only one class exists."""
+    pairs = [(float(s), bool(y)) for s, y in zip(scores, labels) if math.isfinite(float(s))]
+    n_pos = sum(1 for _, y in pairs if y)
+    n_neg = len(pairs) - n_pos
+    if n_pos == 0 or n_neg == 0:
+        return None
+    pairs.sort(key=lambda item: item[0])
+    rank_sum_pos = 0.0
+    i = 0
+    total = len(pairs)
+    while i < total:
+        j = i + 1
+        while j < total and pairs[j][0] == pairs[i][0]:
+            j += 1
+        # 1-based mid-rank for tied slice [i, j)
+        mid_rank = 0.5 * ((i + 1) + j)
+        pos_in_tie = sum(1 for k in range(i, j) if pairs[k][1])
+        rank_sum_pos += mid_rank * float(pos_in_tie)
+        i = j
+    u_pos = rank_sum_pos - (float(n_pos) * float(n_pos + 1) / 2.0)
+    return round(u_pos / float(n_pos * n_neg), 4)
+
+
+def _extract_ledger_win_rate_pct(entry: Mapping[str, Any]) -> Optional[float]:
+    for key in ("primary_win_rate_pct", "official_win_pct", "win_rate_pct"):
+        val = entry.get(key)
+        if val is not None and val != "":
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                pass
+    for key in ("primary_win_rate", "official_win_rate", "win_rate"):
+        val = entry.get(key)
+        if val is not None and val != "":
+            try:
+                fv = float(val)
+                return fv * 100.0 if fv <= 1.0 else fv
+            except (TypeError, ValueError):
+                pass
+    wins = entry.get("official_wins")
+    total = entry.get("total_games", entry.get("n_games"))
+    if wins is not None and total is not None:
+        try:
+            n_val = int(total)
+            if n_val > 0:
+                return 100.0 * float(wins) / float(n_val)
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def _extract_ledger_delta_pp(entry: Mapping[str, Any]) -> Optional[float]:
+    for key in ("win_rate_delta_pp", "primary_win_rate_delta_pp", "delta_pp"):
+        val = entry.get(key)
+        if val is not None and val != "":
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def _extract_ledger_bankrupt_mean(entry: Mapping[str, Any]) -> Optional[float]:
+    for key in ("mean_bankrupt_turns", "bankrupt_turns_mean"):
+        val = entry.get(key)
+        if val is not None and val != "":
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def load_experiment_ledger(ledger_path: Path) -> List[Dict[str, Any]]:
+    """Load structured wave records from `runs/EXPERIMENT_LEDGER.jsonl` (returns `[]` if missing)."""
+    p = Path(ledger_path)
+    if not p.is_file():
+        return []
+    out: List[Dict[str, Any]] = []
+    with open(p, "r", encoding="utf-8", errors="replace") as fp:
+        for line in fp:
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except Exception:
+                continue
+            if isinstance(obj, dict):
+                out.append(obj)
+    return out
+
+
+def append_experiment_ledger(ledger_path: Path, entry: Mapping[str, Any]) -> None:
+    """Atomically append one compact JSONL record to `runs/EXPERIMENT_LEDGER.jsonl`."""
+    p = Path(ledger_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(dict(entry), separators=(",", ":"), sort_keys=True) + "\n"
+    try:
+        import fcntl  # type: ignore[import-not-found]
+    except Exception:
+        fcntl = None  # type: ignore[assignment]
+    with open(p, "a", encoding="utf-8") as fp:
+        if fcntl is not None:
+            fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
+        try:
+            fp.write(line)
+            fp.flush()
+            os.fsync(fp.fileno())
+        finally:
+            if fcntl is not None:
+                fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+
+
+def compute_reward_quality_and_routing(
+    rows: Sequence[Mapping[str, Any]],
+    ledger_history: Optional[Sequence[Mapping[str, Any]]] = None,
+    *,
+    circuit_breaker_tripped: bool = False,
+) -> Dict[str, Any]:
+    """Compute post-wave reward quality, anomaly audit triggers, and automatic bottleneck routing.
+
+    Pure stdlib helper operating directly on `eval_games.jsonl` rows and optional prior
+    `runs/EXPERIMENT_LEDGER.jsonl` history.
+    """
+    all_rows = list(rows or ())
+    valid = [r for r in all_rows if int(r.get("rc", 0) or 0) == 0]
+    n = len(valid)
+    hist = list(ledger_history or ())
+
+    def _has_cp_leak_err(val: Any) -> bool:
+        if val is None:
+            return False
+        try:
+            return int(val) != 0
+        except (TypeError, ValueError):
+            return True
+
+    infra_error_count = sum(
+        1
+        for r in all_rows
+        if (
+            int(r.get("rc", 0) or 0) != 0
+            or str(r.get("loss_cause", "")).strip().lower() == "infra_error"
+            or bool(r.get("missing_audit", False))
+            or _has_cp_leak_err(r.get("cp_leak"))
+        )
+    )
+
+    kd_all: List[float] = []
+    kd_pangaea: List[float] = []
+    map_total: Dict[str, int] = collections.Counter()
+    map_cap_lost: Dict[str, int] = collections.Counter()
+
+    cap_lost_count = 0
+    apollo_count = 0
+    ss_parts_offered = 0
+    ss_parts_picked = 0
+    ss_parts_added = 0
+    saturated_count = 0
+    official_wins = 0
+    bankrupt_vals: List[float] = []
+
+    proxy_scores: List[float] = []
+    win_labels: List[bool] = []
+    surv_labels: List[bool] = []
+
+    for r in valid:
+        mkey = _canon_map_key(r)
+        map_total[mkey] += 1
+        survived = _row_cap_survived(r)
+        if not survived:
+            cap_lost_count += 1
+            map_cap_lost[mkey] += 1
+
+        kd_val = _row_combat_kd_ratio(r)
+        if kd_val is not None:
+            kd_all.append(kd_val)
+            if mkey == "pangaea":
+                kd_pangaea.append(kd_val)
+
+        if r.get("apollo_done_turn") is not None or bool(r.get("apollo_done", False)) or _row_is_space_win(r):
+            apollo_count += 1
+        ss_parts_offered += int(r.get("ss_parts_offered", 0) or 0)
+        ss_parts_picked += int(r.get("ss_parts_picked", 0) or 0)
+        ss_parts_added += int(r.get("ss_parts_added", 0) or 0)
+
+        bkr = float(r.get("bankrupt_turns", 0) or 0)
+        bankrupt_vals.append(bkr)
+        t200_sci = _row_t200_sci(r)
+        kd_net = _row_kd_net(r)
+        if abs(kd_net) >= 12.0 or bkr >= 125.0 or t200_sci >= 280.0:
+            saturated_count += 1
+
+        won = bool(r.get("official_win", False))
+        if won:
+            official_wins += 1
+
+        proxy_scores.append(_row_episode_proxy_score(r))
+        win_labels.append(won)
+        surv_labels.append(survived)
+
+    combat_kd_mean = round(statistics.mean(kd_all), 4) if kd_all else None
+    combat_kd_pangaea = round(statistics.mean(kd_pangaea), 4) if kd_pangaea else None
+    cap_lost_frac = round(float(cap_lost_count) / float(n), 4) if n > 0 else 0.0
+    cap_lost_by_map = {
+        mk: round(float(map_cap_lost[mk]) / float(cnt), 4)
+        for mk, cnt in sorted(map_total.items())
+        if cnt > 0
+    }
+    pangaea_cap_lost_frac = cap_lost_by_map.get("pangaea")
+    ss_add_per_apollo = round(float(ss_parts_added) / float(max(1, apollo_count)), 4) if apollo_count > 0 else None
+    shaping_cap_saturation_frac = round(float(saturated_count) / float(n), 4) if n > 0 else 0.0
+    shaping_vs_outcome_auc = _mann_whitney_auc(proxy_scores, win_labels)
+    shaping_vs_survival_auc = _mann_whitney_auc(proxy_scores, surv_labels)
+
+    primary_win_rate_pct = round(100.0 * float(official_wins) / float(n), 2) if n > 0 else 0.0
+    mean_bankrupt_turns = round(statistics.mean(bankrupt_vals), 2) if bankrupt_vals else 0.0
+
+    # Compute wave-to-wave delta & 2-consecutive-flat-waves check (< +5pp lift)
+    hist_wrs = [wr for wr in (_extract_ledger_win_rate_pct(e) for e in hist) if wr is not None]
+    win_rate_delta_pp: Optional[float] = (
+        round(primary_win_rate_pct - hist_wrs[-1], 2) if (n > 0 and hist_wrs) else None
+    )
+
+    two_flat_waves = False
+    if n > 0 and len(hist_wrs) >= 2:
+        prev_delta = hist_wrs[-1] - hist_wrs[-2]
+        curr_delta = primary_win_rate_pct - hist_wrs[-1]
+        if prev_delta < 5.0 - 1e-9 and curr_delta < 5.0 - 1e-9:
+            two_flat_waves = True
+    elif n > 0 and len(hist) >= 1 and win_rate_delta_pp is not None:
+        prev_explicit = _extract_ledger_delta_pp(hist[-1])
+        if prev_explicit is not None and prev_explicit < 5.0 - 1e-9 and win_rate_delta_pp < 5.0 - 1e-9:
+            two_flat_waves = True
+    elif len(hist) >= 2:
+        last_two_explicit = [_extract_ledger_delta_pp(e) for e in hist[-2:]]
+        if all(d is not None and d < 5.0 - 1e-9 for d in last_two_explicit):
+            if win_rate_delta_pp is None or win_rate_delta_pp < 5.0 - 1e-9:
+                two_flat_waves = True
+
+    triggered_audits: List[str] = []
+
+    # 5 Behavioral Anomaly Triggers (Playbook §5.3)
+    if len(cap_lost_by_map) >= 2 and max(cap_lost_by_map.values()) >= 0.75 and min(cap_lost_by_map.values()) <= 0.50:
+        triggered_audits.append("map_specific_collapse")
+    if ss_parts_picked >= 6 and ss_parts_added == 0:
+        triggered_audits.append("funnel_cliff")
+    hist_bkrs = [b for b in (_extract_ledger_bankrupt_mean(e) for e in hist) if b is not None]
+    if n > 0 and hist_bkrs:
+        if (mean_bankrupt_turns - hist_bkrs[-1]) >= 15.0:
+            triggered_audits.append("economy_drift")
+        elif len(hist_bkrs) >= 2 and hist_bkrs[-2] < hist_bkrs[-1] < mean_bankrupt_turns and (mean_bankrupt_turns - hist_bkrs[-2]) >= 10.0:
+            triggered_audits.append("economy_drift")
+    if n > 0 and official_wins == 0:
+        trailing_zero = 0
+        for e in reversed(hist):
+            ewr = _extract_ledger_win_rate_pct(e)
+            if ewr is not None and ewr <= 0.0:
+                trailing_zero += 1
+            else:
+                break
+        if (1 + trailing_zero) >= 4:
+            triggered_audits.append("zero_win_streak")
+    if infra_error_count > 0:
+        triggered_audits.append("infra_friction")
+
+    # 3 Methodology & Reward-Quality Audit Triggers (Playbook §5.4)
+    if shaping_cap_saturation_frac > 0.25:
+        triggered_audits.append("shaping_cap_saturation")
+    if (shaping_vs_outcome_auc is not None and shaping_vs_outcome_auc < 0.65) or (
+        shaping_vs_survival_auc is not None and shaping_vs_survival_auc < 0.65
+    ):
+        triggered_audits.append("low_shaping_auc")
+    if two_flat_waves:
+        triggered_audits.append("two_flat_waves")
+    if circuit_breaker_tripped:
+        triggered_audits.append("circuit_breaker_tripped")
+
+    # Automatic Post-Wave Bottleneck Routing (Playbook §5.5)
+    if n == 0 and infra_error_count > 0:
+        recommended_track = "infra_debug"
+    elif any(
+        flag in triggered_audits
+        for flag in ("shaping_cap_saturation", "low_shaping_auc", "two_flat_waves", "circuit_breaker_tripped")
+    ):
+        recommended_track = "methodology_research_audit"
+    elif (combat_kd_mean is not None and combat_kd_mean < 0.60) or (
+        pangaea_cap_lost_frac is not None and pangaea_cap_lost_frac >= 0.75
+    ):
+        recommended_track = "tactical_combat"
+    elif apollo_count > 0 and (float(ss_parts_added) / float(max(1, apollo_count))) < 0.50:
+        recommended_track = "endgame_conversion"
+    else:
+        recommended_track = "scale_up"
+
+    return {
+        "n_games": n,
+        "official_wins": official_wins,
+        "primary_win_rate_pct": primary_win_rate_pct,
+        "win_rate_delta_pp": win_rate_delta_pp,
+        "mean_bankrupt_turns": mean_bankrupt_turns,
+        "combat_kd_mean": combat_kd_mean,
+        "combat_kd_pangaea": combat_kd_pangaea,
+        "cap_lost_frac": cap_lost_frac,
+        "cap_lost_by_map": cap_lost_by_map,
+        "pangaea_cap_lost_frac": pangaea_cap_lost_frac,
+        "apollo_count": apollo_count,
+        "ss_parts_offered": ss_parts_offered,
+        "ss_parts_picked": ss_parts_picked,
+        "ss_parts_added": ss_parts_added,
+        "ss_add_per_apollo": ss_add_per_apollo,
+        "shaping_cap_saturation_frac": shaping_cap_saturation_frac,
+        "shaping_vs_outcome_auc": shaping_vs_outcome_auc,
+        "shaping_vs_survival_auc": shaping_vs_survival_auc,
+        "triggered_audits": triggered_audits,
+        "recommended_track": recommended_track,
+    }
 
 
 # ============================================================================
@@ -3663,6 +4098,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     cand_slices = summarize_active_signal_and_slices(cand_cp_rows)
     champ_slices = summarize_active_signal_and_slices(champ_cp_rows) if champ_cp_rows else {}
+    routing_audit = compute_reward_quality_and_routing(cand_cp_rows)
 
     payload: Dict[str, Any] = {
         "manifest": manifest,
@@ -3673,6 +4109,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "champion_slices": champ_slices,
         "failure_modes": failure_modes,
         "promotion_gate": gate,
+        "reward_quality_and_routing": routing_audit,
         "mathematical_futility": math_futility_info,
         "fishtest_h2h": h2h_summary,
         "gpu_transfer": transfer_summary,
