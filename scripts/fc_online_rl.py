@@ -84,7 +84,7 @@ import fc_lab_coord  # noqa: E402
 # ============================================================================
 
 PERSISTENT_BIN_DIR = "/home/guido/civ5-work/bin"
-VALID_ENGINE_PROFILES: Tuple[str, ...] = ("v24", "v25", "v25_2", "v25_3", "v26_varlen")
+VALID_ENGINE_PROFILES: Tuple[str, ...] = ("v24", "v25", "v25_2", "v25_3", "v26_varlen", "v26_space_conv")
 DEFAULT_ENGINE_PROFILE = "v25"
 MIMALLOC_SO_PATH = "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"
 DEFAULT_ONLINE_SEED_BASE = 1_600_001

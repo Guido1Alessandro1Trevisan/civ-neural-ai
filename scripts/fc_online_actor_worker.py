@@ -52,7 +52,7 @@ import fc_eval  # noqa: E402
 
 DEFAULT_GAMMA_TURN: float = 0.9985
 PERSISTENT_BIN_DIR: str = "/home/guido/civ5-work/bin"
-VALID_ENGINE_PROFILES: Tuple[str, ...] = ("v24", "v25", "v25_2", "v25_3", "v26_varlen")
+VALID_ENGINE_PROFILES: Tuple[str, ...] = ("v24", "v25", "v25_2", "v25_3", "v26_varlen", "v26_space_conv")
 DEFAULT_ENGINE_PROFILE: str = "v25"
 FCT1_FLAG_VARLEN_WORLD: int = 1
 VALID_WORLD_BUCKETS: Tuple[int, ...] = (64, 96, 128, 192)
