@@ -1,6 +1,6 @@
 """PureCivFormer Unified Transformer, Matched DeepSetsPoolNet Baseline & .cvfc Export.
 
-Implements the unified Full-Control Transformer contract (`docs/MODEL_CARD.md`, `docs/full_control_mode_spec.md`):
+Implements the exact Multi-Model Training Council Blueprint (`docs/council_training_arch_bc.md`):
   1. `PureCivFormer`: ONE single unified pure Transformer with attention (`d_model=128`, ~1.76M
      inference params, zero Community Patch `base_score`, zero specialist networks):
        - World Self-Attention Encoder: 4 layers, 4 heads (`d_head=32`), SwiGLU (`d_ffn=384`),
@@ -319,7 +319,7 @@ def compute_hex_rel_indices(rel_qr: torch.Tensor) -> Tuple[torch.Tensor, torch.T
 # Compact world_side -> Pairwise world_rel LUT (Zero 32 KB/env Buffer!)
 # ============================================================================
 
-# Exact CivRL relation rules matching CivFullControlNet.h:485-505:
+# Exact CivRL relation rules matching CivFullControlNet.h:485-505 & civrl_gpu_state.h:
 #   side encoding: 0=own, 1=war_enemy, 2=peace_civ, 3=neutral/masked
 #   (0,0)->0 (OWN_OWN), (0,1)/(1,0)->1 (OWN_WAR), (1,1)/(2,2)/(0,2)/(2,0)->2 (PEACE/SAME_SIDE),
 #   (1,2)/(2,1)/(3,*)/(*,3)->3 (NEUTRAL)
@@ -344,7 +344,7 @@ def world_side_to_rel_matrix(
     `world_rel [..., L, L]` (int64 in 0..3) using a 4x4 lookup table.
 
     Produces BIT-EXACT identical indices to the materialized `[B, 64, 64]` `world_rel`
-    packed 2-bit relation encoding, saving 32 KB/env in HBM/rollouts.
+    emitted by `civrl_gpu_state.h` and `bnw_rules.py`, saving 32 KB/env in HBM/rollouts.
     """
     side = world_side.to(dtype=torch.long).clamp(0, N_REL_BUCKETS - 1)
     if world_mask is not None:
@@ -864,19 +864,25 @@ class TrainingCriticAndAuxHeads(nn.Module):
         d_mem: int = D_MEM,
         d_world_in: int = D_WORLD_IN,
         hl_bins: int = HL_BINS,
+        v_win_min: float = V_WIN_MIN,
+        v_win_max: float = V_WIN_MAX,
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
         self.d_mem = int(d_mem)
         self.d_world_in = int(d_world_in)
         self.hl_bins = int(hl_bins)
+        self.v_win_min: float = float(v_win_min)
+        self.v_win_max: float = float(v_win_max)
+        if not (math.isfinite(self.v_win_min) and math.isfinite(self.v_win_max) and self.v_win_max > self.v_win_min):
+            raise ValueError(f"Invalid V_win HL-Gauss range: [{v_win_min}, {v_win_max}]")
 
         # HL-Gauss uniform bin supports & sigmas (0.75 * bin_width per Farebrother et al.)
-        win_sup = torch.linspace(V_WIN_MIN, V_WIN_MAX, steps=self.hl_bins, dtype=torch.float32)
+        win_sup = torch.linspace(self.v_win_min, self.v_win_max, steps=self.hl_bins, dtype=torch.float32)
         shape_sup = torch.linspace(V_SHAPE_MIN, V_SHAPE_MAX, steps=self.hl_bins, dtype=torch.float32)
         self.register_buffer("win_supports", win_sup, persistent=False)
         self.register_buffer("shape_supports", shape_sup, persistent=False)
-        self.win_sigma: float = 0.75 * float((V_WIN_MAX - V_WIN_MIN) / max(self.hl_bins - 1, 1))
+        self.win_sigma: float = 0.75 * float((self.v_win_max - self.v_win_min) / max(self.hl_bins - 1, 1))
         self.shape_sigma: float = 0.75 * float((V_SHAPE_MAX - V_SHAPE_MIN) / max(self.hl_bins - 1, 1))
 
         # Empire critic trunk taking [H_EMP (128) || mem_next (64) || world_summary (128)] = 320
@@ -931,6 +937,20 @@ class TrainingCriticAndAuxHeads(nn.Module):
         super()._load_from_state_dict(
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )
+
+    def configure_v_win_range(self, v_win_min: float, v_win_max: float) -> None:
+        """Update `V_win` HL-Gauss bin supports & sigma cleanly without touching `.cvfc` weights."""
+        v_min = float(v_win_min)
+        v_max = float(v_win_max)
+        if not (math.isfinite(v_min) and math.isfinite(v_max) and v_max > v_min):
+            raise ValueError(f"Invalid V_win HL-Gauss range: [{v_win_min}, {v_win_max}]")
+        self.v_win_min = v_min
+        self.v_win_max = v_max
+        dev = self.win_supports.device
+        self.win_supports.copy_(
+            torch.linspace(v_min, v_max, steps=self.hl_bins, dtype=torch.float32, device=dev)
+        )
+        self.win_sigma = 0.75 * float((v_max - v_min) / max(self.hl_bins - 1, 1))
 
     def expected_v_win(self, logits: torch.Tensor) -> torch.Tensor:
         probs = F.softmax(logits.float(), dim=-1)
@@ -1131,6 +1151,7 @@ class _CivFormerBase(nn.Module):
         world_mask: torch.Tensor,
         mem_prev: Optional[torch.Tensor],
         masked_token_bool: Optional[torch.Tensor] = None,
+        plan_probs_override: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Build `[B, L, D]` initial world tokens with `[EMP]`, `[MEM]`, `[PLAN]` slots."""
         B, L, _ = world_feat.shape
@@ -1155,7 +1176,13 @@ class _CivFormerBase(nn.Module):
         h_emp_raw = tok[:, WORLD_SLOT_EMP, :]
         h_mem_tok = self.mem_to_tok(mem)
         plan_logits = self.plan_fc2(F.silu(self.plan_fc1(torch.cat([h_emp_raw, mem], dim=-1))))
-        plan_probs = F.softmax(plan_logits.float(), dim=-1).to(dtype=dtype)
+        if plan_probs_override is not None:
+            ppo = plan_probs_override.to(device=device, dtype=dtype)
+            ppo_valid = torch.isfinite(ppo).all(dim=-1, keepdim=True) & (ppo.sum(dim=-1, keepdim=True) > 0.5)
+            soft_plan = F.softmax(plan_logits.float(), dim=-1).to(dtype=dtype)
+            plan_probs = torch.where(ppo_valid, ppo, soft_plan)
+        else:
+            plan_probs = F.softmax(plan_logits.float(), dim=-1).to(dtype=dtype)
         h_plan_tok = torch.matmul(plan_probs, self.plan_basis.to(dtype=dtype))
 
         # Inject [MEM] at slot 1 and [PLAN] at slot 2 without mutating autograd leaf tensors in-place
@@ -1460,6 +1487,7 @@ class PureCivFormer(_CivFormerBase):
         world_side: Optional[torch.Tensor] = None,
         map_w: int = 0,
         masked_token_bool: Optional[torch.Tensor] = None,
+        plan_probs_override: Optional[torch.Tensor] = None,
         capture_attn: bool = False,
         use_sdpa: Optional[bool] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1480,7 +1508,12 @@ class PureCivFormer(_CivFormerBase):
 
         eff_sdpa = self.use_sdpa if use_sdpa is None else use_sdpa
         x, mem, plan_probs, plan_logits = self._build_world_input_tokens(
-            world_feat, world_type, world_mask, mem_prev, masked_token_bool=masked_token_bool
+            world_feat,
+            world_type,
+            world_mask,
+            mem_prev,
+            masked_token_bool=masked_token_bool,
+            plan_probs_override=plan_probs_override,
         )
         self._last_plan_logits = plan_logits
 

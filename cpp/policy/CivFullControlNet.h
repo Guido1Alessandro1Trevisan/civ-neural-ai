@@ -523,6 +523,105 @@ enum DirtyReason {
     DIRTY_MANUAL_FORCE     = 9
 };
 
+// ============================================================================
+// V24 Env-Gated Feature Switches (Default OFF = 100% bit-exact v23 parity!)
+//   - CIV5_FC_V24_PLAN_PERSIST=1   : True multi-turn committed [PLAN] persistence
+//                                    matching src/civ_ai/civ5/models/recurrent_plan.py.
+//   - CIV5_FC_V24_PLAN_INTERVAL=N  : Commit horizon in turns for interval mode (default 10).
+//   - CIV5_FC_V24_PLAN_EMA=g       : Optional (0, 1] gate/EMA rate (0 = interval mode).
+//   - CIV5_FC_V24_RIVAL_OBS=1      : Strict-FoW own freeAluminum + global rival-victory
+//                                    clock in unused Capital dims SLOT_OWN_CITY_START[20..23].
+// ============================================================================
+namespace v24_config {
+
+struct CachedFlags {
+    int   plan_persist;   // -1 = uninitialized, 0 = OFF (default), 1 = ON
+    int   plan_interval;  // >= 1 (default 10)
+    float plan_ema;       // <= 0.0f = interval mode (default), (0, 1] = continuous EMA/gate mode
+    int   rival_obs;      // -1 = uninitialized, 0 = OFF (default), 1 = ON
+
+    CachedFlags()
+        : plan_persist(-1),
+          plan_interval(10),
+          plan_ema(0.0f),
+          rival_obs(-1) {}
+};
+
+inline CachedFlags& FlagsSingleton() {
+    static CachedFlags s_flags;
+    return s_flags;
+}
+
+inline bool ParseBoolEnvDefaultFalse(const char* name) {
+    const char* raw = std::getenv(name);
+    if (raw == NULL || raw[0] == '\0') return false;
+    return (std::strcmp(raw, "0") != 0 &&
+            std::strcmp(raw, "false") != 0 &&
+            std::strcmp(raw, "FALSE") != 0);
+}
+
+inline void EnsureLoaded() {
+    CachedFlags& f = FlagsSingleton();
+    if (f.plan_persist < 0) {
+        f.plan_persist = ParseBoolEnvDefaultFalse("CIV5_FC_V24_PLAN_PERSIST") ? 1 : 0;
+        const int rawInterval = CivFC::detail::ParseIntEnv("CIV5_FC_V24_PLAN_INTERVAL", 10);
+        f.plan_interval = (rawInterval >= 1) ? rawInterval : 1;
+        const float rawEma = CivFC::detail::ParseFloatEnv("CIV5_FC_V24_PLAN_EMA", 0.0f);
+        f.plan_ema = (rawEma > 0.0f) ? detail::ClampF(rawEma, 0.0f, 1.0f) : 0.0f;
+    }
+    if (f.rival_obs < 0) {
+        f.rival_obs = ParseBoolEnvDefaultFalse("CIV5_FC_V24_RIVAL_OBS") ? 1 : 0;
+    }
+}
+
+inline bool IsPlanPersistEnabled() {
+    EnsureLoaded();
+    return FlagsSingleton().plan_persist != 0;
+}
+
+inline int PlanCommitInterval() {
+    EnsureLoaded();
+    return FlagsSingleton().plan_interval;
+}
+
+inline float PlanEmaGate() {
+    EnsureLoaded();
+    return FlagsSingleton().plan_ema;
+}
+
+inline bool IsRivalObsEnabled() {
+    EnsureLoaded();
+    return FlagsSingleton().rival_obs != 0;
+}
+
+inline void ResetForFork() {
+    CachedFlags& f = FlagsSingleton();
+    f.plan_persist  = -1;
+    f.plan_interval = 10;
+    f.plan_ema      = 0.0f;
+    f.rival_obs     = -1;
+}
+
+// Pure deterministic encoder for the 4 zero-padded Capital dims SLOT_OWN_CITY_START[20..23]
+// (strictly 0.0 during early/mid game -> zero distribution shift before Electricity / Apollo / UN / Influence).
+inline void ComputeV24RivalObsFeatures(int freeAluminum,
+                                       int maxRivalSSParts,
+                                       bool maxRivalApollo,
+                                       float wlUrgency,
+                                       float maxRivalInfFrac,
+                                       float out4[4]) {
+    const int safeAlum = (freeAluminum > 0) ? freeAluminum : 0;
+    const int safeSS   = (maxRivalSSParts > 0) ? maxRivalSSParts : 0;
+    out4[0] = detail::ClampF(static_cast<float>(safeAlum) / 8.0f, 0.0f, 2.0f);
+    out4[1] = detail::ClampF(
+        (static_cast<float>(safeSS) + (maxRivalApollo ? 1.0f : 0.0f)) / 7.0f,
+        0.0f, 1.5f);
+    out4[2] = detail::ClampF(wlUrgency, 0.0f, 1.0f);
+    out4[3] = detail::ClampF(maxRivalInfFrac, 0.0f, 1.0f);
+}
+
+} // namespace v24_config
+
 struct WorldEncodeCache {
     uint32_t    last_epoch_id;
     int32_t     last_turn;
@@ -546,6 +645,11 @@ struct WorldEncodeCache {
     float       mem[MAX_D_MEM];
     float       mem_prev_used[MAX_D_MEM];
     float       plan_probs[NUM_PLAN_CATS];
+    // V24 multi-turn [PLAN] persistence state (used ONLY when CIV5_FC_V24_PLAN_PERSIST=1)
+    int32_t     plan_turns_held;
+    bool        plan_initialized;
+    int32_t     last_major_wars;
+    int32_t     last_num_cities;
 
     // Baseline treasury/faith/happiness captured at world_epoch for live deltas in [ACT]
     int32_t     epoch_gold;
@@ -624,6 +728,10 @@ struct WorldEncodeCache {
         for (int i = 0; i < NUM_PLAN_CATS; ++i) {
             plan_probs[i] = 1.0f / static_cast<float>(NUM_PLAN_CATS);
         }
+        plan_turns_held     = 0;
+        plan_initialized    = false;
+        last_major_wars     = -1;
+        last_num_cities     = -1;
         epoch_gold          = 0;
         epoch_faith         = 0;
         epoch_happiness     = 0;
@@ -1955,13 +2063,83 @@ public:
         kernels::Gemv(m_ptrs.mem_to_tok_w, cache.mem, m_ptrs.mem_to_tok_b, sc.x_buf[SLOT_MEM], d, dm);
 
         // Differentiable [PLAN] token at slot 2 from [EMP]_raw || mem_prev
-        float plan_in[MAX_D_MODEL + MAX_D_MEM];
-        std::memcpy(plan_in, h_emp_raw, static_cast<size_t>(d) * sizeof(float));
-        std::memcpy(plan_in + d, cache.mem, static_cast<size_t>(dm) * sizeof(float));
-        kernels::Gemv(m_ptrs.plan_fc1_w, plan_in, m_ptrs.plan_fc1_b, tmp_h, d, d + dm);
-        for (int j = 0; j < d; ++j) tmp_h[j] = detail::SiLUF(tmp_h[j]);
-        kernels::Gemv(m_ptrs.plan_fc2_w, tmp_h, m_ptrs.plan_fc2_b, cache.plan_probs, np, d);
-        kernels::SoftmaxInPlace(cache.plan_probs, np);
+        const bool planPersist = v24_config::IsPlanPersistEnabled();
+        if (!planPersist) {
+            // Default v23 path: unconditional fresh [PLAN] recompute (100% bit-exact backwards compat).
+            float plan_in[MAX_D_MODEL + MAX_D_MEM];
+            std::memcpy(plan_in, h_emp_raw, static_cast<size_t>(d) * sizeof(float));
+            std::memcpy(plan_in + d, cache.mem, static_cast<size_t>(dm) * sizeof(float));
+            kernels::Gemv(m_ptrs.plan_fc1_w, plan_in, m_ptrs.plan_fc1_b, tmp_h, d, d + dm);
+            for (int j = 0; j < d; ++j) tmp_h[j] = detail::SiLUF(tmp_h[j]);
+            kernels::Gemv(m_ptrs.plan_fc2_w, tmp_h, m_ptrs.plan_fc2_b, cache.plan_probs, np, d);
+            kernels::SoftmaxInPlace(cache.plan_probs, np);
+        } else {
+            // V24 multi-turn committed [PLAN] persistence matching src/civ_ai/civ5/models/recurrent_plan.py:
+            //   - Interval mode (default, CIV5_FC_V24_PLAN_EMA <= 0): holds committed plan_probs across
+            //     mid-turn re-encodes and turns 1..commitInterval-1, revising immediately on step 0,
+            //     FoW emergencies (DIRTY_DIPLO_WAR_PEACE / DIRTY_ENEMY_REVEALED_4 / DIRTY_CITY_MUTATION),
+            //     or turn boundary with plan_turns_held >= commitInterval.
+            //   - Gate/EMA mode (CIV5_FC_V24_PLAN_EMA in (0, 1]): smooth turn-boundary blend
+            //     plan_t = norm((1 - g) * plan_{t-1} + g * fresh_t) with exact fresh passthrough on
+            //     step 0, FoW emergency, or g >= 1 - 1e-7.
+            const int32_t commitInterval = static_cast<int32_t>(v24_config::PlanCommitInterval());
+            const float   emaGate        = v24_config::PlanEmaGate();
+            const bool    isFowEmergency =
+                (cache.last_dirty_reason == DIRTY_DIPLO_WAR_PEACE) ||
+                (cache.last_dirty_reason == DIRTY_ENEMY_REVEALED_4) ||
+                (cache.last_dirty_reason == DIRTY_CITY_MUTATION);
+
+            if (emaGate > 0.0f) {
+                const bool forceOpen  = (!cache.plan_initialized) || isFowEmergency;
+                const bool exactFresh = forceOpen || (emaGate >= 1.0f - 1e-7f);
+                if (exactFresh || update_turn_mem) {
+                    float plan_in[MAX_D_MODEL + MAX_D_MEM];
+                    float fresh_probs[NUM_PLAN_CATS];
+                    std::memcpy(plan_in, h_emp_raw, static_cast<size_t>(d) * sizeof(float));
+                    std::memcpy(plan_in + d, cache.mem, static_cast<size_t>(dm) * sizeof(float));
+                    kernels::Gemv(m_ptrs.plan_fc1_w, plan_in, m_ptrs.plan_fc1_b, tmp_h, d, d + dm);
+                    for (int j = 0; j < d; ++j) tmp_h[j] = detail::SiLUF(tmp_h[j]);
+                    kernels::Gemv(m_ptrs.plan_fc2_w, tmp_h, m_ptrs.plan_fc2_b, fresh_probs, np, d);
+                    kernels::SoftmaxInPlace(fresh_probs, np);
+
+                    if (exactFresh) {
+                        for (int c = 0; c < np; ++c) cache.plan_probs[c] = fresh_probs[c];
+                        cache.plan_turns_held = 1;
+                    } else {
+                        const float g         = emaGate;
+                        const float oneMinusG = 1.0f - g;
+                        float sumP = 0.0f;
+                        for (int c = 0; c < np; ++c) {
+                            cache.plan_probs[c] = oneMinusG * cache.plan_probs[c] + g * fresh_probs[c];
+                            sumP += cache.plan_probs[c];
+                        }
+                        const float denom    = (sumP > 1e-8f) ? sumP : 1e-8f;
+                        const float invDenom = 1.0f / denom;
+                        for (int c = 0; c < np; ++c) cache.plan_probs[c] *= invDenom;
+                        cache.plan_turns_held = (g > 0.5f) ? 1 : (cache.plan_turns_held + 1);
+                    }
+                    cache.plan_initialized = true;
+                }
+            } else {
+                const bool shouldRevisePlan =
+                    (!cache.plan_initialized) ||
+                    isFowEmergency ||
+                    (update_turn_mem && cache.plan_turns_held >= commitInterval);
+                if (shouldRevisePlan) {
+                    float plan_in[MAX_D_MODEL + MAX_D_MEM];
+                    std::memcpy(plan_in, h_emp_raw, static_cast<size_t>(d) * sizeof(float));
+                    std::memcpy(plan_in + d, cache.mem, static_cast<size_t>(dm) * sizeof(float));
+                    kernels::Gemv(m_ptrs.plan_fc1_w, plan_in, m_ptrs.plan_fc1_b, tmp_h, d, d + dm);
+                    for (int j = 0; j < d; ++j) tmp_h[j] = detail::SiLUF(tmp_h[j]);
+                    kernels::Gemv(m_ptrs.plan_fc2_w, tmp_h, m_ptrs.plan_fc2_b, cache.plan_probs, np, d);
+                    kernels::SoftmaxInPlace(cache.plan_probs, np);
+                    cache.plan_initialized = true;
+                    cache.plan_turns_held  = 1;
+                } else if (update_turn_mem) {
+                    cache.plan_turns_held += 1;
+                }
+            }
+        }
 
         std::memset(sc.x_buf[SLOT_PLAN], 0, static_cast<size_t>(d) * sizeof(float));
         for (int c = 0; c < np; ++c) {
@@ -2201,6 +2379,9 @@ public:
         cache.last_turn          = snap.turn;
         cache.moves_since_encode = 0;
         cache.dirty_flag         = false;
+        if (planPersist) {
+            cache.last_dirty_reason = DIRTY_NONE;
+        }
         cache.has_encoded        = true;
         ++cache.total_world_encodes;
         return true;
@@ -3512,7 +3693,9 @@ inline uint8_t InferCanonicalVerb(CivFC::Subsystem sub, const CivFC::Candidate& 
     case CivFC::SUB_CITY_PURCHASE: {
         // P1-4 Fix: Plot buy passes actor_id==99 (not cand.sub_id==99); kind is packed in low 2 bits of cand.sub_id.
         if (cand.id < 0) return 12u;          // HOLD
-        if (actorId == 99 || cand.sub_id == 99 || std::strncmp(cand.tag, "BUY_PLOT", 8) == 0) return 15u; // BUY_PLOT
+        if (actorId == 99 || cand.sub_id == 99 ||
+            std::strncmp(cand.tag, "BUY_PLOT", 8) == 0 ||
+            std::strstr(cand.tag, "_PLOT") != NULL) return 15u; // BUY_PLOT
         const int kind = (cand.sub_id >= 0) ? (cand.sub_id & 3) : 1;
         return static_cast<uint8_t>((kind == 2) ? 14u : 13u); // 13=BUY_UNIT, 14=BUY_BUILDING
     }
@@ -3665,7 +3848,8 @@ inline int ResolveCandidatePointerTyped(const WorldEncodeCache& cache,
                                         CivFC::Subsystem sub,
                                         const CivFC::Candidate& c,
                                         int16_t cq,
-                                        int16_t cr) {
+                                        int16_t cr,
+                                        int actorId = -1) {
     switch (sub) {
     case CivFC::SUB_DIPLOMACY_PROACTIVE:
 #ifdef MAX_CIV_PLAYERS
@@ -3675,6 +3859,22 @@ inline int ResolveCandidatePointerTyped(const WorldEncodeCache& cache,
 #endif
             ? cache.ResolvePointerSlotTyped(WorldEncodeCache::PTR_PLAYER, c.sub_id, NON_SPATIAL_COORD, NON_SPATIAL_COORD)
             : -1;
+    case CivFC::SUB_CITY_PURCHASE: {
+        // v25_2 Fix: Resolve SUB_CITY_PURCHASE (3D-1: sub_id=(cityId<<2)|kind; 3D-2 BUY_PLOT: actorId==99, sub_id=cityId)
+        // directly to PTR_OWN_CITY so city purchase candidates attend to exact owning city world token!
+        if (c.id < 0) return -1;
+        const bool isPlotBuy = (actorId == 99) ||
+                               (std::strncmp(c.tag, "BUY_PLOT", 8) == 0) ||
+                               (std::strstr(c.tag, "_PLOT") != NULL);
+        const int cityId = isPlotBuy ? c.sub_id : ((c.sub_id >= 0) ? (c.sub_id >> 2) : -1);
+        if (cityId >= 0) {
+            const int slot = cache.ResolvePointerSlotTyped(WorldEncodeCache::PTR_OWN_CITY, cityId, cq, cr);
+            if (slot >= 0) return slot;
+        }
+        return IsSpatialCandidate(sub, c)
+            ? cache.ResolvePointerSlotTyped(WorldEncodeCache::PTR_SPATIAL_COORD, -1, cq, cr)
+            : -1;
+    }
     case CivFC::SUB_CITY_COMBAT:
     case CivFC::SUB_CITY_CONQUEST:
     case CivFC::SUB_TRADE_ROUTE:
@@ -4068,6 +4268,18 @@ public:
         } else {
             act.act_qr[0] = NON_SPATIAL_COORD;
             act.act_qr[1] = NON_SPATIAL_COORD;
+            // v25_2 Fix: Anchor SUB_CITY_PURCHASE act_qr to primary alive own-city token
+            // so spatial candidates get exact cand_rel_qr and full cross-attention geometry!
+            if (ctx.sub == CivFC::SUB_CITY_PURCHASE) {
+                for (int s = SLOT_OWN_CITY_START; s < SLOT_OWN_CITY_START + COUNT_OWN_CITY; ++s) {
+                    if (cache.alive_mask[s] != 0u &&
+                        IsValidAxial(cache.snapshot.hex_qr[s][0], cache.snapshot.hex_qr[s][1])) {
+                        act.act_qr[0] = cache.snapshot.hex_qr[s][0];
+                        act.act_qr[1] = cache.snapshot.hex_qr[s][1];
+                        break;
+                    }
+                }
+            }
             act.act_feat[0] = ctx.empire_feat[CivFC::EF_TURN_NORM];
             act.act_feat[1] = ctx.empire_feat[CivFC::EF_ERA_NORM];
             act.act_feat[2] = ctx.empire_feat[CivFC::EF_GOLD_LOG];
@@ -4101,7 +4313,7 @@ public:
                 act.cand_rel_qr[k][0] = NON_SPATIAL_REL_VAL;
                 act.cand_rel_qr[k][1] = NON_SPATIAL_REL_VAL;
             }
-            act.cand_ptr[k]   = static_cast<int8_t>(ResolveCandidatePointerTyped(cache, ctx.sub, c, cq, cr));
+            act.cand_ptr[k]   = static_cast<int8_t>(ResolveCandidatePointerTyped(cache, ctx.sub, c, cq, cr, ctx.actor_id));
             act.legal_mask[k] = 1u;
         }
     }
@@ -4183,6 +4395,7 @@ public:
 
     static void ResetRecordV2FeatCacheForFork() {
         RecordV2FeatCacheSlot() = -1;
+        v24_config::ResetForFork();
     }
 
     static void RecordTeacherDecisionToFCT1(const WorldEncodeCache& cache,
@@ -4716,6 +4929,72 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
                     : 0.0f;
     }
 
+    // V24 Strict-FoW Own-Aluminum & Global Rival-Victory Urgency (gated by CIV5_FC_V24_RIVAL_OBS=1).
+    // Slot 0 ([EMP]) uses all 24 dims (0..23); Slots 1..2 ([MEM]/[PLAN]) bypass world_in_fc projection.
+    // Slot 3 (SLOT_OWN_CITY_START, Capital/primary own city, always active once founded) has 4 unused
+    // zero-padded dims f[20..23] — strictly 0.0 during early/mid game (zero distribution shift!).
+    if (v24_config::IsRivalObsEnabled() && nOwnC > 0) {
+        int freeAluminum = 0;
+        const int nResInfos = GC.getNumResourceInfos();
+        for (int ri = 0; ri < nResInfos; ++ri) {
+            const ResourceTypes eRes = static_cast<ResourceTypes>(ri);
+            const CvResourceInfo* pkRes = GC.getResourceInfo(eRes);
+            if (pkRes != NULL && pkRes->GetType() != NULL &&
+                std::strcmp(pkRes->GetType(), "RESOURCE_ALUMINUM") == 0) {
+                freeAluminum = std::max(0, kPlayer.getNumResourceAvailable(eRes, true));
+                break;
+            }
+        }
+
+        int maxRivalSSParts = 0;
+        bool maxRivalApollo = false;
+        float maxRivalInfFrac = 0.0f;
+        const int nProjsAll = GC.getNumProjectInfos();
+        for (int pid = 0; pid < MAX_MAJOR_CIVS; ++pid) {
+            const PlayerTypes eOther = static_cast<PlayerTypes>(pid);
+            if (eOther == ePlayer) continue;
+            const CvPlayer& kOther = GET_PLAYER(eOther);
+            if (!kOther.isAlive()) continue;
+            const TeamTypes eOtherTeam = kOther.getTeam();
+            if (eOtherTeam == eTeam || !kTeam.isHasMet(eOtherTeam)) continue; // STRICT FoW!
+            const CvTeam& kOtherTeam = GET_TEAM(eOtherTeam);
+
+            int rSS = 0;
+            bool rApollo = false;
+            for (int j = 0; j < nProjsAll; ++j) {
+                const ProjectTypes eProj = static_cast<ProjectTypes>(j);
+                const CvProjectEntry* pkP = GC.getProjectInfo(eProj);
+                if (pkP == NULL) continue;
+                const int cnt = std::max(0, kOtherTeam.getProjectCount(eProj));
+                if (cnt <= 0) continue;
+                if (pkP->IsSpaceship()) {
+                    rSS += cnt;
+                } else if (pkP->GetType() != NULL && std::strstr(pkP->GetType(), "APOLLO") != NULL) {
+                    rApollo = true;
+                }
+            }
+            if (rSS > maxRivalSSParts) maxRivalSSParts = rSS;
+            if (rApollo) maxRivalApollo = true;
+
+            if (kOther.GetCulture() != NULL) {
+                const float rInf = detail::ClampF(
+                    static_cast<float>(kOther.GetCulture()->GetNumCivsInfluentialOn()) /
+                        static_cast<float>(std::max(1, aliveMajors - 1)),
+                    0.0f, 1.0f);
+                if (rInf > maxRivalInfFrac) maxRivalInfFrac = rInf;
+            }
+        }
+
+        float rivalObs4[4];
+        v24_config::ComputeV24RivalObsFeatures(
+            freeAluminum, maxRivalSSParts, maxRivalApollo, wlUrgency, maxRivalInfFrac, rivalObs4);
+        float* capF = out.feat[SLOT_OWN_CITY_START];
+        capF[20] = rivalObs4[0];
+        capF[21] = rivalObs4[1];
+        capF[22] = rivalObs4[2];
+        capF[23] = rivalObs4[3];
+    }
+
     // Slots 28..31: Met City-States (up to 4, STRICT FoW)
     // Prioritize pivotal City-States allied to a World-Leader threat so they survive the 4-slot cap!
     struct MetCS {
@@ -5001,6 +5280,8 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         f[10] = (pU->cityAttackModifier() > 0) ? 1.0f : 0.0f;
         f[11] = pU->isFound() ? 1.0f : 0.0f;
         f[12] = static_cast<float>(pU->getOwner()) / 24.0f;
+        f[13] = detail::ClampF(static_cast<float>(std::max(0, pU->GetRange())) / 4.0f, 0.0f, 2.0f);
+        f[14] = detail::ClampF(static_cast<float>(std::max(0, pU->baseMoves(false))) / 6.0f, 0.0f, 2.0f);
     }
 
     if (static_cast<int>(enemyUnits.size()) > COUNT_ENEMY_UNIT) {
@@ -5025,6 +5306,17 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
     // Slot 57: [CIV_TRAIT] — 24 factual BNW Civilization Abilities from equal.db (V18; Leader Personality kept isolated for v19!)
     // Dirty-tiered cache keyed by (seat, civ_type, era) to avoid scanning all UnitClass/BuildingClass tables on every encode!
     WorldEncodeCache& seatCache = FullControlNetRuntime::Instance().SeatCache(static_cast<int>(ePlayer));
+    if (v24_config::IsPlanPersistEnabled()) {
+        // Strict-FoW own-empire & met-war change detector so inter-turn war declarations or city
+        // captures immediately trigger FoW-emergency [PLAN] revision on our next EncodeWorld().
+        if (seatCache.last_major_wars >= 0 && numMajorWars != seatCache.last_major_wars) {
+            seatCache.MarkDirty(DIRTY_DIPLO_WAR_PEACE);
+        } else if (seatCache.last_num_cities >= 0 && numCities != seatCache.last_num_cities) {
+            seatCache.MarkDirty(DIRTY_CITY_MUTATION);
+        }
+        seatCache.last_major_wars = numMajorWars;
+        seatCache.last_num_cities = numCities;
+    }
     {
         const int32_t civType = static_cast<int32_t>(kPlayer.getCivilizationType());
         const int32_t curEra  = static_cast<int32_t>(kPlayer.GetCurrentEra());

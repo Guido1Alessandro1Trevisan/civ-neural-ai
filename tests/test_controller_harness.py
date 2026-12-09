@@ -221,7 +221,8 @@ def test_claim_aware_underutilization_and_shell_task_masking():
     )
     assert evaluate_triggers(snap_claimed, state, cfg) == []
 
-    # 7 UNCLAIMED idle VMs + only 2 subagents (even with 4 shell tasks) -> FIRES UNDERUTILIZATION!
+    # 7 UNCLAIMED idle VMs + only 2 subagents: UNDERUTILIZATION busywork trigger retired (Point 8) ->
+    # replaced by LEARNING_VELOCITY_STALL (fires only on >=$5 spend with 0 confirmed improvements).
     snap_unclaimed = _make_snap(
         now_ts=now,
         active_subagents=2,
@@ -229,8 +230,16 @@ def test_claim_aware_underutilization_and_shell_task_masking():
         terminated_cpu_vms=["v1", "v2", "v3", "v4", "v5", "v6", "v7"],
         unclaimed_idle_vms=["v1", "v2", "v3", "v4", "v5", "v6", "v7"],
     )
-    trigs = evaluate_triggers(snap_unclaimed, state, cfg)
-    assert [t["kind"] for t in trigs] == ["UNDERUTILIZATION"]
+    assert evaluate_triggers(snap_unclaimed, state, cfg) == []
+
+    snap_stall = _make_snap(
+        now_ts=now,
+        active_subagents=2,
+        spend_since_last_confirmed_usd=6.0,
+        confirmed_improvements=0,
+    )
+    trigs = evaluate_triggers(snap_stall, state, cfg)
+    assert [t["kind"] for t in trigs] == ["LEARNING_VELOCITY_STALL"]
 
 
 def test_parse_tmux_status():
@@ -398,12 +407,13 @@ def test_frozen_pane_esc_then_kill_cleanup_and_revive(tmp_path: Path):
     assert esc_calls == []
 
     # Poll 3 (t0 + 45m, WITH running_gates > 0): under 60m gate threshold -> no Esc!
+    # (Point 8 may emit REFEREE_AUDIT_DUE pre-gate, never FROZEN_ESC/FROZEN_KILL.)
     r3 = run_once(
         cfg,
         snapshot_fn=lambda _: _snap(t0 + 45 * 60, running_gates=[{"candidate_id": "c1", "state": "running_virgin"}]),
         send_esc_fn=lambda s: (esc_calls.append(s) or True),
     )
-    assert r3["triggers"] == []
+    assert all(not t["kind"].startswith("FROZEN_") for t in r3["triggers"])
     assert esc_calls == []
 
     # Poll 4 (t0 + 31m, NO running gates): > 30m unchanged -> sends Esc ONCE (no kill/revive yet!)
@@ -918,12 +928,14 @@ def test_structural_pivot_triggers_gate_defer_and_overdue_suppresses_underutil(t
     t0 = 1_765_000_000.0
     quiet_state = {"last_fired": {"COUNCIL_BACKSTOP": t0, "COUNCIL_ATTEMPT": t0}, "last_audited_failed_gates": 5}
 
-    # 1. REDTEAM_ACTION_OVERDUE suppresses UNDERUTILIZATION even with 7 unclaimed idle VMs & 1 subagent
+    # 1. REDTEAM_ACTION_OVERDUE fires at priority 1 and suppresses LEARNING_VELOCITY_STALL (Point 8)
     snap_overdue = _make_snap(
         now_ts=t0,
         active_subagents=1,
         terminated_cpu_vms=[f"v{i}" for i in range(7)],
         unclaimed_idle_vms=[f"v{i}" for i in range(7)],
+        spend_since_last_confirmed_usd=6.0,
+        confirmed_improvements=0,
         open_overdue_p0_actions=[{"action_id": "rt_p0_1", "priority": "P0", "state": "OPEN", "due_ts": t0 - 60}],
     )
     trigs_ov = evaluate_triggers(snap_overdue, quiet_state, cfg)
@@ -945,7 +957,7 @@ def test_structural_pivot_triggers_gate_defer_and_overdue_suppresses_underutil(t
     )
     trigs_piv = evaluate_triggers(snap_pivots, quiet_state, cfg)
     kinds = [t["kind"] for t in trigs_piv]
-    assert kinds == ["CHAINED_ANCHOR_STALL", "MICRO_STEP_DEADLOCK", "EVAL_OVERHEAD_HIGH", "GPU_DUTY_LOW"]
+    assert kinds == ["CHAINED_ANCHOR_STALL", "MICRO_STEP_DEADLOCK", "EVAL_OVERHEAD_HIGH"]
     # Running gate < 45m -> defers tmux inject, BUT run_once opens actions immediately!
     assert all(t["defer_tmux"] is True for t in trigs_piv)
 
@@ -960,7 +972,7 @@ def test_structural_pivot_triggers_gate_defer_and_overdue_suppresses_underutil(t
     assert r_def["deferred_tmux"] is True
     assert r_def["injected"] is False
     assert injected == []
-    assert len(list_redteam_actions(cfg.actions_path, states=("OPEN",))) == 4
+    assert len(list_redteam_actions(cfg.actions_path, states=("OPEN",))) == 3
 
     # After >45m with running_gates STILL > 0, both structural pivots AND PLATEAU_BREAKER break through!
     snap_after_45m = _make_snap(
@@ -982,7 +994,7 @@ def test_structural_pivot_triggers_gate_defer_and_overdue_suppresses_underutil(t
     assert "PLATEAU_BREAKER" in break_kinds
     assert not any(t.get("defer_tmux") for t in trigs_break)
 
-    # Also verify GPU_DUTY_LOW L4==0 condition (>=18 active polls & >=4 running CPU VMs)
+    # Point 8 retired GPU_DUTY_LOW busywork trigger -> idle L4 alone does not fire GPU_DUTY_LOW
     snap_l4 = _make_snap(
         now_ts=t0,
         running_cpu_vms=["c1", "c2", "c3", "c4"],
@@ -991,7 +1003,7 @@ def test_structural_pivot_triggers_gate_defer_and_overdue_suppresses_underutil(t
         active_duty_polls=18,
     )
     trigs_l4 = evaluate_triggers(snap_l4, quiet_state, cfg)
-    assert [t["kind"] for t in trigs_l4] == ["GPU_DUTY_LOW"]
+    assert trigs_l4 == []
 
 
 def test_codex_stdin_bundle_claude_no_plan_mode_and_3lens_auto_open(tmp_path: Path, monkeypatch):
@@ -1467,3 +1479,69 @@ def test_disposable_burst_vm_auto_delete_and_fc_rl_spot_coverage(tmp_path: Path,
     stop3 = [cmd[4] for cmd in gcloud_calls if cmd[:4] == ["gcloud", "compute", "instances", "stop"]]
     assert sorted(del3) == ["civ5-rl-a100-burst-3", "civ5-rl-l4-burst-3", "fc-rl-spot-w2b"]
     assert stop3 == ["civ5-rl-exp2"]
+
+
+def test_parse_ledger_backfills_val_kl_and_family_from_queue_and_outcomes(tmp_path: Path):
+    now = 1_796_770_000.0
+    ledger = tmp_path / "ledger.jsonl"
+    queue = tmp_path / "candidates.jsonl"
+    outcomes = tmp_path / "taste_outcomes.jsonl"
+
+    ledger.write_text(
+        "\n".join([
+            json.dumps({
+                "ts": now - 3600,
+                "record_type": "virgin_gate",
+                "wave_id": "virgin_s16a_v3_v25_912201",
+                "candidate": "s16a_v3_exact_v25_virgin",
+                "seed_panel": "912201..912236",
+                "promoted": False,
+                "net_wins": -1,
+                "wall_s": 268.2,
+                "eval_waste_frac": 0.2172,
+                "est_usd": 0.18,
+            }),
+            json.dumps({
+                "ts": now - 1800,
+                "record_type": "virgin_gate",
+                "wave_id": "virgin_s16m_v3_v25_912301",
+                "candidate": "s16m_v3_ties70_exact_v25_virgin",
+                "seed_panel": "912301..912336",
+                "promoted": False,
+                "net_wins": 1,
+                "wall_s": 820.2,
+                "eval_waste_frac": 0.1325,
+                "est_usd": 0.53,
+            }),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    queue.write_text(
+        "\n".join([
+            json.dumps({
+                "candidate_id": "s16a_v3_exact_v25_virgin",
+                "seed_panel": "virgin_v25_912201_912236",
+                "paradigm_family": "offline_moving_anchor",
+                "anchor_mode": "frozen_ref",
+                "val_mean_sub_kl": 0.023303,
+            }),
+            json.dumps({
+                "candidate_id": "s16m_v3_ties70_exact_v25_virgin",
+                "seed_panel": "virgin_v25_912301_912336",
+                "paradigm_family": "weight_merge_soup",
+                "anchor_mode": "frozen_ref",
+                "val_mean_sub_kl": None,
+            }),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    outcomes.write_text("", encoding="utf-8")
+
+    out = parse_ledger(ledger, now_ts=now, queue_path=queue, outcomes_path=outcomes)
+    assert out["median_val_kl"] == 0.0233
+    assert out["consecutive_frozen_ref_fails"] == 2
+    assert out["chained_anchor_advances_24h"] == 0
+    assert out["recent_virgin_gates"][0]["paradigm_family"] in ("offline_moving_anchor", "offline_smdp_vgs")
+    assert out["recent_virgin_gates"][0]["val_mean_sub_kl"] == 0.023303
+    assert out["recent_virgin_gates"][1]["paradigm_family"] in ("weight_merge_soup", "model_merge")
+    assert out["recent_virgin_gates"][1]["anchor_mode"] == "frozen_ref"

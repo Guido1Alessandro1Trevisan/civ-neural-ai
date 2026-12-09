@@ -390,7 +390,7 @@ inline void RunFullControlUnits(CvPlayer& kPlayer) {
     RefreshWorldSnapshotAndEncode(kPlayer, false, true);
     const int citiesBefore = kPlayer.getNumCities();
     IPlayerBrain& brain = GetActiveBrain();
-    if (cfg.tactical_substitute) {
+    if (cfg.IsTacticalSubstituteActive(iTurn)) {
         // Diagnostic Experiment #2: PureCivFormer owns 100% of macro (research,
         // policies, diplomacy, production, trade, promotions, upgrades, settlers,
         // workers, Great People, exploration); frozen M13 TacticalAI substitutes

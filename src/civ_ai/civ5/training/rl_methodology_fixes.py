@@ -26,20 +26,48 @@ from __future__ import annotations
 
 import contextlib
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
-import torch
-import torch.nn.functional as F
+
+if TYPE_CHECKING:
+    import torch as _torch
+
+try:
+    import torch
+    import torch.nn.functional as F
+    _HAS_TORCH: bool = True
+except ImportError:  # pragma: no cover - CPU-only controller without PyTorch
+    torch = None  # type: ignore[assignment]
+    F = None  # type: ignore[assignment]
+    _HAS_TORCH = False
 
 
 DEFAULT_GAMMA_TURN: float = 0.9985
 DEFAULT_GAE_LAMBDA: float = 0.95
 DEFAULT_CF_DPO_BETA: float = 0.25
 DEFAULT_CF_DPO_MARGIN: float = 0.15
-VALID_ANCHOR_MODES: Tuple[str, ...] = ("frozen_ref", "moving_prev")
+VALID_ANCHOR_MODES: Tuple[str, ...] = ("frozen_ref", "moving_prev", "dual_anchor")
+_ANCHOR_MODE_ALIASES: Dict[str, str] = {
+    "frozen_ref": "frozen_ref",
+    "arm_d": "frozen_ref",
+    "moving_prev": "moving_prev",
+    "dual_anchor": "dual_anchor",
+}
 
-ArrayLike = Union[np.ndarray, torch.Tensor, Sequence[float]]
+if TYPE_CHECKING:
+    ArrayLike = Union[np.ndarray, _torch.Tensor, Sequence[float]]
+else:
+    ArrayLike = Any
+
+
+def _is_torch_tensor(x: Any) -> bool:
+    return _HAS_TORCH and isinstance(x, torch.Tensor)
+
+
+def _require_torch(fn_name: str) -> None:
+    if not _HAS_TORCH:
+        raise RuntimeError(f"{fn_name} requires PyTorch, which is not installed in this environment")
 
 
 # ============================================================================
@@ -54,14 +82,14 @@ def broadcast_turn_to_decisions(
 
     Preserves NumPy array vs PyTorch tensor type, device, and dtype.
     """
-    is_torch = isinstance(turn_array, torch.Tensor)
+    is_torch = _is_torch_tensor(turn_array)
     if is_torch:
         t_arr = turn_array
         if t_arr.ndim != 1:
             raise ValueError(f"turn_array must be 1D, got shape {tuple(t_arr.shape)}")
         idx = (
             decision_turn_indices.to(device=t_arr.device, dtype=torch.long)
-            if isinstance(decision_turn_indices, torch.Tensor)
+            if _is_torch_tensor(decision_turn_indices)
             else torch.as_tensor(decision_turn_indices, device=t_arr.device, dtype=torch.long)
         )
         if idx.ndim != 1:
@@ -135,7 +163,7 @@ def compute_turn_gae(
     if eps_f <= 0.0:
         raise ValueError(f"eps must be > 0, got {eps}")
 
-    is_torch = isinstance(turn_rewards, torch.Tensor)
+    is_torch = _is_torch_tensor(turn_rewards)
     out_device = turn_rewards.device if is_torch else None
     if is_torch:
         out_torch_dtype = turn_rewards.dtype if turn_rewards.is_floating_point() else torch.float32
@@ -147,12 +175,12 @@ def compute_turn_gae(
 
     v_np = (
         turn_values.detach().cpu().numpy().astype(np.float64, copy=False)
-        if isinstance(turn_values, torch.Tensor)
+        if _is_torch_tensor(turn_values)
         else np.asarray(turn_values, dtype=np.float64)
     )
     d_np = (
         dones.detach().cpu().numpy().astype(np.bool_, copy=False)
-        if isinstance(dones, torch.Tensor)
+        if _is_torch_tensor(dones)
         else np.asarray(dones, dtype=np.bool_)
     )
 
@@ -170,7 +198,7 @@ def compute_turn_gae(
     if next_values is not None:
         nv_np = (
             next_values.detach().cpu().numpy().astype(np.float64, copy=False)
-            if isinstance(next_values, torch.Tensor)
+            if _is_torch_tensor(next_values)
             else np.asarray(next_values, dtype=np.float64)
         )
         if nv_np.ndim != 1 or nv_np.shape[0] != t_len:
@@ -180,7 +208,7 @@ def compute_turn_gae(
     if episode_ids is not None:
         ep_np = (
             episode_ids.detach().cpu().numpy().reshape(-1)
-            if isinstance(episode_ids, torch.Tensor)
+            if _is_torch_tensor(episode_ids)
             else np.asarray(episode_ids).reshape(-1)
         )
         if ep_np.shape[0] != t_len:
@@ -227,7 +255,7 @@ def compute_turn_gae(
     if decision_turn_indices is not None:
         idx_np = (
             decision_turn_indices.detach().cpu().numpy().astype(np.int64, copy=False)
-            if isinstance(decision_turn_indices, torch.Tensor)
+            if _is_torch_tensor(decision_turn_indices)
             else np.asarray(decision_turn_indices, dtype=np.int64)
         )
         adv_out = np.asarray(broadcast_turn_to_decisions(turn_adv, idx_np), dtype=np.float64)
@@ -286,10 +314,10 @@ def compute_decision_level_turn_gae(
     if value_agg not in ("first", "mean"):
         raise ValueError(f"value_agg must be 'first' or 'mean', got {value_agg!r}")
 
-    is_torch = isinstance(decision_rewards, torch.Tensor)
+    is_torch = _is_torch_tensor(decision_rewards)
     out_device = decision_rewards.device if is_torch else None
     out_torch_dtype = (
-        decision_rewards.dtype if (is_torch and decision_rewards.is_floating_point()) else torch.float32
+        decision_rewards.dtype if (is_torch and decision_rewards.is_floating_point()) else (torch.float32 if _HAS_TORCH else None)
     )
 
     r_np = (
@@ -304,17 +332,17 @@ def compute_decision_level_turn_gae(
     )
     v_np = (
         decision_values.detach().cpu().numpy().astype(np.float64, copy=False)
-        if isinstance(decision_values, torch.Tensor)
+        if _is_torch_tensor(decision_values)
         else np.asarray(decision_values, dtype=np.float64)
     )
     t_np = (
         decision_turns.detach().cpu().numpy().astype(np.int64, copy=False)
-        if isinstance(decision_turns, torch.Tensor)
+        if _is_torch_tensor(decision_turns)
         else np.asarray(decision_turns, dtype=np.int64)
     )
     d_np = (
         decision_dones.detach().cpu().numpy().astype(np.bool_, copy=False)
-        if isinstance(decision_dones, torch.Tensor)
+        if _is_torch_tensor(decision_dones)
         else np.asarray(decision_dones, dtype=np.bool_)
     )
     n = int(r_np.shape[0])
@@ -333,7 +361,7 @@ def compute_decision_level_turn_gae(
     else:
         ep_np = (
             episode_ids.detach().cpu().numpy().astype(np.int64, copy=False).reshape(-1)
-            if isinstance(episode_ids, torch.Tensor)
+            if _is_torch_tensor(episode_ids)
             else np.asarray(episode_ids, dtype=np.int64).reshape(-1)
         )
         if ep_np.shape[0] != n:
@@ -481,6 +509,7 @@ def compute_ref_normalized_cf_dpo_loss(
       - If `ref_logp is None`, falls back to the analytical uniform baseline `-log(K_i)`
         so `delta_i = cur_logp_i + log(K_i)`.
     """
+    _require_torch("compute_ref_normalized_cf_dpo_loss")
     beta_f = float(beta)
     margin_f = float(margin)
     score_temp_f = float(score_temp) if score_temp is not None else None
@@ -672,6 +701,7 @@ def compute_clipped_is_ratio(
       - Standard PPO clipping `[1 - clip_eps, 1 + clip_eps]`
       - Optional V-trace truncation `vtrace_rho = min(rho_bar, ratio)` when `rho_bar` is set.
     """
+    _require_torch("compute_clipped_is_ratio")
     if clip_eps < 0.0:
         raise ValueError(f"clip_eps must be >= 0, got {clip_eps}")
     if rho_bar is not None and float(rho_bar) <= 0.0:
@@ -683,13 +713,50 @@ def compute_clipped_is_ratio(
         vtrace_rho = ratio.clamp(max=float(rho_bar))
     else:
         vtrace_rho = ratio
-    clipped_ratio = vtrace_rho.clamp(1.0 - float(clip_eps), 1.0 + float(clip_eps))
+    clipped_ratio = ratio.clamp(1.0 - float(clip_eps), 1.0 + float(clip_eps))
+    vtrace_clipped_ratio = vtrace_rho.clamp(1.0 - float(clip_eps), 1.0 + float(clip_eps))
     return {
         "log_ratio": log_ratio,
         "ratio": ratio,
         "vtrace_rho": vtrace_rho,
         "clipped_ratio": clipped_ratio,
+        "vtrace_clipped_ratio": vtrace_clipped_ratio,
     }
+
+
+def compute_ppo_clipped_surrogate(
+    cur_logp: Union[np.ndarray, torch.Tensor],
+    old_logp: Union[np.ndarray, torch.Tensor],
+    advantages: Union[np.ndarray, torch.Tensor],
+    *,
+    clip_eps: float = 0.15,
+    log_ratio_clamp: float = 10.0,
+) -> Union[np.ndarray, torch.Tensor]:
+    """Compute per-row PPO clipped surrogate loss `-min(ratio * adv, clip(ratio) * adv)`.
+
+    Always uses UNCLAMPED `ratio = exp(cur_logp - old_logp)` (never V-Trace `vtrace_rho`)
+    so negative-advantage samples (`adv < 0`) with `ratio > 1 + clip_eps` always receive
+    a live negative-policy-gradient signal instead of zero gradient.
+    """
+    if clip_eps < 0.0:
+        raise ValueError(f"clip_eps must be >= 0, got {clip_eps}")
+    if _is_torch_tensor(cur_logp):
+        is_out = compute_clipped_is_ratio(
+            cur_logp,
+            old_logp,  # type: ignore[arg-type]
+            clip_eps=clip_eps,
+            rho_bar=None,
+            log_ratio_clamp=log_ratio_clamp,
+        )
+        adv_t = advantages.to(device=cur_logp.device, dtype=torch.float32) if _is_torch_tensor(advantages) else torch.as_tensor(advantages, device=cur_logp.device, dtype=torch.float32)
+        return -torch.minimum(is_out["ratio"] * adv_t, is_out["clipped_ratio"] * adv_t)
+    cur_np = np.asarray(cur_logp, dtype=np.float64)
+    old_np = np.asarray(old_logp, dtype=np.float64)
+    adv_np = np.asarray(advantages, dtype=np.float64)
+    log_ratio = np.clip(cur_np - old_np, -float(log_ratio_clamp), float(log_ratio_clamp))
+    ratio = np.exp(log_ratio)
+    r_clip = np.clip(ratio, 1.0 - float(clip_eps), 1.0 + float(clip_eps))
+    return -np.minimum(ratio * adv_np, r_clip * adv_np)
 
 
 def extract_behavior_old_logp(
@@ -699,6 +766,7 @@ def extract_behavior_old_logp(
     device: torch.device,
 ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
     """Extract recorded behavior policy `data['old_logp']` and finite validity mask."""
+    _require_torch("extract_behavior_old_logp")
     if "old_logp" not in data:
         return None, None
     raw = np.asarray(data["old_logp"], dtype=np.float32).reshape(int(n_samples))
@@ -718,6 +786,7 @@ def merge_behavior_and_init_logp(
     behavior_valid: Optional[torch.Tensor],
 ) -> Tuple[torch.Tensor, str, float]:
     """Use exact behavior `old_logp` where valid, falling back to `init_model_logp` only if absent."""
+    _require_torch("merge_behavior_and_init_logp")
     n = int(init_model_logp.numel())
     if behavior_old_lp is None or behavior_valid is None or n == 0:
         return init_model_logp, "init_model_recomputed", 0.0
@@ -737,33 +806,53 @@ def resolve_trust_region_anchor(
     ref_cvfc: Optional[Union[str, Path]] = None,
     prev_cvfc: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
-    """Resolve the active KL / CF-DPO trust-region anchor checkpoint path.
+    """Resolve the active KL / CF-DPO trust-region anchor checkpoint path(s).
 
     Modes:
       - `"frozen_ref"`: anchor to `ref_cvfc` if provided, else `init_cvfc` (legacy behavior).
       - `"moving_prev"`: anchor to `prev_cvfc` if provided, else `init_cvfc` (`pi_{k-1}`),
         so iterative waves move the trust region forward with `pi_{k-1}` instead of staying
         trapped inside a frozen `Arm D` `0%`-Deity basin even when `--ref-cvfc` is passed.
+      - `"dual_anchor"`: moving trust-region anchor `pi_{k-1}` (`prev_cvfc` if provided, else
+        `init_cvfc`) for general compounding across all subsystems, PLUS preserved frozen anchor
+        `pi_0` (`ref_cvfc` if provided, else `init_cvfc`, e.g. frozen `Arm D`) for unconditional
+        `SUB 12` & peace-gated `SUB 1` safety locking.
     """
-    mode = str(anchor_mode).strip().lower()
-    if mode not in VALID_ANCHOR_MODES:
-        raise ValueError(f"Unknown anchor_mode {anchor_mode!r}; expected one of {VALID_ANCHOR_MODES}")
+    mode_raw = str(anchor_mode).strip().lower()
+    if mode_raw not in _ANCHOR_MODE_ALIASES:
+        raise ValueError(
+            f"Unknown anchor_mode {anchor_mode!r}; expected one of {VALID_ANCHOR_MODES} (or alias 'arm_d')"
+        )
+    mode = _ANCHOR_MODE_ALIASES[mode_raw]
 
     init_p = Path(init_cvfc)
     ref_p = Path(ref_cvfc) if (ref_cvfc is not None and str(ref_cvfc).strip()) else None
     prev_p = Path(prev_cvfc) if (prev_cvfc is not None and str(prev_cvfc).strip()) else None
 
     if mode == "moving_prev":
-        anchor_p = prev_p if prev_p is not None else init_p
+        moving_p = prev_p if prev_p is not None else init_p
+        frozen_p: Optional[Path] = None
+        anchor_p = moving_p
+    elif mode == "dual_anchor":
+        moving_p = prev_p if prev_p is not None else init_p
+        frozen_p = ref_p if ref_p is not None else init_p
+        anchor_p = moving_p
     else:
-        anchor_p = ref_p if ref_p is not None else init_p
+        moving_p = init_p
+        frozen_p = ref_p if ref_p is not None else init_p
+        anchor_p = frozen_p
 
     same_as_init = anchor_p.resolve() == init_p.resolve()
+    same_frozen_as_init = (frozen_p.resolve() == init_p.resolve()) if frozen_p is not None else False
     return {
         "anchor_mode": mode,
+        "requested_anchor_mode": mode_raw,
         "effective_anchor_path": anchor_p,
         "same_anchor_as_init": same_as_init,
         "frozen_ref_path": ref_p,
+        "moving_anchor_path": moving_p,
+        "frozen_anchor_path": frozen_p,
+        "same_frozen_as_init": same_frozen_as_init,
     }
 
 
@@ -776,6 +865,7 @@ __all__ = [
     "broadcast_turn_to_decisions",
     "compute_clipped_is_ratio",
     "compute_decision_level_turn_gae",
+    "compute_ppo_clipped_surrogate",
     "compute_ref_normalized_cf_dpo_loss",
     "compute_turn_gae",
     "extract_behavior_old_logp",

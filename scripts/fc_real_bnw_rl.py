@@ -50,6 +50,20 @@ for p in (str(SCRIPTS_DIR), str(SRC_ROOT)):
 import fc_build_preserve_bank as bm  # noqa: E402
 import fc_eval  # noqa: E402
 import fc_eval_fleet as fleet  # noqa: E402
+from civ_ai.civ5.training.rl_methodology_fixes import (  # noqa: E402
+    DEFAULT_CF_DPO_BETA,
+    DEFAULT_CF_DPO_MARGIN,
+    DEFAULT_GAE_LAMBDA,
+    DEFAULT_GAMMA_TURN,
+    VALID_ANCHOR_MODES,
+    compute_clipped_is_ratio,
+    compute_decision_level_turn_gae,
+    compute_ref_normalized_cf_dpo_loss,
+    compute_turn_gae,
+    extract_behavior_old_logp,
+    merge_behavior_and_init_logp,
+    resolve_trust_region_anchor,
+)
 
 
 DIFF_HANDICAP = {
@@ -71,14 +85,354 @@ DIFF_TO_ID = {
     "selfplay": 5,
 }
 
+DEFAULT_RL_V_WIN_MIN: float = -1.0
+DEFAULT_RL_V_WIN_MAX: float = 3.3
+
+
+def critic_sidecar_path(cvfc_path: Union[str, Path]) -> Path:
+    """Canonical sibling `.critic.pt` sidecar path for a `.cvfc` checkpoint."""
+    return Path(f"{cvfc_path}.critic.pt")
+
+
+def compute_behavior_log_probs(
+    logits: Any,
+    cand_mask: Any,
+    chosen_idx: Any,
+    behavior_temp: Optional[Any] = None,
+) -> Any:
+    """Compute exact temperature-matched chosen log-probs `log_softmax(logits / T)[a]` in FP32."""
+    import torch
+    import torch.nn.functional as F
+
+    lg_f = logits.float()
+    if behavior_temp is not None:
+        t_col = behavior_temp.to(device=lg_f.device, dtype=torch.float32).clamp(min=1e-3).unsqueeze(-1)
+        scaled = lg_f / t_col
+    else:
+        scaled = lg_f
+    lp_beh = F.log_softmax(scaled.masked_fill(~cand_mask, -1e9), dim=-1)
+    return lp_beh.gather(1, chosen_idx.unsqueeze(1)).squeeze(1)
+
+
+def save_critic_sidecar(model: Any, path: Union[str, Path]) -> Path:
+    """Atomically save `model.training_heads` state_dict + `V_win` range metadata to `<cvfc>.critic.pt`."""
+    import torch
+
+    out_p = Path(path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    th = model.training_heads
+    payload = {
+        "format": "civ5_critic_sidecar_v1",
+        "training_heads_state_dict": {k: v.detach().cpu() for k, v in th.state_dict().items()},
+        "v_win_min": float(getattr(th, "v_win_min", float(th.win_supports[0].item()))),
+        "v_win_max": float(getattr(th, "v_win_max", float(th.win_supports[-1].item()))),
+        "hl_bins": int(getattr(th, "hl_bins", int(th.win_supports.numel()))),
+    }
+    tmp_p = out_p.with_name(f".{out_p.name}.{os.getpid()}.tmp")
+    try:
+        torch.save(payload, str(tmp_p))
+        os.replace(str(tmp_p), str(out_p))
+    except Exception:
+        try:
+            if tmp_p.exists():
+                tmp_p.unlink()
+        except OSError:
+            pass
+        raise
+    return out_p
+
+
+def load_critic_sidecar(
+    model: Any,
+    path: Union[str, Path],
+    *,
+    device: Any = None,
+    requested_v_win_min: Optional[float] = None,
+    requested_v_win_max: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Load `model.training_heads` state_dict + `V_win` range metadata from a `.critic.pt` sidecar.
+
+    Supports both versioned `civ5_critic_sidecar_v1` dicts and legacy raw `training_heads` state_dicts
+    (backward-compatible with pre-rescaled `[-1.25, +1.25]` critics), while NEVER allowing a
+    narrower / legacy sidecar to overwrite an explicit wider configured `[v_win_min, v_win_max]`.
+    """
+    import torch
+    from civ_ai.civ5.models.pure_civformer import V_WIN_MAX as _LEGACY_V_WIN_MAX
+    from civ_ai.civ5.models.pure_civformer import V_WIN_MIN as _LEGACY_V_WIN_MIN
+
+    src_p = Path(path)
+    map_loc = device if device is not None else "cpu"
+    try:
+        raw = torch.load(str(src_p), map_location=map_loc, weights_only=True)
+    except TypeError:
+        raw = torch.load(str(src_p), map_location=map_loc)
+
+    th = model.training_heads
+    if isinstance(raw, Mapping) and "training_heads_state_dict" in raw:
+        sd = dict(raw["training_heads_state_dict"])
+        saved_min = float(raw.get("v_win_min", _LEGACY_V_WIN_MIN))
+        saved_max = float(raw.get("v_win_max", _LEGACY_V_WIN_MAX))
+        is_legacy_sidecar = False
+    elif isinstance(raw, Mapping):
+        sd = dict(raw)
+        saved_min = float(_LEGACY_V_WIN_MIN)
+        saved_max = float(_LEGACY_V_WIN_MAX)
+        is_legacy_sidecar = True
+    else:
+        raise ValueError(f"Unsupported critic sidecar payload in {src_p}: {type(raw).__name__}")
+
+    cur_min = float(getattr(th, "v_win_min", float(th.win_supports[0].item())))
+    cur_max = float(getattr(th, "v_win_max", float(th.win_supports[-1].item())))
+    eff_min = saved_min
+    eff_max = saved_max
+    range_preserved = False
+
+    if requested_v_win_min is not None and requested_v_win_max is not None:
+        req_min = float(requested_v_win_min)
+        req_max = float(requested_v_win_max)
+        if req_max > req_min and (
+            req_max > saved_max + 1e-6
+            or req_min < saved_min - 1e-6
+            or (req_max - req_min) > (saved_max - saved_min) + 1e-6
+        ):
+            eff_min = req_min
+            eff_max = req_max
+            range_preserved = True
+    else:
+        cur_is_default_legacy = (
+            abs(cur_min - float(_LEGACY_V_WIN_MIN)) <= 1e-6
+            and abs(cur_max - float(_LEGACY_V_WIN_MAX)) <= 1e-6
+        )
+        if (not cur_is_default_legacy) and (
+            cur_max > saved_max + 1e-6
+            or cur_min < saved_min - 1e-6
+            or (cur_max - cur_min) > (saved_max - saved_min) + 1e-6
+        ):
+            eff_min = cur_min
+            eff_max = cur_max
+            range_preserved = True
+
+    if range_preserved:
+        # Preserve configured wider HL-Gauss supports; do not let legacy buffer overwrite them.
+        sd.pop("win_supports", None)
+    if hasattr(th, "configure_v_win_range"):
+        th.configure_v_win_range(eff_min, eff_max)
+    incompat = th.load_state_dict(sd, strict=False)
+    if range_preserved and hasattr(th, "configure_v_win_range"):
+        th.configure_v_win_range(eff_min, eff_max)
+    return {
+        "loaded": True,
+        "path": str(src_p),
+        "v_win_min": float(eff_min),
+        "v_win_max": float(eff_max),
+        "sidecar_v_win_min": float(saved_min),
+        "sidecar_v_win_max": float(saved_max),
+        "legacy_sidecar": bool(is_legacy_sidecar),
+        "range_preserved": bool(range_preserved),
+        "missing_keys": list(incompat.missing_keys),
+        "unexpected_keys": list(incompat.unexpected_keys),
+    }
+
+
+def compute_causal_deity_v4_turn_rewards(
+    turns: Sequence[int],
+    r_tot: float,
+    *,
+    seat_rows: Optional[Mapping[int, Mapping[str, Any]]] = None,
+    summary_csv: Optional[Path] = None,
+    seat: int = 0,
+) -> Dict[int, float]:
+    """Compute strictly causal per-turn rewards summing to `r_tot` with ZERO future outcome leakage.
+
+    For every turn `t < end_turn`, `turn_r[t]` depends ONLY on state observed up to turn `t`
+    (never on `r_tot`, terminal victory/defeat, or any turn `t' > t`). In particular,
+    `turn_r[turns[0]] == 0.0` for every multi-turn episode. The terminal turn `turns[-1]`
+    receives `r_tot - sum(turn_r[:-1])`, preserving exact episode reward conservation while
+    letting per-turn GAE/gamma discount terminal credit cleanly.
+    """
+    uniq_t = sorted({int(t) for t in turns})
+    if not uniq_t:
+        return {}
+    if len(uniq_t) == 1:
+        return {uniq_t[0]: float(r_tot)}
+
+    rows_by_t: Dict[int, Mapping[str, Any]] = {}
+    if seat_rows is not None:
+        rows_by_t = {int(k): v for k, v in seat_rows.items()}
+    elif summary_csv is not None and Path(summary_csv).is_file():
+        with open(summary_csv, "r", encoding="utf-8", errors="replace") as fp:
+            for row in csv.DictReader(fp):
+                pid = int(fc_eval._fv(row, "player", "seat", default=-1))
+                t_val = int(fc_eval._fv(row, "turn", default=-1))
+                if pid == int(seat) and t_val >= 0:
+                    rows_by_t[t_val] = row
+
+    def _causal_empire_pot(row: Mapping[str, Any]) -> float:
+        cities = fc_eval._fv(row, "cities")
+        pop = fc_eval._fv(row, "population", "pop")
+        sci = fc_eval._fv(row, "science")
+        prod = fc_eval._fv(row, "production", "prod")
+        techs = fc_eval._fv(row, "techs")
+        workers = fc_eval._fv(row, "workers")
+        mil = fc_eval._fv(row, "military_might", "might")
+        return float(
+            0.025 * min(max(cities, 0.0), 8.0)
+            + 0.0020 * min(max(pop, 0.0), 180.0)
+            + 0.0015 * min(max(sci, 0.0), 600.0)
+            + 0.0010 * min(max(prod, 0.0), 300.0)
+            + 0.0080 * min(max(techs, 0.0), 80.0)
+            + 0.0100 * min(max(workers, 0.0), 6.0)
+            + 0.0008 * min(max(mil, 0.0), 400.0)
+        )
+
+    turn_r: Dict[int, float] = {uniq_t[0]: 0.0}
+    prev_pot: Optional[float] = _causal_empire_pot(rows_by_t[uniq_t[0]]) if uniq_t[0] in rows_by_t else None
+    prev_t = uniq_t[0]
+    for t_val in uniq_t[1:-1]:
+        r_t = 0.0
+        row = rows_by_t.get(t_val)
+        if row is not None:
+            pot_t = _causal_empire_pot(row)
+            if prev_pot is not None:
+                r_t += 0.15 * (pot_t - prev_pot)
+            prev_pot = pot_t
+            alive_t = bool(fc_eval._fv(row, "alive", default=1.0) > 0.5)
+            if alive_t and prev_t < 250:
+                dt_surv = max(0, min(t_val, 250) - prev_t)
+                r_t += (0.30 * 0.006) * float(dt_surv)
+            treasury = fc_eval._fv(row, "gold", "treasury", default=1.0)
+            gpt = fc_eval._fv(row, "gold_per_turn", "gpt", "net_gpt", default=0.0)
+            hap = fc_eval._fv(row, "happiness", default=0.0)
+            if treasury <= 0.0 and gpt < 0.0:
+                r_t -= 0.0015
+            if hap < 0.0:
+                r_t -= 0.0009
+        turn_r[t_val] = float(r_t)
+        prev_t = t_val
+
+    sum_inter = sum(turn_r[t_val] for t_val in uniq_t[:-1])
+    turn_r[uniq_t[-1]] = float(r_tot - sum_inter)
+    return turn_r
+
+
+def compute_deity_v4_monotone_episode_reward(g: Mapping[str, Any]) -> float:
+    """Strictly monotone survival-first + solvent-empire + victory reward (scaled ~[-0.4, +3.1]).
+
+    Guarantees surviving to T200 ALWAYS beats dying early by >= +0.50 even with messy economy,
+    while survival-gated solvency bonuses (+0.24 outer) and higher-ceiling excess bankruptcy
+    penalties (-0.21 outer cap at 165T) keep `r(bkr, reward)` strictly negative across
+    Prince, King, Emperor, and Deity survivors without ever rewarding early deaths.
+    """
+    end_t = float(g.get("end_turn", 0) or 0)
+    cap_lost = bool(g.get("cap_lost", False))
+    surv_end = (not cap_lost) and bool(g.get("term_alive", g.get("alive_end", not cap_lost)))
+    alive_50 = bool(g.get("alive_t50", end_t >= 50 and (not cap_lost or end_t > 50)))
+    alive_100 = bool(g.get("alive_t100", end_t >= 100 and (not cap_lost or end_t > 100)))
+    alive_200 = bool(g.get("alive_t200", end_t >= 200 and (not cap_lost or end_t > 200)))
+    snaps = g.get("snapshots") or {}
+    s150 = snaps.get("t150") or {}
+    if "alive_t150" in g and g.get("alive_t150") is not None:
+        alive_150 = bool(g.get("alive_t150"))
+    elif s150 and "alive" in s150:
+        alive_150 = bool(end_t >= 150 and int(s150.get("turn", end_t) or 0) >= 145 and bool(s150.get("alive", False)))
+    else:
+        alive_150 = bool(alive_200 or (alive_100 and end_t >= 150 and (not cap_lost or end_t > 150)))
+
+    # 1) Strictly positive survival backbone (max +2.85 for full survival; -1.20 for early death)
+    r_surv = 0.006 * min(end_t, 250.0)
+    if alive_100:
+        r_surv += 0.45
+    if alive_200:
+        r_surv += 0.55
+    if surv_end:
+        r_surv += 0.35
+    if cap_lost:
+        if end_t <= 120:
+            r_surv -= 1.20
+        elif end_t <= 200:
+            r_surv -= 0.70
+        else:
+            r_surv -= 0.35
+
+    # 2) Positive deterrence / empire / science-snowball / conquest / space milestones
+    s50 = snaps.get("t50") or {}
+    s100 = snaps.get("t100") or {}
+    t50_mil = float(s50.get("military_units", s50.get("mil_units", g.get("t50_mil", 0))) or 0)
+    t50_cit = float(s50.get("cities", g.get("t50_cities", 0)) or 0)
+    t100_mil = float(s100.get("military_units", s100.get("mil_units", g.get("t100_mil", 0))) or 0)
+    t100_wrk = float(s100.get("workers", g.get("t100_workers", 0)) or 0)
+    t100_cit = float(s100.get("cities", g.get("t100_cities", 0)) or 0)
+    t200_sci = float(g.get("t200_sci", (snaps.get("t200") or {}).get("sci", 0)) or 0)
+
+    r_emp = 0.0
+    if end_t >= 50 and alive_50:
+        if t50_mil >= 3:
+            r_emp += 0.10
+        if 5 <= t50_mil <= 7:
+            r_emp += 0.15
+        if t50_cit >= 3:
+            r_emp += 0.10
+    if alive_100:
+        if t100_mil >= 5:
+            r_emp += 0.12
+        if t100_mil >= 11:
+            r_emp += 0.18
+        if t100_wrk >= 3:
+            r_emp += 0.12
+        if t100_cit >= 4:
+            r_emp += 0.15
+    if alive_200:
+        r_emp += min(1.20, t200_sci / 280.0)
+
+    caps_taken = float(g.get("cities_captured", 0) or 0)
+    r_emp += min(0.45, 0.15 * caps_taken)
+
+    apollo_done = g.get("apollo_done_turn") is not None
+    ss_parts = float(g.get("ss_parts_picked", g.get("ss_parts_added", 0)) or 0)
+    if apollo_done:
+        r_emp += 0.30
+    r_emp += min(0.90, 0.15 * ss_parts)
+
+    # 3) Strictly BOUNDED quality penalties + survival-gated solvency incentive:
+    #    - Early <=T100/<T150 deaths get surv_gate=0 (ZERO solvency bonus, bounded base penalty)
+    #      so dead_008 monotonicity (`mean(surv>=T200) >= mean(early<=T100) + 0.50`) is strengthened.
+    #    - T150+/T200+ survivors get a positive solvency bonus (`+0.80 * surv_frac * max(0, 1 - bkr/60)`)
+    #      AND a survival-gated excess bankruptcy penalty (`-min(0.70, 0.005 * max(0, bkr - 25))`,
+    #      saturating only at bkr=165T) so 150T bankruptcy is strictly worse than 70T bankruptcy.
+    bkr = float(g.get("bankrupt_turns", 0) or 0)
+    unh = float(g.get("unhappy_turns", 0) or 0)
+    s200 = snaps.get("t200") or {}
+    w_t150 = float(s150.get("wonders", s200.get("wonders", g.get("t200_wonders", 0))) or 0)
+    r_pen = (
+        -min(0.35, 0.005 * bkr)
+        - min(0.25, 0.003 * unh)
+        - min(0.20, 0.025 * max(0.0, w_t150 - 2.0))
+    )
+    surv_gate = 1.0 if alive_200 else (0.5 if alive_150 else 0.0)
+    r_solv = 0.0
+    if surv_gate > 0.0:
+        surv_frac = min(1.0, max(0.0, end_t / 200.0)) * surv_gate
+        r_solv = 0.80 * surv_frac * max(0.0, 1.0 - bkr / 60.0)
+        r_pen -= min(0.70, 0.005 * max(0.0, bkr - 25.0)) * surv_gate
+
+    # 4) Official Victory (strongest signal!)
+    r_win = 0.0
+    if bool(g.get("non_time_win", False)):
+        r_win = 3.00 + 0.50 * max(0.0, (320.0 - end_t) / 100.0)
+    elif bool(g.get("official_win", g.get("won", False))):
+        r_win = 1.50
+
+    return float(0.30 * (r_surv + r_emp + r_solv + r_pen + r_win))
+
 
 def compute_turn_returns_from_game(
     summary_csv: Path,
     events_csv: Path,
     fct1_path: Path,
     *,
-    gamma_turn: float = 0.992,
+    gamma_turn: float = DEFAULT_GAMMA_TURN,
     reward_mode: str = "default",
+    include_turn_rewards: bool = False,
 ) -> Tuple[Dict[int, float], Dict[str, Any]]:
     """Compute per-turn discounted return `G(turn)` for Seat 0 from real unmodified BNW outputs."""
     e_info = fc_eval.parse_events_csv(events_csv, seat=0)
@@ -107,10 +461,86 @@ def compute_turn_returns_from_game(
     alive_end = bool(term_snap.get("alive", False))
     vts_rank = int(s_info.get("zero_wonder_vts_rank", 6))
 
+    if reward_mode == "deity_v4_monotone":
+        cap_ev = extract_capital_events_from_game(summary_csv, events_csv, seat=0)
+        cap_lost = bool(
+            len(cap_ev.get("capital_capture_turns", [])) > 0
+            or e_info.get("cap_lost", False)
+            or (not alive_end)
+        )
+        snaps = s_info.get("snapshots", {})
+        s50 = snaps.get("t50", {})
+        s100 = snaps.get("t100", {})
+        s150 = snaps.get("t150", {})
+        s200 = snaps.get("t200", {})
+        alive_50 = bool(end_turn >= 50 and int(s50.get("turn", 0) or 0) >= 45 and bool(s50.get("alive", False)))
+        alive_100 = bool(end_turn >= 100 and int(s100.get("turn", 0) or 0) >= 95 and bool(s100.get("alive", False)))
+        alive_150 = bool(end_turn >= 150 and int(s150.get("turn", 0) or 0) >= 145 and bool(s150.get("alive", False)))
+        alive_200 = bool(end_turn >= 200 and int(s200.get("turn", 0) or 0) >= 195 and bool(s200.get("alive", False)))
+        ss_parts = int(f_info.get("ss_parts_picked", f_info.get("ss_parts_added", 0)) or 0)
+        if won and str(vtype).upper() == "SPACE":
+            ss_parts = max(ss_parts, 6)
+        game_dict = {
+            "end_turn": end_turn,
+            "cap_lost": cap_lost,
+            "term_alive": alive_end,
+            "alive_t50": alive_50,
+            "alive_t100": alive_100,
+            "alive_t150": alive_150,
+            "alive_t200": alive_200,
+            "snapshots": snaps,
+            "t200_sci": float(s200.get("sci", 0.0) or 0.0) if alive_200 else 0.0,
+            "cities_captured": int(e_info.get("cities_captured", 0) or 0),
+            "apollo_done_turn": f_info.get("apollo_done_turn"),
+            "ss_parts_picked": ss_parts,
+            "bankrupt_turns": int(s_info.get("bankrupt_turns", 0) or 0),
+            "unhappy_turns": int(s_info.get("unhappy_turns", 0) or 0),
+            "non_time_win": non_time_win,
+            "official_win": won,
+        }
+        r_tot = compute_deity_v4_monotone_episode_reward(game_dict)
+        turn_r = compute_causal_deity_v4_turn_rewards(turns, r_tot, seat_rows=seat_rows)
+        term_r = float(turn_r[end_turn])
+
+        turn_r_arr = np.array([turn_r[t] for t in turns], dtype=np.float64)
+        turn_v_zeros = np.zeros_like(turn_r_arr)
+        turn_d_arr = np.zeros((len(turns),), dtype=np.bool_)
+        turn_d_arr[-1] = True
+        _, ret_arr = compute_turn_gae(
+            turn_r_arr,
+            turn_v_zeros,
+            turn_d_arr,
+            gamma=float(gamma_turn),
+            lam=1.0,
+            normalize=False,
+        )
+        G_by_turn: Dict[int, float] = {
+            t: float(max(-2.5, min(3.0, float(ret_arr[idx_t]))))
+            for idx_t, t in enumerate(turns)
+        }
+        meta: Dict[str, Any] = {
+            "won": won,
+            "non_time_win": non_time_win,
+            "vtype": vtype,
+            "alive_end": alive_end,
+            "end_turn": end_turn,
+            "vts_rank": vts_rank,
+            "bankrupt_turns": int(s_info.get("bankrupt_turns", 0) or 0),
+            "t200_sci": float(s200.get("sci", 0.0) or 0.0) if alive_200 else 0.0,
+            "term_r": round(term_r, 4),
+            "episode_r_tot": round(r_tot, 6),
+            "gamma_turn": float(gamma_turn),
+            "g_turn0": round(G_by_turn.get(turns[0], 0.0), 4),
+        }
+        if include_turn_rewards:
+            meta["_turn_rewards"] = turn_r
+        return G_by_turn, meta
+
     # Per-turn potential & shaping rewards (strictly zero-wonder real empire!)
     turn_r: Dict[int, float] = {}
     prev_pot = 0.0
     prev_cities = 1
+    prev_wonders = 0.0
     cum_shape = 0.0
     SHAPE_CAP = 0.45  # Shaping can NEVER outweigh a real official victory (+1.0)!
 
@@ -126,6 +556,41 @@ def compute_turn_returns_from_game(
         treasury = fc_eval._fv(r, "gold", "treasury")
         gpt = fc_eval._fv(r, "gold_per_turn", "gpt", "net_gpt")
         hap = fc_eval._fv(r, "happiness")
+        wonders = fc_eval._fv(r, "wonders")
+
+        if reward_mode == "deity_v3":
+            # Decoupled growth potential (cities up to 10 for conquest!) + UNCLAMPED solvency/happiness/anti-wonder discipline
+            pot = (
+                0.050 * min(cities, 10.0)
+                + 0.0045 * min(pop, 200.0)
+                + 0.0040 * min(sci / (1.0 + 0.04 * max(0.0, cities - 1.0)), 900.0)
+                + 0.0022 * min(prod, 380.0)
+                + 0.015 * min(techs, 80.0)
+                + 0.020 * min(workers, 8.0)
+                + 0.0018 * min(mil, 600.0)
+            )
+            pot_r = (pot - prev_pot) if idx_t > 0 else 0.0
+            prev_pot = pot
+            if idx_t > 0 and cities < prev_cities:
+                pot_r -= 0.16 * (prev_cities - cities)
+            elif idx_t > 0 and cities > prev_cities:
+                pot_r += 0.06 * (cities - prev_cities)
+            prev_cities = cities
+            if cum_shape + pot_r > 0.45:
+                pot_r = max(0.0, 0.45 - cum_shape)
+            elif cum_shape + pot_r < -0.35:
+                pot_r = min(0.0, -0.35 - cum_shape)
+            cum_shape += pot_r
+            disc_r = 0.0
+            if (treasury <= 0.0 and gpt < 0.0) or (gpt <= -5.0 and treasury < 50.0):
+                disc_r -= 0.020
+            if hap < 0.0:
+                disc_r -= 0.020 if hap <= -10.0 else 0.012
+            if idx_t > 0 and t <= 160 and wonders > max(1.0, prev_wonders):
+                disc_r -= 0.06 * (wonders - max(1.0, prev_wonders))
+            prev_wonders = wonders
+            turn_r[t] = pot_r + disc_r
+            continue
 
         if reward_mode == "non_time_v2":
             # Strictly zero-wonder high-velocity Science/Pop/Tech/Mil potential for beating King/Emperor/Deity
@@ -151,8 +616,8 @@ def compute_turn_returns_from_game(
         step_r = (pot - prev_pot) if idx_t > 0 else 0.0
         prev_pot = pot
 
-        # Explicit anti-bankruptcy & unhappiness discipline (kills 50T bankruptcy & 15-city spam!)
-        if treasury <= 0.0 and gpt < 0.0:
+        # Explicit anti-bankruptcy & unhappiness discipline (matches fc_eval.is_bankrupt_turn!)
+        if (treasury <= 0.0 and gpt < 0.0) or (gpt <= -5.0 and treasury < 50.0):
             step_r -= 0.032
         elif gpt >= 0.0 and treasury >= 30.0:
             step_r += 0.002
@@ -177,15 +642,51 @@ def compute_turn_returns_from_game(
     ap_t = f_info.get("apollo_done_turn")
     if ap_t is not None and turns:
         nearest = min(turns, key=lambda x: abs(x - int(ap_t)))
-        ap_bonus = (0.25 + 0.20 * max(0.0, (300.0 - float(ap_t)) / 100.0)) if reward_mode == "non_time_v2" else 0.15
+        ap_bonus = (0.25 + 0.20 * max(0.0, (300.0 - float(ap_t)) / 100.0)) if reward_mode in ("non_time_v2", "deity_v3") else 0.15
         turn_r[nearest] = turn_r.get(nearest, 0.0) + ap_bonus
     ss_p = int(f_info.get("ss_parts_picked", 0))
     if ss_p > 0:
-        ss_bonus = min(0.45, 0.08 * ss_p) if reward_mode == "non_time_v2" else min(0.30, 0.05 * ss_p)
+        ss_bonus = min(0.45, 0.08 * ss_p) if reward_mode in ("non_time_v2", "deity_v3") else min(0.30, 0.05 * ss_p)
         turn_r[end_turn] = turn_r.get(end_turn, 0.0) + ss_bonus
 
+    if reward_mode == "deity_v3" and turns:
+        # One-shot T50 & T100 survival/tempo milestones + profitable conquest credit (Diag-2 / Track 4B)
+        snaps = s_info.get("snapshots", {})
+        s50 = snaps.get("t50", {})
+        if s50 and s50.get("alive", False):
+            t50_t = min(turns, key=lambda x: abs(x - 50))
+            t50_mil_u = float(s50.get("military_units", s50.get("mil_units", 0.0)) or 0.0)
+            t50_cit = float(s50.get("cities", 0.0) or 0.0)
+            turn_r[t50_t] = turn_r.get(t50_t, 0.0) + 0.10 * min(1.0, t50_mil_u / 5.0) + 0.06 * min(1.0, t50_cit / 4.0) - (0.10 if t50_mil_u < 3.0 else 0.0)
+        s100 = snaps.get("t100", {})
+        if s100 and s100.get("alive", False):
+            t100_t = min(turns, key=lambda x: abs(x - 100))
+            t100_mil_u = float(s100.get("military_units", s100.get("mil_units", 0.0)) or 0.0)
+            t100_sci = float(s100.get("sci", 0.0) or 0.0)
+            turn_r[t100_t] = turn_r.get(t100_t, 0.0) + 0.12 * min(1.0, t100_mil_u / 11.0) + 0.08 * min(1.0, t100_sci / 80.0)
+        n_cap = int(e_info.get("cities_captured", 0) or 0)
+        if n_cap > 0:
+            turn_r[end_turn] = turn_r.get(end_turn, 0.0) + 0.14 * min(4, n_cap) + (0.05 if int(e_info.get("seat_dows", 0) or 0) > 0 else 0.0)
+
     # Terminal outcome reward (dominates shaping!)
-    if reward_mode == "non_time_v2":
+    if reward_mode == "deity_v3":
+        t150_sci_v = float(s_info["snapshots"].get("t150", {}).get("sci", 0.0) or 0.0)
+        t200_sci_v = float(s_info["snapshots"].get("t200", {}).get("sci", 0.0) or 0.0)
+        bankr_t = float(s_info.get("bankrupt_turns", 0) or 0.0)
+        unhap_t = float(s_info.get("unhappy_turns", 0) or 0.0)
+        sci_vel = 0.12 * min(1.0, t150_sci_v / 220.0) + 0.18 * min(1.0, t200_sci_v / 450.0)
+        disc_term = 0.10 if (bankr_t <= 8.0 and unhap_t <= 15.0) else (-0.25 * min(1.0, bankr_t / 50.0) - 0.20 * min(1.0, unhap_t / 60.0))
+        if won and non_time_win:
+            term_r = 1.50 + 0.45 * max(0.0, (300.0 - float(end_turn)) / 120.0) + max(0.0, disc_term)
+        elif won:
+            term_r = ((0.15 + sci_vel) if vts_rank == 1 else -0.25) + disc_term
+        elif not alive_end:
+            surv_bonus = 0.35 * min(1.0, float(end_turn) / 220.0)
+            term_r = -1.15 + surv_bonus - (0.15 if e_info.get("cap_lost") else 0.0) + disc_term
+        else:
+            rank_bonus = {1: 0.20, 2: -0.10, 3: -0.30, 4: -0.50, 5: -0.65, 6: -0.80}.get(vts_rank, -0.65)
+            term_r = rank_bonus + sci_vel + disc_term
+    elif reward_mode == "non_time_v2":
         t200_sci_v = float(s_info["snapshots"]["t200"].get("sci", 0.0))
         bankr_t = float(s_info.get("bankrupt_turns", 0))
         sci_vel = 0.25 * min(1.0, t200_sci_v / 450.0)
@@ -215,12 +716,23 @@ def compute_turn_returns_from_game(
             term_r = rank_bonus
     turn_r[end_turn] = turn_r.get(end_turn, 0.0) + term_r
 
-    # Discounted return-to-go per turn
-    G_by_turn: Dict[int, float] = {}
-    running_g = 0.0
-    for t in reversed(turns):
-        running_g = turn_r[t] + gamma_turn * running_g
-        G_by_turn[t] = float(max(-1.25, min(1.25, running_g)))
+    # Discounted return-to-go per turn via rl_methodology_fixes.compute_turn_gae (FP64, lam=1.0)
+    turn_r_arr = np.array([turn_r[t] for t in turns], dtype=np.float64)
+    turn_v_zeros = np.zeros_like(turn_r_arr)
+    turn_d_arr = np.zeros((len(turns),), dtype=np.bool_)
+    turn_d_arr[-1] = True
+    _, ret_arr = compute_turn_gae(
+        turn_r_arr,
+        turn_v_zeros,
+        turn_d_arr,
+        gamma=float(gamma_turn),
+        lam=1.0,
+        normalize=False,
+    )
+    G_by_turn: Dict[int, float] = {
+        t: float(max(-1.25, min(1.25, float(ret_arr[idx_t]))))
+        for idx_t, t in enumerate(turns)
+    }
 
     meta = {
         "won": won,
@@ -232,9 +744,92 @@ def compute_turn_returns_from_game(
         "bankrupt_turns": int(s_info.get("bankrupt_turns", 0)),
         "t200_sci": float(s_info["snapshots"]["t200"].get("sci", 0)),
         "term_r": round(term_r, 3),
+        "gamma_turn": float(gamma_turn),
         "g_turn0": round(G_by_turn.get(turns[0], 0.0), 4),
     }
+    if include_turn_rewards:
+        meta["_turn_rewards"] = turn_r
     return G_by_turn, meta
+
+
+def assign_turn_rewards_to_decisions(
+    records: List[Dict[str, Any]],
+    turn_rewards: Mapping[int, float],
+    *,
+    episode_id: int,
+) -> None:
+    """Assign exact per-turn rewards ONLY to the first decision of each `(episode_id, turn)`.
+
+    Guarantees `compute_decision_level_turn_gae` bucket sums equal exact `turn_r[t]`, and rolls
+    any unobserved turn reward (e.g. terminal turn after last decision) onto the last preceding
+    observed decision turn so terminal credit is never dropped.
+    """
+    if not records:
+        return
+    obs_turns = sorted({int(r["turn"]) for r in records})
+    assigned_by_turn: Dict[int, float] = {t: 0.0 for t in obs_turns}
+    for t_g, r_g in sorted((int(k), float(v)) for k, v in turn_rewards.items()):
+        pos = bisect.bisect_right(obs_turns, t_g) - 1
+        target_t = obs_turns[max(0, pos)]
+        assigned_by_turn[target_t] += r_g
+
+    last_turn = obs_turns[-1]
+    seen_turns: set[int] = set()
+    ep_i = int(episode_id)
+    for rec in records:
+        t_i = int(rec["turn"])
+        if t_i not in seen_turns:
+            rec["turn_reward"] = float(assigned_by_turn.get(t_i, 0.0))
+            seen_turns.add(t_i)
+        else:
+            rec["turn_reward"] = 0.0
+        rec["done"] = bool(t_i == last_turn)
+        rec["episode_id"] = ep_i
+
+
+def validate_behavior_old_logp(
+    data: Mapping[str, Any],
+    *,
+    cand_mask: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Validate recorded behavior `data['old_logp']` is present, finite, <= 1e-4, and non-degenerate."""
+    if "old_logp" not in data:
+        raise ValueError("--use-behavior-logp requires 'old_logp' array in the RL batch")
+    raw = np.asarray(data["old_logp"], dtype=np.float32).reshape(-1)
+    n = int(raw.shape[0])
+    if n == 0:
+        raise ValueError("--use-behavior-logp received an empty 'old_logp' array")
+    if "sub_id" in data and int(np.asarray(data["sub_id"]).reshape(-1).shape[0]) != n:
+        raise ValueError(
+            f"behavior old_logp length {n} != batch length {int(np.asarray(data['sub_id']).reshape(-1).shape[0])}"
+        )
+    nonfinite_cnt = int(np.sum(~np.isfinite(raw)))
+    if nonfinite_cnt > 0:
+        raise ValueError(f"behavior old_logp contains {nonfinite_cnt}/{n} non-finite (NaN/Inf) entries")
+    max_val = float(np.max(raw))
+    if max_val > 1e-4:
+        raise ValueError(f"behavior old_logp contains invalid positive log-prob max={max_val:.6f} (> 1e-4)")
+
+    check_arr = raw
+    if cand_mask is not None:
+        cm_np = np.asarray(cand_mask, dtype=np.bool_)
+        if cm_np.ndim == 2 and cm_np.shape[0] == n:
+            multi = cm_np.sum(axis=-1) >= 2
+            if bool(np.any(multi)):
+                check_arr = raw[multi]
+    nonzero_frac = float(np.mean(check_arr < -1e-6))
+    if nonzero_frac <= 0.0:
+        raise ValueError(
+            "Degenerate behavior old_logp: all entries are ~0.0 (unrecorded behavior log-probabilities)"
+        )
+    return {
+        "n": n,
+        "min": round(float(np.min(raw)), 6),
+        "max": round(max_val, 6),
+        "mean": round(float(np.mean(raw)), 6),
+        "std": round(float(np.std(raw)), 6),
+        "nonzero_frac": round(nonzero_frac, 6),
+    }
 
 
 def parse_fct1_with_returns(
@@ -245,6 +840,8 @@ def parse_fct1_with_returns(
     unit_order_keep_prob: float = 0.25,
     micro_keep_prob: float = 0.10,
     rng: np.random.Generator,
+    turn_rewards: Optional[Mapping[int, float]] = None,
+    episode_id: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """Parse Seat-0 decisions from `.fct1(.gz)` with exact `old_logp` and per-turn return `G_t`."""
     if not G_by_turn:
@@ -300,12 +897,16 @@ def parse_fct1_with_returns(
                 feat[mask] = av.astype(np.float16, copy=False).reshape(n_active, bm.D_WORLD_IN)
                 pos += feat_bytes
             mem_prev = np.zeros((bm.D_MEM,), dtype=np.float16)
+            plan_probs: Optional[np.ndarray] = None
             if has_mp != 0:
-                # C++ CivFullControlNet.h writes exact `cache.mem_prev_used` into world frame!
+                # C++ CivFullControlNet.h writes exact `cache.mem_prev_used` + `cache.plan_probs` into world frame!
                 mem_prev = np.frombuffer(mv, dtype=f_dt, count=bm.D_MEM, offset=pos).astype(np.float16).copy()
+                plan_probs = np.frombuffer(
+                    mv, dtype=f_dt, count=bm.N_PLANS, offset=pos + bm.D_MEM * f_sz
+                ).astype(np.float16).copy()
                 pos += extra
             eff_map_w = int(map_w) if (wrap_x != 0 and map_w > 0) else 0
-            worlds[int(w_epoch)] = {
+            w_entry: Dict[str, Any] = {
                 "world_feat": feat,
                 "world_type": type_id,
                 "world_mask": mask,
@@ -314,6 +915,9 @@ def parse_fct1_with_returns(
                 "mem_prev": mem_prev,
                 "map_w": eff_map_w,
             }
+            if plan_probs is not None:
+                w_entry["plan_probs"] = plan_probs
+            worlds[int(w_epoch)] = w_entry
         elif ftype == bm.FCT1_FRAME_DECISION:
             if pos + bm._DMETA.size + act_feat_bytes > n_bytes:
                 break
@@ -383,6 +987,12 @@ def parse_fct1_with_returns(
             pos += bm._OUTCOME.size
         else:
             break
+    if turn_rewards is not None and records:
+        assign_turn_rewards_to_decisions(
+            records,
+            turn_rewards,
+            episode_id=(int(episode_id) if episode_id is not None else int(seed)),
+        )
     return records
 
 
@@ -413,6 +1023,14 @@ def pack_rl_batch_npz(samples: List[Dict[str, Any]], out_path: Path, max_cands: 
     has_cap_risk = any(("cap_risk_20t_label" in s and "cap_risk_20t_valid" in s) for s in samples)
     cap_lbl = np.full((N,), -1.0, dtype=np.float32) if has_cap_risk else None
     cap_val = np.zeros((N,), dtype=np.bool_) if has_cap_risk else None
+    has_turn_gae = any(("turn_reward" in s and "done" in s) for s in samples)
+    turn_rew = np.zeros((N,), dtype=np.float32) if has_turn_gae else None
+    dones_arr = np.zeros((N,), dtype=np.bool_) if has_turn_gae else None
+    ep_ids_arr = np.zeros((N,), dtype=np.int64) if has_turn_gae else None
+    has_plan_probs = any(("plan_probs" in s or "plan_probs" in s["w"]) for s in samples)
+    plan_probs_arr = np.zeros((N, bm.N_PLANS), dtype=np.float16) if has_plan_probs else None
+    has_beh_temp = any(("behavior_temp" in s) for s in samples)
+    beh_temp_arr = np.ones((N,), dtype=np.float32) if has_beh_temp else None
 
     sub_counts: Dict[int, int] = {i: 0 for i in range(bm.N_SUBSYSTEMS)}
     for i, s in enumerate(samples):
@@ -444,6 +1062,17 @@ def pack_rl_batch_npz(samples: List[Dict[str, Any]], out_path: Path, max_cands: 
             if "cap_risk_20t_label" in s and "cap_risk_20t_valid" in s:
                 cap_lbl[i] = float(s["cap_risk_20t_label"])
                 cap_val[i] = bool(s["cap_risk_20t_valid"])
+        if turn_rew is not None and dones_arr is not None and ep_ids_arr is not None:
+            turn_rew[i] = float(s.get("turn_reward", 0.0))
+            dones_arr[i] = bool(s.get("done", False))
+            ep_ids_arr[i] = int(s.get("episode_id", int(s.get("diff_id", 0)) * 100_000_000 + int(s["seed"])))
+        if plan_probs_arr is not None:
+            pp_i = s.get("plan_probs", w.get("plan_probs"))
+            if pp_i is not None:
+                plan_probs_arr[i] = pp_i
+        if beh_temp_arr is not None:
+            raw_bt = float(s.get("behavior_temp", 1.0))
+            beh_temp_arr[i] = raw_bt if (math.isfinite(raw_bt) and raw_bt > 1e-4) else 1.0
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     save_kwargs: Dict[str, Any] = dict(
@@ -456,6 +1085,14 @@ def pack_rl_batch_npz(samples: List[Dict[str, Any]], out_path: Path, max_cands: 
     if cap_lbl is not None and cap_val is not None:
         save_kwargs["cap_risk_20t_label"] = cap_lbl
         save_kwargs["cap_risk_20t_valid"] = cap_val
+    if turn_rew is not None and dones_arr is not None and ep_ids_arr is not None:
+        save_kwargs["turn_reward"] = turn_rew
+        save_kwargs["done"] = dones_arr
+        save_kwargs["episode_id"] = ep_ids_arr
+    if plan_probs_arr is not None:
+        save_kwargs["plan_probs"] = plan_probs_arr
+    if beh_temp_arr is not None:
+        save_kwargs["behavior_temp"] = beh_temp_arr
     np.savez(out_path, **save_kwargs)
     return {
         "path": str(out_path),
@@ -692,6 +1329,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
     rng = np.random.default_rng(args.seed_start)
     all_recs: List[Dict[str, Any]] = []
     game_metas: List[Dict[str, Any]] = []
+    temp_sched_parse = [float(x) for x in args.temp_schedule.split(",") if x.strip()] if args.temp_schedule else None
     seed_re = re.compile(r"([a-z]+)_s(\d+)(?:_r(\d+))?\.fct1\.gz$")
     for f in sorted(raw_dir.glob("*.fct1.gz")):
         m = seed_re.search(f.name)
@@ -703,17 +1341,27 @@ def cmd_collect(args: argparse.Namespace) -> int:
         sum_csv = raw_dir / f"{stem}.summary.csv"
         ev_csv = raw_dir / f"{stem}.events.csv"
         G_by_turn, meta = compute_turn_returns_from_game(
-            sum_csv, ev_csv, f, gamma_turn=args.gamma_turn, reward_mode=args.reward_mode,
+            sum_csv,
+            ev_csv,
+            f,
+            gamma_turn=args.gamma_turn,
+            reward_mode=args.reward_mode,
+            include_turn_rewards=True,
         )
+        turn_r_map = meta.pop("_turn_rewards", None)
         meta["diff"] = diff
         meta["seed"] = s_num
         meta["rep"] = rep_num
         game_metas.append(meta)
+        did = DIFF_TO_ID.get(diff, 0)
+        ep_id = (did * 100_000_000 + s_num) * 1000 + rep_num
         recs = parse_fct1_with_returns(
             f, G_by_turn, seed=s_num,
             unit_order_keep_prob=args.unit_keep_prob,
             micro_keep_prob=args.micro_keep_prob,
             rng=rng,
+            turn_rewards=turn_r_map,
+            episode_id=ep_id,
         )
         cap_ev = extract_capital_events_from_game(sum_csv, ev_csv, seat=0)
         rec_turns = [int(r["turn"]) for r in recs]
@@ -725,16 +1373,38 @@ def cmd_collect(args: argparse.Namespace) -> int:
             capital_held_by_turn=cap_ev["capital_held_by_turn"],
             horizon=20,
         )
-        did = DIFF_TO_ID.get(diff, 0)
+        ep_temp_raw = (
+            temp_sched_parse[rep_num % len(temp_sched_parse)]
+            if temp_sched_parse
+            else float(args.temp)
+        )
+        ep_temp_val = float(ep_temp_raw) if (math.isfinite(float(ep_temp_raw)) and float(ep_temp_raw) > 1e-4) else 1.0
         for idx_r, rec in enumerate(recs):
             rec["diff_id"] = did
+            rec["behavior_temp"] = ep_temp_val
             rec["cap_risk_20t_label"] = float(cap_lbls[idx_r])
             rec["cap_risk_20t_valid"] = bool(cap_vals[idx_r])
         all_recs.extend(recs)
 
     if args.max_samples > 0 and len(all_recs) > args.max_samples:
+        ep_turn_r: Dict[Tuple[int, int], float] = {}
+        for r in all_recs:
+            if "turn_reward" in r and "episode_id" in r:
+                key = (int(r["episode_id"]), int(r["turn"]))
+                ep_turn_r[key] = ep_turn_r.get(key, 0.0) + float(r["turn_reward"])
         idx = rng.choice(len(all_recs), size=args.max_samples, replace=False)
+        idx.sort()
         all_recs = [all_recs[int(i)] for i in idx]
+        if ep_turn_r:
+            seen_ep_turn: set[Tuple[int, int]] = set()
+            for r in all_recs:
+                if "turn_reward" in r and "episode_id" in r:
+                    key = (int(r["episode_id"]), int(r["turn"]))
+                    if key not in seen_ep_turn:
+                        r["turn_reward"] = float(ep_turn_r.get(key, 0.0))
+                        seen_ep_turn.add(key)
+                    else:
+                        r["turn_reward"] = 0.0
 
     batch_npz = out_dir / "real_bnw_rl_batch.npz"
     b_meta = pack_rl_batch_npz(all_recs, batch_npz)
@@ -781,6 +1451,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
         "checkpoint": str(ckpt),
         "mix": args.mix,
         "temp": args.temp,
+        "gamma_turn": float(args.gamma_turn),
         "n_games": len(game_metas),
         "wins": wins,
         "non_time_wins": nt_wins,
@@ -839,6 +1510,28 @@ class AdaptiveKLController:
             self.beta = max(self.kl_min, self.beta / self.factor)
         self.history.append({"measured_kl": kl, "prev_beta": prev, "new_beta": self.beta})
         return self.beta
+
+
+def compute_preserve_kl_control_signal(
+    preserve_kl: float,
+    max_sub_kl: float,
+    *,
+    max_sub_kl_scale: float = 0.5,
+) -> float:
+    """Compute the adaptive-KL feedback signal driving `preserve_kl_ctrl`.
+
+    Uses `max(preserve_kl, 0.5 * max_sub_kl)` instead of batch-wide `mean_ema_kl` so
+    `preserve_beta` cannot decay `0.48 -> 0.18` when micro subsystems keep `mean_ema_kl`
+    low while `preserve_kl` or a single macro subsystem (`SUB 0/1`) is actively drifting.
+    """
+    p_kl = float(preserve_kl)
+    m_kl = float(max_sub_kl)
+    vals: List[float] = []
+    if math.isfinite(p_kl):
+        vals.append(max(0.0, p_kl))
+    if math.isfinite(m_kl):
+        vals.append(max(0.0, float(max_sub_kl_scale) * m_kl))
+    return max(vals) if vals else 0.0
 
 
 def _cf_pairwise_chunk_loss(
@@ -1071,6 +1764,30 @@ def _grouped_randperm(group_ids: Any) -> Any:
     return r_perm[order]
 
 
+def sort_val_indices_by_cf_group(val_idx: Any, cf_group_id: Optional[Any]) -> Any:
+    """Deterministically group validation indices by `cf_group_id` so CRN siblings share minibatches.
+
+    Without grouping, raw episode-contiguous `.npz` slicing places ~1,400-2,000 rows from one
+    episode in each 1024-row val minibatch, causing >95% of val minibatches to return `0.0`.
+    Supports both PyTorch tensors and NumPy arrays.
+    """
+    if cf_group_id is None:
+        return val_idx
+    if hasattr(val_idx, "device"):
+        import torch
+
+        if int(val_idx.shape[0]) <= 1:
+            return val_idx
+        order = torch.argsort(cf_group_id[val_idx], stable=True)
+        return val_idx[order]
+    vi_np = np.asarray(val_idx, dtype=np.int64)
+    if vi_np.shape[0] <= 1:
+        return vi_np
+    g_np = np.asarray(cf_group_id)
+    order_np = np.argsort(g_np[vi_np], kind="stable")
+    return vi_np[order_np]
+
+
 SUBSYSTEM_NAMES: Dict[int, str] = {
     0: "SUB_RESEARCH",
     1: "SUB_CITY_PRODUCTION",
@@ -1088,6 +1805,302 @@ SUBSYSTEM_NAMES: Dict[int, str] = {
     13: "SUB_ESPIONAGE_CONGRESS",
     14: "SUB_GREAT_PEOPLE",
 }
+
+SUB_CITY_PRODUCTION_ID: int = 1
+SUB_DIPLOMACY_PROACTIVE_ID: int = 12
+DEFAULT_DUAL_ANCHOR_SUB12_COEF: float = 0.40
+DEFAULT_DUAL_ANCHOR_SUB1_PEACE_COEF: float = 0.20
+# Peaceful-state KL anchor subsystems:
+# SUB 1=CITY_PRODUCTION, 3=CITY_PURCHASE, 8=TRADE_ROUTE, 11=UNIT_ORDER, 12=DIPLOMACY_PROACTIVE
+PEACE_KL_ANCHOR_SUBSYSTEMS: Tuple[int, ...] = (1, 3, 8, 11, SUB_DIPLOMACY_PROACTIVE_ID)
+
+
+def build_peace_kl_anchor_mask(n_subsystems: int = 15) -> np.ndarray:
+    """Return boolean mask `[n_subsystems]` of subsystems locked under `--threat-kl-peace-mult`."""
+    n_sub = int(n_subsystems)
+    mask = np.zeros((n_sub,), dtype=np.bool_)
+    for sid_i in PEACE_KL_ANCHOR_SUBSYSTEMS:
+        if 0 <= int(sid_i) < n_sub:
+            mask[int(sid_i)] = True
+    return mask
+
+
+def compute_ema_kl_row_weights(
+    sub_ids: Any,
+    *,
+    n_subsystems: int = 15,
+    sub_kl_balance: bool = False,
+    sub_kl_mult: Optional[Any] = None,
+    sub12_kl_mult: float = 1.0,
+    threat_kl_peace_mult: float = 1.0,
+    threat_kl_threat_mult: float = 1.0,
+    p_threat: Optional[Any] = None,
+    peace_anchor_mask: Optional[Any] = None,
+) -> Any:
+    """Compute per-row reference-KL weights for `ema_kl_row`.
+
+    Combines (in order):
+      1. Optional adaptive per-subsystem KL multiplier (`sub_kl_balance` + `sub_kl_mult`).
+      2. Optional static `SUB 12` (`SUB_DIPLOMACY_PROACTIVE`) KL lock (`sub12_kl_mult`).
+      3. State-conditional peaceful/threatened anchor (`threat_kl_peace_mult` on
+         `PEACE_KL_ANCHOR_SUBSYSTEMS`, including `SUB 12`, blended with `threat_kl_threat_mult`
+         by detached `p_threat`).
+
+    Supports both PyTorch tensors (zero CPU-GPU syncs) and NumPy arrays identically.
+    """
+    s12_m = max(0.0, float(sub12_kl_mult))
+    peace_m = float(threat_kl_peace_mult)
+    threat_m = float(threat_kl_threat_mult)
+    threat_active = (peace_m != 1.0) or (threat_m != 1.0)
+
+    if hasattr(sub_ids, "device"):
+        import torch  # local import keeps module importable without torch
+
+        sid_l = sub_ids.long().clamp(0, int(n_subsystems) - 1)
+        w = torch.ones(sid_l.shape, dtype=torch.float32, device=sid_l.device)
+        if sub_kl_balance and sub_kl_mult is not None:
+            w = w * sub_kl_mult[sid_l]
+        if s12_m != 1.0:
+            w = w * torch.where(
+                sid_l == SUB_DIPLOMACY_PROACTIVE_ID,
+                torch.full_like(w, s12_m),
+                torch.ones_like(w),
+            )
+        if threat_active and p_threat is not None:
+            mask_t = (
+                torch.from_numpy(build_peace_kl_anchor_mask(n_subsystems)).to(device=sid_l.device)
+                if peace_anchor_mask is None
+                else peace_anchor_mask
+            )
+            is_peace = mask_t[sid_l]
+            p_mult = torch.where(is_peace, torch.full_like(p_threat, peace_m), torch.ones_like(p_threat))
+            w = w * (p_mult * (1.0 - p_threat) + threat_m * p_threat)
+        return w
+
+    sid_np = np.clip(np.asarray(sub_ids, dtype=np.int64), 0, int(n_subsystems) - 1)
+    w_np = np.ones(sid_np.shape, dtype=np.float32)
+    if sub_kl_balance and sub_kl_mult is not None:
+        mult_np = np.asarray(sub_kl_mult, dtype=np.float32)
+        w_np = w_np * mult_np[sid_np]
+    if s12_m != 1.0:
+        w_np = w_np * np.where(sid_np == SUB_DIPLOMACY_PROACTIVE_ID, np.float32(s12_m), np.float32(1.0))
+    if threat_active and p_threat is not None:
+        mask_np = (
+            build_peace_kl_anchor_mask(n_subsystems)
+            if peace_anchor_mask is None
+            else np.asarray(peace_anchor_mask, dtype=np.bool_)
+        )
+        p_thr_np = np.asarray(p_threat, dtype=np.float32)
+        is_peace_np = mask_np[sid_np]
+        p_mult_np = np.where(is_peace_np, np.float32(peace_m), np.float32(1.0))
+        w_np = w_np * (p_mult_np * (np.float32(1.0) - p_thr_np) + np.float32(threat_m) * p_thr_np)
+    return w_np
+
+
+def compute_dual_anchor_frozen_row_weights(
+    sub_ids: Any,
+    *,
+    n_subsystems: int = 15,
+    sub12_coef: float = DEFAULT_DUAL_ANCHOR_SUB12_COEF,
+    sub1_peace_coef: float = DEFAULT_DUAL_ANCHOR_SUB1_PEACE_COEF,
+    p_threat: Optional[Any] = None,
+) -> Any:
+    """Compute per-row frozen-Arm-D KL weights for `--anchor-mode dual_anchor`.
+
+    Strictly non-zero ONLY on:
+      - `SUB 12` (`SUB_DIPLOMACY_PROACTIVE`): unconditional weight `sub12_coef`
+      - `SUB 1` (`SUB_CITY_PRODUCTION`): peace-gated weight `sub1_peace_coef * (1.0 - p_threat)`
+    All other subsystems receive exact `0.0` so updates compound freely via `pi_{k-1}`.
+
+    Supports both PyTorch tensors (zero CPU-GPU syncs, detached `p_threat`) and NumPy arrays.
+    """
+    s12_c = max(0.0, float(sub12_coef))
+    s1_c = max(0.0, float(sub1_peace_coef))
+
+    if hasattr(sub_ids, "device"):
+        import torch  # local import keeps module importable without torch
+
+        sid_l = sub_ids.long().clamp(0, int(n_subsystems) - 1)
+        w = torch.zeros(sid_l.shape, dtype=torch.float32, device=sid_l.device)
+        if s12_c > 0.0:
+            w = torch.where(
+                sid_l == SUB_DIPLOMACY_PROACTIVE_ID,
+                torch.full_like(w, s12_c),
+                w,
+            )
+        if s1_c > 0.0:
+            if p_threat is not None:
+                peace_gate = 1.0 - p_threat.detach().float().clamp(0.0, 1.0)
+                s1_w = peace_gate * s1_c
+            else:
+                s1_w = torch.full_like(w, s1_c)
+            w = torch.where(sid_l == SUB_CITY_PRODUCTION_ID, s1_w, w)
+        return w
+
+    sid_np = np.clip(np.asarray(sub_ids, dtype=np.int64), 0, int(n_subsystems) - 1)
+    w_np = np.zeros(sid_np.shape, dtype=np.float32)
+    if s12_c > 0.0:
+        w_np = np.where(sid_np == SUB_DIPLOMACY_PROACTIVE_ID, np.float32(s12_c), w_np)
+    if s1_c > 0.0:
+        if p_threat is not None:
+            p_thr_np = np.clip(np.asarray(p_threat, dtype=np.float32), np.float32(0.0), np.float32(1.0))
+            s1_w_np = (np.float32(1.0) - p_thr_np) * np.float32(s1_c)
+        else:
+            s1_w_np = np.full(sid_np.shape, np.float32(s1_c), dtype=np.float32)
+        w_np = np.where(sid_np == SUB_CITY_PRODUCTION_ID, s1_w_np, w_np)
+    return w_np
+
+
+def resolve_safe_p_threat(
+    sub_ids: Any,
+    *,
+    cand_feat: Optional[Any] = None,
+    cand_mask: Optional[Any] = None,
+    cap_risk_logit: Optional[Any] = None,
+    cap_risk_label: Optional[Any] = None,
+    cap_risk_valid: Optional[Any] = None,
+    cap_risk_head_trained: bool = False,
+) -> Any:
+    """Compute leak-free, warmup-safe `p_threat` in `[0, 1]` for `dual_anchor` & `--threat-kl-peace-mult`.
+
+    When `cap_risk_head_trained=False` (i.e., `--cap-risk-aux-coef <= 0` OR epoch-1 warmup
+    before `cap_risk_20t_head` has converged), NEVER uses randomly initialized `sigmoid(0) ~ 0.50`
+    logits; instead uses ground-truth `cap_risk_20t_label` (where valid) combined with
+    `cand_feat[:, :, 15]` (`threatFlag` strictly on `SUB 1`, clamped `[0, 1]`), guaranteeing
+    peaceful Prince rows (`threatFlag == 0, cap_risk_label == 0`) get exact `p_threat == 0.0`.
+
+    Supports both PyTorch tensors (zero CPU-GPU syncs, detached logits) and NumPy arrays.
+    """
+    if hasattr(sub_ids, "device"):
+        import torch
+
+        sid_l = sub_ids.long()
+        dev = sid_l.device
+        n_rows = int(sid_l.shape[0])
+        sub1_thr = torch.zeros((n_rows,), dtype=torch.float32, device=dev)
+        if cand_feat is not None and int(cand_feat.shape[-1]) > 15:
+            if cand_feat.ndim == 3:
+                f15 = torch.nan_to_num(cand_feat[:, :, 15].float(), nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
+                if cand_mask is not None:
+                    f15 = torch.where(cand_mask.bool(), f15, torch.zeros_like(f15))
+                raw_thr = f15.amax(dim=-1)
+            else:
+                raw_thr = torch.nan_to_num(cand_feat[:, 15].float(), nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
+            sub1_thr = torch.where(sid_l == SUB_CITY_PRODUCTION_ID, raw_thr, sub1_thr)
+
+        has_lbl = (cap_risk_label is not None) and (cap_risk_valid is not None)
+        if has_lbl:
+            lbl_f = torch.nan_to_num(cap_risk_label.detach().float(), nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
+            v_m = cap_risk_valid.detach().bool() & torch.isfinite(cap_risk_label.detach().float())
+        else:
+            lbl_f = None
+            v_m = None
+
+        if cap_risk_head_trained and cap_risk_logit is not None:
+            p_pred = torch.sigmoid(cap_risk_logit.detach().float()).clamp(0.0, 1.0)
+            if has_lbl and lbl_f is not None and v_m is not None:
+                return torch.where(v_m, 0.5 * p_pred + 0.5 * lbl_f, p_pred)
+            return p_pred
+
+        if has_lbl and lbl_f is not None and v_m is not None:
+            return torch.where(v_m, torch.maximum(lbl_f, sub1_thr), sub1_thr)
+        return sub1_thr
+
+    sid_np = np.asarray(sub_ids, dtype=np.int64)
+    n_rows_np = int(sid_np.shape[0])
+    sub1_thr_np = np.zeros((n_rows_np,), dtype=np.float32)
+    if cand_feat is not None:
+        cf_np = np.asarray(cand_feat, dtype=np.float32)
+        if cf_np.shape[-1] > 15:
+            if cf_np.ndim == 3:
+                f15_np = np.clip(np.nan_to_num(cf_np[:, :, 15], nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+                if cand_mask is not None:
+                    cm_np = np.asarray(cand_mask, dtype=np.bool_)
+                    f15_np = np.where(cm_np, f15_np, np.float32(0.0))
+                raw_thr_np = f15_np.max(axis=-1)
+            else:
+                raw_thr_np = np.clip(np.nan_to_num(cf_np[:, 15], nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+            sub1_thr_np = np.where(sid_np == SUB_CITY_PRODUCTION_ID, raw_thr_np, sub1_thr_np).astype(np.float32, copy=False)
+
+    has_lbl_np = (cap_risk_label is not None) and (cap_risk_valid is not None)
+    if has_lbl_np:
+        lbl_raw = np.asarray(cap_risk_label, dtype=np.float32)
+        v_m_np = np.asarray(cap_risk_valid, dtype=np.bool_) & np.isfinite(lbl_raw)
+        lbl_np = np.clip(np.nan_to_num(lbl_raw, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+    else:
+        lbl_np = None
+        v_m_np = None
+
+    if cap_risk_head_trained and cap_risk_logit is not None:
+        lg_np = np.asarray(cap_risk_logit, dtype=np.float64)
+        p_pred_np = (1.0 / (1.0 + np.exp(-np.clip(lg_np, -40.0, 40.0)))).astype(np.float32)
+        if has_lbl_np and lbl_np is not None and v_m_np is not None:
+            return np.where(v_m_np, np.float32(0.5) * p_pred_np + np.float32(0.5) * lbl_np, p_pred_np).astype(np.float32, copy=False)
+        return p_pred_np
+
+    if has_lbl_np and lbl_np is not None and v_m_np is not None:
+        return np.where(v_m_np, np.maximum(lbl_np, sub1_thr_np), sub1_thr_np).astype(np.float32, copy=False)
+    return sub1_thr_np
+
+
+def compute_dual_anchor_frozen_kl_loss(
+    fzn_sym_kl_row: Any,
+    sub_ids: Any,
+    *,
+    n_subsystems: int = 15,
+    sub12_coef: float = DEFAULT_DUAL_ANCHOR_SUB12_COEF,
+    sub1_peace_coef: float = DEFAULT_DUAL_ANCHOR_SUB1_PEACE_COEF,
+    p_threat: Optional[Any] = None,
+) -> Any:
+    """Per-subsystem normalized frozen-Arm-D KL loss for `--anchor-mode dual_anchor`.
+
+    Replaces diluted global minibatch averaging `(kl * w).mean()` (which attenuated
+    `SUB 1` by ~10x and `SUB 12` by ~15x) with exact per-subsystem masked means:
+      `sub12_coef * mean(kl[m12]) + sub1_peace_coef * mean((kl * (1 - p_threat))[m1])`
+    with zero-sync, zero-NaN empty-mask guards (`sum / count.clamp(min=1.0)`).
+
+    Supports both PyTorch tensors (zero CPU-GPU syncs, detached `p_threat`) and NumPy arrays.
+    """
+    s12_c = max(0.0, float(sub12_coef))
+    s1_c = max(0.0, float(sub1_peace_coef))
+
+    if hasattr(fzn_sym_kl_row, "device"):
+        import torch
+
+        kl_f = fzn_sym_kl_row.float()
+        sid_l = sub_ids.long().clamp(0, int(n_subsystems) - 1)
+        loss = kl_f.sum() * 0.0
+        if s12_c > 0.0:
+            m12 = (sid_l == SUB_DIPLOMACY_PROACTIVE_ID).to(dtype=kl_f.dtype)
+            cnt12 = m12.sum().clamp(min=1.0)
+            loss = loss + s12_c * ((kl_f * m12).sum() / cnt12)
+        if s1_c > 0.0:
+            m1 = (sid_l == SUB_CITY_PRODUCTION_ID).to(dtype=kl_f.dtype)
+            cnt1 = m1.sum().clamp(min=1.0)
+            if p_threat is not None:
+                peace_gate = 1.0 - p_threat.detach().float().clamp(0.0, 1.0)
+            else:
+                peace_gate = torch.ones_like(kl_f)
+            loss = loss + s1_c * ((kl_f * peace_gate * m1).sum() / cnt1)
+        return loss
+
+    kl_np = np.asarray(fzn_sym_kl_row, dtype=np.float64)
+    sid_np = np.clip(np.asarray(sub_ids, dtype=np.int64), 0, int(n_subsystems) - 1)
+    total = 0.0
+    if s12_c > 0.0:
+        m12_np = sid_np == SUB_DIPLOMACY_PROACTIVE_ID
+        if bool(np.any(m12_np)):
+            total += s12_c * float(np.mean(kl_np[m12_np]))
+    if s1_c > 0.0:
+        m1_np = sid_np == SUB_CITY_PRODUCTION_ID
+        if bool(np.any(m1_np)):
+            if p_threat is not None:
+                p_thr_np = np.clip(np.asarray(p_threat, dtype=np.float64), 0.0, 1.0)
+                peace_np = 1.0 - p_thr_np
+            else:
+                peace_np = np.ones_like(kl_np)
+            total += s1_c * float(np.mean(kl_np[m1_np] * peace_np[m1_np]))
+    return float(total)
 
 
 def _to_numpy_array(x: Any, *, dtype: Optional[Any] = None) -> np.ndarray:
@@ -1338,13 +2351,12 @@ def _compute_single_seat_cap_risk_labels(
         return labels, valid
 
     max_obs = int(max_observed_turn)
-    if capital_capture_turns is None:
-        if isinstance(capital_held_by_turn, Mapping):
-            cap_turns = sorted({int(t) for t in _infer_captures_from_held_map(capital_held_by_turn)})
-        else:
-            cap_turns = []
-    else:
+    if (not capital_capture_turns) and isinstance(capital_held_by_turn, Mapping):
+        cap_turns = sorted({int(t) for t in _infer_captures_from_held_map(capital_held_by_turn)})
+    elif capital_capture_turns:
         cap_turns = sorted({int(t) for t in capital_capture_turns})
+    else:
+        cap_turns = []
     recap_turns = sorted({int(t) for t in capital_recapture_turns})
 
     # Determine whether seat holds its capital at each transition turn t
@@ -1790,6 +2802,268 @@ def resolve_cap_risk_targets_from_batch(
     return out_lbl, out_val
 
 
+# ============================================================================
+# Track 2B: Recurrent [PLAN] Macro-Routing Auxiliary Supervision (Zero .cvfc Change)
+# ============================================================================
+
+PLAN_GROUP_EARLY_EXPANSION: int = 0
+PLAN_GROUP_PEACEFUL_MACRO: int = 1
+PLAN_GROUP_WAR: int = 2
+PLAN_GROUP_SURVIVAL_CRISIS: int = 3
+PLAN_GROUP_SOLVENCY_CRISIS: int = 4
+PLAN_GROUP_SPACE_CLOSING: int = 5
+PLAN_GROUP_UNHAPPY_CONSOLIDATION: int = 6
+PLAN_GROUP_NAMES: Tuple[str, ...] = (
+    "EARLY_EXPANSION",
+    "PEACEFUL_MACRO",
+    "WAR",
+    "SURVIVAL_CRISIS",
+    "SOLVENCY_CRISIS",
+    "SPACE_CLOSING",
+    "UNHAPPY_CONSOLIDATION",
+)
+N_PLAN_GROUPS: int = 7
+
+# Dead-slot-aligned 7-group partition on Arm D (n_plans >= 10):
+#   Active slots {0..5} group-preserved (zero epoch-1 shock on Arm D):
+#     {0, 2} = EARLY_EXPANSION, {1, 3, 4} = PEACEFUL_MACRO, {5} = WAR
+#   Dead slots {6..9} awakened for crisis/closing regimes:
+#     {6} = SURVIVAL_CRISIS, {7} = SOLVENCY_CRISIS, {8} = SPACE_CLOSING, {9} = UNHAPPY_CONSOLIDATION
+PLAN_SLOT_GROUPS: Tuple[Tuple[int, ...], ...] = (
+    (0, 2),
+    (1, 3, 4),
+    (5,),
+    (6,),
+    (7,),
+    (8,),
+    (9,),
+)
+PLAN_DEAD_SLOTS: Tuple[int, ...] = (6, 7, 8, 9)
+PLAN_LABEL_SMOOTH_EPS: float = 0.03
+PLAN_LOAD_BALANCE_COEF: float = 0.02
+
+# Verified CivFC::EmpireFeatIndex slots in world_feat[:, 0, :] (SLOT_EMP):
+#   cpp/policy/CivFullControlCore.h:133-158 & cpp/policy/CivFullControlNet.h:4412-4436
+_EMP_EF_TURN_NORM: int = 0       # clamp(turn / 300.0, 0, 3)
+_EMP_EF_ERA_NORM: int = 1        # clamp(era / 7.0, 0, 1.5)
+_EMP_EF_GOLD_LOG: int = 4        # log1p(max(0, treasury)) / 8.0
+_EMP_EF_GPT_NORM: int = 5        # clamp(netGPT / 100.0, -2, 4)
+_EMP_EF_AT_WAR_COUNT: int = 15   # clamp(numMajorWars / 4.0, 0, 2)
+_EMP_EF_NUM_TECHS_NORM: int = 16 # clamp(numTechs / 80.0, 0, 1.5)
+_EMP_EF_SUPPLY_RATIO: int = 20   # clamp(unitsSupplied / max(1, unitSupplyCap), 0, 2)
+_EMP_EF_IS_UNHAPPY: int = 21     # isEmpireUnhappy ? 1.0 : 0.0
+
+
+def plan_slot_groups(n_plans: int) -> Tuple[Tuple[int, ...], ...]:
+    """Return the 7 dead-slot-aligned `[PLAN]` slot groups for any `n_plans >= 10`."""
+    p = int(n_plans)
+    if p < 10:
+        raise ValueError(f"n_plans={p} must be >= 10 for dead-slot-aligned 7-group [PLAN] routing")
+    return PLAN_SLOT_GROUPS
+
+
+def resolve_plan_regime_soft_targets(
+    world_feat: Any,
+    *,
+    cap_risk_label: Optional[Any] = None,
+    cap_risk_valid: Optional[Any] = None,
+    force_space_closing: bool = False,
+    label_smooth_eps: float = PLAN_LABEL_SMOOTH_EPS,
+) -> np.ndarray:
+    """Build dead-slot-aligned 7-group soft multi-regime targets `[N, 7]` (float32, FoW-legal).
+
+    Algebraically reconstructs `is_bankrupt` from `world_feat[:, 0, 4]` (`EF_GOLD_LOG`) and
+    `world_feat[:, 0, 5]` (`EF_GPT_NORM`) (not stored as a separate `.npz` key):
+      `gold = expm1(max(0, wf0[:, 4]) * 8.0)`, `gpt = wf0[:, 5] * 100.0`,
+      `is_bankrupt = ((gold <= 1.0) & (gpt < 0.0)) | ((gpt <= -5.0) & (gold < 50.0))`.
+
+    Group weights before per-row normalization + label smoothing (`eps=0.03`):
+      - G3 Slot 6 (`SURVIVAL_CRISIS`):       `cap_risk_20t_valid & (cap_risk_20t_label >= 0.5)`, wt 2.0
+      - G4 Slot 7 (`SOLVENCY_CRISIS`):       `is_bankrupt | (wf0[:, 20] > 0.95)`,               wt 1.5
+      - G5 Slot 8 (`SPACE_CLOSING`):         `(wf0[:, 1] >= 5.5/7.0) | (wf0[:, 16] >= 0.72)`
+                                             (or `force_space_closing=True`),                   wt 1.5
+      - G6 Slot 9 (`UNHAPPY_CONSOLIDATION`): `(wf0[:, 21] > 0.5) & (~survival_crisis)`,         wt 1.0
+      - G2 Slot 5 (`WAR`):                   `wf0[:, 15] > 0.05`,                               wt 1.2
+      - G0 {0,2}  (`EARLY_EXPANSION`):       `(wf0[:, 0] <= 80/330) & peaceful & solvent`,      wt 1.0
+      - G1 {1,3,4}(`PEACEFUL_MACRO`):        residual peaceful solvent mid-game,                wt 1.0
+    """
+    wf = _to_numpy_array(world_feat, dtype=np.float32)
+    if wf.ndim == 3:
+        if wf.shape[1] < 1 or wf.shape[2] <= _EMP_EF_IS_UNHAPPY:
+            raise ValueError(f"Expected world_feat [N, L>=1, D>={_EMP_EF_IS_UNHAPPY + 1}], got {wf.shape}")
+        wf0 = wf[:, 0, :]
+    elif wf.ndim == 2:
+        if wf.shape[1] <= _EMP_EF_IS_UNHAPPY:
+            raise ValueError(f"Expected world_feat_emp [N, D>={_EMP_EF_IS_UNHAPPY + 1}], got {wf.shape}")
+        wf0 = wf
+    else:
+        raise ValueError(f"Expected 2D or 3D world_feat, got shape {wf.shape}")
+
+    n = int(wf0.shape[0])
+    gold = np.expm1(np.maximum(wf0[:, _EMP_EF_GOLD_LOG], 0.0) * 8.0)
+    gpt = wf0[:, _EMP_EF_GPT_NORM] * 100.0
+    is_bankrupt = ((gold <= 1.0) & (gpt < 0.0)) | ((gpt <= -5.0) & (gold < 50.0))
+
+    if cap_risk_label is not None and cap_risk_valid is not None:
+        cl = _to_numpy_array(cap_risk_label, dtype=np.float32).reshape(-1)
+        cv = _to_numpy_array(cap_risk_valid, dtype=np.bool_).reshape(-1)
+        if cl.shape[0] != n or cv.shape[0] != n:
+            raise ValueError(f"cap_risk shape mismatch: {cl.shape}/{cv.shape} vs N={n}")
+        survival_crisis = cv & np.isfinite(cl) & (cl >= 0.5)
+    else:
+        survival_crisis = np.zeros((n,), dtype=np.bool_)
+
+    solvency_crisis = is_bankrupt | (wf0[:, _EMP_EF_SUPPLY_RATIO] > 0.95)
+    if force_space_closing:
+        space_closing = np.ones((n,), dtype=np.bool_)
+    else:
+        space_closing = (wf0[:, _EMP_EF_ERA_NORM] >= (5.5 / 7.0)) | (wf0[:, _EMP_EF_NUM_TECHS_NORM] >= 0.72)
+    unhappy_consol = (wf0[:, _EMP_EF_IS_UNHAPPY] > 0.5) & (~survival_crisis)
+    war = wf0[:, _EMP_EF_AT_WAR_COUNT] > 0.05
+    early_exp = (
+        (wf0[:, _EMP_EF_TURN_NORM] <= (80.0 / 330.0))
+        & (~war)
+        & (~survival_crisis)
+        & (~solvency_crisis)
+        & (~space_closing)
+    )
+    any_other = survival_crisis | solvency_crisis | space_closing | unhappy_consol | war | early_exp
+    peaceful_macro = ~any_other
+
+    raw_w = np.stack(
+        [
+            early_exp.astype(np.float32) * 1.0,
+            peaceful_macro.astype(np.float32) * 1.0,
+            war.astype(np.float32) * 1.2,
+            survival_crisis.astype(np.float32) * 2.0,
+            solvency_crisis.astype(np.float32) * 1.5,
+            space_closing.astype(np.float32) * 1.5,
+            unhappy_consol.astype(np.float32) * 1.0,
+        ],
+        axis=-1,
+    )
+    row_sum = np.maximum(raw_w.sum(axis=-1, keepdims=True), 1e-8)
+    q_raw = raw_w / row_sum
+    eps = float(np.clip(label_smooth_eps, 0.0, 0.5))
+    q = (1.0 - eps) * q_raw + (eps / float(N_PLAN_GROUPS))
+    return q.astype(np.float32, copy=False)
+
+
+def resolve_plan_regime_targets_from_batch(
+    data: Mapping[str, Any],
+    *,
+    cap_risk_targets: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+    label_smooth_eps: float = PLAN_LABEL_SMOOTH_EPS,
+) -> np.ndarray:
+    """Resolve dead-slot-aligned `[N, 7]` soft `[PLAN]` targets from a loaded `.npz` RL batch."""
+    if cap_risk_targets is None:
+        cap_risk_targets = resolve_cap_risk_targets_from_batch(data, horizon=20)
+    cl = cap_risk_targets[0] if cap_risk_targets is not None else None
+    cv = cap_risk_targets[1] if cap_risk_targets is not None else None
+    return resolve_plan_regime_soft_targets(
+        data["world_feat"],
+        cap_risk_label=cl,
+        cap_risk_valid=cv,
+        force_space_closing=False,
+        label_smooth_eps=label_smooth_eps,
+    )
+
+
+def build_space_plan_soft_targets_torch(
+    wf0: Any,
+    *,
+    label_smooth_eps: float = PLAN_LABEL_SMOOTH_EPS,
+) -> Any:
+    """Zero-sync GPU builder for `space_tr` soft targets (forces `SPACE_CLOSING` Slot 8 active)."""
+    import torch
+
+    wf0_f = wf0.float()
+    n = int(wf0_f.shape[0])
+    dev = wf0_f.device
+    gold = torch.expm1(wf0_f[:, _EMP_EF_GOLD_LOG].clamp(min=0.0) * 8.0)
+    gpt = wf0_f[:, _EMP_EF_GPT_NORM] * 100.0
+    is_bankrupt = ((gold <= 1.0) & (gpt < 0.0)) | ((gpt <= -5.0) & (gold < 50.0))
+
+    solv = is_bankrupt | (wf0_f[:, _EMP_EF_SUPPLY_RATIO] > 0.95)
+    unhap = wf0_f[:, _EMP_EF_IS_UNHAPPY] > 0.5
+    war = wf0_f[:, _EMP_EF_AT_WAR_COUNT] > 0.05
+    era_late = wf0_f[:, _EMP_EF_ERA_NORM] >= (5.5 / 7.0)
+    turn_frac = wf0_f[:, _EMP_EF_TURN_NORM]
+    early_exp = (~era_late) & (turn_frac < 0.35)
+    mid_econ = (~era_late) & (~early_exp)
+    zeros = torch.zeros((n,), dtype=torch.float32, device=dev)
+    space_w = torch.where(era_late, torch.full((n,), 1.5, dtype=torch.float32, device=dev), zeros)
+
+    raw_w = torch.stack(
+        [
+            early_exp.float() * 1.0,
+            mid_econ.float() * 1.0,
+            war.float() * 1.2,
+            zeros,
+            solv.float() * 1.5,
+            space_w,
+            unhap.float() * 1.0,
+        ],
+        dim=-1,
+    )
+    q_raw = raw_w / raw_w.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+    eps = float(max(0.0, min(0.5, label_smooth_eps)))
+    return (1.0 - eps) * q_raw + (eps / float(N_PLAN_GROUPS))
+
+
+def compute_grouped_plan_aux_loss(
+    plan_logits: Any,
+    soft_targets: Any,
+    *,
+    load_balance_coef: float = PLAN_LOAD_BALANCE_COEF,
+) -> Tuple[Any, Any, Any, Any]:
+    """Strict-FP32 dead-slot-aligned grouped marginal CE + load-balance regularizer.
+
+    Loss = `mean_b( -sum_{g=0..6} q[b,g] * log(sum_{j in group(g)} softmax(plan_logits[b])_j) )`
+           `- load_balance_coef * H(E_batch[softmax(plan_logits)])`.
+
+    Zero CPU-GPU syncs; returns `(loss_scalar, group_logp_det [B, 7], plan_entropy_det, dead_slot_mass_det)`.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    dev = plan_logits.device
+    ac_ctx = (
+        torch.amp.autocast(device_type=dev.type, enabled=False)
+        if dev.type in ("cuda", "cpu")
+        else contextlib.nullcontext()
+    )
+    with ac_ctx:
+        lg = plan_logits.float()
+        if lg.ndim != 2:
+            raise ValueError(f"Expected plan_logits shape [B, n_plans], got {tuple(lg.shape)}")
+        groups = plan_slot_groups(int(lg.shape[-1]))
+        q = soft_targets.to(device=dev, dtype=torch.float32)
+        if q.ndim != 2 or q.shape[0] != lg.shape[0] or q.shape[1] != N_PLAN_GROUPS:
+            raise ValueError(
+                f"Expected soft_targets shape [{lg.shape[0]}, {N_PLAN_GROUPS}], got {tuple(q.shape)}"
+            )
+
+        log_p = F.log_softmax(lg, dim=-1)
+        probs = log_p.exp()
+        group_logp = torch.stack(
+            [
+                log_p[:, slots[0]] if len(slots) == 1 else torch.logsumexp(log_p[:, list(slots)], dim=-1)
+                for slots in groups
+            ],
+            dim=-1,
+        )
+        ce_loss = -(q * group_logp).sum(dim=-1).mean()
+
+        mean_p = probs.mean(dim=0)
+        h_batch = -(mean_p * torch.log(mean_p.clamp(min=1e-8))).sum()
+        loss = ce_loss - float(load_balance_coef) * h_batch
+
+        plan_entropy = -torch.where(probs > 0.0, probs * log_p, torch.zeros_like(probs)).sum(dim=-1).mean().detach()
+        dead_slot_mass = probs[:, list(PLAN_DEAD_SLOTS)].sum(dim=-1).mean().detach()
+        return loss, group_logp.detach(), plan_entropy, dead_slot_mass
+
+
 def cmd_train(args: argparse.Namespace) -> int:
     import torch
     import torch.nn.functional as F
@@ -1810,6 +3084,44 @@ def cmd_train(args: argparse.Namespace) -> int:
     model = load_cvfc_binary(args.init_cvfc, device=dev)
     assert isinstance(model, PureCivFormer)
     model.use_sdpa = True
+    req_v_win_min = float(getattr(args, "v_win_min", DEFAULT_RL_V_WIN_MIN))
+    req_v_win_max = float(getattr(args, "v_win_max", DEFAULT_RL_V_WIN_MAX))
+    if hasattr(model.training_heads, "configure_v_win_range"):
+        model.training_heads.configure_v_win_range(req_v_win_min, req_v_win_max)
+
+    # Load persistent critic & aux heads sidecar if provided or sibling `<init_cvfc>.critic.pt` exists
+    init_sidecar_arg = str(getattr(args, "init_critic_sidecar", "") or "").strip()
+    auto_sidecar = critic_sidecar_path(args.init_cvfc)
+    init_sidecar_path: Optional[Path] = None
+    if init_sidecar_arg:
+        cand_sc = Path(init_sidecar_arg)
+        if not cand_sc.is_file():
+            raise FileNotFoundError(f"--init-critic-sidecar not found: {cand_sc}")
+        init_sidecar_path = cand_sc
+    elif auto_sidecar.is_file():
+        init_sidecar_path = auto_sidecar
+    critic_sidecar_info: Dict[str, Any] = {"loaded": False, "path": None}
+    if init_sidecar_path is not None:
+        critic_sidecar_info = load_critic_sidecar(
+            model,
+            init_sidecar_path,
+            device=dev,
+            requested_v_win_min=req_v_win_min,
+            requested_v_win_max=req_v_win_max,
+        )
+        print(
+            f"[bnw-rl-train] Loaded critic sidecar={init_sidecar_path} "
+            f"(v_win=[{critic_sidecar_info['v_win_min']}, {critic_sidecar_info['v_win_max']}], "
+            f"range_preserved={critic_sidecar_info.get('range_preserved', False)})",
+            flush=True,
+        )
+    v_win_min_eff = float(
+        getattr(model.training_heads, "v_win_min", float(model.training_heads.win_supports[0].item()))
+    )
+    v_win_max_eff = float(
+        getattr(model.training_heads, "v_win_max", float(model.training_heads.win_supports[-1].item()))
+    )
+
     freeze_unused_bc_aux_heads(model)
     # Keep cap_risk_20t_head frozen during critic warm-fit (unfrozen below if --cap-risk-aux-coef > 0)
     if hasattr(model.training_heads, "cap_risk_20t_head"):
@@ -1818,11 +3130,48 @@ def cmd_train(args: argparse.Namespace) -> int:
     if args.freeze_backbone:
         freeze_world_backbone(model)
 
-    ref_path = args.ref_cvfc or args.init_cvfc
-    ref_model = load_cvfc_binary(ref_path, device=dev).eval()
+    anchor_info = resolve_trust_region_anchor(
+        getattr(args, "anchor_mode", "frozen_ref"),
+        init_cvfc=args.init_cvfc,
+        ref_cvfc=(args.ref_cvfc or None),
+        prev_cvfc=(getattr(args, "prev_cvfc", "") or None),
+    )
+    resolved_anchor_mode = str(anchor_info["anchor_mode"])
+    is_dual_anchor = resolved_anchor_mode == "dual_anchor"
+    ref_path = str(anchor_info["effective_anchor_path"])
+    same_ref_as_init = bool(anchor_info["same_anchor_as_init"])
+    frozen_anchor_path = (
+        str(anchor_info["frozen_anchor_path"])
+        if anchor_info.get("frozen_anchor_path") is not None
+        else ref_path
+    )
+    same_frozen_as_init = bool(anchor_info["same_frozen_as_init"]) if is_dual_anchor else same_ref_as_init
+    # Under dual_anchor, ref_model holds the frozen Arm D anchor (reusing existing ref_logits_anchor buffer
+    # with zero extra VRAM); under frozen_ref/moving_prev, ref_model holds effective_anchor_path as before.
+    ref_model_path = frozen_anchor_path if is_dual_anchor else ref_path
+    ref_model = load_cvfc_binary(ref_model_path, device=dev).eval()
     ref_model.use_sdpa = True
     for p in ref_model.parameters():
         p.requires_grad_(False)
+    moving_ref_model: Optional[PureCivFormer] = None
+    if is_dual_anchor and not same_ref_as_init:
+        moving_ref_model = load_cvfc_binary(ref_path, device=dev).eval()
+        moving_ref_model.use_sdpa = True
+        for p in moving_ref_model.parameters():
+            p.requires_grad_(False)
+    if is_dual_anchor:
+        print(
+            f"[bnw-rl-train] anchor_mode={resolved_anchor_mode} moving_anchor={ref_path} "
+            f"(same_as_init={same_ref_as_init}) frozen_anchor={frozen_anchor_path} "
+            f"(same_frozen_as_init={same_frozen_as_init})",
+            flush=True,
+        )
+    else:
+        print(
+            f"[bnw-rl-train] anchor_mode={resolved_anchor_mode} effective_anchor={ref_path} "
+            f"(same_as_init={same_ref_as_init})",
+            flush=True,
+        )
 
     # Load one or more collected real-BNW RL `.npz` batches
     batch_paths = [Path(p.strip()) for p in args.rl_batch.split(",") if p.strip()]
@@ -1840,6 +3189,11 @@ def cmd_train(args: argparse.Namespace) -> int:
             if "cap_risk_20t_label" not in s or "cap_risk_20t_valid" not in s:
                 s["cap_risk_20t_label"] = np.full((n_bp,), -1.0, dtype=np.float32)
                 s["cap_risk_20t_valid"] = np.zeros((n_bp,), dtype=np.bool_)
+    if any(("behavior_temp" in s) for s in raw_shards):
+        for s in raw_shards:
+            n_bp = int(s["sub_id"].shape[0])
+            if "behavior_temp" not in s:
+                s["behavior_temp"] = np.ones((n_bp,), dtype=np.float32)
     arrays: Dict[str, List[np.ndarray]] = {}
     for s in raw_shards:
         for k, v in s.items():
@@ -1863,7 +3217,8 @@ def cmd_train(args: argparse.Namespace) -> int:
     cr = torch.from_numpy(data["cand_rel_qr"].astype(np.int16, copy=False)).to(dev)
     cm = torch.from_numpy(data["cand_mask"].astype(np.bool_, copy=False)).to(dev)
     act = torch.from_numpy(data["chosen_idx"].astype(np.int64, copy=False)).to(dev)
-    ret = torch.from_numpy(data["returns"].astype(np.float32, copy=False)).to(dev)
+    mc_returns_t = torch.from_numpy(data["returns"].astype(np.float32, copy=False)).to(dev)
+    ret = mc_returns_t
     diff_id = (
         torch.from_numpy(data["diff_id"].astype(np.int64, copy=False)).to(dev)
         if "diff_id" in data
@@ -1872,19 +3227,104 @@ def cmd_train(args: argparse.Namespace) -> int:
     mw_arr = data["map_w"].astype(np.int64) if "map_w" in data else np.full((N,), 66, dtype=np.int64)
     map_w = int(np.bincount(np.maximum(mw_arr, 0)).argmax()) if N > 0 else 66
 
-    # Recompute exact init-policy log_prob, reference logits (for Moving R-NaD KL magnet & subsystem drift!), and baseline V(s)
-    old_lp = torch.empty((N,), dtype=torch.float32, device=dev)
+    # Validate exact behavior old_logp BEFORE precompute when --use-behavior-logp is requested
+    beh_lp_t: Optional[torch.Tensor] = None
+    beh_valid_t: Optional[torch.Tensor] = None
+    beh_logp_stats: Optional[Dict[str, Any]] = None
+    if args.use_behavior_logp:
+        beh_logp_stats = validate_behavior_old_logp(data, cand_mask=data.get("cand_mask"))
+        beh_lp_t, beh_valid_t = extract_behavior_old_logp(data, N, device=dev)
+        if beh_lp_t is None or beh_valid_t is None or not bool(beh_valid_t.all().item()):
+            raise ValueError("behavior old_logp failed extract_behavior_old_logp finite/domain check")
+
+    behavior_temp_t: Optional[torch.Tensor] = None
+    has_behavior_temp = False
+    behavior_temp_mean = 1.0
+    if "behavior_temp" in data:
+        bt_raw = np.asarray(data["behavior_temp"], dtype=np.float32).reshape(N)
+        bt_valid = np.isfinite(bt_raw) & (bt_raw > 1e-4)
+        bt_clean = np.where(bt_valid, bt_raw, 1.0).astype(np.float32, copy=False)
+        behavior_temp_t = torch.from_numpy(bt_clean).to(dev)
+        has_behavior_temp = bool(bt_valid.any())
+        behavior_temp_mean = float(bt_clean.mean()) if N > 0 else 1.0
+
+    # Map-grouped (by seed) train/val split BEFORE critic warm-fit so ZERO val maps leak into critic fitting
+    val_frac = float(getattr(args, "val_frac", 0.0))
+    train_idx_t = torch.arange(N, dtype=torch.long, device=dev)
+    val_idx_t: Optional[torch.Tensor] = None
+    if 0.0 < val_frac < 0.5:
+        seeds_np = data["seed"].astype(np.int64, copy=False) if "seed" in data else np.arange(N, dtype=np.int64)
+        uniq_seeds = np.unique(seeds_np)
+        if len(uniq_seeds) >= 5:
+            rng_sp = np.random.default_rng(int(args.seed) + 9973)
+            n_val_s = max(1, int(round(len(uniq_seeds) * val_frac)))
+            val_seeds = set(rng_sp.choice(uniq_seeds, size=n_val_s, replace=False).tolist())
+            val_mask_np = np.isin(seeds_np, list(val_seeds))
+            tr_np = np.nonzero(~val_mask_np)[0]
+            va_np = np.nonzero(val_mask_np)[0]
+            if len(tr_np) >= 64 and len(va_np) >= 32:
+                train_idx_t = torch.from_numpy(tr_np.astype(np.int64)).to(dev)
+                val_idx_t = torch.from_numpy(va_np.astype(np.int64)).to(dev)
+                print(
+                    f"[bnw-rl-train] Map-grouped split: train={len(tr_np)} ({len(uniq_seeds)-n_val_s} seeds), "
+                    f"val={len(va_np)} ({n_val_s} held-out seeds)",
+                    flush=True,
+                )
+
+    plan_pg_coef = float(getattr(args, "plan_pg_coef", 0.0))
+    plan_pg_active = (plan_pg_coef > 0.0) and (not args.freeze_backbone)
+    plan_pg_smdp = bool(getattr(args, "plan_pg_smdp", False)) and plan_pg_active
+    plan_commit_interval = max(1, int(getattr(args, "plan_commit_interval", 10)))
+    plan_smdp_lambda = float(getattr(args, "plan_smdp_lambda", 0.0))
+    compute_plan_pg_loss_fn: Optional[Any] = None
+    compute_smdp_plan_advantages_fn: Optional[Any] = None
+    if plan_pg_coef > 0.0 and args.freeze_backbone:
+        print(
+            f"[bnw-rl-train] WARN: --plan-pg-coef={plan_pg_coef} requested with --freeze-backbone; "
+            "plan_fc1/plan_fc2 are frozen, skipping plan PG.",
+            flush=True,
+        )
+    elif plan_pg_active:
+        from civ_ai.civ5.models.recurrent_plan import (
+            compute_plan_pg_loss as compute_plan_pg_loss_fn,
+            compute_smdp_plan_advantages as compute_smdp_plan_advantages_fn,
+        )
+
+    batch_plan_probs_np: Optional[np.ndarray] = None
+    batch_plan_probs_t: Optional[torch.Tensor] = None
+    plan_probs_override_t: Optional[torch.Tensor] = None
+    plan_probs_override_frac: float = 0.0
+    if "plan_probs" in data:
+        pp_raw = np.asarray(data["plan_probs"], dtype=np.float32)
+        if pp_raw.ndim == 2 and pp_raw.shape[0] == N and pp_raw.shape[1] == bm.N_PLANS:
+            batch_plan_probs_np = pp_raw
+            batch_plan_probs_t = torch.from_numpy(pp_raw).to(dev)
+            pp_sum = pp_raw.sum(axis=-1)
+            pp_ok = (
+                np.all(np.isfinite(pp_raw), axis=-1)
+                & (pp_raw.min(axis=-1) >= -1e-4)
+                & (pp_sum > 0.5)
+                & (pp_sum < 1.5)
+            )
+            if bool(pp_ok.any()):
+                plan_probs_override_frac = float(pp_ok.mean())
+                pp_clean = np.where(
+                    pp_ok[:, None],
+                    np.clip(pp_raw, 0.0, None) / np.maximum(pp_sum[:, None], 1e-8),
+                    0.0,
+                ).astype(np.float32, copy=False)
+                plan_probs_override_t = torch.from_numpy(pp_clean).to(dev)
+
+    # Recompute exact init-policy log_prob, anchor reference logits/log_prob, and baseline V(s)
+    init_old_lp = torch.empty((N,), dtype=torch.float32, device=dev)
+    ref_chosen_lp = torch.empty((N,), dtype=torch.float32, device=dev)
     old_val = torch.empty((N,), dtype=torch.float32, device=dev)
+    old_plan_idx: Optional[torch.Tensor] = torch.zeros((N,), dtype=torch.long, device=dev) if plan_pg_active else None
+    old_plan_lp: Optional[torch.Tensor] = torch.zeros((N,), dtype=torch.float32, device=dev) if plan_pg_active else None
     ref_logits_anchor = torch.empty((N, int(cm.shape[1])), dtype=torch.float16, device=dev)
     old_logits_ref: Optional[torch.Tensor] = (
         torch.empty((N, int(cm.shape[1])), dtype=torch.float16, device=dev)
-        if args.ema_kl_coef > 0.0
-        else None
-    )
-    same_ref_as_init = (not args.ref_cvfc) or (Path(args.ref_cvfc).resolve() == Path(args.init_cvfc).resolve())
-    beh_lp = (
-        torch.from_numpy(data["old_logp"].astype(np.float32, copy=False)).to(dev)
-        if ("old_logp" in data and args.use_behavior_logp)
+        if (args.ema_kl_coef > 0.0 or is_dual_anchor)
         else None
     )
     model.eval()
@@ -1892,52 +3332,146 @@ def cmd_train(args: argparse.Namespace) -> int:
         for s in range(0, N, 512):
             e = min(N, s + 512)
             wrel = _unpack_rel_2bit_gpu(wrel_p[s:e])
+            ppo_se = plan_probs_override_t[s:e] if plan_probs_override_t is not None else None
             H_w, mem_n, _ = model.encode_world(
                 wf[s:e].float(), wt[s:e], wm[s:e], wqr[s:e],
-                world_rel=wrel, mem_prev=mp[s:e].float(), map_w=map_w, use_sdpa=True,
+                world_rel=wrel, mem_prev=mp[s:e].float(), map_w=map_w,
+                plan_probs_override=ppo_se, use_sdpa=True,
             )
+            if old_plan_idx is not None and old_plan_lp is not None:
+                init_pl_lg = getattr(model, "_last_plan_logits", None)
+                if init_pl_lg is not None:
+                    pl_lp_all = F.log_softmax(init_pl_lg.float(), dim=-1)
+                    if plan_pg_smdp and batch_plan_probs_t is not None:
+                        pp_s = batch_plan_probs_t[s:e]
+                        pp_valid = torch.isfinite(pp_s).all(dim=-1) & ((pp_s.sum(dim=-1) - 1.0).abs() < 0.1)
+                        pl_idx_s = torch.where(pp_valid, pp_s.argmax(dim=-1), pl_lp_all.argmax(dim=-1))
+                        beh_pl_lp_s = torch.log(
+                            pp_s.gather(1, pl_idx_s.unsqueeze(1)).squeeze(1).clamp_min(1e-4)
+                        )
+                        init_pl_lp_s = pl_lp_all.gather(1, pl_idx_s.unsqueeze(1)).squeeze(1)
+                        old_plan_lp[s:e] = torch.where(pp_valid, beh_pl_lp_s, init_pl_lp_s)
+                    else:
+                        pl_idx_s = pl_lp_all.argmax(dim=-1)
+                        old_plan_lp[s:e] = pl_lp_all.gather(1, pl_idx_s.unsqueeze(1)).squeeze(1)
+                    old_plan_idx[s:e] = pl_idx_s
             lg = model.score_actions(
                 H_w, wm[s:e], wqr[s:e], af[s:e].float(), aqr[s:e], sid[s:e],
                 cf[s:e].float(), cv[s:e], cp[s:e], cr[s:e], cm[s:e], map_w=map_w, use_sdpa=True,
             ).float()
             lg_fp16 = lg.clamp(-1e3, 1e3).to(torch.float16)
-            if old_logits_ref is not None:
-                old_logits_ref[s:e] = lg_fp16
-            if same_ref_as_init:
-                ref_logits_anchor[s:e] = lg_fp16
-            else:
-                H_ref, _, _ = ref_model.encode_world(
-                    wf[s:e].float(), wt[s:e], wm[s:e], wqr[s:e],
-                    world_rel=wrel, mem_prev=mp[s:e].float(), map_w=map_w, use_sdpa=True,
-                )
-                lg_ref = ref_model.score_actions(
-                    H_ref, wm[s:e], wqr[s:e], af[s:e].float(), aqr[s:e], sid[s:e],
-                    cf[s:e].float(), cv[s:e], cp[s:e], cr[s:e], cm[s:e], map_w=map_w, use_sdpa=True,
-                ).float()
-                ref_logits_anchor[s:e] = lg_ref.clamp(-1e3, 1e3).to(torch.float16)
             lp_all = F.log_softmax(lg.masked_fill(~cm[s:e], -1e9), dim=-1)
-            old_lp[s:e] = lp_all.gather(1, act[s:e].unsqueeze(1)).squeeze(1)
+            init_lp_s = lp_all.gather(1, act[s:e].unsqueeze(1)).squeeze(1)
+            bt_se = behavior_temp_t[s:e] if behavior_temp_t is not None else None
+            init_old_lp[s:e] = compute_behavior_log_probs(lg, cm[s:e], act[s:e], bt_se)
+            if is_dual_anchor:
+                # Dual-anchor reuses the two existing FP16 logit buffers with ZERO extra VRAM:
+                #   old_logits_ref    <- moving pi_{k-1} anchor (prev_cvfc or init_cvfc)
+                #   ref_logits_anchor <- frozen Arm D pi_0 anchor (ref_cvfc or init_cvfc)
+                if same_ref_as_init or moving_ref_model is None:
+                    assert old_logits_ref is not None
+                    old_logits_ref[s:e] = lg_fp16
+                    ref_chosen_lp[s:e] = init_lp_s
+                else:
+                    H_mov, _, _ = moving_ref_model.encode_world(
+                        wf[s:e].float(), wt[s:e], wm[s:e], wqr[s:e],
+                        world_rel=wrel, mem_prev=mp[s:e].float(), map_w=map_w,
+                        plan_probs_override=ppo_se, use_sdpa=True,
+                    )
+                    lg_mov = moving_ref_model.score_actions(
+                        H_mov, wm[s:e], wqr[s:e], af[s:e].float(), aqr[s:e], sid[s:e],
+                        cf[s:e].float(), cv[s:e], cp[s:e], cr[s:e], cm[s:e], map_w=map_w, use_sdpa=True,
+                    ).float()
+                    assert old_logits_ref is not None
+                    old_logits_ref[s:e] = lg_mov.clamp(-1e3, 1e3).to(torch.float16)
+                    mov_lp_all = F.log_softmax(lg_mov.masked_fill(~cm[s:e], -1e9), dim=-1)
+                    ref_chosen_lp[s:e] = mov_lp_all.gather(1, act[s:e].unsqueeze(1)).squeeze(1)
+                if same_frozen_as_init:
+                    ref_logits_anchor[s:e] = lg_fp16
+                else:
+                    H_ref, _, _ = ref_model.encode_world(
+                        wf[s:e].float(), wt[s:e], wm[s:e], wqr[s:e],
+                        world_rel=wrel, mem_prev=mp[s:e].float(), map_w=map_w,
+                        plan_probs_override=ppo_se, use_sdpa=True,
+                    )
+                    lg_ref = ref_model.score_actions(
+                        H_ref, wm[s:e], wqr[s:e], af[s:e].float(), aqr[s:e], sid[s:e],
+                        cf[s:e].float(), cv[s:e], cp[s:e], cr[s:e], cm[s:e], map_w=map_w, use_sdpa=True,
+                    ).float()
+                    ref_logits_anchor[s:e] = lg_ref.clamp(-1e3, 1e3).to(torch.float16)
+            else:
+                if old_logits_ref is not None:
+                    old_logits_ref[s:e] = lg_fp16
+                if same_ref_as_init:
+                    ref_logits_anchor[s:e] = lg_fp16
+                    ref_chosen_lp[s:e] = init_lp_s
+                else:
+                    H_ref, _, _ = ref_model.encode_world(
+                        wf[s:e].float(), wt[s:e], wm[s:e], wqr[s:e],
+                        world_rel=wrel, mem_prev=mp[s:e].float(), map_w=map_w,
+                        plan_probs_override=ppo_se, use_sdpa=True,
+                    )
+                    lg_ref = ref_model.score_actions(
+                        H_ref, wm[s:e], wqr[s:e], af[s:e].float(), aqr[s:e], sid[s:e],
+                        cf[s:e].float(), cv[s:e], cp[s:e], cr[s:e], cm[s:e], map_w=map_w, use_sdpa=True,
+                    ).float()
+                    ref_logits_anchor[s:e] = lg_ref.clamp(-1e3, 1e3).to(torch.float16)
+                    ref_lp_all = F.log_softmax(lg_ref.masked_fill(~cm[s:e], -1e9), dim=-1)
+                    ref_chosen_lp[s:e] = ref_lp_all.gather(1, act[s:e].unsqueeze(1)).squeeze(1)
             cr_out = model.compute_critic_and_aux(
                 H_w, wm[s:e], mem_n, rl_critic_only=True,
                 world_summary=getattr(model, "_last_pma_summary", None),
             )
             old_val[s:e] = cr_out["v_win"].float()
+    if moving_ref_model is not None:
+        del moving_ref_model
 
-    # Warm-fit critic head for 1 quick epoch so advantages are well-centered (critic-only!)
+    if args.use_behavior_logp:
+        old_lp, old_lp_source, beh_lp_frac = merge_behavior_and_init_logp(init_old_lp, beh_lp_t, beh_valid_t)
+    else:
+        old_lp, old_lp_source, beh_lp_frac = init_old_lp, "init_model_recomputed", 0.0
+
+    # Exact Step-0 (pre-update) PPO ratio parity diagnostic on train split
+    eff_rho_bar_init = (
+        float(args.vtrace_rho_bar)
+        if getattr(args, "vtrace_rho_bar", None) is not None
+        else (1.2 if args.use_behavior_logp else None)
+    )
+    with torch.no_grad():
+        s0_is = compute_clipped_is_ratio(
+            init_old_lp[train_idx_t],
+            old_lp[train_idx_t],
+            clip_eps=float(args.clip_eps),
+            rho_bar=eff_rho_bar_init,
+        )
+        step0_approx_kl = float(((s0_is["ratio"] - 1.0) - s0_is["log_ratio"]).mean().item())
+        step0_clip_fraction = float(((s0_is["ratio"] - 1.0).abs() > float(args.clip_eps)).float().mean().item())
+    print(
+        f"[bnw-rl-train] step0_parity: approx_kl={step0_approx_kl:.6f} clip_fraction={step0_clip_fraction:.5f} "
+        f"has_behavior_temp={has_behavior_temp} mean_temp={behavior_temp_mean:.3f} "
+        f"plan_override_frac={plan_probs_override_frac:.4f}",
+        flush=True,
+    )
+
+    # Warm-fit critic head for 1 quick epoch STRICTLY on train_idx_t (ZERO val_idx_t leak!)
     critic_params = [p for p in model.training_heads.parameters() if p.requires_grad]
     if critic_params:
-        opt_c = torch.optim.AdamW(critic_params, lr=5e-4, weight_decay=1e-4, fused=(dev.type == "cuda"))
+        warm_lr = 2e-4 if critic_sidecar_info.get("loaded") else 5e-4
+        opt_c = torch.optim.AdamW(critic_params, lr=warm_lr, weight_decay=1e-4, fused=(dev.type == "cuda"))
         model.train()
-        perm = torch.randperm(N, device=dev)
-        for s in range(0, N, args.minibatch_size):
+        n_tr_warm = int(train_idx_t.shape[0])
+        perm = train_idx_t[torch.randperm(n_tr_warm, device=dev)]
+        for s in range(0, n_tr_warm, args.minibatch_size):
             idx = perm[s : s + args.minibatch_size]
             opt_c.zero_grad(set_to_none=True)
             wrel = _unpack_rel_2bit_gpu(wrel_p[idx])
+            ppo_idx = plan_probs_override_t[idx] if plan_probs_override_t is not None else None
             with torch.no_grad():
                 with _autocast_ctx(dev, use_bf16):
                     H_w, mem_n, _ = model.encode_world(
                         wf[idx], wt[idx], wm[idx], wqr[idx],
-                        world_rel=wrel, mem_prev=mp[idx], map_w=map_w, use_sdpa=True,
+                        world_rel=wrel, mem_prev=mp[idx], map_w=map_w,
+                        plan_probs_override=ppo_idx, use_sdpa=True,
                     )
                     ws_pma = getattr(model, "_last_pma_summary", None)
             cr_out = model.compute_critic_and_aux(
@@ -1947,7 +3481,7 @@ def cmd_train(args: argparse.Namespace) -> int:
             )
             v_l = hl_gauss_loss(
                 cr_out["v_win_logits"].float(),
-                ret[idx].clamp(-1.25, 1.25),
+                ret[idx].clamp(v_win_min_eff, v_win_max_eff),
                 model.training_heads.win_supports,
                 model.training_heads.win_sigma,
             )
@@ -1959,18 +3493,48 @@ def cmd_train(args: argparse.Namespace) -> int:
             for s in range(0, N, 512):
                 e = min(N, s + 512)
                 wrel = _unpack_rel_2bit_gpu(wrel_p[s:e])
+                ppo_se = plan_probs_override_t[s:e] if plan_probs_override_t is not None else None
                 H_w, mem_n, _ = model.encode_world(
                     wf[s:e].float(), wt[s:e], wm[s:e], wqr[s:e],
-                    world_rel=wrel, mem_prev=mp[s:e].float(), map_w=map_w, use_sdpa=True,
+                    world_rel=wrel, mem_prev=mp[s:e].float(), map_w=map_w,
+                    plan_probs_override=ppo_se, use_sdpa=True,
                 )
                 old_val[s:e] = model.compute_critic_and_aux(
                     H_w, wm[s:e], mem_n, rl_critic_only=True,
                     world_summary=getattr(model, "_last_pma_summary", None),
                 )["v_win"].float()
 
+    # Per-turn GAE(lambda) when `turn_reward` & `done` exist (gamma=0.9985, lam=0.95 via rl_methodology_fixes),
+    # with clean fallback to legacy `returns - old_val` for older return-only `.npz` batches.
+    gamma_turn_eff = float(getattr(args, "gamma_turn", DEFAULT_GAMMA_TURN))
+    gae_lambda_eff = float(getattr(args, "gae_lambda", DEFAULT_GAE_LAMBDA))
+    if ("turn_reward" in data) and ("done" in data) and ("turn" in data):
+        if "episode_id" in data:
+            ep_ids_np = data["episode_id"].astype(np.int64, copy=False)
+        else:
+            ep_ids_np = (
+                data["diff_id"].astype(np.int64, copy=False) * 100_000_000
+                + data["seed"].astype(np.int64, copy=False)
+            )
+        gae_adv_t, gae_ret_t = compute_decision_level_turn_gae(
+            torch.from_numpy(data["turn_reward"].astype(np.float32, copy=False)).to(dev),
+            old_val,
+            torch.from_numpy(data["turn"].astype(np.int64, copy=False)).to(dev),
+            torch.from_numpy(data["done"].astype(np.bool_, copy=False)).to(dev),
+            episode_ids=ep_ids_np,
+            gamma=gamma_turn_eff,
+            lam=gae_lambda_eff,
+            normalize=False,
+        )
+        raw_adv = gae_adv_t
+        ret = gae_ret_t
+        adv_mode = "decision_level_turn_gae"
+    else:
+        raw_adv = ret - old_val
+        adv_mode = "legacy_mc_return"
+
     # Per-seed CRN GRPO advantage normalization when multiple rollouts exist per (diff, seed),
     # falling back to per-difficulty normalization otherwise! Eliminates 100% of map-spawn variance!
-    raw_adv = ret - old_val
     seed_t = torch.from_numpy(data["seed"].astype(np.int64, copy=False)).to(dev)
     adv = torch.zeros_like(raw_adv)
     if args.crn_grpo:
@@ -1995,6 +3559,59 @@ def cmd_train(args: argparse.Namespace) -> int:
             else:
                 adv[m_d] = (raw_adv[m_d] - raw_adv.mean()) / (raw_adv.std() + 1e-6)
     adv = adv.clamp(-4.0, 4.0)
+
+    # Optional SMDP option-level [PLAN] returns & revision-boundary masking (--plan-pg-smdp)
+    plan_opt_adv: Optional[torch.Tensor] = None
+    plan_rev_mask: Optional[torch.Tensor] = None
+    plan_smdp_stats: Optional[Dict[str, Any]] = None
+    if plan_pg_smdp and compute_smdp_plan_advantages_fn is not None:
+        if ("turn_reward" in data) and ("done" in data) and ("turn" in data):
+            smdp_rew = torch.from_numpy(data["turn_reward"].astype(np.float32, copy=False)).to(dev)
+            smdp_turns = torch.from_numpy(data["turn"].astype(np.int64, copy=False)).to(dev)
+            smdp_dones = torch.from_numpy(data["done"].astype(np.bool_, copy=False)).to(dev)
+            if "episode_id" in data:
+                smdp_ep_ids = data["episode_id"].astype(np.int64, copy=False)
+            else:
+                smdp_ep_ids = (
+                    data["diff_id"].astype(np.int64, copy=False) * 100_000_000
+                    + data["seed"].astype(np.int64, copy=False)
+                )
+            raw_opt_adv, _raw_opt_ret, rev_m = compute_smdp_plan_advantages_fn(
+                smdp_rew,
+                old_val,
+                smdp_turns,
+                smdp_dones,
+                smdp_ep_ids,
+                plan_probs=batch_plan_probs_np,
+                world_feat_emp=data["world_feat"][:, 0, :],
+                commit_interval=plan_commit_interval,
+                gamma=gamma_turn_eff,
+                lam_opt=plan_smdp_lambda,
+            )
+            plan_rev_mask = rev_m.to(device=dev, dtype=torch.bool)
+            n_rev = int(plan_rev_mask.sum().item())
+            plan_opt_adv = torch.zeros_like(raw_opt_adv)
+            if n_rev >= 2:
+                a_rev = raw_opt_adv[plan_rev_mask]
+                plan_opt_adv[plan_rev_mask] = (
+                    (a_rev - a_rev.mean()) / (a_rev.std(unbiased=False) + 1e-6)
+                ).clamp(-4.0, 4.0)
+            elif n_rev == 1:
+                plan_opt_adv[plan_rev_mask] = raw_opt_adv[plan_rev_mask].clamp(-4.0, 4.0)
+            plan_smdp_stats = {
+                "n_revisions": n_rev,
+                "rev_frac": round(float(n_rev) / float(max(1, N)), 5),
+                "has_plan_probs": batch_plan_probs_np is not None,
+                "commit_interval": plan_commit_interval,
+                "lam_opt": plan_smdp_lambda,
+            }
+            print(f"[bnw-rl-train] plan_pg_smdp={plan_smdp_stats}", flush=True)
+        else:
+            print(
+                "[bnw-rl-train] WARN: --plan-pg-smdp requested but batch lacks turn_reward/done/turn; "
+                "falling back to per-decision plan PG.",
+                flush=True,
+            )
 
     # Counterfactual outcome scores & group IDs for optional `--cf-rank-coef > 0`
     cf_score_key = next((k for k in ("cf_score", "outcome_score", "branch_score") if k in data), None)
@@ -2048,14 +3665,36 @@ def cmd_train(args: argparse.Namespace) -> int:
         else None
     )
 
+    sub_balance_alpha = float(getattr(args, "sub_balance_alpha", 0.0))
+    sub_kl_balance = bool(getattr(args, "sub_kl_balance", False))
+    sub12_kl_mult = max(0.0, float(getattr(args, "sub12_kl_mult", 1.0)))
+    threat_kl_peace_mult = float(getattr(args, "threat_kl_peace_mult", 1.0))
+    threat_kl_threat_mult = float(getattr(args, "threat_kl_threat_mult", 1.0))
+    threat_kl_active = (threat_kl_peace_mult != 1.0) or (threat_kl_threat_mult != 1.0)
+    dual_anchor_sub12_coef = (
+        max(0.0, float(getattr(args, "dual_anchor_sub12_coef", DEFAULT_DUAL_ANCHOR_SUB12_COEF)))
+        if is_dual_anchor
+        else 0.0
+    )
+    dual_anchor_sub1_peace_coef = (
+        max(0.0, float(getattr(args, "dual_anchor_sub1_peace_coef", DEFAULT_DUAL_ANCHOR_SUB1_PEACE_COEF)))
+        if is_dual_anchor
+        else 0.0
+    )
+    dual_anchor_frozen_active = is_dual_anchor and (
+        dual_anchor_sub12_coef > 0.0 or dual_anchor_sub1_peace_coef > 0.0
+    )
+    dual_anchor_needs_threat = is_dual_anchor and (dual_anchor_sub1_peace_coef > 0.0)
+
     cap_risk_coef = float(getattr(args, "cap_risk_aux_coef", 0.0))
     cap_risk_targets = resolve_cap_risk_targets_from_batch(data, horizon=20)
     cap_risk_active = (cap_risk_coef > 0.0) and (cap_risk_targets is not None)
     cap_risk_label_t: Optional[torch.Tensor] = None
     cap_risk_valid_t: Optional[torch.Tensor] = None
-    if cap_risk_active and cap_risk_targets is not None:
+    if cap_risk_targets is not None:
         cap_risk_label_t = torch.from_numpy(cap_risk_targets[0].astype(np.float32, copy=False)).to(dev)
         cap_risk_valid_t = torch.from_numpy(cap_risk_targets[1].astype(np.bool_, copy=False)).to(dev)
+    if cap_risk_active:
         for p in model.training_heads.aux_trunk.parameters():
             p.requires_grad_(True)
         for p in model.training_heads.cap_risk_20t_head.parameters():
@@ -2067,16 +3706,41 @@ def cmd_train(args: argparse.Namespace) -> int:
             flush=True,
         )
 
+    plan_aux_coef = float(getattr(args, "plan_aux_coef", 0.0))
+    plan_aux_active = (plan_aux_coef > 0.0) and (not args.freeze_backbone)
+    plan_soft_tgt_t: Optional[torch.Tensor] = None
+    if plan_aux_coef > 0.0 and args.freeze_backbone:
+        print(
+            f"[bnw-rl-train] WARN: --plan-aux-coef={plan_aux_coef} requested with --freeze-backbone; "
+            "plan_fc1/plan_fc2 are frozen, skipping plan aux.",
+            flush=True,
+        )
+    elif plan_aux_active:
+        plan_soft_np = resolve_plan_regime_targets_from_batch(
+            data, cap_risk_targets=cap_risk_targets
+        )
+        plan_soft_tgt_t = torch.from_numpy(plan_soft_np.astype(np.float32, copy=False)).to(dev)
+
     trainable = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=1e-4, eps=1e-5, fused=(dev.type == "cuda"))
 
     run_id, trace_id = _resolve_run_trace_context(getattr(args, "run_id", ""))
     unique_decisions = count_unique_decisions(data)
     outcome_key = next((k for k in ("official_outcome", "outcome", "won") if k in data), None)
+    outcome_win_t: Optional[torch.Tensor] = (
+        torch.from_numpy((np.asarray(data[outcome_key], dtype=np.float32) > 0.0).astype(np.float32, copy=False)).to(dev)
+        if outcome_key is not None
+        else None
+    )
     outcome_flip_frac: Optional[float] = (
         round(compute_outcome_flip_fraction(cf_group_id, data[outcome_key]), 6)
         if outcome_key is not None
         else None
+    )
+    v_win_clamped_frac = (
+        float(((mc_returns_t < v_win_min_eff) | (mc_returns_t > v_win_max_eff)).float().mean().item())
+        if N > 0
+        else 0.0
     )
     out_p = Path(args.out_cvfc)
     metrics_jsonl_arg = getattr(args, "metrics_jsonl", "")
@@ -2106,20 +3770,60 @@ def cmd_train(args: argparse.Namespace) -> int:
         except Exception:
             otel_cm = contextlib.nullcontext()
 
+    if sub12_kl_mult != 1.0 and float(args.ema_kl_coef) <= 0.0:
+        print(
+            f"[bnw-rl-train] WARN: --sub12-kl-mult={sub12_kl_mult} requested with --ema-kl-coef={args.ema_kl_coef}; "
+            "set --ema-kl-coef > 0 for on-batch SUB 12 reference KL locking.",
+            flush=True,
+        )
+
+    # Per-subsystem inverse-frequency PG weight balancing + per-subsystem KL multiplier
+    sub_pg_weights = torch.ones((bm.N_SUBSYSTEMS,), dtype=torch.float32, device=dev)
+    if sub_balance_alpha > 0.0:
+        sid_tr = sid[train_idx_t].long().clamp(0, bm.N_SUBSYSTEMS - 1)
+        counts = torch.bincount(sid_tr, minlength=bm.N_SUBSYSTEMS).float()
+        pos = counts > 0
+        if pos.any():
+            mean_c = counts[pos].mean().clamp(min=1.0)
+            w_raw = torch.where(pos, (mean_c / counts.clamp(min=1.0)).pow(sub_balance_alpha), torch.ones_like(counts))
+            w_raw = w_raw.clamp(0.40, 3.00)
+            # Normalize over training samples so average PG step scale stays invariant
+            mean_w = w_raw[sid_tr].mean().clamp(min=1e-6)
+            sub_pg_weights = (w_raw / mean_w).to(dev)
+    sub_kl_mult = torch.ones((bm.N_SUBSYSTEMS,), dtype=torch.float32, device=dev)
+    # Peaceful KL anchor subsystems (SUB 1=PROD, 3=CITY_PURCHASE, 8=TRADE_ROUTE, 11=UNIT_ORDER, 12=DIPLOMACY_PROACTIVE)
+    econ_anchor_mask = torch.from_numpy(build_peace_kl_anchor_mask(bm.N_SUBSYSTEMS)).to(device=dev)
+
     t0 = time.perf_counter()
     model.train()
     stats_last: Dict[str, Any] = {}
     cum_optimizer_samples = 0
+    best_safe_state: Dict[str, torch.Tensor] = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    best_safe_ep = 0
     try:
       with otel_cm:
         for ep in range(1, args.epochs + 1):
-            perm = _grouped_randperm(cf_group_id) if args.cf_rank_coef > 0.0 else torch.randperm(N, device=dev)
+            pre_ep_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            if args.cf_rank_coef > 0.0:
+                perm_local = _grouped_randperm(cf_group_id[train_idx_t])
+            else:
+                perm_local = torch.randperm(int(train_idx_t.shape[0]), device=dev)
+            perm = train_idx_t[perm_local]
+            N_tr = int(perm.shape[0])
             acc = {
-                "pg": 0.0, "vf": 0.0, "cf": 0.0, "cap_risk": 0.0, "kl": 0.0, "clip": 0.0, "ent": 0.0,
-                "ema_kl": 0.0, "pres": 0.0, "sp": 0.0, "n": 0,
+                "pg": 0.0, "vf": 0.0, "cf": 0.0, "cap_risk": 0.0, "plan_aux": 0.0, "plan_pg": 0.0,
+                "kl": 0.0, "clip": 0.0, "ent": 0.0, "ema_kl": 0.0, "pres": 0.0, "sp": 0.0, "n": 0,
             }
+            ep_plan_ok_t = torch.zeros((), dtype=torch.long, device=dev)
+            ep_plan_n_t = torch.zeros((), dtype=torch.long, device=dev)
+            ep_plan_ent_t = torch.zeros((), dtype=torch.float32, device=dev)
+            ep_plan_dead_t = torch.zeros((), dtype=torch.float32, device=dev)
+            ep_plan_steps = 0
+            ep_dual_fzn_kl_t = torch.zeros((), dtype=torch.float32, device=dev)
             sub_kl_sum = np.zeros((bm.N_SUBSYSTEMS,), dtype=np.float64)
             sub_kl_cnt = np.zeros((bm.N_SUBSYSTEMS,), dtype=np.int64)
+            armd_sub_kl_sum_t = torch.zeros((bm.N_SUBSYSTEMS,), dtype=torch.float64, device=dev)
+            armd_sub_kl_cnt_t = torch.zeros((bm.N_SUBSYSTEMS,), dtype=torch.long, device=dev)
             ep_v_preds: List[np.ndarray] = []
             ep_v_trues: List[np.ndarray] = []
             ep_cap_probs: List[np.ndarray] = []
@@ -2127,65 +3831,88 @@ def cmd_train(args: argparse.Namespace) -> int:
             ep_cap_valid: List[np.ndarray] = []
             cur_preserve_coef = preserve_kl_ctrl.beta if preserve_kl_ctrl is not None else float(args.preserve_coef)
             cur_ema_kl_coef = ema_kl_ctrl.beta if ema_kl_ctrl is not None else float(args.ema_kl_coef)
-            for s in range(0, N, args.minibatch_size):
+            for s in range(0, N_tr, args.minibatch_size):
                 idx = perm[s : s + args.minibatch_size]
                 cum_optimizer_samples += int(idx.shape[0])
                 opt.zero_grad(set_to_none=True)
                 wrel = _unpack_rel_2bit_gpu(wrel_p[idx])
+                ppo_idx = plan_probs_override_t[idx] if plan_probs_override_t is not None else None
                 with _autocast_ctx(dev, use_bf16):
                     if args.freeze_backbone:
                         with torch.no_grad():
                             H_w, mem_n, _ = model.encode_world(
                                 wf[idx], wt[idx], wm[idx], wqr[idx],
-                                world_rel=wrel, mem_prev=mp[idx], map_w=map_w, use_sdpa=True,
+                                world_rel=wrel, mem_prev=mp[idx], map_w=map_w,
+                                plan_probs_override=ppo_idx, use_sdpa=True,
                             )
                     else:
                         H_w, mem_n, _ = model.encode_world(
                             wf[idx], wt[idx], wm[idx], wqr[idx],
-                            world_rel=wrel, mem_prev=mp[idx], map_w=map_w, use_sdpa=True,
+                            world_rel=wrel, mem_prev=mp[idx], map_w=map_w,
+                            plan_probs_override=ppo_idx, use_sdpa=True,
                         )
+                    plan_logits_mb = getattr(model, "_last_plan_logits", None)
                     lg = model.score_actions(
                         H_w, wm[idx], wqr[idx], af[idx], aqr[idx], sid[idx],
                         cf[idx], cv[idx], cp[idx], cr[idx], cm[idx], map_w=map_w, use_sdpa=True,
                     )
                     cr_out = model.compute_critic_and_aux(
                         H_w, wm[idx], mem_n, rl_critic_only=True,
-                        include_cap_risk=cap_risk_active,
+                        include_cap_risk=(cap_risk_active or threat_kl_active or dual_anchor_needs_threat),
                         world_summary=getattr(model, "_last_pma_summary", None),
                     )
 
                 cf_v = 0.0
                 cap_risk_v = 0.0
+                plan_aux_v = 0.0
+                plan_pg_v = 0.0
                 ema_kl_v = 0.0
+                eff_rho_bar = (
+                    float(args.vtrace_rho_bar)
+                    if getattr(args, "vtrace_rho_bar", None) is not None
+                    else (1.2 if args.use_behavior_logp else None)
+                )
                 with torch.amp.autocast(device_type=dev.type, enabled=False):
                     lg_f = lg.float()
                     lp_all = F.log_softmax(lg_f.masked_fill(~cm[idx], -1e9), dim=-1)
                     probs = lp_all.exp()
                     new_lp = lp_all.gather(1, act[idx].unsqueeze(1)).squeeze(1)
+                    bt_idx = behavior_temp_t[idx] if behavior_temp_t is not None else None
+                    new_lp_beh = compute_behavior_log_probs(lg_f, cm[idx], act[idx], bt_idx)
                     ent = -torch.where(cm[idx], probs * lp_all, torch.zeros_like(probs)).sum(dim=-1).mean()
-                    log_ratio = (new_lp - old_lp[idx]).clamp(-10.0, 10.0)
-                    ratio = log_ratio.exp()
-                    r_clip = ratio.clamp(1.0 - args.clip_eps, 1.0 + args.clip_eps)
+                    is_out = compute_clipped_is_ratio(
+                        new_lp_beh,
+                        old_lp[idx],
+                        clip_eps=float(args.clip_eps),
+                        rho_bar=eff_rho_bar,
+                    )
+                    log_ratio = is_out["log_ratio"]
+                    ratio = is_out["ratio"]
+                    vtrace_rho = is_out["vtrace_rho"]
+                    r_clip = is_out["clipped_ratio"]
+                    r_clip_vt = is_out.get("vtrace_clipped_ratio", r_clip)
                     clip_frac = ((ratio - 1.0).abs() > float(args.clip_eps)).float().mean()
-                    # Optional V-Trace importance weight against exact C++ behavior log_prob
-                    if beh_lp is not None:
-                        rho_is = (old_lp[idx] - beh_lp[idx]).clamp(-6.0, 2.0).exp().clamp(max=1.2)
-                        adv_eff = adv[idx] * rho_is
-                    else:
-                        adv_eff = adv[idx]
+                    adv_eff = adv[idx]
+                    w_pg = sub_pg_weights[sid[idx].long().clamp(0, bm.N_SUBSYSTEMS - 1)] if sub_balance_alpha > 0.0 else None
                     if args.loss == "cispo":
-                        pg_loss = -(r_clip.detach() * adv_eff.detach() * new_lp).mean()
+                        pg_row = -(r_clip_vt.detach() * adv_eff.detach() * new_lp)
+                        pg_loss = (pg_row * w_pg).mean() if w_pg is not None else pg_row.mean()
                     elif args.loss == "awr":
                         # Advantage-Weighted Regression: strictly positive weights exp(beta * adv), zero negative push instability!
-                        w_awr = torch.exp((adv_eff.detach() * float(args.awr_beta)).clamp(-4.0, 3.0))
+                        awr_adv = (adv_eff * vtrace_rho.detach()) if eff_rho_bar is not None else adv_eff
+                        w_awr = torch.exp((awr_adv.detach() * float(args.awr_beta)).clamp(-4.0, 3.0))
                         w_awr = w_awr / w_awr.mean().clamp(min=1e-6)
-                        pg_loss = -(w_awr * new_lp).mean()
+                        pg_row = -(w_awr * new_lp)
+                        pg_loss = (pg_row * w_pg).mean() if w_pg is not None else pg_row.mean()
                     else:
-                        pg_loss = -torch.minimum(ratio * adv_eff, r_clip * adv_eff).mean()
+                        # Standard PPO clipped surrogate using UNCLAMPED `ratio` (NOT `vtrace_rho`) so
+                        # adv_eff < 0 with ratio > 1 + clip_eps ALWAYS keeps a live negative gradient!
+                        pg_row = -torch.minimum(ratio * adv_eff, r_clip * adv_eff)
+                        pg_loss = (pg_row * w_pg).mean() if w_pg is not None else pg_row.mean()
                     approx_kl = ((ratio - 1.0) - log_ratio).mean()
                     v_loss = hl_gauss_loss(
                         cr_out["v_win_logits"].float(),
-                        ret[idx].clamp(-1.25, 1.25),
+                        ret[idx].clamp(v_win_min_eff, v_win_max_eff),
                         model.training_heads.win_supports,
                         model.training_heads.win_sigma,
                     )
@@ -2201,30 +3928,127 @@ def cmd_train(args: argparse.Namespace) -> int:
                             ep_cap_probs.append(torch.sigmoid(cap_lg.detach()).cpu().numpy())
                             ep_cap_labels.append(cap_risk_label_t[idx].detach().cpu().numpy())
                             ep_cap_valid.append(cap_risk_valid_t[idx].detach().cpu().numpy())
+                    if (
+                        plan_aux_active
+                        and plan_logits_mb is not None
+                        and plan_soft_tgt_t is not None
+                    ):
+                        pl_q = plan_soft_tgt_t[idx]
+                        pl_loss, pl_glogp, pl_ent, pl_dead = compute_grouped_plan_aux_loss(
+                            plan_logits_mb, pl_q
+                        )
+                        loss = loss + plan_aux_coef * pl_loss
+                        plan_aux_v = float(pl_loss.item())
+                        with torch.no_grad():
+                            ep_plan_ok_t = ep_plan_ok_t + (pl_glogp.argmax(dim=-1) == pl_q.argmax(dim=-1)).sum()
+                            ep_plan_n_t = ep_plan_n_t + pl_q.shape[0]
+                            ep_plan_ent_t = ep_plan_ent_t + pl_ent
+                            ep_plan_dead_t = ep_plan_dead_t + pl_dead
+                            ep_plan_steps += 1
+                    if (
+                        plan_pg_active
+                        and compute_plan_pg_loss_fn is not None
+                        and plan_logits_mb is not None
+                        and old_plan_idx is not None
+                        and old_plan_lp is not None
+                    ):
+                        if plan_pg_smdp and plan_opt_adv is not None and plan_rev_mask is not None:
+                            pl_pg_loss = compute_plan_pg_loss_fn(
+                                plan_logits_mb,
+                                old_plan_idx[idx],
+                                plan_opt_adv[idx],
+                                entropy_coef=float(getattr(args, "plan_pg_ent_coef", 0.01)),
+                                mask=plan_rev_mask[idx],
+                                old_log_probs=old_plan_lp[idx],
+                                clip_eps=float(args.clip_eps),
+                            )
+                        else:
+                            pl_pg_loss = compute_plan_pg_loss_fn(
+                                plan_logits_mb,
+                                old_plan_idx[idx],
+                                adv[idx],
+                                entropy_coef=float(getattr(args, "plan_pg_ent_coef", 0.01)),
+                                old_log_probs=old_plan_lp[idx],
+                                clip_eps=float(args.clip_eps),
+                            )
+                        loss = loss + plan_pg_coef * pl_pg_loss
+                        plan_pg_v = float(pl_pg_loss.item())
                     if args.cf_rank_coef > 0.0:
-                        cf_valid = (cm[idx].sum(dim=-1) >= 2) & cm[idx].gather(1, act[idx].unsqueeze(1)).squeeze(1)
-                        cf_loss = compute_cf_ranking_loss(
+                        action_counts_mb = cm[idx].sum(dim=-1)
+                        cf_valid = (action_counts_mb >= 2) & cm[idx].gather(1, act[idx].unsqueeze(1)).squeeze(1)
+                        cf_loss = compute_ref_normalized_cf_dpo_loss(
                             new_lp,
-                            cf_scores[idx],
+                            ref_chosen_lp[idx],
                             cf_group_id[idx],
-                            valid_mask=cf_valid,
-                            temp=float(args.cf_rank_temp),
+                            cf_scores[idx],
+                            beta=float(getattr(args, "cf_dpo_beta", DEFAULT_CF_DPO_BETA)),
                             margin=float(args.cf_rank_margin),
+                            action_counts=action_counts_mb,
+                            valid_mask=cf_valid,
+                            score_temp=float(args.cf_rank_temp),
                         )
                         loss = loss + float(args.cf_rank_coef) * cf_loss
                         cf_v = float(cf_loss.item())
-                    # Moving R-NaD KL magnet to init_model on the current real-BNW batch (zero stale v20 anchor, zero unchecked drift!)
+                    p_thr: Optional[torch.Tensor] = None
+                    if threat_kl_active or dual_anchor_needs_threat:
+                        p_thr = resolve_safe_p_threat(
+                            sid[idx],
+                            cand_feat=cf[idx],
+                            cand_mask=cm[idx],
+                            cap_risk_logit=cr_out.get("cap_risk_20t_logit"),
+                            cap_risk_label=(cap_risk_label_t[idx] if cap_risk_label_t is not None else None),
+                            cap_risk_valid=(cap_risk_valid_t[idx] if cap_risk_valid_t is not None else None),
+                            cap_risk_head_trained=bool(cap_risk_active and ep > 1),
+                        )
+                    # Moving R-NaD symmetric KL magnet to pi_{k-1} (reverse KL clamps mass leaking onto p_ref~0 actions!)
                     if old_logits_ref is not None and cur_ema_kl_coef > 0.0:
                         ref_lg = old_logits_ref[idx].float().masked_fill(~cm[idx], -1e9)
                         ref_p = F.softmax(ref_lg, dim=-1)
                         ref_lp = F.log_softmax(ref_lg, dim=-1)
-                        ema_kl = torch.where(cm[idx], ref_p * (ref_lp - lp_all), torch.zeros_like(ref_p)).sum(dim=-1).clamp(min=0.0).mean()
+                        fwd_kl = torch.where(cm[idx], ref_p * (ref_lp - lp_all), torch.zeros_like(ref_p)).sum(dim=-1).clamp(min=0.0)
+                        rev_kl = torch.where(cm[idx], probs * (lp_all - ref_lp), torch.zeros_like(probs)).sum(dim=-1).clamp(min=0.0)
+                        ema_kl_row = 0.5 * (fwd_kl + rev_kl)
+                        w_kl_row = compute_ema_kl_row_weights(
+                            sid[idx],
+                            n_subsystems=bm.N_SUBSYSTEMS,
+                            sub_kl_balance=sub_kl_balance,
+                            sub_kl_mult=sub_kl_mult,
+                            sub12_kl_mult=sub12_kl_mult,
+                            threat_kl_peace_mult=threat_kl_peace_mult,
+                            threat_kl_threat_mult=threat_kl_threat_mult,
+                            p_threat=p_thr,
+                            peace_anchor_mask=econ_anchor_mask,
+                        )
+                        ema_kl = (ema_kl_row * w_kl_row).mean()
                         loss = loss + cur_ema_kl_coef * ema_kl
-                        ema_kl_v = float(ema_kl.item())
+                        ema_kl_v = float(ema_kl_row.mean().item())
 
-                    # Accumulate per-subsystem policy drift vs reference anchor & critic predictions
+                    # Dual-anchor frozen Arm D KL strictly on SUB 12 (unconditional) + peace-gated SUB 1 (*(1 - p_threat)).
+                    # Reuses precomputed ref_logits_anchor with ZERO extra VRAM, ZERO extra forward passes, ZERO .item() syncs.
+                    fzn_fwd_kl_for_log: Optional[torch.Tensor] = None
+                    if dual_anchor_frozen_active:
+                        fzn_lg = ref_logits_anchor[idx].float().masked_fill(~cm[idx], -1e9)
+                        fzn_p = F.softmax(fzn_lg, dim=-1)
+                        fzn_lp = F.log_softmax(fzn_lg, dim=-1)
+                        fzn_fwd_kl = torch.where(cm[idx], fzn_p * (fzn_lp - lp_all), torch.zeros_like(fzn_p)).sum(dim=-1).clamp(min=0.0)
+                        fzn_rev_kl = torch.where(cm[idx], probs * (lp_all - fzn_lp), torch.zeros_like(probs)).sum(dim=-1).clamp(min=0.0)
+                        fzn_sym_kl_row = 0.5 * (fzn_fwd_kl + fzn_rev_kl)
+                        dual_fzn_kl = compute_dual_anchor_frozen_kl_loss(
+                            fzn_sym_kl_row,
+                            sid[idx],
+                            n_subsystems=bm.N_SUBSYSTEMS,
+                            sub12_coef=dual_anchor_sub12_coef,
+                            sub1_peace_coef=dual_anchor_sub1_peace_coef,
+                            p_threat=p_thr,
+                        )
+                        loss = loss + dual_fzn_kl
+                        ep_dual_fzn_kl_t = ep_dual_fzn_kl_t + dual_fzn_kl.detach()
+                        fzn_fwd_kl_for_log = fzn_fwd_kl.detach()
+
+                    # Accumulate per-subsystem policy drift vs active step anchor & critic predictions
                     with torch.no_grad():
-                        anc_lg = ref_logits_anchor[idx].float().masked_fill(~cm[idx], -1e9)
+                        step_src_logits = old_logits_ref[idx] if (is_dual_anchor and old_logits_ref is not None) else ref_logits_anchor[idx]
+                        anc_lg = step_src_logits.float().masked_fill(~cm[idx], -1e9)
                         anc_p = F.softmax(anc_lg, dim=-1)
                         anc_lp = F.log_softmax(anc_lg, dim=-1)
                         row_kl = torch.where(cm[idx], anc_p * (anc_lp - lp_all.detach()), torch.zeros_like(anc_p)).sum(dim=-1).clamp(min=0.0)
@@ -2234,6 +4058,21 @@ def cmd_train(args: argparse.Namespace) -> int:
                             if math.isfinite(kl_i) and 0 <= sid_i < bm.N_SUBSYSTEMS:
                                 sub_kl_sum[sid_i] += kl_i
                                 sub_kl_cnt[sid_i] += 1
+                        if is_dual_anchor:
+                            if fzn_fwd_kl_for_log is None:
+                                fzn_lg_n = ref_logits_anchor[idx].float().masked_fill(~cm[idx], -1e9)
+                                fzn_p_n = F.softmax(fzn_lg_n, dim=-1)
+                                fzn_lp_n = F.log_softmax(fzn_lg_n, dim=-1)
+                                fzn_fwd_kl_for_log = torch.where(
+                                    cm[idx], fzn_p_n * (fzn_lp_n - lp_all.detach()), torch.zeros_like(fzn_p_n)
+                                ).sum(dim=-1).clamp(min=0.0)
+                            sid_mb = sid[idx].long().clamp(0, bm.N_SUBSYSTEMS - 1)
+                            armd_row_kl = fzn_fwd_kl_for_log.double()
+                            armd_fin = torch.isfinite(armd_row_kl)
+                            armd_sub_kl_sum_t.scatter_add_(
+                                0, sid_mb, torch.where(armd_fin, armd_row_kl, torch.zeros_like(armd_row_kl))
+                            )
+                            armd_sub_kl_cnt_t.scatter_add_(0, sid_mb, armd_fin.long())
                         ep_v_preds.append(cr_out["v_win"].detach().float().cpu().numpy())
                         ep_v_trues.append(ret[idx].detach().float().cpu().numpy())
 
@@ -2256,12 +4095,40 @@ def cmd_train(args: argparse.Namespace) -> int:
                         use_aug = torch.rand((sp_idx.shape[0],), device=dev) < 0.70
                         space_tr.world_feat[sp_idx, 0, 0] = torch.where(use_aug, aug_t, orig_t0)
                     sp_lg = space_tr.forward_idx(model, sp_idx, use_bf16=use_bf16, freeze_backbone=args.freeze_backbone)
+                    sp_plan_logits = getattr(model, "_last_plan_logits", None)
                     if args.space_turn_aug:
                         space_tr.world_feat[sp_idx, 0, 0] = orig_t0
                     sp_lg = sp_lg.masked_fill(~space_tr.cand_mask[sp_idx], -1e9)
-                    sp_ce = F.cross_entropy(sp_lg, space_tr.chosen_idx[sp_idx])
+                    # Multi-positive marginal log-loss across byte-identical duplicate SS-part candidates
+                    # (kills the 0.725 single-label CE floor that actively suppressed SS-part logits!)
+                    ch_i = space_tr.chosen_idx[sp_idx]
+                    ch_v = space_tr.cand_verb[sp_idx].gather(1, ch_i.unsqueeze(1))
+                    ch_p = space_tr.cand_ptr[sp_idx].gather(1, ch_i.unsqueeze(1))
+                    ch_f = space_tr.cand_feat[sp_idx].gather(1, ch_i.unsqueeze(1).unsqueeze(2).expand(-1, 1, space_tr.cand_feat.shape[-1]))
+                    same_cand = (
+                        space_tr.cand_mask[sp_idx]
+                        & (space_tr.cand_verb[sp_idx] == ch_v)
+                        & (space_tr.cand_ptr[sp_idx] == ch_p)
+                        & ((space_tr.cand_feat[sp_idx] - ch_f).abs().amax(dim=-1) < 1e-4)
+                    )
+                    same_cand = same_cand.scatter(1, ch_i.unsqueeze(1), True)
+                    log_z = torch.logsumexp(sp_lg, dim=-1)
+                    log_pos = torch.logsumexp(sp_lg.masked_fill(~same_cand, -1e9), dim=-1)
+                    sp_ce = (log_z - log_pos).mean()
                     loss = loss + float(args.space_coef) * sp_ce
                     sp_v = float(sp_ce.item())
+                    if plan_aux_active and sp_plan_logits is not None and sp_plan_logits.requires_grad:
+                        sp_pl_q = build_space_plan_soft_targets_torch(space_tr.world_feat[sp_idx, 0, :])
+                        sp_pl_loss, sp_pl_glogp, _, _ = compute_grouped_plan_aux_loss(
+                            sp_plan_logits, sp_pl_q
+                        )
+                        loss = loss + (0.25 * plan_aux_coef) * sp_pl_loss
+                        plan_aux_v = plan_aux_v + 0.25 * float(sp_pl_loss.item())
+                        with torch.no_grad():
+                            ep_plan_ok_t = ep_plan_ok_t + (
+                                sp_pl_glogp.argmax(dim=-1) == sp_pl_q.argmax(dim=-1)
+                            ).sum()
+                            ep_plan_n_t = ep_plan_n_t + sp_plan_logits.shape[0]
 
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(trainable, 1.0)
@@ -2271,6 +4138,8 @@ def cmd_train(args: argparse.Namespace) -> int:
                 acc["vf"] += float(v_loss.item())
                 acc["cf"] += cf_v
                 acc["cap_risk"] += cap_risk_v
+                acc["plan_aux"] += plan_aux_v
+                acc["plan_pg"] += plan_pg_v
                 acc["kl"] += float(approx_kl.item())
                 acc["clip"] += float(clip_frac.item())
                 acc["ent"] += float(ent.item())
@@ -2297,6 +4166,9 @@ def cmd_train(args: argparse.Namespace) -> int:
                 "pg_loss": round(acc["pg"] / d, 5),
                 "v_loss": round(acc["vf"] / d, 5),
                 "approx_kl": round(mean_approx_kl, 5),
+                "mean_ema_kl": round(mean_ema_kl, 6),
+                "max_sub_kl": round(max((v for v in policy_drift_by_sub.values() if v is not None), default=0.0), 6),
+                "sub_kl_12": policy_drift_by_sub.get(SUB_DIPLOMACY_PROACTIVE_ID),
                 "clip_fraction": round(acc["clip"] / d, 5),
                 "entropy": round(acc["ent"] / d, 5),
                 "explained_variance": round(ev_val, 5),
@@ -2308,6 +4180,21 @@ def cmd_train(args: argparse.Namespace) -> int:
             }
             if args.cf_rank_coef > 0.0:
                 stats_last["cf_rank_loss"] = round(acc["cf"] / d, 5)
+            if is_dual_anchor:
+                armd_sum_np = armd_sub_kl_sum_t.cpu().numpy()
+                armd_cnt_np = armd_sub_kl_cnt_t.cpu().numpy()
+                armd_drift_by_sub: Dict[int, Optional[float]] = {
+                    i: (round(float(armd_sum_np[i] / armd_cnt_np[i]), 6) if armd_cnt_np[i] > 0 else None)
+                    for i in range(bm.N_SUBSYSTEMS)
+                }
+                armd_vals = [v for v in armd_drift_by_sub.values() if v is not None]
+                stats_last["dual_anchor_frozen_kl"] = round(float(ep_dual_fzn_kl_t.item()) / d, 6)
+                stats_last["armd_sub_kl_1"] = armd_drift_by_sub.get(SUB_CITY_PRODUCTION_ID)
+                stats_last["armd_sub_kl_12"] = armd_drift_by_sub.get(SUB_DIPLOMACY_PROACTIVE_ID)
+                stats_last["armd_mean_sub_kl"] = (
+                    round(float(sum(armd_vals) / len(armd_vals)), 6) if armd_vals else 0.0
+                )
+                stats_last["armd_policy_drift_by_subsystem"] = armd_drift_by_sub
             if cap_risk_active and ep_cap_probs:
                 cap_m = compute_binary_calibration_metrics(
                     np.concatenate(ep_cap_probs),
@@ -2326,10 +4213,43 @@ def cmd_train(args: argparse.Namespace) -> int:
                 stats_last["cap_risk_20t_censored_frac"] = round(
                     float(cap_m["n_censored"]) / float(max(1, n_cap_tot)), 5
                 )
+            if plan_aux_active:
+                ep_pl_n = int(ep_plan_n_t.item())
+                ep_pl_ok = int(ep_plan_ok_t.item())
+                stats_last["plan_aux_loss"] = round(acc["plan_aux"] / d, 5)
+                stats_last["plan_entropy"] = (
+                    round(float(ep_plan_ent_t.item()) / float(ep_plan_steps), 5) if ep_plan_steps > 0 else None
+                )
+                stats_last["plan_dead_slot_mass"] = (
+                    round(float(ep_plan_dead_t.item()) / float(ep_plan_steps), 5) if ep_plan_steps > 0 else None
+                )
+                stats_last["plan_regime_acc"] = (
+                    round(float(ep_pl_ok) / float(ep_pl_n), 5) if ep_pl_n > 0 else None
+                )
+            if plan_pg_active:
+                stats_last["plan_pg_loss"] = round(acc["plan_pg"] / d, 5)
+            if sub_kl_balance:
+                for sid_i, kl_val in policy_drift_by_sub.items():
+                    if kl_val is not None:
+                        cur_m = float(sub_kl_mult[sid_i].item())
+                        if kl_val > 1.25 * eff_target_kl:
+                            sub_kl_mult[sid_i] = min(4.0, cur_m * 1.6)
+                        elif kl_val < 0.50 * eff_target_kl:
+                            sub_kl_mult[sid_i] = max(0.35, cur_m / 1.4)
+                stats_last["sub_kl_mult"] = {
+                    i: round(float(sub_kl_mult[i].item()), 3)
+                    for i in range(bm.N_SUBSYSTEMS)
+                    if sub_kl_cnt[i] > 0
+                }
             if args.adaptive_kl:
                 measured_kl = mean_ema_kl if (ema_kl_ctrl is not None) else mean_approx_kl
                 if preserve_kl_ctrl is not None:
-                    stats_last["preserve_beta"] = round(preserve_kl_ctrl.update(measured_kl), 5)
+                    preserve_ctrl_kl = compute_preserve_kl_control_signal(
+                        acc["pres"] / d,
+                        float(stats_last["max_sub_kl"]),
+                    )
+                    stats_last["preserve_ctrl_kl"] = round(preserve_ctrl_kl, 6)
+                    stats_last["preserve_beta"] = round(preserve_kl_ctrl.update(preserve_ctrl_kl), 5)
                 if ema_kl_ctrl is not None:
                     stats_last["ema_kl_beta"] = round(ema_kl_ctrl.update(measured_kl), 5)
 
@@ -2362,6 +4282,16 @@ def cmd_train(args: argparse.Namespace) -> int:
                 tb_writer.add_scalar(
                     "diagnostics/cap_risk_20t_censored_frac", stats_last["cap_risk_20t_censored_frac"], ep
                 )
+            if plan_aux_active and "plan_aux_loss" in stats_last:
+                tb_writer.add_scalar("losses/plan_aux_loss", stats_last["plan_aux_loss"], ep)
+                if stats_last.get("plan_entropy") is not None:
+                    tb_writer.add_scalar("diagnostics/plan_entropy", stats_last["plan_entropy"], ep)
+                if stats_last.get("plan_dead_slot_mass") is not None:
+                    tb_writer.add_scalar("diagnostics/plan_dead_slot_mass", stats_last["plan_dead_slot_mass"], ep)
+                if stats_last.get("plan_regime_acc") is not None:
+                    tb_writer.add_scalar("diagnostics/plan_regime_acc", stats_last["plan_regime_acc"], ep)
+            if plan_pg_active and "plan_pg_loss" in stats_last:
+                tb_writer.add_scalar("losses/plan_pg_loss", stats_last["plan_pg_loss"], ep)
             for sid_i, kl_val in policy_drift_by_sub.items():
                 if kl_val is not None:
                     tb_writer.add_scalar(
@@ -2372,18 +4302,319 @@ def cmd_train(args: argparse.Namespace) -> int:
 
             print(f"[bnw-rl-train] ep {ep}/{args.epochs} {stats_last}", flush=True)
             stop_kl = (4.0 * eff_target_kl) if args.adaptive_kl else eff_target_kl
-            if eff_target_kl > 0 and stats_last["approx_kl"] > stop_kl:
-                print(f"[bnw-rl-train] Early stop at ep {ep}: approx_kl {stats_last['approx_kl']:.5f} > {stop_kl}", flush=True)
+            # Early-stop & rollback on exact distribution KL OR any single subsystem blowing > 0.05 OR approx_kl > 0.50
+            early_stop_metric = mean_ema_kl if (old_logits_ref is not None and cur_ema_kl_coef > 0.0) else stats_last["approx_kl"]
+            max_sub_drift = max((v for v in policy_drift_by_sub.values() if v is not None), default=0.0)
+            max_sub_stop = float(getattr(args, "max_sub_kl_stop", 0.05))
+            kl_blown = (
+                (eff_target_kl > 0 and early_stop_metric > stop_kl)
+                or (max_sub_stop > 0.0 and max_sub_drift > max_sub_stop)
+                or (stats_last["approx_kl"] > 0.50)
+            )
+            if kl_blown:
+                print(
+                    f"[bnw-rl-train] Early stop & ROLLBACK at ep {ep}: dist_kl={early_stop_metric:.5f}, "
+                    f"max_sub_kl={max_sub_drift:.5f}, approx_kl={stats_last['approx_kl']:.5f}; "
+                    f"reverting to safe pre-ep {ep - 1} weights!",
+                    flush=True,
+                )
+                model.load_state_dict({k: v.to(dev) for k, v in pre_ep_state.items()})
+                stats_last["rolled_back_to_epoch"] = ep - 1
                 break
+            best_safe_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            best_safe_ep = ep
     finally:
         tb_writer.flush()
         tb_writer.close()
 
+    offline_val: Optional[Dict[str, Any]] = None
+    if val_idx_t is not None and int(val_idx_t.shape[0]) > 0:
+        model.eval()
+        v_sub_sum = np.zeros((bm.N_SUBSYSTEMS,), dtype=np.float64)
+        v_sub_cnt = np.zeros((bm.N_SUBSYSTEMS,), dtype=np.int64)
+        v_armd_sum = np.zeros((bm.N_SUBSYSTEMS,), dtype=np.float64)
+        v_armd_cnt = np.zeros((bm.N_SUBSYSTEMS,), dtype=np.int64)
+        v_cf_sum, v_cf_active_mb, v_cf_total_mb = 0.0, 0, 0
+        v_cap_p, v_cap_l, v_cap_v = [], [], []
+        v_preds_val, v_trues_val = [], []
+        v_loss_val_sum, v_loss_val_cnt = 0.0, 0
+        v_win_probs_val, v_win_labels_val = [], []
+        # Calibrate win-return threshold strictly from train split realized MC returns vs binary
+        # `official_outcome > 0` (zero val leak, avoiding false >=1.0 threshold on deity_v4_monotone).
+        win_prob_thresh = 1.5 if v_win_max_eff >= 2.5 else 0.5
+        if outcome_win_t is not None and int(train_idx_t.shape[0]) > 0:
+            tr_mc = mc_returns_t[train_idx_t]
+            tr_win_mask = outcome_win_t[train_idx_t] > 0.5
+            if bool(tr_win_mask.any().item()) and bool((~tr_win_mask).any().item()):
+                tr_win_mean = float(tr_mc[tr_win_mask].mean().item())
+                tr_loss_mean = float(tr_mc[~tr_win_mask].mean().item())
+                if math.isfinite(tr_win_mean) and math.isfinite(tr_loss_mean) and tr_win_mean > tr_loss_mean:
+                    win_prob_thresh = 0.5 * (tr_win_mean + tr_loss_mean)
+        win_sup_dev = model.training_heads.win_supports.to(device=dev)
+        v_plan_loss_sum, v_plan_ent_sum, v_plan_dead_sum, v_plan_ok, v_plan_n = 0.0, 0.0, 0.0, 0, 0
+        v_plan_sp_acc: Optional[float] = None
+        val_idx_eval = sort_val_indices_by_cf_group(val_idx_t, cf_group_id)
+        with torch.no_grad():
+            for s in range(0, int(val_idx_eval.shape[0]), args.minibatch_size):
+                vidx = val_idx_eval[s : s + args.minibatch_size]
+                wrel = _unpack_rel_2bit_gpu(wrel_p[vidx])
+                ppo_vidx = plan_probs_override_t[vidx] if plan_probs_override_t is not None else None
+                with _autocast_ctx(dev, use_bf16):
+                    H_w, mem_n, _ = model.encode_world(
+                        wf[vidx], wt[vidx], wm[vidx], wqr[vidx],
+                        world_rel=wrel, mem_prev=mp[vidx], map_w=map_w,
+                        plan_probs_override=ppo_vidx, use_sdpa=True,
+                    )
+                    v_plan_logits = getattr(model, "_last_plan_logits", None)
+                    lg = model.score_actions(
+                        H_w, wm[vidx], wqr[vidx], af[vidx], aqr[vidx], sid[vidx],
+                        cf[vidx], cv[vidx], cp[vidx], cr[vidx], cm[vidx], map_w=map_w, use_sdpa=True,
+                    )
+                    cr_out = model.compute_critic_and_aux(
+                        H_w, wm[vidx], mem_n, rl_critic_only=True,
+                        include_cap_risk=(cap_risk_label_t is not None and cap_risk_valid_t is not None),
+                        world_summary=getattr(model, "_last_pma_summary", None),
+                    )
+                v_lg_mb = cr_out["v_win_logits"].float()
+                # Evaluate held-out critic metrics against independent realized MC `mc_returns_t`
+                # (NOT self-referential `gae_ret_t` which mixes in `old_val`!).
+                v_mb_loss = hl_gauss_loss(
+                    v_lg_mb,
+                    mc_returns_t[vidx].clamp(v_win_min_eff, v_win_max_eff),
+                    model.training_heads.win_supports,
+                    model.training_heads.win_sigma,
+                )
+                n_vmb = int(vidx.shape[0])
+                v_loss_val_sum += float(v_mb_loss.item()) * float(n_vmb)
+                v_loss_val_cnt += n_vmb
+                v_preds_val.append(cr_out["v_win"].float().cpu().numpy())
+                v_trues_val.append(mc_returns_t[vidx].float().cpu().numpy())
+                if outcome_win_t is not None:
+                    v_probs_mb = F.softmax(v_lg_mb, dim=-1)
+                    p_win_mb = (
+                        v_probs_mb * (win_sup_dev >= win_prob_thresh).float().unsqueeze(0)
+                    ).sum(dim=-1).clamp(0.0, 1.0)
+                    v_win_probs_val.append(p_win_mb.cpu().numpy())
+                    v_win_labels_val.append(outcome_win_t[vidx].cpu().numpy())
+                lg_f = lg.float()
+                lp_all = F.log_softmax(lg_f.masked_fill(~cm[vidx], -1e9), dim=-1)
+                new_lp = lp_all.gather(1, act[vidx].unsqueeze(1)).squeeze(1)
+                step_v_logits = old_logits_ref[vidx] if (is_dual_anchor and old_logits_ref is not None) else ref_logits_anchor[vidx]
+                anc_lg = step_v_logits.float().masked_fill(~cm[vidx], -1e9)
+                anc_p = F.softmax(anc_lg, dim=-1)
+                anc_lp = F.log_softmax(anc_lg, dim=-1)
+                rkl = torch.where(cm[vidx], anc_p * (anc_lp - lp_all), torch.zeros_like(anc_p)).sum(dim=-1).clamp(min=0.0)
+                v_sid_list = sid[vidx].cpu().numpy().tolist()
+                for sid_i, kl_i in zip(v_sid_list, rkl.cpu().numpy().tolist()):
+                    if math.isfinite(kl_i) and 0 <= sid_i < bm.N_SUBSYSTEMS:
+                        v_sub_sum[sid_i] += kl_i
+                        v_sub_cnt[sid_i] += 1
+                if is_dual_anchor:
+                    armd_lg = ref_logits_anchor[vidx].float().masked_fill(~cm[vidx], -1e9)
+                    armd_p = F.softmax(armd_lg, dim=-1)
+                    armd_lp = F.log_softmax(armd_lg, dim=-1)
+                    armd_rkl = torch.where(cm[vidx], armd_p * (armd_lp - lp_all), torch.zeros_like(armd_p)).sum(dim=-1).clamp(min=0.0)
+                    for sid_i, kl_i in zip(v_sid_list, armd_rkl.cpu().numpy().tolist()):
+                        if math.isfinite(kl_i) and 0 <= sid_i < bm.N_SUBSYSTEMS:
+                            v_armd_sum[sid_i] += kl_i
+                            v_armd_cnt[sid_i] += 1
+                if args.cf_rank_coef > 0.0:
+                    v_action_counts = cm[vidx].sum(dim=-1)
+                    cf_valid = (v_action_counts >= 2) & cm[vidx].gather(1, act[vidx].unsqueeze(1)).squeeze(1)
+                    v_cf_mb = float(
+                        compute_ref_normalized_cf_dpo_loss(
+                            new_lp,
+                            ref_chosen_lp[vidx],
+                            cf_group_id[vidx],
+                            cf_scores[vidx],
+                            beta=float(getattr(args, "cf_dpo_beta", DEFAULT_CF_DPO_BETA)),
+                            margin=float(args.cf_rank_margin),
+                            action_counts=v_action_counts,
+                            valid_mask=cf_valid,
+                            score_temp=float(args.cf_rank_temp),
+                        ).item()
+                    )
+                    v_cf_total_mb += 1
+                    if v_cf_mb > 0.0:
+                        v_cf_sum += v_cf_mb
+                        v_cf_active_mb += 1
+                if cap_risk_label_t is not None and cap_risk_valid_t is not None and "cap_risk_20t_logit" in cr_out:
+                    v_cap_p.append(torch.sigmoid(cr_out["cap_risk_20t_logit"].float()).cpu().numpy())
+                    v_cap_l.append(cap_risk_label_t[vidx].cpu().numpy())
+                    v_cap_v.append(cap_risk_valid_t[vidx].cpu().numpy())
+                if (
+                    plan_aux_active
+                    and v_plan_logits is not None
+                    and plan_soft_tgt_t is not None
+                ):
+                    v_pl_q = plan_soft_tgt_t[vidx]
+                    v_pl_cnt = int(v_pl_q.shape[0])
+                    if v_pl_cnt > 0:
+                        v_pl_loss, v_pl_glogp, v_pl_ent, v_pl_dead = compute_grouped_plan_aux_loss(
+                            v_plan_logits, v_pl_q
+                        )
+                        v_plan_loss_sum += float(v_pl_loss.item()) * float(v_pl_cnt)
+                        v_plan_ent_sum += float(v_pl_ent.item()) * float(v_pl_cnt)
+                        v_plan_dead_sum += float(v_pl_dead.item()) * float(v_pl_cnt)
+                        v_plan_ok += int((v_pl_glogp.argmax(dim=-1) == v_pl_q.argmax(dim=-1)).sum().item())
+                        v_plan_n += v_pl_cnt
+            val_sp_ce = None
+            if space_tr is not None and space_tr.N > 0:
+                sp_idx = torch.arange(min(256, space_tr.N), device=dev)
+                sp_lg = space_tr.forward_idx(model, sp_idx, use_bf16=use_bf16, freeze_backbone=False)
+                v_sp_plan_logits = getattr(model, "_last_plan_logits", None)
+                sp_lg = sp_lg.masked_fill(~space_tr.cand_mask[sp_idx], -1e9)
+                v_ch_i = space_tr.chosen_idx[sp_idx]
+                v_ch_v = space_tr.cand_verb[sp_idx].gather(1, v_ch_i.unsqueeze(1))
+                v_ch_p = space_tr.cand_ptr[sp_idx].gather(1, v_ch_i.unsqueeze(1))
+                v_ch_f = space_tr.cand_feat[sp_idx].gather(1, v_ch_i.unsqueeze(1).unsqueeze(2).expand(-1, 1, space_tr.cand_feat.shape[-1]))
+                v_same = (
+                    space_tr.cand_mask[sp_idx]
+                    & (space_tr.cand_verb[sp_idx] == v_ch_v)
+                    & (space_tr.cand_ptr[sp_idx] == v_ch_p)
+                    & ((space_tr.cand_feat[sp_idx] - v_ch_f).abs().amax(dim=-1) < 1e-4)
+                ).scatter(1, v_ch_i.unsqueeze(1), True)
+                val_sp_ce = round(float((torch.logsumexp(sp_lg, dim=-1) - torch.logsumexp(sp_lg.masked_fill(~v_same, -1e9), dim=-1)).mean().item()), 5)
+                if plan_aux_active and v_sp_plan_logits is not None:
+                    v_sp_q = build_space_plan_soft_targets_torch(space_tr.world_feat[sp_idx, 0, :])
+                    _, v_sp_glogp, _, _ = compute_grouped_plan_aux_loss(v_sp_plan_logits, v_sp_q)
+                    sp_mask = v_sp_q.argmax(dim=-1) == PLAN_GROUP_SPACE_CLOSING
+                    if bool(sp_mask.any().item()):
+                        v_plan_sp_acc = round(
+                            float((v_sp_glogp.argmax(dim=-1)[sp_mask] == PLAN_GROUP_SPACE_CLOSING).float().mean().item()),
+                            5,
+                        )
+                    else:
+                        v_plan_sp_acc = None
+        v_drift = {i: round(float(v_sub_sum[i] / v_sub_cnt[i]), 6) for i in range(bm.N_SUBSYSTEMS) if v_sub_cnt[i] > 0}
+        v_armd_drift = (
+            {i: round(float(v_armd_sum[i] / v_armd_cnt[i]), 6) for i in range(bm.N_SUBSYSTEMS) if v_armd_cnt[i] > 0}
+            if is_dual_anchor
+            else {}
+        )
+        v_cap_auroc = None
+        if v_cap_p:
+            v_cm = compute_binary_calibration_metrics(np.concatenate(v_cap_p), np.concatenate(v_cap_l), np.concatenate(v_cap_v))
+            if math.isfinite(v_cm["auroc"]):
+                v_cap_auroc = round(float(v_cm["auroc"]), 5)
+        val_ev_val = (
+            round(float(compute_explained_variance(np.concatenate(v_preds_val), np.concatenate(v_trues_val))), 5)
+            if v_preds_val
+            else None
+        )
+        val_v_loss_val = round(float(v_loss_val_sum / float(v_loss_val_cnt)), 5) if v_loss_val_cnt > 0 else None
+        val_win_brier_val = (
+            round(
+                float(np.mean((np.concatenate(v_win_probs_val) - np.concatenate(v_win_labels_val)) ** 2)),
+                5,
+            )
+            if v_win_probs_val
+            else None
+        )
+        offline_val = {
+            "n_val": int(val_idx_t.shape[0]),
+            "val_explained_variance": val_ev_val,
+            "val_v_loss": val_v_loss_val,
+            "val_win_brier": val_win_brier_val,
+            "val_win_prob_thresh": round(float(win_prob_thresh), 4) if v_win_probs_val else None,
+            "val_cap_risk_auroc": v_cap_auroc,
+            "val_cf_rank_loss": (
+                round(v_cf_sum / float(v_cf_active_mb), 5)
+                if v_cf_active_mb > 0
+                else (0.0 if v_cf_total_mb > 0 else None)
+            ),
+            "val_cf_active_mb_frac": (
+                round(float(v_cf_active_mb) / float(v_cf_total_mb), 5)
+                if v_cf_total_mb > 0
+                else None
+            ),
+            "val_cap_risk_20t_auroc": v_cap_auroc,
+            "val_space_ce": val_sp_ce,
+            "val_max_sub_kl": round(max(v_drift.values()), 6) if v_drift else 0.0,
+            "val_mean_sub_kl": round(float(sum(v_drift.values()) / max(1, len(v_drift))), 6) if v_drift else 0.0,
+            "val_sub_kl_12": v_drift.get(SUB_DIPLOMACY_PROACTIVE_ID),
+            "sub_kl_12": v_drift.get(SUB_DIPLOMACY_PROACTIVE_ID),
+            "val_policy_drift_by_subsystem": v_drift,
+        }
+        if is_dual_anchor:
+            offline_val["val_armd_sub_kl_1"] = v_armd_drift.get(SUB_CITY_PRODUCTION_ID)
+            offline_val["val_armd_sub_kl_12"] = v_armd_drift.get(SUB_DIPLOMACY_PROACTIVE_ID)
+            offline_val["val_armd_mean_sub_kl"] = (
+                round(float(sum(v_armd_drift.values()) / max(1, len(v_armd_drift))), 6)
+                if v_armd_drift
+                else 0.0
+            )
+            offline_val["val_armd_policy_drift_by_subsystem"] = v_armd_drift
+        if plan_aux_active:
+            v_pl_loss_val = round(v_plan_loss_sum / float(v_plan_n), 5) if v_plan_n > 0 else None
+            v_pl_ent_val = round(v_plan_ent_sum / float(v_plan_n), 5) if v_plan_n > 0 else None
+            v_pl_dead_val = round(v_plan_dead_sum / float(v_plan_n), 5) if v_plan_n > 0 else None
+            v_pl_acc_val = round(float(v_plan_ok) / float(v_plan_n), 5) if v_plan_n > 0 else None
+            offline_val["plan_aux_loss"] = v_pl_loss_val
+            offline_val["plan_entropy"] = v_pl_ent_val
+            offline_val["plan_dead_slot_mass"] = v_pl_dead_val
+            offline_val["plan_regime_acc"] = v_pl_acc_val
+            offline_val["val_plan_aux_loss"] = v_pl_loss_val
+            offline_val["val_plan_entropy"] = v_pl_ent_val
+            offline_val["val_plan_dead_slot_mass"] = v_pl_dead_val
+            offline_val["val_plan_regime_acc"] = v_pl_acc_val
+            if v_plan_sp_acc is not None:
+                offline_val["val_plan_space_acc"] = v_plan_sp_acc
+        print(f"[bnw-rl-train] offline_val={offline_val}", flush=True)
+
     out_p.parent.mkdir(parents=True, exist_ok=True)
     export_cvfc_binary(model, out_p)
+    save_sidecar_arg = str(getattr(args, "save_critic_sidecar", "") or "").strip()
+    out_critic_sidecar = Path(save_sidecar_arg) if save_sidecar_arg else critic_sidecar_path(out_p)
+    save_critic_sidecar(model, out_critic_sidecar)
+    eff_rho_bar_rep = (
+        float(args.vtrace_rho_bar)
+        if getattr(args, "vtrace_rho_bar", None) is not None
+        else (1.2 if args.use_behavior_logp else None)
+    )
     rep = {
         "run_id": run_id,
         "trace_id": trace_id,
+        "anchor_mode": resolved_anchor_mode,
+        "effective_anchor_cvfc": ref_path,
+        "same_anchor_as_init": same_ref_as_init,
+        "frozen_anchor_cvfc": (
+            frozen_anchor_path
+            if is_dual_anchor
+            else (str(anchor_info["frozen_ref_path"]) if anchor_info.get("frozen_ref_path") is not None else None)
+        ),
+        "dual_anchor_sub12_coef": dual_anchor_sub12_coef,
+        "dual_anchor_sub1_peace_coef": dual_anchor_sub1_peace_coef,
+        "old_logp_source": old_lp_source,
+        "behavior_old_lp_frac": round(float(beh_lp_frac), 5),
+        "behavior_old_lp_stats": beh_logp_stats,
+        "has_behavior_temp": has_behavior_temp,
+        "behavior_temp_mean": round(float(behavior_temp_mean), 5),
+        "step0_approx_kl": round(float(step0_approx_kl), 6),
+        "step0_clip_fraction": round(float(step0_clip_fraction), 5),
+        "plan_probs_override_active": bool(plan_probs_override_t is not None),
+        "plan_probs_override_frac": round(float(plan_probs_override_frac), 5),
+        "v_win_min": round(float(v_win_min_eff), 4),
+        "v_win_max": round(float(v_win_max_eff), 4),
+        "v_win_clamped_frac": round(float(v_win_clamped_frac), 6),
+        "init_critic_sidecar": critic_sidecar_info.get("path"),
+        "critic_sidecar_loaded": bool(critic_sidecar_info.get("loaded", False)),
+        "out_critic_sidecar": str(out_critic_sidecar),
+        "val_explained_variance": (offline_val["val_explained_variance"] if offline_val is not None else None),
+        "val_v_loss": (offline_val["val_v_loss"] if offline_val is not None else None),
+        "val_win_brier": (offline_val["val_win_brier"] if offline_val is not None else None),
+        "val_cap_risk_auroc": (offline_val["val_cap_risk_auroc"] if offline_val is not None else None),
+        "vtrace_rho_bar": eff_rho_bar_rep,
+        "advantage_mode": adv_mode,
+        "gamma_turn": gamma_turn_eff,
+        "gae_lambda": gae_lambda_eff,
+        "cf_dpo_beta": float(getattr(args, "cf_dpo_beta", DEFAULT_CF_DPO_BETA)),
+        "sub12_kl_mult": sub12_kl_mult,
+        "threat_kl_peace_mult": threat_kl_peace_mult,
+        "peace_kl_anchor_subsystems": list(PEACE_KL_ANCHOR_SUBSYSTEMS),
+        "plan_pg_coef": plan_pg_coef,
+        "plan_pg_smdp": plan_pg_smdp,
+        "plan_smdp_stats": plan_smdp_stats,
         "n_samples": N,
         "unique_decisions": unique_decisions,
         "optimizer_samples": cum_optimizer_samples,
@@ -2393,7 +4624,21 @@ def cmd_train(args: argparse.Namespace) -> int:
         "out_cvfc": str(out_p),
         "metrics_jsonl": str(metrics_jsonl_path),
         "last_epoch": stats_last,
+        "offline_val": offline_val,
     }
+    if is_dual_anchor:
+        rep["val_max_sub_kl"] = (
+            offline_val["val_max_sub_kl"] if offline_val is not None else stats_last.get("max_sub_kl")
+        )
+        rep["val_armd_sub_kl_1"] = (
+            offline_val["val_armd_sub_kl_1"] if offline_val is not None else stats_last.get("armd_sub_kl_1")
+        )
+        rep["val_armd_sub_kl_12"] = (
+            offline_val["val_armd_sub_kl_12"] if offline_val is not None else stats_last.get("armd_sub_kl_12")
+        )
+        rep["val_armd_mean_sub_kl"] = (
+            offline_val["val_armd_mean_sub_kl"] if offline_val is not None else stats_last.get("armd_mean_sub_kl")
+        )
     if args.metrics_json:
         mp_out = Path(args.metrics_json)
         mp_out.parent.mkdir(parents=True, exist_ok=True)
@@ -2417,8 +4662,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     c.add_argument("--temp", type=float, default=0.20)
     c.add_argument("--temp-schedule", default="", help="Optional comma-separated per-rep CRN temperature schedule (e.g. 0.15,0.25,0.35,0.45)")
     c.add_argument("--macro-eps", type=float, default=0.0, help="CIV5_FC_MACRO_EPS exploration on macro subsystems (keep 0.0 unless V-Trace IS enabled)")
-    c.add_argument("--reward-mode", choices=("default", "non_time_v2"), default="default", help="default vs non_time_v2 (kills Wonder-padded Time wins, rewards fast Space/Non-Time wins)")
-    c.add_argument("--gamma-turn", type=float, default=0.992)
+    c.add_argument("--reward-mode", choices=("default", "non_time_v2", "deity_v3", "deity_v4_monotone"), default="default", help="default vs non_time_v2 vs deity_v3 vs deity_v4_monotone (strictly monotone survival-first reward)")
+    c.add_argument("--gamma-turn", type=float, default=DEFAULT_GAMMA_TURN, help="Per-turn discount factor (default 0.9985 retains 61.9%% Turn-1 credit over 320 turns)")
     c.add_argument("--unit-keep-prob", type=float, default=0.12)
     c.add_argument("--micro-keep-prob", type=float, default=0.10, help="Subsample rate for repetitive CITIZENS(2)/SETTLER_WORKER(9)/DIPLO_PRO(12) so macro gets 8x more gradient share")
     c.add_argument("--max-samples", type=int, default=90000)
@@ -2430,6 +4675,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     t = sub.add_parser("train")
     t.add_argument("--init-cvfc", required=True)
     t.add_argument("--ref-cvfc", default="")
+    t.add_argument("--prev-cvfc", default="", help="Optional previous-wave pi_{k-1} checkpoint for --anchor-mode moving_prev/dual_anchor (defaults to --init-cvfc)")
+    t.add_argument(
+        "--anchor-mode",
+        choices=(*VALID_ANCHOR_MODES, "arm_d"),
+        default="frozen_ref",
+        help="Trust-region KL/CF-DPO anchor mode: frozen_ref (or alias arm_d), moving_prev (anchors to prev_cvfc/init_cvfc), or dual_anchor (moving pi_{k-1} general KL + frozen ref_cvfc KL on SUB 12 & peace-gated SUB 1)",
+    )
+    t.add_argument(
+        "--dual-anchor-sub12-coef",
+        type=float,
+        default=DEFAULT_DUAL_ANCHOR_SUB12_COEF,
+        help="Per-subsystem masked-mean frozen ref_cvfc symmetric-KL weight on SUB 12 (unconditional) under --anchor-mode dual_anchor (default 0.40; recommended 0.12-0.40)",
+    )
+    t.add_argument(
+        "--dual-anchor-sub1-peace-coef",
+        type=float,
+        default=DEFAULT_DUAL_ANCHOR_SUB1_PEACE_COEF,
+        help="Per-subsystem masked-mean frozen ref_cvfc peace-gated symmetric-KL weight *(1 - p_threat) on SUB 1 under --anchor-mode dual_anchor (default 0.20; recommended 0.08-0.20)",
+    )
     t.add_argument("--rl-batch", required=True, help="Comma-separated .npz real-BNW RL batch path(s)")
     t.add_argument("--preserve-bank", default="")
     t.add_argument("--preserve-coef", type=float, default=0.50)
@@ -2446,16 +4710,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     t.add_argument("--clip-eps", type=float, default=0.15)
     t.add_argument("--ent-coef", type=float, default=0.005)
     t.add_argument("--vf-coef", type=float, default=0.5, help="Value head loss weight lambda_2")
+    t.add_argument("--gamma-turn", type=float, default=DEFAULT_GAMMA_TURN, help="Per-turn GAE discount factor when turn_reward & done are present (default 0.9985)")
+    t.add_argument("--gae-lambda", type=float, default=DEFAULT_GAE_LAMBDA, help="Per-turn GAE(lambda) trace decay when turn_reward & done are present (default 0.95)")
     t.add_argument("--cap-risk-aux-coef", type=float, default=0.0, help="Weight for training-only right-censored capital_captured_within_20t auxiliary BCE loss (0.0 disables)")
+    t.add_argument("--plan-aux-coef", type=float, default=0.0, help="Weight for dead-slot-aligned 7-group [PLAN] soft multi-regime routing aux loss + load-balance regularizer (0.0 disables; recommended 0.08)")
+    t.add_argument("--plan-pg-coef", type=float, default=0.0, help="Weight for direct turn-level [PLAN] policy-gradient loss via recurrent_plan.compute_plan_pg_loss (0.0 disables)")
+    t.add_argument("--plan-pg-ent-coef", type=float, default=0.01, help="Entropy bonus coefficient inside compute_plan_pg_loss when --plan-pg-coef > 0")
+    t.add_argument("--plan-pg-smdp", action="store_true", help="Use SMDP option-level [PLAN] returns & revision-boundary masking via compute_smdp_plan_advantages")
+    t.add_argument("--plan-commit-interval", type=int, default=10, help="Fallback [PLAN] commit interval (turns) for SMDP boundary detection when plan_probs is absent or EMA mode")
+    t.add_argument("--plan-smdp-lambda", type=float, default=0.0, help="SMDP option-level GAE lambda_opt (default 0.0 = exact 1-option SMDP TD return)")
     t.add_argument("--cf-rank-coef", type=float, default=0.0, help="Counterfactual ranking distillation weight lambda_1 (0.0 disables)")
+    t.add_argument("--cf-dpo-beta", type=float, default=DEFAULT_CF_DPO_BETA, help="Inverse temperature beta for K-invariant reference-normalized CF-DPO loss (default 0.25)")
     t.add_argument("--cf-rank-temp", type=float, default=0.25, help="Temperature tau for counterfactual pairwise weights sigmoid((s_i - s_j)/tau)")
     t.add_argument("--cf-rank-margin", type=float, default=0.0, help="Minimum score margin s_i > s_j + margin for counterfactual ranking pairs")
     t.add_argument("--ema-kl-coef", type=float, default=0.0, help="Moving R-NaD KL magnet to init_model on the current real-BNW batch (prevents drift without stale v20 anchor)")
-    t.add_argument("--use-behavior-logp", action="store_true", help="Apply V-Trace IS weight exp(old_lp - behavior_logp) to protect against high-temp/macro-eps off-policy noise")
+    t.add_argument("--use-behavior-logp", action="store_true", help="Validate and use exact recorded C++ behavior old_logp with V-Trace IS truncation")
+    t.add_argument("--vtrace-rho-bar", type=float, default=None, help="Optional V-Trace importance ratio truncation cap rho_bar (default None; 1.2 when --use-behavior-logp is set)")
     t.add_argument("--adaptive-kl", action="store_true", help="Enable AdaptiveKLController to adjust preserve/ema KL beta after each epoch")
     t.add_argument("--target-kl", type=float, default=None, help="Target KL (default 0.02 with --adaptive-kl, 0.03 otherwise)")
     t.add_argument("--kl-min", type=float, default=0.02, help="Lower floor on KL beta when --adaptive-kl is enabled")
     t.add_argument("--kl-max", type=float, default=1.0, help="Upper ceiling on KL beta when --adaptive-kl is enabled")
+    t.add_argument("--max-sub-kl-stop", type=float, default=0.05, help="Per-subsystem KL early-stop/rollback ceiling (default 0.05; raise to 0.10-0.14 for v23_interface=1 SUB 13 / moving_prev basin escape)")
+    t.add_argument("--sub-balance-alpha", type=float, default=0.0, help="Inverse-frequency per-subsystem PG balancing exponent (e.g. 0.50 stops SUB 1/8 drowning SUB 2/5/6/14)")
+    t.add_argument("--sub-kl-balance", action="store_true", help="Per-subsystem adaptive KL multiplier clamping drifting subsystems while freeing starved macro subsystems")
+    t.add_argument("--threat-kl-peace-mult", type=float, default=1.0, help="Peaceful-state KL anchor multiplier on SUB 1/3/8/11/12 (econ, units & SUB_DIPLOMACY_PROACTIVE) using cap_risk_20t threat probability")
+    t.add_argument("--threat-kl-threat-mult", type=float, default=1.0, help="Threatened-state KL anchor multiplier using cap_risk_20t threat probability")
+    t.add_argument("--sub12-kl-mult", type=float, default=1.0, help="Static reference-KL multiplier on SUB 12 (SUB_DIPLOMACY_PROACTIVE) decisions (e.g. 4.0 to keep val_policy_drift_by_subsystem[12] <= 0.02 even when --space-coef 0)")
+    t.add_argument("--val-frac", type=float, default=0.0, help="Map-grouped held-out validation fraction (e.g. 0.10) for offline variant ranking")
+    t.add_argument("--v-win-min", type=float, default=DEFAULT_RL_V_WIN_MIN, help="Lower bound of V_win HL-Gauss critic supports (default -1.0; covers early deaths & Space wins)")
+    t.add_argument("--v-win-max", type=float, default=DEFAULT_RL_V_WIN_MAX, help="Upper bound of V_win HL-Gauss critic supports (default 3.3; 0%% clamping up to deity_v4_monotone theoretical max 3.25)")
+    t.add_argument("--init-critic-sidecar", default="", help="Optional .critic.pt sidecar to initialize persistent critic/aux heads (auto-detects sibling <init-cvfc>.critic.pt when omitted)")
+    t.add_argument("--save-critic-sidecar", default="", help="Optional output path for persistent critic/aux heads sidecar (defaults to sibling <out-cvfc>.critic.pt)")
     t.add_argument("--freeze-backbone", action="store_true")
     t.add_argument("--out-cvfc", required=True)
     t.add_argument("--metrics-json", default="")

@@ -58,8 +58,15 @@ struct EmpireEnvCaches {
     int feat_schema_ver;
     int use_tech_dag;
     int use_policy_feats;
+    int v25_naval_econ;
+    int v25_safe_emerg_ss;
 
-    EmpireEnvCaches() : feat_schema_ver(-1), use_tech_dag(-1), use_policy_feats(-1) {}
+    EmpireEnvCaches()
+        : feat_schema_ver(-1),
+          use_tech_dag(-1),
+          use_policy_feats(-1),
+          v25_naval_econ(-1),
+          v25_safe_emerg_ss(-1) {}
 };
 
 inline EmpireEnvCaches& GetEmpireEnvCaches() {
@@ -69,9 +76,35 @@ inline EmpireEnvCaches& GetEmpireEnvCaches() {
 
 inline void ResetEnvCachesForFork() {
     EmpireEnvCaches& c = GetEmpireEnvCaches();
-    c.feat_schema_ver  = -1;
-    c.use_tech_dag     = -1;
-    c.use_policy_feats = -1;
+    c.feat_schema_ver   = -1;
+    c.use_tech_dag      = -1;
+    c.use_policy_feats  = -1;
+    c.v25_naval_econ    = -1;
+    c.v25_safe_emerg_ss = -1;
+}
+
+inline bool IsV25NavalEconEnabled() {
+    int& s_v25 = GetEmpireEnvCaches().v25_naval_econ;
+    if (s_v25 < 0) {
+        const char* ev = std::getenv("CIV5_FC_V25_NAVAL_ECON");
+        s_v25 = (ev != NULL && ev[0] != '\0' &&
+                 std::strcmp(ev, "0") != 0 &&
+                 std::strcmp(ev, "false") != 0 &&
+                 std::strcmp(ev, "FALSE") != 0) ? 1 : 0;
+    }
+    return s_v25 != 0;
+}
+
+inline bool IsV25SafeEmergSSEnabled() {
+    int& s_flag = GetEmpireEnvCaches().v25_safe_emerg_ss;
+    if (s_flag < 0) {
+        const char* ev = std::getenv("CIV5_FC_V25_SAFE_EMERG_SS");
+        s_flag = (ev != NULL && ev[0] != '\0' &&
+                  std::strcmp(ev, "0") != 0 &&
+                  std::strcmp(ev, "false") != 0 &&
+                  std::strcmp(ev, "FALSE") != 0) ? 1 : 0;
+    }
+    return s_flag != 0;
 }
 
 // Explicitly versioned pure-factual candidate feature schema (CIV5_FC_FEAT_SCHEMA=2 default in v18;
@@ -146,6 +179,8 @@ struct EmpireProdSummary {
     int   total_prod_pt;
     bool  is_unhappy;
     bool  is_very_unhappy;
+    int   num_work_boats;
+    bool  has_coastal_city;
 
     EmpireProdSummary()
         : num_cities(0),
@@ -168,7 +203,9 @@ struct EmpireProdSummary {
           excess_happiness(0),
           total_prod_pt(0),
           is_unhappy(false),
-          is_very_unhappy(false) {}
+          is_very_unhappy(false),
+          num_work_boats(0),
+          has_coastal_city(false) {}
 };
 
 inline EmpireProdSummary CollectEmpireSummary(CvPlayer& kPlayer) {
@@ -189,6 +226,7 @@ inline EmpireProdSummary CollectEmpireSummary(CvPlayer& kPlayer) {
     int iCityLoop = 0;
     for (const CvCity* pCity = kPlayer.firstCity(&iCityLoop); pCity != NULL; pCity = kPlayer.nextCity(&iCityLoop)) {
         s.total_prod_pt += pCity->getYieldRateTimes100(YIELD_PRODUCTION) / 100;
+        if (pCity->isCoastal()) s.has_coastal_city = true;
         if (pCity->getOrderQueueLength() > 0) {
             const UnitTypes eProdUnit = pCity->getProductionUnit();
             if (eProdUnit != NO_UNIT) {
@@ -196,6 +234,8 @@ inline EmpireProdSummary CollectEmpireSummary(CvPlayer& kPlayer) {
                 if (pkUnit != NULL) {
                     if (pkUnit->IsFound()) ++s.num_settlers;
                     if (pkUnit->GetWorkRate() > 0 && pkUnit->GetDomainType() == DOMAIN_LAND) ++s.num_workers;
+                    if (pkUnit->GetWorkRate() > 0 && pkUnit->GetDomainType() == DOMAIN_SEA &&
+                        pkUnit->GetCombat() == 0 && pkUnit->GetRangedCombat() == 0) ++s.num_work_boats;
                     if (pkUnit->IsTrade()) ++s.num_trade_units_total;
                     if (pkUnit->GetDefaultUnitAIType() == UNITAI_CITY_BOMBARD) ++s.num_siege_units;
                 }
@@ -208,6 +248,7 @@ inline EmpireProdSummary CollectEmpireSummary(CvPlayer& kPlayer) {
         if (pUnit->IsDead() || pUnit->isDelayedDeath()) continue;
         if (pUnit->isFound()) ++s.num_settlers;
         if (pUnit->IsWork() && !pUnit->IsCombatUnit() && pUnit->getDomainType() == DOMAIN_LAND && !pUnit->IsGreatPerson()) ++s.num_workers;
+        if (pUnit->IsWork() && !pUnit->IsCombatUnit() && pUnit->getDomainType() == DOMAIN_SEA && !pUnit->IsGreatPerson()) ++s.num_work_boats;
         if (pUnit->isTrade() && !pUnit->IsAutomated() && pUnit->GetAutomateType() != AUTOMATE_TRADE) ++s.num_trade_units_total;
         if (pUnit->IsCombatUnit()) {
             ++s.num_combat_units;
@@ -420,6 +461,10 @@ struct TechUnlockProfile {
     float unlocks_spaceship;
     float unlocks_trade;
     float prereq_fanout;
+    float unlocks_embark;
+    float unlocks_sea_food;
+    float unlocks_sea_prod;
+    float unlocks_sea_trade;
 
     TechUnlockProfile()
         : unlocks_science(0.0f),
@@ -430,7 +475,11 @@ struct TechUnlockProfile {
           unlocks_wonder(0.0f),
           unlocks_spaceship(0.0f),
           unlocks_trade(0.0f),
-          prereq_fanout(0.0f) {}
+          prereq_fanout(0.0f),
+          unlocks_embark(0.0f),
+          unlocks_sea_food(0.0f),
+          unlocks_sea_prod(0.0f),
+          unlocks_sea_trade(0.0f) {}
 };
 
 struct TechUnlockTable {
@@ -504,6 +553,15 @@ inline const TechUnlockTable& GetTechUnlockTable() {
         if (pkB->GetHappiness() > 0 || pkB->GetUnmoddedHappiness() > 0 || pkB->IsNoOccupiedUnhappiness()) {
             p.unlocks_happiness = 1.0f;
         }
+        if (pkB->GetSeaPlotYieldChange(YIELD_FOOD) > 0 || pkB->GetSeaResourceYieldChange(YIELD_FOOD) > 0) {
+            p.unlocks_sea_food = 1.0f;
+        }
+        if (pkB->GetSeaPlotYieldChange(YIELD_PRODUCTION) > 0 || pkB->GetSeaResourceYieldChange(YIELD_PRODUCTION) > 0) {
+            p.unlocks_sea_prod = 1.0f;
+        }
+        if (pkB->AllowsWaterRoutes() || pkB->GetTradeRouteSeaDistanceModifier() > 0) {
+            p.unlocks_sea_trade = 1.0f;
+        }
     }
 
     // Single O(U) pass: units unlocked by each tech.
@@ -519,6 +577,9 @@ inline const TechUnlockTable& GetTechUnlockTable() {
         }
         if (pkU->IsTrade()) {
             p.unlocks_trade = 1.0f;
+            if (pkU->GetDomainType() == DOMAIN_SEA) {
+                p.unlocks_sea_trade = 1.0f;
+            }
         }
         if (pkU->GetCombat() > 0 || pkU->GetRangedCombat() > 0) {
             p.unlocks_military = 1.0f;
@@ -542,6 +603,9 @@ inline const TechUnlockTable& GetTechUnlockTable() {
     for (int t = 0; t < nTechs; ++t) {
         const CvTechEntry* pkT = GC.getTechInfo(static_cast<TechTypes>(t));
         if (pkT == NULL) continue;
+        if (pkT->IsAllowsEmbarking() || pkT->IsEmbarkedAllWaterPassage()) {
+            s_table.profiles[static_cast<size_t>(t)].unlocks_embark = 1.0f;
+        }
         for (int k = 0; k < nAndPrereqs; ++k) {
             const int pre = pkT->GetPrereqAndTechs(k);
             if (pre < 0 || pre >= nTechs) continue;
@@ -608,6 +672,10 @@ inline TechUnlockProfile AnalyzeTechUnlocksWithDag(TechTypes eTech, const CvTeam
         if (u1.unlocks_spaceship * 0.50f > base.unlocks_spaceship) base.unlocks_spaceship = u1.unlocks_spaceship * 0.50f;
         if (u1.unlocks_military * 0.50f > base.unlocks_military) base.unlocks_military = u1.unlocks_military * 0.50f;
         if (u1.unlocks_prod * 0.50f > base.unlocks_prod) base.unlocks_prod = u1.unlocks_prod * 0.50f;
+        if (u1.unlocks_embark * 0.50f > base.unlocks_embark) base.unlocks_embark = u1.unlocks_embark * 0.50f;
+        if (u1.unlocks_sea_food * 0.50f > base.unlocks_sea_food) base.unlocks_sea_food = u1.unlocks_sea_food * 0.50f;
+        if (u1.unlocks_sea_prod * 0.50f > base.unlocks_sea_prod) base.unlocks_sea_prod = u1.unlocks_sea_prod * 0.50f;
+        if (u1.unlocks_sea_trade * 0.50f > base.unlocks_sea_trade) base.unlocks_sea_trade = u1.unlocks_sea_trade * 0.50f;
 
         const std::vector<int>& edges2 = tbl.out_edges[static_cast<size_t>(h1)];
         for (size_t i2 = 0; i2 < edges2.size(); ++i2) {
@@ -618,6 +686,10 @@ inline TechUnlockProfile AnalyzeTechUnlocksWithDag(TechTypes eTech, const CvTeam
             if (u2.unlocks_science * 0.25f > base.unlocks_science) base.unlocks_science = u2.unlocks_science * 0.25f;
             if (u2.unlocks_spaceship * 0.25f > base.unlocks_spaceship) base.unlocks_spaceship = u2.unlocks_spaceship * 0.25f;
             if (u2.unlocks_military * 0.25f > base.unlocks_military) base.unlocks_military = u2.unlocks_military * 0.25f;
+            if (u2.unlocks_embark * 0.25f > base.unlocks_embark) base.unlocks_embark = u2.unlocks_embark * 0.25f;
+            if (u2.unlocks_sea_food * 0.25f > base.unlocks_sea_food) base.unlocks_sea_food = u2.unlocks_sea_food * 0.25f;
+            if (u2.unlocks_sea_prod * 0.25f > base.unlocks_sea_prod) base.unlocks_sea_prod = u2.unlocks_sea_prod * 0.25f;
+            if (u2.unlocks_sea_trade * 0.25f > base.unlocks_sea_trade) base.unlocks_sea_trade = u2.unlocks_sea_trade * 0.25f;
         }
     }
     return base;
@@ -718,6 +790,61 @@ inline PolicyEffectSummary SummarizePolicyEffects(const CvPolicyEntry* pkPol) {
 
     s.freebies = static_cast<float>(freeTechs + freePols + freeGPs + freeSettlers + freeWorkers + freeOtherUnits) +
                  0.5f * static_cast<float>(freeFoodBldgs + freeCultBldgs);
+
+    if (CivFC::GetConfig().v23_interface) {
+        // V23 env-gated factual policy completeness (100% no-op when CIV5_FC_V23_INTERFACE is unset):
+        // Expose building-class yields/modifiers/happiness, spaceship part hurry/purchase,
+        // specialist & improvement bonuses so tenets like Space Procurements, Spaceflight Pioneers,
+        // Worker's Faculties, Free Thought, Academy of Sciences, and Universal Suffrage are distinct!
+        float bcSci = 0.0f, bcFood = 0.0f, bcProdGold = 0.0f, bcHap = 0.0f, bcCult = 0.0f;
+        const int nBC = GC.getNumBuildingClassInfos();
+        for (int bc = 0; bc < nBC; ++bc) {
+            bcSci += 0.60f * static_cast<float>(std::max(0, pkPol->GetBuildingClassYieldModifiers(bc, YIELD_SCIENCE))) +
+                     2.50f * static_cast<float>(std::max(0, pkPol->GetBuildingClassYieldChanges(bc, YIELD_SCIENCE)));
+            bcFood += 0.40f * static_cast<float>(std::max(0, pkPol->GetBuildingClassYieldModifiers(bc, YIELD_FOOD))) +
+                      2.00f * static_cast<float>(std::max(0, pkPol->GetBuildingClassYieldChanges(bc, YIELD_FOOD)));
+            bcProdGold += 0.50f * static_cast<float>(std::max(0, pkPol->GetBuildingClassYieldModifiers(bc, YIELD_PRODUCTION))) +
+                          2.00f * static_cast<float>(std::max(0, pkPol->GetBuildingClassYieldChanges(bc, YIELD_PRODUCTION))) +
+                          0.12f * static_cast<float>(std::max(0, pkPol->GetBuildingClassProductionModifier(bc))) +
+                          0.30f * static_cast<float>(std::max(0, pkPol->GetBuildingClassYieldModifiers(bc, YIELD_GOLD))) +
+                          1.50f * static_cast<float>(std::max(0, pkPol->GetBuildingClassYieldChanges(bc, YIELD_GOLD)));
+            bcHap += 2.00f * static_cast<float>(std::max(0, pkPol->GetBuildingClassHappiness(bc)));
+            bcCult += 1.50f * static_cast<float>(std::max(0, pkPol->GetBuildingClassYieldChanges(bc, YIELD_CULTURE))) +
+                      1.00f * static_cast<float>(std::max(0, pkPol->GetBuildingClassYieldChanges(bc, YIELD_FAITH)));
+        }
+
+        // Improvement yield changes (e.g., Free Thought Trading Posts +1 Sci, Five-Year Plan Mines/Quarries +1 Prod)
+        const int nImp = GC.getNumImprovementInfos();
+        for (int imp = 0; imp < nImp; ++imp) {
+            bcSci      += 4.0f * static_cast<float>(std::max(0, pkPol->GetImprovementYieldChanges(imp, YIELD_SCIENCE)));
+            bcFood     += 3.0f * static_cast<float>(std::max(0, pkPol->GetImprovementYieldChanges(imp, YIELD_FOOD)));
+            bcProdGold += 3.0f * static_cast<float>(std::max(0, pkPol->GetImprovementYieldChanges(imp, YIELD_PRODUCTION))) +
+                          2.0f * static_cast<float>(std::max(0, pkPol->GetImprovementYieldChanges(imp, YIELD_GOLD)));
+            bcCult     += 2.0f * static_cast<float>(std::max(0, pkPol->GetImprovementYieldChanges(imp, YIELD_CULTURE)));
+        }
+
+        // Spaceship victory enablers (Space Procurements / Spaceflight Pioneers)
+        const float ssPurchase = pkPol->IsEnablesSSPartPurchase() ? 18.0f : 0.0f;
+        const float ssHurry    = pkPol->IsEnablesSSPartHurry() ? 18.0f : 0.0f;
+
+        // Specialist & Great Engineer / purchase-cost modifiers (Universal Suffrage, Civil Society, Skyscrapers, Scholasticism)
+        const int specFood = std::max(0, pkPol->GetSpecialistExtraYield(YIELD_FOOD));
+        const int specProd = std::max(0, pkPol->GetSpecialistExtraYield(YIELD_PRODUCTION));
+        const int specGold = std::max(0, pkPol->GetSpecialistExtraYield(YIELD_GOLD));
+        const int specCult = std::max(0, pkPol->GetSpecialistExtraYield(YIELD_CULTURE));
+        const int geRate   = std::max(0, pkPol->GetGreatEngineerRateModifier());
+        const int bldgPurchDisc = std::max(0, -pkPol->GetBuildingPurchaseCostModifier());
+        const int unitPurchDisc = std::max(0, -pkPol->GetUnitPurchaseCostModifier());
+
+        s.sci            += bcSci + ssPurchase + ssHurry + (pkPol->IsMinorScienceAllies() ? 10.0f : 0.0f);
+        s.growth         += bcFood + 5.0f * static_cast<float>(specFood) + (pkPol->IsHalfSpecialistFood() ? 10.0f : 0.0f);
+        s.prod_gold      += bcProdGold + 6.0f * static_cast<float>(specProd) + 4.0f * static_cast<float>(specGold) +
+                            0.25f * static_cast<float>(geRate) +
+                            0.35f * static_cast<float>(bldgPurchDisc) +
+                            0.40f * (ssPurchase + ssHurry);
+        s.hap            += bcHap + (pkPol->IsHalfSpecialistUnhappiness() ? 6.0f : 0.0f);
+        s.mil_faith_cult += bcCult + 4.0f * static_cast<float>(specCult) + 0.30f * static_cast<float>(unitPurchDisc);
+    }
     return s;
 }
 
@@ -929,7 +1056,14 @@ inline void RunResearch(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
 
             const int cost = std::max(1, pTechs->GetResearchCost(eTech));
             const int era  = pkTech->GetEra();
-            const empire_detail::TechUnlockProfile u = empire_detail::AnalyzeTechUnlocksWithDag(eTech, pTeamTechs);
+            empire_detail::TechUnlockProfile u = empire_detail::AnalyzeTechUnlocksWithDag(eTech, pTeamTechs);
+            if (empire_detail::IsV25NavalEconEnabled() && summary.has_coastal_city) {
+                if (u.unlocks_sea_food > u.unlocks_food) u.unlocks_food = u.unlocks_sea_food;
+                if (u.unlocks_sea_prod > u.unlocks_prod) u.unlocks_prod = u.unlocks_sea_prod;
+                if (u.unlocks_sea_trade > u.unlocks_trade) u.unlocks_trade = u.unlocks_sea_trade;
+                const float embarkMil = 0.5f * u.unlocks_embark;
+                if (embarkMil > u.unlocks_military) u.unlocks_military = embarkMil;
+            }
 
             Candidate c = MakeCandidate(t, 1, -1, -1, empire_detail::SafeStr(pkTech->GetType(), "TECH"));
             const float costLog = empire_detail::Log1pNorm(static_cast<float>(cost), 8.0f);
@@ -1022,7 +1156,14 @@ inline void RunResearch(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
             const int cost  = std::max(1, pTechs->GetResearchCost(eTech));
             const int turns = std::max(1, pTechs->GetResearchTurnsLeft(eTech, true));
             const int era   = pkTech->GetEra();
-            const empire_detail::TechUnlockProfile u = empire_detail::AnalyzeTechUnlocksWithDag(eTech, pTeamTechs);
+            empire_detail::TechUnlockProfile u = empire_detail::AnalyzeTechUnlocksWithDag(eTech, pTeamTechs);
+            if (empire_detail::IsV25NavalEconEnabled() && summary.has_coastal_city) {
+                if (u.unlocks_sea_food > u.unlocks_food) u.unlocks_food = u.unlocks_sea_food;
+                if (u.unlocks_sea_prod > u.unlocks_prod) u.unlocks_prod = u.unlocks_sea_prod;
+                if (u.unlocks_sea_trade > u.unlocks_trade) u.unlocks_trade = u.unlocks_sea_trade;
+                const float embarkMil = 0.5f * u.unlocks_embark;
+                if (embarkMil > u.unlocks_military) u.unlocks_military = embarkMil;
+            }
 
             Candidate c = MakeCandidate(t, 0, -1, -1, empire_detail::SafeStr(pkTech->GetType(), "TECH"));
             const float costLog  = empire_detail::Log1pNorm(static_cast<float>(cost), 8.0f);
@@ -1212,6 +1353,96 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                                       : 10.0f;
         const float unitCostRatio = empire_detail::ClampF(unitMaintPT / grossGoldPT, 0.0f, 4.0f);
 
+        // V25 Naval/Solvency per-city strict-FoW scan (100% no-op when CIV5_FC_V25_NAVAL_ECON is unset/0):
+        const bool v25NavalEcon = empire_detail::IsV25NavalEconEnabled();
+        bool hasKnownSeaDest = false;
+        bool hasKnownLandDest = false;
+        bool hasDisconnectedCoastalCity = false;
+        int seaPlotCnt = 0;
+        int seaResCnt = 0;
+        int unimprovedSeaRes = 0;
+        if (v25NavalEcon) {
+            const TeamTypes eTeam = kPlayer.getTeam();
+            const CvTeam& kTeam = GET_TEAM(eTeam);
+            const CvTeamTechs* pTeamTechs = kTeam.GetTeamTechs();
+            const int cx = pCity->getX();
+            const int cy = pCity->getY();
+            const int cityArea = (pCity->plot() != NULL) ? pCity->plot()->getArea() : -1;
+
+            // 1) Own other cities (internal trade routes + disconnected coastal city check for Capital Harbor)
+            {
+                int oLoop = 0;
+                for (const CvCity* pOther = kPlayer.firstCity(&oLoop); pOther != NULL; pOther = kPlayer.nextCity(&oLoop)) {
+                    if (pOther == pCity || pOther->plot() == NULL) continue;
+                    const int d = plotDistance(cx, cy, pOther->getX(), pOther->getY());
+                    if (isCoastal && pOther->isCoastal() && d <= 20) hasKnownSeaDest = true;
+                    if (pOther->plot()->getArea() == cityArea && d <= 10) hasKnownLandDest = true;
+                    if (isCapital && pOther->isCoastal() && !pOther->IsRouteToCapitalConnected()) {
+                        hasDisconnectedCoastalCity = true;
+                    }
+                }
+            }
+            // 2) Met non-at-war revealed foreign cities (strict human FoW; NEVER call GetNumPotentialConnections!)
+            if (!hasKnownSeaDest || !hasKnownLandDest) {
+                for (int pid = 0; pid < MAX_CIV_PLAYERS; ++pid) {
+                    const PlayerTypes eOther = static_cast<PlayerTypes>(pid);
+                    if (eOther == ePlayer) continue;
+                    const CvPlayer& kOther = GET_PLAYER(eOther);
+                    if (!kOther.isAlive() || kOther.isBarbarian()) continue;
+                    const TeamTypes eOtherTeam = kOther.getTeam();
+                    if (eOtherTeam == eTeam) continue;
+                    if (!kTeam.isHasMet(eOtherTeam) || kTeam.isAtWar(eOtherTeam)) continue;
+                    int cLoop = 0;
+                    for (const CvCity* pOC = kOther.firstCity(&cLoop); pOC != NULL; pOC = kOther.nextCity(&cLoop)) {
+                        if (pOC->plot() == NULL || !pOC->plot()->isRevealed(eTeam)) continue;
+                        const int d = plotDistance(cx, cy, pOC->getX(), pOC->getY());
+                        if (isCoastal && pOC->isCoastal() && d <= 20) hasKnownSeaDest = true;
+                        if (pOC->plot()->getArea() == cityArea && d <= 10) hasKnownLandDest = true;
+                        if (hasKnownSeaDest && hasKnownLandDest) break;
+                    }
+                    if (hasKnownSeaDest && hasKnownLandDest) break;
+                }
+            }
+            // 3) Revealed owned ring-3 saltwater plots & tech-revealed sea resources
+            const int nBuilds = GC.getNumBuildInfos();
+            for (int dx = -3; dx <= 3; ++dx) {
+                for (int dy = -3; dy <= 3; ++dy) {
+                    CvPlot* pPlot = plotXYWithRangeCheck(cx, cy, dx, dy, 3);
+                    if (pPlot == NULL || !pPlot->isRevealed(eTeam)) continue;
+                    if (pPlot->getOwner() != ePlayer) continue;
+                    if (!pPlot->isWater() || pPlot->isLake()) continue;
+                    ++seaPlotCnt;
+                    const ResourceTypes eRes = pPlot->getResourceType(eTeam);
+                    if (eRes == NO_RESOURCE) continue;
+                    ++seaResCnt;
+                    if (pPlot->getImprovementType() == NO_IMPROVEMENT || pPlot->IsImprovementPillaged()) {
+                        // Verify player actually has tech to build a water improvement for eRes
+                        // (excludes Offshore Oil revealed by Biology before Refrigeration!).
+                        bool canImproveSeaRes = false;
+                        for (int bi = 0; bi < nBuilds; ++bi) {
+                            const CvBuildInfo* pkBuild = GC.getBuildInfo(static_cast<BuildTypes>(bi));
+                            if (pkBuild == NULL) continue;
+                            const int impId = pkBuild->getImprovement();
+                            if (impId < 0 || impId >= GC.getNumImprovementInfos()) continue;
+                            const CvImprovementEntry* pkImp = GC.getImprovementInfo(static_cast<ImprovementTypes>(impId));
+                            if (pkImp == NULL || pkImp->IsCreatedByGreatPerson()) continue;
+                            if (!pkImp->IsWater() && !pkBuild->IsWater()) continue;
+                            if (!pkImp->IsConnectsResource(eRes) && !pkImp->IsImprovementResourceMakesValid(eRes)) continue;
+                            const int reqTech = pkBuild->getTechPrereq();
+                            if (reqTech == NO_TECH ||
+                                (pTeamTechs != NULL && pTeamTechs->HasTech(static_cast<TechTypes>(reqTech)))) {
+                                canImproveSeaRes = true;
+                                break;
+                            }
+                        }
+                        if (canImproveSeaRes) {
+                            ++unimprovedSeaRes;
+                        }
+                    }
+                }
+            }
+        }
+
         std::vector<Candidate> cands;
         cands.reserve(96);
 
@@ -1326,18 +1557,31 @@ inline void RunCityProduction(CvPlayer& kPlayer,
             //   - Factual unitCostRatio = unit_maint / max(10, gross_gold) so 0.2x vs 6.4x bankruptcy is visible!
             const float unitStr1x = empire_detail::ClampF(
                 static_cast<float>(std::max(pkU->GetCombat(), pkU->GetRangedCombat())) / 60.0f, 0.0f, 2.5f);
+            const bool isSeaTrade = (isTrade && pkU->GetDomainType() == DOMAIN_SEA);
+            const bool hasTradeSlot = (summary.num_trade_units_total < summary.max_trade_routes);
+            const float tradeRoleFact = v25NavalEcon
+                ? (hasTradeSlot ? (isSeaTrade ? (hasKnownSeaDest ? 1.8f : 0.2f) : (hasKnownLandDest ? 1.0f : 0.1f)) : 0.0f)
+                : (hasTradeSlot ? 1.0f : 0.0f);
+            const float workBoatRoleFact = (v25NavalEcon && isWorkBoat)
+                ? empire_detail::ClampF(static_cast<float>(std::max(0, unimprovedSeaRes - summary.num_work_boats)) / 3.0f, 0.0f, 1.5f)
+                : 0.0f;
+            const float workBoatExistFact = (v25NavalEcon && isWorkBoat)
+                ? empire_detail::ClampF(static_cast<float>(summary.num_work_boats) / 3.0f, 0.0f, 2.0f)
+                : 0.0f;
             const float roleFact =
                 isSettler   ? empire_detail::ClampF(static_cast<float>(revealedCitySites) / 4.0f, 0.0f, 1.5f) :
                 isSpaceship ? 1.5f :
                 isCombat    ? unitStr1x :
-                isTrade     ? (summary.num_trade_units_total < summary.max_trade_routes ? 1.0f : 0.0f) :
+                isTrade     ? tradeRoleFact :
                 isWorker    ? empire_detail::ClampF(static_cast<float>(summary.num_workers) / static_cast<float>(std::max(1, summary.num_cities)), 0.0f, 2.0f) :
+                isWorkBoat  ? workBoatRoleFact :
                               0.0f;
             const float existFact =
-                isSettler ? empire_detail::Log1pNorm(static_cast<float>(summary.num_settlers), 3.5f) :
-                isCombat  ? empire_detail::ClampF(static_cast<float>(summary.num_combat_units) / static_cast<float>(std::max(1, summary.num_cities * 2)), 0.0f, 2.5f) :
-                isTrade   ? empire_detail::ClampF(static_cast<float>(summary.num_trade_units_total) / static_cast<float>(std::max(1, summary.max_trade_routes)), 0.0f, 2.0f) :
-                            0.0f;
+                isSettler  ? empire_detail::Log1pNorm(static_cast<float>(summary.num_settlers), 3.5f) :
+                isCombat   ? empire_detail::ClampF(static_cast<float>(summary.num_combat_units) / static_cast<float>(std::max(1, summary.num_cities * 2)), 0.0f, 2.5f) :
+                isTrade    ? empire_detail::ClampF(static_cast<float>(summary.num_trade_units_total) / static_cast<float>(std::max(1, summary.max_trade_routes)), 0.0f, 2.0f) :
+                isWorkBoat ? workBoatExistFact :
+                             0.0f;
             c.v2_feat[0] = turnsNorm;
             c.v2_feat[1] = costLog;
             c.v2_feat[2] = (!pkU->IsNoMaintenance()) ? unitCostRatio : 0.0f;
@@ -1357,7 +1601,7 @@ inline void RunCityProduction(CvPlayer& kPlayer,
             }
             c.feat[6]  = costLog;
             c.feat[7]  = turnsNorm;
-            c.feat[8]  = isSettler ? 1.0f : (isWorker ? 0.5f : 0.0f);
+            c.feat[8]  = isSettler ? 1.0f : (isWorker ? 0.5f : ((v25NavalEcon && isWorkBoat) ? 0.25f : 0.0f));
             c.feat[9]  = isCombat ? 1.0f : 0.0f;
             c.feat[10] = isSiege ? 1.0f : (isRanged ? 0.5f : 0.0f);
             c.feat[11] = isNaval ? 1.0f : (isTrade ? -1.0f : 0.0f);
@@ -1510,7 +1754,7 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                                         empire_detail::SafeStr(pkB->GetType(), "BUILDING"));
             const float maintNorm = empire_detail::ClampF(static_cast<float>(std::max(0, pkB->GetGoldMaintenance())) / 5.0f, 0.0f, 2.0f);
             // FEAT_SCHEMA_V2: 100% pure raw factual observations from equal.db (ZERO val/urgency/synergy!)
-            const float rawYieldSum =
+            float rawYieldSum =
                 static_cast<float>(std::max(0, pkB->GetYieldChange(YIELD_SCIENCE)) +
                                    std::max(0, pkB->GetYieldChange(YIELD_PRODUCTION)) +
                                    std::max(0, pkB->GetYieldChange(YIELD_FOOD)) +
@@ -1521,6 +1765,37 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                                            std::max(0, pkB->GetYieldModifier(YIELD_PRODUCTION)) +
                                            std::max(0, pkB->GetYieldModifier(YIELD_GOLD))) +
                 0.05f * static_cast<float>(std::max(0, pkB->GetYieldChangePerPop(YIELD_SCIENCE)));
+            bool isSeaFood = false;
+            bool isSeaProd = false;
+            bool isHarborConn = false;
+            bool isSeaGold = false;
+            if (v25NavalEcon) {
+                const int spFood = std::max(0, pkB->GetSeaPlotYieldChange(YIELD_FOOD));
+                const int spProd = std::max(0, pkB->GetSeaPlotYieldChange(YIELD_PRODUCTION));
+                const int spGold = std::max(0, pkB->GetSeaPlotYieldChange(YIELD_GOLD));
+                const int srFood = std::max(0, pkB->GetSeaResourceYieldChange(YIELD_FOOD));
+                const int srProd = std::max(0, pkB->GetSeaResourceYieldChange(YIELD_PRODUCTION));
+                const int srGold = std::max(0, pkB->GetSeaResourceYieldChange(YIELD_GOLD));
+                const bool allowsWaterRoutes = pkB->AllowsWaterRoutes();
+                const int seaTRDistMod = std::max(0, pkB->GetTradeRouteSeaDistanceModifier());
+                isSeaFood = (seaPlotCnt > 0 && spFood > 0) || (seaResCnt > 0 && srFood > 0);
+                isSeaProd = (seaPlotCnt > 0 && spProd > 0) || (seaResCnt > 0 && srProd > 0);
+                isHarborConn = allowsWaterRoutes &&
+                               ((!isCapital && !pCity->IsRouteToCapitalConnected()) ||
+                                (isCapital && hasDisconnectedCoastalCity));
+                isSeaGold = (seaPlotCnt > 0 && spGold > 0) || (seaResCnt > 0 && srGold > 0) ||
+                            (seaTRDistMod > 0) || allowsWaterRoutes;
+                const int workableSeaPlots = std::min(seaPlotCnt, std::max(2, cityPop));
+                const int workableSeaRes   = std::min(seaResCnt, std::max(1, cityPop));
+                rawYieldSum += static_cast<float>((spFood + spProd + spGold) * workableSeaPlots +
+                                                  (srFood + srProd + srGold) * workableSeaRes);
+                if (isHarborConn) {
+                    rawYieldSum += std::max(2.0f, static_cast<float>(cityPop));
+                }
+                if (seaTRDistMod > 0) {
+                    rawYieldSum += 0.04f * static_cast<float>(seaTRDistMod);
+                }
+            }
             const bool hasSpecial = (freeTechs > 0 || freePols > 0 || freeGPs > 0 || spaceMod > 0 ||
                                      extraTR > 0 || ideoTrigger || isCourthouse);
             c.v2_feat[0] = turnsNorm;
@@ -1543,8 +1818,10 @@ inline void RunCityProduction(CvPlayer& kPlayer,
             c.feat[6]  = costLog;
             c.feat[7]  = turnsNorm;
             c.feat[8]  = isSciBldg ? 1.0f : (freeGPs > 0 || gpRateMod > 0 ? 0.5f : 0.0f);
-            c.feat[9]  = isProdBldg ? 1.0f : (ideoTrigger ? 0.75f : 0.0f);
-            c.feat[10] = isFoodBldg ? 1.0f : (extraTR > 0 ? 0.6f : 0.0f);
+            c.feat[9]  = (isProdBldg || (v25NavalEcon && isSeaProd)) ? 1.0f : (ideoTrigger ? 0.75f : 0.0f);
+            c.feat[10] = v25NavalEcon
+                ? ((isFoodBldg || isSeaFood) ? 1.0f : ((extraTR > 0 || isHarborConn) ? 0.6f : ((isGoldBldg || isSeaGold) ? 0.4f : 0.0f)))
+                : (isFoodBldg ? 1.0f : (extraTR > 0 ? 0.6f : 0.0f));
             c.feat[11] = isHapBldg ? 1.0f : (leagueVotes > 0 || tourismMod > 0 ? 0.5f : 0.0f);
             c.feat[12] = isWorldWonder ? 1.0f : (isNationalWonder ? 0.5f : 0.0f);
             c.feat[13] = empire_detail::Log1pNorm(static_cast<float>(cityPop), 3.5f);
@@ -1656,10 +1933,13 @@ inline void RunCityProduction(CvPlayer& kPlayer,
         const UnitTypes eCurProdU = bEmergencyInterrupt ? pCity->getProductionUnit() : NO_UNIT;
         const BuildingTypes eCurProdB = bEmergencyInterrupt ? pCity->getProductionBuilding() : NO_BUILDING;
         const ProjectTypes eCurProdP = bEmergencyInterrupt ? pCity->getProductionProject() : NO_PROJECT;
+        const bool bAllowSpaceInEmerg =
+            !(empire_detail::IsV25SafeEmergSSEnabled() && threat.visible_enemy_combat > 0);
         if (bEmergencyInterrupt) {
             // Gate 0 Fix: Present ONLY executable choices during emergency siege interrupts:
             //   (1) the city's current in-progress build (continue existing build cleanly), OR
-            //   (2) emergency military units, defense buildings, and Apollo / Spaceship Parts.
+            //   (2) emergency military units, defense buildings, and (unless V25_SAFE_EMERG_SS
+            //       under active siege) Apollo / Spaceship Parts.
             // Eliminates 100% of silent accepted=true discards and keeps .fct1 trajectories faithful.
             std::vector<Candidate> filtered;
             filtered.reserve(cands.size());
@@ -1675,13 +1955,13 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                 if (ord == ORDER_TRAIN && cand.id >= 0 && GC.getUnitInfo(static_cast<UnitTypes>(cand.id)) != NULL) {
                     const CvUnitEntry* pkCU = GC.getUnitInfo(static_cast<UnitTypes>(cand.id));
                     isEmerg = (pkCU->GetCombat() > 0 || pkCU->GetRangedCombat() > 0 ||
-                               pkCU->GetSpaceshipProject() != NO_PROJECT);
+                               (bAllowSpaceInEmerg && pkCU->GetSpaceshipProject() != NO_PROJECT));
                 } else if (ord == ORDER_CONSTRUCT && cand.id >= 0 && GC.getBuildingInfo(static_cast<BuildingTypes>(cand.id)) != NULL) {
                     const CvBuildingEntry* pkCB = GC.getBuildingInfo(static_cast<BuildingTypes>(cand.id));
                     isEmerg = (pkCB->GetDefenseModifier() > 0 || pkCB->GetExtraCityHitPoints() > 0);
                 } else if (ord == ORDER_CREATE && cand.id >= 0 && GC.getProjectInfo(static_cast<ProjectTypes>(cand.id)) != NULL) {
                     const CvProjectEntry* pkCP = GC.getProjectInfo(static_cast<ProjectTypes>(cand.id));
-                    isEmerg = empire_detail::IsSpaceshipOrApolloProject(pkCP);
+                    isEmerg = bAllowSpaceInEmerg && empire_detail::IsSpaceshipOrApolloProject(pkCP);
                 }
                 if (isCurrent || isEmerg) {
                     if (isEmerg && !isCurrent) {
@@ -1725,18 +2005,18 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                     entered = true; // Neural policy explicitly chose to keep current build.
                 } else {
                 // Only prepend during emergency siege if the neural policy chose a defender,
-                // defensive building, or victory-critical Apollo / Spaceship Part!
+                // defensive building, or (when allowed) victory-critical Apollo / Spaceship Part!
                 bool chosenIsAllowed = false;
                 if (eOrder == ORDER_TRAIN && chosen.id >= 0 && GC.getUnitInfo(static_cast<UnitTypes>(chosen.id)) != NULL) {
                     const CvUnitEntry* pkCU = GC.getUnitInfo(static_cast<UnitTypes>(chosen.id));
                     chosenIsAllowed = (pkCU->GetCombat() > 0 || pkCU->GetRangedCombat() > 0 ||
-                                       pkCU->GetSpaceshipProject() != NO_PROJECT);
+                                       (bAllowSpaceInEmerg && pkCU->GetSpaceshipProject() != NO_PROJECT));
                 } else if (eOrder == ORDER_CONSTRUCT && chosen.id >= 0 && GC.getBuildingInfo(static_cast<BuildingTypes>(chosen.id)) != NULL) {
                     const CvBuildingEntry* pkCB = GC.getBuildingInfo(static_cast<BuildingTypes>(chosen.id));
                     chosenIsAllowed = (pkCB->GetDefenseModifier() > 0 || pkCB->GetExtraCityHitPoints() > 0);
                 } else if (eOrder == ORDER_CREATE && chosen.id >= 0 && GC.getProjectInfo(static_cast<ProjectTypes>(chosen.id)) != NULL) {
                     const CvProjectEntry* pkCP = GC.getProjectInfo(static_cast<ProjectTypes>(chosen.id));
-                    chosenIsAllowed = empire_detail::IsSpaceshipOrApolloProject(pkCP);
+                    chosenIsAllowed = bAllowSpaceInEmerg && empire_detail::IsSpaceshipOrApolloProject(pkCP);
                 }
                 if (chosenIsAllowed) {
                     pCity->pushOrder(eOrder, chosen.id, -1, false, false, false, false);
@@ -1777,6 +2057,8 @@ inline void RunCityProduction(CvPlayer& kPlayer,
             if (pkU != NULL) {
                 if (pkU->IsFound()) ++summary.num_settlers;
                 if (pkU->GetWorkRate() > 0 && pkU->GetDomainType() == DOMAIN_LAND) ++summary.num_workers;
+                if (pkU->GetWorkRate() > 0 && pkU->GetDomainType() == DOMAIN_SEA &&
+                    pkU->GetCombat() == 0 && pkU->GetRangedCombat() == 0) ++summary.num_work_boats;
                 if (pkU->IsTrade()) ++summary.num_trade_units_total;
                 if (pkU->GetCombat() > 0 || pkU->GetRangedCombat() > 0) {
                     ++summary.num_combat_units;
@@ -2124,6 +2406,7 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
 
             // Expose open Scientist specialist slots gently in feat[5] ONLY (do NOT override FOOD/DEFAULT prior so pop growth never stunts!)
             int sciSpecSlots = 0;
+            int openSciBldgs = 0;
             if (pCity->GetCityBuildings() != NULL) {
                 const int nB = GC.getNumBuildingInfos();
                 for (int b = 0; b < nB; ++b) {
@@ -2135,6 +2418,9 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
                         pkB->GetYieldModifier(YIELD_SCIENCE) > 0 ||
                         pkB->GetYieldChangePerPop(YIELD_SCIENCE) > 0) {
                         sciSpecSlots += pkB->GetSpecialistCount();
+                        if (CivFC::GetConfig().v23_interface && pCitizens->IsCanAddSpecialistToBuilding(eB)) {
+                            ++openSciBldgs;
+                        }
                     }
                 }
             }
@@ -2188,9 +2474,20 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
             // V18 Explicit Specialist Staffing Choice (eliminates silent focus-only engine delegation!):
             if (sciSpecSlots > 0 && pop >= 4) {
                 Candidate cSpec = MakeCandidate(99, pCity->GetID(), pCity->getX(), pCity->getY(), "FOCUS_STAFF_SCIENTISTS");
-                cSpec.feat[0] = sciSlotsNorm;
-                cSpec.feat[1] = 0.0f;
-                cSpec.feat[2] = underThreat ? 1.0f : 0.0f;
+                if (CivFC::GetConfig().v23_interface) {
+                    const float sciVal = (!underThreat && !buildingSettler && pop >= 6)
+                        ? (0.90f + 0.25f * sciSlotsNorm)
+                        : (underThreat ? 0.20f : 0.65f);
+                    cSpec.feat[0] = sciVal;
+                    cSpec.feat[1] = (!underThreat && openSciBldgs > 0) ? 1.0f : 0.0f;
+                    cSpec.feat[2] = (!underThreat && !buildingSettler && pop >= 6 && openSciBldgs > 0)
+                        ? empire_detail::ClampF(0.45f + 0.35f * sciSlotsNorm, 0.0f, 1.0f)
+                        : 0.0f;
+                } else {
+                    cSpec.feat[0] = sciSlotsNorm;
+                    cSpec.feat[1] = 0.0f;
+                    cSpec.feat[2] = underThreat ? 1.0f : 0.0f;
+                }
                 cSpec.feat[3] = (curFocus == CITY_AI_FOCUS_TYPE_SCIENCE) ? 0.15f : 0.0f;
                 cSpec.feat[4] = empire_detail::Log1pNorm(static_cast<float>(pop), 3.5f);
                 cSpec.feat[5] = sciSlotsNorm;
@@ -2529,23 +2826,29 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
                 cands.push_back(c);
             }
 
-            // Check ALL core buildings (Sci, Hap/Courthouse, Prod, Food/Granary/Aqueduct, Gold/Market, Def/Walls, Faith)!
+            // v25_2 Vanilla-BNW Parity: Allow ALL legal purchasable buildings (Lighthouses, Harbors,
+            // Seaports, Monuments, Culture buildings, Shrines, Temples, Barracks/Armories, etc.)!
             for (int b = 0; b < nBldgs; ++b) {
                 const BuildingTypes eBldg = static_cast<BuildingTypes>(b);
                 const CvBuildingEntry* pkB = GC.getBuildingInfo(eBldg);
                 if (pkB == NULL) continue;
                 if (kPurchCivInfo.getCivilizationBuildings(pkB->GetBuildingClassType()) != b) continue;
+                if (!pCity->IsCanPurchase(true, true, NO_UNIT, eBldg, NO_PROJECT, ePurchaseYield)) continue;
                 const bool isSci   = (pkB->GetYieldChange(YIELD_SCIENCE) > 0 || pkB->GetYieldModifier(YIELD_SCIENCE) > 0 ||
                                       pkB->GetYieldChangePerPop(YIELD_SCIENCE) > 0);
                 const bool isHap   = (pkB->GetHappiness() > 0 || pkB->GetUnmoddedHappiness() > 0 || pkB->IsNoOccupiedUnhappiness());
                 const bool isProd  = (pkB->GetYieldChange(YIELD_PRODUCTION) > 0 || pkB->GetYieldModifier(YIELD_PRODUCTION) > 0 ||
-                                      pkB->GetSpaceProductionModifier() > 0);
-                const bool isFood  = (pkB->GetYieldChange(YIELD_FOOD) > 0 || pkB->GetFoodKept() > 0);
-                const bool isGold  = (pkB->GetYieldChange(YIELD_GOLD) > 0 || pkB->GetYieldModifier(YIELD_GOLD) > 0);
+                                      pkB->GetSpaceProductionModifier() > 0 ||
+                                      pkB->GetSeaPlotYieldChange(YIELD_PRODUCTION) > 0 ||
+                                      pkB->GetSeaResourceYieldChange(YIELD_PRODUCTION) > 0);
+                const bool isFood  = (pkB->GetYieldChange(YIELD_FOOD) > 0 || pkB->GetFoodKept() > 0 ||
+                                      pkB->GetSeaPlotYieldChange(YIELD_FOOD) > 0 ||
+                                      pkB->GetSeaResourceYieldChange(YIELD_FOOD) > 0);
+                const bool isGold  = (pkB->GetYieldChange(YIELD_GOLD) > 0 || pkB->GetYieldModifier(YIELD_GOLD) > 0 ||
+                                      pkB->AllowsWaterRoutes() || pkB->GetTradeRouteSeaDistanceModifier() > 0);
                 const bool isDef   = (pkB->GetDefenseModifier() > 0 || pkB->GetExtraCityHitPoints() > 0);
-                const bool isFaithBldg = (ePurchaseYield == YIELD_FAITH);
-                if (!isSci && !isHap && !isProd && !isFood && !isGold && !isDef && !isFaithBldg) continue;
-                if (!pCity->IsCanPurchase(true, true, NO_UNIT, eBldg, NO_PROJECT, ePurchaseYield)) continue;
+                const bool isCult  = (pkB->GetYieldChange(YIELD_CULTURE) > 0 || pkB->GetYieldModifier(YIELD_CULTURE) > 0);
+                const bool isFaithBldg = (ePurchaseYield == YIELD_FAITH || pkB->GetYieldChange(YIELD_FAITH) > 0);
 
                 const int cost = (ePurchaseYield == YIELD_GOLD)
                                      ? pCity->GetPurchaseCost(eBldg)
@@ -2574,6 +2877,8 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
                     val = 1.10f;
                 } else if (isGold && summary.net_gpt < 0) {
                     val = 1.05f;
+                } else if (isCult && pCity->getPopulation() <= 6) {
+                    val = 0.75f;
                 }
 
                 // sub_id encodes: (cityId << 2) | 2 (building purchase)
@@ -3575,6 +3880,73 @@ inline void RunVictoryAndMisc(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
             }
         }
 
+        // V25 Strict-FoW UN World-Leader rival ally check for Spy Coups (6B-2) & CS Rigging (6B-3).
+        const bool v25NavalEcon = empire_detail::IsV25NavalEconEnabled();
+        CvLeague* pEspLeague = NULL;
+        bool diploVicEnabled = false;
+        bool isUN = false;
+        float wlUrgency = 0.0f;
+        float oppWCRatio[MAX_MAJOR_CIVS];
+        std::memset(oppWCRatio, 0, sizeof(oppWCRatio));
+        if (v25NavalEcon) {
+            CvGameLeagues* pEspGameLeagues = GC.getGame().GetGameLeagues();
+            if (pEspGameLeagues != NULL && pEspGameLeagues->GetNumActiveLeagues() > 0) {
+                pEspLeague = pEspGameLeagues->GetActiveLeague();
+            }
+            const int rawVotesForWL = GC.getGame().GetVotesNeededForDiploVictory();
+            diploVicEnabled = (rawVotesForWL > 0);
+            isUN = (pEspLeague != NULL && pEspLeague->IsUnitedNations());
+            const int turnsToWL = (pEspLeague != NULL && isUN) ? pEspLeague->GetTurnsUntilVictorySession() : 99;
+            wlUrgency = (diploVicEnabled && isUN && turnsToWL >= 0)
+                            ? empire_detail::ClampF(1.0f - static_cast<float>(turnsToWL) / 20.0f, 0.10f, 1.0f)
+                            : 0.0f;
+            if (diploVicEnabled && isUN && pEspLeague != NULL) {
+                for (int pid = 0; pid < MAX_MAJOR_CIVS; ++pid) {
+                    const PlayerTypes eP = static_cast<PlayerTypes>(pid);
+                    if (eP == ePlayer) continue;
+                    const CvPlayer& kP = GET_PLAYER(eP);
+                    if (!kP.isAlive()) continue;
+                    if (!kTeam.isHasMet(kP.getTeam())) continue; // STRICT FoW!
+                    if (pEspLeague->IsMember(eP)) {
+                        const int v = pEspLeague->CalculateStartingVotesForMember(eP, false);
+                        oppWCRatio[pid] = empire_detail::ClampF(
+                            static_cast<float>(v) / static_cast<float>(rawVotesForWL), 0.0f, 2.0f);
+                    }
+                }
+            }
+        }
+        auto computeMinorUNSignals = [&](PlayerTypes eMinor,
+                                         float& outPivotal,
+                                         float& outRWc,
+                                         float& outWlUrgency,
+                                         float& outIsOurAlly) {
+            outPivotal   = 0.0f;
+            outRWc       = 0.0f;
+            outWlUrgency = 0.0f;
+            outIsOurAlly = 0.0f;
+            if (eMinor < 0 || static_cast<int>(eMinor) >= MAX_CIV_PLAYERS) return;
+            const CvPlayer& kMinor = GET_PLAYER(eMinor);
+            if (!kMinor.isAlive() || !kMinor.isMinorCiv()) return;
+            if (!kTeam.isHasMet(kMinor.getTeam())) return; // STRICT FoW!
+            CvMinorCivAI* pMinorAI = kMinor.GetMinorCivAI();
+            if (pMinorAI == NULL) return;
+            const bool isOurAlly = pMinorAI->IsAllies(ePlayer);
+            outIsOurAlly = isOurAlly ? 1.0f : 0.0f;
+            if (!diploVicEnabled || !isUN) return;
+            const PlayerTypes eAlly = pMinorAI->GetAlly();
+            if (!isOurAlly &&
+                eAlly >= 0 &&
+                eAlly != ePlayer &&
+                static_cast<int>(eAlly) < MAX_MAJOR_CIVS &&
+                kTeam.isHasMet(GET_PLAYER(eAlly).getTeam())) {
+                const float rWc = oppWCRatio[static_cast<int>(eAlly)];
+                outRWc       = rWc;
+                outPivotal   = (rWc >= 0.60f) ? 1.0f : 0.0f;
+                outWlUrgency = wlUrgency;
+            }
+            // Note: unmet rival ally strictly emits exact 0.0f for pivotal, rWc, and wlUrgency!
+        };
+
         // 6B-2: Stage City-State Coups when stationed in an un-allied CS with positive success chance!
         const uint numSpies = static_cast<uint>(pEsp->m_aSpyList.size());
         for (uint spyIdx = 0; spyIdx < numSpies; ++spyIdx) {
@@ -3599,6 +3971,13 @@ inline void RunVictoryAndMisc(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
             cCoup.feat[3] = pSucc;
             cCoup.feat[6] = pSucc;
             cCoup.feat[8] = 1.0f;
+            if (v25NavalEcon) {
+                float pivotal = 0.0f, rWc = 0.0f, csWlUrg = 0.0f, dummyOurAlly = 0.0f;
+                computeMinorUNSignals(pCoupCity->getOwner(), pivotal, rWc, csWlUrg, dummyOurAlly);
+                cCoup.feat[9]  = pivotal;
+                cCoup.feat[10] = rWc;
+                cCoup.feat[11] = csWlUrg;
+            }
             cCoup.prior_score = 1.50f * pSucc - 0.50f * (1.0f - pSucc);
             coupCands.push_back(cCoup);
 
@@ -3698,6 +4077,15 @@ inline void RunVictoryAndMisc(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
                         c.feat[10] = empire_detail::ClampF(static_cast<float>(stealable) / 5.0f, 0.0f, 2.0f);
                         c.feat[11] = 0.0f; // spy (not diplomat)
                         c.prior_score = val;
+                        if (v25NavalEcon && isMinor) {
+                            float pivotal = 0.0f, rWc = 0.0f, csWlUrg = 0.0f, isOurAllyF = 0.0f;
+                            computeMinorUNSignals(eOther, pivotal, rWc, csWlUrg, isOurAllyF);
+                            c.feat[12] = pivotal;
+                            c.feat[13] = rWc;
+                            c.feat[14] = csWlUrg;
+                            c.feat[15] = isOurAllyF;
+                            c.prior_score += 0.80f * pivotal * rWc;
+                        }
                         cands.push_back(c);
                     }
 

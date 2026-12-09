@@ -325,20 +325,20 @@ def test_paradigm_family_auto_retire_at_zero_of_five_blocks_tag_renaming(tmp_pat
             hypotheses_path=hyp,
         )
 
-    # Verify stats track paradigm_families separately from renamed mechanism_tags
+    # Verify stats track canonical paradigm_families separately from renamed mechanism_tags
     stats = compute_taste_stats(outcomes)
     assert stats["n_outcomes"] == 5
-    assert "offline_1step_frozen_ref" in stats["paradigm_families"]
-    pf = stats["paradigm_families"]["offline_1step_frozen_ref"]
+    assert "offline_smdp_vgs" in stats["paradigm_families"]
+    pf = stats["paradigm_families"]["offline_smdp_vgs"]
     assert pf["n"] == 5 and pf["passes"] == 0
 
-    # Verify hypotheses.jsonl got a DEAD_END entry for paradigm_family even though each mechanism_tag was only 0/1
+    # Verify hypotheses.jsonl got a DEAD_END entry for canonical paradigm_family even though each mechanism_tag was only 0/1
     hyps = [json.loads(line) for line in hyp.read_text(encoding="utf-8").splitlines() if line.strip()]
-    dead_pfams = [h for h in hyps if h.get("verdict") == "DEAD_END" and h.get("paradigm_family") == "offline_1step_frozen_ref"]
+    dead_pfams = [h for h in hyps if h.get("verdict") == "DEAD_END" and h.get("paradigm_family") == "offline_smdp_vgs"]
     assert len(dead_pfams) == 1
 
     # 6th attempt with yet another renamed mechanism_tag under the retired paradigm_family is mechanically BLOCKED!
-    with pytest.raises(ValueError, match="paradigm_family='offline_1step_frozen_ref' matches DEAD_END"):
+    with pytest.raises(ValueError, match="paradigm_family='offline_smdp_vgs' matches DEAD_END"):
         enqueue_candidate(
             q,
             candidate_id="frozen_wave_5",
@@ -350,7 +350,25 @@ def test_paradigm_family_auto_retire_at_zero_of_five_blocks_tag_renaming(tmp_pat
             hypotheses_path=hyp,
         )
 
-    # Also verify direct record_taste_outcome supports explicit paradigm_family kwarg
+    # Also verify legacy un-normalized DEAD_END paradigm_family in hypotheses.jsonl still blocks canonical enqueue!
+    hyp_legacy = tmp_path / "hypotheses_legacy.jsonl"
+    hyp_legacy.write_text(
+        json.dumps({"id": "dead_legacy_pfam", "verdict": "DEAD_END", "paradigm_family": "offline_1step_frozen_ref"}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="paradigm_family='offline_smdp_vgs' matches DEAD_END"):
+        enqueue_candidate(
+            q,
+            candidate_id="legacy_dead_blocked",
+            checkpoint_path="/tmp/leg.cvfc",
+            engine_sha256="9ea1fcea",
+            baseline_id="armD",
+            mechanism_tag="brand_new_tag_v7",
+            paradigm_family="offline_smdp_vgs",
+            hypotheses_path=hyp_legacy,
+        )
+
+    # Also verify direct record_taste_outcome supports explicit paradigm_family kwarg (normalized to canonical 8)
     rec = record_taste_outcome(
         outcomes,
         hyp,
@@ -359,6 +377,123 @@ def test_paradigm_family_auto_retire_at_zero_of_five_blocks_tag_renaming(tmp_pat
         new_state="promoted",
         paradigm_family="online_moving_anchor",
     )
-    assert rec is not None and rec["paradigm_family"] == "online_moving_anchor"
+    assert rec is not None and rec["paradigm_family"] == "online_moving_prev"
     stats2 = compute_taste_stats(outcomes)
-    assert stats2["paradigm_families"]["online_moving_anchor"]["passes"] == 1
+    assert stats2["paradigm_families"]["online_moving_prev"]["passes"] == 1
+
+
+def test_paradigm_family_inference_fallback_and_read_only_reconcile_cli(tmp_path: Path, capsys):
+    import fc_taste as taste
+
+    # 1. Canonical <=8 inference mapping
+    assert taste.infer_paradigm_family("armD_v24pk_vgs_tightkl_sub12lock") == "offline_smdp_vgs"
+    assert taste.infer_paradigm_family("monotone_v4_pure_rl_crn") == "offline_smdp_vgs"
+    assert taste.infer_paradigm_family("v25_online_rl_6iter", anchor_mode="moving_prev") == "online_moving_prev"
+    assert taste.infer_paradigm_family("s17_dual_anchor_sub1_12", anchor_mode="dual_anchor") == "online_dual_anchor"
+    assert taste.infer_paradigm_family("m1_ties70_soup") == "model_merge"
+    assert taste.infer_paradigm_family("stage_e_backwards_curriculum") == "curriculum_bank"
+    assert taste.infer_paradigm_family("") == ""
+
+    # 2. Enqueue + transition with omitted paradigm_family infers canonical family and persists KL/anchor
+    q = tmp_path / "candidates.jsonl"
+    outcomes = tmp_path / "taste_outcomes.jsonl"
+    hyp = tmp_path / "hypotheses.jsonl"
+    hyp.write_text("", encoding="utf-8")
+
+    rec_enq = enqueue_candidate(
+        q,
+        candidate_id="s15b_v2_test",
+        checkpoint_path="/tmp/s15b.cvfc",
+        engine_sha256="9518f897",
+        baseline_id="armD",
+        seed_panel="virgin_v24_911601_911636",
+        mechanism_tag="armD_v24pk_vgs_tightkl_sub12lock",
+        anchor_mode="frozen_ref",
+        val_mean_sub_kl=0.021,
+        pred_p_pass=0.35,
+        hypotheses_path=hyp,
+    )
+    assert rec_enq["paradigm_family"] == "offline_smdp_vgs"
+    assert rec_enq["val_mean_sub_kl"] == pytest.approx(0.021)
+    assert rec_enq["anchor_mode"] == "frozen_ref"
+
+    transition_candidate(q, "s15b_v2_test", "running_virgin", outcomes_path=outcomes, hypotheses_path=hyp)
+    transition_candidate(
+        q,
+        "s15b_v2_test",
+        "rejected",
+        gate_metrics={"delta_elo": 2.4, "net_wins": 1},
+        outcomes_path=outcomes,
+        hypotheses_path=hyp,
+    )
+
+    # Append a legacy outcome row with empty paradigm_family -> compute_taste_stats still infers canonical family read-only
+    legacy_row = {
+        "ts": 1_765_000_000.0,
+        "candidate_id": "legacy_s14_v5",
+        "mechanism_tag": "m1_ties70_soup",
+        "paradigm_family": "",
+        "seed_panel": "virgin_911301_911336",
+        "stage": "virgin",
+        "passed": 0,
+        "pred_p_pass": 0.5,
+        "brier": 0.25,
+        "surprise": 0.5,
+    }
+    with outcomes.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(legacy_row) + "\n")
+
+    stats = compute_taste_stats(outcomes)
+    assert stats["n_outcomes"] == 2
+    assert set(stats["paradigm_families"].keys()) == {"offline_smdp_vgs", "model_merge"}
+    dedup = load_dedup_outcomes(outcomes)
+    assert dedup[0]["val_mean_sub_kl"] == pytest.approx(0.021)
+    assert dedup[0]["anchor_mode"] == "frozen_ref"
+
+    # 3. Read-only reconcile helper & CLI accurately separates matched vs pre-fc_taste unmatched gates (strict 1-to-1)
+    ledger = tmp_path / "lab_velocity_ledger.jsonl"
+    ledger_rows = [
+        {
+            "record_type": "virgin_gate",
+            "wave_id": "virgin_pre_taste_1",
+            "candidate": "soup6_conservative_all5",
+            "panel_id": "virgin_899501_899518",
+            "confirmed_improvement": False,
+        },
+        {
+            "record_type": "virgin_gate",
+            "wave_id": "virgin_s15b_v2_911601",
+            "candidate": "s15b_v2_test",
+            "seed_panel": "911601..911636",
+            "promoted": False,
+        },
+        {
+            "record_type": "virgin_gate",
+            "wave_id": "virgin_s15b_v2_911601_dup",
+            "candidate": "s15b_v2_test",
+            "seed_panel": "911701..911736",
+            "promoted": False,
+        },
+        {
+            "record_type": "fast_screen",
+            "wave_id": "fs_ignored",
+            "candidate": "ignored_screen",
+        },
+    ]
+    ledger_before = "\n".join(json.dumps(r) for r in ledger_rows) + "\n"
+    ledger.write_text(ledger_before, encoding="utf-8")
+    outcomes_before = outcomes.read_text(encoding="utf-8")
+
+    rc = taste.main(["reconcile", "--ledger", str(ledger), "--outcomes", str(outcomes), "--json"])
+    assert rc == 0
+    rep = json.loads(capsys.readouterr().out)
+    assert rep["ledger_virgin_gates"] == 3
+    assert rep["taste_outcomes"] == 2
+    # Strict 1-to-1 matching: second gate for s15b_v2_test cannot reuse the already-matched outcome!
+    assert rep["matched_count"] == 1
+    assert rep["unmatched_count"] == 2
+    assert rep["unmatched_gates"][0]["wave_id"] == "virgin_pre_taste_1"
+    assert rep["unmatched_gates"][0]["inferred_paradigm_family"] == "model_merge"
+    # Strictly read-only: zero file mutations
+    assert ledger.read_text(encoding="utf-8") == ledger_before
+    assert outcomes.read_text(encoding="utf-8") == outcomes_before

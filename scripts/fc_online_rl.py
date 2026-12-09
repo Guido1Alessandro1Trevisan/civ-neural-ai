@@ -77,7 +77,82 @@ import fc_lab_coord  # noqa: E402
 # Canonical Constants & Fleet Inventory
 # ============================================================================
 
-DEFAULT_BINARY = "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v24-avx2"
+PERSISTENT_BIN_DIR = "/home/guido/civ5-work/bin"
+VALID_ENGINE_PROFILES: Tuple[str, ...] = ("v24", "v25", "v25_2")
+DEFAULT_ENGINE_PROFILE = "v25"
+MIMALLOC_SO_PATH = "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"
+DEFAULT_ONLINE_SEED_BASE = 1_600_001
+
+ENGINE_PROFILES: Dict[str, Dict[str, Any]] = {
+    "v24": {
+        "binary_name": "civ5-headless-fc-pure-v24-avx2",
+        "remote_binary": f"{PERSISTENT_BIN_DIR}/civ5-headless-fc-pure-v24-avx2",
+        "local_binary": str(REPO_ROOT / "runs" / "bin" / "civ5-headless-fc-pure-v24-avx2"),
+        "env": {
+            "CIV5_FC_V23_INTERFACE": "1",
+            "CIV5_FC_V24_PLAN_PERSIST": "1",
+            "CIV5_FC_V24_PLAN_EMA": "0.15",
+            "CIV5_FC_V24_RIVAL_OBS": "1",
+        },
+    },
+    "v25": {
+        "binary_name": "civ5-headless-fc-pure-v25-avx2",
+        "remote_binary": f"{PERSISTENT_BIN_DIR}/civ5-headless-fc-pure-v25-avx2",
+        "local_binary": str(REPO_ROOT / "runs" / "bin" / "civ5-headless-fc-pure-v25-avx2"),
+        "env": {
+            "CIV5_FC_V23_INTERFACE": "1",
+            "CIV5_FC_V24_PLAN_PERSIST": "1",
+            "CIV5_FC_V24_PLAN_EMA": "0.15",
+            "CIV5_FC_V24_RIVAL_OBS": "1",
+            "CIV5_FC_V25_NAVAL_ECON": "1",
+        },
+    },
+    "v25_2": {
+        "binary_name": "civ5-headless-fc-pure-v25_2-avx2",
+        "remote_binary": f"{PERSISTENT_BIN_DIR}/civ5-headless-fc-pure-v25_2-avx2",
+        "local_binary": str(REPO_ROOT / "runs" / "bin" / "civ5-headless-fc-pure-v25_2-avx2"),
+        "env": {
+            "CIV5_FC_V23_INTERFACE": "1",
+            "CIV5_FC_V24_PLAN_PERSIST": "1",
+            "CIV5_FC_V24_PLAN_EMA": "0.15",
+            "CIV5_FC_V24_RIVAL_OBS": "1",
+            "CIV5_FC_V25_NAVAL_ECON": "1",
+            "CIV5_FC_V25_SAFE_EMERG_SS": "0",
+        },
+    },
+}
+
+WORKER_BUNDLE_FILES: Tuple[Tuple[str, str], ...] = (
+    ("scripts/fc_online_actor_worker.py", "scripts/fc_online_actor_worker.py"),
+    ("scripts/fc_eval.py", "scripts/fc_eval.py"),
+    ("scripts/fc_eval_fleet.py", "scripts/fc_eval_fleet.py"),
+    ("scripts/fc_build_preserve_bank.py", "scripts/fc_build_preserve_bank.py"),
+    ("scripts/fc_real_bnw_rl.py", "scripts/fc_real_bnw_rl.py"),
+    ("scripts/fc_lab_coord.py", "scripts/fc_lab_coord.py"),
+    ("scripts/fc_taste.py", "scripts/fc_taste.py"),
+    ("src/civ_ai/civ5/eval/stats_ci.py", "src/civ_ai/civ5/eval/stats_ci.py"),
+    ("src/civ_ai/civ5/training/rl_methodology_fixes.py", "src/civ_ai/civ5/training/rl_methodology_fixes.py"),
+)
+
+GPU_CODE_SYNC_FILES: Tuple[str, ...] = (
+    "scripts/fc_real_bnw_rl.py",
+    "scripts/fc_gpu_batch_triage.py",
+    "scripts/fc_build_preserve_bank.py",
+    "scripts/fc_eval.py",
+    "scripts/fc_eval_fleet.py",
+    "scripts/fc_lab_coord.py",
+    "scripts/fc_space_imitation_train.py",
+    "scripts/fc_taste.py",
+    "src/civ_ai/civ5/eval/stats_ci.py",
+    "src/civ_ai/civ5/training/rl_methodology_fixes.py",
+    "src/civ_ai/civ5/training/fc_gpu_rl_trainer.py",
+    "src/civ_ai/civ5/training/fast_gpu_trainer.py",
+    "src/civ_ai/civ5/training/fc_rl_ops.py",
+    "src/civ_ai/civ5/models/recurrent_plan.py",
+    "src/civ_ai/civ5/models/pure_civformer.py",
+)
+
+DEFAULT_BINARY = ENGINE_PROFILES[DEFAULT_ENGINE_PROFILE]["remote_binary"]
 DEFAULT_DB = "/home/guido/civ5-work/data/equal.db"
 DEFAULT_LUA = "/home/guido/civ5-work/data/lua"
 DEFAULT_CLAIMS_DIR = REPO_ROOT / "runs" / "claims"
@@ -90,19 +165,61 @@ DEFAULT_BASELINE_ID = "cf_trade_plus_sci_safe_c6"
 
 VALID_MODES: Tuple[str, ...] = ("curriculum_ladder", "selfplay_league", "bold_escape")
 VALID_TRAINER_BACKENDS: Tuple[str, ...] = ("fast_single_process", "real_bnw_rl")
+VALID_ONLINE_ANCHOR_MODES: Tuple[str, ...] = ("moving_prev", "dual_anchor")
+DEFAULT_ONLINE_ANCHOR_MODE: str = "moving_prev"
+DEFAULT_DUAL_ANCHOR_SUB12_COEF: float = 0.40
+DEFAULT_DUAL_ANCHOR_SUB1_PEACE_COEF: float = 0.20
+DEFAULT_CAP_RISK_AUX_COEF: float = 0.40
+DEFAULT_RL_V_WIN_MIN: float = -1.0
+DEFAULT_RL_V_WIN_MAX: float = 3.3
+DEFAULT_ARM_D_CVFC_REL: str = "runs/cf_discovery_prep/cf_trade_plus_sci_safe_c6.cvfc"
 
 GCP_ACCOUNT = os.environ.get("CIV5_GCP_ACCOUNT", "")
 GCP_PROJECT = os.environ.get("CIV5_GCP_PROJECT", "reinforcenow")
 SSH_KEY = str(Path.home() / ".ssh" / "civ5_gcp_ed25519")
+SSH_PUB_KEY = str(Path.home() / ".ssh" / "civ5_gcp_ed25519.pub")
+
+# Multi-zone L4 burst fallback candidates when civ5-rl-gpu-v2 (us-central1-b) hits Spot stockout.
+# Always try US Spot zones FIRST (lowest latency & ~$0.35/hr) before non-US Spot or on-demand / asia-east1-a.
+# Tuple: (zone, machine_type, hourly_usd, is_spot)
+L4_BURST_CANDIDATES: Tuple[Tuple[str, str, float, bool], ...] = (
+    # 1. US Spot zones FIRST
+    ("us-central1-a", "g2-standard-12", 0.35, True),
+    ("us-central1-c", "g2-standard-12", 0.35, True),
+    ("us-east1-b", "g2-standard-12", 0.35, True),
+    ("us-east1-c", "g2-standard-12", 0.35, True),
+    ("us-east4-a", "g2-standard-12", 0.37, True),
+    ("us-west1-a", "g2-standard-12", 0.35, True),
+    ("us-west4-a", "g2-standard-12", 0.37, True),
+    # 2. Non-US Spot zones next
+    ("europe-west1-c", "g2-standard-12", 0.38, True),
+    ("europe-west6-b", "g2-standard-12", 0.38, True),
+    ("asia-east1-a", "g2-standard-12", 0.38, True),
+    ("asia-east1-b", "g2-standard-12", 0.38, True),
+    # 3. US on-demand fallback
+    ("us-central1-a", "g2-standard-8", 0.85, False),
+    ("us-central1-c", "g2-standard-8", 0.85, False),
+    ("us-east1-b", "g2-standard-8", 0.85, False),
+    ("us-east1-c", "g2-standard-8", 0.85, False),
+    ("us-east4-a", "g2-standard-8", 0.90, False),
+    ("us-west1-a", "g2-standard-8", 0.85, False),
+    ("us-west4-a", "g2-standard-8", 0.90, False),
+    # 4. Non-US on-demand fallback last
+    ("europe-west1-c", "g2-standard-8", 0.90, False),
+    ("europe-west4-a", "g2-standard-8", 0.90, False),
+    ("europe-west6-b", "g2-standard-8", 0.95, False),
+    ("asia-east1-a", "g2-standard-8", 0.90, False),
+)
 
 GCLOUD_START_TIMEOUT_SEC = 180.0
 GCLOUD_DESCRIBE_TIMEOUT_SEC = 60.0
 GCLOUD_STOP_TIMEOUT_SEC = 180.0
 GCLOUD_TEARDOWN_MAX_WORKERS = 2
+SSH_READY_TIMEOUT_SEC = 90.0
 SSH_TIMEOUT_SEC = 120.0
 SSH_CLEANUP_TIMEOUT_SEC = 15.0
-SCP_TIMEOUT_SEC = 120.0
-SSH_COLLECT_TIMEOUT_SEC = 600.0
+SCP_TIMEOUT_SEC = 300.0
+SSH_COLLECT_TIMEOUT_SEC = 900.0
 SSH_TRAIN_TIMEOUT_SEC = 900.0
 VGS_TIMEOUT_SEC = 600.0
 
@@ -139,6 +256,7 @@ class VMNode:
     hourly_usd: float = DEFAULT_CPU_VM_HOURLY_USD
     kind: str = "cpu"  # "cpu" | "gpu"
     machine_type: str = ""
+    is_burst: bool = False
 
     @property
     def physical_cores(self) -> int:
@@ -200,14 +318,232 @@ def utc_now_iso() -> str:
     )
 
 
-def sha256_file_short(path: Path) -> str:
+def sha256_file_full(path: Path) -> str:
     if not path or not path.is_file():
         return ""
     h = hashlib.sha256()
     with path.open("rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
-    return h.hexdigest()[:16]
+    return h.hexdigest()
+
+
+def sha256_file_short(path: Path) -> str:
+    full = sha256_file_full(path)
+    return full[:16] if full else ""
+
+
+def resolve_engine_profile(engine_profile: Optional[str] = None, binary: str = "") -> str:
+    """Resolve `v24` vs `v25` engine profile explicitly or auto-detect from `--binary` path."""
+    raw = str(engine_profile or "").strip().lower()
+    if raw in VALID_ENGINE_PROFILES:
+        return raw
+    if raw and raw != "auto":
+        raise ValueError(
+            f"Invalid engine_profile {engine_profile!r}; expected one of {VALID_ENGINE_PROFILES}"
+        )
+    bname = Path(str(binary or "")).name.lower()
+    if "v25_2" in bname or "v25.2" in bname:
+        return "v25_2"
+    if "v24" in bname:
+        return "v24"
+    return DEFAULT_ENGINE_PROFILE
+
+
+def validate_remote_binary_path(binary: str) -> str:
+    """Reject volatile `/dev/shm` binary paths (must reside in persistent `/home/guido/civ5-work/bin`)."""
+    raw = str(binary or DEFAULT_BINARY).strip()
+    if not raw:
+        return DEFAULT_BINARY
+    norm = os.path.normpath(raw)
+    if raw == "/dev/shm" or raw.startswith("/dev/shm/") or norm == "/dev/shm" or norm.startswith("/dev/shm/"):
+        raise ValueError(
+            f"Refusing volatile /dev/shm binary path {raw!r}; stage binaries under persistent {PERSISTENT_BIN_DIR}/"
+        )
+    return raw
+
+
+def _detect_binary_profile_tag(binary: str) -> Optional[str]:
+    """Return the engine profile explicitly encoded in `binary`'s filename, or None if generic."""
+    bname = Path(str(binary or "")).name.lower()
+    if not bname:
+        return None
+    if "v25_2" in bname or "v25.2" in bname:
+        return "v25_2"
+    if "v25" in bname:
+        return "v25"
+    if "v24" in bname:
+        return "v24"
+    return None
+
+
+def resolve_local_binary_path(
+    binary: str,
+    engine_profile: str = DEFAULT_ENGINE_PROFILE,
+    *,
+    required: bool = True,
+) -> Optional[Path]:
+    """Locate the verified local C++ binary corresponding to `binary` / `engine_profile`.
+
+    Fail-closed: NEVER falls back to another profile's binary (e.g. NEVER returns `v25` bytes
+    when `v25_2` is requested) and raises `FileNotFoundError` when `required=True` and the
+    requested profile's local binary is missing.
+    """
+    prof = resolve_engine_profile(engine_profile, binary=binary)
+    bin_tag = _detect_binary_profile_tag(binary)
+    if bin_tag is not None and bin_tag != prof:
+        raise ValueError(
+            f"Refusing mismatched binary {binary!r} (detected profile={bin_tag!r}) "
+            f"for requested engine_profile={prof!r}"
+        )
+
+    candidates: List[Path] = []
+    if binary:
+        p = Path(binary)
+        candidates.append(p)
+        candidates.append(REPO_ROOT / "runs" / "bin" / p.name)
+    prof_local = Path(ENGINE_PROFILES[prof]["local_binary"])
+    candidates.append(prof_local)
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    if required:
+        raise FileNotFoundError(
+            f"Requested local C++ engine binary for profile={prof!r} not found "
+            f"(expected {prof_local}; binary={binary!r}); refusing to fall back to another engine profile."
+        )
+    return None
+
+
+def build_engine_actor_env(
+    engine_profile: str = DEFAULT_ENGINE_PROFILE,
+    *,
+    db_path: str = DEFAULT_DB,
+    lua_path: str = DEFAULT_LUA,
+) -> Dict[str, str]:
+    """Build exact required v24/v25 runtime env vars for all remote CPU actor invocations."""
+    prof = resolve_engine_profile(engine_profile)
+    env: Dict[str, str] = dict(ENGINE_PROFILES[prof]["env"])
+    env.update(
+        {
+            "CIV5_FC_DB": str(db_path),
+            "CIV5_FC_LUA": str(lua_path),
+            "CIV5_FC_FEAT_SCHEMA": "2",
+            "CIV5_FC_RECORD_SEAT0_ONLY": "1",
+            "CIV5_FC_STRICT_AUDIT": "1",
+            "OMP_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+        }
+    )
+    return env
+
+
+def mimalloc_shell_prefix() -> str:
+    """Conditional remote shell snippet enabling `LD_PRELOAD` for `libmimalloc` when installed."""
+    so = shlex.quote(MIMALLOC_SO_PATH)
+    return (
+        f"if [ -f {so} ]; then "
+        f"export LD_PRELOAD={so} MIMALLOC_ALLOW_LARGE_OS_PAGES=1 MIMALLOC_PURGE_DELAY=-1; "
+        f"fi"
+    )
+
+
+def merge_and_validate_npz_shards(
+    shard_paths: Sequence[Path],
+    out_path: Path,
+    *,
+    observed_cp_leak: int = 0,
+    target_k: int = 64,
+) -> Dict[str, Any]:
+    """Merge per-VM `.npz` shards locally, validating zero NaN/Inf, disjoint IDs, and `cp_leak == 0`."""
+    import numpy as np  # lazy import preserves pure-stdlib top-level module
+
+    if int(observed_cp_leak) != 0:
+        raise ValueError(f"Refusing to merge RL batch with non-zero cp_leak={observed_cp_leak}")
+
+    loaded: List[Dict[str, Any]] = []
+    for sp in shard_paths:
+        p = Path(sp)
+        if not p.is_file():
+            continue
+        with np.load(p, allow_pickle=False) as z:
+            d = {k: z[k] for k in z.files}
+        if not d:
+            continue
+        n_rows = int(next(iter(d.values())).shape[0])
+        if n_rows > 0:
+            loaded.append(d)
+
+    if not loaded:
+        raise ValueError("No non-empty shard .npz files available to merge")
+
+    keys = sorted(loaded[0].keys())
+    for idx_s, d in enumerate(loaded[1:], start=1):
+        if sorted(d.keys()) != keys:
+            raise ValueError(
+                f"Shard {idx_s} key mismatch: missing={sorted(set(keys) - set(d.keys()))} "
+                f"extra={sorted(set(d.keys()) - set(keys))}"
+            )
+
+    # Validate strictly disjoint episode_id & decision_id across shards
+    for id_key in ("episode_id", "decision_id"):
+        if id_key in keys:
+            seen_ids: set[int] = set()
+            for idx_s, d in enumerate(loaded):
+                shard_ids = set(int(x) for x in np.unique(d[id_key]).tolist())
+                overlap = seen_ids & shard_ids
+                if overlap:
+                    sample = sorted(overlap)[:5]
+                    raise ValueError(
+                        f"Overlapping {id_key} across shards at shard {idx_s}: {len(overlap)} collisions (e.g. {sample})"
+                    )
+                seen_ids.update(shard_ids)
+
+    merged: Dict[str, Any] = {}
+    cand_pad_keys = {"cand_feat", "cand_verb", "cand_ptr", "cand_rel_qr", "cand_mask"}
+    for k in keys:
+        arrs = []
+        for d in loaded:
+            a = d[k]
+            if k in cand_pad_keys and a.ndim >= 2 and a.shape[1] < target_k:
+                pad_w = [(0, 0)] * a.ndim
+                pad_w[1] = (0, target_k - a.shape[1])
+                cval = -1 if k == "cand_ptr" else 0
+                a = np.pad(a, pad_w, mode="constant", constant_values=cval)
+            arrs.append(a)
+        cat = np.concatenate(arrs, axis=0)
+        if np.issubdtype(cat.dtype, np.floating) and not np.all(np.isfinite(cat)):
+            raise ValueError(f"Non-finite (NaN/Inf) values detected in merged array {k!r}")
+        merged[k] = cat
+
+    n_total = int(next(iter(merged.values())).shape[0])
+    n_episodes = int(np.unique(merged["episode_id"]).shape[0]) if "episode_id" in merged else 0
+    out_p = Path(out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp_npz = out_p.with_name(f".{out_p.stem}.{os.getpid()}.tmp.npz")
+    try:
+        np.savez(tmp_npz, **merged)
+        os.replace(str(tmp_npz), str(out_p))
+    except Exception:
+        try:
+            if tmp_npz.exists():
+                tmp_npz.unlink()
+        except OSError:
+            pass
+        raise
+    finally:
+        loaded.clear()
+        merged.clear()
+
+    return {
+        "path": str(out_p),
+        "n_shards": len(shard_paths),
+        "n_samples": n_total,
+        "n_keys": len(keys),
+        "n_episodes": n_episodes,
+        "cp_leak": int(observed_cp_leak),
+        "size_mb": round(out_p.stat().st_size / (1024 * 1024), 2),
+    }
 
 
 def write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
@@ -856,11 +1192,13 @@ class CurriculumScheduler:
     """
 
     STAGE_ORDER: Tuple[str, ...] = ("prince_king", "king_emperor", "emperor_deity")
+    VALID_STAGES: Tuple[str, ...] = ("prince_king", "king_emperor", "emperor_deity", "all4_balanced")
 
     STAGE_TARGET_WEIGHTS: Dict[str, Dict[str, float]] = {
         "prince_king": {"prince": 0.60, "king": 0.40, "emperor": 0.00, "deity": 0.00},
         "king_emperor": {"prince": 0.20, "king": 0.48, "emperor": 0.32, "deity": 0.00},
         "emperor_deity": {"prince": 0.20, "king": 0.00, "emperor": 0.40, "deity": 0.40},
+        "all4_balanced": {"prince": 0.35, "king": 0.25, "emperor": 0.20, "deity": 0.20},
     }
 
     DEFAULT_MAP_WEIGHTS: Dict[str, float] = {
@@ -883,7 +1221,7 @@ class CurriculumScheduler:
         window_size: int = 40,
         initial_stage: str = "prince_king",
     ) -> None:
-        if initial_stage not in self.STAGE_ORDER:
+        if initial_stage not in self.VALID_STAGES:
             raise ValueError(f"Unknown curriculum stage: {initial_stage!r}")
         floor = max(0.20, min(0.50, float(peaceful_archipelago_floor)))
         self.peaceful_archipelago_floor = floor
@@ -1114,6 +1452,7 @@ class KillSwitchThresholds:
     max_dow_rate: float = 0.10
     max_bankrupt_turns_delta: float = 15.0
     min_t100_cities: float = 3.5
+    min_t100_cities_delta: float = -0.40
     max_val_sub_kl: float = 0.15
     max_cum_kl_from_pi0: float = 0.35
     min_policy_entropy: float = 0.25
@@ -1129,8 +1468,10 @@ class OnlineTelemetry:
     games_completed: int = 0
     cp_leak: int = 0
     dow_rate: float = 0.0
-    bankrupt_turns_delta: float = 0.0
+    bankrupt_turns_delta: Optional[float] = None
     t100_cities: float = 4.0
+    t100_cities_delta: Optional[float] = None
+    baseline_t100_cities: Optional[float] = None
     val_max_sub_kl: float = 0.0
     cum_kl_from_pi0: Optional[float] = None
     policy_entropy: Optional[float] = None
@@ -1185,6 +1526,7 @@ def evaluate_inner_kill_switch(
     *,
     thresholds: KillSwitchThresholds = KillSwitchThresholds(),
     baseline_bankrupt_turns: Optional[float] = None,
+    baseline_t100_cities: Optional[float] = None,
     baseline_prince_wr: Optional[float] = None,
     baseline_archipelago_wr: Optional[float] = None,
 ) -> KillSwitchResult:
@@ -1249,6 +1591,25 @@ def evaluate_inner_kill_switch(
             reasons.append("non_finite_t100_cities")
         elif t100_cities < thresholds.min_t100_cities:
             reasons.append(f"t100_cities({t100_cities:.2f}<{thresholds.min_t100_cities:.2f})")
+
+    t100_delta_raw = _extract_metric(telemetry, "t100_cities_delta", None)
+    if t100_delta_raw is None and t100_raw is not None:
+        t100_base = (
+            baseline_t100_cities
+            if baseline_t100_cities is not None
+            else _extract_metric(telemetry, "baseline_t100_cities", None)
+        )
+        if t100_base is not None:
+            t100_delta_raw = float(t100_raw) - float(t100_base)
+    if t100_delta_raw is not None:
+        t100_delta = float(t100_delta_raw)
+        snapshot["t100_cities_delta"] = t100_delta
+        if not math.isfinite(t100_delta):
+            reasons.append("non_finite_t100_cities_delta")
+        elif t100_delta < thresholds.min_t100_cities_delta:
+            reasons.append(
+                f"t100_cities_delta({t100_delta:+.2f}<{thresholds.min_t100_cities_delta:+.2f})"
+            )
 
     kl_raw = _extract_metric(telemetry, "val_max_sub_kl", None)
     if kl_raw is not None:
@@ -1730,11 +2091,168 @@ def _ssh_base(ip: str) -> List[str]:
     ]
 
 
-def _default_vm_start(vm: VMNode) -> Tuple[bool, str, str]:
-    """Start a GCP VM via gcloud and resolve its external IP. Returns (ok, ip, err)."""
+def _scp_base() -> List[str]:
+    return [
+        "scp",
+        "-q",
+        "-i",
+        SSH_KEY,
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "UserKnownHostsFile=/dev/null",
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        "ConnectTimeout=15",
+    ]
+
+
+def _scp_to_vm(
+    local_path: Path,
+    ip: str,
+    remote_path: str,
+    *,
+    run_cmd_fn: Any = subprocess.run,
+    timeout: float = SCP_TIMEOUT_SEC,
+) -> None:
+    """Upload a local file to `guido@{ip}:{remote_path}` via SCP."""
+    src = Path(local_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"SCP upload source not found: {src}")
+    cmd = [*_scp_base(), str(src), f"guido@{ip}:{remote_path}"]
+    proc = run_cmd_fn(cmd, capture_output=True, text=True, timeout=timeout)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()[:300]
+        raise RuntimeError(f"SCP upload failed ({src.name} -> {ip}:{remote_path}, rc={proc.returncode}): {err}")
+
+
+def _scp_from_vm(
+    ip: str,
+    remote_path: str,
+    local_path: Path,
+    *,
+    run_cmd_fn: Any = subprocess.run,
+    timeout: float = SCP_TIMEOUT_SEC,
+) -> Path:
+    """Atomically download `guido@{ip}:{remote_path}` to `local_path` (temp file + os.replace)."""
+    dst = Path(local_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dst.parent / f".{dst.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    cmd = [*_scp_base(), f"guido@{ip}:{remote_path}", str(tmp_path)]
+    try:
+        proc = run_cmd_fn(cmd, capture_output=True, text=True, timeout=timeout)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()[:300]
+            raise RuntimeError(
+                f"SCP download failed ({ip}:{remote_path} -> {dst}, rc={proc.returncode}): {err}"
+            )
+        if not tmp_path.is_file():
+            raise RuntimeError(
+                f"SCP download succeeded (rc=0) but destination temp file is missing: {tmp_path}"
+            )
+        os.replace(str(tmp_path), str(dst))
+        return dst
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def critic_sidecar_path(cvfc_path: Union[str, Path]) -> Path:
+    """Canonical sibling `.critic.pt` sidecar path for a `.cvfc` checkpoint."""
+    return Path(f"{cvfc_path}.critic.pt")
+
+
+def cleanup_remote_path(
+    ip: str,
+    remote_path: str,
+    *,
+    run_cmd_fn: Any = subprocess.run,
+    timeout: float = SSH_TIMEOUT_SEC,
+) -> bool:
+    """Safely remove a verified remote shard/iteration directory on a Spot CPU or GPU VM."""
+    raw = str(remote_path or "").strip()
+    if not raw or not raw.startswith("/"):
+        return False
+    parts = [p for p in raw.split("/") if p]
+    if ".." in parts or len(parts) < 3:
+        return False
+    norm = "/" + "/".join(parts)
+    try:
+        proc = run_cmd_fn(
+            [*_ssh_base(ip), f"rm -rf -- {shlex.quote(norm)}"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()[:200]
+            print(f"[fc_online_rl] WARN: remote cleanup failed ({ip}:{norm}, rc={proc.returncode}): {err}", flush=True)
+            return False
+        return True
+    except Exception as exc:
+        print(f"[fc_online_rl] WARN: remote cleanup error ({ip}:{norm}): {type(exc).__name__}: {exc}", flush=True)
+        return False
+
+
+def wait_for_ssh_ready(
+    ip: str,
+    *,
+    timeout_sec: float = SSH_READY_TIMEOUT_SEC,
+    initial_backoff_sec: float = 2.0,
+    max_backoff_sec: float = 8.0,
+    run_cmd_fn: Any = subprocess.run,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> Tuple[bool, str]:
+    """Poll `ssh ... true` with bounded backoff up to `timeout_sec` (default 90s)."""
+    deadline = clock_fn() + max(1.0, float(timeout_sec))
+    backoff = max(0.5, float(initial_backoff_sec))
+    max_b = max(backoff, float(max_backoff_sec))
+    last_err = ""
+    while True:
+        remaining = deadline - clock_fn()
+        if remaining <= 0.0:
+            break
+        try:
+            r = run_cmd_fn(
+                [*_ssh_base(ip), "true"],
+                capture_output=True,
+                text=True,
+                timeout=min(15.0, max(1.0, remaining)),
+            )
+            if r.returncode == 0:
+                return True, ""
+            last_err = (r.stderr or r.stdout or f"rc={r.returncode}").strip()[:160]
+        except subprocess.TimeoutExpired:
+            last_err = "ssh_probe_timeout"
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"[:160]
+
+        remaining = deadline - clock_fn()
+        if remaining <= 0.0:
+            break
+        sleep_fn(min(backoff, remaining))
+        backoff = min(max_b, backoff * 1.5)
+    return False, f"sshd_readiness_timeout({timeout_sec:.0f}s): {last_err or 'unreachable'}"
+
+
+def _default_vm_start(
+    vm: VMNode,
+    *,
+    run_cmd_fn: Any = subprocess.run,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
+    ssh_ready_timeout_sec: float = SSH_READY_TIMEOUT_SEC,
+) -> Tuple[bool, str, str]:
+    """Start a GCP VM via gcloud, resolve its external IP, and wait for sshd readiness (<=90s)."""
     acct_args = _gcloud_auth_args()
     try:
-        r = subprocess.run(
+        r = run_cmd_fn(
             ["gcloud", "compute", "instances", "start", vm.name, f"--zone={vm.zone}", *acct_args, "--quiet"],
             capture_output=True,
             text=True,
@@ -1747,9 +2265,10 @@ def _default_vm_start(vm: VMNode) -> Tuple[bool, str, str]:
     if r.returncode != 0:
         return False, "", (r.stderr or r.stdout or "").strip()[:200]
 
+    ip = ""
     for _ in range(30):
         try:
-            d = subprocess.run(
+            d = run_cmd_fn(
                 [
                     "gcloud",
                     "compute",
@@ -1764,13 +2283,26 @@ def _default_vm_start(vm: VMNode) -> Tuple[bool, str, str]:
                 text=True,
                 timeout=GCLOUD_DESCRIBE_TIMEOUT_SEC,
             )
-            ip = d.stdout.strip()
-            if ip:
-                return True, ip, ""
+            cand_ip = (d.stdout or "").strip()
+            if cand_ip:
+                ip = cand_ip
+                break
         except subprocess.TimeoutExpired:
             pass
-        time.sleep(3)
-    return False, "", "describe_ip_timeout"
+        sleep_fn(3)
+    if not ip:
+        return False, "", "describe_ip_timeout"
+
+    ssh_ok, ssh_err = wait_for_ssh_ready(
+        ip,
+        timeout_sec=ssh_ready_timeout_sec,
+        run_cmd_fn=run_cmd_fn,
+        sleep_fn=sleep_fn,
+        clock_fn=clock_fn,
+    )
+    if not ssh_ok:
+        return False, "", ssh_err
+    return True, ip, ""
 
 
 def _default_vm_stop(vm: VMNode) -> bool:
@@ -1795,6 +2327,180 @@ def _default_vm_stop(vm: VMNode) -> bool:
         if attempt == 0:
             time.sleep(2.0)
     return False
+
+
+def _default_vm_delete(vm: VMNode, *, run_cmd_fn: Any = subprocess.run) -> bool:
+    """Unconditionally delete a temporary burst GCP VM and confirm NOT_FOUND."""
+    cmd = [
+        "gcloud",
+        "compute",
+        "instances",
+        "delete",
+        vm.name,
+        f"--zone={vm.zone}",
+        *_gcloud_auth_args(),
+        "--quiet",
+    ]
+    deleted = False
+    for attempt in range(2):
+        try:
+            r = run_cmd_fn(cmd, capture_output=True, text=True, timeout=GCLOUD_STOP_TIMEOUT_SEC)
+            if r.returncode == 0 or "not found" in (r.stderr or "").lower():
+                deleted = True
+                break
+        except Exception:
+            pass
+        if attempt == 0:
+            time.sleep(2.0)
+    if deleted:
+        desc_cmd = [
+            "gcloud",
+            "compute",
+            "instances",
+            "describe",
+            vm.name,
+            f"--zone={vm.zone}",
+            *_gcloud_auth_args(),
+            "--format=value(status)",
+        ]
+        for _ in range(30):
+            try:
+                d = run_cmd_fn(desc_cmd, capture_output=True, text=True, timeout=GCLOUD_DESCRIBE_TIMEOUT_SEC)
+                if d.returncode != 0:
+                    break
+            except Exception:
+                break
+            time.sleep(2.0)
+    return deleted
+
+
+def _create_l4_burst_vm(
+    burst_name: str,
+    *,
+    candidates: Sequence[Tuple[str, str, float, bool]] = L4_BURST_CANDIDATES,
+    ssh_pub_key_path: str = SSH_PUB_KEY,
+    run_cmd_fn: Any = subprocess.run,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> Tuple[bool, Optional[VMNode], str, str]:
+    """Provision a temporary multi-zone L4 burst VM when `civ5-rl-gpu-v2` hits Spot stockout."""
+    pub_p = Path(ssh_pub_key_path)
+    if not pub_p.is_file():
+        return False, None, "", f"missing_ssh_pub_key({ssh_pub_key_path})"
+    pubkey = pub_p.read_text(encoding="utf-8").strip()
+    acct_args = _gcloud_auth_args()
+    errors: List[str] = []
+
+    for zone, mtype, rate_hr, is_spot in candidates:
+        pm_tag = "SPOT" if is_spot else "STD"
+        print(
+            f"[fc_online_rl] Trying {pm_tag} L4 burst {burst_name} ({mtype}, ${rate_hr:.2f}/hr) in {zone}...",
+            flush=True,
+        )
+        create_cmd = [
+            "gcloud",
+            "compute",
+            "instances",
+            "create",
+            burst_name,
+            f"--zone={zone}",
+            *acct_args,
+            f"--machine-type={mtype}",
+            "--maintenance-policy=TERMINATE",
+            "--image-family=pytorch-2-9-cu129-ubuntu-2404-nvidia-580",
+            "--image-project=deeplearning-platform-release",
+            "--boot-disk-auto-delete",
+            "--boot-disk-size=100GB",
+            "--boot-disk-type=pd-balanced",
+            "--labels=civ5-managed=burst",
+            f"--metadata=ssh-keys=guido:{pubkey}",
+            "--quiet",
+        ]
+        if is_spot:
+            create_cmd.extend(["--provisioning-model=SPOT", "--instance-termination-action=DELETE"])
+        try:
+            r = run_cmd_fn(create_cmd, capture_output=True, text=True, timeout=GCLOUD_START_TIMEOUT_SEC)
+        except Exception as exc:
+            errors.append(f"{zone}/{mtype}:create_exc:{exc}")
+            continue
+        if r.returncode != 0:
+            err_tail = (r.stderr or r.stdout or "").strip()[:160]
+            errors.append(f"{zone}/{mtype}:{err_tail}")
+            continue
+
+        vcpus = int(mtype.rsplit("-", 1)[-1]) if mtype.rsplit("-", 1)[-1].isdigit() else 8
+        burst_node = VMNode(
+            name=burst_name,
+            zone=zone,
+            vcpus=vcpus,
+            threads_per_core=2,
+            hourly_usd=float(rate_hr),
+            kind="gpu",
+            machine_type=mtype,
+            is_burst=True,
+        )
+        # Resolve IP and verify sshd + nvidia-smi readiness; delete unconditionally on failure
+        ip = ""
+        try:
+            for _ in range(40):
+                d = run_cmd_fn(
+                    [
+                        "gcloud",
+                        "compute",
+                        "instances",
+                        "describe",
+                        burst_name,
+                        f"--zone={zone}",
+                        *acct_args,
+                        "--format=value(networkInterfaces[0].accessConfigs[0].natIP)",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=GCLOUD_DESCRIBE_TIMEOUT_SEC,
+                )
+                cand_ip = (d.stdout or "").strip()
+                if cand_ip:
+                    ip = cand_ip
+                    break
+                sleep_fn(3.0)
+            if not ip:
+                raise RuntimeError("describe_ip_timeout")
+            ssh_ok, ssh_err = wait_for_ssh_ready(
+                ip,
+                timeout_sec=180.0,
+                run_cmd_fn=run_cmd_fn,
+                sleep_fn=sleep_fn,
+                clock_fn=clock_fn,
+            )
+            if not ssh_ok:
+                raise RuntimeError(ssh_err)
+            gpu_ready = False
+            gpu_deadline = clock_fn() + 180.0
+            while clock_fn() < gpu_deadline:
+                chk = run_cmd_fn(
+                    [*_ssh_base(ip), "nvidia-smi -L >/dev/null"],
+                    capture_output=True,
+                    text=True,
+                    timeout=20.0,
+                )
+                if chk.returncode == 0:
+                    gpu_ready = True
+                    break
+                sleep_fn(4.0)
+            if not gpu_ready:
+                raise RuntimeError("nvidia_smi_readiness_timeout(180s)")
+            print(f"[fc_online_rl] L4 burst VM {burst_name} ({mtype}, {zone}, {ip}) ready!", flush=True)
+            return True, burst_node, ip, ""
+        except Exception as exc:
+            print(
+                f"[fc_online_rl] L4 burst VM {burst_name} ({zone}) failed readiness ({exc}); deleting immediately...",
+                flush=True,
+            )
+            _default_vm_delete(burst_node, run_cmd_fn=run_cmd_fn)
+            errors.append(f"{zone}/{mtype}:ready_err:{exc}")
+            continue
+
+    return False, None, "", f"all_l4_burst_zones_failed({len(errors)}): {'; '.join(errors[:3])}"
 
 
 def build_burst_gpu_create_cmd(
@@ -1985,8 +2691,10 @@ class SpotFleetManager:
         self.active_gpu_vm: Optional[Dict[str, Any]] = None
         self.claimed_nodes: Dict[str, VMNode] = {}
         self.started_nodes: Dict[str, VMNode] = {}
+        self.burst_nodes: Dict[str, VMNode] = {}
         self.stocked_out: List[str] = []
         self.stopped_vms: List[str] = []
+        self.deleted_burst_vms: List[str] = []
         self.released_claims: List[str] = []
 
     def acquire_and_start_cpu_fleet(
@@ -2078,6 +2786,39 @@ class SpotFleetManager:
 
         ok_start, ip, err = self.vm_start_fn(gpu_vm)
         if not ok_start:
+            # Automatic multi-zone L4 burst VM fallback when civ5-rl-gpu-v2 hits Spot stockout
+            if self.vm_start_fn is _default_vm_start and gpu_vm.name == "civ5-rl-gpu-v2":
+                self.stocked_out.append(f"{gpu_vm.name}:{err or 'stockout'}")
+                short_tag = hashlib.sha256(f"{self.owner}:{self.pid}".encode("utf-8")).hexdigest()[:6]
+                burst_name = f"civ5-rl-l4-burst-{short_tag}"
+                print(
+                    f"[fc_online_rl] Primary {gpu_vm.name} ({gpu_vm.zone}) unavailable; "
+                    f"falling back to temporary L4 burst VM {burst_name}...",
+                    flush=True,
+                )
+                b_ok, b_node, b_ip, b_err = _create_l4_burst_vm(burst_name)
+                if b_ok and b_node is not None:
+                    fc_lab_coord.claim_resource(
+                        self.claims_dir,
+                        b_node.name,
+                        owner=self.owner,
+                        ttl_sec=self.lease_ttl_sec,
+                        pid=self.pid,
+                        note=f"burst_l4:{note or self.owner}",
+                    )
+                    self.claimed_nodes[b_node.name] = b_node
+                    self.burst_nodes[b_node.name] = b_node
+                    self.started_nodes[b_node.name] = b_node
+                    self.active_gpu_vm = {
+                        "node": b_node,
+                        "name": b_node.name,
+                        "zone": b_node.zone,
+                        "ip": b_ip,
+                        "is_burst": True,
+                        "started_ts": time.time(),
+                    }
+                    return self.active_gpu_vm
+                err = f"{err} | burst_fallback_failed: {b_err}"
             fc_lab_coord.release_claim(self.claims_dir, gpu_vm.name, owner=self.owner)
             self.claimed_nodes.pop(gpu_vm.name, None)
             raise RuntimeError(f"Failed to start GPU VM {gpu_vm.name} ({gpu_vm.zone}): {err}")
@@ -2088,6 +2829,7 @@ class SpotFleetManager:
             "name": gpu_vm.name,
             "zone": gpu_vm.zone,
             "ip": ip,
+            "is_burst": bool(gpu_vm.is_burst),
             "started_ts": time.time(),
         }
         return self.active_gpu_vm
@@ -2113,21 +2855,34 @@ class SpotFleetManager:
         return rate
 
     def stop_and_release_all(self) -> Dict[str, Any]:
-        """Unconditionally stop all started VMs and release all owned `fc_lab_coord` leases."""
+        """Unconditionally stop all started VMs, DELETE any temporary burst VMs, and release all leases."""
         stop_errors: List[str] = []
         nodes_to_stop = list(self.started_nodes.values())
         if nodes_to_stop and not self.dry_run:
+            def _teardown_one(vm: VMNode) -> Tuple[bool, bool]:
+                if vm.is_burst or vm.name in self.burst_nodes:
+                    print(
+                        f"[fc_online_rl] Unconditionally DELETING temporary burst VM {vm.name} ({vm.zone})...",
+                        flush=True,
+                    )
+                    return _default_vm_delete(vm), True
+                return bool(self.vm_stop_fn(vm)), False
+
             with concurrent.futures.ThreadPoolExecutor(
                 max_workers=min(GCLOUD_TEARDOWN_MAX_WORKERS, len(nodes_to_stop))
             ) as ex:
-                fut_map = {ex.submit(self.vm_stop_fn, vm): vm for vm in nodes_to_stop}
+                fut_map = {ex.submit(_teardown_one, vm): vm for vm in nodes_to_stop}
                 for fut, vm in fut_map.items():
                     try:
-                        ok = bool(fut.result())
+                        ok, was_burst = fut.result()
                         if ok:
                             self.stopped_vms.append(vm.name)
+                            if was_burst:
+                                self.deleted_burst_vms.append(vm.name)
                         else:
-                            stop_errors.append(f"{vm.name}:stop_returned_false")
+                            stop_errors.append(
+                                f"{vm.name}:{'delete' if was_burst else 'stop'}_returned_false"
+                            )
                     except Exception as exc:
                         stop_errors.append(f"{vm.name}:{type(exc).__name__}:{exc}")
         elif nodes_to_stop and self.dry_run:
@@ -2135,6 +2890,7 @@ class SpotFleetManager:
                 self.stopped_vms.append(vm.name)
 
         self.started_nodes.clear()
+        self.burst_nodes.clear()
         self.active_cpu_vms.clear()
         self.active_gpu_vm = None
 
@@ -2149,6 +2905,7 @@ class SpotFleetManager:
 
         return {
             "stopped_vms": list(self.stopped_vms),
+            "deleted_burst_vms": list(self.deleted_burst_vms),
             "released_claims": list(self.released_claims),
             "errors": stop_errors,
         }
@@ -2167,11 +2924,13 @@ def build_fast_gpu_triage_command(
     sub12_kl_mult: float = 4.0,
     preset: str = "fast_8",
     top_k: int = 1,
+    preserve_bank: Optional[str] = None,
+    space_bank: Optional[str] = None,
     python_exe: str = "python3",
     script_path: str = "/home/guido/civ/scripts/fc_gpu_batch_triage.py",
 ) -> List[str]:
     """Build warm single-process GPU batch triage command (`--fast-single-process --anchor-mode moving_prev`)."""
-    return [
+    cmd = [
         python_exe,
         script_path,
         "--fast-single-process",
@@ -2194,6 +2953,11 @@ def build_fast_gpu_triage_command(
         "--sub12-kl-mult",
         f"{float(sub12_kl_mult):.6g}",
     ]
+    if preserve_bank:
+        cmd.extend(["--preserve-bank", str(preserve_bank)])
+    if space_bank:
+        cmd.extend(["--space-bank", str(space_bank)])
+    return cmd
 
 
 def build_gpu_learner_command(
@@ -2203,50 +2967,341 @@ def build_gpu_learner_command(
     rl_batch: str,
     out_cvfc: Path,
     metrics_json: Path,
+    anchor_mode: str = DEFAULT_ONLINE_ANCHOR_MODE,
+    frozen_ref_cvfc: Optional[Path] = None,
+    dual_anchor_sub12_coef: float = DEFAULT_DUAL_ANCHOR_SUB12_COEF,
+    dual_anchor_sub1_peace_coef: float = DEFAULT_DUAL_ANCHOR_SUB1_PEACE_COEF,
     target_kl: float = 0.025,
     sub12_kl_mult: float = 4.0,
     gamma: float = 0.9985,
-    lr: float = 2e-5,
+    lr: float = 1.2e-5,
     epochs: int = 3,
+    loss: str = "ppo",
+    vtrace_rho_bar: float = 1.2,
+    clip_eps: float = 0.16,
+    kl_min: float = 0.18,
+    kl_max: float = 2.0,
+    minibatch_size: int = 1024,
     mode: str = "curriculum_ladder",
+    plan_pg_coef: float = 0.06,
+    plan_aux_coef: float = 0.08,
+    cap_risk_aux_coef: float = DEFAULT_CAP_RISK_AUX_COEF,
+    threat_kl_peace_mult: float = 4.0,
+    max_sub_kl_stop: float = 0.10,
+    val_frac: float = 0.10,
+    preserve_bank: Optional[str] = None,
+    space_bank: Optional[str] = None,
+    space_coef: float = 0.04,
+    init_critic_sidecar: Optional[Union[str, Path]] = None,
+    save_critic_sidecar: Optional[Union[str, Path]] = None,
+    v_win_min: float = DEFAULT_RL_V_WIN_MIN,
+    v_win_max: float = DEFAULT_RL_V_WIN_MAX,
     python_exe: str = sys.executable,
     script_path: Optional[str] = None,
 ) -> List[str]:
-    """Build moving-anchor online RL update command (`anchor = pi_{k-1}`)."""
+    """Build moving-anchor or dual-anchor online RL update command."""
+    eff_anchor_mode = str(anchor_mode or DEFAULT_ONLINE_ANCHOR_MODE).strip().lower()
+    if eff_anchor_mode not in VALID_ONLINE_ANCHOR_MODES:
+        raise ValueError(
+            f"Invalid anchor_mode {anchor_mode!r}; expected one of {VALID_ONLINE_ANCHOR_MODES}"
+        )
+    eff_loss = str(loss or "ppo").strip().lower()
+    if eff_loss not in ("ppo", "cispo", "awr"):
+        raise ValueError(f"Invalid loss {loss!r}; expected one of ('ppo', 'cispo', 'awr')")
+    ref_arg = frozen_ref_cvfc if (eff_anchor_mode == "dual_anchor" and frozen_ref_cvfc is not None) else anchor_cvfc
     ent_coef = 0.008 if mode == "bold_escape" else 0.005
-    return [
+    cmd = [
         python_exe,
         script_path or str(SCRIPTS_DIR / "fc_real_bnw_rl.py"),
         "train",
+        "--anchor-mode",
+        eff_anchor_mode,
         "--init-cvfc",
         str(init_cvfc),
         "--ref-cvfc",
+        str(ref_arg),
+        "--prev-cvfc",
         str(anchor_cvfc),
         "--rl-batch",
         str(rl_batch),
         "--loss",
-        "cispo",
+        eff_loss,
+        "--crn-grpo",
+        "--plan-pg-smdp",
+        "--plan-pg-coef",
+        f"{float(plan_pg_coef):.6g}",
+        "--plan-aux-coef",
+        f"{float(plan_aux_coef):.6g}",
+        "--cap-risk-aux-coef",
+        f"{max(0.0, float(cap_risk_aux_coef)):.6g}",
         "--adaptive-kl",
+        "--kl-min",
+        f"{float(kl_min):.6g}",
+        "--kl-max",
+        f"{float(kl_max):.6g}",
         "--target-kl",
         f"{float(target_kl):.6g}",
         "--sub12-kl-mult",
         f"{float(sub12_kl_mult):.6g}",
+        "--threat-kl-peace-mult",
+        f"{float(threat_kl_peace_mult):.6g}",
+        "--sub-kl-balance",
+        "--sub-balance-alpha",
+        "0.5",
+        "--max-sub-kl-stop",
+        f"{float(max_sub_kl_stop):.6g}",
         "--gamma-turn",
         f"{float(gamma):.6g}",
         "--ema-kl-coef",
         "0.25",
         "--use-behavior-logp",
+        "--vtrace-rho-bar",
+        f"{float(vtrace_rho_bar):.6g}",
+        "--clip-eps",
+        f"{float(clip_eps):.6g}",
+        "--minibatch-size",
+        str(int(minibatch_size)),
+        "--val-frac",
+        f"{float(val_frac):.6g}",
         "--epochs",
         str(int(epochs)),
         "--lr",
         f"{float(lr):.6g}",
         "--ent-coef",
         f"{ent_coef:.6g}",
+        "--v-win-min",
+        f"{float(v_win_min):.6g}",
+        "--v-win-max",
+        f"{float(v_win_max):.6g}",
         "--out-cvfc",
         str(out_cvfc),
         "--metrics-json",
         str(metrics_json),
     ]
+    if eff_anchor_mode == "dual_anchor":
+        cmd.extend(
+            [
+                "--dual-anchor-sub12-coef",
+                f"{float(dual_anchor_sub12_coef):.6g}",
+                "--dual-anchor-sub1-peace-coef",
+                f"{float(dual_anchor_sub1_peace_coef):.6g}",
+            ]
+        )
+    if preserve_bank:
+        cmd.extend(["--preserve-bank", str(preserve_bank)])
+    if space_bank:
+        cmd.extend(["--space-bank", str(space_bank), "--space-coef", f"{float(space_coef):.6g}"])
+    if init_critic_sidecar:
+        cmd.extend(["--init-critic-sidecar", str(init_critic_sidecar)])
+    if save_critic_sidecar:
+        cmd.extend(["--save-critic-sidecar", str(save_critic_sidecar)])
+    return cmd
+
+
+def _coerce_finite_float(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    return fv if math.isfinite(fv) else None
+
+
+def parse_real_bnw_rl_metrics(
+    metrics_data: Mapping[str, Any],
+    *,
+    fallback_stdout: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Extract normalized online-RL metrics & `out_cvfc` from `fc_real_bnw_rl.py --metrics-json`."""
+    fb = fallback_stdout or {}
+    offline_val = metrics_data.get("offline_val") if isinstance(metrics_data.get("offline_val"), Mapping) else {}
+    last_ep = metrics_data.get("last_epoch") if isinstance(metrics_data.get("last_epoch"), Mapping) else {}
+
+    out_cvfc = str(metrics_data.get("out_cvfc") or fb.get("out_cvfc") or "").strip()
+
+    val_max_sub_kl = _coerce_finite_float(offline_val.get("val_max_sub_kl"))
+    if val_max_sub_kl is None:
+        val_max_sub_kl = _coerce_finite_float(metrics_data.get("val_max_sub_kl"))
+    if val_max_sub_kl is None:
+        drift_map = last_ep.get("policy_drift_by_subsystem")
+        if isinstance(drift_map, Mapping):
+            finite_vals = [
+                fv for v in drift_map.values() if (fv := _coerce_finite_float(v)) is not None
+            ]
+            if finite_vals:
+                val_max_sub_kl = max(finite_vals)
+    if val_max_sub_kl is None:
+        val_max_sub_kl = (
+            _coerce_finite_float(last_ep.get("ema_kl"))
+            or _coerce_finite_float(last_ep.get("approx_kl"))
+            or _coerce_finite_float(fb.get("val_max_sub_kl"))
+        )
+
+    policy_entropy = (
+        _coerce_finite_float(metrics_data.get("policy_entropy"))
+        if metrics_data.get("policy_entropy") is not None
+        else _coerce_finite_float(last_ep.get("entropy"))
+    )
+    if policy_entropy is None:
+        policy_entropy = _coerce_finite_float(fb.get("policy_entropy"))
+
+    val_loss = _coerce_finite_float(metrics_data.get("val_loss"))
+    if val_loss is None:
+        val_loss = (
+            _coerce_finite_float(offline_val.get("val_cf_rank_loss"))
+            or _coerce_finite_float(offline_val.get("val_space_ce"))
+            or _coerce_finite_float(last_ep.get("v_loss"))
+            or _coerce_finite_float(fb.get("val_loss"))
+        )
+
+    rolled_back_to_epoch_raw = last_ep.get("rolled_back_to_epoch")
+    rolled_back_to_epoch: Optional[int] = None
+    if rolled_back_to_epoch_raw is not None:
+        try:
+            rolled_back_to_epoch = int(rolled_back_to_epoch_raw)
+        except (TypeError, ValueError):
+            rolled_back_to_epoch = None
+
+    out: Dict[str, Any] = {
+        "out_cvfc": out_cvfc,
+        "val_max_sub_kl": val_max_sub_kl,
+        "val_mean_sub_kl": _coerce_finite_float(
+            offline_val.get("val_mean_sub_kl", metrics_data.get("val_mean_sub_kl"))
+        ),
+        "policy_entropy": policy_entropy,
+        "val_loss": val_loss,
+        "val_v_loss": _coerce_finite_float(
+            offline_val.get("val_v_loss", metrics_data.get("val_v_loss"))
+        ),
+        "val_explained_variance": _coerce_finite_float(
+            offline_val.get("val_explained_variance", metrics_data.get("val_explained_variance"))
+        ),
+        "val_win_brier": _coerce_finite_float(
+            offline_val.get("val_win_brier", metrics_data.get("val_win_brier"))
+        ),
+        "val_cap_risk_auroc": _coerce_finite_float(
+            offline_val.get(
+                "val_cap_risk_auroc",
+                offline_val.get("val_cap_risk_20t_auroc", metrics_data.get("val_cap_risk_auroc")),
+            )
+        ),
+        "step0_approx_kl": _coerce_finite_float(metrics_data.get("step0_approx_kl")),
+        "step0_clip_fraction": _coerce_finite_float(metrics_data.get("step0_clip_fraction")),
+        "out_critic_sidecar": str(metrics_data.get("out_critic_sidecar") or "").strip(),
+        "rolled_back_to_epoch": rolled_back_to_epoch,
+        "val_armd_sub_kl_1": _coerce_finite_float(
+            offline_val.get("val_armd_sub_kl_1", metrics_data.get("val_armd_sub_kl_1"))
+        ),
+        "val_armd_sub_kl_12": _coerce_finite_float(
+            offline_val.get("val_armd_sub_kl_12", metrics_data.get("val_armd_sub_kl_12"))
+        ),
+        "val_armd_mean_sub_kl": _coerce_finite_float(
+            offline_val.get("val_armd_mean_sub_kl", metrics_data.get("val_armd_mean_sub_kl"))
+        ),
+        "cum_kl_from_pi0": _coerce_finite_float(
+            metrics_data.get("cum_kl_from_pi0", fb.get("cum_kl_from_pi0"))
+        ),
+        "prince_wr_drop_pp": _coerce_finite_float(
+            metrics_data.get("prince_wr_drop_pp", fb.get("prince_wr_drop_pp"))
+        ),
+        "archipelago_wr_ratio": _coerce_finite_float(
+            metrics_data.get("archipelago_wr_ratio", fb.get("archipelago_wr_ratio"))
+        ),
+    }
+    return {k: v for k, v in out.items() if v is not None and v != ""}
+
+
+def parse_fast_triage_metrics(
+    leaderboard_data: Mapping[str, Any],
+    *,
+    stdout_data: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Extract top exported survivor path + exact val KL / entropy / loss from `triage_leaderboard.json`."""
+    fb = stdout_data or {}
+    survivors = leaderboard_data.get("exported_survivors")
+    if not isinstance(survivors, list):
+        survivors = fb.get("exported_survivors") if isinstance(fb.get("exported_survivors"), list) else []
+
+    top_surv: Mapping[str, Any] = survivors[0] if (survivors and isinstance(survivors[0], Mapping)) else {}
+    out_cvfc = str(
+        top_surv.get("path")
+        or fb.get("out_cvfc")
+        or fb.get("top_cvfc")
+        or ""
+    ).strip()
+    winner_name = str(top_surv.get("name") or "").strip()
+
+    lb_entries = leaderboard_data.get("leaderboard")
+    matched_entry: Mapping[str, Any] = {}
+    if isinstance(lb_entries, list) and lb_entries:
+        if winner_name:
+            for item in lb_entries:
+                if isinstance(item, Mapping):
+                    v_dict = item.get("variant") if isinstance(item.get("variant"), Mapping) else {}
+                    if str(v_dict.get("name", "")) == winner_name:
+                        matched_entry = item
+                        break
+        if not matched_entry and isinstance(lb_entries[0], Mapping):
+            matched_entry = lb_entries[0]
+
+    val_m = matched_entry.get("val_metrics") if isinstance(matched_entry.get("val_metrics"), Mapping) else {}
+    surv_val_m = top_surv.get("val_metrics") if isinstance(top_surv.get("val_metrics"), Mapping) else {}
+    tr_stats = matched_entry.get("train_stats") if isinstance(matched_entry.get("train_stats"), Mapping) else {}
+    last_ep = tr_stats.get("last_epoch") if isinstance(tr_stats.get("last_epoch"), Mapping) else {}
+
+    val_max_sub_kl = _coerce_finite_float(val_m.get("sub_drift_max_kl"))
+    if val_max_sub_kl is None:
+        val_max_sub_kl = _coerce_finite_float(val_m.get("val_max_sub_kl"))
+    if val_max_sub_kl is None:
+        drift_map = val_m.get("policy_drift_by_subsystem")
+        if isinstance(drift_map, Mapping):
+            finite_vals = [
+                fv for v in drift_map.values() if (fv := _coerce_finite_float(v)) is not None
+            ]
+            if finite_vals:
+                val_max_sub_kl = max(finite_vals)
+    if val_max_sub_kl is None:
+        val_max_sub_kl = (
+            _coerce_finite_float(val_m.get("peaceful_preserve_kl"))
+            or _coerce_finite_float(surv_val_m.get("peaceful_preserve_kl"))
+            or _coerce_finite_float(fb.get("val_max_sub_kl"))
+        )
+
+    policy_entropy = (
+        _coerce_finite_float(last_ep.get("entropy"))
+        if last_ep.get("entropy") is not None
+        else _coerce_finite_float(val_m.get("policy_entropy"))
+    )
+    if policy_entropy is None:
+        policy_entropy = _coerce_finite_float(fb.get("policy_entropy"))
+
+    val_loss = (
+        _coerce_finite_float(last_ep.get("total_loss"))
+        if last_ep.get("total_loss") is not None
+        else _coerce_finite_float(last_ep.get("v_loss"))
+    )
+    if val_loss is None:
+        val_loss = _coerce_finite_float(fb.get("val_loss"))
+
+    out: Dict[str, Any] = {
+        "out_cvfc": out_cvfc,
+        "winner_name": winner_name,
+        "n_exported": len(survivors),
+        "val_max_sub_kl": val_max_sub_kl,
+        "policy_entropy": policy_entropy,
+        "val_loss": val_loss,
+        "cum_kl_from_pi0": _coerce_finite_float(
+            leaderboard_data.get("cum_kl_from_pi0", fb.get("cum_kl_from_pi0"))
+        ),
+        "prince_wr_drop_pp": _coerce_finite_float(
+            leaderboard_data.get("prince_wr_drop_pp", fb.get("prince_wr_drop_pp"))
+        ),
+        "archipelago_wr_ratio": _coerce_finite_float(
+            leaderboard_data.get("archipelago_wr_ratio", fb.get("archipelago_wr_ratio"))
+        ),
+    }
+    return {k: v for k, v in out.items() if v is not None and v != ""}
 
 
 def build_learner_env(
@@ -2275,25 +3330,85 @@ def build_remote_actor_daemon_command(
     worker_cap: int,
     mode: str,
     lineage_id: str,
+    engine_profile: str = "",
     db_path: str = DEFAULT_DB,
     lua_path: str = DEFAULT_LUA,
     mix_spec_json: Optional[str] = None,
 ) -> str:
     """Build shell command launching persistent physical-core-capped hot-reload actor loop on a Spot VM."""
+    eff_binary = validate_remote_binary_path(binary)
+    prof = resolve_engine_profile(engine_profile, binary=eff_binary)
+    eng_env = build_engine_actor_env(prof, db_path=db_path, lua_path=lua_path)
+    eng_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in eng_env.items())
     mix_env = f"CIV5_MIX_SPEC_JSON={shlex.quote(mix_spec_json)} " if mix_spec_json else ""
     return (
         f"mkdir -p {shlex.quote(hot_reload_dir)} {shlex.quote(out_dir)} && "
-        f"CIV5_FC_BINARY={shlex.quote(binary)} "
-        f"CIV5_FC_DB={shlex.quote(db_path)} "
-        f"CIV5_FC_LUA={shlex.quote(lua_path)} "
+        f"{mimalloc_shell_prefix()} && "
+        f"{eng_prefix} "
+        f"CIV5_FC_BINARY={shlex.quote(eff_binary)} "
         f"CIV5_ACTOR_WORKERS={int(worker_cap)} "
         f"CIV5_HOT_RELOAD_DIR={shlex.quote(hot_reload_dir)} "
         f"CIV5_ONLINE_MODE={shlex.quote(mode)} "
         f"CIV5_ONLINE_LINEAGE={shlex.quote(lineage_id)} "
         f"{mix_env}"
-        f"OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 "
         f"python3 -u /home/guido/civ/scripts/run_fc_rl_production.py --mode actor "
-        f"--workers {int(worker_cap)} --binary {shlex.quote(binary)}"
+        f"--workers {int(worker_cap)} --binary {shlex.quote(eff_binary)}"
+    )
+
+
+def build_remote_collect_batch_command(
+    *,
+    worker_script: str,
+    binary: str,
+    checkpoint: str,
+    out_dir: str,
+    worker_cap: int,
+    mix_spec_json: str,
+    lineage_id: str,
+    iteration: int,
+    vm_index: int = 0,
+    games: int = 32,
+    group_k: int = 4,
+    seed_base: int = DEFAULT_ONLINE_SEED_BASE,
+    gamma_turn: float = 0.9985,
+    engine_profile: str = DEFAULT_ENGINE_PROFILE,
+    db_path: str = DEFAULT_DB,
+    lua_path: str = DEFAULT_LUA,
+    save_sample_fct1: bool = False,
+) -> str:
+    """Build remote SSH shell command invoking `fc_online_actor_worker.py --mode collect-batch`."""
+    eff_binary = validate_remote_binary_path(binary)
+    prof = resolve_engine_profile(engine_profile, binary=eff_binary)
+    eng_env = build_engine_actor_env(prof, db_path=db_path, lua_path=lua_path)
+    eng_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in eng_env.items())
+    sample_flag = " --save-sample-fct1" if save_sample_fct1 else ""
+    return (
+        f"mkdir -p {shlex.quote(out_dir)} && "
+        f"{mimalloc_shell_prefix()} && "
+        f"{eng_prefix} "
+        f"CIV5_FC_BINARY={shlex.quote(eff_binary)} "
+        f"CIV5_ACTOR_WORKERS={int(worker_cap)} "
+        f"CIV5_MIX_SPEC_JSON={shlex.quote(mix_spec_json)} "
+        f"CIV5_CUR_CVFC={shlex.quote(checkpoint)} "
+        f"CIV5_ONLINE_LINEAGE={shlex.quote(lineage_id)} "
+        f"CIV5_ONLINE_ITER={int(iteration)} "
+        f"python3 -u {shlex.quote(worker_script)} "
+        f"--mode collect-batch "
+        f"--workers {int(worker_cap)} "
+        f"--binary {shlex.quote(eff_binary)} "
+        f"--checkpoint {shlex.quote(checkpoint)} "
+        f"--db {shlex.quote(db_path)} "
+        f"--lua {shlex.quote(lua_path)} "
+        f"--out-dir {shlex.quote(out_dir)} "
+        f"--mix-spec-json {shlex.quote(mix_spec_json)} "
+        f"--engine-profile {shlex.quote(prof)} "
+        f"--games {int(games)} "
+        f"--group-k {int(group_k)} "
+        f"--seed-base {int(seed_base)} "
+        f"--gamma-turn {float(gamma_turn):.6g} "
+        f"--iteration {int(iteration)} "
+        f"--vm-index {int(vm_index)}"
+        f"{sample_flag}"
     )
 
 
@@ -2332,11 +3447,28 @@ class OnlineRLConfig:
     mode: str = "curriculum_ladder"
     cpu_vms: str = "4"
     gpu_vm: str = "civ5-rl-learner"
+    engine_profile: str = ""
     binary: str = DEFAULT_BINARY
     init_cvfc: str = ""
+    anchor_mode: str = DEFAULT_ONLINE_ANCHOR_MODE
+    frozen_ref_cvfc: str = ""
+    dual_anchor_sub12_coef: float = DEFAULT_DUAL_ANCHOR_SUB12_COEF
+    dual_anchor_sub1_peace_coef: float = DEFAULT_DUAL_ANCHOR_SUB1_PEACE_COEF
+    cap_risk_aux_coef: float = DEFAULT_CAP_RISK_AUX_COEF
+    preserve_bank: str = ""
+    space_bank: str = ""
+    space_coef: float = 0.04
+    loss: str = "ppo"
+    lr: float = 1.2e-5
+    epochs: int = 3
+    max_sub_kl_stop: float = 0.10
+    curriculum_stage: str = "prince_king"
     baseline_id: str = DEFAULT_BASELINE_ID
     update_interval_sec: float = 360.0
     min_decisions_per_update: int = 250_000
+    games_per_vm: int = 32
+    group_k: int = 4
+    seed_base: int = DEFAULT_ONLINE_SEED_BASE
     outer_gate_every: int = 15
     vgs_every: int = 10
     target_kl: float = 0.025
@@ -2352,14 +3484,19 @@ class OnlineRLConfig:
     halt_lock_path: Optional[Path] = None
     work_dir: Optional[Path] = None
     max_iterations: int = 0
+    resume: bool = False
     dry_run: bool = False
     sci_jump_threshold: float = 35.0
     wr_jump_pp_threshold: float = 10.0
     max_consecutive_rollbacks: int = DEFAULT_MAX_CONSECUTIVE_ROLLBACKS
-    trainer_backend: str = "fast_single_process"  # "fast_single_process" | "real_bnw_rl"
+    min_t100_cities: float = 3.5
+    max_dow_rate: float = 0.10
+    trainer_backend: str = "real_bnw_rl"  # "real_bnw_rl" | "fast_single_process"
     remote_work_root: str = "/home/guido/civ5-work/online_rl"
     remote_repo_dir: str = "/home/guido/civ"
     keep_last_batches: int = 0
+    v_win_min: float = DEFAULT_RL_V_WIN_MIN
+    v_win_max: float = DEFAULT_RL_V_WIN_MAX
 
     def __post_init__(self) -> None:
         if self.mode not in VALID_MODES:
@@ -2368,6 +3505,32 @@ class OnlineRLConfig:
             raise ValueError(
                 f"Invalid trainer_backend {self.trainer_backend!r}; expected one of {VALID_TRAINER_BACKENDS}"
             )
+        self.anchor_mode = str(self.anchor_mode or DEFAULT_ONLINE_ANCHOR_MODE).strip().lower()
+        if self.anchor_mode not in VALID_ONLINE_ANCHOR_MODES:
+            raise ValueError(
+                f"Invalid anchor_mode {self.anchor_mode!r}; expected one of {VALID_ONLINE_ANCHOR_MODES}"
+            )
+        if self.anchor_mode == "dual_anchor" and self.trainer_backend == "fast_single_process":
+            raise ValueError("anchor_mode='dual_anchor' requires trainer_backend='real_bnw_rl'")
+        self.frozen_ref_cvfc = str(self.frozen_ref_cvfc or "").strip()
+        if self.anchor_mode == "dual_anchor" and not self.frozen_ref_cvfc:
+            if str(self.init_cvfc or "").strip():
+                self.frozen_ref_cvfc = str(self.init_cvfc).strip()
+            else:
+                arm_d_candidate = REPO_ROOT / DEFAULT_ARM_D_CVFC_REL
+                if arm_d_candidate.is_file():
+                    self.frozen_ref_cvfc = str(arm_d_candidate)
+        self.dual_anchor_sub12_coef = max(0.0, float(self.dual_anchor_sub12_coef))
+        self.dual_anchor_sub1_peace_coef = max(0.0, float(self.dual_anchor_sub1_peace_coef))
+        self.cap_risk_aux_coef = max(0.0, float(self.cap_risk_aux_coef))
+        explicit_profile = str(self.engine_profile or "").strip().lower()
+        self.engine_profile = resolve_engine_profile(explicit_profile or None, binary=self.binary)
+        if explicit_profile in VALID_ENGINE_PROFILES and self.binary == DEFAULT_BINARY:
+            self.binary = ENGINE_PROFILES[self.engine_profile]["remote_binary"]
+        self.binary = validate_remote_binary_path(self.binary)
+        self.games_per_vm = max(1, int(self.games_per_vm))
+        self.group_k = max(1, int(self.group_k))
+        self.seed_base = int(self.seed_base)
         self.claims_dir = Path(self.claims_dir)
         self.queue_path = Path(self.queue_path)
         self.ledger_path = Path(self.ledger_path)
@@ -2379,8 +3542,17 @@ class OnlineRLConfig:
             self.work_dir = DEFAULT_WORK_ROOT / self.lineage_id
         else:
             self.work_dir = Path(self.work_dir)
+        if self.dry_run:
+            if self.claims_dir == DEFAULT_CLAIMS_DIR:
+                self.claims_dir = self.work_dir / "dry_run_claims"
+            if self.queue_path == DEFAULT_QUEUE_PATH:
+                self.queue_path = self.work_dir / "dry_run_candidates.jsonl"
         self.max_consecutive_rollbacks = max(1, int(self.max_consecutive_rollbacks))
         self.keep_last_batches = max(0, int(self.keep_last_batches))
+        self.v_win_min = float(self.v_win_min)
+        self.v_win_max = float(self.v_win_max)
+        if not (math.isfinite(self.v_win_min) and math.isfinite(self.v_win_max) and self.v_win_max > self.v_win_min):
+            raise ValueError(f"Invalid v_win range: [{self.v_win_min}, {self.v_win_max}]")
 
 
 # Injectable hooks for clean production wiring AND deterministic unit testing
@@ -2423,11 +3595,13 @@ class OnlineRLLineage:
         *,
         fleet: Optional[SpotFleetManager] = None,
         curriculum: Optional[CurriculumScheduler] = None,
-        thresholds: KillSwitchThresholds = KillSwitchThresholds(),
+        thresholds: Optional[KillSwitchThresholds] = None,
         collect_batch_fn: Optional[CollectBatchFn] = None,
         train_step_fn: Optional[TrainStepFn] = None,
         vgs_fn: Optional[FrontierVGSFn] = None,
         run_cmd_fn: Optional[RunCmdFn] = None,
+        transfer_cmd_fn: Optional[RunCmdFn] = None,
+        enable_remote_staging: Optional[bool] = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -2437,7 +3611,10 @@ class OnlineRLLineage:
         self.manifest_path = self.work_dir / "manifest.json"
         self.iterations_log_path = self.work_dir / "iterations.jsonl"
         self.alerts_log_path = self.work_dir / "alerts.jsonl"
-        self.thresholds = thresholds
+        self.thresholds = thresholds or KillSwitchThresholds(
+            min_t100_cities=float(config.min_t100_cities),
+            max_dow_rate=float(config.max_dow_rate),
+        )
 
         self.owner = f"online_rl:{config.lineage_id}"
         self.fleet = fleet or SpotFleetManager(
@@ -2446,21 +3623,39 @@ class OnlineRLLineage:
             lease_ttl_sec=config.lease_ttl_sec,
             dry_run=config.dry_run,
         )
-        self.curriculum = curriculum or CurriculumScheduler()
+        self.curriculum = curriculum or CurriculumScheduler(initial_stage=config.curriculum_stage)
         self.collect_batch_fn = collect_batch_fn
         self.train_step_fn = train_step_fn
         self.vgs_fn = vgs_fn
         self.run_cmd_fn: RunCmdFn = run_cmd_fn or subprocess.run
+        self.transfer_cmd_fn: RunCmdFn = transfer_cmd_fn or self.run_cmd_fn
+        if enable_remote_staging is None:
+            self._enable_remote_staging = (not config.dry_run) and (
+                run_cmd_fn is None or transfer_cmd_fn is not None
+            )
+        else:
+            self._enable_remote_staging = bool(enable_remote_staging) and (not config.dry_run)
         self.sleep_fn = sleep_fn
         self.clock_fn = clock_fn
 
         self.stop_event = threading.Event()
+        self._stage_lock = threading.Lock()
+        self._staged_cpu_vms: set[str] = set()
+        self._cpu_vm_cvfc_sha: Dict[str, str] = {}
+        self._vm_engine_sha256: Dict[str, str] = {}
+        self._staged_gpu_banks: Dict[str, str] = {}
+        self._gpu_python_exe: Dict[str, str] = {}
 
-        # Core moving-anchor lineage state
+        # Core moving-anchor / dual-anchor lineage state
         init_path = Path(config.init_cvfc) if config.init_cvfc else (self.checkpoints_dir / "pi_0000.cvfc")
         self.init_cvfc: Path = init_path
         self.current_cvfc: Path = init_path
         self.anchor_cvfc: Path = init_path  # Moving anchor pi_{k-1} for next update
+        self.frozen_ref_cvfc: Optional[Path] = (
+            Path(config.frozen_ref_cvfc)
+            if config.frozen_ref_cvfc
+            else (init_path if config.anchor_mode == "dual_anchor" else None)
+        )
         self.prev_cvfc: Optional[Path] = None
 
         self.iteration: int = 0
@@ -2472,6 +3667,7 @@ class OnlineRLLineage:
         self.baseline_t200_sci: Optional[float] = None
         self.baseline_wr: Optional[float] = None
         self.baseline_bankrupt_turns: Optional[float] = None
+        self.baseline_t100_cities: Optional[float] = None
         self.baseline_prince_wr: Optional[float] = None
         self.baseline_archipelago_wr: Optional[float] = None
 
@@ -2479,7 +3675,14 @@ class OnlineRLLineage:
         self._last_spend_clock: Optional[float] = None
         self.status: str = "initialized"
         self.halt_reason: str = ""
-        self.engine_sha256: str = sha256_file_short(Path(config.binary)) or "v24_unverified"
+        local_bin = resolve_local_binary_path(
+            config.binary,
+            config.engine_profile,
+            required=False,
+        )
+        self.engine_sha256: str = (
+            sha256_file_full(local_bin) if local_bin is not None else f"{config.engine_profile}_unverified"
+        )
         self.history: List[Dict[str, Any]] = []
         self.vgs_runs: List[Dict[str, Any]] = []
         self.outer_gates_enqueued: List[Dict[str, Any]] = []
@@ -2487,6 +3690,72 @@ class OnlineRLLineage:
         self.val_losses: List[float] = []
         self.escalation_alerts: List[Dict[str, Any]] = []
         self.league_pool: List[str] = [str(init_path)]
+        if config.resume and self.manifest_path.is_file():
+            self._load_resume_state()
+
+    def _load_resume_state(self) -> None:
+        """Restore lineage state from existing `manifest.json` when `--resume` is set."""
+        data = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        self.iteration = int(data.get("iteration", 0) or 0)
+        self.accepted_steps = int(data.get("accepted_steps", 0) or 0)
+        self.rollbacks = int(data.get("rollbacks", 0) or 0)
+        self.consecutive_rollbacks = int(data.get("consecutive_rollbacks", 0) or 0)
+        if data.get("current_cvfc"):
+            self.current_cvfc = Path(str(data["current_cvfc"]))
+        if data.get("anchor_cvfc"):
+            self.anchor_cvfc = Path(str(data["anchor_cvfc"]))
+        if data.get("prev_cvfc"):
+            self.prev_cvfc = Path(str(data["prev_cvfc"]))
+        if isinstance(data.get("curriculum_state"), Mapping):
+            self.curriculum = CurriculumScheduler.from_state_dict(data["curriculum_state"])
+        self.last_vgs_iteration = int(data.get("last_vgs_iteration", 0) or 0)
+        self.last_gate_iteration = int(data.get("last_gate_iteration", 0) or 0)
+        for attr in (
+            "baseline_t200_sci",
+            "baseline_wr",
+            "baseline_bankrupt_turns",
+            "baseline_t100_cities",
+            "baseline_prince_wr",
+            "baseline_archipelago_wr",
+        ):
+            if data.get(attr) is not None:
+                setattr(self, attr, float(data[attr]))
+        if isinstance(data.get("val_losses"), list):
+            self.val_losses = [float(x) for x in data["val_losses"] if _coerce_finite_float(x) is not None]
+        if isinstance(data.get("history"), list):
+            self.history = list(data["history"])
+        # Backfill any missing baseline_* fields from earliest historical telemetry (e.g. legacy manifest resume)
+        if self.history:
+            _baseline_backfill = (
+                ("baseline_bankrupt_turns", "bankrupt_turns"),
+                ("baseline_t100_cities", "t100_cities"),
+                ("baseline_prince_wr", "prince_wr"),
+                ("baseline_archipelago_wr", "archipelago_wr"),
+                ("baseline_t200_sci", "rolling_t200_sci"),
+                ("baseline_wr", "rolling_wr"),
+            )
+            ordered_hist = [h for h in self.history if isinstance(h, Mapping) and not h.get("rolled_back")] + [
+                h for h in self.history if isinstance(h, Mapping) and h.get("rolled_back")
+            ]
+            for base_attr, tel_key in _baseline_backfill:
+                if getattr(self, base_attr) is not None:
+                    continue
+                for h_rec in ordered_hist:
+                    tel_m = h_rec.get("telemetry")
+                    if isinstance(tel_m, Mapping):
+                        fv = _coerce_finite_float(tel_m.get(tel_key))
+                        if fv is not None:
+                            setattr(self, base_attr, fv)
+                            break
+        if isinstance(data.get("league_pool"), list) and data["league_pool"]:
+            self.league_pool = list(data["league_pool"])
+        if data.get("session_spend_usd") is not None:
+            self.session_spend_usd = float(data["session_spend_usd"])
+        print(
+            f"[fc_online_rl:{self.config.lineage_id}] Resumed from iter={self.iteration}, "
+            f"accepted={self.accepted_steps}, current={self.current_cvfc.name}, anchor={self.anchor_cvfc.name}",
+            flush=True,
+        )
 
     def _accrue_session_spend(self) -> float:
         now = self.clock_fn()
@@ -2526,16 +3795,31 @@ class OnlineRLLineage:
             "init_cvfc": str(self.init_cvfc),
             "current_cvfc": str(self.current_cvfc),
             "current_sha256": sha256_file_short(self.current_cvfc),
+            "anchor_mode": self.config.anchor_mode,
             "anchor_cvfc": str(self.anchor_cvfc),
             "anchor_sha256": sha256_file_short(self.anchor_cvfc),
+            "frozen_ref_cvfc": str(self.frozen_ref_cvfc) if self.frozen_ref_cvfc is not None else None,
             "prev_cvfc": str(self.prev_cvfc) if self.prev_cvfc is not None else None,
+            "engine_profile": self.config.engine_profile,
             "engine_binary": self.config.binary,
             "engine_sha256": self.engine_sha256,
+            "engine_env": build_engine_actor_env(self.config.engine_profile),
             "baseline_id": self.config.baseline_id,
             "queue_path": str(self.config.queue_path),
             "hyperparams": {
+                "anchor_mode": self.config.anchor_mode,
+                "loss": self.config.loss,
+                "lr": self.config.lr,
+                "epochs": self.config.epochs,
                 "target_kl": self.config.target_kl,
+                "max_sub_kl_stop": self.config.max_sub_kl_stop,
                 "sub12_kl_mult": self.config.sub12_kl_mult,
+                "dual_anchor_sub12_coef": self.config.dual_anchor_sub12_coef,
+                "dual_anchor_sub1_peace_coef": self.config.dual_anchor_sub1_peace_coef,
+                "cap_risk_aux_coef": self.config.cap_risk_aux_coef,
+                "preserve_bank": self.config.preserve_bank,
+                "space_bank": self.config.space_bank,
+                "space_coef": self.config.space_coef,
                 "gamma": self.config.gamma,
                 "update_interval_sec": self.config.update_interval_sec,
                 "min_decisions_per_update": self.config.min_decisions_per_update,
@@ -2543,6 +3827,8 @@ class OnlineRLLineage:
                 "vgs_every": self.config.vgs_every,
                 "trainer_backend": self.config.trainer_backend,
                 "keep_last_batches": self.config.keep_last_batches,
+                "v_win_min": self.config.v_win_min,
+                "v_win_max": self.config.v_win_max,
             },
             "curriculum": self.curriculum.current_mix().to_dict(),
             "curriculum_mix_spec_json": self.curriculum.to_mix_spec_json(),
@@ -2551,6 +3837,8 @@ class OnlineRLLineage:
             "last_gate_iteration": self.last_gate_iteration,
             "baseline_t200_sci": self.baseline_t200_sci,
             "baseline_wr": self.baseline_wr,
+            "baseline_bankrupt_turns": self.baseline_bankrupt_turns,
+            "baseline_t100_cities": self.baseline_t100_cities,
             "baseline_prince_wr": self.baseline_prince_wr,
             "baseline_archipelago_wr": self.baseline_archipelago_wr,
             "val_losses": list(self.val_losses[-20:]),
@@ -2587,6 +3875,309 @@ class OnlineRLLineage:
             curriculum_mix=self.curriculum.current_mix().to_dict(),
         )
 
+    def _stage_binary_on_vm(self, ip: str, vm_name: str) -> str:
+        """Fail-closed verify or upload the pinned local v24/v25/v25_2 binary to persistent `/home/guido/civ5-work/bin/...`."""
+        remote_bin = validate_remote_binary_path(self.config.binary)
+        local_bin = resolve_local_binary_path(remote_bin, self.config.engine_profile, required=True)
+        assert local_bin is not None
+        expected_sha = sha256_file_full(local_bin)
+        if not expected_sha:
+            raise RuntimeError(
+                f"Failed computing sha256 for local binary {local_bin} (profile={self.config.engine_profile})"
+            )
+        chk_cmd = (
+            f"if [ -x {shlex.quote(remote_bin)} ]; then "
+            f"sha256sum {shlex.quote(remote_bin)} | awk '{{print $1}}'; "
+            f"else echo NEED_BIN; fi"
+        )
+        proc = self.transfer_cmd_fn(
+            [*_ssh_base(ip), chk_cmd],
+            capture_output=True,
+            text=True,
+            timeout=SSH_TIMEOUT_SEC,
+        )
+        rem_sha = (proc.stdout or "").strip() if proc.returncode == 0 else "NEED_BIN"
+        if proc.returncode == 0 and rem_sha and rem_sha != "NEED_BIN" and rem_sha == expected_sha:
+            with self._stage_lock:
+                self._vm_engine_sha256[vm_name] = rem_sha
+                self.engine_sha256 = expected_sha
+            return rem_sha
+
+        remote_parent = str(Path(remote_bin).parent)
+        remote_tmp = f"{remote_bin}.tmp.{os.getpid()}"
+        mk = self.transfer_cmd_fn(
+            [*_ssh_base(ip), f"mkdir -p {shlex.quote(remote_parent)}"],
+            capture_output=True,
+            text=True,
+            timeout=SSH_TIMEOUT_SEC,
+        )
+        if mk.returncode != 0:
+            raise RuntimeError(f"Failed creating {remote_parent} on {vm_name}: {(mk.stderr or mk.stdout)[:200]}")
+        _scp_to_vm(local_bin, ip, remote_tmp, run_cmd_fn=self.transfer_cmd_fn, timeout=SCP_TIMEOUT_SEC)
+        fin = self.transfer_cmd_fn(
+            [
+                *_ssh_base(ip),
+                f"mv -f {shlex.quote(remote_tmp)} {shlex.quote(remote_bin)} && "
+                f"chmod +x {shlex.quote(remote_bin)} && "
+                f"sha256sum {shlex.quote(remote_bin)} | awk '{{print $1}}'",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=SSH_TIMEOUT_SEC,
+        )
+        if fin.returncode != 0:
+            raise RuntimeError(f"Failed finalizing binary on {vm_name}: {(fin.stderr or fin.stdout)[:200]}")
+        verified_sha = (fin.stdout or "").strip()
+        if not verified_sha or verified_sha != expected_sha:
+            raise RuntimeError(
+                f"Uploaded binary SHA mismatch on {vm_name}: got {verified_sha[:16]!r} != expected {expected_sha[:16]!r}"
+            )
+        with self._stage_lock:
+            self._vm_engine_sha256[vm_name] = verified_sha
+            self.engine_sha256 = expected_sha
+        return verified_sha
+
+    def _sync_worker_bundle_to_vm(self, ip: str, vm_name: str) -> str:
+        """Sync `fc_online_actor_worker.py` and its zero-torch helpers to `<remote_work_root>/_worker/`."""
+        worker_root = f"{self.config.remote_work_root}/_worker"
+        prep_cmd = (
+            f"mkdir -p {shlex.quote(worker_root)}/scripts "
+            f"{shlex.quote(worker_root)}/src/civ_ai/civ5/eval "
+            f"{shlex.quote(worker_root)}/src/civ_ai/civ5/training && "
+            f"touch {shlex.quote(worker_root)}/src/civ_ai/__init__.py "
+            f"{shlex.quote(worker_root)}/src/civ_ai/civ5/__init__.py "
+            f"{shlex.quote(worker_root)}/src/civ_ai/civ5/eval/__init__.py "
+            f"{shlex.quote(worker_root)}/src/civ_ai/civ5/training/__init__.py"
+        )
+        r = self.transfer_cmd_fn(
+            [*_ssh_base(ip), prep_cmd],
+            capture_output=True,
+            text=True,
+            timeout=SSH_TIMEOUT_SEC,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"Failed preparing worker dir on {vm_name}: {(r.stderr or r.stdout)[:200]}")
+        for local_rel, remote_rel in WORKER_BUNDLE_FILES:
+            src = REPO_ROOT / local_rel
+            if src.is_file():
+                _scp_to_vm(
+                    src,
+                    ip,
+                    f"{worker_root}/{remote_rel}",
+                    run_cmd_fn=self.transfer_cmd_fn,
+                    timeout=SCP_TIMEOUT_SEC,
+                )
+        return f"{worker_root}/scripts/fc_online_actor_worker.py"
+
+    def _stage_checkpoint_on_cpu_vm(self, ip: str, vm_name: str, current_cvfc: Path) -> str:
+        """Atomically stage `current_cvfc` to `<remote_work_root>/<lineage_id>/hot_reload/latest.cvfc`."""
+        remote_hot_dir = f"{self.config.remote_work_root}/{self.config.lineage_id}/hot_reload"
+        remote_cvfc = f"{remote_hot_dir}/latest.cvfc"
+        local_sha = sha256_file_short(current_cvfc) or str(current_cvfc)
+        with self._stage_lock:
+            if self._cpu_vm_cvfc_sha.get(vm_name) == local_sha:
+                return remote_cvfc
+
+        mk = self.transfer_cmd_fn(
+            [*_ssh_base(ip), f"mkdir -p {shlex.quote(remote_hot_dir)}"],
+            capture_output=True,
+            text=True,
+            timeout=SSH_TIMEOUT_SEC,
+        )
+        if mk.returncode != 0:
+            raise RuntimeError(f"Failed creating hot_reload dir on {vm_name}: {(mk.stderr or mk.stdout)[:200]}")
+        remote_tmp = f"{remote_cvfc}.tmp.{os.getpid()}"
+        _scp_to_vm(current_cvfc, ip, remote_tmp, run_cmd_fn=self.transfer_cmd_fn, timeout=SCP_TIMEOUT_SEC)
+        mv = self.transfer_cmd_fn(
+            [*_ssh_base(ip), f"mv -f {shlex.quote(remote_tmp)} {shlex.quote(remote_cvfc)}"],
+            capture_output=True,
+            text=True,
+            timeout=SSH_TIMEOUT_SEC,
+        )
+        if mv.returncode != 0:
+            raise RuntimeError(f"Failed atomic checkpoint swap on {vm_name}: {(mv.stderr or mv.stdout)[:200]}")
+        with self._stage_lock:
+            self._cpu_vm_cvfc_sha[vm_name] = local_sha
+        return remote_cvfc
+
+    def _ensure_cpu_vm_staged(self, ip: str, vm_name: str, current_cvfc: Path) -> Tuple[str, str]:
+        """Ensure binary, worker bundle, and `current_cvfc` are staged on a CPU VM."""
+        worker_script = f"{self.config.remote_work_root}/_worker/scripts/fc_online_actor_worker.py"
+        with self._stage_lock:
+            already_bootstrapped = vm_name in self._staged_cpu_vms
+        if not already_bootstrapped:
+            self._stage_binary_on_vm(ip, vm_name)
+            worker_script = self._sync_worker_bundle_to_vm(ip, vm_name)
+            with self._stage_lock:
+                self._staged_cpu_vms.add(vm_name)
+        remote_cvfc = self._stage_checkpoint_on_cpu_vm(ip, vm_name, current_cvfc)
+        return worker_script, remote_cvfc
+
+    def _sync_gpu_code_once(self, gpu_ip: str, gpu_name: str) -> None:
+        """Sync patched learner & methodology modules to `remote_repo_dir` on the GPU VM once."""
+        cache_key = f"{gpu_ip}:__gpu_code__"
+        with self._stage_lock:
+            if cache_key in self._staged_gpu_banks:
+                return
+        rr = self.config.remote_repo_dir.rstrip("/")
+        if self.transfer_cmd_fn is subprocess.run:
+            # Live GCP path: sync complete src/ + scripts/ in one fast tarball (zero missing transitive imports)
+            mk = self.transfer_cmd_fn(
+                [*_ssh_base(gpu_ip), f"mkdir -p {shlex.quote(rr)}"],
+                capture_output=True,
+                text=True,
+                timeout=SSH_TIMEOUT_SEC,
+            )
+            if mk.returncode != 0:
+                raise RuntimeError(f"Failed preparing GPU code dir on {gpu_name}: {(mk.stderr or mk.stdout)[:200]}")
+            tmp_tgz = self.work_dir / f"._gpu_code_sync_{os.getpid()}.tar.gz"
+            try:
+                tar_p = subprocess.run(
+                    [
+                        "tar",
+                        "--exclude=__pycache__",
+                        "--exclude=*.pyc",
+                        "-czf",
+                        str(tmp_tgz),
+                        "-C",
+                        str(REPO_ROOT),
+                        "src",
+                        "scripts",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=120.0,
+                )
+                if tar_p.returncode != 0:
+                    raise RuntimeError(f"Failed creating GPU code tarball: {(tar_p.stderr or tar_p.stdout)[:200]}")
+                remote_tgz = f"{rr}/._gpu_code_sync_{os.getpid()}.tar.gz"
+                _scp_to_vm(tmp_tgz, gpu_ip, remote_tgz, run_cmd_fn=self.transfer_cmd_fn, timeout=SCP_TIMEOUT_SEC)
+                unp = self.transfer_cmd_fn(
+                    [
+                        *_ssh_base(gpu_ip),
+                        f"tar -xzf {shlex.quote(remote_tgz)} -C {shlex.quote(rr)} && rm -f {shlex.quote(remote_tgz)}",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=SSH_TIMEOUT_SEC,
+                )
+                if unp.returncode != 0:
+                    raise RuntimeError(f"Failed extracting GPU code tarball on {gpu_name}: {(unp.stderr or unp.stdout)[:200]}")
+            finally:
+                try:
+                    if tmp_tgz.exists():
+                        tmp_tgz.unlink()
+                except OSError:
+                    pass
+        else:
+            mk = self.transfer_cmd_fn(
+                [
+                    *_ssh_base(gpu_ip),
+                    f"mkdir -p {shlex.quote(rr)}/scripts "
+                    f"{shlex.quote(rr)}/src/civ_ai/civ5/training "
+                    f"{shlex.quote(rr)}/src/civ_ai/civ5/models "
+                    f"{shlex.quote(rr)}/src/civ_ai/civ5/eval",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=SSH_TIMEOUT_SEC,
+            )
+            if mk.returncode != 0:
+                raise RuntimeError(f"Failed preparing GPU code dir on {gpu_name}: {(mk.stderr or mk.stdout)[:200]}")
+            for rel in GPU_CODE_SYNC_FILES:
+                src = REPO_ROOT / rel
+                if src.is_file():
+                    _scp_to_vm(
+                        src,
+                        gpu_ip,
+                        f"{rr}/{rel}",
+                        run_cmd_fn=self.transfer_cmd_fn,
+                        timeout=SCP_TIMEOUT_SEC,
+                    )
+        with self._stage_lock:
+            self._staged_gpu_banks[cache_key] = rr
+
+    def _resolve_gpu_python_once(self, gpu_ip: str, gpu_name: str) -> str:
+        """Locate the CUDA-capable `python3` executable on the GPU VM once per session."""
+        with self._stage_lock:
+            cached = self._gpu_python_exe.get(gpu_ip)
+            if cached:
+                return cached
+        py_bin = "python3"
+        if self.transfer_cmd_fn is subprocess.run:
+            probe_cmd = (
+                'for p in /opt/conda/bin/python3 /usr/bin/python3 "$(command -v python3 2>/dev/null)"; do '
+                'if [ -n "$p" ] && [ -x "$p" ] && "$p" -c "import torch; assert torch.cuda.is_available()" 2>/dev/null; then '
+                'echo "$p"; break; fi; done'
+            )
+            r = self.transfer_cmd_fn(
+                [*_ssh_base(gpu_ip), probe_cmd],
+                capture_output=True,
+                text=True,
+                timeout=SSH_TIMEOUT_SEC,
+            )
+            cand = (r.stdout or "").strip().splitlines()[0].strip() if (r.returncode == 0 and (r.stdout or "").strip()) else ""
+            if cand:
+                py_bin = cand
+                print(f"[fc_online_rl] Resolved CUDA python on {gpu_name}: {py_bin}", flush=True)
+        with self._stage_lock:
+            self._gpu_python_exe[gpu_ip] = py_bin
+        return py_bin
+
+    def _stage_gpu_bank_once(self, gpu_ip: str, bank_kind: str, local_bank: str) -> Optional[str]:
+        """Upload optional `--preserve-bank` or `--space-bank` once per GPU VM session."""
+        raw = str(local_bank or "").strip()
+        if not raw:
+            return None
+        cache_key = f"{gpu_ip}:{bank_kind}:{raw}"
+        if cache_key in self._staged_gpu_banks:
+            return self._staged_gpu_banks[cache_key]
+        src = Path(raw)
+        if not src.is_file():
+            # Already a remote GPU path; pass through verbatim
+            self._staged_gpu_banks[cache_key] = raw
+            return raw
+        remote_banks_dir = f"{self.config.remote_work_root}/{self.config.lineage_id}/banks"
+        remote_bank = f"{remote_banks_dir}/{bank_kind}_{src.name}"
+        mk = self.transfer_cmd_fn(
+            [*_ssh_base(gpu_ip), f"mkdir -p {shlex.quote(remote_banks_dir)}"],
+            capture_output=True,
+            text=True,
+            timeout=SSH_TIMEOUT_SEC,
+        )
+        if mk.returncode != 0:
+            raise RuntimeError(f"Failed creating GPU banks dir: {(mk.stderr or mk.stdout)[:200]}")
+        _scp_to_vm(src, gpu_ip, remote_bank, run_cmd_fn=self.transfer_cmd_fn, timeout=SCP_TIMEOUT_SEC)
+        self._staged_gpu_banks[cache_key] = remote_bank
+        return remote_bank
+
+    def _stage_gpu_frozen_ref_once(self, gpu_ip: str, frozen_ref_cvfc: Union[str, Path]) -> Path:
+        """Upload frozen Arm D anchor (`--frozen-ref-cvfc`) once per GPU VM session for `dual_anchor`."""
+        raw = str(frozen_ref_cvfc or "").strip()
+        if not raw:
+            raise ValueError("dual_anchor requires a non-empty frozen_ref_cvfc")
+        cache_key = f"{gpu_ip}:frozen_ref:{raw}"
+        if cache_key in self._staged_gpu_banks:
+            return Path(self._staged_gpu_banks[cache_key])
+        src = Path(raw)
+        if not src.is_file():
+            # Already a remote GPU path; pass through verbatim
+            self._staged_gpu_banks[cache_key] = raw
+            return Path(raw)
+        remote_anchors_dir = f"{self.config.remote_work_root}/{self.config.lineage_id}/anchors"
+        remote_frozen = f"{remote_anchors_dir}/frozen_ref_{src.name}"
+        mk = self.transfer_cmd_fn(
+            [*_ssh_base(gpu_ip), f"mkdir -p {shlex.quote(remote_anchors_dir)}"],
+            capture_output=True,
+            text=True,
+            timeout=SSH_TIMEOUT_SEC,
+        )
+        if mk.returncode != 0:
+            raise RuntimeError(f"Failed creating GPU anchors dir: {(mk.stderr or mk.stdout)[:200]}")
+        _scp_to_vm(src, gpu_ip, remote_frozen, run_cmd_fn=self.transfer_cmd_fn, timeout=SCP_TIMEOUT_SEC)
+        self._staged_gpu_banks[cache_key] = remote_frozen
+        return Path(remote_frozen)
+
     def _default_collect_batch(
         self,
         iteration: int,
@@ -2599,7 +4190,7 @@ class OnlineRLLineage:
                 games_completed=64,
                 cp_leak=0,
                 dow_rate=0.02,
-                bankrupt_turns_delta=0.0,
+                bankrupt_turns_delta=None,
                 t100_cities=4.2,
                 val_max_sub_kl=0.03,
                 cum_kl_from_pi0=min(0.15, 0.005 * iteration),
@@ -2618,29 +4209,53 @@ class OnlineRLLineage:
 
         mix_spec_json = mix.to_mix_spec_json()
         remote_dir = f"{self.config.remote_work_root}/{self.config.lineage_id}/iter_{iteration:04d}"
-        vm_records: List[Dict[str, Any]] = []
-        errors: List[str] = []
+        local_iter_dir = self.work_dir / f"iter_{iteration:04d}"
+        local_vgs_traj = self.work_dir / "vgs" / f"frontier_iter_{iteration:04d}.fct1.gz"
+        want_vgs_sample = should_trigger_frontier_vgs(
+            iteration,
+            vgs_every=self.config.vgs_every,
+            last_vgs_iteration=self.last_vgs_iteration,
+            rolled_back=False,
+        )
 
-        for vm_name, info in self.fleet.active_cpu_vms.items():
+        vm_items = list(self.fleet.active_cpu_vms.items())
+        vm_records: List[Dict[str, Any]] = []
+        pulled_shards: List[Path] = []
+        errors: List[str] = []
+        vgs_pull_lock = threading.Lock()
+        vgs_pulled = {"path": ""}
+
+        def _collect_one_vm(vm_idx: int, vm_name: str, info: Mapping[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[Path], Optional[str]]:
             ip = str(info.get("ip", "")).strip()
             worker_cap = int(info.get("worker_cap", 48))
             if not ip:
-                errors.append(f"{vm_name}:missing_ip")
-                continue
-            remote_cmd = (
-                f"mkdir -p {shlex.quote(remote_dir)} && "
-                f"CIV5_FC_BINARY={shlex.quote(self.config.binary)} "
-                f"CIV5_ACTOR_WORKERS={worker_cap} "
-                f"CIV5_MIX_SPEC_JSON={shlex.quote(mix_spec_json)} "
-                f"CIV5_CUR_CVFC={shlex.quote(str(current_cvfc))} "
-                f"CIV5_ONLINE_LINEAGE={shlex.quote(self.config.lineage_id)} "
-                f"CIV5_ONLINE_ITER={int(iteration)} "
-                f"OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 "
-                f"python3 -u {shlex.quote(self.config.remote_repo_dir)}/scripts/run_fc_rl_production.py "
-                f"--mode collect-batch --workers {worker_cap} "
-                f"--binary {shlex.quote(self.config.binary)} "
-                f"--out-dir {shlex.quote(remote_dir)} "
-                f"--mix-spec-json {shlex.quote(mix_spec_json)}"
+                return None, None, f"{vm_name}:missing_ip"
+            try:
+                if self._enable_remote_staging:
+                    worker_script, remote_ckpt = self._ensure_cpu_vm_staged(ip, vm_name, current_cvfc)
+                else:
+                    worker_script = f"{self.config.remote_repo_dir}/scripts/fc_online_actor_worker.py"
+                    remote_ckpt = str(current_cvfc)
+            except Exception as exc:
+                return None, None, f"{vm_name}:stage_error:{type(exc).__name__}:{exc}"
+
+            remote_vm_dir = f"{remote_dir}/{vm_name}"
+            remote_cmd = build_remote_collect_batch_command(
+                worker_script=worker_script,
+                binary=self.config.binary,
+                checkpoint=remote_ckpt,
+                out_dir=remote_vm_dir,
+                worker_cap=worker_cap,
+                mix_spec_json=mix_spec_json,
+                lineage_id=self.config.lineage_id,
+                iteration=iteration,
+                vm_index=vm_idx,
+                games=self.config.games_per_vm,
+                group_k=self.config.group_k,
+                seed_base=self.config.seed_base,
+                gamma_turn=self.config.gamma,
+                engine_profile=self.config.engine_profile,
+                save_sample_fct1=bool(want_vgs_sample and vm_idx == 0),
             )
             ssh_cmd = [*_ssh_base(ip), remote_cmd]
             try:
@@ -2651,42 +4266,119 @@ class OnlineRLLineage:
                     timeout=SSH_COLLECT_TIMEOUT_SEC,
                 )
             except subprocess.TimeoutExpired:
-                errors.append(f"{vm_name}:ssh_collect_timeout({SSH_COLLECT_TIMEOUT_SEC:.0f}s)")
-                continue
+                return None, None, f"{vm_name}:ssh_collect_timeout({SSH_COLLECT_TIMEOUT_SEC:.0f}s)"
             except Exception as exc:
-                errors.append(f"{vm_name}:{type(exc).__name__}:{exc}")
-                continue
+                return None, None, f"{vm_name}:{type(exc).__name__}:{exc}"
             if proc.returncode != 0:
                 err_tail = (proc.stderr or proc.stdout or "").strip()[:200]
-                errors.append(f"{vm_name}:rc={proc.returncode}:{err_tail}")
-                continue
+                return None, None, f"{vm_name}:rc={proc.returncode}:{err_tail}"
             parsed = _parse_last_json_object(proc.stdout)
-            if parsed:
-                parsed.setdefault("vm_name", vm_name)
-                if parsed.get("rl_batch") and parsed.get("local_shard_path"):
-                    cleanup_remote_actor_batch(
+            if not parsed:
+                return None, None, f"{vm_name}:empty_or_non_json_telemetry"
+            parsed.setdefault("vm_name", vm_name)
+            staged_vm_sha = self._vm_engine_sha256.get(vm_name, "")
+            if staged_vm_sha and not parsed.get("engine_sha256"):
+                parsed["engine_sha256"] = staged_vm_sha
+
+            local_shard: Optional[Path] = None
+            if self._enable_remote_staging:
+                remote_batch = str(parsed.get("rl_batch") or f"{remote_vm_dir}/batch.npz")
+                local_shard_dst = local_iter_dir / f"shard_{vm_name}.npz"
+                try:
+                    local_shard = _scp_from_vm(
                         ip,
-                        str(parsed["rl_batch"]),
-                        Path(str(parsed["local_shard_path"])),
-                        run_cmd_fn=self.run_cmd_fn,
+                        remote_batch,
+                        local_shard_dst,
+                        run_cmd_fn=self.transfer_cmd_fn,
+                        timeout=SCP_TIMEOUT_SEC,
                     )
-                vm_records.append(parsed)
-            else:
-                errors.append(f"{vm_name}:empty_or_non_json_telemetry")
+                except Exception as exc:
+                    return None, None, f"{vm_name}:pull_batch_error:{type(exc).__name__}:{exc}"
+
+                remote_sample = str(parsed.get("sample_fct1_gz") or "").strip()
+                if remote_sample:
+                    with vgs_pull_lock:
+                        if not vgs_pulled["path"] and not local_vgs_traj.is_file():
+                            try:
+                                _scp_from_vm(
+                                    ip,
+                                    remote_sample,
+                                    local_vgs_traj,
+                                    run_cmd_fn=self.transfer_cmd_fn,
+                                    timeout=SCP_TIMEOUT_SEC,
+                                )
+                                vgs_pulled["path"] = str(local_vgs_traj)
+                            except Exception:
+                                pass
+
+                # Tier-1 cleanup: delete remote shard on Spot CPU VM ONLY after local `.npz` validation
+                if local_shard is not None and is_valid_npz_file(local_shard):
+                    norm_vm_dir = remote_vm_dir.rstrip("/")
+                    if remote_batch.startswith(f"{norm_vm_dir}/"):
+                        cleanup_remote_path(ip, norm_vm_dir, run_cmd_fn=self.transfer_cmd_fn)
+                    else:
+                        cleanup_remote_actor_batch(
+                            ip,
+                            remote_batch,
+                            local_shard,
+                            run_cmd_fn=self.transfer_cmd_fn,
+                        )
+                        if remote_sample:
+                            cleanup_remote_path(ip, remote_sample, run_cmd_fn=self.transfer_cmd_fn)
+            elif parsed.get("rl_batch") and parsed.get("local_shard_path"):
+                cleanup_remote_actor_batch(
+                    ip,
+                    str(parsed["rl_batch"]),
+                    Path(str(parsed["local_shard_path"])),
+                    run_cmd_fn=self.run_cmd_fn,
+                )
+            return parsed, local_shard, None
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(vm_items))) as ex:
+            fut_map = {
+                ex.submit(_collect_one_vm, idx, vm_name, info): vm_name
+                for idx, (vm_name, info) in enumerate(vm_items)
+            }
+            for fut in concurrent.futures.as_completed(fut_map):
+                rec, shard_p, err = fut.result()
+                if err:
+                    errors.append(err)
+                if rec is not None:
+                    vm_records.append(rec)
+                if shard_p is not None:
+                    pulled_shards.append(shard_p)
 
         if not vm_records:
             raise RuntimeError(
                 f"Live batch collection failed across all CPU VMs ({len(errors)} errors): {'; '.join(errors[:4])}"
             )
 
-        local_shards = [
-            Path(str(r["local_shard_path"]))
-            for r in vm_records
-            if r.get("local_shard_path")
-        ]
-        controller_iter_batch = self.work_dir / f"iter_{iteration:04d}" / "batch.npz"
-        if local_shards and controller_iter_batch.is_file():
-            cleanup_merged_controller_shards(controller_iter_batch, local_shards)
+        # Fail closed: assert uniform engine_sha256 across ALL worker VMs in this batch!
+        batch_vm_shas: Dict[str, str] = {}
+        for idx_r, rec in enumerate(vm_records):
+            vn = str(rec.get("vm_name") or f"vm_{idx_r}")
+            vsha = str(rec.get("engine_sha256") or self._vm_engine_sha256.get(vn) or "").strip()
+            batch_vm_shas[vn] = vsha
+        observed_shas = {sha for sha in batch_vm_shas.values() if sha}
+        if len(observed_shas) > 1:
+            raise RuntimeError(
+                f"Non-uniform engine_sha256 across worker VMs in batch iter={iteration}: {batch_vm_shas}"
+            )
+        expected_batch_sha = (
+            self.engine_sha256
+            if (self.engine_sha256 and not self.engine_sha256.endswith("_unverified"))
+            else ""
+        )
+        if expected_batch_sha:
+            for vn, vsha in batch_vm_shas.items():
+                if vsha and vsha != expected_batch_sha:
+                    raise RuntimeError(
+                        f"Worker VM {vn} reported engine_sha256={vsha[:16]} != expected {expected_batch_sha[:16]}"
+                    )
+        if self._enable_remote_staging and any(not vsha for vsha in batch_vm_shas.values()):
+            raise RuntimeError(
+                f"Missing verified engine_sha256 on one or more staged worker VMs in batch iter={iteration}: {batch_vm_shas}"
+            )
 
         def _weighted_mean(key: str, default: Optional[float] = None) -> Optional[float]:
             num = 0.0
@@ -2711,12 +4403,36 @@ class OnlineRLLineage:
         max_cp_leak = max(int(r.get("cp_leak", 0) or 0) for r in vm_records)
         rl_batches = [str(r["rl_batch"]) for r in vm_records if r.get("rl_batch")]
 
+        local_merged_batch = ""
+        merge_meta: Optional[Dict[str, Any]] = None
+        if self._enable_remote_staging and pulled_shards:
+            merged_path = local_iter_dir / "batch.npz"
+            merge_meta = merge_and_validate_npz_shards(
+                pulled_shards,
+                merged_path,
+                observed_cp_leak=max_cp_leak,
+            )
+            # Tier-2 cleanup: unlink constituent controller shard_*.npz after merged batch.npz validates
+            cleanup_merged_controller_shards(merged_path, pulled_shards)
+            local_merged_batch = str(merged_path)
+            if total_decisions <= 0:
+                total_decisions = int(merge_meta["n_samples"])
+        else:
+            local_shards_extra = [
+                Path(str(r["local_shard_path"]))
+                for r in vm_records
+                if r.get("local_shard_path")
+            ]
+            controller_iter_batch = local_iter_dir / "batch.npz"
+            if local_shards_extra and controller_iter_batch.is_file():
+                cleanup_merged_controller_shards(controller_iter_batch, local_shards_extra)
+
         return OnlineTelemetry(
             decisions=total_decisions,
             games_completed=total_games,
             cp_leak=max_cp_leak,
             dow_rate=float(_weighted_mean("dow_rate", 0.0) or 0.0),
-            bankrupt_turns_delta=float(_weighted_mean("bankrupt_turns_delta", 0.0) or 0.0),
+            bankrupt_turns_delta=_weighted_mean("bankrupt_turns_delta", None),
             t100_cities=float(_weighted_mean("t100_cities", 4.0) or 4.0),
             val_max_sub_kl=float(_weighted_mean("val_max_sub_kl", 0.0) or 0.0),
             cum_kl_from_pi0=_weighted_mean("cum_kl_from_pi0"),
@@ -2733,10 +4449,14 @@ class OnlineRLLineage:
             bankrupt_turns=_weighted_mean("bankrupt_turns"),
             extra={
                 "rl_batches": rl_batches,
-                "rl_batch": ",".join(rl_batches),
+                "rl_batch": local_merged_batch or ",".join(rl_batches),
+                "local_rl_batch": local_merged_batch,
+                "merge_meta": merge_meta,
+                "vgs_sample_fct1": vgs_pulled["path"],
                 "vm_count": len(vm_records),
                 "errors": errors,
                 "mix_spec_json": mix_spec_json,
+                "engine_profile": self.config.engine_profile,
             },
         )
 
@@ -2768,37 +4488,140 @@ class OnlineRLLineage:
         if not gpu_ip:
             raise RuntimeError(f"Active GPU VM {gpu_name!r} has no IP address for SSH dispatch.")
 
+        remote_iter_dir = Path(f"{config.remote_work_root}/{config.lineage_id}/train_iter_{iteration:04d}")
+        remote_metrics = remote_iter_dir / "metrics.json"
+        remote_out_cvfc = remote_iter_dir / out_cvfc.name
+        local_iter_dir = self.work_dir / f"iter_{iteration:04d}"
+
+        eff_init_cvfc = init_cvfc
+        eff_anchor_cvfc = anchor_cvfc
+        eff_frozen_ref_cvfc: Optional[Path] = (
+            (self.frozen_ref_cvfc or self.init_cvfc) if config.anchor_mode == "dual_anchor" else None
+        )
         rl_batch = str(
             telemetry.extra.get("rl_batch")
             or ",".join(telemetry.extra.get("rl_batches", []))
             or f"{config.remote_work_root}/{config.lineage_id}/iter_{iteration:04d}/batch.npz"
         )
-        remote_iter_dir = Path(f"{config.remote_work_root}/{config.lineage_id}/train_iter_{iteration:04d}")
-        remote_metrics = remote_iter_dir / "metrics.json"
-        remote_out_cvfc = remote_iter_dir / out_cvfc.name
+        eff_preserve_bank: Optional[str] = config.preserve_bank or None
+        eff_space_bank: Optional[str] = config.space_bank or None
+        local_init_sidecar = critic_sidecar_path(init_cvfc)
+        eff_init_critic_sidecar: Optional[Path] = local_init_sidecar if local_init_sidecar.is_file() else None
+        eff_save_critic_sidecar: Path = critic_sidecar_path(remote_out_cvfc)
+        uploaded_remote_batch: Optional[str] = None
+        remote_iter_cleaned = False
 
+        if self._enable_remote_staging:
+            self._sync_gpu_code_once(gpu_ip, gpu_name)
+            mk = self.transfer_cmd_fn(
+                [*_ssh_base(gpu_ip), f"mkdir -p {shlex.quote(str(remote_iter_dir))}"],
+                capture_output=True,
+                text=True,
+                timeout=SSH_TIMEOUT_SEC,
+            )
+            if mk.returncode != 0:
+                raise RuntimeError(
+                    f"Failed creating remote GPU train dir on {gpu_name}: {(mk.stderr or mk.stdout)[:200]}"
+                )
+            local_batch_str = str(telemetry.extra.get("local_rl_batch") or rl_batch)
+            if local_batch_str and Path(local_batch_str).is_file():
+                remote_batch = str(remote_iter_dir / "batch.npz")
+                _scp_to_vm(
+                    Path(local_batch_str),
+                    gpu_ip,
+                    remote_batch,
+                    run_cmd_fn=self.transfer_cmd_fn,
+                    timeout=SCP_TIMEOUT_SEC,
+                )
+                rl_batch = remote_batch
+                uploaded_remote_batch = remote_batch
+
+            remote_init = remote_iter_dir / f"init_{init_cvfc.name}"
+            _scp_to_vm(
+                init_cvfc,
+                gpu_ip,
+                str(remote_init),
+                run_cmd_fn=self.transfer_cmd_fn,
+                timeout=SCP_TIMEOUT_SEC,
+            )
+            eff_init_cvfc = remote_init
+
+            if local_init_sidecar.is_file():
+                remote_init_sidecar = critic_sidecar_path(remote_init)
+                _scp_to_vm(
+                    local_init_sidecar,
+                    gpu_ip,
+                    str(remote_init_sidecar),
+                    run_cmd_fn=self.transfer_cmd_fn,
+                    timeout=SCP_TIMEOUT_SEC,
+                )
+                eff_init_critic_sidecar = remote_init_sidecar
+            else:
+                eff_init_critic_sidecar = None
+
+            if anchor_cvfc.resolve() == init_cvfc.resolve():
+                eff_anchor_cvfc = remote_init
+            else:
+                remote_anchor = remote_iter_dir / f"anchor_{anchor_cvfc.name}"
+                _scp_to_vm(
+                    anchor_cvfc,
+                    gpu_ip,
+                    str(remote_anchor),
+                    run_cmd_fn=self.transfer_cmd_fn,
+                    timeout=SCP_TIMEOUT_SEC,
+                )
+                eff_anchor_cvfc = remote_anchor
+
+            if config.preserve_bank:
+                eff_preserve_bank = self._stage_gpu_bank_once(gpu_ip, "preserve", config.preserve_bank)
+            if config.space_bank:
+                eff_space_bank = self._stage_gpu_bank_once(gpu_ip, "space", config.space_bank)
+            if config.anchor_mode == "dual_anchor":
+                eff_frozen_ref_cvfc = self._stage_gpu_frozen_ref_once(
+                    gpu_ip, self.frozen_ref_cvfc or self.init_cvfc
+                )
+
+        gpu_py = self._resolve_gpu_python_once(gpu_ip, gpu_name) if self._enable_remote_staging else "python3"
         if config.trainer_backend == "fast_single_process":
             train_argv = build_fast_gpu_triage_command(
-                init_cvfc=init_cvfc,
-                anchor_cvfc=anchor_cvfc,
+                init_cvfc=eff_init_cvfc,
+                anchor_cvfc=eff_anchor_cvfc,
                 rl_batch=rl_batch,
                 out_dir=remote_iter_dir,
                 sub12_kl_mult=config.sub12_kl_mult,
-                python_exe="python3",
+                preserve_bank=eff_preserve_bank,
+                space_bank=eff_space_bank,
+                python_exe=gpu_py,
                 script_path=f"{config.remote_repo_dir}/scripts/fc_gpu_batch_triage.py",
             )
         else:
             train_argv = build_gpu_learner_command(
-                init_cvfc=init_cvfc,
-                anchor_cvfc=anchor_cvfc,
+                init_cvfc=eff_init_cvfc,
+                anchor_cvfc=eff_anchor_cvfc,
                 rl_batch=rl_batch,
                 out_cvfc=remote_out_cvfc,
                 metrics_json=remote_metrics,
+                anchor_mode=config.anchor_mode,
+                frozen_ref_cvfc=eff_frozen_ref_cvfc,
+                dual_anchor_sub12_coef=config.dual_anchor_sub12_coef,
+                dual_anchor_sub1_peace_coef=config.dual_anchor_sub1_peace_coef,
+                cap_risk_aux_coef=config.cap_risk_aux_coef,
                 target_kl=config.target_kl,
                 sub12_kl_mult=config.sub12_kl_mult,
                 gamma=config.gamma,
+                lr=config.lr,
+                epochs=config.epochs,
+                loss=config.loss,
+                max_sub_kl_stop=config.max_sub_kl_stop,
                 mode=config.mode,
-                python_exe="python3",
+                preserve_bank=eff_preserve_bank,
+                space_bank=eff_space_bank,
+                space_coef=config.space_coef,
+                init_critic_sidecar=eff_init_critic_sidecar,
+                save_critic_sidecar=eff_save_critic_sidecar,
+                v_win_min=config.v_win_min,
+                v_win_max=config.v_win_max,
+                python_exe=gpu_py,
                 script_path=f"{config.remote_repo_dir}/scripts/fc_real_bnw_rl.py",
             )
 
@@ -2809,6 +4632,8 @@ class OnlineRLLineage:
             lineage_id=config.lineage_id,
             iteration=iteration,
         )
+        rr = config.remote_repo_dir.rstrip("/")
+        env_vars["PYTHONPATH"] = f"{rr}/src:{rr}/scripts"
         env_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in env_vars.items())
         remote_cmd = (
             f"mkdir -p {shlex.quote(str(remote_iter_dir))} && "
@@ -2816,39 +4641,155 @@ class OnlineRLLineage:
         )
         ssh_cmd = [*_ssh_base(gpu_ip), remote_cmd]
         try:
-            proc = self.run_cmd_fn(
-                ssh_cmd,
-                capture_output=True,
-                text=True,
-                timeout=SSH_TRAIN_TIMEOUT_SEC,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(
-                f"GPU train step timed out on {gpu_name} after {SSH_TRAIN_TIMEOUT_SEC:.0f}s"
-            ) from exc
+            try:
+                proc = self.run_cmd_fn(
+                    ssh_cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=SSH_TRAIN_TIMEOUT_SEC,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(
+                    f"GPU train step timed out on {gpu_name} after {SSH_TRAIN_TIMEOUT_SEC:.0f}s"
+                ) from exc
 
-        if proc.returncode != 0:
-            err_tail = (proc.stderr or proc.stdout or "").strip()[:300]
-            raise RuntimeError(
-                f"GPU train step failed on {gpu_name} (rc={proc.returncode}): {err_tail}"
-            )
+            if proc.returncode != 0:
+                err_tail = (proc.stderr or proc.stdout or "").strip()[:300]
+                raise RuntimeError(
+                    f"GPU train step failed on {gpu_name} (rc={proc.returncode}): {err_tail}"
+                )
 
-        parsed = _parse_last_json_object(proc.stdout)
-        produced = Path(str(parsed.get("out_cvfc") or parsed.get("top_cvfc") or out_cvfc))
-        remote_gpu_batches: List[str] = [str(remote_iter_dir / "batch.npz")]
-        for tok in rl_batch.split(","):
-            t = tok.strip()
-            if t and t not in remote_gpu_batches:
-                remote_gpu_batches.append(t)
+            stdout_parsed = _parse_last_json_object(proc.stdout)
+            raw_metrics_file: Dict[str, Any] = {}
+            produced = out_cvfc
+
+            if config.trainer_backend == "fast_single_process":
+                remote_lb = str(
+                    stdout_parsed.get("leaderboard_path") or (remote_iter_dir / "triage_leaderboard.json")
+                )
+                local_lb = local_iter_dir / "triage_leaderboard.json"
+                if self._enable_remote_staging:
+                    _scp_from_vm(
+                        gpu_ip,
+                        remote_lb,
+                        local_lb,
+                        run_cmd_fn=self.transfer_cmd_fn,
+                        timeout=SCP_TIMEOUT_SEC,
+                    )
+                if local_lb.is_file():
+                    try:
+                        raw_metrics_file = json.loads(local_lb.read_text(encoding="utf-8"))
+                    except Exception:
+                        raw_metrics_file = {}
+                parsed = parse_fast_triage_metrics(raw_metrics_file, stdout_data=stdout_parsed)
+                remote_survivor = str(parsed.get("out_cvfc") or "").strip()
+                if self._enable_remote_staging:
+                    if remote_survivor:
+                        _scp_from_vm(
+                            gpu_ip,
+                            remote_survivor,
+                            out_cvfc,
+                            run_cmd_fn=self.transfer_cmd_fn,
+                            timeout=SCP_TIMEOUT_SEC,
+                        )
+                        produced = out_cvfc
+                    else:
+                        # All triage variants failed gates; signal rollback via kill-switch cleanly
+                        produced = init_cvfc
+                        parsed["val_max_sub_kl"] = max(
+                            float(parsed.get("val_max_sub_kl", 0.0) or 0.0),
+                            float(self.thresholds.max_val_sub_kl) + 0.01,
+                        )
+                    cleanup_remote_path(gpu_ip, str(remote_iter_dir), run_cmd_fn=self.transfer_cmd_fn)
+                    remote_iter_cleaned = True
+                else:
+                    produced = Path(remote_survivor) if remote_survivor else out_cvfc
+            else:
+                local_metrics = local_iter_dir / "metrics.json"
+                if self._enable_remote_staging:
+                    _scp_from_vm(
+                        gpu_ip,
+                        str(remote_metrics),
+                        local_metrics,
+                        run_cmd_fn=self.transfer_cmd_fn,
+                        timeout=SCP_TIMEOUT_SEC,
+                    )
+                if local_metrics.is_file():
+                    try:
+                        raw_metrics_file = json.loads(local_metrics.read_text(encoding="utf-8"))
+                    except Exception:
+                        raw_metrics_file = {}
+                parsed = parse_real_bnw_rl_metrics(raw_metrics_file, fallback_stdout=stdout_parsed)
+                remote_produced = str(parsed.get("out_cvfc") or remote_out_cvfc)
+                if self._enable_remote_staging:
+                    _scp_from_vm(
+                        gpu_ip,
+                        remote_produced,
+                        out_cvfc,
+                        run_cmd_fn=self.transfer_cmd_fn,
+                        timeout=SCP_TIMEOUT_SEC,
+                    )
+                    produced = out_cvfc
+                    explicit_remote_sidecar = str(
+                        raw_metrics_file.get("out_critic_sidecar")
+                        or parsed.get("out_critic_sidecar")
+                        or ""
+                    ).strip()
+                    remote_out_sidecar = explicit_remote_sidecar or str(critic_sidecar_path(remote_produced))
+                    local_out_sidecar = critic_sidecar_path(out_cvfc)
+                    sidecar_pulled_ok = False
+                    if remote_out_sidecar:
+                        try:
+                            _scp_from_vm(
+                                gpu_ip,
+                                remote_out_sidecar,
+                                local_out_sidecar,
+                                run_cmd_fn=self.transfer_cmd_fn,
+                                timeout=SCP_TIMEOUT_SEC,
+                            )
+                            sidecar_pulled_ok = (
+                                local_out_sidecar.is_file() and local_out_sidecar.stat().st_size > 0
+                            )
+                        except Exception as exc:
+                            print(
+                                f"[fc_online_rl] WARN: critic sidecar pull failed ({remote_out_sidecar}): "
+                                f"{type(exc).__name__}: {exc}",
+                                flush=True,
+                            )
+                            sidecar_pulled_ok = False
+                    sidecar_receipt_ok = (not explicit_remote_sidecar) or sidecar_pulled_ok
+                    if out_cvfc.is_file() and out_cvfc.stat().st_size > 0 and sidecar_receipt_ok:
+                        cleanup_remote_path(gpu_ip, str(remote_iter_dir), run_cmd_fn=self.transfer_cmd_fn)
+                        remote_iter_cleaned = True
+                    elif explicit_remote_sidecar and not sidecar_pulled_ok:
+                        print(
+                            f"[fc_online_rl] WARN: preserving remote {remote_iter_dir} because critic sidecar "
+                            f"SCP receipt was not verified at {local_out_sidecar}",
+                            flush=True,
+                        )
+                else:
+                    produced = Path(str(parsed.get("out_cvfc") or out_cvfc))
+        finally:
+            if self._enable_remote_staging and uploaded_remote_batch and not remote_iter_cleaned:
+                cleanup_remote_path(gpu_ip, uploaded_remote_batch, run_cmd_fn=self.transfer_cmd_fn)
+
+        remote_gpu_batches: List[str] = []
+        if not remote_iter_cleaned:
+            remote_gpu_batches.append(str(remote_iter_dir / "batch.npz"))
+            for tok in rl_batch.split(","):
+                t = tok.strip()
+                if t and t not in remote_gpu_batches:
+                    remote_gpu_batches.append(t)
         post_train_cleanup = cleanup_post_train_batches(
             produced,
-            gpu_ip=gpu_ip,
-            remote_gpu_batch_paths=remote_gpu_batches,
+            gpu_ip=(None if remote_iter_cleaned else gpu_ip),
+            remote_gpu_batch_paths=(remote_gpu_batches if remote_gpu_batches else None),
             controller_batch_path=self.work_dir / f"iter_{iteration:04d}" / "batch.npz",
             controller_work_dir=self.work_dir,
             keep_last_batches=config.keep_last_batches,
-            run_cmd_fn=self.run_cmd_fn,
+            run_cmd_fn=(self.transfer_cmd_fn if self._enable_remote_staging else self.run_cmd_fn),
         )
+
         updated_fields: Dict[str, Any] = {}
         for k in (
             "val_max_sub_kl",
@@ -2865,6 +4806,8 @@ class OnlineRLLineage:
         merged_extra["gpu_vm"] = gpu_name
         merged_extra["train_metrics"] = parsed
         merged_extra["post_train_cleanup"] = post_train_cleanup
+        if raw_metrics_file:
+            merged_extra["train_metrics_raw_keys"] = sorted(raw_metrics_file.keys())
         updated_fields["extra"] = merged_extra
         post_tel = dataclasses.replace(telemetry, **updated_fields)
         return produced, post_tel
@@ -2877,6 +4820,15 @@ class OnlineRLLineage:
     ) -> Dict[str, Any]:
         out_json = self.work_dir / "vgs" / f"vgs_iter_{iteration:04d}.json"
         traj_path = self.work_dir / "vgs" / f"frontier_iter_{iteration:04d}.fct1.gz"
+        if not traj_path.is_file():
+            # Fallback to any available `.fct1.gz` collected in this iteration or prior VGS dir
+            search_dirs = [self.work_dir / f"iter_{iteration:04d}", self.work_dir / "vgs"]
+            for sdir in search_dirs:
+                if sdir.is_dir():
+                    cands = sorted(sdir.glob("*.fct1.gz"), key=lambda p: p.stat().st_mtime, reverse=True)
+                    if cands:
+                        traj_path = cands[0]
+                        break
         cmd = build_frontier_vgs_command(
             frontier_cvfc,
             trajectory_input=traj_path,
@@ -2886,6 +4838,7 @@ class OnlineRLLineage:
         rec: Dict[str, Any] = {
             "iteration": iteration,
             "frontier_cvfc": str(frontier_cvfc),
+            "trajectory_input": str(traj_path),
             "command": cmd,
             "out_json": str(out_json),
             "dry_run": config.dry_run,
@@ -2893,6 +4846,13 @@ class OnlineRLLineage:
         }
         if config.dry_run:
             rec["ok"] = True
+            return rec
+
+        if self._enable_remote_staging and not traj_path.is_file():
+            rec["ok"] = True
+            rec["skipped"] = True
+            rec["returncode"] = 0
+            rec["skip_reason"] = "no_fct1_trajectory_available"
             return rec
 
         out_json.parent.mkdir(parents=True, exist_ok=True)
@@ -2916,6 +4876,10 @@ class OnlineRLLineage:
             rec["returncode"] = -1
             rec["ok"] = False
             rec["error"] = f"vgs_timeout({VGS_TIMEOUT_SEC:.0f}s)"
+        except Exception as exc:
+            rec["returncode"] = -1
+            rec["ok"] = False
+            rec["error"] = f"vgs_error({type(exc).__name__}: {exc})"
         return rec
 
     def run_single_iteration(self) -> Dict[str, Any]:
@@ -2948,14 +4912,66 @@ class OnlineRLLineage:
             self.config,
         )
 
-        # 3. Evaluate hard inner kill-switches
+        # Capture initial pi_0 baselines on iter 1 (collected under step_init_cvfc=pi_0) if still unset
+        if self.baseline_bankrupt_turns is None and _coerce_finite_float(post_tel.bankrupt_turns) is not None:
+            self.baseline_bankrupt_turns = float(post_tel.bankrupt_turns)  # type: ignore[arg-type]
+        if self.baseline_t100_cities is None and _coerce_finite_float(post_tel.t100_cities) is not None:
+            self.baseline_t100_cities = float(post_tel.t100_cities)
+        if self.baseline_prince_wr is None and _coerce_finite_float(post_tel.prince_wr) is not None:
+            self.baseline_prince_wr = float(post_tel.prince_wr)  # type: ignore[arg-type]
+        if self.baseline_archipelago_wr is None and _coerce_finite_float(post_tel.archipelago_wr) is not None:
+            self.baseline_archipelago_wr = float(post_tel.archipelago_wr)  # type: ignore[arg-type]
+
+        # 3. Evaluate hard inner kill-switches + guard against silent epoch-0 no-op rollbacks
         ks = evaluate_inner_kill_switch(
             post_tel,
             thresholds=self.thresholds,
             baseline_bankrupt_turns=self.baseline_bankrupt_turns,
+            baseline_t100_cities=self.baseline_t100_cities,
             baseline_prince_wr=self.baseline_prince_wr,
             baseline_archipelago_wr=self.baseline_archipelago_wr,
         )
+        # Stamp resolved baselines and computed deltas onto post_tel so manifest history never logs null baselines
+        tel_updates: Dict[str, Any] = {}
+        if self.baseline_bankrupt_turns is not None and post_tel.baseline_bankrupt_turns is None:
+            tel_updates["baseline_bankrupt_turns"] = float(self.baseline_bankrupt_turns)
+        if post_tel.bankrupt_turns_delta is None and "bankrupt_turns_delta" in ks.metrics:
+            tel_updates["bankrupt_turns_delta"] = float(ks.metrics["bankrupt_turns_delta"])
+        if self.baseline_t100_cities is not None and post_tel.baseline_t100_cities is None:
+            tel_updates["baseline_t100_cities"] = float(self.baseline_t100_cities)
+        if post_tel.t100_cities_delta is None and "t100_cities_delta" in ks.metrics:
+            tel_updates["t100_cities_delta"] = float(ks.metrics["t100_cities_delta"])
+        if self.baseline_prince_wr is not None and post_tel.baseline_prince_wr is None:
+            tel_updates["baseline_prince_wr"] = float(self.baseline_prince_wr)
+        if post_tel.prince_wr_drop_pp is None and "prince_wr_drop_pp" in ks.metrics:
+            tel_updates["prince_wr_drop_pp"] = float(ks.metrics["prince_wr_drop_pp"])
+        if self.baseline_archipelago_wr is not None and post_tel.baseline_archipelago_wr is None:
+            tel_updates["baseline_archipelago_wr"] = float(self.baseline_archipelago_wr)
+        if post_tel.archipelago_wr_ratio is None and "archipelago_wr_ratio" in ks.metrics:
+            tel_updates["archipelago_wr_ratio"] = float(ks.metrics["archipelago_wr_ratio"])
+        if tel_updates:
+            post_tel = dataclasses.replace(post_tel, **tel_updates)
+        noop_reasons: List[str] = []
+        train_metrics_map = post_tel.extra.get("train_metrics") if isinstance(post_tel.extra, Mapping) else None
+        if isinstance(train_metrics_map, Mapping) and train_metrics_map.get("rolled_back_to_epoch") == 0:
+            noop_reasons.append("trainer_rolled_back_to_epoch_0")
+        elif (
+            not self.config.dry_run
+            and isinstance(produced_cvfc, Path)
+            and produced_cvfc.is_file()
+            and step_init_cvfc.is_file()
+            and produced_cvfc.resolve() != step_init_cvfc.resolve()
+            and produced_cvfc.stat().st_size > 1024
+            and sha256_file_full(produced_cvfc) == sha256_file_full(step_init_cvfc)
+        ):
+            noop_reasons.append("noop_identical_checkpoint_sha256")
+        if noop_reasons:
+            ks = KillSwitchResult(
+                tripped=True,
+                action="rollback",
+                reasons=tuple(list(ks.reasons) + noop_reasons),
+                metrics=dict(ks.metrics),
+            )
 
         self.iteration = next_iter
         rolled_back = ks.tripped
@@ -3012,6 +5028,8 @@ class OnlineRLLineage:
                 self.baseline_wr = float(post_tel.rolling_wr)
             if self.baseline_bankrupt_turns is None and post_tel.bankrupt_turns is not None:
                 self.baseline_bankrupt_turns = float(post_tel.bankrupt_turns)
+            if self.baseline_t100_cities is None and post_tel.t100_cities is not None:
+                self.baseline_t100_cities = float(post_tel.t100_cities)
             if self.baseline_prince_wr is None and post_tel.prince_wr is not None:
                 self.baseline_prince_wr = float(post_tel.prince_wr)
             if self.baseline_archipelago_wr is None and post_tel.archipelago_wr is not None:
@@ -3068,6 +5086,7 @@ class OnlineRLLineage:
                 state="queued_virgin",
                 owner=self.owner,
                 mechanism_tag=f"online_rl_{self.config.mode}",
+                anchor_mode=self.config.anchor_mode,
                 screen_metrics={
                     "iteration": next_iter,
                     "accepted_steps": self.accepted_steps,
@@ -3153,18 +5172,18 @@ class OnlineRLLineage:
                         "consecutive_rollbacks": self.consecutive_rollbacks,
                     }
 
-                # 2. Claim & start Spot CPU fleet + warm GPU VM
+                # 2. Claim & start warm GPU VM first (avoids burning CPU Spot minutes if GPU needs burst boot)
+                gpu_node = parse_gpu_vm_spec(self.config.gpu_vm)
+                if gpu_node is not None:
+                    self.fleet.acquire_and_start_gpu(
+                        gpu_node,
+                        note=f"{self.config.lineage_id}:{self.config.mode}",
+                    )
                 cpu_count, cpu_pool = parse_cpu_vm_spec(self.config.cpu_vms)
                 if cpu_count > 0:
                     self.fleet.acquire_and_start_cpu_fleet(
                         cpu_count,
                         cpu_pool,
-                        note=f"{self.config.lineage_id}:{self.config.mode}",
-                    )
-                gpu_node = parse_gpu_vm_spec(self.config.gpu_vm)
-                if gpu_node is not None:
-                    self.fleet.acquire_and_start_gpu(
-                        gpu_node,
                         note=f"{self.config.lineage_id}:{self.config.mode}",
                     )
 
@@ -3193,6 +5212,19 @@ class OnlineRLLineage:
 
                     # Execute one online RL update cycle
                     step_res = self.run_single_iteration()
+                    if not self.config.dry_run:
+                        tel_d = step_res.get("telemetry", {}) if isinstance(step_res.get("telemetry"), Mapping) else {}
+                        tm = (tel_d.get("extra") or {}).get("train_metrics") or {}
+                        print(
+                            f"[fc_online_rl:{self.config.lineage_id}] iter={step_res.get('iteration')} "
+                            f"decision={step_res.get('decision', step_res.get('status'))} "
+                            f"games={tel_d.get('games_completed')} dec={tel_d.get('decisions')} "
+                            f"cp_leak={tel_d.get('cp_leak')} dow={tel_d.get('dow_rate')} "
+                            f"t200_sci={tel_d.get('rolling_t200_sci')} p_wr={tel_d.get('prince_wr')} "
+                            f"k_wr={tel_d.get('king_wr')} max_kl={tel_d.get('val_max_sub_kl')} "
+                            f"armd_kl12={tm.get('val_armd_sub_kl_12')} armd_kl1={tm.get('val_armd_sub_kl_1')}",
+                            flush=True,
+                        )
                     if step_res.get("circuit_breaker_tripped") or self.status == "HALTED_ROLLBACK_CIRCUIT_BREAKER":
                         break
                     if step_res.get("status") == "waiting_for_decisions":
@@ -3266,8 +5298,18 @@ def build_lineage_plan(config: OnlineRLConfig) -> Dict[str, Any]:
     return {
         "lineage_id": config.lineage_id,
         "mode": config.mode,
+        "engine_profile": config.engine_profile,
+        "engine_env": build_engine_actor_env(config.engine_profile),
         "binary": config.binary,
         "init_cvfc": config.init_cvfc,
+        "anchor_mode": config.anchor_mode,
+        "frozen_ref_cvfc": config.frozen_ref_cvfc,
+        "preserve_bank": config.preserve_bank,
+        "space_bank": config.space_bank,
+        "trainer_backend": config.trainer_backend,
+        "games_per_vm": config.games_per_vm,
+        "group_k": config.group_k,
+        "seed_base": config.seed_base,
         "cpu_requested": cpu_count,
         "cpu_selected": [
             {
@@ -3297,8 +5339,12 @@ def build_lineage_plan(config: OnlineRLConfig) -> Dict[str, Any]:
         "update_interval_sec": config.update_interval_sec,
         "min_decisions_per_update": config.min_decisions_per_update,
         "hyperparams": {
+            "anchor_mode": config.anchor_mode,
             "target_kl": config.target_kl,
             "sub12_kl_mult": config.sub12_kl_mult,
+            "dual_anchor_sub12_coef": config.dual_anchor_sub12_coef,
+            "dual_anchor_sub1_peace_coef": config.dual_anchor_sub1_peace_coef,
+            "cap_risk_aux_coef": config.cap_risk_aux_coef,
             "gamma": config.gamma,
             "vgs_every": config.vgs_every,
             "outer_gate_every": config.outer_gate_every,
@@ -3360,11 +5406,62 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         default="civ5-rl-learner",
         help="Warm GPU learner VM (e.g. civ5-rl-learner, civ5-rl-gpu-v2, or 'none')",
     )
+    parser.add_argument(
+        "--engine-profile",
+        choices=VALID_ENGINE_PROFILES,
+        default="",
+        help="Runtime C++ engine profile (v24, v25, or v25_2; default v25 or auto-detected from --binary)",
+    )
     parser.add_argument("--binary", default=DEFAULT_BINARY)
     parser.add_argument("--init-cvfc", default="")
+    parser.add_argument(
+        "--anchor-mode",
+        choices=VALID_ONLINE_ANCHOR_MODES,
+        default=DEFAULT_ONLINE_ANCHOR_MODE,
+        help="Online RL KL anchor mode: moving_prev (default) or dual_anchor (moving pi_{k-1} + frozen Arm D on SUB 12 & peace-gated SUB 1)",
+    )
+    parser.add_argument(
+        "--frozen-ref-cvfc",
+        default="",
+        help="Frozen Arm D anchor .cvfc for --anchor-mode dual_anchor (defaults to --init-cvfc or Arm D)",
+    )
+    parser.add_argument(
+        "--dual-anchor-sub12-coef",
+        type=float,
+        default=DEFAULT_DUAL_ANCHOR_SUB12_COEF,
+        help="Frozen ref_cvfc symmetric-KL weight on SUB 12 under --anchor-mode dual_anchor (default 0.40)",
+    )
+    parser.add_argument(
+        "--dual-anchor-sub1-peace-coef",
+        type=float,
+        default=DEFAULT_DUAL_ANCHOR_SUB1_PEACE_COEF,
+        help="Per-subsystem masked-mean frozen ref_cvfc peace-gated symmetric-KL weight on SUB 1 under --anchor-mode dual_anchor (default 0.20)",
+    )
+    parser.add_argument(
+        "--cap-risk-aux-coef",
+        type=float,
+        default=DEFAULT_CAP_RISK_AUX_COEF,
+        help="Auxiliary BCE weight for training cap_risk_20t_head in online RL (default 0.40)",
+    )
+    parser.add_argument("--preserve-bank", default="", help="Optional real-BNW preservation bank (.npz/.pt)")
+    parser.add_argument("--space-bank", default="", help="Optional Space-closing demo bank (.npz)")
+    parser.add_argument("--space-coef", type=float, default=0.04, help="Space-closing demo bank CE weight (default 0.04)")
+    parser.add_argument("--loss", choices=("ppo", "cispo", "awr"), default="ppo", help="Policy loss for real_bnw_rl trainer (default ppo)")
+    parser.add_argument("--lr", type=float, default=1.2e-5, help="Learner LR for online RL update (default 1.2e-5)")
+    parser.add_argument("--epochs", type=int, default=3, help="Epochs per online RL update (default 3)")
+    parser.add_argument("--max-sub-kl-stop", type=float, default=0.10, help="Per-subsystem KL early-stop/rollback ceiling inside trainer (default 0.10)")
+    parser.add_argument(
+        "--curriculum-stage",
+        choices=CurriculumScheduler.VALID_STAGES,
+        default="prince_king",
+        help="Initial curriculum stage (prince_king, king_emperor, emperor_deity, or all4_balanced)",
+    )
     parser.add_argument("--baseline-id", default=DEFAULT_BASELINE_ID)
     parser.add_argument("--update-interval-sec", type=float, default=360.0)
     parser.add_argument("--min-decisions-per-update", type=int, default=250_000)
+    parser.add_argument("--games-per-vm", type=int, default=32, help="Games collected per CPU VM per iteration")
+    parser.add_argument("--group-k", type=int, default=4, help="CRN rollouts per seed on CPU actors (default 4)")
+    parser.add_argument("--seed-base", type=int, default=DEFAULT_ONLINE_SEED_BASE, help="Disjoint base seed (>=1600001)")
     parser.add_argument("--outer-gate-every", type=int, default=15)
     parser.add_argument("--vgs-every", type=int, default=10)
     parser.add_argument("--target-kl", type=float, default=0.025)
@@ -3381,8 +5478,8 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--trainer-backend",
         choices=VALID_TRAINER_BACKENDS,
-        default="fast_single_process",
-        help="GPU learner backend over SSH: fast_single_process (fc_gpu_batch_triage.py) or real_bnw_rl",
+        default="real_bnw_rl",
+        help="GPU learner backend over SSH: real_bnw_rl (fc_real_bnw_rl.py) or fast_single_process (fc_gpu_batch_triage.py)",
     )
     parser.add_argument(
         "--max-consecutive-rollbacks",
@@ -3391,10 +5488,34 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         help="Halt lineage with HALTED_ROLLBACK_CIRCUIT_BREAKER after N consecutive rollbacks",
     )
     parser.add_argument(
+        "--min-t100-cities",
+        type=float,
+        default=3.5,
+        help="Inner kill-switch floor on alive-Prince T100 city count (default 3.5)",
+    )
+    parser.add_argument(
+        "--max-dow-rate",
+        type=float,
+        default=0.10,
+        help="Inner kill-switch ceiling on self-DOW rate (default 0.10)",
+    )
+    parser.add_argument(
         "--keep-last-batches",
         type=int,
         default=0,
         help="Number of verified controller iter_XXXX/batch.npz files to retain after GPU train (default 0)",
+    )
+    parser.add_argument(
+        "--v-win-min",
+        type=float,
+        default=DEFAULT_RL_V_WIN_MIN,
+        help="Lower bound of V_win HL-Gauss critic supports forwarded to GPU learner (default -1.0)",
+    )
+    parser.add_argument(
+        "--v-win-max",
+        type=float,
+        default=DEFAULT_RL_V_WIN_MAX,
+        help="Upper bound of V_win HL-Gauss critic supports forwarded to GPU learner (default 3.3)",
     )
 
 
@@ -3404,11 +5525,28 @@ def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
         mode=args.mode,
         cpu_vms=args.cpu_vms,
         gpu_vm=args.gpu_vm,
+        engine_profile=str(getattr(args, "engine_profile", "") or ""),
         binary=args.binary,
         init_cvfc=args.init_cvfc,
+        anchor_mode=str(getattr(args, "anchor_mode", DEFAULT_ONLINE_ANCHOR_MODE) or DEFAULT_ONLINE_ANCHOR_MODE),
+        frozen_ref_cvfc=str(getattr(args, "frozen_ref_cvfc", "") or ""),
+        dual_anchor_sub12_coef=float(getattr(args, "dual_anchor_sub12_coef", DEFAULT_DUAL_ANCHOR_SUB12_COEF)),
+        dual_anchor_sub1_peace_coef=float(getattr(args, "dual_anchor_sub1_peace_coef", DEFAULT_DUAL_ANCHOR_SUB1_PEACE_COEF)),
+        cap_risk_aux_coef=float(getattr(args, "cap_risk_aux_coef", DEFAULT_CAP_RISK_AUX_COEF)),
+        preserve_bank=str(getattr(args, "preserve_bank", "") or ""),
+        space_bank=str(getattr(args, "space_bank", "") or ""),
+        space_coef=float(getattr(args, "space_coef", 0.04)),
+        loss=str(getattr(args, "loss", "ppo") or "ppo"),
+        lr=float(getattr(args, "lr", 1.2e-5)),
+        epochs=int(getattr(args, "epochs", 3)),
+        max_sub_kl_stop=float(getattr(args, "max_sub_kl_stop", 0.10)),
+        curriculum_stage=str(getattr(args, "curriculum_stage", "prince_king") or "prince_king"),
         baseline_id=args.baseline_id,
         update_interval_sec=args.update_interval_sec,
         min_decisions_per_update=args.min_decisions_per_update,
+        games_per_vm=int(getattr(args, "games_per_vm", 32) or 32),
+        group_k=int(getattr(args, "group_k", 4) or 4),
+        seed_base=int(getattr(args, "seed_base", DEFAULT_ONLINE_SEED_BASE) or DEFAULT_ONLINE_SEED_BASE),
         outer_gate_every=args.outer_gate_every,
         vgs_every=args.vgs_every,
         target_kl=args.target_kl,
@@ -3423,10 +5561,15 @@ def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
         halt_lock_path=args.halt_lock_path,
         work_dir=args.work_dir,
         max_iterations=int(getattr(args, "max_iterations", 0) or 0),
+        resume=bool(getattr(args, "resume", False)),
         dry_run=bool(getattr(args, "dry_run", False)),
         max_consecutive_rollbacks=int(args.max_consecutive_rollbacks),
+        min_t100_cities=float(getattr(args, "min_t100_cities", 3.5)),
+        max_dow_rate=float(getattr(args, "max_dow_rate", 0.10)),
         trainer_backend=str(args.trainer_backend),
         keep_last_batches=max(0, int(getattr(args, "keep_last_batches", 0) or 0)),
+        v_win_min=float(getattr(args, "v_win_min", DEFAULT_RL_V_WIN_MIN)),
+        v_win_max=float(getattr(args, "v_win_max", DEFAULT_RL_V_WIN_MAX)),
     )
 
 
@@ -3439,6 +5582,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="Run continuous async online RL loop for a lineage")
     _add_common_args(p_run)
     p_run.add_argument("--max-iterations", type=int, default=0, help="Stop after N updates (0 = continuous)")
+    p_run.add_argument("--resume", action="store_true", help="Resume lineage state from existing manifest.json in --work-dir")
     p_run.add_argument("--dry-run", action="store_true", help="Simulate fleet & updates locally without GCP")
 
     p_status = sub.add_parser("status", help="Inspect lineage manifest, claims, queue, and budget")

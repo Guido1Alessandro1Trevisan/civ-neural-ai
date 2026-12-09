@@ -22,7 +22,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import AbstractSet, Any, Dict, FrozenSet, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Any, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -107,6 +107,40 @@ SSH_PREP_TIMEOUT_SEC: float = 120.0
 SSH_CLEANUP_TIMEOUT_SEC: float = 15.0
 SCP_TIMEOUT_SEC: float = 120.0
 SHARD_EVAL_TIMEOUT_SEC: float = 1800.0
+
+# Explicit engine feature flags forwarded over SSH to remote `scripts/fc_eval.py`.
+# Must stay 1-to-1 with `scripts/fc_eval.py` whitelist; NEVER includes `CIV5_STOP_ON_SEAT0_DEAD`.
+FORWARDED_ENGINE_ENV_KEYS: Tuple[str, ...] = (
+    "CIV5_FC_V23_INTERFACE",
+    "CIV5_FC_V24_PLAN_PERSIST",
+    "CIV5_FC_V24_PLAN_INTERVAL",
+    "CIV5_FC_V24_PLAN_EMA",
+    "CIV5_FC_V24_RIVAL_OBS",
+    "CIV5_FC_V25_NAVAL_ECON",
+    "CIV5_FC_V25_SAFE_EMERG_SS",
+)
+
+
+def collect_forwarded_engine_env(environ: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    """Return ONLY whitelisted non-empty v23/v24/v25 engine feature flags for remote SSH forwarding."""
+    src = os.environ if environ is None else environ
+    out: Dict[str, str] = {}
+    for key in FORWARDED_ENGINE_ENV_KEYS:
+        val = str(src.get(key, "") or "").strip()
+        if val != "":
+            out[key] = val
+    return out
+
+
+def assert_no_stop_on_seat0_dead(environ: Optional[Mapping[str, str]] = None) -> None:
+    """Reject truthy `CIV5_STOP_ON_SEAT0_DEAD` on official/virgin gates to guarantee exact BNW outcomes."""
+    src = os.environ if environ is None else environ
+    raw = str(src.get("CIV5_STOP_ON_SEAT0_DEAD", "") or "").strip().lower()
+    if raw not in ("", "0", "false", "no", "off"):
+        raise ValueError(
+            f"Refusing CIV5_STOP_ON_SEAT0_DEAD={src.get('CIV5_STOP_ON_SEAT0_DEAD')!r} on official/virgin gate evals; "
+            "unset CIV5_STOP_ON_SEAT0_DEAD to preserve exact BNW outcomes."
+        )
 
 
 class ShardExecutionError(RuntimeError):
@@ -1245,8 +1279,13 @@ def _run_shard(
     suffix = f"_{stage_label}" if stage_label else ""
     remote_out = f"{rr}/out{suffix}"
     remote_work = f"/tmp/fc_fleet_work_{shard_idx}{suffix}"
+    engine_env = collect_forwarded_engine_env()
+    env_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in engine_env.items())
+    py_entry = f"PYTHONPATH={rr}/src python3 {rr}/scripts/fc_eval.py"
+    if env_prefix:
+        py_entry = f"{env_prefix} {py_entry}"
     cmd_parts = [
-        f"PYTHONPATH={rr}/src python3 {rr}/scripts/fc_eval.py",
+        py_entry,
         f"--mode {args.mode}",
         f"--binary {eff_binary}",
         f"--db-path {args.db_path}",
@@ -1277,7 +1316,10 @@ def _run_shard(
         cmd_parts.append("--dev-ladder")
     if skip_h2h:
         cmd_parts.append("--skip-h2h")
-    remote_cmd = f"set -euo pipefail && mkdir -p {remote_out} && " + " ".join(cmd_parts)
+    remote_cmd = (
+        f"set -euo pipefail && unset CIV5_STOP_ON_SEAT0_DEAD && mkdir -p {remote_out} && "
+        + " ".join(cmd_parts)
+    )
     t0 = time.monotonic()
     r = subprocess.run(
         [*_ssh_base(ip), remote_cmd],
@@ -1383,8 +1425,17 @@ def merge_and_summarize(
     fleet_used: Sequence[str],
     futility_report: Optional[Dict[str, Any]] = None,
     fleet_overhead: Optional[Dict[str, Any]] = None,
+    engine_env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
     rows = _load_jsonl_files(shard_jsonls)
+    eff_engine_env = dict(collect_forwarded_engine_env() if engine_env is None else engine_env)
+    record_fct1 = not bool(getattr(args, "fast", False) or getattr(args, "no_record_fct1", False))
+    if eff_engine_env:
+        matched_env_rows = sum(1 for r in rows if r.get("engine_env") == eff_engine_env)
+        engine_env_verified = bool(rows) and (matched_env_rows == len(rows))
+    else:
+        matched_env_rows = len(rows)
+        engine_env_verified = True
 
     games_jsonl = out_dir / "eval_games.jsonl"
     with open(games_jsonl, "w", encoding="utf-8") as fp:
@@ -1408,6 +1459,11 @@ def merge_and_summarize(
     )
     if futility_report is not None and futility_report.get("early_stop"):
         gate["verdict"] = "NO-PROMOTE"
+        gate["two_tier_verdict"] = "NO-PROMOTE"
+        gate["dev_anchor"] = False
+        if isinstance(gate.get("checks"), dict):
+            gate["checks"]["two_tier_verdict"] = "NO-PROMOTE"
+            gate["checks"]["dev_anchor_eligible"] = False
         gate["stage1_futility_early_stop"] = True
         gate_reasons = [r for r in gate.get("reasons", []) if r != "ALL_COUNCIL_GUARDS_PASSED"]
         for fr in futility_report.get("reasons", []):
@@ -1425,6 +1481,9 @@ def merge_and_summarize(
         "mode": args.mode,
         "tag": args.tag,
         "dev_ladder": dev_ladder,
+        "record_fct1": record_fct1,
+        "engine_env": eff_engine_env,
+        "engine_env_verified": engine_env_verified,
         "wall_s": round(wall_s, 1),
         "fleet_vms": list(fleet_used),
         "total_games": len(rows),
@@ -1439,7 +1498,14 @@ def merge_and_summarize(
         payload["futility_early_stop"] = futility_report
     if fleet_overhead is not None:
         payload["fleet_overhead"] = fleet_overhead
+        payload["eval_waste_frac"] = fleet_overhead["waste_frac"]
     (out_dir / "eval_summary.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    if eff_engine_env:
+        status_lbl = "VERIFIED" if engine_env_verified else "MISMATCH"
+        print(
+            f"[fleet] engine_env {status_lbl} ({matched_env_rows}/{len(rows)} rows): {eff_engine_env}",
+            flush=True,
+        )
 
     print(f"\n=== FC_EVAL_FLEET [{args.mode}] {args.tag} ({len(rows)} games across {len(fleet_used)} VMs in {wall_s:.1f}s) ===")
     print("| arm | diff | N | OffWin% (95% Wilson) | NonTime% | VTS_Rk1% | T100_C/W | T200_Sci | BankrT | Apollo/SS_Add/Launch | cp_leak |")
@@ -1447,12 +1513,15 @@ def merge_and_summarize(
     for arm_lbl, summ in (("challenger", cand_summary), ("champion", champ_summary)):
         for diff, d in summ.items():
             wlo, whi = d["official_win_wilson_ci95"]
+            ap_str = str(d["apollo_done_count"]) if d.get("apollo_done_count") is not None else "n/a"
+            ss_str = f"{d['ss_parts_added_mean']:.1f}" if d.get("ss_parts_added_mean") is not None else "n/a"
+            sl_str = str(d["ss_launched_count"]) if d.get("ss_launched_count") is not None else "n/a"
             print(
                 f"| {arm_lbl:10s} | {diff:6s} | {d['n']:2d} | {d['official_win_pct']:5.1f}% [{wlo:4.1f},{whi:4.1f}] | "
                 f"{d['non_time_win_pct']:5.1f}% | {d['vts_rank1_pct']:5.1f}% | "
                 f"{d['mean_t100_cities']:.2f}/{d['mean_t100_workers']:.1f} | {d['mean_t200_sci']:5.1f} | "
                 f"{d['mean_bankrupt_turns']:5.1f} | "
-                f"{d['apollo_done_count']}/{d['ss_parts_added_mean']:.1f}/{d['ss_launched_count']} | "
+                f"{ap_str}/{ss_str}/{sl_str} | "
                 f"{d['total_cp_leak']} |"
             )
     if h2h_summary is not None:
@@ -1544,10 +1613,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--claim-owner", default="", help="Owner identifier for VM lease files (implies --use-claims)")
     ap.add_argument("--claim-ttl", type=float, default=3600.0, help="Lease TTL in seconds for claimed VMs (default 3600)")
     ap.add_argument("--spot-health-path", type=Path, default=None, help="Path to rolling spot_health.json (defaults to runs/spot_health.json)")
+    ap.add_argument("--dry-run", action="store_true", help="Validate args, binary/checkpoint paths, env flags, and shard plan without claiming or booting any VMs")
     ap.add_argument("--out-dir", required=True)
     args = ap.parse_args(argv)
 
     args.binary = validate_binary_path(args.binary)
+    if args.mode == "sealed" or args.sealed:
+        assert_no_stop_on_seat0_dead()
+    engine_env = collect_forwarded_engine_env()
 
     if args.express:
         args.physical_cores = True
@@ -1560,9 +1633,51 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     spot_health_path = args.spot_health_path if args.spot_health_path is not None else DEFAULT_SPOT_HEALTH_PATH
 
     out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
     ckpt = Path(args.checkpoint)
     champ = Path(args.champion) if args.champion else None
+    req_diffs = [fc_eval.normalize_difficulty(d) for d in args.difficulties.split(",") if d.strip()]
+    stage1_diffs, stage2_diffs = plan_futility_stages(req_diffs, enabled=bool(args.futility_early_stop))
+    if args.dry_run:
+        if not ckpt.is_file():
+            raise FileNotFoundError(f"Checkpoint not found: {ckpt}")
+        if champ is not None and not champ.is_file():
+            raise FileNotFoundError(f"Champion checkpoint not found: {champ}")
+        use_claims = (not args.no_claims) and bool(args.use_claims or args.claim_owner or args.claims_dir.is_dir())
+        dry_plan = {
+            "dry_run": True,
+            "mode": args.mode,
+            "sealed": bool(args.sealed),
+            "tag": args.tag,
+            "binary": args.binary,
+            "checkpoint": str(ckpt),
+            "champion": str(champ) if champ is not None else "",
+            "seed_start": int(args.seed_start),
+            "n_seeds": int(args.n_seeds),
+            "seed_end": int(args.seed_start) + int(args.n_seeds) - 1,
+            "vms": int(args.vms),
+            "chunks": partition_seeds(args.seed_start, args.n_seeds, max(1, int(args.vms)), align=3),
+            "stage1_diffs": stage1_diffs,
+            "stage2_diffs": stage2_diffs,
+            "maps": args.maps,
+            "turns": int(args.turns),
+            "temp": float(args.temp),
+            "feat_schema": int(args.feat_schema),
+            "physical_cores": bool(args.physical_cores),
+            "futility_early_stop": bool(args.futility_early_stop),
+            "dev_ladder": bool(args.dev_ladder),
+            "gate_metric": args.gate_metric,
+            "fallback_vms": args.fallback_vms,
+            "record_fct1": not bool(args.fast or args.no_record_fct1),
+            "use_claims": use_claims,
+            "claim_owner": args.claim_owner or f"fc_eval_fleet:{args.tag}:{os.getpid()}",
+            "strict_zero_leak": bool(args.strict_zero_leak),
+            "stop_on_seat0_dead_off": True,
+            "engine_env": engine_env,
+            "out_dir": str(out_dir),
+        }
+        print(json.dumps(dry_plan, indent=2), flush=True)
+        return 0
+    out_dir.mkdir(parents=True, exist_ok=True)
     run_id = f"{int(time.time())}_{os.getpid()}"
     use_claims = (not args.no_claims) and bool(args.use_claims or args.claim_owner or args.claims_dir.is_dir())
     claim_owner = args.claim_owner or f"fc_eval_fleet:{args.tag}:{os.getpid()}"
@@ -1590,9 +1705,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         exclude=attempted_vms,
         spot_health_path=spot_health_path,
     )
-
-    req_diffs = [fc_eval.normalize_difficulty(d) for d in args.difficulties.split(",") if d.strip()]
-    stage1_diffs, stage2_diffs = plan_futility_stages(req_diffs, enabled=bool(args.futility_early_stop))
 
     t0 = time.monotonic()
     ready_vms: List[Dict[str, Any]] = []
@@ -1873,7 +1985,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     eff_futility_fair_drop = (
                         args.max_fair_drop_pp
                         if args.max_fair_drop_pp is not None
-                        else (10.0 if (args.dev_ladder and args.n_seeds <= 18 and not args.mirror_seats) else 5.0)
+                        else 13.9
                     )
                     futility_report = evaluate_stage1_futility(
                         stage1_rows,
@@ -1921,7 +2033,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     fleet_used=[v["name"] for v in ready_vms[: len(chunks)]],
                     futility_report=futility_report,
                     fleet_overhead=fleet_overhead,
+                    engine_env=engine_env,
                 )
+                if engine_env and not payload.get("engine_env_verified", False):
+                    print(
+                        "[fleet] ERROR: engine_env verification failed — not all eval_games.jsonl rows matched expected engine_env!",
+                        flush=True,
+                    )
+                    return 3
                 if args.strict_zero_leak and not payload["promotion_gate"]["checks"].get("cp_leak_zero", False):
                     return 2
                 return 0

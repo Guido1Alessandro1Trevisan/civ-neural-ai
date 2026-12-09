@@ -30,6 +30,9 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Unio
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fc_taste import (
     DEFAULT_HYPOTHESES_PATH,
+    default_pred_p_pass_prior,
+    infer_paradigm_family,
+    normalize_paradigm_family,
     rank_queued_candidates,
     record_outcome,
 )
@@ -286,13 +289,35 @@ def load_hypotheses(hypotheses_path: Path) -> List[Dict[str, Any]]:
 
 
 def format_taste_memory_brief(hypotheses_path: Path, max_rows: int = 12) -> str:
-    """Compact summary of taste priors + dead ends for automatic council injection."""
+    """Compact summary of core taste priors + recent lessons + dead ends for council injection.
+
+    Always preserves core ``prior_*`` TASTE_PRIOR items alongside the most recent
+    non-core ``TASTE_PRIOR`` lessons (e.g. ``lesson_*``) and ``DEAD_END`` items.
+    """
     rows = load_hypotheses(hypotheses_path)
     if not rows:
         return ""
-    priors = [r for r in rows if r.get("kind") == "TASTE_PRIOR"][-4:]
-    dead = [r for r in rows if r.get("verdict") == "DEAD_END"][-8:]
-    picked = (priors + dead)[-max_rows:]
+    core_priors = [
+        r for r in rows
+        if r.get("kind") == "TASTE_PRIOR" and str(r.get("id", "")).startswith("prior_")
+    ]
+    lessons = [
+        r for r in rows
+        if r.get("kind") == "TASTE_PRIOR" and not str(r.get("id", "")).startswith("prior_")
+    ]
+    dead = [r for r in rows if r.get("verdict") == "DEAD_END"]
+
+    rem = max(0, int(max_rows) - len(core_priors))
+    if rem > 0:
+        dead_quota = min(len(dead), rem - min(len(lessons), rem // 2))
+        lesson_quota = min(len(lessons), rem - dead_quota)
+    else:
+        dead_quota = 0
+        lesson_quota = 0
+
+    picked_lessons = lessons[-lesson_quota:] if lesson_quota > 0 else []
+    picked_dead = dead[-dead_quota:] if dead_quota > 0 else []
+    picked = core_priors + picked_lessons + picked_dead
     parts = [f"[{r.get('id')}:{r.get('mechanism_tag')}] {str(r.get('summary',''))[:110]}" for r in picked]
     return " | ".join(parts)
 
@@ -667,7 +692,29 @@ def enqueue_candidate(
         raise ValueError(f"Invalid candidate state {state!r}; expected one of {sorted(VALID_STATES)}")
     now_ts = time.time() if now_ts is None else float(now_ts)
 
-    if hypotheses_path is not None and (mechanism_tag or paradigm_family):
+    raw_paradigm_family = str(paradigm_family or "").strip()
+    eff_paradigm_family = normalize_paradigm_family(
+        raw_paradigm_family,
+        mechanism_tag=mechanism_tag,
+        anchor_mode=anchor_mode,
+        candidate_id=candidate_id,
+    )
+    eff_pred_p_pass = (
+        pred_p_pass
+        if pred_p_pass is not None
+        else default_pred_p_pass_prior(queue_path.parent / "taste_outcomes.jsonl")
+    )
+
+    eff_val_kl = val_mean_sub_kl
+    if eff_val_kl is None and isinstance(screen_metrics, dict):
+        raw_kl = screen_metrics.get("val_mean_sub_kl", screen_metrics.get("mean_sub_kl"))
+        if raw_kl is not None:
+            try:
+                eff_val_kl = float(raw_kl)
+            except (TypeError, ValueError):
+                eff_val_kl = None
+
+    if hypotheses_path is not None and (mechanism_tag or eff_paradigm_family):
         hyps = load_hypotheses(hypotheses_path)
         if mechanism_tag:
             dead_matches = [
@@ -680,27 +727,39 @@ def enqueue_candidate(
                     f"mechanism_tag={mechanism_tag!r} matches DEAD_END {ids} in {hypotheses_path}; "
                     "provide explicit --override-reason citing what structurally changed."
                 )
-        if paradigm_family:
+        if eff_paradigm_family:
             dead_pfam = [
                 r for r in hyps
-                if r.get("verdict") == "DEAD_END" and str(r.get("paradigm_family", "")).strip() == paradigm_family
+                if r.get("verdict") == "DEAD_END"
+                and str(r.get("paradigm_family", "")).strip()
+                and normalize_paradigm_family(str(r.get("paradigm_family", "")).strip()) == eff_paradigm_family
             ]
             if dead_pfam and not override_reason.strip():
                 ids = [str(r.get("id")) for r in dead_pfam]
                 raise ValueError(
-                    f"paradigm_family={paradigm_family!r} matches DEAD_END {ids} in {hypotheses_path}; "
+                    f"paradigm_family={eff_paradigm_family!r} matches DEAD_END {ids} in {hypotheses_path}; "
                     "provide explicit --override-reason citing what structurally changed."
                 )
 
     eff_note = str(note or "")
     bypass_attempt = False
-    if paradigm_family == "offline_1step_frozen_ref" and actions_path is not None:
+    anchor_lo = str(anchor_mode or "").strip().lower()
+    is_frozen_ref_enqueue = (
+        raw_paradigm_family.lower() == "offline_1step_frozen_ref"
+        or "frozen_ref" in anchor_lo
+        or (
+            eff_paradigm_family == "offline_smdp_vgs"
+            and "moving" not in anchor_lo
+            and "online" not in anchor_lo
+        )
+    )
+    if is_frozen_ref_enqueue and actions_path is not None:
         overdue_p0 = get_overdue_p0_actions(actions_path, now_ts=now_ts)
         if overdue_p0:
             ids = [str(a.get("action_id")) for a in overdue_p0]
             if not override_reason.strip():
                 raise ValueError(
-                    f"Blocked enqueue of paradigm_family='offline_1step_frozen_ref': overdue P0 redteam_actions {ids}. "
+                    f"Blocked enqueue of frozen-ref paradigm_family={eff_paradigm_family!r}: overdue P0 redteam_actions {ids}. "
                     "Verify/falsify overdue P0 actions first or provide explicit --override-reason."
                 )
             bypass_attempt = True
@@ -718,11 +777,11 @@ def enqueue_candidate(
         "owner": owner,
         "hypothesis_id": hypothesis_id,
         "mechanism_tag": mechanism_tag,
-        "paradigm_family": paradigm_family,
-        "val_mean_sub_kl": val_mean_sub_kl,
+        "paradigm_family": eff_paradigm_family,
+        "val_mean_sub_kl": eff_val_kl,
         "anchor_mode": anchor_mode,
         "override_reason": override_reason,
-        "pred_p_pass": pred_p_pass,
+        "pred_p_pass": eff_pred_p_pass,
         "pred_delta_elo": pred_delta_elo,
         "predicted_effect": predicted_effect,
         "screen_metrics": screen_metrics or {},
@@ -771,6 +830,14 @@ def transition_candidate(
     merged_metrics = dict(prev.get("screen_metrics", {}))
     if gate_metrics:
         merged_metrics.update(gate_metrics)
+    gm = gate_metrics or {}
+    eff_kl = prev.get("val_mean_sub_kl")
+    if gm.get("val_mean_sub_kl") is not None:
+        eff_kl = gm.get("val_mean_sub_kl")
+    elif eff_kl is None and gm.get("mean_sub_kl") is not None:
+        eff_kl = gm.get("mean_sub_kl")
+    eff_anchor = str(gm.get("anchor_mode", "") or prev.get("anchor_mode", ""))
+    eff_pfam = str(gm.get("paradigm_family", "") or prev.get("paradigm_family", ""))
     rec = enqueue_candidate(
         queue_path,
         candidate_id=candidate_id,
@@ -783,9 +850,9 @@ def transition_candidate(
         owner=owner or str(prev.get("owner", "")),
         hypothesis_id=str(prev.get("hypothesis_id", "")),
         mechanism_tag=str(prev.get("mechanism_tag", "")),
-        paradigm_family=str(prev.get("paradigm_family", "")),
-        val_mean_sub_kl=prev.get("val_mean_sub_kl"),
-        anchor_mode=str(prev.get("anchor_mode", "")),
+        paradigm_family=eff_pfam,
+        val_mean_sub_kl=eff_kl,
+        anchor_mode=eff_anchor,
         override_reason=str(prev.get("override_reason", "")),
         pred_p_pass=prev.get("pred_p_pass"),
         pred_delta_elo=prev.get("pred_delta_elo"),

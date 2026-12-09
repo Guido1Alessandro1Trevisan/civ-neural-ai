@@ -177,12 +177,13 @@ VICTORY_ID_TO_NAME: Dict[int, str] = {
 
 LOSS_CAUSES: Tuple[str, ...] = (
     "win",
+    "early_unhappiness_trap",
     "early_cap_fall",
     "military_collapse",
-    "economy_bankruptcy",
     "space_stall",
-    "tech_lag",
     "rival_victory",
+    "economy_bankruptcy",
+    "tech_lag",
     "time_loss",
     "infra_error",
 )
@@ -216,6 +217,16 @@ _OWNERSHIP_RE = re.compile(
 )
 _OWNERSHIP_FALLBACK_RE = re.compile(
     r"neural_ownership_pct=([0-9.]+)%.*cp_leak=(\d+)(?:.*unhandled=(\d+))?"
+)
+_SPACE_SEAT_RE = re.compile(r"\bseat=(-?\d+)\b")
+_SPACE_KV_RE = re.compile(
+    r"\b(rocketry_turn|apollo_offered|apollo_picked|apollo_done_turn|apollo_turn|"
+    r"ss_parts_offered|ss_parts_picked|ss_parts_added|ss_parts)=(-?\d+)\b"
+)
+_SPACE_SUMMARY_MARKER_RE = re.compile(
+    r"\[(?:FC-)?SPACE-(?:SUMMARY|FUNNEL)\]|"
+    r"\b(?:rocketry_turn|apollo_done_turn|ss_parts_added|apollo_offered|ss_parts_offered)=",
+    re.I,
 )
 
 # Compact `.fct1` binary record headers (matching cpp/policy/CivFullControlNet.h & fct1_stream_reader.py)
@@ -471,6 +482,19 @@ def _has_any_key(row: Mapping[str, Any], *keys: str) -> bool:
     return any(k in row and row[k] not in (None, "") for k in keys)
 
 
+def _opt_nonneg_int(val: Any) -> Optional[int]:
+    """Parse an optional non-negative integer (treats None/empty/bool/negative/-1 as None)."""
+    if val is None or val == "" or isinstance(val, bool):
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(fv) or math.isinf(fv) or fv < 0.0:
+        return None
+    return int(fv)
+
+
 def is_bankrupt_turn(gpt: float, treasury: Optional[float]) -> bool:
     """Canonical bankruptcy detector (matches CivFullControlTeacher & v21/v22 telemetry)."""
     if treasury is None:
@@ -581,6 +605,16 @@ def parse_summary_csv(summary_csv: Path, seat: int = 0) -> Dict[str, Any]:
         "zero_wonder_vts": 0.0,
         "zero_wonder_vts_rank": 6,
         "summary_winner": -1,
+        "space": {
+            "rocketry_turn": None,
+            "apollo_offered": None,
+            "apollo_picked": None,
+            "apollo_done_turn": None,
+            "ss_parts_offered": None,
+            "ss_parts_picked": None,
+            "ss_parts_added": None,
+            "present": False,
+        },
     }
     if not summary_csv.is_file():
         return out
@@ -605,14 +639,52 @@ def parse_summary_csv(summary_csv: Path, seat: int = 0) -> Dict[str, Any]:
     out["end_turn"] = end_turn
     out["summary_valid"] = True
 
-    # Bankruptcy & unhappiness scan across all turns where Seat is alive
+    # Bankruptcy, unhappiness & optional Space columns scan across all turns for Seat
     bankrupt_turns = 0
     first_bankrupt_turn: Optional[int] = None
     unhappy_turns = 0
     min_gpt: Optional[float] = None
+    space_info = out["space"]
 
     for t in sorted(seat_by_turn.keys()):
         r = seat_by_turn[t]
+        # Optional Space columns (only populated if emitted by summary.csv)
+        if _has_any_key(r, "rocketry_turn"):
+            space_info["present"] = True
+            rt_v = _opt_nonneg_int(r.get("rocketry_turn"))
+            if rt_v is not None and (space_info["rocketry_turn"] is None or rt_v < space_info["rocketry_turn"]):
+                space_info["rocketry_turn"] = rt_v
+        if _has_any_key(r, "has_rocketry", "rocketry"):
+            space_info["present"] = True
+            if _fv(r, "has_rocketry", "rocketry") >= 1.0 and space_info["rocketry_turn"] is None:
+                space_info["rocketry_turn"] = t
+        if _has_any_key(r, "apollo_done_turn"):
+            space_info["present"] = True
+            ad_v = _opt_nonneg_int(r.get("apollo_done_turn"))
+            if ad_v is not None and (space_info["apollo_done_turn"] is None or ad_v < space_info["apollo_done_turn"]):
+                space_info["apollo_done_turn"] = ad_v
+        if _has_any_key(r, "apollo_done", "has_apollo"):
+            space_info["present"] = True
+            if _fv(r, "apollo_done", "has_apollo") >= 1.0 and space_info["apollo_done_turn"] is None:
+                space_info["apollo_done_turn"] = t
+        if _has_any_key(r, "ss_parts_added", "ss_parts", "spaceship_parts"):
+            space_info["present"] = True
+            for _sk in ("ss_parts_added", "ss_parts", "spaceship_parts"):
+                if _sk in r and r[_sk] not in (None, ""):
+                    sv = _opt_nonneg_int(r[_sk])
+                    if sv is not None:
+                        sv = min(6, sv)
+                        space_info["ss_parts_added"] = (
+                            sv if space_info["ss_parts_added"] is None else max(space_info["ss_parts_added"], sv)
+                        )
+                    break
+        for _ck in ("apollo_offered", "apollo_picked", "ss_parts_offered", "ss_parts_picked"):
+            if _has_any_key(r, _ck):
+                space_info["present"] = True
+                cv = _opt_nonneg_int(r.get(_ck))
+                if cv is not None:
+                    space_info[_ck] = cv if space_info[_ck] is None else max(space_info[_ck], cv)
+
         cities = int(_fv(r, "cities"))
         al_raw = r.get("alive", None)
         alive = (cities > 0) and (al_raw in (None, "") or int(float(al_raw)) == 1)
@@ -692,6 +764,12 @@ def parse_events_csv(events_csv: Path, seat: int = 0) -> Dict[str, Any]:
         "cities_lost": 0,
         "cities_captured": 0,
         "cap_lost": False,
+        "space": {
+            "rocketry_turn": None,
+            "apollo_done_turn": None,
+            "ss_parts_added": None,
+            "present": False,
+        },
     }
     if not events_csv.is_file():
         return out
@@ -723,6 +801,27 @@ def parse_events_csv(events_csv: Path, seat: int = 0) -> Dict[str, Any]:
                     out["cities_lost"] += 1
                     if "capital" in det.lower():
                         out["cap_lost"] = True
+            elif a_id == seat:
+                det_lo = det.lower()
+                sp = out["space"]
+                if etype in ("rocketry", "tech_rocketry") or (etype == "tech" and "rocketry" in det_lo):
+                    sp["present"] = True
+                    if sp["rocketry_turn"] is None or t < sp["rocketry_turn"]:
+                        sp["rocketry_turn"] = t
+                elif etype in ("apollo", "apollo_done", "project_apollo") or (
+                    etype in ("project", "project_complete", "wonder") and "apollo" in det_lo
+                ):
+                    sp["present"] = True
+                    if sp["apollo_done_turn"] is None or t < sp["apollo_done_turn"]:
+                        sp["apollo_done_turn"] = t
+                elif etype in ("ss_part", "ss_part_added", "spaceship_part", "spaceship_part_added"):
+                    sp["present"] = True
+                    m_parts = re.search(r"(?:ss_parts_added|ss_parts|parts|total)\s*=\s*(\d+)", det_lo)
+                    if m_parts:
+                        pv = min(6, int(m_parts.group(1)))
+                        sp["ss_parts_added"] = pv if sp["ss_parts_added"] is None else max(sp["ss_parts_added"], pv)
+                    else:
+                        sp["ss_parts_added"] = min(6, int(sp["ss_parts_added"] or 0) + 1)
     return out
 
 
@@ -848,14 +947,187 @@ def parse_fct1_space_funnel(fct1_path: Path, seat: int = 0) -> Dict[str, Any]:
     return res
 
 
+def _merge_space_mapping(
+    dst: Dict[str, Any],
+    src: Mapping[str, Any],
+) -> bool:
+    """Fill unset (`None`) space telemetry fields in `dst` from a dict/JSON mapping.
+
+    Returns True if `src` explicitly carried any recognized space telemetry key
+    (including `-1` turn sentinels or `0` counts).
+    """
+    key_map: Tuple[Tuple[str, Tuple[str, ...], bool], ...] = (
+        ("rocketry_turn", ("rocketry_turn",), False),
+        ("apollo_offered", ("apollo_offered",), False),
+        ("apollo_picked", ("apollo_picked",), False),
+        ("apollo_done_turn", ("apollo_done_turn", "apollo_turn"), False),
+        ("ss_parts_offered", ("ss_parts_offered",), False),
+        ("ss_parts_picked", ("ss_parts_picked",), False),
+        ("ss_parts_added", ("ss_parts_added", "ss_parts"), True),
+    )
+    saw_any = False
+    for canon_key, aliases, clamp6 in key_map:
+        for alias in aliases:
+            if alias not in src:
+                continue
+            saw_any = True
+            if dst[canon_key] is None:
+                val = _opt_nonneg_int(src.get(alias))
+                if val is not None:
+                    dst[canon_key] = min(6, val) if clamp6 else val
+            break
+    return saw_any
+
+
+def parse_space_telemetry(
+    *,
+    fct1_path: Optional[Path] = None,
+    record_fct1: bool = True,
+    summary_info: Optional[Mapping[str, Any]] = None,
+    events_info: Optional[Mapping[str, Any]] = None,
+    summary_csv: Optional[Path] = None,
+    events_csv: Optional[Path] = None,
+    audit_path: Optional[Path] = None,
+    stdout_text: str = "",
+    seat: int = 0,
+    ss_launched: bool = False,
+) -> Dict[str, Any]:
+    """Resolve Space funnel telemetry across `.fct1`, `audit.json`, C++ stdout/JSONL, CSVs, and victory status.
+
+    Clearly distinguishes unobserved (`None`, e.g. under `--no-record-fct1` when C++ emits no space summary)
+    from observed zero (`0`, e.g. when `.fct1` or C++ summary output was parsed and recorded zero events).
+    """
+    out: Dict[str, Any] = {
+        "rocketry_turn": None,
+        "apollo_offered": None,
+        "apollo_picked": None,
+        "apollo_done_turn": None,
+        "ss_parts_offered": None,
+        "ss_parts_picked": None,
+        "ss_parts_added": None,
+        "fct1_recorded": False,
+        "space_telemetry_available": False,
+        "space_telemetry_source": "none",
+    }
+    sources: List[str] = []
+
+    # 1. Exact binary `.fct1` trace (when recording enabled and file was written)
+    if record_fct1 and fct1_path is not None and fct1_path.is_file() and fct1_path.stat().st_size >= 24:
+        f_info = parse_fct1_space_funnel(fct1_path, seat=seat)
+        out["fct1_recorded"] = True
+        out["rocketry_turn"] = f_info["rocketry_turn"]
+        out["apollo_offered"] = int(f_info["apollo_offered"])
+        out["apollo_picked"] = int(f_info["apollo_picked"])
+        out["apollo_done_turn"] = f_info["apollo_done_turn"]
+        out["ss_parts_offered"] = int(f_info["ss_parts_offered"])
+        out["ss_parts_picked"] = int(f_info["ss_parts_picked"])
+        out["ss_parts_added"] = int(f_info["ss_parts_added"])
+        sources.append("fct1")
+
+    # 2. Optional `audit.json` space section (or top-level space keys)
+    if audit_path is not None and audit_path.is_file():
+        try:
+            adata = json.loads(audit_path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            adata = None
+        if isinstance(adata, Mapping):
+            aseat = adata.get("seat")
+            if aseat is None or int(aseat) == seat:
+                audit_saw = False
+                for sub_key in ("space_funnel", "space_chain", "space"):
+                    sub_obj = adata.get(sub_key)
+                    if isinstance(sub_obj, Mapping):
+                        audit_saw = _merge_space_mapping(out, sub_obj) or audit_saw
+                audit_saw = _merge_space_mapping(out, adata) or audit_saw
+                if audit_saw:
+                    sources.append("audit_json")
+
+    # 3. Optional C++ stdout/stderr summary lines (`[FC-SPACE-SUMMARY] ...`) or JSON lines
+    if stdout_text:
+        stdout_saw = False
+        for raw_line in stdout_text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("{") and line.endswith("}") and (
+                "rocketry_turn" in line or "apollo_done_turn" in line or "ss_parts" in line or "apollo_offered" in line
+            ):
+                try:
+                    jobj = json.loads(line)
+                except Exception:
+                    jobj = None
+                if isinstance(jobj, Mapping):
+                    jseat = jobj.get("seat")
+                    if jseat is None or int(jseat) == seat:
+                        stdout_saw = _merge_space_mapping(out, jobj) or stdout_saw
+                continue
+            if not _SPACE_SUMMARY_MARKER_RE.search(line):
+                continue
+            m_seat = _SPACE_SEAT_RE.search(line)
+            if m_seat is not None and int(m_seat.group(1)) != seat:
+                continue
+            kvs: Dict[str, int] = {}
+            for km in _SPACE_KV_RE.finditer(line):
+                kvs[km.group(1)] = int(km.group(2))
+            if kvs:
+                stdout_saw = _merge_space_mapping(out, kvs) or stdout_saw
+        if stdout_saw:
+            sources.append("stdout")
+
+    # 4. Optional `events.csv` space events (exact event turns preferred over snapshot CSV)
+    e_src = events_info if events_info is not None else (
+        parse_events_csv(events_csv, seat=seat) if events_csv is not None else None
+    )
+    if isinstance(e_src, Mapping) and isinstance(e_src.get("space"), Mapping) and bool(e_src["space"].get("present")):
+        _merge_space_mapping(out, e_src["space"])
+        sources.append("events_csv")
+
+    # 5. Optional `summary.csv` space columns
+    s_src = summary_info if summary_info is not None else (
+        parse_summary_csv(summary_csv, seat=seat) if summary_csv is not None else None
+    )
+    if isinstance(s_src, Mapping) and isinstance(s_src.get("space"), Mapping) and bool(s_src["space"].get("present")):
+        _merge_space_mapping(out, s_src["space"])
+        sources.append("summary_csv")
+
+    # 6. Confirmed Space victory always guarantees 6/6 spaceship parts added
+    if ss_launched:
+        if out["ss_parts_added"] is None and not sources:
+            sources.append("victory")
+        out["ss_parts_added"] = 6
+
+    out["space_telemetry_available"] = bool(
+        out["fct1_recorded"]
+        or any(src in ("audit_json", "stdout", "summary_csv", "events_csv") for src in sources)
+    )
+    out["space_telemetry_source"] = "+".join(sources) if sources else "none"
+    return out
+
+
 # ============================================================================
 # Deterministic Loss-Cause Classification & Failure-Mode Clustering
 # ============================================================================
+def _extract_t50_happiness(row: Mapping[str, Any], snaps: Mapping[str, Any]) -> Optional[float]:
+    t50 = snaps.get("t50") if isinstance(snaps.get("t50"), Mapping) else {}
+    for container, keys in ((t50, ("happiness", "hap")), (row, ("t50_hap", "t50_happiness"))):
+        for k in keys:
+            val = container.get(k)
+            if val is not None:
+                try:
+                    return float(val)
+                except (TypeError, ValueError):
+                    continue
+    return None
+
+
 def classify_loss_cause(row: Mapping[str, Any]) -> str:
-    """Classify one evaluated game into one of 9 deterministic canonical outcomes.
+    """Classify one evaluated game into one of 10 deterministic canonical outcomes.
 
     Binary/process crashes (`rc != 0`) or missing ownership audits (`missing_audit` / `cp_leak < 0`)
     are strictly labeled `"infra_error"` — never mislabeled as `"early_cap_fall"`.
+    Checks `space_stall` and `rival_victory` BEFORE `economy_bankruptcy` so bankruptcy
+    never masks late-game space conversion failures or rival victories, and distinguishes
+    `early_unhappiness_trap` when `t50_hap < 0` precedes early collapse.
     """
     rc_raw = row.get("rc", 0)
     try:
@@ -890,22 +1162,19 @@ def classify_loss_cause(row: Mapping[str, Any]) -> str:
     term_cities = int(term.get("cities", row.get("final_cities", 1 if term_alive else 0)) or 0)
     t150_alive = bool(t150.get("alive", True)) if t150 else (end_turn > 150 or term_alive)
     cap_lost = bool(row.get("cap_lost", False))
+    t50_hap = _extract_t50_happiness(row, snaps)
 
-    # 1. Early capital fall / elimination <= T150
+    # 1. Early capital fall / elimination <= T150 (tag early_unhappiness_trap if T50 happiness < 0)
     if (not term_alive or term_cities <= 0 or cap_lost) and (end_turn <= 150 or not t150_alive):
+        if t50_hap is not None and t50_hap < 0.0:
+            return "early_unhappiness_trap"
         return "early_cap_fall"
 
     # 2. Mid/late military collapse (eliminated or lost capital after T150)
     if (not term_alive) or term_cities <= 0 or cap_lost:
         return "military_collapse"
 
-    # 3. Severe economic bankruptcy spiral
-    bankrupt_turns = int(row.get("bankrupt_turns", 0) or 0)
-    min_gpt = float(row.get("min_gpt", 0.0) or 0.0)
-    if bankrupt_turns >= 25 or (min_gpt <= -20.0 and bankrupt_turns >= 15):
-        return "economy_bankruptcy"
-
-    # 4. Space-closing stall (reached Rocketry/Apollo/SS window but failed to launch)
+    # 3. Space-closing stall (checked BEFORE economy_bankruptcy so bankruptcy never masks space_stall)
     ss_launched = bool(row.get("ss_launched", False))
     rocketry_turn = row.get("rocketry_turn")
     apollo_done_turn = row.get("apollo_done_turn")
@@ -919,19 +1188,25 @@ def classify_loss_cause(row: Mapping[str, Any]) -> str:
     ):
         return "space_stall"
 
-    # 5. Tech lag (alive past T150, never reached Space window, trailing in science/techs)
+    # 4. Rival official non-Time victory (checked BEFORE economy_bankruptcy)
+    vtype = str(row.get("victory_type", "CUTOFF")).upper()
+    rival_win = bool(row.get("rival_win", False))
+    if rival_win and vtype not in ("TIME", "CUTOFF", "HARNESS_CUTOFF"):
+        return "rival_victory"
+
+    # 5. Severe economic bankruptcy spiral
+    bankrupt_turns = int(row.get("bankrupt_turns", 0) or 0)
+    min_gpt = float(row.get("min_gpt", 0.0) or 0.0)
+    if bankrupt_turns >= 25 or (min_gpt <= -20.0 and bankrupt_turns >= 15):
+        return "economy_bankruptcy"
+
+    # 6. Tech lag (alive past T150, never reached Space window, trailing in science/techs)
     t200_sci = int(t200.get("sci", row.get("t200_sci", 0)) or 0)
     vts_rank = int(row.get("zero_wonder_vts_rank", row.get("seat0_rank", 6)) or 6)
     if (t200_sci > 0 and t200_sci < 120) or (term_techs > 0 and term_techs < 50) or (
         t200_sci == 0 and term_techs == 0 and vts_rank >= 4
     ):
         return "tech_lag"
-
-    # 6. Rival official non-Time victory
-    vtype = str(row.get("victory_type", "CUTOFF")).upper()
-    rival_win = bool(row.get("rival_win", False))
-    if rival_win and vtype not in ("TIME", "CUTOFF", "HARNESS_CUTOFF"):
-        return "rival_victory"
 
     # 7. Time loss / cutoff fallback
     return "time_loss"
@@ -1006,10 +1281,10 @@ def verify_loss_cause_counterfactual(
         intv_by_key[_canonical_pair_key(r)] = r
 
     shared_keys = sorted(set(base_by_key.keys()) & set(intv_by_key.keys()))
-    seed_base_all: Dict[str, List[float]] = {}
-    seed_intv_all: Dict[str, List[float]] = {}
-    seed_base_target: Dict[str, List[float]] = {}
-    seed_intv_target: Dict[str, List[float]] = {}
+    seed_base_all: Dict[str, List[float]] = collections.defaultdict(list)
+    seed_intv_all: Dict[str, List[float]] = collections.defaultdict(list)
+    seed_base_target: Dict[str, List[float]] = collections.defaultdict(list)
+    seed_intv_target: Dict[str, List[float]] = collections.defaultdict(list)
 
     n_target_pairs = 0
     n01 = 0
@@ -1022,11 +1297,12 @@ def verify_loss_cause_counterfactual(
         br = base_by_key[k]
         ir = intv_by_key[k]
         diff_k, seed_k, seat_k = k
-        sk = f"{diff_k}:s{seed_k}:p{seat_k}"
+        # Cluster bootstrap resampling by map seed (s<seed>), preserving 1-to-1 aligned pairs inside each cluster
+        sk = f"s{seed_k}"
         b_win = 1.0 if bool(br.get(metric, False)) else 0.0
         i_win = 1.0 if bool(ir.get(metric, False)) else 0.0
-        seed_base_all[sk] = [b_win]
-        seed_intv_all[sk] = [i_win]
+        seed_base_all[sk].append(b_win)
+        seed_intv_all[sk].append(i_win)
 
         b_cause = str(br.get("loss_cause") or classify_loss_cause(br)).strip().lower()
         i_cause = str(ir.get("loss_cause") or classify_loss_cause(ir)).strip().lower()
@@ -1034,8 +1310,8 @@ def verify_loss_cause_counterfactual(
             continue
 
         n_target_pairs += 1
-        seed_base_target[sk] = [b_win]
-        seed_intv_target[sk] = [i_win]
+        seed_base_target[sk].append(b_win)
+        seed_intv_target[sk].append(i_win)
         post_causes[i_cause] += 1
         if i_cause != cause_norm:
             n_cause_resolved += 1
@@ -1227,23 +1503,161 @@ def compute_progress_index(row: Mapping[str, Any]) -> float:
         return 0.75
     vts_rank = int(row.get("zero_wonder_vts_rank", row.get("vts_rank", 6)) or 6)
     rank_score = max(0.0, min(1.0, (6.0 - float(vts_rank)) / 5.0))
-    cap_alive = 0.0 if bool(row.get("capital_lost", False)) else 1.0
+    cap_alive = 0.0 if (bool(row.get("cap_lost", False)) or bool(row.get("capital_lost", False))) else 1.0
     ss_frac = max(0.0, min(1.0, float(row.get("ss_parts_added", 0.0) or 0.0) / 6.0))
     return round(0.45 * rank_score + 0.15 * cap_alive + 0.10 * ss_frac, 4)
 
 
 def _pair_outcomes_by_seed(rows: Sequence[Mapping[str, Any]], metric_key: str) -> Dict[str, List[float]]:
+    """Group outcomes by map `seed` (36 clusters on 36 seeds x 4 diffs, NOT 144 diff:seed:seat clusters).
+
+    Rows are sorted deterministically by `(seed, difficulty, seat)` so paired arrays for
+    challenger and champion align 1-to-1 inside every map-seed cluster for exact McNemar counts.
+    """
+    valid = [r for r in rows if r.get("rc", 0) == 0]
+    valid.sort(
+        key=lambda r: (
+            str(r.get("seed", "")),
+            str(r.get("difficulty", "")).strip().lower(),
+            int(r.get("seat", 0) or 0),
+        )
+    )
     grouped: Dict[str, List[float]] = collections.defaultdict(list)
-    for r in rows:
-        if r.get("rc", 0) != 0:
-            continue
-        k = f"{r.get('difficulty', '')}:s{r.get('seed')}:p{r.get('seat', 0)}"
+    for r in valid:
+        k = f"s{r.get('seed')}"
         if metric_key == "progress_index":
             val = compute_progress_index(r)
         else:
             val = 1.0 if bool(r.get(metric_key, False)) else 0.0
         grouped[k].append(val)
     return dict(grouped)
+
+
+def _exact_mcnemar_one_sided_worse(n01: int, n10: int) -> float:
+    """Exact one-sided McNemar p-value testing whether challenger is strictly WORSE (`n10 > n01`)."""
+    n_disc = int(n01) + int(n10)
+    if n_disc <= 0 or int(n10) <= int(n01):
+        return 1.0
+    denom = float(2 ** n_disc)
+    tail = sum(math.comb(n_disc, k) for k in range(int(n10), n_disc + 1))
+    return min(1.0, float(tail) / denom)
+
+
+def _row_cap_survived(row: Mapping[str, Any]) -> bool:
+    if bool(row.get("cap_lost", False)) or bool(row.get("capital_lost", False)):
+        return False
+    snaps = row.get("snapshots") if isinstance(row.get("snapshots"), Mapping) else {}
+    term = snaps.get("terminal") if isinstance(snaps.get("terminal"), Mapping) else {}
+    if not bool(term.get("alive", row.get("alive_end", True))):
+        return False
+    cities = term.get("cities", row.get("final_cities"))
+    if cities is not None:
+        try:
+            if int(cities) <= 0:
+                return False
+        except (TypeError, ValueError):
+            pass
+    return True
+
+
+def _row_t200_survived(row: Mapping[str, Any]) -> bool:
+    snaps = row.get("snapshots") if isinstance(row.get("snapshots"), Mapping) else {}
+    t200 = snaps.get("t200") if isinstance(snaps.get("t200"), Mapping) else {}
+    if t200 and "alive" in t200:
+        return bool(t200.get("alive"))
+    end_turn = int(row.get("end_turn", 0) or 0)
+    if end_turn >= 200:
+        return True
+    return bool(row.get("official_win", False)) and end_turn > 0
+
+
+def _row_is_space_win(row: Mapping[str, Any]) -> bool:
+    if bool(row.get("ss_launched", False)):
+        return True
+    vtype = str(row.get("victory_type", "")).strip().upper()
+    return bool(row.get("official_win", False)) and vtype in ("SPACE", "SCIENCE")
+
+
+def _compute_king_pangaea_slice(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    kp = [
+        r for r in rows
+        if r.get("rc", 0) == 0
+        and str(r.get("difficulty", "")).strip().lower() == "king"
+        and "pangaea" in str(r.get("map", "")).strip().lower()
+    ]
+    n = len(kp)
+    if n == 0:
+        return {
+            "n": 0,
+            "cap_survival_pct": None,
+            "wins": 0,
+            "non_time_wins": 0,
+            "win_pct": None,
+            "non_time_win_pct": None,
+        }
+    surv = sum(1 for r in kp if _row_cap_survived(r))
+    wins = sum(1 for r in kp if bool(r.get("official_win", False)))
+    nt_wins = sum(1 for r in kp if bool(r.get("non_time_win", False)))
+    return {
+        "n": n,
+        "cap_survival_pct": round(100.0 * surv / n, 1),
+        "wins": wins,
+        "non_time_wins": nt_wins,
+        "win_pct": round(100.0 * wins / n, 1),
+        "non_time_win_pct": round(100.0 * nt_wins / n, 1),
+    }
+
+
+def summarize_active_signal_and_slices(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Compute active-signal `Prince+King` summary, `King_Pangaea` slice, and conversion rates."""
+    valid = [r for r in rows if r.get("rc", 0) == 0]
+
+    def _agg(group: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+        n = len(group)
+        if n == 0:
+            return {
+                "n": 0,
+                "official_wins": 0,
+                "official_win_pct": None,
+                "non_time_wins": 0,
+                "non_time_win_pct": None,
+                "cap_survival_pct": None,
+                "space_wins": 0,
+                "apollo_built": 0,
+                "space_conversion": None,
+                "t200_survivors": 0,
+                "non_time_per_t200_survivor": None,
+                "mean_bankrupt_turns": None,
+                "total_cp_leak": 0,
+            }
+        off_w = sum(1 for r in group if bool(r.get("official_win", False)))
+        nt_w = sum(1 for r in group if bool(r.get("non_time_win", False)))
+        surv = sum(1 for r in group if _row_cap_survived(r))
+        t200_surv = sum(1 for r in group if _row_t200_survived(r))
+        space_w = sum(1 for r in group if _row_is_space_win(r))
+        apollo_b = sum(1 for r in group if r.get("apollo_done_turn") is not None or _row_is_space_win(r))
+        return {
+            "n": n,
+            "official_wins": off_w,
+            "official_win_pct": round(100.0 * off_w / n, 1),
+            "non_time_wins": nt_w,
+            "non_time_win_pct": round(100.0 * nt_w / n, 1),
+            "cap_survival_pct": round(100.0 * surv / n, 1),
+            "space_wins": space_w,
+            "apollo_built": apollo_b,
+            "space_conversion": round(space_w / float(apollo_b), 4) if apollo_b > 0 else None,
+            "t200_survivors": t200_surv,
+            "non_time_per_t200_survivor": round(nt_w / float(t200_surv), 4) if t200_surv > 0 else None,
+            "mean_bankrupt_turns": round(statistics.mean(float(r.get("bankrupt_turns", 0) or 0) for r in group), 2),
+            "total_cp_leak": sum(max(0, int(r.get("cp_leak", 0) or 0)) for r in group),
+        }
+
+    pk_rows = [r for r in valid if str(r.get("difficulty", "")).strip().lower() in ("prince", "king")]
+    return {
+        "active_signal_prince_king": _agg(pk_rows),
+        "king_pangaea": _compute_king_pangaea_slice(valid),
+        "all_diffs": _agg(valid),
+    }
 
 
 def evaluate_promotion_gate(
@@ -1364,21 +1778,49 @@ def evaluate_promotion_gate(
         if champ_nt_rate < 0.10:
             effective_metric = "official_win"
 
-    seed_a = _pair_outcomes_by_seed(h_gate, effective_metric)
-    seed_b = _pair_outcomes_by_seed(c_gate, effective_metric)
-    paired_ci = paired_delta_bootstrap_ci(seed_a, seed_b, n_boot=n_boot, alpha=0.05, rng_seed=rng_seed)
-    n_pairs = int(paired_ci.get("n_pairs", 0) or 0)
-    n01 = int(paired_ci.get("n01", 0) or 0)
-    n10 = int(paired_ci.get("n10", 0) or 0)
-    net_additional_wins = n01 - n10
-    delta = float(paired_ci.get("delta", float("nan")))
-    ci_lo = float(paired_ci.get("ci_lo", float("nan")))
+    # Intersect matched (difficulty, seed, seat) pairs so map-seed clusters align 1-to-1;
+    # FAIL CLOSED when matched_gate_pairs is empty (NEVER fall back to unmatched rows!).
+    matched_gate_pairs = _pair_rows_by_key(c_gate, h_gate)
+    if matched_gate_pairs:
+        c_gate_aligned = [cr for cr, _ in matched_gate_pairs]
+        h_gate_aligned = [hr for _, hr in matched_gate_pairs]
+        seed_a = _pair_outcomes_by_seed(h_gate_aligned, effective_metric)
+        seed_b = _pair_outcomes_by_seed(c_gate_aligned, effective_metric)
+        paired_ci = paired_delta_bootstrap_ci(seed_a, seed_b, n_boot=n_boot, alpha=0.05, rng_seed=rng_seed)
+        n_pairs = int(paired_ci.get("n_pairs", 0) or 0)
+        n01 = int(paired_ci.get("n01", 0) or 0)
+        n10 = int(paired_ci.get("n10", 0) or 0)
+        net_additional_wins = n01 - n10
+        delta = float(paired_ci.get("delta", float("nan")))
+        ci_lo = float(paired_ci.get("ci_lo", float("nan")))
 
-    min_paired_met = (n_pairs >= int(min_paired_games))
-    net_wins_met = True if effective_metric == "progress_index" else (net_additional_wins >= int(min_net_wins))
-    delta_pos = math.isfinite(delta) and (delta > 0.0)
-    ci_lo_pos = math.isfinite(ci_lo) and (ci_lo > 0.0)
-    paired_pass = (paired_ci.get("n_seeds", 0) > 0) and min_paired_met and net_wins_met and delta_pos and ci_lo_pos
+        min_paired_met = (n_pairs >= int(min_paired_games))
+        net_wins_met = True if effective_metric == "progress_index" else (net_additional_wins >= int(min_net_wins))
+        delta_pos = math.isfinite(delta) and (delta > 0.0)
+        ci_lo_pos = math.isfinite(ci_lo) and (ci_lo > 0.0)
+        paired_pass = (paired_ci.get("n_seeds", 0) > 0) and min_paired_met and net_wins_met and delta_pos and ci_lo_pos
+    else:
+        paired_ci = {
+            "n_seeds": 0,
+            "n_pairs": 0,
+            "n01": 0,
+            "n10": 0,
+            "delta": float("nan"),
+            "ci_lo": float("nan"),
+            "ci_hi": float("nan"),
+        }
+        n_pairs = 0
+        n01 = 0
+        n10 = 0
+        net_additional_wins = 0
+        delta = float("nan")
+        ci_lo = float("nan")
+        min_paired_met = False
+        net_wins_met = False
+        delta_pos = False
+        ci_lo_pos = False
+        paired_pass = False
+        reasons.append("NO_MATCHED_PAIRS")
 
     checks["min_paired_games"] = int(min_paired_games)
     checks["n_paired_games"] = n_pairs
@@ -1404,7 +1846,8 @@ def evaluate_promotion_gate(
             f"ci_lo={paired_ci.get('ci_lo')}, n_pairs={n_pairs})"
         )
 
-    # Guard 3: Fair Prince noninferiority (avoid 1-game veto trap at N<=18 in dev_ladder mode)
+    # Guard 3: Fair Prince noninferiority (avoid 1-game veto trap at N<=18 in dev_ladder mode;
+    # fail closed when Prince is in scope and either arm has zero valid Prince rows!)
     fd = normalize_difficulty(fair_difficulty)
     c_fair = [r for r in c_valid if str(r.get("difficulty", "")).lower() == fd]
     h_fair = [r for r in h_valid if str(r.get("difficulty", "")).lower() == fd]
@@ -1412,19 +1855,35 @@ def evaluate_promotion_gate(
         eff_fair_drop_pp = 10.0 if (dev_ladder and len(c_fair) <= 18) else 5.0
     else:
         eff_fair_drop_pp = float(max_fair_drop_pp)
+    any_fair_attempted = any(
+        str(r.get("difficulty", "")).strip().lower() == fd
+        for r in (*challenger_rows, *(champion_rows or ()))
+    )
+    fair_in_scope = (
+        (target_difficulty is not None and normalize_difficulty(target_difficulty) == fd)
+        or any_fair_attempted
+        or (target_difficulty is None and (not c_valid or not h_valid))
+    )
     if c_fair and h_fair:
         c_fair_wr = sum(1 for r in c_fair if bool(r.get("official_win", False))) / float(len(c_fair))
         h_fair_wr = sum(1 for r in h_fair if bool(r.get("official_win", False))) / float(len(h_fair))
         fair_delta_pp = round((c_fair_wr - h_fair_wr) * 100.0, 2)
         fair_pass = fair_delta_pp >= -eff_fair_drop_pp
-    else:
+    elif not fair_in_scope:
         fair_delta_pp = None
         fair_pass = True
+    else:
+        fair_delta_pp = None
+        fair_pass = False
     checks["fair_noninferior"] = fair_pass
+    checks["fair_in_scope"] = fair_in_scope
     checks["fair_delta_pp"] = fair_delta_pp
     checks["max_fair_drop_pp"] = eff_fair_drop_pp
     if not fair_pass:
-        reasons.append(f"FAIR_PRINCE_DROP(delta={fair_delta_pp:+.2f}pp < -{eff_fair_drop_pp:.1f}pp)")
+        if fair_delta_pp is None:
+            reasons.append(f"MISSING_FAIR_PRINCE_ROWS(challenger={len(c_fair)}, champion={len(h_fair)})")
+        else:
+            reasons.append(f"FAIR_PRINCE_DROP(delta={fair_delta_pp:+.2f}pp < -{eff_fair_drop_pp:.1f}pp)")
 
     # Guard 4: Mean bankrupt turns guard (not spiraling > +15T worse than champion)
     c_bankr_mean = statistics.mean(float(r.get("bankrupt_turns", 0)) for r in c_valid) if c_valid else 0.0
@@ -1441,14 +1900,89 @@ def evaluate_promotion_gate(
         )
 
     promote = cp_leak_pass and paired_pass and fair_pass and bankrupt_pass
+
+    # Active-signal Prince+King summary + King_Pangaea slice + Two-Tier DEV_ANCHOR verdict
+    # (DEV_ANCHOR is strictly distinct from official PROMOTE champion — used to advance dev lineages
+    # on strong active-signal Prince+King gains without diluting the official champion bar!)
+    pk_diffs = {"prince", "king"}
+    c_pk_rows = [r for r in c_valid if str(r.get("difficulty", "")).strip().lower() in pk_diffs]
+    h_pk_rows = [r for r in h_valid if str(r.get("difficulty", "")).strip().lower() in pk_diffs]
+    pk_pairs = _pair_rows_by_key(c_pk_rows, h_pk_rows)
+    pk_n01 = sum(
+        1 for cr, hr in pk_pairs
+        if bool(cr.get("official_win", False)) and not bool(hr.get("official_win", False))
+    )
+    pk_n10 = sum(
+        1 for cr, hr in pk_pairs
+        if not bool(cr.get("official_win", False)) and bool(hr.get("official_win", False))
+    )
+    pk_net_wins = pk_n01 - pk_n10
+    pk_paired_ci = None
+    if pk_pairs:
+        pk_seed_a = _pair_outcomes_by_seed([hr for _, hr in pk_pairs], "official_win")
+        pk_seed_b = _pair_outcomes_by_seed([cr for cr, _ in pk_pairs], "official_win")
+        pk_paired_ci = paired_delta_bootstrap_ci(pk_seed_a, pk_seed_b, n_boot=min(n_boot, 2000), alpha=0.05, rng_seed=rng_seed)
+
+    cand_slices = summarize_active_signal_and_slices(c_valid)
+    champ_slices = summarize_active_signal_and_slices(h_valid)
+    c_kp = cand_slices["king_pangaea"]
+    h_kp = champ_slices["king_pangaea"]
+    kp_surv_ok = True
+    if c_kp.get("cap_survival_pct") is not None and h_kp.get("cap_survival_pct") is not None:
+        kp_surv_ok = float(c_kp["cap_survival_pct"]) >= float(h_kp["cap_survival_pct"]) - 10.0
+
+    dev_anchor_reasons: List[str] = []
+    if not cp_leak_pass:
+        dev_anchor_reasons.append("CP_LEAK_FAIL")
+    if not bankrupt_pass:
+        dev_anchor_reasons.append("BANKRUPTCY_SPIRAL_GUARD")
+    if not fair_pass:
+        dev_anchor_reasons.append("FAIR_PRINCE_DROP")
+    if len(pk_pairs) < 12:
+        dev_anchor_reasons.append(f"INSUFFICIENT_PK_PAIRS(n={len(pk_pairs)}<12)")
+    if pk_net_wins < 2:
+        dev_anchor_reasons.append(f"PK_NET_WINS_LOW(pk_net={pk_net_wins}<2)")
+    if net_additional_wins < 1:
+        dev_anchor_reasons.append(f"OVERALL_NET_WINS_NONPOS(net={net_additional_wins}<1)")
+    if not kp_surv_ok:
+        dev_anchor_reasons.append(
+            f"KING_PANGAEA_SURVIVAL_DROP(cand={c_kp.get('cap_survival_pct')}% vs champ={h_kp.get('cap_survival_pct')}%)"
+        )
+
+    dev_anchor_eligible = (not promote) and (len(dev_anchor_reasons) == 0)
+    two_tier_verdict = "PROMOTE" if promote else ("DEV_ANCHOR" if dev_anchor_eligible else "NO-PROMOTE")
+    checks["two_tier_verdict"] = two_tier_verdict
+    checks["dev_anchor_eligible"] = dev_anchor_eligible
+    checks["pk_n_pairs"] = len(pk_pairs)
+    checks["pk_n01"] = pk_n01
+    checks["pk_n10"] = pk_n10
+    checks["pk_net_wins"] = pk_net_wins
+    checks["king_pangaea_survival_ok"] = kp_surv_ok
+
     return {
         "verdict": "PROMOTE" if promote else "NO-PROMOTE",
+        "two_tier_verdict": two_tier_verdict,
+        "dev_anchor": dev_anchor_eligible,
+        "dev_anchor_reasons": dev_anchor_reasons if dev_anchor_reasons else (["OFFICIAL_PROMOTE"] if promote else ["DEV_ANCHOR_PASSED"]),
         "deity_milestone": deity_milestone,
         "deity_certified": deity_certified,
         "certification_tags": ["DEITY_CERTIFIED"] if deity_certified else [],
         "reasons": reasons if reasons else ["ALL_COUNCIL_GUARDS_PASSED"],
         "checks": checks,
         "paired_ci": paired_ci,
+        "active_signal_prince_king": {
+            "challenger": cand_slices["active_signal_prince_king"],
+            "champion": champ_slices["active_signal_prince_king"],
+            "n_pairs": len(pk_pairs),
+            "n01": pk_n01,
+            "n10": pk_n10,
+            "net_wins": pk_net_wins,
+            "paired_ci": pk_paired_ci,
+        },
+        "king_pangaea": {
+            "challenger": c_kp,
+            "champion": h_kp,
+        },
         "fair_delta_pp": fair_delta_pp,
         "bankrupt_delta_turns": bankrupt_delta,
     }
@@ -1498,7 +2032,9 @@ def evaluate_stage1_futility(
     champion_games: Optional[Sequence[Mapping[str, Any]]] = None,
     *,
     fair_difficulty: str = "prince",
-    max_fair_drop_pp: float = 5.0,
+    max_fair_drop_pp: float = 13.9,
+    min_futility_prince_net: int = 5,
+    futility_mcnemar_alpha: float = 0.05,
     max_dow_rate: float = 0.12,
     champion_dow_rate_cap: float = 0.06,
     max_bankrupt_delta_turns: float = 15.0,
@@ -1507,14 +2043,15 @@ def evaluate_stage1_futility(
     """Evaluate Stage-1 (Prince + King) strict futility early-stop conditions.
 
     Halts with `early_stop=True` (`NO-PROMOTE`) — skipping Emperor + Deity — ONLY on
-    strict futility conditions that cannot inflate Type-I promotion error:
+    genuine statistical futility conditions that avoid the 33.6% null false-kill rate of -5.0pp:
       (a) any `cp_leak > 0` on challenger,
-      (b) `FAIR_PRINCE_DROP`: `fair_delta_pp < -max_fair_drop_pp` on complete Prince paired set,
+      (b) `FAIR_PRINCE_DROP`: genuine statistical futility on complete Prince paired set —
+          `prince_net <= -min_futility_prince_net` (default `-5`, i.e. `-13.9pp` on N=36) OR
+          one-sided McNemar `p_worse < futility_mcnemar_alpha` (default `0.05`),
       (c) `DOW_EXPLOSION`: `challenger_dow_rate > 0.12` when `champion_dow_rate <= 0.06`,
       (d) `BANKRUPTCY_EXPLOSION`: `bankrupt_delta_turns > +15.0` on Prince + King.
 
-    Accepts either a single combined list of Stage-1 game rows (partitioned by `arm`)
-    or separate `(challenger_games, champion_games)` sequences.
+    Final promotion in `evaluate_promotion_gate` remains strictly gated (`max_fair_drop_pp=5.0`).
     """
     if champion_games is None:
         has_arm_labels = any(r.get("arm") in ("challenger", "champion", "h2h_challenger", "h2h_champion") for r in stage1_games)
@@ -1542,7 +2079,8 @@ def evaluate_stage1_futility(
     if cp_leak_triggered:
         reasons.append(f"CP_LEAK_FAIL(total_cp_leak={total_cp_leak})")
 
-    # (b) FAIR_PRINCE_DROP on complete Prince paired set
+    # (b) FAIR_PRINCE_DROP: genuine statistical futility on complete Prince paired set
+    #     (prince_net <= -5, i.e., -13.9pp on N=36, OR one-sided McNemar p_worse < 0.05)
     fd = normalize_difficulty(fair_difficulty)
     c_fair = [r for r in c_valid if str(r.get("difficulty", "")).strip().lower() == fd]
     h_fair = [r for r in h_valid if str(r.get("difficulty", "")).strip().lower() == fd]
@@ -1553,15 +2091,34 @@ def evaluate_stage1_futility(
         and len(fair_pairs) == len(h_fair)
     )
     fair_delta_pp: Optional[float] = None
+    prince_n01 = 0
+    prince_n10 = 0
+    prince_net: Optional[int] = None
+    fair_mcnemar_p_worse: Optional[float] = None
     fair_drop_triggered = False
     if fair_complete_paired:
         c_fair_wr = sum(1 for cr, _ in fair_pairs if bool(cr.get("official_win", False))) / float(len(fair_pairs))
         h_fair_wr = sum(1 for _, hr in fair_pairs if bool(hr.get("official_win", False))) / float(len(fair_pairs))
         fair_delta_pp = round((c_fair_wr - h_fair_wr) * 100.0, 2)
-        fair_drop_triggered = fair_delta_pp < -float(max_fair_drop_pp)
+        prince_n01 = sum(
+            1 for cr, hr in fair_pairs
+            if bool(cr.get("official_win", False)) and not bool(hr.get("official_win", False))
+        )
+        prince_n10 = sum(
+            1 for cr, hr in fair_pairs
+            if not bool(cr.get("official_win", False)) and bool(hr.get("official_win", False))
+        )
+        prince_net = prince_n01 - prince_n10
+        fair_mcnemar_p_worse = round(_exact_mcnemar_one_sided_worse(prince_n01, prince_n10), 6)
+        fair_drop_triggered = (
+            fair_delta_pp < -float(max_fair_drop_pp)
+            or prince_net <= -int(min_futility_prince_net)
+            or (prince_n10 > prince_n01 and fair_mcnemar_p_worse < float(futility_mcnemar_alpha))
+        )
         if fair_drop_triggered:
             reasons.append(
-                f"FAIR_PRINCE_DROP(delta={fair_delta_pp:+.2f}pp < -{float(max_fair_drop_pp):.1f}pp, n_pairs={len(fair_pairs)})"
+                f"FAIR_PRINCE_DROP(prince_net={prince_net:+d}, delta={fair_delta_pp:+.2f}pp, "
+                f"n01={prince_n01}, n10={prince_n10}, p_worse={fair_mcnemar_p_worse:.4f}, n_pairs={len(fair_pairs)})"
             )
 
     # Stage-1 Prince+King slice for DoW and Bankruptcy checks
@@ -1610,6 +2167,12 @@ def evaluate_stage1_futility(
             "total_cp_leak": total_cp_leak,
             "fair_prince_drop_triggered": fair_drop_triggered,
             "fair_delta_pp": fair_delta_pp,
+            "prince_n01": prince_n01,
+            "prince_n10": prince_n10,
+            "prince_net": prince_net,
+            "fair_mcnemar_p_worse": fair_mcnemar_p_worse,
+            "min_futility_prince_net": int(min_futility_prince_net),
+            "futility_mcnemar_alpha": float(futility_mcnemar_alpha),
             "fair_n_pairs": len(fair_pairs),
             "fair_complete_paired": fair_complete_paired,
             "max_fair_drop_pp": float(max_fair_drop_pp),
@@ -1623,6 +2186,118 @@ def evaluate_stage1_futility(
             "champion_mean_bankrupt_turns": round(h_bankr_mean, 2),
             "bankrupt_delta_turns": bankrupt_delta_turns,
             "max_bankrupt_delta_turns": float(max_bankrupt_delta_turns),
+        },
+    }
+
+
+def group_jobs_into_paired_seed_batches(
+    jobs: Sequence[Mapping[str, Any]],
+    batch_size: int = 6,
+) -> List[List[Dict[str, Any]]]:
+    """Group eval jobs into complete paired-seed batches (never splitting a seed across batches),
+    keeping LPT order (`sort_jobs_lpt`) inside each batch."""
+    bs = max(1, int(batch_size))
+    by_seed: Dict[Any, List[Dict[str, Any]]] = collections.defaultdict(list)
+    seed_order: List[Any] = []
+    for j in jobs:
+        s = j.get("seed")
+        if s not in by_seed:
+            seed_order.append(s)
+        by_seed[s].append(dict(j))
+    batches: List[List[Dict[str, Any]]] = []
+    for i in range(0, len(seed_order), bs):
+        chunk_seeds = seed_order[i : i + bs]
+        chunk_jobs: List[Dict[str, Any]] = []
+        for s in chunk_seeds:
+            chunk_jobs.extend(by_seed[s])
+        batches.append(sort_jobs_lpt(chunk_jobs))
+    return batches
+
+
+def evaluate_paired_batch_mathematical_futility(
+    challenger_rows: Sequence[Mapping[str, Any]],
+    champion_rows: Sequence[Mapping[str, Any]],
+    *,
+    remaining_pairs_by_diff: Mapping[str, int],
+    gate_metric: str = "non_time_win",
+    fair_difficulty: str = "prince",
+    max_fair_drop_pp: Optional[float] = None,
+    min_net_wins: int = DEFAULT_MIN_NET_WINS,
+    dev_ladder: bool = False,
+) -> Dict[str, Any]:
+    """Zero-Type-I-error exact mathematical futility check after each complete paired-seed batch.
+
+    Early-stops ONLY when it is mathematically impossible for the remaining paired games
+    to satisfy the strict promotion gate even if challenger wins 100% of remaining pairs:
+      1. `cp_leak_impossible`: any `cp_leak > 0` or missing audit on challenger.
+      2. `fair_impossible`: even winning every remaining Prince pair leaves Fair Prince drop < -max_fair_drop_pp.
+      3. `net_wins_impossible`: even winning every remaining pair leaves `net_wins < min_net_wins`.
+    """
+    c_valid = [r for r in challenger_rows if r.get("rc", 0) == 0]
+    h_valid = [r for r in champion_rows if r.get("rc", 0) == 0]
+    reasons: List[str] = []
+
+    total_cp_leak = sum(max(0, int(r.get("cp_leak", 0) or 0)) for r in c_valid)
+    missing_audit = sum(1 for r in c_valid if int(r.get("cp_leak", 0) or 0) < 0)
+    cp_leak_impossible = (total_cp_leak > 0) or (missing_audit > 0)
+    if cp_leak_impossible:
+        reasons.append(f"MATH_FUTILE_CP_LEAK(total_cp_leak={total_cp_leak}, missing_audit={missing_audit})")
+
+    fd = normalize_difficulty(fair_difficulty)
+    c_fair = [r for r in c_valid if str(r.get("difficulty", "")).strip().lower() == fd]
+    h_fair = [r for r in h_valid if str(r.get("difficulty", "")).strip().lower() == fd]
+    fair_pairs = _pair_rows_by_key(c_fair, h_fair)
+    rem_fair = int(remaining_pairs_by_diff.get(fd, 0) or 0)
+    tot_fair = len(fair_pairs) + rem_fair
+    if max_fair_drop_pp is None:
+        eff_fair_drop_pp = 10.0 if (dev_ladder and tot_fair <= 18) else 5.0
+    else:
+        eff_fair_drop_pp = float(max_fair_drop_pp)
+
+    fair_impossible = False
+    max_possible_fair_delta_pp: Optional[float] = None
+    if tot_fair > 0 and fair_pairs:
+        c_fw = sum(1 for cr, _ in fair_pairs if bool(cr.get("official_win", False)))
+        h_fw = sum(1 for _, hr in fair_pairs if bool(hr.get("official_win", False)))
+        opt_fair_net = (c_fw - h_fw) + rem_fair
+        max_possible_fair_delta_pp = round((opt_fair_net / float(tot_fair)) * 100.0, 2)
+        if max_possible_fair_delta_pp < -eff_fair_drop_pp - 1e-9:
+            fair_impossible = True
+            reasons.append(
+                f"MATH_FUTILE_FAIR_PRINCE(max_possible_delta={max_possible_fair_delta_pp:+.2f}pp < -{eff_fair_drop_pp:.1f}pp)"
+            )
+
+    all_pairs = _pair_rows_by_key(c_valid, h_valid)
+    eff_metric = gate_metric
+    if dev_ladder and gate_metric == "non_time_win" and h_valid:
+        champ_nt_rate = sum(1 for r in h_valid if bool(r.get("non_time_win", False))) / float(len(h_valid))
+        if champ_nt_rate < 0.10:
+            eff_metric = "official_win"
+    n01 = sum(1 for cr, hr in all_pairs if bool(cr.get(eff_metric, False)) and not bool(hr.get(eff_metric, False)))
+    n10 = sum(1 for cr, hr in all_pairs if not bool(cr.get(eff_metric, False)) and bool(hr.get(eff_metric, False)))
+    rem_total = sum(max(0, int(v or 0)) for v in remaining_pairs_by_diff.values())
+    max_possible_net = (n01 - n10) + rem_total
+    net_wins_impossible = max_possible_net < int(min_net_wins)
+    if net_wins_impossible:
+        reasons.append(
+            f"MATH_FUTILE_NET_WINS(max_possible_net={max_possible_net} < min={int(min_net_wins)}, n01={n01}, n10={n10}, rem={rem_total})"
+        )
+
+    early_stop = bool(reasons)
+    return {
+        "early_stop": early_stop,
+        "verdict": "NO-PROMOTE" if early_stop else "CONTINUE",
+        "reasons": reasons,
+        "checks": {
+            "cp_leak_impossible": cp_leak_impossible,
+            "fair_impossible": fair_impossible,
+            "net_wins_impossible": net_wins_impossible,
+            "max_possible_fair_delta_pp": max_possible_fair_delta_pp,
+            "max_possible_net_wins": max_possible_net,
+            "n01": n01,
+            "n10": n10,
+            "remaining_total_pairs": rem_total,
+            "remaining_fair_pairs": rem_fair,
         },
     }
 
@@ -1699,6 +2374,21 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
 
         # Strip all inherited CIV5_* env vars; NEVER set CIV5_STOP_ON_SEAT0_DEAD on official/virgin gates.
         env = {k: v for k, v in os.environ.items() if not k.startswith("CIV5_")}
+        # Preserve explicit v23/v24/v25 engine feature flags (explicitly whitelisted; never STOP_ON_SEAT0_DEAD).
+        engine_env_applied: Dict[str, str] = {}
+        for _ek in (
+            "CIV5_FC_V23_INTERFACE",
+            "CIV5_FC_V24_PLAN_PERSIST",
+            "CIV5_FC_V24_PLAN_INTERVAL",
+            "CIV5_FC_V24_PLAN_EMA",
+            "CIV5_FC_V24_RIVAL_OBS",
+            "CIV5_FC_V25_NAVAL_ECON",
+            "CIV5_FC_V25_SAFE_EMERG_SS",
+        ):
+            _ev = os.environ.get(_ek, "")
+            if _ev != "":
+                env[_ek] = _ev
+                engine_env_applied[_ek] = _ev
         if os.path.exists("/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"):
             env["LD_PRELOAD"] = "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"
             env["MIMALLOC_ALLOW_LARGE_OS_PAGES"] = "1"
@@ -1749,7 +2439,6 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
         s_info = parse_summary_csv(sum_csv, seat=seat)
         e_info = parse_events_csv(ev_csv, seat=seat)
         a_info = parse_audit_json(audit_path, stdout_text=out_txt, seat=seat)
-        f_info = parse_fct1_space_funnel(fct1_path, seat=seat)
 
         official_ended = bool(e_info["official_ended"])
         winner = int(e_info["winner"])
@@ -1773,7 +2462,16 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
         non_time_win = official_win and (not time_win)
         rival_win = official_ended and (winner >= 0) and (winner != seat)
         ss_launched = official_win and (victory_type.upper() == "SPACE")
-        ss_parts_added = 6 if ss_launched else int(f_info["ss_parts_added"])
+        sp_info = parse_space_telemetry(
+            fct1_path=fct1_path,
+            record_fct1=bool(job.get("record_fct1", True)),
+            summary_info=s_info,
+            events_info=e_info,
+            audit_path=audit_path,
+            stdout_text=out_txt,
+            seat=seat,
+            ss_launched=ss_launched,
+        )
 
         snaps = s_info["snapshots"]
         row: Dict[str, Any] = {
@@ -1781,6 +2479,7 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "arm": job["arm"],
             "mode": job["mode"],
             "engine_hash": job["engine_hash"],
+            "engine_env": engine_env_applied,
             "db_hash": job["db_hash"],
             "lua_hash": job["lua_hash"],
             "seed": int(job["seed"]),
@@ -1816,13 +2515,16 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "first_bankrupt_turn": s_info["first_bankrupt_turn"],
             "min_gpt": float(s_info["min_gpt"]),
             "unhappy_turns": int(s_info["unhappy_turns"]),
-            "rocketry_turn": f_info["rocketry_turn"],
-            "apollo_offered": int(f_info["apollo_offered"]),
-            "apollo_picked": int(f_info["apollo_picked"]),
-            "apollo_done_turn": f_info["apollo_done_turn"],
-            "ss_parts_offered": int(f_info["ss_parts_offered"]),
-            "ss_parts_picked": int(f_info["ss_parts_picked"]),
-            "ss_parts_added": ss_parts_added,
+            "fct1_recorded": bool(sp_info["fct1_recorded"]),
+            "space_telemetry_available": bool(sp_info["space_telemetry_available"]),
+            "space_telemetry_source": str(sp_info["space_telemetry_source"]),
+            "rocketry_turn": sp_info["rocketry_turn"],
+            "apollo_offered": sp_info["apollo_offered"],
+            "apollo_picked": sp_info["apollo_picked"],
+            "apollo_done_turn": sp_info["apollo_done_turn"],
+            "ss_parts_offered": sp_info["ss_parts_offered"],
+            "ss_parts_picked": sp_info["ss_parts_picked"],
+            "ss_parts_added": sp_info["ss_parts_added"],
             "ss_launched": ss_launched,
             "seat_dows": int(e_info["seat_dows"]),
             "cities_lost": int(e_info["cities_lost"]),
@@ -1907,6 +2609,42 @@ def summarize_arm_rows(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[str,
         ]
         suite_stats = summarize_suite_rows(suite_view, n_boot=1000)
 
+        rocketry_turns = [int(r["rocketry_turn"]) for r in group if r.get("rocketry_turn") is not None]
+        apollo_done_turns = [int(r["apollo_done_turn"]) for r in group if r.get("apollo_done_turn") is not None]
+        ss_off_vals = [int(r["ss_parts_offered"]) for r in group if r.get("ss_parts_offered") is not None]
+        ss_pick_vals = [int(r["ss_parts_picked"]) for r in group if r.get("ss_parts_picked") is not None]
+        ss_add_vals = [float(r["ss_parts_added"]) for r in group if r.get("ss_parts_added") is not None]
+        ss_launched_cnt = sum(1 for r in group if r.get("ss_launched"))
+        space_telem_games = sum(
+            1
+            for r in group
+            if (
+                r.get("space_telemetry_available") is True
+                or (
+                    "space_telemetry_available" not in r
+                    and (
+                        r.get("rocketry_turn") is not None
+                        or r.get("apollo_done_turn") is not None
+                        or r.get("ss_parts_offered") is not None
+                        or r.get("ss_parts_added") is not None
+                    )
+                )
+            )
+        )
+        fct1_recorded_games = sum(1 for r in group if r.get("fct1_recorded") is True)
+        apollo_done_cnt_raw = sum(1 for r in group if r.get("apollo_done_turn") is not None or _row_is_space_win(r))
+        apollo_done_count: Optional[int] = (
+            apollo_done_cnt_raw if (space_telem_games > 0 or ss_launched_cnt > 0) else None
+        )
+        ss_parts_added_mean: Optional[float] = (
+            round(statistics.mean(ss_add_vals), 2) if (n > 0 and len(ss_add_vals) == n) else None
+        )
+        space_wins_cnt = sum(1 for r in group if _row_is_space_win(r))
+        t200_surv_cnt = sum(1 for r in group if _row_t200_survived(r))
+        cap_surv_cnt = sum(1 for r in group if _row_cap_survived(r))
+        space_conv = round(space_wins_cnt / float(apollo_done_cnt_raw), 4) if apollo_done_cnt_raw > 0 else None
+        nt_per_t200 = round(nt_w / float(t200_surv_cnt), 4) if t200_surv_cnt > 0 else None
+
         summary[diff] = {
             "n": n,
             "official_wins": off_w,
@@ -1920,17 +2658,28 @@ def summarize_arm_rows(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[str,
             "time_wins": tm_w,
             "rival_win_pct": round(100.0 * rv_w / max(1, n), 1),
             "vts_rank1_pct": round(100.0 * vts_rk1 / max(1, n), 1),
+            "cap_survival_pct": round(100.0 * cap_surv_cnt / max(1, n), 1),
+            "t200_survivors": t200_surv_cnt,
+            "space_wins": space_wins_cnt,
+            "space_conversion": space_conv,
+            "non_time_per_t200_survivor": nt_per_t200,
             "mean_end_turn": round(statistics.mean(float(r.get("end_turn", 0)) for r in group), 1),
             "mean_t100_cities": round(statistics.mean(float(r.get("t100_cities", 0)) for r in group), 2),
             "mean_t100_workers": round(statistics.mean(float(r.get("t100_workers", 0)) for r in group), 2),
             "mean_t200_sci": round(statistics.mean(float(r.get("t200_sci", 0)) for r in group), 1),
             "mean_bankrupt_turns": round(statistics.mean(float(r.get("bankrupt_turns", 0)) for r in group), 2),
             "mean_unhappy_turns": round(statistics.mean(float(r.get("unhappy_turns", 0)) for r in group), 2),
-            "apollo_done_count": sum(1 for r in group if r.get("apollo_done_turn") is not None or r.get("ss_launched")),
-            "ss_parts_offered_total": sum(int(r.get("ss_parts_offered", 0)) for r in group),
-            "ss_parts_picked_total": sum(int(r.get("ss_parts_picked", 0)) for r in group),
-            "ss_parts_added_mean": round(statistics.mean(float(r.get("ss_parts_added", 0)) for r in group), 2),
-            "ss_launched_count": sum(1 for r in group if r.get("ss_launched")),
+            "space_telemetry_games": space_telem_games,
+            "space_telemetry_complete": bool(n > 0 and space_telem_games == n),
+            "fct1_recorded_games": fct1_recorded_games,
+            "rocketry_count": len(rocketry_turns) if space_telem_games > 0 else None,
+            "rocketry_turn_mean": round(statistics.mean(rocketry_turns), 1) if rocketry_turns else None,
+            "apollo_done_count": apollo_done_count,
+            "apollo_done_turn_mean": round(statistics.mean(apollo_done_turns), 1) if apollo_done_turns else None,
+            "ss_parts_offered_total": sum(ss_off_vals) if ss_off_vals else None,
+            "ss_parts_picked_total": sum(ss_pick_vals) if ss_pick_vals else None,
+            "ss_parts_added_mean": ss_parts_added_mean,
+            "ss_launched_count": ss_launched_cnt,
             "total_cp_leak": sum(max(0, int(r.get("cp_leak", 0))) for r in group),
             "missing_audit_games": sum(1 for r in group if int(r.get("cp_leak", -1)) < 0),
             "stats_ci_suite": {
@@ -2120,6 +2869,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Enable dev-ladder promotion mode (uses official_win when champion non_time_win < 10%% and 10pp Prince guard at N<=18)",
     )
     ap.add_argument("--strict-zero-leak", action="store_true", help="Exit non-zero if any game has cp_leak != 0")
+    ap.add_argument(
+        "--paired-batch-futility",
+        action="store_true",
+        default=False,
+        help="Run paired-seed batches and stop early only when promotion is mathematically impossible",
+    )
+    ap.add_argument("--paired-batch-size", type=int, default=6, help="Seeds per paired batch when --paired-batch-futility is enabled")
     # Counterfactual replay verification mode
     ap.add_argument(
         "--counterfactual-compare",
@@ -2262,6 +3018,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "temp": float(args.temp),
         "sealed_confirmed": bool(args.sealed),
         "dev_ladder": bool(args.dev_ladder),
+        "record_fct1": (not args.no_record_fct1),
     }
 
     jobs: List[Dict[str, Any]] = []
@@ -2378,12 +3135,56 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         flush=True,
     )
     rows: List[Dict[str, Any]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(args.workers, len(jobs)))) as ex:
-        futs = [ex.submit(run_single_eval_game, job) for job in jobs]
-        for idx, fut in enumerate(concurrent.futures.as_completed(futs), start=1):
-            rows.append(fut.result())
-            if idx % 18 == 0 or idx == len(jobs):
-                print(f"[fc_eval:{args.mode}] {idx}/{len(jobs)} done in {time.monotonic() - t0:.1f}s", flush=True)
+    math_futility_info: Optional[Dict[str, Any]] = None
+    if bool(getattr(args, "paired_batch_futility", False)) and champ_cvfc is not None:
+        batches = group_jobs_into_paired_seed_batches(jobs, batch_size=int(getattr(args, "paired_batch_size", 6)))
+        total_games = len(jobs)
+        completed_games = 0
+        stopped_after_batch: Optional[int] = None
+        last_futility_res: Optional[Dict[str, Any]] = None
+        for b_idx, b_jobs in enumerate(batches, start=1):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(args.workers, len(b_jobs)))) as ex:
+                futs = [ex.submit(run_single_eval_game, job) for job in b_jobs]
+                for fut in concurrent.futures.as_completed(futs):
+                    rows.append(fut.result())
+                    completed_games += 1
+            rem_jobs = [j for rem_b in batches[b_idx:] for j in rem_b]
+            rem_by_diff: Dict[str, int] = collections.Counter()
+            for rj in rem_jobs:
+                if rj.get("arm") == "challenger":
+                    rem_by_diff[str(rj.get("difficulty", "")).strip().lower()] += 1
+            if rem_jobs:
+                cand_so_far = [r for r in rows if r.get("arm") == "challenger"]
+                champ_so_far = [r for r in rows if r.get("arm") == "champion"]
+                last_futility_res = evaluate_paired_batch_mathematical_futility(
+                    cand_so_far,
+                    champ_so_far,
+                    remaining_pairs_by_diff=rem_by_diff,
+                    gate_metric=args.gate_metric,
+                    max_fair_drop_pp=args.max_fair_drop_pp,
+                    min_net_wins=args.min_net_wins,
+                    dev_ladder=bool(args.dev_ladder),
+                )
+                if last_futility_res["early_stop"]:
+                    stopped_after_batch = b_idx
+                    break
+        math_futility_info = {
+            "enabled": True,
+            "batch_size": int(getattr(args, "paired_batch_size", 6)),
+            "total_batches": len(batches),
+            "early_stop": stopped_after_batch is not None,
+            "stopped_after_batch": stopped_after_batch,
+            "games_completed": completed_games,
+            "games_skipped": max(0, total_games - completed_games),
+            "last_check": last_futility_res,
+        }
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(args.workers, len(jobs)))) as ex:
+            futs = [ex.submit(run_single_eval_game, job) for job in jobs]
+            for idx, fut in enumerate(concurrent.futures.as_completed(futs), start=1):
+                rows.append(fut.result())
+                if idx % 18 == 0 or idx == len(jobs):
+                    print(f"[fc_eval:{args.mode}] {idx}/{len(jobs)} done in {time.monotonic() - t0:.1f}s", flush=True)
     wall_s = round(time.monotonic() - t0, 1)
 
     # Write per-game telemetry JSONL
@@ -2434,13 +3235,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             cand_cp_rows, gpu_win_rate=gpu_wr, gpu_non_time_win_rate=gpu_nt
         )
 
+    if math_futility_info is not None and math_futility_info.get("early_stop"):
+        gate["verdict"] = "NO-PROMOTE"
+        gate["two_tier_verdict"] = "NO-PROMOTE"
+        gate["dev_anchor"] = False
+        if isinstance(gate.get("checks"), dict):
+            gate["checks"]["two_tier_verdict"] = "NO-PROMOTE"
+            gate["checks"]["dev_anchor_eligible"] = False
+        gate["mathematical_futility_early_stop"] = True
+
+    cand_slices = summarize_active_signal_and_slices(cand_cp_rows)
+    champ_slices = summarize_active_signal_and_slices(champ_cp_rows) if champ_cp_rows else {}
+
     payload: Dict[str, Any] = {
         "manifest": manifest,
         "wall_s": wall_s,
         "challenger_summary": cand_summary,
         "champion_summary": champ_summary,
+        "challenger_slices": cand_slices,
+        "champion_slices": champ_slices,
         "failure_modes": failure_modes,
         "promotion_gate": gate,
+        "mathematical_futility": math_futility_info,
         "fishtest_h2h": h2h_summary,
         "gpu_transfer": transfer_summary,
         "games_jsonl": str(games_jsonl),
@@ -2454,12 +3270,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print("|---|---|---|---|---|---|---|---|---|---|")
     for diff, d in cand_summary.items():
         wlo, whi = d["official_win_wilson_ci95"]
+        ap_str = str(d["apollo_done_count"]) if d.get("apollo_done_count") is not None else "n/a"
+        ss_str = f"{d['ss_parts_added_mean']:.1f}" if d.get("ss_parts_added_mean") is not None else "n/a"
         print(
             f"| {diff:8s} | {d['n']:2d} | {d['official_win_pct']:5.1f}% [{wlo:4.1f},{whi:4.1f}] | "
             f"{d['non_time_win_pct']:5.1f}% | {d['vts_rank1_pct']:5.1f}% | "
             f"{d['mean_t100_cities']:.2f}/{d['mean_t100_workers']:.1f} | {d['mean_t200_sci']:5.1f} | "
             f"{d['mean_bankrupt_turns']:5.1f} | "
-            f"{d['apollo_done_count']}/{d['ss_parts_added_mean']:.1f}/{d['ss_launched_count']} | "
+            f"{ap_str}/{ss_str}/{d['ss_launched_count']} | "
             f"{d['total_cp_leak']} |"
         )
 
@@ -2483,8 +3301,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     print(
         f"\n=== PROMOTION GATE === VERDICT={gate['verdict']} "
+        f"two_tier={gate.get('two_tier_verdict', gate['verdict'])} "
         f"deity_milestone={gate.get('deity_milestone', 'NONE')} "
         f"tags={gate['certification_tags']} reasons={gate['reasons']}"
+    )
+    pk_s = cand_slices.get("active_signal_prince_king", {})
+    kp_s = cand_slices.get("king_pangaea", {})
+    all_s = cand_slices.get("all_diffs", {})
+    print(
+        f"=== ACTIVE-SIGNAL & SLICES === Prince+King: {pk_s.get('official_wins', 0)}/{pk_s.get('n', 0)} "
+        f"(NT={pk_s.get('non_time_wins', 0)}, surv={pk_s.get('cap_survival_pct')}%) | "
+        f"King_Pangaea: surv={kp_s.get('cap_survival_pct')}% wins={kp_s.get('wins', 0)}/{kp_s.get('n', 0)} "
+        f"(NT={kp_s.get('non_time_wins', 0)}) | "
+        f"Space/Apollo={all_s.get('space_wins', 0)}/{all_s.get('apollo_built', 0)} ({all_s.get('space_conversion')}) | "
+        f"NT/T200={all_s.get('non_time_wins', 0)}/{all_s.get('t200_survivors', 0)} ({all_s.get('non_time_per_t200_survivor')})"
     )
 
     if args.record_result:

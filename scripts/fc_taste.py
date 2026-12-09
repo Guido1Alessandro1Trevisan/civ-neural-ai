@@ -23,6 +23,7 @@ to replace decaying prose rules with an automatic, stdlib-only closed loop:
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
@@ -33,8 +34,186 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 DEFAULT_OUTCOMES_PATH = Path("/home/guido/civ/runs/taste_outcomes.jsonl")
 DEFAULT_HYPOTHESES_PATH = Path("/home/guido/civ/experiments/hypotheses.jsonl")
+DEFAULT_LEDGER_PATH = Path("/home/guido/civ/runs/lab_velocity_ledger.jsonl")
 AUTO_DEAD_END_MIN_N = 3
 AUTO_DEAD_END_PARADIGM_MIN_N = 5
+
+CANONICAL_PARADIGM_FAMILIES: Tuple[str, ...] = (
+    "online_moving_prev",
+    "online_dual_anchor",
+    "offline_smdp_vgs",
+    "reward_shaping",
+    "model_merge",
+    "engine_tactical_fix",
+    "architecture_rep",
+    "curriculum_bank",
+)
+
+_CANONICAL_PARADIGM_SET = frozenset(CANONICAL_PARADIGM_FAMILIES)
+
+_LEGACY_FAMILY_MAP: Dict[str, str] = {
+    "online_moving_anchor": "online_moving_prev",
+    "dual_anchor_online_rl": "online_dual_anchor",
+    "offline_1step_frozen_ref": "offline_smdp_vgs",
+    "offline_moving_anchor": "offline_smdp_vgs",
+    "weight_merge_soup": "model_merge",
+    "backwards_curriculum": "curriculum_bank",
+    "engine_interface_change": "engine_tactical_fix",
+    "other_experiment": "offline_smdp_vgs",
+}
+
+_EXPLICIT_GATE_TYPES = {"virgin_gate", "replication_gate"}
+_NON_GATE_TYPES = {"fast_screen", "screen", "gpu_triage", "diagnostic", "harvest", "ablation", "causal_cf"}
+
+
+def normalize_paradigm_family(
+    raw_family: str = "",
+    *,
+    mechanism_tag: str = "",
+    anchor_mode: str = "",
+    candidate_id: str = "",
+) -> str:
+    """Deterministically map any explicit family, legacy family, or free-text mechanism_tag
+    onto the fixed enum of <=8 canonical coarse families (`CANONICAL_PARADIGM_FAMILIES`).
+
+    Returns `""` only when all inputs carry no usable signal.
+    """
+    raw = str(raw_family or "").strip().lower()
+    if raw in _CANONICAL_PARADIGM_SET:
+        return raw
+    if raw in _LEGACY_FAMILY_MAP:
+        return _LEGACY_FAMILY_MAP[raw]
+
+    mech = str(mechanism_tag or "").strip().lower()
+    anchor = str(anchor_mode or "").strip().lower()
+    cand = str(candidate_id or "").strip().lower()
+    text = f"{raw} {mech} {cand}".strip()
+
+    if "dual_anchor" in anchor or "dual_anchor" in text or ("online" in text and "dual" in text):
+        return "online_dual_anchor"
+    if (
+        "online" in anchor
+        or "online_rl" in text
+        or "online_ppo" in text
+        or "online_moving" in text
+        or "ties70_online" in text
+        or "movingprev" in text and "online" in text
+    ):
+        return "online_moving_prev"
+    if any(tok in text for tok in ("soup", "ties", "tsvm", "merge", "task_arith")):
+        return "model_merge"
+    if any(
+        tok in text
+        for tok in (
+            "envfix",
+            "rebaseline",
+            "measurement_integrity",
+            "interface_change",
+            "engine_fix",
+            "tactical_fix",
+            "v25_env",
+            "v22_pgo",
+            "engine_tactical",
+        )
+    ):
+        return "engine_tactical_fix"
+    if any(
+        tok in text
+        for tok in (
+            "backwards",
+            "curriculum",
+            "space_bank",
+            "safespace",
+            "landexp",
+            "deity_opening",
+            "stage_e",
+            "stage_m",
+            "stage_o",
+        )
+    ):
+        return "curriculum_bank"
+    if any(tok in text for tok in ("32plan", "plan08", "hl_gauss", "value_head", "arch_", "architecture", "multipos")):
+        return "architecture_rep"
+    if any(tok in text for tok in ("reward", "shaping", "solvency", "rationalism", "suicide")) and not any(
+        tok in text for tok in ("smdp", "vgs", "cfdpo", "cispo", "movprev", "moving_prev", "sub12lock")
+    ):
+        return "reward_shaping"
+    if (
+        "frozen_ref" in anchor
+        or "moving_prev" in anchor
+        or anchor == "arm_d"
+        or any(
+            tok in text
+            for tok in (
+                "smdp",
+                "vgs",
+                "cfdpo",
+                "cispo",
+                "movprev",
+                "moving_prev",
+                "escape_armd_basin",
+                "monotone_v4",
+                "warp",
+                "armd_direct",
+                "armd_v2",
+                "frozen_ref",
+                "tightkl",
+                "sub12lock",
+                "cleanbank",
+                "offline",
+                "ppo",
+                "wave4",
+                "wave5",
+                "track",
+                "pilot",
+                "c12_",
+            )
+        )
+    ):
+        return "offline_smdp_vgs"
+    if text and text != "untagged":
+        return "offline_smdp_vgs"
+    return ""
+
+
+def infer_paradigm_family(
+    mechanism_tag: str = "",
+    *,
+    anchor_mode: str = "",
+    candidate_id: str = "",
+    raw_family: str = "",
+) -> str:
+    """Infer a canonical coarse `paradigm_family` from `CANONICAL_PARADIGM_FAMILIES`."""
+    return normalize_paradigm_family(
+        raw_family,
+        mechanism_tag=mechanism_tag,
+        anchor_mode=anchor_mode,
+        candidate_id=candidate_id,
+    )
+
+
+def default_pred_p_pass_prior(
+    outcomes_path: Optional[Path] = None,
+    *,
+    n_outcomes: Optional[int] = None,
+    n_passes: Optional[int] = None,
+) -> float:
+    """Anchor default `pred_p_pass` prior to empirical base rate (`<= 0.10` when passes == 0).
+
+    Prevents overconfident `0.25` / `0.55` defaults when empirical virgin pass rate is 0%.
+    """
+    if n_outcomes is None or n_passes is None:
+        rows = load_dedup_outcomes(outcomes_path) if (outcomes_path is not None and outcomes_path.exists()) else []
+        n_outcomes = len(rows)
+        n_passes = sum(int(r.get("passed", 0) or 0) for r in rows)
+    n = max(0, int(n_outcomes))
+    p = max(0, int(n_passes))
+    if n == 0:
+        return 0.10
+    if p == 0:
+        # Shrink smoothly from 0.10 down toward 0.02 as 0/n grows — strictly <= 0.10!
+        return round(min(0.10, max(0.02, 1.0 / (n + 10.0))), 4)
+    return round(min(0.90, max(0.05, (p + 0.5) / (n + 5.0))), 4)
 
 
 def _read_jsonl(path: Path) -> List[Dict[str, Any]]:
@@ -128,12 +307,33 @@ def record_outcome(
 
     gm = gate_metrics or {}
     mech = str(candidate_rec.get("mechanism_tag", "") or "untagged").strip()
-    pfam = str(paradigm_family or candidate_rec.get("paradigm_family", "") or "").strip()
+    anchor_mode = str(gm.get("anchor_mode", candidate_rec.get("anchor_mode", "")) or "").strip()
+    raw_pfam = str(paradigm_family or candidate_rec.get("paradigm_family", "") or "").strip()
+    pfam = normalize_paradigm_family(
+        raw_pfam,
+        mechanism_tag=mech,
+        anchor_mode=anchor_mode,
+        candidate_id=cid,
+    )
+
+    raw_val_kl = gm.get(
+        "val_mean_sub_kl",
+        gm.get("mean_sub_kl", candidate_rec.get("val_mean_sub_kl")),
+    )
+    try:
+        val_kl_f = float(raw_val_kl) if raw_val_kl is not None else None
+    except (TypeError, ValueError):
+        val_kl_f = None
+
+    emp_prior = default_pred_p_pass_prior(
+        n_outcomes=len(existing),
+        n_passes=sum(int(r.get("passed", 0) or 0) for r in existing),
+    )
     pred_p = candidate_rec.get("pred_p_pass")
     try:
-        pred_p_f = max(0.0, min(1.0, float(pred_p))) if pred_p is not None else 0.25
+        pred_p_f = max(0.0, min(1.0, float(pred_p))) if pred_p is not None else emp_prior
     except (TypeError, ValueError):
-        pred_p_f = 0.25
+        pred_p_f = emp_prior
 
     pred_elo = candidate_rec.get("pred_delta_elo")
     try:
@@ -161,6 +361,8 @@ def record_outcome(
         "candidate_id": cid,
         "mechanism_tag": mech,
         "paradigm_family": pfam,
+        "anchor_mode": anchor_mode,
+        "val_mean_sub_kl": val_kl_f,
         "engine_sha256": str(candidate_rec.get("engine_sha256", "")),
         "baseline_id": str(candidate_rec.get("baseline_id", "")),
         "seed_panel": panel,
@@ -285,7 +487,8 @@ def compute_taste_stats(outcomes_path: Path) -> Dict[str, Any]:
 
     n_total = len(rows)
     ys = [float(r.get("passed", 0)) for r in rows]
-    ps = [float(r.get("pred_p_pass", 0.25)) for r in rows]
+    emp_prior = default_pred_p_pass_prior(n_outcomes=n_total, n_passes=int(sum(ys)))
+    ps = [float(r.get("pred_p_pass", emp_prior)) for r in rows]
     base_rate = sum(ys) / n_total
     mean_brier = sum((p - y) ** 2 for p, y in zip(ps, ys)) / n_total
     ref_brier = base_rate * (1.0 - base_rate)
@@ -295,8 +498,14 @@ def compute_taste_stats(outcomes_path: Path) -> Dict[str, Any]:
     by_mech: Dict[str, List[Dict[str, Any]]] = {}
     by_pfam: Dict[str, List[Dict[str, Any]]] = {}
     for r in rows:
-        by_mech.setdefault(str(r.get("mechanism_tag") or "untagged"), []).append(r)
-        pfam = str(r.get("paradigm_family", "") or "").strip()
+        mech = str(r.get("mechanism_tag") or "untagged")
+        by_mech.setdefault(mech, []).append(r)
+        pfam = normalize_paradigm_family(
+            str(r.get("paradigm_family", "") or ""),
+            mechanism_tag=mech,
+            anchor_mode=str(r.get("anchor_mode", "") or ""),
+            candidate_id=str(r.get("candidate_id", "") or ""),
+        )
         if pfam:
             by_pfam.setdefault(pfam, []).append(r)
 
@@ -346,6 +555,11 @@ def rank_queued_candidates(
     n_total = max(1, int(stats["n_outcomes"]))
     untried_ucb = 0.5 + 0.35 * math.sqrt(math.log(n_total + 2.0))
 
+    emp_prior = default_pred_p_pass_prior(
+        n_outcomes=int(stats["n_outcomes"]),
+        n_passes=int(round(float(stats["base_pass_rate"]) * int(stats["n_outcomes"]))),
+    )
+
     def _sort_key(rec: Dict[str, Any]) -> Tuple[int, float, float]:
         is_rep2 = 0 if rec.get("state") == "queued_rep2" else 1
         mech = str(rec.get("mechanism_tag") or "untagged")
@@ -354,9 +568,10 @@ def rank_queued_candidates(
         else:
             # Blend untried exploration bonus slightly with pre-registered pred_p_pass
             try:
-                p = max(0.0, min(1.0, float(rec.get("pred_p_pass", 0.25))))
+                raw_p = rec.get("pred_p_pass")
+                p = max(0.0, min(1.0, float(raw_p))) if raw_p is not None else emp_prior
             except (TypeError, ValueError):
-                p = 0.25
+                p = emp_prior
             score = untried_ucb + 0.05 * p
         return (is_rep2, -score, float(rec.get("updated_ts", 0.0)))
 
@@ -415,13 +630,36 @@ def write_taste_scorecard_md(
     bss_s = f"{bss:+.3f}" if bss is not None else "n/a"
     brier_s = f"{stats['mean_brier']:.3f}" if stats["mean_brier"] is not None else "n/a"
     cal_s = f"{stats['mean_calibration_err']:+.3f}" if stats["mean_calibration_err"] is not None else "n/a"
+    emp_prior = default_pred_p_pass_prior(
+        n_outcomes=int(stats["n_outcomes"]),
+        n_passes=int(round(float(stats["base_pass_rate"]) * int(stats["n_outcomes"]))),
+    )
     lines = [
         "# Live Research Taste Scorecard (Auto-Generated)",
-        f"- Outcomes: `{stats['n_outcomes']}` | Pass rate: `{stats['base_pass_rate']*100:.1f}%` | Brier: `{brier_s}` | **Brier Skill Score: `{bss_s}`** | Cal err (`pred-y`): `{cal_s}`",
+        f"- Outcomes: `{stats['n_outcomes']}` | Pass rate: `{stats['base_pass_rate']*100:.1f}%` | Default prior: `{emp_prior:.3f}` | Brier: `{brier_s}` | **Brier Skill Score: `{bss_s}`** | Cal err (`pred-y`): `{cal_s}`",
         "",
-        "| Mechanism Tag | Passes / N | Smoothed Rate | UCB Score | Mean ΔElo | Mean Net Wins | Gate Hrs |",
+        "## Paradigm Families (Canonical <=8 Enum)",
+        "| Paradigm Family | Passes / N | Smoothed Rate | UCB Score | Mean ΔElo | Mean Net Wins | Gate Hrs |",
         "|---|---:|---:|---:|---:|---:|---:|",
     ]
+    ranked_pfams = sorted(
+        stats.get("paradigm_families", {}).items(),
+        key=lambda kv: (-kv[1]["n"], -kv[1]["ucb_score"], kv[0]),
+    )
+    if ranked_pfams:
+        for pf, v in ranked_pfams:
+            elo_s = f"{v['mean_delta_elo']:+.1f}" if v["mean_delta_elo"] is not None else "-"
+            win_s = f"{v['mean_net_wins']:+.2f}" if v["mean_net_wins"] is not None else "-"
+            lines.append(f"| `{pf}` | {v['passes']}/{v['n']} | {v['smoothed_rate']:.2f} | {v['ucb_score']:.2f} | {elo_s} | {win_s} | {v['gate_hours']:.2f} |")
+    else:
+        lines.append("| _(none yet)_ | 0/0 | - | - | - | - | 0.00 |")
+
+    lines.extend([
+        "",
+        "## Top Mechanism Tags",
+        "| Mechanism Tag | Passes / N | Smoothed Rate | UCB Score | Mean ΔElo | Mean Net Wins | Gate Hrs |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ])
     ranked = sorted(stats["mechanisms"].items(), key=lambda kv: (-kv[1]["ucb_score"], -kv[1]["n"]))[:8]
     for m, v in ranked:
         elo_s = f"{v['mean_delta_elo']:+.1f}" if v["mean_delta_elo"] is not None else "-"
@@ -461,3 +699,339 @@ def write_taste_scorecard_md(
                 pass
         raise
     return out_md_path
+
+
+def _classify_ledger_gate_row(rec: Dict[str, Any]) -> str:
+    kind = str(rec.get("record_type", rec.get("kind", ""))).strip().lower()
+    if kind in _EXPLICIT_GATE_TYPES:
+        return kind
+    if kind in _NON_GATE_TYPES:
+        return kind
+    wid = str(rec.get("wave_id", "")).strip().lower()
+    panel = str(rec.get("panel_id", "")).strip().lower()
+    if bool(rec.get("is_fast_screen")) or wid.startswith(("fs", "s0", "fast_", "screen_")):
+        return "fast_screen"
+    if "triage" in wid or "ablation" in wid:
+        return "gpu_triage"
+    if panel.startswith("virgin_") or wid.startswith(("virgin_gate_", "phasec12_", "wave3_", "wave4_", "wave5_")):
+        return "virgin_gate"
+    return "diagnostic"
+
+
+def _panel_tokens(panel_str: str) -> str:
+    digits = "".join(ch if ch.isdigit() else " " for ch in str(panel_str or "")).split()
+    seeds = [d for d in digits if len(d) >= 5]
+    if seeds:
+        return "_".join(seeds[:2])
+    return "_".join(digits[:2]) if digits else str(panel_str or "").strip().lower()
+
+
+def _gate_matches_outcome(gate: Dict[str, Any], outcome: Dict[str, Any]) -> bool:
+    g_cand = str(gate.get("candidate", "") or "").strip().lower()
+    o_cand = str(outcome.get("candidate_id", "") or "").strip().lower()
+    if not g_cand or not o_cand:
+        return False
+    cand_match = (g_cand == o_cand) or (g_cand in o_cand) or (o_cand in g_cand)
+    if not cand_match:
+        return False
+    g_panel = _panel_tokens(str(gate.get("panel_id", gate.get("seed_panel", "")) or ""))
+    o_panel = _panel_tokens(str(outcome.get("seed_panel", "") or ""))
+    if g_panel and o_panel:
+        return g_panel == o_panel
+    return True
+
+
+def reconcile_ledger_and_taste(
+    ledger_path: Path,
+    outcomes_path: Path,
+) -> Dict[str, Any]:
+    """Read-only reconciliation between ledger virgin/replication gates and `taste_outcomes.jsonl`.
+
+    Never mutates any file on disk; reports pre-`fc_taste` unmatched gates, inferred paradigm
+    families, and missing telemetry fields (`val_mean_sub_kl`, `anchor_mode`, `paradigm_family`,
+    `eval_waste_frac`).
+    """
+    dedup_gates: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    gate_order: List[Tuple[str, str]] = []
+    for rec in _read_jsonl(ledger_path):
+        cls = _classify_ledger_gate_row(rec)
+        if cls in _EXPLICIT_GATE_TYPES:
+            key = (str(rec.get("candidate", "")), str(rec.get("wave_id", "")))
+            if key not in dedup_gates:
+                gate_order.append(key)
+            dedup_gates[key] = rec
+
+    virgin_gates = [dedup_gates[k] for k in gate_order]
+    outcomes = load_dedup_outcomes(outcomes_path)
+
+    matched_gates: List[Dict[str, Any]] = []
+    unmatched_gates: List[Dict[str, Any]] = []
+    used_outcome_indices: set[int] = set()
+    pfam_counts: Dict[str, int] = {}
+    missing_telemetry = {
+        "val_mean_sub_kl": 0,
+        "anchor_mode": 0,
+        "paradigm_family": 0,
+        "eval_waste_frac": 0,
+    }
+
+    for g in virgin_gates:
+        explicit_pfam = str(g.get("paradigm_family", "") or "").strip()
+        explicit_anchor = str(g.get("anchor_mode", "") or "").strip()
+        vkl = g.get("val_mean_sub_kl", g.get("mean_sub_kl"))
+        wfrac = g.get("eval_waste_frac", g.get("overhead_frac"))
+        if wfrac is None and isinstance(g.get("fleet_overhead"), dict):
+            wfrac = g["fleet_overhead"].get("waste_frac")
+
+        if vkl is None:
+            missing_telemetry["val_mean_sub_kl"] += 1
+        if not explicit_anchor:
+            missing_telemetry["anchor_mode"] += 1
+        if not explicit_pfam:
+            missing_telemetry["paradigm_family"] += 1
+        if wfrac is None:
+            missing_telemetry["eval_waste_frac"] += 1
+
+        inferred_pfam = normalize_paradigm_family(
+            explicit_pfam,
+            mechanism_tag=str(g.get("mechanism_tag", "") or ""),
+            anchor_mode=explicit_anchor,
+            candidate_id=str(g.get("candidate", "") or g.get("wave_id", "") or ""),
+        )
+        pfam_key = inferred_pfam or "unclassified"
+        pfam_counts[pfam_key] = pfam_counts.get(pfam_key, 0) + 1
+
+        # Strict 1-to-1 matching: each taste outcome can satisfy at most ONE ledger gate
+        matched_out = None
+        for o_idx, o in enumerate(outcomes):
+            if o_idx in used_outcome_indices:
+                continue
+            if _gate_matches_outcome(g, o):
+                matched_out = o
+                used_outcome_indices.add(o_idx)
+                break
+        summary = {
+            "wave_id": str(g.get("wave_id", "")),
+            "candidate": str(g.get("candidate", "")),
+            "panel_id": str(g.get("panel_id", g.get("seed_panel", ""))),
+            "promoted": bool(g.get("confirmed_improvement") or g.get("promoted")),
+            "paradigm_family": explicit_pfam,
+            "inferred_paradigm_family": inferred_pfam,
+            "anchor_mode": explicit_anchor,
+            "val_mean_sub_kl": vkl,
+            "eval_waste_frac": wfrac,
+        }
+        if matched_out is not None:
+            summary["matched_outcome_id"] = str(matched_out.get("candidate_id", ""))
+            matched_gates.append(summary)
+        else:
+            unmatched_gates.append(summary)
+
+    return {
+        "ledger_virgin_gates": len(virgin_gates),
+        "taste_outcomes": len(outcomes),
+        "reconciliation_gap": len(virgin_gates) - len(outcomes),
+        "matched_count": len(matched_gates),
+        "unmatched_count": len(unmatched_gates),
+        "paradigm_family_counts": dict(sorted(pfam_counts.items())),
+        "missing_telemetry_counts": missing_telemetry,
+        "unmatched_gates": unmatched_gates,
+    }
+
+
+def format_reconcile_report(report: Dict[str, Any]) -> str:
+    """Render a compact read-only reconciliation summary for CLI / operators."""
+    lines = [
+        f"Ledger virgin/rep gates: {report['ledger_virgin_gates']} | "
+        f"Taste outcomes: {report['taste_outcomes']} | "
+        f"Gap: {report['reconciliation_gap']:+d} "
+        f"(matched={report['matched_count']}, unmatched={report['unmatched_count']})",
+        f"Inferred paradigm families: {report['paradigm_family_counts']}",
+        f"Missing telemetry on ledger gates: {report['missing_telemetry_counts']}",
+    ]
+    if report["unmatched_gates"]:
+        lines.append("Unmatched (pre-fc_taste) ledger gates:")
+        for g in report["unmatched_gates"]:
+            lines.append(
+                f"  - {g['wave_id']} | cand={g['candidate']} | panel={g['panel_id']} | "
+                f"pfam={g['inferred_paradigm_family'] or 'unclassified'} | promoted={g['promoted']}"
+            )
+    return "\n".join(lines)
+
+
+def backfill_missing_virgin_outcomes(
+    ledger_path: Path,
+    outcomes_path: Path,
+    *,
+    queue_path: Optional[Path] = None,
+    hypotheses_path: Optional[Path] = None,
+    scorecard_md_path: Optional[Path] = None,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """One-time / idempotent backfill closing any missing virgin/rep2 ledger gates in `taste_outcomes.jsonl`.
+
+    Uses the empirical base-rate prior (`<= 0.10` when passes==0) and strictly maps every
+    `paradigm_family` onto `CANONICAL_PARADIGM_FAMILIES`.
+    """
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    cand_meta: Dict[str, Dict[str, Any]] = {}
+    if queue_path is not None and queue_path.exists():
+        for rec in _read_jsonl(queue_path):
+            cid = str(rec.get("candidate_id", "") or "").strip()
+            if cid:
+                cand_meta[cid] = rec
+
+    # Index full raw ledger rows for unmatched gates so we can recover net_wins / wall_s / ts
+    dedup_gates: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for rec in _read_jsonl(ledger_path):
+        cls = _classify_ledger_gate_row(rec)
+        if cls in _EXPLICIT_GATE_TYPES:
+            key = (str(rec.get("candidate", "")), str(rec.get("wave_id", "")))
+            dedup_gates[key] = rec
+
+    before = reconcile_ledger_and_taste(ledger_path, outcomes_path)
+    existing = load_dedup_outcomes(outcomes_path)
+    emp_prior = default_pred_p_pass_prior(
+        n_outcomes=len(existing),
+        n_passes=sum(int(r.get("passed", 0) or 0) for r in existing),
+    )
+
+    added: List[Dict[str, Any]] = []
+    for ug in before["unmatched_gates"]:
+        cand = str(ug.get("candidate", "") or "").strip()
+        wid = str(ug.get("wave_id", "") or "").strip()
+        if not cand:
+            continue
+        raw_g = dedup_gates.get((cand, wid), {})
+        cm = cand_meta.get(cand, {})
+        panel = str(ug.get("panel_id", "") or raw_g.get("panel_id") or raw_g.get("seed_panel") or wid).strip()
+        cls = _classify_ledger_gate_row(raw_g)
+        stage = "rep2" if (cls == "replication_gate" or "rep2" in wid.lower() or "rep2" in panel.lower()) else "virgin"
+        passed = 1 if bool(ug.get("promoted")) else 0
+        mech = str(raw_g.get("mechanism_tag") or cm.get("mechanism_tag") or cand).strip()
+        anchor_mode = str(raw_g.get("anchor_mode") or cm.get("anchor_mode") or "").strip()
+        pfam = normalize_paradigm_family(
+            str(raw_g.get("paradigm_family") or cm.get("paradigm_family") or ""),
+            mechanism_tag=mech,
+            anchor_mode=anchor_mode,
+            candidate_id=cand,
+        )
+        vkl = raw_g.get("val_mean_sub_kl", raw_g.get("mean_sub_kl", cm.get("val_mean_sub_kl")))
+        try:
+            vkl_f = float(vkl) if vkl is not None else None
+        except (TypeError, ValueError):
+            vkl_f = None
+        net_w = raw_g.get("net_wins", raw_g.get("net_additional_wins"))
+        if net_w is None and isinstance(raw_g.get("counts"), dict):
+            c_d = raw_g["counts"]
+            if "official_wins_gained" in c_d and "official_wins_lost" in c_d:
+                net_w = float(c_d["official_wins_gained"]) - float(c_d["official_wins_lost"])
+        try:
+            net_w_f = float(net_w) if net_w is not None else None
+        except (TypeError, ValueError):
+            net_w_f = None
+        wall_sec = 0.0
+        if raw_g.get("wall_s") is not None:
+            wall_sec = float(raw_g["wall_s"] or 0.0)
+        elif raw_g.get("wall_minutes") is not None:
+            wall_sec = float(raw_g["wall_minutes"] or 0.0) * 60.0
+
+        brier = (emp_prior - float(passed)) ** 2
+        surprise = abs(emp_prior - float(passed))
+        rec = {
+            "ts": now_ts,
+            "candidate_id": cand,
+            "mechanism_tag": mech,
+            "paradigm_family": pfam,
+            "anchor_mode": anchor_mode,
+            "val_mean_sub_kl": vkl_f,
+            "engine_sha256": str(raw_g.get("binary_sha256", cm.get("engine_sha256", ""))),
+            "baseline_id": str(raw_g.get("parent_champion", cm.get("baseline_id", ""))),
+            "seed_panel": panel,
+            "stage": stage,
+            "passed": passed,
+            "pred_p_pass": round(emp_prior, 4),
+            "pred_delta_elo": None,
+            "predicted_effect": f"backfilled from ledger wave {wid}",
+            "actual_delta_elo": None,
+            "actual_net_wins": net_w_f,
+            "failed_criterion": str(raw_g.get("verdict_reason") or raw_g.get("notes") or f"ledger_backfill:{wid}")[:160],
+            "elapsed_sec": round(wall_sec, 2),
+            "brier": round(brier, 4),
+            "surprise": round(surprise, 4),
+            "backfilled": True,
+        }
+        _append_jsonl(outcomes_path, rec)
+        added.append(rec)
+
+    after = reconcile_ledger_and_taste(ledger_path, outcomes_path)
+    if scorecard_md_path is not None:
+        write_taste_scorecard_md(outcomes_path, hypotheses_path, scorecard_md_path)
+    return {
+        "before_gap": before["reconciliation_gap"],
+        "after_gap": after["reconciliation_gap"],
+        "backfilled_count": len(added),
+        "backfilled_candidates": [r["candidate_id"] for r in added],
+        "after_outcomes": after["taste_outcomes"],
+        "ledger_virgin_gates": after["ledger_virgin_gates"],
+    }
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Research Taste Scorecard, Ledger Reconciliation & Backfill CLI")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_rec = sub.add_parser("reconcile", help="Read-only diff between ledger virgin gates and taste_outcomes.jsonl")
+    p_rec.add_argument("--ledger", type=Path, default=DEFAULT_LEDGER_PATH)
+    p_rec.add_argument("--outcomes", type=Path, default=DEFAULT_OUTCOMES_PATH)
+    p_rec.add_argument("--json", action="store_true", dest="as_json")
+
+    p_st = sub.add_parser("stats", help="Print computed empirical taste stats")
+    p_st.add_argument("--outcomes", type=Path, default=DEFAULT_OUTCOMES_PATH)
+    p_st.add_argument("--json", action="store_true", dest="as_json")
+
+    p_bf = sub.add_parser("backfill", help="Idempotently backfill missing ledger virgin gates into taste_outcomes.jsonl")
+    p_bf.add_argument("--ledger", type=Path, default=DEFAULT_LEDGER_PATH)
+    p_bf.add_argument("--outcomes", type=Path, default=DEFAULT_OUTCOMES_PATH)
+    p_bf.add_argument("--queue", type=Path, default=DEFAULT_OUTCOMES_PATH.parent / "candidates.jsonl")
+    p_bf.add_argument("--hypotheses", type=Path, default=DEFAULT_HYPOTHESES_PATH)
+    p_bf.add_argument("--scorecard-md", type=Path, default=DEFAULT_OUTCOMES_PATH.parent / "taste_scorecard.md")
+    p_bf.add_argument("--json", action="store_true", dest="as_json")
+
+    args = ap.parse_args(argv)
+    if args.cmd == "reconcile":
+        rep = reconcile_ledger_and_taste(args.ledger, args.outcomes)
+        if args.as_json:
+            print(json.dumps(rep, indent=2))
+        else:
+            print(format_reconcile_report(rep))
+        return 0
+    if args.cmd == "stats":
+        st = compute_taste_stats(args.outcomes)
+        if args.as_json:
+            print(json.dumps(st, indent=2))
+        else:
+            print(format_taste_digest(args.outcomes, stats=st))
+        return 0
+    if args.cmd == "backfill":
+        res = backfill_missing_virgin_outcomes(
+            args.ledger,
+            args.outcomes,
+            queue_path=args.queue,
+            hypotheses_path=args.hypotheses,
+            scorecard_md_path=args.scorecard_md,
+        )
+        if args.as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(
+                f"Backfilled {res['backfilled_count']} missing virgin/rep2 gates: "
+                f"gap {res['before_gap']:+d} -> {res['after_gap']:+d} "
+                f"(outcomes={res['after_outcomes']}/{res['ledger_virgin_gates']})"
+            )
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

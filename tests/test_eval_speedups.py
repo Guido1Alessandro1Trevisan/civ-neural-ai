@@ -236,13 +236,19 @@ def test_evaluate_stage1_futility_triggers_all_four_conditions_and_passes_clean(
     assert res_leak["checks"]["cp_leak_triggered"] is True
     assert any(r.startswith("CP_LEAK_FAIL") for r in res_leak["reasons"])
 
-    # (b) FAIR_PRINCE_DROP: challenger 8/18 vs champion 10/18 = -11.11pp < -5.0pp
-    drop_rows = _make_clean_stage1_games(prince_champ_wins=10, prince_cand_wins=8)
+    # (b) FAIR_PRINCE_DROP: small -2 drop does NOT false-kill under statistical futility (min_futility_prince_net=5),
+    #     while genuine statistical futility (net <= -5: challenger 5/18 vs champion 10/18 = -27.78pp) DOES stop.
+    small_drop_rows = _make_clean_stage1_games(prince_champ_wins=10, prince_cand_wins=8)
+    res_small = fc_eval.evaluate_stage1_futility(small_drop_rows)
+    assert res_small["early_stop"] is False
+    assert res_small["checks"]["fair_prince_drop_triggered"] is False
+
+    drop_rows = _make_clean_stage1_games(prince_champ_wins=10, prince_cand_wins=5)
     res_drop = fc_eval.evaluate_stage1_futility(drop_rows)
     assert res_drop["early_stop"] is True
     assert res_drop["verdict"] == "NO-PROMOTE"
     assert res_drop["checks"]["fair_prince_drop_triggered"] is True
-    assert res_drop["checks"]["fair_delta_pp"] == pytest.approx(-11.11, abs=0.02)
+    assert res_drop["checks"]["fair_delta_pp"] == pytest.approx(-27.78, abs=0.02)
     assert any(r.startswith("FAIR_PRINCE_DROP") for r in res_drop["reasons"])
 
     # (c) DOW_EXPLOSION: challenger > 0.12 (6/36 = 0.1667) when champion <= 0.06 (1/36 = 0.0278)
@@ -1368,3 +1374,310 @@ def test_eval_fleet_gcloud_stop_concurrency_capped_at_2(monkeypatch: pytest.Monk
     assert len(stopped) == 6
     assert failed == []
     assert in_flight["max"] <= 2
+
+
+def test_eval_fleet_v25_engine_env_forwarding_and_dry_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    v25_env = {
+        "CIV5_FC_V23_INTERFACE": "1",
+        "CIV5_FC_V24_PLAN_PERSIST": "1",
+        "CIV5_FC_V24_PLAN_EMA": "0.15",
+        "CIV5_FC_V24_RIVAL_OBS": "1",
+        "CIV5_FC_V25_NAVAL_ECON": "1",
+    }
+    for k, v in v25_env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("CIV5_STOP_ON_SEAT0_DEAD", raising=False)
+
+    assert fleet.collect_forwarded_engine_env() == v25_env
+
+    # Verify _run_shard forwards all 5 v25 env vars over SSH and unsets CIV5_STOP_ON_SEAT0_DEAD
+    seen_remote_cmds: List[str] = []
+
+    def fake_subproc(cmd: List[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_remote_cmds.append(cmd[-1])
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(fleet.subprocess, "run", fake_subproc)
+    monkeypatch.setattr(
+        fleet,
+        "_scp_from",
+        lambda ip, rp, lp, **kw: lp.write_text(
+            json.dumps({**_make_game_row(arm="challenger", difficulty="prince", seed=912401, official_win=True), "engine_env": v25_env}) + "\n",
+            encoding="utf-8",
+        ),
+    )
+
+    out_dir = tmp_path / "out_v25"
+    out_dir.mkdir()
+    ns = fleet.argparse.Namespace(
+        mode="sealed",
+        binary="/home/guido/civ5-work/bin/civ5-headless-fc-pure-v25-avx2",
+        db_path=fleet.DEFAULT_DB,
+        lua_root=fleet.DEFAULT_LUA,
+        tag="test_v25",
+        difficulties="prince,king",
+        maps="Pangaea.lua,Continents.lua,Archipelago.lua",
+        turns=360,
+        temp=0.0,
+        feat_schema=2,
+        workers_per_vm=96,
+        physical_cores=True,
+        mirror_seats=False,
+        fast=False,
+        no_record_fct1=False,
+        sealed=True,
+        dev_ladder=True,
+        gate_metric="official_win",
+        target_difficulty="",
+        max_fair_drop_pp=None,
+        max_bankrupt_delta_turns=15.0,
+    )
+    shard_p = fleet._run_shard(
+        {"name": "civ5-rl-exp4", "ip": "10.0.0.2", "remote_root": "/tmp/fc_fleet_1", "machine_type": "n2d-highcpu-128"},
+        shard_idx=0,
+        seed_start=912401,
+        n_seeds=9,
+        args=ns,
+        checkpoint_name="cand.cvfc",
+        champion_name="champ.cvfc",
+        out_dir=out_dir,
+    )
+    assert len(seen_remote_cmds) == 1
+    rcmd = seen_remote_cmds[0]
+    assert "unset CIV5_STOP_ON_SEAT0_DEAD" in rcmd
+    for k, v in v25_env.items():
+        assert f"{k}={v}" in rcmd
+
+    # Verify merge_and_summarize emits record_fct1, engine_env, engine_env_verified, and eval_waste_frac
+    ov = fleet.compute_fleet_overhead(requested_vms=4, ready_vms=4, boot_s=30.0, shard_durations=[100.0] * 4, wall_s=130.0)
+    payload = fleet.merge_and_summarize(
+        [shard_p], out_dir=out_dir, args=ns, wall_s=130.0, fleet_used=["civ5-rl-exp4"], fleet_overhead=ov
+    )
+    assert payload["record_fct1"] is True
+    assert payload["engine_env"] == v25_env
+    assert payload["engine_env_verified"] is True
+    assert payload["eval_waste_frac"] == ov["waste_frac"]
+
+    # Verify --dry-run succeeds with ZERO VM boot/claim calls
+    ckpt = tmp_path / "cand.cvfc"
+    champ = tmp_path / "champ.cvfc"
+    ckpt.write_bytes(b"CVFC")
+    champ.write_bytes(b"CVFC")
+    monkeypatch.setattr(fleet, "_start_and_prepare_vm", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("no boot in dry-run")))
+    capsys.readouterr()
+    rc = fleet.main(
+        [
+            "--mode", "sealed",
+            "--sealed",
+            "--checkpoint", str(ckpt),
+            "--champion", str(champ),
+            "--binary", "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v25-avx2",
+            "--difficulties", "prince,king,emperor,deity",
+            "--seed-start", "912401",
+            "--n-seeds", "36",
+            "--vms", "4",
+            "--physical-cores",
+            "--futility-early-stop",
+            "--dev-ladder",
+            "--gate-metric", "official_win",
+            "--fallback-vms", "auto",
+            "--strict-zero-leak",
+            "--dry-run",
+            "--out-dir", str(tmp_path / "dry_out"),
+        ]
+    )
+    assert rc == 0
+    dry_json = json.loads(capsys.readouterr().out)
+    assert dry_json["dry_run"] is True
+    assert dry_json["engine_env"] == v25_env
+    assert dry_json["stop_on_seat0_dead_off"] is True
+    assert dry_json["chunks"] == [[912401, 9], [912410, 9], [912419, 9], [912428, 9]]
+
+    # Verify CIV5_STOP_ON_SEAT0_DEAD=1 is strictly refused on sealed virgin gates
+    monkeypatch.setenv("CIV5_STOP_ON_SEAT0_DEAD", "1")
+    with pytest.raises(ValueError, match="CIV5_STOP_ON_SEAT0_DEAD"):
+        fleet.main(
+            [
+                "--mode", "sealed",
+                "--sealed",
+                "--checkpoint", str(ckpt),
+                "--dry-run",
+                "--out-dir", str(tmp_path / "dry_bad"),
+            ]
+        )
+
+
+def test_paired_seed_batch_grouping_and_mathematical_futility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify complete paired-seed batching and exact zero-Type-I-error mathematical futility."""
+    # 1. Batch grouping never splits a (seed, seat) pair and keeps LPT order inside each batch
+    jobs = []
+    for arm in ("challenger", "champion"):
+        for diff in ("prince", "king"):
+            for i, seed in enumerate(range(101, 113)):
+                jobs.append({
+                    "arm": arm,
+                    "difficulty": diff,
+                    "seed": seed,
+                    "seat": 0,
+                    "map": ("Pangaea.lua", "Continents.lua", "Archipelago.lua")[i % 3],
+                })
+    batches = fc_eval.group_jobs_into_paired_seed_batches(jobs, batch_size=6)
+    assert len(batches) == 2
+    assert sum(len(b) for b in batches) == len(jobs)
+    for b in batches:
+        seeds_in_batch = {j["seed"] for j in b}
+        assert len(seeds_in_batch) == 6
+        # Every (seed, diff) has both challenger and champion in the same batch
+        for s in seeds_in_batch:
+            for d in ("prince", "king"):
+                arms_here = {j["arm"] for j in b if j["seed"] == s and j["difficulty"] == d}
+                assert arms_here == {"challenger", "champion"}
+        # LPT inside batch: king precedes prince
+        first_prince = next(i for i, j in enumerate(b) if j["difficulty"] == "prince")
+        last_king = max(i for i, j in enumerate(b) if j["difficulty"] == "king")
+        assert last_king < first_prince
+
+    # 2. Exact Fair Prince boundary check (36 total Prince pairs, max_fair_drop_pp=5.0 => net >= -1 passes)
+    # 34 completed pairs with net=-3 (3 wins vs 6 wins) and 2 remaining -> optimistic net=-1 (-2.78% >= -5.0%): CONTINUE!
+    c_rows_cont = [
+        _make_game_row(arm="challenger", difficulty="prince", seed=200 + i, official_win=(i < 3))
+        for i in range(34)
+    ]
+    h_rows_cont = [
+        _make_game_row(arm="champion", difficulty="prince", seed=200 + i, official_win=(i < 6))
+        for i in range(34)
+    ]
+    res_cont = fc_eval.evaluate_paired_batch_mathematical_futility(
+        c_rows_cont,
+        h_rows_cont,
+        remaining_pairs_by_diff={"prince": 2, "king": 36},
+        gate_metric="official_win",
+        max_fair_drop_pp=5.0,
+        dev_ladder=True,
+    )
+    assert res_cont["early_stop"] is False
+    assert res_cont["checks"]["fair_impossible"] is False
+    assert res_cont["checks"]["max_possible_fair_delta_pp"] == pytest.approx(-2.78, abs=0.02)
+
+    # 34 completed pairs with net=-4 (2 wins vs 6 wins) and 2 remaining -> optimistic net=-2 (-5.56% < -5.0%): EARLY-STOP!
+    c_rows_stop = [
+        _make_game_row(arm="challenger", difficulty="prince", seed=200 + i, official_win=(i < 2))
+        for i in range(34)
+    ]
+    res_stop = fc_eval.evaluate_paired_batch_mathematical_futility(
+        c_rows_stop,
+        h_rows_cont,
+        remaining_pairs_by_diff={"prince": 2, "king": 36},
+        gate_metric="official_win",
+        max_fair_drop_pp=5.0,
+        dev_ladder=True,
+    )
+    assert res_stop["early_stop"] is True
+    assert res_stop["checks"]["fair_impossible"] is True
+    assert any("MATH_FUTILE_FAIR_PRINCE" in r for r in res_stop["reasons"])
+
+    # 3. Any cp_leak > 0 triggers immediate irreversible futility regardless of remaining pairs
+    c_leak = [_make_game_row(arm="challenger", difficulty="prince", seed=300, official_win=True, cp_leak=1)]
+    h_leak = [_make_game_row(arm="champion", difficulty="prince", seed=300, official_win=False, cp_leak=0)]
+    res_leak = fc_eval.evaluate_paired_batch_mathematical_futility(
+        c_leak,
+        h_leak,
+        remaining_pairs_by_diff={"prince": 35},
+        gate_metric="official_win",
+    )
+    assert res_leak["early_stop"] is True
+    assert res_leak["checks"]["cp_leak_impossible"] is True
+
+    # 4. End-to-end fc_eval.main --paired-batch-futility stops launching batches once mathematically futile
+    fake_bin = tmp_path / "civ5-headless"
+    fake_bin.write_bytes(b"ELF")
+    fake_db = tmp_path / "equal.db"
+    fake_db.write_bytes(b"SQLITE")
+    fake_lua = tmp_path / "lua"
+    fake_lua.mkdir()
+    (fake_lua / "init.lua").write_text("-- ok\n", encoding="utf-8")
+    ckpt = tmp_path / "cand.cvfc"
+    champ = tmp_path / "champ.cvfc"
+    ckpt.write_bytes(b"CVFC")
+    champ.write_bytes(b"CVFC")
+
+    monkeypatch.setattr(fc_eval, "ensure_cvfc_v1", lambda p, d: (p, {"source": "cvfc"}))
+    launched_seeds: List[int] = []
+
+    def fake_run_game(job: Dict[str, Any]) -> Dict[str, Any]:
+        launched_seeds.append(int(job["seed"]))
+        # Batch 1 (seeds 720001..720006): 3 champion-only wins + 3 ties (n01=0, n10=3, rem=12 => opt 12 vs 3 has ci_lo > 0 -> CONTINUE)
+        # Batch 2 (seeds 720007..720012): 6 champion-only wins (n01=0, n10=9, rem=6 => opt_net=-3 < 2 & max_fair=-16.7% -> STOP!)
+        is_cand = job["arm"] == "challenger"
+        seed = int(job["seed"])
+        if seed <= 720003:
+            won = False  # tie (both lose)
+        else:
+            won = (not is_cand)  # champion-only win
+        row = _make_game_row(
+            arm=job["arm"],
+            difficulty=job["difficulty"],
+            seed=seed,
+            official_win=won,
+            non_time_win=won,
+            cp_leak=0,
+        )
+        row["map"] = job["map"]
+        row["seat"] = int(job["seat"])
+        row["mode"] = job["mode"]
+        row["checkpoint"] = job["checkpoint_label"]
+        row["engine_hash"] = job["engine_hash"]
+        row["db_hash"] = job["db_hash"]
+        row["lua_hash"] = job["lua_hash"]
+        row["summary_valid"] = True
+        row["official_ended"] = True
+        row["time_win"] = False
+        row["rival_win"] = (not won)
+        row["victory_type"] = "SPACE"
+        row["end_turn"] = 280
+        row["zero_wonder_vts_rank"] = 1 if won else 4
+        row["score_rank"] = 1 if won else 4
+        row["t100_cities"] = 3
+        row["t100_workers"] = 3
+        row["t200_cities"] = 4
+        row["t200_sci"] = 120
+        row["unhappy_turns"] = 0
+        row["ss_launched"] = won
+        row["loss_cause"] = "win" if won else "rival_victory"
+        return row
+
+    monkeypatch.setattr(fc_eval, "run_single_eval_game", fake_run_game)
+    out_dir = tmp_path / "batch_futile_out"
+    rc = fc_eval.main(
+        [
+            "--mode", "sealed",
+            "--binary", str(fake_bin),
+            "--db-path", str(fake_db),
+            "--lua-root", str(fake_lua),
+            "--checkpoint", str(ckpt),
+            "--champion", str(champ),
+            "--difficulties", "prince",
+            "--seed-start", "720001",
+            "--n-seeds", "18",
+            "--workers", "12",
+            "--paired-batch-futility",
+            "--paired-batch-size", "6",
+            "--gate-metric", "official_win",
+            "--dev-ladder",
+            "--out-dir", str(out_dir),
+        ]
+    )
+    assert rc == 0
+    # Batch 1 (6 seeds = 12 games): n01=0, n10=3, rem=12 => optimistic 12 vs 3 still passes -> continues to batch 2.
+    # Batch 2 (12 seeds = 24 games): n01=0, n10=9, rem=6 => optimistic net=-3 < 2 & Fair=-16.7% < -10% -> STOPS before batch 3!
+    assert len(launched_seeds) == 24
+    summ = json.loads((out_dir / "eval_summary.json").read_text(encoding="utf-8"))
+    assert summ["promotion_gate"]["verdict"] == "NO-PROMOTE"
+    assert summ["promotion_gate"]["mathematical_futility_early_stop"] is True
+    assert summ["mathematical_futility"]["early_stop"] is True
+    assert summ["mathematical_futility"]["stopped_after_batch"] == 2
+    assert summ["mathematical_futility"]["games_skipped"] == 12

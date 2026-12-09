@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fc_civ_investigator import run_investigation as run_civ_investigator
 from fc_lab_coord import (
     format_taste_memory_brief,
     get_overdue_p0_actions,
@@ -41,15 +42,25 @@ from fc_lab_coord import (
     open_redteam_action,
     summarize_candidate_queue,
 )
-from fc_taste import compute_taste_stats, format_taste_digest, write_taste_scorecard_md
+from fc_lab_ledger import write_dashboard_atomic
+from fc_referee_audit import run_referee_audit
+from fc_taste import (
+    compute_taste_stats,
+    format_taste_digest,
+    infer_paradigm_family,
+    normalize_paradigm_family,
+    write_taste_scorecard_md,
+)
 
 EXPLICIT_GATE_TYPES = {"virgin_gate", "replication_gate"}
-NON_GATE_TYPES = {"fast_screen", "screen", "gpu_triage", "diagnostic", "harvest", "ablation"}
+NON_GATE_TYPES = {"fast_screen", "screen", "gpu_triage", "diagnostic", "harvest", "ablation", "causal_cf"}
 STRUCTURAL_PIVOT_TRIGGER_KINDS = {
     "CHAINED_ANCHOR_STALL",
     "MICRO_STEP_DEADLOCK",
     "EVAL_OVERHEAD_HIGH",
-    "GPU_DUTY_LOW",
+    "SCREEN_OVERFIT_ALARM",
+    "VALUE_CALIBRATION_DRIFT",
+    "LEARNING_VELOCITY_STALL",
 }
 COUNCIL_TRIGGER_KINDS = {
     "COUNCIL_ON_GATE_FAIL",
@@ -58,7 +69,9 @@ COUNCIL_TRIGGER_KINDS = {
     "CHAINED_ANCHOR_STALL",
     "MICRO_STEP_DEADLOCK",
     "EVAL_OVERHEAD_HIGH",
-    "GPU_DUTY_LOW",
+    "SCREEN_OVERFIT_ALARM",
+    "VALUE_CALIBRATION_DRIFT",
+    "LEARNING_VELOCITY_STALL",
 }
 MANAGED_WORKER_PREFIX = "civ5-rl-"
 MANAGED_WORKER_PREFIXES = ("civ5-rl-", "fc-rl-spot-")
@@ -79,6 +92,7 @@ class HarnessConfig:
     budget_state_path: Optional[Path] = None
     budget_halt_lock_path: Optional[Path] = None
     self_profile_path: Optional[Path] = None
+    dashboard_md_path: Optional[Path] = None
     hypotheses_path: Path = Path("/home/guido/civ/experiments/hypotheses.jsonl")
     state_path: Path = Path("/home/guido/civ/runs/harness_watchdog_state.json")
     decisions_path: Path = Path("/home/guido/civ/runs/harness_decisions.jsonl")
@@ -107,7 +121,15 @@ class HarnessConfig:
     structural_pivot_cooldown_min: float = 90.0
     gate_defer_max_min: float = 45.0
     auto_revive_cooldown_min: float = 15.0
+    auto_revive_startup_grace_sec: float = 300.0
+    daemon_started_ts: Optional[float] = None
     self_profile_interval_sec: float = 6 * 3600.0
+    civ_investigator_interval_min: float = 90.0
+    referee_audit_interval_min: float = 60.0
+    screen_overfit_gap_pp: float = -8.0
+    min_val_ev: float = 0.15
+    min_cap_risk_auroc: float = 0.75
+    velocity_stall_spend_usd: float = 5.0
 
     def __post_init__(self) -> None:
         if self.outcomes_path is None:
@@ -122,6 +144,8 @@ class HarnessConfig:
             self.budget_halt_lock_path = self.claims_dir.parent / "BUDGET_HALT.lock"
         if self.self_profile_path is None:
             self.self_profile_path = self.state_path.parent / "self_profile_latest.md"
+        if self.dashboard_md_path is None:
+            self.dashboard_md_path = self.ledger_path.parent / "lab_velocity_dashboard.md"
 
 
 @dataclasses.dataclass
@@ -162,6 +186,15 @@ class LabSnapshot:
     active_duty_polls: int = 0
     recent_eval_waste_samples: int = 0
     vm_machine_types: Dict[str, str] = dataclasses.field(default_factory=dict)
+    # Point-8 Learning-Velocity & Standing Role fields
+    screen_virgin_gap_pp: Optional[float] = None
+    screen_virgin_gap_samples: int = 0
+    heldout_val_ev: Optional[float] = None
+    heldout_cap_risk_auroc: Optional[float] = None
+    confirmed_improvements: int = 0
+    spend_since_last_confirmed_usd: float = 0.0
+    causal_cf_count: int = 0
+    cpp_policy_diff_hash: str = ""
 
 
 def _classify_ledger_row(rec: Dict[str, Any]) -> str:
@@ -228,11 +261,199 @@ def _extract_optional_float(rec: Dict[str, Any], *keys: str) -> Optional[float]:
 def _is_frozen_ref_record(rec: Dict[str, Any]) -> bool:
     anchor = str(rec.get("anchor_mode", "") or "").strip().lower()
     pfam = str(rec.get("paradigm_family", "") or "").strip().lower()
-    return ("frozen_ref" in anchor) or (pfam == "offline_1step_frozen_ref") or ("frozen_ref" in pfam)
+    if "frozen_ref" in anchor or pfam == "offline_1step_frozen_ref" or "frozen_ref" in pfam:
+        return True
+    if pfam == "offline_smdp_vgs" and "moving" not in anchor and "online" not in anchor and "dual" not in anchor:
+        cand = str(rec.get("candidate", "") or "").lower()
+        if "movprev" not in cand and "moving" not in cand:
+            return True
+    return False
 
 
-def parse_ledger(ledger_path: Path, now_ts: Optional[float] = None) -> Dict[str, Any]:
-    """Read runs/lab_velocity_ledger.jsonl with strict gate typing, est_usd/wall_s support & deduplication."""
+def _normalize_seed_panel_key(raw: Any) -> str:
+    """Extract canonical `START_END` seed panel signature (e.g. `912201_912236`) from panel/wave strings."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    m = re.search(r"(\d{6})(?:\.\.|[_-])(\d{6})", s)
+    if m:
+        return f"{m.group(1)}_{m.group(2)}"
+    m1 = re.search(r"(\d{6})", s)
+    return m1.group(1) if m1 else ""
+
+
+def _normalize_candidate_stem(raw: Any) -> str:
+    s = str(raw or "").strip().lower()
+    for suf in ("_exact_v25_virgin", "_exact_v25", "_virgin", "_v25", "_v24", "_v23"):
+        if s.endswith(suf):
+            s = s[: -len(suf)]
+    return s
+
+
+def _load_candidate_queue_index(
+    queue_path: Optional[Path] = None,
+    outcomes_path: Optional[Path] = None,
+) -> Dict[str, Dict[str, Dict[str, Any]]]:
+    """Index candidate metadata (`paradigm_family`, `anchor_mode`, `val_mean_sub_kl`, `mechanism_tag`)
+    from `runs/candidates.jsonl`, `runs/taste_outcomes.jsonl`, and `runs/online_rl/*/manifest.json`
+    to backfill legacy ledger gate rows (eliminating `kl=None / family=''` blindness)."""
+    idx: Dict[str, Dict[str, Dict[str, Any]]] = {
+        "by_id": {},
+        "by_stem": {},
+        "by_ckpt": {},
+        "by_sha": {},
+        "by_panel": {},
+    }
+
+    def _merge(bucket: str, key: str, meta: Dict[str, Any]) -> None:
+        if not key:
+            return
+        cur = dict(idx[bucket].get(key, {}))
+        for fk, fv in meta.items():
+            if fv not in ("", None):
+                cur[fk] = fv
+        idx[bucket][key] = cur
+
+    sources: List[Path] = []
+    if queue_path is not None and queue_path.exists():
+        sources.append(queue_path)
+    if outcomes_path is not None and outcomes_path.exists():
+        sources.append(outcomes_path)
+    for src_path in sources:
+        for raw in src_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                rec = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            sm = rec.get("screen_metrics") if isinstance(rec.get("screen_metrics"), dict) else {}
+            vkl = _extract_optional_float(rec, "val_mean_sub_kl", "mean_sub_kl")
+            if vkl is None:
+                vkl = _extract_optional_float(sm, "val_mean_sub_kl", "mean_sub_kl")
+            meta = {
+                "paradigm_family": str(rec.get("paradigm_family", "") or "").strip(),
+                "anchor_mode": str(rec.get("anchor_mode", "") or sm.get("anchor_mode", "") or "").strip(),
+                "val_mean_sub_kl": vkl,
+                "mechanism_tag": str(rec.get("mechanism_tag", "") or "").strip(),
+            }
+            if not any(v not in ("", None) for v in meta.values()):
+                continue
+
+            cid = str(rec.get("candidate_id", "") or "").strip()
+            _merge("by_id", cid, meta)
+            _merge("by_stem", _normalize_candidate_stem(cid), meta)
+            ckpt_p = str(rec.get("checkpoint_path", "") or "").strip()
+            if ckpt_p:
+                stem = Path(ckpt_p).stem
+                _merge("by_ckpt", stem, meta)
+                _merge("by_stem", _normalize_candidate_stem(stem), meta)
+            sha = str(rec.get("checkpoint_sha256", "") or "").strip()
+            if sha:
+                _merge("by_sha", sha[:16], meta)
+            sp = _normalize_seed_panel_key(rec.get("seed_panel", ""))
+            _merge("by_panel", sp, meta)
+
+    # Also index runs/online_rl/*/manifest.json (if present alongside queue_path/outcomes_path)
+    runs_dir = (
+        queue_path.parent
+        if queue_path is not None
+        else (outcomes_path.parent if outcomes_path is not None else None)
+    )
+    if runs_dir is not None and (runs_dir / "online_rl").is_dir():
+        for mf in (runs_dir / "online_rl").glob("*/manifest.json"):
+            try:
+                mdata = json.loads(mf.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(mdata, dict):
+                continue
+            lineage_id = str(mdata.get("lineage_id", mf.parent.name) or mf.parent.name).strip()
+            anchor = str(mdata.get("anchor_mode", "") or "").strip()
+            vkl = _extract_optional_float(mdata, "val_mean_sub_kl", "mean_sub_kl")
+            iters = mdata.get("iterations") if isinstance(mdata.get("iterations"), list) else []
+            if vkl is None and iters:
+                for it in reversed(iters):
+                    if isinstance(it, dict):
+                        vkl = _extract_optional_float(it, "val_mean_sub_kl", "mean_sub_kl")
+                        if vkl is not None:
+                            break
+            meta = {
+                "paradigm_family": normalize_paradigm_family("", anchor_mode=anchor, candidate_id=lineage_id),
+                "anchor_mode": anchor,
+                "val_mean_sub_kl": vkl,
+                "mechanism_tag": lineage_id,
+            }
+            _merge("by_id", lineage_id, meta)
+            _merge("by_stem", _normalize_candidate_stem(lineage_id), meta)
+    return idx
+
+
+def _backfill_gate_record(
+    rec: Dict[str, Any],
+    cand_index: Optional[Dict[str, Dict[str, Dict[str, Any]]]],
+) -> Dict[str, Any]:
+    """Return a copy of a virgin/replication gate ledger row with missing telemetry backfilled
+    and `paradigm_family` strictly normalized to the canonical <=8 coarse enum."""
+    out = dict(rec)
+    matched: Dict[str, Any] = {}
+    if cand_index:
+        cand_str = str(out.get("candidate", "") or "").strip()
+        lookups = (
+            ("by_id", cand_str),
+            ("by_stem", _normalize_candidate_stem(cand_str)),
+            ("by_ckpt", Path(str(out.get("checkpoint", "") or "")).stem if out.get("checkpoint") else ""),
+            ("by_sha", str(out.get("checkpoint_sha256", "") or "").strip()[:16]),
+            ("by_panel", _normalize_seed_panel_key(out.get("seed_panel") or out.get("panel_id") or out.get("wave_id"))),
+        )
+        for bucket, key in lookups:
+            if not key:
+                continue
+            hit = cand_index.get(bucket, {}).get(key)
+            if hit:
+                for fk, fv in hit.items():
+                    if fk not in matched and fv not in ("", None):
+                        matched[fk] = fv
+    for fk in ("paradigm_family", "anchor_mode", "mechanism_tag"):
+        if not str(out.get(fk, "") or "").strip() and matched.get(fk):
+            out[fk] = matched[fk]
+    if _extract_optional_float(out, "val_mean_sub_kl", "mean_sub_kl") is None and matched.get("val_mean_sub_kl") is not None:
+        out["val_mean_sub_kl"] = matched["val_mean_sub_kl"]
+
+    # Always normalize paradigm_family into <=8 canonical coarse families (never free-text or empty!)
+    norm_pfam = normalize_paradigm_family(
+        str(out.get("paradigm_family", "") or ""),
+        mechanism_tag=str(out.get("mechanism_tag", "") or ""),
+        anchor_mode=str(out.get("anchor_mode", "") or ""),
+        candidate_id=str(out.get("candidate", "") or out.get("wave_id", "") or ""),
+    )
+    if norm_pfam:
+        out["paradigm_family"] = norm_pfam
+
+    # Infer unambiguous anchor_mode when still blank
+    if not str(out.get("anchor_mode", "") or "").strip():
+        cand_lo = str(out.get("candidate", "") or "").lower()
+        if "dual_anchor" in cand_lo or out.get("paradigm_family") == "online_dual_anchor":
+            out["anchor_mode"] = "dual_anchor"
+        elif "movprev" in cand_lo or "moving_prev" in cand_lo or out.get("paradigm_family") == "online_moving_prev":
+            out["anchor_mode"] = "moving_prev"
+        elif "armd" in cand_lo or "frozen_ref" in cand_lo or "sub12lock" in cand_lo or "tightkl" in cand_lo:
+            out["anchor_mode"] = "frozen_ref"
+    return out
+
+
+def parse_ledger(
+    ledger_path: Path,
+    now_ts: Optional[float] = None,
+    *,
+    queue_path: Optional[Path] = None,
+    outcomes_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Read runs/lab_velocity_ledger.jsonl with strict gate typing, est_usd/wall_s support,
+    candidate/taste telemetry backfill, & deduplication."""
     now_ts = time.time() if now_ts is None else now_ts
     empty: Dict[str, Any] = {
         "total_virgin_gates": 0,
@@ -250,9 +471,18 @@ def parse_ledger(ledger_path: Path, now_ts: Optional[float] = None) -> Dict[str,
         "mean_eval_waste_frac": None,
         "recent_eval_waste_samples": 0,
         "recent_virgin_gates": [],
+        "confirmed_improvements": 0,
+        "spend_since_last_confirmed_usd": 0.0,
+        "causal_cf_count": 0,
+        "screen_virgin_gap_pp": None,
+        "screen_virgin_gap_samples": 0,
+        "heldout_val_ev": None,
+        "heldout_cap_risk_auroc": None,
     }
     if not ledger_path.exists():
         return empty
+
+    cand_index = _load_candidate_queue_index(queue_path=queue_path, outcomes_path=outcomes_path) if (queue_path or outcomes_path) else None
 
     records: List[Dict[str, Any]] = []
     for raw in ledger_path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -271,19 +501,37 @@ def parse_ledger(ledger_path: Path, now_ts: Optional[float] = None) -> Dict[str,
     dedup_gates: Dict[Tuple[str, str], Dict[str, Any]] = {}
     gate_order: List[Tuple[str, str]] = []
     fast_screens: List[Dict[str, Any]] = []
+    causal_cf_rows: List[Dict[str, Any]] = []
     val_kls: List[float] = []
     waste_fracs: List[float] = []
     chained_advances_24h = 0
     last_promo_ts: Optional[float] = None
     first_ts: Optional[float] = None
+    spend_since_last_confirmed = 0.0
+    screen_deltas_by_stem: Dict[str, float] = {}
+    screen_virgin_gaps: List[float] = []
+    latest_val_ev: Optional[float] = None
+    latest_cap_auroc: Optional[float] = None
 
     for rec in records:
         cost = _extract_ledger_cost_usd(rec)
         total_spend += cost
+        spend_since_last_confirmed += cost
         total_wall_minutes += _extract_ledger_wall_minutes(rec)
         ts = _extract_timestamp(rec)
         if ts is not None:
             first_ts = ts if first_ts is None else min(first_ts, ts)
+
+        cls = _classify_ledger_row(rec)
+        if cls in EXPLICIT_GATE_TYPES:
+            rec = _backfill_gate_record(rec, cand_index)
+
+        ev_v = _extract_optional_float(rec, "val_ev", "val_explained_variance", "heldout_val_ev")
+        if ev_v is not None:
+            latest_val_ev = ev_v
+        auroc_v = _extract_optional_float(rec, "cap_risk_auroc", "heldout_cap_risk_auroc")
+        if auroc_v is not None:
+            latest_cap_auroc = auroc_v
 
         vkl = _extract_optional_float(rec, "val_mean_sub_kl", "mean_sub_kl")
         if vkl is not None:
@@ -298,15 +546,60 @@ def parse_ledger(ledger_path: Path, now_ts: Optional[float] = None) -> Dict[str,
         if wfrac is not None:
             waste_fracs.append(wfrac)
 
-        cls = _classify_ledger_row(rec)
-        if cls == "fast_screen":
+        if cls == "causal_cf":
+            causal_cf_rows.append(rec)
+        elif cls == "fast_screen":
             fast_screens.append(rec)
+            s_delta = _extract_optional_float(rec, "screen_delta_pp", "prince_delta_pp")
+            if s_delta is None and isinstance(rec.get("counts"), dict):
+                pnw = rec["counts"].get("prince_net_wins")
+                p_n = ((rec.get("unassisted_official_wins") or {}).get("Prince") or {}).get("n_games", 18)
+                if pnw is not None and p_n:
+                    s_delta = 100.0 * float(pnw) / float(p_n)
+            if s_delta is not None:
+                stem = _normalize_candidate_stem(rec.get("candidate", ""))
+                if stem:
+                    screen_deltas_by_stem[stem] = float(s_delta)
         elif cls in EXPLICIT_GATE_TYPES:
             key = (str(rec.get("candidate", "")), str(rec.get("wave_id", "")))
             if key not in dedup_gates:
                 gate_order.append(key)
             dedup_gates[key] = rec
+            v_delta = _extract_optional_float(rec, "virgin_delta_pp")
+            s_delta = _extract_optional_float(rec, "screen_delta_pp")
+            if v_delta is not None and s_delta is not None:
+                screen_virgin_gaps.append(float(v_delta) - float(s_delta))
+            else:
+                stem = _normalize_candidate_stem(rec.get("candidate", ""))
+                if stem and stem in screen_deltas_by_stem:
+                    p_cand = _extract_optional_float(rec, "prince_wins")
+                    p_champ = _extract_optional_float(rec, "champion_prince_wins")
+                    if p_cand is not None and p_champ is not None:
+                        p_denom = _extract_optional_float(rec, "n_seeds")
+                        if p_denom is None or p_denom <= 0:
+                            uw = rec.get("unassisted_official_wins") if isinstance(rec.get("unassisted_official_wins"), dict) else {}
+                            p_denom = _extract_optional_float(uw.get("Prince") or {}, "n_games")
+                        p_denom = float(p_denom) if (p_denom is not None and p_denom > 0) else 36.0
+                        est_v_delta = 100.0 * (float(p_cand) - float(p_champ)) / p_denom
+                        screen_virgin_gaps.append(est_v_delta - screen_deltas_by_stem[stem])
+                    else:
+                        nw = _extract_optional_float(rec, "net_wins", "net_additional_wins")
+                        if nw is not None:
+                            n_games_tot = _extract_optional_float(rec, "n_games")
+                            if n_games_tot is not None and n_games_tot > 0:
+                                denom = max(1.0, float(n_games_tot) / 2.0)
+                            else:
+                                uw = rec.get("unassisted_official_wins") if isinstance(rec.get("unassisted_official_wins"), dict) else {}
+                                uw_n = sum(
+                                    float((v or {}).get("n_games", 0) or 0)
+                                    for v in uw.values()
+                                    if isinstance(v, dict)
+                                )
+                                denom = uw_n if uw_n > 0 else 36.0
+                            est_v_delta = 100.0 * float(nw) / denom
+                            screen_virgin_gaps.append(est_v_delta - screen_deltas_by_stem[stem])
             if bool(rec.get("confirmed_improvement")) or bool(rec.get("promoted")):
+                spend_since_last_confirmed = 0.0
                 if ts is not None:
                     last_promo_ts = ts if last_promo_ts is None else max(last_promo_ts, ts)
                     if ts >= now_ts - TELEMETRY_RING_WINDOW_SEC:
@@ -381,9 +674,20 @@ def parse_ledger(ledger_path: Path, now_ts: Optional[float] = None) -> Dict[str,
         for r in virgin_gates[-8:]
     ]
 
+    confirmed_count = len(virgin_gates) - failed_gates
+    recent_gaps = screen_virgin_gaps[-5:]
+    mean_gap_pp = round(sum(recent_gaps) / len(recent_gaps), 2) if recent_gaps else None
+
     return {
         "total_virgin_gates": len(virgin_gates),
         "failed_virgin_gates": failed_gates,
+        "confirmed_improvements": confirmed_count,
+        "spend_since_last_confirmed_usd": round(spend_since_last_confirmed, 4),
+        "causal_cf_count": len(causal_cf_rows),
+        "screen_virgin_gap_pp": mean_gap_pp,
+        "screen_virgin_gap_samples": len(recent_gaps),
+        "heldout_val_ev": latest_val_ev,
+        "heldout_cap_risk_auroc": latest_cap_auroc,
         "recent_zero_promo_streak": streak,
         "minutes_since_last_promotion": mins_since_promo,
         "screens_per_hr": round(screens_per_hr, 2),
@@ -923,29 +1227,67 @@ def evaluate_triggers(
                 ),
             })
 
-        # GPU_DUTY_LOW (priority 4)
-        ring_cpu, ring_gpu, ring_l4, ring_polls = _compute_duty_from_ring(state.get("telemetry_ring", []))
-        eff_gpu_duty = snap.gpu_duty_pct if snap.gpu_duty_pct is not None else ring_gpu
-        eff_l4_duty = snap.l4_duty_pct if snap.l4_duty_pct is not None else ring_l4
-        eff_active_polls = snap.active_duty_polls if snap.active_duty_polls > 0 else ring_polls
-        gpu_low = eff_gpu_duty is not None and eff_gpu_duty < 0.35 and eff_active_polls >= 12
-        l4_idle = (
-            eff_l4_duty is not None
-            and eff_l4_duty == 0.0
-            and eff_active_polls >= 18
-            and len(snap.running_cpu_vms) >= 4
-        )
-        if gpu_low or l4_idle:
+        # SCREEN_OVERFIT_ALARM (priority 2 — replaces blind utilization busywork)
+        if (
+            snap.screen_virgin_gap_pp is not None
+            and snap.screen_virgin_gap_pp < cfg.screen_overfit_gap_pp
+        ):
             triggers.append({
-                "kind": "GPU_DUTY_LOW",
-                "priority": 4,
+                "kind": "SCREEN_OVERFIT_ALARM",
+                "priority": 2,
+                "defer_tmux": defer_tmux_for_gate,
+                "action_priority": "P0",
+                "action_category": "PARADIGM",
+                "reason": (
+                    f"Screen-vs-virgin overfit alarm: rolling (virgin - screen) gap = {snap.screen_virgin_gap_pp:+.2f}pp "
+                    f"(< {cfg.screen_overfit_gap_pp:+.1f}pp across {snap.screen_virgin_gap_samples} paired gates). "
+                    "Audit screen-cache baseline bias and refresh screening seeds before more GPU spend!"
+                ),
+            })
+
+        # VALUE_CALIBRATION_DRIFT (priority 2)
+        val_ev_bad = snap.heldout_val_ev is not None and snap.heldout_val_ev < cfg.min_val_ev
+        auroc_bad = snap.heldout_cap_risk_auroc is not None and snap.heldout_cap_risk_auroc < cfg.min_cap_risk_auroc
+        if val_ev_bad or auroc_bad:
+            triggers.append({
+                "kind": "VALUE_CALIBRATION_DRIFT",
+                "priority": 2,
+                "defer_tmux": defer_tmux_for_gate,
+                "action_priority": "P0",
+                "action_category": "PARADIGM",
+                "reason": (
+                    f"Held-out value calibration drift: val_EV={snap.heldout_val_ev} (min {cfg.min_val_ev}), "
+                    f"cap_risk_auroc={snap.heldout_cap_risk_auroc} (min {cfg.min_cap_risk_auroc}). "
+                    "Fix value target support / held-out critic calibration before next RL iteration!"
+                ),
+            })
+
+        # LEARNING_VELOCITY_STALL (inside shared STRUCTURAL_PIVOT_ATTEMPT cooldown — prevents hourly council spam!)
+        zero_imp_per_5usd = (
+            snap.spend_since_last_confirmed_usd >= cfg.velocity_stall_spend_usd
+            and snap.confirmed_improvements == 0
+        )
+        missing_causal_backing = (
+            snap.total_virgin_gates >= 3
+            and snap.causal_cf_count == 0
+            and snap.spend_since_last_confirmed_usd >= cfg.velocity_stall_spend_usd
+        )
+        stall_cd_sec = max(cfg.structural_pivot_cooldown_min, cfg.council_backstop_min) * 60.0
+        if (
+            (not has_overdue_p0)
+            and (zero_imp_per_5usd or missing_causal_backing)
+            and can_fire("LEARNING_VELOCITY_STALL", custom_cooldown_sec=stall_cd_sec)
+        ):
+            triggers.append({
+                "kind": "LEARNING_VELOCITY_STALL",
+                "priority": 3,
                 "defer_tmux": defer_tmux_for_gate,
                 "action_priority": "P1",
-                "action_category": "SYSTEMS",
+                "action_category": "PARADIGM",
                 "reason": (
-                    f"GPU duty low over {eff_active_polls} active polls: gpu_duty={eff_gpu_duty}, "
-                    f"l4_duty={eff_l4_duty}, running_cpu={len(snap.running_cpu_vms)}, "
-                    f"unclaimed_idle_gpu={snap.unclaimed_idle_gpu_vms}."
+                    f"Learning-velocity stall: ${snap.spend_since_last_confirmed_usd:.2f} spent with "
+                    f"{snap.confirmed_improvements} confirmed improvements and {snap.causal_cf_count} causal_cf studies "
+                    f"(threshold: ${cfg.velocity_stall_spend_usd:.0f}/improvement). Run causal counterfactual diagnosis before further GPU spend!"
                 ),
             })
 
@@ -994,20 +1336,49 @@ def evaluate_triggers(
                 "reason": f"{cfg.council_backstop_min:.0f}-minute diagnostic council backstop.",
             })
 
-    # 4. Claim-aware Underutilization alarm (SUPPRESSED while any overdue P0 red-team action exists!)
-    if (
-        (not has_overdue_p0)
-        and snap.active_subagents < cfg.min_active_subagents
-        and len(snap.unclaimed_idle_vms) >= cfg.min_unclaimed_idle_vms
-        and can_fire("UNDERUTILIZATION")
-    ):
+    # 5. Standing Role Periodic Triggers: CIV_INVESTIGATOR_DUE & REFEREE_AUDIT_DUE
+    last_inv_ts = state.get("last_investigator_ts")
+    last_inv_failed = state.get("last_investigator_failed_gates")
+    inv_time_due = (
+        last_inv_ts is not None
+        and (snap.now_ts - float(last_inv_ts)) >= cfg.civ_investigator_interval_min * 60.0
+    )
+    inv_gate_fail_due = (
+        last_inv_failed is not None
+        and snap.failed_virgin_gates > int(last_inv_failed)
+    )
+    if (not gate_running) and (inv_time_due or inv_gate_fail_due) and can_fire("CIV_INVESTIGATOR_DUE", custom_cooldown_sec=45 * 60.0):
         triggers.append({
-            "kind": "UNDERUTILIZATION",
-            "priority": 5,
+            "kind": "CIV_INVESTIGATOR_DUE",
+            "priority": 3,
             "reason": (
-                f"Only {snap.active_subagents} active research subagent(s) (target >= {cfg.min_active_subagents}) "
-                f"while {len(snap.unclaimed_idle_vms)} UNCLAIMED Spot CPU VMs sit idle "
-                f"(active leases={len(snap.active_claims)}, tasks={snap.active_tasks})."
+                f"Standing Civ V Gameplay Investigator due "
+                f"(periodic={inv_time_due}, new_failed_gate={inv_gate_fail_due}; zero-GPU 3-model loss forensics)."
+            ),
+        })
+
+    last_ref_ts = state.get("last_referee_ts")
+    last_ref_gates = state.get("last_referee_virgin_gates")
+    last_ref_cpp = str(state.get("last_referee_cpp_hash", "") or "")
+    audited_running = set(str(x) for x in state.get("referee_audited_running_gates", []))
+    ref_cpp_changed = bool(snap.cpp_policy_diff_hash) and (snap.cpp_policy_diff_hash != last_ref_cpp)
+    ref_post_gate = last_ref_gates is not None and snap.total_virgin_gates > int(last_ref_gates)
+    ref_pre_gate = last_ref_gates is not None and any(
+        str(g.get("candidate_id", "")) not in audited_running
+        for g in snap.running_gates
+        if g.get("candidate_id")
+    )
+    ref_time_due = (
+        last_ref_ts is not None
+        and (snap.now_ts - float(last_ref_ts)) >= cfg.referee_audit_interval_min * 60.0
+    )
+    if (ref_cpp_changed or ref_post_gate or ref_pre_gate or ref_time_due) and can_fire("REFEREE_AUDIT_DUE", custom_cooldown_sec=15 * 60.0):
+        triggers.append({
+            "kind": "REFEREE_AUDIT_DUE",
+            "priority": 2,
+            "reason": (
+                f"Independent Referee audit due (cpp_diff={ref_cpp_changed}, pre_gate={ref_pre_gate}, "
+                f"post_gate={ref_post_gate}, periodic={ref_time_due})."
             ),
         })
 
@@ -1029,7 +1400,7 @@ def build_council_evidence_bundle(
 
     taste_digest = format_taste_digest(cfg.outcomes_path, cfg.hypotheses_path, stats=taste_stats)
     taste_brief = format_taste_memory_brief(cfg.hypotheses_path)
-    ledger_info = parse_ledger(cfg.ledger_path, now_ts=snap.now_ts)
+    ledger_info = parse_ledger(cfg.ledger_path, now_ts=snap.now_ts, queue_path=cfg.queue_path, outcomes_path=cfg.outcomes_path)
     open_actions = list_redteam_actions(cfg.actions_path, states=("OPEN", "IN_PROGRESS"))
 
     lines = [
@@ -1217,10 +1588,15 @@ def format_intervention_message(
         peer_list = ", ".join(f"{k}={v}" for k, v in sorted(peer_files.items()))
         peer_note = f" READ 3-LENS PEER CRITIQUE(S) FIRST: {peer_list} — claim/verify or falsify each action in runs/redteam_actions.jsonl. "
 
-    if has_overdue_p0 and not needs_council:
+    if any(t["kind"] == "REFEREE_P0_BLOCKER" for t in triggers):
+        action_tail = (
+            "STOP — REFEREE P0 BLOCKER DETECTED! Read runs/referee_audit_latest.md and claim/fix every P0 action "
+            "in runs/redteam_actions.jsonl BEFORE launching the next GPU wave!"
+        )
+    elif has_overdue_p0 and not needs_council:
         action_tail = (
             "Claim overdue P0 actions in runs/redteam_actions.jsonl (scripts/fc_lab_coord.py action-claim -> action-verify|action-falsify) "
-            "before launching further offline_1step_frozen_ref candidates!"
+            "before launching further frozen-ref waves!"
         )
     elif needs_council:
         action_tail = (
@@ -1272,6 +1648,54 @@ def _run_cmd(cmd: Sequence[str], timeout: int = 20) -> str:
         return ""
 
 
+def _collect_cpp_policy_diff_hash(repo_dir: Path) -> str:
+    if not (repo_dir / ".git").exists():
+        return ""
+    diff = _run_cmd(["git", "-C", str(repo_dir), "diff", "HEAD", "--", "cpp/policy/"], timeout=10)
+    if not diff.strip():
+        return ""
+    return hashlib.sha256(diff.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def _collect_latest_heldout_calibration(repo_dir: Path) -> Tuple[Optional[float], Optional[float]]:
+    online_dir = repo_dir / "runs" / "online_rl"
+    if not online_dir.is_dir():
+        return (None, None)
+    m_files = sorted(
+        [p for p in online_dir.glob("*/iter_*/metrics.json") if p.is_file()],
+        key=lambda p: _safe_mtime(p),
+        reverse=True,
+    )
+    for mp in m_files[:3]:
+        try:
+            data = json.loads(mp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        ov = data.get("offline_val") if isinstance(data.get("offline_val"), dict) else {}
+        le = data.get("last_epoch") if isinstance(data.get("last_epoch"), dict) else {}
+        val_ev = None
+        for src in (ov, data, le):
+            val_ev = _extract_optional_float(src, "val_explained_variance", "val_ev", "heldout_val_ev")
+            if val_ev is not None:
+                break
+        auroc = None
+        for src in (ov, data, le):
+            auroc = _extract_optional_float(
+                src,
+                "val_cap_risk_auroc",
+                "val_cap_risk_20t_auroc",
+                "cap_risk_auroc",
+                "heldout_cap_risk_auroc",
+            )
+            if auroc is not None:
+                break
+        if val_ev is not None or auroc is not None:
+            return (val_ev, auroc)
+    return (None, None)
+
+
 def _collect_git_behind_count(repo_dir: Path) -> int:
     if not (repo_dir / ".git").exists():
         return 0
@@ -1315,7 +1739,7 @@ def _collect_eval_waste_metrics(repo_dir: Path, ledger: Dict[str, Any]) -> Tuple
 
 def collect_live_snapshot(cfg: HarnessConfig) -> LabSnapshot:
     now_ts = time.time()
-    ledger = parse_ledger(cfg.ledger_path, now_ts=now_ts)
+    ledger = parse_ledger(cfg.ledger_path, now_ts=now_ts, queue_path=cfg.queue_path, outcomes_path=cfg.outcomes_path)
     claims = list_active_claims(cfg.claims_dir, now_ts=now_ts, purge_expired=True)
     queue_summary = summarize_candidate_queue(cfg.queue_path)
     pane_text = _run_cmd(["tmux", "capture-pane", "-t", cfg.tmux_session, "-p", "-S", "-45"])
@@ -1371,6 +1795,10 @@ def collect_live_snapshot(cfg: HarnessConfig) -> LabSnapshot:
     mean_waste, waste_samples = _collect_eval_waste_metrics(cfg.repo_dir, ledger)
     overdue_p0 = get_overdue_p0_actions(cfg.actions_path, now_ts=now_ts)
     git_behind = _collect_git_behind_count(cfg.repo_dir)
+    cpp_diff_hash = _collect_cpp_policy_diff_hash(cfg.repo_dir)
+    cal_val_ev, cal_auroc = _collect_latest_heldout_calibration(cfg.repo_dir)
+    eff_val_ev = ledger["heldout_val_ev"] if ledger["heldout_val_ev"] is not None else cal_val_ev
+    eff_auroc = ledger["heldout_cap_risk_auroc"] if ledger["heldout_cap_risk_auroc"] is not None else cal_auroc
 
     return LabSnapshot(
         now_ts=now_ts,
@@ -1409,6 +1837,14 @@ def collect_live_snapshot(cfg: HarnessConfig) -> LabSnapshot:
         active_duty_polls=active_polls,
         recent_eval_waste_samples=waste_samples,
         vm_machine_types=vm_machine_types,
+        screen_virgin_gap_pp=ledger["screen_virgin_gap_pp"],
+        screen_virgin_gap_samples=int(ledger["screen_virgin_gap_samples"]),
+        heldout_val_ev=eff_val_ev,
+        heldout_cap_risk_auroc=eff_auroc,
+        confirmed_improvements=int(ledger["confirmed_improvements"]),
+        spend_since_last_confirmed_usd=float(ledger["spend_since_last_confirmed_usd"]),
+        causal_cf_count=int(ledger["causal_cf_count"]),
+        cpp_policy_diff_hash=cpp_diff_hash,
     )
 
 
@@ -1436,6 +1872,21 @@ def inject_tmux_message(tmux_session: str, message: str, timeout: int = 10) -> N
                 os.unlink(tmp_path)
             except OSError:
                 pass
+
+
+def _tmux_pane_recently_active(tmux_session: str, now_ts: float, grace_sec: float = 300.0) -> bool:
+    """Return True if tmux reports window_activity within the last `grace_sec` seconds."""
+    raw = _run_cmd(
+        ["tmux", "display-message", "-p", "-t", tmux_session, "#{window_activity}"],
+        timeout=5,
+    ).strip()
+    if raw.isdigit():
+        try:
+            act_ts = float(int(raw))
+            return (now_ts - act_ts) < float(grace_sec)
+        except ValueError:
+            return False
+    return False
 
 
 def tmux_session_alive(tmux_session: str) -> bool:
@@ -1762,8 +2213,8 @@ def revive_tmux_civ_session(
 
     resume_prompt = (
         "/goal Auto-revived by harness-watchdog after previous session exited unexpectedly. "
-        "Read ~/REMOTE_HANDOFF.md, docs/controller_harness.md, runs/taste_scorecard.md, "
-        "runs/candidates.jsonl, and experiments/hypotheses.jsonl immediately. "
+        "Read UPGRADE_RESUME_BRIEF_20261209.md, ~/REMOTE_HANDOFF.md, docs/controller_harness.md, "
+        "runs/taste_scorecard.md, runs/candidates.jsonl, and experiments/hypotheses.jsonl immediately. "
         "Resume the highest-priority in-flight work (screen/virgin-gate any ready checkpoints, "
         "drain queued promotions first, keep 4-6 parallel tracks on Model='inherit' -> Gemini 4 Neon high, "
         "atomic fc_lab_coord.py VM claims, unconditional finally: VM auto-stop, and $20 budget reserve floor)."
@@ -2016,6 +2467,8 @@ def run_once(
     delete_vm_fn: Optional[Callable[[HarnessConfig, str], bool]] = None,
     send_esc_fn: Optional[Callable[[str], bool]] = None,
     kill_session_fn: Optional[Callable[[str], bool]] = None,
+    investigator_fn: Optional[Callable[[HarnessConfig, LabSnapshot], Dict[str, Any]]] = None,
+    referee_fn: Optional[Callable[[HarnessConfig, LabSnapshot], Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     if not dry_run and snapshot_fn is None:
         alive = (session_alive_fn or tmux_session_alive)(cfg.tmux_session)
@@ -2027,7 +2480,7 @@ def run_once(
             st = _load_state(cfg.state_path)
             last_revive = float(st.get("last_fired", {}).get("AUTO_REVIVE", 0.0) or 0.0)
             stopped_orphans = (cleanup_orphans_fn or stop_unclaimed_running_workers)(cfg)
-            ledger_now = parse_ledger(cfg.ledger_path, now_ts=now_ts)
+            ledger_now = parse_ledger(cfg.ledger_path, now_ts=now_ts, queue_path=cfg.queue_path, outcomes_path=cfg.outcomes_path)
             dead_running_gpu = [
                 v for v in stopped_orphans
                 if any(tok in v.lower() for tok in ("learner", "gpu", "a100", "l4"))
@@ -2069,7 +2522,24 @@ def run_once(
                 budget_halted=budget_blocked,
             )
             revived = False
-            if (not budget_blocked) and (now_ts - last_revive) >= cfg.auto_revive_cooldown_min * 60.0:
+            started_ts = (
+                cfg.daemon_started_ts
+                if cfg.daemon_started_ts is not None
+                else st.get("watchdog_started_ts")
+            )
+            in_startup_grace = (
+                started_ts is not None
+                and (now_ts - float(started_ts)) < float(cfg.auto_revive_startup_grace_sec)
+            )
+            if in_startup_grace:
+                _append_decision(cfg.decisions_path, {
+                    "ts": now_ts,
+                    "event": "WATCHDOG_AUTO_REVIVE_SUPPRESSED_STARTUP_GRACE",
+                    "stopped_orphans": stopped_orphans,
+                    "elapsed_since_startup_sec": round(now_ts - float(started_ts), 1),
+                    "grace_sec": float(cfg.auto_revive_startup_grace_sec),
+                })
+            elif (not budget_blocked) and (now_ts - last_revive) >= cfg.auto_revive_cooldown_min * 60.0:
                 revived = (revive_fn or revive_tmux_civ_session)(cfg)
                 if revived:
                     st.setdefault("last_fired", {})["AUTO_REVIVE"] = now_ts
@@ -2210,11 +2680,24 @@ def run_once(
     taste_stats = compute_taste_stats(cfg.outcomes_path)
 
     # Alive-but-frozen civ session detector (30 min default, 60 min while running_gates > 0)
-    if "last_progress_sig" not in state or state.get("last_progress_sig") != progress_sig:
+    # Suppress AUTO_REVIVE / frozen-kill within startup grace (5 min) or when tmux pane is actively working!
+    pane_is_active = bool(parse_tmux_status(snap.pane_tail).get("is_working", False))
+    if (not pane_is_active) and (not dry_run) and (snapshot_fn is None):
+        pane_is_active = _tmux_pane_recently_active(cfg.tmux_session, snap.now_ts, grace_sec=300.0)
+    started_ts_live = (
+        cfg.daemon_started_ts
+        if cfg.daemon_started_ts is not None
+        else state.get("watchdog_started_ts")
+    )
+    in_startup_grace_live = (
+        started_ts_live is not None
+        and (snap.now_ts - float(started_ts_live)) < float(cfg.auto_revive_startup_grace_sec)
+    )
+    if pane_is_active or "last_progress_sig" not in state or state.get("last_progress_sig") != progress_sig:
         state["last_progress_sig"] = progress_sig
         state["last_progress_ts"] = snap.now_ts
         state["frozen_esc_sent"] = False
-    else:
+    elif not in_startup_grace_live:
         freeze_limit_sec = (
             cfg.frozen_pane_with_gate_min * 60.0
             if len(snap.running_gates) > 0
@@ -2327,9 +2810,95 @@ def run_once(
 
     triggers = evaluate_triggers(snap, state, cfg)
     opened_actions: List[Dict[str, Any]] = []
+    investigator_result: Optional[Dict[str, Any]] = None
+    referee_result: Optional[Dict[str, Any]] = None
+
+    # Execute standing Civ V Investigator & Independent Referee when triggered
+    if not dry_run:
+        if any(t["kind"] == "CIV_INVESTIGATOR_DUE" for t in triggers):
+            try:
+                if investigator_fn is not None:
+                    investigator_result = investigator_fn(cfg, snap)
+                else:
+                    investigator_result = run_civ_investigator(cfg.repo_dir, now_ts=snap.now_ts)
+                state["last_investigator_ts"] = snap.now_ts
+                state["last_investigator_failed_gates"] = snap.failed_virgin_gates
+                state.setdefault("last_fired", {})["CIV_INVESTIGATOR_DUE"] = snap.now_ts
+                # Cleanly completed standing Investigator audit needs NO "Replenish..." tmux spam!
+                if investigator_result is not None:
+                    for t in triggers:
+                        if t["kind"] == "CIV_INVESTIGATOR_DUE":
+                            t["handled_silently"] = True
+            except Exception as exc:
+                print(f"[harness-watchdog] WARN: civ_investigator failed: {exc}", file=sys.stderr, flush=True)
+
+        if any(t["kind"] == "REFEREE_AUDIT_DUE" for t in triggers):
+            try:
+                if referee_fn is not None:
+                    referee_result = referee_fn(cfg, snap)
+                else:
+                    referee_result = run_referee_audit(
+                        cfg.repo_dir,
+                        ledger_path=cfg.ledger_path,
+                        outcomes_path=cfg.outcomes_path,
+                        actions_path=cfg.actions_path,
+                        open_p0_actions=True,
+                        now_ts=snap.now_ts,
+                    )
+                state["last_referee_ts"] = snap.now_ts
+                state["last_referee_virgin_gates"] = snap.total_virgin_gates
+                state["last_referee_cpp_hash"] = snap.cpp_policy_diff_hash
+                state.setdefault("last_fired", {})["REFEREE_AUDIT_DUE"] = snap.now_ts
+                state["referee_audited_running_gates"] = [
+                    str(g.get("candidate_id", "")) for g in snap.running_gates if g.get("candidate_id")
+                ]
+            except Exception as exc:
+                print(f"[harness-watchdog] WARN: referee_audit failed: {exc}", file=sys.stderr, flush=True)
+
+        # If Referee detected ANY P0 violation (training/tensor/tactical invariant or Category-C parity),
+        # ensure P0 actions are appended to runs/redteam_actions.jsonl AND inject REFEREE_P0_BLOCKER immediately!
+        # If Referee passed with 0 P0 findings, mark REFEREE_AUDIT_DUE handled_silently (NO "Replenish..." spam!).
+        if isinstance(referee_result, dict):
+            ref_p0 = list(referee_result.get("p0_findings") or referee_result.get("hard_violations") or [])
+            for t in triggers:
+                if t["kind"] == "REFEREE_AUDIT_DUE":
+                    t["handled_silently"] = True
+            if ref_p0:
+                ref_already_opened = list(referee_result.get("opened_actions") or [])
+                if ref_already_opened:
+                    opened_actions.extend(ref_already_opened)
+                else:
+                    for f in ref_p0:
+                        cat = str(f.get("category", "SYSTEMS"))
+                        if cat not in ("SYSTEMS", "PARADIGM", "GAMEPLAY"):
+                            cat = "SYSTEMS"
+                        act = open_redteam_action(
+                            cfg.actions_path,
+                            source="referee_audit",
+                            priority="P0",
+                            category=cat,
+                            finding=f"[{f.get('code', 'REFEREE_P0')}] {f.get('message', '')}",
+                            source_ref=str(referee_result.get("report_md", "runs/referee_audit_latest.md")),
+                            waves_at_open=snap.total_virgin_gates,
+                            now_ts=snap.now_ts,
+                        )
+                        opened_actions.append(act)
+                codes = [str(f.get("code", "P0")) for f in ref_p0]
+                triggers.insert(0, {
+                    "kind": "REFEREE_P0_BLOCKER",
+                    "priority": 1,
+                    "defer_tmux": False,
+                    "action_priority": "P0",
+                    "action_category": "SYSTEMS",
+                    "reason": (
+                        f"Referee detected {len(ref_p0)} P0 violation(s) {codes}: "
+                        f"{ref_p0[0].get('message', '')} — fix BEFORE launching next GPU wave!"
+                    ),
+                })
 
     # Structural-pivot triggers ALWAYS write an OPEN action immediately, even when tmux inject is deferred by running_gates > 0
     if not dry_run:
+        any_pivot_opened = False
         for t in triggers:
             if t["kind"] in STRUCTURAL_PIVOT_TRIGGER_KINDS:
                 act = open_redteam_action(
@@ -2343,9 +2912,15 @@ def run_once(
                     now_ts=snap.now_ts,
                 )
                 opened_actions.append(act)
+                any_pivot_opened = True
+        if any_pivot_opened:
+            state.setdefault("last_fired", {})["STRUCTURAL_PIVOT_ATTEMPT"] = snap.now_ts
 
-    injectable_triggers = [t for t in triggers if not bool(t.get("defer_tmux", False))]
-    deferred_tmux = bool(triggers) and not bool(injectable_triggers)
+    injectable_triggers = [
+        t for t in triggers
+        if not bool(t.get("defer_tmux", False)) and not bool(t.get("handled_silently", False))
+    ]
+    deferred_tmux = bool([t for t in triggers if bool(t.get("defer_tmux", False))]) and not bool(injectable_triggers)
 
     injected = False
     inject_error: Optional[str] = None
@@ -2411,8 +2986,41 @@ def run_once(
                 wrote_decision = True
 
     self_profile_written: Optional[str] = None
+    dashboard_written: Optional[str] = None
     if not dry_run:
         write_taste_scorecard_md(cfg.outcomes_path, cfg.hypotheses_path, cfg.scorecard_md_path, stats=taste_stats)
+        # Auto-render runs/lab_velocity_dashboard.md whenever lab_velocity_ledger.jsonl changes
+        ledger_mtime = _safe_mtime(cfg.ledger_path)
+        prev_dash_mtime = float(state.get("last_dashboard_ledger_mtime", -1.0) or -1.0)
+        if cfg.ledger_path.exists() and (
+            ledger_mtime != prev_dash_mtime
+            or (cfg.dashboard_md_path is not None and not cfg.dashboard_md_path.exists())
+        ):
+            try:
+                ring_cpu, ring_gpu, ring_l4, _ = _compute_duty_from_ring(state.get("telemetry_ring", []))
+                dash_out = write_dashboard_atomic(
+                    cfg.ledger_path,
+                    cfg.dashboard_md_path,
+                    extra_metrics={
+                        "val_ev": snap.heldout_val_ev,
+                        "cap_risk_auroc": snap.heldout_cap_risk_auroc,
+                        "screen_virgin_gap_pp": snap.screen_virgin_gap_pp,
+                        "cpu_duty_pct": snap.cpu_duty_pct if snap.cpu_duty_pct is not None else ring_cpu,
+                        "gpu_duty_pct": snap.gpu_duty_pct if snap.gpu_duty_pct is not None else ring_gpu,
+                        "l4_duty_pct": snap.l4_duty_pct if snap.l4_duty_pct is not None else ring_l4,
+                        "mean_eval_waste_frac": snap.mean_eval_waste_frac,
+                    },
+                )
+                dashboard_written = str(dash_out)
+                state["last_dashboard_ledger_mtime"] = ledger_mtime
+            except Exception as exc:
+                print(f"[harness-watchdog] WARN: dashboard render failed: {exc}", file=sys.stderr, flush=True)
+        # Seed standing-role cursors on live heartbeats (or when a real ledger exists) so periodic schedules arm cleanly
+        if snapshot_fn is None or cfg.ledger_path.exists():
+            state.setdefault("last_investigator_ts", snap.now_ts)
+            state.setdefault("last_investigator_failed_gates", snap.failed_virgin_gates)
+            state.setdefault("last_referee_ts", snap.now_ts)
+            state.setdefault("last_referee_virgin_gates", snap.total_virgin_gates)
         sp_path = run_6h_self_profile(snap, state, cfg, taste_stats=taste_stats, force=False)
         if sp_path is not None:
             self_profile_written = str(sp_path)
@@ -2430,6 +3038,9 @@ def run_once(
         "injected": injected,
         "deferred_tmux": deferred_tmux,
         "opened_actions": opened_actions,
+        "investigator_result": investigator_result,
+        "referee_result": referee_result,
+        "dashboard_path": dashboard_written,
         "skipped_queued": bool(injectable_triggers and snap.has_queued_messages),
         "stopped_orphans": stopped_orphans,
         "force_stopped_vms": force_stopped_vms,
@@ -2466,11 +3077,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         decisions_path=args.decisions,
         tmux_session=args.tmux_session,
         poll_interval_sec=args.poll_sec,
+        daemon_started_ts=(None if args.once else time.time()),
     )
 
     if args.seed_backstop_now and not args.dry_run:
         st = _load_state(cfg.state_path)
-        ledger_now = parse_ledger(cfg.ledger_path)
+        ledger_now = parse_ledger(cfg.ledger_path, queue_path=cfg.queue_path, outcomes_path=cfg.outcomes_path)
         st.setdefault("last_fired", {})["COUNCIL_BACKSTOP"] = time.time()
         st["last_audited_failed_gates"] = ledger_now["failed_virgin_gates"]
         _save_state_atomic(cfg.state_path, st)

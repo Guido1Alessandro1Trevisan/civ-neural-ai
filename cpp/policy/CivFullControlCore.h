@@ -197,6 +197,9 @@ struct Config {
     std::string trace_path;
     uint64_t    seed;
     bool        tactical_substitute;
+    int         tactical_sub_start_turn;
+    int         tactical_sub_end_turn;
+    bool        v23_interface;
 
     Config()
         : full_control_mask(0ULL),
@@ -207,7 +210,16 @@ struct Config {
           replay_script_path(),
           trace_path(),
           seed(0x5EEDFC01ULL),
-          tactical_substitute(false) {}
+          tactical_substitute(false),
+          tactical_sub_start_turn(0),
+          tactical_sub_end_turn(9999),
+          v23_interface(false) {}
+
+    bool IsTacticalSubstituteActive(int turn) const {
+        return tactical_substitute &&
+               turn >= tactical_sub_start_turn &&
+               turn <= tactical_sub_end_turn;
+    }
 
     bool IsSubsystemEnabled(Subsystem sub) const {
         if (!IsValidSubsystem(sub)) {
@@ -340,6 +352,19 @@ inline Config LoadConfigFromEnv() {
                                std::strcmp(tactSubRaw, "0") != 0 &&
                                std::strcmp(tactSubRaw, "false") != 0 &&
                                std::strcmp(tactSubRaw, "FALSE") != 0);
+    const char* tactStartRaw = std::getenv("CIV5_FC_TACTICAL_SUB_START_TURN");
+    if (tactStartRaw != NULL && tactStartRaw[0] != '\0') {
+        cfg.tactical_sub_start_turn = std::atoi(tactStartRaw);
+    }
+    const char* tactEndRaw = std::getenv("CIV5_FC_TACTICAL_SUB_END_TURN");
+    if (tactEndRaw != NULL && tactEndRaw[0] != '\0') {
+        cfg.tactical_sub_end_turn = std::atoi(tactEndRaw);
+    }
+    const char* v23IfaceRaw = std::getenv("CIV5_FC_V23_INTERFACE");
+    cfg.v23_interface = (v23IfaceRaw != NULL && v23IfaceRaw[0] != '\0' &&
+                         std::strcmp(v23IfaceRaw, "0") != 0 &&
+                         std::strcmp(v23IfaceRaw, "false") != 0 &&
+                         std::strcmp(v23IfaceRaw, "FALSE") != 0);
     return cfg;
 }
 
@@ -2493,7 +2518,9 @@ private:
 
 struct ReplayCommand {
     int         min_turn;      // -1 => match any turn; >= 0 => match ctx.turn >= min_turn (or exact)
+    int         max_turn;      // -1 => no upper bound; >= 0 => match ctx.turn <= max_turn
     bool        exact_turn;    // true => ctx.turn == min_turn; false => ctx.turn >= min_turn
+    int         seat;          // -1 => match any seat; >= 0 => match ctx.seat == seat (default 0)
     Subsystem   sub;
     int         actor_id;      // -1 => match any actor
     std::string match_tag;     // empty => ignored; else matches Candidate::tag (exact or prefix/substr)
@@ -2506,7 +2533,9 @@ struct ReplayCommand {
 
     ReplayCommand()
         : min_turn(-1),
+          max_turn(-1),
           exact_turn(false),
+          seat(0),
           sub(SUB_RESEARCH),
           actor_id(-1),
           match_tag(),
@@ -2629,12 +2658,14 @@ public:
             for (size_t ci = 0; ci < m_commands.size(); ++ci) {
                 ReplayCommand& cmd = m_commands[ci];
                 if (cmd.consumed) continue;
+                if (cmd.seat >= 0 && cmd.seat != ctx.seat) continue;
                 if (cmd.sub != ctx.sub) continue;
                 if (cmd.actor_id >= 0 && cmd.actor_id != ctx.actor_id) continue;
                 if (cmd.min_turn >= 0) {
                     if (cmd.exact_turn && ctx.turn != cmd.min_turn) continue;
                     if (!cmd.exact_turn && ctx.turn < cmd.min_turn) continue;
                 }
+                if (cmd.max_turn >= 0 && ctx.turn > cmd.max_turn) continue;
 
                 const int idx = FindMatchingCandidate(cmd, cands);
                 if (idx >= 0) {
@@ -2773,6 +2804,8 @@ private:
             cmd.consume_once = consumeOnce;
         }
 
+        detail::ExtractJsonIntField(line, "max_turn", cmd.max_turn);
+        detail::ExtractJsonIntField(line, "seat", cmd.seat);
         detail::ExtractJsonIntField(line, "actor_id", cmd.actor_id);
         detail::ExtractJsonStringField(line, "tag", cmd.match_tag);
         detail::ExtractJsonIntField(line, "id", cmd.match_id);
@@ -2805,6 +2838,11 @@ private:
             cmd.exact_turn = false;
         } else if (tCol.back() == '+') {
             cmd.min_turn   = std::atoi(tCol.c_str());
+            cmd.exact_turn = false;
+        } else if (tCol.find('-', 1) != std::string::npos) {
+            const size_t dash = tCol.find('-', 1);
+            cmd.min_turn   = std::atoi(tCol.c_str());
+            cmd.max_turn   = std::atoi(tCol.c_str() + dash + 1);
             cmd.exact_turn = false;
         } else {
             cmd.min_turn   = std::atoi(tCol.c_str());

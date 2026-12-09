@@ -1216,7 +1216,996 @@ def test_live_ssh_runner_wiring_collect_train_and_vgs_mocked(
 
 
 # ============================================================================
-# 11. P0 Slow-Creep Fixes: 3-Tier .npz Cleanup, OOM Shield, Burst VMs,
+# 11. Live GCP Readiness: Engine Profiles (v24/v25), Concurrent Collection +
+#     SCP Staging, Both Backend Metrics Parsers, VGS Safety, & sshd Polling
+# ============================================================================
+
+def test_engine_profile_env_vars_and_binary_validation(tmp_path: Path) -> None:
+    env_v24 = online_rl.build_engine_actor_env("v24")
+    assert env_v24["CIV5_FC_V23_INTERFACE"] == "1"
+    assert env_v24["CIV5_FC_V24_PLAN_PERSIST"] == "1"
+    assert env_v24["CIV5_FC_V24_PLAN_EMA"] == "0.15"
+    assert env_v24["CIV5_FC_V24_RIVAL_OBS"] == "1"
+    assert "CIV5_FC_V25_NAVAL_ECON" not in env_v24
+    assert env_v24["CIV5_FC_DB"] == online_rl.DEFAULT_DB
+    assert env_v24["CIV5_FC_LUA"] == online_rl.DEFAULT_LUA
+    assert env_v24["CIV5_FC_RECORD_SEAT0_ONLY"] == "1"
+    assert env_v24["CIV5_FC_STRICT_AUDIT"] == "1"
+
+    env_v25 = online_rl.build_engine_actor_env("v25")
+    assert env_v25["CIV5_FC_V25_NAVAL_ECON"] == "1"
+    assert env_v25["CIV5_FC_V24_PLAN_EMA"] == "0.15"
+
+    # Auto-detection from --binary path + explicit --engine-profile switching
+    cfg_auto_v24 = online_rl.OnlineRLConfig(
+        lineage_id="auto_v24",
+        binary="/home/guido/civ5-work/bin/civ5-headless-fc-pure-v24-avx2",
+        work_dir=tmp_path / "w1",
+    )
+    assert cfg_auto_v24.engine_profile == "v24"
+
+    cfg_explicit_v24 = online_rl.OnlineRLConfig(
+        lineage_id="exp_v24",
+        engine_profile="v24",
+        work_dir=tmp_path / "w2",
+    )
+    assert cfg_explicit_v24.engine_profile == "v24"
+    assert cfg_explicit_v24.binary.endswith("civ5-headless-fc-pure-v24-avx2")
+
+    cfg_default_v25 = online_rl.OnlineRLConfig(lineage_id="def_v25", work_dir=tmp_path / "w3")
+    assert cfg_default_v25.engine_profile == "v25"
+    assert cfg_default_v25.binary.endswith("civ5-headless-fc-pure-v25-avx2")
+
+    # /dev/shm binary paths MUST be rejected
+    with pytest.raises(ValueError, match="/dev/shm"):
+        online_rl.OnlineRLConfig(binary="/dev/shm/civ5-headless-fc-pure-v25-avx2", work_dir=tmp_path / "w4")
+
+    # Remote collect & daemon commands carry v25 flags + conditional libmimalloc LD_PRELOAD
+    collect_cmd = online_rl.build_remote_collect_batch_command(
+        worker_script="/home/guido/civ5-work/online_rl/_worker/scripts/fc_online_actor_worker.py",
+        binary=cfg_default_v25.binary,
+        checkpoint="/home/guido/civ5-work/online_rl/l1/hot_reload/latest.cvfc",
+        out_dir="/home/guido/civ5-work/online_rl/l1/iter_0001/vm0",
+        worker_cap=48,
+        mix_spec_json=online_rl.CurriculumScheduler().to_mix_spec_json(),
+        lineage_id="l1",
+        iteration=1,
+        engine_profile="v25",
+    )
+    for token in (
+        "CIV5_FC_V23_INTERFACE=1",
+        "CIV5_FC_V24_PLAN_PERSIST=1",
+        "CIV5_FC_V24_PLAN_EMA=0.15",
+        "CIV5_FC_V24_RIVAL_OBS=1",
+        "CIV5_FC_V25_NAVAL_ECON=1",
+        "CIV5_FC_RECORD_SEAT0_ONLY=1",
+        "CIV5_FC_STRICT_AUDIT=1",
+        "CIV5_FC_DB=",
+        "CIV5_FC_LUA=",
+        "LD_PRELOAD=",
+        "libmimalloc.so.2",
+        "fc_online_actor_worker.py",
+        "--mode collect-batch",
+    ):
+        assert token in collect_cmd
+
+    daemon_cmd = online_rl.build_remote_actor_daemon_command(
+        binary=cfg_default_v25.binary,
+        hot_reload_dir="/tmp/hot",
+        out_dir="/tmp/out",
+        worker_cap=64,
+        mode="curriculum_ladder",
+        lineage_id="l1",
+        engine_profile="v25",
+    )
+    assert "CIV5_FC_V25_NAVAL_ECON=1" in daemon_cmd
+    assert "LD_PRELOAD=" in daemon_cmd
+
+
+def test_actor_worker_mix_spec_seeds_and_31key_merge_validation(tmp_path: Path) -> None:
+    import numpy as np
+    import fc_online_actor_worker as worker
+
+    mix_spec = json.loads(online_rl.CurriculumScheduler(initial_stage="emperor_deity").to_mix_spec_json())
+    jobs = worker.build_jobs_from_mix_spec(mix_spec, total_games=20, group_k=4, seed_start=1_600_001)
+    assert len(jobs) == 20
+    assert all(j["seed"] >= 1_600_001 for j in jobs)
+    # >= 20% peaceful Prince/Archipelago floor preserved
+    peaceful_arch = [j for j in jobs if j["difficulty"] == "prince" and j["map"] == "Archipelago.lua"]
+    assert len(peaceful_arch) >= 4
+    # Strictly unique episode_id across all jobs
+    assert len({j["episode_id"] for j in jobs}) == len(jobs)
+
+    # Sealed / eval seed range [810001..999999] MUST be rejected
+    with pytest.raises(ValueError, match="collides with reserved"):
+        worker.validate_online_seed(900001)
+
+    # Valid disjoint shard merge passes
+    def _write_shard(p: Path, ep_start: int, dec_start: int, bad_nan: bool = False) -> None:
+        arr = np.array([0.5, float("nan") if bad_nan else 0.7], dtype=np.float32)
+        np.savez(
+            p,
+            episode_id=np.array([ep_start, ep_start + 1], dtype=np.int64),
+            decision_id=np.array([dec_start, dec_start + 1], dtype=np.int64),
+            returns=arr,
+            cand_mask=np.ones((2, 8), dtype=np.bool_),
+            cand_ptr=np.full((2, 8), -1, dtype=np.int8),
+        )
+
+    s1 = tmp_path / "shard1.npz"
+    s2 = tmp_path / "shard2.npz"
+    _write_shard(s1, ep_start=100, dec_start=1000)
+    _write_shard(s2, ep_start=200, dec_start=2000)
+    merged_out = tmp_path / "merged.npz"
+    meta = online_rl.merge_and_validate_npz_shards([s1, s2], merged_out, observed_cp_leak=0)
+    assert meta["n_samples"] == 4
+    assert meta["n_episodes"] == 4
+    with np.load(merged_out, allow_pickle=False) as z:
+        assert z["cand_mask"].shape == (4, 64)
+        assert z["cand_ptr"].shape == (4, 64)
+
+    # Non-zero cp_leak rejected
+    with pytest.raises(ValueError, match="cp_leak"):
+        online_rl.merge_and_validate_npz_shards([s1, s2], tmp_path / "m_leak.npz", observed_cp_leak=1)
+
+    # NaN rejected
+    s_nan = tmp_path / "shard_nan.npz"
+    _write_shard(s_nan, ep_start=300, dec_start=3000, bad_nan=True)
+    with pytest.raises(ValueError, match="Non-finite"):
+        online_rl.merge_and_validate_npz_shards([s1, s_nan], tmp_path / "m_nan.npz", observed_cp_leak=0)
+
+    # Overlapping episode_id rejected
+    s_dup = tmp_path / "shard_dup.npz"
+    _write_shard(s_dup, ep_start=100, dec_start=4000)
+    with pytest.raises(ValueError, match="Overlapping episode_id"):
+        online_rl.merge_and_validate_npz_shards([s1, s_dup], tmp_path / "m_dup.npz", observed_cp_leak=0)
+
+
+@pytest.mark.parametrize("backend", ["real_bnw_rl", "fast_single_process"])
+def test_concurrent_collect_scp_staging_and_metrics_parsing_both_backends(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+) -> None:
+    import threading
+    import numpy as np
+
+    fake_v25_bin = tmp_path / "civ5-headless-fc-pure-v25-avx2"
+    fake_v25_bin.write_bytes(b"FAKE_V25_ELF_BINARY")
+    monkeypatch.setitem(online_rl.ENGINE_PROFILES["v25"], "local_binary", str(fake_v25_bin))
+
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text("", encoding="utf-8")
+    pi0 = tmp_path / "pi_0000.cvfc"
+    pi0.write_bytes(b"PI0_WEIGHTS")
+    preserve_bank = tmp_path / "preserve_bank.npz"
+    preserve_bank.write_bytes(b"PRESERVE")
+    space_bank = tmp_path / "space_bank.npz"
+    space_bank.write_bytes(b"SPACE")
+
+    # Barrier proves both CPU VMs run collect-batch concurrently (serial loop would deadlock/raise!)
+    collect_barrier = threading.Barrier(2, timeout=5.0)
+    seen_run_cmds: List[List[str]] = []
+    seen_transfer_cmds: List[List[str]] = []
+    cmd_lock = threading.Lock()
+
+    def _make_shard_file(dst: Path, idx: int) -> None:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with dst.open("wb") as fh:
+            np.savez(
+                fh,
+                episode_id=np.array([idx * 10 + 1, idx * 10 + 2], dtype=np.int64),
+                decision_id=np.array([idx * 1000 + 1, idx * 1000 + 2], dtype=np.int64),
+                returns=np.array([0.4, 0.6], dtype=np.float32),
+                old_logp=np.array([-0.5, -0.3], dtype=np.float32),
+                cand_mask=np.ones((2, 4), dtype=np.bool_),
+                cand_ptr=np.full((2, 4), -1, dtype=np.int8),
+            )
+
+    def mock_run_cmd(cmd: List[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        with cmd_lock:
+            seen_run_cmds.append(list(cmd))
+        joined = " ".join(cmd)
+        if "--mode collect-batch" in joined:
+            collect_barrier.wait()
+            vm_idx = 0 if "--vm-index 0" in joined else 1
+            payload = {
+                "decisions": 150_000,
+                "games_completed": 32,
+                "cp_leak": 0,
+                "dow_rate": 0.03,
+                "bankrupt_turns": 6.0,
+                "t100_cities": 4.5,
+                "prince_wr": 0.62,
+                "king_wr": 0.18,
+                "emperor_wr": 0.05,
+                "deity_wr": 0.0,
+                "archipelago_wr": 0.55,
+                "rolling_t200_sci": 112.0,
+                "rolling_wr": 0.42,
+                "rl_batch": f"/remote/iter_0001/vm{vm_idx}/batch.npz",
+            }
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload) + "\n", stderr="")
+        if "fc_real_bnw_rl.py" in joined:
+            # Real fc_real_bnw_rl.py prints plain text ONLY (zero stdout JSON)!
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="[bnw-rl-train] Exported -> /remote/train_iter_0001/pi_0001.cvfc (12.3s)\n", stderr=""
+            )
+        if "fc_gpu_batch_triage.py" in joined:
+            triage_stdout = {
+                "n_variants": 8,
+                "n_gate_passed": 2,
+                "n_exported": 1,
+                "exported_survivors": [
+                    {
+                        "rank": 1,
+                        "name": "v01_anchor_balanced",
+                        "path": "/remote/train_iter_0001/survivors/rank01_v01_anchor_balanced.cvfc",
+                        "val_metrics": {"peaceful_preserve_kl": 0.019},
+                    }
+                ],
+                "leaderboard_path": "/remote/train_iter_0001/triage_leaderboard.json",
+            }
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(triage_stdout) + "\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=f"unexpected run cmd: {joined}")
+
+    def mock_transfer_cmd(cmd: List[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        with cmd_lock:
+            seen_transfer_cmds.append(list(cmd))
+        joined = " ".join(cmd)
+        if cmd[0] == "ssh":
+            if "NEED_BIN" in joined:
+                # Simulate missing binary on VM so binary upload path is exercised
+                return subprocess.CompletedProcess(cmd, 0, stdout="NEED_BIN\n", stderr="")
+            if "sha256sum" in joined:
+                local_bin = online_rl.resolve_local_binary_path(online_rl.DEFAULT_BINARY, "v25")
+                sha = online_rl.sha256_file_full(local_bin) if local_bin is not None else "deadbeef"
+                return subprocess.CompletedProcess(cmd, 0, stdout=sha + "\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[0] == "scp":
+            src_arg, dst_arg = cmd[-2], cmd[-1]
+            # Download (remote -> local temp file)
+            if "@" in src_arg and "@" not in dst_arg:
+                dst_p = Path(dst_arg)
+                dst_p.parent.mkdir(parents=True, exist_ok=True)
+                if "batch.npz" in src_arg:
+                    idx = 1 if "vm0" in src_arg else 2
+                    _make_shard_file(dst_p, idx=idx)
+                elif src_arg.endswith("metrics.json"):
+                    metrics_payload = {
+                        "out_cvfc": "/remote/train_iter_0001/pi_0001.cvfc",
+                        "last_epoch": {"entropy": 0.74, "v_loss": 0.61, "ema_kl": 0.021},
+                        "offline_val": {"val_max_sub_kl": 0.037, "val_cf_rank_loss": 0.44},
+                    }
+                    dst_p.write_text(json.dumps(metrics_payload), encoding="utf-8")
+                elif src_arg.endswith("triage_leaderboard.json"):
+                    lb_payload = {
+                        "exported_survivors": [
+                            {
+                                "rank": 1,
+                                "name": "v01_anchor_balanced",
+                                "path": "/remote/train_iter_0001/survivors/rank01_v01_anchor_balanced.cvfc",
+                                "val_metrics": {"peaceful_preserve_kl": 0.019},
+                            }
+                        ],
+                        "leaderboard": [
+                            {
+                                "variant": {"name": "v01_anchor_balanced"},
+                                "train_stats": {"last_epoch": {"total_loss": 0.52, "entropy": 0.68}},
+                                "val_metrics": {"sub_drift_max_kl": 0.041, "peaceful_preserve_kl": 0.019},
+                            }
+                        ],
+                    }
+                    dst_p.write_text(json.dumps(lb_payload), encoding="utf-8")
+                elif src_arg.endswith(".cvfc"):
+                    dst_p.write_bytes(b"TRAINED_PI_0001_CVFC")
+                else:
+                    dst_p.write_bytes(b"REMOTE_FILE")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=f"unexpected transfer cmd: {joined}")
+
+    fleet = online_rl.SpotFleetManager(
+        owner=f"online_rl:stage_{backend}",
+        claims_dir=tmp_path / "claims",
+        vm_start_fn=lambda vm: (True, f"10.0.0.{10 if 'train' in vm.name else 11 if 'exp' in vm.name else 99}", ""),
+        vm_stop_fn=lambda _vm: True,
+    )
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id=f"stage_{backend}",
+        cpu_vms="2",
+        gpu_vm="civ5-rl-gpu-v2",
+        engine_profile="v25",
+        init_cvfc=str(pi0),
+        preserve_bank=str(preserve_bank),
+        space_bank=str(space_bank),
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "candidates.jsonl",
+        ledger_path=ledger,
+        work_dir=tmp_path / "work",
+        max_iterations=1,
+        vgs_every=1,
+        trainer_backend=backend,
+        dry_run=False,
+    )
+    lineage = online_rl.OnlineRLLineage(
+        cfg,
+        fleet=fleet,
+        run_cmd_fn=mock_run_cmd,
+        transfer_cmd_fn=mock_transfer_cmd,
+        enable_remote_staging=True,
+    )
+    res = lineage.run()
+
+    assert res["status"] == "completed"
+    assert res["accepted_steps"] == 1
+    assert lineage.history[0]["telemetry"]["extra"]["merge_meta"]["n_samples"] == 4
+    assert lineage.history[0]["telemetry"]["extra"]["post_train_cleanup"]["verified"] is True
+    assert not (tmp_path / "work" / "iter_0001" / "batch.npz").exists()
+    assert (tmp_path / "work" / "checkpoints" / "pi_0001.cvfc").read_bytes() == b"TRAINED_PI_0001_CVFC"
+
+    # Verify binary upload + worker sync + checkpoint upload + preserve/space bank SCP happened
+    joined_transfers = "\n".join(" ".join(c) for c in seen_transfer_cmds)
+    assert "fc_online_actor_worker.py" in joined_transfers
+    assert "latest.cvfc" in joined_transfers
+    assert "preserve_preserve_bank.npz" in joined_transfers
+    assert "space_space_bank.npz" in joined_transfers
+
+    # Verify learner CLI flags & exact metrics extracted from pulled JSON files (not stdout for real_bnw_rl!)
+    step1 = lineage.history[0]
+    if backend == "real_bnw_rl":
+        train_cmd = next(" ".join(c) for c in seen_run_cmds if "fc_real_bnw_rl.py" in " ".join(c))
+        for flag in (
+            "--anchor-mode moving_prev",
+            "--prev-cvfc",
+            "--crn-grpo",
+            "--plan-pg-smdp",
+            "--plan-pg-coef 0.06",
+            "--plan-aux-coef 0.08",
+            "--sub12-kl-mult 4",
+            "--threat-kl-peace-mult 4",
+            "--preserve-bank",
+            "--space-bank",
+        ):
+            assert flag in train_cmd
+        assert step1["telemetry"]["val_max_sub_kl"] == pytest.approx(0.037)
+        assert step1["telemetry"]["policy_entropy"] == pytest.approx(0.74)
+        assert step1["telemetry"]["val_loss"] == pytest.approx(0.44)
+    else:
+        train_cmd = next(" ".join(c) for c in seen_run_cmds if "fc_gpu_batch_triage.py" in " ".join(c))
+        assert "--preserve-bank" in train_cmd
+        assert "--space-bank" in train_cmd
+        assert step1["telemetry"]["val_max_sub_kl"] == pytest.approx(0.041)
+        assert step1["telemetry"]["policy_entropy"] == pytest.approx(0.68)
+        assert step1["telemetry"]["val_loss"] == pytest.approx(0.52)
+
+    # VGS gracefully skipped when no `.fct1.gz` was present (never crashed loop!)
+    assert len(lineage.vgs_runs) == 1
+    assert lineage.vgs_runs[0]["ok"] is True
+    assert lineage.vgs_runs[0]["skipped"] is True
+    assert lineage.vgs_runs[0]["skip_reason"] == "no_fct1_trajectory_available"
+
+
+def test_default_vm_start_bounded_sshd_readiness_polling() -> None:
+    vm = online_rl.DEFAULT_CPU_FLEET[0]
+
+    # Case 1: sshd rejects first 3 probes then succeeds on 4th
+    clock = {"t": 0.0}
+    sleeps: List[float] = []
+    ssh_attempts = {"n": 0}
+
+    def fake_sleep(dt: float) -> None:
+        sleeps.append(dt)
+        clock["t"] += dt
+
+    def mock_cmd_eventual_ready(cmd: List[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "gcloud" and "start" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[0] == "gcloud" and "describe" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="34.12.34.56\n", stderr="")
+        if cmd[0] == "ssh" and cmd[-1] == "true":
+            ssh_attempts["n"] += 1
+            if ssh_attempts["n"] < 4:
+                return subprocess.CompletedProcess(cmd, 255, stdout="", stderr="Connection refused")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected")
+
+    ok, ip, err = online_rl._default_vm_start(
+        vm,
+        run_cmd_fn=mock_cmd_eventual_ready,
+        sleep_fn=fake_sleep,
+        clock_fn=lambda: clock["t"],
+        ssh_ready_timeout_sec=90.0,
+    )
+    assert ok is True
+    assert ip == "34.12.34.56"
+    assert err == ""
+    assert ssh_attempts["n"] == 4
+    assert len(sleeps) == 3
+    assert all(0.0 < s <= 8.0 for s in sleeps)
+
+    # Case 2: sshd never becomes ready -> fails cleanly within bounded 90s budget
+    clock2 = {"t": 0.0}
+    sleeps2: List[float] = []
+
+    def fake_sleep2(dt: float) -> None:
+        sleeps2.append(dt)
+        clock2["t"] += dt
+
+    def mock_cmd_never_ready(cmd: List[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "gcloud" and "start" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[0] == "gcloud" and "describe" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="34.12.34.57\n", stderr="")
+        if cmd[0] == "ssh" and cmd[-1] == "true":
+            return subprocess.CompletedProcess(cmd, 255, stdout="", stderr="Connection timed out")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected")
+
+    ok2, ip2, err2 = online_rl._default_vm_start(
+        vm,
+        run_cmd_fn=mock_cmd_never_ready,
+        sleep_fn=fake_sleep2,
+        clock_fn=lambda: clock2["t"],
+        ssh_ready_timeout_sec=90.0,
+    )
+    assert ok2 is False
+    assert ip2 == ""
+    assert "sshd_readiness_timeout(90s)" in err2
+    assert clock2["t"] == pytest.approx(90.0)
+    assert all(s <= 8.0 for s in sleeps2)
+
+
+# ============================================================================
+# 11. Dual-Anchor Online RL (`--anchor-mode dual_anchor --frozen-ref-cvfc ...`)
+# ============================================================================
+
+def test_dual_anchor_config_command_generation_and_backward_compat(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    arm_d = tmp_path / "cf_trade_plus_sci_safe_c6.cvfc"
+    pi1 = tmp_path / "pi_0001.cvfc"
+    arm_d.write_bytes(b"ARM_D")
+    pi1.write_bytes(b"PI_1")
+
+    # 1. Default config & command generation remain 100% backward-compatible moving_prev
+    default_cfg = online_rl.OnlineRLConfig(lineage_id="compat_mv", init_cvfc=str(pi1), dry_run=True)
+    assert default_cfg.anchor_mode == "moving_prev"
+    assert default_cfg.frozen_ref_cvfc == ""
+    cmd_mv = online_rl.build_gpu_learner_command(
+        init_cvfc=pi1,
+        anchor_cvfc=pi1,
+        rl_batch="/tmp/b.npz",
+        out_cvfc=tmp_path / "pi_0002.cvfc",
+        metrics_json=tmp_path / "m.json",
+    )
+    assert cmd_mv[cmd_mv.index("--anchor-mode") + 1] == "moving_prev"
+    assert cmd_mv[cmd_mv.index("--ref-cvfc") + 1] == str(pi1)
+    assert cmd_mv[cmd_mv.index("--prev-cvfc") + 1] == str(pi1)
+    assert "--dual-anchor-sub12-coef" not in cmd_mv
+
+    # 2. dual_anchor defaults frozen_ref_cvfc to init_cvfc when omitted, or preserves explicit Arm D
+    cfg_default_fzn = online_rl.OnlineRLConfig(
+        lineage_id="da_default",
+        anchor_mode="dual_anchor",
+        init_cvfc=str(arm_d),
+        dry_run=True,
+    )
+    assert cfg_default_fzn.anchor_mode == "dual_anchor"
+    assert cfg_default_fzn.frozen_ref_cvfc == str(arm_d)
+
+    cfg_explicit = online_rl.OnlineRLConfig(
+        lineage_id="da_explicit",
+        anchor_mode="dual_anchor",
+        init_cvfc=str(pi1),
+        frozen_ref_cvfc=str(arm_d),
+        dual_anchor_sub12_coef=0.45,
+        dual_anchor_sub1_peace_coef=0.25,
+        dry_run=True,
+    )
+    assert cfg_explicit.frozen_ref_cvfc == str(arm_d)
+    assert cfg_explicit.dual_anchor_sub12_coef == pytest.approx(0.45)
+    assert cfg_explicit.dual_anchor_sub1_peace_coef == pytest.approx(0.25)
+
+    # Rejects incompatible fast_single_process backend or invalid anchor_mode cleanly
+    with pytest.raises(ValueError, match="real_bnw_rl"):
+        online_rl.OnlineRLConfig(
+            lineage_id="da_bad_backend",
+            anchor_mode="dual_anchor",
+            trainer_backend="fast_single_process",
+            init_cvfc=str(pi1),
+            dry_run=True,
+        )
+    with pytest.raises(ValueError, match="anchor_mode"):
+        online_rl.OnlineRLConfig(lineage_id="bad_am", anchor_mode="invalid_mode", dry_run=True)
+
+    # 3. build_gpu_learner_command wires --anchor-mode dual_anchor --ref-cvfc <frozen> --prev-cvfc <moving>
+    cmd_da = online_rl.build_gpu_learner_command(
+        init_cvfc=pi1,
+        anchor_cvfc=pi1,
+        frozen_ref_cvfc=arm_d,
+        anchor_mode="dual_anchor",
+        dual_anchor_sub12_coef=0.40,
+        dual_anchor_sub1_peace_coef=0.20,
+        rl_batch="/tmp/b.npz",
+        out_cvfc=tmp_path / "pi_0002.cvfc",
+        metrics_json=tmp_path / "m.json",
+    )
+    assert cmd_da[cmd_da.index("--anchor-mode") + 1] == "dual_anchor"
+    assert cmd_da[cmd_da.index("--init-cvfc") + 1] == str(pi1)
+    assert cmd_da[cmd_da.index("--ref-cvfc") + 1] == str(arm_d)
+    assert cmd_da[cmd_da.index("--prev-cvfc") + 1] == str(pi1)
+    assert cmd_da[cmd_da.index("--dual-anchor-sub12-coef") + 1] == "0.4"
+    assert cmd_da[cmd_da.index("--dual-anchor-sub1-peace-coef") + 1] == "0.2"
+
+    # 4. parse_real_bnw_rl_metrics extracts both step val_max_sub_kl and Arm D KLs
+    parsed = online_rl.parse_real_bnw_rl_metrics(
+        {
+            "out_cvfc": "/remote/pi_0002.cvfc",
+            "last_epoch": {"entropy": 0.72, "v_loss": 0.55},
+            "offline_val": {
+                "val_max_sub_kl": 0.024,
+                "val_armd_sub_kl_1": 0.011,
+                "val_armd_sub_kl_12": 0.008,
+                "val_armd_mean_sub_kl": 0.062,
+            },
+        }
+    )
+    assert parsed["val_max_sub_kl"] == pytest.approx(0.024)
+    assert parsed["val_armd_sub_kl_1"] == pytest.approx(0.011)
+    assert parsed["val_armd_sub_kl_12"] == pytest.approx(0.008)
+    assert parsed["val_armd_mean_sub_kl"] == pytest.approx(0.062)
+
+    # 5. CLI `plan` and `run --dry-run` accept --anchor-mode dual_anchor --frozen-ref-cvfc (zero-torch!)
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text("", encoding="utf-8")
+    work_dir = tmp_path / "cli_da_work"
+    common = [
+        "--lineage-id", "cli_da",
+        "--cpu-vms", "2",
+        "--gpu-vm", "civ5-rl-gpu-v2",
+        "--init-cvfc", str(pi1),
+        "--anchor-mode", "dual_anchor",
+        "--frozen-ref-cvfc", str(arm_d),
+        "--dual-anchor-sub12-coef", "0.40",
+        "--dual-anchor-sub1-peace-coef", "0.20",
+        "--claims-dir", str(tmp_path / "claims"),
+        "--queue-path", str(tmp_path / "candidates.jsonl"),
+        "--ledger-path", str(ledger),
+        "--work-dir", str(work_dir),
+    ]
+    assert online_rl.main(["plan", *common]) == 0
+    plan_out = json.loads(capsys.readouterr().out)
+    assert plan_out["anchor_mode"] == "dual_anchor"
+    assert plan_out["frozen_ref_cvfc"] == str(arm_d)
+    assert plan_out["hyperparams"]["dual_anchor_sub12_coef"] == pytest.approx(0.40)
+    assert plan_out["hyperparams"]["dual_anchor_sub1_peace_coef"] == pytest.approx(0.20)
+
+    assert online_rl.main(["run", *common, "--max-iterations", "2", "--dry-run"]) == 0
+    run_out = json.loads(capsys.readouterr().out)
+    assert run_out["status"] == "completed"
+    manifest = json.loads((work_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["anchor_mode"] == "dual_anchor"
+    assert manifest["frozen_ref_cvfc"] == str(arm_d)
+
+
+def test_dual_anchor_stages_frozen_ref_once_and_advances_prev_cvfc_across_iters(tmp_path: Path) -> None:
+    """Verify frozen_ref_cvfc is SCP'd ONCE to GPU VM across 2 chained iters while prev_cvfc advances."""
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text("", encoding="utf-8")
+    arm_d = tmp_path / "arm_d_frozen.cvfc"
+    pi0 = tmp_path / "pi_0000.cvfc"
+    local_batch = tmp_path / "iter_batch.npz"
+    arm_d.write_bytes(b"FROZEN_ARM_D_BYTES")
+    pi0.write_bytes(b"INIT_PI_0_BYTES")
+    local_batch.write_bytes(b"FAKE_NPZ")
+
+    seen_train_cmds: List[str] = []
+    seen_transfer_cmds: List[List[str]] = []
+
+    def mock_collect(it: int, cur_cvfc: Path, _mix: online_rl.CurriculumMix) -> online_rl.OnlineTelemetry:
+        return online_rl.OnlineTelemetry(
+            decisions=260_000,
+            games_completed=48,
+            cp_leak=0,
+            dow_rate=0.02,
+            bankrupt_turns_delta=0.0,
+            t100_cities=4.4,
+            rolling_t200_sci=105.0 + 10.0 * it,
+            rolling_wr=0.55,
+            extra={"local_rl_batch": str(local_batch)},
+        )
+
+    def mock_run_cmd(cmd: List[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "fc_real_bnw_rl.py" in joined:
+            seen_train_cmds.append(joined)
+            return subprocess.CompletedProcess(cmd, 0, stdout="[bnw-rl-train] Exported\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    def mock_transfer_cmd(cmd: List[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_transfer_cmds.append(list(cmd))
+        if cmd[0] == "scp":
+            src_arg, dst_arg = cmd[-2], cmd[-1]
+            if "@" in src_arg and "@" not in dst_arg:
+                dst_p = Path(dst_arg)
+                dst_p.parent.mkdir(parents=True, exist_ok=True)
+                if src_arg.endswith("metrics.json"):
+                    it_num = 1 if "train_iter_0001" in src_arg else 2
+                    payload = {
+                        "out_cvfc": f"/home/guido/civ5-work/online_rl/da_stage/train_iter_{it_num:04d}/pi_{it_num:04d}.cvfc",
+                        "last_epoch": {"entropy": 0.76, "v_loss": 0.50},
+                        "offline_val": {
+                            "val_max_sub_kl": 0.025,
+                            "val_armd_sub_kl_1": 0.009 * it_num,
+                            "val_armd_sub_kl_12": 0.006 * it_num,
+                            "val_armd_mean_sub_kl": 0.03 * it_num,
+                        },
+                    }
+                    dst_p.write_text(json.dumps(payload), encoding="utf-8")
+                elif src_arg.endswith(".cvfc"):
+                    dst_p.write_bytes(f"TRAINED_{dst_p.name}".encode("utf-8"))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    fleet = online_rl.SpotFleetManager(
+        owner="online_rl:da_stage",
+        claims_dir=tmp_path / "claims",
+        vm_start_fn=lambda vm: (True, "10.0.0.99", ""),
+        vm_stop_fn=lambda _vm: True,
+    )
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="da_stage",
+        cpu_vms="1",
+        gpu_vm="civ5-rl-gpu-v2",
+        init_cvfc=str(pi0),
+        anchor_mode="dual_anchor",
+        frozen_ref_cvfc=str(arm_d),
+        dual_anchor_sub12_coef=0.40,
+        dual_anchor_sub1_peace_coef=0.20,
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "candidates.jsonl",
+        ledger_path=ledger,
+        work_dir=tmp_path / "work",
+        max_iterations=2,
+        dry_run=False,
+    )
+    lineage = online_rl.OnlineRLLineage(
+        cfg,
+        fleet=fleet,
+        collect_batch_fn=mock_collect,
+        run_cmd_fn=mock_run_cmd,
+        transfer_cmd_fn=mock_transfer_cmd,
+        enable_remote_staging=True,
+    )
+    res = lineage.run()
+    assert res["status"] == "completed"
+    assert res["accepted_steps"] == 2
+    assert len(seen_train_cmds) == 2
+
+    # Frozen Arm D was SCP'd to GPU VM EXACTLY ONCE across both iterations!
+    frozen_scp_uploads = [
+        c for c in seen_transfer_cmds if c[0] == "scp" and "frozen_ref_arm_d_frozen.cvfc" in " ".join(c)
+    ]
+    assert len(frozen_scp_uploads) == 1
+
+    # Both iterations forward --anchor-mode dual_anchor and pinned --ref-cvfc <remote_frozen_ref>,
+    # while --prev-cvfc advances from init_pi_0000.cvfc -> init_pi_0001.cvfc!
+    remote_frozen = "/home/guido/civ5-work/online_rl/da_stage/anchors/frozen_ref_arm_d_frozen.cvfc"
+    assert "--anchor-mode dual_anchor" in seen_train_cmds[0]
+    assert f"--ref-cvfc {remote_frozen}" in seen_train_cmds[0]
+    assert "--prev-cvfc /home/guido/civ5-work/online_rl/da_stage/train_iter_0001/init_pi_0000.cvfc" in seen_train_cmds[0]
+    assert "--dual-anchor-sub12-coef 0.4" in seen_train_cmds[0]
+    assert "--dual-anchor-sub1-peace-coef 0.2" in seen_train_cmds[0]
+
+    assert "--anchor-mode dual_anchor" in seen_train_cmds[1]
+    assert f"--ref-cvfc {remote_frozen}" in seen_train_cmds[1]
+    assert "--prev-cvfc /home/guido/civ5-work/online_rl/da_stage/train_iter_0002/init_pi_0001.cvfc" in seen_train_cmds[1]
+    assert lineage.history[1]["telemetry"]["extra"]["train_metrics"]["val_armd_sub_kl_12"] == pytest.approx(0.012)
+
+
+def test_burst_gpu_delete_and_resume_and_space_coef(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify burst GPU VMs are deleted (not stopped), --space-coef 0.04 is wired, and --resume chains cleanly."""
+    pi0 = tmp_path / "pi_0000.cvfc"
+    pi0.write_bytes(b"PI0")
+    cmd_sp = online_rl.build_gpu_learner_command(
+        init_cvfc=pi0,
+        anchor_cvfc=pi0,
+        rl_batch="/tmp/b.npz",
+        out_cvfc=tmp_path / "pi_0001.cvfc",
+        metrics_json=tmp_path / "m.json",
+        space_bank="/tmp/space.npz",
+    )
+    assert cmd_sp[cmd_sp.index("--space-bank") + 1] == "/tmp/space.npz"
+    assert cmd_sp[cmd_sp.index("--space-coef") + 1] == "0.04"
+
+    # Burst VM teardown calls _default_vm_delete, not vm_stop_fn
+    deleted_names: List[str] = []
+    stopped_names: List[str] = []
+    monkeypatch.setattr(online_rl, "_default_vm_delete", lambda vm, **_kw: deleted_names.append(vm.name) or True)
+    fleet = online_rl.SpotFleetManager(
+        owner="online_rl:burst_test",
+        claims_dir=tmp_path / "claims",
+        vm_stop_fn=lambda vm: stopped_names.append(vm.name) or True,
+        dry_run=False,
+    )
+    burst_node = online_rl.VMNode("civ5-rl-l4-burst-abc123", "asia-east1-a", vcpus=8, hourly_usd=0.90, kind="gpu", is_burst=True)
+    cpu_node = online_rl.VMNode("civ5-rl-train-1", "us-central1-a", vcpus=128, hourly_usd=0.58, kind="cpu", is_burst=False)
+    fleet.started_nodes[burst_node.name] = burst_node
+    fleet.burst_nodes[burst_node.name] = burst_node
+    fleet.started_nodes[cpu_node.name] = cpu_node
+    td = fleet.stop_and_release_all()
+    assert deleted_names == ["civ5-rl-l4-burst-abc123"]
+    assert stopped_names == ["civ5-rl-train-1"]
+    assert td["deleted_burst_vms"] == ["civ5-rl-l4-burst-abc123"]
+
+    # --resume continues from iter 2 -> iter 4 seamlessly
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text("", encoding="utf-8")
+    work_dir = tmp_path / "resume_work"
+    cfg1 = online_rl.OnlineRLConfig(
+        lineage_id="resume_test",
+        init_cvfc=str(pi0),
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "candidates.jsonl",
+        ledger_path=ledger,
+        work_dir=work_dir,
+        max_iterations=2,
+        dry_run=True,
+    )
+    r1 = online_rl.OnlineRLLineage(cfg1).run()
+    assert r1["iterations"] == 2 and r1["accepted_steps"] == 2
+    assert Path(r1["current_cvfc"]).name == "pi_0002.cvfc"
+
+    cfg2 = online_rl.OnlineRLConfig(
+        lineage_id="resume_test",
+        init_cvfc=str(pi0),
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "candidates.jsonl",
+        ledger_path=ledger,
+        work_dir=work_dir,
+        max_iterations=4,
+        resume=True,
+        dry_run=True,
+    )
+    r2 = online_rl.OnlineRLLineage(cfg2).run()
+    assert r2["iterations"] == 4 and r2["accepted_steps"] == 4
+    assert Path(r2["current_cvfc"]).name == "pi_0004.cvfc"
+    assert Path(r2["anchor_cvfc"]).name == "pi_0004.cvfc"
+
+
+def test_paired_t100_cities_delta_and_cli_threshold_overrides(tmp_path: Path) -> None:
+    """Verify paired t100_cities_delta < -0.40 and CLI --min-t100-cities / --max-dow-rate flags."""
+    # Paired delta trips when t100_cities drops more than 0.40 below baseline even if above floor
+    th = online_rl.KillSwitchThresholds(min_t100_cities=2.60, max_dow_rate=0.12)
+    ks_ok = online_rl.evaluate_inner_kill_switch(
+        {"cp_leak": 0, "dow_rate": 0.11, "t100_cities": 3.20, "val_max_sub_kl": 0.04},
+        thresholds=th,
+        baseline_t100_cities=3.55,
+    )
+    assert ks_ok.tripped is False
+    ks_drop = online_rl.evaluate_inner_kill_switch(
+        {"cp_leak": 0, "dow_rate": 0.05, "t100_cities": 3.10, "val_max_sub_kl": 0.04},
+        thresholds=th,
+        baseline_t100_cities=3.55,
+    )
+    assert ks_drop.tripped is True
+    assert any("t100_cities_delta" in r for r in ks_drop.reasons)
+
+    # CLI flags parse cleanly into OnlineRLConfig and wire into OnlineRLLineage thresholds
+    ap = online_rl.build_arg_parser()
+    args = ap.parse_args(["run", "--min-t100-cities", "2.60", "--max-dow-rate", "0.12", "--dry-run"])
+    cfg = online_rl._config_from_args(args)
+    assert cfg.min_t100_cities == pytest.approx(2.60)
+    assert cfg.max_dow_rate == pytest.approx(0.12)
+    lin = online_rl.OnlineRLLineage(cfg)
+    assert lin.thresholds.min_t100_cities == pytest.approx(2.60)
+    assert lin.thresholds.max_dow_rate == pytest.approx(0.12)
+
+
+def test_online_rl_ppo_default_all4_curriculum_and_noop_rollback_guard(tmp_path: Path) -> None:
+    """Verify PPO default (preventing CISPO SUB 4 KL blowup), all4_balanced stage, and epoch-0 no-op rollback guard."""
+    # 1. Default GPU command uses bounded PPO + V-trace + KL floor + 0.10 sub-KL ceiling
+    cmd = online_rl.build_gpu_learner_command(
+        init_cvfc=tmp_path / "pi_0000.cvfc",
+        anchor_cvfc=tmp_path / "pi_0000.cvfc",
+        rl_batch=str(tmp_path / "batch.npz"),
+        out_cvfc=tmp_path / "pi_0001.cvfc",
+        metrics_json=tmp_path / "metrics.json",
+    )
+    assert cmd[cmd.index("--loss") + 1] == "ppo"
+    assert "--vtrace-rho-bar" in cmd and cmd[cmd.index("--vtrace-rho-bar") + 1] == "1.2"
+    assert "--kl-min" in cmd and cmd[cmd.index("--kl-min") + 1] == "0.18"
+    assert "--max-sub-kl-stop" in cmd and cmd[cmd.index("--max-sub-kl-stop") + 1] == "0.1"
+
+    # 2. all4_balanced stage covers all 4 difficulties while preserving >=20% peaceful Archipelago floor
+    sched = online_rl.CurriculumScheduler(initial_stage="all4_balanced")
+    mix = sched.current_mix()
+    assert mix.stage == "all4_balanced"
+    assert mix.difficulty_weights["prince"] >= 0.20
+    assert mix.difficulty_weights["king"] > 0.0
+    assert mix.difficulty_weights["emperor"] > 0.0
+    assert mix.difficulty_weights["deity"] > 0.0
+    assert mix.peaceful_archipelago_share >= 0.20
+    mix_after = sched.update(prince_wr=0.40, king_wr=0.05, emperor_wr=0.0, deity_wr=0.0, iteration=1)
+    assert mix_after.stage == "all4_balanced"
+    assert mix_after.difficulty_weights["deity"] > 0.0
+
+    # 3. Trainer rollback to epoch 0 MUST trip rollback rather than silently advancing accepted_steps
+    work_dir = tmp_path / "noop_lin"
+    init_cvfc = tmp_path / "init.cvfc"
+    init_cvfc.write_bytes(b"X" * 2048)
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text("", encoding="utf-8")
+
+    def fake_collect(it, ckpt, mix_obj):
+        return online_rl.OnlineTelemetry(
+            decisions=50_000, games_completed=64, cp_leak=0, dow_rate=0.01, t100_cities=3.8
+        )
+
+    def fake_train_noop(it, init_p, anchor_p, out_p, tel, cfg):
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(init_p.read_bytes())
+        parsed = online_rl.parse_real_bnw_rl_metrics(
+            {
+                "out_cvfc": str(out_p),
+                "last_epoch": {"epoch": 1, "rolled_back_to_epoch": 0, "entropy": 0.60},
+                "offline_val": {"val_max_sub_kl": 0.001, "val_mean_sub_kl": 0.0002},
+            }
+        )
+        assert parsed["rolled_back_to_epoch"] == 0
+        extra = dict(tel.extra)
+        extra["train_metrics"] = parsed
+        return out_p, online_rl.OnlineTelemetry(
+            decisions=tel.decisions,
+            games_completed=tel.games_completed,
+            cp_leak=0,
+            dow_rate=0.01,
+            t100_cities=3.8,
+            val_max_sub_kl=0.001,
+            policy_entropy=0.60,
+            extra=extra,
+        )
+
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="noop_guard_test",
+        init_cvfc=str(init_cvfc),
+        min_decisions_per_update=10_000,
+        curriculum_stage="all4_balanced",
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "candidates.jsonl",
+        ledger_path=ledger,
+        work_dir=work_dir,
+        max_iterations=1,
+        dry_run=True,
+    )
+    lin2 = online_rl.OnlineRLLineage(
+        cfg, collect_batch_fn=fake_collect, train_step_fn=fake_train_noop
+    )
+    res = lin2.run_single_iteration()
+    assert res["decision"] == "rollback"
+    assert res["rolled_back"] is True
+    assert "trainer_rolled_back_to_epoch_0" in res["kill_switch"]["reasons"]
+    assert lin2.accepted_steps == 0
+    assert lin2.rollbacks == 1
+
+
+# ============================================================================
+# 13. Unblinded Online Bankruptcy Kill-Switch & `--cap-risk-aux-coef` Wiring
+# ============================================================================
+
+def test_unblinded_bankrupt_turns_delta_trips_on_s18_iter2_jump(tmp_path: Path) -> None:
+    """Fix #2: `bankrupt_turns_delta` defaults to None so baseline-relative jump (>+15T) trips."""
+    # 1. Default OnlineTelemetry MUST leave bankrupt_turns_delta as None (never 0.0)
+    tel_default = online_rl.OnlineTelemetry()
+    assert tel_default.bankrupt_turns_delta is None
+
+    # 2. Direct kill-switch reproduction of s18_v25_ties70_online iter 2: 53.8125 -> 71.2813 (+17.47T)
+    ks_iter2 = online_rl.evaluate_inner_kill_switch(
+        online_rl.OnlineTelemetry(
+            decisions=120_000,
+            games_completed=128,
+            cp_leak=0,
+            dow_rate=0.01,
+            t100_cities=4.1,
+            bankrupt_turns=71.2813,
+            val_max_sub_kl=0.04,
+        ),
+        baseline_bankrupt_turns=53.8125,
+    )
+    assert ks_iter2.tripped is True
+    assert ks_iter2.action == "rollback"
+    assert ks_iter2.metrics["bankrupt_turns_delta"] == pytest.approx(17.4688, abs=1e-3)
+    assert any("bankrupt_turns_delta" in r for r in ks_iter2.reasons)
+
+    # 3. End-to-end 2-iteration lineage: iter 1 sets baseline 53.8125, iter 2 jumps +17.47T -> rollback!
+    work_dir = tmp_path / "bkr_ks_lin"
+    init_cvfc = tmp_path / "init.cvfc"
+    init_cvfc.write_bytes(b"B" * 2048)
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text("", encoding="utf-8")
+
+    def fake_collect(it: int, ckpt: Path, mix_obj: online_rl.CurriculumMix) -> online_rl.OnlineTelemetry:
+        bkr_val = 53.8125 if it == 1 else 71.2813
+        return online_rl.OnlineTelemetry(
+            decisions=260_000,
+            games_completed=128,
+            cp_leak=0,
+            dow_rate=0.02,
+            t100_cities=4.2,
+            bankrupt_turns=bkr_val,
+            val_max_sub_kl=0.03,
+            prince_wr=0.55,
+            archipelago_wr=0.50,
+        )
+
+    def fake_train(
+        it: int,
+        init_p: Path,
+        anchor_p: Path,
+        out_p: Path,
+        tel: online_rl.OnlineTelemetry,
+        cfg: online_rl.OnlineRLConfig,
+    ) -> Tuple[Path, online_rl.OnlineTelemetry]:
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(f"CKPT_ITER_{it}_".encode("utf-8") + b"Z" * 2048)
+        return out_p, tel
+
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="bkr_ks_test",
+        init_cvfc=str(init_cvfc),
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "candidates.jsonl",
+        ledger_path=ledger,
+        work_dir=work_dir,
+        max_iterations=2,
+        dry_run=True,
+    )
+    lin = online_rl.OnlineRLLineage(cfg, collect_batch_fn=fake_collect, train_step_fn=fake_train)
+    r1 = lin.run_single_iteration()
+    assert r1["decision"] == "advance"
+    assert lin.baseline_bankrupt_turns == pytest.approx(53.8125)
+
+    r2 = lin.run_single_iteration()
+    assert r2["decision"] == "rollback"
+    assert r2["rolled_back"] is True
+    assert r2["kill_switch"]["metrics"]["bankrupt_turns_delta"] == pytest.approx(17.4688, abs=1e-3)
+    assert any("bankrupt_turns_delta" in r for r in r2["kill_switch"]["reasons"])
+    assert lin.accepted_steps == 1
+    assert lin.rollbacks == 1
+
+
+def test_build_gpu_learner_command_wires_cap_risk_aux_coef(tmp_path: Path) -> None:
+    """Fix #3A: online RL learner command always wires `--cap-risk-aux-coef` (default 0.40)."""
+    init_p = tmp_path / "pi_0000.cvfc"
+    fzn_p = tmp_path / "arm_d.cvfc"
+    cmd_default = online_rl.build_gpu_learner_command(
+        init_cvfc=init_p,
+        anchor_cvfc=init_p,
+        frozen_ref_cvfc=fzn_p,
+        anchor_mode="dual_anchor",
+        rl_batch="/tmp/batch.npz",
+        out_cvfc=tmp_path / "pi_0001.cvfc",
+        metrics_json=tmp_path / "metrics.json",
+    )
+    assert "--cap-risk-aux-coef" in cmd_default
+    assert float(cmd_default[cmd_default.index("--cap-risk-aux-coef") + 1]) == pytest.approx(0.40)
+
+    cmd_custom = online_rl.build_gpu_learner_command(
+        init_cvfc=init_p,
+        anchor_cvfc=init_p,
+        rl_batch="/tmp/batch.npz",
+        out_cvfc=tmp_path / "pi_0001.cvfc",
+        metrics_json=tmp_path / "metrics.json",
+        cap_risk_aux_coef=0.25,
+    )
+    assert float(cmd_custom[cmd_custom.index("--cap-risk-aux-coef") + 1]) == pytest.approx(0.25)
+
+    cfg = online_rl.OnlineRLConfig(lineage_id="cap_risk_cfg_test", dry_run=True)
+    assert cfg.cap_risk_aux_coef == pytest.approx(0.40)
+    plan = online_rl.build_lineage_plan(cfg)
+    assert plan["hyperparams"]["cap_risk_aux_coef"] == pytest.approx(0.40)
+
+
+# ============================================================================
+# 15. Slow-Creep 187e2ae Helpers: 3-Tier .npz Cleanup, OOM Shield, Burst VMs,
 #     & gcloud Teardown Concurrency Cap
 # ============================================================================
 
@@ -1504,3 +2493,125 @@ def test_gcloud_teardown_concurrency_capped_at_2(tmp_path: Path) -> None:
     res = fleet.stop_and_release_all()
     assert len(res["stopped_vms"]) == 6
     assert in_flight["max"] <= 2
+
+
+# ============================================================================
+# 16. v25_2 Profile, Fail-Closed Binary Staging, Uniform SHA256, & US Spot L4
+# ============================================================================
+
+def test_v25_2_profile_env_fail_closed_binary_staging_and_uniform_sha256(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fc_online_actor_worker as worker
+
+    assert "v25_2" in online_rl.VALID_ENGINE_PROFILES
+    assert "v25_2" in worker.VALID_ENGINE_PROFILES
+    assert "v25_2" in online_rl.ENGINE_PROFILES
+    assert "v25_2" in worker.ENGINE_PROFILES
+
+    for env in (online_rl.build_engine_actor_env("v25_2"), worker.build_engine_env("v25_2", include_mimalloc=False)):
+        assert env["CIV5_FC_V23_INTERFACE"] == "1"
+        assert env["CIV5_FC_V24_PLAN_PERSIST"] == "1"
+        assert env["CIV5_FC_V24_PLAN_EMA"] == "0.15"
+        assert env["CIV5_FC_V24_RIVAL_OBS"] == "1"
+        assert env["CIV5_FC_V25_NAVAL_ECON"] == "1"
+        assert env["CIV5_FC_V25_SAFE_EMERG_SS"] == "0"
+
+    cfg_v25_2 = online_rl.OnlineRLConfig(lineage_id="v25_2_cfg", engine_profile="v25_2", work_dir=tmp_path / "w")
+    assert cfg_v25_2.engine_profile == "v25_2"
+    assert cfg_v25_2.binary.endswith("civ5-headless-fc-pure-v25_2-avx2")
+
+    # 1. Fail closed: NEVER fall back to v25 bytes when v25_2 is requested!
+    with pytest.raises(ValueError, match="Refusing mismatched binary"):
+        online_rl.resolve_local_binary_path(
+            "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v25-avx2",
+            engine_profile="v25_2",
+        )
+
+    # 2. Fail closed when requested local v25_2 binary is missing!
+    missing_v25_2 = tmp_path / "missing_civ5-headless-fc-pure-v25_2-avx2"
+    patched_profiles = {
+        k: dict(v) for k, v in online_rl.ENGINE_PROFILES.items()
+    }
+    patched_profiles["v25_2"]["local_binary"] = str(missing_v25_2)
+    monkeypatch.setattr(online_rl, "ENGINE_PROFILES", patched_profiles)
+    with pytest.raises(FileNotFoundError, match="v25_2"):
+        online_rl.resolve_local_binary_path(str(missing_v25_2), engine_profile="v25_2")
+
+    # 3. Fail closed on non-uniform engine_sha256 across worker VMs in a batch!
+    fake_v25_2 = tmp_path / "civ5-headless-fc-pure-v25_2-avx2"
+    fake_v25_2.write_bytes(b"FAKE_V25_2_BINARY_BYTES")
+    patched_profiles["v25_2"]["local_binary"] = str(fake_v25_2)
+
+    pi0 = tmp_path / "pi0.cvfc"
+    pi0.write_bytes(b"PI0")
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text("", encoding="utf-8")
+
+    fleet = online_rl.SpotFleetManager(
+        owner="online_rl:sha_mismatch",
+        claims_dir=tmp_path / "claims",
+        vm_start_fn=lambda vm: (True, "10.0.0.1", ""),
+        vm_stop_fn=lambda _vm: True,
+    )
+    fleet.acquire_and_start_cpu_fleet(2, online_rl.DEFAULT_CPU_FLEET[:2])
+
+    def run_mismatch(cmd: List[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        sha = "aaaa1111" if "--vm-index 0" in joined else "bbbb2222"
+        payload = {
+            "decisions": 1000,
+            "games_completed": 4,
+            "cp_leak": 0,
+            "engine_sha256": sha,
+            "rl_batch": "/remote/batch.npz",
+        }
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload) + "\n", stderr="")
+
+    cfg_sha = online_rl.OnlineRLConfig(
+        lineage_id="sha_mismatch",
+        engine_profile="v25_2",
+        binary=str(fake_v25_2),
+        init_cvfc=str(pi0),
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "q.jsonl",
+        ledger_path=ledger,
+        work_dir=tmp_path / "w_sha",
+        dry_run=False,
+    )
+    lineage = online_rl.OnlineRLLineage(
+        cfg_sha,
+        fleet=fleet,
+        run_cmd_fn=run_mismatch,
+        enable_remote_staging=False,
+    )
+    with pytest.raises(RuntimeError, match="Non-uniform engine_sha256"):
+        lineage._default_collect_batch(1, pi0, lineage.curriculum.current_mix())
+    fleet.stop_and_release_all()
+
+
+def test_l4_burst_candidates_prioritize_us_spot_zones_first() -> None:
+    cands = online_rl.L4_BURST_CANDIDATES
+    assert len(cands) >= 10
+    # First 7 candidates MUST be US Spot zones covering us-central1, us-east1, us-east4, us-west1, us-west4
+    us_spot_prefix = []
+    for zone, _mtype, _rate, is_spot in cands:
+        if is_spot and zone.startswith("us-"):
+            us_spot_prefix.append(zone)
+        else:
+            break
+    assert len(us_spot_prefix) >= 5, f"Expected US Spot zones first in L4_BURST_CANDIDATES, got {cands[:6]}"
+    regions_covered = {z.rsplit("-", 1)[0] for z in us_spot_prefix}
+    for req_region in ("us-central1", "us-east1", "us-east4", "us-west1", "us-west4"):
+        assert req_region in regions_covered, f"Missing {req_region} in leading US Spot candidates: {us_spot_prefix}"
+    # asia-east1-a on-demand MUST come AFTER all US Spot zones
+    asia_od_idx = next(
+        i for i, (z, _m, _r, sp) in enumerate(cands) if z == "asia-east1-a" and not sp
+    )
+    assert asia_od_idx >= len(us_spot_prefix)
+
+
+
+
+

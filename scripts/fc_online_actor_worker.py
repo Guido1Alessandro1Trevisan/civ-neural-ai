@@ -1,0 +1,1565 @@
+#!/usr/bin/env python3
+"""Self-Contained Online RL CPU Actor Batch Collector (`scripts/fc_online_actor_worker.py`).
+
+Runs on Spot CPU VMs (synced once per VM boot by `scripts/fc_online_rl.py`), strictly
+zero-PyTorch (pure stdlib + NumPy + repo zero-torch parsers). Executes parallel
+unmodified Civ V BNW games capped to physical cores, computes `deity_v4_monotone`
+returns (`gamma_turn=0.9985`), `cap_risk_20t` labels, exact `K=64` 31-key `batch.npz`,
+validates `validate_behavior_old_logp` and `cp_leak == 0`, optionally saves one
+`.fct1.gz` sample for rolling frontier VGS, and emits ONE structured JSON telemetry
+line on stdout.
+"""
+from __future__ import annotations
+
+import argparse
+import bisect
+import concurrent.futures
+import csv
+import gzip
+import hashlib
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+
+import numpy as np
+
+# Support both in-repo execution (`<repo>/scripts/fc_online_actor_worker.py`) and
+# synced standalone bundle execution (`<remote_work_root>/_worker/scripts/...`).
+_THIS_DIR = Path(__file__).resolve().parent
+_BASE_ROOT = _THIS_DIR.parent
+for _p in (str(_THIS_DIR), str(_BASE_ROOT / "src")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import fc_build_preserve_bank as bm  # noqa: E402
+import fc_eval  # noqa: E402
+
+# ============================================================================
+# Canonical Constants (v24/v25/v25_2 Engine Profiles + 31-Key Schema + Seed Hygiene)
+# ============================================================================
+
+DEFAULT_GAMMA_TURN: float = 0.9985
+PERSISTENT_BIN_DIR: str = "/home/guido/civ5-work/bin"
+VALID_ENGINE_PROFILES: Tuple[str, ...] = ("v24", "v25", "v25_2")
+DEFAULT_ENGINE_PROFILE: str = "v25"
+ENGINE_PROFILES: Dict[str, Dict[str, Any]] = {
+    "v24": {
+        "binary_name": "civ5-headless-fc-pure-v24-avx2",
+        "remote_binary": f"{PERSISTENT_BIN_DIR}/civ5-headless-fc-pure-v24-avx2",
+        "local_binary": str(_BASE_ROOT / "runs" / "bin" / "civ5-headless-fc-pure-v24-avx2"),
+        "env": {
+            "CIV5_FC_V23_INTERFACE": "1",
+            "CIV5_FC_V24_PLAN_PERSIST": "1",
+            "CIV5_FC_V24_PLAN_EMA": "0.15",
+            "CIV5_FC_V24_RIVAL_OBS": "1",
+        },
+    },
+    "v25": {
+        "binary_name": "civ5-headless-fc-pure-v25-avx2",
+        "remote_binary": f"{PERSISTENT_BIN_DIR}/civ5-headless-fc-pure-v25-avx2",
+        "local_binary": str(_BASE_ROOT / "runs" / "bin" / "civ5-headless-fc-pure-v25-avx2"),
+        "env": {
+            "CIV5_FC_V23_INTERFACE": "1",
+            "CIV5_FC_V24_PLAN_PERSIST": "1",
+            "CIV5_FC_V24_PLAN_EMA": "0.15",
+            "CIV5_FC_V24_RIVAL_OBS": "1",
+            "CIV5_FC_V25_NAVAL_ECON": "1",
+        },
+    },
+    "v25_2": {
+        "binary_name": "civ5-headless-fc-pure-v25_2-avx2",
+        "remote_binary": f"{PERSISTENT_BIN_DIR}/civ5-headless-fc-pure-v25_2-avx2",
+        "local_binary": str(_BASE_ROOT / "runs" / "bin" / "civ5-headless-fc-pure-v25_2-avx2"),
+        "env": {
+            "CIV5_FC_V23_INTERFACE": "1",
+            "CIV5_FC_V24_PLAN_PERSIST": "1",
+            "CIV5_FC_V24_PLAN_EMA": "0.15",
+            "CIV5_FC_V24_RIVAL_OBS": "1",
+            "CIV5_FC_V25_NAVAL_ECON": "1",
+            "CIV5_FC_V25_SAFE_EMERG_SS": "0",
+        },
+    },
+}
+DEFAULT_DB: str = "/home/guido/civ5-work/data/equal.db"
+DEFAULT_LUA: str = "/home/guido/civ5-work/data/lua"
+MIMALLOC_SO_PATH: str = "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"
+DEFAULT_ONLINE_SEED_BASE: int = 1_600_001
+
+# Strictly forbidden eval/dev/probe/sealed seed span [810001 .. 999999]
+FORBIDDEN_SEED_MIN: int = 810_001
+FORBIDDEN_SEED_MAX: int = 999_999
+
+DIFF_HANDICAP: Dict[str, str] = {
+    "prince": "HANDICAP_PRINCE",
+    "king": "HANDICAP_KING",
+    "emperor": "HANDICAP_EMPEROR",
+    "immortal": "HANDICAP_IMMORTAL",
+    "deity": "HANDICAP_DEITY",
+}
+DIFF_TO_ID: Dict[str, int] = {
+    "prince": 0,
+    "king": 1,
+    "emperor": 2,
+    "immortal": 3,
+    "deity": 4,
+}
+MAP_NAME_TO_LUA: Dict[str, str] = {
+    "pangaea": "Pangaea.lua",
+    "continents": "Continents.lua",
+    "archipelago": "Archipelago.lua",
+}
+
+EXPECTED_31_KEYS: Tuple[str, ...] = (
+    "act_feat",
+    "act_qr",
+    "cand_feat",
+    "cand_mask",
+    "cand_ptr",
+    "cand_rel_qr",
+    "cand_verb",
+    "cap_risk_20t_label",
+    "cap_risk_20t_valid",
+    "cf_group_id",
+    "cf_score",
+    "chosen_idx",
+    "decision_id",
+    "diff_id",
+    "done",
+    "episode_id",
+    "map_w",
+    "mem_prev",
+    "official_outcome",
+    "old_logp",
+    "plan_probs",
+    "returns",
+    "seed",
+    "sub_id",
+    "turn",
+    "turn_reward",
+    "world_feat",
+    "world_hex_qr",
+    "world_mask",
+    "world_rel_packed",
+    "world_type",
+)
+OPTIONAL_EXTRA_KEYS: Tuple[str, ...] = ("behavior_temp",)
+
+
+# ============================================================================
+# Helpers: Engine Profile, Seed Safety, Mix-Spec Job Builder, 31-Key Packing
+# ============================================================================
+
+def resolve_engine_profile(profile: Optional[str], binary: str = "") -> str:
+    raw = str(profile or "").strip().lower()
+    if raw in VALID_ENGINE_PROFILES:
+        return raw
+    if raw and raw != "auto":
+        raise ValueError(f"Unsupported engine_profile {profile!r}; expected one of {VALID_ENGINE_PROFILES}")
+    name = Path(str(binary or "")).name.lower()
+    if "v25_2" in name or "v25.2" in name:
+        return "v25_2"
+    if "v24" in name:
+        return "v24"
+    return DEFAULT_ENGINE_PROFILE
+
+
+def validate_binary_not_shm(binary: str) -> str:
+    raw = str(binary or "").strip()
+    if not raw:
+        raise ValueError("Binary path cannot be empty")
+    norm = os.path.normpath(raw)
+    if raw == "/dev/shm" or raw.startswith("/dev/shm/") or norm == "/dev/shm" or norm.startswith("/dev/shm/"):
+        raise ValueError(f"Refusing volatile /dev/shm binary path: {raw}")
+    return raw
+
+
+def validate_online_seed(seed: int) -> int:
+    s = int(seed)
+    if s <= 0:
+        raise ValueError(f"Seed must be positive, got {s}")
+    if FORBIDDEN_SEED_MIN <= s <= FORBIDDEN_SEED_MAX:
+        raise ValueError(
+            f"Seed {s} collides with reserved eval/dev/sealed range [{FORBIDDEN_SEED_MIN}, {FORBIDDEN_SEED_MAX}]"
+        )
+    return s
+
+
+def sha256_file_full(path: Path) -> str:
+    if not path or not path.is_file():
+        return ""
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def compute_discounted_turn_returns(
+    turn_rewards: np.ndarray,
+    gamma: float = DEFAULT_GAMMA_TURN,
+) -> np.ndarray:
+    """Pure-NumPy FP64 discounted Monte Carlo turn returns (`lam=1.0`, zero PyTorch)."""
+    r_np = np.asarray(turn_rewards, dtype=np.float64).reshape(-1)
+    n = int(r_np.shape[0])
+    if n == 0:
+        return np.empty((0,), dtype=np.float64)
+    g = float(gamma)
+    out = np.empty((n,), dtype=np.float64)
+    acc = 0.0
+    for i in range(n - 1, -1, -1):
+        acc = float(r_np[i]) + g * acc
+        out[i] = acc
+    return out
+
+
+def validate_behavior_old_logp(
+    data: Mapping[str, Any],
+    *,
+    cand_mask: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Pure-NumPy validation that recorded behavior `old_logp` is present, finite, <= 1e-4, and non-degenerate."""
+    if "old_logp" not in data:
+        raise ValueError("--use-behavior-logp requires 'old_logp' array in the RL batch")
+    raw = np.asarray(data["old_logp"], dtype=np.float32).reshape(-1)
+    n = int(raw.shape[0])
+    if n == 0:
+        raise ValueError("--use-behavior-logp received an empty 'old_logp' array")
+    if "sub_id" in data and int(np.asarray(data["sub_id"]).reshape(-1).shape[0]) != n:
+        raise ValueError(
+            f"behavior old_logp length {n} != batch length {int(np.asarray(data['sub_id']).reshape(-1).shape[0])}"
+        )
+    nonfinite_cnt = int(np.sum(~np.isfinite(raw)))
+    if nonfinite_cnt > 0:
+        raise ValueError(f"behavior old_logp contains {nonfinite_cnt}/{n} non-finite (NaN/Inf) entries")
+    max_val = float(np.max(raw))
+    if max_val > 1e-4:
+        raise ValueError(f"behavior old_logp contains invalid positive log-prob max={max_val:.6f} (> 1e-4)")
+
+    check_arr = raw
+    if cand_mask is not None:
+        cm_np = np.asarray(cand_mask, dtype=np.bool_)
+        if cm_np.ndim == 2 and cm_np.shape[0] == n:
+            multi = cm_np.sum(axis=-1) >= 2
+            if bool(np.any(multi)):
+                check_arr = raw[multi]
+    nonzero_frac = float(np.mean(check_arr < -1e-6))
+    if nonzero_frac <= 0.0:
+        raise ValueError(
+            "Degenerate behavior old_logp: all entries are ~0.0 (unrecorded behavior log-probabilities)"
+        )
+    return {
+        "n": n,
+        "min": round(float(np.min(raw)), 6),
+        "max": round(max_val, 6),
+        "mean": round(float(np.mean(raw)), 6),
+        "std": round(float(np.std(raw)), 6),
+        "nonzero_frac": round(nonzero_frac, 6),
+    }
+
+
+def compute_deity_v4_monotone_episode_reward(g: Mapping[str, Any]) -> float:
+    """Pure-Python strictly monotone survival-first + solvent-empire + victory reward (scaled ~[-0.4, +3.25])."""
+    end_t = float(g.get("end_turn", 0) or 0)
+    cap_lost = bool(g.get("cap_lost", False))
+    surv_end = (not cap_lost) and bool(g.get("term_alive", g.get("alive_end", not cap_lost)))
+    alive_50 = bool(g.get("alive_t50", end_t >= 50 and (not cap_lost or end_t > 50)))
+    alive_100 = bool(g.get("alive_t100", end_t >= 100 and (not cap_lost or end_t > 100)))
+    alive_200 = bool(g.get("alive_t200", end_t >= 200 and (not cap_lost or end_t > 200)))
+    snaps = g.get("snapshots") or {}
+    s150 = snaps.get("t150") or {}
+    if "alive_t150" in g and g.get("alive_t150") is not None:
+        alive_150 = bool(g.get("alive_t150"))
+    elif s150 and "alive" in s150:
+        alive_150 = bool(end_t >= 150 and int(s150.get("turn", end_t) or 0) >= 145 and bool(s150.get("alive", False)))
+    else:
+        alive_150 = bool(alive_200 or (alive_100 and end_t >= 150 and (not cap_lost or end_t > 150)))
+
+    r_surv = 0.006 * min(end_t, 250.0)
+    if alive_100:
+        r_surv += 0.45
+    if alive_200:
+        r_surv += 0.55
+    if surv_end:
+        r_surv += 0.35
+    if cap_lost:
+        if end_t <= 120:
+            r_surv -= 1.20
+        elif end_t <= 200:
+            r_surv -= 0.70
+        else:
+            r_surv -= 0.35
+
+    s50 = snaps.get("t50") or {}
+    s100 = snaps.get("t100") or {}
+    t50_mil = float(s50.get("military_units", s50.get("mil_units", g.get("t50_mil", 0))) or 0)
+    t50_cit = float(s50.get("cities", g.get("t50_cities", 0)) or 0)
+    t100_mil = float(s100.get("military_units", s100.get("mil_units", g.get("t100_mil", 0))) or 0)
+    t100_wrk = float(s100.get("workers", g.get("t100_workers", 0)) or 0)
+    t100_cit = float(s100.get("cities", g.get("t100_cities", 0)) or 0)
+    t200_sci = float(g.get("t200_sci", (snaps.get("t200") or {}).get("sci", 0)) or 0)
+
+    r_emp = 0.0
+    if end_t >= 50 and alive_50:
+        if t50_mil >= 3:
+            r_emp += 0.10
+        if 5 <= t50_mil <= 7:
+            r_emp += 0.15
+        if t50_cit >= 3:
+            r_emp += 0.10
+    if alive_100:
+        if t100_mil >= 5:
+            r_emp += 0.12
+        if t100_mil >= 11:
+            r_emp += 0.18
+        if t100_wrk >= 3:
+            r_emp += 0.12
+        if t100_cit >= 4:
+            r_emp += 0.15
+    if alive_200:
+        r_emp += min(1.20, t200_sci / 280.0)
+
+    caps_taken = float(g.get("cities_captured", 0) or 0)
+    r_emp += min(0.45, 0.15 * caps_taken)
+
+    apollo_done = g.get("apollo_done_turn") is not None
+    ss_parts = float(g.get("ss_parts_picked", g.get("ss_parts_added", 0)) or 0)
+    if apollo_done:
+        r_emp += 0.30
+    r_emp += min(0.90, 0.15 * ss_parts)
+
+    bkr = float(g.get("bankrupt_turns", 0) or 0)
+    unh = float(g.get("unhappy_turns", 0) or 0)
+    s200 = snaps.get("t200") or {}
+    w_t150 = float(s150.get("wonders", s200.get("wonders", g.get("t200_wonders", 0))) or 0)
+    r_pen = (
+        -min(0.35, 0.005 * bkr)
+        - min(0.25, 0.003 * unh)
+        - min(0.20, 0.025 * max(0.0, w_t150 - 2.0))
+    )
+    surv_gate = 1.0 if alive_200 else (0.5 if alive_150 else 0.0)
+    r_solv = 0.0
+    if surv_gate > 0.0:
+        surv_frac = min(1.0, max(0.0, end_t / 200.0)) * surv_gate
+        r_solv = 0.80 * surv_frac * max(0.0, 1.0 - bkr / 60.0)
+        r_pen -= min(0.70, 0.005 * max(0.0, bkr - 25.0)) * surv_gate
+
+    r_win = 0.0
+    if bool(g.get("non_time_win", False)):
+        r_win = 3.00 + 0.50 * max(0.0, (320.0 - end_t) / 100.0)
+    elif bool(g.get("official_win", g.get("won", False))):
+        r_win = 1.50
+
+    return float(0.30 * (r_surv + r_emp + r_solv + r_pen + r_win))
+
+
+def compute_causal_deity_v4_turn_rewards(
+    turns: Sequence[int],
+    r_tot: float,
+    *,
+    seat_rows: Optional[Mapping[int, Mapping[str, Any]]] = None,
+    summary_csv: Optional[Path] = None,
+    seat: int = 0,
+) -> Dict[int, float]:
+    """Pure-Python strictly causal per-turn rewards summing to `r_tot` with ZERO future outcome leakage."""
+    uniq_t = sorted({int(t) for t in turns})
+    if not uniq_t:
+        return {}
+    if len(uniq_t) == 1:
+        return {uniq_t[0]: float(r_tot)}
+
+    rows_by_t: Dict[int, Mapping[str, Any]] = {}
+    if seat_rows is not None:
+        rows_by_t = {int(k): v for k, v in seat_rows.items()}
+    elif summary_csv is not None and Path(summary_csv).is_file():
+        with open(summary_csv, "r", encoding="utf-8", errors="replace") as fp:
+            for row in csv.DictReader(fp):
+                pid = int(fc_eval._fv(row, "player", "seat", default=-1))
+                t_val = int(fc_eval._fv(row, "turn", default=-1))
+                if pid == int(seat) and t_val >= 0:
+                    rows_by_t[t_val] = row
+
+    def _causal_empire_pot(row: Mapping[str, Any]) -> float:
+        cities = fc_eval._fv(row, "cities")
+        pop = fc_eval._fv(row, "population", "pop")
+        sci = fc_eval._fv(row, "science")
+        prod = fc_eval._fv(row, "production", "prod")
+        techs = fc_eval._fv(row, "techs")
+        workers = fc_eval._fv(row, "workers")
+        mil = fc_eval._fv(row, "military_might", "might")
+        return float(
+            0.025 * min(max(cities, 0.0), 8.0)
+            + 0.0020 * min(max(pop, 0.0), 180.0)
+            + 0.0015 * min(max(sci, 0.0), 600.0)
+            + 0.0010 * min(max(prod, 0.0), 300.0)
+            + 0.0080 * min(max(techs, 0.0), 80.0)
+            + 0.0100 * min(max(workers, 0.0), 6.0)
+            + 0.0008 * min(max(mil, 0.0), 400.0)
+        )
+
+    turn_r: Dict[int, float] = {uniq_t[0]: 0.0}
+    prev_pot: Optional[float] = _causal_empire_pot(rows_by_t[uniq_t[0]]) if uniq_t[0] in rows_by_t else None
+    prev_t = uniq_t[0]
+    for t_val in uniq_t[1:-1]:
+        r_t = 0.0
+        row = rows_by_t.get(t_val)
+        if row is not None:
+            pot_t = _causal_empire_pot(row)
+            if prev_pot is not None:
+                r_t += 0.15 * (pot_t - prev_pot)
+            prev_pot = pot_t
+            alive_t = bool(fc_eval._fv(row, "alive", default=1.0) > 0.5)
+            if alive_t and prev_t < 250:
+                dt_surv = max(0, min(t_val, 250) - prev_t)
+                r_t += (0.30 * 0.006) * float(dt_surv)
+            treasury = fc_eval._fv(row, "gold", "treasury", default=1.0)
+            gpt = fc_eval._fv(row, "gold_per_turn", "gpt", "net_gpt", default=0.0)
+            hap = fc_eval._fv(row, "happiness", default=0.0)
+            if treasury <= 0.0 and gpt < 0.0:
+                r_t -= 0.0015
+            if hap < 0.0:
+                r_t -= 0.0009
+        turn_r[t_val] = float(r_t)
+        prev_t = t_val
+
+    sum_inter = sum(turn_r[t_val] for t_val in uniq_t[:-1])
+    turn_r[uniq_t[-1]] = float(r_tot - sum_inter)
+    return turn_r
+
+
+def extract_capital_events_from_game(
+    summary_csv: Path,
+    events_csv: Path,
+    *,
+    seat: int = 0,
+) -> Dict[str, Any]:
+    """Pure-Python extractor for `max_observed_turn`, capital capture/recapture turns, and held map."""
+    max_obs = 0
+    explicit_held: Dict[int, bool] = {}
+    seat_alive_turns: Dict[int, bool] = {}
+    if summary_csv.is_file():
+        with open(summary_csv, "r", encoding="utf-8", errors="replace") as fp:
+            for row in csv.DictReader(fp):
+                t = int(fc_eval._fv(row, "turn", default=-1))
+                if t >= 0:
+                    max_obs = max(max_obs, t)
+                pid = int(fc_eval._fv(row, "player", "seat", default=-1))
+                if pid == seat and t >= 0:
+                    for hkey in ("capital_held", "holds_capital", "has_capital"):
+                        if hkey in row and row[hkey] not in (None, ""):
+                            explicit_held[t] = bool(fc_eval._fv(row, hkey) >= 0.5)
+                            break
+                    cities = int(fc_eval._fv(row, "cities", default=1))
+                    al_raw = row.get("alive", None)
+                    alive = (cities > 0) and (al_raw in (None, "") or int(float(al_raw)) == 1)
+                    seat_alive_turns[t] = alive
+
+    capture_turns: List[int] = []
+    recapture_turns: List[int] = []
+    if events_csv.is_file():
+        with open(events_csv, "r", encoding="utf-8", errors="replace") as fp:
+            for row in csv.DictReader(fp):
+                t = int(fc_eval._fv(row, "turn", default=-1))
+                if t >= 0:
+                    max_obs = max(max_obs, t)
+                etype = str(row.get("type", row.get("event", ""))).strip().lower()
+                det = str(row.get("detail", row.get("extra", "")))
+                det_l = det.lower()
+                a_id = int(fc_eval._fv(row, "a", "player", "winner", default=-1))
+                b_id = int(fc_eval._fv(row, "b", "from_player", "old_owner", "loser", default=-1))
+                is_cap = ("capital" in det_l) or ("cap=1" in det_l) or ("orig_cap=1" in det_l)
+                if etype in ("capture", "city_capture", "city_captured", "city_lost") and is_cap and t >= 0:
+                    is_loss = (
+                        (b_id == seat)
+                        or (f"from={seat}" in det_l)
+                        or (f"old_owner={seat}" in det_l)
+                        or (f"loser={seat}" in det_l)
+                        or (etype == "city_lost" and b_id < 0 and a_id == seat)
+                    )
+                    if is_loss:
+                        capture_turns.append(t)
+                    elif a_id == seat and (
+                        (f"orig_owner={seat}" in det_l)
+                        or ("own_capital" in det_l)
+                        or ("recapture" in det_l)
+                        or ("liberated" in det_l)
+                    ):
+                        recapture_turns.append(t)
+
+    held_map: Optional[Dict[int, bool]] = explicit_held if explicit_held else None
+    if held_map is None and seat_alive_turns and not capture_turns:
+        if any(not al for al in seat_alive_turns.values()):
+            held_map = dict(seat_alive_turns)
+
+    return {
+        "max_observed_turn": int(max_obs),
+        "capital_capture_turns": sorted(set(capture_turns)),
+        "capital_recapture_turns": sorted(set(recapture_turns)),
+        "capital_held_by_turn": held_map,
+    }
+
+
+def compute_capital_captured_within_20t_labels(
+    turns: Union[Sequence[int], np.ndarray],
+    *,
+    max_observed_turn: int,
+    capital_capture_turns: Optional[Sequence[int]] = None,
+    capital_held_by_turn: Optional[Union[Sequence[bool], np.ndarray, Mapping[int, bool]]] = None,
+    capital_recapture_turns: Sequence[int] = (),
+    initial_capital_held: bool = True,
+    horizon: int = 20,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Pure-NumPy right-censored labels for `capital_captured_within_20t`."""
+    h = int(horizon)
+    if h < 1:
+        raise ValueError(f"horizon must be >= 1, got {horizon}")
+    turns_arr = np.asarray(turns, dtype=np.int64).reshape(-1)
+    n = int(turns_arr.shape[0])
+    labels = np.full((n,), -1.0, dtype=np.float32)
+    valid = np.zeros((n,), dtype=np.bool_)
+    if n == 0:
+        return labels, valid
+
+    max_obs = int(max_observed_turn)
+    if (not capital_capture_turns) and isinstance(capital_held_by_turn, Mapping):
+        inferred: List[int] = []
+        hm_sorted = sorted((int(k), bool(v)) for k, v in capital_held_by_turn.items())
+        prev_h: Optional[bool] = None
+        for t_k, is_h in hm_sorted:
+            if prev_h is True and not is_h:
+                inferred.append(t_k)
+            prev_h = is_h
+        cap_turns = sorted(set(inferred))
+    elif capital_capture_turns:
+        cap_turns = sorted({int(t) for t in capital_capture_turns})
+    else:
+        cap_turns = []
+    recap_turns = sorted({int(t) for t in capital_recapture_turns})
+
+    if capital_held_by_turn is None:
+        events: List[Tuple[int, int]] = [(t_c, 0) for t_c in cap_turns] + [(t_r, 1) for t_r in recap_turns]
+        events.sort(key=lambda x: (x[0], x[1]))
+        ev_turns = [e[0] for e in events]
+        ev_states: List[bool] = [bool(e[1] == 1) for e in events]
+        held_arr = np.empty((n,), dtype=np.bool_)
+        for i in range(n):
+            t_i = int(turns_arr[i])
+            pos = bisect.bisect_right(ev_turns, t_i)
+            held_arr[i] = ev_states[pos - 1] if pos > 0 else bool(initial_capital_held)
+    elif isinstance(capital_held_by_turn, Mapping):
+        hm_int = {int(k): bool(v) for k, v in capital_held_by_turn.items()}
+        hm_keys = sorted(hm_int.keys())
+        held_arr = np.empty((n,), dtype=np.bool_)
+        for i in range(n):
+            t_i = int(turns_arr[i])
+            if t_i in hm_int:
+                held_arr[i] = hm_int[t_i]
+            else:
+                pos = bisect.bisect_right(hm_keys, t_i)
+                held_arr[i] = hm_int[hm_keys[pos - 1]] if pos > 0 else bool(initial_capital_held)
+    else:
+        held_arr = np.asarray(capital_held_by_turn, dtype=np.bool_).reshape(-1)
+        if held_arr.shape[0] != n:
+            raise ValueError(f"capital_held_by_turn length {held_arr.shape[0]} != turns length {n}")
+
+    for i in range(n):
+        if not bool(held_arr[i]):
+            continue
+        t_i = int(turns_arr[i])
+        t_end = t_i + h
+        pos = bisect.bisect_right(cap_turns, t_i)
+        if pos < len(cap_turns) and cap_turns[pos] <= t_end:
+            labels[i] = 1.0
+            valid[i] = True
+        elif max_obs >= t_end:
+            labels[i] = 0.0
+            valid[i] = True
+    return labels, valid
+
+
+def parse_fct1_with_returns(
+    fct1_path: Path,
+    G_by_turn: Dict[int, float],
+    *,
+    seed: int,
+    unit_order_keep_prob: float = 0.25,
+    micro_keep_prob: float = 0.10,
+    rng: np.random.Generator,
+) -> List[Dict[str, Any]]:
+    """Pure-NumPy parser for Seat-0 decisions from `.fct1(.gz)` with exact `old_logp` and `plan_probs`."""
+    if not G_by_turn:
+        return []
+    raw = gzip.open(fct1_path, "rb").read() if str(fct1_path).endswith(".gz") else fct1_path.read_bytes()
+    mv = memoryview(raw)
+    n_bytes = len(mv)
+    if n_bytes < bm._HDR.size:
+        return []
+    magic, ver, dw, dc, fdtype, _ = bm._HDR.unpack_from(mv, 0)
+    if magic != bm.FCT1_MAGIC or ver != bm.FCT1_VERSION or dw != bm.D_WORLD_IN or dc != bm.D_CAND_IN:
+        return []
+    is_fp16 = fdtype == bm.FCT1_DTYPE_FP16
+    f_dt = np.dtype("<f2") if is_fp16 else np.dtype("<f4")
+    f_sz = 2 if is_fp16 else 4
+    mem_plan_bytes = (bm.D_MEM + bm.N_PLANS) * f_sz
+    act_feat_bytes = bm.D_ACT_IN * f_sz
+
+    sorted_turns = sorted(G_by_turn.keys())
+    pos = bm._HDR.size
+    worlds: Dict[int, Dict[str, Any]] = {}
+    records: List[Dict[str, Any]] = []
+
+    while pos + 4 <= n_bytes:
+        (ftype,) = bm._FTYPE.unpack_from(mv, pos)
+        pos += 4
+        if ftype == bm.FCT1_FRAME_WORLD:
+            if pos + bm._WMETA.size + bm._WORLD_FIXED_TAIL > n_bytes:
+                break
+            w_epoch, turn, seat, map_w, map_h, wrap_x, _na, has_mp, _ = bm._WMETA.unpack_from(mv, pos)
+            pos += bm._WMETA.size
+            mask_u8 = np.frombuffer(mv, dtype=np.uint8, count=bm.L_WORLD, offset=pos + bm.L_WORLD)
+            n_active = int(np.count_nonzero(mask_u8))
+            feat_bytes = n_active * bm.D_WORLD_IN * f_sz
+            extra = mem_plan_bytes if has_mp != 0 else 0
+            if pos + bm._WORLD_FIXED_TAIL + feat_bytes + extra > n_bytes:
+                break
+            if int(seat) != 0:
+                pos += bm._WORLD_FIXED_TAIL + feat_bytes + extra
+                continue
+
+            type_id = np.frombuffer(mv, dtype=np.uint8, count=bm.L_WORLD, offset=pos).copy()
+            pos += bm.L_WORLD
+            mask = (np.frombuffer(mv, dtype=np.uint8, count=bm.L_WORLD, offset=pos) != 0).copy()
+            pos += bm.L_WORLD
+            hex_qr = np.frombuffer(mv, dtype="<i2", count=bm.L_WORLD * 2, offset=pos).reshape(bm.L_WORLD, 2).copy()
+            pos += bm._HEX_QR_BYTES
+            rel_packed = np.frombuffer(mv, dtype=np.uint8, count=bm._REL_PACKED_BYTES, offset=pos).copy()
+            pos += bm._REL_PACKED_BYTES
+            feat = np.zeros((bm.L_WORLD, bm.D_WORLD_IN), dtype=np.float16)
+            if n_active > 0:
+                av = np.frombuffer(mv, dtype=f_dt, count=n_active * bm.D_WORLD_IN, offset=pos)
+                feat[mask] = av.astype(np.float16, copy=False).reshape(n_active, bm.D_WORLD_IN)
+                pos += feat_bytes
+            mem_prev = np.zeros((bm.D_MEM,), dtype=np.float16)
+            plan_probs: Optional[np.ndarray] = None
+            if has_mp != 0:
+                mem_prev = np.frombuffer(mv, dtype=f_dt, count=bm.D_MEM, offset=pos).astype(np.float16).copy()
+                plan_probs = np.frombuffer(
+                    mv, dtype=f_dt, count=bm.N_PLANS, offset=pos + bm.D_MEM * f_sz
+                ).astype(np.float32).copy()
+                pos += extra
+            eff_map_w = int(map_w) if (wrap_x != 0 and map_w > 0) else 0
+            w_entry: Dict[str, Any] = {
+                "world_feat": feat,
+                "world_type": type_id,
+                "world_mask": mask,
+                "world_hex_qr": hex_qr,
+                "world_rel_packed": rel_packed,
+                "mem_prev": mem_prev,
+                "map_w": eff_map_w,
+            }
+            if plan_probs is not None:
+                w_entry["plan_probs"] = plan_probs
+            worlds[int(w_epoch)] = w_entry
+        elif ftype == bm.FCT1_FRAME_DECISION:
+            if pos + bm._DMETA.size + act_feat_bytes > n_bytes:
+                break
+            (
+                turn, seat, sub_id, _is_t, _orig, num_cands, w_epoch,
+                act_q, act_r, chosen_idx, _res, log_prob, _ve,
+            ) = bm._DMETA.unpack_from(mv, pos)
+            pos += bm._DMETA.size
+            k = int(num_cands)
+            cands_bytes = k * (1 + 1 + 4 + bm.D_CAND_IN * f_sz)
+            if pos + act_feat_bytes + cands_bytes > n_bytes:
+                break
+            if int(seat) != 0 or k < 2 or k > bm.MAX_CANDS or chosen_idx < 0 or chosen_idx >= k:
+                pos += act_feat_bytes + cands_bytes
+                continue
+            sid_i = int(sub_id)
+            if sid_i == 11 and unit_order_keep_prob < 1.0 and rng.random() > unit_order_keep_prob:
+                pos += act_feat_bytes + cands_bytes
+                continue
+            if sid_i in (2, 9, 12) and micro_keep_prob < 1.0 and rng.random() > micro_keep_prob:
+                pos += act_feat_bytes + cands_bytes
+                continue
+            w = worlds.get(int(w_epoch))
+            if w is None or not math.isfinite(float(log_prob)):
+                pos += act_feat_bytes + cands_bytes
+                continue
+
+            act_feat = np.frombuffer(mv, dtype=f_dt, count=bm.D_ACT_IN, offset=pos).astype(np.float16).copy()
+            pos += act_feat_bytes
+            cv = np.frombuffer(mv, dtype=np.uint8, count=k, offset=pos).copy()
+            pos += k
+            cp = np.frombuffer(mv, dtype=np.int8, count=k, offset=pos).copy()
+            pos += k
+            cr = np.frombuffer(mv, dtype="<i2", count=k * 2, offset=pos).reshape(k, 2).copy()
+            pos += k * 4
+            cf = np.frombuffer(mv, dtype=f_dt, count=k * bm.D_CAND_IN, offset=pos).astype(np.float16).reshape(k, bm.D_CAND_IN).copy()
+            pos += k * bm.D_CAND_IN * f_sz
+
+            g_t = G_by_turn.get(int(turn))
+            if g_t is None:
+                idx_s = min(len(sorted_turns) - 1, int(np.searchsorted(sorted_turns, int(turn))))
+                g_t = G_by_turn[sorted_turns[idx_s]]
+
+            records.append(
+                {
+                    "w": w,
+                    "sub_id": int(sub_id),
+                    "turn": int(turn),
+                    "seed": int(seed),
+                    "act_feat": act_feat,
+                    "act_qr": np.array([act_q, act_r], dtype=np.int16),
+                    "k": k,
+                    "cand_verb": cv,
+                    "cand_ptr": cp,
+                    "cand_rel_qr": cr,
+                    "cand_feat": cf,
+                    "chosen_idx": int(chosen_idx),
+                    "old_logp": float(log_prob),
+                    "ret": float(g_t),
+                }
+            )
+        elif ftype == bm.FCT1_FRAME_OUTCOME:
+            pos += bm._OUTCOME.size
+        else:
+            break
+    return records
+
+
+def build_engine_env(
+    engine_profile: str,
+    *,
+    db_path: str = DEFAULT_DB,
+    lua_path: str = DEFAULT_LUA,
+    include_mimalloc: bool = True,
+) -> Dict[str, str]:
+    prof = resolve_engine_profile(engine_profile)
+    env: Dict[str, str] = {
+        "CIV5_FC_DB": str(db_path),
+        "CIV5_FC_LUA": str(lua_path),
+        "CIV5_FC_FEAT_SCHEMA": "2",
+        "CIV5_FC_RECORD_SEAT0_ONLY": "1",
+        "CIV5_FC_STRICT_AUDIT": "1",
+        "CIV5_FC_V23_INTERFACE": "1",
+        "CIV5_FC_V24_PLAN_PERSIST": "1",
+        "CIV5_FC_V24_PLAN_EMA": "0.15",
+        "CIV5_FC_V24_RIVAL_OBS": "1",
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+    }
+    env.update(ENGINE_PROFILES[prof]["env"])
+    if prof in ("v25", "v25_2"):
+        env["CIV5_FC_V25_NAVAL_ECON"] = "1"
+    if prof == "v25_2":
+        env["CIV5_FC_V25_SAFE_EMERG_SS"] = "0"
+    if include_mimalloc and os.path.exists(MIMALLOC_SO_PATH):
+        env["LD_PRELOAD"] = MIMALLOC_SO_PATH
+        env["MIMALLOC_ALLOW_LARGE_OS_PAGES"] = "1"
+        env["MIMALLOC_PURGE_DELAY"] = "-1"
+    return env
+
+
+def compute_local_physical_cap(requested_workers: int) -> int:
+    req = max(1, int(requested_workers))
+    logical = os.cpu_count() or req
+    phys = max(1, logical // 2) if logical >= 4 else logical
+    return max(1, min(req, phys))
+
+
+def _canonical_map_lua(name: str) -> str:
+    s = str(name or "").strip()
+    if s.lower().endswith(".lua"):
+        return s
+    return MAP_NAME_TO_LUA.get(s.lower(), "Archipelago.lua")
+
+
+def build_jobs_from_mix_spec(
+    mix_spec: Mapping[str, Any],
+    *,
+    total_games: int,
+    group_k: int = 4,
+    seed_start: int = DEFAULT_ONLINE_SEED_BASE,
+    turns: int = 360,
+    temp: float = 0.25,
+    temp_schedule: Optional[Sequence[float]] = None,
+) -> List[Dict[str, Any]]:
+    """Expand a `CurriculumMix` JSON spec into deterministic CRN game jobs with disjoint seeds."""
+    k = max(1, int(group_k))
+    n_games = max(k, int(total_games))
+    n_seeds = max(1, int(math.ceil(float(n_games) / float(k))))
+
+    diff_w_raw = mix_spec.get("difficulty_weights") or {"prince": 0.60, "king": 0.40}
+    diffs_order = ("prince", "king", "emperor", "deity")
+    diff_w = {d: max(0.0, float(diff_w_raw.get(d, 0.0) or 0.0)) for d in diffs_order}
+    tot_dw = sum(diff_w.values())
+    if tot_dw <= 0.0:
+        diff_w = {"prince": 0.60, "king": 0.40, "emperor": 0.0, "deity": 0.0}
+        tot_dw = 1.0
+    diff_w = {d: v / tot_dw for d, v in diff_w.items()}
+
+    anchor = mix_spec.get("peaceful_anchor") or {}
+    anchor_share = float(
+        anchor.get("share", mix_spec.get("peaceful_archipelago_share", 0.20)) or 0.20
+    )
+    anchor_diff = str(anchor.get("difficulty", "prince") or "prince").strip().lower()
+    if anchor_diff not in DIFF_HANDICAP:
+        anchor_diff = "prince"
+    anchor_map = _canonical_map_lua(str(anchor.get("map_script", "Archipelago") or "Archipelago"))
+
+    map_w_raw = mix_spec.get("map_weights") or {"Pangaea": 0.33, "Continents": 0.33, "Archipelago": 0.34}
+    map_pairs: List[Tuple[str, float]] = [
+        (_canonical_map_lua(mk), max(0.0, float(mv or 0.0))) for mk, mv in map_w_raw.items()
+    ]
+    map_pairs = [(m, w) for m, w in map_pairs if w > 0.0]
+    if not map_pairs:
+        map_pairs = [("Pangaea.lua", 0.33), ("Continents.lua", 0.33), ("Archipelago.lua", 0.34)]
+    tot_mw = sum(w for _, w in map_pairs)
+    map_pairs = [(m, w / tot_mw) for m, w in map_pairs]
+
+    # Allocate peaceful anchor seeds first (>= 20% Prince/Archipelago floor)
+    n_anchor = min(n_seeds, max(1, int(math.ceil(n_seeds * anchor_share - 1e-9)))) if anchor_share > 0.0 else 0
+    seed_plan: List[Tuple[str, str, bool]] = [(anchor_diff, anchor_map, True) for _ in range(n_anchor)]
+
+    rem_seeds = n_seeds - n_anchor
+    if rem_seeds > 0:
+        rem_w = dict(diff_w)
+        rem_w[anchor_diff] = max(0.0, rem_w.get(anchor_diff, 0.0) - anchor_share)
+        s_rem = sum(rem_w.values())
+        if s_rem <= 1e-9:
+            rem_w = dict(diff_w)
+            s_rem = sum(rem_w.values())
+        raw_cnt = {d: (rem_w[d] / s_rem) * rem_seeds for d in diffs_order}
+        cnts = {d: int(math.floor(raw_cnt[d])) for d in diffs_order}
+        left = rem_seeds - sum(cnts.values())
+        for d in sorted(diffs_order, key=lambda x: raw_cnt[x] - math.floor(raw_cnt[x]), reverse=True):
+            if left <= 0:
+                break
+            if rem_w[d] > 0.0:
+                cnts[d] += 1
+                left -= 1
+
+        # Build balanced map cycle honoring map_weights
+        map_cycle: List[str] = []
+        raw_m = [(m, w * rem_seeds) for m, w in map_pairs]
+        m_cnts = {m: int(math.floor(c)) for m, c in raw_m}
+        m_left = rem_seeds - sum(m_cnts.values())
+        for m, c in sorted(raw_m, key=lambda item: item[1] - math.floor(item[1]), reverse=True):
+            if m_left <= 0:
+                break
+            m_cnts[m] += 1
+            m_left -= 1
+        # Interleave maps evenly across remaining seeds
+        m_names = [m for m, _ in map_pairs]
+        while len(map_cycle) < rem_seeds:
+            added = False
+            for m in m_names:
+                if m_cnts.get(m, 0) > 0 and len(map_cycle) < rem_seeds:
+                    map_cycle.append(m)
+                    m_cnts[m] -= 1
+                    added = True
+            if not added:
+                break
+
+        rem_diffs: List[str] = []
+        for d in diffs_order:
+            rem_diffs.extend([d] * cnts[d])
+        for idx_r, d in enumerate(rem_diffs):
+            mp = map_cycle[idx_r % len(map_cycle)] if map_cycle else "Continents.lua"
+            seed_plan.append((d, mp, False))
+
+    eff_temps = [float(x) for x in (temp_schedule or []) if float(x) >= 0.0]
+    if not eff_temps:
+        if k > 1:
+            eff_temps = [0.15, 0.22, 0.28, 0.35]
+        else:
+            eff_temps = [float(temp)]
+
+    jobs: List[Dict[str, Any]] = []
+    for idx_s, (diff, map_lua, is_anchor) in enumerate(seed_plan):
+        seed = validate_online_seed(int(seed_start) + idx_s)
+        did = DIFF_TO_ID[diff]
+        oh = DIFF_HANDICAP[diff]
+        for rep in range(k):
+            eff_t = eff_temps[rep % len(eff_temps)]
+            fc_seed = (
+                (seed * 2654435761)
+                ^ ((rep + 7) * 0x9E3779B97F4A7C15)
+                ^ ((did + 1) * 131)
+            ) & 0xFFFFFFFFFFFFFFFF
+            ep_id = (did * 100_000_000 + seed) * 100 + rep
+            jobs.append(
+                {
+                    "seed": seed,
+                    "rep": rep,
+                    "difficulty": diff,
+                    "diff_id": did,
+                    "opp_handicap": oh,
+                    "map": map_lua,
+                    "peaceful_anchor": bool(is_anchor),
+                    "turns": int(turns),
+                    "temp": float(eff_t),
+                    "fc_seed": int(fc_seed),
+                    "episode_id": int(ep_id),
+                }
+            )
+    return jobs
+
+
+def pack_31key_batch_npz(
+    samples: Sequence[Mapping[str, Any]],
+    out_path: Path,
+    *,
+    max_cands: int = 64,
+) -> Dict[str, Any]:
+    """Pack decision samples into exact 31-key `K=64` `.npz` schema atomically + validate behavior logp."""
+    n = len(samples)
+    if n <= 0:
+        raise ValueError("Cannot pack empty sample list into 31-key batch.npz")
+    k_width = int(max_cands)
+
+    wf = np.zeros((n, bm.L_WORLD, bm.D_WORLD_IN), dtype=np.float16)
+    wt = np.zeros((n, bm.L_WORLD), dtype=np.uint8)
+    wm = np.zeros((n, bm.L_WORLD), dtype=np.bool_)
+    wqr = np.zeros((n, bm.L_WORLD, 2), dtype=np.int16)
+    wrel_p = np.zeros((n, bm._REL_PACKED_BYTES), dtype=np.uint8)
+    mp = np.zeros((n, bm.D_MEM), dtype=np.float16)
+    plan_p = np.zeros((n, bm.N_PLANS), dtype=np.float32)
+
+    af = np.zeros((n, bm.D_ACT_IN), dtype=np.float16)
+    aqr = np.zeros((n, 2), dtype=np.int16)
+    sid = np.zeros((n,), dtype=np.uint8)
+
+    cf = np.zeros((n, k_width, bm.D_CAND_IN), dtype=np.float16)
+    cv = np.zeros((n, k_width), dtype=np.uint8)
+    cp = np.full((n, k_width), -1, dtype=np.int8)
+    cr = np.zeros((n, k_width, 2), dtype=np.int16)
+    cm = np.zeros((n, k_width), dtype=np.bool_)
+
+    chosen = np.zeros((n,), dtype=np.int16)
+    old_lp = np.zeros((n,), dtype=np.float32)
+    beh_temp = np.ones((n,), dtype=np.float32)
+    ret = np.zeros((n,), dtype=np.float32)
+    turn_rew = np.zeros((n,), dtype=np.float32)
+    dones_arr = np.zeros((n,), dtype=np.bool_)
+    ep_ids_arr = np.zeros((n,), dtype=np.int64)
+    map_w = np.zeros((n,), dtype=np.int16)
+    seeds = np.zeros((n,), dtype=np.int32)
+    turns = np.zeros((n,), dtype=np.int16)
+    diff_ids = np.zeros((n,), dtype=np.uint8)
+    cap_lbl = np.full((n,), -1.0, dtype=np.float32)
+    cap_val = np.zeros((n,), dtype=np.bool_)
+    cf_gid = np.zeros((n,), dtype=np.int64)
+    cf_sc = np.zeros((n,), dtype=np.float32)
+    off_out = np.zeros((n,), dtype=np.int8)
+    dec_id = np.zeros((n,), dtype=np.int64)
+
+    for i, s in enumerate(samples):
+        w = s["w"]
+        wf[i] = w["world_feat"]
+        wt[i] = w["world_type"]
+        wm[i] = w["world_mask"]
+        wqr[i] = w["world_hex_qr"]
+        wrel_p[i] = w["world_rel_packed"]
+        mp[i] = w["mem_prev"]
+        pp_i = s.get("plan_probs", w.get("plan_probs"))
+        if pp_i is not None:
+            plan_p[i] = np.asarray(pp_i, dtype=np.float32)
+
+        af[i] = s["act_feat"]
+        aqr[i] = s["act_qr"]
+        sid[i] = int(s["sub_id"])
+
+        k = min(k_width, int(s["k"]))
+        cf[i, :k] = s["cand_feat"][:k]
+        cv[i, :k] = s["cand_verb"][:k]
+        cp[i, :k] = s["cand_ptr"][:k]
+        cr[i, :k] = s["cand_rel_qr"][:k]
+        cm[i, :k] = True
+
+        chosen[i] = int(s["chosen_idx"])
+        old_lp[i] = float(s["old_logp"])
+        raw_bt = float(s.get("behavior_temp", 1.0))
+        beh_temp[i] = raw_bt if (math.isfinite(raw_bt) and raw_bt > 1e-4) else 1.0
+        ret[i] = float(s["ret"])
+        turn_rew[i] = float(s.get("turn_reward", 0.0))
+        dones_arr[i] = bool(s.get("done", False))
+        ep_ids_arr[i] = int(s["episode_id"])
+        map_w[i] = int(w["map_w"])
+        seeds[i] = int(s["seed"])
+        turns[i] = int(s["turn"])
+        diff_ids[i] = int(s.get("diff_id", 0))
+        cap_lbl[i] = float(s.get("cap_risk_20t_label", -1.0))
+        cap_val[i] = bool(s.get("cap_risk_20t_valid", False))
+        cf_gid[i] = int(s["cf_group_id"])
+        cf_sc[i] = float(s["cf_score"])
+        off_out[i] = int(s.get("official_outcome", 0))
+        dec_id[i] = int(s["decision_id"])
+
+    payload: Dict[str, np.ndarray] = {
+        "act_feat": af,
+        "act_qr": aqr,
+        "behavior_temp": beh_temp,
+        "cand_feat": cf,
+        "cand_mask": cm,
+        "cand_ptr": cp,
+        "cand_rel_qr": cr,
+        "cand_verb": cv,
+        "cap_risk_20t_label": cap_lbl,
+        "cap_risk_20t_valid": cap_val,
+        "cf_group_id": cf_gid,
+        "cf_score": cf_sc,
+        "chosen_idx": chosen,
+        "decision_id": dec_id,
+        "diff_id": diff_ids,
+        "done": dones_arr,
+        "episode_id": ep_ids_arr,
+        "map_w": map_w,
+        "mem_prev": mp,
+        "official_outcome": off_out,
+        "old_logp": old_lp,
+        "plan_probs": plan_p,
+        "returns": ret,
+        "seed": seeds,
+        "sub_id": sid,
+        "turn": turns,
+        "turn_reward": turn_rew,
+        "world_feat": wf,
+        "world_hex_qr": wqr,
+        "world_mask": wm,
+        "world_rel_packed": wrel_p,
+        "world_type": wt,
+    }
+    expected_all = set(EXPECTED_31_KEYS) | set(OPTIONAL_EXTRA_KEYS)
+    if not set(EXPECTED_31_KEYS).issubset(payload.keys()) or not set(payload.keys()).issubset(expected_all):
+        raise RuntimeError(f"Internal batch key mismatch: {sorted(payload.keys())}")
+
+    for fk in ("behavior_temp", "cf_score", "old_logp", "returns", "turn_reward", "cap_risk_20t_label", "plan_probs"):
+        if not np.all(np.isfinite(payload[fk])):
+            raise ValueError(f"Non-finite values in packed array {fk}")
+    if not np.all(payload["behavior_temp"] > 0.0):
+        raise ValueError("Non-positive values in packed array behavior_temp")
+
+    beh_proof = validate_behavior_old_logp(payload, cand_mask=cm)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_npz = out_path.with_name(f".{out_path.stem}.{os.getpid()}.tmp.npz")
+    try:
+        np.savez(tmp_npz, **payload)
+        os.replace(str(tmp_npz), str(out_path))
+    except Exception:
+        try:
+            if tmp_npz.exists():
+                tmp_npz.unlink()
+        except OSError:
+            pass
+        raise
+
+    return {
+        "path": str(out_path),
+        "n_samples": n,
+        "max_k": k_width,
+        "keys_31_verified": True,
+        "size_mb": round(out_path.stat().st_size / (1024 * 1024), 2),
+        "behavior_old_logp": beh_proof,
+    }
+
+
+def _discover_lua_flags(lua_root: Path) -> List[str]:
+    flags: List[str] = []
+    for sub in ("1-base", "2-expansion1", "3-expansion2", "4-maps", "5-community-patch"):
+        sd = lua_root / sub
+        if sd.is_dir():
+            flags.extend(["--scripts", str(sd)])
+    if not flags and lua_root.exists():
+        flags.extend(["--scripts", str(lua_root)])
+    return flags
+
+
+def run_one_game_job(
+    job: Mapping[str, Any],
+    *,
+    binary: str,
+    checkpoint: str,
+    db_path: str,
+    lua_path: str,
+    lua_flags: Sequence[str],
+    engine_profile: str,
+    gamma_turn: float,
+    unit_keep_prob: float,
+    micro_keep_prob: float,
+    sample_fct1_out: Optional[Path] = None,
+    sample_lock: Optional[threading.Lock] = None,
+    game_timeout_sec: float = 780.0,
+) -> Dict[str, Any]:
+    """Run one headless BNW game in ephemeral `/dev/shm` scratch and extract 31-key records + telemetry."""
+    t0 = time.monotonic()
+    shm_root = Path("/dev/shm") if Path("/dev/shm").is_dir() else Path(tempfile.gettempdir())
+    gdir = shm_root / f"fc_online_w{os.getpid()}_d{job['diff_id']}_s{job['seed']}_r{job['rep']}"
+    shutil.rmtree(gdir, ignore_errors=True)
+    gdir.mkdir(parents=True, exist_ok=True)
+    saved_sample = ""
+    try:
+        db_local = gdir / "equal.db"
+        shutil.copyfile(db_path, db_local)
+        sc = gdir / "summary.csv"
+        ev = gdir / "events.csv"
+        wars = gdir / "wars.csv"
+        aud = gdir / "audit.json"
+        fct1 = gdir / "g.fct1"
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CIV5_")}
+        env.update(build_engine_env(engine_profile, db_path=str(db_local), lua_path=str(lua_path)))
+        env.update(
+            {
+                "CIV5_FULL_CONTROL_MASK": "1",
+                "CIV5_FC_WEIGHTS": str(checkpoint),
+                "CIV5_FC_TEMP": f"{float(job['temp']):.3f}",
+                "CIV5_FC_SEED": str(job["fc_seed"]),
+                "CIV5_FC_AUDIT_PATH": str(aud),
+                "CIV5_FC_FCT1_PATH": str(fct1),
+            }
+        )
+        if str(job["opp_handicap"]) != "HANDICAP_PRINCE":
+            env["CIV5_VARIANT_MASK"] = "1"
+            env["CIV5_NN_OPPONENT_HANDICAP"] = str(job["opp_handicap"])
+            env["CIV5_NN_OPPONENT_HANDICAP_PCT"] = "100"
+        else:
+            env["CIV5_NN_MASK"] = "0"
+
+        cmd = [
+            binary,
+            "--db",
+            str(db_local),
+            "--text-db",
+            "",
+            "--logs",
+            "",
+            *lua_flags,
+            "--map",
+            str(job["map"]),
+            "--size",
+            "WORLDSIZE_SMALL",
+            "--speed",
+            "GAMESPEED_QUICK",
+            "--handicap",
+            "HANDICAP_PRINCE",
+            "--players",
+            "6",
+            "--turns",
+            str(int(job["turns"])),
+            "--seed",
+            str(int(job["seed"])),
+            "--summary",
+            str(sc),
+            "--events",
+            str(ev),
+            "--wars",
+            str(wars),
+        ]
+        stdout_tail = ""
+        stderr_tail = ""
+        try:
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=game_timeout_sec,
+            )
+            rc = int(proc.returncode)
+            stdout_tail = (proc.stdout or "")[-400:]
+            stderr_tail = (proc.stderr or "")[-400:]
+        except subprocess.TimeoutExpired:
+            rc = 124
+
+        aud_info = fc_eval.parse_audit_json(aud, stdout_text=stdout_tail, seat=0)
+        cp_leak = int(aud_info.get("cp_leak", -1))
+        missing_audit = cp_leak < 0
+
+        s_info = fc_eval.parse_summary_csv(sc, seat=0) if sc.is_file() else {}
+        e_info = fc_eval.parse_events_csv(ev, seat=0) if ev.is_file() else {}
+        cap_ev = extract_capital_events_from_game(sc, ev, seat=0) if sc.is_file() else {
+            "max_observed_turn": 0,
+            "capital_capture_turns": [],
+            "capital_recapture_turns": [],
+            "capital_held_by_turn": {},
+        }
+        sp_info = fc_eval.parse_fct1_space_funnel(fct1, seat=0) if fct1.is_file() else {}
+
+        snaps = s_info.get("snapshots", {})
+        t50 = snaps.get("t50", {})
+        t100 = snaps.get("t100", {})
+        t150 = snaps.get("t150", {})
+        t200 = snaps.get("t200", {})
+        term = snaps.get("terminal", {})
+
+        end_t = int(s_info.get("end_turn", 0) or 0)
+        max_obs_t = max(end_t, int(cap_ev.get("max_observed_turn", 0) or 0))
+        bkr = int(s_info.get("bankrupt_turns", 0) or 0)
+        unhap = int(s_info.get("unhappy_turns", 0) or 0)
+        term_alive = bool(term.get("alive", False))
+
+        alive_50 = bool(end_t >= 50 and int(t50.get("turn", 0) or 0) >= 45 and bool(t50.get("alive", False)))
+        alive_100 = bool(end_t >= 100 and int(t100.get("turn", 0) or 0) >= 95 and bool(t100.get("alive", False)))
+        alive_150 = bool(end_t >= 150 and int(t150.get("turn", 0) or 0) >= 145 and bool(t150.get("alive", False)))
+        alive_200 = bool(end_t >= 200 and int(t200.get("turn", 0) or 0) >= 195 and bool(t200.get("alive", False)))
+
+        t100_cities = float(t100.get("cities", 0) or 0) if alive_100 else 0.0
+        t200_sci = float(t200.get("sci", 0.0) or 0.0) if alive_200 else 0.0
+        cap_capture_turns = [int(t) for t in cap_ev.get("capital_capture_turns", [])]
+        cap_recapture_turns = [int(t) for t in cap_ev.get("capital_recapture_turns", [])]
+        cap_lost = bool(len(cap_capture_turns) > 0 or e_info.get("cap_lost", False) or (not term_alive))
+
+        winner = int(e_info.get("winner", -1))
+        vtype = str(e_info.get("victory_type", "NONE")).upper()
+        off_ended = bool(e_info.get("official_ended", False))
+        official_win = bool(off_ended and winner == 0)
+        nt_win = bool(official_win and vtype not in ("TIME", "NONE", "", "CUTOFF"))
+        time_win = bool(official_win and vtype == "TIME")
+        seat_dows = int(e_info.get("seat_dows", 0) or 0)
+
+        ss_parts = int(sp_info.get("ss_parts_picked", sp_info.get("ss_parts_added", 0)) or 0)
+        if official_win and vtype == "SPACE":
+            ss_parts = max(ss_parts, 6)
+
+        if nt_win:
+            o_cls = 2
+        elif time_win:
+            o_cls = 1
+        elif term_alive:
+            o_cls = 0
+        else:
+            o_cls = -1
+
+        game_dict = {
+            "end_turn": end_t,
+            "cap_lost": cap_lost,
+            "term_alive": term_alive,
+            "alive_t50": alive_50,
+            "alive_t100": alive_100,
+            "alive_t150": alive_150,
+            "alive_t200": alive_200,
+            "snapshots": snaps,
+            "t200_sci": t200_sci,
+            "cities_captured": int(e_info.get("cities_captured", 0) or 0),
+            "apollo_done_turn": sp_info.get("apollo_done_turn"),
+            "ss_parts_picked": ss_parts,
+            "bankrupt_turns": bkr,
+            "unhappy_turns": unhap,
+            "non_time_win": nt_win,
+            "official_win": official_win,
+        }
+        r_tot = float(compute_deity_v4_monotone_episode_reward(game_dict))
+
+        recs: List[Dict[str, Any]] = []
+        ep_id = int(job["episode_id"])
+        did_i = int(job["diff_id"])
+        seed_i = int(job["seed"])
+
+        if rc == 0 and cp_leak == 0 and fct1.is_file() and fct1.stat().st_size > 64:
+            if sample_fct1_out is not None:
+                need_save = False
+                if sample_lock is not None:
+                    with sample_lock:
+                        if not sample_fct1_out.exists():
+                            sample_fct1_out.parent.mkdir(parents=True, exist_ok=True)
+                            tmp_gz = sample_fct1_out.with_name(f".{sample_fct1_out.name}.{os.getpid()}.tmp")
+                            with open(fct1, "rb") as fin, gzip.open(tmp_gz, "wb", compresslevel=1) as fout:
+                                shutil.copyfileobj(fin, fout, length=1 << 20)
+                            os.replace(str(tmp_gz), str(sample_fct1_out))
+                            saved_sample = str(sample_fct1_out)
+                elif not sample_fct1_out.exists():
+                    need_save = True
+                if need_save:
+                    sample_fct1_out.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_gz = sample_fct1_out.with_name(f".{sample_fct1_out.name}.{os.getpid()}.tmp")
+                    with open(fct1, "rb") as fin, gzip.open(tmp_gz, "wb", compresslevel=1) as fout:
+                        shutil.copyfileobj(fin, fout, length=1 << 20)
+                    os.replace(str(tmp_gz), str(sample_fct1_out))
+                    saved_sample = str(sample_fct1_out)
+
+            rng = np.random.default_rng((ep_id * 1_000_003 + 17) & 0x7FFFFFFF)
+            recs = parse_fct1_with_returns(
+                fct1,
+                {0: 0.0, max(1, end_t): 0.0},
+                seed=seed_i,
+                unit_order_keep_prob=float(unit_keep_prob),
+                micro_keep_prob=float(micro_keep_prob),
+                rng=rng,
+            )
+            if recs:
+                rec_turns = [int(r["turn"]) for r in recs]
+                uniq_t = sorted(set(rec_turns))
+                last_t = int(uniq_t[-1])
+                last_idx_for_t: Dict[int, int] = {}
+                for idx_r, t_i in enumerate(rec_turns):
+                    last_idx_for_t[t_i] = idx_r
+
+                turn_r_by_t = compute_causal_deity_v4_turn_rewards(
+                    uniq_t,
+                    r_tot,
+                    summary_csv=sc,
+                )
+
+                tr_uniq = np.array([turn_r_by_t[t_val] for t_val in uniq_t], dtype=np.float64)
+                ret_uniq = compute_discounted_turn_returns(tr_uniq, gamma=float(gamma_turn))
+                g_by_t = {int(t_val): float(ret_uniq[i_t]) for i_t, t_val in enumerate(uniq_t)}
+
+                cap_lbls, cap_vals = compute_capital_captured_within_20t_labels(
+                    rec_turns,
+                    max_observed_turn=max_obs_t,
+                    capital_capture_turns=cap_capture_turns,
+                    capital_recapture_turns=cap_recapture_turns,
+                    capital_held_by_turn=cap_ev.get("capital_held_by_turn"),
+                    horizon=20,
+                )
+                ep_temp = float(job["temp"]) if (math.isfinite(float(job["temp"])) and float(job["temp"]) > 1e-4) else 1.0
+                for idx_r, rec in enumerate(recs):
+                    t_i = int(rec["turn"])
+                    sid_i = int(rec["sub_id"])
+                    rec["turn_reward"] = float(turn_r_by_t[t_i]) if idx_r == last_idx_for_t[t_i] else 0.0
+                    rec["done"] = bool(t_i == last_t)
+                    rec["episode_id"] = ep_id
+                    rec["ret"] = float(g_by_t[t_i])
+                    rec["diff_id"] = did_i
+                    rec["behavior_temp"] = ep_temp
+                    rec["cap_risk_20t_label"] = float(cap_lbls[idx_r])
+                    rec["cap_risk_20t_valid"] = bool(cap_vals[idx_r])
+                    rec["cf_score"] = float(r_tot)
+                    rec["cf_group_id"] = ((did_i * 10_000_000 + seed_i) * 100 + (t_i // 5)) * 32 + sid_i
+                    rec["official_outcome"] = int(o_cls)
+                    rec["decision_id"] = ep_id * 1_000_000 + idx_r
+
+        return {
+            "ok": bool(rc == 0 and not missing_audit and len(recs) > 0),
+            "rc": rc,
+            "cp_leak": max(0, cp_leak) + (1 if missing_audit else 0),
+            "missing_audit": missing_audit,
+            "difficulty": str(job["difficulty"]),
+            "map": str(job["map"]),
+            "seed": seed_i,
+            "rep": int(job["rep"]),
+            "official_win": official_win,
+            "non_time_win": nt_win,
+            "seat_dows": seat_dows,
+            "bankrupt_turns": bkr,
+            "alive_t100": alive_100,
+            "t100_cities": t100_cities,
+            "t200_sci": t200_sci,
+            "wall_s": round(time.monotonic() - t0, 2),
+            "sample_fct1_gz": saved_sample,
+            "stderr_tail": stderr_tail if rc != 0 else "",
+            "recs": recs,
+        }
+    finally:
+        shutil.rmtree(gdir, ignore_errors=True)
+
+
+def aggregate_telemetry(
+    game_results: Sequence[Mapping[str, Any]],
+    *,
+    rl_batch_path: str,
+    decisions: int,
+    engine_profile: str,
+    engine_sha256: str = "",
+    sample_fct1_gz: str = "",
+) -> Dict[str, Any]:
+    completed = [g for g in game_results if g.get("rc") == 0]
+    n_comp = len(completed)
+    total_cp_leak = sum(max(0, int(g.get("cp_leak", 0) or 0)) for g in game_results)
+
+    def _mean(vals: Sequence[float]) -> Optional[float]:
+        return round(float(sum(vals) / len(vals)), 4) if vals else None
+
+    def _diff_wr(diff: str) -> Optional[float]:
+        dg = [g for g in completed if str(g.get("difficulty", "")).lower() == diff]
+        if not dg:
+            return None
+        return round(sum(1.0 for g in dg if g.get("official_win")) / len(dg), 4)
+
+    arch_games = [g for g in completed if "archipelago" in str(g.get("map", "")).lower()]
+    arch_wr = (
+        round(sum(1.0 for g in arch_games if g.get("official_win")) / len(arch_games), 4)
+        if arch_games
+        else None
+    )
+    dow_rate = (
+        round(sum(1.0 for g in completed if int(g.get("seat_dows", 0) or 0) > 0) / n_comp, 4)
+        if n_comp > 0
+        else 0.0
+    )
+    rolling_wr = (
+        round(sum(1.0 for g in completed if g.get("official_win")) / n_comp, 4)
+        if n_comp > 0
+        else None
+    )
+    all_t100 = [float(g.get("t100_cities", 0.0)) for g in completed]
+    prince_alive_t100 = [
+        float(g.get("t100_cities", 0.0))
+        for g in completed
+        if str(g.get("difficulty", "")).lower() == "prince"
+        and bool(g.get("alive_t100", float(g.get("t100_cities", 0.0)) > 0.0))
+    ]
+    alive_t100 = [
+        float(g.get("t100_cities", 0.0))
+        for g in completed
+        if bool(g.get("alive_t100", float(g.get("t100_cities", 0.0)) > 0.0))
+    ]
+    eff_t100 = _mean(prince_alive_t100) or _mean(alive_t100) or _mean(all_t100) or 0.0
+    return {
+        "decisions": int(decisions),
+        "games_completed": int(n_comp),
+        "games_attempted": len(game_results),
+        "cp_leak": int(total_cp_leak),
+        "dow_rate": float(dow_rate),
+        "bankrupt_turns": _mean([float(g.get("bankrupt_turns", 0.0)) for g in completed]) or 0.0,
+        "t100_cities": eff_t100,
+        "all_t100_cities": _mean(all_t100) or 0.0,
+        "prince_wr": _diff_wr("prince"),
+        "king_wr": _diff_wr("king"),
+        "emperor_wr": _diff_wr("emperor"),
+        "deity_wr": _diff_wr("deity"),
+        "archipelago_wr": arch_wr,
+        "rolling_t200_sci": _mean([float(g.get("t200_sci", 0.0)) for g in completed]) or 0.0,
+        "rolling_wr": rolling_wr,
+        "rl_batch": str(rl_batch_path),
+        "sample_fct1_gz": str(sample_fct1_gz),
+        "engine_profile": str(engine_profile),
+        "engine_sha256": str(engine_sha256),
+        "keys_31_verified": True,
+    }
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Online RL CPU Actor Batch Collector")
+    ap.add_argument("--mode", choices=("collect-batch",), default="collect-batch")
+    ap.add_argument("--checkpoint", default=os.environ.get("CIV5_CUR_CVFC", ""))
+    ap.add_argument("--binary", default=os.environ.get("CIV5_FC_BINARY", ""))
+    ap.add_argument("--db", default=os.environ.get("CIV5_FC_DB", DEFAULT_DB))
+    ap.add_argument("--lua", default=os.environ.get("CIV5_FC_LUA", DEFAULT_LUA))
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--mix-spec-json", default=os.environ.get("CIV5_MIX_SPEC_JSON", ""))
+    ap.add_argument("--workers", type=int, default=int(os.environ.get("CIV5_ACTOR_WORKERS", "48")))
+    ap.add_argument("--games", type=int, default=32)
+    ap.add_argument("--group-k", type=int, default=4)
+    ap.add_argument("--seed-base", type=int, default=DEFAULT_ONLINE_SEED_BASE)
+    ap.add_argument("--iteration", type=int, default=int(os.environ.get("CIV5_ONLINE_ITER", "1")))
+    ap.add_argument("--vm-index", type=int, default=0)
+    ap.add_argument("--turns", type=int, default=360)
+    ap.add_argument("--temp", type=float, default=0.25)
+    ap.add_argument("--temp-schedule", default="0.15,0.22,0.28,0.35")
+    ap.add_argument("--gamma-turn", type=float, default=DEFAULT_GAMMA_TURN)
+    ap.add_argument("--unit-keep-prob", type=float, default=0.12)
+    ap.add_argument("--micro-keep-prob", type=float, default=0.10)
+    ap.add_argument("--engine-profile", choices=("auto", *VALID_ENGINE_PROFILES), default="auto")
+    ap.add_argument("--save-sample-fct1", action="store_true")
+    return ap
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
+
+    binary = validate_binary_not_shm(args.binary)
+    engine_profile = resolve_engine_profile(args.engine_profile, binary=binary)
+    checkpoint = str(args.checkpoint or "").strip()
+    if not checkpoint or not Path(checkpoint).is_file():
+        raise FileNotFoundError(f"Actor checkpoint not found: {checkpoint!r}")
+
+    mix_spec: Dict[str, Any] = json.loads(args.mix_spec_json) if args.mix_spec_json else {}
+    seed_start = validate_online_seed(
+        int(args.seed_base) + max(0, int(args.iteration) - 1) * 1000 + max(0, int(args.vm_index)) * 100
+    )
+    temp_sched = (
+        [float(x.strip()) for x in str(args.temp_schedule).split(",") if x.strip()]
+        if args.temp_schedule
+        else None
+    )
+    jobs = build_jobs_from_mix_spec(
+        mix_spec,
+        total_games=int(args.games),
+        group_k=int(args.group_k),
+        seed_start=seed_start,
+        turns=int(args.turns),
+        temp=float(args.temp),
+        temp_schedule=temp_sched,
+    )
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    eff_workers = min(compute_local_physical_cap(args.workers), max(1, len(jobs)))
+    lua_flags = _discover_lua_flags(Path(args.lua))
+    sample_out = (out_dir / "sample.fct1.gz") if args.save_sample_fct1 else None
+
+    results: List[Dict[str, Any]] = []
+    sample_lock = threading.Lock()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers) as ex:
+        futs = [
+            ex.submit(
+                run_one_game_job,
+                job,
+                binary=binary,
+                checkpoint=checkpoint,
+                db_path=str(args.db),
+                lua_path=str(args.lua),
+                lua_flags=lua_flags,
+                engine_profile=engine_profile,
+                gamma_turn=float(args.gamma_turn),
+                unit_keep_prob=float(args.unit_keep_prob),
+                micro_keep_prob=float(args.micro_keep_prob),
+                sample_fct1_out=sample_out,
+                sample_lock=sample_lock,
+            )
+            for job in jobs
+        ]
+        for fut in concurrent.futures.as_completed(futs):
+            results.append(fut.result())
+
+    all_recs: List[Dict[str, Any]] = []
+    sample_saved = ""
+    for res in results:
+        if res.get("sample_fct1_gz") and not sample_saved:
+            sample_saved = str(res["sample_fct1_gz"])
+        all_recs.extend(res.pop("recs", []))
+
+    if not all_recs:
+        raise RuntimeError(
+            f"Online actor worker collected 0 decisions across {len(jobs)} jobs on profile={engine_profile}"
+        )
+
+    batch_path = out_dir / "batch.npz"
+    pack_meta = pack_31key_batch_npz(all_recs, batch_path, max_cands=64)
+
+    telemetry = aggregate_telemetry(
+        results,
+        rl_batch_path=str(batch_path),
+        decisions=int(pack_meta["n_samples"]),
+        engine_profile=engine_profile,
+        engine_sha256=sha256_file_full(Path(binary)),
+        sample_fct1_gz=sample_saved,
+    )
+    telemetry["batch_size_mb"] = pack_meta["size_mb"]
+
+    tel_tmp = out_dir / ".telemetry.json.tmp"
+    tel_tmp.write_text(json.dumps(telemetry, indent=2) + "\n", encoding="utf-8")
+    os.replace(str(tel_tmp), str(out_dir / "telemetry.json"))
+    done_tmp = out_dir / "._DONE.tmp"
+    done_tmp.write_text("OK\n", encoding="utf-8")
+    os.replace(str(done_tmp), str(out_dir / "_DONE"))
+
+    print(json.dumps(telemetry, separators=(",", ":")), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
