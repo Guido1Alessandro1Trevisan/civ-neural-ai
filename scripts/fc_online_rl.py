@@ -3153,27 +3153,28 @@ class SpotFleetManager:
         *,
         note: str = "",
     ) -> List[Dict[str, Any]]:
-        """Claim and boot `desired_count` Spot CPU VMs, automatically backfilling stockouts."""
+        """Claim and boot `desired_count` Spot CPU VMs in parallel waves (auto-backfilling stockouts)."""
         if desired_count <= 0:
             return []
-        for vm in candidate_pool:
-            if len(self.active_cpu_vms) >= desired_count:
-                break
-            if vm.name in self.active_cpu_vms:
-                continue
-            ok_claim = fc_lab_coord.claim_resource(
-                self.claims_dir,
-                vm.name,
-                owner=self.owner,
-                ttl_sec=self.lease_ttl_sec,
-                pid=self.pid,
-                note=note or f"online_rl_cpu:{self.owner}",
-            )
-            if not ok_claim:
-                continue
-            self.claimed_nodes[vm.name] = vm
 
-            if self.dry_run:
+        remaining_candidates = [vm for vm in candidate_pool if vm.name not in self.active_cpu_vms]
+        if self.dry_run:
+            for vm in remaining_candidates:
+                if len(self.active_cpu_vms) >= desired_count:
+                    break
+                if vm.name in self.active_cpu_vms:
+                    continue
+                ok_claim = fc_lab_coord.claim_resource(
+                    self.claims_dir,
+                    vm.name,
+                    owner=self.owner,
+                    ttl_sec=self.lease_ttl_sec,
+                    pid=self.pid,
+                    note=note or f"online_rl_cpu:{self.owner}",
+                )
+                if not ok_claim:
+                    continue
+                self.claimed_nodes[vm.name] = vm
                 info = {
                     "node": vm,
                     "name": vm.name,
@@ -3184,26 +3185,75 @@ class SpotFleetManager:
                 }
                 self.active_cpu_vms[vm.name] = info
                 self.started_nodes[vm.name] = vm
-                continue
+            return list(self.active_cpu_vms.values())
 
-            ok_start, ip, err = self.vm_start_fn(vm)
-            if not ok_start:
-                self._stop_failed_boot_vm_if_needed(vm, err)
-                self.stocked_out.append(f"{vm.name}:{err or 'stockout'}")
-                fc_lab_coord.release_claim(self.claims_dir, vm.name, owner=self.owner)
-                self.claimed_nodes.pop(vm.name, None)
-                continue
+        # Parallel wave boot: start up to `needed` VMs concurrently so 11 VMs boot in ~60s instead of 15+ min.
+        # In live GCP mode cap at 2 waves (primary shard + 1 backfill wave) once at least 1 VM is active
+        # so timed-out backfill VMs never stall training startup for 20+ minutes.
+        is_live_default = self.vm_start_fn is _default_vm_start
+        max_waves = 2 if is_live_default else 100
+        cursor = 0
+        wave = 0
+        while len(self.active_cpu_vms) < desired_count and cursor < len(remaining_candidates):
+            if wave >= max_waves and len(self.active_cpu_vms) > 0:
+                break
+            needed = desired_count - len(self.active_cpu_vms)
+            wave_vms: List[VMNode] = []
+            while cursor < len(remaining_candidates) and len(wave_vms) < needed:
+                vm = remaining_candidates[cursor]
+                cursor += 1
+                if vm.name in self.active_cpu_vms:
+                    continue
+                ok_claim = fc_lab_coord.claim_resource(
+                    self.claims_dir,
+                    vm.name,
+                    owner=self.owner,
+                    ttl_sec=self.lease_ttl_sec,
+                    pid=self.pid,
+                    note=note or f"online_rl_cpu:{self.owner}",
+                )
+                if not ok_claim:
+                    continue
+                with self._lock:
+                    self.claimed_nodes[vm.name] = vm
+                wave_vms.append(vm)
+            if not wave_vms:
+                break
+            wave += 1
 
-            self.started_nodes[vm.name] = vm
-            info = {
-                "node": vm,
-                "name": vm.name,
-                "zone": vm.zone,
-                "ip": ip,
-                "worker_cap": vm.physical_cores,
-                "started_ts": time.time(),
-            }
-            self.active_cpu_vms[vm.name] = info
+            def _boot_one(vm_node: VMNode) -> Tuple[VMNode, bool, str, str]:
+                try:
+                    ok_s, ip_s, err_s = self.vm_start_fn(vm_node)
+                    return vm_node, bool(ok_s), str(ip_s or ""), str(err_s or "")
+                except Exception as exc:
+                    return vm_node, False, "", f"{type(exc).__name__}: {exc}"
+
+            if len(wave_vms) == 1:
+                results = [_boot_one(wave_vms[0])]
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, len(wave_vms))) as pool:
+                    results = list(pool.map(_boot_one, wave_vms))
+
+            for vm, ok_start, ip, err in results:
+                if not ok_start:
+                    self._stop_failed_boot_vm_if_needed(vm, err)
+                    with self._lock:
+                        self.stocked_out.append(f"{vm.name}:{err or 'stockout'}")
+                    fc_lab_coord.release_claim(self.claims_dir, vm.name, owner=self.owner)
+                    with self._lock:
+                        self.claimed_nodes.pop(vm.name, None)
+                    continue
+                info = {
+                    "node": vm,
+                    "name": vm.name,
+                    "zone": vm.zone,
+                    "ip": ip,
+                    "worker_cap": vm.physical_cores,
+                    "started_ts": time.time(),
+                }
+                with self._lock:
+                    self.started_nodes[vm.name] = vm
+                    self.active_cpu_vms[vm.name] = info
 
         return list(self.active_cpu_vms.values())
 
