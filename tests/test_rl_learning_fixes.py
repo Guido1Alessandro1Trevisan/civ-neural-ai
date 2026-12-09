@@ -1445,3 +1445,388 @@ def test_episode_win_calibration_and_per_subsystem_policy_health_helpers(tmp_pat
     assert rep["head_grad_norms"]["critic_head"] > 0.0
     assert isinstance(rep["sub_grad_norm_by_sub"], dict) and len(rep["sub_grad_norm_by_sub"]) > 0
 
+
+# ============================================================================
+# P0 Distributed-Ingestion & Learning-Integrity Hardening Tests
+# ============================================================================
+
+def test_streaming_ingestion_2x_peak_byte_and_free_disk_backpressure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """2x peak ingestion stress test: 44 concurrent Spot VMs pushing 220 GiB must stay strictly within
+    `max_staging_bytes` (24 GiB) and `min_controller_free_bytes` (40 GiB) with ZERO ENOSPC."""
+    import collections
+    import errno
+    import shlex
+    import shutil
+    import subprocess
+    import threading
+    import time
+
+    # 0. CLI & OnlineRLConfig wiring for --max-staging-gb / --min-free-disk-gb
+    ap = online_rl.build_arg_parser()
+    args_def = ap.parse_args(["plan", "--lineage-id", "bp_def"])
+    cfg_def = online_rl._config_from_args(args_def)
+    assert cfg_def.max_staging_bytes == online_rl.DEFAULT_MAX_STAGING_BYTES == 24 * 1024**3
+    assert cfg_def.min_controller_free_bytes == online_rl.DEFAULT_MIN_CONTROLLER_FREE_BYTES == 40 * 1024**3
+
+    args_custom = ap.parse_args(
+        ["plan", "--lineage-id", "bp_custom", "--max-staging-gb", "18.5", "--min-free-disk-gb", "55.0"]
+    )
+    cfg_custom = online_rl._config_from_args(args_custom)
+    assert cfg_custom.max_staging_bytes == int(18.5 * (1024**3))
+    assert cfg_custom.min_controller_free_bytes == int(55.0 * (1024**3))
+
+    DiskUsage = collections.namedtuple("DiskUsage", ["total", "used", "free"])
+    init_cvfc = tmp_path / "pi_bp_0.cvfc"
+    init_cvfc.write_bytes(b"CVFC_BP_V0" + b"\x00" * 1024)
+    init_sha = online_rl.sha256_file_full(init_cvfc)
+    local_bin = tmp_path / "civ5-headless-fc-pure-v26_varlen-avx2"
+    local_bin.write_bytes(b"BIN_BP_TEST")
+    bin_sha = online_rl.sha256_file_full(local_bin)
+
+    def _run_44vm_stress(
+        case_tag: str,
+        *,
+        initial_free_gb: float,
+        chunk_size_gb: float,
+        max_staging_gb: float = 24.0,
+        min_free_gb: float = 40.0,
+    ) -> Dict[str, Any]:
+        work_dir = tmp_path / f"work_{case_tag}"
+        remote_root = tmp_path / f"rem_{case_tag}"
+        claims_dir = tmp_path / f"claims_{case_tag}"
+        vm_names = [f"civ5-rl-train-{i}" for i in range(1, 45)]
+        cfg = online_rl.OnlineRLConfig(
+            lineage_id=f"stress_{case_tag}",
+            actor_mode="stream",
+            engine_profile="v26_space_conv_r6",
+            binary=str(local_bin),
+            init_cvfc=str(init_cvfc),
+            cpu_vms=",".join(vm_names),
+            gpu_vm="none",
+            min_decisions_per_update=2_000_000,
+            max_decisions_per_update=2_000_000,
+            stream_poll_sec=0.01,
+            max_staging_bytes=int(max_staging_gb * (1024**3)),
+            min_controller_free_bytes=int(min_free_gb * (1024**3)),
+            claims_dir=claims_dir,
+            work_dir=work_dir,
+            remote_work_root=str(remote_root),
+            vgs_every=0,
+        )
+        fleet = online_rl.SpotFleetManager(owner=f"online_rl:stress_{case_tag}", claims_dir=claims_dir)
+        fleet.active_cpu_vms = {
+            vn: {"name": vn, "zone": "us-central1-a", "ip": f"10.10.0.{idx + 1}", "worker_cap": 48}
+            for idx, vn in enumerate(vm_names)
+        }
+
+        ip_to_cdir: Dict[str, Path] = {}
+        chunk_bytes = int(round(chunk_size_gb * (1024**3)))
+        # Pre-create 1 valid template .npz and hardlink/copy it across all 44 VMs for speed
+        tmpl_npz = tmp_path / f"tmpl_{case_tag}.npz"
+        np.savez(
+            tmpl_npz,
+            episode_id=np.array([1, 1, 1, 1], dtype=np.int64),
+            turn=np.array([1, 2, 3, 4], dtype=np.int16),
+            done=np.array([False, False, False, True], dtype=np.bool_),
+            sub_id=np.array([11, 11, 1, 11], dtype=np.uint8),
+            decision_id=np.array([1, 2, 3, 4], dtype=np.int64),
+        )
+
+        for idx, vn in enumerate(vm_names):
+            ip = f"10.10.0.{idx + 1}"
+            cdir = remote_root / f"{cfg.lineage_id}_{init_sha[:8]}" / "stream" / vn / "chunks"
+            cdir.mkdir(parents=True, exist_ok=True)
+            ip_to_cdir[ip] = cdir
+            npz_p = cdir / f"chunk_{idx:02d}_000001.npz"
+            shutil.copyfile(tmpl_npz, npz_p)
+            meta = {
+                "vm_name": vn,
+                "decisions": 24_000,
+                "games_completed": 16,
+                "cp_leak": 0,
+                "policy_iter": 0,
+                "ckpt_sha256": init_sha,
+                "engine_sha256": bin_sha,
+                "npz_path": str(npz_p),
+                "batch_size_mb": float(chunk_size_gb * 1024.0),
+                "batch_size_bytes": chunk_bytes,
+            }
+            (cdir / f"chunk_{idx:02d}_000001.json").write_text(json.dumps(meta), encoding="utf-8")
+
+        sim_lock = threading.Lock()
+        sim_state = {
+            "total": int(250 * (1024**3)),
+            "free": int(initial_free_gb * (1024**3)),
+            "npz_pulls": 0,
+            "enospc_hits": 0,
+        }
+
+        def fake_disk_usage(_path: Any) -> Any:
+            with sim_lock:
+                free_b = max(0, sim_state["free"])
+                tot_b = sim_state["total"]
+                return DiskUsage(total=tot_b, used=max(0, tot_b - free_b), free=free_b)
+
+        monkeypatch.setattr(online_rl.shutil, "disk_usage", fake_disk_usage)
+
+        def fake_cmd(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess:
+            del kwargs
+            cl = list(cmd)
+            if cl[0] == "scp":
+                s_arg, d_arg = cl[-2], cl[-1]
+                src_p = Path(s_arg.split(":", 1)[1])
+                dst_p = Path(d_arg)
+                if src_p.suffix == ".npz":
+                    # Small sleep amplifies concurrent race pressure across all 44 threads
+                    time.sleep(0.002)
+                    with sim_lock:
+                        if sim_state["free"] < chunk_bytes:
+                            sim_state["enospc_hits"] += 1
+                            raise OSError(errno.ENOSPC, "No space left on device")
+                        sim_state["free"] -= chunk_bytes
+                        sim_state["npz_pulls"] += 1
+                dst_p.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src_p, dst_p)
+                return subprocess.CompletedProcess(cl, 0, stdout="", stderr="")
+
+            sh_s = cl[-1]
+            # Extract VM IP from ssh args (`guido@10.10.0.X`)
+            vm_ip = ""
+            for tok in cl:
+                if "@" in tok and tok.startswith("guido@"):
+                    vm_ip = tok.split("@", 1)[1]
+                    break
+            if "kill -0 " in sh_s and "echo ALIVE" in sh_s:
+                return subprocess.CompletedProcess(cl, 0, stdout="ALIVE\n", stderr="")
+            if "ls -1 " in sh_s and "chunk_*.json" in sh_s:
+                cdir = ip_to_cdir[vm_ip]
+                found = sorted(str(p) for p in cdir.glob("chunk_*.json"))
+                return subprocess.CompletedProcess(cl, 0, stdout="\n".join(found) + ("\n" if found else ""), stderr="")
+            if "rm -f -- " in sh_s:
+                for tok in shlex.split(sh_s.split("rm -f -- ", 1)[1]):
+                    p = Path(tok)
+                    if p.exists():
+                        p.unlink()
+                return subprocess.CompletedProcess(cl, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(cl, 0, stdout="", stderr="")
+
+        lineage = online_rl.OnlineRLLineage(
+            cfg,
+            fleet=fleet,
+            run_cmd_fn=fake_cmd,
+            transfer_cmd_fn=fake_cmd,
+            enable_remote_staging=False,
+            sleep_fn=lambda _s: None,
+        )
+        for idx, vn in enumerate(vm_names):
+            lineage._streaming_actors[vn] = {
+                "vm_name": vn,
+                "ip": f"10.10.0.{idx + 1}",
+                "pid": 20000 + idx,
+                **lineage._stream_vm_paths(vn),
+            }
+            lineage._vm_pushed_policy[vn] = (0, init_sha)
+
+        tel = lineage._collect_streaming_iteration_batch(
+            1, lineage.curriculum.current_mix(), init_cvfc, current_policy_iter=0
+        )
+        remaining_remote = sum(len(list(cdir.glob("chunk_*.npz"))) for cdir in ip_to_cdir.values())
+        return {
+            "tel": tel,
+            "sim_state": sim_state,
+            "remaining_remote": remaining_remote,
+        }
+
+    # Case 1: 44 VMs * 5 GiB = 220 GiB (~2x peak) against 24 GiB staging cap (plenty of disk: 180 GiB free)
+    r_cap = _run_44vm_stress("byte_cap_220gb", initial_free_gb=180.0, chunk_size_gb=5.0)
+    bp_cap = r_cap["tel"].extra["staging_backpressure"]
+    assert r_cap["sim_state"]["enospc_hits"] == 0
+    assert r_cap["sim_state"]["npz_pulls"] == 4, "4 * 5 GiB = 20 GiB <= 24 GiB cap; 5th chunk (25 GiB) MUST be blocked"
+    assert r_cap["remaining_remote"] == 40, "Unpulled chunks must remain safely on remote VMs"
+    assert bp_cap["peak_staged_plus_inflight_bytes"] <= 24 * 1024**3
+    assert bp_cap["staged_bytes_at_poll_end"] == 20 * 1024**3
+    assert bp_cap["staging_byte_cap_hits"] >= 1
+    assert bp_cap["free_disk_floor_hits"] == 0
+
+    # Case 2: Controller free disk already below 40 GiB reservation floor (35 GiB free) -> ZERO .npz pulls!
+    r_low = _run_44vm_stress("low_disk_35gb", initial_free_gb=35.0, chunk_size_gb=5.0)
+    bp_low = r_low["tel"].extra["staging_backpressure"]
+    assert r_low["sim_state"]["enospc_hits"] == 0
+    assert r_low["sim_state"]["npz_pulls"] == 0, "Free disk < 40 GiB floor MUST pull ZERO .npz chunks"
+    assert r_low["remaining_remote"] == 44
+    assert bp_low["free_disk_floor_hits"] >= 1
+    captured_out = capsys.readouterr().out
+    assert "reservation floor 40.00 GiB" in captured_out
+
+    # Case 3: Controller free disk starts at 52 GiB -> at most 2 * 5 GiB = 10 GiB pulled so free stays >= 42 GiB >= 40 GiB!
+    r_tight = _run_44vm_stress("tight_disk_52gb", initial_free_gb=52.0, chunk_size_gb=5.0)
+    bp_tight = r_tight["tel"].extra["staging_backpressure"]
+    assert r_tight["sim_state"]["enospc_hits"] == 0
+    assert r_tight["sim_state"]["npz_pulls"] == 2
+    assert r_tight["sim_state"]["free"] == 42 * 1024**3 >= 40 * 1024**3
+    assert r_tight["remaining_remote"] == 42
+    assert bp_tight["free_disk_floor_hits"] >= 1
+
+
+def test_direct_unit_order_retention_telemetry_and_r6_exact_cap_loss_gate(tmp_path: Path) -> None:
+    """Verify direct generated-vs-retained unit-order counters in parse/aggregate/pool AND strict R6 100% cap-loss gate."""
+    import fc_learning_integrity_gate as gate
+    import fc_online_actor_worker as worker
+
+    # 1. Direct war vs peace retention counters in parse_fct1_with_returns
+    fct1_p = tmp_path / "direct_retention.fct1"
+    _write_synthetic_fct1(
+        fct1_p,
+        [
+            {"w_epoch": 1, "turn": 10, "at_war": False, "near_enemy": False, "decisions": [11] * 80 + [2] * 20},
+            {"w_epoch": 2, "turn": 80, "at_war": True, "near_enemy": False, "decisions": [11] * 60 + [1] * 10},
+            {"w_epoch": 3, "turn": 90, "at_war": False, "near_enemy": True, "decisions": [11] * 40 + [9] * 10},
+        ],
+    )
+    ret_stats: Dict[str, Any] = {}
+    recs = worker.parse_fct1_with_returns(
+        fct1_p,
+        {10: 0.1, 80: 0.2, 90: 0.3},
+        seed=42,
+        unit_order_keep_prob=0.25,
+        micro_keep_prob=0.25,
+        rng=np.random.default_rng(123),
+        siege_keep_all=True,
+        retention_stats=ret_stats,
+    )
+    assert ret_stats["unit_orders_eligible_total"] == 180
+    assert ret_stats["unit_orders_war_eligible"] == 100
+    assert ret_stats["unit_orders_war_retained"] == 100
+    assert ret_stats["unit_order_war_retention_rate"] == pytest.approx(1.0)
+    assert ret_stats["unit_orders_peace_eligible"] == 80
+    assert 0 < ret_stats["unit_orders_peace_retained"] < 50
+    assert ret_stats["unit_order_peace_retention_rate"] == pytest.approx(
+        ret_stats["unit_orders_peace_retained"] / 80.0, abs=1e-5
+    )
+    assert ret_stats["unit_orders_retained_total"] == 100 + ret_stats["unit_orders_peace_retained"]
+    assert ret_stats["unit_order_retention_rate"] == pytest.approx(
+        ret_stats["unit_orders_retained_total"] / 180.0, abs=1e-5
+    )
+    assert sum(1 for r in recs if r["sub_id"] == 11) == ret_stats["unit_orders_retained_total"]
+
+    # 2. Aggregation in fc_online_actor_worker and pooling in fc_online_rl
+    g1 = {
+        "rc": 0,
+        "difficulty": "king",
+        "map": "Pangaea.lua",
+        "official_win": True,
+        "end_turn": 260,
+        "cap_lost": False,
+        "cap_loss_on_capture_turn": None,
+        "sub_counts": {"SUB_UNIT_ORDER": ret_stats["unit_orders_retained_total"], "SUB_CITY_PRODUCTION": 40},
+        "unit_orders_eligible_total": ret_stats["unit_orders_eligible_total"],
+        "unit_orders_retained_total": ret_stats["unit_orders_retained_total"],
+        "unit_orders_war_eligible": ret_stats["unit_orders_war_eligible"],
+        "unit_orders_war_retained": ret_stats["unit_orders_war_retained"],
+        "unit_orders_peace_eligible": ret_stats["unit_orders_peace_eligible"],
+        "unit_orders_peace_retained": ret_stats["unit_orders_peace_retained"],
+    }
+    g2 = {
+        "rc": 0,
+        "difficulty": "king",
+        "map": "Continents.lua",
+        "official_win": False,
+        "end_turn": 195,
+        "cap_lost": True,
+        "cap_loss_on_capture_turn": True,
+        "sub_counts": {"SUB_UNIT_ORDER": 80, "SUB_CITY_PRODUCTION": 20},
+        "unit_orders_eligible_total": 120,
+        "unit_orders_retained_total": 80,
+        "unit_orders_war_eligible": 60,
+        "unit_orders_war_retained": 60,
+        "unit_orders_peace_eligible": 60,
+        "unit_orders_peace_retained": 20,
+    }
+    chunk_tel = worker.aggregate_telemetry([g1, g2], rl_batch_path="c.npz", decisions=300, engine_profile="v26_space_conv_r6")
+    assert chunk_tel["unit_orders_war_eligible"] == 160
+    assert chunk_tel["unit_orders_war_retained"] == 160
+    assert chunk_tel["unit_order_war_retention_rate"] == pytest.approx(1.0)
+    assert chunk_tel["unit_orders_peace_eligible"] == 140
+    assert chunk_tel["unit_order_peace_retention_rate"] == pytest.approx(
+        (ret_stats["unit_orders_peace_retained"] + 20) / 140.0, abs=1e-5
+    )
+
+    pooled = online_rl._pool_signal_health_telemetry([chunk_tel])
+    assert pooled["unit_order_war_retention_rate"] == pytest.approx(1.0)
+    assert pooled["unit_order_peace_retention_rate"] == pytest.approx(
+        chunk_tel["unit_order_peace_retention_rate"], abs=1e-6
+    )
+    assert pooled["unit_order_retention_rate"] == pytest.approx(
+        chunk_tel["unit_order_retention_rate"], abs=1e-6
+    )
+
+    # 3. check_batch_preflight_health: strict 100% R6 capture-turn invariant (0.96 MUST fail!) + direct war retention check
+    healthy = {
+        "false_terminal_flags": 0,
+        "subsystem_row_share": {"SUB_UNIT_ORDER": 0.45, "SUB_CITY_PRODUCTION": 0.25},
+        "unit_orders_war_eligible": 160,
+        "unit_orders_war_retained": 160,
+        "unit_order_war_retention_rate": 1.0,
+        "unit_orders_peace_eligible": 140,
+        "unit_orders_peace_retained": 35,
+        "unit_order_peace_retention_rate": 0.25,
+        "cap_loss_on_capture_turn_frac": 1.0,
+    }
+    ok_res = gate.check_batch_preflight_health(healthy)
+    assert ok_res["ok"] is True
+    assert ok_res["metrics"]["unit_order_war_retention_rate"] == pytest.approx(1.0)
+    assert ok_res["metrics"]["unit_order_peace_retention_rate"] == pytest.approx(0.25)
+
+    # R6 strict 100% capture-turn invariant: 0.96 MUST be rejected under default min_cap_loss_on_capture_turn_frac=1.0!
+    bad_cap96 = {**healthy, "cap_loss_on_capture_turn_frac": 0.96}
+    res_cap96 = gate.check_batch_preflight_health(bad_cap96)
+    assert res_cap96["ok"] is False
+    assert any("cap_loss_on_capture_turn_frac" in r and "1.00" in r for r in res_cap96["reasons"])
+
+    # Direct wartime unit-order retention collapse MUST be rejected even when overall unit_order_row_share is high!
+    bad_war_ret = {
+        **healthy,
+        "unit_orders_war_eligible": 100,
+        "unit_orders_war_retained": 88,
+        "unit_order_war_retention_rate": 0.88,
+    }
+    res_war = gate.check_batch_preflight_health(bad_war_ret)
+    assert res_war["ok"] is False
+    assert any("unit_order_war_retention_rate" in r for r in res_war["reasons"])
+
+    # Backward compatibility: legacy summary without unit_orders_war_eligible still passes cleanly
+    legacy_ok = {
+        "false_terminal_flags": 0,
+        "subsystem_row_share": {"SUB_UNIT_ORDER": 0.42, "SUB_CITY_PRODUCTION": 0.25},
+        "cap_loss_on_capture_turn_frac": 1.0,
+    }
+    assert gate.check_batch_preflight_health(legacy_ok)["ok"] is True
+
+    # Live Signal-Health Guard in OnlineRLLineage on v26_space_conv_r6 MUST also reject cap_loss=0.96!
+    init_cvfc = tmp_path / "pi_r6_strict.cvfc"
+    init_cvfc.write_bytes(b"CVFC" + b"\x00" * 512)
+    cfg_r6 = online_rl.OnlineRLConfig(
+        lineage_id="r6_strict_cap",
+        work_dir=tmp_path / "work_r6_strict",
+        claims_dir=tmp_path / "claims_r6_strict",
+        queue_path=tmp_path / "queue_r6_strict.json",
+        ledger_path=tmp_path / "ledger_r6_strict.jsonl",
+        init_cvfc=str(init_cvfc),
+        engine_profile="v26_space_conv_r6",
+        cpu_vms="0",
+        gpu_vm="none",
+        dry_run=False,
+    )
+    lineage_r6 = online_rl.OnlineRLLineage(cfg_r6, enable_remote_staging=False)
+    live_health_96 = lineage_r6._check_live_batch_signal_health(
+        1,
+        online_rl.OnlineTelemetry(decisions=500, games_completed=12, cp_leak=0, extra=bad_cap96),
+    )
+    assert live_health_96["ok"] is False
+    assert any("cap_loss_on_capture_turn_frac" in r for r in live_health_96["reasons"])
+
+

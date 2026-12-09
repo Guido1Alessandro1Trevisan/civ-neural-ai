@@ -47,6 +47,8 @@ python3 scripts/fc_learning_integrity_gate.py --json
 pytest tests/test_learning_integrity_mutations.py tests/test_rl_learning_fixes.py -q
 ```
 
+- **Production-Verified Done:** A fix is NOT verified when code compiles, unit tests pass, or VMs boot — it is verified only when the complete production pipeline succeeds end-to-end under realistic load (e.g., `>= 2` consecutive accepted PPO updates) and demonstrates the intended learning behavior.
+
 ---
 
 ## 4. Hardware Saturation, Cloud & Repo Hygiene

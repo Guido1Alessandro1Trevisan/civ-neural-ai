@@ -1266,12 +1266,66 @@ def _extract_stale_drop_rates_by_turn(summary: Mapping[str, Any]) -> Tuple[Optio
     return None, None
 
 
+def _extract_unit_order_retention(summary: Mapping[str, Any]) -> Dict[str, Any]:
+    def _opt_int(key: str) -> Optional[int]:
+        raw = _lookup_nested(summary, key)
+        if raw is None:
+            return None
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError):
+            return None
+
+    def _opt_float(key: str) -> Optional[float]:
+        raw = _lookup_nested(summary, key)
+        if raw is None:
+            return None
+        try:
+            fv = float(raw)
+            return fv if math.isfinite(fv) else None
+        except (TypeError, ValueError):
+            return None
+
+    elig_tot = _opt_int("unit_orders_eligible_total")
+    ret_tot = _opt_int("unit_orders_retained_total")
+    war_elig = _opt_int("unit_orders_war_eligible")
+    war_ret = _opt_int("unit_orders_war_retained")
+    peace_elig = _opt_int("unit_orders_peace_eligible")
+    peace_ret = _opt_int("unit_orders_peace_retained")
+
+    ret_rate = _opt_float("unit_order_retention_rate")
+    if ret_rate is None and elig_tot is not None and ret_tot is not None and elig_tot > 0:
+        ret_rate = float(ret_tot) / float(elig_tot)
+
+    war_ret_rate = _opt_float("unit_order_war_retention_rate")
+    if war_ret_rate is None and war_elig is not None and war_ret is not None and war_elig > 0:
+        war_ret_rate = float(war_ret) / float(war_elig)
+
+    peace_ret_rate = _opt_float("unit_order_peace_retention_rate")
+    if peace_ret_rate is None and peace_elig is not None and peace_ret is not None and peace_elig > 0:
+        peace_ret_rate = float(peace_ret) / float(peace_elig)
+
+    return {
+        "unit_orders_eligible_total": elig_tot,
+        "unit_orders_retained_total": ret_tot,
+        "unit_orders_war_eligible": war_elig,
+        "unit_orders_war_retained": war_ret,
+        "unit_orders_peace_eligible": peace_elig,
+        "unit_orders_peace_retained": peace_ret,
+        "unit_order_retention_rate": ret_rate,
+        "unit_order_war_retention_rate": war_ret_rate,
+        "unit_order_peace_retention_rate": peace_ret_rate,
+    }
+
+
 def check_batch_preflight_health(
     summary: Mapping[str, Any],
     *,
     min_unit_order_share: float = 0.15,
+    min_unit_order_war_retention: float = 0.99,
+    min_unit_order_war_eligible: int = 50,
     max_long_game_drop_ratio: float = 2.0,
-    min_cap_loss_on_capture_turn_frac: Optional[float] = None,
+    min_cap_loss_on_capture_turn_frac: Optional[float] = 1.0,
     require_present: bool = True,
 ) -> Dict[str, Any]:
     """Validate live batch / canary summary JSON against all 4 pre-flight health invariants."""
@@ -1295,10 +1349,31 @@ def check_batch_preflight_health(
     elif false_term != 0:
         reasons.append(f"false_terminal_flags={false_term} != 0 (forced mid-game terminal truncation bug)")
 
+    unit_ret = _extract_unit_order_retention(summary)
+    war_elig = unit_ret["unit_orders_war_eligible"]
+    war_ret = unit_ret["unit_orders_war_retained"]
+    war_ret_rate = unit_ret["unit_order_war_retention_rate"]
+    has_direct_war_ret = (
+        war_elig is not None
+        and int(war_elig) >= int(min_unit_order_war_eligible)
+        and war_ret_rate is not None
+    )
+    if float(min_unit_order_war_retention) > 0.0 and war_elig is not None and int(war_elig) >= int(min_unit_order_war_eligible):
+        if war_ret_rate is None:
+            if require_present:
+                reasons.append("batch_summary missing unit_order_war_retention_rate despite unit_orders_war_eligible >= 50")
+            else:
+                warnings.append("unit_order_war_retention_rate not present; skipped")
+        elif float(war_ret_rate) < float(min_unit_order_war_retention):
+            reasons.append(
+                f"unit_order_war_retention_rate={float(war_ret_rate):.4f} < {float(min_unit_order_war_retention):.2f} floor "
+                f"(war_retained={war_ret}/{war_elig}; wartime tactical subsampling collapse)"
+            )
+
     unit_share = _extract_unit_order_row_share(summary)
     if float(min_unit_order_share) > 0.0:
         if unit_share is None:
-            if require_present:
+            if require_present and not has_direct_war_ret:
                 reasons.append("batch_summary missing unit_order_row_share (or subsystem_row_share.SUB_UNIT_ORDER)")
             else:
                 warnings.append("unit_order_row_share not present in batch summary; skipped")
@@ -1310,11 +1385,11 @@ def check_batch_preflight_health(
     cap_frac_raw = _lookup_nested(summary, "cap_loss_on_capture_turn_frac")
     cap_games_raw = _lookup_nested(summary, "cap_loss_games")
     cap_hits_raw = _lookup_nested(summary, "cap_loss_on_capture_turn_hits")
+    cap_games: Optional[int] = int(cap_games_raw) if cap_games_raw is not None else None
     cap_frac: Optional[float] = float(cap_frac_raw) if cap_frac_raw is not None else None
-    if cap_frac is None and cap_games_raw is not None and cap_hits_raw is not None:
-        cg = int(cap_games_raw)
-        if cg > 0:
-            cap_frac = float(int(cap_hits_raw)) / float(cg)
+    if cap_frac is None and cap_games is not None and cap_hits_raw is not None:
+        if cap_games > 0:
+            cap_frac = float(int(cap_hits_raw)) / float(cap_games)
 
     explicit_missing_ev = _lookup_nested(summary, "missing_expected_reward_events")
     missing_ev = _extract_missing_reward_events(summary)
@@ -1326,11 +1401,18 @@ def check_batch_preflight_health(
             )
         elif cap_frac is not None:
             if cap_frac < float(min_cap_loss_on_capture_turn_frac):
+                missing_suffix = (
+                    f"; missing_expected_reward_events={missing_ev}"
+                    if (missing_ev is not None and missing_ev > 0)
+                    else ""
+                )
                 reasons.append(
                     f"cap_loss_on_capture_turn_frac={cap_frac:.4f} < "
                     f"{float(min_cap_loss_on_capture_turn_frac):.2f} floor "
-                    f"(capital-loss reward events missing or delayed)"
+                    f"(capital-loss reward events missing or delayed{missing_suffix})"
                 )
+        elif (explicit_missing_ev is not None and int(explicit_missing_ev) == 0) or (cap_games is not None and cap_games == 0):
+            pass
         elif require_present:
             reasons.append("batch_summary missing cap_loss_on_capture_turn_frac (or cap_loss_games/hits)")
         else:
@@ -1385,6 +1467,27 @@ def check_batch_preflight_health(
         "metrics": {
             "false_terminal_flags": false_term,
             "unit_order_row_share": round(unit_share, 6) if unit_share is not None else None,
+            "unit_orders_eligible_total": unit_ret["unit_orders_eligible_total"],
+            "unit_orders_retained_total": unit_ret["unit_orders_retained_total"],
+            "unit_orders_war_eligible": unit_ret["unit_orders_war_eligible"],
+            "unit_orders_war_retained": unit_ret["unit_orders_war_retained"],
+            "unit_orders_peace_eligible": unit_ret["unit_orders_peace_eligible"],
+            "unit_orders_peace_retained": unit_ret["unit_orders_peace_retained"],
+            "unit_order_retention_rate": (
+                round(float(unit_ret["unit_order_retention_rate"]), 6)
+                if unit_ret["unit_order_retention_rate"] is not None
+                else None
+            ),
+            "unit_order_war_retention_rate": (
+                round(float(unit_ret["unit_order_war_retention_rate"]), 6)
+                if unit_ret["unit_order_war_retention_rate"] is not None
+                else None
+            ),
+            "unit_order_peace_retention_rate": (
+                round(float(unit_ret["unit_order_peace_retention_rate"]), 6)
+                if unit_ret["unit_order_peace_retention_rate"] is not None
+                else None
+            ),
             "cap_loss_on_capture_turn_frac": round(cap_frac, 6) if cap_frac is not None else None,
             "missing_expected_reward_events": missing_ev,
             "stale_drop_rate_t_lt_150": round(r_short, 6) if r_short is not None else None,

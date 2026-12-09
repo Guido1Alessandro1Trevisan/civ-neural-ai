@@ -282,6 +282,10 @@ DEFAULT_STREAM_FLUSH_DECISIONS: int = 24_000
 DEFAULT_STREAM_FLUSH_SEC: float = 45.0
 DEFAULT_STREAM_POLL_SEC: float = 8.0
 DEFAULT_STREAM_COLLECT_TIMEOUT_SEC: float = 1800.0
+DEFAULT_MAX_STAGING_GB: float = 24.0
+DEFAULT_MIN_FREE_DISK_GB: float = 40.0
+DEFAULT_MAX_STAGING_BYTES: int = 24 * 1024**3
+DEFAULT_MIN_CONTROLLER_FREE_BYTES: int = 40 * 1024**3
 VALID_TRAINER_BACKENDS: Tuple[str, ...] = ("fast_single_process", "real_bnw_rl")
 VALID_ONLINE_ANCHOR_MODES: Tuple[str, ...] = ("moving_prev", "dual_anchor")
 DEFAULT_ONLINE_ANCHOR_MODE: str = "moving_prev"
@@ -699,6 +703,39 @@ def _pool_signal_health_telemetry(
             for bk in ("t_lt_150", "t_150_249", "t_ge_250"):
                 games_by_turn[bk] += max(0, int(gbt.get(bk, 0) or 0))
 
+    has_uo_tot = False
+    has_uo_war = False
+    has_uo_peace = False
+    uo_elig_tot = 0
+    uo_ret_tot = 0
+    uo_war_elig = 0
+    uo_war_ret = 0
+    uo_peace_elig = 0
+    uo_peace_ret = 0
+    for rec in records:
+        if rec.get("unit_orders_eligible_total") is not None and rec.get("unit_orders_retained_total") is not None:
+            has_uo_tot = True
+            uo_elig_tot += max(0, int(rec.get("unit_orders_eligible_total", 0) or 0))
+            uo_ret_tot += max(0, int(rec.get("unit_orders_retained_total", 0) or 0))
+        if rec.get("unit_orders_war_eligible") is not None and rec.get("unit_orders_war_retained") is not None:
+            has_uo_war = True
+            uo_war_elig += max(0, int(rec.get("unit_orders_war_eligible", 0) or 0))
+            uo_war_ret += max(0, int(rec.get("unit_orders_war_retained", 0) or 0))
+        if rec.get("unit_orders_peace_eligible") is not None and rec.get("unit_orders_peace_retained") is not None:
+            has_uo_peace = True
+            uo_peace_elig += max(0, int(rec.get("unit_orders_peace_eligible", 0) or 0))
+            uo_peace_ret += max(0, int(rec.get("unit_orders_peace_retained", 0) or 0))
+
+    uo_ret_rate: Optional[float] = (
+        round(float(uo_ret_tot) / float(uo_elig_tot), 6) if uo_elig_tot > 0 else None
+    )
+    uo_war_ret_rate: Optional[float] = (
+        round(float(uo_war_ret) / float(uo_war_elig), 6) if uo_war_elig > 0 else None
+    )
+    uo_peace_ret_rate: Optional[float] = (
+        round(float(uo_peace_ret) / float(uo_peace_elig), 6) if uo_peace_elig > 0 else None
+    )
+
     return {
         "subsystem_row_share": sub_share,
         "reward_component_means": rc_means,
@@ -706,6 +743,15 @@ def _pool_signal_health_telemetry(
         "cap_loss_games": cap_n if cap_n > 0 else None,
         "cap_loss_on_capture_turn_hits": cap_hits if cap_n > 0 else None,
         "games_by_turn": games_by_turn if has_gbt else None,
+        "unit_orders_eligible_total": uo_elig_tot if has_uo_tot else None,
+        "unit_orders_retained_total": uo_ret_tot if has_uo_tot else None,
+        "unit_orders_war_eligible": uo_war_elig if has_uo_war else None,
+        "unit_orders_war_retained": uo_war_ret if has_uo_war else None,
+        "unit_orders_peace_eligible": uo_peace_elig if has_uo_peace else None,
+        "unit_orders_peace_retained": uo_peace_ret if has_uo_peace else None,
+        "unit_order_retention_rate": uo_ret_rate,
+        "unit_order_war_retention_rate": uo_war_ret_rate,
+        "unit_order_peace_retention_rate": uo_peace_ret_rate,
     }
 
 
@@ -4886,6 +4932,8 @@ class OnlineRLConfig:
     stream_flush_sec: float = DEFAULT_STREAM_FLUSH_SEC
     stream_poll_sec: float = DEFAULT_STREAM_POLL_SEC
     stream_collect_timeout_sec: float = DEFAULT_STREAM_COLLECT_TIMEOUT_SEC
+    max_staging_bytes: int = DEFAULT_MAX_STAGING_BYTES
+    min_controller_free_bytes: int = DEFAULT_MIN_CONTROLLER_FREE_BYTES
     unit_keep_prob: Optional[float] = None
     micro_keep_prob: Optional[float] = None
 
@@ -4901,6 +4949,8 @@ class OnlineRLConfig:
         self.stream_flush_sec = max(0.05, float(self.stream_flush_sec))
         self.stream_poll_sec = max(0.01, float(self.stream_poll_sec))
         self.stream_collect_timeout_sec = max(1.0, float(self.stream_collect_timeout_sec))
+        self.max_staging_bytes = max(0, int(self.max_staging_bytes))
+        self.min_controller_free_bytes = max(0, int(self.min_controller_free_bytes))
         if self.trainer_backend not in VALID_TRAINER_BACKENDS:
             raise ValueError(
                 f"Invalid trainer_backend {self.trainer_backend!r}; expected one of {VALID_TRAINER_BACKENDS}"
@@ -6551,11 +6601,56 @@ class OnlineRLLineage:
         if dropped_foreign_ids:
             self._mark_chunks_consumed(dropped_foreign_ids, iteration=iteration, reason="foreign_policy_sha_local")
 
-        # Disk backpressure cap: never let 24-44 Spot CPU VMs dump 100+ GB of excess chunks onto
-        # civ5-controller in a single poll pass. Stop pulling fresh .npz files once ~1.5x target
-        # decisions are claimed; remaining fresh chunks stay on the remote VMs for the next iter.
+        def _estimate_chunk_bytes(cmeta: Mapping[str, Any], decisions: int, npz_path: Optional[Path] = None) -> int:
+            actual_sz = 0
+            if npz_path is not None:
+                try:
+                    if npz_path.is_file():
+                        actual_sz = int(npz_path.stat().st_size)
+                except OSError:
+                    actual_sz = 0
+            meta_sz = 0
+            for k_b in ("npz_bytes", "batch_size_bytes"):
+                if cmeta.get(k_b) is not None:
+                    try:
+                        v = int(float(cmeta[k_b]))
+                        if v > 0:
+                            meta_sz = v
+                            break
+                    except (TypeError, ValueError):
+                        pass
+            if meta_sz <= 0 and cmeta.get("batch_size_mb") is not None:
+                try:
+                    v_mb = float(cmeta["batch_size_mb"])
+                    if math.isfinite(v_mb) and v_mb > 0.0:
+                        meta_sz = int(round(v_mb * (1024**2)))
+                except (TypeError, ValueError):
+                    pass
+            if actual_sz > 0 or meta_sz > 0:
+                return max(actual_sz, meta_sz)
+            return max(1, int(decisions)) * 4096
+
+        initial_staged_bytes = sum(
+            _estimate_chunk_bytes(e["meta"], int(e["decisions"]), Path(e["npz_path"]))
+            for e in staged_entries
+        )
+
+        # Disk backpressure caps: never let 24-44 Spot CPU VMs dump 100+ GB of excess chunks onto
+        # civ5-controller in a single poll pass. Enforce decision budget, hard staging byte cap
+        # (`max_staging_bytes`), and free-disk reservation floor (`min_controller_free_bytes`).
         poll_dec_budget_cap = max(int(poll_target_decisions * 1.5), int(poll_target_decisions) + 100000)
         poll_dec_claimed = [int(accumulated_decisions)]
+        max_staging_bytes = max(0, int(self.config.max_staging_bytes))
+        min_controller_free_bytes = max(0, int(self.config.min_controller_free_bytes))
+        staged_bytes = [int(initial_staged_bytes)]
+        inflight_bytes = [0]
+        backpressure_state: Dict[str, Any] = {
+            "staging_byte_cap_hits": 0,
+            "free_disk_floor_hits": 0,
+            "free_disk_warned": False,
+            "peak_staged_plus_inflight_bytes": int(initial_staged_bytes),
+            "min_observed_free_bytes": None,
+        }
 
         def _poll_one_vm(vm_name: str, info: Mapping[str, Any]) -> Dict[str, Any]:
             ip = str(info.get("ip", "")).strip()
@@ -6693,11 +6788,47 @@ class OnlineRLLineage:
                     continue
 
                 c_dec = int(cmeta.get("decisions", 0) or 0)
+                est_chunk_bytes = _estimate_chunk_bytes(cmeta, c_dec)
                 local_npz_path = local_j_path.with_suffix(".npz")
                 pulled_ok = False
                 if c_dec > 0 and rem_npz:
+                    stop_reason = ""
                     with self._stage_lock:
                         if poll_dec_claimed[0] >= poll_dec_budget_cap:
+                            stop_reason = "decision_budget_cap"
+                        if not stop_reason and min_controller_free_bytes > 0:
+                            try:
+                                du_free = int(shutil.disk_usage(staging_chunks_dir).free)
+                            except OSError:
+                                du_free = min_controller_free_bytes
+                            prev_min = backpressure_state["min_observed_free_bytes"]
+                            if prev_min is None or du_free < prev_min:
+                                backpressure_state["min_observed_free_bytes"] = du_free
+                            eff_free = du_free - inflight_bytes[0]
+                            eff_free_after = eff_free - est_chunk_bytes
+                            if du_free < min_controller_free_bytes or eff_free_after < min_controller_free_bytes:
+                                backpressure_state["free_disk_floor_hits"] += 1
+                                stop_reason = "free_disk_floor"
+                                if not backpressure_state["free_disk_warned"]:
+                                    backpressure_state["free_disk_warned"] = True
+                                    print(
+                                        f"[fc_online_rl:{self.config.lineage_id}] WARN: controller free disk "
+                                        f"{du_free / (1024**3):.2f} GiB (projected {eff_free_after / (1024**3):.2f} GiB after in-flight+chunk) "
+                                        f"< reservation floor {min_controller_free_bytes / (1024**3):.2f} GiB; "
+                                        f"pausing chunk .npz pulls until current batch merges and frees space",
+                                        flush=True,
+                                    )
+                        if not stop_reason and max_staging_bytes > 0:
+                            cur_staged_plus_inflight = staged_bytes[0] + inflight_bytes[0]
+                            projected_bytes = cur_staged_plus_inflight + est_chunk_bytes
+                            can_bypass_first = (accumulated_decisions == 0 and poll_dec_claimed[0] == 0)
+                            if (not can_bypass_first) and (
+                                cur_staged_plus_inflight >= max_staging_bytes
+                                or projected_bytes > max_staging_bytes
+                            ):
+                                backpressure_state["staging_byte_cap_hits"] += 1
+                                stop_reason = "staging_byte_cap"
+                        if stop_reason:
                             try:
                                 if local_j_path.exists():
                                     local_j_path.unlink()
@@ -6705,6 +6836,10 @@ class OnlineRLLineage:
                                 pass
                             break
                         poll_dec_claimed[0] += c_dec
+                        inflight_bytes[0] += est_chunk_bytes
+                        cur_peak = staged_bytes[0] + inflight_bytes[0]
+                        if cur_peak > backpressure_state["peak_staged_plus_inflight_bytes"]:
+                            backpressure_state["peak_staged_plus_inflight_bytes"] = cur_peak
                     try:
                         _scp_from_vm(
                             ip,
@@ -6717,11 +6852,13 @@ class OnlineRLLineage:
                     except Exception as exc:
                         with self._stage_lock:
                             poll_dec_claimed[0] = max(0, poll_dec_claimed[0] - c_dec)
+                            inflight_bytes[0] = max(0, inflight_bytes[0] - est_chunk_bytes)
                         out["error"] = f"{vm_name}:pull_chunk_npz_error:{type(exc).__name__}:{exc}"
                         continue
                     if not pulled_ok:
                         with self._stage_lock:
                             poll_dec_claimed[0] = max(0, poll_dec_claimed[0] - c_dec)
+                            inflight_bytes[0] = max(0, inflight_bytes[0] - est_chunk_bytes)
                         try:
                             if local_npz_path.exists():
                                 local_npz_path.unlink()
@@ -6730,6 +6867,13 @@ class OnlineRLLineage:
                         except OSError:
                             pass
                         continue
+                    actual_chunk_bytes = _estimate_chunk_bytes(cmeta, c_dec, local_npz_path)
+                    with self._stage_lock:
+                        inflight_bytes[0] = max(0, inflight_bytes[0] - est_chunk_bytes)
+                        staged_bytes[0] += actual_chunk_bytes
+                        cur_peak = staged_bytes[0] + inflight_bytes[0]
+                        if cur_peak > backpressure_state["peak_staged_plus_inflight_bytes"]:
+                            backpressure_state["peak_staged_plus_inflight_bytes"] = cur_peak
                     # Remove remote chunk .npz + .json ONLY after local .npz validates, checking exit code
                     rm_ok, rm_err = _remote_rm_files(ip, [rem_npz, rem_json])
                     if not rm_ok and rm_err:
@@ -6835,6 +6979,8 @@ class OnlineRLLineage:
 
             if accumulated_decisions >= poll_target_decisions:
                 break
+            if backpressure_state["staging_byte_cap_hits"] > 0 or backpressure_state["free_disk_floor_hits"] > 0:
+                break
             if self.clock_fn() >= deadline or self.stop_event.is_set():
                 break
 
@@ -6852,6 +6998,16 @@ class OnlineRLLineage:
 
             self.sleep_fn(float(self.config.stream_poll_sec))
 
+        staging_backpressure_summary = {
+            "max_staging_bytes": max_staging_bytes,
+            "min_controller_free_bytes": min_controller_free_bytes,
+            "staged_bytes_at_poll_end": int(staged_bytes[0]),
+            "peak_staged_plus_inflight_bytes": int(backpressure_state["peak_staged_plus_inflight_bytes"]),
+            "staging_byte_cap_hits": int(backpressure_state["staging_byte_cap_hits"]),
+            "free_disk_floor_hits": int(backpressure_state["free_disk_floor_hits"]),
+            "min_observed_free_bytes": backpressure_state["min_observed_free_bytes"],
+        }
+
         # If we stopped or timed out before hitting poll_target_decisions, keep pulled chunks staged for next cycle!
         if accumulated_decisions < poll_target_decisions:
             return OnlineTelemetry(
@@ -6868,6 +7024,7 @@ class OnlineRLLineage:
                     "foreign_chunks_dropped": foreign_chunks_dropped,
                     "duplicate_chunks_skipped": duplicate_chunks_skipped,
                     "policy_push_retries": policy_push_retries,
+                    "staging_backpressure": staging_backpressure_summary,
                     "errors": errors,
                     "engine_profile": self.config.engine_profile,
                 },
@@ -7093,11 +7250,21 @@ class OnlineRLLineage:
                 "stale_chunks_dropped_total": int(self._stale_chunks_dropped_total),
                 "stale_dropped_by_turn": dict(stale_dropped_by_turn),
                 "subsystem_row_share": signal_health["subsystem_row_share"],
+                "unit_orders_eligible_total": signal_health["unit_orders_eligible_total"],
+                "unit_orders_retained_total": signal_health["unit_orders_retained_total"],
+                "unit_orders_war_eligible": signal_health["unit_orders_war_eligible"],
+                "unit_orders_war_retained": signal_health["unit_orders_war_retained"],
+                "unit_orders_peace_eligible": signal_health["unit_orders_peace_eligible"],
+                "unit_orders_peace_retained": signal_health["unit_orders_peace_retained"],
+                "unit_order_retention_rate": signal_health["unit_order_retention_rate"],
+                "unit_order_war_retention_rate": signal_health["unit_order_war_retention_rate"],
+                "unit_order_peace_retention_rate": signal_health["unit_order_peace_retention_rate"],
                 "reward_component_means": signal_health["reward_component_means"],
                 "cap_loss_on_capture_turn_frac": signal_health["cap_loss_on_capture_turn_frac"],
                 "cap_loss_games": signal_health["cap_loss_games"],
                 "cap_loss_on_capture_turn_hits": signal_health["cap_loss_on_capture_turn_hits"],
                 "games_by_turn": signal_health["games_by_turn"],
+                "staging_backpressure": staging_backpressure_summary,
                 "foreign_chunks_dropped": foreign_chunks_dropped,
                 "foreign_chunks_dropped_total": int(self._foreign_chunks_dropped_total),
                 "duplicate_chunks_skipped": duplicate_chunks_skipped,
@@ -7448,6 +7615,15 @@ class OnlineRLLineage:
                 "local_rl_batch": local_merged_batch,
                 "merge_meta": merge_meta,
                 "subsystem_row_share": batch_signal_health["subsystem_row_share"],
+                "unit_orders_eligible_total": batch_signal_health["unit_orders_eligible_total"],
+                "unit_orders_retained_total": batch_signal_health["unit_orders_retained_total"],
+                "unit_orders_war_eligible": batch_signal_health["unit_orders_war_eligible"],
+                "unit_orders_war_retained": batch_signal_health["unit_orders_war_retained"],
+                "unit_orders_peace_eligible": batch_signal_health["unit_orders_peace_eligible"],
+                "unit_orders_peace_retained": batch_signal_health["unit_orders_peace_retained"],
+                "unit_order_retention_rate": batch_signal_health["unit_order_retention_rate"],
+                "unit_order_war_retention_rate": batch_signal_health["unit_order_war_retention_rate"],
+                "unit_order_peace_retention_rate": batch_signal_health["unit_order_peace_retention_rate"],
                 "reward_component_means": batch_signal_health["reward_component_means"],
                 "cap_loss_on_capture_turn_frac": batch_signal_health["cap_loss_on_capture_turn_frac"],
                 "cap_loss_games": batch_signal_health["cap_loss_games"],
@@ -7989,7 +8165,8 @@ class OnlineRLLineage:
         health = _lig.check_batch_preflight_health(
             batch_summary,
             min_unit_order_share=(0.15 if eff_u_keep >= 0.5 else 0.0),
-            min_cap_loss_on_capture_turn_frac=(0.95 if is_r6 else None),
+            min_unit_order_war_retention=(0.99 if (is_r6 or eff_u_keep >= 0.5) else 0.0),
+            min_cap_loss_on_capture_turn_frac=(1.0 if is_r6 else None),
             require_present=False,
         )
         health["engine_profile"] = self.config.engine_profile
@@ -8874,6 +9051,18 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         help="Harvester poll interval in seconds in --actor-mode stream (default 8.0)",
     )
     parser.add_argument(
+        "--max-staging-gb",
+        type=float,
+        default=DEFAULT_MAX_STAGING_GB,
+        help="Hard byte cap on local streaming staging queue in GiB before pulling more chunk .npz files (default 24.0)",
+    )
+    parser.add_argument(
+        "--min-free-disk-gb",
+        type=float,
+        default=DEFAULT_MIN_FREE_DISK_GB,
+        help="Minimum controller free-disk reservation floor in GiB required before pulling new chunk .npz files (default 40.0)",
+    )
+    parser.add_argument(
         "--unit-keep-prob",
         type=float,
         default=None,
@@ -8952,6 +9141,8 @@ def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
         stream_flush_decisions=int(getattr(args, "stream_flush_decisions", DEFAULT_STREAM_FLUSH_DECISIONS) or DEFAULT_STREAM_FLUSH_DECISIONS),
         stream_flush_sec=float(getattr(args, "stream_flush_sec", DEFAULT_STREAM_FLUSH_SEC) or DEFAULT_STREAM_FLUSH_SEC),
         stream_poll_sec=float(getattr(args, "stream_poll_sec", DEFAULT_STREAM_POLL_SEC) or DEFAULT_STREAM_POLL_SEC),
+        max_staging_bytes=int(max(0.0, float(getattr(args, "max_staging_gb", DEFAULT_MAX_STAGING_GB))) * (1024**3)),
+        min_controller_free_bytes=int(max(0.0, float(getattr(args, "min_free_disk_gb", DEFAULT_MIN_FREE_DISK_GB))) * (1024**3)),
         unit_keep_prob=(float(args.unit_keep_prob) if getattr(args, "unit_keep_prob", None) is not None else None),
         micro_keep_prob=(float(args.micro_keep_prob) if getattr(args, "micro_keep_prob", None) is not None else None),
     )

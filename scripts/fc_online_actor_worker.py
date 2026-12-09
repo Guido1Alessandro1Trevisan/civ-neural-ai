@@ -1016,6 +1016,7 @@ def parse_fct1_with_returns(
     micro_keep_prob: float = 0.10,
     rng: np.random.Generator,
     siege_keep_all: Optional[bool] = None,
+    retention_stats: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Pure-NumPy parser for Seat-0 decisions from legacy & varlen `.fct1(.gz)` with exact `old_logp` and `plan_probs`.
 
@@ -1024,16 +1025,55 @@ def parse_fct1_with_returns(
     contemporaneous FoW world frame at decision time `t` shows active war or visible enemy threat
     (NEVER conditioned on future outcome fields like `cap_loss_turn`).
     """
+    unit_orders_eligible_total = 0
+    unit_orders_retained_total = 0
+    unit_orders_war_eligible = 0
+    unit_orders_war_retained = 0
+    unit_orders_peace_eligible = 0
+    unit_orders_peace_retained = 0
+
+    def _emit_retention_stats() -> None:
+        if retention_stats is None:
+            return
+        retention_stats.update(
+            {
+                "unit_orders_eligible_total": int(unit_orders_eligible_total),
+                "unit_orders_retained_total": int(unit_orders_retained_total),
+                "unit_orders_war_eligible": int(unit_orders_war_eligible),
+                "unit_orders_war_retained": int(unit_orders_war_retained),
+                "unit_orders_peace_eligible": int(unit_orders_peace_eligible),
+                "unit_orders_peace_retained": int(unit_orders_peace_retained),
+                "unit_order_retention_rate": (
+                    round(float(unit_orders_retained_total) / float(unit_orders_eligible_total), 6)
+                    if unit_orders_eligible_total > 0
+                    else None
+                ),
+                "unit_order_war_retention_rate": (
+                    round(float(unit_orders_war_retained) / float(unit_orders_war_eligible), 6)
+                    if unit_orders_war_eligible > 0
+                    else None
+                ),
+                "unit_order_peace_retention_rate": (
+                    round(float(unit_orders_peace_retained) / float(unit_orders_peace_eligible), 6)
+                    if unit_orders_peace_eligible > 0
+                    else None
+                ),
+            }
+        )
+
     if not G_by_turn:
+        _emit_retention_stats()
         return []
     eff_siege_keep_all = _is_siege_keep_all_enabled(siege_keep_all)
     raw = gzip.open(fct1_path, "rb").read() if str(fct1_path).endswith(".gz") else fct1_path.read_bytes()
     mv = memoryview(raw)
     n_bytes = len(mv)
     if n_bytes < bm._HDR.size:
+        _emit_retention_stats()
         return []
     magic, ver, dw, dc, fdtype, flags = bm._HDR.unpack_from(mv, 0)
     if magic != bm.FCT1_MAGIC or ver != bm.FCT1_VERSION or dw != bm.D_WORLD_IN or dc != bm.D_CAND_IN:
+        _emit_retention_stats()
         return []
     is_varlen = (int(flags) & FCT1_FLAG_VARLEN_WORLD) != 0
     ptr_sz = 2 if is_varlen else 1
@@ -1128,11 +1168,23 @@ def parse_fct1_with_returns(
                 pos += act_feat_bytes + cands_bytes
                 continue
             sid_i = int(sub_id)
-            keep_all_causal_war = bool(eff_siege_keep_all and bool(w.get("_war_or_threat", False)))
-            if sid_i == 11 and (not keep_all_causal_war) and unit_order_keep_prob < 1.0 and rng.random() > unit_order_keep_prob:
-                pos += act_feat_bytes + cands_bytes
-                continue
-            if sid_i in (2, 9, 12) and (not keep_all_causal_war) and micro_keep_prob < 1.0 and rng.random() > micro_keep_prob:
+            is_war_or_threat = bool(w.get("_war_or_threat", False))
+            keep_all_causal_war = bool(eff_siege_keep_all and is_war_or_threat)
+            if sid_i == 11:
+                unit_orders_eligible_total += 1
+                if is_war_or_threat:
+                    unit_orders_war_eligible += 1
+                else:
+                    unit_orders_peace_eligible += 1
+                if (not keep_all_causal_war) and unit_order_keep_prob < 1.0 and rng.random() > unit_order_keep_prob:
+                    pos += act_feat_bytes + cands_bytes
+                    continue
+                unit_orders_retained_total += 1
+                if is_war_or_threat:
+                    unit_orders_war_retained += 1
+                else:
+                    unit_orders_peace_retained += 1
+            elif sid_i in (2, 9, 12) and (not keep_all_causal_war) and micro_keep_prob < 1.0 and rng.random() > micro_keep_prob:
                 pos += act_feat_bytes + cands_bytes
                 continue
 
@@ -1178,6 +1230,7 @@ def parse_fct1_with_returns(
             pos += bm._OUTCOME.size
         else:
             break
+    _emit_retention_stats()
     return records
 
 
@@ -1906,6 +1959,7 @@ def run_one_game_job(
                     saved_sample = str(sample_fct1_out)
 
             rng = np.random.default_rng((ep_id * 1_000_003 + 17) & 0x7FFFFFFF)
+            retention_stats: Dict[str, Any] = {}
             recs = parse_fct1_with_returns(
                 fct1,
                 {0: 0.0, max(1, end_t): 0.0},
@@ -1914,6 +1968,7 @@ def run_one_game_job(
                 micro_keep_prob=float(micro_keep_prob),
                 rng=rng,
                 siege_keep_all=eff_siege_keep,
+                retention_stats=retention_stats,
             )
             if recs:
                 rec_turns = [int(r["turn"]) for r in recs]
@@ -1984,6 +2039,12 @@ def run_one_game_job(
                 "space_shaping": float(reward_comps["space_shaping"]),
             },
             "sub_counts": sub_counts,
+            "unit_orders_eligible_total": int(retention_stats.get("unit_orders_eligible_total", 0) or 0) if "retention_stats" in locals() else 0,
+            "unit_orders_retained_total": int(retention_stats.get("unit_orders_retained_total", 0) or 0) if "retention_stats" in locals() else 0,
+            "unit_orders_war_eligible": int(retention_stats.get("unit_orders_war_eligible", 0) or 0) if "retention_stats" in locals() else 0,
+            "unit_orders_war_retained": int(retention_stats.get("unit_orders_war_retained", 0) or 0) if "retention_stats" in locals() else 0,
+            "unit_orders_peace_eligible": int(retention_stats.get("unit_orders_peace_eligible", 0) or 0) if "retention_stats" in locals() else 0,
+            "unit_orders_peace_retained": int(retention_stats.get("unit_orders_peace_retained", 0) or 0) if "retention_stats" in locals() else 0,
             "official_win": official_win,
             "non_time_win": nt_win,
             "seat_dows": seat_dows,
@@ -2110,6 +2171,22 @@ def aggregate_telemetry(
         round(float(cap_loss_hits) / float(cap_loss_n), 6) if cap_loss_n > 0 else None
     )
 
+    uo_elig_tot = sum(max(0, int(g.get("unit_orders_eligible_total", 0) or 0)) for g in completed)
+    uo_ret_tot = sum(max(0, int(g.get("unit_orders_retained_total", 0) or 0)) for g in completed)
+    uo_war_elig = sum(max(0, int(g.get("unit_orders_war_eligible", 0) or 0)) for g in completed)
+    uo_war_ret = sum(max(0, int(g.get("unit_orders_war_retained", 0) or 0)) for g in completed)
+    uo_peace_elig = sum(max(0, int(g.get("unit_orders_peace_eligible", 0) or 0)) for g in completed)
+    uo_peace_ret = sum(max(0, int(g.get("unit_orders_peace_retained", 0) or 0)) for g in completed)
+    unit_order_retention_rate: Optional[float] = (
+        round(float(uo_ret_tot) / float(uo_elig_tot), 6) if uo_elig_tot > 0 else None
+    )
+    unit_order_war_retention_rate: Optional[float] = (
+        round(float(uo_war_ret) / float(uo_war_elig), 6) if uo_war_elig > 0 else None
+    )
+    unit_order_peace_retention_rate: Optional[float] = (
+        round(float(uo_peace_ret) / float(uo_peace_elig), 6) if uo_peace_elig > 0 else None
+    )
+
     return {
         "decisions": int(decisions),
         "games_completed": int(n_comp),
@@ -2157,6 +2234,15 @@ def aggregate_telemetry(
         "mean_end_turn": _mean(end_turn_vals),
         "subsystem_counts": subsystem_counts,
         "subsystem_row_share": subsystem_row_share,
+        "unit_orders_eligible_total": int(uo_elig_tot),
+        "unit_orders_retained_total": int(uo_ret_tot),
+        "unit_orders_war_eligible": int(uo_war_elig),
+        "unit_orders_war_retained": int(uo_war_ret),
+        "unit_orders_peace_eligible": int(uo_peace_elig),
+        "unit_orders_peace_retained": int(uo_peace_ret),
+        "unit_order_retention_rate": unit_order_retention_rate,
+        "unit_order_war_retention_rate": unit_order_war_retention_rate,
+        "unit_order_peace_retention_rate": unit_order_peace_retention_rate,
         "reward_component_means": reward_component_means,
         "reward_component_sums": rc_sums,
         "reward_component_n": int(rc_n),
@@ -2607,6 +2693,15 @@ def run_streaming_actor(
             "mean_end_turn": tel["mean_end_turn"],
             "subsystem_counts": tel["subsystem_counts"],
             "subsystem_row_share": tel["subsystem_row_share"],
+            "unit_orders_eligible_total": tel["unit_orders_eligible_total"],
+            "unit_orders_retained_total": tel["unit_orders_retained_total"],
+            "unit_orders_war_eligible": tel["unit_orders_war_eligible"],
+            "unit_orders_war_retained": tel["unit_orders_war_retained"],
+            "unit_orders_peace_eligible": tel["unit_orders_peace_eligible"],
+            "unit_orders_peace_retained": tel["unit_orders_peace_retained"],
+            "unit_order_retention_rate": tel["unit_order_retention_rate"],
+            "unit_order_war_retention_rate": tel["unit_order_war_retention_rate"],
+            "unit_order_peace_retention_rate": tel["unit_order_peace_retention_rate"],
             "reward_component_means": tel["reward_component_means"],
             "reward_component_sums": tel["reward_component_sums"],
             "reward_component_n": tel["reward_component_n"],
