@@ -105,14 +105,19 @@ def compute_normalized_advantages(
     min_group_decisions: int = 32,
     min_group_episodes: int = 2,
     done_t: Optional[Any] = None,
+    cf_score_t: Optional[Any] = None,
+    turn_t: Optional[Any] = None,
 ) -> Tuple[Any, Dict[str, Any]]:
-    """Normalize advantages safely with multi-episode CRN-GRPO and per-difficulty fallback.
+    """Normalize advantages safely with episode-level CRN-GRPO and per-difficulty fallback.
 
     Single-episode `(diff_id, seed)` groups MUST NOT normalize against themselves (which zeros
-    out all between-game win/loss credit!). CRN-GRPO (`0.65 * grpo_g + 0.35 * crit_g`) is applied
-    ONLY when a `(diff_id, seed)` group contains at least `min_group_episodes` distinct episodes
-    AND at least `min_group_decisions` decisions; every other group falls back to per-difficulty
-    normalization across ALL samples of that `diff_id`.
+    out all between-game win/loss credit!). When a `(diff_id, seed)` group contains at least
+    `min_group_episodes` distinct episodes AND at least `min_group_decisions` decisions, CRN-GRPO
+    computes ONE episode-level scalar outcome `R_ep` per distinct episode (`cf_score` if provided,
+    else earliest-turn / turn-0 return `ret_ep`), normalizes **episode-uniformly** across the `K`
+    distinct episodes (`grpo_ep = (R_ep - mean_ep) / (std_ep + 0.10)`), broadcasts `grpo_ep` to
+    each episode's rows (preventing mixed-turn `G_t` zombie & opening inversion!), and blends with
+    per-difficulty normalized GAE (`crit_g = diff_adv[m_g]`) via `0.65 * grpo_g + 0.35 * crit_g`.
     """
     import torch
 
@@ -130,6 +135,8 @@ def compute_normalized_advantages(
     seed_l = seed_t.long()
     ep_l = episode_id_t.long() if episode_id_t is not None else None
     done_b = done_t.bool() if done_t is not None else None
+    cf_f = cf_score_t.float() if cf_score_t is not None else None
+    turn_l = turn_t.long() if turn_t is not None else None
 
     g_mean = raw_f.mean()
     g_std = raw_f.std(unbiased=False) if n >= 2 else torch.zeros((), device=raw_f.device, dtype=raw_f.dtype)
@@ -164,25 +171,51 @@ def compute_normalized_advantages(
     for gk in torch.unique(group_key).tolist():
         m_g = group_key == int(gk)
         cnt_g = int(m_g.sum().item())
+        ep_ids_g: Optional[Any] = None
         if ep_l is not None:
-            n_eps_g = int(torch.unique(ep_l[m_g]).numel())
+            ep_ids_g = ep_l[m_g]
+            uniq_eps, ep_inv = torch.unique(ep_ids_g, return_inverse=True)
+            n_eps_g = int(uniq_eps.numel())
         elif done_b is not None:
             dg = done_b[m_g]
             if bool((~dg).any().item()):
-                prev_dg = torch.zeros_like(dg)
+                ep_start = torch.zeros_like(dg)
                 if cnt_g > 1:
-                    prev_dg[1:] = dg[:-1]
-                n_eps_g = int((dg & (~prev_dg)).sum().item())
+                    ep_start[1:] = dg[:-1] & (~dg[1:])
+                ep_ids_g = torch.cumsum(ep_start.long(), dim=0)
             else:
-                n_eps_g = int(dg.sum().item())
+                ep_ids_g = torch.arange(cnt_g, device=raw_f.device, dtype=torch.long)
+            uniq_eps, ep_inv = torch.unique(ep_ids_g, return_inverse=True)
+            n_eps_g = int(uniq_eps.numel())
         else:
             n_eps_g = 0
+            ep_inv = None
 
-        if cnt_g >= min_dec and n_eps_g >= min_eps:
+        if cnt_g >= min_dec and n_eps_g >= min_eps and ep_ids_g is not None and ep_inv is not None:
+            # Compute ONE episode-level scalar outcome R_ep per distinct episode (NEVER normalize
+            # mixed-turn remaining returns ret_f[m_g] across turns t=0..360!).
             r_g = ret_f[m_g]
-            a_g = raw_f[m_g]
-            grpo_g = (r_g - r_g.mean()) / (r_g.std(unbiased=False) + 0.10)
-            crit_g = (a_g - a_g.mean()) / (a_g.std(unbiased=False) + 1e-6)
+            cf_g = cf_f[m_g] if cf_f is not None else None
+            t_g = turn_l[m_g] if turn_l is not None else None
+            ep_outcomes = torch.empty((n_eps_g,), device=raw_f.device, dtype=raw_f.dtype)
+            for k_ep in range(n_eps_g):
+                m_ep = ep_inv == k_ep
+                if cf_g is not None:
+                    ep_outcomes[k_ep] = cf_g[m_ep].mean()
+                elif t_g is not None:
+                    t_ep = t_g[m_ep]
+                    r_ep = r_g[m_ep]
+                    min_t = t_ep.min()
+                    ep_outcomes[k_ep] = r_ep[t_ep == min_t].mean()
+                else:
+                    ep_outcomes[k_ep] = r_g[m_ep][0]
+            # Episode-uniform mean & std across the K distinct episodes (NOT decision-count weighted!)
+            mean_ep = ep_outcomes.mean()
+            std_ep = ep_outcomes.std(unbiased=False) if n_eps_g >= 2 else torch.zeros((), device=raw_f.device, dtype=raw_f.dtype)
+            grpo_ep = (ep_outcomes - mean_ep) / (std_ep + 0.10)
+            grpo_g = grpo_ep[ep_inv]
+            # Keep crit_g from GAE raw_f normalized per diff_id (NOT re-centered inside tiny 2-episode groups!)
+            crit_g = diff_adv[m_g]
             adv[m_g] = 0.65 * grpo_g + 0.35 * crit_g
             multi_ep_samples += cnt_g
             multi_ep_groups += 1
@@ -2522,19 +2555,13 @@ def compute_ema_kl_row_weights(
     threat_m = float(threat_kl_threat_mult)
     threat_active = (peace_m != 1.0) or (threat_m != 1.0)
 
-    if hasattr(sub_ids, "device"):
+    if hasattr(sub_ids, "device") and not isinstance(sub_ids, np.ndarray):
         import torch  # local import keeps module importable without torch
 
         sid_l = sub_ids.long().clamp(0, int(n_subsystems) - 1)
         w = torch.ones(sid_l.shape, dtype=torch.float32, device=sid_l.device)
         if sub_kl_balance and sub_kl_mult is not None:
             w = w * sub_kl_mult[sid_l]
-        if s12_m != 1.0:
-            w = w * torch.where(
-                sid_l == SUB_DIPLOMACY_PROACTIVE_ID,
-                torch.full_like(w, s12_m),
-                torch.ones_like(w),
-            )
         if threat_active and p_threat is not None:
             mask_t = (
                 torch.from_numpy(build_peace_kl_anchor_mask(n_subsystems)).to(device=sid_l.device)
@@ -2542,8 +2569,28 @@ def compute_ema_kl_row_weights(
                 else peace_anchor_mask
             )
             is_peace = mask_t[sid_l]
+            is_s12 = sid_l == SUB_DIPLOMACY_PROACTIVE_ID
             p_mult = torch.where(is_peace, torch.full_like(p_threat, peace_m), torch.ones_like(p_threat))
-            w = w * (p_mult * (1.0 - p_threat) + threat_m * p_threat)
+            t_mult = torch.full_like(p_threat, threat_m)
+            if s12_m > 1.0:
+                # Use max(s12_m, peace_m) on SUB 12 instead of multiplying to s12_m * peace_m (e.g. 16x)!
+                p_s12 = max(s12_m, peace_m)
+                t_s12 = max(s12_m, threat_m)
+                p_mult = torch.where(
+                    is_s12 & is_peace,
+                    torch.full_like(p_threat, p_s12),
+                    torch.where(is_s12, torch.full_like(p_threat, s12_m), p_mult),
+                )
+                t_mult = torch.where(is_s12, torch.full_like(p_threat, t_s12), t_mult)
+            elif s12_m != 1.0:
+                w = w * torch.where(is_s12, torch.full_like(w, s12_m), torch.ones_like(w))
+            w = w * (p_mult * (1.0 - p_threat) + t_mult * p_threat)
+        elif s12_m != 1.0:
+            w = w * torch.where(
+                sid_l == SUB_DIPLOMACY_PROACTIVE_ID,
+                torch.full_like(w, s12_m),
+                torch.ones_like(w),
+            )
         return w
 
     sid_np = np.clip(np.asarray(sub_ids, dtype=np.int64), 0, int(n_subsystems) - 1)
@@ -2551,8 +2598,6 @@ def compute_ema_kl_row_weights(
     if sub_kl_balance and sub_kl_mult is not None:
         mult_np = np.asarray(sub_kl_mult, dtype=np.float32)
         w_np = w_np * mult_np[sid_np]
-    if s12_m != 1.0:
-        w_np = w_np * np.where(sid_np == SUB_DIPLOMACY_PROACTIVE_ID, np.float32(s12_m), np.float32(1.0))
     if threat_active and p_threat is not None:
         mask_np = (
             build_peace_kl_anchor_mask(n_subsystems)
@@ -2561,8 +2606,23 @@ def compute_ema_kl_row_weights(
         )
         p_thr_np = np.asarray(p_threat, dtype=np.float32)
         is_peace_np = mask_np[sid_np]
+        is_s12_np = sid_np == SUB_DIPLOMACY_PROACTIVE_ID
         p_mult_np = np.where(is_peace_np, np.float32(peace_m), np.float32(1.0))
-        w_np = w_np * (p_mult_np * (np.float32(1.0) - p_thr_np) + np.float32(threat_m) * p_thr_np)
+        t_mult_np = np.full_like(p_thr_np, np.float32(threat_m))
+        if s12_m > 1.0:
+            p_s12_np = np.float32(max(s12_m, peace_m))
+            t_s12_np = np.float32(max(s12_m, threat_m))
+            p_mult_np = np.where(
+                is_s12_np & is_peace_np,
+                p_s12_np,
+                np.where(is_s12_np, np.float32(s12_m), p_mult_np),
+            )
+            t_mult_np = np.where(is_s12_np, t_s12_np, t_mult_np)
+        elif s12_m != 1.0:
+            w_np = w_np * np.where(is_s12_np, np.float32(s12_m), np.float32(1.0))
+        w_np = w_np * (p_mult_np * (np.float32(1.0) - p_thr_np) + t_mult_np * p_thr_np)
+    elif s12_m != 1.0:
+        w_np = w_np * np.where(sid_np == SUB_DIPLOMACY_PROACTIVE_ID, np.float32(s12_m), np.float32(1.0))
     return w_np
 
 
@@ -2586,7 +2646,7 @@ def compute_dual_anchor_frozen_row_weights(
     s12_c = max(0.0, float(sub12_coef))
     s1_c = max(0.0, float(sub1_peace_coef))
 
-    if hasattr(sub_ids, "device"):
+    if hasattr(sub_ids, "device") and not isinstance(sub_ids, np.ndarray):
         import torch  # local import keeps module importable without torch
 
         sid_l = sub_ids.long().clamp(0, int(n_subsystems) - 1)
@@ -4566,7 +4626,17 @@ def cmd_train(args: argparse.Namespace) -> int:
                             pp_s.gather(1, pl_idx_s.unsqueeze(1)).squeeze(1).clamp_min(1e-4)
                         )
                         init_pl_lp_s = pl_lp_all.gather(1, pl_idx_s.unsqueeze(1)).squeeze(1)
-                        old_plan_lp[sl] = torch.where(pp_valid, beh_pl_lp_s, init_pl_lp_s)
+                        # In EMA mode (CIV5_FC_V24_PLAN_EMA > 0, active by default on v24/v25/v26),
+                        # recorded plan_probs are EMA-smoothed rather than raw softmax(plan_logits);
+                        # align old_plan_lp with init_pl_lp_s so step-0 PPO ratio == 1.0!
+                        try:
+                            _plan_ema_v = float(os.environ.get("CIV5_FC_V24_PLAN_EMA", "0.15") or 0.0)
+                        except (TypeError, ValueError):
+                            _plan_ema_v = 0.15
+                        if _plan_ema_v > 0.0:
+                            old_plan_lp[sl] = init_pl_lp_s
+                        else:
+                            old_plan_lp[sl] = torch.where(pp_valid, beh_pl_lp_s, init_pl_lp_s)
                     else:
                         pl_idx_s = pl_lp_all.argmax(dim=-1)
                         old_plan_lp[sl] = pl_lp_all.gather(1, pl_idx_s.unsqueeze(1)).squeeze(1)
@@ -4768,7 +4838,8 @@ def cmd_train(args: argparse.Namespace) -> int:
     )
 
     # Multi-episode CRN GRPO advantage normalization with per-difficulty fallback for single-episode seeds
-    # (prevents single-episode `(diff, seed)` groups from normalizing win/loss against themselves!).
+    # (prevents single-episode `(diff, seed)` groups from normalizing win/loss against themselves
+    # AND prevents mixed-turn `G_t` zombie & opening inversion via episode-level scalar outcome R_ep!).
     seed_t = torch.from_numpy(data["seed"].astype(np.int64, copy=False)).to(dev)
     ep_id_t: Optional[torch.Tensor] = (
         torch.from_numpy(data["episode_id"].astype(np.int64, copy=False)).to(dev)
@@ -4780,6 +4851,17 @@ def cmd_train(args: argparse.Namespace) -> int:
         if "done" in data
         else None
     )
+    adv_cf_key = next((k for k in ("cf_score", "outcome_score", "branch_score") if k in data), None)
+    adv_cf_t: Optional[torch.Tensor] = (
+        torch.from_numpy(data[adv_cf_key].astype(np.float32, copy=False)).to(dev)
+        if adv_cf_key is not None
+        else None
+    )
+    adv_turn_t: Optional[torch.Tensor] = (
+        torch.from_numpy(data["turn"].astype(np.int64, copy=False)).to(dev)
+        if "turn" in data
+        else None
+    )
     adv, adv_norm_stats = compute_normalized_advantages(
         raw_adv,
         ret,
@@ -4788,6 +4870,8 @@ def cmd_train(args: argparse.Namespace) -> int:
         ep_id_t,
         crn_grpo=bool(args.crn_grpo),
         done_t=done_adv_t,
+        cf_score_t=adv_cf_t,
+        turn_t=adv_turn_t,
     )
     print(f"[bnw-rl-train] advantage_norm={adv_norm_stats}", flush=True)
 

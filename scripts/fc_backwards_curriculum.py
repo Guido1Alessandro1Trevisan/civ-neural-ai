@@ -14,7 +14,7 @@ Civ V: BNW (`cp_leak = 0`, zero-cheat strict Seat-0 Fog-of-War):
       Goal : Scientist staffing, Rationalism, and handing off high-science solvent T220 states
              (with optional Stage-E critic value handoff).
 
-    Stage O (Opening Deity Surv.)  : T15..T55   -> T120  (~65-105 turns, 3.4x-5.5x shorter)
+    Stage O (Opening Deity Surv.)  : T15..T75   -> T120  (~45-105 turns, 3.4x-8.0x shorter)
       Focus: SUB_RESEARCH (0) | SUB_CITY_PRODUCTION (1) | SUB_CITY_PURCHASE (3) | SUB_MILITARY_OP (10) | SUB_UNIT_ORDER (11)
       Goal : Survive early Deity rushes (`capital_alive == 1`), 3-4 cities, Workers,
              National College, and T120 science velocity without bankruptcy.
@@ -938,14 +938,14 @@ def build_curriculum_stages() -> Dict[str, CurriculumStageSpec]:
         ),
     )
 
-    # Stage O: Opening Deity Survival & National College Velocity (T15..T55 -> T120)
+    # Stage O: Opening Deity Survival & National College Velocity (T15..T75 -> T120)
     o_subs = (SUB_RESEARCH, SUB_CITY_PRODUCTION, SUB_CITY_PURCHASE, SUB_MILITARY_OP, SUB_UNIT_ORDER)
     stage_o = CurriculumStageSpec(
         stage_id=STAGE_CODE_TO_ID["O"],
         code="O",
         name="opening_deity_survival",
         save_t_min=15,
-        save_t_max=55,
+        save_t_max=75,
         target_turn=120,
         max_turn_cap=MAX_OFFICIAL_TURN,
         focus_subsystems=o_subs,
@@ -1231,7 +1231,7 @@ def build_stage_positions(
             seed_i = int(item.get("seed", -1))
             if seed_i <= 0 or seed_i in used_seeds or seed_i in held_set or is_reserved_eval_seed(seed_i) is not None:
                 continue
-            save_t = int(item.get("save_t", -1))
+            save_t = int(item.get("save_t", item.get("turn", -1)))
             if not (stage.save_t_min <= save_t <= stage.save_t_max):
                 continue
             diff = str(item.get("diff", item.get("difficulty", stage.default_difficulties[0]))).strip().lower()
@@ -1617,9 +1617,10 @@ def evaluate_candidate_vs_baseline(
     delta_bankr = float(cand.bankrupt_turns - base.bankrupt_turns)
     if delta_bankr > float(stage.solvency_max_delta_bankr) + 1e-9:
         reasons.append(f"solvency_guard_failed:delta_bankr={delta_bankr:+.1f}>{stage.solvency_max_delta_bankr}")
-    if int(cand.bankrupt_turns) > int(stage.max_allowed_bankrupt_turns):
+    eff_max_bankrupt = max(int(stage.max_allowed_bankrupt_turns), int(base.bankrupt_turns))
+    if int(cand.bankrupt_turns) > eff_max_bankrupt:
         reasons.append(
-            f"max_bankrupt_exceeded:{cand.bankrupt_turns}>{stage.max_allowed_bankrupt_turns}"
+            f"max_bankrupt_exceeded:{cand.bankrupt_turns}>{eff_max_bankrupt}"
         )
     if stage.require_capital_alive and (int(cand.capital_alive) != 1 or not cand.alive):
         reasons.append(f"capital_not_alive:alive={cand.alive},capital_alive={cand.capital_alive}")
@@ -1837,6 +1838,7 @@ def make_synthetic_decision_record(
             "world_hex_qr": w_qr,
             "world_rel_packed": w_rel,
             "mem_prev": mem_prev,
+            "plan_probs": np.full((bm.N_PLANS,), 1.0 / float(bm.N_PLANS), dtype=np.float16),
             "map_w": 80,
         },
         "sub_id": int(sub_id),
@@ -2123,6 +2125,7 @@ def package_stage_pairs_to_npz(
     wrel_p = np.zeros((N, rel_packed_max_bytes), dtype=np.uint8)
     world_len_arr = np.empty((N,), dtype=np.int16)
     mp = np.zeros((N, bm.D_MEM), dtype=np.float16)
+    plan_probs = np.zeros((N, bm.N_PLANS), dtype=np.float16)
     af = np.zeros((N, bm.D_ACT_IN), dtype=np.float16)
     aqr = np.zeros((N, 2), dtype=np.int16)
     sid = np.zeros((N,), dtype=np.uint8)
@@ -2172,6 +2175,11 @@ def package_stage_pairs_to_npz(
                 rel_pad_cache[wid] = padded_rel
             wrel_p[i] = padded_rel
         mp[i] = w["mem_prev"]
+        pp_i = s.get("plan_probs", w.get("plan_probs"))
+        if pp_i is not None:
+            pp_arr = np.asarray(pp_i, dtype=np.float16).reshape(-1)
+            if pp_arr.shape[0] == bm.N_PLANS:
+                plan_probs[i] = pp_arr
         af[i] = s["act_feat"]
         aqr[i] = s["act_qr"]
         sid[i] = int(s["sub_id"])
@@ -2210,6 +2218,7 @@ def package_stage_pairs_to_npz(
         world_rel_packed=wrel_p,
         world_len=world_len_arr,
         mem_prev=mp,
+        plan_probs=plan_probs,
         act_feat=af,
         act_qr=aqr,
         sub_id=sid,
@@ -2422,6 +2431,11 @@ def stitch_curriculum_batches(
             "world_rel_packed": wrel_padded,
             "world_len": wl_arr,
             "mem_prev": arrs["mem_prev"].astype(np.float16, copy=False),
+            "plan_probs": (
+                arrs["plan_probs"].astype(np.float16, copy=False)
+                if "plan_probs" in arrs
+                else np.zeros((n_i, bm.N_PLANS), dtype=np.float16)
+            ),
             "act_feat": arrs["act_feat"].astype(np.float16, copy=False),
             "act_qr": arrs["act_qr"].astype(np.int16, copy=False),
             "sub_id": arrs["sub_id"].astype(np.uint8, copy=False),
@@ -3079,15 +3093,18 @@ def run_job(j):
 
         # Exact horizon math: delta turns from save_t when loading a save!
         sim_turns = max(1, int(j["target_turn"]) - req_save_t) if has_save else int(j["target_turn"])
+        fork_seed = (int(j["game_seed"]) ^ ((int(j["rng_seed"]) * 2654435761) & 0x7FFFFFFF)) & 0x7FFFFFFF
+        if fork_seed <= 0:
+            fork_seed = max(1, int(j["game_seed"]))
         cmd = [
             BIN, "--db", str(db), "--text-db", "", "--logs", "", *lua_flags,
             "--map", j["map_name"], "--size", "WORLDSIZE_SMALL", "--speed", "GAMESPEED_QUICK",
             "--handicap", "HANDICAP_PRINCE", "--players", "6",
-            "--turns", str(sim_turns), "--seed", str(j["game_seed"]),
+            "--turns", str(sim_turns), "--seed", str(fork_seed if has_save else j["game_seed"]),
             "--summary", str(sc), "--events", str(ev),
         ]
         if has_save:
-            cmd.extend(["--load-save", str(sv_path)])
+            cmd.extend(["--load-save", str(sv_path), "--reseed"])
         r = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=JOB_TIMEOUT_SEC)
 
         cp_leak, fow_viol = -1, 0

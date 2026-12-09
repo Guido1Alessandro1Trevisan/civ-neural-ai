@@ -176,8 +176,12 @@ inline void RefreshWorldSnapshotAndEncode(CvPlayer& kPlayer, bool isNewTurn, boo
         cache.last_turn = snap.turn;
         cache.dirty_flag = false;
         cache.moves_since_encode = 0;
-        for (int i = 0; i < CivFCNet::L_WORLD; ++i) {
+        const int L = snap.EffectiveLength();
+        for (int i = 0; i < L; ++i) {
             cache.alive_mask[i] = snap.mask[i];
+        }
+        if (L < CivFCNet::L_WORLD_MAX) {
+            std::memset(cache.alive_mask + L, 0, static_cast<size_t>(CivFCNet::L_WORLD_MAX - L));
         }
     }
 }
@@ -402,6 +406,9 @@ inline void RunFullControlUnits(CvPlayer& kPlayer) {
         if (wantMilOp) {
             opPlan = SelectMilitaryOperations(kPlayer, brain, audit);
         }
+        if (UnitsDetail::IsV26SpaceConvEnabled() && wantGP) {
+            UnitsDetail::UnblockCapitalForSpaceshipParts(kPlayer);
+        }
         if (wantSettlerWkr) {
             RunSettlersAndWorkers(kPlayer, brain, audit);
         }
@@ -433,6 +440,9 @@ inline void RunFullControlUnits(CvPlayer& kPlayer) {
             MilitaryOpPlan opPlan;
             if (wantMilOp) {
                 opPlan = SelectMilitaryOperations(kPlayer, brain, audit);
+            }
+            if (UnitsDetail::IsV26SpaceConvEnabled() && wantGP) {
+                UnitsDetail::UnblockCapitalForSpaceshipParts(kPlayer);
             }
             if (wantSettlerWkr) {
                 RunSettlersAndWorkers(kPlayer, brain, audit);

@@ -418,3 +418,50 @@ def test_batch_preflight_health_rejects_all_failure_modes(
     assert report["all_ok"] is False
     assert "batch_preflight_health" in report["failed_checks"]
     assert any(expected_substr in r for r in report["failure_reasons"]), report["failure_reasons"]
+
+
+# ============================================================================
+# Mutation 7: R6 Un-Halved Bankruptcy Deterrence + Discounted Win Dominance
+# ============================================================================
+
+def test_r6_unhalved_bankruptcy_and_gate1_pass_with_mutation_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prove healthy R6 keeps full bankruptcy penalty AND passes Gate 1, while mutating shaping inflation fails."""
+    # Healthy R6 check: un-halved bankruptcy penalty active through 200T + Gate 1 100% green
+    base_g = {
+        "end_turn": 330,
+        "cap_lost": False,
+        "term_alive": True,
+        "alive_t50": True,
+        "alive_t100": True,
+        "alive_t150": True,
+        "alive_t200": True,
+        "t200_sci": 300.0,
+        "apollo_done_turn": 240,
+        "ss_parts_added": 4,
+        "bankrupt_turns": 160,
+        "unhappy_turns": 0,
+        "official_win": False,
+        "non_time_win": False,
+        "reward_v6_event": True,
+    }
+    c125 = worker.compute_deity_v4_monotone_episode_reward_components({**base_g, "bankrupt_turns": 125})
+    c160 = worker.compute_deity_v4_monotone_episode_reward_components(base_g)
+    assert c160["penalties"] < c125["penalties"] - 0.05
+    assert c160["penalties"] <= -0.35
+    assert gate.run_gate()["all_ok"] is True
+
+    # Mutation: accidentally shrinking win bonus below shaping dominance MUST still be caught by Gate 1
+    orig_comps = worker.compute_deity_v4_monotone_episode_reward_components
+
+    def _weakened_win_components(g: Mapping[str, Any]) -> Dict[str, float]:
+        comps = dict(orig_comps(g))
+        if bool(g.get("official_win")):
+            comps["total"] = float(comps["total"]) - 2.6
+            comps["win_bonus"] = max(0.0, float(comps["win_bonus"]) - 2.6)
+        return comps
+
+    monkeypatch.setattr(worker, "compute_deity_v4_monotone_episode_reward_components", _weakened_win_components)
+    mut_report = gate.run_gate()
+    assert mut_report["all_ok"] is False
+    assert "reward_dominance_and_credit_assignment" in mut_report["failed_checks"]
+

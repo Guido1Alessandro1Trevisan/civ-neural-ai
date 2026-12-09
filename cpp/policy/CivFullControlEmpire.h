@@ -144,6 +144,21 @@ inline void TruncateCandidatesByPriority(std::vector<Candidate>& cands,
                              const float sb = keepB - 0.35f * detail::SanitizeFloat(b.feat[7]) - 0.20f * detail::SanitizeFloat(b.feat[6]);
                              return sa > sb;
                          });
+    } else if (sub == SUB_CITY_PURCHASE && IsV26SpaceConvEnabled() && !cands.empty() && cands[0].id < 0) {
+        // V26 Space-Conversion (CIV5_FC_V26_SPACE_CONV=1): Pin HOLD_GOLD / HOLD_FAITH / HOLD_TILE_BUY
+        // at slot 0 outside truncation so holding treasury can NEVER be evicted out of top-64!
+        if (maxK <= 1) {
+            cands.resize(static_cast<size_t>(maxK));
+            return;
+        }
+        std::stable_sort(cands.begin() + 1, cands.end(),
+                         [](const Candidate& a, const Candidate& b) {
+                             const float sa = detail::SanitizeFloat(a.prior_score) + detail::SanitizeFloat(a.feat[0]);
+                             const float sb = detail::SanitizeFloat(b.prior_score) + detail::SanitizeFloat(b.feat[0]);
+                             return sa > sb;
+                         });
+        cands.resize(static_cast<size_t>(maxK));
+        return;
     } else {
         // Non-production subsystems: NEVER apply SUB_CITY_PRODUCTION feat[6..9,12] penalties/heuristics!
         // Rank by prior_score + feat[0] without penalizing trade yields, luxury/strategic tiles, damage, or spy targets.
@@ -373,12 +388,14 @@ struct CityThreatInfo {
     int   visible_enemy_strength;
     int   closest_enemy_dist;
     int   visible_border_massing; // Non-war, non-DoF major civ combat units massing near city
+    bool  has_adjacent_enemy_melee;
 
     CityThreatInfo()
         : visible_enemy_combat(0),
           visible_enemy_strength(0),
           closest_enemy_dist(99),
-          visible_border_massing(0) {}
+          visible_border_massing(0),
+          has_adjacent_enemy_melee(false) {}
 };
 
 inline CityThreatInfo ComputeCityFoWThreat(const CvPlayer& kPlayer, const CvCity* pCity, int iRadius) {
@@ -417,13 +434,17 @@ inline CityThreatInfo ComputeCityFoWThreat(const CvPlayer& kPlayer, const CvCity
                     if (dist < info.closest_enemy_dist) {
                         info.closest_enemy_dist = dist;
                     }
+                    if (dist <= 1 && pUnit->GetBaseCombatStrength() > 0 &&
+                        pUnit->GetBaseRangedCombatStrength() <= 0 && !pUnit->isOnlyDefensive()) {
+                        info.has_adjacent_enemy_melee = true;
+                    }
                 } else {
-                    // Pre-war border massing check (strictly per-civ, non-recon, outside their own borders, non-DoF):
+                    // Pre-war border massing check (strictly per-civ, non-recon, non-DoF; strict FoW isVisible):
                     if (pUnit->getUnitInfo().GetDefaultUnitAIType() == UNITAI_EXPLORE) continue;
                     const PlayerTypes eOwner = pUnit->getOwner();
                     if (eOwner >= 0 && static_cast<int>(eOwner) < MAX_MAJOR_CIVS && eOwner != eMyPlayer) {
-                        // Restraint: units peacefully inside their own territory do not trigger invasion panic.
-                        if (pPlot->getOwner() == eOwner) continue;
+                        // Restraint when OFF; under V26_SPACE_CONV=1 also count visible staging inside their borders.
+                        if (!IsV26SpaceConvEnabled() && pPlot->getOwner() == eOwner) continue;
                         CvPlayer& kOwner = GET_PLAYER(eOwner);
                         if (kOwner.isMajorCiv() && kOwner.isAlive()) {
                             const bool bDoF = (kOwner.GetDiplomacyAI() != NULL &&
@@ -1312,6 +1333,25 @@ inline void RunCityProduction(CvPlayer& kPlayer,
         }
     }
 
+    // V26 Space-Conversion (CIV5_FC_V26_SPACE_CONV=1): during major wars, record own cities with
+    // visible threat / border massing / damage so nearby satellites (<= 10 hexes) can interrupt for reinforcements.
+    struct ThreatenedCityPos { int x; int y; };
+    std::vector<ThreatenedCityPos> v26ThreatenedCities;
+    if (v26SpaceConv && summary.num_major_wars > 0) {
+        int tLoop = 0;
+        for (const CvCity* pTC = kPlayer.firstCity(&tLoop); pTC != NULL; pTC = kPlayer.nextCity(&tLoop)) {
+            if (pTC->IsRazing() || pTC->IsResistance()) continue;
+            const int tRad = pTC->isCapital() ? 8 : 5;
+            const empire_detail::CityThreatInfo tInfo = empire_detail::ComputeCityFoWThreat(kPlayer, pTC, tRad);
+            if (tInfo.visible_enemy_combat > 0 || tInfo.visible_border_massing >= 3 || pTC->getDamage() > 0) {
+                ThreatenedCityPos pos;
+                pos.x = pTC->getX();
+                pos.y = pTC->getY();
+                v26ThreatenedCities.push_back(pos);
+            }
+        }
+    }
+
     // Note: summary.num_settlers already counts BOTH queued Settlers (CollectEmpireSummary L139)
     // AND live Settlers (L151), and is incremented on queue entry (L1502) — no duplicate queuedSettlers counter!
 
@@ -1324,15 +1364,33 @@ inline void RunCityProduction(CvPlayer& kPlayer,
         // under 100% neural control instead of sitting permanently at 0 production!
         const bool isPuppetCity = pCity->IsPuppet();
         const bool bIsProcess = pCity->isProductionProcess();
-        const int scanRad = pCity->isCapital() ? 6 : 5;
+        const int scanRad = pCity->isCapital() ? (v26SpaceConv ? 8 : 6) : 5;
         const empire_detail::CityThreatInfo threat = empire_detail::ComputeCityFoWThreat(kPlayer, pCity, scanRad);
         const bool underThreat = (threat.visible_enemy_combat > 0);
+        bool v26NearThreatenedCity = false;
+        if (v26SpaceConv && summary.num_major_wars > 0) {
+            if (pCity->isCapital()) {
+                v26NearThreatenedCity = true;
+            } else {
+                for (size_t ti = 0; ti < v26ThreatenedCities.size(); ++ti) {
+                    if (plotDistance(pCity->getX(), pCity->getY(),
+                                     v26ThreatenedCities[ti].x, v26ThreatenedCities[ti].y) <= 10) {
+                        v26NearThreatenedCity = true;
+                        break;
+                    }
+                }
+            }
+        }
         bool bEmergencyInterrupt = false;
         if (pCity->getOrderQueueLength() > 0 && !bIsProcess) {
             // Pure-Neural Emergency Switch: when ANY visible war enemy OR credible border massing (>=3)
-            // is present and queue length == 1, let the neural model freely decide whether to switch or stay!
-            const bool anyThreatOrMassing = (threat.visible_enemy_combat >= 1 || threat.visible_border_massing >= 3);
-            if (pCity->getOrderQueueLength() == 1 && anyThreatOrMassing) {
+            // (or under V26_SPACE_CONV=1, major-war Capital / satellite within 10 hexes of a threatened city)
+            // is present, let the neural model freely decide whether to switch or stay!
+            const bool anyThreatOrMassing =
+                (threat.visible_enemy_combat >= 1 || threat.visible_border_massing >= 3 || v26NearThreatenedCity);
+            const bool queueEligible =
+                v26SpaceConv ? (pCity->getOrderQueueLength() >= 1) : (pCity->getOrderQueueLength() == 1);
+            if (queueEligible && anyThreatOrMassing) {
                 const UnitTypes eCurU = pCity->getProductionUnit();
                 const BuildingTypes eCurB = pCity->getProductionBuilding();
                 const ProjectTypes eCurP = pCity->getProductionProject();
@@ -1343,7 +1401,10 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                 const bool curIsSpaceship = (eCurU != NO_UNIT && GC.getUnitInfo(eCurU) != NULL &&
                                              GC.getUnitInfo(eCurU)->GetSpaceshipProject() != NO_PROJECT) ||
                                             (eCurP != NO_PROJECT && empire_detail::IsSpaceshipOrApolloProject(GC.getProjectInfo(eCurP)));
-                if (!curIsMil && !curIsDef && (!curIsSpaceship || threat.visible_enemy_combat >= 1)) {
+                const bool canInterruptSpaceship = v26SpaceConv
+                    ? (threat.visible_enemy_combat >= 2 || pCity->getDamage() > 0 || threat.has_adjacent_enemy_melee)
+                    : (threat.visible_enemy_combat >= 1);
+                if (!curIsMil && !curIsDef && (!curIsSpaceship || canInterruptSpaceship)) {
                     bEmergencyInterrupt = true;
                 }
             }
@@ -1358,8 +1419,8 @@ inline void RunCityProduction(CvPlayer& kPlayer,
         const bool isCapital = pCity->isCapital();
         const bool isCoastal = pCity->isCoastal();
         const bool needsCourthouse = (pCity->IsOccupied() && !pCity->IsNoOccupiedUnhappiness());
-        // Expose credible pre-war border massing (>=3 non-DoF major units outside their borders) as 0.5f!
-        const float threatFlag = underThreat ? 1.0f : ((threat.visible_border_massing >= 3) ? 0.5f : 0.0f);
+        // Expose credible pre-war border massing (or V26 major-war regional threat) as 0.5f!
+        const float threatFlag = underThreat ? 1.0f : ((threat.visible_border_massing >= 3 || v26NearThreatenedCity) ? 0.5f : 0.0f);
 
         // Pure-FoW Factual Observation (ZERO turn cutoff, ZERO num_cities cutoff, ZERO num_settlers cutoff!):
         // Count distinct reachable revealed unowned habitable city sites >= 4 hexes apart (strict human FoW:
@@ -2110,6 +2171,13 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                     chosenIsAllowed = empire_detail::IsSpaceshipOrApolloProject(pkCP);
                 }
                 if (chosenIsAllowed) {
+                    if (v26SpaceConv) {
+                        // Cap emergency queue depth cleanly at 2: pop slot 0 if already >= 2 so
+                        // queue depth never grows unbounded or locks out future siege interrupts.
+                        while (pCity->getOrderQueueLength() >= 2) {
+                            pCity->popOrder(0, false, false);
+                        }
+                    }
                     pCity->pushOrder(eOrder, chosen.id, -1, false, false, false, false);
                     entered = (pCity->getOrderQueueLength() > 0);
                 } else {
@@ -2827,14 +2895,18 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
         cHold.prior_score = (ePurchaseYield == YIELD_GOLD && budget < 600) ? 0.55f : 0.25f;
         cands.push_back(cHold);
 
+        const bool v26SpaceConv = empire_detail::IsV26SpaceConvEnabled();
         const bool venicePuppetBuy = (kPlayer.GetPlayerTraits() != NULL && kPlayer.GetPlayerTraits()->IsNoAnnexing());
         int iCityLoop = 0;
         for (CvCity* pCity = kPlayer.firstCity(&iCityLoop); pCity != NULL; pCity = kPlayer.nextCity(&iCityLoop)) {
             if (pCity->IsRazing() || pCity->IsResistance()) continue;
             if (pCity->IsPuppet() && !pCity->IsAllowPuppetPurchase() && !venicePuppetBuy) continue;
 
-            const empire_detail::CityThreatInfo threat = empire_detail::ComputeCityFoWThreat(kPlayer, pCity, 4);
-            const bool underThreat = (threat.visible_enemy_combat > 0);
+            const int purchScanRad = v26SpaceConv ? (pCity->isCapital() ? 8 : 6) : 4;
+            const empire_detail::CityThreatInfo threat = empire_detail::ComputeCityFoWThreat(kPlayer, pCity, purchScanRad);
+            const bool underThreat = v26SpaceConv
+                ? (threat.visible_enemy_combat > 0 || threat.visible_border_massing >= 3 || summary.num_major_wars > 0)
+                : (threat.visible_enemy_combat > 0);
             const bool highSurplus = (ePurchaseYield == YIELD_GOLD && budget >= 500) ||
                                      (ePurchaseYield == YIELD_FAITH && budget >= 300);
 
@@ -2908,6 +2980,9 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
                 c.feat[11] = isGM ? 1.0f : (isTrade ? 0.5f : 0.0f);
                 c.feat[12] = isGCult ? 1.0f : (isRelUnit ? 0.5f : 0.0f);
                 c.prior_score = 0.40f * val + 0.35f * urg - 0.30f * costRatio;
+                if (v26SpaceConv && isCombat && underThreat) {
+                    c.prior_score += (threat.visible_enemy_combat > 0 || pCity->isCapital()) ? 2.50f : 1.50f;
+                }
                 cands.push_back(c);
             }
 
@@ -2982,6 +3057,9 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
                 c.feat[11] = isFood ? 1.0f : (isProd ? 0.5f : 0.0f);
                 c.feat[12] = isGold ? 1.0f : 0.0f;
                 c.prior_score = 0.40f * val + 0.30f * urg - 0.30f * costRatio;
+                if (v26SpaceConv && isDef && underThreat) {
+                    c.prior_score += (threat.visible_enemy_combat > 0 || pCity->isCapital()) ? 2.25f : 1.35f;
+                }
                 cands.push_back(c);
             }
         }

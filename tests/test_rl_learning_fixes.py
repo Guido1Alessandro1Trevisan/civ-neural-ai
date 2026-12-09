@@ -1830,3 +1830,419 @@ def test_direct_unit_order_retention_telemetry_and_r6_exact_cap_loss_gate(tmp_pa
     assert any("cap_loss_on_capture_turn_frac" in r for r in live_health_96["reasons"])
 
 
+# ============================================================================
+# 6. P0-1..P0-4 Permanent Regressions: Episode-Level CRN-GRPO, Plan PG Clamp,
+#    SUB 12 KL Max, Streaming Rollback Revert, R6 Solvency & Disk Leak Guards
+# ============================================================================
+
+
+def test_crn_grpo_prevents_mixed_turn_zombie_and_opening_inversion() -> None:
+    """P0-3: Episode-level CRN-GRPO MUST give negative adv to zombie turns and positive adv to winning openings."""
+    from civ_ai.civ5.models.recurrent_plan import compute_plan_pg_loss
+
+    # Same (diff_id=1, seed=9001):
+    #   Ep 1 (WIN): 40 decisions across turns 0..320; T0 discounted return = +1.45, late turns = +2.30
+    #   Ep 2 (CAP LOSS @ T90, zombie through T260): 120 decisions (3x rows!); T0 return = -0.30,
+    #        post-cap-loss zombie turns T100..260 have remaining return = +0.05 (penalty already in past!)
+    n_win = 40
+    n_lose_pre = 30
+    n_lose_zombie = 90
+    n_lose = n_lose_pre + n_lose_zombie
+
+    win_turns = torch.linspace(0, 320, n_win).long()
+    lose_turns = torch.cat([torch.linspace(0, 89, n_lose_pre).long(), torch.linspace(100, 260, n_lose_zombie).long()])
+
+    win_ret = torch.linspace(1.45, 2.30, n_win)
+    lose_ret = torch.cat([torch.full((n_lose_pre,), -0.30), torch.full((n_lose_zombie,), 0.05)])
+
+    # Small zero-mean per-turn GAE noise so outcome credit drives sign
+    raw_adv = torch.cat([torch.full((n_win,), 0.15), torch.full((n_lose_pre,), -0.20), torch.full((n_lose_zombie,), 0.02)])
+    ret = torch.cat([win_ret, lose_ret])
+    diff_id = torch.ones((n_win + n_lose,), dtype=torch.long)
+    seed_t = torch.full((n_win + n_lose,), 9001, dtype=torch.long)
+    ep_id = torch.cat([torch.full((n_win,), 10, dtype=torch.long), torch.full((n_lose,), 20, dtype=torch.long)])
+    turns = torch.cat([win_turns, lose_turns])
+
+    adv, stats = bnw_rl.compute_normalized_advantages(
+        raw_adv, ret, diff_id, seed_t, ep_id, crn_grpo=True, turn_t=turns
+    )
+    assert stats["crn_grpo_multi_ep_groups"] == 1
+    win_opening_adv = float(adv[:5].mean().item())
+    zombie_adv = float(adv[n_win + n_lose_pre :].mean().item())
+    assert win_opening_adv > 0.4, f"Winning opening inverted/crushed: {win_opening_adv}"
+    assert zombie_adv < -0.4, f"Post-cap-loss zombie turns received non-negative advantage: {zombie_adv}"
+
+    # Verify episode-uniform weighting (mean_ep = (1.45 - 0.30)/2, NOT decision-count skewed by 3:1 row ratio!)
+    adv_zero_gae, _ = bnw_rl.compute_normalized_advantages(
+        torch.zeros_like(raw_adv), ret, diff_id, seed_t, ep_id, crn_grpo=True, turn_t=turns
+    )
+    assert float(adv_zero_gae[0].item()) == pytest.approx(-float(adv_zero_gae[n_win].item()), abs=1e-5)
+
+    # Verify Plan PG upper clamp fix: adv < 0 with ratio > 1.2 MUST still produce non-zero gradient!
+    logits = torch.tensor([[2.0, 0.0, 0.0, 0.0]], dtype=torch.float32, requires_grad=True)
+    # log_softmax(logits)[0, 0] ~ -0.34; set old_lp = -1.20 -> ratio = exp(0.86) ~ 2.36 (> 1.2!)
+    old_lp = torch.tensor([-1.20], dtype=torch.float32)
+    chosen = torch.tensor([0], dtype=torch.long)
+    neg_adv = torch.tensor([-1.0], dtype=torch.float32)
+    loss = compute_plan_pg_loss(
+        logits, chosen, neg_adv, old_log_probs=old_lp, clip_eps=0.2, entropy_coef=0.0, normalize_adv=False
+    )
+    loss.backward()
+    assert logits.grad is not None
+    assert float(logits.grad[0, 0].item()) > 0.05, (
+        f"Negative-advantage plan with ratio > 1.2 had zero/wrong gradient: {logits.grad}"
+    )
+
+    # Verify compute_ema_kl_row_weights uses max(s12_m, peace_m) on SUB 12 instead of 16x product!
+    sids_t = torch.tensor([1, 11, 12], dtype=torch.long)
+    p_thr_t = torch.tensor([0.0, 0.0, 0.0], dtype=torch.float32)
+    w_t = bnw_rl.compute_ema_kl_row_weights(
+        sids_t,
+        n_subsystems=15,
+        sub12_kl_mult=4.0,
+        threat_kl_peace_mult=4.0,
+        threat_kl_threat_mult=1.0,
+        p_threat=p_thr_t,
+    )
+    assert float(w_t[2].item()) == pytest.approx(4.0, abs=1e-5), f"SUB 12 KL exploded to {w_t[2].item()}!"
+    w_np = bnw_rl.compute_ema_kl_row_weights(
+        sids_t.numpy(),
+        n_subsystems=15,
+        sub12_kl_mult=4.0,
+        threat_kl_peace_mult=4.0,
+        threat_kl_threat_mult=1.0,
+        p_threat=p_thr_t.numpy(),
+    )
+    np.testing.assert_allclose(w_np, w_t.numpy(), atol=1e-6)
+
+
+def test_stream_kill_switch_reverts_to_prev_cvfc_and_never_bypasses_worsening_bkr(tmp_path: Path) -> None:
+    """P0-1: Streaming rollback MUST revert current/anchor to prev_cvfc and NEVER bypass bkr 89.4 -> 91.2."""
+    init_cvfc = tmp_path / "pi_0000.cvfc"
+    init_cvfc.write_bytes(b"CVFC" + b"\x00" * 2048)
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="t_stream_rollback_p01",
+        work_dir=tmp_path / "run",
+        init_cvfc=init_cvfc,
+        actor_mode="stream",
+        dry_run=True,
+        min_decisions_per_update=100,
+        max_consecutive_rollbacks=5,
+    )
+    ctrl = online_rl.OnlineRLLineage(cfg)
+
+    def _collect(iteration: int, _cvfc: Path, _mix: Any) -> online_rl.OnlineTelemetry:
+        if iteration == 1:
+            return online_rl.OnlineTelemetry(
+                decisions=1000, games_completed=100, t100_cities=3.6, bankrupt_turns=60.0,
+                extra={"stream_freshness": {"ref_policy_iter": 0, "policy_iter_hist": {"0": 1000}}},
+            )
+        if iteration == 2:
+            return online_rl.OnlineTelemetry(
+                decisions=1000, games_completed=100, t100_cities=3.6, bankrupt_turns=62.0,
+                extra={"stream_freshness": {"ref_policy_iter": 1, "policy_iter_hist": {"1": 1000}}},
+            )
+        if iteration == 3:
+            # Regression on pi_2: bkr jumps +29.4 (89.4 vs 60.0 baseline) -> MUST rollback AND revert to pi_1!
+            return online_rl.OnlineTelemetry(
+                decisions=1000, games_completed=100, t100_cities=3.6, bankrupt_turns=89.4,
+                extra={"stream_freshness": {"ref_policy_iter": 2, "policy_iter_hist": {"2": 1000}}},
+            )
+        if iteration == 4:
+            # Even worse on next iter: bkr 91.2 (> 89.4) -> MUST NOT bypass & advance!
+            return online_rl.OnlineTelemetry(
+                decisions=1000, games_completed=100, t100_cities=3.6, bankrupt_turns=91.2,
+                extra={"stream_freshness": {"ref_policy_iter": 2, "policy_iter_hist": {"2": 1000}}},
+            )
+        # Iter 5: strictly pre-regression chunks (policy_iter=1 < reverted_from=2) AND not worse (bkr 84.0 <= 89.4)
+        return online_rl.OnlineTelemetry(
+            decisions=1000, games_completed=100, t100_cities=3.6, bankrupt_turns=84.0,
+            extra={"stream_freshness": {"ref_policy_iter": 2, "policy_iter_hist": {"1": 1000}}},
+        )
+
+    def _train(
+        iteration: int,
+        _init: Path,
+        _anchor: Path,
+        out: Path,
+        tel: online_rl.OnlineTelemetry,
+        _cfg: online_rl.OnlineRLConfig,
+    ):
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"CVFC" + bytes([iteration]) * 2048)
+        return out, tel
+
+    ctrl.collect_batch_fn = _collect
+    ctrl.train_step_fn = _train
+
+    r1 = ctrl.run_single_iteration()
+    assert r1["decision"] == "advance"
+    pi1 = ctrl.current_cvfc
+    r2 = ctrl.run_single_iteration()
+    assert r2["decision"] == "advance"
+    pi2 = ctrl.current_cvfc
+    assert pi2 != pi1
+
+    # Iter 3: bkr=89.4 -> rollback & actually revert current_cvfc + anchor_cvfc + hot-reload to pi_1!
+    r3 = ctrl.run_single_iteration()
+    assert r3["decision"] == "rollback"
+    assert ctrl.current_cvfc == pi1, f"Expected revert to {pi1}, got {ctrl.current_cvfc}"
+    assert ctrl.anchor_cvfc == pi1
+    hr_meta = json.loads((ctrl.work_dir / "hot_reload" / "latest.json").read_text(encoding="utf-8"))
+    assert hr_meta["sha256"] == online_rl.sha256_file_full(pi1)
+
+    # Iter 4: bkr=91.2 -> MUST STILL ROLLBACK (NO blanket consecutive_rollbacks bypass!)
+    r4 = ctrl.run_single_iteration()
+    assert r4["decision"] == "rollback", f"Kill-switch bypassed worsening bkr 89.4 -> 91.2: {r4['kill_switch']}"
+    assert ctrl.consecutive_rollbacks == 2
+    assert ctrl.current_cvfc == pi1
+
+
+def test_r6_unhalved_bankruptcy_deterrence_past_125t_and_unshrunk_ss_parts() -> None:
+    """P0-2: R6 restores un-halved bankruptcy penalty past 125T, bkr_step_pen=0.0020, and un-shrunk +0.05 SS parts."""
+    import fc_learning_integrity_gate as gate
+    import fc_online_actor_worker as worker
+
+    base = {
+        "end_turn": 330,
+        "cap_lost": False,
+        "term_alive": True,
+        "alive_t50": True,
+        "alive_t100": True,
+        "alive_t150": True,
+        "alive_t200": True,
+        "t50_mil": 6,
+        "t50_cities": 4,
+        "t100_mil": 12,
+        "t100_workers": 4,
+        "t100_cities": 6,
+        "t200_sci": 350.0,
+        "cities_captured": 3,
+        "apollo_done_turn": 220,
+        "ss_parts_added": 0,
+        "bankrupt_turns": 0,
+        "unhappy_turns": 0,
+        "official_win": False,
+        "non_time_win": False,
+        "reward_v6_event": True,
+    }
+    # 1. Un-halved bankruptcy penalty: 40T bkr -> r_pen = -0.20 - 0.105 = -0.305 -> penalties = -0.0915 (NOT -0.04575)
+    c_b40 = worker.compute_deity_v4_monotone_episode_reward_components({**base, "bankrupt_turns": 40})
+    assert c_b40["penalties"] == pytest.approx(-0.30 * 0.305, abs=1e-6)
+
+    # 2. Bankruptcy slope remains active past 125T through 200T!
+    c_b125 = worker.compute_deity_v4_monotone_episode_reward_components({**base, "bankrupt_turns": 125})
+    c_b160 = worker.compute_deity_v4_monotone_episode_reward_components({**base, "bankrupt_turns": 160})
+    c_b200 = worker.compute_deity_v4_monotone_episode_reward_components({**base, "bankrupt_turns": 200})
+    assert c_b160["penalties"] < c_b125["penalties"] - 0.05
+    assert c_b200["penalties"] < c_b160["penalties"] - 0.05
+
+    # 3. Causal bkr_step_pen == 0.0020 on bankrupt intermediate turn
+    flat_row = {
+        "cities": 3, "population": 15, "science": 30.0, "production": 25.0,
+        "techs": 15, "workers": 2, "military_might": 50.0, "alive": 1,
+        "gold": 0.0, "gpt": -10.0, "happiness": 5.0,
+    }
+    solv_row = {**flat_row, "gold": 100.0, "gpt": 10.0}
+    tr_bkr = worker.compute_causal_deity_v4_turn_rewards(
+        [0, 1, 2], 0.0, seat_rows={0: solv_row, 1: flat_row, 2: solv_row}, reward_v6_event=True
+    )
+    tr_solv = worker.compute_causal_deity_v4_turn_rewards(
+        [0, 1, 2], 0.0, seat_rows={0: solv_row, 1: solv_row, 2: solv_row}, reward_v6_event=True
+    )
+    assert (tr_solv[1] - tr_bkr[1]) == pytest.approx(0.0020, abs=1e-6)
+
+    # 4. Un-shrunk +0.05 scaled per added SS part even on a 350-sci maxed empire, capped <= 0.88 scaled!
+    c_ss0 = worker.compute_deity_v4_monotone_episode_reward_components({**base, "ss_parts_added": 0})
+    c_ss3 = worker.compute_deity_v4_monotone_episode_reward_components({**base, "ss_parts_added": 3})
+    c_ss6 = worker.compute_deity_v4_monotone_episode_reward_components({**base, "ss_parts_added": 6})
+    assert (c_ss3["shaping_total"] - c_ss0["shaping_total"]) == pytest.approx(0.15, abs=1e-6)
+    assert (c_ss6["shaping_total"] - c_ss3["shaping_total"]) == pytest.approx(0.15, abs=1e-6)
+    assert c_ss6["shaping_total"] <= 0.88 + 1e-9
+
+    # 5. Full Gate 1 STILL passes 100%!
+    rep = gate.run_gate()
+    assert rep["all_ok"] is True, rep["failure_reasons"]
+
+
+def test_worker_stale_chunk_pruning_byte_cap_and_controller_backpressure_stale_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-4: Worker prunes stale/over-budget local chunks AND controller backpressure keeps purging remote stale chunks."""
+    import collections
+    import shlex
+    import shutil
+    import subprocess
+    import fc_online_actor_worker as worker
+
+    # --- Part A: Worker-side prune_local_stream_chunks (stale lag + byte cap + free disk floor) ---
+    chunks_dir = tmp_path / "worker_chunks"
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+    for idx, (p_iter, n_bytes) in enumerate([(0, 2000), (1, 2000), (3, 4000), (4, 4000), (5, 4000)], start=1):
+        jp = chunks_dir / f"chunk_0_{idx:06d}.json"
+        npzp = chunks_dir / f"chunk_0_{idx:06d}.npz"
+        npzp.write_bytes(b"X" * n_bytes)
+        jp.write_text(json.dumps({"policy_iter": p_iter, "npz_path": str(npzp)}), encoding="utf-8")
+
+    # cur_policy_iter=5, max_policy_lag=2 -> policy_iter < 3 (chunks 1 & 2) pruned as stale;
+    # remaining chunks 3,4,5 total > 12_000 bytes -> max_pending_bytes=9_000 evicts oldest chunk 3!
+    res = worker.prune_local_stream_chunks(
+        chunks_dir,
+        cur_policy_iter=5,
+        max_policy_lag=2,
+        max_pending_bytes=9_000,
+        min_free_disk_bytes=0,
+    )
+    assert res["stale_pruned"] == 2
+    assert res["evicted_for_space"] == 1
+    assert res["remaining_chunks"] == 2
+    assert not (chunks_dir / "chunk_0_000001.npz").exists()
+    assert not (chunks_dir / "chunk_0_000002.npz").exists()
+    assert not (chunks_dir / "chunk_0_000003.npz").exists()
+    assert (chunks_dir / "chunk_0_000004.npz").exists()
+    assert (chunks_dir / "chunk_0_000005.npz").exists()
+
+    # Verify build_remote_stream_actor_command forwards --max-policy-lag
+    cmd_str = online_rl.build_remote_stream_actor_command(
+        worker_script="/tmp/w.py",
+        binary="/home/guido/civ5-work/bin/civ5-headless-fc-pure-v26_varlen-avx2",
+        checkpoint="/tmp/latest.cvfc",
+        hot_reload_dir="/tmp/hr",
+        out_dir="/tmp/out",
+        stop_file="/tmp/stop",
+        worker_cap=8,
+        mix_spec_json="{}",
+        lineage_id="t_lag",
+        iteration=1,
+        vm_index=0,
+        max_policy_lag=1,
+    )
+    assert "--max-policy-lag 1" in cmd_str
+
+    # --- Part B: Controller backpressure MUST continue purging remote stale & foreign chunks ---
+    DiskUsage = collections.namedtuple("DiskUsage", ["total", "used", "free"])
+    local_bin = tmp_path / "civ5-headless-fc-pure-v26_varlen-avx2"
+    local_bin.write_bytes(b"ELF_TEST_BIN")
+    bin_sha = online_rl.sha256_file_full(local_bin)
+    init_cvfc = tmp_path / "pi_0000.cvfc"
+    init_cvfc.write_bytes(b"CVFC" + b"\x01" * 1024)
+    init_sha = online_rl.sha256_file_full(init_cvfc)
+
+    remote_root = tmp_path / "remote_root"
+    work_dir = tmp_path / "work"
+    claims_dir = tmp_path / "claims"
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="bp_stale_cleanup",
+        actor_mode="stream",
+        engine_profile="v26_space_conv_r6",
+        binary=str(local_bin),
+        init_cvfc=str(init_cvfc),
+        cpu_vms="civ5-rl-train-1",
+        gpu_vm="none",
+        max_policy_lag=1,
+        min_decisions_per_update=50_000,
+        max_decisions_per_update=50_000,
+        stream_poll_sec=0.01,
+        max_staging_bytes=1 * 1024**3,
+        min_controller_free_bytes=40 * 1024**3,
+        claims_dir=claims_dir,
+        work_dir=work_dir,
+        remote_work_root=str(remote_root),
+        vgs_every=0,
+    )
+    fleet = online_rl.SpotFleetManager(owner="online_rl:bp_stale_cleanup", claims_dir=claims_dir)
+    fleet.active_cpu_vms = {
+        "civ5-rl-train-1": {"name": "civ5-rl-train-1", "zone": "us-central1-a", "ip": "10.10.0.1", "worker_cap": 8}
+    }
+    cdir = remote_root / f"{cfg.lineage_id}_{init_sha[:8]}" / "stream" / "civ5-rl-train-1" / "chunks"
+    cdir.mkdir(parents=True, exist_ok=True)
+    tmpl = tmp_path / "t.npz"
+    np.savez(
+        tmpl,
+        episode_id=np.array([1, 1], dtype=np.int64),
+        turn=np.array([1, 2], dtype=np.int16),
+        done=np.array([False, True], dtype=np.bool_),
+        sub_id=np.array([11, 1], dtype=np.uint8),
+        decision_id=np.array([1, 2], dtype=np.int64),
+    )
+    # Chunk 1: FRESH (policy_iter=3), hits free-disk backpressure (free=30 GiB < 40 GiB floor)
+    # Chunk 2: STALE (policy_iter=0 < min_allowed=2) -> MUST still be deleted despite backpressure on Chunk 1!
+    # Chunk 3: FOREIGN (unknown sha) -> MUST still be deleted despite backpressure on Chunk 1!
+    for seq, p_iter, sha_val in [(1, 3, init_sha), (2, 0, init_sha), (3, 3, "deadbeef" * 8)]:
+        npzp = cdir / f"chunk_0_{seq:06d}.npz"
+        shutil.copyfile(tmpl, npzp)
+        (cdir / f"chunk_0_{seq:06d}.json").write_text(
+            json.dumps(
+                {
+                    "vm_name": "civ5-rl-train-1",
+                    "decisions": 1000,
+                    "games_completed": 4,
+                    "cp_leak": 0,
+                    "policy_iter": p_iter,
+                    "ckpt_sha256": sha_val,
+                    "engine_sha256": bin_sha,
+                    "npz_path": str(npzp),
+                    "batch_size_bytes": 5 * 1024**3,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(
+        online_rl.shutil,
+        "disk_usage",
+        lambda _p: DiskUsage(total=200 * 1024**3, used=170 * 1024**3, free=30 * 1024**3),
+    )
+
+    def fake_cmd(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        del kwargs
+        cl = list(cmd)
+        if cl[0] == "scp":
+            src_p = Path(cl[-2].split(":", 1)[1])
+            dst_p = Path(cl[-1])
+            dst_p.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src_p, dst_p)
+            return subprocess.CompletedProcess(cl, 0, stdout="", stderr="")
+        sh_s = cl[-1]
+        if "kill -0 " in sh_s and "echo ALIVE" in sh_s:
+            return subprocess.CompletedProcess(cl, 0, stdout="ALIVE\n", stderr="")
+        if "ls -1 " in sh_s and "chunk_*.json" in sh_s:
+            found = sorted(str(p) for p in cdir.glob("chunk_*.json"))
+            return subprocess.CompletedProcess(cl, 0, stdout="\n".join(found) + ("\n" if found else ""), stderr="")
+        if "rm -f -- " in sh_s:
+            for tok in shlex.split(sh_s.split("rm -f -- ", 1)[1]):
+                p = Path(tok)
+                if p.exists():
+                    p.unlink()
+            return subprocess.CompletedProcess(cl, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cl, 0, stdout="", stderr="")
+
+    lineage = online_rl.OnlineRLLineage(
+        cfg,
+        fleet=fleet,
+        run_cmd_fn=fake_cmd,
+        transfer_cmd_fn=fake_cmd,
+        enable_remote_staging=False,
+        sleep_fn=lambda _s: None,
+    )
+    lineage._streaming_actors["civ5-rl-train-1"] = {
+        "vm_name": "civ5-rl-train-1",
+        "ip": "10.10.0.1",
+        "pid": 12345,
+        **lineage._stream_vm_paths("civ5-rl-train-1"),
+    }
+    lineage._vm_pushed_policy["civ5-rl-train-1"] = (3, init_sha)
+
+    tel = lineage._collect_streaming_iteration_batch(
+        4, lineage.curriculum.current_mix(), init_cvfc, current_policy_iter=3
+    )
+    assert tel.decisions == 0, "Fresh chunk must NOT be pulled under free-disk floor backpressure"
+    assert (cdir / "chunk_0_000001.npz").exists(), "Fresh chunk 1 must remain safely on remote VM"
+    assert not (cdir / "chunk_0_000002.npz").exists(), "Stale chunk 2 MUST be purged even during backpressure!"
+    assert not (cdir / "chunk_0_000003.npz").exists(), "Foreign chunk 3 MUST be purged even during backpressure!"
+    assert tel.extra["stale_chunks_dropped"] >= 1
+    assert tel.extra["foreign_chunks_dropped"] >= 1
+
+
+

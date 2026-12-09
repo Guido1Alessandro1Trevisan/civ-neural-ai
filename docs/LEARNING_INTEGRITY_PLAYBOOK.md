@@ -97,3 +97,16 @@ Between waves, the autonomous lab must **diagnose and upgrade methodology**, nev
    - **RL Math:** Discounted return dominance, event-timed credit assignment, GAE/truncation parity, per-subsystem gradients & flip rates, BPTT horizon.
    - **Behavioral Loss Anatomy:** Exact failure turn/cause on the 36-seed panel (defense vs economy vs Space conversion).
    - **Statistical Validity:** Paired wins gained/lost, Wilson CIs, untouched confirmation panels, zero cherry-picking.
+
+### 5.3 Automatic Behavioral Anomaly Triggers
+
+Whenever ANY of the 5 concrete behavioral or systems anomalies below fires on a live wave or 36-seed screen, **stop scaling immediately** and trigger an **automatic 2-prong C++ Engine + RL Math Agent Council audit** (`claude` + `codex` inspecting both `cpp/policy/*.h` and Python RL/reward/streaming/curriculum code in parallel), followed by adding a **permanent regression & mutation test** in `tests/test_learning_integrity_mutations.py` and `tests/test_rl_learning_fixes.py` before resuming training:
+
+| Trigger | Concrete Threshold | Typical Root Cause | Mandatory Response |
+| --- | --- | --- | --- |
+| **1. Map-specific collapse** | Loss / `cap_lost` rate `>= 75%` on one map type while another map type is `<= 50%` (e.g., Pangaea/Continents vs Archipelago) | Map-type combat/defense/diplomacy mismatch, skewed map-balanced sampling, or C++ tactical/candidate pruning defect | Run 2-prong C++ + RL Math Council audit -> fix root cause -> add permanent mutation/regression test |
+| **2. Funnel cliff** | `ss_parts_picked >= 6` (or `ssP >= 6`) while confirmed `ss_parts_added == 0` (`ssA == 0`) | Broken endgame Spaceship routing/delivery (`verb 57`/`59`), C++ GP candidate mask bug, or `.fct1` varlen parser drop | Run 2-prong C++ + RL Math Council audit -> fix root cause -> add permanent mutation/regression test |
+| **3. Economy drift** | Mean `bankrupt_turns` drifts `>= +15T` above baseline (`+15T bkr`) or worsens across consecutive iterations | Weakened bankruptcy deterrence in reward/step penalties, kill-switch rollback bypass, or C++ gold/maintenance leak | Run 2-prong C++ + RL Math Council audit -> fix root cause -> add permanent mutation/regression test |
+| **4. Zero-win streak** | `>= 4` consecutive online RL iterations/waves with `0` official wins on target difficulty | Advantage/GRPO inversion, reward-dominance violation, stale-policy or plan-PG clipping bug, or C++ endgame stall | Run 2-prong C++ + RL Math Council audit -> fix root cause -> add permanent mutation/regression test |
+| **5. Infra friction** | Any worker/controller disk leak (`ENOSPC`), unpruned stale chunks under backpressure, streaming non-rollback loop, or repeated Spot/SSH pull stalls | Missing worker-side stale-chunk/byte-cap pruning, controller backpressure loop `break`, or hot-reload revert desync | Run 2-prong C++ + RL Math Council audit -> fix root cause -> add permanent mutation/regression test |
+

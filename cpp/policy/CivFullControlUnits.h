@@ -302,9 +302,15 @@ inline int& V25NavalEconCacheSlot() {
     return s_v25;
 }
 
+inline int& V26SpaceConvCacheSlot() {
+    static int s_v26 = -1;
+    return s_v26;
+}
+
 inline void ResetEnvCachesForFork() {
     UnitFeatSchemaCacheSlot() = -1;
     V25NavalEconCacheSlot()   = -1;
+    V26SpaceConvCacheSlot()   = -1;
 }
 
 inline bool IsV25NavalEconEnabled() {
@@ -317,6 +323,18 @@ inline bool IsV25NavalEconEnabled() {
                  std::strcmp(ev, "FALSE") != 0) ? 1 : 0;
     }
     return s_v25 != 0;
+}
+
+inline bool IsV26SpaceConvEnabled() {
+    int& s_v26 = V26SpaceConvCacheSlot();
+    if (s_v26 < 0) {
+        const char* ev = std::getenv("CIV5_FC_V26_SPACE_CONV");
+        s_v26 = (ev != NULL && ev[0] != '\0' &&
+                 std::strcmp(ev, "0") != 0 &&
+                 std::strcmp(ev, "false") != 0 &&
+                 std::strcmp(ev, "FALSE") != 0) ? 1 : 0;
+    }
+    return s_v26 != 0;
 }
 
 inline int GetUnitFeatSchemaVersion() {
@@ -1002,10 +1020,14 @@ inline bool SafeStepToward(CvUnit* pUnit,
     const PlayerTypes ePlayer = pUnit->getOwner();
     const TeamTypes eTeam = pUnit->getTeam();
     const int safeFlags = iMoveFlags & ~CvUnit::MOVEFLAG_PRETEND_ALL_REVEALED;
+    const bool isSpaceshipPart = (pUnit->getUnitInfo().GetSpaceshipProject() != NO_PROJECT);
     const bool bUnescortedCivilian =
-        (pUnit->isFound() || pUnit->workRate(false) > 0) &&
-        !pUnit->IsGreatPerson() &&
-        pUnit->getUnitInfo().GetSpaceshipProject() == NO_PROJECT &&
+        (IsV26SpaceConvEnabled()
+             ? (isSpaceshipPart ||
+                ((pUnit->isFound() || pUnit->workRate(false) > 0) && !pUnit->IsGreatPerson()))
+             : ((pUnit->isFound() || pUnit->workRate(false) > 0) &&
+                !pUnit->IsGreatPerson() &&
+                !isSpaceshipPart)) &&
         pUnit->getDomainType() == DOMAIN_LAND;
 
     auto isSafeStepForCiv = [&](const CvPlot* pCand) -> bool {
@@ -1040,15 +1062,8 @@ inline bool SafeStepToward(CvUnit* pUnit,
     }
 
     // Honor caller's iMaxTurns up to 20 (or 30 when CIV5_FC_V26_SPACE_CONV=1 for long-range SS-part transit).
-    static int s_v26SpaceCap = -1;
-    if (s_v26SpaceCap < 0) {
-        const char* ev = std::getenv("CIV5_FC_V26_SPACE_CONV");
-        s_v26SpaceCap = (ev != NULL && ev[0] != '\0' &&
-                         std::strcmp(ev, "0") != 0 &&
-                         std::strcmp(ev, "false") != 0 &&
-                         std::strcmp(ev, "FALSE") != 0) ? 30 : 20;
-    }
-    const int cappedTurns = (iMaxTurns > s_v26SpaceCap) ? s_v26SpaceCap : ((iMaxTurns < 1) ? 1 : iMaxTurns);
+    const int v26SpaceCap = IsV26SpaceConvEnabled() ? 30 : 20;
+    const int cappedTurns = (iMaxTurns > v26SpaceCap) ? v26SpaceCap : ((iMaxTurns < 1) ? 1 : iMaxTurns);
     if (!pUnit->GeneratePath(pTarget, safeFlags, cappedTurns, NULL)) {
         return false;
     }
@@ -1104,6 +1119,101 @@ inline bool SafeStepToward(CvUnit* pUnit,
     }
     pUnit->PushMission(CvTypes::getMISSION_MOVE_TO(), pStep->getX(), pStep->getY(), safeFlags);
     return true;
+}
+
+// Strict own-empire check: does kPlayer own a usable Spaceship part within maxDist hexes of the Capital
+// (excluding parts already on the Capital plot)?
+inline bool HasOwnedSpaceshipPartNearCapital(CvPlayer& kPlayer, int maxDist = 3) {
+    const CvCity* pCap = kPlayer.getCapitalCity();
+    if (pCap == NULL || pCap->plot() == NULL) return false;
+    const CvPlot* pCapPlot = pCap->plot();
+    const int capX = pCap->getX();
+    const int capY = pCap->getY();
+    int uIter = 0;
+    for (const CvUnit* pU = kPlayer.firstUnit(&uIter); pU != NULL; pU = kPlayer.nextUnit(&uIter)) {
+        if (!IsUnitUsable(pU)) continue;
+        if (pU->getUnitInfo().GetSpaceshipProject() == NO_PROJECT) continue;
+        if (pU->plot() == pCapPlot) continue;
+        if (plotDistance(pU->getX(), pU->getY(), capX, capY) <= maxDist) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// V26 Space-Conversion (CIV5_FC_V26_SPACE_CONV=1): Run BEFORE RunSettlersAndWorkers finishes
+// Workers/Settlers' moves so friendly non-trade land civilians occupying the Capital step onto
+// a safe adjacent passable hex first, leaving the Capital plot open for arriving Spaceship parts!
+inline void UnblockCapitalForSpaceshipParts(CvPlayer& kPlayer) {
+    if (!IsV26SpaceConvEnabled()) return;
+    if (!HasOwnedSpaceshipPartNearCapital(kPlayer, 3)) return;
+    CvCity* pCap = kPlayer.getCapitalCity();
+    if (pCap == NULL || pCap->plot() == NULL) return;
+    CvPlot* pCapPlot = pCap->plot();
+    const PlayerTypes ePlayer = kPlayer.GetID();
+    const TeamTypes eTeam = kPlayer.getTeam();
+
+    std::vector<int> blockerIds;
+    const int nuCap = pCapPlot->getNumUnits();
+    for (int ci = 0; ci < nuCap; ++ci) {
+        CvUnit* pBlocker = pCapPlot->getUnitByIndex(ci);
+        if (pBlocker == NULL || pBlocker->getOwner() != ePlayer) continue;
+        if (pBlocker->IsDead() || pBlocker->isDelayedDeath() || pBlocker->IsBusy()) continue;
+        if (pBlocker->IsCombatUnit() || pBlocker->isTrade()) continue;
+        if (pBlocker->getUnitInfo().GetSpaceshipProject() != NO_PROJECT) continue;
+        if (pBlocker->getDomainType() != DOMAIN_LAND) continue;
+
+        const ActivityTypes eAct = pBlocker->GetActivityType();
+        if (pBlocker->GetLengthMissionQueue() > 0 ||
+            eAct == ACTIVITY_HEAL || eAct == ACTIVITY_HOLD ||
+            eAct == ACTIVITY_SLEEP || eAct == ACTIVITY_SENTRY) {
+            const Subsystem wakeSub = (pBlocker->isFound() || pBlocker->IsWork())
+                                          ? SUB_SETTLER_WORKER
+                                          : SUB_GREAT_PEOPLE;
+            NeuralOrderScope scope(ePlayer, wakeSub);
+            if (pBlocker->GetLengthMissionQueue() > 0) {
+                pBlocker->ClearMissionQueue();
+            }
+            if (eAct == ACTIVITY_HEAL || eAct == ACTIVITY_HOLD ||
+                eAct == ACTIVITY_SLEEP || eAct == ACTIVITY_SENTRY) {
+                pBlocker->SetActivityType(ACTIVITY_AWAKE);
+            }
+        }
+        if (pBlocker->canMove() && pBlocker->getMoves() > 0) {
+            blockerIds.push_back(pBlocker->GetID());
+        }
+    }
+
+    for (size_t bi = 0; bi < blockerIds.size(); ++bi) {
+        CvUnit* pBlocker = kPlayer.getUnit(blockerIds[bi]);
+        if (!IsUnitMovable(pBlocker) || pBlocker->plot() != pCapPlot) continue;
+        CvPlot* pBestOut = NULL;
+        int bestScore = -999999;
+        for (int d = 0; d < static_cast<int>(NUM_DIRECTION_TYPES); ++d) {
+            CvPlot* pOut = plotDirection(pCapPlot->getX(), pCapPlot->getY(), static_cast<DirectionTypes>(d));
+            if (pOut == NULL || pOut->isWater() || !pOut->isRevealed(eTeam)) continue;
+            if (!pBlocker->canMoveInto(*pOut, CvUnit::MOVEFLAG_DESTINATION)) continue;
+            const bool safeEscort = pOut->isCity() || (pOut->getNumDefenders(ePlayer) > 0);
+            if (!safeEscort && HasVisibleCaptureThreat(pOut, ePlayer, eTeam)) continue;
+            int sc = 0;
+            if (pOut->getOwner() == ePlayer) sc += 20;
+            if (safeEscort) sc += 15;
+            if (CountAdjacentVisibleEnemies(pOut, ePlayer, eTeam) == 0) sc += 10;
+            if (sc > bestScore) {
+                bestScore = sc;
+                pBestOut = pOut;
+            }
+        }
+        if (pBestOut != NULL) {
+            const Subsystem moveSub = (pBlocker->isFound() || pBlocker->IsWork())
+                                          ? SUB_SETTLER_WORKER
+                                          : SUB_GREAT_PEOPLE;
+            NeuralOrderScope scope(ePlayer, moveSub);
+            pBlocker->PushMission(CvTypes::getMISSION_MOVE_TO(),
+                                  pBestOut->getX(), pBestOut->getY(),
+                                  CvUnit::MOVEFLAG_DESTINATION);
+        }
+    }
 }
 
 // Strict human FoW city-site evaluator for Settlers.
@@ -1644,13 +1754,14 @@ inline MilitaryOpPlan SelectMilitaryOperations(CvPlayer& kPlayer,
     // ------------------------------------------------------------------
     // A) Scan owned cities for visible enemy threats & pre-war border massing (strict human FoW!)
     // ------------------------------------------------------------------
+    const bool v26SpaceConv = UnitsDetail::IsV26SpaceConvEnabled();
     int cIter = 0;
     for (const CvCity* pCity = kPlayer.firstCity(&cIter);
          pCity != NULL;
          pCity = kPlayer.nextCity(&cIter)) {
         const int cx = pCity->getX();
         const int cy = pCity->getY();
-        const int scanRad = pCity->isCapital() ? 6 : 5;
+        const int scanRad = v26SpaceConv ? 7 : (pCity->isCapital() ? 6 : 5);
 
         int threatCount = 0;
         int threatStr = 0;
@@ -1672,7 +1783,7 @@ inline MilitaryOpPlan SelectMilitaryOperations(CvPlayer& kPlayer,
                         else ++majorThreatCount;
                         threatStr += UnitsDetail::UnitBestAttackStr1x(pEnemy);
                     }
-                } else if (pCity->isCapital()) {
+                } else if (v26SpaceConv || pCity->isCapital()) {
                     const int nu = pLoop->getNumUnits();
                     for (int u = 0; u < nu; ++u) {
                         const CvUnit* pU = pLoop->getUnitByIndex(u);
@@ -1682,8 +1793,8 @@ inline MilitaryOpPlan SelectMilitaryOperations(CvPlayer& kPlayer,
                         if (pU->getUnitInfo().GetDefaultUnitAIType() == UNITAI_EXPLORE) continue;
                         const PlayerTypes eOwner = pU->getOwner();
                         if (eOwner == ePlayer || eOwner < 0 || static_cast<int>(eOwner) >= MAX_MAJOR_CIVS) continue;
-                        // Restraint: units peacefully inside their own borders do not trigger pre-war mobilization.
-                        if (pLoop->getOwner() == eOwner) continue;
+                        // Restraint when OFF; under V26_SPACE_CONV=1 count visible border massing even inside their borders.
+                        if (!v26SpaceConv && pLoop->getOwner() == eOwner) continue;
                         CvPlayer& kOwner = GET_PLAYER(eOwner);
                         if (!kOwner.isMajorCiv() || !kOwner.isAlive()) continue;
                         const bool bDoF = (kOwner.GetDiplomacyAI() != NULL &&
@@ -1698,7 +1809,7 @@ inline MilitaryOpPlan SelectMilitaryOperations(CvPlayer& kPlayer,
             }
         }
 
-        // P1-7 Fix: Wire perCivMassCount (>=3 non-DoF major units outside their borders near Capital!)
+        // P1-7 Fix: Wire perCivMassCount (>=3 non-DoF major units massing near cities)
         // AND prevent 1 lone rear Barbarian Scout from hijacking the entire army off an active major war front!
         int maxMassCnt = 0;
         int maxMassStr = 0;
@@ -1709,7 +1820,7 @@ inline MilitaryOpPlan SelectMilitaryOperations(CvPlayer& kPlayer,
             }
         }
         const bool hasMajorWar = (empireFeat[EF_AT_WAR_COUNT] > 0.0f);
-        const bool credibleBorderMass = (pCity->isCapital() && maxMassCnt >= 3);
+        const bool credibleBorderMass = ((v26SpaceConv || pCity->isCapital()) && maxMassCnt >= 3);
         const bool loneRearBarb = (majorThreatCount == 0 && barbThreatCount <= 1 && hasMajorWar && !pCity->isCapital());
         if ((threatCount <= 0 && !credibleBorderMass) || loneRearBarb) continue;
 
@@ -2331,6 +2442,11 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
     const TeamTypes eTeam = kPlayer.getTeam();
     const int iTurn = GC.getGame().getGameTurn();
     const bool bUnhappy = kPlayer.IsEmpireUnhappy();
+    const bool v26SpaceConv = UnitsDetail::IsV26SpaceConvEnabled();
+    const CvCity* pCapCityForSS = v26SpaceConv ? kPlayer.getCapitalCity() : NULL;
+    const CvPlot* pCapPlotForSS = (pCapCityForSS != NULL && UnitsDetail::HasOwnedSpaceshipPartNearCapital(kPlayer, 3))
+                                      ? pCapCityForSS->plot()
+                                      : NULL;
 
     float localEmpireFeat[EMPIRE_FEAT_DIM];
     const float* empireFeat = pPrecomputedEmpireFeat;
@@ -2570,6 +2686,7 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                 for (int d = 0; d < static_cast<int>(NUM_DIRECTION_TYPES); ++d) {
                     CvPlot* pAdj = plotDirection(curX, curY, static_cast<DirectionTypes>(d));
                     if (pAdj == NULL || !pAdj->isRevealed(eTeam)) continue;
+                    if (pCapPlotForSS != NULL && pAdj == pCapPlotForSS) continue;
                     if (!pUnit->canMoveInto(*pAdj, CvUnit::MOVEFLAG_DESTINATION)) continue;
                     const bool adjEscorted = pAdj->isCity() || (pAdj->getNumDefenders(ePlayer) > 0);
                     if (!adjEscorted && UnitsDetail::HasVisibleCaptureThreat(pAdj, ePlayer, eTeam)) continue;
@@ -2709,6 +2826,7 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                 for (int d = 0; d < static_cast<int>(NUM_DIRECTION_TYPES); ++d) {
                     CvPlot* pAdj = plotDirection(curX, curY, static_cast<DirectionTypes>(d));
                     if (pAdj == NULL || !pAdj->isRevealed(eTeam)) continue;
+                    if (pCapPlotForSS != NULL && pAdj == pCapPlotForSS) continue;
                     if (!pUnit->canMoveInto(*pAdj, CvUnit::MOVEFLAG_DESTINATION)) continue;
                     const bool adjSafeEscort = pAdj->isCity() || (pAdj->getNumDefenders(ePlayer) > 0);
                     const int adjThreat = adjSafeEscort ? 0 : (UnitsDetail::HasVisibleCaptureThreat(pAdj, ePlayer, eTeam) ? 1 : 0);
@@ -3139,6 +3257,11 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
         empireFeat = localEmpireFeat;
     }
 
+    const bool v26SpaceConv = UnitsDetail::IsV26SpaceConvEnabled();
+    const CvCity* pCapCityForSS = v26SpaceConv ? kPlayer.getCapitalCity() : NULL;
+    const CvPlot* pCapPlotForSS = (pCapCityForSS != NULL && UnitsDetail::HasOwnedSpaceshipPartNearCapital(kPlayer, 3))
+                                      ? pCapCityForSS->plot()
+                                      : NULL;
     std::vector<int> gpIds;
     int uIter = 0;
     for (const CvUnit* pUnit = kPlayer.firstUnit(&uIter);
@@ -3149,6 +3272,28 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
         if (UnitsDetail::IsGreatOrReligiousUnit(pUnit)) {
             gpIds.push_back(pUnit->GetID());
         }
+    }
+    if (v26SpaceConv && gpIds.size() > 1) {
+        // Process Spaceship parts already able to assemble at the Capital FIRST so they immediately
+        // vacate the Capital plot before adjacent Spaceship parts attempt to step in!
+        const CvCity* pCapSort = kPlayer.getCapitalCity();
+        const int capSortX = (pCapSort != NULL) ? pCapSort->getX() : -1;
+        const int capSortY = (pCapSort != NULL) ? pCapSort->getY() : -1;
+        std::stable_sort(gpIds.begin(), gpIds.end(), [&](int aId, int bId) {
+            CvUnit* pA = kPlayer.getUnit(aId);
+            CvUnit* pB = kPlayer.getUnit(bId);
+            const bool aSS = (pA != NULL && pA->getUnitInfo().GetSpaceshipProject() != NO_PROJECT);
+            const bool bSS = (pB != NULL && pB->getUnitInfo().GetSpaceshipProject() != NO_PROJECT);
+            const bool aAsm = (aSS && pA->plot() != NULL && pA->CanBuildSpaceship(pA->plot(), false));
+            const bool bAsm = (bSS && pB->plot() != NULL && pB->CanBuildSpaceship(pB->plot(), false));
+            if (aAsm != bAsm) return aAsm;
+            if (aSS != bSS) return aSS;
+            if (aSS && bSS && capSortX >= 0 && pA->plot() != NULL && pB->plot() != NULL) {
+                return plotDistance(pA->getX(), pA->getY(), capSortX, capSortY) <
+                       plotDistance(pB->getX(), pB->getY(), capSortX, capSortY);
+            }
+            return false;
+        });
     }
 
     enum GPActionType {
@@ -3421,9 +3566,10 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                 if (pCapPlot != NULL && pCapPlot != pCurPlot) {
                     const int destFlags = CvUnit::MOVEFLAG_DESTINATION | CvUnit::MOVEFLAG_NO_ENEMY_TERRITORY;
                     const int distToCap = plotDistance(curX, curY, pCapPlot->getX(), pCapPlot->getY());
+                    const int unblockRadius = v26SpaceConv ? 3 : 2;
                     // Spaceship Capital 1UPT Unblock (#9): if a friendly non-spaceship civilian occupies the Capital
-                    // while a Spaceship part is within 2 hexes, step that civilian 1 hex aside so delivery NEVER deadlocks!
-                    if (distToCap <= 2 && !pUnit->canMoveInto(*pCapPlot, destFlags)) {
+                    // while a Spaceship part is nearby, step that civilian 1 hex aside so delivery NEVER deadlocks!
+                    if (distToCap <= unblockRadius && !pUnit->canMoveInto(*pCapPlot, destFlags)) {
                         const int nuCap = pCapPlot->getNumUnits();
                         for (int ci = 0; ci < nuCap; ++ci) {
                             CvUnit* pBlocker = pCapPlot->getUnitByIndex(ci);
@@ -3456,6 +3602,28 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                                 if (da < bestAdjDist) {
                                     bestAdjDist = da;
                                     pGoal = pAdj;
+                                }
+                            }
+                        }
+                    } else if (v26SpaceConv && distToCap == 1) {
+                        // Capital tile is still temporarily occupied while we are adjacent:
+                        // if this adjacent hex is under visible capture threat and unescorted,
+                        // sidestep to a safe adjacent hex of the Capital; otherwise hold safely
+                        // adjacent and retry canMoveInto(*pCapPlot) next turn (never deadlock!).
+                        const bool curSafe = pCurPlot->isCity() ||
+                                             (pCurPlot->getNumDefenders(ePlayer) > 0) ||
+                                             !UnitsDetail::HasVisibleCaptureThreat(pCurPlot, ePlayer, eTeam);
+                        if (!curSafe) {
+                            for (int d = 0; d < static_cast<int>(NUM_DIRECTION_TYPES); ++d) {
+                                CvPlot* pAdj = plotDirection(pCapPlot->getX(), pCapPlot->getY(), static_cast<DirectionTypes>(d));
+                                if (pAdj == NULL || pAdj == pCurPlot || !pAdj->isRevealed(eTeam)) continue;
+                                if (!pUnit->canMoveInto(*pAdj, destFlags)) continue;
+                                const bool adjSafe = pAdj->isCity() ||
+                                                     (pAdj->getNumDefenders(ePlayer) > 0) ||
+                                                     !UnitsDetail::HasVisibleCaptureThreat(pAdj, ePlayer, eTeam);
+                                if (adjSafe) {
+                                    pGoal = pAdj;
+                                    break;
                                 }
                             }
                         }
@@ -3658,6 +3826,7 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                 for (int d = 0; d < static_cast<int>(NUM_DIRECTION_TYPES); ++d) {
                     CvPlot* pAdj = plotDirection(curX, curY, static_cast<DirectionTypes>(d));
                     if (pAdj == NULL || !pAdj->isRevealed(eTeam)) continue;
+                    if (pCapPlotForSS != NULL && kInfo.GetSpaceshipProject() == NO_PROJECT && pAdj == pCapPlotForSS) continue;
                     if (!pUnit->canMoveInto(*pAdj, CvUnit::MOVEFLAG_DESTINATION)) continue;
                     if (UnitsDetail::CountAdjacentVisibleEnemies(pAdj, ePlayer, eTeam) == 0) {
                         Candidate cRet = MakeCandidate(static_cast<int>(GP_MOVE_GOAL),
@@ -3714,15 +3883,8 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                 case GP_BUILD_IMP:        pUnit->PushMission(CvTypes::getMISSION_BUILD(), chosen.sub_id, -1); break;
                 case GP_MOVE_GOAL: {
                     CvPlot* pDest = GC.getMap().plot(chosen.x, chosen.y);
-                    static int s_v26SpaceTurns = -1;
-                    if (s_v26SpaceTurns < 0) {
-                        const char* ev = std::getenv("CIV5_FC_V26_SPACE_CONV");
-                        s_v26SpaceTurns = (ev != NULL && ev[0] != '\0' &&
-                                           std::strcmp(ev, "0") != 0 &&
-                                           std::strcmp(ev, "false") != 0 &&
-                                           std::strcmp(ev, "FALSE") != 0) ? 30 : 20;
-                    }
-                    const int maxTurns = (kInfo.GetSpaceshipProject() != NO_PROJECT) ? s_v26SpaceTurns : 12;
+                    const int v26SpaceTurns = UnitsDetail::IsV26SpaceConvEnabled() ? 30 : 20;
+                    const int maxTurns = (kInfo.GetSpaceshipProject() != NO_PROJECT) ? v26SpaceTurns : 12;
                     // Allow Great Generals/Admirals, Great Musicians, AND threatened GP retreats to move through enemy borders!
                     const bool isRetreat = (std::strcmp(chosen.tag, "GP_RETREAT_SAFE") == 0);
                     const int gpMoveFlags = (bGeneralOrAdmiral || isRetreat || kInfo.GetDefaultUnitAIType() == UNITAI_MUSICIAN)
@@ -4508,9 +4670,22 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                            eDom == DOMAIN_LAND &&
                            plotDistance(curX, curY, opPlan.escort_x, opPlan.escort_y) <= 10) {
                     pGoal = GC.getMap().plot(opPlan.escort_x, opPlan.escort_y);
-                } else {
+                } else if (!UnitsDetail::IsV26SpaceConvEnabled() ||
+                           bRecon ||
+                           eDom == DOMAIN_SEA) {
                     pGoal = UnitsDetail::FindNearestFrontierPlotFoW(pUnit, eTeam, bRecon ? 14 : 10);
                     bGoalIsExplore = (pGoal != NULL);
+                } else {
+                    // V26 Space-Conversion (CIV5_FC_V26_SPACE_CONV=1): keep peacetime land combat
+                    // defenders (Archers/Melee/Siege) near our Capital / nearest own city instead
+                    // of wandering 10+ hexes off toward the fog frontier!
+                    const CvCity* pAnchorCity = UnitsDetail::FindNearestOwnedCity(kPlayer, curX, curY);
+                    if (pAnchorCity == NULL) {
+                        pAnchorCity = kPlayer.getCapitalCity();
+                    }
+                    if (pAnchorCity != NULL && plotDistance(curX, curY, pAnchorCity->getX(), pAnchorCity->getY()) > 3) {
+                        pGoal = pAnchorCity->plot();
+                    }
                 }
 
                 // Collect candidate reachable hexes (ring 1-2 + path step toward goal)
@@ -5221,6 +5396,9 @@ inline MilitaryOpPlan RunAllUnits(CvPlayer& kPlayer,
 
     RunPromotionsAndUpgrades(kPlayer, brain, audit, empireFeat);
     MilitaryOpPlan opPlan = SelectMilitaryOperations(kPlayer, brain, audit, empireFeat);
+    if (UnitsDetail::IsV26SpaceConvEnabled()) {
+        UnitsDetail::UnblockCapitalForSpaceshipParts(kPlayer);
+    }
     RunSettlersAndWorkers(kPlayer, brain, audit, empireFeat);
     RunGreatPeople(kPlayer, opPlan, brain, audit, empireFeat);
     RunCombatAndReconUnits(kPlayer, opPlan, brain, audit, empireFeat);

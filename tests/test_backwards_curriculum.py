@@ -1262,3 +1262,98 @@ def test_v26_space_conv_8_env_flags_forwarding_profiles_and_remote_payload(
     for k, v in bc.V26_SPACE_CONV_ENV_DEFAULTS.items():
         assert rem_env[k] == v, f"Remote worker missing {k}={v!r}, got {rem_env.get(k)!r}"
     assert captured_payloads[0]["allow_t0_fallback"] is False
+
+
+# ============================================================================
+# 9. Curriculum Plan-Probs Persistence, Stage O T65 Match, --reseed & Bkr Gate
+# ============================================================================
+def test_package_and_stitch_preserve_plan_probs_and_stage_o_matches_t65_saves(tmp_path: Path) -> None:
+    # 1. Stage O save window [15..75] matches T65 deity_defense / emperor_defense saves cleanly!
+    st_o = bc.CURRICULUM_STAGES["O"]
+    assert st_o.save_t_min == 15 and st_o.save_t_max >= 75
+    manifest_dir = tmp_path / "save_bank"
+    (manifest_dir / "saves").mkdir(parents=True, exist_ok=True)
+    for fname in ("deity_defense_s894201_t65.Civ5Save", "emperor_defense_s894202_t65.Civ5Save"):
+        (manifest_dir / "saves" / fname).write_bytes(b"CIV5SAVE")
+    manifest_p = manifest_dir / "manifest.json"
+    manifest_p.write_text(
+        json.dumps(
+            {
+                "saves": [
+                    {"tag": "deity_defense_t65", "seed": 894201, "save_t": 65, "diff": "deity", "map": "Pangaea.lua", "save_file": "deity_defense_s894201_t65.Civ5Save"},
+                    {"tag": "emperor_defense_t65", "seed": 894202, "save_t": 65, "diff": "emperor", "map": "Continents.lua", "save_file": "emperor_defense_s894202_t65.Civ5Save"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    positions = bc.build_stage_positions(st_o, n_positions=2, save_bank_manifest=manifest_p)
+    assert [p.save_t for p in positions] == [65, 65]
+    assert [p.save_id for p in positions] == ["deity_defense_t65", "emperor_defense_t65"]
+    assert all(p.save_path and Path(p.save_path).is_file() for p in positions)
+    assert all(p.sim_turns == 55 for p in positions)
+
+    # 2. Bankruptcy gate accepts large improvement (35T -> 10T, delta_bankr = -25 <= 0)!
+    base_bkr = bc.CurriculumRolloutOutcome(
+        stage_code="O", save_id="deity_defense_t65", seed=894201, map_name="Pangaea.lua",
+        difficulty="deity", save_t=65, target_turn=120, sim_turns=55, end_turn=120,
+        plan_id=0, plan_name="baseline", is_baseline=True, rng_seed=101,
+        alive=True, capital_alive=1, cities=3, science=40.0, bankrupt_turns=35,
+    )
+    cand_bkr = bc.CurriculumRolloutOutcome(
+        **{**base_bkr.__dict__, "plan_id": 1, "plan_name": "o_deity_defense_coord", "is_baseline": False, "science": 55.0, "bankrupt_turns": 10}
+    )
+    ev_bkr = bc.evaluate_candidate_vs_baseline(st_o, cand_bkr, base_bkr)
+    assert ev_bkr.accepted is True, f"Large bankruptcy improvement 35T -> 10T wrongly rejected: {ev_bkr.rejection_reasons}"
+
+    # 3. package_stage_pairs_to_npz AND stitch_curriculum_batches persist exact float16 plan_probs!
+    fct1_w = tmp_path / "win.fct1"
+    fct1_l = tmp_path / "lose.fct1"
+    _write_fct1_binary(
+        fct1_w,
+        is_varlen=True,
+        world_specs=[(1, 64, 12, True)],
+        decisions=_make_space_funnel_decisions(1, 1, high_ptr=10),
+        fp16=True,
+    )
+    _write_fct1_binary(
+        fct1_l,
+        is_varlen=True,
+        world_specs=[(1, 64, 12, True)],
+        decisions=_make_space_funnel_decisions(1, 1, high_ptr=10),
+        fp16=True,
+    )
+    w_out = bc.CurriculumRolloutOutcome(**{**cand_bkr.__dict__, "fct1_path": str(fct1_w)})
+    l_out = bc.CurriculumRolloutOutcome(**{**base_bkr.__dict__, "fct1_path": str(fct1_l)})
+    pair_ev = bc.evaluate_candidate_vs_baseline(st_o, w_out, l_out)
+    assert pair_ev.accepted is True
+
+    stage_npz = tmp_path / "stage_o.npz"
+    bc.package_stage_pairs_to_npz(st_o, [pair_ev], stage_npz)
+    with np.load(stage_npz, allow_pickle=False) as zp:
+        assert "plan_probs" in zp.files
+        assert zp["plan_probs"].dtype == np.float16
+        assert zp["plan_probs"].shape == (zp["seed"].shape[0], bm.N_PLANS)
+        assert float(np.max(np.abs(zp["plan_probs"]))) > 0.0
+
+    stitched_npz = tmp_path / "stitched_o.npz"
+    bc.stitch_curriculum_batches({"O": stage_npz}, stitched_npz)
+    with np.load(stitched_npz, allow_pickle=False) as zs:
+        assert "plan_probs" in zs.files
+        assert zs["plan_probs"].dtype == np.float16
+        assert zs["plan_probs"].shape == (zs["seed"].shape[0], bm.N_PLANS)
+        assert float(np.max(np.abs(zs["plan_probs"]))) > 0.0
+
+    # 4. Remote save-fork runner script includes --reseed right after --load-save <sv_path>
+    runner = bc.BackwardsCurriculumSpotRunner(
+        binary="/home/guido/civ5-work/bin/civ5-headless-fc-pure-v26_varlen-avx2",
+        engine_profile="v26_space_conv",
+    )
+    script = runner._build_remote_runner_script(
+        shard_idx=0,
+        remote_save_dir="/tmp/saves",
+        remote_fct1_dir="/tmp/fct1",
+        job_payloads=[],
+    )
+    assert 'cmd.extend(["--load-save", str(sv_path), "--reseed"])' in script
+

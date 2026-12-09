@@ -731,9 +731,10 @@ def compute_plan_pg_loss(
         clip_frac = torch.zeros((), device=plan_logits.device, dtype=torch.float32)
         if old_log_probs is not None and clip_eps is not None:
             old_lp = old_log_probs.detach().to(device=plan_logits.device, dtype=torch.float32)
-            # Match V-trace rho_bar=1.2 upper ratio cap (log(1.2)=0.1823) so off-policy
-            # negative-advantage revisions cannot spike in PPO -min(ratio*adv, clip*adv).
-            ratio = torch.exp((chosen_log_prob - old_lp).clamp(-4.0, 0.1823215568))
+            # Keep upper log-ratio unclamped up to 4.0 so standard PPO -min(ratio*adv, clip*adv)
+            # preserves push-down gradients when adv < 0 and ratio > 1 + eps (clamping at log(1.2)
+            # previously zeroed gradients for negative-advantage plans whenever ratio > 1.2).
+            ratio = torch.exp((chosen_log_prob - old_lp).clamp(-4.0, 4.0))
             eps = float(clip_eps)
             surr1 = ratio * adv
             surr2 = torch.clamp(ratio, 1.0 - eps, 1.0 + eps) * adv

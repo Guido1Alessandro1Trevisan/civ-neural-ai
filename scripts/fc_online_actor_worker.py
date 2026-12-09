@@ -80,7 +80,12 @@ SUBSYSTEM_NAMES: Dict[int, str] = {
     14: "SUB_GREAT_PEOPLE",
 }
 R6_SHAPING_SCALE: float = 0.38
-R6_MAX_SHAPING_RAW: float = 2.80          # 0.30 * 2.80 = 0.84 <= 1.0 scaled max non-winning shaping
+R6_MAX_SHAPING_RAW: float = 2.80          # Legacy raw cap reference
+R6_BASE_SHAPING_MAX_RAW: float = 1.80     # 0.30 * 1.80 = 0.54 scaled max non-Space shaping (leaves 0.34 room for Apollo+6 SS parts)
+R6_APOLLO_SCALED: float = 0.04            # +0.04 scaled on confirmed Apollo Program completion
+R6_SS_PART_SCALED: float = 0.05           # Un-shrunk +0.05 scaled per confirmed ss_parts_added (up to 6 parts = +0.30)
+R6_SS_PARTS_CAP_SCALED: float = 0.30      # Max +0.30 scaled for 6 added SS parts
+R6_MAX_SHAPING_SCALED: float = 0.88       # Hard <= 0.88 scaled cap on total non-winning shaping (G_0@T320 win >= 1.5x max loser G_0)
 R6_CAP_LOSS_PEN_RAW: float = 1.20         # 0.30 * 1.20 = 0.36 scaled capital-loss event penalty
 R6_CITY_LOSS_PEN_SCALED: float = 0.04     # -0.04 scaled per non-capital city drop turn
 R6_CITY_LOSS_PEN_CAP_SCALED: float = 0.16 # max -0.16 scaled total city-drop event penalty
@@ -568,8 +573,11 @@ def compute_deity_v4_monotone_episode_reward_components(g: Mapping[str, Any]) ->
         surv_frac = min(1.0, max(0.0, surv_t / 200.0)) * surv_gate
         r_solv = 0.80 * surv_frac * max(0.0, 1.0 - bkr / 60.0)
         if r5_surv:
-            # Smooth continuous bankruptcy slope through 25..125T (retains gradient across 97-108T!)
-            r_pen -= 0.70 * min(1.0, max(0.0, (bkr - 25.0) / 100.0)) * surv_gate
+            # Smooth continuous bankruptcy slope through 25..125T + continuation through 125..200T!
+            r_pen -= (
+                0.70 * min(1.0, max(0.0, (bkr - 25.0) / 100.0))
+                + 0.45 * min(1.0, max(0.0, (bkr - 125.0) / 75.0))
+            ) * surv_gate
         else:
             r_pen -= min(0.70, 0.005 * max(0.0, bkr - 25.0)) * surv_gate
 
@@ -580,16 +588,24 @@ def compute_deity_v4_monotone_episode_reward_components(g: Mapping[str, Any]) ->
         r_solv *= 0.25
 
     if r6_event:
-        # R6 win-dominant shaping: cap total non-winning shaping <= 0.945 (<= 1.0) scaled,
-        # while non-time win adds >= +2.22 scaled (>= 2.35x max shaping) and TIME win adds +1.62 scaled!
-        shaping_raw = min(R6_MAX_SHAPING_RAW, R6_SHAPING_SCALE * (r_surv_pos + r_emp + r_solv))
-        shaping_scaled = 0.30 * shaping_raw
-        space_scaled = 0.30 * min(R6_MAX_SHAPING_RAW, R6_SHAPING_SCALE * r_space)
+        # R6 win-dominant shaping: cap non-Space shaping at 0.54 scaled while keeping ss_parts_added
+        # un-shrunk (+0.05 scaled per added SS part, up to +0.30, +0.04 Apollo -> total <= 0.88 scaled),
+        # restore full un-halved bankruptcy/solvency deterrence (0.30 * r_pen), and preserve discounted
+        # G_0(T320 win) >= 1.5x G_0(max 350-sci T330 loser).
+        r_emp_nonspace = r_emp - r_space
+        base_shaping_raw = min(R6_BASE_SHAPING_MAX_RAW, R6_SHAPING_SCALE * (r_surv_pos + r_emp_nonspace + r_solv))
+        base_shaping_scaled = 0.30 * base_shaping_raw
+        space_scaled = (R6_APOLLO_SCALED if apollo_done else 0.0) + min(
+            R6_SS_PARTS_CAP_SCALED, R6_SS_PART_SCALED * ss_parts
+        )
+        if cap_lost and not official_win:
+            space_scaled *= 0.25
+        shaping_scaled = min(R6_MAX_SHAPING_SCALED, base_shaping_scaled + space_scaled)
         cap_loss_scaled = 0.30 * r_cap_pen
         cities_lost = int(g.get("cities_lost", 0) or 0)
         noncap_lost = max(0, cities_lost - (1 if cap_lost else 0))
         city_loss_scaled = -min(R6_CITY_LOSS_PEN_CAP_SCALED, R6_CITY_LOSS_PEN_SCALED * float(noncap_lost))
-        penalties_scaled = 0.30 * (0.50 * r_pen) + city_loss_scaled
+        penalties_scaled = 0.30 * r_pen + city_loss_scaled
         r_win = 0.0
         if non_time_win:
             speed_bonus = 0.15 * max(0.0, min(1.5, (320.0 - end_t) / 100.0))
@@ -726,8 +742,8 @@ def compute_causal_deity_v4_turn_rewards(
     g_turn = float(gamma_turn) if (math.isfinite(float(gamma_turn)) and 0.0 < float(gamma_turn) <= 1.0) else DEFAULT_GAMMA_TURN
     pot_coef = (0.15 * R6_SHAPING_SCALE) if r6_event else 0.15
     surv_per_t = (0.30 * R6_SHAPING_SCALE * 0.006) if r6_event else (0.30 * 0.006)
-    bkr_step_pen = (0.50 * 0.0015) if r6_event else 0.0015
-    hap_step_pen = (0.50 * 0.0009) if r6_event else 0.0009
+    bkr_step_pen = 0.0020 if r6_event else 0.0015
+    hap_step_pen = 0.0009
 
     for t_val in uniq_t[1:-1]:
         r_t = 0.0
@@ -2261,7 +2277,116 @@ DEFAULT_STREAM_FLUSH_GAMES: int = 16
 DEFAULT_STREAM_FLUSH_DECISIONS: int = 24_000
 DEFAULT_STREAM_FLUSH_SEC: float = 45.0
 DEFAULT_MAX_PENDING_CHUNKS: int = 8
+DEFAULT_MAX_POLICY_LAG: int = 2
+DEFAULT_MAX_PENDING_BYTES: int = 5 * 1024**3          # 5 GiB worker-side pending chunk byte cap
+DEFAULT_MIN_WORKER_FREE_BYTES: int = 4 * 1024**3      # 4 GiB worker-side free disk reservation floor
 _CHUNK_JSON_RE = re.compile(r"^chunk_(\d+)_(\d+)\.json$")
+
+
+def prune_local_stream_chunks(
+    chunks_dir: Path,
+    *,
+    cur_policy_iter: int,
+    max_policy_lag: int = DEFAULT_MAX_POLICY_LAG,
+    max_pending_bytes: int = DEFAULT_MAX_PENDING_BYTES,
+    min_free_disk_bytes: int = DEFAULT_MIN_WORKER_FREE_BYTES,
+) -> Dict[str, int]:
+    """Prune stale (`policy_iter < cur_policy_iter - max_policy_lag`) and over-budget pending chunks.
+
+    Enforces:
+      1. Policy-lag stale cleanup so unpulled chunks from superseded iterations never leak worker disk.
+      2. Worker-side `max_pending_bytes` (default 5 GiB) + `shutil.disk_usage(chunks_dir).free >= 4 GiB`
+         guard, evicting oldest pending chunks cleanly while catching `OSError` so actors never die
+         from ENOSPC.
+    """
+    stats = {
+        "stale_pruned": 0,
+        "evicted_for_space": 0,
+        "remaining_chunks": 0,
+        "remaining_bytes": 0,
+    }
+    if not chunks_dir.is_dir():
+        return stats
+
+    min_allowed_iter = int(cur_policy_iter) - int(max_policy_lag) if int(max_policy_lag) >= 0 else None
+    pending: List[Tuple[int, str, Path, Path, int]] = []
+    try:
+        entries = list(chunks_dir.iterdir())
+    except OSError:
+        return stats
+
+    def _unlink_pair(jp: Path, npz_p: Path) -> None:
+        for p in (jp, npz_p):
+            try:
+                if p.exists():
+                    p.unlink()
+            except OSError:
+                pass
+
+    for jp in entries:
+        if not jp.name.endswith(".json") or jp.name.startswith("."):
+            continue
+        npz_p = jp.with_suffix(".npz")
+        p_iter: Optional[int] = None
+        try:
+            st_j = jp.stat()
+            mtime_ns = int(st_j.st_mtime_ns)
+            sz_total = int(st_j.st_size)
+        except OSError:
+            continue
+        c_leak = 0
+        try:
+            cmeta = json.loads(jp.read_text(encoding="utf-8"))
+            if isinstance(cmeta, dict):
+                c_leak = int(cmeta.get("cp_leak", 0) or 0)
+                if "policy_iter" in cmeta and cmeta["policy_iter"] is not None:
+                    p_iter = int(cmeta["policy_iter"])
+                raw_npz = str(cmeta.get("npz_path") or cmeta.get("rl_batch") or "").strip()
+                if raw_npz:
+                    cand_npz = Path(raw_npz)
+                    if cand_npz.parent == chunks_dir:
+                        npz_p = cand_npz
+        except (OSError, ValueError, TypeError):
+            pass
+        # Never prune or evict an uncollected chunk with cp_leak > 0; controller must observe and halt on it.
+        if c_leak > 0:
+            continue
+        try:
+            if npz_p.exists():
+                sz_total += int(npz_p.stat().st_size)
+        except OSError:
+            pass
+
+        if min_allowed_iter is not None and p_iter is not None and p_iter < min_allowed_iter:
+            _unlink_pair(jp, npz_p)
+            stats["stale_pruned"] += 1
+            continue
+        pending.append((mtime_ns, jp.name, jp, npz_p, sz_total))
+
+    # Oldest first so space eviction always drops the oldest pending chunk cleanly
+    pending.sort(key=lambda item: (item[0], item[1]))
+    total_bytes = sum(item[4] for item in pending)
+    eff_max_bytes = max(0, int(max_pending_bytes))
+    eff_min_free = max(0, int(min_free_disk_bytes))
+
+    while pending:
+        over_cap = eff_max_bytes > 0 and total_bytes > eff_max_bytes
+        low_free = False
+        if eff_min_free > 0:
+            try:
+                low_free = int(shutil.disk_usage(chunks_dir).free) < eff_min_free
+            except OSError:
+                low_free = False
+        if not over_cap and not low_free:
+            break
+        _mt, _name, jp, npz_p, sz = pending.pop(0)
+        _unlink_pair(jp, npz_p)
+        total_bytes = max(0, total_bytes - sz)
+        stats["evicted_for_space"] += 1
+
+    stats["remaining_chunks"] = len(pending)
+    stats["remaining_bytes"] = int(total_bytes)
+    return stats
 
 
 def _prune_old_hot_reload_ckpts(
@@ -2448,6 +2573,9 @@ def run_streaming_actor(
     flush_decisions: int = DEFAULT_STREAM_FLUSH_DECISIONS,
     flush_sec: float = DEFAULT_STREAM_FLUSH_SEC,
     max_pending_chunks: int = DEFAULT_MAX_PENDING_CHUNKS,
+    max_policy_lag: int = DEFAULT_MAX_POLICY_LAG,
+    max_pending_bytes: int = DEFAULT_MAX_PENDING_BYTES,
+    min_free_disk_bytes: int = DEFAULT_MIN_WORKER_FREE_BYTES,
     backpressure_sleep_sec: float = 0.5,
     max_games: int = 0,
     enforce_physical_cap: bool = True,
@@ -2499,6 +2627,9 @@ def run_streaming_actor(
     eff_flush_decisions = max(1, int(flush_decisions))
     eff_flush_sec = max(0.05, float(flush_sec))
     eff_max_pending_chunks = max(0, int(max_pending_chunks))
+    eff_max_policy_lag = int(max_policy_lag)
+    eff_max_pending_bytes = max(0, int(max_pending_bytes))
+    eff_min_free_bytes = max(0, int(min_free_disk_bytes))
     eff_bp_sleep = max(0.01, float(backpressure_sleep_sec))
     eff_max_games = max(0, int(max_games))
     eff_group_k = max(1, int(group_k))
@@ -2570,8 +2701,26 @@ def run_streaming_actor(
     backpressure_waits = 0
     total_decisions = 0
     total_cp_leak = 0
+    stale_chunks_pruned = 0
+    space_chunks_evicted = 0
+    flush_os_errors = 0
     sample_reported = False
-    last_hr_sig: Optional[Tuple[int, str]] = None
+    cur_policy_iter = 0
+    last_hr_sig: Optional[Tuple[int, str, str]] = None
+
+    def _prune_chunks(ref_iter: Optional[int] = None) -> Dict[str, int]:
+        nonlocal stale_chunks_pruned, space_chunks_evicted
+        eff_iter = cur_policy_iter if ref_iter is None else max(cur_policy_iter, int(ref_iter))
+        res = prune_local_stream_chunks(
+            chunks_dir,
+            cur_policy_iter=eff_iter,
+            max_policy_lag=eff_max_policy_lag,
+            max_pending_bytes=eff_max_pending_bytes,
+            min_free_disk_bytes=eff_min_free_bytes,
+        )
+        stale_chunks_pruned += int(res["stale_pruned"])
+        space_chunks_evicted += int(res["evicted_for_space"])
+        return res
 
     def _pending_chunk_count() -> int:
         if eff_max_pending_chunks <= 0 or not chunks_dir.is_dir():
@@ -2603,7 +2752,7 @@ def run_streaming_actor(
         pending_jobs.extend(wave)
 
     def _flush_bucket(p_iter: int) -> Optional[Dict[str, Any]]:
-        nonlocal chunk_seq, total_decisions, total_cp_leak, sample_reported
+        nonlocal chunk_seq, total_decisions, total_cp_leak, sample_reported, flush_os_errors
         bucket = buckets.pop(p_iter, None)
         if not bucket or not bucket["games"]:
             return None
@@ -2615,9 +2764,17 @@ def run_streaming_actor(
         if not b_recs and b_cp_leak == 0:
             return None
 
+        # Always prune stale & over-budget pending chunks BEFORE writing a new chunk!
+        _prune_chunks(max(cur_policy_iter, int(p_iter)))
+        if eff_max_policy_lag >= 0 and int(p_iter) < cur_policy_iter - eff_max_policy_lag and b_cp_leak == 0:
+            return None
+
         seq = chunk_seq
         chunk_seq += 1
-        _persist_cursor()
+        try:
+            _persist_cursor()
+        except OSError as exc:
+            print(f"[fc_online_actor_worker] WARN: cursor persist OSError (continuing): {exc}", flush=True)
         stem = f"chunk_{int(vm_index)}_{seq:06d}"
         npz_path = chunks_dir / f"{stem}.npz"
         json_path = chunks_dir / f"{stem}.json"
@@ -2626,8 +2783,24 @@ def run_streaming_actor(
         npz_path_str = ""
         if b_recs:
             # Atomic commit step 1: write .npz via tmp + os.replace BEFORE .json marker
-            pack_meta = pack_31key_batch_npz(b_recs, npz_path, max_cands=64)
-            npz_path_str = str(npz_path)
+            try:
+                pack_meta = pack_31key_batch_npz(b_recs, npz_path, max_cands=64)
+                npz_path_str = str(npz_path)
+            except OSError as exc:
+                flush_os_errors += 1
+                print(
+                    f"[fc_online_actor_worker] WARN: OSError packing {npz_path.name} "
+                    f"(policy_iter={p_iter}, errno={getattr(exc, 'errno', None)}): {exc}; "
+                    f"pruning pending chunks and continuing cleanly",
+                    flush=True,
+                )
+                try:
+                    if npz_path.exists():
+                        npz_path.unlink()
+                except OSError:
+                    pass
+                _prune_chunks(max(cur_policy_iter, int(p_iter)))
+                return None
 
         chunk_sample = ""
         if bucket.get("sample_fct1_gz") and not sample_reported:
@@ -2720,7 +2893,23 @@ def run_streaming_actor(
             "created_at": time.time(),
         }
         # Atomic commit step 2: write .json marker AFTER .npz is committed
-        _write_json_atomic(json_path, chunk_meta)
+        try:
+            _write_json_atomic(json_path, chunk_meta)
+        except OSError as exc:
+            flush_os_errors += 1
+            print(
+                f"[fc_online_actor_worker] WARN: OSError writing {json_path.name} "
+                f"(errno={getattr(exc, 'errno', None)}): {exc}; cleaning up orphan .npz",
+                flush=True,
+            )
+            for p_clean in (json_path, npz_path):
+                try:
+                    if p_clean.exists():
+                        p_clean.unlink()
+                except OSError:
+                    pass
+            _prune_chunks(max(cur_policy_iter, int(p_iter)))
+            return None
         total_decisions += int(pack_meta["n_samples"])
         flushed_chunks.append(chunk_meta)
         return chunk_meta
@@ -2729,32 +2918,45 @@ def run_streaming_actor(
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=worker_cap) as ex:
             def _submit_up_to_cap() -> None:
-                nonlocal launched_games, last_hr_sig
+                nonlocal launched_games, last_hr_sig, cur_policy_iter
                 while (
                     len(in_flight) < worker_cap
                     and not _stop_requested()
                     and (eff_max_games <= 0 or launched_games < eff_max_games)
                 ):
-                    if eff_max_pending_chunks > 0 and _pending_chunk_count() >= eff_max_pending_chunks:
-                        break
                     hr = resolve_hot_reload_checkpoint(
                         default_ckpt_p,
                         hot_reload_dir=hr_dir,
                         default_mix_spec=mix_spec,
                         sha_cache=sha_cache,
                     )
+                    hr_iter = int(hr["policy_iter"])
                     hr_sig = (
-                        int(hr["policy_iter"]),
+                        hr_iter,
+                        str(hr["ckpt_sha256"]),
                         json.dumps(hr["mix_spec"], sort_keys=True, separators=(",", ":")),
                     )
-                    if last_hr_sig is not None and hr_sig != last_hr_sig:
-                        # Clear queued jobs from prior policy_iter or curriculum mix immediately
-                        pending_jobs.clear()
-                        if hr_dir is not None:
-                            active_ckpts = [Path(str(m["checkpoint"])).name for m in in_flight.values()]
-                            active_ckpts.append(Path(str(hr["checkpoint"])).name)
-                            _prune_old_hot_reload_ckpts(hr_dir, keep_latest=3, protected_names=active_ckpts)
+                    if last_hr_sig is None or hr_sig != last_hr_sig:
+                        cur_policy_iter = hr_iter
+                        if last_hr_sig is not None:
+                            # Clear queued jobs from prior policy_iter, checkpoint, or curriculum mix immediately
+                            pending_jobs.clear()
+                            if hr_dir is not None:
+                                active_ckpts = [Path(str(m["checkpoint"])).name for m in in_flight.values()]
+                                active_ckpts.append(Path(str(hr["checkpoint"])).name)
+                                _prune_old_hot_reload_ckpts(hr_dir, keep_latest=3, protected_names=active_ckpts)
+                        # On every hot-reload (and startup), prune stale & over-budget local chunks!
+                        _prune_chunks(cur_policy_iter)
+                        if eff_max_policy_lag >= 0:
+                            for stale_pi in [
+                                pi for pi in list(buckets.keys()) if pi < cur_policy_iter - eff_max_policy_lag
+                            ]:
+                                b_old = buckets.get(stale_pi)
+                                if b_old and sum(max(0, int(g.get("cp_leak", 0) or 0)) for g in b_old["games"]) == 0:
+                                    buckets.pop(stale_pi, None)
                     last_hr_sig = hr_sig
+                    if eff_max_pending_chunks > 0 and _pending_chunk_count() >= eff_max_pending_chunks:
+                        break
                     if not pending_jobs:
                         _refill_jobs(hr["mix_spec"])
                     job = pending_jobs.pop(0)
@@ -2898,6 +3100,9 @@ def run_streaming_actor(
         "decisions": int(total_decisions),
         "cp_leak": int(total_cp_leak),
         "chunks_flushed": len(flushed_chunks),
+        "stale_chunks_pruned": int(stale_chunks_pruned),
+        "space_chunks_evicted": int(space_chunks_evicted),
+        "flush_os_errors": int(flush_os_errors),
         "chunks_dir": str(chunks_dir),
         "stop_requested": bool(_stop_requested()),
         "engine_profile": eff_profile,
@@ -2928,6 +3133,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_MAX_PENDING_CHUNKS,
         help="Backpressure limit on unpulled .json chunks in chunks/ before pausing new game launches (0 = unlimited)",
+    )
+    ap.add_argument(
+        "--max-policy-lag",
+        type=int,
+        default=DEFAULT_MAX_POLICY_LAG,
+        help="Prune local pending chunks with policy_iter < cur_policy_iter - max_policy_lag on hot-reload & flush (default 2)",
+    )
+    ap.add_argument(
+        "--max-pending-bytes",
+        type=int,
+        default=DEFAULT_MAX_PENDING_BYTES,
+        help="Worker-side pending chunks/ byte cap before evicting oldest pending chunk (default 5 GiB)",
+    )
+    ap.add_argument(
+        "--min-free-disk-bytes",
+        type=int,
+        default=DEFAULT_MIN_WORKER_FREE_BYTES,
+        help="Worker-side free disk reservation floor on chunks/ before evicting oldest pending chunk (default 4 GiB)",
     )
     ap.add_argument("--group-k", type=int, default=4)
     ap.add_argument("--seed-base", type=int, default=DEFAULT_ONLINE_SEED_BASE)
@@ -3009,6 +3232,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             flush_decisions=int(args.flush_decisions),
             flush_sec=float(args.flush_sec),
             max_pending_chunks=int(args.max_pending_chunks),
+            max_policy_lag=int(args.max_policy_lag),
+            max_pending_bytes=int(args.max_pending_bytes),
+            min_free_disk_bytes=int(args.min_free_disk_bytes),
             max_games=int(args.max_games),
         )
         print(json.dumps(summary, separators=(",", ":")), flush=True)
