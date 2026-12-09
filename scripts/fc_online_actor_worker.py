@@ -85,7 +85,19 @@ R6_BASE_SHAPING_MAX_RAW: float = 1.80     # 0.30 * 1.80 = 0.54 scaled max non-Sp
 R6_APOLLO_SCALED: float = 0.04            # +0.04 scaled on confirmed Apollo Program completion
 R6_SS_PART_SCALED: float = 0.05           # Un-shrunk +0.05 scaled per confirmed ss_parts_added (up to 6 parts = +0.30)
 R6_SS_PARTS_CAP_SCALED: float = 0.30      # Max +0.30 scaled for 6 added SS parts
-R6_MAX_SHAPING_SCALED: float = 0.88       # Hard <= 0.88 scaled cap on total non-winning shaping (G_0@T320 win >= 1.5x max loser G_0)
+R6_MAX_SHAPING_SCALED: float = 0.88       # Hard <= 0.88 scaled cap on base + Apollo/SS-parts shaping
+R6_SPACE_TECH_ROCKETRY_SCALED: float = 0.03   # +0.03 scaled once on exact TECH_ROCKETRY acquisition turn
+R6_SPACE_TECH_SS_PART_SCALED: float = 0.025   # +0.025 scaled once per SS-part tech (4 techs -> +0.10; +0.13 total w/ Rocketry)
+R6_SPACE_TECH_CAP_SCALED: float = 0.13        # Max +0.13 scaled across all 5 Space-tech milestones (preserves T500 G_0 win dominance)
+R6_SPACE_TECH_SPECS: Tuple[Tuple[str, str, float], ...] = (
+    ("TECH_ROCKETRY", "rocketry_turn", R6_SPACE_TECH_ROCKETRY_SCALED),
+    ("TECH_ADVANCED_BALLISTICS", "advanced_ballistics_turn", R6_SPACE_TECH_SS_PART_SCALED),
+    ("TECH_SATELLITES", "satellites_turn", R6_SPACE_TECH_SS_PART_SCALED),
+    ("TECH_PARTICLE_PHYSICS", "particle_physics_turn", R6_SPACE_TECH_SS_PART_SCALED),
+    ("TECH_NANOTECHNOLOGY", "nanotechnology_turn", R6_SPACE_TECH_SS_PART_SCALED),
+)
+R6_COMBAT_KD_STEP_SCALED: float = 0.008       # Symmetric +/-0.008 scaled per major-civ non-civilian combat unit kill/loss
+R6_COMBAT_KD_CAP_SCALED: float = 0.10         # Running episode cap [-0.10, +0.10] (preserves T500 worst-case G_0 win dominance)
 R6_CAP_LOSS_PEN_RAW: float = 1.20         # 0.30 * 1.20 = 0.36 scaled capital-loss event penalty
 R6_CITY_LOSS_PEN_SCALED: float = 0.04     # -0.04 scaled per non-capital city drop turn
 R6_CITY_LOSS_PEN_CAP_SCALED: float = 0.16 # max -0.16 scaled total city-drop event penalty
@@ -458,6 +470,103 @@ def _is_siege_keep_all_enabled(
     return prof == "v26_space_conv_r6"
 
 
+def resolve_game_space_telemetry(
+    *,
+    fct1_path: Optional[Path] = None,
+    events_csv: Optional[Path] = None,
+    events_info: Optional[Mapping[str, Any]] = None,
+    summary_info: Optional[Mapping[str, Any]] = None,
+    seat: int = 0,
+    ss_launched: bool = False,
+) -> Dict[str, Any]:
+    """Merge confirmed X-Ray `events.csv` milestones with `.fct1` funnel via `fc_eval.parse_space_telemetry`.
+
+    Prefers confirmed `events.csv` completion (`apollo_done_turn`), delivery (`ss_parts_added`),
+    and Space-tech acquisition turns over inferred `.fct1` picks so completing Apollo with 0
+    Aluminum (`ss_parts_offered == 0`) still receives full Apollo credit.
+    """
+    has_fct1 = bool(fct1_path is not None and Path(fct1_path).is_file())
+    has_ev = bool(events_csv is not None and Path(events_csv).is_file())
+    return fc_eval.parse_space_telemetry(
+        fct1_path=Path(fct1_path) if has_fct1 else None,
+        record_fct1=has_fct1,
+        summary_info=summary_info,
+        events_info=events_info,
+        events_csv=Path(events_csv) if (events_info is None and has_ev) else None,
+        seat=int(seat),
+        ss_launched=bool(ss_launched),
+    )
+
+
+def compute_r6_space_tech_turn_deltas(
+    source: Optional[Mapping[str, Any]],
+    *,
+    cap_loss_turn: Optional[float] = None,
+    official_win: bool = False,
+) -> Tuple[Dict[int, float], float]:
+    """Compute once-per-game R6 Space-tech milestone deltas keyed by exact `tech_acquired` turn.
+
+    Pays `+0.03` for `TECH_ROCKETRY` and `+0.025` for each of the 4 SS-part techs
+    (`TECH_ADVANCED_BALLISTICS`, `TECH_SATELLITES`, `TECH_PARTICLE_PHYSICS`, `TECH_NANOTECHNOLOGY`),
+    capped at `R6_SPACE_TECH_CAP_SCALED` (`+0.13`) and causally gated on capital intact.
+    """
+    if not isinstance(source, Mapping):
+        return {}, 0.0
+    nested = source.get("space_tech_turns") if isinstance(source.get("space_tech_turns"), Mapping) else None
+    deltas: Dict[int, float] = {}
+    total = 0.0
+    for tech_tag, field_key, rew in R6_SPACE_TECH_SPECS:
+        cand_turns: List[int] = []
+        for container in (nested, source):
+            if not isinstance(container, Mapping):
+                continue
+            for key in (tech_tag, tech_tag.lower(), field_key):
+                if key in container:
+                    tv = fc_eval._opt_nonneg_int(container.get(key))
+                    if tv is not None:
+                        cand_turns.append(tv)
+        if not cand_turns:
+            continue
+        t_acq = min(cand_turns)
+        if (not official_win) and cap_loss_turn is not None and float(cap_loss_turn) > 0.0 and float(t_acq) >= float(cap_loss_turn):
+            continue
+        rem = R6_SPACE_TECH_CAP_SCALED - total
+        if rem <= 1e-12:
+            break
+        step = min(float(rew), rem)
+        deltas[t_acq] = deltas.get(t_acq, 0.0) + step
+        total += step
+    return deltas, float(total)
+
+
+def compute_r6_combat_kd_turn_deltas(
+    combat_kd_by_turn: Optional[Mapping[int, int]],
+    *,
+    step: Optional[float] = None,
+    cap: Optional[float] = None,
+) -> Tuple[Dict[int, float], float]:
+    """Compute exact same-turn symmetric major-civ combat K/D shaping running-capped to `[-cap, +cap]`."""
+    if not isinstance(combat_kd_by_turn, Mapping) or not combat_kd_by_turn:
+        return {}, 0.0
+    eff_step = float(R6_COMBAT_KD_STEP_SCALED if step is None else step)
+    eff_cap = max(0.0, float(R6_COMBAT_KD_CAP_SCALED if cap is None else cap))
+    if eff_step <= 0.0 or eff_cap <= 0.0:
+        return {}, 0.0
+    running = 0.0
+    deltas: Dict[int, float] = {}
+    for t_key in sorted(int(k) for k in combat_kd_by_turn.keys()):
+        raw_v = combat_kd_by_turn.get(t_key, combat_kd_by_turn.get(str(t_key), 0))
+        net_u = int(raw_v or 0)
+        if net_u == 0:
+            continue
+        nxt = max(-eff_cap, min(eff_cap, running + float(net_u) * eff_step))
+        d = nxt - running
+        if abs(d) > 1e-12:
+            deltas[t_key] = float(d)
+            running = nxt
+    return deltas, float(running)
+
+
 def compute_deity_v4_monotone_episode_reward_components(g: Mapping[str, Any]) -> Dict[str, float]:
     """Pure-Python strictly monotone survival-first + solvent-empire + victory reward & exact scaled components."""
     r6_event = _is_reward_v6_event_enabled(g)
@@ -589,9 +698,10 @@ def compute_deity_v4_monotone_episode_reward_components(g: Mapping[str, Any]) ->
 
     if r6_event:
         # R6 win-dominant shaping: cap non-Space shaping at 0.54 scaled while keeping ss_parts_added
-        # un-shrunk (+0.05 scaled per added SS part, up to +0.30, +0.04 Apollo -> total <= 0.88 scaled),
-        # restore full un-halved bankruptcy/solvency deterrence (0.30 * r_pen), and preserve discounted
-        # G_0(T320 win) >= 1.5x G_0(max 350-sci T330 loser).
+        # un-shrunk (+0.05 scaled per added SS part, up to +0.30, +0.04 Apollo -> <= 0.88 scaled),
+        # add bounded causal Space-tech milestones (<= +0.13) + symmetric major-civ combat K/D
+        # ([-0.10, +0.10]), restore full un-halved bankruptcy/solvency deterrence (0.30 * r_pen),
+        # and guarantee discounted G_0(T500 win) > G_0(worst-case loser).
         r_emp_nonspace = r_emp - r_space
         base_shaping_raw = min(R6_BASE_SHAPING_MAX_RAW, R6_SHAPING_SCALE * (r_surv_pos + r_emp_nonspace + r_solv))
         base_shaping_scaled = 0.30 * base_shaping_raw
@@ -600,7 +710,15 @@ def compute_deity_v4_monotone_episode_reward_components(g: Mapping[str, Any]) ->
         )
         if cap_lost and not official_win:
             space_scaled *= 0.25
-        shaping_scaled = min(R6_MAX_SHAPING_SCALED, base_shaping_scaled + space_scaled)
+        _st_deltas, space_tech_scaled = compute_r6_space_tech_turn_deltas(
+            g,
+            cap_loss_turn=cap_loss_t if cap_lost else None,
+            official_win=official_win,
+        )
+        _kd_deltas, combat_kd_scaled = compute_r6_combat_kd_turn_deltas(
+            g.get("combat_kd_by_turn"),
+        )
+        shaping_scaled = min(R6_MAX_SHAPING_SCALED, base_shaping_scaled + space_scaled) + space_tech_scaled + combat_kd_scaled
         cap_loss_scaled = 0.30 * r_cap_pen
         cities_lost = int(g.get("cities_lost", 0) or 0)
         noncap_lost = max(0, cities_lost - (1 if cap_lost else 0))
@@ -620,6 +738,8 @@ def compute_deity_v4_monotone_episode_reward_components(g: Mapping[str, Any]) ->
             "shaping_total": float(shaping_scaled),
             "cap_loss_event": float(cap_loss_scaled),
             "space_shaping": float(space_scaled),
+            "space_tech_shaping": float(space_tech_scaled),
+            "combat_kd_shaping": float(combat_kd_scaled),
             "penalties": float(penalties_scaled),
         }
 
@@ -641,6 +761,8 @@ def compute_deity_v4_monotone_episode_reward_components(g: Mapping[str, Any]) ->
         "shaping_total": float(shaping_scaled),
         "cap_loss_event": float(cap_loss_scaled),
         "space_shaping": float(space_scaled),
+        "space_tech_shaping": 0.0,
+        "combat_kd_shaping": 0.0,
         "penalties": float(penalties_scaled),
     }
 
@@ -656,8 +778,12 @@ def compute_causal_deity_v4_turn_rewards(
     *,
     seat_rows: Optional[Mapping[int, Mapping[str, Any]]] = None,
     summary_csv: Optional[Path] = None,
+    events_csv: Optional[Path] = None,
     seat: int = 0,
     cap_loss_turn: Optional[int] = None,
+    space_tech_turns: Optional[Mapping[str, Any]] = None,
+    combat_kd_by_turn: Optional[Mapping[int, int]] = None,
+    official_win: bool = False,
     reward_v6_event: Optional[bool] = None,
     gamma_turn: float = DEFAULT_GAMMA_TURN,
     diag_out: Optional[Dict[str, Any]] = None,
@@ -669,7 +795,11 @@ def compute_causal_deity_v4_turn_rewards(
       or nearest recorded turn `<= cap_loss_turn` / first recorded turn `>= cap_loss_turn`), NOT
       dumped onto `end_turn` 150-180 turns later.
     - Applies `-0.04` scaled on turns where own city count drops (`cities[t] < cities[t-1]`, capped at `-0.16`).
-    - Terminal remainder `r_tot - sum_inter` automatically subtracts all already-paid event penalties
+    - Pays once-per-game Space-tech milestones (`+0.03` Rocketry, `+0.025` per SS-part tech, capped at `+0.13`)
+      on each exact `tech_acquired` turn.
+    - Pays symmetric major-civ non-civilian combat K/D shaping (`+/-0.008` per unit, running-capped to
+      `[-0.10, +0.10]`) on exact `unit_killed` turns.
+    - Terminal remainder `r_tot - sum_inter` automatically subtracts all already-paid event impulses
       so `sum(turn_r.values()) == r_tot` with zero double-counting.
     """
     r6_event = bool(reward_v6_event) if reward_v6_event is not None else _is_reward_v6_event_enabled()
@@ -725,7 +855,32 @@ def compute_causal_deity_v4_turn_rewards(
         idx_cap = bisect.bisect_right(uniq_t, cap_t_int) - 1
         cap_pen_turn = uniq_t[idx_cap] if idx_cap >= 0 else uniq_t[0]
 
-    turn_r: Dict[int, float] = {uniq_t[0]: 0.0}
+    event_turn_deltas: Dict[int, float] = {}
+    st_total_paid = 0.0
+    kd_total_paid = 0.0
+    if r6_event:
+        eff_st_src = space_tech_turns
+        eff_kd_src = combat_kd_by_turn
+        if events_csv is not None and Path(events_csv).is_file() and (eff_st_src is None or eff_kd_src is None):
+            ev_parsed = fc_eval.parse_events_csv(Path(events_csv), seat=int(seat))
+            if eff_st_src is None:
+                eff_st_src = ev_parsed.get("space")
+            if eff_kd_src is None:
+                eff_kd_src = ev_parsed.get("major_combat_kd_by_turn")
+        st_deltas, st_total_paid = compute_r6_space_tech_turn_deltas(
+            eff_st_src,
+            cap_loss_turn=cap_t_int,
+            official_win=bool(official_win),
+        )
+        kd_deltas, kd_total_paid = compute_r6_combat_kd_turn_deltas(eff_kd_src)
+        for src_deltas in (st_deltas, kd_deltas):
+            for ev_t, delta_v in src_deltas.items():
+                idx_ev = bisect.bisect_right(uniq_t, int(ev_t)) - 1
+                target_t = uniq_t[idx_ev] if idx_ev >= 0 else uniq_t[0]
+                if target_t < uniq_t[-1]:
+                    event_turn_deltas[target_t] = event_turn_deltas.get(target_t, 0.0) + float(delta_v)
+
+    turn_r: Dict[int, float] = {uniq_t[0]: float(event_turn_deltas.get(uniq_t[0], 0.0))}
     if r6_event and cap_pen_turn is not None and cap_pen_turn == uniq_t[0]:
         turn_r[uniq_t[0]] -= 0.30 * R6_CAP_LOSS_PEN_RAW
 
@@ -746,7 +901,7 @@ def compute_causal_deity_v4_turn_rewards(
     hap_step_pen = 0.0009
 
     for t_val in uniq_t[1:-1]:
-        r_t = 0.0
+        r_t = float(event_turn_deltas.get(t_val, 0.0))
         row = rows_by_t.get(t_val)
         cap_intact_t = (cap_pen_turn is None) or (t_val < cap_pen_turn)
         if row is not None:
@@ -790,6 +945,8 @@ def compute_causal_deity_v4_turn_rewards(
     sum_inter = sum(turn_r[t_val] for t_val in uniq_t[:-1])
     turn_r[uniq_t[-1]] = float(r_tot - sum_inter)
     if diag_out is not None:
+        diag_out["space_tech_shaping"] = float(st_total_paid)
+        diag_out["combat_kd_shaping"] = float(kd_total_paid)
         if cap_t_int is None:
             diag_out.update({"cap_loss_pen_turn": None, "cap_loss_on_capture_turn": None})
         elif r6_event:
@@ -1864,7 +2021,6 @@ def run_one_game_job(
             "capital_recapture_turns": [],
             "capital_held_by_turn": {},
         }
-        sp_info = fc_eval.parse_fct1_space_funnel(fct1, seat=0) if fct1.is_file() else {}
 
         snaps = s_info.get("snapshots", {})
         t50 = snaps.get("t50", {})
@@ -1897,6 +2053,21 @@ def run_one_game_job(
         nt_win = bool(official_win and vtype not in ("TIME", "NONE", "", "CUTOFF"))
         time_win = bool(official_win and vtype == "TIME")
         seat_dows = int(e_info.get("seat_dows", 0) or 0)
+
+        sp_info = resolve_game_space_telemetry(
+            fct1_path=fct1 if fct1.is_file() else None,
+            events_csv=ev if ev.is_file() else None,
+            events_info=e_info if e_info else None,
+            summary_info=s_info if s_info else None,
+            seat=0,
+            ss_launched=bool(official_win and vtype == "SPACE"),
+        )
+        space_tech_turns = dict(sp_info.get("space_tech_turns") or {})
+        combat_kd_by_turn = dict(
+            e_info.get("major_combat_kd_by_turn")
+            or (e_info.get("xray") or {}).get("major_combat_kd_by_turn")
+            or {}
+        )
 
         ss_parts_picked = int(sp_info.get("ss_parts_picked", 0) or 0)
         ss_parts_added = int(sp_info.get("ss_parts_added", 0) or 0)
@@ -1933,6 +2104,8 @@ def run_one_game_job(
             "cities_captured": int(e_info.get("cities_captured", 0) or 0),
             "cities_lost": int(e_info.get("cities_lost", 0) or 0),
             "apollo_done_turn": sp_info.get("apollo_done_turn"),
+            "space_tech_turns": space_tech_turns,
+            "combat_kd_by_turn": combat_kd_by_turn,
             "ss_parts_picked": ss_parts,
             "ss_parts_added": ss_parts_added,
             "bankrupt_turns": bkr,
@@ -1999,6 +2172,9 @@ def run_one_game_job(
                     r_tot,
                     summary_csv=sc,
                     cap_loss_turn=first_cap_loss_turn if cap_lost else None,
+                    space_tech_turns=space_tech_turns,
+                    combat_kd_by_turn=combat_kd_by_turn,
+                    official_win=official_win,
                     reward_v6_event=eff_r6,
                     gamma_turn=float(gamma_turn),
                     diag_out=turn_r_diag,
@@ -2053,6 +2229,8 @@ def run_one_game_job(
                 "shaping_total": float(reward_comps["shaping_total"]),
                 "cap_loss_event": float(reward_comps["cap_loss_event"]),
                 "space_shaping": float(reward_comps["space_shaping"]),
+                "space_tech_shaping": float(reward_comps.get("space_tech_shaping", 0.0)),
+                "combat_kd_shaping": float(reward_comps.get("combat_kd_shaping", 0.0)),
             },
             "sub_counts": sub_counts,
             "unit_orders_eligible_total": int(retention_stats.get("unit_orders_eligible_total", 0) or 0) if "retention_stats" in locals() else 0,

@@ -143,10 +143,22 @@ inline void OnWorldEntityDeadBridge(int seat, int entityId, int entityNs) {
     }
 }
 
+inline void OnWorldCombatResolvedBridge(int seat) {
+    CivFCNet::WorldEncodeCache& cache = CivFCNet::FullControlNetRuntime::Instance().SeatCache(seat);
+    cache.MarkDirty(CivFCNet::DIRTY_UNIT_KILL_SPAWN);
+    if (cache.IsDirty() && seat >= 0 && seat < MAX_MAJOR_CIVS) {
+        CvPlayer& kP = GET_PLAYER(static_cast<PlayerTypes>(seat));
+        if (kP.isAlive()) {
+            RefreshWorldSnapshotAndEncode(kP, false, false);
+        }
+    }
+}
+
 inline void RefreshWorldSnapshotAndEncode(CvPlayer& kPlayer, bool isNewTurn, bool forceExtract) {
     static bool s_cacheHooksWired = false;
     if (!s_cacheHooksWired) {
         RegisterWorldCacheHooks(&OnWorldUnitMovedBridge, &OnWorldEntityDeadBridge);
+        RegisterWorldCombatHook(&OnWorldCombatResolvedBridge);
         s_cacheHooksWired = true;
     }
     CivFCNet::FullControlNetRuntime& rt = CivFCNet::FullControlNetRuntime::Instance();

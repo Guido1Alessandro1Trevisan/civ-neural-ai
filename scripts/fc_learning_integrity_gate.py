@@ -585,7 +585,11 @@ def _call_turn_rewards_compat(
     r_tot: float,
     *,
     seat_rows: Optional[Mapping[int, Mapping[str, Any]]] = None,
+    events_csv: Optional[Path] = None,
     cap_loss_turn: Optional[int] = None,
+    space_tech_turns: Optional[Mapping[str, Any]] = None,
+    combat_kd_by_turn: Optional[Mapping[int, int]] = None,
+    official_win: Optional[bool] = None,
     reward_v6_event: Optional[bool] = None,
     gamma_turn: float = DEFAULT_GAMMA_TURN,
     diag_out: Optional[Dict[str, Any]] = None,
@@ -598,8 +602,16 @@ def _call_turn_rewards_compat(
     kwargs: Dict[str, Any] = {}
     if seat_rows is not None and ("seat_rows" in params or has_var_kw):
         kwargs["seat_rows"] = seat_rows
+    if events_csv is not None and ("events_csv" in params or has_var_kw):
+        kwargs["events_csv"] = events_csv
     if cap_loss_turn is not None and ("cap_loss_turn" in params or has_var_kw):
         kwargs["cap_loss_turn"] = cap_loss_turn
+    if space_tech_turns is not None and ("space_tech_turns" in params or has_var_kw):
+        kwargs["space_tech_turns"] = space_tech_turns
+    if combat_kd_by_turn is not None and ("combat_kd_by_turn" in params or has_var_kw):
+        kwargs["combat_kd_by_turn"] = combat_kd_by_turn
+    if official_win is not None and ("official_win" in params or has_var_kw):
+        kwargs["official_win"] = official_win
     if reward_v6_event is not None and ("reward_v6_event" in params or has_var_kw):
         kwargs["reward_v6_event"] = reward_v6_event
     if "gamma_turn" in params or has_var_kw:
@@ -607,6 +619,36 @@ def _call_turn_rewards_compat(
     if diag_out is not None and ("diag_out" in params or has_var_kw):
         kwargs["diag_out"] = diag_out
     return fn(turns, r_tot, **kwargs)
+
+
+def build_apollo_zero_aluminum_fct1_bytes(l_world: int = 64) -> bytes:
+    """Build a synthetic varlen `.fct1` where Apollo is offered & picked, with `ss_parts_offered == 0` (0 Aluminum)."""
+    hdr = bm._HDR.pack(
+        bm.FCT1_MAGIC,
+        bm.FCT1_VERSION,
+        bm.D_WORLD_IN,
+        bm.D_CAND_IN,
+        bm.FCT1_DTYPE_FP16,
+        FCT1_FLAG_VARLEN_WORLD,
+    )
+    chunks: List[bytes] = [hdr]
+    chunks.append(_pack_world_frame(w_epoch=1, turn=240, l_world=l_world, is_varlen=True))
+    cf_apollo = np.zeros((3, bm.D_CAND_IN), dtype=np.float16)
+    cf_apollo[1, 12] = np.float16(1.0)
+    chunks.append(
+        _pack_decision_frame(
+            turn=240,
+            w_epoch=1,
+            sub_id=1,
+            cand_verbs=[1, 6, 2],
+            cand_ptrs=[0, 1, 2],
+            cand_feats=cf_apollo,
+            chosen_idx=1,
+            is_varlen=True,
+        )
+    )
+    chunks.append(_pack_outcome_frame(turn=280, winner=1))
+    return b"".join(chunks)
 
 
 def _has_r6_support() -> bool:
@@ -879,6 +921,347 @@ def check_reward_dominance_and_credit_assignment() -> Dict[str, Any]:
                 f"R6 post-cap-loss intermediate turns received positive survival shaping: max={post_cap_surv_leak:.6f}"
             )
 
+    # --- 3d: Worst-case T=500 discounted G_0 win dominance (max shaping + max Space-tech + max K/D cap) ---
+    g0_t500_nt_win: Optional[float] = None
+    g0_t500_time_win: Optional[float] = None
+    g0_t500_pure_time_win: Optional[float] = None
+    g0_t500_worst_loser: Optional[float] = None
+    g0_t500_worst_loser_adv: Optional[float] = None
+    apollo_zero_al_turn: Optional[int] = None
+    apollo_zero_al_delta: Optional[float] = None
+    barb_civ_kd_shaping: Optional[float] = None
+    major_kill_turn_delta: Optional[float] = None
+    major_loss_turn_delta: Optional[float] = None
+    space_tech_total_paid: Optional[float] = None
+    if r6_active:
+        t500_turns = list(range(0, 501))
+        t500_dense_rows = {
+            t: {
+                "turn": t,
+                "player": 0,
+                "alive": 1,
+                "cities": min(8, 1 + t // 25),
+                "population": min(180, 1 + t // 2),
+                "science": min(600.0, 4.0 + 2.0 * t),
+                "production": min(300.0, 4.0 + float(t)),
+                "techs": min(80, 1 + t // 4),
+                "workers": min(6, t // 20),
+                "military_might": min(400.0, 10.0 + float(t)),
+                "gold": 500.0,
+                "gold_per_turn": 40.0,
+                "happiness": 15.0,
+            }
+            for t in t500_turns
+        }
+        t500_modest_rows = {
+            t: {
+                "turn": t,
+                "player": 0,
+                "alive": 1,
+                "cities": min(4, 1 + t // 60),
+                "population": min(60, 1 + t // 5),
+                "science": min(150.0, 4.0 + 0.5 * t),
+                "production": min(90.0, 4.0 + 0.25 * t),
+                "techs": min(55, 1 + t // 6),
+                "workers": min(3, t // 40),
+                "military_might": min(120.0, 10.0 + float(t) / 3.0),
+                "gold": 50.0,
+                "gold_per_turn": 2.0,
+                "happiness": 2.0,
+            }
+            for t in t500_turns
+        }
+        all5_techs_early = {
+            "TECH_ROCKETRY": 180,
+            "TECH_ADVANCED_BALLISTICS": 195,
+            "TECH_SATELLITES": 205,
+            "TECH_PARTICLE_PHYSICS": 215,
+            "TECH_NANOTECHNOLOGY": 225,
+        }
+        all5_techs_adv = {k: 1 for k in all5_techs_early}
+        max_kd_early = {10: 10, 20: 10}  # 20 major-civ combat kills -> hits +cap early
+        max_kd_adv = {1: 25}
+
+        worst_loser_t500: Dict[str, Any] = {
+            "end_turn": 500,
+            "cap_lost": False,
+            "cap_loss_turn": None,
+            "term_alive": True,
+            "alive_t50": True,
+            "alive_t100": True,
+            "alive_t150": True,
+            "alive_t200": True,
+            "t50_mil": 6,
+            "t50_cities": 4,
+            "t100_mil": 12,
+            "t100_workers": 4,
+            "t100_cities": 6,
+            "t200_sci": 350.0,
+            "cities_captured": 3,
+            "cities_lost": 0,
+            "apollo_done_turn": 230,
+            "ss_parts_picked": 6,
+            "ss_parts_added": 6,
+            "space_tech_turns": all5_techs_early,
+            "combat_kd_by_turn": max_kd_early,
+            "bankrupt_turns": 0,
+            "unhappy_turns": 0,
+            "official_win": False,
+            "non_time_win": False,
+            "reward_v5_surv": True,
+            "reward_v6_event": True,
+        }
+        t500_nt_win_game: Dict[str, Any] = {
+            "end_turn": 500,
+            "cap_lost": False,
+            "cap_loss_turn": None,
+            "term_alive": True,
+            "alive_t50": True,
+            "alive_t100": True,
+            "alive_t150": True,
+            "alive_t200": True,
+            "t200_sci": 80.0,
+            "bankrupt_turns": 40,
+            "unhappy_turns": 0,
+            "official_win": True,
+            "non_time_win": True,
+            "reward_v5_surv": True,
+            "reward_v6_event": True,
+        }
+        t500_time_win_game = {**t500_nt_win_game, "non_time_win": False}
+
+        c_wl = worker.compute_deity_v4_monotone_episode_reward_components(worst_loser_t500)
+        c_nt500 = worker.compute_deity_v4_monotone_episode_reward_components(t500_nt_win_game)
+        c_time500 = worker.compute_deity_v4_monotone_episode_reward_components(t500_time_win_game)
+
+        tr_wl = _call_turn_rewards_compat(
+            t500_turns,
+            float(c_wl["total"]),
+            seat_rows=t500_dense_rows,
+            space_tech_turns=all5_techs_early,
+            combat_kd_by_turn=max_kd_early,
+            reward_v6_event=True,
+            gamma_turn=gamma,
+        )
+        tr_wl_adv = _call_turn_rewards_compat(
+            t500_turns,
+            float(c_wl["total"]),
+            seat_rows=t500_dense_rows,
+            space_tech_turns=all5_techs_adv,
+            combat_kd_by_turn=max_kd_adv,
+            reward_v6_event=True,
+            gamma_turn=gamma,
+        )
+        tr_nt500 = _call_turn_rewards_compat(
+            t500_turns,
+            float(c_nt500["total"]),
+            seat_rows=t500_modest_rows,
+            official_win=True,
+            reward_v6_event=True,
+            gamma_turn=gamma,
+        )
+        tr_time500 = _call_turn_rewards_compat(
+            t500_turns,
+            float(c_time500["total"]),
+            seat_rows=t500_modest_rows,
+            official_win=True,
+            reward_v6_event=True,
+            gamma_turn=gamma,
+        )
+        g0_t500_worst_loser = _discounted_return_g0(tr_wl, t500_turns, gamma=gamma)
+        g0_t500_worst_loser_adv = _discounted_return_g0(tr_wl_adv, t500_turns, gamma=gamma)
+        g0_t500_nt_win = _discounted_return_g0(tr_nt500, t500_turns, gamma=gamma)
+        g0_t500_time_win = _discounted_return_g0(tr_time500, t500_turns, gamma=gamma)
+        # Theoretical absolute floor: pure TIME win bonus discounted gamma^500 with zero intermediate shaping
+        g0_t500_pure_time_win = float(c_time500["win_bonus"]) * (gamma ** 500)
+
+        if abs(sum(tr_wl.values()) - float(c_wl["total"])) > 1e-6:
+            reasons.append(
+                f"T500 worst-case loser turn reward conservation error: "
+                f"sum={sum(tr_wl.values()):.6f} != r_tot={float(c_wl['total']):.6f}"
+            )
+        if not (g0_t500_nt_win > g0_t500_worst_loser_adv):
+            reasons.append(
+                f"T500 discounted NT-win dominance violated (gamma={gamma}): "
+                f"G0(T500 NT win)={g0_t500_nt_win:.4f} <= G0(T500 worst loser adv)={g0_t500_worst_loser_adv:.4f}"
+            )
+        if not (g0_t500_time_win > g0_t500_worst_loser_adv):
+            reasons.append(
+                f"T500 discounted TIME-win dominance violated (gamma={gamma}): "
+                f"G0(T500 TIME win)={g0_t500_time_win:.4f} <= G0(T500 worst loser adv)={g0_t500_worst_loser_adv:.4f}"
+            )
+        if not (g0_t500_pure_time_win > g0_t500_worst_loser_adv):
+            reasons.append(
+                f"T500 pure zero-shaping TIME-win floor violated (gamma={gamma}): "
+                f"G0(T500 pure TIME floor)={g0_t500_pure_time_win:.4f} <= "
+                f"G0(T500 worst loser adv)={g0_t500_worst_loser_adv:.4f}"
+            )
+
+        # --- 3e: Apollo 0-Aluminum X-Ray events.csv merge + Space-tech & Combat K/D causality ---
+        with tempfile.TemporaryDirectory(prefix="fc_gate1_r6_events_") as tmpdir:
+            tmp = Path(tmpdir)
+            zero_al_fct1 = tmp / "apollo_zero_al.fct1"
+            zero_al_fct1.write_bytes(build_apollo_zero_aluminum_fct1_bytes(l_world=64))
+            ev_csv = tmp / "events.csv"
+            ev_rows = [
+                "turn,type,a,a_civ,b,b_civ,detail",
+                # Barbarian kill & loss -> MUST get 0.0 K/D shaping
+                "20,unit_killed,0,Poland,63,Barbarian,land|UNITCLASS_WARRIOR|embarked=0",
+                "22,unit_killed,63,Barbarian,0,Poland,land|UNITCLASS_ARCHER|embarked=0",
+                # City-state kill -> MUST get 0.0 K/D shaping
+                "24,unit_killed,0,Poland,25,Geneva,land|UNITCLASS_SPEARMAN|embarked=0",
+                # Civilian kills against major civ -> MUST get 0.0 K/D shaping
+                "25,unit_killed,0,Poland,2,Korea,land|UNITCLASS_WORKER|embarked=0",
+                "26,unit_killed,0,Poland,2,Korea,land|UNITCLASS_SETTLER|embarked=0",
+                "27,unit_killed,0,Poland,2,Korea,land|UNITCLASS_SCIENTIST|embarked=0",
+                "28,unit_killed,0,Poland,2,Korea,land|UNITCLASS_GREAT_GENERAL|embarked=0",
+                "29,unit_killed,0,Poland,2,Korea,land|UNITCLASS_CARAVAN|embarked=0",
+                "30,unit_killed,0,Poland,2,Korea,naval|UNITCLASS_CARGO_SHIP|embarked=0",
+                "31,unit_killed,0,Poland,2,Korea,land|UNITCLASS_MISSIONARY|embarked=0",
+                "32,unit_killed,0,Poland,2,Korea,naval|UNITCLASS_WORKBOAT|embarked=0",
+                "33,unit_killed,0,Poland,2,Korea,land|UNITCLASS_SS_BOOSTER|embarked=0",
+                # Major-civ combat unit kill (+0.008 on T50) and loss (-0.008 on T60)
+                "50,unit_killed,0,Poland,2,Korea,land|UNITCLASS_ARCHER|embarked=0",
+                "60,unit_killed,2,Korea,0,Poland,land|UNITCLASS_SPEARMAN|embarked=0",
+                # Rival seat 1 Apollo & Rocketry -> MUST be ignored for seat 0
+                "190,tech,1,Korea,-1,-,TECH_ROCKETRY",
+                "230,project,1,Korea,-1,-,PROJECT_APOLLO_PROGRAM|count=1",
+                # Seat 0 Space techs (Rocketry duplicated on T201 to test paid-once deduplication)
+                "200,tech,0,Poland,-1,-,TECH_ROCKETRY",
+                "201,tech,0,Poland,-1,-,TECH_ROCKETRY",
+                "210,tech,0,Poland,-1,-,TECH_ADVANCED_BALLISTICS",
+                "220,tech,0,Poland,-1,-,TECH_SATELLITES",
+                "225,tech,0,Poland,-1,-,TECH_ECOLOGY",
+                "230,tech,0,Poland,-1,-,TECH_PARTICLE_PHYSICS",
+                "240,tech,0,Poland,-1,-,TECH_NANOTECHNOLOGY",
+                # Confirmed Apollo completion at T255 with 0 Aluminum (ss_parts_offered == 0 in .fct1)
+                "255,project,0,Poland,-1,-,PROJECT_APOLLO_PROGRAM|count=1",
+            ]
+            ev_csv.write_text("\n".join(ev_rows) + "\n", encoding="utf-8")
+
+            # Verify Apollo 0-Aluminum fix through production worker.resolve_game_space_telemetry
+            sp_merged = worker.resolve_game_space_telemetry(
+                fct1_path=zero_al_fct1,
+                events_csv=ev_csv,
+                seat=0,
+            )
+            apollo_zero_al_turn = sp_merged.get("apollo_done_turn")
+            if apollo_zero_al_turn != 255:
+                reasons.append(
+                    f"Apollo 0-Aluminum merge failed: resolved apollo_done_turn={apollo_zero_al_turn!r} != 255 "
+                    f"(ss_parts_offered={sp_merged.get('ss_parts_offered')})"
+                )
+            base_ap_g: Dict[str, Any] = {
+                "end_turn": 280,
+                "cap_lost": False,
+                "term_alive": True,
+                "alive_t50": True,
+                "alive_t100": True,
+                "alive_t150": True,
+                "alive_t200": True,
+                "t200_sci": 220.0,
+                "ss_parts_added": 0,
+                "official_win": False,
+                "non_time_win": False,
+                "reward_v6_event": True,
+            }
+            c_no_ap = worker.compute_deity_v4_monotone_episode_reward_components({**base_ap_g, "apollo_done_turn": None})
+            c_with_ap = worker.compute_deity_v4_monotone_episode_reward_components(
+                {**base_ap_g, "apollo_done_turn": apollo_zero_al_turn}
+            )
+            apollo_zero_al_delta = float(c_with_ap["space_shaping"] - c_no_ap["space_shaping"])
+            expected_ap = float(getattr(worker, "R6_APOLLO_SCALED", 0.04))
+            if apollo_zero_al_delta < expected_ap - 1e-6:
+                reasons.append(
+                    f"Apollo 0-Aluminum reward missing: space_shaping delta={apollo_zero_al_delta:.6f} < {expected_ap:.6f}"
+                )
+
+            # Verify Barbarian + Civilian filtering (isolated CSV containing ONLY barbarians & civilians)
+            ev_bc_csv = tmp / "events_barb_civ.csv"
+            ev_bc_csv.write_text("\n".join(ev_rows[:13]) + "\n", encoding="utf-8")
+            parsed_bc = fc_eval.parse_events_csv(ev_bc_csv, seat=0)
+            kd_bc_map = parsed_bc.get("major_combat_kd_by_turn") or {}
+            _, barb_civ_kd_shaping = worker.compute_r6_combat_kd_turn_deltas(kd_bc_map)
+            if abs(barb_civ_kd_shaping) > 1e-9 or kd_bc_map:
+                reasons.append(
+                    f"Barbarian/civilian unit_killed leaked into K/D shaping: "
+                    f"shaping={barb_civ_kd_shaping:.6f}, map={kd_bc_map}"
+                )
+
+            # Verify exact same-turn symmetric +0.008 / -0.008 & once-per-game Space-tech turns
+            parsed_full = fc_eval.parse_events_csv(ev_csv, seat=0)
+            kd_full_map = parsed_full.get("major_combat_kd_by_turn") or {}
+            st_full_map = sp_merged.get("space_tech_turns") or {}
+            if sp_merged.get("ecology_turn") != 225:
+                reasons.append(f"TECH_ECOLOGY telemetry missing: ecology_turn={sp_merged.get('ecology_turn')!r} != 225")
+
+            flat_t = list(range(0, 261))
+            flat_row = {
+                "cities": 3, "population": 20, "science": 50.0, "production": 30.0,
+                "techs": 20, "workers": 2, "military_might": 60.0, "alive": 1,
+                "gold": 100.0, "gold_per_turn": 10.0, "happiness": 6.0,
+            }
+            flat_rows = {t: flat_row for t in flat_t}
+            c_ev = worker.compute_deity_v4_monotone_episode_reward_components(
+                {**base_ap_g, "apollo_done_turn": apollo_zero_al_turn, "space_tech_turns": st_full_map, "combat_kd_by_turn": kd_full_map}
+            )
+            c_base_ev = worker.compute_deity_v4_monotone_episode_reward_components(
+                {**base_ap_g, "apollo_done_turn": apollo_zero_al_turn}
+            )
+            space_tech_total_paid = float(c_ev.get("space_tech_shaping", 0.0))
+            expected_st_tot = float(getattr(worker, "R6_SPACE_TECH_CAP_SCALED", 0.13))
+            if abs(space_tech_total_paid - expected_st_tot) > 1e-6:
+                reasons.append(
+                    f"Space-tech milestone total mismatch: got={space_tech_total_paid:.6f} expected={expected_st_tot:.6f}"
+                )
+
+            tr_ev = _call_turn_rewards_compat(
+                flat_t,
+                float(c_ev["total"]),
+                seat_rows=flat_rows,
+                space_tech_turns=st_full_map,
+                combat_kd_by_turn=kd_full_map,
+                reward_v6_event=True,
+                gamma_turn=gamma,
+            )
+            tr_base_ev = _call_turn_rewards_compat(
+                flat_t,
+                float(c_base_ev["total"]),
+                seat_rows=flat_rows,
+                reward_v6_event=True,
+                gamma_turn=gamma,
+            )
+            kd_step = float(getattr(worker, "R6_COMBAT_KD_STEP_SCALED", 0.008))
+            major_kill_turn_delta = float(tr_ev[50] - tr_base_ev[50])
+            major_loss_turn_delta = float(tr_ev[60] - tr_base_ev[60])
+            if abs(major_kill_turn_delta - kd_step) > 1e-6:
+                reasons.append(
+                    f"Major-civ kill exact-turn delta mismatch at T50: got={major_kill_turn_delta:.6f} != {kd_step:.6f}"
+                )
+            if abs(major_loss_turn_delta + kd_step) > 1e-6:
+                reasons.append(
+                    f"Major-civ loss exact-turn delta mismatch at T60: got={major_loss_turn_delta:.6f} != {-kd_step:.6f}"
+                )
+            # Barbarian/civilian turns (T20, T22, T25..T33) must have exact 0.0 delta
+            for zero_t in (20, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 201, 225):
+                dt_zero = float(tr_ev[zero_t] - tr_base_ev[zero_t])
+                if abs(dt_zero) > 1e-6:
+                    reasons.append(f"Spurious non-zero event reward delta at T{zero_t}: delta={dt_zero:.6f}")
+            # Space-tech exact acquisition turns (T200 Rocketry, T210/220/230/240 SS techs)
+            expected_tech_impulses = {
+                200: float(getattr(worker, "R6_SPACE_TECH_ROCKETRY_SCALED", 0.03)),
+                210: float(getattr(worker, "R6_SPACE_TECH_SS_PART_SCALED", 0.025)),
+                220: float(getattr(worker, "R6_SPACE_TECH_SS_PART_SCALED", 0.025)),
+                230: float(getattr(worker, "R6_SPACE_TECH_SS_PART_SCALED", 0.025)),
+                240: float(getattr(worker, "R6_SPACE_TECH_SS_PART_SCALED", 0.025)),
+            }
+            for tech_t, exp_r in expected_tech_impulses.items():
+                got_r = float(tr_ev[tech_t] - tr_base_ev[tech_t])
+                if abs(got_r - exp_r) > 1e-6:
+                    reasons.append(
+                        f"Space-tech exact-turn delta mismatch at T{tech_t}: got={got_r:.6f} != {exp_r:.6f}"
+                    )
+
     return {
         "ok": len(reasons) == 0,
         "reasons": reasons,
@@ -897,6 +1280,17 @@ def check_reward_dominance_and_credit_assignment() -> Dict[str, Any]:
             "cap_loss_sum_err": cap_sum_err,
             "zombie_milestone_diff": zombie_diff,
             "post_cap_max_step_reward": post_cap_surv_leak,
+            "g0_t500_nt_win": round(g0_t500_nt_win, 6) if g0_t500_nt_win is not None else None,
+            "g0_t500_time_win": round(g0_t500_time_win, 6) if g0_t500_time_win is not None else None,
+            "g0_t500_pure_time_win": round(g0_t500_pure_time_win, 6) if g0_t500_pure_time_win is not None else None,
+            "g0_t500_worst_loser": round(g0_t500_worst_loser, 6) if g0_t500_worst_loser is not None else None,
+            "g0_t500_worst_loser_adv": round(g0_t500_worst_loser_adv, 6) if g0_t500_worst_loser_adv is not None else None,
+            "apollo_zero_al_turn": apollo_zero_al_turn,
+            "apollo_zero_al_delta": round(apollo_zero_al_delta, 6) if apollo_zero_al_delta is not None else None,
+            "barb_civ_kd_shaping": round(barb_civ_kd_shaping, 6) if barb_civ_kd_shaping is not None else None,
+            "major_kill_turn_delta": round(major_kill_turn_delta, 6) if major_kill_turn_delta is not None else None,
+            "major_loss_turn_delta": round(major_loss_turn_delta, 6) if major_loss_turn_delta is not None else None,
+            "space_tech_total_paid": round(space_tech_total_paid, 6) if space_tech_total_paid is not None else None,
         },
     }
 

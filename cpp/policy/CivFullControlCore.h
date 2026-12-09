@@ -161,6 +161,7 @@ enum EmpireFeatIndex {
 // entityNs: 0=any, 1=own_city, 2=own_unit, 3=enemy_unit, 4=enemy_city (prevents cross-namespace ID collisions!)
 typedef void (*WorldEntityMovedFn)(int seat, bool revealedNewEnemy);
 typedef void (*WorldEntityDeadFn)(int seat, int entityId, int entityNs);
+typedef void (*WorldCombatResolvedFn)(int seat);
 
 inline WorldEntityMovedFn& RegisteredWorldMovedHook() {
     static WorldEntityMovedFn s_fn = NULL;
@@ -170,9 +171,16 @@ inline WorldEntityDeadFn& RegisteredWorldDeadHook() {
     static WorldEntityDeadFn s_fn = NULL;
     return s_fn;
 }
+inline WorldCombatResolvedFn& RegisteredWorldCombatHook() {
+    static WorldCombatResolvedFn s_fn = NULL;
+    return s_fn;
+}
 inline void RegisterWorldCacheHooks(WorldEntityMovedFn movedFn, WorldEntityDeadFn deadFn) {
     RegisteredWorldMovedHook() = movedFn;
     RegisteredWorldDeadHook()  = deadFn;
+}
+inline void RegisterWorldCombatHook(WorldCombatResolvedFn combatFn) {
+    RegisteredWorldCombatHook() = combatFn;
 }
 inline void NotifyWorldUnitMoved(PlayerTypes ePlayer, bool revealedNewEnemy = false) {
     WorldEntityMovedFn fn = RegisteredWorldMovedHook();
@@ -181,6 +189,10 @@ inline void NotifyWorldUnitMoved(PlayerTypes ePlayer, bool revealedNewEnemy = fa
 inline void NotifyWorldEntityDead(PlayerTypes ePlayer, int entityId, int entityNs = 0) {
     WorldEntityDeadFn fn = RegisteredWorldDeadHook();
     if (fn != NULL && entityId >= 0) fn(static_cast<int>(ePlayer), entityId, entityNs);
+}
+inline void NotifyWorldCombatResolved(PlayerTypes ePlayer) {
+    WorldCombatResolvedFn fn = RegisteredWorldCombatHook();
+    if (fn != NULL) fn(static_cast<int>(ePlayer));
 }
 
 // ============================================================================

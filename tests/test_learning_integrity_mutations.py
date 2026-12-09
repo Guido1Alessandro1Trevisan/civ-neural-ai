@@ -465,3 +465,304 @@ def test_r6_unhalved_bankruptcy_and_gate1_pass_with_mutation_guard(monkeypatch: 
     assert mut_report["all_ok"] is False
     assert "reward_dominance_and_credit_assignment" in mut_report["failed_checks"]
 
+
+# ============================================================================
+# Wave 7 Tests & Mutations: Apollo 0-Aluminum, Causal Space-Tech & Combat K/D
+# ============================================================================
+
+def test_wave7_apollo_zero_aluminum_gets_reward_and_fct1_only_mutation_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """a) Apollo completion with ss_parts_offered == 0 (0 Aluminum) gets Apollo reward; .fct1-only mutation fails."""
+    fct1_p = tmp_path / "apollo_zero_al.fct1"
+    fct1_p.write_bytes(gate.build_apollo_zero_aluminum_fct1_bytes(l_world=64))
+    ev_p = tmp_path / "events.csv"
+    ev_p.write_text(
+        "\n".join([
+            "turn,type,a,a_civ,b,b_civ,detail",
+            "230,project,1,Korea,-1,-,PROJECT_APOLLO_PROGRAM|count=1",
+            "240,tech,0,Poland,-1,-,TECH_ROCKETRY",
+            "255,project,0,Poland,-1,-,PROJECT_APOLLO_PROGRAM|count=1",
+            "265,ss_part_added,0,Poland,-1,-,PROJECT_SS_COCKPIT|ss_parts_added=1",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    # Raw .fct1 alone misses Apollo completion when ss_parts_offered == 0
+    raw_fct1 = fc_eval.parse_fct1_space_funnel(fct1_p, seat=0)
+    assert raw_fct1["ss_parts_offered"] == 0
+    assert raw_fct1["apollo_done_turn"] is None
+
+    # Production merged telemetry recovers confirmed events.csv Apollo turn (seat-matched) & ss_parts_added
+    merged = worker.resolve_game_space_telemetry(fct1_path=fct1_p, events_csv=ev_p, seat=0)
+    assert merged["ss_parts_offered"] == 0
+    assert merged["apollo_done_turn"] == 255
+    assert merged["ss_parts_added"] == 1
+    assert merged["rocketry_turn"] == 240
+
+    base_g = {
+        "end_turn": 280,
+        "cap_lost": False,
+        "term_alive": True,
+        "alive_t50": True,
+        "alive_t100": True,
+        "alive_t150": True,
+        "alive_t200": True,
+        "t200_sci": 210.0,
+        "ss_parts_added": 0,
+        "official_win": False,
+        "non_time_win": False,
+        "reward_v6_event": True,
+    }
+    c_no_ap = worker.compute_deity_v4_monotone_episode_reward_components({**base_g, "apollo_done_turn": None})
+    c_ap = worker.compute_deity_v4_monotone_episode_reward_components(
+        {**base_g, "apollo_done_turn": merged["apollo_done_turn"]}
+    )
+    assert (c_ap["space_shaping"] - c_no_ap["space_shaping"]) == pytest.approx(worker.R6_APOLLO_SCALED, abs=1e-9)
+    assert (c_ap["total"] - c_no_ap["total"]) == pytest.approx(worker.R6_APOLLO_SCALED, abs=1e-9)
+
+    # Mutation: reverting worker.resolve_game_space_telemetry to .fct1-only MUST fail Gate 1
+    def _buggy_fct1_only_telemetry(
+        *,
+        fct1_path: Optional[Path] = None,
+        seat: int = 0,
+        **_kwargs: Any,
+    ) -> Dict[str, Any]:
+        return fc_eval.parse_fct1_space_funnel(Path(fct1_path), seat=seat) if fct1_path is not None else {}
+
+    monkeypatch.setattr(worker, "resolve_game_space_telemetry", _buggy_fct1_only_telemetry)
+    mut_report = gate.run_gate()
+    assert mut_report["all_ok"] is False
+    assert "reward_dominance_and_credit_assignment" in mut_report["failed_checks"]
+
+
+def test_wave7_barbarian_and_civilian_kills_get_zero_kd_and_barbarian_mutation_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """b) Barbarian kills and civilian kills receive 0.0 K/D shaping; mutating to reward barbarians fails Gate 1."""
+    ev_p = tmp_path / "events_barb_civ.csv"
+    ev_p.write_text(
+        "\n".join([
+            "turn,type,a,a_civ,b,b_civ,detail",
+            # Barbarian kills / losses (by player id 63, by civ name, and by detail flag)
+            "15,unit_killed,0,Poland,63,Barbarian,land|UNITCLASS_WARRIOR|embarked=0",
+            "18,unit_killed,63,Barbarian,0,Poland,land|UNITCLASS_ARCHER|embarked=0",
+            "20,unit_killed,0,Poland,5,Barbarian,land|UNITCLASS_SPEARMAN|embarked=0",
+            "22,unit_killed,0,Poland,2,Korea,land|UNITCLASS_WARRIOR|barbarian=1",
+            # City-state combat (minor civ id >= 22)
+            "24,unit_killed,0,Poland,26,Sidon,land|UNITCLASS_SWORDSMAN|embarked=0",
+            # All civilian & non-combat classes against major civ
+            "25,unit_killed,0,Poland,2,Korea,land|UNITCLASS_WORKER|embarked=0",
+            "26,unit_killed,0,Poland,2,Korea,land|UNITCLASS_SETTLER|embarked=0",
+            "27,unit_killed,0,Poland,2,Korea,land|UNITCLASS_SCIENTIST|embarked=0",
+            "28,unit_killed,0,Poland,2,Korea,land|UNITCLASS_ENGINEER|embarked=0",
+            "29,unit_killed,0,Poland,2,Korea,land|UNITCLASS_GREAT_GENERAL|embarked=0",
+            "30,unit_killed,0,Poland,2,Korea,land|UNITCLASS_GREAT_ADMIRAL|embarked=0",
+            "31,unit_killed,0,Poland,2,Korea,land|UNITCLASS_CARAVAN|embarked=0",
+            "32,unit_killed,0,Poland,2,Korea,naval|UNITCLASS_CARGO_SHIP|embarked=0",
+            "33,unit_killed,0,Poland,2,Korea,land|UNITCLASS_MISSIONARY|embarked=0",
+            "34,unit_killed,0,Poland,2,Korea,land|UNITCLASS_INQUISITOR|embarked=0",
+            "35,unit_killed,0,Poland,2,Korea,naval|UNITCLASS_WORKBOAT|embarked=0",
+            "36,unit_killed,0,Poland,2,Korea,land|UNITCLASS_SS_BOOSTER|embarked=0",
+            "37,unit_killed,0,Poland,2,Korea,land|UNITCLASS_SS_COCKPIT|embarked=0",
+            "38,unit_killed,0,Poland,2,Korea,land|UNITCLASS_ARCHAEOLOGIST|embarked=0",
+            "39,unit_killed,2,Korea,0,Poland,land|UNITCLASS_WORKER|embarked=0",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    parsed = fc_eval.parse_events_csv(ev_p, seat=0)
+    kd_map = parsed["major_combat_kd_by_turn"]
+    assert kd_map == {}
+    deltas, tot = worker.compute_r6_combat_kd_turn_deltas(kd_map)
+    assert deltas == {}
+    assert tot == 0.0
+
+    # Great War Infantry & Great War Bomber are REAL combat units (must NOT be filtered as Great People!)
+    assert fc_eval.classify_major_civ_combat_kill_delta(
+        0, 2, "Poland", "Korea", "land|UNITCLASS_GREAT_WAR_INFANTRY|embarked=0", seat=0
+    ) == 1
+    assert fc_eval.classify_major_civ_combat_kill_delta(
+        2, 0, "Korea", "Poland", "air|UNITCLASS_GREAT_WAR_BOMBER|embarked=0", seat=0
+    ) == -1
+
+    # Mutation: rewarding Barbarian kills MUST be caught by Gate 1
+    orig_classify = fc_eval.classify_major_civ_combat_kill_delta
+
+    def _buggy_reward_barbarians(
+        a_id: int,
+        b_id: int,
+        a_civ: str,
+        b_civ: str,
+        detail: str,
+        *,
+        seat: int = 0,
+        max_major_civs: int = 22,
+    ) -> int:
+        if a_id == seat and b_id == 63:
+            return 1  # BUG: rewards barbarian kills!
+        return orig_classify(a_id, b_id, a_civ, b_civ, detail, seat=seat, max_major_civs=max_major_civs)
+
+    monkeypatch.setattr(fc_eval, "classify_major_civ_combat_kill_delta", _buggy_reward_barbarians)
+    mut_report = gate.run_gate()
+    assert mut_report["all_ok"] is False
+    assert "reward_dominance_and_credit_assignment" in mut_report["failed_checks"]
+
+
+def test_wave7_major_civ_combat_kd_symmetric_exact_turn_and_episode_cap(tmp_path: Path) -> None:
+    """c) Major-civ combat unit kill/loss produces exact same-turn +0.008 / -0.008 credit, bounded by episode cap."""
+    ev_p = tmp_path / "events_major_kd.csv"
+    ev_p.write_text(
+        "\n".join([
+            "turn,type,a,a_civ,b,b_civ,detail",
+            "40,unit_killed,0,Poland,2,Korea,land|UNITCLASS_ARCHER|embarked=0",
+            "45,unit_killed,2,Korea,0,Poland,land|UNITCLASS_SPEARMAN|embarked=0",
+            "50,unit_killed,0,Poland,3,Egypt,naval|UNITCLASS_TRIREME|embarked=0",
+            "50,unit_killed,0,Poland,3,Egypt,land|UNITCLASS_SWORDSMAN|embarked=1",
+            # Rival vs rival -> ignored
+            "55,unit_killed,2,Korea,3,Egypt,land|UNITCLASS_WARRIOR|embarked=0",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    parsed = fc_eval.parse_events_csv(ev_p, seat=0)
+    kd_map = parsed["major_combat_kd_by_turn"]
+    assert kd_map == {40: 1, 45: -1, 50: 2}
+
+    turns = list(range(0, 81))
+    flat_row = {
+        "cities": 2, "population": 10, "science": 20.0, "production": 15.0,
+        "techs": 10, "workers": 1, "military_might": 40.0, "alive": 1,
+        "gold": 100.0, "gold_per_turn": 5.0, "happiness": 5.0,
+    }
+    rows = {t: flat_row for t in turns}
+    base_g = {
+        "end_turn": 80,
+        "cap_lost": False,
+        "term_alive": True,
+        "alive_t50": True,
+        "alive_t100": False,
+        "official_win": False,
+        "non_time_win": False,
+        "reward_v6_event": True,
+    }
+    c0 = worker.compute_deity_v4_monotone_episode_reward_components(base_g)
+    ck = worker.compute_deity_v4_monotone_episode_reward_components({**base_g, "combat_kd_by_turn": kd_map})
+    assert ck["combat_kd_shaping"] == pytest.approx(2 * 0.008, abs=1e-9)
+    assert (ck["total"] - c0["total"]) == pytest.approx(2 * 0.008, abs=1e-9)
+
+    tr0 = worker.compute_causal_deity_v4_turn_rewards(turns, c0["total"], seat_rows=rows, reward_v6_event=True)
+    trk = worker.compute_causal_deity_v4_turn_rewards(
+        turns, ck["total"], seat_rows=rows, events_csv=ev_p, reward_v6_event=True
+    )
+    assert sum(trk.values()) == pytest.approx(ck["total"], abs=1e-9)
+    assert (trk[40] - tr0[40]) == pytest.approx(+0.008, abs=1e-9)
+    assert (trk[45] - tr0[45]) == pytest.approx(-0.008, abs=1e-9)
+    assert (trk[50] - tr0[50]) == pytest.approx(+0.016, abs=1e-9)
+    assert (trk[55] - tr0[55]) == pytest.approx(0.0, abs=1e-9)
+    # Zero remainder leak onto terminal turn T80
+    assert (trk[80] - tr0[80]) == pytest.approx(0.0, abs=1e-9)
+
+    # Strictly gated under reward_v6_event=True (R5/legacy gets 0.0)
+    c_r5 = worker.compute_deity_v4_monotone_episode_reward_components(
+        {**base_g, "reward_v6_event": False, "reward_v5_surv": True, "combat_kd_by_turn": kd_map}
+    )
+    assert c_r5["combat_kd_shaping"] == 0.0
+
+    # Positive & negative running episode cap strictly enforced
+    pos_deltas, pos_tot = worker.compute_r6_combat_kd_turn_deltas({10: 10, 20: 10, 30: 10})
+    assert pos_tot == pytest.approx(+worker.R6_COMBAT_KD_CAP_SCALED, abs=1e-9)
+    assert sum(pos_deltas.values()) == pytest.approx(+worker.R6_COMBAT_KD_CAP_SCALED, abs=1e-9)
+    assert pos_deltas[10] == pytest.approx(0.080, abs=1e-9)
+    assert pos_deltas[20] == pytest.approx(worker.R6_COMBAT_KD_CAP_SCALED - 0.080, abs=1e-9)
+    assert 30 not in pos_deltas
+
+    neg_deltas, neg_tot = worker.compute_r6_combat_kd_turn_deltas({10: -10, 20: -10})
+    assert neg_tot == pytest.approx(-worker.R6_COMBAT_KD_CAP_SCALED, abs=1e-9)
+    assert sum(neg_deltas.values()) == pytest.approx(-worker.R6_COMBAT_KD_CAP_SCALED, abs=1e-9)
+
+
+def test_wave7_space_tech_milestones_paid_once_exact_turn_and_t500_dominance_mutation_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """d) Space-tech milestones pay once on exact acquisition turn, and breaking T500 dominance fails Gate 1."""
+    ev_p = tmp_path / "events_space_techs.csv"
+    ev_p.write_text(
+        "\n".join([
+            "turn,type,a,a_civ,b,b_civ,detail",
+            "180,tech,1,Korea,-1,-,TECH_ROCKETRY",
+            "200,tech_acquired,0,Poland,-1,-,TECH_ROCKETRY",
+            "205,tech,0,Poland,-1,-,TECH_ROCKETRY",  # duplicate -> must NOT double-pay!
+            "212,tech,0,Poland,-1,-,TECH_ADVANCED_BALLISTICS",
+            "220,tech,0,Poland,-1,-,TECH_SATELLITES",
+            "224,tech,0,Poland,-1,-,TECH_ECOLOGY",  # tracked in telemetry, 0 milestone reward
+            "230,tech,0,Poland,-1,-,TECH_PARTICLE_PHYSICS",
+            "242,tech,0,Poland,-1,-,TECH_NANOTECHNOLOGY",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    sp = worker.resolve_game_space_telemetry(events_csv=ev_p, seat=0)
+    assert sp["rocketry_turn"] == 200
+    assert sp["advanced_ballistics_turn"] == 212
+    assert sp["satellites_turn"] == 220
+    assert sp["ecology_turn"] == 224
+    assert sp["particle_physics_turn"] == 230
+    assert sp["nanotechnology_turn"] == 242
+
+    turns = list(range(0, 261))
+    flat_row = {
+        "cities": 3, "population": 20, "science": 60.0, "production": 30.0,
+        "techs": 30, "workers": 2, "military_might": 60.0, "alive": 1,
+        "gold": 100.0, "gold_per_turn": 10.0, "happiness": 6.0,
+    }
+    rows = {t: flat_row for t in turns}
+    base_g = {
+        "end_turn": 260,
+        "cap_lost": False,
+        "term_alive": True,
+        "alive_t50": True,
+        "alive_t100": True,
+        "alive_t150": True,
+        "alive_t200": True,
+        "t200_sci": 200.0,
+        "official_win": False,
+        "non_time_win": False,
+        "reward_v6_event": True,
+    }
+    c0 = worker.compute_deity_v4_monotone_episode_reward_components(base_g)
+    ct = worker.compute_deity_v4_monotone_episode_reward_components(
+        {**base_g, "space_tech_turns": sp["space_tech_turns"]}
+    )
+    assert ct["space_tech_shaping"] == pytest.approx(worker.R6_SPACE_TECH_CAP_SCALED, abs=1e-9)
+    assert (ct["total"] - c0["total"]) == pytest.approx(worker.R6_SPACE_TECH_CAP_SCALED, abs=1e-9)
+
+    tr0 = worker.compute_causal_deity_v4_turn_rewards(turns, c0["total"], seat_rows=rows, reward_v6_event=True)
+    trt = worker.compute_causal_deity_v4_turn_rewards(
+        turns, ct["total"], seat_rows=rows, events_csv=ev_p, reward_v6_event=True
+    )
+    assert sum(trt.values()) == pytest.approx(ct["total"], abs=1e-9)
+    assert (trt[200] - tr0[200]) == pytest.approx(worker.R6_SPACE_TECH_ROCKETRY_SCALED, abs=1e-9)
+    assert (trt[205] - tr0[205]) == pytest.approx(0.0, abs=1e-9)
+    assert (trt[212] - tr0[212]) == pytest.approx(worker.R6_SPACE_TECH_SS_PART_SCALED, abs=1e-9)
+    assert (trt[220] - tr0[220]) == pytest.approx(worker.R6_SPACE_TECH_SS_PART_SCALED, abs=1e-9)
+    assert (trt[224] - tr0[224]) == pytest.approx(0.0, abs=1e-9)
+    assert (trt[230] - tr0[230]) == pytest.approx(worker.R6_SPACE_TECH_SS_PART_SCALED, abs=1e-9)
+    assert (trt[242] - tr0[242]) == pytest.approx(worker.R6_SPACE_TECH_SS_PART_SCALED, abs=1e-9)
+    assert (trt[260] - tr0[260]) == pytest.approx(0.0, abs=1e-9)
+
+    # Strictly gated under reward_v6_event=True
+    c_r5 = worker.compute_deity_v4_monotone_episode_reward_components(
+        {**base_g, "reward_v6_event": False, "reward_v5_surv": True, "space_tech_turns": sp["space_tech_turns"]}
+    )
+    assert c_r5["space_tech_shaping"] == 0.0
+
+    # Mutation: uncapped/inflated Space-tech + K/D shaping that breaks T=500 worst-case G_0 dominance MUST fail Gate 1
+    monkeypatch.setattr(worker, "R6_COMBAT_KD_CAP_SCALED", 0.50)
+    monkeypatch.setattr(worker, "R6_COMBAT_KD_STEP_SCALED", 0.05)
+    mut_report = gate.run_gate()
+    assert mut_report["all_ok"] is False
+    assert "reward_dominance_and_credit_assignment" in mut_report["failed_checks"]
+
+

@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -88,6 +89,43 @@ inline float ClampF(float v, float lo, float hi) {
 
 inline float SafeLog1p(float v) {
     return (v > 0.0f && std::isfinite(v)) ? std::log(1.0f + v) : 0.0f;
+}
+
+inline int& V26SpaceConvCacheSlot() {
+    static int s_v26 = -1;
+    return s_v26;
+}
+
+inline void ResetEnvCachesForFork() {
+    V26SpaceConvCacheSlot() = -1;
+}
+
+inline bool IsV26SpaceConvEnabled() {
+    int& s_v26 = V26SpaceConvCacheSlot();
+    if (s_v26 < 0) {
+        const char* ev = std::getenv("CIV5_FC_V26_SPACE_CONV");
+        s_v26 = (ev != NULL && ev[0] != '\0' &&
+                 std::strcmp(ev, "0") != 0 &&
+                 std::strcmp(ev, "false") != 0 &&
+                 std::strcmp(ev, "FALSE") != 0) ? 1 : 0;
+    }
+    return s_v26 != 0;
+}
+
+inline ResourceTypes GetAluminumResourceType() {
+    static int s_alumResIdx = -2;
+    if (s_alumResIdx == -2) {
+        s_alumResIdx = GC.getInfoTypeForString("RESOURCE_ALUMINUM");
+    }
+    return (s_alumResIdx >= 0) ? static_cast<ResourceTypes>(s_alumResIdx) : NO_RESOURCE;
+}
+
+inline TechTypes GetElectricityTechType() {
+    static int s_elecTechIdx = -2;
+    if (s_elecTechIdx == -2) {
+        s_elecTechIdx = GC.getInfoTypeForString("TECH_ELECTRICITY");
+    }
+    return (s_elecTechIdx >= 0) ? static_cast<TechTypes>(s_elecTechIdx) : NO_TECH;
 }
 
 // Per-seat cooldown tracker for proactive diplomacy (auto-resets on new game turn rollback).
@@ -284,15 +322,17 @@ inline bool CommitDeal(PlayerTypes eFrom, PlayerTypes eTo, CvDeal& kDeal) {
     return kGameDeals.FinalizeDeal(eFrom, eTo, /*bAccepted*/ true);
 }
 
-// Candidate description for a legal surplus luxury trade with a rival.
+// Candidate description for a legal surplus luxury / strategic trade with a rival.
 struct LuxuryTradeProposal {
     bool          valid;
-    ResourceTypes our_lux;    // NO_RESOURCE when buying rival's surplus luxury with our GPT
+    ResourceTypes our_lux;    // NO_RESOURCE when buying rival's resource with our GPT/gold
     int           our_res_qty;
     ResourceTypes their_lux;  // NO_RESOURCE when selling for rival GPT/gold
+    int           their_res_qty;
     int           their_gpt;
     int           their_gold;
     int           our_gpt;
+    int           our_gold;
     int           deal_duration;
 
     LuxuryTradeProposal()
@@ -300,9 +340,11 @@ struct LuxuryTradeProposal {
           our_lux(NO_RESOURCE),
           our_res_qty(1),
           their_lux(NO_RESOURCE),
+          their_res_qty(1),
           their_gpt(0),
           their_gold(0),
           our_gpt(0),
+          our_gold(0),
           deal_duration(30) {}
 };
 
@@ -316,16 +358,28 @@ inline bool BuildLuxuryDeal(PlayerTypes eMyPlayer,
     kDealOut.SetToPlayer(eOther);
     kDealOut.SetDuration(prop.deal_duration);
 
-    // Case A: Buy rival's surplus luxury with our GPT (when we lack happiness & have GPT surplus)
-    if (prop.our_lux == NO_RESOURCE && prop.their_lux != NO_RESOURCE && prop.our_gpt > 0) {
-        if (!kDealOut.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_GOLD_PER_TURN, prop.our_gpt, prop.deal_duration)) {
+    // Case A: Buy rival's surplus luxury (or Aluminum under V26) with our GPT or lump gold
+    if (prop.our_lux == NO_RESOURCE && prop.their_lux != NO_RESOURCE &&
+        (prop.our_gpt > 0 || prop.our_gold > 0)) {
+        const int iTheirQty = (prop.their_res_qty > 0) ? prop.their_res_qty : 1;
+        if (prop.our_gpt > 0 &&
+            !kDealOut.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_GOLD_PER_TURN, prop.our_gpt, prop.deal_duration)) {
             return false;
         }
-        if (!kDealOut.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_RESOURCES, prop.their_lux, 1)) {
+        if (prop.our_gold > 0 &&
+            !kDealOut.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_GOLD, prop.our_gold)) {
             return false;
         }
-        kDealOut.AddGoldPerTurnTrade(eMyPlayer, prop.our_gpt, prop.deal_duration);
-        kDealOut.AddResourceTrade(eOther, prop.their_lux, 1, prop.deal_duration);
+        if (!kDealOut.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_RESOURCES, prop.their_lux, iTheirQty)) {
+            return false;
+        }
+        if (prop.our_gpt > 0) {
+            kDealOut.AddGoldPerTurnTrade(eMyPlayer, prop.our_gpt, prop.deal_duration);
+        }
+        if (prop.our_gold > 0) {
+            kDealOut.AddGoldTrade(eMyPlayer, prop.our_gold);
+        }
+        kDealOut.AddResourceTrade(eOther, prop.their_lux, iTheirQty, prop.deal_duration);
         return true;
     }
 
@@ -387,6 +441,19 @@ inline LuxuryTradeProposal FindSurplusLuxuryTrade(const CvPlayer& kPlayer, const
     CvDeal kProbe(eMyPlayer, eOther);
     kProbe.SetDuration(best.deal_duration);
 
+    const bool v26SpaceConv = IsV26SpaceConvEnabled();
+    const ResourceTypes eAlumRes = v26SpaceConv ? GetAluminumResourceType() : NO_RESOURCE;
+
+    int iMyGpt = 0;
+    bool bHasMyGpt = false;
+    auto getMyGpt = [&]() -> int {
+        if (!bHasMyGpt) {
+            iMyGpt = kPlayer.calculateGoldRate();
+            bHasMyGpt = true;
+        }
+        return iMyGpt;
+    };
+
     for (int iRes = 0; iRes < iNumRes; ++iRes) {
         const ResourceTypes eRes = static_cast<ResourceTypes>(iRes);
         const CvResourceInfo* pkInfo = GC.getResourceInfo(eRes);
@@ -409,6 +476,13 @@ inline LuxuryTradeProposal FindSurplusLuxuryTrade(const CvPlayer& kPlayer, const
         } else if (eUsage == RESOURCEUSAGE_STRATEGIC) {
             const int iMyAvail = kPlayer.getNumResourceAvailable(eRes, /*bIncludeImport*/ false);
             if (iMyAvail >= 1) {
+                if (v26SpaceConv && eAlumRes != NO_RESOURCE && eRes == eAlumRes) {
+                    // Wave 7 Fix 4a: Never sell Aluminum proactively unless we retain >= 6 free Aluminum after the deal!
+                    const int iFreeAlum = kPlayer.getNumResourceAvailable(eRes, /*bIncludeImport*/ true);
+                    if (iFreeAlum - 1 < 6) {
+                        continue;
+                    }
+                }
                 StratCand sc;
                 sc.res   = eRes;
                 sc.avail = iMyAvail;
@@ -417,20 +491,64 @@ inline LuxuryTradeProposal FindSurplusLuxuryTrade(const CvPlayer& kPlayer, const
         }
     }
 
+    // Wave 7 Fix 4c (V26): Buy Aluminum when post-Electricity & freeAluminum < 4 (counting active imports)
+    // & net_gpt >= 8 & goldNow >= 250 — placed BEFORE surplus early returns!
+    if (v26SpaceConv && eAlumRes != NO_RESOURCE) {
+        const TechTypes eElecTech = GetElectricityTechType();
+        const CvTeamTechs* pMyTeamTechs = GET_TEAM(kPlayer.getTeam()).GetTeamTechs();
+        const bool hasElectricity = (eElecTech != NO_TECH && pMyTeamTechs != NULL && pMyTeamTechs->HasTech(eElecTech));
+        if (hasElectricity) {
+            const int iFreeAlum = kPlayer.getNumResourceAvailable(eAlumRes, /*bIncludeImport*/ true);
+            const int iGoldNow  = (kPlayer.GetTreasury() != NULL) ? kPlayer.GetTreasury()->GetGold() : 0;
+            const int iNetGpt   = (iFreeAlum < 4 && iGoldNow >= 250) ? getMyGpt() : 0;
+            if (iFreeAlum < 4 && iGoldNow >= 250 && iNetGpt >= 8) {
+                const int iTheirAlum = kOther.getNumResourceAvailable(eAlumRes, /*bIncludeImport*/ false);
+                const int iMaxBuy = std::min(iTheirAlum, std::min(3, 4 - iFreeAlum));
+                for (int q = iMaxBuy; q >= 1; --q) {
+                    if (!kProbe.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_RESOURCES, eAlumRes, q)) {
+                        continue;
+                    }
+                    // Try GPT offers first (2, 3, 4 GPT per Aluminum), keeping >= 2 GPT buffer
+                    const int gptTiers[3] = {2 * q, 3 * q, 4 * q};
+                    for (int t = 0; t < 3; ++t) {
+                        if (gptTiers[t] > iNetGpt - 2) continue;
+                        LuxuryTradeProposal cand;
+                        cand.their_lux     = eAlumRes;
+                        cand.their_res_qty = q;
+                        cand.our_gpt       = gptTiers[t];
+                        cand.deal_duration = best.deal_duration;
+                        CvDeal kDeal(eMyPlayer, eOther);
+                        if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
+                            RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
+                            cand.valid = true;
+                            return cand;
+                        }
+                    }
+                    // Fallback: lump gold offers (50, 80, 110 gold per Aluminum), keeping >= 100g reserve
+                    const int goldTiers[3] = {50 * q, 80 * q, 110 * q};
+                    for (int t = 0; t < 3; ++t) {
+                        if (goldTiers[t] > iGoldNow - 100) continue;
+                        LuxuryTradeProposal cand;
+                        cand.their_lux     = eAlumRes;
+                        cand.their_res_qty = q;
+                        cand.our_gold      = goldTiers[t];
+                        cand.deal_duration = best.deal_duration;
+                        CvDeal kDeal(eMyPlayer, eOther);
+                        if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
+                            RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
+                            cand.valid = true;
+                            return cand;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Early short-circuit when neither side has surplus luxuries (skip Priorities 1-4; return immediately if no spare strategics).
     if (ourSurplus.empty() && theirSurplus.empty() && ourStratCand.empty()) {
         return best;
     }
-
-    int iMyGpt = 0;
-    bool bHasMyGpt = false;
-    auto getMyGpt = [&]() -> int {
-        if (!bHasMyGpt) {
-            iMyGpt = kPlayer.calculateGoldRate();
-            bHasMyGpt = true;
-        }
-        return iMyGpt;
-    };
 
     if (!(ourSurplus.empty() && theirSurplus.empty())) {
         // Priority 1: 1-for-1 surplus luxury swap
@@ -530,7 +648,17 @@ inline LuxuryTradeProposal FindSurplusLuxuryTrade(const CvPlayer& kPlayer, const
         if (iMyAvail < 2 && !(iMyAvail >= 1 && iStratGpt < 2)) {
             continue;
         }
-        const int iQty = (iMyAvail >= 4 && iStratGpt < 4) ? 2 : 1;
+        int iQty = (iMyAvail >= 4 && iStratGpt < 4) ? 2 : 1;
+        if (v26SpaceConv && eAlumRes != NO_RESOURCE && eRes == eAlumRes) {
+            const int iFreeAlum = kPlayer.getNumResourceAvailable(eRes, /*bIncludeImport*/ true);
+            const int iMaxSellAlum = iFreeAlum - 6;
+            if (iMaxSellAlum <= 0) {
+                continue;
+            }
+            if (iQty > iMaxSellAlum) {
+                iQty = iMaxSellAlum;
+            }
+        }
         if (!kProbe.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_RESOURCES, eRes, iQty)) {
             continue;
         }
@@ -585,6 +713,8 @@ inline void FindOurSpareTradeables(const CvPlayer& kPlayer,
     const PlayerTypes eMyPlayer = kPlayer.GetID();
     const PlayerTypes eOther    = kOther.GetID();
     const int iNumRes = GC.getNumResourceInfos();
+    const bool v26SpaceConv = IsV26SpaceConvEnabled();
+    const ResourceTypes eAlumRes = v26SpaceConv ? GetAluminumResourceType() : NO_RESOURCE;
     CvDeal kProbe(eMyPlayer, eOther);
     kProbe.SetDuration(iDealDur);
     for (int iRes = 0; iRes < iNumRes; ++iRes) {
@@ -601,7 +731,17 @@ inline void FindOurSpareTradeables(const CvPlayer& kPlayer,
             }
         } else if (eUsage == RESOURCEUSAGE_STRATEGIC && eSpareStratOut == NO_RESOURCE) {
             const int iMyAvail = kPlayer.getNumResourceAvailable(eRes, false);
-            const int iQty = (iMyAvail >= 3) ? 2 : ((iMyAvail >= 1) ? 1 : 0);
+            int iQty = (iMyAvail >= 3) ? 2 : ((iMyAvail >= 1) ? 1 : 0);
+            if (v26SpaceConv && eAlumRes != NO_RESOURCE && eRes == eAlumRes) {
+                // Wave 7 Fix 4a: Never offer Aluminum in peace/bribe deals unless we retain >= 6 free Aluminum!
+                const int iFreeAlum = kPlayer.getNumResourceAvailable(eRes, true);
+                const int iMaxOfferAlum = iFreeAlum - 6;
+                if (iMaxOfferAlum <= 0) {
+                    iQty = 0;
+                } else if (iQty > iMaxOfferAlum) {
+                    iQty = iMaxOfferAlum;
+                }
+            }
             if (iQty > 0 &&
                 kProbe.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_RESOURCES, eRes, iQty)) {
                 eSpareStratOut = eRes;
@@ -1153,13 +1293,21 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
             if (luxProp.valid) {
                 const bool bIsBuy  = (luxProp.our_lux == NO_RESOURCE && luxProp.their_lux != NO_RESOURCE);
                 const bool bIsSwap = (luxProp.our_lux != NO_RESOURCE && luxProp.their_lux != NO_RESOURCE);
+                const bool bIsAlumBuy = (diplo_detail::IsV26SpaceConvEnabled() && bIsBuy &&
+                                         diplo_detail::GetAluminumResourceType() != NO_RESOURCE &&
+                                         luxProp.their_lux == diplo_detail::GetAluminumResourceType());
                 const float fHapNeed = (iMyHap < 4) ? 0.60f : 0.25f;
-                const float fVal = bIsSwap ? (0.85f + fHapNeed)
-                                           : (bIsBuy ? (0.45f + fHapNeed)
-                                                     : (0.55f + 0.05f * static_cast<float>(luxProp.their_gpt) +
-                                                        0.002f * static_cast<float>(luxProp.their_gold)));
+                const float fVal = bIsAlumBuy
+                    ? 1.25f
+                    : (bIsSwap ? (0.85f + fHapNeed)
+                               : (bIsBuy ? (0.45f + fHapNeed)
+                                         : (0.55f + 0.05f * static_cast<float>(luxProp.their_gpt) +
+                                            0.002f * static_cast<float>(luxProp.their_gold))));
                 const float fCost = bIsBuy
-                    ? diplo_detail::ClampF(static_cast<float>(luxProp.our_gpt) / 15.0f, 0.15f, 1.5f)
+                    ? diplo_detail::ClampF(
+                          (static_cast<float>(luxProp.our_gpt) +
+                           (luxProp.our_gold > 0 ? static_cast<float>(luxProp.our_gold) / 30.0f : 0.0f)) / 15.0f,
+                          0.15f, 1.5f)
                     : 0.05f;
                 Candidate cLux = MakeCandidate(
                     DIPLO_PROPOSE_LUXURY_SWAP,
@@ -1167,12 +1315,12 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
                     static_cast<int>(luxProp.our_lux),
                     static_cast<int>(luxProp.their_lux),
                     bIsSwap ? "diplo_lux_swap" : (bIsBuy ? "diplo_lux_buy" : "diplo_lux_sell"),
-                    bIsSwap ? 0.90f : (bIsBuy ? 0.20f : 0.65f));
+                    bIsAlumBuy ? 0.85f : (bIsSwap ? 0.90f : (bIsBuy ? 0.20f : 0.65f)));
                 cLux.feat[0] = fVal;
                 cLux.feat[1] = fCost;
-                cLux.feat[2] = (bIsSwap || bIsBuy) ? fHapNeed : 0.20f;
+                cLux.feat[2] = bIsAlumBuy ? 0.75f : ((bIsSwap || bIsBuy) ? fHapNeed : 0.20f);
                 cLux.feat[3] = bIsBuy ? 0.70f : 1.0f;
-                cLux.feat[4] = bIsSwap ? 0.70f : (bIsBuy ? 0.35f : 0.40f);
+                cLux.feat[4] = bIsAlumBuy ? 0.75f : (bIsSwap ? 0.70f : (bIsBuy ? 0.35f : 0.40f));
                 cLux.feat[5] = bIsBuy ? fCost : 0.0f;
                 fillSharedRivalFeats(cLux);
                 cands.push_back(cLux);
@@ -1635,6 +1783,9 @@ inline bool EvaluateIncomingDeal(CvPlayer& kPlayer,
     int iLuxFromUsLastCopy = 0;
     int iStratFromThem = 0;
     int iStratFromUs = 0;
+    int iAlumFromUsTotal = 0;
+    const bool v26SpaceConv = diplo_detail::IsV26SpaceConvEnabled();
+    const ResourceTypes eAlumRes = v26SpaceConv ? diplo_detail::GetAluminumResourceType() : NO_RESOURCE;
     bool bDefPact = false;
     bool bResearchAgr = false;
     bool bThirdPartyWar = false;
@@ -1666,7 +1817,12 @@ inline bool EvaluateIncomingDeal(CvPlayer& kPlayer,
                     }
                 } else if (pkRes->getResourceUsage() == RESOURCEUSAGE_STRATEGIC) {
                     if (bFromThem) iStratFromThem += iQty;
-                    else if (bFromUs) iStratFromUs += iQty;
+                    else if (bFromUs) {
+                        iStratFromUs += iQty;
+                        if (v26SpaceConv && eAlumRes != NO_RESOURCE && eRes == eAlumRes) {
+                            iAlumFromUsTotal += iQty;
+                        }
+                    }
                 }
             }
         } else if (it->m_eItemType == TRADE_ITEM_DEFENSIVE_PACT) {
@@ -1703,13 +1859,23 @@ inline bool EvaluateIncomingDeal(CvPlayer& kPlayer,
         (bResearchAgr ? 200.0f : 0.0f) +
         (bDefPact ? 40.0f : 0.0f);
 
+    int iAlumFromUsProtected = 0;
+    if (v26SpaceConv && iAlumFromUsTotal > 0 && eAlumRes != NO_RESOURCE) {
+        // Wave 7 Fix 4b: Value outgoing Aluminum high (600g/unit) when our free Aluminum < 6
+        // (or any unit that would drop free Aluminum below 6) so AI buyouts for 45g are rejected!
+        const int iFreeAlum = kPlayer.getNumResourceAvailable(eAlumRes, true);
+        const int iSpareAboveFloor = std::max(0, iFreeAlum - 6);
+        iAlumFromUsProtected = std::max(0, iAlumFromUsTotal - iSpareAboveFloor);
+    }
+
     const float fOutVal =
         static_cast<float>(iGoldFromUs) +
         static_cast<float>(iGptFromUs * iDealDur) * 0.85f +
         static_cast<float>(iCitiesUs) * 2200.0f +
         static_cast<float>(iLuxFromUs - iLuxFromUsLastCopy) * 180.0f +
         static_cast<float>(iLuxFromUsLastCopy) * 420.0f +
-        static_cast<float>(iStratFromUs) * 45.0f +
+        static_cast<float>(iStratFromUs - iAlumFromUsProtected) * 45.0f +
+        static_cast<float>(iAlumFromUsProtected) * 600.0f +
         (bObFromUs ? 50.0f : 0.0f) +
         (bEmbassyFromUs ? 40.0f : 0.0f) +
         static_cast<float>(iVoteCommitFromUs) * 650.0f +

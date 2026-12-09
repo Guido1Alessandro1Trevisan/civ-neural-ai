@@ -1358,7 +1358,17 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                 const bool curIsSpaceship = (eCurU != NO_UNIT && GC.getUnitInfo(eCurU) != NULL &&
                                              GC.getUnitInfo(eCurU)->GetSpaceshipProject() != NO_PROJECT) ||
                                             (eCurP != NO_PROJECT && empire_detail::IsSpaceshipOrApolloProject(GC.getProjectInfo(eCurP)));
-                if (!curIsMil && !curIsDef && (!curIsSpaceship || threat.visible_enemy_combat >= 1)) {
+                bool allowSpaceshipInterrupt = (threat.visible_enemy_combat >= 1);
+                if (v26SpaceConv && curIsSpaceship) {
+                    // Wave 7 Fix 6a: Never emergency-interrupt an in-progress Apollo or SS part
+                    // unless a visible hostile combat unit is adjacent (dist <= 1) OR city HP < 85%.
+                    const int cityMaxHp = std::max(1, pCity->GetMaxHitPoints());
+                    const int cityCurHp = std::max(0, cityMaxHp - pCity->getDamage());
+                    const bool cityHpLow = (cityCurHp * 100 < cityMaxHp * 85);
+                    allowSpaceshipInterrupt =
+                        (threat.visible_enemy_combat >= 1 && threat.closest_enemy_dist <= 1) || cityHpLow;
+                }
+                if (!curIsMil && !curIsDef && (!curIsSpaceship || allowSpaceshipInterrupt)) {
                     bEmergencyInterrupt = true;
                 }
             }
@@ -1542,7 +1552,8 @@ inline void RunCityProduction(CvPlayer& kPlayer,
             const bool isWorkBoat  = (pkU->GetWorkRate() > 0 && !isCombat && pkU->GetDomainType() == DOMAIN_SEA);
             const bool isTrade     = pkU->IsTrade();
             const bool isSpaceship = (pkU->GetSpaceshipProject() != NO_PROJECT);
-            // V26 Space-Conversion Diff 3: anti-lockout guard for MaxTeamInstances==1 SS parts on slow satellites
+            // V26 Space-Conversion Diff 3 + Wave 7 Fix 6b: anti-lockout guard for unique SS parts &
+            // UNIT_SS_BOOSTER on slow expos (ONLY when another faster eligible own city exists!)
             // + relative city production feature in v2_feat[4] (strict own-empire state, 100% no-op when OFF).
             float ssRelProd = 0.0f;
             if (v26SpaceConv && isSpaceship) {
@@ -1550,9 +1561,34 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                 const ProjectTypes eSSProj = static_cast<ProjectTypes>(pkU->GetSpaceshipProject());
                 const CvProjectEntry* pkSSP = (eSSProj != NO_PROJECT) ? GC.getProjectInfo(eSSProj) : NULL;
                 const bool isUniqueSS = (pkSSP != NULL && pkSSP->GetMaxTeamInstances() == 1);
-                if (isUniqueSS && !isCapital && estTurns >= 22 &&
-                    cityProd < 0.45f * maxOwnNonPuppetProd && maxOwnNonPuppetProd >= 2.0f * cityProd) {
-                    continue;
+                const bool isBoosterSS = (pkU->GetType() != NULL &&
+                                          std::strcmp(pkU->GetType(), "UNIT_SS_BOOSTER") == 0);
+                if ((isUniqueSS || isBoosterSS) && !isCapital && estTurns >= 22 &&
+                    cityProd < 0.45f * maxOwnNonPuppetProd) {
+                    bool hasFasterEligibleCity = false;
+                    int fLoop = 0;
+                    for (CvCity* pOtherC = kPlayer.firstCity(&fLoop);
+                         pOtherC != NULL;
+                         pOtherC = kPlayer.nextCity(&fLoop)) {
+                        if (pOtherC == pCity || pOtherC->IsPuppet() ||
+                            pOtherC->IsRazing() || pOtherC->IsResistance()) {
+                            continue;
+                        }
+                        const float otherProd = static_cast<float>(
+                            std::max(1, pOtherC->getYieldRateTimes100(YIELD_PRODUCTION))) / 100.0f;
+                        if (otherProd <= cityProd) continue;
+                        const bool otherEligible =
+                            pOtherC->canTrain(eUnit) || (pOtherC->getProductionUnit() == eUnit);
+                        if (!otherEligible) continue;
+                        const int otherTurns = std::max(1, pOtherC->getProductionTurnsLeft(eUnit, 0));
+                        if (otherTurns < estTurns) {
+                            hasFasterEligibleCity = true;
+                            break;
+                        }
+                    }
+                    if (hasFasterEligibleCity) {
+                        continue;
+                    }
                 }
             }
             const bool isNaval     = (pkU->GetDomainType() == DOMAIN_SEA && !isTrade && !isWorkBoat);
@@ -2810,6 +2846,18 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
                 const CityTaskResult res = pCity->rangeStrike(target.x, target.y);
                 const bool fired = (res != TASK_ABORTED);
                 audit.RecordOrderExecution(ePlayer, SUB_CITY_COMBAT, "Empire::CityRangeStrike", fired, turn);
+                if (fired && empire_detail::IsV26SpaceConvEnabled()) {
+                    // Wave 7 Fix 2: Refresh seat's FoW-filtered WorldEncodeCache right after city strike
+                    // so subsequent cities & units see dead/wounded enemies cleanly (zero RNG/order change).
+                    const CvPlot* pTargPlot = GC.getMap().plot(target.x, target.y);
+                    const TeamTypes eCityTeam = kPlayer.getTeam();
+                    if (target.id >= 0 && pTargPlot != NULL &&
+                        pTargPlot->isVisible(eCityTeam) && !pTargPlot->isVisibleEnemyUnit(ePlayer)) {
+                        NotifyWorldEntityDead(ePlayer, target.id, 3);
+                    } else {
+                        NotifyWorldCombatResolved(ePlayer);
+                    }
+                }
             }
         }
     }

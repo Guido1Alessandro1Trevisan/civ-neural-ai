@@ -755,6 +755,7 @@ def parse_summary_csv(summary_csv: Path, seat: int = 0) -> Dict[str, Any]:
 XRAY_EVENT_TYPES = frozenset({
     "dow",
     "tech",
+    "tech_acquired",
     "building",
     "project",
     "ss_part_added",
@@ -762,6 +763,121 @@ XRAY_EVENT_TYPES = frozenset({
     "gp_born",
     "unit_killed",
 })
+
+SPACE_TECH_KEY_MAP: Tuple[Tuple[str, str], ...] = (
+    ("TECH_ROCKETRY", "rocketry_turn"),
+    ("TECH_ADVANCED_BALLISTICS", "advanced_ballistics_turn"),
+    ("TECH_SATELLITES", "satellites_turn"),
+    ("TECH_PARTICLE_PHYSICS", "particle_physics_turn"),
+    ("TECH_NANOTECHNOLOGY", "nanotechnology_turn"),
+    ("TECH_ECOLOGY", "ecology_turn"),
+)
+
+NON_COMBAT_UNIT_CLASSES: frozenset[str] = frozenset({
+    "SETTLER",
+    "WORKER",
+    "WORKBOAT",
+    "WORK_BOAT",
+    "CARAVAN",
+    "CARGO_SHIP",
+    "MISSIONARY",
+    "INQUISITOR",
+    "ARCHAEOLOGIST",
+    "SCIENTIST",
+    "ENGINEER",
+    "MERCHANT",
+    "ARTIST",
+    "WRITER",
+    "MUSICIAN",
+    "PROPHET",
+    "GREAT_SCIENTIST",
+    "GREAT_ENGINEER",
+    "GREAT_MERCHANT",
+    "GREAT_ARTIST",
+    "GREAT_WRITER",
+    "GREAT_MUSICIAN",
+    "GREAT_PROPHET",
+    "GREAT_GENERAL",
+    "GREAT_ADMIRAL",
+    "GREAT_PERSON",
+    "SS_BOOSTER",
+    "SS_COCKPIT",
+    "SS_ENGINE",
+    "SS_STASIS_CHAMBER",
+})
+
+
+def is_non_combat_unit_class(unit_class: str) -> bool:
+    """Return True if `unit_class` is a civilian, Great Person, trade unit, Work Boat, SS part, or unknown."""
+    raw = str(unit_class or "").strip().upper()
+    if not raw:
+        return True
+    norm = raw[len("UNITCLASS_"):] if raw.startswith("UNITCLASS_") else raw
+    if norm.startswith("UNIT_"):
+        norm = norm[len("UNIT_"):]
+    if not norm or norm == "UNKNOWN":
+        return True
+    if norm in NON_COMBAT_UNIT_CLASSES:
+        return True
+    if norm.startswith("SS_"):
+        return True
+    return False
+
+
+def classify_major_civ_combat_kill_delta(
+    a_id: int,
+    b_id: int,
+    a_civ: str,
+    b_civ: str,
+    detail: str,
+    *,
+    seat: int = 0,
+    max_major_civs: int = 22,
+) -> int:
+    """Classify one `events.csv` `unit_killed` row for causal major-civ combat K/D shaping.
+
+    Returns:
+      +1 if `seat` killed an enemy major-civ non-civilian combat unit,
+      -1 if `seat` lost an own non-civilian combat unit to an enemy major civ,
+       0 otherwise (Barbarians, City-States, civilians, Great People, trade units,
+         Missionaries, Work Boats, SS parts, self-kills, or unrelated civs).
+    """
+    if a_id != seat and b_id != seat:
+        return 0
+    if a_id == b_id:
+        return 0
+    if not (0 <= a_id < max_major_civs and 0 <= b_id < max_major_civs):
+        return 0
+    a_civ_lo = str(a_civ or "").strip().lower()
+    b_civ_lo = str(b_civ or "").strip().lower()
+    if "barbarian" in a_civ_lo or "barbarian" in b_civ_lo:
+        return 0
+    parts = [tok.strip() for tok in str(detail or "").split("|")]
+    parts_lo = [tok.lower() for tok in parts]
+    for tok in parts_lo:
+        if tok in (
+            "barbarian=1",
+            "barbarian=true",
+            "is_barbarian=1",
+            "is_barbarian=true",
+            "civilian=1",
+            "civilian=true",
+            "is_civilian=1",
+            "is_civilian=true",
+            "combat=0",
+            "combat=false",
+            "is_combat=0",
+            "is_combat=false",
+        ):
+            return 0
+    unit_cls = parts[1] if len(parts) >= 2 else ""
+    if is_non_combat_unit_class(unit_cls):
+        return 0
+    if a_id == seat:
+        return 1
+    if b_id == seat:
+        return -1
+    return 0
 
 
 def parse_xray_events_csv(events_path: Union[Path, str], seat: int = 0) -> Dict[str, Any]:
@@ -772,10 +888,14 @@ def parse_xray_events_csv(events_path: Union[Path, str], seat: int = 0) -> Dict[
         authoritative `dow` events whenever present and falling back cleanly to legacy `war`
         rows ONLY on pre-`v25_3` logs.
       - Exact milestone turns (`nc_turn`, `edu_turn`, `sci_theory_turn`, `plastics_turn`,
-        `rocketry_turn`, `apollo_done_turn`, `ss_parts_added_events`, `first_expand_turn`,
+        `rocketry_turn`, `advanced_ballistics_turn`, `satellites_turn`,
+        `particle_physics_turn`, `nanotechnology_turn`, `ecology_turn`,
+        `apollo_done_turn`, `ss_parts_added_events`, `first_expand_turn`,
         `gs_born_count`) — all `None` when not achieved (NEVER fabricated).
       - Combat K/D (`units_killed_land`, `units_killed_naval`, `units_killed_embarked`,
-        `units_lost_land`, `units_lost_naval`, `units_lost_embarked`, `combat_kd_ratio`).
+        `units_lost_land`, `units_lost_naval`, `units_lost_embarked`, `combat_kd_ratio`)
+        plus strictly filtered major-civ non-civilian per-turn K/D deltas
+        (`major_combat_kd_by_turn`, `major_combat_kills`, `major_combat_losses`).
     """
     p = Path(events_path)
     out: Dict[str, Any] = {
@@ -789,6 +909,11 @@ def parse_xray_events_csv(events_path: Union[Path, str], seat: int = 0) -> Dict[
         "sci_theory_turn": None,
         "plastics_turn": None,
         "rocketry_turn": None,
+        "advanced_ballistics_turn": None,
+        "satellites_turn": None,
+        "particle_physics_turn": None,
+        "nanotechnology_turn": None,
+        "ecology_turn": None,
         "apollo_done_turn": None,
         "ss_parts_added_events": None,
         "first_expand_turn": None,
@@ -800,6 +925,9 @@ def parse_xray_events_csv(events_path: Union[Path, str], seat: int = 0) -> Dict[
         "units_lost_naval": None,
         "units_lost_embarked": None,
         "combat_kd_ratio": None,
+        "major_combat_kills": 0,
+        "major_combat_losses": 0,
+        "major_combat_kd_by_turn": {},
     }
     if not p.is_file():
         return out
@@ -813,6 +941,9 @@ def parse_xray_events_csv(events_path: Union[Path, str], seat: int = 0) -> Dict[
     gs_born = 0
     k_land = k_naval = k_emb = k_total = 0
     l_land = l_naval = l_emb = l_total = 0
+    major_kills = 0
+    major_losses = 0
+    major_kd_by_turn: Dict[int, int] = {}
 
     def _min_turn(key: str, t_val: int) -> None:
         cur = out[key]
@@ -826,6 +957,8 @@ def parse_xray_events_csv(events_path: Union[Path, str], seat: int = 0) -> Dict[
             det_lo = det.lower()
             a_id = int(_fv(row, "a", default=-1))
             b_id = int(_fv(row, "b", default=-1))
+            a_civ = str(row.get("a_civ", ""))
+            b_civ = str(row.get("b_civ", ""))
             t = int(_fv(row, "turn", default=0))
 
             if etype in XRAY_EVENT_TYPES:
@@ -860,16 +993,35 @@ def parse_xray_events_csv(events_path: Union[Path, str], seat: int = 0) -> Dict[
                         l_naval += 1
                     elif dom == "land":
                         l_land += 1
+                kd_delta = classify_major_civ_combat_kill_delta(
+                    a_id, b_id, a_civ, b_civ, det, seat=seat
+                )
+                if kd_delta > 0:
+                    major_kills += 1
+                    major_kd_by_turn[t] = major_kd_by_turn.get(t, 0) + 1
+                elif kd_delta < 0:
+                    major_losses += 1
+                    major_kd_by_turn[t] = major_kd_by_turn.get(t, 0) - 1
             elif a_id == seat:
-                if etype == "tech" or etype in ("rocketry", "tech_rocketry"):
+                if etype in ("tech", "tech_acquired", "rocketry", "tech_rocketry"):
                     if "tech_education" in det_lo or det_lo == "education":
                         _min_turn("edu_turn", t)
                     if "tech_scientific_theory" in det_lo or det_lo == "scientific_theory":
                         _min_turn("sci_theory_turn", t)
                     if "tech_plastic" in det_lo or det_lo in ("plastic", "plastics"):
                         _min_turn("plastics_turn", t)
-                    if etype in ("rocketry", "tech_rocketry") or "rocketry" in det_lo:
+                    if etype in ("rocketry", "tech_rocketry") or "tech_rocketry" in det_lo or det_lo == "rocketry":
                         _min_turn("rocketry_turn", t)
+                    if "tech_advanced_ballistics" in det_lo or det_lo == "advanced_ballistics":
+                        _min_turn("advanced_ballistics_turn", t)
+                    if "tech_satellites" in det_lo or det_lo == "satellites":
+                        _min_turn("satellites_turn", t)
+                    if "tech_particle_physics" in det_lo or det_lo == "particle_physics":
+                        _min_turn("particle_physics_turn", t)
+                    if "tech_nanotechnology" in det_lo or det_lo == "nanotechnology":
+                        _min_turn("nanotechnology_turn", t)
+                    if "tech_ecology" in det_lo or det_lo == "ecology":
+                        _min_turn("ecology_turn", t)
                 elif etype == "building":
                     if "national_college" in det_lo:
                         _min_turn("nc_turn", t)
@@ -921,6 +1073,9 @@ def parse_xray_events_csv(events_path: Union[Path, str], seat: int = 0) -> Dict[
         out["units_lost_embarked"] = l_emb
         if k_total > 0 or l_total > 0:
             out["combat_kd_ratio"] = round(float(k_total) / float(l_total), 3) if l_total > 0 else round(float(k_total), 3)
+        out["major_combat_kills"] = major_kills
+        out["major_combat_losses"] = major_losses
+        out["major_combat_kd_by_turn"] = {t_k: v for t_k, v in sorted(major_kd_by_turn.items()) if v != 0}
 
     return out
 
@@ -940,14 +1095,25 @@ def parse_events_csv(events_csv: Path, seat: int = 0) -> Dict[str, Any]:
         "cap_lost": False,
         "space": {
             "rocketry_turn": xray["rocketry_turn"],
+            "advanced_ballistics_turn": xray["advanced_ballistics_turn"],
+            "satellites_turn": xray["satellites_turn"],
+            "particle_physics_turn": xray["particle_physics_turn"],
+            "nanotechnology_turn": xray["nanotechnology_turn"],
+            "ecology_turn": xray["ecology_turn"],
             "apollo_done_turn": xray["apollo_done_turn"],
             "ss_parts_added": xray["ss_parts_added_events"],
             "present": bool(
                 xray["rocketry_turn"] is not None
+                or xray["advanced_ballistics_turn"] is not None
+                or xray["satellites_turn"] is not None
+                or xray["particle_physics_turn"] is not None
+                or xray["nanotechnology_turn"] is not None
+                or xray["ecology_turn"] is not None
                 or xray["apollo_done_turn"] is not None
                 or xray["ss_parts_added_events"] is not None
             ),
         },
+        "major_combat_kd_by_turn": dict(xray.get("major_combat_kd_by_turn") or {}),
         "xray": xray,
     }
     if not events_csv.is_file():
@@ -1141,31 +1307,42 @@ def parse_fct1_space_funnel(fct1_path: Path, seat: int = 0) -> Dict[str, Any]:
 def _merge_space_mapping(
     dst: Dict[str, Any],
     src: Mapping[str, Any],
+    *,
+    prefer_confirmed: bool = False,
 ) -> bool:
-    """Fill unset (`None`) space telemetry fields in `dst` from a dict/JSON mapping.
+    """Merge space telemetry fields into `dst` from a dict/JSON mapping.
 
+    When `prefer_confirmed=True` (authoritative `events.csv` X-Ray milestones), non-None
+    confirmed completion/delivery/tech-acquisition values override inferred `.fct1` values
+    (e.g. Apollo completed with 0 Aluminum, exact tech turns, confirmed `ss_parts_added`).
     Returns True if `src` explicitly carried any recognized space telemetry key
     (including `-1` turn sentinels or `0` counts).
     """
-    key_map: Tuple[Tuple[str, Tuple[str, ...], bool], ...] = (
-        ("rocketry_turn", ("rocketry_turn",), False),
-        ("apollo_offered", ("apollo_offered",), False),
-        ("apollo_picked", ("apollo_picked",), False),
-        ("apollo_done_turn", ("apollo_done_turn", "apollo_turn"), False),
-        ("ss_parts_offered", ("ss_parts_offered",), False),
-        ("ss_parts_picked", ("ss_parts_picked",), False),
-        ("ss_parts_added", ("ss_parts_added", "ss_parts"), True),
+    key_map: Tuple[Tuple[str, Tuple[str, ...], bool, bool], ...] = (
+        ("rocketry_turn", ("rocketry_turn",), False, True),
+        ("advanced_ballistics_turn", ("advanced_ballistics_turn",), False, True),
+        ("satellites_turn", ("satellites_turn",), False, True),
+        ("particle_physics_turn", ("particle_physics_turn",), False, True),
+        ("nanotechnology_turn", ("nanotechnology_turn",), False, True),
+        ("ecology_turn", ("ecology_turn",), False, True),
+        ("apollo_offered", ("apollo_offered",), False, False),
+        ("apollo_picked", ("apollo_picked",), False, False),
+        ("apollo_done_turn", ("apollo_done_turn", "apollo_turn"), False, True),
+        ("ss_parts_offered", ("ss_parts_offered",), False, False),
+        ("ss_parts_picked", ("ss_parts_picked",), False, False),
+        ("ss_parts_added", ("ss_parts_added", "ss_parts"), True, True),
     )
     saw_any = False
-    for canon_key, aliases, clamp6 in key_map:
+    for canon_key, aliases, clamp6, is_confirmed_milestone in key_map:
         for alias in aliases:
             if alias not in src:
                 continue
             saw_any = True
-            if dst[canon_key] is None:
-                val = _opt_nonneg_int(src.get(alias))
-                if val is not None:
-                    dst[canon_key] = min(6, val) if clamp6 else val
+            val = _opt_nonneg_int(src.get(alias))
+            if val is not None:
+                norm_val = min(6, val) if clamp6 else val
+                if dst.get(canon_key) is None or (prefer_confirmed and is_confirmed_milestone):
+                    dst[canon_key] = norm_val
             break
     return saw_any
 
@@ -1185,17 +1362,24 @@ def parse_space_telemetry(
 ) -> Dict[str, Any]:
     """Resolve Space funnel telemetry across `.fct1`, `audit.json`, C++ stdout/JSONL, CSVs, and victory status.
 
-    Clearly distinguishes unobserved (`None`, e.g. under `--no-record-fct1` when C++ emits no space summary)
-    from observed zero (`0`, e.g. when `.fct1` or C++ summary output was parsed and recorded zero events).
+    Prefers confirmed X-Ray `events.csv` milestones (`apollo_done_turn`, `ss_parts_added`,
+    and exact tech acquisition turns) over inferred `.fct1` picks/offers while preserving
+    `.fct1` offer/pick counts and distinguishing unobserved (`None`) from observed zero (`0`).
     """
     out: Dict[str, Any] = {
         "rocketry_turn": None,
+        "advanced_ballistics_turn": None,
+        "satellites_turn": None,
+        "particle_physics_turn": None,
+        "nanotechnology_turn": None,
+        "ecology_turn": None,
         "apollo_offered": None,
         "apollo_picked": None,
         "apollo_done_turn": None,
         "ss_parts_offered": None,
         "ss_parts_picked": None,
         "ss_parts_added": None,
+        "space_tech_turns": {},
         "fct1_recorded": False,
         "space_telemetry_available": False,
         "space_telemetry_source": "none",
@@ -1265,12 +1449,12 @@ def parse_space_telemetry(
         if stdout_saw:
             sources.append("stdout")
 
-    # 4. Optional `events.csv` space events (exact event turns preferred over snapshot CSV)
+    # 4. Authoritative `events.csv` X-Ray space milestones (preferred over inferred `.fct1` picks/offers)
     e_src = events_info if events_info is not None else (
         parse_events_csv(events_csv, seat=seat) if events_csv is not None else None
     )
     if isinstance(e_src, Mapping) and isinstance(e_src.get("space"), Mapping) and bool(e_src["space"].get("present")):
-        _merge_space_mapping(out, e_src["space"])
+        _merge_space_mapping(out, e_src["space"], prefer_confirmed=True)
         sources.append("events_csv")
 
     # 5. Optional `summary.csv` space columns
@@ -1287,6 +1471,11 @@ def parse_space_telemetry(
             sources.append("victory")
         out["ss_parts_added"] = 6
 
+    out["space_tech_turns"] = {
+        tech_tag: int(out[field_key])
+        for tech_tag, field_key in SPACE_TECH_KEY_MAP
+        if out.get(field_key) is not None
+    }
     out["space_telemetry_available"] = bool(
         out["fct1_recorded"]
         or any(src in ("audit_json", "stdout", "summary_csv", "events_csv") for src in sources)

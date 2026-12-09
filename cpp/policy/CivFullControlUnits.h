@@ -337,6 +337,22 @@ inline bool IsV26SpaceConvEnabled() {
     return s_v26 != 0;
 }
 
+inline ResourceTypes GetAluminumResourceType() {
+    static int s_alumResIdx = -2;
+    if (s_alumResIdx == -2) {
+        s_alumResIdx = GC.getInfoTypeForString("RESOURCE_ALUMINUM");
+    }
+    return (s_alumResIdx >= 0) ? static_cast<ResourceTypes>(s_alumResIdx) : NO_RESOURCE;
+}
+
+inline TechTypes GetRocketryTechType() {
+    static int s_rockTechIdx = -2;
+    if (s_rockTechIdx == -2) {
+        s_rockTechIdx = GC.getInfoTypeForString("TECH_ROCKETRY");
+    }
+    return (s_rockTechIdx >= 0) ? static_cast<TechTypes>(s_rockTechIdx) : NO_TECH;
+}
+
 inline int GetUnitFeatSchemaVersion() {
     int& s_ver = UnitFeatSchemaCacheSlot();
     if (s_ver < 0) {
@@ -1013,7 +1029,8 @@ inline SettlerFailCache& GetSettlerFailCache() {
 inline bool SafeStepToward(CvUnit* pUnit,
                            const CvPlot* pTarget,
                            int iMoveFlags,
-                           int iMaxTurns = 20) {
+                           int iMaxTurns = 20,
+                           const CvPlot* pForbiddenPlot = NULL) {
     if (!IsUnitMovable(pUnit) || pTarget == NULL) {
         return false;
     }
@@ -1031,7 +1048,9 @@ inline bool SafeStepToward(CvUnit* pUnit,
         pUnit->getDomainType() == DOMAIN_LAND;
 
     auto isSafeStepForCiv = [&](const CvPlot* pCand) -> bool {
-        if (!bUnescortedCivilian || pCand == NULL) return true;
+        if (pCand == NULL) return true;
+        if (pForbiddenPlot != NULL && pCand == pForbiddenPlot) return false;
+        if (!bUnescortedCivilian) return true;
         if (pCand->isCity() || pCand->getNumDefenders(ePlayer) > 0) return true;
         return !HasVisibleCaptureThreat(pCand, ePlayer, eTeam);
     };
@@ -1040,6 +1059,9 @@ inline bool SafeStepToward(CvUnit* pUnit,
     if (plotDistance(pUnit->getX(), pUnit->getY(), pTarget->getX(), pTarget->getY()) == 1 &&
         pTarget->isRevealed(eTeam) &&
         pUnit->canMoveInto(*pTarget, safeFlags | CvUnit::MOVEFLAG_DESTINATION)) {
+        if (pForbiddenPlot != NULL && pTarget == pForbiddenPlot) {
+            return false;
+        }
         if (!isSafeStepForCiv(pTarget)) {
             if (IsOverrideTraceEnabled()) {
                 char deltaBuf[160];
@@ -1141,9 +1163,9 @@ inline bool HasOwnedSpaceshipPartNearCapital(CvPlayer& kPlayer, int maxDist = 3)
     return false;
 }
 
-// V26 Space-Conversion (CIV5_FC_V26_SPACE_CONV=1): Run BEFORE RunSettlersAndWorkers finishes
-// Workers/Settlers' moves so friendly non-trade land civilians occupying the Capital step onto
-// a safe adjacent passable hex first, leaving the Capital plot open for arriving Spaceship parts!
+// V26 Space-Conversion + Wave 7 Fix 6c (CIV5_FC_V26_SPACE_CONV=1): Run AFTER RunSettlersAndWorkers
+// (immediately BEFORE RunGreatPeople) so friendly non-trade land civilians occupying the Capital step
+// onto a safe adjacent passable hex and no Worker/Settler can step back onto the Capital before SS arrival!
 inline void UnblockCapitalForSpaceshipParts(CvPlayer& kPlayer) {
     if (!IsV26SpaceConvEnabled()) return;
     if (!HasOwnedSpaceshipPartNearCapital(kPlayer, 3)) return;
@@ -1212,6 +1234,10 @@ inline void UnblockCapitalForSpaceshipParts(CvPlayer& kPlayer) {
             pBlocker->PushMission(CvTypes::getMISSION_MOVE_TO(),
                                   pBestOut->getX(), pBestOut->getY(),
                                   CvUnit::MOVEFLAG_DESTINATION);
+        } else if (pBlocker->isFound() || pBlocker->IsWork()) {
+            // No safe adjacent exit: finish preserved moves cleanly so turn end never stalls.
+            NeuralOrderScope scope(ePlayer, SUB_SETTLER_WORKER);
+            pBlocker->finishMoves();
         }
     }
 }
@@ -1359,6 +1385,13 @@ inline float ScoreWorkerBuild(CvPlayer& kPlayer,
     if (pkBuild->isRepair()) {
         if (pPlot->IsImprovementPillaged()) {
             const ResourceTypes eRes = pPlot->getResourceType(eTeam);
+            if (IsV26SpaceConvEnabled() && eRes != NO_RESOURCE) {
+                const ResourceTypes eAlumRes = GetAluminumResourceType();
+                if (eAlumRes != NO_RESOURCE && eRes == eAlumRes &&
+                    kPlayer.getNumResourceAvailable(eAlumRes, true) <= 3) {
+                    return 13.0f;
+                }
+            }
             return (eRes != NO_RESOURCE) ? 12.0f : 9.5f;
         }
         return -10.0f;
@@ -1403,6 +1436,14 @@ inline float ScoreWorkerBuild(CvPlayer& kPlayer,
                     return bEmpireUnhappy ? 12.5f : 10.5f;
                 }
                 if (eUsage == RESOURCEUSAGE_STRATEGIC) {
+                    if (IsV26SpaceConvEnabled()) {
+                        // Wave 7 Fix 5b: Boost unimproved Aluminum to 13.0f when freeAluminum <= 3!
+                        const ResourceTypes eAlumRes = GetAluminumResourceType();
+                        if (eAlumRes != NO_RESOURCE && eRes == eAlumRes &&
+                            kPlayer.getNumResourceAvailable(eAlumRes, true) <= 3) {
+                            return 13.0f;
+                        }
+                    }
                     return 9.2f;
                 }
                 return 7.4f; // Bonus resource
@@ -2362,6 +2403,15 @@ inline void RunPromotionsAndUpgrades(CvPlayer& kPlayer,
     // ------------------------------------------------------------------
     // Pass 2: Unit Upgrades (when gold allows)
     // ------------------------------------------------------------------
+    const bool v26SpaceConv = UnitsDetail::IsV26SpaceConvEnabled();
+    const ResourceTypes eAlumRes = v26SpaceConv ? UnitsDetail::GetAluminumResourceType() : NO_RESOURCE;
+    bool hasRocketry = false;
+    if (v26SpaceConv && eAlumRes != NO_RESOURCE) {
+        const TechTypes eRockTech = UnitsDetail::GetRocketryTechType();
+        const CvTeamTechs* pTeamTechs = GET_TEAM(kPlayer.getTeam()).GetTeamTechs();
+        hasRocketry = (eRockTech != NO_TECH && pTeamTechs != NULL && pTeamTechs->HasTech(eRockTech));
+    }
+
     for (size_t idx = 0; idx < unitIds.size(); ++idx) {
         const int uid = unitIds[idx];
         CvUnit* pUnit = kPlayer.getUnit(uid);
@@ -2376,6 +2426,20 @@ inline void RunPromotionsAndUpgrades(CvPlayer& kPlayer,
         if (eUpgrade == NO_UNIT) continue;
         const CvUnitEntry* pkNewInfo = GC.getUnitInfo(eUpgrade);
         if (pkNewInfo == NULL) continue;
+
+        if (v26SpaceConv && hasRocketry) {
+            // Wave 7 Fix 5a: Reserve >= 2 free Aluminum post-Rocketry against the upgrade's
+            // net additional Aluminum cost (e.g. Artillery -> Rocket Artillery) to protect SS parts!
+            const int oldAlumReq = std::max(0, pUnit->getUnitInfo().GetResourceQuantityRequirement(eAlumRes));
+            const int newAlumReq = std::max(0, pkNewInfo->GetResourceQuantityRequirement(eAlumRes));
+            const int netAlumCost = newAlumReq - oldAlumReq;
+            if (netAlumCost > 0) {
+                const int freeAlum = kPlayer.getNumResourceAvailable(eAlumRes, true);
+                if (freeAlum - netAlumCost < 2) {
+                    continue;
+                }
+            }
+        }
 
         const int goldNow = (kPlayer.GetTreasury() != NULL) ? kPlayer.GetTreasury()->GetGold() : 0;
         const int cost = pUnit->upgradePrice(eUpgrade);
@@ -2749,12 +2813,14 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                     CvPlot* pDest = GC.getMap().plot(chosen.x, chosen.y);
                     // Agent B #2 Fix: Drop MOVEFLAG_NO_ENEMY_TERRITORY on retreat so threatened units can escape!
                     const int setFlags = (chosen.id == static_cast<int>(SET_RETREAT)) ? 0 : CvUnit::MOVEFLAG_NO_ENEMY_TERRITORY;
-                    ok = UnitsDetail::SafeStepToward(pUnit, pDest, setFlags, 12);
-                    if (!ok) {
+                    ok = UnitsDetail::SafeStepToward(pUnit, pDest, setFlags, 12, pCapPlotForSS);
+                    if (!ok && !(pCapPlotForSS != NULL && pUnit->plot() == pCapPlotForSS)) {
                         pUnit->finishMoves();
                     }
                 } else {
-                    pUnit->finishMoves();
+                    if (!(pCapPlotForSS != NULL && pUnit->plot() == pCapPlotForSS)) {
+                        pUnit->finishMoves();
+                    }
                 }
                 audit.RecordOrderExecution(ePlayer, SUB_SETTLER_WORKER, chosen.tag, ok, iTurn);
             }
@@ -2771,15 +2837,19 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                                     (pUnit->getX() != prevX) ||
                                     (pUnit->getY() != prevY);
             if (!progressed) {
-                NeuralOrderScope scope(ePlayer, SUB_SETTLER_WORKER);
-                pUnit->finishMoves();
+                if (!(pCapPlotForSS != NULL && pUnit->plot() == pCapPlotForSS)) {
+                    NeuralOrderScope scope(ePlayer, SUB_SETTLER_WORKER);
+                    pUnit->finishMoves();
+                }
                 break;
             }
         }
 
         // Ensure settler doesn't stall turn end if moves remain after MAX_SETTLER_STEPS
+        // (except when standing on pCapPlotForSS so UnblockCapitalForSpaceshipParts can step it off!).
         CvUnit* pRem = kPlayer.getUnit(uid);
-        if (UnitsDetail::IsUnitMovable(pRem)) {
+        if (UnitsDetail::IsUnitMovable(pRem) &&
+            !(pCapPlotForSS != NULL && pRem->plot() == pCapPlotForSS)) {
             NeuralOrderScope scope(ePlayer, SUB_SETTLER_WORKER);
             pRem->finishMoves();
         }
@@ -2970,6 +3040,7 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                     const bool isNeutralPlot = !pLoop->isOwned();
                     if (!isOwnPlot && !isNeutralPlot && !isArchaeologist) continue;
                     if (pLoop->isCity() || pLoop->isImpassable(eTeam)) continue;
+                    if (pCapPlotForSS != NULL && pLoop == pCapPlotForSS) continue;
                     if (bSeaWorker && !pLoop->isWater()) continue;
                     if (!bSeaWorker && pLoop->isWater()) continue;
                     if (UnitsDetail::HasOtherFriendlyWorkerOnPlot(pLoop, ePlayer, uid)) continue;
@@ -3075,20 +3146,41 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                     int totalWorkable = 0;
                     int unimprovedCount = 0;
                     int unimpWorkedCount = 0;
+                    bool foundAlumReconnect = false;
                     const CvPlot* pBestPlot = NULL;
                     BuildTypes bestBuild = NO_BUILD;
                     float bestPlotScore = 0.0f;
+                    const int remoteRad = v26SpaceConv ? 3 : 2;
+                    const ResourceTypes eAlumRes = v26SpaceConv ? UnitsDetail::GetAluminumResourceType() : NO_RESOURCE;
 
-                    for (int dx = -2; dx <= 2; ++dx) {
-                        for (int dy = -2; dy <= 2; ++dy) {
-                            CvPlot* pLoop = plotXYWithRangeCheck(pCity->getX(), pCity->getY(), dx, dy, 2);
+                    for (int dx = -remoteRad; dx <= remoteRad; ++dx) {
+                        for (int dy = -remoteRad; dy <= remoteRad; ++dy) {
+                            CvPlot* pLoop = plotXYWithRangeCheck(pCity->getX(), pCity->getY(), dx, dy, remoteRad);
                             if (pLoop == NULL || !pLoop->isRevealed(eTeam) || pLoop->getOwner() != ePlayer ||
                                 pLoop->isCity() || pLoop->isWater() || pLoop->isImpassable(eTeam)) {
                                 continue;
                             }
+                            if (pCapPlotForSS != NULL && pLoop == pCapPlotForSS) continue;
                             ++totalWorkable;
                             const bool isUnimp = (pLoop->getImprovementType() == NO_IMPROVEMENT || pLoop->IsImprovementPillaged());
-                            if (!isUnimp) continue;
+                            bool needsAlumReconnect = false;
+                            if (v26SpaceConv && !isUnimp && eAlumRes != NO_RESOURCE &&
+                                pLoop->getResourceType(eTeam) == eAlumRes) {
+                                // Wave 7 Fix 5c: Do NOT skip already-improved tiles (e.g. Lumber Mill / Trading Post)
+                                // whose current improvement fails to connect a newly revealed Aluminum deposit!
+                                const ImprovementTypes eLoopImp = pLoop->getImprovementType();
+                                const CvImprovementEntry* pkLoopImp =
+                                    (eLoopImp != NO_IMPROVEMENT) ? GC.getImprovementInfo(eLoopImp) : NULL;
+                                const bool connectsAlum =
+                                    (pkLoopImp != NULL) &&
+                                    (pkLoopImp->IsCreatedByGreatPerson() ||
+                                     pkLoopImp->IsConnectsResource(eAlumRes) ||
+                                     pkLoopImp->IsImprovementResourceMakesValid(eAlumRes));
+                                if (!connectsAlum) {
+                                    needsAlumReconnect = true;
+                                }
+                            }
+                            if (!isUnimp && !needsAlumReconnect) continue;
                             if (UnitsDetail::HasOtherFriendlyWorkerOnPlot(pLoop, ePlayer, uid)) continue;
                             if (UnitsDetail::CountAdjacentVisibleEnemies(pLoop, ePlayer, eTeam) > 0 &&
                                 pLoop->getNumDefenders(ePlayer) == 0) {
@@ -3108,6 +3200,7 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                             }
                             if (localBestB != NO_BUILD && localBestS > 0.5f) {
                                 ++unimprovedCount;
+                                if (needsAlumReconnect) foundAlumReconnect = true;
                                 if (pLoop->isBeingWorked()) ++unimpWorkedCount;
                                 if (localBestS > bestPlotScore) {
                                     bestPlotScore = localBestS;
@@ -3120,7 +3213,11 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
 
                     if (pBestPlot == NULL || unimprovedCount <= 0) continue;
                     // Offer whenever city has zero local workers OR heavy unimproved backlog (>=3 tiles)
-                    if (workersNearCity >= 1 && unimprovedCount < 3 && !cands.empty()) continue;
+                    // OR (under V26) an unconnected revealed Aluminum deposit needing re-improvement.
+                    if (workersNearCity >= 1 && unimprovedCount < 3 &&
+                        !(v26SpaceConv && foundAlumReconnect) && !cands.empty()) {
+                        continue;
+                    }
 
                     int pathTurns = d;
                     const int flags = CvUnit::MOVEFLAG_NO_ENEMY_TERRITORY;
@@ -3198,12 +3295,14 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                 } else if (chosen.id == static_cast<int>(WRK_MOVE_WORK)) {
                     CvPlot* pDest = GC.getMap().plot(chosen.x, chosen.y);
                     const int flags = CvUnit::MOVEFLAG_NO_ENEMY_TERRITORY;
-                    ok = UnitsDetail::SafeStepToward(pUnit, pDest, flags, 16);
-                    if (!ok) {
+                    ok = UnitsDetail::SafeStepToward(pUnit, pDest, flags, 16, pCapPlotForSS);
+                    if (!ok && !(pCapPlotForSS != NULL && pUnit->plot() == pCapPlotForSS)) {
                         pUnit->finishMoves();
                     }
                 } else {
-                    pUnit->finishMoves();
+                    if (!(pCapPlotForSS != NULL && pUnit->plot() == pCapPlotForSS)) {
+                        pUnit->finishMoves();
+                    }
                 }
                 audit.RecordOrderExecution(ePlayer, SUB_SETTLER_WORKER, chosen.tag, ok, iTurn);
             }
@@ -3220,14 +3319,17 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                                     (pUnit->getX() != prevX) ||
                                     (pUnit->getY() != prevY);
             if (!progressed) {
-                NeuralOrderScope scope(ePlayer, SUB_SETTLER_WORKER);
-                pUnit->finishMoves();
+                if (!(pCapPlotForSS != NULL && pUnit->plot() == pCapPlotForSS)) {
+                    NeuralOrderScope scope(ePlayer, SUB_SETTLER_WORKER);
+                    pUnit->finishMoves();
+                }
                 break;
             }
         }
 
         CvUnit* pRem = kPlayer.getUnit(uid);
-        if (UnitsDetail::IsUnitMovable(pRem)) {
+        if (UnitsDetail::IsUnitMovable(pRem) &&
+            !(pCapPlotForSS != NULL && pRem->plot() == pCapPlotForSS)) {
             NeuralOrderScope scope(ePlayer, SUB_SETTLER_WORKER);
             pRem->finishMoves();
         }
@@ -4321,7 +4423,10 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                     const CvCity* pEnemyCity = isEnemyCity ? pAdj->getPlotCity() : NULL;
                     const CvUnit* pDef = pAdj->getVisibleEnemyDefender(ePlayer);
 
-                    const int atkStr = std::max(1, pUnit->GetMaxAttackStrength(pCurPlot, pAdj, pDef) / 100);
+                    // Wave 7 Fix 3 (V26): When attacking an enemy city, pass NULL (not garrison pDef)
+                    // to GetMaxAttackStrength so city attack strength isn't miscomputed against the garrison!
+                    const CvUnit* pAtkTarget = (UnitsDetail::IsV26SpaceConvEnabled() && pEnemyCity != NULL) ? NULL : pDef;
+                    const int atkStr = std::max(1, pUnit->GetMaxAttackStrength(pCurPlot, pAdj, pAtkTarget) / 100);
                     int defStr = 1;
                     float defHpFrac = 1.0f;
                     bool bCivilianCapture = false;
@@ -5316,10 +5421,20 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                        eDoneAct == ACT_AIR_STRIKE || eDoneAct == ACT_NUKE) {
                 threatMap.MarkDirty();
                 NotifyWorldUnitMoved(ePlayer, false);
+                bool enemyKilledRefresh = false;
                 if (!attackedCityTag && chosen.sub_id >= 0) {
                     const CvPlot* pTargPlot = GC.getMap().plot(chosen.x, chosen.y);
                     if (pTargPlot != NULL && pTargPlot->isVisible(eTeam) && !pTargPlot->isVisibleEnemyUnit(ePlayer)) {
                         NotifyWorldEntityDead(ePlayer, chosen.sub_id, 3);
+                        enemyKilledRefresh = true;
+                    }
+                }
+                if (!enemyKilledRefresh && UnitsDetail::IsV26SpaceConvEnabled()) {
+                    const CvUnit* pAttCheck = kPlayer.getUnit(uid);
+                    if (pAttCheck != NULL && !pAttCheck->IsDead() && !pAttCheck->isDelayedDeath()) {
+                        // Wave 7 Fix 2: Refresh cached enemy unit/city HP after non-lethal combat attacks
+                        // before the next unit acts (attacker death refreshes immediately at line 5334).
+                        NotifyWorldCombatResolved(ePlayer);
                     }
                 }
             } else if (eDoneAct == ACT_PLUNDER_TR) {
@@ -5382,10 +5497,12 @@ inline MilitaryOpPlan RunAllUnits(CvPlayer& kPlayer,
 
     RunPromotionsAndUpgrades(kPlayer, brain, audit, empireFeat);
     MilitaryOpPlan opPlan = SelectMilitaryOperations(kPlayer, brain, audit, empireFeat);
+    RunSettlersAndWorkers(kPlayer, brain, audit, empireFeat);
     if (UnitsDetail::IsV26SpaceConvEnabled()) {
+        // Wave 7 Fix 6c: Run AFTER RunSettlersAndWorkers and immediately BEFORE RunGreatPeople
+        // so Workers/Settlers never re-occupy pCapPlotForSS before arriving Spaceship parts!
         UnitsDetail::UnblockCapitalForSpaceshipParts(kPlayer);
     }
-    RunSettlersAndWorkers(kPlayer, brain, audit, empireFeat);
     RunGreatPeople(kPlayer, opPlan, brain, audit, empireFeat);
     RunCombatAndReconUnits(kPlayer, opPlan, brain, audit, empireFeat);
     // Post-movement promotion & upgrade pass (#15): units that stepped inside friendly borders

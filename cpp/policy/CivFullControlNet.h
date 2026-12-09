@@ -623,13 +623,15 @@ struct CachedFlags {
     float plan_ema;       // <= 0.0f = interval mode (default), (0, 1] = continuous EMA/gate mode
     int   rival_obs;      // -1 = uninitialized, 0 = OFF (default), 1 = ON
     int   varlen_world;   // -1 = uninitialized, 0 = OFF (legacy L=64), 1 = ON (dynamic 64/96/128/192)
+    int   v26_space_conv; // -1 = uninitialized, 0 = OFF (default), 1 = ON
 
     CachedFlags()
         : plan_persist(-1),
           plan_interval(10),
           plan_ema(0.0f),
           rival_obs(-1),
-          varlen_world(-1) {}
+          varlen_world(-1),
+          v26_space_conv(-1) {}
 };
 
 inline CachedFlags& FlagsSingleton() {
@@ -660,6 +662,9 @@ inline void EnsureLoaded() {
     if (f.varlen_world < 0) {
         f.varlen_world = ParseBoolEnvDefaultFalse("CIV5_FC_VARLEN_WORLD") ? 1 : 0;
     }
+    if (f.v26_space_conv < 0) {
+        f.v26_space_conv = ParseBoolEnvDefaultFalse("CIV5_FC_V26_SPACE_CONV") ? 1 : 0;
+    }
 }
 
 inline bool IsPlanPersistEnabled() {
@@ -687,17 +692,23 @@ inline bool IsVarlenWorldEnabled() {
     return FlagsSingleton().varlen_world != 0;
 }
 
+inline bool IsV26SpaceConvEnabled() {
+    EnsureLoaded();
+    return FlagsSingleton().v26_space_conv != 0;
+}
+
 inline void SetVarlenWorldForTest(int mode) {
     FlagsSingleton().varlen_world = (mode < 0) ? -1 : ((mode != 0) ? 1 : 0);
 }
 
 inline void ResetForFork() {
     CachedFlags& f = FlagsSingleton();
-    f.plan_persist  = -1;
-    f.plan_interval = 10;
-    f.plan_ema      = 0.0f;
-    f.rival_obs     = -1;
-    f.varlen_world  = -1;
+    f.plan_persist   = -1;
+    f.plan_interval  = 10;
+    f.plan_ema       = 0.0f;
+    f.rival_obs      = -1;
+    f.varlen_world   = -1;
+    f.v26_space_conv = -1;
 }
 
 // Pure deterministic encoder for the 4 zero-padded Capital dims SLOT_OWN_CITY_START[20..23]
@@ -4432,7 +4443,12 @@ public:
         if (actNs != WorldEncodeCache::PTR_NONE && ctx.actor_id >= 0) {
             actorSlot = cache.ResolvePointerSlotTyped(actNs, ctx.actor_id, NON_SPATIAL_COORD, NON_SPATIAL_COORD);
         }
-        if (actorSlot >= 0) {
+        if (v24_config::IsV26SpaceConvEnabled() && ctx.has_live_actor) {
+            // Wave 7 Fix 1: Always use live actor coords & features instead of stale cache.snapshot
+            // (even when actorSlot >= 0) so moved/wounded actors get exact act_qr, act_feat & wrapped cand_rel_qr!
+            OffsetToAxial(ctx.actor_x, ctx.actor_y, act.act_qr[0], act.act_qr[1]);
+            for (int i = 0; i < 12; ++i) act.act_feat[i] = CivFC::detail::SanitizeFloat(ctx.actor_feat[i]);
+        } else if (actorSlot >= 0) {
             act.act_qr[0] = cache.snapshot.hex_qr[actorSlot][0];
             act.act_qr[1] = cache.snapshot.hex_qr[actorSlot][1];
             for (int i = 0; i < 12; ++i) act.act_feat[i] = cache.snapshot.feat[actorSlot][i];

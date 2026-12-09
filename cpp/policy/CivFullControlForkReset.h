@@ -1082,6 +1082,7 @@ inline bool PostForkResetChild(const ForkBranchSpec& spec,
 
     // 10. Reset full-control turn/epoch/cooldown/settler caches when full player stack is present.
 #ifdef CIVFC_DIPLO_HEADER_INCLUDED
+    CivFC::diplo_detail::ResetEnvCachesForFork();
     CivFC::diplo_detail::DiploCooldownState::Instance().ResetAll();
     rep.diplo_cooldown_reset = true;
 #endif
