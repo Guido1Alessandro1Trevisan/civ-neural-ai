@@ -1016,8 +1016,12 @@ def parse_audit_json(audit_path: Path, stdout_text: str = "", seat: int = 0) -> 
     return out
 
 
+_FCT1_FLAG_VARLEN_WORLD = 1
+_FCT1_VALID_WORLD_BUCKETS = (64, 96, 128, 192)
+
+
 def parse_fct1_space_funnel(fct1_path: Path, seat: int = 0) -> Dict[str, Any]:
-    """Fast streaming binary parser for exact Rocketry/Apollo/SS-part Space funnel from `.fct1`."""
+    """Fast streaming binary parser for exact Rocketry/Apollo/SS-part Space funnel from legacy & varlen `.fct1(.gz)`."""
     res: Dict[str, Any] = {
         "rocketry_turn": None,
         "apollo_offered": 0,
@@ -1026,12 +1030,22 @@ def parse_fct1_space_funnel(fct1_path: Path, seat: int = 0) -> Dict[str, Any]:
         "ss_parts_offered": 0,
         "ss_parts_picked": 0,
         "ss_parts_added": 0,
+        "ss_add_offered": 0,
     }
     if not fct1_path.is_file() or fct1_path.stat().st_size < 24:
         return res
 
-    raw = fct1_path.read_bytes()
-    _magic, _ver, dw, dc, fdtype, _ = _FCT1_HDR.unpack_from(raw, 0)
+    if str(fct1_path).endswith(".gz"):
+        import gzip
+
+        raw = gzip.open(fct1_path, "rb").read()
+    else:
+        raw = fct1_path.read_bytes()
+    if len(raw) < 24:
+        return res
+    _magic, _ver, dw, dc, fdtype, flags = _FCT1_HDR.unpack_from(raw, 0)
+    is_varlen = (int(flags) & _FCT1_FLAG_VARLEN_WORLD) != 0
+    ptr_sz = 2 if is_varlen else 1
     ffmt = "e" if fdtype == 1 else "f"
     fsz = 2 if fdtype == 1 else 4
     pos = 24
@@ -1043,8 +1057,16 @@ def parse_fct1_space_funnel(fct1_path: Path, seat: int = 0) -> Dict[str, Any]:
         if ft == 1:
             if pos + 20 > n_bytes:
                 break
-            _weid, _turn, _s, _mw, _mh, _wx, n_act, has_mp, _ = _FCT1_WMETA.unpack_from(raw, pos)
-            pos += 20 + 64 + 64 + 256 + 1024 + (n_act * dw * fsz)
+            _weid, _turn, _s, _mw, _mh, _wx, _n_act, has_mp, l_world_byte = _FCT1_WMETA.unpack_from(raw, pos)
+            l_w = int(l_world_byte) if (is_varlen and int(l_world_byte) in _FCT1_VALID_WORLD_BUCKETS) else 64
+            rel_packed_bytes = (l_w * l_w + 3) // 4
+            world_fixed_tail = l_w + l_w + (l_w * 4) + rel_packed_bytes
+            if pos + 20 + world_fixed_tail > n_bytes:
+                break
+            mask_start = pos + 20 + l_w
+            mask_bytes = raw[mask_start : mask_start + l_w]
+            n_act = l_w - mask_bytes.count(0)
+            pos += 20 + world_fixed_tail + (n_act * dw * fsz)
             if has_mp:
                 pos += (64 + 10) * fsz
         elif ft == 2:
@@ -1054,10 +1076,10 @@ def parse_fct1_space_funnel(fct1_path: Path, seat: int = 0) -> Dict[str, Any]:
                 raw, pos
             )
             pos += 32 + 16 * fsz
-            if pos + k_cands * (2 + 4 + dc * fsz) > n_bytes:
+            if pos + k_cands * (1 + ptr_sz + 4 + dc * fsz) > n_bytes:
                 break
             c_verb = raw[pos : pos + k_cands]
-            pos += k_cands + k_cands + k_cands * 4
+            pos += k_cands * (1 + ptr_sz + 4)
             c_feat = struct.unpack_from(f"<{k_cands * dc}{ffmt}", raw, pos)
             pos += k_cands * dc * fsz
 
@@ -1085,16 +1107,30 @@ def parse_fct1_space_funnel(fct1_path: Path, seat: int = 0) -> Dict[str, Any]:
                         res["apollo_done_turn"] = int(turn)
                     if 0 <= ch < k_cands and c_verb[ch] == 4 and c_feat[ch * dc + 12] > 0.75:
                         res["ss_parts_picked"] += 1
-            elif sub_id == 14 and 0 <= ch < k_cands:
-                base = ch * dc
-                f0 = float(c_feat[base + 0])
-                f2 = float(c_feat[base + 2])
-                f12 = float(c_feat[base + 12])
-                # Only true GP_SPACESHIP (verb 59: feat[0]=4.0, feat[2]=3.0, feat[12]=1.0);
-                # excludes GP_HURRY on World Wonders (feat[0]=9.8, feat[2]=4.0) and
-                # GP_SPACESHIP_TO_CAPITAL move steps (verb 57: feat[0]=3.8, feat[2]=2.8).
-                if c_verb[ch] == 59 and f12 > 0.75 and 3.9 <= f0 <= 4.15 and 2.9 <= f2 <= 3.15:
-                    res["ss_parts_added"] = min(6, res["ss_parts_added"] + 1)
+            elif sub_id == 14:
+                has_add = False
+                for k in range(k_cands):
+                    base_k = k * dc
+                    if (
+                        c_verb[k] == 59
+                        and float(c_feat[base_k + 12]) > 0.75
+                        and 3.9 <= float(c_feat[base_k + 0]) <= 4.15
+                        and 2.9 <= float(c_feat[base_k + 2]) <= 3.15
+                    ):
+                        has_add = True
+                        break
+                if has_add:
+                    res["ss_add_offered"] += 1
+                if 0 <= ch < k_cands:
+                    base = ch * dc
+                    f0 = float(c_feat[base + 0])
+                    f2 = float(c_feat[base + 2])
+                    f12 = float(c_feat[base + 12])
+                    # Only true GP_SPACESHIP (verb 59: feat[0]=4.0, feat[2]=3.0, feat[12]=1.0);
+                    # excludes GP_HURRY on World Wonders (feat[0]=9.8, feat[2]=4.0) and
+                    # GP_SPACESHIP_TO_CAPITAL move steps (verb 57: feat[0]=3.8, feat[2]=2.8).
+                    if c_verb[ch] == 59 and f12 > 0.75 and 3.9 <= f0 <= 4.15 and 2.9 <= f2 <= 3.15:
+                        res["ss_parts_added"] = min(6, res["ss_parts_added"] + 1)
         elif ft == 3:
             pos += 16
         else:

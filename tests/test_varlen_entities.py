@@ -1075,6 +1075,75 @@ class TestVarlenRLPlumbing(unittest.TestCase):
                 self.assertTrue(out_cvfc.is_file())
                 self.assertTrue(metrics_p.is_file())
 
+    def test_parse_fct1_space_funnel_varlen_and_legacy(self) -> None:
+        import struct
+        import fc_eval
+
+        dw, dc = 24, 16
+        with tempfile.TemporaryDirectory() as td:
+            for is_varlen, l_w in ((False, 64), (True, 128)):
+                flags = 1 if is_varlen else 0
+                ptr_fmt = "<h" if is_varlen else "<b"
+                buf = bytearray()
+                # Header: magic, ver, dw, dc, fdtype=1 (fp16), flags
+                buf += fc_eval._FCT1_HDR.pack(0x31544346, 1, dw, dc, 1, flags)
+
+                # World frame with l_w entities, 10 active, has_mp=1
+                n_act = 10
+                buf += fc_eval._FCT1_FTYPE.pack(1)
+                buf += fc_eval._FCT1_WMETA.pack(1, 250, 0, 66, 42, 1, n_act, 1, l_w)
+                buf += bytes([1] * l_w)  # type_id
+                buf += bytes([1] * n_act + [0] * (l_w - n_act))  # mask
+                buf += bytes(l_w * 4)  # hex_qr
+                buf += bytes((l_w * l_w + 3) // 4)  # rel_packed
+                buf += bytes(n_act * dw * 2)  # active feat (fp16)
+                buf += bytes((64 + 10) * 2)  # mem_prev + plan_probs
+
+                def _add_decision(turn: int, sub_id: int, verbs: list, feats: list, chosen: int) -> None:
+                    k = len(verbs)
+                    buf.extend(fc_eval._FCT1_FTYPE.pack(2))
+                    buf.extend(fc_eval._FCT1_DMETA.pack(turn, 0, sub_id, 0, 0, k, 1, 5, 5, chosen, 0, -0.5, 0.1))
+                    buf.extend(bytes(16 * 2))  # act_feat
+                    buf.extend(bytes(verbs))
+                    for idx in range(k):
+                        buf.extend(struct.pack(ptr_fmt, min(idx, 120)))
+                    buf.extend(bytes(k * 4))  # rel_qr
+                    flat_f = [v for row in feats for v in row]
+                    buf.extend(struct.pack(f"<{len(flat_f)}e", *flat_f))
+
+                # 1. Turn 255: Apollo offered & picked (sub_id=1, verb=6, f12=1.0)
+                f_norm = [0.0] * dc
+                f_ap = [0.0] * dc
+                f_ap[12] = 1.0
+                _add_decision(255, 1, [3, 6], [f_norm, f_ap], chosen=1)
+
+                # 2. Turn 265: SS part offered & picked (sub_id=1, verb=4, f12=1.0)
+                f_ss = [0.0] * dc
+                f_ss[12] = 1.0
+                _add_decision(265, 1, [3, 4], [f_norm, f_ss], chosen=1)
+
+                # 3. Turn 275: GP_SPACESHIP offered & added (sub_id=14, verb=59, f0=4.0, f2=3.0, f12=1.0)
+                f_add = [0.0] * dc
+                f_add[0] = 4.0
+                f_add[2] = 3.0
+                f_add[12] = 1.0
+                _add_decision(275, 14, [0, 59], [f_norm, f_add], chosen=1)
+
+                # 4. Turn 280: GP_SPACESHIP offered & skipped (chosen=0)
+                _add_decision(280, 14, [0, 59], [f_norm, f_add], chosen=0)
+
+                p = Path(td) / f"trace_v{int(is_varlen)}.fct1"
+                p.write_bytes(bytes(buf))
+                got = fc_eval.parse_fct1_space_funnel(p, seat=0)
+                self.assertEqual(got["rocketry_turn"], 255)
+                self.assertEqual(got["apollo_offered"], 1)
+                self.assertEqual(got["apollo_picked"], 1)
+                self.assertEqual(got["apollo_done_turn"], 265)
+                self.assertEqual(got["ss_parts_offered"], 1)
+                self.assertEqual(got["ss_parts_picked"], 1)
+                self.assertEqual(got["ss_add_offered"], 2)
+                self.assertEqual(got["ss_parts_added"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
