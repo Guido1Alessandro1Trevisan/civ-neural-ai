@@ -1003,3 +1003,42 @@ def test_infra_guard_p0_mid_reap_fresh_claim_and_gcloud_outage_resilience(tmp_pa
     assert r3["reaped_vms"] == ["civ5-rl-exp2"]
     assert stopped == ["civ5-rl-exp2"]
 
+
+def test_full_fleet_saturation_defaults_never_underprovision_cpus() -> None:
+    """Structural anti-underprovisioning guard: all RL, factorial, and eval defaults must saturate the full Spot CPU fleet."""
+    import fc_online_rl as online_rl
+    import run_arch_factorial_2x2 as fac
+
+    n_fleet = len(online_rl.DEFAULT_CPU_FLEET)
+    assert n_fleet >= 24
+    assert len(fleet.DEFAULT_FLEET) == n_fleet
+
+    # 1. Online RL config & CLI default to ALL provisioned Spot CPU VMs + >=48 games/VM (physical core saturation)
+    rl_cfg = online_rl.OnlineRLConfig()
+    assert rl_cfg.cpu_vms == str(n_fleet)
+    assert rl_cfg.games_per_vm >= 48
+
+    rl_parser = online_rl.build_arg_parser()
+    rl_args = rl_parser.parse_args(["run"])
+    assert rl_args.cpu_vms == str(n_fleet)
+    assert rl_args.games_per_vm >= 48
+
+    # 2. 2x2 factorial defaults to parallel_arms=True across ALL 24 named VMs (6 disjoint VMs per arm, 0 idle spares)
+    assert fac.DEFAULT_PARALLEL_ARMS is True
+    assert fac.DEFAULT_CPU_VM_COUNT == n_fleet
+    assert fac.DEFAULT_GAMES_PER_VM >= 48
+    fac_cfg = fac.SharedFactorialConfig(frozen_anchor_sha256="a" * 64)
+    default_vms = [v.strip() for v in fac_cfg.cpu_vms.split(",") if v.strip()]
+    assert len(default_vms) == n_fleet
+    arms = fac.build_factorial_2x2_arms(fac_cfg)
+    shards, spares = fac.shard_cpu_vms_balanced(default_vms, arms)
+    assert len(shards) == 4
+    per_arm_counts = {aid: len(csv_str.split(",")) for aid, csv_str in shards.items()}
+    assert set(per_arm_counts.values()) == {n_fleet // 4}
+    assert spares == []
+
+    # 3. Eval fleet CLI defaults to ALL provisioned Spot VMs (auto-capped to non-empty seed shards at runtime)
+    eval_src = (REPO_ROOT / "scripts" / "fc_eval_fleet.py").read_text(encoding="utf-8")
+    assert 'default=str(len(DEFAULT_FLEET))' in eval_src
+
+

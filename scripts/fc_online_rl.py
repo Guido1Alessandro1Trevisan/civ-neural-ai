@@ -338,6 +338,8 @@ DEFAULT_GPU_VMS: Dict[str, VMNode] = {
 }
 
 CPU_FLEET_BY_NAME: Dict[str, VMNode] = {vm.name: vm for vm in DEFAULT_CPU_FLEET}
+DEFAULT_FULL_CPU_VMS: str = str(len(DEFAULT_CPU_FLEET))
+DEFAULT_GAMES_PER_VM: int = 48
 
 
 # ============================================================================
@@ -3829,7 +3831,7 @@ def run_local_gpu_learner_step(
 class OnlineRLConfig:
     lineage_id: str = "lineage_01"
     mode: str = "curriculum_ladder"
-    cpu_vms: str = "4"
+    cpu_vms: str = DEFAULT_FULL_CPU_VMS
     gpu_vm: str = "civ5-rl-learner"
     engine_profile: str = ""
     binary: str = DEFAULT_BINARY
@@ -3854,7 +3856,7 @@ class OnlineRLConfig:
     shared_gpu_queue: bool = False
     shared_gpu_poll_sec: float = 5.0
     shared_gpu_wait_timeout_sec: float = 1800.0
-    games_per_vm: int = 32
+    games_per_vm: int = DEFAULT_GAMES_PER_VM
     group_k: int = 4
     seed_base: int = DEFAULT_ONLINE_SEED_BASE
     outer_gate_every: int = 15
@@ -5845,8 +5847,8 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--mode", choices=VALID_MODES, default="curriculum_ladder")
     parser.add_argument(
         "--cpu-vms",
-        default="4",
-        help="Number of Spot CPU VMs or comma-separated VM names from the 14-VM fleet",
+        default=DEFAULT_FULL_CPU_VMS,
+        help=f"Number of Spot CPU VMs or comma-separated VM names from the {len(DEFAULT_CPU_FLEET)}-VM fleet (default: all {len(DEFAULT_CPU_FLEET)})",
     )
     parser.add_argument(
         "--gpu-vm",
@@ -5918,7 +5920,7 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         default=False,
         help="Acquire the shared GPU VM claim only around each train step (polling every 5s up to 1800s) and leave it warm while sibling lineages are active",
     )
-    parser.add_argument("--games-per-vm", type=int, default=32, help="Games collected per CPU VM per iteration")
+    parser.add_argument("--games-per-vm", type=int, default=DEFAULT_GAMES_PER_VM, help=f"Games collected per CPU VM per iteration (default {DEFAULT_GAMES_PER_VM} to saturate physical cores)")
     parser.add_argument("--group-k", type=int, default=4, help="CRN rollouts per seed on CPU actors (default 4)")
     parser.add_argument("--seed-base", type=int, default=DEFAULT_ONLINE_SEED_BASE, help="Disjoint base seed (>=1600001)")
     parser.add_argument("--outer-gate-every", type=int, default=15)
@@ -6017,7 +6019,7 @@ def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
         min_decisions_per_update=args.min_decisions_per_update,
         max_decisions_per_update=max(0, int(getattr(args, "max_decisions_per_update", 0) or 0)),
         shared_gpu_queue=bool(getattr(args, "shared_gpu_queue", False)),
-        games_per_vm=int(getattr(args, "games_per_vm", 32) or 32),
+        games_per_vm=int(getattr(args, "games_per_vm", DEFAULT_GAMES_PER_VM) or DEFAULT_GAMES_PER_VM),
         group_k=int(getattr(args, "group_k", 4) or 4),
         seed_base=int(getattr(args, "seed_base", DEFAULT_ONLINE_SEED_BASE) or DEFAULT_ONLINE_SEED_BASE),
         outer_gate_every=args.outer_gate_every,

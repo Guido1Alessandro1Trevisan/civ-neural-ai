@@ -462,6 +462,7 @@ def test_default_binaries_cli_flags_and_verified_train_eval_commands(tmp_path: P
     rc = fac.main(
         [
             "--dry-run",
+            "--sequential-arms",
             "--anchor-cvfc", str(anchor),
             "--cpu-vms", "civ5-rl-w1,civ5-rl-w2",
             "--gpu-vm", "civ5-rl-gpu-v2",
@@ -720,6 +721,7 @@ def test_live_execute_outcome_aggregation_end_to_end(tmp_path: Path) -> None:
         dry_run=False,
         confirm_live_spend=True,
         command_runner=fake_runner,
+        parallel_arms=False,
     )
 
     # 1 anchor eval + 4*(1 train + 1 eval) = 9 commands total

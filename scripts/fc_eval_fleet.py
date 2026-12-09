@@ -1571,7 +1571,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--turns", type=int, default=360)
     ap.add_argument("--temp", type=float, default=0.0)
     ap.add_argument("--feat-schema", type=int, default=2)
-    ap.add_argument("--vms", default="3", help="Number of Spot VMs or comma-separated VM names to run in parallel (default 3)")
+    ap.add_argument(
+        "--vms",
+        default=str(len(DEFAULT_FLEET)),
+        help=f"Number of Spot VMs or comma-separated VM names to run in parallel (default: all {len(DEFAULT_FLEET)}, auto-capped to non-empty seed shards)",
+    )
     ap.add_argument("--fleet-offset", type=int, default=0, help="Starting index into DEFAULT_FLEET (for disjoint parallel evals)")
     ap.add_argument("--workers-per-vm", type=int, default=96)
     ap.add_argument(
@@ -1705,7 +1709,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     raw_vms_str = str(args.vms).strip()
     if raw_vms_str.isdigit():
         eff_fleet = DEFAULT_FLEET
-        eff_vms_cnt = int(raw_vms_str)
+        max_useful = max(1, len(partition_seeds(args.seed_start, args.n_seeds, int(raw_vms_str), align=3)))
+        eff_vms_cnt = min(int(raw_vms_str), max_useful)
     else:
         wanted = [x.strip() for x in raw_vms_str.split(",") if x.strip()]
         fleet_by_name = {n: z for n, z in DEFAULT_FLEET}

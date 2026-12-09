@@ -41,6 +41,41 @@ import numpy as np
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+try:
+    from fc_online_rl import DEFAULT_CPU_FLEET as _ONLINE_RL_CPU_FLEET
+
+    DEFAULT_ALL_CPU_VMS: Tuple[str, ...] = tuple(vm.name for vm in _ONLINE_RL_CPU_FLEET)
+except Exception:
+    DEFAULT_ALL_CPU_VMS = (
+        "civ5-rl-exp4",
+        "civ5-rl-big-w4",
+        "civ5-rl-big-w2",
+        "civ5-rl-big-s1",
+        "civ5-rl-big-e5",
+        "civ5-rl-big-c1",
+        "civ5-rl-big-e1",
+        "civ5-rl-big-e4",
+        "civ5-rl-big-e5n",
+        "civ5-rl-big-s1n",
+        "civ5-rl-big-w4n",
+        "civ5-rl-exp2",
+        "civ5-rl-exp3",
+        "civ5-rl-train-1",
+        "civ5-rl-big-c3",
+        "civ5-rl-big-e2",
+        "civ5-rl-big-e4c",
+        "civ5-rl-big-w4c",
+        "civ5-rl-n2-c1a",
+        "civ5-rl-n2-e1d",
+        "civ5-rl-n2-e4a",
+        "civ5-rl-n2-w1b",
+        "civ5-rl-n2-w2b",
+        "civ5-rl-n2-w3a",
+    )
 
 DEFAULT_DEV_ANCHOR_CVFC = (
     "/home/guido/civ/runs/online_rl/s22_v25_2_fixed_ppo_clean/checkpoints/pi_0001.cvfc"
@@ -66,8 +101,10 @@ DEFAULT_DIFFICULTIES: Tuple[str, ...] = ("prince", "king", "emperor", "deity")
 DEFAULT_MAPS: Tuple[str, ...] = ("Pangaea.lua", "Continents.lua", "Archipelago.lua")
 
 # Verified GCP Spot hourly cost defaults (matching civ5-controller fleet ledger)
-DEFAULT_CPU_VM_SPOT_USD_PER_HR = 0.58  # e.g., n2-highcpu-128 Spot
-DEFAULT_CPU_VM_COUNT = 4
+DEFAULT_CPU_VM_SPOT_USD_PER_HR = 0.58  # e.g., n2d-highcpu-128 Spot
+DEFAULT_CPU_VM_COUNT = len(DEFAULT_ALL_CPU_VMS)
+DEFAULT_CPU_VMS_CSV = ",".join(DEFAULT_ALL_CPU_VMS)
+DEFAULT_PARALLEL_ARMS = True
 DEFAULT_GPU_SPOT_USD_PER_HR = 1.45  # e.g., A100-40GB / L4 burst weighted Spot
 
 
@@ -159,7 +196,7 @@ class SharedFactorialConfig:
     minibatch_size: int = 1024
     budget_cap_usd: float = 180.0
     cpu_vm_count: int = DEFAULT_CPU_VM_COUNT
-    cpu_vms: str = ""
+    cpu_vms: str = DEFAULT_CPU_VMS_CSV
     gpu_vm: str = DEFAULT_GPU_VM
     shared_gpu_queue: bool = DEFAULT_SHARED_GPU_QUEUE
     games_per_vm: int = DEFAULT_GAMES_PER_VM
@@ -1689,7 +1726,7 @@ def run_factorial_2x2(
     confirm_live_spend: bool = False,
     expected_anchor_sha256: str = "",
     command_runner: Optional[Callable[[Sequence[str]], int]] = None,
-    parallel_arms: bool = False,
+    parallel_arms: bool = DEFAULT_PARALLEL_ARMS,
     arm_gpu_overrides: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
     """Execute the full 2x2 architecture factorial (dry-run or explicitly authorized live run)."""
@@ -1710,7 +1747,14 @@ def run_factorial_2x2(
     spare_cpu_vms: List[str] = []
     eff_arms_by_id: Dict[str, FactorialArmSpec] = {a.arm_id: a for a in arms}
     if parallel_arms and len(arms) > 1:
-        all_vms = [v.strip() for v in resolved_cfg.cpu_vms.split(",") if v.strip()]
+        raw_cpu_vms = str(resolved_cfg.cpu_vms or "").strip()
+        if not raw_cpu_vms:
+            all_vms = list(DEFAULT_ALL_CPU_VMS[: max(len(arms), int(resolved_cfg.cpu_vm_count))])
+        elif raw_cpu_vms.isdigit():
+            req_n = max(len(arms), min(len(DEFAULT_ALL_CPU_VMS), int(raw_cpu_vms)))
+            all_vms = list(DEFAULT_ALL_CPU_VMS[:req_n])
+        else:
+            all_vms = [v.strip() for v in raw_cpu_vms.split(",") if v.strip()]
         arm_vm_shards, spare_cpu_vms = shard_cpu_vms_balanced(all_vms, arms)
         gpu_map = dict(arm_gpu_overrides or {})
         for idx, a in enumerate(arms):
@@ -2012,8 +2056,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--budget-cap-usd", type=float, default=180.0)
     ap.add_argument(
         "--cpu-vms",
-        default="",
-        help="Comma-separated Spot CPU VM names or count forwarded to fc_online_rl.py run (overrides --cpu-vm-count)",
+        default=DEFAULT_CPU_VMS_CSV,
+        help=f"Comma-separated Spot CPU VM names or count forwarded to fc_online_rl.py run (default: all {DEFAULT_CPU_VM_COUNT} Spot VMs)",
     )
     ap.add_argument("--cpu-vm-count", type=int, default=DEFAULT_CPU_VM_COUNT)
     ap.add_argument(
@@ -2047,11 +2091,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="Run zero-VM deterministic validation (default)")
     mode.add_argument("--execute", action="store_true", help="Execute live Spot CPU+GPU 2x2 experiment")
-    ap.add_argument(
+    par_grp = ap.add_mutually_exclusive_group()
+    par_grp.add_argument(
         "--parallel-arms",
+        dest="parallel_arms",
         action="store_true",
-        help="Run all 4 factorial arms concurrently across disjoint CPU VM shards and dedicated GPU lanes (A100 + Spot L4 bursts)",
+        help="Run all 4 factorial arms concurrently across disjoint CPU VM shards (default: enabled)",
     )
+    par_grp.add_argument(
+        "--sequential-arms",
+        dest="parallel_arms",
+        action="store_false",
+        help="Debug-only opt-out: run factorial arms sequentially",
+    )
+    ap.set_defaults(parallel_arms=DEFAULT_PARALLEL_ARMS)
     ap.add_argument(
         "--arm-gpus",
         default="",
