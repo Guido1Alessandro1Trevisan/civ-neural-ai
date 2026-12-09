@@ -524,3 +524,47 @@ def test_stream_zero_current_policy_chunks_skips_rollout_regression_keeps_hard_g
     r2 = ctrl.run_single_iteration()
     assert r2["decision"] == "advance", f"pi_0-only batch falsely rolled back pi_1: {r2['kill_switch']}"
     assert r2["kill_switch"]["metrics"].get("post_rollback_rollout_attribution_skipped") is True
+
+
+def test_gpu_train_step_recovers_automatically_from_spot_preemption(tmp_path: Path) -> None:
+    init_cvfc = tmp_path / "pi_0000.cvfc"
+    init_cvfc.write_bytes(b"CVFC" + b"\x00" * 2048)
+    out_cvfc = tmp_path / "pi_0001.cvfc"
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="t_gpu_preempt",
+        work_dir=tmp_path / "run",
+        init_cvfc=init_cvfc,
+        dry_run=False,
+    )
+    ctrl = online_rl.OnlineRLLineage(cfg)
+    node = online_rl.VMNode(name="civ5-rl-learner", zone="us-central1-a", kind="gpu", hourly_usd=1.10)
+    ctrl.fleet.active_gpu_vm = {"node": node, "name": node.name, "zone": node.zone, "ip": "10.128.0.6"}
+    ctrl._gpu_python_exe["10.128.0.6"] = "/usr/bin/python3"
+    ctrl._staged_gpu_banks["10.128.0.6:space:x"] = "/tmp/x"
+
+    recovered_calls: List[str] = []
+
+    def _fake_recover(*, note: str = "") -> Dict[str, Any]:
+        recovered_calls.append(note)
+        ctrl.fleet.active_gpu_vm = {"node": node, "name": node.name, "zone": node.zone, "ip": "10.128.0.99"}
+        return ctrl.fleet.active_gpu_vm
+
+    attempts = {"n": 0}
+
+    def _fake_once(iteration, ic, ac, oc, tel, c):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise RuntimeError("Failed creating remote GPU train dir on civ5-rl-learner: ssh: connect to host 10.128.0.6 port 22: Connection timed out")
+        assert ctrl.fleet.active_gpu_vm["ip"] == "10.128.0.99"
+        assert "10.128.0.6" not in ctrl._gpu_python_exe
+        assert not any(k.startswith("10.128.0.6:") for k in ctrl._staged_gpu_banks)
+        return oc, tel
+
+    ctrl.fleet.recover_preempted_gpu_vm = _fake_recover  # type: ignore[method-assign]
+    ctrl._run_gpu_train_step_once = _fake_once  # type: ignore[method-assign]
+
+    tel = online_rl.OnlineTelemetry(decisions=1000, games_completed=10)
+    produced, _ = ctrl._default_train_step(4, init_cvfc, init_cvfc, out_cvfc, tel, cfg)
+    assert produced == out_cvfc
+    assert attempts["n"] == 2
+    assert recovered_calls == ["t_gpu_preempt:iter4"]

@@ -3509,6 +3509,68 @@ class SpotFleetManager:
         }
         return self.active_gpu_vm
 
+    def recover_preempted_gpu_vm(self, *, note: str = "") -> Dict[str, Any]:
+        """Restart a preempted Spot GPU VM in-place, or fall back to a Spot L4 burst VM."""
+        cur = self.active_gpu_vm
+        if cur is None:
+            raise RuntimeError("Cannot recover GPU VM: no active GPU VM claimed.")
+        node: VMNode = cur["node"]
+        if self.dry_run:
+            return cur
+        print(
+            f"[fc_online_rl] GPU VM {node.name} ({node.zone}) unreachable; attempting Spot preemption recovery...",
+            flush=True,
+        )
+        ok_start, ip, err = self.vm_start_fn(node)
+        if ok_start and ip:
+            self.started_nodes[node.name] = node
+            self.active_gpu_vm = {
+                "node": node,
+                "name": node.name,
+                "zone": node.zone,
+                "ip": ip,
+                "is_burst": bool(node.is_burst),
+                "started_ts": time.time(),
+            }
+            return self.active_gpu_vm
+
+        self._stop_failed_boot_vm_if_needed(node, err)
+        if self.vm_start_fn is _default_vm_start:
+            short_tag = hashlib.sha256(f"{self.owner}:{self.pid}:{time.time_ns()}".encode("utf-8")).hexdigest()[:6]
+            burst_name = f"civ5-rl-l4-burst-{short_tag}"
+            print(
+                f"[fc_online_rl] Primary {node.name} restart failed ({err}); "
+                f"falling back to Spot L4 burst VM {burst_name}...",
+                flush=True,
+            )
+            b_ok, b_node, b_ip, b_err = _create_l4_burst_vm(burst_name)
+            if b_ok and b_node is not None and b_ip:
+                fc_lab_coord.release_claim(self.claims_dir, node.name, owner=self.owner)
+                self.claimed_nodes.pop(node.name, None)
+                self.started_nodes.pop(node.name, None)
+                fc_lab_coord.claim_resource(
+                    self.claims_dir,
+                    b_node.name,
+                    owner=self.owner,
+                    ttl_sec=self.lease_ttl_sec,
+                    pid=self.pid,
+                    note=f"burst_l4_recovery:{note or self.owner}",
+                )
+                self.claimed_nodes[b_node.name] = b_node
+                self.burst_nodes[b_node.name] = b_node
+                self.started_nodes[b_node.name] = b_node
+                self.active_gpu_vm = {
+                    "node": b_node,
+                    "name": b_node.name,
+                    "zone": b_node.zone,
+                    "ip": b_ip,
+                    "is_burst": True,
+                    "started_ts": time.time(),
+                }
+                return self.active_gpu_vm
+            err = f"{err} | burst_fallback_failed: {b_err}"
+        raise RuntimeError(f"Failed to recover preempted GPU VM {node.name} ({node.zone}): {err}")
+
     def acquire_shared_gpu(
         self,
         gpu_vm: VMNode,
@@ -7014,6 +7076,34 @@ class OnlineRLLineage:
             },
         )
 
+    @staticmethod
+    def _is_gpu_transport_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return any(
+            tok in msg
+            for tok in (
+                "connection timed out",
+                "broken pipe",
+                "connection refused",
+                "connection reset",
+                "mux_client",
+                "rc=255",
+                "kex_exchange_identification",
+                "no route to host",
+                "ssh_unreachable",
+            )
+        )
+
+    def _clear_gpu_staging_caches(self, old_ip: str) -> None:
+        if old_ip:
+            self._gpu_python_exe.pop(old_ip, None)
+            stale_keys = [k for k in self._staged_gpu_banks if k.startswith(f"{old_ip}:")]
+            for k in stale_keys:
+                self._staged_gpu_banks.pop(k, None)
+        else:
+            self._gpu_python_exe.clear()
+            self._staged_gpu_banks.clear()
+
     def _default_train_step(
         self,
         iteration: int,
@@ -7035,6 +7125,38 @@ class OnlineRLLineage:
             os.replace(str(tmp_path), str(out_cvfc))
             return out_cvfc, telemetry
 
+        last_exc: Optional[Exception] = None
+        for attempt in (1, 2):
+            try:
+                return self._run_gpu_train_step_once(
+                    iteration, init_cvfc, anchor_cvfc, out_cvfc, telemetry, config
+                )
+            except Exception as exc:
+                last_exc = exc
+                if attempt == 1 and self._is_gpu_transport_error(exc) and self.fleet.active_gpu_vm is not None:
+                    old_ip = str(self.fleet.active_gpu_vm.get("ip", "")).strip()
+                    self._clear_gpu_staging_caches(old_ip)
+                    recovered = self.fleet.recover_preempted_gpu_vm(
+                        note=f"{config.lineage_id}:iter{iteration}"
+                    )
+                    print(
+                        f"[fc_online_rl:{config.lineage_id}] Recovered GPU VM -> "
+                        f"{recovered.get('name')} ({recovered.get('ip')}); retrying iter={iteration} train step.",
+                        flush=True,
+                    )
+                    continue
+                raise
+        raise last_exc or RuntimeError("GPU train step failed without exception details.")
+
+    def _run_gpu_train_step_once(
+        self,
+        iteration: int,
+        init_cvfc: Path,
+        anchor_cvfc: Path,
+        out_cvfc: Path,
+        telemetry: OnlineTelemetry,
+        config: OnlineRLConfig,
+    ) -> Tuple[Path, OnlineTelemetry]:
         if self.fleet.active_gpu_vm is None:
             raise RuntimeError("No active GPU VM claimed for live train step.")
         gpu_ip = str(self.fleet.active_gpu_vm.get("ip", "")).strip()
