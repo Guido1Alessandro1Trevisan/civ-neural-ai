@@ -444,3 +444,83 @@ def test_king_breakthrough_curriculum_weights_and_promotion() -> None:
 
     mix2 = sched.update(prince_wr=0.62, king_wr=0.22, iteration=3)
     assert mix2.stage == "king_emperor"
+
+
+def test_prince_archipelago_separation_prevents_simpsons_paradox() -> None:
+    import fc_online_actor_worker as worker
+
+    # 10 Prince Archipelago (6 wins = 60%) + 30 King Archipelago (0 wins = 0%)
+    games = [
+        {"rc": 0, "difficulty": "prince", "map": "Archipelago", "official_win": i < 6, "t100_cities": 3.5}
+        for i in range(10)
+    ] + [
+        {"rc": 0, "difficulty": "king", "map": "Archipelago", "official_win": False, "t100_cities": 3.0}
+        for _ in range(30)
+    ]
+    tel = worker.aggregate_telemetry(
+        games, rl_batch_path="b.npz", decisions=10000, engine_profile="v26_varlen"
+    )
+    assert tel["archipelago_n"] == 40
+    assert tel["archipelago_wr"] == pytest.approx(0.15)
+    assert tel["prince_archipelago_n"] == 10
+    assert tel["prince_archipelago_wins"] == 6
+    assert tel["prince_archipelago_wr"] == pytest.approx(0.60)
+
+
+def test_stream_zero_current_policy_chunks_skips_rollout_regression_keeps_hard_guards(tmp_path: Path) -> None:
+    init_cvfc = tmp_path / "pi_0000.cvfc"
+    init_cvfc.write_bytes(b"CVFC" + b"\x00" * 2048)
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="t_stream_attr",
+        work_dir=tmp_path / "run",
+        init_cvfc=init_cvfc,
+        actor_mode="stream",
+        dry_run=True,
+        min_decisions_per_update=100,
+    )
+    ctrl = online_rl.OnlineRLLineage(cfg)
+
+    def _collect(iteration: int, _cvfc: Path, _mix: Any) -> online_rl.OnlineTelemetry:
+        if iteration == 1:
+            return online_rl.OnlineTelemetry(
+                decisions=1000,
+                games_completed=100,
+                t100_cities=3.5,
+                prince_wr=0.60,
+                prince_games=50,
+                archipelago_wr=0.60,
+                archipelago_games=50,
+                extra={"stream_freshness": {"ref_policy_iter": 0, "policy_iter_hist": {"0": 1000}}},
+            )
+        # Iter 2: ALL chunks are still from pi_0 while ref_policy_iter=1!
+        return online_rl.OnlineTelemetry(
+            decisions=1000,
+            games_completed=100,
+            t100_cities=3.5,
+            prince_wr=0.20,
+            prince_games=50,
+            archipelago_wr=0.10,
+            archipelago_games=50,
+            extra={"stream_freshness": {"ref_policy_iter": 1, "policy_iter_hist": {"0": 1000}}},
+        )
+
+    def _train(
+        iteration: int,
+        _init: Path,
+        _anchor: Path,
+        out: Path,
+        tel: online_rl.OnlineTelemetry,
+        _cfg: online_rl.OnlineRLConfig,
+    ):
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"CVFC" + bytes([iteration]) * 2048)
+        return out, tel
+
+    ctrl.collect_batch_fn = _collect
+    ctrl.train_step_fn = _train
+
+    r1 = ctrl.run_single_iteration()
+    assert r1["decision"] == "advance"
+    r2 = ctrl.run_single_iteration()
+    assert r2["decision"] == "advance", f"pi_0-only batch falsely rolled back pi_1: {r2['kill_switch']}"
+    assert r2["kill_switch"]["metrics"].get("post_rollback_rollout_attribution_skipped") is True

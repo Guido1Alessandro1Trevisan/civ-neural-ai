@@ -1605,6 +1605,10 @@ def aggregate_telemetry(
     arch_n = len(arch_games)
     arch_wins = sum(1 for g in arch_games if g.get("official_win"))
     arch_wr = round(float(arch_wins) / float(arch_n), 4) if arch_n > 0 else None
+    prince_arch_games = [g for g in arch_games if str(g.get("difficulty", "")).lower() == "prince"]
+    prince_arch_n = len(prince_arch_games)
+    prince_arch_wins = sum(1 for g in prince_arch_games if g.get("official_win"))
+    prince_arch_wr = round(float(prince_arch_wins) / float(prince_arch_n), 4) if prince_arch_n > 0 else None
 
     dow_count = sum(1 for g in completed if int(g.get("seat_dows", 0) or 0) > 0)
     dow_rate = round(float(dow_count) / float(n_comp), 4) if n_comp > 0 else 0.0
@@ -1662,6 +1666,9 @@ def aggregate_telemetry(
         "archipelago_wr": arch_wr,
         "archipelago_wins": int(arch_wins),
         "archipelago_n": int(arch_n),
+        "prince_archipelago_wr": prince_arch_wr,
+        "prince_archipelago_wins": int(prince_arch_wins),
+        "prince_archipelago_n": int(prince_arch_n),
         "rolling_t200_sci": _mean(t200_sci_vals) or 0.0,
         "t200_sci_sum": float(sum(t200_sci_vals)),
         "t200_sci_n": int(len(t200_sci_vals)),
