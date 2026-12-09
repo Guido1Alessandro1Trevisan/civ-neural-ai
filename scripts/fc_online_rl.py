@@ -5266,7 +5266,11 @@ class OnlineRLLineage:
             run_cmd_fn=self.transfer_cmd_fn,
             timeout=SCP_TIMEOUT_SEC,
         )
+        run_ns = self._stream_run_namespace()
         unp_cmd = (
+            f"rm -rf /tmp/fc_fleet_work_* /tmp/fc_eval_* /tmp/fc_v2* /tmp/v26_* 2>/dev/null || true; "
+            f"find {shlex.quote(self.config.remote_work_root)} -maxdepth 1 -mindepth 1 "
+            f"! -name _worker ! -name {shlex.quote(run_ns)} -mmin +90 -exec rm -rf {{}} + 2>/dev/null || true; "
             f"tar -xzf {shlex.quote(remote_tgz)} -C {shlex.quote(worker_root)} && "
             f"rm -f {shlex.quote(remote_tgz)} && "
             f"test -f {shlex.quote(worker_root)}/scripts/fc_online_actor_worker.py"
