@@ -59,14 +59,12 @@ struct EmpireEnvCaches {
     int use_tech_dag;
     int use_policy_feats;
     int v25_naval_econ;
-    int v25_safe_emerg_ss;
 
     EmpireEnvCaches()
         : feat_schema_ver(-1),
           use_tech_dag(-1),
           use_policy_feats(-1),
-          v25_naval_econ(-1),
-          v25_safe_emerg_ss(-1) {}
+          v25_naval_econ(-1) {}
 };
 
 inline EmpireEnvCaches& GetEmpireEnvCaches() {
@@ -80,7 +78,6 @@ inline void ResetEnvCachesForFork() {
     c.use_tech_dag      = -1;
     c.use_policy_feats  = -1;
     c.v25_naval_econ    = -1;
-    c.v25_safe_emerg_ss = -1;
 }
 
 inline bool IsV25NavalEconEnabled() {
@@ -93,18 +90,6 @@ inline bool IsV25NavalEconEnabled() {
                  std::strcmp(ev, "FALSE") != 0) ? 1 : 0;
     }
     return s_v25 != 0;
-}
-
-inline bool IsV25SafeEmergSSEnabled() {
-    int& s_flag = GetEmpireEnvCaches().v25_safe_emerg_ss;
-    if (s_flag < 0) {
-        const char* ev = std::getenv("CIV5_FC_V25_SAFE_EMERG_SS");
-        s_flag = (ev != NULL && ev[0] != '\0' &&
-                  std::strcmp(ev, "0") != 0 &&
-                  std::strcmp(ev, "false") != 0 &&
-                  std::strcmp(ev, "FALSE") != 0) ? 1 : 0;
-    }
-    return s_flag != 0;
 }
 
 // Explicitly versioned pure-factual candidate feature schema (CIV5_FC_FEAT_SCHEMA=2 default in v18;
@@ -1933,13 +1918,10 @@ inline void RunCityProduction(CvPlayer& kPlayer,
         const UnitTypes eCurProdU = bEmergencyInterrupt ? pCity->getProductionUnit() : NO_UNIT;
         const BuildingTypes eCurProdB = bEmergencyInterrupt ? pCity->getProductionBuilding() : NO_BUILDING;
         const ProjectTypes eCurProdP = bEmergencyInterrupt ? pCity->getProductionProject() : NO_PROJECT;
-        const bool bAllowSpaceInEmerg =
-            !(empire_detail::IsV25SafeEmergSSEnabled() && threat.visible_enemy_combat > 0);
         if (bEmergencyInterrupt) {
             // Gate 0 Fix: Present ONLY executable choices during emergency siege interrupts:
             //   (1) the city's current in-progress build (continue existing build cleanly), OR
-            //   (2) emergency military units, defense buildings, and (unless V25_SAFE_EMERG_SS
-            //       under active siege) Apollo / Spaceship Parts.
+            //   (2) emergency military units, defense buildings, and Apollo / Spaceship Parts.
             // Eliminates 100% of silent accepted=true discards and keeps .fct1 trajectories faithful.
             std::vector<Candidate> filtered;
             filtered.reserve(cands.size());
@@ -1955,13 +1937,13 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                 if (ord == ORDER_TRAIN && cand.id >= 0 && GC.getUnitInfo(static_cast<UnitTypes>(cand.id)) != NULL) {
                     const CvUnitEntry* pkCU = GC.getUnitInfo(static_cast<UnitTypes>(cand.id));
                     isEmerg = (pkCU->GetCombat() > 0 || pkCU->GetRangedCombat() > 0 ||
-                               (bAllowSpaceInEmerg && pkCU->GetSpaceshipProject() != NO_PROJECT));
+                               pkCU->GetSpaceshipProject() != NO_PROJECT);
                 } else if (ord == ORDER_CONSTRUCT && cand.id >= 0 && GC.getBuildingInfo(static_cast<BuildingTypes>(cand.id)) != NULL) {
                     const CvBuildingEntry* pkCB = GC.getBuildingInfo(static_cast<BuildingTypes>(cand.id));
                     isEmerg = (pkCB->GetDefenseModifier() > 0 || pkCB->GetExtraCityHitPoints() > 0);
                 } else if (ord == ORDER_CREATE && cand.id >= 0 && GC.getProjectInfo(static_cast<ProjectTypes>(cand.id)) != NULL) {
                     const CvProjectEntry* pkCP = GC.getProjectInfo(static_cast<ProjectTypes>(cand.id));
-                    isEmerg = bAllowSpaceInEmerg && empire_detail::IsSpaceshipOrApolloProject(pkCP);
+                    isEmerg = empire_detail::IsSpaceshipOrApolloProject(pkCP);
                 }
                 if (isCurrent || isEmerg) {
                     if (isEmerg && !isCurrent) {
@@ -2005,18 +1987,18 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                     entered = true; // Neural policy explicitly chose to keep current build.
                 } else {
                 // Only prepend during emergency siege if the neural policy chose a defender,
-                // defensive building, or (when allowed) victory-critical Apollo / Spaceship Part!
+                // defensive building, or victory-critical Apollo / Spaceship Part!
                 bool chosenIsAllowed = false;
                 if (eOrder == ORDER_TRAIN && chosen.id >= 0 && GC.getUnitInfo(static_cast<UnitTypes>(chosen.id)) != NULL) {
                     const CvUnitEntry* pkCU = GC.getUnitInfo(static_cast<UnitTypes>(chosen.id));
                     chosenIsAllowed = (pkCU->GetCombat() > 0 || pkCU->GetRangedCombat() > 0 ||
-                                       (bAllowSpaceInEmerg && pkCU->GetSpaceshipProject() != NO_PROJECT));
+                                       pkCU->GetSpaceshipProject() != NO_PROJECT);
                 } else if (eOrder == ORDER_CONSTRUCT && chosen.id >= 0 && GC.getBuildingInfo(static_cast<BuildingTypes>(chosen.id)) != NULL) {
                     const CvBuildingEntry* pkCB = GC.getBuildingInfo(static_cast<BuildingTypes>(chosen.id));
                     chosenIsAllowed = (pkCB->GetDefenseModifier() > 0 || pkCB->GetExtraCityHitPoints() > 0);
                 } else if (eOrder == ORDER_CREATE && chosen.id >= 0 && GC.getProjectInfo(static_cast<ProjectTypes>(chosen.id)) != NULL) {
                     const CvProjectEntry* pkCP = GC.getProjectInfo(static_cast<ProjectTypes>(chosen.id));
-                    chosenIsAllowed = bAllowSpaceInEmerg && empire_detail::IsSpaceshipOrApolloProject(pkCP);
+                    chosenIsAllowed = empire_detail::IsSpaceshipOrApolloProject(pkCP);
                 }
                 if (chosenIsAllowed) {
                     pCity->pushOrder(eOrder, chosen.id, -1, false, false, false, false);
@@ -2722,14 +2704,8 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
         const int budget = (ePurchaseYield == YIELD_GOLD)
                                ? (kPlayer.GetTreasury() != NULL ? kPlayer.GetTreasury()->GetGold() : 0)
                                : (kPlayer.GetFaithTimes100() / 100);
-        // Keep a small gold reserve unless under threat; save early faith before founding religion.
-        if (ePurchaseYield == YIELD_GOLD && budget < 180) continue;
-        if (ePurchaseYield == YIELD_FAITH) {
-            if (budget < 200) continue;
-            if (turn < 120 && kPlayer.GetReligions() != NULL && !kPlayer.GetReligions()->HasCreatedReligion()) {
-                continue; // Save early faith for Pantheon / Great Prophet!
-            }
-        }
+        // Vanilla BNW parity (prior_005): only skip when budget <= 0 (IsCanPurchase enforces exact cost).
+        if (budget <= 0) continue;
 
         std::vector<Candidate> cands;
         cands.reserve(32);
@@ -2931,9 +2907,9 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
         }
     }
 
-    // 3D-2: Key adjacent resource & Natural Wonder tile buys (lowered to >=50g so early Luxury/NW buys work!).
+    // 3D-2: Vanilla BNW legal tile buys (minimum Quick plot cost >= 50g; HOLD_TILE_BUY is candidate 0).
     const int goldNow = (kPlayer.GetTreasury() != NULL) ? kPlayer.GetTreasury()->GetGold() : 0;
-    if (goldNow >= 50 && summary.net_gpt >= -2) {
+    if (goldNow >= 50) {
         std::vector<Candidate> cands;
         cands.reserve(32);
 
@@ -2970,8 +2946,7 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
                     const bool isNatWonder = pPlot->IsNaturalWonder();
                     const int yieldSum     = pPlot->getYield(YIELD_FOOD) + pPlot->getYield(YIELD_PRODUCTION) +
                                              pPlot->getYield(YIELD_GOLD) + pPlot->getYield(YIELD_SCIENCE);
-                    // Only consider plots with a resource, Natural Wonder, or high natural yield.
-                    if (!isLuxury && !isStrategic && !isBonus && !isNatWonder && yieldSum < 4) continue;
+                    // Vanilla BNW parity (prior_005): allow all legal affordable plots (bridge/border/chokepoint tiles).
 
                     const float costRatio = empire_detail::ClampF(
                         static_cast<float>(cost) / static_cast<float>(std::max(1, goldNow)), 0.0f, 1.0f);
