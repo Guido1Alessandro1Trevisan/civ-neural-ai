@@ -1240,3 +1240,226 @@ def test_zero_accepted_updates_warning_and_no_fake_sample_fallback(tmp_path: Pat
     assert "16.00" in md and "decisions/turn" in md
     assert "2nd-panel matched evaluation" in md
     assert "Arm D" in md
+
+
+def test_arm_gpus_multiplicity_forces_shared_gpu_queue_false_on_unique_gpus(tmp_path: Path) -> None:
+    """Unique per-arm `--arm-gpus` must force `shared_gpu_queue=False` so each arm stops its own A100."""
+    anchor = tmp_path / "anchor.cvfc"
+    anchor.write_bytes(b"ANCHOR_ARM_GPU_MULTIPLICITY")
+    base_cfg = fac.SharedFactorialConfig(
+        frozen_anchor_cvfc=str(anchor),
+        cpu_vms=",".join(f"civ5-rl-w{i:02d}" for i in range(1, 13)),
+        cpu_vm_count=12,
+        gpu_vm="civ5-rl-learner",
+        shared_gpu_queue=True,
+        difficulties=("prince",),
+        maps=("Pangaea.lua",),
+        eval_seeds_per_cell=2,
+        n_rl_iters=1,
+        sample_budget_decisions=60_000,
+        sample_budget_episodes=48,
+    )
+
+    # 1. 4 unique dedicated A100s -> EVERY arm gets shared_gpu_queue=False (even with cfg.shared_gpu_queue=True)
+    rep_unique = fac.run_factorial_2x2(
+        base_cfg,
+        out_dir=tmp_path / "unique_4_gpus",
+        dry_run=True,
+        parallel_arms=True,
+        arm_gpu_overrides={
+            "A": "civ5-rl-learner",
+            "B": "civ5-rl-learner-2",
+            "C": "civ5-rl-learner-3",
+            "D": "civ5-rl-learner-4",
+        },
+    )
+    assert rep_unique["parallel_sharding"]["shared_gpu_queue"] == {
+        "A": False,
+        "B": False,
+        "C": False,
+        "D": False,
+    }
+    for arm_id in ("A", "B", "C", "D"):
+        assert "--shared-gpu-queue" not in rep_unique["planned_commands"][arm_id]["train"]
+
+    # 2. 4 arms sharing 1 GPU -> EVERY arm keeps shared_gpu_queue=True
+    rep_shared = fac.run_factorial_2x2(
+        base_cfg,
+        out_dir=tmp_path / "shared_1_gpu",
+        dry_run=True,
+        parallel_arms=True,
+        arm_gpu_overrides={
+            "A": "civ5-rl-learner",
+            "B": "civ5-rl-learner",
+            "C": "civ5-rl-learner",
+            "D": "civ5-rl-learner",
+        },
+    )
+    assert rep_shared["parallel_sharding"]["shared_gpu_queue"] == {
+        "A": True,
+        "B": True,
+        "C": True,
+        "D": True,
+    }
+    for arm_id in ("A", "B", "C", "D"):
+        assert "--shared-gpu-queue" in rep_shared["planned_commands"][arm_id]["train"]
+
+    # 3. Partial sharing (A+B share one GPU, C and D each have unique GPUs)
+    rep_mixed = fac.run_factorial_2x2(
+        base_cfg,
+        out_dir=tmp_path / "mixed_gpus",
+        dry_run=True,
+        parallel_arms=True,
+        arm_gpu_overrides={
+            "A": "civ5-rl-learner",
+            "B": "civ5-rl-learner",
+            "C": "civ5-rl-learner-3",
+            "D": "civ5-rl-learner-4",
+        },
+    )
+    assert rep_mixed["parallel_sharding"]["shared_gpu_queue"] == {
+        "A": True,
+        "B": True,
+        "C": False,
+        "D": False,
+    }
+    assert "--shared-gpu-queue" in rep_mixed["planned_commands"]["A"]["train"]
+    assert "--shared-gpu-queue" in rep_mixed["planned_commands"]["B"]["train"]
+    assert "--shared-gpu-queue" not in rep_mixed["planned_commands"]["C"]["train"]
+    assert "--shared-gpu-queue" not in rep_mixed["planned_commands"]["D"]["train"]
+
+
+def test_halted_or_incomplete_zero_update_arm_skips_eval_cleanly(tmp_path: Path) -> None:
+    """Halted / zero-update arms exiting rc=0 MUST be marked halted and skip fc_eval_fleet.py."""
+    anchor = tmp_path / "anchor.cvfc"
+    anchor.write_bytes(b"ANCHOR_HALT_SKIP_EVAL")
+    eval_tags_invoked: List[str] = []
+
+    def fake_runner(cmd: List[str]) -> int:
+        if any(str(tok).endswith("fc_online_rl.py") for tok in cmd):
+            arm_name = cmd[cmd.index("--lineage-id") + 1]
+            wd = Path(cmd[cmd.index("--work-dir") + 1])
+            (wd / "checkpoints").mkdir(parents=True, exist_ok=True)
+            ckpt = wd / "checkpoints" / "pi_0001.cvfc"
+            ckpt.write_bytes(b"CKPT")
+            if arm_name == "armA_L64_bptt1":
+                manifest = {
+                    "lineage_id": arm_name,
+                    "status": "budget_halted",
+                    "iteration": 0,
+                    "accepted_updates": 0,
+                    "rollbacks": 0,
+                    "current_cvfc": str(anchor),
+                    "history": [],
+                }
+            elif arm_name == "armB_varlen_bptt1":
+                manifest = {
+                    "lineage_id": arm_name,
+                    "status": "HALTED_ROLLBACK_CIRCUIT_BREAKER",
+                    "iteration": 3,
+                    "accepted_updates": 0,
+                    "rollbacks": 3,
+                    "current_cvfc": str(anchor),
+                    "history": [
+                        {"iteration": i, "decision": "rollback", "rolled_back": True, "telemetry": {"decisions": 0}}
+                        for i in range(1, 4)
+                    ],
+                }
+            elif arm_name == "armC_L64_bptt8":
+                manifest = {
+                    "lineage_id": arm_name,
+                    "status": "stopped",
+                    "iteration": 2,
+                    "accepted_updates": 0,
+                    "rollbacks": 2,
+                    "current_cvfc": str(anchor),
+                    "history": [
+                        {"iteration": i, "decision": "rollback", "rolled_back": True, "telemetry": {"decisions": 0}}
+                        for i in range(1, 3)
+                    ],
+                }
+            else:
+                manifest = {
+                    "lineage_id": arm_name,
+                    "status": "completed",
+                    "iteration": 6,
+                    "accepted_updates": 6,
+                    "rollbacks": 0,
+                    "current_cvfc": str(ckpt),
+                    "session_spend_usd": 12.0,
+                    "history": [
+                        {"iteration": i, "telemetry": {"decisions": 10_000, "games_completed": 8}}
+                        for i in range(1, 7)
+                    ],
+                }
+            (wd / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            return 0
+
+        if any(str(tok).endswith("fc_eval_fleet.py") for tok in cmd):
+            tag = cmd[cmd.index("--tag") + 1]
+            eval_tags_invoked.append(tag)
+            od = Path(cmd[cmd.index("--out-dir") + 1])
+            od.mkdir(parents=True, exist_ok=True)
+            rows = [
+                {
+                    "arm": "challenger",
+                    "rc": 0,
+                    "difficulty": "prince",
+                    "map": "Pangaea.lua",
+                    "seed": 940001 + i,
+                    "official_win": (tag != "frozen_dev_anchor" or i == 0),
+                    "non_time_win": (tag != "frozen_dev_anchor"),
+                    "time_win": False,
+                    "cap_lost": False,
+                    "t200_sci": 140.0,
+                    "bankrupt_turns": 2.0,
+                    "cp_leak": 0,
+                }
+                for i in range(2)
+            ]
+            (od / "eval_games.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+            )
+            (od / "eval_summary.json").write_text(
+                json.dumps({"tag": tag, "n_games": 2, "wall_s": 10.0}),
+                encoding="utf-8",
+            )
+            return 0
+
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    cfg = fac.SharedFactorialConfig(
+        frozen_anchor_cvfc=str(anchor),
+        difficulties=("prince",),
+        maps=("Pangaea.lua",),
+        eval_seeds_per_cell=2,
+        n_rl_iters=6,
+        sample_budget_decisions=60_000,
+        sample_budget_episodes=48,
+        cpu_vms="civ5-rl-w1,civ5-rl-w2",
+    )
+    rep = fac.run_factorial_2x2(
+        cfg,
+        out_dir=tmp_path / "halted_live",
+        dry_run=False,
+        confirm_live_spend=True,
+        command_runner=fake_runner,
+        parallel_arms=False,
+    )
+    # Only anchor and healthy Arm D ran eval; halted Arms A, B, C NEVER launched fc_eval_fleet.py!
+    assert eval_tags_invoked == ["frozen_dev_anchor", "armD_varlen_bptt8"]
+    for halted_id in ("A", "B", "C"):
+        assert rep["arms"][halted_id]["halted"] is True
+        assert rep["arms"][halted_id]["status"] == "halted"
+        assert rep["arms"][halted_id]["eval_skipped"] is True
+        assert rep["arms"][halted_id]["eval"]["n_games"] == 0
+    assert rep["arms"]["D"]["halted"] is False
+    assert rep["arms"]["D"]["status"] == "completed"
+    assert rep["arms"]["D"]["eval_skipped"] is False
+    assert rep["arms"]["D"]["eval"]["n_games"] == 2
+    assert rep["selection"]["halted_arms"] == ["A", "B", "C"]
+    assert rep["selection"]["winner_by_dollar_efficiency"] == "D"
+    md = fac.render_factorial_markdown(rep)
+    assert "HALTED (status=budget_halted)" in md
+    assert "HALTED (status=HALTED_ROLLBACK_CIRCUIT_BREAKER)" in md
+    assert "incomplete_zero_updates" in md

@@ -302,6 +302,8 @@ class FactorialArmOutcome:
     accepted_updates: int = 0
     rollbacks: int = 0
     decisions_per_turn: Optional[float] = None
+    halted: bool = False
+    halt_reason: str = ""
 
     def aggregate_eval(self) -> Dict[str, Any]:
         tot_g = sum(c.n_games for c in self.eval_cells)
@@ -996,23 +998,31 @@ def compute_factorial_2x2_report(
     by_arm_report: Dict[str, Dict[str, Any]] = {}
     zero_accepted_arms: List[str] = []
     zero_sample_arms: List[str] = []
+    halted_arms: List[str] = []
     for o in arm_outcomes:
         agg = o.aggregate_eval()
+        is_halted = bool(o.halted)
+        eval_skipped = bool(is_halted and len(o.eval_cells) == 0)
         wr = float(agg["official_win_rate"])
         nt_wr = float(agg["non_time_win_rate"])
         cap = float(agg["cap_survival_rate"])
-        win_delta_pp = 100.0 * (wr - anchor_wr)
-        nt_win_delta_pp = 100.0 * (nt_wr - anchor_nt_wr)
-        cap_delta_pp = 100.0 * (cap - anchor_cap)
+        win_delta_pp = 0.0 if eval_skipped else 100.0 * (wr - anchor_wr)
+        nt_win_delta_pp = 0.0 if eval_skipped else 100.0 * (nt_wr - anchor_nt_wr)
+        cap_delta_pp = 0.0 if eval_skipped else 100.0 * (cap - anchor_cap)
         actual_samples = int(o.samples_trained)
         win_lift_per_100k = (
-            round(win_delta_pp / (actual_samples / 100_000.0), 3) if actual_samples > 0 else 0.0
+            round(win_delta_pp / (actual_samples / 100_000.0), 3) if (actual_samples > 0 and not eval_skipped) else 0.0
         )
         tot_usd_val = float(o.total_usd)
-        win_lift_per_usd = round(win_delta_pp / tot_usd_val, 3) if tot_usd_val > 0.0 else 0.0
-        nt_win_lift_per_usd = round(nt_win_delta_pp / tot_usd_val, 3) if tot_usd_val > 0.0 else 0.0
+        win_lift_per_usd = round(win_delta_pp / tot_usd_val, 3) if (tot_usd_val > 0.0 and not eval_skipped) else 0.0
+        nt_win_lift_per_usd = round(nt_win_delta_pp / tot_usd_val, 3) if (tot_usd_val > 0.0 and not eval_skipped) else 0.0
 
         arm_warnings: List[str] = []
+        if is_halted:
+            halted_arms.append(o.arm_id)
+            arm_warnings.append(
+                f"HALTED ({o.halt_reason or 'halted'}) — eval skipped on untrained/halted checkpoint"
+            )
         zero_accepted = int(o.accepted_updates) == 0
         if zero_accepted:
             zero_accepted_arms.append(o.arm_id)
@@ -1024,6 +1034,10 @@ def compute_factorial_2x2_report(
         by_arm_report[o.arm_id] = {
             "arm_id": o.arm_id,
             "arm_name": o.arm_name,
+            "status": "halted" if is_halted else "completed",
+            "halted": is_halted,
+            "halt_reason": str(o.halt_reason or ""),
+            "eval_skipped": eval_skipped,
             "factor_obs": o.factor_obs,
             "factor_bptt": int(o.factor_bptt),
             "samples_trained": actual_samples,
@@ -1094,7 +1108,11 @@ def compute_factorial_2x2_report(
     }
 
     total_experiment_usd = round(sum(r["total_usd"] for r in by_arm_report.values()), 4)
-    eligible = [r for r in by_arm_report.values() if int(r["cp_leak"]) == 0]
+    eligible = [
+        r
+        for r in by_arm_report.values()
+        if int(r["cp_leak"]) == 0 and not bool(r.get("halted", False))
+    ]
     winner_by_dollar = (
         max(
             eligible,
@@ -1147,6 +1165,7 @@ def compute_factorial_2x2_report(
             "all_arms_zero_cp_leak": all(int(r["cp_leak"]) == 0 for r in by_arm_report.values()),
             "zero_accepted_update_arms": zero_accepted_arms,
             "zero_sample_arms": zero_sample_arms,
+            "halted_arms": halted_arms,
         },
     }
 
@@ -1173,6 +1192,12 @@ def render_factorial_markdown(report: Mapping[str, Any]) -> str:
         att = int(r.get("attempted_updates", 0) or 0)
         rb = int(r.get("rollbacks", 0) or 0)
         samp = int(r.get("actual_samples_trained", r.get("samples_trained", 0)) or 0)
+        if r.get("halted"):
+            warn_lines.append(
+                f"> **HALTED ({r.get('halt_reason') or 'halted'}):** "
+                f"Arm **{arm_id}** (`{r['arm_name']}`): accepted `{acc}/{att}` updates "
+                f"(rollbacks=`{rb}`, actual_samples_trained=`{samp:,}`); eval skipped."
+            )
         if acc == 0:
             warn_lines.append(
                 f"> **WARN: 0 accepted updates — identical to anchor!** "
@@ -1205,7 +1230,9 @@ def render_factorial_markdown(report: Mapping[str, Any]) -> str:
         acc = int(r.get("accepted_updates", 0) or 0)
         att = int(r.get("attempted_updates", 0) or 0)
         rb = int(r.get("rollbacks", 0) or 0)
-        upd_str = f"{acc}/{att} ({rb})" + (" WARN" if acc == 0 else "")
+        upd_str = f"{acc}/{att} ({rb})" + (
+            " HALTED" if r.get("halted") else (" WARN" if acc == 0 else "")
+        )
         if r.get("decisions_per_turn") is not None:
             try:
                 dpt_val = float(r["decisions_per_turn"])
@@ -1459,6 +1486,9 @@ def parse_live_arm_outcome(
     final_checkpoint: str,
     measured_train_wall_s: float = 0.0,
     measured_eval_wall_s: float = 0.0,
+    skip_eval: bool = False,
+    halted: bool = False,
+    halt_reason: str = "",
 ) -> FactorialArmOutcome:
     """Parse live `fc_online_rl.py` manifest/metrics + `fc_eval_fleet.py` eval summaries into a FactorialArmOutcome."""
     manifest: Dict[str, Any] = {}
@@ -1584,11 +1614,15 @@ def parse_live_arm_outcome(
     samples_trained = max(0, int(samples_trained))
     episodes_trained = max(0, int(episodes_trained))
 
-    eval_cells, parsed_eval_wall_s = parse_eval_dir_to_cells(
-        eval_arm_dir,
-        difficulties=arm.difficulties,
-        maps=arm.maps,
-    )
+    if skip_eval:
+        eval_cells: Tuple[EvalCellMetrics, ...] = ()
+        parsed_eval_wall_s = 0.0
+    else:
+        eval_cells, parsed_eval_wall_s = parse_eval_dir_to_cells(
+            eval_arm_dir,
+            difficulties=arm.difficulties,
+            maps=arm.maps,
+        )
     eff_eval_wall_s = parsed_eval_wall_s if parsed_eval_wall_s > 0.0 else max(0.0, float(measured_eval_wall_s))
     if cpu_wall_s <= 0.0 and gpu_wall_s <= 0.0 and measured_train_wall_s > 0.0:
         cpu_wall_s = 0.70 * float(measured_train_wall_s)
@@ -1646,7 +1680,59 @@ def parse_live_arm_outcome(
         accepted_updates=accepted_updates,
         rollbacks=rollbacks,
         decisions_per_turn=decisions_per_turn,
+        halted=bool(halted),
+        halt_reason=str(halt_reason or ""),
     )
+
+
+def inspect_arm_training_halt(
+    train_arm_dir: Path,
+    *,
+    expected_iters: int,
+) -> Optional[str]:
+    """Return a halt reason string if the arm's manifest shows a halted or incomplete zero-update run, else None."""
+    manifest_p = Path(train_arm_dir) / "manifest.json"
+    if not manifest_p.is_file():
+        return None
+    try:
+        m_obj = json.loads(manifest_p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(m_obj, Mapping):
+        return None
+
+    status_raw = str(m_obj.get("status", "") or "").strip()
+    status_low = status_raw.lower()
+    if (
+        status_low in ("budget_halted", "halted_rollback_circuit_breaker")
+        or status_low.startswith("halted")
+        or bool(m_obj.get("halted"))
+        or bool(m_obj.get("budget_halted"))
+        or bool(m_obj.get("circuit_breaker_tripped"))
+    ):
+        return f"status={status_raw or 'halted'}"
+
+    history = m_obj.get("history") if isinstance(m_obj.get("history"), list) else []
+    hist_items = [h for h in history if isinstance(h, Mapping)]
+    hist_rollbacks = sum(
+        1
+        for h in hist_items
+        if bool(h.get("rolled_back", False)) or str(h.get("decision", "")).lower() == "rollback"
+    )
+    hist_accepted = max(0, len(hist_items) - hist_rollbacks)
+    if "accepted_updates" in m_obj or "accepted_steps" in m_obj:
+        accepted_updates = int(m_obj.get("accepted_updates", m_obj.get("accepted_steps", 0)) or 0)
+    else:
+        accepted_updates = hist_accepted
+
+    hist_max_iter = max((int(h.get("iteration", 0) or 0) for h in hist_items), default=0)
+    eff_iteration = max(int(m_obj.get("iteration", 0) or 0), hist_max_iter, len(hist_items))
+    if eff_iteration < int(expected_iters) and accepted_updates == 0:
+        return (
+            f"incomplete_zero_updates(iteration={eff_iteration}/{int(expected_iters)}, "
+            f"accepted_updates=0, status={status_raw or 'unknown'})"
+        )
+    return None
 
 
 # ============================================================================
@@ -1772,18 +1858,24 @@ def run_factorial_2x2(
             all_vms = [v.strip() for v in raw_cpu_vms.split(",") if v.strip()]
         arm_vm_shards, spare_cpu_vms = shard_cpu_vms_balanced(all_vms, arms)
         gpu_map = dict(arm_gpu_overrides or {})
+        resolved_arm_gpus: Dict[str, str] = {}
         for idx, a in enumerate(arms):
+            if gpu_map:
+                resolved_arm_gpus[a.arm_id] = gpu_map.get(a.arm_id, resolved_cfg.gpu_vm)
+            elif resolved_cfg.shared_gpu_queue:
+                resolved_arm_gpus[a.arm_id] = resolved_cfg.gpu_vm
+            else:
+                resolved_arm_gpus[a.arm_id] = "burst_l4" if idx > 0 else resolved_cfg.gpu_vm
+        gpu_multiplicity: Dict[str, int] = {}
+        for g_name in resolved_arm_gpus.values():
+            gpu_multiplicity[g_name] = gpu_multiplicity.get(g_name, 0) + 1
+        for a in arms:
             eff_vms_str = arm_vm_shards.get(a.arm_id, "") or a.cpu_vms
             _, eff_cnt = resolve_cpu_vms_spec(eff_vms_str, a.cpu_vm_count)
-            if gpu_map:
-                eff_gpu = gpu_map.get(a.arm_id, resolved_cfg.gpu_vm)
-                eff_shared_q = bool(resolved_cfg.shared_gpu_queue)
-            elif resolved_cfg.shared_gpu_queue:
-                eff_gpu = resolved_cfg.gpu_vm
-                eff_shared_q = True
-            else:
-                eff_gpu = "burst_l4" if idx > 0 else resolved_cfg.gpu_vm
-                eff_shared_q = False
+            eff_gpu = resolved_arm_gpus[a.arm_id]
+            # Only enable shared GPU queue when >=2 arms actually share the same GPU;
+            # a unique/dedicated per-arm GPU MUST run with shared_gpu_queue=False so the arm shuts it down in finally:.
+            eff_shared_q = bool(resolved_cfg.shared_gpu_queue) and (gpu_multiplicity.get(eff_gpu, 0) >= 2)
             eff_arms_by_id[a.arm_id] = dataclasses.replace(
                 a,
                 cpu_vms=eff_vms_str,
@@ -1936,6 +2028,29 @@ def run_factorial_2x2(
                         train_arm_dir / "checkpoints" / f"pi_{eff_arm.n_rl_iters:04d}.cvfc"
                     ),
                 )
+                halt_reason = inspect_arm_training_halt(
+                    train_arm_dir,
+                    expected_iters=eff_arm.n_rl_iters,
+                )
+                if halt_reason is not None:
+                    print(
+                        f"[factorial] Arm {eff_arm.arm_id} ({eff_arm.arm_name}) HALTED ({halt_reason}); "
+                        "skipping eval to avoid wasting Spot CPUs on untrained checkpoint.",
+                        flush=True,
+                    )
+                    return parse_live_arm_outcome(
+                        resolved_cfg,
+                        eff_arm,
+                        train_arm_dir=train_arm_dir,
+                        eval_arm_dir=eval_arm_dir,
+                        final_checkpoint=final_ckpt,
+                        measured_train_wall_s=train_wall_s,
+                        measured_eval_wall_s=0.0,
+                        skip_eval=True,
+                        halted=True,
+                        halt_reason=halt_reason,
+                    )
+
                 eval_wall_s = 0.0
                 if not eval_done:
                     eval_cmd = build_arm_eval_command(

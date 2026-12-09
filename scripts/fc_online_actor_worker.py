@@ -15,6 +15,8 @@ import argparse
 import bisect
 import concurrent.futures
 import csv
+import errno
+import fcntl
 import gzip
 import hashlib
 import json
@@ -1487,28 +1489,30 @@ def aggregate_telemetry(
     def _mean(vals: Sequence[float]) -> Optional[float]:
         return round(float(sum(vals) / len(vals)), 4) if vals else None
 
-    def _diff_wr(diff: str) -> Optional[float]:
+    def _diff_stats(diff: str) -> Tuple[int, int, Optional[float]]:
         dg = [g for g in completed if str(g.get("difficulty", "")).lower() == diff]
-        if not dg:
-            return None
-        return round(sum(1.0 for g in dg if g.get("official_win")) / len(dg), 4)
+        n_d = len(dg)
+        if n_d == 0:
+            return 0, 0, None
+        w_d = sum(1 for g in dg if g.get("official_win"))
+        return int(w_d), int(n_d), round(float(w_d) / float(n_d), 4)
+
+    prince_wins, prince_n, prince_wr = _diff_stats("prince")
+    king_wins, king_n, king_wr = _diff_stats("king")
+    emperor_wins, emperor_n, emperor_wr = _diff_stats("emperor")
+    deity_wins, deity_n, deity_wr = _diff_stats("deity")
 
     arch_games = [g for g in completed if "archipelago" in str(g.get("map", "")).lower()]
-    arch_wr = (
-        round(sum(1.0 for g in arch_games if g.get("official_win")) / len(arch_games), 4)
-        if arch_games
-        else None
-    )
-    dow_rate = (
-        round(sum(1.0 for g in completed if int(g.get("seat_dows", 0) or 0) > 0) / n_comp, 4)
-        if n_comp > 0
-        else 0.0
-    )
-    rolling_wr = (
-        round(sum(1.0 for g in completed if g.get("official_win")) / n_comp, 4)
-        if n_comp > 0
-        else None
-    )
+    arch_n = len(arch_games)
+    arch_wins = sum(1 for g in arch_games if g.get("official_win"))
+    arch_wr = round(float(arch_wins) / float(arch_n), 4) if arch_n > 0 else None
+
+    dow_count = sum(1 for g in completed if int(g.get("seat_dows", 0) or 0) > 0)
+    dow_rate = round(float(dow_count) / float(n_comp), 4) if n_comp > 0 else 0.0
+
+    rolling_wins = sum(1 for g in completed if g.get("official_win"))
+    rolling_wr = round(float(rolling_wins) / float(n_comp), 4) if n_comp > 0 else None
+
     all_t100 = [float(g.get("t100_cities", 0.0)) for g in completed]
     prince_alive_t100 = [
         float(g.get("t100_cities", 0.0))
@@ -1522,22 +1526,49 @@ def aggregate_telemetry(
         if bool(g.get("alive_t100", float(g.get("t100_cities", 0.0)) > 0.0))
     ]
     eff_t100 = _mean(prince_alive_t100) or _mean(alive_t100) or _mean(all_t100) or 0.0
+    bkr_vals = [float(g.get("bankrupt_turns", 0.0)) for g in completed]
+    t200_sci_vals = [float(g.get("t200_sci", 0.0)) for g in completed]
+
     return {
         "decisions": int(decisions),
         "games_completed": int(n_comp),
         "games_attempted": len(game_results),
         "cp_leak": int(total_cp_leak),
         "dow_rate": float(dow_rate),
-        "bankrupt_turns": _mean([float(g.get("bankrupt_turns", 0.0)) for g in completed]) or 0.0,
+        "dow_count": int(dow_count),
+        "dow_n": int(n_comp),
+        "bankrupt_turns": _mean(bkr_vals) or 0.0,
+        "bankrupt_turns_sum": float(sum(bkr_vals)),
+        "bankrupt_turns_n": int(len(bkr_vals)),
         "t100_cities": eff_t100,
         "all_t100_cities": _mean(all_t100) or 0.0,
-        "prince_wr": _diff_wr("prince"),
-        "king_wr": _diff_wr("king"),
-        "emperor_wr": _diff_wr("emperor"),
-        "deity_wr": _diff_wr("deity"),
+        "prince_t100_sum": float(sum(prince_alive_t100)),
+        "prince_t100_n": int(len(prince_alive_t100)),
+        "alive_t100_sum": float(sum(alive_t100)),
+        "alive_t100_n": int(len(alive_t100)),
+        "all_t100_sum": float(sum(all_t100)),
+        "all_t100_n": int(len(all_t100)),
+        "prince_wr": prince_wr,
+        "prince_wins": int(prince_wins),
+        "prince_n": int(prince_n),
+        "king_wr": king_wr,
+        "king_wins": int(king_wins),
+        "king_n": int(king_n),
+        "emperor_wr": emperor_wr,
+        "emperor_wins": int(emperor_wins),
+        "emperor_n": int(emperor_n),
+        "deity_wr": deity_wr,
+        "deity_wins": int(deity_wins),
+        "deity_n": int(deity_n),
         "archipelago_wr": arch_wr,
-        "rolling_t200_sci": _mean([float(g.get("t200_sci", 0.0)) for g in completed]) or 0.0,
+        "archipelago_wins": int(arch_wins),
+        "archipelago_n": int(arch_n),
+        "rolling_t200_sci": _mean(t200_sci_vals) or 0.0,
+        "t200_sci_sum": float(sum(t200_sci_vals)),
+        "t200_sci_n": int(len(t200_sci_vals)),
         "rolling_wr": rolling_wr,
+        "rolling_wins": int(rolling_wins),
+        "rolling_n": int(n_comp),
         "rl_batch": str(rl_batch_path),
         "sample_fct1_gz": str(sample_fct1_gz),
         "engine_profile": str(engine_profile),
@@ -1590,31 +1621,57 @@ def resolve_hot_reload_checkpoint(
     default_mix_spec: Optional[Mapping[str, Any]] = None,
     sha_cache: Optional[Dict[str, Tuple[Tuple[int, int, int], str]]] = None,
 ) -> Dict[str, Any]:
-    """Atomically resolve the latest checkpoint path, SHA-256, `policy_iter`, and optional curriculum mix."""
+    """Atomically resolve the latest immutable checkpoint path, SHA-256, `policy_iter`, and optional curriculum mix.
+
+    Reads `latest.json` FIRST and prefers its immutable `ckpt_path` (`ckpt_<sha12>.cvfc`) so
+    in-flight/newly launched games and their `(sha256, policy_iter)` labels can NEVER race against
+    concurrent hot-reload weight pushes.
+    """
     ckpt_path = Path(default_checkpoint)
     meta_candidates: List[Path] = []
-    if hot_reload_dir is not None:
-        hr_dir = Path(hot_reload_dir)
-        hr_ckpt = hr_dir / "latest.cvfc"
-        if hr_ckpt.is_file():
-            ckpt_path = hr_ckpt
+    hr_dir = Path(hot_reload_dir) if hot_reload_dir is not None else None
+    if hr_dir is not None:
         meta_candidates.append(hr_dir / "latest.json")
     meta_candidates.append(Path(f"{ckpt_path}.json"))
     meta_candidates.append(ckpt_path.parent / "latest.json")
 
     meta: Dict[str, Any] = {}
+    meta_source_dir: Optional[Path] = hr_dir or ckpt_path.parent
     for mp in meta_candidates:
         if mp.is_file():
             try:
                 parsed = json.loads(mp.read_text(encoding="utf-8"))
                 if isinstance(parsed, dict):
                     meta = parsed
+                    meta_source_dir = mp.parent
                     break
             except (OSError, json.JSONDecodeError):
                 continue
 
+    resolved_immutable = False
+    for path_key in ("ckpt_path", "cvfc_path", "checkpoint"):
+        raw_ref = str(meta.get(path_key) or "").strip()
+        if not raw_ref:
+            continue
+        cand = Path(raw_ref)
+        if not cand.is_absolute() and meta_source_dir is not None:
+            cand = meta_source_dir / cand
+        if cand.is_file():
+            ckpt_path = cand
+            if cand.name.startswith("ckpt_") and cand.name.endswith(".cvfc"):
+                resolved_immutable = True
+            break
+
+    if not resolved_immutable and hr_dir is not None:
+        hr_ckpt = hr_dir / "latest.cvfc"
+        if hr_ckpt.is_file() and (not ckpt_path.is_file() or ckpt_path == Path(default_checkpoint)):
+            ckpt_path = hr_ckpt
+
+    meta_sha = str(meta.get("sha256") or "").strip()
     ckpt_sha = ""
-    if ckpt_path.is_file():
+    if resolved_immutable and len(meta_sha) == 64 and ckpt_path.name == f"ckpt_{meta_sha[:12]}.cvfc":
+        ckpt_sha = meta_sha
+    elif ckpt_path.is_file():
         st = ckpt_path.stat()
         sig = (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
         cache_key = str(ckpt_path)
@@ -1624,6 +1681,8 @@ def resolve_hot_reload_checkpoint(
             ckpt_sha = sha256_file_full(ckpt_path)
             if sha_cache is not None:
                 sha_cache[cache_key] = (sig, ckpt_sha)
+    elif meta_sha:
+        ckpt_sha = meta_sha
 
     policy_iter = int(meta.get("policy_iter", meta.get("version", 0)) or 0)
     mix_spec: Dict[str, Any] = dict(default_mix_spec or {})
@@ -1690,6 +1749,25 @@ def run_streaming_actor(
     stop_p = Path(stop_file) if stop_file else None
     default_ckpt_p = Path(checkpoint)
 
+    # Single-writer exclusive lock on <out_dir>/actor.lock so two actor pools can NEVER
+    # write to the same stream directory concurrently.
+    lock_path = out_dir_p / "actor.lock"
+    lock_fh = lock_path.open("a+", encoding="utf-8")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        lock_fh.close()
+        if exc.errno in (errno.EACCES, errno.EAGAIN):
+            raise RuntimeError(f"Duplicate streaming actor writer refused: lock already held on {lock_path}") from exc
+        raise
+    try:
+        lock_fh.seek(0)
+        lock_fh.truncate()
+        lock_fh.write(f"pid={os.getpid()} vm_index={int(vm_index)} started_at={time.time():.3f}\n")
+        lock_fh.flush()
+    except OSError:
+        pass
+
     worker_cap = compute_local_physical_cap(workers) if enforce_physical_cap else max(1, int(workers))
     eff_flush_games = max(1, int(flush_games))
     eff_flush_decisions = max(1, int(flush_decisions))
@@ -1717,14 +1795,43 @@ def run_streaming_actor(
     def _stop_requested() -> bool:
         return sig_stop.is_set() or (stop_p is not None and stop_p.exists())
 
-    # Disjoint per-VM seed stride (200k seeds/VM -> 800k games/VM at group_k=4)
-    next_seed = validate_online_seed(
+    # Disjoint per-VM seed stride (200k seeds/VM -> 800k games/VM at group_k=4), persisted in cursor.json
+    vm_seed_base = validate_online_seed(
         int(seed_base) + max(0, int(vm_index)) * 200_000 + max(0, int(iteration) - 1) * 2_000
     )
+    cursor_path = out_dir_p / "cursor.json"
+    saved_next_seq = 1
+    saved_next_seed_idx = 0
+    if cursor_path.is_file():
+        try:
+            cdata = json.loads(cursor_path.read_text(encoding="utf-8"))
+            if isinstance(cdata, dict):
+                saved_next_seq = max(1, int(cdata.get("next_seq", 1) or 1))
+                saved_next_seed_idx = max(0, int(cdata.get("next_seed_idx", 0) or 0))
+        except (OSError, ValueError, TypeError):
+            pass
+
+    chunk_seq = max(_next_chunk_seq(chunks_dir, int(vm_index)), saved_next_seq)
+    next_seed_idx = saved_next_seed_idx
+    next_seed = validate_online_seed(vm_seed_base + next_seed_idx)
+
+    def _persist_cursor() -> None:
+        _write_json_atomic(
+            cursor_path,
+            {
+                "vm_index": int(vm_index),
+                "seed_base": int(seed_base),
+                "vm_seed_base": int(vm_seed_base),
+                "next_seq": int(chunk_seq),
+                "next_seed_idx": int(next_seed_idx),
+                "next_seed": int(next_seed),
+                "updated_at": time.time(),
+            },
+        )
+
     wave_seeds = max(4, min(32, math.ceil(worker_cap / float(eff_group_k)) + 2))
     pending_jobs: List[Dict[str, Any]] = []
     sha_cache: Dict[str, Tuple[Tuple[int, int, int], str]] = {}
-    chunk_seq = _next_chunk_seq(chunks_dir, int(vm_index))
 
     # Completed games bucketed by policy_iter so stale chunks never contaminate fresh weights
     buckets: Dict[int, Dict[str, Any]] = {}
@@ -1736,10 +1843,14 @@ def run_streaming_actor(
     sample_reported = False
 
     def _refill_jobs(cur_mix: Mapping[str, Any]) -> None:
-        nonlocal next_seed
+        nonlocal next_seed, next_seed_idx
+        n_wave_games = wave_seeds * eff_group_k
+        if eff_max_games > 0:
+            rem_games = max(1, eff_max_games - launched_games - len(pending_jobs))
+            n_wave_games = min(n_wave_games, max(eff_group_k, int(math.ceil(rem_games / float(eff_group_k))) * eff_group_k))
         wave = build_jobs_from_mix_spec(
             cur_mix,
-            total_games=wave_seeds * eff_group_k,
+            total_games=n_wave_games,
             group_k=eff_group_k,
             seed_start=next_seed,
             turns=int(turns),
@@ -1747,7 +1858,9 @@ def run_streaming_actor(
             temp_schedule=temp_schedule,
         )
         used_seeds = len({int(j["seed"]) for j in wave})
-        next_seed += max(1, used_seeds)
+        next_seed_idx += max(1, used_seeds)
+        next_seed = validate_online_seed(vm_seed_base + next_seed_idx)
+        _persist_cursor()
         pending_jobs.extend(wave)
 
     def _flush_bucket(p_iter: int) -> Optional[Dict[str, Any]]:
@@ -1765,6 +1878,7 @@ def run_streaming_actor(
 
         seq = chunk_seq
         chunk_seq += 1
+        _persist_cursor()
         stem = f"chunk_{int(vm_index)}_{seq:06d}"
         npz_path = chunks_dir / f"{stem}.npz"
         json_path = chunks_dir / f"{stem}.json"
@@ -1802,16 +1916,40 @@ def run_streaming_actor(
             "cp_leak": int(tel["cp_leak"]),
             "t100_cities": tel["t100_cities"],
             "all_t100_cities": tel["all_t100_cities"],
+            "prince_t100_sum": tel["prince_t100_sum"],
+            "prince_t100_n": tel["prince_t100_n"],
+            "alive_t100_sum": tel["alive_t100_sum"],
+            "alive_t100_n": tel["alive_t100_n"],
+            "all_t100_sum": tel["all_t100_sum"],
+            "all_t100_n": tel["all_t100_n"],
             "dow_rate": tel["dow_rate"],
+            "dow_count": tel["dow_count"],
+            "dow_n": tel["dow_n"],
             "bankrupt_turns": tel["bankrupt_turns"],
+            "bankrupt_turns_sum": tel["bankrupt_turns_sum"],
+            "bankrupt_turns_n": tel["bankrupt_turns_n"],
             "prince_wr": tel["prince_wr"],
+            "prince_wins": tel["prince_wins"],
+            "prince_n": tel["prince_n"],
             "king_wr": tel["king_wr"],
+            "king_wins": tel["king_wins"],
+            "king_n": tel["king_n"],
             "emperor_wr": tel["emperor_wr"],
+            "emperor_wins": tel["emperor_wins"],
+            "emperor_n": tel["emperor_n"],
             "deity_wr": tel["deity_wr"],
+            "deity_wins": tel["deity_wins"],
+            "deity_n": tel["deity_n"],
             "archipelago_wr": tel["archipelago_wr"],
+            "archipelago_wins": tel["archipelago_wins"],
+            "archipelago_n": tel["archipelago_n"],
             "t200_sci": tel["rolling_t200_sci"],
             "rolling_t200_sci": tel["rolling_t200_sci"],
+            "t200_sci_sum": tel["t200_sci_sum"],
+            "t200_sci_n": tel["t200_sci_n"],
             "rolling_wr": tel["rolling_wr"],
+            "rolling_wins": tel["rolling_wins"],
+            "rolling_n": tel["rolling_n"],
             "npz_path": npz_path_str,
             "rl_batch": npz_path_str,
             "sample_fct1_gz": chunk_sample,
@@ -1929,12 +2067,21 @@ def run_streaming_actor(
         # Drain & flush all remaining buffered games cleanly before exit
         for p_iter in sorted(list(buckets.keys())):
             _flush_bucket(p_iter)
+        _persist_cursor()
     finally:
         for sig, prev in prev_handlers.items():
             try:
                 signal.signal(sig, prev)
             except (ValueError, OSError):
                 pass
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            lock_fh.close()
+        except OSError:
+            pass
 
     return {
         "mode": "stream",
@@ -1994,7 +2141,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     checkpoint = str(args.checkpoint or "").strip()
     hr_dir_str = str(getattr(args, "hot_reload_dir", "") or "").strip()
     if not checkpoint and hr_dir_str:
-        candidate = Path(hr_dir_str) / "latest.cvfc"
+        hr_res = resolve_hot_reload_checkpoint(Path(hr_dir_str) / "latest.cvfc", hot_reload_dir=Path(hr_dir_str))
+        candidate = Path(str(hr_res.get("checkpoint") or ""))
         if candidate.is_file():
             checkpoint = str(candidate)
     if not checkpoint or not Path(checkpoint).is_file():

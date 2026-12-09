@@ -2094,7 +2094,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
                 wall_s = time.monotonic() - t0
                 fleet_overhead = compute_fleet_overhead(
-                    requested_vms=int(args.vms),
+                    requested_vms=eff_vms_cnt,
                     ready_vms=len(ready_vms),
                     boot_s=boot_s,
                     shard_durations=shard_durations,

@@ -358,7 +358,7 @@ DEFAULT_GPU_VMS: Dict[str, VMNode] = {
     ),
     "civ5-rl-learner-2": VMNode(
         "civ5-rl-learner-2",
-        "us-central1-a",
+        "us-central1-b",
         vcpus=12,
         threads_per_core=2,
         hourly_usd=3.67,
@@ -367,7 +367,7 @@ DEFAULT_GPU_VMS: Dict[str, VMNode] = {
     ),
     "civ5-rl-learner-3": VMNode(
         "civ5-rl-learner-3",
-        "us-central1-a",
+        "us-central1-c",
         vcpus=12,
         threads_per_core=2,
         hourly_usd=3.67,
@@ -376,7 +376,7 @@ DEFAULT_GPU_VMS: Dict[str, VMNode] = {
     ),
     "civ5-rl-learner-4": VMNode(
         "civ5-rl-learner-4",
-        "us-central1-a",
+        "us-central1-b",
         vcpus=12,
         threads_per_core=2,
         hourly_usd=3.67,
@@ -603,6 +603,28 @@ def _npz_merge_file_lock(lock_path: Optional[Union[str, Path]]) -> Iterator[None
                 pass
 
 
+def _inspect_npz_headers(path: Path) -> Dict[str, Tuple[Tuple[int, ...], Any]]:
+    """Read `(shape, dtype)` for every `.npy` entry in an `.npz` archive with ~0 array RAM."""
+    from numpy.lib import format as npfmt
+
+    out: Dict[str, Tuple[Tuple[int, ...], Any]] = {}
+    with zipfile.ZipFile(path, "r") as zf:
+        for name in zf.namelist():
+            if not name.endswith(".npy"):
+                continue
+            key = name[:-4]
+            with zf.open(name, "r") as fh:
+                ver = npfmt.read_magic(fh)
+                if ver == (1, 0):
+                    shape, _fortran, dtype = npfmt.read_array_header_1_0(fh)
+                elif ver == (2, 0):
+                    shape, _fortran, dtype = npfmt.read_array_header_2_0(fh)
+                else:
+                    shape, _fortran, dtype = npfmt._read_array_header(fh, ver)
+                out[key] = (tuple(int(d) for d in shape), dtype)
+    return out
+
+
 def merge_and_validate_npz_shards(
     shard_paths: Sequence[Path],
     out_path: Path,
@@ -612,112 +634,154 @@ def merge_and_validate_npz_shards(
     max_decisions: int = 0,
     merge_lock_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
-    """Merge per-VM `.npz` shards locally, validating zero NaN/Inf, disjoint IDs, and `cp_leak == 0`.
+    """Bounded-RAM streaming merge of per-VM `.npz` shards validating zero NaN/Inf, disjoint IDs, and `cp_leak == 0`.
 
-    When `max_decisions > 0` and the merged batch has `N > max_decisions`, deterministically slices
-    from the front (`[:max_decisions]`) so episode/turn contiguity and BPTT chunks remain intact.
-    When `merge_lock_path` is provided, serializes in-RAM shard merges across processes via `fcntl.flock`.
+    Pass 1 scans `.npy` headers (0 array RAM) to determine exact retained row slices per shard up to
+    `max_decisions` and computes `target_l` ONLY across the retained shards.
+    Pass 2 streams key-by-key into the output `.npz` archive, preallocating only ONE bounded key
+    array (`<= max_decisions`) at a time and closing each shard immediately (`with np.load(...) as z:` + `del`)
+    so peak controller RAM stays well under 4 GiB even for `L=192`.
     """
     import numpy as np  # lazy import preserves pure-stdlib top-level module
+    from numpy.lib import format as npfmt
 
     if int(observed_cp_leak) != 0:
         raise ValueError(f"Refusing to merge RL batch with non-zero cp_leak={observed_cp_leak}")
 
+    cand_pad_keys = {"cand_feat", "cand_verb", "cand_ptr", "cand_rel_qr", "cand_mask"}
+    world_pad_keys = {"world_feat", "world_type", "world_mask", "world_hex_qr"}
+
     with _npz_merge_file_lock(merge_lock_path):
-        loaded: List[Dict[str, Any]] = []
+        # Pass 1: Lightweight header scan (zero large array allocations)
+        scanned: List[Tuple[Path, int, int, Dict[str, Tuple[Tuple[int, ...], Any]]]] = []
+        keys: Optional[List[str]] = None
         for sp in shard_paths:
             p = Path(sp)
             if not p.is_file():
                 continue
-            with np.load(p, allow_pickle=False) as z:
-                d = {k: z[k] for k in z.files}
-            if not d:
+            hdrs = _inspect_npz_headers(p)
+            if not hdrs:
                 continue
-            n_rows = int(next(iter(d.values())).shape[0])
-            if n_rows > 0:
-                loaded.append(d)
-
-        if not loaded:
-            raise ValueError("No non-empty shard .npz files available to merge")
-
-        keys = sorted(loaded[0].keys())
-        for idx_s, d in enumerate(loaded[1:], start=1):
-            if sorted(d.keys()) != keys:
+            first_shape = next(iter(hdrs.values()))[0]
+            n_rows = int(first_shape[0]) if first_shape else 0
+            if n_rows <= 0:
+                continue
+            cur_keys = sorted(hdrs.keys())
+            if keys is None:
+                keys = cur_keys
+            elif cur_keys != keys:
                 raise ValueError(
-                    f"Shard {idx_s} key mismatch: missing={sorted(set(keys) - set(d.keys()))} "
-                    f"extra={sorted(set(d.keys()) - set(keys))}"
+                    f"Shard {len(scanned)} key mismatch: missing={sorted(set(keys) - set(cur_keys))} "
+                    f"extra={sorted(set(cur_keys) - set(keys))}"
                 )
-
-        # Validate strictly disjoint episode_id & decision_id across shards
-        for id_key in ("episode_id", "decision_id"):
-            if id_key in keys:
-                seen_ids: set[int] = set()
-                for idx_s, d in enumerate(loaded):
-                    shard_ids = set(int(x) for x in np.unique(d[id_key]).tolist())
-                    overlap = seen_ids & shard_ids
-                    if overlap:
-                        sample = sorted(overlap)[:5]
-                        raise ValueError(
-                            f"Overlapping {id_key} across shards at shard {idx_s}: {len(overlap)} collisions (e.g. {sample})"
-                        )
-                    seen_ids.update(shard_ids)
-
-        merged: Dict[str, Any] = {}
-        cand_pad_keys = {"cand_feat", "cand_verb", "cand_ptr", "cand_rel_qr", "cand_mask"}
-        world_pad_keys = {"world_feat", "world_type", "world_mask", "world_hex_qr"}
-        shard_world_lens: List[int] = []
-        target_l = 0
-        for d in loaded:
             l_s = 0
             for wk in ("world_feat", "world_mask", "world_type", "world_hex_qr"):
-                if wk in d and d[wk].ndim >= 2:
-                    l_s = int(d[wk].shape[1])
+                if wk in hdrs and len(hdrs[wk][0]) >= 2:
+                    l_s = int(hdrs[wk][0][1])
                     break
-            if l_s == 0 and "world_rel_packed" in d and d["world_rel_packed"].ndim == 2:
-                l_s = int(round(math.sqrt(int(d["world_rel_packed"].shape[1]) * 4)))
-            shard_world_lens.append(l_s)
-            if l_s > target_l:
-                target_l = l_s
+            if l_s == 0 and "world_rel_packed" in hdrs and len(hdrs["world_rel_packed"][0]) == 2:
+                l_s = int(round(math.sqrt(int(hdrs["world_rel_packed"][0][1]) * 4)))
+            scanned.append((p, n_rows, l_s, hdrs))
 
-        for k in keys:
-            arrs = []
-            for idx_s, d in enumerate(loaded):
-                a = d[k]
-                if k in cand_pad_keys and a.ndim >= 2 and a.shape[1] < target_k:
-                    pad_w = [(0, 0)] * a.ndim
-                    pad_w[1] = (0, target_k - a.shape[1])
-                    cval = -1 if k == "cand_ptr" else 0
-                    a = np.pad(a, pad_w, mode="constant", constant_values=cval)
-                elif k in world_pad_keys and target_l > 0 and a.ndim >= 2 and a.shape[1] < target_l:
-                    pad_w = [(0, 0)] * a.ndim
-                    pad_w[1] = (0, target_l - a.shape[1])
-                    cval = -1 if k == "world_hex_qr" else (False if k == "world_mask" else 0)
-                    a = np.pad(a, pad_w, mode="constant", constant_values=cval)
-                elif k == "world_rel_packed" and target_l > 0 and a.ndim == 2:
-                    l_s = shard_world_lens[idx_s]
-                    if 0 < l_s < target_l:
-                        a = _pad_rel_packed_2bit_batch(a, l_s, target_l)
-                arrs.append(a)
-            cat = np.concatenate(arrs, axis=0)
-            if np.issubdtype(cat.dtype, np.floating) and not np.all(np.isfinite(cat)):
-                raise ValueError(f"Non-finite (NaN/Inf) values detected in merged array {k!r}")
-            merged[k] = cat
+        if not scanned or not keys:
+            raise ValueError("No non-empty shard .npz files available to merge")
 
-        n_total = int(next(iter(merged.values())).shape[0])
+        total_input_rows = sum(item[1] for item in scanned)
         cap = max(0, int(max_decisions or 0))
-        decisions_capped_from: Optional[int] = None
-        if cap > 0 and n_total > cap:
-            decisions_capped_from = n_total
-            for k in keys:
-                merged[k] = merged[k][:cap]
-            n_total = cap
+        decisions_capped_from: Optional[int] = total_input_rows if (cap > 0 and total_input_rows > cap) else None
 
-        n_episodes = int(np.unique(merged["episode_id"]).shape[0]) if "episode_id" in merged else 0
+        # Plan exact retained row slice per shard up to `cap`, computing `target_l` ONLY across retained shards
+        retained_plan: List[Tuple[Path, int, int, int, Dict[str, Tuple[Tuple[int, ...], Any]]]] = []
+        remaining = cap if cap > 0 else total_input_rows
+        for p, shard_n, l_s, hdrs in scanned:
+            if remaining <= 0:
+                break
+            keep_n = min(shard_n, remaining)
+            retained_plan.append((p, keep_n, shard_n, l_s, hdrs))
+            remaining -= keep_n
+
+        n_total = sum(item[1] for item in retained_plan)
+        target_l = max((item[3] for item in retained_plan), default=0)
+
+        # Pre-validate strictly disjoint episode_id & decision_id across retained shards (tiny 1D int64 arrays)
+        seen_ids: Dict[str, set[int]] = {
+            id_key: set() for id_key in ("episode_id", "decision_id") if id_key in keys
+        }
+        truncated_last_episode = False
+        if seen_ids:
+            for idx_s, (p, keep_n, shard_n, _l_s, _hdrs) in enumerate(retained_plan):
+                with np.load(p, allow_pickle=False) as z:
+                    for id_key, seen_set in seen_ids.items():
+                        arr_id = np.asarray(z[id_key][:keep_n])
+                        shard_ids = set(int(x) for x in np.unique(arr_id).tolist())
+                        overlap = seen_set & shard_ids
+                        if overlap:
+                            sample = sorted(overlap)[:5]
+                            raise ValueError(
+                                f"Overlapping {id_key} across shards at shard {idx_s}: {len(overlap)} collisions (e.g. {sample})"
+                            )
+                        seen_set.update(shard_ids)
+                        del arr_id
+                    if keep_n < shard_n and "episode_id" in z.files:
+                        ep_col = z["episode_id"]
+                        if keep_n > 0 and int(ep_col[keep_n - 1]) == int(ep_col[keep_n]):
+                            truncated_last_episode = True
+                        del ep_col
+
+        n_episodes = len(seen_ids["episode_id"]) if "episode_id" in seen_ids else 0
+
+        # Pass 2: Stream key-by-key into output ZIP (.npz) with only ONE bounded key array in RAM at a time
         out_p = Path(out_path)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         tmp_npz = out_p.with_name(f".{out_p.stem}.{os.getpid()}.tmp.npz")
         try:
-            np.savez(tmp_npz, **merged)
+            with zipfile.ZipFile(tmp_npz, "w", compression=zipfile.ZIP_STORED) as zf:
+                for k in keys:
+                    first_shape, _ = retained_plan[0][4][k]
+                    out_dtype = np.result_type(*[item[4][k][1] for item in retained_plan])
+                    out_shape = list(first_shape)
+                    out_shape[0] = n_total
+                    if k in cand_pad_keys and len(out_shape) >= 2:
+                        max_c = max(int(item[4][k][0][1]) for item in retained_plan)
+                        out_shape[1] = max(int(target_k), max_c)
+                    elif k in world_pad_keys and target_l > 0 and len(out_shape) >= 2:
+                        max_w = max(int(item[4][k][0][1]) for item in retained_plan)
+                        out_shape[1] = max(int(target_l), max_w)
+                    elif k == "world_rel_packed" and target_l > 0 and len(out_shape) == 2:
+                        out_shape[1] = (int(target_l) * int(target_l) + 3) // 4
+
+                    if k in ("cand_ptr", "world_hex_qr"):
+                        out_arr = np.full(tuple(out_shape), -1, dtype=out_dtype)
+                    elif k == "world_rel_packed":
+                        out_arr = np.full(tuple(out_shape), 0xFF, dtype=out_dtype)
+                    else:
+                        out_arr = np.zeros(tuple(out_shape), dtype=out_dtype)
+
+                    row_off = 0
+                    for p, keep_n, _shard_n, l_s, _hdrs in retained_plan:
+                        row_end = row_off + keep_n
+                        with np.load(p, allow_pickle=False) as z:
+                            arr = z[k][:keep_n]
+                            if np.issubdtype(arr.dtype, np.floating) and not np.all(np.isfinite(arr)):
+                                raise ValueError(f"Non-finite (NaN/Inf) values detected in merged array {k!r}")
+                            if k == "world_rel_packed" and target_l > 0 and arr.ndim == 2 and 0 < l_s < target_l:
+                                padded = _pad_rel_packed_2bit_batch(arr, l_s, target_l)
+                                out_arr[row_off:row_end] = padded
+                                del padded
+                            elif arr.ndim >= 2 and arr.shape[1] < out_arr.shape[1]:
+                                out_arr[row_off:row_end, : arr.shape[1]] = arr
+                            else:
+                                out_arr[row_off:row_end] = arr
+                            del arr
+                        row_off = row_end
+
+                    if k == "done" and truncated_last_episode and n_total > 0:
+                        out_arr[n_total - 1] = True
+
+                    with zf.open(f"{k}.npy", "w", force_zip64=True) as entry:
+                        npfmt.write_array(entry, out_arr, allow_pickle=False)
+                    del out_arr
+
             os.replace(str(tmp_npz), str(out_p))
         except Exception:
             try:
@@ -727,13 +791,12 @@ def merge_and_validate_npz_shards(
                 pass
             raise
         finally:
-            loaded.clear()
-            merged.clear()
             gc.collect()
 
     meta: Dict[str, Any] = {
         "path": str(out_p),
         "n_shards": len(shard_paths),
+        "n_retained_shards": len(retained_plan),
         "n_samples": n_total,
         "n_keys": len(keys),
         "n_episodes": n_episodes,
@@ -744,6 +807,8 @@ def merge_and_validate_npz_shards(
         meta["max_world_len"] = int(target_l)
     if decisions_capped_from is not None:
         meta["decisions_capped_from"] = decisions_capped_from
+    if truncated_last_episode:
+        meta["truncated_last_episode"] = True
     return meta
 
 
@@ -2237,9 +2302,9 @@ class HotReloadTracker:
             data = json.loads(self.pointer_path.read_text(encoding="utf-8"))
         except Exception:
             return False
-        ver = int(data.get("version", -1))
+        ver = int(data.get("policy_iter", data.get("version", -1)))
         sha = str(data.get("sha256", ""))
-        cvfc_str = str(data.get("cvfc_path", ""))
+        cvfc_str = str(data.get("ckpt_path", data.get("cvfc_path", "")))
         if not cvfc_str:
             return False
         if ver != self.current_version or sha != self.current_sha256 or str(self.current_cvfc or "") != cvfc_str:
@@ -2260,18 +2325,31 @@ def publish_hot_reload_pointer(
     curriculum_mix: Mapping[str, Any],
     sha256: Optional[str] = None,
 ) -> HotReloadState:
-    """Atomically publish `latest.cvfc` + `latest.json` for zero-cold-boot actor workers."""
+    """Atomically publish immutable `ckpt_<sha12>.cvfc` + `latest.cvfc` symlink + `latest.json`."""
     hot_dir = work_dir / "hot_reload"
     hot_dir.mkdir(parents=True, exist_ok=True)
     latest_cvfc = hot_dir / "latest.cvfc"
     src = Path(source_cvfc)
-    if src.is_file() and src.resolve() != latest_cvfc.resolve():
-        copy_file_atomic(src, latest_cvfc)
-        eff_cvfc = latest_cvfc
-        eff_sha = sha256 or sha256_file_short(latest_cvfc)
+    full_sha = sha256 or (sha256_file_full(src) if src.is_file() else "")
+    sha12 = full_sha[:12] if full_sha else f"iter{int(version):04d}"
+    immutable_cvfc = hot_dir / f"ckpt_{sha12}.cvfc"
+    if src.is_file():
+        if src.resolve() != immutable_cvfc.resolve():
+            copy_file_atomic(src, immutable_cvfc)
+        eff_cvfc = immutable_cvfc
+        eff_sha = full_sha or sha256_file_full(immutable_cvfc)
+        # Atomically update `latest.cvfc` symlink (legacy callers) to the immutable snapshot
+        tmp_link = hot_dir / f".latest.cvfc.lnk.{os.getpid()}.{threading.get_ident()}"
+        try:
+            if tmp_link.exists() or tmp_link.is_symlink():
+                tmp_link.unlink()
+            os.symlink(immutable_cvfc.name, str(tmp_link))
+            os.replace(str(tmp_link), str(latest_cvfc))
+        except OSError:
+            copy_file_atomic(immutable_cvfc, latest_cvfc)
     else:
         eff_cvfc = src
-        eff_sha = sha256 or sha256_file_short(src)
+        eff_sha = full_sha
 
     state = HotReloadState(
         version=int(version),
@@ -2280,7 +2358,10 @@ def publish_hot_reload_pointer(
         curriculum_mix=dict(curriculum_mix),
         updated_at=utc_now_iso(),
     )
-    write_json_atomic(hot_dir / "latest.json", state.to_dict())
+    payload = state.to_dict()
+    payload["ckpt_path"] = str(eff_cvfc)
+    payload["policy_iter"] = int(version)
+    write_json_atomic(hot_dir / "latest.json", payload)
     return state
 
 
@@ -2492,46 +2573,69 @@ def _default_vm_start(
         return False, "", (r.stderr or r.stdout or "").strip()[:200]
 
     ip = ""
-    for _ in range(30):
-        try:
-            d = run_cmd_fn(
-                [
-                    "gcloud",
-                    "compute",
-                    "instances",
-                    "describe",
-                    vm.name,
-                    f"--zone={vm.zone}",
-                    *acct_args,
-                    "--format=value(networkInterfaces[0].accessConfigs[0].natIP)",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=GCLOUD_DESCRIBE_TIMEOUT_SEC,
+    try:
+        for _ in range(30):
+            try:
+                d = run_cmd_fn(
+                    [
+                        "gcloud",
+                        "compute",
+                        "instances",
+                        "describe",
+                        vm.name,
+                        f"--zone={vm.zone}",
+                        *acct_args,
+                        "--format=value(networkInterfaces[0].accessConfigs[0].natIP)",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=GCLOUD_DESCRIBE_TIMEOUT_SEC,
+                )
+                cand_ip = (d.stdout or "").strip()
+                if cand_ip:
+                    ip = cand_ip
+                    break
+            except subprocess.TimeoutExpired:
+                pass
+            sleep_fn(3)
+        if not ip:
+            _default_vm_stop(
+                vm,
+                run_cmd_fn=run_cmd_fn,
+                max_attempts=2 if run_cmd_fn is subprocess.run else 1,
             )
-            cand_ip = (d.stdout or "").strip()
-            if cand_ip:
-                ip = cand_ip
-                break
-        except subprocess.TimeoutExpired:
-            pass
-        sleep_fn(3)
-    if not ip:
-        return False, "", "describe_ip_timeout"
+            return False, "", "describe_ip_timeout"
 
-    ssh_ok, ssh_err = wait_for_ssh_ready(
-        ip,
-        timeout_sec=ssh_ready_timeout_sec,
-        run_cmd_fn=run_cmd_fn,
-        sleep_fn=sleep_fn,
-        clock_fn=clock_fn,
-    )
-    if not ssh_ok:
-        return False, "", ssh_err
-    return True, ip, ""
+        ssh_ok, ssh_err = wait_for_ssh_ready(
+            ip,
+            timeout_sec=ssh_ready_timeout_sec,
+            run_cmd_fn=run_cmd_fn,
+            sleep_fn=sleep_fn,
+            clock_fn=clock_fn,
+        )
+        if not ssh_ok:
+            _default_vm_stop(
+                vm,
+                run_cmd_fn=run_cmd_fn,
+                max_attempts=2 if run_cmd_fn is subprocess.run else 1,
+            )
+            return False, "", ssh_err
+        return True, ip, ""
+    except Exception as exc:
+        _default_vm_stop(
+            vm,
+            run_cmd_fn=run_cmd_fn,
+            max_attempts=2 if run_cmd_fn is subprocess.run else 1,
+        )
+        return False, "", f"{type(exc).__name__}: {exc}"
 
 
-def _default_vm_stop(vm: VMNode) -> bool:
+def _default_vm_stop(
+    vm: VMNode,
+    *,
+    run_cmd_fn: Any = subprocess.run,
+    max_attempts: int = 2,
+) -> bool:
     """Stop a GCP VM with explicit timeout and 1 retry."""
     cmd = [
         "gcloud",
@@ -2543,14 +2647,15 @@ def _default_vm_stop(vm: VMNode) -> bool:
         *_gcloud_auth_args(),
         "--quiet",
     ]
-    for attempt in range(2):
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=GCLOUD_STOP_TIMEOUT_SEC)
+            r = run_cmd_fn(cmd, capture_output=True, text=True, timeout=GCLOUD_STOP_TIMEOUT_SEC)
             if r.returncode == 0:
                 return True
         except Exception:
             pass
-        if attempt == 0:
+        if attempt + 1 < attempts:
             time.sleep(2.0)
     return False
 
@@ -3006,6 +3111,33 @@ class SpotFleetManager:
         self.deleted_burst_vms: List[str] = []
         self.released_claims: List[str] = []
 
+    def _stop_failed_boot_vm_if_needed(self, vm: VMNode, err: str) -> bool:
+        """Stop a VM immediately before releasing its claim if boot timed out after `instances start`."""
+        low = str(err or "").lower()
+        is_post_start_boot_failure = any(
+            tok in low
+            for tok in (
+                "describe_ip_timeout",
+                "sshd_readiness_timeout",
+                "ssh_ready_timeout",
+                "ssh_timeout",
+                "boot_timeout",
+            )
+        )
+        if not is_post_start_boot_failure:
+            return False
+        # `_default_vm_start` already invokes `_default_vm_stop`; only call `self.vm_stop_fn`
+        # if a custom `vm_start_fn` or custom `vm_stop_fn` is wired.
+        if self.vm_start_fn is _default_vm_start and self.vm_stop_fn is _default_vm_stop:
+            return True
+        try:
+            stopped = bool(self.vm_stop_fn(vm))
+            if stopped and vm.name not in self.stopped_vms:
+                self.stopped_vms.append(vm.name)
+            return stopped
+        except Exception:
+            return False
+
     def acquire_and_start_cpu_fleet(
         self,
         desired_count: int,
@@ -3048,6 +3180,7 @@ class SpotFleetManager:
 
             ok_start, ip, err = self.vm_start_fn(vm)
             if not ok_start:
+                self._stop_failed_boot_vm_if_needed(vm, err)
                 self.stocked_out.append(f"{vm.name}:{err or 'stockout'}")
                 fc_lab_coord.release_claim(self.claims_dir, vm.name, owner=self.owner)
                 self.claimed_nodes.pop(vm.name, None)
@@ -3122,6 +3255,7 @@ class SpotFleetManager:
 
         ok_start, ip, err = self.vm_start_fn(gpu_vm)
         if not ok_start:
+            self._stop_failed_boot_vm_if_needed(gpu_vm, err)
             # Automatic multi-zone L4 burst VM fallback when civ5-rl-gpu-v2 hits Spot stockout
             if self.vm_start_fn is _default_vm_start and gpu_vm.name == "civ5-rl-gpu-v2":
                 self.stocked_out.append(f"{gpu_vm.name}:{err or 'stockout'}")
@@ -3237,6 +3371,7 @@ class SpotFleetManager:
         if not ok_start:
             ok_start, ip, err = self.vm_start_fn(gpu_vm)
         if not ok_start:
+            self._stop_failed_boot_vm_if_needed(gpu_vm, err)
             fc_lab_coord.release_claim(self.claims_dir, gpu_vm.name, owner=self.owner)
             with self._lock:
                 self.claimed_nodes.pop(gpu_vm.name, None)
@@ -3972,8 +4107,8 @@ def build_remote_stream_actor_command(
     pid_path = f"{out_dir}/actor.pid"
     return (
         f"mkdir -p {shlex.quote(hot_reload_dir)} {shlex.quote(out_dir)}/chunks && "
-        f"rm -f {shlex.quote(stop_file)} && "
-        f"{mimalloc_shell_prefix()} && "
+        f"rm -f {shlex.quote(stop_file)} || exit 1; "
+        f"{mimalloc_shell_prefix()}; "
         f"nohup env {eng_prefix} "
         f"CIV5_FC_BINARY={shlex.quote(eff_binary)} "
         f"CIV5_ACTOR_WORKERS={int(worker_cap)} "
@@ -4003,8 +4138,8 @@ def build_remote_stream_actor_command(
         f"--flush-decisions {int(flush_decisions)} "
         f"--flush-sec {float(flush_sec):.6g}"
         f"{sample_flag} "
-        f"> {shlex.quote(log_path)} 2>&1 < /dev/null & "
-        f"echo $! > {shlex.quote(pid_path)} && cat {shlex.quote(pid_path)}"
+        f"</dev/null >>{shlex.quote(log_path)} 2>&1 & "
+        f'pid=$!; echo "$pid" > {shlex.quote(pid_path)}; sleep 0.3; kill -0 "$pid" && echo "$pid"'
     )
 
 
@@ -4273,6 +4408,7 @@ class OnlineRLLineage:
         self._stage_lock = threading.Lock()
         self._staged_cpu_vms: set[str] = set()
         self._cpu_vm_cvfc_sha: Dict[str, str] = {}
+        self._vm_pushed_policy: Dict[str, Tuple[int, str]] = {}
         self._vm_engine_sha256: Dict[str, str] = {}
         self._staged_gpu_banks: Dict[str, str] = {}
         self._gpu_python_exe: Dict[str, str] = {}
@@ -4281,6 +4417,8 @@ class OnlineRLLineage:
         self._next_streaming_vm_index: int = 0
         self._stale_chunks_dropped_total: int = 0
         self._batch_accum: Dict[int, Dict[str, Any]] = {}
+        self.consumed_chunks_path: Path = self.work_dir / "consumed_chunks.json"
+        self._consumed_chunks: Dict[str, Dict[str, Any]] = self._load_consumed_chunks()
 
         # Core moving-anchor / dual-anchor lineage state
         init_path = Path(config.init_cvfc) if config.init_cvfc else (self.checkpoints_dir / "pi_0000.cvfc")
@@ -4825,6 +4963,102 @@ class OnlineRLLineage:
         self._staged_gpu_banks[cache_key] = remote_frozen
         return Path(remote_frozen)
 
+    def _load_consumed_chunks(self) -> Dict[str, Dict[str, Any]]:
+        """Load persisted consumed chunk IDs from `<work_dir>/consumed_chunks.json`."""
+        p = self.consumed_chunks_path
+        if not p.is_file():
+            return {}
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        if isinstance(raw, dict):
+            chunks_map = raw.get("consumed", raw)
+            if isinstance(chunks_map, dict):
+                return {
+                    str(k): (dict(v) if isinstance(v, Mapping) else {"status": str(v)})
+                    for k, v in chunks_map.items()
+                }
+            if isinstance(chunks_map, list):
+                return {str(k): {"status": "consumed"} for k in chunks_map}
+        elif isinstance(raw, list):
+            return {str(k): {"status": "consumed"} for k in raw}
+        return {}
+
+    def _save_consumed_chunks(self) -> None:
+        """Atomically persist consumed chunk IDs to `<work_dir>/consumed_chunks.json`."""
+        with self._stage_lock:
+            payload = {
+                "lineage_id": self.config.lineage_id,
+                "updated_at": utc_now_iso(),
+                "count": len(self._consumed_chunks),
+                "consumed": dict(self._consumed_chunks),
+            }
+        write_json_atomic(self.consumed_chunks_path, payload)
+
+    def _mark_chunks_consumed(
+        self,
+        chunk_ids: Sequence[str],
+        *,
+        iteration: int,
+        reason: str = "merged",
+    ) -> None:
+        if not chunk_ids:
+            return
+        now_iso = utc_now_iso()
+        changed = False
+        with self._stage_lock:
+            for cid in chunk_ids:
+                key = str(cid or "").strip()
+                if not key:
+                    continue
+                if key not in self._consumed_chunks:
+                    self._consumed_chunks[key] = {
+                        "iteration": int(iteration),
+                        "reason": str(reason),
+                        "consumed_at": now_iso,
+                    }
+                    changed = True
+        if changed:
+            self._save_consumed_chunks()
+
+    def _raise_fatal_cp_leak(
+        self,
+        *,
+        cp_leak: int,
+        source: str,
+        iteration: int,
+        chunk_meta: Optional[Mapping[str, Any]] = None,
+        chunk_path: Optional[Union[str, Path]] = None,
+        vm_name: str = "",
+    ) -> None:
+        """Persist Fog-of-War leak evidence and raise a fatal `RuntimeError` immediately."""
+        evidence_path = self.work_dir / "cp_leak_evidence.json"
+        eff_vm = str(
+            vm_name
+            or (chunk_meta.get("vm_name", "") if isinstance(chunk_meta, Mapping) else "")
+        )
+        evidence = {
+            "detected_at": utc_now_iso(),
+            "lineage_id": self.config.lineage_id,
+            "iteration": int(iteration),
+            "cp_leak": int(cp_leak),
+            "source": str(source),
+            "vm_name": eff_vm,
+            "chunk_path": str(chunk_path or ""),
+            "policy_iter": (
+                int(chunk_meta["policy_iter"])
+                if isinstance(chunk_meta, Mapping) and chunk_meta.get("policy_iter") is not None
+                else None
+            ),
+            "chunk_meta": dict(chunk_meta) if isinstance(chunk_meta, Mapping) else {},
+        }
+        write_json_atomic(evidence_path, evidence)
+        raise RuntimeError(
+            f"FATAL_CP_LEAK_DETECTED: cp_leak={int(cp_leak)} source={source} "
+            f"vm={eff_vm or 'local'} iter={int(iteration)} evidence={evidence_path}"
+        )
+
     def _stream_vm_paths(self, vm_name: str) -> Dict[str, str]:
         """Canonical remote paths for a persistent streaming actor on `vm_name`."""
         base = f"{self.config.remote_work_root}/{self.config.lineage_id}"
@@ -4838,6 +5072,8 @@ class OnlineRLLineage:
             "chunks_dir": f"{stream_dir}/chunks",
             "stop_file": f"{stream_dir}/STOP",
             "pid_file": f"{stream_dir}/actor.pid",
+            "lock_file": f"{stream_dir}/actor.lock",
+            "cursor_file": f"{stream_dir}/cursor.json",
             "log_file": f"{stream_dir}/actor.log",
         }
 
@@ -4856,27 +5092,18 @@ class OnlineRLLineage:
         *,
         vm_names: Optional[Sequence[str]] = None,
     ) -> Dict[str, bool]:
-        """Atomically SCP `latest.cvfc` + `latest.json` across active CPU VMs in parallel (zero actor stall)."""
+        """Atomically publish immutable `ckpt_<sha12>.cvfc` + `latest.cvfc` symlink + `latest.json` across CPU VMs."""
         if self.config.dry_run or not self.fleet.active_cpu_vms:
             return {}
         src_cvfc = Path(cvfc_path)
         full_sha = sha256_file_full(src_cvfc) if src_cvfc.is_file() else ""
         short_sha = full_sha[:16] if full_sha else str(src_cvfc)
+        sha12 = full_sha[:12] if full_sha else f"iter{int(policy_iter):04d}"
+        ckpt_name = f"ckpt_{sha12}.cvfc"
         eff_mix = mix or self.curriculum.current_mix()
-        meta_payload = {
-            "policy_iter": int(policy_iter),
-            "version": int(policy_iter),
-            "sha256": full_sha,
-            "checkpoint": "latest.cvfc",
-            "lineage_id": self.config.lineage_id,
-            "curriculum_mix": eff_mix.to_dict(),
-            "mix_spec": json.loads(eff_mix.to_mix_spec_json()),
-            "updated_at": utc_now_iso(),
-        }
-        tmp_meta_dir = self.work_dir / "hot_reload"
-        tmp_meta_dir.mkdir(parents=True, exist_ok=True)
-        local_meta = tmp_meta_dir / f".latest_{int(policy_iter)}_{os.getpid()}_{threading.get_ident()}.json"
-        write_json_atomic(local_meta, meta_payload)
+        mix_spec_obj = json.loads(eff_mix.to_mix_spec_json())
+        mix_dict_obj = eff_mix.to_dict()
+        updated_iso = utc_now_iso()
 
         target_set = set(vm_names) if vm_names is not None else None
         targets = [
@@ -4885,16 +5112,35 @@ class OnlineRLLineage:
             if (target_set is None or vn in target_set) and str(info.get("ip", "")).strip()
         ]
         results: Dict[str, bool] = {}
+        tmp_meta_dir = self.work_dir / "hot_reload"
+        tmp_meta_dir.mkdir(parents=True, exist_ok=True)
 
         def _push_one(vm_name: str, info: Mapping[str, Any]) -> Tuple[str, bool]:
             ip = str(info.get("ip", "")).strip()
             paths = self._stream_vm_paths(vm_name)
             hot_dir = paths["hot_reload_dir"]
+            tmp_tag = f"{os.getpid()}.{threading.get_ident()}"
+            rem_immutable = f"{hot_dir}/{ckpt_name}"
+            rem_immutable_tmp = f"{rem_immutable}.tmp.{tmp_tag}"
             rem_cvfc = paths["latest_cvfc"]
+            rem_cvfc_tmp = f"{rem_cvfc}.tmp.{tmp_tag}"
             rem_json = paths["latest_json"]
-            rem_cvfc_tmp = f"{rem_cvfc}.tmp.{os.getpid()}"
-            rem_json_tmp = f"{rem_json}.tmp.{os.getpid()}"
+            rem_json_tmp = f"{rem_json}.tmp.{tmp_tag}"
+            meta_payload = {
+                "policy_iter": int(policy_iter),
+                "version": int(policy_iter),
+                "sha256": full_sha,
+                "ckpt_path": rem_immutable,
+                "cvfc_path": rem_immutable,
+                "checkpoint": ckpt_name,
+                "lineage_id": self.config.lineage_id,
+                "curriculum_mix": mix_dict_obj,
+                "mix_spec": mix_spec_obj,
+                "updated_at": updated_iso,
+            }
+            local_meta = tmp_meta_dir / f".latest_{vm_name}_{int(policy_iter)}_{os.getpid()}_{threading.get_ident()}.json"
             try:
+                write_json_atomic(local_meta, meta_payload)
                 mk = self.transfer_cmd_fn(
                     [*_ssh_base(ip), f"mkdir -p {shlex.quote(hot_dir)}"],
                     capture_output=True,
@@ -4903,12 +5149,14 @@ class OnlineRLLineage:
                 )
                 if mk.returncode != 0:
                     return vm_name, False
-                _scp_to_vm(src_cvfc, ip, rem_cvfc_tmp, run_cmd_fn=self.transfer_cmd_fn, timeout=SCP_TIMEOUT_SEC)
+                _scp_to_vm(src_cvfc, ip, rem_immutable_tmp, run_cmd_fn=self.transfer_cmd_fn, timeout=SCP_TIMEOUT_SEC)
                 _scp_to_vm(local_meta, ip, rem_json_tmp, run_cmd_fn=self.transfer_cmd_fn, timeout=SCP_TIMEOUT_SEC)
-                # Swap .cvfc BEFORE .json so workers reading latest.json always see updated weights
+                # Publish immutable ckpt_<sha12>.cvfc + legacy latest.cvfc symlink BEFORE atomically swapping latest.json
                 mv = self.transfer_cmd_fn(
                     [
                         *_ssh_base(ip),
+                        f"mv -f {shlex.quote(rem_immutable_tmp)} {shlex.quote(rem_immutable)} && "
+                        f"ln -sfn {shlex.quote(ckpt_name)} {shlex.quote(rem_cvfc_tmp)} && "
                         f"mv -f {shlex.quote(rem_cvfc_tmp)} {shlex.quote(rem_cvfc)} && "
                         f"mv -f {shlex.quote(rem_json_tmp)} {shlex.quote(rem_json)}",
                     ],
@@ -4920,20 +5168,20 @@ class OnlineRLLineage:
                     return vm_name, False
                 with self._stage_lock:
                     self._cpu_vm_cvfc_sha[vm_name] = short_sha
+                    self._vm_pushed_policy[vm_name] = (int(policy_iter), str(full_sha))
                 return vm_name, True
             except Exception:
                 return vm_name, False
+            finally:
+                try:
+                    if local_meta.exists():
+                        local_meta.unlink()
+                except OSError:
+                    pass
 
-        try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(targets))) as ex:
-                for vn, ok in ex.map(lambda item: _push_one(item[0], item[1]), targets):
-                    results[vn] = ok
-        finally:
-            try:
-                if local_meta.exists():
-                    local_meta.unlink()
-            except OSError:
-                pass
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(targets))) as ex:
+            for vn, ok in ex.map(lambda item: _push_one(item[0], item[1]), targets):
+                results[vn] = ok
         return results
 
     def _start_streaming_actors(
@@ -5043,6 +5291,9 @@ class OnlineRLLineage:
                 if tok.isdigit():
                     pid_val = int(tok)
                     break
+            if pid_val <= 0:
+                tail = (proc.stderr or proc.stdout or "").strip()[:200]
+                return vm_name, None, f"{vm_name}:start_stream_missing_pid:{tail}"
             rec = {
                 "vm_name": vm_name,
                 "ip": ip,
@@ -5153,7 +5404,10 @@ class OnlineRLLineage:
 
         ref_policy_iter = int(self.accepted_steps if current_policy_iter is None else current_policy_iter)
         min_allowed_policy_iter = max(0, ref_policy_iter - int(self.config.max_policy_lag))
-        target_decisions = max(1, int(self.config.min_decisions_per_update))
+        poll_target_decisions = max(1, int(self.config.min_decisions_per_update))
+        max_decisions_cap = max(0, int(self.config.max_decisions_per_update or 0))
+        select_target_decisions = max_decisions_cap if max_decisions_cap > 0 else poll_target_decisions
+        expected_cvfc_sha = sha256_file_full(Path(current_cvfc)) if Path(current_cvfc).is_file() else ""
 
         # Ensure persistent streaming actors are running on every active VM (idempotent)
         self._start_streaming_actors(
@@ -5164,8 +5418,10 @@ class OnlineRLLineage:
         )
 
         local_iter_dir = self.work_dir / f"iter_{iteration:04d}"
-        local_chunks_dir = local_iter_dir / "chunks"
-        local_chunks_dir.mkdir(parents=True, exist_ok=True)
+        local_iter_dir.mkdir(parents=True, exist_ok=True)
+        legacy_iter_chunks_dir = local_iter_dir / "chunks"
+        staging_chunks_dir = self.work_dir / "stream_staging" / "chunks"
+        staging_chunks_dir.mkdir(parents=True, exist_ok=True)
         local_vgs_traj = self.work_dir / "vgs" / f"frontier_iter_{iteration:04d}.fct1.gz"
         want_vgs_sample = should_trigger_frontier_vgs(
             iteration,
@@ -5174,59 +5430,131 @@ class OnlineRLLineage:
             rolled_back=False,
         )
 
-        fresh_chunks: List[Dict[str, Any]] = []
-        fresh_npz_paths: List[Path] = []
-        fresh_json_paths: List[Path] = []
+        staged_entries: List[Dict[str, Any]] = []
         seen_local_json: set[str] = set()
         accumulated_decisions = 0
-        max_cp_leak = 0
         stale_chunks_dropped = 0
+        duplicate_chunks_skipped = 0
+        policy_push_retries = 0
         errors: List[str] = []
         vgs_pull_lock = threading.Lock()
         vgs_pulled = {"path": str(local_vgs_traj) if local_vgs_traj.is_file() else ""}
 
-        # 1. Resume any previously pulled fresh local chunks for this iteration (NEVER discard partial batches!)
-        for lp_json in sorted(local_chunks_dir.glob("*.json")):
+        def _remote_rm_files(ip: str, rem_paths: Sequence[str]) -> Tuple[bool, str]:
+            quoted = [shlex.quote(str(p)) for p in rem_paths if str(p or "").strip()]
+            if not quoted:
+                return True, ""
             try:
-                cmeta = json.loads(lp_json.read_text(encoding="utf-8"))
-                if not isinstance(cmeta, dict):
+                proc = self.transfer_cmd_fn(
+                    [*_ssh_base(ip), f"rm -f -- {' '.join(quoted)}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=SSH_CLEANUP_TIMEOUT_SEC,
+                )
+                rc = int(getattr(proc, "returncode", 1))
+                if rc == 0:
+                    return True, ""
+                tail = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()[:160]
+                return False, f"rm_rc={rc}:{tail}"
+            except Exception as exc:
+                return False, f"rm_exc:{type(exc).__name__}:{exc}"
+
+        def _retry_stale_vm_policy_pushes() -> int:
+            behind_vms: List[str] = []
+            with self._stage_lock:
+                for vn in self.fleet.active_cpu_vms:
+                    acked = self._vm_pushed_policy.get(vn)
+                    if acked is None:
+                        behind_vms.append(vn)
+                    else:
+                        acked_iter, acked_sha = acked
+                        if acked_iter < ref_policy_iter or (expected_cvfc_sha and acked_sha != expected_cvfc_sha):
+                            behind_vms.append(vn)
+            if not behind_vms:
+                return 0
+            push_res = self._push_hot_reload_to_actors(
+                current_cvfc,
+                ref_policy_iter,
+                mix=mix,
+                vm_names=behind_vms,
+            )
+            return sum(1 for ok in push_res.values() if ok)
+
+        # 1. Load any queued/carried-over local chunks from staging buffer (and legacy per-iter dir)
+        scan_dirs: List[Path] = [staging_chunks_dir]
+        if legacy_iter_chunks_dir.is_dir():
+            scan_dirs.append(legacy_iter_chunks_dir)
+        dropped_stale_ids: List[str] = []
+        for sdir in scan_dirs:
+            for lp_json in sorted(sdir.glob("*.json")):
+                if lp_json.name in seen_local_json:
                     continue
-            except Exception:
-                continue
-            p_iter = int(cmeta.get("policy_iter", ref_policy_iter) or 0)
-            lp_npz = lp_json.with_suffix(".npz")
-            if p_iter < min_allowed_policy_iter:
-                stale_chunks_dropped += 1
-                self._stale_chunks_dropped_total += 1
-                for dead_p in (lp_json, lp_npz):
-                    try:
-                        if dead_p.exists():
-                            dead_p.unlink()
-                    except OSError:
-                        pass
-                continue
-            c_dec = int(cmeta.get("decisions", 0) or 0)
-            c_leak = int(cmeta.get("cp_leak", 0) or 0)
-            if c_dec > 0 and not is_valid_npz_file(lp_npz):
-                continue
-            seen_local_json.add(lp_json.name)
-            fresh_chunks.append(cmeta)
-            fresh_json_paths.append(lp_json)
-            if c_dec > 0 and lp_npz.is_file():
-                fresh_npz_paths.append(lp_npz)
-            accumulated_decisions += c_dec
-            max_cp_leak = max(max_cp_leak, c_leak)
+                try:
+                    cmeta = json.loads(lp_json.read_text(encoding="utf-8"))
+                    if not isinstance(cmeta, dict):
+                        continue
+                except Exception:
+                    continue
+                # P0 #4: Fatal cp_leak invariant checked IMMEDIATELY BEFORE lag filter, dedup, or deletion
+                c_leak = int(cmeta.get("cp_leak", 0) or 0)
+                if c_leak > 0:
+                    self._raise_fatal_cp_leak(
+                        cp_leak=c_leak,
+                        source="local_chunk_marker",
+                        iteration=iteration,
+                        chunk_meta=cmeta,
+                        chunk_path=lp_json,
+                        vm_name=str(cmeta.get("vm_name", "")),
+                    )
+                lp_npz = lp_json.with_suffix(".npz")
+                if lp_json.name in self._consumed_chunks:
+                    duplicate_chunks_skipped += 1
+                    for dead_p in (lp_json, lp_npz):
+                        try:
+                            if dead_p.exists():
+                                dead_p.unlink()
+                        except OSError:
+                            pass
+                    continue
+                p_iter = int(cmeta.get("policy_iter", ref_policy_iter) or 0)
+                if p_iter < min_allowed_policy_iter:
+                    stale_chunks_dropped += 1
+                    self._stale_chunks_dropped_total += 1
+                    dropped_stale_ids.append(lp_json.name)
+                    for dead_p in (lp_json, lp_npz):
+                        try:
+                            if dead_p.exists():
+                                dead_p.unlink()
+                        except OSError:
+                            pass
+                    continue
+                c_dec = int(cmeta.get("decisions", 0) or 0)
+                if c_dec <= 0 or not is_valid_npz_file(lp_npz):
+                    continue
+                seen_local_json.add(lp_json.name)
+                staged_entries.append(
+                    {
+                        "chunk_id": lp_json.name,
+                        "meta": cmeta,
+                        "json_path": lp_json,
+                        "npz_path": lp_npz,
+                        "decisions": c_dec,
+                    }
+                )
+                accumulated_decisions += c_dec
+
+        if dropped_stale_ids:
+            self._mark_chunks_consumed(dropped_stale_ids, iteration=iteration, reason="stale_local")
 
         def _poll_one_vm(vm_name: str, info: Mapping[str, Any]) -> Dict[str, Any]:
             ip = str(info.get("ip", "")).strip()
             out: Dict[str, Any] = {
                 "vm_name": vm_name,
-                "chunks": [],
-                "npz_paths": [],
-                "json_paths": [],
+                "entries": [],
                 "decisions": 0,
-                "cp_leak": 0,
                 "stale_dropped": 0,
+                "stale_chunk_ids": [],
+                "duplicate_skipped": 0,
                 "error": "",
             }
             if not ip:
@@ -5251,9 +5579,20 @@ class OnlineRLLineage:
             for rem_json in rem_jsons:
                 j_base = Path(rem_json).name
                 local_j_name = f"{vm_name}__{j_base}"
-                if local_j_name in seen_local_json:
+                default_rem_npz = f"{rem_json[:-5]}.npz" if rem_json.endswith(".json") else ""
+
+                # Rediscovery of an already-consumed or already-staged chunk (e.g. prior remote `rm` failed):
+                # retry remote `rm` and NEVER re-ingest duplicate training data!
+                with self._stage_lock:
+                    already_consumed = local_j_name in self._consumed_chunks
+                if already_consumed or local_j_name in seen_local_json:
+                    out["duplicate_skipped"] += 1
+                    rm_ok, rm_err = _remote_rm_files(ip, [rem_json, default_rem_npz])
+                    if not rm_ok and rm_err:
+                        out["error"] = f"{vm_name}:retry_rm_consumed:{j_base}:{rm_err}"
                     continue
-                local_j_path = local_chunks_dir / local_j_name
+
+                local_j_path = staging_chunks_dir / local_j_name
                 try:
                     _scp_from_vm(
                         ip,
@@ -5274,35 +5613,38 @@ class OnlineRLLineage:
                 if staged_vm_sha and not cmeta.get("engine_sha256"):
                     cmeta["engine_sha256"] = staged_vm_sha
 
+                # P0 #4: Fatal cp_leak invariant checked IMMEDIATELY BEFORE lag filter, deletion, or decision count!
+                c_leak = int(cmeta.get("cp_leak", 0) or 0)
+                if c_leak > 0:
+                    self._raise_fatal_cp_leak(
+                        cp_leak=c_leak,
+                        source="remote_chunk_marker",
+                        iteration=iteration,
+                        chunk_meta=cmeta,
+                        chunk_path=rem_json,
+                        vm_name=vm_name,
+                    )
+
                 p_iter = int(cmeta.get("policy_iter", ref_policy_iter) or 0)
                 rem_npz = str(cmeta.get("npz_path") or cmeta.get("rl_batch") or "").strip()
-                if not rem_npz and rem_json.endswith(".json"):
-                    rem_npz = f"{rem_json[:-5]}.npz"
+                if not rem_npz and default_rem_npz:
+                    rem_npz = default_rem_npz
 
                 # IMPALA/PPO policy-lag staleness filter: drop & purge remote stale chunk cleanly
                 if p_iter < min_allowed_policy_iter:
                     out["stale_dropped"] += 1
+                    out["stale_chunk_ids"].append(local_j_name)
                     try:
                         if local_j_path.exists():
                             local_j_path.unlink()
                     except OSError:
                         pass
-                    rm_targets = [shlex.quote(rem_json)]
-                    if rem_npz:
-                        rm_targets.append(shlex.quote(rem_npz))
-                    try:
-                        self.transfer_cmd_fn(
-                            [*_ssh_base(ip), f"rm -f -- {' '.join(rm_targets)}"],
-                            capture_output=True,
-                            text=True,
-                            timeout=SSH_CLEANUP_TIMEOUT_SEC,
-                        )
-                    except Exception:
-                        pass
+                    rm_ok, rm_err = _remote_rm_files(ip, [rem_json, rem_npz])
+                    if not rm_ok and rm_err:
+                        out["error"] = f"{vm_name}:rm_stale_failed:{j_base}:{rm_err}"
                     continue
 
                 c_dec = int(cmeta.get("decisions", 0) or 0)
-                c_leak = int(cmeta.get("cp_leak", 0) or 0)
                 local_npz_path = local_j_path.with_suffix(".npz")
                 pulled_ok = False
                 if c_dec > 0 and rem_npz:
@@ -5327,26 +5669,10 @@ class OnlineRLLineage:
                         except OSError:
                             pass
                         continue
-                    # Remove remote chunk .npz + .json ONLY after local .npz validates
-                    try:
-                        self.transfer_cmd_fn(
-                            [*_ssh_base(ip), f"rm -f -- {shlex.quote(rem_npz)} {shlex.quote(rem_json)}"],
-                            capture_output=True,
-                            text=True,
-                            timeout=SSH_CLEANUP_TIMEOUT_SEC,
-                        )
-                    except Exception:
-                        pass
-                elif c_leak > 0:
-                    try:
-                        self.transfer_cmd_fn(
-                            [*_ssh_base(ip), f"rm -f -- {shlex.quote(rem_json)}"],
-                            capture_output=True,
-                            text=True,
-                            timeout=SSH_CLEANUP_TIMEOUT_SEC,
-                        )
-                    except Exception:
-                        pass
+                    # Remove remote chunk .npz + .json ONLY after local .npz validates, checking exit code
+                    rm_ok, rm_err = _remote_rm_files(ip, [rem_npz, rem_json])
+                    if not rm_ok and rm_err:
+                        out["error"] = f"{vm_name}:rm_pulled_failed:{j_base}:{rm_err}"
                 else:
                     try:
                         if local_j_path.exists():
@@ -5371,20 +5697,29 @@ class OnlineRLLineage:
                             except Exception:
                                 pass
 
-                out["chunks"].append(cmeta)
-                out["json_paths"].append(local_j_path)
-                if pulled_ok:
-                    out["npz_paths"].append(local_npz_path)
+                out["entries"].append(
+                    {
+                        "chunk_id": local_j_name,
+                        "meta": cmeta,
+                        "json_path": local_j_path,
+                        "npz_path": local_npz_path,
+                        "decisions": c_dec,
+                    }
+                )
                 out["decisions"] += c_dec
-                out["cp_leak"] = max(out["cp_leak"], c_leak)
             return out
+
+        # Retry pushing current policy to any VM whose acknowledged (policy_iter, sha) is behind
+        policy_push_retries += _retry_stale_vm_policy_pushes()
 
         deadline = self.clock_fn() + float(self.config.stream_collect_timeout_sec)
         poll_count = 0
-        while accumulated_decisions < target_decisions and max_cp_leak == 0:
+        while accumulated_decisions < poll_target_decisions:
             if self.stop_event.is_set():
                 break
             poll_count += 1
+            if poll_count > 1:
+                policy_push_retries += _retry_stale_vm_policy_pushes()
             vm_items = list(self.fleet.active_cpu_vms.items())
             if not vm_items:
                 break
@@ -5397,16 +5732,17 @@ class OnlineRLLineage:
                     if res["stale_dropped"] > 0:
                         stale_chunks_dropped += int(res["stale_dropped"])
                         self._stale_chunks_dropped_total += int(res["stale_dropped"])
-                    for cm, jp in zip(res["chunks"], res["json_paths"]):
-                        if jp.name not in seen_local_json:
-                            seen_local_json.add(jp.name)
-                            fresh_chunks.append(cm)
-                            fresh_json_paths.append(jp)
-                    fresh_npz_paths.extend(res["npz_paths"])
-                    accumulated_decisions += int(res["decisions"])
-                    max_cp_leak = max(max_cp_leak, int(res["cp_leak"]))
+                    if res["stale_chunk_ids"]:
+                        self._mark_chunks_consumed(res["stale_chunk_ids"], iteration=iteration, reason="stale_remote")
+                    duplicate_chunks_skipped += int(res["duplicate_skipped"])
+                    for entry in res["entries"]:
+                        cid = str(entry["chunk_id"])
+                        if cid not in seen_local_json:
+                            seen_local_json.add(cid)
+                            staged_entries.append(entry)
+                            accumulated_decisions += int(entry["decisions"])
 
-            if accumulated_decisions >= target_decisions or max_cp_leak > 0:
+            if accumulated_decisions >= poll_target_decisions:
                 break
             if self.clock_fn() >= deadline or self.stop_event.is_set():
                 break
@@ -5425,24 +5761,49 @@ class OnlineRLLineage:
 
             self.sleep_fn(float(self.config.stream_poll_sec))
 
-        # If we stopped or timed out before hitting target_decisions, keep pulled chunks on disk for next cycle!
-        if accumulated_decisions < target_decisions and max_cp_leak == 0:
+        # If we stopped or timed out before hitting poll_target_decisions, keep pulled chunks staged for next cycle!
+        if accumulated_decisions < poll_target_decisions:
             return OnlineTelemetry(
                 decisions=accumulated_decisions,
-                games_completed=sum(int(c.get("games_completed", c.get("games", 0)) or 0) for c in fresh_chunks),
+                games_completed=sum(
+                    int(e["meta"].get("games_completed", e["meta"].get("games", 0)) or 0) for e in staged_entries
+                ),
                 cp_leak=0,
                 extra={
                     "actor_mode": "stream",
-                    "chunks_buffered": len(fresh_chunks),
+                    "chunks_buffered": len(staged_entries),
                     "stale_chunks_dropped": stale_chunks_dropped,
+                    "duplicate_chunks_skipped": duplicate_chunks_skipped,
+                    "policy_push_retries": policy_push_retries,
                     "errors": errors,
                     "engine_profile": self.config.engine_profile,
                 },
             )
 
-        # Fail closed: verify uniform engine_sha256 across all harvested chunks
+        # P0 #3: Select ONLY enough chunks to reach `select_target_decisions` (max_decisions_per_update or
+        # min_decisions_per_update); leave ALL excess chunks queued in the staging buffer for the next iteration!
+        ordered_entries = sorted(
+            staged_entries,
+            key=lambda e: (int(e["meta"].get("policy_iter", 0) or 0), str(e["chunk_id"])),
+        )
+        selected_entries: List[Dict[str, Any]] = []
+        excess_entries: List[Dict[str, Any]] = []
+        selected_decisions = 0
+        for entry in ordered_entries:
+            if selected_decisions >= select_target_decisions and selected_entries:
+                excess_entries.append(entry)
+                continue
+            selected_entries.append(entry)
+            selected_decisions += int(entry["decisions"])
+
+        selected_chunks = [e["meta"] for e in selected_entries]
+        selected_npz_paths = [Path(e["npz_path"]) for e in selected_entries if Path(e["npz_path"]).is_file()]
+        selected_json_paths = [Path(e["json_path"]) for e in selected_entries]
+        selected_chunk_ids = [str(e["chunk_id"]) for e in selected_entries]
+
+        # Fail closed: verify uniform engine_sha256 across all selected chunks
         chunk_shas: Dict[str, str] = {}
-        for idx_c, cm in enumerate(fresh_chunks):
+        for idx_c, cm in enumerate(selected_chunks):
             vn = str(cm.get("vm_name") or f"chunk_{idx_c}")
             vsha = str(cm.get("engine_sha256") or self._vm_engine_sha256.get(vn) or "").strip()
             chunk_shas[f"{vn}#{idx_c}"] = vsha
@@ -5465,24 +5826,24 @@ class OnlineRLLineage:
 
         local_merged_batch = ""
         merge_meta: Optional[Dict[str, Any]] = None
-        total_decisions = accumulated_decisions
-        if fresh_npz_paths:
+        total_decisions = selected_decisions
+        if selected_npz_paths:
             merged_path = local_iter_dir / "batch.npz"
-            sorted_npz = sorted({p for p in fresh_npz_paths if p.is_file()}, key=lambda p: str(p))
             merge_meta = merge_and_validate_npz_shards(
-                sorted_npz,
+                selected_npz_paths,
                 merged_path,
-                observed_cp_leak=max_cp_leak,
+                observed_cp_leak=0,
                 max_decisions=self.config.max_decisions_per_update,
                 merge_lock_path=self.config.claims_dir / "npz_merge.lock",
             )
-            cleanup_merged_controller_shards(merged_path, sorted_npz)
-            for jp in fresh_json_paths:
+            cleanup_merged_controller_shards(merged_path, selected_npz_paths)
+            for jp in selected_json_paths:
                 try:
                     if jp.exists():
                         jp.unlink()
                 except OSError:
                     pass
+            self._mark_chunks_consumed(selected_chunk_ids, iteration=iteration, reason="merged")
             local_merged_batch = str(merged_path)
             if merge_meta.get("decisions_capped_from") is not None or total_decisions <= 0:
                 total_decisions = int(merge_meta["n_samples"])
@@ -5490,7 +5851,7 @@ class OnlineRLLineage:
         def _weighted_mean(keys_in_order: Sequence[str], default: Optional[float] = None) -> Optional[float]:
             num = 0.0
             den = 0.0
-            for cm in fresh_chunks:
+            for cm in selected_chunks:
                 val = None
                 for k_name in keys_in_order:
                     if cm.get(k_name) is not None:
@@ -5509,43 +5870,94 @@ class OnlineRLLineage:
                 den += w
             return (num / den) if den > 0.0 else default
 
-        total_games = sum(int(c.get("games_completed", c.get("games", 0)) or 0) for c in fresh_chunks)
-        policy_iters_seen = sorted({int(c.get("policy_iter", ref_policy_iter) or 0) for c in fresh_chunks})
+        def _pool_subgroup_ratio(
+            sum_key: str,
+            count_key: str,
+            fallback_keys: Sequence[str],
+            default: Optional[float] = None,
+        ) -> Optional[float]:
+            if selected_chunks and all(cm.get(count_key) is not None and cm.get(sum_key) is not None for cm in selected_chunks):
+                tot_num = sum(float(cm.get(sum_key, 0.0) or 0.0) for cm in selected_chunks)
+                tot_den = sum(float(cm.get(count_key, 0.0) or 0.0) for cm in selected_chunks)
+                if tot_den > 0.0:
+                    return tot_num / tot_den
+                return default
+            return _weighted_mean(fallback_keys, default)
+
+        total_games = sum(int(c.get("games_completed", c.get("games", 0)) or 0) for c in selected_chunks)
+        policy_iters_seen = sorted({int(c.get("policy_iter", ref_policy_iter) or 0) for c in selected_chunks})
         max_lag_obs = max(0, ref_policy_iter - min(policy_iters_seen)) if policy_iters_seen else 0
-        dow_mean = _weighted_mean(("dow_rate",), 0.0)
+
+        # Exact subgroup pooling for T100 cities: apply Prince -> alive -> all fallback ONCE across selected population
+        if selected_chunks and all(
+            cm.get("prince_t100_n") is not None and cm.get("all_t100_n") is not None
+            for cm in selected_chunks
+        ):
+            p_t100_sum = sum(float(cm.get("prince_t100_sum", 0.0) or 0.0) for cm in selected_chunks)
+            p_t100_n = sum(int(cm.get("prince_t100_n", 0) or 0) for cm in selected_chunks)
+            al_t100_sum = sum(float(cm.get("alive_t100_sum", 0.0) or 0.0) for cm in selected_chunks)
+            al_t100_n = sum(int(cm.get("alive_t100_n", 0) or 0) for cm in selected_chunks)
+            all_t100_sum = sum(float(cm.get("all_t100_sum", 0.0) or 0.0) for cm in selected_chunks)
+            all_t100_n = sum(int(cm.get("all_t100_n", 0) or 0) for cm in selected_chunks)
+            if p_t100_n > 0:
+                pooled_t100: Optional[float] = p_t100_sum / float(p_t100_n)
+            elif al_t100_n > 0:
+                pooled_t100 = al_t100_sum / float(al_t100_n)
+            elif all_t100_n > 0:
+                pooled_t100 = all_t100_sum / float(all_t100_n)
+            else:
+                pooled_t100 = 0.0 if total_games > 0 else None
+        else:
+            pooled_t100 = _weighted_mean(("t100_cities",), None)
+
+        # Exact subgroup pooling for dow_rate using dow_count / total_games (or dow_n)
+        if selected_chunks and all(cm.get("dow_count") is not None for cm in selected_chunks):
+            tot_dow = sum(float(cm.get("dow_count", 0.0) or 0.0) for cm in selected_chunks)
+            tot_dow_n = sum(
+                int(cm.get("dow_n", cm.get("games_completed", cm.get("games", 0))) or 0)
+                for cm in selected_chunks
+            )
+            dow_mean: Optional[float] = (tot_dow / float(tot_dow_n)) if tot_dow_n > 0 else 0.0
+        else:
+            dow_mean = _weighted_mean(("dow_rate",), 0.0)
+
         val_kl_mean = _weighted_mean(("val_max_sub_kl",), 0.0)
         return OnlineTelemetry(
             decisions=total_decisions,
             games_completed=total_games,
-            cp_leak=max_cp_leak,
+            cp_leak=0,
             dow_rate=float(dow_mean) if dow_mean is not None else 0.0,
             bankrupt_turns_delta=_weighted_mean(("bankrupt_turns_delta",), None),
-            t100_cities=_weighted_mean(("t100_cities",), None),
+            t100_cities=pooled_t100,
             val_max_sub_kl=float(val_kl_mean) if val_kl_mean is not None else 0.0,
             cum_kl_from_pi0=_weighted_mean(("cum_kl_from_pi0",)),
             policy_entropy=_weighted_mean(("policy_entropy",)),
             prince_wr_drop_pp=_weighted_mean(("prince_wr_drop_pp",)),
             archipelago_wr_ratio=_weighted_mean(("archipelago_wr_ratio",)),
-            rolling_t200_sci=_weighted_mean(("rolling_t200_sci", "t200_sci")),
-            rolling_wr=_weighted_mean(("rolling_wr",)),
-            prince_wr=_weighted_mean(("prince_wr",)),
-            king_wr=_weighted_mean(("king_wr",)),
-            emperor_wr=_weighted_mean(("emperor_wr",)),
-            deity_wr=_weighted_mean(("deity_wr",)),
-            archipelago_wr=_weighted_mean(("archipelago_wr",)),
-            bankrupt_turns=_weighted_mean(("bankrupt_turns",)),
+            rolling_t200_sci=_pool_subgroup_ratio("t200_sci_sum", "t200_sci_n", ("rolling_t200_sci", "t200_sci")),
+            rolling_wr=_pool_subgroup_ratio("rolling_wins", "rolling_n", ("rolling_wr",)),
+            prince_wr=_pool_subgroup_ratio("prince_wins", "prince_n", ("prince_wr",)),
+            king_wr=_pool_subgroup_ratio("king_wins", "king_n", ("king_wr",)),
+            emperor_wr=_pool_subgroup_ratio("emperor_wins", "emperor_n", ("emperor_wr",)),
+            deity_wr=_pool_subgroup_ratio("deity_wins", "deity_n", ("deity_wr",)),
+            archipelago_wr=_pool_subgroup_ratio("archipelago_wins", "archipelago_n", ("archipelago_wr",)),
+            bankrupt_turns=_pool_subgroup_ratio("bankrupt_turns_sum", "bankrupt_turns_n", ("bankrupt_turns",)),
             extra={
                 "actor_mode": "stream",
-                "chunks_merged": len(fresh_chunks),
+                "chunks_merged": len(selected_chunks),
+                "chunks_carried_over": len(excess_entries),
+                "decisions_carried_over": sum(int(e["decisions"]) for e in excess_entries),
                 "stale_chunks_dropped": stale_chunks_dropped,
                 "stale_chunks_dropped_total": int(self._stale_chunks_dropped_total),
+                "duplicate_chunks_skipped": duplicate_chunks_skipped,
+                "policy_push_retries": policy_push_retries,
                 "policy_iters_seen": policy_iters_seen,
                 "max_policy_lag_observed": max_lag_obs,
                 "rl_batch": local_merged_batch,
                 "local_rl_batch": local_merged_batch,
                 "merge_meta": merge_meta,
                 "vgs_sample_fct1": vgs_pulled["path"],
-                "vm_count": len({str(c.get("vm_name", "")) for c in fresh_chunks if c.get("vm_name")}),
+                "vm_count": len({str(c.get("vm_name", "")) for c in selected_chunks if c.get("vm_name")}),
                 "errors": errors,
                 "mix_spec_json": mix.to_mix_spec_json(),
                 "engine_profile": self.config.engine_profile,
@@ -6299,6 +6711,16 @@ class OnlineRLLineage:
         # 1. Collect actor telemetry / decisions from persistent workers
         collector = self.collect_batch_fn or self._default_collect_batch
         collected_tel = collector(next_iter, step_init_cvfc, mix_before)
+        # P0 #4: Fatal cp_leak invariant checked BEFORE decision-count wait so a leak can NEVER loop forever
+        if int(collected_tel.cp_leak or 0) > 0 and (
+            collected_tel.decisions < self.config.min_decisions_per_update or not self.config.dry_run
+        ):
+            self._raise_fatal_cp_leak(
+                cp_leak=int(collected_tel.cp_leak),
+                source="run_single_iteration_telemetry",
+                iteration=next_iter,
+                chunk_meta=collected_tel.to_dict(),
+            )
         if collected_tel.decisions < self.config.min_decisions_per_update:
             return {
                 "iteration": next_iter,

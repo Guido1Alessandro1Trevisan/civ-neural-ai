@@ -1681,3 +1681,59 @@ def test_paired_seed_batch_grouping_and_mathematical_futility(
     assert summ["mathematical_futility"]["early_stop"] is True
     assert summ["mathematical_futility"]["stopped_after_batch"] == 2
     assert summ["mathematical_futility"]["games_skipped"] == 12
+
+
+def test_named_comma_separated_vms_computes_fleet_overhead_without_value_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Comma-separated `--vms` must pass parsed integer `eff_vms_cnt` to `compute_fleet_overhead` (no ValueError)."""
+    ckpt = tmp_path / "cand.cvfc"
+    ckpt.write_bytes(b"CVFC")
+    booted: List[str] = []
+    stopped: List[str] = []
+
+    def fake_start(name: str, zone: str, **kwargs: Any) -> Dict[str, Any]:
+        booted.append(name)
+        return {
+            "name": name,
+            "zone": zone,
+            "ip": "10.0.0.42",
+            "remote_root": "/tmp/rr",
+            "machine_type": fleet.VM_MACHINE_TYPES.get(name, "n2d-highcpu-128"),
+            "usable": True,
+        }
+
+    def fake_shard(
+        vm: Dict[str, Any], *, shard_idx: int, seed_start: int, n_seeds: int, out_dir: Path, **kwargs: Any
+    ) -> Path:
+        rows = [
+            _make_game_row(arm="challenger", difficulty="prince", seed=seed_start + i, official_win=True)
+            for i in range(n_seeds)
+        ]
+        p = out_dir / f"shard_{shard_idx}_games.jsonl"
+        p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        return p
+
+    monkeypatch.setattr(fleet, "_start_and_prepare_vm", fake_start)
+    monkeypatch.setattr(fleet, "_run_shard", fake_shard)
+    monkeypatch.setattr(fleet, "_stop_vm", lambda n, z: (stopped.append(n) or True))
+
+    out_dir = tmp_path / "out_named_vms"
+    rc = fleet.main(
+        [
+            "--mode", "sealed",
+            "--checkpoint", str(ckpt),
+            "--difficulties", "prince",
+            "--n-seeds", "6",
+            "--vms", "civ5-rl-train-1,civ5-rl-exp2",
+            "--no-claims",
+            "--out-dir", str(out_dir),
+        ]
+    )
+    assert rc == 0
+    assert sorted(booted) == ["civ5-rl-exp2", "civ5-rl-train-1"]
+    assert sorted(stopped) == ["civ5-rl-exp2", "civ5-rl-train-1"]
+    summary = json.loads((out_dir / "eval_summary.json").read_text(encoding="utf-8"))
+    assert summary["fleet_overhead"]["requested_vms"] == 2
+    assert summary["fleet_overhead"]["ready_vms"] == 2
+    assert sorted(summary["fleet_vms"]) == ["civ5-rl-exp2", "civ5-rl-train-1"]
