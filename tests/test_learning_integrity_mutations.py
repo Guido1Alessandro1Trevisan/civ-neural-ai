@@ -612,7 +612,7 @@ def test_wave7_barbarian_and_civilian_kills_get_zero_kd_and_barbarian_mutation_r
 
 
 def test_wave7_major_civ_combat_kd_symmetric_exact_turn_and_episode_cap(tmp_path: Path) -> None:
-    """c) Major-civ combat unit kill/loss produces exact same-turn +0.008 / -0.008 credit, bounded by episode cap."""
+    """c) Major-civ combat unit kill/loss produces exact same-turn symmetric K/D credit, bounded by episode cap."""
     ev_p = tmp_path / "events_major_kd.csv"
     ev_p.write_text(
         "\n".join([
@@ -647,19 +647,20 @@ def test_wave7_major_civ_combat_kd_symmetric_exact_turn_and_episode_cap(tmp_path
         "non_time_win": False,
         "reward_v6_event": True,
     }
+    step = float(worker.R6_COMBAT_KD_STEP_SCALED)
     c0 = worker.compute_deity_v4_monotone_episode_reward_components(base_g)
     ck = worker.compute_deity_v4_monotone_episode_reward_components({**base_g, "combat_kd_by_turn": kd_map})
-    assert ck["combat_kd_shaping"] == pytest.approx(2 * 0.008, abs=1e-9)
-    assert (ck["total"] - c0["total"]) == pytest.approx(2 * 0.008, abs=1e-9)
+    assert ck["combat_kd_shaping"] == pytest.approx(2 * step, abs=1e-9)
+    assert (ck["total"] - c0["total"]) == pytest.approx(2 * step, abs=1e-9)
 
     tr0 = worker.compute_causal_deity_v4_turn_rewards(turns, c0["total"], seat_rows=rows, reward_v6_event=True)
     trk = worker.compute_causal_deity_v4_turn_rewards(
         turns, ck["total"], seat_rows=rows, events_csv=ev_p, reward_v6_event=True
     )
     assert sum(trk.values()) == pytest.approx(ck["total"], abs=1e-9)
-    assert (trk[40] - tr0[40]) == pytest.approx(+0.008, abs=1e-9)
-    assert (trk[45] - tr0[45]) == pytest.approx(-0.008, abs=1e-9)
-    assert (trk[50] - tr0[50]) == pytest.approx(+0.016, abs=1e-9)
+    assert (trk[40] - tr0[40]) == pytest.approx(+step, abs=1e-9)
+    assert (trk[45] - tr0[45]) == pytest.approx(-step, abs=1e-9)
+    assert (trk[50] - tr0[50]) == pytest.approx(+2 * step, abs=1e-9)
     assert (trk[55] - tr0[55]) == pytest.approx(0.0, abs=1e-9)
     # Zero remainder leak onto terminal turn T80
     assert (trk[80] - tr0[80]) == pytest.approx(0.0, abs=1e-9)
@@ -671,14 +672,14 @@ def test_wave7_major_civ_combat_kd_symmetric_exact_turn_and_episode_cap(tmp_path
     assert c_r5["combat_kd_shaping"] == 0.0
 
     # Positive & negative running episode cap strictly enforced
-    pos_deltas, pos_tot = worker.compute_r6_combat_kd_turn_deltas({10: 10, 20: 10, 30: 10})
+    pos_deltas, pos_tot = worker.compute_r6_combat_kd_turn_deltas({10: 30, 20: 30, 30: 30})
     assert pos_tot == pytest.approx(+worker.R6_COMBAT_KD_CAP_SCALED, abs=1e-9)
     assert sum(pos_deltas.values()) == pytest.approx(+worker.R6_COMBAT_KD_CAP_SCALED, abs=1e-9)
-    assert pos_deltas[10] == pytest.approx(0.080, abs=1e-9)
-    assert pos_deltas[20] == pytest.approx(worker.R6_COMBAT_KD_CAP_SCALED - 0.080, abs=1e-9)
+    assert pos_deltas[10] == pytest.approx(30 * step, abs=1e-9)
+    assert pos_deltas[20] == pytest.approx(worker.R6_COMBAT_KD_CAP_SCALED - 30 * step, abs=1e-9)
     assert 30 not in pos_deltas
 
-    neg_deltas, neg_tot = worker.compute_r6_combat_kd_turn_deltas({10: -10, 20: -10})
+    neg_deltas, neg_tot = worker.compute_r6_combat_kd_turn_deltas({10: -30, 20: -30})
     assert neg_tot == pytest.approx(-worker.R6_COMBAT_KD_CAP_SCALED, abs=1e-9)
     assert sum(neg_deltas.values()) == pytest.approx(-worker.R6_COMBAT_KD_CAP_SCALED, abs=1e-9)
 

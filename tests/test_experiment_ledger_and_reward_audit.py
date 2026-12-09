@@ -180,7 +180,7 @@ def test_saturated_shaping_routes_to_methodology_research_audit() -> None:
     maps = ("Pangaea.lua", "Continents.lua", "Archipelago.lua")
     for i in range(12):
         # 4/12 = 33.3% > 25% saturated via all 3 saturation channels
-        kd_net = 14 if i == 0 else (-13 if i == 1 else 2)
+        kd_net = 42 if i == 0 else (-41 if i == 1 else 2)
         bkr = 130 if i == 2 else 10
         sci = 295.0 if i == 3 else 200.0
         rows.append(

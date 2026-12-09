@@ -3309,7 +3309,7 @@ def _row_episode_proxy_score(row: Mapping[str, Any]) -> float:
     sci_pos = min(1.20, max(0.0, t200_sci) / 280.0)
     emp_pos = min(0.45, 0.15 * max(0.0, cities_cap)) + 0.50 * max(0.0, min(1.0, vts))
     space_pos = (0.30 if apollo_done else 0.0) + min(0.90, 0.15 * max(0.0, ss_added))
-    kd_pos = max(-0.10, min(0.10, 0.008 * kd_net))
+    kd_pos = max(-0.10, min(0.10, 0.0025 * kd_net))
     bkr_pen = (
         -min(0.35, 0.005 * max(0.0, bkr))
         - 0.70 * min(1.0, max(0.0, (bkr - 25.0) / 100.0))
@@ -3513,7 +3513,7 @@ def compute_reward_quality_and_routing(
         bankrupt_vals.append(bkr)
         t200_sci = _row_t200_sci(r)
         kd_net = _row_kd_net(r)
-        if abs(kd_net) >= 12.0 or bkr >= 125.0 or t200_sci >= 280.0:
+        if abs(kd_net) >= 40.0 or bkr >= 125.0 or t200_sci >= 280.0:
             saturated_count += 1
 
         won = bool(r.get("official_win", False))

@@ -96,7 +96,7 @@ R6_SPACE_TECH_SPECS: Tuple[Tuple[str, str, float], ...] = (
     ("TECH_PARTICLE_PHYSICS", "particle_physics_turn", R6_SPACE_TECH_SS_PART_SCALED),
     ("TECH_NANOTECHNOLOGY", "nanotechnology_turn", R6_SPACE_TECH_SS_PART_SCALED),
 )
-R6_COMBAT_KD_STEP_SCALED: float = 0.008       # Symmetric +/-0.008 scaled per major-civ non-civilian combat unit kill/loss
+R6_COMBAT_KD_STEP_SCALED: float = 0.0025      # Symmetric +/-0.0025 scaled per major-civ non-civilian combat unit kill/loss (40 net units to cap; prevents 78% saturation)
 R6_COMBAT_KD_CAP_SCALED: float = 0.10         # Running episode cap [-0.10, +0.10] (preserves T500 worst-case G_0 win dominance)
 R6_CAP_LOSS_PEN_RAW: float = 1.20         # 0.30 * 1.20 = 0.36 scaled capital-loss event penalty
 R6_CITY_LOSS_PEN_SCALED: float = 0.04     # -0.04 scaled per non-capital city drop turn
