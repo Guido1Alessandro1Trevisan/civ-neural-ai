@@ -92,6 +92,8 @@ DEFAULT_ANCHOR_MODE = "dual_anchor"
 DEFAULT_CURRICULUM_STAGE = "all4_balanced"
 DEFAULT_MIN_T100_CITIES = 3.0
 DEFAULT_SHARED_GPU_QUEUE = True
+DEFAULT_ACTOR_MODE = "stream"
+VALID_ACTOR_MODES: Tuple[str, ...] = ("stream", "batch")
 DEFAULT_BPTT_BURN_IN = 4
 SEALED_EVAL_SEED_MIN = 900001
 SEALED_EVAL_SEED_MAX = 900036
@@ -199,6 +201,7 @@ class SharedFactorialConfig:
     cpu_vms: str = DEFAULT_CPU_VMS_CSV
     gpu_vm: str = DEFAULT_GPU_VM
     shared_gpu_queue: bool = DEFAULT_SHARED_GPU_QUEUE
+    actor_mode: str = DEFAULT_ACTOR_MODE
     games_per_vm: int = DEFAULT_GAMES_PER_VM
     bptt_burn_in: int = DEFAULT_BPTT_BURN_IN
     cpu_vm_spot_usd_per_hr: float = DEFAULT_CPU_VM_SPOT_USD_PER_HR
@@ -263,6 +266,7 @@ class FactorialArmSpec:
     cpu_vm_count: int = DEFAULT_CPU_VM_COUNT
     gpu_vm: str = DEFAULT_GPU_VM
     shared_gpu_queue: bool = DEFAULT_SHARED_GPU_QUEUE
+    actor_mode: str = DEFAULT_ACTOR_MODE
     games_per_vm: int = DEFAULT_GAMES_PER_VM
     budget_cap_usd: float = 180.0
 
@@ -428,6 +432,11 @@ def build_factorial_2x2_arms(cfg: SharedFactorialConfig) -> List[FactorialArmSpe
         )
     if not cfg.frozen_anchor_sha256:
         raise FactorialParityError("SharedFactorialConfig.frozen_anchor_sha256 must be populated before arm build")
+    eff_actor_mode = str(cfg.actor_mode or DEFAULT_ACTOR_MODE).strip().lower()
+    if eff_actor_mode not in VALID_ACTOR_MODES:
+        raise FactorialParityError(
+            f"actor_mode must be one of {VALID_ACTOR_MODES}, got {cfg.actor_mode!r}"
+        )
 
     cpu_vms_arg, eff_cpu_cnt = resolve_cpu_vms_spec(cfg.cpu_vms, cfg.cpu_vm_count)
     bptt_bi = max(0, int(cfg.bptt_burn_in))
@@ -458,6 +467,7 @@ def build_factorial_2x2_arms(cfg: SharedFactorialConfig) -> List[FactorialArmSpe
         cpu_vm_count=eff_cpu_cnt,
         gpu_vm=str(cfg.gpu_vm or DEFAULT_GPU_VM),
         shared_gpu_queue=bool(cfg.shared_gpu_queue),
+        actor_mode=eff_actor_mode,
         games_per_vm=max(1, int(cfg.games_per_vm)),
         budget_cap_usd=float(cfg.budget_cap_usd),
     )
@@ -559,6 +569,7 @@ def assert_arm_config_parity(arms: Sequence[FactorialArmSpec]) -> Dict[str, Any]
         "cpu_vms",
         "gpu_vm",
         "shared_gpu_queue",
+        "actor_mode",
         "games_per_vm",
     )
     for arm in arms:
@@ -616,6 +627,7 @@ def assert_arm_config_parity(arms: Sequence[FactorialArmSpec]) -> Dict[str, Any]
         "min_t100_cities": ref.min_t100_cities,
         "lr": ref.lr,
         "shared_gpu_queue": ref.shared_gpu_queue,
+        "actor_mode": ref.actor_mode,
         "sample_budget_decisions": ref.sample_budget_decisions,
         "sample_budget_episodes": ref.sample_budget_episodes,
         "bptt_treatment_steps": by_id["C"].bptt_steps,
@@ -679,6 +691,8 @@ def build_arm_train_command(
             str(per_iter_decisions),
             "--games-per-vm",
             str(arm.games_per_vm),
+            "--actor-mode",
+            str(arm.actor_mode or DEFAULT_ACTOR_MODE),
             "--gamma",
             f"{arm.gamma_turn:g}",
             "--lr",
@@ -1696,7 +1710,7 @@ def shard_cpu_vms_balanced(
     all_vms: Sequence[str],
     arms: Sequence[FactorialArmSpec],
 ) -> Tuple[Dict[str, str], List[str]]:
-    """Assign exact equal-size contiguous CPU VM shards to every arm (e.g., 14 VMs -> 3/3/3/3 + 2 spares)."""
+    """Assign exact equal-size interleaved CPU VM shards to every arm so mixed machine types (128/96/60 vCPU) balance evenly."""
     clean_vms = [v.strip() for v in all_vms if str(v).strip() and not str(v).strip().isdigit()]
     n_arms = len(arms)
     if n_arms <= 0 or not clean_vms:
@@ -1706,9 +1720,10 @@ def shard_cpu_vms_balanced(
             f"Cannot shard {len(clean_vms)} named CPU VMs across {n_arms} parallel arms without collision"
         )
     per_arm = len(clean_vms) // n_arms
+    used_vms = clean_vms[: n_arms * per_arm]
     arm_vm_shards: Dict[str, str] = {}
     for idx, a in enumerate(arms):
-        shard = clean_vms[idx * per_arm : (idx + 1) * per_arm]
+        shard = used_vms[idx::n_arms]
         arm_vm_shards[a.arm_id] = ",".join(shard)
     spare_vms = list(clean_vms[n_arms * per_arm :])
     shard_counts = {
@@ -2027,6 +2042,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help=f"Online RL iterations per arm (default {DEFAULT_N_RL_ITERS})",
     )
     ap.add_argument("--games-per-vm", type=int, default=DEFAULT_GAMES_PER_VM)
+    ap.add_argument(
+        "--actor-mode",
+        choices=VALID_ACTOR_MODES,
+        default=DEFAULT_ACTOR_MODE,
+        help=f"CPU actor mode forwarded to fc_online_rl.py run: stream (barrier-free async, default) or batch",
+    )
     ap.add_argument("--lr", type=float, default=DEFAULT_LR, help=f"Learner learning rate (default {DEFAULT_LR:g})")
     ap.add_argument(
         "--anchor-mode",
@@ -2143,6 +2164,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cpu_vms=cpu_vms_arg,
         gpu_vm=str(args.gpu_vm),
         shared_gpu_queue=bool(args.shared_gpu_queue),
+        actor_mode=str(args.actor_mode),
         binary_v25_3=str(args.v25_bin),
         binary_v26_varlen=str(args.v26_bin),
         cpu_vm_spot_usd_per_hr=float(args.cpu_spot_usd_hr),

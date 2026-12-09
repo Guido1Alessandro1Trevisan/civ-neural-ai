@@ -981,10 +981,10 @@ def test_parallel_arms_balanced_3_3_3_3_sharding_and_shared_a100_queue(tmp_path:
     arms = fac.build_factorial_2x2_arms(cfg)
     shards, spares = fac.shard_cpu_vms_balanced(vms_14, arms)
     assert shards == {
-        "A": "civ5-rl-w01,civ5-rl-w02,civ5-rl-w03",
-        "B": "civ5-rl-w04,civ5-rl-w05,civ5-rl-w06",
-        "C": "civ5-rl-w07,civ5-rl-w08,civ5-rl-w09",
-        "D": "civ5-rl-w10,civ5-rl-w11,civ5-rl-w12",
+        "A": "civ5-rl-w01,civ5-rl-w05,civ5-rl-w09",
+        "B": "civ5-rl-w02,civ5-rl-w06,civ5-rl-w10",
+        "C": "civ5-rl-w03,civ5-rl-w07,civ5-rl-w11",
+        "D": "civ5-rl-w04,civ5-rl-w08,civ5-rl-w12",
     }
     assert spares == ["civ5-rl-w13", "civ5-rl-w14"]
     all_assigned = [v for s in shards.values() for v in s.split(",")]

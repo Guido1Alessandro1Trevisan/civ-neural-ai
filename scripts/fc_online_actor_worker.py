@@ -20,14 +20,16 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -1544,10 +1546,419 @@ def aggregate_telemetry(
     }
 
 
+DEFAULT_STREAM_FLUSH_GAMES: int = 8
+DEFAULT_STREAM_FLUSH_DECISIONS: int = 12_000
+DEFAULT_STREAM_FLUSH_SEC: float = 25.0
+_CHUNK_JSON_RE = re.compile(r"^chunk_(\d+)_(\d+)\.json$")
+
+
+def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
+    """Write JSON atomically via same-dir temp file + fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        data = json.dumps(dict(payload), indent=2) + "\n"
+        with tmp_path.open("w", encoding="utf-8") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(str(tmp_path), str(path))
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _next_chunk_seq(chunks_dir: Path, vm_index: int) -> int:
+    """Resume chunk sequence monotonically if chunks already exist for `vm_index`."""
+    max_seq = 0
+    if chunks_dir.is_dir():
+        for p in chunks_dir.iterdir():
+            m = _CHUNK_JSON_RE.match(p.name)
+            if m and int(m.group(1)) == int(vm_index):
+                max_seq = max(max_seq, int(m.group(2)))
+    return max_seq + 1
+
+
+def resolve_hot_reload_checkpoint(
+    default_checkpoint: Path,
+    *,
+    hot_reload_dir: Optional[Path] = None,
+    default_mix_spec: Optional[Mapping[str, Any]] = None,
+    sha_cache: Optional[Dict[str, Tuple[Tuple[int, int, int], str]]] = None,
+) -> Dict[str, Any]:
+    """Atomically resolve the latest checkpoint path, SHA-256, `policy_iter`, and optional curriculum mix."""
+    ckpt_path = Path(default_checkpoint)
+    meta_candidates: List[Path] = []
+    if hot_reload_dir is not None:
+        hr_dir = Path(hot_reload_dir)
+        hr_ckpt = hr_dir / "latest.cvfc"
+        if hr_ckpt.is_file():
+            ckpt_path = hr_ckpt
+        meta_candidates.append(hr_dir / "latest.json")
+    meta_candidates.append(Path(f"{ckpt_path}.json"))
+    meta_candidates.append(ckpt_path.parent / "latest.json")
+
+    meta: Dict[str, Any] = {}
+    for mp in meta_candidates:
+        if mp.is_file():
+            try:
+                parsed = json.loads(mp.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    meta = parsed
+                    break
+            except (OSError, json.JSONDecodeError):
+                continue
+
+    ckpt_sha = ""
+    if ckpt_path.is_file():
+        st = ckpt_path.stat()
+        sig = (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+        cache_key = str(ckpt_path)
+        if st.st_size >= 1_048_576 and sha_cache is not None and cache_key in sha_cache and sha_cache[cache_key][0] == sig:
+            ckpt_sha = sha_cache[cache_key][1]
+        else:
+            ckpt_sha = sha256_file_full(ckpt_path)
+            if sha_cache is not None:
+                sha_cache[cache_key] = (sig, ckpt_sha)
+
+    policy_iter = int(meta.get("policy_iter", meta.get("version", 0)) or 0)
+    mix_spec: Dict[str, Any] = dict(default_mix_spec or {})
+    for mk in ("mix_spec", "curriculum_mix"):
+        raw_m = meta.get(mk)
+        if isinstance(raw_m, Mapping) and raw_m:
+            mix_spec = dict(raw_m)
+            break
+
+    return {
+        "checkpoint": str(ckpt_path),
+        "ckpt_sha256": ckpt_sha,
+        "policy_iter": policy_iter,
+        "mix_spec": mix_spec,
+    }
+
+
+def run_streaming_actor(
+    *,
+    binary: str,
+    checkpoint: str,
+    db_path: str,
+    lua_path: str,
+    out_dir: Path,
+    mix_spec: Mapping[str, Any],
+    workers: int,
+    group_k: int = 4,
+    seed_base: int = DEFAULT_ONLINE_SEED_BASE,
+    iteration: int = 1,
+    vm_index: int = 0,
+    turns: int = 360,
+    temp: float = 0.25,
+    temp_schedule: Optional[Sequence[float]] = None,
+    gamma_turn: float = DEFAULT_GAMMA_TURN,
+    unit_keep_prob: float = 0.12,
+    micro_keep_prob: float = 0.10,
+    engine_profile: str = "auto",
+    save_sample_fct1: bool = False,
+    hot_reload_dir: Optional[Path] = None,
+    stop_file: Optional[Path] = None,
+    flush_games: int = DEFAULT_STREAM_FLUSH_GAMES,
+    flush_decisions: int = DEFAULT_STREAM_FLUSH_DECISIONS,
+    flush_sec: float = DEFAULT_STREAM_FLUSH_SEC,
+    max_games: int = 0,
+    enforce_physical_cap: bool = True,
+    game_runner_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Barrier-free continuous async actor pool saturating physical cores across iterations.
+
+    Maintains `worker_cap` games in flight via `FIRST_COMPLETED` (zero straggler barrier,
+    zero short-game bias), hot-reloads `latest.cvfc` + `latest.json` before every new game
+    launch, buckets completed games by `policy_iter`, and atomically flushes `.npz` BEFORE
+    `.json` into `<out_dir>/chunks/chunk_<vm_index>_<seq:06d>.{npz,json}`.
+    """
+    t_start = time.monotonic()
+    eff_binary = validate_binary_not_shm(binary)
+    eff_profile = resolve_engine_profile(engine_profile, binary=eff_binary)
+    engine_sha = sha256_file_full(Path(eff_binary)) if Path(eff_binary).is_file() else ""
+
+    out_dir_p = Path(out_dir)
+    chunks_dir = out_dir_p / "chunks"
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+    hr_dir = Path(hot_reload_dir) if hot_reload_dir else None
+    stop_p = Path(stop_file) if stop_file else None
+    default_ckpt_p = Path(checkpoint)
+
+    worker_cap = compute_local_physical_cap(workers) if enforce_physical_cap else max(1, int(workers))
+    eff_flush_games = max(1, int(flush_games))
+    eff_flush_decisions = max(1, int(flush_decisions))
+    eff_flush_sec = max(0.05, float(flush_sec))
+    eff_max_games = max(0, int(max_games))
+    eff_group_k = max(1, int(group_k))
+    if eff_max_games > 0:
+        worker_cap = min(worker_cap, eff_max_games)
+
+    lua_flags = _discover_lua_flags(Path(lua_path))
+    sample_out = (out_dir_p / "sample.fct1.gz") if save_sample_fct1 else None
+    sample_lock = threading.Lock()
+    runner = game_runner_fn or run_one_game_job
+
+    sig_stop = threading.Event()
+    prev_handlers: Dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, lambda _s, _f: sig_stop.set())
+            except (ValueError, OSError):
+                pass
+
+    def _stop_requested() -> bool:
+        return sig_stop.is_set() or (stop_p is not None and stop_p.exists())
+
+    # Disjoint per-VM seed stride (200k seeds/VM -> 800k games/VM at group_k=4)
+    next_seed = validate_online_seed(
+        int(seed_base) + max(0, int(vm_index)) * 200_000 + max(0, int(iteration) - 1) * 2_000
+    )
+    wave_seeds = max(4, min(32, math.ceil(worker_cap / float(eff_group_k)) + 2))
+    pending_jobs: List[Dict[str, Any]] = []
+    sha_cache: Dict[str, Tuple[Tuple[int, int, int], str]] = {}
+    chunk_seq = _next_chunk_seq(chunks_dir, int(vm_index))
+
+    # Completed games bucketed by policy_iter so stale chunks never contaminate fresh weights
+    buckets: Dict[int, Dict[str, Any]] = {}
+    flushed_chunks: List[Dict[str, Any]] = []
+    launched_games = 0
+    completed_games = 0
+    total_decisions = 0
+    total_cp_leak = 0
+    sample_reported = False
+
+    def _refill_jobs(cur_mix: Mapping[str, Any]) -> None:
+        nonlocal next_seed
+        wave = build_jobs_from_mix_spec(
+            cur_mix,
+            total_games=wave_seeds * eff_group_k,
+            group_k=eff_group_k,
+            seed_start=next_seed,
+            turns=int(turns),
+            temp=float(temp),
+            temp_schedule=temp_schedule,
+        )
+        used_seeds = len({int(j["seed"]) for j in wave})
+        next_seed += max(1, used_seeds)
+        pending_jobs.extend(wave)
+
+    def _flush_bucket(p_iter: int) -> Optional[Dict[str, Any]]:
+        nonlocal chunk_seq, total_decisions, total_cp_leak, sample_reported
+        bucket = buckets.pop(p_iter, None)
+        if not bucket or not bucket["games"]:
+            return None
+        b_games: List[Dict[str, Any]] = bucket["games"]
+        b_recs: List[Dict[str, Any]] = bucket["recs"]
+        b_cp_leak = sum(max(0, int(g.get("cp_leak", 0) or 0)) for g in b_games)
+        total_cp_leak += b_cp_leak
+
+        if not b_recs and b_cp_leak == 0:
+            return None
+
+        seq = chunk_seq
+        chunk_seq += 1
+        stem = f"chunk_{int(vm_index)}_{seq:06d}"
+        npz_path = chunks_dir / f"{stem}.npz"
+        json_path = chunks_dir / f"{stem}.json"
+
+        pack_meta: Dict[str, Any] = {"n_samples": 0, "size_mb": 0.0, "max_world_len": bm.L_WORLD}
+        npz_path_str = ""
+        if b_recs:
+            # Atomic commit step 1: write .npz via tmp + os.replace BEFORE .json marker
+            pack_meta = pack_31key_batch_npz(b_recs, npz_path, max_cands=64)
+            npz_path_str = str(npz_path)
+
+        chunk_sample = ""
+        if bucket.get("sample_fct1_gz") and not sample_reported:
+            chunk_sample = str(bucket["sample_fct1_gz"])
+            sample_reported = True
+
+        tel = aggregate_telemetry(
+            b_games,
+            rl_batch_path=npz_path_str,
+            decisions=int(pack_meta["n_samples"]),
+            engine_profile=eff_profile,
+            engine_sha256=engine_sha,
+            sample_fct1_gz=chunk_sample,
+        )
+        chunk_wall_s = round(max(0.0, time.monotonic() - float(bucket["first_ts"])), 2)
+        chunk_meta: Dict[str, Any] = {
+            "vm_index": int(vm_index),
+            "seq": int(seq),
+            "games": int(tel["games_completed"]),
+            "games_completed": int(tel["games_completed"]),
+            "games_attempted": int(tel["games_attempted"]),
+            "decisions": int(pack_meta["n_samples"]),
+            "ckpt_sha256": str(bucket["ckpt_sha256"]),
+            "policy_iter": int(p_iter),
+            "cp_leak": int(tel["cp_leak"]),
+            "t100_cities": tel["t100_cities"],
+            "all_t100_cities": tel["all_t100_cities"],
+            "dow_rate": tel["dow_rate"],
+            "bankrupt_turns": tel["bankrupt_turns"],
+            "prince_wr": tel["prince_wr"],
+            "king_wr": tel["king_wr"],
+            "emperor_wr": tel["emperor_wr"],
+            "deity_wr": tel["deity_wr"],
+            "archipelago_wr": tel["archipelago_wr"],
+            "t200_sci": tel["rolling_t200_sci"],
+            "rolling_t200_sci": tel["rolling_t200_sci"],
+            "rolling_wr": tel["rolling_wr"],
+            "npz_path": npz_path_str,
+            "rl_batch": npz_path_str,
+            "sample_fct1_gz": chunk_sample,
+            "engine_profile": eff_profile,
+            "engine_sha256": engine_sha,
+            "max_world_len": int(pack_meta["max_world_len"]),
+            "batch_size_mb": float(pack_meta["size_mb"]),
+            "keys_31_verified": bool(pack_meta["n_samples"] > 0),
+            "wall_s": chunk_wall_s,
+            "created_at": time.time(),
+        }
+        # Atomic commit step 2: write .json marker AFTER .npz is committed
+        _write_json_atomic(json_path, chunk_meta)
+        total_decisions += int(pack_meta["n_samples"])
+        flushed_chunks.append(chunk_meta)
+        return chunk_meta
+
+    in_flight: Dict[concurrent.futures.Future, Dict[str, Any]] = {}
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=worker_cap) as ex:
+            def _submit_up_to_cap() -> None:
+                nonlocal launched_games
+                while (
+                    len(in_flight) < worker_cap
+                    and not _stop_requested()
+                    and (eff_max_games <= 0 or launched_games < eff_max_games)
+                ):
+                    hr = resolve_hot_reload_checkpoint(
+                        default_ckpt_p,
+                        hot_reload_dir=hr_dir,
+                        default_mix_spec=mix_spec,
+                        sha_cache=sha_cache,
+                    )
+                    if not pending_jobs:
+                        _refill_jobs(hr["mix_spec"])
+                    job = pending_jobs.pop(0)
+                    fut = ex.submit(
+                        runner,
+                        job,
+                        binary=eff_binary,
+                        checkpoint=str(hr["checkpoint"]),
+                        db_path=str(db_path),
+                        lua_path=str(lua_path),
+                        lua_flags=lua_flags,
+                        engine_profile=eff_profile,
+                        gamma_turn=float(gamma_turn),
+                        unit_keep_prob=float(unit_keep_prob),
+                        micro_keep_prob=float(micro_keep_prob),
+                        sample_fct1_out=sample_out,
+                        sample_lock=sample_lock,
+                    )
+                    in_flight[fut] = {
+                        "policy_iter": int(hr["policy_iter"]),
+                        "ckpt_sha256": str(hr["ckpt_sha256"]),
+                        "checkpoint": str(hr["checkpoint"]),
+                        "launched_at": time.monotonic(),
+                    }
+                    launched_games += 1
+
+            _submit_up_to_cap()
+
+            while in_flight:
+                now = time.monotonic()
+                wait_timeout = 0.5
+                for b in buckets.values():
+                    rem = eff_flush_sec - (now - float(b["first_ts"]))
+                    wait_timeout = min(wait_timeout, max(0.05, rem))
+
+                done, _ = concurrent.futures.wait(
+                    list(in_flight.keys()),
+                    timeout=wait_timeout,
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+
+                for fut in done:
+                    meta = in_flight.pop(fut)
+                    # Refill the vacated core BEFORE packing/flushing to keep 100% core saturation
+                    _submit_up_to_cap()
+                    res = fut.result()
+                    recs = res.pop("recs", [])
+                    p_iter = int(meta["policy_iter"])
+                    b = buckets.get(p_iter)
+                    if b is None:
+                        b = {
+                            "games": [],
+                            "recs": [],
+                            "decisions": 0,
+                            "ckpt_sha256": str(meta["ckpt_sha256"]),
+                            "first_ts": time.monotonic(),
+                            "sample_fct1_gz": "",
+                        }
+                        buckets[p_iter] = b
+                    else:
+                        b["ckpt_sha256"] = str(meta["ckpt_sha256"]) or b["ckpt_sha256"]
+                    if res.get("sample_fct1_gz") and not b["sample_fct1_gz"]:
+                        b["sample_fct1_gz"] = str(res["sample_fct1_gz"])
+                    b["games"].append(res)
+                    b["recs"].extend(recs)
+                    b["decisions"] += len(recs)
+                    completed_games += 1
+
+                now_after = time.monotonic()
+                to_flush = [
+                    p_iter
+                    for p_iter, b in list(buckets.items())
+                    if len(b["games"]) >= eff_flush_games
+                    or b["decisions"] >= eff_flush_decisions
+                    or (now_after - float(b["first_ts"])) >= eff_flush_sec
+                ]
+                for p_iter in sorted(to_flush):
+                    _flush_bucket(p_iter)
+
+                _submit_up_to_cap()
+
+        # Drain & flush all remaining buffered games cleanly before exit
+        for p_iter in sorted(list(buckets.keys())):
+            _flush_bucket(p_iter)
+    finally:
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                pass
+
+    return {
+        "mode": "stream",
+        "vm_index": int(vm_index),
+        "worker_cap": int(worker_cap),
+        "launched_games": int(launched_games),
+        "games_completed": int(completed_games),
+        "decisions": int(total_decisions),
+        "cp_leak": int(total_cp_leak),
+        "chunks_flushed": len(flushed_chunks),
+        "chunks_dir": str(chunks_dir),
+        "stop_requested": bool(_stop_requested()),
+        "engine_profile": eff_profile,
+        "engine_sha256": engine_sha,
+        "wall_s": round(time.monotonic() - t_start, 2),
+    }
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Online RL CPU Actor Batch Collector")
-    ap.add_argument("--mode", choices=("collect-batch",), default="collect-batch")
+    ap.add_argument("--mode", choices=("collect-batch", "stream"), default="collect-batch")
     ap.add_argument("--checkpoint", default=os.environ.get("CIV5_CUR_CVFC", ""))
+    ap.add_argument("--hot-reload-dir", default=os.environ.get("CIV5_HOT_RELOAD_DIR", ""))
+    ap.add_argument("--stop-file", default="")
     ap.add_argument("--binary", default=os.environ.get("CIV5_FC_BINARY", ""))
     ap.add_argument("--db", default=os.environ.get("CIV5_FC_DB", DEFAULT_DB))
     ap.add_argument("--lua", default=os.environ.get("CIV5_FC_LUA", DEFAULT_LUA))
@@ -1555,6 +1966,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--mix-spec-json", default=os.environ.get("CIV5_MIX_SPEC_JSON", ""))
     ap.add_argument("--workers", type=int, default=int(os.environ.get("CIV5_ACTOR_WORKERS", "48")))
     ap.add_argument("--games", type=int, default=32)
+    ap.add_argument("--max-games", type=int, default=0, help="Optional cap on launched games in --mode stream (0 = unlimited)")
+    ap.add_argument("--flush-games", type=int, default=DEFAULT_STREAM_FLUSH_GAMES)
+    ap.add_argument("--flush-decisions", type=int, default=DEFAULT_STREAM_FLUSH_DECISIONS)
+    ap.add_argument("--flush-sec", type=float, default=DEFAULT_STREAM_FLUSH_SEC)
     ap.add_argument("--group-k", type=int, default=4)
     ap.add_argument("--seed-base", type=int, default=DEFAULT_ONLINE_SEED_BASE)
     ap.add_argument("--iteration", type=int, default=int(os.environ.get("CIV5_ONLINE_ITER", "1")))
@@ -1577,17 +1992,54 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     binary = validate_binary_not_shm(args.binary)
     engine_profile = resolve_engine_profile(args.engine_profile, binary=binary)
     checkpoint = str(args.checkpoint or "").strip()
+    hr_dir_str = str(getattr(args, "hot_reload_dir", "") or "").strip()
+    if not checkpoint and hr_dir_str:
+        candidate = Path(hr_dir_str) / "latest.cvfc"
+        if candidate.is_file():
+            checkpoint = str(candidate)
     if not checkpoint or not Path(checkpoint).is_file():
         raise FileNotFoundError(f"Actor checkpoint not found: {checkpoint!r}")
 
     mix_spec: Dict[str, Any] = json.loads(args.mix_spec_json) if args.mix_spec_json else {}
-    seed_start = validate_online_seed(
-        int(args.seed_base) + max(0, int(args.iteration) - 1) * 1000 + max(0, int(args.vm_index)) * 100
-    )
     temp_sched = (
         [float(x.strip()) for x in str(args.temp_schedule).split(",") if x.strip()]
         if args.temp_schedule
         else None
+    )
+
+    if args.mode == "stream":
+        summary = run_streaming_actor(
+            binary=binary,
+            checkpoint=checkpoint,
+            db_path=str(args.db),
+            lua_path=str(args.lua),
+            out_dir=Path(args.out_dir),
+            mix_spec=mix_spec,
+            workers=int(args.workers),
+            group_k=int(args.group_k),
+            seed_base=int(args.seed_base),
+            iteration=int(args.iteration),
+            vm_index=int(args.vm_index),
+            turns=int(args.turns),
+            temp=float(args.temp),
+            temp_schedule=temp_sched,
+            gamma_turn=float(args.gamma_turn),
+            unit_keep_prob=float(args.unit_keep_prob),
+            micro_keep_prob=float(args.micro_keep_prob),
+            engine_profile=engine_profile,
+            save_sample_fct1=bool(args.save_sample_fct1),
+            hot_reload_dir=Path(hr_dir_str) if hr_dir_str else None,
+            stop_file=Path(args.stop_file) if str(getattr(args, "stop_file", "") or "").strip() else None,
+            flush_games=int(args.flush_games),
+            flush_decisions=int(args.flush_decisions),
+            flush_sec=float(args.flush_sec),
+            max_games=int(args.max_games),
+        )
+        print(json.dumps(summary, separators=(",", ":")), flush=True)
+        return 0
+
+    seed_start = validate_online_seed(
+        int(args.seed_base) + max(0, int(args.iteration) - 1) * 1000 + max(0, int(args.vm_index)) * 100
     )
     jobs = build_jobs_from_mix_spec(
         mix_spec,

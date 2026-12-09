@@ -38,7 +38,7 @@ import fc_lab_coord  # noqa: E402
 sort_jobs_lpt = fc_eval.sort_jobs_lpt
 evaluate_stage1_futility = fc_eval.evaluate_stage1_futility
 
-# All 14 provisioned Spot CPU VMs (~1,568 vCPUs total: 7x 128-vCPU + 7x 96-vCPU)
+# All 44 provisioned Spot CPU VMs (4,224 vCPUs / 2,142 physical cores across 11 US+Canada regions)
 DEFAULT_FLEET: Tuple[Tuple[str, str], ...] = (
     ("civ5-rl-train-1", "us-central1-a"),
     ("civ5-rl-exp2", "us-east1-b"),
@@ -64,6 +64,26 @@ DEFAULT_FLEET: Tuple[Tuple[str, str], ...] = (
     ("civ5-rl-n2-w1b", "us-west1-b"),
     ("civ5-rl-n2-w2b", "us-west2-b"),
     ("civ5-rl-n2-w3a", "us-west3-a"),
+    ("civ5-rl-na1-n2d", "northamerica-northeast1-b"),
+    ("civ5-rl-na1-n2a", "northamerica-northeast1-a"),
+    ("civ5-rl-na1-n2b", "northamerica-northeast1-b"),
+    ("civ5-rl-na1-c2", "northamerica-northeast1-a"),
+    ("civ5-rl-na2-n2", "northamerica-northeast2-c"),
+    ("civ5-rl-n2-e5c", "us-east5-c"),
+    ("civ5-rl-n2-s1c", "us-south1-a"),
+    ("civ5-rl-n2-w4c", "us-west4-c"),
+    ("civ5-rl-n2d-w1b", "us-west1-b"),
+    ("civ5-rl-n2d-w3a", "us-west3-a"),
+    ("civ5-rl-t2d-w1b", "us-west1-b"),
+    ("civ5-rl-n2d-e5a", "us-east5-a"),
+    ("civ5-rl-n2d-s1a", "us-south1-a"),
+    ("civ5-rl-c2-c1a", "us-central1-a"),
+    ("civ5-rl-c2-e1b", "us-east1-b"),
+    ("civ5-rl-c2-e4a", "us-east4-a"),
+    ("civ5-rl-c2-e5a", "us-east5-b"),
+    ("civ5-rl-c2-w2a", "us-west2-a"),
+    ("civ5-rl-c2d-c1a", "us-central1-a"),
+    ("civ5-rl-c2d-e4a", "us-east4-a"),
 )
 
 VM_MACHINE_TYPES: Dict[str, str] = {
@@ -78,6 +98,7 @@ VM_MACHINE_TYPES: Dict[str, str] = {
     "civ5-rl-big-e2": "n2d-highcpu-128",
     "civ5-rl-big-e4c": "n2d-highcpu-128",
     "civ5-rl-big-w4c": "n2d-highcpu-128",
+    "civ5-rl-na1-n2d": "n2d-highcpu-128",
     "civ5-rl-exp3": "n2-highcpu-96",
     "civ5-rl-big-c1": "n2-highcpu-96",
     "civ5-rl-big-e1": "n2-highcpu-96",
@@ -91,14 +112,36 @@ VM_MACHINE_TYPES: Dict[str, str] = {
     "civ5-rl-n2-w1b": "n2-highcpu-96",
     "civ5-rl-n2-w2b": "n2-highcpu-96",
     "civ5-rl-n2-w3a": "n2-highcpu-96",
+    "civ5-rl-na1-n2a": "n2-highcpu-96",
+    "civ5-rl-na1-n2b": "n2-highcpu-96",
+    "civ5-rl-na2-n2": "n2-highcpu-96",
+    "civ5-rl-n2-e5c": "n2-highcpu-96",
+    "civ5-rl-n2-s1c": "n2-highcpu-96",
+    "civ5-rl-n2-w4c": "n2-highcpu-96",
+    "civ5-rl-n2d-w1b": "n2d-highcpu-96",
+    "civ5-rl-n2d-w3a": "n2d-highcpu-96",
+    "civ5-rl-n2d-e5a": "n2d-highcpu-64",
+    "civ5-rl-n2d-s1a": "n2d-highcpu-64",
+    "civ5-rl-t2d-w1b": "t2d-standard-60",
+    "civ5-rl-c2-c1a": "c2-standard-60",
+    "civ5-rl-c2-e1b": "c2-standard-60",
+    "civ5-rl-c2-e4a": "c2-standard-60",
+    "civ5-rl-c2-e5a": "c2-standard-60",
+    "civ5-rl-c2-w2a": "c2-standard-60",
+    "civ5-rl-na1-c2": "c2-standard-60",
+    "civ5-rl-c2d-c1a": "c2d-highcpu-56",
+    "civ5-rl-c2d-e4a": "c2d-highcpu-56",
 }
 
 MACHINE_TYPE_PHYSICAL_CORES: Dict[str, int] = {
     "n2d-highcpu-128": 64,
     "n2-highcpu-96": 48,
     "n2d-highcpu-96": 48,
+    "n2d-highcpu-64": 32,
     "n2-highcpu-80": 40,
+    "t2d-standard-60": 60,
     "c2-standard-60": 30,
+    "c2d-highcpu-56": 28,
 }
 
 # VMs with chronic Spot stockout / preemption history (demoted to the end of candidate ordering)

@@ -48,6 +48,8 @@ import concurrent.futures
 import contextlib
 import dataclasses
 import datetime
+import fcntl
+import gc
 import hashlib
 import json
 import math
@@ -189,6 +191,14 @@ DEFAULT_WORK_ROOT = REPO_ROOT / "runs" / "online_rl"
 DEFAULT_BASELINE_ID = "cf_trade_plus_sci_safe_c6"
 
 VALID_MODES: Tuple[str, ...] = ("curriculum_ladder", "selfplay_league", "bold_escape")
+VALID_ACTOR_MODES: Tuple[str, ...] = ("stream", "batch")
+DEFAULT_ACTOR_MODE_CLI: str = "stream"
+DEFAULT_MAX_POLICY_LAG: int = 2
+DEFAULT_STREAM_FLUSH_GAMES: int = 8
+DEFAULT_STREAM_FLUSH_DECISIONS: int = 12_000
+DEFAULT_STREAM_FLUSH_SEC: float = 25.0
+DEFAULT_STREAM_POLL_SEC: float = 8.0
+DEFAULT_STREAM_COLLECT_TIMEOUT_SEC: float = 1800.0
 VALID_TRAINER_BACKENDS: Tuple[str, ...] = ("fast_single_process", "real_bnw_rl")
 VALID_ONLINE_ANCHOR_MODES: Tuple[str, ...] = ("moving_prev", "dual_anchor")
 DEFAULT_ONLINE_ANCHOR_MODE: str = "moving_prev"
@@ -288,7 +298,7 @@ class VMNode:
         return compute_physical_worker_cap(self.vcpus, threads_per_core=self.threads_per_core)
 
 
-# All 24 provisioned Spot CPU VMs (~2,656 vCPUs total: 11x n2d-highcpu-128 + 13x n2/n2d-highcpu-96)
+# All 44 provisioned Spot CPU VMs (4,224 vCPUs / 2,142 physical cores across 11 US+Canada regions)
 DEFAULT_CPU_FLEET: Tuple[VMNode, ...] = (
     VMNode("civ5-rl-train-1", "us-central1-a", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
     VMNode("civ5-rl-exp2", "us-east1-b", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
@@ -301,24 +311,71 @@ DEFAULT_CPU_FLEET: Tuple[VMNode, ...] = (
     VMNode("civ5-rl-big-e2", "us-east1-d", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
     VMNode("civ5-rl-big-e4c", "us-east4-c", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
     VMNode("civ5-rl-big-w4c", "us-west4-c", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
-    VMNode("civ5-rl-exp3", "us-central1-b", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2d-highcpu-96"),
-    VMNode("civ5-rl-big-c1", "us-central1-c", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2d-highcpu-96"),
-    VMNode("civ5-rl-big-e1", "us-east1-c", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2d-highcpu-96"),
-    VMNode("civ5-rl-big-e4", "us-east4-b", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2d-highcpu-96"),
-    VMNode("civ5-rl-big-w4n", "us-west4-b", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2d-highcpu-96"),
-    VMNode("civ5-rl-big-e5n", "us-east5-b", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2d-highcpu-96"),
-    VMNode("civ5-rl-big-s1n", "us-south1-b", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2d-highcpu-96"),
+    VMNode("civ5-rl-na1-n2d", "northamerica-northeast1-b", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
+    VMNode("civ5-rl-exp3", "us-central1-b", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
+    VMNode("civ5-rl-big-c1", "us-central1-c", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
+    VMNode("civ5-rl-big-e1", "us-east1-c", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
+    VMNode("civ5-rl-big-e4", "us-east4-b", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
+    VMNode("civ5-rl-big-w4n", "us-west4-b", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
+    VMNode("civ5-rl-big-e5n", "us-east5-b", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
+    VMNode("civ5-rl-big-s1n", "us-south1-b", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
     VMNode("civ5-rl-n2-c1a", "us-central1-a", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
     VMNode("civ5-rl-n2-e1d", "us-east1-d", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
     VMNode("civ5-rl-n2-e4a", "us-east4-a", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
     VMNode("civ5-rl-n2-w1b", "us-west1-b", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
     VMNode("civ5-rl-n2-w2b", "us-west2-b", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
     VMNode("civ5-rl-n2-w3a", "us-west3-a", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
+    VMNode("civ5-rl-na1-n2a", "northamerica-northeast1-a", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
+    VMNode("civ5-rl-na1-n2b", "northamerica-northeast1-b", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
+    VMNode("civ5-rl-na2-n2", "northamerica-northeast2-c", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
+    VMNode("civ5-rl-n2-e5c", "us-east5-c", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
+    VMNode("civ5-rl-n2-s1c", "us-south1-a", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
+    VMNode("civ5-rl-n2-w4c", "us-west4-c", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
+    VMNode("civ5-rl-n2d-w1b", "us-west1-b", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2d-highcpu-96"),
+    VMNode("civ5-rl-n2d-w3a", "us-west3-a", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2d-highcpu-96"),
+    VMNode("civ5-rl-t2d-w1b", "us-west1-b", vcpus=60, threads_per_core=1, hourly_usd=0.36, machine_type="t2d-standard-60"),
+    VMNode("civ5-rl-n2d-e5a", "us-east5-a", vcpus=64, threads_per_core=2, hourly_usd=0.29, machine_type="n2d-highcpu-64"),
+    VMNode("civ5-rl-n2d-s1a", "us-south1-a", vcpus=64, threads_per_core=2, hourly_usd=0.29, machine_type="n2d-highcpu-64"),
+    VMNode("civ5-rl-c2-c1a", "us-central1-a", vcpus=60, threads_per_core=2, hourly_usd=0.36, machine_type="c2-standard-60"),
+    VMNode("civ5-rl-c2-e1b", "us-east1-b", vcpus=60, threads_per_core=2, hourly_usd=0.36, machine_type="c2-standard-60"),
+    VMNode("civ5-rl-c2-e4a", "us-east4-a", vcpus=60, threads_per_core=2, hourly_usd=0.36, machine_type="c2-standard-60"),
+    VMNode("civ5-rl-c2-e5a", "us-east5-b", vcpus=60, threads_per_core=2, hourly_usd=0.36, machine_type="c2-standard-60"),
+    VMNode("civ5-rl-c2-w2a", "us-west2-a", vcpus=60, threads_per_core=2, hourly_usd=0.36, machine_type="c2-standard-60"),
+    VMNode("civ5-rl-na1-c2", "northamerica-northeast1-a", vcpus=60, threads_per_core=2, hourly_usd=0.36, machine_type="c2-standard-60"),
+    VMNode("civ5-rl-c2d-c1a", "us-central1-a", vcpus=56, threads_per_core=2, hourly_usd=0.34, machine_type="c2d-highcpu-56"),
+    VMNode("civ5-rl-c2d-e4a", "us-east4-a", vcpus=56, threads_per_core=2, hourly_usd=0.34, machine_type="c2d-highcpu-56"),
 )
 
 DEFAULT_GPU_VMS: Dict[str, VMNode] = {
     "civ5-rl-learner": VMNode(
         "civ5-rl-learner",
+        "us-central1-a",
+        vcpus=12,
+        threads_per_core=2,
+        hourly_usd=3.67,
+        kind="gpu",
+        machine_type="a2-highgpu-1g",
+    ),
+    "civ5-rl-learner-2": VMNode(
+        "civ5-rl-learner-2",
+        "us-central1-a",
+        vcpus=12,
+        threads_per_core=2,
+        hourly_usd=3.67,
+        kind="gpu",
+        machine_type="a2-highgpu-1g",
+    ),
+    "civ5-rl-learner-3": VMNode(
+        "civ5-rl-learner-3",
+        "us-central1-a",
+        vcpus=12,
+        threads_per_core=2,
+        hourly_usd=3.67,
+        kind="gpu",
+        machine_type="a2-highgpu-1g",
+    ),
+    "civ5-rl-learner-4": VMNode(
+        "civ5-rl-learner-4",
         "us-central1-a",
         vcpus=12,
         threads_per_core=2,
@@ -493,6 +550,59 @@ def mimalloc_shell_prefix() -> str:
     )
 
 
+def _pad_rel_packed_2bit_batch(rel_packed: Any, l_src: int, l_dst: int) -> Any:
+    """Vectorized repack of `(N, ceil(l_src^2/4))` 2-bit relation matrix to `(N, ceil(l_dst^2/4))` (pad code=3)."""
+    import numpy as np
+
+    p = np.asarray(rel_packed, dtype=np.uint8)
+    if l_src == l_dst or p.shape[0] == 0:
+        return p
+    n = int(p.shape[0])
+    n_src_flat = l_src * l_src
+    unpacked = np.empty((n, int(p.shape[1]) * 4), dtype=np.uint8)
+    unpacked[:, 0::4] = p & 0x03
+    unpacked[:, 1::4] = (p >> 2) & 0x03
+    unpacked[:, 2::4] = (p >> 4) & 0x03
+    unpacked[:, 3::4] = (p >> 6) & 0x03
+    mat_src = unpacked[:, :n_src_flat].reshape(n, l_src, l_src)
+    mat_dst = np.full((n, l_dst, l_dst), 3, dtype=np.uint8)
+    mat_dst[:, :l_src, :l_src] = mat_src
+    flat_dst = mat_dst.reshape(n, -1)
+    n_dst_bytes = (int(flat_dst.shape[1]) + 3) // 4
+    pad_rem = n_dst_bytes * 4 - int(flat_dst.shape[1])
+    if pad_rem > 0:
+        flat_dst = np.concatenate(
+            [flat_dst, np.full((n, pad_rem), 3, dtype=np.uint8)],
+            axis=1,
+        )
+    flat_dst = flat_dst.reshape(n, n_dst_bytes, 4)
+    return (
+        (flat_dst[:, :, 0] & 0x03)
+        | ((flat_dst[:, :, 1] & 0x03) << 2)
+        | ((flat_dst[:, :, 2] & 0x03) << 4)
+        | ((flat_dst[:, :, 3] & 0x03) << 6)
+    ).astype(np.uint8)
+
+
+@contextlib.contextmanager
+def _npz_merge_file_lock(lock_path: Optional[Union[str, Path]]) -> Iterator[None]:
+    """Serialize heavy in-RAM `batch.npz` merges across parallel arms via `fcntl.flock`."""
+    if not lock_path:
+        yield
+        return
+    lp = Path(lock_path)
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    with lp.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+
+
 def merge_and_validate_npz_shards(
     shard_paths: Sequence[Path],
     out_path: Path,
@@ -500,98 +610,126 @@ def merge_and_validate_npz_shards(
     observed_cp_leak: int = 0,
     target_k: int = 64,
     max_decisions: int = 0,
+    merge_lock_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """Merge per-VM `.npz` shards locally, validating zero NaN/Inf, disjoint IDs, and `cp_leak == 0`.
 
     When `max_decisions > 0` and the merged batch has `N > max_decisions`, deterministically slices
     from the front (`[:max_decisions]`) so episode/turn contiguity and BPTT chunks remain intact.
+    When `merge_lock_path` is provided, serializes in-RAM shard merges across processes via `fcntl.flock`.
     """
     import numpy as np  # lazy import preserves pure-stdlib top-level module
 
     if int(observed_cp_leak) != 0:
         raise ValueError(f"Refusing to merge RL batch with non-zero cp_leak={observed_cp_leak}")
 
-    loaded: List[Dict[str, Any]] = []
-    for sp in shard_paths:
-        p = Path(sp)
-        if not p.is_file():
-            continue
-        with np.load(p, allow_pickle=False) as z:
-            d = {k: z[k] for k in z.files}
-        if not d:
-            continue
-        n_rows = int(next(iter(d.values())).shape[0])
-        if n_rows > 0:
-            loaded.append(d)
+    with _npz_merge_file_lock(merge_lock_path):
+        loaded: List[Dict[str, Any]] = []
+        for sp in shard_paths:
+            p = Path(sp)
+            if not p.is_file():
+                continue
+            with np.load(p, allow_pickle=False) as z:
+                d = {k: z[k] for k in z.files}
+            if not d:
+                continue
+            n_rows = int(next(iter(d.values())).shape[0])
+            if n_rows > 0:
+                loaded.append(d)
 
-    if not loaded:
-        raise ValueError("No non-empty shard .npz files available to merge")
+        if not loaded:
+            raise ValueError("No non-empty shard .npz files available to merge")
 
-    keys = sorted(loaded[0].keys())
-    for idx_s, d in enumerate(loaded[1:], start=1):
-        if sorted(d.keys()) != keys:
-            raise ValueError(
-                f"Shard {idx_s} key mismatch: missing={sorted(set(keys) - set(d.keys()))} "
-                f"extra={sorted(set(d.keys()) - set(keys))}"
-            )
+        keys = sorted(loaded[0].keys())
+        for idx_s, d in enumerate(loaded[1:], start=1):
+            if sorted(d.keys()) != keys:
+                raise ValueError(
+                    f"Shard {idx_s} key mismatch: missing={sorted(set(keys) - set(d.keys()))} "
+                    f"extra={sorted(set(d.keys()) - set(keys))}"
+                )
 
-    # Validate strictly disjoint episode_id & decision_id across shards
-    for id_key in ("episode_id", "decision_id"):
-        if id_key in keys:
-            seen_ids: set[int] = set()
-            for idx_s, d in enumerate(loaded):
-                shard_ids = set(int(x) for x in np.unique(d[id_key]).tolist())
-                overlap = seen_ids & shard_ids
-                if overlap:
-                    sample = sorted(overlap)[:5]
-                    raise ValueError(
-                        f"Overlapping {id_key} across shards at shard {idx_s}: {len(overlap)} collisions (e.g. {sample})"
-                    )
-                seen_ids.update(shard_ids)
+        # Validate strictly disjoint episode_id & decision_id across shards
+        for id_key in ("episode_id", "decision_id"):
+            if id_key in keys:
+                seen_ids: set[int] = set()
+                for idx_s, d in enumerate(loaded):
+                    shard_ids = set(int(x) for x in np.unique(d[id_key]).tolist())
+                    overlap = seen_ids & shard_ids
+                    if overlap:
+                        sample = sorted(overlap)[:5]
+                        raise ValueError(
+                            f"Overlapping {id_key} across shards at shard {idx_s}: {len(overlap)} collisions (e.g. {sample})"
+                        )
+                    seen_ids.update(shard_ids)
 
-    merged: Dict[str, Any] = {}
-    cand_pad_keys = {"cand_feat", "cand_verb", "cand_ptr", "cand_rel_qr", "cand_mask"}
-    for k in keys:
-        arrs = []
+        merged: Dict[str, Any] = {}
+        cand_pad_keys = {"cand_feat", "cand_verb", "cand_ptr", "cand_rel_qr", "cand_mask"}
+        world_pad_keys = {"world_feat", "world_type", "world_mask", "world_hex_qr"}
+        shard_world_lens: List[int] = []
+        target_l = 0
         for d in loaded:
-            a = d[k]
-            if k in cand_pad_keys and a.ndim >= 2 and a.shape[1] < target_k:
-                pad_w = [(0, 0)] * a.ndim
-                pad_w[1] = (0, target_k - a.shape[1])
-                cval = -1 if k == "cand_ptr" else 0
-                a = np.pad(a, pad_w, mode="constant", constant_values=cval)
-            arrs.append(a)
-        cat = np.concatenate(arrs, axis=0)
-        if np.issubdtype(cat.dtype, np.floating) and not np.all(np.isfinite(cat)):
-            raise ValueError(f"Non-finite (NaN/Inf) values detected in merged array {k!r}")
-        merged[k] = cat
+            l_s = 0
+            for wk in ("world_feat", "world_mask", "world_type", "world_hex_qr"):
+                if wk in d and d[wk].ndim >= 2:
+                    l_s = int(d[wk].shape[1])
+                    break
+            if l_s == 0 and "world_rel_packed" in d and d["world_rel_packed"].ndim == 2:
+                l_s = int(round(math.sqrt(int(d["world_rel_packed"].shape[1]) * 4)))
+            shard_world_lens.append(l_s)
+            if l_s > target_l:
+                target_l = l_s
 
-    n_total = int(next(iter(merged.values())).shape[0])
-    cap = max(0, int(max_decisions or 0))
-    decisions_capped_from: Optional[int] = None
-    if cap > 0 and n_total > cap:
-        decisions_capped_from = n_total
         for k in keys:
-            merged[k] = merged[k][:cap]
-        n_total = cap
+            arrs = []
+            for idx_s, d in enumerate(loaded):
+                a = d[k]
+                if k in cand_pad_keys and a.ndim >= 2 and a.shape[1] < target_k:
+                    pad_w = [(0, 0)] * a.ndim
+                    pad_w[1] = (0, target_k - a.shape[1])
+                    cval = -1 if k == "cand_ptr" else 0
+                    a = np.pad(a, pad_w, mode="constant", constant_values=cval)
+                elif k in world_pad_keys and target_l > 0 and a.ndim >= 2 and a.shape[1] < target_l:
+                    pad_w = [(0, 0)] * a.ndim
+                    pad_w[1] = (0, target_l - a.shape[1])
+                    cval = -1 if k == "world_hex_qr" else (False if k == "world_mask" else 0)
+                    a = np.pad(a, pad_w, mode="constant", constant_values=cval)
+                elif k == "world_rel_packed" and target_l > 0 and a.ndim == 2:
+                    l_s = shard_world_lens[idx_s]
+                    if 0 < l_s < target_l:
+                        a = _pad_rel_packed_2bit_batch(a, l_s, target_l)
+                arrs.append(a)
+            cat = np.concatenate(arrs, axis=0)
+            if np.issubdtype(cat.dtype, np.floating) and not np.all(np.isfinite(cat)):
+                raise ValueError(f"Non-finite (NaN/Inf) values detected in merged array {k!r}")
+            merged[k] = cat
 
-    n_episodes = int(np.unique(merged["episode_id"]).shape[0]) if "episode_id" in merged else 0
-    out_p = Path(out_path)
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-    tmp_npz = out_p.with_name(f".{out_p.stem}.{os.getpid()}.tmp.npz")
-    try:
-        np.savez(tmp_npz, **merged)
-        os.replace(str(tmp_npz), str(out_p))
-    except Exception:
+        n_total = int(next(iter(merged.values())).shape[0])
+        cap = max(0, int(max_decisions or 0))
+        decisions_capped_from: Optional[int] = None
+        if cap > 0 and n_total > cap:
+            decisions_capped_from = n_total
+            for k in keys:
+                merged[k] = merged[k][:cap]
+            n_total = cap
+
+        n_episodes = int(np.unique(merged["episode_id"]).shape[0]) if "episode_id" in merged else 0
+        out_p = Path(out_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        tmp_npz = out_p.with_name(f".{out_p.stem}.{os.getpid()}.tmp.npz")
         try:
-            if tmp_npz.exists():
-                tmp_npz.unlink()
-        except OSError:
-            pass
-        raise
-    finally:
-        loaded.clear()
-        merged.clear()
+            np.savez(tmp_npz, **merged)
+            os.replace(str(tmp_npz), str(out_p))
+        except Exception:
+            try:
+                if tmp_npz.exists():
+                    tmp_npz.unlink()
+            except OSError:
+                pass
+            raise
+        finally:
+            loaded.clear()
+            merged.clear()
+            gc.collect()
 
     meta: Dict[str, Any] = {
         "path": str(out_p),
@@ -602,6 +740,8 @@ def merge_and_validate_npz_shards(
         "cp_leak": int(observed_cp_leak),
         "size_mb": round(out_p.stat().st_size / (1024 * 1024), 2),
     }
+    if target_l > 0:
+        meta["max_world_len"] = int(target_l)
     if decisions_capped_from is not None:
         meta["decisions_capped_from"] = decisions_capped_from
     return meta
@@ -3798,6 +3938,76 @@ def build_remote_collect_batch_command(
     )
 
 
+def build_remote_stream_actor_command(
+    *,
+    worker_script: str,
+    binary: str,
+    checkpoint: str,
+    hot_reload_dir: str,
+    out_dir: str,
+    stop_file: str,
+    worker_cap: int,
+    mix_spec_json: str,
+    lineage_id: str,
+    iteration: int,
+    vm_index: int = 0,
+    group_k: int = 4,
+    seed_base: int = DEFAULT_ONLINE_SEED_BASE,
+    gamma_turn: float = 0.9985,
+    engine_profile: str = DEFAULT_ENGINE_PROFILE,
+    db_path: str = DEFAULT_DB,
+    lua_path: str = DEFAULT_LUA,
+    flush_games: int = DEFAULT_STREAM_FLUSH_GAMES,
+    flush_decisions: int = DEFAULT_STREAM_FLUSH_DECISIONS,
+    flush_sec: float = DEFAULT_STREAM_FLUSH_SEC,
+    save_sample_fct1: bool = False,
+) -> str:
+    """Build detached `nohup` SSH command launching persistent `fc_online_actor_worker.py --mode stream`."""
+    eff_binary = validate_remote_binary_path(binary)
+    prof = resolve_engine_profile(engine_profile, binary=eff_binary)
+    eng_env = build_engine_actor_env(prof, db_path=db_path, lua_path=lua_path)
+    eng_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in eng_env.items())
+    sample_flag = " --save-sample-fct1" if save_sample_fct1 else ""
+    log_path = f"{out_dir}/actor.log"
+    pid_path = f"{out_dir}/actor.pid"
+    return (
+        f"mkdir -p {shlex.quote(hot_reload_dir)} {shlex.quote(out_dir)}/chunks && "
+        f"rm -f {shlex.quote(stop_file)} && "
+        f"{mimalloc_shell_prefix()} && "
+        f"nohup env {eng_prefix} "
+        f"CIV5_FC_BINARY={shlex.quote(eff_binary)} "
+        f"CIV5_ACTOR_WORKERS={int(worker_cap)} "
+        f"CIV5_HOT_RELOAD_DIR={shlex.quote(hot_reload_dir)} "
+        f"CIV5_MIX_SPEC_JSON={shlex.quote(mix_spec_json)} "
+        f"CIV5_CUR_CVFC={shlex.quote(checkpoint)} "
+        f"CIV5_ONLINE_LINEAGE={shlex.quote(lineage_id)} "
+        f"CIV5_ONLINE_ITER={int(iteration)} "
+        f"python3 -u {shlex.quote(worker_script)} "
+        f"--mode stream "
+        f"--workers {int(worker_cap)} "
+        f"--binary {shlex.quote(eff_binary)} "
+        f"--checkpoint {shlex.quote(checkpoint)} "
+        f"--hot-reload-dir {shlex.quote(hot_reload_dir)} "
+        f"--stop-file {shlex.quote(stop_file)} "
+        f"--db {shlex.quote(db_path)} "
+        f"--lua {shlex.quote(lua_path)} "
+        f"--out-dir {shlex.quote(out_dir)} "
+        f"--mix-spec-json {shlex.quote(mix_spec_json)} "
+        f"--engine-profile {shlex.quote(prof)} "
+        f"--group-k {int(group_k)} "
+        f"--seed-base {int(seed_base)} "
+        f"--gamma-turn {float(gamma_turn):.6g} "
+        f"--iteration {int(iteration)} "
+        f"--vm-index {int(vm_index)} "
+        f"--flush-games {int(flush_games)} "
+        f"--flush-decisions {int(flush_decisions)} "
+        f"--flush-sec {float(flush_sec):.6g}"
+        f"{sample_flag} "
+        f"> {shlex.quote(log_path)} 2>&1 < /dev/null & "
+        f"echo $! > {shlex.quote(pid_path)} && cat {shlex.quote(pid_path)}"
+    )
+
+
 def run_local_gpu_learner_step(
     *,
     init_cvfc: Path,
@@ -3889,10 +4099,26 @@ class OnlineRLConfig:
     v_win_max: float = DEFAULT_RL_V_WIN_MAX
     bptt_len: int = 1
     bptt_burn_in: int = 0
+    actor_mode: str = "batch"
+    max_policy_lag: int = DEFAULT_MAX_POLICY_LAG
+    stream_flush_games: int = DEFAULT_STREAM_FLUSH_GAMES
+    stream_flush_decisions: int = DEFAULT_STREAM_FLUSH_DECISIONS
+    stream_flush_sec: float = DEFAULT_STREAM_FLUSH_SEC
+    stream_poll_sec: float = DEFAULT_STREAM_POLL_SEC
+    stream_collect_timeout_sec: float = DEFAULT_STREAM_COLLECT_TIMEOUT_SEC
 
     def __post_init__(self) -> None:
         if self.mode not in VALID_MODES:
             raise ValueError(f"Invalid mode {self.mode!r}; expected one of {VALID_MODES}")
+        self.actor_mode = str(self.actor_mode or "batch").strip().lower()
+        if self.actor_mode not in VALID_ACTOR_MODES:
+            raise ValueError(f"Invalid actor_mode {self.actor_mode!r}; expected one of {VALID_ACTOR_MODES}")
+        self.max_policy_lag = max(0, int(self.max_policy_lag))
+        self.stream_flush_games = max(1, int(self.stream_flush_games))
+        self.stream_flush_decisions = max(1, int(self.stream_flush_decisions))
+        self.stream_flush_sec = max(0.05, float(self.stream_flush_sec))
+        self.stream_poll_sec = max(0.01, float(self.stream_poll_sec))
+        self.stream_collect_timeout_sec = max(1.0, float(self.stream_collect_timeout_sec))
         if self.trainer_backend not in VALID_TRAINER_BACKENDS:
             raise ValueError(
                 f"Invalid trainer_backend {self.trainer_backend!r}; expected one of {VALID_TRAINER_BACKENDS}"
@@ -4050,6 +4276,11 @@ class OnlineRLLineage:
         self._vm_engine_sha256: Dict[str, str] = {}
         self._staged_gpu_banks: Dict[str, str] = {}
         self._gpu_python_exe: Dict[str, str] = {}
+        self._streaming_actors: Dict[str, Dict[str, Any]] = {}
+        self._streaming_vm_index_map: Dict[str, int] = {}
+        self._next_streaming_vm_index: int = 0
+        self._stale_chunks_dropped_total: int = 0
+        self._batch_accum: Dict[int, Dict[str, Any]] = {}
 
         # Core moving-anchor / dual-anchor lineage state
         init_path = Path(config.init_cvfc) if config.init_cvfc else (self.checkpoints_dir / "pi_0000.cvfc")
@@ -4238,7 +4469,14 @@ class OnlineRLLineage:
                 "v_win_max": self.config.v_win_max,
                 "bptt_len": self.config.bptt_len,
                 "bptt_burn_in": self.config.bptt_burn_in,
+                "actor_mode": self.config.actor_mode,
+                "max_policy_lag": self.config.max_policy_lag,
+                "stream_flush_games": self.config.stream_flush_games,
+                "stream_flush_decisions": self.config.stream_flush_decisions,
+                "stream_flush_sec": self.config.stream_flush_sec,
             },
+            "actor_mode": self.config.actor_mode,
+            "stale_chunks_dropped_total": int(self._stale_chunks_dropped_total),
             "curriculum": self.curriculum.current_mix().to_dict(),
             "curriculum_mix_spec_json": self.curriculum.to_mix_spec_json(),
             "curriculum_state": self.curriculum.to_state_dict(),
@@ -4587,12 +4825,742 @@ class OnlineRLLineage:
         self._staged_gpu_banks[cache_key] = remote_frozen
         return Path(remote_frozen)
 
+    def _stream_vm_paths(self, vm_name: str) -> Dict[str, str]:
+        """Canonical remote paths for a persistent streaming actor on `vm_name`."""
+        base = f"{self.config.remote_work_root}/{self.config.lineage_id}"
+        hot_dir = f"{base}/hot_reload"
+        stream_dir = f"{base}/stream/{vm_name}"
+        return {
+            "hot_reload_dir": hot_dir,
+            "latest_cvfc": f"{hot_dir}/latest.cvfc",
+            "latest_json": f"{hot_dir}/latest.json",
+            "stream_dir": stream_dir,
+            "chunks_dir": f"{stream_dir}/chunks",
+            "stop_file": f"{stream_dir}/STOP",
+            "pid_file": f"{stream_dir}/actor.pid",
+            "log_file": f"{stream_dir}/actor.log",
+        }
+
+    def _allocate_streaming_vm_index(self, vm_name: str) -> int:
+        with self._stage_lock:
+            if vm_name not in self._streaming_vm_index_map:
+                self._streaming_vm_index_map[vm_name] = self._next_streaming_vm_index
+                self._next_streaming_vm_index += 1
+            return self._streaming_vm_index_map[vm_name]
+
+    def _push_hot_reload_to_actors(
+        self,
+        cvfc_path: Path,
+        policy_iter: int,
+        mix: Optional[CurriculumMix] = None,
+        *,
+        vm_names: Optional[Sequence[str]] = None,
+    ) -> Dict[str, bool]:
+        """Atomically SCP `latest.cvfc` + `latest.json` across active CPU VMs in parallel (zero actor stall)."""
+        if self.config.dry_run or not self.fleet.active_cpu_vms:
+            return {}
+        src_cvfc = Path(cvfc_path)
+        full_sha = sha256_file_full(src_cvfc) if src_cvfc.is_file() else ""
+        short_sha = full_sha[:16] if full_sha else str(src_cvfc)
+        eff_mix = mix or self.curriculum.current_mix()
+        meta_payload = {
+            "policy_iter": int(policy_iter),
+            "version": int(policy_iter),
+            "sha256": full_sha,
+            "checkpoint": "latest.cvfc",
+            "lineage_id": self.config.lineage_id,
+            "curriculum_mix": eff_mix.to_dict(),
+            "mix_spec": json.loads(eff_mix.to_mix_spec_json()),
+            "updated_at": utc_now_iso(),
+        }
+        tmp_meta_dir = self.work_dir / "hot_reload"
+        tmp_meta_dir.mkdir(parents=True, exist_ok=True)
+        local_meta = tmp_meta_dir / f".latest_{int(policy_iter)}_{os.getpid()}_{threading.get_ident()}.json"
+        write_json_atomic(local_meta, meta_payload)
+
+        target_set = set(vm_names) if vm_names is not None else None
+        targets = [
+            (vn, info)
+            for vn, info in self.fleet.active_cpu_vms.items()
+            if (target_set is None or vn in target_set) and str(info.get("ip", "")).strip()
+        ]
+        results: Dict[str, bool] = {}
+
+        def _push_one(vm_name: str, info: Mapping[str, Any]) -> Tuple[str, bool]:
+            ip = str(info.get("ip", "")).strip()
+            paths = self._stream_vm_paths(vm_name)
+            hot_dir = paths["hot_reload_dir"]
+            rem_cvfc = paths["latest_cvfc"]
+            rem_json = paths["latest_json"]
+            rem_cvfc_tmp = f"{rem_cvfc}.tmp.{os.getpid()}"
+            rem_json_tmp = f"{rem_json}.tmp.{os.getpid()}"
+            try:
+                mk = self.transfer_cmd_fn(
+                    [*_ssh_base(ip), f"mkdir -p {shlex.quote(hot_dir)}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=SSH_TIMEOUT_SEC,
+                )
+                if mk.returncode != 0:
+                    return vm_name, False
+                _scp_to_vm(src_cvfc, ip, rem_cvfc_tmp, run_cmd_fn=self.transfer_cmd_fn, timeout=SCP_TIMEOUT_SEC)
+                _scp_to_vm(local_meta, ip, rem_json_tmp, run_cmd_fn=self.transfer_cmd_fn, timeout=SCP_TIMEOUT_SEC)
+                # Swap .cvfc BEFORE .json so workers reading latest.json always see updated weights
+                mv = self.transfer_cmd_fn(
+                    [
+                        *_ssh_base(ip),
+                        f"mv -f {shlex.quote(rem_cvfc_tmp)} {shlex.quote(rem_cvfc)} && "
+                        f"mv -f {shlex.quote(rem_json_tmp)} {shlex.quote(rem_json)}",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=SSH_TIMEOUT_SEC,
+                )
+                if mv.returncode != 0:
+                    return vm_name, False
+                with self._stage_lock:
+                    self._cpu_vm_cvfc_sha[vm_name] = short_sha
+                return vm_name, True
+            except Exception:
+                return vm_name, False
+
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(targets))) as ex:
+                for vn, ok in ex.map(lambda item: _push_one(item[0], item[1]), targets):
+                    results[vn] = ok
+        finally:
+            try:
+                if local_meta.exists():
+                    local_meta.unlink()
+            except OSError:
+                pass
+        return results
+
+    def _start_streaming_actors(
+        self,
+        *,
+        current_cvfc: Optional[Path] = None,
+        mix: Optional[CurriculumMix] = None,
+        policy_iter: Optional[int] = None,
+        check_liveness: bool = True,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Launch persistent background `fc_online_actor_worker.py --mode stream` on every active CPU VM.
+
+        Idempotent: only starts VMs that aren't already running (or auto-restarts dead/backfilled VMs).
+        """
+        if self.config.dry_run or not self.fleet.active_cpu_vms:
+            return {}
+        eff_cvfc = Path(current_cvfc or self.current_cvfc)
+        eff_mix = mix or self.curriculum.current_mix()
+        eff_iter = int(self.accepted_steps if policy_iter is None else policy_iter)
+        mix_spec_json = eff_mix.to_mix_spec_json()
+        want_vgs_sample = bool(self.config.vgs_every > 0)
+
+        vm_items = list(self.fleet.active_cpu_vms.items())
+        errors: List[str] = []
+
+        def _ensure_one(vm_name: str, info: Mapping[str, Any]) -> Tuple[str, Optional[Dict[str, Any]], Optional[str]]:
+            ip = str(info.get("ip", "")).strip()
+            worker_cap = int(info.get("worker_cap", 48))
+            if not ip:
+                return vm_name, None, f"{vm_name}:missing_ip"
+
+            existing = self._streaming_actors.get(vm_name)
+            if existing is not None and existing.get("ip") == ip:
+                if not check_liveness:
+                    return vm_name, existing, None
+                pid_val = int(existing.get("pid", 0) or 0)
+                if pid_val > 0:
+                    try:
+                        chk = self.run_cmd_fn(
+                            [*_ssh_base(ip), f"kill -0 {pid_val} 2>/dev/null && echo ALIVE || echo DEAD"],
+                            capture_output=True,
+                            text=True,
+                            timeout=SSH_CLEANUP_TIMEOUT_SEC,
+                        )
+                        if chk.returncode == 0 and "ALIVE" in (chk.stdout or ""):
+                            return vm_name, existing, None
+                    except Exception:
+                        pass
+
+            vm_idx = self._allocate_streaming_vm_index(vm_name)
+            paths = self._stream_vm_paths(vm_name)
+            try:
+                if self._enable_remote_staging:
+                    worker_script, _ = self._ensure_cpu_vm_staged(ip, vm_name, eff_cvfc)
+                    pushed = self._push_hot_reload_to_actors(
+                        eff_cvfc,
+                        eff_iter,
+                        mix=eff_mix,
+                        vm_names=[vm_name],
+                    )
+                    if not pushed.get(vm_name, False):
+                        return vm_name, None, f"{vm_name}:hot_reload_push_failed"
+                    remote_ckpt = paths["latest_cvfc"]
+                else:
+                    worker_script = f"{self.config.remote_repo_dir}/scripts/fc_online_actor_worker.py"
+                    remote_ckpt = str(eff_cvfc)
+            except Exception as exc:
+                return vm_name, None, f"{vm_name}:stage_error:{type(exc).__name__}:{exc}"
+
+            remote_cmd = build_remote_stream_actor_command(
+                worker_script=worker_script,
+                binary=self.config.binary,
+                checkpoint=remote_ckpt,
+                hot_reload_dir=paths["hot_reload_dir"],
+                out_dir=paths["stream_dir"],
+                stop_file=paths["stop_file"],
+                worker_cap=worker_cap,
+                mix_spec_json=mix_spec_json,
+                lineage_id=self.config.lineage_id,
+                iteration=max(1, self.iteration + 1),
+                vm_index=vm_idx,
+                group_k=self.config.group_k,
+                seed_base=self.config.seed_base,
+                gamma_turn=self.config.gamma,
+                engine_profile=self.config.engine_profile,
+                flush_games=self.config.stream_flush_games,
+                flush_decisions=self.config.stream_flush_decisions,
+                flush_sec=self.config.stream_flush_sec,
+                save_sample_fct1=bool(want_vgs_sample and vm_idx == 0),
+            )
+            try:
+                proc = self.run_cmd_fn(
+                    [*_ssh_base(ip), remote_cmd],
+                    capture_output=True,
+                    text=True,
+                    timeout=SSH_TIMEOUT_SEC,
+                )
+            except Exception as exc:
+                return vm_name, None, f"{vm_name}:start_stream_error:{type(exc).__name__}:{exc}"
+            if proc.returncode != 0:
+                tail = (proc.stderr or proc.stdout or "").strip()[:200]
+                return vm_name, None, f"{vm_name}:start_stream_rc={proc.returncode}:{tail}"
+
+            pid_val = 0
+            for line in reversed((proc.stdout or "").strip().splitlines()):
+                tok = line.strip()
+                if tok.isdigit():
+                    pid_val = int(tok)
+                    break
+            rec = {
+                "vm_name": vm_name,
+                "ip": ip,
+                "vm_index": vm_idx,
+                "worker_cap": worker_cap,
+                "pid": pid_val,
+                **paths,
+            }
+            return vm_name, rec, None
+
+        started: Dict[str, Dict[str, Any]] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(vm_items))) as ex:
+            futs = [ex.submit(_ensure_one, vn, info) for vn, info in vm_items]
+            for fut in concurrent.futures.as_completed(futs):
+                vn, rec, err = fut.result()
+                if err:
+                    errors.append(err)
+                if rec is not None:
+                    self._streaming_actors[vn] = rec
+                    started[vn] = rec
+
+        if not started and errors:
+            raise RuntimeError(
+                f"Failed to start streaming actors across all CPU VMs ({len(errors)} errors): {'; '.join(errors[:4])}"
+            )
+        return started
+
+    def _stop_streaming_actors(self) -> Dict[str, bool]:
+        """Touch remote `<stop_file>` and cleanly terminate persistent streaming actors on all VMs."""
+        if self.config.dry_run:
+            self._streaming_actors.clear()
+            return {}
+        targets: Dict[str, Dict[str, Any]] = dict(self._streaming_actors)
+        for vn, info in self.fleet.active_cpu_vms.items():
+            if vn not in targets and str(info.get("ip", "")).strip():
+                targets[vn] = {"vm_name": vn, "ip": str(info["ip"]).strip(), "pid": 0, **self._stream_vm_paths(vn)}
+        if not targets:
+            return {}
+
+        def _stop_one(vn: str, rec: Mapping[str, Any]) -> Tuple[str, bool]:
+            ip = str(rec.get("ip", "")).strip()
+            if not ip:
+                return vn, False
+            stop_file = str(rec.get("stop_file") or self._stream_vm_paths(vn)["stop_file"])
+            pid_file = str(rec.get("pid_file") or self._stream_vm_paths(vn)["pid_file"])
+            stream_dir = str(rec.get("stream_dir") or self._stream_vm_paths(vn)["stream_dir"])
+            cmd = (
+                f"mkdir -p {shlex.quote(stream_dir)} && "
+                f"touch {shlex.quote(stop_file)} && "
+                f"(if [ -f {shlex.quote(pid_file)} ]; then kill -TERM $(cat {shlex.quote(pid_file)}) 2>/dev/null || true; fi; "
+                f"pkill -TERM -f {shlex.quote(stream_dir)} 2>/dev/null || true)"
+            )
+            try:
+                proc = self.run_cmd_fn(
+                    [*_ssh_base(ip), cmd],
+                    capture_output=True,
+                    text=True,
+                    timeout=SSH_CLEANUP_TIMEOUT_SEC,
+                )
+                return vn, int(getattr(proc, "returncode", 1)) == 0
+            except Exception:
+                return vn, False
+
+        stopped: Dict[str, bool] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(targets))) as ex:
+            for vn, ok in ex.map(lambda kv: _stop_one(kv[0], kv[1]), targets.items()):
+                stopped[vn] = ok
+        self._streaming_actors.clear()
+        return stopped
+
+    def _collect_streaming_iteration_batch(
+        self,
+        iteration: int,
+        mix: CurriculumMix,
+        current_cvfc: Path,
+        *,
+        current_policy_iter: Optional[int] = None,
+    ) -> OnlineTelemetry:
+        """Harvest ready `.npz`+`.json` chunks across active streaming CPU VMs with ZERO straggler barrier.
+
+        Accumulates chunks persistently across polls until `accumulated_decisions >= min_decisions_per_update`,
+        filters `policy_iter < current_policy_iter - max_policy_lag`, merges variable-L chunks (`v26_varlen`)
+        with deterministic `--max-decisions-per-update` slicing, and leaves CPU VMs running undisturbed!
+        """
+        if self.config.dry_run:
+            return OnlineTelemetry(
+                decisions=self.config.min_decisions_per_update,
+                games_completed=64,
+                cp_leak=0,
+                dow_rate=0.02,
+                bankrupt_turns_delta=None,
+                t100_cities=4.2,
+                val_max_sub_kl=0.03,
+                cum_kl_from_pi0=min(0.15, 0.005 * iteration),
+                policy_entropy=0.85,
+                prince_wr_drop_pp=0.0,
+                archipelago_wr_ratio=1.0,
+                rolling_t200_sci=85.0 + iteration * 2.0,
+                rolling_wr=min(0.95, 0.50 + iteration * 0.01),
+                prince_wr=min(0.95, 0.55 + iteration * 0.03),
+                king_wr=min(0.90, 0.10 + iteration * 0.02),
+                emperor_wr=min(0.80, 0.05 + iteration * 0.01),
+                extra={"actor_mode": "stream", "stale_chunks_dropped": 0},
+            )
+
+        if not self.fleet.active_cpu_vms:
+            raise RuntimeError("No active CPU actor VMs available for live streaming collection.")
+
+        ref_policy_iter = int(self.accepted_steps if current_policy_iter is None else current_policy_iter)
+        min_allowed_policy_iter = max(0, ref_policy_iter - int(self.config.max_policy_lag))
+        target_decisions = max(1, int(self.config.min_decisions_per_update))
+
+        # Ensure persistent streaming actors are running on every active VM (idempotent)
+        self._start_streaming_actors(
+            current_cvfc=current_cvfc,
+            mix=mix,
+            policy_iter=ref_policy_iter,
+            check_liveness=True,
+        )
+
+        local_iter_dir = self.work_dir / f"iter_{iteration:04d}"
+        local_chunks_dir = local_iter_dir / "chunks"
+        local_chunks_dir.mkdir(parents=True, exist_ok=True)
+        local_vgs_traj = self.work_dir / "vgs" / f"frontier_iter_{iteration:04d}.fct1.gz"
+        want_vgs_sample = should_trigger_frontier_vgs(
+            iteration,
+            vgs_every=self.config.vgs_every,
+            last_vgs_iteration=self.last_vgs_iteration,
+            rolled_back=False,
+        )
+
+        fresh_chunks: List[Dict[str, Any]] = []
+        fresh_npz_paths: List[Path] = []
+        fresh_json_paths: List[Path] = []
+        seen_local_json: set[str] = set()
+        accumulated_decisions = 0
+        max_cp_leak = 0
+        stale_chunks_dropped = 0
+        errors: List[str] = []
+        vgs_pull_lock = threading.Lock()
+        vgs_pulled = {"path": str(local_vgs_traj) if local_vgs_traj.is_file() else ""}
+
+        # 1. Resume any previously pulled fresh local chunks for this iteration (NEVER discard partial batches!)
+        for lp_json in sorted(local_chunks_dir.glob("*.json")):
+            try:
+                cmeta = json.loads(lp_json.read_text(encoding="utf-8"))
+                if not isinstance(cmeta, dict):
+                    continue
+            except Exception:
+                continue
+            p_iter = int(cmeta.get("policy_iter", ref_policy_iter) or 0)
+            lp_npz = lp_json.with_suffix(".npz")
+            if p_iter < min_allowed_policy_iter:
+                stale_chunks_dropped += 1
+                self._stale_chunks_dropped_total += 1
+                for dead_p in (lp_json, lp_npz):
+                    try:
+                        if dead_p.exists():
+                            dead_p.unlink()
+                    except OSError:
+                        pass
+                continue
+            c_dec = int(cmeta.get("decisions", 0) or 0)
+            c_leak = int(cmeta.get("cp_leak", 0) or 0)
+            if c_dec > 0 and not is_valid_npz_file(lp_npz):
+                continue
+            seen_local_json.add(lp_json.name)
+            fresh_chunks.append(cmeta)
+            fresh_json_paths.append(lp_json)
+            if c_dec > 0 and lp_npz.is_file():
+                fresh_npz_paths.append(lp_npz)
+            accumulated_decisions += c_dec
+            max_cp_leak = max(max_cp_leak, c_leak)
+
+        def _poll_one_vm(vm_name: str, info: Mapping[str, Any]) -> Dict[str, Any]:
+            ip = str(info.get("ip", "")).strip()
+            out: Dict[str, Any] = {
+                "vm_name": vm_name,
+                "chunks": [],
+                "npz_paths": [],
+                "json_paths": [],
+                "decisions": 0,
+                "cp_leak": 0,
+                "stale_dropped": 0,
+                "error": "",
+            }
+            if not ip:
+                out["error"] = f"{vm_name}:missing_ip"
+                return out
+            paths = self._stream_vm_paths(vm_name)
+            rem_chunks_dir = paths["chunks_dir"]
+            try:
+                ls_proc = self.run_cmd_fn(
+                    [*_ssh_base(ip), f"ls -1 {shlex.quote(rem_chunks_dir)}/chunk_*.json 2>/dev/null | sort || true"],
+                    capture_output=True,
+                    text=True,
+                    timeout=SSH_TIMEOUT_SEC,
+                )
+            except Exception as exc:
+                out["error"] = f"{vm_name}:list_chunks_error:{type(exc).__name__}:{exc}"
+                return out
+            if ls_proc.returncode != 0:
+                return out
+
+            rem_jsons = [ln.strip() for ln in (ls_proc.stdout or "").splitlines() if ln.strip().endswith(".json")]
+            for rem_json in rem_jsons:
+                j_base = Path(rem_json).name
+                local_j_name = f"{vm_name}__{j_base}"
+                if local_j_name in seen_local_json:
+                    continue
+                local_j_path = local_chunks_dir / local_j_name
+                try:
+                    _scp_from_vm(
+                        ip,
+                        rem_json,
+                        local_j_path,
+                        run_cmd_fn=self.transfer_cmd_fn,
+                        timeout=SCP_TIMEOUT_SEC,
+                    )
+                    cmeta = json.loads(local_j_path.read_text(encoding="utf-8"))
+                    if not isinstance(cmeta, dict):
+                        continue
+                except Exception as exc:
+                    out["error"] = f"{vm_name}:pull_chunk_json_error:{type(exc).__name__}:{exc}"
+                    continue
+
+                cmeta.setdefault("vm_name", vm_name)
+                staged_vm_sha = self._vm_engine_sha256.get(vm_name, "")
+                if staged_vm_sha and not cmeta.get("engine_sha256"):
+                    cmeta["engine_sha256"] = staged_vm_sha
+
+                p_iter = int(cmeta.get("policy_iter", ref_policy_iter) or 0)
+                rem_npz = str(cmeta.get("npz_path") or cmeta.get("rl_batch") or "").strip()
+                if not rem_npz and rem_json.endswith(".json"):
+                    rem_npz = f"{rem_json[:-5]}.npz"
+
+                # IMPALA/PPO policy-lag staleness filter: drop & purge remote stale chunk cleanly
+                if p_iter < min_allowed_policy_iter:
+                    out["stale_dropped"] += 1
+                    try:
+                        if local_j_path.exists():
+                            local_j_path.unlink()
+                    except OSError:
+                        pass
+                    rm_targets = [shlex.quote(rem_json)]
+                    if rem_npz:
+                        rm_targets.append(shlex.quote(rem_npz))
+                    try:
+                        self.transfer_cmd_fn(
+                            [*_ssh_base(ip), f"rm -f -- {' '.join(rm_targets)}"],
+                            capture_output=True,
+                            text=True,
+                            timeout=SSH_CLEANUP_TIMEOUT_SEC,
+                        )
+                    except Exception:
+                        pass
+                    continue
+
+                c_dec = int(cmeta.get("decisions", 0) or 0)
+                c_leak = int(cmeta.get("cp_leak", 0) or 0)
+                local_npz_path = local_j_path.with_suffix(".npz")
+                pulled_ok = False
+                if c_dec > 0 and rem_npz:
+                    try:
+                        _scp_from_vm(
+                            ip,
+                            rem_npz,
+                            local_npz_path,
+                            run_cmd_fn=self.transfer_cmd_fn,
+                            timeout=SCP_TIMEOUT_SEC,
+                        )
+                        pulled_ok = is_valid_npz_file(local_npz_path)
+                    except Exception as exc:
+                        out["error"] = f"{vm_name}:pull_chunk_npz_error:{type(exc).__name__}:{exc}"
+                        continue
+                    if not pulled_ok:
+                        try:
+                            if local_npz_path.exists():
+                                local_npz_path.unlink()
+                            if local_j_path.exists():
+                                local_j_path.unlink()
+                        except OSError:
+                            pass
+                        continue
+                    # Remove remote chunk .npz + .json ONLY after local .npz validates
+                    try:
+                        self.transfer_cmd_fn(
+                            [*_ssh_base(ip), f"rm -f -- {shlex.quote(rem_npz)} {shlex.quote(rem_json)}"],
+                            capture_output=True,
+                            text=True,
+                            timeout=SSH_CLEANUP_TIMEOUT_SEC,
+                        )
+                    except Exception:
+                        pass
+                elif c_leak > 0:
+                    try:
+                        self.transfer_cmd_fn(
+                            [*_ssh_base(ip), f"rm -f -- {shlex.quote(rem_json)}"],
+                            capture_output=True,
+                            text=True,
+                            timeout=SSH_CLEANUP_TIMEOUT_SEC,
+                        )
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        if local_j_path.exists():
+                            local_j_path.unlink()
+                    except OSError:
+                        pass
+                    continue
+
+                rem_sample = str(cmeta.get("sample_fct1_gz") or "").strip()
+                if want_vgs_sample and rem_sample:
+                    with vgs_pull_lock:
+                        if not vgs_pulled["path"] and not local_vgs_traj.is_file():
+                            try:
+                                _scp_from_vm(
+                                    ip,
+                                    rem_sample,
+                                    local_vgs_traj,
+                                    run_cmd_fn=self.transfer_cmd_fn,
+                                    timeout=SCP_TIMEOUT_SEC,
+                                )
+                                vgs_pulled["path"] = str(local_vgs_traj)
+                            except Exception:
+                                pass
+
+                out["chunks"].append(cmeta)
+                out["json_paths"].append(local_j_path)
+                if pulled_ok:
+                    out["npz_paths"].append(local_npz_path)
+                out["decisions"] += c_dec
+                out["cp_leak"] = max(out["cp_leak"], c_leak)
+            return out
+
+        deadline = self.clock_fn() + float(self.config.stream_collect_timeout_sec)
+        poll_count = 0
+        while accumulated_decisions < target_decisions and max_cp_leak == 0:
+            if self.stop_event.is_set():
+                break
+            poll_count += 1
+            vm_items = list(self.fleet.active_cpu_vms.items())
+            if not vm_items:
+                break
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(vm_items))) as ex:
+                futs = [ex.submit(_poll_one_vm, vn, info) for vn, info in vm_items]
+                for fut in concurrent.futures.as_completed(futs):
+                    res = fut.result()
+                    if res["error"]:
+                        errors.append(res["error"])
+                    if res["stale_dropped"] > 0:
+                        stale_chunks_dropped += int(res["stale_dropped"])
+                        self._stale_chunks_dropped_total += int(res["stale_dropped"])
+                    for cm, jp in zip(res["chunks"], res["json_paths"]):
+                        if jp.name not in seen_local_json:
+                            seen_local_json.add(jp.name)
+                            fresh_chunks.append(cm)
+                            fresh_json_paths.append(jp)
+                    fresh_npz_paths.extend(res["npz_paths"])
+                    accumulated_decisions += int(res["decisions"])
+                    max_cp_leak = max(max_cp_leak, int(res["cp_leak"]))
+
+            if accumulated_decisions >= target_decisions or max_cp_leak > 0:
+                break
+            if self.clock_fn() >= deadline or self.stop_event.is_set():
+                break
+
+            # Periodically verify actor liveness and auto-restart dead/preempted actors
+            if poll_count % 4 == 0:
+                try:
+                    self._start_streaming_actors(
+                        current_cvfc=current_cvfc,
+                        mix=mix,
+                        policy_iter=ref_policy_iter,
+                        check_liveness=True,
+                    )
+                except Exception as exc:
+                    errors.append(f"actor_health_check:{type(exc).__name__}:{exc}")
+
+            self.sleep_fn(float(self.config.stream_poll_sec))
+
+        # If we stopped or timed out before hitting target_decisions, keep pulled chunks on disk for next cycle!
+        if accumulated_decisions < target_decisions and max_cp_leak == 0:
+            return OnlineTelemetry(
+                decisions=accumulated_decisions,
+                games_completed=sum(int(c.get("games_completed", c.get("games", 0)) or 0) for c in fresh_chunks),
+                cp_leak=0,
+                extra={
+                    "actor_mode": "stream",
+                    "chunks_buffered": len(fresh_chunks),
+                    "stale_chunks_dropped": stale_chunks_dropped,
+                    "errors": errors,
+                    "engine_profile": self.config.engine_profile,
+                },
+            )
+
+        # Fail closed: verify uniform engine_sha256 across all harvested chunks
+        chunk_shas: Dict[str, str] = {}
+        for idx_c, cm in enumerate(fresh_chunks):
+            vn = str(cm.get("vm_name") or f"chunk_{idx_c}")
+            vsha = str(cm.get("engine_sha256") or self._vm_engine_sha256.get(vn) or "").strip()
+            chunk_shas[f"{vn}#{idx_c}"] = vsha
+        observed_shas = {s for s in chunk_shas.values() if s}
+        if len(observed_shas) > 1:
+            raise RuntimeError(
+                f"Non-uniform engine_sha256 across streaming chunks in iter={iteration}: {chunk_shas}"
+            )
+        expected_batch_sha = (
+            self.engine_sha256
+            if (self.engine_sha256 and not self.engine_sha256.endswith("_unverified"))
+            else ""
+        )
+        if expected_batch_sha:
+            for ck, vsha in chunk_shas.items():
+                if vsha and vsha != expected_batch_sha:
+                    raise RuntimeError(
+                        f"Streaming chunk {ck} reported engine_sha256={vsha[:16]} != expected {expected_batch_sha[:16]}"
+                    )
+
+        local_merged_batch = ""
+        merge_meta: Optional[Dict[str, Any]] = None
+        total_decisions = accumulated_decisions
+        if fresh_npz_paths:
+            merged_path = local_iter_dir / "batch.npz"
+            sorted_npz = sorted({p for p in fresh_npz_paths if p.is_file()}, key=lambda p: str(p))
+            merge_meta = merge_and_validate_npz_shards(
+                sorted_npz,
+                merged_path,
+                observed_cp_leak=max_cp_leak,
+                max_decisions=self.config.max_decisions_per_update,
+                merge_lock_path=self.config.claims_dir / "npz_merge.lock",
+            )
+            cleanup_merged_controller_shards(merged_path, sorted_npz)
+            for jp in fresh_json_paths:
+                try:
+                    if jp.exists():
+                        jp.unlink()
+                except OSError:
+                    pass
+            local_merged_batch = str(merged_path)
+            if merge_meta.get("decisions_capped_from") is not None or total_decisions <= 0:
+                total_decisions = int(merge_meta["n_samples"])
+
+        def _weighted_mean(keys_in_order: Sequence[str], default: Optional[float] = None) -> Optional[float]:
+            num = 0.0
+            den = 0.0
+            for cm in fresh_chunks:
+                val = None
+                for k_name in keys_in_order:
+                    if cm.get(k_name) is not None:
+                        val = cm.get(k_name)
+                        break
+                if val is None:
+                    continue
+                try:
+                    fv = float(val)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(fv):
+                    return fv
+                w = max(1.0, float(cm.get("games_completed", cm.get("games", cm.get("decisions", 1))) or 1.0))
+                num += fv * w
+                den += w
+            return (num / den) if den > 0.0 else default
+
+        total_games = sum(int(c.get("games_completed", c.get("games", 0)) or 0) for c in fresh_chunks)
+        policy_iters_seen = sorted({int(c.get("policy_iter", ref_policy_iter) or 0) for c in fresh_chunks})
+        max_lag_obs = max(0, ref_policy_iter - min(policy_iters_seen)) if policy_iters_seen else 0
+        dow_mean = _weighted_mean(("dow_rate",), 0.0)
+        val_kl_mean = _weighted_mean(("val_max_sub_kl",), 0.0)
+        return OnlineTelemetry(
+            decisions=total_decisions,
+            games_completed=total_games,
+            cp_leak=max_cp_leak,
+            dow_rate=float(dow_mean) if dow_mean is not None else 0.0,
+            bankrupt_turns_delta=_weighted_mean(("bankrupt_turns_delta",), None),
+            t100_cities=_weighted_mean(("t100_cities",), None),
+            val_max_sub_kl=float(val_kl_mean) if val_kl_mean is not None else 0.0,
+            cum_kl_from_pi0=_weighted_mean(("cum_kl_from_pi0",)),
+            policy_entropy=_weighted_mean(("policy_entropy",)),
+            prince_wr_drop_pp=_weighted_mean(("prince_wr_drop_pp",)),
+            archipelago_wr_ratio=_weighted_mean(("archipelago_wr_ratio",)),
+            rolling_t200_sci=_weighted_mean(("rolling_t200_sci", "t200_sci")),
+            rolling_wr=_weighted_mean(("rolling_wr",)),
+            prince_wr=_weighted_mean(("prince_wr",)),
+            king_wr=_weighted_mean(("king_wr",)),
+            emperor_wr=_weighted_mean(("emperor_wr",)),
+            deity_wr=_weighted_mean(("deity_wr",)),
+            archipelago_wr=_weighted_mean(("archipelago_wr",)),
+            bankrupt_turns=_weighted_mean(("bankrupt_turns",)),
+            extra={
+                "actor_mode": "stream",
+                "chunks_merged": len(fresh_chunks),
+                "stale_chunks_dropped": stale_chunks_dropped,
+                "stale_chunks_dropped_total": int(self._stale_chunks_dropped_total),
+                "policy_iters_seen": policy_iters_seen,
+                "max_policy_lag_observed": max_lag_obs,
+                "rl_batch": local_merged_batch,
+                "local_rl_batch": local_merged_batch,
+                "merge_meta": merge_meta,
+                "vgs_sample_fct1": vgs_pulled["path"],
+                "vm_count": len({str(c.get("vm_name", "")) for c in fresh_chunks if c.get("vm_name")}),
+                "errors": errors,
+                "mix_spec_json": mix.to_mix_spec_json(),
+                "engine_profile": self.config.engine_profile,
+            },
+        )
+
     def _default_collect_batch(
         self,
         iteration: int,
         current_cvfc: Path,
         mix: CurriculumMix,
     ) -> OnlineTelemetry:
+        if self.config.actor_mode == "stream":
+            return self._collect_streaming_iteration_batch(iteration, mix, current_cvfc)
+
         if self.config.dry_run:
             return OnlineTelemetry(
                 decisions=self.config.min_decisions_per_update,
@@ -4617,7 +5585,14 @@ class OnlineRLLineage:
             raise RuntimeError("No active CPU actor VMs available for live batch collection.")
 
         mix_spec_json = mix.to_mix_spec_json()
-        remote_dir = f"{self.config.remote_work_root}/{self.config.lineage_id}/iter_{iteration:04d}"
+        accum = self._batch_accum.setdefault(
+            iteration,
+            {"wave": 0, "vm_records": [], "wave_batches": [], "vgs_sample": ""},
+        )
+        wave_idx = int(accum["wave"])
+        wave_suffix = "" if wave_idx == 0 else f"_w{wave_idx:02d}"
+        wave_seed_base = int(self.config.seed_base) + wave_idx * 100_000
+        remote_dir = f"{self.config.remote_work_root}/{self.config.lineage_id}/iter_{iteration:04d}{wave_suffix}"
         local_iter_dir = self.work_dir / f"iter_{iteration:04d}"
         local_vgs_traj = self.work_dir / "vgs" / f"frontier_iter_{iteration:04d}.fct1.gz"
         want_vgs_sample = should_trigger_frontier_vgs(
@@ -4632,7 +5607,7 @@ class OnlineRLLineage:
         pulled_shards: List[Path] = []
         errors: List[str] = []
         vgs_pull_lock = threading.Lock()
-        vgs_pulled = {"path": ""}
+        vgs_pulled = {"path": str(accum.get("vgs_sample") or "")}
 
         def _collect_one_vm(vm_idx: int, vm_name: str, info: Mapping[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[Path], Optional[str]]:
             ip = str(info.get("ip", "")).strip()
@@ -4661,7 +5636,7 @@ class OnlineRLLineage:
                 vm_index=vm_idx,
                 games=self.config.games_per_vm,
                 group_k=self.config.group_k,
-                seed_base=self.config.seed_base,
+                seed_base=wave_seed_base,
                 gamma_turn=self.config.gamma,
                 engine_profile=self.config.engine_profile,
                 save_sample_fct1=bool(want_vgs_sample and vm_idx == 0),
@@ -4692,7 +5667,8 @@ class OnlineRLLineage:
             local_shard: Optional[Path] = None
             if self._enable_remote_staging:
                 remote_batch = str(parsed.get("rl_batch") or f"{remote_vm_dir}/batch.npz")
-                local_shard_dst = local_iter_dir / f"shard_{vm_name}.npz"
+                shard_prefix = "" if wave_idx == 0 else f"w{wave_idx:02d}_"
+                local_shard_dst = local_iter_dir / f"{shard_prefix}shard_{vm_name}.npz"
                 try:
                     local_shard = _scp_from_vm(
                         ip,
@@ -4789,10 +5765,15 @@ class OnlineRLLineage:
                 f"Missing verified engine_sha256 on one or more staged worker VMs in batch iter={iteration}: {batch_vm_shas}"
             )
 
+        accum["vm_records"].extend(vm_records)
+        all_vm_records: List[Dict[str, Any]] = list(accum["vm_records"])
+        if vgs_pulled["path"]:
+            accum["vgs_sample"] = vgs_pulled["path"]
+
         def _weighted_mean(key: str, default: Optional[float] = None) -> Optional[float]:
             num = 0.0
             den = 0.0
-            for rec in vm_records:
+            for rec in all_vm_records:
                 val = rec.get(key)
                 if val is None:
                     continue
@@ -4807,25 +5788,29 @@ class OnlineRLLineage:
                 den += w
             return (num / den) if den > 0.0 else default
 
-        total_decisions = sum(int(r.get("decisions", 0) or 0) for r in vm_records)
-        total_games = sum(int(r.get("games_completed", 0) or 0) for r in vm_records)
-        max_cp_leak = max(int(r.get("cp_leak", 0) or 0) for r in vm_records)
-        rl_batches = [str(r["rl_batch"]) for r in vm_records if r.get("rl_batch")]
+        total_decisions = sum(int(r.get("decisions", 0) or 0) for r in all_vm_records)
+        total_games = sum(int(r.get("games_completed", 0) or 0) for r in all_vm_records)
+        max_cp_leak = max(int(r.get("cp_leak", 0) or 0) for r in all_vm_records)
+        rl_batches = [str(r["rl_batch"]) for r in all_vm_records if r.get("rl_batch")]
 
         local_merged_batch = ""
         merge_meta: Optional[Dict[str, Any]] = None
         if self._enable_remote_staging and pulled_shards:
             merged_path = local_iter_dir / "batch.npz"
+            prior_batches = [Path(p) for p in accum.get("wave_batches", []) if Path(p).is_file()]
             pulled_shards_sorted = sorted(pulled_shards, key=lambda p: str(p))
+            merge_inputs = prior_batches + pulled_shards_sorted
             merge_meta = merge_and_validate_npz_shards(
-                pulled_shards_sorted,
+                merge_inputs,
                 merged_path,
                 observed_cp_leak=max_cp_leak,
                 max_decisions=self.config.max_decisions_per_update,
+                merge_lock_path=self.config.claims_dir / "npz_merge.lock",
             )
             # Tier-2 cleanup: unlink constituent controller shard_*.npz after merged batch.npz validates
             cleanup_merged_controller_shards(merged_path, pulled_shards_sorted)
             local_merged_batch = str(merged_path)
+            accum["wave_batches"] = [str(merged_path)]
             if merge_meta.get("decisions_capped_from") is not None or total_decisions <= 0:
                 total_decisions = int(merge_meta["n_samples"])
         else:
@@ -4837,6 +5822,12 @@ class OnlineRLLineage:
             controller_iter_batch = local_iter_dir / "batch.npz"
             if local_shards_extra and controller_iter_batch.is_file():
                 cleanup_merged_controller_shards(controller_iter_batch, local_shards_extra)
+
+        # Accumulate across waves if below min_decisions_per_update; clear once threshold met
+        if total_decisions >= int(self.config.min_decisions_per_update) or max_cp_leak > 0:
+            self._batch_accum.pop(iteration, None)
+        else:
+            accum["wave"] = wave_idx + 1
 
         dow_mean = _weighted_mean("dow_rate", 0.0)
         val_kl_mean = _weighted_mean("val_max_sub_kl", 0.0)
@@ -5486,6 +6477,12 @@ class OnlineRLLineage:
 
             # Atomically hot-reload new frontier checkpoint pi_k to persistent actor fleet
             self._publish_hot_reload()
+            if self.config.actor_mode == "stream" and not self.config.dry_run and self.collect_batch_fn is None:
+                self._push_hot_reload_to_actors(
+                    self.current_cvfc,
+                    self.accepted_steps,
+                    mix=self.curriculum.current_mix(),
+                )
 
         # 4. Rolling Frontier VGS hook (strictly on current frontier pi_k, never frozen Arm D)
         vgs_record: Optional[Dict[str, Any]] = None
@@ -5633,6 +6630,12 @@ class OnlineRLLineage:
 
                 self._last_spend_clock = self.clock_fn()
                 self._publish_hot_reload()
+                if self.config.actor_mode == "stream" and not self.config.dry_run and self.collect_batch_fn is None:
+                    self._start_streaming_actors(
+                        current_cvfc=self.current_cvfc,
+                        mix=self.curriculum.current_mix(),
+                        policy_iter=self.accepted_steps,
+                    )
                 self.status = "running"
                 self.save_manifest_atomic()
 
@@ -5693,7 +6696,9 @@ class OnlineRLLineage:
             self.halt_reason = f"{type(exc).__name__}: {exc}"
             raise
         finally:
-            # UNCONDITIONAL heartbeat stop + VM teardown + lease release
+            # UNCONDITIONAL streaming actor shutdown + heartbeat stop + VM teardown + lease release
+            if self.config.actor_mode == "stream" and self._streaming_actors:
+                self._stop_streaming_actors()
             self.fleet.stop_lease_heartbeat()
             self._accrue_session_spend()
             teardown_summary = self.fleet.stop_and_release_all()
@@ -5743,6 +6748,8 @@ def build_lineage_plan(config: OnlineRLConfig) -> Dict[str, Any]:
     return {
         "lineage_id": config.lineage_id,
         "mode": config.mode,
+        "actor_mode": config.actor_mode,
+        "max_policy_lag": config.max_policy_lag,
         "engine_profile": config.engine_profile,
         "engine_env": build_engine_actor_env(config.engine_profile),
         "binary": config.binary,
@@ -5990,6 +6997,42 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         default=0,
         help="R2D2 no-grad burn-in turns before active BPTT window forwarded to GPU learner (default 0; e.g. 4)",
     )
+    parser.add_argument(
+        "--actor-mode",
+        choices=VALID_ACTOR_MODES,
+        default=DEFAULT_ACTOR_MODE_CLI,
+        help="CPU actor execution mode: stream (barrier-free continuous async actors, default) or batch (synchronous collect-batch)",
+    )
+    parser.add_argument(
+        "--max-policy-lag",
+        type=int,
+        default=DEFAULT_MAX_POLICY_LAG,
+        help="IMPALA/PPO off-policy staleness bound in --actor-mode stream: drop chunks with policy_iter < current_iter - max_policy_lag (default 2)",
+    )
+    parser.add_argument(
+        "--stream-flush-games",
+        type=int,
+        default=DEFAULT_STREAM_FLUSH_GAMES,
+        help="Streaming actor chunk flush threshold in completed games (default 8)",
+    )
+    parser.add_argument(
+        "--stream-flush-decisions",
+        type=int,
+        default=DEFAULT_STREAM_FLUSH_DECISIONS,
+        help="Streaming actor chunk flush threshold in decisions (default 12000)",
+    )
+    parser.add_argument(
+        "--stream-flush-sec",
+        type=float,
+        default=DEFAULT_STREAM_FLUSH_SEC,
+        help="Streaming actor max flush interval in seconds (default 25.0)",
+    )
+    parser.add_argument(
+        "--stream-poll-sec",
+        type=float,
+        default=DEFAULT_STREAM_POLL_SEC,
+        help="Harvester poll interval in seconds in --actor-mode stream (default 8.0)",
+    )
 
 
 def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
@@ -6047,6 +7090,12 @@ def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
         v_win_max=float(getattr(args, "v_win_max", DEFAULT_RL_V_WIN_MAX)),
         bptt_len=int(getattr(args, "bptt_len", 1) or 1),
         bptt_burn_in=int(getattr(args, "bptt_burn_in", 0) or 0),
+        actor_mode=str(getattr(args, "actor_mode", DEFAULT_ACTOR_MODE_CLI) or DEFAULT_ACTOR_MODE_CLI),
+        max_policy_lag=int(getattr(args, "max_policy_lag", DEFAULT_MAX_POLICY_LAG)),
+        stream_flush_games=int(getattr(args, "stream_flush_games", DEFAULT_STREAM_FLUSH_GAMES) or DEFAULT_STREAM_FLUSH_GAMES),
+        stream_flush_decisions=int(getattr(args, "stream_flush_decisions", DEFAULT_STREAM_FLUSH_DECISIONS) or DEFAULT_STREAM_FLUSH_DECISIONS),
+        stream_flush_sec=float(getattr(args, "stream_flush_sec", DEFAULT_STREAM_FLUSH_SEC) or DEFAULT_STREAM_FLUSH_SEC),
+        stream_poll_sec=float(getattr(args, "stream_poll_sec", DEFAULT_STREAM_POLL_SEC) or DEFAULT_STREAM_POLL_SEC),
     )
 
 
