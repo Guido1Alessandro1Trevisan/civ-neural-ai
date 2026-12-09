@@ -654,7 +654,7 @@ def test_budget_floor_halts_cleanly_and_runs_finally_vm_teardown_and_lease_relea
 
 def test_preflight_budget_below_floor_never_starts_any_vm(tmp_path: Path) -> None:
     ledger_path = tmp_path / "ledger.jsonl"
-    ledger_path.write_text(json.dumps({"compute_usd": 230.0}) + "\n", encoding="utf-8")  # exactly $20 left -> halt!
+    ledger_path.write_text(json.dumps({"compute_usd": 730.0}) + "\n", encoding="utf-8")  # exactly $20 left -> halt!
     started: List[str] = []
 
     fleet = online_rl.SpotFleetManager(

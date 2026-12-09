@@ -109,7 +109,7 @@ class HarnessConfig:
     min_unclaimed_idle_vms: int = 6
     alarm_cooldown_min: float = 25.0
     budget_reserve_usd: float = 20.0
-    total_budget_usd: float = 250.0
+    total_budget_usd: float = 750.0
     cpu_vm_hourly_usd: float = 0.52
     gpu_vm_hourly_usd: float = 0.85
     controller_and_disks_hourly_usd: float = 0.29
