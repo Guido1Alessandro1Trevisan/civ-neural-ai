@@ -3872,6 +3872,7 @@ def build_gpu_learner_command(
     target_kl: float = 0.025,
     sub12_kl_mult: float = 4.0,
     gamma: float = 0.9985,
+    gae_lambda: float = 0.99,
     lr: float = 1.2e-5,
     epochs: int = 3,
     loss: str = "ppo",
@@ -3917,6 +3918,7 @@ def build_gpu_learner_command(
         raise ValueError(f"Invalid loss {loss!r}; expected one of ('ppo', 'cispo', 'awr')")
     ref_arg = frozen_ref_cvfc if (eff_anchor_mode == "dual_anchor" and frozen_ref_cvfc is not None) else anchor_cvfc
     ent_coef = 0.008 if mode == "bold_escape" else 0.005
+    eff_kl_min = min(float(kl_min), float(ema_kl_coef)) if float(ema_kl_coef) > 0.0 else float(kl_min)
     cmd = [
         python_exe,
         script_path or str(SCRIPTS_DIR / "fc_real_bnw_rl.py"),
@@ -3943,7 +3945,7 @@ def build_gpu_learner_command(
         f"{max(0.0, float(cap_risk_aux_coef)):.6g}",
         "--adaptive-kl",
         "--kl-min",
-        f"{float(kl_min):.6g}",
+        f"{eff_kl_min:.6g}",
         "--kl-max",
         f"{float(kl_max):.6g}",
         "--target-kl",
@@ -3959,6 +3961,8 @@ def build_gpu_learner_command(
         f"{float(max_sub_kl_stop):.6g}",
         "--gamma-turn",
         f"{float(gamma):.6g}",
+        "--gae-lambda",
+        f"{float(gae_lambda):.6g}",
         "--ema-kl-coef",
         f"{float(ema_kl_coef):.6g}",
         "--use-behavior-logp",
@@ -4460,6 +4464,7 @@ class OnlineRLConfig:
     ema_kl_coef: float = 0.25
     val_frac: float = 0.15
     gamma: float = 0.9985
+    gae_lambda: float = 0.99
     total_budget_usd: float = DEFAULT_TOTAL_BUDGET_USD
     budget_reserve_usd: float = DEFAULT_BUDGET_RESERVE_USD
     lease_ttl_sec: float = 1800.0
@@ -7143,6 +7148,7 @@ class OnlineRLLineage:
                 ema_kl_coef=config.ema_kl_coef,
                 val_frac=config.val_frac,
                 gamma=config.gamma,
+                gae_lambda=config.gae_lambda,
                 lr=config.lr,
                 epochs=config.epochs,
                 loss=config.loss,
@@ -8114,6 +8120,12 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         help="Validation map-group holdout fraction forwarded to GPU learner (default 0.15)",
     )
     parser.add_argument("--gamma", type=float, default=0.9985)
+    parser.add_argument(
+        "--gae-lambda",
+        type=float,
+        default=0.99,
+        help="Per-turn GAE(lambda) trace decay forwarded to GPU learner (default 0.99; retains ~31%% credit over 100 turns)",
+    )
     parser.add_argument("--total-budget-usd", type=float, default=DEFAULT_TOTAL_BUDGET_USD)
     parser.add_argument("--budget-reserve-usd", type=float, default=DEFAULT_BUDGET_RESERVE_USD)
     parser.add_argument("--claims-dir", type=Path, default=DEFAULT_CLAIMS_DIR)
@@ -8251,6 +8263,7 @@ def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
         ema_kl_coef=float(getattr(args, "ema_kl_coef", 0.25)),
         val_frac=float(getattr(args, "val_frac", 0.15)),
         gamma=args.gamma,
+        gae_lambda=float(getattr(args, "gae_lambda", 0.99)),
         total_budget_usd=args.total_budget_usd,
         budget_reserve_usd=args.budget_reserve_usd,
         claims_dir=args.claims_dir,

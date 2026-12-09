@@ -348,6 +348,25 @@ def test_cmd_train_oof_cold_start_then_sidecar_skip_and_bptt_val_unroll(tmp_path
     r2: Dict[str, Any] = json.loads(m2_path.read_text(encoding="utf-8"))
     assert r2["critic_sidecar_loaded"] is True
     assert r2["critic_warmfit_mode"] == "skipped_sidecar_loaded"
+    assert r2["critic_target_mode"] == "realized_mc_returns"
+    assert r2["old_val_ev_train"] is not None and math.isfinite(r2["old_val_ev_train"])
+    assert r2["old_val_ev_val"] is not None and math.isfinite(r2["old_val_ev_val"])
+
+
+def test_build_gpu_learner_command_forwards_gae_lambda_and_scales_kl_min(tmp_path: Path) -> None:
+    cmd = online_rl.build_gpu_learner_command(
+        init_cvfc=tmp_path / "init.cvfc",
+        anchor_cvfc=tmp_path / "anc.cvfc",
+        rl_batch=str(tmp_path / "b.npz"),
+        out_cvfc=tmp_path / "out.cvfc",
+        metrics_json=tmp_path / "m.json",
+        ema_kl_coef=0.04,
+        gae_lambda=0.99,
+    )
+    assert cmd[cmd.index("--gae-lambda") + 1] == "0.99"
+    assert cmd[cmd.index("--ema-kl-coef") + 1] == "0.04"
+    # Adaptive KL floor MUST NOT clamp a low ema_kl_coef up to 0.18!
+    assert float(cmd[cmd.index("--kl-min") + 1]) <= 0.04
 
 
 # ============================================================================

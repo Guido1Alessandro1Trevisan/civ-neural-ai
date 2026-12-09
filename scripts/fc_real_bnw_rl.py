@@ -4513,13 +4513,14 @@ def cmd_train(args: argparse.Namespace) -> int:
         )
     print(f"[bnw-rl-train] critic_warmfit={critic_warmfit_info}", flush=True)
 
-    # Per-turn GAE(lambda) when `turn_reward` & `done` exist (gamma=0.9985, lam=0.95 via rl_methodology_fixes),
-    # with clean fallback to legacy `returns - old_val` for older return-only `.npz` batches.
+    # Per-turn GAE(lambda) when `turn_reward` & `done` exist, keeping `mc_returns_t` intact for
+    # BOTH CRN-GRPO outcome ranking AND critic HL-Gauss targets (never overwriting `ret` with
+    # self-referential `gae_ret_t` which copies `old_val` and breaks train/val EV parity!).
     gamma_turn_eff = float(getattr(args, "gamma_turn", DEFAULT_GAMMA_TURN))
     gae_lambda_eff = float(getattr(args, "gae_lambda", DEFAULT_GAE_LAMBDA))
     if ("turn_reward" in data) and ("done" in data) and ("turn" in data):
         ep_ids_np = ep_ids_all_np
-        gae_adv_t, gae_ret_t = compute_decision_level_turn_gae(
+        gae_adv_t, _gae_ret_t = compute_decision_level_turn_gae(
             torch.from_numpy(data["turn_reward"].astype(np.float32, copy=False)).to(dev),
             old_val,
             torch.from_numpy(data["turn"].astype(np.int64, copy=False)).to(dev),
@@ -4530,11 +4531,41 @@ def cmd_train(args: argparse.Namespace) -> int:
             normalize=False,
         )
         raw_adv = gae_adv_t
-        ret = gae_ret_t
         adv_mode = "decision_level_turn_gae"
     else:
-        raw_adv = ret - old_val
+        raw_adv = mc_returns_t - old_val
         adv_mode = "legacy_mc_return"
+    # Always keep `ret = mc_returns_t` (realized discounted game outcome G_t) for CRN-GRPO & critic v_loss!
+    ret = mc_returns_t
+
+    # Pre-update critic EV against realized MC returns (train & held-out val) so every iteration
+    # directly verifies whether training improved real outcome prediction on the exact same target.
+    old_val_ev_train = (
+        round(
+            float(
+                compute_explained_variance(
+                    old_val[train_idx_t].detach().float().cpu().numpy(),
+                    mc_returns_t[train_idx_t].detach().float().cpu().numpy(),
+                )
+            ),
+            5,
+        )
+        if int(train_idx_t.shape[0]) >= 2
+        else None
+    )
+    old_val_ev_val = (
+        round(
+            float(
+                compute_explained_variance(
+                    old_val[val_idx_t].detach().float().cpu().numpy(),
+                    mc_returns_t[val_idx_t].detach().float().cpu().numpy(),
+                )
+            ),
+            5,
+        )
+        if (val_idx_t is not None and int(val_idx_t.shape[0]) >= 2)
+        else None
+    )
 
     # Multi-episode CRN GRPO advantage normalization with per-difficulty fallback for single-episode seeds
     # (prevents single-episode `(diff, seed)` groups from normalizing win/loss against themselves!).
@@ -5842,6 +5873,9 @@ def cmd_train(args: argparse.Namespace) -> int:
         "mem_drift_coef": mem_drift_coef,
         "critic_warmfit_mode": critic_warmfit_mode,
         "critic_warmfit_info": critic_warmfit_info,
+        "critic_target_mode": "realized_mc_returns",
+        "old_val_ev_train": old_val_ev_train,
+        "old_val_ev_val": old_val_ev_val,
         "optimizer_lrs": opt_lr_info,
         "crn_grpo_multi_ep_frac": adv_norm_stats["crn_grpo_multi_ep_frac"],
         "crn_grpo_multi_ep_groups": adv_norm_stats["crn_grpo_multi_ep_groups"],
