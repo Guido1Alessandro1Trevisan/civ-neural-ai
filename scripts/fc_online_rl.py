@@ -6551,6 +6551,12 @@ class OnlineRLLineage:
         if dropped_foreign_ids:
             self._mark_chunks_consumed(dropped_foreign_ids, iteration=iteration, reason="foreign_policy_sha_local")
 
+        # Disk backpressure cap: never let 24-44 Spot CPU VMs dump 100+ GB of excess chunks onto
+        # civ5-controller in a single poll pass. Stop pulling fresh .npz files once ~1.5x target
+        # decisions are claimed; remaining fresh chunks stay on the remote VMs for the next iter.
+        poll_dec_budget_cap = max(int(poll_target_decisions * 1.5), int(poll_target_decisions) + 100000)
+        poll_dec_claimed = [int(accumulated_decisions)]
+
         def _poll_one_vm(vm_name: str, info: Mapping[str, Any]) -> Dict[str, Any]:
             ip = str(info.get("ip", "")).strip()
             out: Dict[str, Any] = {
@@ -6690,6 +6696,15 @@ class OnlineRLLineage:
                 local_npz_path = local_j_path.with_suffix(".npz")
                 pulled_ok = False
                 if c_dec > 0 and rem_npz:
+                    with self._stage_lock:
+                        if poll_dec_claimed[0] >= poll_dec_budget_cap:
+                            try:
+                                if local_j_path.exists():
+                                    local_j_path.unlink()
+                            except OSError:
+                                pass
+                            break
+                        poll_dec_claimed[0] += c_dec
                     try:
                         _scp_from_vm(
                             ip,
@@ -6700,9 +6715,13 @@ class OnlineRLLineage:
                         )
                         pulled_ok = is_valid_npz_file(local_npz_path)
                     except Exception as exc:
+                        with self._stage_lock:
+                            poll_dec_claimed[0] = max(0, poll_dec_claimed[0] - c_dec)
                         out["error"] = f"{vm_name}:pull_chunk_npz_error:{type(exc).__name__}:{exc}"
                         continue
                     if not pulled_ok:
+                        with self._stage_lock:
+                            poll_dec_claimed[0] = max(0, poll_dec_claimed[0] - c_dec)
                         try:
                             if local_npz_path.exists():
                                 local_npz_path.unlink()
