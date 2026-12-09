@@ -91,6 +91,420 @@ DIFF_TO_ID = {
 
 DEFAULT_RL_V_WIN_MIN: float = -1.0
 DEFAULT_RL_V_WIN_MAX: float = 3.3
+DEFAULT_MEM_DRIFT_COEF: float = 0.02
+
+
+def compute_normalized_advantages(
+    raw_adv: Any,
+    ret: Any,
+    diff_id: Any,
+    seed_t: Any,
+    episode_id_t: Optional[Any] = None,
+    *,
+    crn_grpo: bool = True,
+    min_group_decisions: int = 32,
+    min_group_episodes: int = 2,
+    done_t: Optional[Any] = None,
+) -> Tuple[Any, Dict[str, Any]]:
+    """Normalize advantages safely with multi-episode CRN-GRPO and per-difficulty fallback.
+
+    Single-episode `(diff_id, seed)` groups MUST NOT normalize against themselves (which zeros
+    out all between-game win/loss credit!). CRN-GRPO (`0.65 * grpo_g + 0.35 * crit_g`) is applied
+    ONLY when a `(diff_id, seed)` group contains at least `min_group_episodes` distinct episodes
+    AND at least `min_group_decisions` decisions; every other group falls back to per-difficulty
+    normalization across ALL samples of that `diff_id`.
+    """
+    import torch
+
+    n = int(raw_adv.numel())
+    if n == 0:
+        return torch.zeros_like(raw_adv), {
+            "crn_grpo_multi_ep_frac": 0.0,
+            "crn_grpo_multi_ep_groups": 0,
+            "crn_grpo_fallback_diff_frac": 0.0,
+        }
+
+    raw_f = raw_adv.float()
+    ret_f = ret.float()
+    diff_l = diff_id.long()
+    seed_l = seed_t.long()
+    ep_l = episode_id_t.long() if episode_id_t is not None else None
+    done_b = done_t.bool() if done_t is not None else None
+
+    g_mean = raw_f.mean()
+    g_std = raw_f.std(unbiased=False) if n >= 2 else torch.zeros((), device=raw_f.device, dtype=raw_f.dtype)
+
+    diff_adv = torch.empty_like(raw_f)
+    for did_v in torch.unique(diff_l).tolist():
+        m_d = diff_l == int(did_v)
+        cnt_d = int(m_d.sum().item())
+        n_ep_d = int(torch.unique(ep_l[m_d]).numel()) if ep_l is not None else 0
+        if cnt_d >= 16 or (n_ep_d >= 2 and cnt_d >= 2):
+            a_d = raw_f[m_d]
+            std_d = a_d.std(unbiased=False) if cnt_d >= 2 else torch.zeros((), device=raw_f.device, dtype=raw_f.dtype)
+            diff_adv[m_d] = (a_d - a_d.mean()) / (std_d + 1e-6)
+        else:
+            diff_adv[m_d] = (raw_f[m_d] - g_mean) / (g_std + 1e-6)
+
+    if not crn_grpo:
+        return diff_adv.clamp(-4.0, 4.0).to(dtype=raw_adv.dtype), {
+            "crn_grpo_multi_ep_frac": 0.0,
+            "crn_grpo_multi_ep_groups": 0,
+            "crn_grpo_fallback_diff_frac": 1.0,
+        }
+
+    adv = diff_adv.clone()
+    group_key = diff_l * 100_000_000 + seed_l
+    multi_ep_samples = 0
+    multi_ep_groups = 0
+    fallback_diff_samples = 0
+    min_dec = int(min_group_decisions)
+    min_eps = int(min_group_episodes)
+
+    for gk in torch.unique(group_key).tolist():
+        m_g = group_key == int(gk)
+        cnt_g = int(m_g.sum().item())
+        if ep_l is not None:
+            n_eps_g = int(torch.unique(ep_l[m_g]).numel())
+        elif done_b is not None:
+            dg = done_b[m_g]
+            if bool((~dg).any().item()):
+                prev_dg = torch.zeros_like(dg)
+                if cnt_g > 1:
+                    prev_dg[1:] = dg[:-1]
+                n_eps_g = int((dg & (~prev_dg)).sum().item())
+            else:
+                n_eps_g = int(dg.sum().item())
+        else:
+            n_eps_g = 0
+
+        if cnt_g >= min_dec and n_eps_g >= min_eps:
+            r_g = ret_f[m_g]
+            a_g = raw_f[m_g]
+            grpo_g = (r_g - r_g.mean()) / (r_g.std(unbiased=False) + 0.10)
+            crit_g = (a_g - a_g.mean()) / (a_g.std(unbiased=False) + 1e-6)
+            adv[m_g] = 0.65 * grpo_g + 0.35 * crit_g
+            multi_ep_samples += cnt_g
+            multi_ep_groups += 1
+        else:
+            fallback_diff_samples += cnt_g
+
+    adv = adv.clamp(-4.0, 4.0).to(dtype=raw_adv.dtype)
+    stats = {
+        "crn_grpo_multi_ep_frac": round(float(multi_ep_samples) / float(max(1, n)), 5),
+        "crn_grpo_multi_ep_groups": int(multi_ep_groups),
+        "crn_grpo_fallback_diff_frac": round(float(fallback_diff_samples) / float(max(1, n)), 5),
+    }
+    return adv, stats
+
+
+def build_stratified_seed_val_split(
+    seeds_np: np.ndarray,
+    *,
+    val_frac: float,
+    rng_seed: int,
+    official_outcome: Optional[np.ndarray] = None,
+    returns: Optional[np.ndarray] = None,
+    min_train_samples: int = 64,
+    min_val_samples: int = 32,
+) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
+    """Build a strictly seed-grouped, outcome-stratified train/val index split (zero map leak)."""
+    seeds = np.asarray(seeds_np, dtype=np.int64).reshape(-1)
+    n = int(seeds.shape[0])
+    uniq_seeds = np.unique(seeds)
+    n_uniq = int(uniq_seeds.size)
+    empty_val = np.empty((0,), dtype=np.int64)
+    full_tr = np.arange(n, dtype=np.int64)
+    base_info: Dict[str, Any] = {
+        "val_n_seeds": 0,
+        "train_n_seeds": n_uniq,
+        "val_pos_seeds": 0,
+        "val_neg_seeds": 0,
+        "stratified": False,
+    }
+    if not (0.0 < float(val_frac) < 0.5) or n == 0 or n_uniq < 5:
+        return full_tr, empty_val, base_info
+
+    min_val_s = 4 if n_uniq >= 10 else 1
+    max_val_s = max(min_val_s, n_uniq // 3)
+    n_val_s = min(max_val_s, max(min_val_s, int(round(n_uniq * float(val_frac)))))
+    n_val_s = min(n_val_s, n_uniq - 1)
+
+    seed_pos_flags: Optional[np.ndarray] = None
+    if official_outcome is not None:
+        oo = np.asarray(official_outcome, dtype=np.float32).reshape(-1)
+        if oo.shape[0] == n:
+            flags = np.array([bool(np.any(oo[seeds == s] > 0.0)) for s in uniq_seeds], dtype=np.bool_)
+            if bool(flags.any()) and bool((~flags).any()):
+                seed_pos_flags = flags
+    if seed_pos_flags is None and returns is not None:
+        ret_np = np.asarray(returns, dtype=np.float64).reshape(-1)
+        if ret_np.shape[0] == n:
+            seed_means = np.array([float(np.mean(ret_np[seeds == s])) for s in uniq_seeds], dtype=np.float64)
+            med = float(np.median(seed_means))
+            flags = seed_means > med
+            if not (bool(flags.any()) and bool((~flags).any())):
+                flags = seed_means >= med
+            if not (bool(flags.any()) and bool((~flags).any())):
+                order = np.argsort(seed_means, kind="mergesort")
+                flags = np.zeros((n_uniq,), dtype=np.bool_)
+                flags[order[n_uniq // 2 :]] = True
+            if bool(flags.any()) and bool((~flags).any()):
+                seed_pos_flags = flags
+
+    rng_sp = np.random.default_rng(int(rng_seed) + 9973)
+    cand_val = rng_sp.choice(uniq_seeds, size=n_val_s, replace=False)
+
+    stratified_used = False
+    pos_seed_set: set[int] = set()
+    if seed_pos_flags is not None and n_val_s >= 2:
+        pos_seeds = uniq_seeds[seed_pos_flags]
+        neg_seeds = uniq_seeds[~seed_pos_flags]
+        pos_seed_set = set(pos_seeds.tolist())
+        n_pos = int(pos_seeds.size)
+        n_neg = int(neg_seeds.size)
+        if n_pos > 0 and n_neg > 0:
+            n_val_pos = int(round(n_val_s * (float(n_pos) / float(n_uniq))))
+            n_val_pos = max(1, min(n_val_pos, n_pos, n_val_s - 1))
+            n_val_pos = max(n_val_pos, n_val_s - n_neg)
+            n_val_neg = n_val_s - n_val_pos
+            cand_pos = sum(1 for s in cand_val.tolist() if int(s) in pos_seed_set)
+            if cand_pos == n_val_pos:
+                val_seeds = set(cand_val.tolist())
+            else:
+                pick_pos = rng_sp.choice(pos_seeds, size=n_val_pos, replace=False)
+                pick_neg = rng_sp.choice(neg_seeds, size=n_val_neg, replace=False)
+                val_seeds = set(pick_pos.tolist()) | set(pick_neg.tolist())
+            stratified_used = True
+        else:
+            val_seeds = set(cand_val.tolist())
+    else:
+        val_seeds = set(cand_val.tolist())
+        if seed_pos_flags is not None:
+            pos_seed_set = set(uniq_seeds[seed_pos_flags].tolist())
+
+    val_mask_np = np.isin(seeds, list(val_seeds))
+    tr_np = np.nonzero(~val_mask_np)[0].astype(np.int64, copy=False)
+    va_np = np.nonzero(val_mask_np)[0].astype(np.int64, copy=False)
+    if int(tr_np.size) < int(min_train_samples) or int(va_np.size) < int(min_val_samples):
+        return full_tr, empty_val, base_info
+
+    val_pos_cnt = sum(1 for s in val_seeds if int(s) in pos_seed_set)
+    val_neg_cnt = len(val_seeds) - val_pos_cnt
+    return tr_np, va_np, {
+        "val_n_seeds": int(len(val_seeds)),
+        "train_n_seeds": int(n_uniq - len(val_seeds)),
+        "val_pos_seeds": int(val_pos_cnt),
+        "val_neg_seeds": int(val_neg_cnt),
+        "stratified": bool(stratified_used),
+    }
+
+
+def build_ppo_optimizer_param_groups(
+    model: Any,
+    *,
+    base_lr: float,
+    bptt_len: int,
+) -> Tuple[List[Dict[str, Any]], List[Any], Dict[str, float]]:
+    """Build disjoint AdamW param groups with dedicated regularized critic & BPTT mem_gru LRs."""
+    base_lr_f = float(base_lr)
+    critic_lr = min(8e-5, max(3e-5, 3.0 * base_lr_f))
+    use_mem_group = int(bptt_len) > 1
+    mem_gru_lr = (0.5 * base_lr_f) if use_mem_group else base_lr_f
+
+    th = getattr(model, "training_heads", None)
+    critic_ids = {id(p) for p in th.parameters() if p.requires_grad} if th is not None else set()
+    mg = getattr(model, "mem_gru", None)
+    mem_ids = (
+        {id(p) for p in mg.parameters() if p.requires_grad and id(p) not in critic_ids}
+        if (use_mem_group and mg is not None)
+        else set()
+    )
+
+    actor_params: List[Any] = []
+    mem_params: List[Any] = []
+    critic_params: List[Any] = []
+    seen_ids: set[int] = set()
+    for p in model.parameters():
+        if not p.requires_grad:
+            continue
+        pid = id(p)
+        if pid in seen_ids:
+            continue
+        seen_ids.add(pid)
+        if pid in critic_ids:
+            critic_params.append(p)
+        elif pid in mem_ids:
+            mem_params.append(p)
+        else:
+            actor_params.append(p)
+
+    param_groups: List[Dict[str, Any]] = []
+    if actor_params:
+        param_groups.append(
+            {"params": actor_params, "lr": base_lr_f, "weight_decay": 1e-4, "name": "actor_backbone"}
+        )
+    if mem_params:
+        param_groups.append(
+            {"params": mem_params, "lr": mem_gru_lr, "weight_decay": 1e-4, "name": "mem_gru"}
+        )
+    if critic_params:
+        param_groups.append(
+            {"params": critic_params, "lr": critic_lr, "weight_decay": 1e-2, "name": "critic_heads"}
+        )
+    trainable = actor_params + mem_params + critic_params
+    return param_groups, trainable, {
+        "actor_lr": base_lr_f,
+        "critic_lr": critic_lr,
+        "mem_gru_lr": mem_gru_lr,
+    }
+
+
+def run_oof_cold_start_critic_warmfit(
+    model: Any,
+    train_idx_t: Any,
+    ep_ids_all_np: np.ndarray,
+    old_val: Any,
+    ret: Any,
+    *,
+    v_win_min_eff: float,
+    v_win_max_eff: float,
+    wf: Any,
+    wt: Any,
+    wm: Any,
+    wqr: Any,
+    wrel_p: Any,
+    mp: Any,
+    plan_probs_override_t: Optional[Any],
+    world_len_t: Optional[Any],
+    l_world_stored: int,
+    map_w: int,
+    minibatch_size: int,
+    dev: Any,
+    use_bf16: bool,
+    autocast_ctx_fn: Any,
+    hl_gauss_loss_fn: Any,
+    lr: float = 1e-4,
+    weight_decay: float = 1e-2,
+    max_steps_per_fold: int = 32,
+    rng_seed: int = 42,
+) -> Tuple[Any, Dict[str, Any]]:
+    """Cold-start 2-fold out-of-fold episode-grouped critic warm-fit for leak-free GAE `old_val`.
+
+    Fold A's `old_val` is predicted ONLY by a regularized critic fit on Fold B (and vice versa).
+    Restores `model.training_heads` to its exact pre-call parameters and leaves `old_val` outside
+    `train_idx_t` (including `val_idx_t`) bitwise untouched.
+    """
+    import torch
+
+    critic_params = [p for p in model.training_heads.parameters() if p.requires_grad]
+    tr_np = train_idx_t.detach().cpu().numpy().astype(np.int64, copy=False)
+    if not critic_params or tr_np.size == 0:
+        return old_val.clone(), {"mode": "oof_2fold_cold_start", "ran": False, "n_train_episodes": 0}
+
+    tr_eps = np.asarray(ep_ids_all_np, dtype=np.int64)[tr_np]
+    uniq_tr_eps = np.unique(tr_eps)
+    if int(uniq_tr_eps.size) < 2:
+        return old_val.clone(), {
+            "mode": "oof_2fold_cold_start",
+            "ran": False,
+            "n_train_episodes": int(uniq_tr_eps.size),
+        }
+
+    # Episode-level fold split strictly independent of returns (guarantees zero in-sample leakage!)
+    rng_oof = np.random.default_rng(int(rng_seed) + 4219)
+    perm_eps = rng_oof.permutation(uniq_tr_eps)
+    fold0_eps = set(perm_eps[0::2].tolist())
+    f0_mask = np.isin(tr_eps, list(fold0_eps))
+    fold0_np = tr_np[f0_mask]
+    fold1_np = tr_np[~f0_mask]
+    if fold0_np.size == 0 or fold1_np.size == 0:
+        return old_val.clone(), {
+            "mode": "oof_2fold_cold_start",
+            "ran": False,
+            "n_train_episodes": int(uniq_tr_eps.size),
+        }
+
+    fold0_t = torch.from_numpy(fold0_np).to(dev)
+    fold1_t = torch.from_numpy(fold1_np).to(dev)
+    orig_th_state = {k: v.detach().cpu().clone() for k, v in model.training_heads.state_dict().items()}
+    oof_old_val = old_val.clone()
+    total_steps = 0
+
+    try:
+        for fit_idx_t, pred_idx_t in ((fold0_t, fold1_t), (fold1_t, fold0_t)):
+            model.training_heads.load_state_dict({k: v.to(dev) for k, v in orig_th_state.items()})
+            opt_c = torch.optim.AdamW(
+                critic_params,
+                lr=float(lr),
+                weight_decay=float(weight_decay),
+                fused=(dev.type == "cuda"),
+            )
+            model.train()
+            warm_batches = build_length_bucketed_minibatches(
+                fit_idx_t, world_len_t, l_world_stored, minibatch_size
+            )
+            steps_fold = 0
+            for idx in warm_batches:
+                if steps_fold >= int(max_steps_per_fold):
+                    break
+                opt_c.zero_grad(set_to_none=True)
+                l_mb = _resolve_mb_world_len(world_len_t, idx, l_world_stored)
+                wrel = _unpack_rel_2bit_varlen_gpu(wrel_p[idx], l_src=l_world_stored, l_trim=l_mb)
+                ppo_idx = plan_probs_override_t[idx] if plan_probs_override_t is not None else None
+                with torch.no_grad():
+                    with autocast_ctx_fn(dev, use_bf16):
+                        H_w, mem_n, _ = model.encode_world(
+                            wf[idx, :l_mb], wt[idx, :l_mb], wm[idx, :l_mb], wqr[idx, :l_mb],
+                            world_rel=wrel, mem_prev=mp[idx], map_w=map_w,
+                            plan_probs_override=ppo_idx, use_sdpa=True,
+                        )
+                        ws_pma = getattr(model, "_last_pma_summary", None)
+                cr_out = model.compute_critic_and_aux(
+                    H_w.detach().float(), wm[idx, :l_mb], mem_n.detach().float(),
+                    grad_scale_factor=0.0, rl_critic_only=True,
+                    world_summary=(ws_pma.detach().float() if ws_pma is not None else None),
+                )
+                v_l = hl_gauss_loss_fn(
+                    cr_out["v_win_logits"].float(),
+                    ret[idx].clamp(v_win_min_eff, v_win_max_eff),
+                    model.training_heads.win_supports,
+                    model.training_heads.win_sigma,
+                )
+                v_l.backward()
+                opt_c.step()
+                steps_fold += 1
+                total_steps += 1
+
+            model.eval()
+            with torch.no_grad():
+                n_pred = int(pred_idx_t.shape[0])
+                for s in range(0, n_pred, 512):
+                    pidx = pred_idx_t[s : s + 512]
+                    l_mb = _resolve_mb_world_len(world_len_t, pidx, l_world_stored)
+                    wrel = _unpack_rel_2bit_varlen_gpu(wrel_p[pidx], l_src=l_world_stored, l_trim=l_mb)
+                    ppo_p = plan_probs_override_t[pidx] if plan_probs_override_t is not None else None
+                    H_w, mem_n, _ = model.encode_world(
+                        wf[pidx, :l_mb].float(), wt[pidx, :l_mb], wm[pidx, :l_mb], wqr[pidx, :l_mb],
+                        world_rel=wrel, mem_prev=mp[pidx].float(), map_w=map_w,
+                        plan_probs_override=ppo_p, use_sdpa=True,
+                    )
+                    oof_old_val[pidx] = model.compute_critic_and_aux(
+                        H_w, wm[pidx, :l_mb], mem_n, rl_critic_only=True,
+                        world_summary=getattr(model, "_last_pma_summary", None),
+                    )["v_win"].float()
+    finally:
+        model.training_heads.load_state_dict({k: v.to(dev) for k, v in orig_th_state.items()})
+        model.eval()
+
+    return oof_old_val, {
+        "mode": "oof_2fold_cold_start",
+        "ran": True,
+        "n_train_episodes": int(uniq_tr_eps.size),
+        "fold0_episodes": int(len(fold0_eps)),
+        "fold1_episodes": int(uniq_tr_eps.size - len(fold0_eps)),
+        "total_steps": int(total_steps),
+    }
 
 
 def critic_sidecar_path(cvfc_path: Union[str, Path]) -> Path:
@@ -3418,11 +3832,14 @@ def unroll_bptt_chunk_minibatch(
     dec_idx_list: List[Any] = []
     h_w_list: List[Any] = []
     mem_n_list: List[Any] = []
+    mem_in_list: List[Any] = []
     pma_list: List[Any] = []
     plan_lg_list: List[Any] = []
     mem_drift_sum = 0.0
     mem_drift_cnt = 0
+    mem_gap_resync_cnt = 0
     mem_state_post_burn_in: Optional[Any] = None
+    prev_valid_turn = np.full((b_c,), -1, dtype=np.int64)
 
     for t in range(window_len):
         if t == burn_in:
@@ -3446,6 +3863,20 @@ def unroll_bptt_chunk_minibatch(
                 reset_pos_t,
                 torch.zeros((int(t0_local.size), d_mem), device=dev, dtype=mem_state.dtype),
             )
+
+        # Turn-gap resync: when subsampling skipped intermediate turns (cur_turn > prev_turn + 1),
+        # C++ stepped mem_gru on unrecorded turns — cleanly resync to stored mp[anchor_dec] so
+        # mem_state never drifts across missing turns!
+        prev_t_np = prev_valid_turn[valid_pos_np]
+        gap_local = np.flatnonzero((prev_t_np >= 0) & (turns_t_np > (prev_t_np + 1)) & (turns_t_np != 0))
+        if gap_local.size > 0:
+            gap_pos_t = torch.from_numpy(valid_pos_np[gap_local].astype(np.int64, copy=False)).to(dev)
+            gap_anc_dec_np = anchor_decision_idx[valid_cids_np[gap_local], t]
+            gap_anc_dec_t = torch.from_numpy(gap_anc_dec_np.astype(np.int64, copy=False)).to(dev)
+            gap_mem_t = mp.index_select(0, gap_anc_dec_t).detach().to(dtype=mem_state.dtype)
+            mem_state = mem_state.index_copy(0, gap_pos_t, gap_mem_t)
+            mem_gap_resync_cnt += int(gap_local.size)
+        prev_valid_turn[valid_pos_np] = turns_t_np
 
         valid_pos_t = torch.from_numpy(valid_pos_np.astype(np.int64, copy=False)).to(dev)
 
@@ -3546,6 +3977,7 @@ def unroll_bptt_chunk_minibatch(
         dec_idx_list.append(dec_idx_t)
         h_w_list.append(H_w_t)
         mem_n_list.append(mem_n_t)
+        mem_in_list.append(mem_in_t)
         pma_list.append(getattr(model, "_last_pma_summary", None))
         plan_lg_list.append(getattr(model, "_last_plan_logits", None))
 
@@ -3562,12 +3994,18 @@ def unroll_bptt_chunk_minibatch(
     idx_out = torch.cat(dec_idx_list, dim=0)
     h_w_out = torch.cat(h_w_list, dim=0)
     mem_n_out = torch.cat(mem_n_list, dim=0)
+    mem_in_out = torch.cat(mem_in_list, dim=0)
+    mp_active_f = mp.index_select(0, idx_out).detach().float()
+    mem_drift_mse = ((mem_in_out.float() - mp_active_f) ** 2).mean()
     ws_pma_out = torch.cat(pma_list, dim=0) if all(x is not None for x in pma_list) else None
     plan_lg_out = torch.cat(plan_lg_list, dim=0) if all(x is not None for x in plan_lg_list) else None
     return {
         "idx": idx_out,
         "H_w": h_w_out,
         "mem_n": mem_n_out,
+        "mem_in": mem_in_out,
+        "mem_drift_mse": mem_drift_mse,
+        "mem_gap_resync_cnt": mem_gap_resync_cnt,
         "ws_pma": ws_pma_out,
         "plan_logits": plan_lg_out,
         "l_world": l_active_mb,
@@ -3815,28 +4253,37 @@ def cmd_train(args: argparse.Namespace) -> int:
         has_behavior_temp = bool(bt_valid.any())
         behavior_temp_mean = float(bt_clean.mean()) if N > 0 else 1.0
 
-    # Map-grouped (by seed) train/val split BEFORE critic warm-fit so ZERO val maps leak into critic fitting
+    # Map-grouped (by seed), outcome-stratified train/val split BEFORE critic warm-fit (ZERO val map leak!)
     val_frac = float(getattr(args, "val_frac", 0.0))
     train_idx_t = torch.arange(N, dtype=torch.long, device=dev)
     val_idx_t: Optional[torch.Tensor] = None
+    outcome_key_early = next((k for k in ("official_outcome", "outcome", "won") if k in data), None)
+    val_split_info: Dict[str, Any] = {
+        "val_n_seeds": 0,
+        "train_n_seeds": int(np.unique(data["seed"]).size) if "seed" in data else N,
+        "val_pos_seeds": 0,
+        "val_neg_seeds": 0,
+        "stratified": False,
+    }
     if 0.0 < val_frac < 0.5:
         seeds_np = data["seed"].astype(np.int64, copy=False) if "seed" in data else np.arange(N, dtype=np.int64)
-        uniq_seeds = np.unique(seeds_np)
-        if len(uniq_seeds) >= 5:
-            rng_sp = np.random.default_rng(int(args.seed) + 9973)
-            n_val_s = max(1, int(round(len(uniq_seeds) * val_frac)))
-            val_seeds = set(rng_sp.choice(uniq_seeds, size=n_val_s, replace=False).tolist())
-            val_mask_np = np.isin(seeds_np, list(val_seeds))
-            tr_np = np.nonzero(~val_mask_np)[0]
-            va_np = np.nonzero(val_mask_np)[0]
-            if len(tr_np) >= 64 and len(va_np) >= 32:
-                train_idx_t = torch.from_numpy(tr_np.astype(np.int64)).to(dev)
-                val_idx_t = torch.from_numpy(va_np.astype(np.int64)).to(dev)
-                print(
-                    f"[bnw-rl-train] Map-grouped split: train={len(tr_np)} ({len(uniq_seeds)-n_val_s} seeds), "
-                    f"val={len(va_np)} ({n_val_s} held-out seeds)",
-                    flush=True,
-                )
+        tr_np, va_np, val_split_info = build_stratified_seed_val_split(
+            seeds_np,
+            val_frac=val_frac,
+            rng_seed=int(args.seed),
+            official_outcome=(data[outcome_key_early] if outcome_key_early is not None else None),
+            returns=data["returns"],
+        )
+        if int(va_np.size) > 0:
+            train_idx_t = torch.from_numpy(tr_np.astype(np.int64)).to(dev)
+            val_idx_t = torch.from_numpy(va_np.astype(np.int64)).to(dev)
+            print(
+                f"[bnw-rl-train] Stratified map-grouped split: train={len(tr_np)} "
+                f"({val_split_info['train_n_seeds']} seeds), val={len(va_np)} "
+                f"({val_split_info['val_n_seeds']} seeds: pos={val_split_info['val_pos_seeds']}, "
+                f"neg={val_split_info['val_neg_seeds']}, stratified={val_split_info['stratified']})",
+                flush=True,
+            )
 
     plan_pg_coef = float(getattr(args, "plan_pg_coef", 0.0))
     plan_pg_active = (plan_pg_coef > 0.0) and (not args.freeze_backbone)
@@ -4022,72 +4469,56 @@ def cmd_train(args: argparse.Namespace) -> int:
         flush=True,
     )
 
-    # Warm-fit critic head for 1 quick epoch STRICTLY on train_idx_t (ZERO val_idx_t leak!)
-    critic_params = [p for p in model.training_heads.parameters() if p.requires_grad]
-    if critic_params:
-        warm_lr = 2e-4 if critic_sidecar_info.get("loaded") else 5e-4
-        opt_c = torch.optim.AdamW(critic_params, lr=warm_lr, weight_decay=1e-4, fused=(dev.type == "cuda"))
-        model.train()
-        warm_batches = build_length_bucketed_minibatches(
-            train_idx_t, world_len_t, l_world_stored, args.minibatch_size
+    # Leak-free critic baseline for GAE `old_val`:
+    #   - Sidecar loaded (iter >= 2): SKIP pre-GAE warm-fit completely so pre-update critic
+    #     has ZERO in-sample exposure to this batch's outcomes!
+    #   - Cold start (iter 1, no sidecar): 2-fold out-of-fold episode-grouped regularized warm-fit
+    #     so fold A's `old_val` is predicted ONLY by fold B's critic (ZERO in-sample memorization leak!).
+    if "episode_id" in data:
+        ep_ids_all_np = data["episode_id"].astype(np.int64, copy=False)
+    else:
+        ep_ids_all_np = (
+            data["diff_id"].astype(np.int64, copy=False) * 100_000_000
+            + data["seed"].astype(np.int64, copy=False)
         )
-        for idx in warm_batches:
-            opt_c.zero_grad(set_to_none=True)
-            l_mb = _resolve_mb_world_len(world_len_t, idx, l_world_stored)
-            wrel = _unpack_rel_2bit_varlen_gpu(wrel_p[idx], l_src=l_world_stored, l_trim=l_mb)
-            ppo_idx = plan_probs_override_t[idx] if plan_probs_override_t is not None else None
-            with torch.no_grad():
-                with _autocast_ctx(dev, use_bf16):
-                    H_w, mem_n, _ = model.encode_world(
-                        wf[idx, :l_mb], wt[idx, :l_mb], wm[idx, :l_mb], wqr[idx, :l_mb],
-                        world_rel=wrel, mem_prev=mp[idx], map_w=map_w,
-                        plan_probs_override=ppo_idx, use_sdpa=True,
-                    )
-                    ws_pma = getattr(model, "_last_pma_summary", None)
-            cr_out = model.compute_critic_and_aux(
-                H_w.detach().float(), wm[idx, :l_mb], mem_n.detach().float(),
-                grad_scale_factor=0.0, rl_critic_only=True,
-                world_summary=(ws_pma.detach().float() if ws_pma is not None else None),
-            )
-            v_l = hl_gauss_loss(
-                cr_out["v_win_logits"].float(),
-                ret[idx].clamp(v_win_min_eff, v_win_max_eff),
-                model.training_heads.win_supports,
-                model.training_heads.win_sigma,
-            )
-            v_l.backward()
-            opt_c.step()
-
-        model.eval()
-        with torch.no_grad():
-            for s in range(0, N, 512):
-                e = min(N, s + 512)
-                sl = slice(s, e)
-                l_mb = _resolve_mb_world_len(world_len_t, sl, l_world_stored)
-                wrel = _unpack_rel_2bit_varlen_gpu(wrel_p[sl], l_src=l_world_stored, l_trim=l_mb)
-                ppo_se = plan_probs_override_t[sl] if plan_probs_override_t is not None else None
-                H_w, mem_n, _ = model.encode_world(
-                    wf[sl, :l_mb].float(), wt[sl, :l_mb], wm[sl, :l_mb], wqr[sl, :l_mb],
-                    world_rel=wrel, mem_prev=mp[sl].float(), map_w=map_w,
-                    plan_probs_override=ppo_se, use_sdpa=True,
-                )
-                old_val[sl] = model.compute_critic_and_aux(
-                    H_w, wm[sl, :l_mb], mem_n, rl_critic_only=True,
-                    world_summary=getattr(model, "_last_pma_summary", None),
-                )["v_win"].float()
+    if critic_sidecar_info.get("loaded"):
+        critic_warmfit_mode = "skipped_sidecar_loaded"
+        critic_warmfit_info: Dict[str, Any] = {"mode": critic_warmfit_mode, "ran": False}
+    else:
+        critic_warmfit_mode = "oof_2fold_cold_start"
+        old_val, critic_warmfit_info = run_oof_cold_start_critic_warmfit(
+            model,
+            train_idx_t,
+            ep_ids_all_np,
+            old_val,
+            ret,
+            v_win_min_eff=v_win_min_eff,
+            v_win_max_eff=v_win_max_eff,
+            wf=wf,
+            wt=wt,
+            wm=wm,
+            wqr=wqr,
+            wrel_p=wrel_p,
+            mp=mp,
+            plan_probs_override_t=plan_probs_override_t,
+            world_len_t=world_len_t,
+            l_world_stored=l_world_stored,
+            map_w=map_w,
+            minibatch_size=args.minibatch_size,
+            dev=dev,
+            use_bf16=use_bf16,
+            autocast_ctx_fn=_autocast_ctx,
+            hl_gauss_loss_fn=hl_gauss_loss,
+            rng_seed=int(args.seed),
+        )
+    print(f"[bnw-rl-train] critic_warmfit={critic_warmfit_info}", flush=True)
 
     # Per-turn GAE(lambda) when `turn_reward` & `done` exist (gamma=0.9985, lam=0.95 via rl_methodology_fixes),
     # with clean fallback to legacy `returns - old_val` for older return-only `.npz` batches.
     gamma_turn_eff = float(getattr(args, "gamma_turn", DEFAULT_GAMMA_TURN))
     gae_lambda_eff = float(getattr(args, "gae_lambda", DEFAULT_GAE_LAMBDA))
     if ("turn_reward" in data) and ("done" in data) and ("turn" in data):
-        if "episode_id" in data:
-            ep_ids_np = data["episode_id"].astype(np.int64, copy=False)
-        else:
-            ep_ids_np = (
-                data["diff_id"].astype(np.int64, copy=False) * 100_000_000
-                + data["seed"].astype(np.int64, copy=False)
-            )
+        ep_ids_np = ep_ids_all_np
         gae_adv_t, gae_ret_t = compute_decision_level_turn_gae(
             torch.from_numpy(data["turn_reward"].astype(np.float32, copy=False)).to(dev),
             old_val,
@@ -4105,32 +4536,29 @@ def cmd_train(args: argparse.Namespace) -> int:
         raw_adv = ret - old_val
         adv_mode = "legacy_mc_return"
 
-    # Per-seed CRN GRPO advantage normalization when multiple rollouts exist per (diff, seed),
-    # falling back to per-difficulty normalization otherwise! Eliminates 100% of map-spawn variance!
+    # Multi-episode CRN GRPO advantage normalization with per-difficulty fallback for single-episode seeds
+    # (prevents single-episode `(diff, seed)` groups from normalizing win/loss against themselves!).
     seed_t = torch.from_numpy(data["seed"].astype(np.int64, copy=False)).to(dev)
-    adv = torch.zeros_like(raw_adv)
-    if args.crn_grpo:
-        group_key = diff_id * 100_000_000 + seed_t
-        uniq_g = torch.unique(group_key)
-        for gk in uniq_g.tolist():
-            m_g = group_key == int(gk)
-            if int(m_g.sum().item()) >= 32:
-                r_g = ret[m_g]
-                a_g = raw_adv[m_g]
-                grpo_g = (r_g - r_g.mean()) / (r_g.std() + 0.10)
-                crit_g = (a_g - a_g.mean()) / (a_g.std() + 1e-6)
-                adv[m_g] = 0.65 * grpo_g + 0.35 * crit_g
-            else:
-                adv[m_g] = (raw_adv[m_g] - raw_adv.mean()) / (raw_adv.std() + 1e-6)
-    else:
-        for did_v in torch.unique(diff_id).tolist():
-            m_d = diff_id == int(did_v)
-            if int(m_d.sum().item()) >= 16:
-                a_d = raw_adv[m_d]
-                adv[m_d] = (a_d - a_d.mean()) / (a_d.std() + 1e-6)
-            else:
-                adv[m_d] = (raw_adv[m_d] - raw_adv.mean()) / (raw_adv.std() + 1e-6)
-    adv = adv.clamp(-4.0, 4.0)
+    ep_id_t: Optional[torch.Tensor] = (
+        torch.from_numpy(data["episode_id"].astype(np.int64, copy=False)).to(dev)
+        if "episode_id" in data
+        else None
+    )
+    done_adv_t: Optional[torch.Tensor] = (
+        torch.from_numpy(data["done"].astype(np.bool_, copy=False)).to(dev)
+        if "done" in data
+        else None
+    )
+    adv, adv_norm_stats = compute_normalized_advantages(
+        raw_adv,
+        ret,
+        diff_id,
+        seed_t,
+        ep_id_t,
+        crn_grpo=bool(args.crn_grpo),
+        done_t=done_adv_t,
+    )
+    print(f"[bnw-rl-train] advantage_norm={adv_norm_stats}", flush=True)
 
     # Optional SMDP option-level [PLAN] returns & revision-boundary masking (--plan-pg-smdp)
     plan_opt_adv: Optional[torch.Tensor] = None
@@ -4293,8 +4721,20 @@ def cmd_train(args: argparse.Namespace) -> int:
         )
         plan_soft_tgt_t = torch.from_numpy(plan_soft_np.astype(np.float32, copy=False)).to(dev)
 
-    trainable = [p for p in model.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=1e-4, eps=1e-5, fused=(dev.type == "cuda"))
+    bptt_len = int(getattr(args, "bptt_len", DEFAULT_BPTT_LEN))
+    bptt_burn_in = int(getattr(args, "bptt_burn_in", DEFAULT_BPTT_BURN_IN))
+    mem_drift_coef = max(0.0, float(getattr(args, "mem_drift_coef", DEFAULT_MEM_DRIFT_COEF)))
+    if bptt_len < 1:
+        raise ValueError(f"--bptt-len must be >= 1, got {bptt_len}")
+    if bptt_burn_in < 0:
+        raise ValueError(f"--bptt-burn-in must be >= 0, got {bptt_burn_in}")
+
+    param_groups, trainable, opt_lr_info = build_ppo_optimizer_param_groups(
+        model,
+        base_lr=float(args.lr),
+        bptt_len=bptt_len,
+    )
+    opt = torch.optim.AdamW(param_groups, lr=args.lr, eps=1e-5, fused=(dev.type == "cuda"))
 
     run_id, trace_id = _resolve_run_trace_context(getattr(args, "run_id", ""))
     unique_decisions = count_unique_decisions(data)
@@ -4343,25 +4783,18 @@ def cmd_train(args: argparse.Namespace) -> int:
     # Peaceful KL anchor subsystems (SUB 1=PROD, 3=CITY_PURCHASE, 8=TRADE_ROUTE, 11=UNIT_ORDER, 12=DIPLOMACY_PROACTIVE)
     econ_anchor_mask = torch.from_numpy(build_peace_kl_anchor_mask(bm.N_SUBSYSTEMS)).to(device=dev)
 
-    bptt_len = int(getattr(args, "bptt_len", DEFAULT_BPTT_LEN))
-    bptt_burn_in = int(getattr(args, "bptt_burn_in", DEFAULT_BPTT_BURN_IN))
-    if bptt_len < 1:
-        raise ValueError(f"--bptt-len must be >= 1, got {bptt_len}")
-    if bptt_burn_in < 0:
-        raise ValueError(f"--bptt-burn-in must be >= 0, got {bptt_burn_in}")
-
     bptt_chunks: Optional[Dict[str, Any]] = None
     bptt_chunk_buckets: Optional[np.ndarray] = None
     n_bptt_chunks = 0
+    bptt_ep_all: Optional[np.ndarray] = None
+    bptt_turn_all: Optional[np.ndarray] = None
+    step0_bptt_approx_kl: Optional[float] = None
+    step0_bptt_mem_drift: Optional[float] = None
+    bptt_mean_turns_per_chunk: Optional[float] = None
+    bptt_mean_decisions_per_chunk: Optional[float] = None
     if bptt_len > 1 and int(train_idx_t.shape[0]) > 0:
         train_idx_np = train_idx_t.detach().cpu().numpy()
-        if "episode_id" in data:
-            bptt_ep_all = data["episode_id"].astype(np.int64, copy=False)
-        else:
-            bptt_ep_all = (
-                data["diff_id"].astype(np.int64, copy=False) * 100_000_000
-                + data["seed"].astype(np.int64, copy=False)
-            )
+        bptt_ep_all = ep_ids_all_np
         bptt_turn_all = (
             data["turn"].astype(np.int64, copy=False)
             if "turn" in data
@@ -4382,10 +4815,61 @@ def cmd_train(args: argparse.Namespace) -> int:
         )
         n_bptt_chunks = int(bptt_chunks["n_chunks"])
         bptt_chunk_buckets = compute_bptt_chunk_world_buckets(bptt_chunks, world_len_t, l_world_stored)
+        if n_bptt_chunks > 0:
+            bptt_mean_turns_per_chunk = round(float(bptt_chunks["active_mask"].sum()) / float(n_bptt_chunks), 3)
+            bptt_mean_decisions_per_chunk = round(
+                float(bptt_chunks["n_active_decisions"]) / float(n_bptt_chunks), 3
+            )
+            # Pre-update Step-0 recurrent replay parity check (verifies BPTT unroll reproduces behavior policy!)
+            model.eval()
+            with torch.no_grad():
+                probe_cids = np.arange(min(32, n_bptt_chunks), dtype=np.int64)
+                probe_out = unroll_bptt_chunk_minibatch(
+                    model,
+                    bptt_chunks,
+                    probe_cids,
+                    wf=wf,
+                    wt=wt,
+                    wm=wm,
+                    wqr=wqr,
+                    wrel_p=wrel_p,
+                    mp=mp,
+                    plan_probs_override_t=plan_probs_override_t,
+                    map_w=map_w,
+                    dev=dev,
+                    use_bf16=use_bf16,
+                    freeze_backbone=True,
+                    unpack_rel_fn=_unpack_rel_2bit_gpu,
+                    autocast_ctx_fn=_autocast_ctx,
+                    world_len=world_len_t,
+                    l_stored=l_world_stored,
+                )
+                p_idx = probe_out["idx"]
+                p_l = int(probe_out["l_world"])
+                with _autocast_ctx(dev, use_bf16):
+                    p_lg = model.score_actions(
+                        probe_out["H_w"], wm[p_idx, :p_l], wqr[p_idx, :p_l], af[p_idx], aqr[p_idx], sid[p_idx],
+                        cf[p_idx], cv[p_idx], cp[p_idx], cr[p_idx], cm[p_idx], map_w=map_w, use_sdpa=True,
+                    )
+                p_bt = behavior_temp_t[p_idx] if behavior_temp_t is not None else None
+                p_lp_beh = compute_behavior_log_probs(p_lg.float(), cm[p_idx], act[p_idx], p_bt)
+                p_is = compute_clipped_is_ratio(
+                    p_lp_beh,
+                    old_lp[p_idx],
+                    clip_eps=float(args.clip_eps),
+                    rho_bar=eff_rho_bar_init,
+                )
+                step0_bptt_approx_kl = round(float(((p_is["ratio"] - 1.0) - p_is["log_ratio"]).mean().item()), 6)
+                step0_bptt_mem_drift = round(
+                    float(probe_out["mem_drift_sum"]) / float(max(1, int(probe_out["mem_drift_cnt"]))), 6
+                )
         print(
             f"[bnw-rl-train] Recurrent BPTT enabled: bptt_len={bptt_len}, burn_in={bptt_burn_in}, "
             f"n_chunks={n_bptt_chunks}, n_turns={bptt_chunks['n_unique_turns']}, "
-            f"n_active_decisions={bptt_chunks['n_active_decisions']}"
+            f"n_active_decisions={bptt_chunks['n_active_decisions']}, "
+            f"mean_turns_per_chunk={bptt_mean_turns_per_chunk}, "
+            f"mean_decs_per_chunk={bptt_mean_decisions_per_chunk}, "
+            f"step0_bptt_approx_kl={step0_bptt_approx_kl}, step0_bptt_mem_drift={step0_bptt_mem_drift}"
             + (f", length_bucketed=True" if bptt_chunk_buckets is not None else ""),
             flush=True,
         )
@@ -4568,6 +5052,8 @@ def cmd_train(args: argparse.Namespace) -> int:
                         model.training_heads.win_sigma,
                     )
                     loss = pg_loss + float(args.vf_coef) * v_loss - float(args.ent_coef) * ent
+                    if use_bptt_loop and mem_drift_coef > 0.0 and "mem_drift_mse" in bptt_out:
+                        loss = loss + mem_drift_coef * bptt_out["mem_drift_mse"]
                     if cap_risk_active and cap_risk_label_t is not None and cap_risk_valid_t is not None:
                         cap_lg = cr_out["cap_risk_20t_logit"].float()
                         cap_loss = compute_masked_cap_risk_bce_loss(
@@ -5020,28 +5506,104 @@ def cmd_train(args: argparse.Namespace) -> int:
         v_plan_loss_sum, v_plan_ent_sum, v_plan_dead_sum, v_plan_ok, v_plan_n = 0.0, 0.0, 0.0, 0, 0
         v_plan_sp_acc: Optional[float] = None
         val_idx_eval = sort_val_indices_by_cf_group(val_idx_t, cf_group_id)
+        val_bptt_unrolled = False
+        val_bptt_chunks: Optional[Dict[str, Any]] = None
+        val_bptt_batches: List[np.ndarray] = []
+        if bptt_len > 1 and bptt_ep_all is not None and bptt_turn_all is not None:
+            val_idx_np = val_idx_t.detach().cpu().numpy()
+            val_dec_order = (
+                data["decision_id"].astype(np.int64, copy=False)[val_idx_np]
+                if "decision_id" in data
+                else None
+            )
+            val_bptt_chunks = build_recurrent_turn_chunks(
+                bptt_ep_all[val_idx_np],
+                bptt_turn_all[val_idx_np],
+                val_idx_np,
+                bptt_len=bptt_len,
+                burn_in=bptt_burn_in,
+                decision_order=val_dec_order,
+            )
+            if int(val_bptt_chunks["n_chunks"]) > 0:
+                val_bptt_buckets = compute_bptt_chunk_world_buckets(
+                    val_bptt_chunks, world_len_t, l_world_stored
+                )
+                val_bptt_batches = build_length_bucketed_bptt_minibatches(
+                    val_bptt_chunks["chunk_active_dec_counts"],
+                    val_bptt_buckets,
+                    args.minibatch_size,
+                )
+                val_bptt_unrolled = bool(val_bptt_batches)
+
         with torch.no_grad():
-            for s in range(0, int(val_idx_eval.shape[0]), args.minibatch_size):
-                vidx = val_idx_eval[s : s + args.minibatch_size]
-                l_mb = _resolve_mb_world_len(world_len_t, vidx, l_world_stored)
-                wrel = _unpack_rel_2bit_varlen_gpu(wrel_p[vidx], l_src=l_world_stored, l_trim=l_mb)
-                ppo_vidx = plan_probs_override_t[vidx] if plan_probs_override_t is not None else None
-                with _autocast_ctx(dev, use_bf16):
-                    H_w, mem_n, _ = model.encode_world(
-                        wf[vidx, :l_mb], wt[vidx, :l_mb], wm[vidx, :l_mb], wqr[vidx, :l_mb],
-                        world_rel=wrel, mem_prev=mp[vidx], map_w=map_w,
-                        plan_probs_override=ppo_vidx, use_sdpa=True,
+            val_iter = (
+                val_bptt_batches
+                if val_bptt_unrolled
+                else [
+                    val_idx_eval[s : s + args.minibatch_size]
+                    for s in range(0, int(val_idx_eval.shape[0]), args.minibatch_size)
+                ]
+            )
+            for v_item in val_iter:
+                if val_bptt_unrolled:
+                    assert val_bptt_chunks is not None
+                    v_bptt_out = unroll_bptt_chunk_minibatch(
+                        model,
+                        val_bptt_chunks,
+                        v_item,
+                        wf=wf,
+                        wt=wt,
+                        wm=wm,
+                        wqr=wqr,
+                        wrel_p=wrel_p,
+                        mp=mp,
+                        plan_probs_override_t=plan_probs_override_t,
+                        map_w=map_w,
+                        dev=dev,
+                        use_bf16=use_bf16,
+                        freeze_backbone=True,
+                        unpack_rel_fn=_unpack_rel_2bit_gpu,
+                        autocast_ctx_fn=_autocast_ctx,
+                        world_len=world_len_t,
+                        l_stored=l_world_stored,
                     )
-                    v_plan_logits = getattr(model, "_last_plan_logits", None)
-                    lg = model.score_actions(
-                        H_w, wm[vidx, :l_mb], wqr[vidx, :l_mb], af[vidx], aqr[vidx], sid[vidx],
-                        cf[vidx], cv[vidx], cp[vidx], cr[vidx], cm[vidx], map_w=map_w, use_sdpa=True,
-                    )
-                    cr_out = model.compute_critic_and_aux(
-                        H_w, wm[vidx, :l_mb], mem_n, rl_critic_only=True,
-                        include_cap_risk=(cap_risk_label_t is not None and cap_risk_valid_t is not None),
-                        world_summary=getattr(model, "_last_pma_summary", None),
-                    )
+                    vidx = v_bptt_out["idx"]
+                    H_w = v_bptt_out["H_w"]
+                    mem_n = v_bptt_out["mem_n"]
+                    v_plan_logits = v_bptt_out["plan_logits"]
+                    v_ws_pma = v_bptt_out["ws_pma"]
+                    l_mb = int(v_bptt_out["l_world"])
+                    with _autocast_ctx(dev, use_bf16):
+                        lg = model.score_actions(
+                            H_w, wm[vidx, :l_mb], wqr[vidx, :l_mb], af[vidx], aqr[vidx], sid[vidx],
+                            cf[vidx], cv[vidx], cp[vidx], cr[vidx], cm[vidx], map_w=map_w, use_sdpa=True,
+                        )
+                        cr_out = model.compute_critic_and_aux(
+                            H_w, wm[vidx, :l_mb], mem_n, rl_critic_only=True,
+                            include_cap_risk=(cap_risk_label_t is not None and cap_risk_valid_t is not None),
+                            world_summary=v_ws_pma,
+                        )
+                else:
+                    vidx = v_item
+                    l_mb = _resolve_mb_world_len(world_len_t, vidx, l_world_stored)
+                    wrel = _unpack_rel_2bit_varlen_gpu(wrel_p[vidx], l_src=l_world_stored, l_trim=l_mb)
+                    ppo_vidx = plan_probs_override_t[vidx] if plan_probs_override_t is not None else None
+                    with _autocast_ctx(dev, use_bf16):
+                        H_w, mem_n, _ = model.encode_world(
+                            wf[vidx, :l_mb], wt[vidx, :l_mb], wm[vidx, :l_mb], wqr[vidx, :l_mb],
+                            world_rel=wrel, mem_prev=mp[vidx], map_w=map_w,
+                            plan_probs_override=ppo_vidx, use_sdpa=True,
+                        )
+                        v_plan_logits = getattr(model, "_last_plan_logits", None)
+                        lg = model.score_actions(
+                            H_w, wm[vidx, :l_mb], wqr[vidx, :l_mb], af[vidx], aqr[vidx], sid[vidx],
+                            cf[vidx], cv[vidx], cp[vidx], cr[vidx], cm[vidx], map_w=map_w, use_sdpa=True,
+                        )
+                        cr_out = model.compute_critic_and_aux(
+                            H_w, wm[vidx, :l_mb], mem_n, rl_critic_only=True,
+                            include_cap_risk=(cap_risk_label_t is not None and cap_risk_valid_t is not None),
+                            world_summary=getattr(model, "_last_pma_summary", None),
+                        )
                 v_lg_mb = cr_out["v_win_logits"].float()
                 # Evaluate held-out critic metrics against independent realized MC `mc_returns_t`
                 # (NOT self-referential `gae_ret_t` which mixes in `old_val`!).
@@ -5164,11 +5726,17 @@ def cmd_train(args: argparse.Namespace) -> int:
             v_cm = compute_binary_calibration_metrics(np.concatenate(v_cap_p), np.concatenate(v_cap_l), np.concatenate(v_cap_v))
             if math.isfinite(v_cm["auroc"]):
                 v_cap_auroc = round(float(v_cm["auroc"]), 5)
+        v_preds_cat = np.concatenate(v_preds_val) if v_preds_val else np.empty((0,), dtype=np.float32)
+        v_trues_cat = np.concatenate(v_trues_val) if v_trues_val else np.empty((0,), dtype=np.float32)
         val_ev_val = (
-            round(float(compute_explained_variance(np.concatenate(v_preds_val), np.concatenate(v_trues_val))), 5)
-            if v_preds_val
+            round(float(compute_explained_variance(v_preds_cat, v_trues_cat)), 5)
+            if v_preds_cat.size > 0
             else None
         )
+        val_target_std = round(float(np.std(v_trues_cat)), 5) if v_trues_cat.size > 0 else None
+        val_pred_std = round(float(np.std(v_preds_cat)), 5) if v_preds_cat.size > 0 else None
+        val_idx_np_stat = val_idx_t.detach().cpu().numpy()
+        val_n_episodes = int(np.unique(ep_ids_all_np[val_idx_np_stat]).size) if val_idx_np_stat.size > 0 else 0
         val_v_loss_val = round(float(v_loss_val_sum / float(v_loss_val_cnt)), 5) if v_loss_val_cnt > 0 else None
         val_win_brier_val = (
             round(
@@ -5180,6 +5748,14 @@ def cmd_train(args: argparse.Namespace) -> int:
         )
         offline_val = {
             "n_val": int(val_idx_t.shape[0]),
+            "val_n_seeds": int(val_split_info.get("val_n_seeds", 0)),
+            "val_n_episodes": val_n_episodes,
+            "val_pos_seeds": int(val_split_info.get("val_pos_seeds", 0)),
+            "val_neg_seeds": int(val_split_info.get("val_neg_seeds", 0)),
+            "val_stratified": bool(val_split_info.get("stratified", False)),
+            "val_bptt_unrolled": bool(val_bptt_unrolled),
+            "val_target_std": val_target_std,
+            "val_pred_std": val_pred_std,
             "val_explained_variance": val_ev_val,
             "val_v_loss": val_v_loss_val,
             "val_win_brier": val_win_brier_val,
@@ -5259,6 +5835,17 @@ def cmd_train(args: argparse.Namespace) -> int:
         "behavior_temp_mean": round(float(behavior_temp_mean), 5),
         "step0_approx_kl": round(float(step0_approx_kl), 6),
         "step0_clip_fraction": round(float(step0_clip_fraction), 5),
+        "step0_bptt_approx_kl": step0_bptt_approx_kl,
+        "step0_bptt_mem_drift": step0_bptt_mem_drift,
+        "bptt_mean_turns_per_chunk": bptt_mean_turns_per_chunk,
+        "bptt_mean_decisions_per_chunk": bptt_mean_decisions_per_chunk,
+        "mem_drift_coef": mem_drift_coef,
+        "critic_warmfit_mode": critic_warmfit_mode,
+        "critic_warmfit_info": critic_warmfit_info,
+        "optimizer_lrs": opt_lr_info,
+        "crn_grpo_multi_ep_frac": adv_norm_stats["crn_grpo_multi_ep_frac"],
+        "crn_grpo_multi_ep_groups": adv_norm_stats["crn_grpo_multi_ep_groups"],
+        "crn_grpo_fallback_diff_frac": adv_norm_stats["crn_grpo_fallback_diff_frac"],
         "plan_probs_override_active": bool(plan_probs_override_t is not None),
         "plan_probs_override_frac": round(float(plan_probs_override_frac), 5),
         "v_win_min": round(float(v_win_min_eff), 4),
@@ -5387,6 +5974,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     t.add_argument("--gae-lambda", type=float, default=DEFAULT_GAE_LAMBDA, help="Per-turn GAE(lambda) trace decay when turn_reward & done are present (default 0.95)")
     t.add_argument("--bptt-len", type=int, default=DEFAULT_BPTT_LEN, help="Recurrent BPTT unroll horizon in turns (1=fast single-step default; supports 1, 8, 16, 32)")
     t.add_argument("--bptt-burn-in", type=int, default=DEFAULT_BPTT_BURN_IN, help="R2D2 no-grad burn-in turns before active BPTT window to refresh stale mem_state (default 0; e.g. 4)")
+    t.add_argument("--mem-drift-coef", type=float, default=DEFAULT_MEM_DRIFT_COEF, help="Recurrent state MSE trust-region anchor weight toward stored mem_prev when --bptt-len > 1 (default 0.02; 0.0 disables)")
     t.add_argument("--cap-risk-aux-coef", type=float, default=0.0, help="Weight for training-only right-censored capital_captured_within_20t auxiliary BCE loss (0.0 disables)")
     t.add_argument("--plan-aux-coef", type=float, default=0.0, help="Weight for dead-slot-aligned 7-group [PLAN] soft multi-regime routing aux loss + load-balance regularizer (0.0 disables; recommended 0.08)")
     t.add_argument("--plan-pg-coef", type=float, default=0.0, help="Weight for direct turn-level [PLAN] policy-gradient loss via recurrent_plan.compute_plan_pg_loss (0.0 disables)")

@@ -1491,10 +1491,11 @@ class CurriculumScheduler:
     """
 
     STAGE_ORDER: Tuple[str, ...] = ("prince_king", "king_emperor", "emperor_deity")
-    VALID_STAGES: Tuple[str, ...] = ("prince_king", "king_emperor", "emperor_deity", "all4_balanced")
+    VALID_STAGES: Tuple[str, ...] = ("prince_king", "king_breakthrough", "king_emperor", "emperor_deity", "all4_balanced")
 
     STAGE_TARGET_WEIGHTS: Dict[str, Dict[str, float]] = {
         "prince_king": {"prince": 0.60, "king": 0.40, "emperor": 0.00, "deity": 0.00},
+        "king_breakthrough": {"prince": 0.35, "king": 0.55, "emperor": 0.10, "deity": 0.00},
         "king_emperor": {"prince": 0.20, "king": 0.48, "emperor": 0.32, "deity": 0.00},
         "emperor_deity": {"prince": 0.20, "king": 0.00, "emperor": 0.40, "deity": 0.40},
         "all4_balanced": {"prince": 0.35, "king": 0.25, "emperor": 0.20, "deity": 0.20},
@@ -1512,6 +1513,8 @@ class CurriculumScheduler:
         peaceful_archipelago_floor: float = 0.20,
         prince_to_ke_wr: float = 0.65,
         king_to_ke_wr: float = 0.15,
+        king_breakthrough_to_ke_wr: float = 0.20,
+        king_breakthrough_prince_floor_wr: float = 0.55,
         king_to_ed_wr: float = 0.45,
         emperor_to_ed_wr: float = 0.25,
         demote_prince_wr: float = 0.50,
@@ -1526,6 +1529,8 @@ class CurriculumScheduler:
         self.peaceful_archipelago_floor = floor
         self.prince_to_ke_wr = float(prince_to_ke_wr)
         self.king_to_ke_wr = float(king_to_ke_wr)
+        self.king_breakthrough_to_ke_wr = float(king_breakthrough_to_ke_wr)
+        self.king_breakthrough_prince_floor_wr = float(king_breakthrough_prince_floor_wr)
         self.king_to_ed_wr = float(king_to_ed_wr)
         self.emperor_to_ed_wr = float(emperor_to_ed_wr)
         self.demote_prince_wr = float(demote_prince_wr)
@@ -1633,6 +1638,17 @@ class CurriculumScheduler:
                 and k_wr is not None
                 and p_wr >= self.prince_to_ke_wr - 1e-9
                 and k_wr >= self.king_to_ke_wr - 1e-9
+            ):
+                self.stage = "king_emperor"
+                direction = "promote"
+        elif self.stage == "king_breakthrough":
+            if p_wr is not None and p_wr < self.demote_prince_wr - 1e-9:
+                self.stage = "prince_king"
+                direction = "demote"
+            elif (
+                k_wr is not None
+                and k_wr >= self.king_breakthrough_to_ke_wr - 1e-9
+                and (p_wr is None or p_wr >= self.king_breakthrough_prince_floor_wr - 1e-9)
             ):
                 self.stage = "king_emperor"
                 direction = "promote"
@@ -1757,6 +1773,7 @@ class KillSwitchThresholds:
     min_policy_entropy: float = 0.25
     max_prince_wr_drop_pp: float = 8.0
     min_archipelago_wr_ratio: float = 0.70
+    min_rollout_z_score: float = 2.33
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1780,11 +1797,15 @@ class OnlineTelemetry:
     rolling_wr: Optional[float] = None
     prince_wr: Optional[float] = None
     baseline_prince_wr: Optional[float] = None
+    prince_games: Optional[int] = None
+    baseline_prince_games: Optional[int] = None
     king_wr: Optional[float] = None
     emperor_wr: Optional[float] = None
     deity_wr: Optional[float] = None
     archipelago_wr: Optional[float] = None
     baseline_archipelago_wr: Optional[float] = None
+    archipelago_games: Optional[int] = None
+    baseline_archipelago_games: Optional[int] = None
     bankrupt_turns: Optional[float] = None
     baseline_bankrupt_turns: Optional[float] = None
     val_loss: Optional[float] = None
@@ -1820,6 +1841,16 @@ def _extract_metric(
     return getattr(telemetry, key, default)
 
 
+def _coerce_positive_int(val: Any) -> Optional[int]:
+    if val is None:
+        return None
+    try:
+        iv = int(val)
+    except (TypeError, ValueError):
+        return None
+    return iv if iv > 0 else None
+
+
 def evaluate_inner_kill_switch(
     telemetry: Union[OnlineTelemetry, Mapping[str, Any]],
     *,
@@ -1828,22 +1859,29 @@ def evaluate_inner_kill_switch(
     baseline_t100_cities: Optional[float] = None,
     baseline_prince_wr: Optional[float] = None,
     baseline_archipelago_wr: Optional[float] = None,
+    baseline_prince_games: Optional[int] = None,
+    baseline_archipelago_games: Optional[int] = None,
     iteration: Optional[int] = None,
+    skip_rollout_regression_checks: bool = False,
 ) -> KillSwitchResult:
     """Evaluate hard online kill-switches for moving-anchor advancement vs 1-step rollback.
 
     Attribution semantics:
-      - On `iteration == 1`, rollout telemetry (`dow_rate`, `t100_cities`, `bankrupt_turns_delta`,
-        `prince_wr_drop_pp`, `archipelago_wr_ratio`) was collected by the frozen starting anchor
-        `pi_0`, NOT by the newly trained candidate `pi_1`. Therefore iter 1 ONLY enforces rollout
-        `cp_leak == 0` plus post-update learner metrics (`val_max_sub_kl`, `cum_kl_from_pi0`,
-        `policy_entropy`) and finite (non-NaN/Inf) telemetry checks.
-      - On `iteration >= 2` (or direct calls with `iteration is None`), enforces all rollout and
-        learner limits, using `effective_min_t100_cities = min(thresholds.min_t100_cities, baseline_t100_cities - 0.35)`
-        when `baseline_t100_cities` is finite so a low-baseline anchor holding steady does not
-        auto-rollback while real regressions (>0.35 cities) still trip. Missing `t100_cities`
-        when `games_completed > 0` on `iteration >= 2` is recorded as a telemetry warning/failure
-        rather than silently defaulting to `4.0`.
+      - On `iteration == 1` or when `skip_rollout_regression_checks=True` (e.g. streaming mode
+        immediately following a rollback, where collected rollouts came from the already-safe
+        rolled-back checkpoint rather than the newly trained candidate), rollout regression checks
+        (`dow_rate`, `t100_cities`, `t100_cities_delta`, `bankrupt_turns_delta`,
+        `prince_wr_drop_pp`, `archipelago_wr_ratio`) are skipped while strictly enforcing rollout
+        `cp_leak == 0`, post-update learner metrics (`val_max_sub_kl`, `cum_kl_from_pi0`,
+        `policy_entropy`), and finite (non-NaN/Inf) telemetry checks.
+      - On `iteration >= 2` (or direct calls with `iteration is None`) with
+        `skip_rollout_regression_checks=False`, enforces all rollout and learner limits. When
+        sample counts (`prince_games`/`baseline_prince_games` or `archipelago_games`/
+        `baseline_archipelago_games`) are provided, rollout proportion/mean regressions
+        (`prince_wr_drop_pp`, `archipelago_wr_ratio`, `t100_cities_delta`) additionally require
+        one-sided statistical significance `z >= thresholds.min_rollout_z_score` (default 2.33,
+        p < 0.01) to prevent small-sample binomial rollbacks; when counts are omitted, legacy
+        threshold behavior is preserved verbatim.
     """
     reasons: List[str] = []
     snapshot: Dict[str, Any] = {}
@@ -1851,8 +1889,32 @@ def evaluate_inner_kill_switch(
 
     is_iter1 = iteration is not None and int(iteration) == 1
     is_iter2_plus = iteration is not None and int(iteration) >= 2
+    skip_rollout = bool(is_iter1 or skip_rollout_regression_checks)
     if is_iter1:
         snapshot["iter1_rollout_attribution_skipped"] = True
+    if skip_rollout_regression_checks:
+        snapshot["post_rollback_rollout_attribution_skipped"] = True
+
+    n_prince_cur = _coerce_positive_int(_extract_metric(telemetry, "prince_games", None))
+    n_prince_base = _coerce_positive_int(
+        baseline_prince_games
+        if baseline_prince_games is not None
+        else _extract_metric(telemetry, "baseline_prince_games", None)
+    )
+    n_arch_cur = _coerce_positive_int(_extract_metric(telemetry, "archipelago_games", None))
+    n_arch_base = _coerce_positive_int(
+        baseline_archipelago_games
+        if baseline_archipelago_games is not None
+        else _extract_metric(telemetry, "baseline_archipelago_games", None)
+    )
+    if n_prince_cur is not None:
+        snapshot["prince_games"] = n_prince_cur
+    if n_prince_base is not None:
+        snapshot["baseline_prince_games"] = n_prince_base
+    if n_arch_cur is not None:
+        snapshot["archipelago_games"] = n_arch_cur
+    if n_arch_base is not None:
+        snapshot["baseline_archipelago_games"] = n_arch_base
 
     cp_leak_raw = _extract_metric(telemetry, "cp_leak", 0)
     if cp_leak_raw is not None:
@@ -1867,7 +1929,7 @@ def evaluate_inner_kill_switch(
         snapshot["dow_rate"] = dow_rate
         if not math.isfinite(dow_rate):
             reasons.append("non_finite_dow_rate")
-        elif (not is_iter1) and dow_rate > thresholds.max_dow_rate:
+        elif (not skip_rollout) and dow_rate > thresholds.max_dow_rate:
             reasons.append(f"dow_rate({dow_rate:.4f}>{thresholds.max_dow_rate:.2f})")
 
     bkr_delta_raw = _extract_metric(telemetry, "bankrupt_turns_delta", None)
@@ -1885,7 +1947,7 @@ def evaluate_inner_kill_switch(
         snapshot["bankrupt_turns_delta"] = bkr_delta
         if not math.isfinite(bkr_delta):
             reasons.append("non_finite_bankrupt_turns_delta")
-        elif (not is_iter1) and bkr_delta > thresholds.max_bankrupt_turns_delta:
+        elif (not skip_rollout) and bkr_delta > thresholds.max_bankrupt_turns_delta:
             reasons.append(
                 f"bankrupt_turns_delta(+{bkr_delta:.2f}>+{thresholds.max_bankrupt_turns_delta:.1f})"
             )
@@ -1910,13 +1972,13 @@ def evaluate_inner_kill_switch(
         snapshot["t100_cities"] = t100_cities
         if not math.isfinite(t100_cities):
             reasons.append("non_finite_t100_cities")
-        elif (not is_iter1) and t100_cities < effective_min_t100_cities:
+        elif (not skip_rollout) and t100_cities < effective_min_t100_cities:
             reasons.append(f"t100_cities({t100_cities:.2f}<{effective_min_t100_cities:.2f})")
     else:
         snapshot["t100_cities"] = None
         if games_completed > 0:
             warnings.append("missing_t100_cities")
-            if is_iter2_plus:
+            if is_iter2_plus and not skip_rollout:
                 reasons.append("missing_t100_cities")
 
     t100_delta_raw = _extract_metric(telemetry, "t100_cities_delta", None)
@@ -1925,12 +1987,19 @@ def evaluate_inner_kill_switch(
     if t100_delta_raw is not None:
         t100_delta = float(t100_delta_raw)
         snapshot["t100_cities_delta"] = t100_delta
+        t100_z: Optional[float] = None
+        if n_prince_cur is not None and n_prince_base is not None and math.isfinite(t100_delta):
+            se_c = 1.4 * math.sqrt(1.0 / float(n_prince_base) + 1.0 / float(n_prince_cur))
+            t100_z = (-t100_delta) / se_c
+            snapshot["t100_cities_z"] = t100_z
         if not math.isfinite(t100_delta):
             reasons.append("non_finite_t100_cities_delta")
-        elif (not is_iter1) and t100_delta < thresholds.min_t100_cities_delta:
-            reasons.append(
-                f"t100_cities_delta({t100_delta:+.2f}<{thresholds.min_t100_cities_delta:+.2f})"
-            )
+        elif (not skip_rollout) and t100_delta < thresholds.min_t100_cities_delta:
+            if t100_z is None or t100_z >= thresholds.min_rollout_z_score:
+                z_suffix = f",z={t100_z:.2f}" if t100_z is not None else ""
+                reasons.append(
+                    f"t100_cities_delta({t100_delta:+.2f}<{thresholds.min_t100_cities_delta:+.2f}{z_suffix})"
+                )
 
     kl_raw = _extract_metric(telemetry, "val_max_sub_kl", None)
     if kl_raw is not None:
@@ -1965,45 +2034,77 @@ def evaluate_inner_kill_switch(
                 f"policy_entropy({ent:.4f}<{thresholds.min_policy_entropy:.2f})"
             )
 
+    p_cur_raw = _extract_metric(telemetry, "prince_wr", None)
+    p_base_raw = (
+        baseline_prince_wr
+        if baseline_prince_wr is not None
+        else _extract_metric(telemetry, "baseline_prince_wr", None)
+    )
     prince_drop_raw = _extract_metric(telemetry, "prince_wr_drop_pp", None)
-    if prince_drop_raw is None:
-        p_cur = _extract_metric(telemetry, "prince_wr", None)
-        p_base = (
-            baseline_prince_wr
-            if baseline_prince_wr is not None
-            else _extract_metric(telemetry, "baseline_prince_wr", None)
-        )
-        if p_cur is not None and p_base is not None:
-            prince_drop_raw = (float(p_base) - float(p_cur)) * 100.0
+    if prince_drop_raw is None and p_cur_raw is not None and p_base_raw is not None:
+        prince_drop_raw = (float(p_base_raw) - float(p_cur_raw)) * 100.0
     if prince_drop_raw is not None:
         prince_drop = float(prince_drop_raw)
         snapshot["prince_wr_drop_pp"] = prince_drop
+        p_cur_f = _coerce_finite_float(p_cur_raw)
+        p_base_f = _coerce_finite_float(p_base_raw)
+        prince_z: Optional[float] = None
+        if (
+            n_prince_cur is not None
+            and n_prince_base is not None
+            and p_cur_f is not None
+            and p_base_f is not None
+        ):
+            p_pool = (p_base_f * n_prince_base + p_cur_f * n_prince_cur) / float(n_prince_base + n_prince_cur)
+            se = math.sqrt(
+                max(p_pool * (1.0 - p_pool), 1e-6) * (1.0 / float(n_prince_base) + 1.0 / float(n_prince_cur))
+            )
+            prince_z = (p_base_f - p_cur_f) / se
+            snapshot["prince_wr_z"] = prince_z
         if not math.isfinite(prince_drop):
             reasons.append("non_finite_prince_wr_drop_pp")
-        elif (not is_iter1) and prince_drop > thresholds.max_prince_wr_drop_pp:
-            reasons.append(
-                f"prince_wr_drop_pp({prince_drop:.2f}pp>{thresholds.max_prince_wr_drop_pp:.1f}pp)"
-            )
+        elif (not skip_rollout) and prince_drop > thresholds.max_prince_wr_drop_pp:
+            if prince_z is None or prince_z >= thresholds.min_rollout_z_score:
+                z_suffix = f",z={prince_z:.2f}" if prince_z is not None else ""
+                reasons.append(
+                    f"prince_wr_drop_pp({prince_drop:.2f}pp>{thresholds.max_prince_wr_drop_pp:.1f}pp{z_suffix})"
+                )
 
+    a_cur_raw = _extract_metric(telemetry, "archipelago_wr", None)
+    a_base_raw = (
+        baseline_archipelago_wr
+        if baseline_archipelago_wr is not None
+        else _extract_metric(telemetry, "baseline_archipelago_wr", None)
+    )
     arch_ratio_raw = _extract_metric(telemetry, "archipelago_wr_ratio", None)
-    if arch_ratio_raw is None:
-        a_cur = _extract_metric(telemetry, "archipelago_wr", None)
-        a_base = (
-            baseline_archipelago_wr
-            if baseline_archipelago_wr is not None
-            else _extract_metric(telemetry, "baseline_archipelago_wr", None)
-        )
-        if a_cur is not None and a_base is not None and float(a_base) > 0.0:
-            arch_ratio_raw = float(a_cur) / float(a_base)
+    if arch_ratio_raw is None and a_cur_raw is not None and a_base_raw is not None and float(a_base_raw) > 0.0:
+        arch_ratio_raw = float(a_cur_raw) / float(a_base_raw)
     if arch_ratio_raw is not None:
         arch_ratio = float(arch_ratio_raw)
         snapshot["archipelago_wr_ratio"] = arch_ratio
+        a_cur_f = _coerce_finite_float(a_cur_raw)
+        a_base_f = _coerce_finite_float(a_base_raw)
+        arch_z: Optional[float] = None
+        if (
+            n_arch_cur is not None
+            and n_arch_base is not None
+            and a_cur_f is not None
+            and a_base_f is not None
+        ):
+            p_pool = (a_base_f * n_arch_base + a_cur_f * n_arch_cur) / float(n_arch_base + n_arch_cur)
+            se = math.sqrt(
+                max(p_pool * (1.0 - p_pool), 1e-6) * (1.0 / float(n_arch_base) + 1.0 / float(n_arch_cur))
+            )
+            arch_z = (a_base_f - a_cur_f) / se
+            snapshot["archipelago_wr_z"] = arch_z
         if not math.isfinite(arch_ratio):
             reasons.append("non_finite_archipelago_wr_ratio")
-        elif (not is_iter1) and arch_ratio < thresholds.min_archipelago_wr_ratio:
-            reasons.append(
-                f"archipelago_wr_ratio({arch_ratio:.4f}<{thresholds.min_archipelago_wr_ratio:.2f})"
-            )
+        elif (not skip_rollout) and arch_ratio < thresholds.min_archipelago_wr_ratio:
+            if arch_z is None or arch_z >= thresholds.min_rollout_z_score:
+                z_suffix = f",z={arch_z:.2f}" if arch_z is not None else ""
+                reasons.append(
+                    f"archipelago_wr_ratio({arch_ratio:.4f}<{thresholds.min_archipelago_wr_ratio:.2f}{z_suffix})"
+                )
 
     if warnings:
         snapshot["telemetry_warnings"] = list(warnings)
@@ -3785,7 +3886,8 @@ def build_gpu_learner_command(
     cap_risk_aux_coef: float = DEFAULT_CAP_RISK_AUX_COEF,
     threat_kl_peace_mult: float = 4.0,
     max_sub_kl_stop: float = 0.10,
-    val_frac: float = 0.10,
+    ema_kl_coef: float = 0.25,
+    val_frac: float = 0.15,
     preserve_bank: Optional[str] = None,
     space_bank: Optional[str] = None,
     space_coef: float = 0.04,
@@ -3858,7 +3960,7 @@ def build_gpu_learner_command(
         "--gamma-turn",
         f"{float(gamma):.6g}",
         "--ema-kl-coef",
-        "0.25",
+        f"{float(ema_kl_coef):.6g}",
         "--use-behavior-logp",
         "--vtrace-rho-bar",
         f"{float(vtrace_rho_bar):.6g}",
@@ -4355,6 +4457,8 @@ class OnlineRLConfig:
     vgs_every: int = 10
     target_kl: float = 0.025
     sub12_kl_mult: float = 4.0
+    ema_kl_coef: float = 0.25
+    val_frac: float = 0.15
     gamma: float = 0.9985
     total_budget_usd: float = DEFAULT_TOTAL_BUDGET_USD
     budget_reserve_usd: float = DEFAULT_BUDGET_RESERVE_USD
@@ -4463,6 +4567,10 @@ class OnlineRLConfig:
             raise ValueError(f"Invalid bptt_len: {self.bptt_len}; expected >= 1")
         if self.bptt_burn_in < 0:
             raise ValueError(f"Invalid bptt_burn_in: {self.bptt_burn_in}; expected >= 0")
+        self.ema_kl_coef = max(0.0, float(self.ema_kl_coef))
+        self.val_frac = float(self.val_frac)
+        if not (math.isfinite(self.val_frac) and 0.0 <= self.val_frac < 1.0):
+            raise ValueError(f"Invalid val_frac: {self.val_frac!r}; expected finite value in [0.0, 1.0)")
 
 
 # Injectable hooks for clean production wiring AND deterministic unit testing
@@ -4650,7 +4758,9 @@ class OnlineRLLineage:
         self.baseline_bankrupt_turns: Optional[float] = None
         self.baseline_t100_cities: Optional[float] = None
         self.baseline_prince_wr: Optional[float] = None
+        self.baseline_prince_games: Optional[int] = None
         self.baseline_archipelago_wr: Optional[float] = None
+        self.baseline_archipelago_games: Optional[int] = None
 
         self.session_spend_usd: float = 0.0
         self._last_spend_clock: Optional[float] = None
@@ -4787,6 +4897,11 @@ class OnlineRLLineage:
         ):
             if data.get(attr) is not None:
                 setattr(self, attr, float(data[attr]))
+        for int_attr in ("baseline_prince_games", "baseline_archipelago_games"):
+            if data.get(int_attr) is not None:
+                iv = _coerce_positive_int(data.get(int_attr))
+                if iv is not None:
+                    setattr(self, int_attr, iv)
         if isinstance(data.get("val_losses"), list):
             self.val_losses = [float(x) for x in data["val_losses"] if _coerce_finite_float(x) is not None]
         if isinstance(data.get("history"), list):
@@ -4813,6 +4928,19 @@ class OnlineRLLineage:
                         fv = _coerce_finite_float(tel_m.get(tel_key))
                         if fv is not None:
                             setattr(self, base_attr, fv)
+                            break
+            for base_int_attr, tel_key in (
+                ("baseline_prince_games", "prince_games"),
+                ("baseline_archipelago_games", "archipelago_games"),
+            ):
+                if getattr(self, base_int_attr) is not None:
+                    continue
+                for h_rec in ordered_hist:
+                    tel_m = h_rec.get("telemetry")
+                    if isinstance(tel_m, Mapping):
+                        iv = _coerce_positive_int(tel_m.get(tel_key))
+                        if iv is not None:
+                            setattr(self, base_int_attr, iv)
                             break
         if isinstance(data.get("league_pool"), list) and data["league_pool"]:
             self.league_pool = list(data["league_pool"])
@@ -4893,6 +5021,8 @@ class OnlineRLLineage:
                 "target_kl": self.config.target_kl,
                 "max_sub_kl_stop": self.config.max_sub_kl_stop,
                 "sub12_kl_mult": self.config.sub12_kl_mult,
+                "ema_kl_coef": self.config.ema_kl_coef,
+                "val_frac": self.config.val_frac,
                 "dual_anchor_sub12_coef": self.config.dual_anchor_sub12_coef,
                 "dual_anchor_sub1_peace_coef": self.config.dual_anchor_sub1_peace_coef,
                 "cap_risk_aux_coef": self.config.cap_risk_aux_coef,
@@ -4935,7 +5065,9 @@ class OnlineRLLineage:
             "baseline_bankrupt_turns": self.baseline_bankrupt_turns,
             "baseline_t100_cities": self.baseline_t100_cities,
             "baseline_prince_wr": self.baseline_prince_wr,
+            "baseline_prince_games": self.baseline_prince_games,
             "baseline_archipelago_wr": self.baseline_archipelago_wr,
+            "baseline_archipelago_games": self.baseline_archipelago_games,
             "val_losses": list(self.val_losses[-20:]),
             "val_loss_slope": val_loss_slope,
             "session_spend_usd": round(self.session_spend_usd, 4),
@@ -6411,9 +6543,44 @@ class OnlineRLLineage:
                 return default
             return _weighted_mean(fallback_keys, default)
 
+        def _pool_subgroup_count(keys: Sequence[str]) -> Optional[int]:
+            if not selected_chunks:
+                return None
+            total = 0
+            for cm in selected_chunks:
+                val = None
+                for k_name in keys:
+                    if cm.get(k_name) is not None:
+                        val = cm.get(k_name)
+                        break
+                if val is None:
+                    return None
+                total += int(val or 0)
+            return total
+
         total_games = sum(int(c.get("games_completed", c.get("games", 0)) or 0) for c in selected_chunks)
         policy_iters_seen = sorted({int(c.get("policy_iter", ref_policy_iter) or 0) for c in selected_chunks})
         max_lag_obs = max(0, ref_policy_iter - min(policy_iters_seen)) if policy_iters_seen else 0
+        policy_iter_hist: Dict[str, int] = {}
+        lag_dec_sum = 0.0
+        lag_dec_tot = 0
+        for entry in selected_entries:
+            cm = entry["meta"]
+            p_it = int(cm.get("policy_iter", ref_policy_iter) or 0)
+            dec_n = max(0, int(entry.get("decisions", cm.get("decisions", 0)) or 0))
+            p_key = str(p_it)
+            policy_iter_hist[p_key] = policy_iter_hist.get(p_key, 0) + dec_n
+            lag_val = max(0, ref_policy_iter - p_it)
+            lag_dec_sum += float(lag_val) * float(dec_n)
+            lag_dec_tot += dec_n
+        mean_policy_lag = (lag_dec_sum / float(lag_dec_tot)) if lag_dec_tot > 0 else 0.0
+        stream_freshness = {
+            "ref_policy_iter": int(ref_policy_iter),
+            "policy_iter_hist": dict(sorted(policy_iter_hist.items(), key=lambda kv: int(kv[0]))),
+            "mean_policy_lag": round(mean_policy_lag, 6),
+            "max_policy_lag_seen": int(max_lag_obs),
+            "stale_chunks_dropped": int(stale_chunks_dropped),
+        }
 
         # Exact subgroup pooling for T100 cities: apply Prince -> alive -> all fallback ONCE across selected population
         if selected_chunks and all(
@@ -6464,10 +6631,12 @@ class OnlineRLLineage:
             rolling_t200_sci=_pool_subgroup_ratio("t200_sci_sum", "t200_sci_n", ("rolling_t200_sci", "t200_sci")),
             rolling_wr=_pool_subgroup_ratio("rolling_wins", "rolling_n", ("rolling_wr",)),
             prince_wr=_pool_subgroup_ratio("prince_wins", "prince_n", ("prince_wr",)),
+            prince_games=_pool_subgroup_count(("prince_n", "prince_games")),
             king_wr=_pool_subgroup_ratio("king_wins", "king_n", ("king_wr",)),
             emperor_wr=_pool_subgroup_ratio("emperor_wins", "emperor_n", ("emperor_wr",)),
             deity_wr=_pool_subgroup_ratio("deity_wins", "deity_n", ("deity_wr",)),
             archipelago_wr=_pool_subgroup_ratio("archipelago_wins", "archipelago_n", ("archipelago_wr",)),
+            archipelago_games=_pool_subgroup_count(("archipelago_n", "archipelago_games")),
             bankrupt_turns=_pool_subgroup_ratio("bankrupt_turns_sum", "bankrupt_turns_n", ("bankrupt_turns",)),
             extra={
                 "actor_mode": "stream",
@@ -6482,6 +6651,7 @@ class OnlineRLLineage:
                 "policy_push_retries": policy_push_retries,
                 "policy_iters_seen": policy_iters_seen,
                 "max_policy_lag_observed": max_lag_obs,
+                "stream_freshness": stream_freshness,
                 "rl_batch": local_merged_batch,
                 "local_rl_batch": local_merged_batch,
                 "merge_meta": merge_meta,
@@ -6770,6 +6940,21 @@ class OnlineRLLineage:
         else:
             accum["wave"] = wave_idx + 1
 
+        def _pool_batch_count(keys: Sequence[str]) -> Optional[int]:
+            if not all_vm_records:
+                return None
+            total = 0
+            for rec in all_vm_records:
+                val = None
+                for k_name in keys:
+                    if rec.get(k_name) is not None:
+                        val = rec.get(k_name)
+                        break
+                if val is None:
+                    return None
+                total += int(val or 0)
+            return total
+
         dow_mean = _weighted_mean("dow_rate", 0.0)
         val_kl_mean = _weighted_mean("val_max_sub_kl", 0.0)
         return OnlineTelemetry(
@@ -6787,10 +6972,12 @@ class OnlineRLLineage:
             rolling_t200_sci=_weighted_mean("rolling_t200_sci"),
             rolling_wr=_weighted_mean("rolling_wr"),
             prince_wr=_weighted_mean("prince_wr"),
+            prince_games=_pool_batch_count(("prince_n", "prince_games")),
             king_wr=_weighted_mean("king_wr"),
             emperor_wr=_weighted_mean("emperor_wr"),
             deity_wr=_weighted_mean("deity_wr"),
             archipelago_wr=_weighted_mean("archipelago_wr"),
+            archipelago_games=_pool_batch_count(("archipelago_n", "archipelago_games")),
             bankrupt_turns=_weighted_mean("bankrupt_turns"),
             extra={
                 "rl_batches": rl_batches,
@@ -6953,6 +7140,8 @@ class OnlineRLLineage:
                 cap_risk_aux_coef=config.cap_risk_aux_coef,
                 target_kl=config.target_kl,
                 sub12_kl_mult=config.sub12_kl_mult,
+                ema_kl_coef=config.ema_kl_coef,
+                val_frac=config.val_frac,
                 gamma=config.gamma,
                 lr=config.lr,
                 epochs=config.epochs,
@@ -7302,10 +7491,21 @@ class OnlineRLLineage:
             self.baseline_t100_cities = float(post_tel.t100_cities)  # type: ignore[arg-type]
         if self.baseline_prince_wr is None and _coerce_finite_float(post_tel.prince_wr) is not None:
             self.baseline_prince_wr = float(post_tel.prince_wr)  # type: ignore[arg-type]
+            if _coerce_positive_int(post_tel.prince_games) is not None:
+                self.baseline_prince_games = int(post_tel.prince_games)  # type: ignore[arg-type]
+        elif self.baseline_prince_games is None and _coerce_positive_int(post_tel.prince_games) is not None:
+            self.baseline_prince_games = int(post_tel.prince_games)  # type: ignore[arg-type]
         if self.baseline_archipelago_wr is None and _coerce_finite_float(post_tel.archipelago_wr) is not None:
             self.baseline_archipelago_wr = float(post_tel.archipelago_wr)  # type: ignore[arg-type]
+            if _coerce_positive_int(post_tel.archipelago_games) is not None:
+                self.baseline_archipelago_games = int(post_tel.archipelago_games)  # type: ignore[arg-type]
+        elif self.baseline_archipelago_games is None and _coerce_positive_int(post_tel.archipelago_games) is not None:
+            self.baseline_archipelago_games = int(post_tel.archipelago_games)  # type: ignore[arg-type]
 
         # 3. Evaluate hard inner kill-switches + guard against silent epoch-0 no-op rollbacks
+        # In --actor-mode stream, collected_tel was generated by the prior policy; if the previous
+        # iteration already rolled back, collected_tel came from the already-safe checkpoint, so
+        # skip rollout-only regression checks while still enforcing cp_leak and post-update learner guards.
         ks = evaluate_inner_kill_switch(
             post_tel,
             thresholds=self.thresholds,
@@ -7313,7 +7513,10 @@ class OnlineRLLineage:
             baseline_t100_cities=self.baseline_t100_cities,
             baseline_prince_wr=self.baseline_prince_wr,
             baseline_archipelago_wr=self.baseline_archipelago_wr,
+            baseline_prince_games=self.baseline_prince_games,
+            baseline_archipelago_games=self.baseline_archipelago_games,
             iteration=next_iter,
+            skip_rollout_regression_checks=(self.config.actor_mode == "stream" and self.consecutive_rollbacks > 0),
         )
         # Stamp resolved baselines and computed deltas onto post_tel so manifest history never logs null baselines
         tel_updates: Dict[str, Any] = {}
@@ -7327,10 +7530,14 @@ class OnlineRLLineage:
             tel_updates["t100_cities_delta"] = float(ks.metrics["t100_cities_delta"])
         if self.baseline_prince_wr is not None and post_tel.baseline_prince_wr is None:
             tel_updates["baseline_prince_wr"] = float(self.baseline_prince_wr)
+        if self.baseline_prince_games is not None and post_tel.baseline_prince_games is None:
+            tel_updates["baseline_prince_games"] = int(self.baseline_prince_games)
         if post_tel.prince_wr_drop_pp is None and "prince_wr_drop_pp" in ks.metrics:
             tel_updates["prince_wr_drop_pp"] = float(ks.metrics["prince_wr_drop_pp"])
         if self.baseline_archipelago_wr is not None and post_tel.baseline_archipelago_wr is None:
             tel_updates["baseline_archipelago_wr"] = float(self.baseline_archipelago_wr)
+        if self.baseline_archipelago_games is not None and post_tel.baseline_archipelago_games is None:
+            tel_updates["baseline_archipelago_games"] = int(self.baseline_archipelago_games)
         if post_tel.archipelago_wr_ratio is None and "archipelago_wr_ratio" in ks.metrics:
             tel_updates["archipelago_wr_ratio"] = float(ks.metrics["archipelago_wr_ratio"])
         if tel_updates:
@@ -7417,8 +7624,12 @@ class OnlineRLLineage:
                 self.baseline_t100_cities = float(post_tel.t100_cities)
             if self.baseline_prince_wr is None and post_tel.prince_wr is not None:
                 self.baseline_prince_wr = float(post_tel.prince_wr)
+            if self.baseline_prince_games is None and _coerce_positive_int(post_tel.prince_games) is not None:
+                self.baseline_prince_games = int(post_tel.prince_games)  # type: ignore[arg-type]
             if self.baseline_archipelago_wr is None and post_tel.archipelago_wr is not None:
                 self.baseline_archipelago_wr = float(post_tel.archipelago_wr)
+            if self.baseline_archipelago_games is None and _coerce_positive_int(post_tel.archipelago_games) is not None:
+                self.baseline_archipelago_games = int(post_tel.archipelago_games)  # type: ignore[arg-type]
 
             # Update bi-directional curriculum auto-ramp (preserving >= 20% peaceful Prince/Archipelago floor)
             self.curriculum.update(
@@ -7697,7 +7908,7 @@ def build_lineage_plan(config: OnlineRLConfig) -> Dict[str, Any]:
         budget_state_path=config.budget_state_path,
         halt_lock_path=config.halt_lock_path,
     )
-    sched = CurriculumScheduler()
+    sched = CurriculumScheduler(initial_stage=config.curriculum_stage)
     est_hourly = sum(vm.hourly_usd for vm in selected_cpu) + (gpu_node.hourly_usd if gpu_node else 0.0)
     return {
         "lineage_id": config.lineage_id,
@@ -7750,6 +7961,8 @@ def build_lineage_plan(config: OnlineRLConfig) -> Dict[str, Any]:
             "anchor_mode": config.anchor_mode,
             "target_kl": config.target_kl,
             "sub12_kl_mult": config.sub12_kl_mult,
+            "ema_kl_coef": config.ema_kl_coef,
+            "val_frac": config.val_frac,
             "dual_anchor_sub12_coef": config.dual_anchor_sub12_coef,
             "dual_anchor_sub1_peace_coef": config.dual_anchor_sub1_peace_coef,
             "cap_risk_aux_coef": config.cap_risk_aux_coef,
@@ -7864,7 +8077,7 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         "--curriculum-stage",
         choices=CurriculumScheduler.VALID_STAGES,
         default="prince_king",
-        help="Initial curriculum stage (prince_king, king_emperor, emperor_deity, or all4_balanced)",
+        help="Initial curriculum stage (prince_king, king_breakthrough, king_emperor, emperor_deity, or all4_balanced)",
     )
     parser.add_argument("--baseline-id", default=DEFAULT_BASELINE_ID)
     parser.add_argument("--update-interval-sec", type=float, default=360.0)
@@ -7888,6 +8101,18 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--vgs-every", type=int, default=10)
     parser.add_argument("--target-kl", type=float, default=0.025)
     parser.add_argument("--sub12-kl-mult", type=float, default=4.0)
+    parser.add_argument(
+        "--ema-kl-coef",
+        type=float,
+        default=0.25,
+        help="EMA-anchor KL coefficient forwarded to GPU learner (default 0.25; e.g. 0.12 for King breakthrough)",
+    )
+    parser.add_argument(
+        "--val-frac",
+        type=float,
+        default=0.15,
+        help="Validation map-group holdout fraction forwarded to GPU learner (default 0.15)",
+    )
     parser.add_argument("--gamma", type=float, default=0.9985)
     parser.add_argument("--total-budget-usd", type=float, default=DEFAULT_TOTAL_BUDGET_USD)
     parser.add_argument("--budget-reserve-usd", type=float, default=DEFAULT_BUDGET_RESERVE_USD)
@@ -7961,7 +8186,7 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         "--max-policy-lag",
         type=int,
         default=DEFAULT_MAX_POLICY_LAG,
-        help="IMPALA/PPO off-policy staleness bound in --actor-mode stream: drop chunks with policy_iter < current_iter - max_policy_lag (default 2)",
+        help="IMPALA/PPO off-policy staleness bound in --actor-mode stream: drop chunks with policy_iter < current_iter - max_policy_lag (default 2; recommended 1 for tight on-policy King runs)",
     )
     parser.add_argument(
         "--stream-flush-games",
@@ -8023,6 +8248,8 @@ def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
         vgs_every=args.vgs_every,
         target_kl=args.target_kl,
         sub12_kl_mult=args.sub12_kl_mult,
+        ema_kl_coef=float(getattr(args, "ema_kl_coef", 0.25)),
+        val_frac=float(getattr(args, "val_frac", 0.15)),
         gamma=args.gamma,
         total_budget_usd=args.total_budget_usd,
         budget_reserve_usd=args.budget_reserve_usd,

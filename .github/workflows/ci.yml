@@ -27,5 +27,8 @@ jobs:
       - name: Verify institutional hypotheses ledger schema
         run: make hypotheses-check PYTHON=python3
 
+      - name: Run static bug & syntax lint (ruff)
+        run: make lint PYTHON=python3
+
       - name: Run core ML, parity, eval, and harness verification suite
         run: make verify PYTHON=python3

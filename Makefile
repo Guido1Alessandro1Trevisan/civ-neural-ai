@@ -22,7 +22,7 @@ install:
 
 zero-torch-check:
 	$(PYTHON) -c "import sys; sys.modules['torch'] = None; sys.path.insert(0, 'src'); sys.path.insert(0, 'scripts'); \
-import fc_common, fc_fleet_catalog, fc_eval, fc_eval_fleet, fc_online_rl, fc_lab_coord, fc_controller_harness; \
+import fc_common, fc_fleet_catalog, fc_eval, fc_eval_fleet, fc_online_rl, fc_lab_coord, fc_controller_harness, run_arch_factorial_2x2; \
 import civ_ai.civ5.eval.stats_ci, civ_ai.civ5.eval.run_manifest; \
 print('Zero-torch control plane & eval contract OK')"
 
@@ -39,12 +39,17 @@ verify: zero-torch-check hypotheses-check
 		tests/test_pure_civformer.py \
 		tests/test_recurrent_plan.py \
 		tests/test_rl_methodology_fixes.py \
+		tests/test_rl_learning_fixes.py \
+		tests/test_recurrent_bptt_ppo.py \
+		tests/test_varlen_entities.py \
 		tests/test_fast_gpu_trainer.py \
 		tests/test_stats_ci.py \
 		tests/test_measurement_and_elo_fixes.py \
 		tests/test_run_manifest.py \
 		tests/test_eval_speedups.py \
 		tests/test_fc_online_rl.py \
+		tests/test_async_streaming_actors.py \
+		tests/test_arch_factorial_2x2.py \
 		tests/test_fc_subsystem_invariants.py \
 		tests/test_controller_harness.py \
 		tests/test_harness_hardening.py
@@ -53,7 +58,7 @@ test:
 	$(PYTEST) tests/
 
 lint:
-	$(PYTHON) -m ruff check src/civ_ai/civ5/eval/run_manifest.py scripts/fc_common.py
+	$(PYTHON) -m ruff check --select F,E9 src/ scripts/fc_fleet_catalog.py scripts/fc_controller_harness.py scripts/fc_common.py scripts/fc_lab_coord.py scripts/fc_referee_audit.py scripts/fc_civ_investigator.py scripts/run_arch_factorial_2x2.py
 
 lab-status:
 	$(PYTHON) scripts/fc_lab_coord.py render-board

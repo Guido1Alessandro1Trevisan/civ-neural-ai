@@ -1,0 +1,427 @@
+"""Unit tests proving the 4 P0 RL learning, recurrence, freshness, and kill-switch fixes."""
+from __future__ import annotations
+
+import json
+import math
+import sys
+from pathlib import Path
+from typing import Any, Dict
+
+import numpy as np
+import pytest
+import torch
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+SRC_DIR = REPO_ROOT / "src"
+for p in (str(SCRIPTS_DIR), str(SRC_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import fc_online_rl as online_rl  # noqa: E402
+import fc_real_bnw_rl as bnw_rl  # noqa: E402
+from civ_ai.civ5.models import pure_civformer as bm  # noqa: E402
+from civ_ai.civ5.training.fc_gpu_rl_trainer import _autocast_ctx, _unpack_rel_2bit_gpu  # noqa: E402
+from civ_ai.civ5.training.rl_methodology_fixes import build_recurrent_turn_chunks  # noqa: E402
+
+
+# ============================================================================
+# 1. Multi-Episode CRN-GRPO & Single-Episode Per-Difficulty Fallback
+# ============================================================================
+
+def test_crn_grpo_single_episode_seeds_preserve_between_game_win_loss_sign() -> None:
+    """Single-episode (diff, seed) groups MUST NOT normalize against themselves."""
+    # Two single-episode King games on different seeds: ep 100 wins (+1.5), ep 101 dies (-0.8)
+    n_per_ep = 64  # >= 32 decisions per game, would previously trip the old bug!
+    raw_adv = torch.cat([torch.full((n_per_ep,), 1.5), torch.full((n_per_ep,), -0.8)])
+    ret = torch.cat([torch.full((n_per_ep,), 1.6), torch.full((n_per_ep,), 0.1)])
+    diff_id = torch.ones((2 * n_per_ep,), dtype=torch.long)  # King
+    seed_t = torch.cat([torch.full((n_per_ep,), 5001), torch.full((n_per_ep,), 5002)])
+    ep_id = torch.cat([torch.full((n_per_ep,), 100), torch.full((n_per_ep,), 101)])
+
+    adv, stats = bnw_rl.compute_normalized_advantages(
+        raw_adv, ret, diff_id, seed_t, ep_id, crn_grpo=True
+    )
+    win_mean = float(adv[:n_per_ep].mean().item())
+    loss_mean = float(adv[n_per_ep:].mean().item())
+    assert win_mean > 0.5, f"Winning episode lost positive credit: {win_mean}"
+    assert loss_mean < -0.5, f"Losing episode lost negative credit: {loss_mean}"
+    assert stats["crn_grpo_multi_ep_groups"] == 0
+    assert stats["crn_grpo_fallback_diff_frac"] == pytest.approx(1.0)
+
+
+def test_crn_grpo_multi_episode_seed_group_uses_group_relative_normalization() -> None:
+    """When a (diff, seed) actually has >=2 episodes, CRN-GRPO group normalization applies."""
+    n_ep = 32
+    # Seed 7001 has TWO episodes (ep 1 beats ep 2 on same map); Seed 7002 has ONE episode
+    raw_adv = torch.cat(
+        [
+            torch.full((n_ep,), 0.9),
+            torch.full((n_ep,), -0.1),
+            torch.full((n_ep,), -0.6),
+        ]
+    )
+    ret = torch.cat(
+        [
+            torch.full((n_ep,), 1.4),
+            torch.full((n_ep,), 0.4),
+            torch.full((n_ep,), 0.1),
+        ]
+    )
+    diff_id = torch.ones((3 * n_ep,), dtype=torch.long)
+    seed_t = torch.cat([torch.full((2 * n_ep,), 7001), torch.full((n_ep,), 7002)])
+    ep_id = torch.cat([torch.full((n_ep,), 1), torch.full((n_ep,), 2), torch.full((n_ep,), 3)])
+
+    adv, stats = bnw_rl.compute_normalized_advantages(
+        raw_adv, ret, diff_id, seed_t, ep_id, crn_grpo=True
+    )
+    assert stats["crn_grpo_multi_ep_groups"] == 1
+    assert stats["crn_grpo_multi_ep_frac"] == pytest.approx(2.0 / 3.0, abs=1e-4)
+    assert float(adv[:n_ep].mean().item()) > 0.5
+    assert float(adv[n_ep : 2 * n_ep].mean().item()) < -0.5
+    assert float(adv[2 * n_ep :].mean().item()) < -0.5
+
+
+# ============================================================================
+# 2. Stratified Seed Val Split & Leak-Free Critic Param Groups
+# ============================================================================
+
+def test_stratified_seed_val_split_balances_wins_and_losses_with_min_four_seeds() -> None:
+    rng = np.random.default_rng(7)
+    n_seeds = 24
+    per_seed = 40
+    seeds = np.repeat(np.arange(1000, 1000 + n_seeds, dtype=np.int64), per_seed)
+    # 8 winning seeds, 16 losing seeds
+    outcomes = np.zeros_like(seeds, dtype=np.float32)
+    outcomes[: 8 * per_seed] = 1.0
+    returns = outcomes + rng.normal(0.0, 0.05, size=seeds.shape).astype(np.float32)
+
+    tr, va, info = bnw_rl.build_stratified_seed_val_split(
+        seeds, val_frac=0.15, rng_seed=42, official_outcome=outcomes, returns=returns
+    )
+    assert info["val_n_seeds"] >= 4
+    assert info["val_pos_seeds"] >= 1
+    assert info["val_neg_seeds"] >= 1
+    assert info["stratified"] is True
+    assert set(np.unique(seeds[tr]).tolist()).isdisjoint(set(np.unique(seeds[va]).tolist()))
+
+
+def test_ppo_optimizer_param_groups_separate_critic_and_bptt_mem_gru() -> None:
+    model = bm.PureCivFormer(world_layers=1, action_layers=1, n_plans=bm.N_PLANS)
+    groups, trainable, info = bnw_rl.build_ppo_optimizer_param_groups(model, base_lr=1e-5, bptt_len=8)
+    names = {g["name"]: g for g in groups}
+    assert "actor_backbone" in names
+    assert "mem_gru" in names
+    assert "critic_heads" in names
+    assert names["mem_gru"]["lr"] == pytest.approx(5e-6)
+    assert names["critic_heads"]["lr"] == pytest.approx(3e-5)
+    assert names["critic_heads"]["weight_decay"] == pytest.approx(1e-2)
+    assert len(trainable) == len({id(p) for p in trainable})
+    assert info["mem_gru_lr"] == pytest.approx(5e-6)
+
+
+# ============================================================================
+# 3. BPTT Turn-Gap Resync & End-to-End cmd_train Parity (OOF + Sidecar Skip + Val Unroll)
+# ============================================================================
+
+def _make_tiny_varlen_batch(
+    tmp_path: Path,
+    model: bm.PureCivFormer,
+    *,
+    n_seeds: int = 12,
+    turns_per_ep: int = 6,
+    turn_gap: bool = False,
+) -> Path:
+    rng = np.random.default_rng(123)
+    l_w = bm.L_WORLD
+    k_c = 4
+    rows = []
+    ep_counter = 1
+    for s_i in range(n_seeds):
+        seed_v = 2000 + s_i
+        won = 1.0 if (s_i % 3 == 0) else 0.0
+        t_seq = [0, 1, 2, 5, 6, 7] if turn_gap else list(range(turns_per_ep))
+        for t_idx, t_v in enumerate(t_seq):
+            rows.append((ep_counter, seed_v, s_i % 2, t_v, t_idx == len(t_seq) - 1, won))
+        ep_counter += 1
+    n = len(rows)
+    wf = rng.normal(0.0, 0.2, size=(n, l_w, bm.D_WORLD_IN)).astype(np.float32)
+    wt = rng.integers(0, 8, size=(n, l_w), dtype=np.uint8)
+    wm = np.ones((n, l_w), dtype=np.bool_)
+    wqr = rng.integers(0, 16, size=(n, l_w, 2), dtype=np.int16)
+    wrel_p = np.zeros((n, l_w * l_w // 4), dtype=np.uint8)
+    mp = np.zeros((n, model.d_mem), dtype=np.float32)
+    af = rng.normal(0.0, 0.2, size=(n, bm.D_ACT_IN)).astype(np.float32)
+    aqr = rng.integers(0, 16, size=(n, 2), dtype=np.int16)
+    sid = rng.integers(0, bm.N_SUBSYSTEMS, size=(n,), dtype=np.uint8)
+    cf = rng.normal(0.0, 0.2, size=(n, k_c, bm.D_CAND_IN)).astype(np.float32)
+    cv = rng.integers(0, bm.N_VERBS, size=(n, k_c), dtype=np.uint8)
+    cp = rng.integers(-1, l_w, size=(n, k_c), dtype=np.int16)
+    cr = rng.integers(-2, 3, size=(n, k_c, 2), dtype=np.int16)
+    cm = np.ones((n, k_c), dtype=np.bool_)
+    ep_id = np.array([r[0] for r in rows], dtype=np.int64)
+    seed_arr = np.array([r[1] for r in rows], dtype=np.int64)
+    diff_id = np.array([r[2] for r in rows], dtype=np.int64)
+    turn_arr = np.array([r[3] for r in rows], dtype=np.int64)
+    done_arr = np.array([r[4] for r in rows], dtype=np.bool_)
+    oo_arr = np.array([r[5] for r in rows], dtype=np.float32)
+    turn_rew = np.where(done_arr, np.where(oo_arr > 0.5, 1.2, 0.2), 0.01).astype(np.float32)
+    returns = np.where(oo_arr > 0.5, 1.2, 0.2).astype(np.float32)
+
+    # Populate exact sequential mem_prev & old_logp with current model weights
+    model.eval()
+    chosen = np.zeros((n,), dtype=np.int64)
+    old_lp = np.zeros((n,), dtype=np.float32)
+    with torch.no_grad():
+        cur_mem = torch.zeros((1, model.d_mem), dtype=torch.float32)
+        prev_ep = -1
+        for i in range(n):
+            if ep_id[i] != prev_ep:
+                cur_mem = torch.zeros((1, model.d_mem), dtype=torch.float32)
+                prev_ep = int(ep_id[i])
+            if turn_gap and i > 0 and ep_id[i] == ep_id[i - 1] and turn_arr[i] > turn_arr[i - 1] + 1:
+                # Simulate unrecorded intermediate turn shifts in C++
+                cur_mem = cur_mem + 1.5
+            mp[i] = cur_mem[0].numpy()
+            wrel = _unpack_rel_2bit_gpu(torch.from_numpy(wrel_p[i : i + 1]))
+            hw, mem_n, _ = model.encode_world(
+                torch.from_numpy(wf[i : i + 1]),
+                torch.from_numpy(wt[i : i + 1]),
+                torch.from_numpy(wm[i : i + 1]),
+                torch.from_numpy(wqr[i : i + 1]),
+                world_rel=wrel,
+                mem_prev=cur_mem,
+                map_w=66,
+                use_sdpa=True,
+            )
+            lg = model.score_actions(
+                hw,
+                torch.from_numpy(wm[i : i + 1]),
+                torch.from_numpy(wqr[i : i + 1]),
+                torch.from_numpy(af[i : i + 1]),
+                torch.from_numpy(aqr[i : i + 1]),
+                torch.from_numpy(sid[i : i + 1]),
+                torch.from_numpy(cf[i : i + 1]),
+                torch.from_numpy(cv[i : i + 1]),
+                torch.from_numpy(cp[i : i + 1]),
+                torch.from_numpy(cr[i : i + 1]),
+                torch.from_numpy(cm[i : i + 1]),
+                map_w=66,
+                use_sdpa=True,
+            ).float()
+            lp_all = torch.log_softmax(lg, dim=-1)
+            ch = int(rng.integers(0, k_c))
+            chosen[i] = ch
+            old_lp[i] = float(lp_all[0, ch].item())
+            cur_mem = mem_n
+
+    out = tmp_path / "batch.npz"
+    np.savez(
+        out,
+        world_feat=wf,
+        world_type=wt,
+        world_mask=wm,
+        world_hex_qr=wqr,
+        world_rel_packed=wrel_p,
+        mem_prev=mp,
+        act_feat=af,
+        act_qr=aqr,
+        sub_id=sid,
+        cand_feat=cf,
+        cand_verb=cv,
+        cand_ptr=cp,
+        cand_rel_qr=cr,
+        cand_mask=cm,
+        chosen_idx=chosen,
+        old_logp=old_lp,
+        returns=returns,
+        turn_reward=turn_rew,
+        done=done_arr,
+        episode_id=ep_id,
+        seed=seed_arr,
+        diff_id=diff_id,
+        turn=turn_arr,
+        decision_id=np.arange(n, dtype=np.int64),
+        official_outcome=oo_arr,
+        map_w=np.full((n,), 66, dtype=np.int64),
+    )
+    return out
+
+
+def test_bptt_turn_gap_resync_keeps_mem_drift_near_zero(tmp_path: Path) -> None:
+    torch.manual_seed(0)
+    model = bm.PureCivFormer(world_layers=1, action_layers=1, n_plans=bm.N_PLANS)
+    batch_path = _make_tiny_varlen_batch(tmp_path, model, n_seeds=4, turns_per_ep=6, turn_gap=True)
+    d = np.load(batch_path)
+    chunks = build_recurrent_turn_chunks(
+        d["episode_id"], d["turn"], np.arange(len(d["turn"]), dtype=np.int64), bptt_len=6, burn_in=0
+    )
+    dev = torch.device("cpu")
+    model.eval()
+    with torch.no_grad():
+        out = bnw_rl.unroll_bptt_chunk_minibatch(
+            model,
+            chunks,
+            np.arange(chunks["n_chunks"], dtype=np.int64),
+            wf=torch.from_numpy(d["world_feat"]),
+            wt=torch.from_numpy(d["world_type"]),
+            wm=torch.from_numpy(d["world_mask"]),
+            wqr=torch.from_numpy(d["world_hex_qr"]),
+            wrel_p=torch.from_numpy(d["world_rel_packed"]),
+            mp=torch.from_numpy(d["mem_prev"]),
+            plan_probs_override_t=None,
+            map_w=66,
+            dev=dev,
+            use_bf16=False,
+            freeze_backbone=True,
+            unpack_rel_fn=_unpack_rel_2bit_gpu,
+            autocast_ctx_fn=_autocast_ctx,
+        )
+    assert out["mem_gap_resync_cnt"] >= 4
+    mean_drift = out["mem_drift_sum"] / max(1, out["mem_drift_cnt"])
+    assert mean_drift < 1e-4, f"Turn-gap resync failed; mean mem_drift={mean_drift}"
+
+
+def test_cmd_train_oof_cold_start_then_sidecar_skip_and_bptt_val_unroll(tmp_path: Path) -> None:
+    torch.manual_seed(1)
+    model = bm.PureCivFormer(world_layers=1, action_layers=1, n_plans=bm.N_PLANS)
+    init_cvfc = tmp_path / "pi_0000.cvfc"
+    bm.export_cvfc_binary(model, init_cvfc)
+    batch_path = _make_tiny_varlen_batch(tmp_path, model, n_seeds=20, turns_per_ep=10, turn_gap=False)
+
+    # Iter 1: cold start (no critic sidecar) -> runs 2-fold OOF warmfit + BPTT step-0 check + val unroll
+    out1 = tmp_path / "pi_0001.cvfc"
+    m1_path = tmp_path / "m1.json"
+    rc1 = bnw_rl.main(
+        [
+            "train",
+            "--init-cvfc", str(init_cvfc),
+            "--rl-batch", str(batch_path),
+            "--crn-grpo",
+            "--use-behavior-logp",
+            "--bptt-len", "4",
+            "--bptt-burn-in", "2",
+            "--val-frac", "0.20",
+            "--epochs", "1",
+            "--minibatch-size", "64",
+            "--lr", "1e-5",
+            "--out-cvfc", str(out1),
+            "--metrics-json", str(m1_path),
+        ]
+    )
+    assert rc1 == 0
+    r1: Dict[str, Any] = json.loads(m1_path.read_text(encoding="utf-8"))
+    assert r1["critic_warmfit_mode"] == "oof_2fold_cold_start"
+    assert r1["critic_warmfit_info"]["ran"] is True
+    assert r1["crn_grpo_fallback_diff_frac"] == pytest.approx(1.0)
+    assert r1["step0_bptt_approx_kl"] is not None and r1["step0_bptt_approx_kl"] < 1e-3
+    assert r1["step0_bptt_mem_drift"] is not None and r1["step0_bptt_mem_drift"] < 1e-3
+    assert r1["bptt_mean_turns_per_chunk"] > 0
+    assert r1["bptt_mean_decisions_per_chunk"] > 0
+    ov1 = r1["offline_val"]
+    assert ov1 is not None
+    assert ov1["val_bptt_unrolled"] is True
+    assert ov1["val_n_seeds"] >= 4
+    assert ov1["val_target_std"] is not None and math.isfinite(ov1["val_target_std"])
+    assert ov1["val_explained_variance"] is not None and math.isfinite(ov1["val_explained_variance"])
+
+    # Iter 2: sidecar exists -> skips pre-GAE warm-fit completely!
+    out2 = tmp_path / "pi_0002.cvfc"
+    m2_path = tmp_path / "m2.json"
+    rc2 = bnw_rl.main(
+        [
+            "train",
+            "--init-cvfc", str(out1),
+            "--rl-batch", str(batch_path),
+            "--crn-grpo",
+            "--bptt-len", "4",
+            "--bptt-burn-in", "2",
+            "--val-frac", "0.20",
+            "--epochs", "1",
+            "--minibatch-size", "64",
+            "--lr", "1e-5",
+            "--out-cvfc", str(out2),
+            "--metrics-json", str(m2_path),
+        ]
+    )
+    assert rc2 == 0
+    r2: Dict[str, Any] = json.loads(m2_path.read_text(encoding="utf-8"))
+    assert r2["critic_sidecar_loaded"] is True
+    assert r2["critic_warmfit_mode"] == "skipped_sidecar_loaded"
+
+
+# ============================================================================
+# 4. Statistical Kill-Switch, Stream Post-Rollback Guard & King Curriculum
+# ============================================================================
+
+def test_statistical_kill_switch_ignores_small_sample_noise_but_trips_on_real_collapse() -> None:
+    # 11pp Prince drop on 50 vs 50 games -> z ~ 1.10 (< 2.33): MUST NOT roll back!
+    noisy = online_rl.OnlineTelemetry(
+        games_completed=120,
+        t100_cities=3.55,
+        prince_wr=0.45,
+        baseline_prince_wr=0.56,
+        prince_games=50,
+        baseline_prince_games=50,
+        archipelago_wr=0.35,
+        baseline_archipelago_wr=0.50,
+        archipelago_games=20,
+        baseline_archipelago_games=20,
+    )
+    ks_noisy = online_rl.evaluate_inner_kill_switch(
+        noisy, baseline_t100_cities=4.0, iteration=2
+    )
+    assert not ks_noisy.tripped, f"Small-sample noise falsely tripped kill-switch: {ks_noisy.reasons}"
+    assert "prince_wr_z" in ks_noisy.metrics
+    assert ks_noisy.metrics["prince_wr_z"] < 2.33
+
+    # Real collapse: 56% -> 24% on 50 vs 50 games (z ~ 3.27 >= 2.33): MUST trip!
+    real_drop = online_rl.OnlineTelemetry(
+        games_completed=120,
+        t100_cities=3.6,
+        prince_wr=0.24,
+        baseline_prince_wr=0.56,
+        prince_games=50,
+        baseline_prince_games=50,
+    )
+    ks_real = online_rl.evaluate_inner_kill_switch(real_drop, iteration=2)
+    assert ks_real.tripped
+    assert any("prince_wr_drop_pp" in r for r in ks_real.reasons)
+
+
+def test_stream_post_rollback_attribution_skips_rollout_noise_keeps_hard_guards() -> None:
+    tel = online_rl.OnlineTelemetry(
+        games_completed=120,
+        t100_cities=2.1,
+        prince_wr=0.10,
+        baseline_prince_wr=0.60,
+        val_max_sub_kl=0.02,
+    )
+    ks_skip = online_rl.evaluate_inner_kill_switch(
+        tel, iteration=4, skip_rollout_regression_checks=True
+    )
+    assert not ks_skip.tripped
+    assert ks_skip.metrics.get("post_rollback_rollout_attribution_skipped") is True
+
+    # Hard guards (cp_leak > 0, val_max_sub_kl > 0.15) MUST STILL TRIP!
+    tel_kl = online_rl.OnlineTelemetry(
+        games_completed=120, cp_leak=1, val_max_sub_kl=0.22, t100_cities=4.0
+    )
+    ks_hard = online_rl.evaluate_inner_kill_switch(
+        tel_kl, iteration=4, skip_rollout_regression_checks=True
+    )
+    assert ks_hard.tripped
+    assert any("cp_leak" in r for r in ks_hard.reasons)
+    assert any("val_max_sub_kl" in r for r in ks_hard.reasons)
+
+
+def test_king_breakthrough_curriculum_weights_and_promotion() -> None:
+    sched = online_rl.CurriculumScheduler(initial_stage="king_breakthrough")
+    mix = sched.current_mix()
+    assert mix.stage == "king_breakthrough"
+    assert sum(mix.difficulty_weights.values()) == pytest.approx(1.0)
+    assert mix.difficulty_weights["king"] == pytest.approx(0.55)
+    assert mix.difficulty_weights["prince"] >= 0.20
+
+    mix2 = sched.update(prince_wr=0.62, king_wr=0.22, iteration=3)
+    assert mix2.stage == "king_emperor"
