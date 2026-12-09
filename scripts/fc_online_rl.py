@@ -541,7 +541,7 @@ def resolve_local_binary_path(
     """
     prof = resolve_engine_profile(engine_profile, binary=binary)
     bin_tag = _detect_binary_profile_tag(binary)
-    if bin_tag is not None and bin_tag != prof:
+    if bin_tag is not None and bin_tag != prof and not (bin_tag == "v26_varlen" and prof == "v26_space_conv"):
         raise ValueError(
             f"Refusing mismatched binary {binary!r} (detected profile={bin_tag!r}) "
             f"for requested engine_profile={prof!r}"
