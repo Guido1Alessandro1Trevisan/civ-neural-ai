@@ -4711,7 +4711,7 @@ class OnlineRLLineage:
                 ) from exc
 
             if proc.returncode != 0:
-                err_tail = (proc.stderr or proc.stdout or "").strip()[:300]
+                err_tail = (proc.stderr or proc.stdout or "").strip()[-2000:]
                 raise RuntimeError(
                     f"GPU train step failed on {gpu_name} (rc={proc.returncode}): {err_tail}"
                 )

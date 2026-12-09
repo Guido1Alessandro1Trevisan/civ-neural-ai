@@ -34,28 +34,64 @@ per-subsystem adapters/plugins and without mutating `pure_civformer.py` or `.cvf
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Literal, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
 
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+import numpy as np
 
-from civ_ai.civ5.models.pure_civformer import (
-    NUM_WORLD_TYPES,
-    WORLD_SLOT_EMP,
-    WORLD_SLOT_MEM,
-    WORLD_SLOT_PLAN,
-    PureCivFormer,
-    compute_hex_bias_indices,
-    world_side_to_rel_matrix,
-)
+if TYPE_CHECKING:
+    import torch as _torch
+
+try:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    from civ_ai.civ5.models.pure_civformer import (
+        NUM_WORLD_TYPES,
+        WORLD_SLOT_EMP,
+        WORLD_SLOT_MEM,
+        WORLD_SLOT_PLAN,
+        PureCivFormer,
+        compute_hex_bias_indices,
+        world_side_to_rel_matrix,
+    )
+
+    _HAS_TORCH: bool = True
+except ImportError:  # pragma: no cover - CPU-only controller without PyTorch
+    torch = None  # type: ignore[assignment]
+    nn = None  # type: ignore[assignment]
+    F = None  # type: ignore[assignment]
+    NUM_WORLD_TYPES = 16
+    WORLD_SLOT_EMP = 0
+    WORLD_SLOT_MEM = 1
+    WORLD_SLOT_PLAN = 2
+    PureCivFormer = Any  # type: ignore[misc,assignment]
+    compute_hex_bias_indices = None  # type: ignore[assignment]
+    world_side_to_rel_matrix = None  # type: ignore[assignment]
+    _HAS_TORCH = False
+
+_NNModuleBase = nn.Module if _HAS_TORCH else object
+
+if TYPE_CHECKING:
+    ArrayLike = Union[np.ndarray, _torch.Tensor, Sequence[float]]
+else:
+    ArrayLike = Any
 
 __all__ = [
     "PlanState",
     "RecurrentPlanPureCivFormer",
     "compute_plan_pg_loss",
+    "compute_smdp_plan_advantages",
     "cpp_recurrent_plan_spec",
 ]
+
+# Canonical EmpireFeatIndex offsets in world_feat[:, 0, :] (exact match with CivFullControlCore.h)
+_EMP_EF_CITIES_LOG: int = 2     # log1p(numCities) / 3.0f
+_EMP_EF_AT_WAR_COUNT: int = 15  # clamp(numMajorWars / 4.0f, 0, 2)
+
+
+def _is_torch_tensor(x: Any) -> bool:
+    return _HAS_TORCH and isinstance(x, torch.Tensor)
 
 # Default gate bias: sigmoid(-2.1972246) == 0.10 -> ~10-turn commitment time constant
 # while staying safely below the 0.50 FoW emergency threshold on peaceful turns.
@@ -128,7 +164,7 @@ class PlanState:
         )
 
 
-class RecurrentPlanPureCivFormer(nn.Module):
+class RecurrentPlanPureCivFormer(_NNModuleBase):
     """Unified multi-turn `[PLAN]` commitment wrapper around `PureCivFormer`.
 
     Adds zero per-subsystem plugins and zero `.cvfc v1` tensor sprawl: all 15 subsystems
@@ -148,6 +184,8 @@ class RecurrentPlanPureCivFormer(nn.Module):
         gate_init_bias: float = DEFAULT_GATE_INIT_BIAS,
         allow_risk_override_in_gate: bool = True,
     ) -> None:
+        if not _HAS_TORCH:
+            raise RuntimeError("RecurrentPlanPureCivFormer requires PyTorch, which is not installed")
         super().__init__()
         if not isinstance(base, PureCivFormer):
             raise TypeError(f"Expected base to be PureCivFormer, got {type(base).__name__}")
@@ -206,16 +244,17 @@ class RecurrentPlanPureCivFormer(nn.Module):
         self,
         batch_size: int,
         device: Optional[Union[str, torch.device]] = None,
-        dtype: torch.dtype = torch.float32,
+        dtype: Optional[torch.dtype] = None,
     ) -> PlanState:
         """Create an uninitialized step-0 `PlanState` matching base `PureCivFormer` on turn 0."""
+        eff_dtype = torch.float32 if dtype is None else dtype
         dev = device if device is not None else self.base.plan_basis.device
         return PlanState(
             plan_probs=torch.full(
                 (batch_size, self.n_plans),
                 1.0 / float(self.n_plans),
                 device=dev,
-                dtype=dtype,
+                dtype=eff_dtype,
             ),
             turns_held=torch.zeros(batch_size, device=dev, dtype=torch.long),
             initialized=torch.zeros(batch_size, device=dev, dtype=torch.bool),
@@ -692,7 +731,9 @@ def compute_plan_pg_loss(
         clip_frac = torch.zeros((), device=plan_logits.device, dtype=torch.float32)
         if old_log_probs is not None and clip_eps is not None:
             old_lp = old_log_probs.detach().to(device=plan_logits.device, dtype=torch.float32)
-            ratio = torch.exp((chosen_log_prob - old_lp).clamp(-20.0, 20.0))
+            # Match V-trace rho_bar=1.2 upper ratio cap (log(1.2)=0.1823) so off-policy
+            # negative-advantage revisions cannot spike in PPO -min(ratio*adv, clip*adv).
+            ratio = torch.exp((chosen_log_prob - old_lp).clamp(-4.0, 0.1823215568))
             eps = float(clip_eps)
             surr1 = ratio * adv
             surr2 = torch.clamp(ratio, 1.0 - eps, 1.0 + eps) * adv
@@ -726,6 +767,296 @@ def compute_plan_pg_loss(
             "plan_log_prob": mean_lp.detach(),
             "plan_clip_frac": clip_frac.detach(),
         }
+
+
+def compute_smdp_plan_advantages(
+    turn_rewards: ArrayLike,
+    values: ArrayLike,
+    turns: ArrayLike,
+    dones: ArrayLike,
+    episode_ids: Optional[ArrayLike] = None,
+    *,
+    plan_probs: Optional[ArrayLike] = None,
+    world_feat_emp: Optional[ArrayLike] = None,
+    commit_interval: int = 10,
+    gamma: float = 0.9985,
+    lam_opt: float = 0.0,
+    value_agg: str = "first",
+    at_war_feat_idx: int = _EMP_EF_AT_WAR_COUNT,
+    cities_feat_idx: int = _EMP_EF_CITIES_LOG,
+    plan_change_tol: float = 1e-4,
+    persist_unchanged_min_frac: float = 0.25,
+) -> Tuple[Any, Any, Any]:
+    """Compute exact SMDP option-level `[PLAN]` returns, advantages, and revision-boundary mask.
+
+    Groups per-decision records into chronologically sorted `(episode_id, turn)` buckets
+    (matching `compute_decision_level_turn_gae`), detects `[PLAN]` revision boundaries:
+      - Primary (when valid `plan_probs [N, P]` is provided and non-start unchanged turn
+        fraction >= `persist_unchanged_min_frac` (0.25)):
+            `is_rev[b] = ep_start[b] | (max_c |plan_probs[b, c] - plan_probs[b-1, c]| > 1e-4)`
+      - Fallback (legacy `.npz` without `plan_probs` or continuous EMA mode):
+            `is_rev[b] = ep_start[b] | (turn[b] - last_rev_turn >= commit_interval)`
+            `| (|at_war[b] - at_war[b-1]| > 1e-4) | (|n_cities[b] - n_cities[b-1]| > 1e-4)`
+            using `world_feat_emp[:, 15]` (`EF_AT_WAR_COUNT`) and `world_feat_emp[:, 2]`
+            (`EF_CITIES_LOG`).
+
+    For each option `m` spanning buckets `[b_m, b_{m+1})` of length `K = b_{m+1} - b_m`
+    (or `[b_m, ep_end)` if last option in an episode):
+      - `G_opt = sum_{u=0}^{K-1} gamma^u * r_{b_m + u} + nonterm * gamma^K * V(s_{b_{m+1}})`
+      - `A_opt = (G_opt - V(s_{b_m})) + nonterm * (gamma * lam_opt)^K * A_opt_{m+1}`
+      - `opt_ret = A_opt + V(s_{b_m})` (identically equals `G_opt` when `lam_opt == 0.0`)
+
+    Writes `opt_adv`, `opt_ret`, and `rev_mask = True` ONLY at `first_dec[b_m]`; all
+    non-boundary decisions remain `0.0` / `False`. Pure-NumPy core that preserves
+    `torch.Tensor` container type, dtype, and device when `turn_rewards` is a Tensor.
+    """
+    gamma_f = float(gamma)
+    lam_f = float(lam_opt)
+    interval_i = int(commit_interval)
+    tol_f = float(plan_change_tol)
+    if not (0.0 <= gamma_f <= 1.0):
+        raise ValueError(f"gamma must be in [0, 1], got {gamma}")
+    if not (0.0 <= lam_f <= 1.0):
+        raise ValueError(f"lam_opt must be in [0, 1], got {lam_opt}")
+    if interval_i < 1:
+        raise ValueError(f"commit_interval must be >= 1, got {commit_interval}")
+    if value_agg not in ("first", "mean"):
+        raise ValueError(f"value_agg must be 'first' or 'mean', got {value_agg!r}")
+
+    is_torch = _is_torch_tensor(turn_rewards)
+    out_device = turn_rewards.device if is_torch else None
+    out_torch_dtype = (
+        turn_rewards.dtype
+        if (is_torch and turn_rewards.is_floating_point())
+        else (torch.float32 if _HAS_TORCH else None)
+    )
+
+    if is_torch:
+        r_np = turn_rewards.detach().cpu().numpy().astype(np.float64, copy=False)
+        out_np_dtype = np.float32
+    else:
+        r_raw = np.asarray(turn_rewards)
+        out_np_dtype = np.float64 if r_raw.dtype == np.float64 else np.float32
+        r_np = r_raw.astype(np.float64, copy=False)
+
+    v_np = (
+        values.detach().cpu().numpy().astype(np.float64, copy=False)
+        if _is_torch_tensor(values)
+        else np.asarray(values, dtype=np.float64)
+    )
+    t_np = (
+        turns.detach().cpu().numpy().astype(np.int64, copy=False)
+        if _is_torch_tensor(turns)
+        else np.asarray(turns, dtype=np.int64)
+    )
+    d_np = (
+        dones.detach().cpu().numpy().astype(np.bool_, copy=False)
+        if _is_torch_tensor(dones)
+        else np.asarray(dones, dtype=np.bool_)
+    )
+
+    if r_np.ndim != 1 or v_np.ndim != 1 or t_np.ndim != 1 or d_np.ndim != 1:
+        raise ValueError(
+            f"turn_rewards, values, turns, dones must be 1D, got shapes "
+            f"{r_np.shape}, {v_np.shape}, {t_np.shape}, {d_np.shape}"
+        )
+    n = int(r_np.shape[0])
+    if v_np.shape != (n,) or t_np.shape != (n,) or d_np.shape != (n,):
+        raise ValueError("All per-decision inputs must have identical length")
+
+    if n == 0:
+        if is_torch:
+            return (
+                torch.empty((0,), dtype=out_torch_dtype, device=out_device),
+                torch.empty((0,), dtype=out_torch_dtype, device=out_device),
+                torch.empty((0,), dtype=torch.bool, device=out_device),
+            )
+        return (
+            np.empty((0,), dtype=out_np_dtype),
+            np.empty((0,), dtype=out_np_dtype),
+            np.empty((0,), dtype=np.bool_),
+        )
+
+    if episode_ids is None:
+        ep_np = np.zeros((n,), dtype=np.int64)
+    else:
+        ep_np = (
+            episode_ids.detach().cpu().numpy().astype(np.int64, copy=False).reshape(-1)
+            if _is_torch_tensor(episode_ids)
+            else np.asarray(episode_ids, dtype=np.int64).reshape(-1)
+        )
+        if ep_np.shape[0] != n:
+            raise ValueError(f"episode_ids length {ep_np.shape[0]} != decision length {n}")
+
+    pp_np: Optional[np.ndarray] = None
+    if plan_probs is not None:
+        pp_np = (
+            plan_probs.detach().cpu().numpy().astype(np.float64, copy=False)
+            if _is_torch_tensor(plan_probs)
+            else np.asarray(plan_probs, dtype=np.float64)
+        )
+        if pp_np.ndim != 2 or pp_np.shape[0] != n or pp_np.shape[1] < 1:
+            raise ValueError(f"Expected plan_probs shape ({n}, P>=1), got {pp_np.shape}")
+
+    wf_emp_np: Optional[np.ndarray] = None
+    if world_feat_emp is not None:
+        wf_raw = (
+            world_feat_emp.detach().cpu().numpy().astype(np.float64, copy=False)
+            if _is_torch_tensor(world_feat_emp)
+            else np.asarray(world_feat_emp, dtype=np.float64)
+        )
+        if wf_raw.ndim == 3 and wf_raw.shape[0] == n and wf_raw.shape[1] >= 1:
+            wf_emp_np = wf_raw[:, 0, :]
+        elif wf_raw.ndim == 2 and wf_raw.shape[0] == n:
+            wf_emp_np = wf_raw
+        else:
+            raise ValueError(f"Expected world_feat_emp shape ({n}, D) or ({n}, L, D), got {wf_raw.shape}")
+
+    # Group decisions into chronologically sorted (episode_id, turn) buckets
+    ep_order: Dict[int, int] = {}
+    for eid in ep_np.tolist():
+        if eid not in ep_order:
+            ep_order[eid] = len(ep_order)
+    ep_rank = np.array([ep_order[eid] for eid in ep_np.tolist()], dtype=np.int64)
+    sort_idx = np.lexsort((t_np, ep_rank))
+    ep_sorted = ep_np[sort_idx]
+    t_sorted = t_np[sort_idx]
+
+    is_new = np.empty((n,), dtype=np.bool_)
+    is_new[0] = True
+    if n > 1:
+        is_new[1:] = (ep_sorted[1:] != ep_sorted[:-1]) | (t_sorted[1:] != t_sorted[:-1])
+    bucket_starts = np.flatnonzero(is_new)
+    n_buckets = int(bucket_starts.size)
+
+    first_dec = np.empty((n_buckets,), dtype=np.int64)
+    b_ep = np.empty((n_buckets,), dtype=np.int64)
+    b_turn = np.empty((n_buckets,), dtype=np.int64)
+    b_rew = np.empty((n_buckets,), dtype=np.float64)
+    b_val = np.empty((n_buckets,), dtype=np.float64)
+    b_done = np.empty((n_buckets,), dtype=np.bool_)
+    b_plan: Optional[np.ndarray] = (
+        np.empty((n_buckets, pp_np.shape[1]), dtype=np.float64) if pp_np is not None else None
+    )
+    b_wf: Optional[np.ndarray] = (
+        np.empty((n_buckets, wf_emp_np.shape[1]), dtype=np.float64) if wf_emp_np is not None else None
+    )
+
+    for b in range(n_buckets):
+        s = int(bucket_starts[b])
+        e = int(bucket_starts[b + 1]) if (b + 1 < n_buckets) else n
+        orig_idxs = sort_idx[s:e]
+        first_dec[b] = int(orig_idxs[0])
+        b_ep[b] = int(ep_sorted[s])
+        b_turn[b] = int(t_sorted[s])
+        b_rew[b] = float(np.sum(r_np[orig_idxs]))
+        b_val[b] = float(v_np[orig_idxs[0]]) if value_agg == "first" else float(np.mean(v_np[orig_idxs]))
+        b_done[b] = bool(np.any(d_np[orig_idxs]))
+        if b_plan is not None and pp_np is not None:
+            b_plan[b] = pp_np[orig_idxs[0]]
+        if b_wf is not None and wf_emp_np is not None:
+            b_wf[b] = wf_emp_np[orig_idxs[0]]
+
+    # Episode start boundaries (new episode_id OR immediately after a terminal done=True bucket)
+    ep_start = np.zeros((n_buckets,), dtype=np.bool_)
+    ep_start[0] = True
+    if n_buckets > 1:
+        ep_start[1:] = (b_ep[1:] != b_ep[:-1]) | b_done[:-1]
+
+    # Detect [PLAN] revision boundaries: primary bit-exact plan_probs vs fallback turn/FoW
+    use_primary = False
+    plan_diff = np.zeros((n_buckets,), dtype=np.float64)
+    if b_plan is not None and n_buckets > 1:
+        row_valid = np.all(np.isfinite(b_plan), axis=-1) & (np.abs(np.sum(b_plan, axis=-1) - 1.0) < 0.1)
+        non_start_mask = ~ep_start
+        n_non_start = int(np.count_nonzero(non_start_mask))
+        if n_non_start > 0 and float(np.mean(row_valid)) > 0.9:
+            plan_diff[1:] = np.max(np.abs(b_plan[1:] - b_plan[:-1]), axis=-1)
+            unchanged_non_start = non_start_mask & (plan_diff <= tol_f)
+            unchanged_frac = float(np.count_nonzero(unchanged_non_start)) / float(n_non_start)
+            if unchanged_frac >= float(persist_unchanged_min_frac):
+                use_primary = True
+
+    is_rev = np.zeros((n_buckets,), dtype=np.bool_)
+    if use_primary:
+        is_rev = ep_start | (plan_diff > tol_f)
+    else:
+        has_war_col = b_wf is not None and (0 <= int(at_war_feat_idx) < b_wf.shape[1])
+        has_cities_col = b_wf is not None and (0 <= int(cities_feat_idx) < b_wf.shape[1])
+        last_rev_turn = int(b_turn[0])
+        for b in range(n_buckets):
+            if ep_start[b]:
+                is_rev[b] = True
+                last_rev_turn = int(b_turn[b])
+                continue
+            interval_due = (int(b_turn[b]) - last_rev_turn) >= interval_i
+            war_chg = (
+                bool(abs(float(b_wf[b, at_war_feat_idx]) - float(b_wf[b - 1, at_war_feat_idx])) > tol_f)
+                if (has_war_col and b_wf is not None)
+                else False
+            )
+            city_chg = (
+                bool(abs(float(b_wf[b, cities_feat_idx]) - float(b_wf[b - 1, cities_feat_idx])) > tol_f)
+                if (has_cities_col and b_wf is not None)
+                else False
+            )
+            if interval_due or war_chg or city_chg:
+                is_rev[b] = True
+                last_rev_turn = int(b_turn[b])
+
+    # Compute exact SMDP option returns and SMDP GAE per episode in FP64
+    opt_adv = np.zeros((n,), dtype=np.float64)
+    opt_ret = np.zeros((n,), dtype=np.float64)
+    rev_mask = np.zeros((n,), dtype=np.bool_)
+
+    ep_starts_idx = np.flatnonzero(ep_start)
+    n_eps = int(ep_starts_idx.size)
+    gamma_lam = gamma_f * lam_f
+
+    for ei in range(n_eps):
+        ep_lo = int(ep_starts_idx[ei])
+        ep_hi = int(ep_starts_idx[ei + 1]) if (ei + 1 < n_eps) else n_buckets
+        rev_buckets = [b for b in range(ep_lo, ep_hi) if bool(is_rev[b])]
+        if not rev_buckets:
+            continue
+        m_cnt = len(rev_buckets)
+        next_a_opt = 0.0
+        for m in range(m_cnt - 1, -1, -1):
+            b_m = rev_buckets[m]
+            b_next = rev_buckets[m + 1] if (m + 1 < m_cnt) else ep_hi
+            k_len = b_next - b_m
+            nonterm = 1.0 if (m + 1 < m_cnt) else 0.0
+
+            # G_opt = sum_{u=0}^{K-1} gamma^u * r_{b_m + u} + nonterm * gamma^K * V(s_{b_{m+1}})
+            g_sum = 0.0
+            disc = 1.0
+            for u in range(k_len):
+                g_sum += disc * float(b_rew[b_m + u])
+                disc *= gamma_f
+            if nonterm > 0.0:
+                g_opt = g_sum + disc * float(b_val[b_next])
+                a_opt = (g_opt - float(b_val[b_m])) + (gamma_lam ** k_len) * next_a_opt
+            else:
+                g_opt = g_sum
+                a_opt = g_opt - float(b_val[b_m])
+
+            dec_idx = int(first_dec[b_m])
+            opt_adv[dec_idx] = a_opt
+            opt_ret[dec_idx] = a_opt + float(b_val[b_m])
+            rev_mask[dec_idx] = True
+            next_a_opt = a_opt
+
+    if is_torch:
+        return (
+            torch.from_numpy(opt_adv).to(device=out_device, dtype=out_torch_dtype),
+            torch.from_numpy(opt_ret).to(device=out_device, dtype=out_torch_dtype),
+            torch.from_numpy(rev_mask).to(device=out_device, dtype=torch.bool),
+        )
+    return (
+        opt_adv.astype(out_np_dtype),
+        opt_ret.astype(out_np_dtype),
+        rev_mask,
+    )
 
 
 def cpp_recurrent_plan_spec() -> str:
