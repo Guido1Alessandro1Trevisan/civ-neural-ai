@@ -106,3 +106,23 @@ Four structural primitives enforce multi-agent coordination without chat theater
 - **Always `Gemini 4 Neon · high` (`Model="inherit"`):** Never downgrade subagents to `flash` or `flash_lite`. Every experiment track, engineering agent, and Red-Team Council subagent MUST inherit the controller's `Gemini 4 Neon · high` model (paired with `codex exec` / `claude -p` for independent cross-model critique).
 - Never stop at an interactive prompt while remaining GCP budget `> $20`, `runs/BUDGET_HALT.lock` is absent, and `DEITY_CERTIFIED` (`N = 36` sealed `900001..900036`, Wilson CI low `> 50%`, `cp_leak = 0`) is unmet.
 - Every task/subagent completion immediately dispatches the next queued slot or triggers the 3-Lens Red-Team Council, with unconditional `finally:` VM auto-stop on every Spot CPU worker and GPU VM (`civ5-rl-learner`, `civ5-rl-gpu-v2`).
+
+---
+
+## 6. Controller SSH & Switching Antigravity (`agy`) Accounts
+
+Never copy or overwrite internal OAuth token files (`antigravity-oauth-token`) between machines — always switch accounts via `agy`'s own sign-in flow on `civ5-controller`:
+
+```bash
+gcloud compute ssh guido@civ5-controller \
+  --zone=us-central1-a \
+  --project=reinforcenow \
+  --account=guido@reinforcenow.com \
+  --tunnel-through-iap \
+  --ssh-key-file=$HOME/.ssh/civ5_gcp_ed25519
+```
+
+Once connected on `civ5-controller`:
+1. Run `agy` (or `tmux attach -t civ` to switch inside the active controller session).
+2. Run `/logout`, then `/login`, and complete the printed OAuth URL in your browser with the target account.
+3. Verify the active quota with `agy usage` (or switch models via `/model` if the current account still has Claude/GPT quota).
