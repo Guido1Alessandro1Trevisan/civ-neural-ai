@@ -1927,6 +1927,17 @@ inline void RunCityProduction(CvPlayer& kPlayer,
             const float turnsNorm = empire_detail::ClampF(static_cast<float>(estTurns) / 25.0f, 0.0f, 3.0f);
             // Fix Blind Spot #2: PROJECT_APOLLO_PROGRAM has Spaceship=0 in equal.db!
             const bool isSpaceship = empire_detail::IsSpaceshipOrApolloProject(pkP);
+            // V26 Space-Conversion Diff 3c: prevent slow satellites from locking out PROJECT_APOLLO_PROGRAM
+            // (MaxTeamInstances==1) for 30-70 turns while a >=2x faster Capital/hub exists!
+            float projRelProd = 1.0f;
+            if (v26SpaceConv && isSpaceship) {
+                projRelProd = empire_detail::ClampF(cityProd / std::max(1.0f, maxOwnNonPuppetProd), 0.0f, 1.5f);
+                const bool isUniqueProj = (pkP->GetMaxTeamInstances() == 1);
+                if (isUniqueProj && !isCapital && estTurns >= 16 &&
+                    cityProd < 0.50f * maxOwnNonPuppetProd && maxOwnNonPuppetProd >= 2.0f * cityProd) {
+                    continue;
+                }
+            }
 
             const float val = isSpaceship ? 3.00f : 1.00f;
             const float urgency = isSpaceship ? 2.50f : 0.30f;
@@ -1937,7 +1948,7 @@ inline void RunCityProduction(CvPlayer& kPlayer,
             c.v2_feat[1] = costLog;
             c.v2_feat[2] = 0.0f;
             c.v2_feat[3] = isSpaceship ? 1.5f : 0.5f;
-            c.v2_feat[4] = 1.0f;
+            c.v2_feat[4] = (v26SpaceConv && isSpaceship) ? projRelProd : 1.0f;
             c.v2_feat[5] = isCapital ? 1.0f : 0.0f;
             c.has_v2_feat = true;
             if (empire_detail::GetFeatSchemaVersion() >= 2) {
