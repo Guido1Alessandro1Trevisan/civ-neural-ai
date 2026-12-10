@@ -1280,14 +1280,16 @@ inline void RunResearch(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
     }
     const TechTypes eChosen = static_cast<TechTypes>(cands[static_cast<size_t>(chosenIdx)].id);
 
-    if (eCurTech != NO_TECH && eChosen == eCurTech) {
-        audit.RecordOrderExecution(ePlayer, SUB_RESEARCH, "Empire::SetResearch", true, turn);
-    } else {
+    {
         NeuralOrderScope scope(ePlayer, SUB_RESEARCH);
-        kPlayer.clearResearchQueue();
-        const bool pushed = kPlayer.pushResearch(eChosen, true);
-        const bool accepted = pushed && (pTechs->GetCurrentResearch() == eChosen);
-        audit.RecordOrderExecution(ePlayer, SUB_RESEARCH, "Empire::SetResearch", accepted, turn);
+        if (eCurTech != NO_TECH && eChosen == eCurTech) {
+            audit.RecordOrderExecution(ePlayer, SUB_RESEARCH, "Empire::SetResearch", true, turn);
+        } else {
+            kPlayer.clearResearchQueue();
+            const bool pushed = kPlayer.pushResearch(eChosen, true);
+            const bool accepted = pushed && (pTechs->GetCurrentResearch() == eChosen);
+            audit.RecordOrderExecution(ePlayer, SUB_RESEARCH, "Empire::SetResearch", accepted, turn);
+        }
     }
 }
 
