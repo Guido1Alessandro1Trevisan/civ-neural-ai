@@ -56,16 +56,21 @@ Additional durable runtime files:
 
 Never copy or overwrite internal OAuth token files (`antigravity-oauth-token`) between machines — always switch accounts via `agy`'s own sign-in flow on `civ5-controller`:
 
+**Direct attach to the `civ` tmux session (one copy-pasteable command):**
 ```bash
 gcloud compute ssh guido@civ5-controller \
   --zone=us-central1-a \
   --project=reinforcenow \
   --account=guido@reinforcenow.com \
   --tunnel-through-iap \
-  --ssh-key-file=$HOME/.ssh/civ5_gcp_ed25519
+  --ssh-key-file="$HOME/.ssh/civ5_gcp_ed25519" \
+  -- -t "tmux attach -t civ"
 ```
 
-Once connected on `civ5-controller`:
-1. Run `agy` (or `tmux attach -t civ` to switch inside the active controller session).
-2. Run `/logout`, then `/login`, and complete the printed OAuth URL in your browser with the target account.
-3. Verify the active quota with `agy usage` (or switch models via `/model` if the current account still has Claude/GPT quota).
+*(Or drop `-- -t "tmux attach -t civ"` to open a plain shell on `civ5-controller` first.)*
+
+Once inside `agy` (`tmux: civ`):
+1. **Switch model** (if the current model hit quota): run `/model`.
+2. **Switch Google account**: run `/logout`, exit (`Ctrl+D` twice), restart `agy`, and complete the printed OAuth URL in your browser with the target account.
+3. **Switch to another CLI agent** (e.g., `claude` or `codex`): run `/exit`, then start `claude` or `codex` inside `/home/guido/civ`.
+4. **Detach cleanly** (keeps `tmux: civ` running in the background): press `Ctrl+B` then `D`.
