@@ -2372,6 +2372,7 @@ def run_one_game_job(
         ep_id = int(job["episode_id"])
         did_i = int(job["diff_id"])
         seed_i = int(job["seed"])
+        is_scenario_ep = bool(job.get("is_scenario", False) or str(job.get("load_save") or "").strip())
 
         if rc == 0 and cp_leak == 0 and fct1.is_file() and fct1.stat().st_size > 64:
             if sample_fct1_out is not None:
@@ -2415,7 +2416,6 @@ def run_one_game_job(
                 for idx_r, t_i in enumerate(rec_turns):
                     last_idx_for_t[t_i] = idx_r
 
-                is_scenario_ep = bool(job.get("is_scenario", False) or str(job.get("load_save") or "").strip())
                 is_truncated_ep = bool(is_scenario_ep and term_alive and not bool(e_info.get("official_ended", False)))
 
                 turn_r_by_t = compute_causal_deity_v4_turn_rewards(

@@ -1658,6 +1658,54 @@ def test_mutation_bug33_uncapped_scenario_flood_vs_causal_scenario_quota(tmp_pat
     assert meta_fix["full_episodes"] >= 5 and meta_fix["diff_row_share"]["prince"] >= 0.15
 
 
+def test_mutation_bug36_90s_grace_bypass_causes_100pct_scenario_iter1() -> None:
+    """Mutation test (Bug #36): collapsing `scenario_full_game_grace_deadline` down to the 90s
+    `non_prince_grace_deadline` reproduces wave13b_v2 Iter 1's premature 100%-scenario merge at t=95s
+    (0 full games), whereas the dedicated 420s cold-start grace cleanly blocks it."""
+    import fc_online_rl as online_rl
+
+    t0 = 1000.0
+    deadline = t0 + 900.0
+    np_grace, sc_grace = online_rl.compute_stream_grace_deadlines(t0, deadline, max_scenario_row_share=0.45)
+    scen_only = [
+        {"chunk_id": f"sc_{i}", "decisions": 10000, "meta": {"policy_iter": 0, "sc_dec": 10000, "fu_dec": 0}}
+        for i in range(28)
+    ]
+    _diff = lambda e: (0, int(e["decisions"]))
+    _scen = lambda e: (int(e["meta"]["sc_dec"]), int(e["meta"]["fu_dec"]))
+
+    # Mutation: using 90s np_grace as scenario_full_game_grace_deadline -> falsely returns True at t=95s with 0 full games!
+    ready_mut = online_rl.is_staged_stream_ready_for_merge(
+        now_ts=t0 + 95.0,
+        accumulated_decisions=280000,
+        poll_target_decisions=220000,
+        staged_entries=scen_only,
+        max_scenario_row_share=0.45,
+        max_prince_row_share=0.33,
+        non_prince_grace_deadline=np_grace,
+        scenario_full_game_grace_deadline=np_grace,  # MUTATION!
+        entry_diff_fn=_diff,
+        entry_scen_fn=_scen,
+    )
+    assert ready_mut is True, "Mutation sanity: 90s grace bypass reproduces 100%-scenario merge with 0 full games"
+
+    # Fixed: dedicated sc_grace (>=420s) blocks premature merge until Turn-0 full games arrive!
+    ready_fix = online_rl.is_staged_stream_ready_for_merge(
+        now_ts=t0 + 95.0,
+        accumulated_decisions=280000,
+        poll_target_decisions=220000,
+        staged_entries=scen_only,
+        max_scenario_row_share=0.45,
+        max_prince_row_share=0.33,
+        non_prince_grace_deadline=np_grace,
+        scenario_full_game_grace_deadline=sc_grace,
+        entry_diff_fn=_diff,
+        entry_scen_fn=_scen,
+    )
+    assert ready_fix is False
+
+
+
 
 
 

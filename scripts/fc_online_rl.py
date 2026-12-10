@@ -348,8 +348,197 @@ SSH_TIMEOUT_SEC = 120.0
 SSH_CLEANUP_TIMEOUT_SEC = 15.0
 SCP_TIMEOUT_SEC = 300.0
 SSH_COLLECT_TIMEOUT_SEC = 900.0
-SSH_TRAIN_TIMEOUT_SEC = 900.0
+SSH_TRAIN_TIMEOUT_SEC = 1200.0
 VGS_TIMEOUT_SEC = 600.0
+
+
+def resolve_gpu_train_timeout_sec(
+    gpu_name: str,
+    bptt_len: int = 1,
+    machine_type: str = "",
+) -> float:
+    """Return dynamic SSH training timeout (Bug #35) so L4 BPTT=8 is never killed at 900s."""
+    nm = str(gpu_name or "").strip().lower()
+    mt = str(machine_type or "").strip().lower()
+    is_l4 = ("l4" in nm) or ("gpu-v2" in nm) or mt.startswith("g2-")
+    if int(bptt_len or 1) > 1:
+        if is_l4:
+            return 2700.0
+        return 1800.0
+    if is_l4:
+        return 1800.0
+    return float(SSH_TRAIN_TIMEOUT_SEC)
+
+
+def compute_stream_grace_deadlines(
+    now_poll_init: float,
+    deadline: float,
+    *,
+    max_scenario_row_share: Optional[float] = None,
+) -> Tuple[float, float]:
+    """Return `(non_prince_grace_deadline, scenario_full_game_grace_deadline)` (Bug #36).
+
+    Turn-0 full games require ~150-240s on cold start whereas 40T siege scenarios finish in ~23s.
+    Reusing the 90s `non_prince_grace_deadline` for `max_scenario_row_share` caused Iter 1 to merge
+    100% scenarios / 0 full games before the first Turn-0 game could finish.
+    """
+    span = max(1.0, float(deadline) - float(now_poll_init))
+    non_prince_grace = min(float(deadline), float(now_poll_init) + min(90.0, 0.5 * span))
+    if max_scenario_row_share is not None:
+        scen_full_grace = min(float(deadline), float(now_poll_init) + min(420.0, 0.70 * span))
+    else:
+        scen_full_grace = non_prince_grace
+    return non_prince_grace, scen_full_grace
+
+
+def is_staged_stream_ready_for_merge(
+    *,
+    now_ts: float,
+    accumulated_decisions: int,
+    poll_target_decisions: int,
+    staged_entries: Sequence[Mapping[str, Any]],
+    max_scenario_row_share: Optional[float],
+    max_prince_row_share: Optional[float],
+    non_prince_grace_deadline: float,
+    scenario_full_game_grace_deadline: float,
+    entry_diff_fn: Callable[[Mapping[str, Any]], Tuple[int, int]],
+    entry_scen_fn: Callable[[Mapping[str, Any]], Tuple[int, int]],
+) -> bool:
+    """Return True iff staged streaming chunks are ready to merge without 100%-scenario or Prince-flood bypass."""
+    if int(accumulated_decisions) < int(poll_target_decisions):
+        return False
+    # Bug #33/#36: Check Turn-0 full-game readiness FIRST under the dedicated 420s cold-start grace
+    # deadline so fast 40T scenarios NEVER trip the 90s Prince grace deadline with 0 full games!
+    if max_scenario_row_share is not None:
+        tot_sc_dec = 0
+        tot_full_dec = 0
+        for _se in staged_entries:
+            _sd, _fd = entry_scen_fn(_se)
+            tot_sc_dec += int(_sd)
+            tot_full_dec += int(_fd)
+        eff_usable_scen = tot_full_dec + min(tot_sc_dec, int(poll_target_decisions * float(max_scenario_row_share)))
+        if (tot_full_dec <= 0 or eff_usable_scen < int(poll_target_decisions)) and float(now_ts) < float(
+            scenario_full_game_grace_deadline
+        ):
+            return False
+    if max_prince_row_share is None or float(now_ts) >= float(non_prince_grace_deadline):
+        return True
+    tot_p_dec = 0
+    tot_np_dec = 0
+    for _se in staged_entries:
+        _pd, _npd = entry_diff_fn(_se)
+        tot_p_dec += int(_pd)
+        tot_np_dec += int(_npd)
+    eff_usable_dec = tot_np_dec + min(tot_p_dec, int(poll_target_decisions * float(max_prince_row_share)))
+    return eff_usable_dec >= int(poll_target_decisions)
+
+
+def select_streaming_chunks_for_merge(
+    staged_entries: Sequence[Dict[str, Any]],
+    *,
+    select_target_decisions: int,
+    max_prince_row_share: Optional[float],
+    max_scenario_row_share: Optional[float],
+    entry_diff_fn: Callable[[Mapping[str, Any]], Tuple[int, int]],
+    entry_scen_fn: Callable[[Mapping[str, Any]], Tuple[int, int]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Select newest-policy chunks honoring both Prince and causal scenario quotas (Bugs #31/#33/#36).
+
+    When `max_scenario_row_share` is active, selects from full-game-bearing chunks up to `target_full_sel`
+    and scenario-bearing chunks up to `target_scen_sel` (both strictly newest `policy_iter` first) before
+    any fallback top-up — preventing both 100%-scenario floods AND 0%-scenario starvation!
+    """
+    def _chunk_sort_key(e: Mapping[str, Any]) -> Tuple[int, float, str]:
+        p_it = int(e["meta"].get("policy_iter", 0) or 0)
+        cid = str(e["chunk_id"])
+        if max_prince_row_share is None:
+            return (-p_it, 0.0, cid)
+        _pd, _npd = entry_diff_fn(e)
+        _tot = max(1, int(_pd) + int(_npd))
+        return (-p_it, -float(_npd) / float(_tot), cid)
+
+    ordered_entries = sorted(staged_entries, key=_chunk_sort_key)
+    if max_scenario_row_share is None:
+        selected_entries: List[Dict[str, Any]] = []
+        excess_entries: List[Dict[str, Any]] = []
+        selected_decisions = 0
+        selected_prince_dec = 0
+        selected_non_prince_dec = 0
+        for entry in ordered_entries:
+            if max_prince_row_share is not None:
+                eff_sel = selected_non_prince_dec + min(
+                    selected_prince_dec, int(select_target_decisions * float(max_prince_row_share))
+                )
+                done_selecting = (eff_sel >= select_target_decisions) and bool(selected_entries)
+            else:
+                done_selecting = (selected_decisions >= select_target_decisions) and bool(selected_entries)
+            if done_selecting:
+                excess_entries.append(entry)
+                continue
+            selected_entries.append(entry)
+            selected_decisions += int(entry["decisions"])
+            _pd, _npd = entry_diff_fn(entry)
+            selected_prince_dec += int(_pd)
+            selected_non_prince_dec += int(_npd)
+        return selected_entries, excess_entries
+
+    target_scen_sel = max(1, int(math.floor(float(select_target_decisions) * float(max_scenario_row_share))))
+    target_full_sel = max(1, int(select_target_decisions) - target_scen_sel)
+    selected_ids: set[int] = set()
+    selected_entries = []
+    sel_full_dec = 0
+    sel_scen_dec = 0
+    sel_prince_dec = 0
+    sel_non_prince_dec = 0
+
+    def _take(idx_e: int, entry: Dict[str, Any]) -> None:
+        nonlocal sel_full_dec, sel_scen_dec, sel_prince_dec, sel_non_prince_dec
+        selected_ids.add(idx_e)
+        selected_entries.append(entry)
+        _sd, _fd = entry_scen_fn(entry)
+        sel_scen_dec += int(_sd)
+        sel_full_dec += int(_fd)
+        _pd, _npd = entry_diff_fn(entry)
+        sel_prince_dec += int(_pd)
+        sel_non_prince_dec += int(_npd)
+
+    # Pass A: full-game-bearing chunks (newest policy_iter first, King/Emperor-rich first)
+    for idx_e, entry in enumerate(ordered_entries):
+        _sd, _fd = entry_scen_fn(entry)
+        if int(_fd) <= 0:
+            continue
+        need_full = sel_full_dec < target_full_sel
+        need_np = (
+            max_prince_row_share is not None
+            and (sel_non_prince_dec + min(sel_prince_dec, int(select_target_decisions * float(max_prince_row_share))))
+            < target_full_sel
+        )
+        if not (need_full or need_np):
+            break
+        _take(idx_e, entry)
+
+    # Pass B: scenario-bearing chunks (newest policy_iter first) up to target_scen_sel
+    for idx_e, entry in enumerate(ordered_entries):
+        if idx_e in selected_ids:
+            continue
+        _sd, _fd = entry_scen_fn(entry)
+        if int(_sd) <= 0:
+            continue
+        if sel_scen_dec >= target_scen_sel:
+            break
+        _take(idx_e, entry)
+
+    # Pass C: fallback top-up if combined effective decisions are still short of select_target_decisions
+    for idx_e, entry in enumerate(ordered_entries):
+        if idx_e in selected_ids:
+            continue
+        eff_sc = sel_full_dec + min(sel_scen_dec, target_scen_sel)
+        if eff_sc >= select_target_decisions and bool(selected_entries):
+            break
+        _take(idx_e, entry)
+
+    excess_entries = [entry for idx_e, entry in enumerate(ordered_entries) if idx_e not in selected_ids]
+    return selected_entries, excess_entries
 
 DEFAULT_OOM_SCORE_ADJ_PATH = Path("/proc/self/oom_score_adj")
 DEFAULT_WORKER_OOM_SCORE_ADJ = 1000
@@ -447,6 +636,15 @@ DEFAULT_GPU_VMS: Dict[str, VMNode] = {
     "civ5-rl-learner": VMNode(
         "civ5-rl-learner",
         "us-central1-a",
+        vcpus=12,
+        threads_per_core=2,
+        hourly_usd=1.10,
+        kind="gpu",
+        machine_type="a2-highgpu-1g",
+    ),
+    "civ5-rl-learner-e1": VMNode(
+        "civ5-rl-learner-e1",
+        "us-central1-b",
         vcpus=12,
         threads_per_core=2,
         hourly_usd=1.10,
@@ -7570,35 +7768,25 @@ class OnlineRLLineage:
                 self._vm_last_usable_chunk_ts.setdefault(vn, now_poll_init)
 
         deadline = now_poll_init + float(self.config.stream_collect_timeout_sec)
-        non_prince_grace_deadline = min(deadline, now_poll_init + min(90.0, 0.5 * max(1.0, deadline - now_poll_init)))
+        non_prince_grace_deadline, scenario_full_game_grace_deadline = compute_stream_grace_deadlines(
+            now_poll_init,
+            deadline,
+            max_scenario_row_share=max_scenario_row_share,
+        )
 
         def _staged_ready_for_merge(now_ts: float) -> bool:
-            if accumulated_decisions < poll_target_decisions:
-                return False
-            if now_ts >= non_prince_grace_deadline:
-                return True
-            # Bug #33: When scenario bank is active, wait for Turn-0 full games to arrive so fast 40T
-            # scenarios never fill Iter 1 (or any iter) to 100% scenario / 0% full games!
-            if max_scenario_row_share is not None:
-                tot_sc_dec = 0
-                tot_full_dec = 0
-                for _se in staged_entries:
-                    _sd, _fd = _entry_scenario_decisions(_se)
-                    tot_sc_dec += _sd
-                    tot_full_dec += _fd
-                eff_usable_scen = tot_full_dec + min(tot_sc_dec, int(poll_target_decisions * max_scenario_row_share))
-                if eff_usable_scen < poll_target_decisions:
-                    return False
-            if max_prince_row_share is None:
-                return True
-            tot_p_dec = 0
-            tot_np_dec = 0
-            for _se in staged_entries:
-                _pd, _npd = _entry_diff_decisions(_se)
-                tot_p_dec += _pd
-                tot_np_dec += _npd
-            eff_usable_dec = tot_np_dec + min(tot_p_dec, int(poll_target_decisions * max_prince_row_share))
-            return eff_usable_dec >= poll_target_decisions
+            return is_staged_stream_ready_for_merge(
+                now_ts=now_ts,
+                accumulated_decisions=accumulated_decisions,
+                poll_target_decisions=poll_target_decisions,
+                staged_entries=staged_entries,
+                max_scenario_row_share=max_scenario_row_share,
+                max_prince_row_share=max_prince_row_share,
+                non_prince_grace_deadline=non_prince_grace_deadline,
+                scenario_full_game_grace_deadline=scenario_full_game_grace_deadline,
+                entry_diff_fn=_entry_diff_decisions,
+                entry_scen_fn=_entry_scenario_decisions,
+            )
 
         poll_count = 0
         fleet_stream_stalled = False
@@ -7841,53 +8029,17 @@ class OnlineRLLineage:
                 },
             )
 
-        # P0 #3 + Bug #18 + Bug #28: Always prioritize NEWEST `policy_iter` first (`-p_it`, preventing
-        # lag-1 chunks from starving fresh `cur_policy_iter` chunks and skipping every odd policy!),
-        # and within a policy_iter prioritize King/Emperor-rich chunks when `max_prince_row_share` is active.
-        def _chunk_sort_key(e: Mapping[str, Any]) -> Tuple[int, float, str]:
-            p_it = int(e["meta"].get("policy_iter", 0) or 0)
-            cid = str(e["chunk_id"])
-            if max_prince_row_share is None:
-                return (-p_it, 0.0, cid)
-            _pd, _npd = _entry_diff_decisions(e)
-            _tot = max(1, _pd + _npd)
-            return (-p_it, -float(_npd) / float(_tot), cid)
-
-        ordered_entries = sorted(staged_entries, key=_chunk_sort_key)
-        selected_entries: List[Dict[str, Any]] = []
-        excess_entries: List[Dict[str, Any]] = []
-        selected_decisions = 0
-        selected_prince_dec = 0
-        selected_non_prince_dec = 0
-        selected_scen_dec = 0
-        selected_full_dec = 0
-        for entry in ordered_entries:
-            done_diff = True
-            if max_prince_row_share is not None:
-                eff_sel = selected_non_prince_dec + min(
-                    selected_prince_dec, int(select_target_decisions * max_prince_row_share)
-                )
-                done_diff = eff_sel >= select_target_decisions
-            else:
-                done_diff = selected_decisions >= select_target_decisions
-            done_scen = True
-            if max_scenario_row_share is not None:
-                eff_sel_sc = selected_full_dec + min(
-                    selected_scen_dec, int(select_target_decisions * max_scenario_row_share)
-                )
-                done_scen = eff_sel_sc >= select_target_decisions
-            done_selecting = done_diff and done_scen and bool(selected_entries)
-            if done_selecting:
-                excess_entries.append(entry)
-                continue
-            selected_entries.append(entry)
-            selected_decisions += int(entry["decisions"])
-            _pd, _npd = _entry_diff_decisions(entry)
-            selected_prince_dec += _pd
-            selected_non_prince_dec += _npd
-            _sd, _fd = _entry_scenario_decisions(entry)
-            selected_scen_dec += _sd
-            selected_full_dec += _fd
+        # P0 #3 + Bug #18 + Bug #31 + Bug #33/#36: Always prioritize NEWEST `policy_iter` first,
+        # and when scenario bank is active select balanced full-game + scenario pools cleanly.
+        selected_entries, excess_entries = select_streaming_chunks_for_merge(
+            staged_entries,
+            select_target_decisions=select_target_decisions,
+            max_prince_row_share=max_prince_row_share,
+            max_scenario_row_share=max_scenario_row_share,
+            entry_diff_fn=_entry_diff_decisions,
+            entry_scen_fn=_entry_scenario_decisions,
+        )
+        selected_decisions = sum(int(e["decisions"]) for e in selected_entries)
 
         selected_chunks = [e["meta"] for e in selected_entries]
         selected_npz_paths = [Path(e["npz_path"]) for e in selected_entries if Path(e["npz_path"]).is_file()]
@@ -8751,17 +8903,23 @@ class OnlineRLLineage:
             f"{env_prefix} " + " ".join(shlex.quote(arg) for arg in train_argv)
         )
         ssh_cmd = [*_ssh_base(gpu_ip), remote_cmd]
+        gpu_mt = str((self.fleet.active_gpu_vm or {}).get("machine_type") or "")
+        train_timeout_sec = resolve_gpu_train_timeout_sec(
+            gpu_name,
+            bptt_len=int(config.bptt_len or 1),
+            machine_type=gpu_mt,
+        )
         try:
             try:
                 proc = self.run_cmd_fn(
                     ssh_cmd,
                     capture_output=True,
                     text=True,
-                    timeout=SSH_TRAIN_TIMEOUT_SEC,
+                    timeout=train_timeout_sec,
                 )
             except subprocess.TimeoutExpired as exc:
                 raise RuntimeError(
-                    f"GPU train step timed out on {gpu_name} after {SSH_TRAIN_TIMEOUT_SEC:.0f}s"
+                    f"GPU train step timed out on {gpu_name} after {train_timeout_sec:.0f}s"
                 ) from exc
 
             if proc.returncode != 0:

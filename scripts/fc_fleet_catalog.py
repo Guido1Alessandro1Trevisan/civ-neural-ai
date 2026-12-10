@@ -123,6 +123,7 @@ CPU_FLEET: Tuple[VMNode, ...] = (
 
 GPU_VMS: Dict[str, VMNode] = {
     "civ5-rl-learner": _node("civ5-rl-learner", "us-central1-a", "a2-highgpu-1g", kind="gpu"),
+    "civ5-rl-learner-e1": _node("civ5-rl-learner-e1", "us-central1-b", "a2-highgpu-1g", kind="gpu"),
     "civ5-rl-learner-2": _node("civ5-rl-learner-2", "us-central1-b", "a2-highgpu-1g", kind="gpu"),
     "civ5-rl-learner-3": _node("civ5-rl-learner-3", "us-central1-c", "a2-highgpu-1g", kind="gpu"),
     "civ5-rl-learner-4": _node("civ5-rl-learner-4", "us-central1-b", "a2-highgpu-1g", kind="gpu"),

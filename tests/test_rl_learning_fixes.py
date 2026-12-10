@@ -3208,6 +3208,101 @@ def test_bug34_vram_safe_bptt_world_checkpoint_and_chunked_score_actions_exact_p
     assert checked_params >= 20
 
 
+def test_bug35_dynamic_gpu_train_timeout_and_l4_min_l_checkpointing() -> None:
+    """Regression test (Bug #35): L4 BPTT=8 gets >=2700s SSH timeout (never killed at 900s),
+    A100 BPTT=8 gets >=1800s, civ5-rl-learner-e1 is in GPU catalogs, and L4 skips redundant
+    encode_world recomputation on L=64/96 while still checkpointing L>=128."""
+    import fc_online_rl as online_rl
+    import fc_fleet_catalog as catalog
+    import fc_real_bnw_rl as bnw_rl
+
+    assert "civ5-rl-learner-e1" in catalog.GPU_VMS
+    assert "civ5-rl-learner-e1" in online_rl.DEFAULT_GPU_VMS
+    assert online_rl.DEFAULT_GPU_VMS["civ5-rl-learner-e1"].machine_type == "a2-highgpu-1g"
+
+    assert online_rl.resolve_gpu_train_timeout_sec("civ5-rl-l4-burst-e240dd", bptt_len=8, machine_type="g2-standard-12") >= 2700.0
+    assert online_rl.resolve_gpu_train_timeout_sec("civ5-rl-gpu-v2", bptt_len=8, machine_type="g2-standard-16") >= 2700.0
+    assert online_rl.resolve_gpu_train_timeout_sec("civ5-rl-learner", bptt_len=8, machine_type="a2-highgpu-1g") >= 1800.0
+    assert online_rl.resolve_gpu_train_timeout_sec("civ5-rl-learner", bptt_len=1, machine_type="a2-highgpu-1g") >= 1200.0
+
+    cfg_l4 = bnw_rl.resolve_vram_checkpoint_config(22.03, bptt_len=8)
+    assert cfg_l4["checkpoint_world"] is True
+    assert cfg_l4["checkpoint_world_min_l"] == 128
+    cfg_a100 = bnw_rl.resolve_vram_checkpoint_config(40.0, bptt_len=8)
+    assert cfg_a100["checkpoint_world"] is False
+    assert cfg_a100["checkpoint_world_min_l"] == 0
+
+
+def test_bug36_scenario_cold_start_grace_and_two_pool_chunk_selection() -> None:
+    """Regression test (Bug #36): dedicated 420s cold-start grace waits past 90s for Turn-0 full games,
+    and 2-pool selection prevents both 100%-scenario floods and 0%-scenario starvation."""
+    import fc_online_rl as online_rl
+
+    t0 = 1000.0
+    deadline = t0 + 900.0
+    np_grace, sc_grace = online_rl.compute_stream_grace_deadlines(t0, deadline, max_scenario_row_share=0.45)
+    assert np_grace == pytest.approx(t0 + 90.0)
+    assert sc_grace >= t0 + 420.0
+
+    def _diff_fn(e):
+        return (int(e["meta"].get("p_dec", 0)), int(e["meta"].get("np_dec", e["decisions"])))
+
+    def _scen_fn(e):
+        return (int(e["meta"].get("sc_dec", 0)), int(e["meta"].get("fu_dec", 0)))
+
+    # At t0 + 95s (past 90s Prince grace!), 300k pure-scenario rows with 0 full games MUST NOT merge!
+    scen_only = [
+        {"chunk_id": f"sc_{i:02d}", "decisions": 10000, "meta": {"policy_iter": 0, "sc_dec": 10000, "fu_dec": 0, "p_dec": 0, "np_dec": 10000}}
+        for i in range(30)
+    ]
+    assert not online_rl.is_staged_stream_ready_for_merge(
+        now_ts=t0 + 95.0,
+        accumulated_decisions=300000,
+        poll_target_decisions=220000,
+        staged_entries=scen_only,
+        max_scenario_row_share=0.45,
+        max_prince_row_share=0.33,
+        non_prince_grace_deadline=np_grace,
+        scenario_full_game_grace_deadline=sc_grace,
+        entry_diff_fn=_diff_fn,
+        entry_scen_fn=_scen_fn,
+    )
+
+    # Once full games arrive at t0 + 190s (150k full + 300k scenario), ready becomes True AND 2-pool
+    # selection picks balanced full-game + scenario chunks (never 100% scenario, never 0% scenario!).
+    full_chunks = [
+        {"chunk_id": f"fu_{i:02d}", "decisions": 50000, "meta": {"policy_iter": 0, "sc_dec": 0, "fu_dec": 50000, "p_dec": 10000, "np_dec": 40000}}
+        for i in range(6)  # 300k full games (even exceeding 260k target!)
+    ]
+    combined = scen_only + full_chunks
+    assert online_rl.is_staged_stream_ready_for_merge(
+        now_ts=t0 + 190.0,
+        accumulated_decisions=600000,
+        poll_target_decisions=220000,
+        staged_entries=combined,
+        max_scenario_row_share=0.45,
+        max_prince_row_share=0.33,
+        non_prince_grace_deadline=np_grace,
+        scenario_full_game_grace_deadline=sc_grace,
+        entry_diff_fn=_diff_fn,
+        entry_scen_fn=_scen_fn,
+    )
+    sel, exc = online_rl.select_streaming_chunks_for_merge(
+        combined,
+        select_target_decisions=260000,
+        max_prince_row_share=0.33,
+        max_scenario_row_share=0.45,
+        entry_diff_fn=_diff_fn,
+        entry_scen_fn=_scen_fn,
+    )
+    sel_fu = sum(e["meta"]["fu_dec"] for e in sel)
+    sel_sc = sum(e["meta"]["sc_dec"] for e in sel)
+    assert sel_fu >= 140000, f"Expected full games selected, got {sel_fu}"
+    assert 90000 <= sel_sc <= 140000, f"Expected balanced scenario chunks selected (not 0 or 300k), got {sel_sc}"
+    assert len(exc) > 0
+
+
+
 
 
 

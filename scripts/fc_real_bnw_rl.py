@@ -1881,9 +1881,12 @@ def resolve_vram_checkpoint_config(
     if total_vram_gb is not None and float(total_vram_gb) < 28.0:
         return {
             "checkpoint_world": bool(int(bptt_len) > 1),
+            # Bug #35: Only checkpoint encode_world on L>=128 (where L^2 attention causes OOM on 22 GiB L4);
+            # L=64/96 fit comfortably in VRAM and skipping redundant recompute cuts L4 BPTT wall time ~30-35%.
+            "checkpoint_world_min_l": 128,
             "max_score_rows": {64: 512, 96: 512, 128: 384, 192: 256},
         }
-    return {"checkpoint_world": False, "max_score_rows": {}}
+    return {"checkpoint_world": False, "checkpoint_world_min_l": 0, "max_score_rows": {}}
 
 
 def score_actions_vram_safe(
@@ -4571,6 +4574,7 @@ def unroll_bptt_chunk_minibatch(
     world_len: Optional[Any] = None,
     l_stored: Optional[int] = None,
     checkpoint_world: bool = False,
+    checkpoint_world_min_l: int = 0,
 ) -> Dict[str, Any]:
     """Unroll an R2D2-style contiguous chunk minibatch across `burn_in + bptt_len` turns.
 
@@ -4909,7 +4913,11 @@ def unroll_bptt_chunk_minibatch(
                         )
                     p_pma = getattr(model, "_last_pma_summary", None)
                     p_plan_lg = getattr(model, "_last_plan_logits", None)
-                elif bool(checkpoint_world) and torch.is_grad_enabled():
+                elif (
+                    bool(checkpoint_world)
+                    and int(l_active_mb) >= int(checkpoint_world_min_l or 0)
+                    and torch.is_grad_enabled()
+                ):
                     # Bug #34: Activation-checkpoint encode_world per turn-phase on <=28 GiB GPUs (e.g. L4)
                     # so single oversized L=192 8-turn chunks (~1400+ rows) never exceed 22 GiB VRAM.
                     wf_s = wf.index_select(0, p_dec_t)[:, :l_active_mb]
@@ -5973,13 +5981,15 @@ def cmd_train(args: argparse.Namespace) -> int:
                 print(
                     f"[bnw-rl-train] VRAM-safe checkpointing enabled (gpu_vram_gb={_gpu_vram_gb:.2f}, "
                     f"checkpoint_world={vram_ckpt_cfg['checkpoint_world']}, "
+                    f"checkpoint_world_min_l={vram_ckpt_cfg.get('checkpoint_world_min_l', 0)}, "
                     f"max_score_rows={vram_ckpt_cfg['max_score_rows']})",
                     flush=True,
                 )
         except Exception:
             bptt_bucket_scales = None
-            vram_ckpt_cfg = {"checkpoint_world": False, "max_score_rows": {}}
+            vram_ckpt_cfg = {"checkpoint_world": False, "checkpoint_world_min_l": 0, "max_score_rows": {}}
     bptt_checkpoint_world = bool(vram_ckpt_cfg.get("checkpoint_world", False))
+    bptt_checkpoint_world_min_l = int(vram_ckpt_cfg.get("checkpoint_world_min_l", 0) or 0)
     vram_max_score_rows: Dict[int, int] = dict(vram_ckpt_cfg.get("max_score_rows") or {})
 
     t0 = time.perf_counter()
@@ -6059,6 +6069,7 @@ def cmd_train(args: argparse.Namespace) -> int:
                         world_len=world_len_t,
                         l_stored=l_world_stored,
                         checkpoint_world=bptt_checkpoint_world,
+                        checkpoint_world_min_l=bptt_checkpoint_world_min_l,
                     )
                     idx = bptt_out["idx"]
                     H_w = bptt_out["H_w"]
