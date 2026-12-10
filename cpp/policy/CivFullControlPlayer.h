@@ -180,7 +180,8 @@ inline void RefreshWorldSnapshotAndEncode(CvPlayer& kPlayer, bool isNewTurn, boo
     CivFCNet::ExtractWorldTokens64(kPlayer, snap, epochId);
 
     if (hasModel) {
-        rt.ModelForSeat(seat).EncodeWorld(snap, cache, isNewTurn);
+        const bool deferMemCommit = isNewTurn && empire_detail::IsV26SpaceConvEnabled();
+        rt.ModelForSeat(seat).EncodeWorld(snap, cache, isNewTurn, deferMemCommit);
     } else {
         // Recording-only mode (e.g. Teacher recording or bootstrap FCT1): populate cache snapshot directly
         cache.snapshot = snap;
@@ -281,6 +282,146 @@ inline void ResetFullControlGameState() {
     CommandTraceRecorder::Instance().Close();
     BCActionRecorder::Instance().Close();
     GetDefaultBrain().ResetForNewEpisode();
+}
+
+// ============================================================================
+// Bug #25 Fix: Full-Control PureCivFormer Save/Load State Serialization ("FCST")
+// ============================================================================
+// Serializes all cross-turn PureCivFormer neural & controller state (WorldEncodeCache
+// recurrent mem/plan_probs, brain RNG step counter, diplo cooldowns, settler fail cache,
+// per-seat unit turn & world epoch counters) as a trailing "FCST" binary block in
+// --save-turn / --load-save snapshots so reloaded games achieve bit-exact parity.
+struct FullControlSaveSeatState {
+    float    mem[CivFCNet::MAX_D_MEM];
+    float    mem_prev_used[CivFCNet::MAX_D_MEM];
+    float    mem_pending[CivFCNet::MAX_D_MEM];
+    float    plan_probs[CivFCNet::NUM_PLAN_CATS];
+    int32_t  plan_turns_held;
+    int32_t  last_major_wars;
+    int32_t  last_num_cities;
+    int32_t  last_turn;
+    uint32_t last_epoch_id;
+    int32_t  moves_since_encode;
+    int32_t  last_dirty_reason;
+    int32_t  mem_committed_turn;
+    int32_t  epoch_gold;
+    int32_t  epoch_faith;
+    int32_t  epoch_happiness;
+    uint8_t  plan_initialized;
+    uint8_t  mem_commit_pending;
+    uint8_t  has_encoded;
+    uint8_t  reserved0;
+};
+
+struct FullControlSaveStateBlob {
+    char     magic[4]; // "FCST"
+    uint32_t version;  // 1
+    uint32_t byte_size;
+    uint32_t num_seats;
+    uint64_t brain_rng_counter;
+    int32_t  last_units_turn[MAX_SEATS];
+    uint32_t seat_epochs[MAX_SEATS];
+    diplo_detail::DiploCooldownState diplo_cooldowns;
+    UnitsDetail::SettlerFailCache    settler_fail_cache;
+    FullControlSaveSeatState         seats[MAX_MAJOR_CIVS];
+};
+
+inline void SaveFullControlState(FullControlSaveStateBlob& out) {
+    std::memset(&out, 0, sizeof(out));
+    out.magic[0]          = 'F';
+    out.magic[1]          = 'C';
+    out.magic[2]          = 'S';
+    out.magic[3]          = 'T';
+    out.version           = 1u;
+    out.byte_size         = static_cast<uint32_t>(sizeof(FullControlSaveStateBlob));
+    out.num_seats         = static_cast<uint32_t>(MAX_MAJOR_CIVS);
+    out.brain_rng_counter = GetDefaultBrain().GetRngCounter();
+    for (int i = 0; i < MAX_SEATS; ++i) {
+        const PlayerTypes ep = static_cast<PlayerTypes>(i);
+        out.last_units_turn[i] = LastUnitsTurnForSeat(ep);
+        out.seat_epochs[i]     = WorldEpochCounterForSeat(ep);
+    }
+    out.diplo_cooldowns    = diplo_detail::DiploCooldownState::Instance();
+    out.settler_fail_cache = UnitsDetail::GetSettlerFailCache();
+
+    CivFCNet::FullControlNetRuntime& rt = CivFCNet::FullControlNetRuntime::Instance();
+    for (int s = 0; s < MAX_MAJOR_CIVS; ++s) {
+        const CivFCNet::WorldEncodeCache& cache = rt.SeatCache(s);
+        FullControlSaveSeatState& dst = out.seats[s];
+        std::memcpy(dst.mem, cache.mem, sizeof(dst.mem));
+        std::memcpy(dst.mem_prev_used, cache.mem_prev_used, sizeof(dst.mem_prev_used));
+        std::memcpy(dst.mem_pending, cache.mem_pending, sizeof(dst.mem_pending));
+        std::memcpy(dst.plan_probs, cache.plan_probs, sizeof(dst.plan_probs));
+        dst.plan_turns_held    = cache.plan_turns_held;
+        dst.last_major_wars    = cache.last_major_wars;
+        dst.last_num_cities    = cache.last_num_cities;
+        dst.last_turn          = cache.last_turn;
+        dst.last_epoch_id      = cache.last_epoch_id;
+        dst.moves_since_encode = cache.moves_since_encode;
+        dst.last_dirty_reason  = static_cast<int32_t>(cache.last_dirty_reason);
+        dst.mem_committed_turn = cache.mem_committed_turn;
+        dst.epoch_gold         = cache.epoch_gold;
+        dst.epoch_faith        = cache.epoch_faith;
+        dst.epoch_happiness    = cache.epoch_happiness;
+        dst.plan_initialized   = cache.plan_initialized ? 1u : 0u;
+        dst.mem_commit_pending = cache.mem_commit_pending ? 1u : 0u;
+        dst.has_encoded        = cache.has_encoded ? 1u : 0u;
+    }
+}
+
+inline bool LoadFullControlStateBytes(const char* data, size_t len) {
+    if (data == NULL || len < sizeof(FullControlSaveStateBlob)) {
+        return false;
+    }
+    FullControlSaveStateBlob blob;
+    std::memcpy(&blob, data, sizeof(blob));
+    if (std::memcmp(blob.magic, "FCST", 4) != 0 ||
+        blob.version != 1u ||
+        blob.byte_size != static_cast<uint32_t>(sizeof(FullControlSaveStateBlob)) ||
+        blob.num_seats != static_cast<uint32_t>(MAX_MAJOR_CIVS)) {
+        return false;
+    }
+    GetDefaultBrain().SetRngCounter(blob.brain_rng_counter);
+    for (int i = 0; i < MAX_SEATS; ++i) {
+        const PlayerTypes ep = static_cast<PlayerTypes>(i);
+        LastUnitsTurnForSeat(ep)     = blob.last_units_turn[i];
+        WorldEpochCounterForSeat(ep) = blob.seat_epochs[i];
+    }
+    diplo_detail::DiploCooldownState::Instance() = blob.diplo_cooldowns;
+    UnitsDetail::GetSettlerFailCache()           = blob.settler_fail_cache;
+
+    CivFCNet::FullControlNetRuntime& rt = CivFCNet::FullControlNetRuntime::Instance();
+    for (int s = 0; s < MAX_MAJOR_CIVS; ++s) {
+        CivFCNet::WorldEncodeCache& cache = rt.SeatCache(s);
+        const FullControlSaveSeatState& src = blob.seats[s];
+        cache.Reset();
+        std::memcpy(cache.mem, src.mem, sizeof(cache.mem));
+        std::memcpy(cache.mem_prev_used, src.mem_prev_used, sizeof(cache.mem_prev_used));
+        std::memcpy(cache.mem_pending, src.mem_pending, sizeof(cache.mem_pending));
+        std::memcpy(cache.plan_probs, src.plan_probs, sizeof(cache.plan_probs));
+        cache.plan_turns_held    = src.plan_turns_held;
+        cache.last_major_wars    = src.last_major_wars;
+        cache.last_num_cities    = src.last_num_cities;
+        cache.last_turn          = src.last_turn;
+        cache.last_epoch_id      = src.last_epoch_id;
+        cache.moves_since_encode = src.moves_since_encode;
+        cache.last_dirty_reason  = static_cast<CivFCNet::DirtyReason>(src.last_dirty_reason);
+        cache.mem_committed_turn = src.mem_committed_turn;
+        cache.epoch_gold         = src.epoch_gold;
+        cache.epoch_faith        = src.epoch_faith;
+        cache.epoch_happiness    = src.epoch_happiness;
+        cache.plan_initialized   = (src.plan_initialized != 0u);
+        cache.mem_commit_pending = (src.mem_commit_pending != 0u);
+        // Mark dirty so the next RefreshWorldSnapshotAndEncode recomputes H_world/K_ca/V_ca
+        // from the restored Civ5 state + exact restored mem/plan_probs!
+        cache.dirty_flag         = true;
+        cache.has_encoded        = false;
+    }
+    return true;
+}
+
+inline void ReseedFullControlAfterLoad(uint64_t newSeed) {
+    GetDefaultBrain().SetSeed(newSeed);
 }
 
 inline void RunFullControlTurnPre(CvPlayer& kPlayer) {
@@ -553,6 +694,9 @@ inline void RunFullControlTurnPost(CvPlayer& kPlayer) {
     const int iTurn = GC.getGame().getGameTurn();
     OwnershipAudit& audit = OwnershipAudit::Instance();
     audit.SetCurrentTurn(iTurn);
+    // Bug #24 Fix: Refresh WorldEncodeCache after unit actions so post-unit research/policies/trade/congress
+    // never score on a stale pre-unit world snapshot.
+    RefreshWorldSnapshotAndEncode(kPlayer, false, true);
 
     IPlayerBrain& brain = GetActiveBrain();
     if (wantResearch) {
@@ -585,7 +729,9 @@ inline bool EvaluateIncomingDealFC(CvPlayer& kPlayer, PlayerTypes eFromPlayer, C
     if (!CivFC::GetConfig().IsSubsystemEnabled(CivFC::SUB_DIPLOMACY_PROACTIVE)) return false;
     OwnershipAudit& audit = OwnershipAudit::Instance();
     audit.SetCurrentTurn(GC.getGame().getGameTurn());
-    RefreshWorldSnapshotAndEncode(kPlayer, false, false);
+    // Bug #24 Fix: Force snapshot re-extraction on AI-turn incoming deals (and post-liberation deals)
+    // so EvaluateIncomingDealFC never scores against a stale WorldEncodeCache from a previous turn.
+    RefreshWorldSnapshotAndEncode(kPlayer, false, true);
     IPlayerBrain& brain = GetActiveBrain();
     const bool accepted = EvaluateIncomingDeal(kPlayer, eFromPlayer, pDeal, brain, audit);
 

@@ -167,6 +167,18 @@ inline void TruncateCandidatesByPriority(std::vector<Candidate>& cands,
                          });
         cands.resize(static_cast<size_t>(maxK));
         return;
+    } else if (sub == SUB_ESPIONAGE_CONGRESS && IsV26SpaceConvEnabled()) {
+        // V26 Space-Conversion (CIV5_FC_V26_SPACE_CONV=1): Protect single-choice WC resolutions
+        // (e.g. Sciences Funding, ISS, Scholars in Residence) and Repeal proposals from eviction
+        // by high-cardinality multi-choice resolutions (e.g. 26 Ban Luxury options) when K > 64.
+        std::stable_sort(cands.begin(), cands.end(),
+                         [](const Candidate& a, const Candidate& b) {
+                             const float bonusA = (std::strcmp(a.tag, "PROPOSE_REPEAL") == 0) ? 0.55f : 0.0f;
+                             const float bonusB = (std::strcmp(b.tag, "PROPOSE_REPEAL") == 0) ? 0.55f : 0.0f;
+                             const float sa = detail::SanitizeFloat(a.prior_score) + detail::SanitizeFloat(a.feat[0]) + bonusA;
+                             const float sb = detail::SanitizeFloat(b.prior_score) + detail::SanitizeFloat(b.feat[0]) + bonusB;
+                             return sa > sb;
+                         });
     } else {
         // Non-production subsystems: NEVER apply SUB_CITY_PRODUCTION feat[6..9,12] penalties/heuristics!
         // Rank by prior_score + feat[0] without penalizing trade yields, luxury/strategic tiles, damage, or spy targets.
@@ -1068,6 +1080,138 @@ inline void ConsumeProphetAfterAction(CvPlayer& kPlayer, CvUnit* pUnit, bool bFo
     }
 }
 
+template <typename BrainT, typename AuditT>
+inline bool ExecuteFoundReligionWithProphet(CvPlayer& kPlayer,
+                                            CvUnit* pProphetFound,
+                                            CvCity* pHolyCity,
+                                            BrainT& brain,
+                                            AuditT& audit,
+                                            const EmpireProdSummary* pSharedSummary = NULL) {
+    if (GC.getGame().isOption(GAMEOPTION_NO_RELIGION)) {
+        return false;
+    }
+    CvGameReligions* pGameReligions = GC.getGame().GetGameReligions();
+    CvPlayerReligions* pPlayerReligions = kPlayer.GetReligions();
+    if (pGameReligions == NULL || pPlayerReligions == NULL || pPlayerReligions->HasCreatedReligion()) {
+        return false;
+    }
+    const PlayerTypes ePlayer = kPlayer.GetID();
+    const int turn = GC.getGame().getGameTurn();
+
+    if (pHolyCity == NULL && pProphetFound != NULL && pProphetFound->plot() != NULL) {
+        pHolyCity = pProphetFound->plot()->getPlotCity();
+    }
+    if (pHolyCity == NULL) {
+        pHolyCity = kPlayer.getCapitalCity();
+        if (pHolyCity == NULL) {
+            int iCLoop = 0;
+            pHolyCity = kPlayer.firstCity(&iCLoop);
+        }
+    }
+    if (pHolyCity == NULL) {
+        return false;
+    }
+
+    const ReligionTypes eReligion = pGameReligions->GetReligionToFound(ePlayer);
+    if (eReligion == NO_RELIGION) {
+        return false;
+    }
+
+    EmpireProdSummary localSummary;
+    const EmpireProdSummary& summary = (pSharedSummary != NULL)
+        ? *pSharedSummary
+        : (localSummary = CollectEmpireSummary(kPlayer));
+
+    BeliefTypes eBeliefs[4] = {NO_BELIEF, NO_BELIEF, NO_BELIEF, NO_BELIEF};
+    int bIdx = 0;
+    if (!pPlayerReligions->HasCreatedPantheon()) {
+        eBeliefs[bIdx++] = SelectBeliefFromList(
+            kPlayer, brain, summary,
+            pGameReligions->GetAvailablePantheonBeliefs(ePlayer), 0);
+    }
+    eBeliefs[bIdx++] = SelectBeliefFromList(
+        kPlayer, brain, summary,
+        pGameReligions->GetAvailableFounderBeliefs(ePlayer, eReligion), 1,
+        eBeliefs[0]);
+    eBeliefs[bIdx++] = SelectBeliefFromList(
+        kPlayer, brain, summary,
+        pGameReligions->GetAvailableFollowerBeliefs(ePlayer, eReligion), 2,
+        eBeliefs[0], eBeliefs[1]);
+    if (bIdx < 4 && kPlayer.GetPlayerTraits() != NULL &&
+        kPlayer.GetPlayerTraits()->IsBonusReligiousBelief()) {
+        eBeliefs[bIdx++] = SelectBeliefFromList(
+            kPlayer, brain, summary,
+            pGameReligions->GetAvailableBonusBeliefs(ePlayer, eReligion), 3,
+            eBeliefs[0], eBeliefs[1], eBeliefs[2]);
+    }
+
+    if (pGameReligions->CanFoundReligion(
+            ePlayer, eReligion, NULL,
+            eBeliefs[0], eBeliefs[1], eBeliefs[2], eBeliefs[3],
+            pHolyCity) != CvGameReligions::FOUNDING_OK) {
+        return false;
+    }
+
+    NeuralOrderScope scope(ePlayer, SUB_RELIGION);
+    pGameReligions->FoundReligion(
+        ePlayer, eReligion, NULL,
+        eBeliefs[0], eBeliefs[1], eBeliefs[2], eBeliefs[3],
+        pHolyCity);
+    pPlayerReligions->SetFoundingReligion(false);
+    if (pProphetFound != NULL) {
+        ConsumeProphetAfterAction(kPlayer, pProphetFound, true);
+    }
+    const bool created = pPlayerReligions->HasCreatedReligion();
+    audit.RecordOrderExecution(ePlayer, SUB_RELIGION, "Empire::FoundReligion", created, turn);
+    return created;
+}
+
+template <typename BrainT, typename AuditT>
+inline bool ExecuteEnhanceReligionWithProphet(CvPlayer& kPlayer,
+                                              CvUnit* pProphetEnhance,
+                                              BrainT& brain,
+                                              AuditT& audit,
+                                              const EmpireProdSummary* pSharedSummary = NULL) {
+    if (GC.getGame().isOption(GAMEOPTION_NO_RELIGION) || pProphetEnhance == NULL) {
+        return false;
+    }
+    CvGameReligions* pGameReligions = GC.getGame().GetGameReligions();
+    CvPlayerReligions* pPlayerReligions = kPlayer.GetReligions();
+    if (pGameReligions == NULL || pPlayerReligions == NULL) {
+        return false;
+    }
+    const PlayerTypes ePlayer = kPlayer.GetID();
+    const int turn = GC.getGame().getGameTurn();
+    const ReligionTypes eOwnedReligion = pPlayerReligions->GetOwnedReligion();
+    if (eOwnedReligion == NO_RELIGION) {
+        return false;
+    }
+
+    EmpireProdSummary localSummary;
+    const EmpireProdSummary& summary = (pSharedSummary != NULL)
+        ? *pSharedSummary
+        : (localSummary = CollectEmpireSummary(kPlayer));
+
+    const BeliefTypes eFollower = SelectBeliefFromList(
+        kPlayer, brain, summary,
+        pGameReligions->GetAvailableFollowerBeliefs(ePlayer, eOwnedReligion), 2);
+    const BeliefTypes eEnhancer = SelectBeliefFromList(
+        kPlayer, brain, summary,
+        pGameReligions->GetAvailableEnhancerBeliefs(ePlayer, eOwnedReligion), 4,
+        eFollower);
+
+    if (pGameReligions->CanEnhanceReligion(ePlayer, eOwnedReligion, eFollower, eEnhancer) !=
+        CvGameReligions::FOUNDING_OK) {
+        return false;
+    }
+
+    NeuralOrderScope scope(ePlayer, SUB_RELIGION);
+    pGameReligions->EnhanceReligion(ePlayer, eOwnedReligion, eFollower, eEnhancer);
+    ConsumeProphetAfterAction(kPlayer, pProphetEnhance, false);
+    audit.RecordOrderExecution(ePlayer, SUB_RELIGION, "Empire::EnhanceReligion", true, turn);
+    return true;
+}
+
 } // namespace empire_detail
 
 // ============================================================================
@@ -1425,7 +1569,7 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                     (summary.excess_happiness < 0);
                 const int curTurnsLeft = pCity->getProductionTurnsLeft();
                 const bool bPeriodicLongBuildCheck = (curTurnsLeft >= 8 && (turn % 4) == 0);
-                if (bVictoryBuildAvail || bEconOrHapStress || bPeriodicLongBuildCheck) {
+                if (!curIsSpaceship && (bVictoryBuildAvail || bEconOrHapStress || bPeriodicLongBuildCheck)) {
                     bV26ReevalInterrupt = true;
                 }
             }
@@ -3704,19 +3848,27 @@ inline void RunPoliciesAndReligion(CvPlayer& kPlayer, BrainT& brain, AuditT& aud
         }
     }
 
-    // 4D-2: Found Religion (pending IsFoundingReligion flag OR Great Prophet on a city).
+    // Wave 10 P0 (CIV5_FC_V26_SPACE_CONV=1): Defer Great Prophet unit founding/enhancing to
+    // SUB_GREAT_PEOPLE (RunGreatPeople) so the neural policy can choose between Found/Enhance
+    // (using pure-neural SUB_RELIGION belief selection), planting a Holy Site, Spreading, or Skipping
+    // instead of unconditionally auto-consuming the Great Prophet in RunFullControlTurnPre!
+    const bool deferProphetToGP = empire_detail::IsV26SpaceConvEnabled() &&
+                                  CivFC::GetConfig().IsSubsystemEnabled(CivFC::SUB_GREAT_PEOPLE);
+
+    // 4D-2: Found Religion (pending IsFoundingReligion flag, or legacy OFF-mode Prophet auto-consume).
     {
         CvUnit* pProphetFound = NULL;
         CvCity* pHolyCity = NULL;
 
-        // Collect first eligible Great Prophet able to found a religion.
-        int iUnitLoop = 0;
-        for (CvUnit* pU = kPlayer.firstUnit(&iUnitLoop); pU != NULL; pU = kPlayer.nextUnit(&iUnitLoop)) {
-            if (pU->IsDead() || pU->isDelayedDeath() || pU->plot() == NULL) continue;
-            if (pU->CanFoundReligion(pU->plot()) && pU->plot()->getPlotCity() != NULL) {
-                pProphetFound = pU;
-                pHolyCity = pU->plot()->getPlotCity();
-                break;
+        if (!deferProphetToGP) {
+            int iUnitLoop = 0;
+            for (CvUnit* pU = kPlayer.firstUnit(&iUnitLoop); pU != NULL; pU = kPlayer.nextUnit(&iUnitLoop)) {
+                if (pU->IsDead() || pU->isDelayedDeath() || pU->plot() == NULL) continue;
+                if (pU->CanFoundReligion(pU->plot()) && pU->plot()->getPlotCity() != NULL) {
+                    pProphetFound = pU;
+                    pHolyCity = pU->plot()->getPlotCity();
+                    break;
+                }
             }
         }
         if (pProphetFound == NULL && pPlayerReligions->IsFoundingReligion()) {
@@ -3728,53 +3880,13 @@ inline void RunPoliciesAndReligion(CvPlayer& kPlayer, BrainT& brain, AuditT& aud
         }
 
         if (pHolyCity != NULL && !pPlayerReligions->HasCreatedReligion()) {
-            const ReligionTypes eReligion = pGameReligions->GetReligionToFound(ePlayer);
-            if (eReligion != NO_RELIGION) {
-                BeliefTypes eBeliefs[4] = {NO_BELIEF, NO_BELIEF, NO_BELIEF, NO_BELIEF};
-                int bIdx = 0;
-                if (!pPlayerReligions->HasCreatedPantheon()) {
-                    eBeliefs[bIdx++] = empire_detail::SelectBeliefFromList(
-                        kPlayer, brain, summary,
-                        pGameReligions->GetAvailablePantheonBeliefs(ePlayer), 0);
-                }
-                eBeliefs[bIdx++] = empire_detail::SelectBeliefFromList(
-                    kPlayer, brain, summary,
-                    pGameReligions->GetAvailableFounderBeliefs(ePlayer, eReligion), 1,
-                    eBeliefs[0]);
-                eBeliefs[bIdx++] = empire_detail::SelectBeliefFromList(
-                    kPlayer, brain, summary,
-                    pGameReligions->GetAvailableFollowerBeliefs(ePlayer, eReligion), 2,
-                    eBeliefs[0], eBeliefs[1]);
-                if (bIdx < 4 && kPlayer.GetPlayerTraits() != NULL &&
-                    kPlayer.GetPlayerTraits()->IsBonusReligiousBelief()) {
-                    eBeliefs[bIdx++] = empire_detail::SelectBeliefFromList(
-                        kPlayer, brain, summary,
-                        pGameReligions->GetAvailableBonusBeliefs(ePlayer, eReligion), 3,
-                        eBeliefs[0], eBeliefs[1], eBeliefs[2]);
-                }
-
-                if (pGameReligions->CanFoundReligion(
-                        ePlayer, eReligion, NULL,
-                        eBeliefs[0], eBeliefs[1], eBeliefs[2], eBeliefs[3],
-                        pHolyCity) == CvGameReligions::FOUNDING_OK) {
-                    NeuralOrderScope scope(ePlayer, SUB_RELIGION);
-                    pGameReligions->FoundReligion(
-                        ePlayer, eReligion, NULL,
-                        eBeliefs[0], eBeliefs[1], eBeliefs[2], eBeliefs[3],
-                        pHolyCity);
-                    pPlayerReligions->SetFoundingReligion(false);
-                    if (pProphetFound != NULL) {
-                        empire_detail::ConsumeProphetAfterAction(kPlayer, pProphetFound, true);
-                    }
-                    audit.RecordOrderExecution(ePlayer, SUB_RELIGION, "Empire::FoundReligion",
-                                               pPlayerReligions->HasCreatedReligion(), turn);
-                }
-            }
+            empire_detail::ExecuteFoundReligionWithProphet(
+                kPlayer, pProphetFound, pHolyCity, brain, audit, &summary);
         }
     }
 
-    // 4D-3: Enhance Religion (any owned Great Prophet able to enhance).
-    {
+    // 4D-3: Enhance Religion (legacy OFF-mode Prophet auto-consume; ON-mode deferred to SUB_GREAT_PEOPLE).
+    if (!deferProphetToGP) {
         CvUnit* pProphetEnhance = NULL;
         int iUnitLoop = 0;
         for (CvUnit* pU = kPlayer.firstUnit(&iUnitLoop); pU != NULL; pU = kPlayer.nextUnit(&iUnitLoop)) {
@@ -3786,24 +3898,8 @@ inline void RunPoliciesAndReligion(CvPlayer& kPlayer, BrainT& brain, AuditT& aud
         }
 
         if (pProphetEnhance != NULL) {
-            const ReligionTypes eOwnedReligion = pPlayerReligions->GetOwnedReligion();
-            if (eOwnedReligion != NO_RELIGION) {
-                const BeliefTypes eFollower = empire_detail::SelectBeliefFromList(
-                    kPlayer, brain, summary,
-                    pGameReligions->GetAvailableFollowerBeliefs(ePlayer, eOwnedReligion), 2);
-                const BeliefTypes eEnhancer = empire_detail::SelectBeliefFromList(
-                    kPlayer, brain, summary,
-                    pGameReligions->GetAvailableEnhancerBeliefs(ePlayer, eOwnedReligion), 4,
-                    eFollower);
-
-                if (pGameReligions->CanEnhanceReligion(ePlayer, eOwnedReligion, eFollower, eEnhancer) ==
-                    CvGameReligions::FOUNDING_OK) {
-                    NeuralOrderScope scope(ePlayer, SUB_RELIGION);
-                    pGameReligions->EnhanceReligion(ePlayer, eOwnedReligion, eFollower, eEnhancer);
-                    empire_detail::ConsumeProphetAfterAction(kPlayer, pProphetEnhance, false);
-                    audit.RecordOrderExecution(ePlayer, SUB_RELIGION, "Empire::EnhanceReligion", true, turn);
-                }
-            }
+            empire_detail::ExecuteEnhanceReligionWithProphet(
+                kPlayer, pProphetEnhance, brain, audit, &summary);
         }
     }
 
@@ -4408,12 +4504,13 @@ inline void RunVictoryAndMisc(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
 
     // 6C-1: Pending Proposals (CanPropose).
     {
+        const bool v26SpaceConv = empire_detail::IsV26SpaceConvEnabled();
         int propGuard = 0;
         while (pLeague->CanPropose(ePlayer) && propGuard < 8) {
             ++propGuard;
             const int remBefore = pLeague->GetRemainingProposalsForMember(ePlayer);
             std::vector<Candidate> cands;
-            cands.reserve(48);
+            cands.reserve(v26SpaceConv ? 96 : 48);
 
             // Legal Enact proposals.
             const std::vector<ResolutionTypes> vInactive = pLeague->GetInactiveResolutions();
@@ -4455,10 +4552,10 @@ inline void RunVictoryAndMisc(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
                         c.feat[9] = empire_detail::ClampF(static_cast<float>(iChoice + 1) / 32.0f, 0.0f, 2.0f);
                         c.prior_score = c.feat[0];
                         cands.push_back(c);
-                        if (cands.size() >= 56) break;
+                        if (!v26SpaceConv && cands.size() >= 56) break;
                     }
                 }
-                if (cands.size() >= 56) break;
+                if (!v26SpaceConv && cands.size() >= 56) break;
             }
 
             // Legal Repeal proposals (x == 0 marks repeal, id = resolution ID).

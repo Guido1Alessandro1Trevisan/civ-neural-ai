@@ -2044,6 +2044,21 @@ public:
         m_recordAuditAndBC = enabled;
     }
 
+    uint64_t GetRngCounter() const {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_rngCounter;
+    }
+
+    void SetRngCounter(uint64_t counter) {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        m_rngCounter = counter;
+    }
+
+    void SetSeed(uint64_t newSeed) {
+        std::lock_guard<std::mutex> cfgLock(detail::ConfigMutex());
+        detail::ConfigSingleton().seed = newSeed;
+    }
+
     // Resident-worker episode reset: resets deterministic RNG step counter and reloads
     // episode-varying env controls (CIV5_FC_SEED, CIV5_FC_TEMP, CIV5_FC_MACRO_EPS, CIV5_FC_PLAN_*).
     void ResetForNewEpisode() {

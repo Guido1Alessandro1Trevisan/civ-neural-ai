@@ -753,6 +753,12 @@ struct WorldEncodeCache {
     // so .fct1 records the exact mem_prev input (100% C++<->Python parity even across 0-decision turns!).
     float       mem[MAX_D_MEM];
     float       mem_prev_used[MAX_D_MEM];
+    // Bug #21 permanent C++ follow-up: hold pending next turn memory until the first
+    // scored decision of the turn so post-only turns commit GRU(world_Cities, M_{t-1})
+    // from the exact recorded first-decision snapshot (0% unobserved-snapshot turns!).
+    float       mem_pending[MAX_D_MEM];
+    bool        mem_commit_pending;
+    int32_t     mem_committed_turn;
     float       plan_probs[NUM_PLAN_CATS];
     // V24 multi-turn [PLAN] persistence state (used ONLY when CIV5_FC_V24_PLAN_PERSIST=1)
     int32_t     plan_turns_held;
@@ -843,6 +849,9 @@ struct WorldEncodeCache {
         }
         std::memset(mem, 0, sizeof(mem));
         std::memset(mem_prev_used, 0, sizeof(mem_prev_used));
+        std::memset(mem_pending, 0, sizeof(mem_pending));
+        mem_commit_pending  = false;
+        mem_committed_turn  = -1;
         for (int i = 0; i < NUM_PLAN_CATS; ++i) {
             plan_probs[i] = 1.0f / static_cast<float>(NUM_PLAN_CATS);
         }
@@ -2129,15 +2138,17 @@ public:
     // cache.snapshot, cache.alive_mask, and (when update_turn_mem == true) cache.mem via GRU.
     bool EncodeWorld(const WorldTokenSnapshot64& snap,
                      WorldEncodeCache& cache,
-                     bool update_turn_mem = true) const {
+                     bool update_turn_mem = true,
+                     bool defer_mem_commit = false) const {
         if (!m_loaded) return false;
-        return EncodeWorldWithScratch(snap, cache, m_scratch, update_turn_mem);
+        return EncodeWorldWithScratch(snap, cache, m_scratch, update_turn_mem, defer_mem_commit);
     }
 
     bool EncodeWorldWithScratch(const WorldTokenSnapshot64& snap,
                                 WorldEncodeCache& cache,
                                 InferenceScratch& sc,
-                                bool update_turn_mem = true) const {
+                                bool update_turn_mem = true,
+                                bool defer_mem_commit = false) const {
         if (!m_loaded) return false;
 
         const int d    = static_cast<int>(m_hdr.d_model);
@@ -2473,8 +2484,15 @@ public:
         // Only commit mem_next -> cache.mem on true turn boundaries (update_turn_mem == true).
         float mem_next_tmp[MAX_D_MEM];
         ComputeNextMemoryWithScratch(cache, sc, mem_next_tmp);
+        std::memcpy(cache.mem_pending, mem_next_tmp, static_cast<size_t>(m_hdr.d_mem) * sizeof(float));
         if (update_turn_mem) {
-            std::memcpy(cache.mem, mem_next_tmp, static_cast<size_t>(m_hdr.d_mem) * sizeof(float));
+            if (defer_mem_commit) {
+                cache.mem_commit_pending = true;
+            } else {
+                std::memcpy(cache.mem, mem_next_tmp, static_cast<size_t>(m_hdr.d_mem) * sizeof(float));
+                cache.mem_commit_pending = false;
+                cache.mem_committed_turn = snap.turn;
+            }
         }
         if (snap.mask[SLOT_MEM] != 0u) {
             float mem_lin[MAX_D_MODEL];
@@ -4422,6 +4440,13 @@ public:
                 }
                 offset += chunk;
             }
+        }
+        if (cache.mem_commit_pending && ctx.turn > 0) {
+            const int dm = static_cast<int>(seatModel.Header().d_mem);
+            const int nCopy = (dm > 0 && dm <= MAX_D_MEM) ? dm : MAX_D_MEM;
+            std::memcpy(cache.mem, cache.mem_pending, static_cast<size_t>(nCopy) * sizeof(float));
+            cache.mem_commit_pending = false;
+            cache.mem_committed_turn = ctx.turn;
         }
         ++cache.total_action_scores;
         return true;

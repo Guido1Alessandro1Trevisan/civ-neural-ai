@@ -469,6 +469,74 @@ def test_great_prophet_not_auto_consumed_in_on_mode_and_uses_neural_religion_bel
     ), "GP_ENHANCE_RELIGION must delegate to ExecuteEnhanceReligionWithProphet in ON-mode (never legacy CP ReligionAI)"
 
 
+def test_bug24_ai_turn_deals_and_turn_post_force_world_refresh() -> None:
+    """Bug #24 regression: EvaluateIncomingDealFC and RunFullControlTurnPost must force WorldEncodeCache refresh."""
+    player_src = (REPO_ROOT / "cpp/policy/CivFullControlPlayer.h").read_text(encoding="utf-8")
+
+    eval_deal_idx = player_src.find("inline bool EvaluateIncomingDealFC(")
+    assert eval_deal_idx >= 0, "EvaluateIncomingDealFC missing from CivFullControlPlayer.h"
+    eval_deal_body = player_src[eval_deal_idx : eval_deal_idx + 900]
+    assert "RefreshWorldSnapshotAndEncode(kPlayer, false, true);" in eval_deal_body, (
+        "Bug #24 regression: EvaluateIncomingDealFC must pass forceExtract=true to RefreshWorldSnapshotAndEncode"
+    )
+    assert "RefreshWorldSnapshotAndEncode(kPlayer, false, false);" not in eval_deal_body, (
+        "Bug #24 regression: EvaluateIncomingDealFC still uses stale forceExtract=false"
+    )
+
+    turn_post_idx = player_src.find("inline void RunFullControlTurnPost(")
+    assert turn_post_idx >= 0, "RunFullControlTurnPost missing from CivFullControlPlayer.h"
+    turn_post_body = player_src[turn_post_idx : turn_post_idx + 1200]
+    assert "RefreshWorldSnapshotAndEncode(kPlayer, false, true);" in turn_post_body, (
+        "Bug #24 regression: RunFullControlTurnPost must refresh WorldEncodeCache after unit actions"
+    )
+
+
+def test_bug25_fcst_save_load_state_serialization_contract() -> None:
+    """Bug #25 regression: FullControlSaveStateBlob ('FCST') must serialize mem/plan_probs/RNG/cooldowns."""
+    player_src = (REPO_ROOT / "cpp/policy/CivFullControlPlayer.h").read_text(encoding="utf-8")
+    core_src = (REPO_ROOT / "cpp/policy/CivFullControlCore.h").read_text(encoding="utf-8")
+    for token in (
+        "struct FullControlSaveStateBlob",
+        "SaveFullControlState(",
+        "LoadFullControlStateBytes(",
+        "ReseedFullControlAfterLoad(",
+        "brain_rng_counter",
+        "diplo_cooldowns",
+        "settler_fail_cache",
+        "plan_probs",
+        "plan_turns_held",
+        "plan_initialized",
+        "mem_pending",
+        "mem_commit_pending",
+        "mem_committed_turn",
+    ):
+        assert token in player_src, f"Bug #25 regression: missing {token} in CivFullControlPlayer.h"
+    for token in ("GetRngCounter()", "SetRngCounter(", "SetSeed("):
+        assert token in core_src, f"Bug #25 regression: missing {token} in CivFullControlCore.h"
+
+
+def test_bug21_cpp_deferred_turn_mem_commit_and_wave13_action_space_invariants() -> None:
+    """Bug #21 C++ permanent fix + Wave 10/13 action-space invariants."""
+    net_src = (REPO_ROOT / "cpp/policy/CivFullControlNet.h").read_text(encoding="utf-8")
+    player_src = (REPO_ROOT / "cpp/policy/CivFullControlPlayer.h").read_text(encoding="utf-8")
+    empire_src = (REPO_ROOT / "cpp/policy/CivFullControlEmpire.h").read_text(encoding="utf-8")
+    units_src = (REPO_ROOT / "cpp/policy/CivFullControlUnits.h").read_text(encoding="utf-8")
+
+    # Bug #21 C++: defer_mem_commit in EncodeWorld + commit on first scored decision in ScoreForFullControl
+    assert "bool defer_mem_commit = false" in net_src
+    assert "if (cache.mem_commit_pending && ctx.turn > 0)" in net_src
+    assert "const bool deferMemCommit = isNewTurn && empire_detail::IsV26SpaceConvEnabled();" in player_src
+
+    # Wave 10/13 C++: never reeval-interrupt an in-progress Spaceship Part / Apollo build
+    assert "if (!curIsSpaceship && (bVictoryBuildAvail || bEconOrHapStress || bPeriodicLongBuildCheck))" in empire_src
+
+    # Action-space integrity: Worker WRK_MOVE_WORK filters threatened first step like Settlers
+    wrk_idx = units_src.find("int addedWorkMoves = 0;")
+    assert wrk_idx >= 0
+    wrk_body = units_src[wrk_idx : wrk_idx + 1800]
+    assert "HasVisibleCaptureThreat(pFirstStep, ePlayer, eTeam)" in wrk_body
+
+
 # ---------------------------------------------------------------------------
 # Optional Live Binary ON-Mode Integration Hook
 # ---------------------------------------------------------------------------
@@ -513,3 +581,48 @@ def test_optional_binary_on_mode_fct1_trace_invariants() -> None:
         assert bool(np.all((ptrs >= -1) & (ptrs < w_len))), (
             f"Out-of-bucket cand_ptr in live ON-mode trace (w_len={w_len}): {ptrs.tolist()}"
         )
+
+
+def test_bug25_reload_parity_gate_separates_neural_seat_from_world_divergence(tmp_path):
+    """Bug #25/#26: the reload gate must flag zeroed recurrent memory and report AI-seat divergence separately."""
+    import csv as _csv
+    import importlib.util as _ilu
+    from pathlib import Path as _Path
+
+    spec = _ilu.spec_from_file_location(
+        "fc_reload_parity_gate", _Path(__file__).resolve().parents[1] / "scripts" / "fc_reload_parity_gate.py")
+    gate = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+
+    cols = ["turn", "player", "gold", "rec_naval_units"]
+
+    def _write(path, rows):
+        with open(path, "w", newline="") as fp:
+            w = _csv.writer(fp)
+            w.writerow(cols)
+            w.writerows(rows)
+
+    virgin = [[t, p, 10 + t, 1] for t in range(60, 66) for p in (0, 4)]
+    # Reload: telemetry-only rec_naval_units differs from T61 (must be ignored); AI player 4 really
+    # diverges at T63; Seat 0 only at T65.
+    reload_rows = []
+    for t in range(60, 66):
+        reload_rows.append([t, 0, 10 + t + (1 if t >= 65 else 0), 1])
+        reload_rows.append([t, 4, 10 + t + (1 if t >= 63 else 0), -1 if t >= 61 else 1])
+    _write(tmp_path / "v.csv", virgin)
+    _write(tmp_path / "r.csv", reload_rows)
+    world = gate.compare_world(tmp_path / "v.csv", tmp_path / "r.csv")
+    assert world["first_divergence_turn"] == 63
+    assert world["first_divergent_player"] == "4"
+    assert world["seat0_first_divergence_turn"] == 65
+
+    # Structural: the versioned host patch must write and restore the FCST block, and the gate must
+    # treat zeroed post-reload memory as a hard failure.
+    root = _Path(__file__).resolve().parents[1]
+    host = (root / "cpp" / "patches" / "save_fork_host.diff").read_text()
+    assert "SaveFullControlState" in host and "LoadFullControlStateBytes" in host and '"FCST"' in host
+    player_h = (root / "cpp" / "policy" / "CivFullControlPlayer.h").read_text()
+    for field in ("mem", "plan_probs", "plan_turns_held", "plan_initialized", "last_major_wars", "last_num_cities"):
+        assert f"dst.{field}" in player_h or f"dst.{field}," in player_h, field
+    src = (root / "scripts" / "fc_reload_parity_gate.py").read_text()
+    assert 'not neural["mem_zero_after_reload"]' in src

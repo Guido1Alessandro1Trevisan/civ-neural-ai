@@ -300,21 +300,41 @@ index f03607a..7a990c2 100644
 +        game.ReadSupportingClassData(stream);
 +        const size_t bytes_used = static_cast<size_t>(stream.GetBytesUsed());
 +        const size_t total_bytes = static_cast<size_t>(stream.GetEOF());
-+        const size_t remaining = (bytes_used <= total_bytes) ? (total_bytes - bytes_used) : total_bytes;
-+        bool stream_aligned = (remaining == 0);
++        size_t cursor = bytes_used;
++        bool stream_aligned = (cursor == total_bytes);
++        if (cursor < total_bytes) {
++            size_t rem = total_bytes - cursor;
++            if (rem >= 4 && std::memcmp(buf.data() + cursor, "NNST", 4) == 0) {
 +#ifdef CIV5_HOST_HAS_MAJOR_NN
-+        // Restore trailing "NNST" CivNN GRU plan-memory block if present immediately after SupportingClassData.
-+        if (remaining == sizeof(CivNN::Policy::PlanStateBlob)) {
-+            if (CivNN::Policy::Instance().LoadPlanStateBytes(buf.data() + bytes_used, remaining)) {
-+                stream_aligned = true;
-+                std::fprintf(stderr, "[headless] restored CivNN GRU plan state (NNST, %zu bytes)\n", remaining);
-+            }
-+        }
++                if (rem >= sizeof(CivNN::Policy::PlanStateBlob) &&
++                    CivNN::Policy::Instance().LoadPlanStateBytes(buf.data() + cursor, sizeof(CivNN::Policy::PlanStateBlob))) {
++                    cursor += sizeof(CivNN::Policy::PlanStateBlob);
++                    std::fprintf(stderr, "[headless] restored CivNN GRU plan state (NNST, %zu bytes)\n",
++                                 sizeof(CivNN::Policy::PlanStateBlob));
++                }
 +#else
-+        if (remaining >= 4 && std::memcmp(buf.data() + bytes_used, "NNST", 4) == 0) {
-+            stream_aligned = true;
-+        }
++                size_t fcst_pos = total_bytes;
++                for (size_t off = cursor + 4; off + 4 <= total_bytes; ++off) {
++                    if (std::memcmp(buf.data() + off, "FCST", 4) == 0 &&
++                        (total_bytes - off) == sizeof(CivFC::FullControlSaveStateBlob)) {
++                        fcst_pos = off;
++                        break;
++                    }
++                }
++                cursor = fcst_pos;
 +#endif
++            }
++            rem = (cursor <= total_bytes) ? (total_bytes - cursor) : 0;
++            if (rem == sizeof(CivFC::FullControlSaveStateBlob) &&
++                std::memcmp(buf.data() + cursor, "FCST", 4) == 0) {
++                if (CivFC::LoadFullControlStateBytes(buf.data() + cursor, rem)) {
++                    cursor += rem;
++                    std::fprintf(stderr, "[headless] restored PureCivFormer Full-Control state (FCST, %zu bytes)\n", rem);
++                }
++            }
++            stream_aligned = (cursor == total_bytes);
++        }
++        const size_t remaining = (cursor <= total_bytes) ? (total_bytes - cursor) : total_bytes;
 +        if (!stream_aligned) {
 +            std::fprintf(stderr, "[headless] snapshot stream misaligned for %s: read %zu / %zu bytes (remaining=%zu)\n",
 +                         o.load_save.c_str(), bytes_used, total_bytes, remaining);
@@ -381,6 +401,7 @@ index f03607a..7a990c2 100644
 +#ifdef CIV5_HOST_HAS_ECON_NN
 +            CivEconNN::EconPolicy::Instance().SetSeedBase(nn_seed ^ 0xEC04B4A140000001ULL);
 +#endif
++            CivFC::ReseedFullControlAfterLoad(nn_seed);
 +            std::fprintf(stderr, "[headless] loaded snapshot %s at turn %d (reseeded=%u, nn_seed=0x%llx)\n",
 +                         o.load_save.c_str(), game.getElapsedGameTurns(), o.seed, static_cast<unsigned long long>(nn_seed));
 +        } else {
@@ -431,6 +452,7 @@ index f03607a..7a990c2 100644
 +                FILE* sf = std::fopen(o.save_out.c_str(), "wb");
 +                bool ok = (sf != nullptr) && (std::fwrite(stream.GetBuf(), 1, stream.GetEOF(), sf) == stream.GetEOF());
 +                size_t nn_bytes = 0;
++                size_t fc_bytes = 0;
 +#ifdef CIV5_HOST_HAS_MAJOR_NN
 +                if (ok) {
 +                    CivNN::Policy::PlanStateBlob nn_blob;
@@ -439,11 +461,17 @@ index f03607a..7a990c2 100644
 +                    if (ok) nn_bytes = sizeof(nn_blob);
 +                }
 +#endif
++                if (ok) {
++                    CivFC::FullControlSaveStateBlob fc_blob;
++                    CivFC::SaveFullControlState(fc_blob);
++                    ok = (std::fwrite(&fc_blob, 1, sizeof(fc_blob), sf) == sizeof(fc_blob));
++                    if (ok) fc_bytes = sizeof(fc_blob);
++                }
 +                if (!ok) {
 +                    std::fprintf(stderr, "[headless] failed to write snapshot %s\n", o.save_out.c_str());
 +                } else {
-+                    std::fprintf(stderr, "[headless] saved snapshot %s at turn %d (%u game + %zu NNST bytes)\n",
-+                                 o.save_out.c_str(), game.getElapsedGameTurns(), stream.GetEOF(), nn_bytes);
++                    std::fprintf(stderr, "[headless] saved snapshot %s at turn %d (%u game + %zu NNST + %zu FCST bytes)\n",
++                                 o.save_out.c_str(), game.getElapsedGameTurns(), stream.GetEOF(), nn_bytes, fc_bytes);
 +                }
 +                if (sf) std::fclose(sf);
 +            }

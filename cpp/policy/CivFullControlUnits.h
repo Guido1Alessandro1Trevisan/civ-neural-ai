@@ -25,6 +25,7 @@
 //   - Compiles under -std=c++14 with Civ 5's CvGameCoreDLLPCH.h headers.
 
 #include "CivFullControlCore.h"
+#include "CivFullControlEmpire.h"
 #include "CvDiplomacyAI.h"
 #include "CvTypes.h"
 
@@ -3147,9 +3148,23 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                 const int flags = CvUnit::MOVEFLAG_NO_ENEMY_TERRITORY;
                 if (pathTurns == 1) {
                     if (!pUnit->canMoveInto(*targets[i].plot, flags | CvUnit::MOVEFLAG_DESTINATION)) continue;
+                    if (v26SpaceConv && !bSeaWorker && !targets[i].plot->isCity() &&
+                        targets[i].plot->getNumDefenders(ePlayer) == 0 &&
+                        UnitsDetail::HasVisibleCaptureThreat(targets[i].plot, ePlayer, eTeam)) {
+                        continue;
+                    }
                 } else {
                     if (!pUnit->GeneratePath(targets[i].plot, flags, 8, &pathTurns)) {
                         continue;
+                    }
+                    if (v26SpaceConv && !bSeaWorker) {
+                        const CvPlot* pFirstStep = pUnit->GetPathEndFirstTurnPlot();
+                        if (pFirstStep == NULL || pFirstStep == pCurPlot) pFirstStep = pUnit->GetPathFirstPlot();
+                        if (pFirstStep != NULL && !pFirstStep->isCity() &&
+                            pFirstStep->getNumDefenders(ePlayer) == 0 &&
+                            UnitsDetail::HasVisibleCaptureThreat(pFirstStep, ePlayer, eTeam)) {
+                            continue;
+                        }
                     }
                 }
                 Candidate cMove = MakeCandidate(static_cast<int>(WRK_MOVE_WORK),
@@ -3847,6 +3862,47 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                         }
                     }
                 }
+
+                // Wave 10 P0 (CIV5_FC_V26_SPACE_CONV=1): Great Prophets spawn inside cities where
+                // !pCurPlot->isCity() blocks GP_BUILD_IMP (Holy Site). Offer a legal move to a nearby
+                // safe owned non-resource tile so the policy can choose between Found/Enhance, Spread,
+                // or planting a Holy Site!
+                if (v26SpaceConv && kInfo.IsFoundReligion() && pCurPlot->isCity()) {
+                    const CvPlot* pHolySiteGoal = NULL;
+                    int bestHolyDist = 99;
+                    for (int dx = -3; dx <= 3; ++dx) {
+                        for (int dy = -3; dy <= 3; ++dy) {
+                            CvPlot* pLoop = plotXYWithRangeCheck(curX, curY, dx, dy, 3);
+                            if (pLoop == NULL || pLoop == pCurPlot || pLoop->isCity() || pLoop->isWater()) continue;
+                            if (pLoop->getOwner() != ePlayer || pLoop->getResourceType(eTeam) != NO_RESOURCE) continue;
+                            if (!pUnit->canMoveInto(*pLoop, CvUnit::MOVEFLAG_DESTINATION)) continue;
+                            if (UnitsDetail::HasVisibleCaptureThreat(pLoop, ePlayer, eTeam)) continue;
+                            bool canPlant = false;
+                            for (int b = 0; b < numBuilds; ++b) {
+                                const BuildTypes eBuild = static_cast<BuildTypes>(b);
+                                const CvBuildInfo* pkB = GC.getBuildInfo(eBuild);
+                                if (pkB != NULL && pkB->getImprovement() != NO_IMPROVEMENT &&
+                                    pUnit->canBuild(pLoop, eBuild, false, true)) {
+                                    canPlant = true;
+                                    break;
+                                }
+                            }
+                            if (!canPlant) continue;
+                            const int d = plotDistance(curX, curY, pLoop->getX(), pLoop->getY());
+                            if (d < bestHolyDist) {
+                                bestHolyDist = d;
+                                pHolySiteGoal = pLoop;
+                            }
+                        }
+                    }
+                    if (pHolySiteGoal != NULL && pHolySiteGoal->isRevealed(eTeam)) {
+                        Candidate cHoly = MakeCandidate(static_cast<int>(GP_MOVE_GOAL),
+                                                        uid, pHolySiteGoal->getX(), pHolySiteGoal->getY(),
+                                                        "GP_MOVE_HOLY_SITE", 5.5f);
+                        cHoly.feat[0] = 5.5f; cHoly.feat[2] = 2.0f; cHoly.feat[3] = 1.0f;
+                        cands.push_back(cHoly);
+                    }
+                }
             } else if (kInfo.GetBaseGold() > 0 || kInfo.GetBaseGoldTurnsToCount() > 0) {
                 // Great Merchant: move toward nearest revealed met peaceful City-State
                 int bestDist = 999999;
@@ -4030,8 +4086,32 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
             {
                 NeuralOrderScope scope(ePlayer, SUB_GREAT_PEOPLE);
                 switch (static_cast<GPActionType>(chosen.id)) {
-                case GP_FOUND_RELIGION:   pUnit->PushMission(CvTypes::getMISSION_FOUND_RELIGION()); break;
-                case GP_ENHANCE_RELIGION: pUnit->PushMission(CvTypes::getMISSION_ENHANCE_RELIGION()); break;
+                case GP_FOUND_RELIGION:
+                    if (v26SpaceConv) {
+                        // Wave 10 P0: Use pure-neural SUB_RELIGION belief selection instead of
+                        // PushMission(MISSION_FOUND_RELIGION), which delegates to legacy CP ReligionAI!
+                        ok = empire_detail::ExecuteFoundReligionWithProphet(
+                            kPlayer, pUnit, pCurPlot->getPlotCity(), brain, audit);
+                        if (!ok && pUnit != NULL && !pUnit->IsDead()) {
+                            pUnit->finishMoves();
+                        }
+                    } else {
+                        pUnit->PushMission(CvTypes::getMISSION_FOUND_RELIGION());
+                    }
+                    break;
+                case GP_ENHANCE_RELIGION:
+                    if (v26SpaceConv) {
+                        // Wave 10 P0: Use pure-neural SUB_RELIGION belief selection instead of
+                        // PushMission(MISSION_ENHANCE_RELIGION), which delegates to legacy CP ReligionAI!
+                        ok = empire_detail::ExecuteEnhanceReligionWithProphet(
+                            kPlayer, pUnit, brain, audit);
+                        if (!ok && pUnit != NULL && !pUnit->IsDead()) {
+                            pUnit->finishMoves();
+                        }
+                    } else {
+                        pUnit->PushMission(CvTypes::getMISSION_ENHANCE_RELIGION());
+                    }
+                    break;
                 case GP_SPREAD_RELIGION:  pUnit->PushMission(CvTypes::getMISSION_SPREAD_RELIGION()); break;
                 case GP_REMOVE_HERESY:    pUnit->PushMission(CvTypes::getMISSION_REMOVE_HERESY()); break;
                 case GP_SPACESHIP:        pUnit->PushMission(CvTypes::getMISSION_SPACESHIP()); break;
