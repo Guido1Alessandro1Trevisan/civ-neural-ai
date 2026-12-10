@@ -1549,6 +1549,38 @@ def test_mutation_bug23_t1_entropy_bonus_ghost_ratchet_vs_behavior_temp_entropy(
     assert g_fix < 1e-8
 
 
+def test_mutation_bug28_lag1_pending_chunks_deadlock_worker_without_lagged_eviction(tmp_path: Path) -> None:
+    """Bug #28 mutation guard: with 10 lag-1 chunks on disk and max_pending_chunks=8, omitting
+    lagged eviction (`max_pending_chunks=0` legacy behavior) leaves all 10 chunks pending (>= 8),
+    deadlocking the worker on backpressure and producing 0 fresh cur_policy_iter rollouts.
+    Passing `max_pending_chunks=8` immediately clears excess lag-1 chunks below the cap."""
+    import fc_online_actor_worker as worker
+
+    def _populate(d: Path) -> None:
+        d.mkdir(parents=True, exist_ok=True)
+        for seq in range(1, 11):
+            npzp = d / f"chunk_0_{seq:06d}.npz"
+            npzp.write_bytes(b"Z" * 512)
+            (d / f"chunk_0_{seq:06d}.json").write_text(
+                json.dumps({"policy_iter": 0, "npz_path": str(npzp)}), encoding="utf-8"
+            )
+
+    d_mut = tmp_path / "mut_deadlock"
+    _populate(d_mut)
+    res_mut = worker.prune_local_stream_chunks(
+        d_mut, cur_policy_iter=1, max_policy_lag=1, max_pending_bytes=5 * 1024**3, min_free_disk_bytes=0, max_pending_chunks=0
+    )
+    assert res_mut["remaining_chunks"] == 10 >= 8, "Mutation sanity: legacy pruner leaves >=8 lag-1 chunks (deadlock!)"
+
+    d_fix = tmp_path / "fix_unblocked"
+    _populate(d_fix)
+    res_fix = worker.prune_local_stream_chunks(
+        d_fix, cur_policy_iter=1, max_policy_lag=1, max_pending_bytes=5 * 1024**3, min_free_disk_bytes=0, max_pending_chunks=8
+    )
+    assert res_fix["remaining_chunks"] < 8 and res_fix["lagged_evicted"] == 8
+
+
+
 
 
 

@@ -2765,6 +2765,87 @@ def test_bug23_behavior_temp_entropy_bonus_king_only_stage_and_gpu_stall_pause(t
     assert loop._vm_last_usable_chunk_ts["civ5-rl-train-1"] >= t_before + 0.04
 
 
+def test_bug28_lag1_backpressure_unblock_newest_first_and_diff_floor(tmp_path: Path) -> None:
+    """Bug #28 regression:
+    1. Worker-side `prune_local_stream_chunks(..., max_pending_chunks=8)` evicts excess lagged
+       (`p_iter < cur_policy_iter`) chunks down to `max(1, max_pending_chunks // 4)` on hot-reload
+       so workers never deadlock on lag-1 backpressure and skip odd policy iterations.
+    2. `merge_and_validate_npz_shards` with `min_diff_row_shares` reserves a causal Turn-0 floor
+       for Prince so King/Emperor chunks never starve Prince down to 0%.
+    3. Controller `_chunk_sort_key` prioritizes newest `policy_iter` (`-p_it`) and `_poll_one_vm`
+       lists remote chunks newest-first (`sort -r`).
+    """
+    import fc_online_actor_worker as worker
+
+    # 1. Worker lag-1 backpressure unblocker
+    cdir = tmp_path / "lag1_chunks"
+    cdir.mkdir(parents=True, exist_ok=True)
+    for seq in range(1, 11):
+        jp = cdir / f"chunk_0_{seq:06d}.json"
+        npzp = cdir / f"chunk_0_{seq:06d}.npz"
+        npzp.write_bytes(b"X" * 1024)
+        jp.write_text(json.dumps({"policy_iter": 0, "npz_path": str(npzp)}), encoding="utf-8")
+
+    # Hot-reload arrives: cur_policy_iter=1, max_policy_lag=1 -> all 10 pi_0 chunks are lag-1
+    # (not stale!), yet max_pending_chunks=8 MUST evict 8 oldest lagged chunks leaving 2 (< 8)
+    # so the worker immediately unblocks and generates fresh pi_1 games!
+    res = worker.prune_local_stream_chunks(
+        cdir,
+        cur_policy_iter=1,
+        max_policy_lag=1,
+        max_pending_bytes=5 * 1024**3,
+        min_free_disk_bytes=0,
+        max_pending_chunks=8,
+    )
+    assert res["stale_pruned"] == 0
+    assert res["lagged_evicted"] == 8
+    assert res["remaining_chunks"] == 2
+    assert (cdir / "chunk_0_000009.npz").exists()
+    assert (cdir / "chunk_0_000010.npz").exists()
+    assert not (cdir / "chunk_0_000001.npz").exists()
+
+    # 2. Causal Turn-0 difficulty floor in merge_and_validate_npz_shards
+    shard = tmp_path / "diff_floor_shard.npz"
+    ep_ids = np.concatenate([
+        np.full(400, 101, dtype=np.int64),  # King
+        np.full(400, 102, dtype=np.int64),  # King
+        np.full(400, 103, dtype=np.int64),  # Emperor
+        np.full(150, 201, dtype=np.int64),  # Prince
+    ])
+    diff_ids = np.concatenate([
+        np.full(400, 1, dtype=np.uint8),
+        np.full(400, 1, dtype=np.uint8),
+        np.full(400, 2, dtype=np.uint8),
+        np.full(150, 0, dtype=np.uint8),
+    ])
+    np.savez(
+        shard,
+        episode_id=ep_ids,
+        decision_id=np.arange(len(ep_ids), dtype=np.int64),
+        diff_id=diff_ids,
+        turn=np.zeros(len(ep_ids), dtype=np.int16),
+        done=np.zeros(len(ep_ids), dtype=np.bool_),
+        sub_id=np.ones(len(ep_ids), dtype=np.uint8),
+    )
+    out_npz = tmp_path / "merged_floor.npz"
+    meta = online_rl.merge_and_validate_npz_shards(
+        [shard],
+        out_npz,
+        max_decisions=1000,
+        max_diff_row_shares={0: 0.30},
+        min_diff_row_shares={0: 0.15},
+    )
+    assert meta["diff_row_share"]["prince"] >= 0.14
+    assert meta["diff_row_share"]["prince"] <= 0.30
+
+    # 3. Source check: newest-first chunk sort and remote chunk listing
+    src = (Path(__file__).resolve().parents[1] / "scripts/fc_online_rl.py").read_text(encoding="utf-8")
+    assert "return (-p_it, -float(_npd) / float(_tot), cid)" in src
+    assert "chunk_*.json 2>/dev/null | sort -r || true" in src
+    assert 'snap_tgz = self.work_dir / "gpu_code_snapshot.tar.gz"' in src
+
+
+
 
 
 

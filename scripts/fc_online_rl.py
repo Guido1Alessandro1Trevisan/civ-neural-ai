@@ -921,6 +921,7 @@ def merge_and_validate_npz_shards(
     target_k: int = 64,
     max_decisions: int = 0,
     max_diff_row_shares: Optional[Mapping[int, float]] = None,
+    min_diff_row_shares: Optional[Mapping[int, float]] = None,
     merge_lock_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """Bounded-RAM streaming merge of per-VM `.npz` shards validating zero NaN/Inf, disjoint IDs, and `cp_leak == 0`.
@@ -993,6 +994,16 @@ def merge_and_validate_npz_shards(
                     continue
                 if math.isfinite(fv) and 0.0 <= fv < 1.0:
                     norm_diff_caps[int(dk)] = fv
+        norm_diff_floors: Dict[int, float] = {}
+        if min_diff_row_shares:
+            for dk, dv in min_diff_row_shares.items():
+                try:
+                    fv = float(dv)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(fv) and 0.0 < fv < 1.0:
+                    cap_v = norm_diff_caps.get(int(dk))
+                    norm_diff_floors[int(dk)] = min(fv, cap_v) if cap_v is not None else fv
 
         retained_spans: List[Tuple[Path, List[Tuple[int, int]], int, int, Dict[str, Tuple[Tuple[int, ...], Any]]]] = []
         episode_boundary_cut = False
@@ -1027,28 +1038,60 @@ def merge_and_validate_npz_shards(
             if uncapped_eps:
                 diff_quota_applied = True
                 chosen_by_shard: Dict[int, List[Tuple[int, int]]] = {}
+                # Strictly causal Turn-0 diff_id floor reservation: if a capped diff (e.g. Prince)
+                # has a configured floor AND available episodes, reserve up to its floor rows first
+                # so high-volume King/Emperor chunks never starve Prince down to 0%.
+                floor_reserved_rows = 0
+                floor_used_by_diff: Dict[int, int] = {}
+                floor_taken_eps: Dict[int, set[Tuple[int, int, int]]] = {}
+                for d_id, min_share in sorted(norm_diff_floors.items()):
+                    if d_id not in capped_eps_by_diff or not capped_eps_by_diff[d_id]:
+                        continue
+                    floor_budget = int(math.floor(float(eff_cap) * min_share))
+                    d_used = 0
+                    taken_set: set[Tuple[int, int, int]] = set()
+                    for s_idx, st, en, _d in capped_eps_by_diff[d_id]:
+                        ep_len = en - st
+                        if d_used > 0 and d_used + ep_len > floor_budget:
+                            continue
+                        if d_used == 0 and ep_len > int(math.ceil(float(eff_cap) * norm_diff_caps.get(d_id, 1.0))):
+                            continue
+                        chosen_by_shard.setdefault(s_idx, []).append((st, en))
+                        taken_set.add((s_idx, st, en))
+                        d_used += ep_len
+                        if d_used >= floor_budget:
+                            break
+                    floor_used_by_diff[d_id] = d_used
+                    floor_taken_eps[d_id] = taken_set
+                    floor_reserved_rows += d_used
+
+                uncapped_cap = max(1, eff_cap - floor_reserved_rows)
                 uncapped_rows = 0
                 for s_idx, st, en, _d in uncapped_eps:
                     ep_len = en - st
-                    if uncapped_rows > 0 and uncapped_rows + ep_len > eff_cap:
+                    if uncapped_rows > 0 and uncapped_rows + ep_len > uncapped_cap:
                         episode_boundary_cut = True
                         continue
                     chosen_by_shard.setdefault(s_idx, []).append((st, en))
                     uncapped_rows += ep_len
-                    if uncapped_rows >= eff_cap:
-                        if uncapped_rows > eff_cap:
+                    if uncapped_rows >= uncapped_cap:
+                        if uncapped_rows + floor_reserved_rows > eff_cap:
                             single_episode_exceeded_cap = True
                         episode_boundary_cut = True
                         break
 
-                selected_rows = uncapped_rows
+                selected_rows = uncapped_rows + floor_reserved_rows
                 for d_id, max_share in sorted(norm_diff_caps.items()):
                     if selected_rows >= eff_cap or max_share <= 0.0:
                         continue
                     max_by_ratio = int(math.floor(float(uncapped_rows) * max_share / max(1e-9, 1.0 - max_share)))
-                    d_budget = min(max_by_ratio, max(0, eff_cap - selected_rows))
+                    d_already = int(floor_used_by_diff.get(d_id, 0))
+                    d_budget = min(max(0, max_by_ratio - d_already), max(0, eff_cap - selected_rows))
                     d_used = 0
+                    taken_set = floor_taken_eps.get(d_id, set())
                     for s_idx, st, en, _d in capped_eps_by_diff.get(d_id, []):
+                        if (s_idx, st, en) in taken_set:
+                            continue
                         ep_len = en - st
                         if d_used + ep_len > d_budget:
                             episode_boundary_cut = True
@@ -5980,7 +6023,8 @@ class OnlineRLLineage:
                 return
         rr = self.config.remote_repo_dir.rstrip("/")
         if self.transfer_cmd_fn is subprocess.run:
-            # Live GCP path: sync complete src/ + scripts/ in one fast tarball (zero missing transitive imports)
+            # Live GCP path: snapshot complete src/ + scripts/ ONCE per lineage run (reused across
+            # mid-wave Spot GPU replacements so a replaced GPU never pulls newer repo commits mid-wave!)
             mk = self.transfer_cmd_fn(
                 [*_ssh_base(gpu_ip), f"mkdir -p {shlex.quote(rr)}"],
                 capture_output=True,
@@ -5989,45 +6033,49 @@ class OnlineRLLineage:
             )
             if mk.returncode != 0:
                 raise RuntimeError(f"Failed preparing GPU code dir on {gpu_name}: {(mk.stderr or mk.stdout)[:200]}")
-            tmp_tgz = self.work_dir / f"._gpu_code_sync_{os.getpid()}.tar.gz"
-            try:
-                tar_p = subprocess.run(
-                    [
-                        "tar",
-                        "--exclude=__pycache__",
-                        "--exclude=*.pyc",
-                        "-czf",
-                        str(tmp_tgz),
-                        "-C",
-                        str(REPO_ROOT),
-                        "src",
-                        "scripts",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=120.0,
-                )
-                if tar_p.returncode != 0:
-                    raise RuntimeError(f"Failed creating GPU code tarball: {(tar_p.stderr or tar_p.stdout)[:200]}")
-                remote_tgz = f"{rr}/._gpu_code_sync_{os.getpid()}.tar.gz"
-                _scp_to_vm(tmp_tgz, gpu_ip, remote_tgz, run_cmd_fn=self.transfer_cmd_fn, timeout=SCP_TIMEOUT_SEC)
-                unp = self.transfer_cmd_fn(
-                    [
-                        *_ssh_base(gpu_ip),
-                        f"tar -xzf {shlex.quote(remote_tgz)} -C {shlex.quote(rr)} && rm -f {shlex.quote(remote_tgz)}",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=SSH_TIMEOUT_SEC,
-                )
-                if unp.returncode != 0:
-                    raise RuntimeError(f"Failed extracting GPU code tarball on {gpu_name}: {(unp.stderr or unp.stdout)[:200]}")
-            finally:
-                try:
-                    if tmp_tgz.exists():
-                        tmp_tgz.unlink()
-                except OSError:
-                    pass
+            snap_tgz = self.work_dir / "gpu_code_snapshot.tar.gz"
+            with self._stage_lock:
+                if not snap_tgz.is_file():
+                    tmp_snap = self.work_dir / f"._gpu_code_sync_{os.getpid()}.tar.gz"
+                    try:
+                        tar_p = subprocess.run(
+                            [
+                                "tar",
+                                "--exclude=__pycache__",
+                                "--exclude=*.pyc",
+                                "-czf",
+                                str(tmp_snap),
+                                "-C",
+                                str(REPO_ROOT),
+                                "src",
+                                "scripts",
+                            ],
+                            capture_output=True,
+                            text=True,
+                            timeout=120.0,
+                        )
+                        if tar_p.returncode != 0:
+                            raise RuntimeError(f"Failed creating GPU code tarball: {(tar_p.stderr or tar_p.stdout)[:200]}")
+                        os.replace(str(tmp_snap), str(snap_tgz))
+                    finally:
+                        try:
+                            if tmp_snap.exists():
+                                tmp_snap.unlink()
+                        except OSError:
+                            pass
+            remote_tgz = f"{rr}/._gpu_code_sync_{os.getpid()}.tar.gz"
+            _scp_to_vm(snap_tgz, gpu_ip, remote_tgz, run_cmd_fn=self.transfer_cmd_fn, timeout=SCP_TIMEOUT_SEC)
+            unp = self.transfer_cmd_fn(
+                [
+                    *_ssh_base(gpu_ip),
+                    f"tar -xzf {shlex.quote(remote_tgz)} -C {shlex.quote(rr)} && rm -f {shlex.quote(remote_tgz)}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=SSH_TIMEOUT_SEC,
+            )
+            if unp.returncode != 0:
+                raise RuntimeError(f"Failed extracting GPU code tarball on {gpu_name}: {(unp.stderr or unp.stdout)[:200]}")
         else:
             mk = self.transfer_cmd_fn(
                 [
@@ -7108,9 +7156,11 @@ class OnlineRLLineage:
                 return out
             paths = self._stream_vm_paths(vm_name)
             rem_chunks_dir = paths["chunks_dir"]
+            # Bug #28: list newest chunk sequences first (`sort -r`) so fresh `cur_policy_iter`
+            # chunks are pulled BEFORE older lag-1 chunks under `poll_dec_budget_cap`.
             try:
                 ls_proc = self.run_cmd_fn(
-                    [*_ssh_base(ip), f"ls -1 {shlex.quote(rem_chunks_dir)}/chunk_*.json 2>/dev/null | sort || true"],
+                    [*_ssh_base(ip), f"ls -1 {shlex.quote(rem_chunks_dir)}/chunk_*.json 2>/dev/null | sort -r || true"],
                     capture_output=True,
                     text=True,
                     timeout=SSH_TIMEOUT_SEC,
@@ -7628,16 +7678,17 @@ class OnlineRLLineage:
                 },
             )
 
-        # P0 #3 + Bug #18: Prioritize King/Emperor-rich chunks when `max_prince_row_share` is active so fast
-        # Prince Archipelago chunks never crowd out target-difficulty PPO rows; carry excess chunks forward.
+        # P0 #3 + Bug #18 + Bug #28: Always prioritize NEWEST `policy_iter` first (`-p_it`, preventing
+        # lag-1 chunks from starving fresh `cur_policy_iter` chunks and skipping every odd policy!),
+        # and within a policy_iter prioritize King/Emperor-rich chunks when `max_prince_row_share` is active.
         def _chunk_sort_key(e: Mapping[str, Any]) -> Tuple[int, float, str]:
             p_it = int(e["meta"].get("policy_iter", 0) or 0)
             cid = str(e["chunk_id"])
             if max_prince_row_share is None:
-                return (p_it, 0.0, cid)
+                return (-p_it, 0.0, cid)
             _pd, _npd = _entry_diff_decisions(e)
             _tot = max(1, _pd + _npd)
-            return (p_it, -float(_npd) / float(_tot), cid)
+            return (-p_it, -float(_npd) / float(_tot), cid)
 
         ordered_entries = sorted(staged_entries, key=_chunk_sort_key)
         selected_entries: List[Dict[str, Any]] = []
@@ -7693,6 +7744,11 @@ class OnlineRLLineage:
         local_merged_batch = ""
         merge_meta: Optional[Dict[str, Any]] = None
         total_decisions = selected_decisions
+        min_prince_row_share: Optional[float] = (
+            max(0.05, target_prince_share - 0.10)
+            if max_prince_row_share is not None and target_prince_share >= 0.15
+            else None
+        )
         if selected_npz_paths:
             merged_path = local_iter_dir / "batch.npz"
             merge_meta = merge_and_validate_npz_shards(
@@ -7701,6 +7757,7 @@ class OnlineRLLineage:
                 observed_cp_leak=0,
                 max_decisions=self.config.max_decisions_per_update,
                 max_diff_row_shares=({0: max_prince_row_share} if max_prince_row_share is not None else None),
+                min_diff_row_shares=({0: min_prince_row_share} if min_prince_row_share is not None else None),
                 merge_lock_path=self.config.claims_dir / "npz_merge.lock",
             )
             cleanup_merged_controller_shards(merged_path, selected_npz_paths)

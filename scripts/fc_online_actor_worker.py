@@ -2647,17 +2647,23 @@ def prune_local_stream_chunks(
     max_policy_lag: int = DEFAULT_MAX_POLICY_LAG,
     max_pending_bytes: int = DEFAULT_MAX_PENDING_BYTES,
     min_free_disk_bytes: int = DEFAULT_MIN_WORKER_FREE_BYTES,
+    max_pending_chunks: int = 0,
 ) -> Dict[str, int]:
-    """Prune stale (`policy_iter < cur_policy_iter - max_policy_lag`) and over-budget pending chunks.
+    """Prune stale (`policy_iter < cur_policy_iter - max_policy_lag`), excess lagged, and over-budget pending chunks.
 
     Enforces:
       1. Policy-lag stale cleanup so unpulled chunks from superseded iterations never leak worker disk.
-      2. Worker-side `max_pending_bytes` (default 5 GiB) + `shutil.disk_usage(chunks_dir).free >= 4 GiB`
+      2. Bug #28 lag-1 backpressure unblocker: when `max_pending_chunks > 0`, cap older-policy
+         (`p_iter < cur_policy_iter`) pending chunks to at most `max(1, max_pending_chunks // 4)`
+         (evicting oldest lagged chunks first) so a hot-reload immediately frees backpressure slots
+         for fresh `cur_policy_iter` rollouts instead of deadlocking workers on lag-1 chunks.
+      3. Worker-side `max_pending_bytes` (default 5 GiB) + `shutil.disk_usage(chunks_dir).free >= 4 GiB`
          guard, evicting oldest pending chunks cleanly while catching `OSError` so actors never die
          from ENOSPC.
     """
     stats = {
         "stale_pruned": 0,
+        "lagged_evicted": 0,
         "evicted_for_space": 0,
         "remaining_chunks": 0,
         "remaining_bytes": 0,
@@ -2666,7 +2672,7 @@ def prune_local_stream_chunks(
         return stats
 
     min_allowed_iter = int(cur_policy_iter) - int(max_policy_lag) if int(max_policy_lag) >= 0 else None
-    pending: List[Tuple[int, str, Path, Path, int]] = []
+    pending: List[Tuple[int, str, Path, Path, int, Optional[int]]] = []
     try:
         entries = list(chunks_dir.iterdir())
     except OSError:
@@ -2718,10 +2724,33 @@ def prune_local_stream_chunks(
             _unlink_pair(jp, npz_p)
             stats["stale_pruned"] += 1
             continue
-        pending.append((mtime_ns, jp.name, jp, npz_p, sz_total))
+        pending.append((mtime_ns, jp.name, jp, npz_p, sz_total, p_iter))
 
-    # Oldest first so space eviction always drops the oldest pending chunk cleanly
+    # Oldest first so eviction always drops the oldest pending chunk cleanly
     pending.sort(key=lambda item: (item[0], item[1]))
+
+    # Bug #28: Cap lagged (`p_iter < cur_policy_iter`) pending chunks when `max_pending_chunks > 0`
+    # so hot-reload immediately frees backpressure slots for fresh `cur_policy_iter` games instead
+    # of deadlocking workers behind lag-1 chunks and skipping every odd policy iteration!
+    eff_max_chunks = max(0, int(max_pending_chunks))
+    if eff_max_chunks > 0:
+        max_lagged_keep = max(1, eff_max_chunks // 4)
+        lagged_indices = [
+            idx for idx, item in enumerate(pending)
+            if item[5] is not None and int(item[5]) < int(cur_policy_iter)
+        ]
+        n_lagged_drop = len(lagged_indices) - max_lagged_keep
+        if n_lagged_drop > 0:
+            drop_set = set(lagged_indices[:n_lagged_drop])
+            kept: List[Tuple[int, str, Path, Path, int, Optional[int]]] = []
+            for idx, item in enumerate(pending):
+                if idx in drop_set:
+                    _unlink_pair(item[2], item[3])
+                    stats["lagged_evicted"] += 1
+                else:
+                    kept.append(item)
+            pending = kept
+
     total_bytes = sum(item[4] for item in pending)
     eff_max_bytes = max(0, int(max_pending_bytes))
     eff_min_free = max(0, int(min_free_disk_bytes))
@@ -2736,7 +2765,7 @@ def prune_local_stream_chunks(
                 low_free = False
         if not over_cap and not low_free:
             break
-        _mt, _name, jp, npz_p, sz = pending.pop(0)
+        _mt, _name, jp, npz_p, sz, _pi = pending.pop(0)
         _unlink_pair(jp, npz_p)
         total_bytes = max(0, total_bytes - sz)
         stats["evicted_for_space"] += 1
@@ -3067,6 +3096,7 @@ def run_streaming_actor(
     total_decisions = 0
     total_cp_leak = 0
     stale_chunks_pruned = 0
+    lagged_chunks_evicted = 0
     space_chunks_evicted = 0
     flush_os_errors = 0
     sample_reported = False
@@ -3074,7 +3104,7 @@ def run_streaming_actor(
     last_hr_sig: Optional[Tuple[int, str, str]] = None
 
     def _prune_chunks(ref_iter: Optional[int] = None) -> Dict[str, int]:
-        nonlocal stale_chunks_pruned, space_chunks_evicted
+        nonlocal stale_chunks_pruned, lagged_chunks_evicted, space_chunks_evicted
         eff_iter = cur_policy_iter if ref_iter is None else int(ref_iter)
         res = prune_local_stream_chunks(
             chunks_dir,
@@ -3082,8 +3112,10 @@ def run_streaming_actor(
             max_policy_lag=eff_max_policy_lag,
             max_pending_bytes=eff_max_pending_bytes,
             min_free_disk_bytes=eff_min_free_bytes,
+            max_pending_chunks=eff_max_pending_chunks,
         )
         stale_chunks_pruned += int(res["stale_pruned"])
+        lagged_chunks_evicted += int(res.get("lagged_evicted", 0))
         space_chunks_evicted += int(res["evicted_for_space"])
         return res
 
@@ -3189,9 +3221,23 @@ def run_streaming_actor(
                 diff_decisions[_dname] += 1
         prince_decisions = int(diff_decisions["prince"])
         non_prince_decisions = int(max(0, len(b_recs) - prince_decisions))
+        map_games: Dict[str, int] = {"pangaea": 0, "continents": 0, "archipelago": 0}
+        for _g in b_games:
+            _mn = str(_g.get("map_name") or _g.get("map") or "").lower()
+            if "pangaea" in _mn:
+                map_games["pangaea"] += 1
+            elif "continent" in _mn:
+                map_games["continents"] += 1
+            elif "archipelago" in _mn:
+                map_games["archipelago"] += 1
         chunk_meta: Dict[str, Any] = {
             "vm_index": int(vm_index),
             "seq": int(seq),
+            "worker_chunks_emitted_seq": int(seq),
+            "worker_stale_pruned_cum": int(stale_chunks_pruned),
+            "worker_lagged_evicted_cum": int(lagged_chunks_evicted),
+            "worker_space_evicted_cum": int(space_chunks_evicted),
+            "map_games": map_games,
             "games": int(tel["games_completed"]),
             "games_completed": int(tel["games_completed"]),
             "games_attempted": int(tel["games_attempted"]),
