@@ -96,6 +96,7 @@ DEFAULT_SUB_BALANCE_ALPHA: float = 0.70
 SUB_PG_WEIGHT_MIN: float = 0.15
 SUB_PG_WEIGHT_MAX: float = 6.00
 DEFAULT_RL_CRITIC_GRAD_SCALE: float = 0.1
+DEFAULT_RL_CRITIC_GRAD_SCALE_BPTT: float = 0.015
 DEFAULT_CRN_GRPO_MIN_EPISODES: int = 4
 DEFAULT_CRN_GRPO_WEIGHT: float = 0.25
 DEFAULT_VAL_MAX_SUB_KL_MIN_SAMPLES: int = 32
@@ -654,6 +655,72 @@ def build_ppo_optimizer_param_groups(
         "actor_lr": base_lr_f,
         "critic_lr": critic_lr,
         "mem_gru_lr": mem_gru_lr,
+    }
+
+
+def resolve_rl_critic_grad_scale(
+    bptt_len: int,
+    explicit_scale: Optional[float] = None,
+) -> float:
+    """Resolve critic-to-world-trunk `grad_scale_factor` (Bug #22 fix).
+
+    Under contiguous BPTT chunks (`bptt_len > 1`), same-episode return errors add coherently
+    across ~100-170 consecutive decisions per chunk, amplifying 51-bin HL-Gauss critic gradients
+    into `world_blocks` & `mem_gru` by 9x-36x over PPO `pg_loss` at `grad_scale=0.1`.
+    Scaling to `DEFAULT_RL_CRITIC_GRAD_SCALE_BPTT` (0.015) keeps critic head gradients at 100%
+    while restoring balanced PPO-led representation learning in the shared trunk & GRU.
+    """
+    if explicit_scale is not None:
+        return max(0.0, float(explicit_scale))
+    return DEFAULT_RL_CRITIC_GRAD_SCALE_BPTT if int(bptt_len) > 1 else DEFAULT_RL_CRITIC_GRAD_SCALE
+
+
+def clip_ppo_param_group_grads(
+    param_groups: Sequence[Mapping[str, Any]],
+    *,
+    actor_max_norm: float = 1.0,
+    critic_max_norm: float = 1.0,
+) -> Dict[str, float]:
+    """Decoupled per-group gradient clipping isolating exported policy weights from critic heads (Bug #22 fix).
+
+    Joint `clip_grad_norm_(actor + mem + critic, 1.0)` lets large HL-Gauss `training_heads.*`
+    gradients (`3.4-8.5` avg, up to `45+` on surprising/win chunks) crush `action_head`,
+    `actor_trunk`, and `mem_gru` gradients by 4x-40x on the exact high-surprise steps with the
+    strongest PPO learning signal. Clipping policy (`actor_backbone` + `mem_gru`) and
+    `critic_heads` independently preserves 100% of clean policy gradients while bounding both.
+    """
+    import torch
+
+    policy_params: List[Any] = []
+    critic_params: List[Any] = []
+    for g in param_groups:
+        g_name = str(g.get("name", ""))
+        g_params = [p for p in g.get("params", ()) if p.requires_grad and p.grad is not None]
+        if not g_params:
+            continue
+        if g_name == "critic_heads":
+            critic_params.extend(g_params)
+        else:
+            policy_params.extend(g_params)
+
+    actor_max = max(1e-6, float(actor_max_norm))
+    critic_max = max(1e-6, float(critic_max_norm))
+    if policy_params:
+        actor_pre = float(torch.nn.utils.clip_grad_norm_(policy_params, actor_max).item())
+    else:
+        actor_pre = 0.0
+    if critic_params:
+        critic_pre = float(torch.nn.utils.clip_grad_norm_(critic_params, critic_max).item())
+    else:
+        critic_pre = 0.0
+
+    actor_scale = min(1.0, actor_max / max(actor_pre, 1e-8)) if math.isfinite(actor_pre) else 0.0
+    critic_scale = min(1.0, critic_max / max(critic_pre, 1e-8)) if math.isfinite(critic_pre) else 0.0
+    return {
+        "actor_grad_norm_pre_clip": actor_pre if math.isfinite(actor_pre) else 0.0,
+        "critic_grad_norm_pre_clip": critic_pre if math.isfinite(critic_pre) else 0.0,
+        "actor_clip_scale": actor_scale,
+        "critic_clip_scale": critic_scale,
     }
 
 
@@ -5605,6 +5672,10 @@ def cmd_train(args: argparse.Namespace) -> int:
         raise ValueError(f"--bptt-len must be >= 1, got {bptt_len}")
     if bptt_burn_in < 0:
         raise ValueError(f"--bptt-burn-in must be >= 0, got {bptt_burn_in}")
+    critic_grad_scale_eff = resolve_rl_critic_grad_scale(
+        bptt_len,
+        explicit_scale=getattr(args, "critic_grad_scale", None),
+    )
 
     param_groups, trainable, opt_lr_info = build_ppo_optimizer_param_groups(
         model,
@@ -5785,7 +5856,8 @@ def cmd_train(args: argparse.Namespace) -> int:
                 "pg": 0.0, "vf": 0.0, "cf": 0.0, "cap_risk": 0.0, "plan_aux": 0.0, "plan_pg": 0.0,
                 "kl": 0.0, "clip": 0.0, "ent": 0.0, "ema_kl": 0.0, "pres": 0.0, "sp": 0.0, "n": 0,
                 "mem_gru_grad_norm": 0.0, "actor_trunk_grad_norm": 0.0, "action_head_grad_norm": 0.0,
-                "critic_head_grad_norm": 0.0, "bptt_step_ms": 0.0, "mem_drift_sum": 0.0, "mem_drift_cnt": 0,
+                "critic_head_grad_norm": 0.0, "actor_clip_scale": 0.0, "critic_clip_scale": 0.0,
+                "bptt_step_ms": 0.0, "mem_drift_sum": 0.0, "mem_drift_cnt": 0,
             }
             sub_grad_norm_sum = np.zeros((bm.N_SUBSYSTEMS,), dtype=np.float64)
             ep_plan_ok_t = torch.zeros((), dtype=torch.long, device=dev)
@@ -5846,7 +5918,7 @@ def cmd_train(args: argparse.Namespace) -> int:
                         )
                         cr_out = model.compute_critic_and_aux(
                             H_w, wm[idx, :l_mb], mem_n,
-                            grad_scale_factor=DEFAULT_RL_CRITIC_GRAD_SCALE,
+                            grad_scale_factor=critic_grad_scale_eff,
                             rl_critic_only=True,
                             include_cap_risk=(cap_risk_active or threat_kl_active or dual_anchor_needs_threat),
                             world_summary=ws_pma_mb,
@@ -5878,7 +5950,7 @@ def cmd_train(args: argparse.Namespace) -> int:
                         )
                         cr_out = model.compute_critic_and_aux(
                             H_w, wm[idx, :l_mb], mem_n,
-                            grad_scale_factor=DEFAULT_RL_CRITIC_GRAD_SCALE,
+                            grad_scale_factor=critic_grad_scale_eff,
                             rl_critic_only=True,
                             include_cap_risk=(cap_risk_active or threat_kl_active or dual_anchor_needs_threat),
                             world_summary=getattr(model, "_last_pma_summary", None),
@@ -6170,7 +6242,7 @@ def cmd_train(args: argparse.Namespace) -> int:
                 loss.backward()
                 head_gn = compute_per_head_grad_norms(model, n_subsystems=bm.N_SUBSYSTEMS)
                 step_gru_gn = float(head_gn["mem_gru"])
-                torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+                clip_stats = clip_ppo_param_group_grads(param_groups, actor_max_norm=1.0, critic_max_norm=1.0)
                 opt.step()
                 step_ms = (time.perf_counter() - step_t0) * 1000.0
 
@@ -6190,6 +6262,8 @@ def cmd_train(args: argparse.Namespace) -> int:
                 acc["actor_trunk_grad_norm"] += float(head_gn["actor_trunk"])
                 acc["action_head_grad_norm"] += float(head_gn["action_head"])
                 acc["critic_head_grad_norm"] += float(head_gn["critic_head"])
+                acc["actor_clip_scale"] += float(clip_stats["actor_clip_scale"])
+                acc["critic_clip_scale"] += float(clip_stats["critic_clip_scale"])
                 for sid_g, gn_g in head_gn["sub_grad_norm_by_sub"].items():
                     sub_grad_norm_sum[int(sid_g)] += float(gn_g)
                 acc["bptt_step_ms"] += step_ms
@@ -6237,6 +6311,9 @@ def cmd_train(args: argparse.Namespace) -> int:
                 "n_chunks": n_bptt_chunks,
                 "mem_gru_grad_norm": round(acc["mem_gru_grad_norm"] / d, 6),
                 "head_grad_norms": head_grad_norms_ep,
+                "actor_clip_scale": round(acc["actor_clip_scale"] / d, 6),
+                "critic_clip_scale": round(acc["critic_clip_scale"] / d, 6),
+                "critic_grad_scale": round(float(critic_grad_scale_eff), 6),
                 "sub_grad_norm_by_sub": sub_grad_norm_by_sub_ep,
                 "bptt_step_ms": round(acc["bptt_step_ms"] / d, 3),
                 "mem_drift_from_stored": round(
@@ -6894,6 +6971,9 @@ def cmd_train(args: argparse.Namespace) -> int:
             offline_val["parent_vs_child_flip_rate_by_sub"] if offline_val is not None else {}
         ),
         "head_grad_norms": stats_last.get("head_grad_norms", {}),
+        "actor_clip_scale": stats_last.get("actor_clip_scale"),
+        "critic_clip_scale": stats_last.get("critic_clip_scale"),
+        "critic_grad_scale": round(float(critic_grad_scale_eff), 6),
         "sub_grad_norm_by_sub": stats_last.get("sub_grad_norm_by_sub", {}),
         "val_cap_risk_auroc": (offline_val["val_cap_risk_auroc"] if offline_val is not None else None),
         "vtrace_rho_bar": eff_rho_bar_rep,
@@ -7008,6 +7088,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     t.add_argument("--clip-eps", type=float, default=0.15)
     t.add_argument("--ent-coef", type=float, default=0.005)
     t.add_argument("--vf-coef", type=float, default=0.5, help="Value head loss weight lambda_2")
+    t.add_argument("--critic-grad-scale", type=float, default=None, help="Critic-to-world-trunk grad_scale_factor override (default None -> 0.1 for bptt=1, 0.015 for bptt>1)")
     t.add_argument("--gamma-turn", type=float, default=DEFAULT_GAMMA_TURN, help="Per-turn GAE discount factor when turn_reward & done are present (default 0.9985)")
     t.add_argument("--gae-lambda", type=float, default=DEFAULT_GAE_LAMBDA, help="Per-turn GAE(lambda) trace decay when turn_reward & done are present (default 0.95)")
     t.add_argument("--bptt-len", type=int, default=DEFAULT_BPTT_LEN, help="Recurrent BPTT unroll horizon in turns (1=fast single-step default; supports 1, 8, 16, 32)")

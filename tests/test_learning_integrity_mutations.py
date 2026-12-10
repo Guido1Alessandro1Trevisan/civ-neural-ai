@@ -1460,6 +1460,45 @@ def test_mutation_bug21_missed_consecutive_post_only_turns_causes_1turn_lag() ->
     assert stale_t1_mse > 1e-3, "Mutation sanity: M_1 must differ materially from stale M_0 on consecutive post-only turns!"
 
 
+def test_mutation_bug22_joint_actor_critic_clip_starves_action_head() -> None:
+    """Bug #22 mutation guard: joint clip_grad_norm_(trainable, 1.0) starves action_head by >10x under critic spikes,
+    whereas clip_ppo_param_group_grads preserves 100% of clean policy gradients."""
+    import torch
+    import fc_real_bnw_rl as bnw_rl
+    from civ_ai.civ5.models.pure_civformer import PureCivFormer
+
+    torch.manual_seed(221)
+    model_mut = PureCivFormer(world_layers=1, action_layers=1, n_plans=10)
+    model_fix = PureCivFormer(world_layers=1, action_layers=1, n_plans=10)
+    model_fix.load_state_dict(model_mut.state_dict())
+
+    pg_mut, tr_mut, _ = bnw_rl.build_ppo_optimizer_param_groups(model_mut, base_lr=1e-5, bptt_len=8)
+    pg_fix, _tr_fix, _ = bnw_rl.build_ppo_optimizer_param_groups(model_fix, base_lr=1e-5, bptt_len=8)
+    for m in (model_mut, model_fix):
+        for p in m.parameters():
+            if p.requires_grad:
+                p.grad = torch.zeros_like(p)
+        # Realistic BPTT chunk regime: clean action_head grad ~0.20 vs HL-Gauss critic_fc1 spike ~12.0
+        m.logit_out.weight.grad.fill_(0.018)
+        m.training_heads.critic_fc1.weight.grad.fill_(0.042)
+
+    raw_act_norm = float(model_mut.logit_out.weight.grad.norm().item())
+    # Mutated (buggy) joint clipping across actor + critic
+    torch.nn.utils.clip_grad_norm_(tr_mut, 1.0)
+    mut_act_norm = float(model_mut.logit_out.weight.grad.norm().item())
+    # Fixed decoupled per-group clipping
+    fix_stats = bnw_rl.clip_ppo_param_group_grads(pg_fix, actor_max_norm=1.0, critic_max_norm=1.0)
+    fix_act_norm = float(model_fix.logit_out.weight.grad.norm().item())
+
+    # Mutation proof: buggy joint clip crushes action_head by >10x!
+    assert mut_act_norm < raw_act_norm * 0.10, "Mutation sanity: joint clip must crush action_head >10x under critic spike!"
+    # Fixed decoupled clip retains 100% of action_head gradient while still clipping critic to <=1.0!
+    assert fix_act_norm == pytest.approx(raw_act_norm, rel=1e-6)
+    assert fix_stats["actor_clip_scale"] == pytest.approx(1.0, abs=1e-6)
+    assert fix_stats["critic_clip_scale"] < 0.10
+
+
+
 
 
 

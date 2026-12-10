@@ -2608,6 +2608,78 @@ def test_bug21_bptt_consecutive_post_only_turns_and_turn0_nocommit_parity_and_au
     assert gru_gn > 1e-6, "Consecutive post-only turns must keep autograd attached through mem_gru!"
 
 
+def test_bug22_decoupled_actor_critic_grad_clipping_and_bptt_critic_grad_scale() -> None:
+    """Bug #22: Decoupled per-group clipping isolates policy weights from HL-Gauss critic spikes & scales BPTT critic trunk grad."""
+    import torch
+    from civ_ai.civ5.models.pure_civformer import PureCivFormer
+
+    # 1. resolve_rl_critic_grad_scale: bptt=1 keeps 0.1, bptt>1 scales down to 0.015, explicit override honored
+    assert bnw_rl.resolve_rl_critic_grad_scale(1) == pytest.approx(0.1)
+    assert bnw_rl.resolve_rl_critic_grad_scale(8) == pytest.approx(bnw_rl.DEFAULT_RL_CRITIC_GRAD_SCALE_BPTT)
+    assert bnw_rl.resolve_rl_critic_grad_scale(8) < 0.025
+    assert bnw_rl.resolve_rl_critic_grad_scale(8, explicit_scale=0.05) == pytest.approx(0.05)
+    assert bnw_rl.resolve_rl_critic_grad_scale(1, explicit_scale=0.0) == pytest.approx(0.0)
+
+    # 2. Decoupled clipping: large critic gradient (norm ~ 20.0) MUST NOT attenuate actor/action/mem_gru gradients!
+    torch.manual_seed(220)
+    model = PureCivFormer(world_layers=1, action_layers=1, n_plans=10)
+    param_groups, _trainable, _ = bnw_rl.build_ppo_optimizer_param_groups(model, base_lr=1e-5, bptt_len=8)
+    # Assign small clean gradients to actor + mem_gru (total norm < 0.5) and huge gradient to critic_heads (norm ~ 20)
+    for p in model.parameters():
+        if p.requires_grad:
+            p.grad = torch.zeros_like(p)
+    model.logit_out.weight.grad.fill_(0.02)          # norm = 0.02 * sqrt(128) ~ 0.226
+    model.mem_gru.weight_ih.grad.fill_(0.001)        # norm ~ 0.222
+    model.training_heads.critic_fc1.weight.grad.fill_(0.08)  # norm ~ 22.9
+
+    pre_act_grad = model.logit_out.weight.grad.detach().clone()
+    pre_gru_grad = model.mem_gru.weight_ih.grad.detach().clone()
+    clip_stats = bnw_rl.clip_ppo_param_group_grads(param_groups, actor_max_norm=1.0, critic_max_norm=1.0)
+
+    assert clip_stats["actor_clip_scale"] == pytest.approx(1.0, abs=1e-6)
+    assert clip_stats["critic_grad_norm_pre_clip"] > 15.0
+    assert clip_stats["critic_clip_scale"] < 0.1
+    # Exported actor & mem_gru gradients MUST be 100% unattenuated!
+    torch.testing.assert_close(model.logit_out.weight.grad, pre_act_grad, atol=1e-7, rtol=1e-6)
+    torch.testing.assert_close(model.mem_gru.weight_ih.grad, pre_gru_grad, atol=1e-7, rtol=1e-6)
+    # Critic head gradient MUST be cleanly clipped to <= 1.0!
+    post_crit_norm = float(
+        torch.sqrt(
+            sum(
+                (p.grad.detach().float() ** 2).sum()
+                for p in model.training_heads.parameters()
+                if p.requires_grad and p.grad is not None
+            )
+        ).item()
+    )
+    assert post_crit_norm == pytest.approx(1.0, abs=1e-4)
+
+    # 3. BPTT critic grad_scale cuts critic-to-world-trunk gradient while keeping critic head gradient at 100%!
+    hw_a = torch.randn((4, 8, model.d_model), requires_grad=True)
+    wm_b = torch.ones((4, 8), dtype=torch.bool)
+    mn_a = torch.randn((4, model.d_mem), requires_grad=True)
+    model.zero_grad(set_to_none=True)
+    out_b1 = model.compute_critic_and_aux(
+        hw_a, wm_b, mn_a, grad_scale_factor=bnw_rl.resolve_rl_critic_grad_scale(1), rl_critic_only=True
+    )
+    out_b1["v_win"].sum().backward()
+    g_hw_b1 = float(hw_a.grad.norm().item())
+    g_ch_b1 = float(model.training_heads.v_win_head.weight.grad.norm().item())
+
+    hw_b = hw_a.detach().clone().requires_grad_(True)
+    mn_b = mn_a.detach().clone().requires_grad_(True)
+    model.zero_grad(set_to_none=True)
+    out_b8 = model.compute_critic_and_aux(
+        hw_b, wm_b, mn_b, grad_scale_factor=bnw_rl.resolve_rl_critic_grad_scale(8), rl_critic_only=True
+    )
+    out_b8["v_win"].sum().backward()
+    g_hw_b8 = float(hw_b.grad.norm().item())
+    g_ch_b8 = float(model.training_heads.v_win_head.weight.grad.norm().item())
+    assert g_hw_b8 == pytest.approx(g_hw_b1 * (bnw_rl.DEFAULT_RL_CRITIC_GRAD_SCALE_BPTT / bnw_rl.DEFAULT_RL_CRITIC_GRAD_SCALE), rel=1e-4)
+    assert g_ch_b8 == pytest.approx(g_ch_b1, rel=1e-4)
+
+
+
 
 
 
