@@ -260,6 +260,48 @@ def default_provider_runner(
     return True, "ok"
 
 
+def summarize_progress_self_awareness(registry_db: Path) -> Dict[str, Any]:
+    """Compute objective playing-strength stagnation metrics from `scientific_registry.db`."""
+    if not registry_db.is_file():
+        return {"stagnation_alarm": False, "consecutive_no_promote": 0, "best_fresh_king_wr_pct": None}
+    out: Dict[str, Any] = {"stagnation_alarm": False, "consecutive_no_promote": 0, "best_fresh_king_wr_pct": None}
+    try:
+        plan = lab_mem.propose_next_experiments(registry_db)
+        out["cohort_stagnation_detected"] = bool(plan.get("stagnation_detected"))
+        out["consecutive_flat_waves"] = int(plan.get("consecutive_flat_waves") or 0)
+    except Exception:
+        out["cohort_stagnation_detected"] = False
+        out["consecutive_flat_waves"] = 0
+    try:
+        conn = sqlite3.connect(str(registry_db), timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                "SELECT tag, win_rate_pct, cap_lost_frac, combat_kd, verdict FROM experiments "
+                "WHERE win_rate_pct IS NOT NULL ORDER BY id DESC LIMIT 20"
+            ).fetchall()
+            consec_np = 0
+            best_wr: Optional[float] = None
+            for r in rows:
+                wr = float(r["win_rate_pct"])
+                if best_wr is None or wr > best_wr:
+                    best_wr = wr
+                if str(r["verdict"] or "").upper() != "PROMOTE":
+                    consec_np += 1
+                else:
+                    break
+            out["consecutive_no_promote"] = consec_np
+            out["best_recent_wr_pct"] = round(best_wr, 2) if best_wr is not None else None
+            out["recent_evals_checked"] = len(rows)
+            if consec_np >= 3 or out["cohort_stagnation_detected"]:
+                out["stagnation_alarm"] = True
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        pass
+    return out
+
+
 def build_director_prompt(
     cfg: DirectorConfig,
     *,
@@ -270,17 +312,31 @@ def build_director_prompt(
     audit_surface: Optional[str],
     budget_state: Mapping[str, Any],
     council_dossiers: Sequence[Mapping[str, Any]] = (),
+    progress_awareness: Optional[Mapping[str, Any]] = None,
 ) -> str:
+    pa = dict(progress_awareness or {})
     lines = [
         "You are the autonomous Cloud Research Director (Stage-3 Empirical Arbitration & Production Integration Authority) on civ5-controller for CivRL (pure-neural Civ V BNW -> DEITY_CERTIFIED).",
-        f"Read {cfg.handoff_path}, AGENTS.md, and docs/LEARNING_INTEGRITY_PLAYBOOK.md first.",
+        f"Read docs/LAB_BOOK.md, {cfg.handoff_path}, AGENTS.md, and docs/LEARNING_INTEGRITY_PLAYBOOK.md first.",
         "",
+    ]
+    if pa.get("stagnation_alarm"):
+        lines.extend([
+            f"!!! PROGRESS SELF-AWARENESS ALARM: {pa.get('consecutive_no_promote', 0)} consecutive non-promoted evals "
+            f"(best_recent_wr={pa.get('best_recent_wr_pct')}%, flat_waves={pa.get('consecutive_flat_waves', 0)}). "
+            "Engineering fixes & accepted PPO updates are NOT playing-strength progress! "
+            "You MUST challenge the current training paradigm (tactical capacity diagnostic, Expert Iteration/distillation, "
+            "short-horizon competency mastery, free-lunch speedups) instead of looping similar PPO sweeps! !!!",
+            "",
+        ])
+    lines.extend([
         f"TRIGGER REASONS: {', '.join(reasons)}",
+        f"PROGRESS SELF-AWARENESS: {json.dumps(pa, sort_keys=True)}",
         f"BUDGET STATE: remaining=${budget_state.get('remaining_budget_usd', 'unknown')} / cap=${budget_state.get('total_budget_usd', 750.0)} (reserve=${budget_state.get('reserve_floor_usd', 20.0)})",
         f"ACTIVE WAVES ({len(active_waves)}): {json.dumps(list(active_waves), sort_keys=True)}",
         f"NEWLY FINISHED WAVES ({len(newly_finished)}): {json.dumps(list(newly_finished), sort_keys=True)}",
         f"NEW OPEN BUGS ({len(new_bugs)}): {json.dumps(list(new_bugs), sort_keys=True)}",
-    ]
+    ])
     if audit_surface:
         lines.append(f"PRIORITY AUDIT SURFACE (least recently audited): {audit_surface}")
     if council_dossiers:
@@ -300,7 +356,7 @@ def build_director_prompt(
         "1. NEVER accept Council consensus as proof: independently reproduce every suspected bug via executable test/reproducer before classifying as CONFIRMED_BUG. Log confirmed bugs, hypotheses, and evals in runs/scientific_registry.db.",
         "2. If any wave finished/halted/quarantined: run matched 36-seed King Dev Panel screen (escalate promising candidates to 100+ dev games while keeping sealed 900001..900036 untouched!), audit consumed batch diversity (difficulty/map/stage/subsystem/length), synthesize the Scientific Research Council dossier, and launch the next highest-info-gain controlled experiment (prioritizing targeted curriculum scenario banks, counterfactual branching, PBRS/credit assignment, and dynamic CPU allocation across our 2 GPUs & 4,212 vCPUs).",
         "3. Parallel implementation safety: you may develop independent fixes in isolated git worktrees (`git worktree add`), then integrate cleanly through make verify + Gate 0/1, commit, and `git push origin main` (repo-only deploy key is active on /home/guido/civ-main).",
-        "4. Hard limits: maintain $750 cap / $20 reserve, never reduce CPU/GPU capacity or remove capabilities/verification, keep pure-neural vanilla-BNW + FoW integrity (zero hardcoded strategic heuristics), and update runs/HANDOFF.md before exiting cleanly.",
+        "4. Hard limits: maintain $750 cap / $20 reserve, never reduce CPU/GPU capacity or remove capabilities/verification, keep pure-neural vanilla-BNW + FoW integrity (zero hardcoded strategic heuristics), append concise empirical learnings/dead-ends to docs/LAB_BOOK.md (committed & pushed to main), and update runs/HANDOFF.md before exiting cleanly.",
     ])
     return "\n".join(lines)
 
@@ -407,15 +463,18 @@ def run_cycle(
                 "providers": list(cfg.providers),
             }
 
+        progress_awareness = summarize_progress_self_awareness(cfg.registry_db)
         council_cycle_idx = int(state.get("council_cycle_idx") or 0)
         council_dossiers: List[Dict[str, Any]] = []
         if councils_to_run:
             c_fn = council_runner or council.run_two_stage_council
             ctx_summary = (
-                f"reasons={reasons}; budget_remaining=${budget_state.get('remaining_budget_usd', 'unknown')}; "
+                f"reasons={reasons}; progress_awareness={json.dumps(progress_awareness, sort_keys=True)}; "
+                f"budget_remaining=${budget_state.get('remaining_budget_usd', 'unknown')}; "
                 f"active_waves={[w['lineage_id'] for w in active_waves]}; "
                 f"newly_finished={[w['sig'] for w in newly_finished]}; "
-                f"new_bugs={[(b['id'], b['severity'], b['title']) for b in new_bugs]}"
+                f"new_bugs={[(b['id'], b['severity'], b['title']) for b in new_bugs]}; "
+                f"READ docs/LAB_BOOK.md FIRST to avoid repeating documented dead ends."
             )
             for c_kind in councils_to_run:
                 try:
@@ -441,6 +500,7 @@ def run_cycle(
             audit_surface=audit_surface,
             budget_state=budget_state,
             council_dossiers=council_dossiers,
+            progress_awareness=progress_awareness,
         )
 
         runner = provider_runner or default_provider_runner

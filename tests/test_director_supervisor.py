@@ -260,4 +260,19 @@ def test_supervisor_runs_both_councils_and_injects_dossiers_into_director(tmp_pa
     assert "DISPROVED_CLAIM_bug_hunting" in director_prompts[0]
     assert "DISPROVED_CLAIM_scientific_research" in director_prompts[0]
     assert "NEVER accept Council consensus as proof" in director_prompts[0]
+    assert "docs/LAB_BOOK.md" in director_prompts[0]
+
+    # Add 3 consecutive NO-PROMOTE evals -> MUST trip PROGRESS SELF-AWARENESS ALARM!
+    for i in range(3):
+        mem.record_experiment(
+            tag=f"wave_{i}_k72", win_rate_pct=2.78, verdict="NO-PROMOTE", db_path=cfg.registry_db
+        )
+    pa = sup.summarize_progress_self_awareness(cfg.registry_db)
+    assert pa["stagnation_alarm"] is True
+    assert pa["consecutive_no_promote"] == 3
+    p_alarm = sup.build_director_prompt(
+        cfg, reasons=["finished_waves:1"], active_waves=[], newly_finished=[],
+        new_bugs=[], audit_surface=None, budget_state={}, progress_awareness=pa,
+    )
+    assert "PROGRESS SELF-AWARENESS ALARM" in p_alarm
 

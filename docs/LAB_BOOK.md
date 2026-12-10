@@ -1,0 +1,60 @@
+# CivRL Laboratory Book (`docs/LAB_BOOK.md`)
+
+> **Single canonical human-readable research notebook for CivRL.**
+> Every Cloud Research Director cycle and both cross-model Councils MUST read this file before proposing experiments, and append concise, empirically grounded entries (tagged **Proposed / Tested / Empirically Verified / Falsified**) after every completed wave, paradigm test, or major bug discovery — then commit & push to `main`.
+>
+> **Core Rule (Progress Self-Awareness):** Accepted PPO updates, passing tests, and fixed bugs are *engineering prerequisites*, **never** playing-strength progress. Playing-strength progress is measured ONLY by verified lift on unseen King → Emperor → Deity evaluation seeds (keeping sealed `900001..900036` untouched until promotion).
+
+---
+
+## 1. Honest Playing-Strength Trajectory (Baseline → Present)
+
+| Wave / Milestone | Date (UTC) | Method / Change | Eval Panel | Official King Wins | Cap Lost | Pooled K/D | Apollo / SS Delivered | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Wave 8 Baseline | 2026-12-10 | Wave 8 engine (`w7pi05`) | 36 dev | `0/36 (0.0%)` | `69.4%` | `0.525` | `9` / `4` | `NO-PROMOTE` |
+| Wave 9 Pre-Train | 2026-12-10 | Wave 9 C++ threat/queue unlock (`w7pi05`) | 36 dev | `0/36 (0.0%)` | `58.3%` | `0.506` | `9` / `0` | `NO-PROMOTE` |
+| Wave 9A (`bptt=1`) | 2026-12-10 | Turn-0 PPO (secretly `72%` Prince flooded) | 36 dev | `0/36 (0.0%)` | `69.4%` | `0.544` | `5` / `0` | `NO-PROMOTE` |
+| Wave 9B (`bptt=8`) | 2026-12-10 | Turn-0 PPO (secretly `83%` Prince flooded) | 36 dev | `0/36 (0.0%)` | `86.1%` | `0.563` | `2` / `5` | `NO-PROMOTE` |
+| Wave 10A (`bptt=8`) | 2026-12-10 | Turn-0 PPO (`79%` Prince flooded) | 36 dev | `1/36 (2.78%)` | `80.6%` | `0.522` | `6` / `9` | `NO-PROMOTE` |
+| Wave 11A/B | 2026-12-10 | Turn-0 + Bug #18 `diffquota` + Bug #19 `M_t` fix | 36 dev | `0/36 (0.0%)` | `75–81%` | `0.534` | `4–7` / `8–10` | `NO-PROMOTE` |
+| **Wave 12A (`bptt=8`)** | 2026-12-10 | Turn-0 + Bug #23 Entropy Ratchet fix | **72 fresh** + 36 dev | **`3/72 (4.17%)`** + `1/36` | `66.7%` | `0.490` | **`17` / `25`** | `NO-PROMOTE` |
+| Wave 12B (`bptt=1`) | 2026-12-10 | Turn-0 + Bug #23 Entropy Ratchet fix | 72 fresh + 36 dev | `0/72` + `1/36` | `66.7–73.6%` | **`0.596`** | `16` / `9` | `NO-PROMOTE` |
+| Wave 13A Control | 2026-12-10 | Clean Wave 13 C++ (`FCST`), `0%` siege bank | 72 fresh + 36 dev | `2/72 (2.78%)` + `0/36` | `66.7–72.2%` | `0.533` | `15` / `0` | `NO-PROMOTE` |
+| Wave 13B / 13C | *Running* | Causal 40T siege bank (`35%` vs `50%+2x lr`) | Pending | Pending | Pending | Pending | Pending | `RUNNING` |
+
+**Current Self-Awareness Status:** **STAGNATION ALARM ACTIVE** — `0` promotions across Waves 8–13A (`0–4.17%` fresh King wins, `~67%` capital loss, `0.49–0.60` K/D). Do **not** spend further budget on minor Turn-0 PPO hyperparameter variations; test paradigm shifts (Tactical Capacity Diagnostic → FoW-legal Expert Iteration / Distillation → Short-Horizon Competency Ladder).
+
+---
+
+## 2. Empirically Verified Discoveries (What Actually Worked)
+
+- **Lossless Batch Compression (`ZIP_DEFLATED compresslevel=1`, Wave 8):** Cut batch `.npz` from `5.8 GB → ~105 MB` (`53–57×`), eliminated controller disk crashes, and cut I/O overhead drastically (free-lunch speedup).
+- **Dual-Anchor `SUB 12` Lock (`dual_anchor_sub12_coef=0.40, sub1_peace=0.0`, Wave 9):** Kept self-DOW rate at `0.00–0.03` while unfreezing macro and combat policy heads.
+- **Causal Per-Difficulty Complete-Episode Quotas (Bug #18, Wave 10B/11):** Prince Archipelago runs ~2× faster and ~2.3–2.6× longer per episode than King losses, flooding arrival-order batches with `72–83%` Prince rows and causing severe negative transfer on King defense (`T100_mil 41.1 → 29.4`). Complete-episode Turn-0 quotas restored `73–100%` King+Emperor training batches with `0` false terminal flags.
+- **BPTT Mid-Turn `M_t` Parity (Bug #19) & Entropy Ratchet Fix (Bug #23, Waves 11–12):** Fixed stale `M_{t-1}` fed to ~80% of mid-turn re-encoded rows and stopped monotone entropy collapse — lifting fresh unseen King Space deliveries to `25` SS parts (`4.17%` fresh King wins on Wave 12A).
+- **C++ `FCST` Save/Load Engine & Exact Truncated GAE Bootstrapping (Bugs #25, #38, Wave 13):** Unlocked faithful short-horizon scenario rollouts and counterfactual save branching with verified reload parity and exact `V(s_T)` bootstrapping on truncated episodes.
+- **72-Seed Fresh King Calibration (Council Hypothesis #5, Wave 12):** Revealed that `w7pi05`'s `58.3%` cap loss on legacy 36-seed dev panel `950001..950036` was optimistic (true fresh 72-seed baseline was `~72%`), proving the need for larger unseen evaluation panels (`72–100+` seeds).
+
+---
+
+## 3. Confirmed Dead Ends & Anti-Patterns (Never Repeat)
+
+1. **Pure Turn-0 PPO Hyperparameter Tweaks:** 6 consecutive waves (Waves 8–13A) plateaued at `0–4.17%` King wins, `~67%` capital loss, and `0.49–0.60` K/D. Waiting 330 turns for 1 sparse outcome bit is too sample-inefficient to learn unit-level combat tactics.
+2. **Confounding Multiple Variables in One Arm:** Changing `siege_share` AND `2× lr` together (Wave 13C) prevents clean causal attribution. Always isolate **one variable per experimental arm**.
+3. **Trusting Training-Batch Metrics or Unweighted Ratios:** Mean-of-ratios K/D created a `1.006` mirage when true pooled K/D was `0.547`; rising `val_ev` and `14/14` accepted updates hid `0%` King win lift and `79%` Prince flooding.
+4. **Mid-Episode Batch Slicing:** Truncating an episode mid-batch injects false terminal flags (`done=True`) and corrupts GAE returns. Always slice on complete-episode boundaries.
+5. **Comparing GPU-Only Supervised Time vs End-to-End PPO Time:** Always benchmark **end-to-end** cost and wall-clock (including search/label generation, save restore, transfer, GPU optimization, and evaluation).
+
+---
+
+## 4. Active Research Priorities & Free-Lunch Speedups Backlog
+
+1. **Stage 1 (`~$2`):** Overfit 100 isolated tactical combat positions with search-verified targets + test generalization on held-out combat saves (prove whether `PureCivFormer` can master `K/D > 1.2` in isolation).
+2. **Stage 2 (`~$10–20` Tournament, identical checkpoint & matched budget):** Compare Full-Game PPO vs Short-Horizon Curriculum PPO (1–5T / 5–15T / 15–40T) vs **End-to-End FoW-Legal Expert Iteration / Supervised Policy Distillation** vs Distillation → Curriculum/Mixed PPO.
+3. **Free-Lunch Speedup Targets:** Difficulty/scenario-aware worker allocation (stop generating discarded fast chunks), C++ hot-loop & save-restore profiling, BF16/SDPA/`torch.compile` GPU benchmarks, and reusable counterfactual/expert datasets.
+
+---
+
+## 5. Chronological Research Log (Append New Entries Below)
+
+- **2026-12-10 20:20 UTC — Book initialized:** Consolidated verified lessons from Waves 5–13A (`43` bugs logged/fixed in `runs/scientific_registry.db`, dual Spot A100 fleet live on Wave 13B/13C, `~$359` spendable remaining). Next entry due upon Wave 13B/13C evaluation and Stage-1 Tactical Capacity Diagnostic.
