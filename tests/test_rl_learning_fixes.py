@@ -2679,6 +2679,89 @@ def test_bug22_decoupled_actor_critic_grad_clipping_and_bptt_critic_grad_scale()
     assert g_ch_b8 == pytest.approx(g_ch_b1, rel=1e-4)
 
 
+def test_bug23_behavior_temp_entropy_bonus_king_only_stage_and_gpu_stall_pause(tmp_path: Path) -> None:
+    """Bug #23 + Wave 12 infra regression:
+    1. `compute_behavior_entropy_bonus` vanishes on sharp `gap=8.4` states at `T=0.25` (zero ghost
+       ratchet on SUB_CITY_PURCHASE/SUB_CITY_CITIZENS) while staying temperature-invariant and alive
+       on genuinely uncertain states.
+    2. `CurriculumScheduler(initial_stage='king_only')` + `build_jobs_from_mix_spec` allocates 100%
+       King jobs balanced across Pangaea/Continents/Archipelago with 0 Prince anchors.
+    3. `OnlineRLLoop._run_gpu_train_step` advances `_vm_last_usable_chunk_ts` by GPU training wall
+       time so a >900s Spot GPU preemption recovery never spuriously restarts healthy CPU workers.
+    """
+    import time as _time
+    import torch
+    import fc_real_bnw_rl as bnw_rl
+    import fc_online_actor_worker as worker
+
+    # 1. Sharp state (SUB_CITY_PURCHASE-like gap=8.4) vs uncertain state (gap=0.4) at behavior_temp=0.25
+    lg_sharp = torch.tensor([[8.4, 0.0, -2.0, -5.0]], dtype=torch.float32, requires_grad=True)
+    cm_4 = torch.tensor([[True, True, True, True]], dtype=torch.bool)
+    bt_25 = torch.tensor([0.25], dtype=torch.float32)
+
+    ent_bonus_s, raw_beh_s = bnw_rl.compute_behavior_entropy_bonus(lg_sharp, cm_4, bt_25)
+    g_sharp = torch.autograd.grad(-0.005 * ent_bonus_s, lg_sharp)[0]
+    assert float(raw_beh_s.item()) < 1e-6
+    assert float(g_sharp.norm().item()) < 1e-10
+
+    # Uncertain state stays alive and has matching gradient scale across T in (0.15, 0.25, 0.35)
+    # when logits scale proportionally with T (i.e. same behavior policy distribution pi_T)!
+    norms = []
+    for tv in (0.15, 0.25, 0.35):
+        lg_u = torch.tensor([[0.8 * tv, 0.0, -0.5 * tv, -1.0 * tv]], dtype=torch.float32, requires_grad=True)
+        eb, rbe = bnw_rl.compute_behavior_entropy_bonus(lg_u, cm_4, torch.tensor([tv], dtype=torch.float32))
+        gu = torch.autograd.grad(-0.005 * eb, lg_u)[0]
+        assert float(rbe.item()) > 0.5
+        norms.append(float(gu.norm().item()))
+    assert norms[0] == pytest.approx(norms[1], rel=1e-5)
+    assert norms[1] == pytest.approx(norms[2], rel=1e-5)
+
+    # 2. `king_only` stage produces 100% King jobs with 0 Prince anchors and balanced maps
+    sched = online_rl.CurriculumScheduler(initial_stage="king_only")
+    mix = sched.update(prince_wr=0.0, king_wr=0.05, emperor_wr=0.0, iteration=2)
+    assert mix.stage == "king_only"
+    assert mix.difficulty_weights == {"prince": 0.0, "king": 1.0, "emperor": 0.0, "deity": 0.0}
+    assert mix.peaceful_archipelago_share == pytest.approx(0.0)
+    jobs = worker.build_jobs_from_mix_spec(
+        json.loads(mix.to_mix_spec_json()),
+        total_games=36,
+        group_k=3,
+        seed_start=7300001,
+    )
+    assert len(jobs) == 36
+    assert all(j["difficulty"] == "king" for j in jobs)
+    maps = {j["map"] for j in jobs}
+    assert maps == {"Pangaea.lua", "Continents.lua", "Archipelago.lua"}
+
+    # 3. GPU train step advances streaming VM stall timestamps across train/recovery wall time
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="test_gpu_stall_pause",
+        work_dir=tmp_path / "run",
+        init_cvfc=str(tmp_path / "init.cvfc"),
+        binary=str(tmp_path / "bin"),
+        dry_run=False,
+    )
+    loop = online_rl.OnlineRLLineage(cfg)
+    t_before = _time.monotonic() - 890.0
+    loop._vm_last_usable_chunk_ts["civ5-rl-train-1"] = t_before
+
+    def _fake_train_once(iteration, init_cvfc, anchor_cvfc, out_cvfc, telemetry, config):
+        _time.sleep(0.05)
+        return out_cvfc, telemetry
+
+    loop._run_gpu_train_step_once = _fake_train_once  # type: ignore[method-assign]
+    loop._default_train_step(
+        1,
+        tmp_path / "init.cvfc",
+        tmp_path / "init.cvfc",
+        tmp_path / "out.cvfc",
+        online_rl.OnlineTelemetry(),
+        cfg,
+    )
+    assert loop._vm_last_usable_chunk_ts["civ5-rl-train-1"] >= t_before + 0.04
+
+
+
 
 
 

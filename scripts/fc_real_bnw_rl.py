@@ -220,6 +220,50 @@ def compute_ppo_pg_row(
     return pg_row
 
 
+def compute_behavior_entropy_bonus(
+    logits: Any,
+    cand_mask: Any,
+    behavior_temp: Optional[Any] = None,
+) -> Tuple[Any, Any]:
+    """Compute temperature-matched PPO entropy bonus & diagnostic behavior entropy (Bug #23).
+
+    When rollouts are collected at `behavior_temp = T` (e.g. `T in [0.15, 0.35]`), `pg_loss`
+    differentiates `log_softmax(logits / T)` scaled by `T.detach()`, so confident states with
+    `gap / T >> 1` have near-zero PPO gradient (`1 - pi_T(top1) < 1e-6`). Computing the entropy
+    bonus at `T = 1.0` creates an unopposed ghost gradient (`10^3-10^11x` larger than PPO on
+    sharp subsystems like `SUB_CITY_PURCHASE`/`SUB_CITY_CITIZENS`), monotonically melting logit
+    margins (`H: 0.60 -> 1.19`) across iterations.
+
+    Instead, compute entropy on the exact behavior distribution `pi_T = softmax(logits / T)` and
+    scale each row by `T.detach()` so `d(T * H(pi_T))/dz` is strictly temperature-invariant and
+    automatically vanishes alongside `d(pg_loss)/dz` on saturated decisions.
+
+    Returns `(ent_bonus_scalar, raw_behavior_entropy_scalar)`. When `behavior_temp is None`,
+    reduces identically to standard `T = 1.0` entropy.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    lg_f = logits.float()
+    cm_b = cand_mask.bool()
+    if behavior_temp is not None:
+        bt = behavior_temp.detach().to(device=lg_f.device, dtype=lg_f.dtype).reshape(-1)
+        bt = torch.where(torch.isfinite(bt) & (bt > 0.0), bt, torch.ones_like(bt)).clamp(min=1e-3)
+        lg_eff = lg_f / bt.unsqueeze(-1)
+    else:
+        bt = None
+        lg_eff = lg_f
+    lp_b = F.log_softmax(lg_eff.masked_fill(~cm_b, -1e9), dim=-1)
+    p_b = lp_b.exp()
+    ent_row = -torch.where(cm_b, p_b * lp_b, torch.zeros_like(p_b)).sum(dim=-1)
+    raw_beh_ent = ent_row.mean()
+    if bt is not None:
+        ent_bonus = (ent_row * bt).mean()
+    else:
+        ent_bonus = raw_beh_ent
+    return ent_bonus, raw_beh_ent
+
+
 def compute_shrunk_max_sub_kl(
     sub_kl_by_id: Mapping[int, float],
     sub_cnt_by_id: Union[Mapping[int, int], Sequence[int], np.ndarray],
@@ -5854,7 +5898,7 @@ def cmd_train(args: argparse.Namespace) -> int:
                 )
             acc = {
                 "pg": 0.0, "vf": 0.0, "cf": 0.0, "cap_risk": 0.0, "plan_aux": 0.0, "plan_pg": 0.0,
-                "kl": 0.0, "clip": 0.0, "ent": 0.0, "ema_kl": 0.0, "pres": 0.0, "sp": 0.0, "n": 0,
+                "kl": 0.0, "clip": 0.0, "ent": 0.0, "beh_ent": 0.0, "ema_kl": 0.0, "pres": 0.0, "sp": 0.0, "n": 0,
                 "mem_gru_grad_norm": 0.0, "actor_trunk_grad_norm": 0.0, "action_head_grad_norm": 0.0,
                 "critic_head_grad_norm": 0.0, "actor_clip_scale": 0.0, "critic_clip_scale": 0.0,
                 "bptt_step_ms": 0.0, "mem_drift_sum": 0.0, "mem_drift_cnt": 0,
@@ -5974,6 +6018,7 @@ def cmd_train(args: argparse.Namespace) -> int:
                     bt_idx = behavior_temp_t[idx] if behavior_temp_t is not None else None
                     new_lp_beh = compute_behavior_log_probs(lg_f, cm[idx], act[idx], bt_idx)
                     ent = -torch.where(cm[idx], probs * lp_all, torch.zeros_like(probs)).sum(dim=-1).mean()
+                    ent_reg, beh_ent_raw = compute_behavior_entropy_bonus(lg_f, cm[idx], bt_idx)
                     is_out = compute_clipped_is_ratio(
                         new_lp_beh,
                         old_lp[idx],
@@ -6019,7 +6064,7 @@ def cmd_train(args: argparse.Namespace) -> int:
                         model.training_heads.win_sigma,
                         mask=v_loss_mask,
                     )
-                    loss = pg_loss + float(args.vf_coef) * v_loss - float(args.ent_coef) * ent
+                    loss = pg_loss + float(args.vf_coef) * v_loss - float(args.ent_coef) * ent_reg
                     if use_bptt_loop and mem_drift_coef > 0.0 and "mem_drift_mse" in bptt_out:
                         loss = loss + mem_drift_coef * bptt_out["mem_drift_mse"]
                     if cap_risk_active and cap_risk_label_t is not None and cap_risk_valid_t is not None:
@@ -6255,6 +6300,7 @@ def cmd_train(args: argparse.Namespace) -> int:
                 acc["kl"] += float(approx_kl.item())
                 acc["clip"] += float(clip_frac.item())
                 acc["ent"] += float(ent.item())
+                acc["beh_ent"] += float(beh_ent_raw.item())
                 acc["ema_kl"] += ema_kl_v
                 acc["pres"] += pres_v
                 acc["sp"] += sp_v
@@ -6303,6 +6349,7 @@ def cmd_train(args: argparse.Namespace) -> int:
                 "sub_kl_12": policy_drift_by_sub.get(SUB_DIPLOMACY_PROACTIVE_ID),
                 "clip_fraction": round(acc["clip"] / d, 5),
                 "entropy": round(acc["ent"] / d, 5),
+                "behavior_entropy": round(acc["beh_ent"] / d, 5),
                 "explained_variance": round(ev_val, 5),
                 "preserve_kl": round(acc["pres"] / d, 6),
                 "space_ce": round(acc["sp"] / d, 5),

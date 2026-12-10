@@ -1498,6 +1498,49 @@ def test_mutation_bug22_joint_actor_critic_clip_starves_action_head() -> None:
     assert fix_stats["critic_clip_scale"] < 0.10
 
 
+def test_mutation_bug23_t1_entropy_bonus_ghost_ratchet_vs_behavior_temp_entropy() -> None:
+    """Bug #23 mutation guard: computing PPO entropy bonus at T=1.0 while behavior rollouts run at
+    T=0.25 creates a >100x unopposed ghost gradient on confident states (`gap=6.0`, where PPO gradient
+    at T=0.25 is dead), melting logit margins across iterations. `compute_behavior_entropy_bonus`
+    matches the behavior distribution and eliminates the ghost ratchet."""
+    import torch
+    import torch.nn.functional as F
+    import fc_real_bnw_rl as bnw_rl
+
+    # Confident decision (like SUB_CITY_PURCHASE / SUB_CITY_CITIZENS with top1-top2 gap=6.0)
+    lg_base = torch.tensor([[6.0, 0.0, -1.0, -2.0]], dtype=torch.float32)
+    cm = torch.tensor([[True, True, True, True]], dtype=torch.bool)
+    act = torch.tensor([0], dtype=torch.long)
+    bt = torch.tensor([0.25], dtype=torch.float32)
+    adv = torch.tensor([1.0], dtype=torch.float32)
+
+    # PPO gradient at T=0.25 is dead (<1e-9) because pi_0.25(a=0) = 1 - exp(-24) ≈ 1.0
+    lg_pg = lg_base.clone().requires_grad_(True)
+    lp_beh = bnw_rl.compute_behavior_log_probs(lg_pg, cm, act, bt)
+    is_out = bnw_rl.compute_clipped_is_ratio(lp_beh, lp_beh.detach(), clip_eps=0.16, rho_bar=1.2)
+    pg_loss = bnw_rl.compute_ppo_pg_row(
+        is_out["ratio"], is_out["clipped_ratio"], is_out["vtrace_rho"], adv,
+        clip_eps=0.16, rho_bar=1.2, behavior_temp=bt,
+    ).mean()
+    g_pg = float(torch.autograd.grad(pg_loss, lg_pg)[0].norm().item())
+
+    # Mutated (buggy) T=1.0 entropy bonus produces a massive unopposed ghost gradient (>1000x g_pg)!
+    lg_mut = lg_base.clone().requires_grad_(True)
+    lp1 = F.log_softmax(lg_mut.masked_fill(~cm, -1e9), dim=-1)
+    ent_t1 = -torch.where(cm, lp1.exp() * lp1, torch.zeros_like(lp1)).sum(dim=-1).mean()
+    g_mut = float(torch.autograd.grad(-0.005 * ent_t1, lg_mut)[0].norm().item())
+
+    # Fixed behavior-temperature entropy bonus vanishes alongside dead PPO gradients!
+    lg_fix = lg_base.clone().requires_grad_(True)
+    ent_fix, _ = bnw_rl.compute_behavior_entropy_bonus(lg_fix, cm, bt)
+    g_fix = float(torch.autograd.grad(-0.005 * ent_fix, lg_fix)[0].norm().item())
+
+    assert g_pg < 1e-8
+    assert g_mut > max(g_pg, 1e-12) * 1000.0, "Mutation sanity: T=1.0 entropy must create >1000x ghost gradient!"
+    assert g_fix < 1e-8
+
+
+
 
 
 

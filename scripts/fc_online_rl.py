@@ -1954,12 +1954,13 @@ class CurriculumScheduler:
     """
 
     STAGE_ORDER: Tuple[str, ...] = ("prince_king", "king_emperor", "emperor_deity")
-    VALID_STAGES: Tuple[str, ...] = ("prince_king", "king_breakthrough", "king_push", "king_emperor", "emperor_deity", "all4_balanced")
+    VALID_STAGES: Tuple[str, ...] = ("prince_king", "king_breakthrough", "king_push", "king_only", "king_emperor", "emperor_deity", "all4_balanced")
 
     STAGE_TARGET_WEIGHTS: Dict[str, Dict[str, float]] = {
         "prince_king": {"prince": 0.60, "king": 0.40, "emperor": 0.00, "deity": 0.00},
         "king_breakthrough": {"prince": 0.35, "king": 0.55, "emperor": 0.10, "deity": 0.00},
         "king_push": {"prince": 0.25, "king": 0.55, "emperor": 0.20, "deity": 0.00},
+        "king_only": {"prince": 0.00, "king": 1.00, "emperor": 0.00, "deity": 0.00},
         "king_emperor": {"prince": 0.20, "king": 0.48, "emperor": 0.32, "deity": 0.00},
         "emperor_deity": {"prince": 0.20, "king": 0.00, "emperor": 0.40, "deity": 0.40},
         "all4_balanced": {"prince": 0.35, "king": 0.25, "emperor": 0.20, "deity": 0.20},
@@ -2011,6 +2012,8 @@ class CurriculumScheduler:
 
     def _target_weights_for_stage(self, stage: str) -> Dict[str, float]:
         base = dict(self.STAGE_TARGET_WEIGHTS[stage])
+        if stage == "king_only":
+            return base
         return self._enforce_peaceful_floor(base)
 
     def _enforce_peaceful_floor(self, weights: Mapping[str, float]) -> Dict[str, float]:
@@ -2042,6 +2045,15 @@ class CurriculumScheduler:
         return out
 
     def current_mix(self) -> CurriculumMix:
+        if self.stage == "king_only":
+            w = dict(self.STAGE_TARGET_WEIGHTS["king_only"])
+            map_w = dict(self.DEFAULT_MAP_WEIGHTS)
+            return CurriculumMix(
+                stage=self.stage,
+                difficulty_weights=w,
+                map_weights=map_w,
+                peaceful_archipelago_share=0.0,
+            )
         w = self._enforce_peaceful_floor(self._weights)
         map_w = dict(self.DEFAULT_MAP_WEIGHTS)
         if map_w["Archipelago"] < self.peaceful_archipelago_floor:
@@ -2116,6 +2128,9 @@ class CurriculumScheduler:
             ):
                 self.stage = "king_emperor"
                 direction = "promote"
+        elif self.stage == "king_only":
+            # Pinned 100% King research-isolation stage (Council Ranked Test #3: zero Prince/Emperor auxiliary transfer)
+            pass
         elif self.stage == "king_push":
             # Pinned King+Emperor breakthrough stage (never demotes to prince_king; promotes to emperor_deity once mastered)
             if (
@@ -7025,7 +7040,7 @@ class OnlineRLLineage:
         target_prince_share = float((mix.difficulty_weights or {}).get("prince", 0.25) or 0.0)
         max_prince_row_share: Optional[float] = (
             min(0.45, max(0.05, target_prince_share + 0.08))
-            if target_prince_share < 0.50
+            if 0.0 < target_prince_share < 0.50
             else None
         )
 
@@ -8290,27 +8305,37 @@ class OnlineRLLineage:
             return out_cvfc, telemetry
 
         last_exc: Optional[Exception] = None
-        for attempt in (1, 2):
-            try:
-                return self._run_gpu_train_step_once(
-                    iteration, init_cvfc, anchor_cvfc, out_cvfc, telemetry, config
-                )
-            except Exception as exc:
-                last_exc = exc
-                if attempt == 1 and self._is_gpu_transport_error(exc) and self.fleet.active_gpu_vm is not None:
-                    old_ip = str(self.fleet.active_gpu_vm.get("ip", "")).strip()
-                    self._clear_gpu_staging_caches(old_ip)
-                    recovered = self.fleet.recover_preempted_gpu_vm(
-                        note=f"{config.lineage_id}:iter{iteration}"
+        gpu_step_t0 = time.monotonic()
+        try:
+            for attempt in (1, 2):
+                try:
+                    return self._run_gpu_train_step_once(
+                        iteration, init_cvfc, anchor_cvfc, out_cvfc, telemetry, config
                     )
-                    print(
-                        f"[fc_online_rl:{config.lineage_id}] Recovered GPU VM -> "
-                        f"{recovered.get('name')} ({recovered.get('ip')}); retrying iter={iteration} train step.",
-                        flush=True,
-                    )
-                    continue
-                raise
-        raise last_exc or RuntimeError("GPU train step failed without exception details.")
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt == 1 and self._is_gpu_transport_error(exc) and self.fleet.active_gpu_vm is not None:
+                        old_ip = str(self.fleet.active_gpu_vm.get("ip", "")).strip()
+                        self._clear_gpu_staging_caches(old_ip)
+                        recovered = self.fleet.recover_preempted_gpu_vm(
+                            note=f"{config.lineage_id}:iter{iteration}"
+                        )
+                        print(
+                            f"[fc_online_rl:{config.lineage_id}] Recovered GPU VM -> "
+                            f"{recovered.get('name')} ({recovered.get('ip')}); retrying iter={iteration} train step.",
+                            flush=True,
+                        )
+                        continue
+                    raise
+            raise last_exc or RuntimeError("GPU train step failed without exception details.")
+        finally:
+            # Pause per-worker streaming stall timers across GPU training + Spot preemption recovery
+            # so a >900s GPU recovery never spuriously restarts all healthy CPU workers at once.
+            gpu_elapsed = max(0.0, time.monotonic() - gpu_step_t0)
+            if gpu_elapsed > 0.0:
+                with self._stage_lock:
+                    for vn in list(self._vm_last_usable_chunk_ts.keys()):
+                        self._vm_last_usable_chunk_ts[vn] = float(self._vm_last_usable_chunk_ts[vn]) + gpu_elapsed
 
     def _run_gpu_train_step_once(
         self,

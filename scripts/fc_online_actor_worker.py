@@ -1718,9 +1718,10 @@ def build_jobs_from_mix_spec(
     diff_w = {d: v / tot_dw for d, v in diff_w.items()}
 
     anchor = mix_spec.get("peaceful_anchor") or {}
-    anchor_share = float(
-        anchor.get("share", mix_spec.get("peaceful_archipelago_share", 0.20)) or 0.20
-    )
+    raw_anchor_share = anchor.get("share", None)
+    if raw_anchor_share is None:
+        raw_anchor_share = mix_spec.get("peaceful_archipelago_share", 0.20)
+    anchor_share = float(raw_anchor_share) if raw_anchor_share is not None else 0.20
     anchor_diff = str(anchor.get("difficulty", "prince") or "prince").strip().lower()
     if anchor_diff not in DIFF_HANDICAP:
         anchor_diff = "prince"
