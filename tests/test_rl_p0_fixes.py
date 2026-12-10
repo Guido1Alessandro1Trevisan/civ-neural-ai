@@ -1038,13 +1038,13 @@ def test_torch_legacy_critic_sidecar_does_not_overwrite_wider_configured_range(t
     assert info["v_win_max"] == pytest.approx(3.3)
     assert float(m_wide.training_heads.win_supports[-1].item()) == pytest.approx(3.3)
 
-    # 2. Pre-configured wider [-1.0, 3.3] MUST NOT be overwritten by legacy raw state_dict
+    # 2. Pre-configured wider [-1.5, 4.2] MUST NOT be overwritten by legacy raw state_dict
     m_wide2 = PureCivFormer(world_layers=2, action_layers=1)
-    m_wide2.training_heads.configure_v_win_range(-1.0, 3.3)
+    m_wide2.training_heads.configure_v_win_range(-1.5, 4.2)
     info2 = bnw_rl.load_critic_sidecar(m_wide2, raw_legacy, device="cpu")
     assert info2["range_preserved"] is True
-    assert info2["v_win_max"] == pytest.approx(3.3)
-    assert float(m_wide2.training_heads.win_supports[-1].item()) == pytest.approx(3.3)
+    assert info2["v_win_max"] == pytest.approx(4.2)
+    assert float(m_wide2.training_heads.win_supports[-1].item()) == pytest.approx(4.2)
 
 
 def test_critic_sidecar_scp_failure_preserves_remote_iter_dir(tmp_path: Path) -> None:

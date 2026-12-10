@@ -82,11 +82,13 @@ SUBSYSTEM_NAMES: Dict[int, str] = {
 }
 R6_SHAPING_SCALE: float = 0.38
 R6_MAX_SHAPING_RAW: float = 2.80          # Legacy raw cap reference
-R6_BASE_SHAPING_MAX_RAW: float = 1.80     # 0.30 * 1.80 = 0.54 scaled max non-Space shaping (leaves 0.34 room for Apollo+6 SS parts)
+R6_BASE_SHAPING_MAX_RAW: float = 2.20     # 0.30 * 2.20 = 0.66 scaled max non-Space shaping (leaves 0.34 room for Apollo+6 SS parts -> 1.00 total)
 R6_APOLLO_SCALED: float = 0.04            # +0.04 scaled on confirmed Apollo Program completion
 R6_SS_PART_SCALED: float = 0.05           # Un-shrunk +0.05 scaled per confirmed ss_parts_added (up to 6 parts = +0.30)
 R6_SS_PARTS_CAP_SCALED: float = 0.30      # Max +0.30 scaled for 6 added SS parts
-R6_MAX_SHAPING_SCALED: float = 0.88       # Hard <= 0.88 scaled cap on base + Apollo/SS-parts shaping
+R6_MAX_SHAPING_SCALED: float = 1.00       # Hard <= 1.00 scaled cap on base (<=0.66) + Apollo/SS-parts (<=0.34) shaping
+R6_SURV_PER_TURN_SCALED: float = 0.00028  # 250 * 0.00028 = 0.070 scaled max continuous survival (stops passive turtling from saturating base cap)
+R6_MILESTONE_TURNS: Tuple[int, ...] = (50, 100, 150, 200)
 R6_SPACE_TECH_ROCKETRY_SCALED: float = 0.03   # +0.03 scaled once on exact TECH_ROCKETRY acquisition turn
 R6_SPACE_TECH_SS_PART_SCALED: float = 0.025   # +0.025 scaled once per SS-part tech (4 techs -> +0.10; +0.13 total w/ Rocketry)
 R6_SPACE_TECH_CAP_SCALED: float = 0.13        # Max +0.13 scaled across all 5 Space-tech milestones (preserves T500 G_0 win dominance)
@@ -102,8 +104,8 @@ R6_COMBAT_KD_CAP_SCALED: float = 0.10         # Running episode cap [-0.10, +0.1
 R6_CAP_LOSS_PEN_RAW: float = 1.20         # 0.30 * 1.20 = 0.36 scaled capital-loss event penalty
 R6_CITY_LOSS_PEN_SCALED: float = 0.04     # -0.04 scaled per non-capital city drop turn
 R6_CITY_LOSS_PEN_CAP_SCALED: float = 0.16 # max -0.16 scaled total city-drop event penalty
-R6_NON_TIME_WIN_RAW: float = 7.60         # 0.30 * 7.60 = +2.28 scaled (>= +2.2, >= 2.71x max shaping; G_0@T330 >= 1.5x max loser G_0)
-R6_TIME_WIN_RAW: float = 5.60             # 0.30 * 5.60 = +1.68 scaled (>= +1.6, strictly > max shaping even after gamma^330)
+R6_NON_TIME_WIN_RAW: float = 7.60         # 0.30 * 7.60 = +2.28 scaled (>= +2.2, >= 2.28x max shaping; G_0@T330 >= 1.5x max loser G_0)
+R6_TIME_WIN_RAW: float = 6.20             # 0.30 * 6.20 = +1.86 scaled (>= +1.6, strictly > worst-case T500 loser even after gamma^500 + milestone turn attribution)
 R6_DEFAULT_UNIT_KEEP_PROB: float = 1.00   # Unconditional 100% unit-order retention (zero outcome-dependent sampling bias)
 R6_DEFAULT_MICRO_KEEP_PROB: float = 0.25  # 0.25 peaceful; 1.00 when causally at war / threatened at decision turn t
 DEFAULT_LEGACY_UNIT_KEEP_PROB: float = 0.12
@@ -669,6 +671,132 @@ def compute_r6_space_milestone_turn_deltas(
     return deltas, float(total)
 
 
+def _snap_fv(snap: Optional[Mapping[str, Any]], *keys: str, default: float = 0.0) -> float:
+    if not isinstance(snap, Mapping):
+        return float(default)
+    for k in keys:
+        if k in snap and snap[k] not in (None, ""):
+            try:
+                v = float(snap[k])
+                if math.isfinite(v):
+                    return v
+            except (TypeError, ValueError):
+                continue
+    return float(default)
+
+
+def _snap_has_any(snap: Optional[Mapping[str, Any]], *keys: str) -> bool:
+    if not isinstance(snap, Mapping):
+        return False
+    return any(k in snap and snap[k] not in (None, "") for k in keys)
+
+
+def compute_r6_milestone_at_turn(
+    turn_m: int,
+    snap: Optional[Mapping[str, Any]],
+    *,
+    nc_turn: Optional[int] = None,
+    edu_turn: Optional[int] = None,
+    bkr_zero_fallback: bool = False,
+    unh_zero_fallback: bool = False,
+) -> float:
+    """Single source of truth for R6 causal T50/T100/T150/T200 macro milestone rewards (scaled units).
+
+    Shared identically by `compute_deity_v4_monotone_episode_reward_components` and
+    `compute_causal_deity_v4_turn_rewards` so milestones are attributed directly on their
+    actual turn (`50`, `100`, `150`, `200`) instead of being dumped onto `end_turn`.
+    """
+    if snap is None:
+        snap = {}
+    tm = int(turn_m)
+    nc_t = fc_eval._opt_nonneg_int(nc_turn) if nc_turn is not None else None
+    edu_t = fc_eval._opt_nonneg_int(edu_turn) if edu_turn is not None else None
+
+    if tm == 50:
+        mil = _snap_fv(snap, "military_units", "mil_units", "units", "t50_mil")
+        cit = _snap_fv(snap, "cities", "t50_cities")
+        wrk = _snap_fv(snap, "workers", "t50_workers")
+        sci = _snap_fv(snap, "sci", "science", "t50_sci")
+        imp = _snap_fv(snap, "improved_tiles", "imp_tiles", "t50_improved_tiles")
+        val = 0.0
+        if mil >= 3.0:
+            val += 0.007
+        if 4.0 <= mil <= 7.0:
+            val += 0.006
+        val += 0.005 * min(max(cit - 1.0, 0.0), 3.0)
+        val += 0.004 * min(max(wrk, 0.0), 2.0)
+        val += 0.006 * min(1.0, max(sci, 0.0) / 20.0)
+        val += 0.004 * min(1.0, max(imp, 0.0) / 6.0)
+        return float(val)
+
+    if tm == 100:
+        mil = _snap_fv(snap, "military_units", "mil_units", "units", "t100_mil")
+        cit = _snap_fv(snap, "cities", "t100_cities")
+        wrk = _snap_fv(snap, "workers", "t100_workers")
+        sci = _snap_fv(snap, "sci", "science", "t100_sci")
+        imp = _snap_fv(snap, "improved_tiles", "imp_tiles", "t100_improved_tiles")
+        tr = _snap_fv(snap, "active_trade_routes", "trade_routes", "t100_trade_routes")
+        val = 0.015  # T100 survival milestone
+        # Lean defensive army (no t100_mil >= 11 upkeep bloat!)
+        if mil >= 4.0:
+            val += 0.007
+        if 4.0 <= mil <= 9.0:
+            val += 0.006
+        val += 0.006 * min(max(cit - 1.0, 0.0), 5.0)
+        val += 0.0035 * min(max(wrk, 0.0), 4.0)
+        val += 0.010 * min(1.0, max(imp, 0.0) / 16.0)
+        val += 0.024 * min(1.0, max(sci, 0.0) / 100.0)
+        if nc_t is not None and nc_t <= 100:
+            val += 0.014
+        if _snap_has_any(snap, "gold_per_turn", "gpt", "net_gpt"):
+            if _snap_fv(snap, "gold_per_turn", "gpt", "net_gpt") >= 0.0:
+                val += 0.005
+        elif bkr_zero_fallback:
+            val += 0.005
+        if _snap_has_any(snap, "happiness"):
+            if _snap_fv(snap, "happiness") >= 0.0:
+                val += 0.005
+        elif unh_zero_fallback:
+            val += 0.005
+        if tr > 0.0:
+            val += 0.004 * min(1.0, tr / 2.0)
+        return float(val)
+
+    if tm == 150:
+        sci = _snap_fv(snap, "sci", "science", "t150_sci")
+        pop = _snap_fv(snap, "pop", "population", "t150_pop")
+        cit = _snap_fv(snap, "cities", "t150_cities")
+        imp = _snap_fv(snap, "improved_tiles", "imp_tiles", "t150_improved_tiles")
+        val = 0.010  # T150 survival milestone
+        val += 0.032 * min(1.0, max(sci, 0.0) / 280.0)
+        val += 0.014 * min(1.0, max(pop, 0.0) / 70.0)
+        val += 0.0025 * min(max(cit - 1.0, 0.0), 6.0)
+        val += 0.008 * min(1.0, max(imp, 0.0) / 28.0)
+        if nc_t is not None and 100 < nc_t <= 150:
+            val += 0.007
+        if edu_t is not None and edu_t <= 150:
+            val += 0.008
+        return float(val)
+
+    if tm == 200:
+        sci = _snap_fv(snap, "sci", "science", "t200_sci")
+        pop = _snap_fv(snap, "pop", "population", "t200_pop")
+        cit = _snap_fv(snap, "cities", "t200_cities")
+        prod = _snap_fv(snap, "prod", "production", "t200_prod")
+        imp = _snap_fv(snap, "improved_tiles", "imp_tiles", "t200_improved_tiles")
+        val = 0.015  # T200 survival milestone
+        # Two-tier science scaling with live positive gradient all the way from 0 -> 300 -> 850+!
+        val += 0.055 * min(1.0, max(sci, 0.0) / 300.0)
+        val += 0.065 * min(1.0, max(0.0, sci - 300.0) / 550.0)
+        val += 0.020 * min(1.0, max(pop, 0.0) / 150.0)
+        val += 0.0025 * min(max(cit - 1.0, 0.0), 8.0)
+        val += 0.012 * min(1.0, max(prod, 0.0) / 240.0)
+        val += 0.012 * min(1.0, max(imp, 0.0) / 40.0)
+        return float(val)
+
+    return 0.0
+
+
 def compute_deity_v4_monotone_episode_reward_components(g: Mapping[str, Any]) -> Dict[str, float]:
     """Pure-Python strictly monotone survival-first + solvent-empire + victory reward & exact scaled components."""
     r6_event = _is_reward_v6_event_enabled(g)
@@ -799,14 +927,137 @@ def compute_deity_v4_monotone_episode_reward_components(g: Mapping[str, Any]) ->
         r_solv *= 0.25
 
     if r6_event:
-        # R6 win-dominant shaping: cap non-Space shaping at 0.54 scaled while keeping ss_parts_added
-        # un-shrunk (+0.05 scaled per added SS part, up to +0.30, +0.04 Apollo -> <= 0.88 scaled),
-        # add bounded causal Space-tech milestones (<= +0.13) + symmetric major-civ combat K/D
-        # ([-0.10, +0.10]), restore full un-halved bankruptcy/solvency deterrence (0.30 * r_pen),
-        # and guarantee discounted G_0(T500 win) > G_0(worst-case loser).
-        r_emp_nonspace = r_emp - r_space
-        base_shaping_raw = min(R6_BASE_SHAPING_MAX_RAW, R6_SHAPING_SCALE * (r_surv_pos + r_emp_nonspace + r_solv))
-        base_shaping_scaled = 0.30 * base_shaping_raw
+        # R6 non-saturating win-dominant shaping:
+        # - Passive turtling stays far below the 0.66 scaled base cap (~0.24 vs 0.66), preserving
+        #   live positive marginal gradient for scaling Science (150 -> 800+), cities, pop,
+        #   improved tiles, NC/Education, solvency/happiness, and non-Space VC progress
+        #   (Domination/Culture/Diplo/VTS), while leaving 0.34 room for Apollo (+0.04) + 6 SS parts (+0.30).
+        # - T50/T100/T150/T200 milestones share `compute_r6_milestone_at_turn` with causal turn rewards
+        #   and are strictly gated on capital intact (zero zombie milestones after cap loss).
+        # - Adds late-game idle wonder-spam deterrence when behind/under-armed inside the bounded
+        #   [-0.20] raw wonder-penalty envelope, and guarantees discounted G_0(T500 win) > worst loser.
+        s_term = snaps.get("terminal") or {}
+        nc_turn_val = fc_eval._opt_nonneg_int(g.get("nc_turn"))
+        edu_turn_val = fc_eval._opt_nonneg_int(g.get("edu_turn"))
+
+        snap50_eff = {
+            **s50,
+            "military_units": t50_mil,
+            "cities": t50_cit,
+            "workers": _snap_fv(s50, "workers", default=_snap_fv(g, "t50_workers")),
+            "sci": _snap_fv(s50, "sci", "science", default=_snap_fv(g, "t50_sci")),
+            "improved_tiles": _snap_fv(s50, "improved_tiles", "imp_tiles", default=_snap_fv(g, "t50_improved_tiles")),
+        }
+        snap100_eff = {
+            **s100,
+            "military_units": t100_mil,
+            "workers": t100_wrk,
+            "cities": t100_cit,
+            "sci": _snap_fv(s100, "sci", "science", default=_snap_fv(g, "t100_sci")),
+            "improved_tiles": _snap_fv(s100, "improved_tiles", "imp_tiles", default=_snap_fv(g, "t100_improved_tiles")),
+            "active_trade_routes": _snap_fv(
+                s100, "active_trade_routes", "trade_routes", default=_snap_fv(g, "t100_trade_routes")
+            ),
+        }
+        snap150_eff = {
+            **s150,
+            "sci": _snap_fv(s150, "sci", "science", default=_snap_fv(g, "t150_sci")),
+            "pop": _snap_fv(s150, "pop", "population", default=_snap_fv(g, "t150_pop")),
+            "cities": _snap_fv(s150, "cities", default=_snap_fv(g, "t150_cities")),
+            "improved_tiles": _snap_fv(s150, "improved_tiles", "imp_tiles", default=_snap_fv(g, "t150_improved_tiles")),
+        }
+        snap200_eff = {
+            **s200,
+            "sci": t200_sci,
+            "pop": _snap_fv(s200, "pop", "population", default=_snap_fv(g, "t200_pop")),
+            "cities": _snap_fv(s200, "cities", default=_snap_fv(g, "t200_cities")),
+            "prod": _snap_fv(s200, "prod", "production", default=_snap_fv(g, "t200_prod")),
+            "improved_tiles": _snap_fv(s200, "improved_tiles", "imp_tiles", default=_snap_fv(g, "t200_improved_tiles")),
+        }
+
+        m50 = (
+            compute_r6_milestone_at_turn(50, snap50_eff)
+            if (surv_t >= 50.0 and alive_50)
+            else 0.0
+        )
+        m100 = (
+            compute_r6_milestone_at_turn(
+                100,
+                snap100_eff,
+                nc_turn=nc_turn_val,
+                bkr_zero_fallback=(bkr <= 0.0),
+                unh_zero_fallback=(unh <= 0.0),
+            )
+            if alive_100
+            else 0.0
+        )
+        m150 = (
+            compute_r6_milestone_at_turn(150, snap150_eff, nc_turn=nc_turn_val, edu_turn=edu_turn_val)
+            if alive_150
+            else 0.0
+        )
+        m200 = (
+            compute_r6_milestone_at_turn(200, snap200_eff)
+            if alive_200
+            else 0.0
+        )
+
+        r6_surv_cont = R6_SURV_PER_TURN_SCALED * min(max(surv_t, 0.0), 250.0) + (0.010 if surv_end else 0.0)
+
+        r6_solv = 0.0
+        if surv_gate > 0.0:
+            surv_frac = min(1.0, max(0.0, surv_t / 200.0)) * surv_gate
+            r6_solv = (
+                0.032 * surv_frac * max(0.0, 1.0 - bkr / 60.0)
+                + 0.018 * surv_frac * max(0.0, 1.0 - unh / 50.0)
+            )
+            if cap_lost and not official_win:
+                r6_solv *= 0.25
+
+        # Late-game post-T200 scaling (keeps live gradient through 800-900+ science, high pop, tiles)
+        r6_late_scale = 0.0
+        if surv_end or (alive_200 and not cap_lost):
+            term_sci = max(
+                t200_sci,
+                _snap_fv(s_term, "sci", "science"),
+                _snap_fv(g, "terminal_sci", "peak_sci"),
+            )
+            term_pop = max(
+                _snap_fv(snap200_eff, "pop"),
+                _snap_fv(s_term, "pop", "population"),
+                _snap_fv(g, "terminal_pop"),
+            )
+            term_imp = max(
+                _snap_fv(snap200_eff, "improved_tiles"),
+                _snap_fv(s_term, "improved_tiles", "imp_tiles"),
+                _snap_fv(g, "terminal_improved_tiles"),
+            )
+            r6_late_scale = (
+                0.035 * min(1.0, max(0.0, term_sci - 300.0) / 600.0)
+                + 0.012 * min(1.0, max(0.0, term_pop - 60.0) / 140.0)
+                + 0.008 * min(1.0, max(0.0, term_imp - 20.0) / 40.0)
+            )
+
+        # Non-Space victory progress (Domination captures, Zero-Wonder VTS dominance, Culture/Diplo)
+        r6_dom = 0.016 * min(max(caps_taken, 0.0), 6.0)
+        if cap_lost and not official_win:
+            r6_dom *= 0.25
+        r6_vc_other = 0.0
+        if surv_end or official_win:
+            zw_vts = _snap_fv(g, "zero_wonder_vts")
+            tourism = _snap_fv(g, "tourism", "terminal_tourism", default=_snap_fv(s_term, "tourism"))
+            cs_allies = _snap_fv(g, "cs_allies", "allied_cs", default=_snap_fv(s_term, "cs_allies", "allied_cs"))
+            r6_vc_other = (
+                0.030 * min(1.0, max(0.0, (zw_vts - 0.16) / 0.22))
+                + 0.020 * min(1.0, max(0.0, tourism) / 200.0)
+                + 0.020 * min(1.0, max(0.0, cs_allies) / 8.0)
+            )
+        r6_nonspace_vc = min(0.125, r6_dom + r6_vc_other)
+
+        base_shaping_max_scaled = 0.30 * R6_BASE_SHAPING_MAX_RAW
+        base_shaping_unclamped = r6_surv_cont + m50 + m100 + m150 + m200 + r6_solv + r6_late_scale + r6_nonspace_vc
+        base_shaping_scaled = min(base_shaping_max_scaled, base_shaping_unclamped)
+
         space_scaled = (R6_APOLLO_SCALED if apollo_done else 0.0) + min(
             R6_SS_PARTS_CAP_SCALED, R6_SS_PART_SCALED * ss_parts
         )
@@ -825,7 +1076,27 @@ def compute_deity_v4_monotone_episode_reward_components(g: Mapping[str, Any]) ->
         cities_lost = int(g.get("cities_lost", 0) or 0)
         noncap_lost = max(0, cities_lost - (1 if cap_lost else 0))
         city_loss_scaled = -min(R6_CITY_LOSS_PEN_CAP_SCALED, R6_CITY_LOSS_PEN_SCALED * float(noncap_lost))
-        penalties_scaled = 0.30 * r_pen + city_loss_scaled
+
+        # Late-game idle wonder-spam penalty when behind in science or under-armed (within bounded -0.20 raw cap)
+        r_pen_r6 = r_pen
+        if (not cap_lost) and (not official_win):
+            w_t200 = _snap_fv(s200, "wonders", default=_snap_fv(g, "t200_wonders"))
+            w_term = _snap_fv(s_term, "wonders", default=_snap_fv(g, "terminal_wonders"))
+            w_late = max(w_t200, w_term)
+            w_late_excess = max(0.0, w_late - max(2.0, w_t150))
+            if w_late_excess > 0.0:
+                late_sci = max(t200_sci, _snap_fv(s_term, "sci", "science"), _snap_fv(g, "terminal_sci"))
+                late_mil_u = max(_snap_fv(s200, "military_units", "units"), _snap_fv(s_term, "military_units", "units"))
+                late_mil_m = max(_snap_fv(s200, "military", "military_might", "might"), _snap_fv(s_term, "military", "military_might", "might"))
+                behind_sci = late_sci < 250.0
+                has_mil = (late_mil_u > 0.0) or (late_mil_m > 0.0)
+                under_armed = has_mil and (late_mil_u < 6.0 and late_mil_m < 150.0)
+                if behind_sci or under_armed:
+                    early_w_pen = min(0.20, 0.025 * max(0.0, w_t150 - 2.0))
+                    tot_w_pen = min(0.20, 0.025 * max(0.0, w_t150 - 2.0) + 0.030 * w_late_excess)
+                    r_pen_r6 -= max(0.0, tot_w_pen - early_w_pen)
+
+        penalties_scaled = 0.30 * r_pen_r6 + city_loss_scaled
         r_win = 0.0
         if non_time_win:
             speed_bonus = 0.15 * max(0.0, min(1.5, (320.0 - end_t) / 100.0))
@@ -838,6 +1109,11 @@ def compute_deity_v4_monotone_episode_reward_components(g: Mapping[str, Any]) ->
             "total": float(total_scaled),
             "win_bonus": float(win_scaled),
             "shaping_total": float(shaping_scaled),
+            "base_shaping": float(base_shaping_scaled),
+            "milestone_t50": float(m50),
+            "milestone_t100": float(m100),
+            "milestone_t150": float(m150),
+            "milestone_t200": float(m200),
             "cap_loss_event": float(cap_loss_scaled),
             "space_shaping": float(space_scaled),
             "space_tech_shaping": float(space_tech_scaled),
@@ -887,6 +1163,9 @@ def compute_causal_deity_v4_turn_rewards(
     combat_kd_by_turn: Optional[Mapping[int, int]] = None,
     apollo_done_turn: Optional[int] = None,
     ss_part_added_turns: Optional[Sequence[int]] = None,
+    nc_turn: Optional[int] = None,
+    edu_turn: Optional[int] = None,
+    snapshots: Optional[Mapping[str, Any]] = None,
     official_win: bool = False,
     reward_v6_event: Optional[bool] = None,
     gamma_turn: float = DEFAULT_GAMMA_TURN,
@@ -900,13 +1179,15 @@ def compute_causal_deity_v4_turn_rewards(
       or nearest recorded turn `<= cap_loss_turn` / first recorded turn `>= cap_loss_turn`), NOT
       dumped onto `end_turn` 150-180 turns later.
     - Applies `-0.04` scaled on turns where own city count drops (`cities[t] < cities[t-1]`, capped at `-0.16`).
+    - Attributes T50/T100/T150/T200 macro milestone rewards directly onto their actual milestone turns
+      (`50`, `100`, `150`, `200`, strictly gated on alive & capital intact) instead of dumping them onto `end_turn`.
     - Pays once-per-game Space-tech milestones (`+0.03` Rocketry, `+0.025` per SS-part tech, capped at `+0.13`)
       on each exact `tech_acquired` turn.
     - Pays Apollo Program (`+0.04` scaled) and SS-part delivery (`+0.05` scaled each, up to 6 parts = `+0.30`)
       milestones on their exact `events.csv` turns instead of dumping them onto `end_turn`.
     - Pays symmetric major-civ non-civilian combat K/D shaping (running-capped to `[-0.10, +0.10]`)
       on exact `unit_killed` turns.
-    - Terminal remainder `r_tot - sum_inter` automatically subtracts all already-paid event impulses
+    - Terminal remainder `r_tot - sum_inter` automatically subtracts all already-paid event & milestone impulses
       so `sum(turn_r.values()) == r_tot` with zero double-counting.
     """
     r6_event = bool(reward_v6_event) if reward_v6_event is not None else _is_reward_v6_event_enabled()
@@ -946,6 +1227,18 @@ def compute_causal_deity_v4_turn_rewards(
         techs = fc_eval._fv(row, "techs")
         workers = fc_eval._fv(row, "workers")
         mil = fc_eval._fv(row, "military_might", "might")
+        imp = fc_eval._fv(row, "improved_tiles", "imp_tiles")
+        if r6_event:
+            return float(
+                0.025 * min(max(cities, 0.0), 10.0)
+                + 0.0020 * min(max(pop, 0.0), 240.0)
+                + 0.0015 * min(max(sci, 0.0), 900.0)
+                + 0.0010 * min(max(prod, 0.0), 360.0)
+                + 0.0080 * min(max(techs, 0.0), 80.0)
+                + 0.0100 * min(max(workers, 0.0), 6.0)
+                + 0.0008 * min(max(mil, 0.0), 400.0)
+                + 0.0030 * min(max(imp, 0.0), 40.0)
+            )
         return float(
             0.025 * min(max(cities, 0.0), 8.0)
             + 0.0020 * min(max(pop, 0.0), 180.0)
@@ -963,6 +1256,7 @@ def compute_causal_deity_v4_turn_rewards(
         cap_pen_turn = uniq_t[idx_cap] if idx_cap >= 0 else uniq_t[0]
 
     event_turn_deltas: Dict[int, float] = {}
+    milestone_turn_rewards: Dict[int, float] = {}
     st_total_paid = 0.0
     kd_total_paid = 0.0
     sp_ms_total_paid = 0.0
@@ -971,8 +1265,10 @@ def compute_causal_deity_v4_turn_rewards(
         eff_kd_src = combat_kd_by_turn
         eff_apollo_turn = apollo_done_turn
         eff_ss_turns = ss_part_added_turns
+        eff_nc_turn = fc_eval._opt_nonneg_int(nc_turn) if nc_turn is not None else None
+        eff_edu_turn = fc_eval._opt_nonneg_int(edu_turn) if edu_turn is not None else None
         has_ev_csv = bool(events_csv is not None and Path(events_csv).is_file())
-        if has_ev_csv and (eff_st_src is None or eff_kd_src is None):
+        if has_ev_csv and (eff_st_src is None or eff_kd_src is None or eff_nc_turn is None or eff_edu_turn is None):
             ev_parsed = fc_eval.parse_events_csv(Path(events_csv), seat=int(seat))  # type: ignore[arg-type]
             if eff_st_src is None:
                 eff_st_src = ev_parsed.get("space")
@@ -980,6 +1276,11 @@ def compute_causal_deity_v4_turn_rewards(
                 eff_kd_src = ev_parsed.get("major_combat_kd_by_turn")
             if eff_apollo_turn is None:
                 eff_apollo_turn = (ev_parsed.get("space") or {}).get("apollo_done_turn")
+            ev_xray = ev_parsed.get("xray") or {}
+            if eff_nc_turn is None:
+                eff_nc_turn = fc_eval._opt_nonneg_int(ev_xray.get("nc_turn"))
+            if eff_edu_turn is None:
+                eff_edu_turn = fc_eval._opt_nonneg_int(ev_xray.get("edu_turn"))
         if has_ev_csv and (eff_apollo_turn is None or eff_ss_turns is None):
             ev_ms = extract_space_milestone_turns_from_events_csv(Path(events_csv), seat=int(seat))  # type: ignore[arg-type]
             if eff_apollo_turn is None:
@@ -1005,6 +1306,48 @@ def compute_causal_deity_v4_turn_rewards(
                 if truncated or target_t < uniq_t[-1]:
                     event_turn_deltas[target_t] = event_turn_deltas.get(target_t, 0.0) + float(delta_v)
 
+        # Causal exact-turn attribution for T50/T100/T150/T200 macro milestones (never dumped onto end_turn!)
+        sorted_row_turns = sorted(rows_by_t.keys())
+        for m_t in R6_MILESTONE_TURNS:
+            if m_t < uniq_t[0] or m_t > uniq_t[-1]:
+                continue
+            idx_m = bisect.bisect_right(uniq_t, m_t) - 1
+            if idx_m < 0:
+                continue
+            target_t = uniq_t[idx_m]
+            if (m_t - target_t) > 5:
+                continue
+            if (not truncated) and target_t >= uniq_t[-1]:
+                continue
+            cap_intact_m = (cap_pen_turn is None) or (target_t < cap_pen_turn)
+            if not cap_intact_m:
+                continue
+            snap_m: Optional[Mapping[str, Any]] = None
+            alive_m = False
+            if sorted_row_turns:
+                r_idx = bisect.bisect_right(sorted_row_turns, m_t) - 1
+                if r_idx >= 0 and (m_t - sorted_row_turns[r_idx]) <= 5:
+                    row_m = rows_by_t[sorted_row_turns[r_idx]]
+                    c_m = fc_eval._fv(row_m, "cities", default=1.0)
+                    al_m = row_m.get("alive", None)
+                    alive_m = (c_m > 0.0) and (al_m in (None, "") or fc_eval._fv(row_m, "alive", default=1.0) > 0.5)
+                    snap_m = row_m
+            elif isinstance(snapshots, Mapping):
+                s_k = snapshots.get(f"t{m_t}")
+                if isinstance(s_k, Mapping) and bool(s_k.get("alive", True)):
+                    snap_m = s_k
+                    alive_m = True
+            if snap_m is not None and alive_m:
+                m_val = compute_r6_milestone_at_turn(
+                    m_t,
+                    snap_m,
+                    nc_turn=(eff_nc_turn if (eff_nc_turn is not None and eff_nc_turn <= m_t) else None),
+                    edu_turn=(eff_edu_turn if (eff_edu_turn is not None and eff_edu_turn <= m_t) else None),
+                )
+                if m_val > 1e-12:
+                    event_turn_deltas[target_t] = event_turn_deltas.get(target_t, 0.0) + float(m_val)
+                    milestone_turn_rewards[m_t] = float(m_val)
+
     turn_r: Dict[int, float] = {uniq_t[0]: float(event_turn_deltas.get(uniq_t[0], 0.0))}
     if r6_event and cap_pen_turn is not None and cap_pen_turn == uniq_t[0]:
         turn_r[uniq_t[0]] -= 0.30 * R6_CAP_LOSS_PEN_RAW
@@ -1017,13 +1360,19 @@ def compute_causal_deity_v4_turn_rewards(
     )
     if prev_cities is not None and prev_cities < 0:
         prev_cities = None
+    prev_wonders: Optional[int] = (
+        int(round(fc_eval._fv(rows_by_t[uniq_t[0]], "wonders", default=-1.0)))
+        if (uniq_t[0] in rows_by_t and _snap_has_any(rows_by_t[uniq_t[0]], "wonders"))
+        else None
+    )
     city_loss_pen_paid = 0.0
+    wonder_spam_pen_paid = 0.0
     prev_t = uniq_t[0]
     g_turn = float(gamma_turn) if (math.isfinite(float(gamma_turn)) and 0.0 < float(gamma_turn) <= 1.0) else DEFAULT_GAMMA_TURN
     pot_coef = (0.15 * R6_SHAPING_SCALE) if r6_event else 0.15
-    surv_per_t = (0.30 * R6_SHAPING_SCALE * 0.006) if r6_event else (0.30 * 0.006)
+    surv_per_t = R6_SURV_PER_TURN_SCALED if r6_event else (0.30 * 0.006)
     bkr_step_pen = 0.0020 if r6_event else 0.0015
-    hap_step_pen = 0.0009
+    hap_step_pen = 0.0012 if r6_event else 0.0009
 
     for t_val in (uniq_t[1:] if truncated else uniq_t[1:-1]):
         r_t = float(event_turn_deltas.get(t_val, 0.0))
@@ -1050,6 +1399,8 @@ def compute_causal_deity_v4_turn_rewards(
                 r_t -= bkr_step_pen
             if hap < 0.0:
                 r_t -= hap_step_pen
+                if r6_event and hap <= -10.0:
+                    r_t -= 0.0008
             if r6_event:
                 c_raw = fc_eval._fv(row, "cities", default=-1.0)
                 if c_raw >= 0.0:
@@ -1062,6 +1413,26 @@ def compute_causal_deity_v4_turn_rewards(
                             r_t -= step_pen
                             city_loss_pen_paid += step_pen
                     prev_cities = cities_t
+                if _snap_has_any(row, "wonders"):
+                    w_t = int(round(fc_eval._fv(row, "wonders", default=0.0)))
+                    if (
+                        prev_wonders is not None
+                        and w_t > prev_wonders
+                        and t_val > 150
+                        and w_t > 2
+                        and cap_intact_t
+                        and wonder_spam_pen_paid < 0.06
+                    ):
+                        sci_t = fc_eval._fv(row, "science", "sci", default=0.0)
+                        mil_u_t = fc_eval._fv(row, "military_units", "units", default=0.0)
+                        mil_m_t = fc_eval._fv(row, "military_might", "might", default=0.0)
+                        behind_t = sci_t < 250.0
+                        under_armed_t = (mil_u_t > 0.0 or mil_m_t > 0.0) and (mil_u_t < 6.0 and mil_m_t < 150.0)
+                        if behind_t or under_armed_t:
+                            w_step = min(0.009 * float(w_t - prev_wonders), 0.06 - wonder_spam_pen_paid)
+                            r_t -= w_step
+                            wonder_spam_pen_paid += w_step
+                    prev_wonders = w_t
         if r6_event and cap_pen_turn is not None and t_val == cap_pen_turn:
             r_t -= 0.30 * R6_CAP_LOSS_PEN_RAW
         turn_r[t_val] = float(r_t)
@@ -1074,6 +1445,7 @@ def compute_causal_deity_v4_turn_rewards(
         diag_out["space_tech_shaping"] = float(st_total_paid)
         diag_out["combat_kd_shaping"] = float(kd_total_paid)
         diag_out["space_milestone_shaping"] = float(sp_ms_total_paid)
+        diag_out["milestone_turn_rewards"] = dict(milestone_turn_rewards)
         if cap_t_int is None:
             diag_out.update({"cap_loss_pen_turn": None, "cap_loss_on_capture_turn": None})
         elif r6_event:
@@ -2339,6 +2711,7 @@ def run_one_game_job(
         eff_r5 = _is_reward_v5_surv_enabled(engine_profile=engine_profile) or eff_r6
         eff_siege_keep = _is_siege_keep_all_enabled(engine_profile=engine_profile)
 
+        e_xray = e_info.get("xray") or {}
         game_dict = {
             "end_turn": end_t,
             "cap_lost": cap_lost,
@@ -2350,6 +2723,10 @@ def run_one_game_job(
             "alive_t200": alive_200,
             "snapshots": snaps,
             "t200_sci": t200_sci,
+            "nc_turn": e_xray.get("nc_turn"),
+            "edu_turn": e_xray.get("edu_turn"),
+            "zero_wonder_vts": float(s_info.get("zero_wonder_vts", 0.0) or 0.0),
+            "score_rank": int(s_info.get("score_rank", 6) or 6),
             "cities_captured": int(e_info.get("cities_captured", 0) or 0),
             "cities_lost": int(e_info.get("cities_lost", 0) or 0),
             "apollo_done_turn": sp_info.get("apollo_done_turn"),
@@ -2428,6 +2805,9 @@ def run_one_game_job(
                     space_tech_turns=space_tech_turns,
                     combat_kd_by_turn=combat_kd_by_turn,
                     apollo_done_turn=sp_info.get("apollo_done_turn"),
+                    nc_turn=e_xray.get("nc_turn"),
+                    edu_turn=e_xray.get("edu_turn"),
+                    snapshots=snaps,
                     official_win=official_win,
                     reward_v6_event=eff_r6,
                     gamma_turn=float(gamma_turn),

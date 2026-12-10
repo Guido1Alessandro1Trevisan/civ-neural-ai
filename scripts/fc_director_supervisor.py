@@ -34,6 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fc_council_runner as council  # noqa: E402
 from fc_lab_coord import list_active_claims, write_json_atomic  # noqa: E402
 import fc_lab_memory as lab_mem  # noqa: E402
+import fc_specialist_analysts as specialists  # noqa: E402
 
 _DETECTED_REPO_ROOT = Path(__file__).resolve().parent.parent
 _CONTROLLER_FALLBACK_ROOT = Path("/home/guido/civ")
@@ -77,6 +78,7 @@ class DirectorConfig:
     max_finished_age_hours: float = 24.0
     min_dispatch_cooldown_sec: float = 600.0
     enable_councils: bool = True
+    enable_specialists: bool = True
 
     def __post_init__(self) -> None:
         self.runs_dir = self.runs_dir or (self.repo_dir / "runs")
@@ -313,6 +315,7 @@ def build_director_prompt(
     budget_state: Mapping[str, Any],
     council_dossiers: Sequence[Mapping[str, Any]] = (),
     progress_awareness: Optional[Mapping[str, Any]] = None,
+    specialist_digest: str = "",
 ) -> str:
     pa = dict(progress_awareness or {})
     lines = [
@@ -345,6 +348,9 @@ def build_director_prompt(
     ])
     if audit_surface:
         lines.append(f"PRIORITY AUDIT SURFACE (least recently audited): {audit_surface}")
+    if specialist_digest and specialist_digest.strip():
+        lines.append("")
+        lines.append(specialist_digest.strip())
     if council_dossiers:
         lines.append("")
         lines.append("INDEPENDENT CROSS-MODEL COUNCIL DOSSIERS (Stage 1 independent + Stage 2 adversarial cross-exam):")
@@ -374,6 +380,7 @@ def run_cycle(
     dry_run: bool = False,
     provider_runner: Optional[Callable[[str, str, Path, int, Path], Tuple[bool, str]]] = None,
     council_runner: Optional[Callable[..., Dict[str, Any]]] = None,
+    specialist_runner: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     now = time.time() if now_ts is None else float(now_ts)
     assert cfg.runs_dir and cfg.state_path and cfg.lock_path and cfg.logs_dir
@@ -466,20 +473,38 @@ def run_cycle(
                 "reasons": reasons,
                 "audit_surface": audit_surface,
                 "councils_to_run": councils_to_run,
+                "specialists_enabled": cfg.enable_specialists,
                 "providers": list(cfg.providers),
             }
 
         progress_awareness = summarize_progress_self_awareness(cfg.registry_db)
         council_cycle_idx = int(state.get("council_cycle_idx") or 0)
+        specialist_result: Dict[str, Any] = {}
+        specialist_digest = ""
+        if cfg.enable_specialists:
+            s_fn = specialist_runner or specialists.run_due_specialists
+            try:
+                specialist_result = s_fn(
+                    repo_dir=cfg.repo_dir,
+                    runs_dir=cfg.runs_dir,
+                    registry_db=cfg.registry_db,
+                    cycle_idx=council_cycle_idx,
+                    now_ts=now,
+                )
+                specialist_digest = str(specialist_result.get("compact_digest") or "").strip()
+            except Exception as exc:
+                specialist_result = {"ran": [], "skipped": [], "error": f"{type(exc).__name__}:{exc}"}
+
         council_dossiers: List[Dict[str, Any]] = []
         if councils_to_run:
             c_fn = council_runner or council.run_two_stage_council
+            spec_ctx = f" specialist_analysts={specialist_digest};" if specialist_digest else ""
             ctx_summary = (
                 f"reasons={reasons}; progress_awareness={json.dumps(progress_awareness, sort_keys=True)}; "
                 f"budget_remaining=${budget_state.get('remaining_budget_usd', 'unknown')}; "
                 f"active_waves={[w['lineage_id'] for w in active_waves]}; "
                 f"newly_finished={[w['sig'] for w in newly_finished]}; "
-                f"new_bugs={[(b['id'], b['severity'], b['title']) for b in new_bugs]}; "
+                f"new_bugs={[(b['id'], b['severity'], b['title']) for b in new_bugs]};{spec_ctx} "
                 f"READ docs/LAB_BOOK.md FIRST to avoid repeating documented dead ends."
             )
             for c_kind in councils_to_run:
@@ -507,6 +532,7 @@ def run_cycle(
             budget_state=budget_state,
             council_dossiers=council_dossiers,
             progress_awareness=progress_awareness,
+            specialist_digest=specialist_digest,
         )
 
         runner = provider_runner or default_provider_runner
@@ -537,6 +563,9 @@ def run_cycle(
                 state["last_council_reports"] = [
                     str(d.get("report_path") or d.get("error") or "") for d in council_dossiers
                 ]
+            if cfg.enable_specialists:
+                state["last_specialist_ran"] = list(specialist_result.get("ran") or [])
+                state["last_specialist_digest_path"] = str(specialist_result.get("digest_path") or "")
             if audit_due:
                 state["last_audit_ts"] = now
                 state["audit_cursor"] = audit_cursor + 1
@@ -552,6 +581,7 @@ def run_cycle(
             "provider": chosen_provider,
             "reasons": reasons,
             "councils": [d.get("kind") for d in council_dossiers],
+            "specialists_ran": list(specialist_result.get("ran") or []),
             "attempts": attempts,
         }
     finally:
@@ -570,6 +600,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--audit-interval-hours", type=float, default=2.0)
     ap.add_argument("--cooldown-sec", type=float, default=600.0)
     ap.add_argument("--skip-councils", action="store_true")
+    ap.add_argument("--skip-specialists", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--seed-existing", action="store_true", help="Mark currently finished waves/bugs handled without dispatching")
     a = ap.parse_args(argv)
@@ -581,6 +612,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         audit_interval_hours=a.audit_interval_hours,
         min_dispatch_cooldown_sec=a.cooldown_sec,
         enable_councils=not a.skip_councils,
+        enable_specialists=not a.skip_specialists,
     )
     if a.seed_existing:
         now = time.time()

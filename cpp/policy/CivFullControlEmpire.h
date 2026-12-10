@@ -148,8 +148,12 @@ inline void TruncateCandidatesByPriority(std::vector<Candidate>& cands,
                                                 (b.sub_id == static_cast<int>(ORDER_TRAIN) && b.feat[12] > 0.75f));
                              const float keepA = vicA ? 20.0f : ((a.feat[8] > 0.75f || a.feat[9] > 0.75f || a.feat[12] > 0.75f) ? 6.0f : 0.0f);
                              const float keepB = vicB ? 20.0f : ((b.feat[8] > 0.75f || b.feat[9] > 0.75f || b.feat[12] > 0.75f) ? 6.0f : 0.0f);
-                             const float sa = keepA - 0.35f * detail::SanitizeFloat(a.feat[7]) - 0.20f * detail::SanitizeFloat(a.feat[6]);
-                             const float sb = keepB - 0.35f * detail::SanitizeFloat(b.feat[7]) - 0.20f * detail::SanitizeFloat(b.feat[6]);
+                             const float turnsA = a.has_v2_feat ? a.v2_feat[0] : a.feat[7];
+                             const float costA  = a.has_v2_feat ? a.v2_feat[1] : a.feat[6];
+                             const float turnsB = b.has_v2_feat ? b.v2_feat[0] : b.feat[7];
+                             const float costB  = b.has_v2_feat ? b.v2_feat[1] : b.feat[6];
+                             const float sa = keepA - 0.35f * detail::SanitizeFloat(turnsA) - 0.20f * detail::SanitizeFloat(costA);
+                             const float sb = keepB - 0.35f * detail::SanitizeFloat(turnsB) - 0.20f * detail::SanitizeFloat(costB);
                              return sa > sb;
                          });
     } else if (sub == SUB_CITY_PURCHASE && IsV26SpaceConvEnabled() && !cands.empty() && cands[0].id < 0) {
@@ -500,6 +504,9 @@ struct TechUnlockProfile {
     float unlocks_sea_food;
     float unlocks_sea_prod;
     float unlocks_sea_trade;
+    float unlocks_improvement;
+    float unlocks_imp_yield_boost;
+    float unlocks_resource_reveal;
 
     TechUnlockProfile()
         : unlocks_science(0.0f),
@@ -514,7 +521,10 @@ struct TechUnlockProfile {
           unlocks_embark(0.0f),
           unlocks_sea_food(0.0f),
           unlocks_sea_prod(0.0f),
-          unlocks_sea_trade(0.0f) {}
+          unlocks_sea_trade(0.0f),
+          unlocks_improvement(0.0f),
+          unlocks_imp_yield_boost(0.0f),
+          unlocks_resource_reveal(0.0f) {}
 };
 
 struct TechUnlockTable {
@@ -523,8 +533,13 @@ struct TechUnlockTable {
     int num_bldgs;
     int num_units;
     int num_projs;
+    int num_builds;
+    int num_imps;
+    int num_res;
     std::vector<TechUnlockProfile> profiles;
     std::vector<std::vector<int> > out_edges;
+    std::vector<int> resource_improve_tech; // earliest non-GP build prereq tech that improves resource r (-1 if none)
+    std::vector<int> resource_reveal_tech;  // CvResourceInfo::getTechReveal() for resource r
 
     TechUnlockTable()
         : initialized(false),
@@ -532,31 +547,47 @@ struct TechUnlockTable {
           num_bldgs(0),
           num_units(0),
           num_projs(0),
+          num_builds(0),
+          num_imps(0),
+          num_res(0),
           profiles(),
-          out_edges() {}
+          out_edges(),
+          resource_improve_tech(),
+          resource_reveal_tech() {}
 };
 
 inline const TechUnlockTable& GetTechUnlockTable() {
     static TechUnlockTable s_table;
-    const int nTechs = GC.getNumTechInfos();
-    const int nBldgs = GC.getNumBuildingInfos();
-    const int nUnits = GC.getNumUnitInfos();
-    const int nProjs = GC.getNumProjectInfos();
+    const int nTechs  = GC.getNumTechInfos();
+    const int nBldgs  = GC.getNumBuildingInfos();
+    const int nUnits  = GC.getNumUnitInfos();
+    const int nProjs  = GC.getNumProjectInfos();
+    const int nBuilds = GC.getNumBuildInfos();
+    const int nImps   = GC.getNumImprovementInfos();
+    const int nRes    = GC.getNumResourceInfos();
 
     if (s_table.initialized &&
         s_table.num_techs == nTechs &&
         s_table.num_bldgs == nBldgs &&
         s_table.num_units == nUnits &&
-        s_table.num_projs == nProjs) {
+        s_table.num_projs == nProjs &&
+        s_table.num_builds == nBuilds &&
+        s_table.num_imps == nImps &&
+        s_table.num_res == nRes) {
         return s_table;
     }
 
-    s_table.num_techs = nTechs;
-    s_table.num_bldgs = nBldgs;
-    s_table.num_units = nUnits;
-    s_table.num_projs = nProjs;
+    s_table.num_techs  = nTechs;
+    s_table.num_bldgs  = nBldgs;
+    s_table.num_units  = nUnits;
+    s_table.num_projs  = nProjs;
+    s_table.num_builds = nBuilds;
+    s_table.num_imps   = nImps;
+    s_table.num_res    = nRes;
     s_table.profiles.assign(static_cast<size_t>(nTechs > 0 ? nTechs : 0), TechUnlockProfile());
     s_table.out_edges.assign(static_cast<size_t>(nTechs > 0 ? nTechs : 0), std::vector<int>());
+    s_table.resource_improve_tech.assign(static_cast<size_t>(nRes > 0 ? nRes : 0), -1);
+    s_table.resource_reveal_tech.assign(static_cast<size_t>(nRes > 0 ? nRes : 0), -1);
 
     if (nTechs <= 0) {
         s_table.initialized = true;
@@ -582,7 +613,8 @@ inline const TechUnlockTable& GetTechUnlockTable() {
         if (pkB->GetYieldChange(YIELD_PRODUCTION) > 0 || pkB->GetYieldModifier(YIELD_PRODUCTION) > 0) {
             p.unlocks_prod = 1.0f;
         }
-        if (pkB->GetYieldChange(YIELD_FOOD) > 0 || pkB->GetYieldModifier(YIELD_FOOD) > 0) {
+        if (pkB->GetYieldChange(YIELD_FOOD) > 0 || pkB->GetYieldModifier(YIELD_FOOD) > 0 ||
+            pkB->GetFoodKept() > 0) {
             p.unlocks_food = 1.0f;
         }
         if (pkB->GetHappiness() > 0 || pkB->GetUnmoddedHappiness() > 0 || pkB->IsNoOccupiedUnhappiness()) {
@@ -616,7 +648,7 @@ inline const TechUnlockTable& GetTechUnlockTable() {
                 p.unlocks_sea_trade = 1.0f;
             }
         }
-        if (pkU->GetCombat() > 0 || pkU->GetRangedCombat() > 0) {
+        if (pkU->GetCombat() > 0 || pkU->GetRangedCombat() > 0 || pkU->GetNukeDamageLevel() > 0) {
             p.unlocks_military = 1.0f;
         }
     }
@@ -629,6 +661,82 @@ inline const TechUnlockTable& GetTechUnlockTable() {
         if (iTech < 0 || iTech >= nTechs) continue;
         if (IsSpaceshipOrApolloProject(pkP)) {
             s_table.profiles[static_cast<size_t>(iTech)].unlocks_spaceship = 1.0f;
+        }
+    }
+
+    // Single O(Builds * R) pass: CvBuildInfo tile improvements (Plantations, Quarries, Camps, Fishing Boats, Oil Wells, etc.).
+    for (int bi = 0; bi < nBuilds; ++bi) {
+        const CvBuildInfo* pkBuild = GC.getBuildInfo(static_cast<BuildTypes>(bi));
+        if (pkBuild == NULL || pkBuild->isRepair() || pkBuild->isFeatureRemoveOnly()) continue;
+        const int impIdx = pkBuild->getImprovement();
+        if (impIdx == NO_IMPROVEMENT || impIdx < 0 || impIdx >= nImps) continue;
+        const CvImprovementEntry* pkImp = GC.getImprovementInfo(static_cast<ImprovementTypes>(impIdx));
+        if (pkImp == NULL || pkImp->IsCreatedByGreatPerson()) continue;
+
+        const int iTech = pkBuild->getTechPrereq();
+        if (iTech >= 0 && iTech < nTechs) {
+            TechUnlockProfile& p = s_table.profiles[static_cast<size_t>(iTech)];
+            p.unlocks_improvement = 1.0f;
+            if (pkImp->GetYieldChange(YIELD_FOOD) > 0) p.unlocks_food = std::max(p.unlocks_food, 0.75f);
+            if (pkImp->GetYieldChange(YIELD_PRODUCTION) > 0) p.unlocks_prod = std::max(p.unlocks_prod, 0.75f);
+            if (pkImp->IsWater() || pkBuild->IsWater()) {
+                p.unlocks_sea_food = std::max(p.unlocks_sea_food, 0.75f);
+            }
+            for (int r = 0; r < nRes; ++r) {
+                if (pkImp->IsImprovementResourceMakesValid(r) || pkImp->IsConnectsResource(r)) {
+                    const int prevTech = s_table.resource_improve_tech[static_cast<size_t>(r)];
+                    if (prevTech < 0) {
+                        s_table.resource_improve_tech[static_cast<size_t>(r)] = iTech;
+                    } else {
+                        const CvTechEntry* pkPrev = GC.getTechInfo(static_cast<TechTypes>(prevTech));
+                        const CvTechEntry* pkCur  = GC.getTechInfo(static_cast<TechTypes>(iTech));
+                        if (pkPrev != NULL && pkCur != NULL && pkCur->GetEra() < pkPrev->GetEra()) {
+                            s_table.resource_improve_tech[static_cast<size_t>(r)] = iTech;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Single O(Imps * Techs) pass: tech-triggered tile improvement yield upgrades
+    // (Civil Service +1 Food freshwater farms, Fertilizer +1 Food non-freshwater farms, Chemistry +1 Prod mines, etc.).
+    for (int imp = 0; imp < nImps; ++imp) {
+        const CvImprovementEntry* pkImp = GC.getImprovementInfo(static_cast<ImprovementTypes>(imp));
+        if (pkImp == NULL || pkImp->IsCreatedByGreatPerson()) continue;
+        for (int t = 0; t < nTechs; ++t) {
+            const int foodBoost = std::max(0, pkImp->GetTechYieldChanges(t, YIELD_FOOD)) +
+                                  std::max(0, pkImp->GetTechFreshWaterYieldChanges(t, YIELD_FOOD)) +
+                                  std::max(0, pkImp->GetTechNoFreshWaterYieldChanges(t, YIELD_FOOD));
+            const int prodBoost = std::max(0, pkImp->GetTechYieldChanges(t, YIELD_PRODUCTION)) +
+                                  std::max(0, pkImp->GetTechFreshWaterYieldChanges(t, YIELD_PRODUCTION)) +
+                                  std::max(0, pkImp->GetTechNoFreshWaterYieldChanges(t, YIELD_PRODUCTION));
+            const int sciBoost  = std::max(0, pkImp->GetTechYieldChanges(t, YIELD_SCIENCE));
+            const int goldBoost = std::max(0, pkImp->GetTechYieldChanges(t, YIELD_GOLD));
+            const int cultBoost = std::max(0, pkImp->GetTechYieldChanges(t, YIELD_CULTURE));
+            if (foodBoost + prodBoost + sciBoost + goldBoost + cultBoost > 0) {
+                TechUnlockProfile& p = s_table.profiles[static_cast<size_t>(t)];
+                p.unlocks_imp_yield_boost = 1.0f;
+                if (foodBoost > 0) p.unlocks_food = 1.0f;
+                if (prodBoost > 0) p.unlocks_prod = 1.0f;
+                if (sciBoost > 0)  p.unlocks_science = std::max(p.unlocks_science, 0.75f);
+            }
+        }
+    }
+
+    // Single O(R) pass: CvResourceInfo strategic/luxury reveals (Horses, Iron, Coal, Oil, Aluminum, Uranium).
+    for (int r = 0; r < nRes; ++r) {
+        const CvResourceInfo* pkRes = GC.getResourceInfo(static_cast<ResourceTypes>(r));
+        if (pkRes == NULL) continue;
+        const int revTech = pkRes->getTechReveal();
+        s_table.resource_reveal_tech[static_cast<size_t>(r)] = revTech;
+        if (revTech >= 0 && revTech < nTechs) {
+            TechUnlockProfile& p = s_table.profiles[static_cast<size_t>(revTech)];
+            if (pkRes->getResourceUsage() == RESOURCEUSAGE_STRATEGIC) {
+                p.unlocks_resource_reveal = 1.0f;
+            } else if (pkRes->getResourceUsage() == RESOURCEUSAGE_LUXURY) {
+                p.unlocks_resource_reveal = std::max(p.unlocks_resource_reveal, 0.75f);
+            }
         }
     }
 
@@ -967,13 +1075,109 @@ inline bool UsePolicyRichFeatures() {
     return s_usePol != 0;
 }
 
-inline Candidate BuildBeliefCandidate(BeliefTypes eBelief, int slotKind) {
+struct PlayerBeliefTerrainCounts {
+    std::vector<int> terrain_cnt;
+    std::vector<int> terrain_nofeat_cnt;
+    std::vector<int> feature_cnt;
+    std::vector<int> resource_cnt;
+    std::vector<int> imp_match_cnt; // existing improvements OR resource-needed improvements in city Rings 1-3
+    int nat_wonder_cnt;
+    int world_wonder_cnt;
+    int num_cities;
+
+    PlayerBeliefTerrainCounts()
+        : terrain_cnt(),
+          terrain_nofeat_cnt(),
+          feature_cnt(),
+          resource_cnt(),
+          imp_match_cnt(),
+          nat_wonder_cnt(0),
+          world_wonder_cnt(0),
+          num_cities(0) {}
+};
+
+inline PlayerBeliefTerrainCounts CollectBeliefTerrainCounts(const CvPlayer& kPlayer) {
+    PlayerBeliefTerrainCounts out;
+    const int nTerr = GC.getNumTerrainInfos();
+    const int nFeat = GC.getNumFeatureInfos();
+    const int nRes  = GC.getNumResourceInfos();
+    const int nImps = GC.getNumImprovementInfos();
+    out.terrain_cnt.assign(static_cast<size_t>(nTerr > 0 ? nTerr : 0), 0);
+    out.terrain_nofeat_cnt.assign(static_cast<size_t>(nTerr > 0 ? nTerr : 0), 0);
+    out.feature_cnt.assign(static_cast<size_t>(nFeat > 0 ? nFeat : 0), 0);
+    out.resource_cnt.assign(static_cast<size_t>(nRes > 0 ? nRes : 0), 0);
+    out.imp_match_cnt.assign(static_cast<size_t>(nImps > 0 ? nImps : 0), 0);
+
+    const PlayerTypes ePlayer = kPlayer.GetID();
+    const TeamTypes eTeam     = kPlayer.getTeam();
+    std::vector<int> seenPlots;
+    seenPlots.reserve(128);
+
+    int cLoop = 0;
+    for (const CvCity* pCity = kPlayer.firstCity(&cLoop); pCity != NULL; pCity = kPlayer.nextCity(&cLoop)) {
+        ++out.num_cities;
+        out.world_wonder_cnt += std::max(0, pCity->getNumWorldWonders());
+        const int cx = pCity->getX();
+        const int cy = pCity->getY();
+        for (int dx = -3; dx <= 3; ++dx) {
+            for (int dy = -3; dy <= 3; ++dy) {
+                CvPlot* pPl = plotXYWithRangeCheck(cx, cy, dx, dy, 3);
+                if (pPl == NULL || !pPl->isRevealed(eTeam)) continue; // STRICT FoW!
+                if (pPl->isOwned() && pPl->getOwner() != ePlayer) continue;
+                const int pIdx = pPl->GetPlotIndex();
+                bool dup = false;
+                for (size_t s = 0; s < seenPlots.size(); ++s) {
+                    if (seenPlots[s] == pIdx) { dup = true; break; }
+                }
+                if (dup) continue;
+                seenPlots.push_back(pIdx);
+
+                if (pPl->IsNaturalWonder()) {
+                    ++out.nat_wonder_cnt;
+                }
+                const int t = static_cast<int>(pPl->getTerrainType());
+                const int f = static_cast<int>(pPl->getFeatureType());
+                if (t >= 0 && t < nTerr && !pPl->isMountain()) {
+                    ++out.terrain_cnt[static_cast<size_t>(t)];
+                    if (f == NO_FEATURE) {
+                        ++out.terrain_nofeat_cnt[static_cast<size_t>(t)];
+                    }
+                }
+                if (f >= 0 && f < nFeat) {
+                    ++out.feature_cnt[static_cast<size_t>(f)];
+                }
+                const ResourceTypes eRes = pPl->getResourceType(eTeam);
+                if (eRes != NO_RESOURCE && static_cast<int>(eRes) >= 0 && static_cast<int>(eRes) < nRes) {
+                    ++out.resource_cnt[static_cast<size_t>(eRes)];
+                    const ImprovementTypes eNeedImp = pPl->getImprovementTypeNeededToImproveResource(ePlayer, true, true);
+                    if (eNeedImp != NO_IMPROVEMENT && static_cast<int>(eNeedImp) >= 0 && static_cast<int>(eNeedImp) < nImps) {
+                        ++out.imp_match_cnt[static_cast<size_t>(eNeedImp)];
+                    }
+                } else {
+                    const ImprovementTypes eImp = pPl->getImprovementType();
+                    if (eImp != NO_IMPROVEMENT && static_cast<int>(eImp) >= 0 && static_cast<int>(eImp) < nImps) {
+                        ++out.imp_match_cnt[static_cast<size_t>(eImp)];
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+inline Candidate BuildBeliefCandidate(const CvPlayer& kPlayer,
+                                      BeliefTypes eBelief,
+                                      int slotKind,
+                                      const PlayerBeliefTerrainCounts* pCounts = NULL) {
     const CvBeliefEntry* pkB = GC.getBeliefInfo(eBelief);
     const char* tag = (pkB != NULL) ? SafeStr(pkB->GetType(), "BELIEF") : "BELIEF";
     Candidate c = MakeCandidate(static_cast<int>(eBelief), slotKind, -1, -1, tag, 0.0f);
     if (pkB == NULL) {
         return c;
     }
+
+    PlayerBeliefTerrainCounts localCounts;
+    const PlayerBeliefTerrainCounts& tc = (pCounts != NULL) ? *pCounts : (localCounts = CollectBeliefTerrainCounts(kPlayer));
 
     const float cityFood  = static_cast<float>(pkB->GetCityYieldChange(YIELD_FOOD));
     const float cityProd  = static_cast<float>(pkB->GetCityYieldChange(YIELD_PRODUCTION));
@@ -1007,27 +1211,142 @@ inline Candidate BuildBeliefCandidate(BeliefTypes eBelief, int slotKind) {
         specSum += static_cast<float>(pkB->GetYieldChangeAnySpecialist(y));
     }
 
+    // Local terrain, feature, resource, improvement & Natural/World Wonder synergy (STRICT FoW own city rings).
+    float localY[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}; // Food, Prod, Gold, Sci, Cult, Faith
+    static const YieldTypes kYield6[6] = {
+        YIELD_FOOD, YIELD_PRODUCTION, YIELD_GOLD, YIELD_SCIENCE, YIELD_CULTURE, YIELD_FAITH
+    };
+    const bool reqNoFeat = pkB->RequiresNoFeature();
+    const int nTerr = static_cast<int>(tc.terrain_cnt.size());
+    for (int t = 0; t < nTerr; ++t) {
+        const int cnt = reqNoFeat ? tc.terrain_nofeat_cnt[static_cast<size_t>(t)] : tc.terrain_cnt[static_cast<size_t>(t)];
+        if (cnt <= 0) continue;
+        const float effCnt = static_cast<float>(std::min(cnt, 10));
+        for (int yi = 0; yi < 6; ++yi) {
+            const int d = pkB->GetTerrainYieldChange(t, static_cast<int>(kYield6[yi]));
+            if (d > 0) localY[yi] += static_cast<float>(d) * effCnt;
+        }
+    }
+    const int nFeat = static_cast<int>(tc.feature_cnt.size());
+    for (int f = 0; f < nFeat; ++f) {
+        const int cnt = tc.feature_cnt[static_cast<size_t>(f)];
+        if (cnt <= 0) continue;
+        const float effCnt = static_cast<float>(std::min(cnt, 10));
+        for (int yi = 0; yi < 6; ++yi) {
+            const int d = pkB->GetFeatureYieldChange(f, static_cast<int>(kYield6[yi]));
+            if (d > 0) localY[yi] += static_cast<float>(d) * effCnt;
+        }
+    }
+    const int nRes = static_cast<int>(tc.resource_cnt.size());
+    for (int r = 0; r < nRes; ++r) {
+        const int cnt = tc.resource_cnt[static_cast<size_t>(r)];
+        if (cnt <= 0) continue;
+        const float effCnt = static_cast<float>(std::min(cnt, 8));
+        for (int yi = 0; yi < 6; ++yi) {
+            const int d = pkB->GetResourceYieldChange(r, static_cast<int>(kYield6[yi]));
+            if (d > 0) localY[yi] += static_cast<float>(d) * effCnt;
+        }
+    }
+    const int nImps = static_cast<int>(tc.imp_match_cnt.size());
+    for (int imp = 0; imp < nImps; ++imp) {
+        const int cnt = tc.imp_match_cnt[static_cast<size_t>(imp)];
+        if (cnt <= 0) continue;
+        const float effCnt = static_cast<float>(std::min(cnt, 8));
+        for (int yi = 0; yi < 6; ++yi) {
+            const int d = pkB->GetImprovementYieldChange(static_cast<ImprovementTypes>(imp), kYield6[yi]);
+            if (d > 0) localY[yi] += static_cast<float>(d) * effCnt;
+        }
+    }
+    if (tc.nat_wonder_cnt > 0) {
+        const float nwCnt = static_cast<float>(std::min(tc.nat_wonder_cnt, 3));
+        for (int yi = 0; yi < 6; ++yi) {
+            const int d = pkB->GetYieldChangeNaturalWonder(static_cast<int>(kYield6[yi]));
+            if (d > 0) localY[yi] += static_cast<float>(d) * nwCnt;
+        }
+    }
+    if (tc.world_wonder_cnt > 0) {
+        const float wwCnt = static_cast<float>(std::min(tc.world_wonder_cnt, 6));
+        for (int yi = 0; yi < 6; ++yi) {
+            const int d = pkB->GetYieldChangeWorldWonder(static_cast<int>(kYield6[yi]));
+            if (d > 0) localY[yi] += static_cast<float>(d) * wwCnt;
+        }
+    }
+
+    // Faith-building unlocks (Pagodas, Mosques, Cathedrals, Monasteries, Jesuit Education) + building-class yields/happiness.
+    float faithBldgUnlockScore = 0.0f;
+    float faithBldgSci   = 0.0f;
+    float faithBldgCult  = 0.0f;
+    float faithBldgFaith = 0.0f;
+    float faithBldgHap   = 0.0f;
+    float bldgClassHap   = 0.0f;
+    const CvCivilizationInfo& kCivInfo = kPlayer.getCivilizationInfo();
+    const int nBC = GC.getNumBuildingClassInfos();
+    for (int bc = 0; bc < nBC; ++bc) {
+        const int bcHap = std::max(0, pkB->GetBuildingClassHappiness(bc));
+        if (bcHap > 0) {
+            bldgClassHap += static_cast<float>(bcHap) * 0.75f;
+        }
+        for (int yi = 0; yi < 6; ++yi) {
+            const int d = pkB->GetBuildingClassYieldChange(bc, static_cast<int>(kYield6[yi]));
+            if (d > 0) localY[yi] += static_cast<float>(d) * 1.25f;
+        }
+        if (pkB->IsBuildingClassEnabled(bc)) {
+            const int bIdx = kCivInfo.getCivilizationBuildings(bc);
+            const CvBuildingEntry* pkBldg = (bIdx >= 0) ? GC.getBuildingInfo(static_cast<BuildingTypes>(bIdx)) : NULL;
+            faithBldgUnlockScore += 1.5f;
+            if (pkBldg != NULL) {
+                const float bSci = static_cast<float>(std::max(0, pkBldg->GetYieldChange(YIELD_SCIENCE))) +
+                                   0.10f * static_cast<float>(std::max(0, pkBldg->GetYieldModifier(YIELD_SCIENCE))) +
+                                   0.05f * static_cast<float>(std::max(0, pkBldg->GetYieldChangePerPop(YIELD_SCIENCE)));
+                const float bCult  = static_cast<float>(std::max(0, pkBldg->GetYieldChange(YIELD_CULTURE))) +
+                                     0.8f * static_cast<float>(std::max(0, pkBldg->GetGreatWorkCount()));
+                const float bFaith = static_cast<float>(std::max(0, pkBldg->GetYieldChange(YIELD_FAITH)));
+                const float bHap   = static_cast<float>(std::max(0, pkBldg->GetHappiness()) +
+                                                        std::max(0, pkBldg->GetUnmoddedHappiness()));
+                faithBldgSci   += bSci;
+                faithBldgCult  += bCult;
+                faithBldgFaith += bFaith;
+                faithBldgHap   += bHap;
+                faithBldgUnlockScore += 0.65f * bSci + 0.45f * bCult + 0.45f * bFaith + 0.85f * bHap;
+            }
+        }
+    }
+
+    const float localSynergyVal =
+        0.40f * localY[0] + 0.45f * localY[1] + 0.20f * localY[2] +
+        0.55f * localY[3] + 0.45f * localY[4] + 0.50f * localY[5] +
+        0.55f * bldgClassHap;
+
+    const float totFood  = cityFood  + 0.45f * localY[0];
+    const float totProd  = cityProd  + 0.45f * localY[1];
+    const float totGold  = goldPerCity + 0.35f * localY[2];
+    const float totSci   = citySci   + sciOther + 0.50f * localY[3] + faithBldgSci;
+    const float totCult  = cityCult  + 0.45f * localY[4] + faithBldgCult;
+    const float totFaith = cityFaith + 0.50f * localY[5] + faithBldgFaith;
+    const float totHap   = hapPerCity + bldgClassHap + faithBldgHap;
+
     const float yieldVal = 0.35f * cityFood + 0.35f * cityProd + 0.45f * citySci +
                            0.30f * cityCult + 0.30f * cityFaith + 0.15f * cityGold +
                            0.40f * hapPerCity + 0.15f * goldPerCity + 0.25f * specSum +
                            0.05f * growthMod + 0.02f * faithKills + 0.04f * cultMod +
                            0.30f * sciOther + 0.015f * spreadBonus + 0.03f * prodMod +
-                           0.02f * csBonus + 0.02f * gpFaith + 0.04f * tourismB;
+                           0.02f * csBonus + 0.02f * gpFaith + 0.04f * tourismB +
+                           0.35f * localSynergyVal + 0.45f * faithBldgUnlockScore;
 
-    c.feat[0] = ClampF(0.30f + yieldVal * 0.25f, 0.0f, 3.0f);
+    c.feat[0] = ClampF(0.30f + yieldVal * 0.25f, 0.0f, 3.5f);
     c.feat[1] = ClampF(spreadBonus / 50.0f, 0.0f, 2.0f);
-    c.feat[2] = ClampF((citySci + cityProd + hapPerCity + 0.10f * growthMod + 0.5f * sciOther) * 0.25f, 0.0f, 2.5f);
-    c.feat[3] = ClampF((hapPerCity + 0.05f * csBonus) * 0.40f, 0.0f, 2.0f);
-    c.feat[4] = ClampF((cityFood + citySci + cityFaith + 0.05f * gpFaith + 0.05f * prodMod) * 0.25f, 0.0f, 2.0f);
-    c.feat[5] = ClampF((faithKills + cultMod + tourismB) / 50.0f, 0.0f, 2.0f);
-    c.feat[6] = ClampF((cityFood + 0.15f * growthMod) / 4.0f, 0.0f, 2.0f);
-    c.feat[7] = ClampF((cityProd + 0.10f * prodMod) / 4.0f, 0.0f, 2.0f);
-    c.feat[8] = ClampF((citySci + sciOther) / 4.0f, 0.0f, 2.0f);
-    c.feat[9] = ClampF((cityCult + 0.10f * cultMod + 0.15f * tourismB) / 4.0f, 0.0f, 2.0f);
-    c.feat[10] = ClampF((cityFaith + 0.05f * faithKills + 0.05f * gpFaith) / 4.0f, 0.0f, 2.0f);
-    c.feat[11] = ClampF(hapPerCity / 2.0f, 0.0f, 2.0f);
-    c.feat[12] = ClampF(goldPerCity / 4.0f, 0.0f, 2.0f);
-    c.feat[13] = ClampF((specSum + 0.05f * csBonus) / 4.0f, 0.0f, 2.0f);
+    c.feat[2] = ClampF((totSci + totProd + totHap + 0.10f * growthMod) * 0.25f, 0.0f, 2.5f);
+    c.feat[3] = ClampF((totHap + 0.05f * csBonus) * 0.40f, 0.0f, 2.5f);
+    c.feat[4] = ClampF(localSynergyVal / 5.0f, 0.0f, 2.5f); // Explicit local terrain/resource/NW synergy
+    c.feat[5] = ClampF((faithBldgUnlockScore * 0.35f) + (faithKills + cultMod + tourismB) / 50.0f, 0.0f, 2.5f);
+    c.feat[6] = ClampF((totFood + 0.15f * growthMod) / 4.0f, 0.0f, 2.5f);
+    c.feat[7] = ClampF((totProd + 0.10f * prodMod) / 4.0f, 0.0f, 2.5f);
+    c.feat[8] = ClampF(totSci / 4.0f, 0.0f, 2.5f);
+    c.feat[9] = ClampF((totCult + 0.10f * cultMod + 0.15f * tourismB) / 4.0f, 0.0f, 2.5f);
+    c.feat[10] = ClampF((totFaith + 0.05f * faithKills + 0.05f * gpFaith) / 4.0f, 0.0f, 2.5f);
+    c.feat[11] = ClampF(totHap / 2.0f, 0.0f, 2.5f);
+    c.feat[12] = ClampF(totGold / 4.0f, 0.0f, 2.5f);
+    c.feat[13] = ClampF((faithBldgUnlockScore + specSum + 0.05f * csBonus) / 4.0f, 0.0f, 2.5f); // Faith-building unlock + spec/CS
     c.feat[14] = static_cast<float>(slotKind) / 5.0f;
     // Distinct belief identity so tile/building/Reformation beliefs never collapse to identical tensors.
     c.feat[15] = ClampF(static_cast<float>(static_cast<int>(eBelief) + 1) / 80.0f, 0.0f, 2.0f);
@@ -1044,13 +1363,14 @@ inline BeliefTypes SelectBeliefFromList(CvPlayer& kPlayer,
                                         BeliefTypes exclude0 = NO_BELIEF,
                                         BeliefTypes exclude1 = NO_BELIEF,
                                         BeliefTypes exclude2 = NO_BELIEF) {
+    const PlayerBeliefTerrainCounts terrainCounts = CollectBeliefTerrainCounts(kPlayer);
     std::vector<Candidate> cands;
     cands.reserve(available.size());
     for (size_t i = 0; i < available.size(); ++i) {
         const BeliefTypes eB = available[i];
         if (eB == NO_BELIEF) continue;
         if (eB == exclude0 || eB == exclude1 || eB == exclude2) continue;
-        cands.push_back(BuildBeliefCandidate(eB, slotKind));
+        cands.push_back(BuildBeliefCandidate(kPlayer, eB, slotKind, &terrainCounts));
     }
     if (cands.empty()) {
         return NO_BELIEF;
@@ -1212,6 +1532,157 @@ inline bool ExecuteEnhanceReligionWithProphet(CvPlayer& kPlayer,
     return true;
 }
 
+struct WCResolutionSemantics {
+    float impact_on_us;        // >0 helps us, <0 hurts us (already sign-flipped for Repeal!)
+    float is_science_funding;  // +1 Sciences Funding, -1 Arts Funding
+    float is_ideology_or_rel;  // +1 our Ideology/Religion, -1 rival's Ideology/Religion
+    float is_ban_or_embargo;   // -1 ban/embargo us or our luxury, +1 ban/embargo rival
+    float is_project_or_global;// League Project / Scholars / Cultural Heritage / Standing Army / Non-Prolif
+    float target_is_us;        // +1 targets us/our asset, -1 targets rival/rival asset, 0 global
+    bool  is_host_or_wl;       // Host or World Leader election
+
+    WCResolutionSemantics()
+        : impact_on_us(0.0f),
+          is_science_funding(0.0f),
+          is_ideology_or_rel(0.0f),
+          is_ban_or_embargo(0.0f),
+          is_project_or_global(0.0f),
+          target_is_us(0.0f),
+          is_host_or_wl(false) {}
+};
+
+inline WCResolutionSemantics EvaluateWCResolutionSemantics(CvPlayer& kPlayer,
+                                                             const EmpireProdSummary& summary,
+                                                             const CvLeague* pLeague,
+                                                             ResolutionTypes eRes,
+                                                             int iChoice,
+                                                             bool isRepeal) {
+    WCResolutionSemantics sem;
+    const CvResolutionEntry* pkRes = GC.getResolutionInfo(eRes);
+    if (pkRes == NULL) return sem;
+
+    const PlayerTypes ePlayer = kPlayer.GetID();
+
+    if (pkRes->IsDiplomaticVictory() || pkRes->IsChangeLeagueHost()) {
+        sem.is_host_or_wl = true;
+        if (iChoice == static_cast<int>(ePlayer)) {
+            sem.target_is_us = 1.0f;
+            sem.impact_on_us = 1.50f;
+        } else if (iChoice >= 0 && iChoice < MAX_MAJOR_CIVS) {
+            sem.target_is_us = -1.0f;
+            float rRatio = 0.25f;
+            const int rawVotesForWL = GC.getGame().GetVotesNeededForDiploVictory();
+            const PlayerTypes eChoice = static_cast<PlayerTypes>(iChoice);
+            if (pLeague != NULL && rawVotesForWL > 0 && pLeague->IsMember(eChoice)) {
+                const int rVotes = pLeague->CalculateStartingVotesForMember(eChoice, false);
+                rRatio = ClampF(static_cast<float>(rVotes) / static_cast<float>(rawVotesForWL), 0.0f, 1.5f);
+            }
+            sem.impact_on_us = -0.60f - 0.60f * rRatio;
+        }
+    } else if (pkRes->GetScienceyGreatPersonRateMod() > 0) {
+        // Sciences Funding (+33% GS/GE/GM, -33% GWAM)
+        sem.is_science_funding = 1.0f;
+        sem.impact_on_us = 1.10f;
+    } else if (pkRes->GetArtsyGreatPersonRateMod() > 0) {
+        // Arts Funding (+33% GWAM, -33% GS/GE/GM)
+        sem.is_science_funding = -1.0f;
+        sem.impact_on_us = -0.55f;
+    } else if (pkRes->GetVotesForFollowingIdeology() > 0) {
+        // World Ideology (+2 votes & ideological pressure)
+        const PolicyBranchTypes myIdeo = (kPlayer.GetPlayerPolicies() != NULL)
+                                             ? kPlayer.GetPlayerPolicies()->GetLateGamePolicyTree()
+                                             : NO_POLICY_BRANCH_TYPE;
+        if (myIdeo != NO_POLICY_BRANCH_TYPE && iChoice == static_cast<int>(myIdeo)) {
+            sem.is_ideology_or_rel = 1.0f;
+            sem.target_is_us = 1.0f;
+            sem.impact_on_us = 1.25f;
+        } else if (myIdeo != NO_POLICY_BRANCH_TYPE) {
+            sem.is_ideology_or_rel = -1.0f;
+            sem.target_is_us = -1.0f;
+            sem.impact_on_us = -1.15f;
+        } else {
+            sem.is_ideology_or_rel = -0.25f;
+            sem.impact_on_us = -0.25f;
+        }
+    } else if (pkRes->GetVotesForFollowingReligion() > 0) {
+        // World Religion (+2 votes & spread bonus)
+        const ReligionTypes myRel = (kPlayer.GetReligions() != NULL)
+                                        ? kPlayer.GetReligions()->GetOwnedReligion()
+                                        : NO_RELIGION;
+        if (myRel != NO_RELIGION && iChoice == static_cast<int>(myRel)) {
+            sem.is_ideology_or_rel = 0.85f;
+            sem.target_is_us = 1.0f;
+            sem.impact_on_us = 1.00f;
+        } else {
+            sem.is_ideology_or_rel = -0.75f;
+            sem.target_is_us = -1.0f;
+            sem.impact_on_us = -0.55f;
+        }
+    } else if (pkRes->IsEmbargoPlayer()) {
+        if (iChoice == static_cast<int>(ePlayer)) {
+            sem.is_ban_or_embargo = -1.0f;
+            sem.target_is_us = 1.0f;
+            sem.impact_on_us = -1.50f;
+        } else {
+            sem.is_ban_or_embargo = 1.0f;
+            sem.target_is_us = -1.0f;
+            sem.impact_on_us = 0.70f;
+        }
+    } else if (pkRes->IsNoResourceHappiness()) {
+        // Ban Luxury
+        const bool weOwnLux = (iChoice >= 0 && iChoice < GC.getNumResourceInfos() &&
+                               kPlayer.getNumResourceTotal(static_cast<ResourceTypes>(iChoice), true) > 0);
+        if (weOwnLux) {
+            sem.is_ban_or_embargo = -1.0f;
+            sem.target_is_us = 1.0f;
+            sem.impact_on_us = -1.20f;
+        } else {
+            sem.is_ban_or_embargo = 0.75f;
+            sem.target_is_us = -1.0f;
+            sem.impact_on_us = 0.45f;
+        }
+    } else if (pkRes->IsEmbargoCityStates()) {
+        const bool weRelyOnCS = (summary.num_cs_allies >= 2);
+        sem.is_ban_or_embargo = weRelyOnCS ? -0.75f : -0.25f;
+        sem.impact_on_us = weRelyOnCS ? -0.65f : -0.15f;
+    } else if (pkRes->GetLeagueProjectEnabled() != NO_LEAGUE_PROJECT) {
+        // World's Fair, International Games, International Space Station
+        sem.is_project_or_global = 1.0f;
+        sem.impact_on_us = 0.90f;
+    } else if (pkRes->GetMemberDiscoveredTechMod() > 0) {
+        // Scholars in Residence (+20% research discount for techs already known by another civ)
+        sem.is_project_or_global = 0.75f;
+        sem.impact_on_us = 0.55f;
+    } else if (pkRes->GetUnitMaintenanceGoldPercent() > 0) {
+        // Standing Army Tax
+        const bool heavyArmy = (summary.num_combat_units >= summary.num_cities * 2 || summary.net_gpt < 10);
+        sem.is_project_or_global = heavyArmy ? -0.75f : 0.35f;
+        sem.impact_on_us = heavyArmy ? -0.80f : 0.25f;
+    } else if (pkRes->GetCulturePerWonder() > 0) {
+        int myWonders = 0;
+        int cL = 0;
+        for (const CvCity* pC = kPlayer.firstCity(&cL); pC != NULL; pC = kPlayer.nextCity(&cL)) {
+            myWonders += std::max(0, pC->getNumWorldWonders());
+        }
+        sem.is_project_or_global = (myWonders >= 2) ? 0.65f : -0.25f;
+        sem.impact_on_us = (myWonders >= 2) ? 0.60f : -0.20f;
+    } else if (pkRes->IsNoTrainingNuclearWeapons()) {
+        sem.is_project_or_global = -0.50f;
+        sem.impact_on_us = 0.15f;
+    } else {
+        sem.is_project_or_global = 0.20f;
+        sem.impact_on_us = 0.10f;
+    }
+
+    if (isRepeal) {
+        sem.impact_on_us       = -sem.impact_on_us;
+        sem.is_science_funding = -sem.is_science_funding;
+        sem.is_ideology_or_rel = -sem.is_ideology_or_rel;
+        sem.is_ban_or_embargo  = -sem.is_ban_or_embargo;
+    }
+    return sem;
+}
+
 } // namespace empire_detail
 
 // ============================================================================
@@ -1242,6 +1713,78 @@ inline void RunResearch(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
     const int turn = GC.getGame().getGameTurn();
     const int numTechInfos = GC.getNumTechInfos();
     const empire_detail::EmpireProdSummary summary = empire_detail::CollectEmpireSummary(kPlayer);
+    const empire_detail::TechUnlockTable& techTbl = empire_detail::GetTechUnlockTable();
+
+    // Precompute per-tech local unimproved luxury/strategic demand in own territory (STRICT FoW)
+    // and met-civ tech discount counts (STRICT FoW: met alive major civs only).
+    std::vector<int> localUnimpLuxByTech(static_cast<size_t>(numTechInfos > 0 ? numTechInfos : 0), 0);
+    std::vector<int> localUnimpStratByTech(static_cast<size_t>(numTechInfos > 0 ? numTechInfos : 0), 0);
+    {
+        std::vector<int> seenResPlots;
+        seenResPlots.reserve(96);
+        int cLoop = 0;
+        for (const CvCity* pCity = kPlayer.firstCity(&cLoop); pCity != NULL; pCity = kPlayer.nextCity(&cLoop)) {
+            const int cx = pCity->getX();
+            const int cy = pCity->getY();
+            for (int dx = -3; dx <= 3; ++dx) {
+                for (int dy = -3; dy <= 3; ++dy) {
+                    CvPlot* pPl = plotXYWithRangeCheck(cx, cy, dx, dy, 3);
+                    if (pPl == NULL || !pPl->isRevealed(eTeam) || pPl->isCity()) continue;
+                    if (pPl->isOwned() && pPl->getOwner() != ePlayer) continue;
+                    const ResourceTypes eRes = pPl->getResourceType(eTeam);
+                    if (eRes == NO_RESOURCE) continue;
+                    const int rIdx = static_cast<int>(eRes);
+                    if (rIdx < 0 || rIdx >= static_cast<int>(techTbl.resource_improve_tech.size())) continue;
+                    const int pIdx = pPl->GetPlotIndex();
+                    bool dup = false;
+                    for (size_t s = 0; s < seenResPlots.size(); ++s) {
+                        if (seenResPlots[s] == pIdx) { dup = true; break; }
+                    }
+                    if (dup) continue;
+                    seenResPlots.push_back(pIdx);
+
+                    const ImprovementTypes eImp = pPl->getImprovementType();
+                    bool alreadyConnected = false;
+                    if (eImp != NO_IMPROVEMENT && !pPl->IsImprovementPillaged()) {
+                        const CvImprovementEntry* pkImp = GC.getImprovementInfo(eImp);
+                        if (pkImp != NULL && (pkImp->IsConnectsResource(rIdx) || pkImp->IsImprovementResourceMakesValid(rIdx))) {
+                            alreadyConnected = true;
+                        }
+                    }
+                    if (alreadyConnected) continue;
+
+                    const int reqTech = techTbl.resource_improve_tech[static_cast<size_t>(rIdx)];
+                    if (reqTech >= 0 && reqTech < numTechInfos && !pTeamTechs->HasTech(static_cast<TechTypes>(reqTech))) {
+                        const CvResourceInfo* pkRes = GC.getResourceInfo(eRes);
+                        if (pkRes != NULL) {
+                            if (pkRes->getResourceUsage() == RESOURCEUSAGE_LUXURY) {
+                                ++localUnimpLuxByTech[static_cast<size_t>(reqTech)];
+                            } else if (pkRes->getResourceUsage() == RESOURCEUSAGE_STRATEGIC) {
+                                ++localUnimpStratByTech[static_cast<size_t>(reqTech)];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    int metMajorsAlive = 0;
+    std::vector<const CvTeamTechs*> metTeamTechs;
+    metTeamTechs.reserve(MAX_MAJOR_CIVS);
+    for (int pid = 0; pid < MAX_MAJOR_CIVS; ++pid) {
+        const PlayerTypes eOther = static_cast<PlayerTypes>(pid);
+        if (eOther == ePlayer) continue;
+        const CvPlayer& kOther = GET_PLAYER(eOther);
+        if (!kOther.isAlive()) continue;
+        const TeamTypes eOtherTeam = kOther.getTeam();
+        if (eOtherTeam == eTeam || !kTeam.isHasMet(eOtherTeam)) continue;
+        ++metMajorsAlive;
+        const CvTeamTechs* pOtherTT = GET_TEAM(eOtherTeam).GetTeamTechs();
+        if (pOtherTT != NULL) {
+            metTeamTechs.push_back(pOtherTT);
+        }
+    }
 
     // Phase 1A: Consume all pending Free Techs first.
     int freeGuard = 0;
@@ -1268,14 +1811,23 @@ inline void RunResearch(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
                 if (embarkMil > u.unlocks_military) u.unlocks_military = embarkMil;
             }
 
+            const float localLuxNorm = empire_detail::ClampF(static_cast<float>(localUnimpLuxByTech[static_cast<size_t>(t)]) / 2.0f, 0.0f, 1.5f);
+            const float localStratNorm = empire_detail::ClampF(static_cast<float>(localUnimpStratByTech[static_cast<size_t>(t)]) / 2.0f, 0.0f, 1.5f);
+            const float localUnlockSignal = empire_detail::ClampF(
+                0.80f * localLuxNorm + 0.60f * localStratNorm +
+                0.35f * u.unlocks_resource_reveal + 0.25f * u.unlocks_improvement,
+                0.0f, 2.0f);
+
             Candidate c = MakeCandidate(t, 1, -1, -1, empire_detail::SafeStr(pkTech->GetType(), "TECH"));
             const float costLog = empire_detail::Log1pNorm(static_cast<float>(cost), 8.0f);
             // For free tech: higher research cost is strictly more valuable!
             const float immediateVal = 1.20f * costLog + 0.65f * u.unlocks_science +
                                        0.45f * u.unlocks_prod + 0.45f * u.unlocks_military +
-                                       0.80f * u.unlocks_spaceship + 0.35f * u.unlocks_wonder;
+                                       0.80f * u.unlocks_spaceship + 0.35f * u.unlocks_wonder +
+                                       0.35f * u.unlocks_imp_yield_boost + 0.30f * localLuxNorm +
+                                       0.25f * u.unlocks_resource_reveal;
             const float urgency = (summary.num_major_wars > 0 ? 0.85f * u.unlocks_military : 0.0f) +
-                                  (summary.is_unhappy ? 0.60f * u.unlocks_happiness : 0.0f) +
+                                  (summary.is_unhappy ? (0.60f * u.unlocks_happiness + 0.65f * localLuxNorm) : 0.0f) +
                                   1.00f * u.unlocks_spaceship;
 
             c.feat[0] = empire_detail::ClampF(immediateVal, 0.0f, 4.0f);
@@ -1283,14 +1835,15 @@ inline void RunResearch(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
             c.feat[2] = empire_detail::ClampF(urgency, 0.0f, 3.0f);
             c.feat[3] = u.prereq_fanout;
             c.feat[4] = empire_detail::ClampF(0.60f * u.unlocks_science + 0.40f * u.unlocks_food +
-                                              0.40f * u.unlocks_prod + 0.30f * u.unlocks_trade, 0.0f, 2.0f);
+                                              0.40f * u.unlocks_prod + 0.30f * u.unlocks_trade +
+                                              0.35f * u.unlocks_imp_yield_boost, 0.0f, 2.0f);
             c.feat[5] = 0.0f;
             c.feat[6] = costLog;
-            c.feat[7] = 0.0f;
+            c.feat[7] = localUnlockSignal;
             c.feat[8] = empire_detail::ClampF(static_cast<float>(era) / 7.0f, 0.0f, 1.5f);
             c.feat[9]  = u.unlocks_science;
-            c.feat[10] = u.unlocks_prod;
-            c.feat[11] = u.unlocks_military;
+            c.feat[10] = std::max(u.unlocks_prod, 0.85f * u.unlocks_imp_yield_boost);
+            c.feat[11] = std::max(u.unlocks_military, 0.50f * u.unlocks_resource_reveal);
             c.feat[12] = u.unlocks_wonder;
             c.feat[13] = u.unlocks_spaceship;
             c.feat[14] = 1.0f; // is_free_tech
@@ -1337,13 +1890,15 @@ inline void RunResearch(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
         }
     }
 
-    // Phase 1B: Choose active research (or allow pure-neural mid-tech reconsideration under V26 on war or every 4 turns).
+    // Phase 1B: Choose active research (allow neural mid-tech pivot on war, unhappiness, or every 4 turns,
+    // without wasting a decision when the active tech completes in <= 1 turn).
     const TechTypes eCurTech = pTechs->GetCurrentResearch();
     if (eCurTech != NO_TECH) {
-        const bool allowV26Reswitch =
-            empire_detail::IsV26SpaceConvEnabled() &&
-            (summary.num_major_wars > 0 || (turn % 4) == 0);
-        if (!allowV26Reswitch) {
+        const int curTurnsLeft = pTechs->GetResearchTurnsLeft(eCurTech, true);
+        const bool allowMidTechPivot =
+            (curTurnsLeft > 1) &&
+            (summary.num_major_wars > 0 || summary.is_unhappy || (turn % 4) == 0);
+        if (!allowMidTechPivot) {
             return;
         }
     }
@@ -1374,16 +1929,45 @@ inline void RunResearch(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
                 if (embarkMil > u.unlocks_military) u.unlocks_military = embarkMil;
             }
 
+            // Met-civ tech discount fraction (STRICT FoW: met alive major civs only).
+            int metKnownCount = 0;
+            for (size_t mi = 0; mi < metTeamTechs.size(); ++mi) {
+                if (metTeamTechs[mi]->HasTech(eTech)) {
+                    ++metKnownCount;
+                }
+            }
+            const float metTechDiscount = (metMajorsAlive > 0)
+                ? empire_detail::ClampF(static_cast<float>(metKnownCount) / static_cast<float>(metMajorsAlive), 0.0f, 1.0f)
+                : 0.0f;
+
+            // Local unimproved luxury / strategic unlock demand + tile-improvement / resource-reveal signals.
+            const float localLuxNorm = empire_detail::ClampF(static_cast<float>(localUnimpLuxByTech[static_cast<size_t>(t)]) / 2.0f, 0.0f, 1.5f);
+            const float localStratNorm = empire_detail::ClampF(static_cast<float>(localUnimpStratByTech[static_cast<size_t>(t)]) / 2.0f, 0.0f, 1.5f);
+            const float localUnlockSignal = empire_detail::ClampF(
+                0.80f * localLuxNorm + 0.60f * localStratNorm +
+                0.35f * u.unlocks_resource_reveal + 0.25f * u.unlocks_improvement,
+                0.0f, 2.0f);
+
+            // Partial progress fraction already invested (critical when considering a mid-tech pivot).
+            const int progX100 = std::max(0, pTeamTechs->GetResearchProgressTimes100(eTech));
+            const float progFrac = empire_detail::ClampF(
+                (static_cast<float>(progX100) / 100.0f) / static_cast<float>(cost), 0.0f, 0.99f);
+
             Candidate c = MakeCandidate(t, 0, -1, -1, empire_detail::SafeStr(pkTech->GetType(), "TECH"));
-            const float costLog  = empire_detail::Log1pNorm(static_cast<float>(cost), 8.0f);
+            const float costLog   = empire_detail::Log1pNorm(static_cast<float>(cost), 8.0f);
             const float turnsNorm = empire_detail::ClampF(static_cast<float>(turns) / 25.0f, 0.0f, 3.0f);
 
             const float immediateVal = 1.25f * u.unlocks_science + 0.70f * u.unlocks_prod +
                                        0.60f * u.unlocks_food + 0.55f * u.unlocks_military +
                                        0.40f * u.unlocks_trade + 0.25f * u.unlocks_wonder +
-                                       1.20f * u.unlocks_spaceship + 0.35f * u.prereq_fanout;
+                                       1.20f * u.unlocks_spaceship + 0.35f * u.prereq_fanout +
+                                       0.55f * localLuxNorm + 0.45f * localStratNorm +
+                                       0.40f * u.unlocks_imp_yield_boost + 0.35f * u.unlocks_resource_reveal +
+                                       0.25f * u.unlocks_improvement + 0.25f * metTechDiscount;
             const float urgency = (summary.num_major_wars > 0 ? 0.90f * u.unlocks_military : 0.0f) +
-                                  (summary.is_unhappy ? 0.70f * u.unlocks_happiness : 0.0f) +
+                                  ((summary.is_unhappy || summary.excess_happiness < 4)
+                                       ? (0.70f * u.unlocks_happiness + 0.85f * localLuxNorm)
+                                       : (0.25f * localLuxNorm)) +
                                   (u.unlocks_science > 0.0f ? 0.55f * u.unlocks_science : 0.0f) +
                                   1.20f * u.unlocks_spaceship;
 
@@ -1392,21 +1976,22 @@ inline void RunResearch(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
             c.feat[2]  = empire_detail::ClampF(urgency, 0.0f, 3.0f);
             c.feat[3]  = u.prereq_fanout;
             c.feat[4]  = empire_detail::ClampF(0.70f * u.unlocks_science + 0.45f * u.unlocks_food +
-                                               0.45f * u.unlocks_prod, 0.0f, 2.0f);
+                                               0.45f * u.unlocks_prod + 0.40f * u.unlocks_imp_yield_boost, 0.0f, 2.0f);
             c.feat[5]  = empire_detail::ClampF(
                 static_cast<float>(std::max(0, era - summary.current_era)) * 0.5f, 0.0f, 2.0f);
             c.feat[6]  = costLog;
-            c.feat[7]  = turnsNorm;
+            c.feat[7]  = localUnlockSignal; // Freed from duplicate turnsNorm: local unimproved lux/strat + reveal + improvement!
             c.feat[8]  = empire_detail::ClampF(static_cast<float>(era) / 7.0f, 0.0f, 1.5f);
             c.feat[9]  = u.unlocks_science;
-            c.feat[10] = u.unlocks_prod;
-            c.feat[11] = u.unlocks_military;
+            c.feat[10] = std::max(u.unlocks_prod, 0.85f * u.unlocks_imp_yield_boost);
+            c.feat[11] = std::max(u.unlocks_military, 0.50f * u.unlocks_resource_reveal);
             c.feat[12] = u.unlocks_wonder;
             c.feat[13] = u.unlocks_spaceship;
-            c.feat[14] = 0.0f; // normal research
-            c.feat[15] = pkTech->IsRepeat() ? 1.0f : 0.0f;
+            c.feat[14] = metTechDiscount; // Met-civ research cost discount (normal research; free tech = 1.0f via verb 1)
+            c.feat[15] = pkTech->IsRepeat() ? 1.0f : progFrac; // Sunk research progress fraction (or 1.0 for Future Tech)
             c.prior_score = 0.35f * u.unlocks_science + 0.25f * u.unlocks_prod +
-                            0.20f * u.unlocks_food + 0.50f * u.unlocks_spaceship - 0.15f * turnsNorm;
+                            0.20f * u.unlocks_food + 0.50f * u.unlocks_spaceship +
+                            0.25f * localLuxNorm + 0.15f * metTechDiscount - 0.15f * turnsNorm;
             cands.push_back(c);
         }
     }
@@ -1751,7 +2336,8 @@ inline void RunCityProduction(CvPlayer& kPlayer,
             const float costLog   = empire_detail::Log1pNorm(static_cast<float>(prodNeeded), 7.0f);
             const float turnsNorm = empire_detail::ClampF(static_cast<float>(estTurns) / 25.0f, 0.0f, 3.0f);
 
-            const bool isCombat    = (pkU->GetCombat() > 0 || pkU->GetRangedCombat() > 0);
+            const bool isNuke      = (pkU->GetNukeDamageLevel() > 0 || pkU->GetDefaultUnitAIType() == UNITAI_ICBM);
+            const bool isCombat    = (pkU->GetCombat() > 0 || pkU->GetRangedCombat() > 0 || isNuke);
             const bool isSettler   = pkU->IsFound() && !isCombat;
             const bool isWorker    = (pkU->GetWorkRate() > 0 && !isCombat && pkU->GetDomainType() == DOMAIN_LAND);
             const bool isWorkBoat  = (pkU->GetWorkRate() > 0 && !isCombat && pkU->GetDomainType() == DOMAIN_SEA);
@@ -1797,11 +2383,44 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                 }
             }
             const bool isNaval     = (pkU->GetDomainType() == DOMAIN_SEA && !isTrade && !isWorkBoat);
-            const bool isAir       = (pkU->GetDomainType() == DOMAIN_AIR);
+            const bool isAir       = (pkU->GetDomainType() == DOMAIN_AIR && !isNuke);
+            const bool isAirFighter = (isAir && (pkU->GetAirInterceptRange() > 0 || pkU->GetDefaultUnitAIType() == UNITAI_DEFENSE_AIR));
+            const bool isAirBomber  = (isAir && !isAirFighter);
+            const bool isAntiAir    = (!isAir && !isNuke && pkU->GetAirInterceptRange() > 0);
+            const bool isCarrier    = (isNaval && (pkU->GetDefaultUnitAIType() == UNITAI_CARRIER_SEA ||
+                                                   pkU->GetDefaultUnitAIType() == UNITAI_MISSILE_CARRIER_SEA ||
+                                                   pkU->GetCargoSpace() > 0));
+            const bool isSubmarine  = (isNaval && pkU->GetDefaultUnitAIType() == UNITAI_SUBMARINE);
+            bool isMountedOrArmor   = (pkU->GetDefaultUnitAIType() == UNITAI_FAST_ATTACK);
+            if (!isMountedOrArmor) {
+                const int ucIdx = pkU->GetUnitCombatType();
+                if (ucIdx >= 0 && ucIdx < GC.getNumUnitCombatClassInfos()) {
+                    const CvBaseInfo* pkUC = GC.getUnitCombatClassInfo(static_cast<UnitCombatTypes>(ucIdx));
+                    if (pkUC != NULL && pkUC->GetType() != NULL &&
+                        (std::strstr(pkUC->GetType(), "MOUNTED") != NULL ||
+                         std::strstr(pkUC->GetType(), "ARMOR") != NULL ||
+                         std::strstr(pkUC->GetType(), "HELICOPTER") != NULL)) {
+                        isMountedOrArmor = true;
+                    }
+                }
+            }
+            int unitStratResCost = 0;
+            {
+                const int nResAll = GC.getNumResourceInfos();
+                for (int r = 0; r < nResAll; ++r) {
+                    const int req = pkU->GetResourceQuantityRequirement(r);
+                    if (req <= 0) continue;
+                    const CvResourceInfo* pkR = GC.getResourceInfo(static_cast<ResourceTypes>(r));
+                    if (pkR != NULL && pkR->getResourceUsage() == RESOURCEUSAGE_STRATEGIC) {
+                        unitStratResCost += req;
+                    }
+                }
+            }
+            const float unitStratCostNorm = empire_detail::ClampF(static_cast<float>(unitStratResCost) / 2.0f, 0.0f, 2.0f);
             const bool isSiege     = (pkU->GetDefaultUnitAIType() == UNITAI_CITY_BOMBARD);
-            const bool isRanged    = (pkU->GetRangedCombat() > 0 && !isAir && !isSiege);
+            const bool isRanged    = (pkU->GetRangedCombat() > 0 && !isAir && !isNuke && !isSiege);
             const bool isScout     = (pkU->GetDefaultUnitAIType() == UNITAI_EXPLORE);
-            const bool isMelee     = (isCombat && !isRanged && !isSiege && !isNaval && !isAir && !isScout);
+            const bool isMelee     = (isCombat && !isRanged && !isSiege && !isNaval && !isAir && !isNuke && !isScout);
             const bool isBankrupt  = (summary.net_gpt <= -3 && summary.treasury_gold < 90);
             const bool isCashTight = (summary.net_gpt < 0 && summary.treasury_gold < 120);
 
@@ -1885,19 +2504,21 @@ inline void RunCityProduction(CvPlayer& kPlayer,
             //   - Unbounded Log1pNorm(num_settlers) so 6 vs 15 vs 48 Settlers NEVER alias!
             //   - Factual distinct reachable revealedCitySites count (not a 1-bit unreachable alias!)
             //   - Factual unitCostRatio = unit_maint / max(10, gross_gold) so 0.2x vs 6.4x bankruptcy is visible!
-            const float unitStr1x = empire_detail::ClampF(
-                static_cast<float>(std::max(pkU->GetCombat(), pkU->GetRangedCombat())) / 60.0f, 0.0f, 2.5f);
+            const float unitStr1x = isNuke
+                ? 2.5f
+                : empire_detail::ClampF(
+                      static_cast<float>(std::max(pkU->GetCombat(), pkU->GetRangedCombat())) / 60.0f, 0.0f, 2.5f);
             const bool isSeaTrade = (isTrade && pkU->GetDomainType() == DOMAIN_SEA);
             const bool hasTradeSlot = (summary.num_trade_units_total < summary.max_trade_routes);
             const float tradeRoleFact = v25NavalEcon
                 ? (hasTradeSlot ? (isSeaTrade ? (hasKnownSeaDest ? 1.8f : 0.2f) : (hasKnownLandDest ? 1.0f : 0.1f)) : 0.0f)
-                : (hasTradeSlot ? 1.0f : 0.0f);
+                : (hasTradeSlot ? (isSeaTrade ? 1.25f : 1.0f) : 0.0f);
             const float workBoatRoleFact = (v25NavalEcon && isWorkBoat)
                 ? empire_detail::ClampF(static_cast<float>(std::max(0, unimprovedSeaRes - summary.num_work_boats)) / 3.0f, 0.0f, 1.5f)
-                : 0.0f;
+                : (isWorkBoat ? 0.5f : 0.0f);
             const float workBoatExistFact = (v25NavalEcon && isWorkBoat)
                 ? empire_detail::ClampF(static_cast<float>(summary.num_work_boats) / 3.0f, 0.0f, 2.0f)
-                : 0.0f;
+                : (isWorkBoat ? empire_detail::ClampF(static_cast<float>(summary.num_work_boats) / 3.0f, 0.0f, 2.0f) : 0.0f);
             const float roleFact =
                 isSettler   ? empire_detail::ClampF(static_cast<float>(revealedCitySites) / 4.0f, 0.0f, 1.5f) :
                 isSpaceship ? 1.5f :
@@ -1920,8 +2541,18 @@ inline void RunCityProduction(CvPlayer& kPlayer,
             c.v2_feat[4] = existFact;
             c.v2_feat[5] = nearSupplyCap ? 1.0f : 0.0f;
             c.has_v2_feat = true;
-            if (empire_detail::GetFeatSchemaVersion() >= 2) {
+            const bool isV2UnitSchema = (empire_detail::GetFeatSchemaVersion() >= 2);
+            if (isV2UnitSchema) {
                 std::memcpy(c.feat, c.v2_feat, sizeof(c.v2_feat));
+                // Freed from duplicate costLog/turnsNorm (already in feat[0..1]):
+                //   feat[6] = Air(Fighter/Bomber) / Nuke / Anti-Air / Mounted-Armor semantic channel
+                //   feat[7] = Strategic-resource cost (Horses/Iron/Coal/Oil/Aluminum/Uranium)
+                c.feat[6] = isNuke ? 2.0f
+                          : (isAirBomber ? 1.5f
+                          : (isAirFighter ? 1.0f
+                          : (isAntiAir ? -1.0f
+                          : (isMountedOrArmor ? 0.5f : 0.0f))));
+                c.feat[7] = unitStratCostNorm;
             } else {
                 c.feat[0] = empire_detail::ClampF(val, -1.0f, 4.0f);
                 c.feat[1] = turnsNorm;
@@ -1929,13 +2560,17 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                 c.feat[3] = nearSupplyCap ? -0.5f : 0.4f;
                 c.feat[4] = empire_detail::ClampF(synergy, 0.0f, 2.0f);
                 c.feat[5] = (!pkU->IsNoMaintenance()) ? (nearSupplyCap ? 1.5f : 0.6f) : 0.0f;
+                c.feat[6] = costLog;
+                c.feat[7] = turnsNorm;
             }
-            c.feat[6]  = costLog;
-            c.feat[7]  = turnsNorm;
-            c.feat[8]  = isSettler ? 1.0f : (isWorker ? 0.5f : ((v25NavalEcon && isWorkBoat) ? 0.25f : 0.0f));
+            c.feat[8]  = isSettler ? 1.0f : (isWorker ? 0.5f : (isWorkBoat ? 0.25f : 0.0f));
             c.feat[9]  = isCombat ? 1.0f : 0.0f;
-            c.feat[10] = isSiege ? 1.0f : (isRanged ? 0.5f : 0.0f);
-            c.feat[11] = isNaval ? 1.0f : (isTrade ? -1.0f : 0.0f);
+            c.feat[10] = isNuke ? 1.5f : (isSiege ? 1.0f : (isRanged ? 0.5f : (isMountedOrArmor ? 0.25f : 0.0f)));
+            c.feat[11] = isCarrier ? 1.5f
+                       : (isSubmarine ? 1.25f
+                       : (isNaval ? 1.0f
+                       : (isSeaTrade ? -1.0f
+                       : (isTrade ? -0.5f : 0.0f))));
             c.feat[12] = isSpaceship ? 1.0f : 0.0f;
             c.feat[13] = empire_detail::Log1pNorm(static_cast<float>(cityPop), 3.5f);
             c.feat[14] = empire_detail::Log1pNorm(cityProd, 4.5f);
@@ -1981,9 +2616,61 @@ inline void RunCityProduction(CvPlayer& kPlayer,
             const int tourismMod  = std::max(0, pkB->GetLandmarksTourismPercent()) +
                                     std::max(0, pkB->GetGreatWorksTourismModifier());
             const int unitXpBonus = std::max(0, pkB->GetDomainFreeExperience(DOMAIN_LAND)) +
-                                    std::max(0, pkB->GetDomainFreeExperienceGlobal(DOMAIN_LAND));
+                                    std::max(0, pkB->GetDomainFreeExperienceGlobal(DOMAIN_LAND)) +
+                                    std::max(0, pkB->GetDomainFreeExperience(DOMAIN_SEA)) +
+                                    std::max(0, pkB->GetDomainFreeExperience(DOMAIN_AIR));
             const int riverProd   = std::max(0, pkB->GetRiverPlotYieldChange(YIELD_PRODUCTION));
             const bool ideoTrigger = (pkB->GetXBuiltTriggersIdeologyChoice() > 0);
+            const int specCount   = std::max(0, pkB->GetSpecialistCount());
+            const int gwCount     = std::max(0, pkB->GetGreatWorkCount());
+            int specKindCode      = 0; // 0=none/merchant, 1=sci, 2=eng, 3=writer, 4=artist, 5=musician
+            bool isGuildSpecBldg  = false;
+            int guildSubId        = 0; // 1=Writer, 2=Artist, 3=Musician
+            if (specCount > 0) {
+                const int spIdx = pkB->GetSpecialistType();
+                if (spIdx >= 0 && spIdx < GC.getNumSpecialistInfos()) {
+                    const CvSpecialistInfo* pkSp = GC.getSpecialistInfo(static_cast<SpecialistTypes>(spIdx));
+                    if (pkSp != NULL) {
+                        if (pkSp->getYieldChange(YIELD_SCIENCE) > 0) {
+                            specKindCode = 1;
+                        } else if (pkSp->getYieldChange(YIELD_PRODUCTION) > 0) {
+                            specKindCode = 2;
+                        } else if (pkSp->getYieldChange(YIELD_CULTURE) > 0) {
+                            isGuildSpecBldg = true;
+                            const char* spType = pkSp->GetType();
+                            if (spType != NULL && std::strstr(spType, "ARTIST") != NULL) {
+                                specKindCode = 4; guildSubId = 2;
+                            } else if (spType != NULL && std::strstr(spType, "MUSICIAN") != NULL) {
+                                specKindCode = 5; guildSubId = 3;
+                            } else {
+                                specKindCode = 3; guildSubId = 1;
+                            }
+                        }
+                    }
+                }
+            }
+            int bldgStratResCost = 0;
+            {
+                const int nResAll = GC.getNumResourceInfos();
+                for (int r = 0; r < nResAll; ++r) {
+                    const int req = pkB->GetResourceQuantityRequirement(r);
+                    if (req <= 0) continue;
+                    const CvResourceInfo* pkR = GC.getResourceInfo(static_cast<ResourceTypes>(r));
+                    if (pkR != NULL && pkR->getResourceUsage() == RESOURCEUSAGE_STRATEGIC) {
+                        bldgStratResCost += req;
+                    }
+                }
+            }
+            const float bldgStratCostNorm = empire_detail::ClampF(static_cast<float>(bldgStratResCost) / 2.0f, 0.0f, 2.0f);
+            const float defStrVal   = static_cast<float>(std::max(0, pkB->GetDefenseModifier())) / 100.0f;
+            const float extraHpVal  = static_cast<float>(std::max(0, pkB->GetExtraCityHitPoints())) / 25.0f;
+            const int hapTotal      = std::max(0, pkB->GetHappiness()) +
+                                      std::max(0, pkB->GetUnmoddedHappiness()) +
+                                      std::max(0, pkB->GetHappinessPerCity());
+            const int cultFlat      = std::max(0, pkB->GetYieldChange(YIELD_CULTURE));
+            const int cultMod       = std::max(0, pkB->GetYieldModifier(YIELD_CULTURE));
+            const int faithFlat     = std::max(0, pkB->GetYieldChange(YIELD_FAITH));
+            const int faithMod      = std::max(0, pkB->GetYieldModifier(YIELD_FAITH));
 
             const bool isSciMult  = (pkB->GetYieldModifier(YIELD_SCIENCE) > 0 || pkB->GetYieldChangePerPop(YIELD_SCIENCE) > 0 ||
                                      freeTechs > 0 || spaceMod > 0);
@@ -2089,17 +2776,26 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                                         empire_detail::SafeStr(pkB->GetType(), "BUILDING"));
             const float maintNorm = empire_detail::ClampF(static_cast<float>(std::max(0, pkB->GetGoldMaintenance())) / 5.0f, 0.0f, 2.0f);
             // FEAT_SCHEMA_V2: 100% pure raw factual observations from equal.db (ZERO val/urgency/synergy!)
+            // Includes Culture, Faith, Defense, Specialists/Guilds, Great Work slots, Unit XP, FoodKept & Specials
+            // so Monument, Shrine, Temple, Writers'/Artists'/Musicians' Guilds, Walls, Castle, Barracks NEVER collapse to 0!
             float rawYieldSum =
                 static_cast<float>(std::max(0, pkB->GetYieldChange(YIELD_SCIENCE)) +
                                    std::max(0, pkB->GetYieldChange(YIELD_PRODUCTION)) +
                                    std::max(0, pkB->GetYieldChange(YIELD_FOOD)) +
                                    std::max(0, pkB->GetYieldChange(YIELD_GOLD)) +
-                                   std::max(0, pkB->GetYieldChange(YIELD_CULTURE)) +
-                                   std::max(0, pkB->GetHappiness())) +
+                                   cultFlat + faithFlat + hapTotal) +
                 0.10f * static_cast<float>(std::max(0, pkB->GetYieldModifier(YIELD_SCIENCE)) +
                                            std::max(0, pkB->GetYieldModifier(YIELD_PRODUCTION)) +
-                                           std::max(0, pkB->GetYieldModifier(YIELD_GOLD))) +
-                0.05f * static_cast<float>(std::max(0, pkB->GetYieldChangePerPop(YIELD_SCIENCE)));
+                                           std::max(0, pkB->GetYieldModifier(YIELD_GOLD)) +
+                                           cultMod + faithMod) +
+                0.05f * static_cast<float>(std::max(0, pkB->GetYieldChangePerPop(YIELD_SCIENCE))) +
+                0.06f * static_cast<float>(std::max(0, pkB->GetFoodKept())) +
+                0.25f * defStrVal + 0.50f * extraHpVal +
+                1.50f * static_cast<float>(specCount) +
+                0.80f * static_cast<float>(gwCount) +
+                0.15f * static_cast<float>(unitXpBonus) +
+                2.00f * static_cast<float>(freeTechs + freePols + freeGPs + extraTR + leagueVotes) +
+                0.06f * static_cast<float>(spaceMod + tourismMod + gpRateMod);
             bool isSeaFood = false;
             bool isSeaProd = false;
             bool isHarborConn = false;
@@ -2145,11 +2841,36 @@ inline void RunCityProduction(CvPlayer& kPlayer,
             c.v2_feat[1] = costLog;
             c.v2_feat[2] = maintNorm;
             c.v2_feat[3] = empire_detail::ClampF(rawYieldSum / 8.0f, 0.0f, 3.0f);
-            c.v2_feat[4] = hasSpecial ? 1.0f : (isDefBldg ? 0.5f : (unitXpBonus > 0 ? 0.25f : 0.0f));
+            c.v2_feat[4] = hasSpecial ? 1.0f
+                         : (specCount > 0 ? (0.60f + 0.10f * static_cast<float>(specKindCode))
+                         : (isDefBldg ? 0.50f
+                         : (unitXpBonus > 0 ? 0.25f
+                         : (gwCount > 0 ? 0.15f : 0.0f))));
             c.v2_feat[5] = isCapital ? 1.0f : (isCoastal ? 0.5f : 0.0f);
             c.has_v2_feat = true;
-            if (empire_detail::GetFeatSchemaVersion() >= 2) {
+            const bool isV2BldgSchema = (empire_detail::GetFeatSchemaVersion() >= 2);
+            if (isV2BldgSchema) {
                 std::memcpy(c.feat, c.v2_feat, sizeof(c.v2_feat));
+                // Freed from duplicate costLog/turnsNorm (already in feat[0..1]):
+                //   feat[6] = Culture / Great Work slots / Writers'-Artists'-Musicians' Guilds / Tourism
+                //   feat[7] = Faith (+, Shrine/Temple) vs City Defense / Unit XP (-, Walls/Castle/Barracks)
+                const float cultGuildSignal = empire_detail::ClampF(
+                    (static_cast<float>(cultFlat) + 0.10f * static_cast<float>(cultMod) +
+                     1.20f * static_cast<float>(gwCount) +
+                     (isGuildSpecBldg ? (1.50f + 0.50f * static_cast<float>(guildSubId)) : 0.0f) +
+                     0.04f * static_cast<float>(tourismMod) + 3.0f * static_cast<float>(freePols)) / 4.0f,
+                    0.0f, 2.5f);
+                float faithDefXpSignal = 0.0f;
+                if (faithFlat > 0 || faithMod > 0) {
+                    faithDefXpSignal = empire_detail::ClampF(
+                        (static_cast<float>(faithFlat) + 0.10f * static_cast<float>(faithMod)) / 4.0f, 0.25f, 2.0f);
+                } else if (isDefBldg) {
+                    faithDefXpSignal = -empire_detail::ClampF(0.40f + 0.08f * defStrVal + 0.05f * extraHpVal, 0.50f, 1.5f);
+                } else if (unitXpBonus > 0) {
+                    faithDefXpSignal = -empire_detail::ClampF(0.15f + 0.01f * static_cast<float>(unitXpBonus), 0.20f, 0.45f);
+                }
+                c.feat[6] = cultGuildSignal;
+                c.feat[7] = faithDefXpSignal;
             } else {
                 c.feat[0] = empire_detail::ClampF(val, -1.0f, 4.0f);
                 c.feat[1] = turnsNorm;
@@ -2157,16 +2878,49 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                 c.feat[3] = isDefBldg ? 0.7f : (unitXpBonus > 0 ? 0.55f : 0.3f);
                 c.feat[4] = empire_detail::ClampF(synergy, 0.0f, 2.5f);
                 c.feat[5] = maintNorm;
+                c.feat[6] = costLog;
+                c.feat[7] = turnsNorm;
             }
-            c.feat[6]  = costLog;
-            c.feat[7]  = turnsNorm;
-            c.feat[8]  = isSciBldg ? 1.0f : (freeGPs > 0 || gpRateMod > 0 ? 0.5f : 0.0f);
-            c.feat[9]  = (isProdBldg || isAlumRelief || (v25NavalEcon && isSeaProd)) ? 1.0f : (ideoTrigger ? 0.75f : 0.0f);
+            c.feat[8]  = isSciBldg ? (isSciMult ? 1.0f : 0.85f)
+                       : (specCount > 0 ? empire_detail::ClampF(0.15f * static_cast<float>(specCount) +
+                                                                0.05f * static_cast<float>(specKindCode), 0.15f, 0.70f)
+                       : (freeGPs > 0 || gpRateMod > 0 ? 0.50f : 0.0f));
+            c.feat[9]  = (isProdBldg || isAlumRelief || (v25NavalEcon && isSeaProd)) ? 1.0f
+                       : (ideoTrigger ? 0.75f : 0.0f);
             c.feat[10] = v25NavalEcon
                 ? ((isFoodBldg || isSeaFood) ? 1.0f : ((extraTR > 0 || isHarborConn) ? 0.6f : ((isGoldBldg || isSeaGold) ? 0.4f : 0.0f)))
-                : (isFoodBldg ? 1.0f : (extraTR > 0 ? 0.6f : 0.0f));
-            c.feat[11] = isHapBldg ? 1.0f : (leagueVotes > 0 || tourismMod > 0 ? 0.5f : 0.0f);
-            c.feat[12] = isWorldWonder ? 1.0f : (isNationalWonder ? 0.5f : 0.0f);
+                : (isFoodBldg ? 1.0f : (extraTR > 0 ? 0.6f : (isGoldBldg ? 0.4f : 0.0f)));
+            // feat[11]: Happiness / Diplo / Tourism (+), Strategic-resource cost (-, e.g. Factory Coal / Hydro Aluminum / Nuclear Uranium)
+            const float hapDiploVal = isHapBldg
+                ? empire_detail::ClampF(static_cast<float>(hapTotal) / 4.0f, 0.50f, 2.0f)
+                : (leagueVotes > 0 ? 0.35f : (tourismMod > 0 ? 0.25f : 0.0f));
+            c.feat[11] = (bldgStratResCost > 0 && !isHapBldg) ? -bldgStratCostNorm : (hapDiploVal - bldgStratCostNorm);
+            // feat[12]: Differentiated Wonder (>0.75 preserved for truncation/audits) & National Wonder (0.45..0.65) categories
+            float wonderCat = 0.0f;
+            if (isWorldWonder) {
+                if (spaceMod > 0 || isSciBldg || freeTechs > 0) {
+                    wonderCat = 1.50f; // Hubble / Great Library / Porcelain Tower
+                } else if (isHapBldg || leagueVotes > 0 || freePols > 0 || freeGPs > 0) {
+                    wonderCat = 1.25f; // Notre Dame / Forbidden Palace / Oracle / Leaning Tower / Statue of Liberty
+                } else if (isCultBldg || isFaithBldg || gwCount > 0 || tourismMod > 0) {
+                    wonderCat = 1.10f; // Sistine / Louvre / Uffizi / Broadway / Stonehenge / Hagia Sophia
+                } else if (isDefBldg || unitXpBonus > 0) {
+                    wonderCat = 0.95f; // Alhambra / Brandenburg / Great Wall / Red Fort / Himeji
+                } else {
+                    wonderCat = 0.85f; // Temple of Artemis / Hanging Gardens / Petra / Colossus / Pyramids
+                }
+            } else if (isNationalWonder) {
+                if (isSciBldg || freeTechs > 0) {
+                    wonderCat = 0.65f; // National College / Oxford University
+                } else if (isGuildSpecBldg) {
+                    wonderCat = 0.55f; // Writers' / Artists' / Musicians' Guild (distinguished by feat[4,6,8])
+                } else if (unitXpBonus > 0 || isDefBldg) {
+                    wonderCat = 0.45f; // Heroic Epic
+                } else {
+                    wonderCat = 0.50f; // Ironworks / Circus Maximus / National Epic / Hermitage / Grand Temple / East India Co
+                }
+            }
+            c.feat[12] = wonderCat;
             c.feat[13] = empire_detail::Log1pNorm(static_cast<float>(cityPop), 3.5f);
             c.feat[14] = empire_detail::Log1pNorm(cityProd, 4.5f);
             c.feat[15] = threatFlag;
@@ -2797,30 +3551,48 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
             const bool underThreat = (threat.visible_enemy_combat > 0);
             const CityAIFocusTypes curFocus = pCitizens->GetFocusType();
 
-            // Expose open Scientist specialist slots gently in feat[5] ONLY (do NOT override FOOD/DEFAULT prior so pop growth never stunts!)
-            int sciSpecSlots = 0;
-            int openSciBldgs = 0;
+            // Count open Scientist, Cultural Guild (Writers'/Artists'/Musicians'), and Engineer specialist slots!
+            int sciSpecSlots = 0, openSciBldgs = 0;
+            int guildSpecSlots = 0, openGuildBldgs = 0;
+            int engSpecSlots = 0, openEngBldgs = 0;
             if (pCity->GetCityBuildings() != NULL) {
                 const int nB = GC.getNumBuildingInfos();
+                const int nSp = GC.getNumSpecialistInfos();
                 for (int b = 0; b < nB; ++b) {
                     const BuildingTypes eB = static_cast<BuildingTypes>(b);
                     if (pCity->GetCityBuildings()->GetNumBuilding(eB) <= 0) continue;
                     const CvBuildingEntry* pkB = GC.getBuildingInfo(eB);
                     if (pkB == NULL || pkB->GetSpecialistCount() <= 0) continue;
-                    if (pkB->GetYieldChange(YIELD_SCIENCE) > 0 ||
+                    const int spIdx = pkB->GetSpecialistType();
+                    const CvSpecialistInfo* pkSp = (spIdx >= 0 && spIdx < nSp)
+                                                       ? GC.getSpecialistInfo(static_cast<SpecialistTypes>(spIdx))
+                                                       : NULL;
+                    const bool isSciSpec =
+                        (pkSp != NULL && pkSp->getYieldChange(YIELD_SCIENCE) > 0) ||
+                        pkB->GetYieldChange(YIELD_SCIENCE) > 0 ||
                         pkB->GetYieldModifier(YIELD_SCIENCE) > 0 ||
-                        pkB->GetYieldChangePerPop(YIELD_SCIENCE) > 0) {
+                        pkB->GetYieldChangePerPop(YIELD_SCIENCE) > 0;
+                    const bool isGuildSpec = (!isSciSpec && pkSp != NULL && pkSp->getYieldChange(YIELD_CULTURE) > 0);
+                    const bool isEngSpec   = (!isSciSpec && !isGuildSpec && pkSp != NULL && pkSp->getYieldChange(YIELD_PRODUCTION) > 0);
+                    const bool canAddNow   = pCitizens->IsCanAddSpecialistToBuilding(eB);
+                    if (isSciSpec) {
                         sciSpecSlots += pkB->GetSpecialistCount();
-                        if (CivFC::GetConfig().v23_interface && pCitizens->IsCanAddSpecialistToBuilding(eB)) {
-                            ++openSciBldgs;
-                        }
+                        if (canAddNow) ++openSciBldgs;
+                    } else if (isGuildSpec) {
+                        guildSpecSlots += pkB->GetSpecialistCount();
+                        if (canAddNow) ++openGuildBldgs;
+                    } else if (isEngSpec) {
+                        engSpecSlots += pkB->GetSpecialistCount();
+                        if (canAddNow) ++openEngBldgs;
                     }
                 }
             }
-            const float sciSlotsNorm = empire_detail::ClampF(static_cast<float>(sciSpecSlots) / 4.0f, 0.0f, 1.5f);
+            const float sciSlotsNorm   = empire_detail::ClampF(static_cast<float>(sciSpecSlots) / 4.0f, 0.0f, 1.5f);
+            const float guildSlotsNorm = empire_detail::ClampF(static_cast<float>(guildSpecSlots) / 4.0f, 0.0f, 1.5f);
+            const float engSlotsNorm   = empire_detail::ClampF(static_cast<float>(engSpecSlots) / 4.0f, 0.0f, 1.5f);
 
             std::vector<Candidate> cands;
-            cands.reserve(static_cast<size_t>(nFocusOpts));
+            cands.reserve(static_cast<size_t>(nFocusOpts + 3));
             for (int f = 0; f < nFocusOpts; ++f) {
                 const CityAIFocusTypes eFocus = kFocusOptions[f];
                 Candidate c = MakeCandidate(static_cast<int>(eFocus), pCity->GetID(),
@@ -2860,11 +3632,11 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
                 c.feat[3] = (eFocus == curFocus) ? 0.15f : 0.0f;
                 c.feat[4] = empire_detail::Log1pNorm(static_cast<float>(pop), 3.5f);
                 c.feat[5] = sciSlotsNorm;
-                c.feat[6 + (f < 10 ? f : 9)] = 1.0f;
+                c.feat[6 + (f < 7 ? f : 6)] = 1.0f;
                 c.prior_score = 0.0f;
                 cands.push_back(c);
             }
-            // V18 Explicit Specialist Staffing Choice (eliminates silent focus-only engine delegation!):
+            // Explicit Specialist Staffing Choices (Scientists + Writers'/Artists'/Musicians' Guilds + Engineers):
             if (sciSpecSlots > 0 && pop >= 4) {
                 Candidate cSpec = MakeCandidate(99, pCity->GetID(), pCity->getX(), pCity->getY(), "FOCUS_STAFF_SCIENTISTS");
                 if (CivFC::GetConfig().v23_interface) {
@@ -2878,73 +3650,152 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
                         : 0.0f;
                 } else {
                     cSpec.feat[0] = sciSlotsNorm;
-                    cSpec.feat[1] = 0.0f;
+                    cSpec.feat[1] = (!underThreat && openSciBldgs > 0) ? 1.0f : 0.0f;
                     cSpec.feat[2] = underThreat ? 1.0f : 0.0f;
                 }
                 cSpec.feat[3] = (curFocus == CITY_AI_FOCUS_TYPE_SCIENCE) ? 0.15f : 0.0f;
                 cSpec.feat[4] = empire_detail::Log1pNorm(static_cast<float>(pop), 3.5f);
                 cSpec.feat[5] = sciSlotsNorm;
-                cSpec.feat[13] = 1.0f;
+                cSpec.feat[13] = 1.0f; // Staff Scientists
                 cSpec.prior_score = 0.0f;
                 cands.push_back(cSpec);
+            }
+            if (guildSpecSlots > 0 && pop >= 4) {
+                Candidate cGuild = MakeCandidate(100, pCity->GetID(), pCity->getX(), pCity->getY(), "FOCUS_STAFF_GUILDS");
+                cGuild.feat[0] = (!underThreat && !buildingSettler && pop >= 6)
+                    ? (0.80f + 0.25f * guildSlotsNorm)
+                    : (underThreat ? 0.15f : 0.50f);
+                cGuild.feat[1] = (!underThreat && openGuildBldgs > 0) ? 1.0f : 0.0f;
+                cGuild.feat[2] = (!underThreat && !buildingSettler && pop >= 6 && openGuildBldgs > 0)
+                    ? empire_detail::ClampF(0.35f + 0.30f * guildSlotsNorm, 0.0f, 1.0f)
+                    : 0.0f;
+                cGuild.feat[3] = (curFocus == CITY_AI_FOCUS_TYPE_CULTURE) ? 0.15f : 0.0f;
+                cGuild.feat[4] = empire_detail::Log1pNorm(static_cast<float>(pop), 3.5f);
+                cGuild.feat[5] = guildSlotsNorm;
+                cGuild.feat[14] = 1.0f; // Staff Writers'/Artists'/Musicians' Guilds
+                cGuild.prior_score = 0.0f;
+                cands.push_back(cGuild);
+            }
+            if (engSpecSlots > 0 && pop >= 4) {
+                Candidate cEng = MakeCandidate(101, pCity->GetID(), pCity->getX(), pCity->getY(), "FOCUS_STAFF_ENGINEERS");
+                cEng.feat[0] = (buildingWonder || (!underThreat && !buildingSettler && pop >= 7))
+                    ? (0.80f + 0.20f * engSlotsNorm)
+                    : (underThreat ? 0.35f : 0.45f);
+                cEng.feat[1] = (!underThreat && openEngBldgs > 0) ? 1.0f : 0.0f;
+                cEng.feat[2] = (buildingWonder && openEngBldgs > 0)
+                    ? 0.65f
+                    : ((!underThreat && !buildingSettler && pop >= 7 && openEngBldgs > 0) ? 0.35f : 0.0f);
+                cEng.feat[3] = (curFocus == CITY_AI_FOCUS_TYPE_PRODUCTION || curFocus == CITY_AI_FOCUS_TYPE_PROD_GROWTH) ? 0.15f : 0.0f;
+                cEng.feat[4] = empire_detail::Log1pNorm(static_cast<float>(pop), 3.5f);
+                cEng.feat[5] = engSlotsNorm;
+                cEng.feat[15] = 1.0f; // Staff Engineers
+                cEng.prior_score = 0.0f;
+                cands.push_back(cEng);
             }
 
             const DecisionContext ctx = empire_detail::BuildEmpireContext(
                 kPlayer, SUB_CITY_CITIZENS, pCity->GetID(), &summary);
             int idx = brain.SelectCandidate(ctx, cands);
             if (idx < 0 || idx >= static_cast<int>(cands.size())) idx = 0;
-            const bool bExplicitStaffSci = (cands[static_cast<size_t>(idx)].id == 99);
+            const int chosenCandId = cands[static_cast<size_t>(idx)].id;
+            const bool bExplicitStaffSci    = (chosenCandId == 99);
+            const bool bExplicitStaffGuilds = (chosenCandId == 100);
+            const bool bExplicitStaffEng    = (chosenCandId == 101);
+            const bool bExplicitStaffAny    = (bExplicitStaffSci || bExplicitStaffGuilds || bExplicitStaffEng);
             const CityAIFocusTypes eChosenFocus = bExplicitStaffSci
                 ? CITY_AI_FOCUS_TYPE_SCIENCE
-                : static_cast<CityAIFocusTypes>(cands[static_cast<size_t>(idx)].id);
+                : (bExplicitStaffGuilds
+                    ? CITY_AI_FOCUS_TYPE_CULTURE
+                    : (bExplicitStaffEng
+                        ? CITY_AI_FOCUS_TYPE_PRODUCTION
+                        : static_cast<CityAIFocusTypes>(chosenCandId)));
 
             {
                 NeuralOrderScope scope(ePlayer, SUB_CITY_CITIZENS);
-                if (!summary.is_unhappy && pCitizens->IsForcedAvoidGrowth()) {
+                // Respect Avoid Growth when empire is unhappy (unless player explicitly picked FOOD focus or building Settler),
+                // and re-enable growth immediately once happiness recovers.
+                const bool wantAvoidGrowth = (summary.is_unhappy && !buildingSettler &&
+                                              eChosenFocus != CITY_AI_FOCUS_TYPE_FOOD);
+                if (wantAvoidGrowth && !pCitizens->IsForcedAvoidGrowth()) {
+                    pCitizens->SetForcedAvoidGrowth(true);
+                } else if (!summary.is_unhappy && pCitizens->IsForcedAvoidGrowth()) {
                     pCitizens->SetForcedAvoidGrowth(false);
                 }
                 if (eChosenFocus != curFocus) {
                     pCitizens->SetFocusType(eChosenFocus, true);
-                } else if ((turn % 2 == 0) || pCitizens->NeedReworkCitizens() || bExplicitStaffSci) {
-                    // Force reallocation so newly improved tiles & University/Workshop specialist slots are worked!
+                } else if ((turn % 2 == 0) || pCitizens->NeedReworkCitizens() || bExplicitStaffAny) {
+                    // Force reallocation so newly improved tiles & University/Guild/Workshop specialist slots are worked!
                     pCitizens->DoReallocateCitizens(true, false);
                 }
                 bool bNeedsGlobalYieldSync = false;
-                if (bExplicitStaffSci && pCity->GetCityBuildings() != NULL) {
-                    // Explicitly staff open Scientist specialist slots (University / Public School / Research Lab)
-                    // Batch with YIELD_UPDATE_LOCAL inside the loop and emit a single global yield sync per city.
+                if (bExplicitStaffAny && pCity->GetCityBuildings() != NULL) {
+                    // Explicitly staff open specialist slots for chosen family (Scientists, Cultural Guilds, or Engineers)
+                    // WITHOUT forcing food starvation (stops & reverts any single slot that pushes net food < 0)!
                     const int nB = GC.getNumBuildingInfos();
+                    const int nSp = GC.getNumSpecialistInfos();
+                    const bool checkStarve = (!buildingSettler && !pCity->isFoodProduction());
                     for (int b = 0; b < nB; ++b) {
                         const BuildingTypes eB = static_cast<BuildingTypes>(b);
                         if (pCity->GetCityBuildings()->GetNumBuilding(eB) <= 0) continue;
                         const CvBuildingEntry* pkB = GC.getBuildingInfo(eB);
                         if (pkB == NULL || pkB->GetSpecialistCount() <= 0) continue;
-                        if (pkB->GetYieldChange(YIELD_SCIENCE) > 0 || pkB->GetYieldModifier(YIELD_SCIENCE) > 0 ||
-                            pkB->GetYieldChangePerPop(YIELD_SCIENCE) > 0) {
-                            while (pCitizens->IsCanAddSpecialistToBuilding(eB)) {
-                                pCitizens->DoAddSpecialistToBuilding(eB, true, CvCity::YIELD_UPDATE_LOCAL);
-                                bNeedsGlobalYieldSync = true;
+                        const int spIdx = pkB->GetSpecialistType();
+                        const CvSpecialistInfo* pkSp = (spIdx >= 0 && spIdx < nSp)
+                                                           ? GC.getSpecialistInfo(static_cast<SpecialistTypes>(spIdx))
+                                                           : NULL;
+                        const bool matchSci =
+                            bExplicitStaffSci &&
+                            ((pkSp != NULL && pkSp->getYieldChange(YIELD_SCIENCE) > 0) ||
+                             pkB->GetYieldChange(YIELD_SCIENCE) > 0 ||
+                             pkB->GetYieldModifier(YIELD_SCIENCE) > 0 ||
+                             pkB->GetYieldChangePerPop(YIELD_SCIENCE) > 0);
+                        const bool matchGuild =
+                            bExplicitStaffGuilds &&
+                            (pkSp != NULL && pkSp->getYieldChange(YIELD_CULTURE) > 0);
+                        const bool matchEng =
+                            bExplicitStaffEng &&
+                            (pkSp != NULL && pkSp->getYieldChange(YIELD_PRODUCTION) > 0);
+                        if (!matchSci && !matchGuild && !matchEng) continue;
+
+                        while (pCitizens->IsCanAddSpecialistToBuilding(eB)) {
+                            if (checkStarve && pCity->getYieldRateTimes100(YIELD_FOOD, false, false, false) < 0) {
+                                break;
                             }
+                            pCitizens->DoAddSpecialistToBuilding(eB, true, CvCity::YIELD_UPDATE_LOCAL);
+                            if (checkStarve && pCity->getYieldRateTimes100(YIELD_FOOD, false, false, false) < 0) {
+                                // Never force food starvation when staffing specialists!
+                                pCitizens->DoRemoveSpecialistFromBuilding(eB, true, CvCity::YIELD_UPDATE_LOCAL);
+                                break;
+                            }
+                            bNeedsGlobalYieldSync = true;
                         }
                     }
                 }
                 // Growth-safe deterministic specialist-to-tile swap (Fix D):
                 // Prevent focus=7 (GOLD_GROWTH) or similar from jamming 7/10 citizens into specialists and starving
-                // a happy city (netFood < 0). Strictly protects Scientists first and uses direct engine bookkeeping!
+                // a happy city (netFood < 0). Strictly protects chosen/Scientist specialists first!
                 if (!summary.is_unhappy && !buildingSettler && !pCity->isFoodProduction() &&
                     pCitizens->GetTotalSpecialistCount() > 0) {
                     static SpecialistTypes s_sciSpec = NO_SPECIALIST;
-                    static bool s_sciSpecInit = false;
-                    if (!s_sciSpecInit) {
-                        s_sciSpecInit = true;
+                    static SpecialistTypes s_engSpec = NO_SPECIALIST;
+                    static SpecialistTypes s_cultSpec = NO_SPECIALIST;
+                    static bool s_specInit = false;
+                    if (!s_specInit) {
+                        s_specInit = true;
                         for (int sp = 0; sp < GC.getNumSpecialistInfos(); ++sp) {
                             const CvSpecialistInfo* pkSp = GC.getSpecialistInfo(static_cast<SpecialistTypes>(sp));
-                            if (pkSp != NULL && pkSp->getYieldChange(YIELD_SCIENCE) > 0) {
+                            if (pkSp == NULL) continue;
+                            if (s_sciSpec == NO_SPECIALIST && pkSp->getYieldChange(YIELD_SCIENCE) > 0) {
                                 s_sciSpec = static_cast<SpecialistTypes>(sp);
-                                break;
+                            } else if (s_engSpec == NO_SPECIALIST && pkSp->getYieldChange(YIELD_PRODUCTION) > 0) {
+                                s_engSpec = static_cast<SpecialistTypes>(sp);
+                            } else if (s_cultSpec == NO_SPECIALIST && pkSp->getYieldChange(YIELD_CULTURE) > 0) {
+                                s_cultSpec = static_cast<SpecialistTypes>(sp);
                             }
                         }
                     }
+                    const SpecialistTypes protectSpec =
+                        bExplicitStaffEng ? s_engSpec : (bExplicitStaffGuilds ? s_cultSpec : s_sciSpec);
                     // Note: getYieldRateTimes100(YIELD_FOOD, false, false, false) already returns net food
                     // (consumption already accounted for); do NOT subtract getFoodConsumptionTimes100() again!
                     const int totSpecsBefore = pCitizens->GetTotalSpecialistCount();
@@ -2967,7 +3818,7 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
                         if (pBestFoodPlot == NULL) break;
                         const int prevUnass = pCitizens->GetNumUnassignedCitizens();
                         const bool removed = pCitizens->DoRemoveWorstSpecialist(
-                            s_sciSpec, false, NO_BUILDING, CvCity::YIELD_UPDATE_LOCAL);
+                            protectSpec, false, NO_BUILDING, CvCity::YIELD_UPDATE_LOCAL);
                         if (!removed || pCitizens->GetNumUnassignedCitizens() <= prevUnass) {
                             break;
                         }
@@ -2981,7 +3832,6 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
                         netFoodX100 = newNetFoodX100;
                     }
                     if (specsRemoved > 0 && IsOverrideTraceEnabled()) {
-                        const int chosenCandId = cands[static_cast<size_t>(idx)].id;
                         const int reqVerb = 8 + ((chosenCandId + 1) & 3);
                         char deltaBuf[192];
                         std::snprintf(deltaBuf, sizeof(deltaBuf),
@@ -4522,18 +5372,29 @@ inline void RunVictoryAndMisc(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
 
                 const ResolutionDecisionTypes ePropDec = pkRes->GetProposerDecision();
                 const float resIdNorm = empire_detail::ClampF(static_cast<float>(static_cast<int>(eRes) + 1) / 32.0f, 0.0f, 2.0f);
-                const bool isPlayerDec = (ePropDec == RESOLUTION_DECISION_MAJOR_CIV_MEMBER ||
-                                          ePropDec == RESOLUTION_DECISION_ANY_MEMBER ||
-                                          ePropDec == RESOLUTION_DECISION_OTHER_MAJOR_CIV_MEMBER);
                 if (ePropDec == RESOLUTION_DECISION_NONE) {
                     if (pLeague->CanProposeEnact(eRes, ePlayer, LeagueHelpers::CHOICE_NONE)) {
+                        const empire_detail::WCResolutionSemantics sem =
+                            empire_detail::EvaluateWCResolutionSemantics(kPlayer, summary, pLeague, eRes, LeagueHelpers::CHOICE_NONE, false);
                         Candidate c = MakeCandidate(static_cast<int>(eRes), LeagueHelpers::CHOICE_NONE, 1, -1,
                                                     empire_detail::SafeStr(pkRes->GetType(), "PROPOSE_ENACT"));
-                        c.feat[0] = 0.80f;
-                        c.feat[3] = 0.80f;
-                        c.feat[6] = 1.0f; // enact
-                        c.feat[8] = resIdNorm;
-                        c.prior_score = 0.70f;
+                        c.feat[0]  = empire_detail::ClampF(0.75f + 0.55f * sem.impact_on_us, 0.05f, 2.50f);
+                        c.feat[1]  = empire_detail::ClampF(sem.impact_on_us, -1.5f, 1.5f);
+                        c.feat[2]  = (sem.impact_on_us > 0.70f) ? 0.80f : 0.20f;
+                        c.feat[3]  = 0.80f;
+                        c.feat[4]  = sem.is_science_funding;
+                        c.feat[5]  = sem.is_ideology_or_rel;
+                        c.feat[6]  = 1.0f; // enact
+                        c.feat[7]  = sem.is_ban_or_embargo;
+                        c.feat[8]  = resIdNorm;
+                        c.feat[9]  = sem.target_is_us;
+                        c.feat[10] = 1.0f;
+                        c.feat[11] = sem.is_project_or_global;
+                        c.feat[12] = 0.0f;
+                        c.feat[13] = 0.0f; // not repeal
+                        c.feat[14] = 1.0f; // proposal phase
+                        c.feat[15] = sem.is_host_or_wl ? 1.0f : 0.0f;
+                        c.prior_score = c.feat[0];
                         cands.push_back(c);
                     }
                 } else {
@@ -4541,15 +5402,26 @@ inline void RunVictoryAndMisc(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
                     for (size_t j = 0; j < vChoices.size(); ++j) {
                         const int iChoice = vChoices[j];
                         if (!pLeague->CanProposeEnact(eRes, ePlayer, iChoice)) continue;
+                        const empire_detail::WCResolutionSemantics sem =
+                            empire_detail::EvaluateWCResolutionSemantics(kPlayer, summary, pLeague, eRes, iChoice, false);
                         Candidate c = MakeCandidate(static_cast<int>(eRes), iChoice, 1, -1,
                                                     empire_detail::SafeStr(pkRes->GetType(), "PROPOSE_ENACT_CHOICE"));
-                        // Only check isSelfChoice when decision is actually player-typed (never match luxury/religion/ideology IDs to ePlayer!).
-                        const bool isSelfChoice = (isPlayerDec && iChoice == static_cast<int>(ePlayer));
-                        c.feat[0] = isSelfChoice ? 1.10f : 0.65f;
-                        c.feat[3] = 0.75f;
-                        c.feat[6] = 1.0f;
-                        c.feat[8] = resIdNorm;
-                        c.feat[9] = empire_detail::ClampF(static_cast<float>(iChoice + 1) / 32.0f, 0.0f, 2.0f);
+                        c.feat[0]  = empire_detail::ClampF(0.75f + 0.55f * sem.impact_on_us, 0.05f, 2.50f);
+                        c.feat[1]  = empire_detail::ClampF(sem.impact_on_us, -1.5f, 1.5f);
+                        c.feat[2]  = (sem.impact_on_us > 0.70f) ? 0.85f : 0.20f;
+                        c.feat[3]  = 0.75f;
+                        c.feat[4]  = sem.is_science_funding;
+                        c.feat[5]  = sem.is_ideology_or_rel;
+                        c.feat[6]  = 1.0f; // enact
+                        c.feat[7]  = sem.is_ban_or_embargo;
+                        c.feat[8]  = resIdNorm;
+                        c.feat[9]  = sem.target_is_us;
+                        c.feat[10] = 1.0f;
+                        c.feat[11] = sem.is_project_or_global;
+                        c.feat[12] = 0.0f;
+                        c.feat[13] = 0.0f; // not repeal
+                        c.feat[14] = 1.0f; // proposal phase
+                        c.feat[15] = sem.is_host_or_wl ? 1.0f : 0.0f;
                         c.prior_score = c.feat[0];
                         cands.push_back(c);
                         if (!v26SpaceConv && cands.size() >= 56) break;
@@ -4559,16 +5431,33 @@ inline void RunVictoryAndMisc(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
             }
 
             // Legal Repeal proposals (x == 0 marks repeal, id = resolution ID).
-            const ActiveResolutionList& vActive = pLeague->GetActiveResolutions();
+            ActiveResolutionList vActive = pLeague->GetActiveResolutions();
             for (size_t i = 0; i < vActive.size(); ++i) {
                 const int iResID = vActive[i].GetID();
                 if (!pLeague->CanProposeRepeal(iResID, ePlayer)) continue;
+                const int origChoice = (vActive[i].GetProposerDecision() != NULL)
+                                           ? vActive[i].GetProposerDecision()->GetDecision()
+                                           : LeagueHelpers::CHOICE_NONE;
+                const empire_detail::WCResolutionSemantics sem =
+                    empire_detail::EvaluateWCResolutionSemantics(kPlayer, summary, pLeague, vActive[i].GetType(), origChoice, true);
                 Candidate c = MakeCandidate(iResID, LeagueHelpers::CHOICE_NONE, 0, -1, "PROPOSE_REPEAL");
-                c.feat[0] = 0.55f;
-                c.feat[3] = 0.75f;
-                c.feat[6] = 0.0f; // repeal
-                c.feat[8] = empire_detail::ClampF(static_cast<float>(static_cast<int>(vActive[i].GetType()) + 1) / 32.0f, 0.0f, 2.0f);
-                c.prior_score = 0.45f;
+                c.feat[0]  = empire_detail::ClampF(0.75f + 0.55f * sem.impact_on_us, 0.05f, 2.50f);
+                c.feat[1]  = empire_detail::ClampF(sem.impact_on_us, -1.5f, 1.5f);
+                c.feat[2]  = (sem.impact_on_us > 0.70f) ? 0.85f : 0.20f;
+                c.feat[3]  = 0.75f;
+                c.feat[4]  = sem.is_science_funding;
+                c.feat[5]  = sem.is_ideology_or_rel;
+                c.feat[6]  = 0.0f; // repeal
+                c.feat[7]  = sem.is_ban_or_embargo;
+                c.feat[8]  = empire_detail::ClampF(static_cast<float>(static_cast<int>(vActive[i].GetType()) + 1) / 32.0f, 0.0f, 2.0f);
+                c.feat[9]  = sem.target_is_us;
+                c.feat[10] = 1.0f;
+                c.feat[11] = sem.is_project_or_global;
+                c.feat[12] = 0.0f;
+                c.feat[13] = 1.0f; // repeal
+                c.feat[14] = 1.0f; // proposal phase
+                c.feat[15] = sem.is_host_or_wl ? 1.0f : 0.0f;
+                c.prior_score = c.feat[0];
                 cands.push_back(c);
             }
 
@@ -4614,51 +5503,47 @@ inline void RunVictoryAndMisc(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
                 const ResolutionDecisionTypes eDec = prop.GetVoterDecision()->GetType();
                 const std::vector<int> vChoices = pLeague->GetChoicesForDecision(eDec, ePlayer);
                 const bool isOwnProposal = (prop.GetProposalPlayer() == ePlayer);
+                const int propTargetChoice = (prop.GetProposerDecision() != NULL)
+                                                 ? prop.GetProposerDecision()->GetDecision()
+                                                 : LeagueHelpers::CHOICE_NONE;
+                const bool isPlayerVote = (eDec == RESOLUTION_DECISION_MAJOR_CIV_MEMBER ||
+                                           eDec == RESOLUTION_DECISION_ANY_MEMBER ||
+                                           eDec == RESOLUTION_DECISION_OTHER_MAJOR_CIV_MEMBER);
+                const float resIdNorm = empire_detail::ClampF(static_cast<float>(static_cast<int>(prop.GetType()) + 1) / 32.0f, 0.0f, 2.0f);
 
                 for (size_t j = 0; j < vChoices.size(); ++j) {
                     const int iChoice = vChoices[j];
-                    float val = 0.50f;
-                    if (eDec == RESOLUTION_DECISION_YES_OR_NO) {
-                        if (iChoice == LeagueHelpers::CHOICE_YES) {
-                            val = isOwnProposal ? 1.40f : 0.55f;
-                        } else {
-                            val = isOwnProposal ? 0.15f : 0.65f;
-                        }
-                    } else if (eDec == RESOLUTION_DECISION_MAJOR_CIV_MEMBER ||
-                               eDec == RESOLUTION_DECISION_ANY_MEMBER ||
-                               eDec == RESOLUTION_DECISION_OTHER_MAJOR_CIV_MEMBER) {
-                        if (iChoice == static_cast<int>(ePlayer)) {
-                            val = 2.50f;
-                        } else if (iChoice >= 0 && iChoice < MAX_MAJOR_CIVS) {
-                            // Never hand World Leader / Host votes to the rival closest to Diplomatic Victory!
-                            const int rawVotesForWL = GC.getGame().GetVotesNeededForDiploVictory();
-                            const PlayerTypes eChoice = static_cast<PlayerTypes>(iChoice);
-                            if (rawVotesForWL > 0 && pLeague->IsMember(eChoice)) {
-                                const int rVotes = pLeague->CalculateStartingVotesForMember(eChoice, false);
-                                const float rRatio = empire_detail::ClampF(
-                                    static_cast<float>(rVotes) / static_cast<float>(rawVotesForWL), 0.0f, 1.5f);
-                                val = 0.55f - 0.45f * rRatio;
-                            } else {
-                                val = 0.45f;
-                            }
-                        } else {
-                            val = 0.45f;
-                        }
+                    const int semChoice = isPlayerVote ? iChoice : propTargetChoice;
+                    const empire_detail::WCResolutionSemantics baseSem =
+                        empire_detail::EvaluateWCResolutionSemantics(kPlayer, summary, pLeague, prop.GetType(), semChoice, false);
+                    const float voteSign = (eDec == RESOLUTION_DECISION_YES_OR_NO)
+                                               ? ((iChoice == LeagueHelpers::CHOICE_YES) ? 1.0f : -1.0f)
+                                               : 1.0f;
+                    const float effImpact = empire_detail::ClampF(voteSign * baseSem.impact_on_us, -1.5f, 1.5f);
+                    float val = empire_detail::ClampF(0.75f + 0.55f * effImpact, 0.05f, 2.50f);
+                    if (isPlayerVote && iChoice == static_cast<int>(ePlayer)) {
+                        val = 2.50f;
                     }
 
-                    const float resIdNorm = empire_detail::ClampF(static_cast<float>(static_cast<int>(prop.GetType()) + 1) / 32.0f, 0.0f, 2.0f);
-                    const bool isPlayerVote = (eDec == RESOLUTION_DECISION_MAJOR_CIV_MEMBER ||
-                                               eDec == RESOLUTION_DECISION_ANY_MEMBER ||
-                                               eDec == RESOLUTION_DECISION_OTHER_MAJOR_CIV_MEMBER);
                     Candidate c = MakeCandidate(prop.GetID(), iChoice, 1, static_cast<int>(prop.GetType()),
                                                 "VOTE_ENACT");
                     c.feat[0]  = val;
-                    c.feat[2]  = ((isPlayerVote && iChoice == static_cast<int>(ePlayer)) || isOwnProposal) ? 0.90f : 0.20f;
+                    c.feat[1]  = effImpact;
+                    c.feat[2]  = ((isPlayerVote && iChoice == static_cast<int>(ePlayer)) ||
+                                  std::fabs(effImpact) >= 0.75f || isOwnProposal) ? 0.90f : 0.25f;
                     c.feat[3]  = 0.85f;
-                    c.feat[6]  = 1.0f;
+                    c.feat[4]  = voteSign * baseSem.is_science_funding;
+                    c.feat[5]  = voteSign * baseSem.is_ideology_or_rel;
+                    c.feat[6]  = 1.0f; // vote enact
+                    c.feat[7]  = voteSign * baseSem.is_ban_or_embargo;
                     c.feat[8]  = resIdNorm;
-                    c.feat[9]  = empire_detail::ClampF(static_cast<float>(iChoice + 1) / 32.0f, 0.0f, 2.0f);
+                    c.feat[9]  = baseSem.target_is_us;
                     c.feat[10] = 1.0f; // full vote bloc
+                    c.feat[11] = voteSign * baseSem.is_project_or_global;
+                    c.feat[12] = (eDec == RESOLUTION_DECISION_YES_OR_NO) ? voteSign : 0.0f;
+                    c.feat[13] = 0.0f; // enact
+                    c.feat[14] = 0.0f; // vote phase
+                    c.feat[15] = baseSem.is_host_or_wl ? 1.0f : 0.0f;
                     c.prior_score = val;
                     cands.push_back(c);
                     // Allow split-voting across multiple proposals when holding >= 4 votes!
@@ -4679,21 +5564,36 @@ inline void RunVictoryAndMisc(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
                 const ResolutionDecisionTypes eDec = prop.GetRepealDecision()->GetType();
                 const std::vector<int> vChoices = pLeague->GetChoicesForDecision(eDec, ePlayer);
                 const bool isOwnProposal = (prop.GetProposalPlayer() == ePlayer);
+                const int propTargetChoice = (prop.GetProposerDecision() != NULL)
+                                                 ? prop.GetProposerDecision()->GetDecision()
+                                                 : LeagueHelpers::CHOICE_NONE;
+                const empire_detail::WCResolutionSemantics baseSem =
+                    empire_detail::EvaluateWCResolutionSemantics(kPlayer, summary, pLeague, prop.GetType(), propTargetChoice, true);
+                const float resIdNorm = empire_detail::ClampF(static_cast<float>(static_cast<int>(prop.GetType()) + 1) / 32.0f, 0.0f, 2.0f);
 
                 for (size_t j = 0; j < vChoices.size(); ++j) {
                     const int iChoice = vChoices[j];
-                    const float val = (iChoice == LeagueHelpers::CHOICE_YES)
-                                          ? (isOwnProposal ? 1.35f : 0.55f)
-                                          : (isOwnProposal ? 0.20f : 0.60f);
+                    const float voteSign = (iChoice == LeagueHelpers::CHOICE_YES) ? 1.0f : -1.0f;
+                    const float effImpact = empire_detail::ClampF(voteSign * baseSem.impact_on_us, -1.5f, 1.5f);
+                    const float val = empire_detail::ClampF(0.75f + 0.55f * effImpact, 0.05f, 2.50f);
                     Candidate c = MakeCandidate(prop.GetTargetResolutionID(), iChoice, 2, static_cast<int>(prop.GetType()),
                                                 "VOTE_REPEAL");
                     c.feat[0]  = val;
-                    c.feat[2]  = isOwnProposal ? 0.80f : 0.20f;
+                    c.feat[1]  = effImpact;
+                    c.feat[2]  = (std::fabs(effImpact) >= 0.75f || isOwnProposal) ? 0.85f : 0.25f;
                     c.feat[3]  = 0.85f;
-                    c.feat[6]  = 0.5f;
-                    c.feat[8]  = empire_detail::ClampF(static_cast<float>(static_cast<int>(prop.GetType()) + 1) / 32.0f, 0.0f, 2.0f);
-                    c.feat[9]  = empire_detail::ClampF(static_cast<float>(iChoice + 1) / 32.0f, 0.0f, 2.0f);
+                    c.feat[4]  = voteSign * baseSem.is_science_funding;
+                    c.feat[5]  = voteSign * baseSem.is_ideology_or_rel;
+                    c.feat[6]  = 0.5f; // vote repeal
+                    c.feat[7]  = voteSign * baseSem.is_ban_or_embargo;
+                    c.feat[8]  = resIdNorm;
+                    c.feat[9]  = baseSem.target_is_us;
                     c.feat[10] = 1.0f;
+                    c.feat[11] = voteSign * baseSem.is_project_or_global;
+                    c.feat[12] = voteSign;
+                    c.feat[13] = 1.0f; // repeal
+                    c.feat[14] = 0.0f; // vote phase
+                    c.feat[15] = baseSem.is_host_or_wl ? 1.0f : 0.0f;
                     c.prior_score = val;
                     cands.push_back(c);
                     if (remVotes >= 4) {

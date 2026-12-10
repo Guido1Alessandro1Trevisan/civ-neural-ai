@@ -3994,21 +3994,104 @@ inline uint8_t InferCanonicalVerb(CivFC::Subsystem sub, const CivFC::Candidate& 
         return 51u; // LUXURY / OPEN_BORDERS / DOF / EMBASSY / RA / DEFENSIVE_PACT / BUY_OB
     }
     case CivFC::SUB_ESPIONAGE_CONGRESS: {
-        // P1-4 Fix: Semantic espionage & World Congress verbs instead of cityId % 4!
-        if (cand.id < 0 || std::strstr(cand.tag, "HOLD") != NULL) return 52u;
+        // Semantic espionage & World Congress verbs within [0..63] (NUM_VERBS=64 unchanged):
+        //   52 = HOLD / VOTE_ABSTAIN
+        //   53 = SPY_DEFEND / COUNTER
+        //   54 = SPY_FOREIGN_INTEL / SPY_RIG_CS / SPY_COUP
+        //   55 = SPY_DIPLOMAT
+        //    2 = WC_PROPOSE_ENACT
+        //    3 = WC_PROPOSE_REPEAL
+        //   60 = WC_VOTE_ENACT
+        //   61 = WC_VOTE_REPEAL
+        if (cand.id < 0 || std::strstr(cand.tag, "HOLD") != NULL || std::strstr(cand.tag, "ABSTAIN") != NULL) return 52u;
+        if (std::strstr(cand.tag, "VOTE_REPEAL") != NULL) return 61u;
+        if (std::strstr(cand.tag, "VOTE_ENACT") != NULL || std::strstr(cand.tag, "VOTE") != NULL) return 60u;
+        if (std::strstr(cand.tag, "PROPOSE_REPEAL") != NULL ||
+            (actorId >= 100 && actorId < 200 && cand.x == 0)) return 3u;
+        if (std::strstr(cand.tag, "PROPOSE_ENACT") != NULL ||
+            std::strstr(cand.tag, "RESOLUTION_") != NULL ||
+            (actorId >= 100 && actorId < 200 && cand.x == 1)) return 2u;
         if (std::strstr(cand.tag, "DEFEND") != NULL || std::strstr(cand.tag, "COUNTER") != NULL) return 53u;
-        if (std::strstr(cand.tag, "DIPLOMAT") != NULL || std::strstr(cand.tag, "WC_") != NULL || std::strstr(cand.tag, "VOTE") != NULL) return 55u;
+        if (std::strstr(cand.tag, "DIPLOMAT") != NULL || std::strstr(cand.tag, "WC_") != NULL) return 55u;
         return 54u; // SPY_FOREIGN_INTEL / SPY_RIG_CS / SPY_COUP
     }
     case CivFC::SUB_GREAT_PEOPLE: {
-        // P1-4 Fix: Semantic GP verbs instead of id % 4!
+        // Semantic GP verbs (56..59 preserved for audits/warm-start; exact active ability encoded in cand_feat[13..15]):
         if (cand.id == 19) return 56u; // GP_SKIP
         if (cand.id == 18) return 57u; // GP_MOVE_GOAL
         if (cand.id == 17) return 58u; // GP_BUILD_IMP (Academy / Citadel / Holy Site / Customs House)
-        return 59u;                    // GP active ability (Bulb / Hurry / Culture Bomb / Trade Mission / Found Religion / SS Part!)
+        return 59u;                    // GP active ability (disambiguated in EnrichCanonicalCandidateFeats)
     }
     default:
         return static_cast<uint8_t>((static_cast<int>(sub) * 4) % NUM_VERBS);
+    }
+}
+
+// Disambiguate colliding action subtypes inside existing cand_feat[16] without altering NUM_VERBS=64
+// or breaking fc_subsystem_audit.py canonical verb buckets (48..51 for Diplo, 56..59 for GP):
+//   - SUB_DIPLOMACY_PROACTIVE: separates all 7 cooperative deals (Lux Swap/Sell/Buy, Mutual OB, DoF,
+//     Embassy, Research Agreement, Defensive Pact, 1-way OB Buy) & 3 hostile actions (DOW, Denounce,
+//     Bribe War) in cand_feat[14..15] (formerly redundant rival numCities/metTurns already on TOK_OPP_CIV).
+//   - SUB_GREAT_PEOPLE: separates all 16 GP active abilities in previously-zero cand_feat[13..15].
+inline void EnrichCanonicalCandidateFeats(CivFC::Subsystem sub,
+                                          const CivFC::Candidate& cand,
+                                          float outFeat[D_CAND]) {
+    if (cand.tag[0] == '\0') return;
+    if (sub == CivFC::SUB_DIPLOMACY_PROACTIVE) {
+        if (std::strncmp(cand.tag, "cs_", 3) == 0) {
+            // City-State diplomacy: distinct code in [14..15] for Wait / Pledge / Gift tier / Peace / Tribute
+            if (cand.id == 0)      { outFeat[14] =  0.00f; outFeat[15] =  0.00f; } // CS_WAIT
+            else if (cand.id == 1) { outFeat[14] =  0.25f; outFeat[15] =  0.50f; } // CS_PLEDGE
+            else if (cand.id == 2) { outFeat[14] =  0.50f; outFeat[15] =  0.25f; } // CS_GIFT_250
+            else if (cand.id == 3) { outFeat[14] =  0.75f; outFeat[15] =  0.50f; } // CS_GIFT_500
+            else if (cand.id == 4) { outFeat[14] =  1.00f; outFeat[15] =  1.00f; } // CS_GIFT_1000
+            else if (cand.id == 5) { outFeat[14] =  0.10f; outFeat[15] =  0.75f; } // CS_MAKE_PEACE
+            else if (cand.id == 6) { outFeat[14] = -1.00f; outFeat[15] = -1.00f; } // CS_DEMAND_TRIBUTE
+            return;
+        }
+        if (std::strstr(cand.tag, "incoming") != NULL ||
+            std::strstr(cand.tag, "reject") != NULL ||
+            std::strstr(cand.tag, "accept") != NULL) {
+            return; // Incoming deal already encodes exact deal items
+        }
+        switch (cand.id) {
+        case 0:  outFeat[14] =  0.00f; outFeat[15] =  0.00f; break; // DIPLO_WAIT
+        case 1:  outFeat[14] =  0.10f; outFeat[15] = (cand.x != 0) ? -0.25f : 0.50f; break; // PAID vs WHITE PEACE
+        case 2:  outFeat[14] = -1.00f; outFeat[15] =  1.00f; break; // DIPLO_DECLARE_WAR
+        case 3:  outFeat[14] =  0.20f;
+                 outFeat[15] = (std::strstr(cand.tag, "swap") != NULL) ? 1.00f
+                             : ((std::strstr(cand.tag, "sell") != NULL) ? 0.50f : -0.50f);
+                 break;                                             // DIPLO_LUX_SWAP / SELL / BUY
+        case 4:  outFeat[14] =  0.40f; outFeat[15] =  0.25f; break; // DIPLO_OPEN_BORDERS (mutual)
+        case 5:  outFeat[14] = -0.50f; outFeat[15] =  0.00f; break; // DIPLO_DENOUNCE
+        case 6:  outFeat[14] = -0.75f; outFeat[15] = -1.00f; break; // DIPLO_BRIBE_WAR (3rd-party)
+        case 7:  outFeat[14] =  0.60f; outFeat[15] =  0.75f; break; // DIPLO_PROPOSE_DOF
+        case 8:  outFeat[14] =  0.50f; outFeat[15] =  0.50f; break; // DIPLO_PROPOSE_EMBASSY
+        case 9:  outFeat[14] =  1.00f; outFeat[15] =  1.00f; break; // DIPLO_RESEARCH_AGREEMENT
+        case 10: outFeat[14] =  0.80f; outFeat[15] = -0.25f; break; // DIPLO_DEFENSIVE_PACT
+        case 11: outFeat[14] =  0.30f; outFeat[15] = -0.75f; break; // DIPLO_BUY_ONEWAY_OPEN_BORDERS
+        default: break;
+        }
+    } else if (sub == CivFC::SUB_GREAT_PEOPLE) {
+        if (std::strcmp(cand.tag, "GP_SPACESHIP") == 0)          { outFeat[13] =  1.00f; outFeat[14] =  1.00f; outFeat[15] =  1.00f; }
+        else if (std::strcmp(cand.tag, "GP_DISCOVER") == 0)      { outFeat[13] =  1.00f; outFeat[14] =  0.50f; outFeat[15] =  0.00f; }
+        else if (std::strcmp(cand.tag, "GP_HURRY") == 0)         { outFeat[13] =  0.80f; outFeat[14] =  0.50f; outFeat[15] =  0.50f; }
+        else if (std::strcmp(cand.tag, "GP_FOUND_RELIGION") == 0){ outFeat[13] =  0.00f; outFeat[14] =  1.00f; outFeat[15] =  1.00f; }
+        else if (std::strcmp(cand.tag, "GP_ENHANCE_RELIGION") == 0){ outFeat[13] = 0.00f; outFeat[14] =  1.00f; outFeat[15] =  0.50f; }
+        else if (std::strcmp(cand.tag, "GP_SPREAD_RELIGION") == 0){ outFeat[13] =  0.00f; outFeat[14] =  0.75f; outFeat[15] =  0.25f; }
+        else if (std::strcmp(cand.tag, "GP_REMOVE_HERESY") == 0) { outFeat[13] =  0.00f; outFeat[14] =  0.50f; outFeat[15] = -0.50f; }
+        else if (std::strcmp(cand.tag, "GP_GREAT_WORK") == 0)    { outFeat[13] =  0.50f; outFeat[14] =  0.00f; outFeat[15] =  1.00f; }
+        else if (std::strcmp(cand.tag, "GP_GOLDEN_AGE") == 0)    { outFeat[13] =  0.50f; outFeat[14] =  0.25f; outFeat[15] =  0.50f; }
+        else if (std::strcmp(cand.tag, "GP_GIVE_POLICIES") == 0) { outFeat[13] =  0.75f; outFeat[14] =  0.00f; outFeat[15] =  0.75f; }
+        else if (std::strcmp(cand.tag, "GP_BLAST_TOURISM") == 0) { outFeat[13] =  0.50f; outFeat[14] = -0.25f; outFeat[15] =  1.00f; }
+        else if (std::strcmp(cand.tag, "GP_TRADE_MISSION") == 0) { outFeat[13] =  0.25f; outFeat[14] =  0.50f; outFeat[15] = -0.25f; }
+        else if (std::strcmp(cand.tag, "GP_BUY_CITY_STATE") == 0){ outFeat[13] =  0.25f; outFeat[14] =  0.75f; outFeat[15] = -0.50f; }
+        else if (std::strcmp(cand.tag, "GP_REPAIR_FLEET") == 0)  { outFeat[13] = -0.50f; outFeat[14] =  0.50f; outFeat[15] =  0.00f; }
+        else if (std::strcmp(cand.tag, "GP_FREE_LUXURY") == 0)   { outFeat[13] =  0.25f; outFeat[14] =  0.25f; outFeat[15] = -0.25f; }
+        else if (std::strcmp(cand.tag, "GP_EXOTIC_GOODS") == 0)  { outFeat[13] =  0.25f; outFeat[14] =  0.00f; outFeat[15] = -0.50f; }
+        else if (cand.id == 17)                                  { outFeat[13] =  0.60f; outFeat[14] = -0.50f; outFeat[15] =  0.00f; } // GP_BUILD_IMP
+        else if (cand.id == 18)                                  { outFeat[13] = -0.25f; outFeat[14] =  0.00f; outFeat[15] =  0.00f; } // GP_MOVE_GOAL
+        else if (cand.id == 19)                                  { outFeat[13] = -1.00f; outFeat[14] =  0.00f; outFeat[15] =  0.00f; } // GP_SKIP
     }
 }
 
@@ -4519,6 +4602,7 @@ public:
             for (int f = 0; f < D_CAND; ++f) {
                 act.cand_feat[k][f] = CivFC::detail::SanitizeFloat(c.feat[f]);
             }
+            EnrichCanonicalCandidateFeats(ctx.sub, c, act.cand_feat[k]);
             act.cand_verb[k] = InferCanonicalVerb(ctx.sub, c, ctx.actor_id);
             int16_t cq = NON_SPATIAL_COORD, cr = NON_SPATIAL_COORD;
             if (IsSpatialCandidate(ctx.sub, c)) {
@@ -4839,10 +4923,15 @@ struct ScoredSiteSlot {
     float         food;
     float         prod;
     int           lux_count;
+    int           unique_lux_count;
+    int           dup_lux_count;
     int           strat_count;
     bool          fresh_water;
     bool          coastal;
     bool          hill;
+    bool          on_river;
+    bool          adj_mountain;
+    bool          has_nat_wonder;
     int           dist_cap;
     int           dist_enemy;
 };
@@ -5113,6 +5202,7 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         PlayerTypes pid;
         int         dist_cap;
         int         influence;
+        int         ally_thresh;
         int         gap_to_ally;
         bool        is_ally;
         bool        has_rival_ally;
@@ -5136,13 +5226,14 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         const int allyThresh = pMinorAI->GetAlliesThreshold(ePlayer);
         const int rivalInf = hasMetRivalAlly ? pMinorAI->GetEffectiveFriendshipWithMajor(eAlly) : allyThresh;
         const int myInf = pMinorAI->GetEffectiveFriendshipWithMajor(ePlayer);
-        const int gap = std::max(0, std::max(allyThresh, rivalInf + 1) - myInf);
+        const int gap = isOurAlly ? 0 : std::max(0, std::max(allyThresh, rivalInf + 1) - myInf);
         MetCS m;
         m.pid              = eMinor;
         m.dist_cap         = (pMCap != NULL && pMCap->plot() != NULL && pMCap->plot()->isRevealed(eTeam))
                                  ? engine_detail::SafePlotDist(pMCap->plot(), pCapPlot)
                                  : 50;
         m.influence        = myInf;
+        m.ally_thresh      = allyThresh;
         m.gap_to_ally      = gap;
         m.is_ally          = isOurAlly;
         m.has_rival_ally   = hasMetRivalAlly;
@@ -5274,6 +5365,18 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
             int chosen = 0;
             if (pCapPlot != NULL) {
                 std::vector<engine_detail::ScoredSiteSlot> sites;
+                // Precompute player's currently owned/imported luxury resources so Rings 1-3 distinguish unique vs duplicate luxuries.
+                bool ownHasLux[128];
+                std::memset(ownHasLux, 0, sizeof(ownHasLux));
+                const int nResAllSites = std::min(128, GC.getNumResourceInfos());
+                for (int ri = 0; ri < nResAllSites; ++ri) {
+                    const ResourceTypes eR = static_cast<ResourceTypes>(ri);
+                    const CvResourceInfo* pR = GC.getResourceInfo(eR);
+                    if (pR != NULL && pR->getResourceUsage() == RESOURCEUSAGE_LUXURY &&
+                        kPlayer.getNumResourceTotal(eR, true) > 0) {
+                        ownHasLux[ri] = true;
+                    }
+                }
                 const int capX = pCapPlot->getX();
                 const int capY = pCapPlot->getY();
                 const int nPlots = kMap.numPlots();
@@ -5285,16 +5388,21 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
                         (pPlot->isOwned() && pPlot->getOwner() != ePlayer)) continue;
                     const int dCap = plotDistance(capX, capY, pPlot->getX(), pPlot->getY());
                     if (dCap < 4 || dCap > 26) continue;
-                    // Agent C #5 Fix: Strict revealed-only 3-tile city check (NEVER call remote canFoundCity() radar through fog!)
+                    // Strict revealed-only Ring 1-3 scan: checks min city distance AND scores all 36 Ring 1-3 workable hexes!
                     bool tooCloseRev = false;
                     bool allRing3Rev = true;
+                    float food = 0.0f, prod = 0.0f;
+                    int lux = 0, uniqueLux = 0, dupLux = 0, strat = 0;
+                    bool adjMountain = false, hasNatWonder = false;
+                    bool seenSiteLux[128];
+                    std::memset(seenSiteLux, 0, sizeof(seenSiteLux));
                     const int plotArea = pPlot->getArea();
                     for (int sx = -3; sx <= 3 && !tooCloseRev; ++sx) {
                         for (int sy = -3; sy <= 3 && !tooCloseRev; ++sy) {
                             const CvPlot* pNbr = plotXYWithRangeCheck(pPlot->getX(), pPlot->getY(), sx, sy, 3);
                             if (pNbr == NULL) continue;
                             const int nd = plotDistance(pPlot->getX(), pPlot->getY(), pNbr->getX(), pNbr->getY());
-                            if (nd > 3) continue;
+                            if (nd <= 0 || nd > 3) continue;
                             if (!pNbr->isRevealed(eTeam)) {
                                 allRing3Rev = false;
                                 continue;
@@ -5303,6 +5411,42 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
                                 const int minDist = (pNbr->getArea() == plotArea) ? 3 : 2;
                                 if (nd <= minDist) {
                                     tooCloseRev = true;
+                                    break;
+                                }
+                            }
+                            // Adjacent Mountain enables Observatory (+50% Science) even if impassable!
+                            if (nd == 1 && pNbr->isMountain() && !pNbr->IsNaturalWonder()) {
+                                adjMountain = true;
+                            }
+                            if (pNbr->isOwned() && pNbr->getOwner() != ePlayer) continue;
+                            if (pNbr->IsNaturalWonder()) {
+                                hasNatWonder = true;
+                            }
+                            if (!pNbr->isMountain() || pNbr->IsNaturalWonder()) {
+                                const float ringW = (nd == 1) ? 1.0f : ((nd == 2) ? 0.65f : 0.35f);
+                                food += ringW * static_cast<float>(pNbr->getYield(YIELD_FOOD));
+                                prod += ringW * static_cast<float>(pNbr->getYield(YIELD_PRODUCTION));
+                            }
+                            const ResourceTypes eRes = pNbr->getResourceType(eTeam);
+                            if (eRes != NO_RESOURCE) {
+                                const CvResourceInfo* pRes = GC.getResourceInfo(eRes);
+                                if (pRes != NULL) {
+                                    const int rIdx = static_cast<int>(eRes);
+                                    if (pRes->getResourceUsage() == RESOURCEUSAGE_LUXURY) {
+                                        ++lux;
+                                        if (rIdx >= 0 && rIdx < 128) {
+                                            if (!ownHasLux[rIdx] && !seenSiteLux[rIdx]) {
+                                                ++uniqueLux;
+                                                seenSiteLux[rIdx] = true;
+                                            } else {
+                                                ++dupLux;
+                                            }
+                                        } else {
+                                            ++uniqueLux;
+                                        }
+                                    } else if (pRes->getResourceUsage() == RESOURCEUSAGE_STRATEGIC) {
+                                        ++strat;
+                                    }
                                 }
                             }
                         }
@@ -5310,46 +5454,40 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
                     if (tooCloseRev) continue;
                     if (allRing3Rev && !kPlayer.canFoundCity(pPlot->getX(), pPlot->getY())) continue;
 
-                    float food = 0.0f, prod = 0.0f;
-                    int lux = 0, strat = 0;
-                    for (int dir = 0; dir < NUM_DIRECTION_TYPES; ++dir) {
-                        CvPlot* pAdj = plotDirection(pPlot->getX(), pPlot->getY(), static_cast<DirectionTypes>(dir));
-                        if (pAdj == NULL || !pAdj->isRevealed(eTeam)) continue;
-                        food += static_cast<float>(pAdj->getYield(YIELD_FOOD));
-                        prod += static_cast<float>(pAdj->getYield(YIELD_PRODUCTION));
-                        const ResourceTypes eRes = pAdj->getResourceType(eTeam);
-                        if (eRes != NO_RESOURCE) {
-                            const CvResourceInfo* pRes = GC.getResourceInfo(eRes);
-                            if (pRes != NULL) {
-                                if (pRes->getResourceUsage() == RESOURCEUSAGE_LUXURY) ++lux;
-                                else if (pRes->getResourceUsage() == RESOURCEUSAGE_STRATEGIC) ++strat;
-                            }
-                        }
-                    }
                     const bool fresh = pPlot->isFreshWater();
                     const bool coast = pPlot->isCoastalLand();
                     const bool hill  = pPlot->isHills();
+                    const bool river = pPlot->isRiverSide();
                     int distEnemy = 30;
                     for (size_t ei = 0; ei < enemyCities.size(); ++ei) {
                         const int de = engine_detail::SafePlotDist(pPlot, enemyCities[ei].city->plot());
                         if (de < distEnemy) distEnemy = de;
                     }
-                    const float score = food + 1.1f * prod + 6.0f * static_cast<float>(lux) +
+                    const float score = food + 1.1f * prod +
+                                        9.0f * static_cast<float>(uniqueLux) +
+                                        3.0f * static_cast<float>(dupLux) +
                                         3.0f * static_cast<float>(strat) +
-                                        (fresh ? 4.0f : 0.0f) + (coast ? 2.0f : 0.0f) + (hill ? 2.5f : 0.0f) -
+                                        (fresh ? 4.0f : 0.0f) + (coast ? 2.5f : 0.0f) +
+                                        (hill ? 2.5f : 0.0f) + (river ? 1.5f : 0.0f) +
+                                        (adjMountain ? 5.0f : 0.0f) + (hasNatWonder ? 8.0f : 0.0f) -
                                         0.5f * static_cast<float>(dCap);
                     engine_detail::ScoredSiteSlot ss;
-                    ss.plot        = pPlot;
-                    ss.score       = score;
-                    ss.food        = food;
-                    ss.prod        = prod;
-                    ss.lux_count   = lux;
-                    ss.strat_count = strat;
-                    ss.fresh_water = fresh;
-                    ss.coastal     = coast;
-                    ss.hill        = hill;
-                    ss.dist_cap    = dCap;
-                    ss.dist_enemy  = distEnemy;
+                    ss.plot             = pPlot;
+                    ss.score            = score;
+                    ss.food             = food;
+                    ss.prod             = prod;
+                    ss.lux_count        = lux;
+                    ss.unique_lux_count = uniqueLux;
+                    ss.dup_lux_count    = dupLux;
+                    ss.strat_count      = strat;
+                    ss.fresh_water      = fresh;
+                    ss.coastal          = coast;
+                    ss.hill             = hill;
+                    ss.on_river         = river;
+                    ss.adj_mountain     = adjMountain;
+                    ss.has_nat_wonder   = hasNatWonder;
+                    ss.dist_cap         = dCap;
+                    ss.dist_enemy       = distEnemy;
                     sites.push_back(ss);
                 }
                 std::sort(sites.begin(), sites.end(),
@@ -5372,16 +5510,21 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
                                   scSites.hex_qr[chosen][0], scSites.hex_qr[chosen][1]);
                     float* f = scSites.feat[chosen];
                     std::memset(f, 0, static_cast<size_t>(D_W) * sizeof(float));
-                    f[0] = detail::ClampF(sites[i].food / 20.0f, 0.0f, 2.0f);
-                    f[1] = detail::ClampF(sites[i].prod / 15.0f, 0.0f, 2.0f);
-                    f[2] = detail::ClampF(static_cast<float>(sites[i].lux_count) / 3.0f, 0.0f, 2.0f);
-                    f[3] = detail::ClampF(static_cast<float>(sites[i].strat_count) / 3.0f, 0.0f, 2.0f);
-                    f[4] = sites[i].fresh_water ? 1.0f : 0.0f;
-                    f[5] = sites[i].coastal ? 1.0f : 0.0f;
-                    f[6] = sites[i].hill ? 1.0f : 0.0f;
-                    f[7] = detail::ClampF(static_cast<float>(sites[i].dist_cap) / 20.0f, 0.0f, 2.0f);
-                    f[8] = detail::ClampF(static_cast<float>(sites[i].dist_enemy) / 25.0f, 0.0f, 2.0f);
-                    f[9] = detail::ClampF(sites[i].score / 40.0f, 0.0f, 2.0f);
+                    f[0]  = detail::ClampF(sites[i].food / 35.0f, 0.0f, 2.5f);
+                    f[1]  = detail::ClampF(sites[i].prod / 25.0f, 0.0f, 2.5f);
+                    f[2]  = detail::ClampF(static_cast<float>(sites[i].unique_lux_count) / 3.0f, 0.0f, 2.0f);
+                    f[3]  = detail::ClampF(static_cast<float>(sites[i].strat_count) / 3.0f, 0.0f, 2.0f);
+                    f[4]  = sites[i].fresh_water ? 1.0f : 0.0f;
+                    f[5]  = sites[i].coastal ? 1.0f : 0.0f;
+                    f[6]  = sites[i].hill ? 1.0f : 0.0f;
+                    f[7]  = detail::ClampF(static_cast<float>(sites[i].dist_cap) / 20.0f, 0.0f, 2.0f);
+                    f[8]  = detail::ClampF(static_cast<float>(sites[i].dist_enemy) / 25.0f, 0.0f, 2.0f);
+                    f[9]  = detail::ClampF(sites[i].score / 60.0f, 0.0f, 2.5f);
+                    f[10] = detail::ClampF(static_cast<float>(sites[i].dup_lux_count) / 3.0f, 0.0f, 2.0f);
+                    f[11] = sites[i].adj_mountain ? 1.0f : 0.0f;
+                    f[12] = sites[i].has_nat_wonder ? 1.0f : 0.0f;
+                    f[13] = sites[i].on_river ? 1.0f : 0.0f;
+                    f[14] = detail::ClampF(static_cast<float>(sites[i].lux_count) / 4.0f, 0.0f, 2.0f);
                     ++chosen;
                 }
             }
@@ -5421,9 +5564,15 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         const float hpRatio = detail::ClampF(static_cast<float>(maxHp - pCity->getDamage()) / static_cast<float>(maxHp), 0.0f, 1.0f);
         const int distCap = engine_detail::SafePlotDist(pCity->plot(), pCapPlot);
 
+        const float netFood = static_cast<float>(pCity->getYieldRateTimes100(YIELD_FOOD, false, false, false)) / 100.0f;
+        const bool needsCourthouse = (pCity->IsOccupied() && !pCity->IsNoOccupiedUnhappiness());
+        const int numCityBldgs = (pCity->GetCityBuildings() != NULL) ? std::max(0, pCity->GetCityBuildings()->GetNumBuildings()) : 0;
+        const int totSpecs = (pCity->GetCityCitizens() != NULL) ? std::max(0, pCity->GetCityCitizens()->GetTotalSpecialistCount()) : 0;
+
         float* f = out.feat[slot];
         f[0]  = detail::Log1pNorm(static_cast<float>(pCity->getPopulation()), 3.5f);
-        f[1]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getYieldRateTimes100(YIELD_FOOD) / 100)), 4.0f);
+        // Signed Log1pNorm so negative YIELD_FOOD (starvation!) is strictly visible (< 0.0f)!
+        f[1]  = (netFood >= 0.0f) ? detail::Log1pNorm(netFood, 4.0f) : -detail::Log1pNorm(-netFood, 4.0f);
         f[2]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getYieldRateTimes100(YIELD_PRODUCTION) / 100)), 4.5f);
         f[3]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getYieldRateTimes100(YIELD_GOLD) / 100)), 4.5f);
         f[4]  = detail::Log1pNorm(static_cast<float>(std::max(0, pCity->getYieldRateTimes100(YIELD_SCIENCE) / 100)), 4.5f);
@@ -5434,7 +5583,7 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         f[9]  = detail::ClampF(static_cast<float>(distCap) / 30.0f, 0.0f, 2.0f);
         f[10] = pCity->isCoastal() ? 1.0f : 0.0f;
         f[11] = pCity->isCapital() ? 1.0f : 0.0f;
-        f[12] = pCity->IsPuppet() ? 1.0f : 0.0f;
+        f[12] = pCity->IsPuppet() ? 1.0f : (needsCourthouse ? -1.0f : 0.0f);
         f[13] = (pCity->getProductionUnit() != NO_UNIT) ? 1.0f : 0.0f;
         f[14] = (pCity->getProductionBuilding() != NO_BUILDING) ? 1.0f : 0.0f;
         f[15] = (pCity->getProductionProject() != NO_PROJECT) ? 1.0f : 0.0f;
@@ -5442,6 +5591,12 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         f[17] = detail::ClampF(static_cast<float>(pCity->getDamageTakenLastTurn()) / static_cast<float>(maxHp), 0.0f, 1.0f);
         f[18] = (pCity->GetGarrisonedUnit() != NULL) ? 1.0f : 0.0f;
         f[19] = (pCity->getOrderQueueLength() == 0) ? 1.0f : 0.0f;
+        // Surface city-connection, occupied/resistance, building depth & specialist ratio in f[20..23]
+        // (Capital slot keeps ComputeV24RivalObsFeatures override below when CIV5_FC_V24_RIVAL_OBS=1).
+        f[20] = pCity->IsRouteToCapitalConnected() ? 1.0f : 0.0f;
+        f[21] = needsCourthouse ? 1.0f : (pCity->IsResistance() ? 0.5f : 0.0f);
+        f[22] = detail::Log1pNorm(static_cast<float>(numCityBldgs), 3.0f);
+        f[23] = detail::ClampF(static_cast<float>(totSpecs) / static_cast<float>(std::max(1, pCity->getPopulation())), 0.0f, 1.0f);
     }
 
     // V24 Strict-FoW Own-Aluminum & Global Rival-Victory Urgency (gated by CIV5_FC_V24_RIVAL_OBS=1).
@@ -5588,8 +5743,15 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
                                                        static_cast<float>(std::max(1, aliveMajors - 1)),
                                                    0.0f, 1.0f)
                                   : 0.0f;
+        const int rivalInfLevelOnUs = (kOther.GetCulture() != NULL)
+                                          ? std::max(0, static_cast<int>(kOther.GetCulture()->GetInfluenceLevel(ePlayer)))
+                                          : 0;
+        const float rivalInfOnUsNorm = detail::ClampF(static_cast<float>(rivalInfLevelOnUs) / 4.0f, 0.0f, 1.25f);
+        const float rivalTourismLog = (kOther.GetCulture() != NULL)
+                                          ? detail::Log1pNorm(static_cast<float>(std::max(0, kOther.GetCulture()->GetTourism())), 6.0f)
+                                          : 0.0f;
         const float wcRatio = (diploVicEnabled && pActiveLeague != NULL) ? oppWCRatio[pid] : 0.0f;
-        const bool isVicThreat = (ssParts >= 2 || (isUN && wcRatio >= 0.70f) || infFrac >= 0.60f);
+        const bool isVicThreat = (ssParts >= 1 || hasApollo || wcRatio >= 0.50f || infFrac >= 0.30f || rivalInfLevelOnUs >= 3);
 
         const float rawTheirOverMy = static_cast<float>(std::max(1, kOther.GetMilitaryMight())) / myMilF;
         const float coarseMilTier =
@@ -5604,6 +5766,21 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
                                        ? (pOtherDiplo->IsDoFAccepted(ePlayer) ? 1.0f
                                           : (pOtherDiplo->IsDenouncedPlayer(ePlayer) ? -1.0f : 0.0f))
                                        : 0.0f;
+        // Public diplomatic attitude (STRICT FoW: GetSurfaceApproach hides deceptive war plans, matching human Diplomacy UI).
+        float publicAttitude = 0.0f;
+        if (atWar) {
+            publicAttitude = -1.0f;
+        } else if (pOtherDiplo != NULL) {
+            const CivApproachTypes eSurfApp = pOtherDiplo->GetSurfaceApproach(ePlayer);
+            switch (eSurfApp) {
+            case CIV_APPROACH_WAR:      publicAttitude = -1.00f; break;
+            case CIV_APPROACH_HOSTILE:  publicAttitude = -0.75f; break;
+            case CIV_APPROACH_GUARDED:  publicAttitude = -0.35f; break;
+            case CIV_APPROACH_AFRAID:   publicAttitude =  0.35f; break;
+            case CIV_APPROACH_FRIENDLY: publicAttitude =  1.00f; break;
+            default:                    publicAttitude =  0.00f; break;
+            }
+        }
 
         float* f = out.feat[slot];
         f[0]  = 1.0f;
@@ -5620,14 +5797,19 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         f[11] = static_cast<float>(pid) / 16.0f;
         f[12] = detail::ClampF(static_cast<float>(ssParts) / 6.0f, 0.0f, 1.5f);
         f[13] = hasApollo ? 1.0f : 0.0f;
-        f[14] = (infFrac >= 0.40f) ? infFrac : 0.0f;
-        f[15] = (isUN && wcRatio >= 0.50f) ? wcRatio : 0.0f;
+        // Continuous rival Culture & Diplo threat (no 40% / UN-already-live blackout!).
+        f[14] = infFrac;
+        f[15] = wcRatio;
         f[16] = diploRelSign;
         f[17] = wlUrgency;
         f[18] = isVicThreat ? 1.0f : 0.0f;
         f[19] = (oppOrigCaps[pid] > 1)
                     ? detail::ClampF(static_cast<float>(oppOrigCaps[pid] - 1) / static_cast<float>(std::max(1, totalOrigMajors)), 0.0f, 1.0f)
                     : 0.0f;
+        f[20] = publicAttitude;    // Hostile(-0.75) / Guarded(-0.35) / Neutral(0) / Afraid(+0.35) / Friendly(+1.0)
+        f[21] = rivalInfOnUsNorm;  // Early rival cultural influence level on us (Exotic=0.25 .. Dominant=1.25)
+        f[22] = rivalTourismLog;   // Early rival Tourism output
+        f[23] = detail::ClampF(static_cast<float>(oppMetCSAllies[pid]) / 8.0f, 0.0f, 2.0f); // Rival met CS allies
     }
 
     // Write Met City-States (STRICT FoW)
@@ -5655,10 +5837,11 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         f[4]  = atWar ? 1.0f : 0.0f;
         f[5]  = detail::ClampF(static_cast<float>(mc.dist_cap) / 30.0f, 0.0f, 2.0f);
         f[6]  = pMinorAI->IsPlayerHasOpenBorders(ePlayer) ? 1.0f : 0.0f;
+        // Always expose CS ally gap & rival WC ratio (no longer hidden until pivotal_wl_swing!).
+        f[8]  = mc.has_rival_ally ? mc.rival_wc_ratio : 0.0f;
+        f[9]  = mc.is_ally ? 0.0f : detail::ClampF(static_cast<float>(mc.gap_to_ally) / 100.0f, 0.0f, 3.0f);
         if (mc.pivotal_wl_swing) {
             f[7]  = 1.0f;
-            f[8]  = mc.rival_wc_ratio;
-            f[9]  = detail::ClampF(static_cast<float>(mc.gap_to_ally) / 100.0f, 0.0f, 3.0f);
             f[10] = wlUrgency;
             f[11] = 1.0f;
         }
@@ -5683,6 +5866,10 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
             f[12] = detail::ClampF(static_cast<float>(qCnt) / 4.0f, 0.0f, 2.0f);
             f[13] = hasActionableQ ? 1.0f : 0.0f;
         }
+        f[14] = mc.has_rival_ally ? 1.0f : 0.0f;
+        f[15] = mc.is_ally
+                    ? detail::ClampF(static_cast<float>(std::max(0, mc.influence - mc.ally_thresh)) / 100.0f, 0.0f, 3.0f)
+                    : 0.0f;
     }
 
     // Write Own Units + optional [OVF_OWN]

@@ -716,11 +716,15 @@ inline void RunFullControlTurnPost(CvPlayer& kPlayer) {
 inline void RunFullControlConquerCity(CvPlayer& kPlayer, CvCity* pCity, bool bGift, bool bAllowSphereRemoval) {
     const PlayerTypes ePlayer = kPlayer.GetID();
     if (!IsFullControlSeat(ePlayer) || !kPlayer.isAlive() || !kPlayer.isMajorCiv() || pCity == NULL) return;
+    if (!CivFC::GetConfig().IsSubsystemEnabled(CivFC::SUB_CITY_CONQUEST)) return;
     OwnershipAudit& audit = OwnershipAudit::Instance();
     audit.SetCurrentTurn(GC.getGame().getGameTurn());
     RefreshWorldSnapshotAndEncode(kPlayer, false, true);
     IPlayerBrain& brain = GetActiveBrain();
     HandleConqueredCity(kPlayer, pCity, bGift, bAllowSphereRemoval, brain, audit);
+    CivFCNet::FullControlNetRuntime::Instance()
+        .SeatCache(static_cast<int>(ePlayer))
+        .MarkDirty(CivFCNet::DIRTY_CITY_MUTATION);
 }
 
 inline bool EvaluateIncomingDealFC(CvPlayer& kPlayer, PlayerTypes eFromPlayer, CvDeal* pDeal) {

@@ -354,6 +354,54 @@ inline TechTypes GetRocketryTechType() {
     return (s_rockTechIdx >= 0) ? static_cast<TechTypes>(s_rockTechIdx) : NO_TECH;
 }
 
+inline FeatureTypes GetJungleFeatureType() {
+    static int s_idx = -2;
+    if (s_idx == -2) s_idx = GC.getInfoTypeForString("FEATURE_JUNGLE");
+    return (s_idx >= 0) ? static_cast<FeatureTypes>(s_idx) : NO_FEATURE;
+}
+
+inline FeatureTypes GetMarshFeatureType() {
+    static int s_idx = -2;
+    if (s_idx == -2) s_idx = GC.getInfoTypeForString("FEATURE_MARSH");
+    return (s_idx >= 0) ? static_cast<FeatureTypes>(s_idx) : NO_FEATURE;
+}
+
+inline FeatureTypes GetForestFeatureType() {
+    static int s_idx = -2;
+    if (s_idx == -2) s_idx = GC.getInfoTypeForString("FEATURE_FOREST");
+    return (s_idx >= 0) ? static_cast<FeatureTypes>(s_idx) : NO_FEATURE;
+}
+
+inline TerrainTypes GetGrassTerrainType() {
+    static int s_idx = -2;
+    if (s_idx == -2) s_idx = GC.getInfoTypeForString("TERRAIN_GRASS");
+    return (s_idx >= 0) ? static_cast<TerrainTypes>(s_idx) : NO_TERRAIN;
+}
+
+inline TerrainTypes GetPlainsTerrainType() {
+    static int s_idx = -2;
+    if (s_idx == -2) s_idx = GC.getInfoTypeForString("TERRAIN_PLAINS");
+    return (s_idx >= 0) ? static_cast<TerrainTypes>(s_idx) : NO_TERRAIN;
+}
+
+inline TerrainTypes GetDesertTerrainType() {
+    static int s_idx = -2;
+    if (s_idx == -2) s_idx = GC.getInfoTypeForString("TERRAIN_DESERT");
+    return (s_idx >= 0) ? static_cast<TerrainTypes>(s_idx) : NO_TERRAIN;
+}
+
+inline TerrainTypes GetTundraTerrainType() {
+    static int s_idx = -2;
+    if (s_idx == -2) s_idx = GC.getInfoTypeForString("TERRAIN_TUNDRA");
+    return (s_idx >= 0) ? static_cast<TerrainTypes>(s_idx) : NO_TERRAIN;
+}
+
+inline TerrainTypes GetSnowTerrainType() {
+    static int s_idx = -2;
+    if (s_idx == -2) s_idx = GC.getInfoTypeForString("TERRAIN_SNOW");
+    return (s_idx >= 0) ? static_cast<TerrainTypes>(s_idx) : NO_TERRAIN;
+}
+
 inline int GetUnitFeatSchemaVersion() {
     int& s_ver = UnitFeatSchemaCacheSlot();
     if (s_ver < 0) {
@@ -1406,6 +1454,265 @@ inline float EvaluateCitySiteFoW(const CvPlot* pSite,
     return score;
 }
 
+// Exact yield-delta & classification summary for a legal worker build on pPlot.
+// Shared single source of truth between ScoreWorkerBuild and worker candidate feat[8..15].
+struct WorkerBuildYieldDelta {
+    float food;
+    float prod;
+    float gold;
+    float sci;
+    float cult;
+    float faith;
+    bool  is_repair;
+    bool  is_route;
+    bool  matches_res;
+    bool  removes_feature;
+    bool  removes_jungle;
+    bool  preserves_jungle;
+    float imp_kind_norm;
+
+    WorkerBuildYieldDelta()
+        : food(0.0f), prod(0.0f), gold(0.0f), sci(0.0f), cult(0.0f), faith(0.0f),
+          is_repair(false), is_route(false), matches_res(false),
+          removes_feature(false), removes_jungle(false), preserves_jungle(false),
+          imp_kind_norm(0.0f) {}
+};
+
+inline WorkerBuildYieldDelta ComputeWorkerBuildYieldDelta(CvPlayer& kPlayer,
+                                                          const CvPlot* pPlot,
+                                                          BuildTypes eBuild) {
+    WorkerBuildYieldDelta d;
+    if (pPlot == NULL || eBuild == NO_BUILD) return d;
+    const CvBuildInfo* pkBuild = GC.getBuildInfo(eBuild);
+    if (pkBuild == NULL) return d;
+
+    const TeamTypes eTeam = kPlayer.getTeam();
+    const FeatureTypes eFeat = pPlot->getFeatureType();
+    const FeatureTypes eJungle = GetJungleFeatureType();
+    const FeatureTypes eMarsh  = GetMarshFeatureType();
+    const ResourceTypes eRes = pPlot->getResourceType(eTeam);
+
+    d.is_repair = pkBuild->isRepair();
+    d.is_route  = (static_cast<RouteTypes>(pkBuild->getRoute()) != NO_ROUTE);
+    if (eFeat != NO_FEATURE && pkBuild->isFeatureRemove(static_cast<int>(eFeat))) {
+        d.removes_feature = true;
+        if (eJungle != NO_FEATURE && eFeat == eJungle) {
+            d.removes_jungle = true;
+        }
+    }
+
+    if (d.is_repair) {
+        d.imp_kind_norm = 1.0f;
+        d.matches_res = (eRes != NO_RESOURCE);
+        return d;
+    }
+    if (d.is_route) {
+        d.imp_kind_norm = 1.0f;
+        return d;
+    }
+
+    const ImprovementTypes eNewImp = static_cast<ImprovementTypes>(pkBuild->getImprovement());
+    if (eNewImp == NO_IMPROVEMENT) {
+        // Feature-remove-only build (chop Forest / chop Jungle / drain Marsh)
+        d.imp_kind_norm = -0.5f;
+        if (eMarsh != NO_FEATURE && eFeat == eMarsh) {
+            d.food = 1.0f; // Draining Marsh removes -1 Food penalty
+        } else if (d.removes_jungle) {
+            d.sci  = -static_cast<float>(std::max(2, pPlot->getYield(YIELD_SCIENCE)));
+            d.cult = -static_cast<float>(std::max(0, pPlot->getYield(YIELD_CULTURE)));
+        }
+        return d;
+    }
+
+    const CvImprovementEntry* pkImp = GC.getImprovementInfo(eNewImp);
+    if (pkImp == NULL) return d;
+
+    d.matches_res = (eRes != NO_RESOURCE &&
+                     !pkImp->IsCreatedByGreatPerson() &&
+                     (pkImp->IsConnectsResource(eRes) ||
+                      pkImp->IsImprovementResourceMakesValid(eRes)));
+
+    int iFood  = pkImp->GetYieldChange(static_cast<int>(YIELD_FOOD));
+    int iProd  = pkImp->GetYieldChange(static_cast<int>(YIELD_PRODUCTION));
+    int iGold  = pkImp->GetYieldChange(static_cast<int>(YIELD_GOLD));
+    int iSci   = pkImp->GetYieldChange(static_cast<int>(YIELD_SCIENCE));
+    int iCult  = pkImp->GetYieldChange(static_cast<int>(YIELD_CULTURE));
+    int iFaith = pkImp->GetYieldChange(static_cast<int>(YIELD_FAITH));
+
+    if (pPlot->isFreshWater()) {
+        iFood += pkImp->GetFreshWaterYieldChange(static_cast<int>(YIELD_FOOD));
+        iProd += pkImp->GetFreshWaterYieldChange(static_cast<int>(YIELD_PRODUCTION));
+    }
+    if (pPlot->isHills()) {
+        iFood += pkImp->GetHillsYieldChange(static_cast<int>(YIELD_FOOD));
+        iProd += pkImp->GetHillsYieldChange(static_cast<int>(YIELD_PRODUCTION));
+    }
+    if (pPlot->isRiverSide()) {
+        iFood += pkImp->GetRiverSideYieldChange(static_cast<int>(YIELD_FOOD));
+        iGold += pkImp->GetRiverSideYieldChange(static_cast<int>(YIELD_GOLD));
+    }
+
+    // Account for known-tech improvement bonuses (Civil Service, Fertilizer, Economics, Chemistry, Scientific Theory, etc.)
+    const CvTeamTechs* pTeamTechs = GET_TEAM(eTeam).GetTeamTechs();
+    if (pTeamTechs != NULL) {
+        const int numTechs = GC.getNumTechInfos();
+        const bool bFresh = pPlot->isFreshWater();
+        for (int t = 0; t < numTechs; ++t) {
+            if (!pTeamTechs->HasTech(static_cast<TechTypes>(t))) continue;
+            iFood  += pkImp->GetTechYieldChanges(t, static_cast<int>(YIELD_FOOD));
+            iProd  += pkImp->GetTechYieldChanges(t, static_cast<int>(YIELD_PRODUCTION));
+            iGold  += pkImp->GetTechYieldChanges(t, static_cast<int>(YIELD_GOLD));
+            iSci   += pkImp->GetTechYieldChanges(t, static_cast<int>(YIELD_SCIENCE));
+            iCult  += pkImp->GetTechYieldChanges(t, static_cast<int>(YIELD_CULTURE));
+            iFaith += pkImp->GetTechYieldChanges(t, static_cast<int>(YIELD_FAITH));
+            if (bFresh) {
+                iFood += pkImp->GetTechFreshWaterYieldChanges(t, static_cast<int>(YIELD_FOOD));
+                iProd += pkImp->GetTechFreshWaterYieldChanges(t, static_cast<int>(YIELD_PRODUCTION));
+                iGold += pkImp->GetTechFreshWaterYieldChanges(t, static_cast<int>(YIELD_GOLD));
+                iSci  += pkImp->GetTechFreshWaterYieldChanges(t, static_cast<int>(YIELD_SCIENCE));
+            } else {
+                iFood += pkImp->GetTechNoFreshWaterYieldChanges(t, static_cast<int>(YIELD_FOOD));
+                iProd += pkImp->GetTechNoFreshWaterYieldChanges(t, static_cast<int>(YIELD_PRODUCTION));
+                iGold += pkImp->GetTechNoFreshWaterYieldChanges(t, static_cast<int>(YIELD_GOLD));
+                iSci  += pkImp->GetTechNoFreshWaterYieldChanges(t, static_cast<int>(YIELD_SCIENCE));
+            }
+        }
+    }
+
+    // Account for adopted-policy improvement bonuses (e.g. Rationalism Free Thought +1 Sci on Trading Posts,
+    // Order Five-Year Plan +1 Prod on Mines/Quarries).
+    CvPlayerPolicies* pPolicies = kPlayer.GetPlayerPolicies();
+    if (pPolicies != NULL) {
+        const int numPols = GC.getNumPolicyInfos();
+        const int impIdx = static_cast<int>(eNewImp);
+        for (int p = 0; p < numPols; ++p) {
+            if (!pPolicies->HasPolicy(static_cast<PolicyTypes>(p))) continue;
+            const CvPolicyEntry* pkPol = GC.getPolicyInfo(static_cast<PolicyTypes>(p));
+            if (pkPol == NULL) continue;
+            iFood  += pkPol->GetImprovementYieldChanges(impIdx, static_cast<int>(YIELD_FOOD));
+            iProd  += pkPol->GetImprovementYieldChanges(impIdx, static_cast<int>(YIELD_PRODUCTION));
+            iGold  += pkPol->GetImprovementYieldChanges(impIdx, static_cast<int>(YIELD_GOLD));
+            iSci   += pkPol->GetImprovementYieldChanges(impIdx, static_cast<int>(YIELD_SCIENCE));
+            iCult  += pkPol->GetImprovementYieldChanges(impIdx, static_cast<int>(YIELD_CULTURE));
+            iFaith += pkPol->GetImprovementYieldChanges(impIdx, static_cast<int>(YIELD_FAITH));
+        }
+    }
+
+    // Account for Jungle preservation vs permanent University (+2 Science on Jungle) loss!
+    if (eJungle != NO_FEATURE && eFeat == eJungle) {
+        if (d.removes_jungle && !d.matches_res) {
+            // Removing Jungle permanently destroys University +2 Science (and any active Jungle Culture/Science).
+            int jungleSciLoss = std::max(2, pPlot->getYield(YIELD_SCIENCE));
+            const CvCity* pOwnCity = pPlot->getOwningCity();
+            if (pOwnCity != NULL && pOwnCity->GetCityBuildings() != NULL) {
+                const int numBldgs = GC.getNumBuildingInfos();
+                for (int bi = 0; bi < numBldgs; ++bi) {
+                    const BuildingTypes eB = static_cast<BuildingTypes>(bi);
+                    if (pOwnCity->GetCityBuildings()->GetNumBuilding(eB) <= 0) continue;
+                    const CvBuildingEntry* pkB = GC.getBuildingInfo(eB);
+                    if (pkB != NULL) {
+                        const int bJungleSci = pkB->GetFeatureYieldChange(static_cast<int>(eJungle), static_cast<int>(YIELD_SCIENCE));
+                        if (bJungleSci > jungleSciLoss) jungleSciLoss = bJungleSci;
+                    }
+                }
+            }
+            iSci  -= jungleSciLoss;
+            iCult -= std::max(0, pPlot->getYield(YIELD_CULTURE));
+        } else if (!d.removes_jungle) {
+            // Feature-preserving improvement on Jungle (e.g. Trading Post) retains Jungle +2 Sci!
+            d.preserves_jungle = true;
+        }
+    }
+
+    d.food  = static_cast<float>(iFood);
+    d.prod  = static_cast<float>(iProd);
+    d.gold  = static_cast<float>(iGold);
+    d.sci   = static_cast<float>(iSci);
+    d.cult  = static_cast<float>(iCult);
+    d.faith = static_cast<float>(iFaith);
+
+    // Structured improvement category encoding for feat[15]
+    if (d.matches_res) {
+        d.imp_kind_norm = 0.8f;
+    } else if (d.gold > 0.0f || d.sci > 0.0f || d.preserves_jungle) {
+        d.imp_kind_norm = 0.6f; // Trading Post / Science / Gold tile
+    } else if (d.prod >= d.food && d.prod > 0.0f) {
+        d.imp_kind_norm = 0.4f; // Mine / Quarry / Lumber Mill
+    } else if (d.food > 0.0f) {
+        d.imp_kind_norm = 0.2f; // Farm
+    } else {
+        d.imp_kind_norm = 0.0f;
+    }
+    return d;
+}
+
+// Populate informative worker candidate features feat[8..15] (improvement kind & yield deltas)
+// instead of leaving slots [8..15] zeroed!
+inline void FillWorkerBuildFeat8To15(CvPlayer& kPlayer,
+                                     const CvPlot* pPlot,
+                                     BuildTypes eBuild,
+                                     float feat[16]) {
+    const WorkerBuildYieldDelta d = ComputeWorkerBuildYieldDelta(kPlayer, pPlot, eBuild);
+    feat[8]  = ClampF(d.food / 3.0f, -1.0f, 2.0f);
+    feat[9]  = ClampF(d.prod / 3.0f, -1.0f, 2.0f);
+    feat[10] = ClampF(d.gold / 3.0f, -1.0f, 2.0f);
+    feat[11] = ClampF((d.sci + d.cult) / 3.0f, -2.0f, 2.0f);
+    feat[12] = d.is_route ? 1.0f : 0.0f;
+    feat[13] = (d.matches_res || d.is_repair) ? 1.0f : 0.0f;
+    feat[14] = d.removes_feature ? 1.0f : 0.0f;
+    feat[15] = d.imp_kind_norm;
+}
+
+// Score a candidate tile for planting an Academy (isAcademy=true) or Manufactory (isAcademy=false).
+// Strongly favors self-feeding Grassland/Plains yields and avoids barren Desert/Tundra/Snow or Jungle.
+inline float ScoreGPTileSite(const CvPlot* pPlot, int dist, bool isAcademy) {
+    if (pPlot == NULL) return -1e6f;
+    const int food = pPlot->getYield(YIELD_FOOD);
+    const int prod = pPlot->getYield(YIELD_PRODUCTION);
+    const int gold = pPlot->getYield(YIELD_GOLD);
+    const TerrainTypes eTerr = pPlot->getTerrainType();
+    const FeatureTypes eFeat = pPlot->getFeatureType();
+
+    float score = isAcademy
+        ? (2.5f * static_cast<float>(food) + 1.5f * static_cast<float>(prod) + 0.5f * static_cast<float>(gold))
+        : (2.0f * static_cast<float>(food) + 2.0f * static_cast<float>(prod) + 0.5f * static_cast<float>(gold));
+
+    const TerrainTypes eGrass  = GetGrassTerrainType();
+    const TerrainTypes ePlains = GetPlainsTerrainType();
+    const TerrainTypes eDesert = GetDesertTerrainType();
+    const TerrainTypes eTundra = GetTundraTerrainType();
+    const TerrainTypes eSnow   = GetSnowTerrainType();
+
+    if ((eGrass != NO_TERRAIN && eTerr == eGrass) || (ePlains != NO_TERRAIN && eTerr == ePlains)) {
+        score += 3.0f;
+    } else if (eSnow != NO_TERRAIN && eTerr == eSnow) {
+        score -= 6.0f;
+    } else if (eTundra != NO_TERRAIN && eTerr == eTundra) {
+        score -= 4.0f;
+    } else if (eDesert != NO_TERRAIN && eTerr == eDesert && food == 0) {
+        score -= 4.5f;
+    }
+
+    if (pPlot->getImprovementType() != NO_IMPROVEMENT && !pPlot->IsImprovementPillaged()) {
+        const CvImprovementEntry* pkImp = GC.getImprovementInfo(pPlot->getImprovementType());
+        if (pkImp != NULL && pkImp->IsCreatedByGreatPerson()) {
+            return -1e6f; // Never overwrite an existing GP improvement
+        }
+        score -= 2.0f;
+    }
+    const FeatureTypes eJungle = GetJungleFeatureType();
+    if (eJungle != NO_FEATURE && eFeat == eJungle) {
+        score -= 3.5f; // Preserve Jungle for University +2 Science + Trading Post
+    }
+    if (pPlot->isCityRadius() > 0) {
+        score += 2.0f;
+    } else {
+        score -= 5.0f;
+    }
+    score -= 0.6f * static_cast<float>(dist);
+    return score;
+}
+
 // Scores a legal worker build on pPlot (repair > luxury > strategic > bonus > tile improvement > chop/road).
 inline float ScoreWorkerBuild(CvPlayer& kPlayer,
                               const CvUnit* pUnit,
@@ -1507,34 +1814,21 @@ inline float ScoreWorkerBuild(CvPlayer& kPlayer,
             return -6.0f;
         }
 
-        // General yield gain estimation from CvImprovementEntry
-        float yieldScore = 0.0f;
-        int foodGain = pkImp->GetYieldChange(static_cast<int>(YIELD_FOOD));
-        int prodGain = pkImp->GetYieldChange(static_cast<int>(YIELD_PRODUCTION));
-        int goldGain = pkImp->GetYieldChange(static_cast<int>(YIELD_GOLD));
-        int sciGain  = pkImp->GetYieldChange(static_cast<int>(YIELD_SCIENCE));
-        int cultGain = pkImp->GetYieldChange(static_cast<int>(YIELD_CULTURE));
+        // General yield gain estimation (including tech/policy bonuses & Jungle University Science!)
+        const WorkerBuildYieldDelta delta = ComputeWorkerBuildYieldDelta(kPlayer, pPlot, eBuild);
+        float yieldScore = 2.6f * delta.food +
+                           2.5f * delta.prod +
+                           1.1f * delta.gold +
+                           2.4f * delta.sci +
+                           1.8f * delta.cult +
+                           1.2f * delta.faith;
 
-        if (pPlot->isFreshWater()) {
-            foodGain += pkImp->GetFreshWaterYieldChange(static_cast<int>(YIELD_FOOD));
-            prodGain += pkImp->GetFreshWaterYieldChange(static_cast<int>(YIELD_PRODUCTION));
-        }
-        if (pPlot->isHills()) {
-            foodGain += pkImp->GetHillsYieldChange(static_cast<int>(YIELD_FOOD));
-            prodGain += pkImp->GetHillsYieldChange(static_cast<int>(YIELD_PRODUCTION));
-        }
-        if (pPlot->isRiverSide()) {
-            foodGain += pkImp->GetRiverSideYieldChange(static_cast<int>(YIELD_FOOD));
-            goldGain += pkImp->GetRiverSideYieldChange(static_cast<int>(YIELD_GOLD));
+        // Feature-preserving improvements on Jungle (Trading Post) preserve University +2 Science!
+        if (delta.preserves_jungle && yieldScore > 0.0f) {
+            yieldScore += 0.9f;
         }
 
-        yieldScore = 2.6f * static_cast<float>(foodGain) +
-                     2.5f * static_cast<float>(prodGain) +
-                     1.1f * static_cast<float>(goldGain) +
-                     2.2f * static_cast<float>(sciGain) +
-                     1.8f * static_cast<float>(cultGain);
-
-        // Never build zero-yield improvements (e.g. Forts) on resource tiles or inside city working radii!
+        // Never build zero-yield improvements (e.g. Forts) or net-negative Jungle chops!
         if (yieldScore <= 0.0f) {
             return -10.0f;
         }
@@ -1555,15 +1849,15 @@ inline float ScoreWorkerBuild(CvPlayer& kPlayer,
         } else {
             yieldScore -= 2.5f; // Low value outside any city's 3-ring working radius
         }
-        // Slight penalty for builds that remove a feature without resource match
-        const FeatureTypes eFeat = pPlot->getFeatureType();
-        if (eFeat != NO_FEATURE && pkBuild->isFeatureRemove(static_cast<int>(eFeat))) {
-            yieldScore -= 0.4f;
+        // Penalty for builds that remove a feature without resource match
+        if (delta.removes_feature) {
+            yieldScore -= delta.removes_jungle ? 1.5f : 0.4f;
         }
         return yieldScore;
     }
 
-    // 3. Route builds (roads/railroads) — allow neutral corridor tiles too; allow mild negative GPT when connecting Pop>=3 cities!
+    // 3. Route builds (roads/railroads) — allow neutral corridor tiles & sensible branch connections
+    // from any already-connected city (not only strict Capital-spoke!) + mild negative GPT when connecting Pop>=3 cities!
     if (eNewRoute != NO_ROUTE) {
         if (pPlot->isRoute() && pPlot->getRouteType() >= eNewRoute) {
             return -10.0f;
@@ -1577,6 +1871,22 @@ inline float ScoreWorkerBuild(CvPlayer& kPlayer,
         if (pCap == NULL) {
             return -4.0f;
         }
+        // Collect already-connected anchor cities (Capital + any own city already connected at target route tier)
+        // so new roads can branch cleanly from the nearest connected city instead of duplicating spokes to Capital!
+        std::vector<const CvCity*> connectedAnchors;
+        connectedAnchors.reserve(12);
+        connectedAnchors.push_back(pCap);
+        int aIter = 0;
+        for (const CvCity* pA = kPlayer.firstCity(&aIter); pA != NULL; pA = kPlayer.nextCity(&aIter)) {
+            if (pA == pCap) continue;
+            const bool aConn = (eNewRoute > static_cast<RouteTypes>(0))
+                                   ? pA->IsIndustrialRouteToCapitalConnected()
+                                   : pA->IsRouteToCapitalConnected();
+            if (aConn) {
+                connectedAnchors.push_back(pA);
+            }
+        }
+
         // Find if there is any non-capital city (Pop >= 3 or already positive GPT) needing a road/railroad connection
         bool needConnect = false;
         bool onCorridor = false;
@@ -1593,9 +1903,27 @@ inline float ScoreWorkerBuild(CvPlayer& kPlayer,
                                        : pCity->IsRouteToCapitalConnected();
             if (!connected) {
                 needConnect = true;
-                const int cityDist = plotDistance(pCity->getX(), pCity->getY(), pCap->getX(), pCap->getY());
+                const int cityDistCap = plotDistance(pCity->getX(), pCity->getY(), pCap->getX(), pCap->getY());
                 const int dCity = plotDistance(px, py, pCity->getX(), pCity->getY());
-                if (dCap + dCity <= cityDist + 1) {
+                bool inCityCorridor = (dCap + dCity <= cityDistCap + 1);
+                if (!inCityCorridor) {
+                    // Check sensible branch corridor to the nearest already-connected anchor city
+                    const CvCity* pBestAnchor = pCap;
+                    int bestAnchorDist = cityDistCap;
+                    for (size_t ai = 0; ai < connectedAnchors.size(); ++ai) {
+                        const CvCity* pAnc = connectedAnchors[ai];
+                        const int ad = plotDistance(pCity->getX(), pCity->getY(), pAnc->getX(), pAnc->getY());
+                        if (ad < bestAnchorDist) {
+                            bestAnchorDist = ad;
+                            pBestAnchor = pAnc;
+                        }
+                    }
+                    const int dAnc = plotDistance(px, py, pBestAnchor->getX(), pBestAnchor->getY());
+                    if (dAnc + dCity <= bestAnchorDist + 2) {
+                        inCityCorridor = true;
+                    }
+                }
+                if (inCityCorridor) {
                     onCorridor = true;
                     if (pCity->getPopulation() > bestConnPop) {
                         bestConnPop = pCity->getPopulation();
@@ -1623,8 +1951,16 @@ inline float ScoreWorkerBuild(CvPlayer& kPlayer,
     // 4. Feature-remove-only builds (chop/drain)
     const FeatureTypes eFeat = pPlot->getFeatureType();
     if (eFeat != NO_FEATURE && pkBuild->isFeatureRemoveOnly(static_cast<int>(eFeat))) {
+        const FeatureTypes eJungle = GetJungleFeatureType();
+        const FeatureTypes eMarsh  = GetMarshFeatureType();
+        if (eJungle != NO_FEATURE && eFeat == eJungle) {
+            return -5.0f; // Never bare-chop Jungle (0 hammers and destroys University +2 Science!)
+        }
         if (pPlot->isCityRadius() > 0 && eCurrImp == NO_IMPROVEMENT) {
-            return 1.2f;
+            if (eMarsh != NO_FEATURE && eFeat == eMarsh) {
+                return 1.8f; // Draining Marsh removes -1 Food penalty
+            }
+            return 0.6f; // Mild value for Forest chop inside city radius
         }
         return -2.0f;
     }
@@ -3046,6 +3382,7 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                 cCont.feat[0] = std::max(3.0f, activeScore);
                 cCont.feat[2] = 2.0f;
                 cCont.feat[3] = 1.0f;
+                UnitsDetail::FillWorkerBuildFeat8To15(kPlayer, pCurPlot, eActiveBuild, cCont.feat);
                 keepCands.push_back(cCont);
 
                 Candidate cAbort = MakeCandidate(static_cast<int>(WRK_WAIT),
@@ -3105,6 +3442,7 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                     cBuild.feat[5] = 0.0f;
                     cBuild.feat[6] = (pkB != NULL && pkB->isRepair()) ? 1.0f : 0.0f;
                     cBuild.feat[7] = (pCurPlot->getResourceType(eTeam) != NO_RESOURCE) ? 1.0f : 0.0f;
+                    UnitsDetail::FillWorkerBuildFeat8To15(kPlayer, pCurPlot, eBuild, cBuild.feat);
                     cands.push_back(cBuild);
                 }
             }
@@ -3207,6 +3545,8 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                 cMove.feat[4] = targets[i].plot->isBeingWorked() ? 1.0f : 0.2f;
                 cMove.feat[5] = static_cast<float>(targets[i].dist) * 0.5f;
                 cMove.feat[6] = static_cast<float>(pathTurns) / 10.0f;
+                cMove.feat[7] = (targets[i].plot->getResourceType(eTeam) != NO_RESOURCE) ? 1.0f : 0.0f;
+                UnitsDetail::FillWorkerBuildFeat8To15(kPlayer, targets[i].plot, targets[i].bestBuild, cMove.feat);
                 cands.push_back(cMove);
                 ++addedWorkMoves;
             }
@@ -3380,6 +3720,7 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                     cRemote.feat[5] = static_cast<float>(rt.dist) * 0.5f;
                     cRemote.feat[6] = static_cast<float>(rt.pathTurns) / 10.0f;
                     cRemote.feat[7] = rt.unimpFrac; // signals remote city under-improvement!
+                    UnitsDetail::FillWorkerBuildFeat8To15(kPlayer, rt.plot, rt.bestBuild, cRemote.feat);
                     cands.push_back(cRemote);
                 }
             }
@@ -3548,7 +3889,6 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
         ? UnitsDetail::ClampF(static_cast<float>(estEndTurn) / 500.0f, 0.40f, 3.0f) // QUICK_SPEED_SCALED
         : 1.0f;
     const int gsBulbCutoff = std::max(1, static_cast<int>(160.0f * speedScale + 0.5f));
-    const int gpMoveCutoff = std::max(1, static_cast<int>(165.0f * speedScale + 0.5f));
     const int gsAcadEnd    = std::max(gsBulbCutoff + 1, static_cast<int>(260.0f * speedScale + 0.5f));
 
     for (size_t idx = 0; idx < gpIds.size(); ++idx) {
@@ -3984,16 +4324,57 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                     }
                 }
             } else if (kInfo.GetBaseHurry() > 0) {
-                // Great Engineer: move to capital if rushing Wonder/Spaceship, OR walk out to plant a Manufactory (#33)!
-                const CvCity* pCap = kPlayer.getCapitalCity();
-                const bool capBuildingWonder = (pCap != NULL && pCap->getProductionBuilding() != NO_BUILDING &&
-                                                GC.getBuildingInfo(pCap->getProductionBuilding()) != NULL &&
-                                                GC.getBuildingInfo(pCap->getProductionBuilding())->GetBuildingClassInfo().getMaxGlobalInstances() == 1);
-                if (pCap != NULL && pCap->plot() != pCurPlot && capBuildingWonder) {
-                    pGoal = pCap->plot();
-                    moveTag = "GE_MOVE_TO_WONDER";
-                } else if (pCurPlot->isCity() && !capBuildingWonder && iTurn < gpMoveCutoff) {
-                    int bestDist = 99;
+                // Great Engineer: scan ALL own cities (Capital AND non-capital!) for rushable
+                // Spaceship Parts (Order Spaceflight Pioneers / IsEnablesSSPartHurry or canHurry)
+                // and World Wonders, OR walk out to plant a Manufactory on a high-yield tile!
+                const bool canRushSS = kPlayer.IsEnablesSSPartHurry();
+                const CvCity* pBestRushCity = NULL;
+                bool bestRushIsSS = false;
+                float bestRushScore = -1e9f;
+                bool curCityIsRushTarget = false;
+
+                int cIter = 0;
+                for (const CvCity* pCity = kPlayer.firstCity(&cIter);
+                     pCity != NULL;
+                     pCity = kPlayer.nextCity(&cIter)) {
+                    if (pCity->IsPuppet() || pCity->IsRazing() || pCity->plot() == NULL) continue;
+                    const int turnsLeft = pCity->getProductionTurnsLeft();
+                    if (turnsLeft <= 1) continue; // CvUnit::canHurry rejects 1-turn-left production
+
+                    const UnitTypes eProdU = pCity->getProductionUnit();
+                    const bool isCitySS =
+                        (eProdU != NO_UNIT && GC.getUnitInfo(eProdU) != NULL &&
+                         GC.getUnitInfo(eProdU)->GetSpaceshipProject() != NO_PROJECT &&
+                         (canRushSS || pUnit->canHurry(pCity->plot())));
+                    const BuildingTypes eProdB = pCity->getProductionBuilding();
+                    const bool isCityWW =
+                        (eProdB != NO_BUILDING && GC.getBuildingInfo(eProdB) != NULL &&
+                         GC.getBuildingInfo(eProdB)->GetBuildingClassInfo().getMaxGlobalInstances() == 1);
+
+                    if (!isCitySS && !isCityWW) continue;
+                    if (pCity->plot() == pCurPlot) {
+                        curCityIsRushTarget = true;
+                        continue; // GP_HURRY is already exposed on current plot!
+                    }
+                    const int d = plotDistance(curX, curY, pCity->getX(), pCity->getY());
+                    // Prioritize Spaceship Parts > World Wonders, breaking ties by remaining turns & distance
+                    const float rushScore = (isCitySS ? 100.0f : 50.0f) +
+                                            std::min(20.0f, static_cast<float>(turnsLeft)) -
+                                            1.5f * static_cast<float>(d);
+                    if (rushScore > bestRushScore) {
+                        bestRushScore = rushScore;
+                        pBestRushCity = pCity;
+                        bestRushIsSS  = isCitySS;
+                    }
+                }
+
+                if (pBestRushCity != NULL && !curCityIsRushTarget) {
+                    pGoal = pBestRushCity->plot();
+                    moveTag = bestRushIsSS ? "GE_MOVE_TO_SPACESHIP" : "GE_MOVE_TO_WONDER";
+                } else if (pCurPlot->isCity() && !curCityIsRushTarget) {
+                    // No active Wonder/Spaceship rush target: allow planting a Manufactory on any turn
+                    // (no hardcoded turn cutoff!), choosing the best high-yield tile.
+                    float bestSiteScore = -1e9f;
                     for (int dx = -3; dx <= 3; ++dx) {
                         for (int dy = -3; dy <= 3; ++dy) {
                             CvPlot* pLoop = plotXYWithRangeCheck(curX, curY, dx, dy, 3);
@@ -4001,9 +4382,21 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                             if (pLoop->getOwner() != ePlayer || pLoop->getResourceType(eTeam) != NO_RESOURCE) continue;
                             if (!pUnit->canMoveInto(*pLoop, CvUnit::MOVEFLAG_DESTINATION)) continue;
                             if (UnitsDetail::HasVisibleCaptureThreat(pLoop, ePlayer, eTeam)) continue;
+                            bool canPlant = false;
+                            for (int b = 0; b < numBuilds; ++b) {
+                                const BuildTypes eBuild = static_cast<BuildTypes>(b);
+                                const CvBuildInfo* pkB = GC.getBuildInfo(eBuild);
+                                if (pkB != NULL && pkB->getImprovement() != NO_IMPROVEMENT &&
+                                    pUnit->canBuild(pLoop, eBuild, false, true)) {
+                                    canPlant = true;
+                                    break;
+                                }
+                            }
+                            if (!canPlant) continue;
                             const int d = plotDistance(curX, curY, pLoop->getX(), pLoop->getY());
-                            if (d < bestDist) {
-                                bestDist = d;
+                            const float siteScore = UnitsDetail::ScoreGPTileSite(pLoop, d, /*isAcademy*/ false);
+                            if (siteScore > bestSiteScore) {
+                                bestSiteScore = siteScore;
                                 pGoal = pLoop;
                                 moveTag = "GE_MOVE_MANUFACTORY_SITE";
                             }
@@ -4017,10 +4410,11 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                     pGoal = pCap->plot();
                     moveTag = "GP_RETURN_CAPITAL";
                 }
-            } else if (pCurPlot->isCity() && iTurn < gpMoveCutoff && pUnit->canDiscover(pCurPlot)) {
-                // Fix Great Scientist Academy lockout: GPs spawn inside a city where isCity() blocks GP_BUILD_IMP!
-                // Offer a legal move to the nearest safe owned non-resource tile within radius 3 for an Academy.
-                int bestDist = 99;
+            } else if (pCurPlot->isCity() && pUnit->canDiscover(pCurPlot)) {
+                // Great Scientist Academy site selection: no hardcoded turn cutoff lockout!
+                // Score legal safe owned non-resource tiles within radius 3 by tile yield
+                // (preferring Grassland/Plains and avoiding barren Desert/Tundra/Snow).
+                float bestSiteScore = -1e9f;
                 for (int dx = -3; dx <= 3; ++dx) {
                     for (int dy = -3; dy <= 3; ++dy) {
                         CvPlot* pLoop = plotXYWithRangeCheck(curX, curY, dx, dy, 3);
@@ -4040,8 +4434,9 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                         }
                         if (!canPlant) continue;
                         const int d = plotDistance(curX, curY, pLoop->getX(), pLoop->getY());
-                        if (d < bestDist) {
-                            bestDist = d;
+                        const float siteScore = UnitsDetail::ScoreGPTileSite(pLoop, d, /*isAcademy*/ true);
+                        if (siteScore > bestSiteScore) {
+                            bestSiteScore = siteScore;
                             pGoal = pLoop;
                             moveTag = "GP_MOVE_ACADEMY_SITE";
                         }
@@ -4097,14 +4492,20 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                     cMove.feat[13] = 1.0f;
                     cands.push_back(cMove);
                 } else if (goalReachable) {
+                    const bool isGERushSS = (moveTag != NULL && std::strcmp(moveTag, "GE_MOVE_TO_SPACESHIP") == 0);
+                    const bool isGERushWW = (moveTag != NULL && std::strcmp(moveTag, "GE_MOVE_TO_WONDER") == 0);
+                    const float movePrior = isSSPart ? 10.0f
+                                          : (isGERushSS ? 8.5f
+                                          : (isGERushWW ? 7.0f
+                                          : (bGeneralOrAdmiral ? 4.0f : 3.5f)));
                     Candidate cMove = MakeCandidate(static_cast<int>(GP_MOVE_GOAL),
                                                     uid, pGoal->getX(), pGoal->getY(),
                                                     moveTag,
-                                                    isSSPart ? 10.0f : (bGeneralOrAdmiral ? 4.0f : 3.5f));
-                    cMove.feat[0] = isSSPart ? 3.8f : 3.5f;
-                    cMove.feat[2] = isSSPart ? 2.8f : (bGeneralOrAdmiral ? 2.5f : 1.5f);
+                                                    movePrior);
+                    cMove.feat[0] = isSSPart ? 3.8f : (isGERushSS ? 8.5f : (isGERushWW ? 7.0f : 3.5f));
+                    cMove.feat[2] = (isSSPart || isGERushSS) ? 2.8f : (isGERushWW ? 2.5f : (bGeneralOrAdmiral ? 2.5f : 1.5f));
                     cMove.feat[3] = 1.0f;
-                    if (isSSPart) cMove.feat[12] = 1.0f;
+                    if (isSSPart || isGERushSS) cMove.feat[12] = 1.0f;
                     cands.push_back(cMove);
                 }
             }

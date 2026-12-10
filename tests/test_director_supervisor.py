@@ -21,6 +21,7 @@ def _make_cfg(tmp_path: Path, **kw) -> sup.DirectorConfig:
     runs = tmp_path / "runs"
     runs.mkdir(parents=True, exist_ok=True)
     kw.setdefault("enable_councils", False)
+    kw.setdefault("enable_specialists", False)
     return sup.DirectorConfig(repo_dir=tmp_path, runs_dir=runs, **kw)
 
 
@@ -275,4 +276,82 @@ def test_supervisor_runs_both_councils_and_injects_dossiers_into_director(tmp_pa
         new_bugs=[], audit_surface=None, budget_state={}, progress_awareness=pa,
     )
     assert "PROGRESS SELF-AWARENESS ALARM" in p_alarm
+
+
+def test_supervisor_runs_specialists_and_injects_digest_into_councils_and_director(tmp_path: Path) -> None:
+    assert sup.DirectorConfig(repo_dir=tmp_path).enable_specialists is True
+
+    cfg = _make_cfg(
+        tmp_path,
+        enable_councils=True,
+        enable_specialists=True,
+        audit_interval_hours=2.0,
+        min_dispatch_cooldown_sec=0.0,
+    )
+    assert cfg.runs_dir is not None and cfg.registry_db is not None
+    mem.init_db(cfg.registry_db)
+    fin_dir = cfg.runs_dir / "online_rl" / "wave14a"
+    fin_dir.mkdir(parents=True)
+    (fin_dir / "manifest.json").write_text(
+        json.dumps({"lineage_id": "wave14a", "status": "completed", "iteration": 14, "engine_sha256": "deadbeef12345678"}),
+        encoding="utf-8",
+    )
+    (cfg.runs_dir / "budget_state.json").write_text(
+        json.dumps({"total_budget_usd": 750.0, "remaining_budget_usd": 340.0, "reserve_floor_usd": 20.0}),
+        encoding="utf-8",
+    )
+
+    council_contexts: List[Tuple[str, str]] = []
+    director_prompts: List[str] = []
+
+    def fake_council(**kw):
+        council_contexts.append((kw["kind"], kw["context_summary"]))
+        return {
+            "kind": kw["kind"],
+            "surface": kw.get("surface") or "research",
+            "report_path": f"/tmp/{kw['kind']}.json",
+            "seats": [{"seat": 1, "used_provider": "claude"}, {"seat": 2, "used_provider": "codex"}],
+            "batch_distribution_audit": {"ok": True},
+            "stage2_cross_exam": {"Seat 1": f"OK_{kw['kind']}"},
+        }
+
+    # Run real specialist Layer-1 pre-digesters with enable_llm=False to verify full end-to-end wiring
+    import fc_specialist_analysts as specialists
+
+    res = sup.run_cycle(
+        cfg,
+        now_ts=1_765_700_000.0,
+        provider_runner=lambda p, prompt, *_a: (director_prompts.append(prompt) or True, "ok"),
+        council_runner=fake_council,
+        specialist_runner=lambda **kw: specialists.run_due_specialists(enable_llm=False, **kw),
+    )
+    assert res["dispatched"] is True
+    assert "subsystem_obs_action_scout" in res["specialists_ran"]
+    assert "eval_control_budget_referee" in res["specialists_ran"]
+
+    # Both councils MUST receive the compact specialist digest in ctx_summary
+    assert len(council_contexts) == 2
+    for _kind, ctx in council_contexts:
+        assert "ALWAYS-ON SPECIALIST ANALYSTS DIGEST" in ctx
+        assert "eval_control_budget_referee" in ctx
+        assert "rem=$340.0" in ctx
+
+    # Cloud Research Director prompt MUST also include the specialist digest directly
+    assert "ALWAYS-ON SPECIALIST ANALYSTS DIGEST" in director_prompts[0]
+    assert "subsystem_obs_action_scout" in director_prompts[0]
+    assert "eval_control_budget_referee" in director_prompts[0]
+
+    # Direct build_director_prompt test with explicit specialist_digest
+    p_direct = sup.build_director_prompt(
+        cfg,
+        reasons=["finished_waves:1"],
+        active_waves=[],
+        newly_finished=[],
+        new_bugs=[],
+        audit_surface=None,
+        budget_state={},
+        specialist_digest="ALWAYS-ON SPECIALIST ANALYSTS DIGEST\n- [search_teacher_curriculum] verdict=DISTILL_CHECK",
+    )
+    assert "verdict=DISTILL_CHECK" in p_direct
+
 

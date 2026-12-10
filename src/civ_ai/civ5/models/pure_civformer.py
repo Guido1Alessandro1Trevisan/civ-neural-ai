@@ -20,7 +20,7 @@ Implements the exact Multi-Model Training Council Blueprint (`docs/council_train
            spatial bias + dead-entity mask guard) -> SwiGLU -> shared scalar logit head.
        - Training-Only Critic & Aux Heads (backprop ENABLED into World Encoder from step 1,
          NEVER detached; optional `grad_scale` for RL):
-           - Dual `HL-Gauss` Turn-Boundary Critics: `V_win` (51 bins over `[-1.25, +1.25]`) and
+           - Dual `HL-Gauss` Turn-Boundary Critics: `V_win` (51 bins over `[-1.25, +3.80]`) and
              `V_shape` (51 bins over `[-0.6, +0.6]`) + 6-way Final Rank.
            - Victory-Clock / 5-way Win-Type / T+25 & T+50 Real-VTS Aux head.
            - Per-Entity Survival/Threat Aux head (`H_world[i] -> 4` binary targets).
@@ -202,7 +202,7 @@ NON_SPATIAL_REL_SENTINEL: int = 9000  # |dq| or |dr| >= 9000 marks non-spatial r
 RMS_EPS: float = 1e-5
 HL_BINS: int = 51
 V_WIN_MIN: float = -1.25
-V_WIN_MAX: float = 1.25
+V_WIN_MAX: float = 3.80
 V_SHAPE_MIN: float = -0.60
 V_SHAPE_MAX: float = 0.60
 N_FINAL_RANKS: int = 6

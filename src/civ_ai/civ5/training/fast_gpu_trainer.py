@@ -46,6 +46,8 @@ from civ_ai.civ5.models.pure_civformer import (
     NON_SPATIAL_DIST,
     NON_SPATIAL_REL_SENTINEL,
     SAME_OR_NON_SPATIAL_DIR,
+    V_WIN_MAX,
+    V_WIN_MIN,
     WORLD_SLOT_EMP,
     WORLD_SLOT_MEM,
     PureCivFormer,
@@ -80,6 +82,11 @@ EF_AT_WAR_COUNT: int = 15
 SUB_DIPLOMACY_PROACTIVE: int = 12
 DEFAULT_SUB12_KL_MULT: float = 4.0
 DEFAULT_REF_PREPASS_BATCH_SIZE: int = 2048
+
+# Bounded inverse-frequency per-subsystem PG weighting (prevents SUB_UNIT_ORDER gradient dilution)
+DEFAULT_SUB_BALANCE_ALPHA: float = 0.50
+DEFAULT_SUB_WEIGHT_MIN: float = 0.50
+DEFAULT_SUB_WEIGHT_MAX: float = 4.00
 
 
 # ============================================================================
@@ -566,6 +573,51 @@ def compute_weighted_kl_loss(
     else:
         weighted_loss = (row_kl * weights).mean()
     return weighted_loss, row_kl
+
+
+def compute_sub_balance_weights(
+    sub_id: torch.Tensor,
+    *,
+    n_subsystems: int = N_SUBSYSTEMS,
+    alpha: float = DEFAULT_SUB_BALANCE_ALPHA,
+    weight_min: float = DEFAULT_SUB_WEIGHT_MIN,
+    weight_max: float = DEFAULT_SUB_WEIGHT_MAX,
+) -> torch.Tensor:
+    """Compute bounded inverse-frequency per-subsystem PG weights normalized to sample mean 1.0.
+
+    Prevents high-frequency tactical subsystems (`SUB_UNIT_ORDER`, 70-85% of rows) from drowning
+    out rare high-leverage macro subsystems (`SUB_CITY_PRODUCTION`, `SUB_RESEARCH`,
+    `SUB_POLICY_CIVICS`, `SUB_CITY_PURCHASE`, `SUB_DIPLOMACY_PROACTIVE`, `SUB_TRADE_ROUTE`,
+    `SUB_SETTLER_WORKER`, `SUB_GREAT_PEOPLE`, `SUB_RELIGION`).
+
+    For each present subsystem `s` with count `c_s`:
+      `w_raw[s] = clamp((mean_present_count / c_s) ** alpha, weight_min, weight_max)`
+    Then divides by the empirical sample mean `w_raw[sub_id].mean()` so effective LR and KL
+    scale remain strictly invariant (`w[sub_id].mean() == 1.0`). When `alpha <= 0`, returns
+    all ones (exact uniform baseline).
+    """
+    n_sub = max(1, int(n_subsystems))
+    dev = sub_id.device
+    ones = torch.ones((n_sub,), dtype=torch.float32, device=dev)
+    alpha_f = float(alpha)
+    if not math.isfinite(alpha_f) or alpha_f <= 0.0:
+        return ones
+    if int(sub_id.numel()) == 0:
+        return ones
+    w_min = float(weight_min)
+    w_max = float(weight_max)
+    if not (math.isfinite(w_min) and math.isfinite(w_max) and w_min > 0.0 and w_max >= w_min):
+        raise ValueError(f"Invalid subsystem balance weight bounds: [{weight_min}, {weight_max}]")
+    sid_l = sub_id.reshape(-1).long().clamp(0, n_sub - 1)
+    counts = torch.zeros((n_sub,), dtype=torch.float32, device=dev)
+    counts.scatter_add_(0, sid_l, torch.ones_like(sid_l, dtype=torch.float32))
+    pos = counts > 0.0
+    n_pos = pos.float().sum().clamp(min=1.0)
+    mean_c = counts.sum() / n_pos
+    ratio = (mean_c / counts.clamp(min=1.0)).pow(alpha_f)
+    w_raw = torch.where(pos, ratio.clamp(min=w_min, max=w_max), ones)
+    sample_mean = w_raw[sid_l].mean().clamp(min=1e-6)
+    return w_raw / sample_mean
 
 
 def compute_per_subsystem_kl_vectorized(
@@ -1952,6 +2004,10 @@ class SharedTrainingContext:
             n_verbs=int(base.n_verbs),
         )
         model.load_state_dict(self.base_state_cpu, strict=True)
+        base_v_min = float(getattr(base.training_heads, "v_win_min", V_WIN_MIN))
+        base_v_max = float(getattr(base.training_heads, "v_win_max", V_WIN_MAX))
+        if hasattr(model.training_heads, "configure_v_win_range"):
+            model.training_heads.configure_v_win_range(base_v_min, base_v_max)
         expand_meta: Optional[Dict[str, Any]] = None
         if depth_expand_stack is not None:
             import fc_depth_expansion as depth_exp
@@ -2051,6 +2107,11 @@ class FastVariantConfig:
     peaceful_solvency_weight: float = 0.50
     peaceful_kl_ratio: float = 2.0
     sub12_kl_mult: float = DEFAULT_SUB12_KL_MULT
+    sub_balance_alpha: float = DEFAULT_SUB_BALANCE_ALPHA
+    sub_weight_min: float = DEFAULT_SUB_WEIGHT_MIN
+    sub_weight_max: float = DEFAULT_SUB_WEIGHT_MAX
+    v_win_min: Optional[float] = None
+    v_win_max: Optional[float] = None
     ema_kl_coef: float = 0.15
     preserve_coef: float = 0.50
     preserve_batch_size: Optional[int] = None
@@ -2130,6 +2191,22 @@ class FastSingleProcessSweepRunner:
         peaceful_kl_ratio = float(_vget(variant, "peaceful_kl_ratio", 2.0))
         v_sub12 = _vget(variant, "sub12_kl_mult", None)
         sub12_kl_mult = float(self.default_sub12_kl_mult if v_sub12 is None else v_sub12)
+        sub_balance_alpha = float(_vget(variant, "sub_balance_alpha", DEFAULT_SUB_BALANCE_ALPHA))
+        sub_weight_min = float(_vget(variant, "sub_weight_min", DEFAULT_SUB_WEIGHT_MIN))
+        sub_weight_max = float(_vget(variant, "sub_weight_max", DEFAULT_SUB_WEIGHT_MAX))
+        req_v_win_min = _vget(variant, "v_win_min", None)
+        req_v_win_max = _vget(variant, "v_win_max", None)
+        if (req_v_win_min is not None or req_v_win_max is not None) and hasattr(
+            model.training_heads, "configure_v_win_range"
+        ):
+            cur_v_min = float(getattr(model.training_heads, "v_win_min", V_WIN_MIN))
+            cur_v_max = float(getattr(model.training_heads, "v_win_max", V_WIN_MAX))
+            model.training_heads.configure_v_win_range(
+                float(cur_v_min if req_v_win_min is None else req_v_win_min),
+                float(cur_v_max if req_v_win_max is None else req_v_win_max),
+            )
+        v_win_min_eff = float(getattr(model.training_heads, "v_win_min", V_WIN_MIN))
+        v_win_max_eff = float(getattr(model.training_heads, "v_win_max", V_WIN_MAX))
         ema_kl_coef = float(_vget(variant, "ema_kl_coef", 0.15))
         preserve_coef = float(_vget(variant, "preserve_coef", 0.50))
         cf_rank_coef = float(_vget(variant, "cf_rank_coef", 0.35))
@@ -2220,6 +2297,16 @@ class FastSingleProcessSweepRunner:
         active_ref_chosen_lp = train_bank.ref_chosen_lp
         anchor_refreshes = 0
 
+        # Precompute bounded inverse-frequency per-subsystem PG weights ONCE on full train_bank
+        # (zero CUDA->CPU sync inside step loop; sample-mean 1.0 preserves effective LR & KL scale)
+        sub_pg_table = compute_sub_balance_weights(
+            train_bank.sub_id,
+            n_subsystems=N_SUBSYSTEMS,
+            alpha=sub_balance_alpha,
+            weight_min=sub_weight_min,
+            weight_max=sub_weight_max,
+        )
+
         ep_acc = EpochMetricAccumulator(dev, n_subsystems=N_SUBSYSTEMS)
         model.train()
         t0 = time.perf_counter()
@@ -2309,11 +2396,13 @@ class FastSingleProcessSweepRunner:
                     is_ratio_mean = is_out["ratio"].detach().mean()
                     clip_frac = ((is_out["ratio"].detach() - 1.0).abs() > clip_eps).float().mean()
 
-                    pg_w = torch.where(
+                    peace_w = torch.where(
                         peace_b,
                         torch.full_like(adv_b, peaceful_solvency_weight),
                         torch.ones_like(adv_b),
                     )
+                    sub_w = sub_pg_table[sid_b.long().clamp(0, N_SUBSYSTEMS - 1)]
+                    pg_w = peace_w * sub_w
                     w_norm = pg_w / pg_w.mean().clamp(min=1e-6)
 
                     if loss_type == "cispo":
@@ -2330,7 +2419,7 @@ class FastSingleProcessSweepRunner:
 
                     v_loss = hl_gauss_loss(
                         cr_out["v_win_logits"].float(),
-                        train_bank.returns[idx].clamp(-1.25, 1.25),
+                        train_bank.returns[idx].clamp(v_win_min_eff, v_win_max_eff),
                         model.training_heads.win_supports,
                         model.training_heads.win_sigma,
                     )
@@ -2465,6 +2554,12 @@ class FastSingleProcessSweepRunner:
             "anchor_mode": self.context.anchor_mode,
             "anchor_refreshes": int(anchor_refreshes),
             "sub12_kl_mult": float(sub12_kl_mult),
+            "sub_balance_alpha": float(sub_balance_alpha),
+            "sub_weight_min": float(sub_weight_min),
+            "sub_weight_max": float(sub_weight_max),
+            "sub_pg_weights": [round(float(x), 4) for x in sub_pg_table.detach().cpu().tolist()],
+            "v_win_min": float(v_win_min_eff),
+            "v_win_max": float(v_win_max_eff),
             "minibatch_size": int(mb),
             "used_fused_forward": True,
             "used_compile": bool(compiled_ok),

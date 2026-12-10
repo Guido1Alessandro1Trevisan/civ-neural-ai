@@ -56,15 +56,19 @@
  		return;
  	}
  
-@@ -297,6 +315,7 @@
+@@ -297,6 +315,11 @@
  
  void CvPlayerAI::AI_conquerCity(CvCity* pCity, bool bGift, bool bAllowSphereRemoval)
  {
-+	if (CivFC::IsFullControlSeat(GetID())) return;
++	if (CivFC::IsFullControlSeat(GetID()))
++	{
++		CivFC::RunFullControlConquerCity(*this, pCity, bGift, bAllowSphereRemoval);
++		return;
++	}
  	if (isHuman(ISHUMAN_AI_CITY_MANAGEMENT))
  		return;
  
-@@ -667,6 +686,7 @@
+@@ -667,6 +690,7 @@
  
  void CvPlayerAI::AI_chooseFreeGreatPerson()
  {
@@ -72,7 +76,7 @@
  	while(GetNumFreeGreatPeople() > 0)
  	{
  		UnitTypes eDesiredGreatPerson = NO_UNIT;
-@@ -718,6 +738,7 @@
+@@ -718,6 +742,7 @@
  
  void CvPlayerAI::AI_chooseFreeTech()
  {
@@ -80,7 +84,7 @@
  	TechTypes eBestTech = NO_TECH;
  
  	if(GC.getGame().isOption(GAMEOPTION_NO_SCIENCE))
-@@ -752,6 +773,7 @@
+@@ -752,6 +777,7 @@
  
  void CvPlayerAI::AI_chooseResearch()
  {
@@ -88,7 +92,7 @@
  	AI_PERF("AI-perf.csv", "AI_chooseResearch");
  
  	TechTypes eBestTech = NO_TECH;
-@@ -808,6 +830,7 @@
+@@ -808,6 +834,7 @@
  
  void CvPlayerAI::AI_ChoosePolicy()
  {
@@ -96,7 +100,7 @@
  	AI_PERF("AI-perf.csv", "AI_ChoosePolicy");
  
  	// Adopting a policy or opening a branch can grant instant yields that end up back here (culture
-@@ -853,6 +876,7 @@
+@@ -853,6 +880,7 @@
  
  void CvPlayerAI::AI_considerAnnex()
  {
@@ -104,7 +108,7 @@
  	if (isHuman(ISHUMAN_AI_CITY_MANAGEMENT))
  		return;
  
-@@ -1006,6 +1030,7 @@
+@@ -1006,6 +1034,7 @@
  
  void CvPlayerAI::AI_considerRaze()
  {
@@ -112,7 +116,7 @@
  	if (isHuman(ISHUMAN_AI_CITY_MANAGEMENT) || !isMajorCiv())
  		return;
  
-@@ -1454,6 +1479,7 @@
+@@ -1454,6 +1483,7 @@
  
  void CvPlayerAI::AI_launch(VictoryTypes eVictory)
  {
@@ -120,7 +124,7 @@
  	if(GET_TEAM(getTeam()).isHuman())
  	{
  		return;
-@@ -1553,6 +1579,7 @@
+@@ -1553,6 +1583,7 @@
  
  void CvPlayerAI::ProcessGreatPeople(void)
  {
@@ -128,7 +132,7 @@
  	SpecialUnitTypes eSpecialUnitGreatPerson = (SpecialUnitTypes) GC.getInfoTypeForString("SPECIALUNIT_PEOPLE");
  
  	ASSERT(isAlive());
-@@ -2871,6 +2898,7 @@
+@@ -2871,6 +2902,7 @@
  /// if going for spaceship victory, the results from GetBestCitiesForSpaceshipParts are used to overwrite normal AI city production selection
  void CvPlayerAI::AI_doSpaceshipAndUtopiaProduction()
  {
