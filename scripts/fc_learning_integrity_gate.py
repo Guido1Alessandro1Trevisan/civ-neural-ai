@@ -589,6 +589,8 @@ def _call_turn_rewards_compat(
     cap_loss_turn: Optional[int] = None,
     space_tech_turns: Optional[Mapping[str, Any]] = None,
     combat_kd_by_turn: Optional[Mapping[int, int]] = None,
+    apollo_done_turn: Optional[int] = None,
+    ss_part_added_turns: Optional[Sequence[int]] = None,
     official_win: Optional[bool] = None,
     reward_v6_event: Optional[bool] = None,
     gamma_turn: float = DEFAULT_GAMMA_TURN,
@@ -610,6 +612,10 @@ def _call_turn_rewards_compat(
         kwargs["space_tech_turns"] = space_tech_turns
     if combat_kd_by_turn is not None and ("combat_kd_by_turn" in params or has_var_kw):
         kwargs["combat_kd_by_turn"] = combat_kd_by_turn
+    if apollo_done_turn is not None and ("apollo_done_turn" in params or has_var_kw):
+        kwargs["apollo_done_turn"] = apollo_done_turn
+    if ss_part_added_turns is not None and ("ss_part_added_turns" in params or has_var_kw):
+        kwargs["ss_part_added_turns"] = ss_part_added_turns
     if official_win is not None and ("official_win" in params or has_var_kw):
         kwargs["official_win"] = official_win
     if reward_v6_event is not None and ("reward_v6_event" in params or has_var_kw):
@@ -1040,6 +1046,8 @@ def check_reward_dominance_and_credit_assignment() -> Dict[str, Any]:
             seat_rows=t500_dense_rows,
             space_tech_turns=all5_techs_early,
             combat_kd_by_turn=max_kd_early,
+            apollo_done_turn=230,
+            ss_part_added_turns=[240, 250, 260, 270, 280, 290],
             reward_v6_event=True,
             gamma_turn=gamma,
         )
@@ -1049,6 +1057,8 @@ def check_reward_dominance_and_credit_assignment() -> Dict[str, Any]:
             seat_rows=t500_dense_rows,
             space_tech_turns=all5_techs_adv,
             combat_kd_by_turn=max_kd_adv,
+            apollo_done_turn=230,
+            ss_part_added_turns=[240, 250, 260, 270, 280, 290],
             reward_v6_event=True,
             gamma_turn=gamma,
         )
@@ -1136,6 +1146,9 @@ def check_reward_dominance_and_credit_assignment() -> Dict[str, Any]:
                 "240,tech,0,Poland,-1,-,TECH_NANOTECHNOLOGY",
                 # Confirmed Apollo completion at T255 with 0 Aluminum (ss_parts_offered == 0 in .fct1)
                 "255,project,0,Poland,-1,-,PROJECT_APOLLO_PROGRAM|count=1",
+                # Confirmed SS-part deliveries on exact event turns T265 & T272
+                "265,ss_part_added,0,Poland,-1,-,PROJECT_SS_COCKPIT|ss_parts_added=1",
+                "272,ss_part_added,0,Poland,-1,-,PROJECT_SS_BOOSTER|ss_parts_added=2",
             ]
             ev_csv.write_text("\n".join(ev_rows) + "\n", encoding="utf-8")
 
@@ -1195,7 +1208,7 @@ def check_reward_dominance_and_credit_assignment() -> Dict[str, Any]:
             if sp_merged.get("ecology_turn") != 225:
                 reasons.append(f"TECH_ECOLOGY telemetry missing: ecology_turn={sp_merged.get('ecology_turn')!r} != 225")
 
-            flat_t = list(range(0, 261))
+            flat_t = list(range(0, 291))
             flat_row = {
                 "cities": 3, "population": 20, "science": 50.0, "production": 30.0,
                 "techs": 20, "workers": 2, "military_might": 60.0, "alive": 1,
@@ -1203,10 +1216,17 @@ def check_reward_dominance_and_credit_assignment() -> Dict[str, Any]:
             }
             flat_rows = {t: flat_row for t in flat_t}
             c_ev = worker.compute_deity_v4_monotone_episode_reward_components(
-                {**base_ap_g, "apollo_done_turn": apollo_zero_al_turn, "space_tech_turns": st_full_map, "combat_kd_by_turn": kd_full_map}
+                {
+                    **base_ap_g,
+                    "end_turn": 290,
+                    "apollo_done_turn": apollo_zero_al_turn,
+                    "ss_parts_added": 2,
+                    "space_tech_turns": st_full_map,
+                    "combat_kd_by_turn": kd_full_map,
+                }
             )
             c_base_ev = worker.compute_deity_v4_monotone_episode_reward_components(
-                {**base_ap_g, "apollo_done_turn": apollo_zero_al_turn}
+                {**base_ap_g, "end_turn": 290, "apollo_done_turn": None, "ss_parts_added": 0}
             )
             space_tech_total_paid = float(c_ev.get("space_tech_shaping", 0.0))
             expected_st_tot = float(getattr(worker, "R6_SPACE_TECH_CAP_SCALED", 0.13))
@@ -1219,6 +1239,7 @@ def check_reward_dominance_and_credit_assignment() -> Dict[str, Any]:
                 flat_t,
                 float(c_ev["total"]),
                 seat_rows=flat_rows,
+                events_csv=ev_csv,
                 space_tech_turns=st_full_map,
                 combat_kd_by_turn=kd_full_map,
                 reward_v6_event=True,
@@ -1231,6 +1252,10 @@ def check_reward_dominance_and_credit_assignment() -> Dict[str, Any]:
                 reward_v6_event=True,
                 gamma_turn=gamma,
             )
+            if abs(sum(tr_ev.values()) - float(c_ev["total"])) > 1e-6:
+                reasons.append(
+                    f"Event-timed turn reward conservation mismatch: sum={sum(tr_ev.values()):.6f} != r_tot={float(c_ev['total']):.6f}"
+                )
             kd_step = float(getattr(worker, "R6_COMBAT_KD_STEP_SCALED", 0.008))
             major_kill_turn_delta = float(tr_ev[50] - tr_base_ev[50])
             major_loss_turn_delta = float(tr_ev[60] - tr_base_ev[60])
@@ -1242,24 +1267,27 @@ def check_reward_dominance_and_credit_assignment() -> Dict[str, Any]:
                 reasons.append(
                     f"Major-civ loss exact-turn delta mismatch at T60: got={major_loss_turn_delta:.6f} != {-kd_step:.6f}"
                 )
-            # Barbarian/civilian turns (T20, T22, T25..T33) must have exact 0.0 delta
-            for zero_t in (20, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 201, 225):
+            # Barbarian/civilian turns (T20, T22, T25..T33) and terminal T290 must have exact 0.0 delta
+            for zero_t in (20, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 201, 225, 290):
                 dt_zero = float(tr_ev[zero_t] - tr_base_ev[zero_t])
                 if abs(dt_zero) > 1e-6:
                     reasons.append(f"Spurious non-zero event reward delta at T{zero_t}: delta={dt_zero:.6f}")
-            # Space-tech exact acquisition turns (T200 Rocketry, T210/220/230/240 SS techs)
+            # Space-tech + Apollo + SS-part exact event turns (T200..240 techs, T255 Apollo, T265/T272 SS parts)
             expected_tech_impulses = {
                 200: float(getattr(worker, "R6_SPACE_TECH_ROCKETRY_SCALED", 0.03)),
                 210: float(getattr(worker, "R6_SPACE_TECH_SS_PART_SCALED", 0.025)),
                 220: float(getattr(worker, "R6_SPACE_TECH_SS_PART_SCALED", 0.025)),
                 230: float(getattr(worker, "R6_SPACE_TECH_SS_PART_SCALED", 0.025)),
                 240: float(getattr(worker, "R6_SPACE_TECH_SS_PART_SCALED", 0.025)),
+                255: float(getattr(worker, "R6_APOLLO_SCALED", 0.04)),
+                265: float(getattr(worker, "R6_SS_PART_SCALED", 0.05)),
+                272: float(getattr(worker, "R6_SS_PART_SCALED", 0.05)),
             }
             for tech_t, exp_r in expected_tech_impulses.items():
                 got_r = float(tr_ev[tech_t] - tr_base_ev[tech_t])
                 if abs(got_r - exp_r) > 1e-6:
                     reasons.append(
-                        f"Space-tech exact-turn delta mismatch at T{tech_t}: got={got_r:.6f} != {exp_r:.6f}"
+                        f"Space milestone exact-turn delta mismatch at T{tech_t}: got={got_r:.6f} != {exp_r:.6f}"
                     )
 
     return {

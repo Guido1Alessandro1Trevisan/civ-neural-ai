@@ -880,11 +880,12 @@ struct WorldEncodeCache {
         MarkDirty(isUnitsPhase ? DIRTY_PHASE_UNITS : DIRTY_PHASE_CITIES);
     }
 
-    void OnUnitMoved(bool revealedNewEnemyWithin4Hexes) {
+    void OnUnitMoved(bool revealedNewEnemyWithin4Hexes, bool combatActive = false) {
         ++moves_since_encode;
+        const int moveCap = (combatActive && v24_config::IsV26SpaceConvEnabled()) ? 1 : 8;
         if (revealedNewEnemyWithin4Hexes) {
             MarkDirty(DIRTY_ENEMY_REVEALED_4);
-        } else if (moves_since_encode >= 8) {
+        } else if (moves_since_encode >= moveCap) {
             MarkDirty(DIRTY_MOVE_CAP_8);
         }
     }
@@ -3947,7 +3948,8 @@ inline uint8_t InferCanonicalVerb(CivFC::Subsystem sub, const CivFC::Candidate& 
         case 10: return 62u; // ACT_FORTIFY
         case 7:
         case 8:
-        case 12: return 2u;  // ACT_AIR_REBASE / ACT_AIR_PATROL / ACT_DEFER (separated from SKIP & DISBAND!)
+        case 12:
+        case 17: return 2u;  // ACT_AIR_REBASE / ACT_AIR_PATROL / ACT_DEFER / ACT_SETUP_RANGED (separated from SKIP & DISBAND!)
         case 16: return 59u; // ACT_DISBAND (separated from SKIP & DEFER!)
         default: return 63u; // ACT_SKIP
         }

@@ -650,8 +650,8 @@ struct TurnThreatMap {
                 unitEntries.push_back(e);
 
                 // Stamp adjacent (radius 1) count & strength for O(1) CountAdjEnemies
-                // Enforce unit-domain compatibility and skip embarked units from melee threat!
-                if (!e.isEmbarked) {
+                // Enforce unit-domain compatibility, skip embarked units, and (under V26) skip non-combat civilians!
+                if (!e.isEmbarked && (!IsV26SpaceConvEnabled() || e.isCombat)) {
                     for (int d = 0; d < static_cast<int>(NUM_DIRECTION_TYPES); ++d) {
                         const CvPlot* pAdj = plotDirection(e.x, e.y, static_cast<DirectionTypes>(d));
                         if (pAdj == NULL) continue;
@@ -2394,6 +2394,10 @@ inline void RunPromotionsAndUpgrades(CvPlayer& kPlayer,
             // Re-fetch and guard against stalled promotion state
             pUnit = kPlayer.getUnit(uid);
             if (!UnitsDetail::IsUnitUsable(pUnit)) break;
+            if (UnitsDetail::IsV26SpaceConvEnabled() && pUnit->GetCurrHitPoints() != hpBefore) {
+                // Wave 8 P0 #3: Refresh WorldEncodeCache after INSTA_HEAL / HP-changing promotion.
+                NotifyWorldCombatResolved(ePlayer);
+            }
             if (!hadPromoBefore && !pUnit->isHasPromotion(eChosen) && pUnit->GetCurrHitPoints() == hpBefore) {
                 break;
             }
@@ -2488,6 +2492,10 @@ inline void RunPromotionsAndUpgrades(CvPlayer& kPlayer,
             NeuralOrderScope scope(ePlayer, SUB_UNIT_ORDER);
             CvUnit* pNewUnit = pUnit->DoUpgrade(false);
             audit.RecordOrderExecution(ePlayer, SUB_UNIT_ORDER, "FC::Upgrade", pNewUnit != NULL, iTurn);
+            if (v26SpaceConv && pNewUnit != NULL) {
+                // Wave 8 P0 #3: Old unit ID was replaced & treasury spent; refresh WorldEncodeCache immediately.
+                NotifyWorldEntityDead(ePlayer, uid, 2);
+            }
         }
     }
 }
@@ -2827,6 +2835,10 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
 
             // Re-fetch settler (founding consumes the unit!)
             pUnit = kPlayer.getUnit(uid);
+            if (v26SpaceConv && (pUnit == NULL || pUnit->IsDead() || pUnit->isDelayedDeath())) {
+                // Wave 8 P0 #3: Refresh WorldEncodeCache immediately after Settler consumption / city founding.
+                NotifyWorldEntityDead(ePlayer, uid, 2);
+            }
             if (!UnitsDetail::IsUnitMovable(pUnit)) {
                 break;
             }
@@ -3308,6 +3320,10 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
             }
 
             pUnit = kPlayer.getUnit(uid);
+            if (v26SpaceConv && (pUnit == NULL || pUnit->IsDead() || pUnit->isDelayedDeath())) {
+                // Wave 8 P0 #3: Refresh WorldEncodeCache if Work Boat / Worker was consumed by build.
+                NotifyWorldEntityDead(ePlayer, uid, 2);
+            }
             if (!UnitsDetail::IsUnitMovable(pUnit)) {
                 break;
             }
@@ -4006,6 +4022,10 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
             }
 
             pUnit = kPlayer.getUnit(uid);
+            if (UnitsDetail::IsV26SpaceConvEnabled() && (pUnit == NULL || pUnit->IsDead() || pUnit->isDelayedDeath())) {
+                // Wave 8 P0 #3: Refresh WorldEncodeCache immediately after Great Person / SS Part consumption.
+                NotifyWorldEntityDead(ePlayer, uid, 2);
+            }
             if (!UnitsDetail::IsUnitMovable(pUnit)) {
                 break;
             }
@@ -4051,7 +4071,9 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                                    const float* pPrecomputedEmpireFeat = NULL) {
     const PlayerTypes ePlayer = kPlayer.GetID();
     const TeamTypes eTeam = kPlayer.getTeam();
+    const CvTeam& kTeam = GET_TEAM(eTeam);
     const int iTurn = GC.getGame().getGameTurn();
+    const bool v26SpaceConv = UnitsDetail::IsV26SpaceConvEnabled();
 
     float localEmpireFeat[EMPIRE_FEAT_DIM];
     const float* empireFeat = pPrecomputedEmpireFeat;
@@ -4144,7 +4166,8 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
         ACT_NUKE         = 13,
         ACT_PARADROP     = 14,
         ACT_SWAP_UNIT    = 15,
-        ACT_DISBAND      = 16
+        ACT_DISBAND      = 16,
+        ACT_SETUP_RANGED = 17
     };
 
     static const int MAX_ACTIONS_PER_UNIT = 4;
@@ -4282,7 +4305,20 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
             // ----------------------------------------------------------
             // B) Ranged / Siege / Air Strikes (strict human FoW, Stealth Bomber range up to 24!)
             // ----------------------------------------------------------
-            if (pUnit->canRangeStrike() && !pUnit->isOutOfAttacks()) {
+            // Wave 8 P0 #1 (V26): Support siege units that require setup before firing
+            // (compile-safe across both CP-DLL and BNW: canSetUpForRangedAttack() encapsulates setup requirement).
+            const int moveDenom = GD_INT_GET(MOVE_DENOMINATOR);
+            const bool bNeedsSetupToFire = (v26SpaceConv && !bAir &&
+                                            !pUnit->isSetUpForRangedAttack() &&
+                                            pUnit->canSetUpForRangedAttack(pCurPlot));
+            const bool bCanSetupAndFireNow = (bNeedsSetupToFire &&
+                                              !pUnit->isOutOfAttacks() &&
+                                              !pUnit->isEmbarked() &&
+                                              pUnit->GetRange() > 0 &&
+                                              pUnit->GetBaseRangedCombatStrength() > 0 &&
+                                              pUnit->getMoves() > moveDenom);
+            const bool bAlreadyCanRangeStrike = pUnit->canRangeStrike();
+            if ((bAlreadyCanRangeStrike || bCanSetupAndFireNow) && !pUnit->isOutOfAttacks()) {
                 const int iRange = std::min(24, pUnit->GetRange());
                 struct ScoredRanged {
                     Candidate cand;
@@ -4297,7 +4333,18 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                         if (!UnitsDetail::IsPlotVisible(pTarg, eTeam)) continue;
                         const int tx = pTarg->getX();
                         const int ty = pTarg->getY();
-                        if (!pUnit->canRangeStrikeAt(tx, ty, true, true)) continue;
+                        if (bAlreadyCanRangeStrike) {
+                            if (!pUnit->canRangeStrikeAt(tx, ty, true, true)) continue;
+                        } else {
+                            // Post-setup legality check matching CvUnit::canRangeStrikeAt(tx, ty, true, true)
+                            if (!pUnit->canEverRangeStrikeAt(tx, ty)) continue;
+                            if (pTarg->isCity()) {
+                                const CvCity* pTargCity = pTarg->getPlotCity();
+                                if (pTargCity == NULL || !kTeam.isAtWar(pTargCity->getTeam())) continue;
+                            } else {
+                                if (pUnit->rangeStrikeTarget(*pTarg, true) == NULL) continue;
+                            }
+                        }
 
                         const CvCity* pCity = pTarg->isEnemyCity(*pUnit) ? pTarg->getPlotCity() : NULL;
                         const CvUnit* pDef = pTarg->getVisibleEnemyDefender(ePlayer);
@@ -4408,6 +4455,54 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
             }
 
             // ----------------------------------------------------------
+            // B2) Siege Setup for Ranged Attack (Wave 8 P0 #1, V26)
+            // ----------------------------------------------------------
+            if (bNeedsSetupToFire) {
+                const int iSetupRange = std::min(24, std::max(1, pUnit->GetRange()));
+                int targetsInRange = 0;
+                bool hasEnemyCityInRange = false;
+                for (int dx = -iSetupRange; dx <= iSetupRange; ++dx) {
+                    for (int dy = -iSetupRange; dy <= iSetupRange; ++dy) {
+                        CvPlot* pTarg = plotXYWithRangeCheck(curX, curY, dx, dy, iSetupRange);
+                        if (!UnitsDetail::IsPlotVisible(pTarg, eTeam)) continue;
+                        if (!pUnit->canEverRangeStrikeAt(pTarg->getX(), pTarg->getY())) continue;
+                        if (pTarg->isCity()) {
+                            const CvCity* pTargCity = pTarg->getPlotCity();
+                            if (pTargCity != NULL && kTeam.isAtWar(pTargCity->getTeam())) {
+                                ++targetsInRange;
+                                hasEnemyCityInRange = true;
+                            }
+                        } else if (pUnit->rangeStrikeTarget(*pTarg, true) != NULL) {
+                            ++targetsInRange;
+                        }
+                    }
+                }
+                Candidate c = MakeCandidate(static_cast<int>(ACT_SETUP_RANGED),
+                                            uid, curX, curY,
+                                            "SIEGE_SETUP_RANGED",
+                                            0.0f);
+                c.v2_feat[0] = UnitsDetail::ClampF(static_cast<float>(targetsInRange) / 3.0f, 0.0f, 1.0f);
+                c.v2_feat[1] = static_cast<float>(curThreat) / 50.0f;
+                c.v2_feat[2] = static_cast<float>(curThreat) / 50.0f;
+                c.v2_feat[3] = hpFrac;
+                c.v2_feat[4] = static_cast<float>(curDefMod) / 100.0f;
+                c.v2_feat[5] = static_cast<float>(curAdjEnemies) / 4.0f;
+                c.has_v2_feat = true;
+                if (UnitsDetail::GetUnitFeatSchemaVersion() >= 2) {
+                    std::memcpy(c.feat, c.v2_feat, sizeof(c.v2_feat));
+                } else {
+                    c.feat[0] = (targetsInRange > 0) ? 2.5f : 0.4f;
+                    c.feat[2] = hasEnemyCityInRange ? 2.0f : ((targetsInRange > 0) ? 1.0f : 0.0f);
+                    c.feat[3] = hpFrac;
+                }
+                c.feat[6]  = bCanSetupAndFireNow ? 1.0f : 0.0f;
+                c.feat[7]  = (targetsInRange > 0) ? 1.0f : 0.0f;
+                c.feat[8]  = hasEnemyCityInRange ? 1.0f : 0.0f;
+                c.feat[14] = pCurPlot->IsFriendlyTerritory(ePlayer) ? 1.0f : 0.0f;
+                cands.push_back(c);
+            }
+
+            // ----------------------------------------------------------
             // C) Melee Attacks (adjacent visible enemies / cities, non-air)
             // ----------------------------------------------------------
             if (!bAir && !pUnit->isOutOfAttacks() && !pUnit->isOnlyDefensive() &&
@@ -4425,29 +4520,68 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
 
                     // Wave 7 Fix 3 (V26): When attacking an enemy city, pass NULL (not garrison pDef)
                     // to GetMaxAttackStrength so city attack strength isn't miscomputed against the garrison!
-                    const CvUnit* pAtkTarget = (UnitsDetail::IsV26SpaceConvEnabled() && pEnemyCity != NULL) ? NULL : pDef;
-                    const int atkStr = std::max(1, pUnit->GetMaxAttackStrength(pCurPlot, pAdj, pAtkTarget) / 100);
+                    const CvUnit* pAtkTarget = (v26SpaceConv && pEnemyCity != NULL) ? NULL : pDef;
+                    const int atkStr100 = pUnit->GetMaxAttackStrength(pCurPlot, pAdj, pAtkTarget);
+                    const int atkStr = std::max(1, atkStr100 / 100);
                     int defStr = 1;
                     float defHpFrac = 1.0f;
                     bool bCivilianCapture = false;
                     bool bCanCaptureCity = false;
 
+                    // Wave 8 P1 #1 (V26): Exact deterministic Civ 5 UI melee combat preview
+                    // (uses CP-DLL getMeleeCombatDamageCity / getMeleeCombatDamage with bIncludeRand=false).
+                    const int myCurrHp = std::max(1, pUnit->GetCurrHitPoints());
+                    const int myMaxHp  = std::max(1, pUnit->GetMaxHitPoints());
+                    int estDmgDealt = 0;
+                    int estDmgTaken = 0;
+                    int defMaxHp    = 100;
+                    bool bWillKill  = false;
+                    bool bWillDie   = false;
+
                     if (pEnemyCity != NULL) {
                         defStr = UnitsDetail::CityStrength1x(pEnemyCity);
                         const int cMaxHp = std::max(1, pEnemyCity->GetMaxHitPoints());
                         const int cCurrHp = std::max(1, cMaxHp - pEnemyCity->getDamage());
+                        defMaxHp = cMaxHp;
                         defHpFrac = static_cast<float>(cCurrHp) / static_cast<float>(cMaxHp);
-                        const float ratioCity = static_cast<float>(atkStr) / static_cast<float>(defStr);
-                        bCanCaptureCity = !pUnit->isNoCapture() &&
-                                          (cCurrHp <= std::max(25, static_cast<int>(30.0f * ratioCity)));
+                        if (v26SpaceConv) {
+                            const CvUnit* pGar = pEnemyCity->GetGarrisonedUnit();
+                            const int iGarMaxHp = (pGar != NULL && !pGar->IsDead()) ? pGar->GetMaxHitPoints() : 0;
+                            int iGarDmg = 0;
+                            estDmgDealt = pUnit->getMeleeCombatDamageCity(
+                                atkStr100, pEnemyCity, estDmgTaken, iGarMaxHp, iGarDmg, /*bIncludeRand=*/false);
+                            bCanCaptureCity = !pUnit->isNoCapture() && (estDmgDealt >= cCurrHp);
+                            bWillKill = (estDmgDealt >= cCurrHp);
+                            bWillDie  = (estDmgTaken >= myCurrHp);
+                        } else {
+                            const float ratioCity = static_cast<float>(atkStr) / static_cast<float>(defStr);
+                            bCanCaptureCity = !pUnit->isNoCapture() &&
+                                              (cCurrHp <= std::max(25, static_cast<int>(30.0f * ratioCity)));
+                        }
                     } else if (pDef != NULL) {
                         if (!pDef->IsCombatUnit()) {
                             bCivilianCapture = true;
                             defStr = 1;
                             defHpFrac = 0.0f;
+                            if (v26SpaceConv) {
+                                estDmgDealt = 100;
+                                estDmgTaken = 0;
+                                defMaxHp = 100;
+                                bWillKill = true;
+                                bWillDie  = false;
+                            }
                         } else {
-                            defStr = std::max(1, pDef->GetMaxDefenseStrength(pAdj, pUnit, pCurPlot) / 100);
+                            const int defStr100 = pDef->GetMaxDefenseStrength(pAdj, pUnit, pCurPlot);
+                            defStr = std::max(1, defStr100 / 100);
                             defHpFrac = UnitsDetail::UnitHpFraction(pDef);
+                            if (v26SpaceConv) {
+                                defMaxHp = std::max(1, pDef->GetMaxHitPoints());
+                                const int defCurrHp = std::max(1, pDef->GetCurrHitPoints());
+                                estDmgDealt = pUnit->getMeleeCombatDamage(
+                                    atkStr100, defStr100, estDmgTaken, /*bIncludeRand=*/false, pDef);
+                                bWillKill = (estDmgDealt >= defCurrHp);
+                                bWillDie  = (estDmgTaken >= myCurrHp);
+                            }
                         }
                     }
 
@@ -4500,7 +4634,8 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                     c.v2_feat[4] = defHpFrac;
                     c.v2_feat[5] = static_cast<float>(defStr) / 50.0f;
                     c.has_v2_feat = true;
-                    if (UnitsDetail::GetUnitFeatSchemaVersion() >= 2) {
+                    const bool bV2Melee = (UnitsDetail::GetUnitFeatSchemaVersion() >= 2);
+                    if (bV2Melee) {
                         std::memcpy(c.feat, c.v2_feat, sizeof(c.v2_feat));
                     } else {
                         c.feat[0] = value;
@@ -4510,13 +4645,22 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                         c.feat[4] = (1.0f - defHpFrac) * 1.5f;
                         c.feat[5] = static_cast<float>(postThreat) * 0.015f;
                     }
-                    c.feat[6]  = ratio;
-                    c.feat[7]  = hpFrac;
-                    c.feat[8]  = defHpFrac;
+                    if (v26SpaceConv && bV2Melee) {
+                        // Wave 8 P1 #1: Replace duplicate feat[6..8] (ratio, hpFrac, defHpFrac) and
+                        // redundant terrain feat[12] with exact human-UI deterministic combat preview!
+                        c.feat[6]  = UnitsDetail::ClampF(static_cast<float>(estDmgDealt) / static_cast<float>(defMaxHp), 0.0f, 1.5f);
+                        c.feat[7]  = UnitsDetail::ClampF(static_cast<float>(estDmgTaken) / static_cast<float>(myMaxHp), 0.0f, 1.5f);
+                        c.feat[8]  = bWillKill ? 1.0f : 0.0f;
+                        c.feat[12] = bWillDie  ? 1.0f : 0.0f;
+                    } else {
+                        c.feat[6]  = ratio;
+                        c.feat[7]  = hpFrac;
+                        c.feat[8]  = defHpFrac;
+                        c.feat[12] = static_cast<float>(defMod) / 100.0f;
+                    }
                     c.feat[9]  = (pEnemyCity != NULL) ? 1.0f : 0.0f;
                     c.feat[10] = bCanCaptureCity ? 1.0f : 0.0f;
                     c.feat[11] = riverCross ? 1.0f : 0.0f;
-                    c.feat[12] = static_cast<float>(defMod) / 100.0f;
                     c.feat[13] = bCivilianCapture ? 1.0f : 0.0f;
                     c.feat[14] = (pEnemyCity != NULL && GET_PLAYER(pEnemyCity->getOwner()).getNumCities() == 1) ? 1.0f : 0.0f;
                     c.feat[15] = static_cast<float>((mTargId >= 0 ? (mTargId % 97) : 0)) / 97.0f;
@@ -4886,6 +5030,7 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
 
                     // Exact BNW remaining moves after stepping to pHex (determines same-turn fire/attack capability!)
                     const int stepDist = plotDistance(curX, curY, hx, hy);
+                    const bool bIsGoalPathPlot = (pHex == pGoalPathEnd || pHex == pGoalPathFirst);
                     int movesAfterStep = 0;
                     if (stepDist == 1) {
                         const int stepCost = pHex->movementCost(pUnit, pCurPlot, curMoves);
@@ -4903,6 +5048,11 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                             const int c2 = pHex->movementCost(pUnit, pMid, rem1);
                             const int rem2 = std::max(0, rem1 - c2);
                             if (rem2 > bestRem) bestRem = rem2;
+                        }
+                        if (v26SpaceConv && bestRem < 0 && !bIsGoalPathPlot) {
+                            // Wave 8 P0 #2: Drop unreachable ring-2 phantom ACT_MOVE candidates so units
+                            // never pick an impossible hex and forfeit their turn via finishMoves().
+                            continue;
                         }
                         movesAfterStep = (bestRem >= 0) ? bestRem : 0;
                     } else if (stepDist >= 3 && curMoves > 0) {
@@ -4967,6 +5117,10 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                                     ++nVis;
                                 }
                             }
+                        }
+                        if (v26SpaceConv && bestTargetRem < 0 && !bIsGoalPathPlot) {
+                            // Wave 8 P0 #2: Drop unreachable ring-3+ phantom ACT_MOVE candidates.
+                            continue;
                         }
                         movesAfterStep = (bestTargetRem >= 0) ? bestTargetRem : 0;
                     }
@@ -5318,6 +5472,7 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
             const int prevX = pUnit->getX();
             const int prevY = pUnit->getY();
             const bool prevOutOfAttacks = pUnit->isOutOfAttacks();
+            const bool prevSetUp = v26SpaceConv ? pUnit->isSetUpForRangedAttack() : false;
             bool ok = true;
             bool terminalAction = false;
 
@@ -5325,7 +5480,21 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                 NeuralOrderScope scope(ePlayer, SUB_UNIT_ORDER);
                 switch (static_cast<CombatAction>(chosen.id)) {
                 case ACT_RANGE_ATTACK:
-                    pUnit->PushMission(CvTypes::getMISSION_RANGE_ATTACK(), chosen.x, chosen.y, 0);
+                    if (v26SpaceConv &&
+                        !pUnit->isSetUpForRangedAttack() &&
+                        pUnit->canSetUpForRangedAttack(pCurPlot)) {
+                        pUnit->PushMission(CvTypes::getMISSION_SET_UP_FOR_RANGED_ATTACK());
+                        if (pUnit->isSetUpForRangedAttack() &&
+                            pUnit->getMoves() > 0 &&
+                            pUnit->canRangeStrikeAt(chosen.x, chosen.y, true, true)) {
+                            pUnit->PushMission(CvTypes::getMISSION_RANGE_ATTACK(), chosen.x, chosen.y, 0);
+                        }
+                    } else {
+                        pUnit->PushMission(CvTypes::getMISSION_RANGE_ATTACK(), chosen.x, chosen.y, 0);
+                    }
+                    break;
+                case ACT_SETUP_RANGED:
+                    pUnit->PushMission(CvTypes::getMISSION_SET_UP_FOR_RANGED_ATTACK());
                     break;
                 case ACT_AIR_STRIKE:
                     // Verified in CvUnitMission.cpp L459 & CvUnit.cpp L30374:
@@ -5416,7 +5585,9 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                     const int postMoveThreat4 = threatMap.EstimateThreat(pMovedU->plot(), 4);
                     revealedEnemy4 = (postMoveThreat4 > preMoveThreat4);
                 }
-                NotifyWorldUnitMoved(ePlayer, revealedEnemy4);
+                const bool hasVisibleEnemies = (!threatMap.unitEntries.empty() || !threatMap.cityEntries.empty());
+                const bool combatRefresh = (v26SpaceConv && (hasVisibleEnemies || eDoneAct == ACT_SWAP_UNIT));
+                NotifyWorldUnitMoved(ePlayer, revealedEnemy4, combatRefresh);
             } else if (eDoneAct == ACT_MELEE_ATTACK || eDoneAct == ACT_RANGE_ATTACK ||
                        eDoneAct == ACT_AIR_STRIKE || eDoneAct == ACT_NUKE) {
                 threatMap.MarkDirty();
@@ -5429,7 +5600,7 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                         enemyKilledRefresh = true;
                     }
                 }
-                if (!enemyKilledRefresh && UnitsDetail::IsV26SpaceConvEnabled()) {
+                if (!enemyKilledRefresh && v26SpaceConv) {
                     const CvUnit* pAttCheck = kPlayer.getUnit(uid);
                     if (pAttCheck != NULL && !pAttCheck->IsDead() && !pAttCheck->isDelayedDeath()) {
                         // Wave 7 Fix 2: Refresh cached enemy unit/city HP after non-lethal combat attacks
@@ -5437,8 +5608,16 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                         NotifyWorldCombatResolved(ePlayer);
                     }
                 }
+            } else if (eDoneAct == ACT_PILLAGE) {
+                if (v26SpaceConv) {
+                    // Wave 8 P0 #3: Refresh WorldEncodeCache after Pillage (unit healed + gold gained).
+                    NotifyWorldCombatResolved(ePlayer);
+                }
             } else if (eDoneAct == ACT_PLUNDER_TR) {
                 threatMap.MarkDirty();
+                if (v26SpaceConv) {
+                    NotifyWorldCombatResolved(ePlayer);
+                }
             } else if (eDoneAct == ACT_DISBAND) {
                 NotifyWorldEntityDead(ePlayer, uid, 2);
             }
@@ -5464,7 +5643,8 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
             const bool progressed = (pUnit->getMoves() < prevMoves) ||
                                     (pUnit->getX() != prevX) ||
                                     (pUnit->getY() != prevY) ||
-                                    (pUnit->isOutOfAttacks() != prevOutOfAttacks);
+                                    (pUnit->isOutOfAttacks() != prevOutOfAttacks) ||
+                                    (v26SpaceConv && pUnit->isSetUpForRangedAttack() != prevSetUp);
             if (!progressed) {
                 NeuralOrderScope scope(ePlayer, SUB_UNIT_ORDER);
                 pUnit->finishMoves();

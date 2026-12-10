@@ -9,7 +9,7 @@ Any coding or ML agent working in this repository **MUST follow these rules auto
 - **3 Canonical Files (+ Learning Integrity Playbook):**
   1. **`docs/research_program.md`** — North Star goals, P0 invariants, 4 Architectural Ceiling Detectors, and Pull-Based Stack-Escalation Council rules.
   2. **`docs/LEARNING_INTEGRITY_PLAYBOOK.md`** — Mandatory 5-Gate pipeline (`Gate 0 -> Gate 4`), mutation testing, mathematical non-negotiables (discounted return dominance, strictly causal sampling, exact truncation), primary learning-health metrics, 36-seed eval ladder, and autonomous methodology loop.
-  3. **`runs/experiments.jsonl` → `runs/BOARD.md`** — Append-only experiment log & 1-page scoreboard (`scripts/fc_lab_coord.py record-exp|render-board`).
+  3. **`runs/experiments.jsonl` → `runs/BOARD.md`** & **`runs/scientific_registry.db`** (`scripts/fc_lab_memory.py`) — Append-only experiment board + permanent SQLite scientific memory (record every experiment, confirmed bug + regression test, and hypothesis; inspect with `python3 scripts/fc_lab_memory.py --summary`).
   4. **`runs/HANDOFF.md`** — Live state handoff for crash-only restart.
 - **4 Slim Harness Primitives (`docs/controller_harness.md`):**
   - `scripts/fc_controller_harness.py` — Pure Infra Guard (budget cap `$750` / `$20` reserve floor, orphan VM reaper, stale lease cleanup, shard pruner, crash-only restart; zero LLM calls, zero tmux injections).
@@ -44,9 +44,10 @@ Before launching cloud training or eval waves, run inline verification, Gate 1 L
 make verify
 python3 scripts/fc_referee_audit.py --check-ceilings
 python3 scripts/fc_learning_integrity_gate.py --json
-pytest tests/test_learning_integrity_mutations.py tests/test_rl_learning_fixes.py -q
+pytest tests/test_learning_integrity_mutations.py tests/test_rl_learning_fixes.py tests/test_rl_differential_oracle.py tests/test_fc_on_mode_invariants.py -q
 ```
 
+- **4-Division Independent Verification & Claim Discipline (`docs/LEARNING_INTEGRITY_PLAYBOOK.md` §6):** Every wave automatically runs all 4 executable verification gates and a rotating deep audit across **(1) RL Math & Differential Oracle**, **(2) Action-Space & Cache ON-Mode Oracle**, **(3) Reward & Credit Assignment**, and **(4) Infrastructure Throughput & Capacity** — without waiting for the owner to ask. Every report MUST label each item's exact stage: **Proposed → Implemented → Tested → Deployed → Empirically Verified**, and log every experiment, confirmed bug + regression test, and hypothesis into `runs/scientific_registry.db`.
 - **Production-Verified Done:** A fix is NOT verified when code compiles, unit tests pass, or VMs boot — it is verified only when the complete production pipeline succeeds end-to-end under realistic load (e.g., `>= 2` consecutive accepted PPO updates) and demonstrates the intended learning behavior.
 - **Autonomous Methodology Discovery Loop (`docs/LEARNING_INTEGRITY_PLAYBOOK.md` §5.4–5.5):**
   - Completed sealed/dev evals (`scripts/fc_eval_fleet.py`) embed `reward_quality_and_routing` in `eval_summary.json`, log `[eval_routing]`, and append 1 record to `runs/EXPERIMENT_LEDGER.jsonl`.

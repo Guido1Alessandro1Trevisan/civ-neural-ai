@@ -159,7 +159,7 @@ enum EmpireFeatIndex {
 
 // Lightweight mid-turn WorldEncodeCache refresh hooks (wired by CivFullControlPlayer.h to FullControlNetRuntime).
 // entityNs: 0=any, 1=own_city, 2=own_unit, 3=enemy_unit, 4=enemy_city (prevents cross-namespace ID collisions!)
-typedef void (*WorldEntityMovedFn)(int seat, bool revealedNewEnemy);
+typedef void (*WorldEntityMovedFn)(int seat, bool revealedNewEnemy, bool combatActive);
 typedef void (*WorldEntityDeadFn)(int seat, int entityId, int entityNs);
 typedef void (*WorldCombatResolvedFn)(int seat);
 
@@ -182,9 +182,9 @@ inline void RegisterWorldCacheHooks(WorldEntityMovedFn movedFn, WorldEntityDeadF
 inline void RegisterWorldCombatHook(WorldCombatResolvedFn combatFn) {
     RegisteredWorldCombatHook() = combatFn;
 }
-inline void NotifyWorldUnitMoved(PlayerTypes ePlayer, bool revealedNewEnemy = false) {
+inline void NotifyWorldUnitMoved(PlayerTypes ePlayer, bool revealedNewEnemy = false, bool combatActive = false) {
     WorldEntityMovedFn fn = RegisteredWorldMovedHook();
-    if (fn != NULL) fn(static_cast<int>(ePlayer), revealedNewEnemy);
+    if (fn != NULL) fn(static_cast<int>(ePlayer), revealedNewEnemy, combatActive);
 }
 inline void NotifyWorldEntityDead(PlayerTypes ePlayer, int entityId, int entityNs = 0) {
     WorldEntityDeadFn fn = RegisteredWorldDeadHook();

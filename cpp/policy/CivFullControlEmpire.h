@@ -134,12 +134,20 @@ inline void TruncateCandidatesByPriority(std::vector<Candidate>& cands,
                           "TruncateCandidatesByPriority", "raw_k>maxK", deltaBuf);
     }
     if (sub == SUB_CITY_PRODUCTION) {
-        // Pure-Neural Pruning Guard (V2): NEVER use legacy prior_score; unconditionally preserve Settlers,
-        // Apollo/Spaceship Parts, Science/Prod core buildings, and Military units inside K <= 64!
+        const bool v26KeepVictory = IsV26SpaceConvEnabled();
+        // Pure-Neural Pruning Guard (V2): NEVER use legacy prior_score; unconditionally preserve
+        // Victory Projects & Spaceship Parts (top tier under V26), Settlers, Science/Prod core buildings,
+        // and Military units inside K <= 64!
         std::stable_sort(cands.begin(), cands.end(),
-                         [](const Candidate& a, const Candidate& b) {
-                             const float keepA = ((a.feat[8] > 0.75f || a.feat[9] > 0.75f || a.feat[12] > 0.75f) ? 6.0f : 0.0f);
-                             const float keepB = ((b.feat[8] > 0.75f || b.feat[9] > 0.75f || b.feat[12] > 0.75f) ? 6.0f : 0.0f);
+                         [v26KeepVictory](const Candidate& a, const Candidate& b) {
+                             const bool vicA = v26KeepVictory &&
+                                               ((a.sub_id == static_cast<int>(ORDER_CREATE) && a.feat[12] > 0.45f) ||
+                                                (a.sub_id == static_cast<int>(ORDER_TRAIN) && a.feat[12] > 0.75f));
+                             const bool vicB = v26KeepVictory &&
+                                               ((b.sub_id == static_cast<int>(ORDER_CREATE) && b.feat[12] > 0.45f) ||
+                                                (b.sub_id == static_cast<int>(ORDER_TRAIN) && b.feat[12] > 0.75f));
+                             const float keepA = vicA ? 20.0f : ((a.feat[8] > 0.75f || a.feat[9] > 0.75f || a.feat[12] > 0.75f) ? 6.0f : 0.0f);
+                             const float keepB = vicB ? 20.0f : ((b.feat[8] > 0.75f || b.feat[9] > 0.75f || b.feat[12] > 0.75f) ? 6.0f : 0.0f);
                              const float sa = keepA - 0.35f * detail::SanitizeFloat(a.feat[7]) - 0.20f * detail::SanitizeFloat(a.feat[6]);
                              const float sb = keepB - 0.35f * detail::SanitizeFloat(b.feat[7]) - 0.20f * detail::SanitizeFloat(b.feat[6]);
                              return sa > sb;
@@ -2379,7 +2387,8 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
                                        BrainT& brain,
                                        AuditT& audit,
                                        bool bCombatOnly = false,
-                                       const empire_detail::EmpireProdSummary* pSharedSummary = NULL) {
+                                       const empire_detail::EmpireProdSummary* pSharedSummary = NULL,
+                                       bool bSkipCityCombat = false) {
     if (!kPlayer.isAlive() || kPlayer.isBarbarian() || kPlayer.isMinorCiv()) {
         return;
     }
@@ -2388,9 +2397,8 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
     const TeamTypes eTeam = kPlayer.getTeam();
     const CvTeam& kTeam = GET_TEAM(eTeam);
     const int turn = GC.getGame().getGameTurn();
-    empire_detail::EmpireProdSummary localSummary;
-    const empire_detail::EmpireProdSummary& summary =
-        (pSharedSummary != NULL) ? *pSharedSummary : (localSummary = empire_detail::CollectEmpireSummary(kPlayer));
+    empire_detail::EmpireProdSummary summary =
+        (pSharedSummary != NULL) ? *pSharedSummary : empire_detail::CollectEmpireSummary(kPlayer);
 
     // ------------------------------------------------------------------------
     // Part 3A: Conquered Cities — Annex vs Puppet vs Raze (SUB_CITY_CONQUEST)
@@ -2757,7 +2765,7 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
     // ------------------------------------------------------------------------
     // Part 3C: City Ranged Strike (SUB_CITY_COMBAT)
     // ------------------------------------------------------------------------
-    {
+    if (!bSkipCityCombat) {
         int iCityLoop = 0;
         for (CvCity* pCity = kPlayer.firstCity(&iCityLoop); pCity != NULL; pCity = kPlayer.nextCity(&iCityLoop)) {
             if (!kPlayer.isTurnActive()) break;
@@ -3076,6 +3084,12 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
             audit.RecordOrderExecution(ePlayer, SUB_CITY_PURCHASE,
                                        (ePurchaseYield == YIELD_GOLD) ? "Empire::GoldPurchase" : "Empire::FaithPurchase",
                                        ok, turn);
+            if (ok && empire_detail::IsV26SpaceConvEnabled()) {
+                // Wave 8 P0 #3: Refresh WorldEncodeCache & summary immediately after Gold/Faith purchase
+                // so subsequent Faith/Tile buys & city production see spawned unit/building and updated treasury.
+                summary = empire_detail::CollectEmpireSummary(kPlayer);
+                NotifyWorldCombatResolved(ePlayer);
+            }
         }
     }
 
@@ -3161,6 +3175,10 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
                     const CvPlot* pBought = GC.getMap().plot(chosen.x, chosen.y);
                     const bool ok = (pBought != NULL && pBought->getOwner() == ePlayer);
                     audit.RecordOrderExecution(ePlayer, SUB_CITY_PURCHASE, "Empire::BuyPlot", ok, turn);
+                    if (ok && empire_detail::IsV26SpaceConvEnabled()) {
+                        summary = empire_detail::CollectEmpireSummary(kPlayer);
+                        NotifyWorldCombatResolved(ePlayer);
+                    }
                 }
             }
         }

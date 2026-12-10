@@ -117,9 +117,9 @@ inline uint32_t& WorldEpochCounterForSeat(PlayerTypes ePlayer) {
 
 inline void RefreshWorldSnapshotAndEncode(CvPlayer& kPlayer, bool isNewTurn, bool forceExtract);
 
-inline void OnWorldUnitMovedBridge(int seat, bool revealedNewEnemy) {
+inline void OnWorldUnitMovedBridge(int seat, bool revealedNewEnemy, bool combatActive) {
     CivFCNet::WorldEncodeCache& cache = CivFCNet::FullControlNetRuntime::Instance().SeatCache(seat);
-    cache.OnUnitMoved(revealedNewEnemy);
+    cache.OnUnitMoved(revealedNewEnemy, combatActive);
     // Re-extract full 64-token FoW snapshot immediately when move/reveal flips dirty_flag
     // (never let ScoreForFullControl fall back to a 3-token empty snapshot!).
     if (cache.IsDirty() && seat >= 0 && seat < MAX_MAJOR_CIVS) {
@@ -332,8 +332,14 @@ inline void RunFullControlCities(CvPlayer& kPlayer) {
     const bool wantCityCitizens = cfg.IsSubsystemEnabled(CivFC::SUB_CITY_CITIZENS);
     const bool wantCityCombat   = cfg.IsSubsystemEnabled(CivFC::SUB_CITY_COMBAT);
     const bool wantCityPurchase = cfg.IsSubsystemEnabled(CivFC::SUB_CITY_PURCHASE);
-    const bool wantCityMgmt     = wantCityConquest || wantCityCitizens || wantCityCombat || wantCityPurchase;
-    const bool cityCombatOnly   = wantCityCombat && !wantCityConquest && !wantCityCitizens && !wantCityPurchase;
+    // Wave 8 P0 #4 (V26): Defer SUB_CITY_COMBAT out of RunFullControlCities so cities bombard
+    // inside RunFullControlUnits with full post-move focus-fire.
+    const bool v26SpaceConv     = empire_detail::IsV26SpaceConvEnabled();
+    const bool deferCityCombat  = v26SpaceConv && wantCityCombat;
+    const bool wantCityMgmt     = wantCityConquest || wantCityCitizens || wantCityPurchase ||
+                                  (wantCityCombat && !deferCityCombat);
+    const bool cityCombatOnly   = !deferCityCombat && wantCityCombat &&
+                                  !wantCityConquest && !wantCityCitizens && !wantCityPurchase;
     const bool wantCityProd     = cfg.IsSubsystemEnabled(CivFC::SUB_CITY_PRODUCTION);
     const bool wantTrade        = cfg.IsSubsystemEnabled(CivFC::SUB_TRADE_ROUTE);
 
@@ -346,9 +352,22 @@ inline void RunFullControlCities(CvPlayer& kPlayer) {
 
         IPlayerBrain& brain = GetActiveBrain();
         // Share a single EmpireProdSummary snapshot across all three city-phase controllers.
-        const empire_detail::EmpireProdSummary sharedSummary = empire_detail::CollectEmpireSummary(kPlayer);
+        empire_detail::EmpireProdSummary sharedSummary = empire_detail::CollectEmpireSummary(kPlayer);
         if (wantCityMgmt) {
-            RunCityManagementAndCombat(kPlayer, brain, audit, cityCombatOnly, &sharedSummary);
+            const int faithBefore = v26SpaceConv ? kPlayer.GetFaithTimes100() : 0;
+            const int unitsBefore = v26SpaceConv ? kPlayer.getNumUnits() : 0;
+            RunCityManagementAndCombat(kPlayer, brain, audit, cityCombatOnly, &sharedSummary, deferCityCombat);
+            if (v26SpaceConv) {
+                const int goldAfter  = (kPlayer.GetTreasury() != NULL) ? kPlayer.GetTreasury()->GetGold() : 0;
+                const int faithAfter = kPlayer.GetFaithTimes100();
+                const int unitsAfter = kPlayer.getNumUnits();
+                if (goldAfter != sharedSummary.treasury_gold ||
+                    faithAfter != faithBefore ||
+                    unitsAfter != unitsBefore) {
+                    // Wave 8 P0 #3: Refresh sharedSummary after Gold/Faith/Tile purchase before Production & Trade.
+                    sharedSummary = empire_detail::CollectEmpireSummary(kPlayer);
+                }
+            }
         }
         if (wantCityProd) {
             RunCityProduction(kPlayer, brain, audit, &sharedSummary);
@@ -418,11 +437,11 @@ inline void RunFullControlUnits(CvPlayer& kPlayer) {
         if (wantMilOp) {
             opPlan = SelectMilitaryOperations(kPlayer, brain, audit);
         }
-        if (UnitsDetail::IsV26SpaceConvEnabled() && wantGP) {
-            UnitsDetail::UnblockCapitalForSpaceshipParts(kPlayer);
-        }
         if (wantSettlerWkr) {
             RunSettlersAndWorkers(kPlayer, brain, audit);
+        }
+        if (UnitsDetail::IsV26SpaceConvEnabled() && wantGP) {
+            UnitsDetail::UnblockCapitalForSpaceshipParts(kPlayer);
         }
         if (wantGP) {
             RunGreatPeople(kPlayer, opPlan, brain, audit);
@@ -440,7 +459,9 @@ inline void RunFullControlUnits(CvPlayer& kPlayer) {
             RunCombatAndReconUnits(kPlayer, opPlan, brain, audit);
         }
     } else {
-        if (wantCityCombat && kPlayer.isTurnActive()) {
+        // Wave 8 P0 #4 (V26): Defer pre-unit city bombardment so cities fire once post-move
+        // below with full post-move focus-fire visibility.
+        if (wantCityCombat && kPlayer.isTurnActive() && !empire_detail::IsV26SpaceConvEnabled()) {
             RunCityManagementAndCombat(kPlayer, brain, audit, true);
         }
         if (wantUnitOrder && wantMilOp && wantSettlerWkr && wantGP) {
@@ -453,11 +474,11 @@ inline void RunFullControlUnits(CvPlayer& kPlayer) {
             if (wantMilOp) {
                 opPlan = SelectMilitaryOperations(kPlayer, brain, audit);
             }
-            if (UnitsDetail::IsV26SpaceConvEnabled() && wantGP) {
-                UnitsDetail::UnblockCapitalForSpaceshipParts(kPlayer);
-            }
             if (wantSettlerWkr) {
                 RunSettlersAndWorkers(kPlayer, brain, audit);
+            }
+            if (UnitsDetail::IsV26SpaceConvEnabled() && wantGP) {
+                UnitsDetail::UnblockCapitalForSpaceshipParts(kPlayer);
             }
             if (wantGP) {
                 RunGreatPeople(kPlayer, opPlan, brain, audit);

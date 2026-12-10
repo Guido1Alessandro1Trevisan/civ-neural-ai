@@ -89,9 +89,164 @@ DIFF_TO_ID = {
     "selfplay": 5,
 }
 
-DEFAULT_RL_V_WIN_MIN: float = -1.0
-DEFAULT_RL_V_WIN_MAX: float = 3.3
+DEFAULT_RL_V_WIN_MIN: float = -1.5
+DEFAULT_RL_V_WIN_MAX: float = 3.8
 DEFAULT_MEM_DRIFT_COEF: float = 0.02
+DEFAULT_SUB_BALANCE_ALPHA: float = 0.70
+SUB_PG_WEIGHT_MIN: float = 0.15
+SUB_PG_WEIGHT_MAX: float = 6.00
+DEFAULT_RL_CRITIC_GRAD_SCALE: float = 0.1
+DEFAULT_CRN_GRPO_MIN_EPISODES: int = 4
+DEFAULT_CRN_GRPO_WEIGHT: float = 0.25
+DEFAULT_VAL_MAX_SUB_KL_MIN_SAMPLES: int = 32
+DEFAULT_VAL_MAX_SUB_KL_FULL_WEIGHT_SAMPLES: int = 128
+
+
+def compute_turn_inverse_decision_weights(
+    episode_ids: Optional[Any],
+    turns: Optional[Any],
+    *,
+    n_samples: Optional[int] = None,
+) -> np.ndarray:
+    """Compute per-row `1.0 / decisions_in_turn` weights grouped strictly by `(episode_id, turn)`.
+
+    Ensures a 25-unit late war turn has exact total weight `1.0` (matching a 1-decision
+    founding/tech turn) for `v_loss`, `cap_risk_bce`, and `diff_adv` normalization.
+    """
+    if turns is None:
+        n = int(n_samples or (len(episode_ids) if episode_ids is not None else 0))
+        return np.ones((n,), dtype=np.float32)
+
+    if hasattr(turns, "detach"):
+        t_np = turns.detach().cpu().numpy().astype(np.int64, copy=False).reshape(-1)
+    else:
+        t_np = np.asarray(turns, dtype=np.int64).reshape(-1)
+    n = int(t_np.shape[0])
+    if n == 0:
+        return np.empty((0,), dtype=np.float32)
+
+    if episode_ids is None:
+        ep_np = np.zeros((n,), dtype=np.int64)
+    elif hasattr(episode_ids, "detach"):
+        ep_np = episode_ids.detach().cpu().numpy().astype(np.int64, copy=False).reshape(-1)
+    else:
+        ep_np = np.asarray(episode_ids, dtype=np.int64).reshape(-1)
+    if ep_np.shape[0] != n:
+        raise ValueError(f"episode_ids length {ep_np.shape[0]} != turns length {n}")
+
+    order = np.lexsort((t_np, ep_np))
+    ep_s = ep_np[order]
+    t_s = t_np[order]
+    is_new = np.empty((n,), dtype=np.bool_)
+    is_new[0] = True
+    if n > 1:
+        is_new[1:] = (ep_s[1:] != ep_s[:-1]) | (t_s[1:] != t_s[:-1])
+    starts = np.flatnonzero(is_new)
+    counts = np.diff(np.append(starts, n)).astype(np.float32)
+    inv_sorted = np.repeat(1.0 / np.maximum(counts, np.float32(1.0)), counts.astype(np.int64))
+    w = np.empty((n,), dtype=np.float32)
+    w[order] = inv_sorted
+    return w
+
+
+def compute_sub_pg_weights(
+    sid_tr: Any,
+    *,
+    n_subsystems: int = 15,
+    alpha: float = DEFAULT_SUB_BALANCE_ALPHA,
+    clamp_min: float = SUB_PG_WEIGHT_MIN,
+    clamp_max: float = SUB_PG_WEIGHT_MAX,
+) -> Any:
+    """Compute sample-mean-normalized inverse-frequency per-subsystem PG weights."""
+    import torch
+
+    n_sub = int(n_subsystems)
+    is_torch_sid = hasattr(sid_tr, "device") and not isinstance(sid_tr, np.ndarray)
+    dev = sid_tr.device if is_torch_sid else torch.device("cpu")
+    weights = torch.ones((n_sub,), dtype=torch.float32, device=dev)
+    alpha_f = float(alpha)
+    if alpha_f <= 0.0:
+        return weights
+    sid_l = sid_tr.long().clamp(0, n_sub - 1) if is_torch_sid else torch.as_tensor(sid_tr, dtype=torch.long).clamp(0, n_sub - 1)
+    if int(sid_l.numel()) == 0:
+        return weights
+    counts = torch.bincount(sid_l, minlength=n_sub).float()
+    pos = counts > 0
+    if not bool(pos.any().item()):
+        return weights
+    mean_c = counts[pos].mean().clamp(min=1.0)
+    w_raw = torch.where(pos, (mean_c / counts.clamp(min=1.0)).pow(alpha_f), torch.ones_like(counts))
+    w_raw = w_raw.clamp(float(clamp_min), float(clamp_max))
+    mean_w = w_raw[sid_l].mean().clamp(min=1e-6)
+    return (w_raw / mean_w).to(dev)
+
+
+def compute_ppo_pg_row(
+    ratio: Any,
+    r_clip: Any,
+    vtrace_rho: Any,
+    adv_eff: Any,
+    *,
+    clip_eps: float,
+    rho_bar: Optional[float] = None,
+    behavior_temp: Optional[Any] = None,
+) -> Any:
+    """Compute temperature-invariant, V-Trace-bounded PPO clipped surrogate per row.
+
+    - Multiplies `pg_row` by detached `behavior_temp` so differentiating `new_lp_beh = log_softmax(logits / T)`
+      cancels the `1/T` gradient amplification across `T in [0.15, 0.35]` and matches `ema_kl`/`ent` at `T=1.0`.
+    - When `rho_bar > 0`, caps positive clipping at `min(1 + clip_eps, rho_bar)` and bounds extreme off-policy
+      negative-advantage gradients by detached `min(1, rho_bar / ratio)` while ALWAYS preserving a live
+      negative gradient when `adv_eff < 0` and `ratio >= 1 - clip_eps`.
+    """
+    import torch
+
+    eps_f = float(clip_eps)
+    has_rho = rho_bar is not None and float(rho_bar) > 0.0
+    if has_rho:
+        rho_f = float(rho_bar)
+        r_hi = min(1.0 + eps_f, rho_f)
+        r_lo = min(1.0 - eps_f, r_hi)
+        r_clip_ppo = ratio.clamp(r_lo, r_hi)
+        vt_scale = (vtrace_rho / ratio.clamp(min=1e-8)).detach()
+        use_unclipped = torch.where(adv_eff >= 0.0, ratio <= r_hi, ratio >= r_lo)
+        pg_row = -torch.where(use_unclipped, (vt_scale * ratio) * adv_eff, r_clip_ppo.detach() * adv_eff)
+    else:
+        pg_row = -torch.minimum(ratio * adv_eff, r_clip * adv_eff)
+    if behavior_temp is not None:
+        bt_scale = behavior_temp.detach().to(device=pg_row.device, dtype=pg_row.dtype).clamp(min=1e-3)
+        pg_row = pg_row * bt_scale
+    return pg_row
+
+
+def compute_shrunk_max_sub_kl(
+    sub_kl_by_id: Mapping[int, float],
+    sub_cnt_by_id: Union[Mapping[int, int], Sequence[int], np.ndarray],
+    *,
+    min_samples: int = DEFAULT_VAL_MAX_SUB_KL_MIN_SAMPLES,
+    full_weight_samples: int = DEFAULT_VAL_MAX_SUB_KL_FULL_WEIGHT_SAMPLES,
+) -> Tuple[float, int, Dict[int, float]]:
+    """Compute min-sample shrunk max per-subsystem KL (`cnt >= min_samples`, shrunk by `min(1.0, cnt / full_weight_samples)`)."""
+    min_n = max(1, int(min_samples))
+    full_n = float(max(min_n, int(full_weight_samples)))
+    shrunk: Dict[int, float] = {}
+    for sid_i, v in sub_kl_by_id.items():
+        if v is None:
+            continue
+        vf = float(v)
+        if not math.isfinite(vf):
+            continue
+        sid_int = int(sid_i)
+        if isinstance(sub_cnt_by_id, Mapping):
+            cnt = int(sub_cnt_by_id.get(sid_int, 0))
+        else:
+            cnt = int(sub_cnt_by_id[sid_int]) if 0 <= sid_int < len(sub_cnt_by_id) else 0
+        if cnt >= min_n:
+            shrunk[sid_int] = round(vf * min(1.0, float(cnt) / full_n), 6)
+    if not shrunk:
+        return 0.0, -1, shrunk
+    max_sid = max(shrunk, key=shrunk.__getitem__)
+    return round(float(shrunk[max_sid]), 6), int(max_sid), shrunk
 
 
 def compute_normalized_advantages(
@@ -103,21 +258,24 @@ def compute_normalized_advantages(
     *,
     crn_grpo: bool = True,
     min_group_decisions: int = 32,
-    min_group_episodes: int = 2,
+    min_group_episodes: int = DEFAULT_CRN_GRPO_MIN_EPISODES,
+    crn_grpo_weight: float = DEFAULT_CRN_GRPO_WEIGHT,
     done_t: Optional[Any] = None,
     cf_score_t: Optional[Any] = None,
     turn_t: Optional[Any] = None,
+    turn_weights_t: Optional[Any] = None,
 ) -> Tuple[Any, Dict[str, Any]]:
-    """Normalize advantages safely with episode-level CRN-GRPO and per-difficulty fallback.
+    """Normalize advantages safely with turn-uniform `diff_adv` and episode-level CRN-GRPO.
 
-    Single-episode `(diff_id, seed)` groups MUST NOT normalize against themselves (which zeros
-    out all between-game win/loss credit!). When a `(diff_id, seed)` group contains at least
-    `min_group_episodes` distinct episodes AND at least `min_group_decisions` decisions, CRN-GRPO
-    computes ONE episode-level scalar outcome `R_ep` per distinct episode (`cf_score` if provided,
-    else earliest-turn / turn-0 return `ret_ep`), normalizes **episode-uniformly** across the `K`
-    distinct episodes (`grpo_ep = (R_ep - mean_ep) / (std_ep + 0.10)`), broadcasts `grpo_ep` to
-    each episode's rows (preventing mixed-turn `G_t` zombie & opening inversion!), and blends with
-    per-difficulty normalized GAE (`crit_g = diff_adv[m_g]`) via `0.65 * grpo_g + 0.35 * crit_g`.
+    - Weights `diff_adv` mean & std by `1.0 / decisions_in_turn` (per `(episode_id, turn)`)
+      when turn metadata or `turn_weights_t` is provided so 25-unit war turns do not dominate
+      1-decision founding/tech turns.
+    - Single-episode and partial-replicate (`n_eps_g < min_group_episodes`, default `3`)
+      `(diff_id, seed)` groups fall back cleanly to per-difficulty `diff_adv` to avoid
+      streaming partial-group bias.
+    - Complete CRN groups (`n_eps_g >= min_group_episodes` and `cnt_g >= min_group_decisions`)
+      blend episode-uniform CRN-GRPO with per-difficulty GAE via
+      `0.25 * grpo_g + 0.75 * crit_g` (configurable via `crn_grpo_weight`).
     """
     import torch
 
@@ -138,8 +296,26 @@ def compute_normalized_advantages(
     cf_f = cf_score_t.float() if cf_score_t is not None else None
     turn_l = turn_t.long() if turn_t is not None else None
 
-    g_mean = raw_f.mean()
-    g_std = raw_f.std(unbiased=False) if n >= 2 else torch.zeros((), device=raw_f.device, dtype=raw_f.dtype)
+    if turn_weights_t is not None:
+        w_f = turn_weights_t.to(device=raw_f.device, dtype=raw_f.dtype).reshape(-1)
+        w_f = torch.where(torch.isfinite(w_f) & (w_f > 0.0), w_f, torch.ones_like(w_f))
+    elif ep_l is not None and turn_l is not None:
+        w_np = compute_turn_inverse_decision_weights(ep_l, turn_l, n_samples=n)
+        w_f = torch.from_numpy(w_np).to(device=raw_f.device, dtype=raw_f.dtype)
+    else:
+        w_f = torch.ones((n,), device=raw_f.device, dtype=raw_f.dtype)
+
+    def _weighted_mean_std(vals: Any, weights: Any) -> Tuple[Any, Any]:
+        w_sum = weights.sum().clamp(min=1e-8)
+        mean_v = (vals * weights).sum() / w_sum
+        if int(vals.numel()) >= 2:
+            var_v = (((vals - mean_v) ** 2) * weights).sum() / w_sum
+            std_v = torch.sqrt(var_v.clamp(min=0.0))
+        else:
+            std_v = torch.zeros((), device=vals.device, dtype=vals.dtype)
+        return mean_v, std_v
+
+    g_mean, g_std = _weighted_mean_std(raw_f, w_f)
 
     diff_adv = torch.empty_like(raw_f)
     for did_v in torch.unique(diff_l).tolist():
@@ -148,8 +324,8 @@ def compute_normalized_advantages(
         n_ep_d = int(torch.unique(ep_l[m_d]).numel()) if ep_l is not None else 0
         if cnt_d >= 16 or (n_ep_d >= 2 and cnt_d >= 2):
             a_d = raw_f[m_d]
-            std_d = a_d.std(unbiased=False) if cnt_d >= 2 else torch.zeros((), device=raw_f.device, dtype=raw_f.dtype)
-            diff_adv[m_d] = (a_d - a_d.mean()) / (std_d + 1e-6)
+            mean_d, std_d = _weighted_mean_std(a_d, w_f[m_d])
+            diff_adv[m_d] = (a_d - mean_d) / (std_d + 1e-6)
         else:
             diff_adv[m_d] = (raw_f[m_d] - g_mean) / (g_std + 1e-6)
 
@@ -167,6 +343,8 @@ def compute_normalized_advantages(
     fallback_diff_samples = 0
     min_dec = int(min_group_decisions)
     min_eps = int(min_group_episodes)
+    w_grpo = max(0.0, min(1.0, float(crn_grpo_weight)))
+    w_crit = 1.0 - w_grpo
 
     for gk in torch.unique(group_key).tolist():
         m_g = group_key == int(gk)
@@ -214,9 +392,9 @@ def compute_normalized_advantages(
             std_ep = ep_outcomes.std(unbiased=False) if n_eps_g >= 2 else torch.zeros((), device=raw_f.device, dtype=raw_f.dtype)
             grpo_ep = (ep_outcomes - mean_ep) / (std_ep + 0.10)
             grpo_g = grpo_ep[ep_inv]
-            # Keep crit_g from GAE raw_f normalized per diff_id (NOT re-centered inside tiny 2-episode groups!)
+            # Keep crit_g from turn-uniform per-difficulty GAE so intra-episode R6 events drive credit assignment!
             crit_g = diff_adv[m_g]
-            adv[m_g] = 0.65 * grpo_g + 0.35 * crit_g
+            adv[m_g] = w_grpo * grpo_g + w_crit * crit_g
             multi_ep_samples += cnt_g
             multi_ep_groups += 1
         else:
@@ -421,6 +599,7 @@ def run_oof_cold_start_critic_warmfit(
     weight_decay: float = 1e-2,
     max_steps_per_fold: int = 32,
     rng_seed: int = 42,
+    turn_weights_t: Optional[Any] = None,
 ) -> Tuple[Any, Dict[str, Any]]:
     """Cold-start 2-fold out-of-fold episode-grouped critic warm-fit for leak-free GAE `old_val`.
 
@@ -498,11 +677,17 @@ def run_oof_cold_start_critic_warmfit(
                     grad_scale_factor=0.0, rl_critic_only=True,
                     world_summary=(ws_pma.detach().float() if ws_pma is not None else None),
                 )
+                v_w_oof = (
+                    turn_weights_t[idx] / turn_weights_t[idx].mean().clamp(min=1e-8)
+                    if turn_weights_t is not None
+                    else None
+                )
                 v_l = hl_gauss_loss_fn(
                     cr_out["v_win_logits"].float(),
                     ret[idx].clamp(v_win_min_eff, v_win_max_eff),
                     model.training_heads.win_supports,
                     model.training_heads.win_sigma,
+                    mask=v_w_oof,
                 )
                 v_l.backward()
                 opt_c.step()
@@ -663,6 +848,7 @@ def load_critic_sidecar(
             eff_max = cur_max
             range_preserved = True
 
+    has_cap_risk_keys = ("cap_risk_20t_head.weight" in sd) and ("cap_risk_20t_head.bias" in sd)
     if range_preserved:
         # Preserve configured wider HL-Gauss supports; do not let legacy buffer overwrite them.
         sd.pop("win_supports", None)
@@ -671,6 +857,9 @@ def load_critic_sidecar(
     incompat = th.load_state_dict(sd, strict=False)
     if range_preserved and hasattr(th, "configure_v_win_range"):
         th.configure_v_win_range(eff_min, eff_max)
+    cap_risk_head_loaded = bool(
+        has_cap_risk_keys and not any("cap_risk_20t_head" in k for k in incompat.missing_keys)
+    )
     return {
         "loaded": True,
         "path": str(src_p),
@@ -680,6 +869,7 @@ def load_critic_sidecar(
         "sidecar_v_win_max": float(saved_max),
         "legacy_sidecar": bool(is_legacy_sidecar),
         "range_preserved": bool(range_preserved),
+        "cap_risk_head_loaded": cap_risk_head_loaded,
         "missing_keys": list(incompat.missing_keys),
         "unexpected_keys": list(incompat.unexpected_keys),
     }
@@ -2685,6 +2875,7 @@ def resolve_safe_p_threat(
     *,
     cand_feat: Optional[Any] = None,
     cand_mask: Optional[Any] = None,
+    world_feat: Optional[Any] = None,
     cap_risk_logit: Optional[Any] = None,
     cap_risk_label: Optional[Any] = None,
     cap_risk_valid: Optional[Any] = None,
@@ -2692,15 +2883,20 @@ def resolve_safe_p_threat(
 ) -> Any:
     """Compute leak-free, warmup-safe `p_threat` in `[0, 1]` for `dual_anchor` & `--threat-kl-peace-mult`.
 
-    When `cap_risk_head_trained=False` (i.e., `--cap-risk-aux-coef <= 0` OR epoch-1 warmup
-    before `cap_risk_20t_head` has converged), NEVER uses randomly initialized `sigmoid(0) ~ 0.50`
-    logits; instead uses ground-truth `cap_risk_20t_label` (where valid) combined with
-    `cand_feat[:, :, 15]` (`threatFlag` strictly on `SUB 1`, clamped `[0, 1]`), guaranteeing
-    peaceful Prince rows (`threatFlag == 0, cap_risk_label == 0`) get exact `p_threat == 0.0`.
+    - When `cap_risk_head_trained=True` (either loaded from a `.critic.pt` sidecar on Epoch 1
+      or trained with `--cap-risk-aux-coef > 0` after Epoch 1), uses `sigmoid(cap_risk_logit)`
+      blended 50/50 with valid ground-truth `cap_risk_20t_label`.
+    - When `cap_risk_head_trained=False`, NEVER uses randomly initialized `sigmoid(0) ~ 0.50`
+      logits; instead uses ground-truth `cap_risk_20t_label` (where valid) combined with
+      `cand_feat[:, :, 15]` (`threatFlag` strictly on `SUB 1`, clamped `[0, 1]`).
+    - Always incorporates causal `world_feat[:, 0, 15]` (`EF_AT_WAR_COUNT > 0.05`) via
+      `maximum(..., war_thr)` so active war turns on `SUB 11/3/8` NEVER get `p_threat == 0.0`,
+      while peaceful Prince rows (`EF_AT_WAR_COUNT == 0, threatFlag == 0, cap_risk_label == 0`)
+      still get exact `p_threat == 0.0`.
 
     Supports both PyTorch tensors (zero CPU-GPU syncs, detached logits) and NumPy arrays.
     """
-    if hasattr(sub_ids, "device"):
+    if hasattr(sub_ids, "device") and not isinstance(sub_ids, np.ndarray):
         import torch
 
         sid_l = sub_ids.long()
@@ -2717,6 +2913,22 @@ def resolve_safe_p_threat(
                 raw_thr = torch.nan_to_num(cand_feat[:, 15].float(), nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
             sub1_thr = torch.where(sid_l == SUB_CITY_PRODUCTION_ID, raw_thr, sub1_thr)
 
+        war_thr = torch.zeros((n_rows,), dtype=torch.float32, device=dev)
+        if world_feat is not None and int(world_feat.shape[-1]) > _EMP_EF_AT_WAR_COUNT:
+            if world_feat.ndim == 3:
+                w_war = torch.nan_to_num(
+                    world_feat[:, 0, _EMP_EF_AT_WAR_COUNT].detach().float(), nan=0.0, posinf=1.0, neginf=0.0
+                )
+            else:
+                w_war = torch.nan_to_num(
+                    world_feat[:, _EMP_EF_AT_WAR_COUNT].detach().float(), nan=0.0, posinf=1.0, neginf=0.0
+                )
+            war_thr = torch.where(
+                w_war > 0.05,
+                (w_war * 2.0).clamp(min=0.5, max=1.0),
+                torch.zeros_like(w_war),
+            )
+
         has_lbl = (cap_risk_label is not None) and (cap_risk_valid is not None)
         if has_lbl:
             lbl_f = torch.nan_to_num(cap_risk_label.detach().float(), nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
@@ -2728,12 +2940,15 @@ def resolve_safe_p_threat(
         if cap_risk_head_trained and cap_risk_logit is not None:
             p_pred = torch.sigmoid(cap_risk_logit.detach().float()).clamp(0.0, 1.0)
             if has_lbl and lbl_f is not None and v_m is not None:
-                return torch.where(v_m, 0.5 * p_pred + 0.5 * lbl_f, p_pred)
-            return p_pred
+                p_out = torch.where(v_m, 0.5 * p_pred + 0.5 * lbl_f, p_pred)
+            else:
+                p_out = p_pred
+            return torch.maximum(p_out, war_thr)
 
+        causal_thr = torch.maximum(sub1_thr, war_thr)
         if has_lbl and lbl_f is not None and v_m is not None:
-            return torch.where(v_m, torch.maximum(lbl_f, sub1_thr), sub1_thr)
-        return sub1_thr
+            return torch.where(v_m, torch.maximum(lbl_f, causal_thr), causal_thr)
+        return causal_thr
 
     sid_np = np.asarray(sub_ids, dtype=np.int64)
     n_rows_np = int(sid_np.shape[0])
@@ -2751,6 +2966,18 @@ def resolve_safe_p_threat(
                 raw_thr_np = np.clip(np.nan_to_num(cf_np[:, 15], nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
             sub1_thr_np = np.where(sid_np == SUB_CITY_PRODUCTION_ID, raw_thr_np, sub1_thr_np).astype(np.float32, copy=False)
 
+    war_thr_np = np.zeros((n_rows_np,), dtype=np.float32)
+    if world_feat is not None:
+        wf_np = np.asarray(world_feat, dtype=np.float32)
+        if wf_np.shape[-1] > _EMP_EF_AT_WAR_COUNT:
+            w_war_raw = wf_np[:, 0, _EMP_EF_AT_WAR_COUNT] if wf_np.ndim == 3 else wf_np[:, _EMP_EF_AT_WAR_COUNT]
+            w_war_np = np.nan_to_num(w_war_raw, nan=0.0, posinf=1.0, neginf=0.0)
+            war_thr_np = np.where(
+                w_war_np > np.float32(0.05),
+                np.clip(w_war_np * np.float32(2.0), np.float32(0.5), np.float32(1.0)),
+                np.float32(0.0),
+            ).astype(np.float32, copy=False)
+
     has_lbl_np = (cap_risk_label is not None) and (cap_risk_valid is not None)
     if has_lbl_np:
         lbl_raw = np.asarray(cap_risk_label, dtype=np.float32)
@@ -2764,12 +2991,15 @@ def resolve_safe_p_threat(
         lg_np = np.asarray(cap_risk_logit, dtype=np.float64)
         p_pred_np = (1.0 / (1.0 + np.exp(-np.clip(lg_np, -40.0, 40.0)))).astype(np.float32)
         if has_lbl_np and lbl_np is not None and v_m_np is not None:
-            return np.where(v_m_np, np.float32(0.5) * p_pred_np + np.float32(0.5) * lbl_np, p_pred_np).astype(np.float32, copy=False)
-        return p_pred_np
+            p_out_np = np.where(v_m_np, np.float32(0.5) * p_pred_np + np.float32(0.5) * lbl_np, p_pred_np).astype(np.float32, copy=False)
+        else:
+            p_out_np = p_pred_np
+        return np.maximum(p_out_np, war_thr_np).astype(np.float32, copy=False)
 
+    causal_thr_np = np.maximum(sub1_thr_np, war_thr_np).astype(np.float32, copy=False)
     if has_lbl_np and lbl_np is not None and v_m_np is not None:
-        return np.where(v_m_np, np.maximum(lbl_np, sub1_thr_np), sub1_thr_np).astype(np.float32, copy=False)
-    return sub1_thr_np
+        return np.where(v_m_np, np.maximum(lbl_np, causal_thr_np), causal_thr_np).astype(np.float32, copy=False)
+    return causal_thr_np
 
 
 def compute_dual_anchor_frozen_kl_loss(
@@ -3334,12 +3564,15 @@ def compute_masked_cap_risk_bce_loss(
     logits: Any,
     labels: Any,
     valid_mask: Any,
+    *,
+    sample_weights: Optional[Any] = None,
 ) -> Any:
     """Strict-FP32 masked BCEWithLogitsLoss for right-censored `capital_captured_within_20t`.
 
     Strictly ignores rows with `valid_mask == False`, sentinel labels (`< 0`), or non-finite
     labels (including NaN/Inf in masked-out rows), returning graph-connected exact `0.0` loss
-    and exact `0.0` gradient when zero rows are valid.
+    and exact `0.0` gradient when zero rows are valid. Optionally weights valid rows by
+    `sample_weights` (e.g. `1.0 / decisions_in_turn`).
     """
     import torch
     import torch.nn.functional as F
@@ -3359,14 +3592,23 @@ def compute_masked_cap_risk_bce_loss(
                 f"Shape mismatch: logits {tuple(lg.shape)}, labels {tuple(y.shape)}, valid_mask {tuple(vm_in.shape)}"
             )
         eff_valid = vm_in & torch.isfinite(y) & (y >= 0.0) & (y <= 1.0)
+        if sample_weights is not None:
+            sw = sample_weights.to(device=dev, dtype=torch.float32).reshape(-1)
+            if sw.shape != lg.shape:
+                raise ValueError(f"Shape mismatch: sample_weights {tuple(sw.shape)} != logits {tuple(lg.shape)}")
+            sw_ok = torch.isfinite(sw) & (sw > 0.0)
+            eff_valid = eff_valid & sw_ok
+            sw_safe = torch.where(eff_valid, sw, torch.zeros_like(sw))
+        else:
+            sw_safe = None
         if not bool(eff_valid.any().item()):
             return lg.sum() * 0.0
         # Sanitize invalid rows BEFORE BCE so NaN/sentinel values can never enter backward!
         y_safe = torch.where(eff_valid, y, torch.zeros_like(y))
         lg_safe = torch.where(eff_valid, lg, torch.zeros_like(lg))
         per_row = F.binary_cross_entropy_with_logits(lg_safe, y_safe, reduction="none")
-        m = eff_valid.to(dtype=torch.float32)
-        return (per_row * m).sum() / m.sum().clamp(min=1.0)
+        m = sw_safe if sw_safe is not None else eff_valid.to(dtype=torch.float32)
+        return (per_row * m).sum() / m.sum().clamp(min=1e-8)
 
 
 def extract_capital_events_from_game(
@@ -4718,11 +4960,11 @@ def cmd_train(args: argparse.Namespace) -> int:
         old_lp, old_lp_source, beh_lp_frac = init_old_lp, "init_model_recomputed", 0.0
 
     # Exact Step-0 (pre-update) PPO ratio parity diagnostic on train split
-    eff_rho_bar_init = (
-        float(args.vtrace_rho_bar)
-        if getattr(args, "vtrace_rho_bar", None) is not None
-        else (1.2 if args.use_behavior_logp else None)
-    )
+    _raw_rho_bar_init = getattr(args, "vtrace_rho_bar", None)
+    if _raw_rho_bar_init is not None:
+        eff_rho_bar_init = float(_raw_rho_bar_init) if float(_raw_rho_bar_init) > 0.0 else None
+    else:
+        eff_rho_bar_init = 1.2 if args.use_behavior_logp else None
     with torch.no_grad():
         s0_is = compute_clipped_is_ratio(
             init_old_lp[train_idx_t],
@@ -4751,11 +4993,20 @@ def cmd_train(args: argparse.Namespace) -> int:
             data["diff_id"].astype(np.int64, copy=False) * 100_000_000
             + data["seed"].astype(np.int64, copy=False)
         )
-    if critic_sidecar_info.get("loaded"):
+    turns_all_np: Optional[np.ndarray] = (
+        data["turn"].astype(np.int64, copy=False) if "turn" in data else None
+    )
+    turn_inv_w_np = compute_turn_inverse_decision_weights(ep_ids_all_np, turns_all_np, n_samples=N)
+    turn_inv_w_t = torch.from_numpy(turn_inv_w_np).to(dev)
+    if critic_sidecar_info.get("loaded") and not critic_sidecar_info.get("range_preserved", False):
         critic_warmfit_mode = "skipped_sidecar_loaded"
         critic_warmfit_info: Dict[str, Any] = {"mode": critic_warmfit_mode, "ran": False}
     else:
-        critic_warmfit_mode = "oof_2fold_cold_start"
+        critic_warmfit_mode = (
+            "oof_2fold_support_range_changed"
+            if critic_sidecar_info.get("range_preserved", False)
+            else "oof_2fold_cold_start"
+        )
         old_val, critic_warmfit_info = run_oof_cold_start_critic_warmfit(
             model,
             train_idx_t,
@@ -4780,6 +5031,7 @@ def cmd_train(args: argparse.Namespace) -> int:
             autocast_ctx_fn=_autocast_ctx,
             hl_gauss_loss_fn=hl_gauss_loss,
             rng_seed=int(args.seed),
+            turn_weights_t=turn_inv_w_t,
         )
     print(f"[bnw-rl-train] critic_warmfit={critic_warmfit_info}", flush=True)
 
@@ -4872,6 +5124,7 @@ def cmd_train(args: argparse.Namespace) -> int:
         done_t=done_adv_t,
         cf_score_t=adv_cf_t,
         turn_t=adv_turn_t,
+        turn_weights_t=turn_inv_w_t,
     )
     print(f"[bnw-rl-train] advantage_norm={adv_norm_stats}", flush=True)
 
@@ -4980,12 +5233,13 @@ def cmd_train(args: argparse.Namespace) -> int:
         else None
     )
 
-    sub_balance_alpha = float(getattr(args, "sub_balance_alpha", 0.0))
+    sub_balance_alpha = float(getattr(args, "sub_balance_alpha", DEFAULT_SUB_BALANCE_ALPHA))
     sub_kl_balance = bool(getattr(args, "sub_kl_balance", False))
     sub12_kl_mult = max(0.0, float(getattr(args, "sub12_kl_mult", 1.0)))
     threat_kl_peace_mult = float(getattr(args, "threat_kl_peace_mult", 1.0))
     threat_kl_threat_mult = float(getattr(args, "threat_kl_threat_mult", 1.0))
     threat_kl_active = (threat_kl_peace_mult != 1.0) or (threat_kl_threat_mult != 1.0)
+    cap_risk_head_loaded = bool(critic_sidecar_info.get("cap_risk_head_loaded", False))
     dual_anchor_sub12_coef = (
         max(0.0, float(getattr(args, "dual_anchor_sub12_coef", DEFAULT_DUAL_ANCHOR_SUB12_COEF)))
         if is_dual_anchor
@@ -5082,18 +5336,13 @@ def cmd_train(args: argparse.Namespace) -> int:
         )
 
     # Per-subsystem inverse-frequency PG weight balancing + per-subsystem KL multiplier
-    sub_pg_weights = torch.ones((bm.N_SUBSYSTEMS,), dtype=torch.float32, device=dev)
-    if sub_balance_alpha > 0.0:
-        sid_tr = sid[train_idx_t].long().clamp(0, bm.N_SUBSYSTEMS - 1)
-        counts = torch.bincount(sid_tr, minlength=bm.N_SUBSYSTEMS).float()
-        pos = counts > 0
-        if pos.any():
-            mean_c = counts[pos].mean().clamp(min=1.0)
-            w_raw = torch.where(pos, (mean_c / counts.clamp(min=1.0)).pow(sub_balance_alpha), torch.ones_like(counts))
-            w_raw = w_raw.clamp(0.40, 3.00)
-            # Normalize over training samples so average PG step scale stays invariant
-            mean_w = w_raw[sid_tr].mean().clamp(min=1e-6)
-            sub_pg_weights = (w_raw / mean_w).to(dev)
+    sub_pg_weights = compute_sub_pg_weights(
+        sid[train_idx_t],
+        n_subsystems=bm.N_SUBSYSTEMS,
+        alpha=sub_balance_alpha,
+        clamp_min=SUB_PG_WEIGHT_MIN,
+        clamp_max=SUB_PG_WEIGHT_MAX,
+    ).to(dev)
     sub_kl_mult = torch.ones((bm.N_SUBSYSTEMS,), dtype=torch.float32, device=dev)
     # Peaceful KL anchor subsystems (SUB 1=PROD, 3=CITY_PURCHASE, 8=TRADE_ROUTE, 11=UNIT_ORDER, 12=DIPLOMACY_PROACTIVE)
     econ_anchor_mask = torch.from_numpy(build_peace_kl_anchor_mask(bm.N_SUBSYSTEMS)).to(device=dev)
@@ -5279,7 +5528,9 @@ def cmd_train(args: argparse.Namespace) -> int:
                             cf[idx], cv[idx], cp[idx], cr[idx], cm[idx], map_w=map_w, use_sdpa=True,
                         )
                         cr_out = model.compute_critic_and_aux(
-                            H_w, wm[idx, :l_mb], mem_n, rl_critic_only=True,
+                            H_w, wm[idx, :l_mb], mem_n,
+                            grad_scale_factor=DEFAULT_RL_CRITIC_GRAD_SCALE,
+                            rl_critic_only=True,
                             include_cap_risk=(cap_risk_active or threat_kl_active or dual_anchor_needs_threat),
                             world_summary=ws_pma_mb,
                         )
@@ -5309,7 +5560,9 @@ def cmd_train(args: argparse.Namespace) -> int:
                             cf[idx], cv[idx], cp[idx], cr[idx], cm[idx], map_w=map_w, use_sdpa=True,
                         )
                         cr_out = model.compute_critic_and_aux(
-                            H_w, wm[idx, :l_mb], mem_n, rl_critic_only=True,
+                            H_w, wm[idx, :l_mb], mem_n,
+                            grad_scale_factor=DEFAULT_RL_CRITIC_GRAD_SCALE,
+                            rl_critic_only=True,
                             include_cap_risk=(cap_risk_active or threat_kl_active or dual_anchor_needs_threat),
                             world_summary=getattr(model, "_last_pma_summary", None),
                         )
@@ -5319,11 +5572,11 @@ def cmd_train(args: argparse.Namespace) -> int:
                 plan_aux_v = 0.0
                 plan_pg_v = 0.0
                 ema_kl_v = 0.0
-                eff_rho_bar = (
-                    float(args.vtrace_rho_bar)
-                    if getattr(args, "vtrace_rho_bar", None) is not None
-                    else (1.2 if args.use_behavior_logp else None)
-                )
+                raw_rho_bar = getattr(args, "vtrace_rho_bar", None)
+                if raw_rho_bar is not None:
+                    eff_rho_bar = float(raw_rho_bar) if float(raw_rho_bar) > 0.0 else None
+                else:
+                    eff_rho_bar = 1.2 if args.use_behavior_logp else None
                 with torch.amp.autocast(device_type=dev.type, enabled=False):
                     lg_f = lg.float()
                     lp_all = F.log_softmax(lg_f.masked_fill(~cm[idx], -1e9), dim=-1)
@@ -5357,16 +5610,25 @@ def cmd_train(args: argparse.Namespace) -> int:
                         pg_row = -(w_awr * new_lp)
                         pg_loss = (pg_row * w_pg).mean() if w_pg is not None else pg_row.mean()
                     else:
-                        # Standard PPO clipped surrogate using UNCLAMPED `ratio` (NOT `vtrace_rho`) so
-                        # adv_eff < 0 with ratio > 1 + clip_eps ALWAYS keeps a live negative gradient!
-                        pg_row = -torch.minimum(ratio * adv_eff, r_clip * adv_eff)
+                        pg_row = compute_ppo_pg_row(
+                            ratio,
+                            r_clip,
+                            vtrace_rho,
+                            adv_eff,
+                            clip_eps=float(args.clip_eps),
+                            rho_bar=eff_rho_bar,
+                            behavior_temp=bt_idx,
+                        )
                         pg_loss = (pg_row * w_pg).mean() if w_pg is not None else pg_row.mean()
                     approx_kl = ((ratio - 1.0) - log_ratio).mean()
+                    tw_mb = turn_inv_w_t[idx]
+                    v_loss_mask = tw_mb / tw_mb.mean().clamp(min=1e-8)
                     v_loss = hl_gauss_loss(
                         cr_out["v_win_logits"].float(),
                         ret[idx].clamp(v_win_min_eff, v_win_max_eff),
                         model.training_heads.win_supports,
                         model.training_heads.win_sigma,
+                        mask=v_loss_mask,
                     )
                     loss = pg_loss + float(args.vf_coef) * v_loss - float(args.ent_coef) * ent
                     if use_bptt_loop and mem_drift_coef > 0.0 and "mem_drift_mse" in bptt_out:
@@ -5374,7 +5636,10 @@ def cmd_train(args: argparse.Namespace) -> int:
                     if cap_risk_active and cap_risk_label_t is not None and cap_risk_valid_t is not None:
                         cap_lg = cr_out["cap_risk_20t_logit"].float()
                         cap_loss = compute_masked_cap_risk_bce_loss(
-                            cap_lg, cap_risk_label_t[idx], cap_risk_valid_t[idx]
+                            cap_lg,
+                            cap_risk_label_t[idx],
+                            cap_risk_valid_t[idx],
+                            sample_weights=tw_mb,
                         )
                         loss = loss + cap_risk_coef * cap_loss
                         cap_risk_v = float(cap_loss.item())
@@ -5449,10 +5714,11 @@ def cmd_train(args: argparse.Namespace) -> int:
                             sid[idx],
                             cand_feat=cf[idx],
                             cand_mask=cm[idx],
+                            world_feat=wf[idx, 0, :],
                             cap_risk_logit=cr_out.get("cap_risk_20t_logit"),
                             cap_risk_label=(cap_risk_label_t[idx] if cap_risk_label_t is not None else None),
                             cap_risk_valid=(cap_risk_valid_t[idx] if cap_risk_valid_t is not None else None),
-                            cap_risk_head_trained=bool(cap_risk_active and ep > 1),
+                            cap_risk_head_trained=bool(cap_risk_head_loaded or (cap_risk_active and ep > 1)),
                         )
                     # Moving R-NaD symmetric KL magnet to pi_{k-1} (reverse KL clamps mass leaking onto p_ref~0 actions!)
                     if old_logits_ref is not None and cur_ema_kl_coef > 0.0:
@@ -6100,6 +6366,13 @@ def cmd_train(args: argparse.Namespace) -> int:
                     else:
                         v_plan_sp_acc = None
         v_drift = {i: round(float(v_sub_sum[i] / v_sub_cnt[i]), 6) for i in range(bm.N_SUBSYSTEMS) if v_sub_cnt[i] > 0}
+        v_max_sub_kl, v_max_sub_kl_sid, _v_shrunk_drift = compute_shrunk_max_sub_kl(
+            v_drift,
+            v_sub_cnt,
+            min_samples=DEFAULT_VAL_MAX_SUB_KL_MIN_SAMPLES,
+            full_weight_samples=DEFAULT_VAL_MAX_SUB_KL_FULL_WEIGHT_SAMPLES,
+        )
+        v_max_sub_kl_raw = round(max(v_drift.values()), 6) if v_drift else 0.0
         v_armd_drift = (
             {i: round(float(v_armd_sum[i] / v_armd_cnt[i]), 6) for i in range(bm.N_SUBSYSTEMS) if v_armd_cnt[i] > 0}
             if is_dual_anchor
@@ -6197,7 +6470,9 @@ def cmd_train(args: argparse.Namespace) -> int:
             ),
             "val_cap_risk_20t_auroc": v_cap_auroc,
             "val_space_ce": val_sp_ce,
-            "val_max_sub_kl": round(max(v_drift.values()), 6) if v_drift else 0.0,
+            "val_max_sub_kl": v_max_sub_kl,
+            "val_max_sub_kl_sid": v_max_sub_kl_sid,
+            "val_max_sub_kl_raw": v_max_sub_kl_raw,
             "val_mean_sub_kl": round(float(sum(v_drift.values()) / max(1, len(v_drift))), 6) if v_drift else 0.0,
             "val_sub_kl_12": v_drift.get(SUB_DIPLOMACY_PROACTIVE_ID),
             "sub_kl_12": v_drift.get(SUB_DIPLOMACY_PROACTIVE_ID),
@@ -6238,11 +6513,11 @@ def cmd_train(args: argparse.Namespace) -> int:
     save_sidecar_arg = str(getattr(args, "save_critic_sidecar", "") or "").strip()
     out_critic_sidecar = Path(save_sidecar_arg) if save_sidecar_arg else critic_sidecar_path(out_p)
     save_critic_sidecar(model, out_critic_sidecar)
-    eff_rho_bar_rep = (
-        float(args.vtrace_rho_bar)
-        if getattr(args, "vtrace_rho_bar", None) is not None
-        else (1.2 if args.use_behavior_logp else None)
-    )
+    raw_rho_bar_rep = getattr(args, "vtrace_rho_bar", None)
+    if raw_rho_bar_rep is not None:
+        eff_rho_bar_rep = float(raw_rho_bar_rep) if float(raw_rho_bar_rep) > 0.0 else None
+    else:
+        eff_rho_bar_rep = 1.2 if args.use_behavior_logp else None
     rep = {
         "run_id": run_id,
         "trace_id": trace_id,
@@ -6406,7 +6681,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     t.add_argument("--space-bank", default="")
     t.add_argument("--space-coef", type=float, default=0.25)
     t.add_argument("--loss", choices=("ppo", "cispo", "awr"), default="ppo")
-    t.add_argument("--crn-grpo", action="store_true", help="Compute exact same-seed CRN GRPO group-relative advantages (0.65*group + 0.35*critic)")
+    t.add_argument("--crn-grpo", action="store_true", help="Compute exact same-seed CRN GRPO group-relative advantages on complete groups (n_eps>=3, 0.25*group + 0.75*critic)")
     t.add_argument("--awr-beta", type=float, default=1.0)
     t.add_argument("--space-turn-aug", action="store_true", help="Augment turn fraction on Space demo bank so ERA_FUTURE generalizes to Turn-0 T240..T325")
     t.add_argument("--epochs", type=int, default=4)
@@ -6439,7 +6714,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     t.add_argument("--kl-min", type=float, default=0.02, help="Lower floor on KL beta when --adaptive-kl is enabled")
     t.add_argument("--kl-max", type=float, default=1.0, help="Upper ceiling on KL beta when --adaptive-kl is enabled")
     t.add_argument("--max-sub-kl-stop", type=float, default=0.05, help="Per-subsystem KL early-stop/rollback ceiling (default 0.05; raise to 0.10-0.14 for v23_interface=1 SUB 13 / moving_prev basin escape)")
-    t.add_argument("--sub-balance-alpha", type=float, default=0.0, help="Inverse-frequency per-subsystem PG balancing exponent (e.g. 0.50 stops SUB 1/8 drowning SUB 2/5/6/14)")
+    t.add_argument("--sub-balance-alpha", type=float, default=DEFAULT_SUB_BALANCE_ALPHA, help="Inverse-frequency per-subsystem PG balancing exponent (default 0.70, clamp [0.15, 6.00] so SUB_UNIT_ORDER does not drown strategic heads)")
     t.add_argument("--sub-kl-balance", action="store_true", help="Per-subsystem adaptive KL multiplier clamping drifting subsystems while freeing starved macro subsystems")
     t.add_argument("--threat-kl-peace-mult", type=float, default=1.0, help="Peaceful-state KL anchor multiplier on SUB 1/3/8/11/12 (econ, units & SUB_DIPLOMACY_PROACTIVE) using cap_risk_20t threat probability")
     t.add_argument("--threat-kl-threat-mult", type=float, default=1.0, help="Threatened-state KL anchor multiplier using cap_risk_20t threat probability")

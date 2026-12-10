@@ -767,3 +767,532 @@ def test_wave7_space_tech_milestones_paid_once_exact_turn_and_t500_dominance_mut
     assert "reward_dominance_and_credit_assignment" in mut_report["failed_checks"]
 
 
+# ============================================================================
+# Wave 8 Tests & Mutations: RL Math, Signal, Compression & Credit Assignment
+# ============================================================================
+
+def test_wave8_p0_1_threat_kl_default_sidecar_ep1_and_war_signal(tmp_path: Path) -> None:
+    """P0 #1: threat_kl_peace_mult defaults to 1.0, sidecar cap_risk head trusted on Ep1, EF_AT_WAR_COUNT > 0 unlocks SUB 11/3/8."""
+    import torch
+    import fc_real_bnw_rl as bnw_rl
+    from civ_ai.civ5.models.pure_civformer import PureCivFormer
+
+    # 1. Verify CLI default for --threat-kl-peace-mult is 1.0 (not 4.0)
+    import inspect
+    src = inspect.getsource(bnw_rl.main)
+    assert '"--threat-kl-peace-mult", type=float, default=1.0' in src
+
+    # 2. Verify load_critic_sidecar reports cap_risk_head_loaded=True on full sidecar and False on legacy sidecar
+    model = PureCivFormer(world_layers=1, action_layers=1, n_plans=10)
+    full_sc = tmp_path / "full.cvfc.critic.pt"
+    bnw_rl.save_critic_sidecar(model, full_sc)
+    info_full = bnw_rl.load_critic_sidecar(model, full_sc, device="cpu")
+    assert info_full["loaded"] is True
+    assert info_full["cap_risk_head_loaded"] is True
+
+    legacy_sc = tmp_path / "legacy.cvfc.critic.pt"
+    legacy_sd = {
+        k: v.detach().cpu()
+        for k, v in model.training_heads.state_dict().items()
+        if "cap_risk_20t_head" not in k
+    }
+    torch.save(legacy_sd, str(legacy_sc))
+    info_legacy = bnw_rl.load_critic_sidecar(model, legacy_sc, device="cpu")
+    assert info_legacy["loaded"] is True
+    assert info_legacy["cap_risk_head_loaded"] is False
+
+    # 3. Verify resolve_safe_p_threat uses world_feat[:, 0, 15] (EF_AT_WAR_COUNT > 0.05) on SUB 11/3/8
+    sids = torch.tensor([11, 3, 8, 11], dtype=torch.long)
+    wf = torch.zeros((4, 4, 52), dtype=torch.float32)
+    wf[0, 0, 15] = 0.25  # 1 active war on SUB 11
+    wf[1, 0, 15] = 0.50  # 2 active wars on SUB 3
+    wf[2, 0, 15] = 0.25  # 1 active war on SUB 8
+    wf[3, 0, 15] = 0.00  # peaceful SUB 11
+    cap_lbl = torch.zeros((4,), dtype=torch.float32)
+    cap_val = torch.ones((4,), dtype=torch.bool)
+    cap_lg = torch.full((4,), -6.0, dtype=torch.float32)  # sigmoid ~ 0.0025
+
+    # Fallback mode (untrained head)
+    p_fb = bnw_rl.resolve_safe_p_threat(
+        sids, world_feat=wf, cap_risk_label=cap_lbl, cap_risk_valid=cap_val, cap_risk_head_trained=False
+    )
+    assert float(p_fb[0].item()) >= 0.50
+    assert float(p_fb[1].item()) == pytest.approx(1.0, abs=1e-6)
+    assert float(p_fb[2].item()) >= 0.50
+    assert float(p_fb[3].item()) == pytest.approx(0.0, abs=1e-6)
+
+    # Trained mode (sidecar loaded on Epoch 1)
+    p_tr = bnw_rl.resolve_safe_p_threat(
+        sids,
+        world_feat=wf,
+        cap_risk_logit=cap_lg,
+        cap_risk_label=cap_lbl,
+        cap_risk_valid=cap_val,
+        cap_risk_head_trained=True,
+    )
+    assert float(p_tr[0].item()) >= 0.50
+    assert float(p_tr[1].item()) == pytest.approx(1.0, abs=1e-6)
+    assert float(p_tr[2].item()) >= 0.50
+    assert float(p_tr[3].item()) < 0.01
+
+    # NumPy parity
+    p_fb_np = bnw_rl.resolve_safe_p_threat(
+        sids.numpy(),
+        world_feat=wf.numpy(),
+        cap_risk_label=cap_lbl.numpy(),
+        cap_risk_valid=cap_val.numpy(),
+        cap_risk_head_trained=False,
+    )
+    np.testing.assert_allclose(p_fb_np, p_fb.numpy(), atol=1e-6)
+
+
+def test_wave8_p0_2_ppo_behavior_temp_invariance_and_vtrace_rho_bar() -> None:
+    """P0 #2: PPO PG gradient is temperature-invariant across T in [0.15, 0.35, 1.0] and bounds off-policy ratios with vtrace_rho_bar."""
+    import torch
+    import fc_real_bnw_rl as bnw_rl
+
+    # Use logits scaled with T so the sampling distribution softmax(logits / T) is identical across temperatures,
+    # proving the 1/T Jacobian amplification is completely cancelled by multiplying pg_row by behavior_temp.detach()!
+    base_logits = torch.tensor([[1.0, 0.2, -0.5, 0.0]], dtype=torch.float32)
+    mask = torch.ones((1, 4), dtype=torch.bool)
+    act = torch.tensor([0], dtype=torch.long)
+    adv = torch.tensor([1.0], dtype=torch.float32)
+
+    grads: List[torch.Tensor] = []
+    for temp in (0.15, 0.35, 1.0):
+        lg = (base_logits * temp).clone().detach().requires_grad_(True)
+        bt = torch.tensor([temp], dtype=torch.float32)
+        new_lp_beh = bnw_rl.compute_behavior_log_probs(lg, mask, act, bt)
+        old_lp = new_lp_beh.detach()  # on-policy step 0 (ratio == 1.0)
+        is_out = rl_fix.compute_clipped_is_ratio(new_lp_beh, old_lp, clip_eps=0.15, rho_bar=1.2)
+        pg_row = bnw_rl.compute_ppo_pg_row(
+            is_out["ratio"],
+            is_out["clipped_ratio"],
+            is_out["vtrace_rho"],
+            adv,
+            clip_eps=0.15,
+            rho_bar=1.2,
+            behavior_temp=bt,
+        )
+        pg_row.sum().backward()
+        assert lg.grad is not None
+        grads.append(lg.grad.detach().clone())
+
+    torch.testing.assert_close(grads[0], grads[2], atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(grads[1], grads[2], atol=1e-5, rtol=1e-5)
+
+    # Off-policy negative advantage with huge ratio=10.0: vtrace_rho_bar=1.2 bounds grad at 1.2x (NOT 10.0x!)
+    # while keeping a strictly live negative gradient!
+    lg_hi = torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float32, requires_grad=True)
+    new_lp = bnw_rl.compute_behavior_log_probs(lg_hi, mask, act, None)
+    old_lp_stale = new_lp.detach() - float(np.log(10.0))  # ratio == 10.0
+    neg_adv = torch.tensor([-1.0], dtype=torch.float32)
+    is_vt = rl_fix.compute_clipped_is_ratio(new_lp, old_lp_stale, clip_eps=0.15, rho_bar=1.2)
+    pg_vt = bnw_rl.compute_ppo_pg_row(
+        is_vt["ratio"],
+        is_vt["clipped_ratio"],
+        is_vt["vtrace_rho"],
+        neg_adv,
+        clip_eps=0.15,
+        rho_bar=1.2,
+        behavior_temp=None,
+    )
+    pg_vt.sum().backward()
+    assert lg_hi.grad is not None
+    # Exact expected grad on chosen action 0: +rho_bar * (1 - p_0)
+    p0 = float(torch.softmax(lg_hi.detach(), dim=-1)[0, 0].item())
+    expected_g0 = 1.2 * (1.0 - p0)
+    assert float(lg_hi.grad[0, 0].item()) == pytest.approx(expected_g0, abs=1e-4)
+
+    # Positive advantage with ratio > rho_bar: clipped -> exact 0.0 gradient
+    lg_pos = torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float32, requires_grad=True)
+    new_lp_p = bnw_rl.compute_behavior_log_probs(lg_pos, mask, act, None)
+    is_vt_p = rl_fix.compute_clipped_is_ratio(new_lp_p, new_lp_p.detach() - float(np.log(2.0)), clip_eps=0.15, rho_bar=1.2)
+    pg_pos = bnw_rl.compute_ppo_pg_row(
+        is_vt_p["ratio"],
+        is_vt_p["clipped_ratio"],
+        is_vt_p["vtrace_rho"],
+        torch.tensor([1.0], dtype=torch.float32),
+        clip_eps=0.15,
+        rho_bar=1.2,
+    )
+    pg_pos.sum().backward()
+    assert lg_pos.grad is not None
+    assert float(lg_pos.grad.abs().max().item()) == pytest.approx(0.0, abs=1e-7)
+
+
+def test_wave8_p0_3_turn_weighting_sub_pg_weights_and_critic_grad_scale() -> None:
+    """P0 #3: 1/decisions_in_turn weighting for v_loss/cap_risk_bce/diff_adv, widened sub_pg_weights [0.15, 6.00]@0.70, and 0.1x critic grad scale."""
+    import torch
+    import fc_real_bnw_rl as bnw_rl
+    from civ_ai.civ5.models.pure_civformer import PureCivFormer, hl_gauss_loss
+
+    # 1. 1/decisions_in_turn: Turn 1 (1 decision) vs Turn 200 (25 decisions) in Episode 1
+    ep_ids = np.array([1] * 26, dtype=np.int64)
+    turns = np.array([1] + [200] * 25, dtype=np.int64)
+    w = bnw_rl.compute_turn_inverse_decision_weights(ep_ids, turns)
+    assert float(w[0]) == pytest.approx(1.0, abs=1e-6)
+    assert np.allclose(w[1:], 1.0 / 25.0, atol=1e-6)
+    assert float(w[1:].sum()) == pytest.approx(1.0, abs=1e-6)
+
+    # 2. diff_adv mean is turn-uniform (0.0 halfway between Turn 1 value +1.0 and Turn 200 value -1.0!)
+    raw_adv = torch.tensor([1.0] + [-1.0] * 25, dtype=torch.float32)
+    ret = torch.zeros_like(raw_adv)
+    diff_id = torch.zeros((26,), dtype=torch.long)
+    seed_t = torch.full((26,), 123, dtype=torch.long)
+    ep_t = torch.from_numpy(ep_ids)
+    turn_t = torch.from_numpy(turns)
+    adv_norm, _ = bnw_rl.compute_normalized_advantages(
+        raw_adv, ret, diff_id, seed_t, ep_t, crn_grpo=False, turn_t=turn_t
+    )
+    assert float(adv_norm[0].item()) == pytest.approx(+1.0, abs=1e-4)
+    assert float(adv_norm[1].item()) == pytest.approx(-1.0, abs=1e-4)
+
+    # 3. cap_risk_bce weighted by 1/decisions_in_turn equals 50/50 average of Turn 1 and Turn 200 losses
+    lg_cap = torch.tensor([2.0] + [-2.0] * 25, dtype=torch.float32)
+    lbl_cap = torch.tensor([0.0] + [0.0] * 25, dtype=torch.float32)
+    val_cap = torch.ones((26,), dtype=torch.bool)
+    w_t = torch.from_numpy(w)
+    bce_w = float(bnw_rl.compute_masked_cap_risk_bce_loss(lg_cap, lbl_cap, val_cap, sample_weights=w_t).item())
+    l_t1 = float(torch.nn.functional.binary_cross_entropy_with_logits(torch.tensor([2.0]), torch.tensor([0.0])).item())
+    l_t200 = float(torch.nn.functional.binary_cross_entropy_with_logits(torch.tensor([-2.0]), torch.tensor([0.0])).item())
+    assert bce_w == pytest.approx(0.5 * (l_t1 + l_t200), abs=1e-5)
+
+    # 4. v_loss weighted by normalized turn mask equals 50/50 average of Turn 1 and Turn 200 losses
+    sup = torch.linspace(-1.0, 3.3, 17)
+    v_lg = torch.zeros((26, 17), dtype=torch.float32)
+    v_lg[0, -1] = 4.0  # Turn 1 high error on y=-1.0
+    v_y = torch.full((26,), -1.0, dtype=torch.float32)
+    v_mask = w_t / w_t.mean().clamp(min=1e-8)
+    v_w = float(hl_gauss_loss(v_lg, v_y, sup, 0.25, mask=v_mask).item())
+    v_t1 = float(hl_gauss_loss(v_lg[:1], v_y[:1], sup, 0.25).item())
+    v_t200 = float(hl_gauss_loss(v_lg[1:2], v_y[1:2], sup, 0.25).item())
+    assert v_w == pytest.approx(0.5 * (v_t1 + v_t200), abs=1e-5)
+
+    # 5. Widened sub_pg_weights clamp [0.15, 6.00] at alpha=0.70 stops SUB_UNIT_ORDER drowning SUB_RESEARCH/SUB_POLICY
+    assert bnw_rl.DEFAULT_SUB_BALANCE_ALPHA == pytest.approx(0.70)
+    assert bnw_rl.SUB_PG_WEIGHT_MIN == pytest.approx(0.15)
+    assert bnw_rl.SUB_PG_WEIGHT_MAX == pytest.approx(6.00)
+    sids_skew = torch.cat([
+        torch.full((7000,), 11, dtype=torch.long),  # SUB_UNIT_ORDER (70%)
+        torch.full((800,), 1, dtype=torch.long),    # SUB_CITY_PRODUCTION
+        torch.full((400,), 2, dtype=torch.long),
+        torch.full((400,), 3, dtype=torch.long),
+        torch.full((400,), 4, dtype=torch.long),
+        torch.full((300,), 8, dtype=torch.long),
+        torch.full((300,), 9, dtype=torch.long),
+        torch.full((270,), 12, dtype=torch.long),
+        torch.full((80,), 0, dtype=torch.long),     # SUB_RESEARCH
+        torch.full((50,), 6, dtype=torch.long),     # SUB_POLICY_CIVICS
+    ])
+    w_sub = bnw_rl.compute_sub_pg_weights(sids_skew, n_subsystems=15)
+    # Ratio SUB_POLICY / SUB_UNIT_ORDER MUST dramatically exceed old 3.00 / 0.40 = 7.5x ceiling!
+    ratio_pol_unit = float(w_sub[6].item() / w_sub[11].item())
+    assert ratio_pol_unit > 20.0, f"Expected widened sub_pg_weights ratio > 20x, got {ratio_pol_unit:.2f}x"
+    assert float(w_sub[sids_skew].mean().item()) == pytest.approx(1.0, abs=1e-4)
+
+    # 6. Critic grad_scale_factor=0.1 scales shared world_encoder gradient by 0.1x while keeping critic head grad 1.0x
+    assert bnw_rl.DEFAULT_RL_CRITIC_GRAD_SCALE == pytest.approx(0.1)
+    model = PureCivFormer(world_layers=1, action_layers=1, n_plans=10)
+    hw_1 = torch.randn((4, 8, model.d_model), requires_grad=True)
+    wm_b = torch.ones((4, 8), dtype=torch.bool)
+    mn_1 = torch.randn((4, 64), requires_grad=True)
+    out_1 = model.compute_critic_and_aux(hw_1, wm_b, mn_1, grad_scale_factor=1.0, rl_critic_only=True, include_cap_risk=True)
+    (out_1["v_win"].sum() + out_1["cap_risk_20t_logit"].sum()).backward()
+    g_hw_1 = hw_1.grad.detach().clone()
+    g_head_1 = model.training_heads.cap_risk_20t_head.weight.grad.detach().clone()
+
+    model.zero_grad(set_to_none=True)
+    hw_01 = hw_1.detach().clone().requires_grad_(True)
+    mn_01 = mn_1.detach().clone().requires_grad_(True)
+    out_01 = model.compute_critic_and_aux(
+        hw_01, wm_b, mn_01, grad_scale_factor=bnw_rl.DEFAULT_RL_CRITIC_GRAD_SCALE, rl_critic_only=True, include_cap_risk=True
+    )
+    (out_01["v_win"].sum() + out_01["cap_risk_20t_logit"].sum()).backward()
+    torch.testing.assert_close(hw_01.grad, g_hw_1 * 0.1, atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close(model.training_heads.cap_risk_20t_head.weight.grad, g_head_1, atol=1e-5, rtol=1e-4)
+
+
+def test_wave8_p0_4_val_max_sub_kl_min_sample_shrinkage_guard() -> None:
+    """P0 #4: val_max_sub_kl ignores cnt < 32 rare subsystems and shrinks cnt in [32, 128) by cnt/128."""
+    import fc_real_bnw_rl as bnw_rl
+
+    v_drift = {
+        5: 0.45,   # rare SUB_CITY_CONQUEST with only 12 val rows -> MUST be excluded!
+        0: 0.12,   # SUB_RESEARCH with 64 val rows -> shrunk by 64/128 = 0.5 -> 0.06
+        11: 0.04,  # SUB_UNIT_ORDER with 400 val rows -> full weight 1.0 -> 0.04
+    }
+    v_cnt = {5: 12, 0: 64, 11: 400}
+    max_kl, max_sid, shrunk = bnw_rl.compute_shrunk_max_sub_kl(v_drift, v_cnt)
+    assert 5 not in shrunk
+    assert max_sid == 0
+    assert max_kl == pytest.approx(0.06, abs=1e-6)
+    assert shrunk[11] == pytest.approx(0.04, abs=1e-6)
+
+    # All subsystems below min_samples=32 -> safe 0.0 (zero false rollbacks!)
+    max_kl_tiny, max_sid_tiny, shrunk_tiny = bnw_rl.compute_shrunk_max_sub_kl({5: 0.99, 7: 0.50}, {5: 10, 7: 31})
+    assert max_kl_tiny == 0.0
+    assert max_sid_tiny == -1
+    assert shrunk_tiny == {}
+
+
+def test_wave8_p0_5_crn_grpo_requires_complete_group_and_uses_025_blend() -> None:
+    """P0 #5: CRN-GRPO requires n_eps_g >= 3 (no 2-ep streaming partial-group bias) and blends 0.25*grpo + 0.75*crit."""
+    import torch
+    import fc_real_bnw_rl as bnw_rl
+
+    n_ep = 32
+    # 1. Partial streaming group (2 episodes on seed 7001) MUST fall back to diff_adv!
+    raw_2 = torch.cat([torch.full((n_ep,), 1.0), torch.full((n_ep,), -1.0)])
+    ret_2 = torch.cat([torch.full((n_ep,), 1.5), torch.full((n_ep,), -0.5)])
+    diff_2 = torch.ones((2 * n_ep,), dtype=torch.long)
+    seed_2 = torch.full((2 * n_ep,), 7001, dtype=torch.long)
+    ep_2 = torch.cat([torch.full((n_ep,), 1, dtype=torch.long), torch.full((n_ep,), 2, dtype=torch.long)])
+    adv_2, stats_2 = bnw_rl.compute_normalized_advantages(raw_2, ret_2, diff_2, seed_2, ep_2, crn_grpo=True)
+    assert stats_2["crn_grpo_multi_ep_groups"] == 0
+    assert stats_2["crn_grpo_fallback_diff_frac"] == pytest.approx(1.0)
+    adv_2_no_crn, _ = bnw_rl.compute_normalized_advantages(raw_2, ret_2, diff_2, seed_2, ep_2, crn_grpo=False)
+    torch.testing.assert_close(adv_2, adv_2_no_crn, atol=1e-6, rtol=1e-6)
+
+    # 2. Complete group (3 episodes on seed 7001) activates CRN-GRPO with exact 0.25 * grpo_g + 0.75 * crit_g!
+    raw_3 = torch.cat([
+        torch.full((n_ep,), 0.0),
+        torch.full((n_ep,), 0.0),
+        torch.full((n_ep,), 0.0),
+    ])
+    # Give ep 1 strong intra-episode positive GAE on half its rows, negative on other half
+    raw_3[: n_ep // 2] = 2.0
+    # 3 episodes (< group_k=4) must NOT trigger CRN-GRPO
+    raw_3[n_ep // 2 : n_ep] = -2.0
+    ret_3 = torch.cat([
+        torch.full((n_ep,), 2.0),
+        torch.full((n_ep,), 0.0),
+        torch.full((n_ep,), -2.0),
+    ])
+    diff_3 = torch.ones((3 * n_ep,), dtype=torch.long)
+    seed_3 = torch.full((3 * n_ep,), 7001, dtype=torch.long)
+    ep_3 = torch.cat([
+        torch.full((n_ep,), 1, dtype=torch.long),
+        torch.full((n_ep,), 2, dtype=torch.long),
+        torch.full((n_ep,), 3, dtype=torch.long),
+    ])
+    _, stats_3 = bnw_rl.compute_normalized_advantages(raw_3, ret_3, diff_3, seed_3, ep_3, crn_grpo=True)
+    assert stats_3["crn_grpo_multi_ep_groups"] == 0
+
+    # Complete 4-episode group (group_k=4) activates 0.25 CRN + 0.75 GAE blend
+    raw_4 = torch.cat([raw_3, torch.full((n_ep,), 0.5)])
+    ret_4 = torch.cat([ret_3, torch.full((n_ep,), 0.0)])
+    diff_4 = torch.ones((4 * n_ep,), dtype=torch.long)
+    seed_4 = torch.full((4 * n_ep,), 7001, dtype=torch.long)
+    ep_4 = torch.cat([ep_3, torch.full((n_ep,), 4, dtype=torch.long)])
+    adv_4, stats_4 = bnw_rl.compute_normalized_advantages(raw_4, ret_4, diff_4, seed_4, ep_4, crn_grpo=True)
+    adv_4_crit, _ = bnw_rl.compute_normalized_advantages(raw_4, ret_4, diff_4, seed_4, ep_4, crn_grpo=False)
+    assert stats_4["crn_grpo_multi_ep_groups"] == 1
+    assert stats_4["crn_grpo_multi_ep_frac"] == pytest.approx(1.0)
+    ep_out = torch.tensor([2.0, 0.0, -2.0, 0.0])
+    grpo_ep = (ep_out - ep_out.mean()) / (ep_out.std(unbiased=False) + 0.10)
+    expected_ep1_pos = 0.25 * float(grpo_ep[0].item()) + 0.75 * float(adv_4_crit[0].item())
+    expected_ep1_neg = 0.25 * float(grpo_ep[0].item()) + 0.75 * float(adv_4_crit[n_ep // 2].item())
+    assert float(adv_4[0].item()) == pytest.approx(expected_ep1_pos, abs=1e-4)
+    assert float(adv_4[n_ep // 2].item()) == pytest.approx(expected_ep1_neg, abs=1e-4)
+    # With 0.25/0.75 blend, intra-episode negative GAE inside a winning episode stays negative (drives credit!)
+    assert float(adv_4[n_ep // 2].item()) < -0.5
+
+
+def test_wave8_p0_6_streaming_prince_archipelago_meta_and_fast_deflated_npz(tmp_path: Path) -> None:
+    """P0 #6: Streaming chunk_meta includes prince_archipelago_* keys AND pack_31key_batch_npz writes ZIP_DEFLATED level 1."""
+    import zipfile
+    import fc_build_preserve_bank as bm
+
+    # 1. Verify pack_31key_batch_npz writes ZIP_DEFLATED and round-trips bit-identically with np.load
+    w = {
+        "world_len": 64,
+        "world_feat": np.zeros((64, bm.D_WORLD_IN), dtype=np.float16),
+        "world_type": np.zeros((64,), dtype=np.uint8),
+        "world_mask": np.ones((64,), dtype=np.bool_),
+        "world_hex_qr": np.zeros((64, 2), dtype=np.int16),
+        "world_rel_packed": np.zeros(((64 * 64 + 3) // 4,), dtype=np.uint8),
+        "mem_prev": np.zeros((bm.D_MEM,), dtype=np.float16),
+        "plan_probs": np.full((bm.N_PLANS,), 1.0 / float(bm.N_PLANS), dtype=np.float32),
+        "map_w": 66,
+    }
+    samples = []
+    for i in range(64):
+        samples.append({
+            "w": w,
+            "act_feat": np.zeros((bm.D_ACT_IN,), dtype=np.float16),
+            "act_qr": np.array([5, 5], dtype=np.int16),
+            "sub_id": 11,
+            "k": 4,
+            "cand_feat": np.zeros((4, bm.D_CAND_IN), dtype=np.float16),
+            "cand_verb": np.array([10, 11, 12, 13], dtype=np.uint8),
+            "cand_ptr": np.array([0, 1, 2, 3], dtype=np.int16),
+            "cand_rel_qr": np.zeros((4, 2), dtype=np.int16),
+            "chosen_idx": i % 4,
+            "old_logp": -0.693147,
+            "behavior_temp": 0.25,
+            "ret": 0.5,
+            "turn_reward": 0.01,
+            "done": (i == 63),
+            "episode_id": 42,
+            "seed": 1001,
+            "turn": i,
+            "diff_id": 0,
+            "cap_risk_20t_label": 0.0,
+            "cap_risk_20t_valid": True,
+            "cf_group_id": 77,
+            "cf_score": 0.5,
+            "official_outcome": 1,
+            "decision_id": 42_000_000 + i,
+        })
+    comp_npz = tmp_path / "compressed.npz"
+    uncomp_npz = tmp_path / "uncompressed.npz"
+    worker.pack_31key_batch_npz(samples, comp_npz, max_cands=64)
+    with zipfile.ZipFile(comp_npz, "r") as zf:
+        infos = zf.infolist()
+        assert len(infos) >= 31
+        assert all(info.compress_type == zipfile.ZIP_DEFLATED for info in infos)
+    with np.load(comp_npz, allow_pickle=False) as zc:
+        arrays = {k: np.asarray(zc[k]) for k in zc.files}
+    np.savez(uncomp_npz, **arrays)
+    # Fast ZIP_DEFLATED should compress sparse Civ tensors by >10x!
+    assert comp_npz.stat().st_size * 10 < uncomp_npz.stat().st_size
+    assert arrays["chosen_idx"].tolist() == [i % 4 for i in range(64)]
+    assert float(arrays["behavior_temp"][0]) == pytest.approx(0.25)
+
+    # 2. Verify streaming chunk_meta copies prince_archipelago_wins/n/wr from aggregate_telemetry
+    ckpt_p = tmp_path / "pi_0001.cvfc"
+    ckpt_p.write_bytes(b"CVFC" + b"\x00" * 128)
+    fake_bin = tmp_path / "civ5-headless-fc-pure-v26-avx2"
+    fake_bin.write_bytes(b"ELF")
+    out_dir = tmp_path / "stream_out"
+
+    def _fake_runner(job: Dict[str, Any], **_kw: Any) -> Dict[str, Any]:
+        is_pa = (str(job["difficulty"]).lower() == "prince") and ("archipelago" in str(job["map"]).lower())
+        return {
+            "ok": True,
+            "rc": 0,
+            "cp_leak": 0,
+            "missing_audit": False,
+            "difficulty": job["difficulty"],
+            "map": job["map"],
+            "won": is_pa,
+            "official_win": is_pa,
+            "non_time_win": is_pa,
+            "end_turn": 200,
+            "t100_cities": 4.0,
+            "alive_t100": True,
+            "t200_sci": 180.0,
+            "seat_dows": 0,
+            "bankrupt_turns": 0,
+            "recs": [samples[0]],
+            "sub_counts": {"SUB_UNIT_ORDER": 1},
+            "retention_stats": {},
+            "reward_comps": {},
+            "turn_r_diag": {},
+            "sample_fct1_gz": "",
+            "policy_iter": 1,
+            "ckpt_sha256": "deadbeef",
+        }
+
+    summary = worker.run_streaming_actor(
+        binary=str(fake_bin),
+        checkpoint=str(ckpt_p),
+        db_path=str(tmp_path / "db.sqlite"),
+        lua_path=str(tmp_path / "lua"),
+        out_dir=out_dir,
+        mix_spec={"prince:archipelago": 2, "deity:pangaea": 2},
+        workers=1,
+        group_k=2,
+        vm_index=0,
+        engine_profile="v26_space_conv_r6",
+        max_games=4,
+        flush_games=4,
+        flush_decisions=10_000,
+        flush_sec=60.0,
+        game_runner_fn=_fake_runner,
+    )
+    json_files = sorted((out_dir / "chunks").glob("chunk_*.json"))
+    assert len(json_files) >= 1, f"Expected streamed chunk json, summary={summary}"
+    meta = json.loads(json_files[0].read_text(encoding="utf-8"))
+    assert meta["prince_archipelago_n"] == 2
+    assert meta["prince_archipelago_wins"] == 2
+    assert meta["prince_archipelago_wr"] == pytest.approx(1.0)
+
+
+def test_wave8_p1_1_event_time_apollo_and_ss_parts_and_end_turn_dump_mutation_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1 #1: R6 Apollo (+0.04) and SS-part deliveries (+0.05 each) land on exact events.csv turns; dumping to end_turn fails Gate 1."""
+    ev_p = tmp_path / "events_space_ms.csv"
+    ev_p.write_text(
+        "\n".join([
+            "turn,type,a,a_civ,b,b_civ,detail",
+            "220,project,1,Korea,-1,-,PROJECT_APOLLO_PROGRAM|count=1",  # rival -> ignored
+            "245,project,0,Poland,-1,-,PROJECT_APOLLO_PROGRAM|count=1",
+            "260,ss_part_added,0,Poland,-1,-,PROJECT_SS_COCKPIT|ss_parts_added=1",
+            "270,ss_part_added,0,Poland,-1,-,PROJECT_SS_BOOSTER|ss_parts_added=2",
+            "271,ss_part_added,0,Poland,-1,-,PROJECT_SS_BOOSTER|ss_parts_added=2",  # dup -> ignored!
+            "282,ss_part_added,0,Poland,-1,-,PROJECT_SS_ENGINE|ss_parts_added=3",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    ms = worker.extract_space_milestone_turns_from_events_csv(ev_p, seat=0)
+    assert ms["apollo_done_turn"] == 245
+    assert ms["ss_part_added_turns"] == [260, 270, 282]
+
+    turns = list(range(0, 321))
+    flat_row = {
+        "cities": 4, "population": 40, "science": 120.0, "production": 50.0,
+        "techs": 45, "workers": 3, "military_might": 100.0, "alive": 1,
+        "gold": 200.0, "gold_per_turn": 20.0, "happiness": 8.0,
+    }
+    rows = {t: flat_row for t in turns}
+    base_g = {
+        "end_turn": 320,
+        "cap_lost": False,
+        "term_alive": True,
+        "alive_t50": True,
+        "alive_t100": True,
+        "alive_t150": True,
+        "alive_t200": True,
+        "t200_sci": 220.0,
+        "official_win": False,
+        "non_time_win": False,
+        "reward_v6_event": True,
+    }
+    c0 = worker.compute_deity_v4_monotone_episode_reward_components(
+        {**base_g, "apollo_done_turn": None, "ss_parts_added": 0}
+    )
+    cm = worker.compute_deity_v4_monotone_episode_reward_components(
+        {**base_g, "apollo_done_turn": 245, "ss_parts_added": 3}
+    )
+    assert (cm["total"] - c0["total"]) == pytest.approx(
+        worker.R6_APOLLO_SCALED + 3.0 * worker.R6_SS_PART_SCALED, abs=1e-9
+    )
+
+    tr0 = worker.compute_causal_deity_v4_turn_rewards(turns, c0["total"], seat_rows=rows, reward_v6_event=True)
+    trm = worker.compute_causal_deity_v4_turn_rewards(
+        turns, cm["total"], seat_rows=rows, events_csv=ev_p, reward_v6_event=True
+    )
+    assert sum(trm.values()) == pytest.approx(cm["total"], abs=1e-9)
+    assert (trm[245] - tr0[245]) == pytest.approx(worker.R6_APOLLO_SCALED, abs=1e-9)
+    assert (trm[260] - tr0[260]) == pytest.approx(worker.R6_SS_PART_SCALED, abs=1e-9)
+    assert (trm[270] - tr0[270]) == pytest.approx(worker.R6_SS_PART_SCALED, abs=1e-9)
+    assert (trm[271] - tr0[271]) == pytest.approx(0.0, abs=1e-9)
+    assert (trm[282] - tr0[282]) == pytest.approx(worker.R6_SS_PART_SCALED, abs=1e-9)
+    assert (trm[320] - tr0[320]) == pytest.approx(0.0, abs=1e-9)
+
+    # Mutation: dumping Apollo & SS-part milestones onto end_turn MUST fail Gate 1!
+    monkeypatch.setattr(
+        worker,
+        "compute_r6_space_milestone_turn_deltas",
+        lambda **_kw: ({}, 0.0),
+    )
+    mut_report = gate.run_gate()
+    assert mut_report["all_ok"] is False
+    assert "reward_dominance_and_credit_assignment" in mut_report["failed_checks"]
+
+
+

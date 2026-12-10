@@ -137,4 +137,42 @@ Every completed sealed or dev-panel evaluation in `scripts/fc_eval_fleet.py` run
 | `apollo_count > 0` AND `ss_parts_added / max(1, apollo_count) < 0.50` | `endgame_conversion` | Prioritize Stage E Endgame Space reverse curriculum (`T210..250 -> T320`) and verified Apollo -> SS delivery conversion. |
 | None of the above triggered | `scale_up` | Learning signal, combat survival, and Space conversion are healthy; proceed with full-fleet scaling. |
 
+---
+
+## 6. Mandatory 4-Division Independent Verification & Rotating Audit Standard
+
+Every training/eval wave MUST execute independent verification **automatically — never wait for the owner to ask**. Single-pass code review and self-authored unit tests are insufficient; every wave triggers rotating deep audits across four independent divisions:
+
+| Division | Scope & Independent Oracle | Mandatory Executable Check |
+| --- | --- | --- |
+| **1. RL Math & Differential Oracle** | Independent first-principles PyTorch reference checks: analytical vs. central finite-difference PPO gradients across `behavior_temp in (0.15, 0.25, 0.35)` (zero `1/T` distortion), multi-episode truncated + terminal turn-discounted GAE parity, strategic-head gradient share under 65% `SUB_UNIT_ORDER` dominance, and exact R6 `[v_win_min, v_win_max]` coverage without HL-Gauss clipping. | `pytest tests/test_rl_differential_oracle.py -q` |
+| **2. Action-Space & Observation/Cache ON-Mode Oracle** | Structural + live `.fct1` ON-mode invariants over `cpp/policy/*.h`: Siege `MISSION_SET_UP_FOR_RANGED_ATTACK` exposure, zero unreachable ring-2/3 `ACT_MOVE` emissions (`bestRem < 0` / `bestTargetRem < 0`), full mid-turn `WorldEncodeCache` refresh hook coverage (combat moves, upgrades, insta-heal, pillage, purchases), `TruncateCandidatesByPriority` protection of victory projects/SS parts, civilian non-combat exclusion from adjacent melee threats (`e.isCombat && !e.isEmbarked`), and pure-neural purity (zero `freeAluminum` strategic production/purchase lockouts or `2.0x` Capital recall heuristics). | `pytest tests/test_fc_on_mode_invariants.py -q` (plus `CIV5_ON_MODE_FCT1_PATH=...` on binary ON-mode smoke traces) |
+| **3. Reward & Credit Assignment** | Discounted `G_0` win dominance at `gamma=0.9985`, exact capture/city/Space event timing, zero zombie milestones, mutation rejection, and 36-seed shaping-vs-outcome AUC + cap-saturation audit. | `python3 scripts/fc_learning_integrity_gate.py --json` + `pytest tests/test_learning_integrity_mutations.py tests/test_experiment_ledger_and_reward_audit.py -q` |
+| **4. Infrastructure Throughput & Capacity** | Full Spot CPU streaming saturation, controller/worker disk floors (`>= 40GB` free, `1.5x` backpressure cap), zero pre-update kill-switch traps, `accepted_updates >= 1` on iter 1, and hard `$0/hr` teardown (`0 RUNNING`, `0 STOPPING`). | Live Gate 2 Iter-1 canary + `pytest tests/test_rl_learning_fixes.py -q` |
+
+### 6.1 Rotating Deep Audit Cadence (Zero-Prompt Trigger)
+
+- Every wave runs **all 4 executable gates** pre-launch, AND assigns **one primary deep-audit division on a strict rotation (`Wave N mod 4`)** for adversarial code/trace inspection (plus any division flagged by a §5.3/§5.4 anomaly trigger).
+- Any bug uncovered by a division MUST receive a permanent differential or structural regression test in that division's suite before the next wave launches.
+
+### 6.2 Strict 5-Stage Verification Claim Discipline
+
+Every handoff, wave report, and owner update MUST explicitly distinguish the verification stage of every change — never blur implementation with empirical proof:
+
+1. **Proposed** — Hypothesis or design formulated; not yet in code.
+2. **Implemented** — Code/config written locally; not yet proven by tests.
+3. **Tested** — Local static, differential, and mutation suites pass (`Gate 0 + Gate 1`).
+4. **Deployed** — Built/synced to live cloud workers/learners and verified running end-to-end (`Gate 2` Iter-1 canary).
+5. **Empirically Verified** — Demonstrated on matched 36-seed (or larger) evaluation panel with improved primary outcome metrics (`Gate 3+`).
+
+### 6.3 Mandatory Scientific Memory Registry (`runs/scientific_registry.db`)
+
+All institutional memory MUST be recorded in **`runs/scientific_registry.db`** via **`scripts/fc_lab_memory.py`** (alongside `runs/EXPERIMENT_LEDGER.jsonl`):
+
+- **Every wave/eval experiment** → `record_experiment(...)` (or `python3 scripts/fc_lab_memory.py --import-ledger runs/EXPERIMENT_LEDGER.jsonl`) with checkpoint, SHAs, cost, `win_rate_pct`, `cap_lost_frac`, `combat_kd`, `apollo_count`, `ss_parts_added`, and verdict.
+- **Every confirmed bug** → `record_bug(...)` with `category`, `severity`, `root_cause`, `reproducer`, permanent `regression_test` path, `status`, and `fixed_sha`. Seed baseline institutional history on a fresh checkout via `python3 scripts/fc_lab_memory.py --seed-known-bugs`.
+- **Every falsifiable hypothesis** → `record_hypothesis(...)` with `program`, `statement`, `discriminating_experiment`, `status`, and empirical `evidence`.
+- Check `python3 scripts/fc_lab_memory.py --summary` before designing a new wave so previously fixed bugs and falsified hypotheses are never repeated.
+
+
 

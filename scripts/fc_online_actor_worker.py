@@ -30,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+import zipfile
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -567,6 +568,107 @@ def compute_r6_combat_kd_turn_deltas(
     return deltas, float(running)
 
 
+def extract_space_milestone_turns_from_events_csv(
+    events_csv: Path,
+    *,
+    seat: int = 0,
+) -> Dict[str, Any]:
+    """Extract exact `apollo_done_turn` and per-part `ss_part_added_turns` (<= 6) from `events.csv`."""
+    apollo_turn: Optional[int] = None
+    ss_turns: List[int] = []
+    cur_ss = 0
+    p = Path(events_csv)
+    if not p.is_file():
+        return {"apollo_done_turn": None, "ss_part_added_turns": []}
+    with open(p, "r", encoding="utf-8", errors="replace") as fp:
+        for row in csv.DictReader(fp):
+            a_id = int(fc_eval._fv(row, "a", default=-1))
+            if a_id != int(seat):
+                continue
+            etype = str(row.get("type", "")).strip().lower()
+            det_lo = str(row.get("detail", "")).lower()
+            t = int(fc_eval._fv(row, "turn", default=-1))
+            if t < 0:
+                continue
+            if etype in ("apollo", "apollo_done", "project_apollo") or (
+                etype in ("project", "project_complete", "wonder") and "apollo" in det_lo
+            ):
+                if apollo_turn is None or t < apollo_turn:
+                    apollo_turn = t
+            elif etype in ("ss_part", "ss_part_added", "spaceship_part", "spaceship_part_added"):
+                m_parts = re.search(r"(?:ss_parts_added|ss_parts|parts|total)\s*=\s*(\d+)", det_lo)
+                if m_parts:
+                    pv = min(6, int(m_parts.group(1)))
+                    add_n = max(0, pv - cur_ss)
+                    if add_n > 0:
+                        ss_turns.extend([t] * add_n)
+                        cur_ss = max(cur_ss, pv)
+                elif cur_ss < 6:
+                    ss_turns.append(t)
+                    cur_ss += 1
+    ss_turns.sort()
+    return {"apollo_done_turn": apollo_turn, "ss_part_added_turns": ss_turns[:6]}
+
+
+def compute_r6_space_milestone_turn_deltas(
+    *,
+    apollo_done_turn: Optional[int] = None,
+    ss_part_added_turns: Optional[Sequence[int]] = None,
+    cap_loss_turn: Optional[float] = None,
+    official_win: bool = False,
+) -> Tuple[Dict[int, float], float]:
+    """Compute exact-turn R6 Apollo (`+0.04`) and SS-part delivery (`+0.05` each, cap `+0.30`) deltas.
+
+    Strictly causal: an event at turn `t` only applies the `0.25x` post-capital-loss gate if
+    `cap_loss_turn <= t` (and not an official win). Preserves exact conservation via `r_tot - sum_inter`.
+    """
+    deltas: Dict[int, float] = {}
+    total = 0.0
+    ap_t = fc_eval._opt_nonneg_int(apollo_done_turn) if apollo_done_turn is not None else None
+    if ap_t is not None:
+        scale = (
+            0.25
+            if (
+                cap_loss_turn is not None
+                and float(cap_loss_turn) > 0.0
+                and float(ap_t) >= float(cap_loss_turn)
+            )
+            else 1.0
+        )
+        ap_r = float(R6_APOLLO_SCALED) * scale
+        if ap_r > 1e-12:
+            deltas[ap_t] = deltas.get(ap_t, 0.0) + ap_r
+            total += ap_r
+
+    if ss_part_added_turns is not None:
+        ss_paid = 0.0
+        valid_ss = sorted(
+            tv
+            for tv in (fc_eval._opt_nonneg_int(x) for x in ss_part_added_turns)
+            if tv is not None
+        )[:6]
+        for t_ss in valid_ss:
+            rem = float(R6_SS_PARTS_CAP_SCALED) - ss_paid
+            if rem <= 1e-12:
+                break
+            raw_step = min(float(R6_SS_PART_SCALED), rem)
+            ss_paid += raw_step
+            scale = (
+                0.25
+                if (
+                    cap_loss_turn is not None
+                    and float(cap_loss_turn) > 0.0
+                    and float(t_ss) >= float(cap_loss_turn)
+                )
+                else 1.0
+            )
+            step = raw_step * scale
+            if step > 1e-12:
+                deltas[t_ss] = deltas.get(t_ss, 0.0) + step
+                total += step
+    return deltas, float(total)
+
+
 def compute_deity_v4_monotone_episode_reward_components(g: Mapping[str, Any]) -> Dict[str, float]:
     """Pure-Python strictly monotone survival-first + solvent-empire + victory reward & exact scaled components."""
     r6_event = _is_reward_v6_event_enabled(g)
@@ -783,6 +885,8 @@ def compute_causal_deity_v4_turn_rewards(
     cap_loss_turn: Optional[int] = None,
     space_tech_turns: Optional[Mapping[str, Any]] = None,
     combat_kd_by_turn: Optional[Mapping[int, int]] = None,
+    apollo_done_turn: Optional[int] = None,
+    ss_part_added_turns: Optional[Sequence[int]] = None,
     official_win: bool = False,
     reward_v6_event: Optional[bool] = None,
     gamma_turn: float = DEFAULT_GAMMA_TURN,
@@ -797,8 +901,10 @@ def compute_causal_deity_v4_turn_rewards(
     - Applies `-0.04` scaled on turns where own city count drops (`cities[t] < cities[t-1]`, capped at `-0.16`).
     - Pays once-per-game Space-tech milestones (`+0.03` Rocketry, `+0.025` per SS-part tech, capped at `+0.13`)
       on each exact `tech_acquired` turn.
-    - Pays symmetric major-civ non-civilian combat K/D shaping (`+/-0.008` per unit, running-capped to
-      `[-0.10, +0.10]`) on exact `unit_killed` turns.
+    - Pays Apollo Program (`+0.04` scaled) and SS-part delivery (`+0.05` scaled each, up to 6 parts = `+0.30`)
+      milestones on their exact `events.csv` turns instead of dumping them onto `end_turn`.
+    - Pays symmetric major-civ non-civilian combat K/D shaping (running-capped to `[-0.10, +0.10]`)
+      on exact `unit_killed` turns.
     - Terminal remainder `r_tot - sum_inter` automatically subtracts all already-paid event impulses
       so `sum(turn_r.values()) == r_tot` with zero double-counting.
     """
@@ -858,22 +964,40 @@ def compute_causal_deity_v4_turn_rewards(
     event_turn_deltas: Dict[int, float] = {}
     st_total_paid = 0.0
     kd_total_paid = 0.0
+    sp_ms_total_paid = 0.0
     if r6_event:
         eff_st_src = space_tech_turns
         eff_kd_src = combat_kd_by_turn
-        if events_csv is not None and Path(events_csv).is_file() and (eff_st_src is None or eff_kd_src is None):
-            ev_parsed = fc_eval.parse_events_csv(Path(events_csv), seat=int(seat))
+        eff_apollo_turn = apollo_done_turn
+        eff_ss_turns = ss_part_added_turns
+        has_ev_csv = bool(events_csv is not None and Path(events_csv).is_file())
+        if has_ev_csv and (eff_st_src is None or eff_kd_src is None):
+            ev_parsed = fc_eval.parse_events_csv(Path(events_csv), seat=int(seat))  # type: ignore[arg-type]
             if eff_st_src is None:
                 eff_st_src = ev_parsed.get("space")
             if eff_kd_src is None:
                 eff_kd_src = ev_parsed.get("major_combat_kd_by_turn")
+            if eff_apollo_turn is None:
+                eff_apollo_turn = (ev_parsed.get("space") or {}).get("apollo_done_turn")
+        if has_ev_csv and (eff_apollo_turn is None or eff_ss_turns is None):
+            ev_ms = extract_space_milestone_turns_from_events_csv(Path(events_csv), seat=int(seat))  # type: ignore[arg-type]
+            if eff_apollo_turn is None:
+                eff_apollo_turn = ev_ms.get("apollo_done_turn")
+            if eff_ss_turns is None:
+                eff_ss_turns = ev_ms.get("ss_part_added_turns")
         st_deltas, st_total_paid = compute_r6_space_tech_turn_deltas(
             eff_st_src,
             cap_loss_turn=cap_t_int,
             official_win=bool(official_win),
         )
         kd_deltas, kd_total_paid = compute_r6_combat_kd_turn_deltas(eff_kd_src)
-        for src_deltas in (st_deltas, kd_deltas):
+        sp_ms_deltas, sp_ms_total_paid = compute_r6_space_milestone_turn_deltas(
+            apollo_done_turn=eff_apollo_turn,
+            ss_part_added_turns=eff_ss_turns,
+            cap_loss_turn=cap_t_int,
+            official_win=bool(official_win),
+        )
+        for src_deltas in (st_deltas, kd_deltas, sp_ms_deltas):
             for ev_t, delta_v in src_deltas.items():
                 idx_ev = bisect.bisect_right(uniq_t, int(ev_t)) - 1
                 target_t = uniq_t[idx_ev] if idx_ev >= 0 else uniq_t[0]
@@ -947,6 +1071,7 @@ def compute_causal_deity_v4_turn_rewards(
     if diag_out is not None:
         diag_out["space_tech_shaping"] = float(st_total_paid)
         diag_out["combat_kd_shaping"] = float(kd_total_paid)
+        diag_out["space_milestone_shaping"] = float(sp_ms_total_paid)
         if cap_t_int is None:
             diag_out.update({"cap_loss_pen_turn": None, "cap_loss_on_capture_turn": None})
         elif r6_event:
@@ -1716,6 +1841,25 @@ def build_jobs_from_mix_spec(
     return jobs
 
 
+def _savez_deflated_fast(
+    out_path: Union[str, Path],
+    arrays: Mapping[str, np.ndarray],
+    *,
+    compresslevel: int = 1,
+) -> None:
+    """Write a standard `.npz` archive with fast `ZIP_DEFLATED` (`compresslevel=1`, 100% `np.load` compatible)."""
+    with zipfile.ZipFile(
+        str(out_path),
+        mode="w",
+        compression=zipfile.ZIP_DEFLATED,
+        compresslevel=int(compresslevel),
+        allowZip64=True,
+    ) as zf:
+        for key, val in arrays.items():
+            with zf.open(f"{key}.npy", "w", force_zip64=True) as fid:
+                np.lib.format.write_array(fid, np.asanyarray(val), allow_pickle=False)
+
+
 def pack_31key_batch_npz(
     samples: Sequence[Mapping[str, Any]],
     out_path: Path,
@@ -1876,7 +2020,7 @@ def pack_31key_batch_npz(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_npz = out_path.with_name(f".{out_path.stem}.{os.getpid()}.tmp.npz")
     try:
-        np.savez(tmp_npz, **payload)
+        _savez_deflated_fast(tmp_npz, payload, compresslevel=1)
         os.replace(str(tmp_npz), str(out_path))
     except Exception:
         try:
@@ -2171,9 +2315,11 @@ def run_one_game_job(
                     uniq_t,
                     r_tot,
                     summary_csv=sc,
+                    events_csv=ev if ev.is_file() else None,
                     cap_loss_turn=first_cap_loss_turn if cap_lost else None,
                     space_tech_turns=space_tech_turns,
                     combat_kd_by_turn=combat_kd_by_turn,
+                    apollo_done_turn=sp_info.get("apollo_done_turn"),
                     official_win=official_win,
                     reward_v6_event=eff_r6,
                     gamma_turn=float(gamma_turn),
@@ -3033,6 +3179,9 @@ def run_streaming_actor(
             "archipelago_wr": tel["archipelago_wr"],
             "archipelago_wins": tel["archipelago_wins"],
             "archipelago_n": tel["archipelago_n"],
+            "prince_archipelago_wr": tel["prince_archipelago_wr"],
+            "prince_archipelago_wins": tel["prince_archipelago_wins"],
+            "prince_archipelago_n": tel["prince_archipelago_n"],
             "t200_sci": tel["rolling_t200_sci"],
             "rolling_t200_sci": tel["rolling_t200_sci"],
             "t200_sci_sum": tel["t200_sci_sum"],

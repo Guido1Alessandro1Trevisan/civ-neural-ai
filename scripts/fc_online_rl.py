@@ -292,8 +292,8 @@ DEFAULT_ONLINE_ANCHOR_MODE: str = "moving_prev"
 DEFAULT_DUAL_ANCHOR_SUB12_COEF: float = 0.40
 DEFAULT_DUAL_ANCHOR_SUB1_PEACE_COEF: float = 0.20
 DEFAULT_CAP_RISK_AUX_COEF: float = 0.40
-DEFAULT_RL_V_WIN_MIN: float = -1.0
-DEFAULT_RL_V_WIN_MAX: float = 3.3
+DEFAULT_RL_V_WIN_MIN: float = -1.5
+DEFAULT_RL_V_WIN_MAX: float = 3.8
 DEFAULT_ARM_D_CVFC_REL: str = "runs/cf_discovery_prep/cf_trade_plus_sci_safe_c6.cvfc"
 
 GCP_ACCOUNT = os.environ.get("CIV5_GCP_ACCOUNT", "")
@@ -336,6 +336,8 @@ L4_BURST_CANDIDATES: Tuple[Tuple[str, str, float, bool], ...] = (
 GCLOUD_START_TIMEOUT_SEC = 180.0
 GCLOUD_DESCRIBE_TIMEOUT_SEC = 60.0
 GCLOUD_STOP_TIMEOUT_SEC = 180.0
+GPU_NOT_READY_MAX_RETRIES = 2
+GPU_NOT_READY_BACKOFF_SEC = 15.0
 GCLOUD_TEARDOWN_MAX_WORKERS = 6
 GCLOUD_STOP_MAX_WORKERS = GCLOUD_TEARDOWN_MAX_WORKERS
 SSH_READY_TIMEOUT_SEC = 90.0
@@ -387,16 +389,15 @@ class VMNode:
         return compute_physical_worker_cap(self.vcpus, threads_per_core=self.threads_per_core)
 
 
-# All 44 provisioned Spot CPU VMs (4,224 vCPUs / 2,142 physical cores across 11 US+Canada regions)
+# All 44 provisioned Spot CPU VMs (4,224 vCPUs / 2,142 physical cores across 11 US+Canada regions).
+# Quota-compatible non-colliding regional VMs come FIRST; the 5 overbooked regional duplicate slots
+# (civ5-rl-big-c3, civ5-rl-exp2, civ5-rl-exp4, civ5-rl-big-w4, civ5-rl-n2-c1a) sit at the tail so
+# `--cpu-vms 24` never wastes slots on guaranteed QUOTA_EXCEEDED failures until 512-vCPU quotas clear.
 DEFAULT_CPU_FLEET: Tuple[VMNode, ...] = (
     VMNode("civ5-rl-train-1", "us-central1-a", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
-    VMNode("civ5-rl-exp2", "us-east1-b", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
-    VMNode("civ5-rl-exp4", "us-east4-a", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
     VMNode("civ5-rl-big-w2", "us-west2-a", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
-    VMNode("civ5-rl-big-w4", "us-west4-a", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
     VMNode("civ5-rl-big-e5", "us-east5-a", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
     VMNode("civ5-rl-big-s1", "us-south1-a", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
-    VMNode("civ5-rl-big-c3", "us-central1-f", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
     VMNode("civ5-rl-big-e2", "us-east1-d", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
     VMNode("civ5-rl-big-e4c", "us-east4-c", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
     VMNode("civ5-rl-big-w4c", "us-west4-c", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
@@ -408,7 +409,6 @@ DEFAULT_CPU_FLEET: Tuple[VMNode, ...] = (
     VMNode("civ5-rl-big-w4n", "us-west4-b", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
     VMNode("civ5-rl-big-e5n", "us-east5-b", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
     VMNode("civ5-rl-big-s1n", "us-south1-b", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
-    VMNode("civ5-rl-n2-c1a", "us-central1-a", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
     VMNode("civ5-rl-n2-e1d", "us-east1-d", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
     VMNode("civ5-rl-n2-e4a", "us-east4-a", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
     VMNode("civ5-rl-n2-w1b", "us-west1-b", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
@@ -433,6 +433,12 @@ DEFAULT_CPU_FLEET: Tuple[VMNode, ...] = (
     VMNode("civ5-rl-na1-c2", "northamerica-northeast1-a", vcpus=60, threads_per_core=2, hourly_usd=0.36, machine_type="c2-standard-60"),
     VMNode("civ5-rl-c2d-c1a", "us-central1-a", vcpus=56, threads_per_core=2, hourly_usd=0.34, machine_type="c2d-highcpu-56"),
     VMNode("civ5-rl-c2d-e4a", "us-east4-a", vcpus=56, threads_per_core=2, hourly_usd=0.34, machine_type="c2d-highcpu-56"),
+    # Tail overflow duplicates (overbooked under 256-vCPU per-region N2D/N2 quotas; available once 512 quotas clear)
+    VMNode("civ5-rl-big-c3", "us-central1-f", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
+    VMNode("civ5-rl-exp2", "us-east1-b", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
+    VMNode("civ5-rl-exp4", "us-east4-a", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
+    VMNode("civ5-rl-big-w4", "us-west4-a", vcpus=128, threads_per_core=2, hourly_usd=0.58, machine_type="n2d-highcpu-128"),
+    VMNode("civ5-rl-n2-c1a", "us-central1-a", vcpus=96, threads_per_core=2, hourly_usd=0.44, machine_type="n2-highcpu-96"),
 )
 
 DEFAULT_GPU_VMS: Dict[str, VMNode] = {
@@ -1053,7 +1059,9 @@ def merge_and_validate_npz_shards(
         out_p.parent.mkdir(parents=True, exist_ok=True)
         tmp_npz = out_p.with_name(f".{out_p.stem}.{os.getpid()}.tmp.npz")
         try:
-            with zipfile.ZipFile(tmp_npz, "w", compression=zipfile.ZIP_STORED) as zf:
+            with zipfile.ZipFile(
+                tmp_npz, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
+            ) as zf:
                 for k in keys:
                     first_shape, _ = retained_plan[0][4][k]
                     out_dtype = np.result_type(*[item[4][k][1] for item in retained_plan])
@@ -3544,6 +3552,7 @@ class SpotFleetManager:
         vm_stop_fn: Optional[VMStopFn] = None,
         burst_l4_create_fn: Optional[Callable[[str], Tuple[bool, Optional[VMNode], str, str]]] = None,
         enable_gpu_fallback: Optional[bool] = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
         dry_run: bool = False,
     ) -> None:
         self.owner = owner
@@ -3554,6 +3563,7 @@ class SpotFleetManager:
         self.vm_stop_fn: VMStopFn = vm_stop_fn or _default_vm_stop
         self.burst_l4_create_fn = burst_l4_create_fn
         self.enable_gpu_fallback: Optional[bool] = enable_gpu_fallback
+        self.sleep_fn: Callable[[float], None] = sleep_fn
         self.dry_run = bool(dry_run)
 
         self._lock = threading.RLock()
@@ -3715,6 +3725,35 @@ class SpotFleetManager:
             return bool(self.enable_gpu_fallback)
         return (self.vm_start_fn is _default_vm_start) or (self.burst_l4_create_fn is not None)
 
+    @staticmethod
+    def _is_resource_not_ready_err(err: str) -> bool:
+        low = str(err or "").lower()
+        return ("resource_not_ready" in low) or ("is not ready" in low)
+
+    def _start_gpu_vm_with_not_ready_retry(
+        self,
+        gpu_vm: VMNode,
+        *,
+        max_retries: int = GPU_NOT_READY_MAX_RETRIES,
+        backoff_sec: float = GPU_NOT_READY_BACKOFF_SEC,
+        sleep_fn: Optional[Callable[[float], None]] = None,
+    ) -> Tuple[bool, str, str]:
+        """Start a GPU VM, retrying up to `max_retries` times on GCP RESOURCE_NOT_READY (stop->start race)."""
+        eff_sleep = sleep_fn or self.sleep_fn
+        ok_start, ip, err = self.vm_start_fn(gpu_vm)
+        retries = max(0, int(max_retries))
+        for retry_idx in range(1, retries + 1):
+            if ok_start or not self._is_resource_not_ready_err(err):
+                break
+            print(
+                f"[fc_online_rl] GPU VM {gpu_vm.name} ({gpu_vm.zone}) returned RESOURCE_NOT_READY ({err}); "
+                f"retrying ({retry_idx}/{retries}) in {backoff_sec:.0f}s before fallback...",
+                flush=True,
+            )
+            eff_sleep(float(backoff_sec))
+            ok_start, ip, err = self.vm_start_fn(gpu_vm)
+        return ok_start, ip, err
+
     def acquire_and_start_gpu(self, gpu_vm: Optional[VMNode], *, note: str = "") -> Optional[Dict[str, Any]]:
         """Claim and boot the lineage's warm GPU learner VM."""
         if gpu_vm is None:
@@ -3770,7 +3809,7 @@ class SpotFleetManager:
             }
             return self.active_gpu_vm
 
-        ok_start, ip, err = self.vm_start_fn(gpu_vm)
+        ok_start, ip, err = self._start_gpu_vm_with_not_ready_retry(gpu_vm)
         if not ok_start:
             self._stop_failed_boot_vm_if_needed(gpu_vm, err)
             # Automatic GPU Spot stockout fallback covering BOTH A100 learners (`civ5-rl-learner*`)
@@ -3797,7 +3836,7 @@ class SpotFleetManager:
                         )
                         if ok_v2_claim:
                             self.claimed_nodes[v2_node.name] = v2_node
-                            v2_ok, v2_ip, v2_err = self.vm_start_fn(v2_node)
+                            v2_ok, v2_ip, v2_err = self._start_gpu_vm_with_not_ready_retry(v2_node)
                             if v2_ok:
                                 fc_lab_coord.release_claim(self.claims_dir, gpu_vm.name, owner=self.owner)
                                 self.claimed_nodes.pop(gpu_vm.name, None)
@@ -3881,7 +3920,7 @@ class SpotFleetManager:
             f"[fc_online_rl] GPU VM {node.name} ({node.zone}) unreachable; attempting Spot preemption recovery...",
             flush=True,
         )
-        ok_start, ip, err = self.vm_start_fn(node)
+        ok_start, ip, err = self._start_gpu_vm_with_not_ready_retry(node)
         if ok_start and ip:
             self.started_nodes[node.name] = node
             self.active_gpu_vm = {
@@ -3994,7 +4033,7 @@ class SpotFleetManager:
             if warm_ok and warm_ip:
                 ok_start, ip = True, warm_ip
         if not ok_start:
-            ok_start, ip, err = self.vm_start_fn(gpu_vm)
+            ok_start, ip, err = self._start_gpu_vm_with_not_ready_retry(gpu_vm, sleep_fn=sleep_fn)
         if not ok_start:
             self._stop_failed_boot_vm_if_needed(gpu_vm, err)
             fc_lab_coord.release_claim(self.claims_dir, gpu_vm.name, owner=self.owner)
@@ -4302,14 +4341,14 @@ def build_gpu_learner_command(
     loss: str = "ppo",
     vtrace_rho_bar: float = 1.2,
     clip_eps: float = 0.16,
-    kl_min: float = 0.18,
+    kl_min: float = 0.04,
     kl_max: float = 2.0,
     minibatch_size: int = 1024,
     mode: str = "curriculum_ladder",
     plan_pg_coef: float = 0.06,
     plan_aux_coef: float = 0.08,
     cap_risk_aux_coef: float = DEFAULT_CAP_RISK_AUX_COEF,
-    threat_kl_peace_mult: float = 4.0,
+    threat_kl_peace_mult: float = 1.0,
     max_sub_kl_stop: float = 0.10,
     ema_kl_coef: float = 0.25,
     val_frac: float = 0.15,
@@ -4898,6 +4937,7 @@ class OnlineRLConfig:
     vgs_every: int = 10
     target_kl: float = 0.025
     sub12_kl_mult: float = 4.0
+    threat_kl_peace_mult: float = 1.0
     ema_kl_coef: float = 0.25
     val_frac: float = 0.15
     gamma: float = 0.9985
@@ -5019,6 +5059,7 @@ class OnlineRLConfig:
         if self.bptt_burn_in < 0:
             raise ValueError(f"Invalid bptt_burn_in: {self.bptt_burn_in}; expected >= 0")
         self.ema_kl_coef = max(0.0, float(self.ema_kl_coef))
+        self.threat_kl_peace_mult = max(0.0, float(self.threat_kl_peace_mult))
         self.val_frac = float(self.val_frac)
         if not (math.isfinite(self.val_frac) and 0.0 <= self.val_frac < 1.0):
             raise ValueError(f"Invalid val_frac: {self.val_frac!r}; expected finite value in [0.0, 1.0)")
@@ -5480,6 +5521,7 @@ class OnlineRLLineage:
                 "target_kl": self.config.target_kl,
                 "max_sub_kl_stop": self.config.max_sub_kl_stop,
                 "sub12_kl_mult": self.config.sub12_kl_mult,
+                "threat_kl_peace_mult": self.config.threat_kl_peace_mult,
                 "ema_kl_coef": self.config.ema_kl_coef,
                 "val_frac": self.config.val_frac,
                 "dual_anchor_sub12_coef": self.config.dual_anchor_sub12_coef,
@@ -6509,7 +6551,7 @@ class OnlineRLLineage:
                         behind_vms.append(vn)
                     else:
                         acked_iter, acked_sha = acked
-                        if acked_iter < ref_policy_iter or (expected_cvfc_sha and acked_sha != expected_cvfc_sha):
+                        if acked_iter != ref_policy_iter or (expected_cvfc_sha and acked_sha != expected_cvfc_sha):
                             behind_vms.append(vn)
             if not behind_vms:
                 return 0
@@ -6578,7 +6620,7 @@ class OnlineRLLineage:
                             pass
                     continue
                 p_iter = int(cmeta.get("policy_iter", ref_policy_iter) or 0)
-                if p_iter < min_allowed_policy_iter:
+                if p_iter < min_allowed_policy_iter or p_iter > ref_policy_iter:
                     stale_chunks_dropped += 1
                     self._stale_chunks_dropped_total += 1
                     _accumulate_stale_by_turn(stale_dropped_by_turn, cmeta)
@@ -6782,8 +6824,8 @@ class OnlineRLLineage:
                         out["error"] = f"{vm_name}:rm_foreign_failed:{j_base}:{rm_err}"
                     continue
 
-                # IMPALA/PPO policy-lag staleness filter: drop & purge remote stale chunk cleanly
-                if p_iter < min_allowed_policy_iter:
+                # IMPALA/PPO policy-lag staleness filter: drop & purge remote stale or rolled-back future chunks cleanly
+                if p_iter < min_allowed_policy_iter or p_iter > ref_policy_iter:
                     out["stale_dropped"] += 1
                     _accumulate_stale_by_turn(out["stale_dropped_by_turn"], cmeta)
                     out["stale_chunk_ids"].append(local_j_name)
@@ -7868,6 +7910,7 @@ class OnlineRLLineage:
                 cap_risk_aux_coef=config.cap_risk_aux_coef,
                 target_kl=config.target_kl,
                 sub12_kl_mult=config.sub12_kl_mult,
+                threat_kl_peace_mult=config.threat_kl_peace_mult,
                 ema_kl_coef=config.ema_kl_coef,
                 val_frac=config.val_frac,
                 gamma=config.gamma,
@@ -8474,9 +8517,25 @@ class OnlineRLLineage:
                 and self.prev_cvfc.is_file()
                 and self.prev_cvfc.resolve() != step_init_cvfc.resolve()
             ):
+                rejected_cvfc = step_init_cvfc
+                rejected_sha = sha256_file_full(rejected_cvfc) if rejected_cvfc.is_file() else ""
                 self.current_cvfc = Path(self.prev_cvfc)
                 self.anchor_cvfc = Path(self.prev_cvfc)
                 self.prev_cvfc = self.current_cvfc
+                reverted_sha = sha256_file_full(self.current_cvfc) if self.current_cvfc.is_file() else ""
+                init_sha = sha256_file_full(self.init_cvfc) if self.init_cvfc.is_file() else ""
+                # Decrement accepted_steps consistently with the reverted policy_iter so
+                # _retry_stale_vm_policy_pushes never re-stamps prev_cvfc with rejected policy_iter K.
+                self.accepted_steps = max(0, int(self.accepted_steps) - 1)
+                # Evict the rejected pi_K SHA from _known_policy_shas (and league_pool) so any
+                # in-flight rejected chunks are dropped cleanly and never mix with reverted chunks.
+                if rejected_sha and rejected_sha not in {reverted_sha, init_sha}:
+                    with self._stage_lock:
+                        self._known_policy_shas.discard(rejected_sha)
+                if str(rejected_cvfc) != str(self.current_cvfc) and str(rejected_cvfc) in self.league_pool:
+                    self.league_pool = [
+                        p for p in self.league_pool if p != str(rejected_cvfc)
+                    ] or [str(self.current_cvfc)]
                 resulting_cvfc = self.current_cvfc
                 reverted_to_prev = True
             else:
@@ -8485,6 +8544,7 @@ class OnlineRLLineage:
                 "iteration": next_iter,
                 "reverted_to_prev": bool(reverted_to_prev),
                 "reverted_from_policy_iter": int(reverted_from_pi),
+                "reverted_to_policy_iter": int(self.accepted_steps),
                 "reverted_to_cvfc": str(self.current_cvfc),
                 "bankrupt_turns": _coerce_finite_float(post_tel.bankrupt_turns),
                 "t100_cities": _coerce_finite_float(post_tel.t100_cities),
@@ -8503,7 +8563,7 @@ class OnlineRLLineage:
             ):
                 self._push_hot_reload_to_actors(
                     self.current_cvfc,
-                    max(0, int(self.accepted_steps) - 1),
+                    int(self.accepted_steps),
                     mix=self.curriculum.current_mix(),
                 )
             decision_label = "rollback"
@@ -8897,6 +8957,7 @@ def build_lineage_plan(config: OnlineRLConfig) -> Dict[str, Any]:
             "anchor_mode": config.anchor_mode,
             "target_kl": config.target_kl,
             "sub12_kl_mult": config.sub12_kl_mult,
+            "threat_kl_peace_mult": config.threat_kl_peace_mult,
             "ema_kl_coef": config.ema_kl_coef,
             "val_frac": config.val_frac,
             "dual_anchor_sub12_coef": config.dual_anchor_sub12_coef,
@@ -9039,6 +9100,12 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--target-kl", type=float, default=0.025)
     parser.add_argument("--sub12-kl-mult", type=float, default=4.0)
     parser.add_argument(
+        "--threat-kl-peace-mult",
+        type=float,
+        default=1.0,
+        help="Peace-gated SUB 1 threat-KL multiplier forwarded to GPU learner (default 1.0)",
+    )
+    parser.add_argument(
         "--ema-kl-coef",
         type=float,
         default=0.25,
@@ -9099,13 +9166,13 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         "--v-win-min",
         type=float,
         default=DEFAULT_RL_V_WIN_MIN,
-        help="Lower bound of V_win HL-Gauss critic supports forwarded to GPU learner (default -1.0)",
+        help="Lower bound of V_win HL-Gauss critic supports forwarded to GPU learner (default -1.5)",
     )
     parser.add_argument(
         "--v-win-max",
         type=float,
         default=DEFAULT_RL_V_WIN_MAX,
-        help="Upper bound of V_win HL-Gauss critic supports forwarded to GPU learner (default 3.3)",
+        help="Upper bound of V_win HL-Gauss critic supports forwarded to GPU learner (default 3.8)",
     )
     parser.add_argument(
         "--bptt-len",
@@ -9216,6 +9283,7 @@ def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
         vgs_every=args.vgs_every,
         target_kl=args.target_kl,
         sub12_kl_mult=args.sub12_kl_mult,
+        threat_kl_peace_mult=float(getattr(args, "threat_kl_peace_mult", 1.0)),
         ema_kl_coef=float(getattr(args, "ema_kl_coef", 0.25)),
         val_frac=float(getattr(args, "val_frac", 0.15)),
         gamma=args.gamma,

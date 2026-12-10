@@ -491,53 +491,61 @@ inline LuxuryTradeProposal FindSurplusLuxuryTrade(const CvPlayer& kPlayer, const
         }
     }
 
-    // Wave 7 Fix 4c (V26): Buy Aluminum when post-Electricity & freeAluminum < 4 (counting active imports)
-    // & net_gpt >= 8 & goldNow >= 250 — placed BEFORE surplus early returns!
+    // Wave 7 Fix 4c + Wave 8 P0 #6 (V26): Buy Aluminum when post-Electricity & freeAluminum < 4 (counting active imports);
+    // gate GPT buy tiers (iNetGpt >= 6) and lump-gold buy tiers (iGoldNow >= 250) independently!
     if (v26SpaceConv && eAlumRes != NO_RESOURCE) {
         const TechTypes eElecTech = GetElectricityTechType();
         const CvTeamTechs* pMyTeamTechs = GET_TEAM(kPlayer.getTeam()).GetTeamTechs();
         const bool hasElectricity = (eElecTech != NO_TECH && pMyTeamTechs != NULL && pMyTeamTechs->HasTech(eElecTech));
         if (hasElectricity) {
             const int iFreeAlum = kPlayer.getNumResourceAvailable(eAlumRes, /*bIncludeImport*/ true);
-            const int iGoldNow  = (kPlayer.GetTreasury() != NULL) ? kPlayer.GetTreasury()->GetGold() : 0;
-            const int iNetGpt   = (iFreeAlum < 4 && iGoldNow >= 250) ? getMyGpt() : 0;
-            if (iFreeAlum < 4 && iGoldNow >= 250 && iNetGpt >= 8) {
-                const int iTheirAlum = kOther.getNumResourceAvailable(eAlumRes, /*bIncludeImport*/ false);
-                const int iMaxBuy = std::min(iTheirAlum, std::min(3, 4 - iFreeAlum));
-                for (int q = iMaxBuy; q >= 1; --q) {
-                    if (!kProbe.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_RESOURCES, eAlumRes, q)) {
-                        continue;
-                    }
-                    // Try GPT offers first (2, 3, 4 GPT per Aluminum), keeping >= 2 GPT buffer
-                    const int gptTiers[3] = {2 * q, 3 * q, 4 * q};
-                    for (int t = 0; t < 3; ++t) {
-                        if (gptTiers[t] > iNetGpt - 2) continue;
-                        LuxuryTradeProposal cand;
-                        cand.their_lux     = eAlumRes;
-                        cand.their_res_qty = q;
-                        cand.our_gpt       = gptTiers[t];
-                        cand.deal_duration = best.deal_duration;
-                        CvDeal kDeal(eMyPlayer, eOther);
-                        if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
-                            RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
-                            cand.valid = true;
-                            return cand;
+            if (iFreeAlum < 4) {
+                const int iGoldNow = (kPlayer.GetTreasury() != NULL) ? kPlayer.GetTreasury()->GetGold() : 0;
+                const int iNetGpt  = getMyGpt();
+                const bool canBuyGpt  = (iNetGpt >= 6);
+                const bool canBuyGold = (iGoldNow >= 250);
+                if (canBuyGpt || canBuyGold) {
+                    const int iTheirAlum = kOther.getNumResourceAvailable(eAlumRes, /*bIncludeImport*/ false);
+                    const int iMaxBuy = std::min(iTheirAlum, std::min(3, 4 - iFreeAlum));
+                    for (int q = iMaxBuy; q >= 1; --q) {
+                        if (!kProbe.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_RESOURCES, eAlumRes, q)) {
+                            continue;
                         }
-                    }
-                    // Fallback: lump gold offers (50, 80, 110 gold per Aluminum), keeping >= 100g reserve
-                    const int goldTiers[3] = {50 * q, 80 * q, 110 * q};
-                    for (int t = 0; t < 3; ++t) {
-                        if (goldTiers[t] > iGoldNow - 100) continue;
-                        LuxuryTradeProposal cand;
-                        cand.their_lux     = eAlumRes;
-                        cand.their_res_qty = q;
-                        cand.our_gold      = goldTiers[t];
-                        cand.deal_duration = best.deal_duration;
-                        CvDeal kDeal(eMyPlayer, eOther);
-                        if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
-                            RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
-                            cand.valid = true;
-                            return cand;
+                        // Try GPT offers first (2, 3, 4 GPT per Aluminum), keeping >= 2 GPT buffer
+                        if (canBuyGpt) {
+                            const int gptTiers[3] = {2 * q, 3 * q, 4 * q};
+                            for (int t = 0; t < 3; ++t) {
+                                if (gptTiers[t] > iNetGpt - 2) continue;
+                                LuxuryTradeProposal cand;
+                                cand.their_lux     = eAlumRes;
+                                cand.their_res_qty = q;
+                                cand.our_gpt       = gptTiers[t];
+                                cand.deal_duration = best.deal_duration;
+                                CvDeal kDeal(eMyPlayer, eOther);
+                                if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
+                                    RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
+                                    cand.valid = true;
+                                    return cand;
+                                }
+                            }
+                        }
+                        // Fallback: lump gold offers (50, 80, 110 gold per Aluminum), keeping >= 100g reserve
+                        if (canBuyGold) {
+                            const int goldTiers[3] = {50 * q, 80 * q, 110 * q};
+                            for (int t = 0; t < 3; ++t) {
+                                if (goldTiers[t] > iGoldNow - 100) continue;
+                                LuxuryTradeProposal cand;
+                                cand.their_lux     = eAlumRes;
+                                cand.their_res_qty = q;
+                                cand.our_gold      = goldTiers[t];
+                                cand.deal_duration = best.deal_duration;
+                                CvDeal kDeal(eMyPlayer, eOther);
+                                if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
+                                    RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
+                                    cand.valid = true;
+                                    return cand;
+                                }
+                            }
                         }
                     }
                 }

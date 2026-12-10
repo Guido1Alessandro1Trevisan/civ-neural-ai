@@ -1,0 +1,401 @@
+"""Executable C++ ON-mode action-space, WorldEncodeCache & pure-neural purity invariants.
+
+Runs in <1s locally via comment-stripped structural analysis of `cpp/policy/*.h`, and
+includes an optional live binary ON-mode `.fct1` integration hook (`CIV5_ON_MODE_FCT1_PATH`).
+
+Guards:
+  1. Siege `MISSION_SET_UP_FOR_RANGED_ATTACK` handling exists in `RunCombatAndReconUnits`.
+  2. Ring-2/3 unreachable `ACT_MOVE` plots (`bestRem < 0` / `bestTargetRem < 0`) are NEVER
+     emitted into `movePool`.
+  3. `WorldEncodeCache` invalidation/refresh hooks cover combat moves, upgrades,
+     insta-heal/promotions, pillage, and city purchases.
+  4. `TruncateCandidatesByPriority` protects victory projects & Spaceship parts from eviction.
+  5. Civilian non-combat units are NOT stamped as adjacent melee threats
+     (`e.isCombat && !e.isEmbarked`).
+  6. Pure-neural purity guard: NO hardcoded `freeAluminum` strategic production/purchase
+     lockouts and NO hardcoded `2.0x` Capital recall heuristic in C++.
+"""
+from __future__ import annotations
+
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Optional
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+POLICY_DIR = REPO_ROOT / "cpp" / "policy"
+UNITS_H = POLICY_DIR / "CivFullControlUnits.h"
+EMPIRE_H = POLICY_DIR / "CivFullControlEmpire.h"
+CORE_H = POLICY_DIR / "CivFullControlCore.h"
+PLAYER_H = POLICY_DIR / "CivFullControlPlayer.h"
+
+
+# ---------------------------------------------------------------------------
+# Comment-stripping & brace-balanced C++ structural extraction helpers
+# ---------------------------------------------------------------------------
+
+
+def _strip_cpp_comments(src: str) -> str:
+    """Remove C++ `//` and `/* ... */` comments while preserving string/char literals."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        # String or char literal
+        if ch in ('"', "'"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = src[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(src[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c == quote:
+                    break
+            continue
+        # Line comment
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        # Block comment (preserve newlines for debuggability)
+        if ch == "/" and nxt == "*":
+            i += 2
+            while i < n:
+                if src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    i += 2
+                    break
+                if src[i] == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _extract_brace_block(src: str, open_brace_idx: int) -> str:
+    """Extract the brace-balanced `{ ... }` substring starting at `open_brace_idx`."""
+    assert src[open_brace_idx] == "{"
+    depth = 0
+    i = open_brace_idx
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            while i < n:
+                c = src[i]
+                if c == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                i += 1
+                if c == quote:
+                    break
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return src[open_brace_idx : i + 1]
+        i += 1
+    raise AssertionError("Unbalanced braces while parsing C++ header")
+
+
+def _extract_cpp_function(clean_src: str, sig_pattern: str) -> str:
+    """Find a C++ function definition matching `sig_pattern` and return its `{ ... }` body."""
+    m = re.search(sig_pattern, clean_src, flags=re.MULTILINE)
+    assert m is not None, f"Function matching /{sig_pattern}/ not found"
+    brace_idx = clean_src.find("{", m.end() - 1)
+    assert brace_idx != -1, f"Opening brace not found after /{sig_pattern}/"
+    return _extract_brace_block(clean_src, brace_idx)
+
+
+def _read_clean(path: Path) -> str:
+    assert path.exists(), f"Missing C++ policy header: {path}"
+    return _strip_cpp_comments(path.read_text(encoding="utf-8", errors="replace"))
+
+
+# ---------------------------------------------------------------------------
+# 1. Siege MISSION_SET_UP_FOR_RANGED_ATTACK in RunCombatAndReconUnits
+# ---------------------------------------------------------------------------
+
+
+def test_siege_setup_for_ranged_attack_exists_in_combat_units() -> None:
+    """Siege units must expose and execute MISSION_SET_UP_FOR_RANGED_ATTACK inside RunCombatAndReconUnits."""
+    units_src = _read_clean(UNITS_H)
+    body = _extract_cpp_function(units_src, r"\binline\s+void\s+RunCombatAndReconUnits\s*\(")
+
+    assert "MISSION_SET_UP_FOR_RANGED_ATTACK" in body, (
+        "RunCombatAndReconUnits is missing MISSION_SET_UP_FOR_RANGED_ATTACK handling for Siege units"
+    )
+    assert re.search(
+        r"PushMission\s*\(\s*CvTypes::getMISSION_SET_UP_FOR_RANGED_ATTACK\s*\(\s*\)",
+        body,
+    ), "RunCombatAndReconUnits must execute PushMission(CvTypes::getMISSION_SET_UP_FOR_RANGED_ATTACK())"
+    assert re.search(
+        r"(isMustSetUpToRangedAttack|canSetUpForRangedAttack|isSetUpForRangedAttack)",
+        body,
+    ), "RunCombatAndReconUnits must gate Siege setup on BNW setup legality methods"
+
+
+# ---------------------------------------------------------------------------
+# 2. Ring-2/3 unreachable ACT_MOVE plots NOT emitted into movePool
+# ---------------------------------------------------------------------------
+
+
+def test_ring2_ring3_unreachable_act_move_plots_not_emitted_to_movepool() -> None:
+    """Unreachable ring-2 (`bestRem < 0`) and ring-3+ (`bestTargetRem < 0`) plots must be skipped before movePool."""
+    units_src = _read_clean(UNITS_H)
+    body = _extract_cpp_function(units_src, r"\binline\s+void\s+RunCombatAndReconUnits\s*\(")
+
+    m_pool = re.search(r"std::vector\s*<\s*ScoredMove\s*>\s*movePool\s*;", body)
+    assert m_pool is not None, "movePool declaration not found in RunCombatAndReconUnits"
+    after_pool = body[m_pool.end() :]
+    m_loop = re.search(r"for\s*\(\s*size_t\s+\w+\s*=\s*0\s*;\s*\w+\s*<\s*movePlots\.size\s*\(\s*\)", after_pool)
+    assert m_loop is not None, "movePlots scoring loop not found after movePool declaration"
+    brace_idx = after_pool.find("{", m_loop.end())
+    loop_body = _extract_brace_block(after_pool, brace_idx)
+    push_pos = loop_body.find("movePool.push_back")
+    assert push_pos != -1, "movePool.push_back missing inside movePlots scoring loop"
+    before_push = loop_body[:push_pos]
+
+    # Ring-2 reachability guard: ON-mode `bestRem < 0` must skip emitting into movePool via `continue;`
+    m_r2 = re.search(
+        r"if\s*\([^;\n{}]*\bbestRem\s*<\s*0\b[^;\n{}]*\)\s*(?:\{[^}]{0,160}\bcontinue\s*;|\bcontinue\s*;)",
+        before_push,
+        flags=re.DOTALL,
+    )
+    assert m_r2 is not None, (
+        "Ring-2 unreachable move plot (bestRem < 0) must `continue;` before movePool.push_back"
+    )
+
+    # Ring-3+ reachability guard: ON-mode `bestTargetRem < 0` must skip emitting into movePool via `continue;`
+    m_r3 = re.search(
+        r"if\s*\([^;\n{}]*\bbestTargetRem\s*<\s*0\b[^;\n{}]*\)\s*(?:\{[^}]{0,160}\bcontinue\s*;|\bcontinue\s*;)",
+        before_push,
+        flags=re.DOTALL,
+    )
+    assert m_r3 is not None, (
+        "Ring-3+ unreachable move plot (bestTargetRem < 0) must `continue;` before movePool.push_back"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. WorldEncodeCache invalidation/refresh hooks cover all mid-turn mutations
+# ---------------------------------------------------------------------------
+
+
+def test_world_encode_cache_hooks_cover_moves_upgrades_instaheal_pillage_purchases() -> None:
+    """Verify WorldEncodeCache refresh hooks are registered and called on moves, upgrades, insta-heal, pillage & purchases."""
+    core_src = _read_clean(CORE_H)
+    player_src = _read_clean(PLAYER_H)
+    units_src = _read_clean(UNITS_H)
+    empire_src = _read_clean(EMPIRE_H)
+
+    # Core hook declarations & Player runtime wiring
+    for sym in ("NotifyWorldUnitMoved", "NotifyWorldEntityDead", "NotifyWorldCombatResolved"):
+        assert sym in core_src, f"Missing {sym} hook in CivFullControlCore.h"
+    assert "RegisterWorldCacheHooks" in player_src, "CivFullControlPlayer.h must register world cache hooks"
+    assert "RegisterWorldCombatHook" in player_src, "CivFullControlPlayer.h must register world combat hook"
+
+    hook_re = re.compile(r"NotifyWorld[A-Za-z0-9_]*\s*\(")
+
+    # (a) Combat moves & (b) Pillage inside RunCombatAndReconUnits
+    combat_body = _extract_cpp_function(units_src, r"\binline\s+void\s+RunCombatAndReconUnits\s*\(")
+    assert re.search(r"eDoneAct\s*==\s*ACT_MOVE[\s\S]{0,1200}NotifyWorldUnitMoved\s*\(", combat_body), (
+        "ACT_MOVE in RunCombatAndReconUnits must call NotifyWorldUnitMoved"
+    )
+    # Pillage must trigger a WorldEncodeCache refresh hook (either in case ACT_PILLAGE or post-action eDoneAct == ACT_PILLAGE)
+    pillage_case = re.search(r"case\s+ACT_PILLAGE\s*:[\s\S]{0,300}?break\s*;", combat_body)
+    pillage_post = re.search(r"eDoneAct\s*==\s*ACT_PILLAGE[\s\S]{0,400}", combat_body)
+    pillage_refreshed = bool(
+        (pillage_case and hook_re.search(pillage_case.group(0)))
+        or (pillage_post and hook_re.search(pillage_post.group(0)))
+    )
+    assert pillage_refreshed, (
+        "ACT_PILLAGE in RunCombatAndReconUnits must invoke a NotifyWorld* WorldEncodeCache refresh hook"
+    )
+
+    # (c) Insta-heal / Promotions & (d) Unit Upgrades inside RunPromotionsAndUpgrades
+    promo_upg_body = _extract_cpp_function(units_src, r"\binline\s+void\s+RunPromotionsAndUpgrades\s*\(")
+
+    m_promote = re.search(r"pUnit->promote\s*\(", promo_upg_body)
+    assert m_promote is not None, "pUnit->promote() not found in RunPromotionsAndUpgrades"
+    after_promote = promo_upg_body[m_promote.start() : m_promote.start() + 900]
+    assert hook_re.search(after_promote), (
+        "Promotion / insta-heal (`pUnit->promote`) in RunPromotionsAndUpgrades must trigger a NotifyWorld* cache refresh hook"
+    )
+
+    m_upgrade = re.search(r"pUnit->DoUpgrade\s*\(", promo_upg_body)
+    assert m_upgrade is not None, "pUnit->DoUpgrade() not found in RunPromotionsAndUpgrades"
+    after_upgrade = promo_upg_body[m_upgrade.start() : m_upgrade.start() + 700]
+    assert hook_re.search(after_upgrade), (
+        "Unit upgrade (`pUnit->DoUpgrade`) in RunPromotionsAndUpgrades must trigger a NotifyWorld* cache refresh hook"
+    )
+
+    # (e) City Purchases (Unit/Building & Tile Buy) inside RunCityManagementAndCombat
+    city_body = _extract_cpp_function(empire_src, r"\binline\s+void\s+RunCityManagementAndCombat\s*\(")
+
+    m_purch = re.search(r"PurchaseUnit\s*\([\s\S]{0,350}PurchaseBuilding\s*\(", city_body)
+    assert m_purch is not None, "PurchaseUnit/PurchaseBuilding block not found in RunCityManagementAndCombat"
+    after_purch = city_body[m_purch.start() : m_purch.end() + 700]
+    assert hook_re.search(after_purch), (
+        "City unit/building purchase in RunCityManagementAndCombat must trigger a NotifyWorld* cache refresh hook"
+    )
+
+    m_buyplot = re.search(r"pTargetCity->BuyPlot\s*\(", city_body)
+    assert m_buyplot is not None, "BuyPlot call not found in RunCityManagementAndCombat"
+    after_buyplot = city_body[m_buyplot.start() : m_buyplot.start() + 600]
+    assert hook_re.search(after_buyplot), (
+        "Tile purchase (`BuyPlot`) in RunCityManagementAndCombat must trigger a NotifyWorld* cache refresh hook"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. TruncateCandidatesByPriority protects victory projects & SS parts
+# ---------------------------------------------------------------------------
+
+
+def test_truncate_candidates_by_priority_protects_victory_projects_and_ss_parts() -> None:
+    """TruncateCandidatesByPriority must protect Apollo/victory projects & SS parts from K<=64 eviction."""
+    empire_src = _read_clean(EMPIRE_H)
+    body = _extract_cpp_function(empire_src, r"\binline\s+void\s+TruncateCandidatesByPriority\s*\(")
+
+    m_prod = re.search(r"if\s*\(\s*sub\s*==\s*SUB_CITY_PRODUCTION\s*\)\s*\{", body)
+    assert m_prod is not None, "SUB_CITY_PRODUCTION branch missing in TruncateCandidatesByPriority"
+    prod_block = _extract_brace_block(body, m_prod.end() - 1)
+
+    # Must NEVER rank SUB_CITY_PRODUCTION by legacy prior_score
+    assert "prior_score" not in prod_block, (
+        "SUB_CITY_PRODUCTION truncation must not depend on legacy prior_score"
+    )
+    # Must explicitly guard ORDER_CREATE (Apollo/projects) and ORDER_TRAIN (SS parts) via feat[12]
+    assert "ORDER_CREATE" in prod_block and "ORDER_TRAIN" in prod_block, (
+        "TruncateCandidatesByPriority must explicitly recognize ORDER_CREATE victory projects and ORDER_TRAIN SS parts"
+    )
+    assert re.search(r"feat\s*\[\s*12\s*\]", prod_block), (
+        "TruncateCandidatesByPriority must check feat[12] (Spaceship/Project victory flag)"
+    )
+
+    # Also verify SUB_CITY_PURCHASE pins slot 0 (HOLD_GOLD / HOLD_FAITH / HOLD_TILE_BUY)
+    assert re.search(r"sub\s*==\s*SUB_CITY_PURCHASE[\s\S]{0,250}cands\.begin\s*\(\s*\)\s*\+\s*1", body), (
+        "SUB_CITY_PURCHASE must pin slot 0 (HOLD) outside truncation sort"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. Civilian non-combat units NOT stamped as adjacent melee threats
+# ---------------------------------------------------------------------------
+
+
+def test_civilian_noncombat_units_not_stamped_as_adjacent_melee_threats() -> None:
+    """Adjacent threat stamping (`AddAdj` call) must require BOTH `e.isCombat` and `!e.isEmbarked` in ON-mode."""
+    units_src = _read_clean(UNITS_H)
+    # Match actual call site `AddAdj(...)`, not method definition `void AddAdj(...)`
+    calls = [m for m in re.finditer(r"(?<!void\s)\bAddAdj\s*\(", units_src)]
+    assert calls, "AddAdj call site not found in CivFullControlUnits.h"
+
+    for m_adj in calls:
+        # Inspect the enclosing block immediately preceding the AddAdj(...) call
+        prefix = units_src[max(0, m_adj.start() - 800) : m_adj.start()]
+        # Reject bare `if (!e.isEmbarked) {`
+        has_bare_not_embarked = bool(re.search(r"if\s*\(\s*!\s*e\.isEmbarked\s*\)\s*\{", prefix))
+        # Require an `if (...) {` condition mentioning BOTH `!e.isEmbarked` AND `e.isCombat`
+        if_headers = re.findall(r"if\s*\(([^\n;{}]+)\)\s*\{", prefix)
+        has_combat_and_not_embarked = any(
+            ("!e.isEmbarked" in cond.replace(" ", "")) and ("e.isCombat" in cond.replace(" ", ""))
+            for cond in if_headers
+        )
+        assert has_combat_and_not_embarked and not has_bare_not_embarked, (
+            "Adjacent melee threat stamping (`AddAdj`) must require BOTH `e.isCombat` and `!e.isEmbarked` "
+            "(either `e.isCombat && !e.isEmbarked` or ON-mode `!e.isEmbarked && (!IsV26SpaceConvEnabled() || e.isCombat)`), "
+            f"not bare `if (!e.isEmbarked)`! Found enclosing ifs: {if_headers}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 6. Pure-neural purity guard (no freeAluminum lockouts, no 2.0x Capital recall)
+# ---------------------------------------------------------------------------
+
+
+def test_pure_neural_purity_no_free_aluminum_lockout_or_capital_2x_recall() -> None:
+    """No hardcoded freeAluminum production/purchase lockout or 2.0x Capital recall heuristic in C++."""
+    empire_src = _read_clean(EMPIRE_H)
+    units_src = _read_clean(UNITS_H)
+
+    # (a) Production & Purchase must NOT contain hardcoded freeAluminum candidate lockouts (`continue;` / skip)
+    # Note: pure FoW observations (`ComputeV24RivalObsFeatures`) and Recycling Center candidate exposure
+    # (`isAlumRelief = (alumGrant > 0 && freeAluminum <= 3)`) are legal non-lockout exposures.
+    for fn_sig in (
+        r"\binline\s+void\s+RunCityProduction\s*\(",
+        r"\binline\s+void\s+RunCityManagementAndCombat\s*\(",
+    ):
+        fn_body = _extract_cpp_function(empire_src, fn_sig)
+        lockout_re = re.compile(
+            r"if\s*\([^;\n{}]*\bfreeAlum(?:inum)?\b[^;\n{}]*\)\s*(?:\{[^}]{0,120}\bcontinue\s*;|\bcontinue\s*;)",
+            flags=re.DOTALL,
+        )
+        m_lock = lockout_re.search(fn_body)
+        assert m_lock is None, (
+            f"Hardcoded freeAluminum strategic lockout slipped into {fn_sig}: {m_lock.group(0)[:160]!r}"
+        )
+
+    # (b) Units must NOT contain a hardcoded 2.0x Capital recall heuristic
+    recall_patterns = (
+        r"\bcapitalRecall\b",
+        r"\bcapRecall(?:Boost|Mult|Factor)?\b",
+        r"2\.0f\s*\*\s*[A-Za-z0-9_]*(?:cap|Cap)(?:Dist|Recall|Def|Threat)",
+        r"[A-Za-z0-9_]*(?:cap|Cap)(?:Dist|Recall|Def|Threat)[A-Za-z0-9_]*\s*\*=\s*2\.0f",
+        r"(?:cap|Cap)(?:Dist|Recall|Def|Threat)[A-Za-z0-9_]*\s*\*\s*2\.0f",
+    )
+    for pat in recall_patterns:
+        m_rec = re.search(pat, units_src)
+        assert m_rec is None, (
+            f"Hardcoded 2.0x Capital recall heuristic matched /{pat}/ in CivFullControlUnits.h: {m_rec.group(0)!r}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Optional Live Binary ON-Mode Integration Hook
+# ---------------------------------------------------------------------------
+
+
+def test_optional_binary_on_mode_fct1_trace_invariants() -> None:
+    """When `CIV5_ON_MODE_FCT1_PATH` is set, verify live binary ON-mode `.fct1` decisions are finite & legal."""
+    trace_env: Optional[str] = os.environ.get("CIV5_ON_MODE_FCT1_PATH")
+    if not trace_env:
+        pytest.skip("Set CIV5_ON_MODE_FCT1_PATH=/path/to/game.fct1 to run live binary ON-mode trace checks")
+
+    src_dir = str(REPO_ROOT / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    import numpy as np  # noqa: WPS433
+    from civ_ai.civ5.training.fct1_stream_reader import read_cpp_fct1_stream  # noqa: WPS433
+
+    trace_path = Path(trace_env)
+    assert trace_path.exists(), f"CIV5_ON_MODE_FCT1_PATH does not exist: {trace_path}"
+    stream = read_cpp_fct1_stream(trace_path)
+    n_dec = int(stream["chosen_idx"].shape[0])
+    assert n_dec > 0, f"Empty ON-mode .fct1 stream: {trace_path}"
+
+    cand_mask = np.asarray(stream["cand_mask"], dtype=np.bool_)
+    chosen_idx = np.asarray(stream["chosen_idx"], dtype=np.int64)
+    old_logp = np.asarray(stream["old_logp"], dtype=np.float32)
+
+    assert np.all(np.isfinite(old_logp)), "Non-finite old_logp in live ON-mode .fct1 trace"
+    assert np.all(old_logp <= 1e-4), f"Positive log-prob > 0 in live ON-mode trace: max={old_logp.max()}"
+    valid_chosen = cand_mask[np.arange(n_dec), chosen_idx]
+    assert bool(np.all(valid_chosen)), "Live ON-mode trace selected a masked/illegal candidate!"

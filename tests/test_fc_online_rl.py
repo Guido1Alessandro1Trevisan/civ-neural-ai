@@ -534,8 +534,8 @@ def test_physical_core_cap_and_spot_stockout_backfill(tmp_path: Path) -> None:
 
     def mock_start(vm: online_rl.VMNode) -> Tuple[bool, str, str]:
         start_attempts.append(vm.name)
-        # Simulate Spot stockout on civ5-rl-exp2
-        if vm.name == "civ5-rl-exp2":
+        # Simulate Spot stockout on second fleet slot (civ5-rl-big-w2)
+        if vm.name == "civ5-rl-big-w2":
             return False, "", "ZONE_RESOURCE_POOL_EXHAUSTED"
         return True, f"10.0.0.{len(start_attempts)}", ""
 
@@ -552,23 +552,23 @@ def test_physical_core_cap_and_spot_stockout_backfill(tmp_path: Path) -> None:
     active = fleet.acquire_and_start_cpu_fleet(2, online_rl.DEFAULT_CPU_FLEET)
     active_names = [v["name"] for v in active]
 
-    # Skipped pre-claimed train-1, tried & backfilled stocked-out exp2, acquired exp4 + big-w2!
-    assert active_names == ["civ5-rl-exp4", "civ5-rl-big-w2"]
+    # Skipped pre-claimed train-1, tried & backfilled stocked-out big-w2, acquired big-e5 + big-s1!
+    assert active_names == ["civ5-rl-big-e5", "civ5-rl-big-s1"]
     assert all(v["worker_cap"] == 64 for v in active)
-    assert any("civ5-rl-exp2" in s for s in fleet.stocked_out)
+    assert any("civ5-rl-big-w2" in s for s in fleet.stocked_out)
 
     # Stocked-out VM lease was immediately released; other_track's claim untouched
     claims_live = fc_lab_coord.list_active_claims(claims_dir)
-    assert "civ5-rl-exp2" not in claims_live
+    assert "civ5-rl-big-w2" not in claims_live
     assert claims_live["civ5-rl-train-1"]["owner"] == "other_track"
-    assert claims_live["civ5-rl-exp4"]["owner"] == "online_rl:backfill_test"
+    assert claims_live["civ5-rl-big-e5"]["owner"] == "online_rl:backfill_test"
 
     # Renew leases + clean teardown
     renewed = fleet.renew_all_leases()
-    assert set(renewed) == {"civ5-rl-exp4", "civ5-rl-big-w2"}
+    assert set(renewed) == {"civ5-rl-big-e5", "civ5-rl-big-s1"}
     teardown = fleet.stop_and_release_all()
-    assert set(teardown["stopped_vms"]) == {"civ5-rl-exp4", "civ5-rl-big-w2"}
-    assert set(teardown["released_claims"]) == {"civ5-rl-exp4", "civ5-rl-big-w2"}
+    assert set(teardown["stopped_vms"]) == {"civ5-rl-big-e5", "civ5-rl-big-s1"}
+    assert set(teardown["released_claims"]) == {"civ5-rl-big-e5", "civ5-rl-big-s1"}
 
     # Only other_track's claim remains
     claims_after = fc_lab_coord.list_active_claims(claims_dir)
@@ -1563,7 +1563,7 @@ def test_concurrent_collect_scp_staging_and_metrics_parsing_both_backends(
             "--plan-pg-coef 0.06",
             "--plan-aux-coef 0.08",
             "--sub12-kl-mult 4",
-            "--threat-kl-peace-mult 4",
+            "--threat-kl-peace-mult 1",
             "--preserve-bank",
             "--space-bank",
         ):
@@ -2013,7 +2013,7 @@ def test_online_rl_ppo_default_all4_curriculum_and_noop_rollback_guard(tmp_path:
     )
     assert cmd[cmd.index("--loss") + 1] == "ppo"
     assert "--vtrace-rho-bar" in cmd and cmd[cmd.index("--vtrace-rho-bar") + 1] == "1.2"
-    assert "--kl-min" in cmd and cmd[cmd.index("--kl-min") + 1] == "0.18"
+    assert "--kl-min" in cmd and cmd[cmd.index("--kl-min") + 1] == "0.04"
     assert "--max-sub-kl-stop" in cmd and cmd[cmd.index("--max-sub-kl-stop") + 1] == "0.1"
 
     # 2. all4_balanced stage covers all 4 difficulties while preserving >=20% peaceful Archipelago floor
@@ -2805,21 +2805,24 @@ def test_p0_bug2_max_decisions_per_update_deterministic_front_cap(tmp_path: Path
     assert meta_u["n_samples"] == 12
     assert "decisions_capped_from" not in meta_u
 
-    # Capped merge at 7 slices deterministically from the front (preserving contiguous episode/turn prefix!)
+    # Capped merge at 7 slices deterministically from the front on a complete episode boundary
+    # (episodes 10 & 11 = 6 rows; never splits episode 20 mid-trajectory or forges done=True)
     out_cap_a = tmp_path / "capped_a.npz"
     out_cap_b = tmp_path / "capped_b.npz"
     meta_a = online_rl.merge_and_validate_npz_shards([s1, s2], out_cap_a, max_decisions=7)
     meta_b = online_rl.merge_and_validate_npz_shards([s1, s2], out_cap_b, max_decisions=7)
-    assert meta_a["n_samples"] == 7
+    assert meta_a["n_samples"] == 6
     assert meta_a["decisions_capped_from"] == 12
-    assert meta_a["n_episodes"] == 3  # episodes 10, 11, and prefix of 20
-    assert meta_b["n_samples"] == 7
+    assert meta_a["n_episodes"] == 2  # complete episodes 10 and 11 only
+    assert meta_a.get("episode_boundary_cut") is True
+    assert meta_a["truncated_last_episode"] is False
+    assert meta_b["n_samples"] == 6
     assert meta_b["decisions_capped_from"] == 12
 
     with np.load(out_cap_a, allow_pickle=False) as za, np.load(out_cap_b, allow_pickle=False) as zb:
-        assert za["episode_id"].tolist() == [10, 10, 10, 11, 11, 11, 20]
-        assert za["turn"].tolist() == [1, 2, 3, 1, 2, 3, 1]
-        assert za["decision_id"].tolist() == [100, 101, 102, 103, 104, 105, 200]
+        assert za["episode_id"].tolist() == [10, 10, 10, 11, 11, 11]
+        assert za["turn"].tolist() == [1, 2, 3, 1, 2, 3]
+        assert za["decision_id"].tolist() == [100, 101, 102, 103, 104, 105]
         assert np.array_equal(za["decision_id"], zb["decision_id"])
 
 
@@ -2986,6 +2989,379 @@ def test_p0_bug4_shared_gpu_queue_acquires_only_around_train_and_respects_siblin
     assert res2["status"] == "completed"
     assert set(stopped2) == {"civ5-rl-train-1", "civ5-rl-learner"}
     assert fc_lab_coord.list_active_claims(claims_dir) == {}
+
+
+# ============================================================================
+# Wave 8: Fast zlib-1 batch.npz, Unfrozen KL + Critic Supports, Rollback
+#         policy_iter Hygiene, GPU RESOURCE_NOT_READY Retry & Fleet Ordering
+# ============================================================================
+
+def test_wave8_merge_npz_uses_fast_zlib_level1_compression(tmp_path: Path) -> None:
+    """Merged batch.npz uses ZIP_DEFLATED compresslevel=1, stays np.load-compatible, and shrinks padded tensors."""
+    import numpy as np
+
+    s1 = tmp_path / "shard_0.npz"
+    s2 = tmp_path / "shard_1.npz"
+    n = 64
+    cand_feat_1 = np.zeros((n, 64, 32), dtype=np.float32)
+    cand_feat_1[:, :3, :4] = 1.25
+    cand_feat_2 = np.zeros((n, 64, 32), dtype=np.float32)
+    cand_feat_2[:, :2, :4] = -0.5
+
+    np.savez(
+        s1,
+        episode_id=np.repeat(np.arange(1, 5, dtype=np.int64), 16),
+        decision_id=np.arange(1000, 1000 + n, dtype=np.int64),
+        cand_feat=cand_feat_1,
+        world_feat=np.zeros((n, 64, 16), dtype=np.float32),
+        sub_id=np.full(n, 11, dtype=np.int32),
+    )
+    np.savez(
+        s2,
+        episode_id=np.repeat(np.arange(5, 9, dtype=np.int64), 16),
+        decision_id=np.arange(2000, 2000 + n, dtype=np.int64),
+        cand_feat=cand_feat_2,
+        world_feat=np.zeros((n, 96, 16), dtype=np.float32),
+        sub_id=np.full(n, 1, dtype=np.int32),
+    )
+
+    out_p = tmp_path / "batch.npz"
+    meta = online_rl.merge_and_validate_npz_shards([s1, s2], out_p)
+
+    assert out_p.is_file()
+    assert not list(tmp_path.glob("*.tmp.npz"))
+    assert online_rl.is_valid_npz_file(out_p)
+    assert meta["n_samples"] == 128
+    assert meta["n_episodes"] == 8
+    assert meta["max_world_len"] == 96
+
+    # Verify ZIP archive entries use ZIP_DEFLATED and compress significantly below raw uncompressed bytes
+    with zipfile.ZipFile(out_p, "r") as zf:
+        infos = zf.infolist()
+        assert len(infos) == 5
+        assert all(info.compress_type == zipfile.ZIP_DEFLATED for info in infos)
+        total_raw = sum(info.file_size for info in infos)
+        total_comp = sum(info.compress_size for info in infos)
+        assert total_comp < total_raw * 0.15
+
+    # Verify header inspection and np.load read back exact padded arrays
+    hdrs = online_rl._inspect_npz_headers(out_p)
+    assert hdrs["world_feat"][0] == (128, 96, 16)
+    with np.load(out_p, allow_pickle=False) as z:
+        assert z["cand_feat"].shape == (128, 64, 32)
+        assert np.allclose(z["cand_feat"][:n], cand_feat_1)
+        assert np.allclose(z["cand_feat"][n:], cand_feat_2)
+        assert z["world_feat"].shape == (128, 96, 16)
+        assert z["decision_id"][0] == 1000 and z["decision_id"][-1] == 2000 + n - 1
+
+
+def test_wave8_threat_kl_peace_mult_eff_kl_min_and_v_win_defaults(tmp_path: Path) -> None:
+    """Verify --threat-kl-peace-mult (default 1.0), eff_kl_min=min(0.04, ema_kl_coef), and widened R6 v_win [-1.5, 3.8]."""
+    assert online_rl.DEFAULT_RL_V_WIN_MIN == pytest.approx(-1.5)
+    assert online_rl.DEFAULT_RL_V_WIN_MAX == pytest.approx(3.8)
+
+    ap = online_rl.build_arg_parser()
+    cfg_def = online_rl._config_from_args(ap.parse_args(["run", "--dry-run"]))
+    assert cfg_def.threat_kl_peace_mult == pytest.approx(1.0)
+    assert cfg_def.v_win_min == pytest.approx(-1.5)
+    assert cfg_def.v_win_max == pytest.approx(3.8)
+
+    cfg_custom = online_rl._config_from_args(
+        ap.parse_args(["run", "--threat-kl-peace-mult", "2.5", "--ema-kl-coef", "0.14", "--dry-run"])
+    )
+    assert cfg_custom.threat_kl_peace_mult == pytest.approx(2.5)
+
+    # Default learner command: kl_min = min(0.04, 0.25) = 0.04, threat_kl_peace_mult = 1.0, v_win = [-1.5, 3.8]
+    cmd_def = online_rl.build_gpu_learner_command(
+        init_cvfc=tmp_path / "pi_0000.cvfc",
+        anchor_cvfc=tmp_path / "pi_0000.cvfc",
+        rl_batch=str(tmp_path / "batch.npz"),
+        out_cvfc=tmp_path / "pi_0001.cvfc",
+        metrics_json=tmp_path / "metrics.json",
+    )
+    assert cmd_def[cmd_def.index("--kl-min") + 1] == "0.04"
+    assert cmd_def[cmd_def.index("--threat-kl-peace-mult") + 1] == "1"
+    assert cmd_def[cmd_def.index("--v-win-min") + 1] == "-1.5"
+    assert cmd_def[cmd_def.index("--v-win-max") + 1] == "3.8"
+
+    # ema_kl_coef=0.14 -> eff_kl_min = 0.04 (can decay below 0.14 when KL is healthy)
+    cmd_14 = online_rl.build_gpu_learner_command(
+        init_cvfc=tmp_path / "pi_0000.cvfc",
+        anchor_cvfc=tmp_path / "pi_0000.cvfc",
+        rl_batch=str(tmp_path / "batch.npz"),
+        out_cvfc=tmp_path / "pi_0001.cvfc",
+        metrics_json=tmp_path / "metrics.json",
+        ema_kl_coef=0.14,
+        threat_kl_peace_mult=cfg_custom.threat_kl_peace_mult,
+    )
+    assert cmd_14[cmd_14.index("--kl-min") + 1] == "0.04"
+    assert cmd_14[cmd_14.index("--threat-kl-peace-mult") + 1] == "2.5"
+
+    # ema_kl_coef=0.02 -> eff_kl_min = min(0.04, 0.02) = 0.02
+    cmd_02 = online_rl.build_gpu_learner_command(
+        init_cvfc=tmp_path / "pi_0000.cvfc",
+        anchor_cvfc=tmp_path / "pi_0000.cvfc",
+        rl_batch=str(tmp_path / "batch.npz"),
+        out_cvfc=tmp_path / "pi_0001.cvfc",
+        metrics_json=tmp_path / "metrics.json",
+        ema_kl_coef=0.02,
+    )
+    assert cmd_02[cmd_02.index("--kl-min") + 1] == "0.02"
+
+
+def test_wave8_streaming_rollback_policy_iter_hygiene_and_sha_eviction(tmp_path: Path) -> None:
+    """Streaming rollback decrements accepted_steps consistently, evicts rejected pi_K SHA, and drops rejected chunks."""
+    import numpy as np
+
+    pi0 = tmp_path / "pi_0000.cvfc"
+    pi0.write_bytes(b"CVFC_PI0" + b"\x00" * 2048)
+    bin_p = tmp_path / "civ5-headless-fc-pure-v25_3-avx2"
+    bin_p.write_bytes(b"FAKE_BIN_WAVE8")
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text("", encoding="utf-8")
+
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="wave8_rb_hygiene",
+        init_cvfc=str(pi0),
+        binary=str(bin_p),
+        actor_mode="stream",
+        min_decisions_per_update=6,
+        max_policy_lag=2,
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "candidates.jsonl",
+        ledger_path=ledger,
+        work_dir=tmp_path / "work",
+        dry_run=True,
+    )
+    ctrl = online_rl.OnlineRLLineage(cfg)
+
+    def _collect(iteration: int, _cvfc: Path, _mix: online_rl.CurriculumMix) -> online_rl.OnlineTelemetry:
+        if iteration == 1:
+            return online_rl.OnlineTelemetry(
+                decisions=1000, games_completed=100, t100_cities=4.0, bankrupt_turns=50.0,
+                extra={"stream_freshness": {"ref_policy_iter": 0, "policy_iter_hist": {"0": 1000}}},
+            )
+        if iteration == 2:
+            return online_rl.OnlineTelemetry(
+                decisions=1000, games_completed=100, t100_cities=4.0, bankrupt_turns=51.0,
+                extra={"stream_freshness": {"ref_policy_iter": 1, "policy_iter_hist": {"1": 1000}}},
+            )
+        # Iter 3: severe bankruptcy regression on pi_2 -> triggers rollback & revert to pi_1
+        return online_rl.OnlineTelemetry(
+            decisions=1000, games_completed=100, t100_cities=4.0, bankrupt_turns=95.0,
+            extra={"stream_freshness": {"ref_policy_iter": 2, "policy_iter_hist": {"2": 1000}}},
+        )
+
+    def _train(
+        iteration: int, _init: Path, _anchor: Path, out_p: Path, tel: online_rl.OnlineTelemetry, _cfg: online_rl.OnlineRLConfig
+    ) -> Tuple[Path, online_rl.OnlineTelemetry]:
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(f"CVFC_ITER_{iteration}_".encode("utf-8") + bytes([iteration]) * 2048)
+        return out_p, tel
+
+    ctrl.collect_batch_fn = _collect
+    ctrl.train_step_fn = _train
+
+    assert ctrl.run_single_iteration()["decision"] == "advance"
+    pi1 = ctrl.current_cvfc
+    sha1 = online_rl.sha256_file_full(pi1)
+    assert ctrl.accepted_steps == 1
+
+    assert ctrl.run_single_iteration()["decision"] == "advance"
+    pi2 = ctrl.current_cvfc
+    sha2 = online_rl.sha256_file_full(pi2)
+    assert ctrl.accepted_steps == 2
+    assert sha2 in ctrl._known_policy_shas
+
+    # Iter 3: rollback reverts to pi_1, decrements accepted_steps 2 -> 1, evicts sha2 from _known_policy_shas
+    r3 = ctrl.run_single_iteration()
+    assert r3["decision"] == "rollback"
+    assert ctrl.current_cvfc == pi1
+    assert ctrl.anchor_cvfc == pi1
+    assert ctrl.accepted_steps == 1
+    assert ctrl.last_rollback_info is not None
+    assert ctrl.last_rollback_info["reverted_to_prev"] is True
+    assert ctrl.last_rollback_info["reverted_from_policy_iter"] == 2
+    assert ctrl.last_rollback_info["reverted_to_policy_iter"] == 1
+    assert sha1 in ctrl._known_policy_shas
+    assert sha2 not in ctrl._known_policy_shas
+    assert str(pi2) not in ctrl.league_pool
+
+    hr_meta = json.loads((ctrl.work_dir / "hot_reload" / "latest.json").read_text(encoding="utf-8"))
+    assert hr_meta["policy_iter"] == 1
+    assert hr_meta["sha256"] == sha1
+
+    # Now verify _collect_streaming_iteration_batch on the post-rollback state:
+    # 1. VM already acked (1, sha1) -> _retry_stale_vm_policy_pushes does NOT re-push/re-stamp with 2!
+    # 2. Staged chunk from rejected pi_2 (sha2, policy_iter=2) is dropped as foreign.
+    # 3. Staged chunk with future policy_iter=2 (even with blank sha) is dropped as stale.
+    # 4. Valid reverted chunk (sha1, policy_iter=1) is kept cleanly without mixing!
+    ctrl.config.dry_run = False
+    ctrl.fleet.active_cpu_vms["civ5-rl-train-1"] = {
+        "name": "civ5-rl-train-1",
+        "zone": "us-central1-a",
+        "ip": "10.0.0.1",
+        "worker_cap": 64,
+    }
+    ctrl._streaming_actors["civ5-rl-train-1"] = {
+        "vm_name": "civ5-rl-train-1",
+        "ip": "10.0.0.1",
+        "pid": 12345,
+        **ctrl._stream_vm_paths("civ5-rl-train-1"),
+    }
+    ctrl._vm_pushed_policy["civ5-rl-train-1"] = (1, sha1)
+
+    staging_dir = ctrl.work_dir / "stream_staging" / "chunks"
+    staging_dir.mkdir(parents=True, exist_ok=True)
+
+    def _stage_chunk(stem: str, ep_id: int, dec_start: int, n_dec: int, p_iter: int, ckpt_sha: str) -> None:
+        npz_p = staging_dir / f"{stem}.npz"
+        np.savez(
+            npz_p,
+            episode_id=np.full(n_dec, ep_id, dtype=np.int64),
+            decision_id=np.arange(dec_start, dec_start + n_dec, dtype=np.int64),
+            value=np.ones(n_dec, dtype=np.float32),
+        )
+        meta = {
+            "vm_name": "civ5-rl-train-1",
+            "policy_iter": p_iter,
+            "ckpt_sha256": ckpt_sha,
+            "decisions": n_dec,
+            "games_completed": 1,
+            "cp_leak": 0,
+            "t100_cities": 4.0,
+            "dow_rate": 0.01,
+        }
+        (staging_dir / f"{stem}.json").write_text(json.dumps(meta), encoding="utf-8")
+
+    _stage_chunk("chunk_rejected_sha", ep_id=9001, dec_start=100, n_dec=6, p_iter=2, ckpt_sha=sha2)
+    _stage_chunk("chunk_rejected_piter", ep_id=9002, dec_start=200, n_dec=6, p_iter=2, ckpt_sha="")
+    _stage_chunk("chunk_reverted_ok", ep_id=9003, dec_start=300, n_dec=6, p_iter=1, ckpt_sha=sha1)
+
+    push_calls: List[Tuple[int, str]] = []
+    ctrl._start_streaming_actors = lambda **kw: {}  # type: ignore[method-assign]
+    ctrl._push_hot_reload_to_actors = lambda cvfc, pi, **kw: (push_calls.append((pi, str(cvfc))) or {})  # type: ignore[method-assign]
+
+    tel4 = ctrl._collect_streaming_iteration_batch(4, ctrl.curriculum.current_mix(), ctrl.current_cvfc)
+    assert push_calls == [], f"Unexpected policy push retry/re-stamp after revert: {push_calls}"
+    assert tel4.decisions == 6
+    assert tel4.extra["foreign_chunks_dropped"] == 1
+    assert tel4.extra["stale_chunks_dropped"] == 1
+    assert tel4.extra["policy_iters_seen"] == [1]
+    with np.load(Path(str(tel4.extra["local_rl_batch"])), allow_pickle=False) as z:
+        assert set(z["episode_id"].tolist()) == {9003}
+
+
+def test_wave8_gpu_resource_not_ready_retries_before_l4_fallback(tmp_path: Path) -> None:
+    """Primary GPU VM retries 2x with 15s backoff on RESOURCE_NOT_READY before falling back to L4 burst."""
+    gpu_node = online_rl.DEFAULT_GPU_VMS["civ5-rl-learner"]
+
+    # 1. Fails twice with RESOURCE_NOT_READY, succeeds on 3rd attempt -> NO L4 fallback!
+    attempts_1: List[str] = []
+    sleeps_1: List[float] = []
+    burst_called_1: List[str] = []
+
+    def mock_start_recovers(vm: online_rl.VMNode) -> Tuple[bool, str, str]:
+        attempts_1.append(vm.name)
+        if len(attempts_1) <= 2:
+            return False, "", "ERROR: (gcloud.compute.instances.start) RESOURCE_NOT_READY: instance is not ready"
+        return True, "10.128.0.50", ""
+
+    fleet_1 = online_rl.SpotFleetManager(
+        owner="online_rl:not_ready_recover",
+        claims_dir=tmp_path / "claims1",
+        vm_start_fn=mock_start_recovers,
+        vm_stop_fn=lambda _vm: True,
+        burst_l4_create_fn=lambda name: (burst_called_1.append(name) or (False, None, "", "should_not_run")),
+        enable_gpu_fallback=True,
+        sleep_fn=lambda s: sleeps_1.append(s),
+    )
+    info_1 = fleet_1.acquire_and_start_gpu(gpu_node)
+    assert info_1 is not None and info_1["name"] == "civ5-rl-learner"
+    assert info_1["ip"] == "10.128.0.50"
+    assert attempts_1 == ["civ5-rl-learner", "civ5-rl-learner", "civ5-rl-learner"]
+    assert sleeps_1 == [15.0, 15.0]
+    assert burst_called_1 == []
+
+    # 2. Fails all 3 attempts with RESOURCE_NOT_READY -> retries 2x (15s each), then fails over cleanly!
+    attempts_2: List[str] = []
+    sleeps_2: List[float] = []
+    burst_called_2: List[str] = []
+
+    def mock_start_always_not_ready(vm: online_rl.VMNode) -> Tuple[bool, str, str]:
+        attempts_2.append(vm.name)
+        if vm.name == "civ5-rl-learner":
+            return False, "", "RESOURCE_NOT_READY"
+        return False, "", "ZONE_RESOURCE_POOL_EXHAUSTED"
+
+    def mock_burst(name: str) -> Tuple[bool, Optional[online_rl.VMNode], str, str]:
+        burst_called_2.append(name)
+        b_node = online_rl.VMNode(name, "us-central1-a", vcpus=12, kind="gpu", machine_type="g2-standard-12", is_burst=True)
+        return True, b_node, "10.128.0.99", ""
+
+    fleet_2 = online_rl.SpotFleetManager(
+        owner="online_rl:not_ready_fallback",
+        claims_dir=tmp_path / "claims2",
+        vm_start_fn=mock_start_always_not_ready,
+        vm_stop_fn=lambda _vm: True,
+        burst_l4_create_fn=mock_burst,
+        enable_gpu_fallback=True,
+        sleep_fn=lambda s: sleeps_2.append(s),
+    )
+    info_2 = fleet_2.acquire_and_start_gpu(gpu_node)
+    assert info_2 is not None and info_2["is_burst"] is True
+    assert info_2["fallback_from"] == "civ5-rl-learner"
+    assert attempts_2.count("civ5-rl-learner") == 3
+    assert sleeps_2 == [15.0, 15.0]
+    assert len(burst_called_2) == 1
+
+    # 3. Stockout error does ZERO retries and fails over immediately!
+    sleeps_3: List[float] = []
+    fleet_3 = online_rl.SpotFleetManager(
+        owner="online_rl:stockout_fast",
+        claims_dir=tmp_path / "claims3",
+        vm_start_fn=lambda _vm: (False, "", "ZONE_RESOURCE_POOL_EXHAUSTED"),
+        vm_stop_fn=lambda _vm: True,
+        burst_l4_create_fn=mock_burst,
+        enable_gpu_fallback=True,
+        sleep_fn=lambda s: sleeps_3.append(s),
+    )
+    info_3 = fleet_3.acquire_and_start_gpu(gpu_node)
+    assert info_3 is not None and info_3["is_burst"] is True
+    assert sleeps_3 == []
+
+
+def test_wave8_default_cpu_fleet_demotes_overbooked_duplicates_to_tail() -> None:
+    """All 44 VMs remain in DEFAULT_CPU_FLEET, with the 5 overbooked duplicate slots demoted to the tail."""
+    overbooked = {
+        "civ5-rl-big-c3",
+        "civ5-rl-exp2",
+        "civ5-rl-exp4",
+        "civ5-rl-big-w4",
+        "civ5-rl-n2-c1a",
+    }
+    names = [vm.name for vm in online_rl.DEFAULT_CPU_FLEET]
+    assert len(names) == 44
+    assert len(set(names)) == 44
+    # Tail 5 slots are strictly the 5 overbooked duplicates
+    assert set(names[-5:]) == overbooked
+    # Selecting --cpu-vms 24 picks ZERO overbooked duplicates and respects per-region N2D-128 & N2-96 caps
+    count24, pool24 = online_rl.parse_cpu_vm_spec("24")
+    assert count24 == 24
+    top24 = pool24[:count24]
+    assert len(top24) == 24
+    assert set(vm.name for vm in top24).isdisjoint(overbooked)
+    n2d_128_by_region: Dict[str, int] = {}
+    n2_96_by_region: Dict[str, int] = {}
+    for vm in top24:
+        region = vm.zone.rsplit("-", 1)[0]
+        if vm.machine_type == "n2d-highcpu-128":
+            n2d_128_by_region[region] = n2d_128_by_region.get(region, 0) + 1
+        elif vm.machine_type == "n2-highcpu-96":
+            n2_96_by_region[region] = n2_96_by_region.get(region, 0) + 1
+    assert all(cnt <= 1 for cnt in n2d_128_by_region.values())
+    assert all(cnt <= 2 for cnt in n2_96_by_region.values())
+
 
 
 
