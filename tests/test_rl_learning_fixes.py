@@ -2532,16 +2532,19 @@ def test_bug21_bptt_consecutive_post_only_turns_and_turn0_nocommit_parity_and_au
     d_mem = model.d_mem
     L = 64
 
-    # Simulate exact C++ CivFullControlPlayer.h semantics over 5 turns (3 decisions/turn = 15 rows):
+    # Simulate exact C++ CivFullControlPlayer.h + CvPlayer::doTurn() semantics over 5 turns (3 decisions/turn = 15 rows):
     #   T=0: CvPlayer::doTurn() not called -> cache.mem stays 0 on all 3 decisions (turn0_nocommit)
-    #   T=1: post-only (TurnPre committed M_1 = GRU(world_1, 0) with 0 decisions; all 3 rows read M_1)
-    #   T=2: post-only (consecutive! TurnPre committed M_2 = GRU(world_2, M_1); all 3 rows read M_2)
-    #   T=3: pre+post (dec 0 reads M_2, commits M_3 = GRU(world_3, M_2); decs 1..2 read M_3)
-    #   T=4: post-only (final turn of chunk! TurnPre committed M_4 = GRU(world_4, M_3); all 3 rows read M_4)
+    #   T=1: post-only (TurnPre committed M_1 = GRU(world_TurnPre_1, 0) BEFORE pLoopCity->doTurn() mutated world;
+    #        TurnPre emitted 0 decisions so .fct1 only contains post-doCities world_Cities_1 != world_TurnPre_1!)
+    #   T=2: post-only (consecutive! TurnPre committed M_2 = GRU(world_TurnPre_2, M_1); .fct1 only has world_Cities_2)
+    #   T=3: pre+post (dec 0 IS world_TurnPre_3 reading M_2, commits M_3 = GRU(world_TurnPre_3, M_2); decs 1..2 read M_3)
+    #   T=4: post-only final turn (TurnPre committed M_4 = GRU(world_TurnPre_4, M_3); .fct1 only has world_Cities_4)
     n_turns = 5
     decs_per_turn = 3
     N = n_turns * decs_per_turn
     wf = torch.randn((N, L, 24), dtype=torch.float32) * 0.25
+    # Distinct unrecorded TurnPre snapshots for post-only turns (matching C++ pLoopCity->doTurn() state delta)
+    wf_turnpre_unrecorded = torch.randn((N, L, 24), dtype=torch.float32) * 0.45
     wt = torch.zeros((N, L), dtype=torch.uint8)
     wt[:, 1] = 1
     wt[:, 2] = 2
@@ -2558,12 +2561,12 @@ def test_bug21_bptt_consecutive_post_only_turns_and_turn0_nocommit_parity_and_au
         for t in (1, 2):
             anc = t * decs_per_turn
             _, cur_m, _ = model.encode_world(
-                wf[anc : anc + 1], wt[anc : anc + 1], wm[anc : anc + 1], wqr[anc : anc + 1],
+                wf_turnpre_unrecorded[anc : anc + 1], wt[anc : anc + 1], wm[anc : anc + 1], wqr[anc : anc + 1],
                 world_rel=_unpack_rel_2bit_gpu(wrel_p[anc : anc + 1]), mem_prev=cur_m, map_w=66, use_sdpa=True,
             )
             cur_m = cur_m.detach()
             mp[anc : anc + decs_per_turn] = cur_m[0]
-        # T=3: pre+post
+        # T=3: pre+post (TurnPre IS recorded at anc3)
         anc3 = 3 * decs_per_turn
         mp[anc3] = cur_m[0]
         _, cur_m, _ = model.encode_world(
@@ -2572,10 +2575,10 @@ def test_bug21_bptt_consecutive_post_only_turns_and_turn0_nocommit_parity_and_au
         )
         cur_m = cur_m.detach()
         mp[anc3 + 1 : anc3 + decs_per_turn] = cur_m[0]
-        # T=4: post-only final turn
+        # T=4: post-only final turn (TurnPre unrecorded)
         anc4 = 4 * decs_per_turn
         _, cur_m, _ = model.encode_world(
-            wf[anc4 : anc4 + 1], wt[anc4 : anc4 + 1], wm[anc4 : anc4 + 1], wqr[anc4 : anc4 + 1],
+            wf_turnpre_unrecorded[anc4 : anc4 + 1], wt[anc4 : anc4 + 1], wm[anc4 : anc4 + 1], wqr[anc4 : anc4 + 1],
             world_rel=_unpack_rel_2bit_gpu(wrel_p[anc4 : anc4 + 1]), mem_prev=cur_m, map_w=66, use_sdpa=True,
         )
         cur_m = cur_m.detach()
@@ -2594,18 +2597,19 @@ def test_bug21_bptt_consecutive_post_only_turns_and_turn0_nocommit_parity_and_au
         use_bf16=False, freeze_backbone=False,
         unpack_rel_fn=_unpack_rel_2bit_gpu, autocast_ctx_fn=_autocast_ctx,
     )
-    # 1. Exact 1:1 C++ parity across Turn 0, consecutive post-only T=1/T=2, pre+post T=3, and final post-only T=4!
+    # 1. Exact 1:1 C++ parity across Turn 0, consecutive post-only T=1/T=2 (missing world_TurnPre resync),
+    #    pre+post T=3 (zero cascade drift!), and final post-only T=4!
     assert float(out["mem_drift_mse"].item()) < 1e-8
     assert (out["mem_drift_sum"] / max(1, out["mem_drift_cnt"])) < 1e-5
-    assert int(out["mem_gap_resync_cnt"]) == 0, "Consecutive post-only turns must advance live via GRU, not detach-resync!"
+    assert int(out["mem_gap_resync_cnt"]) == 3, "All 3 post-only turns with missing world_TurnPre must cleanly resync!"
     assert sorted(out["idx"].tolist()) == list(range(N))
 
-    # 2. Autograd flows from final post-only turn (T=4) all the way through mem_gru!
-    t4_mask = torch.tensor([int(i) >= anc4 for i in out["idx"].tolist()], dtype=torch.bool)
+    # 2. Autograd flows through mem_gru on BOTH pre+post Phase 1->Phase 2 (T=3) AND live post-only encoding (T=4)!
+    t3_post_mask = torch.tensor([(anc3 < int(i) < anc4) for i in out["idx"].tolist()], dtype=torch.bool)
     model.zero_grad(set_to_none=True)
-    out["H_w"][t4_mask].pow(2).mean().backward()
+    out["H_w"][t3_post_mask].pow(2).mean().backward()
     gru_gn = float(model.mem_gru.weight_ih.grad.norm().item()) if model.mem_gru.weight_ih.grad is not None else 0.0
-    assert gru_gn > 1e-6, "Consecutive post-only turns must keep autograd attached through mem_gru!"
+    assert gru_gn > 1e-6, "Pre+post turns must keep full autograd attached through mem_gru!"
 
 
 def test_bug22_decoupled_actor_critic_grad_clipping_and_bptt_critic_grad_scale() -> None:

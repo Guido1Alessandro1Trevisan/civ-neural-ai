@@ -1405,6 +1405,7 @@ def test_mutation_bug21_missed_consecutive_post_only_turns_causes_1turn_lag() ->
     L = 64
     N = 12  # 4 turns x 3 decisions: T=0 (pre+post), T=1 (post-only), T=2 (post-only), T=3 (pre+post)
     wf = torch.randn((N, L, 24), dtype=torch.float32) * 0.3
+    wf_turnpre_unrecorded = torch.randn((N, L, 24), dtype=torch.float32) * 0.5
     wt = torch.zeros((N, L), dtype=torch.uint8); wt[:, 1] = 1; wt[:, 2] = 2
     wm = torch.zeros((N, L), dtype=torch.bool); wm[:, :6] = True
     wqr = torch.zeros((N, L, 2), dtype=torch.int16)
@@ -1421,15 +1422,21 @@ def test_mutation_bug21_missed_consecutive_post_only_turns_causes_1turn_lag() ->
         cur_m = cur_m.detach()
         mp[1:3] = cur_m[0]
         m0 = cur_m.clone()
-        # T=1 & T=2: consecutive post-only turns (M_1 != M_2, so eq_next fails on T=1!)
+        # T=1 & T=2: consecutive post-only turns where C++ committed M_t from unrecorded world_TurnPre != world_Cities!
+        m_wrong_cities = m0.clone()
         for t in (1, 2):
             anc = t * 3
             _, cur_m, _ = model.encode_world(
-                wf[anc : anc + 1], wt[anc : anc + 1], wm[anc : anc + 1], wqr[anc : anc + 1],
+                wf_turnpre_unrecorded[anc : anc + 1], wt[anc : anc + 1], wm[anc : anc + 1], wqr[anc : anc + 1],
                 world_rel=_unpack_rel_2bit_gpu(wrel_p[anc : anc + 1]), mem_prev=cur_m, map_w=66, use_sdpa=True,
             )
             cur_m = cur_m.detach()
             mp[anc : anc + 3] = cur_m[0]
+            _, m_wrong_cities, _ = model.encode_world(
+                wf[anc : anc + 1], wt[anc : anc + 1], wm[anc : anc + 1], wqr[anc : anc + 1],
+                world_rel=_unpack_rel_2bit_gpu(wrel_p[anc : anc + 1]), mem_prev=m_wrong_cities, map_w=66, use_sdpa=True,
+            )
+            m_wrong_cities = m_wrong_cities.detach()
         # T=3: pre+post
         mp[9] = cur_m[0]
         _, cur_m, _ = model.encode_world(
@@ -1454,10 +1461,12 @@ def test_mutation_bug21_missed_consecutive_post_only_turns_causes_1turn_lag() ->
             unpack_rel_fn=_unpack_rel_2bit_gpu, autocast_ctx_fn=_autocast_ctx,
         )
     assert float(out_fix["mem_drift_mse"].item()) < 1e-8
-    assert int(out_fix["mem_gap_resync_cnt"]) == 0
-    # Mutation sanity: old eq_next-only detector fed stale M_0 into T=1 (whose true mem_prev is M_1)
+    assert int(out_fix["mem_gap_resync_cnt"]) == 2
+    # Mutation sanity: BOTH stale M_0 (eq_next-only) AND feeding mismatched world_Cities to GRU (old 580ba13) drift materially!
     stale_t1_mse = float(((m0[0] - mp[3]) ** 2).mean().item())
-    assert stale_t1_mse > 1e-3, "Mutation sanity: M_1 must differ materially from stale M_0 on consecutive post-only turns!"
+    wrong_cities_t2_drift = float((m_wrong_cities[0] - mp[6]).norm().item())
+    assert stale_t1_mse > 1e-3, "Mutation sanity: M_1 must differ materially from stale M_0!"
+    assert wrong_cities_t2_drift > 0.05, "Mutation sanity: feeding post-doCities snapshot on post-only turns must cause >0.05 L2 drift!"
 
 
 def test_mutation_bug22_joint_actor_critic_clip_starves_action_head() -> None:

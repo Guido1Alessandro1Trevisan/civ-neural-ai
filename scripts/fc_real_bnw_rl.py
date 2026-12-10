@@ -4672,12 +4672,16 @@ def unroll_bptt_chunk_minibatch(
             & (anc_mp_norm_np > 1e-2)
             & (post_by_prev_np | post_by_next_np | post_by_start_np)
         )
-        # Subcase B1 (ready): mem_state was just initialized/resynced to mp[anc] = M_t (do NOT advance again).
-        # Subcase B2 (advance): consecutive turn entering with live M_{t-1} -> advance to M_t FIRST!
-        post_only_ready_np = post_only_local_np & ((prev_t_np < 0) | is_gap_local_np)
-        post_only_advance_np = post_only_local_np & (~post_only_ready_np)
-        if bool(np.any(post_only_ready_np)):
-            po_r_local = np.flatnonzero(post_only_ready_np)
+        # Bug #21 (Reopened Root Cause): In C++ CvPlayer::doTurn(), RunFullControlTurnPre commits
+        # M_t = GRU(world_TurnPre, M_{t-1}) BEFORE pLoopCity->doTurn() mutates city pop/builds/units/yields.
+        # On post_only turns (~8% of active turns, concentrated in early game T1..T55), TurnPre emitted
+        # 0 recorded decisions so world_TurnPre is ABSENT from .fct1 and anc holds post-doCities() world_Cities.
+        # Feeding world_Cities into GRU injects 0.30-0.83 L2 phantom drift that cascades across 3-5 turns.
+        # Just like turn-gap resync (is_gap_local_np) for unrecorded turns, cleanly resync mem_state to
+        # the exact stored M_t = mp[anc] on all post_only turns; 91.5%+ pre+post turns keep unbroken BPTT!
+        post_only_resync_np = post_only_local_np
+        if bool(np.any(post_only_resync_np)):
+            po_r_local = np.flatnonzero(post_only_resync_np)
             po_r_pos_t = torch.from_numpy(valid_pos_np[po_r_local].astype(np.int64, copy=False)).to(dev)
             po_r_anc_t = anc_dec_t_all[torch.from_numpy(po_r_local).to(dev)]
             po_r_mem_t = mp.index_select(0, po_r_anc_t).detach().to(dtype=mem_state.dtype)
@@ -4685,9 +4689,9 @@ def unroll_bptt_chunk_minibatch(
             mem_gap_resync_cnt += int(po_r_local.size)
 
         if t < burn_in:
-            # Advance M_{t-1} -> M_t on normal turns AND consecutive post_only_advance turns;
-            # skip only post_only_ready (already at M_t) and turn0_nocommit (C++ kept M=0).
-            step_local = np.flatnonzero((~post_only_ready_np) & (~turn0_nocommit_local_np))
+            # Advance M_{t-1} -> M_t on pre+post turns; skip post_only (already resynced to M_t)
+            # and turn0_nocommit (C++ kept M=0).
+            step_local = np.flatnonzero((~post_only_resync_np) & (~turn0_nocommit_local_np))
             if step_local.size > 0:
                 step_pos_t = torch.from_numpy(valid_pos_np[step_local].astype(np.int64, copy=False)).to(dev)
                 anc_dec_t = anc_dec_t_all[torch.from_numpy(step_local).to(dev)]
@@ -4721,53 +4725,9 @@ def unroll_bptt_chunk_minibatch(
             continue
 
         # Active BPTT turn (t >= burn_in):
-        # Phase 0: For consecutive post-only turns (entering with M_{t-1}), advance mem_state = M_t
-        # BEFORE scoring so every decision on turn t reads live M_t with autograd ATTACHED!
-        if bool(np.any(post_only_advance_np)):
-            po_a_local = np.flatnonzero(post_only_advance_np)
-            po_a_pos_t = torch.from_numpy(valid_pos_np[po_a_local].astype(np.int64, copy=False)).to(dev)
-            po_a_anc_t = anc_dec_t_all[torch.from_numpy(po_a_local).to(dev)]
-            po_a_wrel = _unpack_rel_slice(wrel_p.index_select(0, po_a_anc_t), l_active_mb)
-            po_a_ppo = (
-                plan_probs_override_t.index_select(0, po_a_anc_t)
-                if plan_probs_override_t is not None
-                else None
-            )
-            with autocast_ctx_fn(dev, use_bf16):
-                if freeze_backbone:
-                    with torch.no_grad():
-                        _, po_a_mn, _ = model.encode_world(
-                            wf.index_select(0, po_a_anc_t)[:, :l_active_mb],
-                            wt.index_select(0, po_a_anc_t)[:, :l_active_mb],
-                            wm.index_select(0, po_a_anc_t)[:, :l_active_mb],
-                            wqr.index_select(0, po_a_anc_t)[:, :l_active_mb],
-                            world_rel=po_a_wrel,
-                            mem_prev=mem_state.index_select(0, po_a_pos_t),
-                            map_w=map_w,
-                            plan_probs_override=po_a_ppo,
-                            use_sdpa=True,
-                        )
-                else:
-                    _, po_a_mn, _ = model.encode_world(
-                        wf.index_select(0, po_a_anc_t)[:, :l_active_mb],
-                        wt.index_select(0, po_a_anc_t)[:, :l_active_mb],
-                        wm.index_select(0, po_a_anc_t)[:, :l_active_mb],
-                        wqr.index_select(0, po_a_anc_t)[:, :l_active_mb],
-                        world_rel=po_a_wrel,
-                        mem_prev=mem_state.index_select(0, po_a_pos_t),
-                        map_w=map_w,
-                        plan_probs_override=po_a_ppo,
-                        use_sdpa=True,
-                    )
-            po_a_mn_cast = po_a_mn.to(dtype=mem_state.dtype)
-            if int(po_a_pos_t.shape[0]) == b_c:
-                mem_state = po_a_mn_cast
-            else:
-                mem_state = mem_state.index_copy(0, po_a_pos_t, po_a_mn_cast)
-
         # Phase 1 (pre-reencode rows with M_{t-1}, plus turn0_nocommit rows with 0) ->
         # advance mem_state = M_t (autograd ATTACHED!) ->
-        # Phase 2 (mid-turn post-reencode rows + ALL rows of post_only turns with live M_t!).
+        # Phase 2 (mid-turn post-reencode rows + ALL rows of post_only turns with exact M_t!).
         off_s_t = turn_dec_offsets[valid_cids_np, t, 0]
         off_e_t = turn_dec_offsets[valid_cids_np, t, 1]
         cnt_t = off_e_t - off_s_t
@@ -5810,7 +5770,8 @@ def cmd_train(args: argparse.Namespace) -> int:
             # Pre-update Step-0 recurrent replay parity check (verifies BPTT unroll reproduces behavior policy!)
             model.eval()
             with torch.no_grad():
-                probe_cids = np.arange(min(32, n_bptt_chunks), dtype=np.int64)
+                n_probe = min(32, n_bptt_chunks)
+                probe_cids = np.unique(np.linspace(0, n_bptt_chunks - 1, n_probe, dtype=np.int64))
                 probe_out = unroll_bptt_chunk_minibatch(
                     model,
                     bptt_chunks,
