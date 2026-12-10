@@ -344,6 +344,36 @@ for hname, want_sha in {header_shas!r}.items():
                 emp_synced.append(str(p))
         assert hashlib.sha256(p.read_bytes()).hexdigest() == want_sha, f"SHA mismatch after syncing {{hname}}"
 
+# Ensure CvPlayerAI::AI_conquerCity invokes CivFC::RunFullControlConquerCity when full control is active
+player_ai_cpp = src / "cpd/CvGameCoreDLL_Expansion2/CvPlayerAI.cpp"
+if player_ai_cpp.is_file():
+    pai_txt = player_ai_cpp.read_text(encoding="utf-8", errors="ignore")
+    if "CivFC::RunFullControlConquerCity" not in pai_txt:
+        old_hook = (
+            "\\tif(CivFC::IsFullControlSeat(GetID()))\\n"
+            "\\t{{\\n"
+            "\\t\\treturn;\\n"
+            "\\t}}"
+        )
+        new_hook = (
+            "\\tif(CivFC::IsFullControlSeat(GetID()))\\n"
+            "\\t{{\\n"
+            "\\t\\tCivFC::RunFullControlConquerCity(*this, pCity, bGift, bAllowSphereRemoval);\\n"
+            "\\t\\treturn;\\n"
+            "\\t}}"
+        )
+        # Only patch inside CvPlayerAI::AI_conquerCity
+        anchor = "void CvPlayerAI::AI_conquerCity("
+        ai_pos = pai_txt.find(anchor)
+        assert ai_pos != -1, "Missing CvPlayerAI::AI_conquerCity in CvPlayerAI.cpp"
+        sub_pos = pai_txt.find(old_hook, ai_pos, ai_pos + 1200)
+        if sub_pos != -1:
+            pai_txt = pai_txt[:sub_pos] + new_hook + pai_txt[sub_pos + len(old_hook):]
+            player_ai_cpp.write_text(pai_txt, encoding="utf-8")
+        assert "CivFC::RunFullControlConquerCity" in player_ai_cpp.read_text(encoding="utf-8", errors="ignore"), (
+            "Failed wiring CivFC::RunFullControlConquerCity in CvPlayerAI::AI_conquerCity"
+        )
+
 t0 = time.monotonic()
 nproc = str(os.cpu_count() or 64)
 rb = subprocess.run(["cmake", "--build", str(bld), "--target", "civ5-headless", "-j", nproc], capture_output=True, text=True)
