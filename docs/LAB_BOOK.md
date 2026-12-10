@@ -108,4 +108,14 @@
   - **Hypothesis #9 step 1 (Falsified):** save turn predicts 40T capital loss with AUC `0.649` on the 72 saves (reproduced; `0.682` / `0.717` under the other two controllers), below the `0.65` bar. The previous director reported military might at `0.529` and a 10-feature leave-one-out model at `0.493`; I did not re-run those and no artifact was kept.
   - **Bug #46 (P2, infra; Fixed, Tested):** the first H10 run read parser keys that do not exist, so every game showed Apollo `0`, SS `0`, no capital-loss turn, and the ladder target list was empty. Fixed with a regression test and re-ran the 108 full games; win, capital and K/D outcomes reproduced exactly.
   - **Caveats:** 36 seeds cannot resolve an `11pp` capital-loss difference (the `tact_sub` result is compatible with a real moderate effect); these are not the official `960001..960072` seeds; `tact_sub` and `builtin_ai` are scored by the same event log but have no neural audit, so `cp_leak` is asserted for `w7_greedy` only.
+- **2026-12-10 23:29 UTC — Multi-horizon ladder, PARTIAL read (Tested; 8/12 shards, 17 of 26 lost games, 711 rollouts, `0` failed; job still running at session end, final table owed from `runs/h10_ladder_v2`):**
+  | Snapshot | Saves | `w7_greedy` reload control cap_lost | `w7_stoch` best-of-6 | Saves whose outcome varies across 6 samples | `tact_sub` (rescued/regressed) | `builtin_ai` (rescued/regressed) |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | `-5T` | `17` | `94.1%` | `94.1%` | `5.9%` | `100.0%` (`0/1`) | `88.2%` (`1/0`) |
+  | `-15T` | `17` | `88.2%` | `64.7%` | `29.4%` | `88.2%` (`2/2`) | `52.9%` (`8/2`) |
+  | `-30T` | `17` | `76.5%` | `47.1%` | `47.1%` | `58.8%` (`6/3`) | `35.3%` (`7/0`) |
+  | `-50T` | `17` | `70.6%` | `17.6%` | `70.6%` | `47.1%` (`4/0`) | `41.2%` (`6/1`) |
+  | `-100T` | `11` | `63.6%` | `18.2%` | `81.8%` | `63.6%` (`1/1`) | `27.3%` (`5/1`) |
+  - **First read (do not build on it until the 12-shard table is in):** five turns before the loss nothing helps; action sensitivity grows steadily the earlier the snapshot. A whole-seat built-in takeover rescues the most capitals at `-15T` to `-50T`, more than built-in unit orders alone, which points at pre-siege preparation decisions (production, positioning, diplomacy) over in-siege unit moves.
+  - **Caveats:** capital loss is counted only inside a window ending `20T` after the original loss turn (`max(40, h+20)` turns), so a rescue may be a delay; best-of-6 is inflated by selection; the reload control itself drifts from the original game at longer horizons (`94% -> 64%` re-lost), so arms are comparable only to the same-snapshot control; the full-game result still stands that the built-in AI from Turn 0 does no better than `w7pi05`.
 
