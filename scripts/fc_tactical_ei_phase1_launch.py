@@ -138,9 +138,9 @@ def main() -> int:
                 rel = ["manifest.json"] + [str(e["save_rel"]) for e in saves]
                 ssh = " ".join(fleet._ssh_base(ip)).replace("ssh -n", "ssh", 1)
                 code = (
-                    f"tar -C {REPO_ROOT} -cf - scripts/fc_tactical_ei_diagnostic.py scripts/fc_online_actor_worker.py "
-                    f"scripts/fc_build_preserve_bank.py scripts/fc_eval_fleet.py scripts/fc_lab_coord.py scripts/fc_eval.py src "
-                    f"--exclude=__pycache__ | {ssh} 'tar -C {rr} -xf -' && "
+                    f"set -o pipefail; tar -C {REPO_ROOT} --exclude=__pycache__ -cf - scripts/fc_tactical_ei_diagnostic.py "
+                    f"scripts/fc_online_actor_worker.py scripts/fc_build_preserve_bank.py scripts/fc_eval_fleet.py "
+                    f"scripts/fc_lab_coord.py scripts/fc_eval.py src | {ssh} 'tar -C {rr} -xf -' && "
                     f"tar -C {bank} -cf - {' '.join(rel)} | {ssh} 'mkdir -p {rr}/bank && tar -C {rr}/bank -xf -'"
                 )
                 subprocess.run(["bash", "-c", code], check=True, timeout=900)
