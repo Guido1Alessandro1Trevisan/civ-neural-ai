@@ -36,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -203,7 +204,8 @@ def run_one_rollout(
     """Run one headless Civ V rollout (save-reload or Turn-0) in `/dev/shm`."""
     t0 = time.monotonic()
     shm_root = Path("/dev/shm") if Path("/dev/shm").is_dir() else Path(tempfile.gettempdir())
-    gdir = shm_root / f"fc_h10_{os.getpid()}_{arm}_s{seed}_r{rep}_{int(t0 * 1000) % 100000}"
+    # uuid suffix: ladder snapshot jobs share (arm, seed, rep) and start in the same millisecond.
+    gdir = shm_root / f"fc_h10_{os.getpid()}_{arm}_s{seed}_r{rep}_{uuid.uuid4().hex[:12]}"
     shutil.rmtree(gdir, ignore_errors=True)
     gdir.mkdir(parents=True, exist_ok=True)
     try:
@@ -858,10 +860,12 @@ def launch_fleet(args: argparse.Namespace) -> int:
                                 pass
                     return {"shard": si, "vm": info["name"], "rc": r.returncode, "pulled": got}
                 else:
-                    fleet._scp_to(ip, Path(args.targets_json), f"{rr}/targets.json")
+                    # _scp_to(local_paths, ip, remote_dir): the file lands as {rr}/<basename>.
+                    tj_local = Path(args.targets_json).resolve()
+                    fleet._scp_to([tj_local], ip, rr)
                     cmd = (
                         f"cd {rr} && PYTHONPATH={rr}/scripts:{rr}/src python3 -u scripts/fc_h10_teacher_diagnostic.py "
-                        f"--mode ladder-worker --targets-json {rr}/targets.json --horizons {args.horizons} "
+                        f"--mode ladder-worker --targets-json {rr}/{tj_local.name} --horizons {args.horizons} "
                         f"--stoch-reps {args.stoch_reps} --binary {info['binary']} "
                         f"--checkpoint {rr}/weights/{ckpt.name} --db-path {fleet.DEFAULT_DB} --lua-root {fleet.DEFAULT_LUA} "
                         f"--shard-idx {si} --num-shards {n_sh} --workers {args.workers} --out-dir {rr}/out"
