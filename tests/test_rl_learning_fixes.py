@@ -2517,6 +2517,98 @@ def test_bug20_l4_bptt_bucket_scaling_and_diff_stratified_val_split() -> None:
     assert len(set(seeds[tr_idx].tolist()) & set(seeds[va_idx].tolist())) == 0
 
 
+def test_bug21_bptt_consecutive_post_only_turns_and_turn0_nocommit_parity_and_autograd() -> None:
+    """Bug #21 regression: C++ Turn-0 no-commit + consecutive post-only turns (TurnPre emitted 0 decisions)
+    must advance mem_state = M_t BEFORE scoring (zero 1-turn lag, autograd attached, 0 resyncs)."""
+    import torch
+    import fc_real_bnw_rl as bnw_rl
+    from civ_ai.civ5.models.pure_civformer import PureCivFormer
+    from civ_ai.civ5.training import rl_methodology_fixes as rl_fix
+    from civ_ai.civ5.training.fc_gpu_rl_trainer import _autocast_ctx, _unpack_rel_2bit_gpu
+
+    torch.manual_seed(21)
+    model = PureCivFormer(world_layers=1, action_layers=1, n_plans=10)
+    model.eval()
+    d_mem = model.d_mem
+    L = 64
+
+    # Simulate exact C++ CivFullControlPlayer.h semantics over 5 turns (3 decisions/turn = 15 rows):
+    #   T=0: CvPlayer::doTurn() not called -> cache.mem stays 0 on all 3 decisions (turn0_nocommit)
+    #   T=1: post-only (TurnPre committed M_1 = GRU(world_1, 0) with 0 decisions; all 3 rows read M_1)
+    #   T=2: post-only (consecutive! TurnPre committed M_2 = GRU(world_2, M_1); all 3 rows read M_2)
+    #   T=3: pre+post (dec 0 reads M_2, commits M_3 = GRU(world_3, M_2); decs 1..2 read M_3)
+    #   T=4: post-only (final turn of chunk! TurnPre committed M_4 = GRU(world_4, M_3); all 3 rows read M_4)
+    n_turns = 5
+    decs_per_turn = 3
+    N = n_turns * decs_per_turn
+    wf = torch.randn((N, L, 24), dtype=torch.float32) * 0.25
+    wt = torch.zeros((N, L), dtype=torch.uint8)
+    wt[:, 1] = 1
+    wt[:, 2] = 2
+    wm = torch.zeros((N, L), dtype=torch.bool)
+    wm[:, :6] = True
+    wqr = torch.zeros((N, L, 2), dtype=torch.int16)
+    wrel_p = torch.zeros((N, (L * L + 3) // 4), dtype=torch.uint8)
+    mp = torch.zeros((N, d_mem), dtype=torch.float32)
+
+    cur_m = torch.zeros((1, d_mem), dtype=torch.float32)
+    with torch.no_grad():
+        # T=0: no commit, all rows read 0
+        mp[0:3] = 0.0
+        for t in (1, 2):
+            anc = t * decs_per_turn
+            _, cur_m, _ = model.encode_world(
+                wf[anc : anc + 1], wt[anc : anc + 1], wm[anc : anc + 1], wqr[anc : anc + 1],
+                world_rel=_unpack_rel_2bit_gpu(wrel_p[anc : anc + 1]), mem_prev=cur_m, map_w=66, use_sdpa=True,
+            )
+            cur_m = cur_m.detach()
+            mp[anc : anc + decs_per_turn] = cur_m[0]
+        # T=3: pre+post
+        anc3 = 3 * decs_per_turn
+        mp[anc3] = cur_m[0]
+        _, cur_m, _ = model.encode_world(
+            wf[anc3 : anc3 + 1], wt[anc3 : anc3 + 1], wm[anc3 : anc3 + 1], wqr[anc3 : anc3 + 1],
+            world_rel=_unpack_rel_2bit_gpu(wrel_p[anc3 : anc3 + 1]), mem_prev=cur_m, map_w=66, use_sdpa=True,
+        )
+        cur_m = cur_m.detach()
+        mp[anc3 + 1 : anc3 + decs_per_turn] = cur_m[0]
+        # T=4: post-only final turn
+        anc4 = 4 * decs_per_turn
+        _, cur_m, _ = model.encode_world(
+            wf[anc4 : anc4 + 1], wt[anc4 : anc4 + 1], wm[anc4 : anc4 + 1], wqr[anc4 : anc4 + 1],
+            world_rel=_unpack_rel_2bit_gpu(wrel_p[anc4 : anc4 + 1]), mem_prev=cur_m, map_w=66, use_sdpa=True,
+        )
+        cur_m = cur_m.detach()
+        mp[anc4 : anc4 + decs_per_turn] = cur_m[0]
+
+    ep_ids = np.zeros((N,), dtype=np.int64)
+    turns = np.repeat(np.arange(n_turns, dtype=np.int64), decs_per_turn)
+    dec_idx = np.arange(N, dtype=np.int64)
+    chunks = rl_fix.build_recurrent_turn_chunks(ep_ids, turns, dec_idx, bptt_len=5, burn_in=0, decision_order=dec_idx)
+
+    model.train()
+    out = bnw_rl.unroll_bptt_chunk_minibatch(
+        model, chunks, np.array([0], dtype=np.int64),
+        wf=wf, wt=wt, wm=wm, wqr=wqr, wrel_p=wrel_p, mp=mp,
+        plan_probs_override_t=None, map_w=66, dev=torch.device("cpu"),
+        use_bf16=False, freeze_backbone=False,
+        unpack_rel_fn=_unpack_rel_2bit_gpu, autocast_ctx_fn=_autocast_ctx,
+    )
+    # 1. Exact 1:1 C++ parity across Turn 0, consecutive post-only T=1/T=2, pre+post T=3, and final post-only T=4!
+    assert float(out["mem_drift_mse"].item()) < 1e-8
+    assert (out["mem_drift_sum"] / max(1, out["mem_drift_cnt"])) < 1e-5
+    assert int(out["mem_gap_resync_cnt"]) == 0, "Consecutive post-only turns must advance live via GRU, not detach-resync!"
+    assert sorted(out["idx"].tolist()) == list(range(N))
+
+    # 2. Autograd flows from final post-only turn (T=4) all the way through mem_gru!
+    t4_mask = torch.tensor([int(i) >= anc4 for i in out["idx"].tolist()], dtype=torch.bool)
+    model.zero_grad(set_to_none=True)
+    out["H_w"][t4_mask].pow(2).mean().backward()
+    gru_gn = float(model.mem_gru.weight_ih.grad.norm().item()) if model.mem_gru.weight_ih.grad is not None else 0.0
+    assert gru_gn > 1e-6, "Consecutive post-only turns must keep autograd attached through mem_gru!"
+
+
+
 
 
 

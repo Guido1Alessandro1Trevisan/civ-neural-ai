@@ -1390,6 +1390,77 @@ def test_mutation_bug19_bptt_mid_turn_reencode_stale_memory_vs_exact_2phase() ->
     assert float(np.mean(stale_errs)) > 1e-3, "Mutation sanity: C++ mid-turn M_t must differ materially from M_{t-1}!"
 
 
+def test_mutation_bug21_missed_consecutive_post_only_turns_causes_1turn_lag() -> None:
+    """Bug #21 mutation guard: eq_next-only post_only detection misses consecutive post-only turns
+    (e.g. T=1, T=2 when TurnPre emitted 0 decisions), causing 1-turn memory lag; inductive Phase-0 fix gives 0.0."""
+    import torch
+    import fc_real_bnw_rl as bnw_rl
+    from civ_ai.civ5.models.pure_civformer import PureCivFormer
+    from civ_ai.civ5.training.fc_gpu_rl_trainer import _autocast_ctx, _unpack_rel_2bit_gpu
+
+    torch.manual_seed(210)
+    model = PureCivFormer(world_layers=1, action_layers=1, n_plans=10)
+    model.eval()
+    d_mem = model.d_mem
+    L = 64
+    N = 12  # 4 turns x 3 decisions: T=0 (pre+post), T=1 (post-only), T=2 (post-only), T=3 (pre+post)
+    wf = torch.randn((N, L, 24), dtype=torch.float32) * 0.3
+    wt = torch.zeros((N, L), dtype=torch.uint8); wt[:, 1] = 1; wt[:, 2] = 2
+    wm = torch.zeros((N, L), dtype=torch.bool); wm[:, :6] = True
+    wqr = torch.zeros((N, L, 2), dtype=torch.int16)
+    wrel_p = torch.zeros((N, (L * L + 3) // 4), dtype=torch.uint8)
+    mp = torch.zeros((N, d_mem), dtype=torch.float32)
+    cur_m = torch.zeros((1, d_mem), dtype=torch.float32)
+    with torch.no_grad():
+        # T=0: pre+post
+        mp[0] = cur_m[0]
+        _, cur_m, _ = model.encode_world(
+            wf[0:1], wt[0:1], wm[0:1], wqr[0:1],
+            world_rel=_unpack_rel_2bit_gpu(wrel_p[0:1]), mem_prev=cur_m, map_w=66, use_sdpa=True,
+        )
+        cur_m = cur_m.detach()
+        mp[1:3] = cur_m[0]
+        m0 = cur_m.clone()
+        # T=1 & T=2: consecutive post-only turns (M_1 != M_2, so eq_next fails on T=1!)
+        for t in (1, 2):
+            anc = t * 3
+            _, cur_m, _ = model.encode_world(
+                wf[anc : anc + 1], wt[anc : anc + 1], wm[anc : anc + 1], wqr[anc : anc + 1],
+                world_rel=_unpack_rel_2bit_gpu(wrel_p[anc : anc + 1]), mem_prev=cur_m, map_w=66, use_sdpa=True,
+            )
+            cur_m = cur_m.detach()
+            mp[anc : anc + 3] = cur_m[0]
+        # T=3: pre+post
+        mp[9] = cur_m[0]
+        _, cur_m, _ = model.encode_world(
+            wf[9:10], wt[9:10], wm[9:10], wqr[9:10],
+            world_rel=_unpack_rel_2bit_gpu(wrel_p[9:10]), mem_prev=cur_m, map_w=66, use_sdpa=True,
+        )
+        cur_m = cur_m.detach()
+        mp[10:12] = cur_m[0]
+
+    chunks = rl_fix.build_recurrent_turn_chunks(
+        np.zeros(N, dtype=np.int64),
+        np.repeat(np.arange(4, dtype=np.int64), 3),
+        np.arange(N, dtype=np.int64),
+        bptt_len=4, burn_in=0, decision_order=np.arange(N, dtype=np.int64),
+    )
+    with torch.no_grad():
+        out_fix = bnw_rl.unroll_bptt_chunk_minibatch(
+            model, chunks, np.array([0], dtype=np.int64),
+            wf=wf, wt=wt, wm=wm, wqr=wqr, wrel_p=wrel_p, mp=mp,
+            plan_probs_override_t=None, map_w=66, dev=torch.device("cpu"),
+            use_bf16=False, freeze_backbone=True,
+            unpack_rel_fn=_unpack_rel_2bit_gpu, autocast_ctx_fn=_autocast_ctx,
+        )
+    assert float(out_fix["mem_drift_mse"].item()) < 1e-8
+    assert int(out_fix["mem_gap_resync_cnt"]) == 0
+    # Mutation sanity: old eq_next-only detector fed stale M_0 into T=1 (whose true mem_prev is M_1)
+    stale_t1_mse = float(((m0[0] - mp[3]) ** 2).mean().item())
+    assert stale_t1_mse > 1e-3, "Mutation sanity: M_1 must differ materially from stale M_0 on consecutive post-only turns!"
+
+
+
 
 
 

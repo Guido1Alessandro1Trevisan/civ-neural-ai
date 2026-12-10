@@ -4452,6 +4452,26 @@ def unroll_bptt_chunk_minibatch(
     mem_gap_resync_cnt = 0
     mem_state_post_burn_in: Optional[Any] = None
     prev_valid_turn = np.full((b_c,), -1, dtype=np.int64)
+    prev_last_is_post = np.zeros((b_c,), dtype=np.bool_)
+    prev_last_mp = torch.zeros((b_c, d_mem), device=dev, dtype=torch.float32)
+
+    # Precompute per-(chunk, turn) internal mp split & last decision in one vectorized device op
+    # (zero per-chunk .item() syncs!). Used by Bug #19 + Bug #21 C++-parity turn-mode classification.
+    valid_cids_mat = valid_mask[cids_np]  # (b_c, window_len)
+    anc_mat_np = np.where(valid_cids_mat, anchor_decision_idx[cids_np], 0).astype(np.int64, copy=False)
+    off_e_mat_np = turn_dec_offsets[cids_np, :, 1]
+    last_pos_mat_np = np.where(valid_cids_mat & (off_e_mat_np > 0), off_e_mat_np - 1, 0)
+    last_dec_mat_np = np.where(valid_cids_mat, turn_dec_indices[last_pos_mat_np], 0).astype(np.int64, copy=False)
+    anc_flat_t_all = torch.from_numpy(anc_mat_np.reshape(-1)).to(dev)
+    last_flat_t_all = torch.from_numpy(last_dec_mat_np.reshape(-1)).to(dev)
+    split_diff_mat = (
+        (mp.index_select(0, last_flat_t_all).float() - mp.index_select(0, anc_flat_t_all).float())
+        .norm(dim=-1)
+        .reshape(b_c, window_len)
+        > 1e-2
+    )
+    has_split_mat_np = split_diff_mat.detach().cpu().numpy() & valid_cids_mat
+    chunk_has_any_split_np = has_split_mat_np.any(axis=1)
 
     for t in range(window_len):
         if t == burn_in:
@@ -4480,7 +4500,8 @@ def unroll_bptt_chunk_minibatch(
         # C++ stepped mem_gru on unrecorded turns — cleanly resync to stored mp[anchor_dec] so
         # mem_state never drifts across missing turns!
         prev_t_np = prev_valid_turn[valid_pos_np]
-        gap_local = np.flatnonzero((prev_t_np >= 0) & (turns_t_np > (prev_t_np + 1)) & (turns_t_np != 0))
+        is_gap_local_np = (prev_t_np >= 0) & (turns_t_np > (prev_t_np + 1)) & (turns_t_np != 0)
+        gap_local = np.flatnonzero(is_gap_local_np)
         if gap_local.size > 0:
             gap_pos_t = torch.from_numpy(valid_pos_np[gap_local].astype(np.int64, copy=False)).to(dev)
             gap_anc_dec_np = anchor_decision_idx[valid_cids_np[gap_local], t]
@@ -4492,15 +4513,35 @@ def unroll_bptt_chunk_minibatch(
 
         valid_pos_t = torch.from_numpy(valid_pos_np.astype(np.int64, copy=False)).to(dev)
 
-        # Bug #19 Fix (1:1 C++ CivFullControlNet.h::EncodeWorldWithScratch mid-turn mem parity):
-        # In C++, the first EncodeWorld of turn t (isNewTurn=true) computes M_t = GRU(world_anc, M_{t-1})
-        # and immediately commits cache.mem = M_t. All subsequent mid-turn re-encodes within turn t
-        # (isNewTurn=false, ~78% of decisions) read cache.mem = M_t (NOT M_{t-1}!).
-        # Also detect legacy subsampled-turn-start turns (~5.9%) where the true isNewTurn decision was
-        # dropped, leaving only post-reencode decisions whose stored mp already equals mp[next_turn_anchor].
+        # Bug #19 + Bug #21 Fix (1:1 C++ CivFullControlPlayer.h + CivFullControlNet.h memory parity):
+        # In C++, RunFullControlTurnPre unconditionally calls EncodeWorld(isNewTurn=true) committing
+        # cache.mem = M_t, and RunFullControlCities unconditionally re-encodes (isNewTurn=false) with
+        # cache.mem = M_t:
+        #   - Turn 0: CvPlayer::doTurn() does not call TurnPre on Turn 0 -> cache.mem stays 0 all turn.
+        #   - Pre+Post turns (~88.9%): internal mp split (M_{t-1} on TurnPre/Diplo -> M_t on Cities/Units).
+        #   - Post-only turns (~11.1%): TurnPre/Diplo emitted 0 recorded decisions, so ALL recorded
+        #     decisions on turn t (starting with SUB_CITY_CITIZENS) already read M_t!
+        #     For consecutive post-only turns (entering with M_{t-1}), we advance mem_state = GRU(anc, M_{t-1})
+        #     FIRST (autograd ATTACHED!) and feed live M_t to all rows of turn t — eliminating the 1-turn
+        #     cascading lag on consecutive post-only turns while preserving full BPTT gradient flow!
         anc_dec_t_all = torch.from_numpy(anchor_decision_idx[valid_cids_np, t].astype(np.int64, copy=False)).to(dev)
+        last_dec_t_all = torch.from_numpy(last_dec_mat_np[valid_pos_np, t].astype(np.int64, copy=False)).to(dev)
         anc_mp_all = mp.index_select(0, anc_dec_t_all).float()
-        post_only_local_np = np.zeros((int(valid_pos_np.size),), dtype=np.bool_)
+        anc_mp_norm_np = anc_mp_all.norm(dim=-1).detach().cpu().numpy()
+        has_split_t_np = has_split_mat_np[valid_pos_np, t]
+        chunk_split_t_np = chunk_has_any_split_np[valid_pos_np]
+
+        turn0_nocommit_local_np = (turns_t_np == 0) & (~has_split_t_np) & chunk_split_t_np
+
+        # Detect post-only turns via:
+        #   (a) Inductive consecutive rule: prev turn's last row was committed M_{t-1} and mp[anc] != M_{t-1}
+        #   (b) Next-turn lookahead eq_next: mp[anc] == mp[next_anc] (catches post-only followed by pre+post)
+        #   (c) Chunk-start rule: t == first valid turn of a real 2-phase chunk with no internal split
+        is_consec_prev_np = (prev_t_np >= 0) & (turns_t_np == (prev_t_np + 1))
+        diff_prev_mp_np = (anc_mp_all - prev_last_mp.index_select(0, valid_pos_t)).norm(dim=-1).detach().cpu().numpy()
+        post_by_prev_np = is_consec_prev_np & prev_last_is_post[valid_pos_np] & (diff_prev_mp_np > 1e-2)
+        post_by_start_np = (prev_t_np < 0) & chunk_split_t_np
+        post_by_next_np = np.zeros((int(valid_pos_np.size),), dtype=np.bool_)
         if t + 1 < window_len:
             next_valid = valid_mask[valid_cids_np, t + 1]
             next_consec = next_valid & (turns_t_np != 0) & (turn_numbers[valid_cids_np, t + 1] == (turns_t_np + 1))
@@ -4511,33 +4552,31 @@ def unroll_bptt_chunk_minibatch(
                 ).to(dev)
                 next_mp_f = mp.index_select(0, next_anc_t).float()
                 cur_mp_f = anc_mp_all[torch.from_numpy(nc_idx).to(dev)]
-                # Only treat as subsampled post-only when stored mp is non-zero, matches next turn's anchor,
-                # and (for active turns) has no internal pre->post split within this turn.
-                eq_next = ((cur_mp_f - next_mp_f).norm(dim=-1) <= 1e-2) & (cur_mp_f.norm(dim=-1) > 1e-2)
-                eq_next_np = eq_next.detach().cpu().numpy()
-                if bool(np.any(eq_next_np)):
-                    for k_loc in np.flatnonzero(eq_next_np).tolist():
-                        j_v = int(nc_idx[k_loc])
-                        cid_j = int(valid_cids_np[j_v])
-                        os_j = int(turn_dec_offsets[cid_j, t, 0])
-                        oe_j = int(turn_dec_offsets[cid_j, t, 1])
-                        has_internal_split = False
-                        if oe_j - os_j > 1:
-                            decs_j_t = torch.from_numpy(turn_dec_indices[os_j:oe_j].astype(np.int64, copy=False)).to(dev)
-                            mp_j = mp.index_select(0, decs_j_t).float()
-                            has_internal_split = bool(((mp_j - mp_j[0:1]).norm(dim=-1).max().item()) > 1e-2)
-                        if not has_internal_split:
-                            post_only_local_np[j_v] = True
-        if bool(np.any(post_only_local_np)):
-            po_local = np.flatnonzero(post_only_local_np)
-            po_pos_t = torch.from_numpy(valid_pos_np[po_local].astype(np.int64, copy=False)).to(dev)
-            po_anc_t = anc_dec_t_all[torch.from_numpy(po_local).to(dev)]
-            po_mem_t = mp.index_select(0, po_anc_t).detach().to(dtype=mem_state.dtype)
-            mem_state = mem_state.index_copy(0, po_pos_t, po_mem_t)
-            mem_gap_resync_cnt += int(po_local.size)
+                eq_next_np = ((cur_mp_f - next_mp_f).norm(dim=-1) <= 1e-2).detach().cpu().numpy()
+                post_by_next_np[nc_idx] = eq_next_np
+
+        post_only_local_np = (
+            (turns_t_np != 0)
+            & (~has_split_t_np)
+            & (anc_mp_norm_np > 1e-2)
+            & (post_by_prev_np | post_by_next_np | post_by_start_np)
+        )
+        # Subcase B1 (ready): mem_state was just initialized/resynced to mp[anc] = M_t (do NOT advance again).
+        # Subcase B2 (advance): consecutive turn entering with live M_{t-1} -> advance to M_t FIRST!
+        post_only_ready_np = post_only_local_np & ((prev_t_np < 0) | is_gap_local_np)
+        post_only_advance_np = post_only_local_np & (~post_only_ready_np)
+        if bool(np.any(post_only_ready_np)):
+            po_r_local = np.flatnonzero(post_only_ready_np)
+            po_r_pos_t = torch.from_numpy(valid_pos_np[po_r_local].astype(np.int64, copy=False)).to(dev)
+            po_r_anc_t = anc_dec_t_all[torch.from_numpy(po_r_local).to(dev)]
+            po_r_mem_t = mp.index_select(0, po_r_anc_t).detach().to(dtype=mem_state.dtype)
+            mem_state = mem_state.index_copy(0, po_r_pos_t, po_r_mem_t)
+            mem_gap_resync_cnt += int(po_r_local.size)
 
         if t < burn_in:
-            step_local = np.flatnonzero(~post_only_local_np)
+            # Advance M_{t-1} -> M_t on normal turns AND consecutive post_only_advance turns;
+            # skip only post_only_ready (already at M_t) and turn0_nocommit (C++ kept M=0).
+            step_local = np.flatnonzero((~post_only_ready_np) & (~turn0_nocommit_local_np))
             if step_local.size > 0:
                 step_pos_t = torch.from_numpy(valid_pos_np[step_local].astype(np.int64, copy=False)).to(dev)
                 anc_dec_t = anc_dec_t_all[torch.from_numpy(step_local).to(dev)]
@@ -4566,18 +4605,65 @@ def unroll_bptt_chunk_minibatch(
                     mem_state = mem_next_det
                 else:
                     mem_state = mem_state.index_copy(0, step_pos_t, mem_next_det)
+            prev_last_is_post[valid_pos_np] = has_split_t_np | post_only_local_np | turn0_nocommit_local_np
+            prev_last_mp = prev_last_mp.index_copy(0, valid_pos_t, mp.index_select(0, last_dec_t_all).float())
             continue
 
-        # Active BPTT turn (t >= burn_in): split into Phase 1 (pre-reencode rows with M_{t-1},
-        # plus any post-only resynced turns) -> advance mem_state = M_t (autograd ATTACHED!) ->
-        # Phase 2 (mid-turn post-reencode rows with live M_t, matching C++ EncodeWorldWithScratch 1:1!).
+        # Active BPTT turn (t >= burn_in):
+        # Phase 0: For consecutive post-only turns (entering with M_{t-1}), advance mem_state = M_t
+        # BEFORE scoring so every decision on turn t reads live M_t with autograd ATTACHED!
+        if bool(np.any(post_only_advance_np)):
+            po_a_local = np.flatnonzero(post_only_advance_np)
+            po_a_pos_t = torch.from_numpy(valid_pos_np[po_a_local].astype(np.int64, copy=False)).to(dev)
+            po_a_anc_t = anc_dec_t_all[torch.from_numpy(po_a_local).to(dev)]
+            po_a_wrel = _unpack_rel_slice(wrel_p.index_select(0, po_a_anc_t), l_active_mb)
+            po_a_ppo = (
+                plan_probs_override_t.index_select(0, po_a_anc_t)
+                if plan_probs_override_t is not None
+                else None
+            )
+            with autocast_ctx_fn(dev, use_bf16):
+                if freeze_backbone:
+                    with torch.no_grad():
+                        _, po_a_mn, _ = model.encode_world(
+                            wf.index_select(0, po_a_anc_t)[:, :l_active_mb],
+                            wt.index_select(0, po_a_anc_t)[:, :l_active_mb],
+                            wm.index_select(0, po_a_anc_t)[:, :l_active_mb],
+                            wqr.index_select(0, po_a_anc_t)[:, :l_active_mb],
+                            world_rel=po_a_wrel,
+                            mem_prev=mem_state.index_select(0, po_a_pos_t),
+                            map_w=map_w,
+                            plan_probs_override=po_a_ppo,
+                            use_sdpa=True,
+                        )
+                else:
+                    _, po_a_mn, _ = model.encode_world(
+                        wf.index_select(0, po_a_anc_t)[:, :l_active_mb],
+                        wt.index_select(0, po_a_anc_t)[:, :l_active_mb],
+                        wm.index_select(0, po_a_anc_t)[:, :l_active_mb],
+                        wqr.index_select(0, po_a_anc_t)[:, :l_active_mb],
+                        world_rel=po_a_wrel,
+                        mem_prev=mem_state.index_select(0, po_a_pos_t),
+                        map_w=map_w,
+                        plan_probs_override=po_a_ppo,
+                        use_sdpa=True,
+                    )
+            po_a_mn_cast = po_a_mn.to(dtype=mem_state.dtype)
+            if int(po_a_pos_t.shape[0]) == b_c:
+                mem_state = po_a_mn_cast
+            else:
+                mem_state = mem_state.index_copy(0, po_a_pos_t, po_a_mn_cast)
+
+        # Phase 1 (pre-reencode rows with M_{t-1}, plus turn0_nocommit rows with 0) ->
+        # advance mem_state = M_t (autograd ATTACHED!) ->
+        # Phase 2 (mid-turn post-reencode rows + ALL rows of post_only turns with live M_t!).
         off_s_t = turn_dec_offsets[valid_cids_np, t, 0]
         off_e_t = turn_dec_offsets[valid_cids_np, t, 1]
         cnt_t = off_e_t - off_s_t
-        if bool(np.all(cnt_t == 1)):
-            pre_dec_idx_t = anc_dec_t_all
-            pre_chunk_pos_t = valid_pos_t
-            adv_local = np.flatnonzero(~post_only_local_np)
+        if bool(np.all(cnt_t == 1)) and (not bool(np.any(post_only_local_np))):
+            pre_dec_idx_t: Optional[Any] = anc_dec_t_all
+            pre_chunk_pos_t: Optional[Any] = valid_pos_t
+            adv_local = np.flatnonzero((~post_only_local_np) & (~turn0_nocommit_local_np))
             adv_pos_t = torch.from_numpy(valid_pos_np[adv_local].astype(np.int64, copy=False)).to(dev)
             adv_flat_t = torch.from_numpy(adv_local.astype(np.int64, copy=False)).to(dev)
             post_dec_idx_t: Optional[Any] = None
@@ -4587,6 +4673,7 @@ def unroll_bptt_chunk_minibatch(
             cpos_slices: List[np.ndarray] = []
             anc_rep_slices: List[np.ndarray] = []
             t0_rep_slices: List[np.ndarray] = []
+            po_rep_slices: List[np.ndarray] = []
             anc_flat_all: List[int] = []
             flat_off = 0
             for j_v, (pos_i, os_i, oe_i) in enumerate(zip(valid_pos_np.tolist(), off_s_t.tolist(), off_e_t.tolist())):
@@ -4596,42 +4683,49 @@ def unroll_bptt_chunk_minibatch(
                 cpos_slices.append(np.full((c_i,), pos_i, dtype=np.int64))
                 anc_rep_slices.append(np.full((c_i,), int(decs_j[0]), dtype=np.int64))
                 t0_rep_slices.append(np.full((c_i,), bool(int(turns_t_np[j_v]) == 0), dtype=np.bool_))
+                po_rep_slices.append(np.full((c_i,), bool(post_only_local_np[j_v]), dtype=np.bool_))
                 anc_flat_all.append(flat_off)
                 flat_off += c_i
             all_dec_t = torch.from_numpy(np.concatenate(all_slices, axis=0).astype(np.int64, copy=False)).to(dev)
             all_cpos_t = torch.from_numpy(np.concatenate(cpos_slices, axis=0).astype(np.int64, copy=False)).to(dev)
             all_anc_t = torch.from_numpy(np.concatenate(anc_rep_slices, axis=0).astype(np.int64, copy=False)).to(dev)
             all_t0_t = torch.from_numpy(np.concatenate(t0_rep_slices, axis=0).astype(np.bool_, copy=False)).to(dev)
+            all_po_t = torch.from_numpy(np.concatenate(po_rep_slices, axis=0).astype(np.bool_, copy=False)).to(dev)
             # Vectorized single-kernel pre vs post-reencode classification on device (0 per-chunk syncs!)
-            # On turn == 0, C++ always resets pre-reencode memory to exact zeros (never trust corrupted mp[anc] on turn 0!).
             anc_ref_mp = torch.where(
                 all_t0_t.unsqueeze(-1),
                 torch.zeros((int(all_dec_t.shape[0]), d_mem), device=dev, dtype=torch.float32),
                 mp.index_select(0, all_anc_t).float(),
             )
             mp_diff_norm = (mp.index_select(0, all_dec_t).float() - anc_ref_mp).norm(dim=-1)
-            is_post_t = mp_diff_norm > 1e-2
-            # Turn anchors (first decision of each turn) are ALWAYS Phase-1 pre-reencode (even if mp[anc] is corrupted on turn 0!)
-            if anc_flat_all:
-                is_post_t[torch.tensor(anc_flat_all, dtype=torch.long, device=dev)] = False
+            is_post_t = (mp_diff_norm > 1e-2) | all_po_t
+            # Turn anchors of non-post-only turns are ALWAYS Phase-1 pre-reencode
+            non_po_anc_flats = [anc_flat_all[j_v] for j_v in range(len(anc_flat_all)) if not bool(post_only_local_np[j_v])]
+            if non_po_anc_flats:
+                is_post_t[torch.tensor(non_po_anc_flats, dtype=torch.long, device=dev)] = False
             if bool(is_post_t.any().item()):
                 is_pre_t = ~is_post_t
-                pre_pos_in_all = torch.nonzero(is_pre_t, as_tuple=False).reshape(-1)
                 post_pos_in_all = torch.nonzero(is_post_t, as_tuple=False).reshape(-1)
-                pre_dec_idx_t = all_dec_t.index_select(0, pre_pos_in_all)
-                pre_chunk_pos_t = all_cpos_t.index_select(0, pre_pos_in_all)
                 post_dec_idx_t = all_dec_t.index_select(0, post_pos_in_all)
                 post_chunk_pos_t = all_cpos_t.index_select(0, post_pos_in_all)
-                # Map each chunk's anchor position (always pre-reencode since mp[anc]==mp[anc]) into pre_dec_idx_t
-                pre_rank_map = torch.cumsum(is_pre_t.long(), dim=0) - 1
-                adv_local = np.flatnonzero(~post_only_local_np)
-                adv_pos_t = torch.from_numpy(valid_pos_np[adv_local].astype(np.int64, copy=False)).to(dev)
-                anc_orig_adv = torch.tensor([anc_flat_all[int(k)] for k in adv_local.tolist()], dtype=torch.long, device=dev)
-                adv_flat_t = pre_rank_map.index_select(0, anc_orig_adv)
+                if bool(is_pre_t.any().item()):
+                    pre_pos_in_all = torch.nonzero(is_pre_t, as_tuple=False).reshape(-1)
+                    pre_dec_idx_t = all_dec_t.index_select(0, pre_pos_in_all)
+                    pre_chunk_pos_t = all_cpos_t.index_select(0, pre_pos_in_all)
+                    pre_rank_map = torch.cumsum(is_pre_t.long(), dim=0) - 1
+                    adv_local = np.flatnonzero((~post_only_local_np) & (~turn0_nocommit_local_np))
+                    adv_pos_t = torch.from_numpy(valid_pos_np[adv_local].astype(np.int64, copy=False)).to(dev)
+                    anc_orig_adv = torch.tensor([anc_flat_all[int(k)] for k in adv_local.tolist()], dtype=torch.long, device=dev)
+                    adv_flat_t = pre_rank_map.index_select(0, anc_orig_adv)
+                else:
+                    pre_dec_idx_t = None
+                    pre_chunk_pos_t = None
+                    adv_pos_t = torch.zeros((0,), dtype=torch.long, device=dev)
+                    adv_flat_t = torch.zeros((0,), dtype=torch.long, device=dev)
             else:
                 pre_dec_idx_t = all_dec_t
                 pre_chunk_pos_t = all_cpos_t
-                adv_local = np.flatnonzero(~post_only_local_np)
+                adv_local = np.flatnonzero((~post_only_local_np) & (~turn0_nocommit_local_np))
                 adv_pos_t = torch.from_numpy(valid_pos_np[adv_local].astype(np.int64, copy=False)).to(dev)
                 adv_flat_t = torch.tensor([anc_flat_all[int(k)] for k in adv_local.tolist()], dtype=torch.long, device=dev)
                 post_dec_idx_t = None
@@ -4685,19 +4779,23 @@ def unroll_bptt_chunk_minibatch(
             return p_hw, p_mn, p_mem_in
 
         # Phase 1: pre-reencode decisions with M_{t-1}
-        _, mem_n_pre, _ = _run_world_phase(pre_dec_idx_t, pre_chunk_pos_t)
+        if pre_dec_idx_t is not None and pre_chunk_pos_t is not None and int(pre_dec_idx_t.shape[0]) > 0:
+            _, mem_n_pre, _ = _run_world_phase(pre_dec_idx_t, pre_chunk_pos_t)
 
-        # Advance turn-level mem_state ONCE per turn from turn-anchor decisions (autograd ATTACHED!)
-        if int(adv_pos_t.shape[0]) > 0:
-            mem_next_anchors = mem_n_pre.index_select(0, adv_flat_t).to(dtype=mem_state.dtype)
-            if int(adv_pos_t.shape[0]) == b_c:
-                mem_state = mem_next_anchors
-            else:
-                mem_state = mem_state.index_copy(0, adv_pos_t, mem_next_anchors)
+            # Advance turn-level mem_state ONCE per turn from turn-anchor decisions (autograd ATTACHED!)
+            if int(adv_pos_t.shape[0]) > 0:
+                mem_next_anchors = mem_n_pre.index_select(0, adv_flat_t).to(dtype=mem_state.dtype)
+                if int(adv_pos_t.shape[0]) == b_c:
+                    mem_state = mem_next_anchors
+                else:
+                    mem_state = mem_state.index_copy(0, adv_pos_t, mem_next_anchors)
 
-        # Phase 2: mid-turn post-reencode decisions with live M_t (autograd ATTACHED through mem_state!)
+        # Phase 2: mid-turn post-reencode + post-only decisions with live M_t (autograd ATTACHED through mem_state!)
         if post_dec_idx_t is not None and post_chunk_pos_t is not None and int(post_dec_idx_t.shape[0]) > 0:
             _run_world_phase(post_dec_idx_t, post_chunk_pos_t)
+
+        prev_last_is_post[valid_pos_np] = has_split_t_np | post_only_local_np | turn0_nocommit_local_np
+        prev_last_mp = prev_last_mp.index_copy(0, valid_pos_t, mp.index_select(0, last_dec_t_all).float())
 
     if mem_state_post_burn_in is None:
         mem_state_post_burn_in = mem_state.detach().float().clone()
