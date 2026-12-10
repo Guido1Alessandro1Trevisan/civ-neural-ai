@@ -270,27 +270,37 @@ def _build_stage1_prompts(
         )
         return (role1, p1), (role2, p2)
 
-    role1 = "Methodology, Targeted Curriculum & Reward Strategist"
-    role2 = "Independent Skeptic & Experimental Design Critic"
+    role1 = "Paradigm, Expert Iteration & Targeted Competency Strategist"
+    role2 = "Independent Skeptic & Experimental Control Critic"
     p1 = (
         f"You are Stage-1 Seat 1 ({role1}) of the CivRL Scientific Research Council.\n"
         f"LIVE CONTEXT:\n{context_summary}\n"
         f"LATEST CONSUMED BATCH DISTRIBUTION AUDIT:\n{audit_json}\n\n"
-        f"Propose the highest-value next controlled experiment (maximizing verified King->Emperor->Deity playing-strength "
-        f"gain per dollar across our 2 GPU tracks and 4,000+ vCPUs). Explicitly evaluate: "
-        f"(1) targeted curriculum scenario banks (1-5T tactical, 10-25T siege defense, 20-70T Apollo/SS conversion, counterfactual branching) "
-        f"vs Turn-0 PPO, (2) potential-based reward shaping / credit assignment, (3) consumed-batch diversity, "
-        f"(4) progressive evaluation scaling (36 screen -> 100+ dev eval; keep 900001..900036 sealed). "
-        f"Keep concise with falsifiable predictions.\n{EVIDENCE_TAXONOMY_RULES}"
+        f"PARADIGM DIRECTIVE: Turn-0 PPO has plateaued at 0-4% King wins and 0.49-0.60 K/D across 13 waves. "
+        f"Do NOT propose more Turn-0 PPO hyperparameter tweaks. Maximize verified King->Emperor->Deity playing-strength "
+        f"gain per dollar with the remaining budget by evaluating high-leverage paradigm shifts:\n"
+        f"  1. Diagnostic capacity test (<$2): overfit 100 isolated tactical combat positions with search-verified targets "
+        f"     to separate representation/observation bottlenecks from RL credit-assignment bottlenecks.\n"
+        f"  2. FoW-legal Counterfactual Search-Guided Expert Iteration / Supervised Policy Distillation: use our 4,212 CPU cores "
+        f"     + FCST save branching (4-8 legal continuations per saved state) to discover strictly better tactical/strategic actions "
+        f"     and distill them via supervised off-policy KL-regularized loss (NEVER stuffing off-policy targets into PPO!), "
+        f"     preserving 100% pure neural inference.\n"
+        f"  3. Short-horizon competency ladder: 1-5T tactical combat (focus fire, retreat, K/D>1.2), 10-25T siege defense, "
+        f"     20-70T Apollo/SS conversion — verify mastery in isolation before full-game transfer.\n"
+        f"  4. Checkpoint-lineage audit (check if w7pi05 carries pre-fix bug scars) + CleanRL-style minimal reference check "
+        f"     (avoid wholesale Ray/TorchRL rewrites unless a small PoC proves clear ROI).\n"
+        f"  5. Enforce STRICT single-variable controls (never confound curriculum share + learning rate in one arm).\n"
+        f"Keep concise with falsifiable predictions and budget-capped (<$15) proof-of-concept steps.\n{EVIDENCE_TAXONOMY_RULES}"
     )
     p2 = (
         f"You are Stage-1 Seat 2 ({role2}) of the CivRL Scientific Research Council.\n"
         f"LIVE CONTEXT:\n{context_summary}\n"
         f"LATEST CONSUMED BATCH DISTRIBUTION AUDIT:\n{audit_json}\n\n"
-        f"Independently challenge the lab's current assumptions, diagnose stagnation/negative transfer/sample-size limits, "
-        f"and design a competing falsifiable hypothesis and matched control experiment that could disprove the current trajectory. "
-        f"Check whether CPU compute is better spent on targeted scenarios, counterfactual branches, or larger evals vs full-game rollouts.\n"
-        f"{EVIDENCE_TAXONOMY_RULES}"
+        f"Independently challenge why King win rate remains 0-4% and K/D remains ~0.50-0.60 after 13 waves. "
+        f"Audit experimental isolation (flag any confounded multi-variable arms like changing siege_share + lr together), "
+        f"historical checkpoint contamination, pipeline profiling bottlenecks (simulation vs queue vs GPU wait), "
+        f"and whether short-horizon tactical mastery or search-guided distillation beats full-game PPO per dollar. "
+        f"Design a competing falsifiable hypothesis and clean single-variable control.\n{EVIDENCE_TAXONOMY_RULES}"
     )
     return (role1, p1), (role2, p2)
 
