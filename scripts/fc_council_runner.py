@@ -114,6 +114,35 @@ def audit_batch_distribution(npz_path: Path) -> Dict[str, Any]:
             if "official_outcome" in keys:
                 o_arr = np.asarray(z["official_outcome"], dtype=np.int64)
                 out["positive_outcome_row_share"] = round(float(np.mean(o_arr > 0)), 4)
+
+            # Enrich with sibling metrics.json (effective per-subsystem gradient contribution) & manifest.json (lag/retention)
+            met_p = p.parent / "metrics.json"
+            if met_p.is_file():
+                try:
+                    met = json.loads(met_p.read_text(encoding="utf-8"))
+                    for mk in ("sub_grad_norm_by_sub", "mem_gru_grad_norm", "val_sub_effective_sample_count", "val_max_sub_kl"):
+                        if mk in met:
+                            out[mk] = met[mk]
+                except Exception:
+                    pass
+            man_p = p.parent.parent / "manifest.json"
+            if man_p.is_file():
+                try:
+                    man = json.loads(man_p.read_text(encoding="utf-8"))
+                    hist = man.get("history") or []
+                    if hist:
+                        ex = (hist[-1].get("telemetry") or {}).get("extra") or {}
+                        for ek in (
+                            "max_policy_lag_observed",
+                            "stale_chunks_dropped",
+                            "unit_order_retention_rate",
+                            "unit_order_war_retention_rate",
+                            "unit_order_peace_retention_rate",
+                        ):
+                            if ek in ex:
+                                out[ek] = ex[ek]
+                except Exception:
+                    pass
             return out
     except Exception as exc:
         return {"ok": False, "error": f"{type(exc).__name__}:{exc}", "path": str(p)}
