@@ -11,13 +11,16 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import fc_council_runner as council  # noqa: E402
 import fc_director_supervisor as sup  # noqa: E402
 import fc_lab_memory as mem  # noqa: E402
+import numpy as np  # noqa: E402
 
 
 def _make_cfg(tmp_path: Path, **kw) -> sup.DirectorConfig:
     runs = tmp_path / "runs"
     runs.mkdir(parents=True, exist_ok=True)
+    kw.setdefault("enable_councils", False)
     return sup.DirectorConfig(repo_dir=tmp_path, runs_dir=runs, **kw)
 
 
@@ -132,7 +135,129 @@ def test_completed_wave_and_open_bug_trigger_once_and_rotate_audit(tmp_path: Pat
     # 4.5 hours later: rotating audit cursor MUST advance from 0 -> 1 automatically!
     t_later = t0 + 4.5 * 3600.0
     os.utime(act_dir / "manifest.json", (t_later - 10, t_later - 10))
+    mem.record_audit_coverage(
+        surface=sup.ROTATING_AUDIT_SURFACES[0],
+        council_kind="bug_hunting",
+        providers="claude,codex",
+        db_path=cfg.registry_db,
+    )
     r3 = sup.run_cycle(cfg, now_ts=t_later, provider_runner=ok_runner)
     assert r3["dispatched"] is True
     assert any("rotating_audit:1" in x for x in r3["reasons"])
     assert sup.ROTATING_AUDIT_SURFACES[1] in prompts_seen[-1]
+
+
+def test_two_stage_council_rotates_models_enforces_stage1_isolation_and_tracks_coverage(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    db = runs / "scientific_registry.db"
+    mem.init_db(db)
+
+    # Create a synthetic consumed training batch with heavy Prince & early-turn skew
+    bdir = runs / "online_rl" / "wave_test" / "iter_0001"
+    bdir.mkdir(parents=True)
+    npz_p = bdir / "batch.npz"
+    np.savez(
+        npz_p,
+        decision_id=np.arange(100, dtype=np.int64),
+        diff_id=np.array([0] * 75 + [1] * 25, dtype=np.uint8),
+        turn=np.array([20] * 60 + [150] * 30 + [260] * 10, dtype=np.int16),
+        sub_id=np.array([11] * 80 + [3] * 20, dtype=np.uint8),
+        world_len=np.array([64] * 70 + [128] * 30, dtype=np.int16),
+        episode_id=np.array([1] * 50 + [2] * 25 + [3] * 25, dtype=np.int64),
+        official_outcome=np.array([1] * 50 + [0] * 50, dtype=np.int8),
+    )
+
+    # 1. Verify multi-dimensional batch distribution auditor
+    audit = council.audit_batch_distribution(npz_p)
+    assert audit["ok"] is True
+    assert audit["diff_row_share"] == {"prince": 0.75, "king": 0.25}
+    assert audit["game_stage_share"]["early_t0_99"] == 0.6
+    assert audit["game_stage_share"]["late_t200_plus"] == 0.1
+    assert audit["top_subsystem_share"]["sub_11"] == 0.8
+    assert audit["ep_len_mean_by_diff"] == {"prince": 37.5, "king": 25.0}
+
+    # 2. Verify model rotation across cycles
+    assert council.select_rotated_pair(0) == ("claude", "codex")
+    assert council.select_rotated_pair(1) == ("codex", "claude")
+
+    # 3. Run Stage-1 independent + Stage-2 adversarial cross-examination (cycle 0 & cycle 1)
+    seen_calls: List[Tuple[str, str]] = []
+
+    def fake_agent(provider: str, prompt: str, _cwd: Path, _timeout: int) -> Tuple[bool, str, str]:
+        seen_calls.append((provider, prompt))
+        if "Stage-1 Seat 1" in prompt:
+            return True, provider, f"UNIQUE_SEAT1_FINDING_BY_{provider}"
+        if "Stage-1 Seat 2" in prompt:
+            return True, provider, f"UNIQUE_SEAT2_FINDING_BY_{provider}"
+        return True, provider, f"CROSS_EXAM_BY_{provider}"
+
+    d0 = council.run_two_stage_council(
+        kind="bug_hunting",
+        repo_dir=tmp_path,
+        runs_dir=runs,
+        registry_db=db,
+        cycle_idx=0,
+        context_summary="test cycle 0",
+        agent_runner=fake_agent,
+    )
+    assert d0["surface"] == council.BUG_AUDIT_SURFACES[0]
+    assert [s["requested_provider"] for s in d0["seats"]] == ["claude", "codex"]
+    assert d0["batch_distribution_audit"]["diff_row_share"]["prince"] == 0.75
+    assert Path(d0["report_path"]).is_file()
+
+    # Stage-1 prompts MUST NOT contain the sibling's finding; Stage-2 prompts MUST contain both!
+    s1_prompts = [p for _, p in seen_calls if "Stage-1 Seat" in p]
+    s2_prompts = [p for _, p in seen_calls if "Stage-2 Cross-Examiner" in p]
+    assert len(s1_prompts) == 2 and len(s2_prompts) == 2
+    assert all("UNIQUE_SEAT1_FINDING" not in p and "UNIQUE_SEAT2_FINDING" not in p for p in s1_prompts)
+    assert all("UNIQUE_SEAT1_FINDING_BY_claude" in p and "UNIQUE_SEAT2_FINDING_BY_codex" in p for p in s2_prompts)
+
+    # 4. Next cycle MUST automatically pick surface #1 (least recently audited) AND rotate models!
+    d1 = council.run_two_stage_council(
+        kind="bug_hunting",
+        repo_dir=tmp_path,
+        runs_dir=runs,
+        registry_db=db,
+        cycle_idx=1,
+        context_summary="test cycle 1",
+        agent_runner=fake_agent,
+    )
+    assert d1["surface"] == council.BUG_AUDIT_SURFACES[1]
+    assert [s["requested_provider"] for s in d1["seats"]] == ["codex", "claude"]
+
+
+def test_supervisor_runs_both_councils_and_injects_dossiers_into_director(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path, enable_councils=True, audit_interval_hours=2.0, min_dispatch_cooldown_sec=0.0)
+    assert cfg.runs_dir is not None and cfg.registry_db is not None
+    mem.init_db(cfg.registry_db)
+    fin_dir = cfg.runs_dir / "online_rl" / "wave10a"
+    fin_dir.mkdir(parents=True)
+    (fin_dir / "manifest.json").write_text(json.dumps({"lineage_id": "wave10a", "status": "completed", "iteration": 14}), encoding="utf-8")
+
+    councils_called: List[str] = []
+    director_prompts: List[str] = []
+
+    def fake_council(**kw):
+        councils_called.append(kw["kind"])
+        return {
+            "kind": kw["kind"],
+            "surface": kw.get("surface") or "research",
+            "report_path": f"/tmp/{kw['kind']}.json",
+            "seats": [{"seat": 1, "used_provider": "claude"}, {"seat": 2, "used_provider": "codex"}],
+            "batch_distribution_audit": {"ok": True},
+            "stage2_cross_exam": {"Seat 1": f"DISPROVED_CLAIM_{kw['kind']}"},
+        }
+
+    res = sup.run_cycle(
+        cfg,
+        now_ts=1_765_600_000.0,
+        provider_runner=lambda p, prompt, *_a: (director_prompts.append(prompt) or True, "ok"),
+        council_runner=fake_council,
+    )
+    assert res["dispatched"] is True
+    assert councils_called == ["bug_hunting", "scientific_research"]
+    assert "DISPROVED_CLAIM_bug_hunting" in director_prompts[0]
+    assert "DISPROVED_CLAIM_scientific_research" in director_prompts[0]
+    assert "NEVER accept Council consensus as proof" in director_prompts[0]
+

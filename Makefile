@@ -22,7 +22,7 @@ install:
 
 zero-torch-check:
 	$(PYTHON) -c "import sys; sys.modules['torch'] = None; sys.path.insert(0, 'src'); sys.path.insert(0, 'scripts'); \
-import fc_common, fc_fleet_catalog, fc_eval, fc_eval_fleet, fc_online_rl, fc_lab_coord, fc_controller_harness, fc_director_supervisor, run_arch_factorial_2x2; \
+import fc_common, fc_fleet_catalog, fc_eval, fc_eval_fleet, fc_online_rl, fc_lab_coord, fc_controller_harness, fc_council_runner, fc_director_supervisor, run_arch_factorial_2x2; \
 import civ_ai.civ5.eval.stats_ci, civ_ai.civ5.eval.run_manifest; \
 print('Zero-torch control plane & eval contract OK')"
 

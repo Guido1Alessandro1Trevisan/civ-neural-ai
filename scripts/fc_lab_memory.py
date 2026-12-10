@@ -41,7 +41,7 @@ def _resolve_db_path(db_path: Optional[Path] = None) -> Path:
         return Path(db_path)
     return get_default_db_path()
 
-VALID_TABLES = ("experiments", "bugs", "hypotheses")
+VALID_TABLES = ("experiments", "bugs", "hypotheses", "audit_coverage")
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS experiments (
@@ -86,10 +86,21 @@ CREATE TABLE IF NOT EXISTS hypotheses (
     evidence TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS audit_coverage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_utc TEXT NOT NULL,
+    surface TEXT NOT NULL,
+    council_kind TEXT NOT NULL DEFAULT 'bug_hunting',
+    providers TEXT NOT NULL DEFAULT '',
+    report_path TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT ''
+);
+
 CREATE INDEX IF NOT EXISTS idx_experiments_ts ON experiments (ts_utc DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_experiments_tag ON experiments (tag);
 CREATE INDEX IF NOT EXISTS idx_bugs_status_sev ON bugs (status, severity);
 CREATE INDEX IF NOT EXISTS idx_hypotheses_status ON hypotheses (status, program);
+CREATE INDEX IF NOT EXISTS idx_audit_coverage_surface ON audit_coverage (surface, ts_utc DESC);
 """
 
 # Confirmed Wave 5-8 bugs seeded into institutional memory on day 1.
@@ -317,6 +328,50 @@ def init_db(db_path: Optional[Path] = None) -> Path:
     with connect(p):
         pass
     return p
+
+
+def record_audit_coverage(
+    *,
+    surface: str,
+    council_kind: str = "bug_hunting",
+    providers: str = "",
+    report_path: str = "",
+    summary: str = "",
+    ts_utc: Optional[str] = None,
+    db_path: Optional[Path] = None,
+) -> int:
+    """Record a completed adversarial/research council audit for coverage tracking."""
+    eff_ts = ts_utc or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with connect(db_path) as conn:
+        cur = conn.execute(
+            "INSERT INTO audit_coverage (ts_utc, surface, council_kind, providers, report_path, summary) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (eff_ts, str(surface), str(council_kind), str(providers), str(report_path), str(summary)[:1200]),
+        )
+        return int(cur.lastrowid or 0)
+
+
+def pick_least_audited_surface(
+    surfaces: Sequence[str],
+    *,
+    council_kind: str = "bug_hunting",
+    db_path: Optional[Path] = None,
+) -> Tuple[str, Dict[str, str]]:
+    """Return `(least_recently_audited_surface, {surface: last_ts_utc})` so audits never starve any area."""
+    if not surfaces:
+        raise ValueError("surfaces must be non-empty")
+    last_seen: Dict[str, str] = {}
+    p = _resolve_db_path(db_path)
+    if p.is_file():
+        with connect(p) as conn:
+            for row in conn.execute(
+                "SELECT surface, MAX(ts_utc) AS last_ts FROM audit_coverage WHERE council_kind = ? GROUP BY surface",
+                (str(council_kind),),
+            ).fetchall():
+                last_seen[str(row["surface"])] = str(row["last_ts"] or "")
+    # Never-audited surfaces sort first (""), then oldest ISO-8601 timestamp, preserving catalog order on ties.
+    best = min(surfaces, key=lambda s: (last_seen.get(s, ""), surfaces.index(s)))
+    return best, last_seen
 
 
 def record_experiment(
