@@ -5040,6 +5040,8 @@ def build_remote_stream_actor_command(
     flush_decisions: int = DEFAULT_STREAM_FLUSH_DECISIONS,
     flush_sec: float = DEFAULT_STREAM_FLUSH_SEC,
     max_policy_lag: int = DEFAULT_MAX_POLICY_LAG,
+    scenario_bank_dir: str = "",
+    scenario_share: float = 0.0,
     save_sample_fct1: bool = False,
 ) -> str:
     """Build detached `nohup` SSH command launching persistent `fc_online_actor_worker.py --mode stream`."""
@@ -5049,6 +5051,11 @@ def build_remote_stream_actor_command(
     eng_env = build_engine_actor_env(prof, db_path=db_path, lua_path=lua_path)
     eng_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in eng_env.items())
     sample_flag = " --save-sample-fct1" if save_sample_fct1 else ""
+    scen_flag = (
+        f" --scenario-bank-dir {shlex.quote(str(scenario_bank_dir))} --scenario-share {float(scenario_share):.4g}"
+        if (str(scenario_bank_dir or "").strip() and float(scenario_share or 0.0) > 0.0)
+        else ""
+    )
     log_path = f"{out_dir}/actor.log"
     pid_path = f"{out_dir}/actor.pid"
     return (
@@ -5085,6 +5092,7 @@ def build_remote_stream_actor_command(
         f"--flush-decisions {int(flush_decisions)} "
         f"--flush-sec {float(flush_sec):.6g} "
         f"--max-policy-lag {int(max_policy_lag)}"
+        f"{scen_flag}"
         f"{sample_flag} "
         f"</dev/null >>{shlex.quote(log_path)} 2>&1 & "
         f'pid=$!; echo "$pid" > {shlex.quote(pid_path)}; sleep 0.3; kill -0 "$pid" && echo "$pid"'
@@ -5200,6 +5208,8 @@ class OnlineRLConfig:
     min_controller_free_bytes: int = DEFAULT_MIN_CONTROLLER_FREE_BYTES
     unit_keep_prob: Optional[float] = None
     micro_keep_prob: Optional[float] = None
+    scenario_bank_dir: str = ""
+    scenario_share: float = 0.0
 
     def __post_init__(self) -> None:
         if self.mode not in VALID_MODES:
@@ -5993,6 +6003,50 @@ class OnlineRLLineage:
             self._cpu_vm_cvfc_sha[vm_name] = local_sha
         return remote_cvfc
 
+    def _stage_scenario_bank_on_cpu_vm(self, ip: str, vm_name: str) -> str:
+        """Stage causal scenario bank (`bank.tar.gz`) once per CPU VM and return remote bank dir."""
+        loc_str = str(self.config.scenario_bank_dir or "").strip()
+        if not loc_str or float(self.config.scenario_share or 0.0) <= 0.0:
+            return ""
+        loc_dir = Path(loc_str)
+        if not (loc_dir / "manifest.json").is_file():
+            raise FileNotFoundError(f"Scenario bank manifest not found: {loc_dir / 'manifest.json'}")
+        rem_bank_dir = f"{self.config.remote_work_root}/{self._stream_run_namespace()}/scenario_bank"
+        if not self._enable_remote_staging:
+            return loc_str
+        tgz = loc_dir / "bank.tar.gz"
+        if not tgz.is_file():
+            tmp_tgz = loc_dir / f".bank_{os.getpid()}.tar.gz"
+            subprocess.run(
+                ["tar", "-czf", str(tmp_tgz), "-C", str(loc_dir), "manifest.json", "saves"],
+                check=True,
+                capture_output=True,
+                timeout=120.0,
+            )
+            os.replace(str(tmp_tgz), str(tgz))
+        mk = self.transfer_cmd_fn(
+            [*_ssh_base(ip), f"mkdir -p {shlex.quote(rem_bank_dir)}"],
+            capture_output=True,
+            text=True,
+            timeout=SSH_TIMEOUT_SEC,
+        )
+        if mk.returncode != 0:
+            raise RuntimeError(f"Failed preparing scenario_bank dir on {vm_name}: {(mk.stderr or mk.stdout)[:200]}")
+        rem_tgz = f"{rem_bank_dir}/._bank_{os.getpid()}.tar.gz"
+        _scp_to_vm(tgz, ip, rem_tgz, run_cmd_fn=self.transfer_cmd_fn, timeout=SCP_TIMEOUT_SEC)
+        unp = self.transfer_cmd_fn(
+            [
+                *_ssh_base(ip),
+                f"tar -xzf {shlex.quote(rem_tgz)} -C {shlex.quote(rem_bank_dir)} && rm -f {shlex.quote(rem_tgz)} && test -f {shlex.quote(rem_bank_dir)}/manifest.json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=SSH_TIMEOUT_SEC,
+        )
+        if unp.returncode != 0:
+            raise RuntimeError(f"Failed extracting scenario_bank on {vm_name}: {(unp.stderr or unp.stdout)[:200]}")
+        return rem_bank_dir
+
     def _ensure_cpu_vm_staged(
         self,
         ip: str,
@@ -6001,13 +6055,15 @@ class OnlineRLLineage:
         *,
         skip_checkpoint: bool = False,
     ) -> Tuple[str, str]:
-        """Ensure binary, worker bundle, and (in batch mode) `current_cvfc` are staged on a CPU VM."""
+        """Ensure binary, worker bundle, optional scenario bank, and (in batch mode) `current_cvfc` are staged on a CPU VM."""
         worker_script = f"{self.config.remote_work_root}/_worker/scripts/fc_online_actor_worker.py"
         with self._stage_lock:
             already_bootstrapped = vm_name in self._staged_cpu_vms
         if not already_bootstrapped:
             self._stage_binary_on_vm(ip, vm_name)
             worker_script = self._sync_worker_bundle_to_vm(ip, vm_name)
+            if str(self.config.scenario_bank_dir or "").strip() and float(self.config.scenario_share or 0.0) > 0.0:
+                self._stage_scenario_bank_on_cpu_vm(ip, vm_name)
             with self._stage_lock:
                 self._staged_cpu_vms.add(vm_name)
         if skip_checkpoint or self.config.actor_mode == "stream":
@@ -6566,6 +6622,13 @@ class OnlineRLLineage:
                     last_err = f"{vm_name}:stage_error:{type(exc).__name__}:{exc}"
                     continue
 
+                rem_scen_dir = (
+                    (f"{self.config.remote_work_root}/{self._stream_run_namespace()}/scenario_bank"
+                     if self._enable_remote_staging
+                     else str(self.config.scenario_bank_dir or "").strip())
+                    if (str(self.config.scenario_bank_dir or "").strip() and float(self.config.scenario_share or 0.0) > 0.0)
+                    else ""
+                )
                 remote_cmd = build_remote_stream_actor_command(
                     worker_script=worker_script,
                     binary=self.config.binary,
@@ -6573,6 +6636,8 @@ class OnlineRLLineage:
                     hot_reload_dir=paths["hot_reload_dir"],
                     out_dir=paths["stream_dir"],
                     stop_file=paths["stop_file"],
+                    scenario_bank_dir=rem_scen_dir,
+                    scenario_share=float(self.config.scenario_share or 0.0),
                     worker_cap=worker_cap,
                     mix_spec_json=mix_spec_json,
                     lineage_id=self.config.lineage_id,
@@ -9987,6 +10052,17 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Pass-through Sub-2/9/12 micro keep probability forwarded to remote actors (default: 0.25 on v26_space_conv_r6, 0.10 legacy)",
     )
+    parser.add_argument(
+        "--scenario-bank-dir",
+        default="",
+        help="Optional local causal scenario-bank directory (manifest.json + saves/) staged to CPU actors",
+    )
+    parser.add_argument(
+        "--scenario-share",
+        type=float,
+        default=0.0,
+        help="Fraction of CRN seed groups drawn from --scenario-bank-dir (0.0..0.95, default 0.0)",
+    )
 
 
 def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
@@ -10059,6 +10135,8 @@ def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
         min_controller_free_bytes=int(max(0.0, float(getattr(args, "min_free_disk_gb", DEFAULT_MIN_FREE_DISK_GB))) * (1024**3)),
         unit_keep_prob=(float(args.unit_keep_prob) if getattr(args, "unit_keep_prob", None) is not None else None),
         micro_keep_prob=(float(args.micro_keep_prob) if getattr(args, "micro_keep_prob", None) is not None else None),
+        scenario_bank_dir=str(getattr(args, "scenario_bank_dir", "") or "").strip(),
+        scenario_share=max(0.0, min(0.95, float(getattr(args, "scenario_share", 0.0) or 0.0))),
     )
 
 

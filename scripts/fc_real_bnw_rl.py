@@ -5433,10 +5433,26 @@ def cmd_train(args: argparse.Namespace) -> int:
         )
         raw_adv = gae_adv_t
         adv_mode = "decision_level_turn_gae"
+        # Exact truncation bootstrap for critic & CRN-GRPO targets (Playbook §3.3):
+        # Complete episodes (`done == True` on final row) keep exact realized `mc_returns_t` (preserving
+        # full-game train/val EV parity), while genuinely truncated scenario episodes (`done == False`
+        # on final row) use bootstrapped `_gae_ret_t` so surviving a truncated siege never corrupts critic targets!
+        dones_all_np = data["done"].astype(np.bool_, copy=False)
+        trunc_row_mask_np = np.zeros(len(ep_ids_np), dtype=np.bool_)
+        if len(ep_ids_np) > 0:
+            ep_bounds = np.flatnonzero(ep_ids_np[1:] != ep_ids_np[:-1]) + 1
+            ep_starts_b = np.concatenate(([0], ep_bounds))
+            ep_ends_b = np.concatenate((ep_bounds, [len(ep_ids_np)]))
+            for _es, _ee in zip(ep_starts_b, ep_ends_b):
+                if not bool(dones_all_np[_ee - 1]):
+                    trunc_row_mask_np[_es:_ee] = True
+        if bool(trunc_row_mask_np.any()):
+            trunc_mask_t = torch.from_numpy(trunc_row_mask_np).to(dev)
+            mc_returns_t = torch.where(trunc_mask_t, _gae_ret_t.to(mc_returns_t.dtype), mc_returns_t)
     else:
         raw_adv = mc_returns_t - old_val
         adv_mode = "legacy_mc_return"
-    # Always keep `ret = mc_returns_t` (realized discounted game outcome G_t) for CRN-GRPO & critic v_loss!
+    # Always keep `ret = mc_returns_t` (exact realized G_t on complete games; bootstrapped on truncated scenarios)
     ret = mc_returns_t
 
     # Pre-update critic EV against realized MC returns (train & held-out val) so every iteration

@@ -2845,6 +2845,101 @@ def test_bug28_lag1_backpressure_unblock_newest_first_and_diff_floor(tmp_path: P
     assert 'snap_tgz = self.work_dir / "gpu_code_snapshot.tar.gz"' in src
 
 
+def test_wave13_causal_scenario_bank_interleaving_and_truncated_reward_bootstrap(tmp_path: Path) -> None:
+    """Wave 13 scenario-bank contract:
+    1. `build_jobs_from_mix_spec` with `scenario_share=0.35` interleaves CRN-grouped scenario
+       jobs with strictly disjoint episode_ids and exact `load_save` + `horizon_turns`.
+    2. `compute_causal_deity_v4_turn_rewards(..., truncated=True)` does NOT dump full-game `r_tot`
+       onto the last turn of an alive truncated scenario, while still paying exact `-0.36` on `cap_loss_turn`.
+    3. `build_remote_stream_actor_command` forwards `--scenario-bank-dir` and `--scenario-share`.
+    """
+    import fc_online_actor_worker as worker
+
+    # 1. Scenario bank loading & CRN job interleaving
+    bdir = tmp_path / "siege_bank"
+    (bdir / "saves").mkdir(parents=True)
+    entries = []
+    for i in range(4):
+        sf = bdir / "saves" / f"s{i}.Civ5Save"
+        sf.write_bytes(b"CIV5SAVE")
+        entries.append(
+            {
+                "save_rel": f"saves/s{i}.Civ5Save",
+                "seed": 8500001 + i,
+                "difficulty": "king" if i < 3 else "emperor",
+                "map": "Pangaea.lua",
+                "save_turn": 100 + i * 10,
+                "horizon_turns": 40,
+            }
+        )
+    (bdir / "manifest.json").write_text(json.dumps({"entries": entries}), encoding="utf-8")
+    loaded = worker.load_scenario_bank_entries(bdir)
+    assert len(loaded) == 4
+
+    mix = {
+        "difficulty_weights": {"prince": 0.25, "king": 0.55, "emperor": 0.20, "deity": 0.0},
+        "map_weights": {"Pangaea": 0.33, "Continents": 0.33, "Archipelago": 0.34},
+        "peaceful_archipelago_share": 0.20,
+    }
+    jobs = worker.build_jobs_from_mix_spec(
+        mix,
+        total_games=40,
+        group_k=4,
+        seed_start=7600001,
+        turns=360,
+        scenario_entries=loaded,
+        scenario_share=0.35,
+    )
+    assert len(jobs) == 40
+    assert len({j["episode_id"] for j in jobs}) == 40, "All episode_ids must be strictly unique"
+    scen_jobs = [j for j in jobs if j.get("is_scenario")]
+    full_jobs = [j for j in jobs if not j.get("is_scenario")]
+    assert len(scen_jobs) == 16  # 4 of 10 seed groups * group_k=4
+    assert len(full_jobs) == 24
+    assert all(j["turns"] == 40 and str(j.get("load_save", "")).endswith(".Civ5Save") for j in scen_jobs)
+    assert all(j["turns"] == 360 and not j.get("load_save") for j in full_jobs)
+
+    # 2. Truncated scenario reward MUST NOT dump r_tot onto last_t (GAE bootstraps V(s_last)!)
+    turns = list(range(100, 141))
+    r_trunc = worker.compute_causal_deity_v4_turn_rewards(
+        turns,
+        r_tot=1.25,
+        cap_loss_turn=None,
+        reward_v6_event=True,
+        truncated=True,
+    )
+    assert abs(r_trunc[140]) < 0.05, f"Truncated episode must not dump r_tot onto last turn, got {r_trunc[140]}"
+
+    r_trunc_cap = worker.compute_causal_deity_v4_turn_rewards(
+        turns,
+        r_tot=-0.50,
+        cap_loss_turn=115,
+        reward_v6_event=True,
+        truncated=True,
+    )
+    assert r_trunc_cap[115] == pytest.approx(-0.36, abs=0.02)
+    assert abs(r_trunc_cap[140]) < 0.05
+
+    # 3. Remote command forwards scenario flags
+    cmd = online_rl.build_remote_stream_actor_command(
+        worker_script="/tmp/w.py",
+        binary="/home/guido/civ5-work/bin/civ5-headless-fc-pure-v26_varlen-avx2",
+        checkpoint="/tmp/latest.cvfc",
+        hot_reload_dir="/tmp/hr",
+        out_dir="/tmp/out",
+        stop_file="/tmp/stop",
+        worker_cap=8,
+        mix_spec_json="{}",
+        lineage_id="w13_scen",
+        iteration=1,
+        scenario_bank_dir="/tmp/scen_bank",
+        scenario_share=0.35,
+    )
+    assert "--scenario-bank-dir /tmp/scen_bank" in cmd
+    assert "--scenario-share 0.35" in cmd
+
+
+
 
 
 

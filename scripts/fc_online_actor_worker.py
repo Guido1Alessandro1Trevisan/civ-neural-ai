@@ -890,6 +890,7 @@ def compute_causal_deity_v4_turn_rewards(
     official_win: bool = False,
     reward_v6_event: Optional[bool] = None,
     gamma_turn: float = DEFAULT_GAMMA_TURN,
+    truncated: bool = False,
     diag_out: Optional[Dict[str, Any]] = None,
 ) -> Dict[int, float]:
     """Pure-Python strictly causal per-turn rewards summing to `r_tot` with ZERO future outcome leakage.
@@ -1001,7 +1002,7 @@ def compute_causal_deity_v4_turn_rewards(
             for ev_t, delta_v in src_deltas.items():
                 idx_ev = bisect.bisect_right(uniq_t, int(ev_t)) - 1
                 target_t = uniq_t[idx_ev] if idx_ev >= 0 else uniq_t[0]
-                if target_t < uniq_t[-1]:
+                if truncated or target_t < uniq_t[-1]:
                     event_turn_deltas[target_t] = event_turn_deltas.get(target_t, 0.0) + float(delta_v)
 
     turn_r: Dict[int, float] = {uniq_t[0]: float(event_turn_deltas.get(uniq_t[0], 0.0))}
@@ -1024,7 +1025,7 @@ def compute_causal_deity_v4_turn_rewards(
     bkr_step_pen = 0.0020 if r6_event else 0.0015
     hap_step_pen = 0.0009
 
-    for t_val in uniq_t[1:-1]:
+    for t_val in (uniq_t[1:] if truncated else uniq_t[1:-1]):
         r_t = float(event_turn_deltas.get(t_val, 0.0))
         row = rows_by_t.get(t_val)
         cap_intact_t = (cap_pen_turn is None) or (t_val < cap_pen_turn)
@@ -1066,8 +1067,9 @@ def compute_causal_deity_v4_turn_rewards(
         turn_r[t_val] = float(r_t)
         prev_t = t_val
 
-    sum_inter = sum(turn_r[t_val] for t_val in uniq_t[:-1])
-    turn_r[uniq_t[-1]] = float(r_tot - sum_inter)
+    if not truncated:
+        sum_inter = sum(turn_r[t_val] for t_val in uniq_t[:-1])
+        turn_r[uniq_t[-1]] = float(r_tot - sum_inter)
     if diag_out is not None:
         diag_out["space_tech_shaping"] = float(st_total_paid)
         diag_out["combat_kd_shaping"] = float(kd_total_paid)
@@ -1693,6 +1695,39 @@ def _canonical_map_lua(name: str) -> str:
     return MAP_NAME_TO_LUA.get(s.lower(), "Archipelago.lua")
 
 
+def load_scenario_bank_entries(bank_dir: Optional[Union[str, Path]]) -> List[Dict[str, Any]]:
+    """Load strictly causal scenario-bank entries from `<bank_dir>/manifest.json`."""
+    if not bank_dir:
+        return []
+    bdir = Path(bank_dir)
+    man_p = bdir / "manifest.json"
+    if not man_p.is_file():
+        return []
+    raw = json.loads(man_p.read_text(encoding="utf-8"))
+    out: List[Dict[str, Any]] = []
+    for item in raw.get("entries") or []:
+        rel = str(item.get("save_rel") or "").strip()
+        if not rel:
+            continue
+        sp = bdir / rel
+        if not sp.is_file():
+            continue
+        diff = str(item.get("difficulty", "king") or "king").strip().lower()
+        if diff not in DIFF_TO_ID:
+            diff = "king"
+        out.append(
+            {
+                "load_save": str(sp),
+                "difficulty": diff,
+                "map": _canonical_map_lua(str(item.get("map", "Pangaea.lua") or "Pangaea.lua")),
+                "save_turn": int(item.get("save_turn", 60) or 60),
+                "horizon_turns": max(1, int(item.get("horizon_turns", 40) or 40)),
+                "bank_seed": int(item.get("seed", 0) or 0),
+            }
+        )
+    return out
+
+
 def build_jobs_from_mix_spec(
     mix_spec: Mapping[str, Any],
     *,
@@ -1702,6 +1737,9 @@ def build_jobs_from_mix_spec(
     turns: int = 360,
     temp: float = 0.25,
     temp_schedule: Optional[Sequence[float]] = None,
+    scenario_entries: Optional[Sequence[Mapping[str, Any]]] = None,
+    scenario_share: float = 0.0,
+    scenario_cursor: int = 0,
 ) -> List[Dict[str, Any]]:
     """Expand a `CurriculumMix` JSON spec into deterministic CRN game jobs with disjoint seeds."""
     k = max(1, int(group_k))
@@ -1844,10 +1882,37 @@ def build_jobs_from_mix_spec(
             eff_temps = [float(temp)]
 
     jobs: List[Dict[str, Any]] = []
+    scen_list = list(scenario_entries or [])
+    eff_scen_share = max(0.0, min(0.95, float(scenario_share or 0.0))) if scen_list else 0.0
+    n_scen_seeds = int(round(len(seed_plan) * eff_scen_share)) if eff_scen_share > 0.0 else 0
+    if eff_scen_share > 0.0 and n_scen_seeds == 0 and len(seed_plan) > 0:
+        n_scen_seeds = 1
+    scen_slots: set[int] = set()
+    if n_scen_seeds > 0 and len(seed_plan) > 0:
+        for i_sc in range(n_scen_seeds):
+            slot = int(math.floor((i_sc + 0.5) * len(seed_plan) / float(n_scen_seeds)))
+            slot = max(0, min(len(seed_plan) - 1, slot))
+            while slot in scen_slots and slot + 1 < len(seed_plan):
+                slot += 1
+            scen_slots.add(slot)
+    scen_idx = int(scenario_cursor)
+
     for idx_s, (diff, map_lua, is_anchor) in enumerate(seed_plan):
         seed = validate_online_seed(int(seed_start) + idx_s)
+        is_scen = idx_s in scen_slots and bool(scen_list)
+        scen_entry: Optional[Mapping[str, Any]] = None
+        if is_scen:
+            scen_entry = scen_list[scen_idx % len(scen_list)]
+            scen_idx += 1
+            diff = str(scen_entry.get("difficulty", diff) or diff).strip().lower()
+            if diff not in DIFF_TO_ID:
+                diff = "king"
+            map_lua = _canonical_map_lua(str(scen_entry.get("map", map_lua) or map_lua))
+            is_anchor = False
         did = DIFF_TO_ID[diff]
         oh = DIFF_HANDICAP[diff]
+        job_turns = int(scen_entry["horizon_turns"]) if is_scen and scen_entry is not None else int(turns)
+        load_save_p = str(scen_entry["load_save"]) if is_scen and scen_entry is not None else ""
         for rep in range(k):
             eff_t = eff_temps[rep % len(eff_temps)]
             fc_seed = (
@@ -1856,21 +1921,24 @@ def build_jobs_from_mix_spec(
                 ^ ((did + 1) * 131)
             ) & 0xFFFFFFFFFFFFFFFF
             ep_id = (did * 100_000_000 + seed) * 100 + rep
-            jobs.append(
-                {
-                    "seed": seed,
-                    "rep": rep,
-                    "difficulty": diff,
-                    "diff_id": did,
-                    "opp_handicap": oh,
-                    "map": map_lua,
-                    "peaceful_anchor": bool(is_anchor),
-                    "turns": int(turns),
-                    "temp": float(eff_t),
-                    "fc_seed": int(fc_seed),
-                    "episode_id": int(ep_id),
-                }
-            )
+            job_rec: Dict[str, Any] = {
+                "seed": seed,
+                "rep": rep,
+                "difficulty": diff,
+                "diff_id": did,
+                "opp_handicap": oh,
+                "map": map_lua,
+                "peaceful_anchor": bool(is_anchor),
+                "turns": job_turns,
+                "temp": float(eff_t),
+                "fc_seed": int(fc_seed),
+                "episode_id": int(ep_id),
+                "is_scenario": bool(is_scen),
+            }
+            if load_save_p:
+                job_rec["load_save"] = load_save_p
+                job_rec["save_turn"] = int(scen_entry.get("save_turn", 0) or 0) if scen_entry is not None else 0
+            jobs.append(job_rec)
     return jobs
 
 
@@ -2169,6 +2237,9 @@ def run_one_game_job(
             "--wars",
             str(wars),
         ]
+        load_save_path = str(job.get("load_save") or "").strip()
+        if load_save_path:
+            cmd.extend(["--load-save", load_save_path])
         stdout_tail = ""
         stderr_tail = ""
         try:
@@ -2344,6 +2415,9 @@ def run_one_game_job(
                 for idx_r, t_i in enumerate(rec_turns):
                     last_idx_for_t[t_i] = idx_r
 
+                is_scenario_ep = bool(job.get("is_scenario", False) or str(job.get("load_save") or "").strip())
+                is_truncated_ep = bool(is_scenario_ep and term_alive and not bool(e_info.get("official_ended", False)))
+
                 turn_r_by_t = compute_causal_deity_v4_turn_rewards(
                     uniq_t,
                     r_tot,
@@ -2356,6 +2430,7 @@ def run_one_game_job(
                     official_win=official_win,
                     reward_v6_event=eff_r6,
                     gamma_turn=float(gamma_turn),
+                    truncated=is_truncated_ep,
                     diag_out=turn_r_diag,
                 )
 
@@ -2378,7 +2453,9 @@ def run_one_game_job(
                     sub_key = SUBSYSTEM_NAMES.get(sid_i, f"SUB_{sid_i}")
                     sub_counts[sub_key] = sub_counts.get(sub_key, 0) + 1
                     rec["turn_reward"] = float(turn_r_by_t[t_i]) if idx_r == last_idx_for_t[t_i] else 0.0
-                    rec["done"] = bool(t_i == last_t)
+                    # Exact termination vs truncation (Playbook §3.3): truncated scenario rollouts
+                    # ending alive keep done=False so GAE bootstraps with V(s_last)!
+                    rec["done"] = False if is_truncated_ep else bool(t_i == last_t)
                     rec["episode_id"] = ep_id
                     rec["ret"] = float(g_by_t[t_i])
                     rec["diff_id"] = did_i
@@ -2964,6 +3041,8 @@ def run_streaming_actor(
     min_free_disk_bytes: int = DEFAULT_MIN_WORKER_FREE_BYTES,
     backpressure_sleep_sec: float = 0.5,
     max_games: int = 0,
+    scenario_bank_dir: Optional[Union[str, Path]] = None,
+    scenario_share: float = 0.0,
     enforce_physical_cap: bool = True,
     game_runner_fn: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
@@ -3084,6 +3163,9 @@ def run_streaming_actor(
 
     wave_seeds = max(4, min(32, math.ceil(worker_cap / float(eff_group_k)) + 2))
     pending_jobs: List[Dict[str, Any]] = []
+    scenario_entries = load_scenario_bank_entries(scenario_bank_dir)
+    eff_scenario_share = max(0.0, min(0.95, float(scenario_share or 0.0))) if scenario_entries else 0.0
+    scenario_cursor = int(vm_index) * 17
     sha_cache: Dict[str, Tuple[Tuple[int, int, int], str]] = {}
 
     # Completed games bucketed by policy_iter so stale chunks never contaminate fresh weights
@@ -3128,7 +3210,7 @@ def run_streaming_actor(
             return 0
 
     def _refill_jobs(cur_mix: Mapping[str, Any]) -> None:
-        nonlocal next_seed, next_seed_idx
+        nonlocal next_seed, next_seed_idx, scenario_cursor
         n_wave_games = wave_seeds * eff_group_k
         if eff_max_games > 0:
             rem_games = max(1, eff_max_games - launched_games - len(pending_jobs))
@@ -3141,8 +3223,13 @@ def run_streaming_actor(
             turns=int(turns),
             temp=float(temp),
             temp_schedule=temp_schedule,
+            scenario_entries=scenario_entries,
+            scenario_share=eff_scenario_share,
+            scenario_cursor=scenario_cursor,
         )
         used_seeds = len({int(j["seed"]) for j in wave})
+        used_scen_seeds = len({int(j["seed"]) for j in wave if j.get("is_scenario")})
+        scenario_cursor += used_scen_seeds
         next_seed_idx += max(1, used_seeds)
         next_seed = validate_online_seed(vm_seed_base + next_seed_idx)
         _persist_cursor()
@@ -3598,6 +3685,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Sub-2/9/12 micro keep probability when peaceful (default: 0.25 on v26_space_conv_r6 with 1.00 during causal war/threat, 0.10 legacy)",
     )
     ap.add_argument("--engine-profile", choices=("auto", *VALID_ENGINE_PROFILES), default="auto")
+    ap.add_argument("--scenario-bank-dir", default="", help="Optional causal scenario-bank directory with manifest.json + saves/")
+    ap.add_argument("--scenario-share", type=float, default=0.0, help="Fraction of CRN seed groups drawn from --scenario-bank-dir (0.0..0.95)")
     ap.add_argument("--save-sample-fct1", action="store_true")
     return ap
 
@@ -3661,6 +3750,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_pending_bytes=int(args.max_pending_bytes),
             min_free_disk_bytes=int(args.min_free_disk_bytes),
             max_games=int(args.max_games),
+            scenario_bank_dir=(str(getattr(args, "scenario_bank_dir", "") or "").strip() or None),
+            scenario_share=float(getattr(args, "scenario_share", 0.0) or 0.0),
         )
         print(json.dumps(summary, separators=(",", ":")), flush=True)
         return 0
