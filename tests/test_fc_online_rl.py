@@ -3363,6 +3363,308 @@ def test_wave8_default_cpu_fleet_demotes_overbooked_duplicates_to_tail() -> None
     assert all(cnt <= 2 for cnt in n2_96_by_region.values())
 
 
+# ---------------------------------------------------------------------------
+# Council Lab Autonomy Fixes (Bugs 1-5)
+# ---------------------------------------------------------------------------
+
+
+def test_referee_audit_engine_hash_parity_and_unchecked_zero_eval_files(tmp_path: Path) -> None:
+    """Bug 1: `fc_referee_audit` checks `engine_hash` OR `engine_sha256`, and marks 0 eval files as `unchecked`."""
+    import fc_referee_audit as ref
+
+    # 1a. Zero eval files -> sealed_seeds_untouched == "unchecked" (never silently True) + WARN finding
+    res_empty = ref.run_referee_audit(tmp_path, diff_text="")
+    assert res_empty["exit_code"] == 0
+    assert res_empty["sections"]["sealed_and_eval"]["sealed_seeds_untouched"] == "unchecked"
+    assert res_empty["sections"]["sealed_and_eval"]["eval_files_checked"] == 0
+    assert any(f["code"] == "NO_EVAL_FILES_DISCOVERED" for f in res_empty["findings"])
+
+    # 1b. Paired eval using `engine_hash` (without `engine_sha256`) MUST catch mismatched challenger vs champion!
+    eval_f = tmp_path / "runs" / "virgin_test" / "eval_games.jsonl"
+    eval_f.parent.mkdir(parents=True, exist_ok=True)
+    eval_f.write_text(
+        "\n".join(
+            [
+                json.dumps({"arm": "challenger", "seed": 940001, "cp_leak": 0, "engine_hash": "hash_aaa111"}),
+                json.dumps({"arm": "champion", "seed": 940001, "cp_leak": 0, "engine_hash": "hash_bbb222"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    res_mismatch = ref.run_referee_audit(tmp_path, eval_jsonl_path=eval_f, diff_text="")
+    assert res_mismatch["exit_code"] == 2
+    assert any(f["code"] == "ENGINE_SHA_MISMATCH" for f in res_mismatch["hard_violations"])
+    assert res_mismatch["sections"]["sealed_and_eval"]["sealed_seeds_untouched"] is True
+
+
+def test_shared_budget_effective_spend_no_double_count_and_terminal_registry_record(tmp_path: Path) -> None:
+    """Bug 2: `effective_spend_usd` + `ts` avoids double-counting, and `finally:` writes 1 idempotent registry row."""
+    import fc_lab_memory
+
+    ledger = tmp_path / "lab_velocity_ledger.jsonl"
+    ledger.write_text(json.dumps({"compute_usd": 100.0}) + "\n", encoding="utf-8")
+    budget_state = tmp_path / "budget_state.json"
+
+    t0 = 1_765_000_000.0
+    clk = {"t": t0}
+
+    # Build a lineage with hourly burn rate $10/hr across two synthetic VMs
+    vm_a = online_rl.VMNode(name="civ5-rl-train-1", zone="us-central1-a", vcpus=128, hourly_usd=5.0, machine_type="n2d-highcpu-128")
+    vm_b = online_rl.VMNode(name="civ5-rl-train-2", zone="us-central1-a", vcpus=128, hourly_usd=5.0, machine_type="n2d-highcpu-128")
+    fleet = online_rl.SpotFleetManager(
+        owner="online_rl:budget_nodbl",
+        claims_dir=tmp_path / "claims",
+        vm_start_fn=lambda _vm: (True, "10.0.0.1", ""),
+        vm_stop_fn=lambda _vm: True,
+    )
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="budget_nodbl",
+        cpu_vms="0",
+        gpu_vm="",
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "candidates.jsonl",
+        ledger_path=ledger,
+        budget_state_path=budget_state,
+        work_dir=tmp_path / "work",
+        total_budget_usd=750.0,
+        budget_reserve_usd=20.0,
+        max_iterations=1,
+        dry_run=True,
+    )
+    lineage = online_rl.OnlineRLLineage(cfg, fleet=fleet, clock_fn=lambda: clk["t"])
+    fleet.active_cpu_vms[vm_a.name] = {"node": vm_a, "name": vm_a.name, "zone": vm_a.zone, "ip": "10.0.0.1", "worker_cap": 64}
+    fleet.active_cpu_vms[vm_b.name] = {"node": vm_b, "name": vm_b.name, "zone": vm_b.zone, "ip": "10.0.0.2", "worker_cap": 64}
+    lineage._last_spend_clock = t0
+
+    # Burn 2 hours ($20 local) BEFORE harness writes budget_state.json at t0 + 7200
+    clk["t"] = t0 + 7200.0
+    lineage._accrue_session_spend()
+    assert lineage.session_spend_usd == pytest.approx(20.0)
+
+    # Harness writes effective_spend_usd = $170 (100 ledger + 20 ours + 50 another wave) at ts = t0 + 7200
+    budget_state.write_text(
+        json.dumps({"effective_spend_usd": 170.0, "ts": t0 + 7200.0, "budget_halted": False}),
+        encoding="utf-8",
+    )
+    # Burn 12 more minutes ($2 local) AFTER ts
+    clk["t"] = t0 + 7920.0
+    lineage._accrue_session_spend()
+    assert lineage.session_spend_usd == pytest.approx(22.0)
+
+    st = lineage._check_budget()
+    assert st.shared_budget_spend_usd == pytest.approx(170.0)
+    # Total spend MUST be $170 + $2 uncovered = $172 (NOT $170 + $22 = $192 double-counted!)
+    assert st.total_spend_usd == pytest.approx(172.0, abs=1e-3)
+    assert st.remaining_usd == pytest.approx(578.0, abs=1e-3)
+    assert st.can_continue is True
+
+    # Run through `finally:` teardown and verify 1 idempotent terminal wave record in scientific_registry.db
+    res = lineage.run()
+    assert res["status"] == "completed"
+    reg_db = tmp_path / "scientific_registry.db"
+    assert reg_db.is_file()
+    rows = fc_lab_memory.query_recent("experiments", limit=10, db_path=reg_db)
+    assert len(rows) == 1
+    assert rows[0]["tag"] == "online_rl:budget_nodbl"
+    assert rows[0]["verdict"] == "COMPLETED"
+    assert rows[0]["cost_usd"] == pytest.approx(22.0, abs=1e-2)
+    assert "accepted_steps=" in rows[0]["notes"]
+
+    # Calling teardown recorder again MUST be idempotent (still 1 row)
+    lineage._terminal_experiment_recorded = False
+    lineage._record_terminal_experiment_once()
+    rows_after = fc_lab_memory.query_recent("experiments", limit=10, db_path=reg_db)
+    assert len(rows_after) == 1
+
+
+def test_streaming_stall_live_pid_restart_evict_backfill_and_fleet_halt(tmp_path: Path) -> None:
+    """Bug 3: Per-VM 0-chunk stall restarts then evicts, low active fleet backfills, and 20m fleet stall halts cleanly."""
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text("", encoding="utf-8")
+    pi0 = tmp_path / "pi_0000.cvfc"
+    pi0.write_bytes(b"PI0")
+
+    t0 = 1_765_100_000.0
+    clk = {"t": t0}
+    started_vms: List[str] = []
+    stopped_vms: List[str] = []
+
+    def mock_start(vm: online_rl.VMNode) -> Tuple[bool, str, str]:
+        started_vms.append(vm.name)
+        return True, f"10.0.0.{len(started_vms)}", ""
+
+    def mock_stop(vm: online_rl.VMNode) -> bool:
+        stopped_vms.append(vm.name)
+        return True
+
+    fleet = online_rl.SpotFleetManager(
+        owner="online_rl:stall_test",
+        claims_dir=tmp_path / "claims",
+        vm_start_fn=mock_start,
+        vm_stop_fn=mock_stop,
+    )
+    pid_counter = {"n": 1000}
+
+    def mock_ssh(cmd: List[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(str(c) for c in cmd)
+        if "fc_online_actor_worker.py" in joined or "nohup" in joined:
+            pid_counter["n"] += 1
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{pid_counter['n']}\n", stderr="")
+        if "kill -0" in joined:
+            return subprocess.CompletedProcess(cmd, 0, stdout="ALIVE\n", stderr="")
+        # Chunk listing returns 0 chunks (live PID producing 0 chunks)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="stall_test",
+        actor_mode="stream",
+        cpu_vms="4",
+        gpu_vm="",
+        init_cvfc=str(pi0),
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "candidates.jsonl",
+        ledger_path=ledger,
+        work_dir=tmp_path / "work",
+        min_decisions_per_update=10_000,
+        stream_poll_sec=0.01,
+        stream_collect_timeout_sec=3000.0,
+        stream_vm_stall_timeout_sec=900.0,
+        stream_fleet_stall_timeout_sec=1200.0,
+        max_iterations=3,
+    )
+    lineage = online_rl.OnlineRLLineage(
+        cfg,
+        fleet=fleet,
+        run_cmd_fn=mock_ssh,
+        enable_remote_staging=False,
+        sleep_fn=lambda _s: clk.__setitem__("t", clk["t"] + 310.0),
+        clock_fn=lambda: clk["t"],
+    )
+
+    # Acquire 4 initial VMs & start streaming actors
+    fleet.acquire_and_start_cpu_fleet(4, lineage._cpu_vm_pool)
+    assert len(fleet.active_cpu_vms) == 4
+    initial_4 = set(fleet.active_cpu_vms.keys())
+    lineage._start_streaming_actors(current_cvfc=pi0, policy_iter=0, check_liveness=False)
+    assert len(lineage._streaming_actors) == 4
+
+    # Simulate 20+ min with 0 chunks: at >15m workers restart, and at >=20m fleet halts with HALTED_STREAM_STALL
+    tel = lineage._collect_streaming_iteration_batch(1, lineage.curriculum.current_mix(), pi0)
+    assert lineage.status == "HALTED_STREAM_STALL"
+    assert tel.extra.get("fleet_stream_stalled") is True
+    assert len(tel.extra.get("stalled_restarted_vms", [])) >= 1
+
+    # Now test eviction + mid-run CPU backfill when active drops below max(4, target_vms // 2)
+    lineage.status = "running"
+    lineage.halt_reason = ""
+    victim = sorted(initial_4)[0]
+    lineage._vm_stall_restarts[victim] = 1  # already restarted once
+    lineage._vm_last_usable_chunk_ts[victim] = clk["t"] - 1000.0  # stalled >900s again
+    lineage._fleet_last_usable_decision_ts = clk["t"]
+    # Keep other 3 VMs fresh so only `victim` is evicted on this poll
+    for other in initial_4 - {victim}:
+        lineage._vm_last_usable_chunk_ts[other] = clk["t"]
+    lineage.config.stream_collect_timeout_sec = 1.0
+    tel2 = lineage._collect_streaming_iteration_batch(2, lineage.curriculum.current_mix(), pi0)
+    assert victim in tel2.extra.get("stalled_evicted_vms", [])
+    assert victim in stopped_vms
+    # Active dropped 4 -> 3 < max(4, 4 // 2) => mid-run backfill MUST have acquired a replacement VM!
+    assert len(tel2.extra.get("backfilled_vms", [])) >= 1
+    assert len(fleet.active_cpu_vms) == 4
+    assert victim not in fleet.active_cpu_vms
+
+    # Finally verify full `run()` exits cleanly through `finally:` teardown on HALTED_STREAM_STALL
+    lineage.config.stream_collect_timeout_sec = 3000.0
+    lineage._fleet_last_usable_decision_ts = None
+    res_halt = lineage.run()
+    assert res_halt["status"] == "HALTED_STREAM_STALL"
+    assert "fleet_stream_stall_no_usable_decisions" in res_halt["halt_reason"]
+    assert fleet.active_cpu_vms == {}
+
+
+def test_conftest_isolation_and_comparable_wave_stagnation(tmp_path: Path) -> None:
+    """Bug 4: Pytest isolates registry DB from production `runs/`, and stagnation scopes to comparable waves."""
+    import fc_lab_memory
+
+    # Autouse fixture in tests/conftest.py MUST redirect default DB away from repo runs/
+    prod_db = (online_rl.REPO_ROOT / "runs" / "scientific_registry.db").resolve()
+    assert fc_lab_memory.get_default_db_path().resolve() != prod_db
+    assert os.environ.get("CIV5_SCIENTIFIC_REGISTRY_DB")
+
+    db_path = tmp_path / "comparable_waves.db"
+    fc_lab_memory.init_db(db_path)
+
+    # Insert noise rows (verifier, challenger, test) + different difficulty cohorts
+    fc_lab_memory.record_experiment(
+        tag="continuous_verifier_offline", win_rate_pct=0.0, verdict="PASS",
+        ts_utc="2026-12-01T00:00:00Z", db_path=db_path,
+    )
+    fc_lab_memory.record_experiment(
+        tag="challenger", win_rate_pct=100.0, verdict="NO-PROMOTE",
+        config={"mode": "sealed", "difficulties": ["king"]},
+        ts_utc="2026-12-01T01:00:00Z", db_path=db_path,
+    )
+    fc_lab_memory.record_experiment(
+        tag="test_fake_run", win_rate_pct=100.0, verdict="NO-PROMOTE",
+        config={"mode": "sealed", "difficulties": ["king"]},
+        ts_utc="2026-12-01T02:00:00Z", db_path=db_path,
+    )
+    # Comparable production waves across DIFFERENT difficulties must NOT trigger false stagnation!
+    fc_lab_memory.record_experiment(
+        tag="wave_7_prince", win_rate_pct=75.0, verdict="PROMOTE",
+        config={"mode": "dev_ladder", "difficulties": ["prince"]},
+        ts_utc="2026-12-02T00:00:00Z", db_path=db_path,
+    )
+    fc_lab_memory.record_experiment(
+        tag="wave_8_king", win_rate_pct=20.0, verdict="NO-PROMOTE",
+        config={"mode": "sealed", "difficulties": ["king"]},
+        ts_utc="2026-12-03T00:00:00Z", db_path=db_path,
+    )
+    fc_lab_memory.record_experiment(
+        tag="wave_8_deity", win_rate_pct=5.0, verdict="NO-PROMOTE",
+        config={"mode": "sealed", "difficulties": ["deity"]},
+        ts_utc="2026-12-04T00:00:00Z", db_path=db_path,
+    )
+
+    plan_diff_cohorts = fc_lab_memory.propose_next_experiments(db_path)
+    assert plan_diff_cohorts["stagnation_detected"] is False
+    assert plan_diff_cohorts["consecutive_flat_waves"] == 0
+    assert plan_diff_cohorts["comparable_cohort"] == {"mode": "sealed", "difficulties": ["deity"], "n_waves": 1}
+
+    # Now add 2 more comparable sealed/deity waves with < +5pp lift -> MUST detect stagnation!
+    fc_lab_memory.record_experiment(
+        tag="wave_9_deity", win_rate_pct=6.0, verdict="NO-PROMOTE",
+        config={"mode": "sealed", "difficulties": ["deity"]},
+        ts_utc="2026-12-05T00:00:00Z", db_path=db_path,
+    )
+    fc_lab_memory.record_experiment(
+        tag="wave_10_deity", win_rate_pct=7.5, verdict="NO-PROMOTE",
+        config={"mode": "sealed", "difficulties": ["deity"]},
+        ts_utc="2026-12-06T00:00:00Z", db_path=db_path,
+    )
+    plan_stag = fc_lab_memory.propose_next_experiments(db_path)
+    assert plan_stag["stagnation_detected"] is True
+    assert plan_stag["consecutive_flat_waves"] == 2
+    assert plan_stag["comparable_cohort"] == {"mode": "sealed", "difficulties": ["deity"], "n_waves": 3}
+
+
+def test_continuous_verifier_repro_cmd_and_harness_repo_root() -> None:
+    """Bug 5: Verifier reproducer uses `--seeds 1 --seed-base {seed}` and harness derives `REPO_ROOT` dynamically."""
+    import fc_controller_harness as harness
+
+    verifier_src = (online_rl.REPO_ROOT / "scripts" / "fc_continuous_verifier.py").read_text(encoding="utf-8")
+    assert "--seeds 1 --seed-base {seed}" in verifier_src
+    assert "--seeds {seed}" not in verifier_src
+
+    expected_root = (online_rl.REPO_ROOT).resolve()
+    assert harness.REPO_ROOT.resolve() == expected_root
+    cfg = harness.HarnessConfig()
+    assert cfg.repo_dir.resolve() == expected_root
+    assert cfg.claims_dir.resolve() == (expected_root / "runs" / "claims").resolve()
+
+
+
 
 
 

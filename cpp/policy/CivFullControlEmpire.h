@@ -1193,9 +1193,15 @@ inline void RunResearch(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
         }
     }
 
-    // Phase 1B: Choose active research if none is currently queued.
-    if (pTechs->GetCurrentResearch() != NO_TECH) {
-        return;
+    // Phase 1B: Choose active research (or allow pure-neural mid-tech reconsideration under V26 on war or every 4 turns).
+    const TechTypes eCurTech = pTechs->GetCurrentResearch();
+    if (eCurTech != NO_TECH) {
+        const bool allowV26Reswitch =
+            empire_detail::IsV26SpaceConvEnabled() &&
+            (summary.num_major_wars > 0 || (turn % 4) == 0);
+        if (!allowV26Reswitch) {
+            return;
+        }
     }
 
     std::vector<Candidate> cands;
@@ -1274,7 +1280,9 @@ inline void RunResearch(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
     }
     const TechTypes eChosen = static_cast<TechTypes>(cands[static_cast<size_t>(chosenIdx)].id);
 
-    {
+    if (eCurTech != NO_TECH && eChosen == eCurTech) {
+        audit.RecordOrderExecution(ePlayer, SUB_RESEARCH, "Empire::SetResearch", true, turn);
+    } else {
         NeuralOrderScope scope(ePlayer, SUB_RESEARCH);
         kPlayer.clearResearchQueue();
         const bool pushed = kPlayer.pushResearch(eChosen, true);
@@ -1351,21 +1359,25 @@ inline void RunCityProduction(CvPlayer& kPlayer,
         const empire_detail::CityThreatInfo threat = empire_detail::ComputeCityFoWThreat(kPlayer, pCity, scanRad);
         const bool underThreat = (threat.visible_enemy_combat > 0);
         bool bEmergencyInterrupt = false;
+        bool bV26ReevalInterrupt = false;
+        UnitTypes eCurProdU = NO_UNIT;
+        BuildingTypes eCurProdB = NO_BUILDING;
+        ProjectTypes eCurProdP = NO_PROJECT;
         if (pCity->getOrderQueueLength() > 0 && !bIsProcess) {
+            eCurProdU = pCity->getProductionUnit();
+            eCurProdB = pCity->getProductionBuilding();
+            eCurProdP = pCity->getProductionProject();
+            const bool curIsSpaceship = (eCurProdU != NO_UNIT && GC.getUnitInfo(eCurProdU) != NULL &&
+                                         GC.getUnitInfo(eCurProdU)->GetSpaceshipProject() != NO_PROJECT) ||
+                                        (eCurProdP != NO_PROJECT && empire_detail::IsSpaceshipOrApolloProject(GC.getProjectInfo(eCurProdP)));
             // Pure-Neural Emergency Switch: when ANY visible war enemy OR credible border massing (>=3)
             // is present and queue length == 1, let the neural model freely decide whether to switch or stay!
             const bool anyThreatOrMassing = (threat.visible_enemy_combat >= 1 || threat.visible_border_massing >= 3);
             if (pCity->getOrderQueueLength() == 1 && anyThreatOrMassing) {
-                const UnitTypes eCurU = pCity->getProductionUnit();
-                const BuildingTypes eCurB = pCity->getProductionBuilding();
-                const ProjectTypes eCurP = pCity->getProductionProject();
-                const bool curIsMil = (eCurU != NO_UNIT && GC.getUnitInfo(eCurU) != NULL &&
-                                       (GC.getUnitInfo(eCurU)->GetCombat() > 0 || GC.getUnitInfo(eCurU)->GetRangedCombat() > 0));
-                const bool curIsDef = (eCurB != NO_BUILDING && GC.getBuildingInfo(eCurB) != NULL &&
-                                       (GC.getBuildingInfo(eCurB)->GetDefenseModifier() > 0 || GC.getBuildingInfo(eCurB)->GetExtraCityHitPoints() > 0));
-                const bool curIsSpaceship = (eCurU != NO_UNIT && GC.getUnitInfo(eCurU) != NULL &&
-                                             GC.getUnitInfo(eCurU)->GetSpaceshipProject() != NO_PROJECT) ||
-                                            (eCurP != NO_PROJECT && empire_detail::IsSpaceshipOrApolloProject(GC.getProjectInfo(eCurP)));
+                const bool curIsMil = (eCurProdU != NO_UNIT && GC.getUnitInfo(eCurProdU) != NULL &&
+                                       (GC.getUnitInfo(eCurProdU)->GetCombat() > 0 || GC.getUnitInfo(eCurProdU)->GetRangedCombat() > 0));
+                const bool curIsDef = (eCurProdB != NO_BUILDING && GC.getBuildingInfo(eCurProdB) != NULL &&
+                                       (GC.getBuildingInfo(eCurProdB)->GetDefenseModifier() > 0 || GC.getBuildingInfo(eCurProdB)->GetExtraCityHitPoints() > 0));
                 bool allowSpaceshipInterrupt = (threat.visible_enemy_combat >= 1);
                 if (v26SpaceConv && curIsSpaceship) {
                     // Wave 7 Fix 6a: Never emergency-interrupt an in-progress Apollo or SS part
@@ -1380,7 +1392,42 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                     bEmergencyInterrupt = true;
                 }
             }
-            if (!bEmergencyInterrupt) {
+            if (!bEmergencyInterrupt && v26SpaceConv) {
+                // V26 Pure-Neural Queue Re-Evaluation: unlock non-interruptible build lock-in when:
+                //   (a) a newly available victory project / Spaceship part can be started, OR
+                //   (b) empire is in deficit/bankruptcy (gold <= 0 && net_gpt < 0) or unhappy (excess_happiness < 0), OR
+                //   (c) queued build has >= 8 turns remaining and we re-check once every 4 turns.
+                // Always offers the currently queued build with its saved progress; NEVER forces a switch.
+                bool bVictoryBuildAvail = false;
+                if (!isPuppetCity && !curIsSpaceship) {
+                    const CvCivilizationInfo& kCheckCiv = kPlayer.getCivilizationInfo();
+                    for (int j = 0; j < nProjs && !bVictoryBuildAvail; ++j) {
+                        const ProjectTypes eProj = static_cast<ProjectTypes>(j);
+                        const CvProjectEntry* pkP = GC.getProjectInfo(eProj);
+                        if (pkP != NULL && empire_detail::IsSpaceshipOrApolloProject(pkP) && pCity->canCreate(eProj)) {
+                            bVictoryBuildAvail = true;
+                        }
+                    }
+                    for (int u = 0; u < nUnits && !bVictoryBuildAvail; ++u) {
+                        const UnitTypes eUnit = static_cast<UnitTypes>(u);
+                        const CvUnitEntry* pkU = GC.getUnitInfo(eUnit);
+                        if (pkU != NULL && pkU->GetSpaceshipProject() != NO_PROJECT &&
+                            kCheckCiv.getCivilizationUnits(pkU->GetUnitClassType()) == u &&
+                            pCity->canTrain(eUnit)) {
+                            bVictoryBuildAvail = true;
+                        }
+                    }
+                }
+                const bool bEconOrHapStress =
+                    (summary.treasury_gold <= 0 && summary.net_gpt < 0) ||
+                    (summary.excess_happiness < 0);
+                const int curTurnsLeft = pCity->getProductionTurnsLeft();
+                const bool bPeriodicLongBuildCheck = (curTurnsLeft >= 8 && (turn % 4) == 0);
+                if (bVictoryBuildAvail || bEconOrHapStress || bPeriodicLongBuildCheck) {
+                    bV26ReevalInterrupt = true;
+                }
+            }
+            if (!bEmergencyInterrupt && !bV26ReevalInterrupt) {
                 continue;
             }
         }
@@ -1547,10 +1594,14 @@ inline void RunCityProduction(CvPlayer& kPlayer,
             const CvUnitEntry* pkU = GC.getUnitInfo(eUnit);
             if (pkU == NULL) continue;
             if (kCivInfo.getCivilizationUnits(pkU->GetUnitClassType()) != u) continue;
-            if (!pCity->canTrain(eUnit)) continue;
+            const bool isCurrentTrain = (v26SpaceConv && (bEmergencyInterrupt || bV26ReevalInterrupt) &&
+                                         eCurProdU != NO_UNIT && eUnit == eCurProdU);
+            if (!isCurrentTrain && !pCity->canTrain(eUnit)) continue;
 
             const int prodNeeded = std::max(1, pCity->getProductionNeeded(eUnit));
-            const int estTurns   = std::max(1, pCity->getProductionTurnsLeft(eUnit, 0));
+            const int estTurns   = isCurrentTrain
+                                       ? std::max(1, pCity->getProductionTurnsLeft())
+                                       : std::max(1, pCity->getProductionTurnsLeft(eUnit, 0));
             const float costLog   = empire_detail::Log1pNorm(static_cast<float>(prodNeeded), 7.0f);
             const float turnsNorm = empire_detail::ClampF(static_cast<float>(estTurns) / 25.0f, 0.0f, 3.0f);
 
@@ -1571,7 +1622,7 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                 const bool isUniqueSS = (pkSSP != NULL && pkSSP->GetMaxTeamInstances() == 1);
                 const bool isBoosterSS = (pkU->GetType() != NULL &&
                                           std::strcmp(pkU->GetType(), "UNIT_SS_BOOSTER") == 0);
-                if ((isUniqueSS || isBoosterSS) && !isCapital && estTurns >= 22 &&
+                if (!isCurrentTrain && (isUniqueSS || isBoosterSS) && !isCapital && estTurns >= 22 &&
                     cityProd < 0.45f * maxOwnNonPuppetProd) {
                     bool hasFasterEligibleCity = false;
                     int fLoop = 0;
@@ -1753,17 +1804,21 @@ inline void RunCityProduction(CvPlayer& kPlayer,
             const CvBuildingEntry* pkB = GC.getBuildingInfo(eBldg);
             if (pkB == NULL) continue;
             if (kCivInfo.getCivilizationBuildings(pkB->GetBuildingClassType()) != b) continue;
-            if (!pCity->canConstruct(eBldg)) continue;
+            const bool isCurrentConstruct = (v26SpaceConv && (bEmergencyInterrupt || bV26ReevalInterrupt) &&
+                                             eCurProdB != NO_BUILDING && eBldg == eCurProdB);
+            if (!isCurrentConstruct && !pCity->canConstruct(eBldg)) continue;
 
             const int prodNeeded = std::max(1, pCity->getProductionNeeded(eBldg));
-            const int estTurns   = std::max(1, pCity->getProductionTurnsLeft(eBldg, 0));
+            const int estTurns   = isCurrentConstruct
+                                       ? std::max(1, pCity->getProductionTurnsLeft())
+                                       : std::max(1, pCity->getProductionTurnsLeft(eBldg, 0));
             const float costLog   = empire_detail::Log1pNorm(static_cast<float>(prodNeeded), 7.0f);
             const float turnsNorm = empire_detail::ClampF(static_cast<float>(estTurns) / 25.0f, 0.0f, 3.0f);
 
             const CvBuildingClassInfo& kClassInfo = pkB->GetBuildingClassInfo();
             const bool isWorldWonder    = (kClassInfo.getMaxGlobalInstances() == 1);
             const bool isNationalWonder = (!isWorldWonder && kClassInfo.getMaxPlayerInstances() == 1);
-            if (isPuppetCity && (isWorldWonder || isNationalWonder)) continue;
+            if (isPuppetCity && !isCurrentConstruct && (isWorldWonder || isNationalWonder)) continue;
             const bool isCourthouse     = pkB->IsNoOccupiedUnhappiness();
 
             // Special DB effects: Free Tech/Policy/GP, Spaceship Factory/Hubble, Trade Route bonus,
@@ -1976,12 +2031,16 @@ inline void RunCityProduction(CvPlayer& kPlayer,
         // --- ORDER_CREATE (Projects: Apollo Program, Manhattan, etc.; puppets cannot build projects) ---
         for (int j = 0; !isPuppetCity && j < nProjs; ++j) {
             const ProjectTypes eProj = static_cast<ProjectTypes>(j);
-            if (!pCity->canCreate(eProj)) continue;
+            const bool isCurrentCreate = (v26SpaceConv && (bEmergencyInterrupt || bV26ReevalInterrupt) &&
+                                          eCurProdP != NO_PROJECT && eProj == eCurProdP);
+            if (!isCurrentCreate && !pCity->canCreate(eProj)) continue;
             const CvProjectEntry* pkP = GC.getProjectInfo(eProj);
             if (pkP == NULL) continue;
 
             const int prodNeeded = std::max(1, pCity->getProductionNeeded(eProj));
-            const int estTurns   = std::max(1, pCity->getProductionTurnsLeft(eProj, 0));
+            const int estTurns   = isCurrentCreate
+                                       ? std::max(1, pCity->getProductionTurnsLeft())
+                                       : std::max(1, pCity->getProductionTurnsLeft(eProj, 0));
             const float costLog   = empire_detail::Log1pNorm(static_cast<float>(prodNeeded), 7.0f);
             const float turnsNorm = empire_detail::ClampF(static_cast<float>(estTurns) / 25.0f, 0.0f, 3.0f);
             // Fix Blind Spot #2: PROJECT_APOLLO_PROGRAM has Spaceship=0 in equal.db!
@@ -1992,7 +2051,7 @@ inline void RunCityProduction(CvPlayer& kPlayer,
             if (v26SpaceConv && isSpaceship) {
                 projRelProd = empire_detail::ClampF(cityProd / std::max(1.0f, maxOwnNonPuppetProd), 0.0f, 1.5f);
                 const bool isUniqueProj = (pkP->GetMaxTeamInstances() == 1);
-                if (isUniqueProj && !isCapital && estTurns >= 16 &&
+                if (!isCurrentCreate && isUniqueProj && !isCapital && estTurns >= 16 &&
                     cityProd < 0.50f * maxOwnNonPuppetProd && maxOwnNonPuppetProd >= 2.0f * cityProd) {
                     continue;
                 }
@@ -2083,9 +2142,6 @@ inline void RunCityProduction(CvPlayer& kPlayer,
             continue;
         }
 
-        const UnitTypes eCurProdU = bEmergencyInterrupt ? pCity->getProductionUnit() : NO_UNIT;
-        const BuildingTypes eCurProdB = bEmergencyInterrupt ? pCity->getProductionBuilding() : NO_BUILDING;
-        const ProjectTypes eCurProdP = bEmergencyInterrupt ? pCity->getProductionProject() : NO_PROJECT;
         if (bEmergencyInterrupt) {
             // Gate 0 Fix: Present ONLY executable choices during emergency siege interrupts:
             //   (1) the city's current in-progress build (continue existing build cleanly), OR
@@ -2124,9 +2180,41 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                 continue;
             }
             cands.swap(filtered);
+        } else if (bV26ReevalInterrupt && cands.size() <= 1) {
+            continue;
         }
 
+        // V26 Re-Evaluation: ensure the currently queued build can NEVER be evicted by K=64 truncation
+        // so the neural net can always freely choose to continue the existing build with zero lost turns.
+        bool hasSavedCurCand = false;
+        Candidate savedCurCand;
+        if (bV26ReevalInterrupt && static_cast<int>(cands.size()) > EMPIRE_K_MAX) {
+            for (size_t ci = 0; ci < cands.size(); ++ci) {
+                const OrderTypes ord = static_cast<OrderTypes>(cands[ci].sub_id);
+                const bool isCur =
+                    (ord == ORDER_TRAIN && eCurProdU != NO_UNIT && cands[ci].id == static_cast<int>(eCurProdU)) ||
+                    (ord == ORDER_CONSTRUCT && eCurProdB != NO_BUILDING && cands[ci].id == static_cast<int>(eCurProdB)) ||
+                    (ord == ORDER_CREATE && eCurProdP != NO_PROJECT && cands[ci].id == static_cast<int>(eCurProdP));
+                if (isCur) {
+                    savedCurCand = cands[ci];
+                    hasSavedCurCand = true;
+                    break;
+                }
+            }
+        }
         empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX, SUB_CITY_PRODUCTION, turn, static_cast<int>(ePlayer));
+        if (hasSavedCurCand && !cands.empty()) {
+            bool foundAfterTrunc = false;
+            for (size_t ci = 0; ci < cands.size(); ++ci) {
+                if (cands[ci].sub_id == savedCurCand.sub_id && cands[ci].id == savedCurCand.id) {
+                    foundAfterTrunc = true;
+                    break;
+                }
+            }
+            if (!foundAfterTrunc) {
+                cands.back() = savedCurCand;
+            }
+        }
         const DecisionContext ctx = empire_detail::BuildEmpireContext(kPlayer, SUB_CITY_PRODUCTION, cityId, &summary);
         int chosenIdx = brain.SelectCandidate(ctx, cands);
         if (chosenIdx < 0 || chosenIdx >= static_cast<int>(cands.size())) {
@@ -2134,6 +2222,10 @@ inline void RunCityProduction(CvPlayer& kPlayer,
         }
         const Candidate& chosen = cands[static_cast<size_t>(chosenIdx)];
         const OrderTypes eOrder = static_cast<OrderTypes>(chosen.sub_id);
+        const bool choseCurrent = (bEmergencyInterrupt || bV26ReevalInterrupt) && (
+            (eOrder == ORDER_TRAIN && eCurProdU != NO_UNIT && chosen.id == static_cast<int>(eCurProdU)) ||
+            (eOrder == ORDER_CONSTRUCT && eCurProdB != NO_BUILDING && chosen.id == static_cast<int>(eCurProdB)) ||
+            (eOrder == ORDER_CREATE && eCurProdP != NO_PROJECT && chosen.id == static_cast<int>(eCurProdP)));
 
         audit.RecordQueueRequested(ePlayer, SUB_CITY_PRODUCTION);
             if (chosen.sub_id == ORDER_TRAIN && chosen.id >= 0 && GC.getUnitInfo(static_cast<UnitTypes>(chosen.id)) && GC.getUnitInfo(static_cast<UnitTypes>(chosen.id))->IsFound()) {
@@ -2147,10 +2239,6 @@ inline void RunCityProduction(CvPlayer& kPlayer,
             if (sameProcess) {
                 entered = true;
             } else if (bEmergencyInterrupt) {
-                const bool choseCurrent =
-                    (eOrder == ORDER_TRAIN && eCurProdU != NO_UNIT && chosen.id == static_cast<int>(eCurProdU)) ||
-                    (eOrder == ORDER_CONSTRUCT && eCurProdB != NO_BUILDING && chosen.id == static_cast<int>(eCurProdB)) ||
-                    (eOrder == ORDER_CREATE && eCurProdP != NO_PROJECT && chosen.id == static_cast<int>(eCurProdP));
                 if (choseCurrent) {
                     entered = true; // Neural policy explicitly chose to keep current build.
                 } else {
@@ -2185,6 +2273,15 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                     entered = true; // Keep existing build cleanly without stacking the queue.
                 }
                 }
+            } else if (bV26ReevalInterrupt) {
+                if (choseCurrent) {
+                    entered = true; // Neural policy explicitly chose to continue current build (0 wasted turns).
+                } else {
+                    // Replace front order cleanly; Civ 5 preserves all invested hammers on the previous item.
+                    pCity->popOrder(0, false, false);
+                    pCity->pushOrder(eOrder, chosen.id, -1, false, false, false, false);
+                    entered = (pCity->getOrderQueueLength() > 0);
+                }
             } else {
                 if (bIsProcess) {
                     pCity->popOrder(0, false, false);
@@ -2202,7 +2299,7 @@ inline void RunCityProduction(CvPlayer& kPlayer,
         }
 
         // Refresh local empire counts if we just queued a settler/worker/trade/combat unit.
-        if (entered && eOrder == ORDER_TRAIN) {
+        if (entered && !(bV26ReevalInterrupt && choseCurrent) && eOrder == ORDER_TRAIN) {
             const CvUnitEntry* pkU = GC.getUnitInfo(static_cast<UnitTypes>(chosen.id));
             if (pkU != NULL) {
                 if (pkU->IsFound()) ++summary.num_settlers;

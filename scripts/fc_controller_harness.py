@@ -31,15 +31,24 @@ CONTROLLER_VM_NAME = "civ5-controller"
 SHELL_COMMANDS = {"bash", "zsh", "sh", "dash", "fish"}
 
 
+_DETECTED_REPO_ROOT = Path(__file__).resolve().parent.parent
+_CONTROLLER_FALLBACK_ROOT = Path("/home/guido/civ")
+REPO_ROOT = (
+    _DETECTED_REPO_ROOT
+    if (_DETECTED_REPO_ROOT / "scripts").is_dir()
+    else (_CONTROLLER_FALLBACK_ROOT if _CONTROLLER_FALLBACK_ROOT.is_dir() else _DETECTED_REPO_ROOT)
+)
+
+
 @dataclasses.dataclass
 class HarnessConfig:
-    repo_dir: Path = Path("/home/guido/civ")
-    ledger_path: Path = Path("/home/guido/civ/runs/lab_velocity_ledger.jsonl")
+    repo_dir: Path = REPO_ROOT
+    ledger_path: Path = REPO_ROOT / "runs" / "lab_velocity_ledger.jsonl"
     experiments_path: Optional[Path] = None
-    claims_dir: Path = Path("/home/guido/civ/runs/claims")
-    queue_path: Path = Path("/home/guido/civ/runs/candidates.jsonl")
-    state_path: Path = Path("/home/guido/civ/runs/harness_watchdog_state.json")
-    decisions_path: Path = Path("/home/guido/civ/runs/harness_decisions.jsonl")
+    claims_dir: Path = REPO_ROOT / "runs" / "claims"
+    queue_path: Path = REPO_ROOT / "runs" / "candidates.jsonl"
+    state_path: Path = REPO_ROOT / "runs" / "harness_watchdog_state.json"
+    decisions_path: Path = REPO_ROOT / "runs" / "harness_decisions.jsonl"
     budget_state_path: Optional[Path] = None
     budget_halt_lock_path: Optional[Path] = None
     handoff_path: Optional[Path] = None
@@ -463,7 +472,7 @@ def run_once(
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Pure Infrastructure Guard for civ5-controller")
-    for flag, kw in (("--once", {"action": "store_true"}), ("--dry-run", {"action": "store_true"}), ("--poll-sec", {"type": int, "default": 300}), ("--tmux-session", {"default": "civ"}), ("--budget-usd", {"type": float, "default": 750.0}), ("--reserve-floor-usd", {"type": float, "default": 20.0}), ("--repo-dir", {"type": Path, "default": Path("/home/guido/civ")}), ("--ledger", {"type": Path, "default": Path("/home/guido/civ/runs/lab_velocity_ledger.jsonl")}), ("--claims-dir", {"type": Path, "default": Path("/home/guido/civ/runs/claims")}), ("--queue-path", {"type": Path, "default": Path("/home/guido/civ/runs/candidates.jsonl")}), ("--state", {"type": Path, "default": Path("/home/guido/civ/runs/harness_watchdog_state.json")}), ("--decisions", {"type": Path, "default": Path("/home/guido/civ/runs/harness_decisions.jsonl")})):
+    for flag, kw in (("--once", {"action": "store_true"}), ("--dry-run", {"action": "store_true"}), ("--poll-sec", {"type": int, "default": 300}), ("--tmux-session", {"default": "civ"}), ("--budget-usd", {"type": float, "default": 750.0}), ("--reserve-floor-usd", {"type": float, "default": 20.0}), ("--repo-dir", {"type": Path, "default": REPO_ROOT}), ("--ledger", {"type": Path, "default": REPO_ROOT / "runs" / "lab_velocity_ledger.jsonl"}), ("--claims-dir", {"type": Path, "default": REPO_ROOT / "runs" / "claims"}), ("--queue-path", {"type": Path, "default": REPO_ROOT / "runs" / "candidates.jsonl"}), ("--state", {"type": Path, "default": REPO_ROOT / "runs" / "harness_watchdog_state.json"}), ("--decisions", {"type": Path, "default": REPO_ROOT / "runs" / "harness_decisions.jsonl"})):
         ap.add_argument(flag, **kw)
     a = ap.parse_args(argv)
     cfg = HarnessConfig(repo_dir=a.repo_dir, ledger_path=a.ledger, claims_dir=a.claims_dir, queue_path=a.queue_path, state_path=a.state, decisions_path=a.decisions, tmux_session=a.tmux_session, poll_interval_sec=a.poll_sec, total_budget_usd=a.budget_usd, reserve_floor_usd=a.reserve_floor_usd)

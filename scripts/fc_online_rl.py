@@ -282,6 +282,8 @@ DEFAULT_STREAM_FLUSH_DECISIONS: int = 24_000
 DEFAULT_STREAM_FLUSH_SEC: float = 45.0
 DEFAULT_STREAM_POLL_SEC: float = 8.0
 DEFAULT_STREAM_COLLECT_TIMEOUT_SEC: float = 1800.0
+DEFAULT_STREAM_VM_STALL_TIMEOUT_SEC: float = 900.0
+DEFAULT_STREAM_FLEET_STALL_TIMEOUT_SEC: float = 1200.0
 DEFAULT_MAX_STAGING_GB: float = 24.0
 DEFAULT_MIN_FREE_DISK_GB: float = 40.0
 DEFAULT_MAX_STAGING_BYTES: int = 24 * 1024**3
@@ -1547,7 +1549,7 @@ def parse_lscpu_physical_cores(lscpu_output: str, fallback_vcpus: int = 128) -> 
 
 
 # ============================================================================
-# Budget Guard ($250 Cap / $20 Reserve Floor + Shared budget_state & HALT lock)
+# Budget Guard ($750 Default Cap / $20 Reserve Floor + Shared budget_state & HALT lock)
 # ============================================================================
 
 @dataclasses.dataclass(frozen=True)
@@ -1592,29 +1594,55 @@ def read_ledger_spend_usd(ledger_path: Path) -> float:
     return total
 
 
-def read_shared_budget_state(budget_state_path: Path) -> Tuple[float, bool, str]:
-    """Read shared `runs/budget_state.json` spend and optional halted flag."""
+def read_shared_budget_state_meta(budget_state_path: Path) -> Tuple[float, bool, str, Optional[float], bool]:
+    """Read shared `runs/budget_state.json` spend (`effective_spend_usd` or legacy keys), halted flag, note, `ts`, and live flag."""
     if not budget_state_path or not budget_state_path.exists():
-        return 0.0, False, ""
+        return 0.0, False, "", None, False
     try:
         data = json.loads(budget_state_path.read_text(encoding="utf-8", errors="replace"))
     except Exception:
-        return 0.0, False, ""
+        return 0.0, False, "", None, False
     if not isinstance(data, dict):
-        return 0.0, False, ""
+        return 0.0, False, "", None, False
 
     spend = 0.0
-    for key in ("total_spend_usd", "spent_usd", "cumulative_spend_usd", "spend_usd", "compute_usd"):
+    has_effective_spend = False
+    for key in (
+        "effective_spend_usd",
+        "total_spend_usd",
+        "spent_usd",
+        "cumulative_spend_usd",
+        "spend_usd",
+        "compute_usd",
+    ):
         raw = data.get(key)
         if raw is not None:
             try:
                 val = float(raw)
-                if math.isfinite(val) and val > spend:
-                    spend = val
+                if math.isfinite(val):
+                    if key == "effective_spend_usd":
+                        has_effective_spend = True
+                    if val > spend:
+                        spend = val
             except (TypeError, ValueError):
                 pass
+    shared_ts: Optional[float] = None
+    raw_ts = data.get("ts")
+    if raw_ts is not None and not isinstance(raw_ts, bool):
+        try:
+            f_ts = float(raw_ts)
+            if math.isfinite(f_ts) and f_ts > 0.0:
+                shared_ts = f_ts
+        except (TypeError, ValueError):
+            shared_ts = None
     halted = bool(data.get("halted") or data.get("budget_halted") or data.get("halt"))
     note = str(data.get("reason", data.get("halt_reason", "")) or "").strip()[:200]
+    return spend, halted, note, shared_ts, bool(has_effective_spend)
+
+
+def read_shared_budget_state(budget_state_path: Path) -> Tuple[float, bool, str]:
+    """Read shared `runs/budget_state.json` spend and optional halted flag."""
+    spend, halted, note, _ts, _has_eff = read_shared_budget_state_meta(budget_state_path)
     return spend, halted, note
 
 
@@ -1626,17 +1654,41 @@ def check_budget_guard(
     session_spend_usd: float = 0.0,
     budget_state_path: Optional[Path] = None,
     halt_lock_path: Optional[Path] = None,
+    now_ts: Optional[float] = None,
+    hourly_burn_rate_usd: Optional[float] = None,
+    uncovered_session_spend_fn: Optional[Callable[[float], float]] = None,
 ) -> BudgetStatus:
-    """Enforce hard `$250` cap, `$20` reserve floor, `budget_state.json`, and `BUDGET_HALT.lock`."""
+    """Enforce hard `$750` default cap, `$20` reserve floor, `budget_state.json` (`effective_spend_usd` + `ts`), and `BUDGET_HALT.lock`."""
     base_dir = Path(ledger_path).parent if ledger_path else REPO_ROOT / "runs"
     eff_budget_state = Path(budget_state_path) if budget_state_path is not None else (base_dir / "budget_state.json")
     eff_halt_lock = Path(halt_lock_path) if halt_lock_path is not None else (base_dir / "BUDGET_HALT.lock")
 
     ledger_spend = read_ledger_spend_usd(ledger_path)
-    shared_spend, shared_halted, shared_note = read_shared_budget_state(eff_budget_state)
-    effective_base_spend = max(ledger_spend, shared_spend)
+    shared_spend, shared_halted, shared_note, shared_ts, shared_has_effective = read_shared_budget_state_meta(
+        eff_budget_state
+    )
     sess = max(0.0, float(session_spend_usd))
-    total_spend = effective_base_spend + sess
+    effective_base_spend = max(ledger_spend, shared_spend)
+    if shared_has_effective and shared_ts is not None:
+        if uncovered_session_spend_fn is not None:
+            uncovered_sess = max(0.0, float(uncovered_session_spend_fn(shared_ts)))
+            if sess > 0.0:
+                uncovered_sess = min(sess, uncovered_sess)
+        elif hourly_burn_rate_usd is not None:
+            eff_now = time.time() if now_ts is None else float(now_ts)
+            dt_hr = max(0.0, (eff_now - shared_ts) / 3600.0)
+            uncovered_sess = dt_hr * max(0.0, float(hourly_burn_rate_usd))
+            if sess > 0.0:
+                uncovered_sess = min(sess, uncovered_sess)
+        else:
+            uncovered_sess = 0.0
+        ledger_total = ledger_spend + sess
+        shared_total = shared_spend + uncovered_sess
+        total_spend = max(ledger_total, shared_total)
+        reported_sess = uncovered_sess if shared_total >= ledger_total else sess
+    else:
+        total_spend = effective_base_spend + sess
+        reported_sess = sess
     remaining = float(total_budget_usd) - total_spend
 
     if eff_halt_lock.exists():
@@ -1650,7 +1702,7 @@ def check_budget_guard(
             total_budget_usd=float(total_budget_usd),
             reserve_floor_usd=float(reserve_floor_usd),
             ledger_spend_usd=round(effective_base_spend, 4),
-            session_spend_usd=round(sess, 4),
+            session_spend_usd=round(reported_sess, 4),
             total_spend_usd=round(total_spend, 4),
             remaining_usd=round(remaining, 4),
             can_continue=False,
@@ -1664,7 +1716,7 @@ def check_budget_guard(
             total_budget_usd=float(total_budget_usd),
             reserve_floor_usd=float(reserve_floor_usd),
             ledger_spend_usd=round(effective_base_spend, 4),
-            session_spend_usd=round(sess, 4),
+            session_spend_usd=round(reported_sess, 4),
             total_spend_usd=round(total_spend, 4),
             remaining_usd=round(remaining, 4),
             can_continue=False,
@@ -1678,7 +1730,7 @@ def check_budget_guard(
             total_budget_usd=float(total_budget_usd),
             reserve_floor_usd=float(reserve_floor_usd),
             ledger_spend_usd=round(effective_base_spend, 4),
-            session_spend_usd=round(sess, 4),
+            session_spend_usd=round(reported_sess, 4),
             total_spend_usd=round(total_spend, 4),
             remaining_usd=round(remaining, 4),
             can_continue=False,
@@ -1693,7 +1745,7 @@ def check_budget_guard(
         total_budget_usd=float(total_budget_usd),
         reserve_floor_usd=float(reserve_floor_usd),
         ledger_spend_usd=round(effective_base_spend, 4),
-        session_spend_usd=round(sess, 4),
+        session_spend_usd=round(reported_sess, 4),
         total_spend_usd=round(total_spend, 4),
         remaining_usd=round(remaining, 4),
         can_continue=True,
@@ -4974,6 +5026,8 @@ class OnlineRLConfig:
     stream_flush_sec: float = DEFAULT_STREAM_FLUSH_SEC
     stream_poll_sec: float = DEFAULT_STREAM_POLL_SEC
     stream_collect_timeout_sec: float = DEFAULT_STREAM_COLLECT_TIMEOUT_SEC
+    stream_vm_stall_timeout_sec: float = DEFAULT_STREAM_VM_STALL_TIMEOUT_SEC
+    stream_fleet_stall_timeout_sec: float = DEFAULT_STREAM_FLEET_STALL_TIMEOUT_SEC
     max_staging_bytes: int = DEFAULT_MAX_STAGING_BYTES
     min_controller_free_bytes: int = DEFAULT_MIN_CONTROLLER_FREE_BYTES
     unit_keep_prob: Optional[float] = None
@@ -4991,6 +5045,8 @@ class OnlineRLConfig:
         self.stream_flush_sec = max(0.05, float(self.stream_flush_sec))
         self.stream_poll_sec = max(0.01, float(self.stream_poll_sec))
         self.stream_collect_timeout_sec = max(1.0, float(self.stream_collect_timeout_sec))
+        self.stream_vm_stall_timeout_sec = max(1.0, float(self.stream_vm_stall_timeout_sec))
+        self.stream_fleet_stall_timeout_sec = max(1.0, float(self.stream_fleet_stall_timeout_sec))
         self.max_staging_bytes = max(0, int(self.max_staging_bytes))
         self.min_controller_free_bytes = max(0, int(self.min_controller_free_bytes))
         if self.trainer_backend not in VALID_TRAINER_BACKENDS:
@@ -5219,6 +5275,15 @@ class OnlineRLLineage:
         self._streaming_actors: Dict[str, Dict[str, Any]] = {}
         self._streaming_vm_index_map: Dict[str, int] = {}
         self._next_streaming_vm_index: int = 0
+        self._vm_last_usable_chunk_ts: Dict[str, float] = {}
+        self._vm_stall_restarts: Dict[str, int] = {}
+        self._evicted_cpu_vms: set[str] = set()
+        self._fleet_last_usable_decision_ts: Optional[float] = None
+        self._in_backfill: bool = False
+        self._last_backfill_attempt_ts: Optional[float] = None
+        self._target_cpu_vm_count, self._cpu_vm_pool = parse_cpu_vm_spec(config.cpu_vms)
+        self._spend_segments: List[Tuple[float, float, float]] = []
+        self._terminal_experiment_recorded: bool = False
         self._stale_chunks_dropped_total: int = 0
         self._foreign_chunks_dropped_total: int = 0
         self._vm_health: Dict[str, Dict[str, Any]] = {}
@@ -5310,6 +5375,7 @@ class OnlineRLLineage:
                     "last_error": "",
                     "actor_pid": 0,
                     "chunks_pulled": 0,
+                    "last_usable_chunk_ts": None,
                     "consecutive_failures": 0,
                     "consecutive_ssh_failures": 0,
                     "stocked_out": False,
@@ -5327,6 +5393,7 @@ class OnlineRLLineage:
                     "last_error": str(rec.get("last_error", "")),
                     "actor_pid": int(rec.get("actor_pid", 0) or 0),
                     "chunks_pulled": int(rec.get("chunks_pulled", 0) or 0),
+                    "last_usable_chunk_ts": rec.get("last_usable_chunk_ts"),
                     "consecutive_failures": int(rec.get("consecutive_failures", 0) or 0),
                     "stocked_out": bool(rec.get("stocked_out", False)),
                 }
@@ -5338,6 +5405,7 @@ class OnlineRLLineage:
                     "last_error": "",
                     "actor_pid": int(actor_rec.get("pid", 0) or 0) if actor_rec else 0,
                     "chunks_pulled": 0,
+                    "last_usable_chunk_ts": None,
                     "consecutive_failures": 0,
                     "stocked_out": False,
                 }
@@ -5356,6 +5424,7 @@ class OnlineRLLineage:
                     "last_error": err.strip(),
                     "actor_pid": 0,
                     "chunks_pulled": 0,
+                    "last_usable_chunk_ts": None,
                     "consecutive_failures": 0,
                     "stocked_out": True,
                 }
@@ -5464,12 +5533,32 @@ class OnlineRLLineage:
         )
 
     def _accrue_session_spend(self) -> float:
-        now = self.clock_fn()
+        now = float(self.clock_fn())
         if self._last_spend_clock is not None:
-            dt_hr = max(0.0, (now - self._last_spend_clock) / 3600.0)
-            self.session_spend_usd += dt_hr * self.fleet.hourly_burn_rate_usd()
+            t0 = float(self._last_spend_clock)
+            if now > t0:
+                dt_hr = (now - t0) / 3600.0
+                delta = dt_hr * self.fleet.hourly_burn_rate_usd()
+                if delta > 0.0:
+                    self.session_spend_usd += delta
+                    self._spend_segments.append((t0, now, delta))
         self._last_spend_clock = now
         return self.session_spend_usd
+
+    def _uncovered_session_spend_since(self, since_ts: float) -> float:
+        """Compute local session burn accrued strictly after `since_ts` (avoiding double-count with `budget_state.json`)."""
+        cutoff = float(since_ts)
+        uncovered = 0.0
+        for t0, t1, delta in self._spend_segments:
+            if t1 <= cutoff:
+                continue
+            if t0 >= cutoff:
+                uncovered += delta
+            else:
+                span = t1 - t0
+                if span > 0.0:
+                    uncovered += delta * ((t1 - cutoff) / span)
+        return uncovered
 
     def _log_escalation_alert(self, kind: str, message: str, details: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
         alert = {
@@ -6057,7 +6146,11 @@ class OnlineRLLineage:
         )
         self.fleet.stop_and_release_vm(vm_name, reason=reason)
         with self._stage_lock:
+            self._evicted_cpu_vms.add(vm_name)
+            self._last_backfill_attempt_ts = None
             self._streaming_actors.pop(vm_name, None)
+            self._vm_last_usable_chunk_ts.pop(vm_name, None)
+            self._vm_stall_restarts.pop(vm_name, None)
             self._staged_cpu_vms.discard(vm_name)
             self._cpu_vm_cvfc_sha.pop(vm_name, None)
             self._vm_pushed_policy.pop(vm_name, None)
@@ -6069,6 +6162,7 @@ class OnlineRLLineage:
                     "last_error": str(reason),
                     "actor_pid": 0,
                     "chunks_pulled": 0,
+                    "last_usable_chunk_ts": None,
                     "consecutive_failures": 0,
                     "consecutive_ssh_failures": 0,
                     "stocked_out": False,
@@ -6372,8 +6466,10 @@ class OnlineRLLineage:
                         flush=True,
                     )
                 if rec is not None:
+                    was_existing = self._streaming_actors.get(vn) is rec
                     self._streaming_actors[vn] = rec
                     started[vn] = rec
+                    now_ts = float(self.clock_fn())
                     with self._stage_lock:
                         h = self._ensure_vm_health(vn)
                         h["stage_status"] = "ready"
@@ -6381,12 +6477,25 @@ class OnlineRLLineage:
                         h["actor_pid"] = int(rec.get("pid", 0) or 0)
                         h["consecutive_failures"] = 0
                         h["consecutive_ssh_failures"] = 0
+                        if not was_existing or vn not in self._vm_last_usable_chunk_ts:
+                            self._vm_last_usable_chunk_ts[vn] = now_ts
+                            h["last_usable_chunk_ts"] = now_ts
 
+        evicted_any = False
         for vn, err in failed_vms:
             with self._stage_lock:
                 cf = int(self._ensure_vm_health(vn).get("consecutive_failures", 0) or 0)
             if cf >= 2:
                 self._evict_dead_cpu_vm(vn, reason=f"consecutive_stage_failures={cf}:{err}")
+                evicted_any = True
+
+        if evicted_any:
+            self._maybe_backfill_cpu_fleet(
+                reason="stage_eviction",
+                current_cvfc=eff_cvfc,
+                mix=eff_mix,
+                policy_iter=eff_iter,
+            )
 
         if failed_vms or started:
             try:
@@ -6399,6 +6508,99 @@ class OnlineRLLineage:
                 f"Failed to start streaming actors across all CPU VMs ({len(errors)} errors): {'; '.join(errors[:4])}"
             )
         return started
+
+    def _stop_single_streaming_actor(self, vm_name: str) -> bool:
+        """Stop a single VM's persistent streaming actor process cleanly (used before stalled-worker restart)."""
+        if self.config.dry_run:
+            self._streaming_actors.pop(vm_name, None)
+            return True
+        rec = self._streaming_actors.get(vm_name)
+        info = self.fleet.active_cpu_vms.get(vm_name) or {}
+        ip = str((rec or {}).get("ip") or info.get("ip") or "").strip()
+        self._streaming_actors.pop(vm_name, None)
+        if not ip:
+            return False
+        paths = self._stream_vm_paths(vm_name)
+        stop_file = str((rec or {}).get("stop_file") or paths["stop_file"])
+        pid_file = str((rec or {}).get("pid_file") or paths["pid_file"])
+        stream_dir = str((rec or {}).get("stream_dir") or paths["stream_dir"])
+        cmd = (
+            f"mkdir -p {shlex.quote(stream_dir)} && "
+            f"touch {shlex.quote(stop_file)} && "
+            f"(if [ -f {shlex.quote(pid_file)} ]; then kill -TERM $(cat {shlex.quote(pid_file)}) 2>/dev/null || true; fi; "
+            f"pkill -TERM -f {shlex.quote(stream_dir)} 2>/dev/null || true; rm -f {shlex.quote(stop_file)})"
+        )
+        try:
+            proc = self.run_cmd_fn(
+                [*_ssh_base(ip), cmd],
+                capture_output=True,
+                text=True,
+                timeout=SSH_CLEANUP_TIMEOUT_SEC,
+            )
+            return int(getattr(proc, "returncode", 1)) == 0
+        except Exception:
+            return False
+
+    def _maybe_backfill_cpu_fleet(
+        self,
+        *,
+        reason: str = "eviction",
+        current_cvfc: Optional[Path] = None,
+        mix: Optional[CurriculumMix] = None,
+        policy_iter: Optional[int] = None,
+    ) -> List[str]:
+        """Idempotently backfill CPU VMs if active count drops below `max(4, target_vms // 2)` after evictions."""
+        target_vms = int(self._target_cpu_vm_count or 0)
+        if target_vms <= 0 or not self._cpu_vm_pool or self._in_backfill:
+            return []
+        backfill_floor = max(4, target_vms // 2)
+        active_now = len(self.fleet.active_cpu_vms)
+        if active_now >= backfill_floor or active_now >= target_vms:
+            return []
+        now_ts = float(self.clock_fn())
+        if self._last_backfill_attempt_ts is not None and (now_ts - self._last_backfill_attempt_ts) < 60.0:
+            return []
+        candidate_pool = [
+            vm
+            for vm in self._cpu_vm_pool
+            if vm.name not in self.fleet.active_cpu_vms and vm.name not in self._evicted_cpu_vms
+        ]
+        if not candidate_pool:
+            return []
+        before = set(self.fleet.active_cpu_vms.keys())
+        self._in_backfill = True
+        self._last_backfill_attempt_ts = now_ts
+        try:
+            print(
+                f"[fc_online_rl:{self.config.lineage_id}] Backfilling CPU fleet ({reason}): "
+                f"active={active_now} < floor={backfill_floor} (target={target_vms}); "
+                f"trying {len(candidate_pool)} candidate(s).",
+                flush=True,
+            )
+            self.fleet.acquire_and_start_cpu_fleet(
+                target_vms,
+                candidate_pool,
+                note=f"{self.config.lineage_id}:{self.config.mode}:backfill",
+            )
+            added = sorted(set(self.fleet.active_cpu_vms.keys()) - before)
+            if added:
+                self._last_backfill_attempt_ts = None
+                if self.config.actor_mode == "stream" and not self.config.dry_run:
+                    try:
+                        self._start_streaming_actors(
+                            current_cvfc=current_cvfc or self.current_cvfc,
+                            mix=mix or self.curriculum.current_mix(),
+                            policy_iter=self.accepted_steps if policy_iter is None else policy_iter,
+                            check_liveness=False,
+                        )
+                    except Exception as exc:
+                        print(
+                            f"[fc_online_rl:{self.config.lineage_id}] WARN: backfill streaming actor start error: {exc}",
+                            flush=True,
+                        )
+            return added
+        finally:
+            self._in_backfill = False
 
     def _stop_streaming_actors(self) -> Dict[str, bool]:
         """Touch remote `<stop_file>` and cleanly terminate persistent streaming actors on all VMs."""
@@ -6715,6 +6917,7 @@ class OnlineRLLineage:
                 "foreign_dropped": 0,
                 "foreign_chunk_ids": [],
                 "duplicate_skipped": 0,
+                "backpressured": False,
                 "ssh_unreachable": False,
                 "error": "",
             }
@@ -6888,6 +7091,7 @@ class OnlineRLLineage:
                                 backpressure_state["staging_byte_cap_hits"] += 1
                                 stop_reason = "staging_byte_cap"
                         if stop_reason:
+                            out["backpressured"] = True
                             try:
                                 if local_j_path.exists():
                                     local_j_path.unlink()
@@ -6978,8 +7182,19 @@ class OnlineRLLineage:
         # Retry pushing current policy to any VM whose acknowledged (policy_iter, sha) is behind
         policy_push_retries += _retry_stale_vm_policy_pushes()
 
-        deadline = self.clock_fn() + float(self.config.stream_collect_timeout_sec)
+        now_poll_init = float(self.clock_fn())
+        if self._fleet_last_usable_decision_ts is None:
+            self._fleet_last_usable_decision_ts = now_poll_init
+        with self._stage_lock:
+            for vn in self.fleet.active_cpu_vms:
+                self._vm_last_usable_chunk_ts.setdefault(vn, now_poll_init)
+
+        deadline = now_poll_init + float(self.config.stream_collect_timeout_sec)
         poll_count = 0
+        fleet_stream_stalled = False
+        stalled_restarted_vms: List[str] = []
+        stalled_evicted_vms: List[str] = []
+        backfilled_vms: List[str] = []
         while accumulated_decisions < poll_target_decisions:
             if self.stop_event.is_set():
                 break
@@ -6988,14 +7203,30 @@ class OnlineRLLineage:
                 policy_push_retries += _retry_stale_vm_policy_pushes()
             vm_items = list(self.fleet.active_cpu_vms.items())
             if not vm_items:
-                break
+                added_bf = self._maybe_backfill_cpu_fleet(
+                    reason="zero_active_cpu_vms",
+                    current_cvfc=current_cvfc,
+                    mix=mix,
+                    policy_iter=ref_policy_iter,
+                )
+                if added_bf:
+                    backfilled_vms.extend(added_bf)
+                    vm_items = list(self.fleet.active_cpu_vms.items())
+                if not vm_items:
+                    break
+            pass_new_decisions = 0
+            evicted_this_pass = False
+            backpressured_vms_this_pass: set[str] = set()
             with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(vm_items))) as ex:
                 futs = [ex.submit(_poll_one_vm, vn, info) for vn, info in vm_items]
                 for fut in concurrent.futures.as_completed(futs):
                     res = fut.result()
                     res_vn = str(res["vm_name"])
+                    res_now = float(self.clock_fn())
                     if res["error"]:
                         errors.append(res["error"])
+                    if res.get("backpressured"):
+                        backpressured_vms_this_pass.add(res_vn)
                     if res.get("ssh_unreachable"):
                         with self._stage_lock:
                             h = self._ensure_vm_health(res_vn)
@@ -7010,12 +7241,16 @@ class OnlineRLLineage:
                         )
                         if ssh_cf >= 3:
                             self._evict_dead_cpu_vm(res_vn, reason=f"ssh_unreachable_3x:{res['error']}")
+                            evicted_this_pass = True
                     else:
                         with self._stage_lock:
                             h = self._ensure_vm_health(res_vn)
                             h["consecutive_ssh_failures"] = 0
                             if res["entries"]:
                                 h["chunks_pulled"] = int(h.get("chunks_pulled", 0) or 0) + len(res["entries"])
+                                h["last_usable_chunk_ts"] = res_now
+                                self._vm_last_usable_chunk_ts[res_vn] = res_now
+                                self._vm_stall_restarts[res_vn] = 0
                     if res["stale_dropped"] > 0:
                         stale_chunks_dropped += int(res["stale_dropped"])
                         self._stale_chunks_dropped_total += int(res["stale_dropped"])
@@ -7036,13 +7271,114 @@ class OnlineRLLineage:
                         if cid not in seen_local_json:
                             seen_local_json.add(cid)
                             staged_entries.append(entry)
-                            accumulated_decisions += int(entry["decisions"])
+                            dec_n = int(entry["decisions"])
+                            accumulated_decisions += dec_n
+                            if dec_n > 0:
+                                pass_new_decisions += dec_n
+
+            now_after_poll = float(self.clock_fn())
+            pass_backpressured = (
+                backpressure_state["staging_byte_cap_hits"] > 0
+                or backpressure_state["free_disk_floor_hits"] > 0
+            )
+            if pass_new_decisions > 0 or pass_backpressured:
+                self._fleet_last_usable_decision_ts = now_after_poll
+
+            if pass_backpressured:
+                # Respect staging backpressure pause: never falsely mark paused workers as stalled
+                with self._stage_lock:
+                    for vn in self.fleet.active_cpu_vms:
+                        self._vm_last_usable_chunk_ts[vn] = max(
+                            float(self._vm_last_usable_chunk_ts.get(vn, 0.0)), now_after_poll
+                        )
+            else:
+                if backpressured_vms_this_pass:
+                    with self._stage_lock:
+                        for vn in backpressured_vms_this_pass:
+                            self._vm_last_usable_chunk_ts[vn] = max(
+                                float(self._vm_last_usable_chunk_ts.get(vn, 0.0)), now_after_poll
+                            )
+                # Detect live-PID streaming workers producing 0 usable chunks for >15m (default 900s)
+                vm_stall_limit = float(self.config.stream_vm_stall_timeout_sec)
+                vms_to_restart: List[str] = []
+                for vn in list(self.fleet.active_cpu_vms.keys()):
+                    if vn in backpressured_vms_this_pass:
+                        continue
+                    with self._stage_lock:
+                        last_ts = float(self._vm_last_usable_chunk_ts.setdefault(vn, now_after_poll))
+                        restarts_n = int(self._vm_stall_restarts.get(vn, 0) or 0)
+                    stall_sec = now_after_poll - last_ts
+                    if stall_sec > vm_stall_limit:
+                        if restarts_n < 1:
+                            print(
+                                f"[fc_online_rl:{self.config.lineage_id}] WARN: streaming worker {vn} produced "
+                                f"0 usable chunks for {stall_sec:.0f}s (>{vm_stall_limit:.0f}s, not backpressured); "
+                                f"restarting worker actor.",
+                                flush=True,
+                            )
+                            self._stop_single_streaming_actor(vn)
+                            with self._stage_lock:
+                                self._vm_stall_restarts[vn] = restarts_n + 1
+                                self._vm_last_usable_chunk_ts[vn] = now_after_poll
+                                h = self._ensure_vm_health(vn)
+                                h["last_error"] = f"stream_zero_chunks_restart({int(stall_sec)}s)"
+                                h["actor_pid"] = 0
+                            vms_to_restart.append(vn)
+                            stalled_restarted_vms.append(vn)
+                        else:
+                            self._evict_dead_cpu_vm(
+                                vn,
+                                reason=f"stream_zero_chunks_stall>{int(stall_sec)}s_after_restart",
+                            )
+                            evicted_this_pass = True
+                            stalled_evicted_vms.append(vn)
+                if vms_to_restart:
+                    try:
+                        self._start_streaming_actors(
+                            current_cvfc=current_cvfc,
+                            mix=mix,
+                            policy_iter=ref_policy_iter,
+                            check_liveness=False,
+                        )
+                    except Exception as exc:
+                        errors.append(f"stalled_actor_restart:{type(exc).__name__}:{exc}")
+
+            if evicted_this_pass:
+                added_bf = self._maybe_backfill_cpu_fleet(
+                    reason="stream_eviction",
+                    current_cvfc=current_cvfc,
+                    mix=mix,
+                    policy_iter=ref_policy_iter,
+                )
+                if added_bf:
+                    backfilled_vms.extend(added_bf)
 
             if accumulated_decisions >= poll_target_decisions:
                 break
-            if backpressure_state["staging_byte_cap_hits"] > 0 or backpressure_state["free_disk_floor_hits"] > 0:
+            if pass_backpressured:
                 break
-            if self.clock_fn() >= deadline or self.stop_event.is_set():
+            # Fleet-wide stall halt: no new usable decisions for >=20m (default 1200s) while not backpressured
+            fleet_stall_limit = float(self.config.stream_fleet_stall_timeout_sec)
+            fleet_stall_sec = now_after_poll - float(self._fleet_last_usable_decision_ts)
+            if fleet_stall_sec >= fleet_stall_limit:
+                fleet_stream_stalled = True
+                self.status = "HALTED_STREAM_STALL"
+                self.halt_reason = (
+                    f"fleet_stream_stall_no_usable_decisions({int(fleet_stall_sec)}s>={int(fleet_stall_limit)}s)"
+                )
+                self._log_escalation_alert(
+                    "HALTED_STREAM_STALL",
+                    f"Fleet produced 0 new usable decisions for {fleet_stall_sec:.0f}s (limit={fleet_stall_limit:.0f}s, not backpressured); halting cleanly.",
+                    details={
+                        "stall_sec": round(fleet_stall_sec, 1),
+                        "timeout_sec": fleet_stall_limit,
+                        "active_cpu_vms": sorted(self.fleet.active_cpu_vms.keys()),
+                        "stalled_restarted_vms": list(stalled_restarted_vms),
+                        "stalled_evicted_vms": list(stalled_evicted_vms),
+                    },
+                )
+                break
+            if now_after_poll >= deadline or self.stop_event.is_set():
                 break
 
             # Periodically verify actor liveness and auto-restart dead/preempted actors
@@ -7086,6 +7422,10 @@ class OnlineRLLineage:
                     "duplicate_chunks_skipped": duplicate_chunks_skipped,
                     "policy_push_retries": policy_push_retries,
                     "staging_backpressure": staging_backpressure_summary,
+                    "fleet_stream_stalled": fleet_stream_stalled,
+                    "stalled_restarted_vms": stalled_restarted_vms,
+                    "stalled_evicted_vms": stalled_evicted_vms,
+                    "backfilled_vms": backfilled_vms,
                     "errors": errors,
                     "engine_profile": self.config.engine_profile,
                 },
@@ -8257,13 +8597,34 @@ class OnlineRLLineage:
                 iteration=next_iter,
                 chunk_meta=collected_tel.to_dict(),
             )
-        if collected_tel.decisions < self.config.min_decisions_per_update:
+        extra_m = collected_tel.extra if isinstance(collected_tel.extra, Mapping) else {}
+        if self.status == "HALTED_STREAM_STALL" or bool(extra_m.get("fleet_stream_stalled")):
+            if self.status != "HALTED_STREAM_STALL":
+                self.status = "HALTED_STREAM_STALL"
+            if not self.halt_reason:
+                self.halt_reason = "fleet_stream_stall_no_usable_decisions"
             return {
                 "iteration": next_iter,
-                "status": "waiting_for_decisions",
+                "status": "HALTED_STREAM_STALL",
+                "stream_stalled": True,
+                "halt_reason": self.halt_reason,
                 "decisions": collected_tel.decisions,
                 "min_decisions_per_update": self.config.min_decisions_per_update,
             }
+        if collected_tel.decisions < self.config.min_decisions_per_update:
+            bp_map = extra_m.get("staging_backpressure") if isinstance(extra_m.get("staging_backpressure"), Mapping) else {}
+            is_bp = bool(
+                int(bp_map.get("staging_byte_cap_hits", 0) or 0) > 0
+                or int(bp_map.get("free_disk_floor_hits", 0) or 0) > 0
+            )
+            return {
+                "iteration": next_iter,
+                "status": "waiting_for_decisions",
+                "backpressured": is_bp,
+                "decisions": collected_tel.decisions,
+                "min_decisions_per_update": self.config.min_decisions_per_update,
+            }
+        self._fleet_last_usable_decision_ts = float(self.clock_fn())
 
         # 1b. Automatic Live Per-Batch Signal-Health Guard BEFORE burning GPU train compute
         if not self.config.dry_run:
@@ -8737,7 +9098,80 @@ class OnlineRLLineage:
             session_spend_usd=self.session_spend_usd,
             budget_state_path=self.config.budget_state_path,
             halt_lock_path=self.config.halt_lock_path,
+            now_ts=self.clock_fn(),
+            hourly_burn_rate_usd=self.fleet.hourly_burn_rate_usd(),
+            uncovered_session_spend_fn=self._uncovered_session_spend_since,
         )
+
+    def _resolve_registry_db_path(self) -> Path:
+        """Resolve `scientific_registry.db` path (uses custom test ledger dir when outside repo `runs/`, else `fc_lab_memory`)."""
+        import fc_lab_memory  # type: ignore
+
+        try:
+            default_runs = (REPO_ROOT / "runs").resolve()
+            ledger_parent = Path(self.config.ledger_path).resolve().parent
+            if ledger_parent != default_runs:
+                return ledger_parent / "scientific_registry.db"
+        except Exception:
+            pass
+        return fc_lab_memory.get_default_db_path()
+
+    def _record_terminal_experiment_once(self) -> Optional[int]:
+        """Write 1 idempotent terminal wave record (spend, status, halt_reason, accepted_steps) to `scientific_registry.db`."""
+        if self._terminal_experiment_recorded:
+            return None
+        try:
+            import fc_lab_memory  # type: ignore
+
+            db_path = self._resolve_registry_db_path()
+            tag = f"online_rl:{self.config.lineage_id}"
+            verdict = str(self.status or "stopped").upper()
+            spend_usd = round(max(0.0, float(self.session_spend_usd)), 4)
+            notes = (
+                f"status={self.status}; halt_reason={self.halt_reason}; "
+                f"accepted_steps={self.accepted_steps}; iterations={self.iteration}; "
+                f"spend_usd={spend_usd:.4f}"
+            )
+            cfg_payload = {
+                "lineage_id": self.config.lineage_id,
+                "mode": self.config.mode,
+                "actor_mode": self.config.actor_mode,
+                "engine_profile": self.config.engine_profile,
+                "status": self.status,
+                "halt_reason": self.halt_reason,
+                "iterations": int(self.iteration),
+                "accepted_steps": int(self.accepted_steps),
+                "rollbacks": int(self.rollbacks),
+                "session_spend_usd": spend_usd,
+            }
+            # Guard against duplicate identical terminal row if teardown is re-entered
+            with fc_lab_memory.connect(db_path) as conn:
+                existing = conn.execute(
+                    "SELECT id FROM experiments WHERE tag = ? AND checkpoint = ? AND verdict = ? AND notes = ? LIMIT 1",
+                    (tag, str(self.current_cvfc), verdict, notes),
+                ).fetchone()
+                if existing is not None:
+                    self._terminal_experiment_recorded = True
+                    return int(existing["id"])
+            row_id = fc_lab_memory.record_experiment(
+                tag=tag,
+                hypothesis=f"Online RL lineage {self.config.lineage_id} ({self.config.mode})",
+                checkpoint=str(self.current_cvfc),
+                engine_sha=str(self.engine_sha256),
+                config=cfg_payload,
+                cost_usd=spend_usd,
+                verdict=verdict,
+                notes=notes,
+                db_path=db_path,
+            )
+            self._terminal_experiment_recorded = True
+            return row_id
+        except Exception as exc:
+            print(
+                f"[fc_online_rl:{self.config.lineage_id}] WARN: failed recording terminal wave in scientific_registry.db: {exc}",
+                flush=True,
+            )
+            return None
 
     def run(self) -> Dict[str, Any]:
         """Run the continuous async online RL loop with hard signal, budget, and `finally:` VM safety."""
@@ -8776,6 +9210,8 @@ class OnlineRLLineage:
                         note=f"{self.config.lineage_id}:{self.config.mode}",
                     )
                 cpu_count, cpu_pool = parse_cpu_vm_spec(self.config.cpu_vms)
+                self._target_cpu_vm_count = cpu_count
+                self._cpu_vm_pool = list(cpu_pool)
                 if cpu_count > 0:
                     self.fleet.acquire_and_start_cpu_fleet(
                         cpu_count,
@@ -8786,6 +9222,7 @@ class OnlineRLLineage:
                 self.fleet.start_lease_heartbeat()
 
                 self._last_spend_clock = self.clock_fn()
+                self._fleet_last_usable_decision_ts = float(self._last_spend_clock)
                 self._publish_hot_reload()
                 if self.config.actor_mode == "stream" and not self.config.dry_run and self.collect_batch_fn is None:
                     self._start_streaming_actors(
@@ -8832,10 +9269,29 @@ class OnlineRLLineage:
                     if (
                         step_res.get("circuit_breaker_tripped")
                         or step_res.get("quarantined")
-                        or self.status in ("HALTED_ROLLBACK_CIRCUIT_BREAKER", "QUARANTINED_SIGNAL_HEALTH")
+                        or step_res.get("stream_stalled")
+                        or self.status in ("HALTED_ROLLBACK_CIRCUIT_BREAKER", "QUARANTINED_SIGNAL_HEALTH", "HALTED_STREAM_STALL")
                     ):
                         break
                     if step_res.get("status") == "waiting_for_decisions":
+                        if self.config.actor_mode == "stream" and self._fleet_last_usable_decision_ts is not None:
+                            now_wait = float(self.clock_fn())
+                            if step_res.get("backpressured"):
+                                self._fleet_last_usable_decision_ts = now_wait
+                            else:
+                                wait_stall_sec = now_wait - float(self._fleet_last_usable_decision_ts)
+                                if wait_stall_sec >= float(self.config.stream_fleet_stall_timeout_sec):
+                                    self.status = "HALTED_STREAM_STALL"
+                                    self.halt_reason = (
+                                        f"fleet_stream_stall_no_usable_decisions({int(wait_stall_sec)}s"
+                                        f">={int(self.config.stream_fleet_stall_timeout_sec)}s)"
+                                    )
+                                    self._log_escalation_alert(
+                                        "HALTED_STREAM_STALL",
+                                        f"Fleet produced 0 new usable decisions for {wait_stall_sec:.0f}s (not backpressured); halting cleanly.",
+                                        details={"stall_sec": round(wait_stall_sec, 1)},
+                                    )
+                                    break
                         wait_s = min(30.0, max(0.0, float(self.config.update_interval_sec) / 12.0))
                         if wait_s > 0.0:
                             self.sleep_fn(wait_s)
@@ -8864,6 +9320,7 @@ class OnlineRLLineage:
             self._accrue_session_spend()
             teardown_summary = self.fleet.stop_and_release_all()
             self.save_manifest_atomic()
+            self._record_terminal_experiment_once()
 
         final_budget = self._check_budget()
         return {

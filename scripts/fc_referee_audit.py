@@ -178,7 +178,7 @@ def audit_sealed_seeds_and_eval(
                 sealed_hits.append({"source": f"{ef.name}:{lineno}", "seed": seed})
             if int(r.get("cp_leak", 0) or 0) > 0:
                 cp_leak_rows += 1
-            sha = str(r.get("engine_sha256", "") or "").strip()
+            sha = str(r.get("engine_hash") or r.get("engine_sha256") or "").strip()
             arm = str(r.get("arm", "challenger") or "challenger").strip()
             if sha:
                 arm_shas.setdefault(arm, set()).add(sha)
@@ -191,7 +191,10 @@ def audit_sealed_seeds_and_eval(
         findings.append(_finding("SEALED_SEEDS_CONTAMINATED", "P0", "INTEGRITY", f"Unauthorized touch of sealed Deity seeds 900001..900036: {sealed_hits[:3]}", hard_violation=True, evidence={"hits": sealed_hits[:10]}))
     if sha_mismatches:
         findings.append(_finding("ENGINE_SHA_MISMATCH", "P0", "INTEGRITY", f"Engine SHA256 mismatch: {sha_mismatches[:2]}", hard_violation=True, evidence={"mismatches": sha_mismatches[:5]}))
-    return findings, {"sealed_seeds_untouched": not sealed_hits, "sealed_hits": sealed_hits, "eval_cp_leak_rows": cp_leak_rows, "engine_sha_mismatches": sha_mismatches}
+    if not eval_files:
+        findings.append(_finding("NO_EVAL_FILES_DISCOVERED", "WARN", "INTEGRITY", "No eval_games.jsonl files discovered; sealed-seed and engine-parity eval checks were unchecked.", hard_violation=False))
+    sealed_status: Any = False if sealed_hits else ("unchecked" if not eval_files else True)
+    return findings, {"sealed_seeds_untouched": sealed_status, "eval_files_checked": len(eval_files), "sealed_hits": sealed_hits, "eval_cp_leak_rows": cp_leak_rows, "engine_sha_mismatches": sha_mismatches}
 
 
 # --- 3. Training/Batch Invariants + 4 Architectural Ceiling Detectors ---
@@ -399,10 +402,12 @@ def run_referee_audit(
     all_findings = f_rules + f_eval + f_inv
     hard_violations = [f for f in all_findings if f.get("hard_violation")]
     verdict = "FAIL_HARD_VIOLATION" if hard_violations else ("CEILING_BREACH" if ceiling_breaches else ("WARN" if all_findings else "PASS"))
+    sealed_val = d_eval["sealed_seeds_untouched"]
+    sealed_label = "UNTOUCHED" if sealed_val is True else ("UNCHECKED (no eval files)" if sealed_val == "unchecked" else "CONTAMINATED")
     lines = [
         f"# Inline Verifier & Ceiling Audit ({ts_utc})",
         f"- **Verdict:** `{verdict}` | Hard P0: `{len(hard_violations)}` | Ceiling Breaches: `{len(ceiling_breaches)}`",
-        f"- **Sealed Seeds (`900001..900036`):** `{'UNTOUCHED' if d_eval['sealed_seeds_untouched'] else 'CONTAMINATED'}` | `cp_leak` rows: `{d_eval['eval_cp_leak_rows']}`",
+        f"- **Sealed Seeds (`900001..900036`):** `{sealed_label}` | `cp_leak` rows: `{d_eval['eval_cp_leak_rows']}`",
         "", "## Hard & Warning Findings",
     ] + ([f"- **[{f['severity']}/{f['category']}] `{f['code']}`**: {f['message']}" for f in all_findings] or ["- None"]) + [
         "", "## Architectural Ceiling Breaches",

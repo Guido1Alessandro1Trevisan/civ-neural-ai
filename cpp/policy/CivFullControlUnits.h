@@ -650,40 +650,49 @@ struct TurnThreatMap {
                 unitEntries.push_back(e);
 
                 // Stamp adjacent (radius 1) count & strength for O(1) CountAdjEnemies
-                // Enforce unit-domain compatibility, skip embarked units, and (under V26) skip non-combat civilians!
-                if (!e.isEmbarked && (!IsV26SpaceConvEnabled() || e.isCombat)) {
+                // Enforce unit-domain compatibility; under V26 skip non-combat civilians and
+                // stamp embarked combat units onto coastal land tiles with scaled amphibious threat.
+                const bool bV26On = IsV26SpaceConvEnabled();
+                if ((!e.isEmbarked && (!bV26On || e.isCombat)) || (bV26On && e.isCombat && e.isEmbarked)) {
                     for (int d = 0; d < static_cast<int>(NUM_DIRECTION_TYPES); ++d) {
                         const CvPlot* pAdj = plotDirection(e.x, e.y, static_cast<DirectionTypes>(d));
                         if (pAdj == NULL) continue;
-                        if (e.range == 0) {
+                        if (e.isEmbarked && pAdj->isWater()) continue;
+                        if (!e.isEmbarked && e.range == 0) {
                             if (!e.isWater && pAdj->isWater()) continue;
                             if (e.isWater && !pAdj->isWater() && !(pAdj->isCity() && pAdj->isCoastalLand())) continue;
                         }
-                        AddAdj(pAdj->GetPlotIndex(), 1, e.str1x);
+                        AddAdj(pAdj->GetPlotIndex(), 1, e.isEmbarked ? std::max(1, (e.str1x * 5) / 10) : e.str1x);
                     }
                 }
 
                 // Stamp radius-2 (strictly threatR2) and radius-3 (threatR3) threat with domain compatibility;
-                // skip embarked units since they cannot initiate combat!
-                if (e.isCombat && !e.isEmbarked) {
-                    const int stampR = (e.range >= 3 || e.baseMoves >= 3) ? 3 : 2;
+                // under V26, also stamp embarked combat units onto coastal land tiles with scaled amphibious threat
+                // so coastal cities & defenders see incoming naval invasions before they land!
+                if (e.isCombat && (!e.isEmbarked || bV26On)) {
+                    const int stampR = e.isEmbarked ? 3 : ((e.range >= 3 || e.baseMoves >= 3) ? 3 : 2);
+                    const int effStr = e.isEmbarked ? std::max(1, (e.str1x * 5) / 10) : e.str1x;
                     for (int dx = -stampR; dx <= stampR; ++dx) {
                         for (int dy = -stampR; dy <= stampR; ++dy) {
                             const CvPlot* pT = plotXYWithRangeCheck(e.x, e.y, dx, dy, stampR);
                             if (pT == NULL) continue;
                             const int dist = plotDistance(e.x, e.y, pT->getX(), pT->getY());
                             if (dist <= 0 || dist > stampR) continue;
-                            if (e.range == 0) {
+                            if (e.isEmbarked) {
+                                if (pT->isWater()) continue;
+                            } else if (e.range == 0) {
                                 if (!e.isWater && pT->isWater()) continue;
                                 if (e.isWater && !pT->isWater() && !(pT->isCity() && pT->isCoastalLand())) continue;
                             }
-                            const bool canReach = (dist <= 1) || (e.range >= dist) || (e.baseMoves >= dist);
+                            const bool canReach = e.isEmbarked
+                                ? (dist <= 3)
+                                : ((dist <= 1) || (e.range >= dist) || (e.baseMoves >= dist));
                             if (dist == 3 && !canReach) continue;
                             const int add = canReach
-                                ? ((dist == 1) ? e.str1x
-                                               : ((dist == 2) ? ((e.str1x * 7) / 10)
-                                                              : ((e.str1x * 5) / 10)))
-                                : (e.str1x / 3);
+                                ? ((dist == 1) ? effStr
+                                               : ((dist == 2) ? ((effStr * 7) / 10)
+                                                              : ((effStr * 5) / 10)))
+                                : (effStr / 3);
                             if (dist <= 2) {
                                 AddThreatR2(pT->GetPlotIndex(), add);
                             }
@@ -761,19 +770,60 @@ struct TurnThreatMap {
         const int cx = pPlot->getX();
         const int cy = pPlot->getY();
         int threat = 0;
+        const bool bV26On = IsV26SpaceConvEnabled();
         for (size_t i = 0; i < unitEntries.size(); ++i) {
             const VisUnitEntry& e = unitEntries[i];
-            if (!e.isCombat || e.isEmbarked) continue;
-            if (e.range == 0) {
+            if (!e.isCombat || (e.isEmbarked && !bV26On)) continue;
+            if (e.isEmbarked) {
+                if (pPlot->isWater()) continue;
+            } else if (e.range == 0) {
                 if (!e.isWater && pPlot->isWater()) continue;
                 if (e.isWater && !pPlot->isWater() && !(pPlot->isCity() && pPlot->isCoastalLand())) continue;
             }
             const int dist = plotDistance(cx, cy, e.x, e.y);
             if (dist <= 0 || dist > iRadius) continue;
+            if (e.isEmbarked && dist > 3) continue;
+            const bool canReach = e.isEmbarked
+                ? (dist <= 3)
+                : ((dist <= 1) || (e.range >= dist) || (e.baseMoves >= dist));
+            if (dist >= 3 && !canReach) continue;
+            const int effStr = e.isEmbarked ? std::max(1, (e.str1x * 5) / 10) : e.str1x;
+            if (canReach) {
+                threat += (dist == 1) ? effStr : ((dist == 2) ? ((effStr * 7) / 10) : ((effStr * 5) / 10));
+            } else {
+                threat += effStr / 3;
+            }
+        }
+        for (size_t i = 0; i < cityEntries.size(); ++i) {
+            const VisCityEntry& c = cityEntries[i];
+            const int dist = plotDistance(cx, cy, c.x, c.y);
+            if (dist <= 0 || dist > 2 || dist > iRadius) continue;
+            threat += c.threatVal;
+        }
+        return threat;
+    }
+
+    // V26: Estimate visible naval (sea-domain, ranged-over-water, or coastal city) threat
+    // to a water/embarkation tile up to iRadius (default 4) so fast Frigates/Caravels/Privateers
+    // never read as hexThreat=0 on embarkation hexes!
+    int EstimateNavalThreat(const CvPlot* pPlot, int iRadius = 4) const {
+        if (pPlot == NULL || !pPlot->isWater()) return 0;
+        const int cx = pPlot->getX();
+        const int cy = pPlot->getY();
+        int threat = 0;
+        for (size_t i = 0; i < unitEntries.size(); ++i) {
+            const VisUnitEntry& e = unitEntries[i];
+            if (!e.isCombat || e.isEmbarked) continue;
+            if (!e.isWater && e.range == 0) continue;
+            const int dist = plotDistance(cx, cy, e.x, e.y);
+            if (dist <= 0 || dist > iRadius) continue;
             const bool canReach = (dist <= 1) || (e.range >= dist) || (e.baseMoves >= dist);
             if (dist >= 3 && !canReach) continue;
             if (canReach) {
-                threat += (dist == 1) ? e.str1x : ((dist == 2) ? ((e.str1x * 7) / 10) : ((e.str1x * 5) / 10));
+                threat += (dist == 1) ? e.str1x
+                                      : ((dist == 2) ? ((e.str1x * 7) / 10)
+                                                     : ((dist == 3) ? ((e.str1x * 5) / 10)
+                                                                    : ((e.str1x * 4) / 10)));
             } else {
                 threat += e.str1x / 3;
             }
@@ -4202,9 +4252,30 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
             const bool bRecon = pUnit->IsRecon();
             threatMap.EnsureBuilt(ePlayer, eTeam);
             const float hpFrac = UnitsDetail::UnitHpFraction(pUnit);
-            const int curThreat = threatMap.EstimateThreat(pCurPlot, 2);
+            const bool bCurEmbarked = pUnit->isEmbarked();
+            const int curThreat = v26SpaceConv
+                ? (bCurEmbarked
+                       ? std::max(threatMap.EstimateThreat(pCurPlot, 3), threatMap.EstimateNavalThreat(pCurPlot, 4))
+                       : threatMap.EstimateThreat(pCurPlot, 3))
+                : threatMap.EstimateThreat(pCurPlot, 2);
             const int curAdjEnemies = threatMap.CountAdjEnemies(pCurPlot);
             const int curDefMod = pCurPlot->defenseModifier(eTeam, false, false);
+            // V26 Defense-Normalized Threat: scale threat by unit's effective defense strength
+            // (embarked defense when embarked/embarking) so Ancient Archers, Embarked Land Units,
+            // and Modern Infantry all see lethal threat on a consistent >= 1.0 scale.
+            const float eraEmbarkedDef = static_cast<float>(std::max(6, 3 + static_cast<int>(kPlayer.GetCurrentEra()) * 3));
+            const float myBaseLandDef = static_cast<float>(std::max(1, pUnit->GetBaseCombatStrength()));
+            const float myCurDefRaw = v26SpaceConv
+                ? (static_cast<float>(pUnit->GetMaxDefenseStrength(pCurPlot, NULL, NULL)) / 100.0f)
+                : 50.0f;
+            const float myCurDefStr = v26SpaceConv
+                ? std::max(8.0f, bCurEmbarked
+                                     ? ((myCurDefRaw > 0.5f) ? myCurDefRaw : eraEmbarkedDef)
+                                     : ((myCurDefRaw > 0.5f) ? myCurDefRaw : myBaseLandDef))
+                : 50.0f;
+            const float curThreatNorm = v26SpaceConv
+                ? UnitsDetail::ClampF(static_cast<float>(curThreat) / myCurDefStr, 0.0f, 6.0f)
+                : (static_cast<float>(curThreat) / 50.0f);
 
             std::vector<Candidate> cands;
             cands.reserve(28);
@@ -4413,7 +4484,7 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                         // FEAT_SCHEMA_V2: 100% pure raw factual observations + direct target stats!
                         c.v2_feat[0] = dmgFrac;
                         c.v2_feat[1] = static_cast<float>(selfAaRisk) / static_cast<float>(std::max(1, pUnit->GetCurrHitPoints()));
-                        c.v2_feat[2] = static_cast<float>(curThreat) / 50.0f;
+                        c.v2_feat[2] = curThreatNorm;
                         c.v2_feat[3] = hpFrac;
                         c.v2_feat[4] = targHpFrac;
                         c.v2_feat[5] = static_cast<float>(plotDistance(curX, curY, tx, ty)) * 0.1f;
@@ -4482,8 +4553,8 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                                             "SIEGE_SETUP_RANGED",
                                             0.0f);
                 c.v2_feat[0] = UnitsDetail::ClampF(static_cast<float>(targetsInRange) / 3.0f, 0.0f, 1.0f);
-                c.v2_feat[1] = static_cast<float>(curThreat) / 50.0f;
-                c.v2_feat[2] = static_cast<float>(curThreat) / 50.0f;
+                c.v2_feat[1] = curThreatNorm;
+                c.v2_feat[2] = curThreatNorm;
                 c.v2_feat[3] = hpFrac;
                 c.v2_feat[4] = static_cast<float>(curDefMod) / 100.0f;
                 c.v2_feat[5] = static_cast<float>(curAdjEnemies) / 4.0f;
@@ -4589,7 +4660,9 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                         static_cast<float>(atkStr) / static_cast<float>(defStr), 0.1f, 5.0f);
                     const bool riverCross = pCurPlot->isRiverCrossing(static_cast<DirectionTypes>(d));
                     const int defMod = pAdj->defenseModifier(eTeam, false, false);
-                    const int postThreat = threatMap.EstimateThreat(pAdj, 2);
+                    const int postThreat = v26SpaceConv
+                        ? threatMap.EstimateThreat(pAdj, 3)
+                        : threatMap.EstimateThreat(pAdj, 2);
                     const bool isOpTarget = (opPlan.target_x == pAdj->getX() && opPlan.target_y == pAdj->getY());
                     const bool nearDefCity = (opPlan.defend_x >= 0 &&
                                               plotDistance(pAdj->getX(), pAdj->getY(), opPlan.defend_x, opPlan.defend_y) <= 4);
@@ -4627,9 +4700,17 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                                                 (pEnemyCity != NULL ? "MELEE_ATTACK_CITY" : "MELEE_ATTACK_UNIT")),
                                                 0.0f);
                     // FEAT_SCHEMA_V2: 100% pure raw factual observations + direct target stats!
+                    float myPostDefStr = 50.0f;
+                    if (v26SpaceConv) {
+                        const float postDefRaw = static_cast<float>(pUnit->GetMaxDefenseStrength(pAdj, NULL, NULL)) / 100.0f;
+                        myPostDefStr = std::max(8.0f, (postDefRaw > 0.5f) ? postDefRaw : myBaseLandDef);
+                    }
+                    const float postThreatNorm = v26SpaceConv
+                        ? UnitsDetail::ClampF(static_cast<float>(postThreat) / myPostDefStr, 0.0f, 6.0f)
+                        : (static_cast<float>(postThreat) / 50.0f);
                     c.v2_feat[0] = ratio;
-                    c.v2_feat[1] = static_cast<float>(postThreat) / 50.0f;
-                    c.v2_feat[2] = static_cast<float>(curThreat) / 50.0f;
+                    c.v2_feat[1] = postThreatNorm;
+                    c.v2_feat[2] = curThreatNorm;
                     c.v2_feat[3] = hpFrac;
                     c.v2_feat[4] = defHpFrac;
                     c.v2_feat[5] = static_cast<float>(defStr) / 50.0f;
@@ -4819,7 +4900,9 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                     const CvUnit* pMate = pAdj->getBestDefender(ePlayer);
                     if (pMate == NULL || pMate == pUnit || !pMate->IsCombatUnit()) continue;
                     const float mateHp = UnitsDetail::UnitHpFraction(pMate);
-                    const int adjThreat = threatMap.EstimateThreat(pAdj, 2);
+                    const int adjThreat = v26SpaceConv
+                        ? threatMap.EstimateThreat(pAdj, 3)
+                        : threatMap.EstimateThreat(pAdj, 2);
                     const bool swapOutHurt = (hpFrac < 0.55f && mateHp > hpFrac + 0.20f && curThreat > adjThreat);
                     const float swapVal = swapOutHurt ? 3.2f : 0.6f;
                     Candidate c = MakeCandidate(static_cast<int>(ACT_SWAP_UNIT),
@@ -4827,9 +4910,17 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                                                 "UNIT_SWAP",
                                                 swapOutHurt ? 2.5f : 0.1f);
                     // FEAT_SCHEMA_V2: clean factual [0, 1] scale matching attack/move candidates
+                    float myAdjDefStr = 50.0f;
+                    if (v26SpaceConv) {
+                        const float adjDefRaw = static_cast<float>(pUnit->GetMaxDefenseStrength(pAdj, NULL, NULL)) / 100.0f;
+                        myAdjDefStr = std::max(8.0f, (adjDefRaw > 0.5f) ? adjDefRaw : myBaseLandDef);
+                    }
+                    const float adjThreatNorm = v26SpaceConv
+                        ? UnitsDetail::ClampF(static_cast<float>(adjThreat) / myAdjDefStr, 0.0f, 6.0f)
+                        : (static_cast<float>(adjThreat) / 50.0f);
                     c.v2_feat[0] = UnitsDetail::ClampF(mateHp - hpFrac, 0.0f, 1.0f);
-                    c.v2_feat[1] = static_cast<float>(adjThreat) / 50.0f;
-                    c.v2_feat[2] = static_cast<float>(curThreat) / 50.0f;
+                    c.v2_feat[1] = adjThreatNorm;
+                    c.v2_feat[2] = curThreatNorm;
                     c.v2_feat[3] = hpFrac;
                     c.v2_feat[4] = mateHp;
                     c.v2_feat[5] = static_cast<float>(pAdj->defenseModifier(eTeam, false, false)) / 100.0f;
@@ -5022,11 +5113,15 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                     const int hx = pHex->getX();
                     const int hy = pHex->getY();
                     const int hexPlotIdx = pHex->GetPlotIndex();
-                    const int hexThreat = threatMap.EstimateThreat(pHex, 2);
                     const int defMod = pHex->defenseModifier(eTeam, false, false);
                     const int unrev = UnitsDetail::CountNearbyUnrevealed(pHex, eTeam, 1);
                     const bool bGoody = (eDom == DOMAIN_LAND && pHex->isRevealedGoody(eTeam));
                     const bool bWillEmbark = (eDom == DOMAIN_LAND && pHex->isWater());
+                    const int hexThreat = v26SpaceConv
+                        ? (bWillEmbark
+                               ? std::max(threatMap.EstimateThreat(pHex, 3), threatMap.EstimateNavalThreat(pHex, 4))
+                               : threatMap.EstimateThreat(pHex, 3))
+                        : threatMap.EstimateThreat(pHex, 2);
 
                     // Exact BNW remaining moves after stepping to pHex (determines same-turn fire/attack capability!)
                     const int stepDist = plotDistance(curX, curY, hx, hy);
@@ -5192,9 +5287,27 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                                                 (bGoalIsExplore ? "MOVE_EXPLORE" : "MOVE_TACTICAL")),
                                                 0.0f);
                     // FEAT_SCHEMA_V2: 100% pure raw factual observations (ZERO val / riskPen!)
+                    float myHexDefStr = 50.0f;
+                    if (v26SpaceConv) {
+                        if (bWillEmbark) {
+                            const float embDef = bCurEmbarked
+                                ? ((myCurDefRaw > 0.5f) ? myCurDefRaw : eraEmbarkedDef)
+                                : std::min(std::max(8.0f, myBaseLandDef), eraEmbarkedDef);
+                            myHexDefStr = std::max(8.0f, embDef);
+                        } else if (bCurEmbarked && !pHex->isWater()) {
+                            const float landTerrainMult = std::max(0.5f, 1.0f + static_cast<float>(defMod) / 100.0f);
+                            myHexDefStr = std::max(8.0f, myBaseLandDef * landTerrainMult);
+                        } else {
+                            const float hexDefRaw = static_cast<float>(pUnit->GetMaxDefenseStrength(pHex, NULL, NULL)) / 100.0f;
+                            myHexDefStr = std::max(8.0f, (hexDefRaw > 0.5f) ? hexDefRaw : myBaseLandDef);
+                        }
+                    }
+                    const float hexThreatNorm = v26SpaceConv
+                        ? UnitsDetail::ClampF(static_cast<float>(hexThreat) / myHexDefStr, 0.0f, 6.0f)
+                        : (static_cast<float>(hexThreat) / 50.0f);
                     c.v2_feat[0] = goalProgress;
-                    c.v2_feat[1] = static_cast<float>(hexThreat) / 50.0f;
-                    c.v2_feat[2] = static_cast<float>(curThreat) / 50.0f;
+                    c.v2_feat[1] = hexThreatNorm;
+                    c.v2_feat[2] = curThreatNorm;
                     c.v2_feat[3] = hpFrac;
                     c.v2_feat[4] = static_cast<float>(defMod) / 100.0f;
                     c.v2_feat[5] = static_cast<float>(hexAdjEnemies) / 4.0f;
@@ -5345,8 +5458,8 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                                             (wantHeal && safeHere) ? 3.2f : (wantHeal ? 1.5f : -1.5f));
                 // FEAT_SCHEMA_V2: clean factual [0, 1] scale matching attack/move candidates (no 4.26 V1 attractor!)
                 c.v2_feat[0] = UnitsDetail::ClampF(1.0f - hpFrac, 0.0f, 1.0f);
-                c.v2_feat[1] = static_cast<float>(curThreat) / 50.0f;
-                c.v2_feat[2] = static_cast<float>(curThreat) / 50.0f;
+                c.v2_feat[1] = curThreatNorm;
+                c.v2_feat[2] = curThreatNorm;
                 c.v2_feat[3] = hpFrac;
                 c.v2_feat[4] = static_cast<float>(curDefMod) / 100.0f;
                 c.v2_feat[5] = pCurPlot->isCity() ? 1.0f : (pCurPlot->IsFriendlyTerritory(ePlayer) ? 0.5f : 0.0f);
@@ -5372,8 +5485,8 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                                             goodHold ? 1.2f : -0.5f);
                 // FEAT_SCHEMA_V2: clean factual [0, 1] scale matching attack/move candidates (no 1.80 V1 attractor!)
                 c.v2_feat[0] = 0.0f;
-                c.v2_feat[1] = static_cast<float>(curThreat) / 50.0f;
-                c.v2_feat[2] = static_cast<float>(curThreat) / 50.0f;
+                c.v2_feat[1] = curThreatNorm;
+                c.v2_feat[2] = curThreatNorm;
                 c.v2_feat[3] = hpFrac;
                 c.v2_feat[4] = static_cast<float>(curDefMod) / 100.0f;
                 c.v2_feat[5] = static_cast<float>(curAdjEnemies) / 4.0f;
@@ -5397,8 +5510,8 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                                             -0.8f);
                 // FEAT_SCHEMA_V2: clean factual [0, 1] scale matching attack/move candidates
                 c.v2_feat[0] = 0.0f;
-                c.v2_feat[1] = static_cast<float>(curThreat) / 50.0f;
-                c.v2_feat[2] = static_cast<float>(curThreat) / 50.0f;
+                c.v2_feat[1] = curThreatNorm;
+                c.v2_feat[2] = curThreatNorm;
                 c.v2_feat[3] = hpFrac;
                 c.v2_feat[4] = static_cast<float>(curDefMod) / 100.0f;
                 c.v2_feat[5] = static_cast<float>(curAdjEnemies) / 4.0f;
@@ -5420,8 +5533,8 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                                             -0.6f);
                 // FEAT_SCHEMA_V2: clean factual [0, 1] scale matching attack/move candidates
                 c.v2_feat[0] = 0.0f;
-                c.v2_feat[1] = static_cast<float>(curThreat) / 50.0f;
-                c.v2_feat[2] = static_cast<float>(curThreat) / 50.0f;
+                c.v2_feat[1] = curThreatNorm;
+                c.v2_feat[2] = curThreatNorm;
                 c.v2_feat[3] = hpFrac;
                 c.v2_feat[4] = static_cast<float>(curDefMod) / 100.0f;
                 c.v2_feat[5] = UnitsDetail::ClampF(static_cast<float>(passCount - 1 - idx) / 10.0f, 0.0f, 1.0f);

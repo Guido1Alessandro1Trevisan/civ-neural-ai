@@ -631,7 +631,7 @@ def run_live_binary_verification(
             repro_cmd = (
                 f"CIV5_FC_V26_SPACE_CONV=1 CIV5_FC_VARLEN_WORLD=1 "
                 f"python3 scripts/fc_continuous_verifier.py --binary {binary} "
-                f"--checkpoint {checkpoint} --seeds {seed} --turns {turns}"
+                f"--checkpoint {checkpoint} --seeds 1 --seed-base {seed} --turns {turns}"
             )
             job: Dict[str, Any] = {
                 "arm": "verifier",
@@ -801,7 +801,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--seed-base", type=int, default=940001, help="Base seed when --seeds is a count")
     ap.add_argument("--turns", type=int, default=120, help="Max turns per live verification game")
     ap.add_argument("--out-dir", type=Path, default=REPO_ROOT / "runs" / "continuous_verifier", help="Output directory")
-    ap.add_argument("--registry-db", type=Path, default=fc_lab_memory.DEFAULT_DB_PATH, help="SQLite scientific_registry.db path")
+    ap.add_argument("--registry-db", type=Path, default=None, help="SQLite scientific_registry.db path (defaults to CIV5_SCIENTIFIC_REGISTRY_DB or runs/scientific_registry.db)")
     ap.add_argument("--offline-only", action="store_true", help="Run fast (<5s) offline serializer/VarLen fuzzer without a binary")
     ap.add_argument("--fuzz-trials", type=int, default=12, help="Number of randomized offline VarLen .fct1 trials")
     ap.add_argument("--db-path", type=Path, default=None, help="Optional equal.db override for live binary mode")
@@ -852,10 +852,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     report_path = args.out_dir / "continuous_verifier_report.json"
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
+    eff_registry_db = args.registry_db if args.registry_db is not None else fc_lab_memory.get_default_db_path()
     try:
-        _record_verification_in_registry(report=report, registry_db=args.registry_db)
+        _record_verification_in_registry(report=report, registry_db=eff_registry_db)
     except Exception as exc:
-        print(f"[continuous_verifier] warning: failed recording to {args.registry_db}: {exc}", flush=True)
+        print(f"[continuous_verifier] warning: failed recording to {eff_registry_db}: {exc}", flush=True)
 
     print(
         f"[continuous_verifier] verdict={report['verdict']} mode={report['mode']} "

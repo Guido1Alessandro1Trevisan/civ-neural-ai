@@ -2276,6 +2276,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 merged_rows = _load_jsonl_files([out_dir / "eval_games.jsonl"]) if (out_dir / "eval_games.jsonl").is_file() else []
                 total_games = int(payload.get("total_games", len(merged_rows)) or 0)
                 total_cp_leak = sum(max(0, int(r.get("cp_leak", 0) or 0)) for r in merged_rows)
+                failed_games = sum(
+                    1
+                    for r in merged_rows
+                    if int(r.get("rc", 0) or 0) != 0
+                    or r.get("summary_valid") is False
+                    or int(r.get("cp_leak", 0) or 0) < 0
+                )
                 map_counts = dict(
                     sorted(
                         collections.Counter(
@@ -2299,12 +2306,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 receipt = {
                     "ok": bool(
                         total_games > 0
+                        and failed_games == 0
                         and total_cp_leak == 0
                         and (not engine_env or bool(payload.get("engine_env_verified", False)))
                     ),
                     "checkpoint_sha256": ckpt_sha256,
                     "engine_sha256": engine_sha256,
                     "total_games": total_games,
+                    "failed_games": failed_games,
                     "seed_start": int(args.seed_start),
                     "n_seeds": int(args.n_seeds),
                     "map_counts": map_counts,

@@ -1943,9 +1943,12 @@ def _row_cap_survived(row: Mapping[str, Any]) -> bool:
 def _row_t200_survived(row: Mapping[str, Any]) -> bool:
     snaps = row.get("snapshots") if isinstance(row.get("snapshots"), Mapping) else {}
     t200 = snaps.get("t200") if isinstance(snaps.get("t200"), Mapping) else {}
-    if t200 and "alive" in t200:
-        return bool(t200.get("alive"))
     end_turn = int(row.get("end_turn", 0) or 0)
+    if t200 and "alive" in t200:
+        snap_turn = int(t200.get("turn", end_turn) or 0)
+        if snap_turn >= 200 or end_turn >= 200:
+            return bool(t200.get("alive"))
+        return bool(row.get("official_win", False)) and end_turn > 0
     if end_turn >= 200:
         return True
     return bool(row.get("official_win", False)) and end_turn > 0
@@ -3235,6 +3238,21 @@ def _row_t200_sci(row: Mapping[str, Any]) -> float:
         return 0.0
 
 
+def _row_combat_kills_losses(row: Mapping[str, Any]) -> Optional[Tuple[float, float]]:
+    """Extract raw `(kills, losses)` counts preferring major-civ non-barbarian combat totals (includes Air)."""
+    if row.get("major_combat_kills") is not None or row.get("major_combat_losses") is not None:
+        k_tot = float(row.get("major_combat_kills") or 0)
+        l_tot = float(row.get("major_combat_losses") or 0)
+        return (k_tot, l_tot)
+    kill_keys = ("units_killed_land", "units_killed_naval", "units_killed_embarked")
+    loss_keys = ("units_lost_land", "units_lost_naval", "units_lost_embarked")
+    if any(row.get(k) is not None for k in (*kill_keys, *loss_keys)):
+        k_tot = sum(float(row.get(k) or 0) for k in kill_keys)
+        l_tot = sum(float(row.get(k) or 0) for k in loss_keys)
+        return (k_tot, l_tot)
+    return None
+
+
 def _row_combat_kd_ratio(row: Mapping[str, Any]) -> Optional[float]:
     raw = row.get("combat_kd_ratio")
     if raw is not None and raw != "":
@@ -3473,6 +3491,12 @@ def compute_reward_quality_and_routing(
 
     kd_all: List[float] = []
     kd_pangaea: List[float] = []
+    pooled_kills_all = 0.0
+    pooled_losses_all = 0.0
+    has_raw_kd_all = False
+    pooled_kills_pangaea = 0.0
+    pooled_losses_pangaea = 0.0
+    has_raw_kd_pangaea = False
     map_total: Dict[str, int] = collections.Counter()
     map_cap_lost: Dict[str, int] = collections.Counter()
 
@@ -3497,6 +3521,17 @@ def compute_reward_quality_and_routing(
             cap_lost_count += 1
             map_cap_lost[mkey] += 1
 
+        kl = _row_combat_kills_losses(r)
+        if kl is not None:
+            k_i, l_i = kl
+            if k_i > 0.0 or l_i > 0.0:
+                has_raw_kd_all = True
+                pooled_kills_all += k_i
+                pooled_losses_all += l_i
+                if mkey == "pangaea":
+                    has_raw_kd_pangaea = True
+                    pooled_kills_pangaea += k_i
+                    pooled_losses_pangaea += l_i
         kd_val = _row_combat_kd_ratio(r)
         if kd_val is not None:
             kd_all.append(kd_val)
@@ -3524,8 +3559,16 @@ def compute_reward_quality_and_routing(
         win_labels.append(won)
         surv_labels.append(survived)
 
-    combat_kd_mean = round(statistics.mean(kd_all), 4) if kd_all else None
-    combat_kd_pangaea = round(statistics.mean(kd_pangaea), 4) if kd_pangaea else None
+    combat_kd_mean = (
+        round(pooled_kills_all / max(1.0, pooled_losses_all), 4)
+        if has_raw_kd_all
+        else (round(statistics.mean(kd_all), 4) if kd_all else None)
+    )
+    combat_kd_pangaea = (
+        round(pooled_kills_pangaea / max(1.0, pooled_losses_pangaea), 4)
+        if has_raw_kd_pangaea
+        else (round(statistics.mean(kd_pangaea), 4) if kd_pangaea else None)
+    )
     cap_lost_frac = round(float(cap_lost_count) / float(n), 4) if n > 0 else 0.0
     cap_lost_by_map = {
         mk: round(float(map_cap_lost[mk]) / float(cnt), 4)

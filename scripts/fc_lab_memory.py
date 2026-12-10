@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -25,6 +26,20 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DB_PATH = REPO_ROOT / "runs" / "scientific_registry.db"
+
+
+def get_default_db_path() -> Path:
+    """Resolve default `scientific_registry.db` path, honoring `CIV5_SCIENTIFIC_REGISTRY_DB`."""
+    env_path = os.environ.get("CIV5_SCIENTIFIC_REGISTRY_DB", "").strip()
+    if env_path:
+        return Path(env_path)
+    return Path(DEFAULT_DB_PATH)
+
+
+def _resolve_db_path(db_path: Optional[Path] = None) -> Path:
+    if db_path is not None:
+        return Path(db_path)
+    return get_default_db_path()
 
 VALID_TABLES = ("experiments", "bugs", "hypotheses")
 
@@ -278,8 +293,8 @@ def _to_int(val: Any) -> Optional[int]:
 
 
 @contextmanager
-def connect(db_path: Path = DEFAULT_DB_PATH) -> Iterator[sqlite3.Connection]:
-    p = Path(db_path)
+def connect(db_path: Optional[Path] = None) -> Iterator[sqlite3.Connection]:
+    p = _resolve_db_path(db_path)
     p.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(p), timeout=30.0)
     conn.row_factory = sqlite3.Row
@@ -296,9 +311,9 @@ def connect(db_path: Path = DEFAULT_DB_PATH) -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
-def init_db(db_path: Path = DEFAULT_DB_PATH) -> Path:
+def init_db(db_path: Optional[Path] = None) -> Path:
     """Create database & tables if they do not exist; returns resolved path."""
-    p = Path(db_path)
+    p = _resolve_db_path(db_path)
     with connect(p):
         pass
     return p
@@ -322,7 +337,7 @@ def record_experiment(
     verdict: str = "PENDING",
     notes: str = "",
     ts_utc: Optional[str] = None,
-    db_path: Path = DEFAULT_DB_PATH,
+    db_path: Optional[Path] = None,
 ) -> int:
     """Insert one experiment record and return its integer row id."""
     if config_json is None:
@@ -373,7 +388,7 @@ def record_bug(
     fixed_sha: str = "",
     ts_utc: Optional[str] = None,
     upsert_by_title: bool = False,
-    db_path: Path = DEFAULT_DB_PATH,
+    db_path: Optional[Path] = None,
 ) -> int:
     """Insert (or optionally upsert by title) a bug record and return its row id."""
     ts = str(ts_utc or _utc_now())
@@ -432,7 +447,7 @@ def record_hypothesis(
     evidence: str = "",
     ts_utc: Optional[str] = None,
     upsert_by_statement: bool = False,
-    db_path: Path = DEFAULT_DB_PATH,
+    db_path: Optional[Path] = None,
 ) -> int:
     """Insert (or optionally upsert by program+statement) a hypothesis record and return its row id."""
     ts = str(ts_utc or _utc_now())
@@ -476,7 +491,7 @@ def query_recent(
     limit: int = 20,
     *,
     where: Optional[Mapping[str, Any]] = None,
-    db_path: Path = DEFAULT_DB_PATH,
+    db_path: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
     """Return the most recent rows (newest first) from `experiments`, `bugs`, or `hypotheses`."""
     if table not in VALID_TABLES:
@@ -503,7 +518,7 @@ def query_recent(
 def import_ledger_jsonl(
     jsonl_path: Path,
     *,
-    db_path: Path = DEFAULT_DB_PATH,
+    db_path: Optional[Path] = None,
 ) -> int:
     """Idempotently import records from `EXPERIMENT_LEDGER.jsonl` or `experiments.jsonl`.
 
@@ -597,7 +612,7 @@ def import_ledger_jsonl(
     return inserted
 
 
-def seed_known_bugs(db_path: Path = DEFAULT_DB_PATH) -> int:
+def seed_known_bugs(db_path: Optional[Path] = None) -> int:
     """Idempotently pre-populate confirmed Wave 5-8 bugs; returns count newly inserted."""
     inserted = 0
     ts = _utc_now()
@@ -631,9 +646,10 @@ def seed_known_bugs(db_path: Path = DEFAULT_DB_PATH) -> int:
     return inserted
 
 
-def get_summary(db_path: Path = DEFAULT_DB_PATH, limit: int = 10) -> Dict[str, Any]:
+def get_summary(db_path: Optional[Path] = None, limit: int = 10) -> Dict[str, Any]:
     """Return structured summary counts and recent rows across all 3 tables."""
-    with connect(db_path) as conn:
+    eff_db = _resolve_db_path(db_path)
+    with connect(eff_db) as conn:
         counts = {
             t: int(conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0])
             for t in VALID_TABLES
@@ -642,16 +658,16 @@ def get_summary(db_path: Path = DEFAULT_DB_PATH, limit: int = 10) -> Dict[str, A
             conn.execute("SELECT COUNT(*) FROM bugs WHERE status != 'FIXED'").fetchone()[0]
         )
     return {
-        "db_path": str(Path(db_path)),
+        "db_path": str(eff_db),
         "counts": counts,
         "open_bugs": open_bugs,
-        "recent_experiments": query_recent("experiments", limit=limit, db_path=db_path),
-        "recent_bugs": query_recent("bugs", limit=limit, db_path=db_path),
-        "recent_hypotheses": query_recent("hypotheses", limit=limit, db_path=db_path),
+        "recent_experiments": query_recent("experiments", limit=limit, db_path=eff_db),
+        "recent_bugs": query_recent("bugs", limit=limit, db_path=eff_db),
+        "recent_hypotheses": query_recent("hypotheses", limit=limit, db_path=eff_db),
     }
 
 
-def format_summary(db_path: Path = DEFAULT_DB_PATH, limit: int = 10) -> str:
+def format_summary(db_path: Optional[Path] = None, limit: int = 10) -> str:
     """Render a compact human-readable scientific registry summary."""
     s = get_summary(db_path=db_path, limit=limit)
     c = s["counts"]
@@ -684,7 +700,60 @@ def format_summary(db_path: Path = DEFAULT_DB_PATH, limit: int = 10) -> str:
     return "\n".join(lines)
 
 
-def propose_next_experiments(db_path: Path = DEFAULT_DB_PATH) -> Dict[str, Any]:
+def _parse_exp_config(exp: Mapping[str, Any]) -> Dict[str, Any]:
+    try:
+        raw = json.loads(str(exp.get("config_json") or "{}"))
+        if isinstance(raw, Mapping):
+            return dict(raw)
+    except Exception:
+        pass
+    return {}
+
+
+def _is_comparable_production_wave(exp: Mapping[str, Any]) -> bool:
+    """Return True iff `exp` is a scored production eval wave eligible for stagnation comparison."""
+    if exp.get("win_rate_pct") is None:
+        return False
+    tag = str(exp.get("tag") or "").strip().lower()
+    if not tag:
+        return False
+    if (
+        tag.startswith("continuous_verifier")
+        or tag == "challenger"
+        or tag.startswith(("challenger_", "challenger-", "challenger:"))
+        or tag == "test"
+        or tag.startswith(("test_", "test-", "test:"))
+        or tag.endswith(("_test", "-test"))
+        or tag.startswith("online_rl:")
+    ):
+        return False
+    cfg = _parse_exp_config(exp)
+    mode = str(cfg.get("mode") or "").strip().lower()
+    if mode in ("offline", "verifier", "test"):
+        return False
+    return True
+
+
+def _wave_cohort_key(exp: Mapping[str, Any]) -> Tuple[str, Tuple[str, ...]]:
+    """Group comparable production waves by `(mode, sorted_difficulties)`."""
+    cfg = _parse_exp_config(exp)
+    mode = str(
+        cfg.get("mode")
+        or ("sealed" if cfg.get("sealed") else ("dev_ladder" if cfg.get("dev_ladder") else "default"))
+    ).strip().lower()
+    diffs_raw = cfg.get("difficulties")
+    if diffs_raw is None:
+        diffs_raw = cfg.get("difficulty")
+    if isinstance(diffs_raw, str):
+        diffs = tuple(sorted(d.strip().lower() for d in diffs_raw.split(",") if d.strip()))
+    elif isinstance(diffs_raw, (list, tuple)):
+        diffs = tuple(sorted(str(d).strip().lower() for d in diffs_raw if str(d).strip()))
+    else:
+        diffs = ()
+    return (mode, diffs)
+
+
+def propose_next_experiments(db_path: Optional[Path] = None) -> Dict[str, Any]:
     """Query `experiments`, `bugs`, and `hypotheses` to rank next research tracks by info gain / USD.
 
     Explicitly flags open P0 bugs and win-rate stagnation (`>=2` consecutive flat waves with
@@ -694,7 +763,8 @@ def propose_next_experiments(db_path: Path = DEFAULT_DB_PATH) -> Dict[str, Any]:
       - `pbrs_reward_shaping`: Potential-Based Reward Shaping (PBRS) & Credit Audit
       - `counterfactual_branching`: Counterfactual Tree Branching / CRN-GRPO Distillation
     """
-    with connect(db_path) as conn:
+    eff_db = _resolve_db_path(db_path)
+    with connect(eff_db) as conn:
         open_bug_rows = [
             dict(r)
             for r in conn.execute(
@@ -717,14 +787,22 @@ def propose_next_experiments(db_path: Path = DEFAULT_DB_PATH) -> Dict[str, Any]:
     open_p0_bugs = [b for b in open_bug_rows if str(b.get("severity", "")).upper() == "P0"]
     open_non_p0_bugs = [b for b in open_bug_rows if str(b.get("severity", "")).upper() != "P0"]
 
-    scored_exps = [e for e in exp_rows if e.get("win_rate_pct") is not None]
-    latest_exp = scored_exps[-1] if scored_exps else (exp_rows[-1] if exp_rows else None)
+    comparable_exps = [e for e in exp_rows if _is_comparable_production_wave(e)]
+    latest_exp = comparable_exps[-1] if comparable_exps else None
+    latest_cohort: Optional[Tuple[str, Tuple[str, ...]]] = (
+        _wave_cohort_key(latest_exp) if latest_exp is not None else None
+    )
+    cohort_exps = (
+        [e for e in comparable_exps if _wave_cohort_key(e) == latest_cohort]
+        if latest_cohort is not None
+        else []
+    )
 
-    # Detect >=2 consecutive flat waves (< +5.0pp win-rate lift per transition)
+    # Detect >=2 consecutive flat waves (< +5.0pp win-rate lift per transition) strictly within the comparable cohort
     consecutive_flat_waves = 0
-    if len(scored_exps) >= 2:
-        for i in range(len(scored_exps) - 1, 0, -1):
-            delta_pp = float(scored_exps[i]["win_rate_pct"]) - float(scored_exps[i - 1]["win_rate_pct"])
+    if len(cohort_exps) >= 2:
+        for i in range(len(cohort_exps) - 1, 0, -1):
+            delta_pp = float(cohort_exps[i]["win_rate_pct"]) - float(cohort_exps[i - 1]["win_rate_pct"])
             if delta_pp < 5.0:
                 consecutive_flat_waves += 1
             else:
@@ -732,12 +810,9 @@ def propose_next_experiments(db_path: Path = DEFAULT_DB_PATH) -> Dict[str, Any]:
 
     latest_audits: List[str] = []
     if latest_exp is not None:
-        try:
-            cfg = json.loads(str(latest_exp.get("config_json") or "{}"))
-            if isinstance(cfg, Mapping) and isinstance(cfg.get("triggered_audits"), list):
-                latest_audits = [str(a) for a in cfg["triggered_audits"]]
-        except Exception:
-            pass
+        cfg = _parse_exp_config(latest_exp)
+        if isinstance(cfg.get("triggered_audits"), list):
+            latest_audits = [str(a) for a in cfg["triggered_audits"]]
         notes_s = str(latest_exp.get("notes") or "")
         if "two_flat_waves" in notes_s and "two_flat_waves" not in latest_audits:
             latest_audits.append("two_flat_waves")
@@ -821,14 +896,14 @@ def propose_next_experiments(db_path: Path = DEFAULT_DB_PATH) -> Dict[str, Any]:
 
     # 1. Turn-0 Baseline RL
     h_t0 = _match_hypotheses(("turn0", "turn-0", "baseline", "wave", "ppo", "on-policy"))
-    ig_t0 = 8.5 if len(scored_exps) < 2 else (2.5 if stagnation_detected else 6.0)
+    ig_t0 = 8.5 if len(cohort_exps) < 2 else (2.5 if stagnation_detected else 6.0)
     if open_p0_bugs:
         ig_t0 *= 0.25
     ig_t0 += 0.6 * min(len(h_t0), 3)
     cost_t0 = 45.0
     rationale_t0 = (
         "Establishes clean Turn-0 reference wave after Wave-8 fixes"
-        if len(scored_exps) < 2
+        if len(cohort_exps) < 2
         else (
             "Deprioritized under >=2 flat waves; repeating Turn-0 baseline has low marginal info gain"
             if stagnation_detected
@@ -959,18 +1034,23 @@ def propose_next_experiments(db_path: Path = DEFAULT_DB_PATH) -> Dict[str, Any]:
         cand["rank"] = rank_i
 
     return {
-        "db_path": str(Path(db_path)),
+        "db_path": str(eff_db),
         "open_p0_bugs": open_p0_bugs,
         "open_non_p0_bugs": open_non_p0_bugs,
         "stagnation_detected": stagnation_detected,
         "consecutive_flat_waves": consecutive_flat_waves,
+        "comparable_cohort": (
+            {"mode": latest_cohort[0], "difficulties": list(latest_cohort[1]), "n_waves": len(cohort_exps)}
+            if latest_cohort is not None
+            else None
+        ),
         "alerts": alerts,
         "latest_experiment": latest_exp,
         "ranked_tracks": candidates,
     }
 
 
-def format_next_experiments(db_path: Path = DEFAULT_DB_PATH) -> str:
+def format_next_experiments(db_path: Optional[Path] = None) -> str:
     """Render a compact human-readable prioritized next-experiments briefing."""
     plan = propose_next_experiments(db_path=db_path)
     lines = [
@@ -995,7 +1075,7 @@ def format_next_experiments(db_path: Path = DEFAULT_DB_PATH) -> str:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="CivRL SQLite scientific memory registry CLI")
-    ap.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="SQLite DB path")
+    ap.add_argument("--db", type=Path, default=None, help="SQLite DB path (defaults to CIV5_SCIENTIFIC_REGISTRY_DB or runs/scientific_registry.db)")
     ap.add_argument("--seed-known-bugs", action="store_true", help="Seed confirmed Wave 5-8 bugs (idempotent)")
     ap.add_argument("--import-ledger", type=Path, default=None, help="Import JSONL ledger into experiments table")
     ap.add_argument("--summary", action="store_true", help="Print registry summary")
@@ -1004,33 +1084,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--limit", type=int, default=10, help="Max rows per section in --summary")
     args = ap.parse_args(argv)
 
-    init_db(args.db)
+    eff_db = _resolve_db_path(args.db)
+    init_db(eff_db)
     did_action = False
 
     if args.seed_known_bugs:
-        n = seed_known_bugs(args.db)
+        n = seed_known_bugs(eff_db)
         if not args.json:
-            print(f"[fc_lab_memory] seeded {n} new Wave 5-8 bugs into {args.db}")
+            print(f"[fc_lab_memory] seeded {n} new Wave 5-8 bugs into {eff_db}")
         did_action = True
 
     if args.import_ledger is not None:
-        n = import_ledger_jsonl(args.import_ledger, db_path=args.db)
+        n = import_ledger_jsonl(args.import_ledger, db_path=eff_db)
         if not args.json:
             print(f"[fc_lab_memory] imported {n} new experiments from {args.import_ledger}")
         did_action = True
 
     if args.next_experiments:
         if args.json:
-            print(json.dumps(propose_next_experiments(args.db), indent=2, sort_keys=True))
+            print(json.dumps(propose_next_experiments(eff_db), indent=2, sort_keys=True))
         else:
-            print(format_next_experiments(args.db))
+            print(format_next_experiments(eff_db))
         did_action = True
 
     if args.summary or not did_action:
         if args.json:
-            print(json.dumps(get_summary(args.db, limit=args.limit), indent=2, sort_keys=True))
+            print(json.dumps(get_summary(eff_db, limit=args.limit), indent=2, sort_keys=True))
         else:
-            print(format_summary(args.db, limit=args.limit))
+            print(format_summary(eff_db, limit=args.limit))
 
     return 0
 

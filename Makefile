@@ -52,7 +52,14 @@ verify: zero-torch-check hypotheses-check
 		tests/test_arch_factorial_2x2.py \
 		tests/test_fc_subsystem_invariants.py \
 		tests/test_controller_harness.py \
-		tests/test_harness_hardening.py
+		tests/test_harness_hardening.py \
+		tests/test_learning_integrity_mutations.py \
+		tests/test_rl_differential_oracle.py \
+		tests/test_rl_production_learner_oracle.py \
+		tests/test_fc_on_mode_invariants.py \
+		tests/test_experiment_ledger_and_reward_audit.py
+	$(PYTHON) scripts/fc_learning_integrity_gate.py
+	CIV5_SCIENTIFIC_REGISTRY_DB=/tmp/civ5_verify_registry.db $(PYTHON) scripts/fc_continuous_verifier.py --offline-only
 
 test:
 	$(PYTEST) tests/

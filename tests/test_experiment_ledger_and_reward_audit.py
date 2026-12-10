@@ -468,3 +468,96 @@ def test_lab_memory_propose_next_experiments_flags_p0_and_stagnation(tmp_path: P
     # Verify CLI `--next-experiments --json` works cleanly
     rc = fc_lab_memory.main(["--db", str(db_path), "--next-experiments", "--json"])
     assert rc == 0
+
+
+def test_pooled_combat_kd_eliminates_peaceful_ratio_mirage() -> None:
+    """Pooled K/D (`sum(kills) / max(1, sum(losses))`) prevents peaceful 6.0-ratio games from masking 0.547 K/D."""
+    rows: List[Dict[str, Any]] = []
+    # 4 peaceful games: 6 kills, 0 losses each -> per-game combat_kd_ratio = 6.0!
+    for i in range(4):
+        r = _make_row(
+            seed=880001 + i,
+            map_name="Archipelago.lua",
+            official_win=True,
+            cap_lost=False,
+            combat_kd_ratio=6.0,
+            kd_net=6,
+            t200_sci=230.0,
+            apollo_done_turn=250,
+            ss_parts_added=6,
+        )
+        r.update({
+            "units_killed_land": 6,
+            "units_killed_naval": 0,
+            "units_killed_embarked": 0,
+            "units_lost_land": 0,
+            "units_lost_naval": 0,
+            "units_lost_embarked": 0,
+        })
+        rows.append(r)
+
+    # 12 Pangaea war games: 12 kills / 25 losses each (per-game ratio 0.48; pooled = 144/300 = 0.48)
+    for i in range(12):
+        r = _make_row(
+            seed=880101 + i,
+            map_name="Pangaea.lua",
+            official_win=False,
+            cap_lost=(i < 6),
+            combat_kd_ratio=0.48,
+            kd_net=-13,
+            t200_sci=170.0 if i >= 6 else 70.0,
+        )
+        r.update({
+            "units_killed_land": 10,
+            "units_killed_naval": 1,
+            "units_killed_embarked": 1,
+            "units_lost_land": 20,
+            "units_lost_naval": 2,
+            "units_lost_embarked": 3,
+        })
+        rows.append(r)
+
+    # 20 Continents war games: 10 kills / 20 losses each (per-game ratio 0.50; pooled = 200/400 = 0.50)
+    # Total across all 36 games: kills = 24 + 144 + 200 = 368, losses = 0 + 300 + 400 = 700
+    # Pooled K/D = 368 / 700 = 0.5257 (< 0.60 -> routes to tactical_combat!),
+    # whereas unweighted mean-of-ratios would be (4*6.0 + 12*0.48 + 20*0.50) / 36 = 1.1044!
+    for i in range(20):
+        r = _make_row(
+            seed=880201 + i,
+            map_name="Continents.lua",
+            official_win=(i < 2),
+            cap_lost=(i >= 14),
+            combat_kd_ratio=0.50,
+            kd_net=-10,
+            t200_sci=210.0 if i < 2 else 150.0,
+            apollo_done_turn=255 if i < 2 else None,
+            ss_parts_added=6 if i < 2 else 0,
+        )
+        r.update({
+            "units_killed_land": 8,
+            "units_killed_naval": 2,
+            "units_killed_embarked": 0,
+            "units_lost_land": 16,
+            "units_lost_naval": 2,
+            "units_lost_embarked": 2,
+        })
+        rows.append(r)
+
+    res = fc_eval.compute_reward_quality_and_routing(rows)
+    assert res["combat_kd_mean"] == pytest.approx(368.0 / 700.0, abs=1e-4)
+    assert res["combat_kd_pangaea"] == pytest.approx(144.0 / 300.0, abs=1e-4)
+    assert res["recommended_track"] == "tactical_combat"
+
+    # Zero-loss edge case: denominator clamped at max(1, sum(losses))
+    zero_loss_row = _make_row(seed=880999, map_name="Pangaea.lua", combat_kd_ratio=5.0, kd_net=5)
+    zero_loss_row.update({
+        "units_killed_land": 5,
+        "units_killed_naval": 0,
+        "units_killed_embarked": 0,
+        "units_lost_land": 0,
+        "units_lost_naval": 0,
+        "units_lost_embarked": 0,
+    })
+    res_zl = fc_eval.compute_reward_quality_and_routing([zero_loss_row])
+    assert res_zl["combat_kd_mean"] == pytest.approx(5.0, abs=1e-4)
+    assert res_zl["combat_kd_pangaea"] == pytest.approx(5.0, abs=1e-4)
