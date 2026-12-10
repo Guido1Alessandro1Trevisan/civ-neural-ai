@@ -1335,5 +1335,61 @@ def test_mutation_bug18_uncapped_prince_flooding_vs_causal_diff_quota(tmp_path: 
     assert meta_fix["diff_row_share"].get("king", 0.0) >= 0.67
 
 
+def test_mutation_bug19_bptt_mid_turn_reencode_stale_memory_vs_exact_2phase() -> None:
+    """Bug #19 mutation guard: feeding stale M_{t-1} to mid-turn re-encoded rows causes huge mem_drift_mse; 2-phase unroll gives 0.0."""
+    import torch
+    import fc_real_bnw_rl as bnw_rl
+    from civ_ai.civ5.models.pure_civformer import PureCivFormer
+    from civ_ai.civ5.training.fc_gpu_rl_trainer import _autocast_ctx, _unpack_rel_2bit_gpu
+
+    torch.manual_seed(190)
+    model = PureCivFormer(world_layers=1, action_layers=1, n_plans=10)
+    model.eval()
+    d_mem = model.d_mem
+    L = 64
+    N = 12  # 3 turns x 4 decisions (1 pre-reencode + 3 post-reencode = 75% post-reencode, matching production 78%!)
+    wf = torch.randn((N, L, 24), dtype=torch.float32) * 0.3
+    wt = torch.zeros((N, L), dtype=torch.uint8); wt[:, 1] = 1; wt[:, 2] = 2
+    wm = torch.zeros((N, L), dtype=torch.bool); wm[:, :6] = True
+    wqr = torch.zeros((N, L, 2), dtype=torch.int16)
+    wrel_p = torch.zeros((N, (L * L + 3) // 4), dtype=torch.uint8)
+    mp = torch.zeros((N, d_mem), dtype=torch.float32)
+    cur_m = torch.zeros((1, d_mem), dtype=torch.float32)
+    with torch.no_grad():
+        for t in range(3):
+            anc = t * 4
+            mp[anc] = cur_m[0]
+            _, m_next, _ = model.encode_world(
+                wf[anc : anc + 1], wt[anc : anc + 1], wm[anc : anc + 1], wqr[anc : anc + 1],
+                world_rel=_unpack_rel_2bit_gpu(wrel_p[anc : anc + 1]), mem_prev=cur_m, map_w=66, use_sdpa=True,
+            )
+            cur_m = m_next.detach()
+            mp[anc + 1 : anc + 4] = cur_m[0]
+
+    chunks = rl_fix.build_recurrent_turn_chunks(
+        np.zeros(N, dtype=np.int64),
+        np.repeat(np.arange(3, dtype=np.int64), 4),
+        np.arange(N, dtype=np.int64),
+        bptt_len=3, burn_in=0, decision_order=np.arange(N, dtype=np.int64),
+    )
+    with torch.no_grad():
+        out_fix = bnw_rl.unroll_bptt_chunk_minibatch(
+            model, chunks, np.array([0], dtype=np.int64),
+            wf=wf, wt=wt, wm=wm, wqr=wqr, wrel_p=wrel_p, mp=mp,
+            plan_probs_override_t=None, map_w=66, dev=torch.device("cpu"),
+            use_bf16=False, freeze_backbone=True,
+            unpack_rel_fn=_unpack_rel_2bit_gpu, autocast_ctx_fn=_autocast_ctx,
+        )
+    assert float(out_fix["mem_drift_mse"].item()) < 1e-8
+
+    # Mutated (legacy stale M_{t-1} on post-reencode rows): compute what old unroll produced on post-reencode rows
+    stale_errs = []
+    for t in range(3):
+        anc = t * 4
+        stale_errs.append(((mp[anc : anc + 1] - mp[anc + 1 : anc + 4]) ** 2).mean().item())
+    assert float(np.mean(stale_errs)) > 1e-3, "Mutation sanity: C++ mid-turn M_t must differ materially from M_{t-1}!"
+
+
+
 
 

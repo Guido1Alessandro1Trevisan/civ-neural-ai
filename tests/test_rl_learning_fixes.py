@@ -2402,6 +2402,122 @@ def test_bug18_streaming_diff_row_quota_prevents_prince_flooding(tmp_path: Path)
             assert not np.any(done_col[idx[:-1]])
 
 
+def test_bug19_bptt_mid_turn_reencode_mem_parity_and_autograd() -> None:
+    """Bug #19 regression: mid-turn re-encoded decisions (~78% of rows) must receive live M_t (not stale M_{t-1}) with autograd attached."""
+    import torch
+    import fc_real_bnw_rl as bnw_rl
+    from civ_ai.civ5.models.pure_civformer import PureCivFormer
+    from civ_ai.civ5.training import rl_methodology_fixes as rl_fix
+    from civ_ai.civ5.training.fc_gpu_rl_trainer import _autocast_ctx, _unpack_rel_2bit_gpu
+
+    torch.manual_seed(19)
+    model = PureCivFormer(world_layers=1, action_layers=1, n_plans=10)
+    model.eval()
+    d_mem = model.d_mem
+    L = 64
+    # Build 1 episode of 4 turns, 3 decisions per turn (1 pre-reencode anchor + 2 mid-turn post-reencode)
+    # matching exact C++ CivFullControlNet.h::EncodeWorldWithScratch semantics:
+    #   dec 0 (isNewTurn=true) reads M_{t-1} and commits M_t = GRU(world_anc, M_{t-1});
+    #   decs 1..2 (isNewTurn=false) read M_t!
+    n_turns = 4
+    decs_per_turn = 3
+    N = n_turns * decs_per_turn
+    wf = torch.randn((N, L, 24), dtype=torch.float32) * 0.2
+    wt = torch.zeros((N, L), dtype=torch.uint8)
+    wt[:, 1] = 1
+    wt[:, 2] = 2
+    wm = torch.zeros((N, L), dtype=torch.bool)
+    wm[:, :6] = True
+    wqr = torch.zeros((N, L, 2), dtype=torch.int16)
+    wrel_p = torch.zeros((N, (L * L + 3) // 4), dtype=torch.uint8)
+    mp = torch.zeros((N, d_mem), dtype=torch.float32)
+
+    cur_m = torch.zeros((1, d_mem), dtype=torch.float32)
+    with torch.no_grad():
+        for t in range(n_turns):
+            anc = t * decs_per_turn
+            mp[anc] = cur_m[0]
+            wrel_a = _unpack_rel_2bit_gpu(wrel_p[anc : anc + 1])
+            _, m_next, _ = model.encode_world(
+                wf[anc : anc + 1], wt[anc : anc + 1], wm[anc : anc + 1], wqr[anc : anc + 1],
+                world_rel=wrel_a, mem_prev=cur_m, map_w=66, use_sdpa=True,
+            )
+            cur_m = m_next.detach()
+            for j in range(1, decs_per_turn):
+                mp[anc + j] = cur_m[0]
+
+    ep_ids = np.zeros((N,), dtype=np.int64)
+    turns = np.repeat(np.arange(n_turns, dtype=np.int64), decs_per_turn)
+    dec_idx = np.arange(N, dtype=np.int64)
+    chunks = rl_fix.build_recurrent_turn_chunks(ep_ids, turns, dec_idx, bptt_len=4, burn_in=0, decision_order=dec_idx)
+
+    model.train()
+    out = bnw_rl.unroll_bptt_chunk_minibatch(
+        model, chunks, np.array([0], dtype=np.int64),
+        wf=wf, wt=wt, wm=wm, wqr=wqr, wrel_p=wrel_p, mp=mp,
+        plan_probs_override_t=None, map_w=66, dev=torch.device("cpu"),
+        use_bf16=False, freeze_backbone=False,
+        unpack_rel_fn=_unpack_rel_2bit_gpu, autocast_ctx_fn=_autocast_ctx,
+    )
+    # 1. Exact 1:1 C++ parity: ZERO mem drift on BOTH pre-reencode and post-reencode decisions!
+    assert float(out["mem_drift_mse"].item()) < 1e-8
+    assert (out["mem_drift_sum"] / max(1, out["mem_drift_cnt"])) < 1e-5
+    # 2. Every decision visited exactly once!
+    assert sorted(out["idx"].tolist()) == list(range(N))
+    # 3. Autograd flows through Phase-2 post-reencode outputs back into mem_gru!
+    post_mask = torch.tensor([int(i) % decs_per_turn != 0 for i in out["idx"].tolist()], dtype=torch.bool)
+    model.zero_grad(set_to_none=True)
+    loss_post = out["H_w"][post_mask].pow(2).mean()
+    loss_post.backward()
+    gru_gn = float(model.mem_gru.weight_ih.grad.norm().item()) if model.mem_gru.weight_ih.grad is not None else 0.0
+    assert gru_gn > 1e-6, "Phase-2 post-reencode rows must backprop live gradients into mem_gru!"
+
+
+def test_bug20_l4_bptt_bucket_scaling_and_diff_stratified_val_split() -> None:
+    """Bug #20 + val split regression: <=28 GiB GPUs scale L=192 BPTT minibatches 0.5x, set expandable_segments, and stratify val by diff_id."""
+    import fc_real_bnw_rl as bnw_rl
+
+    # 1. VRAM-aware BPTT bucket scaling: L4 (22 GB) scales L=192 -> 0.5x; A100 (40 GB) leaves untouched
+    l4_scales = bnw_rl.resolve_bptt_bucket_target_scales(22.03, bptt_len=8)
+    assert l4_scales is not None and l4_scales[192] == pytest.approx(0.50) and l4_scales[128] == pytest.approx(0.75)
+    assert bnw_rl.resolve_bptt_bucket_target_scales(40.0, bptt_len=8) is None
+    assert bnw_rl.resolve_bptt_bucket_target_scales(22.03, bptt_len=1) is None
+
+    counts = np.full((12,), 256, dtype=np.int64)
+    buckets = np.array([64] * 4 + [192] * 8, dtype=np.int64)
+    batches_l4 = bnw_rl.build_length_bucketed_bptt_minibatches(
+        counts, buckets, minibatch_size=1024, bucket_target_scales=l4_scales
+    )
+    # L=192 bucket (8 chunks @ 256 = 2048 decs) must pack at target <= 512 decs (<=2 chunks/mb -> 4 mbs),
+    # while L=64 bucket (4 chunks @ 256 = 1024 decs) packs into 1 mb of 4 chunks!
+    l192_mbs = [mb for mb in batches_l4 if int(buckets[mb[0]]) == 192]
+    l64_mbs = [mb for mb in batches_l4 if int(buckets[mb[0]]) == 64]
+    assert len(l64_mbs) == 1
+    assert len(l192_mbs) == 4
+    assert all(int(counts[mb].sum()) <= 512 for mb in l192_mbs)
+
+    # 2. PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True in learner env
+    env = online_rl.build_learner_env(sub12_kl_mult=4.0, gamma=0.9985, target_kl=0.025)
+    assert env.get("PYTORCH_CUDA_ALLOC_CONF") == "expandable_segments:True"
+
+    # 3. Difficulty-stratified validation split ensures ALL difficulties appear in val (never 95% Prince / 0% Emperor!)
+    seeds = np.concatenate([np.full(50, s, dtype=np.int64) for s in range(1, 31)])
+    diffs = np.concatenate([
+        np.full(50 * 15, 0, dtype=np.int64),
+        np.full(50 * 10, 1, dtype=np.int64),
+        np.full(50 * 5, 2, dtype=np.int64),
+    ])
+    outcomes = np.zeros(len(seeds), dtype=np.float32)
+    outcomes[: 50 * 5] = 1.0  # 5 winning Prince seeds
+    tr_idx, va_idx, info = bnw_rl.build_stratified_seed_val_split(
+        seeds, val_frac=0.20, rng_seed=42, official_outcome=outcomes, diff_ids=diffs
+    )
+    assert info["diff_stratified"] is True
+    assert set(np.unique(diffs[va_idx]).tolist()) == {0, 1, 2}
+    assert len(set(seeds[tr_idx].tolist()) & set(seeds[va_idx].tolist())) == 0
+
+
+
 
 
 

@@ -416,10 +416,11 @@ def build_stratified_seed_val_split(
     rng_seed: int,
     official_outcome: Optional[np.ndarray] = None,
     returns: Optional[np.ndarray] = None,
+    diff_ids: Optional[np.ndarray] = None,
     min_train_samples: int = 64,
     min_val_samples: int = 32,
 ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
-    """Build a strictly seed-grouped, outcome-stratified train/val index split (zero map leak)."""
+    """Build a strictly seed-grouped, difficulty- and outcome-stratified train/val index split (zero map leak)."""
     seeds = np.asarray(seeds_np, dtype=np.int64).reshape(-1)
     n = int(seeds.shape[0])
     uniq_seeds = np.unique(seeds)
@@ -432,6 +433,7 @@ def build_stratified_seed_val_split(
         "val_pos_seeds": 0,
         "val_neg_seeds": 0,
         "stratified": False,
+        "diff_stratified": False,
     }
     if not (0.0 < float(val_frac) < 0.5) or n == 0 or n_uniq < 5:
         return full_tr, empty_val, base_info
@@ -467,11 +469,96 @@ def build_stratified_seed_val_split(
     cand_val = rng_sp.choice(uniq_seeds, size=n_val_s, replace=False)
 
     stratified_used = False
+    diff_stratified_used = False
     pos_seed_set: set[int] = set()
-    if seed_pos_flags is not None and n_val_s >= 2:
+    if seed_pos_flags is not None:
+        pos_seed_set = set(uniq_seeds[seed_pos_flags].tolist())
+
+    # Optional difficulty-aware stratification so held-out val metrics represent ALL difficulties in the batch
+    seed_diffs: Optional[np.ndarray] = None
+    if diff_ids is not None:
+        d_arr = np.asarray(diff_ids, dtype=np.int64).reshape(-1)
+        if d_arr.shape[0] == n:
+            sd = np.array([int(d_arr[seeds == s][0]) for s in uniq_seeds], dtype=np.int64)
+            uniq_d = np.unique(sd)
+            if int(uniq_d.size) >= 2 and n_val_s >= int(uniq_d.size):
+                seed_diffs = sd
+
+    if seed_diffs is not None:
+        uniq_d = np.unique(seed_diffs)
+        # Allocate val seeds across difficulties proportionally (guaranteeing >=1 for each diff with >=2 seeds)
+        alloc: Dict[int, int] = {}
+        elig_d = [int(dv) for dv in uniq_d.tolist() if int(np.sum(seed_diffs == dv)) >= 2]
+        rem_v = n_val_s
+        for dv in elig_d:
+            if rem_v > 0:
+                alloc[dv] = 1
+                rem_v -= 1
+        # Distribute remaining slots proportionally to remaining train-eligible capacity
+        for dv in sorted(int(x) for x in uniq_d.tolist()):
+            alloc.setdefault(dv, 0)
+        if rem_v > 0:
+            caps = {dv: max(0, int(np.sum(seed_diffs == dv)) - 1 - alloc[dv]) for dv in alloc}
+            cap_sum = sum(caps.values())
+            if cap_sum > 0:
+                fracs = {dv: (rem_v * caps[dv] / float(cap_sum)) for dv in alloc}
+                for dv in alloc:
+                    add_k = min(caps[dv], int(math.floor(fracs[dv])))
+                    alloc[dv] += add_k
+                    rem_v -= add_k
+                if rem_v > 0:
+                    order_d = sorted(alloc.keys(), key=lambda dv: (-(fracs[dv] - math.floor(fracs[dv])), -caps[dv], dv))
+                    for dv in order_d:
+                        if rem_v <= 0:
+                            break
+                        if alloc[dv] < int(np.sum(seed_diffs == dv)) - 1:
+                            alloc[dv] += 1
+                            rem_v -= 1
+        val_seeds: set[int] = set()
+        for dv in sorted(alloc.keys()):
+            k_d = alloc[dv]
+            if k_d <= 0:
+                continue
+            pool_d = uniq_seeds[seed_diffs == dv]
+            if seed_pos_flags is not None and k_d >= 2:
+                m_pos_d = seed_pos_flags[seed_diffs == dv]
+                pos_d = pool_d[m_pos_d]
+                neg_d = pool_d[~m_pos_d]
+                if int(pos_d.size) > 0 and int(neg_d.size) > 0:
+                    k_pos = max(1, min(int(round(k_d * float(pos_d.size) / float(pool_d.size))), int(pos_d.size), k_d - 1))
+                    k_pos = max(k_pos, k_d - int(neg_d.size))
+                    k_neg = k_d - k_pos
+                    val_seeds.update(rng_sp.choice(pos_d, size=k_pos, replace=False).tolist())
+                    val_seeds.update(rng_sp.choice(neg_d, size=k_neg, replace=False).tolist())
+                    stratified_used = True
+                    continue
+            val_seeds.update(rng_sp.choice(pool_d, size=min(k_d, int(pool_d.size)), replace=False).tolist())
+        # Ensure at least 1 positive seed overall when outcome labels have both classes
+        if seed_pos_flags is not None and len(pos_seed_set) > 0 and len(pos_seed_set) < n_uniq:
+            has_pos = any(s in pos_seed_set for s in val_seeds)
+            has_neg = any(s not in pos_seed_set for s in val_seeds)
+            if not has_pos and len(val_seeds) >= 2:
+                # Swap one seed from a difficulty that contains a positive seed
+                pos_candidates = [int(s) for s in uniq_seeds[seed_pos_flags].tolist() if int(s) not in val_seeds]
+                if pos_candidates:
+                    p_pick = int(rng_sp.choice(np.asarray(pos_candidates, dtype=np.int64)))
+                    p_diff = int(seed_diffs[np.flatnonzero(uniq_seeds == p_pick)[0]])
+                    same_d_val = [s for s in val_seeds if int(seed_diffs[np.flatnonzero(uniq_seeds == s)[0]]) == p_diff]
+                    drop_s = int(same_d_val[0]) if same_d_val else int(sorted(val_seeds)[0])
+                    val_seeds.discard(drop_s)
+                    val_seeds.add(p_pick)
+                    stratified_used = True
+            elif not has_neg and len(val_seeds) >= 2:
+                neg_candidates = [int(s) for s in uniq_seeds[~seed_pos_flags].tolist() if int(s) not in val_seeds]
+                if neg_candidates:
+                    n_pick = int(rng_sp.choice(np.asarray(neg_candidates, dtype=np.int64)))
+                    val_seeds.discard(int(sorted(val_seeds)[0]))
+                    val_seeds.add(n_pick)
+                    stratified_used = True
+        diff_stratified_used = True
+    elif seed_pos_flags is not None and n_val_s >= 2:
         pos_seeds = uniq_seeds[seed_pos_flags]
         neg_seeds = uniq_seeds[~seed_pos_flags]
-        pos_seed_set = set(pos_seeds.tolist())
         n_pos = int(pos_seeds.size)
         n_neg = int(neg_seeds.size)
         if n_pos > 0 and n_neg > 0:
@@ -491,8 +578,6 @@ def build_stratified_seed_val_split(
             val_seeds = set(cand_val.tolist())
     else:
         val_seeds = set(cand_val.tolist())
-        if seed_pos_flags is not None:
-            pos_seed_set = set(uniq_seeds[seed_pos_flags].tolist())
 
     val_mask_np = np.isin(seeds, list(val_seeds))
     tr_np = np.nonzero(~val_mask_np)[0].astype(np.int64, copy=False)
@@ -508,6 +593,7 @@ def build_stratified_seed_val_split(
         "val_pos_seeds": int(val_pos_cnt),
         "val_neg_seeds": int(val_neg_cnt),
         "stratified": bool(stratified_used),
+        "diff_stratified": bool(diff_stratified_used),
     }
 
 
@@ -1653,10 +1739,29 @@ def compute_bptt_chunk_world_buckets(
     return buckets
 
 
+def resolve_bptt_bucket_target_scales(
+    total_vram_gb: Optional[float],
+    bptt_len: int,
+) -> Optional[Dict[int, float]]:
+    """Return VRAM-safe per-bucket BPTT minibatch decision scale factors for <=28 GiB GPUs (e.g. 22 GB L4).
+
+    Bug #20 fix: on 22 GB L4 GPUs with `bptt_len > 1`, `L=192` BPTT chunks require ~3x the
+    attention/hex-bias activation memory of `L=64` and OOM at `minibatch_size=1024`. Scaling
+    `L=128 -> 0.75x` and `L=192 -> 0.50x` keeps peak VRAM safely under 18 GiB without affecting A100s.
+    """
+    if int(bptt_len) <= 1 or total_vram_gb is None:
+        return None
+    if float(total_vram_gb) < 28.0:
+        return {128: 0.75, 192: 0.50}
+    return None
+
+
 def build_length_bucketed_bptt_minibatches(
     chunk_active_dec_counts: Any,
     chunk_buckets: Optional[np.ndarray],
     minibatch_size: int,
+    *,
+    bucket_target_scales: Optional[Mapping[int, float]] = None,
 ) -> List[np.ndarray]:
     """Pack BPTT chunks into minibatches strictly within each world-length bucket and shuffle minibatch order."""
     import torch
@@ -1680,7 +1785,12 @@ def build_length_bucketed_bptt_minibatches(
             continue
         perm = torch.randperm(int(cids.size)).cpu().numpy()
         cids_shuf = cids[perm]
-        local_batches = pack_recurrent_chunk_minibatches(counts[cids_shuf], minibatch_size)
+        eff_target = int(minibatch_size)
+        if bucket_target_scales:
+            scale_b = float(bucket_target_scales.get(int(b), 1.0))
+            if scale_b > 0.0 and scale_b < 1.0:
+                eff_target = max(64, int(round(eff_target * scale_b)))
+        local_batches = pack_recurrent_chunk_minibatches(counts[cids_shuf], eff_target)
         for lb in local_batches:
             batches.append(cids_shuf[lb])
 
@@ -4382,113 +4492,212 @@ def unroll_bptt_chunk_minibatch(
 
         valid_pos_t = torch.from_numpy(valid_pos_np.astype(np.int64, copy=False)).to(dev)
 
+        # Bug #19 Fix (1:1 C++ CivFullControlNet.h::EncodeWorldWithScratch mid-turn mem parity):
+        # In C++, the first EncodeWorld of turn t (isNewTurn=true) computes M_t = GRU(world_anc, M_{t-1})
+        # and immediately commits cache.mem = M_t. All subsequent mid-turn re-encodes within turn t
+        # (isNewTurn=false, ~78% of decisions) read cache.mem = M_t (NOT M_{t-1}!).
+        # Also detect legacy subsampled-turn-start turns (~5.9%) where the true isNewTurn decision was
+        # dropped, leaving only post-reencode decisions whose stored mp already equals mp[next_turn_anchor].
+        anc_dec_t_all = torch.from_numpy(anchor_decision_idx[valid_cids_np, t].astype(np.int64, copy=False)).to(dev)
+        anc_mp_all = mp.index_select(0, anc_dec_t_all).float()
+        post_only_local_np = np.zeros((int(valid_pos_np.size),), dtype=np.bool_)
+        if t + 1 < window_len:
+            next_valid = valid_mask[valid_cids_np, t + 1]
+            next_consec = next_valid & (turns_t_np != 0) & (turn_numbers[valid_cids_np, t + 1] == (turns_t_np + 1))
+            if bool(np.any(next_consec)):
+                nc_idx = np.flatnonzero(next_consec)
+                next_anc_t = torch.from_numpy(
+                    anchor_decision_idx[valid_cids_np[nc_idx], t + 1].astype(np.int64, copy=False)
+                ).to(dev)
+                next_mp_f = mp.index_select(0, next_anc_t).float()
+                cur_mp_f = anc_mp_all[torch.from_numpy(nc_idx).to(dev)]
+                # Only treat as subsampled post-only when stored mp is non-zero, matches next turn's anchor,
+                # and (for active turns) has no internal pre->post split within this turn.
+                eq_next = ((cur_mp_f - next_mp_f).norm(dim=-1) <= 1e-2) & (cur_mp_f.norm(dim=-1) > 1e-2)
+                eq_next_np = eq_next.detach().cpu().numpy()
+                if bool(np.any(eq_next_np)):
+                    for k_loc in np.flatnonzero(eq_next_np).tolist():
+                        j_v = int(nc_idx[k_loc])
+                        cid_j = int(valid_cids_np[j_v])
+                        os_j = int(turn_dec_offsets[cid_j, t, 0])
+                        oe_j = int(turn_dec_offsets[cid_j, t, 1])
+                        has_internal_split = False
+                        if oe_j - os_j > 1:
+                            decs_j_t = torch.from_numpy(turn_dec_indices[os_j:oe_j].astype(np.int64, copy=False)).to(dev)
+                            mp_j = mp.index_select(0, decs_j_t).float()
+                            has_internal_split = bool(((mp_j - mp_j[0:1]).norm(dim=-1).max().item()) > 1e-2)
+                        if not has_internal_split:
+                            post_only_local_np[j_v] = True
+        if bool(np.any(post_only_local_np)):
+            po_local = np.flatnonzero(post_only_local_np)
+            po_pos_t = torch.from_numpy(valid_pos_np[po_local].astype(np.int64, copy=False)).to(dev)
+            po_anc_t = anc_dec_t_all[torch.from_numpy(po_local).to(dev)]
+            po_mem_t = mp.index_select(0, po_anc_t).detach().to(dtype=mem_state.dtype)
+            mem_state = mem_state.index_copy(0, po_pos_t, po_mem_t)
+            mem_gap_resync_cnt += int(po_local.size)
+
         if t < burn_in:
-            anc_dec_np = anchor_decision_idx[valid_cids_np, t]
-            anc_dec_t = torch.from_numpy(anc_dec_np.astype(np.int64, copy=False)).to(dev)
-            l_burn = _resolve_mb_world_len(world_len, anc_dec_t, l_stored_eff)
-            wrel_b = _unpack_rel_slice(wrel_p.index_select(0, anc_dec_t), l_burn)
-            ppo_b = (
-                plan_probs_override_t.index_select(0, anc_dec_t)
-                if plan_probs_override_t is not None
-                else None
-            )
-            with torch.no_grad():
-                with autocast_ctx_fn(dev, use_bf16):
-                    _, mem_next_b, _ = model.encode_world(
-                        wf.index_select(0, anc_dec_t)[:, :l_burn],
-                        wt.index_select(0, anc_dec_t)[:, :l_burn],
-                        wm.index_select(0, anc_dec_t)[:, :l_burn],
-                        wqr.index_select(0, anc_dec_t)[:, :l_burn],
-                        world_rel=wrel_b,
-                        mem_prev=mem_state.index_select(0, valid_pos_t),
-                        map_w=map_w,
-                        plan_probs_override=ppo_b,
-                        use_sdpa=True,
-                    )
-            mem_next_det = mem_next_b.detach().to(dtype=mem_state.dtype)
-            if int(valid_pos_t.shape[0]) == b_c:
-                mem_state = mem_next_det
-            else:
-                mem_state = mem_state.index_copy(0, valid_pos_t, mem_next_det)
+            step_local = np.flatnonzero(~post_only_local_np)
+            if step_local.size > 0:
+                step_pos_t = torch.from_numpy(valid_pos_np[step_local].astype(np.int64, copy=False)).to(dev)
+                anc_dec_t = anc_dec_t_all[torch.from_numpy(step_local).to(dev)]
+                l_burn = _resolve_mb_world_len(world_len, anc_dec_t, l_stored_eff)
+                wrel_b = _unpack_rel_slice(wrel_p.index_select(0, anc_dec_t), l_burn)
+                ppo_b = (
+                    plan_probs_override_t.index_select(0, anc_dec_t)
+                    if plan_probs_override_t is not None
+                    else None
+                )
+                with torch.no_grad():
+                    with autocast_ctx_fn(dev, use_bf16):
+                        _, mem_next_b, _ = model.encode_world(
+                            wf.index_select(0, anc_dec_t)[:, :l_burn],
+                            wt.index_select(0, anc_dec_t)[:, :l_burn],
+                            wm.index_select(0, anc_dec_t)[:, :l_burn],
+                            wqr.index_select(0, anc_dec_t)[:, :l_burn],
+                            world_rel=wrel_b,
+                            mem_prev=mem_state.index_select(0, step_pos_t),
+                            map_w=map_w,
+                            plan_probs_override=ppo_b,
+                            use_sdpa=True,
+                        )
+                mem_next_det = mem_next_b.detach().to(dtype=mem_state.dtype)
+                if int(step_pos_t.shape[0]) == b_c:
+                    mem_state = mem_next_det
+                else:
+                    mem_state = mem_state.index_copy(0, step_pos_t, mem_next_det)
             continue
 
-        # Active BPTT turn (t >= burn_in): gather all decisions in this turn across valid chunks
+        # Active BPTT turn (t >= burn_in): split into Phase 1 (pre-reencode rows with M_{t-1},
+        # plus any post-only resynced turns) -> advance mem_state = M_t (autograd ATTACHED!) ->
+        # Phase 2 (mid-turn post-reencode rows with live M_t, matching C++ EncodeWorldWithScratch 1:1!).
         off_s_t = turn_dec_offsets[valid_cids_np, t, 0]
         off_e_t = turn_dec_offsets[valid_cids_np, t, 1]
         cnt_t = off_e_t - off_s_t
         if bool(np.all(cnt_t == 1)):
-            dec_idx_np = anchor_decision_idx[valid_cids_np, t]
-            dec_chunk_pos_t = valid_pos_t
-            anchor_flat_t = torch.arange(int(valid_pos_np.size), dtype=torch.long, device=dev)
+            pre_dec_idx_t = anc_dec_t_all
+            pre_chunk_pos_t = valid_pos_t
+            adv_local = np.flatnonzero(~post_only_local_np)
+            adv_pos_t = torch.from_numpy(valid_pos_np[adv_local].astype(np.int64, copy=False)).to(dev)
+            adv_flat_t = torch.from_numpy(adv_local.astype(np.int64, copy=False)).to(dev)
+            post_dec_idx_t: Optional[Any] = None
+            post_chunk_pos_t: Optional[Any] = None
         else:
-            dec_slices: List[np.ndarray] = []
+            all_slices: List[np.ndarray] = []
             cpos_slices: List[np.ndarray] = []
-            anc_flat_list: List[int] = []
+            anc_rep_slices: List[np.ndarray] = []
+            t0_rep_slices: List[np.ndarray] = []
+            anc_flat_all: List[int] = []
             flat_off = 0
-            for pos_i, os_i, oe_i in zip(valid_pos_np.tolist(), off_s_t.tolist(), off_e_t.tolist()):
+            for j_v, (pos_i, os_i, oe_i) in enumerate(zip(valid_pos_np.tolist(), off_s_t.tolist(), off_e_t.tolist())):
                 c_i = oe_i - os_i
-                dec_slices.append(turn_dec_indices[os_i:oe_i])
+                decs_j = turn_dec_indices[os_i:oe_i]
+                all_slices.append(decs_j)
                 cpos_slices.append(np.full((c_i,), pos_i, dtype=np.int64))
-                anc_flat_list.append(flat_off)
+                anc_rep_slices.append(np.full((c_i,), int(decs_j[0]), dtype=np.int64))
+                t0_rep_slices.append(np.full((c_i,), bool(int(turns_t_np[j_v]) == 0), dtype=np.bool_))
+                anc_flat_all.append(flat_off)
                 flat_off += c_i
-            dec_idx_np = np.concatenate(dec_slices, axis=0)
-            dec_chunk_pos_t = torch.from_numpy(np.concatenate(cpos_slices, axis=0)).to(dev)
-            anchor_flat_t = torch.tensor(anc_flat_list, dtype=torch.long, device=dev)
+            all_dec_t = torch.from_numpy(np.concatenate(all_slices, axis=0).astype(np.int64, copy=False)).to(dev)
+            all_cpos_t = torch.from_numpy(np.concatenate(cpos_slices, axis=0).astype(np.int64, copy=False)).to(dev)
+            all_anc_t = torch.from_numpy(np.concatenate(anc_rep_slices, axis=0).astype(np.int64, copy=False)).to(dev)
+            all_t0_t = torch.from_numpy(np.concatenate(t0_rep_slices, axis=0).astype(np.bool_, copy=False)).to(dev)
+            # Vectorized single-kernel pre vs post-reencode classification on device (0 per-chunk syncs!)
+            # On turn == 0, C++ always resets pre-reencode memory to exact zeros (never trust corrupted mp[anc] on turn 0!).
+            anc_ref_mp = torch.where(
+                all_t0_t.unsqueeze(-1),
+                torch.zeros((int(all_dec_t.shape[0]), d_mem), device=dev, dtype=torch.float32),
+                mp.index_select(0, all_anc_t).float(),
+            )
+            mp_diff_norm = (mp.index_select(0, all_dec_t).float() - anc_ref_mp).norm(dim=-1)
+            is_post_t = mp_diff_norm > 1e-2
+            # Turn anchors (first decision of each turn) are ALWAYS Phase-1 pre-reencode (even if mp[anc] is corrupted on turn 0!)
+            if anc_flat_all:
+                is_post_t[torch.tensor(anc_flat_all, dtype=torch.long, device=dev)] = False
+            if bool(is_post_t.any().item()):
+                is_pre_t = ~is_post_t
+                pre_pos_in_all = torch.nonzero(is_pre_t, as_tuple=False).reshape(-1)
+                post_pos_in_all = torch.nonzero(is_post_t, as_tuple=False).reshape(-1)
+                pre_dec_idx_t = all_dec_t.index_select(0, pre_pos_in_all)
+                pre_chunk_pos_t = all_cpos_t.index_select(0, pre_pos_in_all)
+                post_dec_idx_t = all_dec_t.index_select(0, post_pos_in_all)
+                post_chunk_pos_t = all_cpos_t.index_select(0, post_pos_in_all)
+                # Map each chunk's anchor position (always pre-reencode since mp[anc]==mp[anc]) into pre_dec_idx_t
+                pre_rank_map = torch.cumsum(is_pre_t.long(), dim=0) - 1
+                adv_local = np.flatnonzero(~post_only_local_np)
+                adv_pos_t = torch.from_numpy(valid_pos_np[adv_local].astype(np.int64, copy=False)).to(dev)
+                anc_orig_adv = torch.tensor([anc_flat_all[int(k)] for k in adv_local.tolist()], dtype=torch.long, device=dev)
+                adv_flat_t = pre_rank_map.index_select(0, anc_orig_adv)
+            else:
+                pre_dec_idx_t = all_dec_t
+                pre_chunk_pos_t = all_cpos_t
+                adv_local = np.flatnonzero(~post_only_local_np)
+                adv_pos_t = torch.from_numpy(valid_pos_np[adv_local].astype(np.int64, copy=False)).to(dev)
+                adv_flat_t = torch.tensor([anc_flat_all[int(k)] for k in adv_local.tolist()], dtype=torch.long, device=dev)
+                post_dec_idx_t = None
+                post_chunk_pos_t = None
 
-        dec_idx_t = torch.from_numpy(dec_idx_np.astype(np.int64, copy=False)).to(dev)
-        mem_in_t = mem_state.index_select(0, dec_chunk_pos_t)
-
-        with torch.no_grad():
-            drift_t = (mem_in_t.detach().float() - mp.index_select(0, dec_idx_t).float()).norm(dim=-1)
-            mem_drift_sum += float(drift_t.sum().item())
-            mem_drift_cnt += int(drift_t.numel())
-
-        wrel_t = _unpack_rel_slice(wrel_p.index_select(0, dec_idx_t), l_active_mb)
-        ppo_t = (
-            plan_probs_override_t.index_select(0, dec_idx_t)
-            if plan_probs_override_t is not None
-            else None
-        )
-        with autocast_ctx_fn(dev, use_bf16):
-            if freeze_backbone:
-                with torch.no_grad():
-                    H_w_t, mem_n_t, _ = model.encode_world(
-                        wf.index_select(0, dec_idx_t)[:, :l_active_mb],
-                        wt.index_select(0, dec_idx_t)[:, :l_active_mb],
-                        wm.index_select(0, dec_idx_t)[:, :l_active_mb],
-                        wqr.index_select(0, dec_idx_t)[:, :l_active_mb],
-                        world_rel=wrel_t,
-                        mem_prev=mem_in_t,
+        def _run_world_phase(p_dec_t: Any, p_cpos_t: Any) -> Tuple[Any, Any, Any]:
+            nonlocal mem_drift_sum, mem_drift_cnt
+            p_mem_in = mem_state.index_select(0, p_cpos_t)
+            with torch.no_grad():
+                p_drift = (p_mem_in.detach().float() - mp.index_select(0, p_dec_t).float()).norm(dim=-1)
+                mem_drift_sum += float(p_drift.sum().item())
+                mem_drift_cnt += int(p_drift.numel())
+            p_wrel = _unpack_rel_slice(wrel_p.index_select(0, p_dec_t), l_active_mb)
+            p_ppo = (
+                plan_probs_override_t.index_select(0, p_dec_t)
+                if plan_probs_override_t is not None
+                else None
+            )
+            with autocast_ctx_fn(dev, use_bf16):
+                if freeze_backbone:
+                    with torch.no_grad():
+                        p_hw, p_mn, _ = model.encode_world(
+                            wf.index_select(0, p_dec_t)[:, :l_active_mb],
+                            wt.index_select(0, p_dec_t)[:, :l_active_mb],
+                            wm.index_select(0, p_dec_t)[:, :l_active_mb],
+                            wqr.index_select(0, p_dec_t)[:, :l_active_mb],
+                            world_rel=p_wrel,
+                            mem_prev=p_mem_in,
+                            map_w=map_w,
+                            plan_probs_override=p_ppo,
+                            use_sdpa=True,
+                        )
+                else:
+                    p_hw, p_mn, _ = model.encode_world(
+                        wf.index_select(0, p_dec_t)[:, :l_active_mb],
+                        wt.index_select(0, p_dec_t)[:, :l_active_mb],
+                        wm.index_select(0, p_dec_t)[:, :l_active_mb],
+                        wqr.index_select(0, p_dec_t)[:, :l_active_mb],
+                        world_rel=p_wrel,
+                        mem_prev=p_mem_in,
                         map_w=map_w,
-                        plan_probs_override=ppo_t,
+                        plan_probs_override=p_ppo,
                         use_sdpa=True,
                     )
-            else:
-                H_w_t, mem_n_t, _ = model.encode_world(
-                    wf.index_select(0, dec_idx_t)[:, :l_active_mb],
-                    wt.index_select(0, dec_idx_t)[:, :l_active_mb],
-                    wm.index_select(0, dec_idx_t)[:, :l_active_mb],
-                    wqr.index_select(0, dec_idx_t)[:, :l_active_mb],
-                    world_rel=wrel_t,
-                    mem_prev=mem_in_t,
-                    map_w=map_w,
-                    plan_probs_override=ppo_t,
-                    use_sdpa=True,
-                )
+            dec_idx_list.append(p_dec_t)
+            h_w_list.append(p_hw)
+            mem_n_list.append(p_mn)
+            mem_in_list.append(p_mem_in)
+            pma_list.append(getattr(model, "_last_pma_summary", None))
+            plan_lg_list.append(getattr(model, "_last_plan_logits", None))
+            return p_hw, p_mn, p_mem_in
 
-        dec_idx_list.append(dec_idx_t)
-        h_w_list.append(H_w_t)
-        mem_n_list.append(mem_n_t)
-        mem_in_list.append(mem_in_t)
-        pma_list.append(getattr(model, "_last_pma_summary", None))
-        plan_lg_list.append(getattr(model, "_last_plan_logits", None))
+        # Phase 1: pre-reencode decisions with M_{t-1}
+        _, mem_n_pre, _ = _run_world_phase(pre_dec_idx_t, pre_chunk_pos_t)
 
         # Advance turn-level mem_state ONCE per turn from turn-anchor decisions (autograd ATTACHED!)
-        mem_next_anchors = mem_n_t.index_select(0, anchor_flat_t).to(dtype=mem_state.dtype)
-        if int(valid_pos_t.shape[0]) == b_c:
-            mem_state = mem_next_anchors
-        else:
-            mem_state = mem_state.index_copy(0, valid_pos_t, mem_next_anchors)
+        if int(adv_pos_t.shape[0]) > 0:
+            mem_next_anchors = mem_n_pre.index_select(0, adv_flat_t).to(dtype=mem_state.dtype)
+            if int(adv_pos_t.shape[0]) == b_c:
+                mem_state = mem_next_anchors
+            else:
+                mem_state = mem_state.index_copy(0, adv_pos_t, mem_next_anchors)
+
+        # Phase 2: mid-turn post-reencode decisions with live M_t (autograd ATTACHED through mem_state!)
+        if post_dec_idx_t is not None and post_chunk_pos_t is not None and int(post_dec_idx_t.shape[0]) > 0:
+            _run_world_phase(post_dec_idx_t, post_chunk_pos_t)
 
     if mem_state_post_burn_in is None:
         mem_state_post_burn_in = mem_state.detach().float().clone()
@@ -4775,6 +4984,7 @@ def cmd_train(args: argparse.Namespace) -> int:
             rng_seed=int(args.seed),
             official_outcome=(data[outcome_key_early] if outcome_key_early is not None else None),
             returns=data["returns"],
+            diff_ids=(data["diff_id"].astype(np.int64, copy=False) if "diff_id" in data else None),
         )
         if int(va_np.size) > 0:
             train_idx_t = torch.from_numpy(tr_np.astype(np.int64)).to(dev)
@@ -5438,6 +5648,14 @@ def cmd_train(args: argparse.Namespace) -> int:
             flush=True,
         )
 
+    bptt_bucket_scales: Optional[Dict[int, float]] = None
+    if dev.type == "cuda" and bptt_len > 1:
+        try:
+            _gpu_vram_gb = float(torch.cuda.get_device_properties(dev).total_memory) / float(1024 ** 3)
+            bptt_bucket_scales = resolve_bptt_bucket_target_scales(_gpu_vram_gb, bptt_len)
+        except Exception:
+            bptt_bucket_scales = None
+
     t0 = time.perf_counter()
     model.train()
     stats_last: Dict[str, Any] = {}
@@ -5454,6 +5672,7 @@ def cmd_train(args: argparse.Namespace) -> int:
                     bptt_chunks["chunk_active_dec_counts"],
                     bptt_chunk_buckets,
                     args.minibatch_size,
+                    bucket_target_scales=bptt_bucket_scales,
                 )
             else:
                 step_batches = build_length_bucketed_minibatches(
@@ -6151,6 +6370,7 @@ def cmd_train(args: argparse.Namespace) -> int:
                     val_bptt_chunks["chunk_active_dec_counts"],
                     val_bptt_buckets,
                     args.minibatch_size,
+                    bucket_target_scales=bptt_bucket_scales,
                 )
                 val_bptt_unrolled = bool(val_bptt_batches)
 

@@ -1385,6 +1385,7 @@ def parse_fct1_with_returns(
     pos = bm._HDR.size
     worlds: Dict[int, Dict[str, Any]] = {}
     records: List[Dict[str, Any]] = []
+    seen_turn_anchors: set[int] = set()
 
     while pos + 4 <= n_bytes:
         (ftype,) = bm._FTYPE.unpack_from(mv, pos)
@@ -1466,6 +1467,10 @@ def parse_fct1_with_returns(
                 pos += act_feat_bytes + cands_bytes
                 continue
             sid_i = int(sub_id)
+            turn_i = int(turn)
+            # Bug #19 Part A (strictly causal): always retain the first decision of every turn
+            # so C++'s isNewTurn mem_gru anchor is never dropped by peaceful micro subsampling.
+            is_first_turn_dec = turn_i not in seen_turn_anchors
             is_war_or_threat = bool(w.get("_war_or_threat", False))
             keep_all_causal_war = bool(eff_siege_keep_all and is_war_or_threat)
             if sid_i == 11:
@@ -1474,7 +1479,7 @@ def parse_fct1_with_returns(
                     unit_orders_war_eligible += 1
                 else:
                     unit_orders_peace_eligible += 1
-                if (not keep_all_causal_war) and unit_order_keep_prob < 1.0 and rng.random() > unit_order_keep_prob:
+                if (not keep_all_causal_war) and (not is_first_turn_dec) and unit_order_keep_prob < 1.0 and rng.random() > unit_order_keep_prob:
                     pos += act_feat_bytes + cands_bytes
                     continue
                 unit_orders_retained_total += 1
@@ -1482,9 +1487,10 @@ def parse_fct1_with_returns(
                     unit_orders_war_retained += 1
                 else:
                     unit_orders_peace_retained += 1
-            elif sid_i in (2, 9, 12) and (not keep_all_causal_war) and micro_keep_prob < 1.0 and rng.random() > micro_keep_prob:
+            elif sid_i in (2, 9, 12) and (not keep_all_causal_war) and (not is_first_turn_dec) and micro_keep_prob < 1.0 and rng.random() > micro_keep_prob:
                 pos += act_feat_bytes + cands_bytes
                 continue
+            seen_turn_anchors.add(turn_i)
 
             act_feat = np.frombuffer(mv, dtype=f_dt, count=bm.D_ACT_IN, offset=pos).astype(np.float16).copy()
             pos += act_feat_bytes

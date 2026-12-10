@@ -4858,6 +4858,7 @@ def build_learner_env(
         "CIV5_TARGET_KL": f"{float(target_kl):.6g}",
         "CIV5_ONLINE_LINEAGE_ID": str(lineage_id),
         "CIV5_ONLINE_ITERATION": str(int(iteration)),
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     }
 
 
