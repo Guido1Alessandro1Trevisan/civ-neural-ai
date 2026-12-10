@@ -22,6 +22,7 @@ import fcntl
 import json
 import os
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -224,27 +225,40 @@ def default_provider_runner(
     local_bin = str(Path.home() / ".local" / "bin")
     if local_bin not in env.get("PATH", ""):
         env["PATH"] = f"{local_bin}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    proc = None
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             cwd=str(cwd),
             env=env,
             stdin=subprocess.DEVNULL,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_sec,
-            check=False,
+            start_new_session=True,
         )
+        out, err = proc.communicate(timeout=timeout_sec)
+        rc = proc.returncode
     except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            try:
+                out, err = proc.communicate(timeout=5)
+            except Exception:
+                out, err = "", ""
+            log_path.write_text(f"CMD: {cmd}\nRC: TIMEOUT({timeout_sec}s)\n--- STDOUT ---\n{out}\n--- STDERR ---\n{err}\n", encoding="utf-8")
         return False, f"timeout:{timeout_sec}s"
     except OSError as exc:
         return False, f"os_error:{exc}"
-    out = proc.stdout or ""
-    err = proc.stderr or ""
-    log_path.write_text(f"CMD: {cmd}\nRC: {proc.returncode}\n--- STDOUT ---\n{out}\n--- STDERR ---\n{err}\n", encoding="utf-8")
+    out = out or ""
+    err = err or ""
+    log_path.write_text(f"CMD: {cmd}\nRC: {rc}\n--- STDOUT ---\n{out}\n--- STDERR ---\n{err}\n", encoding="utf-8")
     marker = _output_indicates_provider_failure(out, err)
-    if proc.returncode != 0:
-        return False, f"rc={proc.returncode}" + (f":{marker}" if marker else "")
+    if rc != 0:
+        return False, f"rc={rc}" + (f":{marker}" if marker else "")
     if marker:
         return False, f"provider_error:{marker}"
     if not out.strip():
