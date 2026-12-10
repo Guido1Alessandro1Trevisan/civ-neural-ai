@@ -368,6 +368,49 @@ def test_pure_neural_purity_no_free_aluminum_lockout_or_capital_2x_recall() -> N
         )
 
 
+def test_every_record_order_execution_inside_neural_order_scope() -> None:
+    """Every `audit.RecordOrderExecution` in `CivFullControlEmpire.h` must sit inside an enclosing `NeuralOrderScope`."""
+    empire_src = _read_clean(EMPIRE_H)
+    for m in re.finditer(r"\baudit\.RecordOrderExecution\s*\(", empire_src):
+        pos = m.start()
+        # Walk backwards to find all enclosing `{ ... }` blocks containing `pos`
+        depth = 0
+        enclosing_starts = []
+        i = pos - 1
+        while i >= 0:
+            ch = empire_src[i]
+            if ch == "}":
+                depth += 1
+            elif ch == "{":
+                if depth == 0:
+                    enclosing_starts.append(i)
+                    if len(enclosing_starts) >= 6:
+                        break
+                else:
+                    depth -= 1
+            i -= 1
+        found_scope = False
+        for blk_start in enclosing_starts:
+            # Scan statements at the top level of this enclosing block before `pos`
+            d = 0
+            seg_chars = []
+            for j in range(blk_start + 1, pos):
+                c = empire_src[j]
+                if c == "{":
+                    d += 1
+                elif c == "}":
+                    d -= 1
+                elif d == 0:
+                    seg_chars.append(c)
+            if "NeuralOrderScope" in "".join(seg_chars):
+                found_scope = True
+                break
+        snippet = empire_src[max(0, pos - 60) : pos + 80].replace("\n", " ")
+        assert found_scope, (
+            f"audit.RecordOrderExecution outside NeuralOrderScope causes false orders_cp_leak! Context: {snippet!r}"
+        )
+
+
 # ---------------------------------------------------------------------------
 # Optional Live Binary ON-Mode Integration Hook
 # ---------------------------------------------------------------------------
