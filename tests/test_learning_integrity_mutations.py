@@ -1705,6 +1705,52 @@ def test_mutation_bug36_90s_grace_bypass_causes_100pct_scenario_iter1() -> None:
     assert ready_fix is False
 
 
+def test_mutation_bug37_single_pool_pull_budget_starves_full_games_under_scenario_flood() -> None:
+    """Mutation test (Bug #37): using a single pooled `poll_dec_budget_cap` (reproducing wave13b_v3 &
+    wave13c Iter 1 where 46 pure-scenario chunks = 554k rows filled the 550k cap) causes full-game
+    chunks to be rejected (`stop_vm`), whereas the 2-pool pull budget admits full games immediately."""
+    import fc_online_rl as online_rl
+
+    poll_cap, full_cap, scen_cap = online_rl.compute_stream_pull_budget_caps(
+        220000, max_prince_row_share=0.33, max_scenario_row_share=0.45
+    )
+    # Mutation: disable 2-pool accounting (max_scenario_row_share=None) after 554k pure-scenario rows
+    act_mut, reason_mut = online_rl.decide_stream_chunk_pull_action(
+        c_scen_dec=0,
+        c_full_dec=69284,
+        c_policy_iter=0,
+        ref_policy_iter=0,
+        max_scenario_row_share=None,  # MUTATION: single pooled cap!
+        poll_dec_claimed=554156,
+        poll_dec_budget_cap=poll_cap,
+        poll_full_dec_claimed=0,
+        poll_full_dec_budget_cap=full_cap,
+        poll_scen_dec_claimed=554156,
+        poll_scen_dec_claimed_fresh=554156,
+        poll_scen_dec_budget_cap=scen_cap,
+    )
+    assert (act_mut, reason_mut) == ("stop_vm", "decision_budget_cap"), (
+        "Mutation sanity: single pooled budget rejects 69k full-game chunk after scenario burst"
+    )
+
+    # Fixed: 2-pool pull budget admits full-game chunk immediately!
+    act_fix, reason_fix = online_rl.decide_stream_chunk_pull_action(
+        c_scen_dec=0,
+        c_full_dec=69284,
+        c_policy_iter=0,
+        ref_policy_iter=0,
+        max_scenario_row_share=0.45,
+        poll_dec_claimed=554156,
+        poll_dec_budget_cap=poll_cap,
+        poll_full_dec_claimed=0,
+        poll_full_dec_budget_cap=full_cap,
+        poll_scen_dec_claimed=554156,
+        poll_scen_dec_claimed_fresh=554156,
+        poll_scen_dec_budget_cap=scen_cap,
+    )
+    assert (act_fix, reason_fix) == ("pull", "")
+
+
 
 
 

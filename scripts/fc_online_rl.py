@@ -540,6 +540,77 @@ def select_streaming_chunks_for_merge(
     excess_entries = [entry for idx_e, entry in enumerate(ordered_entries) if idx_e not in selected_ids]
     return selected_entries, excess_entries
 
+
+def compute_stream_pull_budget_caps(
+    poll_target_decisions: int,
+    *,
+    max_prince_row_share: Optional[float] = None,
+    max_scenario_row_share: Optional[float] = None,
+) -> Tuple[int, int, int]:
+    """Return `(poll_dec_budget_cap, poll_full_dec_budget_cap, poll_scen_dec_budget_cap)` (Bug #37).
+
+    When `max_scenario_row_share` is active, full-game and pure-scenario chunks use separate pull
+    budgets so fast 40T scenario chunks can NEVER fill a single pooled decision budget and starve
+    Turn-0 full-game chunks until the 420s cold-start grace deadline expires.
+    """
+    t = max(1, int(poll_target_decisions))
+    if max_prince_row_share is not None or max_scenario_row_share is not None:
+        poll_dec_cap = max(int(t * 2.5), t + 250000)
+    else:
+        poll_dec_cap = max(int(t * 1.5), t + 100000)
+    if max_scenario_row_share is None:
+        return poll_dec_cap, poll_dec_cap, 0
+    full_cap = (
+        max(int(t * 2.0), t + 200000)
+        if max_prince_row_share is not None
+        else max(int(t * 1.5), t + 100000)
+    )
+    scen_share = max(0.05, min(0.95, float(max_scenario_row_share)))
+    scen_cap = max(int(t * scen_share * 1.5), int(t * scen_share) + 40000)
+    return poll_dec_cap, full_cap, scen_cap
+
+
+def decide_stream_chunk_pull_action(
+    *,
+    c_scen_dec: int,
+    c_full_dec: int,
+    c_policy_iter: int,
+    ref_policy_iter: int,
+    max_scenario_row_share: Optional[float],
+    poll_dec_claimed: int,
+    poll_dec_budget_cap: int,
+    poll_full_dec_claimed: int,
+    poll_full_dec_budget_cap: int,
+    poll_scen_dec_claimed: int,
+    poll_scen_dec_claimed_fresh: int,
+    poll_scen_dec_budget_cap: int,
+) -> Tuple[str, str]:
+    """Decide whether to `'pull'`, `'skip'`, `'purge_remote'`, or `'stop_vm'` for a remote chunk (Bug #37)."""
+    if max_scenario_row_share is None:
+        if int(poll_dec_claimed) >= int(poll_dec_budget_cap):
+            return "stop_vm", "decision_budget_cap"
+        return "pull", ""
+
+    full_full = int(poll_full_dec_claimed) >= int(poll_full_dec_budget_cap)
+    scen_full = int(poll_scen_dec_claimed) >= int(poll_scen_dec_budget_cap)
+    scen_fresh_full = int(poll_scen_dec_claimed_fresh) >= int(poll_scen_dec_budget_cap)
+
+    if int(c_full_dec) > 0:
+        if not full_full:
+            return "pull", ""
+        if scen_full and scen_fresh_full:
+            return "stop_vm", "decision_budget_cap"
+        return "skip", "full_decision_budget_cap"
+
+    # Pure-scenario chunk (`c_full_dec == 0` and `c_scen_dec > 0`):
+    if not scen_full:
+        return "pull", ""
+    if int(c_policy_iter) >= int(ref_policy_iter) and not scen_fresh_full:
+        return "pull", ""
+    if scen_fresh_full or int(c_policy_iter) < int(ref_policy_iter):
+        return "purge_remote", "excess_scenario_cap"
+    return "skip", "scenario_decision_budget_cap"
+
 DEFAULT_OOM_SCORE_ADJ_PATH = Path("/proc/self/oom_score_adj")
 DEFAULT_WORKER_OOM_SCORE_ADJ = 1000
 PROTECTED_ARTIFACT_NAMES: Tuple[str, ...] = (
@@ -7462,13 +7533,28 @@ class OnlineRLLineage:
             return p_est, max(0, dec - p_est)
 
         # Disk backpressure caps: never let 24-44 Spot CPU VMs dump 100+ GB of excess chunks onto
-        # civ5-controller in a single poll pass. Enforce decision budget, hard staging byte cap
+        # civ5-controller in a single poll pass. Enforce separate full/scenario decision budgets
+        # (Bug #37: fast 40T scenarios must never starve Turn-0 full-game pulls!), hard staging byte cap
         # (`max_staging_bytes`), and free-disk reservation floor (`min_controller_free_bytes`).
-        if max_prince_row_share is not None or max_scenario_row_share is not None:
-            poll_dec_budget_cap = max(int(poll_target_decisions * 2.5), int(poll_target_decisions) + 250000)
-        else:
-            poll_dec_budget_cap = max(int(poll_target_decisions * 1.5), int(poll_target_decisions) + 100000)
+        poll_dec_budget_cap, poll_full_dec_budget_cap, poll_scen_dec_budget_cap = compute_stream_pull_budget_caps(
+            poll_target_decisions,
+            max_prince_row_share=max_prince_row_share,
+            max_scenario_row_share=max_scenario_row_share,
+        )
+        init_scen_claimed = 0
+        init_scen_claimed_fresh = 0
+        init_full_claimed = 0
+        for _se in staged_entries:
+            _sd, _fd = _entry_scenario_decisions(_se)
+            init_scen_claimed += int(_sd)
+            init_full_claimed += int(_fd)
+            _se_pit = int((_se.get("meta") or {}).get("policy_iter", 0) or 0)
+            if _se_pit >= ref_policy_iter:
+                init_scen_claimed_fresh += int(_sd)
         poll_dec_claimed = [int(accumulated_decisions)]
+        poll_full_dec_claimed = [int(init_full_claimed)]
+        poll_scen_dec_claimed = [int(init_scen_claimed)]
+        poll_scen_dec_claimed_fresh = [int(init_scen_claimed_fresh)]
         max_staging_bytes = max(0, int(self.config.max_staging_bytes))
         min_controller_free_bytes = max(0, int(self.config.min_controller_free_bytes))
         staged_bytes = [int(initial_staged_bytes)]
@@ -7479,6 +7565,7 @@ class OnlineRLLineage:
             "free_disk_warned": False,
             "peak_staged_plus_inflight_bytes": int(initial_staged_bytes),
             "min_observed_free_bytes": None,
+            "excess_scenario_purged": 0,
         }
 
         def _poll_one_vm(vm_name: str, info: Mapping[str, Any]) -> Dict[str, Any]:
@@ -7492,6 +7579,8 @@ class OnlineRLLineage:
                 "stale_chunk_ids": [],
                 "foreign_dropped": 0,
                 "foreign_chunk_ids": [],
+                "excess_scenario_dropped": 0,
+                "excess_scenario_chunk_ids": [],
                 "duplicate_skipped": 0,
                 "backpressured": False,
                 "ssh_unreachable": False,
@@ -7621,6 +7710,8 @@ class OnlineRLLineage:
                     continue
 
                 c_dec = int(cmeta.get("decisions", 0) or 0)
+                c_scen_dec, c_full_dec = _entry_scenario_decisions({"decisions": c_dec, "meta": cmeta})
+                c_is_fresh_scen = int(p_iter) >= int(ref_policy_iter)
                 est_chunk_bytes = _estimate_chunk_bytes(cmeta, c_dec)
                 local_npz_path = local_j_path.with_suffix(".npz")
                 pulled_ok = False
@@ -7633,9 +7724,26 @@ class OnlineRLLineage:
                             pass
                         continue
                     stop_reason = ""
+                    pull_action = "pull"
                     with self._stage_lock:
-                        if poll_dec_claimed[0] >= poll_dec_budget_cap:
-                            stop_reason = "decision_budget_cap"
+                        pull_action, budget_reason = decide_stream_chunk_pull_action(
+                            c_scen_dec=c_scen_dec,
+                            c_full_dec=c_full_dec,
+                            c_policy_iter=p_iter,
+                            ref_policy_iter=ref_policy_iter,
+                            max_scenario_row_share=max_scenario_row_share,
+                            poll_dec_claimed=poll_dec_claimed[0],
+                            poll_dec_budget_cap=poll_dec_budget_cap,
+                            poll_full_dec_claimed=poll_full_dec_claimed[0],
+                            poll_full_dec_budget_cap=poll_full_dec_budget_cap,
+                            poll_scen_dec_claimed=poll_scen_dec_claimed[0],
+                            poll_scen_dec_claimed_fresh=poll_scen_dec_claimed_fresh[0],
+                            poll_scen_dec_budget_cap=poll_scen_dec_budget_cap,
+                        )
+                        if pull_action != "pull":
+                            stop_reason = budget_reason
+                            if pull_action == "purge_remote":
+                                backpressure_state["excess_scenario_purged"] += 1
                         if not stop_reason and min_controller_free_bytes > 0:
                             try:
                                 du_free = int(shutil.disk_usage(staging_chunks_dir).free)
@@ -7648,6 +7756,7 @@ class OnlineRLLineage:
                             eff_free_after = eff_free - est_chunk_bytes
                             if du_free < min_controller_free_bytes or eff_free_after < min_controller_free_bytes:
                                 backpressure_state["free_disk_floor_hits"] += 1
+                                pull_action = "stop_vm"
                                 stop_reason = "free_disk_floor"
                                 if not backpressure_state["free_disk_warned"]:
                                     backpressure_state["free_disk_warned"] = True
@@ -7667,22 +7776,37 @@ class OnlineRLLineage:
                                 or projected_bytes > max_staging_bytes
                             ):
                                 backpressure_state["staging_byte_cap_hits"] += 1
+                                pull_action = "stop_vm"
                                 stop_reason = "staging_byte_cap"
                         if stop_reason:
-                            out["backpressured"] = True
                             try:
                                 if local_j_path.exists():
                                     local_j_path.unlink()
                             except OSError:
                                 pass
-                            # Do NOT break out of rem_jsons: keep scanning to purge remote stale/foreign/duplicate chunks!
-                            skip_pull_fresh = True
-                            continue
-                        poll_dec_claimed[0] += c_dec
-                        inflight_bytes[0] += est_chunk_bytes
-                        cur_peak = staged_bytes[0] + inflight_bytes[0]
-                        if cur_peak > backpressure_state["peak_staged_plus_inflight_bytes"]:
-                            backpressure_state["peak_staged_plus_inflight_bytes"] = cur_peak
+                            if pull_action == "stop_vm":
+                                out["backpressured"] = True
+                                # Do NOT break out of rem_jsons: keep scanning to purge remote stale/foreign/duplicate chunks!
+                                skip_pull_fresh = True
+                            elif pull_action == "purge_remote":
+                                out["excess_scenario_dropped"] += 1
+                                out["excess_scenario_chunk_ids"].append(local_j_name)
+                        else:
+                            poll_dec_claimed[0] += c_dec
+                            poll_full_dec_claimed[0] += c_full_dec
+                            poll_scen_dec_claimed[0] += c_scen_dec
+                            if c_is_fresh_scen:
+                                poll_scen_dec_claimed_fresh[0] += c_scen_dec
+                            inflight_bytes[0] += est_chunk_bytes
+                            cur_peak = staged_bytes[0] + inflight_bytes[0]
+                            if cur_peak > backpressure_state["peak_staged_plus_inflight_bytes"]:
+                                backpressure_state["peak_staged_plus_inflight_bytes"] = cur_peak
+                    if stop_reason:
+                        if pull_action == "purge_remote":
+                            rm_ok, rm_err = _remote_rm_files(ip, [rem_json, rem_npz])
+                            if not rm_ok and rm_err:
+                                out["error"] = f"{vm_name}:rm_excess_scen_failed:{j_base}:{rm_err}"
+                        continue
                     try:
                         _scp_from_vm(
                             ip,
@@ -7695,12 +7819,20 @@ class OnlineRLLineage:
                     except Exception as exc:
                         with self._stage_lock:
                             poll_dec_claimed[0] = max(0, poll_dec_claimed[0] - c_dec)
+                            poll_full_dec_claimed[0] = max(0, poll_full_dec_claimed[0] - c_full_dec)
+                            poll_scen_dec_claimed[0] = max(0, poll_scen_dec_claimed[0] - c_scen_dec)
+                            if c_is_fresh_scen:
+                                poll_scen_dec_claimed_fresh[0] = max(0, poll_scen_dec_claimed_fresh[0] - c_scen_dec)
                             inflight_bytes[0] = max(0, inflight_bytes[0] - est_chunk_bytes)
                         out["error"] = f"{vm_name}:pull_chunk_npz_error:{type(exc).__name__}:{exc}"
                         continue
                     if not pulled_ok:
                         with self._stage_lock:
                             poll_dec_claimed[0] = max(0, poll_dec_claimed[0] - c_dec)
+                            poll_full_dec_claimed[0] = max(0, poll_full_dec_claimed[0] - c_full_dec)
+                            poll_scen_dec_claimed[0] = max(0, poll_scen_dec_claimed[0] - c_scen_dec)
+                            if c_is_fresh_scen:
+                                poll_scen_dec_claimed_fresh[0] = max(0, poll_scen_dec_claimed_fresh[0] - c_scen_dec)
                             inflight_bytes[0] = max(0, inflight_bytes[0] - est_chunk_bytes)
                         try:
                             if local_npz_path.exists():
@@ -7863,6 +7995,10 @@ class OnlineRLLineage:
                         self._mark_chunks_consumed(
                             res["foreign_chunk_ids"], iteration=iteration, reason="foreign_policy_sha_remote"
                         )
+                    if res.get("excess_scenario_chunk_ids"):
+                        self._mark_chunks_consumed(
+                            res["excess_scenario_chunk_ids"], iteration=iteration, reason="excess_scenario_remote"
+                        )
                     duplicate_chunks_skipped += int(res["duplicate_skipped"])
                     for entry in res["entries"]:
                         cid = str(entry["chunk_id"])
@@ -8001,6 +8137,7 @@ class OnlineRLLineage:
             "staging_byte_cap_hits": int(backpressure_state["staging_byte_cap_hits"]),
             "free_disk_floor_hits": int(backpressure_state["free_disk_floor_hits"]),
             "min_observed_free_bytes": backpressure_state["min_observed_free_bytes"],
+            "excess_scenario_purged": int(backpressure_state["excess_scenario_purged"]),
         }
 
         # If we stopped or timed out before hitting poll_target_decisions, keep pulled chunks staged for next cycle!

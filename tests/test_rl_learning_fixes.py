@@ -3302,6 +3302,111 @@ def test_bug36_scenario_cold_start_grace_and_two_pool_chunk_selection() -> None:
     assert len(exc) > 0
 
 
+def test_bug37_two_pool_pull_budget_prevents_scenario_starvation_of_full_games() -> None:
+    """Regression test (Bug #37): 2-pool streaming pull budget caps pure-scenario pulls, purges
+    excess remote pure-scenario chunks so workers never deadlock at max_pending_chunks, and ALWAYS
+    admits full-game-bearing chunks up to full_cap even after scenario pulls saturate."""
+    import fc_online_rl as online_rl
+
+    poll_cap, full_cap, scen_cap = online_rl.compute_stream_pull_budget_caps(
+        220000, max_prince_row_share=0.33, max_scenario_row_share=0.45
+    )
+    assert poll_cap == 550000
+    assert full_cap >= 440000
+    assert 130000 <= scen_cap <= 180000
+
+    # Simulate wave13b_v3 cold start: 50 pure-scenario chunks (12k each = 600k) arrive BEFORE full games!
+    dec_claimed = 0
+    full_claimed = 0
+    scen_claimed = 0
+    scen_fresh_claimed = 0
+    pulled_scen = 0
+    purged_scen = 0
+    for _ in range(50):
+        act, reason = online_rl.decide_stream_chunk_pull_action(
+            c_scen_dec=12000,
+            c_full_dec=0,
+            c_policy_iter=0,
+            ref_policy_iter=0,
+            max_scenario_row_share=0.45,
+            poll_dec_claimed=dec_claimed,
+            poll_dec_budget_cap=poll_cap,
+            poll_full_dec_claimed=full_claimed,
+            poll_full_dec_budget_cap=full_cap,
+            poll_scen_dec_claimed=scen_claimed,
+            poll_scen_dec_claimed_fresh=scen_fresh_claimed,
+            poll_scen_dec_budget_cap=scen_cap,
+        )
+        if act == "pull":
+            pulled_scen += 1
+            dec_claimed += 12000
+            scen_claimed += 12000
+            scen_fresh_claimed += 12000
+        elif act == "purge_remote":
+            assert reason == "excess_scenario_cap"
+            purged_scen += 1
+        else:
+            pytest.fail(f"Unexpected action {act!r} ({reason}) for pure-scenario burst")
+
+    # Staging never bloats to 554k; excess pure-scenario chunks are purged on workers cleanly.
+    assert 12 <= pulled_scen <= 15
+    assert purged_scen == 50 - pulled_scen
+    assert scen_claimed < 200000
+
+    # Now full-game-bearing chunks arrive (even if total dec_claimed were somehow >= poll_cap!).
+    for c_sc, c_fu in [(5000, 35000), (0, 69000)]:
+        act, reason = online_rl.decide_stream_chunk_pull_action(
+            c_scen_dec=c_sc,
+            c_full_dec=c_fu,
+            c_policy_iter=0,
+            ref_policy_iter=0,
+            max_scenario_row_share=0.45,
+            poll_dec_claimed=max(dec_claimed, poll_cap + 10000),
+            poll_dec_budget_cap=poll_cap,
+            poll_full_dec_claimed=full_claimed,
+            poll_full_dec_budget_cap=full_cap,
+            poll_scen_dec_claimed=scen_claimed,
+            poll_scen_dec_claimed_fresh=scen_fresh_claimed,
+            poll_scen_dec_budget_cap=scen_cap,
+        )
+        assert act == "pull", f"Full-game chunk MUST be pulled regardless of scenario saturation, got {act} ({reason})"
+        full_claimed += c_fu
+
+    # Fresh cur_policy pure-scenario chunk still admitted when staged scenarios are lag-1 (fresh=0).
+    act_fresh, _ = online_rl.decide_stream_chunk_pull_action(
+        c_scen_dec=12000,
+        c_full_dec=0,
+        c_policy_iter=2,
+        ref_policy_iter=2,
+        max_scenario_row_share=0.45,
+        poll_dec_claimed=scen_cap + 5000,
+        poll_dec_budget_cap=poll_cap,
+        poll_full_dec_claimed=0,
+        poll_full_dec_budget_cap=full_cap,
+        poll_scen_dec_claimed=scen_cap + 5000,
+        poll_scen_dec_claimed_fresh=0,
+        poll_scen_dec_budget_cap=scen_cap,
+    )
+    assert act_fresh == "pull"
+
+    # Legacy non-scenario behavior preserved when max_scenario_row_share is None.
+    act_leg, reason_leg = online_rl.decide_stream_chunk_pull_action(
+        c_scen_dec=0,
+        c_full_dec=50000,
+        c_policy_iter=0,
+        ref_policy_iter=0,
+        max_scenario_row_share=None,
+        poll_dec_claimed=550000,
+        poll_dec_budget_cap=550000,
+        poll_full_dec_claimed=550000,
+        poll_full_dec_budget_cap=550000,
+        poll_scen_dec_claimed=0,
+        poll_scen_dec_claimed_fresh=0,
+        poll_scen_dec_budget_cap=0,
+    )
+    assert (act_leg, reason_leg) == ("stop_vm", "decision_budget_cap")
+
+
 
 
 
