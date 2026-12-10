@@ -1530,6 +1530,7 @@ def parse_fct1_with_returns(
                     "chosen_idx": int(chosen_idx),
                     "old_logp": float(log_prob),
                     "ret": float(g_t),
+                    "is_teacher": bool(_is_t != 0),
                 }
             )
         elif ftype == bm.FCT1_FRAME_OUTCOME:
