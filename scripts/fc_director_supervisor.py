@@ -325,8 +325,11 @@ def build_director_prompt(
             f"!!! PROGRESS SELF-AWARENESS ALARM: {pa.get('consecutive_no_promote', 0)} consecutive non-promoted evals "
             f"(best_recent_wr={pa.get('best_recent_wr_pct')}%, flat_waves={pa.get('consecutive_flat_waves', 0)}). "
             "Engineering fixes & accepted PPO updates are NOT playing-strength progress! "
-            "You MUST challenge the current training paradigm (tactical capacity diagnostic, Expert Iteration/distillation, "
-            "short-horizon competency mastery, free-lunch speedups) instead of looping similar PPO sweeps! !!!",
+            "Decompose which bottleneck is binding (model capacity, observation representation, credit assignment, "
+            "exploration, reward design, training distribution, search quality, or evaluation power). "
+            "Apply 3-tier promotion (L1 Competency -> L2 Training Incumbent on paired seeds -> L3 Official Champion), "
+            "test multi-horizon counterfactuals (-5T/-15T/-30T/-50T/-100T before capital loss), and reserve ~$260+ "
+            "strictly for an empirically proven winning methodology (see docs/LAB_BOOK.md §4)! !!!",
             "",
         ])
     lines.extend([

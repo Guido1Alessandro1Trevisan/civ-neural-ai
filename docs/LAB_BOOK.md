@@ -51,11 +51,21 @@
 
 ---
 
-## 4. Active Research Priorities & Free-Lunch Speedups Backlog
+## 4. Governance: 3-Tier Promotion, Multi-Horizon Diagnostics & Budget Guardrails
 
-1. **Stage 1 (`~$2`):** Overfit 100 isolated tactical combat positions with search-verified targets + test generalization on held-out combat saves (prove whether `PureCivFormer` can master `K/D > 1.2` in isolation).
-2. **Stage 2 (`~$10–20` Tournament, identical checkpoint & matched budget):** Compare Full-Game PPO vs Short-Horizon Curriculum PPO (1–5T / 5–15T / 15–40T) vs **End-to-End FoW-Legal Expert Iteration / Supervised Policy Distillation** vs Distillation → Curriculum/Mixed PPO.
-3. **Free-Lunch Speedup Targets:** Difficulty/scenario-aware worker allocation (stop generating discarded fast chunks), C++ hot-loop & save-restore profiling, BF16/SDPA/`torch.compile` GPU benchmarks, and reusable counterfactual/expert datasets.
+### Three-Tier Promotion Ladder (Never Discard Useful Intermediate Gains OR Promote Noise)
+- **Level 1 — Competency Promotion:** Verified lift on unseen isolated scenarios (combat, defense, mobilization, economy, Apollo/SS) with macro/economic retention verified.
+- **Level 2 — Training Incumbent Promotion:** Meaningful **paired** improvement on identical full-game seeds across aggregate metrics (survival, K/D, science, Space funnel, economy) without material regression -> **becomes the new starting checkpoint** (stops resetting to `w7pi05` indefinitely!).
+- **Level 3 — Official Champion Promotion:** Statistically convincing official win-rate victory on unseen/sealed maps (`900001..900036` strictly sealed for Deity certification).
+
+### Multi-Horizon Capital-Loss Intervention Ladder (`-5T / -15T / -30T / -50T / -100T` Before Defeat)
+- Do NOT assume capital losses are purely tactical: test counterfactual interventions at **5T** (emergency defense), **15T** (tactical positioning), **30T** (military preparation), **50T** (threat recognition), and **100T** (economic/military development) before historical defeats to identify which horizon gives the largest full-game lift per dollar.
+- *Statistical nuance:* Failing to recover a save with 16 sampled rollouts only proves *that search procedure* failed to recover it, not that the state is mathematically unrecoverable.
+
+### Expert Iteration Controls & Remaining Budget Guardrails (`~$342` Remaining)
+- Every Expert Iteration / distillation test MUST include: (1) **unmodified incumbent control**, (2) **equal data & optimizer steps** vs selection-free control, (3) **search-free pure neural eval**, (4) **FoW / future-RNG leakage check**, and (5) **economic/strategic retention check**.
+- **Budget discipline:** `~$5` capacity/recoverability diagnostics -> `~$25` controlled methodology tournament -> `~$50` full-game transfer & replication -> **hold `~$262` reserve strictly for the empirically proven winning methodology** (do NOT scale spend just because extra GCP quotas are approved).
+- **Free-Lunch Speedup Targets:** Difficulty/scenario-aware worker allocation, C++ hot-loop & save-restore profiling, BF16/SDPA/`torch.compile` GPU benchmarks, and reusable counterfactual/expert datasets.
 
 ---
 
