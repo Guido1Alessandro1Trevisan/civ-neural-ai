@@ -2928,16 +2928,24 @@ def run_streaming_actor(
     default_ckpt_p = Path(checkpoint)
 
     # Single-writer exclusive lock on <out_dir>/actor.lock so two actor pools can NEVER
-    # write to the same stream directory concurrently.
+    # write to the same stream directory concurrently. Briefly wait (up to 3s) for a
+    # freshly-stopped predecessor process to release its FD before refusing startup.
     lock_path = out_dir_p / "actor.lock"
     lock_fh = lock_path.open("a+", encoding="utf-8")
-    try:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as exc:
-        lock_fh.close()
-        if exc.errno in (errno.EACCES, errno.EAGAIN):
-            raise RuntimeError(f"Duplicate streaming actor writer refused: lock already held on {lock_path}") from exc
-        raise
+    lock_deadline = time.monotonic() + 3.0
+    while True:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
+                if time.monotonic() < lock_deadline:
+                    time.sleep(0.15)
+                    continue
+                lock_fh.close()
+                raise RuntimeError(f"Duplicate streaming actor writer refused: lock already held on {lock_path}") from exc
+            lock_fh.close()
+            raise
     try:
         lock_fh.seek(0)
         lock_fh.truncate()
