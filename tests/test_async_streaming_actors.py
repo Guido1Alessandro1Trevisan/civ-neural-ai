@@ -479,18 +479,19 @@ def test_pad_rel_packed_2bit_batch_matches_scalar_and_varlen_merge_slicing(tmp_p
         assert np.all(z["world_len"][12:] == 192)
         assert np.all(z["world_mask"][12:])
 
-    # Exact deterministic front-slicing via max_decisions=15
+    # Whole-episode boundary slicing via max_decisions=15 (6 + 6 = 12 complete episodes; never cuts ep 3 mid-episode!)
     merged_cap = tmp_path / "merged_cap.npz"
     meta_cap = online_rl.merge_and_validate_npz_shards(
         [npz_64, npz_96, npz_192],
         merged_cap,
         max_decisions=15,
     )
-    assert meta_cap["n_samples"] == 15
+    assert meta_cap["n_samples"] == 12
     assert meta_cap["decisions_capped_from"] == 20
+    assert meta_cap.get("truncated_last_episode") is False
     with np.load(merged_full, allow_pickle=False) as zf, np.load(merged_cap, allow_pickle=False) as zc:
-        assert np.array_equal(zc["decision_id"], zf["decision_id"][:15])
-        assert np.array_equal(zc["episode_id"], zf["episode_id"][:15])
+        assert np.array_equal(zc["decision_id"], zf["decision_id"][:12])
+        assert np.array_equal(zc["episode_id"], zf["episode_id"][:12])
 
 
 # ============================================================================
@@ -529,7 +530,7 @@ def test_lineage_streaming_harvester_lag_filter_hot_reload_and_teardown(tmp_path
         cpu_vms="civ5-rl-train-1,civ5-rl-exp2",
         gpu_vm="none",
         min_decisions_per_update=20,
-        max_decisions_per_update=20,
+        max_decisions_per_update=26,
         max_iterations=2,
         claims_dir=claims_dir,
         queue_path=queue_path,
@@ -549,7 +550,7 @@ def test_lineage_streaming_harvester_lag_filter_hot_reload_and_teardown(tmp_path
         vm_stop_fn=lambda vm: True,
     )
 
-    ns_dir = remote_root / f"{cfg.lineage_id}_{init_sha[:8]}"
+    ns_dir = remote_root / f"{cfg.lineage_id}_{init_sha[:8]}_{bin_sha[:8]}"
     iter1_sha = hashlib.sha256(b"CVFC_TRAINED_ITER_1_BYTES" * 100).hexdigest()
     stream_starts: List[str] = []
     stop_commands: List[str] = []
@@ -698,8 +699,8 @@ def test_lineage_streaming_harvester_lag_filter_hot_reload_and_teardown(tmp_path
     assert res["accepted_steps"] == 2
     # Persistent streaming actors launched ONCE per VM (2 VMs total), NOT restarted on iter 2!
     assert sorted(stream_starts) == ["civ5-rl-exp2", "civ5-rl-train-1"]
-    # Exact max_decisions_per_update=20 enforced on BOTH iterations (26->20 on iter 1, 22->20 on iter 2)
-    assert [(it, n) for it, _, n in trained_batches] == [(1, 20), (2, 20)]
+    # Whole-episode capping: max_decisions_per_update=26 keeps complete episodes (26 on iter 1, 22 on iter 2)
+    assert [(it, n) for it, _, n in trained_batches] == [(1, 26), (2, 22)]
     # Hot-reload pushed policy_iter=1 after iter 1 and policy_iter=2 after iter 2 to both VMs!
     pushed_iters = {it for _, it in hot_reload_swaps}
     assert {0, 1, 2}.issubset(pushed_iters)
@@ -749,7 +750,7 @@ def test_lineage_streaming_harvester_lag_filter_hot_reload_and_teardown(tmp_path
     assert tel_lag.extra["chunks_merged"] == 2
     assert tel_lag.extra["policy_iters_seen"] == [3, 5]
     assert tel_lag.extra["max_policy_lag_observed"] == 2
-    assert tel_lag.decisions == 20  # 12 + 12 = 24 capped deterministically to max_decisions=20
+    assert tel_lag.decisions == 24  # Two complete 12-dec episodes (24 <= max_decisions=26)
     # Stale AND pulled fresh remote files must all be purged from remote disk!
     for rem_f in (stale1_npz, stale1_json, stale2_npz, stale2_json, fresh1_npz, fresh1_json, fresh2_npz, fresh2_json):
         assert not rem_f.exists(), f"Remote file should be cleaned up: {rem_f}"
@@ -777,7 +778,7 @@ def test_collect_batch_accumulates_partial_waves_without_discard(tmp_path: Path)
         cpu_vms="civ5-rl-train-1",
         gpu_vm="none",
         min_decisions_per_update=20,
-        max_decisions_per_update=20,
+        max_decisions_per_update=24,
         max_iterations=1,
         claims_dir=claims_dir,
         work_dir=work_dir,
@@ -871,7 +872,7 @@ def test_collect_batch_accumulates_partial_waves_without_discard(tmp_path: Path)
     assert res["accepted_steps"] == 1
     assert wave_num["n"] == 2, "Wave 1 (12 dec) + Wave 2 (12 dec) must accumulate to >= 20!"
     assert wave_seen_seed_bases[1] > wave_seen_seed_bases[0], "Wave 2 must use strictly disjoint seeds!"
-    assert trained_n == [20]
+    assert trained_n == [24]
 
 
 # ============================================================================
@@ -1240,14 +1241,14 @@ def test_p0_3_bounded_ram_merge_retained_max_l_and_excess_chunk_carryover(tmp_pa
 
     out_bounded = tmp_path / "bounded.npz"
     meta = online_rl.merge_and_validate_npz_shards([s1, s2, s3], out_bounded, max_decisions=15)
-    assert meta["n_samples"] == 15
+    assert meta["n_samples"] == 10
     assert meta["decisions_capped_from"] == 30
-    assert meta["n_retained_shards"] == 2
+    assert meta["n_retained_shards"] == 1
     assert meta["max_world_len"] == 64, "Unretained trailing L=192 shard must NOT inflate max_world_len!"
-    assert meta.get("truncated_last_episode") is True
+    assert meta.get("truncated_last_episode") is False
     with np.load(out_bounded, allow_pickle=False) as z:
-        assert z["world_feat"].shape == (15, 64, bm.D_WORLD_IN)
-        assert bool(z["done"][-1]) is True, "Truncated last episode must have done[-1] marked True!"
+        assert z["world_feat"].shape == (10, 64, bm.D_WORLD_IN)
+        assert bool(z["done"][-1]) is True, "Complete last episode preserves its natural terminal flag!"
 
     # 2. Excess chunk carry-over in _collect_streaming_iteration_batch across iterations
     remote_root = tmp_path / "rem_carry"
@@ -1267,7 +1268,7 @@ def test_p0_3_bounded_ram_merge_retained_max_l_and_excess_chunk_carryover(tmp_pa
         cpu_vms="civ5-rl-train-1",
         gpu_vm="none",
         min_decisions_per_update=20,
-        max_decisions_per_update=20,
+        max_decisions_per_update=24,
         stream_poll_sec=0.01,
         claims_dir=tmp_path / "claims",
         work_dir=work_dir,
@@ -1279,7 +1280,7 @@ def test_p0_3_bounded_ram_merge_retained_max_l_and_excess_chunk_carryover(tmp_pa
         "civ5-rl-train-1": {"name": "civ5-rl-train-1", "zone": "us-central1-a", "ip": "10.0.0.1", "worker_cap": 48}
     }
     init_sha_carry = online_rl.sha256_file_full(init_cvfc)
-    rem_cdir = remote_root / f"{cfg.lineage_id}_{init_sha_carry[:8]}" / "stream" / "civ5-rl-train-1" / "chunks"
+    rem_cdir = remote_root / f"{cfg.lineage_id}_{init_sha_carry[:8]}_{bin_sha[:8]}" / "stream" / "civ5-rl-train-1" / "chunks"
     # Deliver 4 chunks of 12 decisions each (= 48 total; first 2 are L=64, last 2 are L=192)
     _write_test_chunk(rem_cdir, vm_index=0, seq=1, episode_id=6001, seed=1_820_001, n_decisions=12, policy_iter=0, world_len=64, ckpt_sha256=init_sha_carry, engine_sha256=bin_sha)
     _write_test_chunk(rem_cdir, vm_index=0, seq=2, episode_id=6002, seed=1_820_002, n_decisions=12, policy_iter=0, world_len=64, ckpt_sha256=init_sha_carry, engine_sha256=bin_sha)
@@ -1331,7 +1332,7 @@ def test_p0_3_bounded_ram_merge_retained_max_l_and_excess_chunk_carryover(tmp_pa
 
     # Iteration 1: merges ONLY chunks 1 & 2 (L=64 -> max_world_len=64), carries over chunks 3 & 4!
     tel1 = lineage._collect_streaming_iteration_batch(1, lineage.curriculum.current_mix(), init_cvfc, current_policy_iter=0)
-    assert tel1.decisions == 20
+    assert tel1.decisions == 24
     assert tel1.extra["chunks_merged"] == 2
     assert tel1.extra["chunks_carried_over"] == 2
     assert tel1.extra["decisions_carried_over"] == 24
@@ -1341,7 +1342,7 @@ def test_p0_3_bounded_ram_merge_retained_max_l_and_excess_chunk_carryover(tmp_pa
 
     # Iteration 2: immediately consumes carried-over chunks 3 & 4 (L=192) with ZERO new remote chunks!
     tel2 = lineage._collect_streaming_iteration_batch(2, lineage.curriculum.current_mix(), init_cvfc, current_policy_iter=0)
-    assert tel2.decisions == 20
+    assert tel2.decisions == 24
     assert tel2.extra["chunks_merged"] == 2
     assert tel2.extra["chunks_carried_over"] == 0
     assert tel2.extra["merge_meta"]["max_world_len"] == 192
@@ -1378,7 +1379,7 @@ def test_p0_4_cp_leak_fatal_before_lag_filter_and_waiting_for_decisions(tmp_path
         "civ5-rl-train-1": {"name": "civ5-rl-train-1", "zone": "us-central1-a", "ip": "10.0.0.1", "worker_cap": 48}
     }
     init_sha_leak = online_rl.sha256_file_full(init_cvfc)
-    rem_cdir = remote_root / f"{cfg.lineage_id}_{init_sha_leak[:8]}" / "stream" / "civ5-rl-train-1" / "chunks"
+    rem_cdir = remote_root / f"{cfg.lineage_id}_{init_sha_leak[:8]}_{bin_sha[:8]}" / "stream" / "civ5-rl-train-1" / "chunks"
     # Case A: Remote STALE chunk (policy_iter=0 while current=5, max_lag=2) with cp_leak=3!
     # Must raise FATAL_CP_LEAK_DETECTED BEFORE lag filtering or remote deletion!
     rem_npz, rem_json = _write_test_chunk(
@@ -1522,7 +1523,7 @@ def test_p1_immutable_hot_reload_and_per_vm_push_retry(tmp_path: Path) -> None:
     }
     fail_vm2_once = {"remaining": 1}
     vm_pushes: List[Tuple[str, int]] = []
-    hr_ns = f"{cfg.lineage_id}_{online_rl.sha256_file_full(v0)[:8]}"
+    hr_ns = f"{cfg.lineage_id}_{online_rl.sha256_file_full(v0)[:8]}_{bin_sha[:8]}"
     cdir1 = remote_root / hr_ns / "stream" / "civ5-rl-train-1" / "chunks"
     cdir2 = remote_root / hr_ns / "stream" / "civ5-rl-exp2" / "chunks"
     cdir1.mkdir(parents=True, exist_ok=True)
@@ -1971,6 +1972,7 @@ def test_council_p0_1_p0_2_p0_5_and_timeout_cp_leak_guards(tmp_path: Path, monke
         dry_run=True,
     )
     lin = online_rl.OnlineRLLineage(cfg, enable_remote_staging=False)
-    assert lin._stream_run_namespace() == "arch_factorial_2x2_v9/armD_varlen_bptt8"
+    expected_eng8 = online_rl.sha256_file_full(fake_bin)[:8]
+    assert lin._stream_run_namespace() == f"arch_factorial_2x2_v9/armD_varlen_bptt8_{expected_eng8}"
 
 

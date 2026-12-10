@@ -73,7 +73,7 @@ def test_crn_grpo_multi_episode_seed_group_uses_group_relative_normalization() -
     ep_id = torch.cat([torch.full((n_ep,), 1), torch.full((n_ep,), 2), torch.full((n_ep,), 3)])
 
     adv, stats = bnw_rl.compute_normalized_advantages(
-        raw_adv, ret, diff_id, seed_t, ep_id, crn_grpo=True
+        raw_adv, ret, diff_id, seed_t, ep_id, crn_grpo=True, min_group_episodes=2, crn_grpo_weight=1.0
     )
     assert stats["crn_grpo_multi_ep_groups"] == 1
     assert stats["crn_grpo_multi_ep_frac"] == pytest.approx(2.0 / 3.0, abs=1e-4)
@@ -1864,7 +1864,7 @@ def test_crn_grpo_prevents_mixed_turn_zombie_and_opening_inversion() -> None:
     turns = torch.cat([win_turns, lose_turns])
 
     adv, stats = bnw_rl.compute_normalized_advantages(
-        raw_adv, ret, diff_id, seed_t, ep_id, crn_grpo=True, turn_t=turns
+        raw_adv, ret, diff_id, seed_t, ep_id, crn_grpo=True, turn_t=turns, min_group_episodes=2, crn_grpo_weight=1.0
     )
     assert stats["crn_grpo_multi_ep_groups"] == 1
     win_opening_adv = float(adv[:5].mean().item())
@@ -1874,7 +1874,7 @@ def test_crn_grpo_prevents_mixed_turn_zombie_and_opening_inversion() -> None:
 
     # Verify episode-uniform weighting (mean_ep = (1.45 - 0.30)/2, NOT decision-count skewed by 3:1 row ratio!)
     adv_zero_gae, _ = bnw_rl.compute_normalized_advantages(
-        torch.zeros_like(raw_adv), ret, diff_id, seed_t, ep_id, crn_grpo=True, turn_t=turns
+        torch.zeros_like(raw_adv), ret, diff_id, seed_t, ep_id, crn_grpo=True, turn_t=turns, min_group_episodes=2, crn_grpo_weight=1.0
     )
     assert float(adv_zero_gae[0].item()) == pytest.approx(-float(adv_zero_gae[n_win].item()), abs=1e-5)
 
