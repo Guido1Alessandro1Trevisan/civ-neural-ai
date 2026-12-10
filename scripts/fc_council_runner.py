@@ -143,7 +143,7 @@ def _resolve_readonly_cmd(provider: str, prompt: str, *, timeout_sec: int) -> Op
     p = provider.strip().lower()
     if p == "claude":
         exe = shutil.which("claude")
-        return [exe, "-p", prompt, "--max-turns", "12"] if exe else None
+        return [exe, "-p", prompt, "--max-turns", "12", "--permission-mode", "plan", "--allowedTools", "Read,Grep,Glob"] if exe else None
     if p == "codex":
         exe = shutil.which("codex")
         return [exe, "exec", "--sandbox", "read-only", "--skip-git-repo-check", prompt] if exe else None
