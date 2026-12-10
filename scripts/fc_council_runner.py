@@ -290,6 +290,10 @@ def _build_stage1_prompts(
         f"  4. Checkpoint-lineage audit (check if w7pi05 carries pre-fix bug scars) + CleanRL-style minimal reference check "
         f"     (avoid wholesale Ray/TorchRL rewrites unless a small PoC proves clear ROI).\n"
         f"  5. Enforce STRICT single-variable controls (never confound curriculum share + learning rate in one arm).\n"
+        f"  6. Continuous Free-Lunch Speedups & Efficiency: actively hunt for zero-accuracy-loss speedups and faster "
+        f"     training methods every cycle (profile engine hot loops, save restore, difficulty-aware worker scheduling, "
+        f"     GPU idle wait, BF16/SDPA/torch.compile, actor-learner overlap, and sample reuse), benchmarking end-to-end "
+        f"     wall-clock & $/playing-strength gain while preserving bit-exact/parity gates.\n"
         f"Keep concise with falsifiable predictions and budget-capped (<$15) proof-of-concept steps.\n{EVIDENCE_TAXONOMY_RULES}"
     )
     p2 = (
