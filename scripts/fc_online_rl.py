@@ -407,8 +407,9 @@ def is_staged_stream_ready_for_merge(
     """Return True iff staged streaming chunks are ready to merge without 100%-scenario or Prince-flood bypass."""
     if int(accumulated_decisions) < int(poll_target_decisions):
         return False
-    # Bug #33/#36: Check Turn-0 full-game readiness FIRST under the dedicated 420s cold-start grace
-    # deadline so fast 40T scenarios NEVER trip the 90s Prince grace deadline with 0 full games!
+    # Bug #33/#36/#40: Check BOTH Turn-0 full-game readiness AND minimum scenario-bank readiness
+    # under the dedicated 420s cold-start grace deadline so neither fast 40T scenarios (100% scen /
+    # 0 full) NOR lag-1 full-game backlogs (0% scen / 100% full limit cycle) bypass the target mix!
     if max_scenario_row_share is not None:
         tot_sc_dec = 0
         tot_full_dec = 0
@@ -416,10 +417,14 @@ def is_staged_stream_ready_for_merge(
             _sd, _fd = entry_scen_fn(_se)
             tot_sc_dec += int(_sd)
             tot_full_dec += int(_fd)
-        eff_usable_scen = tot_full_dec + min(tot_sc_dec, int(poll_target_decisions * float(max_scenario_row_share)))
-        if (tot_full_dec <= 0 or eff_usable_scen < int(poll_target_decisions)) and float(now_ts) < float(
-            scenario_full_game_grace_deadline
-        ):
+        max_scen_usable = int(poll_target_decisions * float(max_scenario_row_share))
+        min_scen_ready = max(1, int(math.floor(float(poll_target_decisions) * float(max_scenario_row_share) * 0.50)))
+        eff_usable_scen = tot_full_dec + min(tot_sc_dec, max_scen_usable)
+        if (
+            tot_full_dec <= 0
+            or tot_sc_dec < min_scen_ready
+            or eff_usable_scen < int(poll_target_decisions)
+        ) and float(now_ts) < float(scenario_full_game_grace_deadline):
             return False
     if max_prince_row_share is None or float(now_ts) >= float(non_prince_grace_deadline):
         return True
@@ -886,8 +891,44 @@ def resolve_keep_probs(
     return max(0.0, min(1.0, eff_u)), max(0.0, min(1.0, eff_m))
 
 
-def _accumulate_stale_by_turn(bucket: Dict[str, int], cmeta: Mapping[str, Any]) -> None:
+def resolve_pooled_archipelago_wr(
+    *,
+    prince_arch_n: Optional[int],
+    prince_arch_wr: Optional[float],
+    all_arch_n: Optional[int],
+    all_arch_wr: Optional[float],
+    require_prince_only: bool,
+) -> Tuple[Optional[float], Optional[int]]:
+    """Resolve pooled Archipelago WR without Simpson's paradox across difficulty mixes (Bug #39).
+
+    When the lineage tracks Prince-only Archipelago baselines (`require_prince_only=True`) and a
+    batch happens to contain 0 Prince Archipelago games (`prince_arch_n == 0`), return `(None, 0)`
+    instead of falling back to King/Emperor Archipelago (which has ~2% WR vs ~37% Prince WR and
+    falsely tripped `archipelago_wr_ratio` rollbacks on Wave 13b_v5 Iter 3!).
+    """
+    if prince_arch_n is not None and int(prince_arch_n) > 0:
+        return prince_arch_wr, int(prince_arch_n)
+    if require_prince_only:
+        return None, 0
+    return all_arch_wr, all_arch_n
+
+
+def _accumulate_stale_by_turn(
+    bucket: Dict[str, int],
+    cmeta: Mapping[str, Any],
+    *,
+    full_only: bool = False,
+) -> None:
     """Attribute stale-dropped chunk games into `t_lt_150`, `t_150_249`, `t_ge_250` turn buckets."""
+    if full_only:
+        fgbt = cmeta.get("full_games_by_turn")
+        if isinstance(fgbt, Mapping) and any(k in fgbt for k in ("t_lt_150", "t_150_249", "t_ge_250")):
+            for bk in ("t_lt_150", "t_150_249", "t_ge_250"):
+                bucket[bk] = int(bucket.get(bk, 0)) + max(0, int(fgbt.get(bk, 0) or 0))
+            return
+        # Legacy chunk without `full_games_by_turn`: only attribute to full-game bucket if 0 scenario games.
+        if int(cmeta.get("scenario_games", 0) or 0) > 0 or int(cmeta.get("scenario_decisions", 0) or 0) > 0:
+            return
     gbt = cmeta.get("games_by_turn")
     if isinstance(gbt, Mapping) and any(k in gbt for k in ("t_lt_150", "t_150_249", "t_ge_250")):
         for bk in ("t_lt_150", "t_150_249", "t_ge_250"):
@@ -973,12 +1014,28 @@ def _pool_signal_health_telemetry(
 
     games_by_turn: Dict[str, int] = {"t_lt_150": 0, "t_150_249": 0, "t_ge_250": 0}
     has_gbt = False
+    full_games_by_turn: Dict[str, int] = {"t_lt_150": 0, "t_150_249": 0, "t_ge_250": 0}
+    has_fgbt = False
     for rec in records:
         gbt = rec.get("games_by_turn")
         if isinstance(gbt, Mapping) and any(k in gbt for k in ("t_lt_150", "t_150_249", "t_ge_250")):
             has_gbt = True
             for bk in ("t_lt_150", "t_150_249", "t_ge_250"):
                 games_by_turn[bk] += max(0, int(gbt.get(bk, 0) or 0))
+        fgbt = rec.get("full_games_by_turn")
+        if isinstance(fgbt, Mapping) and any(k in fgbt for k in ("t_lt_150", "t_150_249", "t_ge_250")):
+            has_fgbt = True
+            for bk in ("t_lt_150", "t_150_249", "t_ge_250"):
+                full_games_by_turn[bk] += max(0, int(fgbt.get(bk, 0) or 0))
+        elif (
+            isinstance(gbt, Mapping)
+            and any(k in gbt for k in ("t_lt_150", "t_150_249", "t_ge_250"))
+            and int(rec.get("scenario_games", 0) or 0) == 0
+            and int(rec.get("scenario_decisions", 0) or 0) == 0
+        ):
+            has_fgbt = True
+            for bk in ("t_lt_150", "t_150_249", "t_ge_250"):
+                full_games_by_turn[bk] += max(0, int(gbt.get(bk, 0) or 0))
 
     has_uo_tot = False
     has_uo_war = False
@@ -1020,6 +1077,7 @@ def _pool_signal_health_telemetry(
         "cap_loss_games": cap_n if cap_n > 0 else None,
         "cap_loss_on_capture_turn_hits": cap_hits if cap_n > 0 else None,
         "games_by_turn": games_by_turn if has_gbt else None,
+        "full_games_by_turn": full_games_by_turn if has_fgbt else None,
         "unit_orders_eligible_total": uo_elig_tot if has_uo_tot else None,
         "unit_orders_retained_total": uo_ret_tot if has_uo_tot else None,
         "unit_orders_war_eligible": uo_war_elig if has_uo_war else None,
@@ -4462,8 +4520,13 @@ class SpotFleetManager:
         }
         return self.active_gpu_vm
 
-    def recover_preempted_gpu_vm(self, *, note: str = "") -> Dict[str, Any]:
-        """Restart a preempted Spot GPU VM in-place, or fall back to a Spot L4 burst VM."""
+    def recover_preempted_gpu_vm(
+        self,
+        *,
+        note: str = "",
+        prefer_fallback_burst: bool = False,
+    ) -> Dict[str, Any]:
+        """Restart a preempted Spot GPU VM in-place, or fall back to a Spot L4 burst VM (Bug #42)."""
         cur = self.active_gpu_vm
         if cur is None:
             raise RuntimeError("Cannot recover GPU VM: no active GPU VM claimed.")
@@ -4471,21 +4534,24 @@ class SpotFleetManager:
         if self.dry_run:
             return cur
         print(
-            f"[fc_online_rl] GPU VM {node.name} ({node.zone}) unreachable; attempting Spot preemption recovery...",
+            f"[fc_online_rl] GPU VM {node.name} ({node.zone}) unreachable; attempting Spot preemption recovery"
+            f"{' (preferring fallback burst after repeated preemption)' if prefer_fallback_burst else ''}...",
             flush=True,
         )
-        ok_start, ip, err = self._start_gpu_vm_with_not_ready_retry(node)
-        if ok_start and ip:
-            self.started_nodes[node.name] = node
-            self.active_gpu_vm = {
-                "node": node,
-                "name": node.name,
-                "zone": node.zone,
-                "ip": ip,
-                "is_burst": bool(node.is_burst),
-                "started_ts": time.time(),
-            }
-            return self.active_gpu_vm
+        err = "repeated_preemption_skipped_inplace_restart"
+        if not (prefer_fallback_burst and self._gpu_fallback_enabled()):
+            ok_start, ip, err = self._start_gpu_vm_with_not_ready_retry(node)
+            if ok_start and ip:
+                self.started_nodes[node.name] = node
+                self.active_gpu_vm = {
+                    "node": node,
+                    "name": node.name,
+                    "zone": node.zone,
+                    "ip": ip,
+                    "is_burst": bool(node.is_burst),
+                    "started_ts": time.time(),
+                }
+                return self.active_gpu_vm
 
         self._stop_failed_boot_vm_if_needed(node, err)
         if self._gpu_fallback_enabled():
@@ -7312,6 +7378,7 @@ class OnlineRLLineage:
         accumulated_decisions = 0
         stale_chunks_dropped = 0
         stale_dropped_by_turn: Dict[str, int] = {"t_lt_150": 0, "t_150_249": 0, "t_ge_250": 0}
+        full_stale_dropped_by_turn: Dict[str, int] = {"t_lt_150": 0, "t_150_249": 0, "t_ge_250": 0}
         foreign_chunks_dropped = 0
         duplicate_chunks_skipped = 0
         policy_push_retries = 0
@@ -7420,6 +7487,7 @@ class OnlineRLLineage:
                     stale_chunks_dropped += 1
                     self._stale_chunks_dropped_total += 1
                     _accumulate_stale_by_turn(stale_dropped_by_turn, cmeta)
+                    _accumulate_stale_by_turn(full_stale_dropped_by_turn, cmeta, full_only=True)
                     dropped_stale_ids.append(lp_json.name)
                     for dead_p in (lp_json, lp_npz):
                         try:
@@ -7576,6 +7644,7 @@ class OnlineRLLineage:
                 "decisions": 0,
                 "stale_dropped": 0,
                 "stale_dropped_by_turn": {"t_lt_150": 0, "t_150_249": 0, "t_ge_250": 0},
+                "full_stale_dropped_by_turn": {"t_lt_150": 0, "t_150_249": 0, "t_ge_250": 0},
                 "stale_chunk_ids": [],
                 "foreign_dropped": 0,
                 "foreign_chunk_ids": [],
@@ -7698,6 +7767,7 @@ class OnlineRLLineage:
                 if p_iter < min_allowed_policy_iter or p_iter > ref_policy_iter:
                     out["stale_dropped"] += 1
                     _accumulate_stale_by_turn(out["stale_dropped_by_turn"], cmeta)
+                    _accumulate_stale_by_turn(out["full_stale_dropped_by_turn"], cmeta, full_only=True)
                     out["stale_chunk_ids"].append(local_j_name)
                     try:
                         if local_j_path.exists():
@@ -7986,6 +8056,9 @@ class OnlineRLLineage:
                         self._stale_chunks_dropped_total += int(res["stale_dropped"])
                         for bk in ("t_lt_150", "t_150_249", "t_ge_250"):
                             stale_dropped_by_turn[bk] += int(res.get("stale_dropped_by_turn", {}).get(bk, 0) or 0)
+                            full_stale_dropped_by_turn[bk] += int(
+                                res.get("full_stale_dropped_by_turn", {}).get(bk, 0) or 0
+                            )
                     if res["stale_chunk_ids"]:
                         self._mark_chunks_consumed(res["stale_chunk_ids"], iteration=iteration, reason="stale_remote")
                     if res.get("foreign_dropped", 0) > 0:
@@ -8350,16 +8423,25 @@ class OnlineRLLineage:
             dow_mean = _weighted_mean(("dow_rate",), 0.0)
 
         val_kl_mean = _weighted_mean(("val_max_sub_kl",), 0.0)
-        # Prefer Prince-only Archipelago WR when present to prevent Simpson's paradox across difficulty mixes
+        # Bug #39: Prefer Prince-only Archipelago WR and NEVER fall back to King/Emperor Archipelago
+        # when the lineage tracks Prince baselines (`prince_archipelago_n` present & Prince in mix/baseline).
         pooled_prince_arch_n = _pool_subgroup_count(("prince_archipelago_n",))
-        if pooled_prince_arch_n is not None and pooled_prince_arch_n > 0:
-            pooled_arch_wr = _pool_subgroup_ratio(
-                "prince_archipelago_wins", "prince_archipelago_n", ("prince_archipelago_wr",)
-            )
-            pooled_arch_n: Optional[int] = pooled_prince_arch_n
-        else:
-            pooled_arch_wr = _pool_subgroup_ratio("archipelago_wins", "archipelago_n", ("archipelago_wr",))
-            pooled_arch_n = _pool_subgroup_count(("archipelago_n", "archipelago_games"))
+        pooled_prince_arch_wr = (
+            _pool_subgroup_ratio("prince_archipelago_wins", "prince_archipelago_n", ("prince_archipelago_wr",))
+            if (pooled_prince_arch_n is not None and pooled_prince_arch_n > 0)
+            else None
+        )
+        require_prince_arch = bool(
+            (pooled_prince_arch_n is not None)
+            and (target_prince_share > 0.0 or int(self.baseline_prince_games or 0) > 0)
+        )
+        pooled_arch_wr, pooled_arch_n = resolve_pooled_archipelago_wr(
+            prince_arch_n=pooled_prince_arch_n,
+            prince_arch_wr=pooled_prince_arch_wr,
+            all_arch_n=_pool_subgroup_count(("archipelago_n", "archipelago_games")),
+            all_arch_wr=_pool_subgroup_ratio("archipelago_wins", "archipelago_n", ("archipelago_wr",)),
+            require_prince_only=require_prince_arch,
+        )
         return OnlineTelemetry(
             decisions=total_decisions,
             games_completed=total_games,
@@ -8390,6 +8472,7 @@ class OnlineRLLineage:
                 "stale_chunks_dropped": stale_chunks_dropped,
                 "stale_chunks_dropped_total": int(self._stale_chunks_dropped_total),
                 "stale_dropped_by_turn": dict(stale_dropped_by_turn),
+                "full_stale_dropped_by_turn": dict(full_stale_dropped_by_turn),
                 "subsystem_row_share": signal_health["subsystem_row_share"],
                 "diff_row_share": dict((merge_meta or {}).get("diff_row_share") or {}),
                 "unit_orders_eligible_total": signal_health["unit_orders_eligible_total"],
@@ -8406,6 +8489,7 @@ class OnlineRLLineage:
                 "cap_loss_games": signal_health["cap_loss_games"],
                 "cap_loss_on_capture_turn_hits": signal_health["cap_loss_on_capture_turn_hits"],
                 "games_by_turn": signal_health["games_by_turn"],
+                "full_games_by_turn": signal_health["full_games_by_turn"],
                 "staging_backpressure": staging_backpressure_summary,
                 "foreign_chunks_dropped": foreign_chunks_dropped,
                 "foreign_chunks_dropped_total": int(self._foreign_chunks_dropped_total),
@@ -8722,12 +8806,19 @@ class OnlineRLLineage:
         dow_mean = _weighted_mean("dow_rate", 0.0)
         val_kl_mean = _weighted_mean("val_max_sub_kl", 0.0)
         batch_prince_arch_n = _pool_batch_count(("prince_archipelago_n",))
-        if batch_prince_arch_n is not None and batch_prince_arch_n > 0:
-            batch_arch_wr = _weighted_mean("prince_archipelago_wr")
-            batch_arch_n: Optional[int] = batch_prince_arch_n
-        else:
-            batch_arch_wr = _weighted_mean("archipelago_wr")
-            batch_arch_n = _pool_batch_count(("archipelago_n", "archipelago_games"))
+        batch_prince_arch_wr = _weighted_mean("prince_archipelago_wr") if (batch_prince_arch_n or 0) > 0 else None
+        batch_target_prince_share = float((mix.difficulty_weights or {}).get("prince", 0.0) or 0.0)
+        batch_require_prince_arch = bool(
+            (batch_prince_arch_n is not None)
+            and (batch_target_prince_share > 0.0 or int(self.baseline_prince_games or 0) > 0)
+        )
+        batch_arch_wr, batch_arch_n = resolve_pooled_archipelago_wr(
+            prince_arch_n=batch_prince_arch_n,
+            prince_arch_wr=batch_prince_arch_wr,
+            all_arch_n=_pool_batch_count(("archipelago_n", "archipelago_games")),
+            all_arch_wr=_weighted_mean("archipelago_wr"),
+            require_prince_only=batch_require_prince_arch,
+        )
         batch_signal_health = _pool_signal_health_telemetry(all_vm_records, merge_meta=merge_meta)
         return OnlineTelemetry(
             decisions=total_decisions,
@@ -8830,23 +8921,32 @@ class OnlineRLLineage:
 
         last_exc: Optional[Exception] = None
         gpu_step_t0 = time.monotonic()
+        max_attempts = 3
         try:
-            for attempt in (1, 2):
+            for attempt in range(1, max_attempts + 1):
                 try:
                     return self._run_gpu_train_step_once(
                         iteration, init_cvfc, anchor_cvfc, out_cvfc, telemetry, config
                     )
                 except Exception as exc:
                     last_exc = exc
-                    if attempt == 1 and self._is_gpu_transport_error(exc) and self.fleet.active_gpu_vm is not None:
+                    if attempt < max_attempts and self._is_gpu_transport_error(exc) and self.fleet.active_gpu_vm is not None:
                         old_ip = str(self.fleet.active_gpu_vm.get("ip", "")).strip()
                         self._clear_gpu_staging_caches(old_ip)
-                        recovered = self.fleet.recover_preempted_gpu_vm(
-                            note=f"{config.lineage_id}:iter{iteration}"
-                        )
+                        rec_note = f"{config.lineage_id}:iter{iteration}"
+                        if attempt >= 2:
+                            try:
+                                recovered = self.fleet.recover_preempted_gpu_vm(
+                                    note=rec_note,
+                                    prefer_fallback_burst=True,
+                                )
+                            except TypeError:
+                                recovered = self.fleet.recover_preempted_gpu_vm(note=rec_note)
+                        else:
+                            recovered = self.fleet.recover_preempted_gpu_vm(note=rec_note)
                         print(
                             f"[fc_online_rl:{config.lineage_id}] Recovered GPU VM -> "
-                            f"{recovered.get('name')} ({recovered.get('ip')}); retrying iter={iteration} train step.",
+                            f"{recovered.get('name')} ({recovered.get('ip')}); retrying iter={iteration} train step (attempt {attempt + 1}/{max_attempts}).",
                             flush=True,
                         )
                         continue

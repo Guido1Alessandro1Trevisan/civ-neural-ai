@@ -1769,6 +1769,102 @@ def test_mutation_bug38_decision_gae_zero_bootstrap_on_truncated_scenario_reject
     assert "reference_gae_truncation_parity" in report["failed_checks"]
 
 
+def test_mutation_bug39_archipelago_king_fallback_causes_false_rollback() -> None:
+    """Mutation test (Bug #39): falling back to King/Emperor Archipelago (`require_prince_only=False`)
+    when `prince_arch_n == 0` reproduces the Wave 13b_v5 Iter 3 false rollback (`archipelago_wr_ratio<0.70`),
+    whereas the fixed `require_prince_only=True` path cleanly skips the missing Prince subgroup."""
+    import fc_online_rl as online_rl
+
+    # Mutation: fallback enabled -> compares King/Emperor 0/14 against Prince baseline 6/16 (0.375)
+    wr_mut, n_mut = online_rl.resolve_pooled_archipelago_wr(
+        prince_arch_n=0, prince_arch_wr=None, all_arch_n=14, all_arch_wr=0.0, require_prince_only=False
+    )
+    ks_mut = online_rl.evaluate_inner_kill_switch(
+        online_rl.OnlineTelemetry(
+            decisions=258000, games_completed=197, cp_leak=0, dow_rate=0.0, t100_cities=2.94,
+            val_max_sub_kl=0.015, policy_entropy=0.68, prince_wr=None, prince_games=0,
+            archipelago_wr=wr_mut, archipelago_games=n_mut,
+        ),
+        baseline_prince_wr=0.375, baseline_prince_games=16,
+        baseline_archipelago_wr=0.375, baseline_archipelago_games=16, baseline_t100_cities=2.75,
+    )
+    assert ks_mut.tripped and any("archipelago_wr_ratio" in r for r in ks_mut.reasons)
+
+    # Fixed: require_prince_only=True -> returns (None, 0) and advances cleanly!
+    wr_fix, n_fix = online_rl.resolve_pooled_archipelago_wr(
+        prince_arch_n=0, prince_arch_wr=None, all_arch_n=14, all_arch_wr=0.0, require_prince_only=True
+    )
+    ks_fix = online_rl.evaluate_inner_kill_switch(
+        online_rl.OnlineTelemetry(
+            decisions=258000, games_completed=197, cp_leak=0, dow_rate=0.0, t100_cities=2.94,
+            val_max_sub_kl=0.015, policy_entropy=0.68, prince_wr=None, prince_games=0,
+            archipelago_wr=wr_fix, archipelago_games=n_fix,
+        ),
+        baseline_prince_wr=0.375, baseline_prince_games=16,
+        baseline_archipelago_wr=0.375, baseline_archipelago_games=16, baseline_t100_cities=2.75,
+    )
+    assert not ks_fix.tripped
+
+
+def test_mutation_bug40_zero_scenario_full_backlog_blocked_before_grace() -> None:
+    """Mutation test (Bug #40): merging a 0%-scenario full-game backlog before `scenario_full_game_grace_deadline`
+    starves siege-bank treatments (Wave 13b_v5 Iters 5–8); fixed `is_staged_stream_ready_for_merge` MUST reject it."""
+    import fc_online_rl as online_rl
+
+    t0 = 2000.0
+    np_grace, sc_grace = online_rl.compute_stream_grace_deadlines(t0, t0 + 1800.0, max_scenario_row_share=0.45)
+    full_only = [
+        {"chunk_id": f"f_{i}", "decisions": 60000, "meta": {"policy_iter": 1, "sc_dec": 0, "fu_dec": 60000, "p_dec": 10000, "np_dec": 50000}}
+        for i in range(5)
+    ]
+    _diff = lambda e: (int(e["meta"]["p_dec"]), int(e["meta"]["np_dec"]))
+    _scen = lambda e: (int(e["meta"]["sc_dec"]), int(e["meta"]["fu_dec"]))
+
+    # Mutation: dropping scenario grace (now_ts >= sc_grace) admits 0%-scenario batch
+    assert online_rl.is_staged_stream_ready_for_merge(
+        now_ts=sc_grace + 1.0, accumulated_decisions=300000, poll_target_decisions=220000,
+        staged_entries=full_only, max_scenario_row_share=0.45, max_prince_row_share=0.33,
+        non_prince_grace_deadline=np_grace, scenario_full_game_grace_deadline=sc_grace,
+        entry_diff_fn=_diff, entry_scen_fn=_scen,
+    ) is True
+
+    # Fixed: before sc_grace, 0%-scenario backlog MUST wait for fresh scenario chunks!
+    assert online_rl.is_staged_stream_ready_for_merge(
+        now_ts=t0 + 10.0, accumulated_decisions=300000, poll_target_decisions=220000,
+        staged_entries=full_only, max_scenario_row_share=0.45, max_prince_row_share=0.33,
+        non_prince_grace_deadline=np_grace, scenario_full_game_grace_deadline=sc_grace,
+        entry_diff_fn=_diff, entry_scen_fn=_scen,
+    ) is False
+
+
+def test_mutation_bug41_scenario_diluted_games_by_turn_causes_false_quarantine() -> None:
+    """Mutation test (Bug #41): omitting `full_games_by_turn`/`full_stale_dropped_by_turn` lets 98 fast
+    40T scenarios dilute `t_lt_150` stale-drop rate to 0.027 vs 0.300 on `t_ge_250` (11x ratio -> false
+    quarantine), whereas full-game-only denominators measure the true 1.0x ratio cleanly."""
+    base = {
+        "false_terminal_flags": 0,
+        "unit_order_row_share": 0.33,
+        "unit_orders_war_eligible": 1000,
+        "unit_orders_war_retained": 1000,
+        "cap_loss_games": 20,
+        "cap_loss_on_capture_turn_hits": 20,
+        "games_by_turn": {"t_lt_150": 108, "t_150_249": 46, "t_ge_250": 35},
+        "stale_dropped_by_turn": {"t_lt_150": 3, "t_150_249": 2, "t_ge_250": 15},
+    }
+    # Mutation (without full_games_by_turn): diluted t_lt_150 = 3/111 = 2.7% vs t_ge_250 = 15/50 = 30.0% -> FALSE QUARANTINE!
+    res_mut = gate.check_batch_preflight_health(base)
+    assert res_mut["ok"] is False and any("policy_lag_long_game_drop_bias" in r for r in res_mut["reasons"])
+
+    # Fixed (with full_games_by_turn + full_stale_dropped_by_turn): true full-game rates 3/13 (23.1%) vs 15/50 (30.0%) -> PASS!
+    res_fix = gate.check_batch_preflight_health({
+        **base,
+        "full_games_by_turn": {"t_lt_150": 10, "t_150_249": 12, "t_ge_250": 35},
+        "full_stale_dropped_by_turn": {"t_lt_150": 3, "t_150_249": 2, "t_ge_250": 15},
+    })
+    assert res_fix["ok"] is True
+
+
+
 
 
 

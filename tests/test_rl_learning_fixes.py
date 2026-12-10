@@ -3505,6 +3505,252 @@ def test_bug38_truncated_scenario_decision_gae_smdp_and_oof_warmfit_bootstrap() 
     assert float(oof_v[~comp_mask].mean().item()) > 0.5
 
 
+def test_bug39_archipelago_wr_never_falls_back_to_king_emperor_when_prince_n_is_zero() -> None:
+    """Bug #39 regression: when a lineage tracks Prince-only Archipelago baselines (`require_prince_only=True`)
+    and a batch happens to contain 0 Prince Archipelago games (`prince_arch_n=0`) alongside 14 King/Emperor
+    Archipelago losses (`all_arch_wr=0.0`), `resolve_pooled_archipelago_wr` MUST return `(None, 0)` so
+    `evaluate_inner_kill_switch` skips `archipelago_wr_ratio` instead of tripping a false rollback."""
+    import fc_online_rl as online_rl
+
+    # Repro exact wave13b_v5 Iter 3 state: baseline Prince Arch 6/16 (0.375), cur Prince Arch 0/0, King Arch 0/14
+    wr, n_g = online_rl.resolve_pooled_archipelago_wr(
+        prince_arch_n=0,
+        prince_arch_wr=None,
+        all_arch_n=14,
+        all_arch_wr=0.0,
+        require_prince_only=True,
+    )
+    assert wr is None and n_g == 0
+
+    ks = online_rl.evaluate_inner_kill_switch(
+        online_rl.OnlineTelemetry(
+            decisions=258818,
+            games_completed=197,
+            cp_leak=0,
+            dow_rate=0.0,
+            t100_cities=2.94,
+            val_max_sub_kl=0.0158,
+            policy_entropy=0.68,
+            prince_wr=None,
+            prince_games=0,
+            archipelago_wr=wr,
+            archipelago_games=n_g,
+        ),
+        baseline_prince_wr=0.375,
+        baseline_prince_games=16,
+        baseline_archipelago_wr=0.375,
+        baseline_archipelago_games=16,
+        baseline_t100_cities=2.75,
+    )
+    assert not ks.tripped, f"Unexpected false rollback: {ks.reasons}"
+
+    # When Prince Archipelago games ARE present, Prince-only WR is returned
+    wr_p, n_p = online_rl.resolve_pooled_archipelago_wr(
+        prince_arch_n=6,
+        prince_arch_wr=0.5,
+        all_arch_n=20,
+        all_arch_wr=0.15,
+        require_prince_only=True,
+    )
+    assert wr_p == pytest.approx(0.5) and n_p == 6
+
+    # Non-Prince lineage (`require_prince_only=False`) still falls back to pooled all-difficulty WR
+    wr_all, n_all = online_rl.resolve_pooled_archipelago_wr(
+        prince_arch_n=0,
+        prince_arch_wr=None,
+        all_arch_n=14,
+        all_arch_wr=0.25,
+        require_prince_only=False,
+    )
+    assert wr_all == pytest.approx(0.25) and n_all == 14
+
+
+def test_bug40_scenario_readiness_floor_and_balanced_lagged_chunk_pruning(tmp_path: Path) -> None:
+    """Bug #40 regression:
+    1) `is_staged_stream_ready_for_merge` MUST NOT merge a 0%-scenario full-game backlog before
+       `scenario_full_game_grace_deadline` when `max_scenario_row_share` is active.
+    2) `prune_local_stream_chunks` MUST preserve at least 1 newest scenario-bearing AND 1 newest
+       full-game-bearing lagged chunk when capping lagged chunks (`max_lagged_keep >= 2`), preventing
+       late t>=250 full-game chunks from evicting all lagged scenario chunks."""
+    import os
+    import fc_online_rl as online_rl
+    import fc_online_actor_worker as worker
+
+    t0 = 1000.0
+    np_grace, sc_grace = online_rl.compute_stream_grace_deadlines(t0, t0 + 1800.0, max_scenario_row_share=0.45)
+    _diff = lambda e: (int(e["meta"].get("p_dec", 0)), int(e["meta"].get("np_dec", 0)))
+    _scen = lambda e: (int(e["meta"].get("sc_dec", 0)), int(e["meta"].get("fu_dec", 0)))
+
+    # 300k lag-1 full-game rows with 0 scenarios MUST NOT trigger instant merge at t0 + 5s!
+    full_only = [
+        {"chunk_id": f"fu_{i:02d}", "decisions": 50000, "meta": {"policy_iter": 1, "sc_dec": 0, "fu_dec": 50000, "p_dec": 10000, "np_dec": 40000}}
+        for i in range(6)
+    ]
+    assert not online_rl.is_staged_stream_ready_for_merge(
+        now_ts=t0 + 5.0,
+        accumulated_decisions=300000,
+        poll_target_decisions=220000,
+        staged_entries=full_only,
+        max_scenario_row_share=0.45,
+        max_prince_row_share=0.33,
+        non_prince_grace_deadline=np_grace,
+        scenario_full_game_grace_deadline=sc_grace,
+        entry_diff_fn=_diff,
+        entry_scen_fn=_scen,
+    )
+
+    # Once >= 50% of scenario quota (~50k+ rows) arrives, merge becomes ready immediately!
+    scen_chunks = [
+        {"chunk_id": f"sc_{i:02d}", "decisions": 12000, "meta": {"policy_iter": 2, "sc_dec": 12000, "fu_dec": 0, "p_dec": 0, "np_dec": 12000}}
+        for i in range(5)  # 60k scenario decisions >= floor(220000 * 0.45 * 0.5) = 49500
+    ]
+    assert online_rl.is_staged_stream_ready_for_merge(
+        now_ts=t0 + 35.0,
+        accumulated_decisions=360000,
+        poll_target_decisions=220000,
+        staged_entries=full_only + scen_chunks,
+        max_scenario_row_share=0.45,
+        max_prince_row_share=0.33,
+        non_prince_grace_deadline=np_grace,
+        scenario_full_game_grace_deadline=sc_grace,
+        entry_diff_fn=_diff,
+        entry_scen_fn=_scen,
+    )
+
+    # Worker-side lagged eviction: 3 earlier scenario chunks + 3 later full-game chunks at policy_iter=1,
+    # hot-reloaded to cur_policy_iter=2 with max_pending_chunks=8 (max_lagged_keep=2).
+    chunks_dir = tmp_path / "chunks"
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+    for idx in range(6):
+        is_scen = idx < 3
+        jp = chunks_dir / f"chunk_0_{idx:06d}.json"
+        npz_p = chunks_dir / f"chunk_0_{idx:06d}.npz"
+        npz_p.write_bytes(b"NPZ")
+        jp.write_text(
+            json.dumps({
+                "policy_iter": 1,
+                "cp_leak": 0,
+                "scenario_decisions": 15000 if is_scen else 0,
+                "full_decisions": 0 if is_scen else 30000,
+                "npz_path": str(npz_p),
+            }),
+            encoding="utf-8",
+        )
+        os.utime(jp, (1000 + idx * 10, 1000 + idx * 10))
+
+    stats = worker.prune_local_stream_chunks(
+        chunks_dir,
+        cur_policy_iter=2,
+        max_policy_lag=1,
+        max_pending_chunks=8,
+    )
+    assert stats["lagged_evicted"] == 4
+    remaining = sorted(p.name for p in chunks_dir.glob("*.json"))
+    # Must preserve newest scenario chunk (chunk_0_000002.json) AND newest full chunk (chunk_0_000005.json)!
+    assert remaining == ["chunk_0_000002.json", "chunk_0_000005.json"]
+
+
+def test_bug41_full_game_only_stale_drop_bias_avoids_scenario_false_quarantine() -> None:
+    """Bug #41 regression: 40T reloaded siege scenarios (which end <T150 in ~23s with 0 stale drops)
+    MUST NOT dilute `t_lt_150` to 0.0 and falsely quarantine healthy mixed waves, while genuine
+    long-game drop bias on Turn-0 full games is still strictly rejected."""
+    import fc_learning_integrity_gate as gate
+    import fc_online_actor_worker as worker
+
+    # Worker aggregate_telemetry separates full_games_by_turn from scenario-inflated games_by_turn
+    tel = worker.aggregate_telemetry(
+        [
+            {"rc": 0, "cp_leak": 0, "end_turn": 110, "is_scenario": True, "difficulty": "king", "map": "Pangaea.lua"},
+            {"rc": 0, "cp_leak": 0, "end_turn": 120, "is_scenario": True, "difficulty": "king", "map": "Pangaea.lua"},
+            {"rc": 0, "cp_leak": 0, "end_turn": 130, "is_scenario": False, "difficulty": "king", "map": "Pangaea.lua"},
+            {"rc": 0, "cp_leak": 0, "end_turn": 280, "is_scenario": False, "difficulty": "king", "map": "Pangaea.lua"},
+        ],
+        rl_batch_path="/tmp/b.npz",
+        decisions=5000,
+        engine_profile="v26_space_conv_r6",
+    )
+    assert tel["games_by_turn"] == {"t_lt_150": 3, "t_150_249": 0, "t_ge_250": 1}
+    assert tel["full_games_by_turn"] == {"t_lt_150": 1, "t_150_249": 0, "t_ge_250": 1}
+
+    # Mixed wave where 98 t_lt_150 games are scenarios (0 drops) while full games have proportional drop rate
+    healthy_mixed = {
+        "false_terminal_flags": 0,
+        "unit_order_row_share": 0.33,
+        "unit_orders_war_eligible": 1000,
+        "unit_orders_war_retained": 1000,
+        "cap_loss_games": 20,
+        "cap_loss_on_capture_turn_hits": 20,
+        "games_by_turn": {"t_lt_150": 108, "t_150_249": 46, "t_ge_250": 35},
+        "stale_dropped_by_turn": {"t_lt_150": 3, "t_150_249": 2, "t_ge_250": 15},
+        "full_games_by_turn": {"t_lt_150": 10, "t_150_249": 12, "t_ge_250": 35},
+        "full_stale_dropped_by_turn": {"t_lt_150": 3, "t_150_249": 2, "t_ge_250": 15},
+    }
+    res_ok = gate.check_batch_preflight_health(healthy_mixed)
+    assert res_ok["ok"] is True, f"Healthy mixed wave falsely quarantined: {res_ok['reasons']}"
+
+    # True long-game bias on full games MUST still be quarantined!
+    biased_full = {
+        **healthy_mixed,
+        "full_stale_dropped_by_turn": {"t_lt_150": 1, "t_150_249": 2, "t_ge_250": 30},
+    }
+    res_bad = gate.check_batch_preflight_health(biased_full)
+    assert res_bad["ok"] is False
+    assert any("policy_lag_long_game_drop_bias" in r for r in res_bad["reasons"])
+
+
+def test_bug42_double_spot_gpu_preemption_recovers_via_fallback_burst(tmp_path: Path) -> None:
+    """Bug #42 regression: when a Spot GPU VM is preempted TWICE in the same iteration (repro of
+    wave13c_v3 Iter 3 crash on civ5-rl-learner), `_default_train_step` MUST attempt a 3rd try and
+    pass `prefer_fallback_burst=True` on the 2nd preemption instead of crashing the wave."""
+    import fc_online_rl as online_rl
+
+    init_cvfc = tmp_path / "init.cvfc"
+    init_cvfc.write_bytes(b"CVFC_INIT")
+    out_cvfc = tmp_path / "pi_0003.cvfc"
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="t_bug42_double_preempt",
+        work_dir=tmp_path / "run",
+        init_cvfc=init_cvfc,
+        dry_run=False,
+    )
+    ctrl = online_rl.OnlineRLLineage(cfg)
+    node_a100 = online_rl.VMNode(name="civ5-rl-learner", zone="us-central1-a", kind="gpu", hourly_usd=1.10)
+    node_l4 = online_rl.VMNode(name="civ5-rl-l4-burst-abc123", zone="us-east1-b", kind="gpu", hourly_usd=0.35, is_burst=True)
+    ctrl.fleet.active_gpu_vm = {"node": node_a100, "name": node_a100.name, "zone": node_a100.zone, "ip": "10.128.0.6"}
+
+    rec_calls: List[Tuple[str, bool]] = []
+
+    def _fake_recover(*, note: str = "", prefer_fallback_burst: bool = False) -> Dict[str, Any]:
+        rec_calls.append((note, bool(prefer_fallback_burst)))
+        if not prefer_fallback_burst:
+            ctrl.fleet.active_gpu_vm = {"node": node_a100, "name": node_a100.name, "zone": node_a100.zone, "ip": "10.128.0.6"}
+        else:
+            ctrl.fleet.active_gpu_vm = {"node": node_l4, "name": node_l4.name, "zone": node_l4.zone, "ip": "10.142.0.55"}
+        return ctrl.fleet.active_gpu_vm
+
+    attempts = {"n": 0}
+
+    def _fake_once(iteration, ic, ac, oc, tel, c):
+        attempts["n"] += 1
+        if attempts["n"] in (1, 2):
+            raise RuntimeError("GPU train step failed on civ5-rl-learner (rc=255): Connection timed out")
+        assert ctrl.fleet.active_gpu_vm["name"] == "civ5-rl-l4-burst-abc123"
+        return oc, tel
+
+    ctrl.fleet.recover_preempted_gpu_vm = _fake_recover  # type: ignore[method-assign]
+    ctrl._run_gpu_train_step_once = _fake_once  # type: ignore[method-assign]
+
+    tel = online_rl.OnlineTelemetry(decisions=250000, games_completed=200)
+    produced, _ = ctrl._default_train_step(3, init_cvfc, init_cvfc, out_cvfc, tel, cfg)
+    assert produced == out_cvfc
+    assert attempts["n"] == 3
+    assert rec_calls == [
+        ("t_bug42_double_preempt:iter3", False),
+        ("t_bug42_double_preempt:iter3", True),
+    ]
+
+
+
 
 
 

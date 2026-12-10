@@ -1681,6 +1681,19 @@ def _extract_stale_drop_rates_by_turn(summary: Mapping[str, Any]) -> Tuple[Optio
     if r_s_direct is not None and r_l_direct is not None:
         return float(r_s_direct), float(r_l_direct)
 
+    # Bug #41: Prefer full-game-only turn buckets (`full_stale_dropped_by_turn` + `full_games_by_turn`)
+    # when present so 40-turn reloaded siege scenarios (which finish in ~23s with 0 stale drops and
+    # mostly end <T150) NEVER dilute `t_lt_150` to 0.0 and falsely quarantine healthy mixed waves!
+    full_drops_m = _lookup_nested(summary, "full_stale_dropped_by_turn")
+    full_kept_m = _lookup_nested(summary, "full_games_by_turn")
+    if isinstance(full_drops_m, Mapping) and isinstance(full_kept_m, Mapping):
+        if "t_lt_150" in full_drops_m and "t_ge_250" in full_drops_m:
+            fd_s, fd_l = float(full_drops_m["t_lt_150"] or 0.0), float(full_drops_m["t_ge_250"] or 0.0)
+            fk_s, fk_l = float(full_kept_m.get("t_lt_150", 0.0) or 0.0), float(full_kept_m.get("t_ge_250", 0.0) or 0.0)
+            if (fd_s + fk_s) >= 5.0 and (fd_l + fk_l) >= 5.0:
+                return fd_s / (fd_s + fk_s), fd_l / (fd_l + fk_l)
+            return None, None
+
     drops_m = _lookup_nested(summary, "stale_dropped_by_turn") or _lookup_nested(summary, "stale_drops_by_turn")
     if isinstance(drops_m, Mapping):
         totals_m = _lookup_nested(summary, "games_total_by_turn") or _lookup_nested(summary, "attempted_by_turn")

@@ -2587,6 +2587,13 @@ def aggregate_telemetry(
         ),
         "t_ge_250": sum(1 for g in completed if g.get("end_turn") is not None and int(g.get("end_turn", 0) or 0) >= 250),
     }
+    full_games_by_turn = {
+        "t_lt_150": sum(1 for g in full_completed if g.get("end_turn") is not None and int(g.get("end_turn", 0) or 0) < 150),
+        "t_150_249": sum(
+            1 for g in full_completed if g.get("end_turn") is not None and 150 <= int(g.get("end_turn", 0) or 0) < 250
+        ),
+        "t_ge_250": sum(1 for g in full_completed if g.get("end_turn") is not None and int(g.get("end_turn", 0) or 0) >= 250),
+    }
 
     subsystem_counts: Dict[str, int] = {}
     for g in completed:
@@ -2692,6 +2699,7 @@ def aggregate_telemetry(
         "scenario_games": int(len(scen_completed)),
         "full_games": int(len(full_completed)),
         "games_by_turn": games_by_turn,
+        "full_games_by_turn": full_games_by_turn,
         "mean_end_turn": _mean(end_turn_vals),
         "subsystem_counts": subsystem_counts,
         "subsystem_row_share": subsystem_row_share,
@@ -2760,7 +2768,7 @@ def prune_local_stream_chunks(
         return stats
 
     min_allowed_iter = int(cur_policy_iter) - int(max_policy_lag) if int(max_policy_lag) >= 0 else None
-    pending: List[Tuple[int, str, Path, Path, int, Optional[int]]] = []
+    pending: List[Tuple[int, str, Path, Path, int, Optional[int], bool, bool]] = []
     try:
         entries = list(chunks_dir.iterdir())
     except OSError:
@@ -2779,6 +2787,8 @@ def prune_local_stream_chunks(
             continue
         npz_p = jp.with_suffix(".npz")
         p_iter: Optional[int] = None
+        has_scen = False
+        has_full = True
         try:
             st_j = jp.stat()
             mtime_ns = int(st_j.st_mtime_ns)
@@ -2792,6 +2802,12 @@ def prune_local_stream_chunks(
                 c_leak = int(cmeta.get("cp_leak", 0) or 0)
                 if "policy_iter" in cmeta and cmeta["policy_iter"] is not None:
                     p_iter = int(cmeta["policy_iter"])
+                if "scenario_decisions" in cmeta or "full_decisions" in cmeta:
+                    has_scen = int(cmeta.get("scenario_decisions", 0) or 0) > 0
+                    has_full = int(cmeta.get("full_decisions", 0) or 0) > 0
+                elif "scenario_games" in cmeta or "full_games" in cmeta:
+                    has_scen = int(cmeta.get("scenario_games", 0) or 0) > 0
+                    has_full = int(cmeta.get("full_games", 0) or 0) > 0
                 raw_npz = str(cmeta.get("npz_path") or cmeta.get("rl_batch") or "").strip()
                 if raw_npz:
                     cand_npz = Path(raw_npz)
@@ -2812,14 +2828,16 @@ def prune_local_stream_chunks(
             _unlink_pair(jp, npz_p)
             stats["stale_pruned"] += 1
             continue
-        pending.append((mtime_ns, jp.name, jp, npz_p, sz_total, p_iter))
+        pending.append((mtime_ns, jp.name, jp, npz_p, sz_total, p_iter, has_scen, has_full))
 
     # Oldest first so eviction always drops the oldest pending chunk cleanly
     pending.sort(key=lambda item: (item[0], item[1]))
 
-    # Bug #28: Cap lagged (`p_iter < cur_policy_iter`) pending chunks when `max_pending_chunks > 0`
+    # Bug #28/#40: Cap lagged (`p_iter < cur_policy_iter`) pending chunks when `max_pending_chunks > 0`
     # so hot-reload immediately frees backpressure slots for fresh `cur_policy_iter` games instead
-    # of deadlocking workers behind lag-1 chunks and skipping every odd policy iteration!
+    # of deadlocking workers on lag-1 chunks — while preserving at least 1 newest scenario-bearing and
+    # 1 newest full-game-bearing lagged chunk when both exist (preventing late t>=250 full games from
+    # evicting all lagged scenario chunks).
     eff_max_chunks = max(0, int(max_pending_chunks))
     if eff_max_chunks > 0:
         max_lagged_keep = max(1, eff_max_chunks // 4)
@@ -2829,8 +2847,19 @@ def prune_local_stream_chunks(
         ]
         n_lagged_drop = len(lagged_indices) - max_lagged_keep
         if n_lagged_drop > 0:
-            drop_set = set(lagged_indices[:n_lagged_drop])
-            kept: List[Tuple[int, str, Path, Path, int, Optional[int]]] = []
+            keep_lagged: set[int] = set()
+            if max_lagged_keep >= 2:
+                scen_lag = [idx for idx in lagged_indices if pending[idx][6]]
+                full_lag = [idx for idx in lagged_indices if pending[idx][7]]
+                if scen_lag and full_lag:
+                    keep_lagged.add(scen_lag[-1])
+                    keep_lagged.add(full_lag[-1])
+            for idx in reversed(lagged_indices):
+                if len(keep_lagged) >= max_lagged_keep:
+                    break
+                keep_lagged.add(idx)
+            drop_set = {idx for idx in lagged_indices if idx not in keep_lagged}
+            kept: List[Tuple[int, str, Path, Path, int, Optional[int], bool, bool]] = []
             for idx, item in enumerate(pending):
                 if idx in drop_set:
                     _unlink_pair(item[2], item[3])
@@ -2853,7 +2882,7 @@ def prune_local_stream_chunks(
                 low_free = False
         if not over_cap and not low_free:
             break
-        _mt, _name, jp, npz_p, sz, _pi = pending.pop(0)
+        _mt, _name, jp, npz_p, sz, _pi, _hs, _hf = pending.pop(0)
         _unlink_pair(jp, npz_p)
         total_bytes = max(0, total_bytes - sz)
         stats["evicted_for_space"] += 1
@@ -3412,6 +3441,7 @@ def run_streaming_actor(
             "rolling_wins": tel["rolling_wins"],
             "rolling_n": tel["rolling_n"],
             "games_by_turn": tel["games_by_turn"],
+            "full_games_by_turn": tel["full_games_by_turn"],
             "mean_end_turn": tel["mean_end_turn"],
             "subsystem_counts": tel["subsystem_counts"],
             "subsystem_row_share": tel["subsystem_row_share"],
