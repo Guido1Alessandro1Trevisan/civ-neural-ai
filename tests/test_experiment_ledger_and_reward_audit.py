@@ -394,3 +394,77 @@ def test_append_experiment_ledger_jsonl_round_trip_and_fleet_wiring(
     assert loaded_after[-1]["tag"] == "wave_3_sealed"
     assert loaded_after[-1]["recommended_track"] == "methodology_research_audit"
     assert loaded_after[-1]["total_games"] == 6
+
+    # Verify fc_eval_fleet auto-populated sibling scientific_registry.db cleanly
+    import fc_lab_memory  # noqa: WPS433
+
+    reg_db = ledger_path.parent / "scientific_registry.db"
+    assert reg_db.is_file()
+    recent_exps = fc_lab_memory.query_recent("experiments", limit=5, db_path=reg_db)
+    assert len(recent_exps) == 1
+    assert recent_exps[0]["tag"] == "wave_3_sealed"
+    assert recent_exps[0]["checkpoint"] == "/tmp/wave3.cvfc"
+    assert recent_exps[0]["win_rate_pct"] == pytest.approx(100.0 / 6.0, abs=1e-2)
+    assert "two_flat_waves" in recent_exps[0]["notes"]
+
+
+def test_lab_memory_propose_next_experiments_flags_p0_and_stagnation(tmp_path: Path) -> None:
+    """`propose_next_experiments` + `--next-experiments` flags P0 bugs & >=2 flat waves and ranks by IG/USD."""
+    import fc_lab_memory  # noqa: WPS433
+
+    db_path = tmp_path / "scientific_registry.db"
+    fc_lab_memory.init_db(db_path)
+
+    # Seed 3 flat waves: 15.0% -> 16.5% (+1.5pp) -> 18.0% (+1.5pp) => 2 consecutive flat waves!
+    fc_lab_memory.record_experiment(
+        tag="wave_1", win_rate_pct=15.0, cap_lost_frac=0.50, combat_kd=0.45,
+        apollo_count=4, ss_parts_added=1, verdict="NO-PROMOTE", ts_utc="2026-12-01T00:00:00Z", db_path=db_path,
+    )
+    fc_lab_memory.record_experiment(
+        tag="wave_2", win_rate_pct=16.5, cap_lost_frac=0.48, combat_kd=0.50,
+        apollo_count=5, ss_parts_added=1, verdict="NO-PROMOTE", ts_utc="2026-12-02T00:00:00Z", db_path=db_path,
+    )
+    fc_lab_memory.record_experiment(
+        tag="wave_3", win_rate_pct=18.0, cap_lost_frac=0.47, combat_kd=0.52,
+        apollo_count=6, ss_parts_added=1, verdict="NO-PROMOTE", ts_utc="2026-12-03T00:00:00Z", db_path=db_path,
+    )
+    fc_lab_memory.record_hypothesis(
+        program="pbrs_reward",
+        statement="Policy-invariant PBRS potential shaping removes shaping saturation without altering optimal policy.",
+        discriminating_experiment="Compare PBRS vs R6 shaping AUC on 36-seed King/Prince eval.",
+        status="PROPOSED",
+        db_path=db_path,
+    )
+
+    plan_clean = fc_lab_memory.propose_next_experiments(db_path)
+    assert plan_clean["stagnation_detected"] is True
+    assert plan_clean["consecutive_flat_waves"] == 2
+    assert any(a["type"] == "STAGNATION_FLAT_WAVES" for a in plan_clean["alerts"])
+    tracks = plan_clean["ranked_tracks"]
+    assert len(tracks) == 4
+    # Strictly sorted by info_gain_per_usd descending
+    ig_per_usd = [t["info_gain_per_usd"] for t in tracks]
+    assert ig_per_usd == sorted(ig_per_usd, reverse=True)
+    # Naive Turn-0 baseline must be deprioritized below PBRS/Backwards/Counterfactual under stagnation
+    assert tracks[-1]["track"] == "turn0_baseline_rl"
+    pbrs_row = next(t for t in tracks if t["track"] == "pbrs_reward_shaping")
+    assert len(pbrs_row["linked_hypotheses"]) == 1
+
+    # Now insert an OPEN P0 bug -> must surface OPEN_P0_BUGS alert and rank p0_bug_remediation #1!
+    fc_lab_memory.record_bug(
+        category="serialization",
+        severity="P0",
+        title="Simulated open P0 serializer regression",
+        reproducer="python3 scripts/fc_continuous_verifier.py --offline-only",
+        status="OPEN",
+        db_path=db_path,
+    )
+    plan_p0 = fc_lab_memory.propose_next_experiments(db_path)
+    assert len(plan_p0["open_p0_bugs"]) == 1
+    assert plan_p0["alerts"][0]["type"] == "OPEN_P0_BUGS"
+    assert plan_p0["ranked_tracks"][0]["track"] == "p0_bug_remediation"
+    assert all(t["blocked_by_p0"] for t in plan_p0["ranked_tracks"][1:])
+
+    # Verify CLI `--next-experiments --json` works cleanly
+    rc = fc_lab_memory.main(["--db", str(db_path), "--next-experiments", "--json"])
+    assert rc == 0

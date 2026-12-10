@@ -379,23 +379,36 @@ def test_optional_binary_on_mode_fct1_trace_invariants() -> None:
     if not trace_env:
         pytest.skip("Set CIV5_ON_MODE_FCT1_PATH=/path/to/game.fct1 to run live binary ON-mode trace checks")
 
-    src_dir = str(REPO_ROOT / "src")
-    if src_dir not in sys.path:
-        sys.path.insert(0, src_dir)
+    for _d in (str(REPO_ROOT / "src"), str(REPO_ROOT / "scripts")):
+        if _d not in sys.path:
+            sys.path.insert(0, _d)
+    import math  # noqa: WPS433
     import numpy as np  # noqa: WPS433
-    from civ_ai.civ5.training.fct1_stream_reader import read_cpp_fct1_stream  # noqa: WPS433
+    import fc_real_bnw_rl as real_rl  # noqa: WPS433
 
     trace_path = Path(trace_env)
     assert trace_path.exists(), f"CIV5_ON_MODE_FCT1_PATH does not exist: {trace_path}"
-    stream = read_cpp_fct1_stream(trace_path)
-    n_dec = int(stream["chosen_idx"].shape[0])
-    assert n_dec > 0, f"Empty ON-mode .fct1 stream: {trace_path}"
+    recs = real_rl.parse_fct1_with_returns(
+        trace_path,
+        {0: 0.0},
+        seed=0,
+        unit_order_keep_prob=1.0,
+        micro_keep_prob=1.0,
+        rng=np.random.default_rng(0),
+    )
+    assert len(recs) > 0, f"Empty ON-mode .fct1 stream: {trace_path}"
 
-    cand_mask = np.asarray(stream["cand_mask"], dtype=np.bool_)
-    chosen_idx = np.asarray(stream["chosen_idx"], dtype=np.int64)
-    old_logp = np.asarray(stream["old_logp"], dtype=np.float32)
-
-    assert np.all(np.isfinite(old_logp)), "Non-finite old_logp in live ON-mode .fct1 trace"
-    assert np.all(old_logp <= 1e-4), f"Positive log-prob > 0 in live ON-mode trace: max={old_logp.max()}"
-    valid_chosen = cand_mask[np.arange(n_dec), chosen_idx]
-    assert bool(np.all(valid_chosen)), "Live ON-mode trace selected a masked/illegal candidate!"
+    for r in recs:
+        lp = float(r["old_logp"])
+        k = int(r["k"])
+        ch = int(r["chosen_idx"])
+        w_len = int(r["w"]["world_len"])
+        assert math.isfinite(lp), f"Non-finite old_logp={lp} in live ON-mode .fct1 trace"
+        assert lp <= 1e-4, f"Positive log-prob > 0 in live ON-mode trace: {lp}"
+        assert 2 <= k <= 64, f"Illegal num_cands={k} in live ON-mode trace"
+        assert 0 <= ch < k, f"Out-of-bounds chosen_idx={ch} for k={k} in live ON-mode trace"
+        assert w_len in real_rl.VALID_WORLD_BUCKETS, f"Invalid world_len={w_len} in live ON-mode trace"
+        ptrs = np.asarray(r["cand_ptr"][:k], dtype=np.int64)
+        assert bool(np.all((ptrs >= -1) & (ptrs < w_len))), (
+            f"Out-of-bucket cand_ptr in live ON-mode trace (w_len={w_len}): {ptrs.tolist()}"
+        )

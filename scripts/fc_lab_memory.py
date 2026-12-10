@@ -684,13 +684,323 @@ def format_summary(db_path: Path = DEFAULT_DB_PATH, limit: int = 10) -> str:
     return "\n".join(lines)
 
 
+def propose_next_experiments(db_path: Path = DEFAULT_DB_PATH) -> Dict[str, Any]:
+    """Query `experiments`, `bugs`, and `hypotheses` to rank next research tracks by info gain / USD.
+
+    Explicitly flags open P0 bugs and win-rate stagnation (`>=2` consecutive flat waves with
+    `< +5.0pp` lift) BEFORE ranking candidate tracks:
+      - `turn0_baseline_rl`: Turn-0 On-Policy Baseline RL
+      - `backwards_curriculum`: Backwards-Curriculum Endgame & Survival Training
+      - `pbrs_reward_shaping`: Potential-Based Reward Shaping (PBRS) & Credit Audit
+      - `counterfactual_branching`: Counterfactual Tree Branching / CRN-GRPO Distillation
+    """
+    with connect(db_path) as conn:
+        open_bug_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM bugs WHERE status != 'FIXED' ORDER BY CASE severity WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END, id DESC"
+            ).fetchall()
+        ]
+        exp_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM experiments ORDER BY ts_utc ASC, id ASC"
+            ).fetchall()
+        ]
+        hyp_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM hypotheses WHERE status IN ('PROPOSED', 'ACTIVE', 'TESTING') ORDER BY id DESC"
+            ).fetchall()
+        ]
+
+    open_p0_bugs = [b for b in open_bug_rows if str(b.get("severity", "")).upper() == "P0"]
+    open_non_p0_bugs = [b for b in open_bug_rows if str(b.get("severity", "")).upper() != "P0"]
+
+    scored_exps = [e for e in exp_rows if e.get("win_rate_pct") is not None]
+    latest_exp = scored_exps[-1] if scored_exps else (exp_rows[-1] if exp_rows else None)
+
+    # Detect >=2 consecutive flat waves (< +5.0pp win-rate lift per transition)
+    consecutive_flat_waves = 0
+    if len(scored_exps) >= 2:
+        for i in range(len(scored_exps) - 1, 0, -1):
+            delta_pp = float(scored_exps[i]["win_rate_pct"]) - float(scored_exps[i - 1]["win_rate_pct"])
+            if delta_pp < 5.0:
+                consecutive_flat_waves += 1
+            else:
+                break
+
+    latest_audits: List[str] = []
+    if latest_exp is not None:
+        try:
+            cfg = json.loads(str(latest_exp.get("config_json") or "{}"))
+            if isinstance(cfg, Mapping) and isinstance(cfg.get("triggered_audits"), list):
+                latest_audits = [str(a) for a in cfg["triggered_audits"]]
+        except Exception:
+            pass
+        notes_s = str(latest_exp.get("notes") or "")
+        if "two_flat_waves" in notes_s and "two_flat_waves" not in latest_audits:
+            latest_audits.append("two_flat_waves")
+
+    stagnation_detected = (consecutive_flat_waves >= 2) or ("two_flat_waves" in latest_audits)
+
+    alerts: List[Dict[str, Any]] = []
+    if open_p0_bugs:
+        alerts.append(
+            {
+                "type": "OPEN_P0_BUGS",
+                "severity": "P0",
+                "count": len(open_p0_bugs),
+                "message": (
+                    f"BLOCKER: {len(open_p0_bugs)} open P0 bug(s) in scientific_registry.db — "
+                    "remediate & verify before launching full training waves."
+                ),
+                "bugs": [
+                    {
+                        "id": int(b["id"]),
+                        "category": str(b["category"]),
+                        "title": str(b["title"]),
+                        "reproducer": str(b.get("reproducer", "")),
+                    }
+                    for b in open_p0_bugs
+                ],
+            }
+        )
+    if stagnation_detected:
+        alerts.append(
+            {
+                "type": "STAGNATION_FLAT_WAVES",
+                "severity": "P1",
+                "consecutive_flat_waves": max(2, consecutive_flat_waves),
+                "message": (
+                    f"STAGNATION: {max(2, consecutive_flat_waves)} consecutive flat waves (< +5.0pp WR lift) — "
+                    "deprioritize naive Turn-0 repeats; prioritize PBRS / Backwards-Curriculum / Counterfactual branching."
+                ),
+            }
+        )
+
+    latest_wr = _to_float(latest_exp.get("win_rate_pct")) if latest_exp else None
+    latest_cap = _to_float(latest_exp.get("cap_lost_frac")) if latest_exp else None
+    latest_kd = _to_float(latest_exp.get("combat_kd")) if latest_exp else None
+    latest_apollo = _to_int(latest_exp.get("apollo_count")) if latest_exp else None
+    latest_ss = _to_int(latest_exp.get("ss_parts_added")) if latest_exp else None
+
+    endgame_bottleneck = (
+        latest_apollo is not None
+        and latest_apollo >= 2
+        and latest_ss is not None
+        and (float(latest_ss) / float(max(latest_apollo, 1))) < 0.50
+    )
+    tactical_bottleneck = (
+        (latest_kd is not None and latest_kd < 0.65)
+        or (latest_cap is not None and latest_cap >= 0.45)
+        or ("map_specific_collapse" in latest_audits)
+    )
+    reward_audit_signal = (
+        ("shaping_cap_saturation" in latest_audits)
+        or ("low_shaping_auc" in latest_audits)
+        or ("zero_win_streak" in latest_audits)
+    )
+
+    def _match_hypotheses(keywords: Sequence[str]) -> List[Dict[str, Any]]:
+        matched: List[Dict[str, Any]] = []
+        for h in hyp_rows:
+            hay = f"{h.get('program', '')} {h.get('statement', '')} {h.get('discriminating_experiment', '')}".lower()
+            if any(kw in hay for kw in keywords):
+                matched.append(
+                    {
+                        "id": int(h["id"]),
+                        "program": str(h["program"]),
+                        "status": str(h["status"]),
+                        "statement": str(h["statement"]),
+                    }
+                )
+        return matched
+
+    candidates: List[Dict[str, Any]] = []
+
+    # 1. Turn-0 Baseline RL
+    h_t0 = _match_hypotheses(("turn0", "turn-0", "baseline", "wave", "ppo", "on-policy"))
+    ig_t0 = 8.5 if len(scored_exps) < 2 else (2.5 if stagnation_detected else 6.0)
+    if open_p0_bugs:
+        ig_t0 *= 0.25
+    ig_t0 += 0.6 * min(len(h_t0), 3)
+    cost_t0 = 45.0
+    rationale_t0 = (
+        "Establishes clean Turn-0 reference wave after Wave-8 fixes"
+        if len(scored_exps) < 2
+        else (
+            "Deprioritized under >=2 flat waves; repeating Turn-0 baseline has low marginal info gain"
+            if stagnation_detected
+            else "Measures clean on-policy Turn-0 scaling lift"
+        )
+    )
+    candidates.append(
+        {
+            "track": "turn0_baseline_rl",
+            "title": "Turn-0 On-Policy Baseline RL",
+            "expected_info_gain": round(ig_t0, 2),
+            "est_cost_usd": cost_t0,
+            "info_gain_per_usd": round(ig_t0 / cost_t0, 4),
+            "blocked_by_p0": bool(open_p0_bugs),
+            "rationale": rationale_t0,
+            "linked_hypotheses": h_t0,
+        }
+    )
+
+    # 2. Backwards-Curriculum
+    h_bc = _match_hypotheses(("backward", "curriculum", "endgame", "apollo", "space", "conversion"))
+    ig_bc = 7.0
+    if endgame_bottleneck:
+        ig_bc += 4.0
+    if stagnation_detected:
+        ig_bc += 2.5
+    if latest_wr is not None and latest_wr < 10.0:
+        ig_bc += 1.5
+    ig_bc += 0.8 * min(len(h_bc), 3)
+    cost_bc = 35.0
+    rationale_bc = (
+        f"High leverage on endgame Space conversion (apollo={latest_apollo}, ss_parts={latest_ss})"
+        if endgame_bottleneck
+        else (
+            "Breaks sparse late-game credit bottleneck under wave stagnation via saved late-turn curriculum"
+            if stagnation_detected
+            else "Concentrates rollouts near Apollo/SS/siege conversion milestones for faster credit signal"
+        )
+    )
+    candidates.append(
+        {
+            "track": "backwards_curriculum",
+            "title": "Backwards-Curriculum Endgame & Survival Training",
+            "expected_info_gain": round(ig_bc, 2),
+            "est_cost_usd": cost_bc,
+            "info_gain_per_usd": round(ig_bc / cost_bc, 4),
+            "blocked_by_p0": bool(open_p0_bugs),
+            "rationale": rationale_bc,
+            "linked_hypotheses": h_bc,
+        }
+    )
+
+    # 3. PBRS Reward Shaping
+    h_pbrs = _match_hypotheses(("pbrs", "reward", "shaping", "potential", "credit", "auc", "saturation"))
+    ig_pbrs = 6.2
+    if reward_audit_signal:
+        ig_pbrs += 4.0
+    if stagnation_detected:
+        ig_pbrs += 3.0
+    ig_pbrs += 0.8 * min(len(h_pbrs), 3)
+    cost_pbrs = 20.0
+    rationale_pbrs = (
+        f"Low-cost highest info/USD response to reward/credit audits ({','.join(latest_audits)})"
+        if (reward_audit_signal or stagnation_detected)
+        else "Cheap discriminating check of policy-invariant potential-based reward shaping (gamma*Phi(s')-Phi(s))"
+    )
+    candidates.append(
+        {
+            "track": "pbrs_reward_shaping",
+            "title": "PBRS Potential-Based Reward & Credit-Assignment Audit",
+            "expected_info_gain": round(ig_pbrs, 2),
+            "est_cost_usd": cost_pbrs,
+            "info_gain_per_usd": round(ig_pbrs / cost_pbrs, 4),
+            "blocked_by_p0": bool(open_p0_bugs),
+            "rationale": rationale_pbrs,
+            "linked_hypotheses": h_pbrs,
+        }
+    )
+
+    # 4. Counterfactual Branching / CRN-GRPO
+    h_cf = _match_hypotheses(("counterfactual", "branch", "crn", "grpo", "combat", "tactical", "pangaea"))
+    ig_cf = 6.5
+    if tactical_bottleneck:
+        ig_cf += 4.2
+    if stagnation_detected:
+        ig_cf += 2.2
+    ig_cf += 0.8 * min(len(h_cf), 3)
+    cost_cf = 30.0
+    rationale_cf = (
+        f"Directly targets tactical/survival variance (combat_kd={latest_kd}, cap_lost={latest_cap}) with same-seed counterfactuals"
+        if tactical_bottleneck
+        else "Same-seed counterfactual branching eliminates map-luck variance for sharp action credit"
+    )
+    candidates.append(
+        {
+            "track": "counterfactual_branching",
+            "title": "Counterfactual Tree Branching / CRN-GRPO Distillation",
+            "expected_info_gain": round(ig_cf, 2),
+            "est_cost_usd": cost_cf,
+            "info_gain_per_usd": round(ig_cf / cost_cf, 4),
+            "blocked_by_p0": bool(open_p0_bugs),
+            "rationale": rationale_cf,
+            "linked_hypotheses": h_cf,
+        }
+    )
+
+    candidates.sort(key=lambda c: (-float(c["info_gain_per_usd"]), -float(c["expected_info_gain"]), c["track"]))
+
+    # Prepend explicit P0 remediation gate when open P0 bugs exist
+    if open_p0_bugs:
+        p0_cost = 2.0
+        p0_ig = 15.0 + 2.0 * min(len(open_p0_bugs), 5)
+        candidates.insert(
+            0,
+            {
+                "track": "p0_bug_remediation",
+                "title": f"Fix {len(open_p0_bugs)} Open P0 Bug(s) & Verify Regression Tests",
+                "expected_info_gain": round(p0_ig, 2),
+                "est_cost_usd": p0_cost,
+                "info_gain_per_usd": round(p0_ig / p0_cost, 4),
+                "blocked_by_p0": False,
+                "rationale": "; ".join(f"#{b['id']} {b['title']}" for b in open_p0_bugs[:3]),
+                "linked_hypotheses": [],
+            },
+        )
+
+    for rank_i, cand in enumerate(candidates, start=1):
+        cand["rank"] = rank_i
+
+    return {
+        "db_path": str(Path(db_path)),
+        "open_p0_bugs": open_p0_bugs,
+        "open_non_p0_bugs": open_non_p0_bugs,
+        "stagnation_detected": stagnation_detected,
+        "consecutive_flat_waves": consecutive_flat_waves,
+        "alerts": alerts,
+        "latest_experiment": latest_exp,
+        "ranked_tracks": candidates,
+    }
+
+
+def format_next_experiments(db_path: Path = DEFAULT_DB_PATH) -> str:
+    """Render a compact human-readable prioritized next-experiments briefing."""
+    plan = propose_next_experiments(db_path=db_path)
+    lines = [
+        f"CivRL Research Prioritizer ({plan['db_path']})",
+        f"  open_p0_bugs={len(plan['open_p0_bugs'])} | open_other_bugs={len(plan['open_non_p0_bugs'])} "
+        f"| stagnation={plan['stagnation_detected']} (flat_waves={plan['consecutive_flat_waves']})",
+    ]
+    if plan["alerts"]:
+        lines.append("\nFlags & Blockers:")
+        for al in plan["alerts"]:
+            lines.append(f"  [{al['severity']}] {al['type']}: {al['message']}")
+    lines.append("\nRanked Next Tracks (by Expected Info Gain / USD):")
+    for t in plan["ranked_tracks"]:
+        blk = " [BLOCKED BY P0]" if t.get("blocked_by_p0") else ""
+        lines.append(
+            f"  {t['rank']}. {t['track']} ({t['title']}){blk} | "
+            f"IG={t['expected_info_gain']:.2f} / ${t['est_cost_usd']:.0f} = {t['info_gain_per_usd']:.3f} IG/USD"
+        )
+        lines.append(f"     -> {t['rationale']}")
+    return "\n".join(lines)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="CivRL SQLite scientific memory registry CLI")
     ap.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="SQLite DB path")
     ap.add_argument("--seed-known-bugs", action="store_true", help="Seed confirmed Wave 5-8 bugs (idempotent)")
     ap.add_argument("--import-ledger", type=Path, default=None, help="Import JSONL ledger into experiments table")
     ap.add_argument("--summary", action="store_true", help="Print registry summary")
-    ap.add_argument("--json", action="store_true", help="Emit JSON when used with --summary")
+    ap.add_argument("--next-experiments", action="store_true", help="Rank candidate next research tracks by info gain per dollar")
+    ap.add_argument("--json", action="store_true", help="Emit JSON when used with --summary or --next-experiments")
     ap.add_argument("--limit", type=int, default=10, help="Max rows per section in --summary")
     args = ap.parse_args(argv)
 
@@ -707,6 +1017,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         n = import_ledger_jsonl(args.import_ledger, db_path=args.db)
         if not args.json:
             print(f"[fc_lab_memory] imported {n} new experiments from {args.import_ledger}")
+        did_action = True
+
+    if args.next_experiments:
+        if args.json:
+            print(json.dumps(propose_next_experiments(args.db), indent=2, sort_keys=True))
+        else:
+            print(format_next_experiments(args.db))
         did_action = True
 
     if args.summary or not did_action:

@@ -159,6 +159,7 @@ DEFAULT_LUA = "/home/guido/civ5-work/data/lua"
 DEFAULT_CLAIMS_DIR = REPO_ROOT / "runs" / "claims"
 DEFAULT_SPOT_HEALTH_PATH = REPO_ROOT / "runs" / "spot_health.json"
 DEFAULT_EXPERIMENT_LEDGER_PATH = REPO_ROOT / "runs" / "EXPERIMENT_LEDGER.jsonl"
+DEFAULT_REGISTRY_DB_PATH = REPO_ROOT / "runs" / "scientific_registry.db"
 SPOT_HEALTH_WINDOW: int = 20
 SPOT_HEALTH_DEMOTE_FAIL_RATE: float = 0.30
 _SPOT_HEALTH_LOCK = threading.Lock()
@@ -1509,6 +1510,7 @@ def merge_and_summarize(
     fleet_overhead: Optional[Dict[str, Any]] = None,
     engine_env: Optional[Mapping[str, str]] = None,
     experiment_ledger_path: Optional[Path] = None,
+    registry_db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     rows = _load_jsonl_files(shard_jsonls)
     eff_engine_env = dict(collect_forwarded_engine_env() if engine_env is None else engine_env)
@@ -1657,7 +1659,21 @@ def merge_and_summarize(
         or bool(getattr(args, "sealed", False))
         or dev_ladder
     )
-    if eff_ledger_path is not None and is_sealed_or_dev and int(routing_audit["n_games"]) > 0:
+    eff_registry_raw = (
+        registry_db_path
+        if registry_db_path is not None
+        else getattr(args, "registry_db_path", None)
+    )
+    if eff_registry_raw is not None:
+        eff_registry_db: Optional[Path] = Path(eff_registry_raw)
+    elif eff_ledger_path is not None:
+        eff_registry_db = eff_ledger_path.parent / "scientific_registry.db"
+    else:
+        eff_registry_db = None
+
+    if int(routing_audit["n_games"]) > 0 and (
+        (eff_ledger_path is not None and is_sealed_or_dev) or eff_registry_db is not None
+    ):
         ledger_entry: Dict[str, Any] = {
             "ts_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "tag": str(getattr(args, "tag", "")),
@@ -1686,7 +1702,38 @@ def merge_and_summarize(
             "verdict": str(gate.get("verdict", "NO-PROMOTE")),
             "out_dir": str(out_dir),
         }
-        fc_eval.append_experiment_ledger(eff_ledger_path, ledger_entry)
+        if eff_ledger_path is not None and is_sealed_or_dev:
+            fc_eval.append_experiment_ledger(eff_ledger_path, ledger_entry)
+        if eff_registry_db is not None:
+            try:
+                import fc_lab_memory  # noqa: WPS433
+
+                engine_sha = next((str(r.get("engine_hash", "")) for r in cand_cp_rows if r.get("engine_hash")), "")
+                notes_parts = [f"track={ledger_entry['recommended_track']}"]
+                if ledger_entry["triggered_audits"]:
+                    notes_parts.append(f"audits={','.join(ledger_entry['triggered_audits'])}")
+                fc_lab_memory.record_experiment(
+                    tag=ledger_entry["tag"],
+                    hypothesis=str(getattr(args, "hypothesis", "") or ""),
+                    checkpoint=ledger_entry["checkpoint"],
+                    engine_sha=engine_sha,
+                    config=ledger_entry,
+                    cost_usd=getattr(args, "cost_usd", None),
+                    win_rate_pct=ledger_entry["primary_win_rate_pct"],
+                    cap_lost_frac=ledger_entry["cap_lost_frac"],
+                    combat_kd=ledger_entry["combat_kd_mean"],
+                    apollo_count=ledger_entry["apollo_count"],
+                    ss_parts_added=ledger_entry["ss_parts_added"],
+                    verdict=ledger_entry["verdict"],
+                    notes="; ".join(notes_parts),
+                    ts_utc=ledger_entry["ts_utc"],
+                    db_path=eff_registry_db,
+                )
+            except Exception as exc:
+                print(
+                    f"[fleet] warning: fc_lab_memory.record_experiment failed (non-fatal): {exc}",
+                    flush=True,
+                )
     return payload
 
 
@@ -1772,6 +1819,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--claim-ttl", type=float, default=3600.0, help="Lease TTL in seconds for claimed VMs (default 3600)")
     ap.add_argument("--spot-health-path", type=Path, default=None, help="Path to rolling spot_health.json (defaults to runs/spot_health.json)")
     ap.add_argument("--experiment-ledger-path", type=Path, default=None, help="Path to structured EXPERIMENT_LEDGER.jsonl (defaults to runs/EXPERIMENT_LEDGER.jsonl)")
+    ap.add_argument("--registry-db-path", type=Path, default=None, help="Path to SQLite scientific_registry.db (defaults to runs/scientific_registry.db)")
     ap.add_argument("--dry-run", action="store_true", help="Validate args, binary/checkpoint paths, env flags, and shard plan without claiming or booting any VMs")
     ap.add_argument("--out-dir", required=True)
     args = ap.parse_args(argv)
@@ -2200,6 +2248,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     if args.experiment_ledger_path is not None
                     else DEFAULT_EXPERIMENT_LEDGER_PATH
                 )
+                registry_db_path = (
+                    args.registry_db_path
+                    if args.registry_db_path is not None
+                    else DEFAULT_REGISTRY_DB_PATH
+                )
                 payload = merge_and_summarize(
                     shard_jsonls,
                     out_dir=out_dir,
@@ -2210,6 +2263,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     fleet_overhead=fleet_overhead,
                     engine_env=engine_env,
                     experiment_ledger_path=experiment_ledger_path,
+                    registry_db_path=registry_db_path,
                 )
                 if engine_env and not payload.get("engine_env_verified", False):
                     print(
