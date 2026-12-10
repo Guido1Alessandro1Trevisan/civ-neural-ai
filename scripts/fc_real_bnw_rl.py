@@ -220,6 +220,48 @@ def compute_ppo_pg_row(
     return pg_row
 
 
+def compute_cispo_pg_row(
+    r_clip_vt: Any,
+    adv_eff: Any,
+    new_lp_beh: Any,
+    *,
+    behavior_temp: Optional[Any] = None,
+) -> Any:
+    """Compute temperature-invariant, behavior-consistent CISPO surrogate per row.
+
+    Matches `compute_ppo_pg_row` by differentiating `T.detach() * log_softmax(logits / T)[a]`
+    so the score function aligns with the behavior-policy IS ratio `r_clip_vt = clip(pi_T / mu_T)`,
+    cancels `1/T` gradient amplification across `T in [0.15, 0.35]`, and vanishes cleanly on
+    saturated decisions (`pi_T(top1) -> 1`) instead of injecting `T=1.0` ghost gradients.
+    """
+    pg_row = -(r_clip_vt.detach() * adv_eff.detach() * new_lp_beh)
+    if behavior_temp is not None:
+        bt_scale = behavior_temp.detach().to(device=pg_row.device, dtype=pg_row.dtype).clamp(min=1e-3)
+        pg_row = pg_row * bt_scale
+    return pg_row
+
+
+def compute_awr_pg_row(
+    adv_eff: Any,
+    new_lp_beh: Any,
+    *,
+    awr_beta: float,
+    vtrace_rho: Optional[Any] = None,
+    behavior_temp: Optional[Any] = None,
+) -> Any:
+    """Compute temperature-invariant, behavior-consistent AWR surrogate per row."""
+    import torch
+
+    awr_adv = (adv_eff * vtrace_rho.detach()) if vtrace_rho is not None else adv_eff
+    w_awr = torch.exp((awr_adv.detach() * float(awr_beta)).clamp(-4.0, 3.0))
+    w_awr = w_awr / w_awr.mean().clamp(min=1e-6)
+    pg_row = -(w_awr * new_lp_beh)
+    if behavior_temp is not None:
+        bt_scale = behavior_temp.detach().to(device=pg_row.device, dtype=pg_row.dtype).clamp(min=1e-3)
+        pg_row = pg_row * bt_scale
+    return pg_row
+
+
 def compute_behavior_entropy_bonus(
     logits: Any,
     cand_mask: Any,
@@ -6215,14 +6257,22 @@ def cmd_train(args: argparse.Namespace) -> int:
                     adv_eff = adv[idx]
                     w_pg = sub_pg_weights[sid[idx].long().clamp(0, bm.N_SUBSYSTEMS - 1)] if sub_balance_alpha > 0.0 else None
                     if args.loss == "cispo":
-                        pg_row = -(r_clip_vt.detach() * adv_eff.detach() * new_lp)
+                        pg_row = compute_cispo_pg_row(
+                            r_clip_vt,
+                            adv_eff,
+                            new_lp_beh,
+                            behavior_temp=bt_idx,
+                        )
                         pg_loss = (pg_row * w_pg).mean() if w_pg is not None else pg_row.mean()
                     elif args.loss == "awr":
                         # Advantage-Weighted Regression: strictly positive weights exp(beta * adv), zero negative push instability!
-                        awr_adv = (adv_eff * vtrace_rho.detach()) if eff_rho_bar is not None else adv_eff
-                        w_awr = torch.exp((awr_adv.detach() * float(args.awr_beta)).clamp(-4.0, 3.0))
-                        w_awr = w_awr / w_awr.mean().clamp(min=1e-6)
-                        pg_row = -(w_awr * new_lp)
+                        pg_row = compute_awr_pg_row(
+                            adv_eff,
+                            new_lp_beh,
+                            awr_beta=float(args.awr_beta),
+                            vtrace_rho=(vtrace_rho if eff_rho_bar is not None else None),
+                            behavior_temp=bt_idx,
+                        )
                         pg_loss = (pg_row * w_pg).mean() if w_pg is not None else pg_row.mean()
                     else:
                         pg_row = compute_ppo_pg_row(

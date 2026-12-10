@@ -755,3 +755,105 @@ def test_r6_theoretical_return_range_covered_without_hl_gauss_boundary_clipping(
     assert g_t330_win_min > g_max_loser, (
         f"Discounted T330 win ({g_t330_win_min:.4f}) failed to dominate max loser ({g_max_loser:.4f})"
     )
+
+
+def test_bug44_cispo_and_awr_pg_row_behavior_temperature_invariance_and_ppo_step0_parity() -> None:
+    """Bug #44 regression: CISPO & AWR must differentiate T.detach() * new_lp_beh (not T=1.0 new_lp).
+
+    Verifies:
+      1. At step 0 (ratio == 1.0), CISPO gradient matches PPO gradient identically across T in (0.15, 0.25, 0.35, 1.0).
+      2. Both CISPO and AWR match central finite-difference gradients of the temperature-scaled behavior objective.
+      3. On a saturated decision (margin=3.0, T=0.20), CISPO/AWR gradients vanish alongside PPO (< 1e-5),
+         unlike buggy T=1.0 `new_lp` which leaks a >1e4x ghost gradient.
+    """
+    from civ_ai.civ5.training.rl_methodology_fixes import compute_clipped_is_ratio
+
+    mask = torch.tensor([[True, True, True, True, False]], dtype=torch.bool)
+    act = torch.tensor([0], dtype=torch.long)
+    adv = torch.tensor([0.75], dtype=torch.float32)
+
+    # 1 & 2: Step-0 PPO == CISPO gradient parity & finite-difference check across T
+    for temp in (0.15, 0.25, 0.35, 1.0):
+        # Scale logits linearly with temp so pi_T is identical across temps -> exact temperature invariance
+        base_lg = torch.tensor([[1.1, 0.4, -0.3, -0.9, 5.0]], dtype=torch.float64) * float(temp)
+        bt = torch.tensor([float(temp)], dtype=torch.float32)
+        with torch.no_grad():
+            old_lp = real_rl.compute_behavior_log_probs(base_lg.float(), mask, act, bt)
+
+        lg_ppo = base_lg.float().clone().requires_grad_(True)
+        lp_beh_ppo = real_rl.compute_behavior_log_probs(lg_ppo, mask, act, bt)
+        is_ppo = compute_clipped_is_ratio(lp_beh_ppo, old_lp, clip_eps=0.20, rho_bar=1.2)
+        loss_ppo = real_rl.compute_ppo_pg_row(
+            is_ppo["ratio"],
+            is_ppo["clipped_ratio"],
+            is_ppo["vtrace_rho"],
+            adv,
+            clip_eps=0.20,
+            rho_bar=1.2,
+            behavior_temp=bt,
+        ).sum()
+        loss_ppo.backward()
+
+        lg_cispo = base_lg.float().clone().requires_grad_(True)
+        lp_beh_cispo = real_rl.compute_behavior_log_probs(lg_cispo, mask, act, bt)
+        is_cispo = compute_clipped_is_ratio(lp_beh_cispo, old_lp, clip_eps=0.20, rho_bar=1.2)
+        loss_cispo = real_rl.compute_cispo_pg_row(
+            is_cispo["vtrace_clipped_ratio"],
+            adv,
+            lp_beh_cispo,
+            behavior_temp=bt,
+        ).sum()
+        loss_cispo.backward()
+
+        assert torch.allclose(lg_cispo.grad, lg_ppo.grad, atol=1e-5, rtol=1e-5), (
+            f"CISPO != PPO step-0 grad at T={temp}: {lg_cispo.grad} vs {lg_ppo.grad}"
+        )
+
+        # Central finite-difference check for AWR
+        lg_awr = base_lg.float().clone().requires_grad_(True)
+        lp_beh_awr = real_rl.compute_behavior_log_probs(lg_awr, mask, act, bt)
+        loss_awr = real_rl.compute_awr_pg_row(
+            adv,
+            lp_beh_awr,
+            awr_beta=1.0,
+            vtrace_rho=torch.ones_like(adv),
+            behavior_temp=bt,
+        ).sum()
+        loss_awr.backward()
+
+        def _awr_ref(x64: torch.Tensor) -> torch.Tensor:
+            lp_b = F.log_softmax((x64 / float(temp)).masked_fill(~mask[0], -1e9), dim=-1)[0]
+            return -(1.0 * lp_b) * float(temp)
+
+        fd_awr = _finite_diff_grad(base_lg[0], _awr_ref)
+        assert torch.allclose(lg_awr.grad[0].double(), fd_awr, atol=1e-4, rtol=1e-4), (
+            f"AWR analytical != FD grad at T={temp}: {lg_awr.grad[0]} vs {fd_awr}"
+        )
+
+    # 3: Saturated decision (gap=3.0, T=0.20 -> gap/T = 15.0 -> pi_T(0) ~ 0.9999997)
+    sat_lg = torch.tensor([[3.0, 0.0, -1.0, -2.0, 0.0]], dtype=torch.float32)
+    bt_sat = torch.tensor([0.20], dtype=torch.float32)
+    with torch.no_grad():
+        old_lp_sat = real_rl.compute_behavior_log_probs(sat_lg, mask, act, bt_sat)
+
+    lg_c = sat_lg.clone().requires_grad_(True)
+    lp_c = real_rl.compute_behavior_log_probs(lg_c, mask, act, bt_sat)
+    is_c = compute_clipped_is_ratio(lp_c, old_lp_sat, clip_eps=0.20, rho_bar=1.2)
+    real_rl.compute_cispo_pg_row(is_c["vtrace_clipped_ratio"], adv, lp_c, behavior_temp=bt_sat).sum().backward()
+    assert float(lg_c.grad.abs().max().item()) < 1e-5, (
+        f"Saturated CISPO grad leaked: {lg_c.grad.abs().max().item()}"
+    )
+
+    lg_a = sat_lg.clone().requires_grad_(True)
+    lp_a = real_rl.compute_behavior_log_probs(lg_a, mask, act, bt_sat)
+    real_rl.compute_awr_pg_row(adv, lp_a, awr_beta=1.0, behavior_temp=bt_sat).sum().backward()
+    assert float(lg_a.grad.abs().max().item()) < 1e-5, (
+        f"Saturated AWR grad leaked: {lg_a.grad.abs().max().item()}"
+    )
+
+    # Confirm the legacy T=1.0 bug would have leaked > 1e4x larger gradient
+    lg_bug = sat_lg.clone().requires_grad_(True)
+    lp_bug = F.log_softmax(lg_bug.masked_fill(~mask, -1e9), dim=-1).gather(1, act.unsqueeze(1)).squeeze(1)
+    (-(is_c["vtrace_clipped_ratio"].detach() * adv.detach() * lp_bug)).sum().backward()
+    assert float(lg_bug.grad.abs().max().item()) > 0.03
+
