@@ -31,7 +31,9 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fc_council_runner as council  # noqa: E402
 from fc_lab_coord import list_active_claims, write_json_atomic  # noqa: E402
+import fc_lab_memory as lab_mem  # noqa: E402
 
 _DETECTED_REPO_ROOT = Path(__file__).resolve().parent.parent
 _CONTROLLER_FALLBACK_ROOT = Path("/home/guido/civ")
@@ -41,16 +43,7 @@ REPO_ROOT = (
     else (_CONTROLLER_FALLBACK_ROOT if _CONTROLLER_FALLBACK_ROOT.is_dir() else _DETECTED_REPO_ROOT)
 )
 
-ROTATING_AUDIT_SURFACES: Tuple[str, ...] = (
-    "RL mathematics (PPO/CISPO/GRPO, GAE, importance sampling, discounting, losses)",
-    "Neural architecture (dead heads, gradient starvation, feature scaling, BPTT memory)",
-    "Observation integrity (stale caches, coordinates, threat features, Fog-of-War leakage)",
-    "Action-space integrity (missing legal actions, queue lock-ins, phantom moves, truncation)",
-    "Reward integrity (missing events, credit timing, shaping dominance, reward hacking)",
-    "Engine integrity (vanilla BNW parity, combat mechanics, production, diplomacy, resources)",
-    "Distributed infrastructure (data loss, compression, worker stalls, quotas, storage)",
-    "Scientific validity (paired controls, pooled metrics, holdout discipline, selection bias)",
-)
+ROTATING_AUDIT_SURFACES: Tuple[str, ...] = council.BUG_AUDIT_SURFACES
 
 PROVIDER_FAILURE_MARKERS: Tuple[str, ...] = (
     "individual quota reached",
@@ -79,10 +72,11 @@ class DirectorConfig:
     budget_state_path: Optional[Path] = None
     providers: Tuple[str, ...] = DEFAULT_PROVIDERS
     turn_timeout_sec: int = 1800
-    audit_interval_hours: float = 4.0
+    audit_interval_hours: float = 2.0
     active_manifest_stale_sec: float = 2700.0
     max_finished_age_hours: float = 24.0
     min_dispatch_cooldown_sec: float = 600.0
+    enable_councils: bool = True
 
     def __post_init__(self) -> None:
         self.runs_dir = self.runs_dir or (self.repo_dir / "runs")
@@ -275,9 +269,10 @@ def build_director_prompt(
     new_bugs: Sequence[Dict[str, Any]],
     audit_surface: Optional[str],
     budget_state: Mapping[str, Any],
+    council_dossiers: Sequence[Mapping[str, Any]] = (),
 ) -> str:
     lines = [
-        "You are the autonomous Cloud Research Director on civ5-controller for CivRL (pure-neural Civ V BNW -> DEITY_CERTIFIED).",
+        "You are the autonomous Cloud Research Director (Stage-3 Empirical Arbitration & Production Integration Authority) on civ5-controller for CivRL (pure-neural Civ V BNW -> DEITY_CERTIFIED).",
         f"Read {cfg.handoff_path}, AGENTS.md, and docs/LEARNING_INTEGRITY_PLAYBOOK.md first.",
         "",
         f"TRIGGER REASONS: {', '.join(reasons)}",
@@ -287,14 +282,25 @@ def build_director_prompt(
         f"NEW OPEN BUGS ({len(new_bugs)}): {json.dumps(list(new_bugs), sort_keys=True)}",
     ]
     if audit_surface:
-        lines.append(f"ROTATING ADVERSARIAL AUDIT SURFACE DUE: {audit_surface}")
+        lines.append(f"PRIORITY AUDIT SURFACE (least recently audited): {audit_surface}")
+    if council_dossiers:
+        lines.append("")
+        lines.append("INDEPENDENT CROSS-MODEL COUNCIL DOSSIERS (Stage 1 independent + Stage 2 adversarial cross-exam):")
+        for d in council_dossiers:
+            lines.append(
+                f"  - [{d.get('kind')}] report={d.get('report_path')} surface={d.get('surface')} "
+                f"seats={json.dumps(d.get('seats', []))} batch_audit={json.dumps(d.get('batch_distribution_audit', {}), sort_keys=True)}"
+            )
+            for role, txt in (d.get("stage2_cross_exam") or {}).items():
+                if txt:
+                    lines.append(f"    Stage-2 Cross-Exam ({role}): {str(txt)[:1600]}")
     lines.extend([
         "",
-        "REQUIRED ACTIONS FOR THIS CYCLE:",
-        "1. If any wave just finished/halted/quarantined: run matched 36-seed King Dev Panel eval (if not yet evaluated), log results into runs/scientific_registry.db, diagnose failure modes, update runs/HANDOFF.md, and decide/launch the next controlled experiment wave in tmux (respecting disjoint VM claims via fc_lab_coord.py and keeping both GPUs + full CPU fleet productive).",
-        "2. If any new open bug exists: reproduce it, fix root cause with a permanent regression/mutation test, run make verify + Gate 1, commit/push, and mark it resolved in runs/scientific_registry.db.",
-        "3. If a rotating adversarial audit surface is due (and waves are already running): inspect that surface deeply, log any independently reproduced bug into runs/scientific_registry.db with a concrete reproducer, and fix P0/P1 defects before the next wave.",
-        "4. Hard limits: maintain $750 cap / $20 reserve, never reduce CPU/GPU capacity or remove capabilities/verification, keep pure-neural vanilla-BNW integrity (zero hardcoded strategic heuristics), and update runs/HANDOFF.md before exiting cleanly.",
+        "STAGE-3 EMPIRICAL ARBITRATION & REQUIRED ACTIONS:",
+        "1. NEVER accept Council consensus as proof: independently reproduce every suspected bug via executable test/reproducer before classifying as CONFIRMED_BUG. Log confirmed bugs, hypotheses, and evals in runs/scientific_registry.db.",
+        "2. If any wave finished/halted/quarantined: run matched 36-seed King Dev Panel screen (escalate promising candidates to 100+ dev games while keeping sealed 900001..900036 untouched!), audit consumed batch diversity (difficulty/map/stage/subsystem/length), synthesize the Scientific Research Council dossier, and launch the next highest-info-gain controlled experiment (prioritizing targeted curriculum scenario banks, counterfactual branching, PBRS/credit assignment, and dynamic CPU allocation across our 2 GPUs & 4,212 vCPUs).",
+        "3. Parallel implementation safety: you may develop independent fixes in isolated git worktrees (`git worktree add`), then integrate cleanly through make verify + Gate 0/1, commit, and `git push origin main` (repo-only deploy key is active on /home/guido/civ-main).",
+        "4. Hard limits: maintain $750 cap / $20 reserve, never reduce CPU/GPU capacity or remove capabilities/verification, keep pure-neural vanilla-BNW + FoW integrity (zero hardcoded strategic heuristics), and update runs/HANDOFF.md before exiting cleanly.",
     ])
     return "\n".join(lines)
 
@@ -305,6 +311,7 @@ def run_cycle(
     now_ts: Optional[float] = None,
     dry_run: bool = False,
     provider_runner: Optional[Callable[[str, str, Path, int, Path], Tuple[bool, str]]] = None,
+    council_runner: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     now = time.time() if now_ts is None else float(now_ts)
     assert cfg.runs_dir and cfg.state_path and cfg.lock_path and cfg.logs_dir
@@ -342,7 +349,14 @@ def run_cycle(
         last_audit_ts = float(state.get("last_audit_ts") or 0.0)
         audit_due = (now - last_audit_ts) >= (cfg.audit_interval_hours * 3600.0)
         audit_cursor = int(state.get("audit_cursor") or 0)
-        audit_surface = ROTATING_AUDIT_SURFACES[audit_cursor % len(ROTATING_AUDIT_SURFACES)] if audit_due else None
+        audit_surface: Optional[str] = None
+        if audit_due or new_bugs:
+            if cfg.registry_db.is_file():
+                audit_surface, _ = lab_mem.pick_least_audited_surface(
+                    ROTATING_AUDIT_SURFACES, council_kind="bug_hunting", db_path=cfg.registry_db
+                )
+            else:
+                audit_surface = ROTATING_AUDIT_SURFACES[audit_cursor % len(ROTATING_AUDIT_SURFACES)]
 
         reasons: List[str] = []
         if newly_finished:
@@ -375,6 +389,49 @@ def run_cycle(
                 "reasons": reasons,
             }
 
+        councils_to_run: List[str] = []
+        if cfg.enable_councils:
+            if audit_due or new_bugs:
+                councils_to_run.append("bug_hunting")
+            if newly_finished or not active_waves:
+                councils_to_run.append("scientific_research")
+
+        if dry_run:
+            return {
+                "status": "dry_run_would_dispatch",
+                "ts": now,
+                "dispatched": False,
+                "reasons": reasons,
+                "audit_surface": audit_surface,
+                "councils_to_run": councils_to_run,
+                "providers": list(cfg.providers),
+            }
+
+        council_cycle_idx = int(state.get("council_cycle_idx") or 0)
+        council_dossiers: List[Dict[str, Any]] = []
+        if councils_to_run:
+            c_fn = council_runner or council.run_two_stage_council
+            ctx_summary = (
+                f"reasons={reasons}; budget_remaining=${budget_state.get('remaining_budget_usd', 'unknown')}; "
+                f"active_waves={[w['lineage_id'] for w in active_waves]}; "
+                f"newly_finished={[w['sig'] for w in newly_finished]}; "
+                f"new_bugs={[(b['id'], b['severity'], b['title']) for b in new_bugs]}"
+            )
+            for c_kind in councils_to_run:
+                try:
+                    doss = c_fn(
+                        kind=c_kind,
+                        repo_dir=cfg.repo_dir,
+                        runs_dir=cfg.runs_dir,
+                        registry_db=cfg.registry_db,
+                        cycle_idx=council_cycle_idx,
+                        context_summary=ctx_summary,
+                        surface=audit_surface if c_kind == "bug_hunting" else None,
+                    )
+                    council_dossiers.append(doss)
+                except Exception as exc:
+                    council_dossiers.append({"kind": c_kind, "error": f"{type(exc).__name__}:{exc}"})
+
         prompt = build_director_prompt(
             cfg,
             reasons=reasons,
@@ -383,16 +440,8 @@ def run_cycle(
             new_bugs=new_bugs,
             audit_surface=audit_surface,
             budget_state=budget_state,
+            council_dossiers=council_dossiers,
         )
-        if dry_run:
-            return {
-                "status": "dry_run_would_dispatch",
-                "ts": now,
-                "dispatched": False,
-                "reasons": reasons,
-                "audit_surface": audit_surface,
-                "providers": list(cfg.providers),
-            }
 
         runner = provider_runner or default_provider_runner
         attempts: List[Dict[str, str]] = []
@@ -417,6 +466,11 @@ def run_cycle(
             state["consecutive_failures"] = 0
             state["handled_waves"] = sorted(handled_waves | {w["sig"] for w in newly_finished})[-200:]
             state["handled_bugs"] = sorted(handled_bugs | {int(b["id"]) for b in new_bugs})[-200:]
+            if councils_to_run:
+                state["council_cycle_idx"] = council_cycle_idx + 1
+                state["last_council_reports"] = [
+                    str(d.get("report_path") or d.get("error") or "") for d in council_dossiers
+                ]
             if audit_due:
                 state["last_audit_ts"] = now
                 state["audit_cursor"] = audit_cursor + 1
@@ -431,6 +485,7 @@ def run_cycle(
             "dispatched": chosen_provider is not None,
             "provider": chosen_provider,
             "reasons": reasons,
+            "councils": [d.get("kind") for d in council_dossiers],
             "attempts": attempts,
         }
     finally:
@@ -446,8 +501,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--repo-dir", type=Path, default=REPO_ROOT)
     ap.add_argument("--providers", default=",".join(DEFAULT_PROVIDERS))
     ap.add_argument("--turn-timeout-sec", type=int, default=1800)
-    ap.add_argument("--audit-interval-hours", type=float, default=4.0)
+    ap.add_argument("--audit-interval-hours", type=float, default=2.0)
     ap.add_argument("--cooldown-sec", type=float, default=600.0)
+    ap.add_argument("--skip-councils", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--seed-existing", action="store_true", help="Mark currently finished waves/bugs handled without dispatching")
     a = ap.parse_args(argv)
@@ -458,6 +514,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         turn_timeout_sec=a.turn_timeout_sec,
         audit_interval_hours=a.audit_interval_hours,
         min_dispatch_cooldown_sec=a.cooldown_sec,
+        enable_councils=not a.skip_councils,
     )
     if a.seed_existing:
         now = time.time()

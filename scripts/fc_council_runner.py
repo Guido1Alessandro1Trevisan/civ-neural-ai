@@ -1,0 +1,379 @@
+#!/usr/bin/env python3
+"""Two Independent Cross-Model Councils (Bug-Hunting + Scientific Research) & Batch Distribution Auditor.
+
+Implements adversarial 3-stage scientific governance with zero infra bloat:
+  - Stage 1 (Independent parallel investigation): Two cross-model agents (`claude` and `codex`,
+    with `agy` fallback) investigate in parallel WITHOUT seeing each other's conclusions.
+    Models rotate roles on every cycle (`cycle_idx % 2`) so neither model's blind spots ossify.
+  - Stage 2 (Adversarial cross-examination): Both agents exchange Stage 1 reports and attempt
+    to disprove, stress-test, or refine each other's claims.
+  - Stage 3 (Empirical arbitration): Handed as a structured JSON dossier to the single exclusive
+    Cloud Research Director (`fc_director_supervisor.py`), which MUST reproduce bugs via code/tests
+    before classifying them as CONFIRMED_BUG and enforces all release gates.
+
+Zero-torch control-plane safe (imports only stdlib + numpy).
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fc_lab_coord import write_json_atomic  # noqa: E402
+import fc_lab_memory as lab_mem  # noqa: E402
+
+BUG_AUDIT_SURFACES: Tuple[str, ...] = (
+    "RL mathematics (PPO/CISPO/GRPO, GAE, importance sampling, discounting, losses)",
+    "Neural architecture (dead heads, gradient starvation, feature scaling, BPTT memory)",
+    "Observation integrity (stale caches, coordinates, threat features, Fog-of-War leakage)",
+    "Action-space integrity (missing legal actions, queue lock-ins, phantom moves, truncation)",
+    "Reward integrity (missing events, credit timing, shaping dominance, reward hacking)",
+    "Engine integrity (vanilla BNW parity, combat mechanics, production, diplomacy, resources)",
+    "Distributed infrastructure (data loss, compression, worker stalls, quotas, storage)",
+    "Scientific validity (paired controls, pooled metrics, holdout discipline, selection bias)",
+    "Wildcard unknown failure classes (outside all 8 standard categories above)",
+)
+
+EVIDENCE_TAXONOMY_RULES = (
+    "CLASSIFY EVERY FINDING STRICTLY AS ONE OF:\n"
+    "  - CONFIRMED_BUG: ONLY if accompanied by exact file:line AND a concrete executable reproducer command.\n"
+    "  - SUSPECTED_BUG: Concrete code/data evidence requiring reproduction by the Verification Authority.\n"
+    "  - METHODOLOGICAL_WEAKNESS: Controlled experiment or mathematical argument (NOT a simple code bug).\n"
+    "  - OPTIMIZATION_OPPORTUNITY: Measured compute/throughput/memory bottleneck.\n"
+    "  - RESEARCH_HYPOTHESIS: Falsifiable prediction + proposed matched experiment.\n"
+    "READ-ONLY ADVISORY MODE: Do NOT edit files, commit, push, or launch cloud VMs. "
+    "Never invent bugs; returning 'NO_NEW_HIGH_SEVERITY_FINDINGS' is rewarded over speculation."
+)
+
+DIFF_NAMES = {0: "prince", 1: "king", 2: "emperor", 3: "deity"}
+
+
+def audit_batch_distribution(npz_path: Path) -> Dict[str, Any]:
+    """Audit actual consumed PPO training distribution across difficulty, stage, subsystem, length & outcome."""
+    p = Path(npz_path)
+    if not p.is_file():
+        return {"ok": False, "error": f"missing_batch:{p}"}
+    try:
+        with np.load(p, allow_pickle=False) as z:
+            keys = set(z.files)
+            n = int(z["decision_id"].shape[0]) if "decision_id" in keys else (
+                int(z["diff_id"].shape[0]) if "diff_id" in keys else 0
+            )
+            if n <= 0:
+                return {"ok": False, "error": "empty_batch", "path": str(p)}
+            out: Dict[str, Any] = {"ok": True, "path": str(p), "n_rows": n}
+            if "diff_id" in keys:
+                d_arr = np.asarray(z["diff_id"], dtype=np.int64)
+                vals, cnts = np.unique(d_arr, return_counts=True)
+                out["diff_row_share"] = {
+                    DIFF_NAMES.get(int(v), f"diff_{int(v)}"): round(float(c) / n, 4) for v, c in zip(vals, cnts)
+                }
+            if "turn" in keys:
+                t_arr = np.asarray(z["turn"], dtype=np.int64)
+                out["game_stage_share"] = {
+                    "early_t0_99": round(float(np.mean(t_arr < 100)), 4),
+                    "mid_t100_199": round(float(np.mean((t_arr >= 100) & (t_arr < 200))), 4),
+                    "late_t200_plus": round(float(np.mean(t_arr >= 200)), 4),
+                }
+            if "sub_id" in keys:
+                s_arr = np.asarray(z["sub_id"], dtype=np.int64)
+                vals, cnts = np.unique(s_arr, return_counts=True)
+                ranked = sorted(zip(vals, cnts), key=lambda kv: -int(kv[1]))
+                out["top_subsystem_share"] = {f"sub_{int(v)}": round(float(c) / n, 4) for v, c in ranked[:6]}
+                out["n_active_subsystems"] = len(vals)
+            if "world_len" in keys:
+                w_arr = np.asarray(z["world_len"], dtype=np.int64)
+                vals, cnts = np.unique(w_arr, return_counts=True)
+                out["world_len_share"] = {str(int(v)): round(float(c) / n, 4) for v, c in zip(vals, cnts)}
+            if "episode_id" in keys:
+                e_arr = np.asarray(z["episode_id"], dtype=np.int64)
+                u_eps, e_idx, e_cnts = np.unique(e_arr, return_index=True, return_counts=True)
+                out["n_episodes"] = int(len(u_eps))
+                out["ep_len_mean"] = round(float(np.mean(e_cnts)), 1)
+                out["ep_len_p90"] = round(float(np.percentile(e_cnts, 90)), 1)
+                if "diff_id" in keys:
+                    d_arr = np.asarray(z["diff_id"], dtype=np.int64)
+                    ep_diffs = d_arr[e_idx]
+                    ep_len_by_diff: Dict[str, float] = {}
+                    for dv in np.unique(ep_diffs):
+                        mask = ep_diffs == dv
+                        ep_len_by_diff[DIFF_NAMES.get(int(dv), f"diff_{int(dv)}")] = round(
+                            float(np.mean(e_cnts[mask])), 1
+                        )
+                    out["ep_len_mean_by_diff"] = ep_len_by_diff
+            if "official_outcome" in keys:
+                o_arr = np.asarray(z["official_outcome"], dtype=np.int64)
+                out["positive_outcome_row_share"] = round(float(np.mean(o_arr > 0)), 4)
+            return out
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}:{exc}", "path": str(p)}
+
+
+def find_latest_training_batch(runs_dir: Path) -> Optional[Path]:
+    """Return the most recently modified `runs/online_rl/*/iter_*/batch.npz` if present."""
+    rl_root = runs_dir / "online_rl"
+    if not rl_root.is_dir():
+        return None
+    cands = list(rl_root.glob("*/iter_*/batch.npz"))
+    if not cands:
+        return None
+    return max(cands, key=lambda p: p.stat().st_mtime)
+
+
+def select_rotated_pair(
+    cycle_idx: int,
+    primary_pair: Tuple[str, str] = ("claude", "codex"),
+) -> Tuple[str, str]:
+    """Rotate provider seat assignments across cycles so model blind spots never ossify."""
+    a, b = primary_pair
+    return (a, b) if (int(cycle_idx) % 2 == 0) else (b, a)
+
+
+def _resolve_readonly_cmd(provider: str, prompt: str, *, timeout_sec: int) -> Optional[List[str]]:
+    p = provider.strip().lower()
+    if p == "claude":
+        exe = shutil.which("claude")
+        return [exe, "-p", prompt, "--max-turns", "12"] if exe else None
+    if p == "codex":
+        exe = shutil.which("codex")
+        return [exe, "exec", "--sandbox", "read-only", "--skip-git-repo-check", prompt] if exe else None
+    if p == "agy":
+        exe = shutil.which("agy") or ("/home/guido/.local/bin/agy" if Path("/home/guido/.local/bin/agy").is_file() else None)
+        return [exe, "-p", prompt, "--sandbox", "--print-timeout", f"{int(timeout_sec)}s"] if exe else None
+    return None
+
+
+def default_council_agent_runner(
+    provider: str,
+    prompt: str,
+    cwd: Path,
+    timeout_sec: int,
+) -> Tuple[bool, str, str]:
+    """Execute one bounded read-only advisory council agent with process-group timeout cleanup."""
+    fallbacks = [provider] + [p for p in ("claude", "codex", "agy") if p != provider]
+    last_err = ""
+    env = dict(os.environ)
+    local_bin = str(Path.home() / ".local" / "bin")
+    if local_bin not in env.get("PATH", ""):
+        env["PATH"] = f"{local_bin}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+
+    for cand in fallbacks:
+        cmd = _resolve_readonly_cmd(cand, prompt, timeout_sec=timeout_sec)
+        if not cmd:
+            last_err = f"missing:{cand}"
+            continue
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(cwd),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            out, err = proc.communicate(timeout=timeout_sec)
+            rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            if proc is not None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+                try:
+                    proc.communicate(timeout=5)
+                except Exception:
+                    pass
+            last_err = f"timeout:{cand}:{timeout_sec}s"
+            continue
+        except OSError as exc:
+            last_err = f"os_error:{cand}:{exc}"
+            continue
+        text = (out or "").strip()
+        if rc == 0 and text:
+            return True, cand, text[:12000]
+        last_err = f"rc={rc}:{cand}:{(err or out or '').strip()[:200]}"
+    return False, provider, f"COUNCIL_AGENT_FAILED: {last_err}"
+
+
+def _build_stage1_prompts(
+    kind: str,
+    *,
+    surface: str,
+    context_summary: str,
+    batch_audit: Mapping[str, Any],
+) -> Tuple[Tuple[str, str], Tuple[str, str]]:
+    """Return `((seat1_role, seat1_prompt), (seat2_role, seat2_prompt))` with strict Stage-1 isolation."""
+    audit_json = json.dumps(batch_audit, sort_keys=True)
+    if kind == "bug_hunting":
+        role1 = "Engine / Observation / Action-Space / FoW Auditor"
+        role2 = "RL Math / Data Distribution / Reward / Eval / Infra Auditor"
+        p1 = (
+            f"You are Stage-1 Seat 1 ({role1}) of the CivRL Bug-Hunting Council.\n"
+            f"PRIORITY AUDIT SURFACE (least recently audited): {surface}\n"
+            f"LIVE CONTEXT:\n{context_summary}\n"
+            f"LATEST CONSUMED BATCH DISTRIBUTION AUDIT:\n{audit_json}\n\n"
+            f"Inspect the repo independently (without consulting Seat 2) for real defects on the priority surface "
+            f"and adjacent C++/engine/observation/action-space/FoW invariants. Report max 5 concrete findings.\n"
+            f"{EVIDENCE_TAXONOMY_RULES}"
+        )
+        p2 = (
+            f"You are Stage-1 Seat 2 ({role2}) of the CivRL Bug-Hunting Council.\n"
+            f"PRIORITY AUDIT SURFACE (least recently audited): {surface}\n"
+            f"LIVE CONTEXT:\n{context_summary}\n"
+            f"LATEST CONSUMED BATCH DISTRIBUTION AUDIT:\n{audit_json}\n\n"
+            f"Inspect the repo independently (without consulting Seat 1) for real defects in RL math, data sampling/skew "
+            f"(difficulty, map, stage, subsystem, episode length, policy lag), reward shaping, evaluation metrics, or distributed infra. "
+            f"Report max 5 concrete findings.\n"
+            f"{EVIDENCE_TAXONOMY_RULES}"
+        )
+        return (role1, p1), (role2, p2)
+
+    role1 = "Methodology, Targeted Curriculum & Reward Strategist"
+    role2 = "Independent Skeptic & Experimental Design Critic"
+    p1 = (
+        f"You are Stage-1 Seat 1 ({role1}) of the CivRL Scientific Research Council.\n"
+        f"LIVE CONTEXT:\n{context_summary}\n"
+        f"LATEST CONSUMED BATCH DISTRIBUTION AUDIT:\n{audit_json}\n\n"
+        f"Propose the highest-value next controlled experiment (maximizing verified King->Emperor->Deity playing-strength "
+        f"gain per dollar across our 2 GPU tracks and 4,000+ vCPUs). Explicitly evaluate: "
+        f"(1) targeted curriculum scenario banks (1-5T tactical, 10-25T siege defense, 20-70T Apollo/SS conversion, counterfactual branching) "
+        f"vs Turn-0 PPO, (2) potential-based reward shaping / credit assignment, (3) consumed-batch diversity, "
+        f"(4) progressive evaluation scaling (36 screen -> 100+ dev eval; keep 900001..900036 sealed). "
+        f"Keep concise with falsifiable predictions.\n{EVIDENCE_TAXONOMY_RULES}"
+    )
+    p2 = (
+        f"You are Stage-1 Seat 2 ({role2}) of the CivRL Scientific Research Council.\n"
+        f"LIVE CONTEXT:\n{context_summary}\n"
+        f"LATEST CONSUMED BATCH DISTRIBUTION AUDIT:\n{audit_json}\n\n"
+        f"Independently challenge the lab's current assumptions, diagnose stagnation/negative transfer/sample-size limits, "
+        f"and design a competing falsifiable hypothesis and matched control experiment that could disprove the current trajectory. "
+        f"Check whether CPU compute is better spent on targeted scenarios, counterfactual branches, or larger evals vs full-game rollouts.\n"
+        f"{EVIDENCE_TAXONOMY_RULES}"
+    )
+    return (role1, p1), (role2, p2)
+
+
+def _build_stage2_cross_exam_prompt(
+    *,
+    kind: str,
+    my_role: str,
+    peer_role: str,
+    my_report: str,
+    peer_report: str,
+) -> str:
+    return (
+        f"You are Stage-2 Cross-Examiner ({my_role}) in the CivRL {kind.replace('_', ' ').title()} Council.\n"
+        f"Below is your independent Stage-1 report AND the independent Stage-1 report from {peer_role}.\n"
+        f"Attempt to DISPROVE weak claims, separate confirmed bugs from unverified hypotheses, identify blind spots "
+        f"or confounders in the peer's report, and rank the top 3 concrete empirical tests/experiments the Cloud Director "
+        f"must run to arbitrate.\n\n"
+        f"=== YOUR STAGE-1 REPORT ===\n{my_report[:4500]}\n\n"
+        f"=== PEER STAGE-1 REPORT ({peer_role}) ===\n{peer_report[:4500]}\n\n"
+        f"{EVIDENCE_TAXONOMY_RULES}"
+    )
+
+
+def run_two_stage_council(
+    *,
+    kind: str,
+    repo_dir: Path,
+    runs_dir: Path,
+    registry_db: Path,
+    cycle_idx: int,
+    context_summary: str,
+    surface: Optional[str] = None,
+    stage1_timeout_sec: int = 360,
+    stage2_timeout_sec: int = 180,
+    agent_runner: Optional[Callable[[str, str, Path, int], Tuple[bool, str, str]]] = None,
+) -> Dict[str, Any]:
+    """Run independent Stage-1 parallel investigation + Stage-2 adversarial cross-examination and save JSON dossier."""
+    if kind not in ("bug_hunting", "scientific_research"):
+        raise ValueError(f"Unsupported council kind: {kind}")
+
+    eff_surface = surface
+    coverage_snapshot: Dict[str, str] = {}
+    if kind == "bug_hunting" and not eff_surface:
+        eff_surface, coverage_snapshot = lab_mem.pick_least_audited_surface(
+            BUG_AUDIT_SURFACES, council_kind="bug_hunting", db_path=registry_db
+        )
+    elif not eff_surface:
+        eff_surface = "next_wave_methodology_and_compute_allocation"
+
+    latest_batch = find_latest_training_batch(runs_dir)
+    batch_audit = audit_batch_distribution(latest_batch) if latest_batch else {"ok": False, "error": "no_batch_found"}
+
+    prov1, prov2 = select_rotated_pair(cycle_idx)
+    (role1, prompt1), (role2, prompt2) = _build_stage1_prompts(
+        kind, surface=eff_surface, context_summary=context_summary, batch_audit=batch_audit
+    )
+    runner = agent_runner or default_council_agent_runner
+
+    t0 = time.time()
+    # Stage 1: strictly independent parallel execution
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f1 = ex.submit(runner, prov1, prompt1, repo_dir, stage1_timeout_sec)
+        f2 = ex.submit(runner, prov2, prompt2, repo_dir, stage1_timeout_sec)
+        ok1, used1, rep1 = f1.result()
+        ok2, used2, rep2 = f2.result()
+
+    # Stage 2: adversarial cross-examination (only if at least one Stage-1 report succeeded)
+    x1 = x2 = ""
+    x_ok1 = x_ok2 = False
+    if ok1 or ok2:
+        xp1 = _build_stage2_cross_exam_prompt(
+            kind=kind, my_role=role1, peer_role=role2, my_report=rep1, peer_report=rep2
+        )
+        xp2 = _build_stage2_cross_exam_prompt(
+            kind=kind, my_role=role2, peer_role=role1, my_report=rep2, peer_report=rep1
+        )
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            fx1 = ex.submit(runner, used1, xp1, repo_dir, stage2_timeout_sec)
+            fx2 = ex.submit(runner, used2, xp2, repo_dir, stage2_timeout_sec)
+            x_ok1, _, x1 = fx1.result()
+            x_ok2, _, x2 = fx2.result()
+
+    out_dir = runs_dir / "council_reports"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ts = int(time.time())
+    report_path = out_dir / f"{ts}_{kind}.json"
+    dossier = {
+        "ts": ts,
+        "kind": kind,
+        "cycle_idx": int(cycle_idx),
+        "surface": eff_surface,
+        "coverage_before": coverage_snapshot,
+        "batch_distribution_audit": batch_audit,
+        "wall_s": round(time.time() - t0, 1),
+        "seats": [
+            {"seat": 1, "role": role1, "requested_provider": prov1, "used_provider": used1, "stage1_ok": ok1, "stage2_ok": x_ok1},
+            {"seat": 2, "role": role2, "requested_provider": prov2, "used_provider": used2, "stage1_ok": ok2, "stage2_ok": x_ok2},
+        ],
+        "stage1_reports": {role1: rep1, role2: rep2},
+        "stage2_cross_exam": {role1: x1, role2: x2},
+        "report_path": str(report_path),
+    }
+    write_json_atomic(report_path, dossier)
+
+    if ok1 or ok2:
+        lab_mem.record_audit_coverage(
+            surface=eff_surface,
+            council_kind=kind,
+            providers=f"{used1},{used2}",
+            report_path=str(report_path),
+            summary=f"cycle={cycle_idx} ok=({ok1},{ok2}) x=({x_ok1},{x_ok2})",
+            db_path=registry_db,
+        )
+    return dossier
