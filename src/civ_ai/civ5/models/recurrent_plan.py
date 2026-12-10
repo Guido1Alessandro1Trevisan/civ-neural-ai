@@ -787,6 +787,7 @@ def compute_smdp_plan_advantages(
     cities_feat_idx: int = _EMP_EF_CITIES_LOG,
     plan_change_tol: float = 1e-4,
     persist_unchanged_min_frac: float = 0.25,
+    bootstrap_truncated: bool = True,
 ) -> Tuple[Any, Any, Any]:
     """Compute exact SMDP option-level `[PLAN]` returns, advantages, and revision-boundary mask.
 
@@ -935,6 +936,7 @@ def compute_smdp_plan_advantages(
     b_turn = np.empty((n_buckets,), dtype=np.int64)
     b_rew = np.empty((n_buckets,), dtype=np.float64)
     b_val = np.empty((n_buckets,), dtype=np.float64)
+    b_last_val = np.empty((n_buckets,), dtype=np.float64)
     b_done = np.empty((n_buckets,), dtype=np.bool_)
     b_plan: Optional[np.ndarray] = (
         np.empty((n_buckets, pp_np.shape[1]), dtype=np.float64) if pp_np is not None else None
@@ -952,6 +954,7 @@ def compute_smdp_plan_advantages(
         b_turn[b] = int(t_sorted[s])
         b_rew[b] = float(np.sum(r_np[orig_idxs]))
         b_val[b] = float(v_np[orig_idxs[0]]) if value_agg == "first" else float(np.mean(v_np[orig_idxs]))
+        b_last_val[b] = float(v_np[orig_idxs[-1]])
         b_done[b] = bool(np.any(d_np[orig_idxs]))
         if b_plan is not None and pp_np is not None:
             b_plan[b] = pp_np[orig_idxs[0]]
@@ -1021,6 +1024,7 @@ def compute_smdp_plan_advantages(
         if not rev_buckets:
             continue
         m_cnt = len(rev_buckets)
+        ep_terminated = bool(b_done[ep_hi - 1])
         next_a_opt = 0.0
         for m in range(m_cnt - 1, -1, -1):
             b_m = rev_buckets[m]
@@ -1037,6 +1041,10 @@ def compute_smdp_plan_advantages(
             if nonterm > 0.0:
                 g_opt = g_sum + disc * float(b_val[b_next])
                 a_opt = (g_opt - float(b_val[b_m])) + (gamma_lam ** k_len) * next_a_opt
+            elif bool(bootstrap_truncated) and not ep_terminated:
+                # Bug #38 fix: non-terminal truncated episode boundary bootstraps V(s_{T_end})
+                g_opt = g_sum + disc * float(b_last_val[ep_hi - 1])
+                a_opt = g_opt - float(b_val[b_m])
             else:
                 g_opt = g_sum
                 a_opt = g_opt - float(b_val[b_m])

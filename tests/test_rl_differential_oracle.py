@@ -174,6 +174,7 @@ def _ref_decision_level_turn_gae_torch(
     t_len = len(sorted_keys)
     t_rew = torch.zeros((t_len,), dtype=torch.float64)
     t_val = torch.zeros((t_len,), dtype=torch.float64)
+    t_last_val = torch.zeros((t_len,), dtype=torch.float64)
     t_done = torch.zeros((t_len,), dtype=torch.bool)
     t_ep = torch.zeros((t_len,), dtype=torch.int64)
     dec_to_turn = torch.zeros((n,), dtype=torch.int64)
@@ -186,12 +187,23 @@ def _ref_decision_level_turn_gae_torch(
             t_val[b] = float(dec_values[idxs[0]].item())
         else:
             t_val[b] = sum(float(dec_values[i].item()) for i in idxs) / float(len(idxs))
+        t_last_val[b] = float(dec_values[idxs[-1]].item())
         t_done[b] = any(bool(dec_dones[i].item()) for i in idxs)
         for i in idxs:
             dec_to_turn[i] = b
 
+    t_next_v = torch.zeros((t_len,), dtype=torch.float64)
+    for b in range(t_len):
+        is_boundary = (b == t_len - 1) or (int(t_ep[b].item()) != int(t_ep[b + 1].item()))
+        if bool(t_done[b].item()):
+            t_next_v[b] = 0.0
+        elif is_boundary:
+            t_next_v[b] = t_last_val[b]
+        else:
+            t_next_v[b] = t_val[b + 1]
+
     t_adv, t_ret = _ref_turn_gae_torch(
-        t_rew, t_val, t_done, gamma=gamma, lam=lam, episode_ids=t_ep
+        t_rew, t_val, t_done, gamma=gamma, lam=lam, episode_ids=t_ep, next_values=t_next_v
     )
     return t_adv[dec_to_turn], t_ret[dec_to_turn]
 
@@ -471,6 +483,15 @@ def test_reference_turn_discounted_gae_multi_episode_truncated_and_terminal() ->
         )
         assert float((impl_da - ref_da).abs().max().item()) < 1e-12
         assert float((impl_dr - ref_dr).abs().max().item()) < 1e-12
+        # Bug #38 explicit oracle check: Ep 102 final truncated turn MUST bootstrap V(s_{T_end}), NOT 0.0!
+        ep102_mask = dec_e == 102
+        ep102_last_turn = int(dec_t[ep102_mask].max().item())
+        ep102_last_mask = ep102_mask & (dec_t == ep102_last_turn)
+        ep102_last_idxs = torch.nonzero(ep102_last_mask, as_tuple=False).reshape(-1)
+        ep102_v_last = float(dec_v[ep102_last_idxs[-1]].item())
+        ep102_r_sum = float(dec_r[ep102_last_mask].sum().item())
+        expected_boot_ret = ep102_r_sum + gamma * ep102_v_last
+        assert float(impl_dr[ep102_last_idxs[0]].item()) == pytest.approx(expected_boot_ret, abs=1e-12)
 
 
 # ---------------------------------------------------------------------------

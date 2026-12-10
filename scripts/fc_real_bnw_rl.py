@@ -797,10 +797,15 @@ def run_oof_cold_start_critic_warmfit(
     max_steps_per_fold: int = 32,
     rng_seed: int = 42,
     turn_weights_t: Optional[Any] = None,
+    complete_row_mask_np: Optional[np.ndarray] = None,
 ) -> Tuple[Any, Dict[str, Any]]:
     """Cold-start 2-fold out-of-fold episode-grouped critic warm-fit for leak-free GAE `old_val`.
 
     Fold A's `old_val` is predicted ONLY by a regularized critic fit on Fold B (and vice versa).
+    When `complete_row_mask_np` is provided (Bug #38 fix), truncated non-terminal scenario rows
+    (`done[-1] == False`, whose raw MC `ret` lacks continuation bootstrap) are excluded from the
+    OOF fit folds (whenever >=2 complete episodes exist) and predicted via the average of both
+    out-of-fold critics (zero leakage, zero unbootstrapped-return bias).
     Restores `model.training_heads` to its exact pre-call parameters and leaves `old_val` outside
     `train_idx_t` (including `val_idx_t`) bitwise untouched.
     """
@@ -820,13 +825,31 @@ def run_oof_cold_start_critic_warmfit(
             "n_train_episodes": int(uniq_tr_eps.size),
         }
 
+    # Bug #38 fix: exclude truncated episodes (done[-1]==False) from OOF fit targets when >=2
+    # complete episodes exist so raw unbootstrapped 40T scenario returns never bias cold-start V(s).
+    tr_trunc_np = np.empty((0,), dtype=np.int64)
+    n_complete_eps = int(uniq_tr_eps.size)
+    n_truncated_eps = 0
+    fit_base_np = tr_np
+    fit_base_eps = tr_eps
+    if complete_row_mask_np is not None:
+        comp_m = np.asarray(complete_row_mask_np, dtype=np.bool_)[tr_np]
+        comp_eps = np.unique(tr_eps[comp_m])
+        if int(comp_eps.size) >= 2 and bool(np.any(~comp_m)):
+            fit_base_np = tr_np[comp_m]
+            fit_base_eps = tr_eps[comp_m]
+            tr_trunc_np = tr_np[~comp_m]
+            n_complete_eps = int(comp_eps.size)
+            n_truncated_eps = int(np.unique(tr_eps[~comp_m]).size)
+
     # Episode-level fold split strictly independent of returns (guarantees zero in-sample leakage!)
     rng_oof = np.random.default_rng(int(rng_seed) + 4219)
-    perm_eps = rng_oof.permutation(uniq_tr_eps)
+    uniq_fit_eps = np.unique(fit_base_eps)
+    perm_eps = rng_oof.permutation(uniq_fit_eps)
     fold0_eps = set(perm_eps[0::2].tolist())
-    f0_mask = np.isin(tr_eps, list(fold0_eps))
-    fold0_np = tr_np[f0_mask]
-    fold1_np = tr_np[~f0_mask]
+    f0_mask = np.isin(fit_base_eps, list(fold0_eps))
+    fold0_np = fit_base_np[f0_mask]
+    fold1_np = fit_base_np[~f0_mask]
     if fold0_np.size == 0 or fold1_np.size == 0:
         return old_val.clone(), {
             "mode": "oof_2fold_cold_start",
@@ -836,6 +859,12 @@ def run_oof_cold_start_critic_warmfit(
 
     fold0_t = torch.from_numpy(fold0_np).to(dev)
     fold1_t = torch.from_numpy(fold1_np).to(dev)
+    trunc_pred_t = torch.from_numpy(tr_trunc_np).to(dev) if tr_trunc_np.size > 0 else None
+    trunc_pred_accum = (
+        torch.zeros((int(tr_trunc_np.size),), device=dev, dtype=torch.float32)
+        if tr_trunc_np.size > 0
+        else None
+    )
     orig_th_state = {k: v.detach().cpu().clone() for k, v in model.training_heads.state_dict().items()}
     oof_old_val = old_val.clone()
     total_steps = 0
@@ -908,6 +937,24 @@ def run_oof_cold_start_critic_warmfit(
                         H_w, wm[pidx, :l_mb], mem_n, rl_critic_only=True,
                         world_summary=getattr(model, "_last_pma_summary", None),
                     )["v_win"].float()
+                if trunc_pred_t is not None and trunc_pred_accum is not None:
+                    n_tp = int(trunc_pred_t.shape[0])
+                    for s in range(0, n_tp, 512):
+                        pidx = trunc_pred_t[s : s + 512]
+                        l_mb = _resolve_mb_world_len(world_len_t, pidx, l_world_stored)
+                        wrel = _unpack_rel_2bit_varlen_gpu(wrel_p[pidx], l_src=l_world_stored, l_trim=l_mb)
+                        ppo_p = plan_probs_override_t[pidx] if plan_probs_override_t is not None else None
+                        H_w, mem_n, _ = model.encode_world(
+                            wf[pidx, :l_mb].float(), wt[pidx, :l_mb], wm[pidx, :l_mb], wqr[pidx, :l_mb],
+                            world_rel=wrel, mem_prev=mp[pidx].float(), map_w=map_w,
+                            plan_probs_override=ppo_p, use_sdpa=True,
+                        )
+                        trunc_pred_accum[s : s + int(pidx.shape[0])] += 0.5 * model.compute_critic_and_aux(
+                            H_w, wm[pidx, :l_mb], mem_n, rl_critic_only=True,
+                            world_summary=getattr(model, "_last_pma_summary", None),
+                        )["v_win"].float()
+        if trunc_pred_t is not None and trunc_pred_accum is not None:
+            oof_old_val[trunc_pred_t] = trunc_pred_accum
     finally:
         model.training_heads.load_state_dict({k: v.to(dev) for k, v in orig_th_state.items()})
         model.eval()
@@ -916,8 +963,10 @@ def run_oof_cold_start_critic_warmfit(
         "mode": "oof_2fold_cold_start",
         "ran": True,
         "n_train_episodes": int(uniq_tr_eps.size),
+        "n_complete_episodes": int(n_complete_eps),
+        "n_truncated_episodes": int(n_truncated_eps),
         "fold0_episodes": int(len(fold0_eps)),
-        "fold1_episodes": int(uniq_tr_eps.size - len(fold0_eps)),
+        "fold1_episodes": int(uniq_fit_eps.size - len(fold0_eps)),
         "total_steps": int(total_steps),
     }
 
@@ -5508,6 +5557,15 @@ def cmd_train(args: argparse.Namespace) -> int:
     )
     turn_inv_w_np = compute_turn_inverse_decision_weights(ep_ids_all_np, turns_all_np, n_samples=N)
     turn_inv_w_t = torch.from_numpy(turn_inv_w_np).to(dev)
+    trunc_row_mask_np = np.zeros(N, dtype=np.bool_)
+    if "done" in data and N > 0:
+        _dones_pre = data["done"].astype(np.bool_, copy=False)
+        _ep_b = np.flatnonzero(ep_ids_all_np[1:] != ep_ids_all_np[:-1]) + 1
+        _ep_s = np.concatenate(([0], _ep_b))
+        _ep_e = np.concatenate((_ep_b, [N]))
+        for _es, _ee in zip(_ep_s, _ep_e):
+            if not bool(_dones_pre[_ee - 1]):
+                trunc_row_mask_np[_es:_ee] = True
     if critic_sidecar_info.get("loaded") and not critic_sidecar_info.get("range_preserved", False):
         critic_warmfit_mode = "skipped_sidecar_loaded"
         critic_warmfit_info: Dict[str, Any] = {"mode": critic_warmfit_mode, "ran": False}
@@ -5542,6 +5600,7 @@ def cmd_train(args: argparse.Namespace) -> int:
             hl_gauss_loss_fn=hl_gauss_loss,
             rng_seed=int(args.seed),
             turn_weights_t=turn_inv_w_t,
+            complete_row_mask_np=(~trunc_row_mask_np),
         )
     print(f"[bnw-rl-train] critic_warmfit={critic_warmfit_info}", flush=True)
 
@@ -5561,22 +5620,14 @@ def cmd_train(args: argparse.Namespace) -> int:
             gamma=gamma_turn_eff,
             lam=gae_lambda_eff,
             normalize=False,
+            bootstrap_truncated=True,
         )
         raw_adv = gae_adv_t
         adv_mode = "decision_level_turn_gae"
-        # Exact truncation bootstrap for critic & CRN-GRPO targets (Playbook §3.3):
+        # Exact truncation bootstrap for critic & CRN-GRPO targets (Playbook §3.3, Bug #38):
         # Complete episodes (`done == True` on final row) keep exact realized `mc_returns_t` (preserving
         # full-game train/val EV parity), while genuinely truncated scenario episodes (`done == False`
-        # on final row) use bootstrapped `_gae_ret_t` so surviving a truncated siege never corrupts critic targets!
-        dones_all_np = data["done"].astype(np.bool_, copy=False)
-        trunc_row_mask_np = np.zeros(len(ep_ids_np), dtype=np.bool_)
-        if len(ep_ids_np) > 0:
-            ep_bounds = np.flatnonzero(ep_ids_np[1:] != ep_ids_np[:-1]) + 1
-            ep_starts_b = np.concatenate(([0], ep_bounds))
-            ep_ends_b = np.concatenate((ep_bounds, [len(ep_ids_np)]))
-            for _es, _ee in zip(ep_starts_b, ep_ends_b):
-                if not bool(dones_all_np[_ee - 1]):
-                    trunc_row_mask_np[_es:_ee] = True
+        # on final row) use properly bootstrapped `_gae_ret_t` (with V(s_{T_end}) continuation value).
         if bool(trunc_row_mask_np.any()):
             trunc_mask_t = torch.from_numpy(trunc_row_mask_np).to(dev)
             mc_returns_t = torch.where(trunc_mask_t, _gae_ret_t.to(mc_returns_t.dtype), mc_returns_t)
@@ -6819,9 +6870,14 @@ def cmd_train(args: argparse.Namespace) -> int:
                     p_win_mb = (
                         v_probs_mb * (win_sup_dev >= win_prob_thresh).float().unsqueeze(0)
                     ).sum(dim=-1).clamp(0.0, 1.0)
-                    v_win_probs_val.append(p_win_mb.cpu().numpy())
-                    v_win_labels_val.append(outcome_win_t[vidx].cpu().numpy())
-                    v_win_ep_ids_val.append(ep_ids_all_np[vidx.detach().cpu().numpy()])
+                    vidx_np_mb = vidx.detach().cpu().numpy()
+                    # Exclude censored truncated scenario rows (done[-1]==False) from pure-victory
+                    # Brier/AUROC calibration when complete episodes exist in this minibatch.
+                    comp_mb_np = ~trunc_row_mask_np[vidx_np_mb]
+                    if bool(np.any(comp_mb_np)):
+                        v_win_probs_val.append(p_win_mb.cpu().numpy()[comp_mb_np])
+                        v_win_labels_val.append(outcome_win_t[vidx].cpu().numpy()[comp_mb_np])
+                        v_win_ep_ids_val.append(ep_ids_all_np[vidx_np_mb][comp_mb_np])
                 lg_f = lg.float()
                 lg_new_masked = lg_f.masked_fill(~cm[vidx], -1e9)
                 lp_all = F.log_softmax(lg_new_masked, dim=-1)

@@ -3407,6 +3407,105 @@ def test_bug37_two_pool_pull_budget_prevents_scenario_starvation_of_full_games()
     assert (act_leg, reason_leg) == ("stop_vm", "decision_budget_cap")
 
 
+def test_bug38_truncated_scenario_decision_gae_smdp_and_oof_warmfit_bootstrap() -> None:
+    """Bug #38 regression:
+    1. `compute_decision_level_turn_gae` bootstraps V(s_{T_end}) on truncated non-terminal episodes
+       (`done[-1]==False`, e.g. 40T siege scenarios), preventing advantage sign inversion and critic
+       target collapse vs dead terminal episodes.
+    2. `compute_smdp_plan_advantages` bootstraps V(s_{T_end}) on the final option of truncated episodes.
+    3. `run_oof_cold_start_critic_warmfit` excludes truncated rows from OOF fit targets while still
+       predicting leak-free OOF `old_val` for truncated episodes.
+    """
+    import torch
+    from civ_ai.civ5.models.pure_civformer import PureCivFormer, hl_gauss_loss
+    from civ_ai.civ5.models.recurrent_plan import compute_smdp_plan_advantages
+    from civ_ai.civ5.training.rl_methodology_fixes import compute_decision_level_turn_gae
+    import fc_real_bnw_rl as bnw_rl
+
+    # 1. Surviving 40T truncated siege scenario (V=+0.25, r=0, done=False) vs dead terminal scenario (V=-0.35, r=-0.36, done=True)
+    n_surv = 40
+    n_dead = 20
+    r = np.concatenate([np.zeros(n_surv, dtype=np.float64), np.concatenate([np.zeros(n_dead - 1), [-0.36]])])
+    v = np.concatenate([np.full(n_surv, 0.25, dtype=np.float64), np.full(n_dead, -0.35, dtype=np.float64)])
+    t = np.concatenate([np.arange(100, 100 + n_surv, dtype=np.int64), np.arange(100, 100 + n_dead, dtype=np.int64)])
+    d = np.concatenate([np.zeros(n_surv, dtype=np.bool_), np.concatenate([np.zeros(n_dead - 1, dtype=np.bool_), [True]])])
+    ep = np.concatenate([np.full(n_surv, 1001, dtype=np.int64), np.full(n_dead, 1002, dtype=np.int64)])
+
+    adv_fix, ret_fix = compute_decision_level_turn_gae(r, v, t, d, episode_ids=ep, gamma=0.9985, lam=0.99, normalize=False)
+    # Truncated survivor return MUST stay near +0.25 (bootstrapped), NOT collapse to 0.0!
+    assert float(ret_fix[n_surv - 1]) == pytest.approx(0.9985 * 0.25, abs=1e-9)
+    assert float(ret_fix[:n_surv].mean()) > 0.20
+    # Advantage on surviving truncated episode must NOT suffer huge negative -0.25 zero-bootstrap shock!
+    assert float(adv_fix[n_surv - 1]) == pytest.approx((0.9985 - 1.0) * 0.25, abs=1e-9)
+    assert float(adv_fix[:n_surv].mean()) > -0.02
+
+    # 2. SMDP plan advantages also bootstrap final truncated option!
+    opt_adv, opt_ret, rev_m = compute_smdp_plan_advantages(
+        r, v, t, d, episode_ids=ep, commit_interval=10, gamma=0.9985, lam_opt=0.0
+    )
+    surv_revs = np.flatnonzero(rev_m[:n_surv])
+    assert surv_revs.size >= 2
+    last_surv_rev = int(surv_revs[-1])
+    k_last = n_surv - last_surv_rev
+    assert float(opt_ret[last_surv_rev]) == pytest.approx((0.9985 ** k_last) * 0.25, abs=1e-9)
+    assert float(opt_adv[last_surv_rev]) == pytest.approx(((0.9985 ** k_last) - 1.0) * 0.25, abs=1e-9)
+
+    # 3. OOF cold-start warmfit excludes truncated episodes from fit targets while predicting OOF old_val for them
+    torch.manual_seed(7)
+    model = PureCivFormer(world_layers=1, action_layers=1, n_plans=10)
+    # 4 complete episodes (ret=+1.2) + 4 truncated episodes (unbootstrapped ret=-0.5)
+    n_tot = 32
+    ep_ids = np.repeat(np.arange(1, 9, dtype=np.int64), 4)
+    comp_mask = ep_ids <= 4  # first 4 eps complete, last 4 eps truncated
+    ret_t = torch.where(torch.from_numpy(comp_mask), torch.full((n_tot,), 1.2), torch.full((n_tot,), -0.5))
+    old_val_in = torch.zeros((n_tot,), dtype=torch.float32)
+    train_idx = torch.arange(n_tot, dtype=torch.long)
+    wf = torch.zeros((n_tot, 64, int(model.world_in_fc1.in_features)), dtype=torch.float32)
+    wt = torch.zeros((n_tot, 64), dtype=torch.long)
+    wm = torch.zeros((n_tot, 64), dtype=torch.bool)
+    wm[:, :4] = True
+    wqr = torch.zeros((n_tot, 64, 2), dtype=torch.long)
+    wrel_p = torch.zeros((n_tot, 64 * 64 // 4), dtype=torch.uint8)
+    mp = torch.zeros((n_tot, int(model.mem_to_tok.in_features)), dtype=torch.float32)
+    wl = torch.full((n_tot,), 64, dtype=torch.long)
+
+    import contextlib
+    oof_v, info = bnw_rl.run_oof_cold_start_critic_warmfit(
+        model,
+        train_idx,
+        ep_ids,
+        old_val_in,
+        ret_t,
+        v_win_min_eff=-1.5,
+        v_win_max_eff=3.8,
+        wf=wf,
+        wt=wt,
+        wm=wm,
+        wqr=wqr,
+        wrel_p=wrel_p,
+        mp=mp,
+        plan_probs_override_t=None,
+        world_len_t=wl,
+        l_world_stored=64,
+        map_w=40,
+        minibatch_size=8,
+        dev=torch.device("cpu"),
+        use_bf16=False,
+        autocast_ctx_fn=lambda *a, **kw: contextlib.nullcontext(),
+        hl_gauss_loss_fn=hl_gauss_loss,
+        max_steps_per_fold=8,
+        lr=5e-3,
+        complete_row_mask_np=comp_mask,
+    )
+    assert info["ran"] is True
+    assert info["n_complete_episodes"] == 4
+    assert info["n_truncated_episodes"] == 4
+    # Because OOF fit ONLY trained on complete episodes (ret=+1.2), predicted OOF old_val for
+    # truncated episodes MUST move strongly positive (> +0.5), NOT down toward unbootstrapped -0.5!
+    assert float(oof_v[~comp_mask].mean().item()) > 0.5
+
+
+
 
 
 

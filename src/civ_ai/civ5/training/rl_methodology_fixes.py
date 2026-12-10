@@ -300,6 +300,7 @@ def compute_decision_level_turn_gae(
     lam: float = DEFAULT_GAE_LAMBDA,
     normalize: bool = True,
     value_agg: str = "first",
+    bootstrap_truncated: bool = True,
     clip_adv: Optional[float] = None,
     eps: float = 1e-8,
 ) -> Tuple[Union[np.ndarray, torch.Tensor], Union[np.ndarray, torch.Tensor]]:
@@ -310,6 +311,10 @@ def compute_decision_level_turn_gae(
       - `turn_value`  = first decision's `V(s)` (`value_agg="first"`, start-of-turn value)
                         or mean (`value_agg="mean"`)
       - `turn_done`   = any `decision_dones` in that `(episode_id, turn)`
+    When `bootstrap_truncated=True` (default, Bug #38 fix), truncated non-terminal episode
+    boundaries (`done[-1] == False`, e.g. 40-turn causal siege scenarios) bootstrap
+    `V(s_{T_end})` from the final decision's value `turn_last_values[b]` instead of zeroing
+    continuation value, preventing GAE sign inversion and critic target collapse.
     Then `compute_turn_gae` runs at turn granularity (`gamma=0.9985`) and broadcasts the
     resulting `(advantages, returns)` back to all `N` decisions.
     """
@@ -391,6 +396,7 @@ def compute_decision_level_turn_gae(
 
     turn_rewards = np.zeros((n_turns,), dtype=np.float64)
     turn_values = np.zeros((n_turns,), dtype=np.float64)
+    turn_last_values = np.zeros((n_turns,), dtype=np.float64)
     turn_dones = np.zeros((n_turns,), dtype=np.bool_)
     turn_ep_ids = np.zeros((n_turns,), dtype=np.int64)
     dec_to_turn = np.empty((n,), dtype=np.int64)
@@ -406,7 +412,22 @@ def compute_decision_level_turn_gae(
             turn_values[b] = float(v_np[orig_idxs[0]])
         else:
             turn_values[b] = float(np.mean(v_np[orig_idxs]))
+        turn_last_values[b] = float(v_np[orig_idxs[-1]])
         turn_dones[b] = bool(np.any(d_np[orig_idxs]))
+
+    turn_next_values: Optional[np.ndarray] = None
+    if bool(bootstrap_truncated):
+        turn_next_values = np.zeros((n_turns,), dtype=np.float64)
+        for b in range(n_turns):
+            is_ep_boundary = (b == n_turns - 1) or (turn_ep_ids[b] != turn_ep_ids[b + 1])
+            if turn_dones[b]:
+                turn_next_values[b] = 0.0
+            elif is_ep_boundary:
+                # Bug #38 fix: non-terminal truncated episode boundary (e.g. 40T causal scenario)
+                # MUST bootstrap V(s_{T_end}) from the final decision on turn T rather than 0.0!
+                turn_next_values[b] = float(turn_last_values[b])
+            else:
+                turn_next_values[b] = float(turn_values[b + 1])
 
     adv, ret = compute_turn_gae(
         turn_rewards,
@@ -415,6 +436,7 @@ def compute_decision_level_turn_gae(
         gamma=gamma,
         lam=lam,
         normalize=normalize,
+        next_values=turn_next_values,
         episode_ids=turn_ep_ids,
         decision_turn_indices=dec_to_turn,
         clip_adv=clip_adv,

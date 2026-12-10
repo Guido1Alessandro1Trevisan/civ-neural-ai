@@ -1751,6 +1751,25 @@ def test_mutation_bug37_single_pool_pull_budget_starves_full_games_under_scenari
     assert (act_fix, reason_fix) == ("pull", "")
 
 
+def test_mutation_bug38_decision_gae_zero_bootstrap_on_truncated_scenario_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mutation test (Bug #38): reverting `compute_decision_level_turn_gae` to `bootstrap_truncated=False`
+    (zeroing V(s_{T_end}) at truncated 40T scenario boundaries, which inverted advantages on 49.8% of live
+    wave13c_v2 rows) MUST be rejected by Gate 1 `reference_gae_truncation_parity`."""
+    orig_dec_gae = rl_fix.compute_decision_level_turn_gae
+
+    def _buggy_zero_bootstrap_dec_gae(*args: Any, **kwargs: Any) -> Any:
+        kwargs["bootstrap_truncated"] = False
+        return orig_dec_gae(*args, **kwargs)
+
+    monkeypatch.setattr(rl_fix, "compute_decision_level_turn_gae", _buggy_zero_bootstrap_dec_gae)
+    report = gate.run_gate()
+    assert report["all_ok"] is False
+    assert "reference_gae_truncation_parity" in report["failed_checks"]
+
+
+
 
 
 

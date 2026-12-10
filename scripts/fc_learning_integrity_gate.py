@@ -472,12 +472,22 @@ def check_reference_gae_truncation_parity() -> Dict[str, Any]:
     if leak_adv > 1e-12 or leak_ret > 1e-12:
         reasons.append(f"cross-episode GAE leakage detected: adv_leak={leak_adv:.3e}, ret_leak={leak_ret:.3e}")
 
-    # Decision-level multi-decision-per-turn aggregation parity (2 episodes, multiple decisions per turn)
-    dec_ep = np.array([1, 1, 1, 1, 1,   2, 2, 2, 2], dtype=np.int64)
-    dec_turn = np.array([10, 10, 11, 11, 12,   5, 5, 6, 6], dtype=np.int64)
-    dec_rew = np.array([0.05, 0.05, -0.02, 0.00, 1.50,   0.01, 0.02, 0.00, -0.40], dtype=np.float64)
-    dec_val = np.array([0.30, 0.31, 0.40, 0.42, 0.80,   0.20, 0.25, 0.15, 0.10], dtype=np.float64)
-    dec_done = np.array([False, False, False, False, True,   False, False, False, True], dtype=np.bool_)
+    # Decision-level multi-decision-per-turn aggregation parity (2 terminal episodes + 1 truncated
+    # 40T-scenario-style episode where done=False on final turn -> MUST bootstrap V(s_{T_end})!, Bug #38)
+    dec_ep = np.array([1, 1, 1, 1, 1,   2, 2, 2, 2,   3, 3, 3, 3], dtype=np.int64)
+    dec_turn = np.array([10, 10, 11, 11, 12,   5, 5, 6, 6,   100, 100, 101, 101], dtype=np.int64)
+    dec_rew = np.array(
+        [0.05, 0.05, -0.02, 0.00, 1.50,   0.01, 0.02, 0.00, -0.40,   0.00, 0.00, 0.00, 0.00],
+        dtype=np.float64,
+    )
+    dec_val = np.array(
+        [0.30, 0.31, 0.40, 0.42, 0.80,   0.20, 0.25, 0.15, 0.10,   0.45, 0.48, 0.50, 0.55],
+        dtype=np.float64,
+    )
+    dec_done = np.array(
+        [False, False, False, False, True,   False, False, False, True,   False, False, False, False],
+        dtype=np.bool_,
+    )
 
     dec_adv, dec_ret = rl_fix.compute_decision_level_turn_gae(
         dec_rew, dec_val, dec_turn, dec_done,
@@ -485,13 +495,14 @@ def check_reference_gae_truncation_parity() -> Dict[str, Any]:
     )
     # Expected turn buckets: Ep1 T10(r=0.10,v=0.30), T11(r=-0.02,v=0.40), T12(r=1.50,v=0.80,done=T)
     #                        Ep2 T5(r=0.03,v=0.20), T6(r=-0.40,v=0.15,done=T)
-    b_r = [0.10, -0.02, 1.50, 0.03, -0.40]
-    b_v = [0.30, 0.40, 0.80, 0.20, 0.15]
-    b_term = [False, False, True, False, True]
-    b_end = [False, False, True, False, True]
-    b_vnext = [0.40, 0.80, 0.0, 0.15, 0.0]
+    #                        Ep3 T100(r=0.0,v=0.45), T101(r=0.0,v=0.50,done=F -> v_next=0.55!)
+    b_r = [0.10, -0.02, 1.50, 0.03, -0.40, 0.0, 0.0]
+    b_v = [0.30, 0.40, 0.80, 0.20, 0.15, 0.45, 0.50]
+    b_term = [False, False, True, False, True, False, False]
+    b_end = [False, False, True, False, True, False, True]
+    b_vnext = [0.40, 0.80, 0.0, 0.15, 0.0, 0.50, 0.55]
     b_ref_adv, b_ref_ret = reference_turn_gae(b_r, b_v, b_term, b_end, b_vnext, gamma=gamma, lam=lam)
-    b_idx = np.array([0, 0, 1, 1, 2, 3, 3, 4, 4], dtype=np.int64)
+    b_idx = np.array([0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6, 6], dtype=np.int64)
     dec_adv_diff = float(np.max(np.abs(np.asarray(dec_adv, dtype=np.float64) - b_ref_adv[b_idx])))
     dec_ret_diff = float(np.max(np.abs(np.asarray(dec_ret, dtype=np.float64) - b_ref_ret[b_idx])))
     if dec_adv_diff >= 1e-5 or dec_ret_diff >= 1e-5:
