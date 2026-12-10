@@ -328,8 +328,11 @@ def build_director_prompt(
             "Decompose which bottleneck is binding (model capacity, observation representation, credit assignment, "
             "exploration, reward design, training distribution, search quality, or evaluation power). "
             "Apply 3-tier promotion (L1 Competency -> L2 Training Incumbent on paired seeds -> L3 Official Champion), "
-            "test multi-horizon counterfactuals (-5T/-15T/-30T/-50T/-100T before capital loss), and reserve ~$260+ "
-            "strictly for an empirically proven winning methodology (see docs/LAB_BOOK.md §4)! !!!",
+            "avoid arbitrary absolute teacher gates (e.g. K/D>=1.0: judge teachers by reproducible incremental search-free "
+            "student lift vs selection-free control & unmodified incumbent, separating exogenous RNG from policy exploration), "
+            "prioritize short-horizon matched-RNG counterfactual action search + multi-horizon causal ladder "
+            "(-5T/-15T/-30T/-50T/-100T before capital loss) + cheap (~$2) Phase-2 best_of_16 distillation + tactical capacity test "
+            "(~$10 total diagnostic cap), and reserve ~$260+ strictly for an empirically proven winning methodology (see docs/LAB_BOOK.md §4)! !!!",
             "",
         ])
     lines.extend([

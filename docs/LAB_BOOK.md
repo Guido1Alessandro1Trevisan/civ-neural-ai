@@ -62,9 +62,17 @@
 - Do NOT assume capital losses are purely tactical: test counterfactual interventions at **5T** (emergency defense), **15T** (tactical positioning), **30T** (military preparation), **50T** (threat recognition), and **100T** (economic/military development) before historical defeats to identify which horizon gives the largest full-game lift per dollar.
 - *Statistical nuance:* Failing to recover a save with 16 sampled rollouts only proves *that search procedure* failed to recover it, not that the state is mathematically unrecoverable.
 
-### Expert Iteration Controls & Remaining Budget Guardrails (`~$342` Remaining)
-- Every Expert Iteration / distillation test MUST include: (1) **unmodified incumbent control**, (2) **equal data & optimizer steps** vs selection-free control, (3) **search-free pure neural eval**, (4) **FoW / future-RNG leakage check**, and (5) **economic/strategic retention check**.
-- **Budget discipline:** `~$5` capacity/recoverability diagnostics -> `~$25` controlled methodology tournament -> `~$50` full-game transfer & replication -> **hold `~$262` reserve strictly for the empirically proven winning methodology** (do NOT scale spend just because extra GCP quotas are approved).
+### Expert Iteration Calibration, Short-Horizon Search & Remaining Budget Guardrails (`~$342` Remaining)
+- **No arbitrary absolute teacher bars (e.g., `K/D >= 1.0`):** Expert Iteration is iterative — a teacher that improves on the incumbent (`0.525 -> 0.764`, `+45.5%` relative K/D) is valuable if the student captures even a fraction of that gain **search-free** on unseen saves and repeats. Judge teachers by reproducible incremental student transfer, not round-1 perfection.
+- **Distinguish exogenous RNG from policy-action exploration:** Best-of-N selection bias inflates the *search* score, but does **not** prove the selected actions are unlearnable. Settle learnability empirically via a cheap (`~$2`) search-free distillation test before dismissing a search signal as coin-flip luck.
+- **Required Expert Iteration controls:** Every distillation test MUST include: (1) **unmodified incumbent control**, (2) **equal data & optimizer steps** vs selection-free control, (3) **search-free pure neural eval**, (4) **FoW / future-RNG leakage check**, and (5) **economic/strategic retention check**.
+- **Short-horizon counterfactual action search (top priority):** Move beyond whole-40T random trajectories to matched-RNG decision/1–3T counterfactual action branching from identical states (attack vs retreat vs reinforce vs focus-fire) for precise credit assignment.
+- **4-Track Cheap Diagnostic Cap (`~$10` total before scaling):**
+  1. `~$2` — Run cheap Phase-2 `best_of_16` distillation on existing Phase-1 data (`best_of_n` vs `ctrl_first_rollout` vs unmodified `w7pi05`, search-free on held-out saves).
+  2. `~$3` — Short-horizon counterfactual action search (matched RNG, decision/1–3T branching).
+  3. `~$3` — Multi-horizon pre-war causal intervention ladder (`-5T / -15T / -30T / -50T / -100T` before defeat; test causal intervention, not just AUC correlation).
+  4. `~$2` — Tactical model capacity & observation representation test.
+- **Budget discipline:** `~$10` 4-track diagnostics -> `~$25` controlled methodology tournament -> `~$50` full-game transfer & replication -> **hold `~$262` reserve strictly for the empirically proven winning methodology** (do NOT scale spend just because extra GCP quotas are approved).
 - **Free-Lunch Speedup Targets:** Difficulty/scenario-aware worker allocation, C++ hot-loop & save-restore profiling, BF16/SDPA/`torch.compile` GPU benchmarks, and reusable counterfactual/expert datasets.
 
 ---
