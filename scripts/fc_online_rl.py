@@ -6536,8 +6536,20 @@ class OnlineRLLineage:
         cmd = (
             f"mkdir -p {shlex.quote(stream_dir)} && "
             f"touch {shlex.quote(stop_file)} && "
-            f"(if [ -f {shlex.quote(pid_file)} ]; then kill -TERM $(cat {shlex.quote(pid_file)}) 2>/dev/null || true; fi; "
-            f"pkill -TERM -f {shlex.quote(stream_dir)} 2>/dev/null || true; rm -f {shlex.quote(stop_file)})"
+            f"pid=''; if [ -f {shlex.quote(pid_file)} ]; then pid=$(cat {shlex.quote(pid_file)} 2>/dev/null || true); fi; "
+            f"if [ -n \"$pid\" ]; then kill -TERM \"$pid\" 2>/dev/null || true; fi; "
+            f"pkill -TERM -f {shlex.quote(stream_dir)} 2>/dev/null || true; "
+            f"for _i in 1 2 3 4 5 6 7 8 9 10; do "
+            f"  if ([ -z \"$pid\" ] || ! kill -0 \"$pid\" 2>/dev/null) && ! pgrep -f {shlex.quote(stream_dir)} >/dev/null 2>&1; then break; fi; "
+            f"  sleep 0.5; "
+            f"done; "
+            f"if [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null; then kill -KILL \"$pid\" 2>/dev/null || true; fi; "
+            f"pkill -KILL -f {shlex.quote(stream_dir)} 2>/dev/null || true; "
+            f"for _i in 1 2 3 4; do "
+            f"  if ([ -z \"$pid\" ] || ! kill -0 \"$pid\" 2>/dev/null) && ! pgrep -f {shlex.quote(stream_dir)} >/dev/null 2>&1; then break; fi; "
+            f"  sleep 0.5; "
+            f"done; "
+            f"rm -f {shlex.quote(stop_file)}"
         )
         try:
             proc = self.run_cmd_fn(

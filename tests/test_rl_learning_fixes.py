@@ -2245,4 +2245,100 @@ def test_worker_stale_chunk_pruning_byte_cap_and_controller_backpressure_stale_c
     assert tel.extra["foreign_chunks_dropped"] >= 1
 
 
+def test_rollback_future_chunk_pruning_and_stop_actor_waits_before_restart(tmp_path: Path) -> None:
+    """Regression: rollback must prune future chunks (p_iter > cur_policy_iter) and stall-restart must kill & wait before releasing actor.lock."""
+    import subprocess
+    import fc_online_actor_worker as worker
+
+    chunks_dir = tmp_path / "rb_chunks"
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+    # After rollback 6 -> 5 (max_policy_lag=2):
+    #   chunk 1: p_iter=2 (too old -> pruned)
+    #   chunk 2: p_iter=5 (valid -> kept)
+    #   chunk 3: p_iter=6, cp_leak=0 (rolled-back future -> pruned!)
+    #   chunk 4: p_iter=6, cp_leak=3 (rolled-back future WITH cp_leak -> preserved for fatal halt!)
+    for idx, (p_iter, c_leak) in enumerate([(2, 0), (5, 0), (6, 0), (6, 3)], start=1):
+        jp = chunks_dir / f"chunk_0_{idx:06d}.json"
+        npzp = chunks_dir / f"chunk_0_{idx:06d}.npz"
+        npzp.write_bytes(b"X" * 1024)
+        jp.write_text(json.dumps({"policy_iter": p_iter, "cp_leak": c_leak, "npz_path": str(npzp)}), encoding="utf-8")
+
+    res = worker.prune_local_stream_chunks(
+        chunks_dir,
+        cur_policy_iter=5,
+        max_policy_lag=2,
+        max_pending_bytes=1024 * 1024,
+        min_free_disk_bytes=0,
+    )
+    assert res["stale_pruned"] == 2
+    assert not (chunks_dir / "chunk_0_000001.npz").exists(), "Stale chunk p_iter=2 must be pruned"
+    assert (chunks_dir / "chunk_0_000002.npz").exists(), "Current chunk p_iter=5 must be kept"
+    assert not (chunks_dir / "chunk_0_000003.npz").exists(), "Rolled-back future chunk p_iter=6 must be pruned"
+    assert (chunks_dir / "chunk_0_000004.npz").exists(), "cp_leak>0 chunk must NEVER be pruned"
+
+    # Verify _stop_single_streaming_actor waits for exit and escalates to SIGKILL before removing stop_file
+    captured_cmds: list[str] = []
+
+    def fake_cmd(cmd, **kwargs):
+        captured_cmds.append(" ".join(str(x) for x in cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    local_bin = tmp_path / "civ5-headless-fc-pure-v26_varlen-avx2"
+    local_bin.write_bytes(b"ELF_TEST_BIN")
+    init_cvfc = tmp_path / "pi_0000.cvfc"
+    init_cvfc.write_bytes(b"CVFC" + b"\x01" * 128)
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="stop_wait_test",
+        actor_mode="stream",
+        engine_profile="v26_space_conv_r6",
+        binary=str(local_bin),
+        init_cvfc=str(init_cvfc),
+        cpu_vms="civ5-rl-train-1",
+        gpu_vm="none",
+        claims_dir=tmp_path / "claims",
+        work_dir=tmp_path / "work",
+        dry_run=False,
+    )
+    fleet = online_rl.SpotFleetManager(owner="test:stop_wait", claims_dir=tmp_path / "claims", dry_run=True)
+    fleet.active_cpu_vms = {"civ5-rl-train-1": {"ip": "10.10.0.1", "zone": "us-central1-a", "worker_cap": 8}}
+    lineage = online_rl.OnlineRLLineage(cfg, fleet=fleet, run_cmd_fn=fake_cmd, transfer_cmd_fn=fake_cmd, enable_remote_staging=False)
+    lineage._streaming_actors["civ5-rl-train-1"] = {
+        "vm_name": "civ5-rl-train-1",
+        "ip": "10.10.0.1",
+        "pid": 9999,
+        **lineage._stream_vm_paths("civ5-rl-train-1"),
+    }
+    assert lineage._stop_single_streaming_actor("civ5-rl-train-1") is True
+    assert captured_cmds, "Expected SSH stop command"
+    stop_cmd = captured_cmds[-1]
+    assert "kill -TERM" in stop_cmd
+    assert "kill -KILL" in stop_cmd
+    assert "pkill -KILL" in stop_cmd
+    assert stop_cmd.index("kill -KILL") < stop_cmd.index("rm -f")
+
+
+def test_build_jobs_from_mix_spec_proportional_prefix_balance() -> None:
+    """Regression: hot-reload queue resets must NOT starve King/Pangaea in favor of Prince/Archipelago."""
+    import fc_online_actor_worker as worker
+
+    mix = {
+        "difficulty_weights": {"prince": 0.25, "king": 0.55, "emperor": 0.20, "deity": 0.0},
+        "map_weights": {"Pangaea": 0.33, "Continents": 0.33, "Archipelago": 0.34},
+        "peaceful_anchor": {"difficulty": "prince", "map_script": "Archipelago", "share": 0.20},
+        "peaceful_archipelago_share": 0.20,
+    }
+    jobs = worker.build_jobs_from_mix_spec(mix, total_games=56, group_k=4, seed_start=2800001)
+    # First 6 seeds (24 jobs): must have >= 3 King seeds covering all 3 map types, and <= 2 Prince seeds!
+    first_6_seeds = jobs[:24:4]
+    king_first_6 = [j for j in first_6_seeds if j["difficulty"] == "king"]
+    prince_first_6 = [j for j in first_6_seeds if j["difficulty"] == "prince"]
+    assert len(king_first_6) >= 3, f"Expected >=3 King seeds in first 6, got {first_6_seeds}"
+    assert len(prince_first_6) <= 2, f"Prince starved King in prefix! got {first_6_seeds}"
+    assert len({j["map"] for j in king_first_6}) == 3, (
+        f"First 3 King seeds must cover Pangaea, Continents, and Archipelago! got {[j['map'] for j in king_first_6]}"
+    )
+
+
+
+
 

@@ -58,6 +58,7 @@ verify: zero-torch-check hypotheses-check
 		tests/test_rl_differential_oracle.py \
 		tests/test_rl_production_learner_oracle.py \
 		tests/test_fc_on_mode_invariants.py \
+		tests/test_continuous_verifier.py \
 		tests/test_experiment_ledger_and_reward_audit.py
 	$(PYTHON) scripts/fc_learning_integrity_gate.py
 	CIV5_SCIENTIFIC_REGISTRY_DB=/tmp/civ5_verify_registry.db $(PYTHON) scripts/fc_continuous_verifier.py --offline-only

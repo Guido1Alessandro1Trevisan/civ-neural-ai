@@ -1752,56 +1752,82 @@ def build_jobs_from_mix_spec(
                 cnts[d] += 1
                 left -= 1
 
-        # Build balanced map cycle honoring map_weights
-        map_cycle: List[str] = []
-        raw_m = [(m, w * rem_seeds) for m, w in map_pairs]
-        m_cnts = {m: int(math.floor(c)) for m, c in raw_m}
-        m_left = rem_seeds - sum(m_cnts.values())
-        for m, c in sorted(raw_m, key=lambda item: item[1] - math.floor(item[1]), reverse=True):
-            if m_left <= 0:
-                break
-            m_cnts[m] += 1
-            m_left -= 1
-        # Interleave maps evenly across remaining seeds
+        # Assign balanced maps per difficulty independently (rotated by seed_start so
+        # King Pangaea / Continents / Archipelago all appear in the very first 3 King seeds).
         m_names = [m for m, _ in map_pairs]
-        while len(map_cycle) < rem_seeds:
-            added = False
-            for m in m_names:
-                if m_cnts.get(m, 0) > 0 and len(map_cycle) < rem_seeds:
-                    map_cycle.append(m)
-                    m_cnts[m] -= 1
-                    added = True
-            if not added:
-                break
-
-        # Interleave difficulties round-robin (including anchors!) so hot-reload queue resets NEVER starve King/Emperor!
         rem_buckets: Dict[str, List[Tuple[str, str, bool]]] = {d: [] for d in diffs_order}
-        rem_diffs: List[str] = []
-        # Build round-robin difficulty order first so maps distribute evenly across every difficulty
-        cnts_left = dict(cnts)
-        while len(rem_diffs) < rem_seeds:
-            progressed = False
-            for d in diffs_order:
-                if cnts_left.get(d, 0) > 0 and len(rem_diffs) < rem_seeds:
-                    rem_diffs.append(d)
-                    cnts_left[d] -= 1
-                    progressed = True
-            if not progressed:
-                break
-        for idx_r, d in enumerate(rem_diffs):
-            mp = map_cycle[idx_r % len(map_cycle)] if map_cycle else "Continents.lua"
-            rem_buckets[d].append((d, mp, False))
+        for d_idx, d in enumerate(diffs_order):
+            d_cnt = int(cnts.get(d, 0))
+            if d_cnt <= 0:
+                continue
+            rot = (int(seed_start) + d_idx) % len(m_names)
+            rot_pairs = map_pairs[rot:] + map_pairs[:rot]
+            raw_dm = [(m, w * d_cnt) for m, w in rot_pairs]
+            dm_cnts = {m: int(math.floor(c)) for m, c in raw_dm}
+            dm_left = d_cnt - sum(dm_cnts.values())
+            for m, c in sorted(raw_dm, key=lambda item: item[1] - math.floor(item[1]), reverse=True):
+                if dm_left <= 0:
+                    break
+                dm_cnts[m] += 1
+                dm_left -= 1
+            d_maps: List[str] = []
+            rot_names = [m for m, _ in rot_pairs]
+            while len(d_maps) < d_cnt:
+                added = False
+                for m in rot_names:
+                    if dm_cnts.get(m, 0) > 0 and len(d_maps) < d_cnt:
+                        d_maps.append(m)
+                        dm_cnts[m] -= 1
+                        added = True
+                if not added:
+                    break
+            for mp in d_maps:
+                rem_buckets[d].append((d, mp, False))
 
-        # Merge anchor seeds + interleaved non-anchor buckets evenly in round-robin order
+        # Merge anchor seeds into their difficulty bucket (never as an extra separate round-robin queue
+        # that doubles anchor_diff frequency in prefixes!), then interleave all difficulty buckets
+        # via exact proportional deficit (Bresenham) scheduling so EVERY prefix matches target weights.
         anchor_queue = list(seed_plan)
-        seed_plan = []
-        queues: List[List[Tuple[str, str, bool]]] = [rem_buckets[d] for d in ("king", "emperor", "deity", "prince") if rem_buckets.get(d)]
+        diff_queues: Dict[str, List[Tuple[str, str, bool]]] = {d: list(rem_buckets[d]) for d in diffs_order}
         if anchor_queue:
-            queues.insert(1 if len(queues) >= 1 else 0, anchor_queue)
-        while any(queues):
-            for q in queues:
-                if q:
-                    seed_plan.append(q.pop(0))
+            non_anchor_same = diff_queues.get(anchor_diff, [])
+            merged_same: List[Tuple[str, str, bool]] = []
+            tot_same = len(anchor_queue) + len(non_anchor_same)
+            a_emitted = 0
+            na_emitted = 0
+            for step in range(tot_same):
+                a_def = (len(anchor_queue) * (step + 1) / float(tot_same)) - a_emitted if a_emitted < len(anchor_queue) else -1e9
+                na_def = (len(non_anchor_same) * (step + 1) / float(tot_same)) - na_emitted if na_emitted < len(non_anchor_same) else -1e9
+                if a_def >= na_def:
+                    merged_same.append(anchor_queue[a_emitted])
+                    a_emitted += 1
+                else:
+                    merged_same.append(non_anchor_same[na_emitted])
+                    na_emitted += 1
+            diff_queues[anchor_diff] = merged_same
+
+        seed_plan = []
+        prio_order = ("king", "emperor", "deity", "prince")
+        target_cnt = {d: len(diff_queues[d]) for d in prio_order if diff_queues.get(d)}
+        emitted_cnt = {d: 0 for d in target_cnt}
+        total_plan = sum(target_cnt.values())
+        # Emit 1 seed of each active difficulty first (so every active difficulty appears in the opening
+        # prefix), then use exact proportional deficit (Bresenham) scheduling for all remaining seeds.
+        for d in prio_order:
+            if d in target_cnt and emitted_cnt[d] < target_cnt[d]:
+                seed_plan.append(diff_queues[d][emitted_cnt[d]])
+                emitted_cnt[d] += 1
+        for step in range(len(seed_plan), total_plan):
+            best_d = max(
+                (d for d in prio_order if d in target_cnt and emitted_cnt[d] < target_cnt[d]),
+                key=lambda d: (
+                    (target_cnt[d] * (step + 1) / float(total_plan)) - emitted_cnt[d],
+                    target_cnt[d],
+                    -prio_order.index(d),
+                ),
+            )
+            seed_plan.append(diff_queues[best_d][emitted_cnt[best_d]])
+            emitted_cnt[best_d] += 1
 
     eff_temps = [float(x) for x in (temp_schedule or []) if float(x) >= 0.0]
     if not eff_temps:
@@ -2681,7 +2707,7 @@ def prune_local_stream_chunks(
         except OSError:
             pass
 
-        if min_allowed_iter is not None and p_iter is not None and p_iter < min_allowed_iter:
+        if min_allowed_iter is not None and p_iter is not None and (p_iter < min_allowed_iter or p_iter > int(cur_policy_iter)):
             _unlink_pair(jp, npz_p)
             stats["stale_pruned"] += 1
             continue
@@ -3042,7 +3068,7 @@ def run_streaming_actor(
 
     def _prune_chunks(ref_iter: Optional[int] = None) -> Dict[str, int]:
         nonlocal stale_chunks_pruned, space_chunks_evicted
-        eff_iter = cur_policy_iter if ref_iter is None else max(cur_policy_iter, int(ref_iter))
+        eff_iter = cur_policy_iter if ref_iter is None else int(ref_iter)
         res = prune_local_stream_chunks(
             chunks_dir,
             cur_policy_iter=eff_iter,
@@ -3096,9 +3122,9 @@ def run_streaming_actor(
         if not b_recs and b_cp_leak == 0:
             return None
 
-        # Always prune stale & over-budget pending chunks BEFORE writing a new chunk!
-        _prune_chunks(max(cur_policy_iter, int(p_iter)))
-        if eff_max_policy_lag >= 0 and int(p_iter) < cur_policy_iter - eff_max_policy_lag and b_cp_leak == 0:
+        # Always prune stale, rolled-back future, & over-budget pending chunks BEFORE writing a new chunk!
+        _prune_chunks(cur_policy_iter)
+        if eff_max_policy_lag >= 0 and (int(p_iter) < cur_policy_iter - eff_max_policy_lag or int(p_iter) > cur_policy_iter) and b_cp_leak == 0:
             return None
 
         seq = chunk_seq
@@ -3284,7 +3310,7 @@ def run_streaming_actor(
                         _prune_chunks(cur_policy_iter)
                         if eff_max_policy_lag >= 0:
                             for stale_pi in [
-                                pi for pi in list(buckets.keys()) if pi < cur_policy_iter - eff_max_policy_lag
+                                pi for pi in list(buckets.keys()) if pi < cur_policy_iter - eff_max_policy_lag or pi > cur_policy_iter
                             ]:
                                 b_old = buckets.get(stale_pi)
                                 if b_old and sum(max(0, int(g.get("cp_leak", 0) or 0)) for g in b_old["games"]) == 0:

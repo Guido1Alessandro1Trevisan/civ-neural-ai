@@ -412,6 +412,64 @@ def test_every_record_order_execution_inside_neural_order_scope() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 7. World Congress Proposal 56-slot cutoff & Great Prophet auto-consume guards
+# ---------------------------------------------------------------------------
+
+
+def test_world_congress_proposal_no_unconditional_56_slot_cutoff() -> None:
+    """ON-mode (`CIV5_FC_V26_SPACE_CONV=1`) must enumerate all WC proposals without a 56-slot cutoff."""
+    empire_src = _read_clean(EMPIRE_H)
+    misc_body = _extract_cpp_function(empire_src, r"\binline\s+void\s+RunVictoryAndMisc\s*\(")
+
+    # Reject any bare `if (cands.size() >= 56) break;` that cuts off later resolutions (Sciences Funding, ISS, etc.)
+    bare_cutoff = re.search(r"if\s*\(\s*cands\.size\s*\(\s*\)\s*>=\s*56\s*\)\s*break\s*;", misc_body)
+    assert bare_cutoff is None, (
+        "Unconditional `if (cands.size() >= 56) break;` in RunVictoryAndMisc truncates late World Congress "
+        "resolutions (Sciences Funding, ISS) before TruncateCandidatesByPriority!"
+    )
+    assert re.search(r"if\s*\(\s*!v26SpaceConv\s*&&\s*cands\.size\s*\(\s*\)\s*>=\s*56\s*\)\s*break\s*;", misc_body), (
+        "RunVictoryAndMisc must gate legacy 56-slot WC proposal break on `!v26SpaceConv`"
+    )
+
+    trunc_body = _extract_cpp_function(empire_src, r"\binline\s+void\s+TruncateCandidatesByPriority\s*\(")
+    assert re.search(r"sub\s*==\s*SUB_ESPIONAGE_CONGRESS\s*&&\s*IsV26SpaceConvEnabled\s*\(\s*\)", trunc_body), (
+        "TruncateCandidatesByPriority must protect WC single-choice/repeal proposals in ON-mode"
+    )
+    assert "PROPOSE_REPEAL" in trunc_body, (
+        "TruncateCandidatesByPriority must protect PROPOSE_REPEAL from eviction when K > 64"
+    )
+
+
+def test_great_prophet_not_auto_consumed_in_on_mode_and_uses_neural_religion_beliefs() -> None:
+    """ON-mode must defer Great Prophet choices to SUB_GREAT_PEOPLE and route Found/Enhance via neural SUB_RELIGION."""
+    empire_src = _read_clean(EMPIRE_H)
+    units_src = _read_clean(UNITS_H)
+
+    pol_rel_body = _extract_cpp_function(empire_src, r"\binline\s+void\s+RunPoliciesAndReligion\s*\(")
+    assert re.search(
+        r"deferProphetToGP\s*=\s*empire_detail::IsV26SpaceConvEnabled\s*\(\s*\)\s*&&\s*"
+        r"CivFC::GetConfig\s*\(\s*\)\.IsSubsystemEnabled\s*\(\s*CivFC::SUB_GREAT_PEOPLE\s*\)",
+        pol_rel_body,
+    ), "RunPoliciesAndReligion must define deferProphetToGP gated on V26 ON-mode + SUB_GREAT_PEOPLE"
+    assert len(re.findall(r"if\s*\(\s*!deferProphetToGP\s*\)", pol_rel_body)) >= 2, (
+        "Both 4D-2 (FoundReligion) and 4D-3 (EnhanceReligion) Prophet auto-consume loops must be gated on !deferProphetToGP"
+    )
+
+    gp_body = _extract_cpp_function(units_src, r"\binline\s+void\s+RunGreatPeople\s*\(")
+    assert "GP_MOVE_HOLY_SITE" in gp_body, (
+        "RunGreatPeople must expose GP_MOVE_HOLY_SITE for city-spawned Great Prophets in ON-mode"
+    )
+    assert re.search(
+        r"case\s+GP_FOUND_RELIGION\s*:[\s\S]{0,240}ExecuteFoundReligionWithProphet\s*\(",
+        gp_body,
+    ), "GP_FOUND_RELIGION must delegate to ExecuteFoundReligionWithProphet in ON-mode (never legacy CP ReligionAI)"
+    assert re.search(
+        r"case\s+GP_ENHANCE_RELIGION\s*:[\s\S]{0,240}ExecuteEnhanceReligionWithProphet\s*\(",
+        gp_body,
+    ), "GP_ENHANCE_RELIGION must delegate to ExecuteEnhanceReligionWithProphet in ON-mode (never legacy CP ReligionAI)"
+
+
+# ---------------------------------------------------------------------------
 # Optional Live Binary ON-Mode Integration Hook
 # ---------------------------------------------------------------------------
 

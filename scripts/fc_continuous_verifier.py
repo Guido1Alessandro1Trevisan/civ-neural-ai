@@ -589,6 +589,29 @@ def _discover_default_db_and_lua(
     return db_p, lua_p
 
 
+def _preflight_binary_shared_libs(binary: Path) -> List[str]:
+    """Return missing shared library entries reported by `ldd` (empty list if OK or unsupported)."""
+    if sys.platform != "linux":
+        return []
+    try:
+        proc = subprocess.run(
+            ["ldd", str(binary)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if proc.returncode != 0:
+        return []
+    missing: List[str] = []
+    for line in (proc.stdout or "").splitlines():
+        if "=> not found" in line:
+            missing.append(line.strip())
+    return missing
+
+
 def run_live_binary_verification(
     *,
     binary: Path,
@@ -607,9 +630,29 @@ def run_live_binary_verification(
     if not checkpoint.is_file():
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint}")
 
+    engine_hash = fc_eval.sha256_file(binary)[:12]
+    missing_libs = _preflight_binary_shared_libs(binary)
+    if missing_libs:
+        return {
+            "mode": "live",
+            "binary": str(binary),
+            "engine_hash": engine_hash,
+            "checkpoint": str(checkpoint),
+            "games": [],
+            "wall_s": round(time.perf_counter() - t0, 2),
+            "failures": [
+                {
+                    "category": "infra_env",
+                    "severity": "P1",
+                    "title": f"ON-mode verifier host missing shared libraries for {binary.name}",
+                    "root_cause": "Missing runtime shared libraries via ldd: " + "; ".join(missing_libs),
+                    "reproducer": f"ldd {binary}",
+                }
+            ],
+        }
+
     eff_db, eff_lua = _discover_default_db_and_lua(db_path, lua_root)
     lua_flags = fc_eval._discover_lua_flags(eff_lua)
-    engine_hash = fc_eval.sha256_file(binary)[:12]
     db_hash = fc_eval.sha256_file(eff_db)[:12]
     lua_hash = fc_eval.sha256_tree(eff_lua)[:12]
 
@@ -666,17 +709,33 @@ def run_live_binary_verification(
             rc = int(row.get("rc", -1))
             cp_leak = int(row.get("cp_leak", -1))
             unhandled = int(row.get("unhandled", -1))
+            stderr_tail = str(row.get("stderr_tail", "") or "").strip()
+            is_loader_env_err = (rc in (126, 127)) or ("error while loading shared libraries" in stderr_tail.lower())
             if rc != 0:
-                game_errs.append(("cpp_crash", "P0", f"rc={rc} on {diff}/{map_name}/seed={seed}"))
-            if cp_leak != 0 or bool(row.get("missing_audit", False)):
-                game_errs.append(("cpp_ownership", "P0", f"cp_leak={cp_leak} missing_audit={row.get('missing_audit')}"))
-            if unhandled != 0:
-                game_errs.append(("cpp_ownership", "P0", f"unhandled={unhandled} != 0"))
+                detail = f"rc={rc} on {diff}/{map_name}/seed={seed}"
+                if stderr_tail:
+                    detail += f" | stderr={stderr_tail[-240:]}"
+                if is_loader_env_err:
+                    game_errs.append(("infra_env", "P1", detail))
+                else:
+                    game_errs.append(("cpp_crash", "P0", detail))
+                    # Only report genuine positive audit leaks on a crashed process; never cascade `-1` missing-audit sentinels.
+                    if cp_leak > 0:
+                        game_errs.append(("cpp_ownership", "P0", f"cp_leak={cp_leak} before crash (rc={rc})"))
+                    if unhandled > 0:
+                        game_errs.append(("cpp_ownership", "P0", f"unhandled={unhandled} before crash (rc={rc})"))
+            else:
+                if cp_leak != 0 or bool(row.get("missing_audit", False)):
+                    game_errs.append(("cpp_ownership", "P0", f"cp_leak={cp_leak} missing_audit={row.get('missing_audit')}"))
+                if unhandled != 0:
+                    game_errs.append(("cpp_ownership", "P0", f"unhandled={unhandled} != 0"))
 
             n_parsed_dec = 0
             reconcile_res: Dict[str, Any] = {}
             pytest_ok = False
-            if fct1_p.is_file() and fct1_p.stat().st_size >= 24:
+            if rc != 0:
+                pass
+            elif fct1_p.is_file() and fct1_p.stat().st_size >= 24:
                 try:
                     reconcile_res = _reconcile_events_and_fct1_rewards(sum_csv, ev_csv, fct1_p)
                     g_by_turn, _ = real_rl.compute_turn_returns_from_game(

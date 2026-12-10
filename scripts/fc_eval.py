@@ -2872,6 +2872,7 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "difficulty": job["difficulty"],
             "seat": seat,
             "rc": rc,
+            "stderr_tail": (out_txt.strip()[-400:] if rc != 0 else ""),
             "elapsed_s": elapsed_s,
             "summary_valid": bool(s_info["summary_valid"]),
             "winner": winner,
