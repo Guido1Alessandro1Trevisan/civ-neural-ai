@@ -1883,7 +1883,7 @@ def build_jobs_from_mix_spec(
 
     jobs: List[Dict[str, Any]] = []
     scen_list = list(scenario_entries or [])
-    eff_scen_share = max(0.0, min(0.95, float(scenario_share or 0.0))) if scen_list else 0.0
+    eff_scen_share = max(0.0, min(1.0, float(scenario_share or 0.0))) if scen_list else 0.0
     n_scen_seeds = int(round(len(seed_plan) * eff_scen_share)) if eff_scen_share > 0.0 else 0
     if eff_scen_share > 0.0 and n_scen_seeds == 0 and len(seed_plan) > 0:
         n_scen_seeds = 1
@@ -2476,6 +2476,8 @@ def run_one_game_job(
             "map": str(job["map"]),
             "seed": seed_i,
             "rep": int(job["rep"]),
+            "episode_id": int(ep_id),
+            "is_scenario": bool(is_scenario_ep),
             "end_turn": int(end_t),
             "cap_lost": bool(cap_lost),
             "cap_loss_turn": first_cap_loss_turn,
@@ -2522,13 +2524,20 @@ def aggregate_telemetry(
 ) -> Dict[str, Any]:
     completed = [g for g in game_results if g.get("rc") == 0]
     n_comp = len(completed)
+    # Bug #33: Isolate full-game kill-switch baselines (t100_cities, t200_sci, bankrupt_turns,
+    # dow_rate, prince/king/emperor/archipelago WR) from truncated scenario-bank episodes so 40T
+    # siege scenarios never poison Turn-0 baseline_t200_sci or baseline_bankrupt_turns!
+    scen_completed = [g for g in completed if bool(g.get("is_scenario"))]
+    full_completed = [g for g in completed if not bool(g.get("is_scenario"))]
+    base_games = full_completed if scen_completed else completed
+    n_base = len(base_games)
     total_cp_leak = sum(max(0, int(g.get("cp_leak", 0) or 0)) for g in game_results)
 
     def _mean(vals: Sequence[float]) -> Optional[float]:
         return round(float(sum(vals) / len(vals)), 4) if vals else None
 
     def _diff_stats(diff: str) -> Tuple[int, int, Optional[float]]:
-        dg = [g for g in completed if str(g.get("difficulty", "")).lower() == diff]
+        dg = [g for g in base_games if str(g.get("difficulty", "")).lower() == diff]
         n_d = len(dg)
         if n_d == 0:
             return 0, 0, None
@@ -2540,7 +2549,7 @@ def aggregate_telemetry(
     emperor_wins, emperor_n, emperor_wr = _diff_stats("emperor")
     deity_wins, deity_n, deity_wr = _diff_stats("deity")
 
-    arch_games = [g for g in completed if "archipelago" in str(g.get("map", "")).lower()]
+    arch_games = [g for g in base_games if "archipelago" in str(g.get("map", "")).lower()]
     arch_n = len(arch_games)
     arch_wins = sum(1 for g in arch_games if g.get("official_win"))
     arch_wr = round(float(arch_wins) / float(arch_n), 4) if arch_n > 0 else None
@@ -2549,27 +2558,27 @@ def aggregate_telemetry(
     prince_arch_wins = sum(1 for g in prince_arch_games if g.get("official_win"))
     prince_arch_wr = round(float(prince_arch_wins) / float(prince_arch_n), 4) if prince_arch_n > 0 else None
 
-    dow_count = sum(1 for g in completed if int(g.get("seat_dows", 0) or 0) > 0)
-    dow_rate = round(float(dow_count) / float(n_comp), 4) if n_comp > 0 else 0.0
+    dow_count = sum(1 for g in base_games if int(g.get("seat_dows", 0) or 0) > 0)
+    dow_rate = round(float(dow_count) / float(n_base), 4) if n_base > 0 else 0.0
 
-    rolling_wins = sum(1 for g in completed if g.get("official_win"))
-    rolling_wr = round(float(rolling_wins) / float(n_comp), 4) if n_comp > 0 else None
+    rolling_wins = sum(1 for g in base_games if g.get("official_win"))
+    rolling_wr = round(float(rolling_wins) / float(n_base), 4) if n_base > 0 else None
 
-    all_t100 = [float(g.get("t100_cities", 0.0)) for g in completed]
+    all_t100 = [float(g.get("t100_cities", 0.0)) for g in base_games]
     prince_alive_t100 = [
         float(g.get("t100_cities", 0.0))
-        for g in completed
+        for g in base_games
         if str(g.get("difficulty", "")).lower() == "prince"
         and bool(g.get("alive_t100", float(g.get("t100_cities", 0.0)) > 0.0))
     ]
     alive_t100 = [
         float(g.get("t100_cities", 0.0))
-        for g in completed
+        for g in base_games
         if bool(g.get("alive_t100", float(g.get("t100_cities", 0.0)) > 0.0))
     ]
     eff_t100 = _mean(prince_alive_t100) or _mean(alive_t100) or _mean(all_t100) or 0.0
-    bkr_vals = [float(g.get("bankrupt_turns", 0.0)) for g in completed]
-    t200_sci_vals = [float(g.get("t200_sci", 0.0)) for g in completed]
+    bkr_vals = [float(g.get("bankrupt_turns", 0.0)) for g in base_games]
+    t200_sci_vals = [float(g.get("t200_sci", 0.0)) for g in base_games]
     end_turn_vals = [float(g.get("end_turn", 0) or 0) for g in completed if g.get("end_turn") is not None]
     games_by_turn = {
         "t_lt_150": sum(1 for g in completed if g.get("end_turn") is not None and int(g.get("end_turn", 0) or 0) < 150),
@@ -2644,7 +2653,7 @@ def aggregate_telemetry(
         "cp_leak": int(total_cp_leak),
         "dow_rate": float(dow_rate),
         "dow_count": int(dow_count),
-        "dow_n": int(n_comp),
+        "dow_n": int(n_base),
         "bankrupt_turns": _mean(bkr_vals) or 0.0,
         "bankrupt_turns_sum": float(sum(bkr_vals)),
         "bankrupt_turns_n": int(len(bkr_vals)),
@@ -2679,7 +2688,9 @@ def aggregate_telemetry(
         "t200_sci_n": int(len(t200_sci_vals)),
         "rolling_wr": rolling_wr,
         "rolling_wins": int(rolling_wins),
-        "rolling_n": int(n_comp),
+        "rolling_n": int(n_base),
+        "scenario_games": int(len(scen_completed)),
+        "full_games": int(len(full_completed)),
         "games_by_turn": games_by_turn,
         "mean_end_turn": _mean(end_turn_vals),
         "subsystem_counts": subsystem_counts,
@@ -3163,8 +3174,18 @@ def run_streaming_actor(
 
     wave_seeds = max(4, min(32, math.ceil(worker_cap / float(eff_group_k)) + 2))
     pending_jobs: List[Dict[str, Any]] = []
+    pending_scen_jobs: List[Dict[str, Any]] = []
     scenario_entries = load_scenario_bank_entries(scenario_bank_dir)
     eff_scenario_share = max(0.0, min(0.95, float(scenario_share or 0.0))) if scenario_entries else 0.0
+    # Bug #33: Dedicated core partitioning for scenario-bank streaming! Because 40T scenarios run ~5.9x
+    # faster and produce ~7.3x fewer rows/game than Turn-0 full games (nearly equal decisions/core-sec),
+    # dedicating `round(worker_cap * eff_scenario_share)` cores to scenarios and the remaining cores to
+    # full games maintains a stable ~eff_scenario_share decision-row mix with zero startup starvation!
+    target_scen_cores = (
+        max(1, min(max(1, worker_cap - 1), int(round(worker_cap * eff_scenario_share))))
+        if (eff_scenario_share > 0.0 and worker_cap >= 2)
+        else 0
+    )
     scenario_cursor = int(vm_index) * 17
     sha_cache: Dict[str, Tuple[Tuple[int, int, int], str]] = {}
 
@@ -3209,12 +3230,18 @@ def run_streaming_actor(
         except OSError:
             return 0
 
-    def _refill_jobs(cur_mix: Mapping[str, Any]) -> None:
+    def _refill_jobs(cur_mix: Mapping[str, Any], *, scenario_only: Optional[bool] = None) -> None:
         nonlocal next_seed, next_seed_idx, scenario_cursor
         n_wave_games = wave_seeds * eff_group_k
         if eff_max_games > 0:
-            rem_games = max(1, eff_max_games - launched_games - len(pending_jobs))
+            rem_games = max(1, eff_max_games - launched_games - len(pending_jobs) - len(pending_scen_jobs))
             n_wave_games = min(n_wave_games, max(eff_group_k, int(math.ceil(rem_games / float(eff_group_k))) * eff_group_k))
+        if scenario_only is True:
+            req_scen_share = 1.0
+        elif scenario_only is False:
+            req_scen_share = 0.0
+        else:
+            req_scen_share = eff_scenario_share
         wave = build_jobs_from_mix_spec(
             cur_mix,
             total_games=n_wave_games,
@@ -3223,8 +3250,8 @@ def run_streaming_actor(
             turns=int(turns),
             temp=float(temp),
             temp_schedule=temp_schedule,
-            scenario_entries=scenario_entries,
-            scenario_share=eff_scenario_share,
+            scenario_entries=scenario_entries if req_scen_share > 0.0 else None,
+            scenario_share=req_scen_share,
             scenario_cursor=scenario_cursor,
         )
         used_seeds = len({int(j["seed"]) for j in wave})
@@ -3233,7 +3260,10 @@ def run_streaming_actor(
         next_seed_idx += max(1, used_seeds)
         next_seed = validate_online_seed(vm_seed_base + next_seed_idx)
         _persist_cursor()
-        pending_jobs.extend(wave)
+        if scenario_only is True:
+            pending_scen_jobs.extend(wave)
+        else:
+            pending_jobs.extend(wave)
 
     def _flush_bucket(p_iter: int) -> Optional[Dict[str, Any]]:
         nonlocal chunk_seq, total_decisions, total_cp_leak, sample_reported, flush_os_errors
@@ -3308,6 +3338,9 @@ def run_streaming_actor(
                 diff_decisions[_dname] += 1
         prince_decisions = int(diff_decisions["prince"])
         non_prince_decisions = int(max(0, len(b_recs) - prince_decisions))
+        scen_ep_ids = {int(g.get("episode_id", -1)) for g in b_games if bool(g.get("is_scenario"))}
+        scenario_decisions = sum(1 for _rec in b_recs if int(_rec.get("episode_id", -2)) in scen_ep_ids)
+        full_decisions = int(max(0, len(b_recs) - scenario_decisions))
         map_games: Dict[str, int] = {"pangaea": 0, "continents": 0, "archipelago": 0}
         for _g in b_games:
             _mn = str(_g.get("map_name") or _g.get("map") or "").lower()
@@ -3332,6 +3365,10 @@ def run_streaming_actor(
             "diff_decisions": diff_decisions,
             "prince_decisions": prince_decisions,
             "non_prince_decisions": non_prince_decisions,
+            "scenario_games": int(tel.get("scenario_games", 0) or 0),
+            "full_games": int(tel.get("full_games", 0) or 0),
+            "scenario_decisions": int(scenario_decisions),
+            "full_decisions": int(full_decisions),
             "ckpt_sha256": str(bucket["ckpt_sha256"]),
             "policy_iter": int(p_iter),
             "cp_leak": int(tel["cp_leak"]),
@@ -3453,6 +3490,7 @@ def run_streaming_actor(
                         if last_hr_sig is not None:
                             # Clear queued jobs from prior policy_iter, checkpoint, or curriculum mix immediately
                             pending_jobs.clear()
+                            pending_scen_jobs.clear()
                             if hr_dir is not None:
                                 active_ckpts = [Path(str(m["checkpoint"])).name for m in in_flight.values()]
                                 active_ckpts.append(Path(str(hr["checkpoint"])).name)
@@ -3469,9 +3507,20 @@ def run_streaming_actor(
                     last_hr_sig = hr_sig
                     if eff_max_pending_chunks > 0 and _pending_chunk_count() >= eff_max_pending_chunks:
                         break
-                    if not pending_jobs:
-                        _refill_jobs(hr["mix_spec"])
-                    job = pending_jobs.pop(0)
+                    if target_scen_cores > 0:
+                        in_flight_scen = sum(1 for m in in_flight.values() if bool(m.get("is_scenario")))
+                        if in_flight_scen < target_scen_cores:
+                            if not pending_scen_jobs:
+                                _refill_jobs(hr["mix_spec"], scenario_only=True)
+                            job = pending_scen_jobs.pop(0)
+                        else:
+                            if not pending_jobs:
+                                _refill_jobs(hr["mix_spec"], scenario_only=False)
+                            job = pending_jobs.pop(0)
+                    else:
+                        if not pending_jobs:
+                            _refill_jobs(hr["mix_spec"])
+                        job = pending_jobs.pop(0)
                     fut = ex.submit(
                         runner,
                         job,
@@ -3492,6 +3541,7 @@ def run_streaming_actor(
                         "ckpt_sha256": str(hr["ckpt_sha256"]),
                         "checkpoint": str(hr["checkpoint"]),
                         "launched_at": time.monotonic(),
+                        "is_scenario": bool(job.get("is_scenario", False)),
                     }
                     launched_games += 1
 
@@ -3564,6 +3614,8 @@ def run_streaming_actor(
                         b["ckpt_sha256"] = str(meta["ckpt_sha256"]) or b["ckpt_sha256"]
                     if res.get("sample_fct1_gz") and not b["sample_fct1_gz"]:
                         b["sample_fct1_gz"] = str(res["sample_fct1_gz"])
+                    if "is_scenario" not in res:
+                        res["is_scenario"] = bool(meta.get("is_scenario", False))
                     b["games"].append(res)
                     b["recs"].extend(recs)
                     b["decisions"] += len(recs)

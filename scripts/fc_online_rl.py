@@ -922,6 +922,7 @@ def merge_and_validate_npz_shards(
     max_decisions: int = 0,
     max_diff_row_shares: Optional[Mapping[int, float]] = None,
     min_diff_row_shares: Optional[Mapping[int, float]] = None,
+    max_scenario_row_share: Optional[float] = None,
     merge_lock_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """Bounded-RAM streaming merge of per-VM `.npz` shards validating zero NaN/Inf, disjoint IDs, and `cp_leak == 0`.
@@ -1005,19 +1006,35 @@ def merge_and_validate_npz_shards(
                     cap_v = norm_diff_caps.get(int(dk))
                     norm_diff_floors[int(dk)] = min(fv, cap_v) if cap_v is not None else fv
 
+        norm_scen_cap: Optional[float] = None
+        if max_scenario_row_share is not None:
+            try:
+                _sv = float(max_scenario_row_share)
+                if math.isfinite(_sv) and 0.0 < _sv < 1.0:
+                    norm_scen_cap = _sv
+            except (TypeError, ValueError):
+                pass
+
         retained_spans: List[Tuple[Path, List[Tuple[int, int]], int, int, Dict[str, Tuple[Tuple[int, ...], Any]]]] = []
         episode_boundary_cut = False
         single_episode_exceeded_cap = False
         diff_quota_applied = False
+        scenario_quota_applied = False
+        merged_scenario_rows = 0
+        merged_scenario_eps = 0
+        merged_full_eps = 0
 
-        if norm_diff_caps and "episode_id" in keys and "diff_id" in keys:
+        if (norm_diff_caps or norm_scen_cap is not None) and "episode_id" in keys and "diff_id" in keys:
             eff_cap = cap if cap > 0 else total_input_rows
-            uncapped_eps: List[Tuple[int, int, int, int]] = []  # (shard_idx, start, end, diff_id)
+            uncapped_full_eps: List[Tuple[int, int, int, int]] = []  # (shard_idx, start, end, diff_id)
+            scen_eps: List[Tuple[int, int, int, int]] = []  # strictly causal turn[ep_start] > 0
             capped_eps_by_diff: Dict[int, List[Tuple[int, int, int, int]]] = {d: [] for d in norm_diff_caps}
+            has_turn_col = "turn" in keys
             for s_idx, (p, shard_n, _l_s, _hdrs) in enumerate(scanned):
                 with np.load(p, allow_pickle=False) as z:
                     ep_col = np.asarray(z["episode_id"])
                     diff_col = np.asarray(z["diff_id"])
+                    turn_col = np.asarray(z["turn"]) if has_turn_col else None
                 if shard_n <= 0:
                     continue
                 ep_start = 0
@@ -1025,18 +1042,21 @@ def merge_and_validate_npz_shards(
                 for r_idx in range(1, shard_n + 1):
                     if r_idx == shard_n or int(ep_col[r_idx]) != cur_ep:
                         ep_d = int(diff_col[ep_start])
+                        is_scen_ep = bool(turn_col is not None and int(turn_col[ep_start]) > 0)
                         rec = (s_idx, ep_start, r_idx, ep_d)
-                        if ep_d in norm_diff_caps:
+                        if norm_scen_cap is not None and is_scen_ep:
+                            scen_eps.append(rec)
+                        elif ep_d in norm_diff_caps:
                             capped_eps_by_diff[ep_d].append(rec)
                         else:
-                            uncapped_eps.append(rec)
+                            uncapped_full_eps.append(rec)
                         if r_idx < shard_n:
                             ep_start = r_idx
                             cur_ep = int(ep_col[r_idx])
-                del ep_col, diff_col
+                del ep_col, diff_col, turn_col
 
-            if uncapped_eps:
-                diff_quota_applied = True
+            if uncapped_full_eps or (norm_scen_cap is not None and scen_eps):
+                diff_quota_applied = bool(norm_diff_caps)
                 chosen_by_shard: Dict[int, List[Tuple[int, int]]] = {}
                 # Strictly causal Turn-0 diff_id floor reservation: if a capped diff (e.g. Prince)
                 # has a configured floor AND available episodes, reserve up to its floor rows first
@@ -1048,43 +1068,74 @@ def merge_and_validate_npz_shards(
                     if d_id not in capped_eps_by_diff or not capped_eps_by_diff[d_id]:
                         continue
                     floor_budget = int(math.floor(float(eff_cap) * min_share))
+                    cap_budget = int(math.floor(float(eff_cap) * norm_diff_caps.get(d_id, 1.0)))
                     d_used = 0
                     taken_set: set[Tuple[int, int, int]] = set()
                     for s_idx, st, en, _d in capped_eps_by_diff[d_id]:
                         ep_len = en - st
-                        if d_used > 0 and d_used + ep_len > floor_budget:
+                        if d_used > 0 and d_used + ep_len > cap_budget:
                             continue
-                        if d_used == 0 and ep_len > int(math.ceil(float(eff_cap) * norm_diff_caps.get(d_id, 1.0))):
+                        if d_used == 0 and ep_len > max(floor_budget, cap_budget):
                             continue
                         chosen_by_shard.setdefault(s_idx, []).append((st, en))
                         taken_set.add((s_idx, st, en))
                         d_used += ep_len
+                        merged_full_eps += 1
                         if d_used >= floor_budget:
                             break
                     floor_used_by_diff[d_id] = d_used
                     floor_taken_eps[d_id] = taken_set
                     floor_reserved_rows += d_used
 
-                uncapped_cap = max(1, eff_cap - floor_reserved_rows)
+                # Bug #33: Strictly causal scenario-bank quota (turn[ep_start] > 0) — reserve up to
+                # `eff_cap * norm_scen_cap` for scenario episodes while leaving full-game capacity
+                # guaranteed whenever full games are present (never 100% scenario or 0% scenario!).
+                scen_rows_used = 0
+                if norm_scen_cap is not None and scen_eps:
+                    scenario_quota_applied = True
+                    has_full_pool = bool(uncapped_full_eps or any(capped_eps_by_diff.values()))
+                    scen_budget = (
+                        int(math.floor(float(eff_cap) * norm_scen_cap))
+                        if has_full_pool
+                        else eff_cap
+                    )
+                    for s_idx, st, en, _d in scen_eps:
+                        ep_len = en - st
+                        if scen_rows_used > 0 and scen_rows_used + ep_len > scen_budget:
+                            episode_boundary_cut = True
+                            continue
+                        if scen_rows_used == 0 and ep_len > scen_budget and has_full_pool:
+                            continue
+                        chosen_by_shard.setdefault(s_idx, []).append((st, en))
+                        scen_rows_used += ep_len
+                        merged_scenario_rows += ep_len
+                        merged_scenario_eps += 1
+                        if scen_rows_used >= scen_budget:
+                            episode_boundary_cut = True
+                            break
+
+                uncapped_cap = max(1, eff_cap - floor_reserved_rows - scen_rows_used)
                 uncapped_rows = 0
-                for s_idx, st, en, _d in uncapped_eps:
+                for s_idx, st, en, _d in uncapped_full_eps:
                     ep_len = en - st
                     if uncapped_rows > 0 and uncapped_rows + ep_len > uncapped_cap:
                         episode_boundary_cut = True
                         continue
                     chosen_by_shard.setdefault(s_idx, []).append((st, en))
                     uncapped_rows += ep_len
+                    merged_full_eps += 1
                     if uncapped_rows >= uncapped_cap:
-                        if uncapped_rows + floor_reserved_rows > eff_cap:
+                        if uncapped_rows + floor_reserved_rows + scen_rows_used > eff_cap:
                             single_episode_exceeded_cap = True
                         episode_boundary_cut = True
                         break
 
-                selected_rows = uncapped_rows + floor_reserved_rows
+                selected_rows = uncapped_rows + floor_reserved_rows + scen_rows_used
+                non_capped_rows = uncapped_rows + scen_rows_used
                 for d_id, max_share in sorted(norm_diff_caps.items()):
                     if selected_rows >= eff_cap or max_share <= 0.0:
                         continue
-                    max_by_ratio = int(math.floor(float(uncapped_rows) * max_share / max(1e-9, 1.0 - max_share)))
+                    max_by_ratio = int(math.floor(float(non_capped_rows) * max_share / max(1e-9, 1.0 - max_share)))
                     d_already = int(floor_used_by_diff.get(d_id, 0))
                     d_budget = min(max(0, max_by_ratio - d_already), max(0, eff_cap - selected_rows))
                     d_used = 0
@@ -1099,6 +1150,7 @@ def merge_and_validate_npz_shards(
                         chosen_by_shard.setdefault(s_idx, []).append((st, en))
                         d_used += ep_len
                         selected_rows += ep_len
+                        merged_full_eps += 1
 
                 for s_idx, (p, shard_n, l_s, hdrs) in enumerate(scanned):
                     spans = chosen_by_shard.get(s_idx)
@@ -1294,6 +1346,11 @@ def merge_and_validate_npz_shards(
         meta["single_episode_exceeded_cap"] = True
     if diff_quota_applied:
         meta["diff_quota_applied"] = True
+    if scenario_quota_applied:
+        meta["scenario_quota_applied"] = True
+        meta["scenario_row_share"] = round(float(merged_scenario_rows) / float(max(1, n_total)), 6)
+        meta["scenario_episodes"] = int(merged_scenario_eps)
+        meta["full_episodes"] = int(merged_full_eps)
     if subsystem_row_share:
         meta["subsystem_row_share"] = subsystem_row_share
     if diff_row_share:
@@ -2499,13 +2556,30 @@ def evaluate_inner_kill_switch(
 
     games_completed = int(_extract_metric(telemetry, "games_completed", 0) or 0)
     t100_raw = _extract_metric(telemetry, "t100_cities", None)
+    t100_delta_raw = _extract_metric(telemetry, "t100_cities_delta", None)
+    if t100_delta_raw is None and t100_raw is not None and t100_base_val is not None:
+        t100_delta_raw = float(t100_raw) - t100_base_val
+    t100_z: Optional[float] = None
+    if t100_delta_raw is not None:
+        t100_delta_f = float(t100_delta_raw)
+        if n_prince_cur is not None and n_prince_base is not None and math.isfinite(t100_delta_f):
+            se_c = 1.4 * math.sqrt(1.0 / float(n_prince_base) + 1.0 / float(n_prince_cur))
+            t100_z = (-t100_delta_f) / se_c
+            snapshot["t100_cities_z"] = t100_z
+
     if t100_raw is not None:
         t100_cities = float(t100_raw)
         snapshot["t100_cities"] = t100_cities
         if not math.isfinite(t100_cities):
             reasons.append("non_finite_t100_cities")
         elif (not skip_rollout) and t100_cities < effective_min_t100_cities:
-            reasons.append(f"t100_cities({t100_cities:.2f}<{effective_min_t100_cities:.2f})")
+            # Bug #32: Guard relative `effective_min_t100_cities` drops against small-n Prince noise
+            # using the same `t100_z >= min_rollout_z_score` check as `t100_cities_delta` (while still
+            # catching catastrophic 1-city collapse `< 1.75` immediately regardless of `n`!).
+            catastrophic_t100 = t100_cities < 1.75
+            if catastrophic_t100 or t100_z is None or t100_z >= thresholds.min_rollout_z_score:
+                z_suffix = f",z={t100_z:.2f}" if (t100_z is not None and not catastrophic_t100) else ""
+                reasons.append(f"t100_cities({t100_cities:.2f}<{effective_min_t100_cities:.2f}{z_suffix})")
     else:
         snapshot["t100_cities"] = None
         if games_completed > 0:
@@ -2513,17 +2587,9 @@ def evaluate_inner_kill_switch(
             if is_iter2_plus and not skip_rollout:
                 reasons.append("missing_t100_cities")
 
-    t100_delta_raw = _extract_metric(telemetry, "t100_cities_delta", None)
-    if t100_delta_raw is None and t100_raw is not None and t100_base_val is not None:
-        t100_delta_raw = float(t100_raw) - t100_base_val
     if t100_delta_raw is not None:
         t100_delta = float(t100_delta_raw)
         snapshot["t100_cities_delta"] = t100_delta
-        t100_z: Optional[float] = None
-        if n_prince_cur is not None and n_prince_base is not None and math.isfinite(t100_delta):
-            se_c = 1.4 * math.sqrt(1.0 / float(n_prince_base) + 1.0 / float(n_prince_cur))
-            t100_z = (-t100_delta) / se_c
-            snapshot["t100_cities_z"] = t100_z
         if not math.isfinite(t100_delta):
             reasons.append("non_finite_t100_cities_delta")
         elif (not skip_rollout) and t100_delta < thresholds.min_t100_cities_delta:
@@ -7156,6 +7222,24 @@ class OnlineRLLineage:
             if 0.0 < target_prince_share < 0.50
             else None
         )
+        eff_scenario_share = (
+            max(0.0, min(0.95, float(self.config.scenario_share or 0.0)))
+            if str(self.config.scenario_bank_dir or "").strip()
+            else 0.0
+        )
+        max_scenario_row_share: Optional[float] = (
+            min(0.55, max(0.15, eff_scenario_share + 0.10))
+            if eff_scenario_share > 0.0
+            else None
+        )
+
+        def _entry_scenario_decisions(entry: Mapping[str, Any]) -> Tuple[int, int]:
+            """Return `(scenario_dec, full_dec)` for a staged chunk (exact if reported, else full)."""
+            dec = max(0, int(entry.get("decisions", 0) or 0))
+            cm = entry.get("meta") or {}
+            if cm.get("scenario_decisions") is not None and cm.get("full_decisions") is not None:
+                return max(0, int(cm["scenario_decisions"] or 0)), max(0, int(cm["full_decisions"] or 0))
+            return 0, dec
 
         def _entry_diff_decisions(entry: Mapping[str, Any]) -> Tuple[int, int]:
             """Return `(prince_dec, non_prince_dec)` for a staged chunk (exact if reported, else conservative est)."""
@@ -7182,8 +7266,8 @@ class OnlineRLLineage:
         # Disk backpressure caps: never let 24-44 Spot CPU VMs dump 100+ GB of excess chunks onto
         # civ5-controller in a single poll pass. Enforce decision budget, hard staging byte cap
         # (`max_staging_bytes`), and free-disk reservation floor (`min_controller_free_bytes`).
-        if max_prince_row_share is not None:
-            poll_dec_budget_cap = max(int(poll_target_decisions * 2.2), int(poll_target_decisions) + 200000)
+        if max_prince_row_share is not None or max_scenario_row_share is not None:
+            poll_dec_budget_cap = max(int(poll_target_decisions * 2.5), int(poll_target_decisions) + 250000)
         else:
             poll_dec_budget_cap = max(int(poll_target_decisions * 1.5), int(poll_target_decisions) + 100000)
         poll_dec_claimed = [int(accumulated_decisions)]
@@ -7491,7 +7575,21 @@ class OnlineRLLineage:
         def _staged_ready_for_merge(now_ts: float) -> bool:
             if accumulated_decisions < poll_target_decisions:
                 return False
-            if max_prince_row_share is None or now_ts >= non_prince_grace_deadline:
+            if now_ts >= non_prince_grace_deadline:
+                return True
+            # Bug #33: When scenario bank is active, wait for Turn-0 full games to arrive so fast 40T
+            # scenarios never fill Iter 1 (or any iter) to 100% scenario / 0% full games!
+            if max_scenario_row_share is not None:
+                tot_sc_dec = 0
+                tot_full_dec = 0
+                for _se in staged_entries:
+                    _sd, _fd = _entry_scenario_decisions(_se)
+                    tot_sc_dec += _sd
+                    tot_full_dec += _fd
+                eff_usable_scen = tot_full_dec + min(tot_sc_dec, int(poll_target_decisions * max_scenario_row_share))
+                if eff_usable_scen < poll_target_decisions:
+                    return False
+            if max_prince_row_share is None:
                 return True
             tot_p_dec = 0
             tot_np_dec = 0
@@ -7761,14 +7859,24 @@ class OnlineRLLineage:
         selected_decisions = 0
         selected_prince_dec = 0
         selected_non_prince_dec = 0
+        selected_scen_dec = 0
+        selected_full_dec = 0
         for entry in ordered_entries:
+            done_diff = True
             if max_prince_row_share is not None:
                 eff_sel = selected_non_prince_dec + min(
                     selected_prince_dec, int(select_target_decisions * max_prince_row_share)
                 )
-                done_selecting = (eff_sel >= select_target_decisions) and bool(selected_entries)
+                done_diff = eff_sel >= select_target_decisions
             else:
-                done_selecting = (selected_decisions >= select_target_decisions) and bool(selected_entries)
+                done_diff = selected_decisions >= select_target_decisions
+            done_scen = True
+            if max_scenario_row_share is not None:
+                eff_sel_sc = selected_full_dec + min(
+                    selected_scen_dec, int(select_target_decisions * max_scenario_row_share)
+                )
+                done_scen = eff_sel_sc >= select_target_decisions
+            done_selecting = done_diff and done_scen and bool(selected_entries)
             if done_selecting:
                 excess_entries.append(entry)
                 continue
@@ -7777,6 +7885,9 @@ class OnlineRLLineage:
             _pd, _npd = _entry_diff_decisions(entry)
             selected_prince_dec += _pd
             selected_non_prince_dec += _npd
+            _sd, _fd = _entry_scenario_decisions(entry)
+            selected_scen_dec += _sd
+            selected_full_dec += _fd
 
         selected_chunks = [e["meta"] for e in selected_entries]
         selected_npz_paths = [Path(e["npz_path"]) for e in selected_entries if Path(e["npz_path"]).is_file()]
@@ -7823,6 +7934,7 @@ class OnlineRLLineage:
                 max_decisions=self.config.max_decisions_per_update,
                 max_diff_row_shares=({0: max_prince_row_share} if max_prince_row_share is not None else None),
                 min_diff_row_shares=({0: min_prince_row_share} if min_prince_row_share is not None else None),
+                max_scenario_row_share=max_scenario_row_share,
                 merge_lock_path=self.config.claims_dir / "npz_merge.lock",
             )
             cleanup_merged_controller_shards(merged_path, selected_npz_paths)
@@ -7932,7 +8044,8 @@ class OnlineRLLineage:
             elif all_t100_n > 0:
                 pooled_t100 = all_t100_sum / float(all_t100_n)
             else:
-                pooled_t100 = 0.0 if total_games > 0 else None
+                has_scen_only = any(int(cm.get("scenario_games", 0) or 0) > 0 for cm in selected_chunks)
+                pooled_t100 = None if has_scen_only else (0.0 if total_games > 0 else None)
         else:
             pooled_t100 = _weighted_mean(("t100_cities",), None)
 

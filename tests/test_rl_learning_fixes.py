@@ -2939,6 +2939,276 @@ def test_wave13_causal_scenario_bank_interleaving_and_truncated_reward_bootstrap
     assert "--scenario-share 0.35" in cmd
 
 
+def test_bug32_t100_cities_kill_switch_requires_z_score_guard_unless_catastrophic() -> None:
+    """Bug #32 regression: relative `effective_min_t100_cities` must respect `min_rollout_z_score`
+    so small-n Prince variance (wave13a iter3 n=7 z=0.83, iter4 n=14 z=1.44) never causes false
+    rollbacks, while statistically significant drops (z>=1.645) and catastrophic 1-city lockups (<1.75) still trip."""
+    # 1. Exact wave13a iter 3 (n=7, t100=2.571 vs base 3.043 n=47 -> z=0.83): MUST ADVANCE
+    ks3 = online_rl.evaluate_inner_kill_switch(
+        {
+            "games_completed": 54,
+            "cp_leak": 0,
+            "dow_rate": 0.0,
+            "bankrupt_turns_delta": -4.65,
+            "t100_cities": 2.5714,
+            "val_max_sub_kl": 0.022,
+            "policy_entropy": 0.68,
+            "prince_games": 7,
+            "baseline_prince_games": 47,
+            "prince_wr": 0.2857,
+            "baseline_prince_wr": 0.3617,
+        },
+        iteration=3,
+        baseline_t100_cities=3.0426,
+    )
+    assert not ks3.tripped, f"Small-n z=0.83 noise must NOT rollback: {ks3.reasons}"
+
+    # 2. Exact wave13a iter 4 (n=14, t100=2.429 vs base 3.043 n=47 -> z=1.44): MUST ADVANCE
+    ks4 = online_rl.evaluate_inner_kill_switch(
+        {
+            "games_completed": 38,
+            "cp_leak": 0,
+            "dow_rate": 0.026,
+            "bankrupt_turns_delta": 0.32,
+            "t100_cities": 2.4286,
+            "val_max_sub_kl": 0.011,
+            "policy_entropy": 0.67,
+            "prince_games": 14,
+            "baseline_prince_games": 47,
+            "prince_wr": 0.5714,
+            "baseline_prince_wr": 0.3617,
+        },
+        iteration=4,
+        baseline_t100_cities=3.0426,
+    )
+    assert not ks4.tripped, f"Small-n z=1.44 noise must NOT rollback: {ks4.reasons}"
+
+    # 3. Genuine statistically significant drop (n=25, t100=2.20 vs base 3.043 -> z=2.43 >= 1.645): MUST ROLLBACK
+    ks_sig = online_rl.evaluate_inner_kill_switch(
+        {
+            "games_completed": 60,
+            "cp_leak": 0,
+            "dow_rate": 0.02,
+            "bankrupt_turns_delta": 0.0,
+            "t100_cities": 2.20,
+            "val_max_sub_kl": 0.02,
+            "policy_entropy": 0.68,
+            "prince_games": 25,
+            "baseline_prince_games": 47,
+        },
+        iteration=4,
+        baseline_t100_cities=3.0426,
+    )
+    assert ks_sig.tripped and any("t100_cities" in r for r in ks_sig.reasons)
+
+    # 4. Catastrophic 1-city lockup (< 1.75) even at small n=5: MUST ROLLBACK IMMEDIATELY
+    ks_cat = online_rl.evaluate_inner_kill_switch(
+        {
+            "games_completed": 30,
+            "cp_leak": 0,
+            "dow_rate": 0.0,
+            "bankrupt_turns_delta": 0.0,
+            "t100_cities": 1.50,
+            "val_max_sub_kl": 0.02,
+            "policy_entropy": 0.68,
+            "prince_games": 5,
+            "baseline_prince_games": 47,
+        },
+        iteration=4,
+        baseline_t100_cities=3.0426,
+    )
+    assert ks_cat.tripped and any("t100_cities" in r for r in ks_cat.reasons)
+
+
+def test_bug33_scenario_bank_baseline_isolation_and_causal_merge_quota(tmp_path: Path) -> None:
+    """Bug #33 regression: 40T scenario episodes must NEVER poison Turn-0 full-game baselines
+    (t100_cities, t200_sci, bankrupt_turns, prince_wr), and merge_and_validate_npz_shards must
+    causally cap scenario rows (turn[ep_start] > 0) while preserving full games and Prince floor."""
+    import fc_online_actor_worker as worker
+
+    # 1. Baseline telemetry isolation: mix 20 truncated 40T scenarios (t200_sci=0, bankrupt=3) with 4 full games
+    games = [
+        {
+            "rc": 0, "cp_leak": 0, "difficulty": "king", "map": "Pangaea.lua",
+            "is_scenario": True, "official_win": False, "seat_dows": 0,
+            "bankrupt_turns": 3.0, "t100_cities": 2.0, "alive_t100": True, "t200_sci": 0.0, "end_turn": 120,
+        }
+        for _ in range(20)
+    ] + [
+        {
+            "rc": 0, "cp_leak": 0, "difficulty": "prince", "map": "Archipelago.lua",
+            "is_scenario": False, "official_win": True, "seat_dows": 0,
+            "bankrupt_turns": 30.0, "t100_cities": 3.5, "alive_t100": True, "t200_sci": 160.0, "end_turn": 300,
+        },
+        {
+            "rc": 0, "cp_leak": 0, "difficulty": "king", "map": "Pangaea.lua",
+            "is_scenario": False, "official_win": False, "seat_dows": 0,
+            "bankrupt_turns": 34.0, "t100_cities": 3.0, "alive_t100": True, "t200_sci": 140.0, "end_turn": 280,
+        },
+    ]
+    tel = worker.aggregate_telemetry(games, rl_batch_path="", decisions=1000, engine_profile="v26_space_conv_r6")
+    assert tel["scenario_games"] == 20 and tel["full_games"] == 2
+    assert tel["rolling_t200_sci"] == pytest.approx(150.0), f"Scenarios poisoned t200_sci: {tel['rolling_t200_sci']}"
+    assert tel["bankrupt_turns"] == pytest.approx(32.0), f"Scenarios poisoned bankrupt_turns: {tel['bankrupt_turns']}"
+    assert tel["t100_cities"] == pytest.approx(3.5)
+    assert tel["prince_wr"] == pytest.approx(1.0) and tel["prince_n"] == 1
+
+    # Scenario-only chunk reports n=0 for full-game baselines so pooling skips it cleanly
+    tel_sc_only = worker.aggregate_telemetry(games[:10], rl_batch_path="", decisions=500, engine_profile="v26_space_conv_r6")
+    assert tel_sc_only["scenario_games"] == 10 and tel_sc_only["full_games"] == 0
+    assert tel_sc_only["t200_sci_n"] == 0 and tel_sc_only["bankrupt_turns_n"] == 0 and tel_sc_only["all_t100_n"] == 0
+
+    # 2. Strictly causal merge-time scenario quota (turn[ep_start] > 0) + Prince floor
+    def _write_shard(path: Path, eps_spec: list[tuple[int, int, int, int]]) -> None:
+        # eps_spec: list of (ep_id, diff_id, start_turn, n_rows)
+        ep_ids, diff_ids, turns, dec_ids, dones, sub_ids = [], [], [], [], [], []
+        for eid, did, t0, n_r in eps_spec:
+            ep_ids.append(np.full(n_r, eid, dtype=np.int64))
+            diff_ids.append(np.full(n_r, did, dtype=np.int64))
+            turns.append(np.arange(t0, t0 + n_r, dtype=np.int32))
+            dec_ids.append(np.arange(eid * 10000, eid * 10000 + n_r, dtype=np.int64))
+            d = np.zeros(n_r, dtype=np.bool_)
+            d[-1] = (t0 == 0)
+            dones.append(d)
+            sub_ids.append(np.full(n_r, 11, dtype=np.int32))
+        np.savez(
+            path,
+            episode_id=np.concatenate(ep_ids),
+            diff_id=np.concatenate(diff_ids),
+            turn=np.concatenate(turns),
+            decision_id=np.concatenate(dec_ids),
+            done=np.concatenate(dones),
+            sub_id=np.concatenate(sub_ids),
+        )
+
+    s_scen = tmp_path / "shard_scen.npz"
+    s_full = tmp_path / "shard_full.npz"
+    # 10 scenario episodes (100 rows each = 1000 rows, turn starts at 80) put FIRST
+    _write_shard(s_scen, [(100 + i, 1, 80, 100) for i in range(10)])
+    # 3 Prince full eps (100 rows each) + 8 King full eps (100 rows each)
+    _write_shard(s_full, [(200 + i, 0, 0, 100) for i in range(3)] + [(300 + i, 1, 0, 100) for i in range(8)])
+
+    out_npz = tmp_path / "merged.npz"
+    meta = online_rl.merge_and_validate_npz_shards(
+        [s_scen, s_full],
+        out_npz,
+        observed_cp_leak=0,
+        max_decisions=1000,
+        max_diff_row_shares={0: 0.33},
+        min_diff_row_shares={0: 0.15},
+        max_scenario_row_share=0.45,
+    )
+    assert meta["scenario_quota_applied"] is True
+    assert 0.35 <= meta["scenario_row_share"] <= 0.45, f"Scenario share out of bounds: {meta}"
+    assert meta["diff_row_share"]["prince"] >= 0.15
+    assert meta["full_episodes"] >= 5 and meta["scenario_episodes"] == 4
+    assert meta["false_terminal_flags"] == 0
+
+
+def test_bug34_vram_safe_bptt_world_checkpoint_and_chunked_score_actions_exact_parity() -> None:
+    """Bug #34 regression: <=28 GiB GPUs (e.g. L4 22 GB) enable checkpoint_world + chunked score_actions
+    with 100% mathematically identical forward logits and backward gradients across world_blocks, mem_gru,
+    and action_head (preventing L4 OOM on single oversized L=192 8-turn chunks)."""
+    import torch
+    import fc_real_bnw_rl as bnw_rl
+    from civ_ai.civ5.models.pure_civformer import PureCivFormer
+
+    cfg_l4 = bnw_rl.resolve_vram_checkpoint_config(22.03, bptt_len=8)
+    assert cfg_l4["checkpoint_world"] is True
+    assert cfg_l4["max_score_rows"][192] == 256
+    cfg_a100 = bnw_rl.resolve_vram_checkpoint_config(40.0, bptt_len=8)
+    assert cfg_a100["checkpoint_world"] is False and cfg_a100["max_score_rows"] == {}
+
+    torch.manual_seed(1337)
+    from civ_ai.civ5.training import pure_civformer_bc as bm
+    model_ref = PureCivFormer(world_layers=1, action_layers=1, n_plans=10)
+    model_ckpt = PureCivFormer(world_layers=1, action_layers=1, n_plans=10)
+    model_ckpt.load_state_dict(model_ref.state_dict())
+    model_ref.train()
+    model_ckpt.train()
+
+    n_dec = 10
+    l_w = 64
+    k_c = 8
+    d_w_in = bm.D_WORLD_IN
+    d_a_in = bm.D_ACT_IN
+    d_c_in = bm.D_CAND_IN
+    d_mem = model_ref.d_mem
+    wf = torch.randn(n_dec, l_w, d_w_in)
+    wt = torch.randint(0, 6, (n_dec, l_w), dtype=torch.uint8)
+    wm = torch.zeros(n_dec, l_w, dtype=torch.bool)
+    wm[:, :12] = True
+    wqr = torch.randint(0, 10, (n_dec, l_w, 2), dtype=torch.int16)
+    wrel_p = torch.zeros(n_dec, (l_w * l_w + 3) // 4, dtype=torch.uint8)
+    mp = torch.randn(n_dec, d_mem) * 0.1
+    af = torch.randn(n_dec, d_a_in)
+    aqr = torch.randint(0, 10, (n_dec, 2), dtype=torch.int16)
+    sid = torch.randint(0, 15, (n_dec,), dtype=torch.int64)
+    cf = torch.randn(n_dec, k_c, d_c_in)
+    cv = torch.randint(0, 16, (n_dec, k_c), dtype=torch.int64)
+    cp = torch.randint(0, 12, (n_dec, k_c), dtype=torch.int64)
+    cr = torch.randint(-3, 4, (n_dec, k_c, 2), dtype=torch.int16)
+    cm = torch.ones(n_dec, k_c, dtype=torch.bool)
+
+    ep_ids = np.ones(n_dec, dtype=np.int64)
+    turns = np.array([1, 1, 2, 2, 3, 3, 4, 4, 5, 5], dtype=np.int64)
+    chunks = bnw_rl.build_recurrent_turn_chunks(ep_ids, turns, np.arange(n_dec, dtype=np.int64), bptt_len=4, burn_in=1)
+    cids = np.arange(chunks["n_chunks"], dtype=np.int64)
+
+    def _unpack_dummy(packed, l_w_arg: int = 64):
+        return torch.zeros((packed.shape[0], l_w_arg, l_w_arg), dtype=torch.long)
+
+    def _no_amp(_dev, _bf16):
+        import contextlib
+        return contextlib.nullcontext()
+
+    out_ref = bnw_rl.unroll_bptt_chunk_minibatch(
+        model_ref, chunks, cids,
+        wf=wf, wt=wt, wm=wm, wqr=wqr, wrel_p=wrel_p, mp=mp,
+        plan_probs_override_t=None, map_w=64, dev=torch.device("cpu"),
+        use_bf16=False, freeze_backbone=False,
+        unpack_rel_fn=_unpack_dummy, autocast_ctx_fn=_no_amp,
+        l_stored=l_w, checkpoint_world=False,
+    )
+    idx_r = out_ref["idx"]
+    lg_ref = bnw_rl.score_actions_vram_safe(
+        model_ref, out_ref["H_w"], wm[idx_r], wqr[idx_r], af[idx_r], aqr[idx_r], sid[idx_r],
+        cf[idx_r], cv[idx_r], cp[idx_r], cr[idx_r], cm[idx_r],
+        map_w=64, use_sdpa=True, max_chunk_rows=0,
+    )
+    loss_ref = (lg_ref ** 2).mean() + 0.1 * (out_ref["mem_n"] ** 2).mean()
+    loss_ref.backward()
+
+    out_ck = bnw_rl.unroll_bptt_chunk_minibatch(
+        model_ckpt, chunks, cids,
+        wf=wf, wt=wt, wm=wm, wqr=wqr, wrel_p=wrel_p, mp=mp,
+        plan_probs_override_t=None, map_w=64, dev=torch.device("cpu"),
+        use_bf16=False, freeze_backbone=False,
+        unpack_rel_fn=_unpack_dummy, autocast_ctx_fn=_no_amp,
+        l_stored=l_w, checkpoint_world=True,
+    )
+    idx_c = out_ck["idx"]
+    lg_ck = bnw_rl.score_actions_vram_safe(
+        model_ckpt, out_ck["H_w"], wm[idx_c], wqr[idx_c], af[idx_c], aqr[idx_c], sid[idx_c],
+        cf[idx_c], cv[idx_c], cp[idx_c], cr[idx_c], cm[idx_c],
+        map_w=64, use_sdpa=True, max_chunk_rows=3, use_checkpoint=True,
+    )
+    loss_ck = (lg_ck ** 2).mean() + 0.1 * (out_ck["mem_n"] ** 2).mean()
+    loss_ck.backward()
+
+    assert torch.allclose(lg_ref, lg_ck, atol=1e-5, rtol=1e-5), f"Max logit diff: {(lg_ref - lg_ck).abs().max()}"
+    checked_params = 0
+    for (n1, p1), (n2, p2) in zip(model_ref.named_parameters(), model_ckpt.named_parameters()):
+        assert n1 == n2
+        if p1.grad is not None:
+            assert p2.grad is not None, f"Missing grad for {n2}"
+            max_gd = float((p1.grad - p2.grad).abs().max().item())
+            assert max_gd < 1e-5, f"Grad mismatch on {n1}: max_diff={max_gd}"
+            checked_params += 1
+    assert checked_params >= 20
+
+
+
 
 
 

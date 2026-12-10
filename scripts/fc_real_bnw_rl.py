@@ -1867,6 +1867,83 @@ def resolve_bptt_bucket_target_scales(
     return None
 
 
+def resolve_vram_checkpoint_config(
+    total_vram_gb: Optional[float],
+    bptt_len: int,
+) -> Dict[str, Any]:
+    """Return VRAM-safe activation checkpointing & score_actions chunking config for <=28 GiB GPUs (Bug #34).
+
+    On 22 GiB L4 GPUs with `bptt_len > 1`, a single late-game 8-turn `L=192` chunk can hold 1,000-1,500
+    decisions (unsplittable across minibatches without breaking BPTT). Checkpointing `encode_world` per
+    turn-phase and chunking `score_actions` into <=256-row checkpointed slices preserves 100% mathematically
+    identical forward logits and backward gradients while cutting peak VRAM from >22 GiB to <8 GiB.
+    """
+    if total_vram_gb is not None and float(total_vram_gb) < 28.0:
+        return {
+            "checkpoint_world": bool(int(bptt_len) > 1),
+            "max_score_rows": {64: 512, 96: 512, 128: 384, 192: 256},
+        }
+    return {"checkpoint_world": False, "max_score_rows": {}}
+
+
+def score_actions_vram_safe(
+    model: Any,
+    H_w: Any,
+    wm: Any,
+    wqr: Any,
+    af: Any,
+    aqr: Any,
+    sid: Any,
+    cf: Any,
+    cv: Any,
+    cp: Any,
+    cr: Any,
+    cm: Any,
+    *,
+    map_w: int,
+    use_sdpa: bool = True,
+    max_chunk_rows: int = 0,
+    use_checkpoint: bool = True,
+) -> Any:
+    """Evaluate `model.score_actions` with optional checkpointed row chunking (100% exact logits & grads)."""
+    import torch
+
+    n_rows = int(H_w.shape[0])
+    cap = int(max_chunk_rows or 0)
+    if cap <= 0 or n_rows <= cap:
+        return model.score_actions(
+            H_w, wm, wqr, af, aqr, sid, cf, cv, cp, cr, cm, map_w=map_w, use_sdpa=use_sdpa,
+        )
+
+    use_ckpt = bool(use_checkpoint) and torch.is_grad_enabled()
+    outs: List[Any] = []
+    for s in range(0, n_rows, cap):
+        e = min(n_rows, s + cap)
+        if use_ckpt:
+            def _score_slice(
+                hw_s, wm_s, wqr_s, af_s, aqr_s, sid_s, cf_s, cv_s, cp_s, cr_s, cm_s
+            ):
+                return model.score_actions(
+                    hw_s, wm_s, wqr_s, af_s, aqr_s, sid_s, cf_s, cv_s, cp_s, cr_s, cm_s,
+                    map_w=map_w, use_sdpa=use_sdpa,
+                )
+
+            lg_s = torch.utils.checkpoint.checkpoint(
+                _score_slice,
+                H_w[s:e], wm[s:e], wqr[s:e], af[s:e], aqr[s:e], sid[s:e],
+                cf[s:e], cv[s:e], cp[s:e], cr[s:e], cm[s:e],
+                use_reentrant=False,
+            )
+        else:
+            lg_s = model.score_actions(
+                H_w[s:e], wm[s:e], wqr[s:e], af[s:e], aqr[s:e], sid[s:e],
+                cf[s:e], cv[s:e], cp[s:e], cr[s:e], cm[s:e],
+                map_w=map_w, use_sdpa=use_sdpa,
+            )
+        outs.append(lg_s)
+    return torch.cat(outs, dim=0)
+
+
 def build_length_bucketed_bptt_minibatches(
     chunk_active_dec_counts: Any,
     chunk_buckets: Optional[np.ndarray],
@@ -4493,6 +4570,7 @@ def unroll_bptt_chunk_minibatch(
     autocast_ctx_fn: Any,
     world_len: Optional[Any] = None,
     l_stored: Optional[int] = None,
+    checkpoint_world: bool = False,
 ) -> Dict[str, Any]:
     """Unroll an R2D2-style contiguous chunk minibatch across `burn_in + bptt_len` turns.
 
@@ -4829,6 +4907,49 @@ def unroll_bptt_chunk_minibatch(
                             plan_probs_override=p_ppo,
                             use_sdpa=True,
                         )
+                    p_pma = getattr(model, "_last_pma_summary", None)
+                    p_plan_lg = getattr(model, "_last_plan_logits", None)
+                elif bool(checkpoint_world) and torch.is_grad_enabled():
+                    # Bug #34: Activation-checkpoint encode_world per turn-phase on <=28 GiB GPUs (e.g. L4)
+                    # so single oversized L=192 8-turn chunks (~1400+ rows) never exceed 22 GiB VRAM.
+                    wf_s = wf.index_select(0, p_dec_t)[:, :l_active_mb]
+                    wt_s = wt.index_select(0, p_dec_t)[:, :l_active_mb]
+                    wm_s = wm.index_select(0, p_dec_t)[:, :l_active_mb]
+                    wqr_s = wqr.index_select(0, p_dec_t)[:, :l_active_mb]
+                    has_ppo = p_ppo is not None
+                    pma_box: List[Any] = [None, None]
+
+                    def _enc_world_ckpt(wf_i, wt_i, wm_i, wqr_i, wrel_i, mem_i, *opt_ppo):
+                        ppo_i = opt_ppo[0] if opt_ppo else None
+                        hw_i, mn_i, _ = model.encode_world(
+                            wf_i, wt_i, wm_i, wqr_i,
+                            world_rel=wrel_i,
+                            mem_prev=mem_i,
+                            map_w=map_w,
+                            plan_probs_override=ppo_i,
+                            use_sdpa=True,
+                        )
+                        pma_i = getattr(model, "_last_pma_summary", None)
+                        plg_i = getattr(model, "_last_plan_logits", None)
+                        pma_box[0] = pma_i is not None
+                        pma_box[1] = plg_i is not None
+                        ret_t = [hw_i, mn_i]
+                        if pma_i is not None:
+                            ret_t.append(pma_i)
+                        if plg_i is not None:
+                            ret_t.append(plg_i)
+                        return tuple(ret_t)
+
+                    ckpt_args = (wf_s, wt_s, wm_s, wqr_s, p_wrel, p_mem_in, p_ppo) if has_ppo else (wf_s, wt_s, wm_s, wqr_s, p_wrel, p_mem_in)
+                    ckpt_out = torch.utils.checkpoint.checkpoint(
+                        _enc_world_ckpt, *ckpt_args, use_reentrant=False
+                    )
+                    p_hw, p_mn = ckpt_out[0], ckpt_out[1]
+                    c_pos = 2
+                    p_pma = ckpt_out[c_pos] if pma_box[0] else None
+                    if pma_box[0]:
+                        c_pos += 1
+                    p_plan_lg = ckpt_out[c_pos] if pma_box[1] else None
                 else:
                     p_hw, p_mn, _ = model.encode_world(
                         wf.index_select(0, p_dec_t)[:, :l_active_mb],
@@ -4841,12 +4962,14 @@ def unroll_bptt_chunk_minibatch(
                         plan_probs_override=p_ppo,
                         use_sdpa=True,
                     )
+                    p_pma = getattr(model, "_last_pma_summary", None)
+                    p_plan_lg = getattr(model, "_last_plan_logits", None)
             dec_idx_list.append(p_dec_t)
             h_w_list.append(p_hw)
             mem_n_list.append(p_mn)
             mem_in_list.append(p_mem_in)
-            pma_list.append(getattr(model, "_last_pma_summary", None))
-            plan_lg_list.append(getattr(model, "_last_plan_logits", None))
+            pma_list.append(p_pma)
+            plan_lg_list.append(p_plan_lg)
             return p_hw, p_mn, p_mem_in
 
         # Phase 1: pre-reencode decisions with M_{t-1}
@@ -5839,12 +5962,25 @@ def cmd_train(args: argparse.Namespace) -> int:
         )
 
     bptt_bucket_scales: Optional[Dict[int, float]] = None
-    if dev.type == "cuda" and bptt_len > 1:
+    vram_ckpt_cfg: Dict[str, Any] = {"checkpoint_world": False, "max_score_rows": {}}
+    if dev.type == "cuda":
         try:
             _gpu_vram_gb = float(torch.cuda.get_device_properties(dev).total_memory) / float(1024 ** 3)
-            bptt_bucket_scales = resolve_bptt_bucket_target_scales(_gpu_vram_gb, bptt_len)
+            if bptt_len > 1:
+                bptt_bucket_scales = resolve_bptt_bucket_target_scales(_gpu_vram_gb, bptt_len)
+            vram_ckpt_cfg = resolve_vram_checkpoint_config(_gpu_vram_gb, bptt_len)
+            if vram_ckpt_cfg.get("checkpoint_world") or vram_ckpt_cfg.get("max_score_rows"):
+                print(
+                    f"[bnw-rl-train] VRAM-safe checkpointing enabled (gpu_vram_gb={_gpu_vram_gb:.2f}, "
+                    f"checkpoint_world={vram_ckpt_cfg['checkpoint_world']}, "
+                    f"max_score_rows={vram_ckpt_cfg['max_score_rows']})",
+                    flush=True,
+                )
         except Exception:
             bptt_bucket_scales = None
+            vram_ckpt_cfg = {"checkpoint_world": False, "max_score_rows": {}}
+    bptt_checkpoint_world = bool(vram_ckpt_cfg.get("checkpoint_world", False))
+    vram_max_score_rows: Dict[int, int] = dict(vram_ckpt_cfg.get("max_score_rows") or {})
 
     t0 = time.perf_counter()
     model.train()
@@ -5922,6 +6058,7 @@ def cmd_train(args: argparse.Namespace) -> int:
                         autocast_ctx_fn=_autocast_ctx,
                         world_len=world_len_t,
                         l_stored=l_world_stored,
+                        checkpoint_world=bptt_checkpoint_world,
                     )
                     idx = bptt_out["idx"]
                     H_w = bptt_out["H_w"]
@@ -5932,10 +6069,15 @@ def cmd_train(args: argparse.Namespace) -> int:
                     acc["mem_drift_sum"] += float(bptt_out["mem_drift_sum"])
                     acc["mem_drift_cnt"] += int(bptt_out["mem_drift_cnt"])
                     cum_optimizer_samples += int(idx.shape[0])
+                    _score_cap = int(vram_max_score_rows.get(l_mb, 0) or 0)
                     with _autocast_ctx(dev, use_bf16):
-                        lg = model.score_actions(
+                        lg = score_actions_vram_safe(
+                            model,
                             H_w, wm[idx, :l_mb], wqr[idx, :l_mb], af[idx], aqr[idx], sid[idx],
-                            cf[idx], cv[idx], cp[idx], cr[idx], cm[idx], map_w=map_w, use_sdpa=True,
+                            cf[idx], cv[idx], cp[idx], cr[idx], cm[idx],
+                            map_w=map_w, use_sdpa=True,
+                            max_chunk_rows=_score_cap,
+                            use_checkpoint=True,
                         )
                         cr_out = model.compute_critic_and_aux(
                             H_w, wm[idx, :l_mb], mem_n,
@@ -6611,10 +6753,15 @@ def cmd_train(args: argparse.Namespace) -> int:
                     v_plan_logits = v_bptt_out["plan_logits"]
                     v_ws_pma = v_bptt_out["ws_pma"]
                     l_mb = int(v_bptt_out["l_world"])
+                    _val_score_cap = int(vram_max_score_rows.get(l_mb, 0) or 0)
                     with _autocast_ctx(dev, use_bf16):
-                        lg = model.score_actions(
+                        lg = score_actions_vram_safe(
+                            model,
                             H_w, wm[vidx, :l_mb], wqr[vidx, :l_mb], af[vidx], aqr[vidx], sid[vidx],
-                            cf[vidx], cv[vidx], cp[vidx], cr[vidx], cm[vidx], map_w=map_w, use_sdpa=True,
+                            cf[vidx], cv[vidx], cp[vidx], cr[vidx], cm[vidx],
+                            map_w=map_w, use_sdpa=True,
+                            max_chunk_rows=_val_score_cap,
+                            use_checkpoint=False,
                         )
                         cr_out = model.compute_critic_and_aux(
                             H_w, wm[vidx, :l_mb], mem_n, rl_critic_only=True,

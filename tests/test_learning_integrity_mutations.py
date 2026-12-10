@@ -1580,6 +1580,85 @@ def test_mutation_bug28_lag1_pending_chunks_deadlock_worker_without_lagged_evict
     assert res_fix["remaining_chunks"] < 8 and res_fix["lagged_evicted"] == 8
 
 
+def test_mutation_bug32_unguarded_t100_cities_false_rollback_vs_z_guarded() -> None:
+    """Mutation test (Bug #32): unguarded `t100_cities < baseline - 0.35` falsely rolls back
+    small-n Prince noise (wave13a iter3 n=7, t100=2.57 vs 3.04, z=0.83), whereas the z-guarded
+    kill-switch advances on z<1.645 noise and still trips on statistically significant drops."""
+    import fc_online_rl as online_rl
+
+    tel_noise = {
+        "games_completed": 54,
+        "cp_leak": 0,
+        "dow_rate": 0.0,
+        "bankrupt_turns_delta": -4.65,
+        "t100_cities": 2.5714,
+        "val_max_sub_kl": 0.022,
+        "policy_entropy": 0.68,
+        "prince_games": 7,
+        "baseline_prince_games": 47,
+    }
+    # Mutation: dropping n_prince_games (bypassing z-score guard) reproduces the Bug #32 false rollback!
+    tel_mut = {k: v for k, v in tel_noise.items() if k not in ("prince_games", "baseline_prince_games")}
+    ks_mut = online_rl.evaluate_inner_kill_switch(tel_mut, iteration=3, baseline_t100_cities=3.0426)
+    assert ks_mut.tripped, "Mutation sanity: unguarded relative t100_cities check falsely trips on 2.57<2.69"
+
+    ks_fix = online_rl.evaluate_inner_kill_switch(tel_noise, iteration=3, baseline_t100_cities=3.0426)
+    assert not ks_fix.tripped, f"Fixed z-guarded kill-switch must not rollback on z=0.83 noise: {ks_fix.reasons}"
+
+
+def test_mutation_bug33_uncapped_scenario_flood_vs_causal_scenario_quota(tmp_path: Path) -> None:
+    """Mutation test (Bug #33): without `max_scenario_row_share`, fast 40T scenario shards flood
+    100% of the merged batch (reproducing wave13b iter 1), whereas causal turn[0]>0 quota caps
+    scenarios <= 0.45 and preserves Turn-0 full games + Prince floor."""
+    import numpy as np
+    import fc_online_rl as online_rl
+
+    def _mk(p: Path, specs: list[tuple[int, int, int, int]]) -> None:
+        np.savez(
+            p,
+            episode_id=np.concatenate([np.full(n, e, dtype=np.int64) for e, _, _, n in specs]),
+            diff_id=np.concatenate([np.full(n, d, dtype=np.int64) for _, d, _, n in specs]),
+            turn=np.concatenate([np.arange(t0, t0 + n, dtype=np.int32) for _, _, t0, n in specs]),
+            decision_id=np.concatenate([np.arange(e * 10000, e * 10000 + n, dtype=np.int64) for e, _, _, n in specs]),
+            done=np.concatenate([
+                np.array([False] * (n - 1) + [t0 == 0], dtype=np.bool_) for _, _, t0, n in specs
+            ]),
+            sub_id=np.concatenate([np.full(n, 11, dtype=np.int32) for _, _, _, n in specs]),
+        )
+
+    s_sc = tmp_path / "sc.npz"
+    s_fu = tmp_path / "fu.npz"
+    _mk(s_sc, [(10 + i, 1, 75, 100) for i in range(12)])
+    _mk(s_fu, [(50 + i, 0, 0, 100) for i in range(3)] + [(70 + i, 1, 0, 100) for i in range(8)])
+
+    # Mutation: max_scenario_row_share=None -> fast scenarios crowd out ALL full King games
+    out_mut = tmp_path / "mut.npz"
+    online_rl.merge_and_validate_npz_shards(
+        [s_sc, s_fu], out_mut, observed_cp_leak=0, max_decisions=1000, max_diff_row_shares={0: 0.33}
+    )
+    with np.load(out_mut) as zm:
+        t_mut = zm["turn"]
+        ep_mut = zm["episode_id"]
+        starts = np.concatenate([[0], np.where(ep_mut[1:] != ep_mut[:-1])[0] + 1])
+        scen_frac_mut = float(np.mean(t_mut[starts] > 0))
+    assert scen_frac_mut == pytest.approx(1.0), f"Mutation sanity: expected 100% scenario flood, got {scen_frac_mut}"
+
+    # Fixed: max_scenario_row_share=0.45 -> strictly bounded <= 0.45 with full games + Prince floor!
+    out_fix = tmp_path / "fix.npz"
+    meta_fix = online_rl.merge_and_validate_npz_shards(
+        [s_sc, s_fu],
+        out_fix,
+        observed_cp_leak=0,
+        max_decisions=1000,
+        max_diff_row_shares={0: 0.33},
+        min_diff_row_shares={0: 0.15},
+        max_scenario_row_share=0.45,
+    )
+    assert meta_fix["scenario_row_share"] <= 0.45
+    assert meta_fix["full_episodes"] >= 5 and meta_fix["diff_row_share"]["prince"] >= 0.15
+
+
+
 
 
 
