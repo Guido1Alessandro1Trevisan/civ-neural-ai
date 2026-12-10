@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+"""Deterministic Cloud Research Director Supervisor for civ5-controller.
+
+Runs independently of any laptop or interactive tmux session (intended for OS cron
+every 10-15 minutes with exclusive flock). Responsibilities:
+  1. Single-director mutual exclusion via `flock` (`runs/director_supervisor.lock`).
+  2. Budget safety: refuses to dispatch research turns if `runs/BUDGET_HALT.lock` exists.
+  3. Structured trigger detection (zero spinner scraping):
+     - Newly finished / halted / quarantined online RL waves (`runs/online_rl/*/manifest.json`)
+     - Newly logged open bugs in `runs/scientific_registry.db`
+     - Idle fleet with remaining budget (no active training wave)
+     - Periodic rotating 8-surface adversarial audit (every `--audit-interval-hours`)
+  4. Authorized multi-provider CLI failover (`agy` -> `claude` -> `codex`) with bounded
+     timeouts, persistent state (`runs/director_state.json`), and safe fallback if all
+     providers are unavailable (never disrupts running validated training or infra guard).
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import fcntl
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fc_lab_coord import list_active_claims, write_json_atomic  # noqa: E402
+
+_DETECTED_REPO_ROOT = Path(__file__).resolve().parent.parent
+_CONTROLLER_FALLBACK_ROOT = Path("/home/guido/civ")
+REPO_ROOT = (
+    _DETECTED_REPO_ROOT
+    if (_DETECTED_REPO_ROOT / "scripts").is_dir()
+    else (_CONTROLLER_FALLBACK_ROOT if _CONTROLLER_FALLBACK_ROOT.is_dir() else _DETECTED_REPO_ROOT)
+)
+
+ROTATING_AUDIT_SURFACES: Tuple[str, ...] = (
+    "RL mathematics (PPO/CISPO/GRPO, GAE, importance sampling, discounting, losses)",
+    "Neural architecture (dead heads, gradient starvation, feature scaling, BPTT memory)",
+    "Observation integrity (stale caches, coordinates, threat features, Fog-of-War leakage)",
+    "Action-space integrity (missing legal actions, queue lock-ins, phantom moves, truncation)",
+    "Reward integrity (missing events, credit timing, shaping dominance, reward hacking)",
+    "Engine integrity (vanilla BNW parity, combat mechanics, production, diplomacy, resources)",
+    "Distributed infrastructure (data loss, compression, worker stalls, quotas, storage)",
+    "Scientific validity (paired controls, pooled metrics, holdout discipline, selection bias)",
+)
+
+PROVIDER_FAILURE_MARKERS: Tuple[str, ...] = (
+    "individual quota reached",
+    "quota exceeded",
+    "rate limit exceeded",
+    "too many requests",
+    "authentication required",
+    "not logged in",
+    "please log in",
+    "invalid api key",
+)
+
+DEFAULT_PROVIDERS: Tuple[str, ...] = ("agy", "claude", "codex")
+
+
+@dataclasses.dataclass
+class DirectorConfig:
+    repo_dir: Path = REPO_ROOT
+    runs_dir: Optional[Path] = None
+    registry_db: Optional[Path] = None
+    handoff_path: Optional[Path] = None
+    state_path: Optional[Path] = None
+    lock_path: Optional[Path] = None
+    logs_dir: Optional[Path] = None
+    budget_halt_lock_path: Optional[Path] = None
+    budget_state_path: Optional[Path] = None
+    providers: Tuple[str, ...] = DEFAULT_PROVIDERS
+    turn_timeout_sec: int = 1800
+    audit_interval_hours: float = 4.0
+    active_manifest_stale_sec: float = 2700.0
+    max_finished_age_hours: float = 24.0
+    min_dispatch_cooldown_sec: float = 600.0
+
+    def __post_init__(self) -> None:
+        self.runs_dir = self.runs_dir or (self.repo_dir / "runs")
+        self.registry_db = self.registry_db or (self.runs_dir / "scientific_registry.db")
+        self.handoff_path = self.handoff_path or (self.runs_dir / "HANDOFF.md")
+        self.state_path = self.state_path or (self.runs_dir / "director_state.json")
+        self.lock_path = self.lock_path or (self.runs_dir / "director_supervisor.lock")
+        self.logs_dir = self.logs_dir or (self.runs_dir / "director_logs")
+        self.budget_halt_lock_path = self.budget_halt_lock_path or (self.runs_dir / "BUDGET_HALT.lock")
+        self.budget_state_path = self.budget_state_path or (self.runs_dir / "budget_state.json")
+
+
+def _load_json(path: Path) -> Dict[str, Any]:
+    try:
+        if path.is_file():
+            obj = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(obj, dict):
+                return obj
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {}
+
+
+def scan_online_rl_waves(
+    runs_dir: Path,
+    *,
+    now_ts: float,
+    stale_sec: float = 2700.0,
+    max_finished_age_hours: float = 24.0,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Return `(active_waves, finished_waves)` from `runs/online_rl/*/manifest.json`."""
+    active: List[Dict[str, Any]] = []
+    finished: List[Dict[str, Any]] = []
+    rl_root = runs_dir / "online_rl"
+    if not rl_root.is_dir():
+        return active, finished
+    claims = list_active_claims(runs_dir / "claims", now_ts=now_ts, purge_expired=False)
+    active_claim_text = " ".join(
+        f"{c.get('owner', '')} {c.get('note', '')}" for c in claims.values() if isinstance(c, Mapping)
+    )
+    for mp in sorted(rl_root.glob("*/manifest.json")):
+        m = _load_json(mp)
+        if not m:
+            continue
+        lid = str(m.get("lineage_id") or mp.parent.name)
+        status = str(m.get("status") or "unknown").lower()
+        it = int(m.get("iteration") or 0)
+        acc = int(m.get("accepted_steps") or 0)
+        rb = int(m.get("rollbacks") or 0)
+        spend = round(float(m.get("session_spend_usd") or 0.0), 2)
+        try:
+            mtime = mp.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        rec = {
+            "lineage_id": lid,
+            "status": status,
+            "iteration": it,
+            "accepted_steps": acc,
+            "rollbacks": rb,
+            "spend_usd": spend,
+            "halt_reason": str(m.get("halt_reason") or ""),
+            "engine_sha256": str(m.get("engine_sha256") or "")[:16],
+            "manifest_path": str(mp),
+            "sig": f"{lid}:{status}:{it}:{acc}",
+            "age_sec": round(max(0.0, now_ts - mtime), 1),
+        }
+        has_claim = lid in active_claim_text
+        if status == "running" and (has_claim or (now_ts - mtime) <= stale_sec):
+            active.append(rec)
+        elif (
+            status in ("completed", "halted", "quarantined", "failed")
+            or (status == "running" and not has_claim and (now_ts - mtime) > stale_sec)
+        ) and (now_ts - mtime) <= (max_finished_age_hours * 3600.0):
+            finished.append(rec)
+    return active, finished
+
+
+def scan_open_bugs(registry_db: Path) -> List[Dict[str, Any]]:
+    """Read open bugs from `runs/scientific_registry.db` (zero side effects)."""
+    if not registry_db.is_file():
+        return []
+    try:
+        conn = sqlite3.connect(str(registry_db), timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                "SELECT id, title, severity, category, reproducer, ts_utc FROM bugs "
+                "WHERE lower(coalesce(status, 'open')) = 'open' ORDER BY id ASC LIMIT 25"
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return []
+
+
+def resolve_provider_command(provider: str, prompt: str, *, timeout_sec: int) -> Optional[List[str]]:
+    """Build the non-interactive headless command for an authorized CLI provider."""
+    p = provider.strip().lower()
+    if p == "agy":
+        exe = shutil.which("agy") or ("/home/guido/.local/bin/agy" if Path("/home/guido/.local/bin/agy").is_file() else None)
+        if not exe:
+            return None
+        return [exe, "-p", prompt, "--dangerously-skip-permissions", "--print-timeout", f"{int(timeout_sec)}s"]
+    if p == "claude":
+        exe = shutil.which("claude")
+        if not exe:
+            return None
+        return [exe, "-p", prompt, "--dangerously-skip-permissions"]
+    if p == "codex":
+        exe = shutil.which("codex")
+        if not exe:
+            return None
+        return [exe, "exec", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check", prompt]
+    return None
+
+
+def _output_indicates_provider_failure(stdout: str, stderr: str) -> Optional[str]:
+    low = f"{stdout}\n{stderr}".lower()
+    for marker in PROVIDER_FAILURE_MARKERS:
+        if marker in low:
+            return marker
+    return None
+
+
+def default_provider_runner(
+    provider: str,
+    prompt: str,
+    cwd: Path,
+    timeout_sec: int,
+    log_path: Path,
+) -> Tuple[bool, str]:
+    """Execute one bounded stateless director turn via an authorized CLI provider."""
+    cmd = resolve_provider_command(provider, prompt, timeout_sec=timeout_sec)
+    if not cmd:
+        return False, f"binary_not_found:{provider}"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    local_bin = str(Path.home() / ".local" / "bin")
+    if local_bin not in env.get("PATH", ""):
+        env["PATH"] = f"{local_bin}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"timeout:{timeout_sec}s"
+    except OSError as exc:
+        return False, f"os_error:{exc}"
+    out = proc.stdout or ""
+    err = proc.stderr or ""
+    log_path.write_text(f"CMD: {cmd}\nRC: {proc.returncode}\n--- STDOUT ---\n{out}\n--- STDERR ---\n{err}\n", encoding="utf-8")
+    marker = _output_indicates_provider_failure(out, err)
+    if proc.returncode != 0:
+        return False, f"rc={proc.returncode}" + (f":{marker}" if marker else "")
+    if marker:
+        return False, f"provider_error:{marker}"
+    if not out.strip():
+        return False, "empty_output"
+    return True, "ok"
+
+
+def build_director_prompt(
+    cfg: DirectorConfig,
+    *,
+    reasons: Sequence[str],
+    active_waves: Sequence[Dict[str, Any]],
+    newly_finished: Sequence[Dict[str, Any]],
+    new_bugs: Sequence[Dict[str, Any]],
+    audit_surface: Optional[str],
+    budget_state: Mapping[str, Any],
+) -> str:
+    lines = [
+        "You are the autonomous Cloud Research Director on civ5-controller for CivRL (pure-neural Civ V BNW -> DEITY_CERTIFIED).",
+        f"Read {cfg.handoff_path}, AGENTS.md, and docs/LEARNING_INTEGRITY_PLAYBOOK.md first.",
+        "",
+        f"TRIGGER REASONS: {', '.join(reasons)}",
+        f"BUDGET STATE: remaining=${budget_state.get('remaining_budget_usd', 'unknown')} / cap=${budget_state.get('total_budget_usd', 750.0)} (reserve=${budget_state.get('reserve_floor_usd', 20.0)})",
+        f"ACTIVE WAVES ({len(active_waves)}): {json.dumps(list(active_waves), sort_keys=True)}",
+        f"NEWLY FINISHED WAVES ({len(newly_finished)}): {json.dumps(list(newly_finished), sort_keys=True)}",
+        f"NEW OPEN BUGS ({len(new_bugs)}): {json.dumps(list(new_bugs), sort_keys=True)}",
+    ]
+    if audit_surface:
+        lines.append(f"ROTATING ADVERSARIAL AUDIT SURFACE DUE: {audit_surface}")
+    lines.extend([
+        "",
+        "REQUIRED ACTIONS FOR THIS CYCLE:",
+        "1. If any wave just finished/halted/quarantined: run matched 36-seed King Dev Panel eval (if not yet evaluated), log results into runs/scientific_registry.db, diagnose failure modes, update runs/HANDOFF.md, and decide/launch the next controlled experiment wave in tmux (respecting disjoint VM claims via fc_lab_coord.py and keeping both GPUs + full CPU fleet productive).",
+        "2. If any new open bug exists: reproduce it, fix root cause with a permanent regression/mutation test, run make verify + Gate 1, commit/push, and mark it resolved in runs/scientific_registry.db.",
+        "3. If a rotating adversarial audit surface is due (and waves are already running): inspect that surface deeply, log any independently reproduced bug into runs/scientific_registry.db with a concrete reproducer, and fix P0/P1 defects before the next wave.",
+        "4. Hard limits: maintain $750 cap / $20 reserve, never reduce CPU/GPU capacity or remove capabilities/verification, keep pure-neural vanilla-BNW integrity (zero hardcoded strategic heuristics), and update runs/HANDOFF.md before exiting cleanly.",
+    ])
+    return "\n".join(lines)
+
+
+def run_cycle(
+    cfg: DirectorConfig,
+    *,
+    now_ts: Optional[float] = None,
+    dry_run: bool = False,
+    provider_runner: Optional[Callable[[str, str, Path, int, Path], Tuple[bool, str]]] = None,
+) -> Dict[str, Any]:
+    now = time.time() if now_ts is None else float(now_ts)
+    assert cfg.runs_dir and cfg.state_path and cfg.lock_path and cfg.logs_dir
+    assert cfg.budget_halt_lock_path and cfg.budget_state_path and cfg.registry_db
+    cfg.runs_dir.mkdir(parents=True, exist_ok=True)
+
+    lock_fh = cfg.lock_path.open("a+", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"status": "locked_another_director_active", "ts": now, "dispatched": False}
+
+        state = _load_json(cfg.state_path)
+        budget_state = _load_json(cfg.budget_state_path)
+        if cfg.budget_halt_lock_path.is_file() or bool(budget_state.get("budget_halted")):
+            state.update({"status": "budget_halted", "last_poll_ts": now, "pid": os.getpid()})
+            if not dry_run:
+                write_json_atomic(cfg.state_path, state)
+            return {"status": "budget_halted", "ts": now, "dispatched": False}
+
+        active_waves, finished_waves = scan_online_rl_waves(
+            cfg.runs_dir,
+            now_ts=now,
+            stale_sec=cfg.active_manifest_stale_sec,
+            max_finished_age_hours=cfg.max_finished_age_hours,
+        )
+        handled_waves = set(state.get("handled_waves") or [])
+        newly_finished = [w for w in finished_waves if w["sig"] not in handled_waves]
+
+        open_bugs = scan_open_bugs(cfg.registry_db)
+        handled_bugs = set(int(x) for x in (state.get("handled_bugs") or []))
+        new_bugs = [b for b in open_bugs if int(b["id"]) not in handled_bugs]
+
+        last_audit_ts = float(state.get("last_audit_ts") or 0.0)
+        audit_due = (now - last_audit_ts) >= (cfg.audit_interval_hours * 3600.0)
+        audit_cursor = int(state.get("audit_cursor") or 0)
+        audit_surface = ROTATING_AUDIT_SURFACES[audit_cursor % len(ROTATING_AUDIT_SURFACES)] if audit_due else None
+
+        reasons: List[str] = []
+        if newly_finished:
+            reasons.append(f"finished_waves:{len(newly_finished)}")
+        if new_bugs:
+            reasons.append(f"new_open_bugs:{len(new_bugs)}")
+        if not active_waves:
+            reasons.append("fleet_idle_no_active_wave")
+        if audit_due:
+            reasons.append(f"rotating_audit:{audit_cursor % len(ROTATING_AUDIT_SURFACES)}")
+
+        last_dispatch_ts = float(state.get("last_dispatch_ts") or 0.0)
+        cooldown_active = (now - last_dispatch_ts) < cfg.min_dispatch_cooldown_sec
+        if not reasons or (cooldown_active and not newly_finished and not new_bugs):
+            state.update(
+                {
+                    "status": "idle_waves_running" if active_waves else "cooldown_wait",
+                    "last_poll_ts": now,
+                    "pid": os.getpid(),
+                    "active_waves": [w["lineage_id"] for w in active_waves],
+                }
+            )
+            if not dry_run:
+                write_json_atomic(cfg.state_path, state)
+            return {
+                "status": state["status"],
+                "ts": now,
+                "dispatched": False,
+                "active_waves": [w["lineage_id"] for w in active_waves],
+                "reasons": reasons,
+            }
+
+        prompt = build_director_prompt(
+            cfg,
+            reasons=reasons,
+            active_waves=active_waves,
+            newly_finished=newly_finished,
+            new_bugs=new_bugs,
+            audit_surface=audit_surface,
+            budget_state=budget_state,
+        )
+        if dry_run:
+            return {
+                "status": "dry_run_would_dispatch",
+                "ts": now,
+                "dispatched": False,
+                "reasons": reasons,
+                "audit_surface": audit_surface,
+                "providers": list(cfg.providers),
+            }
+
+        runner = provider_runner or default_provider_runner
+        attempts: List[Dict[str, str]] = []
+        chosen_provider: Optional[str] = None
+        for prov in cfg.providers:
+            log_p = cfg.logs_dir / f"{int(now)}_{prov}.log"
+            ok, detail = runner(prov, prompt, cfg.repo_dir, cfg.turn_timeout_sec, log_p)
+            attempts.append({"provider": prov, "ok": str(ok), "detail": detail, "log": str(log_p)})
+            if ok:
+                chosen_provider = prov
+                break
+
+        state["last_poll_ts"] = now
+        state["last_dispatch_ts"] = now
+        state["pid"] = os.getpid()
+        state["last_attempts"] = attempts
+        state["last_reasons"] = reasons
+        if chosen_provider is not None:
+            state["status"] = "dispatched_ok"
+            state["active_provider"] = chosen_provider
+            state["last_success_ts"] = now
+            state["consecutive_failures"] = 0
+            state["handled_waves"] = sorted(handled_waves | {w["sig"] for w in newly_finished})[-200:]
+            state["handled_bugs"] = sorted(handled_bugs | {int(b["id"]) for b in new_bugs})[-200:]
+            if audit_due:
+                state["last_audit_ts"] = now
+                state["audit_cursor"] = audit_cursor + 1
+        else:
+            state["status"] = "all_providers_exhausted_safe_mode"
+            state["consecutive_failures"] = int(state.get("consecutive_failures") or 0) + 1
+
+        write_json_atomic(cfg.state_path, state)
+        return {
+            "status": state["status"],
+            "ts": now,
+            "dispatched": chosen_provider is not None,
+            "provider": chosen_provider,
+            "reasons": reasons,
+            "attempts": attempts,
+        }
+    finally:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lock_fh.close()
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Deterministic Cloud Research Director Supervisor")
+    ap.add_argument("--repo-dir", type=Path, default=REPO_ROOT)
+    ap.add_argument("--providers", default=",".join(DEFAULT_PROVIDERS))
+    ap.add_argument("--turn-timeout-sec", type=int, default=1800)
+    ap.add_argument("--audit-interval-hours", type=float, default=4.0)
+    ap.add_argument("--cooldown-sec", type=float, default=600.0)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--seed-existing", action="store_true", help="Mark currently finished waves/bugs handled without dispatching")
+    a = ap.parse_args(argv)
+    provs = tuple(p.strip() for p in str(a.providers).split(",") if p.strip())
+    cfg = DirectorConfig(
+        repo_dir=a.repo_dir,
+        providers=provs or DEFAULT_PROVIDERS,
+        turn_timeout_sec=a.turn_timeout_sec,
+        audit_interval_hours=a.audit_interval_hours,
+        min_dispatch_cooldown_sec=a.cooldown_sec,
+    )
+    if a.seed_existing:
+        now = time.time()
+        assert cfg.runs_dir and cfg.state_path and cfg.registry_db
+        _, fin = scan_online_rl_waves(cfg.runs_dir, now_ts=now, stale_sec=cfg.active_manifest_stale_sec, max_finished_age_hours=cfg.max_finished_age_hours)
+        bugs = scan_open_bugs(cfg.registry_db)
+        st = _load_json(cfg.state_path)
+        st["handled_waves"] = sorted(set(st.get("handled_waves") or []) | {w["sig"] for w in fin})[-200:]
+        st["handled_bugs"] = sorted(set(int(x) for x in (st.get("handled_bugs") or [])) | {int(b["id"]) for b in bugs})[-200:]
+        st.setdefault("last_audit_ts", now)
+        st["status"] = "seeded"
+        st["last_poll_ts"] = now
+        write_json_atomic(cfg.state_path, st)
+        print(f"[director-supervisor] seeded handled_waves={len(st['handled_waves'])} handled_bugs={len(st['handled_bugs'])}", flush=True)
+        return 0
+    res = run_cycle(cfg, dry_run=a.dry_run)
+    print(f"[director-supervisor] {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {json.dumps(res)}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
