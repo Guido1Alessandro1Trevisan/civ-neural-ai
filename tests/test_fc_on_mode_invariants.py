@@ -537,6 +537,36 @@ def test_bug21_cpp_deferred_turn_mem_commit_and_wave13_action_space_invariants()
     assert "HasVisibleCaptureThreat(pFirstStep, ePlayer, eTeam)" in wrk_body
 
 
+def test_bug27_civilian_and_gp_move_candidates_require_reachable_safe_first_step() -> None:
+    """Bug #27 regression: SETTLER_EXPLORE_SITE, WORKER_MOVE_REMOTE_CITY, and GP_MOVE_GOAL must validate
+    GeneratePath/canMoveInto + revealed safe first step before emitting MOVE candidates, eliminating
+    infinite rejected-move loops (186/289 rejected in 230T Pangaea, 13.6% of live sub=9 PPO rows)."""
+    units_src = (REPO_ROOT / "cpp/policy/CivFullControlUnits.h").read_text(encoding="utf-8")
+
+    # 1. SETTLER_EXPLORE_SITE must check GeneratePath + pFirstStep + HasVisibleCaptureThreat
+    exp_idx = units_src.find("FindNearestFrontierPlotFoW(pUnit, eTeam, 10)")
+    assert exp_idx >= 0
+    exp_body = units_src[exp_idx : exp_idx + 1800]
+    assert "GeneratePath(const_cast<CvPlot*>(pFront)" in exp_body
+    assert "HasVisibleCaptureThreat(pFirstStep, ePlayer, eTeam)" in exp_body
+    assert "if (frontReachableSafe)" in exp_body
+
+    # 2. WORKER_MOVE_REMOTE_CITY must validate pFirstStep + HasVisibleCaptureThreat after GeneratePath
+    rem_idx = units_src.find("GeneratePath(const_cast<CvPlot*>(pBestPlot), flags, 16, &pathTurns)")
+    assert rem_idx >= 0
+    rem_body = units_src[rem_idx : rem_idx + 1200]
+    assert "pUnit->GetPathEndFirstTurnPlot()" in rem_body
+    assert "HasVisibleCaptureThreat(pFirstStep, ePlayer, eTeam)" in rem_body
+
+    # 3. GP_MOVE_GOAL must validate GeneratePath / canMoveInto + revealed pFirstStep before emitting
+    gp_idx = units_src.find("if (pGoal != NULL && pGoal != pCurPlot && pGoal->isRevealed(eTeam))")
+    assert gp_idx >= 0
+    gp_body = units_src[gp_idx : gp_idx + 2600]
+    assert "GeneratePath(const_cast<CvPlot*>(pGoal), gpMoveFlags, gpMaxTurns, NULL)" in gp_body
+    assert "if (goalReachable" in gp_body
+
+
+
 # ---------------------------------------------------------------------------
 # Optional Live Binary ON-Mode Integration Hook
 # ---------------------------------------------------------------------------

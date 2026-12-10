@@ -2832,13 +2832,39 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
             if (cands.empty()) {
                 const CvPlot* pFront = UnitsDetail::FindNearestFrontierPlotFoW(pUnit, eTeam, 10);
                 if (pFront != NULL) {
-                    Candidate cExp = MakeCandidate(static_cast<int>(SET_MOVE_SITE),
-                                                   1, pFront->getX(), pFront->getY(),
-                                                   "SETTLER_EXPLORE_SITE",
-                                                   0.5f);
-                    cExp.feat[0] = 1.0f;
-                    cExp.feat[3] = 0.8f;
-                    cands.push_back(cExp);
+                    bool frontReachableSafe = true;
+                    if (v26SpaceConv) {
+                        const int expFlags = CvUnit::MOVEFLAG_NO_ENEMY_TERRITORY;
+                        const int dFront = plotDistance(curX, curY, pFront->getX(), pFront->getY());
+                        const CvPlot* pFirstStep = NULL;
+                        if (dFront == 1) {
+                            if (pUnit->canMoveInto(*pFront, expFlags | CvUnit::MOVEFLAG_DESTINATION)) {
+                                pFirstStep = pFront;
+                            }
+                        } else if (pUnit->GeneratePath(const_cast<CvPlot*>(pFront), expFlags, 12, NULL)) {
+                            pFirstStep = pUnit->GetPathEndFirstTurnPlot();
+                            if (pFirstStep == NULL || pFirstStep == pCurPlot) {
+                                pFirstStep = pUnit->GetPathFirstPlot();
+                            }
+                        }
+                        if (pFirstStep == NULL || pFirstStep == pCurPlot || !pFirstStep->isRevealed(eTeam) ||
+                            (pCapPlotForSS != NULL && pFirstStep == pCapPlotForSS)) {
+                            frontReachableSafe = false;
+                        } else if (!bNeedCapital && !bEscorted &&
+                                   !pFirstStep->isCity() && pFirstStep->getNumDefenders(ePlayer) == 0 &&
+                                   UnitsDetail::HasVisibleCaptureThreat(pFirstStep, ePlayer, eTeam)) {
+                            frontReachableSafe = false;
+                        }
+                    }
+                    if (frontReachableSafe) {
+                        Candidate cExp = MakeCandidate(static_cast<int>(SET_MOVE_SITE),
+                                                       1, pFront->getX(), pFront->getY(),
+                                                       "SETTLER_EXPLORE_SITE",
+                                                       0.5f);
+                        cExp.feat[0] = 1.0f;
+                        cExp.feat[3] = 0.8f;
+                        cands.push_back(cExp);
+                    }
                 }
             }
             {
@@ -3300,6 +3326,20 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                     const int flags = CvUnit::MOVEFLAG_NO_ENEMY_TERRITORY;
                     if (!pUnit->GeneratePath(const_cast<CvPlot*>(pBestPlot), flags, 16, &pathTurns)) {
                         continue;
+                    }
+                    if (v26SpaceConv) {
+                        const CvPlot* pFirstStep = pUnit->GetPathEndFirstTurnPlot();
+                        if (pFirstStep == NULL || pFirstStep == pCurPlot) {
+                            pFirstStep = pUnit->GetPathFirstPlot();
+                        }
+                        if (pFirstStep == NULL || pFirstStep == pCurPlot || !pFirstStep->isRevealed(eTeam) ||
+                            (pCapPlotForSS != NULL && pFirstStep == pCapPlotForSS)) {
+                            continue;
+                        }
+                        if (!pFirstStep->isCity() && pFirstStep->getNumDefenders(ePlayer) == 0 &&
+                            UnitsDetail::HasVisibleCaptureThreat(pFirstStep, ePlayer, eTeam)) {
+                            continue;
+                        }
                     }
 
                     const float unimpFrac = static_cast<float>(unimprovedCount) / static_cast<float>(std::max(1, totalWorkable));
@@ -4012,7 +4052,33 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
             if (pGoal != NULL && pGoal != pCurPlot && pGoal->isRevealed(eTeam)) {
                 const bool isSSPart = (kInfo.GetSpaceshipProject() != NO_PROJECT);
                 const bool isAcadSite = (moveTag != NULL && std::strcmp(moveTag, "GP_MOVE_ACADEMY_SITE") == 0);
-                if (CivFC::GetConfig().v23_interface && isAcadSite) {
+                bool goalReachable = true;
+                if (v26SpaceConv) {
+                    const int gpMoveFlags = (bGeneralOrAdmiral || kInfo.GetDefaultUnitAIType() == UNITAI_MUSICIAN)
+                                                ? 0
+                                                : CvUnit::MOVEFLAG_NO_ENEMY_TERRITORY;
+                    const int gpMaxTurns = isSSPart ? 30 : 12;
+                    const int dGoal = plotDistance(curX, curY, pGoal->getX(), pGoal->getY());
+                    const CvPlot* pFirstStep = NULL;
+                    if (dGoal == 1) {
+                        if (pUnit->canMoveInto(*pGoal, gpMoveFlags | CvUnit::MOVEFLAG_DESTINATION)) {
+                            pFirstStep = pGoal;
+                        }
+                    } else if (pUnit->GeneratePath(const_cast<CvPlot*>(pGoal), gpMoveFlags, gpMaxTurns, NULL)) {
+                        pFirstStep = pUnit->GetPathEndFirstTurnPlot();
+                        if (pFirstStep == NULL || pFirstStep == pCurPlot) {
+                            pFirstStep = pUnit->GetPathFirstPlot();
+                        }
+                    }
+                    if (pFirstStep == NULL || pFirstStep == pCurPlot || !pFirstStep->isRevealed(eTeam) ||
+                        (!isSSPart && pCapPlotForSS != NULL && pFirstStep == pCapPlotForSS)) {
+                        goalReachable = false;
+                    } else if (isSSPart && !pFirstStep->isCity() && pFirstStep->getNumDefenders(ePlayer) == 0 &&
+                               UnitsDetail::HasVisibleCaptureThreat(pFirstStep, ePlayer, eTeam)) {
+                        goalReachable = false;
+                    }
+                }
+                if (goalReachable && CivFC::GetConfig().v23_interface && isAcadSite) {
                     const int acadRemTurns = std::max(0, gsAcadEnd - iTurn);
                     const float acadEstSci = 8.0f * static_cast<float>(acadRemTurns);
                     const int blastSci = std::max(1, pUnit->GetScienceBlastStrength());
@@ -4030,7 +4096,7 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                     cMove.feat[7] = acadVsBulb;
                     cMove.feat[13] = 1.0f;
                     cands.push_back(cMove);
-                } else {
+                } else if (goalReachable) {
                     Candidate cMove = MakeCandidate(static_cast<int>(GP_MOVE_GOAL),
                                                     uid, pGoal->getX(), pGoal->getY(),
                                                     moveTag,
