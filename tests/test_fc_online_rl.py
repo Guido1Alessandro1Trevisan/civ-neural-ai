@@ -3664,6 +3664,35 @@ def test_continuous_verifier_repro_cmd_and_harness_repo_root() -> None:
     assert cfg.claims_dir.resolve() == (expected_root / "runs" / "claims").resolve()
 
 
+def test_stream_run_namespace_isolates_engine_sha_and_gate0_tests_v26_space_conv(tmp_path: Path) -> None:
+    """Rebuilding the C++ engine MUST isolate remote stream namespaces, and Gate 0 MUST test V26_SPACE_CONV=1."""
+    pi0 = tmp_path / "pi_0000.cvfc"
+    pi0.write_bytes(b"CVFC_FAKE_INIT")
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="king_wave9_reused",
+        init_cvfc=str(pi0),
+        work_dir=tmp_path / "work",
+        claims_dir=tmp_path / "claims",
+        queue_path=tmp_path / "q.jsonl",
+        ledger_path=tmp_path / "ledger.jsonl",
+        dry_run=True,
+    )
+    lineage = online_rl.OnlineRLLineage(cfg)
+    lineage.engine_sha256 = "67423edafdc3" + "0" * 52
+    ns_old = lineage._stream_run_namespace()
+    lineage.engine_sha256 = "c4fc801a12dd" + "0" * 52
+    ns_new = lineage._stream_run_namespace()
+    assert ns_old != ns_new
+    assert "67423eda" in ns_old
+    assert "c4fc801a" in ns_new
+
+    # Gate 0 script MUST verify V26_SPACE_CONV=1 for rc==0 and cp_leak==0 before promoting any binary!
+    gate0_src = (online_rl.REPO_ROOT / "scripts" / "build_and_verify_v26_varlen.py").read_text(encoding="utf-8")
+    assert '"CIV5_FC_V26_SPACE_CONV": str(space_conv)' in gate0_src
+    assert '"v26_space_conv_on"' in gate0_src
+
+
+
 
 
 

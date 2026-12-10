@@ -6109,15 +6109,24 @@ class OnlineRLLineage:
         )
 
     def _stream_run_namespace(self) -> str:
-        """Derive a run-specific remote directory namespace isolating experiments & init checkpoints."""
+        """Derive a run-specific remote directory namespace isolating experiments, init checkpoints & engine binaries."""
+        eng_sha = str(getattr(self, "engine_sha256", "") or "").strip()
+        eng_sha8 = eng_sha[:8] if (eng_sha and not eng_sha.endswith("_unverified")) else ""
         for anc in (self.work_dir.parent, self.work_dir.parent.parent):
             anc_clean = re.sub(r"[^A-Za-z0-9._-]+", "_", str(anc.name or "").strip()).strip("_")
             if anc_clean.startswith("arch_factorial"):
-                return f"{anc_clean}/{self.config.lineage_id}"
+                return (
+                    f"{anc_clean}/{self.config.lineage_id}_{eng_sha8}"
+                    if eng_sha8
+                    else f"{anc_clean}/{self.config.lineage_id}"
+                )
         init_sha8 = sha256_file_full(self.init_cvfc)[:8] if self.init_cvfc.is_file() else ""
+        parts = [self.config.lineage_id]
         if init_sha8:
-            return f"{self.config.lineage_id}_{init_sha8}"
-        return self.config.lineage_id
+            parts.append(init_sha8)
+        if eng_sha8:
+            parts.append(eng_sha8)
+        return "_".join(parts)
 
     def _stream_vm_paths(self, vm_name: str) -> Dict[str, str]:
         """Canonical remote paths for a persistent streaming actor on `vm_name`."""

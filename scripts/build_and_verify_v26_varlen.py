@@ -404,7 +404,7 @@ OUT = Path("/tmp/v26_varlen_stg/runs")
 shutil.rmtree(OUT, ignore_errors=True)
 OUT.mkdir(parents=True)
 
-def run_one(arm: str, binary: str, varlen: int, record_fct1: bool, seed: int, map_name: str, opp_hcap: str, turns: int) -> dict:
+def run_one(arm: str, binary: str, varlen: int, record_fct1: bool, seed: int, map_name: str, opp_hcap: str, turns: int, space_conv: int = 0) -> dict:
     tag = f"{{arm}}_{{map_name.replace('.lua','').lower()}}_{{seed}}"
     gdir = OUT / tag
     gdir.mkdir(parents=True, exist_ok=True)
@@ -437,6 +437,7 @@ def run_one(arm: str, binary: str, varlen: int, record_fct1: bool, seed: int, ma
         "CIV5_FC_V25_NAVAL_ECON": "1",
         "CIV5_FC_V25_SAFE_EMERG_SS": "0",
         "CIV5_FC_VARLEN_WORLD": str(varlen),
+        "CIV5_FC_V26_SPACE_CONV": str(space_conv),
         "CIV5_VARIANT_MASK": "1",
         "CIV5_NN_OPPONENT_HANDICAP": opp_hcap,
         "CIV5_NN_OPPONENT_HANDICAP_PCT": "100",
@@ -470,13 +471,14 @@ def run_one(arm: str, binary: str, varlen: int, record_fct1: bool, seed: int, ma
 
 # Run timed arms cleanly (3 seeds in parallel per arm for apples-to-apples wall-time!)
 res = []
-for arm, binary, varlen, rec in [
-    ("v25_3", {remote_v25_3!r}, 0, False),
-    ("v26_off", {remote_v26!r}, 0, True),
-    ("v26_on", {remote_v26!r}, 1, True),
+for arm, binary, varlen, rec, sc in [
+    ("v25_3", {remote_v25_3!r}, 0, False, 0),
+    ("v26_off", {remote_v26!r}, 0, True, 0),
+    ("v26_on", {remote_v26!r}, 1, True, 0),
+    ("v26_space_conv_on", {remote_v26!r}, 1, False, 1),
 ]:
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
-        futs = [ex.submit(run_one, arm, binary, varlen, rec, s, m, h, t) for (s, m, h, t) in {PAIRED_SEEDS!r}]
+        futs = [ex.submit(run_one, arm, binary, varlen, rec, s, m, h, t, sc) for (s, m, h, t) in {PAIRED_SEEDS!r}]
         res.extend([f.result() for f in futs])
 
 by = {{(r["arm"], r["seed"]): r for r in res}}
@@ -723,7 +725,7 @@ for ln in br.stdout.splitlines():
         cpp_bench[ls] = {{"n_active": int(nas), "encode_world_ms": float(ems), "score_actions_k16_ms": float(ams)}}
 
 wall_summary = {{}}
-for arm in ("v25_3", "v26_off", "v26_on"):
+for arm in ("v25_3", "v26_off", "v26_on", "v26_space_conv_on"):
     ar = [r for r in res if r["arm"] == arm]
     wall_summary[arm] = {{
         "mean_wall_s": round(float(np.mean([r["wall_s"] for r in ar])), 3),
