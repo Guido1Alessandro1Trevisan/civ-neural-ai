@@ -2339,6 +2339,70 @@ def test_build_jobs_from_mix_spec_proportional_prefix_balance() -> None:
     )
 
 
+def test_bug18_streaming_diff_row_quota_prevents_prince_flooding(tmp_path: Path) -> None:
+    """Bug #18 regression: fast/long Prince episodes must not flood >=65% of PPO rows under king_push."""
+    def _make_shard(path: Path, episodes: Sequence[tuple[int, int, int]]) -> None:
+        # episodes: list of (ep_id, diff_id, n_rows)
+        ep_ids, dec_ids, diff_ids, sub_ids, done_arr = [], [], [], [], []
+        dec_cursor = int(episodes[0][0]) * 10000
+        for ep_id, diff_id, n_rows in episodes:
+            ep_ids.append(np.full(n_rows, ep_id, dtype=np.int64))
+            dec_ids.append(np.arange(dec_cursor, dec_cursor + n_rows, dtype=np.int64))
+            dec_cursor += n_rows
+            diff_ids.append(np.full(n_rows, diff_id, dtype=np.uint8))
+            sub_ids.append(np.full(n_rows, 11, dtype=np.int16))
+            d = np.zeros(n_rows, dtype=np.bool_)
+            d[-1] = True
+            done_arr.append(d)
+        np.savez(
+            path,
+            episode_id=np.concatenate(ep_ids),
+            decision_id=np.concatenate(dec_ids),
+            diff_id=np.concatenate(diff_ids),
+            sub_id=np.concatenate(sub_ids),
+            done=np.concatenate(done_arr),
+        )
+
+    # Shard 1: 75% Prince rows (3 long Prince eps @ 20 rows each = 60 rows) + 2 King eps @ 10 rows = 20 rows
+    s1 = tmp_path / "shard_1.npz"
+    _make_shard(s1, [(101, 0, 20), (102, 0, 20), (103, 1, 10), (104, 0, 20), (105, 1, 10)])
+    # Shard 2: 2 King eps @ 10 rows + 2 Emperor eps @ 10 rows + 1 Prince ep @ 20 rows = 60 rows
+    s2 = tmp_path / "shard_2.npz"
+    _make_shard(s2, [(201, 1, 10), (202, 2, 10), (203, 0, 20), (204, 1, 10), (205, 2, 10)])
+
+    # Without quota (control): cap=80 takes shard 1 completely -> 75% Prince!
+    out_unbal = tmp_path / "unbal.npz"
+    meta_unbal = online_rl.merge_and_validate_npz_shards([s1, s2], out_unbal, max_decisions=80)
+    assert meta_unbal["diff_row_share"]["prince"] == pytest.approx(0.75, abs=1e-6)
+
+    # With Bug #18 causal Turn-0 diff_id quota (max Prince share = 0.33, cap = 80):
+    # Must keep ALL 60 King+Emperor rows (6 complete eps) + 1 complete Prince ep (20 rows) = 80 rows (25% Prince, 75% King+Emperor)!
+    out_bal = tmp_path / "bal.npz"
+    meta_bal = online_rl.merge_and_validate_npz_shards(
+        [s1, s2], out_bal, max_decisions=80, max_diff_row_shares={0: 0.33}
+    )
+    assert meta_bal["diff_quota_applied"] is True
+    assert meta_bal["false_terminal_flags"] == 0
+    assert meta_bal["truncated_last_episode"] is False
+    assert meta_bal["diff_row_share"]["prince"] <= 0.33 + 1e-6
+    assert (meta_bal["diff_row_share"]["king"] + meta_bal["diff_row_share"]["emperor"]) >= 0.67 - 1e-6
+    assert meta_bal["n_samples"] == 80
+    assert meta_bal["n_episodes"] == 7
+
+    # Verify every retained episode in bal.npz is complete and contiguous (last row has done=True, no mid-ep cuts)
+    with np.load(out_bal, allow_pickle=False) as z:
+        ep_col = z["episode_id"]
+        done_col = z["done"]
+        uniq_eps = np.unique(ep_col)
+        assert len(uniq_eps) == 7
+        for eid in uniq_eps:
+            idx = np.where(ep_col == eid)[0]
+            assert idx[-1] - idx[0] + 1 == len(idx), f"Episode {eid} was fragmented!"
+            assert bool(done_col[idx[-1]]) is True
+            assert not np.any(done_col[idx[:-1]])
+
+
+
 
 
 

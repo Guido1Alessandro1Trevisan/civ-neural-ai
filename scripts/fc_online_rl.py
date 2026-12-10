@@ -920,6 +920,7 @@ def merge_and_validate_npz_shards(
     observed_cp_leak: int = 0,
     target_k: int = 64,
     max_decisions: int = 0,
+    max_diff_row_shares: Optional[Mapping[int, float]] = None,
     merge_lock_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """Bounded-RAM streaming merge of per-VM `.npz` shards validating zero NaN/Inf, disjoint IDs, and `cp_leak == 0`.
@@ -978,53 +979,142 @@ def merge_and_validate_npz_shards(
         cap = max(0, int(max_decisions or 0))
         decisions_capped_from: Optional[int] = total_input_rows if (cap > 0 and total_input_rows > cap) else None
 
-        # Plan exact retained row slice per shard up to `cap`, cutting strictly on COMPLETE EPISODE
-        # BOUNDARIES (never splitting an episode mid-trajectory or forging `done[-1] = True` on an alive turn!)
-        retained_plan: List[Tuple[Path, int, int, int, Dict[str, Tuple[Tuple[int, ...], Any]]]] = []
-        remaining = cap if cap > 0 else total_input_rows
-        accum_rows = 0
+        # Plan exact retained row slice(s) per shard up to `cap`, cutting strictly on COMPLETE EPISODE
+        # BOUNDARIES (never splitting an episode mid-trajectory or forging `done[-1] = True` on an alive turn!).
+        # When `max_diff_row_shares` is given (e.g. `{0: 0.33}` under `king_push`), filter ONLY by static
+        # Turn-0 `diff_id` across complete episodes (100% strictly causal; zero outcome/length conditioning)
+        # so fast/long Prince Archipelago episodes never crowd out King/Emperor PPO rows (Bug #18).
+        norm_diff_caps: Dict[int, float] = {}
+        if max_diff_row_shares:
+            for dk, dv in max_diff_row_shares.items():
+                try:
+                    fv = float(dv)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(fv) and 0.0 <= fv < 1.0:
+                    norm_diff_caps[int(dk)] = fv
+
+        retained_spans: List[Tuple[Path, List[Tuple[int, int]], int, int, Dict[str, Tuple[Tuple[int, ...], Any]]]] = []
         episode_boundary_cut = False
         single_episode_exceeded_cap = False
-        for p, shard_n, l_s, hdrs in scanned:
-            if remaining <= 0:
-                break
-            if shard_n <= remaining:
-                retained_plan.append((p, shard_n, shard_n, l_s, hdrs))
-                remaining -= shard_n
-                accum_rows += shard_n
-                continue
-            keep_n = remaining
-            if "episode_id" in hdrs:
+        diff_quota_applied = False
+
+        if norm_diff_caps and "episode_id" in keys and "diff_id" in keys:
+            eff_cap = cap if cap > 0 else total_input_rows
+            uncapped_eps: List[Tuple[int, int, int, int]] = []  # (shard_idx, start, end, diff_id)
+            capped_eps_by_diff: Dict[int, List[Tuple[int, int, int, int]]] = {d: [] for d in norm_diff_caps}
+            for s_idx, (p, shard_n, _l_s, _hdrs) in enumerate(scanned):
                 with np.load(p, allow_pickle=False) as z:
                     ep_col = np.asarray(z["episode_id"])
-                if keep_n > 0 and keep_n < shard_n and int(ep_col[keep_n - 1]) == int(ep_col[keep_n]):
-                    split_ep = int(ep_col[keep_n - 1])
-                    ep_start = keep_n - 1
-                    while ep_start > 0 and int(ep_col[ep_start - 1]) == split_ep:
-                        ep_start -= 1
-                    if ep_start > 0:
-                        keep_n = ep_start
-                        episode_boundary_cut = True
-                    elif accum_rows > 0:
-                        keep_n = 0
-                        episode_boundary_cut = True
-                    else:
-                        # Single episode alone exceeds cap: retain complete episode cleanly (never fake done=True)
-                        ep_end = keep_n
-                        while ep_end < shard_n and int(ep_col[ep_end]) == split_ep:
-                            ep_end += 1
-                        keep_n = ep_end
-                        episode_boundary_cut = True
-                        single_episode_exceeded_cap = True
-                del ep_col
-            if keep_n > 0:
-                retained_plan.append((p, keep_n, shard_n, l_s, hdrs))
-                accum_rows += keep_n
-            remaining = 0
-            break
+                    diff_col = np.asarray(z["diff_id"])
+                if shard_n <= 0:
+                    continue
+                ep_start = 0
+                cur_ep = int(ep_col[0])
+                for r_idx in range(1, shard_n + 1):
+                    if r_idx == shard_n or int(ep_col[r_idx]) != cur_ep:
+                        ep_d = int(diff_col[ep_start])
+                        rec = (s_idx, ep_start, r_idx, ep_d)
+                        if ep_d in norm_diff_caps:
+                            capped_eps_by_diff[ep_d].append(rec)
+                        else:
+                            uncapped_eps.append(rec)
+                        if r_idx < shard_n:
+                            ep_start = r_idx
+                            cur_ep = int(ep_col[r_idx])
+                del ep_col, diff_col
 
-        n_total = sum(item[1] for item in retained_plan)
-        target_l = max((item[3] for item in retained_plan), default=0)
+            if uncapped_eps:
+                diff_quota_applied = True
+                chosen_by_shard: Dict[int, List[Tuple[int, int]]] = {}
+                uncapped_rows = 0
+                for s_idx, st, en, _d in uncapped_eps:
+                    ep_len = en - st
+                    if uncapped_rows > 0 and uncapped_rows + ep_len > eff_cap:
+                        episode_boundary_cut = True
+                        continue
+                    chosen_by_shard.setdefault(s_idx, []).append((st, en))
+                    uncapped_rows += ep_len
+                    if uncapped_rows >= eff_cap:
+                        if uncapped_rows > eff_cap:
+                            single_episode_exceeded_cap = True
+                        episode_boundary_cut = True
+                        break
+
+                selected_rows = uncapped_rows
+                for d_id, max_share in sorted(norm_diff_caps.items()):
+                    if selected_rows >= eff_cap or max_share <= 0.0:
+                        continue
+                    max_by_ratio = int(math.floor(float(uncapped_rows) * max_share / max(1e-9, 1.0 - max_share)))
+                    d_budget = min(max_by_ratio, max(0, eff_cap - selected_rows))
+                    d_used = 0
+                    for s_idx, st, en, _d in capped_eps_by_diff.get(d_id, []):
+                        ep_len = en - st
+                        if d_used + ep_len > d_budget:
+                            episode_boundary_cut = True
+                            continue
+                        chosen_by_shard.setdefault(s_idx, []).append((st, en))
+                        d_used += ep_len
+                        selected_rows += ep_len
+
+                for s_idx, (p, shard_n, l_s, hdrs) in enumerate(scanned):
+                    spans = chosen_by_shard.get(s_idx)
+                    if not spans:
+                        continue
+                    spans.sort()
+                    merged_spans: List[Tuple[int, int]] = []
+                    for st, en in spans:
+                        if merged_spans and merged_spans[-1][1] == st:
+                            merged_spans[-1] = (merged_spans[-1][0], en)
+                        else:
+                            merged_spans.append((st, en))
+                    keep_n = sum(en - st for st, en in merged_spans)
+                    if keep_n > 0:
+                        retained_spans.append((p, merged_spans, keep_n, shard_n, l_s, hdrs))
+
+        if not retained_spans:
+            remaining = cap if cap > 0 else total_input_rows
+            accum_rows = 0
+            for p, shard_n, l_s, hdrs in scanned:
+                if remaining <= 0:
+                    break
+                if shard_n <= remaining:
+                    retained_spans.append((p, [(0, shard_n)], shard_n, shard_n, l_s, hdrs))
+                    remaining -= shard_n
+                    accum_rows += shard_n
+                    continue
+                keep_n = remaining
+                if "episode_id" in hdrs:
+                    with np.load(p, allow_pickle=False) as z:
+                        ep_col = np.asarray(z["episode_id"])
+                    if keep_n > 0 and keep_n < shard_n and int(ep_col[keep_n - 1]) == int(ep_col[keep_n]):
+                        split_ep = int(ep_col[keep_n - 1])
+                        ep_start = keep_n - 1
+                        while ep_start > 0 and int(ep_col[ep_start - 1]) == split_ep:
+                            ep_start -= 1
+                        if ep_start > 0:
+                            keep_n = ep_start
+                            episode_boundary_cut = True
+                        elif accum_rows > 0:
+                            keep_n = 0
+                            episode_boundary_cut = True
+                        else:
+                            # Single episode alone exceeds cap: retain complete episode cleanly (never fake done=True)
+                            ep_end = keep_n
+                            while ep_end < shard_n and int(ep_col[ep_end]) == split_ep:
+                                ep_end += 1
+                            keep_n = ep_end
+                            episode_boundary_cut = True
+                            single_episode_exceeded_cap = True
+                    del ep_col
+                if keep_n > 0:
+                    retained_spans.append((p, [(0, keep_n)], keep_n, shard_n, l_s, hdrs))
+                    accum_rows += keep_n
+                remaining = 0
+                break
+
+        n_total = sum(item[2] for item in retained_spans)
+        target_l = max((item[4] for item in retained_spans), default=0)
         if cap > 0 and n_total < total_input_rows:
             decisions_capped_from = total_input_rows
 
@@ -1034,10 +1124,12 @@ def merge_and_validate_npz_shards(
         }
         truncated_last_episode = False
         if seen_ids:
-            for idx_s, (p, keep_n, shard_n, _l_s, _hdrs) in enumerate(retained_plan):
+            for idx_s, (p, spans, keep_n, shard_n, _l_s, _hdrs) in enumerate(retained_spans):
                 with np.load(p, allow_pickle=False) as z:
                     for id_key, seen_set in seen_ids.items():
-                        arr_id = np.asarray(z[id_key][:keep_n])
+                        full_id = np.asarray(z[id_key])
+                        parts = [full_id[st:en] for st, en in spans]
+                        arr_id = parts[0] if len(parts) == 1 else np.concatenate(parts)
                         shard_ids = set(int(x) for x in np.unique(arr_id).tolist())
                         overlap = seen_set & shard_ids
                         if overlap:
@@ -1046,15 +1138,19 @@ def merge_and_validate_npz_shards(
                                 f"Overlapping {id_key} across shards at shard {idx_s}: {len(overlap)} collisions (e.g. {sample})"
                             )
                         seen_set.update(shard_ids)
-                        del arr_id
+                        del full_id, parts, arr_id
                     if keep_n < shard_n and "episode_id" in z.files:
                         ep_col = z["episode_id"]
-                        if keep_n > 0 and int(ep_col[keep_n - 1]) == int(ep_col[keep_n]):
-                            truncated_last_episode = True
+                        for st, en in spans:
+                            if st > 0 and int(ep_col[st - 1]) == int(ep_col[st]):
+                                truncated_last_episode = True
+                            if en < shard_n and int(ep_col[en - 1]) == int(ep_col[en]):
+                                truncated_last_episode = True
                         del ep_col
 
         n_episodes = len(seen_ids["episode_id"]) if "episode_id" in seen_ids else 0
         subsystem_row_share: Dict[str, float] = {}
+        diff_row_share: Dict[str, float] = {}
 
         # Pass 2: Stream key-by-key into output ZIP (.npz) with only ONE bounded key array in RAM at a time
         out_p = Path(out_path)
@@ -1065,15 +1161,15 @@ def merge_and_validate_npz_shards(
                 tmp_npz, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
             ) as zf:
                 for k in keys:
-                    first_shape, _ = retained_plan[0][4][k]
-                    out_dtype = np.result_type(*[item[4][k][1] for item in retained_plan])
+                    first_shape, _ = retained_spans[0][5][k]
+                    out_dtype = np.result_type(*[item[5][k][1] for item in retained_spans])
                     out_shape = list(first_shape)
                     out_shape[0] = n_total
                     if k in cand_pad_keys and len(out_shape) >= 2:
-                        max_c = max(int(item[4][k][0][1]) for item in retained_plan)
+                        max_c = max(int(item[5][k][0][1]) for item in retained_spans)
                         out_shape[1] = max(int(target_k), max_c)
                     elif k in world_pad_keys and target_l > 0 and len(out_shape) >= 2:
-                        max_w = max(int(item[4][k][0][1]) for item in retained_plan)
+                        max_w = max(int(item[5][k][0][1]) for item in retained_spans)
                         out_shape[1] = max(int(target_l), max_w)
                     elif k == "world_rel_packed" and target_l > 0 and len(out_shape) == 2:
                         out_shape[1] = (int(target_l) * int(target_l) + 3) // 4
@@ -1086,28 +1182,37 @@ def merge_and_validate_npz_shards(
                         out_arr = np.zeros(tuple(out_shape), dtype=out_dtype)
 
                     row_off = 0
-                    for p, keep_n, _shard_n, l_s, _hdrs in retained_plan:
-                        row_end = row_off + keep_n
+                    for p, spans, _keep_n, _shard_n, l_s, _hdrs in retained_spans:
                         with np.load(p, allow_pickle=False) as z:
-                            arr = z[k][:keep_n]
-                            if np.issubdtype(arr.dtype, np.floating) and not np.all(np.isfinite(arr)):
-                                raise ValueError(f"Non-finite (NaN/Inf) values detected in merged array {k!r}")
-                            if k == "world_rel_packed" and target_l > 0 and arr.ndim == 2 and 0 < l_s < target_l:
-                                padded = _pad_rel_packed_2bit_batch(arr, l_s, target_l)
-                                out_arr[row_off:row_end] = padded
-                                del padded
-                            elif arr.ndim >= 2 and arr.shape[1] < out_arr.shape[1]:
-                                out_arr[row_off:row_end, : arr.shape[1]] = arr
-                            else:
-                                out_arr[row_off:row_end] = arr
-                            del arr
-                        row_off = row_end
+                            src_full = z[k]
+                            for st, en in spans:
+                                arr = src_full[st:en]
+                                row_end = row_off + (en - st)
+                                if np.issubdtype(arr.dtype, np.floating) and not np.all(np.isfinite(arr)):
+                                    raise ValueError(f"Non-finite (NaN/Inf) values detected in merged array {k!r}")
+                                if k == "world_rel_packed" and target_l > 0 and arr.ndim == 2 and 0 < l_s < target_l:
+                                    padded = _pad_rel_packed_2bit_batch(arr, l_s, target_l)
+                                    out_arr[row_off:row_end] = padded
+                                    del padded
+                                elif arr.ndim >= 2 and arr.shape[1] < out_arr.shape[1]:
+                                    out_arr[row_off:row_end, : arr.shape[1]] = arr
+                                else:
+                                    out_arr[row_off:row_end] = arr
+                                del arr
+                                row_off = row_end
+                            del src_full
 
                     if k == "sub_id" and n_total > 0:
                         uniq_s, cnts_s = np.unique(out_arr, return_counts=True)
                         for s_val, c_val in zip(uniq_s.tolist(), cnts_s.tolist()):
                             sname = SUBSYSTEM_NAMES.get(int(s_val), f"SUB_{int(s_val)}")
                             subsystem_row_share[sname] = round(float(c_val) / float(n_total), 6)
+                    elif k == "diff_id" and n_total > 0:
+                        _diff_names = {0: "prince", 1: "king", 2: "emperor", 3: "deity"}
+                        uniq_d, cnts_d = np.unique(out_arr, return_counts=True)
+                        for d_val, c_val in zip(uniq_d.tolist(), cnts_d.tolist()):
+                            dname = _diff_names.get(int(d_val), f"diff_{int(d_val)}")
+                            diff_row_share[dname] = round(float(c_val) / float(n_total), 6)
 
                     with zf.open(f"{k}.npy", "w", force_zip64=True) as entry:
                         npfmt.write_array(entry, out_arr, allow_pickle=False)
@@ -1127,7 +1232,7 @@ def merge_and_validate_npz_shards(
     meta: Dict[str, Any] = {
         "path": str(out_p),
         "n_shards": len(shard_paths),
-        "n_retained_shards": len(retained_plan),
+        "n_retained_shards": len(retained_spans),
         "n_samples": n_total,
         "n_keys": len(keys),
         "n_episodes": n_episodes,
@@ -1144,8 +1249,12 @@ def merge_and_validate_npz_shards(
         meta["episode_boundary_cut"] = True
     if single_episode_exceeded_cap:
         meta["single_episode_exceeded_cap"] = True
+    if diff_quota_applied:
+        meta["diff_quota_applied"] = True
     if subsystem_row_share:
         meta["subsystem_row_share"] = subsystem_row_share
+    if diff_row_share:
+        meta["diff_row_share"] = diff_row_share
     return meta
 
 
@@ -6909,10 +7018,45 @@ class OnlineRLLineage:
             for e in staged_entries
         )
 
+        # Bug #18: Difficulty-balanced streaming quota — under King/Emperor/Deity mixes (`target_prince < 0.50`),
+        # Prince Archipelago games finish ~2x faster and have ~2.3x more decisions/ep than King/Emperor games,
+        # flooding batches with 66-83% Prince PPO rows unless we cap Prince row share causally by Turn-0 diff_id.
+        target_prince_share = float((mix.difficulty_weights or {}).get("prince", 0.25) or 0.0)
+        max_prince_row_share: Optional[float] = (
+            min(0.45, max(0.05, target_prince_share + 0.08))
+            if target_prince_share < 0.50
+            else None
+        )
+
+        def _entry_diff_decisions(entry: Mapping[str, Any]) -> Tuple[int, int]:
+            """Return `(prince_dec, non_prince_dec)` for a staged chunk (exact if reported, else conservative est)."""
+            dec = max(0, int(entry.get("decisions", 0) or 0))
+            cm = entry.get("meta") or {}
+            if cm.get("prince_decisions") is not None and cm.get("non_prince_decisions") is not None:
+                p_d = max(0, int(cm["prince_decisions"] or 0))
+                np_d = max(0, int(cm["non_prince_decisions"] or 0))
+                return p_d, np_d
+            p_n = cm.get("prince_n")
+            g_n = cm.get("games_completed", cm.get("games"))
+            if p_n is None or g_n is None or int(g_n or 0) <= 0:
+                return 0, dec  # unknown legacy chunk metadata -> do not block
+            p_games = max(0, int(p_n or 0))
+            np_games = max(0, int(g_n or 0) - p_games)
+            # Prince episodes average ~2.2x more decisions than King/Emperor episodes
+            w_p = 2.2 * float(p_games)
+            w_np = float(np_games)
+            if (w_p + w_np) <= 0.0:
+                return 0, dec
+            p_est = int(round(dec * (w_p / (w_p + w_np))))
+            return p_est, max(0, dec - p_est)
+
         # Disk backpressure caps: never let 24-44 Spot CPU VMs dump 100+ GB of excess chunks onto
         # civ5-controller in a single poll pass. Enforce decision budget, hard staging byte cap
         # (`max_staging_bytes`), and free-disk reservation floor (`min_controller_free_bytes`).
-        poll_dec_budget_cap = max(int(poll_target_decisions * 1.5), int(poll_target_decisions) + 100000)
+        if max_prince_row_share is not None:
+            poll_dec_budget_cap = max(int(poll_target_decisions * 2.2), int(poll_target_decisions) + 200000)
+        else:
+            poll_dec_budget_cap = max(int(poll_target_decisions * 1.5), int(poll_target_decisions) + 100000)
         poll_dec_claimed = [int(accumulated_decisions)]
         max_staging_bytes = max(0, int(self.config.max_staging_bytes))
         min_controller_free_bytes = max(0, int(self.config.min_controller_free_bytes))
@@ -7211,12 +7355,28 @@ class OnlineRLLineage:
                 self._vm_last_usable_chunk_ts.setdefault(vn, now_poll_init)
 
         deadline = now_poll_init + float(self.config.stream_collect_timeout_sec)
+        non_prince_grace_deadline = min(deadline, now_poll_init + min(90.0, 0.5 * max(1.0, deadline - now_poll_init)))
+
+        def _staged_ready_for_merge(now_ts: float) -> bool:
+            if accumulated_decisions < poll_target_decisions:
+                return False
+            if max_prince_row_share is None or now_ts >= non_prince_grace_deadline:
+                return True
+            tot_p_dec = 0
+            tot_np_dec = 0
+            for _se in staged_entries:
+                _pd, _npd = _entry_diff_decisions(_se)
+                tot_p_dec += _pd
+                tot_np_dec += _npd
+            eff_usable_dec = tot_np_dec + min(tot_p_dec, int(poll_target_decisions * max_prince_row_share))
+            return eff_usable_dec >= poll_target_decisions
+
         poll_count = 0
         fleet_stream_stalled = False
         stalled_restarted_vms: List[str] = []
         stalled_evicted_vms: List[str] = []
         backfilled_vms: List[str] = []
-        while accumulated_decisions < poll_target_decisions:
+        while not _staged_ready_for_merge(float(self.clock_fn())):
             if self.stop_event.is_set():
                 break
             poll_count += 1
@@ -7374,7 +7534,7 @@ class OnlineRLLineage:
                 if added_bf:
                     backfilled_vms.extend(added_bf)
 
-            if accumulated_decisions >= poll_target_decisions:
+            if _staged_ready_for_merge(now_after_poll):
                 break
             if pass_backpressured:
                 break
@@ -7452,21 +7612,39 @@ class OnlineRLLineage:
                 },
             )
 
-        # P0 #3: Select ONLY enough chunks to reach `select_target_decisions` (max_decisions_per_update or
-        # min_decisions_per_update); leave ALL excess chunks queued in the staging buffer for the next iteration!
-        ordered_entries = sorted(
-            staged_entries,
-            key=lambda e: (int(e["meta"].get("policy_iter", 0) or 0), str(e["chunk_id"])),
-        )
+        # P0 #3 + Bug #18: Prioritize King/Emperor-rich chunks when `max_prince_row_share` is active so fast
+        # Prince Archipelago chunks never crowd out target-difficulty PPO rows; carry excess chunks forward.
+        def _chunk_sort_key(e: Mapping[str, Any]) -> Tuple[int, float, str]:
+            p_it = int(e["meta"].get("policy_iter", 0) or 0)
+            cid = str(e["chunk_id"])
+            if max_prince_row_share is None:
+                return (p_it, 0.0, cid)
+            _pd, _npd = _entry_diff_decisions(e)
+            _tot = max(1, _pd + _npd)
+            return (p_it, -float(_npd) / float(_tot), cid)
+
+        ordered_entries = sorted(staged_entries, key=_chunk_sort_key)
         selected_entries: List[Dict[str, Any]] = []
         excess_entries: List[Dict[str, Any]] = []
         selected_decisions = 0
+        selected_prince_dec = 0
+        selected_non_prince_dec = 0
         for entry in ordered_entries:
-            if selected_decisions >= select_target_decisions and selected_entries:
+            if max_prince_row_share is not None:
+                eff_sel = selected_non_prince_dec + min(
+                    selected_prince_dec, int(select_target_decisions * max_prince_row_share)
+                )
+                done_selecting = (eff_sel >= select_target_decisions) and bool(selected_entries)
+            else:
+                done_selecting = (selected_decisions >= select_target_decisions) and bool(selected_entries)
+            if done_selecting:
                 excess_entries.append(entry)
                 continue
             selected_entries.append(entry)
             selected_decisions += int(entry["decisions"])
+            _pd, _npd = _entry_diff_decisions(entry)
+            selected_prince_dec += _pd
+            selected_non_prince_dec += _npd
 
         selected_chunks = [e["meta"] for e in selected_entries]
         selected_npz_paths = [Path(e["npz_path"]) for e in selected_entries if Path(e["npz_path"]).is_file()]
@@ -7506,6 +7684,7 @@ class OnlineRLLineage:
                 merged_path,
                 observed_cp_leak=0,
                 max_decisions=self.config.max_decisions_per_update,
+                max_diff_row_shares=({0: max_prince_row_share} if max_prince_row_share is not None else None),
                 merge_lock_path=self.config.claims_dir / "npz_merge.lock",
             )
             cleanup_merged_controller_shards(merged_path, selected_npz_paths)
@@ -7672,6 +7851,7 @@ class OnlineRLLineage:
                 "stale_chunks_dropped_total": int(self._stale_chunks_dropped_total),
                 "stale_dropped_by_turn": dict(stale_dropped_by_turn),
                 "subsystem_row_share": signal_health["subsystem_row_share"],
+                "diff_row_share": dict((merge_meta or {}).get("diff_row_share") or {}),
                 "unit_orders_eligible_total": signal_health["unit_orders_eligible_total"],
                 "unit_orders_retained_total": signal_health["unit_orders_retained_total"],
                 "unit_orders_war_eligible": signal_health["unit_orders_war_eligible"],

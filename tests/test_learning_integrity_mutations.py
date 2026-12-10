@@ -1295,4 +1295,45 @@ def test_wave8_p1_1_event_time_apollo_and_ss_parts_and_end_turn_dump_mutation_re
     assert "reward_dominance_and_credit_assignment" in mut_report["failed_checks"]
 
 
+def test_mutation_bug18_uncapped_prince_flooding_vs_causal_diff_quota(tmp_path: Path) -> None:
+    """Bug #18 mutation guard: disabling max_diff_row_shares allows Prince to flood >65% of rows; enabling it enforces <=33%."""
+    ep_ids = np.concatenate([
+        np.full(30, 1, dtype=np.int64),
+        np.full(30, 2, dtype=np.int64),
+        np.full(30, 3, dtype=np.int64),
+        np.full(10, 4, dtype=np.int64),
+        np.full(10, 5, dtype=np.int64),
+        np.full(10, 6, dtype=np.int64),
+        np.full(10, 7, dtype=np.int64),
+    ])
+    diff_ids = np.concatenate([
+        np.zeros(90, dtype=np.uint8),
+        np.ones(40, dtype=np.uint8),
+    ])
+    done_arr = np.zeros(len(ep_ids), dtype=np.bool_)
+    for pos in (29, 59, 89, 99, 109, 119, 129):
+        done_arr[pos] = True
+    shard = tmp_path / "flood.npz"
+    np.savez(
+        shard,
+        episode_id=ep_ids,
+        decision_id=np.arange(len(ep_ids), dtype=np.int64),
+        diff_id=diff_ids,
+        sub_id=np.full(len(ep_ids), 11, dtype=np.int16),
+        done=done_arr,
+    )
+    # Mutated (uncapped): Prince floods 100% of a 90-row batch!
+    meta_mut = online_rl.merge_and_validate_npz_shards([shard], tmp_path / "mut.npz", max_decisions=90)
+    assert meta_mut["diff_row_share"]["prince"] > 0.65
+
+    # Fixed (causal Turn-0 diff_id quota): keeps all 40 King rows + 0 Prince (since 1 Prince ep=30 > 19.7 budget) -> 0% Prince, 100% King, 0 splits!
+    meta_fix = online_rl.merge_and_validate_npz_shards(
+        [shard], tmp_path / "fix.npz", max_decisions=90, max_diff_row_shares={0: 0.33}
+    )
+    assert meta_fix["false_terminal_flags"] == 0
+    assert meta_fix["diff_row_share"].get("prince", 0.0) <= 0.33
+    assert meta_fix["diff_row_share"].get("king", 0.0) >= 0.67
+
+
+
 

@@ -3174,6 +3174,14 @@ def run_streaming_actor(
             sample_fct1_gz=chunk_sample,
         )
         chunk_wall_s = round(max(0.0, time.monotonic() - float(bucket["first_ts"])), 2)
+        diff_decisions = {"prince": 0, "king": 0, "emperor": 0, "deity": 0}
+        _id_to_diff = {0: "prince", 1: "king", 2: "emperor", 3: "deity"}
+        for _rec in b_recs:
+            _dname = _id_to_diff.get(int(_rec.get("diff_id", 0) or 0))
+            if _dname is not None:
+                diff_decisions[_dname] += 1
+        prince_decisions = int(diff_decisions["prince"])
+        non_prince_decisions = int(max(0, len(b_recs) - prince_decisions))
         chunk_meta: Dict[str, Any] = {
             "vm_index": int(vm_index),
             "seq": int(seq),
@@ -3181,6 +3189,9 @@ def run_streaming_actor(
             "games_completed": int(tel["games_completed"]),
             "games_attempted": int(tel["games_attempted"]),
             "decisions": int(pack_meta["n_samples"]),
+            "diff_decisions": diff_decisions,
+            "prince_decisions": prince_decisions,
+            "non_prince_decisions": non_prince_decisions,
             "ckpt_sha256": str(bucket["ckpt_sha256"]),
             "policy_iter": int(p_iter),
             "cp_leak": int(tel["cp_leak"]),
