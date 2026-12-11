@@ -3400,7 +3400,9 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
     // ------------------------------------------------------------------------
     // Part 3A: Conquered Cities — Annex vs Puppet vs Raze (SUB_CITY_CONQUEST)
     // ------------------------------------------------------------------------
+    const Config& subCfg = CivFC::GetConfig();
     if (!bCombatOnly) {
+    if (subCfg.IsSubsystemEnabled(SUB_CITY_CONQUEST)) {
     const bool noAnnexTrait = (kPlayer.GetPlayerTraits() != NULL && kPlayer.GetPlayerTraits()->IsNoAnnexing());
 
     // Always rescue capital if puppeted or being razed.
@@ -3504,13 +3506,14 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
             }
         }
     }
+    } // end SUB_CITY_CONQUEST
 
     // ------------------------------------------------------------------------
     // Part 3B: City Focus & Citizen Allocation (SUB_CITY_CITIZENS)
     // NOTE: Strictly calls SetFocusType / DoReallocateCitizens — NEVER DoTurn()
     //       because CvCityCitizens::DoTurn() queries EconomicAI & CityStrategyAI!
     // ------------------------------------------------------------------------
-    {
+    if (subCfg.IsSubsystemEnabled(SUB_CITY_CITIZENS)) {
         static const CityAIFocusTypes kFocusOptions[] = {
             NO_CITY_AI_FOCUS_TYPE,
             CITY_AI_FOCUS_TYPE_FOOD,
@@ -3964,6 +3967,7 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
     }
 
     if (bCombatOnly) return;
+    if (!subCfg.IsSubsystemEnabled(SUB_CITY_PURCHASE)) return;
 
     // ------------------------------------------------------------------------
     // Part 3D: Legal Gold/Faith Purchases & Resource Tile Buys (SUB_CITY_PURCHASE)

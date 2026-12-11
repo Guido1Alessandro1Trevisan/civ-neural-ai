@@ -171,3 +171,46 @@ def test_counterfactual_rejects_silent_replay_fallback(tmp_path: Path, monkeypat
         assert result["replay_matched"] is True
         assert result["ok"] is False
 
+
+def test_p0_macro_plan_arm_env_and_portfolio_summary(tmp_path) -> None:
+    import json
+    import fc_p0_teacher_ceiling as p0
+
+    env_ctrl = p0.build_macro_plan_arm_env(
+        "w7_greedy", engine_profile="v26_space_conv_r6",
+        db_path="/tmp/db", lua_path="/tmp/lua", checkpoint="/tmp/c.cvfc",
+        audit_path="/tmp/a.json", seed=8600001,
+    )
+    assert env_ctrl["CIV5_FC_PLAN_BIAS"] == "none"
+    assert env_ctrl["CIV5_FC_SUBSYSTEM_MASK"] == hex(p0.SUBMASK_ALL_NEURAL)
+
+    env_plan = p0.build_macro_plan_arm_env(
+        "macro_expand_nc", engine_profile="v26_space_conv_r6",
+        db_path="/tmp/db", lua_path="/tmp/lua", checkpoint="/tmp/c.cvfc",
+        audit_path="/tmp/a.json", seed=8600001, strength=3.5,
+    )
+    assert env_plan["CIV5_FC_PLAN_BIAS"] == "macro_expand_nc"
+    assert env_plan["CIV5_FC_PLAN_BIAS_STRENGTH"] == "3.50"
+    assert env_plan["CIV5_FC_SUBSYSTEM_MASK"] == hex(p0.SUBMASK_ALL_NEURAL)
+
+    shard = {
+        "shard_idx": 0,
+        "exp": "macro-plans",
+        "rows": [
+            {"arm": "w7_greedy", "seed": 8600001, "map": "Pangaea.lua", "ok": True, "rc": 0, "cp_leak": 0,
+             "official_win": False, "cap_lost": True, "cap_loss_turn": 160, "cities_lost": 2,
+             "kills_total": 10, "losses_total": 20, "major_kills": 8, "major_losses": 18, "net_kd": -10,
+             "bankrupt_turns": 20, "unhappy_turns": 50, "apollo": 0, "ss_parts_added": 0, "t200_sci": 120.0, "t200_wonders": 9.0},
+            {"arm": "macro_expand_nc", "seed": 8600001, "map": "Pangaea.lua", "ok": True, "rc": 0, "cp_leak": 0,
+             "official_win": True, "cap_lost": False, "cap_loss_turn": None, "cities_lost": 0,
+             "kills_total": 20, "losses_total": 10, "major_kills": 18, "major_losses": 8, "net_kd": 10,
+             "bankrupt_turns": 2, "unhappy_turns": 10, "apollo": 1, "ss_parts_added": 6, "t200_sci": 420.0, "t200_wonders": 2.0},
+        ],
+    }
+    (tmp_path / "p0_shard_00.json").write_text(json.dumps(shard))
+    s = p0.summarize_p0(tmp_path, baseline_h10_dir=tmp_path / "none")
+    assert s["macro_portfolio_oracle"]["any_plan_wins"] == 1
+    assert s["macro_curves"]["macro_expand_nc"]["t200_sci"] == 420.0
+    assert s["macro_curves"]["w7_greedy"]["t200_wonders"] == 9.0
+
+

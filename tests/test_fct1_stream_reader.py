@@ -721,5 +721,57 @@ class TestFCT1StreamReader(unittest.TestCase):
         self.assertEqual(traj["cand_mask"].shape[0], n_steps)
 
 
+class TestFCT1VarlenReader(unittest.TestCase):
+    def test_bug60_read_cpp_fct1_stream_varlen_all_buckets_and_int16_ptr(self) -> None:
+        """Bug #60 regression: read_cpp_fct1_stream must decode FCT1_FLAG_VARLEN_WORLD (64/96/128/192 + int16 ptr)."""
+        import struct
+        from civ_ai.civ5.training.fct1_stream_reader import (
+            CPP_FCT1_DTYPE_FP16,
+            CPP_FCT1_MAGIC,
+            CPP_FCT1_VERSION,
+            FCT1_FLAG_VARLEN_WORLD,
+            FCT1_FRAME_DECISION,
+            FCT1_FRAME_OUTCOME,
+            FCT1_FRAME_WORLD,
+        )
+
+        buf = bytearray()
+        buf += struct.pack("<6I", CPP_FCT1_MAGIC, CPP_FCT1_VERSION, 24, 16, CPP_FCT1_DTYPE_FP16, FCT1_FLAG_VARLEN_WORLD)
+        for epoch_id, l_w in enumerate((64, 96, 128, 192), start=1):
+            type_id = np.zeros(l_w, dtype=np.uint8)
+            type_id[:3] = np.array([0, 1, 11], dtype=np.uint8)
+            mask = np.zeros(l_w, dtype=np.uint8)
+            mask[:3] = 1
+            hex_qr = np.zeros((l_w, 2), dtype="<i2")
+            rel_packed = np.zeros((l_w * l_w) // 4, dtype=np.uint8)
+            rel_packed[0] = 0b11100100
+            feat_active = np.ones((3, 24), dtype="<f2") * float(epoch_id)
+            buf += struct.pack("<I", FCT1_FRAME_WORLD)
+            buf += struct.pack("<Iii2h4B", epoch_id, epoch_id * 10, 0, 66, 42, 1, 3, 0, l_w)
+            buf += type_id.tobytes() + mask.tobytes() + hex_qr.tobytes() + rel_packed.tobytes() + feat_active.tobytes()
+
+            k = 3
+            ptr_high = l_w - 1  # tests >127 int16 cand_ptr for L=192
+            buf += struct.pack("<I", FCT1_FRAME_DECISION)
+            buf += struct.pack("<2i4BI4h2f", epoch_id * 10, 0, 11, 0, 0, k, epoch_id, 5, 6, 1, 0, -0.5, 0.25)
+            buf += np.zeros(16, dtype="<f2").tobytes()
+            buf += np.array([60, 61, 63], dtype=np.uint8).tobytes()
+            buf += np.array([-1, ptr_high, 2], dtype="<i2").tobytes()
+            buf += np.zeros((k, 2), dtype="<i2").tobytes()
+            buf += np.zeros((k, 16), dtype="<f2").tobytes()
+
+        buf += struct.pack("<I", FCT1_FRAME_OUTCOME)
+        buf += struct.pack("<2i4Bf", 0, 100, 1, 1, 1, 0, 50.0)
+
+        stream = read_cpp_fct1_stream(bytes(buf))
+        self.assertTrue(stream.header.is_varlen)
+        self.assertEqual([w.type_id.shape[0] for w in stream.worlds], [64, 96, 128, 192])
+        self.assertEqual([w.feat.shape for w in stream.worlds], [(64, 24), (96, 24), (128, 24), (192, 24)])
+        self.assertEqual([w.get_rel_id().shape for w in stream.worlds], [(64, 64), (96, 96), (128, 128), (192, 192)])
+        self.assertEqual([int(d.cand_ptr[1]) for d in stream.decisions], [63, 95, 127, 191])
+        self.assertEqual(len(stream.outcomes), 1)
+        self.assertEqual(stream.bytes_read, len(buf))
+
+
 if __name__ == "__main__":
     unittest.main()

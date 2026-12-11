@@ -68,6 +68,8 @@ CPP_FCT1_MAGIC: int = 0x31544346  # Little-endian ASCII "FCT1"
 CPP_FCT1_VERSION: int = 1
 CPP_FCT1_DTYPE_FP32: int = 0
 CPP_FCT1_DTYPE_FP16: int = 1
+FCT1_FLAG_VARLEN_WORLD: int = 1 << 0
+VALID_VARLEN_WORLD_BUCKETS: Tuple[int, ...] = (64, 96, 128, 192)
 
 FCT1_FRAME_WORLD: int = 1
 FCT1_FRAME_DECISION: int = 2
@@ -151,6 +153,10 @@ class CppFCT1Header:
     reserved: int
 
     @property
+    def is_varlen(self) -> bool:
+        return bool(self.reserved & FCT1_FLAG_VARLEN_WORLD)
+
+    @property
     def dtype_name(self) -> str:
         return "fp16" if self.feat_dtype == CPP_FCT1_DTYPE_FP16 else "fp32"
 
@@ -179,11 +185,12 @@ class CppWorldFrame:
         return int(self.map_w) if (self.wrap_x and self.map_w > 0) else 0
 
     def get_rel_id(self) -> np.ndarray:
+        l_w = int(self.type_id.shape[0])
         if self.rel_id is not None:
             return self.rel_id
         if self.rel_packed is not None:
-            return _unpack_rel_2bit(self.rel_packed)
-        return np.full((L_WORLD, L_WORLD), 3, dtype=np.uint8)
+            return _unpack_rel_2bit(self.rel_packed, l_world=l_w)
+        return np.full((l_w, l_w), 3, dtype=np.uint8)
 
 
 @dataclass
@@ -266,14 +273,14 @@ def _read_raw_bytes(path: _FCT1Source) -> Tuple[Union[bytes, bytearray, memoryvi
         return fp.read(), p
 
 
-def _unpack_rel_2bit(packed_1024: np.ndarray) -> np.ndarray:
-    """Vectorized unpack of 1024 bytes -> `[64, 64]` uint8 2-bit relation buckets."""
-    out = np.empty(L_WORLD * L_WORLD, dtype=np.uint8)
-    out[0::4] = packed_1024 & 0x03
-    out[1::4] = (packed_1024 >> 2) & 0x03
-    out[2::4] = (packed_1024 >> 4) & 0x03
-    out[3::4] = (packed_1024 >> 6) & 0x03
-    return out.reshape(L_WORLD, L_WORLD)
+def _unpack_rel_2bit(packed_bytes: np.ndarray, l_world: int = L_WORLD) -> np.ndarray:
+    """Vectorized unpack of `(L*L)/4` bytes -> `[L, L]` uint8 2-bit relation buckets."""
+    out = np.empty(l_world * l_world, dtype=np.uint8)
+    out[0::4] = packed_bytes & 0x03
+    out[1::4] = (packed_bytes >> 2) & 0x03
+    out[2::4] = (packed_bytes >> 4) & 0x03
+    out[3::4] = (packed_bytes >> 6) & 0x03
+    return out.reshape(l_world, l_world)
 
 
 def read_cpp_fct1_stream(
@@ -319,8 +326,11 @@ def read_cpp_fct1_stream(
     )
 
     is_fp16 = feat_dtype == CPP_FCT1_DTYPE_FP16
+    is_varlen = bool(int(reserved) & FCT1_FLAG_VARLEN_WORLD)
     f_dtype = np.dtype("<f2") if is_fp16 else np.dtype("<f4")
     f_elem_bytes = 2 if is_fp16 else 4
+    ptr_dtype = np.dtype("<i2") if is_varlen else np.dtype(np.int8)
+    ptr_elem_bytes = 2 if is_varlen else 1
     allowed_seats = frozenset(int(s) for s in seats) if seats is not None else None
 
     pos = _HEADER_STRUCT.size
@@ -331,7 +341,6 @@ def read_cpp_fct1_stream(
     world_idx_map: Dict[Tuple[int, int], int] = {}
     outcome_map: Dict[int, CppOutcomeFrame] = {}
 
-    world_fixed_tail = L_WORLD + L_WORLD + _HEX_QR_BYTES + _REL_PACKED_BYTES  # 64+64+256+1024 = 1408
     mem_plan_bytes = (D_MEM + N_PLANS) * f_elem_bytes
     act_feat_bytes = D_ACT_IN * f_elem_bytes
 
@@ -344,7 +353,7 @@ def read_cpp_fct1_stream(
         pos += 4
 
         if ftype == FCT1_FRAME_WORLD:
-            if pos + _WORLD_META_STRUCT.size + world_fixed_tail > n_bytes:
+            if pos + _WORLD_META_STRUCT.size > n_bytes:
                 if allow_truncated:
                     break
                 raise ValueError(f"Truncated WORLD frame header at offset {pos}/{n_bytes} in {src_label}")
@@ -358,13 +367,29 @@ def read_cpp_fct1_stream(
                 wrap_x,
                 n_active_meta,
                 has_mem_plan,
-                _w_res,
+                raw_l_world,
             ) = _WORLD_META_STRUCT.unpack_from(mv, pos)
             pos += _WORLD_META_STRUCT.size
 
-            # Fast zero-copy skip for discarded seats: never copy arrays or unpack rel_id[64][64]!
+            if is_varlen:
+                l_w = int(raw_l_world) if int(raw_l_world) != 0 else L_WORLD
+                if l_w not in VALID_VARLEN_WORLD_BUCKETS:
+                    raise ValueError(
+                        f"Unsupported varlen world bucket L={l_w} at offset {pos - 1}/{n_bytes} in {src_label}"
+                    )
+            else:
+                l_w = L_WORLD
+            hex_qr_bytes = l_w * 2 * 2
+            rel_packed_bytes = (l_w * l_w) // 4
+            world_fixed_tail = l_w + l_w + hex_qr_bytes + rel_packed_bytes
+            if pos + world_fixed_tail > n_bytes:
+                if allow_truncated:
+                    break
+                raise ValueError(f"Truncated WORLD frame tail at offset {pos}/{n_bytes} in {src_label}")
+
+            # Fast zero-copy skip for discarded seats: never copy arrays or unpack rel_id[L][L]!
             if allowed_seats is not None and int(seat) not in allowed_seats:
-                mask_u8 = np.frombuffer(mv, dtype=np.uint8, count=L_WORLD, offset=pos + L_WORLD)
+                mask_u8 = np.frombuffer(mv, dtype=np.uint8, count=l_w, offset=pos + l_w)
                 n_active_mask = int(np.count_nonzero(mask_u8))
                 skip_bytes = (
                     world_fixed_tail
@@ -378,23 +403,23 @@ def read_cpp_fct1_stream(
                 pos += skip_bytes
                 continue
 
-            type_id = np.frombuffer(mv, dtype=np.uint8, count=L_WORLD, offset=pos).copy()
-            pos += L_WORLD
-            mask_u8 = np.frombuffer(mv, dtype=np.uint8, count=L_WORLD, offset=pos)
+            type_id = np.frombuffer(mv, dtype=np.uint8, count=l_w, offset=pos).copy()
+            pos += l_w
+            mask_u8 = np.frombuffer(mv, dtype=np.uint8, count=l_w, offset=pos)
             mask = (mask_u8 != 0).copy()
-            pos += L_WORLD
-            hex_qr = np.frombuffer(mv, dtype="<i2", count=L_WORLD * 2, offset=pos).reshape(L_WORLD, 2).copy()
-            pos += _HEX_QR_BYTES
-            rel_packed_view = np.frombuffer(mv, dtype=np.uint8, count=_REL_PACKED_BYTES, offset=pos)
+            pos += l_w
+            hex_qr = np.frombuffer(mv, dtype="<i2", count=l_w * 2, offset=pos).reshape(l_w, 2).copy()
+            pos += hex_qr_bytes
+            rel_packed_view = np.frombuffer(mv, dtype=np.uint8, count=rel_packed_bytes, offset=pos)
             if unpack_rel:
-                rel_id: Optional[np.ndarray] = _unpack_rel_2bit(rel_packed_view)
+                rel_id: Optional[np.ndarray] = _unpack_rel_2bit(rel_packed_view, l_world=l_w)
                 rel_packed_arr: Optional[np.ndarray] = None
             else:
                 rel_id = None
                 rel_packed_arr = rel_packed_view.copy()
-            pos += _REL_PACKED_BYTES
+            pos += rel_packed_bytes
 
-            # Active-only features in ascending slot order (matches C++ `for i in 0..63: if mask[i]`)
+            # Active-only features in ascending slot order (matches C++ `for i in 0..L-1: if mask[i]`)
             n_active_mask = int(np.count_nonzero(mask))
             feat_bytes = n_active_mask * D_WORLD_IN * f_elem_bytes
             extra_mp_bytes = mem_plan_bytes if has_mem_plan != 0 else 0
@@ -403,7 +428,7 @@ def read_cpp_fct1_stream(
                     break
                 raise ValueError(f"Truncated WORLD payload at offset {pos}/{n_bytes} in {src_label}")
 
-            feat = np.zeros((L_WORLD, D_WORLD_IN), dtype=np.float32)
+            feat = np.zeros((l_w, D_WORLD_IN), dtype=np.float32)
             if n_active_mask > 0:
                 active_vals = np.frombuffer(
                     mv, dtype=f_dtype, count=n_active_mask * D_WORLD_IN, offset=pos
@@ -467,7 +492,7 @@ def read_cpp_fct1_stream(
                 raise ValueError(f"Invalid num_cands={num_cands} > {MAX_CANDS} at offset {pos} in {src_label}")
 
             k = int(num_cands)
-            cands_bytes = k * (1 + 1 + 4 + D_CAND_IN * f_elem_bytes)
+            cands_bytes = k * (1 + ptr_elem_bytes + 4 + D_CAND_IN * f_elem_bytes)
             if pos + act_feat_bytes + cands_bytes > n_bytes:
                 if allow_truncated:
                     break
@@ -483,8 +508,8 @@ def read_cpp_fct1_stream(
             if k > 0:
                 cand_verb = np.frombuffer(mv, dtype=np.uint8, count=k, offset=pos).copy()
                 pos += k
-                cand_ptr = np.frombuffer(mv, dtype=np.int8, count=k, offset=pos).copy()
-                pos += k
+                cand_ptr = np.frombuffer(mv, dtype=ptr_dtype, count=k, offset=pos).copy()
+                pos += k * ptr_elem_bytes
                 cand_rel_qr = np.frombuffer(mv, dtype="<i2", count=k * 2, offset=pos).reshape(k, 2).copy()
                 pos += k * 4
                 cand_feat = (
@@ -496,7 +521,7 @@ def read_cpp_fct1_stream(
                 pos += k * D_CAND_IN * f_elem_bytes
             else:
                 cand_verb = np.empty((0,), dtype=np.uint8)
-                cand_ptr = np.empty((0,), dtype=np.int8)
+                cand_ptr = np.empty((0,), dtype=ptr_dtype)
                 cand_rel_qr = np.empty((0, 2), dtype=np.int16)
                 cand_feat = np.empty((0, D_CAND_IN), dtype=np.float32)
 

@@ -519,14 +519,35 @@ inline void RunFullControlTurnPre(CvPlayer& kPlayer) {
         RunResearch(kPlayer, brain, audit);
     } else {
         BuiltinAISubstituteScope aiScope(ePlayer);
-        kPlayer.AI_chooseFreeTech();
-        kPlayer.AI_chooseResearch();
+        // Bug #61 Fix: NEVER call AI_chooseFreeTech() unconditionally (it grants a free tech
+        // even when GetNumFreeTechs() == 0!). Guard strictly on actual free techs and empty queue.
+        int freeGuard = 0;
+        while (kPlayer.GetNumFreeTechs() > 0 && freeGuard < 16) {
+            const int beforeFree = kPlayer.GetNumFreeTechs();
+            kPlayer.AI_chooseFreeTech();
+            if (kPlayer.GetNumFreeTechs() >= beforeFree) break;
+            ++freeGuard;
+        }
+        if (kPlayer.GetPlayerTechs() == NULL ||
+            kPlayer.GetPlayerTechs()->GetCurrentResearch() == NO_TECH) {
+            kPlayer.AI_chooseResearch();
+        }
     }
     if (wantPolRel) {
         RunPoliciesAndReligion(kPlayer, brain, audit);
     } else if (!cfg.IsSubsystemEnabled(CivFC::SUB_POLICY_CIVICS)) {
-        BuiltinAISubstituteScope aiScope(ePlayer);
-        kPlayer.AI_ChoosePolicy();
+        // Bug #61 Fix: Only invoke AI_ChoosePolicy() when a policy/tenet/ideology is actually legal.
+        const bool canChoosePol =
+            (kPlayer.GetNumFreePolicies() > 0) ||
+            (kPlayer.GetNumFreeTenets() > 0) ||
+            (!kPlayer.IsAnarchy() && kPlayer.getJONSCultureTimes100() >= kPlayer.getNextPolicyCost() * 100) ||
+            (kPlayer.GetPlayerPolicies() != NULL &&
+             kPlayer.GetPlayerPolicies()->IsTimeToChooseIdeology() &&
+             kPlayer.GetPlayerPolicies()->GetLateGamePolicyTree() == NO_POLICY_BRANCH_TYPE);
+        if (canChoosePol) {
+            BuiltinAISubstituteScope aiScope(ePlayer);
+            kPlayer.AI_ChoosePolicy();
+        }
     }
 }
 
@@ -540,7 +561,9 @@ inline void RunFullControlDiplomacy(CvPlayer& kPlayer) {
             kPlayer.GetGrandStrategyAI()->DoTurn();
         }
         if (kPlayer.GetDiplomacyAI() != NULL) {
-            kPlayer.GetDiplomacyAI()->DoTurn(static_cast<DiplomacyMode>(0));
+            // Bug #62 Fix: Vanilla CvPlayer::doTurn() calls DoTurn(DIPLO_AI_MODE_ALL = -2, NO_PLAYER).
+            // Passing DiplomacyMode(0) triggers CvDiplomacyAI::DoMakeWarOnPlayer(NO_PLAYER) SIGILL (rc=132).
+            kPlayer.GetDiplomacyAI()->DoTurn(static_cast<DiplomacyMode>(-2), NO_PLAYER);
         }
         return;
     }
@@ -718,9 +741,14 @@ inline void RunFullControlUnits(CvPlayer& kPlayer) {
         if (CivFC::IsTeacherRecordSeat(ePlayer)) {
             EnsureTeacherFCT1BridgeRegistered();
         }
-        kPlayer.UpdateDangerPlots();
-        kPlayer.GetTacticalAI()->Update();
-        kPlayer.GetTacticalAI()->CleanUp();
+        {
+            // Bug #63 Fix: Wrap intentional diagnostic TacticalAI substitution in BuiltinAISubstituteScope
+            // so TacticalAI::Update() does not log false cp_leak orders while still preserving teacher recording.
+            BuiltinAISubstituteScope aiScope(ePlayer);
+            kPlayer.UpdateDangerPlots();
+            kPlayer.GetTacticalAI()->Update();
+            kPlayer.GetTacticalAI()->CleanUp();
+        }
         if (wantCityCombat && kPlayer.isTurnActive()) {
             RunCityManagementAndCombat(kPlayer, brain, audit, true);
         }

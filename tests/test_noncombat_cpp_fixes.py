@@ -562,3 +562,93 @@ def test_bug53_build_rejects_binary_without_fcst_host_save_code() -> None:
         assert marker.decode() in host, "marker must be a string the host patch really prints"
     build_src = (REPO_ROOT / "scripts/build_and_verify_v26_varlen.py").read_text(encoding="utf-8")
     assert "assert not missing_host_markers" in build_src
+
+
+def test_bugs61_62_63_64_subiso_delegation_guards_and_macro_plan_tilts() -> None:
+    """Bugs #61-#64 + Hypothesis #14 macro-plan logit tilt regression tests."""
+    player_src = _strip_cpp_comments(PLAYER_H.read_text(encoding="utf-8"))
+    empire_src = _strip_cpp_comments((REPO_ROOT / "cpp/policy/CivFullControlEmpire.h").read_text(encoding="utf-8"))
+
+    # Bug #61: AI_chooseFreeTech strictly guarded by GetNumFreeTechs() > 0; AI_ChoosePolicy guarded by eligibility
+    pre_fn = _extract_cpp_function(player_src, r"\binline\s+void\s+RunFullControlTurnPre\s*\(")
+    assert "while (kPlayer.GetNumFreeTechs() > 0" in pre_fn
+    assert "GetCurrentResearch() == NO_TECH" in pre_fn
+    assert "kPlayer.GetNumFreePolicies() > 0" in pre_fn
+
+    # Bug #62: DiplomacyAI::DoTurn called with DIPLO_AI_MODE_ALL (-2, NO_PLAYER), never DiplomacyMode(0)
+    diplo_fn = _extract_cpp_function(player_src, r"\binline\s+void\s+RunFullControlDiplomacy\s*\(")
+    assert "static_cast<DiplomacyMode>(-2), NO_PLAYER" in diplo_fn
+    assert "static_cast<DiplomacyMode>(0)" not in diplo_fn
+
+    # Bug #63: TacticalAI::Update() wrapped inside BuiltinAISubstituteScope
+    units_fn = _extract_cpp_function(player_src, r"\binline\s+void\s+RunFullControlUnits\s*\(")
+    tact_pos = units_fn.index("kPlayer.GetTacticalAI()->Update();")
+    assert "BuiltinAISubstituteScope aiScope(ePlayer);" in units_fn[max(0, tact_pos - 220):tact_pos]
+
+    # Bug #64: RunCityManagementAndCombat gates SUB_CITY_CONQUEST, SUB_CITY_CITIZENS, SUB_CITY_PURCHASE
+    city_fn = _extract_cpp_function(empire_src, r"\binline\s+void\s+RunCityManagementAndCombat\s*\(")
+    assert "IsSubsystemEnabled(SUB_CITY_CONQUEST)" in city_fn
+    assert "IsSubsystemEnabled(SUB_CITY_CITIZENS)" in city_fn
+    assert "IsSubsystemEnabled(SUB_CITY_PURCHASE)" in city_fn
+
+    # Executable g++ check for PLAN_BIAS_MACRO_* (PLAN_BIAS_NONE is exact 0.0f no-op; early wonders suppressed; NC/Sci/Settler boosted)
+    gxx = shutil.which("g++")
+    if gxx is not None:
+        code = r'''
+#include "CivFullControlCore.h"
+#include <cassert>
+#include <cstring>
+int main() {
+    using namespace CivFC;
+    assert(ParsePlanBiasMode("macro_no_wonder_sci") == PLAN_BIAS_MACRO_NO_WONDER_SCI);
+    assert(ParsePlanBiasMode("macro_expand_nc") == PLAN_BIAS_MACRO_EXPAND_NC);
+    assert(ParsePlanBiasMode("macro_balanced_defense") == PLAN_BIAS_MACRO_BALANCED_DEFENSE);
+    assert(ParsePlanBiasMode("macro_military_econ") == PLAN_BIAS_MACRO_MILITARY_ECON);
+    assert(ParsePlanBiasMode("none") == PLAN_BIAS_NONE);
+
+    DecisionContext ctx;
+    ctx.turn = 45;
+    ctx.sub = SUB_CITY_PRODUCTION;
+    ctx.empire_feat[EF_CITIES_LOG] = 0.35f; // < 4 cities
+    ctx.empire_feat[EF_IS_UNHAPPY] = 0.0f;
+    ctx.empire_feat[EF_HAPPINESS_NORM] = 0.25f;
+
+    Candidate cWonder = MakeCandidate(10, 1, 0, 0, "BUILDING_STONEHENGE");
+    cWonder.feat[12] = 1.0f;
+    assert(DefaultBootstrapBrain::ComputePlanBiasTilt(ctx, cWonder, PLAN_BIAS_NONE, 4.0f) == 0.0f);
+    assert(DefaultBootstrapBrain::ComputePlanBiasTilt(ctx, cWonder, PLAN_BIAS_MACRO_NO_WONDER_SCI, 4.0f) < -4.0f);
+
+    Candidate cLib = MakeCandidate(11, 1, 0, 0, "BUILDING_LIBRARY");
+    cLib.feat[8] = 1.0f;
+    assert(DefaultBootstrapBrain::ComputePlanBiasTilt(ctx, cLib, PLAN_BIAS_MACRO_NO_WONDER_SCI, 4.0f) > 3.0f);
+
+    Candidate cSettler = MakeCandidate(12, 0, 0, 0, "UNIT_SETTLER");
+    cSettler.feat[8] = 1.0f;
+    assert(DefaultBootstrapBrain::ComputePlanBiasTilt(ctx, cSettler, PLAN_BIAS_MACRO_EXPAND_NC, 4.0f) > 3.0f);
+
+    Candidate cNC = MakeCandidate(13, 1, 0, 0, "BUILDING_NATIONAL_COLLEGE");
+    cNC.feat[12] = 0.5f;
+    cNC.feat[8] = 1.0f;
+    assert(DefaultBootstrapBrain::ComputePlanBiasTilt(ctx, cNC, PLAN_BIAS_MACRO_EXPAND_NC, 4.0f) > 6.0f);
+
+    ctx.sub = SUB_CITY_PURCHASE;
+    ctx.actor_id = 0;
+    ctx.empire_feat[EF_AT_WAR_COUNT] = 0.25f;
+    Candidate cBuyArch = MakeCandidate(5, (1 << 2) | 1, 0, 0, "UNIT_COMPOSITE_BOWMAN");
+    cBuyArch.feat[8] = 1.0f;
+    assert(DefaultBootstrapBrain::ComputePlanBiasTilt(ctx, cBuyArch, PLAN_BIAS_MACRO_BALANCED_DEFENSE, 4.0f) > 3.0f);
+    assert(DefaultBootstrapBrain::ComputePlanBiasTilt(ctx, cBuyArch, PLAN_BIAS_NONE, 4.0f) == 0.0f);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            src_p = Path(tmp) / "test_macro_bias.cpp"
+            bin_p = Path(tmp) / "test_macro_bias"
+            src_p.write_text(code, encoding="utf-8")
+            subprocess.run(
+                [gxx, "-std=c++14", "-Wall", "-Wextra", "-Werror", f"-I{REPO_ROOT / 'cpp/policy'}", str(src_p), "-o", str(bin_p)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run([str(bin_p)], check=True)

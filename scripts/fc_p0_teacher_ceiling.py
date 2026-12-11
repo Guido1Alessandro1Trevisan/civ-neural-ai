@@ -65,6 +65,15 @@ HYBRID_ARMS = (
     "w7_builtin_war_pkg",
 )
 
+MACRO_PLAN_ARMS = (
+    "w7_greedy",
+    "macro_no_wonder_sci",
+    "macro_expand_nc",
+    "macro_balanced_defense",
+    "macro_military_econ",
+)
+DEFAULT_MACRO_PLAN_STRENGTH = 3.5
+
 DEFAULT_HYBRID_SEEDS_PER_MAP = 12  # 36 Turn-0 King seeds: 8600001..8600036
 DEFAULT_SEARCH_SEEDS_PER_MAP = 6   # 18 Turn-0 King seeds (6P/6C/6A)
 DEFAULT_SEARCH_TEMPS = (0.0, 0.25, 0.25, 0.35, 0.35, 0.45)
@@ -118,6 +127,43 @@ def build_hybrid_arm_env(
         env["CIV5_FC_SUBSYSTEM_MASK"] = hex(SUBMASK_NO_PROD_BUY)
     else:
         raise ValueError(f"Unknown hybrid arm: {arm}")
+    return env
+
+
+def build_macro_plan_arm_env(
+    arm: str,
+    *,
+    engine_profile: str,
+    db_path: str,
+    lua_path: str,
+    checkpoint: str,
+    audit_path: str,
+    seed: int,
+    strength: float = DEFAULT_MACRO_PLAN_STRENGTH,
+) -> Dict[str, str]:
+    """100% pure-neural legal action space (cp_leak=0, strict FoW) with training/search-time macro plan tilt."""
+    env = h10.build_arm_env(
+        "w7_greedy",
+        engine_profile=engine_profile,
+        db_path=db_path,
+        lua_path=lua_path,
+        checkpoint=checkpoint,
+        audit_path=audit_path,
+        seed=seed,
+        temp=0.0,
+        rep=0,
+        opp_handicap="HANDICAP_KING",
+    )
+    env["CIV5_FC_SUBSYSTEM_MASK"] = hex(SUBMASK_ALL_NEURAL)
+    if arm == "w7_greedy":
+        env["CIV5_FC_PLAN_BIAS"] = "none"
+    elif arm in ("macro_no_wonder_sci", "macro_expand_nc", "macro_balanced_defense", "macro_military_econ"):
+        env["CIV5_FC_PLAN_BIAS"] = arm
+        env["CIV5_FC_PLAN_BIAS_STRENGTH"] = f"{float(strength):.2f}"
+        env["CIV5_FC_PLAN_START_TURN"] = "0"
+        env["CIV5_FC_PLAN_END_TURN"] = "330"
+    else:
+        raise ValueError(f"Unknown macro plan arm: {arm}")
     return env
 
 
@@ -214,7 +260,8 @@ def run_segment_rollout(
             stdout_tail = ""
 
         aud_info = fc_eval.parse_audit_json(aud, stdout_text=stdout_tail, seat=0)
-        cp_leak = int(aud_info.get("cp_leak", 0)) if aud.is_file() else 0
+        require_audit = str(run_env.get("CIV5_FULL_CONTROL_MASK", "0")).strip() not in ("", "0", "0x0")
+        cp_leak = int(aud_info.get("cp_leak", 0)) if aud.is_file() else (-1 if require_audit else 0)
         s_info = fc_eval.parse_summary_csv(sc, seat=0) if sc.is_file() else {}
         e_info = fc_eval.parse_events_csv(ev, seat=0) if ev.is_file() else {}
         xr = e_info.get("xray") or {}
@@ -228,6 +275,7 @@ def run_segment_rollout(
         term_prod = float(term_snap.get("prod", 0.0) or 0.0)
         term_mil_str = int(term_snap.get("mil", 0) or 0)
         term_mil_units = int(term_snap.get("units", 0) or 0)
+        turn_snaps: Dict[int, Dict[str, Any]] = {}
         if sc.is_file():
             import csv as _csv
             with open(sc, "r", encoding="utf-8") as fp:
@@ -235,6 +283,9 @@ def run_segment_rollout(
                 for rr in _csv.DictReader(fp):
                     if int(rr.get("player", -1)) == 0:
                         last_r = rr
+                        t_i = int(float(rr.get("turn", -1) or -1))
+                        if t_i in (50, 100, 150, 200):
+                            turn_snaps[t_i] = rr
                 if last_r:
                     term_cities = int(float(last_r.get("cities", term_cities) or 0))
                     term_pop = int(float(last_r.get("pop", term_pop) or 0))
@@ -242,6 +293,18 @@ def run_segment_rollout(
                     term_prod = float(last_r.get("prod", last_r.get("production", term_prod)) or 0)
                     term_mil_str = int(float(last_r.get("mil", last_r.get("mil_might", term_mil_str)) or 0))
                     term_mil_units = int(float(last_r.get("units", term_mil_units) or 0))
+
+        def _snap_val(t_key: int, *cols: str) -> Optional[float]:
+            rr = turn_snaps.get(t_key)
+            if not rr:
+                return None
+            for col in cols:
+                if col in rr and rr[col] not in ("", None):
+                    try:
+                        return float(rr[col])
+                    except ValueError:
+                        pass
+            return None
 
         victory_type = str(e_info.get("victory_type", "") or "")
         real_victory = victory_type.upper() not in ("", "CUTOFF", "NONE")
@@ -255,13 +318,24 @@ def run_segment_rollout(
         cap_loss_turn = h10.first_capital_loss_turn(ev, seat=0) if ev.is_file() else None
         cap_lost = bool(e_info.get("cap_lost", False) or (cap_loss_turn is not None) or (not term_alive))
         apollo, ss_parts_added, t200_sci_raw = h10.extract_space_and_science(s_info, e_info)
-        t100_sci = (snaps.get("T100") or snaps.get(100) or {}).get("sci")
+        t100_sci = _snap_val(100, "science", "sci")
+        if t100_sci is None:
+            t100_sci = (snaps.get("T100") or snaps.get(100) or {}).get("sci")
         if t100_sci is None and end_turn == 100:
             t100_sci = term_sci
-        t150_sci = (snaps.get("T150") or snaps.get(150) or {}).get("sci")
+        t150_sci = _snap_val(150, "science", "sci")
+        if t150_sci is None:
+            t150_sci = (snaps.get("T150") or snaps.get(150) or {}).get("sci")
         if t150_sci is None and end_turn == 150:
             t150_sci = term_sci
-        t200_sci = t200_sci_raw if end_turn >= 200 else None
+        t200_sci = _snap_val(200, "science", "sci")
+        if t200_sci is None and end_turn >= 200:
+            t200_sci = t200_sci_raw
+        t100_cities = _snap_val(100, "cities")
+        t200_cities = _snap_val(200, "cities")
+        t200_wonders = _snap_val(200, "wonders")
+        t100_techs = _snap_val(100, "techs")
+        t200_techs = _snap_val(200, "techs")
         kills = (
             int(xr.get("units_killed_land", 0) or 0)
             + int(xr.get("units_killed_naval", 0) or 0)
@@ -279,7 +353,7 @@ def run_segment_rollout(
         dead = not term_alive
 
         row = {
-            "ok": rc == 0,
+            "ok": (rc == 0) and (cp_leak == 0),
             "rc": rc,
             "cp_leak": cp_leak,
             "end_turn": end_turn,
@@ -303,6 +377,11 @@ def run_segment_rollout(
             "t100_sci": t100_sci,
             "t150_sci": t150_sci,
             "t200_sci": t200_sci,
+            "t100_cities": t100_cities,
+            "t200_cities": t200_cities,
+            "t200_wonders": t200_wonders,
+            "t100_techs": t100_techs,
+            "t200_techs": t200_techs,
             "term_cities": term_cities,
             "term_pop": term_pop,
             "term_sci": round(term_sci, 2),
@@ -486,6 +565,11 @@ def run_receding_horizon_game(
             "t100_sci": t100_sci,
             "t150_sci": t150_sci,
             "t200_sci": t200_sci,
+            "t100_cities": t100_cities,
+            "t200_cities": t200_cities,
+            "t200_wonders": t200_wonders,
+            "t100_techs": t100_techs,
+            "t200_techs": t200_techs,
             "cp_leak": int(cp_leak_sum),
             "n_segments": len(seg_trace),
             "non_greedy_picks": int(non_greedy_picks),
@@ -548,6 +632,48 @@ def run_worker(args: argparse.Namespace) -> None:
         if my_jobs:
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(int(args.workers), len(my_jobs))) as ex:
                 rows = list(ex.map(_run_h, my_jobs))
+    elif args.exp == "macro-plans":
+        seeds36 = make_matched_king_seeds(int(args.seeds_per_map))
+        jobs_m: List[Tuple[str, int, str]] = []
+        for arm in MACRO_PLAN_ARMS:
+            for s, m in seeds36:
+                jobs_m.append((arm, s, m))
+        my_jobs_m = [j for i, j in enumerate(jobs_m) if (i % n_sh) == si]
+        print(f"[p0-ceiling shard {si}/{n_sh}] macro-plans jobs={len(my_jobs_m)}", flush=True)
+
+        def _run_m(job: Tuple[str, int, str]) -> Dict[str, Any]:
+            arm, seed, map_name = job
+            env = build_macro_plan_arm_env(
+                arm,
+                engine_profile=ei.DEFAULT_ENGINE_PROFILE,
+                db_path=args.db_path,
+                lua_path=args.lua_root,
+                checkpoint=args.checkpoint,
+                audit_path="/dev/null",
+                seed=seed,
+                strength=float(getattr(args, "plan_strength", DEFAULT_MACRO_PLAN_STRENGTH)),
+            )
+            r = run_segment_rollout(
+                env=env,
+                seed=seed,
+                map_name=map_name,
+                binary=args.binary,
+                db_path=args.db_path,
+                lua_flags=lua_flags,
+                turns=330,
+                load_save=None,
+                save_turn=-1,
+                save_out=None,
+                timeout_sec=420.0,
+            )
+            r["arm"] = arm
+            r["seed"] = int(seed)
+            r["map"] = str(map_name)
+            return r
+
+        if my_jobs_m:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(int(args.workers), len(my_jobs_m))) as ex:
+                rows = list(ex.map(_run_m, my_jobs_m))
     elif args.exp == "receding-search":
         seeds18 = make_matched_king_seeds(int(args.seeds_per_map))
         jobs_s: List[Tuple[str, int, str, Tuple[float, ...]]] = []
@@ -601,7 +727,7 @@ def summarize_p0(out_dir: Path, *, baseline_h10_dir: Optional[Path] = None) -> D
         "paired_vs_h10_w7_greedy": {},
     }
     h10_base: List[Dict[str, Any]] = []
-    bdir = baseline_h10_dir or (REPO_ROOT / "runs/h10_teacher_diagnostic_v3")
+    bdir = baseline_h10_dir or (REPO_ROOT / "runs/h10_teacher_diagnostic_v4_winners")
     if bdir.is_dir():
         for sp in sorted(bdir.glob("shard_*_meta.json")):
             sd = json.loads(sp.read_text())
@@ -611,6 +737,38 @@ def summarize_p0(out_dir: Path, *, baseline_h10_dir: Optional[Path] = None) -> D
     if h10_base:
         for a, rs in by_arm.items():
             summary["paired_vs_h10_w7_greedy"][a] = h10.summarize_paired_vs_base(h10_base, rs)
+    if by_arm.get("w7_greedy") and len(by_arm["w7_greedy"]) >= 12:
+        summary["paired_vs_matched_w7_greedy"] = {
+            a: h10.summarize_paired_vs_base(by_arm["w7_greedy"], rs)
+            for a, rs in by_arm.items() if a != "w7_greedy"
+        }
+    # Macro curve summary per arm (alive seats)
+    macro_curves: Dict[str, Dict[str, Any]] = {}
+    for a, rs in by_arm.items():
+        mc: Dict[str, Any] = {}
+        for col in ("t100_cities", "t200_cities", "t100_sci", "t150_sci", "t200_sci", "t200_wonders", "t100_techs", "t200_techs", "unhappy_turns"):
+            vals = [float(r[col]) for r in rs if r.get("ok") and r.get(col) is not None]
+            if vals:
+                mc[col] = round(float(np.mean(vals)), 2)
+        if mc:
+            macro_curves[a] = mc
+    if macro_curves:
+        summary["macro_curves"] = macro_curves
+    # Oracle portfolio best-of-macro-plans per seed (upper bound for multi-plan branching)
+    macro_plan_rows = [r for r in rows if r.get("ok") and str(r.get("arm", "")).startswith("macro_")]
+    if macro_plan_rows:
+        by_seed: Dict[int, List[Dict[str, Any]]] = {}
+        for r in macro_plan_rows:
+            by_seed.setdefault(int(r["seed"]), []).append(r)
+        any_win = sum(1 for rs in by_seed.values() if any(r.get("official_win") for r in rs))
+        any_keep_cap = sum(1 for rs in by_seed.values() if any(not r.get("cap_lost") for r in rs))
+        summary["macro_portfolio_oracle"] = {
+            "n_seeds": len(by_seed),
+            "any_plan_wins": any_win,
+            "any_plan_win_pct": round(100.0 * any_win / max(1, len(by_seed)), 2),
+            "any_plan_cap_kept": any_keep_cap,
+            "any_plan_cap_kept_pct": round(100.0 * any_keep_cap / max(1, len(by_seed)), 2),
+        }
     # The segmented K=1 greedy arm is the matched control: it shares the save/reload path (Bug #26 reload
     # divergence) that the unsegmented H10 baseline does not.
     if by_arm.get("receding_greedy_k1_ctrl"):
@@ -692,6 +850,7 @@ def launch_fleet(args: argparse.Namespace) -> int:
                     f"--checkpoint {rr}/weights/{ckpt.name} "
                     f"--db-path {fleet.DEFAULT_DB} --lua-root {fleet.DEFAULT_LUA} "
                     f"--seeds-per-map {int(args.seeds_per_map)} --ctrl-seeds-per-map {int(args.ctrl_seeds_per_map)} --horizon {int(args.horizon)} "
+                    f"--plan-strength {float(args.plan_strength):.2f} "
                     f"--workers {int(args.workers)}"
                 )
                 r = subprocess.run([*fleet._ssh_base(ip), remote_cmd], capture_output=True, text=True, timeout=3000)
@@ -726,7 +885,8 @@ def launch_fleet(args: argparse.Namespace) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description="P0.3 Full-Game Teacher Ceiling Diagnostics")
     ap.add_argument("--mode", choices=["worker", "launch", "summarize"], default="launch")
-    ap.add_argument("--exp", choices=["hybrid-subs", "receding-search"], required=True)
+    ap.add_argument("--exp", choices=["hybrid-subs", "receding-search", "macro-plans"], required=True)
+    ap.add_argument("--plan-strength", type=float, default=DEFAULT_MACRO_PLAN_STRENGTH)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--binary", default=ei.DEFAULT_BINARY)
     ap.add_argument("--checkpoint", default=ei.DEFAULT_W7_CKPT)
