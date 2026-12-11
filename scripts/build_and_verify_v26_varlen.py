@@ -374,6 +374,14 @@ if player_ai_cpp.is_file():
             "Failed wiring CivFC::RunFullControlConquerCity in CvPlayerAI::AI_conquerCity"
         )
 
+# Rebuild stale precompiled headers if system headers (e.g. /usr/include/stdlib.h) were updated
+stdlib_h = Path("/usr/include/stdlib.h")
+if stdlib_h.is_file():
+    stdlib_mt = stdlib_h.stat().st_mtime
+    for pch in bld.rglob("*.pch"):
+        if pch.stat().st_mtime < stdlib_mt:
+            pch.unlink()
+
 t0 = time.monotonic()
 nproc = str(os.cpu_count() or 64)
 rb = subprocess.run(["cmake", "--build", str(bld), "--target", "civ5-headless", "-j", nproc], capture_output=True, text=True)

@@ -667,7 +667,7 @@ inline const TechUnlockTable& GetTechUnlockTable() {
     // Single O(Builds * R) pass: CvBuildInfo tile improvements (Plantations, Quarries, Camps, Fishing Boats, Oil Wells, etc.).
     for (int bi = 0; bi < nBuilds; ++bi) {
         const CvBuildInfo* pkBuild = GC.getBuildInfo(static_cast<BuildTypes>(bi));
-        if (pkBuild == NULL || pkBuild->isRepair() || pkBuild->isFeatureRemoveOnly()) continue;
+        if (pkBuild == NULL || pkBuild->isRepair()) continue;
         const int impIdx = pkBuild->getImprovement();
         if (impIdx == NO_IMPROVEMENT || impIdx < 0 || impIdx >= nImps) continue;
         const CvImprovementEntry* pkImp = GC.getImprovementInfo(static_cast<ImprovementTypes>(impIdx));
@@ -1574,7 +1574,7 @@ inline WCResolutionSemantics EvaluateWCResolutionSemantics(CvPlayer& kPlayer,
             const int rawVotesForWL = GC.getGame().GetVotesNeededForDiploVictory();
             const PlayerTypes eChoice = static_cast<PlayerTypes>(iChoice);
             if (pLeague != NULL && rawVotesForWL > 0 && pLeague->IsMember(eChoice)) {
-                const int rVotes = pLeague->CalculateStartingVotesForMember(eChoice, false);
+                const int rVotes = const_cast<CvLeague*>(pLeague)->CalculateStartingVotesForMember(eChoice, false);
                 rRatio = ClampF(static_cast<float>(rVotes) / static_cast<float>(rawVotesForWL), 0.0f, 1.5f);
             }
             sem.impact_on_us = -0.60f - 0.60f * rRatio;
