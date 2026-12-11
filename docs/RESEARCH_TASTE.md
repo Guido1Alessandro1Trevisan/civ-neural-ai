@@ -34,7 +34,7 @@ Measured across `960001..960072` (72 fresh King seeds) and paired diagnostics (`
 6. **Governor v2 and the two terms that now bind (High confidence for process, Low for win size), 2026-12-11:**
    - v2 (`MACRO=3`, `19da5ac06eb4`) halves bankrupt and unhappy turns and lifts kept-capital T200 science `+107` to `+143` on a dev and a fresh panel. Wins are `14/144` vs `9/144` for v1 (paired `12/7`, `p=0.18`). v1 across four panels is `25/288 = 8.7%`.
    - Capital loss is `61-63%` in every arm, neural control included. Macro fixes do not move it. First-worker priority alone raised development and lost 4 more capitals.
-   - Kept-capital games convert at about one in three; Apollo to launch takes `55-88` turns. `SPACE=2` on v2 gave `12/72` vs `9/72` on dev (paired `6/3`), unreplicated.
+   - Kept-capital games convert at about one in three; Apollo to launch takes `55-88` turns. `SPACE=2` on v2 gave `12/72` vs `9/72` on dev (paired `6/3`) and `5/72` vs `5/72` on fresh seeds: not replicated.
    - Screening endpoints from here: paired capitals kept, and launch turn in kept-capital games. A 3pp win difference at this level needs 300+ pairs.
 
 ---
