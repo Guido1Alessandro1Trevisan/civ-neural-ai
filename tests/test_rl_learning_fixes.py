@@ -3750,6 +3750,101 @@ def test_bug42_double_spot_gpu_preemption_recovers_via_fallback_burst(tmp_path: 
     ]
 
 
+def test_bug72_select_streaming_chunks_honors_prince_floor_under_king_surplus() -> None:
+    """Regression test (Bug #72): when pure King/Emperor chunks exceed `select_target_decisions`,
+    `select_streaming_chunks_for_merge` MUST reserve newest-policy Prince-bearing chunks up to
+    `min_prince_row_share` first so `merge_and_validate_npz_shards`'s floor is never starved to 0%."""
+    import fc_online_rl as online_rl
+
+    def _diff_fn(e):
+        m = e["meta"]
+        return int(m["p_dec"]), int(m["np_dec"])
+
+    def _scen_fn(e):
+        m = e["meta"]
+        return int(m["sc_dec"]), int(m["fu_dec"])
+
+    # Exact live pattern from realbnw_w14a_w7_ppo iter 3/4: >300k pure King/Emperor chunks + 72k Prince chunks
+    # all at the same newest policy_iter=2.
+    king_only = [
+        {
+            "chunk_id": f"ke_{i:02d}",
+            "decisions": 26000,
+            "meta": {"policy_iter": 2, "p_dec": 0, "np_dec": 26000, "sc_dec": 0, "fu_dec": 26000},
+        }
+        for i in range(13)  # 338k pure King/Emperor
+    ]
+    prince_bearing = [
+        {
+            "chunk_id": f"pr_{i:02d}",
+            "decisions": 24000,
+            "meta": {"policy_iter": 2, "p_dec": 15000, "np_dec": 9000, "sc_dec": 0, "fu_dec": 24000},
+        }
+        for i in range(4)  # 60k Prince + 36k non-Prince
+    ]
+    stale_prince = [
+        {
+            "chunk_id": "pr_stale",
+            "decisions": 30000,
+            "meta": {"policy_iter": 1, "p_dec": 30000, "np_dec": 0, "sc_dec": 0, "fu_dec": 30000},
+        }
+    ]
+    staged = king_only + prince_bearing + stale_prince
+
+    # Without min_prince_row_share (legacy behavior), pure King/Emperor chunks starve Prince to 0.
+    sel_legacy, _ = online_rl.select_streaming_chunks_for_merge(
+        staged,
+        select_target_decisions=260000,
+        max_prince_row_share=0.33,
+        max_scenario_row_share=None,
+        entry_diff_fn=_diff_fn,
+        entry_scen_fn=_scen_fn,
+    )
+    assert sum(e["meta"]["p_dec"] for e in sel_legacy) == 0
+
+    # With min_prince_row_share=0.15 (target floor = 39,000), newest-policy Prince chunks are reserved
+    # AND enough non-Prince decisions are still included to fill the 260k target!
+    sel_fixed, exc_fixed = online_rl.select_streaming_chunks_for_merge(
+        staged,
+        select_target_decisions=260000,
+        max_prince_row_share=0.33,
+        max_scenario_row_share=None,
+        entry_diff_fn=_diff_fn,
+        entry_scen_fn=_scen_fn,
+        min_prince_row_share=0.15,
+    )
+    sel_p = sum(e["meta"]["p_dec"] for e in sel_fixed)
+    sel_np = sum(e["meta"]["np_dec"] for e in sel_fixed)
+    assert sel_p >= 39000, f"Expected >= 39k Prince rows reserved, got {sel_p}"
+    assert sel_np >= 174200, f"Expected >= 67% non-Prince rows alongside Prince floor, got {sel_np}"
+    assert all(e["chunk_id"] != "pr_stale" for e in sel_fixed), "Must prefer newest policy_iter=2 over stale iter=1"
+    assert len(sel_fixed) + len(exc_fixed) == len(staged)
+
+    # Also verify scenario-bank 2-pool mode reserves full-game Prince chunks without starving scenarios.
+    scen_chunks = [
+        {
+            "chunk_id": f"sc_{i:02d}",
+            "decisions": 20000,
+            "meta": {"policy_iter": 2, "p_dec": 0, "np_dec": 20000, "sc_dec": 20000, "fu_dec": 0},
+        }
+        for i in range(8)
+    ]
+    sel_sc_mode, exc_sc_mode = online_rl.select_streaming_chunks_for_merge(
+        staged + scen_chunks,
+        select_target_decisions=260000,
+        max_prince_row_share=0.33,
+        max_scenario_row_share=0.35,
+        entry_diff_fn=_diff_fn,
+        entry_scen_fn=_scen_fn,
+        min_prince_row_share=0.15,
+    )
+    assert sum(e["meta"]["p_dec"] for e in sel_sc_mode) >= 39000
+    assert sum(e["meta"]["sc_dec"] for e in sel_sc_mode) >= 80000
+    assert sum(e["meta"]["fu_dec"] for e in sel_sc_mode) >= 160000
+    assert len(sel_sc_mode) + len(exc_sc_mode) == len(staged) + len(scen_chunks)
+
+
+
 
 
 

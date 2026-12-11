@@ -446,9 +446,13 @@ def select_streaming_chunks_for_merge(
     max_scenario_row_share: Optional[float],
     entry_diff_fn: Callable[[Mapping[str, Any]], Tuple[int, int]],
     entry_scen_fn: Callable[[Mapping[str, Any]], Tuple[int, int]],
+    min_prince_row_share: Optional[float] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Select newest-policy chunks honoring both Prince and causal scenario quotas (Bugs #31/#33/#36).
+    """Select newest-policy chunks honoring Prince floor/cap and causal scenario quotas (Bugs #31/#33/#36/#72).
 
+    When `min_prince_row_share` is active alongside `max_prince_row_share`, reserves newest-policy
+    Prince-bearing chunks up to `target_prince_floor` first so pure King/Emperor chunks cannot
+    starve Prince down to 0% before `merge_and_validate_npz_shards`'s floor runs (Bug #72).
     When `max_scenario_row_share` is active, selects from full-game-bearing chunks up to `target_full_sel`
     and scenario-bearing chunks up to `target_scen_sel` (both strictly newest `policy_iter` first) before
     any fallback top-up — preventing both 100%-scenario floods AND 0%-scenario starvation!
@@ -462,14 +466,55 @@ def select_streaming_chunks_for_merge(
         _tot = max(1, int(_pd) + int(_npd))
         return (-p_it, -float(_npd) / float(_tot), cid)
 
+    def _prince_floor_sort_key(item: Tuple[int, Dict[str, Any]]) -> Tuple[int, int, str]:
+        _idx, e = item
+        p_it = int(e["meta"].get("policy_iter", 0) or 0)
+        _pd, _npd = entry_diff_fn(e)
+        return (-p_it, -int(_pd), str(e["chunk_id"]))
+
+    eff_min_prince = 0.0
+    if (
+        min_prince_row_share is not None
+        and max_prince_row_share is not None
+        and float(min_prince_row_share) > 0.0
+    ):
+        eff_min_prince = min(float(min_prince_row_share), float(max_prince_row_share))
+    target_prince_floor = (
+        int(math.floor(float(select_target_decisions) * eff_min_prince))
+        if eff_min_prince > 0.0
+        else 0
+    )
+
     ordered_entries = sorted(staged_entries, key=_chunk_sort_key)
     if max_scenario_row_share is None:
+        selected_ids_no_scen: set[int] = set()
         selected_entries: List[Dict[str, Any]] = []
-        excess_entries: List[Dict[str, Any]] = []
         selected_decisions = 0
         selected_prince_dec = 0
         selected_non_prince_dec = 0
-        for entry in ordered_entries:
+
+        # Bug #72 Pass 0: reserve newest-policy Prince-bearing chunks up to target_prince_floor
+        # so pure King/Emperor chunks never starve Prince down to 0% before shard merge.
+        if target_prince_floor > 0:
+            prince_candidates = [
+                (idx_e, entry)
+                for idx_e, entry in enumerate(ordered_entries)
+                if int(entry_diff_fn(entry)[0]) > 0
+            ]
+            prince_candidates.sort(key=_prince_floor_sort_key)
+            for idx_e, entry in prince_candidates:
+                if selected_prince_dec >= target_prince_floor:
+                    break
+                selected_ids_no_scen.add(idx_e)
+                selected_entries.append(entry)
+                selected_decisions += int(entry["decisions"])
+                _pd, _npd = entry_diff_fn(entry)
+                selected_prince_dec += int(_pd)
+                selected_non_prince_dec += int(_npd)
+
+        for idx_e, entry in enumerate(ordered_entries):
+            if idx_e in selected_ids_no_scen:
+                continue
             if max_prince_row_share is not None:
                 eff_sel = selected_non_prince_dec + min(
                     selected_prince_dec, int(select_target_decisions * float(max_prince_row_share))
@@ -478,13 +523,16 @@ def select_streaming_chunks_for_merge(
             else:
                 done_selecting = (selected_decisions >= select_target_decisions) and bool(selected_entries)
             if done_selecting:
-                excess_entries.append(entry)
                 continue
+            selected_ids_no_scen.add(idx_e)
             selected_entries.append(entry)
             selected_decisions += int(entry["decisions"])
             _pd, _npd = entry_diff_fn(entry)
             selected_prince_dec += int(_pd)
             selected_non_prince_dec += int(_npd)
+        excess_entries = [
+            entry for idx_e, entry in enumerate(ordered_entries) if idx_e not in selected_ids_no_scen
+        ]
         return selected_entries, excess_entries
 
     target_scen_sel = max(1, int(math.floor(float(select_target_decisions) * float(max_scenario_row_share))))
@@ -507,8 +555,23 @@ def select_streaming_chunks_for_merge(
         sel_prince_dec += int(_pd)
         sel_non_prince_dec += int(_npd)
 
+    # Bug #72 Pass 0: reserve newest-policy full-game Prince-bearing chunks up to target_prince_floor
+    if target_prince_floor > 0:
+        prince_full_candidates = [
+            (idx_e, entry)
+            for idx_e, entry in enumerate(ordered_entries)
+            if int(entry_scen_fn(entry)[1]) > 0 and int(entry_diff_fn(entry)[0]) > 0
+        ]
+        prince_full_candidates.sort(key=_prince_floor_sort_key)
+        for idx_e, entry in prince_full_candidates:
+            if sel_prince_dec >= target_prince_floor or (sel_full_dec >= target_full_sel and sel_prince_dec > 0):
+                break
+            _take(idx_e, entry)
+
     # Pass A: full-game-bearing chunks (newest policy_iter first, King/Emperor-rich first)
     for idx_e, entry in enumerate(ordered_entries):
+        if idx_e in selected_ids:
+            continue
         _sd, _fd = entry_scen_fn(entry)
         if int(_fd) <= 0:
             continue
@@ -8249,8 +8312,14 @@ class OnlineRLLineage:
                 },
             )
 
-        # P0 #3 + Bug #18 + Bug #31 + Bug #33/#36: Always prioritize NEWEST `policy_iter` first,
-        # and when scenario bank is active select balanced full-game + scenario pools cleanly.
+        # P0 #3 + Bug #18 + Bug #31 + Bug #33/#36 + Bug #72: Always prioritize NEWEST `policy_iter`
+        # first, reserve `min_prince_row_share` before filling pure King/Emperor chunks so Prince
+        # anchors never starve to 0%, and balance full-game + scenario pools when active.
+        min_prince_row_share: Optional[float] = (
+            max(0.05, target_prince_share - 0.10)
+            if max_prince_row_share is not None and target_prince_share >= 0.15
+            else None
+        )
         selected_entries, excess_entries = select_streaming_chunks_for_merge(
             staged_entries,
             select_target_decisions=select_target_decisions,
@@ -8258,6 +8327,7 @@ class OnlineRLLineage:
             max_scenario_row_share=max_scenario_row_share,
             entry_diff_fn=_entry_diff_decisions,
             entry_scen_fn=_entry_scenario_decisions,
+            min_prince_row_share=min_prince_row_share,
         )
         selected_decisions = sum(int(e["decisions"]) for e in selected_entries)
 
@@ -8292,11 +8362,6 @@ class OnlineRLLineage:
         local_merged_batch = ""
         merge_meta: Optional[Dict[str, Any]] = None
         total_decisions = selected_decisions
-        min_prince_row_share: Optional[float] = (
-            max(0.05, target_prince_share - 0.10)
-            if max_prince_row_share is not None and target_prince_share >= 0.15
-            else None
-        )
         if selected_npz_paths:
             merged_path = local_iter_dir / "batch.npz"
             merge_meta = merge_and_validate_npz_shards(
