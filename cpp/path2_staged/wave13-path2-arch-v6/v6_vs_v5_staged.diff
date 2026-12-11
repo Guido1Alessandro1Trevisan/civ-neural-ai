@@ -1,0 +1,301 @@
+--- runs/stage3_path2_arch_v5/staged_headers/CivFullControlEmpire.h	2026-12-11 17:32:28.843665457 +0000
++++ runs/stage3_path2_arch_v6/staged_headers/CivFullControlEmpire.h	2026-12-11 18:31:28.599221207 +0000
+@@ -2038,7 +2038,8 @@
+ 
+ inline bool IsEnabled() { return CivFC::path2::GetMacroMode() > 0; }
+ inline bool IsDefV3(int mode) { return (mode == 4 || mode == 6); }
+-inline bool IsConvV3(int mode) { return (mode == 5 || mode == 6); }
++inline bool IsConvV3(int mode) { return (mode == 5 || mode == 6 || mode == 7); }
++inline bool IsSpaceConvV6(int mode) { return (mode == 7); }
+ 
+ struct MacroConvState {
+     int last_gs_bulb_turn[MAX_SEATS];
+@@ -2295,10 +2296,20 @@
+     // Stage 4: Plastics (Research Labs +50% science! Radio gives fast Modern Ideology along the way!)
+     if (info.eTechRadio != NO_TECH) outTargets.push_back(info.eTechRadio);
+     if (info.eTechPlastic != NO_TECH) outTargets.push_back(info.eTechPlastic);
+-    // Stage 5: Space Victory Beeline (Rocketry -> Satellites/Hubble -> Ecology if 0 Al -> AdvBallistics -> Robotics -> Nanotech -> Particle)
++    // Stage 5: Space Victory Beeline (Rocketry -> Ecology if <6 Al in v6 -> Satellites/Hubble -> AdvBallistics -> Robotics -> Nanotech -> Particle)
+     if (info.eTechRocketry != NO_TECH) outTargets.push_back(info.eTechRocketry);
+-    if (info.eTechSatellites != NO_TECH) outTargets.push_back(info.eTechSatellites);
+-    if (freeAlum <= 0 && info.eTechEcology != NO_TECH) outTargets.push_back(info.eTechEcology);
++    if (IsSpaceConvV6(mode)) {
++        const int totalAlum = (info.eResAluminum != NO_RESOURCE)
++                                  ? kPlayer.getNumResourceTotal(info.eResAluminum, true)
++                                  : 6;
++        if (totalAlum < 6 && info.eTechEcology != NO_TECH) {
++            outTargets.push_back(info.eTechEcology);
++        }
++        if (info.eTechSatellites != NO_TECH) outTargets.push_back(info.eTechSatellites);
++    } else {
++        if (info.eTechSatellites != NO_TECH) outTargets.push_back(info.eTechSatellites);
++        if (freeAlum <= 0 && info.eTechEcology != NO_TECH) outTargets.push_back(info.eTechEcology);
++    }
+     if (info.eTechAdvBallistics != NO_TECH) outTargets.push_back(info.eTechAdvBallistics);
+     if (info.eTechRobotics != NO_TECH) outTargets.push_back(info.eTechRobotics);
+     if (info.eTechNanotech != NO_TECH) outTargets.push_back(info.eTechNanotech);
+@@ -2429,12 +2440,46 @@
+         curBC == info.eClassSSFactory || curBC == info.eClassHubble) {
+         return false;
+     }
++    if (IsSpaceConvV6(mode)) {
++        const ProjectTypes eCurP = pCity->getProductionProject();
++        if (eCurP != NO_PROJECT && GC.getProjectInfo(eCurP) != NULL &&
++            empire_detail::IsSpaceshipOrApolloProject(GC.getProjectInfo(eCurP))) {
++            return false;
++        }
++        const UnitTypes eCurU = pCity->getProductionUnit();
++        if (eCurU != NO_UNIT && GC.getUnitInfo(eCurU) != NULL &&
++            GC.getUnitInfo(eCurU)->GetSpaceshipProject() != NO_PROJECT) {
++            return false;
++        }
++    }
+     CvCity* pMut = const_cast<CvCity*>(pCity);
+     auto canBuildBC = [&](BuildingClassTypes bc) -> bool {
+         const BuildingTypes eB = GetCivBldg(kPlayer, bc);
+         return (eB != NO_BUILDING && pMut->canConstruct(eB));
+     };
+     if (pCity->getProductionProcess() != NO_PROCESS) return true;
++    if (IsSpaceConvV6(mode)) {
++        const int cityMaxHp6 = std::max(1, pCity->GetMaxHitPoints());
++        const int cityCurHp6 = std::max(0, cityMaxHp6 - pCity->getDamage());
++        const bool hardSiege6 = (cityCurHp6 * 100 < cityMaxHp6 * 85) ||
++                                (summary.num_major_wars > 0 && threat.visible_enemy_combat >= 2 &&
++                                 threat.closest_enemy_dist <= 3);
++        if (!hardSiege6) {
++            if (info.eProjApollo != NO_PROJECT && pCity->isCapital() && pMut->canCreate(info.eProjApollo)) {
++                return true;
++            }
++            if (pCity->getYieldRateTimes100(YIELD_PRODUCTION) >= 2000 || pCity->isCapital()) {
++                const int nUnits = GC.getNumUnitInfos();
++                for (int ui = 0; ui < nUnits; ++ui) {
++                    const CvUnitEntry* pkU = GC.getUnitInfo(static_cast<UnitTypes>(ui));
++                    if (pkU != NULL && pkU->GetSpaceshipProject() != NO_PROJECT &&
++                        pMut->canTrain(static_cast<UnitTypes>(ui))) {
++                        return true;
++                    }
++                }
++            }
++        }
++    }
+     if (pCity->isCapital() && canBuildBC(info.eClassNC)) return true;
+     if (needTechs && canBuildBC(info.eClassLab)) return true;
+     if (needTechs && canBuildBC(info.eClassPublicSchool)) return true;
+@@ -2482,11 +2527,15 @@
+     const bool isV2 = (macroMode >= 3);
+     const bool isDefV3 = IsDefV3(macroMode);
+     const bool isConvV3 = IsConvV3(macroMode);
+-    const bool hardSiege = isConvV3
++    const bool isV6 = IsSpaceConvV6(macroMode);
++    const bool hardSiege = isV6
+                                ? ((cityCurHp * 100 < cityMaxHp * 85) ||
+-                                  (threat.visible_enemy_combat >= 2 && threat.closest_enemy_dist <= 3) ||
+-                                  (atWar && cityUnderSiege))
+-                               : cityUnderSiege;
++                                  (atWar && threat.visible_enemy_combat >= 2 && threat.closest_enemy_dist <= 3))
++                               : (isConvV3
++                                      ? ((cityCurHp * 100 < cityMaxHp * 85) ||
++                                         (threat.visible_enemy_combat >= 2 && threat.closest_enemy_dist <= 3) ||
++                                         (atWar && cityUnderSiege))
++                                      : cityUnderSiege);
+     const int targetMilPeace = std::max(3, static_cast<int>(std::ceil(g.mil_per_city_peace * std::max(1, summary.num_cities))));
+     const int coreMilPeace = isDefV3 ? std::max(4, summary.num_cities + 2) : std::max(3, summary.num_cities + 1);
+     const int targetMilWar = std::max(5, static_cast<int>(std::ceil(g.mil_per_city_war * std::max(1, summary.num_cities))));
+@@ -2547,8 +2596,8 @@
+                 estTurns = (pCity->getProductionProject() == eProj)
+                                ? std::max(1, pCity->getProductionTurnsLeft())
+                                : std::max(1, pMut->getProductionTurnsLeft(eProj, 0));
+-                if (!hardSiege && (isTopProd || estTurns <= 22)) {
+-                    score = 120.0f - 0.5f * static_cast<float>(estTurns);
++                if (!hardSiege && (isTopProd || estTurns <= (isV6 ? 28 : 22))) {
++                    score = (isV6 ? 128.0f : 120.0f) - 0.5f * static_cast<float>(estTurns);
+                 }
+             }
+         } else if (ord == ORDER_TRAIN && c.id >= 0) {
+@@ -2559,8 +2608,8 @@
+                            ? std::max(1, pCity->getProductionTurnsLeft())
+                            : std::max(1, pMut->getProductionTurnsLeft(eU, 0));
+             if (pkU->GetSpaceshipProject() != NO_PROJECT) {
+-                if (!hardSiege && (isTopProd || estTurns <= 26)) {
+-                    score = 115.0f - 0.5f * static_cast<float>(estTurns);
++                if (!hardSiege && (isTopProd || estTurns <= (isV6 ? 28 : 26))) {
++                    score = (isV6 ? 125.0f : 115.0f) - 0.5f * static_cast<float>(estTurns);
+                 }
+             } else if (pkU->IsFound()) {
+                 const int maxSetTurns = isV2 ? 18 : 14;
+@@ -2623,13 +2672,20 @@
+             } else if (pkU->GetDefaultUnitAIType() == UNITAI_EXPLORE) {
+                 score = (needScout && estTurns <= 6) ? 91.0f : -40.0f;
+             } else if (pkU->GetCombat() > 0 || pkU->GetRangedCombat() > 0) {
++                if (isV6 && pkU->IsSuicide()) {
++                    // Never spam Guided Missiles / suicide air units in place of real defenders or SS parts.
++                    score = -60.0f;
++                } else {
+                 const bool isSea = (pkU->GetDomainType() == DOMAIN_SEA);
+                 const bool isAir = (pkU->GetDomainType() == DOMAIN_AIR);
+                 const bool isRanged = (pkU->GetRangedCombat() > 0 && pkU->GetDefaultUnitAIType() != UNITAI_CITY_BOMBARD);
+                 const bool isSiege = (pkU->GetDefaultUnitAIType() == UNITAI_CITY_BOMBARD);
+                 const int str = std::max(pkU->GetCombat(), pkU->GetRangedCombat());
+                 if (needUrgentMil && estTurns <= 12) {
+-                    float base = cityUnderSiege ? (isDefV3 ? 132.0f : 130.0f) : (isDefV3 ? 110.0f : 96.0f);
++                    const bool v6SoftAlert = isV6 && !hardSiege && hasRocketry;
++                    float base = cityUnderSiege
++                                     ? (v6SoftAlert ? 112.0f : (isDefV3 ? 132.0f : 130.0f))
++                                     : (isDefV3 ? 110.0f : 96.0f);
+                     if (!isSea && !isAir) {
+                         if (isRanged && wantRanged) base += 6.0f;
+                         else if (!isRanged && !isSiege && !wantRanged) base += 5.0f;
+@@ -2652,6 +2708,7 @@
+                 } else {
+                     score = 10.0f + 0.05f * static_cast<float>(str) - 1.0f * static_cast<float>(estTurns);
+                 }
++                }
+             }
+         } else if (ord == ORDER_CONSTRUCT && c.id >= 0) {
+             const BuildingTypes eB = static_cast<BuildingTypes>(c.id);
+@@ -2676,15 +2733,15 @@
+                     score = 22.0f - 0.5f * static_cast<float>(estTurns);
+                 }
+             } else if (bc == info.eClassHubble && isTopProd && !hardSiege && estTurns <= (isConvV3 ? 24 : 18)) {
+-                score = (isConvV3 ? 114.0f : 112.0f) - 0.5f * static_cast<float>(estTurns);
+-            } else if (bc == info.eClassRecycle && freeAluminum <= 0 && hasRocketry && !cityUnderSiege && estTurns <= 18) {
+-                score = 108.0f - 0.5f * static_cast<float>(estTurns);
++                score = (isV6 ? 120.0f : (isConvV3 ? 114.0f : 112.0f)) - 0.5f * static_cast<float>(estTurns);
++            } else if (bc == info.eClassRecycle && freeAluminum <= 0 && hasRocketry && !(isV6 ? hardSiege : cityUnderSiege) && estTurns <= 18) {
++                score = (isV6 ? 122.0f : 108.0f) - 0.5f * static_cast<float>(estTurns);
+             } else if (bc == info.eClassNC && !cityUnderSiege && estTurns <= 22) {
+                 score = 106.0f - 0.5f * static_cast<float>(estTurns);
+             } else if (bc == info.eClassLab && needTechs && !cityUnderSiege && estTurns <= 20) {
+                 score = 104.0f - 0.5f * static_cast<float>(estTurns);
+-            } else if (bc == info.eClassSSFactory && freeAluminum >= 2 && isTopProd && !cityUnderSiege && estTurns <= 16) {
+-                score = 100.0f - 0.5f * static_cast<float>(estTurns);
++            } else if (bc == info.eClassSSFactory && freeAluminum >= 2 && isTopProd && !(isV6 ? hardSiege : cityUnderSiege) && estTurns <= 16) {
++                score = (isV6 && estTurns <= 10 ? 118.0f : 100.0f) - 0.5f * static_cast<float>(estTurns);
+             } else if (bc == info.eClassObservatory && needTechs && !cityUnderSiege && estTurns <= 16) {
+                 score = 99.0f - 0.5f * static_cast<float>(estTurns);
+             } else if (bc == info.eClassPublicSchool && needTechs && !cityUnderSiege && estTurns <= 18) {
+@@ -2703,8 +2760,10 @@
+                        !cityUnderSiege && estTurns <= 14) {
+                 score = 84.0f - 0.5f * static_cast<float>(estTurns);
+             } else if ((bc == info.eClassCircus || bc == info.eClassColosseum || bc == info.eClassTheatre ||
+-                        bc == info.eClassStadium || bc == info.eClassStoneWorks) && !cityUnderSiege && estTurns <= 14) {
+-                if (isV2) {
++                        bc == info.eClassStadium || bc == info.eClassStoneWorks) && !(isV6 ? hardSiege : cityUnderSiege) && estTurns <= 14) {
++                if (isV6 && hasRocketry && summary.excess_happiness <= -6) {
++                    score = 119.0f - 0.5f * static_cast<float>(estTurns);
++                } else if (isV2) {
+                     const float hapBase = (summary.excess_happiness <= 0) ? 103.0f
+                                         : (summary.excess_happiness <= 3 ? 93.0f : 56.0f);
+                     score = hapBase - 0.5f * static_cast<float>(estTurns);
+@@ -2784,11 +2843,50 @@
+         if (idx >= 0) return idx;
+     }
+     const int pop = pCity->getPopulation();
+-    // Always staff Scientist specialists once University/PublicSchool/Lab is built and city has >=5 pop!
+-    // (Fix D in RunCityManagementAndCombat already prevents starvation!)
+-    if (sciSpecSlots > 0 && pop >= 5) {
+-        const int idx = findId(99); // FOCUS_STAFF_SCIENTISTS
+-        if (idx >= 0) return idx;
++    const int macroModeC = CivFC::path2::GetMacroMode();
++    if (IsSpaceConvV6(macroModeC)) {
++        const MacroInfoCache& infoC = GetInfo();
++        const CvTeamTechs* pTTC = GET_TEAM(kPlayer.getTeam()).GetTeamTechs();
++        const bool needTechsC = path2_space::NeedsAnySpaceTech(pTTC);
++        const bool hasRocketryC = path2_space::HasTechSafe(pTTC, infoC.eTechRocketry);
++        const ProjectTypes eProj6 = pCity->getProductionProject();
++        const UnitTypes eU6 = pCity->getProductionUnit();
++        const BuildingTypes eB6 = pCity->getProductionBuilding();
++        BuildingClassTypes bc6 = NO_BUILDINGCLASS;
++        if (eB6 != NO_BUILDING && GC.getBuildingInfo(eB6) != NULL) {
++            bc6 = static_cast<BuildingClassTypes>(GC.getBuildingInfo(eB6)->GetBuildingClassType());
++        }
++        const bool buildingSpace6 =
++            (eProj6 != NO_PROJECT && GC.getProjectInfo(eProj6) != NULL &&
++             empire_detail::IsSpaceshipOrApolloProject(GC.getProjectInfo(eProj6))) ||
++            (eU6 != NO_UNIT && GC.getUnitInfo(eU6) != NULL &&
++             GC.getUnitInfo(eU6)->GetSpaceshipProject() != NO_PROJECT) ||
++            (bc6 == infoC.eClassHubble || bc6 == infoC.eClassSSFactory || bc6 == infoC.eClassRecycle);
++        // Bug A fix: Production focus for Apollo/SS parts/Hubble/SSFactory OR once all Space techs are researched!
++        if ((buildingSpace6 || (!needTechsC && hasRocketryC)) && pop >= 5) {
++            const int idx = findId(static_cast<int>(CITY_AI_FOCUS_TYPE_PRODUCTION));
++            if (idx >= 0) return idx;
++        }
++        // Solvency/unhappiness rescue BEFORE science specialist lock!
++        if (summary.net_gpt <= -5 && summary.treasury_gold < 100) {
++            const int idx = findId(static_cast<int>(CITY_AI_FOCUS_TYPE_GOLD_GROWTH));
++            if (idx >= 0) return idx;
++        }
++        if (summary.excess_happiness <= -4 && pop >= 5) {
++            const int idx = findId(static_cast<int>(CITY_AI_FOCUS_TYPE_PRODUCTION));
++            if (idx >= 0) return idx;
++        }
++        if (sciSpecSlots > 0 && pop >= 5 && needTechsC) {
++            const int idx = findId(99); // FOCUS_STAFF_SCIENTISTS
++            if (idx >= 0) return idx;
++        }
++    } else {
++        // Always staff Scientist specialists once University/PublicSchool/Lab is built and city has >=5 pop!
++        // (Fix D in RunCityManagementAndCombat already prevents starvation!)
++        if (sciSpecSlots > 0 && pop >= 5) {
++            const int idx = findId(99); // FOCUS_STAFF_SCIENTISTS
++            if (idx >= 0) return idx;
++        }
+     }
+     // Check if building Apollo / SS part / National College -> Prod+Growth focus
+     const ProjectTypes eProj = pCity->getProductionProject();
+@@ -2912,6 +3010,14 @@
+             else if (pt == info.ePolSpaceProc) prio = 975;
+             else if (pt == info.ePolSpacePioneers) prio = 975;
+             else if (pt == info.ePolWorkersFac) prio = 955;
++            else if (IsSpaceConvV6(CivFC::path2::GetMacroMode()) &&
++                     (pt == info.ePolCivilSociety || pt == info.ePolNewDeal || pt == info.ePolUnivSuffrage ||
++                      pt == info.ePolOpenSociety || pt == info.ePolFiveYear || pt == info.ePolHeroPeople ||
++                      pt == info.ePolSocRealism || pt == info.ePolSkyscrapers)) {
++                prio = (kPlayer.GetExcessHappiness() <= 2 && (pt == info.ePolUnivSuffrage || pt == info.ePolSocRealism))
++                           ? 968
++                           : 945;
++            }
+             else if (pt == info.ePolCivilSociety) prio = 880;
+             else if (pt == info.ePolNewDeal) prio = 875;
+             else if (pt == info.ePolUnivSuffrage) prio = (CivFC::path2::GetMacroMode() >= 3 && kPlayer.GetExcessHappiness() <= 2) ? 965 : 870;
+@@ -2939,7 +3045,9 @@
+     const CivFC::path2::Genome& g = CivFC::path2::GetGenome();
+     const MacroInfoCache& info = GetInfo();
+     const CvTeamTechs* pTT = GET_TEAM(kPlayer.getTeam()).GetTeamTechs();
+-    const bool postApolloProd = !path2_space::NeedsAnySpaceTech(pTT) && path2_space::HasTechSafe(pTT, info.eTechRocketry);
++    const bool postApolloProd = IsSpaceConvV6(CivFC::path2::GetMacroMode())
++                                    ? path2_space::HasTechSafe(pTT, info.eTechRocketry)
++                                    : (!path2_space::NeedsAnySpaceTech(pTT) && path2_space::HasTechSafe(pTT, info.eTechRocketry));
+     const bool needGold = (CivFC::path2::GetMacroMode() >= 3)
+                               ? (summary.net_gpt < 2 || (summary.net_gpt < 5 && summary.treasury_gold < 200) || summary.num_cities <= 1)
+                               : (summary.net_gpt < static_cast<int>(std::floor(g.food_tr_min_gpt)) && summary.treasury_gold < 250);
+@@ -3118,6 +3226,11 @@
+                 tier = 91; // Classic Deity NC timing gold-buy!
+                 tie = 1000 - cityProd;
+             }
++            const bool v6SaveForSpaceBuy =
++                IsSpaceConvV6(CivFC::path2::GetMacroMode()) &&
++                path2_space::HasTechSafe(pTT, info.eTechRocketry) &&
++                kPlayer.GetPlayerPolicies() != NULL &&
++                kPlayer.GetPlayerPolicies()->GetLateGamePolicyTree() == info.eBrFreedom;
+             if (tier < 0 && canSpend) {
+                 if (v2Mode && (pkB->GetHappiness() > 0 || pkB->GetUnmoddedHappiness() > 0) && summary.excess_happiness <= -1) {
+                     tier = 89;
+@@ -3128,7 +3241,7 @@
+                 } else if (bc == info.eClassRecycle && freeAlum <= 0 && path2_space::HasTechSafe(pTT, info.eTechRocketry)) {
+                     tier = 85;
+                     tie = cityProd;
+-                } else if (bc == info.eClassSSFactory && freeAlum >= 2) {
++                } else if (bc == info.eClassSSFactory && freeAlum >= 2 && !v6SaveForSpaceBuy) {
+                     tier = 83;
+                     tie = cityProd * 10 + (pCity->isCapital() ? 200 : 0);
+                 } else if (bc == info.eClassPublicSchool && needTechs) {
+@@ -3143,7 +3256,7 @@
+                 } else if (bc == info.eClassGranary && cityPop <= 5) {
+                     tier = 75;
+                     tie = 100 - cityPop;
+-                } else if ((bc == info.eClassFactory || bc == info.eClassWorkshop || bc == info.eClassAqueduct) && budget >= 650) {
++                } else if ((bc == info.eClassFactory || bc == info.eClassWorkshop || bc == info.eClassAqueduct) && budget >= 650 && !v6SaveForSpaceBuy) {
+                     tier = 70;
+                     tie = cityProd * 10;
+                 } else if ((pkB->GetHappiness() > 0 || pkB->GetUnmoddedHappiness() > 0) && summary.is_unhappy) {
