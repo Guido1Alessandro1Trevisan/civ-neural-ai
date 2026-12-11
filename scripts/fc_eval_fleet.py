@@ -158,11 +158,14 @@ DEFAULT_DB = "/home/guido/civ5-work/data/equal.db"
 DEFAULT_LUA = "/home/guido/civ5-work/data/lua"
 DEFAULT_CLAIMS_DIR = REPO_ROOT / "runs" / "claims"
 DEFAULT_SPOT_HEALTH_PATH = REPO_ROOT / "runs" / "spot_health.json"
+DEFAULT_WARM_VMS_PATH = REPO_ROOT / "runs" / "warm_vms.json"
+MAX_KEEP_WARM_SEC: float = 360.0
 DEFAULT_EXPERIMENT_LEDGER_PATH = REPO_ROOT / "runs" / "EXPERIMENT_LEDGER.jsonl"
 DEFAULT_REGISTRY_DB_PATH = REPO_ROOT / "runs" / "scientific_registry.db"
 SPOT_HEALTH_WINDOW: int = 20
 SPOT_HEALTH_DEMOTE_FAIL_RATE: float = 0.30
 _SPOT_HEALTH_LOCK = threading.Lock()
+_WARM_VMS_LOCK = threading.Lock()
 
 GCLOUD_START_TIMEOUT_SEC: float = 180.0
 GCLOUD_DESCRIBE_TIMEOUT_SEC: float = 60.0
@@ -331,6 +334,97 @@ def record_spot_event(
         return entry
 
 
+def load_warm_vms(
+    path: Optional[Path] = None,
+    *,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Return unexpired warm CPU VM entries (`warm_until_ts > now`) from `runs/warm_vms.json`."""
+    target = Path(path) if path is not None else DEFAULT_WARM_VMS_PATH
+    if not target.is_file():
+        return {}
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    now = time.time() if now_ts is None else float(now_ts)
+    out: Dict[str, Dict[str, Any]] = {}
+    for vm_name, entry in raw.items():
+        if not isinstance(vm_name, str) or not isinstance(entry, dict):
+            continue
+        try:
+            if float(entry.get("warm_until_ts", 0.0) or 0.0) > now:
+                out[vm_name] = dict(entry)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def mark_vms_warm(
+    vms: Sequence[Tuple[str, str]],
+    *,
+    keep_warm_sec: float,
+    path: Optional[Path] = None,
+    ips: Optional[Mapping[str, str]] = None,
+    machine_types: Optional[Mapping[str, str]] = None,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Record warm CPU VMs with a hard-capped TTL (`<= MAX_KEEP_WARM_SEC`) for fast back-to-back handoff."""
+    ttl = max(0.0, min(float(keep_warm_sec), MAX_KEEP_WARM_SEC))
+    if ttl <= 0.0 or not vms:
+        return {}
+    target = Path(path) if path is not None else DEFAULT_WARM_VMS_PATH
+    now = time.time() if now_ts is None else float(now_ts)
+    until = round(now + ttl, 3)
+    with _WARM_VMS_LOCK:
+        data = load_warm_vms(target, now_ts=now)
+        for name, zone in vms:
+            data[name] = {
+                "zone": zone,
+                "ip": str((ips or {}).get(name, "") or ""),
+                "machine_type": str((machine_types or {}).get(name, VM_MACHINE_TYPES.get(name, "")) or ""),
+                "marked_ts": round(now, 3),
+                "warm_until_ts": until,
+            }
+        try:
+            fc_lab_coord.write_json_atomic(target, data)
+        except Exception as exc:
+            print(f"[fleet] WARN: failed to write warm VMs file {target}: {exc}", flush=True)
+        return data
+
+
+def clear_warm_vms(
+    vm_names: Sequence[str],
+    *,
+    path: Optional[Path] = None,
+) -> None:
+    """Remove stopped/retired VM names from `runs/warm_vms.json`."""
+    if not vm_names:
+        return
+    target = Path(path) if path is not None else DEFAULT_WARM_VMS_PATH
+    if not target.is_file():
+        return
+    with _WARM_VMS_LOCK:
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(raw, dict):
+            return
+        changed = False
+        for nm in vm_names:
+            if nm in raw:
+                raw.pop(nm, None)
+                changed = True
+        if changed:
+            try:
+                fc_lab_coord.write_json_atomic(target, raw)
+            except Exception:
+                pass
+
+
 def order_candidate_vms(
     fleet: Sequence[Tuple[str, str]] = DEFAULT_FLEET,
     *,
@@ -339,14 +433,37 @@ def order_candidate_vms(
     spot_health: Optional[Dict[str, Dict[str, Any]]] = None,
     spot_health_path: Optional[Path] = None,
     fail_rate_threshold: float = SPOT_HEALTH_DEMOTE_FAIL_RATE,
+    warm_vms: Optional[Mapping[str, Any]] = None,
+    warm_vms_path: Optional[Path] = None,
+    prefer_warm: bool = True,
+    now_ts: Optional[float] = None,
 ) -> List[Tuple[str, str]]:
-    """Order candidate VMs, demoting chronic-stockout VMs (`civ5-rl-big-w2`) and
-    any VM with rolling failure rate >= `fail_rate_threshold` (default 30%) to the end."""
+    """Order candidate VMs, prioritizing unexpired warm VMs first and demoting chronic-stockout
+    VMs (`civ5-rl-big-w2`) and any VM with rolling failure rate >= `fail_rate_threshold` to the end."""
+    warm_set: Set[str] = set()
+    if prefer_warm:
+        if warm_vms is not None:
+            now = time.time() if now_ts is None else float(now_ts)
+            for nm, entry in warm_vms.items():
+                if not isinstance(entry, Mapping):
+                    warm_set.add(nm)
+                else:
+                    try:
+                        if float(entry.get("warm_until_ts", now + 1.0)) > now:
+                            warm_set.add(nm)
+                    except (TypeError, ValueError):
+                        pass
+        else:
+            warm_set = set(load_warm_vms(warm_vms_path, now_ts=now_ts).keys())
+
     if not demote_stockout:
-        return list(fleet)
+        if not warm_set:
+            return list(fleet)
+        return [p for p in fleet if p[0] in warm_set] + [p for p in fleet if p[0] not in warm_set]
     health = spot_health if spot_health is not None else load_spot_health(spot_health_path)
     thresh = float(fail_rate_threshold)
 
+    warm_healthy: List[Tuple[str, str]] = []
     healthy: List[Tuple[str, str]] = []
     unhealthy_scored: List[Tuple[float, int, Tuple[str, str]]] = []
     chronic: List[Tuple[str, str]] = []
@@ -358,11 +475,13 @@ def order_candidate_vms(
         fr = _vm_spot_fail_rate(health.get(n))
         if fr is not None and fr >= thresh:
             unhealthy_scored.append((fr, idx, (n, z)))
+        elif n in warm_set:
+            warm_healthy.append((n, z))
         else:
             healthy.append((n, z))
 
     unhealthy_scored.sort(key=lambda item: (item[0], item[1]))
-    return healthy + [pair for _fr, _idx, pair in unhealthy_scored] + chronic
+    return warm_healthy + healthy + [pair for _fr, _idx, pair in unhealthy_scored] + chronic
 
 
 DEFAULT_CANDIDATE_FLEET: Tuple[Tuple[str, str], ...] = tuple(
@@ -688,27 +807,59 @@ def _start_and_prepare_vm(
     binary = validate_binary_path(binary)
     t0 = time.monotonic()
     acct_args = _gcloud_auth_args()
+    already_running = False
+    pre_ip = ""
+    pre_machine_type = VM_MACHINE_TYPES.get(name, "")
     try:
-        r = subprocess.run(
-            ["gcloud", "compute", "instances", "start", name, f"--zone={zone}", *acct_args, "--quiet"],
+        pre = subprocess.run(
+            [
+                "gcloud",
+                "compute",
+                "instances",
+                "describe",
+                name,
+                f"--zone={zone}",
+                *acct_args,
+                "--format=value(status,networkInterfaces[0].accessConfigs[0].natIP,machineType.basename())",
+            ],
             capture_output=True,
             text=True,
-            timeout=GCLOUD_START_TIMEOUT_SEC,
+            timeout=min(20.0, GCLOUD_DESCRIBE_TIMEOUT_SEC),
         )
-    except subprocess.TimeoutExpired:
-        print(
-            f"[fleet] {name} ({zone}) timed out starting after {GCLOUD_START_TIMEOUT_SEC:.0f}s.",
-            flush=True,
-        )
-        return None
-    if r.returncode != 0:
-        print(f"[fleet] {name} ({zone}) failed to start (Spot stockout?): {r.stderr.strip()[:160]}", flush=True)
-        return None
+        if pre.returncode == 0:
+            pfields = pre.stdout.strip().split()
+            if pfields and pfields[0].upper() == "RUNNING":
+                already_running = True
+                if len(pfields) >= 2:
+                    pre_ip = pfields[1]
+                if len(pfields) >= 3 and pfields[2]:
+                    pre_machine_type = pfields[2]
+                print(f"[fleet] {name} ({zone}) already RUNNING (warm hit — skipping cold boot).", flush=True)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+    if not already_running:
+        try:
+            r = subprocess.run(
+                ["gcloud", "compute", "instances", "start", name, f"--zone={zone}", *acct_args, "--quiet"],
+                capture_output=True,
+                text=True,
+                timeout=GCLOUD_START_TIMEOUT_SEC,
+            )
+        except subprocess.TimeoutExpired:
+            print(
+                f"[fleet] {name} ({zone}) timed out starting after {GCLOUD_START_TIMEOUT_SEC:.0f}s.",
+                flush=True,
+            )
+            return None
+        if r.returncode != 0:
+            print(f"[fleet] {name} ({zone}) failed to start (Spot stockout?): {r.stderr.strip()[:160]}", flush=True)
+            return None
 
     boot_timeout = max(1.0, float(ssh_boot_timeout_sec))
     boot_deadline = time.monotonic() + boot_timeout
-    ip = ""
-    machine_type = VM_MACHINE_TYPES.get(name, "")
+    ip = pre_ip
+    machine_type = pre_machine_type
     effective_binary = binary
     local_bin = REPO_ROOT / "runs" / "bin" / Path(binary).name
     expected_sha = ""
@@ -721,33 +872,34 @@ def _start_and_prepare_vm(
         remaining = boot_deadline - time.monotonic()
         if remaining <= 0.0:
             break
-        try:
-            d = subprocess.run(
-                [
-                    "gcloud",
-                    "compute",
-                    "instances",
-                    "describe",
-                    name,
-                    f"--zone={zone}",
-                    *acct_args,
-                    "--format=value(networkInterfaces[0].accessConfigs[0].natIP,machineType.basename())",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=min(GCLOUD_DESCRIBE_TIMEOUT_SEC, max(1.0, remaining)),
-            )
-        except subprocess.TimeoutExpired:
-            sleep_s = min(3.0, max(0.0, boot_deadline - time.monotonic()))
-            if sleep_s <= 0.0:
-                break
-            time.sleep(sleep_s)
-            continue
+        if not ip:
+            try:
+                d = subprocess.run(
+                    [
+                        "gcloud",
+                        "compute",
+                        "instances",
+                        "describe",
+                        name,
+                        f"--zone={zone}",
+                        *acct_args,
+                        "--format=value(networkInterfaces[0].accessConfigs[0].natIP,machineType.basename())",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=min(GCLOUD_DESCRIBE_TIMEOUT_SEC, max(1.0, remaining)),
+                )
+            except subprocess.TimeoutExpired:
+                sleep_s = min(3.0, max(0.0, boot_deadline - time.monotonic()))
+                if sleep_s <= 0.0:
+                    break
+                time.sleep(sleep_s)
+                continue
 
-        fields = d.stdout.strip().split()
-        ip = fields[0] if fields else ""
-        if len(fields) >= 2 and fields[1]:
-            machine_type = fields[1]
+            fields = d.stdout.strip().split()
+            ip = fields[0] if fields else ""
+            if len(fields) >= 2 and fields[1]:
+                machine_type = fields[1]
 
         if ip:
             remaining = boot_deadline - time.monotonic()
@@ -1838,6 +1990,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--claims-dir", type=Path, default=DEFAULT_CLAIMS_DIR, help="Directory for atomic VM claim files")
     ap.add_argument("--claim-owner", default="", help="Owner identifier for VM lease files (implies --use-claims)")
     ap.add_argument("--claim-ttl", type=float, default=3600.0, help="Lease TTL in seconds for claimed VMs (default 3600)")
+    ap.add_argument(
+        "--keep-warm-sec",
+        type=float,
+        default=float(os.environ.get("CIV5_FLEET_KEEP_WARM_SEC", "0") or 0.0),
+        help="Optional warm-VM handoff TTL in seconds (0=stop immediately, capped at 360s; watchdog auto-stops on expiry)",
+    )
     ap.add_argument("--spot-health-path", type=Path, default=None, help="Path to rolling spot_health.json (defaults to runs/spot_health.json)")
     ap.add_argument("--experiment-ledger-path", type=Path, default=None, help="Path to structured EXPERIMENT_LEDGER.jsonl (defaults to runs/EXPERIMENT_LEDGER.jsonl)")
     ap.add_argument("--registry-db-path", type=Path, default=None, help="Path to SQLite scientific_registry.db (defaults to runs/scientific_registry.db)")
@@ -1953,6 +2111,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     t0 = time.monotonic()
     ready_vms: List[Dict[str, Any]] = []
     prepared_vms: List[Dict[str, Any]] = []
+    run_succeeded = False
+    eff_keep_warm_sec = max(0.0, min(float(getattr(args, "keep_warm_sec", 0.0) or 0.0), MAX_KEEP_WARM_SEC))
     with _termination_signal_guard("fleet"):
         try:
             with _claim_heartbeat(
@@ -2346,6 +2506,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "cp_leak": total_cp_leak,
                 }
                 fc_lab_coord.write_json_atomic(out_dir / "eval_receipt.json", receipt)
+                run_succeeded = True
                 return 0
         finally:
             if prepared_vms:
@@ -2359,17 +2520,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             failed_stop_names: Set[str] = set()
             try:
                 if started_vms:
-                    print(f"[fleet] Unconditionally stopping {len(started_vms)} Spot CPU VMs...", flush=True)
-                    stopped_ok, failed_stops = _stop_vms_checked(started_vms)
-                    failed_stop_names = {n for n, _z in failed_stops}
-                    if not failed_stops:
-                        print("[fleet] All started Spot CPU VMs STOPPED ($0.00/hr).", flush=True)
-                    else:
-                        print(
-                            f"[fleet] WARNING: {len(failed_stops)}/{len(started_vms)} Spot CPU VM(s) FAILED to stop "
-                            f"({sorted(failed_stop_names)}); NOT reporting $0.00/hr and retaining their claims!",
-                            flush=True,
-                        )
+                    warm_keep_names: Set[str] = set()
+                    if run_succeeded and eff_keep_warm_sec > 0.0 and ready_vms:
+                        warm_keep_pairs = [(v["name"], v["zone"]) for v in ready_vms if v.get("usable")]
+                        warm_keep_names = {n for n, _z in warm_keep_pairs}
+                        if warm_keep_pairs:
+                            mark_vms_warm(
+                                warm_keep_pairs,
+                                keep_warm_sec=eff_keep_warm_sec,
+                                ips={v["name"]: str(v.get("ip", "")) for v in ready_vms},
+                                machine_types={v["name"]: str(v.get("machine_type", "")) for v in ready_vms},
+                            )
+                            print(
+                                f"[fleet] Keeping {len(warm_keep_pairs)} healthy Spot CPU VM(s) warm for "
+                                f"{eff_keep_warm_sec:.0f}s for back-to-back handoff (watchdog auto-stops on expiry).",
+                                flush=True,
+                            )
+                    vms_to_stop = [(n, z) for n, z in started_vms if n not in warm_keep_names]
+                    if vms_to_stop:
+                        print(f"[fleet] Unconditionally stopping {len(vms_to_stop)} Spot CPU VMs...", flush=True)
+                        stopped_ok, failed_stops = _stop_vms_checked(vms_to_stop)
+                        clear_warm_vms([n for n, _z in stopped_ok])
+                        failed_stop_names = {n for n, _z in failed_stops}
+                        if not failed_stops and not warm_keep_names:
+                            print("[fleet] All started Spot CPU VMs STOPPED ($0.00/hr).", flush=True)
+                        elif failed_stops:
+                            print(
+                                f"[fleet] WARNING: {len(failed_stops)}/{len(vms_to_stop)} Spot CPU VM(s) FAILED to stop "
+                                f"({sorted(failed_stop_names)}); NOT reporting $0.00/hr and retaining their claims!",
+                                flush=True,
+                            )
             finally:
                 if claimed_vms:
                     releasable = [(n, z) for n, z in claimed_vms if n not in failed_stop_names]

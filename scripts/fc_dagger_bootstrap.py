@@ -12,8 +12,11 @@ Strict scientific controls:
   - Exact matched budgets between pure Teacher-State BC (`SHADOW_LABEL=2`) and Student-State DAgger
     (`SHADOW_LABEL=1`, 2 rounds): identical training seed pool, identical override/defer row budgets,
     identical starting checkpoint (`stu_active_solv`), identical optimizer steps, identical KL anchors.
-  - GPU training strictly targets Spot L4 (`civ5-rl-gpu-v2`, `g2-standard-16`) — NEVER touches the
-    locked 12 Spot A100s or `$262` scaling reserve.
+  - GPU training supports parallel multi-GPU bursts (`--gpu-tier auto|a100|l4`, `--parallel-gpus 4`):
+    uses pre-built Spot A100s (`civ5-rl-learner`, `civ5-rl-learner-e1`, ~2 min / ~$0.04 per supervised
+    distillation student, authorized by owner while keeping the `$262` scaling reserve locked), with
+    automatic parallel Spot L4 (`civ5-rl-gpu-v2` + multi-zone `g2-standard-8` burst) fallback and
+    unconditional teardown on exit.
 """
 from __future__ import annotations
 
@@ -22,6 +25,7 @@ import concurrent.futures
 import json
 import math
 import os
+import queue
 import shutil
 import subprocess
 import sys
@@ -47,6 +51,10 @@ import fc_tactical_ei_diagnostic as ei  # noqa: E402
 import fc_track14_diagnostic as t14  # noqa: E402
 
 GOV_SUBS: Tuple[int, ...] = (0, 1, 2, 3, 6, 8, 14)
+A100_BURST_VMS: Tuple[Tuple[str, str], ...] = (
+    ("civ5-rl-learner", "us-central1-a"),
+    ("civ5-rl-learner-e1", "us-central1-b"),
+)
 L4_GPU_VM: Tuple[str, str] = ("civ5-rl-gpu-v2", "us-central1-b")
 L4_BURST_MACHINE_TYPE: str = "g2-standard-8"
 L4_BURST_IMAGE_FAMILY: str = "pytorch-2-9-cu129-ubuntu-2404-nvidia-580"
@@ -65,6 +73,30 @@ L4_BURST_ZONES: Tuple[str, ...] = (
     "us-east4-a",
     "us-east4-c",
 )
+
+
+def build_gpu_candidate_pool(gpu_tier: str = "auto", *, worker_idx: int = 0) -> List[Tuple[str, str, str]]:
+    """Return ordered `(kind, name, zone)` GPU candidates for a parallel training worker.
+
+    - `auto`: Spot A100 burst VMs first (~2 min / ~$0.04 per student), then pre-built L4, then rotated burst L4 zones.
+    - `a100`: Spot A100 burst VMs first, with L4 fallback on stockout.
+    - `l4`: Pre-built Spot L4 + rotated multi-zone burst Spot L4s only.
+    """
+    tier = (gpu_tier or "auto").strip().lower()
+    if tier not in ("auto", "a100", "l4"):
+        raise ValueError(f"Unsupported gpu_tier={gpu_tier!r}; expected auto, a100, or l4")
+    out: List[Tuple[str, str, str]] = []
+    if tier in ("auto", "a100"):
+        a100s = list(A100_BURST_VMS)
+        rot_a = worker_idx % len(a100s)
+        for vm_name, zone in a100s[rot_a:] + a100s[:rot_a]:
+            out.append(("static", vm_name, zone))
+    out.append(("static", L4_GPU_VM[0], L4_GPU_VM[1]))
+    zones = list(L4_BURST_ZONES)
+    rot_z = (worker_idx * 3) % len(zones)
+    for bz in zones[rot_z:] + zones[:rot_z]:
+        out.append(("burst_l4", "", bz))
+    return out
 
 STD_ENGINE_ENV: Dict[str, str] = {
     "CIV5_FC_V23_INTERFACE": "1",
@@ -757,6 +789,9 @@ def run_orchestrate_collect(args: argparse.Namespace) -> None:
 
     claimed: List[Tuple[str, str]] = []
     started: List[Tuple[str, str]] = []
+    usable: List[Dict[str, Any]] = []
+    collect_succeeded = False
+    eff_keep_warm_sec = max(0.0, min(float(getattr(args, "keep_warm_sec", 0.0) or 0.0), fleet.MAX_KEEP_WARM_SEC))
     with fleet._termination_signal_guard(f"dagcol_{args.tag}"):
         try:
             _t, claimed, owner = fleet.select_and_claim_vms(
@@ -871,68 +906,104 @@ def run_orchestrate_collect(args: argparse.Namespace) -> None:
             }
             (out_dir / "collect_summary.json").write_text(json.dumps(summary, indent=2))
             print(f"[orch-collect] SUMMARY {args.tag}: {json.dumps(summary)}", flush=True)
+            collect_succeeded = True
         finally:
             if started:
-                ok, failed = fleet._stop_vms_checked(started)
-                print(f"[orch-collect] teardown: stopped={ok} failed={failed}", flush=True)
+                warm_keep_names = set()
+                if collect_succeeded and eff_keep_warm_sec > 0.0 and usable:
+                    warm_pairs = [(u["name"], u["zone"]) for u in usable if u.get("usable")]
+                    warm_keep_names = {n for n, _z in warm_pairs}
+                    if warm_pairs:
+                        fleet.mark_vms_warm(
+                            warm_pairs,
+                            keep_warm_sec=eff_keep_warm_sec,
+                            ips={u["name"]: str(u.get("ip", "")) for u in usable},
+                            machine_types={u["name"]: str(u.get("machine_type", "")) for u in usable},
+                        )
+                        print(
+                            f"[orch-collect] Keeping {len(warm_pairs)} healthy CPU VM(s) warm for "
+                            f"{eff_keep_warm_sec:.0f}s for back-to-back handoff.",
+                            flush=True,
+                        )
+                to_stop = [(n, z) for n, z in started if n not in warm_keep_names]
+                if to_stop:
+                    ok, failed = fleet._stop_vms_checked(to_stop)
+                    fleet.clear_warm_vms([n for n, _z in ok])
+                    print(f"[orch-collect] teardown: stopped={ok} failed={failed}", flush=True)
             if claimed:
                 fleet.release_vm_claims(claimed, claims_dir=claims_dir, owner=owner)
 
 
-def run_orchestrate_train(args: argparse.Namespace) -> None:
-    """Boot Spot L4 (`civ5-rl-gpu-v2` or temporary multi-zone burst `g2-standard-8` L4 — NEVER A100s!), train, tear down."""
-    out_dir = Path(args.out_dir).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    claims_dir = REPO_ROOT / "runs/claims"
-    owner = f"dagger_l4_{args.tag}_{os.getpid()}"
-    vm_name, zone = L4_GPU_VM
-    is_burst_vm = False
-    if not coord.claim_resource(claims_dir, vm_name, owner=owner, ttl_sec=3600.0, note=f"l4_train_{args.tag}"):
-        raise RuntimeError(f"{vm_name} is already claimed")
-    ip = ""
-    try:
-        r = subprocess.run(
-            ["gcloud", "compute", "instances", "start", vm_name, f"--zone={zone}", f"--project={fleet.GCP_PROJECT}", "--quiet"],
-            capture_output=True, text=True, timeout=180,
-        )
-        if r.returncode != 0:
-            err_txt = (r.stderr or r.stdout)[-400:]
-            print(f"[orch-l4] {vm_name} ({zone}) start failed ({err_txt.strip()}); trying multi-zone burst Spot L4 ({L4_BURST_MACHINE_TYPE})...", flush=True)
-            pub_path = Path(fleet.SSH_KEY + ".pub")
-            pub_key = pub_path.read_text(encoding="utf-8").strip()
-            burst_base = f"civ5-burst-l4-{int(time.time()) % 100000}"
-            created = False
-            last_err = err_txt
-            for bz in L4_BURST_ZONES:
-                bname = burst_base
-                cmd_create = [
-                    "gcloud", "compute", "instances", "create", bname,
-                    f"--zone={bz}", f"--project={fleet.GCP_PROJECT}",
-                    f"--machine-type={L4_BURST_MACHINE_TYPE}",
-                    "--provisioning-model=SPOT",
-                    "--instance-termination-action=DELETE",
-                    "--maintenance-policy=TERMINATE",
-                    f"--image-family={L4_BURST_IMAGE_FAMILY}",
-                    f"--image-project={L4_BURST_IMAGE_PROJECT}",
-                    "--boot-disk-size=100GB",
-                    f"--metadata=install-nvidia-driver=True,ssh-keys=guido:{pub_key}",
-                    "--quiet",
-                ]
-                cr = subprocess.run(cmd_create, capture_output=True, text=True, timeout=180)
-                if cr.returncode == 0:
-                    fleet.release_vm_claims([(vm_name, zone)], claims_dir=claims_dir, owner=owner)
-                    vm_name, zone = bname, bz
-                    is_burst_vm = True
-                    coord.claim_resource(claims_dir, vm_name, owner=owner, ttl_sec=3600.0, note=f"l4_burst_{args.tag}")
-                    print(f"[orch-l4] Created burst Spot L4 {vm_name} in {zone} ({L4_BURST_MACHINE_TYPE})", flush=True)
-                    created = True
-                    break
-                last_err = (cr.stderr or cr.stdout).strip()[-300:]
-                non_empty = [ln.strip() for ln in last_err.splitlines() if ln.strip()]
-                print(f"[orch-l4] Burst L4 in {bz} unavailable: {non_empty[-1] if non_empty else last_err}", flush=True)
-            if not created:
-                raise RuntimeError(f"Failed to start {L4_GPU_VM[0]} or any burst Spot L4: {last_err}")
+def _acquire_and_prepare_gpu_vm(
+    *,
+    tag: str,
+    worker_idx: int,
+    gpu_tier: str,
+    claims_dir: Path,
+    owner: str,
+) -> Tuple[str, str, str, str, bool]:
+    """Claim, boot (or create burst), and verify CUDA Python on one GPU VM.
 
+    Returns `(vm_name, zone, ip, gpu_py, is_burst_vm)`.
+    """
+    candidates = build_gpu_candidate_pool(gpu_tier=gpu_tier, worker_idx=worker_idx)
+    vm_name = ""
+    zone = ""
+    is_burst_vm = False
+    last_err = ""
+    pub_key: Optional[str] = None
+
+    for kind, cand_name, cand_zone in candidates:
+        if kind == "static":
+            if not coord.claim_resource(
+                claims_dir, cand_name, owner=owner, ttl_sec=3600.0, note=f"gpu_train_{tag}_w{worker_idx}"
+            ):
+                continue
+            r = subprocess.run(
+                ["gcloud", "compute", "instances", "start", cand_name, f"--zone={cand_zone}", f"--project={fleet.GCP_PROJECT}", "--quiet"],
+                capture_output=True, text=True, timeout=180,
+            )
+            if r.returncode == 0:
+                vm_name, zone, is_burst_vm = cand_name, cand_zone, False
+                print(f"[orch-gpu w{worker_idx}] Started static Spot GPU {vm_name} ({zone})", flush=True)
+                break
+            last_err = (r.stderr or r.stdout).strip()[-300:]
+            print(f"[orch-gpu w{worker_idx}] Static GPU {cand_name} ({cand_zone}) unavailable: {last_err[:160]}", flush=True)
+            fleet.release_vm_claims([(cand_name, cand_zone)], claims_dir=claims_dir, owner=owner)
+        else:
+            if pub_key is None:
+                pub_key = Path(fleet.SSH_KEY + ".pub").read_text(encoding="utf-8").strip()
+            bname = f"civ5-burst-l4-{int(time.time()) % 100000}-w{worker_idx}"
+            cmd_create = [
+                "gcloud", "compute", "instances", "create", bname,
+                f"--zone={cand_zone}", f"--project={fleet.GCP_PROJECT}",
+                f"--machine-type={L4_BURST_MACHINE_TYPE}",
+                "--provisioning-model=SPOT",
+                "--instance-termination-action=DELETE",
+                "--maintenance-policy=TERMINATE",
+                f"--image-family={L4_BURST_IMAGE_FAMILY}",
+                f"--image-project={L4_BURST_IMAGE_PROJECT}",
+                "--boot-disk-size=100GB",
+                f"--metadata=install-nvidia-driver=True,ssh-keys=guido:{pub_key}",
+                "--quiet",
+            ]
+            cr = subprocess.run(cmd_create, capture_output=True, text=True, timeout=180)
+            if cr.returncode == 0:
+                vm_name, zone, is_burst_vm = bname, cand_zone, True
+                coord.claim_resource(
+                    claims_dir, vm_name, owner=owner, ttl_sec=3600.0, note=f"l4_burst_{tag}_w{worker_idx}"
+                )
+                print(f"[orch-gpu w{worker_idx}] Created burst Spot L4 {vm_name} in {zone} ({L4_BURST_MACHINE_TYPE})", flush=True)
+                break
+            last_err = (cr.stderr or cr.stdout).strip()[-300:]
+            non_empty = [ln.strip() for ln in last_err.splitlines() if ln.strip()]
+            print(f"[orch-gpu w{worker_idx}] Burst L4 in {cand_zone} unavailable: {non_empty[-1] if non_empty else last_err}", flush=True)
+
+    if not vm_name:
+        raise RuntimeError(f"Worker w{worker_idx} failed to acquire any Spot GPU (tier={gpu_tier}): {last_err}")
+
+    try:
+        ip = ""
         for _ in range(48):
             ip_r = subprocess.run(
                 ["gcloud", "compute", "instances", "describe", vm_name, f"--zone={zone}", f"--project={fleet.GCP_PROJECT}",
@@ -969,76 +1040,136 @@ def run_orchestrate_train(args: argparse.Namespace) -> None:
                 time.sleep(5)
         if not gpu_py:
             gpu_py = t14._resolve_remote_cuda_python(ip)
-        print(f"[orch-l4] {vm_name} ({zone}, {ip}) CUDA ready: {gpu_py}", flush=True)
-        rr = f"/dev/shm/dagl4_{args.tag}_{int(time.time())}"
-        subprocess.run([*fleet._ssh_base(ip), f"mkdir -p {rr}/data {rr}/ckpts"], check=True, timeout=30)
-        ssh = " ".join(fleet._ssh_base(ip)).replace("ssh -n", "ssh", 1)
-        code_cmd = f"set -o pipefail; tar -C {REPO_ROOT} --exclude=__pycache__ -cf - scripts src | {ssh} 'tar -C {rr} -xf -'"
-        subprocess.run(["bash", "-c", code_cmd], check=True, timeout=300)
+        print(f"[orch-gpu w{worker_idx}] {vm_name} ({zone}, {ip}) CUDA ready: {gpu_py}", flush=True)
+        return vm_name, zone, ip, gpu_py, is_burst_vm
+    except Exception:
+        _teardown_gpu_vm(vm_name=vm_name, zone=zone, is_burst_vm=is_burst_vm, claims_dir=claims_dir, owner=owner, worker_idx=worker_idx)
+        raise
 
-        jobs = json.loads(Path(args.jobs_json).read_text())
-        upload_data = set()
-        upload_ckpts = set()
-        for j in jobs:
-            for tok in str(j["override_npz"]).split(","):
-                upload_data.add(Path(tok.strip()).resolve())
-            for tok in str(j["defer_npz"]).split(","):
-                upload_data.add(Path(tok.strip()).resolve())
-            upload_ckpts.add(Path(j["init_cvfc"]).resolve())
-        # Map each unique local path to a unique remote subdir to avoid name collisions (e.g. override_merged.npz)
-        data_map: Dict[Path, str] = {}
-        for idx, p in enumerate(sorted(upload_data)):
-            rdir = f"{rr}/data/d{idx:02d}"
-            subprocess.run([*fleet._ssh_base(ip), f"mkdir -p {rdir}"], check=True, timeout=30)
-            fleet._scp_to([p], ip, rdir)
-            data_map[p] = f"{rdir}/{p.name}"
-        for cp in sorted(upload_ckpts):
-            fleet._scp_to([cp], ip, f"{rr}/ckpts")
 
-        all_summaries: Dict[str, Any] = {}
-        with fleet._claim_heartbeat([(vm_name, zone)], claims_dir=claims_dir, owner=owner, ttl_sec=3600.0, note=f"l4_{args.tag}"):
-            for j in jobs:
-                name = j["name"]
-                ov_rem = ",".join(data_map[Path(t.strip()).resolve()] for t in str(j["override_npz"]).split(","))
-                df_rem = ",".join(data_map[Path(t.strip()).resolve()] for t in str(j["defer_npz"]).split(","))
-                init_rem = f"{rr}/ckpts/{Path(j['init_cvfc']).name}"
-                out_rem = f"{rr}/ckpts/{name}.cvfc"
-                cmd = (
-                    f"cd {rr} && PYTHONPATH={rr}/scripts:{rr}/src {gpu_py} -u scripts/fc_dagger_bootstrap.py "
-                    f"--mode train-l4 --init-cvfc {init_rem} --override-npz {ov_rem} --defer-npz {df_rem} "
-                    f"--out-cvfc {out_rem} --max-steps {int(j['max_steps'])} --batch-size {int(j.get('batch_size', 256))} "
-                    f"--lr {float(j.get('lr', 3e-5)):g} --warmup-steps {int(j.get('warmup_steps', 100))} "
-                    f"--preserve-coef {float(j.get('preserve_coef', 0.5)):g} "
-                    f"--sub3-defer-kl-coef {float(j.get('sub3_defer_kl_coef', 3.0)):g} "
-                    f"--sub12-kl-coef {float(j.get('sub12_kl_coef', 2.0)):g} "
-                    f"--sub-balance-max-weight {float(j.get('sub_balance_max_weight', 8.0)):g} "
-                    f"--max-override-rows {int(j.get('max_override_rows', 0))} "
-                    f"--max-defer-rows {int(j.get('max_defer_rows', 0))} "
-                    f"--val-frac {float(j.get('val_frac', 0.15)):g} --seed {int(j.get('seed', 42))}"
-                )
-                print(f"[orch-l4] training {name} on {vm_name}...", flush=True)
-                r = subprocess.run([*fleet._ssh_base(ip), cmd], capture_output=True, text=True, timeout=1800)
-                (out_dir / f"{name}.train.log").write_text((r.stdout or "") + "\n--- STDERR ---\n" + (r.stderr or "")[-4000:])
-                if r.returncode != 0:
-                    raise RuntimeError(f"L4 train job {name} failed (rc={r.returncode}): {(r.stderr or r.stdout)[-600:]}")
-                local_cvfc = out_dir / f"{name}.cvfc"
-                local_sum = out_dir / f"{name}.cvfc.summary.json"
-                fleet._scp_from(ip, out_rem, local_cvfc)
-                fleet._scp_from(ip, out_rem + ".summary.json", local_sum)
-                all_summaries[name] = json.loads(local_sum.read_text())
-        (out_dir / "l4_train_summaries.json").write_text(json.dumps(all_summaries, indent=2))
-        print(f"[orch-l4] ALL DONE: {list(all_summaries.keys())}", flush=True)
-    finally:
-        if is_burst_vm:
-            dr = subprocess.run(
-                ["gcloud", "compute", "instances", "delete", vm_name, f"--zone={zone}", f"--project={fleet.GCP_PROJECT}", "--quiet"],
-                capture_output=True, text=True, timeout=180,
-            )
-            print(f"[orch-l4] burst teardown delete {vm_name} ({zone}): rc={dr.returncode}", flush=True)
-        else:
-            ok, failed = fleet._stop_vms_checked([(vm_name, zone)])
-            print(f"[orch-l4] teardown: stopped={ok} failed={failed}", flush=True)
-        fleet.release_vm_claims([(vm_name, zone)], claims_dir=claims_dir, owner=owner)
+def _teardown_gpu_vm(
+    *,
+    vm_name: str,
+    zone: str,
+    is_burst_vm: bool,
+    claims_dir: Path,
+    owner: str,
+    worker_idx: int,
+) -> None:
+    if is_burst_vm:
+        dr = subprocess.run(
+            ["gcloud", "compute", "instances", "delete", vm_name, f"--zone={zone}", f"--project={fleet.GCP_PROJECT}", "--quiet"],
+            capture_output=True, text=True, timeout=180,
+        )
+        print(f"[orch-gpu w{worker_idx}] burst teardown delete {vm_name} ({zone}): rc={dr.returncode}", flush=True)
+    else:
+        ok, failed = fleet._stop_vms_checked([(vm_name, zone)])
+        print(f"[orch-gpu w{worker_idx}] teardown: stopped={ok} failed={failed}", flush=True)
+    fleet.release_vm_claims([(vm_name, zone)], claims_dir=claims_dir, owner=owner)
+
+
+def run_orchestrate_train(args: argparse.Namespace) -> None:
+    """Train one or more supervised distillation jobs in parallel across Spot A100 / L4 GPUs with unconditional teardown."""
+    out_dir = Path(args.out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    claims_dir = REPO_ROOT / "runs/claims"
+    jobs: List[Dict[str, Any]] = json.loads(Path(args.jobs_json).read_text())
+    if not jobs:
+        raise RuntimeError(f"No jobs found in {args.jobs_json}")
+    gpu_tier = str(getattr(args, "gpu_tier", "auto") or "auto").strip().lower()
+    n_workers = max(1, min(len(jobs), int(getattr(args, "parallel_gpus", 4) or 1)))
+    print(f"[orch-gpu] Launching {len(jobs)} training job(s) across up to {n_workers} parallel Spot GPU(s) (tier={gpu_tier})", flush=True)
+
+    job_q: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+    for j in jobs:
+        job_q.put(j)
+
+    all_summaries: Dict[str, Any] = {}
+    summary_lock = __import__("threading").Lock()
+
+    def _worker_loop(worker_idx: int) -> None:
+        owner = f"dagger_gpu_{args.tag}_{os.getpid()}_w{worker_idx}"
+        vm_name, zone, ip, gpu_py, is_burst_vm = _acquire_and_prepare_gpu_vm(
+            tag=args.tag,
+            worker_idx=worker_idx,
+            gpu_tier=gpu_tier,
+            claims_dir=claims_dir,
+            owner=owner,
+        )
+        try:
+            rr = f"/dev/shm/daggpu_{args.tag}_w{worker_idx}_{int(time.time())}"
+            subprocess.run([*fleet._ssh_base(ip), f"mkdir -p {rr}/data {rr}/ckpts"], check=True, timeout=30)
+            ssh = " ".join(fleet._ssh_base(ip)).replace("ssh -n", "ssh", 1)
+            code_cmd = f"set -o pipefail; tar -C {REPO_ROOT} --exclude=__pycache__ -cf - scripts src | {ssh} 'tar -C {rr} -xf -'"
+            subprocess.run(["bash", "-c", code_cmd], check=True, timeout=300)
+
+            uploaded_data: Dict[Path, str] = {}
+            uploaded_ckpts: Dict[Path, str] = {}
+            with fleet._claim_heartbeat([(vm_name, zone)], claims_dir=claims_dir, owner=owner, ttl_sec=3600.0, note=f"gpu_{args.tag}_w{worker_idx}"):
+                while True:
+                    try:
+                        j = job_q.get_nowait()
+                    except queue.Empty:
+                        break
+                    name = j["name"]
+                    for tok in str(j["override_npz"]).split(",") + str(j["defer_npz"]).split(","):
+                        lp = Path(tok.strip()).resolve()
+                        if lp not in uploaded_data:
+                            rdir = f"{rr}/data/d{len(uploaded_data):02d}"
+                            subprocess.run([*fleet._ssh_base(ip), f"mkdir -p {rdir}"], check=True, timeout=30)
+                            fleet._scp_to([lp], ip, rdir)
+                            uploaded_data[lp] = f"{rdir}/{lp.name}"
+                    init_lp = Path(j["init_cvfc"]).resolve()
+                    if init_lp not in uploaded_ckpts:
+                        fleet._scp_to([init_lp], ip, f"{rr}/ckpts")
+                        uploaded_ckpts[init_lp] = f"{rr}/ckpts/{init_lp.name}"
+
+                    ov_rem = ",".join(uploaded_data[Path(t.strip()).resolve()] for t in str(j["override_npz"]).split(","))
+                    df_rem = ",".join(uploaded_data[Path(t.strip()).resolve()] for t in str(j["defer_npz"]).split(","))
+                    init_rem = uploaded_ckpts[init_lp]
+                    out_rem = f"{rr}/ckpts/{name}.cvfc"
+                    cmd = (
+                        f"cd {rr} && PYTHONPATH={rr}/scripts:{rr}/src {gpu_py} -u scripts/fc_dagger_bootstrap.py "
+                        f"--mode train-l4 --init-cvfc {init_rem} --override-npz {ov_rem} --defer-npz {df_rem} "
+                        f"--out-cvfc {out_rem} --max-steps {int(j['max_steps'])} --batch-size {int(j.get('batch_size', 256))} "
+                        f"--lr {float(j.get('lr', 3e-5)):g} --warmup-steps {int(j.get('warmup_steps', 100))} "
+                        f"--preserve-coef {float(j.get('preserve_coef', 0.5)):g} "
+                        f"--sub3-defer-kl-coef {float(j.get('sub3_defer_kl_coef', 3.0)):g} "
+                        f"--sub12-kl-coef {float(j.get('sub12_kl_coef', 2.0)):g} "
+                        f"--sub-balance-max-weight {float(j.get('sub_balance_max_weight', 8.0)):g} "
+                        f"--max-override-rows {int(j.get('max_override_rows', 0))} "
+                        f"--max-defer-rows {int(j.get('max_defer_rows', 0))} "
+                        f"--val-frac {float(j.get('val_frac', 0.15)):g} --seed {int(j.get('seed', 42))}"
+                    )
+                    print(f"[orch-gpu w{worker_idx}] training {name} on {vm_name} ({zone})...", flush=True)
+                    r = subprocess.run([*fleet._ssh_base(ip), cmd], capture_output=True, text=True, timeout=1800)
+                    (out_dir / f"{name}.train.log").write_text((r.stdout or "") + "\n--- STDERR ---\n" + (r.stderr or "")[-4000:])
+                    if r.returncode != 0:
+                        raise RuntimeError(f"GPU train job {name} on {vm_name} failed (rc={r.returncode}): {(r.stderr or r.stdout)[-600:]}")
+                    local_cvfc = out_dir / f"{name}.cvfc"
+                    local_sum = out_dir / f"{name}.cvfc.summary.json"
+                    fleet._scp_from(ip, out_rem, local_cvfc)
+                    fleet._scp_from(ip, out_rem + ".summary.json", local_sum)
+                    with summary_lock:
+                        all_summaries[name] = json.loads(local_sum.read_text())
+        finally:
+            _teardown_gpu_vm(vm_name=vm_name, zone=zone, is_burst_vm=is_burst_vm, claims_dir=claims_dir, owner=owner, worker_idx=worker_idx)
+
+    with fleet._termination_signal_guard(f"daggpu_{args.tag}"):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as ex:
+            futs = [ex.submit(_worker_loop, wi) for wi in range(n_workers)]
+            errors: List[Exception] = []
+            for fut in concurrent.futures.as_completed(futs):
+                try:
+                    fut.result()
+                except Exception as exc:
+                    errors.append(exc)
+            if errors:
+                raise errors[0]
+
+    ordered = {j["name"]: all_summaries[j["name"]] for j in jobs if j["name"] in all_summaries}
+    (out_dir / "l4_train_summaries.json").write_text(json.dumps(ordered, indent=2))
+    print(f"[orch-gpu] ALL DONE: {list(ordered.keys())}", flush=True)
 
 
 def main() -> int:
@@ -1059,6 +1190,12 @@ def main() -> int:
     ap.add_argument("--num-shards", type=int, default=1)
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--vms", type=int, default=12)
+    ap.add_argument(
+        "--keep-warm-sec",
+        type=float,
+        default=float(os.environ.get("CIV5_FLEET_KEEP_WARM_SEC", "0") or 0.0),
+        help="Optional warm-VM handoff TTL in seconds (0=stop immediately, max 360s) for back-to-back steps",
+    )
     ap.add_argument("--out-dir", default="")
     # train-l4 args
     ap.add_argument("--init-cvfc", default="")
@@ -1080,6 +1217,18 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=42)
     # orchestrate-train args
     ap.add_argument("--jobs-json", default="")
+    ap.add_argument(
+        "--gpu-tier",
+        choices=("auto", "a100", "l4"),
+        default="auto",
+        help="GPU tier for parallel distillation: auto (Spot A100 burst first, then L4 fallback), a100, or l4",
+    )
+    ap.add_argument(
+        "--parallel-gpus",
+        type=int,
+        default=4,
+        help="Max GPUs to run training jobs on concurrently (default 4, capped at len(jobs))",
+    )
     args = ap.parse_args()
 
     if args.mode == "collect-worker":

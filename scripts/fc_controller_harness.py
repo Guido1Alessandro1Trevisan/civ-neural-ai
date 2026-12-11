@@ -26,7 +26,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fc_lab_coord import list_active_claims, purge_stale_claims, read_jsonl, summarize_candidate_queue, write_json_atomic
 
-MANAGED_WORKER_PREFIXES: Tuple[str, ...] = ("civ5-rl-", "fc-rl-spot-")
+MANAGED_WORKER_PREFIXES: Tuple[str, ...] = ("civ5-rl-", "fc-rl-spot-", "civ5-burst-")
 CONTROLLER_VM_NAME = "civ5-controller"
 SHELL_COMMANDS = {"bash", "zsh", "sh", "dash", "fish"}
 
@@ -83,6 +83,7 @@ def _is_disposable_burst_vm(name: str) -> bool:
 VM_SKU_SPOT_USD_PER_HR: Dict[str, float] = {
     "a2-highgpu-1g": 1.10,
     "g2-standard-16": 0.45,
+    "g2-standard-8": 0.30,
     "n2d-highcpu-128": 0.58,
     "n2-highcpu-128": 0.58,
     "n2d-highcpu-96": 0.44,
@@ -235,6 +236,48 @@ def _has_live_claim_for_vm(claims_dir: Path, vm_name: str, now_ts: float) -> boo
     return vm_name in list_active_claims(claims_dir, now_ts=now_ts, purge_expired=False)
 
 
+def _load_warm_vm_expiries(runs_dir: Path) -> Dict[str, float]:
+    """Read optional `runs/warm_vms.json` warm-pool TTL hints (`{vm_name: warm_until_ts}`)."""
+    path = runs_dir / "warm_vms.json"
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: Dict[str, float] = {}
+    for vm_name, info in raw.items():
+        if isinstance(vm_name, str) and isinstance(info, Mapping):
+            try:
+                out[vm_name] = float(info.get("warm_until_ts", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def _clear_warm_vm_entries(runs_dir: Path, vm_names: Sequence[str]) -> None:
+    if not vm_names:
+        return
+    path = runs_dir / "warm_vms.json"
+    if not path.is_file():
+        return
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return
+        changed = False
+        for nm in vm_names:
+            if nm in raw:
+                raw.pop(nm, None)
+                changed = True
+        if changed:
+            write_json_atomic(path, raw)
+    except (OSError, json.JSONDecodeError):
+        pass
+
+
 def reap_orphan_vms(
     vms: Sequence[Dict[str, str]], active_claims: Dict[str, Dict[str, Any]], now_ts: float, state: Dict[str, Any], cfg: HarnessConfig, *,
     force_all: bool = False, dry_run: bool = False,
@@ -244,6 +287,7 @@ def reap_orphan_vms(
     stopper, deleter = stop_vm_fn or stop_gcp_worker_vm, delete_vm_fn or delete_gcp_worker_vm
     since_map: Dict[str, float] = state.setdefault("unclaimed_running_since", {})
     polls_map: Dict[str, int] = state.setdefault("unclaimed_running_polls", {})
+    warm_expiries = _load_warm_vm_expiries(cfg.claims_dir.parent)
     rl_cpu_claim_active = _has_active_rl_cpu_claim(active_claims)
     running_unclaimed = {
         v["name"]
@@ -305,10 +349,17 @@ def reap_orphan_vms(
                 since_map.pop(name, None)
                 polls_map.pop(name, None)
                 continue
+            warm_until = warm_expiries.get(name)
+            if warm_until is not None and now_ts < warm_until:
+                since_map.pop(name, None)
+                polls_map.pop(name, None)
+                continue
+            warm_expired = warm_until is not None and now_ts >= warm_until
             since_map.setdefault(name, now_ts)
             polls_map[name] = int(polls_map.get(name, 0)) + 1
             elapsed = now_ts - float(since_map[name])
-            if polls_map[name] >= cfg.orphan_vm_min_polls and elapsed >= grace_sec and not dry_run:
+            should_reap = warm_expired or (polls_map[name] >= cfg.orphan_vm_min_polls and elapsed >= grace_sec)
+            if should_reap and not dry_run:
                 # Re-read live claims from disk immediately before stopping/deleting a VM
                 fresh_claims = list_active_claims(cfg.claims_dir, now_ts=now_ts, purge_expired=False)
                 if name in fresh_claims:
@@ -325,7 +376,15 @@ def reap_orphan_vms(
                     reaped.append(name)
                     since_map.pop(name, None)
                     polls_map.pop(name, None)
-                    _log_event(cfg.decisions_path, "REAP_ORPHAN_VM", ts=now_ts, vm=name, elapsed_sec=round(elapsed, 1))
+                    if warm_until is not None:
+                        _clear_warm_vm_entries(cfg.claims_dir.parent, [name])
+                    _log_event(
+                        cfg.decisions_path,
+                        "REAP_EXPIRED_WARM_VM" if warm_expired else "REAP_ORPHAN_VM",
+                        ts=now_ts,
+                        vm=name,
+                        elapsed_sec=round(elapsed, 1),
+                    )
     return reaped
 
 

@@ -24,12 +24,107 @@ def test_sub_balance_weights_boosts_rare_macro_heads() -> None:
     assert w[3] > w[8] > w[0] > w[2]
 
 
-def test_gpu_vm_is_strictly_l4_not_a100() -> None:
+def test_gpu_candidate_pool_parallel_a100_burst_and_l4_fallback() -> None:
     vm_name, _zone = dag.L4_GPU_VM
     assert vm_name == "civ5-rl-gpu-v2"
-    assert "learner" not in vm_name
     assert dag.L4_BURST_MACHINE_TYPE.startswith("g2-standard-")
     assert len(dag.L4_BURST_ZONES) >= 5
+    assert len(dag.A100_BURST_VMS) >= 2
+
+    pool_w0 = dag.build_gpu_candidate_pool("auto", worker_idx=0)
+    pool_w1 = dag.build_gpu_candidate_pool("auto", worker_idx=1)
+    # Parallel workers rotate Spot A100s first so 2 students launch simultaneously on distinct A100s
+    assert pool_w0[0] == ("static", "civ5-rl-learner", "us-central1-a")
+    assert pool_w1[0] == ("static", "civ5-rl-learner-e1", "us-central1-b")
+    assert ("static", "civ5-rl-gpu-v2", "us-central1-b") in pool_w0
+    # L4-only tier excludes A100s and rotates burst zones across parallel workers
+    l4_w0 = dag.build_gpu_candidate_pool("l4", worker_idx=0)
+    l4_w1 = dag.build_gpu_candidate_pool("l4", worker_idx=1)
+    assert all("learner" not in nm for _k, nm, _z in l4_w0)
+    burst_z0 = [z for k, _nm, z in l4_w0 if k == "burst_l4"][0]
+    burst_z1 = [z for k, _nm, z in l4_w1 if k == "burst_l4"][0]
+    assert burst_z0 != burst_z1
+
+
+def test_warm_vm_handoff_ordering_and_watchdog_expiry_reap(tmp_path: Path) -> None:
+    import fc_controller_harness as harness
+    import fc_eval_fleet as fleet
+
+    runs = tmp_path / "runs"
+    warm_path = runs / "warm_vms.json"
+    t0 = 1_797_000_000.0
+    fleet.mark_vms_warm(
+        [("civ5-rl-exp4", "us-east4-a"), ("civ5-rl-big-c1", "us-central1-c")],
+        keep_warm_sec=9999.0,  # must clamp to MAX_KEEP_WARM_SEC (360s)
+        path=warm_path,
+        now_ts=t0,
+    )
+    active_warm = fleet.load_warm_vms(warm_path, now_ts=t0 + 10.0)
+    assert set(active_warm.keys()) == {"civ5-rl-exp4", "civ5-rl-big-c1"}
+    assert active_warm["civ5-rl-exp4"]["warm_until_ts"] == pytest.approx(t0 + fleet.MAX_KEEP_WARM_SEC)
+    # Warm VMs are prioritized to the front of candidate ordering
+    ordered = fleet.order_candidate_vms(
+        fleet.DEFAULT_FLEET[:10], spot_health={}, warm_vms_path=warm_path, now_ts=t0 + 10.0
+    )
+    assert [n for n, _z in ordered[:2]] == ["civ5-rl-exp4", "civ5-rl-big-c1"]
+
+    # Watchdog respects active warm TTL, then immediately reaps once warm TTL expires,
+    # AND recognizes civ5-burst-l4-* as a disposable managed worker VM!
+    assert harness._is_managed_worker_vm("civ5-burst-l4-30829-w0") is True
+    assert harness._is_disposable_burst_vm("civ5-burst-l4-30829-w0") is True
+
+    cfg = harness.HarnessConfig(
+        repo_dir=tmp_path,
+        claims_dir=runs / "claims",
+        state_path=runs / "watchdog_state.json",
+        decisions_path=runs / "decisions.jsonl",
+    )
+    vms = [{"name": "civ5-rl-exp4", "zone": "us-east4-a", "machineType": "n2d-highcpu-128", "status": "RUNNING"}]
+    state: dict = {}
+    stopped: list = []
+    # Before expiry: skipped (warm handoff protected)
+    reaped_early = harness.reap_orphan_vms(
+        vms, {}, t0 + 120.0, state, cfg, stop_vm_fn=lambda _c, n, _z: (stopped.append(n) or True)
+    )
+    assert reaped_early == [] and stopped == []
+    # After expiry: reaped immediately on first poll without waiting 9 minutes
+    reaped_expired = harness.reap_orphan_vms(
+        vms, {}, t0 + fleet.MAX_KEEP_WARM_SEC + 1.0, state, cfg, stop_vm_fn=lambda _c, n, _z: (stopped.append(n) or True)
+    )
+    assert reaped_expired == ["civ5-rl-exp4"] and stopped == ["civ5-rl-exp4"]
+
+
+def test_start_and_prepare_vm_skips_cold_boot_when_already_running(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+    import fc_eval_fleet as fleet
+
+    calls: list = []
+
+    def _fake_run(cmd, *args, **kwargs):
+        calls.append(list(cmd))
+        if cmd[:4] == ["gcloud", "compute", "instances", "describe"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="RUNNING 10.20.30.40 n2d-highcpu-128\n", stderr="")
+        if cmd[:4] == ["gcloud", "compute", "instances", "start"]:
+            raise AssertionError("Should NOT call gcloud start on an already-RUNNING warm VM!")
+        if any("sha256sum" in str(x) for x in cmd):
+            return subprocess.CompletedProcess(cmd, 0, stdout="deadbeef\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(fleet.subprocess, "run", _fake_run)
+    monkeypatch.setattr(fleet, "_scp_to", lambda *a, **k: None)
+    monkeypatch.setattr(fleet, "REPO_ROOT", tmp_path)
+    ckpt = tmp_path / "m.cvfc"
+    ckpt.write_bytes(b"ckpt")
+    info = fleet._start_and_prepare_vm(
+        "civ5-rl-exp4",
+        "us-east4-a",
+        binary="/home/guido/civ5-work/bin/civ5-headless-test",
+        checkpoint=ckpt,
+        champion=None,
+        run_id="warmtest",
+    )
+    assert info is not None and info["usable"] is True and info["ip"] == "10.20.30.40"
+    assert not any(c[:4] == ["gcloud", "compute", "instances", "start"] for c in calls)
 
 
 def test_composite_extractor_preserves_sub3_hold_on_real_shadow_fct1(tmp_path: Path) -> None:
