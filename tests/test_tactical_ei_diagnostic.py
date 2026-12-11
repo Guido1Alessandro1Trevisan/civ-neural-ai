@@ -97,3 +97,71 @@ def test_worker_helpers_exist_and_load_save_turns_is_relative_horizon(tmp_path, 
     assert cmd[cmd.index("--turns") + 1] == "40"
     assert "--load-save" in cmd
     assert res["ok"] is False
+
+
+def test_masked_forward_kl_handles_neg_inf_without_nan() -> None:
+    torch = pytest.importorskip("torch")
+    logits_ref = torch.tensor([[2.0, 0.5, float("-inf"), float("-inf")], [1.0, -1.0, 0.0, float("-inf")]])
+    logits_cur = torch.tensor([[1.0, 1.5, float("-inf"), float("-inf")], [1.0, -1.0, 0.0, float("-inf")]])
+    mask = torch.tensor([[True, True, False, False], [True, True, True, False]])
+    kl = ei.compute_masked_forward_kl(logits_cur, logits_ref, mask)
+    assert torch.isfinite(kl).all()
+    assert float(kl[0].item()) > 0.0
+    assert abs(float(kl[1].item())) < 1e-6
+
+
+def test_split_train_val_by_group_zero_overlap() -> None:
+    import numpy as np
+
+    n = 100
+    data = {
+        "sub_id": np.full(n, 11, dtype=np.int32),
+        "cf_group_id": np.repeat(np.arange(10), 10),
+        "episode_id": np.repeat(np.arange(10), 10),
+    }
+    tr, va = ei.split_train_val_by_group(data, 0.2, seed=42)
+    assert va is not None
+    tr_g = set(tr["cf_group_id"].tolist())
+    va_g = set(va["cf_group_id"].tolist())
+    assert len(tr_g & va_g) == 0
+    assert len(tr["sub_id"]) + len(va["sub_id"]) == n
+
+
+def test_merge_npz_files_preserves_exact_rows(tmp_path) -> None:
+    import numpy as np
+
+    p1 = tmp_path / "a.npz"
+    p2 = tmp_path / "b.npz"
+    out = tmp_path / "merged.npz"
+    np.savez_compressed(p1, sub_id=np.array([11, 4], dtype=np.int32), chosen_idx=np.array([0, 1], dtype=np.int32))
+    np.savez_compressed(p2, sub_id=np.array([11, 11, 12], dtype=np.int32), chosen_idx=np.array([2, 0, 1], dtype=np.int32))
+    n = ei.merge_npz_files([p1, p2], out)
+    assert n == 5
+    with np.load(out) as z:
+        assert z["sub_id"].tolist() == [11, 4, 11, 11, 12]
+        assert z["chosen_idx"].tolist() == [0, 1, 2, 0, 1]
+
+
+def test_bug48_same_seed_rollouts_get_distinct_work_dirs() -> None:
+    """Bug #48: six eval arms replaying one save shared a /dev/shm dir and deleted each other's files."""
+    names = {ei.unique_rollout_dir_name(8500004, 0, 0.0) for _ in range(64)}
+    assert len(names) == 64
+    assert all(n.startswith("fc_ei_w") and "_s8500004_r0_t0_" in n for n in names)
+
+
+def test_bug49_released_spare_vms_are_not_stopped_at_teardown() -> None:
+    """Bug #49: a launcher stopped a spare VM at teardown after another job had claimed it."""
+    import inspect
+
+    import fc_eval_fleet as fleet
+    import fc_h10_teacher_diagnostic as h10
+    import fc_track14_diagnostic as t14
+    import fc_track2_cf_search as t2
+
+    started = [("vm-a", "z1"), ("vm-b", "z2"), ("vm-c", "z1")]
+    assert fleet.without_released_vms(started, [("vm-b", "z2")]) == [("vm-a", "z1"), ("vm-c", "z1")]
+    assert fleet.without_released_vms(started, []) == started
+    for mod in (h10, t14, t2):
+        src = inspect.getsource(mod)
+        assert "started = fleet.without_released_vms(started, spare)" in src, mod.__name__
+        assert "claimed = fleet.without_released_vms(claimed, spare)" in src, mod.__name__

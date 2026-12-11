@@ -35,6 +35,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -136,6 +137,15 @@ def select_best_tactical_rollout(
     return best
 
 
+def unique_rollout_dir_name(seed: int, rep: int, temp: float) -> str:
+    """Work-dir name that is unique per call.
+
+    Several eval arms replay the same (seed, rep, temp) concurrently in one process; a shared
+    directory lets one arm delete or overwrite another arm's game files (Bug #48).
+    """
+    return f"fc_ei_w{os.getpid()}_s{int(seed)}_r{int(rep)}_t{int(round(float(temp) * 100))}_{uuid.uuid4().hex[:12]}"
+
+
 def run_one_siege_rollout(
     entry: Mapping[str, Any],
     *,
@@ -168,7 +178,7 @@ def run_one_siege_rollout(
     }.get(diff, "HANDICAP_KING")
 
     shm_root = Path("/dev/shm") if Path("/dev/shm").is_dir() else Path(tempfile.gettempdir())
-    gdir = shm_root / f"fc_ei_w{os.getpid()}_s{seed}_r{rep}_t{int(round(temp*100))}"
+    gdir = shm_root / unique_rollout_dir_name(seed, rep, temp)
     shutil.rmtree(gdir, ignore_errors=True)
     gdir.mkdir(parents=True, exist_ok=True)
     try:
@@ -480,8 +490,106 @@ def run_eval_worker(args: argparse.Namespace) -> None:
     print(f"[eval-worker shard {shard_idx}] DONE rows={len(rows)}", flush=True)
 
 
+def merge_npz_files(paths: Sequence[Path], out_path: Path) -> int:
+    """Concatenate shard `.npz` files into one compressed `.npz` (`ZIP_DEFLATED compresslevel=1`).
+
+    For full 31-key varlen RL shards (`world_rel_packed` present), delegates to
+    `fc_online_rl.merge_and_validate_npz_shards` so mixed `L=64/96/128/192` shards are padded
+    with exact 2D `world_rel_packed` repacking and `-1` / `0xFF` sentinels.
+    """
+    import zipfile
+
+    non_empty: List[Path] = []
+    has_varlen_schema = False
+    for p in paths:
+        with np.load(p, allow_pickle=True) as z:
+            if "sub_id" not in z.files or len(z["sub_id"]) == 0:
+                continue
+            non_empty.append(Path(p))
+            if "world_rel_packed" in z.files:
+                has_varlen_schema = True
+    if not non_empty:
+        raise ValueError(f"No non-empty rows found across {len(paths)} npz files")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if has_varlen_schema:
+        import fc_online_rl as online_rl
+
+        meta = online_rl.merge_and_validate_npz_shards(
+            non_empty,
+            out_path,
+            max_decisions=0,
+        )
+        return int(meta["n_samples"])
+
+    arrays_by_key: Dict[str, List[np.ndarray]] = {}
+    n_total = 0
+    for p in non_empty:
+        with np.load(p, allow_pickle=True) as z:
+            n_cur = len(z["sub_id"])
+            n_total += n_cur
+            for k in z.files:
+                arr = z[k]
+                if hasattr(arr, "shape") and len(arr.shape) >= 1 and arr.shape[0] == n_cur:
+                    arrays_by_key.setdefault(k, []).append(arr)
+    merged = {k: np.concatenate(vs, axis=0) for k, vs in arrays_by_key.items()}
+    tmp_path = out_path.with_suffix(".tmp.npz")
+    with zipfile.ZipFile(tmp_path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+        for k, arr in merged.items():
+            with zf.open(f"{k}.npy", mode="w", force_zip64=True) as entry_fp:
+                np.lib.format.write_array(entry_fp, np.ascontiguousarray(arr), allow_pickle=False)
+    os.replace(tmp_path, out_path)
+    return n_total
+
+
+def split_train_val_by_group(
+    data: Mapping[str, np.ndarray],
+    val_frac: float,
+    *,
+    seed: int = 42,
+) -> Tuple[Dict[str, np.ndarray], Optional[Dict[str, np.ndarray]]]:
+    """Deterministic group-disjoint train/val split (by `cf_group_id` if present, else `episode_id`)."""
+    n = len(data["sub_id"])
+    if val_frac <= 0.0 or n < 10:
+        return dict(data), None
+    gkey = "cf_group_id" if "cf_group_id" in data else "episode_id"
+    groups = data[gkey]
+    uniq = np.unique(groups)
+    if len(uniq) < 2:
+        return dict(data), None
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(uniq)
+    n_val_g = max(1, min(len(uniq) - 1, int(round(len(uniq) * float(val_frac)))))
+    val_groups = set(perm[:n_val_g].tolist())
+    val_mask = np.isin(groups, list(val_groups))
+    tr_mask = ~val_mask
+    if not tr_mask.any() or not val_mask.any():
+        return dict(data), None
+    train_d = {k: v[tr_mask] for k, v in data.items() if hasattr(v, "shape") and len(v.shape) >= 1 and v.shape[0] == n}
+    val_d = {k: v[val_mask] for k, v in data.items() if hasattr(v, "shape") and len(v.shape) >= 1 and v.shape[0] == n}
+    return train_d, val_d
+
+
+def compute_masked_forward_kl(logits_cur: Any, logits_ref: Any, cand_mask: Any) -> Any:
+    """NaN-safe FP32 forward KL(pi_ref || pi_cur) strictly over legal actions (`cand_mask`)."""
+    import torch
+    import torch.nn.functional as F
+
+    legal = cand_mask.to(dtype=torch.bool)
+    any_legal = legal.any(dim=-1)
+    safe_legal = torch.where(any_legal.unsqueeze(-1), legal, torch.ones_like(legal))
+    s_ref = logits_ref.detach().float().masked_fill(~safe_legal, -1e9)
+    s_cur = logits_cur.float().masked_fill(~safe_legal, -1e9)
+    p_ref = F.softmax(s_ref, dim=-1)
+    lp_ref = F.log_softmax(s_ref, dim=-1)
+    lp_cur = F.log_softmax(s_cur, dim=-1)
+    terms = torch.where(legal, p_ref * (lp_ref - lp_cur), torch.zeros_like(p_ref))
+    return terms.sum(dim=-1).clamp(min=0.0)
+
+
 def run_train_distill(args: argparse.Namespace) -> None:
-    """GPU trainer: supervised CE on Best-of-N tactical NPZ (+ optional KL preservation on full-game batch)."""
+    """GPU trainer: supervised CE on Best-of-N / teacher tactical NPZ (+ optional KL preservation on full-game batch)."""
+    import glob
     import torch
     import torch.nn.functional as F
     from civ_ai.civ5.models.pure_civformer import export_cvfc_binary, load_cvfc_binary
@@ -497,9 +605,32 @@ def run_train_distill(args: argparse.Namespace) -> None:
     for p in ref_model.parameters():
         p.requires_grad_(False)
 
-    def _load_npz(path: Path, max_rows: int = 0) -> Dict[str, np.ndarray]:
-        with np.load(path, allow_pickle=True) as z:
-            data = {k: z[k] for k in z.files}
+    def _load_npz_spec(spec: str, max_rows: int = 0) -> Dict[str, np.ndarray]:
+        paths: List[Path] = []
+        for token in str(spec).split(","):
+            token = token.strip()
+            if not token:
+                continue
+            matched = sorted(glob.glob(token))
+            if matched:
+                paths.extend(Path(m) for m in matched)
+            else:
+                paths.append(Path(token))
+        if not paths:
+            raise FileNotFoundError(f"No npz files matched {spec!r}")
+        chunks: Dict[str, List[np.ndarray]] = {}
+        n_total = 0
+        for p in paths:
+            with np.load(p, allow_pickle=True) as z:
+                n_cur = len(z["sub_id"])
+                if n_cur == 0:
+                    continue
+                n_total += n_cur
+                for k in z.files:
+                    arr = z[k]
+                    if hasattr(arr, "shape") and len(arr.shape) >= 1 and arr.shape[0] == n_cur:
+                        chunks.setdefault(k, []).append(arr)
+        data = {k: (vs[0] if len(vs) == 1 else np.concatenate(vs, axis=0)) for k, vs in chunks.items()}
         n = len(data["sub_id"])
         if max_rows > 0 and n > max_rows:
             rng = np.random.default_rng(12345)
@@ -507,25 +638,49 @@ def run_train_distill(args: argparse.Namespace) -> None:
             data = {k: v[idx] for k, v in data.items() if hasattr(v, "shape") and len(v.shape) >= 1 and v.shape[0] == n}
         return data
 
-    expert = _load_npz(Path(args.expert_npz))
+    expert = _load_npz_spec(str(args.expert_npz))
     n_exp = len(expert["sub_id"])
     print(f"[train-distill] loaded expert_npz: N={n_exp:,}", flush=True)
 
-    # Filter to eligible rows (n_legal >= 2)
+    # Filter to eligible rows (n_legal >= 2) and optional subsystem subset
     elig = expert["cand_mask"].astype(bool).sum(axis=1) >= 2
+    if str(getattr(args, "only_sub_ids", "") or "").strip():
+        keep_subs = {int(x) for x in str(args.only_sub_ids).split(",") if x.strip()}
+        elig &= np.isin(expert["sub_id"], list(keep_subs))
     expert = {k: v[elig] for k, v in expert.items() if hasattr(v, "shape") and len(v.shape) >= 1 and v.shape[0] == n_exp}
     n_exp = len(expert["sub_id"])
-    print(f"[train-distill] eligible expert rows (K>=2): N={n_exp:,}", flush=True)
+    # Verify 100% legal chosen_idx
+    ch_all = expert["chosen_idx"].astype(np.int64)
+    cm_all = expert["cand_mask"].astype(bool)
+    legal_ch = cm_all[np.arange(n_exp), np.clip(ch_all, 0, cm_all.shape[1] - 1)] & (ch_all >= 0) & (ch_all < cm_all.shape[1])
+    if not bool(legal_ch.all()):
+        n_bad = int((~legal_ch).sum())
+        raise ValueError(f"Illegal chosen_idx detected in expert_npz: {n_bad}/{n_exp}")
+
+    tiny_n = int(getattr(args, "tiny_overfit_n", 0) or 0)
+    if tiny_n > 0 and n_exp > tiny_n:
+        rng_t = np.random.default_rng(int(getattr(args, "seed", 42)))
+        sel = np.sort(rng_t.choice(n_exp, size=tiny_n, replace=False))
+        expert = {k: v[sel] for k, v in expert.items()}
+        n_exp = len(expert["sub_id"])
+        print(f"[train-distill] tiny-overfit slice: N={n_exp:,}", flush=True)
+
+    val_frac = float(getattr(args, "val_frac", 0.0) or 0.0)
+    train_data, val_data = split_train_val_by_group(expert, val_frac, seed=int(getattr(args, "seed", 42)))
+    print(
+        f"[train-distill] eligible rows (K>=2, 100% legal): train={len(train_data['sub_id']):,} "
+        f"val={len(val_data['sub_id']) if val_data is not None else 0:,}",
+        flush=True,
+    )
 
     # Optional preservation batch for KL anchoring (Turn-0 full games only!)
     pres: Optional[Dict[str, np.ndarray]] = None
     preserve_coef = float(args.preserve_coef)
     if preserve_coef > 0.0 and args.preserve_npz:
-        raw_p = _load_npz(Path(args.preserve_npz))
+        raw_p = _load_npz_spec(str(args.preserve_npz))
         n_rp = len(raw_p["sub_id"])
         ep = raw_p["episode_id"]
         turn = raw_p["turn"]
-        # Keep only Turn-0 full-game episodes (start_turn == 0) with K>=2
         starts = np.concatenate([[0], np.where(ep[1:] != ep[:-1])[0] + 1])
         ends = np.concatenate([starts[1:], [n_rp]])
         full_mask = np.zeros(n_rp, dtype=bool)
@@ -534,27 +689,34 @@ def run_train_distill(args: argparse.Namespace) -> None:
                 full_mask[s:e] = True
         full_mask &= (raw_p["cand_mask"].astype(bool).sum(axis=1) >= 2)
         idx_p = np.where(full_mask)[0]
+        if len(idx_p) == 0:
+            raise ValueError(
+                f"preserve_npz={args.preserve_npz!r} yielded 0 Turn-0 full-game rows (turn[ep_start]==0, K>=2) "
+                f"while preserve_coef={preserve_coef} > 0"
+            )
         if len(idx_p) > 40000:
-            rng = np.random.default_rng(777)
-            idx_p = np.sort(rng.choice(idx_p, size=40000, replace=False))
+            rng_p = np.random.default_rng(777)
+            idx_p = np.sort(rng_p.choice(idx_p, size=40000, replace=False))
         pres = {k: v[idx_p] for k, v in raw_p.items() if hasattr(v, "shape") and len(v.shape) >= 1 and v.shape[0] == n_rp}
         print(f"[train-distill] loaded preserve_npz (Turn-0 full games): N={len(pres['sub_id']):,}", flush=True)
 
-    def _bucket_indices(data: Dict[str, np.ndarray], bs: int, rng: np.random.Generator) -> List[Tuple[int, np.ndarray]]:
+    def _bucket_indices(data: Dict[str, np.ndarray], bs: int, rng: np.random.Generator) -> List[Tuple[int, int, np.ndarray]]:
         wlen = data["world_len"]
-        batches: List[Tuple[int, np.ndarray]] = []
-        for bkt in (64, 96, 128, 192):
-            idx = np.where(wlen == bkt)[0]
-            if len(idx) == 0:
-                continue
-            rng.shuffle(idx)
-            eff_bs = bs if bkt <= 96 else max(64, bs // 2)
-            for s in range(0, len(idx), eff_bs):
-                batches.append((bkt, idx[s : s + eff_bs]))
+        mw_arr = data["map_w"]
+        batches: List[Tuple[int, int, np.ndarray]] = []
+        for mw in sorted(np.unique(mw_arr).tolist()):
+            for bkt in (64, 96, 128, 192):
+                idx = np.where((wlen == bkt) & (mw_arr == mw))[0]
+                if len(idx) == 0:
+                    continue
+                rng.shuffle(idx)
+                eff_bs = bs if bkt <= 96 else max(64, bs // 2)
+                for s in range(0, len(idx), eff_bs):
+                    batches.append((int(bkt), int(mw), idx[s : s + eff_bs]))
         rng.shuffle(batches)
         return batches
 
-    def _forward_logits(net: Any, data: Dict[str, np.ndarray], idx: np.ndarray, L: int) -> torch.Tensor:
+    def _forward_logits(net: Any, data: Dict[str, np.ndarray], idx: np.ndarray, L: int, map_w: int) -> torch.Tensor:
         wf = torch.from_numpy(data["world_feat"][idx, :L].astype(np.float32, copy=False)).to(device)
         wt = torch.from_numpy(data["world_type"][idx, :L].astype(np.int64, copy=False)).to(device)
         wm = torch.from_numpy(data["world_mask"][idx, :L].astype(np.bool_, copy=False)).to(device)
@@ -572,23 +734,24 @@ def run_train_distill(args: argparse.Namespace) -> None:
         cp = torch.from_numpy(data["cand_ptr"][idx].astype(np.int64, copy=False)).to(device)
         cr = torch.from_numpy(data["cand_rel_qr"][idx].astype(np.int64, copy=False)).to(device)
         cm = torch.from_numpy(data["cand_mask"][idx].astype(np.bool_, copy=False)).to(device)
-        map_w = int(data["map_w"][idx[0]])
         H_w, _, _ = net.encode_world(wf, wt, wm, wqr, wrel, mp, map_w=map_w, plan_probs_override=pp, use_sdpa=use_bf16)
         logits = net.score_actions(H_w, wm, wqr, af, aqr, sid, cf, cv, cp, cr, cm, map_w=map_w, use_sdpa=use_bf16)
         return logits
 
-    # Compute initial top-1 accuracy & NLL on expert dataset before training
-    def _eval_expert_acc(net: Any) -> Tuple[float, float, float]:
+    def _eval_dataset(net: Any, data: Dict[str, np.ndarray]) -> Dict[str, Any]:
         net.eval()
         rng_e = np.random.default_rng(0)
         tot_n, tot_ok, tot_nll = 0, 0, 0.0
-        u_n, u_ok = 0, 0
+        sub_n: Dict[int, int] = {}
+        sub_ok: Dict[int, int] = {}
         with torch.no_grad():
-            for L, idx in _bucket_indices(expert, 512, rng_e):
+            for L, mw, idx in _bucket_indices(data, 512, rng_e):
                 with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                    logits = _forward_logits(net, expert, idx, L).float()
-                ch = torch.from_numpy(expert["chosen_idx"][idx].astype(np.int64, copy=False)).to(device)
-                sid = expert["sub_id"][idx]
+                    logits = _forward_logits(net, data, idx, L, mw).float()
+                cm = torch.from_numpy(data["cand_mask"][idx].astype(np.bool_, copy=False)).to(device)
+                logits = logits.masked_fill(~cm, -1e9)
+                ch = torch.from_numpy(data["chosen_idx"][idx].astype(np.int64, copy=False)).to(device)
+                sid = data["sub_id"][idx]
                 lp = F.log_softmax(logits, dim=-1)
                 nll = -lp.gather(1, ch.unsqueeze(1)).squeeze(1)
                 pred = logits.argmax(dim=-1)
@@ -596,46 +759,76 @@ def run_train_distill(args: argparse.Namespace) -> None:
                 tot_n += len(idx)
                 tot_ok += int(ok.sum())
                 tot_nll += float(nll.sum().item())
-                um = (sid == 11) | (sid == 4)
-                u_n += int(um.sum())
-                u_ok += int(ok[um].sum())
-        return tot_ok / max(tot_n, 1), u_ok / max(u_n, 1), tot_nll / max(tot_n, 1)
+                for s_val in np.unique(sid):
+                    si = int(s_val)
+                    sm = sid == s_val
+                    sub_n[si] = sub_n.get(si, 0) + int(sm.sum())
+                    sub_ok[si] = sub_ok.get(si, 0) + int(ok[sm].sum())
+        c_n = sub_n.get(11, 0) + sub_n.get(4, 0)
+        c_ok = sub_ok.get(11, 0) + sub_ok.get(4, 0)
+        out: Dict[str, Any] = {
+            "n": tot_n,
+            "all_top1": round(tot_ok / max(tot_n, 1), 4),
+            "combat_top1": round(c_ok / max(c_n, 1), 4),
+            "nll": round(tot_nll / max(tot_n, 1), 4),
+            "by_sub_top1": {
+                str(si): {"n": sub_n[si], "top1": round(sub_ok[si] / max(sub_n[si], 1), 4)}
+                for si in sorted(sub_n)
+                if si in (1, 3, 4, 11, 12)
+            },
+        }
+        return out
 
-    acc0, uacc0, nll0 = _eval_expert_acc(model)
-    print(f"[train-distill] BEFORE: all_top1={100*acc0:.2f}% combat_top1={100*uacc0:.2f}% nll={nll0:.4f}", flush=True)
+    m_tr0 = _eval_dataset(model, train_data)
+    m_va0 = _eval_dataset(model, val_data) if val_data is not None else None
+    print(
+        f"[train-distill] BEFORE: train_top1={100*m_tr0['all_top1']:.2f}% combat={100*m_tr0['combat_top1']:.2f}% nll={m_tr0['nll']:.4f}"
+        + (f" | val_top1={100*m_va0['all_top1']:.2f}% val_combat={100*m_va0['combat_top1']:.2f}% val_nll={m_va0['nll']:.4f}" if m_va0 else ""),
+        flush=True,
+    )
 
     opt = torch.optim.AdamW(model.parameters(), lr=float(args.lr), weight_decay=float(args.weight_decay))
     epochs = int(args.epochs)
-    rng = np.random.default_rng(42)
+    max_steps = int(getattr(args, "max_steps", 0) or 0)
+    rng = np.random.default_rng(int(getattr(args, "seed", 42)))
     tact_w = float(args.tactical_weight)
     sub12_kl_w = float(args.sub12_kl_coef)
 
-    pres_batches: List[Tuple[int, np.ndarray]] = []
+    pres_batches: List[Tuple[int, int, np.ndarray]] = []
     pres_ptr = 0
 
-    t_start = time.monotonic()
-    for ep in range(1, epochs + 1):
-        model.train()
-        # Cosine LR schedule
-        lr_now = float(args.lr) * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * (ep - 1) / max(epochs, 1))))
-        for pg in opt.param_groups:
-            pg["lr"] = lr_now
+    est_batches_per_ep = max(1, len(_bucket_indices(train_data, int(args.batch_size), np.random.default_rng(0))))
+    total_steps_planned = max_steps if max_steps > 0 else (epochs * est_batches_per_ep)
+    max_epochs_loop = max(epochs, (max_steps // est_batches_per_ep) + 2) if max_steps > 0 else epochs
 
-        batches = _bucket_indices(expert, int(args.batch_size), rng)
+    t_start = time.monotonic()
+    global_step = 0
+    last_kl = 0.0
+    for ep in range(1, max_epochs_loop + 1):
+        model.train()
+        batches = _bucket_indices(train_data, int(args.batch_size), rng)
         if pres is not None and (not pres_batches):
             pres_batches = _bucket_indices(pres, int(args.batch_size), rng)
             pres_ptr = 0
 
-        sum_ce, sum_kl, n_steps = 0.0, 0.0, 0
-        for L, idx in batches:
+        sum_ce, sum_kl, n_ep_steps = 0.0, 0.0, 0
+        for L, mw, idx in batches:
+            if max_steps > 0 and global_step >= max_steps:
+                break
+            frac = min(1.0, float(global_step) / max(1, total_steps_planned))
+            lr_now = float(args.lr) * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * frac)))
+            for pg in opt.param_groups:
+                pg["lr"] = lr_now
+
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                logits = _forward_logits(model, expert, idx, L).float()
-            ch = torch.from_numpy(expert["chosen_idx"][idx].astype(np.int64, copy=False)).to(device)
-            sid = torch.from_numpy(expert["sub_id"][idx].astype(np.int64, copy=False)).to(device)
+                logits = _forward_logits(model, train_data, idx, L, mw).float()
+            cm = torch.from_numpy(train_data["cand_mask"][idx].astype(np.bool_, copy=False)).to(device)
+            logits = logits.masked_fill(~cm, -1e9)
+            ch = torch.from_numpy(train_data["chosen_idx"][idx].astype(np.int64, copy=False)).to(device)
+            sid = torch.from_numpy(train_data["sub_id"][idx].astype(np.int64, copy=False)).to(device)
             lp = F.log_softmax(logits, dim=-1)
             ce_row = -lp.gather(1, ch.unsqueeze(1)).squeeze(1)
-            # Upweight tactical combat & production decisions if requested
             w_row = torch.ones_like(ce_row)
             if tact_w != 1.0:
                 is_tact = (sid == 11) | (sid == 4) | (sid == 1) | (sid == 3)
@@ -648,57 +841,71 @@ def run_train_distill(args: argparse.Namespace) -> None:
                 if pres_ptr >= len(pres_batches):
                     pres_batches = _bucket_indices(pres, int(args.batch_size), rng)
                     pres_ptr = 0
-                Lp, idx_p = pres_batches[pres_ptr]
+                Lp, mwp, idx_p = pres_batches[pres_ptr]
                 pres_ptr += 1
                 with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                    logits_p = _forward_logits(model, pres, idx_p, Lp).float()
+                    logits_p = _forward_logits(model, pres, idx_p, Lp, mwp).float()
                     with torch.no_grad():
-                        logits_ref = _forward_logits(ref_model, pres, idx_p, Lp).float()
+                        logits_ref = _forward_logits(ref_model, pres, idx_p, Lp, mwp).float()
                 cm_p = torch.from_numpy(pres["cand_mask"][idx_p].astype(np.bool_, copy=False)).to(device)
                 sid_p = torch.from_numpy(pres["sub_id"][idx_p].astype(np.int64, copy=False)).to(device)
-                # Forward KL(pi_ref || pi) on legal actions only
-                p_ref = F.softmax(logits_ref, dim=-1)
-                lp_ref = F.log_softmax(logits_ref, dim=-1)
-                lp_cur = F.log_softmax(logits_p, dim=-1)
-                kl_row = (p_ref * (lp_ref - lp_cur) * cm_p.float()).sum(dim=-1).clamp(min=0.0)
+                kl_row = compute_masked_forward_kl(logits_p, logits_ref, cm_p)
                 w_p = torch.where(sid_p == 12, torch.full_like(kl_row, sub12_kl_w), torch.ones_like(kl_row))
                 loss_kl = (kl_row * w_p).sum() / w_p.sum().clamp(min=1.0)
                 loss = loss + preserve_coef * loss_kl
                 kl_val = float(loss_kl.item())
+                last_kl = kl_val
 
+            if not torch.isfinite(loss):
+                raise RuntimeError(f"Non-finite distillation loss at step {global_step}: ce={loss_ce.item()} kl={kl_val}")
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             sum_ce += float(loss_ce.item())
             sum_kl += kl_val
-            n_steps += 1
+            n_ep_steps += 1
+            global_step += 1
 
-        if ep in (1, epochs // 2, epochs):
-            acc_e, uacc_e, nll_e = _eval_expert_acc(model)
+        if ep in (1, max(1, max_epochs_loop // 2), max_epochs_loop) or (max_steps > 0 and global_step >= max_steps):
+            m_tr_e = _eval_dataset(model, train_data)
+            m_va_e = _eval_dataset(model, val_data) if val_data is not None else None
             print(
-                f"[train-distill] ep={ep:2d}/{epochs} lr={lr_now:.2e} ce={sum_ce/max(n_steps,1):.4f} "
-                f"kl={sum_kl/max(n_steps,1):.4f} all_top1={100*acc_e:.2f}% combat_top1={100*uacc_e:.2f}% nll={nll_e:.4f}",
+                f"[train-distill] ep={ep:2d} step={global_step}/{total_steps_planned} ce={sum_ce/max(n_ep_steps,1):.4f} "
+                f"kl={sum_kl/max(n_ep_steps,1):.4f} tr_top1={100*m_tr_e['all_top1']:.2f}% tr_c={100*m_tr_e['combat_top1']:.2f}%"
+                + (f" va_top1={100*m_va_e['all_top1']:.2f}% va_nll={m_va_e['nll']:.4f}" if m_va_e else ""),
                 flush=True,
             )
+        if max_steps > 0 and global_step >= max_steps:
+            break
 
     out_path = Path(args.out_cvfc)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     export_cvfc_binary(model.eval().cpu(), out_path)
-    acc_f, uacc_f, nll_f = _eval_expert_acc(model.to(device))
+    m_tr_f = _eval_dataset(model.to(device), train_data)
+    m_va_f = _eval_dataset(model, val_data) if val_data is not None else None
     summary = {
         "init_cvfc": str(args.init_cvfc),
         "out_cvfc": str(out_path),
-        "n_expert_rows": n_exp,
-        "epochs": epochs,
+        "expert_npz": str(args.expert_npz),
+        "n_train_rows": len(train_data["sub_id"]),
+        "n_val_rows": len(val_data["sub_id"]) if val_data is not None else 0,
+        "steps": global_step,
+        "epochs_arg": epochs,
+        "max_steps_arg": max_steps,
         "lr": float(args.lr),
         "preserve_coef": preserve_coef,
         "tactical_weight": tact_w,
-        "before": {"all_top1": round(acc0, 4), "combat_top1": round(uacc0, 4), "nll": round(nll0, 4)},
-        "after": {"all_top1": round(acc_f, 4), "combat_top1": round(uacc_f, 4), "nll": round(nll_f, 4)},
+        "last_preserve_kl": round(last_kl, 5),
+        "before_train": m_tr0,
+        "after_train": m_tr_f,
+        "before_val": m_va0,
+        "after_val": m_va_f,
+        "before": {"all_top1": m_tr0["all_top1"], "combat_top1": m_tr0["combat_top1"], "nll": m_tr0["nll"]},
+        "after": {"all_top1": m_tr_f["all_top1"], "combat_top1": m_tr_f["combat_top1"], "nll": m_tr_f["nll"]},
         "wall_s": round(time.monotonic() - t_start, 2),
     }
     Path(str(out_path) + ".distill_summary.json").write_text(json.dumps(summary, indent=2))
-    print(f"[train-distill] EXPORTED {out_path} in {summary['wall_s']}s", flush=True)
+    print(f"[train-distill] EXPORTED {out_path} in {summary['wall_s']}s (steps={global_step})", flush=True)
 
 
 def summarize_rollout_group(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
@@ -729,9 +936,70 @@ def summarize_rollout_group(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]
     }
 
 
+def run_eval_fullgame_worker(args: argparse.Namespace) -> None:
+    """CPU VM worker: evaluate distilled checkpoints greedily (temp=0.0, strict=1) on Turn-0 King seeds."""
+    import fc_h10_teacher_diagnostic as h10
+
+    lua_flags = worker_mod._discover_lua_flags(Path(args.lua_root))
+    shard_idx = int(args.shard_idx)
+    num_shards = int(args.num_shards)
+    fg_jobs = h10.build_disjoint_fullgame_jobs(
+        seed_base=int(args.fullgame_seed_base),
+        n_per_map=int(args.fullgame_n_per_map),
+    )
+    my_fg = [j for i, j in enumerate(fg_jobs) if (i % num_shards) == shard_idx]
+
+    arms = []
+    for spec in str(args.eval_arms).split(","):
+        spec = spec.strip()
+        if not spec:
+            continue
+        name, ckpt = spec.split("=", 1)
+        arms.append((name.strip(), ckpt.strip()))
+
+    jobs = [(arm_name, ckpt, j) for arm_name, ckpt in arms for j in my_fg]
+    workers = max(1, min(int(args.workers), len(jobs) if jobs else 1))
+    print(
+        f"[eval-fullgame shard {shard_idx}/{num_shards}] arms={len(arms)} seeds={len(my_fg)} jobs={len(jobs)} workers={workers}",
+        flush=True,
+    )
+
+    def _run(item: Tuple[str, str, Dict[str, Any]]) -> Dict[str, Any]:
+        arm_name, ckpt, j = item
+        res = h10.run_one_rollout(
+            arm="w7_greedy",
+            seed=int(j["seed"]),
+            map_name=str(j["map"]),
+            binary=args.binary,
+            checkpoint=ckpt,
+            db_path=args.db_path,
+            lua_path=args.lua_root,
+            lua_flags=lua_flags,
+            turns=int(args.fullgame_turns),
+            temp=0.0,
+            rep=0,
+            record_fct1=False,
+            timeout_sec=540.0,
+        )
+        res = {k: v for k, v in res.items() if k != "recs"}
+        res["arm"] = arm_name
+        res["split"] = "fullgame_36"
+        return res
+
+    rows: List[Dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        for row in ex.map(_run, jobs):
+            rows.append(row)
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / f"fullgame_shard_{shard_idx:02d}.json").write_text(json.dumps({"rows": rows}, indent=2))
+    print(f"[eval-fullgame shard {shard_idx}] DONE rows={len(rows)}", flush=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Stage-1 Tactical Capacity Diagnostic & FoW-Legal Expert Iteration")
-    ap.add_argument("--mode", choices=("search-worker", "eval-worker", "train-distill"), required=True)
+    ap.add_argument("--mode", choices=("search-worker", "eval-worker", "eval-fullgame-worker", "train-distill"), required=True)
     ap.add_argument("--bank-dir", default=str(DEFAULT_BANK_DIR))
     ap.add_argument("--binary", default=DEFAULT_BINARY)
     ap.add_argument("--db-path", default=DEFAULT_DB)
@@ -745,24 +1013,35 @@ def main() -> None:
     ap.add_argument("--reps-per-temp", type=int, default=8)
     ap.add_argument("--eval-arms", default="")
     ap.add_argument("--out-dir", default="/tmp/fc_ei")
+    # fullgame eval args
+    ap.add_argument("--fullgame-seed-base", type=int, default=8_600_001)
+    ap.add_argument("--fullgame-n-per-map", type=int, default=12)
+    ap.add_argument("--fullgame-turns", type=int, default=330)
     # train-distill args
     ap.add_argument("--init-cvfc", default=DEFAULT_W7_CKPT)
     ap.add_argument("--expert-npz", default="")
     ap.add_argument("--preserve-npz", default="")
     ap.add_argument("--out-cvfc", default="")
     ap.add_argument("--epochs", type=int, default=10)
+    ap.add_argument("--max-steps", type=int, default=0)
     ap.add_argument("--batch-size", type=int, default=256)
     ap.add_argument("--lr", type=float, default=5e-5)
     ap.add_argument("--weight-decay", type=float, default=1e-4)
     ap.add_argument("--preserve-coef", type=float, default=0.0)
     ap.add_argument("--sub12-kl-coef", type=float, default=2.0)
     ap.add_argument("--tactical-weight", type=float, default=1.5)
+    ap.add_argument("--val-frac", type=float, default=0.0)
+    ap.add_argument("--tiny-overfit-n", type=int, default=0)
+    ap.add_argument("--only-sub-ids", default="")
+    ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
     if args.mode == "search-worker":
         run_search_worker(args)
     elif args.mode == "eval-worker":
         run_eval_worker(args)
+    elif args.mode == "eval-fullgame-worker":
+        run_eval_fullgame_worker(args)
     elif args.mode == "train-distill":
         run_train_distill(args)
 

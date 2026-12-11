@@ -805,6 +805,9 @@ def launch_fleet(args: argparse.Namespace) -> int:
             if spare:
                 fleet._stop_vms_checked(spare)
                 fleet.release_vm_claims(spare, claims_dir=claims_dir, owner=owner)
+                # Released spares may be re-claimed by another job; never stop them at teardown (Bug #49).
+                started = fleet.without_released_vms(started, spare)
+                claimed = fleet.without_released_vms(claimed, spare)
             if not usable:
                 _status(state="failed_no_vms")
                 return 3

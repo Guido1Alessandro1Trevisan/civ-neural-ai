@@ -1158,6 +1158,18 @@ def _cleanup_remote_run_dirs(
     return cleaned
 
 
+def without_released_vms(
+    vms: Sequence[Tuple[str, str]], released: Sequence[Tuple[str, str]]
+) -> List[Tuple[str, str]]:
+    """Drop VMs whose claim was already released from a teardown list.
+
+    A released spare can be claimed and started by another job; stopping it again at
+    teardown kills that job's shard (Bug #49).
+    """
+    gone = {(str(n), str(z)) for n, z in released}
+    return [(n, z) for n, z in vms if (str(n), str(z)) not in gone]
+
+
 def _stop_vms_checked(vms: Sequence[Tuple[str, str]]) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]:
     """Stop VMs in parallel (capped to `GCLOUD_STOP_MAX_WORKERS`) and return `(stopped_ok, failed_stops)`."""
     if not vms:
