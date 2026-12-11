@@ -2753,6 +2753,34 @@ class KillSwitchThresholds:
     max_prince_wr_drop_pp: float = 8.0
     min_archipelago_wr_ratio: float = 0.70
     min_rollout_z_score: float = 2.33
+    min_baseline_wr_games: int = 8
+
+
+def _maybe_latch_wr_baseline(
+    current_base: Optional[float],
+    current_games: Optional[int],
+    obs_wr: Optional[float],
+    obs_games: Optional[int],
+    *,
+    min_games: int = 8,
+) -> Tuple[Optional[float], Optional[int]]:
+    """Bug #73: Latch a Prince/Archipelago win-rate baseline only from a valid positive reference.
+
+    Prevents a 0/N (zero win-rate) or tiny-sample (n < min_games) batch from permanently
+    making `prince_wr_drop_pp > 8.0` unreachable and `archipelago_wr_ratio` perpetually None.
+    If a manifest previously latched `0.0`, upgrades it once a valid positive sample arrives.
+    """
+    obs_wr_f = _coerce_finite_float(obs_wr)
+    obs_n = _coerce_positive_int(obs_games)
+    if current_base is not None and float(current_base) > 0.0:
+        if current_games is None and obs_n is not None and obs_n >= max(1, int(min_games)):
+            return float(current_base), obs_n
+        return float(current_base), current_games
+    if obs_wr_f is None or obs_wr_f <= 0.0:
+        return current_base, current_games
+    if obs_n is not None and obs_n < max(1, int(min_games)):
+        return current_base, current_games
+    return float(obs_wr_f), (obs_n if obs_n is not None else current_games)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3028,8 +3056,27 @@ def evaluate_inner_kill_switch(
         if baseline_prince_wr is not None
         else _extract_metric(telemetry, "baseline_prince_wr", None)
     )
+    p_cur_check = _coerce_finite_float(p_cur_raw)
+    p_base_check = _coerce_finite_float(p_base_raw)
+    if p_base_check is not None and p_base_check <= 0.0:
+        snapshot["prince_guard_inert"] = True
+        warnings.append("prince_baseline_zero_guard_inert")
+    elif (
+        p_cur_check is not None
+        and p_cur_check == 0.0
+        and n_prince_cur is not None
+        and n_prince_cur >= max(1, int(thresholds.min_baseline_wr_games))
+        and p_base_check is None
+    ):
+        snapshot["prince_guard_inert"] = True
+        warnings.append("prince_zero_wr_no_positive_baseline")
     prince_drop_raw = _extract_metric(telemetry, "prince_wr_drop_pp", None)
-    if prince_drop_raw is None and p_cur_raw is not None and p_base_raw is not None:
+    if (
+        prince_drop_raw is None
+        and p_cur_raw is not None
+        and p_base_raw is not None
+        and float(p_base_raw) > 0.0
+    ):
         prince_drop_raw = (float(p_base_raw) - float(p_cur_raw)) * 100.0
     if prince_drop_raw is not None:
         prince_drop = float(prince_drop_raw)
@@ -3064,6 +3111,10 @@ def evaluate_inner_kill_switch(
         if baseline_archipelago_wr is not None
         else _extract_metric(telemetry, "baseline_archipelago_wr", None)
     )
+    a_base_check = _coerce_finite_float(a_base_raw)
+    if a_base_check is not None and a_base_check <= 0.0:
+        snapshot["archipelago_guard_inert"] = True
+        warnings.append("archipelago_baseline_zero_guard_inert")
     arch_ratio_raw = _extract_metric(telemetry, "archipelago_wr_ratio", None)
     if arch_ratio_raw is None and a_cur_raw is not None and a_base_raw is not None and float(a_base_raw) > 0.0:
         arch_ratio_raw = float(a_cur_raw) / float(a_base_raw)
@@ -9651,18 +9702,20 @@ class OnlineRLLineage:
             self.baseline_bankrupt_turns = float(post_tel.bankrupt_turns)  # type: ignore[arg-type]
         if self.baseline_t100_cities is None and _coerce_finite_float(post_tel.t100_cities) is not None:
             self.baseline_t100_cities = float(post_tel.t100_cities)  # type: ignore[arg-type]
-        if self.baseline_prince_wr is None and _coerce_finite_float(post_tel.prince_wr) is not None:
-            self.baseline_prince_wr = float(post_tel.prince_wr)  # type: ignore[arg-type]
-            if _coerce_positive_int(post_tel.prince_games) is not None:
-                self.baseline_prince_games = int(post_tel.prince_games)  # type: ignore[arg-type]
-        elif self.baseline_prince_games is None and _coerce_positive_int(post_tel.prince_games) is not None:
-            self.baseline_prince_games = int(post_tel.prince_games)  # type: ignore[arg-type]
-        if self.baseline_archipelago_wr is None and _coerce_finite_float(post_tel.archipelago_wr) is not None:
-            self.baseline_archipelago_wr = float(post_tel.archipelago_wr)  # type: ignore[arg-type]
-            if _coerce_positive_int(post_tel.archipelago_games) is not None:
-                self.baseline_archipelago_games = int(post_tel.archipelago_games)  # type: ignore[arg-type]
-        elif self.baseline_archipelago_games is None and _coerce_positive_int(post_tel.archipelago_games) is not None:
-            self.baseline_archipelago_games = int(post_tel.archipelago_games)  # type: ignore[arg-type]
+        self.baseline_prince_wr, self.baseline_prince_games = _maybe_latch_wr_baseline(
+            self.baseline_prince_wr,
+            self.baseline_prince_games,
+            post_tel.prince_wr,
+            post_tel.prince_games,
+            min_games=self.thresholds.min_baseline_wr_games,
+        )
+        self.baseline_archipelago_wr, self.baseline_archipelago_games = _maybe_latch_wr_baseline(
+            self.baseline_archipelago_wr,
+            self.baseline_archipelago_games,
+            post_tel.archipelago_wr,
+            post_tel.archipelago_games,
+            min_games=self.thresholds.min_baseline_wr_games,
+        )
 
         # 3. Evaluate hard inner kill-switches + guard against silent epoch-0 no-op rollbacks
         # In --actor-mode stream, NEVER blindly skip rollout regression checks on `consecutive_rollbacks > 0`
@@ -9908,14 +9961,20 @@ class OnlineRLLineage:
                 self.baseline_bankrupt_turns = float(post_tel.bankrupt_turns)
             if self.baseline_t100_cities is None and post_tel.t100_cities is not None:
                 self.baseline_t100_cities = float(post_tel.t100_cities)
-            if self.baseline_prince_wr is None and post_tel.prince_wr is not None:
-                self.baseline_prince_wr = float(post_tel.prince_wr)
-            if self.baseline_prince_games is None and _coerce_positive_int(post_tel.prince_games) is not None:
-                self.baseline_prince_games = int(post_tel.prince_games)  # type: ignore[arg-type]
-            if self.baseline_archipelago_wr is None and post_tel.archipelago_wr is not None:
-                self.baseline_archipelago_wr = float(post_tel.archipelago_wr)
-            if self.baseline_archipelago_games is None and _coerce_positive_int(post_tel.archipelago_games) is not None:
-                self.baseline_archipelago_games = int(post_tel.archipelago_games)  # type: ignore[arg-type]
+            self.baseline_prince_wr, self.baseline_prince_games = _maybe_latch_wr_baseline(
+                self.baseline_prince_wr,
+                self.baseline_prince_games,
+                post_tel.prince_wr,
+                post_tel.prince_games,
+                min_games=self.thresholds.min_baseline_wr_games,
+            )
+            self.baseline_archipelago_wr, self.baseline_archipelago_games = _maybe_latch_wr_baseline(
+                self.baseline_archipelago_wr,
+                self.baseline_archipelago_games,
+                post_tel.archipelago_wr,
+                post_tel.archipelago_games,
+                min_games=self.thresholds.min_baseline_wr_games,
+            )
 
             # Update bi-directional curriculum auto-ramp (preserving >= 20% peaceful Prince/Archipelago floor)
             self.curriculum.update(

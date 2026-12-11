@@ -1864,6 +1864,50 @@ def test_mutation_bug41_scenario_diluted_games_by_turn_causes_false_quarantine()
     assert res_fix["ok"] is True
 
 
+def test_mutation_bug73_zero_prince_baseline_makes_kill_switch_silently_inert() -> None:
+    """Mutation test (Bug #73 / Council F1): latching `baseline_prince_wr=0.0` from a 0/17
+    batch makes `prince_wr_drop_pp > 8.0` unreachable and `archipelago_wr_ratio` None;
+    the fixed latch refuses 0.0, upgrades on the next valid positive sample, and flags any
+    residual 0.0 baseline explicitly via `prince_baseline_zero_guard_inert`."""
+    import fc_online_rl as online_rl
+
+    # Mutation: blindly latching 0.0 baseline produces a non-tripping guard even on 0/20 collapse
+    ks_zero = online_rl.evaluate_inner_kill_switch(
+        online_rl.OnlineTelemetry(
+            decisions=250000, games_completed=40, cp_leak=0, dow_rate=0.0, t100_cities=3.6,
+            val_max_sub_kl=0.03, policy_entropy=0.65,
+            prince_wr=0.0, prince_games=20, archipelago_wr=0.0, archipelago_games=20,
+        ),
+        iteration=3,
+        baseline_prince_wr=0.0, baseline_prince_games=17,
+        baseline_archipelago_wr=0.0, baseline_archipelago_games=17,
+    )
+    assert not any("prince_wr_drop_pp" in r for r in ks_zero.reasons)
+    assert not any("archipelago_wr_ratio" in r for r in ks_zero.reasons)
+    assert ks_zero.metrics.get("prince_guard_inert") is True
+    assert "prince_baseline_zero_guard_inert" in ks_zero.metrics.get("telemetry_warnings", [])
+
+    # Fixed latch: refuses 0/17, latches valid 11/20 (0.55), then trips on 0/20 collapse
+    b_p, n_p = online_rl._maybe_latch_wr_baseline(None, None, 0.0, 17, min_games=8)
+    assert b_p is None
+    b_p, n_p = online_rl._maybe_latch_wr_baseline(b_p, n_p, 0.55, 20, min_games=8)
+    assert b_p == pytest.approx(0.55) and n_p == 20
+    ks_live = online_rl.evaluate_inner_kill_switch(
+        online_rl.OnlineTelemetry(
+            decisions=250000, games_completed=40, cp_leak=0, dow_rate=0.0, t100_cities=3.6,
+            val_max_sub_kl=0.03, policy_entropy=0.65,
+            prince_wr=0.0, prince_games=20, archipelago_wr=0.0, archipelago_games=20,
+        ),
+        iteration=4,
+        baseline_prince_wr=b_p, baseline_prince_games=n_p,
+        baseline_archipelago_wr=b_p, baseline_archipelago_games=n_p,
+    )
+    assert ks_live.tripped is True
+    assert any("prince_wr_drop_pp" in r for r in ks_live.reasons)
+    assert any("archipelago_wr_ratio" in r for r in ks_live.reasons)
+
+
+
 
 
 

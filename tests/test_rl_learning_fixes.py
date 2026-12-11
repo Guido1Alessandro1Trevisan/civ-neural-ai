@@ -3844,6 +3844,58 @@ def test_bug72_select_streaming_chunks_honors_prince_floor_under_king_surplus() 
     assert len(sel_sc_mode) + len(exc_sc_mode) == len(staged) + len(scen_chunks)
 
 
+def test_bug73_prince_archipelago_baseline_refuses_zero_or_tiny_latch_and_warns_inert() -> None:
+    """Bug #73 (Council F1): `_maybe_latch_wr_baseline` must never permanently latch a 0.0
+    or tiny-n (<8 games) Prince/Archipelago win-rate baseline, must upgrade a legacy 0.0
+    baseline when a valid positive reference arrives, and `evaluate_inner_kill_switch` must
+    flag inert 0.0 baselines instead of silently pretending the guardrail is active."""
+    import fc_online_rl as online_rl
+
+    # 1. Refuses 0.0 latch even at n=17 (Arm B iter 2 repro)
+    base, n = online_rl._maybe_latch_wr_baseline(None, None, 0.0, 17, min_games=8)
+    assert base is None and n is None
+
+    # 2. Refuses tiny-sample positive latch (n=2 < 8, Arm A iter 8 repro)
+    base, n = online_rl._maybe_latch_wr_baseline(None, None, 1.0, 2, min_games=8)
+    assert base is None and n is None
+
+    # 3. Upgrades legacy manifest 0.0 baseline once valid positive sample arrives (n>=8)
+    base, n = online_rl._maybe_latch_wr_baseline(0.0, 17, 0.55, 20, min_games=8)
+    assert base == pytest.approx(0.55) and n == 20
+
+    # 4. Once valid positive baseline is latched, does not overwrite it on later iterations
+    base2, n2 = online_rl._maybe_latch_wr_baseline(base, n, 0.20, 20, min_games=8)
+    assert base2 == pytest.approx(0.55) and n2 == 20
+
+    # 5. evaluate_inner_kill_switch flags inert 0.0 baselines explicitly in telemetry_warnings
+    tel = online_rl.OnlineTelemetry(
+        decisions=250000, games_completed=49, cp_leak=0, dow_rate=0.0, t100_cities=3.6,
+        val_max_sub_kl=0.04, policy_entropy=0.65,
+        prince_wr=0.0, prince_games=17, archipelago_wr=0.0, archipelago_games=17,
+    )
+    ks_zero_base = online_rl.evaluate_inner_kill_switch(
+        tel, iteration=2,
+        baseline_prince_wr=0.0, baseline_prince_games=17,
+        baseline_archipelago_wr=0.0, baseline_archipelago_games=17,
+    )
+    assert ks_zero_base.metrics.get("prince_guard_inert") is True
+    assert ks_zero_base.metrics.get("archipelago_guard_inert") is True
+    warns = ks_zero_base.metrics.get("telemetry_warnings", [])
+    assert "prince_baseline_zero_guard_inert" in warns
+    assert "archipelago_baseline_zero_guard_inert" in warns
+
+    # 6. With valid positive baseline latched, real collapse trips BOTH Prince & Archipelago guards
+    ks_active = online_rl.evaluate_inner_kill_switch(
+        tel, iteration=3,
+        baseline_prince_wr=0.55, baseline_prince_games=20,
+        baseline_archipelago_wr=0.55, baseline_archipelago_games=20,
+    )
+    assert ks_active.tripped is True
+    assert any("prince_wr_drop_pp" in r for r in ks_active.reasons)
+    assert any("archipelago_wr_ratio" in r for r in ks_active.reasons)
+
+
+
 
 
 
