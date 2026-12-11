@@ -2,7 +2,7 @@
 """Pure Infrastructure Guard for civ5-controller (Zero LLM calls, Zero mid-flight interrupts).
 
 Keeps ONLY the five rock-solid infra guard rails:
-  1. Single-source budget enforcement (`total_budget_usd=750.0`, `reserve_floor_usd=20.0`,
+  1. Single-source budget enforcement (`total_budget_usd=850.0`, `reserve_floor_usd=20.0`,
      `runs/budget_state.json`, `runs/BUDGET_HALT.lock`, auto-teardown VMs on halt).
   2. Orphan VM reaper (stops unclaimed RUNNING workers / deletes unclaimed burst VMs after
      grace window; NEVER touches `civ5-controller`).
@@ -56,7 +56,7 @@ class HarnessConfig:
     gcp_project: str = "reinforcenow"
     gcp_account: str = ""
     poll_interval_sec: int = 300
-    total_budget_usd: float = 750.0
+    total_budget_usd: float = 850.0
     reserve_floor_usd: float = 20.0
     cpu_vm_hourly_usd: float = 0.52
     gpu_vm_hourly_usd: float = 0.85
@@ -472,7 +472,7 @@ def run_once(
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Pure Infrastructure Guard for civ5-controller")
-    for flag, kw in (("--once", {"action": "store_true"}), ("--dry-run", {"action": "store_true"}), ("--poll-sec", {"type": int, "default": 300}), ("--tmux-session", {"default": "civ"}), ("--budget-usd", {"type": float, "default": 750.0}), ("--reserve-floor-usd", {"type": float, "default": 20.0}), ("--repo-dir", {"type": Path, "default": REPO_ROOT}), ("--ledger", {"type": Path, "default": REPO_ROOT / "runs" / "lab_velocity_ledger.jsonl"}), ("--claims-dir", {"type": Path, "default": REPO_ROOT / "runs" / "claims"}), ("--queue-path", {"type": Path, "default": REPO_ROOT / "runs" / "candidates.jsonl"}), ("--state", {"type": Path, "default": REPO_ROOT / "runs" / "harness_watchdog_state.json"}), ("--decisions", {"type": Path, "default": REPO_ROOT / "runs" / "harness_decisions.jsonl"})):
+    for flag, kw in (("--once", {"action": "store_true"}), ("--dry-run", {"action": "store_true"}), ("--poll-sec", {"type": int, "default": 300}), ("--tmux-session", {"default": "civ"}), ("--budget-usd", {"type": float, "default": 850.0}), ("--reserve-floor-usd", {"type": float, "default": 20.0}), ("--repo-dir", {"type": Path, "default": REPO_ROOT}), ("--ledger", {"type": Path, "default": REPO_ROOT / "runs" / "lab_velocity_ledger.jsonl"}), ("--claims-dir", {"type": Path, "default": REPO_ROOT / "runs" / "claims"}), ("--queue-path", {"type": Path, "default": REPO_ROOT / "runs" / "candidates.jsonl"}), ("--state", {"type": Path, "default": REPO_ROOT / "runs" / "harness_watchdog_state.json"}), ("--decisions", {"type": Path, "default": REPO_ROOT / "runs" / "harness_decisions.jsonl"})):
         ap.add_argument(flag, **kw)
     a = ap.parse_args(argv)
     cfg = HarnessConfig(repo_dir=a.repo_dir, ledger_path=a.ledger, claims_dir=a.claims_dir, queue_path=a.queue_path, state_path=a.state, decisions_path=a.decisions, tmux_session=a.tmux_session, poll_interval_sec=a.poll_sec, total_budget_usd=a.budget_usd, reserve_floor_usd=a.reserve_floor_usd)
