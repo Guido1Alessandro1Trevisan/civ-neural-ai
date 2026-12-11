@@ -186,3 +186,24 @@ def test_multi_game_multi_shard_merge_has_globally_unique_decision_ids(tmp_path:
         assert len(ov_ids) == 100 and len(set(ov_ids)) == 100
         assert len(df_ids) == 100 and len(set(df_ids)) == 100
         assert set(ov_ids).isdisjoint(set(df_ids))
+
+
+def test_matched_training_excludes_validation_and_carries_rare_bucket_tails():
+    data = {"seed": np.array([1] * 3 + [2] * 8),
+            "world_len": np.array([64] * 10 + [192]),
+            "map_w": np.array([66] * 7 + [80] * 4)}
+    train, val = dag._matched_train_split(data, {1}, 8, 42)
+    assert val["seed"].tolist() == [1] * 3
+    assert train["seed"].tolist() == [2] * 8
+    with pytest.raises(ValueError, match="available 8"):
+        dag._matched_train_split(data, {1}, 9, 42)
+    batches = dag._matched_batches(train, 4, 8, np.random.default_rng(42))
+    assert len(batches) == 8
+    for length, width, ix in batches:
+        assert len(ix) == 4
+        assert np.all(train["world_len"][ix] == length)
+        assert np.all(train["map_w"][ix] == width)
+    np.testing.assert_array_equal(np.bincount(np.concatenate([b[2] for b in batches])), [4] * 8)
+    train["world_len"][0] = 72
+    with pytest.raises(ValueError, match="Unsupported"):
+        dag._matched_batches(train, 4, 8, np.random.default_rng(42))

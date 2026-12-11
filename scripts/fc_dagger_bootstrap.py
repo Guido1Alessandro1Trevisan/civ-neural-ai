@@ -9,7 +9,7 @@ Strict scientific controls:
         plus ungoverned subsystems (`combat/units/workers/diplo`), anchored via forward KL to `ref_model`.
       * Fixes the `SUB_CITY_PURCHASE` BUY-only selection bias AND prevents `sub=3/6/8/14` starvation
         via capped inverse-sqrt subsystem weighting (`w_sub = clip(sqrt(med/cnt), 1.0, max_w)`).
-  - Exact matched budgets between pure Teacher-State BC (`SHADOW_LABEL=2`) and Student-State DAgger
+  - Use --matched-train-rows for equal post-split caps and fixed draws per step between BC (`SHADOW_LABEL=2`) and Student-State DAgger
     (`SHADOW_LABEL=1`, 2 rounds): identical training seed pool, identical override/defer row budgets,
     identical starting checkpoint (`stu_active_solv`), identical optimizer steps, identical KL anchors.
   - GPU training supports parallel multi-GPU bursts (`--gpu-tier auto|a100|l4`, `--parallel-gpus 4`):
@@ -516,6 +516,42 @@ def _load_and_cap_npz(spec: str, *, max_rows: int, seed: int) -> Dict[str, np.nd
     return data
 
 
+def _matched_train_split(data, val_seeds, rows, seed):
+    """Cap eligible training rows only. Never spend the training budget on held-out games."""
+    held = np.isin(data["seed"], list(val_seeds))
+    pool = np.flatnonzero(~held)
+    if not 0 < rows <= len(pool):
+        raise ValueError(f"Requested {rows} matched training rows, available {len(pool)}")
+    chosen = np.sort(np.random.default_rng(seed).choice(pool, rows, replace=False))
+    return {k: v[chosen] for k, v in data.items()}, {k: v[held] for k, v in data.items()}
+
+
+def _matched_batches(data, batch_size, steps, rng):
+    """Fixed draw count, homogeneous geometry. Carry short tails into the next shuffle."""
+    if batch_size <= 0 or steps <= 0 or not len(data["world_len"]):
+        raise ValueError("Expected positive steps and batch size and nonempty training data")
+    groups = {}
+    for mw in np.unique(data["map_w"]):
+        for length in (64, 96, 128, 192):
+            ix = np.flatnonzero((data["map_w"] == mw) & (data["world_len"] == length))
+            if len(ix):
+                groups[int(length), int(mw)] = ix
+    if sum(map(len, groups.values())) != len(data["world_len"]):
+        raise ValueError("Unsupported world length in matched training rows")
+    tails = {key: ix[:0] for key, ix in groups.items()}
+    result = []
+    while len(result) < steps:
+        epoch = []
+        for key, ix in groups.items():
+            order = np.concatenate((tails[key], rng.permutation(ix)))
+            end = len(order) // batch_size * batch_size
+            tails[key] = order[end:]
+            epoch.extend((*key, batch) for batch in order[:end].reshape(-1, batch_size))
+        rng.shuffle(epoch)
+        result.extend(epoch[:steps - len(result)])
+    return result
+
+
 def run_train_l4(args: argparse.Namespace) -> None:
     """Train composite BC / DAgger student on GPU (Spot L4 `civ5-rl-gpu-v2`) with balanced macro CE + deferral KL."""
     import torch
@@ -532,8 +568,9 @@ def run_train_l4(args: argparse.Namespace) -> None:
     for p in ref_model.parameters():
         p.requires_grad_(False)
 
-    ov_all = _load_and_cap_npz(str(args.override_npz), max_rows=int(args.max_override_rows), seed=int(args.seed))
-    df_all = _load_and_cap_npz(str(args.defer_npz), max_rows=int(args.max_defer_rows), seed=int(args.seed) + 1)
+    matched = bool(getattr(args, "matched_train_rows", False))
+    ov_all = _load_and_cap_npz(str(args.override_npz), max_rows=0 if matched else int(args.max_override_rows), seed=int(args.seed))
+    df_all = _load_and_cap_npz(str(args.defer_npz), max_rows=0 if matched else int(args.max_defer_rows), seed=int(args.seed) + 1)
 
     # Strict seed-level train/val split shared across override and defer sets!
     all_seeds = np.unique(np.concatenate([ov_all["seed"], df_all["seed"]]))
@@ -546,8 +583,13 @@ def run_train_l4(args: argparse.Namespace) -> None:
         vm = np.isin(d["seed"], list(val_seeds))
         return {k: v[~vm] for k, v in d.items()}, {k: v[vm] for k, v in d.items()}
 
-    ov_tr, ov_va = _split(ov_all)
-    df_tr, df_va = _split(df_all)
+    if matched:
+        ov_tr, ov_va = _matched_train_split(ov_all, val_seeds, args.max_override_rows, args.seed)
+        df_tr, df_va = _matched_train_split(df_all, val_seeds, args.max_defer_rows, args.seed + 1)
+    else:
+        ov_tr, ov_va = _split(ov_all)
+        df_tr, df_va = _split(df_all)
+    del ov_all, df_all
     sub_weights = compute_sub_balance_weights(ov_tr["sub_id"], max_weight=float(args.sub_balance_max_weight))
     print(
         f"[train-l4] seeds={len(all_seeds)} (val={len(val_seeds)}) | "
@@ -667,9 +709,15 @@ def run_train_l4(args: argparse.Namespace) -> None:
     df_ptr = 0
     last_kl = 0.0
 
+    override_draws = defer_draws = 0
+    if matched:
+        ov_batches = _matched_batches(ov_tr, args.batch_size, max_steps, rng)
+        if preserve_coef > 0:
+            df_batches = _matched_batches(df_tr, args.batch_size, max_steps, rng)
     while global_step < max_steps:
         model.train()
-        ov_batches = _bucket_indices(ov_tr, int(args.batch_size), rng)
+        if not matched:
+            ov_batches = _bucket_indices(ov_tr, int(args.batch_size), rng)
         sum_ce, sum_kl, n_st = 0.0, 0.0, 0
         for L, mw, idx in ov_batches:
             if global_step >= max_steps:
@@ -703,6 +751,7 @@ def run_train_l4(args: argparse.Namespace) -> None:
                     df_ptr = 0
                 Lp, mwp, idx_p = df_batches[df_ptr]
                 df_ptr += 1
+                defer_draws += len(idx_p)
                 with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
                     logits_p = _forward_logits(model, df_tr, idx_p, Lp, mwp).float()
                     with torch.no_grad():
@@ -726,6 +775,7 @@ def run_train_l4(args: argparse.Namespace) -> None:
             sum_ce += float(loss_ce.item())
             sum_kl += kl_val
             n_st += 1
+            override_draws += len(idx)
             global_step += 1
 
             if global_step in (max_steps // 4, max_steps // 2, (3 * max_steps) // 4, max_steps):
@@ -739,6 +789,10 @@ def run_train_l4(args: argparse.Namespace) -> None:
                     flush=True,
                 )
 
+    if matched:
+        expected = max_steps * args.batch_size
+        if override_draws != expected or defer_draws != (expected if preserve_coef > 0 else 0):
+            raise RuntimeError("Matched training row budget violated")
     out_path = Path(args.out_cvfc)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     export_cvfc_binary(model.eval().cpu(), out_path)
@@ -753,6 +807,10 @@ def run_train_l4(args: argparse.Namespace) -> None:
         "defer_npz": str(args.defer_npz),
         "n_seeds_total": len(all_seeds),
         "n_seeds_val": len(val_seeds),
+        "val_seeds": sorted(val_seeds),
+        "matched_train_rows": matched,
+        "override_draws": override_draws,
+        "defer_draws": defer_draws,
         "n_override_train": len(ov_tr["sub_id"]),
         "n_override_val": len(ov_va["sub_id"]),
         "n_defer_train": len(df_tr["sub_id"]),
@@ -1141,6 +1199,8 @@ def run_orchestrate_train(args: argparse.Namespace) -> None:
                         f"--max-defer-rows {int(j.get('max_defer_rows', 0))} "
                         f"--val-frac {float(j.get('val_frac', 0.15)):g} --seed {int(j.get('seed', 42))}"
                     )
+                    if j.get("matched_train_rows", False):
+                        cmd += " --matched-train-rows"
                     print(f"[orch-gpu w{worker_idx}] training {name} on {vm_name} ({zone})...", flush=True)
                     r = subprocess.run([*fleet._ssh_base(ip), cmd], capture_output=True, text=True, timeout=1800)
                     (out_dir / f"{name}.train.log").write_text((r.stdout or "") + "\n--- STDERR ---\n" + (r.stderr or "")[-4000:])
@@ -1211,6 +1271,8 @@ def main() -> int:
     ap.add_argument("--sub3-defer-kl-coef", type=float, default=3.0)
     ap.add_argument("--sub12-kl-coef", type=float, default=2.0)
     ap.add_argument("--sub-balance-max-weight", type=float, default=8.0)
+    ap.add_argument("--matched-train-rows", action="store_true",
+                    help="Require both row caps after validation split and use fixed batch size for all lengths")
     ap.add_argument("--max-override-rows", type=int, default=0)
     ap.add_argument("--max-defer-rows", type=int, default=0)
     ap.add_argument("--val-frac", type=float, default=0.15)

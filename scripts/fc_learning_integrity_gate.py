@@ -1950,6 +1950,23 @@ def check_batch_preflight_health(
 # Top-Level Gate Runner & CLI
 # ============================================================================
 
+def check_dagger_row_budgets() -> Dict[str, Any]:
+    """Reject unequal exposure from held-out rows, long worlds or partial batches."""
+    import fc_dagger_bootstrap as dag
+
+    reasons = []
+    for length, n_val in [(64, 3), (192, 7)]:
+        data = {"seed": np.r_[np.zeros(n_val), np.ones(17)],
+                "map_w": np.full(n_val + 17, 66), "world_len": np.full(n_val + 17, length)}
+        train, val = dag._matched_train_split(data, {0}, 13, 42)
+        batches = dag._matched_batches(train, 8, 5, np.random.default_rng(42))
+        if len(train["seed"]) != 13 or np.any(train["seed"] == 0) or len(val["seed"]) != n_val:
+            reasons.append(f"L={length}: held-out rows changed training budget")
+        if [len(idx) for _, _, idx in batches] != [8] * 5:
+            reasons.append(f"L={length}: unequal draws per step")
+    return {"ok": not reasons, "reasons": reasons, "metrics": {"steps": 5, "batch_size": 8}}
+
+
 def run_gate(
     *,
     engine_profile: str = "v26_space_conv_r6",
@@ -1959,6 +1976,7 @@ def run_gate(
     """Execute all Learning Integrity & Mutation Gate checks and return structured report."""
     t0 = time.monotonic()
     checks: Dict[str, Dict[str, Any]] = {
+        "dagger_row_budgets": check_dagger_row_budgets(),
         "varlen_fct1_space_signal": check_varlen_fct1_space_signal(),
         "reference_gae_truncation_parity": check_reference_gae_truncation_parity(),
         "reward_dominance_and_credit_assignment": check_reward_dominance_and_credit_assignment(),

@@ -1919,3 +1919,16 @@ def test_mutation_bug73_zero_prince_baseline_makes_kill_switch_silently_inert() 
 
 
 
+
+
+def test_mutation_dagger_short_long_world_batches(monkeypatch):
+    import fc_dagger_bootstrap as dag
+
+    original = dag._matched_batches
+
+    def halve_long_batches(data, batch_size, steps, rng):
+        return [(length, width, ix[:batch_size // 2] if length > 96 else ix)
+                for length, width, ix in original(data, batch_size, steps, rng)]
+
+    monkeypatch.setattr(dag, "_matched_batches", halve_long_batches)
+    assert "dagger_row_budgets" in gate.run_gate()["failed_checks"]
