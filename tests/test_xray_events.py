@@ -365,3 +365,57 @@ def test_v25_3_engine_profile_wiring_and_artifacts(tmp_path: Path, monkeypatch: 
     assert (REPO_ROOT / "cpp/patches/v25_3_xray_events.diff").is_file()
     if (REPO_ROOT / "runs/bin").is_dir():
         assert (REPO_ROOT / "runs/bin/civ5-headless-fc-pure-v25_3-avx2").is_file()
+
+
+def test_bug74_investigator_uses_pooled_kd_not_ratio_mean_mirage(tmp_path: Path) -> None:
+    """Bug #74 regression: fc_civ_investigator must report pooled K/D, not unweighted ratio-mean mirage."""
+    src_file = tmp_path / "runs/eval_kd_mirage/eval_games.jsonl"
+    src_file.parent.mkdir(parents=True, exist_ok=True)
+    rows = [
+        # Game 1: peaceful 5/0 -> ratio 5.0
+        {
+            "arm": "challenger", "rc": 0, "cp_leak": 0, "difficulty": "King", "map": "Archipelago", "seed": 960001,
+            "official_win": False, "end_turn": 300, "bankrupt_turns": 0, "xray_events_present": True,
+            "units_killed_land": 5, "units_killed_naval": 0, "units_killed_embarked": 0,
+            "units_lost_land": 0, "units_lost_naval": 0, "units_lost_embarked": 0,
+            "combat_kd_ratio": 5.0, "snapshots": {},
+        },
+        # Game 2: heavy combat loss 5/40 -> ratio 0.125
+        {
+            "arm": "challenger", "rc": 0, "cp_leak": 0, "difficulty": "King", "map": "Pangaea", "seed": 960002,
+            "official_win": False, "end_turn": 160, "bankrupt_turns": 10, "xray_events_present": True,
+            "units_killed_land": 5, "units_killed_naval": 0, "units_killed_embarked": 0,
+            "units_lost_land": 40, "units_lost_naval": 0, "units_lost_embarked": 0,
+            "combat_kd_ratio": 0.125, "snapshots": {},
+        },
+    ]
+    src_file.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    rep = inv.reconstruct_recent_losses(tmp_path, source_files=[src_file])
+    kd = rep["xray_summary"]["combat_kd"]
+    ms_kd = rep["xray_summary"]["milestone_deltas"]["combat_kd_ratio"]
+    # True pooled K/D = 10 / 40 = 0.25, whereas unweighted ratio mean = 2.5625!
+    assert kd["pooled_kd"] == pytest.approx(0.25, abs=1e-4)
+    assert ms_kd["measured"] == pytest.approx(0.25, abs=1e-3)
+    assert ms_kd["estimator"] == "pooled_kills_over_losses"
+    pkt = inv.build_evidence_packet(inv.CIV5_DOMAINS[0], rep, inv.DEFAULT_BLIND_SPOTS, ts_utc="2026-12-11T10:20:00Z")
+    assert "**Pooled K/D:** 0.25" in pkt
+
+
+def test_eval_fleet_blocks_sealed_deity_seeds_pre_boot(tmp_path: Path) -> None:
+    """fc_eval_fleet must refuse 900001..900036 before claiming/booting VMs unless --sealed is passed."""
+    import fc_eval_fleet
+
+    fake_ckpt = tmp_path / "c.cvfc"
+    fake_ckpt.write_bytes(b"x")
+    with pytest.raises(SystemExit, match="900001..900036"):
+        fc_eval_fleet.main([
+            "--mode", "sealed",
+            "--checkpoint", str(fake_ckpt),
+            "--tag", "accidental_sealed",
+            "--difficulties", "deity",
+            "--seed-start", "900001",
+            "--n-seeds", "36",
+            "--out-dir", str(tmp_path / "out"),
+            "--dry-run",
+        ])
+

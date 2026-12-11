@@ -172,6 +172,17 @@ def reconstruct_recent_losses(repo_dir: Path, *, source_files: Optional[Sequence
     gs = [int(r["gs_born_count"]) for r in xray_rows if r.get("gs_born_count") is not None]
     kd_rows = [r for r in xray_rows if r.get("units_killed_land") is not None or r.get("combat_kd_ratio") is not None]
     kd_vals = [float(r["combat_kd_ratio"]) for r in kd_rows if r.get("combat_kd_ratio") is not None]
+    kd_sums = {k: sum(int(r.get(k) or 0) for r in kd_rows) for k in ("units_killed_land", "units_killed_naval", "units_killed_embarked", "units_lost_land", "units_lost_naval", "units_lost_embarked")}
+    tot_k = kd_sums["units_killed_land"] + kd_sums["units_killed_naval"] + kd_sums["units_killed_embarked"]
+    tot_l = kd_sums["units_lost_land"] + kd_sums["units_lost_naval"] + kd_sums["units_lost_embarked"]
+    has_raw_kd = any(r.get("units_killed_land") is not None or r.get("units_lost_land") is not None for r in kd_rows)
+    pooled_kd = round(float(tot_k) / float(max(1, tot_l)), 4) if (kd_rows and has_raw_kd) else (round(statistics.mean(kd_vals), 4) if kd_vals else None)
+    if "combat_kd_ratio" in ms_d and pooled_kd is not None:
+        tgt_kd = float(ms_d["combat_kd_ratio"]["human_deity_quick"])
+        ms_d["combat_kd_ratio"]["measured"] = round(pooled_kd, 3)
+        ms_d["combat_kd_ratio"]["gap"] = round(pooled_kd - tgt_kd, 3)
+        ms_d["combat_kd_ratio"]["estimator"] = "pooled_kills_over_losses" if has_raw_kd else "mean_kd_ratio_fallback"
+        ms_d["combat_kd_ratio"]["ratio_mean_kd"] = round(statistics.mean(kd_vals), 3) if kd_vals else None
     return {
         "sources": used_sources, "total_games": len(all_rows), "total_losses": len(loss_rows),
         "loss_cause_counts": dict(cause_counts.most_common()), "earliest_mistake_counts": dict(mistake_counts.most_common()),
@@ -180,7 +191,7 @@ def reconstruct_recent_losses(repo_dir: Path, *, source_files: Optional[Sequence
             "xray_games": len(xray_rows), "milestone_deltas": ms_d,
             "dow": {"n_games": len(dow_r), "total_initiated": sum(dow_i), "total_received": sum(dow_r), "mean_initiated": round(statistics.mean(dow_i), 2) if dow_i else None, "mean_received": round(statistics.mean(dow_r), 2) if dow_r else None},
             "gs_born_mean": round(statistics.mean(gs), 2) if gs else None,
-            "combat_kd": {"n_games": len(kd_rows), "mean_kd_ratio": round(statistics.mean(kd_vals), 3) if kd_vals else None, **{k: sum(int(r.get(k) or 0) for r in kd_rows) for k in ("units_killed_land", "units_killed_naval", "units_killed_embarked", "units_lost_land", "units_lost_naval", "units_lost_embarked")}},
+            "combat_kd": {"n_games": len(kd_rows), "pooled_kd": pooled_kd, "mean_kd_ratio": round(statistics.mean(kd_vals), 3) if kd_vals else None, **kd_sums},
         },
         "sample_losses": reconstructed,
     }
@@ -205,7 +216,8 @@ def build_evidence_packet(domain: Mapping[str, str], loss_report: Mapping[str, A
             mv, gp = md.get("measured"), md.get("gap")
             lines.append(f"| `{mk}` | {f'{mv:.2f}' if mv is not None else 'n/a'} | {md.get('achieved_n', 0)}/{md.get('total_xray_n', xg)} | {'<=' if md.get('direction') == 'le' else '>='}{md.get('human_deity_quick')} | {f'{gp:+.2f}' if gp is not None else 'n/a'} |")
         dow_d, kd_d = xs.get("dow") or {}, xs.get("combat_kd") or {}
-        lines.append(f"- **True DoW:** initiated={dow_d.get('total_initiated', 0)} | received={dow_d.get('total_received', 0)} | GS mean={xs.get('gs_born_mean')} | **K/D:** {kd_d.get('mean_kd_ratio')} [L:{kd_d.get('units_killed_land', 0)}/{kd_d.get('units_lost_land', 0)},N:{kd_d.get('units_killed_naval', 0)}/{kd_d.get('units_lost_naval', 0)},E:{kd_d.get('units_killed_embarked', 0)}/{kd_d.get('units_lost_embarked', 0)}]")
+        kd_primary = kd_d.get("pooled_kd") if kd_d.get("pooled_kd") is not None else kd_d.get("mean_kd_ratio")
+        lines.append(f"- **True DoW:** initiated={dow_d.get('total_initiated', 0)} | received={dow_d.get('total_received', 0)} | GS mean={xs.get('gs_born_mean')} | **Pooled K/D:** {kd_primary} (ratio_mean={kd_d.get('mean_kd_ratio')}) [L:{kd_d.get('units_killed_land', 0)}/{kd_d.get('units_lost_land', 0)},N:{kd_d.get('units_killed_naval', 0)}/{kd_d.get('units_lost_naval', 0)},E:{kd_d.get('units_killed_embarked', 0)}/{kd_d.get('units_lost_embarked', 0)}]")
 
     lines += ["", "## Reconstructed Recent Losses"]
     for sl in loss_report.get("sample_losses", [])[:8]:

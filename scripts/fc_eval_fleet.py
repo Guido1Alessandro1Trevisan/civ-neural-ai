@@ -1841,6 +1841,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = ap.parse_args(argv)
 
     args.binary = validate_binary_path(args.binary)
+    req_seeds = range(int(args.seed_start), int(args.seed_start) + max(0, int(args.n_seeds)))
+    if any(900001 <= s <= 900036 for s in req_seeds) and not args.sealed:
+        raise SystemExit(
+            "REFUSING to boot fleet or touch sealed Deity seeds 900001..900036 without --sealed!"
+        )
     if args.mode == "sealed" or args.sealed:
         assert_no_stop_on_seat0_dead()
     engine_env = collect_forwarded_engine_env()
