@@ -1149,8 +1149,13 @@ def parse_events_csv(events_csv: Path, seat: int = 0) -> Dict[str, Any]:
 
 
 def parse_audit_json(audit_path: Path, stdout_text: str = "", seat: int = 0) -> Dict[str, Any]:
-    """Extract strict ownership metrics (`cp_leak`, `unhandled`, `neural_ownership_pct`)."""
-    out = {"cp_leak": -1, "unhandled": -1, "neural_ownership_pct": 0.0}
+    """Extract strict ownership metrics (`cp_leak`, `unhandled`, `neural_ownership_pct`) and optional telemetry."""
+    out: Dict[str, Any] = {
+        "cp_leak": -1,
+        "unhandled": -1,
+        "neural_ownership_pct": 0.0,
+        "trade_telemetry": None,
+    }
     if audit_path.is_file():
         try:
             data = json.loads(audit_path.read_text(encoding="utf-8", errors="replace"))
@@ -1164,6 +1169,14 @@ def parse_audit_json(audit_path: Path, stdout_text: str = "", seat: int = 0) -> 
                 out["unhandled"] = int(unhandled)
             if own_pct is not None:
                 out["neural_ownership_pct"] = round(float(own_pct), 4)
+            tr = data.get("trade_telemetry")
+            if isinstance(tr, dict):
+                out["trade_telemetry"] = {
+                    "routes_int_food": int(tr.get("routes_int_food", 0)),
+                    "routes_int_prod": int(tr.get("routes_int_prod", 0)),
+                    "routes_external": int(tr.get("routes_external", 0)),
+                    "relocates": int(tr.get("relocates", 0)),
+                }
             return out
         except Exception:
             pass
@@ -2906,6 +2919,7 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "missing_audit": bool(int(a_info["cp_leak"]) < 0),
             "unhandled": int(a_info["unhandled"]),
             "neural_ownership_pct": float(a_info["neural_ownership_pct"]),
+            "trade_telemetry": a_info.get("trade_telemetry"),
             "score": int(s_info["score"]),
             "score_rank": int(s_info["score_rank"]),
             "zero_wonder_vts": float(s_info["zero_wonder_vts"]),

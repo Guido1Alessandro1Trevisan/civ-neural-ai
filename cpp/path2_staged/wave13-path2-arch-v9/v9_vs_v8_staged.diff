@@ -1,0 +1,657 @@
+diff -ru runs/stage3_path2_arch_v8/staged_headers/CivFullControlCore.h runs/stage3_path2_arch_v9/staged_headers/CivFullControlCore.h
+--- runs/stage3_path2_arch_v8/staged_headers/CivFullControlCore.h	2026-12-11 20:12:55.473239883 +0000
++++ runs/stage3_path2_arch_v9/staged_headers/CivFullControlCore.h	2026-12-11 21:09:35.972821087 +0000
+@@ -162,6 +162,12 @@
+ typedef void (*WorldEntityMovedFn)(int seat, bool revealedNewEnemy, bool combatActive);
+ typedef void (*WorldEntityDeadFn)(int seat, int entityId, int entityNs);
+ typedef void (*WorldCombatResolvedFn)(int seat);
++struct Candidate;
++struct DecisionContext;
++typedef void (*ShadowTeacherRecordFn)(const DecisionContext& ctx,
++                                      const Candidate* cands,
++                                      int num_cands,
++                                      int teacher_idx);
+ 
+ inline WorldEntityMovedFn& RegisteredWorldMovedHook() {
+     static WorldEntityMovedFn s_fn = NULL;
+@@ -175,6 +181,10 @@
+     static WorldCombatResolvedFn s_fn = NULL;
+     return s_fn;
+ }
++inline ShadowTeacherRecordFn& RegisteredShadowTeacherHook() {
++    static ShadowTeacherRecordFn s_fn = NULL;
++    return s_fn;
++}
+ inline void RegisterWorldCacheHooks(WorldEntityMovedFn movedFn, WorldEntityDeadFn deadFn) {
+     RegisteredWorldMovedHook() = movedFn;
+     RegisteredWorldDeadHook()  = deadFn;
+@@ -182,6 +192,18 @@
+ inline void RegisterWorldCombatHook(WorldCombatResolvedFn combatFn) {
+     RegisteredWorldCombatHook() = combatFn;
+ }
++inline void RegisterShadowTeacherHook(ShadowTeacherRecordFn shadowFn) {
++    RegisteredShadowTeacherHook() = shadowFn;
++}
++inline void NotifyShadowTeacherDecision(const DecisionContext& ctx,
++                                        const Candidate* cands,
++                                        int num_cands,
++                                        int teacher_idx) {
++    ShadowTeacherRecordFn fn = RegisteredShadowTeacherHook();
++    if (fn != NULL && cands != NULL && num_cands > 0 && teacher_idx >= 0 && teacher_idx < num_cands) {
++        fn(ctx, cands, num_cands, teacher_idx);
++    }
++}
+ inline void NotifyWorldUnitMoved(PlayerTypes ePlayer, bool revealedNewEnemy = false, bool combatActive = false) {
+     WorldEntityMovedFn fn = RegisteredWorldMovedHook();
+     if (fn != NULL) fn(static_cast<int>(ePlayer), revealedNewEnemy, combatActive);
+@@ -810,6 +832,31 @@
+           second_city_founded_turn(-1) {}
+ };
+ 
++struct TradeTelemetryStats {
++    uint64_t routes_int_food;
++    uint64_t routes_int_prod;
++    uint64_t routes_external;
++    uint64_t relocates;
++
++    TradeTelemetryStats()
++        : routes_int_food(0),
++          routes_int_prod(0),
++          routes_external(0),
++          relocates(0) {}
++};
++
++struct ShadowLabelStats {
++    uint64_t total[SUB_COUNT];
++    uint64_t disagree[SUB_COUNT];
++
++    ShadowLabelStats() {
++        for (int i = 0; i < static_cast<int>(SUB_COUNT); ++i) {
++            total[i] = 0;
++            disagree[i] = 0;
++        }
++    }
++};
++
+ struct TurnAuditStats {
+     int      turn;
+     uint64_t decisions_offered;
+@@ -897,6 +944,26 @@
+         return m_currentTurn.load(std::memory_order_relaxed);
+     }
+ 
++    void RecordTradeAction(PlayerTypes ePlayer, int actionKind) {
++        if (!IsFullControlSeat(ePlayer)) return;
++        const int pid = static_cast<int>(ePlayer);
++        std::lock_guard<std::mutex> lock(m_mtx);
++        TradeTelemetryStats& tr = m_seats[pid].trade;
++        if (actionKind == 0) ++tr.routes_int_food;
++        else if (actionKind == 1) ++tr.routes_int_prod;
++        else if (actionKind == 2) ++tr.routes_external;
++        else if (actionKind == 3) ++tr.relocates;
++    }
++
++    void RecordShadowLabel(PlayerTypes ePlayer, Subsystem sub, bool disagreed) {
++        if (!IsFullControlSeat(ePlayer)) return;
++        const int pid = static_cast<int>(ePlayer);
++        const int sIdx = ClampSubIdx(sub);
++        std::lock_guard<std::mutex> lock(m_mtx);
++        ++m_seats[pid].shadow.total[sIdx];
++        if (disagreed) ++m_seats[pid].shadow.disagree[sIdx];
++    }
++
+     void RecordDecisionOffered(PlayerTypes ePlayer, Subsystem sub, int turn = -1) {
+         if (!IsFullControlSeat(ePlayer)) return;
+         const int pid = static_cast<int>(ePlayer);
+@@ -1134,8 +1201,10 @@
+ 
+         std::string out;
+         out.reserve(4096);
+-        char buf[1024];
++        char buf[2048];
+ 
++        const TradeTelemetryStats& tr = sd.trade;
++        const ShadowLabelStats& sh = sd.shadow;
+         std::snprintf(buf, sizeof(buf),
+                       "{\n"
+                       "  \"seat\": %d,\n"
+@@ -1162,7 +1231,12 @@
+                       "    \"settler_arrived\": %llu,\n"
+                       "    \"second_city_founded_turn\": %d\n"
+                       "  },\n"
+-                      "  \"subsystems\": {\n",
++                      "  \"trade_telemetry\": {\n"
++                      "    \"routes_int_food\": %llu,\n"
++                      "    \"routes_int_prod\": %llu,\n"
++                      "    \"routes_external\": %llu,\n"
++                      "    \"relocates\": %llu\n"
++                      "  },\n",
+                       pid,
+                       finalTurn,
+                       tot.neural_ownership_pct,
+@@ -1182,9 +1256,31 @@
+                       static_cast<unsigned long long>(ex.settler_completed),
+                       static_cast<unsigned long long>(ex.site_chosen),
+                       static_cast<unsigned long long>(ex.settler_arrived),
+-                      ex.second_city_founded_turn);
++                      ex.second_city_founded_turn,
++                      static_cast<unsigned long long>(tr.routes_int_food),
++                      static_cast<unsigned long long>(tr.routes_int_prod),
++                      static_cast<unsigned long long>(tr.routes_external),
++                      static_cast<unsigned long long>(tr.relocates));
+         out += buf;
+ 
++        uint64_t shTotAll = 0;
++        for (int i = 0; i < static_cast<int>(SUB_COUNT); ++i) shTotAll += sh.total[i];
++        if (shTotAll > 0) {
++            out += "  \"shadow_label\": {\n";
++            for (int i = 0; i < static_cast<int>(SUB_COUNT); ++i) {
++                out += "    ";
++                detail::AppendJsonEscaped(out, SubsystemName(static_cast<Subsystem>(i)));
++                std::snprintf(buf, sizeof(buf),
++                              ": {\"total\": %llu, \"disagree\": %llu}%s\n",
++                              static_cast<unsigned long long>(sh.total[i]),
++                              static_cast<unsigned long long>(sh.disagree[i]),
++                              (i + 1 < static_cast<int>(SUB_COUNT)) ? "," : "");
++                out += buf;
++            }
++            out += "  },\n";
++        }
++        out += "  \"subsystems\": {\n";
++
+         for (int i = 0; i < static_cast<int>(SUB_COUNT); ++i) {
+             const SubsystemStats& st = sd.subs[i];
+             const double subPct = ComputeOwnershipPct(st.orders_neural, st.orders_cp_leak);
+@@ -1344,6 +1440,8 @@
+     struct SeatData {
+         SubsystemStats                subs[SUB_COUNT];
+         ExpansionChainStats           expansion;
++        TradeTelemetryStats           trade;
++        ShadowLabelStats              shadow;
+         std::vector<TurnAuditStats>   turns;
+         std::vector<AuditEventSample> leak_samples;
+         std::vector<AuditEventSample> unhandled_samples;
+@@ -1353,6 +1451,8 @@
+                 subs[i] = SubsystemStats();
+             }
+             expansion = ExpansionChainStats();
++            trade = TradeTelemetryStats();
++            shadow = ShadowLabelStats();
+             turns.clear();
+             leak_samples.clear();
+             unhandled_samples.clear();
+@@ -3068,10 +3168,11 @@
+     int macro_mode;
+     int tactics_mode;
+     int diplo_mode;
++    int shadow_label_mode;
+     Genome genome;
+ 
+     RuntimeConfig()
+-        : initialized(false), macro_mode(0), tactics_mode(0), diplo_mode(0), genome() {}
++        : initialized(false), macro_mode(0), tactics_mode(0), diplo_mode(0), shadow_label_mode(0), genome() {}
+ };
+ 
+ inline int ParseOptIntEnv(const char* name) {
+@@ -3162,9 +3263,10 @@
+ inline RuntimeConfig& MutableConfig() {
+     static RuntimeConfig s_cfg;
+     if (!s_cfg.initialized) {
+-        s_cfg.macro_mode   = ParseOptIntEnv("CIV5_FC_PATH2_MACRO");
+-        s_cfg.tactics_mode = ParseOptIntEnv("CIV5_FC_PATH2_TACTICS");
+-        s_cfg.diplo_mode   = ParseOptIntEnv("CIV5_FC_PATH2_DIPLO");
++        s_cfg.macro_mode        = ParseOptIntEnv("CIV5_FC_PATH2_MACRO");
++        s_cfg.tactics_mode      = ParseOptIntEnv("CIV5_FC_PATH2_TACTICS");
++        s_cfg.diplo_mode        = ParseOptIntEnv("CIV5_FC_PATH2_DIPLO");
++        s_cfg.shadow_label_mode = ParseOptIntEnv("CIV5_FC_PATH2_SHADOW_LABEL");
+         s_cfg.genome       = Genome();
+         const char* graw = std::getenv("CIV5_FC_PATH2_GENOME");
+         if (graw != NULL && graw[0] != '\0') {
+@@ -3248,6 +3350,7 @@
+ inline int GetMacroMode()   { return MutableConfig().macro_mode; }
+ inline int GetTacticsMode() { return MutableConfig().tactics_mode; }
+ inline int GetDiploMode()   { return MutableConfig().diplo_mode; }
++inline bool IsShadowLabelMode() { return MutableConfig().shadow_label_mode > 0; }
+ inline const Genome& GetGenome() { return MutableConfig().genome; }
+ 
+ } // namespace path2
+diff -ru runs/stage3_path2_arch_v8/staged_headers/CivFullControlEmpire.h runs/stage3_path2_arch_v9/staged_headers/CivFullControlEmpire.h
+--- runs/stage3_path2_arch_v8/staged_headers/CivFullControlEmpire.h	2026-12-11 20:13:15.564271195 +0000
++++ runs/stage3_path2_arch_v9/staged_headers/CivFullControlEmpire.h	2026-12-11 21:09:12.701042935 +0000
+@@ -2044,6 +2044,7 @@
+ inline bool IsExpandV7(int mode) { return (mode == 9 || mode == 10); }
+ inline bool IsTradeRouteV8(int mode) { return (mode == 11 || mode == 13 || mode == 15); }
+ inline bool IsHappyExpandV8(int mode) { return (mode == 12 || mode == 14 || mode == 15); }
++inline bool IsSafeNoSciFocusV9(int mode) { return (mode == 16); }
+ 
+ struct MacroConvState {
+     int last_gs_bulb_turn[MAX_SEATS];
+@@ -3643,14 +3644,26 @@
+             break;
+         }
+ 
+-        int chosenIdx = empire_detail::path2_macro::SelectResearchCandidate(kPlayer, summary, cands, true);
+-        if (chosenIdx < 0) {
+-            chosenIdx = empire_detail::path2_space::SelectResearchCandidate(kPlayer, cands, true);
+-        }
+-        if (chosenIdx < 0) {
++        int chosenIdx = -1;
++        if (CivFC::path2::IsShadowLabelMode()) {
+             empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX, SUB_RESEARCH, turn, static_cast<int>(ePlayer));
++            const int govIdx = empire_detail::path2_macro::SelectResearchCandidate(kPlayer, summary, cands, true);
+             const DecisionContext ctx = empire_detail::BuildEmpireContext(kPlayer, SUB_RESEARCH, 1, &summary);
+             chosenIdx = brain.SelectCandidate(ctx, cands);
++            if (govIdx >= 0 && govIdx < static_cast<int>(cands.size())) {
++                audit.RecordShadowLabel(ePlayer, SUB_RESEARCH, govIdx != chosenIdx);
++                NotifyShadowTeacherDecision(ctx, cands.data(), static_cast<int>(cands.size()), govIdx);
++            }
++        } else {
++            chosenIdx = empire_detail::path2_macro::SelectResearchCandidate(kPlayer, summary, cands, true);
++            if (chosenIdx < 0) {
++                chosenIdx = empire_detail::path2_space::SelectResearchCandidate(kPlayer, cands, true);
++            }
++            if (chosenIdx < 0) {
++                empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX, SUB_RESEARCH, turn, static_cast<int>(ePlayer));
++                const DecisionContext ctx = empire_detail::BuildEmpireContext(kPlayer, SUB_RESEARCH, 1, &summary);
++                chosenIdx = brain.SelectCandidate(ctx, cands);
++            }
+         }
+         if (chosenIdx < 0 || chosenIdx >= static_cast<int>(cands.size())) {
+             chosenIdx = 0;
+@@ -3674,7 +3687,8 @@
+     const TechTypes eCurTech = pTechs->GetCurrentResearch();
+     if (eCurTech != NO_TECH) {
+         const bool path2OffSpaceReswitch =
+-            !empire_detail::path2_macro::IsCurrentResearchOnMacroPath(kPlayer, summary) ||
++            (!CivFC::path2::IsShadowLabelMode() &&
++             !empire_detail::path2_macro::IsCurrentResearchOnMacroPath(kPlayer, summary)) ||
+             !empire_detail::path2_space::IsCurrentResearchOnSpacePath(kPlayer);
+         const bool allowV26Reswitch =
+             path2OffSpaceReswitch ||
+@@ -3753,14 +3767,26 @@
+         return;
+     }
+ 
+-    int chosenIdx = empire_detail::path2_macro::SelectResearchCandidate(kPlayer, summary, cands, false);
+-    if (chosenIdx < 0) {
+-        chosenIdx = empire_detail::path2_space::SelectResearchCandidate(kPlayer, cands, false);
+-    }
+-    if (chosenIdx < 0) {
++    int chosenIdx = -1;
++    if (CivFC::path2::IsShadowLabelMode()) {
+         empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX, SUB_RESEARCH, turn, static_cast<int>(ePlayer));
++        const int govIdx = empire_detail::path2_macro::SelectResearchCandidate(kPlayer, summary, cands, false);
+         const DecisionContext ctx = empire_detail::BuildEmpireContext(kPlayer, SUB_RESEARCH, 0, &summary);
+         chosenIdx = brain.SelectCandidate(ctx, cands);
++        if (govIdx >= 0 && govIdx < static_cast<int>(cands.size())) {
++            audit.RecordShadowLabel(ePlayer, SUB_RESEARCH, govIdx != chosenIdx);
++            NotifyShadowTeacherDecision(ctx, cands.data(), static_cast<int>(cands.size()), govIdx);
++        }
++    } else {
++        chosenIdx = empire_detail::path2_macro::SelectResearchCandidate(kPlayer, summary, cands, false);
++        if (chosenIdx < 0) {
++            chosenIdx = empire_detail::path2_space::SelectResearchCandidate(kPlayer, cands, false);
++        }
++        if (chosenIdx < 0) {
++            empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX, SUB_RESEARCH, turn, static_cast<int>(ePlayer));
++            const DecisionContext ctx = empire_detail::BuildEmpireContext(kPlayer, SUB_RESEARCH, 0, &summary);
++            chosenIdx = brain.SelectCandidate(ctx, cands);
++        }
+     }
+     if (chosenIdx < 0 || chosenIdx >= static_cast<int>(cands.size())) {
+         chosenIdx = 0;
+@@ -3913,7 +3939,8 @@
+                 const int curTurnsLeft = pCity->getProductionTurnsLeft();
+                 const bool bPeriodicLongBuildCheck = (curTurnsLeft >= 8 && (turn % 4) == 0);
+                 const bool bPath2SpaceInfraAvail =
+-                    empire_detail::path2_macro::ShouldInterruptCityForMacroPriority(kPlayer, pCity, eCurProdB, freeAluminum, threat, summary) ||
++                    (!CivFC::path2::IsShadowLabelMode() &&
++                     empire_detail::path2_macro::ShouldInterruptCityForMacroPriority(kPlayer, pCity, eCurProdB, freeAluminum, threat, summary)) ||
+                     empire_detail::path2_space::ShouldInterruptCityForSpaceInfra(kPlayer, pCity, eCurProdB, freeAluminum);
+                 if (!curIsSpaceship && (bVictoryBuildAvail || bEconOrHapStress || bPeriodicLongBuildCheck || bPath2SpaceInfraAvail)) {
+                     bV26ReevalInterrupt = true;
+@@ -4694,13 +4721,8 @@
+                 }
+             }
+         }
+-        int chosenIdx = empire_detail::path2_macro::SelectProductionCandidate(
+-            kPlayer, pCity, threat, summary, cityProd, maxOwnNonPuppetProd, freeAluminum, revealedCitySites, cands);
+-        if (chosenIdx < 0) {
+-            chosenIdx = empire_detail::path2_space::SelectProductionCandidate(
+-                kPlayer, pCity, threat, cityProd, maxOwnNonPuppetProd, freeAluminum, cands);
+-        }
+-        if (chosenIdx < 0) {
++        int chosenIdx = -1;
++        if (CivFC::path2::IsShadowLabelMode()) {
+             empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX, SUB_CITY_PRODUCTION, turn, static_cast<int>(ePlayer));
+             if (hasSavedCurCand && !cands.empty()) {
+                 bool foundAfterTrunc = false;
+@@ -4714,9 +4736,39 @@
+                     cands.back() = savedCurCand;
+                 }
+             }
++            const int govIdx = empire_detail::path2_macro::SelectProductionCandidate(
++                kPlayer, pCity, threat, summary, cityProd, maxOwnNonPuppetProd, freeAluminum, revealedCitySites, cands);
+             const DecisionContext ctx = empire_detail::BuildEmpireContext(kPlayer, SUB_CITY_PRODUCTION, cityId, &summary);
+             chosenIdx = brain.SelectCandidate(ctx, cands);
+-            chosenIdx = empire_detail::path2_space::OverrideWealthToResearchIfRich(kPlayer, summary, cands, chosenIdx);
++            if (govIdx >= 0 && govIdx < static_cast<int>(cands.size())) {
++                audit.RecordShadowLabel(ePlayer, SUB_CITY_PRODUCTION, govIdx != chosenIdx);
++                NotifyShadowTeacherDecision(ctx, cands.data(), static_cast<int>(cands.size()), govIdx);
++            }
++        } else {
++            chosenIdx = empire_detail::path2_macro::SelectProductionCandidate(
++                kPlayer, pCity, threat, summary, cityProd, maxOwnNonPuppetProd, freeAluminum, revealedCitySites, cands);
++            if (chosenIdx < 0) {
++                chosenIdx = empire_detail::path2_space::SelectProductionCandidate(
++                    kPlayer, pCity, threat, cityProd, maxOwnNonPuppetProd, freeAluminum, cands);
++            }
++            if (chosenIdx < 0) {
++                empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX, SUB_CITY_PRODUCTION, turn, static_cast<int>(ePlayer));
++                if (hasSavedCurCand && !cands.empty()) {
++                    bool foundAfterTrunc = false;
++                    for (size_t ci = 0; ci < cands.size(); ++ci) {
++                        if (cands[ci].sub_id == savedCurCand.sub_id && cands[ci].id == savedCurCand.id) {
++                            foundAfterTrunc = true;
++                            break;
++                        }
++                    }
++                    if (!foundAfterTrunc) {
++                        cands.back() = savedCurCand;
++                    }
++                }
++                const DecisionContext ctx = empire_detail::BuildEmpireContext(kPlayer, SUB_CITY_PRODUCTION, cityId, &summary);
++                chosenIdx = brain.SelectCandidate(ctx, cands);
++                chosenIdx = empire_detail::path2_space::OverrideWealthToResearchIfRich(kPlayer, summary, cands, chosenIdx);
++            }
+         }
+         if (chosenIdx < 0 || chosenIdx >= static_cast<int>(cands.size())) {
+             chosenIdx = 0;
+@@ -5244,23 +5296,39 @@
+                 cands.push_back(cSpec);
+             }
+ 
+-            int idx = empire_detail::path2_macro::SelectCityCitizensCandidate(
+-                kPlayer, pCity, summary, buildingSettler, underThreat, sciSpecSlots, cands);
+-            if (idx < 0) {
++            int idx = -1;
++            if (CivFC::path2::IsShadowLabelMode()) {
++                const int govIdx = empire_detail::path2_macro::SelectCityCitizensCandidate(
++                    kPlayer, pCity, summary, buildingSettler, underThreat, sciSpecSlots, cands);
+                 const DecisionContext ctx = empire_detail::BuildEmpireContext(
+                     kPlayer, SUB_CITY_CITIZENS, pCity->GetID(), &summary);
+                 idx = brain.SelectCandidate(ctx, cands);
++                if (govIdx >= 0 && govIdx < static_cast<int>(cands.size())) {
++                    audit.RecordShadowLabel(ePlayer, SUB_CITY_CITIZENS, govIdx != idx);
++                    NotifyShadowTeacherDecision(ctx, cands.data(), static_cast<int>(cands.size()), govIdx);
++                }
++            } else {
++                idx = empire_detail::path2_macro::SelectCityCitizensCandidate(
++                    kPlayer, pCity, summary, buildingSettler, underThreat, sciSpecSlots, cands);
++                if (idx < 0) {
++                    const DecisionContext ctx = empire_detail::BuildEmpireContext(
++                        kPlayer, SUB_CITY_CITIZENS, pCity->GetID(), &summary);
++                    idx = brain.SelectCandidate(ctx, cands);
++                }
+             }
+             if (idx < 0 || idx >= static_cast<int>(cands.size())) idx = 0;
+             const bool bExplicitStaffSci = (cands[static_cast<size_t>(idx)].id == 99);
+-            const bool bCleanSpecV7 = empire_detail::path2_macro::IsCleanSpecV7(CivFC::path2::GetMacroMode());
++            const bool bCleanSpecV7 = !CivFC::path2::IsShadowLabelMode() &&
++                                      empire_detail::path2_macro::IsCleanSpecV7(CivFC::path2::GetMacroMode());
++            const bool bSafeNoSciV9 = !CivFC::path2::IsShadowLabelMode() &&
++                                      empire_detail::path2_macro::IsSafeNoSciFocusV9(CivFC::path2::GetMacroMode());
+             bool bV7NeedTechs = true;
+             bool bV7HasRocketry = false;
+             bool bV7BuildingSpace = false;
+             CityAIFocusTypes eChosenFocus = bExplicitStaffSci
+                 ? CITY_AI_FOCUS_TYPE_SCIENCE
+                 : static_cast<CityAIFocusTypes>(cands[static_cast<size_t>(idx)].id);
+-            if (bCleanSpecV7) {
++            if (bCleanSpecV7 || bSafeNoSciV9) {
+                 const empire_detail::path2_macro::MacroInfoCache& info7 = empire_detail::path2_macro::GetInfo();
+                 const CvTeamTechs* pTT7 = GET_TEAM(kPlayer.getTeam()).GetTeamTechs();
+                 bV7NeedTechs = empire_detail::path2_space::NeedsAnySpaceTech(pTT7);
+@@ -5406,17 +5474,32 @@
+                 } else if (bExplicitStaffSci && pCity->GetCityBuildings() != NULL) {
+                     // Explicitly staff open Scientist specialist slots (University / Public School / Research Lab)
+                     // Batch with YIELD_UPDATE_LOCAL inside the loop and emit a single global yield sync per city.
+-                    const int nB = GC.getNumBuildingInfos();
+-                    for (int b = 0; b < nB; ++b) {
+-                        const BuildingTypes eB = static_cast<BuildingTypes>(b);
+-                        if (pCity->GetCityBuildings()->GetNumBuilding(eB) <= 0) continue;
+-                        const CvBuildingEntry* pkB = GC.getBuildingInfo(eB);
+-                        if (pkB == NULL || pkB->GetSpecialistCount() <= 0) continue;
+-                        if (pkB->GetYieldChange(YIELD_SCIENCE) > 0 || pkB->GetYieldModifier(YIELD_SCIENCE) > 0 ||
+-                            pkB->GetYieldChangePerPop(YIELD_SCIENCE) > 0) {
+-                            while (pCitizens->IsCanAddSpecialistToBuilding(eB)) {
+-                                pCitizens->DoAddSpecialistToBuilding(eB, true, CvCity::YIELD_UPDATE_LOCAL);
+-                                bNeedsGlobalYieldSync = true;
++                    const bool skipForSpaceProd = (bSafeNoSciV9 && !bV7NeedTechs && bV7HasRocketry);
++                    if (!skipForSpaceProd) {
++                        const int nB = GC.getNumBuildingInfos();
++                        const int nSp = GC.getNumSpecialistInfos();
++                        for (int b = 0; b < nB; ++b) {
++                            const BuildingTypes eB = static_cast<BuildingTypes>(b);
++                            if (pCity->GetCityBuildings()->GetNumBuilding(eB) <= 0) continue;
++                            const CvBuildingEntry* pkB = GC.getBuildingInfo(eB);
++                            if (pkB == NULL || pkB->GetSpecialistCount() <= 0) continue;
++                            bool isSciBuilding = false;
++                            if (bSafeNoSciV9) {
++                                const int spIdx = pkB->GetSpecialistType();
++                                const CvSpecialistInfo* pkSp = (spIdx >= 0 && spIdx < nSp)
++                                                                   ? GC.getSpecialistInfo(static_cast<SpecialistTypes>(spIdx))
++                                                                   : NULL;
++                                isSciBuilding = (pkSp != NULL && pkSp->getYieldChange(YIELD_SCIENCE) > 0);
++                            } else {
++                                isSciBuilding = (pkB->GetYieldChange(YIELD_SCIENCE) > 0 ||
++                                                 pkB->GetYieldModifier(YIELD_SCIENCE) > 0 ||
++                                                 pkB->GetYieldChangePerPop(YIELD_SCIENCE) > 0);
++                            }
++                            if (isSciBuilding) {
++                                while (pCitizens->IsCanAddSpecialistToBuilding(eB)) {
++                                    pCitizens->DoAddSpecialistToBuilding(eB, true, CvCity::YIELD_UPDATE_LOCAL);
++                                    bNeedsGlobalYieldSync = true;
++                                }
+                             }
+                         }
+                     }
+@@ -5802,17 +5885,31 @@
+ 
+         if (cands.size() <= 1) continue;
+ 
+-        int idx = empire_detail::path2_macro::SelectPurchaseCandidate(
+-            kPlayer, ePurchaseYield, budget, summary, cands);
+-        if (idx < 0) {
+-            idx = empire_detail::path2_space::SelectPurchaseCandidate(
+-                kPlayer, ePurchaseYield, budget, summary, cands);
+-        }
+-        if (idx < 0) {
++        int idx = -1;
++        if (CivFC::path2::IsShadowLabelMode()) {
+             empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX, SUB_CITY_PURCHASE, turn, static_cast<int>(ePlayer));
++            const int govIdx = empire_detail::path2_macro::SelectPurchaseCandidate(
++                kPlayer, ePurchaseYield, budget, summary, cands);
+             const DecisionContext ctx = empire_detail::BuildEmpireContext(
+                 kPlayer, SUB_CITY_PURCHASE, static_cast<int>(ePurchaseYield), &summary);
+             idx = brain.SelectCandidate(ctx, cands);
++            if (govIdx >= 0 && govIdx < static_cast<int>(cands.size())) {
++                audit.RecordShadowLabel(ePlayer, SUB_CITY_PURCHASE, govIdx != idx);
++                NotifyShadowTeacherDecision(ctx, cands.data(), static_cast<int>(cands.size()), govIdx);
++            }
++        } else {
++            idx = empire_detail::path2_macro::SelectPurchaseCandidate(
++                kPlayer, ePurchaseYield, budget, summary, cands);
++            if (idx < 0) {
++                idx = empire_detail::path2_space::SelectPurchaseCandidate(
++                    kPlayer, ePurchaseYield, budget, summary, cands);
++            }
++            if (idx < 0) {
++                empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX, SUB_CITY_PURCHASE, turn, static_cast<int>(ePlayer));
++                const DecisionContext ctx = empire_detail::BuildEmpireContext(
++                    kPlayer, SUB_CITY_PURCHASE, static_cast<int>(ePurchaseYield), &summary);
++                idx = brain.SelectCandidate(ctx, cands);
++            }
+         }
+         if (idx < 0 || idx >= static_cast<int>(cands.size())) idx = 0;
+         const Candidate& chosen = cands[static_cast<size_t>(idx)];
+@@ -6024,11 +6121,23 @@
+                     kPlayer.SetNumFreeTechs(kPlayer.GetNumFreeTechs() + 1);
+                 }
+ 
+-                int idx = empire_detail::path2_macro::SelectIdeologyCandidate(cands);
+-                if (idx < 0) {
++                int idx = -1;
++                if (CivFC::path2::IsShadowLabelMode()) {
++                    const int govIdx = empire_detail::path2_macro::SelectIdeologyCandidate(cands);
+                     const DecisionContext ctx = empire_detail::BuildEmpireContext(
+                         kPlayer, SUB_POLICY_CIVICS, 1, &summary);
+                     idx = brain.SelectCandidate(ctx, cands);
++                    if (govIdx >= 0 && govIdx < static_cast<int>(cands.size())) {
++                        audit.RecordShadowLabel(ePlayer, SUB_POLICY_CIVICS, govIdx != idx);
++                        NotifyShadowTeacherDecision(ctx, cands.data(), static_cast<int>(cands.size()), govIdx);
++                    }
++                } else {
++                    idx = empire_detail::path2_macro::SelectIdeologyCandidate(cands);
++                    if (idx < 0) {
++                        const DecisionContext ctx = empire_detail::BuildEmpireContext(
++                            kPlayer, SUB_POLICY_CIVICS, 1, &summary);
++                        idx = brain.SelectCandidate(ctx, cands);
++                    }
+                 }
+                 if (idx < 0 || idx >= static_cast<int>(cands.size())) idx = 0;
+                 const PolicyBranchTypes eChosen = static_cast<PolicyBranchTypes>(cands[static_cast<size_t>(idx)].id);
+@@ -6224,12 +6333,25 @@
+                 break;
+             }
+ 
+-            int idx = empire_detail::path2_macro::SelectPolicyCandidate(kPlayer, cands);
+-            if (idx < 0) {
++            int idx = -1;
++            if (CivFC::path2::IsShadowLabelMode()) {
+                 empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX, SUB_POLICY_CIVICS, turn, static_cast<int>(ePlayer));
++                const int govIdx = empire_detail::path2_macro::SelectPolicyCandidate(kPlayer, cands);
+                 const DecisionContext ctx = empire_detail::BuildEmpireContext(
+                     kPlayer, SUB_POLICY_CIVICS, policyGuard, &summary);
+                 idx = brain.SelectCandidate(ctx, cands);
++                if (govIdx >= 0 && govIdx < static_cast<int>(cands.size())) {
++                    audit.RecordShadowLabel(ePlayer, SUB_POLICY_CIVICS, govIdx != idx);
++                    NotifyShadowTeacherDecision(ctx, cands.data(), static_cast<int>(cands.size()), govIdx);
++                }
++            } else {
++                idx = empire_detail::path2_macro::SelectPolicyCandidate(kPlayer, cands);
++                if (idx < 0) {
++                    empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX, SUB_POLICY_CIVICS, turn, static_cast<int>(ePlayer));
++                    const DecisionContext ctx = empire_detail::BuildEmpireContext(
++                        kPlayer, SUB_POLICY_CIVICS, policyGuard, &summary);
++                    idx = brain.SelectCandidate(ctx, cands);
++                }
+             }
+             if (idx < 0 || idx >= static_cast<int>(cands.size())) idx = 0;
+             const Candidate& chosen = cands[static_cast<size_t>(idx)];
+@@ -6634,12 +6756,25 @@
+         }
+ 
+         if (!cands.empty()) {
+-            int idx = empire_detail::path2_macro::SelectTradeRouteCandidate(kPlayer, summary, cands);
+-            if (idx < 0) {
++            int idx = -1;
++            if (CivFC::path2::IsShadowLabelMode()) {
+                 empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX, SUB_TRADE_ROUTE, turn, static_cast<int>(ePlayer));
++                const int govIdx = empire_detail::path2_macro::SelectTradeRouteCandidate(kPlayer, summary, cands);
+                 const DecisionContext ctx = empire_detail::BuildEmpireContext(
+                     kPlayer, SUB_TRADE_ROUTE, pUnit->GetID(), &summary);
+                 idx = brain.SelectCandidate(ctx, cands);
++                if (govIdx >= 0 && govIdx < static_cast<int>(cands.size())) {
++                    audit.RecordShadowLabel(ePlayer, SUB_TRADE_ROUTE, govIdx != idx);
++                    NotifyShadowTeacherDecision(ctx, cands.data(), static_cast<int>(cands.size()), govIdx);
++                }
++            } else {
++                idx = empire_detail::path2_macro::SelectTradeRouteCandidate(kPlayer, summary, cands);
++                if (idx < 0) {
++                    empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX, SUB_TRADE_ROUTE, turn, static_cast<int>(ePlayer));
++                    const DecisionContext ctx = empire_detail::BuildEmpireContext(
++                        kPlayer, SUB_TRADE_ROUTE, pUnit->GetID(), &summary);
++                    idx = brain.SelectCandidate(ctx, cands);
++                }
+             }
+             if (idx < 0 || idx >= static_cast<int>(cands.size())) idx = 0;
+             const Candidate& chosen = cands[static_cast<size_t>(idx)];
+@@ -6649,10 +6784,16 @@
+                 if (chosen.sub_id < 0) {
+                     const bool ok = pUnit->changeTradeUnitHomeCity(chosen.x, chosen.y);
+                     audit.RecordOrderExecution(ePlayer, SUB_TRADE_ROUTE, "Empire::RelocateTradeUnit", ok, turn);
++                    if (ok) audit.RecordTradeAction(ePlayer, 3);
+                 } else {
+                     const TradeConnectionType eChosenType = static_cast<TradeConnectionType>(chosen.sub_id);
+                     const bool ok = pUnit->makeTradeRoute(chosen.x, chosen.y, eChosenType);
+                     audit.RecordOrderExecution(ePlayer, SUB_TRADE_ROUTE, "Empire::CreateTradeRoute", ok, turn);
++                    if (ok) {
++                        const int trKind = (eChosenType == TRADE_CONNECTION_FOOD) ? 0
++                                         : (eChosenType == TRADE_CONNECTION_PRODUCTION ? 1 : 2);
++                        audit.RecordTradeAction(ePlayer, trKind);
++                    }
+                 }
+             }
+         }
+diff -ru runs/stage3_path2_arch_v8/staged_headers/CivFullControlPlayer.h runs/stage3_path2_arch_v9/staged_headers/CivFullControlPlayer.h
+--- runs/stage3_path2_arch_v8/staged_headers/CivFullControlPlayer.h	2026-12-11 20:12:55.476739297 +0000
++++ runs/stage3_path2_arch_v9/staged_headers/CivFullControlPlayer.h	2026-12-11 21:09:12.573027653 +0000
+@@ -154,11 +154,24 @@
+     }
+ }
+ 
++inline void OnShadowTeacherRecordBridge(const DecisionContext& ctx,
++                                        const Candidate* cands,
++                                        int num_cands,
++                                        int teacher_idx) {
++    if (ctx.seat != 0) return;
++    CivFCNet::FullControlNetRuntime& rt = CivFCNet::FullControlNetRuntime::Instance();
++    const CivFCNet::WorldEncodeCache& cache = rt.SeatCache(ctx.seat);
++    CivFCNet::FullControlNetRuntime::RecordTeacherDecisionToFCT1(
++        cache, ctx.turn, ctx.seat, ctx.sub, ctx.actor_id,
++        ctx.empire_feat, cands, num_cands, teacher_idx);
++}
++
+ inline void RefreshWorldSnapshotAndEncode(CvPlayer& kPlayer, bool isNewTurn, bool forceExtract) {
+     static bool s_cacheHooksWired = false;
+     if (!s_cacheHooksWired) {
+         RegisterWorldCacheHooks(&OnWorldUnitMovedBridge, &OnWorldEntityDeadBridge);
+         RegisterWorldCombatHook(&OnWorldCombatResolvedBridge);
++        RegisterShadowTeacherHook(&OnShadowTeacherRecordBridge);
+         s_cacheHooksWired = true;
+     }
+     CivFCNet::FullControlNetRuntime& rt = CivFCNet::FullControlNetRuntime::Instance();
+diff -ru runs/stage3_path2_arch_v8/staged_headers/CivFullControlUnits.h runs/stage3_path2_arch_v9/staged_headers/CivFullControlUnits.h
+--- runs/stage3_path2_arch_v8/staged_headers/CivFullControlUnits.h	2026-12-11 20:12:55.477023035 +0000
++++ runs/stage3_path2_arch_v9/staged_headers/CivFullControlUnits.h	2026-12-11 21:09:12.608031832 +0000
+@@ -4769,13 +4769,24 @@
+                 cands.push_back(cSkip);
+             }
+ 
+-            int chosenIdx = empire_detail::path2_macro::SelectGreatPeopleCandidate(kPlayer, pUnit, cands);
+-            if (chosenIdx < 0) {
+-                chosenIdx = empire_detail::path2_space::SelectGreatPeopleCandidate(kPlayer, pUnit, cands);
+-            }
+-            if (chosenIdx < 0) {
++            int chosenIdx = -1;
++            if (CivFC::path2::IsShadowLabelMode()) {
++                const int govIdx = empire_detail::path2_macro::SelectGreatPeopleCandidate(kPlayer, pUnit, cands);
+                 DecisionContext ctx = UnitsDetail::MakeContext(kPlayer, SUB_GREAT_PEOPLE, uid, empireFeat);
+                 chosenIdx = brain.SelectCandidate(ctx, cands);
++                if (govIdx >= 0 && govIdx < static_cast<int>(cands.size())) {
++                    audit.RecordShadowLabel(ePlayer, SUB_GREAT_PEOPLE, govIdx != chosenIdx);
++                    NotifyShadowTeacherDecision(ctx, cands.data(), static_cast<int>(cands.size()), govIdx);
++                }
++            } else {
++                chosenIdx = empire_detail::path2_macro::SelectGreatPeopleCandidate(kPlayer, pUnit, cands);
++                if (chosenIdx < 0) {
++                    chosenIdx = empire_detail::path2_space::SelectGreatPeopleCandidate(kPlayer, pUnit, cands);
++                }
++                if (chosenIdx < 0) {
++                    DecisionContext ctx = UnitsDetail::MakeContext(kPlayer, SUB_GREAT_PEOPLE, uid, empireFeat);
++                    chosenIdx = brain.SelectCandidate(ctx, cands);
++                }
+             }
+             const int safeIdx = (chosenIdx >= 0 && chosenIdx < static_cast<int>(cands.size())) ? chosenIdx : 0;
+             const Candidate& chosen = cands[static_cast<size_t>(safeIdx)];
