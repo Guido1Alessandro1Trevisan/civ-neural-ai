@@ -1056,14 +1056,23 @@ def cpp_fct1_files_to_bc_dataset(
 # Live C++ <-> Python FCT1 Log-Prob Parity Verifier
 # ============================================================================
 
-def _cpp_exact_chosen_log_prob(logits_1d: np.ndarray, chosen_idx: int, temperature: float = 1.0) -> float:
-    """Replicate `CivFullControlCore.h` exact float64 softmax + clamped log_prob."""
+def _cpp_exact_chosen_log_prob(
+    logits_1d: np.ndarray,
+    chosen_idx: int,
+    temperature: float = 1.0,
+    *,
+    macro_eps: float = 0.0,
+) -> float:
+    """Replicate `CivFullControlCore.h` exact float64 softmax (+ optional uniform macro-eps mix) + clamped log_prob."""
     scores = np.asarray(logits_1d, dtype=np.float64)
     inv_temp = (1.0 / float(temperature)) if float(temperature) > 0.0 else 1.0
     z = (scores - float(np.max(scores))) * inv_temp
     z = np.clip(z, -60.0, 0.0)
     exps = np.exp(z)
     probs = exps / max(float(np.sum(exps)), 1e-30)
+    eps = max(0.0, min(0.25, float(macro_eps or 0.0)))
+    if eps > 0.0 and float(temperature) > 0.0 and len(probs) > 1:
+        probs = (1.0 - eps) * probs + (eps / float(len(probs)))
     chosen_p = float(probs[int(chosen_idx)])
     return float(math.log(chosen_p if chosen_p > 1e-12 else 1e-12))
 
@@ -1075,6 +1084,7 @@ def verify_live_fct1_logprob_parity(
     max_decisions: int = 200,
     *,
     temperature: float = 1.0,
+    macro_eps: float = 0.0,
     device: Union[str, torch.device] = "cpu",
 ) -> Dict[str, Any]:
     """Replay recorded world epochs + decisions from a C++ `.fct1` file through Python `model`
@@ -1114,7 +1124,8 @@ def verify_live_fct1_logprob_parity(
             wf_t, wt_t, wm_t, wqr_t, wrel_t, mem_prev=mem_tracked, map_w=eff_map_w
         )
 
-        # Resolve mem_prev vs mem_next unambiguously when world frame includes (mem, plan_probs)
+        # Resolve mem_prev vs mem_next and committed plan_probs (CIV5_FC_V24_PLAN_PERSIST=1)
+        # unambiguously when world frame includes (mem, plan_probs).
         used_mem_prev = mem_tracked
         if w.has_mem_plan and w.mem is not None and w.plan_probs is not None:
             rec_plan = torch.from_numpy(w.plan_probs).unsqueeze(0).to(dev)
@@ -1129,6 +1140,26 @@ def verify_live_fct1_logprob_parity(
                 if plan_err_alt < plan_err_tracked:
                     H_world, mem_next, plan_probs = H_alt, mem_next_alt, plan_alt
                     used_mem_prev = rec_mem
+                    plan_err_tracked = plan_err_alt
+                # Under CIV5_FC_V24_PLAN_PERSIST=1, C++ feeds the committed multi-turn plan_probs
+                # into the [PLAN] token while recording that exact committed vector in w.plan_probs
+                # and exact pre-GRU cache.mem_prev_used in w.mem (Bug #71).
+                if plan_err_tracked > 5e-4:
+                    try:
+                        H_ov, mem_next_ov, plan_ov = model.encode_world(
+                            wf_t,
+                            wt_t,
+                            wm_t,
+                            wqr_t,
+                            wrel_t,
+                            mem_prev=rec_mem,
+                            map_w=eff_map_w,
+                            plan_probs_override=rec_plan,
+                        )
+                        H_world, mem_next, plan_probs = H_ov, mem_next_ov, plan_ov
+                        used_mem_prev = rec_mem
+                    except TypeError:
+                        pass
 
             # Decide whether C++ called EncodeWorld with update_turn_mem=true or false,
             # while keeping full FP32 `mem_next` / `used_mem_prev` to avoid FP16 drift across turns!
@@ -1205,7 +1236,13 @@ def verify_live_fct1_logprob_parity(
                 map_w=w.effective_map_w,
             )
             logits_np = logits[0].detach().cpu().numpy()
-            py_lp = _cpp_exact_chosen_log_prob(logits_np, dec.chosen_idx, temperature=temperature)
+            eff_macro_eps = float(macro_eps) if int(dec.sub_id) in (0, 1, 3) else 0.0
+            py_lp = _cpp_exact_chosen_log_prob(
+                logits_np,
+                dec.chosen_idx,
+                temperature=temperature,
+                macro_eps=eff_macro_eps,
+            )
             diff = abs(py_lp - float(dec.log_prob))
             diffs.append(diff)
             if diff > worst_diff:

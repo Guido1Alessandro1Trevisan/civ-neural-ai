@@ -5375,6 +5375,7 @@ def build_remote_collect_batch_command(
     engine_profile: str = DEFAULT_ENGINE_PROFILE,
     db_path: str = DEFAULT_DB,
     lua_path: str = DEFAULT_LUA,
+    macro_eps: float = 0.0,
     save_sample_fct1: bool = False,
 ) -> str:
     """Build remote SSH shell command invoking `fc_online_actor_worker.py --mode collect-batch`."""
@@ -5384,6 +5385,8 @@ def build_remote_collect_batch_command(
     eng_env = build_engine_actor_env(prof, db_path=db_path, lua_path=lua_path)
     eng_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in eng_env.items())
     sample_flag = " --save-sample-fct1" if save_sample_fct1 else ""
+    eff_macro_eps = max(0.0, min(0.25, float(macro_eps or 0.0)))
+    macro_eps_flag = f" --macro-eps {eff_macro_eps:.4g}" if eff_macro_eps > 0.0 else ""
     return (
         f"mkdir -p {shlex.quote(out_dir)} && "
         f"{mimalloc_shell_prefix()} && "
@@ -5412,6 +5415,7 @@ def build_remote_collect_batch_command(
         f"--micro-keep-prob {float(eff_m_keep):.6g} "
         f"--iteration {int(iteration)} "
         f"--vm-index {int(vm_index)}"
+        f"{macro_eps_flag}"
         f"{sample_flag}"
     )
 
@@ -5443,6 +5447,7 @@ def build_remote_stream_actor_command(
     max_policy_lag: int = DEFAULT_MAX_POLICY_LAG,
     scenario_bank_dir: str = "",
     scenario_share: float = 0.0,
+    macro_eps: float = 0.0,
     save_sample_fct1: bool = False,
 ) -> str:
     """Build detached `nohup` SSH command launching persistent `fc_online_actor_worker.py --mode stream`."""
@@ -5452,6 +5457,8 @@ def build_remote_stream_actor_command(
     eng_env = build_engine_actor_env(prof, db_path=db_path, lua_path=lua_path)
     eng_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in eng_env.items())
     sample_flag = " --save-sample-fct1" if save_sample_fct1 else ""
+    eff_macro_eps = max(0.0, min(0.25, float(macro_eps or 0.0)))
+    macro_eps_flag = f" --macro-eps {eff_macro_eps:.4g}" if eff_macro_eps > 0.0 else ""
     scen_flag = (
         f" --scenario-bank-dir {shlex.quote(str(scenario_bank_dir))} --scenario-share {float(scenario_share):.4g}"
         if (str(scenario_bank_dir or "").strip() and float(scenario_share or 0.0) > 0.0)
@@ -5494,6 +5501,7 @@ def build_remote_stream_actor_command(
         f"--flush-sec {float(flush_sec):.6g} "
         f"--max-policy-lag {int(max_policy_lag)}"
         f"{scen_flag}"
+        f"{macro_eps_flag}"
         f"{sample_flag} "
         f"</dev/null >>{shlex.quote(log_path)} 2>&1 & "
         f'pid=$!; echo "$pid" > {shlex.quote(pid_path)}; sleep 0.3; kill -0 "$pid" && echo "$pid"'
@@ -5611,6 +5619,7 @@ class OnlineRLConfig:
     micro_keep_prob: Optional[float] = None
     scenario_bank_dir: str = ""
     scenario_share: float = 0.0
+    macro_eps: float = 0.0
 
     def __post_init__(self) -> None:
         if self.mode not in VALID_MODES:
@@ -7039,6 +7048,7 @@ class OnlineRLLineage:
                     stop_file=paths["stop_file"],
                     scenario_bank_dir=rem_scen_dir,
                     scenario_share=float(self.config.scenario_share or 0.0),
+                    macro_eps=float(self.config.macro_eps or 0.0),
                     worker_cap=worker_cap,
                     mix_spec_json=mix_spec_json,
                     lineage_id=self.config.lineage_id,
@@ -8598,6 +8608,7 @@ class OnlineRLLineage:
                 unit_keep_prob=self.config.unit_keep_prob,
                 micro_keep_prob=self.config.micro_keep_prob,
                 engine_profile=self.config.engine_profile,
+                macro_eps=float(self.config.macro_eps or 0.0),
                 save_sample_fct1=bool(want_vgs_sample and vm_idx == 0),
             )
             ssh_cmd = [*_ssh_base(ip), remote_cmd]
@@ -10571,6 +10582,12 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         default=0.0,
         help="Fraction of CRN seed groups drawn from --scenario-bank-dir (0.0..0.95, default 0.0)",
     )
+    parser.add_argument(
+        "--macro-eps",
+        type=float,
+        default=0.0,
+        help="Optional logged uniform legal-action exploration mix on SUB 0/1/3 via CIV5_FC_MACRO_EPS (0.0..0.25, default 0.0; pair with --loss cispo)",
+    )
 
 
 def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
@@ -10645,6 +10662,7 @@ def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
         micro_keep_prob=(float(args.micro_keep_prob) if getattr(args, "micro_keep_prob", None) is not None else None),
         scenario_bank_dir=str(getattr(args, "scenario_bank_dir", "") or "").strip(),
         scenario_share=max(0.0, min(0.95, float(getattr(args, "scenario_share", 0.0) or 0.0))),
+        macro_eps=max(0.0, min(0.25, float(getattr(args, "macro_eps", 0.0) or 0.0))),
     )
 
 

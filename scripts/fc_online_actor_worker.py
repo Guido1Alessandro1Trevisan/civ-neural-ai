@@ -2110,6 +2110,7 @@ def build_jobs_from_mix_spec(
     turns: int = 360,
     temp: float = 0.25,
     temp_schedule: Optional[Sequence[float]] = None,
+    macro_eps: float = 0.0,
     scenario_entries: Optional[Sequence[Mapping[str, Any]]] = None,
     scenario_share: float = 0.0,
     scenario_cursor: int = 0,
@@ -2304,6 +2305,7 @@ def build_jobs_from_mix_spec(
                 "peaceful_anchor": bool(is_anchor),
                 "turns": job_turns,
                 "temp": float(eff_t),
+                "macro_eps": max(0.0, min(0.25, float(macro_eps or 0.0))),
                 "fc_seed": int(fc_seed),
                 "episode_id": int(ep_id),
                 "is_scenario": bool(is_scen),
@@ -2573,6 +2575,9 @@ def run_one_game_job(
                 "CIV5_FC_FCT1_PATH": str(fct1),
             }
         )
+        job_macro_eps = max(0.0, min(0.25, float(job.get("macro_eps", 0.0) or 0.0)))
+        if job_macro_eps > 0.0:
+            env["CIV5_FC_MACRO_EPS"] = f"{job_macro_eps:.4f}"
         if str(job["opp_handicap"]) != "HANDICAP_PRINCE":
             env["CIV5_VARIANT_MASK"] = "1"
             env["CIV5_NN_OPPONENT_HANDICAP"] = str(job["opp_handicap"])
@@ -3446,6 +3451,7 @@ def run_streaming_actor(
     turns: int = 360,
     temp: float = 0.25,
     temp_schedule: Optional[Sequence[float]] = None,
+    macro_eps: float = 0.0,
     gamma_turn: float = DEFAULT_GAMMA_TURN,
     unit_keep_prob: Optional[float] = None,
     micro_keep_prob: Optional[float] = None,
@@ -3660,6 +3666,7 @@ def run_streaming_actor(
             turns=int(turns),
             temp=float(temp),
             temp_schedule=temp_schedule,
+            macro_eps=float(macro_eps or 0.0),
             scenario_entries=scenario_entries if req_scen_share > 0.0 else None,
             scenario_share=req_scen_share,
             scenario_cursor=scenario_cursor,
@@ -4134,6 +4141,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--turns", type=int, default=360)
     ap.add_argument("--temp", type=float, default=0.25)
     ap.add_argument("--temp-schedule", default="0.15,0.22,0.28,0.35")
+    ap.add_argument(
+        "--macro-eps",
+        type=float,
+        default=0.0,
+        help="Optional logged uniform legal-action exploration mix on SUB 0/1/3 via CIV5_FC_MACRO_EPS (0.0..0.25, default 0.0)",
+    )
     ap.add_argument("--gamma-turn", type=float, default=DEFAULT_GAMMA_TURN)
     ap.add_argument(
         "--unit-keep-prob",
@@ -4198,6 +4211,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             turns=int(args.turns),
             temp=float(args.temp),
             temp_schedule=temp_sched,
+            macro_eps=max(0.0, min(0.25, float(getattr(args, "macro_eps", 0.0) or 0.0))),
             gamma_turn=float(args.gamma_turn),
             unit_keep_prob=float(eff_unit_keep),
             micro_keep_prob=float(eff_micro_keep),
@@ -4230,6 +4244,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         turns=int(args.turns),
         temp=float(args.temp),
         temp_schedule=temp_sched,
+        macro_eps=max(0.0, min(0.25, float(getattr(args, "macro_eps", 0.0) or 0.0))),
     )
 
     out_dir = Path(args.out_dir)
