@@ -338,6 +338,10 @@ def run_one_rollout_custom(
         end_turn = int(s_info.get("end_turn", 0) or 0)
         apollo, ss_added, t200_sci = h10.extract_space_and_science(s_info, e_info)
         cl_turn = h10.first_capital_loss_turn(ev, seat=0)
+        official_win, _ = h10.seat_official_win(e_info, s_info, seat=0)
+        victory_type = e_info.get("victory_type") if e_info.get("official_ended") else (
+            "TIME" if end_turn >= 330 else "OFFICIAL"
+        )
 
         bc_rows: List[Dict[str, Any]] = []
         if (record_bc or replay_line) and bc_p.is_file():
@@ -383,7 +387,8 @@ def run_one_rollout_custom(
             "seed": int(seed),
             "map": str(map_name),
             "end_turn": end_turn,
-            "official_win": h10.seat_official_win(e_info, s_info, seat=0)[0],
+            "official_win": official_win,
+            "official_outcome": (1 if victory_type == "TIME" else 2) if official_win else (0 if term_alive else -1),
             "cap_lost": cap_lost,
             "cap_loss_turn": cl_turn,
             "cities_lost": cities_lost,
@@ -751,17 +756,27 @@ def run_worker(args: argparse.Namespace) -> None:
                 rec_imp["ret"] = 0.0
                 rec_imp["diff_id"] = 1
                 rec_imp["behavior_temp"] = 1.0
-                rec_imp["cap_risk_20t_label"] = float(1.0 if best_r["cap_lost"] else 0.0)
-                rec_imp["cap_risk_20t_valid"] = True
                 rec_imp["cf_score"] = float(delta_score)
                 rec_imp["cf_group_id"] = int(sd)
-                rec_imp["official_outcome"] = 1
                 rec_imp["decision_id"] = int(ep_id * 100 + 1)
-                cf_improved_recs.append(rec_imp)
 
                 rec_ctrl = dict(rec_imp)
                 rec_ctrl["chosen_idx"] = int(ch)
                 rec_ctrl["cf_score"] = 0.0
+                for record, rollout in ((rec_imp, best_r), (rec_ctrl, ch_res)):
+                    capture_turn = rollout["cap_loss_turn"]
+                    observed_turn = int(rollout["end_turn"])
+                    if capture_turn is None and rollout["cap_lost"]:
+                        observed_turn = int(dec["turn"])
+                    labels, valid = worker_mod.compute_capital_captured_within_20t_labels(
+                        [int(dec["turn"])],
+                        max_observed_turn=observed_turn,
+                        capital_capture_turns=[capture_turn] if capture_turn is not None else [],
+                    )
+                    record["cap_risk_20t_label"] = float(labels[0])
+                    record["cap_risk_20t_valid"] = bool(valid[0])
+                    record["official_outcome"] = int(rollout["official_outcome"])
+                cf_improved_recs.append(rec_imp)
                 cf_ctrl_recs.append(rec_ctrl)
 
         if cf_improved_recs:

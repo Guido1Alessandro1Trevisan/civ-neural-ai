@@ -246,6 +246,8 @@ def test_worker_requires_parent_parity_and_every_fresh_retest(tmp_path, monkeypa
     monkeypatch.setattr(t2.worker_mod, "_discover_lua_flags", lambda *args: [])
     monkeypatch.setattr(t2.h10, "build_arm_env", lambda *args, **kwargs: {})
     monkeypatch.setattr(t2, "select_decisions_for_search", lambda *args, **kwargs: [0])
+    exports = {}
+    monkeypatch.setattr(t2.worker_mod, "pack_31key_batch_npz", lambda rows, path, **kw: exports.update({path.name: rows}))
 
     def exercise(name, *, parent_matches, retests_complete):
         def rollout(*, replay_line=None, reseed=False, seed, turns, **kwargs):
@@ -255,7 +257,9 @@ def test_worker_requires_parent_parity_and_every_fresh_retest(tmp_path, monkeypa
             return {
                 "ok": not (reseed and seed == 200129 and alt and not retests_complete),
                 "cp_leak": 0, "cap_lost": False, "cities_lost": 0, "kills_total": kills,
-                "losses_total": 0, "net_kd": kills, "bc_rows": [decision], "recs": [],
+                "losses_total": 0, "net_kd": kills, "bc_rows": [decision],
+                "recs": [{"turn": 61, "sub_id": 11, "chosen_idx": 0}],
+                "cap_loss_turn": None, "end_turn": 60 + turns, "official_outcome": 0,
             }
 
         monkeypatch.setattr(t2, "run_one_rollout_custom", rollout)
@@ -273,4 +277,10 @@ def test_worker_requires_parent_parity_and_every_fresh_retest(tmp_path, monkeypa
     assert incomplete["valid_retest_pairs"] == 1
     assert not incomplete["retest_confirmed"]
     assert not incomplete["strict_improved"]
+    assert not exports
     assert exercise("complete", parent_matches=True, retests_complete=True)["strict_improved"]
+    assert set(exports) == {"shard_00_cf_improved.npz", "shard_00_cf_ctrl.npz"}
+    for (row,) in exports.values():
+        assert row["cap_risk_20t_label"] == -1.0
+        assert row["cap_risk_20t_valid"] is False
+        assert row["official_outcome"] == 0
