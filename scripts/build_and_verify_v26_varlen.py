@@ -374,13 +374,10 @@ if player_ai_cpp.is_file():
             "Failed wiring CivFC::RunFullControlConquerCity in CvPlayerAI::AI_conquerCity"
         )
 
-# Rebuild stale precompiled headers if system headers (e.g. /usr/include/stdlib.h) were updated
-stdlib_h = Path("/usr/include/stdlib.h")
-if stdlib_h.is_file():
-    stdlib_mt = stdlib_h.stat().st_mtime
-    for pch in bld.rglob("*.pch"):
-        if pch.stat().st_mtime < stdlib_mt:
-            pch.unlink()
+# Always remove precompiled headers before incremental build (disk/snapshot copies can preserve
+# a stale embedded /usr/include/stdlib.h mtime inside the .pch binary even if .pch fs mtime is newer)
+for pch in bld.rglob("*.pch"):
+    pch.unlink()
 
 t0 = time.monotonic()
 nproc = str(os.cpu_count() or 64)
