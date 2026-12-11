@@ -1,0 +1,40 @@
+--- a/sim/host/main.cpp
++++ b/sim/host/main.cpp
+@@ -726,6 +726,7 @@ int main(int argc, char** argv) {
+         if (i < majors) {
+             CvPreGame::setSlotStatus(p, SS_COMPUTER);
+             CvPreGame::setSlotClaim(p, SLOTCLAIM_ASSIGNED);
+             CvPreGame::setCivilization(p, NO_CIVILIZATION);   // random, resolved by the core
++            CvPreGame::setLeaderHead(p, NO_LEADER);           // Bug #68: clear default LEADER_ALEXANDER (0)
+             const bool is_nn = (nn_mask == -1LL) || (((nn_mask >> i) & 1LL) != 0);
+             CvPreGame::setHandicap(p, (asym_handicap && !is_nn) ? ai_default_handicap : handicap);
+             CvPreGame::setTeamType(p, static_cast<TeamTypes>(i));
+@@ -738,6 +739,26 @@ int main(int argc, char** argv) {
+     CvPreGame::setNumMinorCivs(minors);
+     CvPreGame::setActivePlayer(static_cast<PlayerTypes>(0));
+     CvPreGame::setGameStarted(true);   // the core picks random civs and city-states here
++    // Bug #68 Fix: CvPreGame::setGameStarted(true) assigns random Civilizations for
++    // major slots without setting s_leaderHeads[p], leaving every major player on
++    // index 0 (LEADER_ALEXANDER / TRAIT_CITY_STATE_FRIENDSHIP). Assign each major
++    // slot its canonical LeaderHead from Civilization_Leaders before CvGame::init().
++    if (o.load_save.empty()) {
++        for (int i = 0; i < majors; ++i) {
++            const PlayerTypes p = static_cast<PlayerTypes>(i);
++            const CivilizationTypes eCiv = CvPreGame::civilization(p);
++            CvCivilizationInfo* pCivInfo = (eCiv != NO_CIVILIZATION) ? GC.getCivilizationInfo(eCiv) : NULL;
++            if (pCivInfo != NULL) {
++                for (int iLeader = 0; iLeader < GC.getNumLeaderHeadInfos(); ++iLeader) {
++                    if (pCivInfo->isLeaders(iLeader)) {
++                        const LeaderHeadTypes eLeader = static_cast<LeaderHeadTypes>(iLeader);
++                        CvPreGame::setLeaderHead(p, eLeader);
++                        CvLeaderHeadInfo* pLeaderInfo = GC.getLeaderHeadInfo(eLeader);
++                        std::fprintf(stderr, "[headless] assigned major leader slot=%d civ=%s leader=%s\n",
++                                     i, pCivInfo->GetType(), pLeaderInfo ? pLeaderInfo->GetType() : "UNKNOWN");
++                        break;
++                    }
++                }
++            }
++        }
++    }
+ 
+     // 6. Game and map (or load mid-game snapshot).

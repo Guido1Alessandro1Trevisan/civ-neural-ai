@@ -564,6 +564,26 @@ def test_bug53_build_rejects_binary_without_fcst_host_save_code() -> None:
     assert "assert not missing_host_markers" in build_src
 
 
+def test_bug68_host_leader_assignment_patch_and_gate0_checks() -> None:
+    """Bug #68: host must assign canonical LeaderHead per random civ and Gate 0 must assert leader + TOK_CIV_TRAIT diversity."""
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import build_and_verify_v26_varlen as bv
+
+    assert bv.missing_host_leader_fix_markers(b"\x00no leader fix here\x00") == [
+        "[headless] assigned major leader"
+    ]
+    assert bv.missing_host_leader_fix_markers(b"..[headless] assigned major leader slot=%d..") == []
+    patch_txt = (REPO_ROOT / "cpp/patches/fix_bug68_leader_assignment.diff").read_text(encoding="utf-8")
+    assert "CvPreGame::setLeaderHead(p, NO_LEADER);" in patch_txt
+    assert "pCivInfo->isLeaders(iLeader)" in patch_txt
+    for marker in bv.HOST_LEADER_FIX_MARKERS:
+        assert marker.decode() in patch_txt
+    build_src = (REPO_ROOT / "scripts/build_and_verify_v26_varlen.py").read_text(encoding="utf-8")
+    assert "assert not missing_leader_markers" in build_src
+    assert "bug68_tok_civ_trait_audit" in build_src
+    assert "n_all_alex_trait < len(civ_trait_by_seed)" in build_src
+
+
 def test_bugs61_62_63_64_subiso_delegation_guards_and_macro_plan_tilts() -> None:
     """Bugs #61-#64 + Hypothesis #14 macro-plan logit tilt regression tests."""
     player_src = _strip_cpp_comments(PLAYER_H.read_text(encoding="utf-8"))

@@ -2859,6 +2859,14 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
         )
 
         snaps = s_info["snapshots"]
+        major_civs: Dict[str, str] = {}
+        major_leaders: Dict[str, str] = {}
+        for _ln in out_txt.splitlines():
+            if "[headless] assigned major leader " in _ln:
+                _m = re.search(r"slot=(\d+)\s+civ=(\S+)\s+leader=(\S+)", _ln)
+                if _m:
+                    major_civs[_m.group(1)] = _m.group(2)
+                    major_leaders[_m.group(1)] = _m.group(3)
         row: Dict[str, Any] = {
             "checkpoint": job["checkpoint_label"],
             "arm": job["arm"],
@@ -2871,6 +2879,10 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "map": job["map"],
             "difficulty": job["difficulty"],
             "seat": seat,
+            "seat_civ": major_civs.get(str(seat), ""),
+            "seat_leader": major_leaders.get(str(seat), ""),
+            "major_civs": major_civs,
+            "major_leaders": major_leaders,
             "rc": rc,
             "stderr_tail": (out_txt.strip()[-400:] if rc != 0 else ""),
             "elapsed_s": elapsed_s,

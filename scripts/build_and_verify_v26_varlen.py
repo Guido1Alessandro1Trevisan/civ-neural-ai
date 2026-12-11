@@ -274,10 +274,73 @@ def ensure_build_tree_on_vm(ip: str, vm: str) -> None:
 # cpp/patches/save_fork_host.diff. Bug #53: binary e4e97239e502 was built on a VM whose host source
 # predated that patch, passed Gate 0, and then failed every --load-save with rc=6.
 HOST_SAVE_MARKERS = (b"restored PureCivFormer Full-Control state",)
+# Bug #68: host must assign each major slot its canonical LeaderHead from Civilization_Leaders
+# after CvPreGame::setGameStarted(true), instead of leaving s_leaderHeads[p]=0 (LEADER_ALEXANDER).
+HOST_LEADER_FIX_MARKERS = (b"[headless] assigned major leader",)
 
 
 def missing_host_save_markers(binary_bytes: bytes) -> List[str]:
     return [m.decode() for m in HOST_SAVE_MARKERS if m not in binary_bytes]
+
+
+def missing_host_leader_fix_markers(binary_bytes: bytes) -> List[str]:
+    return [m.decode() for m in HOST_LEADER_FIX_MARKERS if m not in binary_bytes]
+
+
+def _ensure_host_bug68_leader_patch_script() -> str:
+    """Return plain (non-f-string) Python code to idempotently patch host/main.cpp for Bug #68."""
+    return r'''
+host_mains_b68 = [p for p in src.rglob("main.cpp") if p.parent.name == "host"]
+assert host_mains_b68, "Missing host/main.cpp in src-v23-deb12"
+host_main_b68 = host_mains_b68[0]
+hm68 = host_main_b68.read_text(encoding="utf-8", errors="ignore")
+
+if "CvPreGame::setLeaderHead(p, NO_LEADER);" not in hm68:
+    civ_anchor = "CvPreGame::setCivilization(p, NO_CIVILIZATION);   // random, resolved by the core"
+    if civ_anchor not in hm68:
+        civ_anchor = "CvPreGame::setCivilization(p, NO_CIVILIZATION);"
+    assert civ_anchor in hm68, f"Missing setCivilization anchor in {host_main_b68}"
+    hm68 = hm68.replace(
+        civ_anchor,
+        civ_anchor + "\n            CvPreGame::setLeaderHead(p, NO_LEADER);           // Bug #68: clear default LEADER_ALEXANDER (0)",
+        1,
+    )
+
+if "[headless] assigned major leader" not in hm68:
+    gs_anchor = "CvPreGame::setGameStarted(true);   // the core picks random civs and city-states here"
+    if gs_anchor not in hm68:
+        gs_anchor = "CvPreGame::setGameStarted(true);"
+    assert gs_anchor in hm68, f"Missing setGameStarted anchor in {host_main_b68}"
+    leader_assign_block = (
+        "\n    // Bug #68 Fix: assign each major slot its canonical LeaderHead from Civilization_Leaders\n"
+        "    // before CvGame::init() constructs CvPlayer / CvPlayerTraits / AI personalities.\n"
+        "    if (o.load_save.empty()) {\n"
+        "        for (int i = 0; i < majors; ++i) {\n"
+        "            const PlayerTypes p = static_cast<PlayerTypes>(i);\n"
+        "            const CivilizationTypes eCiv = CvPreGame::civilization(p);\n"
+        "            CvCivilizationInfo* pCivInfo = (eCiv != NO_CIVILIZATION) ? GC.getCivilizationInfo(eCiv) : NULL;\n"
+        "            if (pCivInfo != NULL) {\n"
+        "                for (int iLeader = 0; iLeader < GC.getNumLeaderHeadInfos(); ++iLeader) {\n"
+        "                    if (pCivInfo->isLeaders(iLeader)) {\n"
+        "                        const LeaderHeadTypes eLeader = static_cast<LeaderHeadTypes>(iLeader);\n"
+        "                        CvPreGame::setLeaderHead(p, eLeader);\n"
+        "                        CvLeaderHeadInfo* pLeaderInfo = GC.getLeaderHeadInfo(eLeader);\n"
+        "                        std::fprintf(stderr, \"[headless] assigned major leader slot=%d civ=%s leader=%s\\n\",\n"
+        "                                     i, pCivInfo->GetType(), pLeaderInfo ? pLeaderInfo->GetType() : \"UNKNOWN\");\n"
+        "                        break;\n"
+        "                    }\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "    }"
+    )
+    hm68 = hm68.replace(gs_anchor, gs_anchor + leader_assign_block, 1)
+
+host_main_b68.write_text(hm68, encoding="utf-8")
+assert "CvPreGame::setLeaderHead(p, NO_LEADER);" in hm68 and "[headless] assigned major leader" in hm68, (
+    f"host/main.cpp ({host_main_b68}) still lacks Bug #68 leader assignment patch"
+)
+'''
 
 
 def _ensure_host_fcst_patch_script() -> str:
@@ -485,7 +548,10 @@ for hname, want_sha in {header_shas!r}.items():
         assert hashlib.sha256(p.read_bytes()).hexdigest() == want_sha, f"SHA mismatch after syncing {{hname}}"
 
 # Ensure host/main.cpp carries FCST v1/v2 save/load + --reseed code (Bug #53 permanent fix)
-""" + _ensure_host_fcst_patch_script() + f"""
+""" + _ensure_host_fcst_patch_script() + """
+
+# Ensure host/main.cpp assigns canonical LeaderHead per random Civilization (Bug #68 permanent fix)
+""" + _ensure_host_bug68_leader_patch_script() + f"""
 
 # Ensure CvPlayerAI::AI_conquerCity invokes CivFC::RunFullControlConquerCity when full control is active
 player_ai_cpp = src / "cpd/CvGameCoreDLL_Expansion2/CvPlayerAI.cpp"
@@ -561,12 +627,19 @@ print("JSON_BUILD_META:" + json.dumps({{
     target_local_bin.chmod(0o755)
     local_sha = sha256_file(target_local_bin)
     assert local_sha == bld_meta["v26_sha"], f"SHA mismatch: {local_sha} != {bld_meta['v26_sha']}"
-    missing_host_markers = missing_host_save_markers(target_local_bin.read_bytes())
+    target_bin_bytes = target_local_bin.read_bytes()
+    missing_host_markers = missing_host_save_markers(target_bin_bytes)
     assert not missing_host_markers, (
         f"Built binary lacks the FCST save/load host code {missing_host_markers}: the build VM's sim/host/main.cpp "
         "predates cpp/patches/save_fork_host.diff, so this binary cannot restore .Civ5Save scenario banks. "
         "Apply the host patch on the build VM (or build on a VM that has it) and rebuild."
     )
+    missing_leader_markers = missing_host_leader_fix_markers(target_bin_bytes)
+    assert not missing_leader_markers, (
+        f"Built binary lacks Bug #68 host leader assignment code {missing_leader_markers}: "
+        "every major civ would default to LEADER_ALEXANDER (0)."
+    )
+    legacy_v25_3_has_bug68_fix = not missing_host_leader_fix_markers(LOCAL_V25_3_BIN.read_bytes())
     LOCAL_BIN_DIR.mkdir(parents=True, exist_ok=True)
     import shutil as _shutil
     staged_run_bin = LOCAL_BIN_DIR / target_local_bin.name
@@ -656,38 +729,57 @@ def run_one(arm: str, binary: str, varlen: int, record_fct1: bool, seed: int, ma
             rows = list(csv.DictReader(fp))
             if rows:
                 max_turn = max(int(row.get("turn", 0)) for row in rows)
+    assigned_leaders = []
+    for _ln in (r.stderr or "").splitlines():
+        if "[headless] assigned major leader " in _ln:
+            assigned_leaders.append(_ln.split("[headless] assigned major leader ", 1)[1].strip())
     return {{
         "arm": arm, "seed": seed, "map": map_name, "rc": r.returncode, "cp_leak": cp_leak,
         "wall_s": round(wall_s, 3), "max_turn": max_turn, "ms_per_turn": round(1000.0 * wall_s / max(1, max_turn), 2),
         "summary_sha256": hashlib.sha256(sb).hexdigest(), "summary_bytes": len(sb),
         "fct1_path": str(fct_p) if fct_p.is_file() else "",
         "fct1_bytes": fct_p.stat().st_size if fct_p.is_file() else 0,
+        "assigned_leaders": assigned_leaders,
     }}
 
-# Run timed arms cleanly (3 seeds in parallel per arm for apples-to-apples wall-time!)
-res = []
-for arm, binary, varlen, rec, sc, fc_mask in [
+# Run all Gate-0 arms concurrently (21 single-threaded games on 128 vCPUs = ~90s total instead of ~12 min!)
+arm_specs = [
     ("v25_3_mask0", {remote_v25_3!r}, 0, False, 0, 0),
     ("v26_mask0", {remote_v26!r}, 0, False, 0, 0),
+    ("v26_mask0_rep", {remote_v26!r}, 0, False, 0, 0),
     ("v25_3", {remote_v25_3!r}, 0, False, 0, 1),
     ("v26_off", {remote_v26!r}, 0, True, 0, 1),
     ("v26_on", {remote_v26!r}, 1, True, 0, 1),
     ("v26_space_conv_on", {remote_v26!r}, 1, False, 1, 1),
-]:
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
-        futs = [ex.submit(run_one, arm, binary, varlen, rec, s, m, h, t, sc, fc_mask) for (s, m, h, t) in {PAIRED_SEEDS!r}]
-        res.extend([f.result() for f in futs])
+]
+res = []
+with concurrent.futures.ThreadPoolExecutor(max_workers=min(24, len(arm_specs) * len({PAIRED_SEEDS!r}))) as ex:
+    futs = [
+        ex.submit(run_one, arm, binary, varlen, rec, s, m, h, t, sc, fc_mask)
+        for (arm, binary, varlen, rec, sc, fc_mask) in arm_specs
+        for (s, m, h, t) in {PAIRED_SEEDS!r}
+    ]
+    res.extend([f.result() for f in futs])
 
 by = {{(r["arm"], r["seed"]): r for r in res}}
 assert all(r["rc"] == 0 and r["cp_leak"] == 0 for r in res), f"RC/leak failure: {{res}}"
 
-# 0. HARD P0 ASSERT: MASK=0 (CIV5_FULL_CONTROL_MASK=0) 100% bit-exact vanilla BNW parity!
+# 0. HARD P0 ASSERT: MASK=0 vanilla BNW determinism + Bug #68 leader diversity (+ legacy v25_3 parity when both share host)
 parity_mask0 = []
+bug68_leader_audit = []
 for s, m, h, t in {PAIRED_SEEDS!r}:
-    r25m0, r26m0 = by[("v25_3_mask0", s)], by[("v26_mask0", s)]
+    r25m0, r26m0, r26m0r = by[("v25_3_mask0", s)], by[("v26_mask0", s)], by[("v26_mask0_rep", s)]
+    det_m0 = (r26m0["summary_sha256"] == r26m0r["summary_sha256"]) and (r26m0["summary_bytes"] > 0)
+    assert det_m0, f"MASK=0 vanilla BNW self-determinism FAILED on seed {{s}}"
     exact_m0 = (r25m0["summary_sha256"] == r26m0["summary_sha256"]) and (r25m0["summary_bytes"] > 0)
-    assert exact_m0, f"MASK=0 vanilla BNW parity FAILED on seed {{s}}: {{r25m0['summary_sha256']}} != {{r26m0['summary_sha256']}}"
-    parity_mask0.append({{"seed": s, "map": m, "bit_exact": exact_m0, "sha": r26m0["summary_sha256"]}})
+    if {bool(legacy_v25_3_has_bug68_fix)!r}:
+        assert exact_m0, f"MASK=0 vanilla BNW parity FAILED on seed {{s}}: {{r25m0['summary_sha256']}} != {{r26m0['summary_sha256']}}"
+    ldr_list = r26m0["assigned_leaders"]
+    assert len(ldr_list) == 6, f"Bug #68 Gate 0 FAIL on seed {{s}}: expected 6 assigned major leaders, got {{len(ldr_list)}} ({{ldr_list}})"
+    n_alex = sum(1 for x in ldr_list if "leader=LEADER_ALEXANDER" in x)
+    assert n_alex <= 1, f"Bug #68 Gate 0 FAIL on seed {{s}}: {{n_alex}}/6 seats assigned LEADER_ALEXANDER ({{ldr_list}})"
+    bug68_leader_audit.append({{"seed": s, "map": m, "n_assigned": len(ldr_list), "n_alexander": n_alex, "leaders": ldr_list}})
+    parity_mask0.append({{"seed": s, "map": m, "deterministic": det_m0, "legacy_v25_3_bit_exact": exact_m0, "sha": r26m0["summary_sha256"]}})
 
 # 1. Compare v25_3 vs v26_off (MASK=1, VARLEN=0): report exact diff (hard assert unless --allow-intended-legacy-diff)
 parity_v25 = []
@@ -828,6 +920,25 @@ stats_on, streams_on = analyze_arm_fct1("v26_on")
 
 assert stats_on["en_ovf_t100_pct"] < 5.0, f"Enemy unit overflow T100-T220 too high: {{stats_on}}"
 assert any(b > 64 for b in stats_on["buckets_t100"]), f"Expected dynamic buckets >64 on T100-T220: {{stats_on}}"
+
+# 2b. HARD P0 ASSERT (Bug #68): verify multi-civ TOK_CIV_TRAIT diversity in live .fct1 streams!
+civ_trait_by_seed = {{}}
+for s, is_v, ws, ds in streams_on:
+    w0 = ws[0]
+    t_slots = np.flatnonzero((w0["tid"] == 11) & w0["msk"])
+    assert len(t_slots) == 1, f"Missing TOK_CIV_TRAIT slot on seed {{s}}"
+    tf = [round(float(x), 4) for x in w0["feat"][int(t_slots[0])]]
+    civ_trait_by_seed[str(s)] = {{"tf_0_21": tf[:22], "tf_22_23": tf[22:24], "tf13_cs_friend": tf[13]}}
+n_all_alex_trait = sum(1 for v in civ_trait_by_seed.values() if abs(v["tf13_cs_friend"] - 1.0) < 1e-3 and all(abs(x) < 1e-4 for i, x in enumerate(v["tf_0_21"]) if i != 13))
+distinct_trait_vecs = len({{tuple(v["tf_0_21"]) for v in civ_trait_by_seed.values()}})
+assert n_all_alex_trait < len(civ_trait_by_seed), (
+    f"Bug #68 Gate 0 FAIL: all {{len(civ_trait_by_seed)}} seeds still have LEADER_ALEXANDER TOK_CIV_TRAIT! {{civ_trait_by_seed}}"
+)
+bug68_tok_civ_trait_audit = {{
+    "by_seed": civ_trait_by_seed,
+    "n_alexander_only_trait_seeds": n_all_alex_trait,
+    "n_distinct_trait_vectors": distinct_trait_vecs,
+}}
 
 # 3. Export compact live C++ FCT1 parity samples across ALL activated buckets (up to 25 per bucket)
 samples = {{}}
@@ -994,6 +1105,8 @@ print("JSON_GATE0:" + json.dumps({{
     "all_rc0": True,
     "cp_leak_total": 0,
     "mask0_vanilla_parity": parity_mask0,
+    "bug68_leader_audit": bug68_leader_audit,
+    "bug68_tok_civ_trait_audit": bug68_tok_civ_trait_audit,
     "v25_3_vs_v26_off_parity": parity_v25,
     "v1_save_load_and_reseed": v1_save_test,
     "fct1_stats_v26_off": stats_off,
