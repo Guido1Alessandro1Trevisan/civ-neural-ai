@@ -1,0 +1,347 @@
+{
+  "arms": {
+    "ctrl963": {
+      "n": 72,
+      "rc_bad": 0,
+      "cp_leak": 0,
+      "wins": 2,
+      "wr_pct": 2.78,
+      "nt_wins": 2,
+      "space_wins": 2,
+      "launch_med_turn": 311.5,
+      "cap_lost": 42,
+      "cap_lost_pct": 58.3,
+      "pooled_kd": 0.436,
+      "kills": 360,
+      "losses": 826,
+      "apollo": 27,
+      "apollo_med": 266,
+      "ss_added": 19,
+      "kept_t200_sci": 231.9,
+      "kept_t200_cities": 3.27,
+      "kept_t200_pop": 42.4,
+      "kept_nc_med": 122.0,
+      "kept_edu_med": 126.5,
+      "kept_st_med": 184.0,
+      "kept_pl_med": 238,
+      "bankrupt_mean": 13.3,
+      "unhappy_mean": 22.2,
+      "self_dow_total": 0
+    },
+    "macro963": {
+      "n": 72,
+      "rc_bad": 0,
+      "cp_leak": 0,
+      "wins": 10,
+      "wr_pct": 13.89,
+      "nt_wins": 10,
+      "space_wins": 10,
+      "launch_med_turn": 300.5,
+      "cap_lost": 32,
+      "cap_lost_pct": 44.4,
+      "pooled_kd": 0.454,
+      "kills": 581,
+      "losses": 1281,
+      "apollo": 44,
+      "apollo_med": 239.0,
+      "ss_added": 119,
+      "kept_t200_sci": 342.0,
+      "kept_t200_cities": 3.1,
+      "kept_t200_pop": 46.0,
+      "kept_nc_med": 89.0,
+      "kept_edu_med": 100.0,
+      "kept_st_med": 161.0,
+      "kept_pl_med": 207.0,
+      "bankrupt_mean": 25.1,
+      "unhappy_mean": 65.4,
+      "self_dow_total": 3
+    },
+    "tact963": {
+      "n": 72,
+      "rc_bad": 0,
+      "cp_leak": 0,
+      "wins": 1,
+      "wr_pct": 1.39,
+      "nt_wins": 1,
+      "space_wins": 1,
+      "launch_med_turn": 326,
+      "cap_lost": 42,
+      "cap_lost_pct": 58.3,
+      "pooled_kd": 0.626,
+      "kills": 537,
+      "losses": 858,
+      "apollo": 26,
+      "apollo_med": 262.5,
+      "ss_added": 25,
+      "kept_t200_sci": 249.6,
+      "kept_t200_cities": 3.4,
+      "kept_t200_pop": 43.5,
+      "kept_nc_med": 122.5,
+      "kept_edu_med": 128.5,
+      "kept_st_med": 186.0,
+      "kept_pl_med": 249.5,
+      "bankrupt_mean": 12.1,
+      "unhappy_mean": 26.0,
+      "self_dow_total": 0
+    },
+    "hybrid963": {
+      "n": 72,
+      "rc_bad": 0,
+      "cp_leak": 0,
+      "wins": 6,
+      "wr_pct": 8.33,
+      "nt_wins": 6,
+      "space_wins": 6,
+      "launch_med_turn": 290.5,
+      "cap_lost": 34,
+      "cap_lost_pct": 47.2,
+      "pooled_kd": 0.541,
+      "kills": 613,
+      "losses": 1134,
+      "apollo": 36,
+      "apollo_med": 247.0,
+      "ss_added": 102,
+      "kept_t200_sci": 347.6,
+      "kept_t200_cities": 3.21,
+      "kept_t200_pop": 43.2,
+      "kept_nc_med": 94.5,
+      "kept_edu_med": 100.5,
+      "kept_st_med": 159.5,
+      "kept_pl_med": 210,
+      "bankrupt_mean": 42.4,
+      "unhappy_mean": 58.9,
+      "self_dow_total": 0
+    },
+    "m+diplo963": {
+      "n": 72,
+      "rc_bad": 0,
+      "cp_leak": 0,
+      "wins": 3,
+      "wr_pct": 4.17,
+      "nt_wins": 3,
+      "space_wins": 3,
+      "launch_med_turn": 298,
+      "cap_lost": 42,
+      "cap_lost_pct": 58.3,
+      "pooled_kd": 0.518,
+      "kills": 730,
+      "losses": 1408,
+      "apollo": 35,
+      "apollo_med": 244,
+      "ss_added": 95,
+      "kept_t200_sci": 329.5,
+      "kept_t200_cities": 3.2,
+      "kept_t200_pop": 45.7,
+      "kept_nc_med": 79.5,
+      "kept_edu_med": 99.0,
+      "kept_st_med": 161.0,
+      "kept_pl_med": 208.0,
+      "bankrupt_mean": 23.2,
+      "unhappy_mean": 57.8,
+      "self_dow_total": 0
+    },
+    "m+tact963": {
+      "n": 72,
+      "rc_bad": 0,
+      "cp_leak": 0,
+      "wins": 6,
+      "wr_pct": 8.33,
+      "nt_wins": 6,
+      "space_wins": 6,
+      "launch_med_turn": 300.5,
+      "cap_lost": 31,
+      "cap_lost_pct": 43.1,
+      "pooled_kd": 0.577,
+      "kills": 657,
+      "losses": 1139,
+      "apollo": 35,
+      "apollo_med": 247,
+      "ss_added": 111,
+      "kept_t200_sci": 307.3,
+      "kept_t200_cities": 3.05,
+      "kept_t200_pop": 40.8,
+      "kept_nc_med": 75,
+      "kept_edu_med": 99,
+      "kept_st_med": 162,
+      "kept_pl_med": 209,
+      "bankrupt_mean": 47.6,
+      "unhappy_mean": 65.1,
+      "self_dow_total": 4
+    },
+    "ctrl964": {
+      "n": 72,
+      "rc_bad": 0,
+      "cp_leak": 0,
+      "wins": 0,
+      "wr_pct": 0.0,
+      "nt_wins": 0,
+      "space_wins": 0,
+      "launch_med_turn": null,
+      "cap_lost": 48,
+      "cap_lost_pct": 66.7,
+      "pooled_kd": 0.498,
+      "kills": 415,
+      "losses": 833,
+      "apollo": 18,
+      "apollo_med": 269.0,
+      "ss_added": 11,
+      "kept_t200_sci": 207.7,
+      "kept_t200_cities": 2.79,
+      "kept_t200_pop": 37.7,
+      "kept_nc_med": 120.0,
+      "kept_edu_med": 127.0,
+      "kept_st_med": 186.5,
+      "kept_pl_med": 250,
+      "bankrupt_mean": 8.7,
+      "unhappy_mean": 21.8,
+      "self_dow_total": 1
+    },
+    "macro964": {
+      "n": 72,
+      "rc_bad": 0,
+      "cp_leak": 0,
+      "wins": 6,
+      "wr_pct": 8.33,
+      "nt_wins": 6,
+      "space_wins": 6,
+      "launch_med_turn": 294.0,
+      "cap_lost": 39,
+      "cap_lost_pct": 54.2,
+      "pooled_kd": 0.449,
+      "kills": 575,
+      "losses": 1280,
+      "apollo": 34,
+      "apollo_med": 251.0,
+      "ss_added": 80,
+      "kept_t200_sci": 302.1,
+      "kept_t200_cities": 3.03,
+      "kept_t200_pop": 42.3,
+      "kept_nc_med": 87,
+      "kept_edu_med": 101,
+      "kept_st_med": 166,
+      "kept_pl_med": 213,
+      "bankrupt_mean": 28.8,
+      "unhappy_mean": 64.4,
+      "self_dow_total": 0
+    }
+  },
+  "paired": {
+    "macro964_vs_ctrl964": {
+      "n": 72,
+      "win": [
+        6,
+        0
+      ],
+      "p_win": 0.0156,
+      "kept": [
+        20,
+        11
+      ],
+      "p_kept": 0.0748
+    },
+    "macro963_vs_ctrl963": {
+      "n": 72,
+      "win": [
+        9,
+        1
+      ],
+      "p_win": 0.0107,
+      "kept": [
+        19,
+        9
+      ],
+      "p_kept": 0.0436
+    },
+    "m+diplo963_vs_ctrl963": {
+      "n": 72,
+      "win": [
+        3,
+        2
+      ],
+      "p_win": 0.5,
+      "kept": [
+        13,
+        13
+      ],
+      "p_kept": 0.5775
+    },
+    "m+tact963_vs_ctrl963": {
+      "n": 72,
+      "win": [
+        6,
+        2
+      ],
+      "p_win": 0.1445,
+      "kept": [
+        22,
+        11
+      ],
+      "p_kept": 0.0401
+    },
+    "hybrid963_vs_ctrl963": {
+      "n": 72,
+      "win": [
+        6,
+        2
+      ],
+      "p_win": 0.1445,
+      "kept": [
+        20,
+        12
+      ],
+      "p_kept": 0.1077
+    },
+    "m+diplo963_vs_macro963": {
+      "n": 72,
+      "win": [
+        3,
+        10
+      ],
+      "p_win": 0.9888,
+      "kept": [
+        3,
+        13
+      ],
+      "p_kept": 0.9979
+    },
+    "m+tact963_vs_macro963": {
+      "n": 72,
+      "win": [
+        4,
+        8
+      ],
+      "p_win": 0.927,
+      "kept": [
+        12,
+        11
+      ],
+      "p_kept": 0.5
+    },
+    "hybrid963_vs_macro963": {
+      "n": 72,
+      "win": [
+        4,
+        8
+      ],
+      "p_win": 0.927,
+      "kept": [
+        11,
+        13
+      ],
+      "p_kept": 0.7294
+    }
+  },
+  "pooled_macro_only": {
+    "wins": 16,
+    "n": 144,
+    "ctrl_wins": 2,
+    "paired_wins": [
+      15,
+      1
+    ],
+    "paired_kept": [
+      39,
+      20
+    ]
+  }
+}
