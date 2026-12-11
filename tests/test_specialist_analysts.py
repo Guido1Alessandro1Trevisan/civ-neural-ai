@@ -485,3 +485,37 @@ def test_bug52_deity_playbook_macro_excludes_dead_seats_from_primary_curves(tmp_
     assert d["curves_all_seats"]["t200"]["sci"]["mean"] == 100.0
     assert d["health"]["bankrupt_per_alive_turn"] == 0.1
     assert d["health"]["unhappy_per_alive_turn"] == 0.2
+
+
+def test_bug65_specialist_digesters_skip_rejected_and_invalid_evals(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    good_eval = _write_sample_eval(runs, subdir="eval_wave13_certified")
+    # Newer eval from rejected Wave 14 binary (engine_hash e4e97239e502)
+    bad_hash_eval = runs / "eval_wave14_rejected" / "eval_games.jsonl"
+    _write_jsonl(
+        bad_hash_eval,
+        [
+            {"seed": 960001, "rc": 0, "engine_hash": "e4e97239e502abcd", "cap_lost": False, "units_killed_land": 100, "units_lost_land": 1},
+        ],
+    )
+    # Even newer eval marked INVALID*.txt
+    bad_marker_eval = runs / "eval_confounded" / "eval_games.jsonl"
+    _write_jsonl(
+        bad_marker_eval,
+        [
+            {"seed": 960001, "rc": 0, "engine_hash": "6d7a0e5c88b5", "cap_lost": False, "units_killed_land": 50, "units_lost_land": 1},
+        ],
+    )
+    (bad_marker_eval.parent / "INVALID_CONFOUNDED_ENGINE_ENV.txt").write_text("confounded", encoding="utf-8")
+
+    t0 = os.path.getmtime(good_eval)
+    os.utime(bad_hash_eval, (t0 + 60, t0 + 60))
+    os.utime(bad_marker_eval, (t0 + 120, t0 + 120))
+
+    d_macro = spec.digest_deity_playbook_macro(tmp_path, runs)
+    assert d_macro["sources"]["latest_eval_games"] == str(good_eval)
+
+    d_ref = spec.digest_eval_control_budget_referee(tmp_path, runs)
+    assert d_ref["kd_integrity"]["pooled_kd"] is not None
+    assert d_ref["kd_integrity"]["pooled_kd"] < 1.0  # must come from good_eval (~0.52), not rejected 100.0/50.0
+

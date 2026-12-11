@@ -1941,7 +1941,9 @@ enum PlanBiasMode {
     PLAN_BIAS_MACRO_NO_WONDER_SCI    = 4,
     PLAN_BIAS_MACRO_EXPAND_NC        = 5,
     PLAN_BIAS_MACRO_BALANCED_DEFENSE = 6,
-    PLAN_BIAS_MACRO_MILITARY_ECON    = 7
+    PLAN_BIAS_MACRO_MILITARY_ECON    = 7,
+    PLAN_BIAS_MACRO_ACTIVE_SOLVENCY  = 8,
+    PLAN_BIAS_MACRO_DEFENSE_SOLVENCY = 9
 };
 
 inline const char* PlanBiasModeName(PlanBiasMode mode) {
@@ -1953,6 +1955,8 @@ inline const char* PlanBiasModeName(PlanBiasMode mode) {
     case PLAN_BIAS_MACRO_EXPAND_NC:        return "macro_expand_nc";
     case PLAN_BIAS_MACRO_BALANCED_DEFENSE: return "macro_balanced_defense";
     case PLAN_BIAS_MACRO_MILITARY_ECON:    return "macro_military_econ";
+    case PLAN_BIAS_MACRO_ACTIVE_SOLVENCY:  return "macro_active_solvency";
+    case PLAN_BIAS_MACRO_DEFENSE_SOLVENCY: return "macro_defense_solvency";
     default:                               return "none";
     }
 }
@@ -1981,6 +1985,12 @@ inline PlanBiasMode ParsePlanBiasMode(const char* raw) {
     }
     if (detail::EqualsIgnoreCaseAscii(raw, "macro_military_econ")) {
         return PLAN_BIAS_MACRO_MILITARY_ECON;
+    }
+    if (detail::EqualsIgnoreCaseAscii(raw, "macro_active_solvency")) {
+        return PLAN_BIAS_MACRO_ACTIVE_SOLVENCY;
+    }
+    if (detail::EqualsIgnoreCaseAscii(raw, "macro_defense_solvency")) {
+        return PLAN_BIAS_MACRO_DEFENSE_SOLVENCY;
     }
     return PLAN_BIAS_NONE;
 }
@@ -2381,6 +2391,150 @@ public:
                 }
                 return 0.0f;
             }
+        }
+
+        // Training/search-time ONLY Defense x Solvency macro tilts (Hypothesis #16).
+        // Empirically derived from matched alive-window T0-T100 gold ledger & idle-treasury audit.
+        // Strictly FoW-legal (own ctx.empire_feat + c.feat + c.tag), 100% inactive when PLAN_BIAS_NONE.
+        const bool isSolvencyPlan =
+            (mode == PLAN_BIAS_MACRO_ACTIVE_SOLVENCY ||
+             mode == PLAN_BIAS_MACRO_DEFENSE_SOLVENCY);
+        if (isSolvencyPlan) {
+            const bool wantDef         = (mode == PLAN_BIAS_MACRO_DEFENSE_SOLVENCY);
+            const float goldLog        = ctx.empire_feat[EF_GOLD_LOG];         // log1p(treasury)/8.0 (~0.64 at 167g)
+            const float gptNorm        = ctx.empire_feat[EF_GPT_NORM];         // netGPT / 100.0
+            const float hapNorm        = ctx.empire_feat[EF_HAPPINESS_NORM];   // netHap / 20.0
+            const float isUnhappy      = ctx.empire_feat[EF_IS_UNHAPPY];
+            const float atWar          = ctx.empire_feat[EF_AT_WAR_COUNT];
+            const float numMilLog      = ctx.empire_feat[EF_NUM_MIL_LOG];      // log1p(mil) / 4.0 (~0.45 at 5 units)
+            const float workersPerCity = ctx.empire_feat[EF_NUM_WORKERS_NORM];
+            const float tradeUsedRatio = ctx.empire_feat[EF_TRADE_USED_RATIO];
+
+            if (ctx.sub == SUB_CITY_PRODUCTION) {
+                const bool isApolloOrSS =
+                    (std::strstr(c.tag, "APOLLO") != NULL ||
+                     std::strstr(c.tag, "SS_") != NULL ||
+                     std::strstr(c.tag, "HUBBLE") != NULL);
+                if (isApolloOrSS) {
+                    return 1.50f * strength;
+                }
+                if (c.sub_id == 0) {
+                    const bool isWorker = (c.feat[8] > 0.35f && c.feat[8] <= 0.75f);
+                    const bool isCombat = (c.feat[9] > 0.75f);
+                    if ((std::strstr(c.tag, "CARAVAN") != NULL || std::strstr(c.tag, "CARGO_SHIP") != NULL) &&
+                        tradeUsedRatio < 0.99f && c.feat[15] < 0.5f) {
+                        return 1.25f * strength;
+                    }
+                    if (isWorker && ctx.turn < 130 && workersPerCity < 1.10f && c.feat[15] < 0.5f) {
+                        return 0.85f * strength;
+                    }
+                    if (isCombat) {
+                        if (wantDef && (atWar > 0.05f || c.feat[15] > 0.25f ||
+                                        (ctx.turn >= 30 && numMilLog < 0.45f && gptNorm >= 0.02f))) {
+                            const bool isRanged =
+                                (std::strstr(c.tag, "ARCHER") != NULL ||
+                                 std::strstr(c.tag, "BOWMAN") != NULL ||
+                                 std::strstr(c.tag, "CROSSBOW") != NULL ||
+                                 std::strstr(c.tag, "GATLING") != NULL ||
+                                 std::strstr(c.tag, "ARTILLERY") != NULL ||
+                                 std::strstr(c.tag, "CHARIOT") != NULL ||
+                                 std::strstr(c.tag, "FRIGATE") != NULL);
+                            return (isRanged ? 1.15f : 0.80f) * strength;
+                        }
+                        // Peacetime unit-upkeep brake: curb army maintenance bloat when GPT is tight or army large.
+                        if (atWar < 0.05f && c.feat[15] < 0.25f && (gptNorm < 0.02f || numMilLog > 0.48f)) {
+                            return -1.10f * strength;
+                        }
+                    }
+                    return 0.0f;
+                }
+                if (c.sub_id == 1) {
+                    const bool isWorldWonder = (c.feat[12] > 0.75f);
+                    if (isWorldWonder) {
+                        if (wantDef && (atWar > 0.05f || gptNorm < 0.0f || isUnhappy > 0.5f)) {
+                            return -0.60f * strength;
+                        }
+                        return 0.0f;
+                    }
+                    float tilt = 0.0f;
+                    if (std::strstr(c.tag, "NATIONAL_COLLEGE") != NULL) {
+                        tilt += 1.00f * strength;
+                    }
+                    if (c.feat[10] > 0.35f && c.feat[10] < 0.80f && gptNorm < 0.12f) {
+                        tilt += 1.15f * strength; // Market / Bank / Harbor / Mint
+                    }
+                    if (c.feat[11] > 0.75f && (isUnhappy > 0.5f || hapNorm < 0.20f)) {
+                        tilt += 1.10f * strength; // Happiness buildings
+                    }
+                    if (c.feat[8] > 0.75f) {
+                        tilt += 0.75f * strength; // Science buildings
+                    }
+                    if (wantDef) {
+                        const float defSlot = c.has_v2_feat ? c.v2_feat[4] : c.feat[4];
+                        if (defSlot > 0.40f && defSlot < 0.60f && (c.feat[15] > 0.25f || atWar > 0.05f)) {
+                            tilt += 0.90f * strength; // Walls / Castle under war/threat
+                        }
+                    }
+                    return tilt;
+                }
+                return 0.0f;
+            }
+
+            if (ctx.sub == SUB_CITY_PURCHASE) {
+                if (ctx.actor_id == 99) return 0.0f; // never bias tile buys
+                const bool isHoldGold = (c.id < 0 && std::strstr(c.tag, "HOLD_GOLD") != NULL);
+                const int kind = (c.sub_id >= 0) ? (c.sub_id & 3) : 0;
+                if (wantDef && atWar > 0.05f) {
+                    if (isHoldGold && goldLog >= 0.58f) {
+                        return -0.75f * strength;
+                    }
+                    if (c.id >= 0 && kind == 1 && c.feat[8] > 0.5f && c.feat[8] < 1.5f) {
+                        return 1.15f * strength; // emergency combat buy at war
+                    }
+                    if (c.id >= 0 && kind == 2 && c.feat[10] > 0.25f && c.feat[10] < 0.75f) {
+                        return 0.95f * strength; // emergency Walls/Castle at war
+                    }
+                    return 0.0f;
+                }
+                // Peacetime idle-treasury deployment (>= ~167g, solvent GPT, T<=180): break 97.8% HOLD paralysis.
+                if (goldLog >= 0.64f && gptNorm >= -0.02f && ctx.turn <= 180) {
+                    if (isHoldGold) {
+                        return -0.95f * strength;
+                    }
+                    if (c.id >= 0) {
+                        if (kind == 2 && (std::strstr(c.tag, "LIBRARY") != NULL ||
+                                          std::strstr(c.tag, "GRANARY") != NULL ||
+                                          std::strstr(c.tag, "UNIVERSITY") != NULL ||
+                                          std::strstr(c.tag, "MARKET") != NULL ||
+                                          std::strstr(c.tag, "WATERMILL") != NULL ||
+                                          std::strstr(c.tag, "LIGHTHOUSE") != NULL ||
+                                          std::strstr(c.tag, "COLOSSEUM") != NULL ||
+                                          std::strstr(c.tag, "WORKSHOP") != NULL)) {
+                            return 1.10f * strength;
+                        }
+                        if (kind == 1 && (std::strstr(c.tag, "CARAVAN") != NULL ||
+                                          std::strstr(c.tag, "CARGO_SHIP") != NULL ||
+                                          std::strstr(c.tag, "WORKER") != NULL)) {
+                            return 1.05f * strength;
+                        }
+                        if (kind == 1 && c.feat[8] > 0.5f && c.feat[8] < 1.5f && gptNorm < 0.05f) {
+                            return -0.60f * strength; // avoid adding peacetime unit upkeep
+                        }
+                    }
+                }
+                return 0.0f;
+            }
+
+            if (ctx.sub == SUB_CITY_CITIZENS) {
+                if (gptNorm < 0.0f && std::strstr(c.tag, "FOCUS_GOLD_GROWTH") != NULL) {
+                    return 0.85f * strength;
+                }
+                if (c.id == 99 && isUnhappy < 0.5f && atWar < 0.05f && gptNorm >= 0.0f) {
+                    return 0.65f * strength;
+                }
+                return 0.0f;
+            }
+            return 0.0f;
         }
 
         return 0.0f;

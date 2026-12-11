@@ -72,6 +72,20 @@ MACRO_PLAN_ARMS = (
     "macro_balanced_defense",
     "macro_military_econ",
 )
+DEF_SOLV_ARMS = (
+    "w7_greedy",
+    "macro_balanced_defense",
+    "macro_active_solvency",
+    "macro_defense_solvency",
+)
+ALL_MACRO_PLAN_BIAS_ARMS = (
+    "macro_no_wonder_sci",
+    "macro_expand_nc",
+    "macro_balanced_defense",
+    "macro_military_econ",
+    "macro_active_solvency",
+    "macro_defense_solvency",
+)
 DEFAULT_MACRO_PLAN_STRENGTH = 3.5
 
 DEFAULT_HYBRID_SEEDS_PER_MAP = 12  # 36 Turn-0 King seeds: 8600001..8600036
@@ -157,7 +171,7 @@ def build_macro_plan_arm_env(
     env["CIV5_FC_SUBSYSTEM_MASK"] = hex(SUBMASK_ALL_NEURAL)
     if arm == "w7_greedy":
         env["CIV5_FC_PLAN_BIAS"] = "none"
-    elif arm in ("macro_no_wonder_sci", "macro_expand_nc", "macro_balanced_defense", "macro_military_econ"):
+    elif arm in ALL_MACRO_PLAN_BIAS_ARMS:
         env["CIV5_FC_PLAN_BIAS"] = arm
         env["CIV5_FC_PLAN_BIAS_STRENGTH"] = f"{float(strength):.2f}"
         env["CIV5_FC_PLAN_START_TURN"] = "0"
@@ -211,6 +225,8 @@ def run_segment_rollout(
     save_turn: int = -1,
     save_out: Optional[Path] = None,
     timeout_sec: float = 180.0,
+    record_fct1: bool = False,
+    ep_id_base: int = 0,
 ) -> Dict[str, Any]:
     t0 = time.monotonic()
     shm_root = Path("/dev/shm") if Path("/dev/shm").is_dir() else Path(tempfile.gettempdir())
@@ -224,10 +240,14 @@ def run_segment_rollout(
         ev = gdir / "events.csv"
         wars = gdir / "wars.csv"
         aud = gdir / "audit.json"
+        fct1 = gdir / "trace.fct1"
 
         run_env = dict(env)
         run_env["CIV5_DB_PATH"] = str(db_l)
         run_env["CIV5_FC_AUDIT_PATH"] = str(aud)
+        if record_fct1:
+            run_env["CIV5_FC_FCT1_PATH"] = str(fct1)
+            run_env["CIV5_FC_RECORD_SEAT0_ONLY"] = "1"
 
         cmd = [
             binary,
@@ -276,6 +296,8 @@ def run_segment_rollout(
         term_mil_str = int(term_snap.get("mil", 0) or 0)
         term_mil_units = int(term_snap.get("units", 0) or 0)
         turn_snaps: Dict[int, Dict[str, Any]] = {}
+        true_bkr_turns = 0
+        true_bkr_t150 = 0
         if sc.is_file():
             import csv as _csv
             with open(sc, "r", encoding="utf-8") as fp:
@@ -284,6 +306,13 @@ def run_segment_rollout(
                     if int(rr.get("player", -1)) == 0:
                         last_r = rr
                         t_i = int(float(rr.get("turn", -1) or -1))
+                        g_v = float(rr.get("gold", 0) or 0)
+                        gpt_v = float(rr.get("gold_per_turn", 0) or 0)
+                        al_v = int(float(rr.get("alive", 1) or 0))
+                        if al_v == 1 and g_v <= 0.0 and gpt_v < 0.0:
+                            true_bkr_turns += 1
+                            if t_i <= 150:
+                                true_bkr_t150 += 1
                         if t_i in (50, 100, 150, 200):
                             turn_snaps[t_i] = rr
                 if last_r:
@@ -371,9 +400,17 @@ def run_segment_rollout(
             "major_losses": ml,
             "net_kd": kills - losses,
             "bankrupt_turns": bankr,
+            "true_bankrupt_turns": int(true_bkr_turns),
+            "true_bankrupt_t150": int(true_bkr_t150),
             "unhappy_turns": unhap,
             "apollo": int(apollo),
             "ss_parts_added": int(ss_parts_added),
+            "t50_gold": _snap_val(50, "gold"),
+            "t100_gold": _snap_val(100, "gold"),
+            "t100_gross_gold": _snap_val(100, "gross_gold"),
+            "t100_unit_cost": _snap_val(100, "unit_cost"),
+            "t100_pop": _snap_val(100, "population", "pop"),
+            "t100_workers": _snap_val(100, "workers"),
             "t100_sci": t100_sci,
             "t150_sci": t150_sci,
             "t200_sci": t200_sci,
@@ -392,6 +429,32 @@ def run_segment_rollout(
             "wall_s": round(time.monotonic() - t0, 2),
         }
         row["fow_score"] = compute_fow_horizon_score(row)
+        if record_fct1 and row["ok"] and fct1.is_file() and fct1.stat().st_size > 0:
+            raw_recs = worker_mod.parse_fct1_with_returns(
+                fct1,
+                {0: 0.0, max(1, end_turn): 0.0},
+                seed=int(seed),
+                unit_order_keep_prob=0.25,
+                micro_keep_prob=1.0,
+                rng=np.random.default_rng((int(seed) * 97 + int(ep_id_base)) & 0x7FFFFFFF),
+                siege_keep_all=False,
+            )
+            ep_id = int(seed) * 100 + int(ep_id_base)
+            for idx_r, rec in enumerate(raw_recs):
+                rec["turn_reward"] = 0.0
+                rec["done"] = False
+                rec["episode_id"] = ep_id
+                rec["ret"] = float(1.0 if not cap_lost else 0.0)
+                rec["diff_id"] = 1
+                rec["behavior_temp"] = 1.0
+                rec["cap_risk_20t_label"] = float(1.0 if cap_lost else 0.0)
+                rec["cap_risk_20t_valid"] = True
+                rec["cf_score"] = float(1.0 if not cap_lost else 0.0)
+                rec["cf_group_id"] = int(seed)
+                rec["official_outcome"] = int(1 if official_win else (0 if not cap_lost else -1))
+                rec["decision_id"] = int(ep_id * 1_000_000 + idx_r)
+            row["_recs"] = raw_recs
+            row["n_recs"] = len(raw_recs)
         return row
     finally:
         shutil.rmtree(gdir, ignore_errors=True)
@@ -632,17 +695,28 @@ def run_worker(args: argparse.Namespace) -> None:
         if my_jobs:
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(int(args.workers), len(my_jobs))) as ex:
                 rows = list(ex.map(_run_h, my_jobs))
-    elif args.exp == "macro-plans":
-        seeds36 = make_matched_king_seeds(int(args.seeds_per_map))
-        jobs_m: List[Tuple[str, int, str]] = []
-        for arm in MACRO_PLAN_ARMS:
-            for s, m in seeds36:
-                jobs_m.append((arm, s, m))
+    elif args.exp in ("macro-plans", "def-solv"):
+        arm_list = DEF_SOLV_ARMS if args.exp == "def-solv" else MACRO_PLAN_ARMS
+        seed_base = int(getattr(args, "seed_base", 8600001))
+        seeds_eval = make_matched_king_seeds(int(args.seeds_per_map), seed_base=seed_base)
+        jobs_m: List[Tuple[str, int, str, bool]] = []
+        for arm in arm_list:
+            for s, m in seeds_eval:
+                jobs_m.append((arm, s, m, False))
+        rec_per_map = int(getattr(args, "record_train_per_map", 0))
+        if rec_per_map > 0:
+            rec_base = int(getattr(args, "record_train_base", 8700001))
+            seeds_rec = make_matched_king_seeds(rec_per_map, seed_base=rec_base)
+            for arm in arm_list:
+                for s, m in seeds_rec:
+                    jobs_m.append((arm, s, m, True))
         my_jobs_m = [j for i, j in enumerate(jobs_m) if (i % n_sh) == si]
-        print(f"[p0-ceiling shard {si}/{n_sh}] macro-plans jobs={len(my_jobs_m)}", flush=True)
+        print(f"[p0-ceiling shard {si}/{n_sh}] {args.exp} jobs={len(my_jobs_m)} (eval_base={seed_base}, rec_per_map={rec_per_map})", flush=True)
 
-        def _run_m(job: Tuple[str, int, str]) -> Dict[str, Any]:
-            arm, seed, map_name = job
+        arm_idx_map = {a: idx + 1 for idx, a in enumerate(arm_list)}
+
+        def _run_m(job: Tuple[str, int, str, bool]) -> Dict[str, Any]:
+            arm, seed, map_name, do_rec = job
             env = build_macro_plan_arm_env(
                 arm,
                 engine_profile=ei.DEFAULT_ENGINE_PROFILE,
@@ -665,15 +739,28 @@ def run_worker(args: argparse.Namespace) -> None:
                 save_turn=-1,
                 save_out=None,
                 timeout_sec=420.0,
+                record_fct1=do_rec,
+                ep_id_base=arm_idx_map[arm],
             )
             r["arm"] = arm
             r["seed"] = int(seed)
             r["map"] = str(map_name)
+            r["split"] = "train_record" if do_rec else "eval"
             return r
 
         if my_jobs_m:
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(int(args.workers), len(my_jobs_m))) as ex:
-                rows = list(ex.map(_run_m, my_jobs_m))
+                raw_out = list(ex.map(_run_m, my_jobs_m))
+            recs_by_arm: Dict[str, List[Dict[str, Any]]] = {}
+            for r in raw_out:
+                recs = r.pop("_recs", None)
+                if recs:
+                    recs_by_arm.setdefault(str(r["arm"]), []).extend(recs)
+                if r.get("split") == "eval":
+                    rows.append(r)
+            for arm_name, arecs in recs_by_arm.items():
+                worker_mod.pack_31key_batch_npz(arecs, out_dir / f"train_{arm_name}_shard_{si:02d}.npz")
+                print(f"[p0-ceiling shard {si}] packed train_{arm_name}: {len(arecs)} recs", flush=True)
     elif args.exp == "receding-search":
         seeds18 = make_matched_king_seeds(int(args.seeds_per_map))
         jobs_s: List[Tuple[str, int, str, Tuple[float, ...]]] = []
@@ -785,8 +872,8 @@ def launch_fleet(args: argparse.Namespace) -> int:
     run_id = f"p0ceil_{args.exp.replace('-', '')}_{int(time.time())}"
     owner = f"fc_p0ceil:{os.getpid()}"
     claims_dir = fleet.DEFAULT_CLAIMS_DIR
-    ckpt = Path(args.checkpoint)
-    binary_local = Path(args.binary)
+    ckpt = Path(args.checkpoint).resolve()
+    binary_local = Path(args.binary).resolve()
     assert ckpt.is_file(), f"Missing checkpoint: {ckpt}"
     assert binary_local.is_file(), f"Missing binary: {binary_local}"
 
@@ -850,6 +937,7 @@ def launch_fleet(args: argparse.Namespace) -> int:
                     f"--checkpoint {rr}/weights/{ckpt.name} "
                     f"--db-path {fleet.DEFAULT_DB} --lua-root {fleet.DEFAULT_LUA} "
                     f"--seeds-per-map {int(args.seeds_per_map)} --ctrl-seeds-per-map {int(args.ctrl_seeds_per_map)} --horizon {int(args.horizon)} "
+                    f"--seed-base {int(args.seed_base)} --record-train-base {int(args.record_train_base)} --record-train-per-map {int(args.record_train_per_map)} "
                     f"--plan-strength {float(args.plan_strength):.2f} "
                     f"--workers {int(args.workers)}"
                 )
@@ -861,13 +949,30 @@ def launch_fleet(args: argparse.Namespace) -> int:
                     pulled = True
                 except Exception as exc:
                     print(f"[p0-ceiling] shard {si} pull failed: {exc}", flush=True)
+                if int(args.record_train_per_map) > 0:
+                    rec_arms = DEF_SOLV_ARMS if args.exp == "def-solv" else MACRO_PLAN_ARMS
+                    for aname in rec_arms:
+                        try:
+                            fleet._scp_from(ip, f"{rr}/out/train_{aname}_shard_{si:02d}.npz", out_dir / f"train_{aname}_shard_{si:02d}.npz")
+                        except Exception:
+                            pass
                 return {"shard": si, "vm": info["name"], "rc": r.returncode, "pulled": pulled}
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=n_sh) as ex:
                 sh_res = list(ex.map(_prep_and_run, list(enumerate(usable))))
 
+            merged_train: Dict[str, int] = {}
+            if int(args.record_train_per_map) > 0:
+                rec_arms = DEF_SOLV_ARMS if args.exp == "def-solv" else MACRO_PLAN_ARMS
+                for aname in rec_arms:
+                    parts = sorted(out_dir.glob(f"train_{aname}_shard_*.npz"))
+                    if parts:
+                        merged_train[aname] = ei.merge_npz_files(parts, out_dir / f"train_{aname}.npz")
             summary = summarize_p0(out_dir)
             summary["exp"] = args.exp
+            summary["seed_base"] = int(args.seed_base)
+            if merged_train:
+                summary["merged_train_rows"] = merged_train
             summary["shards"] = sh_res
             (out_dir / "p0_summary.json").write_text(json.dumps(summary, indent=2))
             _write_status("done", vms=[i["name"] for i in usable], num_shards=n_sh, shards=sh_res)
@@ -885,8 +990,11 @@ def launch_fleet(args: argparse.Namespace) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description="P0.3 Full-Game Teacher Ceiling Diagnostics")
     ap.add_argument("--mode", choices=["worker", "launch", "summarize"], default="launch")
-    ap.add_argument("--exp", choices=["hybrid-subs", "receding-search", "macro-plans"], required=True)
+    ap.add_argument("--exp", choices=["hybrid-subs", "receding-search", "macro-plans", "def-solv"], required=True)
     ap.add_argument("--plan-strength", type=float, default=DEFAULT_MACRO_PLAN_STRENGTH)
+    ap.add_argument("--seed-base", type=int, default=8600001)
+    ap.add_argument("--record-train-base", type=int, default=8700001)
+    ap.add_argument("--record-train-per-map", type=int, default=0)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--binary", default=ei.DEFAULT_BINARY)
     ap.add_argument("--checkpoint", default=ei.DEFAULT_W7_CKPT)

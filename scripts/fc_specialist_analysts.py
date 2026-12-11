@@ -125,6 +125,55 @@ CONTROL_CONFIG_KEYS: Tuple[str, ...] = (
 )
 
 _IGNORED_RUN_SUBDIRS = {"specialist_reports", "council_reports", "director_logs", "claims"}
+# Engine hashes explicitly rejected by frozen-checkpoint certification (Bug #65: never let
+# rejected binaries contaminate specialist digests or automatic routing).
+_REJECTED_ENGINE_HASH_PREFIXES: Tuple[str, ...] = ("e4e97239e502",)
+
+
+def _is_rejected_eval_path(path: Path) -> bool:
+    """Return True if an eval_games.jsonl belongs to an invalidated or rejected-binary run."""
+    parent = path.parent
+    try:
+        for child in parent.iterdir():
+            if child.is_file() and child.name.upper().startswith("INVALID"):
+                return True
+    except OSError:
+        pass
+    try:
+        checked = 0
+        with path.open("r", encoding="utf-8", errors="replace") as fp:
+            for line in fp:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, Mapping):
+                    continue
+                eh = str(row.get("engine_hash") or row.get("engine_sha256") or "").strip().lower()
+                if eh and any(eh.startswith(pref) for pref in _REJECTED_ENGINE_HASH_PREFIXES):
+                    return True
+                checked += 1
+                if checked >= 8:
+                    break
+    except OSError:
+        return False
+    return False
+
+
+def _find_latest_certified_eval_files(runs_dir: Path) -> Tuple[List[Path], List[str]]:
+    """Return (certified_eval_files, skipped_rejected_paths) newest-first."""
+    candidates = _find_latest_matching(runs_dir, ("eval_games.jsonl", "**/eval_games.jsonl"))
+    certified: List[Path] = []
+    skipped: List[str] = []
+    for p in candidates:
+        if _is_rejected_eval_path(p):
+            skipped.append(str(p))
+        else:
+            certified.append(p)
+    return certified, skipped
 
 
 # ============================================================================
@@ -262,7 +311,7 @@ def _row_kills_losses(row: Mapping[str, Any]) -> Tuple[int, int]:
 
 def digest_deity_playbook_macro(repo_dir: Path, runs_dir: Path) -> Dict[str, Any]:
     """Layer 1: Parse latest eval_games.jsonl / *_summary.json / h10_summary.json for macro curves."""
-    eval_files = _find_latest_matching(runs_dir, ("eval_games.jsonl", "**/eval_games.jsonl"))
+    eval_files, skipped_evals = _find_latest_certified_eval_files(runs_dir)
     summary_files = [
         p for p in _find_latest_matching(runs_dir, ("*_summary.json", "**/*_summary.json"))
         if p.name not in ("phase1_summary.json", "phase2_summary.json", "phase3_summary.json", "ladder_summary.json")
@@ -1295,7 +1344,7 @@ def digest_eval_control_budget_referee(
     halt_lock = runs_dir / "BUDGET_HALT.lock"
     queue_paths = [p for p in (runs_dir / "queue.json", runs_dir / "experiment_queue.json") if p.is_file()]
     manifests = _find_latest_matching(runs_dir, ("online_rl/*/manifest.json",))
-    eval_files = _find_latest_matching(runs_dir, ("eval_games.jsonl", "**/eval_games.jsonl"))
+    eval_files, skipped_evals_ref = _find_latest_certified_eval_files(runs_dir)
     h10_files = _find_latest_matching(runs_dir, ("h10_summary.json", "**/h10_summary.json"))
 
     ledger_rows = read_jsonl(ledger_path) if ledger_path.is_file() else []
