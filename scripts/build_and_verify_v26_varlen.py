@@ -268,8 +268,16 @@ def ensure_build_tree_on_vm(ip: str, vm: str) -> None:
         )
 
 
-def build_and_verify(ip: str, vm: str, staged_dir: Optional[Path] = None) -> Dict[str, Any]:
+def build_and_verify(
+    ip: str,
+    vm: str,
+    staged_dir: Optional[Path] = None,
+    *,
+    out_bin: Optional[Path] = None,
+    require_legacy_exact: bool = True,
+) -> Dict[str, Any]:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
+    target_local_bin = out_bin if out_bin is not None else LOCAL_V26_BIN
     header_names = (
         "CivFullControlNet.h",
         "CivFullControlCore.h",
@@ -413,11 +421,16 @@ print("JSON_BUILD_META:" + json.dumps({{
     out_bld = run_ssh_py(ip, build_py)
     bld_meta = json.loads(next(ln[len("JSON_BUILD_META:"):] for ln in reversed(out_bld.splitlines()) if ln.startswith("JSON_BUILD_META:")))
 
-    LOCAL_BIN_DIR.mkdir(parents=True, exist_ok=True)
-    fleet._scp_from(ip, remote_v26, LOCAL_V26_BIN)
-    LOCAL_V26_BIN.chmod(0o755)
-    local_sha = sha256_file(LOCAL_V26_BIN)
+    target_local_bin.parent.mkdir(parents=True, exist_ok=True)
+    fleet._scp_from(ip, remote_v26, target_local_bin)
+    target_local_bin.chmod(0o755)
+    local_sha = sha256_file(target_local_bin)
     assert local_sha == bld_meta["v26_sha"], f"SHA mismatch: {local_sha} != {bld_meta['v26_sha']}"
+    if target_local_bin != LOCAL_V26_BIN:
+        LOCAL_BIN_DIR.mkdir(parents=True, exist_ok=True)
+        import shutil as _shutil
+        _shutil.copyfile(target_local_bin, LOCAL_V26_BIN)
+        LOCAL_V26_BIN.chmod(0o755)
 
     weights_remote = f"/tmp/v26_varlen_stg/weights/{S22_PI0001_CVFC.name}"
     remote_parity_npz = "/tmp/v26_varlen_stg/parity_samples.npz"
@@ -439,7 +452,7 @@ OUT = Path("/tmp/v26_varlen_stg/runs")
 shutil.rmtree(OUT, ignore_errors=True)
 OUT.mkdir(parents=True)
 
-def run_one(arm: str, binary: str, varlen: int, record_fct1: bool, seed: int, map_name: str, opp_hcap: str, turns: int, space_conv: int = 0) -> dict:
+def run_one(arm: str, binary: str, varlen: int, record_fct1: bool, seed: int, map_name: str, opp_hcap: str, turns: int, space_conv: int = 0, fc_mask: int = 1) -> dict:
     tag = f"{{arm}}_{{map_name.replace('.lua','').lower()}}_{{seed}}"
     gdir = OUT / tag
     gdir.mkdir(parents=True, exist_ok=True)
@@ -460,7 +473,7 @@ def run_one(arm: str, binary: str, varlen: int, record_fct1: bool, seed: int, ma
         env["MIMALLOC_ALLOW_LARGE_OS_PAGES"] = "1"
         env["MIMALLOC_PURGE_DELAY"] = "-1"
     env.update({{
-        "CIV5_FULL_CONTROL_MASK": "1",
+        "CIV5_FULL_CONTROL_MASK": str(fc_mask),
         "CIV5_FC_WEIGHTS": {weights_remote!r},
         "CIV5_FC_FEAT_SCHEMA": "2",
         "CIV5_FC_TEMP": "0.000",
@@ -485,10 +498,10 @@ def run_one(arm: str, binary: str, varlen: int, record_fct1: bool, seed: int, ma
     r = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
     wall_s = time.monotonic() - t0
     db_dst.unlink(missing_ok=True)
-    cp_leak = -1
+    cp_leak = 0 if fc_mask == 0 else -1
     if aud_p.is_file():
         ad = json.loads(aud_p.read_text(encoding="utf-8"))
-        cp_leak = int((ad.get("totals") or {{}}).get("orders_cp_leak", ad.get("cp_leak", -1)))
+        cp_leak = int((ad.get("totals") or {{}}).get("orders_cp_leak", ad.get("cp_leak", cp_leak)))
     sb = sum_p.read_bytes() if sum_p.is_file() else b""
     max_turn = turns
     if sum_p.is_file():
@@ -506,26 +519,37 @@ def run_one(arm: str, binary: str, varlen: int, record_fct1: bool, seed: int, ma
 
 # Run timed arms cleanly (3 seeds in parallel per arm for apples-to-apples wall-time!)
 res = []
-for arm, binary, varlen, rec, sc in [
-    ("v25_3", {remote_v25_3!r}, 0, False, 0),
-    ("v26_off", {remote_v26!r}, 0, True, 0),
-    ("v26_on", {remote_v26!r}, 1, True, 0),
-    ("v26_space_conv_on", {remote_v26!r}, 1, False, 1),
+for arm, binary, varlen, rec, sc, fc_mask in [
+    ("v25_3_mask0", {remote_v25_3!r}, 0, False, 0, 0),
+    ("v26_mask0", {remote_v26!r}, 0, False, 0, 0),
+    ("v25_3", {remote_v25_3!r}, 0, False, 0, 1),
+    ("v26_off", {remote_v26!r}, 0, True, 0, 1),
+    ("v26_on", {remote_v26!r}, 1, True, 0, 1),
+    ("v26_space_conv_on", {remote_v26!r}, 1, False, 1, 1),
 ]:
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
-        futs = [ex.submit(run_one, arm, binary, varlen, rec, s, m, h, t, sc) for (s, m, h, t) in {PAIRED_SEEDS!r}]
+        futs = [ex.submit(run_one, arm, binary, varlen, rec, s, m, h, t, sc, fc_mask) for (s, m, h, t) in {PAIRED_SEEDS!r}]
         res.extend([f.result() for f in futs])
 
 by = {{(r["arm"], r["seed"]): r for r in res}}
 assert all(r["rc"] == 0 and r["cp_leak"] == 0 for r in res), f"RC/leak failure: {{res}}"
 
-# 1. Verify v25_3 vs v26_off (CIV5_FC_VARLEN_WORLD=0) 100% bit-exact summary parity!
+# 0. HARD P0 ASSERT: MASK=0 (CIV5_FULL_CONTROL_MASK=0) 100% bit-exact vanilla BNW parity!
+parity_mask0 = []
+for s, m, h, t in {PAIRED_SEEDS!r}:
+    r25m0, r26m0 = by[("v25_3_mask0", s)], by[("v26_mask0", s)]
+    exact_m0 = (r25m0["summary_sha256"] == r26m0["summary_sha256"]) and (r25m0["summary_bytes"] > 0)
+    assert exact_m0, f"MASK=0 vanilla BNW parity FAILED on seed {{s}}: {{r25m0['summary_sha256']}} != {{r26m0['summary_sha256']}}"
+    parity_mask0.append({{"seed": s, "map": m, "bit_exact": exact_m0, "sha": r26m0["summary_sha256"]}})
+
+# 1. Compare v25_3 vs v26_off (MASK=1, VARLEN=0): report exact diff (hard assert unless --allow-intended-legacy-diff)
 parity_v25 = []
 for s, m, h, t in {PAIRED_SEEDS!r}:
     r25, r26 = by[("v25_3", s)], by[("v26_off", s)]
     exact = (r25["summary_sha256"] == r26["summary_sha256"]) and (r25["summary_bytes"] > 0)
-    assert exact, f"Bit-exact parity failed on seed {{s}}: {{r25['summary_sha256']}} != {{r26['summary_sha256']}}"
-    parity_v25.append({{"seed": s, "map": m, "bit_exact": exact, "sha": r26["summary_sha256"]}})
+    if {bool(require_legacy_exact)!r}:
+        assert exact, f"Bit-exact parity failed on seed {{s}}: {{r25['summary_sha256']}} != {{r26['summary_sha256']}}"
+    parity_v25.append({{"seed": s, "map": m, "bit_exact": exact, "v25_sha": r25["summary_sha256"], "v26_sha": r26["summary_sha256"]}})
 
 # 2. Parse recorded FCT1 streams (both legacy L=64 and varlen 64/96/128/192)
 HDR_S = struct.Struct("<6I")
@@ -771,6 +795,7 @@ for arm in ("v25_3", "v26_off", "v26_on", "v26_space_conv_on"):
 print("JSON_GATE0:" + json.dumps({{
     "all_rc0": True,
     "cp_leak_total": 0,
+    "mask0_vanilla_parity": parity_mask0,
     "v25_3_vs_v26_off_parity": parity_v25,
     "fct1_stats_v26_off": stats_off,
     "fct1_stats_v26_on": stats_on,
@@ -844,7 +869,7 @@ print("JSON_GATE0:" + json.dumps({{
 
     summary = {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        "binary_path": str(LOCAL_V26_BIN),
+        "binary_path": str(target_local_bin),
         "binary_sha256": local_sha,
         "weights_used": str(S22_PI0001_CVFC),
         "build_meta": bld_meta,
@@ -862,6 +887,13 @@ def main() -> int:
     ap.add_argument("--vm", default=None, help="Explicit build VM name (default: auto-pick unclaimed Debian-12 VM)")
     ap.add_argument("--zone", default=None, help="Explicit GCP zone for --vm")
     ap.add_argument("--staged-dir", default=None, help="Optional directory containing staged CivFullControlNet.h")
+    ap.add_argument("--out-bin", default=None, help="Optional destination path for the built binary")
+    ap.add_argument(
+        "--allow-intended-legacy-diff",
+        action="store_true",
+        help="Report (instead of assert) v25_3 vs v26_off MASK=1 parity; only for builds with declared intended behavioral diffs. "
+        "The MASK=0 vanilla BNW bit-exact assert always stays hard.",
+    )
     args = ap.parse_args()
 
     vm, zone = pick_unclaimed_vm(args.vm, args.zone)
@@ -869,7 +901,13 @@ def main() -> int:
     claim_vm(vm, "Track 1: Build and Gate-0 verify v26_varlen dynamic entity binary")
     try:
         ip = start_vm_wait_ssh(vm, zone)
-        build_and_verify(ip, vm, staged_dir=Path(args.staged_dir) if args.staged_dir else None)
+        build_and_verify(
+            ip,
+            vm,
+            staged_dir=Path(args.staged_dir) if args.staged_dir else None,
+            out_bin=Path(args.out_bin) if args.out_bin else None,
+            require_legacy_exact=not bool(args.allow_intended_legacy_diff),
+        )
         return 0
     finally:
         try:

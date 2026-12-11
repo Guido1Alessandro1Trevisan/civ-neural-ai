@@ -16,6 +16,12 @@
 #include "CivFullControlDiplo.h"
 #include "CivFullControlNet.h"
 #include "CivFullControlTeacher.h"
+#include "CvGrandStrategyAI.h"
+#include "CvDiplomacyAI.h"
+#include "CvEconomicAI.h"
+#include "CvMilitaryAI.h"
+#include "CvCitySpecializationAI.h"
+#include "CvCityStrategyAI.h"
 
 namespace CivFC {
 
@@ -313,9 +319,31 @@ struct FullControlSaveSeatState {
     uint8_t  reserved0;
 };
 
-struct FullControlSaveStateBlob {
+// Legacy FCST v1 cooldown struct (before per-category trade cooldowns were added in Wave 14)
+// so Wave 13 .Civ5Save scenario banks load with 100% exact mem/plan/rng/cooldown restoration.
+struct DiploCooldownStateV1 {
+    int last_turn[MAX_SEATS];
+    int last_war_dec_turn[MAX_SEATS];
+    int last_peace_prop_turn[MAX_SEATS][MAX_SEATS];
+    int last_trade_prop_turn[MAX_SEATS][MAX_SEATS];
+};
+
+struct FullControlSaveStateBlobV1 {
     char     magic[4]; // "FCST"
     uint32_t version;  // 1
+    uint32_t byte_size;
+    uint32_t num_seats;
+    uint64_t brain_rng_counter;
+    int32_t  last_units_turn[MAX_SEATS];
+    uint32_t seat_epochs[MAX_SEATS];
+    DiploCooldownStateV1             diplo_cooldowns;
+    UnitsDetail::SettlerFailCache    settler_fail_cache;
+    FullControlSaveSeatState         seats[MAX_MAJOR_CIVS];
+};
+
+struct FullControlSaveStateBlob {
+    char     magic[4]; // "FCST"
+    uint32_t version;  // 2
     uint32_t byte_size;
     uint32_t num_seats;
     uint64_t brain_rng_counter;
@@ -332,7 +360,7 @@ inline void SaveFullControlState(FullControlSaveStateBlob& out) {
     out.magic[1]          = 'C';
     out.magic[2]          = 'S';
     out.magic[3]          = 'T';
-    out.version           = 1u;
+    out.version           = 2u;
     out.byte_size         = static_cast<uint32_t>(sizeof(FullControlSaveStateBlob));
     out.num_seats         = static_cast<uint32_t>(MAX_MAJOR_CIVS);
     out.brain_rng_counter = GetDefaultBrain().GetRngCounter();
@@ -370,15 +398,55 @@ inline void SaveFullControlState(FullControlSaveStateBlob& out) {
 }
 
 inline bool LoadFullControlStateBytes(const char* data, size_t len) {
-    if (data == NULL || len < sizeof(FullControlSaveStateBlob)) {
+    if (data == NULL || len < 16u) {
         return false;
     }
+    if (std::memcmp(data, "FCST", 4) != 0) {
+        return false;
+    }
+    uint32_t hdrVersion = 0u;
+    uint32_t hdrBytes   = 0u;
+    uint32_t hdrSeats   = 0u;
+    std::memcpy(&hdrVersion, data + 4, sizeof(uint32_t));
+    std::memcpy(&hdrBytes,   data + 8, sizeof(uint32_t));
+    std::memcpy(&hdrSeats,   data + 12, sizeof(uint32_t));
+    if (hdrSeats != static_cast<uint32_t>(MAX_MAJOR_CIVS)) {
+        return false;
+    }
+
     FullControlSaveStateBlob blob;
-    std::memcpy(&blob, data, sizeof(blob));
-    if (std::memcmp(blob.magic, "FCST", 4) != 0 ||
-        blob.version != 1u ||
-        blob.byte_size != static_cast<uint32_t>(sizeof(FullControlSaveStateBlob)) ||
-        blob.num_seats != static_cast<uint32_t>(MAX_MAJOR_CIVS)) {
+    if (hdrVersion == 2u &&
+        hdrBytes == static_cast<uint32_t>(sizeof(FullControlSaveStateBlob)) &&
+        len >= sizeof(FullControlSaveStateBlob)) {
+        std::memcpy(&blob, data, sizeof(blob));
+    } else if (hdrVersion == 1u &&
+               hdrBytes == static_cast<uint32_t>(sizeof(FullControlSaveStateBlobV1)) &&
+               len >= sizeof(FullControlSaveStateBlobV1)) {
+        FullControlSaveStateBlobV1 v1;
+        std::memcpy(&v1, data, sizeof(v1));
+        std::memset(&blob, 0, sizeof(blob));
+        std::memcpy(blob.magic, v1.magic, sizeof(blob.magic));
+        blob.version           = 2u;
+        blob.byte_size         = static_cast<uint32_t>(sizeof(FullControlSaveStateBlob));
+        blob.num_seats         = v1.num_seats;
+        blob.brain_rng_counter = v1.brain_rng_counter;
+        std::memcpy(blob.last_units_turn, v1.last_units_turn, sizeof(blob.last_units_turn));
+        std::memcpy(blob.seat_epochs, v1.seat_epochs, sizeof(blob.seat_epochs));
+        blob.diplo_cooldowns.ResetAll();
+        for (int i = 0; i < MAX_SEATS; ++i) {
+            blob.diplo_cooldowns.last_turn[i]         = v1.diplo_cooldowns.last_turn[i];
+            blob.diplo_cooldowns.last_war_dec_turn[i] = v1.diplo_cooldowns.last_war_dec_turn[i];
+            for (int j = 0; j < MAX_SEATS; ++j) {
+                blob.diplo_cooldowns.last_peace_prop_turn[i][j] = v1.diplo_cooldowns.last_peace_prop_turn[i][j];
+                blob.diplo_cooldowns.last_trade_prop_turn[i][j] = v1.diplo_cooldowns.last_trade_prop_turn[i][j];
+                for (int c = 0; c < diplo_detail::NUM_DIPLO_TRADE_CATS; ++c) {
+                    blob.diplo_cooldowns.last_trade_cat_turn[i][j][c] = v1.diplo_cooldowns.last_trade_prop_turn[i][j];
+                }
+            }
+        }
+        blob.settler_fail_cache = v1.settler_fail_cache;
+        std::memcpy(blob.seats, v1.seats, sizeof(blob.seats));
+    } else {
         return false;
     }
     GetDefaultBrain().SetRngCounter(blob.brain_rng_counter);
@@ -442,9 +510,16 @@ inline void RunFullControlTurnPre(CvPlayer& kPlayer) {
     IPlayerBrain& brain = GetActiveBrain();
     if (wantResearch) {
         RunResearch(kPlayer, brain, audit);
+    } else {
+        BuiltinAISubstituteScope aiScope(ePlayer);
+        kPlayer.AI_chooseFreeTech();
+        kPlayer.AI_chooseResearch();
     }
     if (wantPolRel) {
         RunPoliciesAndReligion(kPlayer, brain, audit);
+    } else if (!cfg.IsSubsystemEnabled(CivFC::SUB_POLICY_CIVICS)) {
+        BuiltinAISubstituteScope aiScope(ePlayer);
+        kPlayer.AI_ChoosePolicy();
     }
 }
 
@@ -452,7 +527,16 @@ inline void RunFullControlDiplomacy(CvPlayer& kPlayer) {
     const PlayerTypes ePlayer = kPlayer.GetID();
     if (!IsFullControlSeat(ePlayer) || !kPlayer.isAlive() || !kPlayer.isMajorCiv()) return;
 
-    if (!CivFC::GetConfig().IsSubsystemEnabled(CivFC::SUB_DIPLOMACY_PROACTIVE)) return;
+    if (!CivFC::GetConfig().IsSubsystemEnabled(CivFC::SUB_DIPLOMACY_PROACTIVE)) {
+        BuiltinAISubstituteScope aiScope(ePlayer);
+        if (kPlayer.GetGrandStrategyAI() != NULL) {
+            kPlayer.GetGrandStrategyAI()->DoTurn();
+        }
+        if (kPlayer.GetDiplomacyAI() != NULL) {
+            kPlayer.GetDiplomacyAI()->DoTurn(static_cast<DiplomacyMode>(0));
+        }
+        return;
+    }
 
     const int iTurn = GC.getGame().getGameTurn();
     OwnershipAudit& audit = OwnershipAudit::Instance();
@@ -460,7 +544,9 @@ inline void RunFullControlDiplomacy(CvPlayer& kPlayer) {
     RefreshWorldSnapshotAndEncode(kPlayer, false, false);
 
     IPlayerBrain& brain = GetActiveBrain();
-    RunProactiveDiplomacy(kPlayer, brain, audit);
+    if (RunProactiveDiplomacy(kPlayer, brain, audit) > 0) {
+        RefreshWorldSnapshotAndEncode(kPlayer, false, true);
+    }
     RunCityStateDiplomacy(kPlayer, brain, audit);
 }
 
@@ -487,6 +573,41 @@ inline void RunFullControlCities(CvPlayer& kPlayer) {
     const int iTurn = GC.getGame().getGameTurn();
     OwnershipAudit& audit = OwnershipAudit::Instance();
     audit.SetCurrentTurn(iTurn);
+
+    // Bug #51 Fix: When diagnostic subsystem isolation clears city production, purchase, or
+    // citizen bits in CIV5_FC_SUBSYSTEM_MASK, cleanly delegate those disabled subsystems to
+    // the built-in AI instead of leaving cities idle with zero production.
+    if (!wantCityProd || !wantCityPurchase || !wantCityCitizens) {
+        BuiltinAISubstituteScope aiScope(ePlayer);
+        if (!wantCityPurchase) {
+            if (kPlayer.GetEconomicAI() != NULL) {
+                kPlayer.GetEconomicAI()->DoTurn();
+            }
+            if (kPlayer.GetMilitaryAI() != NULL) {
+                kPlayer.GetMilitaryAI()->DoTurn();
+            }
+        }
+        if (!wantCityProd) {
+            if (kPlayer.GetCitySpecializationAI() != NULL) {
+                kPlayer.GetCitySpecializationAI()->DoTurn();
+            }
+        }
+        int iCityLoop = 0;
+        for (CvCity* pCity = kPlayer.firstCity(&iCityLoop); pCity != NULL; pCity = kPlayer.nextCity(&iCityLoop)) {
+            if (!wantCityCitizens && pCity->GetCityCitizens() != NULL) {
+                pCity->GetCityCitizens()->DoTurn();
+            }
+            if (!wantCityProd) {
+                if (pCity->GetCityStrategyAI() != NULL) {
+                    pCity->GetCityStrategyAI()->DoTurn();
+                }
+                pCity->AI_doTurn();
+                if (pCity->getOrderQueueLength() == 0) {
+                    pCity->AI_chooseProduction(false, false);
+                }
+            }
+        }
+    }
 
     if (wantCityMgmt || wantCityProd || wantTrade) {
         RefreshWorldSnapshotAndEncode(kPlayer, false, true);
@@ -716,7 +837,11 @@ inline void RunFullControlTurnPost(CvPlayer& kPlayer) {
 inline void RunFullControlConquerCity(CvPlayer& kPlayer, CvCity* pCity, bool bGift, bool bAllowSphereRemoval) {
     const PlayerTypes ePlayer = kPlayer.GetID();
     if (!IsFullControlSeat(ePlayer) || !kPlayer.isAlive() || !kPlayer.isMajorCiv() || pCity == NULL) return;
-    if (!CivFC::GetConfig().IsSubsystemEnabled(CivFC::SUB_CITY_CONQUEST)) return;
+    if (!CivFC::GetConfig().IsSubsystemEnabled(CivFC::SUB_CITY_CONQUEST)) {
+        BuiltinAISubstituteScope aiScope(ePlayer);
+        kPlayer.AI_conquerCity(pCity, bGift, bAllowSphereRemoval);
+        return;
+    }
     OwnershipAudit& audit = OwnershipAudit::Instance();
     audit.SetCurrentTurn(GC.getGame().getGameTurn());
     RefreshWorldSnapshotAndEncode(kPlayer, false, true);
@@ -730,7 +855,9 @@ inline void RunFullControlConquerCity(CvPlayer& kPlayer, CvCity* pCity, bool bGi
 inline bool EvaluateIncomingDealFC(CvPlayer& kPlayer, PlayerTypes eFromPlayer, CvDeal* pDeal) {
     const PlayerTypes ePlayer = kPlayer.GetID();
     if (!IsFullControlSeat(ePlayer) || !kPlayer.isAlive() || !pDeal) return false;
-    if (!CivFC::GetConfig().IsSubsystemEnabled(CivFC::SUB_DIPLOMACY_PROACTIVE)) return false;
+    // Bug #51 Fix: When neural diplomacy is disabled via CIV5_FC_SUBSYSTEM_MASK, preserve
+    // vanilla CvDiplomacyAI's bAccepted decision rather than rejecting every incoming deal.
+    if (!CivFC::GetConfig().IsSubsystemEnabled(CivFC::SUB_DIPLOMACY_PROACTIVE)) return true;
     OwnershipAudit& audit = OwnershipAudit::Instance();
     audit.SetCurrentTurn(GC.getGame().getGameTurn());
     // Bug #24 Fix: Force snapshot re-extraction on AI-turn incoming deals (and post-liberation deals)

@@ -2014,6 +2014,7 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
         if (chosen.id == DIPLO_WAIT) {
             continue;
         }
+        const int prevActionsExecuted = actionsExecuted;
 
         auto traceCommitFail = [&](int reqVerb, const char* actionName) {
             if (!IsOverrideTraceEnabled()) return;
@@ -2256,6 +2257,9 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
                 cd.RecordCategory(iSeat, iOther, diplo_detail::DIPLO_CD_OPEN_BORDERS, iTurn);
                 ++actionsExecuted;
             }
+        }
+        if (actionsExecuted > prevActionsExecuted) {
+            NotifyWorldCombatResolved(eMyPlayer);
         }
     }
 

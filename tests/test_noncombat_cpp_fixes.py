@@ -449,3 +449,91 @@ def test_referee_rules_parity_clean_on_owned_cpp_headers() -> None:
     assert meta["category_c_hits"] == 0, f"Category-C violation in our C++ diff: {findings}"
     assert meta["standard_speed_hits"] == 0, f"Standard-speed constant in our C++ diff: {findings}"
     assert not any(f.get("hard_violation") for f in findings), f"Hard violation: {findings}"
+
+
+# ============================================================================
+# 5. Bugs #50 & #51 + Diplo Stale-Cache Regression Tests
+# ============================================================================
+
+
+def test_bug50_fcst_v1_backward_compat_and_v2_serialization() -> None:
+    src = _strip_cpp_comments(PLAYER_H.read_text(encoding="utf-8"))
+    assert "struct DiploCooldownStateV1" in src
+    assert "struct FullControlSaveStateBlobV1" in src
+    save_fn = _extract_cpp_function(src, r"\binline\s+void\s+SaveFullControlState\s*\(")
+    assert "out.version           = 2u;" in save_fn or "out.version = 2u;" in save_fn
+    load_fn = _extract_cpp_function(src, r"\binline\s+bool\s+LoadFullControlStateBytes\s*\(")
+    assert "hdrVersion == 2u" in load_fn
+    assert "hdrVersion == 1u" in load_fn
+    assert "sizeof(FullControlSaveStateBlobV1)" in load_fn
+    assert "last_trade_cat_turn[i][j][c] = v1.diplo_cooldowns.last_trade_prop_turn[i][j]" in load_fn
+
+
+def test_bug51_builtin_ai_substitute_scope_and_diplo_cache_refresh() -> None:
+    core_src = _strip_cpp_comments((REPO_ROOT / "cpp/policy/CivFullControlCore.h").read_text(encoding="utf-8"))
+    player_src = _strip_cpp_comments(PLAYER_H.read_text(encoding="utf-8"))
+    diplo_src = _strip_cpp_comments(DIPLO_H.read_text(encoding="utf-8"))
+
+    # BuiltinAISubstituteScope exists and gates IsFullControlSeat
+    assert "struct BuiltinAISubstituteScope" in core_src
+    is_fc_fn = _extract_cpp_function(core_src, r"\binline\s+bool\s+IsFullControlSeat\s*\(\s*PlayerTypes")
+    assert "BuiltinAISubstituteScope::IsActiveFor(pid)" in is_fc_fn
+
+    # Disabled subsystems hand off to built-in AI instead of dropping orders silently
+    pre_fn = _extract_cpp_function(player_src, r"\binline\s+void\s+RunFullControlTurnPre\s*\(")
+    assert "kPlayer.AI_chooseResearch();" in pre_fn
+    assert "kPlayer.AI_ChoosePolicy();" in pre_fn
+
+    diplo_fn = _extract_cpp_function(player_src, r"\binline\s+void\s+RunFullControlDiplomacy\s*\(")
+    assert "kPlayer.GetDiplomacyAI()->DoTurn(" in diplo_fn
+    assert "RunProactiveDiplomacy(kPlayer, brain, audit) > 0" in diplo_fn
+
+    inc_fn = _extract_cpp_function(player_src, r"\binline\s+bool\s+EvaluateIncomingDealFC\s*\(")
+    assert "if (!CivFC::GetConfig().IsSubsystemEnabled(CivFC::SUB_DIPLOMACY_PROACTIVE)) return true;" in inc_fn
+
+    cities_fn = _extract_cpp_function(player_src, r"\binline\s+void\s+RunFullControlCities\s*\(")
+    assert "pCity->AI_chooseProduction(false, false);" in cities_fn
+    assert "kPlayer.GetEconomicAI()->DoTurn();" in cities_fn
+
+    conq_fn = _extract_cpp_function(player_src, r"\binline\s+void\s+RunFullControlConquerCity\s*\(")
+    assert "kPlayer.AI_conquerCity(pCity, bGift, bAllowSphereRemoval);" in conq_fn
+
+    # Proactive diplomacy refreshes WorldEncodeCache on state mutations
+    pro_fn = _extract_cpp_function(diplo_src, r"\binline\s+int\s+RunProactiveDiplomacy\s*\(")
+    assert "NotifyWorldCombatResolved(eMyPlayer);" in pro_fn
+
+    # Standalone g++ compile+run check for BuiltinAISubstituteScope RAII behavior
+    gxx = shutil.which("g++")
+    if gxx is not None:
+        code = r'''
+#include "CivFullControlCore.h"
+#include <cassert>
+int main() {
+    CivFC::Config cfg;
+    cfg.full_control_mask = 1ULL;
+    CivFC::SetConfigForTest(cfg);
+    assert(CivFC::IsFullControlSeat(0));
+    {
+        CivFC::BuiltinAISubstituteScope s1(0);
+        assert(!CivFC::IsFullControlSeat(0));
+        {
+            CivFC::BuiltinAISubstituteScope s2(0);
+            assert(!CivFC::IsFullControlSeat(0));
+        }
+        assert(!CivFC::IsFullControlSeat(0));
+    }
+    assert(CivFC::IsFullControlSeat(0));
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            src_p = Path(tmp) / "test_scope.cpp"
+            bin_p = Path(tmp) / "test_scope"
+            src_p.write_text(code, encoding="utf-8")
+            subprocess.run(
+                [gxx, "-std=c++14", "-Wall", "-Wextra", "-Werror", f"-I{REPO_ROOT / 'cpp/policy'}", str(src_p), "-o", str(bin_p)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run([str(bin_p)], check=True)

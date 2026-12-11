@@ -67,3 +67,28 @@ def test_submask_arm_envs_preserve_prince_vs_king_and_bitmasks() -> None:
         "builtin_diplo", engine_profile="v26_space_conv_r6", db_path="d", lua_path="l", checkpoint="w.cvfc", audit_path="a", seed=1
     )
     assert int(e_diplo["CIV5_FC_SUBSYSTEM_MASK"], 16) == (0x7FFF & ~(1 << 12))
+    e_po = t2.build_submask_arm_env(
+        "builtin_prod_only", engine_profile="v26_space_conv_r6", db_path="d", lua_path="l", checkpoint="w.cvfc", audit_path="a", seed=1
+    )
+    assert int(e_po["CIV5_FC_SUBSYSTEM_MASK"], 16) == (0x7FFF & ~(1 << 1))
+    e_bo = t2.build_submask_arm_env(
+        "builtin_buy_only", engine_profile="v26_space_conv_r6", db_path="d", lua_path="l", checkpoint="w.cvfc", audit_path="a", seed=1
+    )
+    assert int(e_bo["CIV5_FC_SUBSYSTEM_MASK"], 16) == (0x7FFF & ~(1 << 3))
+    e_res = t2.build_submask_arm_env(
+        "builtin_research", engine_profile="v26_space_conv_r6", db_path="d", lua_path="l", checkpoint="w.cvfc", audit_path="a", seed=1
+    )
+    assert int(e_res["CIV5_FC_SUBSYSTEM_MASK"], 16) == (0x7FFF & ~(1 << 0))
+
+
+def test_compute_cf_branch_score_blocks_disband_reward_hacking_and_values_material() -> None:
+    # A unit that fights and dies (losses=1, mil_units=3) must STILL beat disbanding to dodge a loss
+    # (losses=0, mil_units=3, tag=UNIT_DISBAND) because disband carries an explicit anti-hack penalty.
+    fought = {"ok": True, "cp_leak": 0, "cap_lost": False, "cities_lost": 0, "kills_total": 0, "losses_total": 1, "term_mil_units": 3}
+    disbanded = {"ok": True, "cp_leak": 0, "cap_lost": False, "cities_lost": 0, "kills_total": 0, "losses_total": 0, "term_mil_units": 3}
+    assert t2.is_disband_candidate_tag("UNIT_DISBAND")
+    assert not t2.is_disband_candidate_tag("RANGED_ATTACK")
+    assert t2.compute_cf_branch_score(disbanded, cand_tag="UNIT_DISBAND") < t2.compute_cf_branch_score(fought, cand_tag="RANGED_ATTACK")
+    # Preserving more surviving army material & science must score higher at equal K/D
+    richer = dict(fought, term_mil_units=5, term_sci=120, term_prod=50)
+    assert t2.compute_cf_branch_score(richer) > t2.compute_cf_branch_score(fought)

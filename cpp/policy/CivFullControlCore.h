@@ -648,11 +648,49 @@ inline bool IsSubsystemEnabled(Subsystem sub) {
     return GetConfig().IsSubsystemEnabled(sub);
 }
 
+// RAII diagnostic scope that temporarily yields Full-Control ownership of `ePlayer`
+// back to the engine's built-in AI ONLY when a specific subsystem bit is explicitly
+// cleared in CIV5_FC_SUBSYSTEM_MASK (never entered in normal pure-neural mode where
+// all 15 subsystem bits are enabled, and never affects CIV5_FULL_CONTROL_MASK=0).
+struct BuiltinAISubstituteScope {
+    int  seat;
+    bool active;
+
+    static uint64_t& Mask() {
+        static thread_local uint64_t s_mask = 0ULL;
+        return s_mask;
+    }
+
+    static bool IsActiveFor(int pid) {
+        if (pid < 0 || pid >= MAX_SEATS) {
+            return false;
+        }
+        return ((Mask() >> static_cast<unsigned>(pid)) & 1ULL) != 0ULL;
+    }
+
+    explicit BuiltinAISubstituteScope(PlayerTypes ePlayer)
+        : seat(static_cast<int>(ePlayer)), active(false) {
+        if (seat >= 0 && seat < MAX_SEATS && !IsActiveFor(seat)) {
+            Mask() |= (1ULL << static_cast<unsigned>(seat));
+            active = true;
+        }
+    }
+
+    ~BuiltinAISubstituteScope() {
+        if (active && seat >= 0 && seat < MAX_SEATS) {
+            Mask() &= ~(1ULL << static_cast<unsigned>(seat));
+        }
+    }
+};
+
 // Dedicated Full-Control seat predicate used at every CP AI entry point.
 // CvPlayer::isHuman(...) is NEVER spoofed so game rules/handicaps stay 100% authentic.
 inline bool IsFullControlSeat(PlayerTypes ePlayer) {
     const int pid = static_cast<int>(ePlayer);
     if (pid < 0 || pid >= MAX_SEATS) {
+        return false;
+    }
+    if (BuiltinAISubstituteScope::IsActiveFor(pid)) {
         return false;
     }
 #ifdef _CvPreGame_H

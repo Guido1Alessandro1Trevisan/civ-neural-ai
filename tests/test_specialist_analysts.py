@@ -444,3 +444,44 @@ def test_event_trigger_deduplication_llm_failover_and_atomic_dossiers(tmp_path: 
     # 5. Standalone CLI deterministic-only mode succeeds cleanly
     rc = spec.main(["--repo-dir", str(tmp_path), "--runs-dir", str(runs), "--deterministic-only", "--force"])
     assert rc == 0
+
+
+def test_bug52_deity_playbook_macro_excludes_dead_seats_from_primary_curves(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    eval_path = runs / "eval_dead_filter" / "eval_games.jsonl"
+    rows = []
+    # 5 alive seats at T200 (sci=200, cities=5, wonders=10) + 5 dead seats at T200 (alive=False, all zeros)
+    for i in range(10):
+        alive_t200 = i < 5
+        rows.append(
+            {
+                "seed": 960001 + i,
+                "rc": 0,
+                "end_turn": 300 if alive_t200 else 150,
+                "cap_lost": not alive_t200,
+                "bankrupt_turns": 30 if alive_t200 else 15,
+                "unhappy_turns": 60 if alive_t200 else 30,
+                "snapshots": {
+                    "t200": {
+                        "alive": alive_t200,
+                        "cities": 5 if alive_t200 else 0,
+                        "pop": 40 if alive_t200 else 0,
+                        "sci": 200 if alive_t200 else 0,
+                        "workers": 4 if alive_t200 else 0,
+                        "wonders": 10 if alive_t200 else 0,
+                    }
+                },
+            }
+        )
+    _write_jsonl(eval_path, rows)
+    d = spec.digest_deity_playbook_macro(tmp_path, runs)
+    assert d["curves"]["t200"]["alive_n"] == 5
+    assert d["curves"]["t200"]["total_n"] == 10
+    # Primary alive-only curve must NOT dilute with the 5 dead zero seats
+    assert d["curves"]["t200"]["sci"]["mean"] == 200.0
+    assert d["curves"]["t200"]["cities"]["mean"] == 5.0
+    assert d["curves"]["t200"]["wonders"]["mean"] == 10.0
+    # All-seats curve preserved for transparency
+    assert d["curves_all_seats"]["t200"]["sci"]["mean"] == 100.0
+    assert d["health"]["bankrupt_per_alive_turn"] == 0.1
+    assert d["health"]["unhappy_per_alive_turn"] == 0.2

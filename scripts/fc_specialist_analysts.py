@@ -283,20 +283,52 @@ def digest_deity_playbook_macro(repo_dir: Path, runs_dir: Path) -> Dict[str, Any
     trigger_sig = _hash_sig(sig_parts) if has_artifacts else ""
 
     curves: Dict[str, Dict[str, Any]] = {}
+    curves_all_seats: Dict[str, Dict[str, Any]] = {}
     for tk in ("t50", "t100", "t150", "t200"):
-        bucket: Dict[str, List[float]] = {m: [] for m in ("cities", "pop", "sci", "workers", "wonders")}
+        bucket_alive: Dict[str, List[float]] = {m: [] for m in ("cities", "pop", "sci", "workers", "wonders")}
+        bucket_all: Dict[str, List[float]] = {m: [] for m in ("cities", "pop", "sci", "workers", "wonders")}
+        alive_count = 0
+        total_snap_count = 0
         for r in valid_rows:
             snaps = r.get("snapshots") if isinstance(r.get("snapshots"), Mapping) else {}
             snap = snaps.get(tk) if isinstance(snaps.get(tk), Mapping) else {}
+            # Bug #52 Fix: Filter out eliminated seats (alive == False or cities == 0) from primary
+            # macro curves so dead seats are never averaged in as zeros; keep all_seats alongside.
+            has_any_val = any(
+                _safe_float(snap.get(m)) is not None or _safe_float(r.get(f"{tk}_{m}")) is not None
+                for m in ("cities", "pop", "sci", "workers", "wonders")
+            )
+            if not has_any_val:
+                continue
+            total_snap_count += 1
+            snap_alive = snap.get("alive")
+            snap_cities = _safe_float(snap.get("cities"))
+            if snap_cities is None:
+                snap_cities = _safe_float(r.get(f"{tk}_cities"))
+            is_alive_at_t = (snap_alive is not False) and (snap_alive != 0) and (
+                snap_cities is None or snap_cities > 0.0
+            )
+            if is_alive_at_t:
+                alive_count += 1
             for m in ("cities", "pop", "sci", "workers", "wonders"):
                 val = _safe_float(snap.get(m))
                 if val is None:
                     val = _safe_float(r.get(f"{tk}_{m}"))
                 if val is not None:
-                    bucket[m].append(val)
+                    bucket_all[m].append(val)
+                    if is_alive_at_t:
+                        bucket_alive[m].append(val)
         curves[tk] = {
+            **{
+                m: {"mean": _mean_opt(vals), "median": _median_opt(vals), "n": len(vals)}
+                for m, vals in bucket_alive.items()
+            },
+            "alive_n": alive_count,
+            "total_n": total_snap_count,
+        }
+        curves_all_seats[tk] = {
             m: {"mean": _mean_opt(vals), "median": _median_opt(vals), "n": len(vals)}
-            for m, vals in bucket.items()
+            for m, vals in bucket_all.items()
         }
 
     # Game-level health, Space funnel, embarked losses, win modes
@@ -305,6 +337,17 @@ def digest_deity_playbook_macro(repo_dir: Path, runs_dir: Path) -> Dict[str, Any
     bankrupt_clean = [v for v in bankrupt_vals if v is not None]
     unhappy_vals = [_safe_float(r.get("unhappy_turns")) for r in valid_rows]
     unhappy_clean = [v for v in unhappy_vals if v is not None]
+    bankrupt_rates: List[float] = []
+    unhappy_rates: List[float] = []
+    for r in valid_rows:
+        et = _safe_float(r.get("end_turn"))
+        if et is not None and et > 0:
+            bt = _safe_float(r.get("bankrupt_turns"))
+            if bt is not None:
+                bankrupt_rates.append(bt / et)
+            ut = _safe_float(r.get("unhappy_turns"))
+            if ut is not None:
+                unhappy_rates.append(ut / et)
 
     cap_lost_cnt = sum(1 for r in valid_rows if bool(r.get("cap_lost")))
     cap_lost_pct = round(100.0 * cap_lost_cnt / n_games, 2) if n_games > 0 else None
@@ -385,11 +428,13 @@ def digest_deity_playbook_macro(repo_dir: Path, runs_dir: Path) -> Dict[str, Any
         "rival_wins": rival_wins,
         "win_modes": dict(win_modes),
         "bankrupt_turns_mean": _mean_opt(bankrupt_clean),
+        "bankrupt_per_alive_turn": _mean_opt(bankrupt_rates),
         "bankrupt_15t_pct": (
             round(100.0 * sum(1 for v in bankrupt_clean if v >= 15.0) / len(bankrupt_clean), 1)
             if bankrupt_clean else None
         ),
         "unhappy_turns_mean": _mean_opt(unhappy_clean),
+        "unhappy_per_alive_turn": _mean_opt(unhappy_rates),
         "cap_lost_pct": cap_lost_pct,
         "apollo_games": apollo_games,
         "ss_parts_added": ss_parts_total,
@@ -501,6 +546,7 @@ def digest_deity_playbook_macro(repo_dir: Path, runs_dir: Path) -> Dict[str, Any
             "latest_h10_summary": str(latest_h10) if latest_h10 else None,
         },
         "curves": curves,
+        "curves_all_seats": curves_all_seats,
         "health": health,
         "h10_fullgame": h10_fg_digest,
         "alerts": alerts,

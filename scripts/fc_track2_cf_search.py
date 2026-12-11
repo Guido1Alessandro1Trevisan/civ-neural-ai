@@ -51,19 +51,54 @@ DEFAULT_OUT_DIR = REPO_ROOT / "runs/track2_cf_search_v1"
 DEFAULT_TARGETS_JSON = REPO_ROOT / "runs/h10_teacher_diagnostic_v3/ladder_targets.json"
 
 SUBMASK_ALL_NEURAL = 0x7FFF
+SUBMASK_NO_PROD_ONLY = 0x7FFF & ~(1 << 1)
+SUBMASK_NO_BUY_ONLY = 0x7FFF & ~(1 << 3)
 SUBMASK_NO_PROD_BUY = 0x7FFF & ~((1 << 1) | (1 << 3))
+SUBMASK_NO_RESEARCH = 0x7FFF & ~(1 << 0)
 SUBMASK_NO_DIPLO = 0x7FFF & ~(1 << 12)
+SUBMASK_NO_CITIZENS = 0x7FFF & ~(1 << 2)
 
 
-def compute_cf_branch_score(res: Mapping[str, Any]) -> float:
-    """Strictly FoW-legal 5T counterfactual branch score (higher is better)."""
+def is_disband_candidate_tag(tag: str) -> bool:
+    """Detect unit-disband/delete candidate tags that exploit naive K/D by dodging deaths."""
+    t = str(tag or "").upper()
+    return any(w in t for w in ("DISBAND", "DELETE_UNIT", "SCRAP", "KILL_UNIT", "SUICIDE"))
+
+
+def compute_cf_branch_score(res: Mapping[str, Any], *, cand_tag: str = "") -> float:
+    """Strictly FoW-legal multi-horizon counterfactual branch score (higher is better).
+
+    Eliminates 5T K/D disband reward hacking by:
+      1. Scoring surviving army material (military units + military strength),
+      2. Scoring economy/science/city preservation alongside survival and K/D, and
+      3. Applying a hard anti-disband penalty so deleting a unit to avoid a loss never wins.
+    """
     if not res.get("ok") or int(res.get("cp_leak", 1)) != 0:
         return -1e9
     surv = 20.0 if not bool(res.get("cap_lost", True)) else 0.0
     cities_lost = float(res.get("cities_lost", 0) or 0)
     kills = float(res.get("kills_total", 0) or 0)
     losses = float(res.get("losses_total", 0) or 0)
-    return surv - 5.0 * cities_lost + 1.0 * (kills - losses) + 0.15 * kills
+    mil_units = float(res.get("term_mil_units", 0) or 0)
+    mil_str = float(res.get("term_mil_str", 0) or 0)
+    term_sci = float(res.get("term_sci", 0) or 0)
+    term_prod = float(res.get("term_prod", 0) or 0)
+    term_pop = float(res.get("term_pop", 0) or 0)
+    bkr = float(res.get("bankrupt_turns", 0) or 0)
+    disband_pen = -5.0 if is_disband_candidate_tag(cand_tag) else 0.0
+    return (
+        surv
+        - 5.0 * cities_lost
+        + 1.0 * (kills - losses)
+        + 0.15 * kills
+        + 0.50 * mil_units
+        + min(3.0, 0.002 * mil_str)
+        + min(4.0, 0.015 * term_sci)
+        + min(3.0, 0.03 * term_prod)
+        + min(3.0, 0.04 * term_pop)
+        - 0.10 * bkr
+        + disband_pen
+    )
 
 
 def select_diverse_candidates(dec: Mapping[str, Any], *, max_k: int = 6) -> List[int]:
@@ -180,9 +215,21 @@ def build_submask_arm_env(
     )
     if arm == "w7_greedy":
         env["CIV5_FC_SUBSYSTEM_MASK"] = hex(SUBMASK_ALL_NEURAL)
+    elif arm == "builtin_prod_only":
+        env["CIV5_FULL_CONTROL_STRICT"] = "0"
+        env["CIV5_FC_SUBSYSTEM_MASK"] = hex(SUBMASK_NO_PROD_ONLY)
+    elif arm == "builtin_buy_only":
+        env["CIV5_FULL_CONTROL_STRICT"] = "0"
+        env["CIV5_FC_SUBSYSTEM_MASK"] = hex(SUBMASK_NO_BUY_ONLY)
     elif arm == "builtin_prod_buy":
         env["CIV5_FULL_CONTROL_STRICT"] = "0"
         env["CIV5_FC_SUBSYSTEM_MASK"] = hex(SUBMASK_NO_PROD_BUY)
+    elif arm == "builtin_research":
+        env["CIV5_FULL_CONTROL_STRICT"] = "0"
+        env["CIV5_FC_SUBSYSTEM_MASK"] = hex(SUBMASK_NO_RESEARCH)
+    elif arm == "builtin_citizens":
+        env["CIV5_FULL_CONTROL_STRICT"] = "0"
+        env["CIV5_FC_SUBSYSTEM_MASK"] = hex(SUBMASK_NO_CITIZENS)
     elif arm == "builtin_diplo":
         env["CIV5_FULL_CONTROL_STRICT"] = "0"
         env["CIV5_FC_SUBSYSTEM_MASK"] = hex(SUBMASK_NO_DIPLO)
@@ -276,7 +323,8 @@ def run_one_rollout_custom(
         mk = int(xr.get("major_combat_kills", 0) or 0)
         ml = int(xr.get("major_combat_losses", 0) or 0)
         cap_lost = bool(e_info.get("cap_lost", False))
-        term_alive = bool((s_info.get("snapshots") or {}).get("terminal", {}).get("alive", True))
+        term_snap = (s_info.get("snapshots") or {}).get("terminal") or {}
+        term_alive = bool(term_snap.get("alive", True))
         if not term_alive:
             cap_lost = True
         cities_lost = int(e_info.get("cities_lost", 0) or 0)
@@ -320,6 +368,12 @@ def run_one_rollout_custom(
             "apollo": apollo,
             "ss_parts_added": ss_added,
             "t200_sci": t200_sci,
+            "term_cities": int(term_snap.get("cities", 0) or 0),
+            "term_pop": int(term_snap.get("pop", 0) or 0),
+            "term_sci": int(term_snap.get("sci", 0) or 0),
+            "term_prod": int(term_snap.get("prod", 0) or 0),
+            "term_mil_units": int(term_snap.get("military_units", 0) or 0),
+            "term_mil_str": int(term_snap.get("military", 0) or 0),
             "wall_s": round(time.monotonic() - t0, 2),
             "bc_rows": bc_rows,
             "recs": recs,
@@ -339,7 +393,21 @@ def run_worker(args: argparse.Namespace) -> None:
     # ---------------- PART A: -30T Subsystem Decomposition ----------------
     targets = json.loads(Path(args.targets_json).read_text())
     my_targets = [t for i, t in enumerate(targets) if (i % n_sh) == si]
-    submask_arms = ("w7_greedy", "builtin_prod_buy", "builtin_diplo", "builtin_tact", "builtin_war_pkg", "builtin_ai")
+    submask_arms = (
+        tuple(a.strip() for a in str(getattr(args, "submask_arms", "")).split(",") if a.strip())
+        if getattr(args, "submask_arms", "")
+        else (
+            "w7_greedy",
+            "builtin_prod_only",
+            "builtin_buy_only",
+            "builtin_prod_buy",
+            "builtin_research",
+            "builtin_diplo",
+            "builtin_tact",
+            "builtin_war_pkg",
+            "builtin_ai",
+        )
+    )
     submask_rows: List[Dict[str, Any]] = []
 
     shm_root = Path("/dev/shm") if Path("/dev/shm").is_dir() else Path(tempfile.gettempdir())
@@ -359,7 +427,7 @@ def run_worker(args: argparse.Namespace) -> None:
                 arm="w7_greedy",
                 seed=int(t["seed"]),
                 map_name=str(t["map"]),
-                binary=args.binary,
+                binary=(getattr(args, "snap_binary", "") or args.binary),
                 checkpoint=args.checkpoint,
                 db_path=args.db_path,
                 lua_path=args.lua_root,
@@ -412,14 +480,17 @@ def run_worker(args: argparse.Namespace) -> None:
         print(f"[track2-worker shard {si}] Part A DONE rows={len(submask_rows)}", flush=True)
 
         # ---------------- PART B: 5T Matched-RNG Counterfactual Search ----------------
-        bank_dir = Path(args.bank_dir)
-        manifest = json.loads((bank_dir / "manifest.json").read_text())
-        train_saves, _ = ei.split_king_siege_saves(manifest, difficulty="king", n_train=50)
-        my_saves = [e for i, e in enumerate(train_saves) if (i % n_sh) == si]
-
         cf_decisions_meta: List[Dict[str, Any]] = []
         cf_improved_recs: List[Dict[str, Any]] = []
         cf_ctrl_recs: List[Dict[str, Any]] = []
+
+        if getattr(args, "skip_part_b", False):
+            my_saves = []
+        else:
+            bank_dir = Path(args.bank_dir)
+            manifest = json.loads((bank_dir / "manifest.json").read_text())
+            train_saves, _ = ei.split_king_siege_saves(manifest, difficulty="king", n_train=50)
+            my_saves = [e for i, e in enumerate(train_saves) if (i % n_sh) == si]
 
         # Step B1: run baseline 5T with bc.jsonl + g.fct1 for all my_saves in parallel
         def _run_base_b(ent: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -525,7 +596,8 @@ def run_worker(args: argparse.Namespace) -> None:
             )
             r.pop("bc_rows", None)
             r.pop("recs", None)
-            r["cf_score"] = compute_cf_branch_score(r)
+            c_tag = str((_dec.get("candidates") or [{}])[c_idx].get("tag", "")) if 0 <= c_idx < len(_dec.get("candidates") or []) else ""
+            r["cf_score"] = compute_cf_branch_score(r, cand_tag=c_tag)
             return d_slot, c_idx, r
 
         if branch_jobs:
@@ -556,6 +628,54 @@ def run_worker(args: argparse.Namespace) -> None:
             delta_kd = int(best_r["net_kd"]) - int(ch_res["net_kd"])
             any_diff = any(abs(float(r["cf_score"]) - ch_score) > 1e-6 for _, r in valid_br)
             strict_improved = (best_ci != ch) and (delta_score >= 1.0)
+            cand_scores_map = {
+                str(ci): {
+                    "tag": str(dec["candidates"][int(ci)].get("tag", "")),
+                    "score": round(float(r["cf_score"]), 3),
+                    "net_kd": int(r["net_kd"]),
+                    "cap_lost": bool(r["cap_lost"]),
+                    "term_mil_units": int(r.get("term_mil_units", 0)),
+                }
+                for ci, r in sorted(valid_br)
+            }
+            retest_confirmed = None
+            retest_delta = None
+            retest_reps = int(getattr(args, "retest_rng_reps", 0) or 0)
+            if strict_improved and retest_reps > 0:
+                save_p = (bank_dir / str(dr["ent"]["save_rel"])).resolve()
+                rt_deltas: List[float] = []
+                for rep_i in range(1, retest_reps + 1):
+                    rt_seed = int(dr["ent"]["seed"]) + 100003 * rep_i
+                    rt_env = h10.build_arm_env(
+                        "w7_greedy",
+                        engine_profile=ei.DEFAULT_ENGINE_PROFILE,
+                        db_path=args.db_path,
+                        lua_path=args.lua_root,
+                        checkpoint=args.checkpoint,
+                        audit_path="/dev/null",
+                        seed=rt_seed,
+                        temp=0.0,
+                        rep=rep_i,
+                        opp_handicap="HANDICAP_KING",
+                    )
+                    rt_ch = run_one_rollout_custom(
+                        env=rt_env, seed=rt_seed, map_name=str(dr["ent"]["map"]), binary=args.binary,
+                        db_path=args.db_path, lua_flags=lua_flags, turns=int(args.cf_horizon),
+                        load_save=save_p, replay_line=build_replay_command_line(dec, ch), timeout_sec=120.0,
+                    )
+                    rt_best = run_one_rollout_custom(
+                        env=rt_env, seed=rt_seed, map_name=str(dr["ent"]["map"]), binary=args.binary,
+                        db_path=args.db_path, lua_flags=lua_flags, turns=int(args.cf_horizon),
+                        load_save=save_p, replay_line=build_replay_command_line(dec, int(best_ci)), timeout_sec=120.0,
+                    )
+                    if rt_ch.get("ok") and rt_best.get("ok") and int(rt_ch.get("cp_leak", 1)) == 0 and int(rt_best.get("cp_leak", 1)) == 0:
+                        s_ch = compute_cf_branch_score(rt_ch, cand_tag=str(dec["candidates"][ch].get("tag", "")))
+                        s_b = compute_cf_branch_score(rt_best, cand_tag=str(dec["candidates"][int(best_ci)].get("tag", "")))
+                        rt_deltas.append(s_b - s_ch)
+                retest_delta = round(float(np.mean(rt_deltas)), 3) if rt_deltas else None
+                retest_confirmed = bool(rt_deltas and float(np.mean(rt_deltas)) >= 0.5)
+                if not retest_confirmed:
+                    strict_improved = False
 
             cf_decisions_meta.append(
                 {
@@ -574,6 +694,8 @@ def run_worker(args: argparse.Namespace) -> None:
                     "replay_parity": replay_parity,
                     "any_diff": any_diff,
                     "strict_improved": strict_improved,
+                    "retest_confirmed": retest_confirmed,
+                    "retest_delta": retest_delta,
                     "w7_score": round(ch_score, 3),
                     "best_score": round(best_score, 3),
                     "delta_score": round(delta_score, 3),
@@ -581,6 +703,7 @@ def run_worker(args: argparse.Namespace) -> None:
                     "w7_cap_lost": bool(ch_res["cap_lost"]),
                     "best_cap_lost": bool(best_r["cap_lost"]),
                     "cp_leak": sum(int(r.get("cp_leak", 0)) for _, r in valid_br),
+                    "candidate_scores": cand_scores_map,
                 }
             )
             if strict_improved and dr["rec"] is not None:
@@ -751,6 +874,17 @@ def launch_fleet(args: argparse.Namespace) -> int:
                 code_cmd = f"set -o pipefail; tar -C {REPO_ROOT} --exclude=__pycache__ -cf - scripts src | {ssh} 'tar -C {rr} -xf -'"
                 subprocess.run(["bash", "-c", code_cmd], check=True, timeout=600)
                 fleet._scp_to([targets_local], ip, rr)
+                if args.snap_binary:
+                    # The fleet only stages --binary; push the snapshot binary when the VM lacks it.
+                    has = subprocess.run(
+                        [*fleet._ssh_base(ip), f"test -x {args.snap_binary}"], capture_output=True, timeout=60
+                    )
+                    if has.returncode != 0:
+                        subprocess.run(
+                            [*fleet._ssh_base(ip), f"mkdir -p {Path(args.snap_binary).parent}"], check=True, timeout=60
+                        )
+                        fleet._scp_to([Path(args.snap_binary)], ip, args.snap_binary)
+                        subprocess.run([*fleet._ssh_base(ip), f"chmod +x {args.snap_binary}"], check=True, timeout=60)
 
                 my_saves = [e for i, e in enumerate(train_saves) if (i % n_sh) == si]
                 rel = ["manifest.json"] + [str(e["save_rel"]) for e in my_saves]
@@ -763,7 +897,11 @@ def launch_fleet(args: argparse.Namespace) -> int:
                     f"--binary {info['binary']} --checkpoint {rr}/weights/{ckpt.name} "
                     f"--db-path {fleet.DEFAULT_DB} --lua-root {fleet.DEFAULT_LUA} "
                     f"--cf-horizon {args.cf_horizon} --cf-max-unit {args.cf_max_unit} --cf-max-k {args.cf_max_k} "
-                    f"--shard-idx {si} --num-shards {n_sh} --workers {args.workers} --out-dir {rr}/out"
+                    f"--retest-rng-reps {args.retest_rng_reps} "
+                    + (f"--skip-part-b " if args.skip_part_b else "")
+                    + (f"--snap-binary {args.snap_binary} " if args.snap_binary else "")
+                    + (f"--submask-arms {args.submask_arms} " if args.submask_arms else "")
+                    + f"--shard-idx {si} --num-shards {n_sh} --workers {args.workers} --out-dir {rr}/out"
                 )
                 r = subprocess.run([*fleet._ssh_base(ip), cmd], capture_output=True, text=True, timeout=1800)
                 (out_dir / f"shard_{si:02d}.log").write_text((r.stdout or "") + "\n--- STDERR ---\n" + (r.stderr or "")[-4000:])
@@ -817,6 +955,15 @@ def main() -> int:
     ap.add_argument("--cf-horizon", type=int, default=5)
     ap.add_argument("--cf-max-unit", type=int, default=6)
     ap.add_argument("--cf-max-k", type=int, default=6)
+    ap.add_argument("--retest-rng-reps", type=int, default=1, help="Independent fresh-RNG retest count for winning CF actions")
+    ap.add_argument("--skip-part-b", action="store_true", help="Run Part A (-30T subsystem isolation) only")
+    ap.add_argument(
+        "--snap-binary",
+        default="",
+        help="Binary that replays Turn-0 -> -30T to write Part A snapshots (default: --binary). Use the binary the "
+        "ladder targets' cap_loss_turn came from, so the snapshot really is 30T before that game's capital loss.",
+    )
+    ap.add_argument("--submask-arms", default="", help="Optional comma-separated Part A submask arms")
     ap.add_argument("--shard-idx", type=int, default=0)
     ap.add_argument("--num-shards", type=int, default=1)
     args = ap.parse_args()
