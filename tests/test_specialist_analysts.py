@@ -519,3 +519,46 @@ def test_bug65_specialist_digesters_skip_rejected_and_invalid_evals(tmp_path: Pa
     assert d_ref["kd_integrity"]["pooled_kd"] is not None
     assert d_ref["kd_integrity"]["pooled_kd"] < 1.0  # must come from good_eval (~0.52), not rejected 100.0/50.0
 
+
+def test_bug69_specialist_digesters_exclude_h2h_and_separate_arms(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    eval_path = runs / "eval_fishtest_mixed" / "eval_games.jsonl"
+    rows = []
+    # 10 challenger king rows (pooled K/D = 0.50, bankrupt = 10)
+    for i in range(10):
+        rows.append({
+            "seed": 960001 + i, "rc": 0, "arm": "challenger", "difficulty": "king",
+            "cap_lost": i < 6, "bankrupt_turns": 10, "unhappy_turns": 20, "end_turn": 300,
+            "units_killed_land": 5, "units_lost_land": 10, "combat_kd_ratio": 0.5,
+            "snapshots": {"t200": {"alive": True, "cities": 4, "pop": 45, "sci": 240, "workers": 4, "wonders": 6}},
+        })
+    # 10 champion king rows (different arm, bankrupt = 40)
+    for i in range(10):
+        rows.append({
+            "seed": 960001 + i, "rc": 0, "arm": "champion", "difficulty": "king",
+            "cap_lost": i < 5, "bankrupt_turns": 40, "unhappy_turns": 50, "end_turn": 300,
+            "units_killed_land": 6, "units_lost_land": 10, "combat_kd_ratio": 0.6,
+            "snapshots": {"t200": {"alive": True, "cities": 4, "pop": 45, "sci": 220, "workers": 4, "wonders": 12}},
+        })
+    # 20 h2h mirror rows (6-seat Prince self-play, inflated K/D = 4.0, bankrupt = 120, low sci = 120)
+    for i in range(20):
+        rows.append({
+            "seed": 960001 + i, "rc": 0, "arm": "h2h_champion" if i % 2 else "h2h_challenger", "difficulty": "h2h",
+            "cap_lost": False, "bankrupt_turns": 120, "unhappy_turns": 120, "end_turn": 330,
+            "units_killed_land": 40, "units_lost_land": 10, "combat_kd_ratio": 4.0,
+            "snapshots": {"t200": {"alive": True, "cities": 3, "pop": 30, "sci": 120, "workers": 3, "wonders": 14}},
+        })
+    _write_jsonl(eval_path, rows)
+
+    d_macro = spec.digest_deity_playbook_macro(tmp_path, runs)
+    assert d_macro["health"]["n_valid_games"] == 10
+    assert d_macro["health"]["excluded_h2h_rows"] == 20
+    assert d_macro["health"]["difficulties"] == ["king"]
+    assert d_macro["health"]["bankrupt_turns_mean"] == 10.0
+    assert d_macro["health"]["pooled_kd"] == 0.5
+    assert d_macro["curves"]["t200"]["sci"]["mean"] == 240.0
+
+    d_ref = spec.digest_eval_control_budget_referee(tmp_path, runs)
+    assert d_ref["kd_integrity"]["pooled_kd"] == 0.5
+
+

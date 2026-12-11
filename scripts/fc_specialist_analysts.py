@@ -290,6 +290,37 @@ def _exact_mcnemar_pvalue(b: int, c: int) -> float:
     return round(min(1.0, 2.0 * tail), 6)
 
 
+def _select_primary_eval_cohort(
+    all_valid_rows: Sequence[Mapping[str, Any]],
+) -> Tuple[List[Mapping[str, Any]], str, Dict[str, int], int]:
+    """Exclude 6-seat H2H mirror rows and isolate a single vs-AI arm for primary macro/K-D metrics (Bug #69)."""
+    def _is_h2h_row(r: Mapping[str, Any]) -> bool:
+        diff = str(r.get("difficulty") or "").strip().lower()
+        arm = str(r.get("arm") or "").strip().lower()
+        return diff == "h2h" or arm.startswith("h2h_")
+
+    cohort_counts: Dict[str, int] = collections.Counter()
+    for r in all_valid_rows:
+        d_lbl = str(r.get("difficulty") or "unspecified").strip().lower() or "unspecified"
+        a_lbl = str(r.get("arm") or "default").strip().lower() or "default"
+        cohort_counts[f"{a_lbl}:{d_lbl}"] += 1
+
+    non_h2h_rows = [r for r in all_valid_rows if not _is_h2h_row(r)]
+    excluded_h2h_rows = len(all_valid_rows) - len(non_h2h_rows)
+    if non_h2h_rows:
+        arms_present = sorted({str(r.get("arm") or "").strip().lower() for r in non_h2h_rows if r.get("arm")})
+        if len(arms_present) > 1 and "challenger" in arms_present:
+            selected = [r for r in non_h2h_rows if str(r.get("arm") or "").strip().lower() == "challenger"]
+            active_cohort = "challenger (non-h2h)"
+        else:
+            selected = non_h2h_rows
+            active_cohort = f"{arms_present[0]} (non-h2h)" if len(arms_present) == 1 else "all_non_h2h"
+    else:
+        selected = list(all_valid_rows)
+        active_cohort = "all_rows_fallback"
+    return selected, active_cohort, dict(cohort_counts), excluded_h2h_rows
+
+
 def _row_kills_losses(row: Mapping[str, Any]) -> Tuple[int, int]:
     k = 0
     l = 0
@@ -323,7 +354,9 @@ def digest_deity_playbook_macro(repo_dir: Path, runs_dir: Path) -> Dict[str, Any
     latest_h10 = h10_files[0] if h10_files else None
 
     rows = read_jsonl(latest_eval) if latest_eval else []
-    valid_rows = [r for r in rows if _safe_int(r.get("rc"), 0) == 0]
+    all_valid_rows = [r for r in rows if _safe_int(r.get("rc"), 0) == 0]
+    valid_rows, active_cohort, cohort_counts, excluded_h2h_rows = _select_primary_eval_cohort(all_valid_rows)
+    diffs_in_active = sorted({str(r.get("difficulty") or "unspecified").strip().lower() for r in valid_rows})
     summary_data = _safe_load_json(latest_summary)
     h10_data = _safe_load_json(latest_h10)
 
@@ -470,6 +503,10 @@ def digest_deity_playbook_macro(repo_dir: Path, runs_dir: Path) -> Dict[str, Any
 
     health: Dict[str, Any] = {
         "n_valid_games": n_games,
+        "active_cohort": active_cohort,
+        "difficulties": diffs_in_active,
+        "cohort_counts": dict(cohort_counts),
+        "excluded_h2h_rows": excluded_h2h_rows,
         "official_wins": official_wins,
         "official_win_pct": round(100.0 * official_wins / n_games, 2) if n_games > 0 else None,
         "non_time_wins": non_time_wins,
@@ -1445,12 +1482,18 @@ def digest_eval_control_budget_referee(
     ledger_missing_raw_kd = 0
 
     latest_eval = eval_files[0] if eval_files else None
-    eval_rows = [r for r in (read_jsonl(latest_eval) if latest_eval else []) if _safe_int(r.get("rc"), 0) == 0]
-    if eval_rows:
+    all_eval_rows = [r for r in (read_jsonl(latest_eval) if latest_eval else []) if _safe_int(r.get("rc"), 0) == 0]
+    eval_rows = [
+        r for r in all_eval_rows
+        if str(r.get("difficulty") or "").strip().lower() != "h2h"
+        and not str(r.get("arm") or "").strip().lower().startswith("h2h_")
+    ] or all_eval_rows
+    kd_eval_rows, _ref_cohort, _ref_cohort_counts, _ref_excl_h2h = _select_primary_eval_cohort(all_eval_rows)
+    if kd_eval_rows:
         tot_k = 0
         tot_l = 0
         per_game_ratios: List[float] = []
-        for r in eval_rows:
+        for r in kd_eval_rows:
             k_i, l_i = _row_kills_losses(r)
             tot_k += k_i
             tot_l += l_i
