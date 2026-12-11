@@ -212,7 +212,7 @@ Zero extra daemons and `$0` extra GCP: event-driven directly inside [`scripts/fc
   - **Predictions:** `pred_0004` (macro plans, `p=0.45`) and `pred_0005` (single subsystem reaches net `+5`, `p=0.65`) both resolved as failed, unconfounded. Both forecasts were too confident.
 
 - **2026-12-11 05:25 UTC — Defense x Solvency teacher screen read (about `$1.3`); first student run on its data launched. No student result yet; no promotion at L1, L2 or L3.**
-  - **Teacher screen (Empirically Verified; `runs/stage3_defsolv_4arm_v1`, 137 of 144 games, `0` failed, `cp_leak=0`, fresh King seeds `8800001..8800036`, diagnostic binary `2ded648aead1` with Gate 0 passed).** The 7 missing games (one Spot preemption) are being rerun locally.
+  - **Teacher screen (Empirically Verified; `runs/stage3_defsolv_4arm_v1`, 137 of 144 games, `0` failed, `cp_leak=0`, fresh King seeds `8800001..8800036`, diagnostic binary `2ded648aead1` with Gate 0 passed).** The 7 missing games (one Spot preemption) are not in; a local rerun hit the per-game timeout and was discarded.
     | Arm | Wins | cap_lost (rescued/regressed) | Major K/D | Apollo / SS parts | True bankrupt turns | Unhappy turns | T150 science, paired |
     | --- | --- | --- | --- | --- | --- | --- | --- |
     | `w7_greedy` | `0/35` | `28` | `0.532` | `9 / 2` | `26.3` | `69.6` | |
