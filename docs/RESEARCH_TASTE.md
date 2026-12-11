@@ -38,13 +38,11 @@ Measured across `960001..960072` (72 fresh King seeds) and paired diagnostics (`
 
 ---
 
-## 3. Second Self-Improvement Loop: Prediction Calibration & Anti-Dogma
+## 3. Second Self-Improvement Loop: Choosing Questions, Calibration & Anti-Dogma
 
-1. **Pre-Register Every Significant Experiment (`runs/research_predictions.jsonl`):**
-   - Before launching any run `>= $0.50` or major training/search test, log a prediction:
-     `python3 scripts/fc_lab_memory.py --predict --tag <tag> --hypothesis "<...>" --p-success <0..1> --expected "<metric>" --assumptions "<...>" --falsify "<...>" --est-cost <usd>`
-   - Immediately after reading results, resolve it:
-     `python3 scripts/fc_lab_memory.py --resolve-prediction <pred_id> --observed "<metric>" --succeeded <0|1> --actual-cost <usd> [--confounded] [--repeated-mistake] --lesson "<...>"`
-2. **Track Researcher Self-Metrics (auto-injected every Director cycle):** Brier calibration score (lower is better), discoveries per `$10`, confounded-experiment count (target `0`), repeated-mistake count (target `0`), and verified search-free playing-strength lift per dollar.
-3. **10–15% Anti-Dogma Exploration Reserve:** Keep `~10–15%` of diagnostic compute open for unconventional hypotheses, challenging our own strongest beliefs, or revisiting previously unsuccessful methods when underlying conditions change (logged explicitly in `Reconsider If`).
-4. **Memory Consolidation:** Every ~5 new `docs/LAB_BOOK.md` entries, distill durable lessons into §1–§2 here, remove obsolete assumptions, resolve contradictions, and keep original evidence intact in `docs/LAB_BOOK.md` and `runs/scientific_registry.db`.
+1. **Choose the Question First (IG/$ Prioritization):** Before spending compute, identify the single most consequential unresolved uncertainty and run the cheapest discriminating experiment capable of resolving it. Distinguish parameter tweaks from paradigm shifts (action representation, observation space, architecture, training distribution, teacher quality, reward design, strategic planning). Treat clean falsifications that eliminate major hypotheses as valuable discoveries.
+2. **Immutable Pre-Experiment Predictions (`runs/research_predictions.jsonl`, append-only):**
+   - Before every significant experiment OR grouped micro-experiment batch (`>=$0.50` total), append an immutable `PREDICT` event (`--predict --tag ... --hypothesis ... --p-success ... --expected ... --assumptions ... --falsify ... --est-cost ... --est-ig <1..5>`).
+   - Afterward, append a `RESOLVE` event (`--resolve-prediction <pred_id> --observed ... --succeeded <0|1> --actual-cost ... --contradiction "..." --lesson "..."`). Never edit prior `PREDICT` lines; always record contradictory evidence alongside wins.
+3. **Self-Metrics, Protected Eval & Harness Freeze:** Track Brier calibration, non-confounded discoveries/`$10`, contradictions logged, repeated mistakes (`0`), and verified search-free playing-strength lift/`$`. Protect unseen/sealed evaluation seeds against research overfitting. Reserve `~10–15%` of diagnostic compute for anti-dogma probes. **Do not add more harness infrastructure** unless an empirically demonstrated bottleneck blocks gameplay progress — let the lab run 50–100 meaningful experiments.
+4. **Memory Consolidation:** Every ~5 new `docs/LAB_BOOK.md` entries, distill durable principles into §1–§2 here, reconcile contradictions, and preserve original evidence in `docs/LAB_BOOK.md` and `runs/scientific_registry.db`. Do not reward yourself for generating docs or hypotheses — judge only by verified discoveries, calibrated judgment, and playing-strength lift per dollar.

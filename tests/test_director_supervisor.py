@@ -368,8 +368,12 @@ def test_prediction_calibration_loop_and_director_self_scorecard(tmp_path: Path)
         key_assumptions="NC timing transfers on Quick speed",
         falsification_criteria="T100 sci < 42 on paired 36 seeds",
         expected_cost_usd=1.2,
+        expected_info_gain=4.0,
         db_path=cfg.registry_db,
     )
+    assert r1["expected_ig_per_usd"] == round(4.0 / 1.2, 4)
+    pred_file = cfg.registry_db.parent / "research_predictions.jsonl"
+    orig_first_line = pred_file.read_text(encoding="utf-8").splitlines()[0]
     r2 = mem.record_prediction(
         tag="anti_dogma_ppo_probe",
         hypothesis="Revisit PPO after macro imitation lifts base wins >=10%",
@@ -389,10 +393,16 @@ def test_prediction_calibration_loop_and_director_self_scorecard(tmp_path: Path)
         actual_cost_usd=1.5,
         confounded=False,
         repeated_mistake=False,
+        contradictory_evidence="Archipelago maps showed no T100 sci lift",
         lesson_learned="Test distillation transfer before scaling macro search",
         db_path=cfg.registry_db,
     )
     assert res1["brier_score"] == 0.49  # (0.7 - 0.0)^2
+    # Immutability check: original PREDICT line is untouched; RESOLVE was appended separately
+    raw_lines = pred_file.read_text(encoding="utf-8").splitlines()
+    assert len(raw_lines) == 3
+    assert raw_lines[0] == orig_first_line
+    assert json.loads(raw_lines[2])["event"] == "RESOLVE"
 
     cal = mem.summarize_researcher_calibration(db_path=cfg.registry_db)
     assert cal["n_total"] == 2
@@ -402,6 +412,7 @@ def test_prediction_calibration_loop_and_director_self_scorecard(tmp_path: Path)
     assert cal["calibration_gap"] == 0.7
     assert cal["exploration_share"] == 0.5
     assert cal["confounded_count"] == 0
+    assert cal["contradictions_logged"] == 1
 
     # CLI smoke check
     rc = mem.main(["--db", str(cfg.registry_db), "--calibration"])
@@ -436,7 +447,7 @@ def test_research_taste_and_strategy_registry_schema() -> None:
     required = {
         "id", "title", "domain", "source", "speed_mod_scope", "applicable_turns",
         "target_weakness", "hypothesis", "temporary_training_mechanism", "status",
-        "games_tested", "evidence", "confidence", "reconsider_if",
+        "games_tested", "evidence", "contradictory_evidence", "confidence", "reconsider_if",
     }
     for row in rows:
         assert required.issubset(row.keys())

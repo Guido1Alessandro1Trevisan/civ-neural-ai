@@ -1163,17 +1163,24 @@ def record_prediction(
     key_assumptions: str = "",
     falsification_criteria: str = "",
     expected_cost_usd: Optional[float] = None,
+    expected_info_gain: Optional[float] = None,
     exploration_arm: bool = False,
     predictions_path: Optional[Path] = None,
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Append a pre-experiment prediction record for Director calibration tracking."""
+    """Append an IMMUTABLE pre-experiment PREDICT event to `research_predictions.jsonl`."""
     p = _resolve_predictions_path(predictions_path, db_path)
     p.parent.mkdir(parents=True, exist_ok=True)
     prob = max(0.0, min(1.0, float(p_success)))
-    existing = _load_prediction_records(p)
-    pred_id = f"pred_{len(existing) + 1:04d}_{str(tag).strip()[:32]}"
+    existing_preds = [
+        r for r in _load_prediction_records(p) if str(r.get("event") or "PREDICT").upper() == "PREDICT"
+    ]
+    pred_id = f"pred_{len(existing_preds) + 1:04d}_{str(tag).strip()[:32]}"
+    ig = None if expected_info_gain is None else round(float(expected_info_gain), 3)
+    cost = None if expected_cost_usd is None else round(float(expected_cost_usd), 4)
+    ig_per_usd = round(ig / cost, 4) if (ig is not None and cost is not None and cost > 0) else None
     rec: Dict[str, Any] = {
+        "event": "PREDICT",
         "pred_id": pred_id,
         "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "tag": str(tag).strip(),
@@ -1182,13 +1189,38 @@ def record_prediction(
         "expected_metric": str(expected_metric).strip(),
         "key_assumptions": str(key_assumptions).strip(),
         "falsification_criteria": str(falsification_criteria).strip(),
-        "expected_cost_usd": None if expected_cost_usd is None else round(float(expected_cost_usd), 4),
+        "expected_cost_usd": cost,
+        "expected_info_gain": ig,
+        "expected_ig_per_usd": ig_per_usd,
         "exploration_arm": bool(exploration_arm),
         "status": "PENDING",
     }
     with p.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(rec, sort_keys=True) + "\n")
     return rec
+
+
+def _merge_prediction_events(rows: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """Fold immutable PREDICT + RESOLVE append-only events into merged views without mutating history."""
+    by_id: Dict[str, Dict[str, Any]] = {}
+    order: List[str] = []
+    for raw in rows:
+        ev = str(raw.get("event") or "").upper()
+        pid = str(raw.get("pred_id") or "")
+        if not pid:
+            continue
+        if ev == "RESOLVE":
+            if pid in by_id:
+                merged = dict(by_id[pid])
+                merged.update({k: v for k, v in raw.items() if k not in ("event", "ts_utc")})
+                merged["resolved_ts_utc"] = raw.get("resolved_ts_utc") or raw.get("ts_utc")
+                merged["status"] = "RESOLVED"
+                by_id[pid] = merged
+        else:
+            if pid not in by_id:
+                order.append(pid)
+                by_id[pid] = dict(raw)
+    return [by_id[pid] for pid in order]
 
 
 def resolve_prediction(
@@ -1199,15 +1231,16 @@ def resolve_prediction(
     actual_cost_usd: Optional[float] = None,
     confounded: bool = False,
     repeated_mistake: bool = False,
+    contradictory_evidence: str = "",
     lesson_learned: str = "",
     predictions_path: Optional[Path] = None,
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Resolve an existing pre-experiment prediction and compute its Brier score."""
+    """Append a RESOLVE event without mutating the original immutable PREDICT line."""
     p = _resolve_predictions_path(predictions_path, db_path)
-    rows = _load_prediction_records(p)
+    merged = _merge_prediction_events(_load_prediction_records(p))
     target: Optional[Dict[str, Any]] = None
-    for row in reversed(rows):
+    for row in reversed(merged):
         if str(row.get("pred_id") or "") == str(pred_id) or str(row.get("tag") or "") == str(pred_id):
             target = row
             break
@@ -1216,23 +1249,27 @@ def resolve_prediction(
     prob = max(0.0, min(1.0, float(target.get("p_success", 0.5))))
     y = 1.0 if bool(succeeded) else 0.0
     brier = round((prob - y) ** 2, 4)
-    target.update(
-        {
-            "status": "RESOLVED",
-            "resolved_ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "observed_metric": str(observed_metric).strip(),
-            "succeeded": bool(succeeded),
-            "actual_cost_usd": None if actual_cost_usd is None else round(float(actual_cost_usd), 4),
-            "confounded": bool(confounded),
-            "repeated_mistake": bool(repeated_mistake),
-            "brier_score": brier,
-            "lesson_learned": str(lesson_learned).strip(),
-        }
-    )
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_text("\n".join(json.dumps(r, sort_keys=True) for r in rows) + "\n", encoding="utf-8")
-    tmp.replace(p)
-    return dict(target)
+    ts_now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    res_ev: Dict[str, Any] = {
+        "event": "RESOLVE",
+        "pred_id": str(target["pred_id"]),
+        "tag": str(target.get("tag") or ""),
+        "resolved_ts_utc": ts_now,
+        "status": "RESOLVED",
+        "observed_metric": str(observed_metric).strip(),
+        "succeeded": bool(succeeded),
+        "actual_cost_usd": None if actual_cost_usd is None else round(float(actual_cost_usd), 4),
+        "confounded": bool(confounded),
+        "repeated_mistake": bool(repeated_mistake),
+        "contradictory_evidence": str(contradictory_evidence).strip(),
+        "brier_score": brier,
+        "lesson_learned": str(lesson_learned).strip(),
+    }
+    with p.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(res_ev, sort_keys=True) + "\n")
+    out = dict(target)
+    out.update({k: v for k, v in res_ev.items() if k != "event"})
+    return out
 
 
 def summarize_researcher_calibration(
@@ -1241,7 +1278,7 @@ def summarize_researcher_calibration(
 ) -> Dict[str, Any]:
     """Summarize the Director's prediction calibration and research-quality self-metrics."""
     p = _resolve_predictions_path(predictions_path, db_path)
-    rows = _load_prediction_records(p)
+    rows = _merge_prediction_events(_load_prediction_records(p))
     resolved = [r for r in rows if str(r.get("status") or "").upper() == "RESOLVED"]
     pending = [r for r in rows if str(r.get("status") or "").upper() != "RESOLVED"]
     briers = [float(r["brier_score"]) for r in resolved if r.get("brier_score") is not None]
@@ -1251,6 +1288,7 @@ def summarize_researcher_calibration(
     total_cost = sum(costs)
     non_confounded = [r for r in resolved if not r.get("confounded")]
     exploration_n = sum(1 for r in rows if r.get("exploration_arm"))
+    contradictions_logged = sum(1 for r in resolved if str(r.get("contradictory_evidence") or "").strip())
     mean_p = round(sum(preds) / len(preds), 4) if preds else None
     obs_rate = round(sum(wins) / len(wins), 4) if wins else None
     return {
@@ -1267,6 +1305,7 @@ def summarize_researcher_calibration(
         ),
         "confounded_count": sum(1 for r in resolved if r.get("confounded")),
         "repeated_mistake_count": sum(1 for r in resolved if r.get("repeated_mistake")),
+        "contradictions_logged": contradictions_logged,
         "exploration_share": round(exploration_n / len(rows), 4) if rows else 0.0,
         "resolved_cost_usd": round(total_cost, 4),
         "non_confounded_per_10usd": (
@@ -1293,12 +1332,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--assumptions", type=str, default="", help="Key assumptions that could be wrong (with --predict)")
     ap.add_argument("--falsify", type=str, default="", help="Result that falsifies hypothesis (with --predict)")
     ap.add_argument("--est-cost", type=float, default=None, help="Expected cost USD (with --predict)")
+    ap.add_argument("--est-ig", type=float, default=None, help="Expected information gain 1..5 (with --predict)")
     ap.add_argument("--exploration-arm", action="store_true", help="Mark as 10-15% anti-dogma exploration experiment")
     ap.add_argument("--observed", type=str, default="", help="Observed outcome (with --resolve-prediction)")
     ap.add_argument("--succeeded", type=int, choices=(0, 1), default=0, help="1 if hypothesis succeeded else 0")
     ap.add_argument("--actual-cost", type=float, default=None, help="Actual cost USD (with --resolve-prediction)")
     ap.add_argument("--confounded", action="store_true", help="Flag if experiment was confounded")
     ap.add_argument("--repeated-mistake", action="store_true", help="Flag if experiment repeated a known mistake")
+    ap.add_argument("--contradiction", type=str, default="", help="Contradictory evidence observed (with --resolve-prediction)")
     ap.add_argument("--lesson", type=str, default="", help="Distilled lesson learned (with --resolve-prediction)")
     ap.add_argument("--json", action="store_true", help="Emit JSON when used with --summary, --next-experiments, or --calibration")
     ap.add_argument("--limit", type=int, default=10, help="Max rows per section in --summary")
@@ -1329,6 +1370,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             key_assumptions=args.assumptions,
             falsification_criteria=args.falsify,
             expected_cost_usd=args.est_cost,
+            expected_info_gain=args.est_ig,
             exploration_arm=args.exploration_arm,
             predictions_path=args.predictions,
             db_path=eff_db,
@@ -1344,6 +1386,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             actual_cost_usd=args.actual_cost,
             confounded=args.confounded,
             repeated_mistake=args.repeated_mistake,
+            contradictory_evidence=args.contradiction,
             lesson_learned=args.lesson,
             predictions_path=args.predictions,
             db_path=eff_db,
