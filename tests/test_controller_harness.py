@@ -117,13 +117,13 @@ def test_experiments_jsonl_and_one_page_board_renderer(tmp_path: Path, capsys) -
     assert "`0` consecutive fails" in md2
 
 
-def test_budget_enforcement_default_750_20_halt_lock_and_vm_teardown(tmp_path: Path) -> None:
+def test_budget_enforcement_default_850_20_halt_lock_and_vm_teardown(tmp_path: Path) -> None:
     cfg = _make_cfg(tmp_path)
-    assert cfg.total_budget_usd == 750.0
+    assert cfg.total_budget_usd == 850.0
     assert cfg.reserve_floor_usd == 20.0
 
-    # Seed logged spend at $735 -> remaining $15 <= $20 reserve floor -> BUDGET HALT
-    cfg.ledger_path.write_text(json.dumps({"compute_usd": 735.0}) + "\n", encoding="utf-8")
+    # Seed logged spend at $835 -> remaining $15 <= $20 reserve floor -> BUDGET HALT
+    cfg.ledger_path.write_text(json.dumps({"compute_usd": 835.0}) + "\n", encoding="utf-8")
     t0 = 1_765_100_000.0
     coord.claim_resource(cfg.claims_dir, "civ5-rl-train-1", owner="track1", ttl_sec=1800.0, pid=os.getpid(), now_ts=t0)
 
@@ -350,7 +350,7 @@ def test_list_gcp_vms_returns_none_on_error_and_preserves_orphan_tracking_and_sp
 
 def test_budget_halt_writes_halt_lock_before_stopping_vms(tmp_path: Path) -> None:
     cfg = _make_cfg(tmp_path)
-    cfg.ledger_path.write_text(json.dumps({"compute_usd": 735.0}) + "\n", encoding="utf-8")
+    cfg.ledger_path.write_text(json.dumps({"compute_usd": 835.0}) + "\n", encoding="utf-8")
     t0 = 1_765_600_000.0
     vms = [
         {"name": "civ5-rl-train-1", "zone": "us-central1-a", "machineType": "n2d-highcpu-128", "status": "RUNNING"},
