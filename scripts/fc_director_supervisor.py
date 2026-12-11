@@ -331,11 +331,10 @@ def build_director_prompt(
             "Decompose which bottleneck is binding (model capacity, observation representation, credit assignment, "
             "exploration, reward design, training distribution, search quality, or evaluation power). "
             "Apply 3-tier promotion (L1 Competency -> L2 Training Incumbent on paired seeds -> L3 Official Champion), "
-            "avoid arbitrary absolute teacher gates (e.g. K/D>=1.0: judge teachers by reproducible incremental search-free "
-            "student lift vs selection-free control & unmodified incumbent, separating exogenous RNG from policy exploration), "
-            "prioritize short-horizon matched-RNG counterfactual action search + multi-horizon causal ladder "
-            "(-5T/-15T/-30T/-50T/-100T before capital loss) + cheap (~$2) Phase-2 best_of_16 distillation + tactical capacity test "
-            "(~$10 total diagnostic cap), and reserve ~$260+ strictly for an empirically proven winning methodology (see docs/LAB_BOOK.md §4)! !!!",
+            "avoid arbitrary absolute teacher gates, enforce strict game/save-level train/val splits, and follow the P0->P1->P2 roadmap: "
+            "P0: certify Wave 14 binary (frozen-checkpoint old-vs-new A/B + C++<->Python parity + expected diffs), eliminate teacher disband/reward hacking via multi-horizon value + fresh-RNG retest, and complete -30T subsystem takeover isolation; "
+            "P1: iterative Expert Iteration (DAgger) on current-policy states across tactical & macro subsystems + hybrid RL; "
+            "P2: keep 12 A100s & ~$262+ reserve locked strictly until reproducible search-free full-game King lift is proven (see docs/LAB_BOOK.md §4)! !!!",
             "",
         ])
     lines.extend([
