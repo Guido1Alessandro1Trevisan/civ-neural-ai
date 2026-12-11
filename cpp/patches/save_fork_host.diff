@@ -316,7 +316,7 @@ index f03607a..7a990c2 100644
 +                size_t fcst_pos = total_bytes;
 +                for (size_t off = cursor + 4; off + 4 <= total_bytes; ++off) {
 +                    if (std::memcmp(buf.data() + off, "FCST", 4) == 0 &&
-+                        (total_bytes - off) == sizeof(CivFC::FullControlSaveStateBlob)) {
++                        CivFC::IsFullControlSaveBlobSize(total_bytes - off)) {
 +                        fcst_pos = off;
 +                        break;
 +                    }
@@ -325,7 +325,7 @@ index f03607a..7a990c2 100644
 +#endif
 +            }
 +            rem = (cursor <= total_bytes) ? (total_bytes - cursor) : 0;
-+            if (rem == sizeof(CivFC::FullControlSaveStateBlob) &&
++            if (CivFC::IsFullControlSaveBlobSize(rem) &&
 +                std::memcmp(buf.data() + cursor, "FCST", 4) == 0) {
 +                if (CivFC::LoadFullControlStateBytes(buf.data() + cursor, rem)) {
 +                    cursor += rem;

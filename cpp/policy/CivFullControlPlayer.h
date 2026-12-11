@@ -397,6 +397,13 @@ inline void SaveFullControlState(FullControlSaveStateBlob& out) {
     }
 }
 
+// Trailer sizes the headless host may hand to LoadFullControlStateBytes. The host locates the
+// FCST trailer by its byte size, so every loadable version's size must be listed here; checking
+// only sizeof(FullControlSaveStateBlob) rejects older saves before the versioned loader runs.
+inline bool IsFullControlSaveBlobSize(size_t len) {
+    return len == sizeof(FullControlSaveStateBlob) || len == sizeof(FullControlSaveStateBlobV1);
+}
+
 inline bool LoadFullControlStateBytes(const char* data, size_t len) {
     if (data == NULL || len < 16u) {
         return false;

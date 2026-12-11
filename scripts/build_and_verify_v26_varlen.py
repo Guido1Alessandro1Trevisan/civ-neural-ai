@@ -268,6 +268,16 @@ def ensure_build_tree_on_vm(ip: str, vm: str) -> None:
         )
 
 
+# Strings the headless host prints only when it carries the FCST save/load code from
+# cpp/patches/save_fork_host.diff. Bug #53: binary e4e97239e502 was built on a VM whose host source
+# predated that patch, passed Gate 0, and then failed every --load-save with rc=6.
+HOST_SAVE_MARKERS = (b"restored PureCivFormer Full-Control state",)
+
+
+def missing_host_save_markers(binary_bytes: bytes) -> List[str]:
+    return [m.decode() for m in HOST_SAVE_MARKERS if m not in binary_bytes]
+
+
 def build_and_verify(
     ip: str,
     vm: str,
@@ -426,6 +436,12 @@ print("JSON_BUILD_META:" + json.dumps({{
     target_local_bin.chmod(0o755)
     local_sha = sha256_file(target_local_bin)
     assert local_sha == bld_meta["v26_sha"], f"SHA mismatch: {local_sha} != {bld_meta['v26_sha']}"
+    missing_host_markers = missing_host_save_markers(target_local_bin.read_bytes())
+    assert not missing_host_markers, (
+        f"Built binary lacks the FCST save/load host code {missing_host_markers}: the build VM's sim/host/main.cpp "
+        "predates cpp/patches/save_fork_host.diff, so this binary cannot restore .Civ5Save scenario banks. "
+        "Apply the host patch on the build VM (or build on a VM that has it) and rebuild."
+    )
     if target_local_bin != LOCAL_V26_BIN:
         LOCAL_BIN_DIR.mkdir(parents=True, exist_ok=True)
         import shutil as _shutil

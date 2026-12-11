@@ -467,6 +467,15 @@ def test_bug50_fcst_v1_backward_compat_and_v2_serialization() -> None:
     assert "hdrVersion == 1u" in load_fn
     assert "sizeof(FullControlSaveStateBlobV1)" in load_fn
     assert "last_trade_cat_turn[i][j][c] = v1.diplo_cooldowns.last_trade_prop_turn[i][j]" in load_fn
+    # The headless host finds the FCST trailer by byte size. It must accept every loadable version's
+    # size; an exact sizeof(FullControlSaveStateBlob) check rejected all Wave 13 saves with rc=6
+    # ("snapshot stream misaligned") before the v1 loader could run.
+    assert "sizeof(FullControlSaveStateBlobV1)" in _extract_cpp_function(
+        src, r"\binline\s+bool\s+IsFullControlSaveBlobSize\s*\("
+    )
+    host = (REPO_ROOT / "cpp/patches/save_fork_host.diff").read_text(encoding="utf-8")
+    assert host.count("CivFC::IsFullControlSaveBlobSize(") == 2
+    assert "== sizeof(CivFC::FullControlSaveStateBlob)" not in host
 
 
 def test_bug51_builtin_ai_substitute_scope_and_diplo_cache_refresh() -> None:
@@ -537,3 +546,19 @@ int main() {
                 text=True,
             )
             subprocess.run([str(bin_p)], check=True)
+
+
+def test_bug53_build_rejects_binary_without_fcst_host_save_code() -> None:
+    """Bug #53: a binary built from a host tree without save_fork_host.diff must fail the build gate."""
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import build_and_verify_v26_varlen as bv
+
+    assert bv.missing_host_save_markers(b"\x00junk\x00snapshot stream misaligned\x00") == [
+        "restored PureCivFormer Full-Control state"
+    ]
+    assert bv.missing_host_save_markers(b"..restored PureCivFormer Full-Control state (FCST, %zu bytes)..") == []
+    host = (REPO_ROOT / "cpp/patches/save_fork_host.diff").read_text(encoding="utf-8")
+    for marker in bv.HOST_SAVE_MARKERS:
+        assert marker.decode() in host, "marker must be a string the host patch really prints"
+    build_src = (REPO_ROOT / "scripts/build_and_verify_v26_varlen.py").read_text(encoding="utf-8")
+    assert "assert not missing_host_markers" in build_src
