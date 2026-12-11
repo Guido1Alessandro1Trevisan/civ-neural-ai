@@ -237,15 +237,85 @@ def default_council_agent_runner(
     return False, provider, f"COUNCIL_AGENT_FAILED: {last_err}"
 
 
+def build_inline_research_critic_digest(
+    repo_dir: Path,
+    runs_dir: Path,
+    *,
+    max_predictions: int = 8,
+) -> str:
+    """Build a compact inline research-history digest in Python so Council critics never fly blind
+    even if a read-only CLI sandbox cannot execute local shell commands."""
+    parts: List[str] = []
+    pred_path = runs_dir / "research_predictions.jsonl"
+    if pred_path.is_file():
+        try:
+            resolved: List[Dict[str, Any]] = []
+            for raw in pred_path.read_text(encoding="utf-8").splitlines():
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    ev = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if str(ev.get("event") or "").upper() == "RESOLVE":
+                    resolved.append(ev)
+            recent = resolved[-max_predictions:]
+            if recent:
+                consec_fail = 0
+                for ev in reversed(resolved):
+                    if not bool(ev.get("succeeded")):
+                        consec_fail += 1
+                    else:
+                        break
+                lines = [
+                    f"RECENT RESOLVED EXPERIMENTS (last {len(recent)} of {len(resolved)}; consecutive_failed={consec_fail}):"
+                ]
+                for ev in recent:
+                    tag = str(ev.get("tag") or ev.get("pred_id") or "?")
+                    ok_s = "PASS" if ev.get("succeeded") else "FAIL"
+                    cost = ev.get("actual_cost_usd")
+                    obs = str(ev.get("observed_metric") or "")[:220]
+                    lesson = str(ev.get("lesson_learned") or "")[:180]
+                    lines.append(f"  - [{ok_s} ${cost}] {tag}: {obs} | lesson: {lesson}")
+                parts.append("\n".join(lines))
+        except OSError:
+            pass
+
+    handoff_path = runs_dir / "HANDOFF.md"
+    if handoff_path.is_file():
+        try:
+            text = handoff_path.read_text(encoding="utf-8")
+            idx = text.find("\n## State ")
+            snippet = text[idx + 1 : idx + 1201] if idx >= 0 else text[:1200]
+            if snippet.strip():
+                parts.append(f"LATEST HANDOFF EXCERPT:\n{snippet.strip()}")
+        except OSError:
+            pass
+
+    lab_book_path = repo_dir / "docs" / "LAB_BOOK.md"
+    if lab_book_path.is_file():
+        try:
+            tail = lab_book_path.read_text(encoding="utf-8")[-1200:].strip()
+            if tail:
+                parts.append(f"LATEST LAB_BOOK TAIL:\n{tail}")
+        except OSError:
+            pass
+
+    return "\n\n".join(parts)
+
+
 def _build_stage1_prompts(
     kind: str,
     *,
     surface: str,
     context_summary: str,
     batch_audit: Mapping[str, Any],
+    inline_critic_digest: str = "",
 ) -> Tuple[Tuple[str, str], Tuple[str, str]]:
     """Return `((seat1_role, seat1_prompt), (seat2_role, seat2_prompt))` with strict Stage-1 isolation."""
     audit_json = json.dumps(batch_audit, sort_keys=True)
+    digest_block = f"\nINLINE EMPIRICAL RESEARCH DIGEST (read-only snapshot):\n{inline_critic_digest}\n" if inline_critic_digest else ""
     if kind == "bug_hunting":
         role1 = "Engine / Observation / Action-Space / FoW Auditor"
         role2 = "RL Math / Data Distribution / Reward / Eval / Infra Auditor"
@@ -253,6 +323,7 @@ def _build_stage1_prompts(
             f"You are Stage-1 Seat 1 ({role1}) of the CivRL Bug-Hunting Council.\n"
             f"PRIORITY AUDIT SURFACE (least recently audited): {surface}\n"
             f"LIVE CONTEXT:\n{context_summary}\n"
+            f"{digest_block}"
             f"LATEST CONSUMED BATCH DISTRIBUTION AUDIT:\n{audit_json}\n\n"
             f"Inspect the repo independently (without consulting Seat 2) for real defects on the priority surface "
             f"and adjacent C++/engine/observation/action-space/FoW invariants. Report max 5 concrete findings.\n"
@@ -262,6 +333,7 @@ def _build_stage1_prompts(
             f"You are Stage-1 Seat 2 ({role2}) of the CivRL Bug-Hunting Council.\n"
             f"PRIORITY AUDIT SURFACE (least recently audited): {surface}\n"
             f"LIVE CONTEXT:\n{context_summary}\n"
+            f"{digest_block}"
             f"LATEST CONSUMED BATCH DISTRIBUTION AUDIT:\n{audit_json}\n\n"
             f"Inspect the repo independently (without consulting Seat 1) for real defects in RL math, data sampling/skew "
             f"(difficulty, map, stage, subsystem, episode length, policy lag), reward shaping, evaluation metrics, or distributed infra. "
@@ -270,40 +342,36 @@ def _build_stage1_prompts(
         )
         return (role1, p1), (role2, p2)
 
-    role1 = "Paradigm, Human Strategy & Macro-Search Strategist"
-    role2 = "Independent Skeptic, Calibration & Anti-Dogma Critic"
+    role1 = "Paradigm, Portfolio & Expert-Iteration Strategist"
+    role2 = "Independent Research Critic & Paradigm Challenger"
     p1 = (
         f"You are Stage-1 Seat 1 ({role1}) of the CivRL Scientific Research Council.\n"
         f"LIVE CONTEXT:\n{context_summary}\n"
+        f"{digest_block}"
         f"LATEST CONSUMED BATCH DISTRIBUTION AUDIT:\n{audit_json}\n\n"
-        f"Read docs/RESEARCH_TASTE.md, docs/STRATEGY_REGISTRY.jsonl, and docs/LAB_BOOK.md before proposing.\n"
-        f"PARADIGM DIRECTIVE: Pure-neural 25T search already lifted survival (-13.9pp cap lost) & K/D (+41%), "
-        f"while built-in AI wins 0/36 on Prince vs King — so T0-T150 strategic macro play & conversion are the binding bottlenecks. "
-        f"Maximize verified SEARCH-FREE King->Emperor->Deity lift per dollar:\n"
-        f"  1. Targeted Online Strategy & RL Research: draw on expert unmodified-BNW Civ V Deity knowledge (CivFanatics, "
-        f"     Zigzagzigal, PC J Law, FilthyRobot — strictly separating vanilla BNW Quick speed from Vox Populi/NQMod/Standard) "
-        f"     and modern RL literature (hierarchical macro-search, DAgger, Expert Iteration) ONLY for empirically observed AI weaknesses.\n"
-        f"  2. Convert human/literature strategies into testable training-time strategic macro-action branches (e.g. Expansion+NC vs "
-        f"     Science Push vs Military Prep from T20-T80 over 50-150T horizons) or temporary training teachers (cp_leak=0, pure neural inference), "
-        f"     paired with anti-hack tactical/city-purchase counterfactual search and independent --reseed RNG retests.\n"
-        f"  3. Propose controlled 4-arm search-free student experiments (incumbent vs imitation vs tactical/macro search vs combined) "
-        f"     with explicit pre-registered predictions (p_success, expected metric, falsification bar, <$10 PoC cost).\n"
-        f"  4. Continuous Free-Lunch Speedups & Efficiency: hunt for zero-accuracy-loss speedups (parallel disjoint CPU slices across "
-        f"     4,212 vCPUs, warm-worker reuse, C++/save-restore/GPU profiling), benchmarked end-to-end.\n"
+        f"Read docs/RESEARCH_TASTE.md, docs/STRATEGY_REGISTRY.jsonl, and docs/LAB_BOOK.md (or use the inline empirical digest above if shell reads are restricted) before proposing.\n"
+        f"OBJECTIVE: Build the strongest possible legitimate vanilla-BNW Civ V AI capable of consistently beating Deity under strict FoW constraints. "
+        f"Track TWO separate benchmarks: (1) strongest unrestricted legitimate agent (hybrid, planning, search, evolution, RL, neural all authorized) "
+        f"and (2) strongest search-free neural agent (PureCivFormer). All methodological choices are open and evidence-driven:\n"
+        f"  1. Design concrete, falsifiable experiments that DISCOVER stronger strategies rather than only tuning thresholds or copying a weak teacher "
+        f"     (e.g., Continuous Expert Iteration: bootstrap via BC/DAgger, portfolio of diverse specialist teachers, FoW-safe counterfactual search "
+        f"     over winning & losing failure-curriculum states with independent fresh-RNG retests, hybrid strategic search, or novel RL/architectural paradigms).\n"
+        f"  2. Target context-dependent decision making (WHEN to expand, fight, trade, or push science) rather than global one-size-fits-all switches.\n"
+        f"  3. Propose matched-seed, power-sized controlled comparisons with explicit p_success, falsification bars, and estimated $ cost.\n"
         f"{EVIDENCE_TAXONOMY_RULES}"
     )
     p2 = (
-        f"You are Stage-1 Seat 2 ({role2}) of the CivRL Scientific Research Council.\n"
+        f"You are Stage-1 Seat 2 ({role2}) of the CivRL Scientific Research Council — the lab's LEVEL-2 INDEPENDENT RESEARCH CRITIC.\n"
         f"LIVE CONTEXT:\n{context_summary}\n"
+        f"{digest_block}"
         f"LATEST CONSUMED BATCH DISTRIBUTION AUDIT:\n{audit_json}\n\n"
-        f"Read docs/RESEARCH_TASTE.md, docs/STRATEGY_REGISTRY.jsonl, and docs/LAB_BOOK.md before critiquing.\n"
-        f"Independently challenge assumptions, dogma, and experimental quality:\n"
-        f"  1. Audit experimental isolation (confounded multi-variable arms, un-reseeded RNG selection bias, train/val leakage, "
-        f"     broken win/metric parsing, covariate shift between teacher states and student closed-loop states).\n"
-        f"  2. Audit Director prediction calibration & dogma: challenge overconfident predictions, test whether any 'dead end' "
-        f"     should be reconsidered because underlying conditions changed (reserve ~10-15% budget for anti-dogma probes), and "
-        f"     treat every human Civ V strategy guide as an unproven hypothesis (flag Standard-vs-Quick or mod mismatches!).\n"
-        f"  3. Design a competing falsifiable hypothesis with a clean single-variable control and explicit p_success + falsification bar.\n"
+        f"Read docs/RESEARCH_TASTE.md, docs/STRATEGY_REGISTRY.jsonl, and docs/LAB_BOOK.md (or use the inline empirical digest above if shell reads are restricted) before critiquing.\n"
+        f"Your primary job is to CHALLENGE THE DIRECTOR'S RESEARCH STRATEGY AND ASSUMPTIONS — NOT just inspect code bugs:\n"
+        f"  1. Call out stagnant directions & sunk-cost loops immediately (e.g., 'Why are we still optimizing this governor/algorithm after consecutive flat or failed runs just because each run is cheap?').\n"
+        f"  2. Challenge hidden assumptions: Is our teacher actually strong enough? Are we optimizing intermediate metrics that do not convert into unseen full-game victories? "
+        f"     Are we rejecting potentially useful conditional ideas prematurely on underpowered panels (confusing 'inconclusive' with 'harmful')?\n"
+        f"  3. Audit experimental validity & calibration (confounded arms, un-reseeded RNG selection bias, hidden-information leakage, dev-set reuse, overconfident predictions).\n"
+        f"  4. Propose AT LEAST ONE fundamentally different, higher-leverage research paradigm or competing experiment the Director has not considered, with a clean control, p_success, and falsification bar.\n"
         f"{EVIDENCE_TAXONOMY_RULES}"
     )
     return (role1, p1), (role2, p2)
@@ -357,10 +425,15 @@ def run_two_stage_council(
 
     latest_batch = find_latest_training_batch(runs_dir)
     batch_audit = audit_batch_distribution(latest_batch) if latest_batch else {"ok": False, "error": "no_batch_found"}
+    inline_critic_digest = build_inline_research_critic_digest(repo_dir, runs_dir)
 
     prov1, prov2 = select_rotated_pair(cycle_idx)
     (role1, prompt1), (role2, prompt2) = _build_stage1_prompts(
-        kind, surface=eff_surface, context_summary=context_summary, batch_audit=batch_audit
+        kind,
+        surface=eff_surface,
+        context_summary=context_summary,
+        batch_audit=batch_audit,
+        inline_critic_digest=inline_critic_digest,
     )
     runner = agent_runner or default_council_agent_runner
 

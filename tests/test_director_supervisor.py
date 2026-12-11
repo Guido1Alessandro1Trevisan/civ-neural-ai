@@ -472,4 +472,71 @@ def test_research_taste_and_strategy_registry_schema() -> None:
         assert required.issubset(row.keys())
 
 
+def test_level2_independent_research_critic_digest_and_strategic_autonomy(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "docs").mkdir(parents=True, exist_ok=True)
+    db = runs / "scientific_registry.db"
+    mem.init_db(db)
+
+    # Seed two consecutive failed predictions + handoff + lab book tail so the inline critic digest has live evidence
+    preds = [
+        {"event": "RESOLVE", "tag": "m11_trade_val971", "succeeded": False, "actual_cost_usd": 0.35, "observed_metric": "25 vs 21 wins; T150 pop -0.48", "lesson_learned": "trade priority did not lift pop"},
+        {"event": "RESOLVE", "tag": "m12_happyexpand_val971", "succeeded": False, "actual_cost_usd": 0.35, "observed_metric": "29 vs 21 wins; unhappy +5.95", "lesson_learned": "threshold guard kept early unhappiness"},
+    ]
+    (runs / "research_predictions.jsonl").write_text("\n".join(json.dumps(p) for p in preds) + "\n", encoding="utf-8")
+    (runs / "HANDOFF.md").write_text("# Handoff\n\n## State at 2026-12-11 — MACRO=3 is 15.5% across 864 fresh games\n- Ready for shadow-label DAgger.\n", encoding="utf-8")
+    (tmp_path / "docs" / "LAB_BOOK.md").write_text("- 2026-12-11: Nine governor tweaks yielded zero replicated win gains.\n", encoding="utf-8")
+
+    digest = council.build_inline_research_critic_digest(tmp_path, runs)
+    assert "consecutive_failed=2" in digest
+    assert "m11_trade_val971" in digest
+    assert "m12_happyexpand_val971" in digest
+    assert "MACRO=3 is 15.5%" in digest
+    assert "Nine governor tweaks" in digest
+
+    # Verify Scientific Research Council injects the inline digest into Stage-1 Seat 2 (Independent Research Critic)
+    seen_prompts: List[str] = []
+
+    def fake_agent(provider: str, prompt: str, _cwd: Path, _timeout: int) -> Tuple[bool, str, str]:
+        seen_prompts.append(prompt)
+        return True, provider, "CRITIC_CHALLENGE_OK"
+
+    d = council.run_two_stage_council(
+        kind="scientific_research",
+        repo_dir=tmp_path,
+        runs_dir=runs,
+        registry_db=db,
+        cycle_idx=0,
+        context_summary="budget_remaining=$357",
+        agent_runner=fake_agent,
+    )
+    assert d["seats"][1]["role"] == "Independent Research Critic & Paradigm Challenger"
+    seat2_stage1 = [p for p in seen_prompts if "LEVEL-2 INDEPENDENT RESEARCH CRITIC" in p]
+    assert len(seat2_stage1) == 1
+    assert "INLINE EMPIRICAL RESEARCH DIGEST" in seat2_stage1[0]
+    assert "consecutive_failed=2" in seat2_stage1[0]
+
+    # Verify Director prompt codifies Option A dual benchmarks, full strategic autonomy, $40 tranche, and no stale Wave-14 mandate
+    cfg = _make_cfg(tmp_path)
+    prompt = sup.build_director_prompt(
+        cfg,
+        reasons=["fleet_idle_no_active_wave"],
+        active_waves=[],
+        newly_finished=[],
+        new_bugs=[],
+        audit_surface=None,
+        budget_state={"remaining_budget_usd": 357.74, "total_budget_usd": 850.0, "reserve_floor_usd": 20.0},
+        progress_awareness={"stagnation_alarm": True, "consecutive_no_promote": 10, "best_recent_wr_pct": 15.5, "consecutive_flat_waves": 5},
+    )
+    assert "FULL STRATEGIC AUTONOMY" in prompt
+    assert "strongest unrestricted legitimate agent" in prompt
+    assert "strongest search-free neural agent" in prompt
+    assert "Continuous Expert Iteration" in prompt
+    assert "$40 diagnostic tranche" in prompt
+    assert "$262 scaling reserve" in prompt
+    assert "certify Wave 14 binary" not in prompt
+
+
+
 
