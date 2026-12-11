@@ -432,3 +432,19 @@ Zero extra daemons and `$0` extra GCP: event-driven directly inside [`scripts/fc
   - **`DIPLO=2` is rejected** (7 net capitals lost, Apollo games 29 vs 40). `TACTICS=2` raises K/D and wins but doubles bankrupt turns and saves no capitals; it is held back until its upgrade/purchase spending is separated from its combat scoring.
   - **`MACRO=5` caveat.** It also changes the siege test that gates production, so its capital gain is not purely a conversion effect.
   - **Launched 15:43Z (pending):** `m3`, `m4def`, `m5conv` on fresh `966001..966072`, prediction `pred_0024` (`p=0.33`): `MACRO=5` wins `>= 8/72` and paired net `>= +2`; secondary `MACRO=4` net capitals `>= +3`. `MACRO=6` (4 and 5 together) has no mutation cert and was not run. Registry experiments #215 and #221.
+
+- **2026-12-11 15:45Z — v3 single-variable dev panel: defence mobilisation and conversion both screen positive; diplomacy v2 rejected. Fresh-panel replication launched.** 360 games on dev `960001..960072`, 72/72 valid per arm, `cp_leak=0`, `0` failed, about `$1.8`. Binary `2e9446c4c347`, frozen `stu_active_solv`, every treatment paired against `MACRO=3` on the same binary.
+
+    | Arm | Wins | Paired wins vs control | Capitals lost | Capitals rescued/regressed | Bankrupt turns | Pooled K/D | SS parts |
+    |---|---|---|---|---|---|---|---|
+    | `MACRO=3` (control) | 9/72 | - | 44 | - | 13.3 | 0.45 | 128 |
+    | `MACRO=4` defence | 12/72 | 7/4 (`p=0.27`) | 37 | 14/7 (`p=0.095`) | 16.2 | 0.50 | 128 |
+    | `MACRO=5` conversion | 15/72 | 9/3 (`p=0.073`) | 38 | 9/3 (`p=0.073`) | 14.0 | 0.40 | 153 |
+    | `MACRO=3 + TACTICS=2` | 13/72 | 9/5 (`p=0.21`) | 45 | 10/11 | 25.8 | 0.60 | 122 |
+    | `MACRO=3 + DIPLO=2` | 7/72 | 5/7 | 51 | 7/14 | 24.1 | 0.48 | 83 |
+
+  - **Control check.** `MACRO=3` on the v3 binary reproduced the v2-binary control on every aggregate (9 wins, 44 capitals, identical per-map counts and zero discordant pairs), so the visible-only luxury guard changed no dev outcome.
+  - **Prediction `stage3_path2_v3_singlevar_dev72` succeeded** (`MACRO=4` net capitals `+7` against a `+5` bar, wins up, bankrupt `+2.9`). This is a screen: four arms on a reused panel, no single contrast significant, and two earlier dev gains of this size disappeared on fresh seeds. Pangaea still loses 18/24 capitals under `MACRO=4`.
+  - **`DIPLO=2` is rejected** (7 net capitals lost, Apollo games 29 vs 40). `TACTICS=2` raises K/D and wins but doubles bankrupt turns and saves no capitals; it is held back until its upgrade spending is separated from its combat scoring.
+  - **`MACRO=5` caveat.** It also changes the siege test that gates production, so its capital gain is not purely a conversion effect.
+  - **Launched 15:43Z (pending):** `m3`, `m4def`, `m5conv` on fresh `966001..966072`, prediction `pred_0024` (`p=0.33`): `MACRO=5` wins `>= 8/72` and paired net `>= +2`; secondary `MACRO=4` net capitals `>= +3`. `MACRO=6` (4 and 5 together) has no mutation cert and was not run. Registry experiments #215 and #221.
