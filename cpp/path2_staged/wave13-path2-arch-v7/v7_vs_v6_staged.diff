@@ -1,0 +1,256 @@
+--- runs/stage3_path2_arch_v6/staged_headers/CivFullControlEmpire.h	2026-12-11 18:31:28.599221207 +0000
++++ runs/stage3_path2_arch_v7/staged_headers/CivFullControlEmpire.h	2026-12-11 19:28:12.298766118 +0000
+@@ -2040,6 +2040,8 @@
+ inline bool IsDefV3(int mode) { return (mode == 4 || mode == 6); }
+ inline bool IsConvV3(int mode) { return (mode == 5 || mode == 6 || mode == 7); }
+ inline bool IsSpaceConvV6(int mode) { return (mode == 7); }
++inline bool IsCleanSpecV7(int mode) { return (mode == 8 || mode == 10); }
++inline bool IsExpandV7(int mode) { return (mode == 9 || mode == 10); }
+ 
+ struct MacroConvState {
+     int last_gs_bulb_turn[MAX_SEATS];
+@@ -2480,7 +2482,20 @@
+             }
+         }
+     }
+-    if (pCity->isCapital() && canBuildBC(info.eClassNC)) return true;
++    if (IsExpandV7(mode)) {
++        const UnitTypes eCurU7 = pCity->getProductionUnit();
++        if (eCurU7 != NO_UNIT && GC.getUnitInfo(eCurU7) != NULL && GC.getUnitInfo(eCurU7)->IsFound()) {
++            return false;
++        }
++        const CivFC::path2::Genome& g7 = CivFC::path2::GetGenome();
++        const int targetPreNC7 = std::max(2, static_cast<int>(std::floor(g7.pre_nc_cities + 0.5f)));
++        const int turn7 = GC.getGame().getGameTurn();
++        const bool deferNCForExpand = (summary.num_cities < targetPreNC7 && turn7 < 62 &&
++                                       summary.num_major_wars == 0 && summary.excess_happiness >= 1 &&
++                                       summary.num_settlers == 0 &&
++                                       !(threat.visible_enemy_combat >= 1 && threat.closest_enemy_dist <= 3));
++        if (pCity->isCapital() && !deferNCForExpand && canBuildBC(info.eClassNC)) return true;
++    } else if (pCity->isCapital() && canBuildBC(info.eClassNC)) return true;
+     if (needTechs && canBuildBC(info.eClassLab)) return true;
+     if (needTechs && canBuildBC(info.eClassPublicSchool)) return true;
+     if (needTechs && canBuildBC(info.eClassUniversity)) return true;
+@@ -2528,6 +2543,7 @@
+     const bool isDefV3 = IsDefV3(macroMode);
+     const bool isConvV3 = IsConvV3(macroMode);
+     const bool isV6 = IsSpaceConvV6(macroMode);
++    const bool isExpandV7 = IsExpandV7(macroMode);
+     const bool hardSiege = isV6
+                                ? ((cityCurHp * 100 < cityMaxHp * 85) ||
+                                   (atWar && threat.visible_enemy_combat >= 2 && threat.closest_enemy_dist <= 3))
+@@ -2556,7 +2572,8 @@
+                            summary.num_settlers == 0 &&
+                            summary.num_cities < curTargetCities &&
+                            summary.excess_happiness >= minExpandHap &&
+-                           (turn <= static_cast<int>(g.expand_max_turn) || summary.num_cities < 2) &&
++                           (turn <= (isExpandV7 ? std::max(125, static_cast<int>(g.expand_max_turn)) : static_cast<int>(g.expand_max_turn)) ||
++                            summary.num_cities < (isExpandV7 ? 3 : 2)) &&
+                            cityPop >= 3 && (isCap || isTopProd) &&
+                            (revealedCitySites > 0 || summary.num_cities < 2);
+     const int targetWorkers = std::min(6, std::max(1, static_cast<int>(std::ceil(g.workers_per_city * std::max(1, summary.num_cities)))));
+@@ -2614,7 +2631,12 @@
+             } else if (pkU->IsFound()) {
+                 const int maxSetTurns = isV2 ? 18 : 14;
+                 if (canExpand && estTurns <= maxSetTurns) {
+-                    score = 92.0f - 0.5f * static_cast<float>(estTurns);
++                    if (isExpandV7 && summary.num_workers >= 1) {
++                        const float setBase = (summary.num_cities < targetPreNC) ? 102.0f : 98.5f;
++                        score = setBase - 0.5f * static_cast<float>(estTurns);
++                    } else {
++                        score = 92.0f - 0.5f * static_cast<float>(estTurns);
++                    }
+                 } else {
+                     score = -50.0f;
+                 }
+@@ -2737,7 +2759,8 @@
+             } else if (bc == info.eClassRecycle && freeAluminum <= 0 && hasRocketry && !(isV6 ? hardSiege : cityUnderSiege) && estTurns <= 18) {
+                 score = (isV6 ? 122.0f : 108.0f) - 0.5f * static_cast<float>(estTurns);
+             } else if (bc == info.eClassNC && !cityUnderSiege && estTurns <= 22) {
+-                score = 106.0f - 0.5f * static_cast<float>(estTurns);
++                const bool deferNC7 = isExpandV7 && summary.num_cities < targetPreNC && canExpand && turn < 62;
++                score = (deferNC7 ? 86.0f : 106.0f) - 0.5f * static_cast<float>(estTurns);
+             } else if (bc == info.eClassLab && needTechs && !cityUnderSiege && estTurns <= 20) {
+                 score = 104.0f - 0.5f * static_cast<float>(estTurns);
+             } else if (bc == info.eClassSSFactory && freeAluminum >= 2 && isTopProd && !(isV6 ? hardSiege : cityUnderSiege) && estTurns <= 16) {
+@@ -2844,7 +2867,20 @@
+     }
+     const int pop = pCity->getPopulation();
+     const int macroModeC = CivFC::path2::GetMacroMode();
+-    if (IsSpaceConvV6(macroModeC)) {
++    if (IsCleanSpecV7(macroModeC)) {
++        const MacroInfoCache& infoC7 = GetInfo();
++        const CvTeamTechs* pTTC7 = GET_TEAM(kPlayer.getTeam()).GetTeamTechs();
++        const bool needTechs7 = path2_space::NeedsAnySpaceTech(pTTC7);
++        const bool hasRocketry7 = path2_space::HasTechSafe(pTTC7, infoC7.eTechRocketry);
++        if (!needTechs7 && hasRocketry7 && pop >= 5) {
++            const int idx = findId(static_cast<int>(CITY_AI_FOCUS_TYPE_PRODUCTION));
++            if (idx >= 0) return idx;
++        }
++        if (sciSpecSlots > 0 && pop >= 5 && needTechs7) {
++            const int idx = findId(99); // FOCUS_STAFF_SCIENTISTS (non-SCIENCE tile focus in v7!)
++            if (idx >= 0) return idx;
++        }
++    } else if (IsSpaceConvV6(macroModeC)) {
+         const MacroInfoCache& infoC = GetInfo();
+         const CvTeamTechs* pTTC = GET_TEAM(kPlayer.getTeam()).GetTeamTechs();
+         const bool needTechsC = path2_space::NeedsAnySpaceTech(pTTC);
+@@ -5200,23 +5236,155 @@
+             }
+             if (idx < 0 || idx >= static_cast<int>(cands.size())) idx = 0;
+             const bool bExplicitStaffSci = (cands[static_cast<size_t>(idx)].id == 99);
+-            const CityAIFocusTypes eChosenFocus = bExplicitStaffSci
++            const bool bCleanSpecV7 = empire_detail::path2_macro::IsCleanSpecV7(CivFC::path2::GetMacroMode());
++            bool bV7NeedTechs = true;
++            bool bV7HasRocketry = false;
++            bool bV7BuildingSpace = false;
++            CityAIFocusTypes eChosenFocus = bExplicitStaffSci
+                 ? CITY_AI_FOCUS_TYPE_SCIENCE
+                 : static_cast<CityAIFocusTypes>(cands[static_cast<size_t>(idx)].id);
++            if (bCleanSpecV7) {
++                const empire_detail::path2_macro::MacroInfoCache& info7 = empire_detail::path2_macro::GetInfo();
++                const CvTeamTechs* pTT7 = GET_TEAM(kPlayer.getTeam()).GetTeamTechs();
++                bV7NeedTechs = empire_detail::path2_space::NeedsAnySpaceTech(pTT7);
++                bV7HasRocketry = empire_detail::path2_space::HasTechSafe(pTT7, info7.eTechRocketry);
++                const ProjectTypes eP7 = pCity->getProductionProject();
++                const UnitTypes eU7 = pCity->getProductionUnit();
++                const BuildingTypes eB7 = pCity->getProductionBuilding();
++                BuildingClassTypes bc7 = NO_BUILDINGCLASS;
++                if (eB7 != NO_BUILDING && GC.getBuildingInfo(eB7) != NULL) {
++                    bc7 = static_cast<BuildingClassTypes>(GC.getBuildingInfo(eB7)->GetBuildingClassType());
++                }
++                bV7BuildingSpace =
++                    (eP7 != NO_PROJECT && GC.getProjectInfo(eP7) != NULL &&
++                     empire_detail::IsSpaceshipOrApolloProject(GC.getProjectInfo(eP7))) ||
++                    (eU7 != NO_UNIT && GC.getUnitInfo(eU7) != NULL &&
++                     GC.getUnitInfo(eU7)->GetSpaceshipProject() != NO_PROJECT) ||
++                    (bc7 == info7.eClassHubble || bc7 == info7.eClassSSFactory || bc7 == info7.eClassRecycle);
++                if (bExplicitStaffSci) {
++                    // NEVER use CITY_AI_FOCUS_TYPE_SCIENCE under Secularism (it stuffs 8-16 citizens into
++                    // Merchants/Engineers/Artists, polluting the shared GS GP pool and crippling growth/prod!).
++                    if (buildingSettler || underThreat || bV7BuildingSpace || (!bV7NeedTechs && bV7HasRocketry)) {
++                        eChosenFocus = CITY_AI_FOCUS_TYPE_PRODUCTION;
++                    } else if (summary.net_gpt <= -3 && summary.treasury_gold < 150) {
++                        eChosenFocus = CITY_AI_FOCUS_TYPE_GOLD_GROWTH;
++                    } else if (summary.excess_happiness <= 0 && pop > 3) {
++                        eChosenFocus = CITY_AI_FOCUS_TYPE_PRODUCTION;
++                    } else if (summary.excess_happiness >= 2 && pop < 24) {
++                        eChosenFocus = CITY_AI_FOCUS_TYPE_FOOD;
++                    } else {
++                        eChosenFocus = CITY_AI_FOCUS_TYPE_PROD_GROWTH;
++                    }
++                }
++            }
+ 
+             {
+                 NeuralOrderScope scope(ePlayer, SUB_CITY_CITIZENS);
+                 if (!summary.is_unhappy && pCitizens->IsForcedAvoidGrowth()) {
+                     pCitizens->SetForcedAvoidGrowth(false);
+                 }
++                if (bCleanSpecV7 && !pCitizens->IsNoAutoAssignSpecialists()) {
++                    // Legal Civ V UI "Manual Specialist Control" checkbox: prevents governor from auto-stuffing
++                    // Merchants/Engineers/Artists into specialist slots under Secularism!
++                    pCitizens->SetNoAutoAssignSpecialists(true, false);
++                }
+                 if (eChosenFocus != curFocus) {
+                     pCitizens->SetFocusType(eChosenFocus, true);
+-                } else if ((turn % 2 == 0) || pCitizens->NeedReworkCitizens() || bExplicitStaffSci) {
++                } else if ((turn % 2 == 0) || pCitizens->NeedReworkCitizens() || bExplicitStaffSci || bCleanSpecV7) {
+                     // Force reallocation so newly improved tiles & University/Workshop specialist slots are worked!
+                     pCitizens->DoReallocateCitizens(true, false);
+                 }
+                 bool bNeedsGlobalYieldSync = false;
+-                if (bExplicitStaffSci && pCity->GetCityBuildings() != NULL) {
++                if (bCleanSpecV7 && pCity->GetCityBuildings() != NULL) {
++                    auto findBestUnworkedPlot = [&](CityAIFocusTypes foc) -> CvPlot* {
++                        CvPlot* pBest = NULL;
++                        float bestS = -1e9f;
++                        for (int k = 1; k < pCity->GetNumWorkablePlots(); ++k) {
++                            CvPlot* pPl = pCitizens->GetCityPlotFromIndex(k);
++                            if (pPl == NULL || pPl->getOwningCityID() != pCity->GetID() || pPl->getOwner() != ePlayer) continue;
++                            if (pCitizens->IsWorkingPlot(pPl) || !pCitizens->IsCanWork(pPl)) continue;
++                            const float fY = static_cast<float>(pPl->getYield(YIELD_FOOD));
++                            const float pY = static_cast<float>(pPl->getYield(YIELD_PRODUCTION));
++                            const float gY = static_cast<float>(pPl->getYield(YIELD_GOLD));
++                            const float sY = static_cast<float>(pPl->getYield(YIELD_SCIENCE));
++                            float sc = 2.2f * fY + 2.2f * pY + 0.8f * sY + 0.4f * gY;
++                            if (foc == CITY_AI_FOCUS_TYPE_PRODUCTION) sc = 3.2f * pY + 1.2f * fY + 0.5f * sY + 0.3f * gY;
++                            else if (foc == CITY_AI_FOCUS_TYPE_FOOD) sc = 3.2f * fY + 1.5f * pY + 0.8f * sY + 0.3f * gY;
++                            else if (foc == CITY_AI_FOCUS_TYPE_GOLD_GROWTH) sc = 2.5f * gY + 2.0f * fY + 1.0f * pY;
++                            if (sc > bestS) {
++                                bestS = sc;
++                                pBest = pPl;
++                            }
++                        }
++                        return pBest;
++                    };
++                    const int nB = GC.getNumBuildingInfos();
++                    const int nSp = GC.getNumSpecialistInfos();
++                    // Step 1: Strip any non-Scientist specialists (and ALL specialists once Space techs done
++                    // or while building Settler) whenever an unworked tile is available, returning citizens to Farms/Mines.
++                    if (pCitizens->GetTotalSpecialistCount() > 0) {
++                        for (int b = 0; b < nB; ++b) {
++                            const BuildingTypes eB = static_cast<BuildingTypes>(b);
++                            if (pCity->GetCityBuildings()->GetNumBuilding(eB) <= 0) continue;
++                            if (pCitizens->GetNumSpecialistsInBuilding(eB) <= 0) continue;
++                            const CvBuildingEntry* pkB = GC.getBuildingInfo(eB);
++                            if (pkB == NULL || pkB->GetSpecialistCount() <= 0) continue;
++                            const int spIdx = pkB->GetSpecialistType();
++                            const CvSpecialistInfo* pkSp = (spIdx >= 0 && spIdx < nSp)
++                                                               ? GC.getSpecialistInfo(static_cast<SpecialistTypes>(spIdx))
++                                                               : NULL;
++                            const bool isSciSlot = (pkSp != NULL && pkSp->getYieldChange(YIELD_SCIENCE) > 0);
++                            const bool stripThis = (!isSciSlot) || (!bV7NeedTechs && bV7HasRocketry) || buildingSettler;
++                            if (!stripThis) continue;
++                            while (pCitizens->GetNumSpecialistsInBuilding(eB) > 0) {
++                                CvPlot* pBestPlot = findBestUnworkedPlot(eChosenFocus);
++                                if (pBestPlot == NULL) break;
++                                const int inBefore = pCitizens->GetNumSpecialistsInBuilding(eB);
++                                pCitizens->DoRemoveSpecialistFromBuilding(eB, true, CvCity::YIELD_UPDATE_LOCAL);
++                                if (pCitizens->GetNumSpecialistsInBuilding(eB) >= inBefore) break;
++                                if (pCitizens->GetNumUnassignedCitizens() > 0) {
++                                    pCitizens->SetWorkingPlot(pBestPlot, true, CvCity::YIELD_UPDATE_LOCAL);
++                                }
++                                bNeedsGlobalYieldSync = true;
++                            }
++                        }
++                    }
++                    // Step 2: Explicitly staff ONLY Scientist specialist slots (University / Public School / Lab)
++                    // with a strict no-starvation guard when happy and not building Settler/Space!
++                    if (bExplicitStaffSci && bV7NeedTechs && !buildingSettler && !pCity->isFoodProduction()) {
++                        const bool checkStarve7 = (!summary.is_unhappy && !bV7BuildingSpace);
++                        for (int b = 0; b < nB; ++b) {
++                            const BuildingTypes eB = static_cast<BuildingTypes>(b);
++                            if (pCity->GetCityBuildings()->GetNumBuilding(eB) <= 0) continue;
++                            const CvBuildingEntry* pkB = GC.getBuildingInfo(eB);
++                            if (pkB == NULL || pkB->GetSpecialistCount() <= 0) continue;
++                            const int spIdx = pkB->GetSpecialistType();
++                            const CvSpecialistInfo* pkSp = (spIdx >= 0 && spIdx < nSp)
++                                                               ? GC.getSpecialistInfo(static_cast<SpecialistTypes>(spIdx))
++                                                               : NULL;
++                            if (pkSp == NULL || pkSp->getYieldChange(YIELD_SCIENCE) <= 0) continue;
++                            while (pCitizens->IsCanAddSpecialistToBuilding(eB)) {
++                                if (checkStarve7 && pCity->getYieldRateTimes100(YIELD_FOOD, false, false, false) < 0) {
++                                    break;
++                                }
++                                pCitizens->DoAddSpecialistToBuilding(eB, true, CvCity::YIELD_UPDATE_LOCAL);
++                                if (checkStarve7 && pCity->getYieldRateTimes100(YIELD_FOOD, false, false, false) < 0) {
++                                    if (pCitizens->GetNumSpecialistsInBuilding(eB) > 0) {
++                                        pCitizens->DoRemoveSpecialistFromBuilding(eB, true, CvCity::YIELD_UPDATE_LOCAL);
++                                    }
++                                    if (pCitizens->GetNumUnassignedCitizens() > 0) {
++                                        CvPlot* pFoodPl = findBestUnworkedPlot(CITY_AI_FOCUS_TYPE_FOOD);
++                                        if (pFoodPl != NULL) {
++                                            pCitizens->SetWorkingPlot(pFoodPl, true, CvCity::YIELD_UPDATE_LOCAL);
++                                        }
++                                    }
++                                    break;
++                                }
++                                bNeedsGlobalYieldSync = true;
++                            }
++                        }
++                    }
++                } else if (bExplicitStaffSci && pCity->GetCityBuildings() != NULL) {
+                     // Explicitly staff open Scientist specialist slots (University / Public School / Research Lab)
+                     // Batch with YIELD_UPDATE_LOCAL inside the loop and emit a single global yield sync per city.
+                     const int nB = GC.getNumBuildingInfos();
