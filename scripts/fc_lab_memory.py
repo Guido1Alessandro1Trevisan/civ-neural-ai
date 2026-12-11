@@ -1276,17 +1276,18 @@ def summarize_researcher_calibration(
     predictions_path: Optional[Path] = None,
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Summarize the Director's prediction calibration and research-quality self-metrics."""
+    """Summarize Director self-metrics, separating Experimental Validity from Scientific Calibration."""
     p = _resolve_predictions_path(predictions_path, db_path)
     rows = _merge_prediction_events(_load_prediction_records(p))
     resolved = [r for r in rows if str(r.get("status") or "").upper() == "RESOLVED"]
     pending = [r for r in rows if str(r.get("status") or "").upper() != "RESOLVED"]
-    briers = [float(r["brier_score"]) for r in resolved if r.get("brier_score") is not None]
-    preds = [float(r["p_success"]) for r in resolved if r.get("p_success") is not None]
-    wins = [1.0 if r.get("succeeded") else 0.0 for r in resolved]
+    valid_resolved = [r for r in resolved if not r.get("confounded")]
+    confounded_resolved = [r for r in resolved if r.get("confounded")]
+    briers = [float(r["brier_score"]) for r in valid_resolved if r.get("brier_score") is not None]
+    preds = [float(r["p_success"]) for r in valid_resolved if r.get("p_success") is not None]
+    wins = [1.0 if r.get("succeeded") else 0.0 for r in valid_resolved]
     costs = [float(r["actual_cost_usd"]) for r in resolved if r.get("actual_cost_usd") is not None]
     total_cost = sum(costs)
-    non_confounded = [r for r in resolved if not r.get("confounded")]
     exploration_n = sum(1 for r in rows if r.get("exploration_arm"))
     contradictions_logged = sum(1 for r in resolved if str(r.get("contradictory_evidence") or "").strip())
     mean_p = round(sum(preds) / len(preds), 4) if preds else None
@@ -1295,21 +1296,23 @@ def summarize_researcher_calibration(
         "predictions_path": str(p),
         "n_total": len(rows),
         "n_resolved": len(resolved),
+        "n_valid_resolved": len(valid_resolved),
         "n_pending": len(pending),
         "pending_tags": [str(r.get("pred_id") or r.get("tag")) for r in pending[-5:]],
+        "valid_execution_rate": round(len(valid_resolved) / len(resolved), 4) if resolved else None,
+        "confounded_count": len(confounded_resolved),
+        "repeated_mistake_count": sum(1 for r in resolved if r.get("repeated_mistake")),
         "mean_brier_score": round(sum(briers) / len(briers), 4) if briers else None,
         "mean_predicted_p": mean_p,
         "observed_success_rate": obs_rate,
         "calibration_gap": (
             round(mean_p - obs_rate, 4) if (mean_p is not None and obs_rate is not None) else None
         ),
-        "confounded_count": sum(1 for r in resolved if r.get("confounded")),
-        "repeated_mistake_count": sum(1 for r in resolved if r.get("repeated_mistake")),
         "contradictions_logged": contradictions_logged,
         "exploration_share": round(exploration_n / len(rows), 4) if rows else 0.0,
         "resolved_cost_usd": round(total_cost, 4),
         "non_confounded_per_10usd": (
-            round(len(non_confounded) / (total_cost / 10.0), 3) if total_cost > 0 else None
+            round(len(valid_resolved) / (total_cost / 10.0), 3) if total_cost > 0 else None
         ),
     }
 

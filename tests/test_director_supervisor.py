@@ -407,12 +407,31 @@ def test_prediction_calibration_loop_and_director_self_scorecard(tmp_path: Path)
     cal = mem.summarize_researcher_calibration(db_path=cfg.registry_db)
     assert cal["n_total"] == 2
     assert cal["n_resolved"] == 1
+    assert cal["n_valid_resolved"] == 1
     assert cal["n_pending"] == 1
+    assert cal["valid_execution_rate"] == 1.0
     assert cal["mean_brier_score"] == 0.49
     assert cal["calibration_gap"] == 0.7
     assert cal["exploration_share"] == 0.5
     assert cal["confounded_count"] == 0
     assert cal["contradictions_logged"] == 1
+
+    # Confounded run counts against valid_execution_rate/confounded_count, NOT scientific Brier calibration
+    mem.resolve_prediction(
+        r2["pred_id"],
+        observed_metric="buggy arm",
+        succeeded=False,
+        actual_cost_usd=1.0,
+        confounded=True,
+        lesson_learned="local smoke first",
+        db_path=cfg.registry_db,
+    )
+    cal2 = mem.summarize_researcher_calibration(db_path=cfg.registry_db)
+    assert cal2["n_resolved"] == 2
+    assert cal2["n_valid_resolved"] == 1
+    assert cal2["confounded_count"] == 1
+    assert cal2["valid_execution_rate"] == 0.5
+    assert cal2["mean_brier_score"] == 0.49  # unchanged by confounded run!
 
     # CLI smoke check
     rc = mem.main(["--db", str(cfg.registry_db), "--calibration"])
