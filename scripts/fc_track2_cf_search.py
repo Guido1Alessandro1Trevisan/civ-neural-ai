@@ -124,7 +124,10 @@ def select_diverse_candidates(dec: Mapping[str, Any], *, max_k: int = 6) -> List
         return 3
 
     # Pass 1: distinct tags sorted by tactical priority
-    rem = [i for i in range(k) if i != ch]
+    rem = [
+        i for i in range(k)
+        if i != ch and not is_disband_candidate_tag(str(cands[i].get("tag", "")))
+    ]
     rem.sort(key=lambda i: (_tag_prio(str(cands[i].get("tag", ""))), i))
     for i in rem:
         if len(picked) >= max_k:
@@ -279,7 +282,7 @@ def run_one_rollout_custom(
         run_env = dict(env)
         run_env["CIV5_DB_PATH"] = str(db_l)
         run_env["CIV5_FC_AUDIT_PATH"] = str(aud)
-        if record_bc:
+        if record_bc or replay_line:
             run_env["CIV5_FC_RECORD_BC_PATH"] = str(bc_p)
         if record_fct1:
             run_env["CIV5_FC_FCT1_PATH"] = str(fct1_p)
@@ -311,13 +314,14 @@ def run_one_rollout_custom(
         try:
             proc = subprocess.run(cmd, env=run_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout_sec)
             rc = int(proc.returncode)
-            stdout_tail = (proc.stdout or "")[-400:]
+            stdout_text = proc.stdout or ""
         except subprocess.TimeoutExpired:
             rc = 124
-            stdout_tail = ""
+            stdout_text = ""
 
-        aud_info = fc_eval.parse_audit_json(aud, stdout_text=stdout_tail, seat=0)
-        cp_leak = int(aud_info.get("cp_leak", 0)) if aud.is_file() else 0
+        is_neural = run_env.get("CIV5_FULL_CONTROL_MASK", "1") != "0"
+        aud_info = fc_eval.parse_audit_json(aud, stdout_text=stdout_text, seat=0)
+        cp_leak = int(aud_info["cp_leak"]) if is_neural else 0
         s_info = fc_eval.parse_summary_csv(sc, seat=0) if sc.is_file() else {}
         e_info = fc_eval.parse_events_csv(ev, seat=0) if ev.is_file() else {}
         xr = e_info.get("xray") or {}
@@ -336,8 +340,12 @@ def run_one_rollout_custom(
         cl_turn = h10.first_capital_loss_turn(ev, seat=0)
 
         bc_rows: List[Dict[str, Any]] = []
-        if record_bc and bc_p.is_file():
+        if (record_bc or replay_line) and bc_p.is_file():
             bc_rows = [json.loads(ln) for ln in bc_p.read_text().splitlines() if ln.strip()]
+        replay_matched = (
+            sum(row.get("origin") == "replay_script" for row in bc_rows) == 1
+            if replay_line else None
+        )
 
         recs: List[Dict[str, Any]] = []
         if record_fct1 and rc == 0 and fct1_p.is_file():
@@ -352,9 +360,10 @@ def run_one_rollout_custom(
             )
 
         return {
-            "ok": bool(rc == 0 and sc.is_file()),
+            "ok": bool(rc == 0 and sc.is_file() and cp_leak == 0 and replay_matched is not False),
             "rc": rc,
-            "cp_leak": max(0, cp_leak),
+            "replay_matched": replay_matched,
+            "cp_leak": cp_leak,
             "seed": int(seed),
             "map": str(map_name),
             "end_turn": end_turn,
@@ -378,7 +387,7 @@ def run_one_rollout_custom(
             "term_mil_units": int(term_snap.get("military_units", 0) or 0),
             "term_mil_str": int(term_snap.get("military", 0) or 0),
             "wall_s": round(time.monotonic() - t0, 2),
-            "bc_rows": bc_rows,
+            "bc_rows": bc_rows if record_bc else [],
             "recs": recs,
         }
     finally:

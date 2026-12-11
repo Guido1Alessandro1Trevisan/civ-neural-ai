@@ -50,7 +50,7 @@ def compile_cpp_binary(bin_path: Path) -> None:
     src_path = REPO_ROOT / "cpp" / "tests" / "test_pure_civformer_cpp.cpp"
     inc_dir = REPO_ROOT / "cpp" / "policy"
     cmd = [
-        "clang++",
+        os.environ.get("CXX", "clang++"),
         "-std=c++14",
         "-O2",
         "-Wall",

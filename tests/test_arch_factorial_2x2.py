@@ -815,6 +815,7 @@ def test_arm_file_lock_raises_on_concurrent_owner_and_releases(tmp_path: Path) -
                 dry_run=False,
                 confirm_live_spend=True,
                 command_runner=lambda cmd: 0,
+                parallel_arms=False,
             )
 
 

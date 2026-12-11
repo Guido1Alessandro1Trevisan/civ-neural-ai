@@ -13,7 +13,7 @@ Verifies:
      - `v26_varlen (CIV5_FC_VARLEN_WORLD=1)`: `all_rc0 == True`, `cp_leak == 0`, warm-starts
        existing `s22_pi0001.cvfc` (`2,194,458` floats), activates dynamic `{64,96,128,192}` buckets
        on real T100-T220 turns, drops enemy-unit overflow to `< 5%`, exports `parity_samples.npz`
-       for C++<->Python `PureCivFormer` `< 1e-3` parity verification across all activated buckets,
+       for FP32 C++<->Python `PureCivFormer` `< 5e-5` parity across all four buckets,
        and measures exact wall-time overhead + C++ AVX2 `EncodeWorld`/`ScoreActions` latency
        across `L = 64/96/128/192`.
   4. Unconditionally STOPS the claimed build VM and releases its VM claim in `finally`.
@@ -639,6 +639,8 @@ def run_one(arm: str, binary: str, varlen: int, record_fct1: bool, seed: int, ma
     }})
     if record_fct1:
         env["CIV5_FC_FCT1_PATH"] = str(fct_p)
+        if arm == "v26_on":
+            env["CIV5_FC_FCT1_FP32"] = "1"
     t0 = time.monotonic()
     r = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
     wall_s = time.monotonic() - t0
@@ -703,11 +705,13 @@ WM_S = struct.Struct("<Iii2h4B")
 DM_S = struct.Struct("<2i4BI4h2f")
 OUT_S = struct.Struct("<2i4Bf")
 
-def parse_fct1(path: str):
+def parse_fct1(path: str, *, require_fp32: bool = False):
     raw = Path(path).read_bytes()
     mv = memoryview(raw)
     magic, ver, dw, dc, dtype, flags = HDR_S.unpack_from(mv, 0)
     assert magic == 0x31544346 and ver == 1 and dw == 24 and dc == 16
+    if require_fp32:
+        assert dtype == 0, f"Expected FP32 parity recording, got FCT1 dtype={{dtype}} in {{path}}"
     is_varlen = (flags & 1) != 0
     f_dt = np.dtype("<f2") if dtype == 1 else np.dtype("<f4")
     f_sz = 2 if dtype == 1 else 4
@@ -780,7 +784,7 @@ def analyze_arm_fct1(arm_name: str):
     streams = []
     for s, m, h, t in {PAIRED_SEEDS!r}:
         fp = by[(arm_name, s)]["fct1_path"]
-        is_v, ws, ds = parse_fct1(fp)
+        is_v, ws, ds = parse_fct1(fp, require_fp32=(arm_name == "v26_on"))
         streams.append((s, is_v, ws, ds))
         for w in ws:
             L = w["L"]
@@ -857,6 +861,7 @@ for s, is_v, ws, ds in streams_on:
         samples[p + "cr"] = d["cand_rel_qr"].astype(np.int16)
         idx_counter += 1
 samples["num_samples"] = np.array([idx_counter], dtype=np.int32)
+assert set(seen_per_b) == {{64, 96, 128, 192}}, f"Missing live parity buckets: {{dict(seen_per_b)}}"
 np.savez_compressed({remote_parity_npz!r}, **samples)
 
 # 4. C++ AVX2 microbenchmark (EncodeWorld + ScoreActions ms/call for L=64, 96, 128, 192)
@@ -1004,8 +1009,7 @@ print("JSON_GATE0:" + json.dumps({{
     local_parity_npz = OUT_DIR / "parity_samples.npz"
     fleet._scp_from(ip, remote_parity_npz, local_parity_npz)
 
-    # Run Python PureCivFormer live parity check if torch is installed locally
-    py_parity: Dict[str, Any] = {"status": "deferred_no_torch"}
+    # A Gate 0 report requires a completed Python comparison.
     try:
         import numpy as np
         import torch
@@ -1057,9 +1061,11 @@ print("JSON_GATE0:" + json.dumps({{
                 "mean_abs_diff": round(float(np.mean(diffs)), 6),
                 "max_abs_diff": round(float(mx), 6),
             }
-            assert mx < 1e-3, f"Live C++<->Py parity failed on L={L}: max_abs_diff={mx}"
-    except ImportError:
-        pass
+            assert bool(np.isfinite(diffs).all()) and mx < 5e-5, (
+                f"Live C++<->Py FP32 parity failed on L={L}: max_abs_diff={mx}"
+            )
+    except ImportError as exc:
+        raise RuntimeError("Gate 0 live parity requires PyTorch on the controller") from exc
 
     summary = {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),

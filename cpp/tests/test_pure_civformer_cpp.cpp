@@ -2,8 +2,7 @@
 // (PureCivFormer arch_type=0, DeepSetsPoolNet arch_type=1, Dirty-Epoch Cache, FCT1 Binary Recorder).
 //
 // Compile:
-//   clang++ -std=c++14 -O2 -Wall -Wextra -Werror -Icpp/policy \
-//       cpp/tests/test_pure_civformer_cpp.cpp -o /tmp/test_pure_civformer_cpp
+//   clang++ -std=c++14 -O2 -Wall -Wextra -Werror -Icpp/policy cpp/tests/test_pure_civformer_cpp.cpp -o /tmp/test_pure_civformer_cpp
 //
 // Run unit tests & Mac latency benchmark:
 //   /tmp/test_pure_civformer_cpp
@@ -562,7 +561,9 @@ int RunParityCli(const char* weightsPath, const char* inputsPath, const char* ou
     ok = ok && (std::fread(snap.type_id, 1, L_WORLD, fp) == L_WORLD);
     ok = ok && (std::fread(snap.mask, 1, L_WORLD, fp) == L_WORLD);
     ok = ok && (std::fread(snap.hex_qr, sizeof(int16_t), L_WORLD * 2, fp) == L_WORLD * 2);
-    ok = ok && (std::fread(snap.rel_id, 1, L_WORLD * L_WORLD, fp) == L_WORLD * L_WORLD);
+    for (int i = 0; i < L_WORLD && ok; ++i) {
+        ok = std::fread(snap.rel_id[i], 1, L_WORLD, fp) == L_WORLD;
+    }
     ok = ok && (std::fread(&snap.map_w, sizeof(int16_t), 1, fp) == 1);
     ok = ok && (std::fread(&snap.wrap_x, 1, 1, fp) == 1);
     ok = ok && (std::fread(&updateMem, 1, 1, fp) == 1);
@@ -583,7 +584,13 @@ int RunParityCli(const char* weightsPath, const char* inputsPath, const char* ou
             ok = ok && (std::fread(act.cand_feat[k], sizeof(float), D_CAND, fp) == D_CAND);
         }
         ok = ok && (std::fread(act.cand_verb, 1, static_cast<size_t>(K), fp) == static_cast<size_t>(K));
-        ok = ok && (std::fread(act.cand_ptr, 1, static_cast<size_t>(K), fp) == static_cast<size_t>(K));
+        int8_t legacyPtrs[MAX_CANDS];
+        ok = ok && (std::fread(legacyPtrs, 1, static_cast<size_t>(K), fp) == static_cast<size_t>(K));
+        if (ok) {
+            for (int k = 0; k < K; ++k) {
+                act.cand_ptr[k] = legacyPtrs[k];
+            }
+        }
         ok = ok && (std::fread(act.cand_rel_qr, sizeof(int16_t) * 2, static_cast<size_t>(K), fp) == static_cast<size_t>(K));
         ok = ok && (std::fread(act.legal_mask, 1, static_cast<size_t>(K), fp) == static_cast<size_t>(K));
     }

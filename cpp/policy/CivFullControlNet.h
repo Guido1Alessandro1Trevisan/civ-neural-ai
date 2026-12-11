@@ -2494,8 +2494,8 @@ public:
                 cache.mem_committed_turn = snap.turn;
             }
         }
-        if (snap.mask[SLOT_MEM] != 0u) {
-            float mem_lin[MAX_D_MODEL];
+        if (m_hdr.arch_type == ARCH_PURE_CIVFORMER && snap.mask[SLOT_MEM] != 0u) {
+            float mem_lin[MAX_D_MODEL] = {};
             float mem_tok_live[MAX_D_MODEL];
             kernels::Gemv(m_ptrs.mem_to_tok_w, mem_next_tmp, m_ptrs.mem_to_tok_b, mem_lin, d, static_cast<int>(m_hdr.d_mem));
             kernels::RMSNorm(mem_lin, m_ptrs.world_in_norm, mem_tok_live, d);
@@ -3515,6 +3515,9 @@ private:
             m_stageBuf.reserve(FCT1_STAGE_CAPACITY);
         }
         m_hdr = FCT1Header();
+        if (CivFC::detail::ParseIntEnv("CIV5_FC_FCT1_FP32", 0) == 1) {
+            m_hdr.feat_dtype = FCT1_DTYPE_FP32;
+        }
         m_hdr.reserved = v24_config::IsVarlenWorldEnabled() ? FCT1_FLAG_VARLEN_WORLD : 0u;
         if (!StageAppendLocked(&m_hdr, sizeof(m_hdr))) {
             CloseLocked();

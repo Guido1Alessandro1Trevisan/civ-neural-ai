@@ -186,7 +186,9 @@ static int CmdWriteSynthetic(const std::string& fctPath,
             std::fwrite(snap.type_id, 1, L_WORLD, tfp);
             std::fwrite(snap.mask, 1, L_WORLD, tfp);
             std::fwrite(snap.hex_qr, sizeof(int16_t), L_WORLD * 2, tfp);
-            std::fwrite(snap.rel_id, 1, L_WORLD * L_WORLD, tfp);
+            for (int i = 0; i < L_WORLD; ++i) {
+                std::fwrite(snap.rel_id[i], 1, L_WORLD, tfp);
+            }
             std::fwrite(snap.feat, sizeof(float), L_WORLD * D_W, tfp);
             std::fwrite(mem, sizeof(float), 64, tfp);
             std::fwrite(plan, sizeof(float), NUM_PLAN_CATS, tfp);
@@ -260,7 +262,10 @@ static int CmdWriteSynthetic(const std::string& fctPath,
                 std::fwrite(&dec.log_prob, sizeof(float), 1, tfp);
                 std::fwrite(dec.act_feat, sizeof(float), D_ACT, tfp);
                 std::fwrite(dec.cand_verb, 1, static_cast<size_t>(K), tfp);
-                std::fwrite(dec.cand_ptr, 1, static_cast<size_t>(K), tfp);
+                for (int k = 0; k < K; ++k) {
+                    const int8_t ptr = static_cast<int8_t>(dec.cand_ptr[k]);
+                    std::fwrite(&ptr, sizeof(ptr), 1, tfp);
+                }
                 std::fwrite(dec.cand_rel_qr, sizeof(int16_t) * 2, static_cast<size_t>(K), tfp);
                 for (int k = 0; k < K; ++k) {
                     std::fwrite(dec.cand_feat[k], sizeof(float), D_CAND, tfp);
@@ -697,7 +702,7 @@ class TestFCT1StreamReader(unittest.TestCase):
         fct_path = self.tmp_dir / "rl_live.fct1"
         self._run_cpp("write-live", str(cvfc_path), str(fct_path), "0", "1.0", "5555")
 
-        traj = cpp_fct1_to_rl_trajectory(fct_path)
+        traj = cpp_fct1_to_rl_trajectory(fct_path, external_rank_by_seat={0: 1})
         n_steps = int(traj["domain_id"].shape[0])
         self.assertEqual(n_steps, 24)
         self.assertEqual(traj["world_feat"].shape, (n_steps, L_WORLD, D_WORLD_IN))
@@ -705,13 +710,14 @@ class TestFCT1StreamReader(unittest.TestCase):
         self.assertEqual(traj["cand_feat"].shape[2], D_CAND_IN)
         self.assertEqual(traj["map_w"], 66)
         self.assertTrue(bool(traj["dones"][-1]))
-        self.assertEqual(float(traj["rewards_win"][-1]), 1.0)
+        self.assertFalse(bool(traj["truncated"][-1]))
+        self.assertAlmostEqual(float(traj["rewards_win"][-1]), 0.20)
         self.assertTrue(np.all(traj["domain_id"] >= 0) and np.all(traj["domain_id"] < 14))
         self.assertTrue(np.all(traj["sub_id"] >= 0) and np.all(traj["sub_id"] < 15))
-        self.assertTrue(np.all(np.isfinite(traj["old_logp"])))
+        self.assertTrue(np.all(np.isfinite(traj["old_log_probs"])))
         self.assertTrue(np.all(np.isfinite(traj["world_feat"])))
         self.assertTrue(np.all(np.isfinite(traj["cand_feat"])))
-        self.assertEqual(traj["actions"].shape, (n_steps,))
+        self.assertEqual(traj["action_idx"].shape, (n_steps,))
         self.assertEqual(traj["cand_mask"].shape[0], n_steps)
 
 

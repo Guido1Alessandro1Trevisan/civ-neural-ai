@@ -47,6 +47,12 @@ def test_build_replay_command_line_serializes_exact_fields() -> None:
     assert obj["exact_turn"] is True and obj["consume_once"] is True
 
 
+def test_teacher_never_proposes_disband_but_keeps_parent_control() -> None:
+    candidates = [{"tag": "FORTIFY"}, {"tag": "UNIT_DISBAND"}, {"tag": "RANGED_ATTACK"}]
+    assert t2.select_diverse_candidates({"chosen_idx": 0, "candidates": candidates}) == [0, 2]
+    assert t2.select_diverse_candidates({"chosen_idx": 1, "candidates": candidates}) == [1, 2, 0]
+
+
 def test_compute_cf_branch_score_rejects_leak_and_ranks_survival_then_kd() -> None:
     leaked = {"ok": True, "cp_leak": 1, "cap_lost": False, "cities_lost": 0, "kills_total": 10, "losses_total": 0}
     lost = {"ok": True, "cp_leak": 0, "cap_lost": True, "cities_lost": 1, "kills_total": 5, "losses_total": 1}
@@ -128,4 +134,40 @@ def test_bug54_retest_rollouts_must_pass_reseed_flag(tmp_path: Path, monkeypatch
     rt_pos = src.index("rt_ch = run_one_rollout_custom(")
     rt_block = src[rt_pos : rt_pos + 1200]
     assert rt_block.count("reseed=True") >= 2, "Both rt_ch and rt_best must pass reseed=True (Bug #54)"
+
+
+def test_counterfactual_rejects_silent_replay_fallback(tmp_path: Path, monkeypatch) -> None:
+    db = tmp_path / "equal.db"
+    db.touch()
+
+    def run_with_origins(origins, cp_leak=0):
+        def fake_run(cmd, *, env, **kwargs):
+            Path(cmd[cmd.index("--summary") + 1]).touch()
+            trace = Path(env["CIV5_FC_RECORD_BC_PATH"])
+            trace.write_text("".join(json.dumps({"origin": origin}) + "\n" for origin in origins))
+            if cp_leak is not None:
+                Path(env["CIV5_FC_AUDIT_PATH"]).write_text(json.dumps({"cp_leak": cp_leak}))
+            return t2.subprocess.CompletedProcess(cmd, 0, stdout="")
+
+        monkeypatch.setattr(t2.subprocess, "run", fake_run)
+        return t2.run_one_rollout_custom(
+            env={}, seed=123, map_name="Pangaea.lua", binary="/bin/true",
+            db_path=str(db), lua_flags=[], turns=5,
+            load_save=tmp_path / "snap.Civ5Save", replay_line="{}",
+        )
+
+    for origins in ([], ["neural"], ["replay_script", "replay_script"]):
+        result = run_with_origins(origins)
+        assert result["rc"] == 0
+        assert result["replay_matched"] is False
+        assert result["ok"] is False
+
+    result = run_with_origins(["neural", "replay_script"])
+    assert result["replay_matched"] is True
+    assert result["ok"] is True
+
+    for cp_leak in (None, 1):
+        result = run_with_origins(["replay_script"], cp_leak)
+        assert result["replay_matched"] is True
+        assert result["ok"] is False
 
