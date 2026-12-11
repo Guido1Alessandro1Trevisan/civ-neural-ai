@@ -1128,14 +1128,179 @@ def format_next_experiments(db_path: Optional[Path] = None) -> str:
     return "\n".join(lines)
 
 
+def _resolve_predictions_path(
+    predictions_path: Optional[Path] = None,
+    db_path: Optional[Path] = None,
+) -> Path:
+    if predictions_path is not None:
+        return Path(predictions_path)
+    return _resolve_db_path(db_path).parent / "research_predictions.jsonl"
+
+
+def _load_prediction_records(path: Path) -> List[Dict[str, Any]]:
+    if not path.is_file():
+        return []
+    rows: List[Dict[str, Any]] = []
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            rows.append(obj)
+    return rows
+
+
+def record_prediction(
+    *,
+    tag: str,
+    hypothesis: str,
+    p_success: float,
+    expected_metric: str = "",
+    key_assumptions: str = "",
+    falsification_criteria: str = "",
+    expected_cost_usd: Optional[float] = None,
+    exploration_arm: bool = False,
+    predictions_path: Optional[Path] = None,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Append a pre-experiment prediction record for Director calibration tracking."""
+    p = _resolve_predictions_path(predictions_path, db_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    prob = max(0.0, min(1.0, float(p_success)))
+    existing = _load_prediction_records(p)
+    pred_id = f"pred_{len(existing) + 1:04d}_{str(tag).strip()[:32]}"
+    rec: Dict[str, Any] = {
+        "pred_id": pred_id,
+        "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "tag": str(tag).strip(),
+        "hypothesis": str(hypothesis).strip(),
+        "p_success": round(prob, 4),
+        "expected_metric": str(expected_metric).strip(),
+        "key_assumptions": str(key_assumptions).strip(),
+        "falsification_criteria": str(falsification_criteria).strip(),
+        "expected_cost_usd": None if expected_cost_usd is None else round(float(expected_cost_usd), 4),
+        "exploration_arm": bool(exploration_arm),
+        "status": "PENDING",
+    }
+    with p.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec, sort_keys=True) + "\n")
+    return rec
+
+
+def resolve_prediction(
+    pred_id: str,
+    *,
+    observed_metric: str,
+    succeeded: bool,
+    actual_cost_usd: Optional[float] = None,
+    confounded: bool = False,
+    repeated_mistake: bool = False,
+    lesson_learned: str = "",
+    predictions_path: Optional[Path] = None,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Resolve an existing pre-experiment prediction and compute its Brier score."""
+    p = _resolve_predictions_path(predictions_path, db_path)
+    rows = _load_prediction_records(p)
+    target: Optional[Dict[str, Any]] = None
+    for row in reversed(rows):
+        if str(row.get("pred_id") or "") == str(pred_id) or str(row.get("tag") or "") == str(pred_id):
+            target = row
+            break
+    if target is None:
+        raise KeyError(f"prediction_not_found:{pred_id}")
+    prob = max(0.0, min(1.0, float(target.get("p_success", 0.5))))
+    y = 1.0 if bool(succeeded) else 0.0
+    brier = round((prob - y) ** 2, 4)
+    target.update(
+        {
+            "status": "RESOLVED",
+            "resolved_ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "observed_metric": str(observed_metric).strip(),
+            "succeeded": bool(succeeded),
+            "actual_cost_usd": None if actual_cost_usd is None else round(float(actual_cost_usd), 4),
+            "confounded": bool(confounded),
+            "repeated_mistake": bool(repeated_mistake),
+            "brier_score": brier,
+            "lesson_learned": str(lesson_learned).strip(),
+        }
+    )
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text("\n".join(json.dumps(r, sort_keys=True) for r in rows) + "\n", encoding="utf-8")
+    tmp.replace(p)
+    return dict(target)
+
+
+def summarize_researcher_calibration(
+    predictions_path: Optional[Path] = None,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Summarize the Director's prediction calibration and research-quality self-metrics."""
+    p = _resolve_predictions_path(predictions_path, db_path)
+    rows = _load_prediction_records(p)
+    resolved = [r for r in rows if str(r.get("status") or "").upper() == "RESOLVED"]
+    pending = [r for r in rows if str(r.get("status") or "").upper() != "RESOLVED"]
+    briers = [float(r["brier_score"]) for r in resolved if r.get("brier_score") is not None]
+    preds = [float(r["p_success"]) for r in resolved if r.get("p_success") is not None]
+    wins = [1.0 if r.get("succeeded") else 0.0 for r in resolved]
+    costs = [float(r["actual_cost_usd"]) for r in resolved if r.get("actual_cost_usd") is not None]
+    total_cost = sum(costs)
+    non_confounded = [r for r in resolved if not r.get("confounded")]
+    exploration_n = sum(1 for r in rows if r.get("exploration_arm"))
+    mean_p = round(sum(preds) / len(preds), 4) if preds else None
+    obs_rate = round(sum(wins) / len(wins), 4) if wins else None
+    return {
+        "predictions_path": str(p),
+        "n_total": len(rows),
+        "n_resolved": len(resolved),
+        "n_pending": len(pending),
+        "pending_tags": [str(r.get("pred_id") or r.get("tag")) for r in pending[-5:]],
+        "mean_brier_score": round(sum(briers) / len(briers), 4) if briers else None,
+        "mean_predicted_p": mean_p,
+        "observed_success_rate": obs_rate,
+        "calibration_gap": (
+            round(mean_p - obs_rate, 4) if (mean_p is not None and obs_rate is not None) else None
+        ),
+        "confounded_count": sum(1 for r in resolved if r.get("confounded")),
+        "repeated_mistake_count": sum(1 for r in resolved if r.get("repeated_mistake")),
+        "exploration_share": round(exploration_n / len(rows), 4) if rows else 0.0,
+        "resolved_cost_usd": round(total_cost, 4),
+        "non_confounded_per_10usd": (
+            round(len(non_confounded) / (total_cost / 10.0), 3) if total_cost > 0 else None
+        ),
+    }
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="CivRL SQLite scientific memory registry CLI")
     ap.add_argument("--db", type=Path, default=None, help="SQLite DB path (defaults to CIV5_SCIENTIFIC_REGISTRY_DB or runs/scientific_registry.db)")
+    ap.add_argument("--predictions", type=Path, default=None, help="Path to research_predictions.jsonl (defaults next to --db)")
     ap.add_argument("--seed-known-bugs", action="store_true", help="Seed confirmed Wave 5-8 bugs (idempotent)")
     ap.add_argument("--import-ledger", type=Path, default=None, help="Import JSONL ledger into experiments table")
     ap.add_argument("--summary", action="store_true", help="Print registry summary")
     ap.add_argument("--next-experiments", action="store_true", help="Rank candidate next research tracks by info gain per dollar")
-    ap.add_argument("--json", action="store_true", help="Emit JSON when used with --summary or --next-experiments")
+    ap.add_argument("--predict", action="store_true", help="Record a pre-experiment prediction for Director calibration")
+    ap.add_argument("--resolve-prediction", type=str, default=None, help="Resolve prediction by pred_id or tag")
+    ap.add_argument("--calibration", action="store_true", help="Print Director prediction calibration & research self-scorecard")
+    ap.add_argument("--tag", type=str, default="", help="Experiment tag (with --predict)")
+    ap.add_argument("--hypothesis", type=str, default="", help="Hypothesis text (with --predict)")
+    ap.add_argument("--p-success", type=float, default=0.5, help="Predicted probability of success 0..1 (with --predict)")
+    ap.add_argument("--expected", type=str, default="", help="Expected metric outcome (with --predict)")
+    ap.add_argument("--assumptions", type=str, default="", help="Key assumptions that could be wrong (with --predict)")
+    ap.add_argument("--falsify", type=str, default="", help="Result that falsifies hypothesis (with --predict)")
+    ap.add_argument("--est-cost", type=float, default=None, help="Expected cost USD (with --predict)")
+    ap.add_argument("--exploration-arm", action="store_true", help="Mark as 10-15% anti-dogma exploration experiment")
+    ap.add_argument("--observed", type=str, default="", help="Observed outcome (with --resolve-prediction)")
+    ap.add_argument("--succeeded", type=int, choices=(0, 1), default=0, help="1 if hypothesis succeeded else 0")
+    ap.add_argument("--actual-cost", type=float, default=None, help="Actual cost USD (with --resolve-prediction)")
+    ap.add_argument("--confounded", action="store_true", help="Flag if experiment was confounded")
+    ap.add_argument("--repeated-mistake", action="store_true", help="Flag if experiment repeated a known mistake")
+    ap.add_argument("--lesson", type=str, default="", help="Distilled lesson learned (with --resolve-prediction)")
+    ap.add_argument("--json", action="store_true", help="Emit JSON when used with --summary, --next-experiments, or --calibration")
     ap.add_argument("--limit", type=int, default=10, help="Max rows per section in --summary")
     args = ap.parse_args(argv)
 
@@ -1153,6 +1318,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         n = import_ledger_jsonl(args.import_ledger, db_path=eff_db)
         if not args.json:
             print(f"[fc_lab_memory] imported {n} new experiments from {args.import_ledger}")
+        did_action = True
+
+    if args.predict:
+        rec = record_prediction(
+            tag=args.tag or "unnamed_exp",
+            hypothesis=args.hypothesis,
+            p_success=args.p_success,
+            expected_metric=args.expected,
+            key_assumptions=args.assumptions,
+            falsification_criteria=args.falsify,
+            expected_cost_usd=args.est_cost,
+            exploration_arm=args.exploration_arm,
+            predictions_path=args.predictions,
+            db_path=eff_db,
+        )
+        print(json.dumps(rec, indent=2, sort_keys=True))
+        did_action = True
+
+    if args.resolve_prediction:
+        rec = resolve_prediction(
+            args.resolve_prediction,
+            observed_metric=args.observed,
+            succeeded=bool(args.succeeded),
+            actual_cost_usd=args.actual_cost,
+            confounded=args.confounded,
+            repeated_mistake=args.repeated_mistake,
+            lesson_learned=args.lesson,
+            predictions_path=args.predictions,
+            db_path=eff_db,
+        )
+        print(json.dumps(rec, indent=2, sort_keys=True))
+        did_action = True
+
+    if args.calibration:
+        cal = summarize_researcher_calibration(predictions_path=args.predictions, db_path=eff_db)
+        print(json.dumps(cal, indent=2, sort_keys=True))
         did_action = True
 
     if args.next_experiments:

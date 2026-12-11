@@ -355,3 +355,91 @@ def test_supervisor_runs_specialists_and_injects_digest_into_councils_and_direct
     assert "verdict=DISTILL_CHECK" in p_direct
 
 
+def test_prediction_calibration_loop_and_director_self_scorecard(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path, enable_councils=False, enable_specialists=False, min_dispatch_cooldown_sec=0.0)
+    assert cfg.registry_db is not None
+    mem.init_db(cfg.registry_db)
+
+    r1 = mem.record_prediction(
+        tag="macro_branch_v1",
+        hypothesis="Expansion+NC macro branch lifts T100 sci by >=25%",
+        p_success=0.70,
+        expected_metric="T100 sci >= 50",
+        key_assumptions="NC timing transfers on Quick speed",
+        falsification_criteria="T100 sci < 42 on paired 36 seeds",
+        expected_cost_usd=1.2,
+        db_path=cfg.registry_db,
+    )
+    r2 = mem.record_prediction(
+        tag="anti_dogma_ppo_probe",
+        hypothesis="Revisit PPO after macro imitation lifts base wins >=10%",
+        p_success=0.30,
+        expected_metric="King WR +5pp",
+        expected_cost_usd=2.0,
+        exploration_arm=True,
+        db_path=cfg.registry_db,
+    )
+    assert r1["status"] == "PENDING"
+    assert r2["exploration_arm"] is True
+
+    res1 = mem.resolve_prediction(
+        r1["pred_id"],
+        observed_metric="T100 sci 39 (failed)",
+        succeeded=False,
+        actual_cost_usd=1.5,
+        confounded=False,
+        repeated_mistake=False,
+        lesson_learned="Test distillation transfer before scaling macro search",
+        db_path=cfg.registry_db,
+    )
+    assert res1["brier_score"] == 0.49  # (0.7 - 0.0)^2
+
+    cal = mem.summarize_researcher_calibration(db_path=cfg.registry_db)
+    assert cal["n_total"] == 2
+    assert cal["n_resolved"] == 1
+    assert cal["n_pending"] == 1
+    assert cal["mean_brier_score"] == 0.49
+    assert cal["calibration_gap"] == 0.7
+    assert cal["exploration_share"] == 0.5
+    assert cal["confounded_count"] == 0
+
+    # CLI smoke check
+    rc = mem.main(["--db", str(cfg.registry_db), "--calibration"])
+    assert rc == 0
+
+    # Prompt wiring includes RESEARCH_TASTE.md, STRATEGY_REGISTRY.jsonl, and RESEARCHER SELF-SCORECARD
+    prompt = sup.build_director_prompt(
+        cfg,
+        reasons=["fleet_idle_no_active_wave"],
+        active_waves=[],
+        newly_finished=[],
+        new_bugs=[],
+        audit_surface=None,
+        budget_state={"remaining_budget_usd": 330.0},
+        researcher_calibration=cal,
+    )
+    assert "docs/RESEARCH_TASTE.md" in prompt
+    assert "docs/STRATEGY_REGISTRY.jsonl" in prompt
+    assert "RESEARCHER SELF-SCORECARD" in prompt
+    assert '"mean_brier_score": 0.49' in prompt
+
+
+def test_research_taste_and_strategy_registry_schema() -> None:
+    repo = Path(__file__).resolve().parents[1]
+    taste = repo / "docs" / "RESEARCH_TASTE.md"
+    reg = repo / "docs" / "STRATEGY_REGISTRY.jsonl"
+    assert taste.is_file()
+    assert len(taste.read_text(encoding="utf-8").splitlines()) <= 120
+    assert reg.is_file()
+    rows = [json.loads(line) for line in reg.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) >= 6
+    required = {
+        "id", "title", "domain", "source", "speed_mod_scope", "applicable_turns",
+        "target_weakness", "hypothesis", "temporary_training_mechanism", "status",
+        "games_tested", "evidence", "confidence", "reconsider_if",
+    }
+    for row in rows:
+        assert required.issubset(row.keys())
+
+
+

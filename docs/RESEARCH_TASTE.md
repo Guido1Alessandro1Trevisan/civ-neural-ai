@@ -1,0 +1,50 @@
+# CivRL Research Taste & Causal World Model (`docs/RESEARCH_TASTE.md`)
+
+> **Compact, living distillation of scientific judgment — NOT a chronological log.**
+> Keep under ~120 lines. Every principle carries **Evidence, Confidence, Applicability Conditions, and When to Reconsider** so experience sharpens judgment without turning into dogma. Original evidence stays in [`docs/LAB_BOOK.md`](LAB_BOOK.md) and `runs/scientific_registry.db`.
+
+---
+
+## 1. Causal World Model — Why Our Civ V AI Currently Wins or Loses
+
+Measured across `960001..960072` (72 fresh King seeds) and paired diagnostics (`cp_leak=0`, Quick speed, vanilla BNW):
+
+1. **Binding Root Cause #1 — Broken T0–T150 Strategic Macro Tempo (High confidence):**
+   - By Turn 50, `47%` of games are already unhappy and `46%` have negative GPT. By Turn 200, surviving seats average `11–14` World Wonders, `33–54` bankrupt turns, `71–85` unhappy turns, and only `193–257` science (vs `~550` Quick-speed target).
+   - **Downstream effect:** Even when the capital survives (`29%` of games), the AI hits Rocketry at median `T275–T284` and Apollo at `T283–T295` — leaving only `16–41T` before a rival wins (`T291–T330`), capping King win rate near `~10%` even under perfect defense.
+2. **Binding Root Cause #2 — Pre-War Preparedness & Battlefield Micro (High confidence):**
+   - `67–72%` of King games end in capital loss. `-5T` before loss is already sealed (`96%` lost); `-30T` to `-50T` is the causal inflection window (`-30T` whole-seat built-in takeover rescued `10/0`, `p=0.002`).
+   - Tactical capacity is **not** the bottleneck (`88.5%` unseen-seed accuracy in 63s on 1 A100). Pure-neural 25T search (`receding_fow_k6`) already cuts cap loss `-13.9pp` (`72.2% → 58.3%`) and lifts K/D `+41%` (`0.551 → 0.777`), proving legal actions exist in the current action space — yet wins stay `1/36` because 25T perturbations stay trapped inside `w7pi05`'s macro habits.
+3. **Teacher Ceiling Reality (High confidence):**
+   - Built-in Civ V AI playing the whole seat wins **`0/36`** on Prince vs King (`75%` cap loss). It is a **foundational floor**, NOT a King/Deity-winning teacher. Surpassing King requires **search-discovered strategic plans + verified human Deity principles converted into training-time search/teachers**, then distilled + RL-improved into pure neural weights.
+4. **Open Causal Uncertainties (Investigate Next):**
+   - Which specific subsystems at `-30T` (production, city purchases, diplomacy, unit orders) drive the `10/0` rescue? (`wave13-subiso` ready.)
+   - Which `30b96c7` change caused frozen `w7pi05`'s macro regression on Wave 14 (`T100 sci 38.5 → 21.4`, self-DOWs `0 → 0.28`): engine defect or feature-slot semantics shift?
+   - Can long-horizon macro plan branching (`T20–T80`, 50–150T horizon) break `w7pi05` out of wonder-spam/bankruptcy and lift **search-free** student King win rate to `10–20%+`?
+
+---
+
+## 2. Distilled Research Principles (Conditional, Non-Dogmatic)
+
+| Principle | Evidence | Confidence | Applies When | Reconsider If |
+| --- | --- | --- | --- | --- |
+| **Falsify cheaply (`$0.50–$2`) before scaling (`$20–$40`)** | Waves 13B/13C spent `$37` for `0` lift; 4-track diagnostics learned 10× more for `$4`. | High | Always when testing a new training signal, teacher, or curriculum. | Never — always run the cheapest discriminating test first. |
+| **Require paired seeds + independent `--reseed` RNG retest** | Bug #54/Track 2: `~2/3` of first-pass 5T search score gain (`2.93 → 0.97`) was RNG selection noise; Best-of-16 was coin-flip selection. | High | All search, teacher-ceiling, and counterfactual label-generation runs. | Only for purely deterministic mechanics unit tests. |
+| **Offline label agreement ≠ closed-loop playing strength** | Track 1: `88.5%` unseen-seed agreement on built-in TacticalAI still dropped full-game K/D `0.586 → 0.317` (covariate shift). | High | Any offline BC / distillation from states visited by another policy. | Student is queried on its *own* visited states (DAgger) or trained with closed-loop RL + KL anchor. |
+| **Test teacher ceiling BEFORE heavy distillation** | `receding_fow_k6` (`1/36`) & `builtin_ai` (`0/36`) proved neither 25T search nor built-in AI alone produces a strong King-winning teacher. | High | Before training students on any new search/heuristic teacher. | Teacher already demonstrates reproducible `>=15–20%` paired lift over incumbent. |
+| **Turn-0 PPO hyperparam/siege-share tweaks plateau under current sparse setup** | Waves 8–13C (6+ flat waves, `0–4.2%` wins, `14/14` accepted updates with no King lift). | Medium-High | Starting from `w7pi05` with current reward/credit assignment and sparse full-game wins. | **RECONSIDER** once macro search/imitation lifts base King win rate to `>=10–15%` (dense win signal!) or Wave 14 critic (`V_WIN_MAX=3.80`) + macro grad balancing is cleanly certified. |
+| **A serialization/engine fix is only Tested when a real binary runs it live** | Bug #53: Gate 0 & source-text tests passed while binary lacked `FCST` host code and crashed `rc=6` on every save. | High | All C++ binary builds, save/load, and subsystem masks. | Never — require live execution in Gate 0. |
+| **Human Deity guides are hypotheses, not ground truth** | Built-in AI (`0/36`) lacks human T0–T150 macro strategy, but Quick-speed vanilla BNW differs from Standard/Vox Populi/NQMod. | High | All external strategy imports in `docs/STRATEGY_REGISTRY.jsonl`. | Validate every imported strategy on paired vanilla-BNW Quick games before distilling. |
+
+---
+
+## 3. Second Self-Improvement Loop: Prediction Calibration & Anti-Dogma
+
+1. **Pre-Register Every Significant Experiment (`runs/research_predictions.jsonl`):**
+   - Before launching any run `>= $0.50` or major training/search test, log a prediction:
+     `python3 scripts/fc_lab_memory.py --predict --tag <tag> --hypothesis "<...>" --p-success <0..1> --expected "<metric>" --assumptions "<...>" --falsify "<...>" --est-cost <usd>`
+   - Immediately after reading results, resolve it:
+     `python3 scripts/fc_lab_memory.py --resolve-prediction <pred_id> --observed "<metric>" --succeeded <0|1> --actual-cost <usd> [--confounded] [--repeated-mistake] --lesson "<...>"`
+2. **Track Researcher Self-Metrics (auto-injected every Director cycle):** Brier calibration score (lower is better), discoveries per `$10`, confounded-experiment count (target `0`), repeated-mistake count (target `0`), and verified search-free playing-strength lift per dollar.
+3. **10–15% Anti-Dogma Exploration Reserve:** Keep `~10–15%` of diagnostic compute open for unconventional hypotheses, challenging our own strongest beliefs, or revisiting previously unsuccessful methods when underlying conditions change (logged explicitly in `Reconsider If`).
+4. **Memory Consolidation:** Every ~5 new `docs/LAB_BOOK.md` entries, distill durable lessons into §1–§2 here, remove obsolete assumptions, resolve contradictions, and keep original evidence intact in `docs/LAB_BOOK.md` and `runs/scientific_registry.db`.

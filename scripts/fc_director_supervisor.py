@@ -316,11 +316,12 @@ def build_director_prompt(
     council_dossiers: Sequence[Mapping[str, Any]] = (),
     progress_awareness: Optional[Mapping[str, Any]] = None,
     specialist_digest: str = "",
+    researcher_calibration: Optional[Mapping[str, Any]] = None,
 ) -> str:
     pa = dict(progress_awareness or {})
     lines = [
         "You are the autonomous Cloud Research Director (Stage-3 Empirical Arbitration & Production Integration Authority) on civ5-controller for CivRL (pure-neural Civ V BNW -> DEITY_CERTIFIED).",
-        f"Read docs/LAB_BOOK.md, {cfg.handoff_path}, AGENTS.md, and docs/LEARNING_INTEGRITY_PLAYBOOK.md first.",
+        f"Read docs/LAB_BOOK.md, docs/RESEARCH_TASTE.md, docs/STRATEGY_REGISTRY.jsonl, {cfg.handoff_path}, AGENTS.md, and docs/LEARNING_INTEGRITY_PLAYBOOK.md first.",
         "",
     ]
     if pa.get("stagnation_alarm"):
@@ -345,6 +346,10 @@ def build_director_prompt(
         f"NEWLY FINISHED WAVES ({len(newly_finished)}): {json.dumps(list(newly_finished), sort_keys=True)}",
         f"NEW OPEN BUGS ({len(new_bugs)}): {json.dumps(list(new_bugs), sort_keys=True)}",
     ])
+    if researcher_calibration:
+        lines.append(
+            f"RESEARCHER SELF-SCORECARD (Prediction Calibration & Meta-Learning): {json.dumps(dict(researcher_calibration), sort_keys=True)}"
+        )
     if audit_surface:
         lines.append(f"PRIORITY AUDIT SURFACE (least recently audited): {audit_surface}")
     if specialist_digest and specialist_digest.strip():
@@ -367,7 +372,9 @@ def build_director_prompt(
         "1. NEVER accept Council consensus as proof: independently reproduce every suspected bug via executable test/reproducer before classifying as CONFIRMED_BUG. Log confirmed bugs, hypotheses, and evals in runs/scientific_registry.db.",
         "2. If any wave finished/halted/quarantined: run matched 36-seed King Dev Panel screen (escalate promising candidates to 100+ dev games while keeping sealed 900001..900036 untouched!), audit consumed batch diversity (difficulty/map/stage/subsystem/length), synthesize the Scientific Research Council dossier, and launch the next highest-info-gain controlled experiment (prioritizing targeted curriculum scenario banks, counterfactual branching, PBRS/credit assignment, and dynamic CPU allocation across our 2 GPUs & 4,212 vCPUs).",
         "3. Parallel implementation safety: you may develop independent fixes in isolated git worktrees (`git worktree add`), then integrate cleanly through make verify + Gate 0/1, commit, and `git push origin main` (repo-only deploy key is active on /home/guido/civ-main).",
-        "4. Hard limits: maintain $750 cap / $20 reserve, never reduce CPU/GPU capacity or remove capabilities/verification, keep pure-neural vanilla-BNW + FoW integrity (zero hardcoded strategic heuristics), append concise empirical learnings/dead-ends to docs/LAB_BOOK.md (committed & pushed to main), and update runs/HANDOFF.md before exiting cleanly.",
+        "4. Meta-Research & Taste Loop (improve yourself as a researcher, not just the Civ AI): before every significant experiment (>=$0.50), pre-register hypothesis, p_success, expected outcome, assumptions, and falsification criteria via `python3 scripts/fc_lab_memory.py --predict ...`; resolve it afterward via `--resolve-prediction ...` to track Brier calibration & discoveries/$. Periodically distill non-dogmatic principles (with evidence, confidence, applicability, and Reconsider-If conditions) + causal updates into docs/RESEARCH_TASTE.md, keeping ~10-15% of diagnostic compute open for unconventional ideas & challenging strongest assumptions.",
+        "5. Targeted Online Strategy & RL Research (no generic reading): research expert vanilla-BNW Civ V Deity strategy (CivFanatics, Zigzagzigal, PC J Law, FilthyRobot — strictly distinguishing unmodified BNW Quick speed from mods/Standard, and checking shared human saves when compatible) plus relevant RL papers specifically for our measured weaknesses. Log hypotheses in docs/STRATEGY_REGISTRY.jsonl, test via temporary training teachers or strategic macro-search branches (cp_leak=0, pure neural inference), and distill only empirically validated wins.",
+        "6. Hard limits: maintain $750 cap / $20 reserve, never reduce CPU/GPU capacity or remove capabilities/verification, keep pure-neural vanilla-BNW + FoW integrity (zero hardcoded strategic heuristics at inference), append concise empirical learnings to docs/LAB_BOOK.md (committed & pushed to main), and update runs/HANDOFF.md before exiting cleanly.",
     ])
     return "\n".join(lines)
 
@@ -477,6 +484,7 @@ def run_cycle(
             }
 
         progress_awareness = summarize_progress_self_awareness(cfg.registry_db)
+        researcher_calibration = lab_mem.summarize_researcher_calibration(db_path=cfg.registry_db)
         council_cycle_idx = int(state.get("council_cycle_idx") or 0)
         specialist_result: Dict[str, Any] = {}
         specialist_digest = ""
@@ -504,7 +512,7 @@ def run_cycle(
                 f"active_waves={[w['lineage_id'] for w in active_waves]}; "
                 f"newly_finished={[w['sig'] for w in newly_finished]}; "
                 f"new_bugs={[(b['id'], b['severity'], b['title']) for b in new_bugs]};{spec_ctx} "
-                f"READ docs/LAB_BOOK.md FIRST to avoid repeating documented dead ends."
+                f"READ docs/LAB_BOOK.md, docs/RESEARCH_TASTE.md, and docs/STRATEGY_REGISTRY.jsonl FIRST to avoid repeating documented dead ends and build on calibrated priors."
             )
             for c_kind in councils_to_run:
                 try:
@@ -532,6 +540,7 @@ def run_cycle(
             council_dossiers=council_dossiers,
             progress_awareness=progress_awareness,
             specialist_digest=specialist_digest,
+            researcher_calibration=researcher_calibration,
         )
 
         runner = provider_runner or default_provider_runner
