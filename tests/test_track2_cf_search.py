@@ -140,11 +140,17 @@ def test_counterfactual_rejects_silent_replay_fallback(tmp_path: Path, monkeypat
     db = tmp_path / "equal.db"
     db.touch()
 
-    def run_with_origins(origins, cp_leak=0):
+    candidate = {"tag": "MOVE_TACTICAL", "id": 1, "sub_id": 2, "x": 3, "y": 4}
+    decision = {"turn": 61, "seat": 0, "sub_id": 11, "actor_id": 31, "candidates": [candidate]}
+
+    def run_with_origins(origins, cp_leak=0, *, observed_tag=candidate["tag"]):
         def fake_run(cmd, *, env, **kwargs):
             Path(cmd[cmd.index("--summary") + 1]).touch()
             trace = Path(env["CIV5_FC_RECORD_BC_PATH"])
-            trace.write_text("".join(json.dumps({"origin": origin}) + "\n" for origin in origins))
+            trace.write_text("".join(json.dumps({
+                **decision, "origin": origin, "chosen_idx": 0,
+                "candidates": [dict(candidate, tag=observed_tag)],
+            }) + "\n" for origin in origins))
             if cp_leak is not None:
                 Path(env["CIV5_FC_AUDIT_PATH"]).write_text(json.dumps({"cp_leak": cp_leak}))
             return t2.subprocess.CompletedProcess(cmd, 0, stdout="")
@@ -153,7 +159,7 @@ def test_counterfactual_rejects_silent_replay_fallback(tmp_path: Path, monkeypat
         return t2.run_one_rollout_custom(
             env={}, seed=123, map_name="Pangaea.lua", binary="/bin/true",
             db_path=str(db), lua_flags=[], turns=5,
-            load_save=tmp_path / "snap.Civ5Save", replay_line="{}",
+            load_save=tmp_path / "snap.Civ5Save", replay_line=t2.build_replay_command_line(decision, 0),
         )
 
     for origins in ([], ["neural"], ["replay_script", "replay_script"]):
@@ -165,6 +171,10 @@ def test_counterfactual_rejects_silent_replay_fallback(tmp_path: Path, monkeypat
     result = run_with_origins(["neural", "replay_script"])
     assert result["replay_matched"] is True
     assert result["ok"] is True
+
+    fallback = run_with_origins(["replay_script"], observed_tag="MOVE_TACTICAL_FALLBACK")
+    assert fallback["replay_matched"] is False
+    assert fallback["ok"] is False
 
     for cp_leak in (None, 1):
         result = run_with_origins(["replay_script"], cp_leak)
@@ -214,3 +224,53 @@ def test_p0_macro_plan_arm_env_and_portfolio_summary(tmp_path) -> None:
     assert s["macro_curves"]["w7_greedy"]["t200_wonders"] == 9.0
 
 
+
+
+def test_worker_requires_parent_parity_and_every_fresh_retest(tmp_path, monkeypatch):
+    from argparse import Namespace
+
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text("{}")
+    targets = tmp_path / "targets.json"
+    targets.write_text("[]")
+    save = {"seed": 123, "map": "Pangaea.lua", "save_turn": 60, "save_rel": "test.Civ5Save"}
+    decision = {
+        "turn": 61,
+        "seat": 0,
+        "sub_id": 11,
+        "actor_id": 31,
+        "chosen_idx": 0,
+        "candidates": [{"tag": "FORTIFY"}, {"tag": "RANGED_ATTACK"}],
+    }
+    monkeypatch.setattr(t2.ei, "split_king_siege_saves", lambda *args, **kwargs: ([save], []))
+    monkeypatch.setattr(t2.worker_mod, "_discover_lua_flags", lambda *args: [])
+    monkeypatch.setattr(t2.h10, "build_arm_env", lambda *args, **kwargs: {})
+    monkeypatch.setattr(t2, "select_decisions_for_search", lambda *args, **kwargs: [0])
+
+    def exercise(name, *, parent_matches, retests_complete):
+        def rollout(*, replay_line=None, reseed=False, seed, turns, **kwargs):
+            assert turns == (15 if reseed else 5)
+            alt = replay_line and json.loads(replay_line)["tag"] == "RANGED_ATTACK"
+            kills = 4 if alt else int(bool(replay_line and not reseed and not parent_matches))
+            return {
+                "ok": not (reseed and seed == 200129 and alt and not retests_complete),
+                "cp_leak": 0, "cap_lost": False, "cities_lost": 0, "kills_total": kills,
+                "losses_total": 0, "net_kd": kills, "bc_rows": [decision], "recs": [],
+            }
+
+        monkeypatch.setattr(t2, "run_one_rollout_custom", rollout)
+        out_dir = tmp_path / name
+        t2.run_worker(Namespace(
+            lua_root=str(tmp_path), shard_idx=0, num_shards=1, out_dir=str(out_dir),
+            targets_json=str(targets), bank_dir=str(tmp_path), db_path="db", checkpoint="ckpt",
+            workers=1, binary="engine", cf_max_unit=1, cf_max_k=2, cf_horizon=5,
+            retest_rng_reps=2, retest_horizon=15,
+        ))
+        return json.loads((out_dir / "track2_shard_00.json").read_text())["cf_decisions"][0]
+
+    assert not exercise("wrong-parent", parent_matches=False, retests_complete=True)["strict_improved"]
+    incomplete = exercise("missing-retest", parent_matches=True, retests_complete=False)
+    assert incomplete["valid_retest_pairs"] == 1
+    assert not incomplete["retest_confirmed"]
+    assert not incomplete["strict_improved"]
+    assert exercise("complete", parent_matches=True, retests_complete=True)["strict_improved"]

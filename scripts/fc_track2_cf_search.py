@@ -342,10 +342,26 @@ def run_one_rollout_custom(
         bc_rows: List[Dict[str, Any]] = []
         if (record_bc or replay_line) and bc_p.is_file():
             bc_rows = [json.loads(ln) for ln in bc_p.read_text().splitlines() if ln.strip()]
-        replay_matched = (
-            sum(row.get("origin") == "replay_script" for row in bc_rows) == 1
-            if replay_line else None
-        )
+        replay_matched = None
+        if replay_line:
+            command = json.loads(replay_line)
+            forced_rows = [row for row in bc_rows if row.get("origin") == "replay_script"]
+            replay_matched = False
+            if len(forced_rows) == 1:
+                row = forced_rows[0]
+                chosen = row.get("chosen_idx", -1)
+                candidates = row.get("candidates", [])
+                if 0 <= chosen < len(candidates):
+                    candidate = candidates[chosen]
+                    replay_matched = all(
+                        key in command and row.get(key) == command[key]
+                        for key in ("turn", "seat", "sub_id", "actor_id")
+                    ) and all(
+                        command_key in command and candidate.get(key) == command[command_key]
+                        for key, command_key in (
+                            ("tag", "tag"), ("id", "id"), ("sub_id", "cand_sub_id"), ("x", "x"), ("y", "y"),
+                        )
+                    )
 
         recs: List[Dict[str, Any]] = []
         if record_fct1 and rc == 0 and fct1_p.is_file():
@@ -629,6 +645,7 @@ def run_worker(args: argparse.Namespace) -> None:
                 and int(ch_res["cities_lost"]) == int(dr["base_res"]["cities_lost"])
                 and int(ch_res["kills_total"]) == int(dr["base_res"]["kills_total"])
                 and int(ch_res["losses_total"]) == int(dr["base_res"]["losses_total"])
+                and math.isclose(compute_cf_branch_score(ch_res), dr["base_score"], rel_tol=0.0, abs_tol=1e-9)
             )
             valid_br = [(ci, r) for ci, r in branches.items() if r.get("ok") and int(r.get("cp_leak", 1)) == 0]
             if not valid_br:
@@ -639,7 +656,7 @@ def run_worker(args: argparse.Namespace) -> None:
             delta_score = best_score - ch_score
             delta_kd = int(best_r["net_kd"]) - int(ch_res["net_kd"])
             any_diff = any(abs(float(r["cf_score"]) - ch_score) > 1e-6 for _, r in valid_br)
-            strict_improved = (best_ci != ch) and (delta_score >= 1.0)
+            strict_improved = replay_parity and (best_ci != ch) and (delta_score >= 1.0)
             cand_scores_map = {
                 str(ci): {
                     "tag": str(dec["candidates"][int(ci)].get("tag", "")),
@@ -652,10 +669,11 @@ def run_worker(args: argparse.Namespace) -> None:
             }
             retest_confirmed = None
             retest_delta = None
+            rt_deltas: List[float] = []
             retest_reps = int(getattr(args, "retest_rng_reps", 0) or 0)
             if strict_improved and retest_reps > 0:
                 save_p = (bank_dir / str(dr["ent"]["save_rel"])).resolve()
-                rt_deltas: List[float] = []
+                retest_turns = getattr(args, "retest_horizon", None) or args.cf_horizon
                 for rep_i in range(1, retest_reps + 1):
                     rt_seed = int(dr["ent"]["seed"]) + 100003 * rep_i
                     rt_env = h10.build_arm_env(
@@ -672,13 +690,13 @@ def run_worker(args: argparse.Namespace) -> None:
                     )
                     rt_ch = run_one_rollout_custom(
                         env=rt_env, seed=rt_seed, map_name=str(dr["ent"]["map"]), binary=args.binary,
-                        db_path=args.db_path, lua_flags=lua_flags, turns=int(args.cf_horizon),
+                        db_path=args.db_path, lua_flags=lua_flags, turns=retest_turns,
                         load_save=save_p, replay_line=build_replay_command_line(dec, ch),
                         reseed=True, timeout_sec=120.0,
                     )
                     rt_best = run_one_rollout_custom(
                         env=rt_env, seed=rt_seed, map_name=str(dr["ent"]["map"]), binary=args.binary,
-                        db_path=args.db_path, lua_flags=lua_flags, turns=int(args.cf_horizon),
+                        db_path=args.db_path, lua_flags=lua_flags, turns=retest_turns,
                         load_save=save_p, replay_line=build_replay_command_line(dec, int(best_ci)),
                         reseed=True, timeout_sec=120.0,
                     )
@@ -687,7 +705,7 @@ def run_worker(args: argparse.Namespace) -> None:
                         s_b = compute_cf_branch_score(rt_best, cand_tag=str(dec["candidates"][int(best_ci)].get("tag", "")))
                         rt_deltas.append(s_b - s_ch)
                 retest_delta = round(float(np.mean(rt_deltas)), 3) if rt_deltas else None
-                retest_confirmed = bool(rt_deltas and float(np.mean(rt_deltas)) >= 0.5)
+                retest_confirmed = len(rt_deltas) == retest_reps and float(np.mean(rt_deltas)) >= 0.5
                 if not retest_confirmed:
                     strict_improved = False
 
@@ -710,6 +728,7 @@ def run_worker(args: argparse.Namespace) -> None:
                     "strict_improved": strict_improved,
                     "retest_confirmed": retest_confirmed,
                     "retest_delta": retest_delta,
+                    "valid_retest_pairs": len(rt_deltas),
                     "w7_score": round(ch_score, 3),
                     "best_score": round(best_score, 3),
                     "delta_score": round(delta_score, 3),
@@ -927,6 +946,7 @@ def launch_fleet(args: argparse.Namespace) -> int:
                     f"--db-path {fleet.DEFAULT_DB} --lua-root {fleet.DEFAULT_LUA} "
                     f"--cf-horizon {args.cf_horizon} --cf-max-unit {args.cf_max_unit} --cf-max-k {args.cf_max_k} "
                     f"--retest-rng-reps {args.retest_rng_reps} "
+                    + (f"--retest-horizon {args.retest_horizon} " if args.retest_horizon else "")
                     + (f"--skip-part-b " if args.skip_part_b else "")
                     + (f"--snap-binary {args.snap_binary} " if args.snap_binary else "")
                     + (f"--submask-arms {args.submask_arms} " if args.submask_arms else "")
@@ -985,6 +1005,7 @@ def main() -> int:
     ap.add_argument("--cf-max-unit", type=int, default=6)
     ap.add_argument("--cf-max-k", type=int, default=6)
     ap.add_argument("--retest-rng-reps", type=int, default=1, help="Independent fresh-RNG retest count for winning CF actions")
+    ap.add_argument("--retest-horizon", type=int, help="Turns per fresh-RNG replay pair (default: --cf-horizon)")
     ap.add_argument("--skip-part-b", action="store_true", help="Run Part A (-30T subsystem isolation) only")
     ap.add_argument(
         "--snap-binary",
@@ -996,6 +1017,8 @@ def main() -> int:
     ap.add_argument("--shard-idx", type=int, default=0)
     ap.add_argument("--num-shards", type=int, default=1)
     args = ap.parse_args()
+    if args.retest_horizon is not None and args.retest_horizon < args.cf_horizon:
+        ap.error("--retest-horizon must be at least --cf-horizon")
 
     if args.mode == "worker":
         run_worker(args)

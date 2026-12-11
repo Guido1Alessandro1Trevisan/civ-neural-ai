@@ -59,6 +59,7 @@ verify: zero-torch-check hypotheses-check
 		tests/test_rl_production_learner_oracle.py \
 		tests/test_fc_on_mode_invariants.py \
 		tests/test_path2_luxury_fow.py \
+		tests/test_track2_cf_search.py \
 		tests/test_continuous_verifier.py \
 		tests/test_experiment_ledger_and_reward_audit.py
 	$(PYTHON) scripts/fc_learning_integrity_gate.py
