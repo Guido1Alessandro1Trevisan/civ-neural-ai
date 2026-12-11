@@ -2120,8 +2120,8 @@ inline void CollectNeededEarlyLuxTechs(const CvPlayer& kPlayer,
         for (int dx = -2; dx <= 2; ++dx) {
             for (int dy = -2; dy <= 2; ++dy) {
                 const CvPlot* pPlot = plotXYWithRangeCheck(cx, cy, dx, dy, 2);
-                // Strictly human FoW: only revealed tiles owned by us or unowned within ring 2 of our own cities
-                if (pPlot == NULL || !pPlot->isRevealed(eTeam)) continue;
+                // Ownership, improvement, pillage, and feature queries below read live plot state.
+                if (pPlot == NULL || !pPlot->isVisible(eTeam)) continue;
                 if (pPlot->isOwned() && pPlot->getOwner() != ePlayer) continue;
                 const ResourceTypes eRes = pPlot->getResourceType(eTeam);
                 if (eRes == NO_RESOURCE) continue;
