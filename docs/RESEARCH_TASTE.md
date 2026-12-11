@@ -18,9 +18,11 @@ Measured across `960001..960072` (72 fresh King seeds) and paired diagnostics (`
 3. **Teacher Ceiling Reality (High confidence):**
    - Built-in Civ V AI playing the whole seat wins **`0/36`** on Prince vs King (`75%` cap loss). It is a **foundational floor**, NOT a King/Deity-winning teacher. Surpassing King requires **search-discovered strategic plans + verified human Deity principles converted into training-time search/teachers**, then distilled + RL-improved into pure neural weights.
 4. **Open Causal Uncertainties (Investigate Next):**
-   - Which specific subsystems at `-30T` (production, city purchases, diplomacy, unit orders) drive the `10/0` rescue? (`wave13-subiso` ready.)
+   - *Resolved 2026-12-11:* no single subsystem drives the `-30T` `10/0` rescue; single built-in subsystems net `+2` to `+4` each and roughly add up to the whole seat (`runs/stage3_subiso_clean_v2`).
+   - Is gold solvency (unit and building upkeep vs income) the upstream cause of slow science and failed expansion? One-seed lead: `37` of `51` gross gold went to unit upkeep at T100 with `17` military units at peace.
    - Which `30b96c7` change caused frozen `w7pi05`'s macro regression on Wave 14 (`T100 sci 38.5 → 21.4`, self-DOWs `0 → 0.28`): engine defect or feature-slot semantics shift?
-   - Can long-horizon macro plan branching (`T20–T80`, 50–150T horizon) break `w7pi05` out of wonder-spam/bankruptcy and lift **search-free** student King win rate to `10–20%+`?
+   - *Narrowed 2026-12-11:* four fixed whole-game macro-plan tilts each won `0/36`; removing wonders (`13.5 -> 0.2` at T200) lowered science instead of raising it, and forced expansion deepened bankruptcy. The wonder habit is a symptom, not the cause.
+   - Can state-triggered macro plan branching (`T20–T80`, 50–150T horizon) break `w7pi05` out of wonder-spam/bankruptcy and lift **search-free** student King win rate to `10–20%+`?
 
 ---
 
@@ -34,6 +36,7 @@ Measured across `960001..960072` (72 fresh King seeds) and paired diagnostics (`
 | **Test teacher ceiling BEFORE heavy distillation** | `receding_fow_k6` (`1/36`) & `builtin_ai` (`0/36`) proved neither 25T search nor built-in AI alone produces a strong King-winning teacher. | High | Before training students on any new search/heuristic teacher. | Teacher already demonstrates reproducible `>=15–20%` paired lift over incumbent. |
 | **Turn-0 PPO hyperparam/siege-share tweaks plateau under current sparse setup** | Waves 8–13C (6+ flat waves, `0–4.2%` wins, `14/14` accepted updates with no King lift). | Medium-High | Starting from `w7pi05` with current reward/credit assignment and sparse full-game wins. | **RECONSIDER** once macro search/imitation lifts base King win rate to `>=10–15%` (dense win signal!) or Wave 14 critic (`V_WIN_MAX=3.80`) + macro grad balancing is cleanly certified. |
 | **A serialization/engine fix is only Tested when a real binary runs it live** | Bug #53: Gate 0 & source-text tests passed while binary lacked `FCST` host code and crashed `rc=6` on every save. | High | All C++ binary builds, save/load, and subsystem masks. | Never — require live execution in Gate 0. |
+| **A plan that changes the visible habit can still miss the cause** | Macro-plan tilts removed wonders and added cities as designed; science fell in all four arms and bankrupt turns rose `39 -> 43-93`. | Medium-High | Turning a human guideline into a teacher or shaping term. | First measure the resource ledger the guideline depends on (gold, happiness); reconsider if a ledger-aware plan lifts paired science. |
 | **Human Deity guides are hypotheses, not ground truth** | Built-in AI (`0/36`) lacks human T0–T150 macro strategy, but Quick-speed vanilla BNW differs from Standard/Vox Populi/NQMod. | High | All external strategy imports in `docs/STRATEGY_REGISTRY.jsonl`. | Validate every imported strategy on paired vanilla-BNW Quick games before distilling. |
 
 ---
