@@ -31,11 +31,10 @@ Measured across `960001..960072` (72 fresh King seeds) and paired diagnostics (`
    - Remaining deficits inside the governor: almost no workers before T100, half the control's production, unhappy at T50 in `62%` of games, `71/144` capitals lost, launches at `T281-T317` against rival victories at `T283-T330`.
    - A late-game converter alone (`0` extra wins) and a tactics module alone (`0` extra wins, `+49%` kills) did not move wins.
 
-6. **Governor v2 and the two terms that now bind (High confidence for process, Low for win size), 2026-12-11:**
-   - v2 (`MACRO=3`, `19da5ac06eb4`) halves bankrupt and unhappy turns and lifts kept-capital T200 science `+107` to `+143` on a dev and a fresh panel. Wins are `14/144` vs `9/144` for v1 (paired `12/7`, `p=0.18`). v1 across four panels is `25/288 = 8.7%`.
-   - Capital loss is `61-63%` in every arm, neural control included. Macro fixes do not move it. First-worker priority alone raised development and lost 4 more capitals.
-   - Kept-capital games convert at about one in three; Apollo to launch takes `55-88` turns. `SPACE=2` on v2 gave `12/72` vs `9/72` on dev (paired `6/3`) and `5/72` vs `5/72` on fresh seeds: not replicated.
-   - Screening endpoints from here: paired capitals kept, and launch turn in kept-capital games. A 3pp win difference at this level needs 300+ pairs.
+6. **Governor v2/v3 macro plateau & the true remaining wall (`0.48 K/D` combat attrition), 2026-12-11:**
+   - v2 (`MACRO=3`) halves bankrupt/unhappy turns and hits `NC T75 / Edu T92 / Plastics T194 / Apollo T230 / ~430–500 kept T200 sci`, winning `35/288 (12.2%)` across four panels (`960/965/966/967`, fresh `966+967 = 21/144 = 14.6%`).
+   - v3 macro tweaks (`MACRO=4` mobilization, `MACRO=5` conversion, `MACRO=6` combined) plateau around the same level: across `144` fresh pairs (`966+967`), `m4def` is `28/144 (19.4%, 15/8 p2=0.21)` with **zero net capital saving** (`77` vs `78`, `24/23 p=1.00`) and `+61%` bankruptcy (`16.3` vs `10.1`); `m5conv` is `23/144 (16.0%, 11/9 p2=0.82)`; `MACRO=6` (`4+5`) **failed** on `967` (`9/72` vs `10/72`, `5/6`, `bkr 16.8`).
+   - Across `216` Pangaea games (`960+966+967`), `T50` state is **identical** in lost vs kept games (`milU 4.54` vs `4.70`), yet `~72%` of Pangaea capitals fall because losers shed `30.6` units/game at `0.489` K/D under neural `SUB_UNIT_ORDER` + `SUB_CITY_COMBAT` (`2.04` vs `1.15` DOWs). Building extra units without fixing combat micro (`0.48 -> 0.80+ K/D`) feeds attrition and bankruptcy. Next paradigm lever: combat-only coordinated focus-fire + city-ring defense (`TACTICS=3`, zero gold-upgrade spending).
 
 ---
 

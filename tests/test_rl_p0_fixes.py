@@ -938,10 +938,17 @@ def test_actor_worker_plan_p_defaults_zero_not_uniform(tmp_path: Path) -> None:
 def test_ppo_negative_advantage_nonzero_gradient_at_ratio_1_5() -> None:
     from civ_ai.civ5.training.rl_methodology_fixes import compute_ppo_clipped_surrogate
 
-    # 1. Structural proof: fc_real_bnw_rl.py --loss ppo uses UNCLAMPED `ratio` (NOT `vtrace_rho`)
+    # 1. Structural proof: all PPO learners use UNCLAMPED `ratio` (NOT `vtrace_rho`)
     src = (_SCRIPTS_ROOT / "fc_real_bnw_rl.py").read_text(encoding="utf-8")
     assert "pg_row = -torch.minimum(ratio * adv_eff, r_clip * adv_eff)" in src
     assert "pg_row = -torch.minimum(vtrace_rho * adv_eff, r_clip * adv_eff)" not in src
+    for rel_path in (
+        Path("src/civ_ai/civ5/training/fast_gpu_trainer.py"),
+        Path("scripts/fc_gpu_batch_triage.py"),
+    ):
+        other_src = (_SCRIPTS_ROOT.parent / rel_path).read_text(encoding="utf-8")
+        assert "pg_row = -torch.minimum(ratio * adv_b, r_clip * adv_b)" in other_src, str(rel_path)
+        assert "pg_row = -torch.minimum(vtrace_rho * adv_b, r_clip * adv_b)" not in other_src, str(rel_path)
 
     # 2. Exact finite-difference gradient proof in NumPy (runs on CPU-only controller too!)
     old_lp = -1.0

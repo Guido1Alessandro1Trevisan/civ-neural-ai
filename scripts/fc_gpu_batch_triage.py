@@ -1751,9 +1751,10 @@ def train_single_variant(
                     clip_eps=float(variant.clip_eps),
                     rho_bar=vt_cap,
                 )
+                ratio = is_out["ratio"]
                 vtrace_rho = is_out["vtrace_rho"]
                 r_clip = is_out["clipped_ratio"]
-                is_ratio_v = float(is_out["ratio"].detach().mean().item())
+                is_ratio_v = float(ratio.detach().mean().item())
 
                 # Peaceful solvency downweight: dampens noisy RL policy updates on peaceful states
                 # so defense updates don't break peaceful macro/solvency!
@@ -1773,7 +1774,7 @@ def train_single_variant(
                     w_awr = w_awr / w_awr.mean().clamp(min=1e-6)
                     pg_row = -(w_awr * new_lp)
                 else:
-                    pg_row = -torch.minimum(vtrace_rho * adv_b, r_clip * adv_b)
+                    pg_row = -torch.minimum(ratio * adv_b, r_clip * adv_b)
                 pg_loss = (pg_row * w_norm).mean()
 
                 v_loss = hl_gauss_loss(
