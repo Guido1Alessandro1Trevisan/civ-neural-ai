@@ -559,6 +559,7 @@ def _row_to_snapshot(row: Optional[Mapping[str, Any]], turn_fallback: int = 0) -
             "military": 0,
             "military_units": 0,
             "workers": 0,
+            "improved_plots": None,
             "wonders": 0,
             "score": 0,
         }
@@ -579,6 +580,7 @@ def _row_to_snapshot(row: Optional[Mapping[str, Any]], turn_fallback: int = 0) -
         "military": int(_fv(row, "military_might", "might")),
         "military_units": int(_fv(row, "military_units", "units")),
         "workers": int(_fv(row, "workers")),
+        "improved_plots": _opt_nonneg_int(row.get("improved_plots")),
         "wonders": int(_fv(row, "wonders")),
         "score": int(_fv(row, "score")),
     }
