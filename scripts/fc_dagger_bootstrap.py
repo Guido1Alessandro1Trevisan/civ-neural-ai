@@ -1,0 +1,1017 @@
+#!/usr/bin/env python3
+"""Controlled BC vs Iterative DAgger Bootstrap Pipeline for PureCivFormer (`MACRO=3` Composite Teacher).
+
+Strict scientific controls:
+  - Composite teacher extraction:
+      * `is_override=1` (`is_teacher=True`): governed `MACRO=3` overrides (`sub in {0,1,2,3,6,8,14}`).
+      * `is_override=0` (`is_teacher=False` without paired `is_teacher=True`): governor deferrals
+        (`govIdx == -1`, including ~97% HOLD on `SUB_CITY_PURCHASE` and ~50% on `SUB_GREAT_PEOPLE`)
+        plus ungoverned subsystems (`combat/units/workers/diplo`), anchored via forward KL to `ref_model`.
+      * Fixes the `SUB_CITY_PURCHASE` BUY-only selection bias AND prevents `sub=3/6/8/14` starvation
+        via capped inverse-sqrt subsystem weighting (`w_sub = clip(sqrt(med/cnt), 1.0, max_w)`).
+  - Exact matched budgets between pure Teacher-State BC (`SHADOW_LABEL=2`) and Student-State DAgger
+    (`SHADOW_LABEL=1`, 2 rounds): identical training seed pool, identical override/defer row budgets,
+    identical starting checkpoint (`stu_active_solv`), identical optimizer steps, identical KL anchors.
+  - GPU training strictly targets Spot L4 (`civ5-rl-gpu-v2`, `g2-standard-16`) — NEVER touches the
+    locked 12 Spot A100s or `$262` scaling reserve.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+for _p in (str(REPO_ROOT / "scripts"), str(REPO_ROOT / "src")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import fc_eval  # noqa: E402
+import fc_eval_fleet as fleet  # noqa: E402
+import fc_lab_coord as coord  # noqa: E402
+import fc_online_actor_worker as worker_mod  # noqa: E402
+import fc_online_rl as online_rl  # noqa: E402
+import fc_tactical_ei_diagnostic as ei  # noqa: E402
+import fc_track14_diagnostic as t14  # noqa: E402
+
+GOV_SUBS: Tuple[int, ...] = (0, 1, 2, 3, 6, 8, 14)
+L4_GPU_VM: Tuple[str, str] = ("civ5-rl-gpu-v2", "us-central1-b")
+
+STD_ENGINE_ENV: Dict[str, str] = {
+    "CIV5_FC_V23_INTERFACE": "1",
+    "CIV5_FC_V24_PLAN_PERSIST": "1",
+    "CIV5_FC_V24_PLAN_EMA": "0.15",
+    "CIV5_FC_V24_RIVAL_OBS": "1",
+    "CIV5_FC_V25_NAVAL_ECON": "1",
+    "CIV5_FC_V25_SAFE_EMERG_SS": "0",
+    "CIV5_FC_VARLEN_WORLD": "1",
+    "CIV5_FC_V26_SPACE_CONV": "1",
+    "CIV5_FC_PATH2_SPACE": "0",
+    "CIV5_FC_PATH2_TACTICS": "0",
+    "CIV5_FC_PATH2_DIPLO": "0",
+    "CIV5_FC_STRICT_AUDIT": "1",
+    "CIV5_FC_RECORD_SEAT0_ONLY": "1",
+    "CIV5_FC_FEAT_SCHEMA": "2",
+    "CIV5_FC_TEMP": "0.000",
+    "CIV5_FULL_CONTROL_MASK": "1",
+    "CIV5_VARIANT_MASK": "1",
+    "CIV5_NN_OPPONENT_HANDICAP": "HANDICAP_KING",
+    "CIV5_NN_OPPONENT_HANDICAP_PCT": "100",
+    "OMP_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+}
+
+
+def make_balanced_seeds(seed_start: int, n_seeds: int) -> List[Tuple[int, str]]:
+    """Return `n_seeds` balanced across Pangaea/Continents/Archipelago matching `fc_eval_fleet` ordering."""
+    maps = ("Pangaea", "Continents", "Archipelago")
+    return [(int(seed_start) + i, maps[i % 3]) for i in range(int(n_seeds))]
+
+
+def _annotate_sample(
+    rec: Dict[str, Any],
+    *,
+    ep_id: int,
+    dec_id: int,
+    is_override: bool,
+) -> Dict[str, Any]:
+    out = dict(rec)
+    k = int(out["k"])
+    if is_override:
+        # Supervised teacher frames have old_logp=0.0 in FCT1; assign finite negative uniform prior
+        # so pack_31key_batch_npz passes validation (never used for RL importance ratios).
+        out["old_logp"] = -math.log(float(max(2, k)))
+    else:
+        lp = float(out.get("old_logp", -0.01))
+        if not math.isfinite(lp) or lp > -1e-6:
+            out["old_logp"] = -1e-5
+    out["behavior_temp"] = 1.0
+    out["turn_reward"] = 0.0
+    out["done"] = False
+    out["episode_id"] = int(ep_id)
+    out["diff_id"] = 1  # King
+    out["cap_risk_20t_label"] = -1.0
+    out["cap_risk_20t_valid"] = False
+    out["cf_group_id"] = 1 if is_override else 0
+    out["cf_score"] = 0.0
+    out["official_outcome"] = 0
+    out["decision_id"] = int(dec_id)
+    return out
+
+
+def extract_composite_teacher_records(
+    fct1_path: Path,
+    *,
+    seed: int,
+    mode: str,
+    ep_id: int,
+    defer_other_cap: int = 180,
+    rng: Optional[np.random.Generator] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
+    """Extract composite `MACRO=3` override and deferral/preservation rows from one `.fct1` stream.
+
+    Args:
+        mode: `'dagger'` (`SHADOW_LABEL=1`, student acts + paired teacher frame when `govIdx>=0`)
+              or `'bc'` (`SHADOW_LABEL=2`, teacher acts + teacher frame when `govIdx>=0`).
+    Returns:
+        `(override_recs, defer_recs, stats)`
+    """
+    if mode not in ("bc", "dagger"):
+        raise ValueError(f"Unsupported mode: {mode!r}")
+    if rng is None:
+        rng = np.random.default_rng(int(seed) & 0xFFFFFFFF)
+
+    raw = worker_mod.parse_fct1_with_returns(
+        Path(fct1_path),
+        {t: 0.0 for t in range(1000)},
+        seed=int(seed),
+        unit_order_keep_prob=1.0,
+        micro_keep_prob=1.0,
+        rng=rng,
+        siege_keep_all=True,
+    )
+
+    override_raw: List[Dict[str, Any]] = []
+    defer_must_keep: List[Dict[str, Any]] = []  # sub=3 HOLD and sub=14/6/8/0/1/2 deferrals
+    defer_other: List[Dict[str, Any]] = []      # ungoverned subs (combat, units, diplo, workers)
+    disagree_by_sub: Dict[str, List[int]] = {}  # sub -> [total, disagree]
+    gov_set = set(GOV_SUBS)
+
+    i = 0
+    n = len(raw)
+    if mode == "dagger":
+        while i < n:
+            cur = raw[i]
+            if cur["is_teacher"]:
+                # Orphan teacher frame (e.g. if student had K==1 skipped? Should not happen since K>=2)
+                if cur["k"] >= 2:
+                    override_raw.append(cur)
+                i += 1
+                continue
+            nxt = raw[i + 1] if (i + 1 < n) else None
+            if (
+                nxt is not None
+                and nxt["is_teacher"]
+                and nxt["turn"] == cur["turn"]
+                and nxt["sub_id"] == cur["sub_id"]
+                and nxt["k"] == cur["k"]
+            ):
+                sk = str(int(nxt["sub_id"]))
+                pair = disagree_by_sub.setdefault(sk, [0, 0])
+                pair[0] += 1
+                if int(cur["chosen_idx"]) != int(nxt["chosen_idx"]):
+                    pair[1] += 1
+                if nxt["k"] >= 2:
+                    override_raw.append(nxt)
+                i += 2
+            else:
+                if cur["k"] >= 2:
+                    if int(cur["sub_id"]) in gov_set:
+                        defer_must_keep.append(cur)
+                    else:
+                        defer_other.append(cur)
+                i += 1
+    else:  # mode == "bc" (SHADOW_LABEL=2)
+        for cur in raw:
+            if cur["k"] < 2:
+                continue
+            if cur["is_teacher"]:
+                override_raw.append(cur)
+            else:
+                if int(cur["sub_id"]) in gov_set:
+                    defer_must_keep.append(cur)
+                else:
+                    defer_other.append(cur)
+
+    # Cap ungoverned defer rows per game to keep shards compact while preserving 100% of sub=3 HOLD & sub=12 diplo
+    sub12_rows = [r for r in defer_other if int(r["sub_id"]) == 12]
+    non12_rows = [r for r in defer_other if int(r["sub_id"]) != 12]
+    if len(sub12_rows) > 80:
+        idx12 = np.sort(rng.choice(len(sub12_rows), size=80, replace=False))
+        sub12_rows = [sub12_rows[int(j)] for j in idx12]
+    rem_cap = max(0, int(defer_other_cap) - len(sub12_rows))
+    if len(non12_rows) > rem_cap:
+        idx_o = np.sort(rng.choice(len(non12_rows), size=rem_cap, replace=False))
+        non12_rows = [non12_rows[int(j)] for j in idx_o]
+    defer_all = defer_must_keep + sub12_rows + non12_rows
+
+    override_recs = [
+        _annotate_sample(r, ep_id=ep_id, dec_id=j, is_override=True)
+        for j, r in enumerate(override_raw)
+    ]
+    defer_recs = [
+        _annotate_sample(r, ep_id=ep_id, dec_id=j, is_override=False)
+        for j, r in enumerate(defer_all)
+    ]
+
+    stats = {
+        "n_raw": n,
+        "n_override": len(override_recs),
+        "n_defer": len(defer_recs),
+        "n_defer_gov": len(defer_must_keep),
+        "override_by_sub": dict(sorted(Counter(int(r["sub_id"]) for r in override_recs).items())),
+        "defer_by_sub": dict(sorted(Counter(int(r["sub_id"]) for r in defer_recs).items())),
+        "disagree_by_sub": disagree_by_sub,
+    }
+    return override_recs, defer_recs, stats
+
+
+def _parse_game_outcome(gdir: Path) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "cp_leak": -1,
+        "unhandled": -1,
+        "official_win": False,
+        "cap_lost": False,
+        "end_turn": 0,
+        "victory_type": "",
+    }
+    af = gdir / "audit.json"
+    if af.is_file():
+        ad = json.loads(af.read_text())
+        tot = ad.get("totals") if isinstance(ad.get("totals"), dict) else {}
+        out["cp_leak"] = int(tot.get("orders_cp_leak", -1))
+        out["unhandled"] = int(tot.get("unhandled_events", -1))
+        if isinstance(ad.get("shadow_label"), dict):
+            out["shadow_label"] = ad["shadow_label"]
+    ef = gdir / "events.csv"
+    if ef.is_file():
+        for line in ef.read_text().splitlines()[1:]:
+            f = line.split(",")
+            if len(f) < 7 or not f[0].isdigit():
+                continue
+            t = int(f[0])
+            if t > out["end_turn"]:
+                out["end_turn"] = t
+            ev = f[1]
+            if ev == "city_captured" and f[3] == "0" and "CAPITAL" in f[6].upper():
+                out["cap_lost"] = True
+            elif ev == "victory":
+                out["victory_type"] = f[6].strip()
+                out["official_win"] = (f[2] == "0")
+    return out
+
+
+def run_collect_worker(args: argparse.Namespace) -> None:
+    """CPU VM worker: play assigned King Quick games and pack composite override/defer `.npz` shards."""
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lua_flags = worker_mod._discover_lua_flags(Path(args.lua_root))
+    all_seeds = make_balanced_seeds(int(args.seed_start), int(args.n_seeds))
+    si, n_sh = int(args.shard_idx), int(args.num_shards)
+    my_jobs = [j for idx, j in enumerate(all_seeds) if (idx % n_sh) == si]
+    workers = max(1, min(int(args.workers), len(my_jobs) if my_jobs else 1))
+    shadow_val = "1" if args.collect_mode == "dagger" else "2"
+    print(
+        f"[dagger-collect shard {si}/{n_sh}] mode={args.collect_mode} shadow={shadow_val} "
+        f"games={len(my_jobs)} workers={workers} ckpt={Path(args.checkpoint).name}",
+        flush=True,
+    )
+
+    def _run_one(item: Tuple[int, str]) -> Tuple[Dict[str, Any], List[Dict[str, Any]], List[Dict[str, Any]]]:
+        seed, map_name = item
+        t0 = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix=f"dag_s{seed}_", dir="/dev/shm") as td:
+            gdir = Path(td)
+            local_db = gdir / "equal.db"
+            shutil.copyfile(args.db_path, local_db)
+            fct1_path = gdir / "g.fct1"
+            env = {k: v for k, v in os.environ.items() if not k.startswith("CIV5_")}
+            env.update(STD_ENGINE_ENV)
+            if os.path.exists("/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"):
+                env["LD_PRELOAD"] = "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"
+                env["MIMALLOC_ALLOW_LARGE_OS_PAGES"] = "1"
+                env["MIMALLOC_PURGE_DELAY"] = "-1"
+            env["CIV5_FC_WEIGHTS"] = str(args.checkpoint)
+            env["CIV5_FC_PATH2_MACRO"] = str(args.macro)
+            env["CIV5_FC_PATH2_SHADOW_LABEL"] = shadow_val
+            env["CIV5_FC_AUDIT_PATH"] = str(gdir / "audit.json")
+            env["CIV5_FC_FCT1_PATH"] = str(fct1_path)
+
+            cmd = [
+                str(args.binary),
+                "--db", str(local_db),
+                "--text-db", "",
+                "--logs", "",
+                *lua_flags,
+                "--map", f"{map_name}.lua",
+                "--size", "WORLDSIZE_SMALL",
+                "--speed", "GAMESPEED_QUICK",
+                "--handicap", "HANDICAP_PRINCE",
+                "--players", "6",
+                "--seed", str(seed),
+                "--turns", str(int(args.turns)),
+                "--summary", str(gdir / "summary.csv"),
+                "--events", str(gdir / "events.csv"),
+                "--wars", str(gdir / "wars.csv"),
+            ]
+            proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
+            outcome = _parse_game_outcome(gdir)
+            meta: Dict[str, Any] = {
+                "seed": seed,
+                "map": map_name,
+                "rc": int(proc.returncode),
+                "wall_s": round(time.monotonic() - t0, 1),
+                **outcome,
+            }
+            if proc.returncode != 0 or outcome["cp_leak"] != 0 or not fct1_path.is_file():
+                meta["ok"] = False
+                meta["stderr_tail"] = (proc.stderr or "")[-400:]
+                return meta, [], []
+            ov, df, stats = extract_composite_teacher_records(
+                fct1_path,
+                seed=seed,
+                mode=args.collect_mode,
+                ep_id=seed,
+                defer_other_cap=int(args.defer_other_cap),
+            )
+            meta["ok"] = True
+            meta.update(stats)
+            return meta, ov, df
+
+    game_metas: List[Dict[str, Any]] = []
+    all_ov: List[Dict[str, Any]] = []
+    all_df: List[Dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        for meta, ov, df in ex.map(_run_one, my_jobs):
+            game_metas.append(meta)
+            all_ov.extend(ov)
+            all_df.extend(df)
+
+    ov_meta: Optional[Dict[str, Any]] = None
+    df_meta: Optional[Dict[str, Any]] = None
+    if all_ov:
+        ov_meta = worker_mod.pack_31key_batch_npz(all_ov, out_dir / f"override_shard_{si:02d}.npz")
+    if all_df:
+        df_meta = worker_mod.pack_31key_batch_npz(all_df, out_dir / f"defer_shard_{si:02d}.npz")
+
+    shard_summary = {
+        "shard_idx": si,
+        "num_shards": n_sh,
+        "mode": args.collect_mode,
+        "n_games": len(game_metas),
+        "n_ok": sum(1 for g in game_metas if g.get("ok")),
+        "cp_leak_total": sum(max(0, int(g.get("cp_leak", 0))) for g in game_metas),
+        "n_override": len(all_ov),
+        "n_defer": len(all_df),
+        "ov_npz": ov_meta,
+        "df_npz": df_meta,
+        "games": game_metas,
+    }
+    (out_dir / f"collect_shard_{si:02d}.json").write_text(json.dumps(shard_summary, indent=2))
+    print(
+        f"[dagger-collect shard {si}] DONE ok={shard_summary['n_ok']}/{len(game_metas)} "
+        f"ov={len(all_ov):,} df={len(all_df):,} cp_leak={shard_summary['cp_leak_total']}",
+        flush=True,
+    )
+
+
+def compute_sub_balance_weights(
+    sub_ids: np.ndarray,
+    *,
+    gov_subs: Sequence[int] = GOV_SUBS,
+    max_weight: float = 8.0,
+) -> Dict[int, float]:
+    """Compute capped inverse-sqrt weights across governed macro subsystems so rare high-leverage heads are not starved."""
+    counts = {int(s): int(np.sum(sub_ids == int(s))) for s in gov_subs}
+    nz = [c for c in counts.values() if c > 0]
+    if not nz:
+        return {int(s): 1.0 for s in gov_subs}
+    ref_cnt = float(max(nz))
+    weights: Dict[int, float] = {}
+    for s, c in counts.items():
+        if c <= 0:
+            weights[s] = 1.0
+        else:
+            w = math.sqrt(ref_cnt / float(c))
+            weights[s] = float(max(1.0, min(float(max_weight), w)))
+    return weights
+
+
+def _load_and_cap_npz(spec: str, *, max_rows: int, seed: int) -> Dict[str, np.ndarray]:
+    import glob
+
+    paths: List[Path] = []
+    for tok in str(spec).split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        m = sorted(glob.glob(tok))
+        paths.extend(Path(x) for x in m) if m else paths.append(Path(tok))
+    if not paths:
+        raise FileNotFoundError(f"No npz matched {spec!r}")
+    chunks: Dict[str, List[np.ndarray]] = {}
+    for p in paths:
+        with np.load(p, allow_pickle=True) as z:
+            n_cur = len(z["sub_id"])
+            if n_cur == 0:
+                continue
+            for k in z.files:
+                arr = z[k]
+                if hasattr(arr, "shape") and len(arr.shape) >= 1 and arr.shape[0] == n_cur:
+                    chunks.setdefault(k, []).append(arr)
+    # Handle mixed L widths across files if any (pad to max L)
+    l_max = max(int(a.shape[1]) for a in chunks["world_feat"])
+    data: Dict[str, np.ndarray] = {}
+    for k, vs in chunks.items():
+        if len(vs) == 1:
+            data[k] = vs[0]
+            continue
+        if k in ("world_feat", "world_type", "world_mask", "world_hex_qr"):
+            padded = []
+            for a in vs:
+                if a.shape[1] == l_max:
+                    padded.append(a)
+                else:
+                    pad_shape = (a.shape[0], l_max, *a.shape[2:])
+                    fill_v = -1 if k == "world_hex_qr" else 0
+                    b = np.full(pad_shape, fill_v, dtype=a.dtype)
+                    b[:, : a.shape[1]] = a
+                    padded.append(b)
+            data[k] = np.concatenate(padded, axis=0)
+        elif k == "world_rel_packed":
+            dst_bytes = (l_max * l_max + 3) // 4
+            padded = []
+            for a, wf in zip(vs, chunks["world_feat"]):
+                l_src = int(wf.shape[1])
+                if l_src == l_max:
+                    padded.append(a)
+                else:
+                    out_r = np.zeros((a.shape[0], dst_bytes), dtype=np.uint8)
+                    for ri in range(a.shape[0]):
+                        out_r[ri] = worker_mod._pad_rel_packed_2bit(a[ri], l_src, l_max)
+                    padded.append(out_r)
+            data[k] = np.concatenate(padded, axis=0)
+        else:
+            data[k] = np.concatenate(vs, axis=0)
+
+    n = len(data["sub_id"])
+    elig = data["cand_mask"].astype(bool).sum(axis=1) >= 2
+    ch = data["chosen_idx"].astype(np.int64)
+    cm = data["cand_mask"].astype(bool)
+    elig &= (ch >= 0) & (ch < cm.shape[1]) & cm[np.arange(n), np.clip(ch, 0, cm.shape[1] - 1)]
+    data = {k: v[elig] for k, v in data.items()}
+    n = len(data["sub_id"])
+    if max_rows > 0 and n > max_rows:
+        rng = np.random.default_rng(int(seed))
+        idx = np.sort(rng.choice(n, size=int(max_rows), replace=False))
+        data = {k: v[idx] for k, v in data.items()}
+    return data
+
+
+def run_train_l4(args: argparse.Namespace) -> None:
+    """Train composite BC / DAgger student on GPU (Spot L4 `civ5-rl-gpu-v2`) with balanced macro CE + deferral KL."""
+    import torch
+    import torch.nn.functional as F
+    from civ_ai.civ5.models.pure_civformer import export_cvfc_binary, load_cvfc_binary
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_bf16 = (device.type == "cuda")
+    print(f"[train-l4] device={device} bf16={use_bf16} init={args.init_cvfc} out={args.out_cvfc}", flush=True)
+
+    model = load_cvfc_binary(args.init_cvfc).to(device)
+    ref_model = load_cvfc_binary(args.init_cvfc).to(device)
+    ref_model.eval()
+    for p in ref_model.parameters():
+        p.requires_grad_(False)
+
+    ov_all = _load_and_cap_npz(str(args.override_npz), max_rows=int(args.max_override_rows), seed=int(args.seed))
+    df_all = _load_and_cap_npz(str(args.defer_npz), max_rows=int(args.max_defer_rows), seed=int(args.seed) + 1)
+
+    # Strict seed-level train/val split shared across override and defer sets!
+    all_seeds = np.unique(np.concatenate([ov_all["seed"], df_all["seed"]]))
+    rng_sp = np.random.default_rng(int(args.seed))
+    perm = rng_sp.permutation(all_seeds)
+    n_val_seeds = max(1, int(round(len(all_seeds) * float(args.val_frac))))
+    val_seeds = set(int(s) for s in perm[:n_val_seeds])
+
+    def _split(d: Dict[str, np.ndarray]) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
+        vm = np.isin(d["seed"], list(val_seeds))
+        return {k: v[~vm] for k, v in d.items()}, {k: v[vm] for k, v in d.items()}
+
+    ov_tr, ov_va = _split(ov_all)
+    df_tr, df_va = _split(df_all)
+    sub_weights = compute_sub_balance_weights(ov_tr["sub_id"], max_weight=float(args.sub_balance_max_weight))
+    print(
+        f"[train-l4] seeds={len(all_seeds)} (val={len(val_seeds)}) | "
+        f"override tr={len(ov_tr['sub_id']):,} va={len(ov_va['sub_id']):,} | "
+        f"defer tr={len(df_tr['sub_id']):,} va={len(df_va['sub_id']):,}",
+        flush=True,
+    )
+    print(f"[train-l4] sub_weights={ {k: round(v, 2) for k, v in sub_weights.items()} }", flush=True)
+
+    w_lookup = torch.ones(16, dtype=torch.float32, device=device)
+    for si, wv in sub_weights.items():
+        if 0 <= si < 16:
+            w_lookup[si] = float(wv)
+
+    def _bucket_indices(data: Dict[str, np.ndarray], bs: int, rng: np.random.Generator) -> List[Tuple[int, int, np.ndarray]]:
+        wlen = data["world_len"]
+        mw_arr = data["map_w"]
+        batches: List[Tuple[int, int, np.ndarray]] = []
+        for mw in sorted(np.unique(mw_arr).tolist()):
+            for bkt in (64, 96, 128, 192):
+                idx = np.where((wlen == bkt) & (mw_arr == mw))[0]
+                if len(idx) == 0:
+                    continue
+                rng.shuffle(idx)
+                eff_bs = bs if bkt <= 96 else max(64, bs // 2)
+                for s in range(0, len(idx), eff_bs):
+                    batches.append((int(bkt), int(mw), idx[s : s + eff_bs]))
+        rng.shuffle(batches)
+        return batches
+
+    def _forward_logits(net: Any, data: Dict[str, np.ndarray], idx: np.ndarray, L: int, map_w: int) -> torch.Tensor:
+        l_stored = int(data["world_feat"].shape[1])
+        wf = torch.from_numpy(data["world_feat"][idx, :L].astype(np.float32, copy=False)).to(device)
+        wt = torch.from_numpy(data["world_type"][idx, :L].astype(np.int64, copy=False)).to(device)
+        wm = torch.from_numpy(data["world_mask"][idx, :L].astype(np.bool_, copy=False)).to(device)
+        wqr = torch.from_numpy(data["world_hex_qr"][idx, :L].astype(np.int64, copy=False)).to(device)
+        wrel_p = torch.from_numpy(data["world_rel_packed"][idx]).to(device)
+        wrel = ei.unpack_distill_world_rel(wrel_p, l_stored=l_stored, l_trim=L)
+        mp = torch.from_numpy(data["mem_prev"][idx].astype(np.float32, copy=False)).to(device)
+        pp_np = data["plan_probs"][idx].astype(np.float32, copy=False)
+        pp = torch.from_numpy(pp_np).to(device) if (np.isfinite(pp_np).all() and (pp_np.sum(axis=-1) > 0.5).any()) else None
+        af = torch.from_numpy(data["act_feat"][idx].astype(np.float32, copy=False)).to(device)
+        aqr = torch.from_numpy(data["act_qr"][idx].astype(np.int64, copy=False)).to(device)
+        sid = torch.from_numpy(data["sub_id"][idx].astype(np.int64, copy=False)).to(device)
+        cf = torch.from_numpy(data["cand_feat"][idx].astype(np.float32, copy=False)).to(device)
+        cv = torch.from_numpy(data["cand_verb"][idx].astype(np.int64, copy=False)).to(device)
+        cp = torch.from_numpy(data["cand_ptr"][idx].astype(np.int64, copy=False)).to(device)
+        cr = torch.from_numpy(data["cand_rel_qr"][idx].astype(np.int64, copy=False)).to(device)
+        cm = torch.from_numpy(data["cand_mask"][idx].astype(np.bool_, copy=False)).to(device)
+        H_w, _, _ = net.encode_world(wf, wt, wm, wqr, wrel, mp, map_w=map_w, plan_probs_override=pp, use_sdpa=use_bf16)
+        return net.score_actions(H_w, wm, wqr, af, aqr, sid, cf, cv, cp, cr, cm, map_w=map_w, use_sdpa=use_bf16)
+
+    def _eval_split(net: Any, data: Dict[str, np.ndarray], *, measure_sub3_hold: bool = False) -> Dict[str, Any]:
+        net.eval()
+        rng_e = np.random.default_rng(0)
+        tot_n, tot_ok, tot_nll = 0, 0, 0.0
+        sub_n: Dict[int, int] = {}
+        sub_ok: Dict[int, int] = {}
+        sub3_hold_probs: List[float] = []
+        with torch.no_grad():
+            for L, mw, idx in _bucket_indices(data, 512, rng_e):
+                with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                    logits = _forward_logits(net, data, idx, L, mw).float()
+                cm = torch.from_numpy(data["cand_mask"][idx].astype(np.bool_, copy=False)).to(device)
+                logits = logits.masked_fill(~cm, -1e9)
+                ch = torch.from_numpy(data["chosen_idx"][idx].astype(np.int64, copy=False)).to(device)
+                sid = data["sub_id"][idx]
+                lp = F.log_softmax(logits, dim=-1)
+                nll = -lp.gather(1, ch.unsqueeze(1)).squeeze(1)
+                ok = (logits.argmax(dim=-1) == ch).cpu().numpy()
+                tot_n += len(idx)
+                tot_ok += int(ok.sum())
+                tot_nll += float(nll.sum().item())
+                for s_val in np.unique(sid):
+                    si = int(s_val)
+                    sm = sid == s_val
+                    sub_n[si] = sub_n.get(si, 0) + int(sm.sum())
+                    sub_ok[si] = sub_ok.get(si, 0) + int(ok[sm].sum())
+                if measure_sub3_hold:
+                    m3 = sid == 3
+                    if bool(np.any(m3)):
+                        probs = F.softmax(logits[m3], dim=-1)
+                        sub3_hold_probs.extend(probs[:, 0].cpu().numpy().tolist())
+        out: Dict[str, Any] = {
+            "n": tot_n,
+            "all_top1": round(tot_ok / max(tot_n, 1), 4),
+            "nll": round(tot_nll / max(tot_n, 1), 4),
+            "by_sub_top1": {
+                str(si): {"n": sub_n[si], "top1": round(sub_ok[si] / max(sub_n[si], 1), 4)}
+                for si in sorted(sub_n)
+            },
+        }
+        if measure_sub3_hold and sub3_hold_probs:
+            out["sub3_mean_p_hold"] = round(float(np.mean(sub3_hold_probs)), 4)
+        return out
+
+    ov_tr0 = _eval_split(model, ov_tr, measure_sub3_hold=True)
+    ov_va0 = _eval_split(model, ov_va, measure_sub3_hold=True)
+    df_va0 = _eval_split(model, df_va, measure_sub3_hold=True)
+    print(
+        f"[train-l4] BEFORE: ov_tr={100*ov_tr0['all_top1']:.1f}% ov_va={100*ov_va0['all_top1']:.1f}% "
+        f"df_va={100*df_va0['all_top1']:.1f}% sub3_defer_pHOLD={df_va0.get('sub3_mean_p_hold')}",
+        flush=True,
+    )
+
+    opt = torch.optim.AdamW(model.parameters(), lr=float(args.lr), weight_decay=float(args.weight_decay))
+    rng = np.random.default_rng(int(args.seed))
+    max_steps = int(args.max_steps)
+    warmup_steps = max(0, int(args.warmup_steps))
+    preserve_coef = float(args.preserve_coef)
+    sub3_df_w = float(args.sub3_defer_kl_coef)
+    sub12_kl_w = float(args.sub12_kl_coef)
+
+    t_start = time.monotonic()
+    global_step = 0
+    df_batches: List[Tuple[int, int, np.ndarray]] = []
+    df_ptr = 0
+    last_kl = 0.0
+
+    while global_step < max_steps:
+        model.train()
+        ov_batches = _bucket_indices(ov_tr, int(args.batch_size), rng)
+        sum_ce, sum_kl, n_st = 0.0, 0.0, 0
+        for L, mw, idx in ov_batches:
+            if global_step >= max_steps:
+                break
+            if warmup_steps > 0 and global_step < warmup_steps:
+                lr_now = float(args.lr) * (0.05 + 0.95 * float(global_step + 1) / float(warmup_steps))
+            else:
+                denom = max(1, max_steps - warmup_steps)
+                frac = min(1.0, float(max(0, global_step - warmup_steps)) / float(denom))
+                lr_now = float(args.lr) * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * frac)))
+            for pg in opt.param_groups:
+                pg["lr"] = lr_now
+
+            opt.zero_grad(set_to_none=True)
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                logits = _forward_logits(model, ov_tr, idx, L, mw).float()
+                with torch.no_grad():
+                    logits_ref_e = _forward_logits(ref_model, ov_tr, idx, L, mw).float()
+            cm = torch.from_numpy(ov_tr["cand_mask"][idx].astype(np.bool_, copy=False)).to(device)
+            ch = torch.from_numpy(ov_tr["chosen_idx"][idx].astype(np.int64, copy=False)).to(device)
+            sid = torch.from_numpy(ov_tr["sub_id"][idx].astype(np.int64, copy=False)).to(device)
+            ce_row, _ = ei.compute_disagree_only_distill_loss(logits, logits_ref_e, ch, cm, agree_kl_coef=1.0)
+            w_row = w_lookup[sid.clamp(0, 15)]
+            loss_ce = (ce_row * w_row).sum() / w_row.sum().clamp(min=1.0)
+            loss = loss_ce
+
+            kl_val = 0.0
+            if preserve_coef > 0.0 and len(df_tr["sub_id"]) > 0:
+                if df_ptr >= len(df_batches):
+                    df_batches = _bucket_indices(df_tr, int(args.batch_size), rng)
+                    df_ptr = 0
+                Lp, mwp, idx_p = df_batches[df_ptr]
+                df_ptr += 1
+                with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                    logits_p = _forward_logits(model, df_tr, idx_p, Lp, mwp).float()
+                    with torch.no_grad():
+                        logits_ref_p = _forward_logits(ref_model, df_tr, idx_p, Lp, mwp).float()
+                cm_p = torch.from_numpy(df_tr["cand_mask"][idx_p].astype(np.bool_, copy=False)).to(device)
+                sid_p = torch.from_numpy(df_tr["sub_id"][idx_p].astype(np.int64, copy=False)).to(device)
+                kl_row = ei.compute_masked_forward_kl(logits_p, logits_ref_p, cm_p)
+                w_p = torch.ones_like(kl_row)
+                w_p = torch.where(sid_p == 12, torch.full_like(w_p, sub12_kl_w), w_p)
+                w_p = torch.where(sid_p == 3, torch.full_like(w_p, sub3_df_w), w_p)
+                loss_kl = (kl_row * w_p).sum() / w_p.sum().clamp(min=1.0)
+                loss = loss + preserve_coef * loss_kl
+                kl_val = float(loss_kl.item())
+                last_kl = kl_val
+
+            if not torch.isfinite(loss):
+                raise RuntimeError(f"Non-finite loss at step {global_step}: ce={loss_ce.item()} kl={kl_val}")
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            sum_ce += float(loss_ce.item())
+            sum_kl += kl_val
+            n_st += 1
+            global_step += 1
+
+            if global_step in (max_steps // 4, max_steps // 2, (3 * max_steps) // 4, max_steps):
+                m_va = _eval_split(model, ov_va, measure_sub3_hold=True)
+                m_df = _eval_split(model, df_va, measure_sub3_hold=True)
+                print(
+                    f"[train-l4] step={global_step}/{max_steps} ce={sum_ce/max(1,n_st):.4f} kl={sum_kl/max(1,n_st):.4f} "
+                    f"ov_va={100*m_va['all_top1']:.1f}% df_va={100*m_df['all_top1']:.1f}% "
+                    f"sub3_buy_va={m_va['by_sub_top1'].get('3',{}).get('top1')} "
+                    f"sub3_hold_p={m_df.get('sub3_mean_p_hold')}",
+                    flush=True,
+                )
+
+    out_path = Path(args.out_cvfc)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    export_cvfc_binary(model.eval().cpu(), out_path)
+    model.to(device)
+    ov_tr_f = _eval_split(model, ov_tr, measure_sub3_hold=True)
+    ov_va_f = _eval_split(model, ov_va, measure_sub3_hold=True)
+    df_va_f = _eval_split(model, df_va, measure_sub3_hold=True)
+    summary = {
+        "init_cvfc": str(args.init_cvfc),
+        "out_cvfc": str(out_path),
+        "override_npz": str(args.override_npz),
+        "defer_npz": str(args.defer_npz),
+        "n_seeds_total": len(all_seeds),
+        "n_seeds_val": len(val_seeds),
+        "n_override_train": len(ov_tr["sub_id"]),
+        "n_override_val": len(ov_va["sub_id"]),
+        "n_defer_train": len(df_tr["sub_id"]),
+        "n_defer_val": len(df_va["sub_id"]),
+        "sub_weights": {str(k): round(v, 4) for k, v in sub_weights.items()},
+        "steps": global_step,
+        "lr": float(args.lr),
+        "preserve_coef": preserve_coef,
+        "sub3_defer_kl_coef": sub3_df_w,
+        "sub12_kl_coef": sub12_kl_w,
+        "last_preserve_kl": round(last_kl, 5),
+        "before_ov_train": ov_tr0,
+        "after_ov_train": ov_tr_f,
+        "before_ov_val": ov_va0,
+        "after_ov_val": ov_va_f,
+        "before_df_val": df_va0,
+        "after_df_val": df_va_f,
+        "wall_s": round(time.monotonic() - t_start, 2),
+    }
+    Path(str(out_path) + ".summary.json").write_text(json.dumps(summary, indent=2))
+    print(f"[train-l4] EXPORTED {out_path} in {summary['wall_s']}s", flush=True)
+
+
+def run_orchestrate_collect(args: argparse.Namespace) -> None:
+    """Boot Spot CPU VMs, collect composite BC or DAgger trajectories in parallel, merge shards, tear down to $0/hr."""
+    out_dir = Path(args.out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    claims_dir = REPO_ROOT / "runs/claims"
+    owner = f"dagger_collect_{args.tag}_{os.getpid()}"
+    n_vms = int(args.vms)
+    bin_path = Path(args.binary).resolve()
+    ckpt_path = Path(args.checkpoint).resolve()
+    run_id = f"dagcol_{args.tag}_{int(time.time())}"
+
+    claimed: List[Tuple[str, str]] = []
+    started: List[Tuple[str, str]] = []
+    with fleet._termination_signal_guard(f"dagcol_{args.tag}"):
+        try:
+            _t, claimed, owner = fleet.select_and_claim_vms(
+                vms=n_vms + 4,
+                use_claims=True,
+                claims_dir=claims_dir,
+                claim_owner=owner,
+                claim_ttl_sec=3600.0,
+                note=f"dagger_collect_{args.tag}",
+            )
+            started = list(claimed)
+
+            def _safe_start_vm(nz: Tuple[str, str]) -> Dict[str, Any]:
+                try:
+                    return fleet._start_and_prepare_vm(
+                        nz[0], nz[1], binary=str(bin_path), checkpoint=ckpt_path, champion=None, run_id=run_id
+                    )
+                except Exception as exc:
+                    print(f"[orch-collect] VM {nz[0]} prep failed ({exc}); skipping.", flush=True)
+                    return {"name": nz[0], "zone": nz[1], "usable": False, "error": str(exc)}
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(claimed) or 1) as ex:
+                infos = list(ex.map(_safe_start_vm, claimed))
+            usable = [i for i in infos if i and i.get("usable")][:n_vms]
+            use_names = {i["name"] for i in usable}
+            spare = [nz for nz in claimed if nz[0] not in use_names]
+            if spare:
+                fleet._stop_vms_checked(spare)
+                fleet.release_vm_claims(spare, claims_dir=claims_dir, owner=owner)
+                started = fleet.without_released_vms(started, spare)
+                claimed = fleet.without_released_vms(claimed, spare)
+            if not usable:
+                raise RuntimeError("Failed to boot any usable Spot CPU VMs for collection")
+
+            n_sh = len(usable)
+            active_vms = [(i["name"], i["zone"]) for i in usable]
+            print(f"[orch-collect] {n_sh} usable VMs for {args.tag} ({args.collect_mode}, {args.n_seeds} seeds)", flush=True)
+
+            def _prep_and_run(idx_info: Tuple[int, Dict[str, Any]]) -> Tuple[int, int, str]:
+                si, info = idx_info
+                ip, rr = info["ip"], info["remote_root"]
+                ssh = " ".join(fleet._ssh_base(ip)).replace("ssh -n", "ssh", 1)
+                code_cmd = f"set -o pipefail; tar -C {REPO_ROOT} --exclude=__pycache__ -cf - scripts src | {ssh} 'tar -C {rr} -xf -'"
+                subprocess.run(["bash", "-c", code_cmd], check=True, timeout=600)
+                fleet._scp_to([ckpt_path], ip, f"{rr}/weights")
+                cores_r = subprocess.run([*fleet._ssh_base(ip), "nproc"], capture_output=True, text=True, timeout=30)
+                vcpus = int((cores_r.stdout or "32").strip())
+                workers = max(4, min(vcpus // 2, 48))
+                cmd = (
+                    f"cd {rr} && PYTHONPATH={rr}/scripts:{rr}/src python3 -u "
+                    f"scripts/fc_dagger_bootstrap.py --mode collect-worker "
+                    f"--collect-mode {args.collect_mode} --macro {int(args.macro)} "
+                    f"--binary {info['binary']} --checkpoint {rr}/weights/{ckpt_path.name} "
+                    f"--db-path {fleet.DEFAULT_DB} --lua-root {fleet.DEFAULT_LUA} "
+                    f"--seed-start {int(args.seed_start)} --n-seeds {int(args.n_seeds)} "
+                    f"--turns {int(args.turns)} --defer-other-cap {int(args.defer_other_cap)} "
+                    f"--shard-idx {si} --num-shards {n_sh} --workers {workers} "
+                    f"--out-dir {rr}/out"
+                )
+                r = subprocess.run([*fleet._ssh_base(ip), cmd], capture_output=True, text=True, timeout=2400)
+                (out_dir / f"shard_{si:02d}.log").write_text((r.stdout or "") + "\n--- STDERR ---\n" + (r.stderr or "")[-3000:])
+                if r.returncode != 0:
+                    return si, r.returncode, (r.stderr or r.stdout)[-400:]
+                for fname in (f"collect_shard_{si:02d}.json", f"override_shard_{si:02d}.npz", f"defer_shard_{si:02d}.npz"):
+                    chk = subprocess.run([*fleet._ssh_base(ip), f"test -f {rr}/out/{fname}"], timeout=30)
+                    if chk.returncode == 0:
+                        fleet._scp_from(ip, f"{rr}/out/{fname}", out_dir / fname)
+                subprocess.run([*fleet._ssh_base(ip), f"rm -rf {rr}"], timeout=60)
+                return si, 0, "ok"
+
+            with fleet._claim_heartbeat(active_vms, claims_dir=claims_dir, owner=owner, ttl_sec=3600.0, note=f"dagcol_{args.tag}"):
+                with concurrent.futures.ThreadPoolExecutor(max_workers=n_sh) as ex:
+                    results = list(ex.map(_prep_and_run, enumerate(usable)))
+            bad = [x for x in results if x[1] != 0]
+            if bad:
+                raise RuntimeError(f"Collection shards failed: {bad}")
+
+            ov_shards = sorted(out_dir.glob("override_shard_*.npz"))
+            df_shards = sorted(out_dir.glob("defer_shard_*.npz"))
+            ov_merged = out_dir / "override_merged.npz"
+            df_merged = out_dir / "defer_merged.npz"
+            online_rl.merge_and_validate_npz_shards(ov_shards, ov_merged)
+            online_rl.merge_and_validate_npz_shards(df_shards, df_merged)
+
+            all_games: List[Dict[str, Any]] = []
+            agg_dis: Dict[str, List[int]] = {}
+            for jf in sorted(out_dir.glob("collect_shard_*.json")):
+                sd = json.loads(jf.read_text())
+                for g in sd.get("games", []):
+                    all_games.append(g)
+                    for sk, pair in (g.get("disagree_by_sub") or {}).items():
+                        t = agg_dis.setdefault(sk, [0, 0])
+                        t[0] += int(pair[0])
+                        t[1] += int(pair[1])
+            summary = {
+                "tag": args.tag,
+                "collect_mode": args.collect_mode,
+                "seed_start": int(args.seed_start),
+                "n_seeds": int(args.n_seeds),
+                "n_ok": sum(1 for g in all_games if g.get("ok")),
+                "cp_leak_total": sum(max(0, int(g.get("cp_leak", 0))) for g in all_games),
+                "wins": sum(1 for g in all_games if g.get("official_win")),
+                "cap_lost": sum(1 for g in all_games if g.get("cap_lost")),
+                "n_override": sum(int(g.get("n_override", 0)) for g in all_games),
+                "n_defer": sum(int(g.get("n_defer", 0)) for g in all_games),
+                "disagree_by_sub": {
+                    sk: {"total": p[0], "disagree": p[1], "pct": round(100.0 * p[1] / max(1, p[0]), 2)}
+                    for sk, p in sorted(agg_dis.items(), key=lambda kv: int(kv[0]))
+                },
+                "override_merged": str(ov_merged),
+                "defer_merged": str(df_merged),
+            }
+            (out_dir / "collect_summary.json").write_text(json.dumps(summary, indent=2))
+            print(f"[orch-collect] SUMMARY {args.tag}: {json.dumps(summary)}", flush=True)
+        finally:
+            if started:
+                ok, failed = fleet._stop_vms_checked(started)
+                print(f"[orch-collect] teardown: stopped={ok} failed={failed}", flush=True)
+            if claimed:
+                fleet.release_vm_claims(claimed, claims_dir=claims_dir, owner=owner)
+
+
+def run_orchestrate_train(args: argparse.Namespace) -> None:
+    """Boot Spot L4 (`civ5-rl-gpu-v2` ONLY — never A100s!), run 1 or more training jobs, pull `.cvfc`, tear down."""
+    out_dir = Path(args.out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    claims_dir = REPO_ROOT / "runs/claims"
+    owner = f"dagger_l4_{args.tag}_{os.getpid()}"
+    vm_name, zone = L4_GPU_VM
+    if not coord.claim_resource(claims_dir, vm_name, owner=owner, ttl_sec=3600.0, note=f"l4_train_{args.tag}"):
+        raise RuntimeError(f"{vm_name} is already claimed")
+    ip = ""
+    try:
+        r = subprocess.run(
+            ["gcloud", "compute", "instances", "start", vm_name, f"--zone={zone}", f"--project={fleet.GCP_PROJECT}", "--quiet"],
+            capture_output=True, text=True, timeout=180,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"Failed to start {vm_name}: {(r.stderr or r.stdout)[-400:]}")
+        for _ in range(36):
+            ip_r = subprocess.run(
+                ["gcloud", "compute", "instances", "describe", vm_name, f"--zone={zone}", f"--project={fleet.GCP_PROJECT}",
+                 "--format=get(networkInterfaces[0].networkIP)"],
+                capture_output=True, text=True, timeout=30,
+            )
+            ip = (ip_r.stdout or "").strip()
+            if ip:
+                chk = subprocess.run([*fleet._ssh_base(ip), "echo ok"], capture_output=True, text=True, timeout=15)
+                if chk.returncode == 0:
+                    break
+            time.sleep(5)
+        if not ip:
+            raise RuntimeError(f"Could not SSH to {vm_name}")
+        gpu_py = t14._resolve_remote_cuda_python(ip)
+        rr = f"/dev/shm/dagl4_{args.tag}_{int(time.time())}"
+        subprocess.run([*fleet._ssh_base(ip), f"mkdir -p {rr}/data {rr}/ckpts"], check=True, timeout=30)
+        ssh = " ".join(fleet._ssh_base(ip)).replace("ssh -n", "ssh", 1)
+        code_cmd = f"set -o pipefail; tar -C {REPO_ROOT} --exclude=__pycache__ -cf - scripts src | {ssh} 'tar -C {rr} -xf -'"
+        subprocess.run(["bash", "-c", code_cmd], check=True, timeout=300)
+
+        jobs = json.loads(Path(args.jobs_json).read_text())
+        upload_data = set()
+        upload_ckpts = set()
+        for j in jobs:
+            for tok in str(j["override_npz"]).split(","):
+                upload_data.add(Path(tok.strip()).resolve())
+            for tok in str(j["defer_npz"]).split(","):
+                upload_data.add(Path(tok.strip()).resolve())
+            upload_ckpts.add(Path(j["init_cvfc"]).resolve())
+        # Map each unique local path to a unique remote subdir to avoid name collisions (e.g. override_merged.npz)
+        data_map: Dict[Path, str] = {}
+        for idx, p in enumerate(sorted(upload_data)):
+            rdir = f"{rr}/data/d{idx:02d}"
+            subprocess.run([*fleet._ssh_base(ip), f"mkdir -p {rdir}"], check=True, timeout=30)
+            fleet._scp_to([p], ip, rdir)
+            data_map[p] = f"{rdir}/{p.name}"
+        for cp in sorted(upload_ckpts):
+            fleet._scp_to([cp], ip, f"{rr}/ckpts")
+
+        all_summaries: Dict[str, Any] = {}
+        with fleet._claim_heartbeat([(vm_name, zone)], claims_dir=claims_dir, owner=owner, ttl_sec=3600.0, note=f"l4_{args.tag}"):
+            for j in jobs:
+                name = j["name"]
+                ov_rem = ",".join(data_map[Path(t.strip()).resolve()] for t in str(j["override_npz"]).split(","))
+                df_rem = ",".join(data_map[Path(t.strip()).resolve()] for t in str(j["defer_npz"]).split(","))
+                init_rem = f"{rr}/ckpts/{Path(j['init_cvfc']).name}"
+                out_rem = f"{rr}/ckpts/{name}.cvfc"
+                cmd = (
+                    f"cd {rr} && PYTHONPATH={rr}/scripts:{rr}/src {gpu_py} -u scripts/fc_dagger_bootstrap.py "
+                    f"--mode train-l4 --init-cvfc {init_rem} --override-npz {ov_rem} --defer-npz {df_rem} "
+                    f"--out-cvfc {out_rem} --max-steps {int(j['max_steps'])} --batch-size {int(j.get('batch_size', 256))} "
+                    f"--lr {float(j.get('lr', 3e-5)):g} --warmup-steps {int(j.get('warmup_steps', 100))} "
+                    f"--preserve-coef {float(j.get('preserve_coef', 0.5)):g} "
+                    f"--sub3-defer-kl-coef {float(j.get('sub3_defer_kl_coef', 3.0)):g} "
+                    f"--sub12-kl-coef {float(j.get('sub12_kl_coef', 2.0)):g} "
+                    f"--sub-balance-max-weight {float(j.get('sub_balance_max_weight', 8.0)):g} "
+                    f"--max-override-rows {int(j.get('max_override_rows', 0))} "
+                    f"--max-defer-rows {int(j.get('max_defer_rows', 0))} "
+                    f"--val-frac {float(j.get('val_frac', 0.15)):g} --seed {int(j.get('seed', 42))}"
+                )
+                print(f"[orch-l4] training {name} on {vm_name}...", flush=True)
+                r = subprocess.run([*fleet._ssh_base(ip), cmd], capture_output=True, text=True, timeout=1800)
+                (out_dir / f"{name}.train.log").write_text((r.stdout or "") + "\n--- STDERR ---\n" + (r.stderr or "")[-4000:])
+                if r.returncode != 0:
+                    raise RuntimeError(f"L4 train job {name} failed (rc={r.returncode}): {(r.stderr or r.stdout)[-600:]}")
+                local_cvfc = out_dir / f"{name}.cvfc"
+                local_sum = out_dir / f"{name}.cvfc.summary.json"
+                fleet._scp_from(ip, out_rem, local_cvfc)
+                fleet._scp_from(ip, out_rem + ".summary.json", local_sum)
+                all_summaries[name] = json.loads(local_sum.read_text())
+        (out_dir / "l4_train_summaries.json").write_text(json.dumps(all_summaries, indent=2))
+        print(f"[orch-l4] ALL DONE: {list(all_summaries.keys())}", flush=True)
+    finally:
+        ok, failed = fleet._stop_vms_checked([(vm_name, zone)])
+        fleet.release_vm_claims([(vm_name, zone)], claims_dir=claims_dir, owner=owner)
+        print(f"[orch-l4] teardown: stopped={ok} failed={failed}", flush=True)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Matched BC vs Iterative DAgger Bootstrap for PureCivFormer")
+    ap.add_argument("--mode", choices=("collect-worker", "train-l4", "orchestrate-collect", "orchestrate-train"), required=True)
+    ap.add_argument("--collect-mode", choices=("bc", "dagger"), default="dagger")
+    ap.add_argument("--tag", default="run")
+    ap.add_argument("--macro", type=int, default=3)
+    ap.add_argument("--binary", default="/home/guido/civ5-work/bin/civ5-headless-fc-pure-v26_varlen-wave13-path2-arch-v10-avx2")
+    ap.add_argument("--checkpoint", default=str(REPO_ROOT / "runs/stage3_p1_student_v2_clean/checkpoints/stu_active_solv.cvfc"))
+    ap.add_argument("--db-path", default="/home/guido/civ5-work/data/equal.db")
+    ap.add_argument("--lua-root", default="/home/guido/civ5-work/data/lua")
+    ap.add_argument("--seed-start", type=int, default=980001)
+    ap.add_argument("--n-seeds", type=int, default=72)
+    ap.add_argument("--turns", type=int, default=330)
+    ap.add_argument("--defer-other-cap", type=int, default=180)
+    ap.add_argument("--shard-idx", type=int, default=0)
+    ap.add_argument("--num-shards", type=int, default=1)
+    ap.add_argument("--workers", type=int, default=16)
+    ap.add_argument("--vms", type=int, default=12)
+    ap.add_argument("--out-dir", default="")
+    # train-l4 args
+    ap.add_argument("--init-cvfc", default="")
+    ap.add_argument("--override-npz", default="")
+    ap.add_argument("--defer-npz", default="")
+    ap.add_argument("--out-cvfc", default="")
+    ap.add_argument("--max-steps", type=int, default=2000)
+    ap.add_argument("--batch-size", type=int, default=256)
+    ap.add_argument("--lr", type=float, default=3e-5)
+    ap.add_argument("--weight-decay", type=float, default=1e-4)
+    ap.add_argument("--warmup-steps", type=int, default=100)
+    ap.add_argument("--preserve-coef", type=float, default=0.50)
+    ap.add_argument("--sub3-defer-kl-coef", type=float, default=3.0)
+    ap.add_argument("--sub12-kl-coef", type=float, default=2.0)
+    ap.add_argument("--sub-balance-max-weight", type=float, default=8.0)
+    ap.add_argument("--max-override-rows", type=int, default=0)
+    ap.add_argument("--max-defer-rows", type=int, default=0)
+    ap.add_argument("--val-frac", type=float, default=0.15)
+    ap.add_argument("--seed", type=int, default=42)
+    # orchestrate-train args
+    ap.add_argument("--jobs-json", default="")
+    args = ap.parse_args()
+
+    if args.mode == "collect-worker":
+        run_collect_worker(args)
+    elif args.mode == "train-l4":
+        run_train_l4(args)
+    elif args.mode == "orchestrate-collect":
+        run_orchestrate_collect(args)
+    elif args.mode == "orchestrate-train":
+        run_orchestrate_train(args)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

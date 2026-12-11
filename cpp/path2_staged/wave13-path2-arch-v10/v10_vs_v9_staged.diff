@@ -1,0 +1,164 @@
+diff -ru runs/stage3_path2_arch_v9/staged_headers/CivFullControlCore.h runs/stage3_path2_arch_v10/staged_headers/CivFullControlCore.h
+--- runs/stage3_path2_arch_v9/staged_headers/CivFullControlCore.h	2026-12-11 21:09:35.972821087 +0000
++++ runs/stage3_path2_arch_v10/staged_headers/CivFullControlCore.h	2026-12-11 22:15:34.458387576 +0000
+@@ -3350,7 +3350,8 @@
+ inline int GetMacroMode()   { return MutableConfig().macro_mode; }
+ inline int GetTacticsMode() { return MutableConfig().tactics_mode; }
+ inline int GetDiploMode()   { return MutableConfig().diplo_mode; }
+-inline bool IsShadowLabelMode() { return MutableConfig().shadow_label_mode > 0; }
++inline bool IsShadowLabelMode()   { return MutableConfig().shadow_label_mode == 1; }
++inline bool IsTeacherRecordMode() { return MutableConfig().shadow_label_mode == 2; }
+ inline const Genome& GetGenome() { return MutableConfig().genome; }
+ 
+ } // namespace path2
+diff -ru runs/stage3_path2_arch_v9/staged_headers/CivFullControlEmpire.h runs/stage3_path2_arch_v10/staged_headers/CivFullControlEmpire.h
+--- runs/stage3_path2_arch_v9/staged_headers/CivFullControlEmpire.h	2026-12-11 21:09:12.701042935 +0000
++++ runs/stage3_path2_arch_v10/staged_headers/CivFullControlEmpire.h	2026-12-11 22:16:20.114838115 +0000
+@@ -2344,6 +2344,42 @@
+     return true;
+ }
+ 
++inline void RecordTeacherGovernorPick(const CvPlayer& kPlayer,
++                                      Subsystem sub,
++                                      int actorId,
++                                      int turn,
++                                      const empire_detail::EmpireProdSummary& summary,
++                                      const std::vector<Candidate>& cands,
++                                      int chosenIdx,
++                                      bool truncateToMax) {
++    if (!CivFC::path2::IsTeacherRecordMode()) return;
++    if (chosenIdx < 0 || chosenIdx >= static_cast<int>(cands.size()) || cands.size() <= 1) return;
++    const PlayerTypes ePlayer = kPlayer.GetID();
++    if (static_cast<int>(ePlayer) != 0) return;
++    const Candidate chosenCand = cands[static_cast<size_t>(chosenIdx)];
++    std::vector<Candidate> recCands = cands;
++    int recIdx = chosenIdx;
++    if (truncateToMax && recCands.size() > EMPIRE_K_MAX) {
++        empire_detail::TruncateCandidatesByPriority(recCands, EMPIRE_K_MAX, sub, turn, static_cast<int>(ePlayer));
++        recIdx = -1;
++        for (size_t ci = 0; ci < recCands.size(); ++ci) {
++            if (recCands[ci].id == chosenCand.id && recCands[ci].sub_id == chosenCand.sub_id &&
++                recCands[ci].x == chosenCand.x && recCands[ci].y == chosenCand.y) {
++                recIdx = static_cast<int>(ci);
++                break;
++            }
++        }
++        if (recIdx < 0 && !recCands.empty()) {
++            recCands.back() = chosenCand;
++            recIdx = static_cast<int>(recCands.size()) - 1;
++        }
++    }
++    if (recIdx >= 0 && recIdx < static_cast<int>(recCands.size())) {
++        const DecisionContext ctx = empire_detail::BuildEmpireContext(const_cast<CvPlayer&>(kPlayer), sub, actorId, &summary);
++        NotifyShadowTeacherDecision(ctx, recCands.data(), static_cast<int>(recCands.size()), recIdx);
++    }
++}
++
+ inline int SelectResearchCandidate(const CvPlayer& kPlayer,
+                                    const empire_detail::EmpireProdSummary& summary,
+                                    const std::vector<Candidate>& cands,
+@@ -3659,7 +3695,9 @@
+             if (chosenIdx < 0) {
+                 chosenIdx = empire_detail::path2_space::SelectResearchCandidate(kPlayer, cands, true);
+             }
+-            if (chosenIdx < 0) {
++            if (chosenIdx >= 0) {
++                empire_detail::path2_macro::RecordTeacherGovernorPick(kPlayer, SUB_RESEARCH, 1, turn, summary, cands, chosenIdx, true);
++            } else {
+                 empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX, SUB_RESEARCH, turn, static_cast<int>(ePlayer));
+                 const DecisionContext ctx = empire_detail::BuildEmpireContext(kPlayer, SUB_RESEARCH, 1, &summary);
+                 chosenIdx = brain.SelectCandidate(ctx, cands);
+@@ -3782,7 +3820,9 @@
+         if (chosenIdx < 0) {
+             chosenIdx = empire_detail::path2_space::SelectResearchCandidate(kPlayer, cands, false);
+         }
+-        if (chosenIdx < 0) {
++        if (chosenIdx >= 0) {
++            empire_detail::path2_macro::RecordTeacherGovernorPick(kPlayer, SUB_RESEARCH, 0, turn, summary, cands, chosenIdx, true);
++        } else {
+             empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX, SUB_RESEARCH, turn, static_cast<int>(ePlayer));
+             const DecisionContext ctx = empire_detail::BuildEmpireContext(kPlayer, SUB_RESEARCH, 0, &summary);
+             chosenIdx = brain.SelectCandidate(ctx, cands);
+@@ -4751,7 +4791,9 @@
+                 chosenIdx = empire_detail::path2_space::SelectProductionCandidate(
+                     kPlayer, pCity, threat, cityProd, maxOwnNonPuppetProd, freeAluminum, cands);
+             }
+-            if (chosenIdx < 0) {
++            if (chosenIdx >= 0) {
++                empire_detail::path2_macro::RecordTeacherGovernorPick(kPlayer, SUB_CITY_PRODUCTION, cityId, turn, summary, cands, chosenIdx, true);
++            } else {
+                 empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX, SUB_CITY_PRODUCTION, turn, static_cast<int>(ePlayer));
+                 if (hasSavedCurCand && !cands.empty()) {
+                     bool foundAfterTrunc = false;
+@@ -5310,7 +5352,9 @@
+             } else {
+                 idx = empire_detail::path2_macro::SelectCityCitizensCandidate(
+                     kPlayer, pCity, summary, buildingSettler, underThreat, sciSpecSlots, cands);
+-                if (idx < 0) {
++                if (idx >= 0) {
++                    empire_detail::path2_macro::RecordTeacherGovernorPick(kPlayer, SUB_CITY_CITIZENS, pCity->GetID(), turn, summary, cands, idx, false);
++                } else {
+                     const DecisionContext ctx = empire_detail::BuildEmpireContext(
+                         kPlayer, SUB_CITY_CITIZENS, pCity->GetID(), &summary);
+                     idx = brain.SelectCandidate(ctx, cands);
+@@ -5904,7 +5948,9 @@
+                 idx = empire_detail::path2_space::SelectPurchaseCandidate(
+                     kPlayer, ePurchaseYield, budget, summary, cands);
+             }
+-            if (idx < 0) {
++            if (idx >= 0) {
++                empire_detail::path2_macro::RecordTeacherGovernorPick(kPlayer, SUB_CITY_PURCHASE, static_cast<int>(ePurchaseYield), turn, summary, cands, idx, true);
++            } else {
+                 empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX, SUB_CITY_PURCHASE, turn, static_cast<int>(ePlayer));
+                 const DecisionContext ctx = empire_detail::BuildEmpireContext(
+                     kPlayer, SUB_CITY_PURCHASE, static_cast<int>(ePurchaseYield), &summary);
+@@ -6133,7 +6179,9 @@
+                     }
+                 } else {
+                     idx = empire_detail::path2_macro::SelectIdeologyCandidate(cands);
+-                    if (idx < 0) {
++                    if (idx >= 0) {
++                        empire_detail::path2_macro::RecordTeacherGovernorPick(kPlayer, SUB_POLICY_CIVICS, 1, turn, summary, cands, idx, false);
++                    } else {
+                         const DecisionContext ctx = empire_detail::BuildEmpireContext(
+                             kPlayer, SUB_POLICY_CIVICS, 1, &summary);
+                         idx = brain.SelectCandidate(ctx, cands);
+@@ -6346,7 +6394,9 @@
+                 }
+             } else {
+                 idx = empire_detail::path2_macro::SelectPolicyCandidate(kPlayer, cands);
+-                if (idx < 0) {
++                if (idx >= 0) {
++                    empire_detail::path2_macro::RecordTeacherGovernorPick(kPlayer, SUB_POLICY_CIVICS, policyGuard, turn, summary, cands, idx, true);
++                } else {
+                     empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX, SUB_POLICY_CIVICS, turn, static_cast<int>(ePlayer));
+                     const DecisionContext ctx = empire_detail::BuildEmpireContext(
+                         kPlayer, SUB_POLICY_CIVICS, policyGuard, &summary);
+@@ -6769,7 +6819,9 @@
+                 }
+             } else {
+                 idx = empire_detail::path2_macro::SelectTradeRouteCandidate(kPlayer, summary, cands);
+-                if (idx < 0) {
++                if (idx >= 0) {
++                    empire_detail::path2_macro::RecordTeacherGovernorPick(kPlayer, SUB_TRADE_ROUTE, pUnit->GetID(), turn, summary, cands, idx, true);
++                } else {
+                     empire_detail::TruncateCandidatesByPriority(cands, EMPIRE_K_MAX, SUB_TRADE_ROUTE, turn, static_cast<int>(ePlayer));
+                     const DecisionContext ctx = empire_detail::BuildEmpireContext(
+                         kPlayer, SUB_TRADE_ROUTE, pUnit->GetID(), &summary);
+diff -ru runs/stage3_path2_arch_v9/staged_headers/CivFullControlUnits.h runs/stage3_path2_arch_v10/staged_headers/CivFullControlUnits.h
+--- runs/stage3_path2_arch_v9/staged_headers/CivFullControlUnits.h	2026-12-11 21:09:12.608031832 +0000
++++ runs/stage3_path2_arch_v10/staged_headers/CivFullControlUnits.h	2026-12-11 22:15:34.546398083 +0000
+@@ -4783,7 +4783,12 @@
+                 if (chosenIdx < 0) {
+                     chosenIdx = empire_detail::path2_space::SelectGreatPeopleCandidate(kPlayer, pUnit, cands);
+                 }
+-                if (chosenIdx < 0) {
++                if (chosenIdx >= 0) {
++                    if (CivFC::path2::IsTeacherRecordMode() && static_cast<int>(ePlayer) == 0 && cands.size() > 1 && chosenIdx < static_cast<int>(cands.size())) {
++                        DecisionContext ctx = UnitsDetail::MakeContext(kPlayer, SUB_GREAT_PEOPLE, uid, empireFeat);
++                        NotifyShadowTeacherDecision(ctx, cands.data(), static_cast<int>(cands.size()), chosenIdx);
++                    }
++                } else {
+                     DecisionContext ctx = UnitsDetail::MakeContext(kPlayer, SUB_GREAT_PEOPLE, uid, empireFeat);
+                     chosenIdx = brain.SelectCandidate(ctx, cands);
+                 }
