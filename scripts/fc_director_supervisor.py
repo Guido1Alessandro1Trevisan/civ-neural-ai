@@ -332,7 +332,7 @@ def build_director_prompt(
             "exploration, reward design, training distribution, search quality, or evaluation power). "
             "Apply 3-tier promotion (L1 Competency -> L2 Training Incumbent on paired seeds -> L3 Official Champion), "
             "avoid arbitrary absolute teacher gates, enforce strict game/save-level train/val splits, and follow the P0->P1->P2 roadmap: "
-            "P0: certify Wave 14 binary (frozen-checkpoint old-vs-new A/B + C++<->Python parity + expected diffs), eliminate teacher disband/reward hacking via multi-horizon value + fresh-RNG retest, and complete -30T subsystem takeover isolation; "
+            "P0: certify Wave 14 binary (frozen-checkpoint old-vs-new A/B + C++<->Python parity + expected diffs), eliminate teacher disband/reward hacking via multi-horizon value + fresh-RNG retest, measure search-assisted teacher ceiling, and complete -30T subsystem takeover isolation — launch independent P0/P1 CPU experiments CONCURRENTLY across disjoint VM slices of all ~4,212 vCPUs (same $ cost, 3x faster wall-clock, reusing warm workers when back-to-back!); "
             "P1: iterative Expert Iteration (DAgger) on current-policy states across tactical & macro subsystems + hybrid RL; "
             "P2: keep 12 A100s & ~$262+ reserve locked strictly until reproducible search-free full-game King lift is proven (see docs/LAB_BOOK.md §4)! !!!",
             "",
