@@ -33,7 +33,7 @@ import fc_p0_teacher_ceiling as p0  # noqa: E402
 import fc_tactical_ei_diagnostic as ei  # noqa: E402
 import fc_track14_diagnostic as t14  # noqa: E402
 
-DEFAULT_PINNED_BINARY = str(REPO_ROOT / "runs/bin/civ5-headless-fc-pure-v26_varlen-wave13-bug27-avx2")
+DEFAULT_PINNED_BINARY = "/home/guido/civ5-work/bin/civ5-headless-fc-pure-v26_varlen-wave13-bug27-avx2"
 
 
 def _parse_arm_specs(arm_items: Sequence[str]) -> List[Tuple[str, Path]]:
@@ -59,6 +59,8 @@ def run_gpu_distill(
     lr: float,
     preserve_coef: float,
     sub12_kl_coef: float,
+    disagree_only_ce: bool = False,
+    warmup_steps: int = 0,
     owner: str,
     claims_dir: Path,
 ) -> Dict[str, Any]:
@@ -91,7 +93,8 @@ def run_gpu_distill(
                     f"--out-cvfc {out_remote} "
                     f"--val-frac 0.15 --max-steps {int(max_steps)} --batch-size 256 "
                     f"--lr {lr:g} --preserve-coef {preserve_coef:g} --sub12-kl-coef {sub12_kl_coef:g} "
-                    f"--tactical-weight 1.0"
+                    f"--tactical-weight 1.0 --warmup-steps {int(warmup_steps)}"
+                    + (" --disagree-only-ce" if disagree_only_ce else "")
                 )
                 print(f"[p1-stu-gpu] training {name} ({ds_path.name})...", flush=True)
                 r = subprocess.run([*fleet._ssh_base(ip), cmd], capture_output=True, text=True, timeout=900)
@@ -234,15 +237,17 @@ def run_cpu_eval(
                 note="p1_student_searchfree_eval",
             )
             started = list(claimed)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(claimed) or 1) as ex:
-                infos = list(
-                    ex.map(
-                        lambda nz: fleet._start_and_prepare_vm(
-                            nz[0], nz[1], binary=str(binary), checkpoint=all_ckpts[0], champion=None, run_id=run_id
-                        ),
-                        claimed,
+            def _safe_start_vm(nz: Tuple[str, str]) -> Dict[str, Any]:
+                try:
+                    return fleet._start_and_prepare_vm(
+                        nz[0], nz[1], binary=str(binary), checkpoint=all_ckpts[0], champion=None, run_id=run_id
                     )
-                )
+                except Exception as exc:
+                    print(f"[p1-stu-eval] VM {nz[0]} prep failed ({exc}); skipping.", flush=True)
+                    return {"name": nz[0], "zone": nz[1], "usable": False, "error": str(exc)}
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(claimed) or 1) as ex:
+                infos = list(ex.map(_safe_start_vm, claimed))
             usable = [i for i in infos if i and i.get("usable")][: int(vms)]
             use_names = {i["name"] for i in usable}
             spare = [nz for nz in claimed if nz[0] not in use_names]
@@ -311,6 +316,9 @@ def main() -> int:
     ap.add_argument("--lr", type=float, default=5e-5)
     ap.add_argument("--preserve-coef", type=float, default=0.25)
     ap.add_argument("--sub12-kl-coef", type=float, default=2.0)
+    ap.add_argument("--disagree-only-ce", action="store_true")
+    ap.add_argument("--warmup-steps", type=int, default=100)
+    ap.add_argument("--eval-only", action="store_true")
     ap.add_argument("--seed-base", type=int, default=8800001)
     ap.add_argument("--seeds-per-map", type=int, default=12)
     ap.add_argument("--vms", type=int, default=20)
@@ -337,18 +345,24 @@ def main() -> int:
     owner = f"fc_p1stu:{os.getpid()}"
     claims_dir = fleet.DEFAULT_CLAIMS_DIR
 
-    gpu_results = run_gpu_distill(
-        out_dir,
-        arm_datasets,
-        preserve_npz=preserve_npz,
-        init_cvfc=init_cvfc,
-        max_steps=args.max_steps,
-        lr=args.lr,
-        preserve_coef=args.preserve_coef,
-        sub12_kl_coef=args.sub12_kl_coef,
-        owner=owner,
-        claims_dir=claims_dir,
-    )
+    if args.eval_only:
+        gpu_path = out_dir / "gpu_summary.json"
+        gpu_results = json.loads(gpu_path.read_text()) if gpu_path.is_file() else {}
+    else:
+        gpu_results = run_gpu_distill(
+            out_dir,
+            arm_datasets,
+            preserve_npz=preserve_npz,
+            init_cvfc=init_cvfc,
+            max_steps=args.max_steps,
+            lr=args.lr,
+            preserve_coef=args.preserve_coef,
+            sub12_kl_coef=args.sub12_kl_coef,
+            disagree_only_ce=bool(args.disagree_only_ce),
+            warmup_steps=int(args.warmup_steps),
+            owner=owner,
+            claims_dir=claims_dir,
+        )
     arm_ckpts: List[Tuple[str, Path]] = [("w7pi05", init_cvfc)] + [
         (name, out_dir / "checkpoints" / f"{name}.cvfc") for name, _ in arm_datasets
     ]

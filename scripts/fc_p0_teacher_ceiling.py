@@ -227,6 +227,7 @@ def run_segment_rollout(
     timeout_sec: float = 180.0,
     record_fct1: bool = False,
     ep_id_base: int = 0,
+    reseed: bool = False,
 ) -> Dict[str, Any]:
     t0 = time.monotonic()
     shm_root = Path("/dev/shm") if Path("/dev/shm").is_dir() else Path(tempfile.gettempdir())
@@ -270,6 +271,8 @@ def run_segment_rollout(
             cmd.extend(["--save-turn", str(int(save_turn)), "--save-out", str(save_out)])
         if load_save is not None:
             cmd.extend(["--load-save", str(load_save)])
+            if reseed:
+                cmd.append("--reseed")
 
         try:
             proc = subprocess.run(cmd, env=run_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout_sec)
@@ -458,6 +461,225 @@ def run_segment_rollout(
         return row
     finally:
         shutil.rmtree(gdir, ignore_errors=True)
+
+
+DEFAULT_MACRO_SEARCH_PLANS: Tuple[str, ...] = (
+    "w7_greedy",
+    "macro_active_solvency",
+    "macro_defense_solvency",
+    "macro_balanced_defense",
+    "macro_no_wonder_sci",
+)
+
+
+def run_macro_plan_search_game(
+    *,
+    seed: int,
+    map_name: str,
+    arm: str,
+    plan_arms: Sequence[str],
+    plan_strength: float,
+    horizon: int,
+    max_turns: int,
+    binary: str,
+    db_path: str,
+    lua_root: str,
+    lua_flags: Sequence[str],
+    checkpoint: str,
+    inner_workers: int = 5,
+    commit_reseed: bool = True,
+) -> Dict[str, Any]:
+    """Long-horizon hierarchical macro-plan search over coherent 50-80T strategic regimes.
+
+    At each epoch (`horizon` turns, e.g. 55T), branches deterministic (`temp=0.0`, `cp_leak=0`)
+    strategic macro plans inside the pure-neural legal action space, ranks strictly by FoW-legal
+    own visible empire score, and (when `commit_reseed=True` and `cur_save is not None`)
+    commits the selected plan via an independent `--reseed` continuation from `cur_save` so
+    hindsight RNG selection bias is removed.
+    """
+    t0 = time.monotonic()
+    shm_root = Path("/dev/shm") if Path("/dev/shm").is_dir() else Path(tempfile.gettempdir())
+    sdir = shm_root / f"fc_p0mp_{os.getpid()}_{arm}_s{seed}_{uuid.uuid4().hex[:8]}"
+    sdir.mkdir(parents=True, exist_ok=True)
+    cur_save: Optional[Path] = None
+    cur_turn = 0
+    total_mk = total_ml = total_kills = total_losses = 0
+    total_bankr = total_true_bkr = total_unhap = 0
+    cap_lost_any = False
+    cap_loss_turn: Optional[int] = None
+    apollo_any = 0
+    ss_total = 0
+    t100_sci = t150_sci = t200_sci = None
+    t100_cities = t200_cities = t200_wonders = None
+    cp_leak_sum = 0
+    official_win = False
+    dead = False
+    winner = None
+    victory_type = ""
+    seg_trace: List[Dict[str, Any]] = []
+    plan_picks: List[str] = []
+
+    try:
+        seg_idx = 0
+        while cur_turn < max_turns:
+            step = min(horizon, max_turns - cur_turn)
+            target_turn = cur_turn + step
+            seg_dir = sdir / f"seg_{seg_idx:02d}"
+            seg_dir.mkdir(parents=True, exist_ok=True)
+            reseed_seed = int(seed) + 700_000 + seg_idx * 31
+
+            def _run_plan(pi: int, *, use_reseed: bool = False, tag: str = "cand") -> Tuple[int, Dict[str, Any], Path]:
+                pname = str(plan_arms[pi])
+                run_seed = reseed_seed if use_reseed else int(seed)
+                env = build_macro_plan_arm_env(
+                    pname,
+                    engine_profile=ei.DEFAULT_ENGINE_PROFILE,
+                    db_path=db_path,
+                    lua_path=lua_root,
+                    checkpoint=checkpoint,
+                    audit_path="/dev/null",
+                    seed=run_seed,
+                    strength=plan_strength,
+                )
+                so = seg_dir / f"{tag}_{pi:02d}.Civ5Save"
+                res = run_segment_rollout(
+                    env=env,
+                    seed=run_seed,
+                    map_name=map_name,
+                    binary=binary,
+                    db_path=db_path,
+                    lua_flags=lua_flags,
+                    turns=step,
+                    load_save=cur_save,
+                    save_turn=target_turn,
+                    save_out=so,
+                    timeout_sec=240.0,
+                    reseed=(use_reseed and cur_save is not None),
+                )
+                return pi, res, so
+
+            if len(plan_arms) == 1:
+                best_pi, best_r, best_save = _run_plan(0, use_reseed=(commit_reseed and cur_save is not None), tag="ctrl")
+                cand_scores = {str(plan_arms[0]): float(best_r.get("fow_score", -1e9))}
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(inner_workers, len(plan_arms))) as ex:
+                    cands = list(ex.map(lambda i: _run_plan(i, use_reseed=False, tag="cand"), range(len(plan_arms))))
+                valid = [c for c in cands if c[1].get("ok") and int(c[1].get("cp_leak", 1)) == 0]
+                if not valid:
+                    return {
+                        "ok": False, "arm": arm, "seed": seed, "map": map_name,
+                        "end_turn": cur_turn, "cp_leak": 1, "wall_s": round(time.monotonic() - t0, 2),
+                    }
+                cand_scores = {str(plan_arms[c[0]]): float(c[1]["fow_score"]) for c in valid}
+                best_pi, best_r, best_save = max(valid, key=lambda c: (float(c[1]["fow_score"]), -int(c[0] != 0)))
+                if commit_reseed and cur_save is not None:
+                    _, best_r_rs, best_save_rs = _run_plan(best_pi, use_reseed=True, tag="commit")
+                    if best_r_rs.get("ok") and int(best_r_rs.get("cp_leak", 1)) == 0:
+                        best_r, best_save = best_r_rs, best_save_rs
+                    else:
+                        return {
+                            "ok": False, "arm": arm, "seed": seed, "map": map_name,
+                            "end_turn": cur_turn, "cp_leak": int(best_r_rs.get("cp_leak", 1)),
+                            "wall_s": round(time.monotonic() - t0, 2),
+                        }
+
+            if not best_r.get("ok") or int(best_r.get("cp_leak", 1)) != 0:
+                return {
+                    "ok": False, "arm": arm, "seed": seed, "map": map_name,
+                    "end_turn": cur_turn, "cp_leak": int(best_r.get("cp_leak", 1)),
+                    "wall_s": round(time.monotonic() - t0, 2),
+                }
+
+            chosen_plan = str(plan_arms[best_pi])
+            plan_picks.append(chosen_plan)
+            cp_leak_sum += int(best_r.get("cp_leak", 0))
+            total_mk += int(best_r.get("major_kills", 0))
+            total_ml += int(best_r.get("major_losses", 0))
+            total_kills += int(best_r.get("kills_total", 0))
+            total_losses += int(best_r.get("losses_total", 0))
+            total_bankr += int(best_r.get("bankrupt_turns", 0))
+            total_true_bkr += int(best_r.get("true_bankrupt_turns", 0))
+            total_unhap += int(best_r.get("unhappy_turns", 0))
+            if best_r.get("cap_lost") and not cap_lost_any:
+                cap_lost_any = True
+                cap_loss_turn = best_r.get("cap_loss_turn") or best_r.get("end_turn")
+            apollo_any = max(apollo_any, int(best_r.get("apollo", 0)))
+            ss_total += int(best_r.get("ss_parts_added", 0))
+            if best_r.get("t100_sci") is not None and t100_sci is None:
+                t100_sci = best_r["t100_sci"]
+            if best_r.get("t150_sci") is not None and t150_sci is None:
+                t150_sci = best_r["t150_sci"]
+            if best_r.get("t200_sci") is not None and t200_sci is None:
+                t200_sci = best_r["t200_sci"]
+            if best_r.get("t100_cities") is not None and t100_cities is None:
+                t100_cities = best_r["t100_cities"]
+            if best_r.get("t200_cities") is not None and t200_cities is None:
+                t200_cities = best_r["t200_cities"]
+            if best_r.get("t200_wonders") is not None and t200_wonders is None:
+                t200_wonders = best_r["t200_wonders"]
+
+            seg_trace.append({
+                "seg": seg_idx,
+                "t_end": int(best_r.get("end_turn", target_turn)),
+                "chosen_plan": chosen_plan,
+                "cand_scores": cand_scores,
+                "commit_score": float(best_r.get("fow_score", 0.0)),
+                "term_sci": best_r.get("term_sci"),
+                "term_cities": best_r.get("term_cities"),
+            })
+            if best_r.get("official_win"):
+                official_win = True
+            if best_r.get("dead"):
+                dead = True
+            winner = best_r.get("winner")
+            victory_type = str(best_r.get("victory_type", "") or "")
+            cur_turn = max(cur_turn + 1, int(best_r.get("end_turn", target_turn)))
+            if best_r.get("game_over") or cur_turn >= max_turns or not best_save.is_file():
+                break
+            next_save = sdir / f"committed_{seg_idx:02d}.Civ5Save"
+            shutil.copyfile(best_save, next_save)
+            if cur_save is not None and cur_save.is_file():
+                cur_save.unlink(missing_ok=True)
+            shutil.rmtree(seg_dir, ignore_errors=True)
+            cur_save = next_save
+            seg_idx += 1
+
+        return {
+            "ok": True,
+            "arm": arm,
+            "seed": int(seed),
+            "map": str(map_name),
+            "end_turn": int(cur_turn),
+            "official_win": bool(official_win),
+            "winner": winner,
+            "victory_type": victory_type,
+            "cap_lost": bool(cap_lost_any),
+            "cap_loss_turn": cap_loss_turn,
+            "dead": bool(dead),
+            "kills_total": int(total_kills),
+            "losses_total": int(total_losses),
+            "major_kills": int(total_mk),
+            "major_losses": int(total_ml),
+            "net_kd": int(total_kills - total_losses),
+            "apollo": int(apollo_any),
+            "ss_parts_added": int(ss_total),
+            "t100_sci": t100_sci,
+            "t150_sci": t150_sci,
+            "t200_sci": t200_sci,
+            "t100_cities": t100_cities,
+            "t200_cities": t200_cities,
+            "t200_wonders": t200_wonders,
+            "bankrupt_turns": int(total_bankr),
+            "true_bankrupt_turns": int(total_true_bkr),
+            "unhappy_turns": int(total_unhap),
+            "cp_leak": int(cp_leak_sum),
+            "segments": len(seg_trace),
+            "plan_picks": plan_picks,
+            "seg_trace": seg_trace,
+            "wall_s": round(time.monotonic() - t0, 2),
+        }
+    finally:
+        shutil.rmtree(sdir, ignore_errors=True)
 
 
 def run_receding_horizon_game(
@@ -761,6 +983,39 @@ def run_worker(args: argparse.Namespace) -> None:
             for arm_name, arecs in recs_by_arm.items():
                 worker_mod.pack_31key_batch_npz(arecs, out_dir / f"train_{arm_name}_shard_{si:02d}.npz")
                 print(f"[p0-ceiling shard {si}] packed train_{arm_name}: {len(arecs)} recs", flush=True)
+    elif args.exp == "macro-plan-search":
+        seed_base = int(getattr(args, "seed_base", 8800001))
+        seeds_mp = make_matched_king_seeds(int(args.seeds_per_map), seed_base=seed_base)
+        jobs_mp: List[Tuple[str, int, str, Tuple[str, ...]]] = []
+        for s, m in seeds_mp:
+            jobs_mp.append(("seg_greedy_ctrl_reseed", s, m, ("w7_greedy",)))
+            jobs_mp.append(("macro_plan_search_reseed", s, m, DEFAULT_MACRO_SEARCH_PLANS))
+        my_jobs_mp = [j for i, j in enumerate(jobs_mp) if (i % n_sh) == si]
+        print(f"[p0-ceiling shard {si}/{n_sh}] macro-plan-search jobs={len(my_jobs_mp)} (horizon={args.horizon}, base={seed_base})", flush=True)
+        outer_w = max(1, min(len(my_jobs_mp), max(1, int(args.workers) // 5)))
+
+        def _run_mp(job: Tuple[str, int, str, Tuple[str, ...]]) -> Dict[str, Any]:
+            arm, seed, map_name, plans = job
+            return run_macro_plan_search_game(
+                seed=seed,
+                map_name=map_name,
+                arm=arm,
+                plan_arms=plans,
+                plan_strength=float(getattr(args, "plan_strength", DEFAULT_MACRO_PLAN_STRENGTH)),
+                horizon=int(args.horizon),
+                max_turns=330,
+                binary=args.binary,
+                db_path=args.db_path,
+                lua_root=args.lua_root,
+                lua_flags=lua_flags,
+                checkpoint=args.checkpoint,
+                inner_workers=min(5, max(1, int(args.workers) // max(1, outer_w))),
+                commit_reseed=True,
+            )
+
+        if my_jobs_mp:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=outer_w) as ex:
+                rows = list(ex.map(_run_mp, my_jobs_mp))
     elif args.exp == "receding-search":
         seeds18 = make_matched_king_seeds(int(args.seeds_per_map))
         jobs_s: List[Tuple[str, int, str, Tuple[float, ...]]] = []
@@ -897,16 +1152,21 @@ def launch_fleet(args: argparse.Namespace) -> int:
                 note=f"p0_teacher_ceiling_{args.exp}",
             )
             started = list(claimed)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(claimed) or 1) as ex:
-                infos = list(
-                    ex.map(
-                        lambda nz: fleet._start_and_prepare_vm(
-                            nz[0], nz[1], binary=str(binary_local), checkpoint=ckpt, champion=None, run_id=run_id
-                        ),
-                        claimed,
+            def _safe_prep(nz: Tuple[str, str]) -> Dict[str, Any]:
+                try:
+                    return fleet._start_and_prepare_vm(
+                        nz[0], nz[1], binary=str(binary_local), checkpoint=ckpt, champion=None, run_id=run_id
                     )
-                )
-            usable = [i for i in infos if i and i.get("usable")][: int(args.vms)]
+                except Exception as exc:
+                    print(f"[p0-ceiling] VM {nz[0]} prep failed ({exc}); skipping.", flush=True)
+                    return {"name": nz[0], "zone": nz[1], "usable": False}
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(claimed) or 1) as ex:
+                infos = list(ex.map(_safe_prep, claimed))
+            only_shards_raw = str(getattr(args, "only_shards", "") or "").strip()
+            only_shards = [int(x) for x in only_shards_raw.split(",") if x.strip()] if only_shards_raw else []
+            max_vms = len(only_shards) if only_shards else int(args.vms)
+            usable = [i for i in infos if i and i.get("usable")][:max_vms]
             use_names = {i["name"] for i in usable}
             spare = [nz for nz in claimed if nz[0] not in use_names]
             if spare:
@@ -918,9 +1178,17 @@ def launch_fleet(args: argparse.Namespace) -> int:
                 _write_status("failed_no_vms")
                 return 3
 
-            n_sh = len(usable)
+            if only_shards:
+                if len(usable) < len(only_shards):
+                    _write_status("failed_insufficient_vms")
+                    return 3
+                shard_pairs = list(zip(only_shards, usable))
+                n_sh = int(getattr(args, "total_shards", 0) or 0) or (max(only_shards) + 1)
+            else:
+                n_sh = len(usable)
+                shard_pairs = list(enumerate(usable))
             _write_status("running", vms=[i["name"] for i in usable], num_shards=n_sh)
-            print(f"[p0-ceiling] {n_sh} VMs usable: {[i['name'] for i in usable]}", flush=True)
+            print(f"[p0-ceiling] {len(usable)} VMs usable (num_shards={n_sh}): {[i['name'] for i in usable]}", flush=True)
 
             def _prep_and_run(si_info: Tuple[int, Dict[str, Any]]) -> Dict[str, Any]:
                 si, info = si_info
@@ -958,8 +1226,8 @@ def launch_fleet(args: argparse.Namespace) -> int:
                             pass
                 return {"shard": si, "vm": info["name"], "rc": r.returncode, "pulled": pulled}
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=n_sh) as ex:
-                sh_res = list(ex.map(_prep_and_run, list(enumerate(usable))))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(shard_pairs)) as ex:
+                sh_res = list(ex.map(_prep_and_run, shard_pairs))
 
             merged_train: Dict[str, int] = {}
             if int(args.record_train_per_map) > 0:
@@ -990,7 +1258,7 @@ def launch_fleet(args: argparse.Namespace) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description="P0.3 Full-Game Teacher Ceiling Diagnostics")
     ap.add_argument("--mode", choices=["worker", "launch", "summarize"], default="launch")
-    ap.add_argument("--exp", choices=["hybrid-subs", "receding-search", "macro-plans", "def-solv"], required=True)
+    ap.add_argument("--exp", choices=["hybrid-subs", "receding-search", "macro-plans", "def-solv", "macro-plan-search"], required=True)
     ap.add_argument("--plan-strength", type=float, default=DEFAULT_MACRO_PLAN_STRENGTH)
     ap.add_argument("--seed-base", type=int, default=8600001)
     ap.add_argument("--record-train-base", type=int, default=8700001)
@@ -1008,6 +1276,8 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=48)
     ap.add_argument("--shard-idx", type=int, default=0)
     ap.add_argument("--num-shards", type=int, default=1)
+    ap.add_argument("--only-shards", default="", help="Comma-separated shard indices to rerun")
+    ap.add_argument("--total-shards", type=int, default=0, help="Total shard count when using --only-shards")
     args = ap.parse_args()
 
     if args.mode == "worker":

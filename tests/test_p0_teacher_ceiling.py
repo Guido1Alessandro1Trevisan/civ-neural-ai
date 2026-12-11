@@ -73,3 +73,59 @@ def test_bug55_seat_win_is_derived_from_winner_not_a_missing_official_win_key(tm
     for name in ("fc_h10_teacher_diagnostic.py", "fc_p0_teacher_ceiling.py", "fc_track2_cf_search.py"):
         src = (scripts / name).read_text(encoding="utf-8")
         assert 'e_info.get("official_win"' not in src and 's_info.get("official_win"' not in src, name
+
+
+def test_macro_plan_search_game_commits_with_reseed_on_loaded_segments(tmp_path, monkeypatch) -> None:
+    calls = []
+
+    def _fake_rollout(*, env, seed, map_name, binary, db_path, lua_flags, turns, load_save=None, save_turn=-1, save_out=None, timeout_sec=180.0, record_fct1=False, ep_id_base=0, reseed=False):
+        plan = env.get("CIV5_FC_PLAN_BIAS", "none")
+        calls.append({"plan": plan, "load": load_save is not None, "reseed": reseed, "save_turn": save_turn})
+        if save_out is not None:
+            Path(save_out).write_bytes(b"FCST_DUMMY")
+        score = 50.0 if plan == "macro_active_solvency" else 10.0
+        return {
+            "ok": True,
+            "cp_leak": 0,
+            "end_turn": int(save_turn),
+            "fow_score": score,
+            "cap_lost": False,
+            "official_win": False,
+            "dead": False,
+            "game_over": int(save_turn) >= 110,
+            "kills_total": 1,
+            "losses_total": 1,
+            "major_kills": 1,
+            "major_losses": 1,
+            "bankrupt_turns": 0,
+            "true_bankrupt_turns": 0,
+            "unhappy_turns": 0,
+            "apollo": 0,
+            "ss_parts_added": 0,
+        }
+
+    monkeypatch.setattr(p0c, "run_segment_rollout", _fake_rollout)
+    res = p0c.run_macro_plan_search_game(
+        seed=8800001,
+        map_name="Pangaea.lua",
+        arm="macro_plan_search_reseed",
+        plan_arms=("w7_greedy", "macro_active_solvency"),
+        plan_strength=3.5,
+        horizon=55,
+        max_turns=110,
+        binary="/bin/false",
+        db_path="d",
+        lua_root="l",
+        lua_flags=[],
+        checkpoint="w.cvfc",
+        inner_workers=2,
+        commit_reseed=True,
+    )
+    assert res["ok"] is True
+    assert res["cp_leak"] == 0
+    assert res["plan_picks"] == ["macro_active_solvency", "macro_active_solvency"]
+    # Seg 0: 2 pass-1 calls (no load, reseed=False); Seg 1: 2 pass-1 calls (load=True, reseed=False) + 1 commit call (load=True, reseed=True)
+    reseed_calls = [c for c in calls if c["reseed"]]
+    assert len(reseed_calls) == 1
+    assert reseed_calls[0]["plan"] == "macro_active_solvency"
+    assert reseed_calls[0]["load"] is True

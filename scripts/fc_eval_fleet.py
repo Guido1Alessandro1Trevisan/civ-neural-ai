@@ -777,17 +777,21 @@ def _start_and_prepare_vm(
                     f"[fleet] {name} uploading verified binary {local_bin.name} -> {effective_binary} ({reason})...",
                     flush=True,
                 )
-                subprocess.run(
-                    [*_ssh_base(ip), f"mkdir -p {Path(effective_binary).parent}"],
-                    check=True,
-                    timeout=SSH_PREP_TIMEOUT_SEC,
-                )
-                _scp_to([local_bin], ip, effective_binary, timeout=SCP_TIMEOUT_SEC)
-                subprocess.run(
-                    [*_ssh_base(ip), f"chmod +x {effective_binary}"],
-                    check=True,
-                    timeout=SSH_PREP_TIMEOUT_SEC,
-                )
+                try:
+                    subprocess.run(
+                        [*_ssh_base(ip), f"mkdir -p {Path(effective_binary).parent}"],
+                        check=True,
+                        timeout=SSH_PREP_TIMEOUT_SEC,
+                    )
+                    _scp_to([local_bin], ip, effective_binary, timeout=SCP_TIMEOUT_SEC)
+                    subprocess.run(
+                        [*_ssh_base(ip), f"chmod +x {effective_binary}"],
+                        check=True,
+                        timeout=SSH_PREP_TIMEOUT_SEC,
+                    )
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+                    print(f"[fleet] {name} binary upload failed ({exc}); skipping VM.", flush=True)
+                    return {"name": name, "zone": zone, "ip": ip, "usable": False}
                 ssh_ready = True
                 break
             elif chk.returncode == 0:

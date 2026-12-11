@@ -165,3 +165,69 @@ def test_bug49_released_spare_vms_are_not_stopped_at_teardown() -> None:
         src = inspect.getsource(mod)
         assert "started = fleet.without_released_vms(started, spare)" in src, mod.__name__
         assert "claimed = fleet.without_released_vms(claimed, spare)" in src, mod.__name__
+
+
+def test_bug66_distill_unpack_world_rel_uses_stored_stride_not_bucket_len() -> None:
+    """Bug #66: train-distill passed (wrel_p, L, L) instead of (wrel_p, l_stored, L), scrambling
+    the 2-bit pairwise relation matrix on every L < l_stored row (87%+ of varlen batches)."""
+    import inspect
+    import numpy as np
+
+    torch = pytest.importorskip("torch")
+    l_stored, l_trim = 192, 64
+    mat = np.zeros((1, l_stored, l_stored), dtype=np.uint8)
+    for i in range(l_trim):
+        for j in range(l_trim):
+            mat[0, i, j] = (i * 3 + j) & 0x03
+    flat = mat.reshape(1, l_stored * l_stored)
+    packed = (
+        flat[:, 0::4]
+        | (flat[:, 1::4] << 2)
+        | (flat[:, 2::4] << 4)
+        | (flat[:, 3::4] << 6)
+    ).astype(np.uint8)
+    unpacked = ei.unpack_distill_world_rel(torch.from_numpy(packed), l_stored=l_stored, l_trim=l_trim)
+    assert tuple(unpacked.shape) == (1, l_trim, l_trim)
+    assert np.array_equal(unpacked.numpy(), mat[:, :l_trim, :l_trim])
+    # Source-level guard: run_train_distill must call unpack_distill_world_rel, never (wrel_p, L, L).
+    src = inspect.getsource(ei.run_train_distill)
+    assert "unpack_distill_world_rel(" in src
+    assert "_unpack_rel_2bit_varlen_gpu(wrel_p, L, L)" not in src
+
+
+def test_disagree_only_distill_loss_has_zero_grad_on_self_imitation_and_ties() -> None:
+    """Self-imitation (teacher == ref argmax or tie) must have zero gradient; disagreement gets CE."""
+    torch = pytest.importorskip("torch")
+    logits_ref = torch.tensor(
+        [
+            [2.0, 1.5, 0.0, -1e9],  # argmax=0, chosen=0 -> agree (KL=0, grad=0)
+            [1.0, 1.0, 0.0, -1e9],  # exact tie 0/1, chosen=1 -> agree (KL=0, grad=0)
+            [2.0, 0.5, 0.0, -1e9],  # argmax=0, chosen=1 -> disagree (CE > 0, non-zero grad)
+        ],
+        dtype=torch.float32,
+    )
+    logits_cur = logits_ref.clone().detach().requires_grad_(True)
+    chosen = torch.tensor([0, 1, 1], dtype=torch.long)
+    mask = torch.tensor([[True, True, True, False]] * 3)
+    loss_row, disagree = ei.compute_disagree_only_distill_loss(logits_cur, logits_ref, chosen, mask)
+    assert disagree.tolist() == [False, False, True]
+    assert abs(float(loss_row[0].item())) < 1e-6
+    assert abs(float(loss_row[1].item())) < 1e-6
+    assert float(loss_row[2].item()) > 1.0
+    loss_row.sum().backward()
+    assert torch.allclose(logits_cur.grad[0], torch.zeros(4), atol=1e-6)
+    assert torch.allclose(logits_cur.grad[1], torch.zeros(4), atol=1e-6)
+    assert float(logits_cur.grad[2, 1].item()) < -0.5  # pushes chosen=1 logit up
+
+
+def test_bug67_p1_student_binary_uses_remote_civ5_work_and_safe_vm_prep() -> None:
+    """Bug #67: default binary pointed at controller symlink /home/guido/civ/runs/bin and
+    uncaught SSH prep errors aborted the whole 20-VM eval."""
+    import inspect
+
+    import fc_p1_student_train_eval as p1
+
+    assert p1.DEFAULT_PINNED_BINARY.startswith("/home/guido/civ5-work/bin/")
+    src = inspect.getsource(p1.run_cpu_eval)
+    assert "_safe_start_vm" in src
+    assert "except Exception" in src

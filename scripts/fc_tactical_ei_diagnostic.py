@@ -570,6 +570,39 @@ def split_train_val_by_group(
     return train_d, val_d
 
 
+def unpack_distill_world_rel(wrel_p: Any, l_stored: int, l_trim: int) -> Any:
+    """Unpack 2-bit relation matrix using the stored stride `l_stored` before trimming to `l_trim` (Bug #66)."""
+    import fc_real_bnw_rl as rl_mod
+
+    return rl_mod._unpack_rel_2bit_varlen_gpu(wrel_p, l_src=int(l_stored), l_trim=int(l_trim))
+
+
+def compute_disagree_only_distill_loss(
+    logits_cur: Any,
+    logits_ref: Any,
+    chosen_idx: Any,
+    cand_mask: Any,
+    *,
+    tie_eps: float = 1e-4,
+    agree_kl_coef: float = 1.0,
+) -> Tuple[Any, Any]:
+    """Zero-perturbation distillation row loss: CE only where teacher disagrees with `ref`, forward KL where they agree."""
+    import torch
+    import torch.nn.functional as F
+
+    legal = cand_mask.to(dtype=torch.bool)
+    s_cur = logits_cur.float().masked_fill(~legal, -1e9)
+    s_ref = logits_ref.detach().float().masked_fill(~legal, -1e9)
+    lp_cur = F.log_softmax(s_cur, dim=-1)
+    ce_row = -lp_cur.gather(1, chosen_idx.unsqueeze(1)).squeeze(1)
+    kl_row = compute_masked_forward_kl(s_cur, s_ref, legal)
+    ref_ch = s_ref.gather(1, chosen_idx.unsqueeze(1)).squeeze(1)
+    ref_max = s_ref.max(dim=-1).values
+    is_agree = ref_ch >= (ref_max - float(tie_eps))
+    loss_row = torch.where(is_agree, float(agree_kl_coef) * kl_row, ce_row)
+    return loss_row, (~is_agree)
+
+
 def compute_masked_forward_kl(logits_cur: Any, logits_ref: Any, cand_mask: Any) -> Any:
     """NaN-safe FP32 forward KL(pi_ref || pi_cur) strictly over legal actions (`cand_mask`)."""
     import torch
@@ -717,12 +750,13 @@ def run_train_distill(args: argparse.Namespace) -> None:
         return batches
 
     def _forward_logits(net: Any, data: Dict[str, np.ndarray], idx: np.ndarray, L: int, map_w: int) -> torch.Tensor:
+        l_stored = int(data["world_feat"].shape[1])
         wf = torch.from_numpy(data["world_feat"][idx, :L].astype(np.float32, copy=False)).to(device)
         wt = torch.from_numpy(data["world_type"][idx, :L].astype(np.int64, copy=False)).to(device)
         wm = torch.from_numpy(data["world_mask"][idx, :L].astype(np.bool_, copy=False)).to(device)
         wqr = torch.from_numpy(data["world_hex_qr"][idx, :L].astype(np.int64, copy=False)).to(device)
         wrel_p = torch.from_numpy(data["world_rel_packed"][idx]).to(device)
-        wrel = rl_mod._unpack_rel_2bit_varlen_gpu(wrel_p, L, L)
+        wrel = unpack_distill_world_rel(wrel_p, l_stored=l_stored, l_trim=L)
         mp = torch.from_numpy(data["mem_prev"][idx].astype(np.float32, copy=False)).to(device)
         pp_np = data["plan_probs"][idx].astype(np.float32, copy=False)
         pp = torch.from_numpy(pp_np).to(device) if (np.isfinite(pp_np).all() and (pp_np.sum(axis=-1) > 0.5).any()) else None
@@ -804,6 +838,9 @@ def run_train_distill(args: argparse.Namespace) -> None:
     t_start = time.monotonic()
     global_step = 0
     last_kl = 0.0
+    disagree_only_ce = bool(getattr(args, "disagree_only_ce", False))
+    warmup_steps = max(0, int(getattr(args, "warmup_steps", 0) or 0))
+    agree_kl_coef = float(getattr(args, "agree_kl_coef", 1.0))
     for ep in range(1, max_epochs_loop + 1):
         model.train()
         batches = _bucket_indices(train_data, int(args.batch_size), rng)
@@ -815,20 +852,33 @@ def run_train_distill(args: argparse.Namespace) -> None:
         for L, mw, idx in batches:
             if max_steps > 0 and global_step >= max_steps:
                 break
-            frac = min(1.0, float(global_step) / max(1, total_steps_planned))
-            lr_now = float(args.lr) * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * frac)))
+            if warmup_steps > 0 and global_step < warmup_steps:
+                lr_now = float(args.lr) * (0.05 + 0.95 * float(global_step + 1) / float(warmup_steps))
+            else:
+                denom = max(1, total_steps_planned - warmup_steps)
+                frac = min(1.0, float(max(0, global_step - warmup_steps)) / float(denom))
+                lr_now = float(args.lr) * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * frac)))
             for pg in opt.param_groups:
                 pg["lr"] = lr_now
 
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
                 logits = _forward_logits(model, train_data, idx, L, mw).float()
+                logits_ref_e = None
+                if disagree_only_ce:
+                    with torch.no_grad():
+                        logits_ref_e = _forward_logits(ref_model, train_data, idx, L, mw).float()
             cm = torch.from_numpy(train_data["cand_mask"][idx].astype(np.bool_, copy=False)).to(device)
             logits = logits.masked_fill(~cm, -1e9)
             ch = torch.from_numpy(train_data["chosen_idx"][idx].astype(np.int64, copy=False)).to(device)
             sid = torch.from_numpy(train_data["sub_id"][idx].astype(np.int64, copy=False)).to(device)
-            lp = F.log_softmax(logits, dim=-1)
-            ce_row = -lp.gather(1, ch.unsqueeze(1)).squeeze(1)
+            if disagree_only_ce and logits_ref_e is not None:
+                ce_row, _disagree_mask = compute_disagree_only_distill_loss(
+                    logits, logits_ref_e, ch, cm, agree_kl_coef=agree_kl_coef
+                )
+            else:
+                lp = F.log_softmax(logits, dim=-1)
+                ce_row = -lp.gather(1, ch.unsqueeze(1)).squeeze(1)
             w_row = torch.ones_like(ce_row)
             if tact_w != 1.0:
                 is_tact = (sid == 11) | (sid == 4) | (sid == 1) | (sid == 3)
@@ -1033,6 +1083,9 @@ def main() -> None:
     ap.add_argument("--val-frac", type=float, default=0.0)
     ap.add_argument("--tiny-overfit-n", type=int, default=0)
     ap.add_argument("--only-sub-ids", default="")
+    ap.add_argument("--disagree-only-ce", action="store_true", help="Use forward KL(pi_ref||pi_cur) on agreement rows and CE only on teacher-disagreement rows")
+    ap.add_argument("--agree-kl-coef", type=float, default=1.0)
+    ap.add_argument("--warmup-steps", type=int, default=0)
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
