@@ -52,6 +52,8 @@ LOCAL_BIN_DIR = REPO_ROOT / "runs/bin"
 LOCAL_V25_3_BIN = LOCAL_BIN_DIR / "civ5-headless-fc-pure-v25_3-avx2"
 LOCAL_V26_BIN = LOCAL_BIN_DIR / "civ5-headless-fc-pure-v26_varlen-avx2"
 S22_PI0001_CVFC = REPO_ROOT / "runs/online_rl/s22_v25_2_fixed_ppo_clean/checkpoints/pi_0001.cvfc"
+V1_GATE0_SAVE = REPO_ROOT / "runs/scenario_banks/w13_siege_bank_v1/saves/siege_king_continents_s8500004_t92.Civ5Save"
+SAVE_FORK_HOST_DIFF = REPO_ROOT / "cpp/patches/save_fork_host.diff"
 OUT_DIR = REPO_ROOT / "runs/v26_varlen_gate0"
 
 PAIRED_SEEDS: List[Tuple[int, str, str, int]] = [
@@ -278,6 +280,121 @@ def missing_host_save_markers(binary_bytes: bytes) -> List[str]:
     return [m.decode() for m in HOST_SAVE_MARKERS if m not in binary_bytes]
 
 
+def _ensure_host_fcst_patch_script() -> str:
+    """Return plain (non-f-string) Python code to idempotently patch host/main.cpp with FCST v1/v2 save/load/reseed."""
+    return r'''
+import re as _re
+host_mains = [p for p in src.rglob("main.cpp") if p.parent.name == "host"]
+assert host_mains, "Missing host/main.cpp in src-v23-deb12"
+host_main = host_mains[0]
+hm_txt = host_main.read_text(encoding="utf-8", errors="ignore")
+
+if "CivFullControlPlayer.h" not in hm_txt:
+    inc_anchor = 'extern "C" ICvGameContext1* DllGetGameContext();'
+    if inc_anchor in hm_txt:
+        hm_txt = hm_txt.replace(inc_anchor, inc_anchor + '\n#include "CivFullControlPlayer.h"', 1)
+    else:
+        hm_txt = '#include "CivFullControlPlayer.h"\n' + hm_txt
+
+if "restored PureCivFormer Full-Control state" not in hm_txt:
+    load_anchor = "stream_aligned = (cursor == total_bytes);"
+    if hm_txt.count(load_anchor) >= 2:
+        first_pos = hm_txt.index(load_anchor)
+        second_pos = hm_txt.index(load_anchor, first_pos + len(load_anchor))
+        fcst_load_block = (
+            '            size_t fcst_rem = (cursor <= total_bytes) ? (total_bytes - cursor) : 0;\n'
+            '            if (CivFC::IsFullControlSaveBlobSize(fcst_rem) &&\n'
+            '                std::memcmp(buf.data() + cursor, "FCST", 4) == 0) {\n'
+            '                if (CivFC::LoadFullControlStateBytes(buf.data() + cursor, fcst_rem)) {\n'
+            '                    cursor += fcst_rem;\n'
+            '                    std::fprintf(stderr, "[headless] restored PureCivFormer Full-Control state (FCST, %zu bytes)\\n", fcst_rem);\n'
+            '                }\n'
+            '            }\n'
+            '            '
+        )
+        hm_txt = hm_txt[:second_pos] + fcst_load_block + hm_txt[second_pos:]
+    else:
+        m_blk = _re.search(
+            r'bool stream_aligned = \((?:remaining == 0|bytes_used == total_bytes)\);.*?if \(!stream_aligned\)',
+            hm_txt,
+            flags=_re.S,
+        )
+        if m_blk:
+            new_blk = (
+                'size_t cursor = bytes_used;\n'
+                '        bool stream_aligned = (cursor == total_bytes);\n'
+                '        if (cursor < total_bytes) {\n'
+                '            size_t rem = total_bytes - cursor;\n'
+                '            if (rem >= 4 && std::memcmp(buf.data() + cursor, "NNST", 4) == 0) {\n'
+                '#ifdef CIV5_HOST_HAS_MAJOR_NN\n'
+                '                if (rem >= sizeof(CivNN::Policy::PlanStateBlob) &&\n'
+                '                    CivNN::Policy::Instance().LoadPlanStateBytes(buf.data() + cursor, sizeof(CivNN::Policy::PlanStateBlob))) {\n'
+                '                    cursor += sizeof(CivNN::Policy::PlanStateBlob);\n'
+                '                    std::fprintf(stderr, "[headless] restored CivNN GRU plan state (NNST, %zu bytes)\\n", sizeof(CivNN::Policy::PlanStateBlob));\n'
+                '                }\n'
+                '#else\n'
+                '                size_t fcst_pos = total_bytes;\n'
+                '                for (size_t off = cursor + 4; off + 4 <= total_bytes; ++off) {\n'
+                '                    if (std::memcmp(buf.data() + off, "FCST", 4) == 0 && CivFC::IsFullControlSaveBlobSize(total_bytes - off)) {\n'
+                '                        fcst_pos = off; break;\n'
+                '                    }\n'
+                '                }\n'
+                '                cursor = fcst_pos;\n'
+                '#endif\n'
+                '            }\n'
+                '            rem = (cursor <= total_bytes) ? (total_bytes - cursor) : 0;\n'
+                '            if (CivFC::IsFullControlSaveBlobSize(rem) && std::memcmp(buf.data() + cursor, "FCST", 4) == 0) {\n'
+                '                if (CivFC::LoadFullControlStateBytes(buf.data() + cursor, rem)) {\n'
+                '                    cursor += rem;\n'
+                '                    std::fprintf(stderr, "[headless] restored PureCivFormer Full-Control state (FCST, %zu bytes)\\n", rem);\n'
+                '                }\n'
+                '            }\n'
+                '            stream_aligned = (cursor == total_bytes);\n'
+                '        }\n'
+                '        if (!stream_aligned)'
+            )
+            hm_txt = hm_txt[:m_blk.start()] + new_blk + hm_txt[m_blk.end():]
+
+if "CivFC::IsFullControlSaveBlobSize" not in hm_txt and "sizeof(CivFC::FullControlSaveStateBlob)" in hm_txt:
+    hm_txt = hm_txt.replace("total_bytes - off == sizeof(CivFC::FullControlSaveStateBlob)", "CivFC::IsFullControlSaveBlobSize(total_bytes - off)")
+    hm_txt = hm_txt.replace("if (rem == sizeof(CivFC::FullControlSaveStateBlob) &&", "if (CivFC::IsFullControlSaveBlobSize(rem) &&")
+    hm_txt = hm_txt.replace("CivFC::LoadFullControlStateBytes(buf.data() + cursor, sizeof(CivFC::FullControlSaveStateBlob))", "CivFC::LoadFullControlStateBytes(buf.data() + cursor, rem)")
+    hm_txt = hm_txt.replace("cursor += sizeof(CivFC::FullControlSaveStateBlob);", "cursor += rem;")
+
+if "ReseedFullControlAfterLoad" not in hm_txt:
+    reseed_anchor = "[headless] loaded snapshot %s at turn %d (reseeded=%u"
+    if reseed_anchor in hm_txt:
+        rp = hm_txt.index(reseed_anchor)
+        line_start = hm_txt.rfind("\n", 0, rp) + 1
+        hm_txt = hm_txt[:line_start] + "            CivFC::ReseedFullControlAfterLoad(nn_seed);\n" + hm_txt[line_start:]
+
+if "SaveFullControlState" not in hm_txt:
+    save_anchor = "[headless] saved snapshot %s at turn %d"
+    if save_anchor in hm_txt:
+        sp = hm_txt.index(save_anchor)
+        ok_pos = hm_txt.rfind("if (!ok)", max(0, sp - 400), sp)
+        if ok_pos != -1:
+            fcst_save_block = (
+                "if (ok) {\n"
+                "                    CivFC::FullControlSaveStateBlob fc_blob;\n"
+                "                    CivFC::SaveFullControlState(fc_blob);\n"
+                "                    ok = (std::fwrite(&fc_blob, 1, sizeof(fc_blob), sf) == sizeof(fc_blob));\n"
+                "                }\n"
+                "                "
+            )
+            hm_txt = hm_txt[:ok_pos] + fcst_save_block + hm_txt[ok_pos:]
+
+host_main.write_text(hm_txt, encoding="utf-8")
+if "restored PureCivFormer Full-Control state" not in hm_txt:
+    for idx_l, ln in enumerate(hm_txt.splitlines(), 1):
+        if any(k in ln for k in ("NNST", "stream_aligned", "reseeded=", "saved snapshot", "LoadPlanStateBytes")):
+            print(f"[host_diag] L{idx_l}: {ln}")
+assert "restored PureCivFormer Full-Control state" in hm_txt and "SaveFullControlState" in hm_txt and "ReseedFullControlAfterLoad" in hm_txt, (
+    f"host/main.cpp ({host_main}) still lacks FCST save/load/reseed code"
+)
+'''
+
+
 def build_and_verify(
     ip: str,
     vm: str,
@@ -313,6 +430,11 @@ def build_and_verify(
     )
     fleet._scp_to(list(policy_headers.values()), ip, "/tmp/v26_varlen_stg/")
     fleet._scp_to([S22_PI0001_CVFC], ip, "/tmp/v26_varlen_stg/weights/")
+    if SAVE_FORK_HOST_DIFF.is_file():
+        fleet._scp_to([SAVE_FORK_HOST_DIFF], ip, "/tmp/v26_varlen_stg/")
+    has_v1_save = V1_GATE0_SAVE.is_file()
+    if has_v1_save:
+        fleet._scp_to([V1_GATE0_SAVE], ip, "/tmp/v26_varlen_stg/")
 
     # Ensure v25_3 baseline binary exists on build VM
     ref_v25_3_sha = sha256_file(LOCAL_V25_3_BIN)
@@ -361,6 +483,9 @@ for hname, want_sha in {header_shas!r}.items():
             if hname == "CivFullControlEmpire.h":
                 emp_synced.append(str(p))
         assert hashlib.sha256(p.read_bytes()).hexdigest() == want_sha, f"SHA mismatch after syncing {{hname}}"
+
+# Ensure host/main.cpp carries FCST v1/v2 save/load + --reseed code (Bug #53 permanent fix)
+""" + _ensure_host_fcst_patch_script() + f"""
 
 # Ensure CvPlayerAI::AI_conquerCity invokes CivFC::RunFullControlConquerCity when full control is active
 player_ai_cpp = src / "cpd/CvGameCoreDLL_Expansion2/CvPlayerAI.cpp"
@@ -442,9 +567,13 @@ print("JSON_BUILD_META:" + json.dumps({{
         "predates cpp/patches/save_fork_host.diff, so this binary cannot restore .Civ5Save scenario banks. "
         "Apply the host patch on the build VM (or build on a VM that has it) and rebuild."
     )
-    if target_local_bin != LOCAL_V26_BIN:
-        LOCAL_BIN_DIR.mkdir(parents=True, exist_ok=True)
-        import shutil as _shutil
+    LOCAL_BIN_DIR.mkdir(parents=True, exist_ok=True)
+    import shutil as _shutil
+    staged_run_bin = LOCAL_BIN_DIR / target_local_bin.name
+    if staged_run_bin.resolve() != target_local_bin.resolve():
+        _shutil.copyfile(target_local_bin, staged_run_bin)
+        staged_run_bin.chmod(0o755)
+    if out_bin is None and target_local_bin != LOCAL_V26_BIN:
         _shutil.copyfile(target_local_bin, LOCAL_V26_BIN)
         LOCAL_V26_BIN.chmod(0o755)
 
@@ -808,11 +937,60 @@ for arm in ("v25_3", "v26_off", "v26_on", "v26_space_conv_on"):
         "per_seed": [{{k: r[k] for k in ("seed", "map", "rc", "cp_leak", "wall_s", "max_turn", "ms_per_turn", "fct1_bytes")}} for r in ar],
     }}
 
+# 5. HARD P0 ASSERT (Bug #50 + #53 + #54): live FCST v1 .Civ5Save load + --reseed verification!
+v1_save_test = {{"skipped": True}}
+v1_save_path = Path("/tmp/v26_varlen_stg/siege_king_continents_s8500004_t92.Civ5Save")
+if v1_save_path.is_file():
+    v1_results = []
+    for tag_s, seed_s, use_reseed in [("v1_load_det", 8500004, False), ("v1_load_reseed", 999999, True)]:
+        gdir = OUT / tag_s
+        gdir.mkdir(parents=True, exist_ok=True)
+        db_dst = gdir / "equal.db"
+        shutil.copyfile(work / "data" / "equal.db", db_dst)
+        cmd_s = [
+            {remote_v26!r}, "--db", str(db_dst), "--text-db", "", "--logs", "", *lf,
+            "--map", "Continents.lua", "--size", "WORLDSIZE_SMALL", "--speed", "GAMESPEED_QUICK",
+            "--handicap", "HANDICAP_PRINCE", "--players", "6", "--turns", "2", "--seed", str(seed_s),
+            "--summary", str(gdir / "summary.csv"), "--events", str(gdir / "events.csv"), "--wars", str(gdir / "wars.csv"),
+            "--load-save", str(v1_save_path),
+        ]
+        if use_reseed:
+            cmd_s.append("--reseed")
+        env_s = {{k: v for k, v in os.environ.items() if not k.startswith("CIV5_")}}
+        env_s.update({{
+            "CIV5_FULL_CONTROL_MASK": "1",
+            "CIV5_FC_WEIGHTS": {weights_remote!r},
+            "CIV5_FC_FEAT_SCHEMA": "2",
+            "CIV5_FC_TEMP": "0.000",
+            "CIV5_FC_AUDIT_PATH": str(gdir / "audit.json"),
+            "CIV5_FC_V23_INTERFACE": "1",
+            "CIV5_FC_V24_PLAN_PERSIST": "1",
+            "CIV5_FC_V24_PLAN_EMA": "0.15",
+            "CIV5_FC_V24_RIVAL_OBS": "1",
+            "CIV5_FC_V25_NAVAL_ECON": "1",
+            "CIV5_FC_VARLEN_WORLD": "1",
+            "CIV5_FC_V26_SPACE_CONV": "1",
+            "CIV5_VARIANT_MASK": "1",
+            "CIV5_NN_OPPONENT_HANDICAP": "HANDICAP_KING",
+            "CIV5_NN_OPPONENT_HANDICAP_PCT": "100",
+            "OMP_NUM_THREADS": "1",
+        }})
+        rr = subprocess.run(cmd_s, env=env_s, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+        db_dst.unlink(missing_ok=True)
+        restored = "restored PureCivFormer Full-Control state" in (rr.stderr or "")
+        reseeded_ok = (not use_reseed) or (f"reseeded={{seed_s}}" in (rr.stderr or ""))
+        assert rr.returncode == 0 and restored and reseeded_ok, (
+            f"Gate 0 v1 save load FAILED ({{tag_s}}): rc={{rr.returncode}} restored={{restored}} reseeded_ok={{reseeded_ok}} stderr={{(rr.stderr or '')[-800:]}}"
+        )
+        v1_results.append({{"tag": tag_s, "rc": rr.returncode, "restored": restored, "reseeded_ok": reseeded_ok}})
+    v1_save_test = {{"skipped": False, "passed": True, "runs": v1_results}}
+
 print("JSON_GATE0:" + json.dumps({{
     "all_rc0": True,
     "cp_leak_total": 0,
     "mask0_vanilla_parity": parity_mask0,
     "v25_3_vs_v26_off_parity": parity_v25,
+    "v1_save_load_and_reseed": v1_save_test,
     "fct1_stats_v26_off": stats_off,
     "fct1_stats_v26_on": stats_on,
     "parity_samples_exported": dict(sorted(seen_per_b.items())),
@@ -902,8 +1080,14 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Build & Gate-0 verify v26_varlen binary")
     ap.add_argument("--vm", default=None, help="Explicit build VM name (default: auto-pick unclaimed Debian-12 VM)")
     ap.add_argument("--zone", default=None, help="Explicit GCP zone for --vm")
-    ap.add_argument("--staged-dir", default=None, help="Optional directory containing staged CivFullControlNet.h")
+    ap.add_argument("--staged-dir", default=None, help="Optional directory containing staged CivFullControl*.h")
     ap.add_argument("--out-bin", default=None, help="Optional destination path for the built binary")
+    ap.add_argument(
+        "--extra-build",
+        action="append",
+        default=[],
+        help="Optional additional STAGED_DIR:OUT_BIN:ALLOW_LEGACY_DIFF (0/1) to build on the same warm VM before teardown.",
+    )
     ap.add_argument(
         "--allow-intended-legacy-diff",
         action="store_true",
@@ -924,6 +1108,21 @@ def main() -> int:
             out_bin=Path(args.out_bin) if args.out_bin else None,
             require_legacy_exact=not bool(args.allow_intended_legacy_diff),
         )
+        for spec in (args.extra_build or []):
+            parts = spec.split(":")
+            if len(parts) < 2:
+                raise ValueError(f"Invalid --extra-build spec (expected STAGED_DIR:OUT_BIN[:ALLOW_DIFF]): {spec}")
+            ex_stg = Path(parts[0]) if parts[0] else None
+            ex_out = Path(parts[1])
+            ex_allow = (parts[2] == "1") if len(parts) >= 3 else bool(args.allow_intended_legacy_diff)
+            print(f"[v26_varlen] Warm extra build: staged={ex_stg} -> out={ex_out} (allow_legacy_diff={ex_allow})", flush=True)
+            build_and_verify(
+                ip,
+                vm,
+                staged_dir=ex_stg,
+                out_bin=ex_out,
+                require_legacy_exact=not ex_allow,
+            )
         return 0
     finally:
         try:

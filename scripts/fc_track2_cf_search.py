@@ -256,6 +256,7 @@ def run_one_rollout_custom(
     turns: int,
     load_save: Path,
     replay_line: Optional[str] = None,
+    reseed: bool = False,
     record_bc: bool = False,
     record_fct1: bool = False,
     timeout_sec: float = 180.0,
@@ -305,6 +306,8 @@ def run_one_rollout_custom(
             "--wars", str(wars),
             "--load-save", str(load_save),
         ]
+        if reseed:
+            cmd.append("--reseed")
         try:
             proc = subprocess.run(cmd, env=run_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout_sec)
             rc = int(proc.returncode)
@@ -355,7 +358,7 @@ def run_one_rollout_custom(
             "seed": int(seed),
             "map": str(map_name),
             "end_turn": end_turn,
-            "official_win": bool(s_info.get("official_win", False)),
+            "official_win": h10.seat_official_win(e_info, s_info, seat=0)[0],
             "cap_lost": cap_lost,
             "cap_loss_turn": cl_turn,
             "cities_lost": cities_lost,
@@ -661,12 +664,14 @@ def run_worker(args: argparse.Namespace) -> None:
                     rt_ch = run_one_rollout_custom(
                         env=rt_env, seed=rt_seed, map_name=str(dr["ent"]["map"]), binary=args.binary,
                         db_path=args.db_path, lua_flags=lua_flags, turns=int(args.cf_horizon),
-                        load_save=save_p, replay_line=build_replay_command_line(dec, ch), timeout_sec=120.0,
+                        load_save=save_p, replay_line=build_replay_command_line(dec, ch),
+                        reseed=True, timeout_sec=120.0,
                     )
                     rt_best = run_one_rollout_custom(
                         env=rt_env, seed=rt_seed, map_name=str(dr["ent"]["map"]), binary=args.binary,
                         db_path=args.db_path, lua_flags=lua_flags, turns=int(args.cf_horizon),
-                        load_save=save_p, replay_line=build_replay_command_line(dec, int(best_ci)), timeout_sec=120.0,
+                        load_save=save_p, replay_line=build_replay_command_line(dec, int(best_ci)),
+                        reseed=True, timeout_sec=120.0,
                     )
                     if rt_ch.get("ok") and rt_best.get("ok") and int(rt_ch.get("cp_leak", 1)) == 0 and int(rt_best.get("cp_leak", 1)) == 0:
                         s_ch = compute_cf_branch_score(rt_ch, cand_tag=str(dec["candidates"][ch].get("tag", "")))
@@ -783,6 +788,15 @@ def summarize_track2(out_dir: Path) -> Dict[str, Any]:
         if n == 0:
             return {"n": 0}
         imp = [d for d in ds if d.get("strict_improved")]
+        rt_tested = [d for d in ds if d.get("retest_confirmed") is not None]
+        rt_conf = [d for d in rt_tested if d.get("retest_confirmed") is True]
+        rt_rej = [d for d in rt_tested if d.get("retest_confirmed") is False]
+        rt_eq = [
+            d for d in rt_tested
+            if d.get("retest_delta") is not None and abs(float(d["retest_delta"]) - float(d["delta_score"])) < 1e-6
+        ]
+        rt_deltas = [float(d["retest_delta"]) for d in rt_tested if d.get("retest_delta") is not None]
+        disband_winners = sum(1 for d in imp if is_disband_candidate_tag(str(d.get("best_tag", ""))))
         return {
             "n_decisions": n,
             "n_seeds": len({int(d["seed"]) for d in ds}),
@@ -790,6 +804,12 @@ def summarize_track2(out_dir: Path) -> Dict[str, Any]:
             "action_sensitive_pct": round(100.0 * sum(1 for d in ds if d.get("any_diff")) / n, 1),
             "strict_improved_n": len(imp),
             "strict_improved_pct": round(100.0 * len(imp) / n, 1),
+            "retest_tested_n": len(rt_tested),
+            "retest_confirmed_n": len(rt_conf),
+            "retest_rejected_n": len(rt_rej),
+            "retest_exact_eq_n": len(rt_eq),
+            "retest_mean_delta": round(float(np.mean(rt_deltas)), 3) if rt_deltas else None,
+            "disband_winners_n": disband_winners,
             "mean_delta_score_all": round(float(np.mean([float(d["delta_score"]) for d in ds])), 3),
             "mean_delta_net_kd_all": round(float(np.mean([int(d["delta_net_kd"]) for d in ds])), 3),
             "mean_delta_net_kd_improved": round(float(np.mean([int(d["delta_net_kd"]) for d in imp])), 2) if imp else 0.0,

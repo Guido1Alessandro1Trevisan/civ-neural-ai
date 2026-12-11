@@ -164,6 +164,23 @@ def first_capital_loss_turn(events_csv: Path, *, seat: int = 0) -> Optional[int]
     return first
 
 
+def seat_official_win(e_info: Mapping[str, Any], s_info: Mapping[str, Any], *, seat: int = 0) -> Tuple[bool, int]:
+    """(official_win, winner) for `seat`, mirroring `fc_eval.run_one_game` (Bug #55).
+
+    `fc_eval.parse_events_csv` never emits an `official_win` key; it reports `official_ended` + `winner`.
+    Reading `e_info["official_win"]` therefore scored every game as a non-win.
+    """
+    ended = bool(e_info.get("official_ended", False))
+    w_raw = e_info.get("winner", -1)
+    winner = -1 if w_raw is None else int(w_raw)
+    sw_raw = s_info.get("summary_winner", -1)
+    summary_winner = -1 if sw_raw is None else int(sw_raw)
+    if not ended and summary_winner >= 0:
+        ended = True
+        winner = summary_winner
+    return bool(ended and winner == int(seat)), int(winner)
+
+
 def extract_space_and_science(s_info: Mapping[str, Any], e_info: Mapping[str, Any]) -> Tuple[bool, int, float]:
     """(apollo_done, ss_parts_added, t200_science) using the real `fc_eval` parser keys.
 
@@ -295,7 +312,7 @@ def run_one_rollout(
             cap_lost = True
         cap_loss_turn = first_capital_loss_turn(ev, seat=0)
         end_turn = int(s_info.get("end_turn", 0) or 0)
-        official_win = bool(e_info.get("official_win", False))
+        official_win, winner = seat_official_win(e_info, s_info, seat=0)
         victory_type = str(e_info.get("victory_type", "") or "")
         bankrupt_turns = int(s_info.get("bankrupt_turns", 0) or 0)
         apollo, ss_parts_added, t200_sci = extract_space_and_science(s_info, e_info)
@@ -341,6 +358,7 @@ def run_one_rollout(
             "rep": int(rep),
             "end_turn": end_turn,
             "official_win": official_win,
+            "winner": winner,
             "victory_type": victory_type,
             "cap_lost": cap_lost,
             "cap_loss_turn": cap_loss_turn,

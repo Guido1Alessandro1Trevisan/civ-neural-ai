@@ -1,0 +1,755 @@
+#!/usr/bin/env python3
+"""P0.3 Full-Game Teacher Ceiling Diagnostics (Hybrid Subsystems & Pure-Neural Receding-Horizon FoW Search).
+
+Two independent, pre-registered P0.3 experiments on matched Turn-0 King seeds (8600001..8600036,
+strict HANDICAP_PRINCE neural seat vs HANDICAP_KING opponents):
+
+  1. `--exp hybrid-subs` (uses Wave-13-bit-exact + Bug #51 subsystem-delegation binary):
+       - `w7_greedy` (6-seed parity check vs Wave 13 6d7a0e5c88b5)
+       - `w7_builtin_prod_buy` (`w7pi05` + built-in city production & purchase)
+       - `w7_builtin_res_cit` (`w7pi05` + built-in research & citizens)
+       - `w7_builtin_macro` (`w7pi05` + built-in prod, purchase, research & citizens)
+       - `w7_builtin_war_pkg` (`w7pi05` + built-in TacticalAI + built-in prod & purchase)
+     Measures whether delegating macro/production/combat subsystems from Turn 0 breaks 0/36 King wins
+     while retaining w7pi05's Space funnel, directly paired against H10 `w7_greedy` / `tact_sub` / `builtin_ai`.
+
+  2. `--exp receding-search` (uses Wave 13 pinned binary 6d7a0e5c88b5, 100% pure-neural, cp_leak=0):
+       - `receding_fow_k6` on 18 matched Turn-0 King seeds (6 Pangaea / 6 Continents / 6 Archipelago):
+         Every H=25 turns from T0 -> T330, expands K=6 FoW-legal `w7pi05` continuations
+         (cand 0 = greedy T=0.0, cand 1..5 = stochastic T in [0.25, 0.25, 0.35, 0.35, 0.45]),
+         scores each 25T endpoint using ONLY player-visible FoW empire state (survival, cities,
+         pop, science, prod, military strength, net K/D, Apollo/SS, bankruptcy, unhappiness),
+         and commits the winning `.Civ5Save` as the next segment's starting state.
+       - `receding_greedy_k1_ctrl` on 3 seeds (1P/1C/1A) verifying segmented save/load continuity.
+     Directly measures the pure-neural search-assisted teacher ceiling on full King games before
+     investing in P1 DAgger distillation.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+for _p in (str(REPO_ROOT / "scripts"), str(REPO_ROOT / "src")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import fc_eval  # noqa: E402
+import fc_eval_fleet as fleet  # noqa: E402
+import fc_h10_teacher_diagnostic as h10  # noqa: E402
+import fc_online_actor_worker as worker_mod  # noqa: E402
+import fc_tactical_ei_diagnostic as ei  # noqa: E402
+import fc_track2_cf_search as t2  # noqa: E402
+
+SUBMASK_ALL_NEURAL = 0x7FFF
+SUBMASK_NO_PROD_BUY = SUBMASK_ALL_NEURAL & ~((1 << 1) | (1 << 3))
+SUBMASK_NO_RES_CIT = SUBMASK_ALL_NEURAL & ~((1 << 0) | (1 << 2))
+SUBMASK_NO_MACRO = SUBMASK_ALL_NEURAL & ~((1 << 0) | (1 << 1) | (1 << 2) | (1 << 3))
+
+HYBRID_ARMS = (
+    "w7_builtin_prod_buy",
+    "w7_builtin_res_cit",
+    "w7_builtin_macro",
+    "w7_builtin_war_pkg",
+)
+
+DEFAULT_HYBRID_SEEDS_PER_MAP = 12  # 36 Turn-0 King seeds: 8600001..8600036
+DEFAULT_SEARCH_SEEDS_PER_MAP = 6   # 18 Turn-0 King seeds (6P/6C/6A)
+DEFAULT_SEARCH_TEMPS = (0.0, 0.25, 0.25, 0.35, 0.35, 0.45)
+
+
+def make_matched_king_seeds(per_map: int, *, seed_base: int = 8600001) -> List[Tuple[int, str]]:
+    """Return balanced (seed, map) pairs matching H10's exact 8600001..8600036 mapping."""
+    maps = ("Pangaea.lua", "Continents.lua", "Archipelago.lua")
+    out: List[Tuple[int, str]] = []
+    for i in range(int(per_map) * len(maps)):
+        out.append((int(seed_base) + i, maps[i % len(maps)]))
+    return out
+
+
+def build_hybrid_arm_env(
+    arm: str,
+    *,
+    engine_profile: str,
+    db_path: str,
+    lua_path: str,
+    checkpoint: str,
+    audit_path: str,
+    seed: int,
+) -> Dict[str, str]:
+    base_arm = "tact_sub" if arm == "w7_builtin_war_pkg" else "w7_greedy"
+    env = h10.build_arm_env(
+        base_arm,
+        engine_profile=engine_profile,
+        db_path=db_path,
+        lua_path=lua_path,
+        checkpoint=checkpoint,
+        audit_path=audit_path,
+        seed=seed,
+        temp=0.0,
+        rep=0,
+        opp_handicap="HANDICAP_KING",
+    )
+    if arm == "w7_greedy":
+        env["CIV5_FC_SUBSYSTEM_MASK"] = hex(SUBMASK_ALL_NEURAL)
+    elif arm == "w7_builtin_prod_buy":
+        env["CIV5_FULL_CONTROL_STRICT"] = "0"
+        env["CIV5_FC_SUBSYSTEM_MASK"] = hex(SUBMASK_NO_PROD_BUY)
+    elif arm == "w7_builtin_res_cit":
+        env["CIV5_FULL_CONTROL_STRICT"] = "0"
+        env["CIV5_FC_SUBSYSTEM_MASK"] = hex(SUBMASK_NO_RES_CIT)
+    elif arm == "w7_builtin_macro":
+        env["CIV5_FULL_CONTROL_STRICT"] = "0"
+        env["CIV5_FC_SUBSYSTEM_MASK"] = hex(SUBMASK_NO_MACRO)
+    elif arm == "w7_builtin_war_pkg":
+        env["CIV5_FULL_CONTROL_STRICT"] = "0"
+        env["CIV5_FC_SUBSYSTEM_MASK"] = hex(SUBMASK_NO_PROD_BUY)
+    else:
+        raise ValueError(f"Unknown hybrid arm: {arm}")
+    return env
+
+
+def compute_fow_horizon_score(row: Mapping[str, Any]) -> float:
+    """Strictly FoW-legal player-visible empire value at a 25T receding-horizon checkpoint.
+
+    Uses ONLY Seat-0's own observable state (win/loss, capital/city integrity, own cities/pop/sci/prod,
+    own military strength/units, own combat kills/losses, own Apollo/SS, own bankruptcy/unhappiness).
+    Zero hidden rival state.
+    """
+    if not row.get("ok") or int(row.get("cp_leak", 1)) != 0:
+        return -1e9
+    score = 0.0
+    if row.get("official_win"):
+        score += 1000.0
+    if row.get("dead"):
+        score -= 500.0
+    if row.get("cap_lost"):
+        score -= 200.0
+    score -= 30.0 * float(row.get("cities_lost", 0) or 0)
+    score += 2.0 * float(row.get("term_cities", 0) or 0)
+    score += 0.35 * float(row.get("term_pop", 0) or 0)
+    score += 0.12 * float(row.get("term_sci", 0) or 0)
+    score += 0.08 * float(row.get("term_prod", 0) or 0)
+    score += 1.5 * float(row.get("net_kd", 0) or 0)
+    score += 0.6 * float(row.get("term_mil_units", 0) or 0)
+    score += 0.01 * float(row.get("term_mil_str", 0) or 0)
+    score += 15.0 * float(row.get("apollo", 0) or 0)
+    score += 12.0 * float(row.get("ss_parts_added", 0) or 0)
+    score -= 0.5 * float(row.get("bankrupt_turns", 0) or 0)
+    score -= 0.15 * float(row.get("unhappy_turns", 0) or 0)
+    return round(float(score), 4)
+
+
+def run_segment_rollout(
+    *,
+    env: Dict[str, str],
+    seed: int,
+    map_name: str,
+    binary: str,
+    db_path: str,
+    lua_flags: Sequence[str],
+    turns: int,
+    load_save: Optional[Path] = None,
+    save_turn: int = -1,
+    save_out: Optional[Path] = None,
+    timeout_sec: float = 180.0,
+) -> Dict[str, Any]:
+    t0 = time.monotonic()
+    shm_root = Path("/dev/shm") if Path("/dev/shm").is_dir() else Path(tempfile.gettempdir())
+    gdir = shm_root / f"fc_p0s_{os.getpid()}_s{seed}_{uuid.uuid4().hex[:10]}"
+    shutil.rmtree(gdir, ignore_errors=True)
+    gdir.mkdir(parents=True, exist_ok=True)
+    try:
+        db_l = gdir / "equal.db"
+        shutil.copyfile(db_path, db_l)
+        sc = gdir / "summary.csv"
+        ev = gdir / "events.csv"
+        wars = gdir / "wars.csv"
+        aud = gdir / "audit.json"
+
+        run_env = dict(env)
+        run_env["CIV5_DB_PATH"] = str(db_l)
+        run_env["CIV5_FC_AUDIT_PATH"] = str(aud)
+
+        cmd = [
+            binary,
+            "--db", str(db_l),
+            "--text-db", "",
+            "--logs", "",
+            *lua_flags,
+            "--map", str(map_name),
+            "--size", "WORLDSIZE_SMALL",
+            "--speed", "GAMESPEED_QUICK",
+            "--handicap", "HANDICAP_PRINCE",
+            "--players", "6",
+            "--turns", str(int(turns)),
+            "--seed", str(int(seed)),
+            "--summary", str(sc),
+            "--events", str(ev),
+            "--wars", str(wars),
+        ]
+        if save_turn >= 0 and save_out is not None:
+            cmd.extend(["--save-turn", str(int(save_turn)), "--save-out", str(save_out)])
+        if load_save is not None:
+            cmd.extend(["--load-save", str(load_save)])
+
+        try:
+            proc = subprocess.run(cmd, env=run_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout_sec)
+            rc = int(proc.returncode)
+            stdout_tail = (proc.stdout or "")[-400:]
+        except subprocess.TimeoutExpired:
+            rc = 124
+            stdout_tail = ""
+
+        aud_info = fc_eval.parse_audit_json(aud, stdout_text=stdout_tail, seat=0)
+        cp_leak = int(aud_info.get("cp_leak", 0)) if aud.is_file() else 0
+        s_info = fc_eval.parse_summary_csv(sc, seat=0) if sc.is_file() else {}
+        e_info = fc_eval.parse_events_csv(ev, seat=0) if ev.is_file() else {}
+        xr = e_info.get("xray") or {}
+        end_turn = int(s_info.get("end_turn", 0) or 0)
+        snaps = s_info.get("snapshots") or {}
+        term_snap = snaps.get("terminal") or {}
+        term_alive = bool(term_snap.get("alive", True))
+        term_cities = int(term_snap.get("cities", 0) or 0)
+        term_pop = int(term_snap.get("pop", 0) or 0)
+        term_sci = float(term_snap.get("sci", 0.0) or 0.0)
+        term_prod = float(term_snap.get("prod", 0.0) or 0.0)
+        term_mil_str = int(term_snap.get("mil", 0) or 0)
+        term_mil_units = int(term_snap.get("units", 0) or 0)
+        if sc.is_file():
+            import csv as _csv
+            with open(sc, "r", encoding="utf-8") as fp:
+                last_r = None
+                for rr in _csv.DictReader(fp):
+                    if int(rr.get("player", -1)) == 0:
+                        last_r = rr
+                if last_r:
+                    term_cities = int(float(last_r.get("cities", term_cities) or 0))
+                    term_pop = int(float(last_r.get("pop", term_pop) or 0))
+                    term_sci = float(last_r.get("sci", last_r.get("science", term_sci)) or 0)
+                    term_prod = float(last_r.get("prod", last_r.get("production", term_prod)) or 0)
+                    term_mil_str = int(float(last_r.get("mil", last_r.get("mil_might", term_mil_str)) or 0))
+                    term_mil_units = int(float(last_r.get("units", term_mil_units) or 0))
+
+        victory_type = str(e_info.get("victory_type", "") or "")
+        real_victory = victory_type.upper() not in ("", "CUTOFF", "NONE")
+        official_win, winner = h10.seat_official_win(e_info, s_info, seat=0)
+        game_over = bool(
+            official_win
+            or (winner is not None and str(winner) != "" and int(winner) >= 0)
+            or real_victory
+            or (not term_alive)
+        )
+        cap_loss_turn = h10.first_capital_loss_turn(ev, seat=0) if ev.is_file() else None
+        cap_lost = bool(e_info.get("cap_lost", False) or (cap_loss_turn is not None) or (not term_alive))
+        apollo, ss_parts_added, t200_sci_raw = h10.extract_space_and_science(s_info, e_info)
+        t100_sci = (snaps.get("T100") or snaps.get(100) or {}).get("sci")
+        if t100_sci is None and end_turn == 100:
+            t100_sci = term_sci
+        t150_sci = (snaps.get("T150") or snaps.get(150) or {}).get("sci")
+        if t150_sci is None and end_turn == 150:
+            t150_sci = term_sci
+        t200_sci = t200_sci_raw if end_turn >= 200 else None
+        kills = (
+            int(xr.get("units_killed_land", 0) or 0)
+            + int(xr.get("units_killed_naval", 0) or 0)
+            + int(xr.get("units_killed_embarked", 0) or 0)
+        )
+        losses = (
+            int(xr.get("units_lost_land", 0) or 0)
+            + int(xr.get("units_lost_naval", 0) or 0)
+            + int(xr.get("units_lost_embarked", 0) or 0)
+        )
+        mk = int(xr.get("major_combat_kills", 0) or 0)
+        ml = int(xr.get("major_combat_losses", 0) or 0)
+        bankr = int(s_info.get("bankrupt_turns", 0) or 0)
+        unhap = int(s_info.get("unhappy_turns", 0) or 0)
+        dead = not term_alive
+
+        row = {
+            "ok": rc == 0,
+            "rc": rc,
+            "cp_leak": cp_leak,
+            "end_turn": end_turn,
+            "game_over": game_over,
+            "official_win": official_win,
+            "winner": winner,
+            "victory_type": victory_type,
+            "dead": dead,
+            "cap_lost": cap_lost,
+            "cap_loss_turn": cap_loss_turn,
+            "cities_lost": int(e_info.get("cities_lost", 0) or 0),
+            "kills_total": kills,
+            "losses_total": losses,
+            "major_kills": mk,
+            "major_losses": ml,
+            "net_kd": kills - losses,
+            "bankrupt_turns": bankr,
+            "unhappy_turns": unhap,
+            "apollo": int(apollo),
+            "ss_parts_added": int(ss_parts_added),
+            "t100_sci": t100_sci,
+            "t150_sci": t150_sci,
+            "t200_sci": t200_sci,
+            "term_cities": term_cities,
+            "term_pop": term_pop,
+            "term_sci": round(term_sci, 2),
+            "term_prod": round(term_prod, 2),
+            "term_mil_str": term_mil_str,
+            "term_mil_units": term_mil_units,
+            "save_exists": bool(save_out is not None and save_out.is_file()),
+            "wall_s": round(time.monotonic() - t0, 2),
+        }
+        row["fow_score"] = compute_fow_horizon_score(row)
+        return row
+    finally:
+        shutil.rmtree(gdir, ignore_errors=True)
+
+
+def run_receding_horizon_game(
+    *,
+    seed: int,
+    map_name: str,
+    arm: str,
+    temps: Sequence[float],
+    horizon: int,
+    max_turns: int,
+    binary: str,
+    db_path: str,
+    lua_root: str,
+    lua_flags: Sequence[str],
+    checkpoint: str,
+    inner_workers: int = 6,
+) -> Dict[str, Any]:
+    t0 = time.monotonic()
+    shm_root = Path("/dev/shm") if Path("/dev/shm").is_dir() else Path(tempfile.gettempdir())
+    sdir = shm_root / f"fc_p0rh_{os.getpid()}_{arm}_s{seed}_{uuid.uuid4().hex[:8]}"
+    sdir.mkdir(parents=True, exist_ok=True)
+    cur_save: Optional[Path] = None
+    cur_turn = 0
+    total_mk = 0
+    total_ml = 0
+    total_kills = 0
+    total_losses = 0
+    total_bankr = 0
+    total_unhap = 0
+    cap_lost_any = False
+    cap_loss_turn: Optional[int] = None
+    apollo_any = 0
+    ss_total = 0
+    t100_sci = None
+    t150_sci = None
+    t200_sci = None
+    cp_leak_sum = 0
+    official_win = False
+    dead = False
+    winner = None
+    victory_type = ""
+    seg_trace: List[Dict[str, Any]] = []
+    non_greedy_picks = 0
+
+    try:
+        seg_idx = 0
+        while cur_turn < max_turns:
+            step = min(horizon, max_turns - cur_turn)
+            target_turn = cur_turn + step
+            seg_dir = sdir / f"seg_{seg_idx:02d}"
+            seg_dir.mkdir(parents=True, exist_ok=True)
+
+            def _eval_cand(ci: int) -> Tuple[int, Dict[str, Any], Path]:
+                temp = float(temps[ci])
+                env = h10.build_arm_env(
+                    "w7_greedy" if temp <= 0.0 else "w7_stoch",
+                    engine_profile=ei.DEFAULT_ENGINE_PROFILE,
+                    db_path=db_path,
+                    lua_path=lua_root,
+                    checkpoint=checkpoint,
+                    audit_path="/dev/null",
+                    seed=int(seed) + seg_idx * 97 + ci * 13,
+                    temp=temp,
+                    rep=ci,
+                    opp_handicap="HANDICAP_KING",
+                )
+                so = seg_dir / f"cand_{ci:02d}.Civ5Save"
+                res = run_segment_rollout(
+                    env=env,
+                    seed=int(seed),
+                    map_name=map_name,
+                    binary=binary,
+                    db_path=db_path,
+                    lua_flags=lua_flags,
+                    turns=step,
+                    load_save=cur_save,
+                    save_turn=target_turn,
+                    save_out=so,
+                    timeout_sec=180.0,
+                )
+                return ci, res, so
+
+            cand_results: List[Tuple[int, Dict[str, Any], Path]] = []
+            if len(temps) == 1:
+                cand_results.append(_eval_cand(0))
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(inner_workers, len(temps))) as ex:
+                    cand_results = list(ex.map(_eval_cand, range(len(temps))))
+
+            valid = [c for c in cand_results if c[1].get("ok") and int(c[1].get("cp_leak", 1)) == 0]
+            if not valid:
+                return {
+                    "ok": False, "arm": arm, "seed": seed, "map": map_name,
+                    "end_turn": cur_turn, "cp_leak": 1, "wall_s": round(time.monotonic() - t0, 2),
+                }
+            # Prefer highest FoW score; break ties toward greedy candidate 0
+            best_ci, best_r, best_save = max(valid, key=lambda c: (float(c[1]["fow_score"]), -int(c[0] != 0)))
+            if best_ci != 0:
+                non_greedy_picks += 1
+            cp_leak_sum += int(best_r.get("cp_leak", 0))
+            total_mk += int(best_r.get("major_kills", 0))
+            total_ml += int(best_r.get("major_losses", 0))
+            total_kills += int(best_r.get("kills_total", 0))
+            total_losses += int(best_r.get("losses_total", 0))
+            total_bankr += int(best_r.get("bankrupt_turns", 0))
+            total_unhap += int(best_r.get("unhappy_turns", 0))
+            if best_r.get("cap_lost") and not cap_lost_any:
+                cap_lost_any = True
+                cap_loss_turn = best_r.get("cap_loss_turn") or best_r.get("end_turn")
+            apollo_any = max(apollo_any, int(best_r.get("apollo", 0)))
+            ss_total += int(best_r.get("ss_parts_added", 0))
+            if best_r.get("t100_sci") is not None and t100_sci is None:
+                t100_sci = best_r["t100_sci"]
+            if best_r.get("t150_sci") is not None and t150_sci is None:
+                t150_sci = best_r["t150_sci"]
+            if best_r.get("t200_sci") is not None and t200_sci is None:
+                t200_sci = best_r["t200_sci"]
+            seg_trace.append({
+                "seg": seg_idx,
+                "t_end": int(best_r.get("end_turn", target_turn)),
+                "best_ci": best_ci,
+                "best_score": float(best_r["fow_score"]),
+                "greedy_score": float(cand_results[0][1]["fow_score"]),
+                "term_sci": best_r.get("term_sci"),
+                "term_cities": best_r.get("term_cities"),
+            })
+
+            if best_r.get("official_win"):
+                official_win = True
+            if best_r.get("dead"):
+                dead = True
+            winner = best_r.get("winner")
+            victory_type = str(best_r.get("victory_type", "") or "")
+            cur_turn = max(cur_turn + 1, int(best_r.get("end_turn", target_turn)))
+            if best_r.get("game_over") or cur_turn >= max_turns or not best_save.is_file():
+                break
+
+            next_save = sdir / f"committed_{seg_idx:02d}.Civ5Save"
+            shutil.copyfile(best_save, next_save)
+            if cur_save is not None and cur_save.is_file():
+                cur_save.unlink(missing_ok=True)
+            cur_save = next_save
+            shutil.rmtree(seg_dir, ignore_errors=True)
+            seg_idx += 1
+
+        return {
+            "ok": True,
+            "rc": 0,
+            "arm": arm,
+            "seed": int(seed),
+            "map": map_name,
+            "end_turn": int(cur_turn),
+            "official_win": bool(official_win),
+            "winner": winner,
+            "victory_type": victory_type,
+            "dead": bool(dead),
+            "cap_lost": bool(cap_lost_any),
+            "cap_loss_turn": cap_loss_turn,
+            "major_kills": int(total_mk),
+            "major_losses": int(total_ml),
+            "kills_total": int(total_kills),
+            "losses_total": int(total_losses),
+            "net_kd": int(total_kills - total_losses),
+            "bankrupt_turns": int(total_bankr),
+            "unhappy_turns": int(total_unhap),
+            "apollo": int(apollo_any),
+            "ss_parts_added": int(ss_total),
+            "t100_sci": t100_sci,
+            "t150_sci": t150_sci,
+            "t200_sci": t200_sci,
+            "cp_leak": int(cp_leak_sum),
+            "n_segments": len(seg_trace),
+            "non_greedy_picks": int(non_greedy_picks),
+            "seg_trace": seg_trace,
+            "wall_s": round(time.monotonic() - t0, 2),
+        }
+    finally:
+        shutil.rmtree(sdir, ignore_errors=True)
+
+
+def run_worker(args: argparse.Namespace) -> None:
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lua_flags = worker_mod._discover_lua_flags(Path(args.lua_root))
+    si = int(args.shard_idx)
+    n_sh = int(args.num_shards)
+    rows: List[Dict[str, Any]] = []
+
+    if args.exp == "hybrid-subs":
+        seeds36 = make_matched_king_seeds(int(args.seeds_per_map))
+        jobs: List[Tuple[str, int, str]] = []
+        # 6-seed w7_greedy parity check
+        for s, m in make_matched_king_seeds(2):
+            jobs.append(("w7_greedy", s, m))
+        for arm in HYBRID_ARMS:
+            for s, m in seeds36:
+                jobs.append((arm, s, m))
+        my_jobs = [j for i, j in enumerate(jobs) if (i % n_sh) == si]
+        print(f"[p0-ceiling shard {si}/{n_sh}] hybrid-subs jobs={len(my_jobs)}", flush=True)
+
+        def _run_h(job: Tuple[str, int, str]) -> Dict[str, Any]:
+            arm, seed, map_name = job
+            env = build_hybrid_arm_env(
+                arm,
+                engine_profile=ei.DEFAULT_ENGINE_PROFILE,
+                db_path=args.db_path,
+                lua_path=args.lua_root,
+                checkpoint=args.checkpoint,
+                audit_path="/dev/null",
+                seed=seed,
+            )
+            r = run_segment_rollout(
+                env=env,
+                seed=seed,
+                map_name=map_name,
+                binary=args.binary,
+                db_path=args.db_path,
+                lua_flags=lua_flags,
+                turns=330,
+                load_save=None,
+                save_turn=-1,
+                save_out=None,
+                timeout_sec=420.0,
+            )
+            r["arm"] = arm
+            r["seed"] = int(seed)
+            r["map"] = str(map_name)
+            return r
+
+        if my_jobs:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(int(args.workers), len(my_jobs))) as ex:
+                rows = list(ex.map(_run_h, my_jobs))
+    elif args.exp == "receding-search":
+        seeds18 = make_matched_king_seeds(int(args.seeds_per_map))
+        jobs_s: List[Tuple[str, int, str, Tuple[float, ...]]] = []
+        for s, m in make_matched_king_seeds(max(1, int(getattr(args, "ctrl_seeds_per_map", 1)))):
+            jobs_s.append(("receding_greedy_k1_ctrl", s, m, (0.0,)))
+        for s, m in seeds18:
+            jobs_s.append(("receding_fow_k6", s, m, DEFAULT_SEARCH_TEMPS))
+        my_jobs_s = [j for i, j in enumerate(jobs_s) if (i % n_sh) == si]
+        print(f"[p0-ceiling shard {si}/{n_sh}] receding-search jobs={len(my_jobs_s)}", flush=True)
+        outer_w = max(1, min(len(my_jobs_s), max(1, int(args.workers) // 6)))
+
+        def _run_s(job: Tuple[str, int, str, Tuple[float, ...]]) -> Dict[str, Any]:
+            arm, seed, map_name, temps = job
+            return run_receding_horizon_game(
+                seed=seed,
+                map_name=map_name,
+                arm=arm,
+                temps=temps,
+                horizon=int(args.horizon),
+                max_turns=330,
+                binary=args.binary,
+                db_path=args.db_path,
+                lua_root=args.lua_root,
+                lua_flags=lua_flags,
+                checkpoint=args.checkpoint,
+                inner_workers=min(6, max(1, int(args.workers) // max(1, outer_w))),
+            )
+
+        if my_jobs_s:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=outer_w) as ex:
+                rows = list(ex.map(_run_s, my_jobs_s))
+    else:
+        raise ValueError(f"Unknown --exp: {args.exp}")
+
+    (out_dir / f"p0_shard_{si:02d}.json").write_text(
+        json.dumps({"shard_idx": si, "exp": args.exp, "rows": rows}, indent=2)
+    )
+    print(f"[p0-ceiling shard {si}] DONE rows={len(rows)}", flush=True)
+
+
+def summarize_p0(out_dir: Path, *, baseline_h10_dir: Optional[Path] = None) -> Dict[str, Any]:
+    rows: List[Dict[str, Any]] = []
+    for p in sorted(out_dir.glob("p0_shard_*.json")):
+        d = json.loads(p.read_text())
+        rows.extend(d.get("rows") or [])
+    arms = sorted({str(r["arm"]) for r in rows})
+    by_arm = {a: [r for r in rows if r["arm"] == a] for a in arms}
+    summary: Dict[str, Any] = {
+        "n_rows": len(rows),
+        "arms": {a: h10.summarize_arm_rows(rs) for a, rs in by_arm.items()},
+        "paired_vs_h10_w7_greedy": {},
+    }
+    h10_base: List[Dict[str, Any]] = []
+    bdir = baseline_h10_dir or (REPO_ROOT / "runs/h10_teacher_diagnostic_v3")
+    if bdir.is_dir():
+        for sp in sorted(bdir.glob("shard_*_meta.json")):
+            sd = json.loads(sp.read_text())
+            for r in sd.get("fullgame_rows") or []:
+                if r.get("arm") == "w7_greedy":
+                    h10_base.append(r)
+    if h10_base:
+        for a, rs in by_arm.items():
+            summary["paired_vs_h10_w7_greedy"][a] = h10.summarize_paired_vs_base(h10_base, rs)
+    # The segmented K=1 greedy arm is the matched control: it shares the save/reload path (Bug #26 reload
+    # divergence) that the unsegmented H10 baseline does not.
+    if by_arm.get("receding_greedy_k1_ctrl"):
+        summary["paired_vs_segmented_k1_ctrl"] = {
+            a: h10.summarize_paired_vs_base(by_arm["receding_greedy_k1_ctrl"], rs)
+            for a, rs in by_arm.items() if a != "receding_greedy_k1_ctrl"
+        }
+    return summary
+
+
+def launch_fleet(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    run_id = f"p0ceil_{args.exp.replace('-', '')}_{int(time.time())}"
+    owner = f"fc_p0ceil:{os.getpid()}"
+    claims_dir = fleet.DEFAULT_CLAIMS_DIR
+    ckpt = Path(args.checkpoint)
+    binary_local = Path(args.binary)
+    assert ckpt.is_file(), f"Missing checkpoint: {ckpt}"
+    assert binary_local.is_file(), f"Missing binary: {binary_local}"
+
+    claimed: List[Tuple[str, str]] = []
+    started: List[Tuple[str, str]] = []
+    status: Dict[str, Any] = {"run_id": run_id, "exp": args.exp, "state": "booting", "ts": time.time()}
+
+    def _write_status(state: str, **extra: Any) -> None:
+        status.update(state=state, ts=time.time(), **extra)
+        (out_dir / "launch_status.json").write_text(json.dumps(status, indent=2))
+
+    _write_status("booting")
+    with fleet._termination_signal_guard(f"p0ceil_{args.exp}"):
+        try:
+            _t, claimed, owner = fleet.select_and_claim_vms(
+                vms=int(args.vms) + 4,
+                use_claims=True,
+                claims_dir=claims_dir,
+                claim_owner=owner,
+                claim_ttl_sec=3600.0,
+                note=f"p0_teacher_ceiling_{args.exp}",
+            )
+            started = list(claimed)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(claimed) or 1) as ex:
+                infos = list(
+                    ex.map(
+                        lambda nz: fleet._start_and_prepare_vm(
+                            nz[0], nz[1], binary=str(binary_local), checkpoint=ckpt, champion=None, run_id=run_id
+                        ),
+                        claimed,
+                    )
+                )
+            usable = [i for i in infos if i and i.get("usable")][: int(args.vms)]
+            use_names = {i["name"] for i in usable}
+            spare = [nz for nz in claimed if nz[0] not in use_names]
+            if spare:
+                fleet._stop_vms_checked(spare)
+                fleet.release_vm_claims(spare, claims_dir=claims_dir, owner=owner)
+                started = fleet.without_released_vms(started, spare)
+                claimed = fleet.without_released_vms(claimed, spare)
+            if not usable:
+                _write_status("failed_no_vms")
+                return 3
+
+            n_sh = len(usable)
+            _write_status("running", vms=[i["name"] for i in usable], num_shards=n_sh)
+            print(f"[p0-ceiling] {n_sh} VMs usable: {[i['name'] for i in usable]}", flush=True)
+
+            def _prep_and_run(si_info: Tuple[int, Dict[str, Any]]) -> Dict[str, Any]:
+                si, info = si_info
+                ip, rr = info["ip"], info["remote_root"]
+                ssh = " ".join(fleet._ssh_base(ip)).replace("ssh -n", "ssh", 1)
+                code_cmd = f"set -o pipefail; tar -C {REPO_ROOT} --exclude=__pycache__ -cf - scripts src | {ssh} 'tar -C {rr} -xf -'"
+                subprocess.run(["bash", "-c", code_cmd], check=True, timeout=600)
+                remote_cmd = (
+                    f"cd {rr} && PYTHONPATH={rr}/scripts:{rr}/src "
+                    f"LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libmimalloc.so.2 "
+                    f"python3 -u scripts/fc_p0_teacher_ceiling.py --mode worker "
+                    f"--exp {args.exp} --shard-idx {si} --num-shards {n_sh} "
+                    f"--out-dir {rr}/out --binary {info['binary']} "
+                    f"--checkpoint {rr}/weights/{ckpt.name} "
+                    f"--db-path {fleet.DEFAULT_DB} --lua-root {fleet.DEFAULT_LUA} "
+                    f"--seeds-per-map {int(args.seeds_per_map)} --ctrl-seeds-per-map {int(args.ctrl_seeds_per_map)} --horizon {int(args.horizon)} "
+                    f"--workers {int(args.workers)}"
+                )
+                r = subprocess.run([*fleet._ssh_base(ip), remote_cmd], capture_output=True, text=True, timeout=3000)
+                (out_dir / f"shard_{si:02d}.log").write_text((r.stdout or "") + "\n--- STDERR ---\n" + (r.stderr or ""))
+                pulled = False
+                try:
+                    fleet._scp_from(ip, f"{rr}/out/p0_shard_{si:02d}.json", out_dir / f"p0_shard_{si:02d}.json")
+                    pulled = True
+                except Exception as exc:
+                    print(f"[p0-ceiling] shard {si} pull failed: {exc}", flush=True)
+                return {"shard": si, "vm": info["name"], "rc": r.returncode, "pulled": pulled}
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=n_sh) as ex:
+                sh_res = list(ex.map(_prep_and_run, list(enumerate(usable))))
+
+            summary = summarize_p0(out_dir)
+            summary["exp"] = args.exp
+            summary["shards"] = sh_res
+            (out_dir / "p0_summary.json").write_text(json.dumps(summary, indent=2))
+            _write_status("done", vms=[i["name"] for i in usable], num_shards=n_sh, shards=sh_res)
+            print(json.dumps(summary, indent=2), flush=True)
+            return 0 if all(s["rc"] == 0 and s["pulled"] for s in sh_res) else 1
+        finally:
+            td = {}
+            if started:
+                td["stop"] = fleet._stop_vms_checked(started)
+            if claimed:
+                td["release"] = fleet.release_vm_claims(claimed, claims_dir=claims_dir, owner=owner)
+            (out_dir / "teardown.json").write_text(json.dumps(td, indent=2))
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="P0.3 Full-Game Teacher Ceiling Diagnostics")
+    ap.add_argument("--mode", choices=["worker", "launch", "summarize"], default="launch")
+    ap.add_argument("--exp", choices=["hybrid-subs", "receding-search"], required=True)
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--binary", default=ei.DEFAULT_BINARY)
+    ap.add_argument("--checkpoint", default=ei.DEFAULT_W7_CKPT)
+    ap.add_argument("--db-path", default="/home/guido/civ5-work/data/equal.db")
+    ap.add_argument("--lua-root", default="/home/guido/civ5-work/data/lua")
+    ap.add_argument("--seeds-per-map", type=int, default=12)
+    ap.add_argument("--ctrl-seeds-per-map", type=int, default=1,
+                    help="Seeds per map for the segmented K=1 greedy control (set equal to --seeds-per-map for a fully paired control).")
+    ap.add_argument("--horizon", type=int, default=25)
+    ap.add_argument("--vms", type=int, default=12)
+    ap.add_argument("--workers", type=int, default=48)
+    ap.add_argument("--shard-idx", type=int, default=0)
+    ap.add_argument("--num-shards", type=int, default=1)
+    args = ap.parse_args()
+
+    if args.mode == "worker":
+        run_worker(args)
+        return 0
+    if args.mode == "summarize":
+        print(json.dumps(summarize_p0(Path(args.out_dir)), indent=2))
+        return 0
+    return launch_fleet(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

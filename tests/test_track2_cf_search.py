@@ -92,3 +92,40 @@ def test_compute_cf_branch_score_blocks_disband_reward_hacking_and_values_materi
     # Preserving more surviving army material & science must score higher at equal K/D
     richer = dict(fought, term_mil_units=5, term_sci=120, term_prod=50)
     assert t2.compute_cf_branch_score(richer) > t2.compute_cf_branch_score(fought)
+
+
+def test_bug54_retest_rollouts_must_pass_reseed_flag(tmp_path: Path, monkeypatch) -> None:
+    """Bug #54 regression: --load-save restores saved CvRandom and ignores --seed unless --reseed is passed."""
+    captured_cmds = []
+
+    class _FakeProc:
+        returncode = 1
+        stdout = ""
+
+    def _fake_run(cmd, **kwargs):
+        captured_cmds.append(list(cmd))
+        return _FakeProc()
+
+    db = tmp_path / "equal.db"
+    db.write_bytes(b"sqlite")
+    sv = tmp_path / "snap.Civ5Save"
+    sv.write_bytes(b"snap")
+    monkeypatch.setattr(t2.subprocess, "run", _fake_run)
+
+    t2.run_one_rollout_custom(
+        env={}, seed=123, map_name="Pangaea.lua", binary="/bin/true",
+        db_path=str(db), lua_flags=[], turns=5, load_save=sv, reseed=False,
+    )
+    t2.run_one_rollout_custom(
+        env={}, seed=456, map_name="Pangaea.lua", binary="/bin/true",
+        db_path=str(db), lua_flags=[], turns=5, load_save=sv, reseed=True,
+    )
+    assert "--reseed" not in captured_cmds[0]
+    assert "--reseed" in captured_cmds[1]
+
+    # Verify the retest block in fc_track2_cf_search.py explicitly passes reseed=True for both rt_ch and rt_best
+    src = Path(t2.__file__).read_text(encoding="utf-8")
+    rt_pos = src.index("rt_ch = run_one_rollout_custom(")
+    rt_block = src[rt_pos : rt_pos + 1200]
+    assert rt_block.count("reseed=True") >= 2, "Both rt_ch and rt_best must pass reseed=True (Bug #54)"
+
