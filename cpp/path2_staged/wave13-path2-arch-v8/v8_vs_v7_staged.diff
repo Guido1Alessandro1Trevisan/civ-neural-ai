@@ -1,0 +1,135 @@
+--- runs/stage3_path2_arch_v7/staged_headers/CivFullControlEmpire.h	2026-12-11 19:28:12.298766118 +0000
++++ runs/stage3_path2_arch_v8/staged_headers/CivFullControlEmpire.h	2026-12-11 20:13:15.564271195 +0000
+@@ -2040,8 +2040,10 @@
+ inline bool IsDefV3(int mode) { return (mode == 4 || mode == 6); }
+ inline bool IsConvV3(int mode) { return (mode == 5 || mode == 6 || mode == 7); }
+ inline bool IsSpaceConvV6(int mode) { return (mode == 7); }
+-inline bool IsCleanSpecV7(int mode) { return (mode == 8 || mode == 10); }
++inline bool IsCleanSpecV7(int mode) { return (mode == 8 || mode == 10 || mode == 13 || mode == 14 || mode == 15); }
+ inline bool IsExpandV7(int mode) { return (mode == 9 || mode == 10); }
++inline bool IsTradeRouteV8(int mode) { return (mode == 11 || mode == 13 || mode == 15); }
++inline bool IsHappyExpandV8(int mode) { return (mode == 12 || mode == 14 || mode == 15); }
+ 
+ struct MacroConvState {
+     int last_gs_bulb_turn[MAX_SEATS];
+@@ -2482,7 +2484,7 @@
+             }
+         }
+     }
+-    if (IsExpandV7(mode)) {
++    if (IsExpandV7(mode) || IsHappyExpandV8(mode)) {
+         const UnitTypes eCurU7 = pCity->getProductionUnit();
+         if (eCurU7 != NO_UNIT && GC.getUnitInfo(eCurU7) != NULL && GC.getUnitInfo(eCurU7)->IsFound()) {
+             return false;
+@@ -2490,8 +2492,9 @@
+         const CivFC::path2::Genome& g7 = CivFC::path2::GetGenome();
+         const int targetPreNC7 = std::max(2, static_cast<int>(std::floor(g7.pre_nc_cities + 0.5f)));
+         const int turn7 = GC.getGame().getGameTurn();
++        const int minDeferHap7 = IsHappyExpandV8(mode) ? (summary.num_cities <= 1 ? 2 : 3) : 1;
+         const bool deferNCForExpand = (summary.num_cities < targetPreNC7 && turn7 < 62 &&
+-                                       summary.num_major_wars == 0 && summary.excess_happiness >= 1 &&
++                                       summary.num_major_wars == 0 && summary.excess_happiness >= minDeferHap7 &&
+                                        summary.num_settlers == 0 &&
+                                        !(threat.visible_enemy_combat >= 1 && threat.closest_enemy_dist <= 3));
+         if (pCity->isCapital() && !deferNCForExpand && canBuildBC(info.eClassNC)) return true;
+@@ -2544,6 +2547,9 @@
+     const bool isConvV3 = IsConvV3(macroMode);
+     const bool isV6 = IsSpaceConvV6(macroMode);
+     const bool isExpandV7 = IsExpandV7(macroMode);
++    const bool isHappyExpandV8 = IsHappyExpandV8(macroMode);
++    const bool isAnyExpand = isExpandV7 || isHappyExpandV8;
++    const bool isTradeV8 = IsTradeRouteV8(macroMode);
+     const bool hardSiege = isV6
+                                ? ((cityCurHp * 100 < cityMaxHp * 85) ||
+                                   (atWar && threat.visible_enemy_combat >= 2 && threat.closest_enemy_dist <= 3))
+@@ -2565,15 +2571,17 @@
+     const int targetPreNC = std::max(2, static_cast<int>(std::floor(g.pre_nc_cities + 0.5f)));
+     const int targetCities = std::max(targetPreNC, static_cast<int>(std::floor(g.target_cities + 0.5f)));
+     const int curTargetCities = hasNC ? targetCities : targetPreNC;
+-    const int minExpandHap = (isV2 && summary.num_cities == 1 && turn >= 28 && summary.num_workers >= 1)
+-                                 ? 0
+-                                 : static_cast<int>(std::floor(g.expand_min_hap + 0.5f));
++    const int minExpandHap = isHappyExpandV8
++                                 ? (summary.num_cities <= 1 ? 2 : 3)
++                                 : ((isV2 && summary.num_cities == 1 && turn >= 28 && summary.num_workers >= 1)
++                                        ? 0
++                                        : static_cast<int>(std::floor(g.expand_min_hap + 0.5f)));
+     const bool canExpand = !cityUnderSiege && !atWar && !borderMassing &&
+                            summary.num_settlers == 0 &&
+                            summary.num_cities < curTargetCities &&
+                            summary.excess_happiness >= minExpandHap &&
+-                           (turn <= (isExpandV7 ? std::max(125, static_cast<int>(g.expand_max_turn)) : static_cast<int>(g.expand_max_turn)) ||
+-                            summary.num_cities < (isExpandV7 ? 3 : 2)) &&
++                           (turn <= (isAnyExpand ? std::max(125, static_cast<int>(g.expand_max_turn)) : static_cast<int>(g.expand_max_turn)) ||
++                            summary.num_cities < (isAnyExpand ? 3 : 2)) &&
+                            cityPop >= 3 && (isCap || isTopProd) &&
+                            (revealedCitySites > 0 || summary.num_cities < 2);
+     const int targetWorkers = std::min(6, std::max(1, static_cast<int>(std::ceil(g.workers_per_city * std::max(1, summary.num_cities)))));
+@@ -2631,7 +2639,7 @@
+             } else if (pkU->IsFound()) {
+                 const int maxSetTurns = isV2 ? 18 : 14;
+                 if (canExpand && estTurns <= maxSetTurns) {
+-                    if (isExpandV7 && summary.num_workers >= 1) {
++                    if (isAnyExpand && summary.num_workers >= 1) {
+                         const float setBase = (summary.num_cities < targetPreNC) ? 102.0f : 98.5f;
+                         score = setBase - 0.5f * static_cast<float>(estTurns);
+                     } else {
+@@ -2641,10 +2649,14 @@
+                     score = -50.0f;
+                 }
+             } else if (pkU->IsTrade()) {
+-                if (needTradeUnit && estTurns <= 12) {
++                const int maxTradeTurns = isTradeV8 ? 16 : 12;
++                if (needTradeUnit && estTurns <= maxTradeTurns) {
+                     const bool isCargo = (pkU->GetDomainType() == DOMAIN_SEA);
+-                    const float trBase = needSolvency ? (isCargo ? 97.0f : 95.5f)
+-                                                      : (isCargo ? 85.0f : 82.0f);
++                    const float trBase = isTradeV8
++                                             ? (needSolvency ? (isCargo ? 97.5f : 96.0f)
++                                                             : (isCargo ? 96.5f : 95.0f))
++                                             : (needSolvency ? (isCargo ? 97.0f : 95.5f)
++                                                             : (isCargo ? 85.0f : 82.0f));
+                     score = trBase - 0.5f * static_cast<float>(estTurns);
+                 } else {
+                     score = -20.0f;
+@@ -2759,7 +2771,7 @@
+             } else if (bc == info.eClassRecycle && freeAluminum <= 0 && hasRocketry && !(isV6 ? hardSiege : cityUnderSiege) && estTurns <= 18) {
+                 score = (isV6 ? 122.0f : 108.0f) - 0.5f * static_cast<float>(estTurns);
+             } else if (bc == info.eClassNC && !cityUnderSiege && estTurns <= 22) {
+-                const bool deferNC7 = isExpandV7 && summary.num_cities < targetPreNC && canExpand && turn < 62;
++                const bool deferNC7 = isAnyExpand && summary.num_cities < targetPreNC && canExpand && turn < 62;
+                 score = (deferNC7 ? 86.0f : 106.0f) - 0.5f * static_cast<float>(estTurns);
+             } else if (bc == info.eClassLab && needTechs && !cityUnderSiege && estTurns <= 20) {
+                 score = 104.0f - 0.5f * static_cast<float>(estTurns);
+@@ -2786,6 +2798,11 @@
+                         bc == info.eClassStadium || bc == info.eClassStoneWorks) && !(isV6 ? hardSiege : cityUnderSiege) && estTurns <= 14) {
+                 if (isV6 && hasRocketry && summary.excess_happiness <= -6) {
+                     score = 119.0f - 0.5f * static_cast<float>(estTurns);
++                } else if (isHappyExpandV8) {
++                    const float hapBase = (summary.excess_happiness <= 0) ? 103.5f
++                                        : (summary.excess_happiness <= 2 ? 101.0f
++                                        : (summary.excess_happiness <= 4 ? 91.0f : 56.0f));
++                    score = hapBase - 0.5f * static_cast<float>(estTurns);
+                 } else if (isV2) {
+                     const float hapBase = (summary.excess_happiness <= 0) ? 103.0f
+                                         : (summary.excess_happiness <= 3 ? 93.0f : 56.0f);
+@@ -5340,7 +5357,8 @@
+                                 CvPlot* pBestPlot = findBestUnworkedPlot(eChosenFocus);
+                                 if (pBestPlot == NULL) break;
+                                 const int inBefore = pCitizens->GetNumSpecialistsInBuilding(eB);
+-                                pCitizens->DoRemoveSpecialistFromBuilding(eB, true, CvCity::YIELD_UPDATE_LOCAL);
++                                const bool isForcedRm = (pCitizens->GetNumForcedSpecialistsInBuilding(eB) > 0);
++                                pCitizens->DoRemoveSpecialistFromBuilding(eB, isForcedRm, CvCity::YIELD_UPDATE_LOCAL);
+                                 if (pCitizens->GetNumSpecialistsInBuilding(eB) >= inBefore) break;
+                                 if (pCitizens->GetNumUnassignedCitizens() > 0) {
+                                     pCitizens->SetWorkingPlot(pBestPlot, true, CvCity::YIELD_UPDATE_LOCAL);
+@@ -5370,7 +5388,8 @@
+                                 pCitizens->DoAddSpecialistToBuilding(eB, true, CvCity::YIELD_UPDATE_LOCAL);
+                                 if (checkStarve7 && pCity->getYieldRateTimes100(YIELD_FOOD, false, false, false) < 0) {
+                                     if (pCitizens->GetNumSpecialistsInBuilding(eB) > 0) {
+-                                        pCitizens->DoRemoveSpecialistFromBuilding(eB, true, CvCity::YIELD_UPDATE_LOCAL);
++                                        const bool isForcedRb = (pCitizens->GetNumForcedSpecialistsInBuilding(eB) > 0);
++                                        pCitizens->DoRemoveSpecialistFromBuilding(eB, isForcedRb, CvCity::YIELD_UPDATE_LOCAL);
+                                     }
+                                     if (pCitizens->GetNumUnassignedCitizens() > 0) {
+                                         CvPlot* pFoodPl = findBestUnworkedPlot(CITY_AI_FOCUS_TYPE_FOOD);
