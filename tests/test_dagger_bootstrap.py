@@ -28,6 +28,8 @@ def test_gpu_vm_is_strictly_l4_not_a100() -> None:
     vm_name, _zone = dag.L4_GPU_VM
     assert vm_name == "civ5-rl-gpu-v2"
     assert "learner" not in vm_name
+    assert dag.L4_BURST_MACHINE_TYPE.startswith("g2-standard-")
+    assert len(dag.L4_BURST_ZONES) >= 5
 
 
 def test_composite_extractor_preserves_sub3_hold_on_real_shadow_fct1(tmp_path: Path) -> None:
@@ -49,3 +51,43 @@ def test_composite_extractor_preserves_sub3_hold_on_real_shadow_fct1(tmp_path: P
     m_df = worker_mod.pack_31key_batch_npz(df, df_npz)
     assert m_ov["n_samples"] == len(ov)
     assert m_df["n_samples"] == len(df)
+
+
+def test_multi_game_multi_shard_merge_has_globally_unique_decision_ids(tmp_path: Path) -> None:
+    """Bug #82 regression: multiple games across multiple shards must have zero within- or cross-shard decision_id collisions."""
+    import fc_online_rl as online_rl
+
+    fct1 = REPO_ROOT / "runs/stage3_path2_arch_v9/local_mech/sh_960001.fct1"
+    if not fct1.is_file():
+        pytest.skip("Optional local shadow FCT1 fixture not present")
+
+    # Simulate 2 shards, each with 2 distinct games (ep_ids 980001..980004)
+    shard_paths_ov = []
+    shard_paths_df = []
+    for si, eps in enumerate(((980001, 980002), (980003, 980004))):
+        sh_ov = []
+        sh_df = []
+        for ep in eps:
+            ov, df, _ = dag.extract_composite_teacher_records(
+                fct1, seed=ep, mode="dagger", ep_id=ep, defer_other_cap=40
+            )
+            sh_ov.extend(ov[:25])
+            sh_df.extend(df[:25])
+        ov_p = tmp_path / f"override_shard_{si:02d}.npz"
+        df_p = tmp_path / f"defer_shard_{si:02d}.npz"
+        worker_mod.pack_31key_batch_npz(sh_ov, ov_p)
+        worker_mod.pack_31key_batch_npz(sh_df, df_p)
+        shard_paths_ov.append(ov_p)
+        shard_paths_df.append(df_p)
+
+    ov_merged = tmp_path / "override_merged.npz"
+    df_merged = tmp_path / "defer_merged.npz"
+    online_rl.merge_and_validate_npz_shards(shard_paths_ov, ov_merged)
+    online_rl.merge_and_validate_npz_shards(shard_paths_df, df_merged)
+
+    with np.load(ov_merged, allow_pickle=False) as dov, np.load(df_merged, allow_pickle=False) as ddf:
+        ov_ids = dov["decision_id"].tolist()
+        df_ids = ddf["decision_id"].tolist()
+        assert len(ov_ids) == 100 and len(set(ov_ids)) == 100
+        assert len(df_ids) == 100 and len(set(df_ids)) == 100
+        assert set(ov_ids).isdisjoint(set(df_ids))

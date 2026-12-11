@@ -284,3 +284,55 @@ def test_worker_requires_parent_parity_and_every_fresh_retest(tmp_path, monkeypa
         assert row["cap_risk_20t_label"] == -1.0
         assert row["cap_risk_20t_valid"] is False
         assert row["official_outcome"] == 0
+
+
+def test_worker_assigns_unique_cf_group_per_decision_and_distinct_decision_ids(tmp_path, monkeypatch):
+    """Bug #83 regression: multiple decisions from the same seed must NOT share cf_group_id, and imp/ctrl must have distinct decision_ids."""
+    from argparse import Namespace
+
+    (tmp_path / "manifest.json").write_text("{}")
+    targets = tmp_path / "targets.json"
+    targets.write_text("[]")
+    save = {"seed": 123, "map": "Pangaea.lua", "save_turn": 60, "save_rel": "test.Civ5Save"}
+    decisions = [
+        {"turn": 61, "seat": 0, "sub_id": 11, "actor_id": 31, "chosen_idx": 0,
+         "candidates": [{"tag": "FORTIFY"}, {"tag": "RANGED_ATTACK"}]},
+        {"turn": 62, "seat": 0, "sub_id": 11, "actor_id": 32, "chosen_idx": 0,
+         "candidates": [{"tag": "FORTIFY"}, {"tag": "RANGED_ATTACK"}]},
+    ]
+    monkeypatch.setattr(t2.ei, "split_king_siege_saves", lambda *a, **kw: ([save], []))
+    monkeypatch.setattr(t2.worker_mod, "_discover_lua_flags", lambda *a: [])
+    monkeypatch.setattr(t2.h10, "build_arm_env", lambda *a, **kw: {})
+    monkeypatch.setattr(t2, "select_decisions_for_search", lambda *a, **kw: [0, 1])
+    exports = {}
+    monkeypatch.setattr(t2.worker_mod, "pack_31key_batch_npz", lambda rows, path, **kw: exports.update({path.name: rows}))
+
+    def rollout(*, replay_line=None, reseed=False, seed, turns, **kwargs):
+        alt = replay_line and json.loads(replay_line)["tag"] == "RANGED_ATTACK"
+        kills = 4 if alt else 0
+        return {
+            "ok": True, "cp_leak": 0, "cap_lost": False, "cities_lost": 0,
+            "kills_total": kills, "losses_total": 0, "net_kd": kills,
+            "bc_rows": decisions,
+            "recs": [{"turn": 61, "sub_id": 11, "chosen_idx": 0}, {"turn": 62, "sub_id": 11, "chosen_idx": 0}],
+            "cap_loss_turn": None, "end_turn": 60 + turns, "official_outcome": 0,
+        }
+
+    monkeypatch.setattr(t2, "run_one_rollout_custom", rollout)
+    out_dir = tmp_path / "two_decs"
+    t2.run_worker(Namespace(
+        lua_root=str(tmp_path), shard_idx=0, num_shards=1, out_dir=str(out_dir),
+        targets_json=str(targets), bank_dir=str(tmp_path), db_path="db", checkpoint="ckpt",
+        workers=1, binary="engine", cf_max_unit=2, cf_max_k=2, cf_horizon=5,
+        retest_rng_reps=2, retest_horizon=15,
+    ))
+    imp_rows = exports["shard_00_cf_improved.npz"]
+    ctrl_rows = exports["shard_00_cf_ctrl.npz"]
+    assert len(imp_rows) == 2 and len(ctrl_rows) == 2
+    # Each decision pair shares cf_group_id, but distinct decisions on the same seed have distinct cf_group_id
+    assert imp_rows[0]["cf_group_id"] == ctrl_rows[0]["cf_group_id"]
+    assert imp_rows[1]["cf_group_id"] == ctrl_rows[1]["cf_group_id"]
+    assert imp_rows[0]["cf_group_id"] != imp_rows[1]["cf_group_id"]
+    # All 4 exported rows have distinct decision_ids
+    all_dids = [r["decision_id"] for r in imp_rows + ctrl_rows]
+    assert len(set(all_dids)) == 4

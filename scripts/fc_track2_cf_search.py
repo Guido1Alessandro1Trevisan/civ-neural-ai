@@ -757,12 +757,13 @@ def run_worker(args: argparse.Namespace) -> None:
                 rec_imp["diff_id"] = 1
                 rec_imp["behavior_temp"] = 1.0
                 rec_imp["cf_score"] = float(delta_score)
-                rec_imp["cf_group_id"] = int(sd)
+                rec_imp["cf_group_id"] = int(ep_id)
                 rec_imp["decision_id"] = int(ep_id * 100 + 1)
 
                 rec_ctrl = dict(rec_imp)
                 rec_ctrl["chosen_idx"] = int(ch)
                 rec_ctrl["cf_score"] = 0.0
+                rec_ctrl["decision_id"] = int(ep_id * 100 + 2)
                 for record, rollout in ((rec_imp, best_r), (rec_ctrl, ch_res)):
                     capture_turn = rollout["cap_loss_turn"]
                     observed_turn = int(rollout["end_turn"])
