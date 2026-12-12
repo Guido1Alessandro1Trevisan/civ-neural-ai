@@ -2943,6 +2943,7 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "CIV5_FC_V26_SPACE_CONV",
             "CIV5_FC_PATH2_SPACE",
             "CIV5_FC_PATH2_MACRO",
+            "CIV5_FC_PATH2_CAPITAL",
             "CIV5_FC_PATH2_TACTICS",
             "CIV5_FC_PATH2_DIPLO",
             "CIV5_FC_PATH2_GENOME",
@@ -3047,6 +3048,8 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "major_leaders": major_leaders,
             "rc": rc,
             "stderr_tail": (out_txt.strip()[-400:] if rc != 0 else ""),
+            "capital_actions": [list(map(int, match.split())) for match in
+                                re.findall(r"^\[fc_capital\] ((?:-?\d+ ){8}-?\d+)$", out_txt, re.M)],
             "elapsed_s": elapsed_s,
             "summary_valid": bool(s_info["summary_valid"]),
             "winner": winner,

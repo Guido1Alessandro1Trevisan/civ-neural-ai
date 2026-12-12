@@ -2072,8 +2072,20 @@ def check_highbatch_control() -> Dict[str, Any]:
     """Exercise the production CRN signal and verify strict collection before any spend."""
     import fc_gpu_shard_merge as merge
     import fc_highbatch_rl_causal as hb
+    import fc_highbatch_eval as evaluation
 
     reasons = []
+    good = np.array([1.] * 13 + [-.01] * 7)
+    minority = np.array([1., -.01] * 10)
+    flips = [True] + [False] * 24
+    for raw, strat, expected in ((good, good, True), (good, minority, False), (minority, good, False)):
+        if evaluation.passes_causal_screen(raw, strat, .29, .29, flips) != expected:
+            reasons.append("incorrect raw or stratified winner preference threshold")
+    if bnw_rl is not None:
+        shard = {"sub_id": np.arange(4), "world_feat": np.ones((4, 64, 24), dtype=np.float16)}
+        joined = bnw_rl._join_rl_shards([shard])
+        if not np.shares_memory(joined["world_feat"], shard["world_feat"]):
+            reasons.append("duplicated merged learner features")
     jobs = worker.build_jobs_from_mix_spec(hb.KING_MIX, total_games=48, group_k=4,
                                            seed_start=2100001, map_shard=0)
     if len(jobs) != 48 or any(j["opp_handicap"] != "HANDICAP_KING" for j in jobs):

@@ -2103,3 +2103,22 @@ def test_highbatch_gate_detects_broken_control(monkeypatch, mutation):
     else:
         monkeypatch.setattr(merge, "official_labels", lambda z: z["reward"] > 0)
     assert not gate.check_highbatch_control()["ok"]
+
+
+def test_highbatch_gate_rejects_omitted_stratified_fraction(monkeypatch):
+    import fc_highbatch_eval as evaluation
+
+    original = evaluation.passes_causal_screen
+    assert gate.check_highbatch_control()["ok"]
+    monkeypatch.setattr(evaluation, "passes_causal_screen",
+                        lambda raw, strat, *rest: original(raw, np.abs(strat), *rest))
+    assert not gate.check_highbatch_control()["ok"]
+
+
+def test_highbatch_gate_rejects_batch_duplication(monkeypatch):
+    import fc_real_bnw_rl as trainer
+
+    assert gate.check_highbatch_control()["ok"]
+    monkeypatch.setattr(trainer, "_join_rl_shards",
+                        lambda shards: {k: np.concatenate([v]) for k, v in shards[0].items()})
+    assert not gate.check_highbatch_control()["ok"]

@@ -221,3 +221,37 @@ def test_stratified_opening_margins_eliminates_late_turn_composition_artifact():
     assert np.allclose(out[100], np.array([0.0, 0.0]))
     assert np.allclose(out[200], np.array([0.15, 0.0]))
 
+
+
+def test_both_causal_margins_require_breadth_and_positive_interval():
+    from fc_highbatch_eval import passes_causal_screen
+
+    good = np.array([2.] * 13 + [-.1] * 7)
+    skew = np.array([2., -.1] * 10)
+    lower = np.percentile(np.random.default_rng(10071).choice(skew, (4000, 20)).mean(1), 5)
+    flips = [True] + [False] * 24
+    assert lower > 0 and passes_causal_screen(good, good, lower, lower, flips)
+    for bad in (skew, good[:-1], np.full(20, np.nan)):
+        assert not passes_causal_screen(good, bad, lower, lower, flips)
+        assert not passes_causal_screen(bad, good, lower, lower, flips)
+    for bad_ci in (0, None, np.nan):
+        assert not passes_causal_screen(good, good, lower, bad_ci, flips)
+        assert not passes_causal_screen(good, good, bad_ci, lower, flips)
+    assert not passes_causal_screen(good, good, lower, lower, flips + [False])
+
+
+def test_capital_intervention_requires_visible_site_and_observed_food():
+    import fc_eval_fleet
+
+    root = Path(__file__).resolve().parents[1]
+    source = (root / "cpp/path2_staged/wave13-path2-arch-v15/CivFullControlUnits.h").read_text()
+    block = source.split("const char* siteArm =", 1)[1].split("const int safeIdx", 1)[0]
+    assert "CIV5_FC_PATH2_CAPITAL" in fc_eval_fleet.FORWARDED_ENGINE_ENV_KEYS
+    assert "GetMacroMode() == 3" in block and "static_cast<int>(ePlayer) == 0" in block
+    assert "iTurn == 0 && step == 0 && sIdx == 0" in block
+    assert "c.id != SET_MOVE_SITE || plotDistance(curX, curY, c.x, c.y) != 1" in block
+    assert "!dst->isVisible(eTeam) || !dst->isHills()" in block
+    assert "tile->isVisible(eTeam) && tile->getYield(YIELD_FOOD)" in block
+    assert "audit.RecordProbeForcedAction" in block
+    assert "brain.SelectCandidate(ctx, cands)" in block
+    assert not any(x in block for x in ("GET_PLAYER(", "cands.clear", "cands.erase", "getResourceType("))

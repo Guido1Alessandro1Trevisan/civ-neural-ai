@@ -3991,3 +3991,28 @@ def test_critic_free_crn_grpo_weight_and_vf_coef_wiring(tmp_path: Path) -> None:
     )
     assert "--vf-coef" in cmd and cmd[cmd.index("--vf-coef") + 1] == "0"
     assert "--crn-grpo-weight" in cmd and cmd[cmd.index("--crn-grpo-weight") + 1] == "1"
+
+
+def test_merged_rl_batch_no_copy_and_exact_relation_staging():
+    import fc_real_bnw_rl as trainer
+    import torch
+    import numpy as np
+
+    rng = np.random.default_rng(12)
+    shard = dict(sub_id=np.arange(6), world_feat=rng.normal(size=(6, 192, 24)).astype(np.float16),
+                 world_rel_packed=rng.integers(256, size=(6, 9216), dtype=np.uint8))
+    joined = trainer._join_rl_shards([shard])
+    for k in shard:
+        assert np.shares_memory(joined[k], shard[k])
+    more = trainer._join_rl_shards([shard, dict(sub_id=np.arange(6, 8))])
+    assert list(more) == ["sub_id"] and np.array_equal(more["sub_id"], np.arange(8))
+    features = torch.from_numpy(joined["world_feat"])
+    assert torch.equal(features.bfloat16(), features.float().bfloat16())
+    packed = torch.from_numpy(joined["world_rel_packed"])
+    staged = trainer._HostRelations(packed, torch.device("cpu"))
+    idx = torch.tensor([3, 0, 4, 3])
+    assert torch.equal(staged[1:4], packed[1:4])
+    assert torch.equal(staged.index_select(0, idx), packed[idx])
+    for width in (64, 96, 128, 192):
+        unpack = trainer._unpack_rel_2bit_varlen_gpu
+        assert torch.equal(unpack(staged[idx], 192, width), unpack(packed[idx], 192, width))

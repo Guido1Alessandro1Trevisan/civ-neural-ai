@@ -8,16 +8,22 @@ import json
 import sys
 from pathlib import Path
 import numpy as np
-import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 for p in (str(REPO_ROOT / "scripts"), str(REPO_ROOT / "src")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from civ_ai.civ5.models.pure_civformer import load_cvfc_binary
-from fc_tactical_ei_diagnostic import unpack_distill_world_rel
 from fc_gpu_shard_merge import official_labels
+
+
+def passes_causal_screen(raw, stratified, raw_lower, stratified_lower, real_flips) -> bool:
+    """Apply pred_0103 to both opening-level contrasts before rounding."""
+    for values, lower in ((raw, raw_lower), (stratified, stratified_lower)):
+        if (len(values) < 20 or lower is None or not np.isfinite(lower) or lower <= 0
+                or not np.isfinite(values).all() or np.mean(np.asarray(values) > 0) < 0.65):
+            return False
+    return bool(len(real_flips) and np.mean(real_flips) >= 0.04)
 
 
 def compute_stratified_opening_margins(
@@ -55,6 +61,10 @@ def compute_stratified_opening_margins(
 
 
 def main():
+    import torch
+    from civ_ai.civ5.models.pure_civformer import load_cvfc_binary
+    from fc_tactical_ei_diagnostic import unpack_distill_world_rel
+
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out-dir", default="runs/arb1007_hbrl")
     ap.add_argument("--base-checkpoint", default="runs/arb990/train/bc.cvfc")
@@ -193,7 +203,7 @@ def main():
     if len(d_arr) >= 2:
         rng = np.random.default_rng(1007)
         boots = [float(np.mean(d_arr[rng.integers(0, len(d_arr), size=len(d_arr))])) for _ in range(4000)]
-        ci90 = [round(float(np.percentile(boots, 5)), 6), round(float(np.percentile(boots, 95)), 6)]
+        ci90 = np.percentile(boots, [5, 95]).tolist()
 
     strat_margins = compute_stratified_opening_margins(per_ep_strata, ep_meta)
     D_strat = {s: float(v[0] - v[1]) for s, v in strat_margins.items()}
@@ -202,7 +212,7 @@ def main():
     if len(ds_arr) >= 2:
         rng_s = np.random.default_rng(10071)
         boots_s = [float(np.mean(ds_arr[rng_s.integers(0, len(ds_arr), size=len(ds_arr))])) for _ in range(4000)]
-        ci90_strat = [round(float(np.percentile(boots_s, 5)), 6), round(float(np.percentile(boots_s, 95)), 6)]
+        ci90_strat = np.percentile(boots_s, [5, 95]).tolist()
 
     out = {
         "n_rows": int(total_rows),
@@ -210,12 +220,11 @@ def main():
         "n_openings_total": len(groups),
         "n_mixed_openings": len(D),
         "n_stratified_mixed_openings": len(D_strat),
-        "sufficient_mixed_openings": len(D) >= 20,
+        "sufficient_mixed_openings": min(len(D), len(D_strat)) >= 20,
         "mean_winner_margin_vs_bc": dict(zip(names[1:], np.mean(list(margins.values()), axis=0).tolist())) if D else {},
         "mean_winner_margin_vs_bc_stratified": dict(zip(names[1:], np.mean(list(strat_margins.values()), axis=0).tolist())) if D_strat else {},
-        "pass_causal_screen": bool(len(D) >= 20 and np.mean(d_arr > 0) >= 0.65
-                                   and ci90[0] > 0 and np.mean(flips_vs_bc["real"]) >= 0.04
-                                   and len(D_strat) >= 20 and ci90_strat[0] is not None and ci90_strat[0] > 0),
+        "pass_causal_screen": passes_causal_screen(
+            d_arr, ds_arr, ci90[0], ci90_strat[0], flips_vs_bc["real"]),
         "frac_pos": round(float(np.mean(d_arr > 0)), 4) if len(d_arr) else None,
         "mean_D": round(float(np.mean(d_arr)), 6) if len(d_arr) else None,
         "mean_D_ci90": ci90,

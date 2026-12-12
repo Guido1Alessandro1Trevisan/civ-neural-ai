@@ -3519,7 +3519,47 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
             }
 
             DecisionContext ctx = UnitsDetail::MakeContext(kPlayer, SUB_SETTLER_WORKER, uid, empireFeat);
-            const int chosenIdx = brain.SelectCandidate(ctx, cands);
+            // Matched training probes only. Compare one offered adjacent move
+            // with waiting on the same eligible starts. Keep every legal action.
+            int chosenIdx = -1;
+            const char* siteArm = (iTurn <= 1 && bNeedCapital && static_cast<int>(ePlayer) == 0 &&
+                                   CivFC::path2::GetMacroMode() == 3 && !CivFC::path2::IsShadowLabelMode())
+                ? std::getenv("CIV5_FC_PATH2_CAPITAL") : NULL;
+            const bool siteProbe = siteArm && (std::strcmp(siteArm, "move") == 0 ||
+                std::strcmp(siteArm, "wait") == 0 || std::strcmp(siteArm, "control") == 0);
+            int proposed = -1;
+            if (siteProbe && iTurn == 0 && step == 0 && sIdx == 0 &&
+                bCanFoundHere && !pCurPlot->isHills()) {
+                int waitIdx = -1;
+                for (size_t j = 0; j < cands.size(); ++j) {
+                    const Candidate& c = cands[j];
+                    if (c.id == SET_WAIT) waitIdx = static_cast<int>(j);
+                    if (c.id != SET_MOVE_SITE || plotDistance(curX, curY, c.x, c.y) != 1) continue;
+                    CvPlot* dst = GC.getMap().plot(c.x, c.y);
+                    if (!dst || !dst->isVisible(eTeam) || !dst->isHills()) continue;
+                    bool food = false;
+                    for (int d = 0; d < NUM_DIRECTION_TYPES; ++d) {
+                        CvPlot* tile = plotDirection(c.x, c.y, static_cast<DirectionTypes>(d));
+                        if (tile && tile->isVisible(eTeam) && tile->getYield(YIELD_FOOD) >= 2) {
+                            food = true;
+                            break;
+                        }
+                    }
+                    if (food && (proposed < 0 || c.feat[0] > cands[proposed].feat[0]))
+                        proposed = static_cast<int>(j);
+                }
+                if (proposed >= 0 && waitIdx >= 0) {
+                    if (std::strcmp(siteArm, "move") == 0) chosenIdx = proposed;
+                    if (std::strcmp(siteArm, "wait") == 0) chosenIdx = waitIdx;
+                }
+            }
+            if (chosenIdx < 0) {
+                chosenIdx = brain.SelectCandidate(ctx, cands);
+            } else {
+                audit.RecordProbeForcedAction(ePlayer, SUB_SETTLER_WORKER);
+                if (CivFC::path2::IsTeacherRecordMode())
+                    NotifyShadowTeacherDecision(ctx, cands.data(), static_cast<int>(cands.size()), chosenIdx);
+            }
             const int safeIdx = (chosenIdx >= 0 && chosenIdx < static_cast<int>(cands.size())) ? chosenIdx : 0;
             const Candidate& chosen = cands[static_cast<size_t>(safeIdx)];
 
@@ -3553,6 +3593,13 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
 
             // Re-fetch settler (founding consumes the unit!)
             pUnit = kPlayer.getUnit(uid);
+            if (siteProbe) {
+                const bool moved = pUnit && pUnit->getX() == chosen.x && pUnit->getY() == chosen.y &&
+                                   (chosen.x != prevX || chosen.y != prevY);
+                std::fprintf(stderr, "[fc_capital] %d %d %d %d %d %d %d %d %d\n",
+                             iTurn, step, proposed, chosen.id, prevX, prevY, moved ? 1 : 0,
+                             kPlayer.getNumCities(), ok ? 1 : 0);
+            }
             if (v26SpaceConv && (pUnit == NULL || pUnit->IsDead() || pUnit->isDelayedDeath())) {
                 // Wave 8 P0 #3: Refresh WorldEncodeCache immediately after Settler consumption / city founding.
                 NotifyWorldEntityDead(ePlayer, uid, 2);

@@ -5134,6 +5134,32 @@ def unroll_bptt_chunk_minibatch(
     }
 
 
+def _join_rl_shards(shards: List[Dict[str, np.ndarray]]) -> Dict[str, np.ndarray]:
+    """Join aligned columns without duplicating an already merged actor batch."""
+    arrays: Dict[str, List[np.ndarray]] = {}
+    for shard in shards:
+        for key, value in shard.items():
+            arrays.setdefault(key, []).append(value)
+    rows = sum(map(len, arrays["sub_id"]))
+    return {k: parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
+            for k, parts in arrays.items() if sum(map(len, parts)) == rows}
+
+
+class _HostRelations:
+    """Stage only requested packed rows when the full relation table cannot fit."""
+    def __init__(self, packed, device):
+        self.packed = packed
+        self.device = device
+
+    def __getitem__(self, idx):
+        if not isinstance(idx, slice):
+            idx = idx.cpu()
+        return self.packed[idx].to(self.device)
+
+    def index_select(self, dim, idx):
+        return self.packed.index_select(dim, idx.cpu()).to(self.device)
+
+
 def cmd_train(args: argparse.Namespace) -> int:
     import torch
     import torch.nn.functional as F
@@ -5311,19 +5337,23 @@ def cmd_train(args: argparse.Namespace) -> int:
                 s["cand_mask"] = cm_p
             else:
                 s["cand_ptr"] = s["cand_ptr"].astype(np.int16, copy=False)
-    arrays: Dict[str, List[np.ndarray]] = {}
-    for s in raw_shards:
-        for k, v in s.items():
-            arrays.setdefault(k, []).append(v)
-    data = {k: np.concatenate(v, axis=0) for k, v in arrays.items() if sum(len(x) for x in v) == sum(len(x) for x in arrays["sub_id"])}
+    data = _join_rl_shards(raw_shards)
+    del raw_shards
     N = int(data["sub_id"].shape[0])
     feat_dt = torch.bfloat16 if use_bf16 else torch.float32
 
-    wf = torch.from_numpy(data["world_feat"].astype(np.float32, copy=False)).to(dev, dtype=feat_dt)
+    wf = torch.from_numpy(data["world_feat"]).to(dev, dtype=feat_dt)
     wt = torch.from_numpy(data["world_type"].astype(np.uint8, copy=False)).to(dev)
     wm = torch.from_numpy(data["world_mask"].astype(np.bool_, copy=False)).to(dev)
     wqr = torch.from_numpy(data["world_hex_qr"].astype(np.int16, copy=False)).to(dev)
-    wrel_p = torch.from_numpy(data["world_rel_packed"].astype(np.uint8, copy=False)).to(dev)
+    packed = torch.from_numpy(data["world_rel_packed"].astype(np.uint8, copy=False))
+    # At 2.1M decisions the packed relations alone take 18 GiB. Allow for
+    # candidates, anchors and training activations on a 40 GiB A100.
+    if dev.type == "cuda" and packed.nbytes > torch.cuda.mem_get_info(dev)[0] // 2:
+        print(f"[bnw-rl-train] staging {packed.nbytes} bytes of relations by minibatch", flush=True)
+        wrel_p = _HostRelations(packed, dev)
+    else:
+        wrel_p = packed.to(dev)
     l_world_stored = int(wf.shape[1])
     world_len_t: Optional[torch.Tensor] = (
         torch.from_numpy(data["world_len"].astype(np.int16, copy=False)).to(dev)
