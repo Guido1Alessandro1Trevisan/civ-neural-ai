@@ -182,6 +182,42 @@ def test_counterfactual_rejects_silent_replay_fallback(tmp_path: Path, monkeypat
         assert result["ok"] is False
 
 
+def test_replay_rejects_same_move_at_wrong_decision(tmp_path, monkeypatch):
+    # Continents 991502 T10. The unit could explore the same hex both
+    # before and after visiting a ruin. The engine matched the earlier menu.
+    move = dict(tag="MOVE_EXPLORE", id=6, sub_id=1002, x=10, y=23)
+    hut = dict(move, tag="MOVE_GOODY_HUT", x=11)
+    first = dict(turn=10, seat=0, sub_id=11, actor_id=1002, candidates=[hut, move, dict(move, x=11, y=22)],
+                 chosen_idx=0, origin="neural")
+    second = dict(first, candidates=[move, dict(move, x=11, y=22)])
+    forced = dict(second, chosen_idx=1, origin="replay_script")
+    db = tmp_path / "equal.db"
+    db.touch()
+
+    def check(rows):
+        def emit(cmd, *, env, **kwargs):
+            Path(cmd[cmd.index("--summary") + 1]).touch()
+            Path(env["CIV5_FC_RECORD_BC_PATH"]).write_text(
+                "".join(json.dumps(r) + "\n" for r in rows))
+            Path(env["CIV5_FC_AUDIT_PATH"]).write_text('{"cp_leak":0}')
+            return t2.subprocess.CompletedProcess(cmd, 0, stdout="")
+
+        monkeypatch.setattr(t2.subprocess, "run", emit)
+        r = t2.run_one_rollout_custom(
+            env={}, seed=991502, map_name="Continents.lua", binary="/bin/true",
+            db_path=str(db), lua_flags=[], turns=5, load_save=tmp_path / "snap",
+            replay_line=t2.build_replay_command_line(second, 1),
+            reference_prefix=[first, second],
+        )
+        assert r["replay_matched"] == r["ok"]
+        return r["ok"]
+
+    assert check([first, forced])
+    assert not check([forced, second])
+    assert not check([dict(first, chosen_idx=1), forced])
+    assert not check([first, dict(forced, candidates=[hut, forced["candidates"][1]])])
+
+
 def test_p0_macro_plan_arm_env_and_portfolio_summary(tmp_path) -> None:
     import json
     import fc_p0_teacher_ceiling as p0
@@ -307,13 +343,19 @@ def test_worker_assigns_unique_cf_group_per_decision_and_distinct_decision_ids(t
     exports = {}
     monkeypatch.setattr(t2.worker_mod, "pack_31key_batch_npz", lambda rows, path, **kw: exports.update({path.name: rows}))
 
+    singleton = dict(decisions[0], candidates=[{"tag": "SKIP"}])
+    trace = [singleton, *decisions]
+
     def rollout(*, replay_line=None, reseed=False, seed, turns, **kwargs):
+        if replay_line:
+            end = 2 if json.loads(replay_line)["turn"] == 61 else 3
+            assert kwargs["reference_prefix"] == trace[:end]
         alt = replay_line and json.loads(replay_line)["tag"] == "RANGED_ATTACK"
         kills = 4 if alt else 0
         return {
             "ok": True, "cp_leak": 0, "cap_lost": False, "cities_lost": 0,
             "kills_total": kills, "losses_total": 0, "net_kd": kills,
-            "bc_rows": decisions,
+            "bc_rows": trace,
             "recs": [{"turn": 61, "sub_id": 11, "chosen_idx": 0}, {"turn": 62, "sub_id": 11, "chosen_idx": 0}],
             "cap_loss_turn": None, "end_turn": 60 + turns, "official_outcome": 0,
         }

@@ -259,6 +259,7 @@ def run_one_rollout_custom(
     turns: int,
     load_save: Path,
     replay_line: Optional[str] = None,
+    reference_prefix: Optional[Sequence[Mapping[str, Any]]] = None,
     reseed: bool = False,
     record_bc: bool = False,
     record_fct1: bool = False,
@@ -349,10 +350,11 @@ def run_one_rollout_custom(
         replay_matched = None
         if replay_line:
             command = json.loads(replay_line)
-            forced_rows = [row for row in bc_rows if row.get("origin") == "replay_script"]
+            forced = [i for i, row in enumerate(bc_rows) if row.get("origin") == "replay_script"]
             replay_matched = False
-            if len(forced_rows) == 1:
-                row = forced_rows[0]
+            if len(forced) == 1:
+                pos = forced[0]
+                row = bc_rows[pos]
                 chosen = row.get("chosen_idx", -1)
                 candidates = row.get("candidates", [])
                 if 0 <= chosen < len(candidates):
@@ -366,6 +368,20 @@ def run_one_rollout_custom(
                             ("tag", "tag"), ("id", "id"), ("sub_id", "cand_sub_id"), ("x", "x"), ("y", "y"),
                         )
                     )
+                    if reference_prefix is not None:
+                        # A unit can offer the same destination twice in a turn.
+                        # The engine consumes a script at its first match. Compare
+                        # all earlier rows (including singleton menus) and the
+                        # current observation before allowing a different choice.
+                        replay_matched = (
+                            replay_matched
+                            and pos + 1 == len(reference_prefix)
+                            and bc_rows[:pos] == list(reference_prefix[:-1])
+                            and all(
+                                row.get(k) == reference_prefix[pos].get(k)
+                                for k in ("turn", "seat", "sub_id", "actor_id", "state_summary", "candidates")
+                            )
+                        )
 
         recs: List[Dict[str, Any]] = []
         if record_fct1 and rc == 0 and fct1_p.is_file():
@@ -566,7 +582,9 @@ def run_worker(args: argparse.Namespace) -> None:
         for ent, bres in base_pairs:
             if not bres.get("ok") or int(bres.get("cp_leak", 1)) != 0:
                 continue
-            bc_k2 = [d for d in bres["bc_rows"] if len(d.get("candidates", [])) >= 2]
+            rows = bres["bc_rows"]
+            positions = [i for i, d in enumerate(rows) if len(d.get("candidates", [])) >= 2]
+            bc_k2 = [rows[i] for i in positions]
             recs = bres["recs"]
             aligned = len(bc_k2) == len(recs)
             sel_idxs = select_decisions_for_search(
@@ -589,6 +607,7 @@ def run_worker(args: argparse.Namespace) -> None:
                     {
                         "ent": ent,
                         "dec": dec,
+                        "prefix": rows[:positions[b_idx] + 1],
                         "rec": rec,
                         "base_score": compute_cf_branch_score(bres),
                         "base_res": {k: bres[k] for k in ("cap_lost", "cities_lost", "kills_total", "losses_total", "net_kd")},
@@ -625,6 +644,7 @@ def run_worker(args: argparse.Namespace) -> None:
                 turns=int(args.cf_horizon),
                 load_save=save_p,
                 replay_line=rl,
+                reference_prefix=dec_records[d_slot]["prefix"],
                 timeout_sec=120.0,
             )
             r.pop("bc_rows", None)
@@ -697,12 +717,14 @@ def run_worker(args: argparse.Namespace) -> None:
                         env=rt_env, seed=rt_seed, map_name=str(dr["ent"]["map"]), binary=args.binary,
                         db_path=args.db_path, lua_flags=lua_flags, turns=retest_turns,
                         load_save=save_p, replay_line=build_replay_command_line(dec, ch),
+                        reference_prefix=dr["prefix"],
                         reseed=True, timeout_sec=120.0,
                     )
                     rt_best = run_one_rollout_custom(
                         env=rt_env, seed=rt_seed, map_name=str(dr["ent"]["map"]), binary=args.binary,
                         db_path=args.db_path, lua_flags=lua_flags, turns=retest_turns,
                         load_save=save_p, replay_line=build_replay_command_line(dec, int(best_ci)),
+                        reference_prefix=dr["prefix"],
                         reseed=True, timeout_sec=120.0,
                     )
                     if rt_ch.get("ok") and rt_best.get("ok") and int(rt_ch.get("cp_leak", 1)) == 0 and int(rt_best.get("cp_leak", 1)) == 0:
